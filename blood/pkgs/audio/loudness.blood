@@ -254,7 +254,7 @@ pub struct LoudnessMeter {
 }
 
 priv fn loudness_of(mean_square: f64) -> Option<f64> {
-    if mean_square > 0.0 && std.f64.is_finite(mean_square) {
+    if mean_square > 0.0 && freemix.types.f64_is_finite(mean_square) {
         .Some(LOUDNESS_OFFSET + 10.0 * std.f64.log10(mean_square))
     } else {
         .None
@@ -276,7 +276,7 @@ priv fn loudness_gated_bin(mean_square: f64) -> Option<u64> {
 }
 
 priv fn loudness_dbtp_of(peak: f64) -> Option<f64> {
-    if peak > 0.0 && std.f64.is_finite(peak) {
+    if peak > 0.0 && freemix.types.f64_is_finite(peak) {
         .Some(20.0 * std.f64.log10(peak))
     } else {
         .None
@@ -303,7 +303,7 @@ pub fn LoudnessMeter.new_with_weights(sample_rate_hz: u64, weights: [f64]) -> Lo
     let channel_states: Vec<LoudnessChannelState> = Vec.with_capacity(count)
     for i in 0..count {
         let w = weights[i]
-        if !std.f64.is_finite(w) || w < 0.0 {
+        if !freemix.types.f64_is_finite(w) || w < 0.0 {
             fail LoudnessError.InvalidWeight { channel: i }
         }
         channel_states.push(LoudnessChannelState {
@@ -364,7 +364,7 @@ pub fn LoudnessMeter.push_frame(mut m: LoudnessMeter, frame: [f32]) {
     let sample_peak: f64 = 0.0
     for index in 0..channels {
         let raw: f32 = if index < frame.len() { frame[index] } else { 0.0 }
-        let sample: f32 = if std.f32.is_finite(raw) { raw } else { 0.0 }
+        let sample: f32 = if freemix.types.f32_is_finite(raw) { raw } else { 0.0 }
         let s64 = sample.to_f64()
         let abs_sample = std.f64.abs(s64)
         if abs_sample > sample_peak { sample_peak = abs_sample }

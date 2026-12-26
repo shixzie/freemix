@@ -146,12 +146,12 @@ priv fn guest_rtc_reach(launch: GuestLaunch) -> freemix.guest_media.RtcReach nee
 
 /// Encodes the return pictures for all of them.
 priv fn guest_returns_worker(ending: std.sync.Atomic<bool>)
-    needs { freemix.guest_media.GuestReturns, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.ProcSys } {
+    needs { freemix.guest_media.GuestReturns, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys } {
     provide { freemix.process.Processes.Posix } { freemix.guest_media.guest_returns_serve(ending) }
 }
 
 priv fn guest_rtc_worker(raw: i32, launch: GuestLaunch, ending: std.sync.Atomic<bool>)
-    needs { freemix.guest_media.GuestReturns, freemix.guest_media.GuestRtc, freemix.guest.MediaLinks, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.ProcSys } {
+    needs { freemix.guest_media.GuestReturns, freemix.guest_media.GuestRtc, freemix.guest.MediaLinks, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys } {
     let fd: std.os.Fd = std.os.from_raw(raw)
     provide { freemix.process.Processes.Posix } {
         freemix.guest_media.guest_rtc_serve(move fd, guest_rtc_place(launch.rtc ?? ""), guest_rtc_reach(launch), ending)

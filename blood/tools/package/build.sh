@@ -19,7 +19,7 @@ shift
 for tool in blood clang ld.lld; do command -v "$tool" >/dev/null || { echo "build.sh: needs $tool" >&2; exit 2; }; done
 for name in $(env | sed -n 's/^\(BLOOD_[A-Z0-9_]*\)=.*/\1/p') CC CFLAGS CPPFLAGS LDFLAGS LD_LIBRARY_PATH LIBRARY_PATH CPATH C_INCLUDE_PATH; do
     # These say where and how fast to build, and change nothing in a program.
-    case "$name" in BLOOD_JOBS | BLOOD_CACHE_MAX_GB | BLOOD_PKG_CACHE | BLOOD_OBJ_CACHE) ;; *) unset "$name" ;; esac
+    case "$name" in BLOOD_JOBS | BLOOD_CACHE_DIR | BLOOD_CACHE_MAX_GB | BLOOD_PKG_CACHE | BLOOD_OBJ_CACHE) ;; *) unset "$name" ;; esac
 done
 export BLOOD_NO_RELR=1 BLOOD_CPU=x86-64-v3
 llvm=$(clang -dumpversion | cut -d. -f1)
@@ -32,7 +32,7 @@ linker=$(ld.lld --version | sed -n '1s/.*LLD \([0-9][0-9.]*\).*/\1/p')
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 db=${FM_DB:-$out/.db}
-[ -d .blood/pkgs ] || blood pkg fetch
+blood pkg fetch
 all=$(awk -F'\t' '!/^#/ && $3 == "yes" {print $1}' tools/package/programs.tsv)
 [ -n "$all" ] || { echo "build.sh: programs.tsv names no program" >&2; exit 2; }
 for name in ${*:-$all}; do

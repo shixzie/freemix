@@ -7,7 +7,7 @@ priv fn submit_peer(state: std.sync.Mutex<freemix.control.ControlCore>, media: s
     fails { freemix.ingress.AuthorityError } {
     let scoped = freemix.control.peer_command(caller, cmd, original)
     let zones = read_clock_zones(caller, cmd)
-    state.with_try { mut core =>
+    state.with { mut core =>
         let now = core.now_ms
         let before = core.revision()
         if peer_page(media, core, caller, cmd, false) is .Some(answer) { return answer }

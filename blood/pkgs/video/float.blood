@@ -38,14 +38,14 @@ pub fn float_check(video: freemix.types.RawVideo) -> () fails { VideoError } {
     if video.data.len() != expected { fail VideoError.BufferLengthMismatch { expected, actual: video.data.len() } }
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn level_of(code: f32, bits: u32, range: freemix.types.SignalRange) -> f32 {
     if range == .Full { return code / ((1u32 << bits) - 1).to_f32() }
     let unit = (1u32 << (bits - 8)).to_f32()
     (code - 16.0 * unit) / (219.0 * unit)
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn chroma_of(code: f32, bits: u32, range: freemix.types.SignalRange) -> f32 {
     let unit = (1u32 << (bits - 8)).to_f32()
     if range == .Full { (code - 128.0 * unit) / ((1u32 << bits) - 1).to_f32() } else { (code - 128.0 * unit) / (224.0 * unit) }
@@ -53,7 +53,7 @@ priv fn chroma_of(code: f32, bits: u32, range: freemix.types.SignalRange) -> f32
 
 /// Nearest code, halves up. Limited video keeps its footroom and headroom but
 /// not the codes reserved for timing; NaN writes the lowest code.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn code_for(v: f32, bits: u32, range: freemix.types.SignalRange, chroma: bool) -> u32 {
     let unit = (1u32 << (bits - 8)).to_f64()
     let top = ((1u32 << bits) - 1).to_f64()
@@ -85,10 +85,10 @@ pub fn float_byte_order(p: freemix.types.PixelFormat) -> Option<[u64; 4]> {
     }
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn u16_at(data: [u8], sample: u64) -> u16 { data[sample * 2].to_u16() | (data[sample * 2 + 1].to_u16() << 8) }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn chroma_code(data: [u8], p: freemix.types.PixelFormat, luma: u64, cw: u64, plane_len: u64, x: u64, y: u64, plane: u64) -> f32 {
     let at = y * cw + x
     match p {
@@ -99,7 +99,7 @@ priv fn chroma_code(data: [u8], p: freemix.types.PixelFormat, luma: u64, cw: u64
 }
 
 // Nearest two chroma samples along one axis and the weight of the second.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn chroma_taps(at: u64, count: u64, cosited: bool) -> (u64, u64, f32) {
     let near = at / 2
     if cosited {
@@ -110,7 +110,7 @@ priv fn chroma_taps(at: u64, count: u64, cosited: bool) -> (u64, u64, f32) {
     (near, other, 0.25)
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn mix2(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
 
 /// Reads line `y` of `video` into `row` (4 floats per pixel). `range` is

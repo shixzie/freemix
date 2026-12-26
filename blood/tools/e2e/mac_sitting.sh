@@ -25,7 +25,7 @@ echo "everything goes to $out"
 sw_vers
 uname -m
 
-[ -d .blood/pkgs ] || blood pkg fetch
+blood pkg fetch
 awk -F'\t' '!/^#/ && $4 == "yes" {print $1, $2}' tools/package/programs.tsv >"$out/programs"
 [ -s "$out/programs" ] || stop "programs.tsv names no program for macOS"
 while read -r name entry; do

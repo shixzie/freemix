@@ -3,7 +3,7 @@ namespace freemix.guest_media
 // Containers are checked against bytes FFmpeg made. The rest runs real FFmpeg children on both
 // sides, and skips where FFmpeg is missing unless FM_REQUIRE_FFMPEG=1.
 
-priv bundle GuestRig = { std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv }
+priv bundle GuestRig = { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv }
 
 priv fn gm_ffmpeg() -> bool needs { std.sys.Env, std.sys.Fs, std.test.Asserts } {
     let found = std.sys.which("ffmpeg", .BinaryOnly) is .Some(_)

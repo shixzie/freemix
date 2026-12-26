@@ -348,7 +348,7 @@ pub enum GradeError {
     Depth(GradeDepthError)
 }
 
-@inline
+@inline(always)
 priv fn grade_in_symmetric(value: i16, bound: i16) -> bool {
     value >= -bound && value <= bound
 }

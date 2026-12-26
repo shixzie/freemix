@@ -322,11 +322,11 @@ pub fn DeepGrade.apply_baked(d: DeepGrade, lut: LutTable, b: GradeBake, table: [
             held += if marks[q >> 2] != 0 { 1 } else { 0 }
         }
         let (fx, fy, fz) = (std.simd.f32x8.from_array(x), std.simd.f32x8.from_array(y), std.simd.f32x8.from_array(z))
-        let xy = std.simd.f32x8.max(fx, fy)
-        let yx = std.simd.f32x8.min(fx, fy)
-        let f1 = std.simd.f32x8.max(xy, fz)
-        let f3 = std.simd.f32x8.min(yx, fz)
-        let f2 = std.simd.f32x8.max(yx, std.simd.f32x8.min(xy, fz))
+        let xy = freemix.types.f32x8_max(fx, fy)
+        let yx = freemix.types.f32x8_min(fx, fy)
+        let f1 = freemix.types.f32x8_max(xy, fz)
+        let f3 = freemix.types.f32x8_min(yx, fz)
+        let f2 = freemix.types.f32x8_max(yx, freemix.types.f32x8_min(xy, fz))
         let one = std.simd.i32x8.select(fz > xy, dz, std.simd.i32x8.select(fx >= fy, dx, dy)).to_array()
         let two = (whole - std.simd.i32x8.select(fz <= yx, dz, std.simd.i32x8.select(fx >= fy, dy, dx))).to_array()
         let w0 = (lanes(1.0) - f1).to_array()

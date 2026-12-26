@@ -14,7 +14,7 @@ priv const GRADE_RUN: u64 = 4_096
 struct Rgb8 { r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8> }
 
 @inline(always) @overflow(wrap)
-priv fn lane_hold(v: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.min(std.simd.f32x8.max(v, lanes(0.0)), lanes(1.0)) }
+priv fn lane_hold(v: simd<f32, 8>) -> simd<f32, 8> { freemix.types.f32x8_min(freemix.types.f32x8_max(v, lanes(0.0)), lanes(1.0)) }
 
 @inline(always) @overflow(wrap)
 fn Rgb8.hold(v: Rgb8, clamped: bool) -> Rgb8 {
@@ -37,8 +37,8 @@ fn Rgb8.saturate(v: Rgb8, by: simd<f32, 8>) -> Rgb8 {
 priv fn lane_gain(v: simd<f32, 8>, gain: f32, root: f32) -> simd<f32, 8> {
     let a = lane_abs(v)
     let fast = lane_fma(a + lanes(0.055), lanes(root), -0.055)
-    let high = std.simd.f32x8.min(a, fast) > lanes(0.040_45)
-    if std.simd.boolx8.all(high) { return lane_sign(fast, v) }
+    let high = freemix.types.f32x8_min(a, fast) > lanes(0.040_45)
+    if freemix.types.boolx8_all(high) { return lane_sign(fast, v) }
     lane_sign(std.simd.f32x8.select(high, fast, lane_toe(a, gain)), v)
 }
 
@@ -75,7 +75,7 @@ priv fn DeepGrade.lane_sop(d: DeepGrade, i: u64, v: simd<f32, 8>, clamped: bool)
     // Black and what is below it wait, as in the standard's open form.
     // The logarithm takes no value below zero, not even for a lane left out.
     let least = lanes(1.0e-30)
-    std.simd.f32x8.select(x > least, lane_pow(std.simd.f32x8.max(x, least), d.cdl.power[i].to_f32()), x)
+    std.simd.f32x8.select(x > least, lane_pow(freemix.types.f32x8_max(x, least), d.cdl.power[i].to_f32()), x)
 }
 
 /// The whole part of numbers from 0 to 2^22. The library's own conversion takes
@@ -90,7 +90,7 @@ priv fn lane_floor(v: simd<f32, 8>) -> simd<i32, 8> {
 /// it. Two arrays, because nothing here can load eight places at once.
 @inline(always) @overflow(wrap)
 priv fn lane_table(table: [f32], base: u64, last: i32, at: simd<f32, 8>) -> simd<f32, 8> {
-    let n = std.simd.i32x8.min(lane_floor(at), std.simd.i32x8.splat(last - 1))
+    let n = freemix.types.i32x8_min(lane_floor(at), std.simd.i32x8.splat(last - 1))
     let low: [f32; 8] = [0.0; 8]
     let high: [f32; 8] = [0.0; 8]
     let places = n.to_array()
@@ -120,15 +120,15 @@ priv fn lane_pure(at: simd<f32, 8>, shift: f32) -> simd<f32, 8> {
 /// `DeepGrade.hues` on eight colours.
 @inline(always) @overflow(wrap)
 priv fn DeepGrade.lane_hues(d: DeepGrade, c: Rgb8) -> Rgb8 {
-    let high = std.simd.f32x8.max(std.simd.f32x8.max(c.r, c.g), c.b)
-    let span = high - std.simd.f32x8.min(std.simd.f32x8.min(c.r, c.g), c.b)
+    let high = freemix.types.f32x8_max(freemix.types.f32x8_max(c.r, c.g), c.b)
+    let span = high - freemix.types.f32x8_min(freemix.types.f32x8_min(c.r, c.g), c.b)
     let coloured = span > lanes(0.0)
     let by = std.simd.f32x8.select(coloured, span, lanes(1.0))
     let hue = std.simd.f32x8.select(high == c.r, (c.g - c.b) / by,
         std.simd.f32x8.select(high == c.g, (c.b - c.r) / by + lanes(2.0), (c.r - c.g) / by + lanes(4.0)))
     hue = std.simd.f32x8.select(hue < lanes(0.0), hue + lanes(6.0), hue)
     let y = c.luma()
-    let place = std.simd.f32x8.min(std.simd.f32x8.max(hue * lanes((HUE_STEPS / 6).to_f32()), lanes(0.0)), lanes(HUE_STEPS.to_f32()))
+    let place = freemix.types.f32x8_min(freemix.types.f32x8_max(hue * lanes((HUE_STEPS / 6).to_f32()), lanes(0.0)), lanes(HUE_STEPS.to_f32()))
     let factor = lanes(1.0)
     if !d.hue_factors.is_empty() { factor = lane_table(d.hue_factors, 0, HUE_STEPS.to_i32(), place) }
     if !d.luma_factors.is_empty() { factor = factor * lane_table(d.luma_factors, 0, CURVE_STEPS.to_i32(), lane_hold(y) * lanes(CURVE_STEPS.to_f32())) }
@@ -153,13 +153,13 @@ priv fn DeepGrade.lane_hues(d: DeepGrade, c: Rgb8) -> Rgb8 {
 @inline(always) @overflow(wrap)
 priv fn LutTable.lane_sample(t: LutTable, c: Rgb8) -> Rgb8 {
     let last = lanes((t.size - 1).to_f32())
-    let x = std.simd.f32x8.min(std.simd.f32x8.max((c.r - lanes(t.low[0].to_f32())) * lanes(t.scale[0].to_f32()), lanes(0.0)), last)
-    let y = std.simd.f32x8.min(std.simd.f32x8.max((c.g - lanes(t.low[1].to_f32())) * lanes(t.scale[1].to_f32()), lanes(0.0)), last)
-    let z = std.simd.f32x8.min(std.simd.f32x8.max((c.b - lanes(t.low[2].to_f32())) * lanes(t.scale[2].to_f32()), lanes(0.0)), last)
+    let x = freemix.types.f32x8_min(freemix.types.f32x8_max((c.r - lanes(t.low[0].to_f32())) * lanes(t.scale[0].to_f32()), lanes(0.0)), last)
+    let y = freemix.types.f32x8_min(freemix.types.f32x8_max((c.g - lanes(t.low[1].to_f32())) * lanes(t.scale[1].to_f32()), lanes(0.0)), last)
+    let z = freemix.types.f32x8_min(freemix.types.f32x8_max((c.b - lanes(t.low[2].to_f32())) * lanes(t.scale[2].to_f32()), lanes(0.0)), last)
     let end = std.simd.i32x8.splat((t.size - 2).to_i32())
-    let nx = std.simd.i32x8.min(lane_floor(x), end)
-    let ny = std.simd.i32x8.min(lane_floor(y), end)
-    let nz = std.simd.i32x8.min(lane_floor(z), end)
+    let nx = freemix.types.i32x8_min(lane_floor(x), end)
+    let ny = freemix.types.i32x8_min(lane_floor(y), end)
+    let nz = freemix.types.i32x8_min(lane_floor(z), end)
     let fx = x - lane_whole(nx)
     let fy = y - lane_whole(ny)
     let fz = z - lane_whole(nz)
@@ -185,11 +185,11 @@ priv fn LutTable.lane_sample(t: LutTable, c: Rgb8) -> Rgb8 {
     let dx = std.simd.i32x8.splat(4)
     let dy = std.simd.i32x8.splat((t.size * 4).to_i32())
     let dz = std.simd.i32x8.splat((t.size * t.size * 4).to_i32())
-    let xy = std.simd.f32x8.max(fx, fy)
-    let yx = std.simd.f32x8.min(fx, fy)
-    let f1 = std.simd.f32x8.max(xy, fz)
-    let f3 = std.simd.f32x8.min(yx, fz)
-    let f2 = std.simd.f32x8.max(yx, std.simd.f32x8.min(xy, fz))
+    let xy = freemix.types.f32x8_max(fx, fy)
+    let yx = freemix.types.f32x8_min(fx, fy)
+    let f1 = freemix.types.f32x8_max(xy, fz)
+    let f3 = freemix.types.f32x8_min(yx, fz)
+    let f2 = freemix.types.f32x8_max(yx, freemix.types.f32x8_min(xy, fz))
     // The way of the largest fraction, and all ways but that of the smallest.
     // Where two are equal the corner between them has no weight.
     let first = std.simd.i32x8.select(fz > xy, dz, std.simd.i32x8.select(fx >= fy, dx, dy))

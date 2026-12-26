@@ -152,7 +152,7 @@ pub fn validate_scene(scene: VirtualSetScene) -> () fails { ValidationErrors } {
         if !preset.position.is_normalized() {
             errors.push(.InvalidCameraPosition(preset.id))
         }
-        if !std.f32.is_finite(preset.zoom) || preset.zoom <= 0.0 {
+        if !freemix.types.f32_is_finite(preset.zoom) || preset.zoom <= 0.0 {
             errors.push(.InvalidCameraZoom(preset.id))
         }
     }

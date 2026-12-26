@@ -19,7 +19,7 @@ pub struct PeriodicCatmullRom {
     priv tangents: Vec<f32>
 }
 
-@inline
+@inline(always)
 priv fn spline_hermite_basis(
     t: f32,
     width: f32,
@@ -37,7 +37,7 @@ priv fn spline_hermite_basis(
     h00 * start_value + h10 * width * start_tangent + h01 * end_value + h11 * width * end_tangent
 }
 
-@inline
+@inline(always)
 priv fn spline_hermite(
     x: f32,
     start: f32,
@@ -65,7 +65,7 @@ pub fn MonotoneCubic.new(knots: [(f32, f32)]) -> Option<MonotoneCubic> {
     let i: u64 = 0
     while i < n {
         let k = knots[i]
-        if !std.f32.is_finite(k.0) || !std.f32.is_finite(k.1) { return Option.None }
+        if !freemix.types.f32_is_finite(k.0) || !freemix.types.f32_is_finite(k.1) { return Option.None }
         if i > 0 && !(k.0 > xs[i - 1]) { return Option.None }
         xs.push(k.0)
         ys.push(k.1)
@@ -80,7 +80,7 @@ pub fn MonotoneCubic.new(knots: [(f32, f32)]) -> Option<MonotoneCubic> {
     let s: u64 = 0
     while s < m {
         let slope = (ys[s + 1] - ys[s]) / (xs[s + 1] - xs[s])
-        if !std.f32.is_finite(slope) { return Option.None }
+        if !freemix.types.f32_is_finite(slope) { return Option.None }
         secants.push(slope)
         s += 1
     }
@@ -118,7 +118,7 @@ pub fn MonotoneCubic.new(knots: [(f32, f32)]) -> Option<MonotoneCubic> {
     }
     let q: u64 = 0
     while q < n {
-        if !std.f32.is_finite(tangents[q]) { return Option.None }
+        if !freemix.types.f32_is_finite(tangents[q]) { return Option.None }
         q += 1
     }
     Option.Some(MonotoneCubic { xs, ys, tangents })
@@ -132,7 +132,7 @@ pub fn MonotoneCubic.evaluate(curve: MonotoneCubic, x: f32) -> f32 {
     let tangents = curve.tangents
     let n = xs.len()
     if n == 0 { return 0.0 }
-    if n == 1 || std.f32.is_nan(x) || x <= xs[0] { return ys[0] }
+    if n == 1 || freemix.types.f32_is_nan(x) || x <= xs[0] { return ys[0] }
     if x >= xs[n - 1] { return ys[n - 1] }
     let lo: u64 = 0
     let hi: u64 = n - 1
@@ -155,20 +155,20 @@ pub fn MonotoneCubic.evaluate(curve: MonotoneCubic, x: f32) -> f32 {
 /// `[0, period)` with strictly increasing order.
 pub fn PeriodicCatmullRom.new(knots: [(f32, f32)], period: f32) -> Option<PeriodicCatmullRom> {
     let n = knots.len()
-    if n == 0 || !std.f32.is_finite(period) || !(period > 0.0) { return Option.None }
+    if n == 0 || !freemix.types.f32_is_finite(period) || !(period > 0.0) { return Option.None }
     let positions: Vec<f32> = Vec.with_capacity(n)
     let values: Vec<f32> = Vec.with_capacity(n)
     let i: u64 = 0
     while i < n {
         let k = knots[i]
-        if !std.f32.is_finite(k.0) || !std.f32.is_finite(k.1) { return Option.None }
+        if !freemix.types.f32_is_finite(k.0) || !freemix.types.f32_is_finite(k.1) { return Option.None }
         if k.0 < 0.0 || k.0 >= period { return Option.None }
         if i > 0 && !(k.0 > positions[i - 1]) { return Option.None }
         positions.push(k.0)
         values.push(k.1)
         i += 1
     }
-    if !std.f32.is_finite(knots[0].0 + period) { return Option.None }
+    if !freemix.types.f32_is_finite(knots[0].0 + period) { return Option.None }
     let tangents: Vec<f32> = Vec.with_capacity(n)
     let j: u64 = 0
     while j < n {
@@ -180,7 +180,7 @@ pub fn PeriodicCatmullRom.new(knots: [(f32, f32)], period: f32) -> Option<Period
             let next_pos = if j == n - 1 { positions[0] + period } else { positions[j + 1] }
             let next_val = if j == n - 1 { values[0] } else { values[j + 1] }
             let tangent = (next_val - prev_val) / (next_pos - prev_pos)
-            if !std.f32.is_finite(tangent) { return Option.None }
+            if !freemix.types.f32_is_finite(tangent) { return Option.None }
             tangents.push(tangent)
         }
         j += 1
@@ -198,7 +198,7 @@ pub fn PeriodicCatmullRom.evaluate(curve: PeriodicCatmullRom, x: f32) -> f32 {
     if n == 0 { return 0.0 }
     let first = positions[0]
     let offset = x - first
-    if n == 1 || !std.f32.is_finite(offset) { return values[0] }
+    if n == 1 || !freemix.types.f32_is_finite(offset) { return values[0] }
     let wrapped = first + freemix.types.wrap_f32(offset, curve.period)
     if wrapped >= first + curve.period { wrapped = first }
     let lo: u64 = 0
@@ -228,14 +228,14 @@ pub fn PeriodicCatmullRom.evaluate(curve: PeriodicCatmullRom, x: f32) -> f32 {
 }
 
 /// sRGB EOTF (encoded to linear).
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn srgb_eotf(encoded: f32) -> f32 {
     if encoded <= 0.040_45 { encoded / 12.92 } else { std.f32.pow((encoded + 0.055) / 1.055, 2.4) }
 }
 
 /// sRGB inverse EOTF (linear to encoded); negative light encodes as zero and
 /// light above one extends the power law.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn srgb_oetf(linear: f32) -> f32 {
     if linear <= 0.0 {
         0.0
@@ -252,18 +252,18 @@ pub const LUMA_G: f32 = 0.7152
 pub const LUMA_B: f32 = 0.0722
 
 /// BT.709 luma of a linear or gamma RGB triplet.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn grade_luma(rgb: color.Rgb) -> f32 {
     LUMA_R * rgb.r + LUMA_G * rgb.g + LUMA_B * rgb.b
 }
 
 /// Stage 1 normalization.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn normalize_code(code: u8) -> f32 {
     code.to_f32() / 255.0
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn clamp01_rgb(rgb: color.Rgb) -> color.Rgb {
     color.Rgb.new(
         std.f32.clamp(rgb.r, 0.0, 1.0),
@@ -273,10 +273,10 @@ pub fn clamp01_rgb(rgb: color.Rgb) -> color.Rgb {
 }
 
 /// Stage 9 quantization: clamp to `[0, 1]`, round `v * 255` away from zero.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn quantize_channel(value: f32) -> u8 {
     let clamped = std.f32.clamp(value, 0.0, 1.0)
-    if std.f32.is_nan(clamped) { return 0u8 }
+    if freemix.types.f32_is_nan(clamped) { return 0u8 }
     let scaled = (clamped * 255.0 + 0.5).to_i64()
     if scaled >= 255 { 255u8 } else { if scaled <= 0 { 0u8 } else { scaled.to_u8() } }
 }

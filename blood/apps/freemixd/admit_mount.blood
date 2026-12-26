@@ -165,7 +165,7 @@ priv fn serve_admissions(options: DaemonRuntimeOptions, delivery: Delivery) -> u
     freemix.live_source.KitFeeds, MidiSystem, TlsRotation, WorkerWatch,
     OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, DataFeeds, std.sys.TlsRoots, std.sys.Dns,
-    std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
+    std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.live_sink.VolumeSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
     std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
     freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter, DisplayProbe,

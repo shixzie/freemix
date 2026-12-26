@@ -19,7 +19,7 @@ pub fn FloatMatrix.identity() -> FloatMatrix {
     FloatMatrix { m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] }
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn FloatMatrix.apply(t: FloatMatrix, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
     let m = t.m
     (m[0] * x + m[1] * y + m[2] * z, m[3] * x + m[4] * y + m[5] * z, m[6] * x + m[7] * y + m[8] * z)
@@ -125,19 +125,19 @@ pub fn float_grading_metadata() -> freemix.types.ColorMetadata {
     freemix.types.ColorMetadata { primaries: .Rec709, transfer: .Rec709, matrix: .Bt709, range: .Full }
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn float_alpha(a: f32) -> f32 {
     if !(a > 0.0) { 0.0 } else if a > 1.0 { 1.0 } else { a }
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn signal_light(s: FloatSignal, v: f64) -> f64 {
     let x = if s.bounded { std.f64.clamp(v, 0.0, 1.0) }
-        else if s.hlg && std.f64.is_finite(v) { std.f64.clamp(v, -2.0, 2.0) } else { v }
+        else if s.hlg && freemix.types.f64_is_finite(v) { std.f64.clamp(v, -2.0, 2.0) } else { v }
     s.transfer.decode(x) * s.scale
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn light_signal(s: FloatSignal, v: f64) -> f64 {
     if s.bounded { return s.transfer.encode(std.f64.clamp(v / s.scale, 0.0, 1.0)) }
     s.transfer.encode(v)
@@ -150,21 +150,21 @@ priv fn light_signal(s: FloatSignal, v: f64) -> f64 {
 priv const HLG_PEAK: f64 = 10.0
 priv const HLG_GAMMA: f64 = 1.2
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn working_luminance(r: f64, g: f64, b: f64) -> f64 { (0.2627 * r + 0.6780 * g + 0.0593 * b).abs() }
 
 /// Display light per unit of scene light.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn hlg_gain(r: f64, g: f64, b: f64) -> f64 { HLG_PEAK * std.f64.pow(working_luminance(r, g, b), HLG_GAMMA - 1.0) }
 
 /// Scene light per unit of display light.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn hlg_inverse_gain(r: f64, g: f64, b: f64) -> f64 {
     let y = working_luminance(r, g, b) / HLG_PEAK
     if y > 0.0 { std.f64.pow(y, 1.0 / HLG_GAMMA - 1.0) / HLG_PEAK } else { 0.0 }
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn store_working(s: FloatSignal, mut row: [f32], i: u64, r: f64, g: f64, b: f64, a: f32) {
     let (x, y, z) = s.to_working.apply(r, g, b)
     // On straight light: coverage must not reach the OOTF.
@@ -175,7 +175,7 @@ priv fn store_working(s: FloatSignal, mut row: [f32], i: u64, r: f64, g: f64, b:
     row[i + 3] = a
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn clear_pixel(mut row: [f32], i: u64) {
     row[i] = 0.0
     row[i + 1] = 0.0
@@ -338,7 +338,7 @@ pub fn rgb_row_to_ycbcr(mut row: [f32], matrix: freemix.types.MatrixCoefficients
 
 // The reference gain stage reflected through zero, so colours outside BT.709
 // keep their hue. Equal to `apply_gains_rgb` for ordinary signals.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn signed_gain(v: f32, gain: f32) -> f32 {
     let out = srgb_oetf(srgb_eotf(v.abs()) * gain)
     if v < 0.0 { -out } else { out }

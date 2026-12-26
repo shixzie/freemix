@@ -5,7 +5,7 @@ Package {
     entry: "freemix_omt_probe.main"
     ffi: Ffi {}
     deps: [
-        Dep { name: "freemix.network" }
+        Dep { name: "freemix.network", caps: [.Fs] }
         Dep { name: "freemix.types" }
         Dep { name: "freemix.discovery", allow_ffi: true }
         Dep { name: "freemix.process", allow_ffi: true }

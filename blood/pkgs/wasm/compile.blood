@@ -80,16 +80,16 @@ priv fn charge(mut c: WasmChecker, n: u64) fails { WasmError } {
 
 // -------------------------------- operands --------------------------------
 
-@inline
+@inline(always)
 priv fn top_block(c: WasmChecker) -> WasmBlock { c.blocks[c.blocks.len() - 1] }
 
-@inline
+@inline(always)
 priv fn emitting(c: WasmChecker) -> bool {
     let b = c.blocks[c.blocks.len() - 1]
     b.live && !b.dead
 }
 
-@inline
+@inline(always)
 priv fn home(c: WasmChecker, index: u64) -> u16 { (c.locals.len() + index).to_u16() }
 
 priv fn push_operand(mut c: WasmChecker, ty: u8, kind: u8 = HOME, v: u64 = 0) fails { WasmError } {

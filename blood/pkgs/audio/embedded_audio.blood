@@ -296,7 +296,7 @@ pub fn EmbeddedChannelMapping.new(
         if route.destination >= destination_channels {
             fail EmbeddedAudioError.RouteDestinationOutOfRange { route: r, destination: route.destination }
         }
-        if !std.f32.is_finite(route.coefficient) {
+        if !freemix.types.f32_is_finite(route.coefficient) {
             fail EmbeddedAudioError.InvalidCoefficient { route: r }
         }
         for prev in 0..r {
@@ -405,7 +405,7 @@ pub fn EmbeddedChannelMapping.map_into(
         let base = c * frames
         for f in 0..frames {
             let v = input[base + f]
-            if !std.f32.is_finite(v) {
+            if !freemix.types.f32_is_finite(v) {
                 fail EmbeddedAudioError.NonFiniteInput { channel: c, sample: f }
             }
         }
@@ -418,7 +418,7 @@ pub fn EmbeddedChannelMapping.map_into(
         let dst_base = route.destination * frames
         for f in 0..frames {
             let v = rendered[dst_base + f] + input[src_base + f] * route.coefficient
-            if !std.f32.is_finite(v) {
+            if !freemix.types.f32_is_finite(v) {
                 fail EmbeddedAudioError.NonFiniteOutput { channel: route.destination, sample: f }
             }
             rendered[dst_base + f] = v
@@ -545,7 +545,7 @@ pub fn EmbeddedAudioMap.embed(
         let dst_base = (first_slot + c) * frames
         for f in 0..frames {
             let v = source[src_base + f]
-            if !std.f32.is_finite(v) {
+            if !freemix.types.f32_is_finite(v) {
                 fail EmbeddedAudioError.NonFiniteInput { channel: c, sample: f }
             }
             embedded[dst_base + f] = v
@@ -574,7 +574,7 @@ pub fn EmbeddedAudioMap.deembed(
         let dst_base = c * frames
         for f in 0..frames {
             let v = embedded[src_base + f]
-            if !std.f32.is_finite(v) {
+            if !freemix.types.f32_is_finite(v) {
                 fail EmbeddedAudioError.NonFiniteInput { channel: c, sample: f }
             }
             output[dst_base + f] = v
@@ -763,7 +763,7 @@ pub fn EmbeddedAudioBridge.deembed_to_strip(
             active_embedded += 1
             for f in 0..frames {
                 let v = embedded[base + f]
-                if !std.f32.is_finite(v) {
+                if !freemix.types.f32_is_finite(v) {
                     fail EmbeddedAudioError.NonFiniteInput { channel: slot, sample: f }
                 }
                 trimmed[base + f] = v * gain
@@ -822,7 +822,7 @@ pub fn EmbeddedAudioBridge.embed_from_strip(
             active_embedded += 1
             for f in 0..frames {
                 let scaled = mapped[base + f] * gain
-                if !std.f32.is_finite(scaled) {
+                if !freemix.types.f32_is_finite(scaled) {
                     fail EmbeddedAudioError.NonFiniteOutput { channel: slot, sample: f }
                 }
                 embedded[base + f] = scaled

@@ -93,6 +93,7 @@ pub fn mirror_ring(
     (synced, total)
 }
 
+@inline(always)
 fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
 
 fn next_pow2(n: u64) -> u64 {

@@ -627,7 +627,7 @@ priv fn phone_codecs(mut codecs: Vec<PhoneCodec>, turn: PhoneTurn, now: u64) nee
 
 /// The gateway's own thread. It owns the sockets, which are open already.
 priv fn phone_worker(sockets: freemix.sip.SipSockets, launch: PhoneLaunch, gateway: Gateway, ending: std.sync.Atomic<bool>)
-    needs { TlsRotation, std.sys.Stdio, PhoneGate, freemix.guest.GuestLobby, freemix.guest.MediaLinks, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.ProcSys } {
+    needs { TlsRotation, std.sys.Stdio, PhoneGate, freemix.guest.GuestLobby, freemix.guest.MediaLinks, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys } {
     provide { freemix.process.Processes.Posix, freemix.sip.SipPeer.System, PhoneTls(launch, gateway) } { provide { freemix.sip.SipWire.Live(sockets) } { phone_rounds(ending) } }
 }
 

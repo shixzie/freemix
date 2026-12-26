@@ -7,7 +7,7 @@
 namespace freemix.color
 
 /// Offset in codes at (x, y): 64 even steps inside +-0.4922 (Bayer order).
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn dither_offset(x: u64, y: u64) -> f64 {
     let a = (x ^ y) & 7
     let b = y & 7

@@ -17,7 +17,7 @@ ported from is in history (last commit `40aeab3a`).
 
 ## Toolchain And Checks
 
-- Blood 0.0.19 and Clang 16 or newer. Run everything from `blood/`.
+- Blood 0.0.23 (`workspace.blood` pins it) and Clang 16 or newer. Run everything from `blood/`.
 - Always give `blood` explicit package paths and your own `--db`; a bare `blood check` loads every member:
   `blood check --db "$TMPDIR/db-me" pkgs/engine apps/freemixd`, then `blood test --db "$TMPDIR/db-me" pkgs/engine`.
   Run both: `check` finds faults in code no test calls.

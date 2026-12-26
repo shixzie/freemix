@@ -52,7 +52,7 @@ priv const VMX_STEPS: [u8; 25] = [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20
 priv struct VmxBits { at: u64, end: u64 }
 
 /// At least 57 bits from bit `at`, first bit on top.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn vmx_window(d: [u8], at: u64) -> u64 {
     let from = at >> 3
     let word = 0u64
@@ -69,7 +69,7 @@ priv const VMX_PREFIX: u64 = 20
 
 /// `n` zeros, then a number of `n + 2` bits, from the top of `w`. Gives the
 /// number and the bits it took, or no bits when the prefix is absurd.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn vmx_number(w: u64) -> (u64, u64) {
     let zeros = w.leading_zeros()
     if zeros > VMX_PREFIX { return (0, 0) }
@@ -77,13 +77,13 @@ priv fn vmx_number(w: u64) -> (u64, u64) {
 }
 
 /// 1, 2, 3, 4 ... stand for -1, 1, -2, 2 ...
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn vmx_signed(number: u64) -> i32 {
     let half = (number / 2).to_i32()
     if number % 2 == 0 { 0 - half } else { half }
 }
 
-@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+@inline(always) @overflow(wrap) @budget(max_heap_allocs: 0)
 priv fn vmx_wrap(v: i32) -> i32 { (v << 16) >> 16 }
 
 /// The change of DC to the next block. None at the end or on nonsense.
@@ -103,13 +103,13 @@ priv fn vmx_dc(d: [u8], mut b: VmxBits) -> Option<i32> {
 
 // ---------------------------------------------------------------- transform
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn vmx_sat(v: simd<i32, 8>) -> simd<i32, 8> {
-    std.simd.i32x8.min(std.simd.i32x8.max(v, std.simd.i32x8.splat(-32_768)), std.simd.i32x8.splat(32_767))
+    freemix.types.i32x8_min(freemix.types.i32x8_max(v, std.simd.i32x8.splat(-32_768)), std.simd.i32x8.splat(32_767))
 }
 
 /// The high half of a 16 by 16 bit product.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn vmx_high(v: simd<i32, 8>, k: i32) -> simd<i32, 8> { (v * std.simd.i32x8.splat(k)) >> std.simd.i32x8.splat(16) }
 
 /// What differs between 8-bit and 10-bit pictures.
@@ -171,10 +171,10 @@ priv fn vmx_rows(mut c: [i32; 64], depth: VmxDepth) {
     std.simd.i32x8.store_slice(vmx_sat((e0 - o0) >> shift), mut c[0..64], 56)
 }
 
-@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+@inline(always) @overflow(wrap) @budget(max_heap_allocs: 0)
 priv fn vmx_finish(v: simd<i32, 8>, depth: VmxDepth, base: i32) -> simd<i32, 8> {
     let out = (vmx_sat(v) >> std.simd.i32x8.splat(depth.column_shift)) + std.simd.i32x8.splat(base)
-    std.simd.i32x8.min(std.simd.i32x8.max(out, std.simd.i32x8.splat(0)), std.simd.i32x8.splat(depth.top))
+    freemix.types.i32x8_min(freemix.types.i32x8_max(out, std.simd.i32x8.splat(0)), std.simd.i32x8.splat(depth.top))
 }
 
 /// Eight columns side by side. The order of the saturating steps and the odd
@@ -585,7 +585,7 @@ priv fn vmx_bands(d: [u8], v: VmxShow, first: u64, mut out: [u8]) -> bool {
 }
 
 /// The same numbers as `omt_put_pixel`, eight pixels at once.
-@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+@inline(always) @overflow(wrap) @budget(max_heap_allocs: 0)
 priv fn omt_rgba8(y: simd<i32, 8>, cb: simd<i32, 8>, cr: simd<i32, 8>, key: simd<i32, 8>, k: (i32, i32, i32, i32)) -> simd<i32, 8> {
     let zero = std.simd.i32x8.splat(0)
     let full = std.simd.i32x8.splat(255)
@@ -595,9 +595,9 @@ priv fn omt_rgba8(y: simd<i32, 8>, cb: simd<i32, 8>, cr: simd<i32, 8>, key: simd
     let red = (luma + cr * std.simd.i32x8.splat(k.0)) >> down
     let green = (luma - cb * std.simd.i32x8.splat(k.1) - cr * std.simd.i32x8.splat(k.2)) >> down
     let blue = (luma + cb * std.simd.i32x8.splat(k.3)) >> down
-    std.simd.i32x8.max(std.simd.i32x8.min(red, full), zero)
-        | (std.simd.i32x8.max(std.simd.i32x8.min(green, full), zero) << std.simd.i32x8.splat(8))
-        | (std.simd.i32x8.max(std.simd.i32x8.min(blue, full), zero) << down)
+    freemix.types.i32x8_max(freemix.types.i32x8_min(red, full), zero)
+        | (freemix.types.i32x8_max(freemix.types.i32x8_min(green, full), zero) << std.simd.i32x8.splat(8))
+        | (freemix.types.i32x8_max(freemix.types.i32x8_min(blue, full), zero) << down)
         | (key << std.simd.i32x8.splat(24))
 }
 
@@ -644,7 +644,7 @@ priv fn vmx_codes_line(planes: Vec<Vec<i32>>, from: u64, half: u64, w: u64, mut 
 }
 
 /// Ten bits of alpha as sixteen, so that all ones stay all ones.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn omt_full_key(ten: u64) -> u64 { (ten << 6) | (ten >> 4) }
 
 /// Bands one worker takes at a time.

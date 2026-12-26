@@ -48,10 +48,10 @@ test "daemon: loopback HTTP ControlApi mutates real authority and persists on ma
                 DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()),
                 StaticTokens(opts.keys), PublicTokens,
                 freemix.api.ControlApiLive,
-                freemix.api.ControlApi.App,
+                freemix.api.ControlApi.Http.App,
             } {
                 provide { http.Call.Loopback } {
-                    let client = freemix.api.ControlApi.Client { base: "http://local" }
+                    let client = freemix.api.ControlApi.Http.Client { base: "http://local" }
                     let operator_header = Option<str>.Some("Bearer test-operator-token".clone())
                     let viewer_header = Option<str>.Some("Bearer test-viewer-token".clone())
                     let status = client.status(operator_header.clone())?
@@ -193,7 +193,7 @@ test "daemon: restart separates anonymous HTTP commands and replays explicit ret
         let options = daemon_options(root)?
         let config = control_config_for(options, ready.project)
         let auth = Option<str>.Some("Bearer test-operator-token")
-        let client = freemix.api.ControlApi.Client { base: "http://local" }
+        let client = freemix.api.ControlApi.Http.Client { base: "http://local" }
         let cut = freemix.api.ApiCutRequest { idempotency_key: .Some("take-a"), expected_revision: .Some(1) }
         provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
             for generation in 0..2 {
@@ -201,7 +201,7 @@ test "daemon: restart separates anonymous HTTP commands and replays explicit ret
                 provide {
                     DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()),
                     StaticTokens(options.keys), PublicTokens,
-                    freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+                    freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
                 } {
                     provide { http.Call.Loopback } {
                         let selection = client.switch_preview(freemix.api.ApiPreviewRequest { input: 3 + generation }, auth)?

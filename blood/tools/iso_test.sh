@@ -33,12 +33,16 @@ for rel in "${PKGS[@]}"; do
   mkdir -p "$dest"
   rsync -a --delete --exclude '.blood' "$SRC/$rel/" "$dest/"
 done
-cat > "$BASE/workspace.blood" <<'WSEOF'
+# `tls` has its rights either from its own Dep line or from a grant; the compiler refuses both at once.
+tls='        Grant { via: ["http", "tls"], caps: [.Fs] }'
+if grep -qs 'name: "tls"' "$BASE"/*/*/package.blood; then tls=""; fi
+cat > "$BASE/workspace.blood" <<WSEOF
 Workspace {
+$(grep 'toolchain:' "$SRC/workspace.blood")
     members: ["pkgs/*", "apps/*"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
+$tls
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

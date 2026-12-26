@@ -113,7 +113,7 @@ test "web tally: the daemon's server pushes cuts, sends a stalled page only the 
         provide { PipeNet, PipePoll } {
             let callers = std.sync.Shared.new_mutex<Vec<Caller>>(Vec.new_linear<Caller>())
             defer hang_up(move callers)
-            provide { WebBrowsers(callers), freemix.api.TokenAuthenticator.Memory(wt_tokens()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+            provide { WebBrowsers(callers), freemix.api.TokenAuthenticator.Memory(wt_tokens()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
                 freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable,
                 freemix.ingress.Editors.Unavailable, freemix.gateway.TallyDesk.Live, freemix.gateway.WebPreviews.Off } {
                 provide { freemix.gateway.PairedBrowser } {

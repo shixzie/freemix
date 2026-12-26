@@ -133,7 +133,7 @@ priv fn omt_yuv(v: OmtVideoFrame, x: u64, y: u64) -> OmtYuv {
 }
 
 /// What one pair's chroma adds to red, green and blue, in 1/65536 steps.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn omt_put_pixel(mut out: Vec<u8>, at: u64, luma: i32, red: i32, green: i32, blue: i32, a: u8) {
     let y = (luma - 16) * 76_309 + 32_768
     out[at] = omt_clip((y + red) >> 16)
@@ -142,7 +142,7 @@ priv fn omt_put_pixel(mut out: Vec<u8>, at: u64, luma: i32, red: i32, green: i32
     out[at + 3] = a
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn omt_clip(v: i32) -> u8 { if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() } }
 
 /// Red of Cr, green of Cb and of Cr, blue of Cb, in 1/65536 steps.

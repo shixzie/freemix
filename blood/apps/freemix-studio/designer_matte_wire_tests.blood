@@ -20,7 +20,7 @@ test "designer matte: saves go through the designer's guarded queue and stop on 
     designer_matte_send(mut rival, save)
     let theirs = data.clone()
     theirs.view.revision = 20
-    if theirs.layout is .Some(held) { held.revision = 20; theirs.layout = .Some(held.clone()) }
+    if theirs.layout is .Some(was) { let held = was.clone(); held.revision = 20; theirs.layout = .Some(move held) }
     designer_sync(mut rival, theirs, 1)
     assert designer_next(mut rival, theirs, 5_000_000).is_none() && rival.pending.is_empty()
     data.view.locked_inputs = [4]

@@ -43,13 +43,13 @@ pub fn ColorPipeline.new(
     }
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn pipeline_decode_component(transfer: freemix.types.TransferFunction, encoded: f32) -> f32 fails { TransferError } {
     let decoded = decode_transfer(transfer, encoded)?
     if transfer == freemix.types.TransferFunction.Pq { decoded * 100.0 } else { decoded }
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn pipeline_encode_component(transfer: freemix.types.TransferFunction, linear: f32) -> f32 fails { TransferError } {
     let input = if transfer == freemix.types.TransferFunction.Pq { linear / 100.0 } else { linear }
     encode_transfer(transfer, input)?

@@ -18,18 +18,18 @@ pub struct Cdl {
 
 pub fn Cdl.neutral() -> Cdl { Cdl { slope: [1.0; 3], offset: [0.0; 3], power: [1.0; 3], saturation: 1.0 } }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn cdl_clamp(v: f64) -> f64 { if v > 1.0 { 1.0 } else if v > 0.0 { v } else { 0.0 } }
 
 /// Slope, offset and power of channel `i`.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn Cdl.sop(c: Cdl, i: u64, value: f64, clamped: bool) -> f64 {
     let v = value * c.slope[i] + c.offset[i]
     if clamped { v = cdl_clamp(v) }
     if v <= 0.0 || c.power[i] == 1.0 { v } else { std.f64.pow(v, c.power[i]) }
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn Cdl.saturate(c: Cdl, rgb: [f64; 3], clamped: bool) -> [f64; 3] {
     if c.saturation == 1.0 { return rgb }
     let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
@@ -122,7 +122,7 @@ priv fn cdl_numbers(text: str, count: u64, at: u64, field: str, low: i32, high: 
     let out: Vec<i32> = []
     for word in words {
         let v = std.num.parse_f64(word) catch { _ => fail CdlFileError.BadNumbers { at } }
-        if !std.f64.is_finite(v) { fail CdlFileError.BadNumbers { at } }
+        if !freemix.types.f64_is_finite(v) { fail CdlFileError.BadNumbers { at } }
         let scaled = v * DEPTH_UNIT.to_f64()
         if scaled < low.to_f64() - 0.5 || scaled > high.to_f64() + 0.5 { fail CdlFileError.OutOfRange { field: field.clone() } }
         let whole = std.f64.floor(scaled + 0.5)

@@ -5,7 +5,7 @@ namespace freemix_studio_main
 /// 2 usage error.
 pub fn main() -> u8 needs { std.sys.Host } {
     if provide { freemix.vetting.VetSys } { try_input_command(std.os.args()) } is .Some(code) { return code }
-    provide { std.os.Libc, std.sys.ProcSys } { provide { freemix.vetting.FileTrial.Live(freemix.vetting.vet_launch()) } {
+    provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys } { provide { freemix.vetting.FileTrial.Live(freemix.vetting.vet_launch()) } {
             let args: Vec<str> = std.os.args()
             let bundled = false
             if std.os.target() is .MacOs && finder_launch(args) {
@@ -63,7 +63,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                         } else if opts.project is .Some(project) {
                             // Raw memory is handed out only here and below, for the producer's
                             // audio devices of the Outputs window.
-                            provide { std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, OutputKit, StudioWords.Loaded(studio_speech(guide_files_for(opts.language.is_some(), opts.language_tag, opts.locale_dir, true), guidance_start(opts.language).language)),
+                            provide { std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.tasks.PoolTasks, OutputKit, StudioWords.Loaded(studio_speech(guide_files_for(opts.language.is_some(), opts.language_tag, opts.locale_dir, true), guidance_start(opts.language).language)),
                                 ProjectPanelKit, RejoinAlertKit, KeyKit, freemix.desktop.AppKit } {
                                 provide { freemix.process.Processes.Posix, DaemonDoor.Live(std.sys.Env.var("HOME") ?? "") } { run_supervised(opts, project) }
                             }

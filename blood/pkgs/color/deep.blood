@@ -53,8 +53,8 @@ priv fn DeepReader.pair(d: DeepReader, light: bool, m: LaneMatrix, line: [u8], a
     let q = std.bytes.load_u32_le(line, a + 4)
     let r = std.bytes.load_u32_le(line, b)
     let s = std.bytes.load_u32_le(line, b + 4)
-    let v = std.simd.i32x8.from_array([(p & 0xffff).to_i32(), (p >> 16).to_i32(), (q & 0xffff).to_i32(), (q >> 16).to_i32(),
-        (r & 0xffff).to_i32(), (r >> 16).to_i32(), (s & 0xffff).to_i32(), (s >> 16).to_i32()]).to_f32()
+    let v = freemix.types.i32x8_to_f32(std.simd.i32x8.from_array([(p & 0xffff).to_i32(), (p >> 16).to_i32(), (q & 0xffff).to_i32(), (q >> 16).to_i32(),
+        (r & 0xffff).to_i32(), (r >> 16).to_i32(), (s & 0xffff).to_i32(), (s >> 16).to_i32()]))
     if !d.yuv {
         return d.finish2(light, m, (v - lanes(d.black)) * lanes(d.unit), lane_each(v, 3) * lanes(1.0 / 65535.0))
     }

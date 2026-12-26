@@ -313,7 +313,7 @@ priv fn lobby_source() -> Source needs { freemix.process.Processes } fails { fre
 
 /// The lobby mode: the socket goes to the daemon's worker, on its own thread.
 priv fn lobby_main(options: Options, mut http: HttpSide, move fd: std.os.Fd, port: u16) -> u8
-    needs { std.os.Libc, std.sys.ProcSys, freemix.process.Processes, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    needs { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.process.Processes, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let ending = std.sync.Atomic.new(false)
     let raw = std.os.into_raw(move fd)
     let returns = freemix.guest_media.ReturnDesk.new()
@@ -322,7 +322,7 @@ priv fn lobby_main(options: Options, mut http: HttpSide, move fd: std.os.Fd, por
 }
 
 priv fn lobby_rooms(options: Options, mut http: HttpSide, raw: i32, port: u16, ending: std.sync.Atomic<bool>, returns: freemix.guest_media.ReturnDesk) -> u8
-    needs { std.os.Libc, std.sys.ProcSys, freemix.process.Processes, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    needs { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.process.Processes, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } { provide { freemix.guest_media.GuestReturns.On(returns), freemix.guest_media.GuestRtc.Live } {
         scope {
             let worker = fork {

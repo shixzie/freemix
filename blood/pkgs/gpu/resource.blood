@@ -173,17 +173,17 @@ pub fn GpuBufferUsage.known_mask() -> u32 {
 }
 
 /// Validated allocation alignment helpers (power-of-two, checked, never wrapping).
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn gpu_align_up(value: u64, align: u64) -> Option<u64> {
     gpu.align_up_u64(value, align)
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn gpu_is_pow2(value: u64) -> bool {
     gpu.is_pow2_u64(value)
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn gpu_align_is_valid(align: u64) -> bool {
     gpu.is_pow2_u64(align)
 }
@@ -201,7 +201,7 @@ pub fn gpu_size_class_bytes(bytes: u64) -> u64 {
 }
 
 /// Checked `a + b <= limit` budget predicate without wrapping.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn gpu_budget_fits(a: u64, b: u64, limit: u64) -> bool {
     if b > limit { return false }
     a <= limit - b
@@ -524,7 +524,7 @@ pub enum GpuResourceState {
 /// Legal state-transition table. Each resource starts `Undefined`; `Present` is a terminal
 /// swapchain state that may only retire back to `Undefined`; internal states freely transition
 /// between one another; only a rendered image may be presented.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn GpuResourceState.can_transition(from: GpuResourceState, to: GpuResourceState) -> bool {
     if from == to { return true }
     match from {

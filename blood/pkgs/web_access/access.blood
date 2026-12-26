@@ -352,7 +352,7 @@ pub layer WebAccess.Live(seed: WebAccessSeed): WebAccess needs { std.sys.Fs, std
     }
 
     fn redeem(code: str, name: str, client: str) -> NewDevice fails { PairRefusal } {
-        state.with_try { mut s => redeem_device(mut s, code, name, client)? }
+        state.with { mut s => redeem_device(mut s, code, name, client)? }
     }
 
     fn manage(action: freemix.protocol.WebAccessAction) -> freemix.server.WebAccessAnswer {

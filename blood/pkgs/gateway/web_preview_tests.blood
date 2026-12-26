@@ -121,7 +121,7 @@ priv fn wp_send(server: http.TestServer, jar: str, body: str) -> http.TestRes ne
 
 test "web title preview: an editor sees the draft and neither the title nor the show changes" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
-        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable,
         TallyDesk.Live, WebPreviews.Live, ScriptedPreviews } {
         provide { PairedBrowser, BrowserPreviews } { provide { http.Exchange.FromApp } {
@@ -169,7 +169,7 @@ test "web title preview: an editor sees the draft and neither the title nor the 
 
 test "web title preview: roles, sites, stale pages, bad values and floods are refused before any drawing" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
-        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable,
         TallyDesk.Live, WebPreviews.Live, ScriptedPreviews } {
         provide { PairedBrowser, BrowserPreviews } { provide { http.Exchange.FromApp } {

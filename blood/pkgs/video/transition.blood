@@ -417,6 +417,7 @@ fn floor_i64(x: f64) -> i64 {
     std.f64.floor(x).to_i64()
 }
 
+@inline(always)
 fn texel_u8(frame: FrameBuffer, x: i64, y: i64, seam: TexelSeam) -> [u8; 4] {
     let px = x
     if seam == .Left {

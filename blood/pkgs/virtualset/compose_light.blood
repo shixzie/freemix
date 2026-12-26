@@ -35,10 +35,10 @@ pub fn LightSource.sparse(input: freemix.types.InputId, width: u64, height: u64,
     move s
 }
 
-@inline
+@inline(always)
 priv fn light_texel(s: LightSource, x: u64, y: u64) -> simd<f32, 4> { std.simd.f32x4.load_slice(s.pixels, (y * s.width + x) * 4) }
 
-@inline
+@inline(always)
 priv fn light_between(a: simd<f32, 4>, b: simd<f32, 4>, t: f32) -> simd<f32, 4> { a + (b - a) * std.simd.f32x4.splat(t) }
 
 /// `shade` for a layer whose key is its alpha.
@@ -180,7 +180,7 @@ pub fn LightPlan.draw(l: LightPlan, sources: [LightSource], from: u64, mut band:
     }
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn light_over(mut band: [f32], i: u64, s: simd<f32, 4>) {
     if s.lane(3) > 0.0 {
         let keep = std.simd.f32x4.splat(1.0 - s.lane(3))

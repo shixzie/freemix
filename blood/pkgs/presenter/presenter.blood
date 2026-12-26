@@ -95,13 +95,13 @@ pub layer Presenter.Live: Presenter needs { Stage } {
     defer close_core(move state)
 
     fn start(outputs: Vec<freemix.io.DisplayOutputConfig>) fails { PresenterError } {
-        state.with_try(|mut c: Core| -> () { core_start(mut c, outputs)? })
+        state.with(|mut c: Core| -> () { core_start(mut c, outputs)? })
     }
     fn enable() fails { PresenterError } {
-        state.with_try(|mut c: Core| -> () { core_enable(mut c)? })
+        state.with(|mut c: Core| -> () { core_enable(mut c)? })
     }
     fn replace_slots(slots: DisplaySlots) fails { PresenterError } {
-        state.with_try(|mut c: Core| -> () {
+        state.with(|mut c: Core| -> () {
             if !c.started { fail PresenterError.NotStarted }
             let all: Vec<freemix.io.DisplayOutputConfig> = []
             for slot in slots.entries {
@@ -114,15 +114,15 @@ pub layer Presenter.Live: Presenter needs { Stage } {
         })
     }
     fn configure(output: u64, config: freemix.io.DisplayOutputConfig) fails { PresenterError } {
-        state.with_try(|mut c: Core| -> () { core_configure(mut c, output, .Some(config.clone()))? })
+        state.with(|mut c: Core| -> () { core_configure(mut c, output, .Some(config.clone()))? })
     }
     fn revoke(output: u64) fails { PresenterError } {
-        state.with_try(|mut c: Core| -> () { core_configure(mut c, output, .None)? })
+        state.with(|mut c: Core| -> () { core_configure(mut c, output, .None)? })
     }
     fn poll(now_ms: u64) -> PollReport { state.with { mut c => core_poll(mut c, now_ms) } }
     fn routes() -> Vec<Route> { state.with { mut c => core_routes(c) } }
     fn present(output: u64, source: freemix.io.DisplayOutputSource, frame: freemix.types.RawVideo) fails { PresenterError } {
-        state.with_try(|mut c: Core| -> () { core_present(mut c, output, source, frame)? })
+        state.with(|mut c: Core| -> () { core_present(mut c, output, source, frame)? })
     }
     fn blank(output: u64, source: freemix.io.DisplayOutputSource) {
         state.with { mut c =>

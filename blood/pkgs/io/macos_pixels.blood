@@ -12,7 +12,7 @@ priv fn compact_bgra(mut pixels: [u8], meta: MacFrameMetadata) -> bool {
         let end = src + meta.width * 4
         while src + 16 <= end {
             let v = std.simd.u8x16.load(pixels, src)
-            least = std.simd.u8x16.min(least, v)
+            least = freemix.types.u8x16_min(least, v)
             std.simd.u8x16.swizzle(v, order).store(mut pixels, dst)
             src += 16
             dst += 16

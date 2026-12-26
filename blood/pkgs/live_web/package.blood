@@ -5,6 +5,6 @@ Package {
     ffi: Ffi {}
     deps: [
         Dep { name: "freemix.catalog" }
-        Dep { name: "freemix.network" }
+        Dep { name: "freemix.network", caps: [.Fs] }
     ]
 }

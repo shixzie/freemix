@@ -840,16 +840,16 @@ pub layer Sinks.Live(move config: SinkConfig): Sinks
     defer end_sinks(state)
 
     fn probe() -> SinkCaps fails { SinkError } {
-        state.with_try { mut t => caps_of(mut t, config, dir)? }
+        state.with { mut t => caps_of(mut t, config, dir)? }
     }
 
     fn open(spec: SinkSpec) -> SinkHandle fails { SinkError } {
-        state.with_try { mut t => open_sink(mut t, config, dir, spec)? }
+        state.with { mut t => open_sink(mut t, config, dir, spec)? }
     }
 
     fn push(handle: SinkHandle, rgba: [u8], master: [f32]) -> PushOutcome fails { SinkError } {
         let now = std.sys.Clock.now()
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = index_of(t, handle)?
             start_dates(mut t, i)
             push_tick(mut t.sinks[i], rgba, master, now)?
@@ -903,11 +903,11 @@ pub layer Sinks.Live(move config: SinkConfig): Sinks
 
     fn status(handle: SinkHandle) -> SinkStatus fails { SinkError } {
         let now = std.sys.Clock.now()
-        state.with_try { mut t => status_of(t.sinks[index_of(t, handle)?], now) }
+        state.with { mut t => status_of(t.sinks[index_of(t, handle)?], now) }
     }
 
     fn log(handle: SinkHandle) -> str fails { SinkError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = index_of(t, handle)?
             if t.sinks[i].ended { return t.sinks[i].log.clone() }
             match (try freemix.process.Processes.stderr(t.sinks[i].proc)) {
@@ -919,7 +919,7 @@ pub layer Sinks.Live(move config: SinkConfig): Sinks
 
     fn stop(handle: SinkHandle) fails { SinkError } {
         let now = std.sys.Clock.now()
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = index_of(t, handle)?
             if !t.sinks[i].stopping {
                 t.sinks[i].stopping = true
@@ -934,7 +934,7 @@ pub layer Sinks.Live(move config: SinkConfig): Sinks
     }
 
     fn abort(handle: SinkHandle) fails { SinkError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = index_of(t, handle)?
             kill_sink(mut t.sinks[i], .Aborted)
         }
@@ -942,7 +942,7 @@ pub layer Sinks.Live(move config: SinkConfig): Sinks
 
     fn reap(handle: SinkHandle) -> SinkReport fails { SinkError } {
         let now = std.sys.Clock.now()
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = index_of(t, handle)?
             if !t.sinks[i].ended { fail SinkError.StillActive { id: handle.id } }
             let outputs: Vec<str> = []

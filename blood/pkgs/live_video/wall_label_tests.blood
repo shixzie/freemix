@@ -61,7 +61,8 @@ priv fn wall_picture(mut cache: Cache, name: str) -> freemix.types.RawVideo fail
 priv fn wall_at(f: freemix.types.RawVideo, x: u64, y: u64) -> u8 { f.data[(y * 256 + x) * 4] }
 
 test "wall label: project faces spell names the bitmap face cannot" {
-    let f = wall_picture(mut wall_cache([0x4EAC, 0x6771])?, "東京")?
+    let cache = wall_cache([0x4EAC, 0x6771])?
+    let f = wall_picture(mut cache, "東京")?
     // 11 px text: the baseline falls on row 12, and letters start at 14 and 21.
     assert wall_at(f, 15, 10) == 255 && wall_at(f, 22, 10) == 255 && wall_at(f, 20, 10) == 0
     assert wall_at(f, 15, 4) == 0 && wall_at(f, 15, 13) == 0 && wall_at(f, 28, 10) == 0
@@ -69,7 +70,8 @@ test "wall label: project faces spell names the bitmap face cannot" {
     assert wall_at(f, 5, 5) == 255 && f.data[(5 * 256 + 5) * 4 + 1] == 0
     assert f.data != wall_picture(mut Cache.new(), "東京")?.data
     // A long name stops short of the cell's edge.
-    let long = wall_picture(mut wall_cache([0x4EAC, 0x6771])?, "東京東京東京東京東京東京東京東京東京東京東京東京")?
+    let fresh = wall_cache([0x4EAC, 0x6771])?
+    let long = wall_picture(mut fresh, "東京東京東京東京東京東京東京東京東京東京東京東京")?
     for y in 2u64..15u64 {
         assert wall_at(long, 126, y) == 0 && wall_at(long, 127, y) == 0
     }
@@ -78,16 +80,19 @@ test "wall label: project faces spell names the bitmap face cannot" {
 test "wall label: ASCII never changes with fonts, and accents work without them" {
     let every: Vec<u64> = []
     for ch in 32u64..127u64 { every.push(ch) }
-    assert wall_picture(mut wall_cache(every)?, "CAM 1")?.data == wall_picture(mut Cache.new(), "CAM 1")?.data
+    let cache = wall_cache(every)?
+    assert wall_picture(mut cache, "CAM 1")?.data == wall_picture(mut Cache.new(), "CAM 1")?.data
     let bare = wall_picture(mut Cache.new(), "Café")?
     assert bare.data != wall_picture(mut Cache.new(), "Cafe")?.data
     assert bare.data == wall_picture(mut Cache.new(), "Cafe\u{301}")?.data
     // A project face without the accent leaves it to the bitmap face.
-    assert wall_picture(mut wall_cache([0x6771])?, "Café")?.data == bare.data
+    let plain = wall_cache([0x6771])?
+    assert wall_picture(mut plain, "Café")?.data == bare.data
     // The clean program never carries a label.
     let show = test_show()
     show.inputs[0].name = "東京"
-    let clean = render(mut wall_cache([0x4EAC, 0x6771])?, show, mv_project(mv_plain([mv_input(1)])), [], .Program, 128, 72)?
+    let named = wall_cache([0x4EAC, 0x6771])?
+    let clean = render(mut named, show, mv_project(mv_plain([mv_input(1)])), [], .Program, 128, 72)?
     assert clean.data == render(mut Cache.new(), test_show(), mv_project(mv_plain([mv_input(1)])), [], .Program, 128, 72)?.data
 }
 

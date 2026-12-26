@@ -152,7 +152,7 @@ pub fn control_submit(
     caller: freemix.ingress.CallerContext,
     cmd: freemix.protocol.CommandMessage,
 ) -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.ingress.AuthorityError } {
-    state.with_try { mut core =>
+    state.with { mut core =>
         let now_ms = core.now_ms
         control_submit_at(mut core, caller, cmd, now_ms)?
     }

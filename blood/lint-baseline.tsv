@@ -4,58 +4,21 @@
 1	assertless_test	apps/freemix-studio/guide_author_tests.blood	freemix_studio_main.author guides: before a session every reason is a whole sentence in both languages
 1	assertless_test	apps/freemix-studio/guide_author_tests.blood	freemix_studio_main.author guides: every action and field has one complete entry in both languages
 1	assertless_test	apps/freemixd/vetting_tests.blood	freemixd_main.vetting: the child reads each kind to its end, whatever is in it
-1	assertless_test	pkgs/automation/osc_hostile_tests.blood	freemix.automation.hostile: 20000 OSC patterns and packets of nothing but bundles stay cheap
-1	assertless_test	pkgs/capture_node/relay_hostile_tests.blood	freemix.capture_node.hostile: 20000 damaged messages between a capture node and the studio are read or refused
-1	assertless_test	pkgs/color/lut_hostile_tests.blood	freemix.color.hostile: 12000 damaged LUT and CDL files are read or refused
 1	assertless_test	pkgs/data/bombs_hostile_tests.blood	freemix.data.hostile: 50000 damaged payloads become tables or a refusal
-1	assertless_test	pkgs/data/bombs_hostile_tests.blood	freemix.data.hostile: feeds with megabytes in an item or tens of thousands of items end at a limit
-1	assertless_test	pkgs/data/bombs_hostile_tests.blood	freemix.data.hostile: html bombs cost their length, and spans reserve nothing
 1	assertless_test	pkgs/data/files_hostile_tests.blood	freemix.data.hostile: a few bytes of a sheet cannot stand for gigabytes of table
-1	assertless_test	pkgs/data/files_hostile_tests.blood	freemix.data.hostile: a view, a trigger or a virtual table under the wanted name is never run
-1	assertless_test	pkgs/data/sources_hostile_tests.blood	freemix.data.hostile: 10000 damaged workbooks are read or refused, whether the package or a sheet is broken
-1	assertless_test	pkgs/data/sources_hostile_tests.blood	freemix.data.hostile: 20000 damaged dates, numbers and paths are read or refused
-1	assertless_test	pkgs/data/sources_hostile_tests.blood	freemix.data.hostile: 24000 damaged tables and feeds are read or refused inside their limits
 1	assertless_test	pkgs/data/streams_hostile_tests.blood	freemix.data.hostile: 10000 damaged SQLite files are read or refused inside their limits
 1	assertless_test	pkgs/data/zoom_tests.blood	freemix.data.hostile: 20,000 damaged zoom chats and hooks end in rows or a refusal
-1	assertless_test	pkgs/devices/screen_live_hostile_tests.blood	freemix.devices.hostile: a window title with a backslash before any characters is read
-1	assertless_test	pkgs/discovery/announce_hostile_tests.blood	freemix.discovery.hostile: 20000 damaged messages of the announcing tool give a state and never a trap
 1	assertless_test	pkgs/engine/feed_catalogue_tests.blood	freemix.engine.bus feed: scenes under Preview are followed and layer edits cannot expose a closed input
 1	assertless_test	pkgs/engine/secondary_tests.blood	freemix.engine.secondary: a closed Preview cannot go live and a referenced wall cannot lose its feed
-1	assertless_test	pkgs/gateway/forms_hostile_tests.blood	freemix.gateway.hostile: 24000 damaged forms of a browser are read or refused
-1	assertless_test	pkgs/live_source/probe_hostile_tests.blood	freemix.live_source.hostile: 20000 damaged reports of ffprobe about a peer's stream are read
 1	assertless_test	pkgs/live_web/request_tests.blood	freemix.live_web.parsing never traps on arbitrary bytes
 1	assertless_test	pkgs/network/omt_peer_tests.blood	freemix.network.omt peer: random bytes never trap the framing or the decoder
 1	assertless_test	pkgs/network/packets_hostile_tests.blood	freemix.network.hostile: 12000 damaged HLS playlists are read or refused
-1	assertless_test	pkgs/observability/redact_hostile_tests.blood	freemix.observability.hostile: a known secret that begins with another one goes whole
-1	assertless_test	pkgs/persistence/persistence_hostile_tests.blood	freemix.persistence.hostile: 8000 journals with a right checksum over damaged records are read or refused
-1	assertless_test	pkgs/playback/playlists_hostile_tests.blood	freemix.playback.hostile: 20000 damaged M3U playlists are read or refused
-1	assertless_test	pkgs/presentations/presentations_hostile_tests.blood	freemix.presentations.hostile: 2000 decks with damaged markup are read or refused
 1	assertless_test	pkgs/presentations/presentations_tests.blood	freemix.presentations.malformed zip and presentation bytes never trap
-1	assertless_test	pkgs/sip/readers_hostile_tests.blood	freemix.sip.hostile: 20000 damaged challenges, addresses and sound descriptions are read or refused
-1	assertless_test	pkgs/sip/sip_hostile_tests.blood	freemix.sip.hostile: 10000 damaged streams never keep more than one message and end when they are broken
-1	assertless_test	pkgs/sip/sip_hostile_tests.blood	freemix.sip.hostile: 20000 damaged descriptions of sound, addresses, challenges and digits are read or refused
-1	assertless_test	pkgs/social/irc_hostile_tests.blood	freemix.social.hostile: 20000 damaged chat lines are read or dropped
 1	assertless_test	pkgs/social/platforms_hostile_tests.blood	freemix.social.hostile: 20000 damaged answers of YouTube, Bluesky and Facebook are read or refused
 1	assertless_test	pkgs/social/platforms_hostile_tests.blood	freemix.social.hostile: an answer of a million brackets is refused before the stack is used up
 1	assertless_test	pkgs/titles/movies_hostile_tests.blood	freemix.titles.hostile: 3000 damaged Photoshop documents become titles or are refused
 1	assertless_test	pkgs/titles/movies_hostile_tests.blood	freemix.titles.hostile: 6000 damaged XAML titles are imported or refused
-1	assertless_test	pkgs/titles/titles_hostile_tests.blood	freemix.titles.hostile: 4000 damaged drawings are imported and drawn, or refused
-1	assertless_test	pkgs/titles/titles_hostile_tests.blood	freemix.titles.hostile: 6000 damaged fonts are read and set, or refused
 1	assertless_test	pkgs/video/photo_decode_tests.blood	freemix.video.photo decode: random damage never traps
-1	assertless_test	pkgs/wasm/wasm_hostile_tests.blood	freemix.wasm.hostile: 10,000 damaged code sections
-1	assertless_test	pkgs/wasm/wasm_hostile_tests.blood	freemix.wasm.hostile: 10,000 damaged custom sections
-1	assertless_test	pkgs/wasm/wasm_hostile_tests.blood	freemix.wasm.hostile: 10,000 damaged data counts
-1	assertless_test	pkgs/wasm/wasm_hostile_tests.blood	freemix.wasm.hostile: 10,000 damaged data sections
-1	assertless_test	pkgs/wasm/wasm_hostile_tests.blood	freemix.wasm.hostile: 10,000 damaged element sections
-1	assertless_test	pkgs/wasm/wasm_hostile_tests.blood	freemix.wasm.hostile: 10,000 damaged export sections
-1	assertless_test	pkgs/wasm/wasm_hostile_tests.blood	freemix.wasm.hostile: 10,000 damaged function sections
-1	assertless_test	pkgs/wasm/wasm_hostile_tests.blood	freemix.wasm.hostile: 10,000 damaged global sections
-1	assertless_test	pkgs/wasm/wasm_hostile_tests.blood	freemix.wasm.hostile: 10,000 damaged import sections
-1	assertless_test	pkgs/wasm/wasm_hostile_tests.blood	freemix.wasm.hostile: 10,000 damaged memory sections
-1	assertless_test	pkgs/wasm/wasm_hostile_tests.blood	freemix.wasm.hostile: 10,000 damaged start sections
-1	assertless_test	pkgs/wasm/wasm_hostile_tests.blood	freemix.wasm.hostile: 10,000 damaged table sections
-1	assertless_test	pkgs/wasm/wasm_hostile_tests.blood	freemix.wasm.hostile: 10,000 damaged type sections
-1	assertless_test	pkgs/wasm/wasm_hostile_tests.blood	freemix.wasm.hostile: 20,000 damaged WAT texts are refused or make a module that loads
 1	banned_knob_name	apps/freemix-studio/args.blood	freemix_studio_main.with_session_token
 1	banned_knob_name	apps/freemix-studio/console.blood	freemix_studio_main.run_console_session
 1	banned_knob_name	pkgs/host/media_jobs.blood	freemix.host.plan_ffprobe
@@ -293,20 +256,16 @@
 1	conditional_assert	pkgs/desktop/desktop_tests.blood	freemix.desktop.offscreen AppKit loop shows authenticated monitors and meters, sends one take and joins workers
 1	conditional_assert	pkgs/desktop/panel_tests.blood	freemix.desktop.the native window lists devices through its own worker
 1	conditional_assert	pkgs/devices/producer_audio_tests.blood	freemix.devices.producer audio: off macOS the native layer opens, refuses with a typed error and closes
+1	conditional_assert	pkgs/devices/screen_live_hostile_tests.blood	freemix.devices.hostile: a window title with a backslash before any characters is read
 1	conditional_assert	pkgs/devices/screenkit_tests.blood	freemix.devices.screenkit: off macOS the native layer opens, refuses with a typed error and closes
 1	conditional_assert	pkgs/discovery/discovery_tests.blood	freemix.discovery.Bonjour answers read-only queries and refuses an impossible service type
 1	conditional_assert	pkgs/discovery/discovery_tests.blood	freemix.discovery.off macOS the Bonjour responder refuses with a typed error
 1	conditional_assert	pkgs/gpu/smoke_tests.blood	freemix.gpu.smoke gpu primitives import
-1	conditional_assert	pkgs/guest_media/containers_hostile_tests.blood	freemix.guest_media.hostile: 20000 damaged IVF, FLV, JPEG and Ogg streams are read or reported
 1	conditional_assert	pkgs/io/io_codec_tests.blood	freemix.io.pipewire pod parser fuzz never traps
-1	conditional_assert	pkgs/io/peers_hostile_tests.blood	freemix.io.hostile: 12000 damaged X11 servers end the capture or give a whole picture
-1	conditional_assert	pkgs/io/peers_hostile_tests.blood	freemix.io.hostile: 20000 damaged D-Bus messages are read or refused, and a portal's conversation ends or goes on
-1	conditional_assert	pkgs/io/peers_hostile_tests.blood	freemix.io.hostile: 20000 damaged PipeWire messages and formats are read or refused
 1	conditional_assert	pkgs/live_source/deep_chain_tests.blood	freemix.live_source.containers: ten bits survive deinterlacing, turning and scaling, and only when they are asked for
 1	conditional_assert	pkgs/live_video/deep_bench_tests.blood	freemix.live_video.deep bench: times each stage of a frame, when asked
 1	conditional_assert	pkgs/live_video/fast_tests.blood	freemix.live_video.1080p timing
 1	conditional_assert	pkgs/live_video/grade_wide_tests.blood	freemix.live_video.grade rows: times a frame of a keyed grade, when asked
-1	conditional_assert	pkgs/live_web/live_web_hostile_tests.blood	freemix.live_web.hostile: 20000 damaged LiveLAN requests are read whole, wait or are refused
 1	conditional_assert	pkgs/metal/metal_tests.blood	freemix.metal.1080p timing
 1	conditional_assert	pkgs/metal/metal_tests.blood	freemix.metal.GPU pixels equal the CPU compositor
 1	conditional_assert	pkgs/metal/metal_tests.blood	freemix.metal.a missing GPU and a rejected shader are typed failures
@@ -322,7 +281,7 @@
 1	conditional_assert	pkgs/network/omt_vmx_tests.blood	freemix.network.omt vmx: random damage never traps the decoder
 1	conditional_assert	pkgs/network/omt_vmx_tests.blood	freemix.network.omt vmx: whole pictures in 16-bit codes hold the reference's samples
 1	conditional_assert	pkgs/network/rtp_tests.blood	freemix.network.rtp: random packets never trap
-1	conditional_assert	pkgs/persistence/persistence_hostile_tests.blood	freemix.persistence.hostile: 6000 damaged project files open as valid projects or are refused
+1	conditional_assert	pkgs/observability/redact_hostile_tests.blood	freemix.observability.hostile: a known secret that begins with another one goes whole
 1	conditional_assert	pkgs/playback/disc_tests.blood	freemix.playback.disc navigation: damaged tables are refused or stay walkable, and never trap
 1	conditional_assert	pkgs/presentations/presentations_tests.blood	freemix.presentations.xml tokenizer and unescape never trap on arbitrary text
 1	conditional_assert	pkgs/presenter/mac_tests.blood	freemix.presenter.hidden native panes describe, fill, paint, pump and restart off screen
@@ -332,10 +291,7 @@
 1	conditional_assert	pkgs/presenter/mac_tests.blood	freemix.presenter.the native presenter starts, polls and stops whatever displays are awake
 1	conditional_assert	pkgs/preset/grade_tests.blood	freemix.preset.property: sibling LUT names have no directory or control bytes
 1	conditional_assert	pkgs/preset/shortcuts_tests.blood	freemix.preset.property: valid keys always satisfy the key validator
-1	conditional_assert	pkgs/record/picture_match_tests.blood	freemix.record.direct delay: a print is the brightness of the picture's cells
-1	conditional_assert	pkgs/session_io/frames_hostile_tests.blood	freemix.session_io.hostile: 20000 damaged WebSocket offers are admitted whole or refused
 1	conditional_assert	pkgs/timecode_ltc/range_tests.blood	freemix.timecode_ltc.ltc: whatever one frame says, the time, its rate and its drop-frame flag wait for the next
-1	conditional_assert	pkgs/titles/titles_hostile_tests.blood	freemix.titles.hostile: drawings that name themselves, nest without end or multiply by reuse stop early
 1	dead	apps/freemix-dsp-host/codec.blood	freemix_dsp_host_main.DSP_HOST_ERR_DUPLICATE_SLOT
 1	dead	apps/freemix-dsp-host/codec.blood	freemix_dsp_host_main.DSP_HOST_ERR_UNKNOWN_MESSAGE
 1	dead	apps/freemix-dsp-host/codec.blood	freemix_dsp_host_main.DspWireDecoder.max_payload_bytes
@@ -2172,7 +2128,6 @@
 1	indexed_for_mut	pkgs/network/webrtc_session.blood	freemix.network.WebrtcSession.finish
 1	indexed_for_mut	pkgs/persistence/project_workflow.blood	freemix.persistence.relink_project
 1	indexed_for_mut	pkgs/persistence/project_workflow.blood	freemix.persistence.template_project
-1	indexed_for_mut	pkgs/replay/state.blood	freemix.replay.save_replay_document
 1	indexed_for_mut	pkgs/replay_io/render.blood	freemix.replay_io.render_video
 1	indexed_for_mut	pkgs/sip/line.blood	freemix.sip.SipLine.expect
 1	indexed_for_mut	pkgs/sip/switch.blood	freemix.sip.SipSwitch.tick
@@ -2185,7 +2140,7 @@
 1	is_and_fallthrough	apps/freemix-studio/clock_desk.blood	freemix_studio_main.clock_page_typed
 1	is_and_fallthrough	apps/freemix-studio/cueboard.blood	freemix_studio_main.cue_board_receive
 1	is_and_fallthrough	apps/freemix-studio/deck_session.blood	freemix_studio_main.DeckSession.act
-2	is_and_fallthrough	apps/freemix-studio/deck_session.blood	freemix_studio_main.deck_accept
+1	is_and_fallthrough	apps/freemix-studio/deck_session.blood	freemix_studio_main.deck_accept
 1	is_and_fallthrough	apps/freemix-studio/designer.blood	freemix_studio_main.designer_planned
 1	is_and_fallthrough	apps/freemix-studio/grade_preview.blood	freemix_studio_main.gp_take
 1	is_and_fallthrough	apps/freemix-studio/highlights_board.blood	freemix_studio_main.hb_typed
@@ -2324,6 +2279,7 @@
 1	large_copy_struct	pkgs/live_source/args.blood	freemix.live_source.Streams
 1	large_copy_struct	pkgs/live_source/images_reel.blood	freemix.live_source.ImagesStatus
 1	large_copy_struct	pkgs/live_source/images_timeline.blood	freemix.live_source.ImageShot
+1	large_copy_struct	pkgs/live_source/images_watch.blood	freemix.live_source.GivenUp
 1	large_copy_struct	pkgs/live_source/screen_live.blood	freemix.live_source.ScreenStatus
 1	large_copy_struct	pkgs/live_source/types.blood	freemix.live_source.SourceStatus
 1	large_copy_struct	pkgs/live_video/key_fill_deep.blood	freemix.live_video.PairRows
@@ -3141,8 +3097,9 @@
 2	needless_clone	apps/freemix-studio/console.blood	freemix_studio_main.studio_overlay_summary
 1	needless_clone	apps/freemix-studio/console.blood	freemix_studio_main.studio_parse_u64_arg
 1	needless_clone	apps/freemix-studio/console.blood	freemix_studio_main.studio_quiet_status_refresh
+1	needless_clone	apps/freemix-studio/console.blood	freemix_studio_main.studio_read_stdin_line
 2	needless_clone	apps/freemix-studio/console.blood	freemix_studio_main.studio_refresh_status
-1	needless_clone	apps/freemix-studio/console.blood	freemix_studio_main.studio_reject_command
+2	needless_clone	apps/freemix-studio/console.blood	freemix_studio_main.studio_reject_command
 9	needless_clone	apps/freemix-studio/console.blood	freemix_studio_main.studio_status_bar
 2	needless_clone	apps/freemix-studio/console.blood	freemix_studio_main.studio_status_failure
 1	needless_clone	apps/freemix-studio/console.blood	freemix_studio_main.studio_write_stdout
@@ -3265,7 +3222,7 @@
 1	needless_clone	pkgs/api/vmix_tcp_tests.blood	freemix.api.tcp_line
 1	needless_clone	pkgs/api/vmix_tests.blood	freemix.api.vMix state rejects invalid references duplicates and input bounds
 1	needless_clone	pkgs/auth/devices.blood	freemix.auth.DeviceRegistry.redeem_issue
-1	needless_clone	pkgs/auth/devices.blood	freemix.auth.DeviceRegistry.request_pairing
+2	needless_clone	pkgs/auth/devices.blood	freemix.auth.DeviceRegistry.request_pairing
 1	needless_clone	pkgs/auth/policy.blood	freemix.auth.Principal.authenticated
 1	needless_clone	pkgs/auth/policy.blood	freemix.auth.Principal.development
 9	needless_clone	pkgs/automation/condition_intent_coalesce_tests.blood	freemix.automation.condition expression and or not compose postfix
@@ -3285,6 +3242,7 @@
 1	needless_clone	pkgs/automation/osc_tests.blood	freemix.automation.osc message exact fixture
 1	needless_clone	pkgs/automation/playlist.blood	freemix.automation.PlaylistRunner.jump
 2	needless_clone	pkgs/automation/playlist.blood	freemix.automation.PlaylistRunner.next
+4	needless_clone	pkgs/automation/playlist.blood	freemix.automation.PlaylistRunner.poll
 2	needless_clone	pkgs/automation/playlist.blood	freemix.automation.PlaylistRunner.previous
 1	needless_clone	pkgs/automation/playlist.blood	freemix.automation.PlaylistRunner.set_enabled
 2	needless_clone	pkgs/automation/playlist.blood	freemix.automation.PlaylistRunner.start
@@ -3352,6 +3310,7 @@
 1	needless_clone	pkgs/capture_node/cameras.blood	freemix.capture_node.assign_cameras
 1	needless_clone	pkgs/capture_node/cameras.blood	freemix.capture_node.camera_smoke
 1	needless_clone	pkgs/capture_node/core.blood	freemix.capture_node.CaptureNodeCore.new
+1	needless_clone	pkgs/capture_node/core.blood	freemix.capture_node.CaptureNodeCore.on_broker_disconnected
 1	needless_clone	pkgs/capture_node/core.blood	freemix.capture_node.CaptureNodeCore.on_broker_line
 1	needless_clone	pkgs/capture_node/core.blood	freemix.capture_node.CaptureNodeCore.stop_with_reason
 3	needless_clone	pkgs/capture_node/core_tests.blood	freemix.capture_node.camera errors clear subscriptions and schedule a bounded reopen
@@ -3439,7 +3398,9 @@
 1	needless_clone	pkgs/clock/registry.blood	freemix.clock.apply_to
 2	needless_clone	pkgs/codec/codec_tests.blood	freemix.codec.audio metadata index discovers checkpoints resumes and evicts
 1	needless_clone	pkgs/codec/codec_tests.blood	freemix.codec.encode args build exact recorder default command
+1	needless_clone	pkgs/color/cdl.blood	freemix.color.read_cdl_file
 1	needless_clone	pkgs/color/grade_deep.blood	freemix.color.DeepGrade.new
+1	needless_clone	pkgs/color/grade_depth_tests.blood	freemix.color.grade depth: pictures without depth are the bytes they were
 1	needless_clone	pkgs/color/grade_rows_tests.blood	freemix.color.grade depth: the basic values alone keep the very bytes of one pixel at a time
 2	needless_clone	pkgs/color/lut_tests.blood	freemix.color.cube chain: compose, bake, curve LUTs, and monotone curve LUT
 1	needless_clone	pkgs/command/command_tests.blood	freemix.command.a fault detail keeps the refusal reason and never goes blank
@@ -3515,8 +3476,10 @@
 1	needless_clone	pkgs/control/types.blood	freemix.control.ControlRefusal.unsupported
 4	needless_clone	pkgs/daemon_arguments/arguments_tests.blood	freemix.daemon_arguments.replay: require positive camera grants, separate roots, a bounded budget and native execution
 1	needless_clone	pkgs/daemon_arguments/arguments_tests.blood	freemix.daemon_arguments.web hostnames and mDNS labels are validated and bounded
+1	needless_clone	pkgs/daemon_arguments/parse.blood	freemix.daemon_arguments.parse_display_output
 2	needless_clone	pkgs/daemon_arguments/types.blood	freemix.daemon_arguments.WebSettings.resolved_state_dir
 1	needless_clone	pkgs/daemon_journal/documents.blood	freemix.daemon_journal.DocumentRegistry.close
+1	needless_clone	pkgs/daemon_journal/documents.blood	freemix.daemon_journal.DocumentRegistry.open
 2	needless_clone	pkgs/daemon_statistics/frame.blood	freemix.daemon_statistics.FramePacingTracker.summary
 1	needless_clone	pkgs/daemon_statistics/linux_host.blood	freemix.daemon_statistics.process_family
 4	needless_clone	pkgs/daemon_statistics/statistics_tests.blood	freemix.daemon_statistics.frame time percentiles use nearest rank and jitter is population stddev
@@ -3680,6 +3643,7 @@
 1	needless_clone	pkgs/engine/authority_tests.blood	freemix.engine.refused command stores rejected receipt without moving revision or events
 1	needless_clone	pkgs/engine/authority_tests.blood	freemix.engine.stale prepared commit fails with StaleAuthority after another commit
 6	needless_clone	pkgs/engine/authority_tests.blood	freemix.engine.transaction applies every command under one revision and rolls back on refusal
+2	needless_clone	pkgs/engine/channel_map_tests.blood	freemix.engine.input padlock: title fields are held while take, playback and off-air still work
 1	needless_clone	pkgs/engine/core_tests.blood	freemix.engine.input lifecycle pause, resume, close, reopen and categories
 2	needless_clone	pkgs/engine/core_tests.blood	freemix.engine.project load and replace keep inputs, scenes, grading and reset history
 1	needless_clone	pkgs/engine/core_tests.blood	freemix.engine.recorder arm, start, stop and desired flag
@@ -3703,7 +3667,7 @@
 3	needless_clone	pkgs/engine/plugin_desk_tests.blood	freemix.engine.plugin desk: every edit is taken back and made again exactly
 1	needless_clone	pkgs/engine/reducer.blood	freemix.engine.add_input_impl
 1	needless_clone	pkgs/engine/reducer.blood	freemix.engine.add_title_impl
-11	needless_clone	pkgs/engine/reducer.blood	freemix.engine.apply_command_body
+12	needless_clone	pkgs/engine/reducer.blood	freemix.engine.apply_command_body
 2	needless_clone	pkgs/engine/reducer.blood	freemix.engine.apply_cue_control
 1	needless_clone	pkgs/engine/reducer.blood	freemix.engine.apply_grade_edit
 1	needless_clone	pkgs/engine/reducer.blood	freemix.engine.apply_set_script
@@ -3761,6 +3725,7 @@
 2	needless_clone	pkgs/graph/validation.blood	freemix.graph.validate_capabilities
 2	needless_clone	pkgs/graph/validation.blood	freemix.graph.validate_edges
 2	needless_clone	pkgs/graph/validation.blood	freemix.graph.validate_inputs
+1	needless_clone	pkgs/guest/lobby.blood	freemix.guest.lobby_run
 1	needless_clone	pkgs/guest/manager.blood	freemix.guest.GuestManager.admit_lobby_guest
 1	needless_clone	pkgs/guest/manager.blood	freemix.guest.GuestManager.create_invitation
 5	needless_clone	pkgs/guest/media_share_tests.blood	freemix.guest.guest screen: a picture passes only under its own permission, input and term
@@ -3921,7 +3886,7 @@
 1	needless_clone	pkgs/model/validation.blood	freemix.model.mark_audio_input_cycles_report
 1	needless_clone	pkgs/model/validation.blood	freemix.model.mark_bus_cycles_report
 2	needless_clone	pkgs/model/validation.blood	freemix.model.mark_scene_cycles_report
-2	needless_clone	pkgs/model/validation.blood	freemix.model.validate_content_report
+3	needless_clone	pkgs/model/validation.blood	freemix.model.validate_content_report
 4	needless_clone	pkgs/model/validation.blood	freemix.model.validate_cue_action_refs
 1	needless_clone	pkgs/model/validation.blood	freemix.model.validate_input_kind_counts
 2	needless_clone	pkgs/model/validation_tests.blood	freemix.model.bus routing cycles are rejected
@@ -3936,6 +3901,7 @@
 8	needless_clone	pkgs/network/rtmp_control.blood	freemix.network.RtmpUserControlEvent.decode
 1	needless_clone	pkgs/network/srt.blood	freemix.network.SrtUrlOptions.parse
 1	needless_clone	pkgs/network/srt_live.blood	freemix.network.SrtLiveLink.receive_script
+1	needless_clone	pkgs/network/srt_session.blood	freemix.network.SrtSession.apply
 1	needless_clone	pkgs/network/srt_stats.blood	freemix.network.srt_error_text
 2	needless_clone	pkgs/network/srt_tests.blood	freemix.network.srt listener caller selection and offer handling
 4	needless_clone	pkgs/network/srt_tests.blood	freemix.network.srt session transitions and retries
@@ -4091,7 +4057,7 @@
 17	needless_clone	pkgs/plugins/plugins_tests.blood	freemix.plugins.supervisor rejects invalid policy, limits, duplicate plugins, and host bridge works
 9	needless_clone	pkgs/plugins/plugins_tests.blood	freemix.plugins.supervisor repeated spawn failures quarantine without spawning a child
 17	needless_clone	pkgs/plugins/process.blood	freemix.plugins.ChildProcess.Memory
-4	needless_clone	pkgs/plugins/supervisor.blood	freemix.plugins.Supervisor.enqueue
+5	needless_clone	pkgs/plugins/supervisor.blood	freemix.plugins.Supervisor.enqueue
 2	needless_clone	pkgs/plugins/supervisor.blood	freemix.plugins.Supervisor.handle_is_live
 1	needless_clone	pkgs/plugins/supervisor.blood	freemix.plugins.Supervisor.host_revision
 2	needless_clone	pkgs/plugins/supervisor.blood	freemix.plugins.Supervisor.host_state
@@ -4110,7 +4076,7 @@
 1	needless_clone	pkgs/plugins/supervisor.blood	freemix.plugins.poll_exit_status
 1	needless_clone	pkgs/plugins/supervisor.blood	freemix.plugins.poll_incoming
 2	needless_clone	pkgs/plugins/supervisor.blood	freemix.plugins.require_index
-9	needless_clone	pkgs/plugins/supervisor.blood	freemix.plugins.spawn_plugin
+10	needless_clone	pkgs/plugins/supervisor.blood	freemix.plugins.spawn_plugin
 5	needless_clone	pkgs/presentations/convert.blood	freemix.presentations.OfficeConverter.locate_in
 9	needless_clone	pkgs/presentations/convert.blood	freemix.presentations.conversion_args
 1	needless_clone	pkgs/presentations/navigation.blood	freemix.presentations.PresentationNavigator.next_section
@@ -4677,7 +4643,7 @@
 1	needless_clone	pkgs/video/image_io_tests.blood	freemix.video.still decode png via image package and raw video conversion
 2	needless_clone	pkgs/virtualset/virtualset_tests.blood	freemix.virtualset.preset store validation and document roundtrip
 1	needless_clone	pkgs/web_access/web_access_tests.blood	freemix.web_access.admin TCP pairs over HTTP and revocation ends the device's live session
-9	needless_clone	pkgs/webui/models_tests.blood	freemix.webui.operator commands toggle opposite desired state
+11	needless_clone	pkgs/webui/models_tests.blood	freemix.webui.operator commands toggle opposite desired state
 12	needless_clone	pkgs/webui/models_tests.blood	freemix.webui.operator gate orders not-live, permission, then replicated state
 16	needless_clone	pkgs/webui/models_tests.blood	freemix.webui.shortcut gate enforces permission, selection, and dynamic gain value
 1	needless_clone	pkgs/webui/reducer_tests.blood	freemix.webui.audio strip edits clamp ranges and reconcile stacked optimistic commands
@@ -4713,7 +4679,6 @@
 1	needless_get_cloned	pkgs/daemon_statistics/linux_text.blood	freemix.daemon_statistics.number_at
 1	needless_get_cloned	pkgs/integration/support.blood	freemix.integration.inject_server_lines
 1	needless_get_cloned	pkgs/studio/titles.blood	freemix.studio.studio_title_relay_untrack
-1	needless_get_cloned	pkgs/transport/server.blood	freemix.transport.tcp_server_step
 1	redundant_is_before_match	pkgs/persistence/lut.blood	freemix.persistence.validate_cube_text
 1	redundant_overflow_wrap	apps/freemixd/surface_midi.blood	freemixd_main.midi_size
 1	redundant_overflow_wrap	apps/freemixd/surface_midi_mac.blood	freemixd_main.midi_notify
@@ -4994,12 +4959,12 @@
 1	silent_catch	apps/freemix-journal-probe/main.blood	freemix_journal_probe.init
 1	silent_catch	apps/freemix-journal-probe/main.blood	freemix_journal_probe.state_after
 1	silent_catch	apps/freemix-plugin-host/session.blood	freemix_plugin_host_main.force_lifecycle
-2	silent_catch	apps/freemix-rejoin-probe/main.blood	freemix_rejoin_probe.probe_run
+1	silent_catch	apps/freemix-rejoin-probe/main.blood	freemix_rejoin_probe.probe_run
 2	silent_catch	apps/freemix-relay-probe/bench.blood	freemix_relay_probe.bench
 1	silent_catch	apps/freemix-relay-probe/main.blood	freemix_relay_probe.number
 1	silent_catch	apps/freemix-relay-probe/main.blood	freemix_relay_probe.watch
 1	silent_catch	apps/freemix-rtc-probe/http.blood	freemix_rtc_probe.accept_one
-3	silent_catch	apps/freemix-rtc-probe/lobby.blood	freemix_rtc_probe.lobby_serve
+1	silent_catch	apps/freemix-rtc-probe/lobby.blood	freemix_rtc_probe.lobby_serve
 2	silent_catch	apps/freemix-rtc-probe/main.blood	freemix_rtc_probe.serve
 2	silent_catch	apps/freemix-screen-probe/main.blood	freemix_screen_probe.record
 6	silent_catch	apps/freemix-screen-probe/main.blood	freemix_screen_probe.virtual_camera
@@ -5087,12 +5052,12 @@
 1	silent_catch	apps/freemix-studio/keymap_page_store.blood	freemix_studio_main.studio_keys_file
 1	silent_catch	apps/freemix-studio/launch.blood	freemix_studio_main.daemon_words
 1	silent_catch	apps/freemix-studio/launch.blood	freemix_studio_main.plan_joined
-2	silent_catch	apps/freemix-studio/launch.blood	freemix_studio_main.supervise_launch
+1	silent_catch	apps/freemix-studio/launch.blood	freemix_studio_main.supervise_launch
 2	silent_catch	apps/freemix-studio/list_board_link.blood	freemix_studio_main.lbl_accept
 1	silent_catch	apps/freemix-studio/list_board_link.blood	freemix_studio_main.lbl_greet
 1	silent_catch	apps/freemix-studio/list_board_link.blood	freemix_studio_main.list_board_link_step
 1	silent_catch	apps/freemix-studio/list_board_link.blood	freemix_studio_main.list_board_worker
-2	silent_catch	apps/freemix-studio/main.blood	freemix_studio_main.run_planned
+1	silent_catch	apps/freemix-studio/main.blood	freemix_studio_main.run_planned
 1	silent_catch	apps/freemix-studio/mapping.blood	freemix_studio_main.studio_problem_detail
 2	silent_catch	apps/freemix-studio/mic_board_link.blood	freemix_studio_main.mic_link_accept
 1	silent_catch	apps/freemix-studio/mic_board_link.blood	freemix_studio_main.mic_link_ask
@@ -5197,16 +5162,13 @@
 1	silent_catch	apps/freemix-tele-probe/main.blood	freemix_tele_probe.change
 1	silent_catch	apps/freemix-tele-probe/main.blood	freemix_tele_probe.edit
 1	silent_catch	apps/freemix-tele-probe/main.blood	freemix_tele_probe.read_orders
-1	silent_catch	apps/freemix-tele-probe/main.blood	freemix_tele_probe.run
 3	silent_catch	apps/freemix-tele-probe/main.blood	freemix_tele_probe.serve
 1	silent_catch	apps/freemix-tele-probe/main.blood	freemix_tele_probe.shown
-1	silent_catch	apps/freemix-vmix-probe/main.blood	freemix_vmix_probe.main
 1	silent_catch	apps/freemix-vmix-probe/vmix_compat_tests.blood	freemix_vmix_probe.vp_also
 1	silent_catch	apps/freemix-vmix-probe/vmix_compat_tests.blood	freemix_vmix_probe.vp_problem
 1	silent_catch	apps/freemix-web-probe/main.blood	freemix_web_probe.change
 1	silent_catch	apps/freemix-web-probe/main.blood	freemix_web_probe.read_orders
 1	silent_catch	apps/freemix-web-probe/main.blood	freemix_web_probe.revision
-1	silent_catch	apps/freemix-web-probe/main.blood	freemix_web_probe.run
 1	silent_catch	apps/freemix-web-probe/main.blood	freemix_web_probe.secret
 3	silent_catch	apps/freemix-web-probe/main.blood	freemix_web_probe.serve
 1	silent_catch	apps/freemix-web-probe/main.blood	freemix_web_probe.shown
@@ -5253,8 +5215,6 @@
 1	silent_catch	apps/freemixd/live_delay_clips.blood	freemixd_main.open_live_clip
 2	silent_catch	apps/freemixd/live_delay_clips.blood	freemixd_main.push_live_clip
 1	silent_catch	apps/freemixd/lut_worker.blood	freemixd_main.end_lut_import
-1	silent_catch	apps/freemixd/main.blood	freemixd_main.run_with_signals
-5	silent_catch	apps/freemixd/main.blood	freemixd_main.serve_approved
 1	silent_catch	apps/freemixd/osc.blood	freemixd_main.osc_fire
 1	silent_catch	apps/freemixd/osc.blood	freemixd_main.osc_open
 1	silent_catch	apps/freemixd/phone_gate.blood	freemixd_main.phone_ask
@@ -6472,7 +6432,6 @@
 1	silent_try_discard	apps/freemixd/delivery.blood	freemixd_main.withdraw_publications
 1	silent_try_discard	apps/freemixd/direct_match.blood	freemixd_main.match_drop
 1	silent_try_discard	apps/freemixd/driver.blood	freemixd_main.close_feed
-1	silent_try_discard	apps/freemixd/encode.blood	freemixd_main.finalizers
 1	silent_try_discard	apps/freemixd/encode.blood	freemixd_main.finish_segment
 2	silent_try_discard	apps/freemixd/encode.blood	freemixd_main.service_outputs
 2	silent_try_discard	apps/freemixd/encode.blood	freemixd_main.shared_output_tick
@@ -6625,18 +6584,12 @@
 1	silent_try_discard	pkgs/ptz/service.blood	freemix.ptz.ptz_flush
 1	silent_try_discard	pkgs/raw_midi/kernel.blood	freemix.raw_midi.raw_size_buffer
 2	silent_try_discard	pkgs/record/now_file.blood	freemix.record.clear_now_files
-1	silent_try_discard	pkgs/replay_io/disk_jobs.blood	freemix.replay_io.ReplayStore.job_done
-1	silent_try_discard	pkgs/replay_io/disk_jobs.blood	freemix.replay_io.run_step
 2	silent_try_discard	pkgs/replay_io/export.blood	freemix.replay_io.ReplayExporter.drop_active
-1	silent_try_discard	pkgs/replay_io/export.blood	freemix.replay_io.ReplayExporter.start
-2	silent_try_discard	pkgs/replay_io/export.blood	freemix.replay_io.ReplayExporter.step
 1	silent_try_discard	pkgs/replay_io/export.blood	freemix.replay_io.give_up
 1	silent_try_discard	pkgs/replay_io/export.blood	freemix.replay_io.remove_partial
-1	silent_try_discard	pkgs/replay_io/music.blood	freemix.replay_io.drop_bed
 1	silent_try_discard	pkgs/replay_io/recover.blood	freemix.replay_io.drop_old_libraries
 1	silent_try_discard	pkgs/replay_io/recover.blood	freemix.replay_io.mount_replay
 1	silent_try_discard	pkgs/replay_io/store.blood	freemix.replay_io.ReplayStore.capture
-2	silent_try_discard	pkgs/replay_io/store.blood	freemix.replay_io.ReplayStore.submit_reel
 1	silent_try_discard	pkgs/replay_io/store.blood	freemix.replay_io.ReplayStore.tidy_library
 1	silent_try_discard	pkgs/replay_io/store.blood	freemix.replay_io.write_mark
 1	silent_try_discard	pkgs/sip/wire.blood	freemix.sip.send_datagram
@@ -6647,12 +6600,63 @@
 1	silent_try_discard	pkgs/web_access/access.blood	freemix.web_access.redeem_device
 1	silent_try_discard	pkgs/web_access/access_tokens.blood	freemix.web_access.own_access_tokens
 1	silent_try_discard	pkgs/web_access/store.blood	freemix.web_access.save_devices
+1	sleep_in_test	apps/freemix-capture-node/relay_seal_tests.blood	freemix_capture_node.relay seal: a capture host proves its key, shares a camera over real sockets and stops when revoked
 1	sleep_in_test	apps/freemix-cli/output_group_tests.blood	freemix_cli_main.output group: the CLI and the daemon's socket agree on every outcome, and a repeated key acts once
 1	sleep_in_test	apps/freemix-cli/remote_deck_tests.blood	freemix_cli_main.replay and reel control over loopback: one command each, roles, exports and lost sessions
 1	sleep_in_test	apps/freemix-cli/remote_tests.blood	freemix_cli_main.remote control over the real socket: roles, PIN, history, outputs and watch
-3	sleep_in_test	apps/freemixd/ptz_host_tests.blood	freemixd_main.ptz host: in simulated time a drive ends on its limit and the reactor may stay away
+1	sleep_in_test	apps/freemixd/clock_sources_tests.blood	freemixd_main.deck clocks: a real deck, recorder and ISO take drive the daemon's clocks through its frame tick
+2	sleep_in_test	apps/freemixd/direct_replay_tests.blood	freemixd_main.direct replay: files that are still recorded play the same timecode from cameras that started on different frames
+1	sleep_in_test	apps/freemixd/fleet_stop_tests.blood	freemixd_main.fleet stop: a cancelled worker still waits for the cameras to confirm
+1	sleep_in_test	apps/freemixd/fleet_stop_tests.blood	freemixd_main.fleet stop: a close wakes readers that wait for work
+1	sleep_in_test	apps/freemixd/fleet_stop_tests.blood	freemixd_main.fleet stop: the worker's result reaches whoever joins it
+1	sleep_in_test	apps/freemixd/iso_session_tests.blood	freemixd_main.iso timecode: after a power cut the manifest is completed from what the files really hold
+1	sleep_in_test	apps/freemixd/iso_session_tests.blood	freemixd_main.iso timecode: cameras and Program that start on different frames line up in their files, manifest and EDL
+2	sleep_in_test	apps/freemixd/ladder_live_tests.blood	freemixd_main.abr ladder: streams to a platform's separate ingests each get their own size and rates from one Program
+2	sleep_in_test	apps/freemixd/ladder_live_tests.blood	freemixd_main.abr ladder: with real FFmpeg a killed rendition returns on the others' clock while they and the recording miss nothing
+3	sleep_in_test	apps/freemixd/output_group_hang_tests.blood	freemixd_main.output group: a stop ends an encoder that ignores signals at its deadline, with the recording whole and nothing left behind
+3	sleep_in_test	apps/freemixd/output_group_tests.blood	freemixd_main.output group: real FFmpeg records and publishes to four local playlists while a dead SRT address fails alone
+1	sleep_in_test	apps/freemixd/page_door_tests.blood	freemixd_main.page door: a signal stops the server, and ticks go on until it has ended
+1	sleep_in_test	apps/freemixd/page_door_tests.blood	freemixd_main.page door: the show thread answers pages between ticks, with the request's own body, and stops the server
 1	sleep_in_test	apps/freemixd/ptz_host_tests.blood	freemixd_main.ptz host: the worker ends a drive while no frame is made, and stops on the way out
-4	sleep_in_test	pkgs/scheduler/scheduler_tests.blood	freemix.scheduler.scheduler: deterministic fibers pace deadlines, time out, and cancel
+1	sleep_in_test	apps/freemixd/srt_loopback_tests.blood	freemixd_main.multichannel: 5.1, 7.1 and discrete tracks leave a real SRT listener with their layouts and channels
+2	sleep_in_test	apps/freemixd/srt_loopback_tests.blood	freemixd_main.srt live: a real caller and listener carry a show over loopback and count what arrived, with no secret in arguments
+1	sleep_in_test	apps/freemixd/srt_loopback_tests.blood	freemixd_main.srt live: loss that SRT repairs is not damage, and loss longer than its latency is counted
+1	sleep_in_test	apps/freemixd/statistics_tests.blood	freemixd_main.capacity: the worker's page carries this machine's counters and every missing one says why
+1	sleep_in_test	apps/freemixd/worker_watch_tests.blood	freemixd_main.worker watch: failing a fork reports its own departure before join
+2	sleep_in_test	pkgs/capture_node/relay_seal_tests.blood	freemix.capture_node.relay seal: a studio that stops reading holds back the node, and nothing is lost when it goes on
+1	sleep_in_test	pkgs/capture_node/relay_seal_tests.blood	freemix.capture_node.relay seal: unknown and revoked nodes and a studio with another key are refused before any media
+1	sleep_in_test	pkgs/discovery/discovery_tests.blood	freemix.discovery.the Avahi supervisor runs, reports a missing tool, and ends its publisher
+1	sleep_in_test	pkgs/guest_media/guest_media_tests.blood	freemix.guest_media.guest media: a call begins with the present, not with what gathered while its encoder started
+2	sleep_in_test	pkgs/guest_media/guest_media_tests.blood	freemix.guest_media.guest media: a cut drops what the encoder still holds, without a new encoder and without a hole in time
+1	sleep_in_test	pkgs/guest_media/guest_media_tests.blood	freemix.guest_media.guest media: a killed decoder comes back and asks for a keyframe
+1	sleep_in_test	pkgs/guest_media/guest_media_tests.blood	freemix.guest_media.guest media: sound survives Opus and RTP, and lost packets are concealed
+1	sleep_in_test	pkgs/guest_media/guest_media_tests.blood	freemix.guest_media.guest media: the encoders keep near the bitrate they are given
+2	sleep_in_test	pkgs/live_replay/live_replay_tests.blood	freemix.live_replay.a threaded worker records, replays, exports and shuts down
+1	sleep_in_test	pkgs/live_sink/live_tests.blood	freemix.live_sink.RTMP publishes under a key that never reaches the argument list
+1	sleep_in_test	pkgs/live_sink/live_tests.blood	freemix.live_sink.a child that stops reading repeats pictures, shows a stall and is killed
+2	sleep_in_test	pkgs/live_source/birth_tests.blood	freemix.live_source.file identity: a growing file replaced under its recycled number is refused by its birth time
+1	sleep_in_test	pkgs/live_source/burst_tests.blood	freemix.live_source.url transports: a playlist waits for its reader, so nothing of it is lost
+1	sleep_in_test	pkgs/live_source/deep_urls_tests.blood	freemix.live_source.deep url: HEVC Main 10 and H.264 High 10 keep their levels over SRT, HLS and RTMP
+2	sleep_in_test	pkgs/live_source/growth_tests.blood	freemix.live_source.a file being recorded is followed live, behind the edge offset and up to its trim
+2	sleep_in_test	pkgs/live_source/source_tests.blood	freemix.live_source.a loopback stream drops old ticks, reports its loss and reconnects
+1	sleep_in_test	pkgs/live_source/source_tests.blood	freemix.live_source.a picture that stops halfway in used memory is never handed over
+1	sleep_in_test	pkgs/live_source/url_transports_tests.blood	freemix.live_source.url transports: an HTTPS stream plays from an authority we trust and from no other
+2	sleep_in_test	pkgs/network/omt_publish_tests.blood	freemix.network.omt publish: real loopback sockets carry an input, a guest and a bus apart
+1	sleep_in_test	pkgs/process/posix_live_tests.blood	freemix.process.orphans: a runaway of one child never takes that of another
+1	sleep_in_test	pkgs/process/posix_live_tests.blood	freemix.process.posix live: a child collected elsewhere is Unknown, and its number is never signalled
+1	sleep_in_test	pkgs/process/posix_live_tests.blood	freemix.process.posix live: a child sees end of input when stdin is closed and not before
+1	sleep_in_test	pkgs/process/posix_live_tests.blood	freemix.process.posix live: a child that ignores SIGTERM is killed at its deadline and reaped
+2	sleep_in_test	pkgs/process/posix_live_tests.blood	freemix.process.posix live: a daemon that dies before naming the child still ends it
+1	sleep_in_test	pkgs/process/posix_live_tests.blood	freemix.process.posix live: a guard holds only its lifeline and is gone with its child
+1	sleep_in_test	pkgs/process/posix_live_tests.blood	freemix.process.posix live: floods on stdout and stderr pass a small reader without deadlock or hoarding
+1	sleep_in_test	pkgs/process/posix_live_tests.blood	freemix.process.posix live: the finish lets a slow write end in time and tells the truth about one that does not
+2	sleep_in_test	pkgs/process/posix_live_tests.blood	freemix.process.posix live: the finish names the one real child that survived, and gets it once it can
+1	sleep_in_test	pkgs/process/posix_live_tests.blood	freemix.process.posix live: with a wide pipe a child sends a picture ahead that nobody reads yet
+1	sleep_in_test	pkgs/process/process_tests.blood	freemix.process.writing to a departed child answers Closed instead of SIGPIPE
+1	sleep_in_test	pkgs/session_io/limits_hostile_tests.blood	freemix.session_io.hostile: vMix clients that say nothing give way to a new one, and end by themselves
+4	sleep_in_test	pkgs/session_io/network_tests.blood	freemix.session_io.rejects unauthenticated, oversized and stalled peers; bounds pending bytes and releases EOF
+1	sleep_in_test	pkgs/session_io/waiting_hostile_tests.blood	freemix.session_io.hostile: a session is never given up for one that waits, and a stranger learns nothing while it does
+1	sleep_in_test	pkgs/session_io/waiting_hostile_tests.blood	freemix.session_io.hostile: clients that say nothing cannot keep one with a token waiting
 1	sleep_in_test	pkgs/studio_admin/link_tests.blood	freemix.studio_admin.pair, redeem, list and revoke over the real control socket
 3	sleep_in_test	pkgs/transport/server_tcp_tests.blood	freemix.transport.tcp server and client transport interoperate concurrently under PoolTasks
 1	sleep_in_test	pkgs/transport/server_tcp_tests.blood	freemix.transport.tcp server enforces line cap closes oversized stream and cancels session
@@ -6775,7 +6779,6 @@
 1	test_only	apps/freemixd/screenkit_mount.blood	freemixd_main.ScreenKitFeeds
 1	test_only	apps/freemixd/shared_routes.blood	freemixd_main.SharedTapsOff
 1	test_only	apps/freemixd/srt_live.blood	freemixd_main.SrtFeeds.Off
-1	test_only	apps/freemixd/surface_midi.blood	freemixd_main.MIDI_TAKE_EVENTS
 1	test_only	apps/freemixd/surface_midi_sim.blood	freemixd_main.MIDI_SIM_QUEUE
 1	test_only	apps/freemixd/surface_midi_sim.blood	freemixd_main.MidiSim
 1	test_only	apps/freemixd/surface_midi_sim.blood	freemixd_main.MidiSimState
@@ -12803,14 +12806,12 @@
 1	test_only	pkgs/ptz/visca.blood	freemix.ptz.ViscaReplyDecoder.pending
 1	test_only	pkgs/ptz/visca.blood	freemix.ptz.ViscaReplyDecoder.push
 1	test_only	pkgs/ptz/visca.blood	freemix.ptz.decode_lens_drive
-1	test_only	pkgs/ptz/visca.blood	freemix.ptz.decode_lens_position
 1	test_only	pkgs/ptz/visca.blood	freemix.ptz.decode_nibbles_signed
 1	test_only	pkgs/ptz/visca.blood	freemix.ptz.decode_nibbles_unsigned
 1	test_only	pkgs/ptz/visca.blood	freemix.ptz.encode_visca_reply
 1	test_only	pkgs/ptz/visca.blood	freemix.ptz.parse_visca_frame
 1	test_only	pkgs/ptz/visca.blood	freemix.ptz.speed_i8
 1	test_only	pkgs/ptz/visca.blood	freemix.ptz.visca_commands_for_intent
-1	test_only	pkgs/ptz/visca.blood	freemix.ptz.visca_default_speeds
 1	test_only	pkgs/ptz/visca_ip.blood	freemix.ptz.ViscaIpControl.payload_type
 1	test_only	pkgs/ptz/visca_ip.blood	freemix.ptz.ViscaIpSequencer.peek
 1	test_only	pkgs/ptz/visca_ip.blood	freemix.ptz.ViscaIpSequencer.starting_at
@@ -14522,7 +14523,6 @@
 1	test_only	pkgs/video/blend.blood	freemix.video.validate_premultiplied_rgba
 1	test_only	pkgs/video/blend.blood	freemix.video.with_opacity_premultiplied
 1	test_only	pkgs/video/color.blood	freemix.video.Yuv8.new
-1	test_only	pkgs/video/color.blood	freemix.video.frame_to_i420
 1	test_only	pkgs/video/color.blood	freemix.video.gray8_to_rgba8
 1	test_only	pkgs/video/color.blood	freemix.video.i420_to_frame
 1	test_only	pkgs/video/color.blood	freemix.video.i420_to_rgba8
@@ -15041,7 +15041,6 @@
 1	unmarked_copy	apps/freemixd/srt_live_options.blood	freemixd_main.SrtInputGrant
 1	unmarked_copy	apps/freemixd/srt_live_options.blood	freemixd_main.SrtOutputGrant
 1	unmarked_copy	apps/freemixd/stream_gate.blood	freemixd_main.GateDone
-1	unmarked_copy	apps/freemixd/surface_midi_mac.blood	freemixd_main.CoreMidiState
 1	unmarked_copy	apps/freemixd/surface_replay_tests.blood	freemixd_main.SrRun
 1	unmarked_copy	apps/freemixd/talkback_desk.blood	freemixd_main.TalkBinding
 1	unmarked_copy	apps/freemixd/tls_children_tests.blood	freemixd_main.TlsTold
@@ -15253,7 +15252,6 @@
 1	unmarked_copy	pkgs/replay/catalog.blood	freemix.replay.CameraRootAssignment
 1	unmarked_copy	pkgs/replay/state.blood	freemix.replay.ReplayDocumentHeader
 1	unmarked_copy	pkgs/replay/storage.blood	freemix.replay.PersistedCameraRoot
-1	unmarked_copy	pkgs/replay_io/disk_jobs.blood	freemix.replay_io.Saving
 1	unmarked_copy	pkgs/replay_io/disk_jobs.blood	freemix.replay_io.Sealing
 1	unmarked_copy	pkgs/replay_io/sheets.blood	freemix.replay_io.CutRun
 1	unmarked_copy	pkgs/scheduler/action.blood	freemix.scheduler.ScheduledAction
@@ -15418,7 +15416,6 @@
 1	unused_needs	apps/freemixd/guest_rtc_tests.blood	freemixd_main.gr_hang_up
 1	unused_needs	apps/freemixd/guest_rtc_tests.blood	freemixd_main.gr_run
 1	unused_needs	apps/freemixd/guest_rtc_tests.blood	freemixd_main.gr_sleep
-1	unused_needs	apps/freemixd/import_host.blood	freemixd_main.finish_files
 1	unused_needs	apps/freemixd/iso_session_recover.blood	freemixd_main.recover_sessions
 1	unused_needs	apps/freemixd/phone_gate.blood	freemixd_main.phone_codecs
 1	unused_needs	apps/freemixd/phone_gate_tests.blood	freemixd_main.pg_ask

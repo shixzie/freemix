@@ -59,7 +59,7 @@ pub layer RtmpLink.Tcp: RtmpLink needs { std.sys.Net } {
     fn authenticated_tls() -> bool { false }
 
     fn open(host: str, port: u16) fails { RtmpLinkError } {
-        socket.with_try { mut raw =>
+        socket.with { mut raw =>
             if raw >= 0 { fail RtmpLinkError.AlreadyOpen }
             let ip = if host == "localhost" { "127.0.0.1" } else { host.clone() }
             let address = try { std.sys.SocketAddr.parse_ip(ip, port)? } catch {
@@ -70,7 +70,7 @@ pub layer RtmpLink.Tcp: RtmpLink needs { std.sys.Net } {
     }
 
     fn send(bytes: [u8]) -> u64 fails { RtmpLinkError } {
-        socket.with_try { mut raw =>
+        socket.with { mut raw =>
             if raw < 0 { fail RtmpLinkError.NotOpen }
             let fd: std.os.Fd = std.os.from_raw(raw)
             let empty: [u8; 0] = []
@@ -89,7 +89,7 @@ pub layer RtmpLink.Tcp: RtmpLink needs { std.sys.Net } {
     }
 
     fn recv(max_bytes: u64) -> RtmpLinkRead fails { RtmpLinkError } {
-        socket.with_try { mut raw =>
+        socket.with { mut raw =>
             if raw < 0 { fail RtmpLinkError.NotOpen }
             let fd: std.os.Fd = std.os.from_raw(raw)
             let into = std.bytes.Bytes.with_capacity(max_bytes)

@@ -19,7 +19,7 @@ priv fn api_command_id(principal: u64, supplied: Option<str>) -> str needs { std
 
 /// Typed HTTP control API over the narrow authority contract.
 @derive(http.Api)
-@http.api(summary: "FreeMix daemon HTTP control API")
+@http.Api(description: "FreeMix daemon HTTP control API")
 pub service ControlApi {
     @http.get(path: "/api/status")
     @http.headers(auth: "Authorization")

@@ -20,7 +20,7 @@ priv fn over_black(mut data: [u8]) {
     // revisit the covered prefix if it really contains transparent pixels.
     let least = std.simd.u8x16.splat(255)
     while i + 16 <= data.len() {
-        least = std.simd.u8x16.min(least, std.simd.u8x16.load(data, i))
+        least = freemix.types.u8x16_min(least, std.simd.u8x16.load(data, i))
         i += 16
     }
     let a = least.to_array()
@@ -242,7 +242,7 @@ priv fn all_opaque(data: [u8]) -> bool {
     let i: u64 = 0
     let least = std.simd.u8x16.splat(255)
     while i + 16 <= data.len() {
-        least = std.simd.u8x16.min(least, std.simd.u8x16.load(data, i))
+        least = freemix.types.u8x16_min(least, std.simd.u8x16.load(data, i))
         i += 16
     }
     let a = least.to_array()

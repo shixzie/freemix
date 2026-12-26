@@ -268,7 +268,7 @@ test "avahi environment: registering passes on the bus address and no secret" {
     }
 }
 
-priv bundle AvahiHost = { std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemEnv }
+priv bundle AvahiHost = { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Clock.Live, std.sys.SystemEnv }
 
 /// Polls until `id` leaves Pending, for a bounded time.
 priv fn settle(id: u64) -> RecordState needs { Responder, std.sys.Clock } fails { DiscoveryError } {

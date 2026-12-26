@@ -46,7 +46,7 @@ priv fn icc_times(a: [f64; 9], b: [f64; 9]) -> [f64; 9] {
     out
 }
 
-@inline
+@inline(always)
 priv fn icc_apply(m: [f64; 9], v: [f64; 3]) -> [f64; 3] {
     [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2], m[6] * v[0] + m[7] * v[1] + m[8] * v[2]]
 }
@@ -132,7 +132,7 @@ pub fn IccTransform.from_primaries(primaries: IccPrimaries, curve: IccCurve, cha
 }
 
 /// Where `x` lies between two of `side` points.
-@inline
+@inline(always)
 priv fn icc_place(x: f64, side: u64) -> (u64, f64) {
     let place = icc_unit(x) * (side - 1).to_f64()
     let i = std.num.min<u64>(place.to_u64(), side - 2)

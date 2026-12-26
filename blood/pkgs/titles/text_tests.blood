@@ -105,7 +105,8 @@ test "line and block alignment offsets are exact" {
 }
 
 test "wrapped layout property" (seed: u64, mut t: std.Tape) {
-    for _ in 0..48 {
+    // More rounds than this spend the 64 MiB that a test may use in the interpreter.
+    for _ in 0..24 {
         let len = t.uint_span(0, 80)
         let bytes = std.bytes.Bytes.new()
         let expected: Vec<u32> = []

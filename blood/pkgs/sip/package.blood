@@ -3,7 +3,8 @@ Package {
     name: "freemix.sip"
     deps: [
         Dep { name: "freemix.types" }
-        Dep { name: "freemix.network" }
+        Dep { name: "freemix.network", caps: [.Fs] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood }

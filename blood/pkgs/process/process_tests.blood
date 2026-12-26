@@ -1,6 +1,6 @@
 namespace freemix.process
 
-priv bundle HostRig = { std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live }
+priv bundle HostRig = { std.os.Libc, std.sys.ProcSys, SpawnDirSys, std.sys.Clock.Live }
 
 priv fn sh(script: str) -> ProcSpec {
     ProcSpec { program: "/bin/sh", args: ["-c", script.clone()] }

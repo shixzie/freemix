@@ -36,7 +36,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     match (try freemix.capture_node.parse_relay_host(args, std.os.target() is .Linux)) {
         .Ok(.None) => ()
         .Ok(.Some(command)) => {
-            return provide { std.os.Libc, std.sys.ProcSys, ScreenSys, std.sys.FsSys, std.tasks.PoolTasks, freemix.devices.Displays } {
+            return provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, ScreenSys, std.sys.FsSys, std.tasks.PoolTasks, freemix.devices.Displays } {
                 provide { freemix.process.Processes.Posix, ScreenAccess.Mac, std.sys.Env.Snapshot } {
                     if std.os.target() is .Linux {
                         provide { freemix.live_source.ScreenFeeds.Tools } { provide { DesktopLinux, freemix.devices.ProducerAudio.Off } { relay_main(command) } }

@@ -20,13 +20,13 @@ pub layer Responder.Bonjour: Responder needs { BonjourSys, std.os.Libc } {
 
     fn register(record: ServiceRecord) -> u64 fails { DiscoveryError } {
         if std.os.target() is .MacOs {
-            state.with_try { mut t => bonjour_register(mut t, record)? }
+            state.with { mut t => bonjour_register(mut t, record)? }
         } else { fail absent() }
     }
 
     fn poll_once(id: u64) -> RecordState fails { DiscoveryError } {
         if std.os.target() is .MacOs {
-            state.with_try { mut t =>
+            state.with { mut t =>
                 let i = bonjour_index(t, id)?
                 bonjour_poll(t.items[i])
             }
@@ -35,7 +35,7 @@ pub layer Responder.Bonjour: Responder needs { BonjourSys, std.os.Libc } {
 
     fn withdraw(id: u64) fails { DiscoveryError } {
         if std.os.target() is .MacOs {
-            state.with_try { mut t =>
+            state.with { mut t =>
                 let i = bonjour_index(t, id)?
                 bonjour_release(t.items[i])
                 let _ = t.items.try_remove(i)
@@ -60,7 +60,7 @@ pub layer Responder.System(tool: str): Responder
 
     fn register(record: ServiceRecord) -> u64 fails { DiscoveryError } {
         if std.os.target() is .MacOs {
-            state.with_try { mut t => bonjour_register(mut t, record)? }
+            state.with { mut t => bonjour_register(mut t, record)? }
         } else if std.os.target() is .Linux {
             let id = avahi_register(tool, record)?
             names.with { mut m => m.insert(id, record.instance.clone()) }
@@ -70,7 +70,7 @@ pub layer Responder.System(tool: str): Responder
 
     fn poll_once(id: u64) -> RecordState fails { DiscoveryError } {
         if std.os.target() is .MacOs {
-            state.with_try { mut t =>
+            state.with { mut t =>
                 let i = bonjour_index(t, id)?
                 bonjour_poll(t.items[i])
             }
@@ -82,7 +82,7 @@ pub layer Responder.System(tool: str): Responder
 
     fn withdraw(id: u64) fails { DiscoveryError } {
         if std.os.target() is .MacOs {
-            state.with_try { mut t =>
+            state.with { mut t =>
                 let i = bonjour_index(t, id)?
                 bonjour_release(t.items[i])
                 let _ = t.items.try_remove(i)

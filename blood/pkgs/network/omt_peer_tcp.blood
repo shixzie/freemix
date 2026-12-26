@@ -97,7 +97,7 @@ pub layer OmtLink.Tcp: OmtLink needs { std.sys.Net, std.sys.Poll, OmtPeerName } 
     defer omt_close_all(state)
 
     fn dial(address: std.sys.SocketAddr) -> u64 fails { OmtLinkError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             omt_room(t)?
             let started = std.sys.Net.connect_start(address) catch { _ => fail OmtLinkError.Failed }
             match move started {
@@ -108,7 +108,7 @@ pub layer OmtLink.Tcp: OmtLink needs { std.sys.Net, std.sys.Poll, OmtPeerName } 
     }
 
     fn connected(id: u64) -> bool fails { OmtLinkError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = omt_socket(t, id)?
             if !t.rows[i].dialing { return true }
             let ready = omt_writable(t.rows[i].raw) catch { _ => fail OmtLinkError.Failed }
@@ -120,7 +120,7 @@ pub layer OmtLink.Tcp: OmtLink needs { std.sys.Net, std.sys.Poll, OmtPeerName } 
     }
 
     fn listen(address: std.sys.SocketAddr) -> u64 fails { OmtLinkError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             omt_room(t)?
             let raw = omt_listener(address) catch { _ => fail OmtLinkError.Failed }
             omt_keep(mut t, raw, false)
@@ -128,7 +128,7 @@ pub layer OmtLink.Tcp: OmtLink needs { std.sys.Net, std.sys.Poll, OmtPeerName } 
     }
 
     fn port(listener: u64) -> u16 fails { OmtLinkError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let fd = std.os.from_raw(t.rows[omt_socket(t, listener)?].raw)
             let result = try std.sys.Net.local_port(fd)
             let _ = std.os.into_raw(move fd)
@@ -137,7 +137,7 @@ pub layer OmtLink.Tcp: OmtLink needs { std.sys.Net, std.sys.Poll, OmtPeerName } 
     }
 
     fn accept(listener: u64) -> Option<OmtArrival> fails { OmtLinkError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = omt_socket(t, listener)?
             omt_room(t)?
             let fd = std.os.from_raw(t.rows[i].raw)
@@ -159,7 +159,7 @@ pub layer OmtLink.Tcp: OmtLink needs { std.sys.Net, std.sys.Poll, OmtPeerName } 
     }
 
     fn send(id: u64, bytes: [u8]) -> u64 fails { OmtLinkError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let fd = std.os.from_raw(t.rows[omt_socket(t, id)?].raw)
             let empty: [u8; 0] = []
             let result = try std.sys.Net.send_vectored2(fd, bytes, empty)
@@ -175,7 +175,7 @@ pub layer OmtLink.Tcp: OmtLink needs { std.sys.Net, std.sys.Poll, OmtPeerName } 
     }
 
     fn recv(id: u64, max_bytes: u64) -> OmtLinkRead fails { OmtLinkError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let fd = std.os.from_raw(t.rows[omt_socket(t, id)?].raw)
             let into = std.bytes.Bytes.with_capacity(max_bytes)
             let result = try std.sys.Net.recv_upto(fd, mut into, max_bytes)

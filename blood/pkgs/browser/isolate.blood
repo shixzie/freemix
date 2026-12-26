@@ -728,7 +728,8 @@ pub fn BrowserIsolates.poll(mut b: BrowserIsolates, now_ms: u64)
         let i = (b.turn + j) % count
         if b.rows[i].leaving { leave_session(mut b.rows[i], mut b.retiring) }
         if !b.rows[i].wanted || b.rows[i].refused { continue }
-        if (try drive(mut b.rows[i], b.program, b.settings, DEFAULT_MAX_URL_BYTES, now_ms, until)) is .Err(fault) {
+        if (try drive(mut b.rows[i], b.program, b.settings, DEFAULT_MAX_URL_BYTES, now_ms, until)) is .Err(first) {
+            let fault = first
             // A helper closes its pipe just before its exit code can be read.
             if fault == .Exited && b.rows[i].child is .Some(child) { fault = exit_reason(child) }
             crash_isolate(mut b.rows[i], mut b.retiring, fault, now_ms)

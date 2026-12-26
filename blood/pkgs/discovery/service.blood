@@ -119,13 +119,13 @@ pub layer Discovery.Live: Discovery needs { Responder } {
     fn host() -> str fails { DiscoveryError } { Responder.local_host()? }
 
     fn start(ad: WebAdvert) -> AdvertStatus fails { DiscoveryError } {
-        state.with_try { mut a => start_advert(mut a, ad)? }
+        state.with { mut a => start_advert(mut a, ad)? }
     }
 
     fn poll_once() -> AdvertStatus { state.with { mut a => poll_advert(mut a) } }
 
     fn close() fails { DiscoveryError } {
-        state.with_try { mut a =>
+        state.with { mut a =>
             let failed = withdraw_all(mut a)
             a.status = AdvertStatus { state: .Off }
             if failed is .Some(e) { fail e.clone() }

@@ -271,7 +271,7 @@ priv fn virtual_camera(args: Vec<str>) -> u8 needs { freemix.process.Processes, 
 
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
-    provide { std.os.Libc, std.sys.ProcSys, std.sys.FsSys } { provide { freemix.devices.Displays, std.sys.Env.Snapshot, freemix.process.Processes.Posix } {
+    provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.FsSys } { provide { freemix.devices.Displays, std.sys.Env.Snapshot, freemix.process.Processes.Posix } {
         if args.len() == 1 && args[0] == "targets" { return targets() }
         if args.len() == 7 && args[0] == "virtual" { return virtual_camera(args[1..].to_vec()) }
         if (args.len() == 8 || args.len() == 9) && args[0] == "x11" {

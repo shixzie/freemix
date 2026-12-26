@@ -322,7 +322,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let from = 0u64
     if args.len() > 2 && args[0] == "--ffmpeg" { ffmpeg = args[1].clone(); from = 2 }
     let rest = args[from..].to_vec()
-    provide { freemix.devices.PipewireSys, std.os.Libc, std.sys.ProcSys } {
+    provide { freemix.devices.PipewireSys, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys } {
         provide { freemix.process.Processes.Posix } {
             if rest.len() == 1 && rest[0] == "list" { return list(ffmpeg) }
             if rest.len() == 2 && rest[0] == "freemix-device-bridge" {

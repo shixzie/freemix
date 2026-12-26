@@ -88,10 +88,10 @@ priv struct WatParser {
 
 // ----------------------------------- tokens ----------------------------------
 
-@inline
+@inline(always)
 priv fn wat_peek(p: WatParser) -> WatToken { p.tokens[p.at] }
 
-@inline
+@inline(always)
 priv fn wat_here(p: WatParser) -> u64 { p.tokens[p.at].start.to_u64() }
 
 priv fn wat_text(p: WatParser, t: WatToken) -> str { std.bytes.to_str(p.src[t.start.to_u64()..t.end.to_u64()]) ?? "" }

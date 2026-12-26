@@ -703,7 +703,7 @@ pub fn GpuSwapchain.new_with_images(
     }
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn gpu_swapchain_epoch_matches(current_epoch: u64, token_epoch: u64) -> bool {
     current_epoch == token_epoch
 }

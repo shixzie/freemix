@@ -112,7 +112,7 @@ pub layer OmtPeers.Live(host: str, whole: bool): OmtPeers needs { freemix.networ
     let steered: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new<Vec<u64>>([])
 
     fn start(launch: OmtLaunch) fails { OmtStartError } {
-        state.with_try { mut hub =>
+        state.with { mut hub =>
             if OmtWork.on() { hub.set_aside() }
             if whole { hub.keep_bits() }
             if (try omt_open_all(mut hub, launch, host)) is .Err(fault) {

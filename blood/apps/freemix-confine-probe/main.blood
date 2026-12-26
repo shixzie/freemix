@@ -16,14 +16,14 @@ priv const PATIENCE_MS: u64 = 8_000
 
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
-    let tool = provide { freemix.confine.Kernel, std.sys.ProcSys } { freemix.confine.confined_command(args, std.sys.inherited_env()) }
+    let tool = provide { freemix.confine.Kernel, std.sys.ProcSys, freemix.process.SpawnDirSys } { freemix.confine.confined_command(args, std.sys.inherited_env()) }
     if tool is .Some(code) { return code }
     if args.len() == 4 && args[0] == "helper" { return provide { freemix.confine.Kernel, ProbeSys } { helper(args[1], args[2], args[3]) } }
     if args.len() != 3 {
         std.sys.Stdio.eprintln("usage: freemix-confine-probe WORD ATTEMPT TARGET")
         return 2
     }
-    provide { std.os.Libc, std.sys.ProcSys } { provide { freemix.process.Processes.Posix } { parent(args[0], args[1], args[2]) } }
+    provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys } { provide { freemix.process.Processes.Posix } { parent(args[0], args[1], args[2]) } }
 }
 
 // lint-ignore silent_try_discard -- a line that does not arrive is missed by the script that reads it

@@ -143,7 +143,7 @@ priv fn vet_begin(mut book: VetBook, kind: VetKind, digest: str) -> Option<Optio
     .None
 }
 
-pub layer Vetting.Live(launch: freemix.vetting.VetLaunch): Vetting needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } {
+pub layer Vetting.Live(launch: freemix.vetting.VetLaunch): Vetting needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Clock, std.sys.Stdio } {
     let book: std.sync.Mutex<VetBook> = vet_book()
     let places: std.sync.Channel<u8> = vet_places()
     defer release_vet_places(move places)

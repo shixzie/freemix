@@ -22,7 +22,7 @@ priv layer MemoryRelay: freemix.capture_node.RelayLink, RelayCable {
     fn cut() { state.with { mut s => for e in mut s.ends { e.open = false } } }
     fn listening() -> bool { state.with { mut s => s.listening } }
     fn dial(_endpoint: freemix.capture_node.BrokerEndpoint) -> u64 fails { freemix.capture_node.RelayLinkError } {
-        state.with_try { mut s =>
+        state.with { mut s =>
             if !s.listening { fail freemix.capture_node.RelayLinkError.Failed }
             let id = s.next + 1
             s.next += 2
@@ -48,7 +48,7 @@ priv layer MemoryRelay: freemix.capture_node.RelayLink, RelayCable {
         }
     }
     fn send(id: u64, bytes: [u8]) -> u64 fails { freemix.capture_node.RelayLinkError } {
-        state.with_try { mut s =>
+        state.with { mut s =>
             let i = wire_end(s, id)?
             if !s.ends[i].open { fail freemix.capture_node.RelayLinkError.Failed }
             let to = wire_end(s, s.ends[i].other)?
@@ -57,7 +57,7 @@ priv layer MemoryRelay: freemix.capture_node.RelayLink, RelayCable {
         }
     }
     fn recv(id: u64, max_bytes: u64) -> freemix.capture_node.RelayRead fails { freemix.capture_node.RelayLinkError } {
-        state.with_try { mut s =>
+        state.with { mut s =>
             let i = wire_end(s, id)?
             let n = std.num.min<u64>(max_bytes, s.ends[i].rx.len())
             if n == 0 {

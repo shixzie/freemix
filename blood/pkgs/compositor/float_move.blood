@@ -34,7 +34,7 @@ priv struct MoveSide {
 }
 
 // Where the ray through a screen point meets the face, from the face centre.
-@inline
+@inline(always)
 priv fn move_hit(s: MoveSide, x: f64, y: f64) -> Option<(f64, f64)> {
     let facing = s.center_x * s.normal_x + (s.camera + s.center_z) * s.normal_z
     let toward = x * s.normal_x + s.camera * s.normal_z
@@ -43,7 +43,7 @@ priv fn move_hit(s: MoveSide, x: f64, y: f64) -> Option<(f64, f64)> {
     .Some(((along * x - s.center_x) * s.axis_x + (along * s.camera - s.camera - s.center_z) * s.axis_z, along * y))
 }
 
-@inline
+@inline(always)
 priv fn move_tap(p: FloatPicture, x: i64, y: i64, seam: MoveSeam) -> simd<f32, 4> {
     let column = match seam {
         .None => x
@@ -56,7 +56,7 @@ priv fn move_tap(p: FloatPicture, x: i64, y: i64, seam: MoveSeam) -> simd<f32, 4
 
 // Bilinear light at a texel-centre position, transparent outside. The range
 // test comes first, so a far or undefined position never becomes an index.
-@inline
+@inline(always)
 priv fn move_sample(p: FloatPicture, u: f64, v: f64, seam: MoveSeam) -> simd<f32, 4> {
     if !(u >= -1.0 && u < p.width.to_f64() && v >= -1.0 && v < p.height.to_f64()) { return std.simd.f32x4.splat(0.0) }
     let left = std.f64.floor(u)

@@ -272,7 +272,7 @@ test "browser title: values, digests and forms are strict" {
 
 test "browser title: pages list titles and show only exposed fields in both languages" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
-        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
         provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
             provide { http.Exchange.FromApp } {
@@ -325,7 +325,7 @@ test "browser title: pages list titles and show only exposed fields in both lang
 
 test "browser title: an edit sends only changed fields and a conflict keeps the draft" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
-        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
         provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
             provide { http.Exchange.FromApp } {
@@ -383,7 +383,7 @@ test "browser title: an edit sends only changed fields and a conflict keeps the 
 
 test "browser title: invalid values, hidden fields and other projects send nothing" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
-        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
         provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
             provide { http.Exchange.FromApp } {
@@ -430,7 +430,7 @@ test "browser title: invalid values, hidden fields and other projects send nothi
 
 test "browser title: take, live update and off air follow role and show state" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
-        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
         provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
             provide { http.Exchange.FromApp } {
@@ -495,7 +495,7 @@ test "browser title: take, live update and off air follow role and show state" {
 test "browser title: sessions, origins and unsafe authorities are refused" {
     for (mode, status) in [("", 200u16), ("leak", 503u16), ("down", 503u16)] {
         provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(mode),
-            freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+            freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
             freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
             provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
                 provide { http.Exchange.FromApp } {

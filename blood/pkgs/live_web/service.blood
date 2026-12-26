@@ -63,20 +63,20 @@ pub layer LiveWeb.Live(config: LiveWebConfig): LiveWeb needs {
     let state: std.sync.Mutex<Web> = std.sync.Mutex.new(empty_web())
 
     fn open() -> LiveWebAddresses fails { LiveWebError } {
-        state.with_try { mut w => open_web(mut w, config)? }
+        state.with { mut w => open_web(mut w, config)? }
     }
     fn set_hls(routes: Vec<HlsRoute>) -> Vec<str> {
         state.with { mut w => replace_routes(mut w, routes) }
     }
     fn set_access(access: Option<LiveLanAccess>) fails { LiveWebError } {
-        state.with_try { mut w =>
+        state.with { mut w =>
             let valid = match access { .Some(a) => valid_access(a), .None => true }
             if viewers_set_access(mut w.viewers, if valid { access.clone() } else { .None }) { drop_lan(mut w) }
             if !valid { fail LiveWebError.InvalidAccess }
         }
     }
     fn set_media(directory: Option<str>, expected: Option<std.sys.FileId>) fails { LiveWebError } {
-        state.with_try { mut w =>
+        state.with { mut w =>
             let next: Option<Root> = if directory is .Some(d) { approve(d) } else { .None }
             let allowed = expected is .None || (next is .Some(root) && root.id == expected)
             if !allowed || next != w.viewers.media {

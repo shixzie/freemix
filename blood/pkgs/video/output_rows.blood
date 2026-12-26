@@ -27,7 +27,7 @@ priv fn output_lanes(matrix: ColorMatrix, range: ColorRange) -> OutputLanes {
 priv fn output_eight(px: simd<i32, 8>, f: OutputFactors) -> simd<i32, 8> {
     let byte = std.simd.i32x8.splat(255)
     let v = (px & byte) * f.r + ((px >> std.simd.i32x8.splat(8)) & byte) * f.g + ((px >> std.simd.i32x8.splat(16)) & byte) * f.b + f.base
-    std.simd.i32x8.min(std.simd.i32x8.max(v >> std.simd.i32x8.splat(8), std.simd.i32x8.splat(0)), byte)
+    freemix.types.i32x8_min(freemix.types.i32x8_max(v >> std.simd.i32x8.splat(8), std.simd.i32x8.splat(0)), byte)
 }
 
 /// Luma of one row, 16 pixels at a time. Returns how many are done.

@@ -53,7 +53,7 @@ priv fn bindings() -> Vec<freemix.api.TokenBinding> {
 
 test "gateway: session, browser actions, monitors and API isolation" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
-        freemix.api.TokenAuthenticator.Memory(bindings()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        freemix.api.TokenAuthenticator.Memory(bindings()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
         provide { MonitorFixture } {
             provide { Browser } {
                 provide { http.Exchange.FromApp } {
@@ -145,7 +145,7 @@ test "gateway: editor, overlay, outputs and fade through control policy" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live,
         freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
         freemix.ingress.Authority.ControlLive(config),
-        freemix.api.TokenAuthenticator.Memory(bindings()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        freemix.api.TokenAuthenticator.Memory(bindings()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
         provide { Browser } {
             provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?

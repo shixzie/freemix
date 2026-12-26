@@ -34,7 +34,7 @@ pub fn CameraPose3D.new(
     if !position.is_finite() || !target.is_finite() || !up.is_finite() {
         fail CameraError.NonFinitePose
     }
-    if !std.f32.is_finite(fov_y_rad) || fov_y_rad <= 0.0 || fov_y_rad >= PI_F32 {
+    if !freemix.types.f32_is_finite(fov_y_rad) || fov_y_rad <= 0.0 || fov_y_rad >= PI_F32 {
         fail CameraError.InvalidFov
     }
     let dir = target.sub(position)
@@ -46,7 +46,7 @@ pub fn CameraPose3D.new(
 
 pub fn CameraPose3D.is_valid(p: CameraPose3D) -> bool {
     p.position.is_finite() && p.target.is_finite() && p.up.is_finite()
-        && std.f32.is_finite(p.fov_y_rad) && p.fov_y_rad > 0.0 && p.fov_y_rad < PI_F32
+        && freemix.types.f32_is_finite(p.fov_y_rad) && p.fov_y_rad > 0.0 && p.fov_y_rad < PI_F32
         && p.target.sub(p.position).try_normalize() is .Some(_)
 }
 
@@ -61,10 +61,10 @@ pub fn CameraPose3D.interpolate(a: CameraPose3D, b: CameraPose3D, t: f32) -> Cam
 
 /// Converts a focal length in pixels (with a sensor height in pixels) to a vertical FOV.
 pub fn fov_y_from_focal(focal_px: f32, sensor_height_px: f32) -> f32 fails { CameraError } {
-    if !std.f32.is_finite(focal_px) || focal_px <= 0.0 {
+    if !freemix.types.f32_is_finite(focal_px) || focal_px <= 0.0 {
         fail CameraError.InvalidFocalLength
     }
-    if !std.f32.is_finite(sensor_height_px) || sensor_height_px <= 0.0 {
+    if !freemix.types.f32_is_finite(sensor_height_px) || sensor_height_px <= 0.0 {
         fail CameraError.InvalidSensor
     }
     2.0 * std.f32.atan(sensor_height_px / (2.0 * focal_px))
@@ -72,10 +72,10 @@ pub fn fov_y_from_focal(focal_px: f32, sensor_height_px: f32) -> f32 fails { Cam
 
 /// Converts a vertical FOV (radians) and sensor height (pixels) to focal length in pixels.
 pub fn focal_from_fov_y(fov_y_rad: f32, sensor_height_px: f32) -> f32 fails { CameraError } {
-    if !std.f32.is_finite(fov_y_rad) || fov_y_rad <= 0.0 || fov_y_rad >= PI_F32 {
+    if !freemix.types.f32_is_finite(fov_y_rad) || fov_y_rad <= 0.0 || fov_y_rad >= PI_F32 {
         fail CameraError.InvalidFov
     }
-    if !std.f32.is_finite(sensor_height_px) || sensor_height_px <= 0.0 {
+    if !freemix.types.f32_is_finite(sensor_height_px) || sensor_height_px <= 0.0 {
         fail CameraError.InvalidSensor
     }
     sensor_height_px / (2.0 * std.f32.tan(fov_y_rad * 0.5))
@@ -134,7 +134,7 @@ pub fn PerspectiveCamera.new(pose: CameraPose3D, aspect: f32) -> PerspectiveCame
     if !pose.is_valid() {
         fail CameraError.NonFinitePose
     }
-    if !std.f32.is_finite(aspect) || aspect <= 0.0 {
+    if !freemix.types.f32_is_finite(aspect) || aspect <= 0.0 {
         fail CameraError.InvalidAspect
     }
     PerspectiveCamera { pose, aspect }
@@ -169,7 +169,7 @@ pub fn PerspectiveCamera.project(cam: PerspectiveCamera, point: math.Vec3) -> Op
     let ndc_y = y / (depth * tan_half)
     let u = 0.5 + 0.5 * ndc_x
     let v = 0.5 - 0.5 * ndc_y
-    if !std.f32.is_finite(u) || !std.f32.is_finite(v) {
+    if !freemix.types.f32_is_finite(u) || !freemix.types.f32_is_finite(v) {
         return .None
     }
     .Some(Projected3D { uv: NormalizedPoint.new(u, v), depth })
@@ -210,7 +210,7 @@ pub fn intersect_plane(ray: CameraRay, point: math.Vec3, normal: math.Vec3) -> O
         return .None
     }
     let t = point.sub(ray.origin).dot(normal) / denom
-    if !std.f32.is_finite(t) || t < 0.0 {
+    if !freemix.types.f32_is_finite(t) || t < 0.0 {
         return .None
     }
     .Some(PlaneHit { t, point: ray.origin.add(ray.direction.scale(t)) })
@@ -250,7 +250,7 @@ priv fn intersect_triangle(
         return .None
     }
     let t = e2.dot(qvec) * inv
-    if t < 0.0 || !std.f32.is_finite(t) {
+    if t < 0.0 || !freemix.types.f32_is_finite(t) {
         return .None
     }
     .Some((t, u, v))

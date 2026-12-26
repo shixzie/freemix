@@ -2,7 +2,7 @@
 
 This directory is the pure-Blood rewrite of FreeMix: a live production system targeting the
 vMix 29 Pro/Max feature surface, frozen at protocol **2.200** and project/preset schema
-**118** (exact current versions, no legacy migrations). Everything here is Blood `0.0.19`
+**118** (exact current versions, no legacy migrations). Everything here is Blood `0.0.23`
 (Anomaly, pre-alpha). The Rust implementation this tree was ported from has been removed from the
 repository; its last commit is `40aeab3a`.
 
@@ -15,7 +15,7 @@ What only people and real devices can prove is in [CERTIFICATION.md](CERTIFICATI
 - Blood toolchain on `PATH`:
   ```sh
   export PATH="$HOME/.blood/bin:$PATH"
-  blood --version   # 0.0.19, store vintage #c0ae8ad1
+  blood --version   # 0.0.23, store vintage #ce5d0f30
   ```
 - Clang 16+ (platform linker/toolchain requirement).
 - `wasm-ld` only for the Wasm build: `/usr/bin/wasm-ld` on Linux, or set `BLOOD_WASM_LD`
@@ -29,7 +29,7 @@ Run all commands below from this `blood/` directory.
 ```text
 blood/
   workspace.blood     Workspace { members: ["pkgs/*", "apps/*"] } + http grants
-  package.lock        locked external Blood deps (20 verified dependencies)
+  package.lock        locked external Blood deps (21 verified dependencies)
   pkgs/               93 library packages (freemix.*)
     _deps/            anchor package: keeps package.lock and http grants valid
   apps/               32 programs; tools/package/programs.tsv lists the 14 of a release, 18 are probes for tests
@@ -45,10 +45,11 @@ blood/
 ```
 
 **Do not delete `pkgs/_deps`.** It is a non-library anchor package that keeps
-`package.lock` (20 verified dependencies) and the workspace `http` transitive grants
-(`schedule`/`tls`/`tls.io`) valid. It is not workspace code you call, but removing it
-invalidates the dependency lock and capability grants. `.blood/` (compiler store/package
-mounts) is a local cache and is gitignored — never commit it.
+`package.lock` (21 verified dependencies) and the workspace `http` transitive grants
+(`schedule`/`tls.io`) valid. `tls` has no grant: packages list it themselves, with `caps: [.Fs]`. It is not workspace code you call, but removing it
+invalidates the dependency lock and capability grants. The compiler keeps stores and packages outside the
+tree, in `BLOOD_CACHE_DIR` or its default cache folder, and never empties it by itself. A `.blood/` in the tree is
+left over from Blood 0.0.19; delete it.
 
 ## Isolated tests (`tools/iso_test.sh`)
 

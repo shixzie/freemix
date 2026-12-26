@@ -198,7 +198,7 @@ priv fn serve(port: u16, state_dir: str) -> u8 needs { std.sys.Host, std.tasks.T
         freemix.server.ShowHost.Unavailable, freemix.ingress.Editors.Unavailable, freemix.gateway.WebPreviews.Live,
         freemix.gateway.TallyDesk.Live, freemix.api.TokenAuthenticator.Memory([]) } {
         provide { ProbeShow(core), freemix.web_access.DeviceTokens } {
-            provide { freemix.gateway.TallySource.Snapshot, freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+            provide { freemix.gateway.TallySource.Snapshot, freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
                 provide { LiveMonitors, freemix.web_access.PairingApi } {
                     provide { freemix.gateway.PairedBrowser, Driver, freemix.gateway.TallyTicker } {
                         provide { DrawRoutes } {

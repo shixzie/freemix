@@ -19,6 +19,8 @@ pub struct DeckGrant {
     priv format: DocumentFormat
 }
 
+pub fn DeckGrant.format(g: DeckGrant) -> DocumentFormat { g.format }
+
 priv struct StagedFile { path: str, id: Option<std.sys.FileId> }
 
 /// A deck ready to become an input. No Show or Json: it holds host paths.

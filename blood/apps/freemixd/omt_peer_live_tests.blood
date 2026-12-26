@@ -29,7 +29,7 @@ priv layer OmtCables.Memory: OmtCables {
     fn open() -> (u64, u64) { state.with { mut c => (c.pipes.len(), c.ports.len()) } }
     fn block(port: u16) { state.with { mut c => c.blocked = port } }
     fn dial(port: u16) -> u64 fails { freemix.network.OmtLinkError } {
-        state.with_try { mut c =>
+        state.with { mut c =>
             for i in 0..c.ports.len() {
                 if c.ports[i].port != port { continue }
                 let id = c.next
@@ -43,7 +43,7 @@ priv layer OmtCables.Memory: OmtCables {
         }
     }
     fn listen(port: u16) -> u64 fails { freemix.network.OmtLinkError } {
-        state.with_try { mut c =>
+        state.with { mut c =>
             if c.blocked == port { fail freemix.network.OmtLinkError.Failed }
             let id = c.next
             c.next += 1
@@ -64,7 +64,7 @@ priv layer OmtCables.Memory: OmtCables {
         }
     }
     fn send(id: u64, bytes: [u8]) -> u64 fails { freemix.network.OmtLinkError } {
-        state.with_try { mut c =>
+        state.with { mut c =>
             let i = omt_pipe(c, id)?
             let to = omt_pipe(c, c.pipes[i].other)?
             let n = std.num.min<u64>(bytes.len(), 700)
@@ -73,7 +73,7 @@ priv layer OmtCables.Memory: OmtCables {
         }
     }
     fn recv(id: u64, max: u64) -> freemix.network.OmtLinkRead fails { freemix.network.OmtLinkError } {
-        state.with_try { mut c =>
+        state.with { mut c =>
             let i = omt_pipe(c, id)?
             if c.pipes[i].rx.is_empty() { return if c.pipes[i].open { .Idle } else { .Closed } }
             let n = std.num.min<u64>(max, c.pipes[i].rx.len())

@@ -480,7 +480,7 @@ pub layer RtmpInlets.Live: RtmpInlets needs { freemix.network.OmtLink, freemix.p
     defer rtmp_shut(state)
 
     fn start(launch: RtmpPublishLaunch, plans: Vec<RtmpPublishPlan>) fails { MediaError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             if t.door.is_some() || !t.readers.is_empty() || !t.dead.is_empty() {
                 fail MediaError { message: "an RTMP publisher listener is already mounted or stopping" }
             }

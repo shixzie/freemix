@@ -141,7 +141,7 @@ priv fn ptz_poll(mut rig: PtzRig, now: u64) needs { std.sys.Net } {
 pub layer PtzDesk.Live(config: PtzConfig): PtzDesk needs { std.sys.Net } {
     let state: std.sync.Mutex<PtzRig> = ptz_rig(config)
 
-    fn open() -> u64 fails { PtzOpenError } { state.with_try { mut rig => ptz_open(mut rig, config.run)? } }
+    fn open() -> u64 fails { PtzOpenError } { state.with { mut rig => ptz_open(mut rig, config.run)? } }
 
     fn bind(roster: [PtzInput], now_ms: u64) {
         state.with { mut rig =>

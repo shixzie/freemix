@@ -2,7 +2,7 @@ namespace freemix.gateway
 
 test "web inputs: graphics adds, replaces and closes; undo takes it back; an operator may not" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
-        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
         provide { Browser } {
             provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?

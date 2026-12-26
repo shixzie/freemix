@@ -200,7 +200,7 @@ priv fn deck_scratch() -> str needs { std.sys.Fs, std.sys.Env } {
 /// deck the project itself refuses leaves the earlier ones saved; the next launch finds them.
 /// None: a child has read the deck, or it cannot be read at all, which staging then tells.
 priv fn vet_grant(grant: freemix.presentations.DeckGrant) -> Option<str> needs { std.sys.Fs, Vetting } {
-    let kind: VetKind = match grant.format { .Pdf => .Pdf, .Pptx => .Pptx, .Odp => .Odp, _ => return .None }
+    let kind: VetKind = match grant.format() { .Pdf => .Pdf, .Pptx => .Pptx, .Odp => .Odp, _ => return .None }
     let bytes = freemix.presentations.read_deck(grant) catch { _ => return .None }
     let fault = Vetting.check(kind, bytes.view_of())?
     .Some(fault.message())

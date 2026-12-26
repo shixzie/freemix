@@ -44,7 +44,7 @@ pub layer OmtCameras.Live: OmtCameras needs { std.sys.Net } {
     defer omt_cameras_shut(state)
 
     fn open(input: u64, port: u16) fails { OmtStartError } {
-        state.with_try { mut rows => rows.push(OmtCamera { input, raw: omt_camera_port(port)? }) }
+        state.with { mut rows => rows.push(OmtCamera { input, raw: omt_camera_port(port)? }) }
     }
     fn hear(input: u64) -> Option<Vec<u8>> {
         state.with { mut rows =>

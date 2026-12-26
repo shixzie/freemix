@@ -39,7 +39,7 @@ priv fn dt_take(mut d: DeckDesk, place: freemix.raw_midi.RawPlace) -> Vec<MidiEv
 
 test "stream deck: the daemon starts one program for a deck, hears its keys, and starts it again after a pause" {
     if !(std.os.target() is .Linux) { return }
-    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemFs } {
+    provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemFs } {
         let root = "${std.sys.temp_dir()}/fm-deck-${std.sys.Process.pid()}"
         defer { let _ = try std.sys.Fs.remove_tree(root) }
         std.sys.Fs.make_dir_all("${root}/d")?

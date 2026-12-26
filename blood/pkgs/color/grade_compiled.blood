@@ -202,7 +202,7 @@ pub fn CompiledGrade.direct_tables(g: CompiledGrade) -> Option<[u8]> {
     }
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn compiled_primary_continuous(g: CompiledGrade, rgb: color.Rgb) -> color.Rgb {
     let out = if g.gains_active { apply_gains_rgb(rgb, g.gains) } else { rgb }
     let out = if g.wheels_active { apply_wheel_coeffs(out, g.wheel_coeffs) } else { out }

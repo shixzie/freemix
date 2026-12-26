@@ -64,7 +64,7 @@ pub fn prepare_white_balance(wb: WhiteBalance, exposure_millistops: i16) -> Opti
     ])
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn apply_gains_rgb(rgb: color.Rgb, gains: [f32; 3]) -> color.Rgb {
     color.Rgb.new(
         srgb_oetf(srgb_eotf(rgb.r) * gains[0]),
@@ -73,7 +73,7 @@ pub fn apply_gains_rgb(rgb: color.Rgb, gains: [f32; 3]) -> color.Rgb {
     )
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn wheel_chroma_direction(wheel: Wheel) -> [f32; 3] {
     let u = wheel.x.to_f32() / GRADE_PER_MILLE
     let v = wheel.y.to_f32() / GRADE_PER_MILLE
@@ -119,14 +119,14 @@ pub fn prepare_wheels(wheels: Wheels) -> Option<WheelCoeffs> {
     })
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn apply_wheel_channel(x: f32, lift: f32, gain: f32, gamma: f32, offset: f32) -> f32 {
     let t = gain * (x + lift * (1.0 - x))
     let y = if t <= 0.0 { t } else { std.f32.pow(t, gamma) }
     y + offset
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn apply_wheel_coeffs(rgb: color.Rgb, c: WheelCoeffs) -> color.Rgb {
     color.Rgb.new(
         apply_wheel_channel(rgb.r, c.lift[0], c.gain[0], c.gamma[0], c.offset[0]),
@@ -144,7 +144,7 @@ pub fn prepare_contrast(contrast: Contrast) -> Option<(f32, f32)> {
     ))
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn apply_contrast_rgb(rgb: color.Rgb, slope: f32, pivot: f32) -> color.Rgb {
     color.Rgb.new(
         (rgb.r - pivot) * slope + pivot,
@@ -290,7 +290,7 @@ pub fn compile_hue_curves(curves: HueCurves) -> Option<CompiledHue> {
     })
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn eval_periodic(curve: Option<PeriodicCatmullRom>, value: f32) -> f32 {
     match curve {
         Option.Some(c) => c.evaluate(value)
@@ -298,7 +298,7 @@ priv fn eval_periodic(curve: Option<PeriodicCatmullRom>, value: f32) -> f32 {
     }
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn eval_luma_tweak(curve: Option<MonotoneCubic>, value: f32) -> f32 {
     match curve {
         Option.Some(c) => c.evaluate(value)

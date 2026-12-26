@@ -1,3 +1,6 @@
 Package {
     name: "freemix.local_identity"
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
 }

@@ -9,7 +9,7 @@ priv fn desk_send(server: http.TestServer, jar: str, body: str, origin: str = "h
 
 test "browser mixer: gateway pages need a session and keep their place and language" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
-        MixerFixture(mix_config(40, 20), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        MixerFixture(mix_config(40, 20), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
         provide { MixerMeters } {
             provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
@@ -59,7 +59,7 @@ test "browser mixer: gateway pages need a session and keep their place and langu
 
 test "browser mixer: gateway actions check method, origin, size, session and CSRF first" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
-        MixerFixture(mix_config(40, 20), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        MixerFixture(mix_config(40, 20), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
         provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
             provide { http.Exchange.FromApp } {
@@ -119,7 +119,7 @@ test "browser mixer: gateway actions check method, origin, size, session and CSR
 
 test "browser mixer: gateway without pairing has no mixer" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
-        MixerFixture(mix_config(4, 1), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        MixerFixture(mix_config(4, 1), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
         provide { Browser } {
             provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?

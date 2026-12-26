@@ -35,9 +35,9 @@ pub struct WasmRegisters {
 }
 
 /// Every machine gives the same bits for every NaN.
-@inline
+@inline(always)
 priv fn canon_f32(x: f32) -> u64 { if x != x { 0x7fc0_0000 } else { x.to_bits().to_u64() } }
-@inline
+@inline(always)
 priv fn canon_f64(x: f64) -> u64 { if x != x { 0x7ff8_0000_0000_0000 } else { x.to_bits() } }
 
 @overflow(wrap)

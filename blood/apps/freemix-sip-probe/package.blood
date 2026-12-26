@@ -5,6 +5,6 @@ Package {
     entry: "freemix_sip_probe.main"
     ffi: Ffi {}
     deps: [
-        Dep { name: "freemix.sip" }
+        Dep { name: "freemix.sip", caps: [.Fs] }
     ]
 }

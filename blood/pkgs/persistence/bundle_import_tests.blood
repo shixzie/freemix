@@ -130,7 +130,10 @@ test "bundle import: different, linked and source-aliased destinations are refus
         assert std.sys.Fs.lstat(path)?.kind == .Symlink
         std.sys.Fs.remove_os(std.path.OsPath.from_str(path))?
         std.sys.Fs.link_os(std.path.OsPath.from_str("/private/Secret Clip.MOV"), std.path.OsPath.from_str(path))?
-        assert import_fault(grant, IMPORT_ROOM) == .Some(.Collision)
+        // The new name changed the file that was granted; a new grant sees that both names are one file.
+        assert import_fault(grant, IMPORT_ROOM) == .Some(.SourceChanged)
+        let linked = grant_import("/private/Secret Clip.MOV", 100_000_000)?
+        assert import_file(linked) == path && import_fault(linked, IMPORT_ROOM) == .Some(.Collision)
         assert std.sys.Fs.exists(path)?
     }
 }

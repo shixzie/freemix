@@ -197,7 +197,7 @@ pub layer ClockSource.Manual: ClockSource {
     }
 
     fn advance(nanos: u64) -> ClockSnapshot fails { ClockError } {
-        state.with_try { mut st => {
+        state.with { mut st => {
             if st.nanos > std.u64.MAX - nanos {
                 fail ClockError.Overflow
             }
@@ -207,7 +207,7 @@ pub layer ClockSource.Manual: ClockSource {
     }
 
     fn set(nanos: u64) -> ClockSnapshot fails { ClockError } {
-        state.with_try { mut st => {
+        state.with { mut st => {
             if nanos < st.nanos {
                 fail ClockError.TimeRegression {
                     current: ClockTime { nanos: st.nanos },
@@ -240,7 +240,7 @@ pub layer ClockSource.Sim: ClockSource {
     }
 
     fn advance(nanos: u64) -> ClockSnapshot fails { ClockError } {
-        state.with_try { mut st => {
+        state.with { mut st => {
             if st.nanos > std.u64.MAX - nanos {
                 fail ClockError.Overflow
             }
@@ -250,7 +250,7 @@ pub layer ClockSource.Sim: ClockSource {
     }
 
     fn set(nanos: u64) -> ClockSnapshot fails { ClockError } {
-        state.with_try { mut st => {
+        state.with { mut st => {
             if nanos < st.nanos {
                 fail ClockError.TimeRegression {
                     current: ClockTime { nanos: st.nanos },

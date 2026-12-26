@@ -228,8 +228,11 @@ pub enum ReplayError {
     TooManyBedEntries
 }
 
+@inline(always)
 pub fn min_i64(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+@inline(always)
 pub fn max_i64(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+@inline(always)
 pub fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
 pub fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
 
@@ -262,6 +265,7 @@ pub fn saturating_mul_u64(a: u64, b: u64) -> u64 {
     }
 }
 
+@inline(always)
 pub fn saturating_add_u64(a: u64, b: u64) -> u64 {
     if 18_446_744_073_709_551_615u64 - a < b {
         18_446_744_073_709_551_615u64

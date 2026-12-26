@@ -593,7 +593,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     }
 
     fn publish_idle(stage: freemix.persistence.IdleCheckpoint) -> bool fails { freemix.persistence.PersistenceError } {
-        state.with_try { mut core => core.publish_idle(stage)? }
+        state.with { mut core => core.publish_idle(stage)? }
     }
 
     fn idle_flushed(stage: freemix.persistence.IdleCheckpoint) {
@@ -601,11 +601,11 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     }
 
     fn checkpoint() -> u64 fails { freemix.ingress.AuthorityError } {
-        state.with_try { mut core => freemix.control.save_control_project(mut core)? }
+        state.with { mut core => freemix.control.save_control_project(mut core)? }
     }
 
     fn autosave() -> freemix.persistence.AutosaveWrite fails { freemix.ingress.AuthorityError } {
-        state.with_try { mut core => freemix.control.autosave_control(core)? }
+        state.with { mut core => freemix.control.autosave_control(core)? }
     }
 
     fn tick(frame: u64, now_ms: u64) -> DaemonTickSummary {
@@ -637,7 +637,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     }
 
     fn monitor(bus: freemix.live_video.Bus) -> MonitorFrame fails { freemix.live_video.VideoError } {
-        state.with_try { core => read_monitor(media, core, bus)? }
+        state.with { core => read_monitor(media, core, bus)? }
     }
 
     fn page_view(input: u64) -> Option<PageView> { read_page_view(media, input) }

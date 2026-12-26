@@ -91,7 +91,7 @@ priv fn LightWriter.offsets(w: LightWriter, y: u64) -> [simd<f32, 8>; 4] {
 /// NaN becomes the lowest code.
 @inline(always) @overflow(wrap)
 priv fn lane_codes(v: simd<f32, 8>, low: simd<f32, 8>, high: simd<f32, 8>) -> simd<i32, 8> {
-    std.simd.f32x8.min(std.simd.f32x8.max(v, low), high).to_i32()
+    freemix.types.f32x8_min(freemix.types.f32x8_max(v, low), high).to_i32()
 }
 
 /// Two pixels of `line` from sample `i`; past the end there is nothing.
@@ -190,7 +190,7 @@ pub fn LightWriter.chroma_row(w: LightWriter, upper: [f32], lower: [f32], mut ch
         let ahead = std.simd.f32x4.load_slice(upper, next) + std.simd.f32x4.load_slice(lower, next)
         let behind = std.simd.f32x4.load_slice(upper, before) + std.simd.f32x4.load_slice(lower, before)
         let v = (at * own4 + ahead * right4 + behind * left4) * scale + zero
-        let c = std.simd.f32x4.min(std.simd.f32x4.max(v, low), high).to_i32()
+        let c = freemix.types.f32x4_min(freemix.types.f32x4_max(v, low), high).to_i32()
         std.bytes.store_u32_le_slice(mut chroma, cx * 4, (c.lane(1).to_u32() << 6) | (c.lane(2).to_u32() << 22))
     }
 }

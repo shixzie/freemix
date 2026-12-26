@@ -240,7 +240,7 @@ test "browser mixer: levels, targets and forms are strict" {
 
 test "browser mixer: pages are bounded, bilingual, escaped and closed to other roles" {
     provide { std.sys.MemFs, std.sys.Clock.Test, MixerBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
-        MixerFixture(mix_config(40, 20), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        MixerFixture(mix_config(40, 20), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
         provide { MixerMeters } {
             for role in [freemix.protocol.Role.Viewer, .Graphics, .Replay] {
                 let closed = mix_read(mix_open(mix_ctx("/mixer"), role)?)
@@ -285,7 +285,7 @@ test "browser mixer: pages are bounded, bilingual, escaped and closed to other r
 
 test "browser mixer: every control changes once and another operator's level is kept" {
     provide { std.sys.MemFs, std.sys.Clock.Test, MixerBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
-        MixerFixture(mix_config(20, 2), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        MixerFixture(mix_config(20, 2), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
         let ctx = mix_ctx("/mixer")
         let html = mix_text(mix_open(ctx, .Audio)?)
         let set = mix_body(html, "strip-2", "mixer-set", "-3%2C5")
@@ -339,7 +339,7 @@ test "browser mixer: every control changes once and another operator's level is 
 
 test "browser mixer: the first solo asks again and clearing covers every page" {
     provide { std.sys.MemFs, std.sys.Clock.Test, MixerBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
-        MixerFixture(mix_config(20, 1), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        MixerFixture(mix_config(20, 1), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
         let ctx = mix_ctx("/mixer")
         let html = mix_text(mix_open(ctx, .Audio)?)
         let ask = mix_send(ctx, mix_body(html, "strip-1", "mixer-solo"))?
@@ -368,7 +368,7 @@ test "browser mixer: the first solo asks again and clearing covers every page" {
 
 test "browser mixer: races, bad values, other projects and refusals change nothing" {
     provide { std.sys.MemFs, std.sys.Clock.Test, MixerBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
-        MixerFixture(mix_config(4, 1), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        MixerFixture(mix_config(4, 1), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
         let ctx = mix_ctx("/mixer")
         let html = mix_text(mix_open(ctx, .Audio)?)
         for role in [freemix.protocol.Role.Viewer, .Graphics, .Replay] {
@@ -411,7 +411,7 @@ test "browser mixer: races, bad values, other projects and refusals change nothi
 test "browser mixer: an absent or foreign authority shows no desk" {
     for mode in ["down", "foreign"] {
         provide { std.sys.MemFs, std.sys.Clock.Test, MixerBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
-            MixerFixture(mix_config(4, 1), mode), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+            MixerFixture(mix_config(4, 1), mode), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
             let page = mix_open(mix_ctx("/mixer", true), .Audio)?
             assert page.status == 503 && std.text.contains(mix_text(page), "El mezclador no está disponible") && !std.text.contains(mix_text(page), "Ana")
             let once: str = ""
@@ -424,7 +424,7 @@ test "browser mixer: an absent or foreign authority shows no desk" {
 
 test "browser mixer: a microphone joins a group, shares, pauses and leaves, each time once" {
     provide { std.sys.MemFs, std.sys.Clock.Test, MixerBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
-        MixerFixture(mix_config(3, 1), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        MixerFixture(mix_config(3, 1), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
         let ctx = mix_ctx("/mixer")
         let html = mix_text(mix_open(ctx, .Audio)?)
         assert !mix_part(html, "strip-1").contains("mixer-share-out") && mix_part(html, "strip-1").contains("name='mic-group'") && !mix_part(html, "master").contains("name='mic-group'")
@@ -453,7 +453,7 @@ test "browser mixer: a microphone joins a group, shares, pauses and leaves, each
 
 test "browser mixer: groups are made, filled, played and deleted, each by the role that may" {
     provide { std.sys.MemFs, std.sys.Clock.Test, MixerBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
-        MixerFixture(mix_config(3, 1), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        MixerFixture(mix_config(3, 1), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
         let ctx = mix_ctx("/mixer")
         // Whoever only mixes sees no form that edits.
         let html = mix_read(mix_open(ctx, .Audio)?)
@@ -499,7 +499,7 @@ priv fn mix_ceiling(html: str, op: str, more: str) -> str { "${std.text.replace(
 
 test "browser mixer: whoever mixes sets, lifts and gives back the ceilings of the outputs" {
     provide { std.sys.MemFs, std.sys.Clock.Test, MixerBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
-        MixerFixture(mix_config(3, 1), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        MixerFixture(mix_config(3, 1), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
         let ctx = mix_ctx("/mixer")
         let html = mix_read(mix_open(ctx, .Audio)?)
         assert html.contains("Output ceilings") && html.contains("id='ceiling-iso'") && html.contains("id='new-ceiling'")

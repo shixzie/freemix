@@ -729,10 +729,9 @@ priv layer SecureNet: std.sys.Net needs { std.sys.Net, SecureSockets, SocketClos
         std.sys.Net.try_sendfile_os(fd, file, offset, len)?
     }
 
-    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> {
-        if SecureSockets.holds(fd.borrow().raw_fd()) { return .None }
-        std.sys.Net.native_fd(fd)
-    }
+    // With this number the server lets the kernel (io_uring) accept, read and write past this layer, so an HTTPS
+    // listener would speak plain HTTP. Without TLS too: the show ticks in the server's loop, which is made for `Poll`.
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
 
     fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } {
         if !SecureSockets.shut(fd.borrow().raw_fd()) { std.sys.Net.shutdown_write(fd)? }

@@ -83,11 +83,11 @@ priv fn display_parse_refresh(text: str) -> Option<u64> {
     if text.len() == 0 { return .None }
     let pair = io_split_once(text, ".")
     let whole_text = match pair {
-        .Some(p) => p.before,
-        .None => text,
+        .Some(p) => p.before.clone(),
+        .None => text.clone(),
     }
     let frac_text = match pair {
-        .Some(p) => p.after,
+        .Some(p) => p.after.clone(),
         .None => "",
     }
     if whole_text.len() == 0 || frac_text.len() > 3 { return .None }
@@ -116,8 +116,8 @@ priv fn display_parse_refresh(text: str) -> Option<u64> {
 pub fn parse_display_mode(value: str) -> DisplayMode fails { DisplayConfigError } {
     let pair = io_split_once(value, "@")
     let raster = match pair {
-        .Some(p) => p.before,
-        .None => value,
+        .Some(p) => p.before.clone(),
+        .None => value.clone(),
     }
     let refresh_text: Option<str> = match pair {
         .Some(p) => .Some(p.after.clone()),

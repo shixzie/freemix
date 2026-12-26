@@ -1,9 +1,9 @@
 namespace freemix.api
 
 test "ControlApi media routes submit exact commands and report a pending reload" {
-    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
         provide { http.Call.Loopback } {
-            let client = ControlApi.Client { base: "http://local" }
+            let client = ControlApi.Http.Client { base: "http://local" }
             let auth: Option<str> = .Some("Bearer test-token")
             let input = api_id(1)
             let paused = std.json.decode<ApiMediaControlRequest>("{\"input\":1,\"operation\":\"pause\"}")?

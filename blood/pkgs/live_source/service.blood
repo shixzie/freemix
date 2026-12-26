@@ -229,7 +229,7 @@ pub layer Sources.Ffmpeg: Sources needs { freemix.process.Processes, std.sys.Clo
     defer close_all(state)
 
     fn open(spec: SourceSpec) -> u64 fails { SourceError } {
-        state.with_try { mut t => open_source(mut t, spec)? }
+        state.with { mut t => open_source(mut t, spec)? }
     }
 
     fn poll(budget_ms: u64) {
@@ -253,7 +253,7 @@ pub layer Sources.Ffmpeg: Sources needs { freemix.process.Processes, std.sys.Clo
     }
 
     fn read(id: u64, frames: u64) -> Block fails { SourceError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = index_of(t, id)?
             read_tick(mut t.sources[i], frames)?
         }
@@ -271,14 +271,14 @@ pub layer Sources.Ffmpeg: Sources needs { freemix.process.Processes, std.sys.Clo
     }
 
     fn pause(id: u64) fails { SourceError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = index_of(t, id)?
             t.sources[i].paused = true
         }
     }
 
     fn resume(id: u64) fails { SourceError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = index_of(t, id)?
             t.sources[i].paused = false
             if t.sources[i].parked { t.sources[i].stage = .Waiting { until: 0 } }
@@ -287,19 +287,19 @@ pub layer Sources.Ffmpeg: Sources needs { freemix.process.Processes, std.sys.Clo
     }
 
     fn seek(id: u64, clip: u64, at_ms: u64) fails { SourceError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = index_of(t, id)?
             seek_source(mut t.sources[i], mut t.dead, clip, at_ms)?
         }
     }
 
     fn reconfigure(id: u64, spec: SourceSpec, clip: u64, at_ms: u64) fails { SourceError } {
-        state.with_try { mut t => reconfigure_source(mut t, id, spec, clip, at_ms)? }
+        state.with { mut t => reconfigure_source(mut t, id, spec, clip, at_ms)? }
     }
 
     fn set_speed(id: u64, basis_points: u32, mute: bool) fails { SourceError } {
         if basis_points < 2500 || basis_points > 40000 { fail SourceError.InvalidSpec }
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = index_of(t, id)?
             if is_live(t.sources[i]) { fail SourceError.NotSupported }
             let at = position(t.sources[i])
@@ -312,7 +312,7 @@ pub layer Sources.Ffmpeg: Sources needs { freemix.process.Processes, std.sys.Clo
     }
 
     fn set_repeat(id: u64, repeat: bool) fails { SourceError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = index_of(t, id)?
             if is_live(t.sources[i]) || (repeat && t.sources[i].spec.growth is .Some(_)) { fail SourceError.NotSupported }
             t.sources[i].repeat = repeat
@@ -320,21 +320,21 @@ pub layer Sources.Ffmpeg: Sources needs { freemix.process.Processes, std.sys.Clo
     }
 
     fn restart(id: u64) fails { SourceError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = index_of(t, id)?
             restart_source(mut t.sources[i], mut t.dead)?
         }
     }
 
     fn status(id: u64) -> SourceStatus fails { SourceError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = index_of(t, id)?
             status_of(t.sources[i])
         }
     }
 
     fn reserve_stinger_bytes(bytes: u64) fails { SourceError } {
-        state.with_try { mut t => reserve_clips(mut t, bytes)? }
+        state.with { mut t => reserve_clips(mut t, bytes)? }
     }
 
     fn list() -> Vec<u64> {
@@ -342,7 +342,7 @@ pub layer Sources.Ffmpeg: Sources needs { freemix.process.Processes, std.sys.Clo
     }
 
     fn close(id: u64) fails { SourceError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = index_of(t, id)?
             drop_child(mut t.sources[i], mut t.dead)
             drop_watch(mut t.sources[i], mut t.dead)

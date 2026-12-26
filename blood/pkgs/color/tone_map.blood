@@ -25,14 +25,14 @@ pub enum ToneMapError {
     InvalidFilmicParameter
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn tone_finite_rgb(rgb: color.Rgb) -> bool {
-    std.f32.is_finite(rgb.r) && std.f32.is_finite(rgb.g) && std.f32.is_finite(rgb.b)
+    freemix.types.f32_is_finite(rgb.r) && freemix.types.f32_is_finite(rgb.g) && freemix.types.f32_is_finite(rgb.b)
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn tone_finite_positive(x: f32) -> bool {
-    std.f32.is_finite(x) && x > 0.0
+    freemix.types.f32_is_finite(x) && x > 0.0
 }
 
 /// Extended Reinhard luminance mapping. `source_peak_nits` and
@@ -65,7 +65,7 @@ pub fn reinhard_rgb(
     mapped
 }
 
-@inline
+@inline(always)
 priv fn hable(x: f64) -> f64 {
     let a = 0.15
     let b = 0.50
@@ -92,25 +92,25 @@ pub fn filmic_rgb(rgb: color.Rgb, exposure_bias: f32, white_point: f32) -> color
     )
 }
 
-@inline
+@inline(always)
 priv fn filmic_channel(v: f32, bias: f64, white_scale: f64) -> f32 {
     let x = std.f32.max(v, 0.0).to_f64() * bias
     (hable(x) / white_scale).to_f32()
 }
 
-@inline
+@inline(always)
 priv fn hlg_knee(x: f64, knee: f64) -> f64 {
     if x <= knee { return x }
     let span = 1.0 - knee
     knee + span * (1.0 - std.f64.exp(-(x - knee) / span))
 }
 
-@inline
+@inline(always)
 priv fn hlg_channel(v: f32, knee: f64) -> f32 {
     hlg_knee(std.f32.max(v, 0.0).to_f64(), knee).to_f32()
 }
 
-@inline
+@inline(always)
 priv fn clip_channel(v: f32, peak: f64) -> f32 {
     std.f64.min(std.f32.max(v, 0.0).to_f64() / peak, 1.0).to_f32()
 }

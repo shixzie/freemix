@@ -103,7 +103,7 @@ priv fn station_picture(
     media: std.sync.Mutex<MediaState>, show: freemix.engine.ShowState, project: freemix.model.Project, bus: freemix.live_video.Bus,
 ) -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
     let size = project.settings.video.dims
-    media.with_try { mut live =>
+    media.with { mut live =>
         freemix.live_video.render(mut live.video, show, project, live.frames.view_of(), bus, size.width, size.height)?
     }
 }

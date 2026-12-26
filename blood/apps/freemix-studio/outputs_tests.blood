@@ -142,7 +142,7 @@ test "outputs: options keep supervised and remote sessions apart" {
 }
 
 test "launch: a daemon that keeps exiting is reported once and leaves no child" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.tasks.PoolTasks } {
         provide { freemix.process.Processes.Posix } {
             let plan = LaunchPlan {
                 spec: freemix.process.ProcSpec { program: "/usr/bin/false" },

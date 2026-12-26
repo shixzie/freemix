@@ -462,7 +462,7 @@ priv fn add_bed(mut line: ReturnLine, a: LiveAudio, feed: ReturnFeed, group: u64
 priv fn add_talk(src: [f32], gain: Ramp, mut dst: [f32]) {
     let frames = src.len()
     for f in 0..frames {
-        if !std.f32.is_finite(src[f]) { continue }
+        if !freemix.types.f32_is_finite(src[f]) { continue }
         let g = if f + 1 == frames { gain.to } else { gain.from + (gain.to - gain.from) * (f + 1).to_f32() / frames.to_f32() }
         dst[2*f] += src[f] * g
         dst[2*f+1] += src[f] * g

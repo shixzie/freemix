@@ -41,7 +41,7 @@ priv fn slg_part(png: Vec<u8>, part: u16) -> freemix.protocol.PagedPageContent {
 test "web presenter: the larger picture comes in one answer, and the small one while there is none" {
     for (page, large) in [(0u64, 1u32), (1, 0), (2, 2), (3, 0), (4, 0)] {
         provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
-            MixerFixture(mix_config(4, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+            MixerFixture(mix_config(4, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
             freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
             provide { MixerMeters, SlidesLarge } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?

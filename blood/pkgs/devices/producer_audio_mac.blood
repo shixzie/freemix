@@ -413,13 +413,13 @@ pub layer ProducerAudio.Mac: ProducerAudio needs { std.Unsafe, KitSys, ProducerS
     defer pa_end(state)
 
     fn access() -> ProducerAccess { state.with { mut h => pa_access(mut h) } }
-    fn ask_access() fails { DeviceError } { state.with_try { mut h => pa_question(mut h)? } }
+    fn ask_access() fails { DeviceError } { state.with { mut h => pa_question(mut h)? } }
     fn devices() -> Vec<ProducerDevice> fails { DeviceError } { pa_list()? }
-    fn open(side: ProducerSide, key: str) fails { DeviceError } { state.with_try { mut h => pa_open(mut h, side, key)? } }
-    fn hear() -> Vec<f32> fails { DeviceError } { state.with_try { mut h => pa_hear(h)? } }
-    fn room() -> u64 fails { DeviceError } { state.with_try { mut h => pa_room(mut h)? } }
-    fn play(samples: [f32]) fails { DeviceError } { state.with_try { mut h => pa_play(mut h, samples, 1)? } }
-    fn play_stereo(samples: [f32]) fails { DeviceError } { state.with_try { mut h => pa_play(mut h, samples, 2)? } }
+    fn open(side: ProducerSide, key: str) fails { DeviceError } { state.with { mut h => pa_open(mut h, side, key)? } }
+    fn hear() -> Vec<f32> fails { DeviceError } { state.with { mut h => pa_hear(h)? } }
+    fn room() -> u64 fails { DeviceError } { state.with { mut h => pa_room(mut h)? } }
+    fn play(samples: [f32]) fails { DeviceError } { state.with { mut h => pa_play(mut h, samples, 1)? } }
+    fn play_stereo(samples: [f32]) fails { DeviceError } { state.with { mut h => pa_play(mut h, samples, 2)? } }
     fn close(side: ProducerSide) {
         state.with { mut h => if side == .Microphone { pa_shut(mut h.mic) } else { pa_shut(mut h.ear) } }
     }

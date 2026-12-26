@@ -356,7 +356,7 @@ test "reconfigure budgets the new spec in place of the old" {
         assert t.sources[0].base_ms == 500 && t.sources[0].generation == 2
         // Ten bits take more, and the seven others leave no room for it.
         let deeper = large.clone()
-        if deeper.video is .Some(c) { c.deep = true; deeper.video = .Some(c) }
+        if deeper.video is .Some(was) { let c = was; c.deep = true; deeper.video = .Some(c) }
         assert (try reconfigure_source(mut t, id, deeper, 0, 0)) is .Err(.Capacity)
         assert t.sources[0].spec.video is .Some(kept) && !kept.deep && t.sources[0].generation == 2
     } }

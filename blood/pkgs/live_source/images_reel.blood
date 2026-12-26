@@ -176,7 +176,8 @@ priv fn settle(mut r: ImageReel) {
     let shot = show_shot(t, slot, slide, if final { slide } else { slide_at(mut r.orders, t, slot.ordinal + 1) })
     if usable(r.health, r.catalogue.slides[shot.incoming.slide]) is .Some(file) {
         shot.incoming.file = file
-        if shot.outgoing is .Some(view) {
+        if shot.outgoing is .Some(leaving) {
+            let view = leaving
             view.file = usable(r.health, r.catalogue.slides[view.slide]) ?? file
             shot.outgoing = .Some(view)
         }

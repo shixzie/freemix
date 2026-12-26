@@ -63,7 +63,7 @@ priv fn sa_dial(ca: u8) -> Caller needs { Pipes } fails { tls.CertWriteError, tl
     let roots = tls.TrustStore.new()
     roots.insert_der(sa_root(ca)?.view_of())?
     let config = tls.ClientConfig { server_name: tls.ServerName.Dns { name: "example.test" }, roots, alpn: ["http/1.1"] }
-    let hs = tls.io.Handshake.client_manual(config, std.os.from_raw(raw), [raw.to_u8(); 32],
+    let hs = tls.io.Handshake.client_manual(move config, std.os.from_raw(raw), [raw.to_u8(); 32],
         std.time.Timestamp { ns: 2_000 * 86_400_000_000_000 })
     Caller { raw, line: Dialed.Shaking(move hs), unsent: std.bytes.Bytes.new(), heard: std.bytes.Bytes.new() }
 }

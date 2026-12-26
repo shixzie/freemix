@@ -6,7 +6,7 @@ priv fn session_connect(
     now_ms: u64,
 ) -> SessionAdmission needs { RolePolicy } fails { AdmissionError } {
     let grant = RolePolicy.resolve(token)
-    state.with_try { mut core => admit_session(mut core, grant, now_ms)? }
+    state.with { mut core => admit_session(mut core, grant, now_ms)? }
 }
 
 priv fn session_connect_web(
@@ -15,7 +15,7 @@ priv fn session_connect_web(
     now_ms: u64,
 ) -> SessionAdmission needs { RolePolicy } fails { AdmissionError } {
     let grant = RolePolicy.resolve(token)
-    state.with_try { mut core => admit_web_session(mut core, grant, now_ms)? }
+    state.with { mut core => admit_web_session(mut core, grant, now_ms)? }
 }
 
 priv fn session_submit_line(
@@ -90,13 +90,13 @@ priv fn session_status_of(state: std.sync.Mutex<ServerCore>) -> ServiceStatus {
 priv fn session_mark_ready(
     state: std.sync.Mutex<ServerCore>,
 ) -> ServiceStatus fails { StatusTransitionError } {
-    state.with_try { mut core => ServerCore.mark_ready(mut core)? }
+    state.with { mut core => ServerCore.mark_ready(mut core)? }
 }
 
 priv fn session_begin_draining(
     state: std.sync.Mutex<ServerCore>,
 ) -> ServiceStatus fails { StatusTransitionError } {
-    state.with_try { mut core => ServerCore.begin_draining(mut core)? }
+    state.with { mut core => ServerCore.begin_draining(mut core)? }
 }
 
 priv fn session_mark_unhealthy(state: std.sync.Mutex<ServerCore>) -> ServiceStatus {

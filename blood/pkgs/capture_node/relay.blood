@@ -419,7 +419,7 @@ priv fn relay_bgra(mut data: Vec<u8>) {
     let i: u64 = 0
     while i + 16 <= data.len() {
         let v = std.simd.u8x16.swizzle(std.simd.u8x16.load(data, i), order)
-        std.simd.u8x16.max(v, solid).store(mut data, i)
+        freemix.types.u8x16_max(v, solid).store(mut data, i)
         i += 16
     }
     while i + 4 <= data.len() {

@@ -80,7 +80,7 @@ priv fn store_stinger(mut cache: Cache, input: freemix.types.InputId,
 // Scale two packed eight-bit channels per lane independently. The largest
 // product plus both rounding terms is 65407, so neither half carries into
 // the next one. This is exactly floor((channel * alpha + 127) / 255).
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn scale_pair(pair: simd<u32, 4>, alpha: simd<u32, 4>) -> simd<u32, 4> {
     let mask = std.simd.u32x4.splat(0x00ff00ff)

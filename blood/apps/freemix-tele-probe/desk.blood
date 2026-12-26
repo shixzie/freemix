@@ -70,13 +70,13 @@ priv layer DrawEasel(run: u64): Easel, freemix.telestrator_web.InkDesk {
         fails { freemix.telestrator_web.InkFault } {
         let words: Option<freemix.telestrator.TextStamp> = .None
         if ask.op == "text" {
-            let (height, side) = state.with_try { mut s => s.room.lettering(caller, ask, now_ms)? }
+            let (height, side) = state.with { mut s => s.room.lettering(caller, ask, now_ms)? }
             words = freemix.telestrator_web.ink_words(ask.text, height, side)
         }
-        state.with_try { mut s => s.room.act(caller, ask, words, now_ms)? }
+        state.with { mut s => s.room.act(caller, ask, words, now_ms)? }
     }
     fn view(caller: freemix.ingress.CallerContext, seat: u64, since: Option<u64>, now_ms: u64) -> freemix.telestrator_web.InkState
-        fails { freemix.telestrator_web.InkFault } { state.with_try { mut s => s.room.view(caller, seat, since, now_ms)? } }
+        fails { freemix.telestrator_web.InkFault } { state.with { mut s => s.room.view(caller, seat, since, now_ms)? } }
     fn picture(caller: freemix.ingress.CallerContext, image: u64, mark: u64) -> Option<(u64, u64, Vec<u8>)> {
         state.with { s => s.room.picture(caller, image, mark) }
     }

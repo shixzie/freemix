@@ -4,7 +4,7 @@ namespace freemix_cli_main
 // stderr, and return the exit status (0 ok, 1 domain/IO error, 2 usage).
 pub fn main() -> u8 needs { std.sys.Host } {
     if provide { freemix.vetting.VetSys } { try_input_command(std.os.args()) } is .Some(code) { return code }
-    provide { std.os.Libc, std.sys.ProcSys } { provide { freemix.vetting.FileTrial.Live(freemix.vetting.vet_launch()) } {
+    provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys } { provide { freemix.vetting.FileTrial.Live(freemix.vetting.vet_launch()) } {
             // `std.os.args()` already excludes the program name.
             let options = language_options(std.os.args().view_of()) catch {
                 e => {
@@ -43,7 +43,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 } else if !args.is_empty() && args[0] == "stream-services" {
                     run_stream_services(args.view_of())
                 } else if is_keymap_listen(args.view_of()) {
-                    provide { std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { provide { freemix.process.Processes.Posix } { run_keymap_listen(args) } }
+                    provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.tasks.PoolTasks } { provide { freemix.process.Processes.Posix } { run_keymap_listen(args) } }
                 } else if is_keymap_press(args.view_of()) {
                     provide { std.tasks.PoolTasks } { run_keymap_press(args) }
                 } else if remote_command_line(args) is .Some(remote) {

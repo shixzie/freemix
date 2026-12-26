@@ -264,7 +264,7 @@ priv fn direct_worker(job: DirectJob) -> bool
 /// outlives the worker and no other owner's lock covers them. Fork it inside
 /// `provide { std.sys.Env.Snapshot }`, as for `disk_worker`.
 priv fn direct_host(job: DirectJob) -> bool
-    needs { DirectControl, std.sys.Env, std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, std.tasks.Tasks } {
+    needs { DirectControl, std.sys.Env, std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.live_sink.VolumeSys, std.tasks.Tasks } {
     if job.plans.is_empty() { return true }
     provide { freemix.process.Processes.Posix, freemix.live_sink.Volume.Posix } { direct_worker(job) }
 }

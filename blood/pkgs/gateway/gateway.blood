@@ -239,7 +239,7 @@ priv fn browser_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     }
 }
 
-/// Install outside ControlApi.App and any bearer monitor routes, inside Exchange.FromApp.
+/// Install outside ControlApi.Http.App and any bearer monitor routes, inside Exchange.FromApp.
 pub layer Browser: http.App needs {
     http.App, freemix.api.TokenAuthenticator, freemix.api.ControlApi,
     freemix.ingress.Authority, std.sys.Clock, std.sys.Random

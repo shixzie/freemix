@@ -54,7 +54,7 @@ priv layer RelayTestWireMemory: RelayTestWire {
     fn cut() { net.with { mut s => for e in mut s.ends { e.open = false } } }
     fn moved() -> u64 { net.with { mut s => s.moved } }
     fn dial() -> u64 fails { RelayLinkError } {
-        net.with_try { mut s =>
+        net.with { mut s =>
             if s.door.is_none() { fail RelayLinkError.Failed }
             let id = s.next
             s.next += 2
@@ -65,7 +65,7 @@ priv layer RelayTestWireMemory: RelayTestWire {
         }
     }
     fn trust(id: u64) -> RelayTrust fails { RelayLinkError } {
-        net.with_try { mut s =>
+        net.with { mut s =>
             let _ = relay_test_end(s, id)?
             s.trust
         }
@@ -89,7 +89,7 @@ priv layer RelayTestWireMemory: RelayTestWire {
         }
     }
     fn send(id: u64, bytes: [u8]) -> u64 fails { RelayLinkError } {
-        net.with_try { mut s =>
+        net.with { mut s =>
             let i = relay_test_end(s, id)?
             if !s.ends[i].open { fail RelayLinkError.Failed }
             let to = relay_test_end(s, s.ends[i].other)?
@@ -101,7 +101,7 @@ priv layer RelayTestWireMemory: RelayTestWire {
         }
     }
     fn recv(id: u64, max: u64) -> RelayRead fails { RelayLinkError } {
-        net.with_try { mut s =>
+        net.with { mut s =>
             let i = relay_test_end(s, id)?
             let n = std.num.min<u64>(std.num.min<u64>(max, s.chunk), s.ends[i].rx.len())
             if n == 0 { return if s.ends[i].open { RelayRead.Idle } else { RelayRead.Closed } }

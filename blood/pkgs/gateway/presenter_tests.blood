@@ -37,7 +37,7 @@ priv fn sl_state(server: http.TestServer, jar: str, input: u64) -> SlidesState n
 
 test "web presenter: slide, notes and pictures reach an operator, explained in both languages" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
-        MixerFixture(mix_config(4, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        MixerFixture(mix_config(4, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
         provide { MixerMeters, SlidesShow } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
@@ -74,7 +74,7 @@ test "web presenter: slide, notes and pictures reach an operator, explained in b
 
 test "web presenter: a press turns the page once, and only an operator's" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
-        MixerFixture(mix_config(4, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        MixerFixture(mix_config(4, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
         provide { MixerMeters, SlidesShow } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?

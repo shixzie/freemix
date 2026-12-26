@@ -99,7 +99,7 @@ pub layer SessionIo.Live(config: Config): SessionIo needs {
     let state: std.sync.Mutex<LoopState> = std.sync.Mutex.new(empty_loop())
 
     fn open() -> Ports fails { OpenError } {
-        state.with_try { mut s => open_all(mut s, config)? }
+        state.with { mut s => open_all(mut s, config)? }
     }
 
     fn poll_once(now_ms: u64) -> u64 {
@@ -134,7 +134,7 @@ pub layer SessionIo.Live(config: Config): SessionIo needs {
 
     fn upgrade(request: freemix.api.GatewayRequest, origin: WebOrigin, now_ms: u64) -> WebSocketAccept
         fails { WebSocketRefusal } {
-        state.with_try { mut s => upgrade_web(mut s, request, origin, now_ms)? }
+        state.with { mut s => upgrade_web(mut s, request, origin, now_ms)? }
     }
 
     fn adopt(ticket: u64, move socket: std.os.Fd, early: [u8], now_ms: u64) -> bool {

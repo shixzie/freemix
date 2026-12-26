@@ -510,7 +510,8 @@ pub fn ReturnSeat.judge(mut s: ReturnSeat, now_ms: u64, canvas: (u64, u64), line
         s.fits = std.num.min(1, s.ladder.len() - 1)
         s.control = return_control(s.ladder, s.fits)
     }
-    if line_bps is .Some(bps) && now_ms >= s.judged_ms + RETURN_JUDGE_MS && s.control is .Some(c) {
+    if line_bps is .Some(bps) && now_ms >= s.judged_ms + RETURN_JUDGE_MS && s.control is .Some(control) {
+        let c = control.clone()
         s.judged_ms = now_ms
         let estimate = freemix.network.WebrtcBandwidthEstimate {
             at_ms: now_ms, source: .Twcc, bitrate_bps: bps.saturating_sub(RETURN_BESIDE_BPS), loss_permille: std.num.min(loss_permille, 1000).to_u16(),

@@ -268,7 +268,7 @@ pub layer OscReceiver.Live(config: OscConfig): OscReceiver needs { std.sys.Net, 
     fn open() -> Option<u16> fails { OscOpenError } {
         let .Some(port) = config.listen else { return .None }
         if config.operator.matches(freemix.auth.TokenDigest.from_token(DEFAULT_OPERATOR_TOKEN)) { fail OscOpenError.DefaultToken }
-        state.with_try { mut s =>
+        state.with { mut s =>
             if s.socket.is_none() {
                 let (raw, bound) = osc_open(port)?
                 s.socket = .Some(raw)

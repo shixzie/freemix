@@ -38,7 +38,7 @@ pub enum IccCurve {
 }
 
 /// Clips to [0, 1]. Anything that is not a number becomes 0.
-@inline
+@inline(always)
 priv fn icc_unit(v: f64) -> f64 { if v >= 1.0 { 1.0 } else if v > 0.0 { v } else { 0.0 } }
 
 priv fn icc_power(base: f64, g: f64) -> f64 { if base > 0.0 { std.f64.pow(base, g) } else { 0.0 } }

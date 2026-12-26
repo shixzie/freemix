@@ -128,7 +128,7 @@ pub layer TelestratorDesk.Live(seed: Option<freemix.telestrator_web.InkSeed>): T
     fn act(caller: freemix.ingress.CallerContext, ask: freemix.telestrator_web.InkAsk, now_ms: u64) -> freemix.telestrator_web.InkDone
         fails { freemix.telestrator_web.InkFault } { freemix.telestrator_web.ink_act(state, caller, ask, now_ms)? }
     fn view(caller: freemix.ingress.CallerContext, seat: u64, since: Option<u64>, now_ms: u64) -> freemix.telestrator_web.InkState
-        fails { freemix.telestrator_web.InkFault } { state.with_try { mut room => room.view(caller, seat, since, now_ms)? } }
+        fails { freemix.telestrator_web.InkFault } { state.with { mut room => room.view(caller, seat, since, now_ms)? } }
     fn picture(caller: freemix.ingress.CallerContext, image: u64, mark: u64) -> Option<(u64, u64, Vec<u8>)> {
         state.with { room => room.picture(caller, image, mark) }
     }
@@ -137,7 +137,7 @@ pub layer TelestratorDesk.Live(seed: Option<freemix.telestrator_web.InkSeed>): T
     }
     fn words(order: freemix.protocol.DrawOrder) -> Option<freemix.telestrator.TextStamp> { freemix.telestrator_web.ink_order_words(state, order) }
     fn order(caller: freemix.ingress.CallerContext, order: freemix.protocol.DrawOrder, words: Option<freemix.telestrator.TextStamp>, now_ms: u64)
-        fails { freemix.telestrator_web.InkFault } { state.with_try { mut room => room.order(caller, order, words, now_ms)? } }
+        fails { freemix.telestrator_web.InkFault } { state.with { mut room => room.order(caller, order, words, now_ms)? } }
     fn live() -> Option<freemix.telestrator_web.InkLive> { if seed.is_none() { .None } else { .Some(state.with { room => room.live() }) } }
     fn arrange(setup: freemix.telestrator_web.InkSetup) { state.with { mut room => room.arrange(setup) } }
     fn stock(name: str, image: freemix.telestrator.ImageStamp) -> bool { state.with { mut room => room.stock(name, image.clone()) } }

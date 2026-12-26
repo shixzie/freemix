@@ -221,7 +221,7 @@ priv fn quad_map(quad: ProjectedQuad) -> Option<QuadMap> {
     let e = ys[3] - ys[0] + h * ys[3]
     let f = ys[0]
     let det = a * (e - f * h) - b * (d - f * g) + c * (d * h - e * g)
-    if det == 0.0 || !std.f64.is_finite(det) {
+    if det == 0.0 || !freemix.types.f64_is_finite(det) {
         return .None
     }
     .Some(QuadMap {
@@ -315,7 +315,7 @@ priv fn scale_sample(s: Sample, k: f32) -> Sample {
 }
 
 /// Premultiplied source-over into the accumulator.
-@inline
+@inline(always)
 priv fn blend_over(mut target: [f32], i: u64, s: Sample) -> () {
     let keep = 1.0 - s.a
     target[i] = s.r + target[i] * keep
@@ -468,7 +468,7 @@ priv fn upright_step(q: QuadMap, at: f64, across: bool, flip: bool, size: u64) -
 }
 
 /// `sample_surface` for bilinear steps already split into texels.
-@inline
+@inline(always)
 priv fn sample_steps(s: SetSurface, x: AxisStep, y: AxisStep, opaque: bool) -> Sample {
     let upper = mix(texel(s, x.low, y.low, opaque), texel(s, x.high, y.low, opaque), x.weight)
     let lower = mix(texel(s, x.low, y.high, opaque), texel(s, x.high, y.high, opaque), x.weight)

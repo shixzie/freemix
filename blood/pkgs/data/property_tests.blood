@@ -3,7 +3,8 @@ namespace freemix.data
 test "csv serialize parse roundtrip on random tables" (seed: u64, mut t: std.Tape) {
     let headers: Vec<str> = ["h1".clone(), "h2".clone(), "h3".clone()]
     let _ = seed
-    for _ in 0..20 {
+    // More rounds than this spend the 64 MiB that a test may use in the interpreter.
+    for _ in 0..10 {
         let row_count = t.uint_span(0u64, 4u64)
         let rows: Vec<Vec<str>> = []
         let r: u64 = 0u64

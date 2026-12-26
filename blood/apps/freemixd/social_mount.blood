@@ -5,7 +5,7 @@ namespace freemixd_main
 priv fn serve_social(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs { freemix.live_sink.RecordDesk, Vetting, freemix.live_source.KitFeeds, MidiSystem, TlsRotation, WorkerWatch,
     OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, DataFeeds, std.sys.TlsRoots, std.sys.Dns,
-    std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.daemon_statistics.SpaceSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
+    std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.live_sink.VolumeSys, freemix.daemon_statistics.SpaceSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
     std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
     freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter, DisplayProbe,
@@ -89,7 +89,7 @@ priv fn social_table(rows: [freemix.social.DeskRow]) -> freemix.data.DataTable {
     let out: Vec<Vec<freemix.data.DataValue>> = []
     for row in rows {
         let m = row.message
-        out.push([.String(m.author_name.clone()), .String((m.author_handle ?? "").clone()), .String(m.body.clone()), .String(m.key.provider_id.value.clone()), .String(m.key.account_id.value.clone())])
+        out.push([.String(m.author_name.clone()), .String((m.author_handle ?? "").clone()), .String(m.body.clone()), .String(m.key.provider_id.as_str()), .String(m.key.account_id.as_str())])
     }
     freemix.data.DataTable { headers: ["author", "handle", "message", "platform", "source"], rows: out }
 }

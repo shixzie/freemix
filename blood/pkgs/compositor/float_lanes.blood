@@ -57,4 +57,4 @@ priv fn wide_abs(v: simd<f32, 8>) -> simd<f32, 8> { wide_floats(wide_bits(v) & s
 
 /// `unit` on eight lanes; what is not a number is 0.
 @inline(always)
-priv fn wide_unit(v: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(v > wide(0.0), std.simd.f32x8.min(v, wide(1.0)), wide(0.0)) }
+priv fn wide_unit(v: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(v > wide(0.0), freemix.types.f32x8_min(v, wide(1.0)), wide(0.0)) }

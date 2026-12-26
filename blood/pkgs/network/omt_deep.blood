@@ -28,7 +28,7 @@ priv fn omt_deep_ok(v: OmtVideoFrame) -> bool {
         && v.codec.data_len(v.width, v.height) == .Some(v.data.len())
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn omt_word_at(data: [u8], sample: u64) -> u16 { data[sample * 2].to_u16() | (data[sample * 2 + 1].to_u16() << 8) }
 
 priv fn omt_deep_alpha(v: OmtVideoFrame) -> bool { v.codec is .Pa16 && v.flags.contains(OmtVideoFlags.alpha()) }

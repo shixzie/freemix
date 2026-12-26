@@ -3,7 +3,7 @@ source states.
 
 The executables hold code of the Blood standard library and of its packages http,
 image, audio, color, gpu, graph, cache, log, math, metrics, motion, pool,
-ratelimit, rational, timeline and toml, all from the Blood toolchain 0.0.19:
+ratelimit, rational, timeline, toml, tls and html, all from the Blood toolchain 0.0.23:
   licenses/blood-MIT.txt            the toolchain and its packages
   licenses/blood-third-party.md     what those include from others
   licenses/unicode.txt              tables of the Unicode Character Database

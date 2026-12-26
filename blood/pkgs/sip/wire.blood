@@ -387,7 +387,7 @@ priv fn send_stream(mut w: SipWireState, now_ms: u64, at: std.sys.SocketAddr, sa
         if safe {
             let .Some(config) = SipTls.trust(at) else { return seal_end(move seal) }
             let .Some(seed) = wire_seed() else { return seal_end(move seal) }
-            seal_end(std.mem.replace<SipSeal>(mut seal, SipSeal.Client { hs: tls.TlsHandshake.client(config, seed, std.sys.Clock.wall()) }))
+            seal_end(std.mem.replace<SipSeal>(mut seal, SipSeal.Client { hs: tls.TlsHandshake.client(move config, seed, std.sys.Clock.wall()) }))
         }
         let started = std.sys.Net.connect_start(at) catch { _ => return seal_end(move seal) }
         let (raw, dialling) = match move started {

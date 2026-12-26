@@ -14,7 +14,7 @@ pub layer FileTrial.Off: FileTrial {
     fn refuse(word: str, bytes: [u8]) -> Option<VetFault> { .None }
 }
 
-pub layer FileTrial.Live(launch: VetLaunch): FileTrial needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Fs } {
+pub layer FileTrial.Live(launch: VetLaunch): FileTrial needs { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Clock, std.sys.Fs } {
     fn refuse(word: str, bytes: [u8]) -> Option<VetFault> {
         provide { freemix.process.Processes.Posix } { vet_child(launch, word, bytes, if vet_is_whole(word) { 30_000 } else { 10_000 }) }.err()
     }

@@ -68,7 +68,7 @@ priv fn lane_log2(x: simd<f32, 8>) -> simd<f32, 8> {
 /// Two to the power of each lane, from 2^-126 to 2^127.
 @inline(always) @overflow(wrap)
 priv fn lane_exp2(v: simd<f32, 8>) -> simd<f32, 8> {
-    let y = std.simd.f32x8.min(std.simd.f32x8.max(v, lanes(-126.0)), lanes(126.9))
+    let y = freemix.types.f32x8_min(freemix.types.f32x8_max(v, lanes(-126.0)), lanes(126.9))
     // Beyond 2^23 a float has no room for a fraction: adding 1.5 * 2^23 rounds
     // to a whole number and leaves it in the lowest bits.
     let whole = y + lanes(12_582_912.0)
@@ -96,7 +96,7 @@ priv fn lane_sign(size: simd<f32, 8>, from: simd<f32, 8>) -> simd<f32, 8> {
 @inline(always)
 priv fn lane_light(s: FloatSignal, v: simd<f32, 8>) -> simd<f32, 8> {
     let x = lane_finite(v)
-    let a = std.simd.f32x8.min(lane_abs(x), lanes(LANE_MOST))
+    let a = freemix.types.f32x8_min(lane_abs(x), lanes(LANE_MOST))
     match s.transfer {
         color.Transfer.Linear => x
         color.Transfer.Srgb => lane_sign(std.simd.f32x8.select(a <= lanes(12.92 * LANE_SRGB_KNEE), a * lanes(1.0 / 12.92),
@@ -106,13 +106,13 @@ priv fn lane_light(s: FloatSignal, v: simd<f32, 8>) -> simd<f32, 8> {
         color.Transfer.Gamma22 => lane_sign(std.simd.f32x8.select(a > lanes(1.0e-15), lane_pow(a, 2.2), lanes(0.0)), x)
         color.Transfer.Gamma24 => lane_sign(std.simd.f32x8.select(a > lanes(1.0e-15), lane_pow(a, 2.4), lanes(0.0)), x)
         color.Transfer.Pq => {
-            let p = lane_pow(std.simd.f32x8.min(std.simd.f32x8.max(v, lanes(1.0e-30)), lanes(1.0)), 1.0 / LANE_PQ_M2)
+            let p = lane_pow(freemix.types.f32x8_min(freemix.types.f32x8_max(v, lanes(1.0e-30)), lanes(1.0)), 1.0 / LANE_PQ_M2)
             let up = p - lanes(LANE_PQ_C1)
-            let y = lane_pow(std.simd.f32x8.max(up, lanes(1.0e-6)) / (lanes(LANE_PQ_C2) - lanes(LANE_PQ_C3) * p), 1.0 / LANE_PQ_M1)
+            let y = lane_pow(freemix.types.f32x8_max(up, lanes(1.0e-6)) / (lanes(LANE_PQ_C2) - lanes(LANE_PQ_C3) * p), 1.0 / LANE_PQ_M1)
             std.simd.f32x8.select(up > lanes(0.0), y, lanes(0.0)) * lanes(100.0)
         }
         color.Transfer.Hlg => {
-            let b = std.simd.f32x8.min(a, lanes(2.0))
+            let b = freemix.types.f32x8_min(a, lanes(2.0))
             lane_sign(std.simd.f32x8.select(b <= lanes(0.5), b * b * lanes(1.0 / 3.0),
                 (lane_exp2((b - lanes(LANE_HLG_C)) * lanes(1.442_695 / LANE_HLG_A)) + lanes(LANE_HLG_B)) * lanes(1.0 / 12.0)), x)
         }
@@ -123,7 +123,7 @@ priv fn lane_light(s: FloatSignal, v: simd<f32, 8>) -> simd<f32, 8> {
 @inline(always)
 priv fn lane_signal(s: FloatSignal, v: simd<f32, 8>) -> simd<f32, 8> {
     let x = lane_finite(v)
-    let a = std.simd.f32x8.min(lane_abs(x), lanes(LANE_MOST))
+    let a = freemix.types.f32x8_min(lane_abs(x), lanes(LANE_MOST))
     match s.transfer {
         color.Transfer.Linear => x
         color.Transfer.Srgb => lane_sign(std.simd.f32x8.select(a <= lanes(LANE_SRGB_KNEE), a * lanes(12.92),
@@ -133,12 +133,12 @@ priv fn lane_signal(s: FloatSignal, v: simd<f32, 8>) -> simd<f32, 8> {
         color.Transfer.Gamma22 => lane_sign(std.simd.f32x8.select(a > lanes(1.0e-30), lane_pow(a, 1.0 / 2.2), lanes(0.0)), x)
         color.Transfer.Gamma24 => lane_sign(std.simd.f32x8.select(a > lanes(1.0e-30), lane_pow(a, 1.0 / 2.4), lanes(0.0)), x)
         color.Transfer.Pq => {
-            let y = std.simd.f32x8.min(std.simd.f32x8.max(v * lanes(0.01), lanes(1.0e-30)), lanes(1.0))
+            let y = freemix.types.f32x8_min(freemix.types.f32x8_max(v * lanes(0.01), lanes(1.0e-30)), lanes(1.0))
             let p = lane_pow(y, LANE_PQ_M1)
             lane_pow((lanes(LANE_PQ_C1) + lanes(LANE_PQ_C2) * p) / (lanes(1.0) + lanes(LANE_PQ_C3) * p), LANE_PQ_M2)
         }
         color.Transfer.Hlg => lane_sign(std.simd.f32x8.select(a <= lanes(1.0 / 12.0), std.simd.f32x8.sqrt(a * lanes(3.0)),
-            lane_log2(std.simd.f32x8.max(a * lanes(12.0) - lanes(LANE_HLG_B), lanes(0.5))) * lanes(LANE_HLG_A * 0.693_147_2) + lanes(LANE_HLG_C)), x)
+            lane_log2(freemix.types.f32x8_max(a * lanes(12.0) - lanes(LANE_HLG_B), lanes(0.5))) * lanes(LANE_HLG_A * 0.693_147_2) + lanes(LANE_HLG_C)), x)
     }
 }
 
@@ -198,7 +198,7 @@ priv fn lane_coverage() -> simd<f32, 8> { std.simd.f32x8.from_array([0.0, 0.0, 0
 
 @inline(always)
 priv fn lane_alpha(v: simd<f32, 8>) -> simd<f32, 8> {
-    std.simd.f32x8.min(std.simd.f32x8.max(lane_each(v, 3), lanes(0.0)), lanes(1.0))
+    freemix.types.f32x8_min(freemix.types.f32x8_max(lane_each(v, 3), lanes(0.0)), lanes(1.0))
 }
 
 /// Two pixels of working light to straight RGB signal, alpha in lane four.
@@ -280,7 +280,7 @@ priv fn lane_luminance8(p: LanePixels) -> simd<f32, 8> {
 @inline(always)
 priv fn lane_working8(s: FloatSignal, m: LaneRows, p: LanePixels) -> LanePixels {
     let v = lane_turn8(m, LanePixels { r: lane_light(s, p.r), g: lane_light(s, p.g), b: lane_light(s, p.b), a: p.a })
-    let a = std.simd.f32x8.min(std.simd.f32x8.max(p.a, lanes(0.0)), lanes(1.0))
+    let a = freemix.types.f32x8_min(freemix.types.f32x8_max(p.a, lanes(0.0)), lanes(1.0))
     let k = a
     if s.hlg {
         let y = lane_luminance8(v)
@@ -293,7 +293,7 @@ priv fn lane_working8(s: FloatSignal, m: LaneRows, p: LanePixels) -> LanePixels 
 @inline(always)
 priv fn lane_encoded8(s: FloatSignal, m: LaneRows, p: LanePixels) -> LanePixels {
     let zero = lanes(0.0)
-    let a = std.simd.f32x8.min(std.simd.f32x8.max(p.a, zero), lanes(1.0))
+    let a = freemix.types.f32x8_min(freemix.types.f32x8_max(p.a, zero), lanes(1.0))
     let seen = a > zero
     let d = std.simd.f32x8.select(seen, a, lanes(1.0))
     let x = LanePixels { r: p.r / d, g: p.g / d, b: p.b / d, a }

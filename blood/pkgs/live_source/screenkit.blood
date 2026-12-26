@@ -243,10 +243,10 @@ priv fn surveyed_kits(t: KitTable, survey: u64) -> Option<freemix.devices.KitInv
 /// asked for again.
 priv fn list_kits(state: std.sync.Mutex<KitTable>) -> freemix.devices.KitInventory
     needs { freemix.devices.ScreenKit, std.sys.Clock } fails { SourceError } {
-    let survey = state.with_try { mut t => survey_kits(mut t)? }
+    let survey = state.with { mut t => survey_kits(mut t)? }
     for _ in 0..KIT_LIST_PASSES {
         let now = std.sys.Clock.now()
-        let found = state.with_try { mut t =>
+        let found = state.with { mut t =>
             pump_kits(mut t, now)
             if t.refused.take() is .Some(error) {
                 t.survey = 0
@@ -399,13 +399,13 @@ pub layer KitFeeds.Live: KitFeeds needs { freemix.devices.ScreenKit, std.sys.Clo
     let state: std.sync.Mutex<KitTable> = std.sync.Mutex.new(KitTable {})
     defer close_kits(state)
 
-    fn open(spec: KitSpec) -> u64 fails { SourceError } { state.with_try { mut t => open_kit(mut t, spec)? } }
+    fn open(spec: KitSpec) -> u64 fails { SourceError } { state.with { mut t => open_kit(mut t, spec)? } }
 
     fn available() -> bool { true }
 
     fn list() -> freemix.devices.KitInventory fails { SourceError } { list_kits(state)? }
 
-    fn survey() -> u64 fails { SourceError } { state.with_try { mut t => survey_kits(mut t)? } }
+    fn survey() -> u64 fails { SourceError } { state.with { mut t => survey_kits(mut t)? } }
 
     fn targets(survey: u64) -> Option<freemix.devices.KitInventory> { state.with { mut t => surveyed_kits(t, survey) } }
 
@@ -415,14 +415,14 @@ pub layer KitFeeds.Live: KitFeeds needs { freemix.devices.ScreenKit, std.sys.Clo
     }
 
     fn read(id: u64, frames: u64) -> ScreenBlock fails { SourceError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = kit_index(t, id)?
             read_kit(mut t.feeds[i], frames)?
         }
     }
 
     fn pause(id: u64, paused: bool) fails { SourceError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = kit_index(t, id)?
             if t.feeds[i].paused != paused {
                 t.feeds[i].paused = paused
@@ -433,7 +433,7 @@ pub layer KitFeeds.Live: KitFeeds needs { freemix.devices.ScreenKit, std.sys.Clo
     }
 
     fn grant(id: u64, target: freemix.devices.KitTarget) fails { SourceError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = kit_index(t, id)?
             if !kit_pairs(target, t.feeds[i].spec.sound) { fail SourceError.InvalidSpec }
             t.feeds[i].spec.target = target.clone()
@@ -442,7 +442,7 @@ pub layer KitFeeds.Live: KitFeeds needs { freemix.devices.ScreenKit, std.sys.Clo
     }
 
     fn status(id: u64) -> ScreenStatus fails { SourceError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let f = t.feeds[kit_index(t, id)?]
             let (width, height) = if f.start is .Some(s) { (s.area.width, s.area.height) } else { (0u64, 0u64) }
             ScreenStatus { id, state: if f.paused { .Paused } else { f.state }, sound: f.sound, width, height,
@@ -451,7 +451,7 @@ pub layer KitFeeds.Live: KitFeeds needs { freemix.devices.ScreenKit, std.sys.Clo
     }
 
     fn close(id: u64) fails { SourceError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = kit_index(t, id)?
             stop_kit(mut t.feeds[i])
             let _ = t.feeds.try_remove(i)

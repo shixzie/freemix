@@ -557,7 +557,7 @@ pub fn mix_block(
     }
     for i in 0..expected_in {
         let v = input_data[i]
-        if !std.f32.is_finite(v) { fail AudioMixError.NonFiniteInput { sample: i } }
+        if !freemix.types.f32_is_finite(v) { fail AudioMixError.NonFiniteInput { sample: i } }
         if std.f32.abs(v) > MAX_INPUT_MAGNITUDE { fail AudioMixError.InputOutOfRange { sample: i } }
     }
     for i in 0..expected_bus { bus_outputs[i] = 0.0 }

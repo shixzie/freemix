@@ -14,7 +14,7 @@ priv fn capped(count: u64, maximum: u64, what: str) fails { WasmError } {
     if count > maximum { fail WasmError.TooLarge { what: what.clone(), maximum } }
 }
 
-@inline
+@inline(always)
 priv fn read_byte(mut r: WasmReader) -> u8 fails { WasmError } {
     if r.at >= r.end { fail bad(r.at, "unexpected end") }
     let b = r.src[r.at]

@@ -13,7 +13,7 @@ pub fn validate_playback_block(block: freemix.types.RawAudio) -> () fails { free
     }
     let i: u64 = 0
     while i < block.samples.len() {
-        if !std.f32.is_finite(block.samples[i]) {
+        if !freemix.types.f32_is_finite(block.samples[i]) {
             fail freemix.caps.SinkError.InvalidFrame
         }
         i += 1

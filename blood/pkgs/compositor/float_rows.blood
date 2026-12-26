@@ -43,11 +43,11 @@ priv fn wide_factor(k: WideKey, r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8
     if k.chroma {
         let cb = (wide(-29.0) * r - wide(99.0) * g + wide(128.0) * b) * wide(255.0) / wide(256.0)
         let cr = (wide(128.0) * r - wide(116.0) * g - wide(12.0) * b) * wide(255.0) / wide(256.0)
-        return wide_unit((std.simd.f32x8.max(wide_abs(cb - wide(k.cb)), wide_abs(cr - wide(k.cr))) - wide(k.low)) / wide(k.soft))
+        return wide_unit((freemix.types.f32x8_max(wide_abs(cb - wide(k.cb)), wide_abs(cr - wide(k.cr))) - wide(k.low)) / wide(k.soft))
     }
     let luma = (wide(54.0) * r + wide(183.0) * g + wide(19.0) * b) * wide(255.0) / wide(256.0)
     let v = wide_unit((luma - wide(k.low)) / wide(k.soft))
-    let out = if k.high < 255.0 { std.simd.f32x8.min(v, wide_unit((wide(k.high) - luma) / wide(k.soft))) } else { v }
+    let out = if k.high < 255.0 { freemix.types.f32x8_min(v, wide_unit((wide(k.high) - luma) / wide(k.soft))) } else { v }
     if k.invert { wide(1.0) - out } else { out }
 }
 
@@ -94,9 +94,9 @@ priv fn wide_spill(p: WidePixels, a: simd<f32, 8>, spill: f32, side: u64, despil
     let o = p
     if spill > 0.0 {
         let t = wide(spill) * (wide(1.0) - a)
-        if side == 0 { o.g = o.g + (std.simd.f32x8.max(o.r, o.b) - o.g) * t }
-        else if side == 1 { o.b = o.b + (std.simd.f32x8.max(o.r, o.g) - o.b) * t }
-        else { o.r = o.r + (std.simd.f32x8.max(o.g, o.b) - o.r) * t }
+        if side == 0 { o.g = o.g + (freemix.types.f32x8_max(o.r, o.b) - o.g) * t }
+        else if side == 1 { o.b = o.b + (freemix.types.f32x8_max(o.r, o.g) - o.b) * t }
+        else { o.r = o.r + (freemix.types.f32x8_max(o.g, o.b) - o.r) * t }
     }
     if despill >= 0.0 {
         let v = if blue { o.b } else { o.g }
@@ -303,7 +303,7 @@ priv fn choke_into(from: [f32], erode: bool, mut out: [f32]) {
     let i: u64 = 0
     while i + 8 <= out.len() {
         let (a, b) = (std.simd.f32x8.load_slice(out, i), std.simd.f32x8.load_slice(from, i))
-        (if erode { std.simd.f32x8.min(a, b) } else { std.simd.f32x8.max(a, b) }).store_slice(mut out, i)
+        (if erode { freemix.types.f32x8_min(a, b) } else { freemix.types.f32x8_max(a, b) }).store_slice(mut out, i)
         i += 8
     }
     while i < out.len() {
@@ -349,7 +349,7 @@ priv fn box_load(from: [f32], at: u64, count: u64, scale: f32) -> [simd<i32, 8>;
     let out = [std.simd.i32x8.splat(0); 4]
     for n in 0..4u64 {
         let v = if whole { std.simd.f32x8.load_slice(from, at + n * 8) } else { std.simd.f32x8.load_slice(edge, n * 8) }
-        let held = std.simd.f32x8.min(std.simd.f32x8.max(v, wide(0.0 - BOX_MOST)), wide(BOX_MOST))
+        let held = freemix.types.f32x8_min(freemix.types.f32x8_max(v, wide(0.0 - BOX_MOST)), wide(BOX_MOST))
         // Adding 1.5 * 2^23 rounds, and leaves the number in the lowest bits.
         out[n] = wide_bits(held * wide(scale) + wide(12_582_912.0))
     }

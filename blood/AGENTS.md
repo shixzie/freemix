@@ -1,12 +1,12 @@
-# FreeMix in Blood — Agent Playbook (v0.0.19)
+# FreeMix in Blood — Agent Playbook (v0.0.23)
 
-Read this whole file before writing a single `.blood` line. Everything in the snippets below has been executed and passed on `blood 0.0.19`.
+Read this whole file before writing a single `.blood` line. Everything in the snippets below has been executed and passed on `blood 0.0.19`; the tree itself is checked, tested and built with 0.0.23, and what changed since is under "What 0.0.23 refuses".
 
 ## Non-negotiable rules
 
 1. **Pure Blood only.** There is no Rust in this repository any more. Comments that say "ported from `crates/...`" name files of the retired Rust tree (last present in commit `40aeab3a`); read them there with `git show` if you need the original state machine or algorithm, and do not bring Rust back.
 2. **Stay inside your assigned package directories.** Only create/edit files inside the `blood/pkgs/<yours>/` folders listed in your prompt. Never touch `blood/workspace.blood`, `blood/package.lock`, `blood/.blood/`, `pkgs/_deps`, or another agent's package (including `freemix.types` and `freemix.caps`, which `iso_test.sh` copies into every run).
-3. **Never run `blood pkg add`, `lock`, `fetch`, `remove`, or `update`.** All external `.Blood` packages you may use are already fetched in `blood/.blood/pkgs` and recorded in `blood/package.lock`. Just add `Dep { ... }` lines to your own `package.blood` per the cheat sheet below.
+3. **Never run `blood pkg add`, `lock`, `fetch`, `remove`, or `update`.** All external `.Blood` packages you may use are recorded in `blood/package.lock`, and the compiler fetches them into its cache folder. Just add `Dep { ... }` lines to your own `package.blood` per the cheat sheet below.
 4. **Namespace hygiene.** Every file (including `*_tests.blood`) starts with `namespace <your.package.name>` matching `Package { name }` exactly (dot names like `freemix.switcher`). One namespace per package — never share a namespace with another package. Internal subfolders inherit the parent namespace (do not add child `package.blood` unless you own that subpackage boundary). Prefix public type names by subdomain when a package covers several protocols (e.g. `OmtHeader`, `WebrtcSdp`) so names never collide within your namespace.
 5. **Visibility.** Write `pub` on exported types, functions, fields, services, layers, bundles; `priv` on internal helpers. Public names must be unique across the package. Note: `priv fn` free helpers are callable from sibling files in the same package+namespace; `priv fn T.method` is file-only. Avoid `priv` on struct fields you construct in sibling files of the same package (struct literal construction with private fields is restricted to the type's home namespace — sibling same-namespace files ARE fine, other packages are not).
 
@@ -49,7 +49,7 @@ blood test --engine vm --db /tmp/blood-db-<your-slug> pkgs/<pkg1> -k "pattern"
 
 Do NOT run bare `blood check` or `blood test` with no package path — other agents' unfinished packages would be loaded and fail your run. Do NOT pass `--all-reaching` with a bare workspace target.
 
-Fast offline API lookup (uses precompiled std store and local `.blood/pkgs`, takes <1s):
+Fast offline API lookup (uses precompiled std store and the fetched packages, takes <1s):
 ```sh
 blood map --sig 'color.*'          # list public signatures matching pattern
 blood map --sig 'std.bytes.*'
@@ -61,6 +61,21 @@ blood guide language               # offline reference cards: language, ownershi
 If you have a checkout of Blood's own source, use it as a READ ONLY reference (never edit it, never run builds in it). It is not part of this repository. Paths inside it:
 - Skill references: `skills/blood/references/{language,errors,traps}.md`
 - Working examples you can copy patterns from: `pkg/verify/*_tests.blood`, `std/json_derive_tests.blood`, `std/cli/cli_tests.blood`, `std/tasks_*_tests.blood`, `std/draw_tests.blood`, `pkg/http/derive_api_tests.blood`.
+
+## What 0.0.23 refuses (0.0.19 took it)
+
+- A name bound by a pattern cannot be changed: `if x is .Some(p) { p.n = 1 }` is refused. Write `if x is .Some(q) { let p = q` and put it back with `x = .Some(p)`. It was a copy before, too.
+- `f(mut g()?)`: a `mut` argument must be a place. Bind the value first.
+- A `priv` field of another package's struct. Add a `pub fn` to the package that owns it.
+- A method on a type whose package is not in `deps` or `test_deps` ("no method `.x` on ..."). `check` finds this; it does not find a package that is only named by its full path, `quality.sh` does.
+- A layer that a function other than `main` provides, when its code reaches a std function with a private service inside (`service_wiring`, at build time only, not in `check`). `std.sys.actions_dir` is one; `freemix.process.SpawnDirSys` is our way round it.
+- `check` passing does not mean that a program builds. Build the one you touched.
+
+## What 0.0.23 does differently without a message
+
+- Nothing is inlined across object files unless it says `@inline(always)`; plain `@inline` is only a hint inside one object. A small function that a pixel or sound loop calls needs `@inline(always)`. Functions of `std` cannot be marked by us: in such loops use `freemix.types.f32x8_min` and the others of `pkgs/types/lanes.blood`, not `std.simd.*.min`, `max`, `wrapping_*`. `select`, the operators, `load`, `store` and `splat` cost nothing. Measure a changed loop with `tools/e2e/perf_show.sh` and a `--release` daemon.
+- The `http` server drives a listener itself (io_uring) when the network layer gives it a socket number. A layer that adds something above the socket, such as `SecureNet` with TLS, must answer `.None` from `native_fd`, or the server reads and writes past it in plain text.
+- `std.fs.Stat` holds the number of links (`nlink`), so a grant taken from a file before a link to it is made no longer equals the file.
 
 ## `package.blood` cheat sheet (verified against authority checker)
 
@@ -83,6 +98,7 @@ Package {
   `color`, `gpu`, `timeline`, `motion`, `math`, `rational`, `graph`, `cache`, `pool`, `ratelimit`, `metrics`, `toml`
   -> `Dep { name: "color", source: .Blood }`
 - `verify`: ONLY in `test_deps` (never regular `deps`, so `verify` stays out of non-test production code): `Dep { name: "verify", source: .Blood }`
+- `tls`: `Dep { name: "tls", source: .Blood, caps: [.Fs] }` in every package that calls a method on one of its types and does not list `http`. Rights go upward: each `Dep` on such a package needs `caps: [.Fs]` too.
 - Special external deps (exact fields required or authority check rejects you):
   - `http`: `Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }`
   - `audio`: `Dep { name: "audio", source: .Blood, caps: [.Fs] }`
@@ -312,7 +328,7 @@ priv layer ItemsLive: Items {
 }
 
 // In *_tests.blood (needs http in deps and matching Dep caps):
-// provide { ItemsLive, Items.App } { provide { http.Call.Loopback } { assert Items.Client { base: "http://local" }.get(42)?.id == 42 } }
+// provide { ItemsLive, Items.Http.App } { provide { http.Call.Loopback } { assert Items.Http.Client { base: "http://local" }.get(42)?.id == 42 } }
 ```
 - For POST bodies see `pkg/http/derive_api_tests.blood` in Blood's own source. `@http.get(path: "/...")` path params bind from `{id}`.
 

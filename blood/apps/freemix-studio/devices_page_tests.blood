@@ -32,7 +32,7 @@ priv layer DvtLink(desk: DvtDesk): freemix.studio_admin.AdminLink {
     let state: std.sync.Mutex<DvtDesk> = dvt_state(desk)
     fn enabled() -> bool { true }
     fn manage(action: freemix.protocol.WebAccessAction) -> freemix.protocol.WebGatewayStatus fails { freemix.studio_admin.AdminError } {
-        state.with_try { mut d =>
+        state.with { mut d =>
             if d.down { fail freemix.studio_admin.AdminError { message: "no answer", sent: true } }
             if d.refusal is .Some(why) { fail freemix.studio_admin.AdminError { message: "refused", sent: true, refusal: .Some(why) } }
             match action {

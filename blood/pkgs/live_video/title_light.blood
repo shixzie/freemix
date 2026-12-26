@@ -56,12 +56,12 @@ priv fn title_ink(p: freemix.compositor.FloatPicture) -> Vec<(u32, u32)> {
     move out
 }
 
-@inline
+@inline(always)
 priv fn clear_one(line: [f32], x: u64) -> bool {
     line[x * 4] == 0.0 && line[x * 4 + 1] == 0.0 && line[x * 4 + 2] == 0.0 && line[x * 4 + 3] == 0.0
 }
 
-@inline
+@inline(always)
 priv fn clear_eight(line: [f32], x: u64) -> bool {
     let sum = std.simd.f32x8.splat(0.0)
     for k in 0..4u64 { sum = sum + std.simd.f32x8.load_slice(line, x * 4 + k * 8).abs() }

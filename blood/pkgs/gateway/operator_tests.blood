@@ -69,7 +69,7 @@ priv fn crew() -> Vec<freemix.api.TokenBinding> {
 
 test "browser operator: replay page drives decks and events with escaped names and no private path" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
-        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, DeskFixture, freemix.ingress.Editors.Unavailable } {
         provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
             provide { http.Exchange.FromApp } {
@@ -113,7 +113,7 @@ test "browser operator: replay page drives decks and events with escaped names a
 
 test "browser operator: replay actions check forms, CSRF and role before the worker" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
-        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, DeskFixture, freemix.ingress.Editors.Unavailable } {
         provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
             provide { http.Exchange.FromApp } {
@@ -151,7 +151,7 @@ test "browser operator: replay actions check forms, CSRF and role before the wor
 
 test "browser operator: hosts without replay say so and the plain browser has no replay page" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
-        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, freemix.ingress.Editors.Unavailable } {
         provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
             provide { http.Exchange.FromApp } {
@@ -186,7 +186,7 @@ test "browser operator: fade to black, clip transport and undo follow control po
     let config = freemix.control.ControlConfig.demo().with_initial_show(show)
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live,
         freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, freemix.ingress.Authority.ControlLive(config),
-        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
         provide { Browser } {
             provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?
@@ -227,7 +227,7 @@ test "browser operator: fade to black, clip transport and undo follow control po
 
 test "browser operator: tally follows one camera on Program, in overlays and through sign-in" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
-        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
         provide { Browser } {
             provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?
@@ -265,7 +265,7 @@ priv layer MeterFixture(body: str): http.App needs { http.App, freemix.api.Token
 test "browser operator: audio levels are read-only and drop provider errors" {
     let report = "{\"frame\":4,\"peak_dbfs\":-12.4,\"momentary_lufs\":-23.0,\"inputs\":[{\"input\":2,\"peak_dbfs\":-120.0,\"rms_dbfs\":-120.0,\"muted\":true}],\"error\":\"/private/device\"}"
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
-        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
         for (body, shown) in [(report, true), ("broken", false)] {
             provide { MeterFixture(body) } {
                 provide { Browser } {

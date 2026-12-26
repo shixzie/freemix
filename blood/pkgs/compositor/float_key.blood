@@ -25,7 +25,7 @@ priv fn float_chroma(r: f32, g: f32, b: f32) -> (f32, f32) {
     ((-29.0 * r - 99.0 * g + 128.0 * b) * 255.0 / 256.0, (128.0 * r - 116.0 * g - 12.0 * b) * 255.0 / 256.0)
 }
 
-@inline
+@inline(always)
 priv fn float_key_factor(r: f32, g: f32, b: f32, key: KeySpec) -> f32 {
     match key {
         .Chroma(k) => {
@@ -158,7 +158,7 @@ pub fn apply_float_matte(
     }
 }
 
-@inline
+@inline(always)
 priv fn effect_channel(v: f32, luma: f32, effect: VideoEffect) -> f32 {
     match effect {
         .Levels { black, white } => (v - code_unit(black)) * 255.0 / (white.to_f32() - black.to_f32())

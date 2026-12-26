@@ -496,10 +496,10 @@ pub layer InkDesk.Off: InkDesk {
 pub fn ink_act(state: std.sync.Mutex<InkRoom>, caller: freemix.ingress.CallerContext, ask: InkAsk, now_ms: u64) -> InkDone fails { InkFault } {
     let words: Option<freemix.telestrator.TextStamp> = .None
     if ask.op == "text" {
-        let (height, side) = state.with_try { mut room => room.lettering(caller, ask, now_ms)? }
+        let (height, side) = state.with { mut room => room.lettering(caller, ask, now_ms)? }
         words = ink_words(ask.text, height, side)
     }
-    state.with_try { mut room => room.act(caller, ask, words, now_ms)? }
+    state.with { mut room => room.act(caller, ask, words, now_ms)? }
 }
 
 /// The words of an order for a room behind its mutex, set without holding it.

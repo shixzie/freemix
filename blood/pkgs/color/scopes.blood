@@ -96,14 +96,14 @@ pub struct HistogramConfig {
     pub color: freemix.types.ColorMetadata
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn scope_round_u8(value: f32) -> u8 {
     let v = std.f32.clamp(value, 0.0, 255.0)
     let i = (v + 0.5).to_i64()
     if i <= 0 { 0u8 } else { if i >= 255 { 255u8 } else { i.to_u8() } }
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn scope_kr_kb(matrix: freemix.types.MatrixCoefficients) -> (f32, f32) {
     match matrix {
         freemix.types.MatrixCoefficients.Bt709 => (0.2126, 0.0722)
@@ -115,7 +115,7 @@ priv fn scope_kr_kb(matrix: freemix.types.MatrixCoefficients) -> (f32, f32) {
 
 /// Compute the 8-bit luma code of one RGB byte triple using the configured
 /// matrix and signal range. Allocation-free hot helper.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn scope_luma_code(
     r: u8,
     g: u8,
@@ -136,15 +136,15 @@ pub fn scope_luma_code(
 
 /// Compute normalized YUV from normalized RGB without failing; non-finite
 /// channels sanitize to zero. Matches `rgb_to_yuv` but is allocation-free.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn scope_normalized_rgb_to_yuv(
     rgb: color.Rgb,
     matrix: freemix.types.MatrixCoefficients,
     range: freemix.types.SignalRange,
 ) -> Yuv {
-    let r = if std.f32.is_finite(rgb.r) { rgb.r } else { 0.0 }
-    let g = if std.f32.is_finite(rgb.g) { rgb.g } else { 0.0 }
-    let b = if std.f32.is_finite(rgb.b) { rgb.b } else { 0.0 }
+    let r = if freemix.types.f32_is_finite(rgb.r) { rgb.r } else { 0.0 }
+    let g = if freemix.types.f32_is_finite(rgb.g) { rgb.g } else { 0.0 }
+    let b = if freemix.types.f32_is_finite(rgb.b) { rgb.b } else { 0.0 }
     let (kr, kb) = scope_kr_kb(matrix)
     let kg = 1.0 - kr - kb
     let y = kr * r + kg * g + kb * b
@@ -160,7 +160,7 @@ pub fn scope_normalized_rgb_to_yuv(
     }
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn scope_chroma_codes(
     r: u8,
     g: u8,
@@ -191,12 +191,12 @@ pub fn chroma_polar(yuv: Yuv, range: freemix.types.SignalRange) -> ChromaPolar {
     ChromaPolar { angle_degrees: angle, radius: std.f32.hypot(cb, cr) }
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn scope_scale_code(code: u8, bins: u64) -> u64 {
     code.to_u64() * bins / 256
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn scope_read_pixel(
     pixels: [u8],
     width: u64,
@@ -407,7 +407,7 @@ pub enum RgbChannel {
     Blue
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn scope_rgb_channel_index(channel: RgbChannel) -> u64 {
     match channel {
         RgbChannel.Red => 0
@@ -656,7 +656,7 @@ pub enum HistogramChannel {
     Blue
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn scope_histogram_index(channel: HistogramChannel) -> u64 {
     match channel {
         HistogramChannel.Luma => 0
@@ -1020,7 +1020,7 @@ pub fn MonitorScopeSelection.default() -> MonitorScopeSelection {
     MonitorScopeSelection.all()
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn scope_kind_index(kind: MonitorScopeKind) -> u64 {
     match kind {
         MonitorScopeKind.Waveform => 0
@@ -1179,7 +1179,7 @@ pub fn ScopeMonitorSettings.default() -> ScopeMonitorSettings {
     }
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn scope_digits_only(s: str) -> bool {
     let raw: [u8] = s
     if raw.len() == 0 { return false }
@@ -1399,7 +1399,7 @@ pub fn ScopeMonitor.set_cadence_frames(mut m: ScopeMonitor, cadence_frames: u64)
 }
 
 /// True when `frame_index` is selected by `cadence_frames` (frame zero always).
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn cadence_selects(frame_index: u64, cadence_frames: u64) -> bool {
     cadence_frames != 0 && frame_index % cadence_frames == 0
 }

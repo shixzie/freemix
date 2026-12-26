@@ -71,3 +71,20 @@ test "hostile: a client that finishes its handshake and then says nothing is let
         } } } }
     } }
 }
+
+test "hostile: the server never gets a socket number that would lead it past TLS" {
+    provide { std.sys.Net.Live, MemOrigins, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let raw = listener.borrow().raw_fd()
+        // `http` takes io_uring for a listener with such a number, and io_uring does not come through our layer.
+        assert http.uring.is_native_fd(raw)
+        let table = secure_table_with(SecureLimits {})
+        defer close_secure(move table)
+        provide { ScriptedCloser } { provide { KeepOpen } { provide { TlsSockets(table) } { provide { SecureNet } {
+            assert !http.uring.is_native_fd(raw)
+            SecureSockets.mount(raw, sa_server(1, 11)?, 60_000)
+            assert !http.uring.is_native_fd(raw) && std.sys.Net.native_fd(listener) is .None
+        } } } }
+    }
+}

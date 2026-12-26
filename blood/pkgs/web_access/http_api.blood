@@ -45,7 +45,7 @@ priv fn pair(req: http.Request) -> http.Response needs { WebAccess, ClientAddres
 
 /// Serves `POST /v1/pair`, and answers `GET /v1/whoami` for device tokens.
 /// Static and unknown tokens keep the inner API's `/v1/whoami` answer. Mount
-/// over `ControlApi.App`, and keep the daemon's Host guard outside it.
+/// over `ControlApi.Http.App`, and keep the daemon's Host guard outside it.
 pub layer PairingApi: http.App needs { http.App, WebAccess, ClientAddress } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?

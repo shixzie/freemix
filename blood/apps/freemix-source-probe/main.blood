@@ -154,7 +154,7 @@ priv fn play(p: Plan) needs { freemix.live_source.Sources, std.sys.Clock, std.sy
 
 pub fn main() -> u8 needs { std.sys.Host } {
     let .Some(p) = plan(std.os.args()) else { say(USAGE); return 2 }
-    provide { std.os.Libc, std.sys.ProcSys, freemix.live_source.FileBirths.System } { provide { freemix.process.Processes.Posix } { provide { freemix.live_source.Sources.Ffmpeg } {
+    provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.live_source.FileBirths.System } { provide { freemix.process.Processes.Posix } { provide { freemix.live_source.Sources.Ffmpeg } {
         try { play(p)?; 0 } catch { e => { say("refused ${e}"); 1 } }
     } } }
 }

@@ -164,6 +164,13 @@ priv fn open_ends(spec: ProcSpec, mut e: Ends) needs { std.os.Libc, std.sys.Proc
     }
 }
 
+/// The one call that std names for macOS only. Its own way round that on Linux provides a service inside, which no layer
+/// may do that a worker provides. The same symbol, with the same answers, as std had until Blood 0.0.20.
+pub shareable extern service SpawnDirSys {
+    @target(os: "linux", os: "macos")
+    fn add_dir(mut actions: std.sys.SpawnActions, path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "posix_spawn_file_actions_addchdir_np";
+}
+
 priv fn checked(rc: i32) fails { std.os.Errno } {
     if rc != 0 { fail std.os.Errno { code: rc } }
 }
@@ -195,7 +202,7 @@ priv fn keep_one(fd: i32) needs { std.os.Libc } fails { std.os.Errno } {
 }
 
 priv fn fill_actions(spec: ProcSpec, e: Ends, mut a: std.sys.SpawnActions)
-    needs { std.sys.ProcSys } fails { std.os.Errno } {
+    needs { std.sys.ProcSys, SpawnDirSys } fails { std.os.Errno } {
     if e.in_child >= 0 {
         checked(std.sys.ProcSys.actions_dup(mut a, e.in_child, 0))?
     } else {
@@ -212,7 +219,12 @@ priv fn fill_actions(spec: ProcSpec, e: Ends, mut a: std.sys.SpawnActions)
         checked(std.sys.ProcSys.actions_open(mut a, 2, "/dev/null", std.os.O_WRONLY, 0))?
     }
     if e.extra_child >= 0 { checked(std.sys.ProcSys.actions_dup(mut a, e.extra_child, 3))? }
-    if spec.cwd is .Some(dir) { checked(std.sys.ProcSys.actions_dir(mut a, dir)?)? }
+    if spec.cwd is .Some(dir) {
+        provide { std.mem.Arena } {
+            let path = std.ffi.CStr.from_str(dir) catch { _ => fail std.os.Errno { code: std.os.EINVAL } }
+            checked(SpawnDirSys.add_dir(mut a, path)?)?
+        }
+    }
 }
 
 /// The child joins `group`, or leads its own for 0, with default signal dispositions. Its mask is
@@ -240,7 +252,7 @@ priv fn marked_env(spec: ProcSpec, mark: str) -> Vec<str> needs { std.sys.ProcSy
 }
 
 priv fn spawn_with(spec: ProcSpec, mark: str, e: Ends, group: i32, blocked: bool, mut actions: std.sys.SpawnActions, mut attrs: std.sys.SpawnAttrs) -> i32
-    needs { std.sys.ProcSys } fails { std.os.Errno } {
+    needs { std.sys.ProcSys, SpawnDirSys } fails { std.os.Errno } {
     fill_actions(spec, e, mut actions)?
     fill_attrs(mut attrs, group, blocked)?
     let argv: Vec<str> = [spec.program.clone()]
@@ -254,7 +266,7 @@ priv fn spawn_with(spec: ProcSpec, mark: str, e: Ends, group: i32, blocked: bool
     pid.value
 }
 
-priv fn spawn_child(spec: ProcSpec, mark: str, e: Ends, group: i32, blocked: bool) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
+priv fn spawn_child(spec: ProcSpec, mark: str, e: Ends, group: i32, blocked: bool) -> i32 needs { std.sys.ProcSys, SpawnDirSys } fails { std.os.Errno } {
     let actions = std.sys.SpawnActions { words: [0; 12] }
     let attrs = std.sys.SpawnAttrs { words: [0; 48] }
     checked(std.sys.ProcSys.actions_init(mut actions))?
@@ -276,7 +288,7 @@ priv fn spawn_child(spec: ProcSpec, mark: str, e: Ends, group: i32, blocked: boo
 
 /// Starts the guard of a child that is yet to come, so that no moment is left without one.
 priv fn spawn_guard(terminate_ms: u64, id: u64, mut line: i32) -> i32
-    needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    needs { std.os.Libc, std.sys.ProcSys, SpawnDirSys } fails { std.os.Errno } {
     let mine = -1
     let theirs = -1
     let tenths = (std.num.min<u64>(terminate_ms, 86_400_000) + 99) / 100
@@ -304,7 +316,7 @@ priv fn spawn_guard(terminate_ms: u64, id: u64, mut line: i32) -> i32
 
 /// Kills what ended children left behind outside their groups, by a process that finishes even if
 /// this one dies now. It is ours to reap later.
-priv fn sweep_marked(mut t: Table, marks: Vec<str>) needs { std.sys.ProcSys } {
+priv fn sweep_marked(mut t: Table, marks: Vec<str>) needs { std.sys.ProcSys, SpawnDirSys } {
     let wanted = ""
     for mark in marks {
         if mark.is_empty() { continue }
@@ -343,7 +355,7 @@ priv fn collected(pid: i32) -> bool needs { std.sys.ProcSys } {
 }
 
 /// Takes child `i`, which has ended, out of the table.
-priv fn forget(mut t: Table, i: u64) needs { std.os.Libc, std.sys.ProcSys } {
+priv fn forget(mut t: Table, i: u64) needs { std.os.Libc, std.sys.ProcSys, SpawnDirSys } {
     close_child(mut t.children[i])
     shut(mut t.children[i].line)
     let guard = t.children[i].guard
@@ -363,7 +375,7 @@ priv fn own_spec(spec: ProcSpec) -> ProcSpec needs { std.os.Libc } {
 }
 
 priv fn start_child(mut t: Table, asked: ProcSpec) -> u64
-    needs { std.os.Libc, std.sys.ProcSys } fails { ProcError } {
+    needs { std.os.Libc, std.sys.ProcSys, SpawnDirSys } fails { ProcError } {
     let spec = own_spec(asked)
     if !posix() { fail ProcError.Unsupported }
     check_spec(spec)?
@@ -702,7 +714,7 @@ priv fn finish_table(mut t: Table) -> u64 needs { std.os.Libc, std.sys.ProcSys, 
     left.len()
 }
 
-priv fn end_all(state: std.sync.Mutex<Table>) needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+priv fn end_all(state: std.sync.Mutex<Table>) needs { std.os.Libc, std.sys.ProcSys, SpawnDirSys, std.sys.Clock } {
     if !posix() { return }
     state.with { mut t =>
         let _ = finish_table(mut t)
@@ -750,7 +762,7 @@ priv fn poll_set(c: Child, writes: bool) -> std.os.PollBatch {
 
 /// Children live in this layer. Leaving its scope ends and reaps whatever is still running, within
 /// CLOSE_TERM_NS + CLOSE_KILL_NS for all children together.
-pub layer Processes.Posix: Processes, ProcessShutdown needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+pub layer Processes.Posix: Processes, ProcessShutdown needs { std.os.Libc, std.sys.ProcSys, SpawnDirSys, std.sys.Clock } {
     let state: std.sync.Mutex<Table> = std.sync.Mutex.new(Table { next: 1, children: [] })
     defer end_all(state)
 
@@ -773,12 +785,12 @@ pub layer Processes.Posix: Processes, ProcessShutdown needs { std.os.Libc, std.s
     }
 
     fn start(spec: ProcSpec) -> u64 fails { ProcError } {
-        state.with_try { mut t => start_child(mut t, spec)? }
+        state.with { mut t => start_child(mut t, spec)? }
     }
 
     fn write(id: u64, port: ProcPort, bytes: [u8]) -> Transfer fails { ProcError } {
         if !posix() { fail ProcError.Unsupported }
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = index_of(t, id)?
             write_port(mut t.children[i], port, bytes)?
         }
@@ -786,7 +798,7 @@ pub layer Processes.Posix: Processes, ProcessShutdown needs { std.os.Libc, std.s
 
     fn read(id: u64, port: ProcPort, mut into: [u8]) -> Transfer fails { ProcError } {
         if !posix() { fail ProcError.Unsupported }
-        let fd = state.with_try { mut t =>
+        let fd = state.with { mut t =>
             let i = index_of(t, id)?
             port_fd(t.children[i], port, false)?
         }
@@ -795,7 +807,7 @@ pub layer Processes.Posix: Processes, ProcessShutdown needs { std.os.Libc, std.s
         // close `fd` during this pass.
         let pass = read_fd(fd, mut into)
         if pass.spent {
-            state.with_try { mut t =>
+            state.with { mut t =>
                 let i = index_of(t, id)?
                 close_port(mut t.children[i], port)
             }
@@ -807,7 +819,7 @@ pub layer Processes.Posix: Processes, ProcessShutdown needs { std.os.Libc, std.s
 
     fn close(id: u64, port: ProcPort) fails { ProcError } {
         if !posix() { fail ProcError.Unsupported }
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = index_of(t, id)?
             close_port(mut t.children[i], port)
         }
@@ -815,7 +827,7 @@ pub layer Processes.Posix: Processes, ProcessShutdown needs { std.os.Libc, std.s
 
     fn poll_once(id: u64) -> ProcStatus fails { ProcError } {
         if !posix() { fail ProcError.Unsupported }
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = index_of(t, id)?
             poll_child(mut t.children[i])
         }
@@ -823,7 +835,7 @@ pub layer Processes.Posix: Processes, ProcessShutdown needs { std.os.Libc, std.s
 
     fn wait(id: u64, writes: bool, timeout_ms: u64) -> ProcReady fails { ProcError } {
         if !posix() { fail ProcError.Unsupported }
-        let set = state.with_try { mut t =>
+        let set = state.with { mut t =>
             let i = index_of(t, id)?
             poll_set(t.children[i], writes)
         }
@@ -842,7 +854,7 @@ pub layer Processes.Posix: Processes, ProcessShutdown needs { std.os.Libc, std.s
     }
 
     fn stderr(id: u64) -> StderrTail fails { ProcError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = index_of(t, id)?
             tail_of(t.children[i])
         }
@@ -850,7 +862,7 @@ pub layer Processes.Posix: Processes, ProcessShutdown needs { std.os.Libc, std.s
 
     fn stop(id: u64, policy: StopPolicy) fails { ProcError } {
         if !posix() { fail ProcError.Unsupported }
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = index_of(t, id)?
             stop_child(mut t.children[i], policy)
         }
@@ -858,7 +870,7 @@ pub layer Processes.Posix: Processes, ProcessShutdown needs { std.os.Libc, std.s
 
     fn release(id: u64) fails { ProcError } {
         if !posix() { fail ProcError.Unsupported }
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = index_of(t, id)?
             if !exited(t.children[i]) { fail ProcError.StillRunning { id } }
             forget(mut t, i)
@@ -867,7 +879,7 @@ pub layer Processes.Posix: Processes, ProcessShutdown needs { std.os.Libc, std.s
 
     fn abort(id: u64) fails { ProcError } {
         if !posix() { fail ProcError.Unsupported }
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = index_of(t, id)?
             if !end_child(mut t.children[i], mut t.ending) { fail ProcError.StillRunning { id } }
             forget(mut t, i)

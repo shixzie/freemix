@@ -317,7 +317,7 @@ pub layer ReplayDesk.Live(move settings: LiveReplayConfig): ReplayDesk, ReplayFe
     }
 
     fn submit(action: ReplayAction) -> u64 fails { LiveReplayError } {
-        let ticket = inbox.with_try { mut b =>
+        let ticket = inbox.with { mut b =>
             if !b.open { fail LiveReplayError.NotRunning }
             if b.actions >= settings.queue_actions { fail LiveReplayError.Busy }
             let t = b.next_ticket

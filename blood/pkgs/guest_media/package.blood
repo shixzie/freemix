@@ -4,7 +4,7 @@ Package {
     name: "freemix.guest_media"
     ffi: Ffi {}
     deps: [
-        Dep { name: "freemix.network" }
+        Dep { name: "freemix.network", caps: [.Fs] }
         Dep { name: "freemix.guest" }
         Dep { name: "freemix.process", allow_ffi: true }
     ]

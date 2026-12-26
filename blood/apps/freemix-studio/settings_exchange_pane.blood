@@ -82,7 +82,7 @@ priv fn settings_pane_collect(p: SettingsPane, mut s: SettingsDesk) needs { Outp
     let path = exact_text(p.path)
     let name = exact_text(p.name)
     settings_desk_choose(mut s, SettingsChoice {
-        source: selected(p.source) ?? s.choice.source, merge: selected(p.merge) ?? s.choice.merge,
+        source: selected(p.source) ?? s.choice.source.clone(), merge: selected(p.merge) ?? s.choice.merge.clone(),
         path: if path == "\n" { "" } else { path }, name: if name == "\n" { s.choice.name.clone() } else { name }, replace: OutputKit.state(p.replace) == 1,
     })
 }

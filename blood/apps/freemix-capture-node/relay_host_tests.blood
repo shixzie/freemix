@@ -525,7 +525,7 @@ priv layer EarMemory: EarTape, freemix.devices.ProducerAudio {
     fn ask_access() fails { freemix.devices.DeviceError } { fail freemix.devices.DeviceError.Unsupported }
     fn devices() -> Vec<freemix.devices.ProducerDevice> fails { freemix.devices.DeviceError } { [] }
     fn open(side: freemix.devices.ProducerSide, key: str) fails { freemix.devices.DeviceError } {
-        state.with_try { mut s =>
+        state.with { mut s =>
             if side != .Monitor || key != "coreaudio:head" || !s.listed { fail freemix.devices.DeviceError.Lost }
             s.open = true
             s.opened += 1
@@ -533,7 +533,7 @@ priv layer EarMemory: EarTape, freemix.devices.ProducerAudio {
     }
     fn hear() -> Vec<f32> fails { freemix.devices.DeviceError } { fail freemix.devices.DeviceError.Unsupported }
     fn room() -> u64 fails { freemix.devices.DeviceError } {
-        state.with_try { mut s =>
+        state.with { mut s =>
             if !s.listed { fail freemix.devices.DeviceError.Lost }
             s.room
         }

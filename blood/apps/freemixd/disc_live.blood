@@ -656,7 +656,7 @@ pub layer DiscFeeds.Live: DiscFeeds needs { freemix.process.Processes, std.sys.E
         }
     }
     fn control(input: u64, command: DiscCommand, now_ms: u64) fails { freemix.playback.DiscFault } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             for r in mut t.readers { if r.plan.grant.input == input { return disc_apply(mut r, mut t.dead, command, now_ms)? } }
             fail freemix.playback.DiscFault.Missing
         }

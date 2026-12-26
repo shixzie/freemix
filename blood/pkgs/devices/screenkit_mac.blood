@@ -903,18 +903,18 @@ pub layer ScreenKit.Mac: ScreenKit needs { std.Unsafe, KitSys, Displays } {
     defer kit_shut(state)
 
     fn ready() -> bool fails { DeviceError } {
-        state.with_try { mut h =>
+        state.with { mut h =>
             kit_ready(mut h)?
             h.sound
         }
     }
-    fn refresh() -> u64 fails { DeviceError } { state.with_try { mut h => kit_refresh(mut h)? } }
-    fn inventory() -> Option<KitInventory> fails { DeviceError } { state.with_try { mut h => kit_inventory(mut h)? } }
+    fn refresh() -> u64 fails { DeviceError } { state.with { mut h => kit_refresh(mut h)? } }
+    fn inventory() -> Option<KitInventory> fails { DeviceError } { state.with { mut h => kit_inventory(mut h)? } }
     fn running(app: KitApp) -> bool {
         std.os.macos() && app.pid < 0x7fff_ffff && kit_born(app.pid.to_i32()) == app.started
     }
-    fn start(spec: KitStart) -> u64 fails { DeviceError } { state.with_try { mut h => kit_start(mut h, spec)? } }
-    fn take(id: u64) -> KitDelivery fails { DeviceError } { state.with_try { mut h => kit_take(mut h, id)? } }
+    fn start(spec: KitStart) -> u64 fails { DeviceError } { state.with { mut h => kit_start(mut h, spec)? } }
+    fn take(id: u64) -> KitDelivery fails { DeviceError } { state.with { mut h => kit_take(mut h, id)? } }
     fn stop(id: u64) {
         state.with { mut h =>
             for i in 0..h.slots.len() { if h.slots[i].id == id { kit_close(mut h.slots[i]) } }

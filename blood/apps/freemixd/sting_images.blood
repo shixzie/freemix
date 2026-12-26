@@ -235,7 +235,7 @@ priv fn take_sting_slice(mut images: StingImages, mut pool: StingerPool, ticket:
     move clip: Option<freemix.live_source.ImageClip>) -> Option<StingDelivery> needs { freemix.live_source.Sources } {
     for i in 0..images.leaving.len() {
         if images.leaving[i].reel_id != ticket.reel { continue }
-        if images.leaving.try_remove(i) is .Some(item) { let _ = reserve_sting_image(mut pool, mut item.reserved, 0) }
+        if images.leaving.try_remove(i) is .Some(gone) { let item = gone; let _ = reserve_sting_image(mut pool, mut item.reserved, 0) }
         return .None
     }
     for load in mut images.loads {

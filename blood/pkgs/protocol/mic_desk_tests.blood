@@ -72,9 +72,10 @@ test "mic desk: telemetry must belong to the groups it comes with" {
     m.config.groups[0].hold_last = false
     assert (try m.validate()).is_err()
     m = md_message(1, 1)
-    if m.live is .Some(live) {
+    if m.live is .Some(sent) {
+        let live = sent.clone()
         live.strips[0].input = md_id(7)
-        m.live = .Some(live.clone())
+        m.live = .Some(move live)
     }
     assert (try m.validate()).is_err()
 }

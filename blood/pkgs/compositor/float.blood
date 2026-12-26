@@ -93,7 +93,7 @@ priv struct FloatReader {
     cover: Vec<f32>
 }
 
-@inline
+@inline(always)
 priv fn float_texel(r: FloatReader, data: [f32], x: u64, y: u64) -> simd<f32, 4> {
     if r.layer.mask is .Some(_) && mask_factor(x, y, r.layer.mask) == 0 { return std.simd.f32x4.splat(0.0) }
     let v = std.simd.f32x4.load_slice(data, ((r.area.y + y) * r.stride + r.area.x + x) * 4)
@@ -101,7 +101,7 @@ priv fn float_texel(r: FloatReader, data: [f32], x: u64, y: u64) -> simd<f32, 4>
 }
 
 // Texel-centre position of scaled pixel `at`, held inside the picture.
-@inline
+@inline(always)
 priv fn float_position(at: u64, source: u64, scaled: u64) -> (u64, u64, f32) {
     let v = (at.to_f64() + 0.5) * source.to_f64() / scaled.to_f64() - 0.5
     let p = std.f64.clamp(v, 0.0, (source - 1).to_f64())
@@ -109,13 +109,13 @@ priv fn float_position(at: u64, source: u64, scaled: u64) -> (u64, u64, f32) {
     (low, std.num.min(low + 1, source - 1), (p - low.to_f64()).to_f32())
 }
 
-@inline
+@inline(always)
 priv fn mix_float(a: simd<f32, 4>, b: simd<f32, 4>, t: f32) -> simd<f32, 4> {
     a * std.simd.f32x4.splat(1.0 - t) + b * std.simd.f32x4.splat(t)
 }
 
 /// The layer at footprint pixel `(x, y)`, before opacity.
-@inline
+@inline(always)
 priv fn float_sample(r: FloatReader, data: [f32], x: u64, y: u64) -> simd<f32, 4> {
     if border_hit(r.layer, x, y, r.fw, r.fh) { return std.simd.f32x4.splat(1.0) }
     let w = r.layer.scale_width
@@ -138,7 +138,7 @@ priv fn float_unscaled(layer: LayerSpec, area: CropRect) -> bool {
         layer.mask is .None && layer.inset_border_width == 0
 }
 
-@inline
+@inline(always)
 priv fn float_tap(r: FloatReader, data: [f32], x: i64, y: i64) -> simd<f32, 4> {
     if x < 0 || y < 0 || x >= r.fw.to_i64() || y >= r.fh.to_i64() { return std.simd.f32x4.splat(0.0) }
     float_sample(r, data, x.to_u64(), y.to_u64())

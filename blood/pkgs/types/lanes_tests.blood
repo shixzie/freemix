@@ -1,0 +1,38 @@
+namespace freemix.types
+
+test "lanes: the copies answer like the functions of std, also for NaN and at the ends" {
+    let f = [0.0f32, -0.0, 1.5, -7.25, std.f32.from_bits(0x7fc0_0000u32),
+        std.f32.from_bits(0x7f80_0000u32), std.f32.from_bits(0xff80_0000u32), 1.0e-40]
+    let i = [0i32, -1, 1, 255, std.i32.MAX, std.i32.MIN, 16_777_217, -300]
+    for turn in 0..8u64 {
+        let g = [0.0f32; 8]
+        let j = [0i32; 8]
+        for n in 0..8u64 {
+            g[n] = f[(n + turn) % 8]
+            j[n] = i[(n + turn) % 8]
+        }
+        let (a, b) = (std.simd.f32x8.from_array(f), std.simd.f32x8.from_array(g))
+        let (c, d) = (std.simd.i32x8.from_array(i), std.simd.i32x8.from_array(j))
+        let floats = [(f32x8_min(a, b).to_array(), std.simd.f32x8.min(a, b).to_array()),
+            (f32x8_max(a, b).to_array(), std.simd.f32x8.max(a, b).to_array()),
+            (i32x8_to_f32(d).to_array(), std.simd.i32x8.to_f32(d).to_array())]
+        for (own, theirs) in floats { for n in 0..8u64 { assert own[n].to_bits() == theirs[n].to_bits() } }
+        assert i32x8_min(c, d).to_array() == std.simd.i32x8.min(c, d).to_array()
+        assert i32x8_max(c, d).to_array() == std.simd.i32x8.max(c, d).to_array()
+        assert boolx8_all(c == d) == std.simd.boolx8.all(c == d)
+    }
+    for x in f {
+        assert f32_is_finite(x) == std.f32.is_finite(x) && f32_is_nan(x) == std.f32.is_nan(x)
+        assert f64_is_finite(x.to_f64()) == std.f64.is_finite(x.to_f64())
+    }
+    let x = std.simd.u8x16.from_array([0, 1, 127, 128, 254, 255, 3, 9, 0, 255, 128, 64, 32, 16, 8, 4])
+    let y = std.simd.u8x16.from_array([255, 1, 128, 127, 255, 254, 9, 3, 0, 0, 255, 32, 64, 8, 16, 200])
+    assert u8x16_min(x, y).to_array() == std.simd.u8x16.min(x, y).to_array()
+    assert u8x16_max(x, y).to_array() == std.simd.u8x16.max(x, y).to_array()
+    assert u8x16_wrapping_sub(x, y).to_array() == std.simd.u8x16.wrapping_sub(x, y).to_array()
+    let (p, q) = (std.simd.i16x16.splat(-32_000), std.simd.i16x16.splat(2_000))
+    assert i16x16_wrapping_sub(p, q).to_array() == std.simd.i16x16.wrapping_sub(p, q).to_array()
+    let (r, s) = (std.simd.f32x4.from_array([1.0, 2.0, -3.0, 0.0]), std.simd.f32x4.from_array([2.0, 1.0, -4.0, 5.0]))
+    assert f32x4_min(r, s).to_array() == std.simd.f32x4.min(r, s).to_array()
+    assert f32x4_max(r, s).to_array() == std.simd.f32x4.max(r, s).to_array()
+}

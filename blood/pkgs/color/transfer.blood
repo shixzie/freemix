@@ -11,7 +11,7 @@ pub enum TransferError {
 }
 
 /// Map the persisted FreeMix transfer enum to the `color` transfer curve.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn to_color_transfer(t: freemix.types.TransferFunction) -> color.Transfer {
     match t {
         freemix.types.TransferFunction.Srgb => color.Transfer.Srgb
@@ -25,7 +25,7 @@ pub fn to_color_transfer(t: freemix.types.TransferFunction) -> color.Transfer {
 }
 
 /// Map a `color` transfer curve back to the persisted FreeMix enum.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn from_color_transfer(t: color.Transfer) -> freemix.types.TransferFunction {
     match t {
         color.Transfer.Srgb => freemix.types.TransferFunction.Srgb
@@ -38,9 +38,9 @@ pub fn from_color_transfer(t: color.Transfer) -> freemix.types.TransferFunction 
     }
 }
 
-@inline
+@inline(always)
 priv fn transfer_finite(value: f32) -> bool {
-    std.f32.is_finite(value)
+    freemix.types.f32_is_finite(value)
 }
 
 /// Decode one transfer-encoded sample to linear light.
@@ -80,55 +80,55 @@ pub fn encode_transfer_rgb(t: freemix.types.TransferFunction, rgb: color.Rgb) ->
 }
 
 /// Raw sRGB EOTF (encoded to linear), preserving extended-range sign through `color.Transfer`.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn srgb_to_linear(encoded: f32) -> f32 {
     color.Transfer.Srgb.decode(encoded.to_f64()).to_f32()
 }
 
 /// Raw sRGB OETF (linear to encoded).
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn srgb_from_linear(linear: f32) -> f32 {
     color.Transfer.Srgb.encode(linear.to_f64()).to_f32()
 }
 
 /// Raw inverse BT.709 OETF (encoded to linear).
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn bt709_to_linear(encoded: f32) -> f32 {
     color.Transfer.Rec709.decode(encoded.to_f64()).to_f32()
 }
 
 /// Raw BT.709 OETF (linear to encoded).
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn bt709_from_linear(linear: f32) -> f32 {
     color.Transfer.Rec709.encode(linear.to_f64()).to_f32()
 }
 
 /// Raw SMPTE ST 2084 EOTF, returning luminance divided by 10,000 cd/m2.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn pq_to_linear(encoded: f32) -> f32 {
     color.Transfer.Pq.decode(encoded.to_f64()).to_f32()
 }
 
 /// Raw SMPTE ST 2084 inverse EOTF, taking luminance divided by 10,000 cd/m2.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn pq_from_linear(linear: f32) -> f32 {
     color.Transfer.Pq.encode(linear.to_f64()).to_f32()
 }
 
 /// Raw ARIB STD-B67 inverse OETF, returning scene-linear relative light.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn hlg_to_linear(encoded: f32) -> f32 {
     color.Transfer.Hlg.decode(encoded.to_f64()).to_f32()
 }
 
 /// Raw ARIB STD-B67 OETF, taking scene-linear relative light.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn hlg_from_linear(linear: f32) -> f32 {
     color.Transfer.Hlg.encode(linear.to_f64()).to_f32()
 }
 
 /// True when `encoded` is a finite in-range signal sample.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn valid_signal_sample(encoded: f32) -> bool {
-    std.f32.is_finite(encoded) && encoded >= 0.0 && encoded <= 1.0
+    freemix.types.f32_is_finite(encoded) && encoded >= 0.0 && encoded <= 1.0
 }

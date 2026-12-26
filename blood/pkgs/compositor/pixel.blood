@@ -5,27 +5,27 @@ namespace freemix.compositor
 // the CPU reference is deterministic on every platform.
 // ---------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn multiply_u8(left: u8, right: u8) -> u8 {
     let product = left.to_u16() * right.to_u16() + 127u16
     (product / 255u16).to_u8()
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn sat_add_u8(a: u8, b: u8) -> u8 {
     let s = a.to_u16() + b.to_u16()
     if s > 255u16 { 255u8 } else { s.to_u8() }
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn sat_sub_u8(a: u8, b: u8) -> u8 {
     if a > b { a - b } else { 0u8 }
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn lerp_u8(from: u8, to: u8, amount: u8) -> u8 {
     let inverse = 255u16 - amount.to_u16()
@@ -34,7 +34,7 @@ pub fn lerp_u8(from: u8, to: u8, amount: u8) -> u8 {
 }
 
 /// Exact rational blend `(left * (den - num) + right * num + den/2) / den`.
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn blend_channel_u8(left: u8, right: u8, numerator: u64, denominator: u64) -> u8 {
     let inverse = denominator - numerator
@@ -59,7 +59,7 @@ pub fn with_opacity_premultiplied(pixel: Rgba8, opacity: u8) -> Rgba8 {
 }
 
 /// Premultiplied source-over: `source + destination * (1 - source.a)`.
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn source_over(source: Rgba8, destination: Rgba8) -> Rgba8 {
     let inverse_alpha = 255u8 - source.a
@@ -200,7 +200,7 @@ pub fn scale_linear_srgb_pixel(r: u8, g: u8, b: u8, factor: f64) -> [u8; 3] {
 // ---------------------------------------------------------------------------
 
 /// Fixed-point BT.709 full-range luma: `(54*r + 183*g + 19*b + 128) / 256`.
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn luma_byte(r: u8, g: u8, b: u8) -> u8 {
     let sum = r.to_u32() * 54u32 + g.to_u32() * 183u32 + b.to_u32() * 19u32 + 128u32

@@ -60,14 +60,14 @@ priv fn row_lanes(f: RowFactors, bgra: bool) -> RowLanes {
 priv fn row_byte(chroma: simd<i32, 8>, luma: simd<i32, 8>, away: simd<i32, 8>) -> simd<i32, 8> {
     let c = chroma + ((chroma >> std.simd.i32x8.splat(31)) & away)
     let v = (luma + c) >> std.simd.i32x8.splat(8)
-    std.simd.i32x8.min(std.simd.i32x8.max(v, std.simd.i32x8.splat(0)), std.simd.i32x8.splat(255))
+    freemix.types.i32x8_min(freemix.types.i32x8_max(v, std.simd.i32x8.splat(0)), std.simd.i32x8.splat(255))
 }
 
 /// Eight pixels, as bytes Y Cb Y Cb and Y Cr Y Cr.
 @inline(always) @overflow(wrap) @budget(max_heap_allocs: 0)
 priv fn row_eight(with_cb: simd<u8, 16>, with_cr: simd<u8, 16>, k: RowLanes) -> simd<i32, 8> {
-    let b = std.simd.i16x16.wrapping_sub(std.simd.i16x16.widen_u8(with_cb), k.floor)
-    let r = std.simd.i16x16.wrapping_sub(std.simd.i16x16.widen_u8(with_cr), k.floor)
+    let b = freemix.types.i16x16_wrapping_sub(std.simd.i16x16.widen_u8(with_cb), k.floor)
+    let r = freemix.types.i16x16_wrapping_sub(std.simd.i16x16.widen_u8(with_cr), k.floor)
     let luma = std.simd.i16x16.madd(b, k.luma) + std.simd.i32x8.splat(128)
     let red = row_byte(std.simd.i16x16.madd(r, k.red), luma, k.away)
     let green = row_byte(std.simd.i16x16.madd(b, k.green_cb) + std.simd.i16x16.madd(r, k.green_cr), luma, k.away)

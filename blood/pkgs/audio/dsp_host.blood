@@ -315,7 +315,7 @@ priv fn apply_host_plugin(kind: HostPluginKind, mut block: [f32]) {
 
 priv fn block_all_finite(b: [f32]) -> bool {
     for i in 0..b.len() {
-        if !std.f32.is_finite(b[i]) { return false }
+        if !freemix.types.f32_is_finite(b[i]) { return false }
     }
     true
 }
@@ -349,7 +349,7 @@ pub fn DspHostChain.process_block(
         fail AudioMixError.OutputLengthMismatch { what: "host output", expected: expected, actual: output.len() }
     }
     for i in 0..expected {
-        if !std.f32.is_finite(input[i]) {
+        if !freemix.types.f32_is_finite(input[i]) {
             fail AudioMixError.NonFiniteInput { sample: i }
         }
     }

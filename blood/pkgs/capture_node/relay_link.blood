@@ -384,7 +384,7 @@ pub layer RelayLink.Tcp: RelayLink needs { std.sys.Net, std.sys.Poll, std.sys.Cl
     fn dial(endpoint: BrokerEndpoint) -> u64 fails { RelayLinkError } {
         let .Some(address) = relay_address(endpoint) else { fail RelayLinkError.Untrusted }
         if !RelaySeal.required() && !relay_loopback(address) { fail RelayLinkError.Untrusted }
-        state.with_try { mut t =>
+        state.with { mut t =>
             relay_room(t)?
             let started = std.sys.Net.connect_start(address) catch { _ => fail RelayLinkError.Failed }
             match move started {
@@ -396,7 +396,7 @@ pub layer RelayLink.Tcp: RelayLink needs { std.sys.Net, std.sys.Poll, std.sys.Cl
 
     fn ready(id: u64) -> Option<RelayTrust> fails { RelayLinkError } {
         let now_ns = std.sys.Clock.now()
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = relay_socket(t, id)?
             let raw = t.rows[i].raw
             if t.rows[i].dialing {
@@ -418,7 +418,7 @@ pub layer RelayLink.Tcp: RelayLink needs { std.sys.Net, std.sys.Poll, std.sys.Cl
         let .Some(address) = relay_address(endpoint) else { fail RelayLinkError.Failed }
         let safe = if RelaySeal.required() { RelaySeal.code().is_some() } else { relay_loopback(address) }
         if !safe { fail RelayLinkError.Untrusted }
-        state.with_try { mut t =>
+        state.with { mut t =>
             relay_room(t)?
             let raw = relay_listener(address) catch { _ => fail RelayLinkError.Failed }
             relay_keep(mut t, raw, false)
@@ -426,7 +426,7 @@ pub layer RelayLink.Tcp: RelayLink needs { std.sys.Net, std.sys.Poll, std.sys.Cl
     }
 
     fn port(listener: u64) -> u16 fails { RelayLinkError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let fd = std.os.from_raw(t.rows[relay_socket(t, listener)?].raw)
             let result = try std.sys.Net.local_port(fd)
             let _ = std.os.into_raw(move fd)
@@ -439,7 +439,7 @@ pub layer RelayLink.Tcp: RelayLink needs { std.sys.Net, std.sys.Poll, std.sys.Cl
 
     fn accept(listener: u64) -> Option<RelayArrival> fails { RelayLinkError } {
         let now_ns = std.sys.Clock.now()
-        state.with_try { mut t =>
+        state.with { mut t =>
             let raw = t.rows[relay_socket(t, listener)?].raw
             if RelaySeal.required() { return relay_accept_sealed(mut t, raw, now_ns)? }
             relay_room(t)?
@@ -449,7 +449,7 @@ pub layer RelayLink.Tcp: RelayLink needs { std.sys.Net, std.sys.Poll, std.sys.Cl
     }
 
     fn send(id: u64, bytes: [u8]) -> u64 fails { RelayLinkError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let raw = t.rows[relay_socket(t, id)?].raw
             if relay_wire_of(t, id) is .Some(k) {
                 relay_flush(raw, mut t.wires[k])?
@@ -472,7 +472,7 @@ pub layer RelayLink.Tcp: RelayLink needs { std.sys.Net, std.sys.Poll, std.sys.Cl
     }
 
     fn recv(id: u64, max_bytes: u64) -> RelayRead fails { RelayLinkError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let raw = t.rows[relay_socket(t, id)?].raw
             if relay_wire_of(t, id) is .Some(k) { return relay_recv_sealed(raw, mut t.wires[k], max_bytes)? }
             if RelaySeal.required() { fail RelayLinkError.Untrusted }

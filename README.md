@@ -28,7 +28,7 @@ card yet.
 
 ## Simulated quick start
 
-With the Blood toolchain 0.0.19 on `PATH`:
+With the Blood toolchain 0.0.23 on `PATH`:
 
 ```sh
 cd blood

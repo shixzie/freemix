@@ -1,7 +1,7 @@
 namespace freemix.live_sink
 
 priv bundle HostRig = {
-    std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, VolumeSys, Volume.Posix
+    std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, VolumeSys, Volume.Posix
 }
 
 priv const FLASH: u64 = 30

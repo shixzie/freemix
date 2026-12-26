@@ -4,7 +4,7 @@ namespace freemix.presentations
 // Real LibreOffice, poppler and MuPDF run in tools/e2e/presentation_input.sh.
 
 priv bundle RenderRig = {
-    std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, RenderStop.Never,
+    std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, RenderStop.Never,
 }
 
 priv struct FakeTools { dir: str, tools: RenderTools }

@@ -46,7 +46,7 @@ pub fn LutTable.is_empty(t: LutTable) -> bool { t.size == 0 }
 pub fn LutTable.bytes(t: LutTable) -> u64 { t.samples.len() * 4 }
 
 /// The cell of a value, from 0 to size - 2, and how far into it, 0 to 1.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn LutTable.cell(t: LutTable, i: u64, value: f32) -> (u64, f32) {
     let at = (value.to_f64() - t.low[i]) * t.scale[i]
     // Also catches what is not a number.
@@ -60,7 +60,7 @@ priv fn LutTable.cell(t: LutTable, i: u64, value: f32) -> (u64, f32) {
 /// Tetrahedral for a cube: the corners of the cell along the way from its low
 /// to its high end, the channel that is furthest in first. On the grey axis
 /// only those two ends count, so a neutral LUT keeps greys neutral.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 pub fn LutTable.sample(t: LutTable, rgb: simd<f32, 4>) -> simd<f32, 4> {
     let (r, fr) = t.cell(0, rgb.lane(0))
     let (g, fg) = t.cell(1, rgb.lane(1))
@@ -160,21 +160,21 @@ priv fn deep_luma_table(curve: Option<GradeHueCurve>) -> Vec<f32> {
 
 /// Where the hue of a colour lies, 0 to 6 with red at 0. `span`, its largest
 /// less its smallest channel, is above 0.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn deep_hue(c: color.Rgb, high: f32, span: f32) -> f32 {
     let at = if high == c.r { (c.g - c.b) / span } else if high == c.g { (c.b - c.r) / span + 2.0 } else { (c.r - c.g) / span + 4.0 }
     if at < 0.0 { at + 6.0 } else { at }
 }
 
 /// Channel of a pure hue, 0 to 1.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn deep_pure(at: f32, shift: f32) -> f32 {
     let x = at + shift
     if x >= 6.0 { x -= 6.0 }
     std.f32.clamp((x - 3.0).abs() - 1.0, 0.0, 1.0)
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn deep_between(table: [f32], at: f32) -> f32 {
     let n = at.to_u64()
     let low = table[n]
@@ -183,12 +183,12 @@ priv fn deep_between(table: [f32], at: f32) -> f32 {
 
 /// Step 6. Works on differences from grey alone, so light above white keeps
 /// its luma, and a grey is returned to the bit.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn DeepGrade.hues(d: DeepGrade, c: color.Rgb) -> color.Rgb {
     let high = std.f32.max(std.f32.max(c.r, c.g), c.b)
     let span = high - std.f32.min(std.f32.min(c.r, c.g), c.b)
     // Also passes on what is not a number.
-    if !(span > 0.0) || !std.f32.is_finite(span) { return c }
+    if !(span > 0.0) || !freemix.types.f32_is_finite(span) { return c }
     let hue = deep_hue(c, high, span)
     let y = grade_luma(c)
     let place = std.f32.clamp(hue * (HUE_STEPS / 6).to_f32(), 0.0, HUE_STEPS.to_f32() - 0.001)
@@ -261,15 +261,15 @@ pub fn DeepGrade.new(grade: Grade) -> DeepGrade fails { GradeError } {
     DeepGrade { basic, mixes, has_cdl, cdl, has_curves, curves, has_hues, turns, hue_factors, luma_factors, mix, codes, folded, bytes }
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn DeepGrade.sop(d: DeepGrade, i: u64, value: f32, clamped: bool) -> f32 { d.cdl.sop(i, value.to_f64(), clamped).to_f32() }
 
 /// Outside 0..1 a curve goes on at the slope of 1, so that highlights above
 /// white keep their differences.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn DeepGrade.curve(d: DeepGrade, i: u64, value: f32, clamped: bool) -> f32 {
     let base = i * (CURVE_STEPS + 1)
-    if !(value > 0.0) { return d.curves[base] + (if clamped || std.f32.is_nan(value) { 0.0 } else { value }) }
+    if !(value > 0.0) { return d.curves[base] + (if clamped || freemix.types.f32_is_nan(value) { 0.0 } else { value }) }
     if value >= 1.0 { return d.curves[base + CURVE_STEPS] + (if clamped { 0.0 } else { value - 1.0 }) }
     let at = value * CURVE_STEPS.to_f32()
     let n = at.to_u64()
@@ -278,7 +278,7 @@ priv fn DeepGrade.curve(d: DeepGrade, i: u64, value: f32, clamped: bool) -> f32 
 }
 
 /// The steps after `done`, for a value that has been through those.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn DeepGrade.rest(d: DeepGrade, lut: LutTable, value: color.Rgb, done: u64, clamped: bool) -> color.Rgb {
     let v = value
     if d.has_cdl {

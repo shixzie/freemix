@@ -92,7 +92,7 @@ priv fn rst_streams(callers: std.sync.Shared<std.sync.Mutex<Vec<Caller>>>, state
     let seed = freemix.web_access.open_web_access(.None)?
     provide { WebBrowsers(callers), freemix.web_access.WebAccess.Live(seed), RejoinTokens(state) } {
         provide { freemix.web_access.DeviceTokens, freemix.server.NoMediaHost } {
-            provide { freemix.api.ControlApiLive, freemix.api.ControlApi.App, freemix.web_access.ClientAddress.Shared, freemix.ingress.Editors.Unavailable,
+            provide { freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App, freemix.web_access.ClientAddress.Shared, freemix.ingress.Editors.Unavailable,
                 freemix.gateway.TallyDesk.Live, freemix.gateway.WebPreviews.Off, freemix.session_io.BearerRoles, freemix.server.SessionServer.Memory,
                 freemix.session_io.ControlDoor.Live, freemix.session_io.SessionIo.Live(freemix.session_io.Config {}) } { rst_story(state)? }
         }

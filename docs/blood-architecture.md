@@ -7,7 +7,7 @@ What each feature has proven, and what it lacks, is in the
 
 | | |
 |---|---|
-| Language | Blood `0.0.19`, a pre-alpha compiler. This is the only place in this document that names the version |
+| Language | Blood `0.0.23`, a pre-alpha compiler. This is the only place in this document that names the version |
 | Wire protocol | 2.200 |
 | Project and preset schema | 118 |
 | Built and tested on | Linux x64 only |

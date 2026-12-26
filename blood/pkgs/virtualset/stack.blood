@@ -39,7 +39,7 @@ priv fn set_rect_is_valid(r: SetRect) -> bool {
 
 /// Set coordinate in millionths, clamped to the set; non-finite becomes 0.
 priv fn plane_value_micro(value: f32) -> i64 {
-    if !std.f32.is_finite(value) || value <= 0.0 {
+    if !freemix.types.f32_is_finite(value) || value <= 0.0 {
         return 0
     }
     if value >= 1.0 {

@@ -249,7 +249,7 @@ priv fn block_row(a: LiveAudio, block: SourceBlock) -> u64 fails { RenderError }
     // An alias has no provider; its block would be a second acquisition.
     if k == a.channels.len() || a.channels[k].source != k || !well_formed(a, block, k) { fail RenderError.Source { input } }
     for v in block.samples {
-        if !std.f32.is_finite(v) || std.f32.abs(v) > freemix.audio.MAX_INPUT_MAGNITUDE { fail RenderError.Source { input } }
+        if !freemix.types.f32_is_finite(v) || std.f32.abs(v) > freemix.audio.MAX_INPUT_MAGNITUDE { fail RenderError.Source { input } }
     }
     k
 }

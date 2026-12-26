@@ -1,7 +1,7 @@
 namespace freemix.process
 
 priv bundle MediaRig = {
-    std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv
+    std.os.Libc, std.sys.ProcSys, SpawnDirSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv
 }
 
 priv const W: u64 = 64

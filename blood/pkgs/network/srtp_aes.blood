@@ -88,7 +88,7 @@ pub fn SrtpAes128.counter_xor(k: SrtpAes128, iv: [u8; 16], first: u64, mut data:
 }
 
 /// Transposes the 8x8 bit matrix in a word: bit j of byte k becomes bit k of byte j.
-@inline
+@inline(always)
 priv fn srtp_aes_turn(x0: u64) -> u64 {
     let x = x0
     let t = (x ^ (x >> 7)) & 0x00aa00aa00aa00aa
@@ -130,7 +130,7 @@ priv fn srtp_aes_sub_word(word: [u8; 4]) -> [u8; 4] {
 }
 
 /// ShiftRows. Each 16-bit lane is a block; bit r + 4c is row r of column c.
-@inline
+@inline(always)
 priv fn srtp_aes_shift(mut q: [u64; 8]) -> () {
     for j in 0..8 {
         let x = q[j]
@@ -142,7 +142,7 @@ priv fn srtp_aes_shift(mut q: [u64; 8]) -> () {
 }
 
 /// MixColumns. A nibble is a column, so moving to the next row is a rotation inside nibbles.
-@inline
+@inline(always)
 priv fn srtp_aes_mix(mut q: [u64; 8]) -> () {
     let near: [u64; 8] = [0; 8]
     let pair: [u64; 8] = [0; 8]

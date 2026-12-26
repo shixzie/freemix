@@ -9,7 +9,7 @@ priv fn direct_layer(layer: LayerSpec) -> bool {
         && layer.mask is .None && layer.inset_border_width == 0
 }
 
-@inline
+@inline(always)
 priv fn times(a: u32, b: u32) -> u32 { (a * b + 127) / 255 }
 
 /// Source byte offset contributed by each footprint column and row. A side
@@ -42,7 +42,7 @@ priv fn direct_tables(layer: LayerSpec, frame: freemix.types.RawVideo, source: C
     }
 }
 
-@inline
+@inline(always)
 priv fn put_direct(mut band: [u8], i: u64, r: u32, g: u32, b: u32, a: u32) {
     if a == 0 { return }
     if a == 255 {
@@ -113,7 +113,7 @@ priv fn level_line(mut line: [u8], data: [u8], cols: [u64], row: u64, straight: 
 }
 
 /// A premultiplied texel; transparent outside the footprint.
-@inline
+@inline(always)
 priv fn direct_tap(data: [u8], cols: [u64], rows: [u64], col: i64, row: i64, straight: bool) -> (u32, u32, u32, u32) {
     if col < 0 || row < 0 || col >= cols.len().to_i64() || row >= rows.len().to_i64() { return (0u32, 0u32, 0u32, 0u32) }
     let s = rows[row.to_u64()] + cols[col.to_u64()]

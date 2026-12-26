@@ -1168,34 +1168,34 @@ pub layer GpuDevice.Sim: GpuDevice {
         state.with { s => s.profile() }
     }
     fn create_buffer(desc: GpuBufferDescriptor) -> GpuResourceHandle fails { GpuError } {
-        state.with_try(|mut s: SimGpuState| -> GpuResourceHandle { s.create_buffer(desc)? })
+        state.with(|mut s: SimGpuState| -> GpuResourceHandle { s.create_buffer(desc)? })
     }
     fn create_texture(desc: GpuTextureDescriptor) -> GpuResourceHandle fails { GpuError } {
-        state.with_try(|mut s: SimGpuState| -> GpuResourceHandle { s.create_texture(desc)? })
+        state.with(|mut s: SimGpuState| -> GpuResourceHandle { s.create_texture(desc)? })
     }
     fn create_sampler(desc: GpuSamplerDescriptor) -> GpuResourceHandle fails { GpuError } {
-        state.with_try(|mut s: SimGpuState| -> GpuResourceHandle { s.create_sampler(desc)? })
+        state.with(|mut s: SimGpuState| -> GpuResourceHandle { s.create_sampler(desc)? })
     }
     fn destroy_resource(handle: GpuResourceHandle) -> () fails { GpuError } {
-        state.with_try(|mut s: SimGpuState| -> () { s.destroy_resource(handle)? })
+        state.with(|mut s: SimGpuState| -> () { s.destroy_resource(handle)? })
     }
     fn transition_resource(handle: GpuResourceHandle, to_state: GpuResourceState) -> () fails { GpuError } {
-        state.with_try(|mut s: SimGpuState| -> () { s.transition_resource(handle, to_state)? })
+        state.with(|mut s: SimGpuState| -> () { s.transition_resource(handle, to_state)? })
     }
     fn upload_buffer(handle: GpuResourceHandle, offset: u64, bytes: [u8]) -> () fails { GpuError } {
-        state.with_try(|mut s: SimGpuState| -> () { s.upload_buffer(handle, offset, bytes)? })
+        state.with(|mut s: SimGpuState| -> () { s.upload_buffer(handle, offset, bytes)? })
     }
     fn read_buffer(handle: GpuResourceHandle, offset: u64, length: u64) -> Vec<u8> fails { GpuError } {
-        state.with_try(|mut s: SimGpuState| -> Vec<u8> { s.read_buffer(handle, offset, length)? })
+        state.with(|mut s: SimGpuState| -> Vec<u8> { s.read_buffer(handle, offset, length)? })
     }
     fn upload_texture(handle: GpuResourceHandle, mip_level: u32, bytes: [u8]) -> () fails { GpuError } {
-        state.with_try(|mut s: SimGpuState| -> () { s.upload_texture(handle, mip_level, bytes)? })
+        state.with(|mut s: SimGpuState| -> () { s.upload_texture(handle, mip_level, bytes)? })
     }
     fn read_texture(handle: GpuResourceHandle, mip_level: u32) -> Vec<u8> fails { GpuError } {
-        state.with_try(|mut s: SimGpuState| -> Vec<u8> { s.read_texture(handle, mip_level)? })
+        state.with(|mut s: SimGpuState| -> Vec<u8> { s.read_texture(handle, mip_level)? })
     }
     fn submit_passes(plan: GpuSubmitPlan) -> GpuFence fails { GpuError } {
-        state.with_try(|mut s: SimGpuState| -> GpuFence { s.submit_passes(plan)? })
+        state.with(|mut s: SimGpuState| -> GpuFence { s.submit_passes(plan)? })
     }
     fn poll_fence(fence: GpuFence) -> bool {
         state.with { s => s.poll_fence(fence) }
@@ -1225,31 +1225,31 @@ pub layer GpuDevice.Sim: GpuDevice {
         state.with { mut s => s.clear_faults() }
     }
     fn inject_device_loss(reason: str) -> () fails { GpuError } {
-        state.with_try(|mut s: SimGpuState| -> () { s.inject_device_loss(reason)? })
+        state.with(|mut s: SimGpuState| -> () { s.inject_device_loss(reason)? })
     }
     fn begin_device_recovery() -> () fails { GpuError } {
-        state.with_try(|mut s: SimGpuState| -> () { s.begin_device_recovery()? })
+        state.with(|mut s: SimGpuState| -> () { s.begin_device_recovery()? })
     }
     fn finish_device_recovery(succeeds: bool) -> () fails { GpuError } {
-        state.with_try(|mut s: SimGpuState| -> () { s.finish_device_recovery(succeeds)? })
+        state.with(|mut s: SimGpuState| -> () { s.finish_device_recovery(succeeds)? })
     }
     fn recover_device(succeeds: bool) -> bool {
         state.with { mut s => s.recover_device(succeeds) }
     }
     fn configure_surface(width: u32, height: u32) -> u64 fails { GpuError } {
-        state.with_try(|mut s: SimGpuState| -> u64 { s.configure_surface(width, height)? })
+        state.with(|mut s: SimGpuState| -> u64 { s.configure_surface(width, height)? })
     }
     fn reconfigure_surface(width: u32, height: u32) -> u64 fails { GpuError } {
-        state.with_try(|mut s: SimGpuState| -> u64 { s.configure_surface(width, height)? })
+        state.with(|mut s: SimGpuState| -> u64 { s.configure_surface(width, height)? })
     }
     fn acquire_surface() -> GpuSwapchainAcquire fails { GpuError } {
-        state.with_try(|mut s: SimGpuState| -> GpuSwapchainAcquire { s.acquire_surface()? })
+        state.with(|mut s: SimGpuState| -> GpuSwapchainAcquire { s.acquire_surface()? })
     }
     fn submit_surface(image: GpuSwapchainImage) -> GpuSwapchainSubmit fails { GpuError } {
-        state.with_try(|mut s: SimGpuState| -> GpuSwapchainSubmit { s.submit_surface(image)? })
+        state.with(|mut s: SimGpuState| -> GpuSwapchainSubmit { s.submit_surface(image)? })
     }
     fn present(image: GpuSwapchainImage) -> GpuSwapchainPresent fails { GpuError } {
-        state.with_try(|mut s: SimGpuState| -> GpuSwapchainPresent { s.present(image)? })
+        state.with(|mut s: SimGpuState| -> GpuSwapchainPresent { s.present(image)? })
     }
     fn complete_surface_fence(fence: GpuSwapchainFence) -> GpuSwapchainFenceOutcome {
         state.with { mut s => s.complete_surface_fence(fence) }

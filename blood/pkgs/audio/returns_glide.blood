@@ -398,7 +398,7 @@ pub fn MixerWithReturns.render_returns(
         fail BusReturnError.BufferLengthMismatch { expected: expected, actual: bus_outputs.len() }
     }
     for i in 0..expected {
-        if !std.f32.is_finite(bus_inputs[i]) {
+        if !freemix.types.f32_is_finite(bus_inputs[i]) {
             fail BusReturnError.NonFiniteInput { sample: i }
         }
     }
@@ -431,7 +431,7 @@ pub fn MixerWithReturns.render_returns(
                 }
             }
             let out = sum * bus_gain
-            if !std.f32.is_finite(out) {
+            if !freemix.types.f32_is_finite(out) {
                 fail BusReturnError.NonFiniteOutput { sample: dst_base + s }
             }
             bus_outputs[dst_base + s] = out

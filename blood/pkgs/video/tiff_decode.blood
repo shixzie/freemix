@@ -351,7 +351,7 @@ fn tiff_color_pixel(raw: [u8], at: u64, plan: TiffPlan, t: Option<view freemix.c
     Rgba8.new(shown[0], shown[1], shown[2], if bytes == 2 { (alpha >> 8).to_u8() } else { alpha.to_u8() })
 }
 
-@inline
+@inline(always)
 fn tiff_sample(raw: [u8], at: u64, plan: TiffPlan) -> u64 {
     if plan.bits == 8 { return raw[at].to_u64() }
     if plan.dir.big_endian { std.bytes.load_u16_be(raw, at).to_u64() } else { std.bytes.load_u16_le(raw, at).to_u64() }

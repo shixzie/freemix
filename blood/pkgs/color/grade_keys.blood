@@ -210,7 +210,8 @@ pub fn GradeKeyed.set(mut g: GradeKeyed, i: u64, value: i64) {
 pub fn GradeKeyed.settled(g: GradeKeyed) -> GradeKeyed {
     let out = g
     let .Some(depth) = g.depth else { return out }
-    if depth.wheels is .Some(wheels) {
+    if depth.wheels is .Some(keyed) {
+        let wheels = keyed
         let unit = DEPTH_UNIT.to_i64()
         for n in 1..4u64 {
             let most = std.i64.div_floor(wheels.gain.master.to_i64() * wheels.gain.part(n), unit) - wheels.lift.master.to_i64()

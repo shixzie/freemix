@@ -270,7 +270,7 @@ test "direct replay: files that are still recorded play the same timecode from c
 
 /// Records a finished session with `encoder` and exports two clips of it.
 priv fn dr_round_trip(dir: str, encoder: freemix.live_sink.SinkEncoder, entry: str, codec: str) -> bool
-    needs { std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks,
+    needs { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks,
         freemix.live_sink.VolumeSys, freemix.live_sink.Volume, freemix.live_sink.Sinks, std.test.Asserts }
     fails { std.sys.IoError, std.json.Bad, std.Malformed, freemix.live_replay.LiveReplayError, freemix.replay.ReelError } {
     for name in ["iso", "out", "replay"] { std.sys.Fs.make_dir_all("${dir}/${name}")? }

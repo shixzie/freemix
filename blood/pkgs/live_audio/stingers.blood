@@ -10,7 +10,7 @@ pub struct StingerSound {
 pub fn valid_stinger_samples(samples: [f32]) -> bool {
     if samples.len() % 2 != 0 { return false }
     for v in samples {
-        if !std.f32.is_finite(v) || std.f32.abs(v) > freemix.audio.MAX_INPUT_MAGNITUDE { return false }
+        if !freemix.types.f32_is_finite(v) || std.f32.abs(v) > freemix.audio.MAX_INPUT_MAGNITUDE { return false }
     }
     true
 }

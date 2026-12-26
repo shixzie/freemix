@@ -1,9 +1,9 @@
 /// `freemix.process`: bounded, nonblocking child processes for media tools such as FFmpeg.
-/// Every C call goes through std's libc extern services, so this package names no symbols itself.
+/// Every C call but one goes through std's libc extern services.
 Package {
     name: "freemix.process"
     deps: [
         Dep { name: "freemix.install" }
     ]
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["posix_spawn_file_actions_addchdir_np"] }
 }

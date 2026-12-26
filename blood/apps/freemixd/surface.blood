@@ -400,7 +400,7 @@ pub layer ControlSurface.Live(config: SurfaceConfig): ControlSurface
     fn open() -> u64 fails { SurfaceOpenError } {
         let .Some(plan) = config.layout else { return 0 }
         if config.run == 0 { fail SurfaceOpenError.Run }
-        state.with_try { mut s =>
+        state.with { mut s =>
             if s.parts.is_none() { surface_open(mut s, plan)? }
             s.report.devices
         }

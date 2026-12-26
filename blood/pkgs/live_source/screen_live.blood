@@ -639,7 +639,7 @@ pub layer ScreenFeeds.Tools: ScreenFeeds
     let state: std.sync.Mutex<ScreenTable> = std.sync.Mutex.new(ScreenTable {})
     defer close_screens(state)
 
-    fn open(spec: ScreenSpec) -> u64 fails { SourceError } { state.with_try { mut t => open_screen(mut t, spec)? } }
+    fn open(spec: ScreenSpec) -> u64 fails { SourceError } { state.with { mut t => open_screen(mut t, spec)? } }
 
     fn poll() {
         let now = std.sys.Clock.now()
@@ -650,14 +650,14 @@ pub layer ScreenFeeds.Tools: ScreenFeeds
     }
 
     fn read(id: u64, frames: u64) -> ScreenBlock fails { SourceError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = screen_index(t, id)?
             read_screen(mut t.feeds[i], frames)?
         }
     }
 
     fn pause(id: u64, paused: bool) fails { SourceError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = screen_index(t, id)?
             if t.feeds[i].paused != paused {
                 t.feeds[i].paused = paused
@@ -670,7 +670,7 @@ pub layer ScreenFeeds.Tools: ScreenFeeds
 
     fn grant(id: u64, target: freemix.devices.ScreenTarget) fails { SourceError } {
         let _ = freemix.devices.screen_queries(target) catch { e => fail SourceError.Device(e) }
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = screen_index(t, id)?
             if t.feeds[i].spec.sound == .Application && !(target is .Window(_)) { fail SourceError.InvalidSpec }
             t.feeds[i].spec.target = target.clone()
@@ -679,7 +679,7 @@ pub layer ScreenFeeds.Tools: ScreenFeeds
     }
 
     fn status(id: u64) -> ScreenStatus fails { SourceError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let f = t.feeds[screen_index(t, id)?]
             let (width, height) = if f.area is .Some(r) { (r.width, r.height) } else { (0u64, 0u64) }
             ScreenStatus { id, state: if f.paused { .Paused } else { f.state }, sound: f.sound, width, height,
@@ -688,7 +688,7 @@ pub layer ScreenFeeds.Tools: ScreenFeeds
     }
 
     fn close(id: u64) fails { SourceError } {
-        state.with_try { mut t =>
+        state.with { mut t =>
             let i = screen_index(t, id)?
             stop_screen(mut t.feeds[i], mut t.dead)
             let _ = t.feeds.try_remove(i)

@@ -212,7 +212,7 @@ priv fn rest_strip(mut s: AutoStrip) {
 }
 
 priv fn hear_strip(mut s: AutoStrip, power: f64, gate: f64, frames: u64, master: bool) {
-    let p = if std.f64.is_finite(power) { power } else { 0.0 }
+    let p = if freemix.types.f64_is_finite(power) { power } else { 0.0 }
     s.now = p
     if p >= s.level || s.left == 0 {
         s.level = p

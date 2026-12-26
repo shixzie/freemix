@@ -17,6 +17,7 @@ pub enum BlendMode {
 }
 
 /// Rounded `left * right / 255`, matching the Rust reference `multiply_u8`.
+@inline(always)
 pub fn multiply_u8(left: u8, right: u8) -> u8 {
     ((left.to_i64() * right.to_i64() + 127) / 255).to_u8()
 }

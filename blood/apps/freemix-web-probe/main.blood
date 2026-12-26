@@ -227,7 +227,7 @@ priv fn serve(port: u16, state_dir: str, locale_dir: str) -> u8 needs { std.sys.
         freemix.api.TokenAuthenticator.Memory(staff(viewer, graphics, operator)) } {
         provide { ProbeShow(core), freemix.web_access.DeviceTokens } {
             provide { ProbeEditors, freemix.gateway.BrowserPreviews, freemix.gateway.TallySource.Snapshot,
-                freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+                freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
                 provide { StillMonitors(still), freemix.web_access.PairingApi } {
                     provide { freemix.gateway.LocalizedBrowser, Driver, freemix.gateway.TallyTicker } {
                         provide { http.Exchange.FromApp, freemix.gateway.TallyPush, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {

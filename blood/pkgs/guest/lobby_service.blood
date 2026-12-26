@@ -115,7 +115,7 @@ pub layer GuestLobby.Live: GuestLobby needs { std.sys.Clock, std.sys.Random } {
     }
 
     fn close(grants: Vec<GuestManagerPermission>, lobby: u64) fails { LobbyRefusal } {
-        state.with_try { mut s =>
+        state.with { mut s =>
             lobby_permit(s, grants, lobby, .ManageInvitations)?
             lobby_shut(mut s)
         }
@@ -126,7 +126,7 @@ pub layer GuestLobby.Live: GuestLobby needs { std.sys.Clock, std.sys.Random } {
         let code = lobby_secret(LOBBY_INVITE_PREFIX)?
         let digits: Option<str> = if pin { .Some(lobby_new_pin()?) } else { .None }
         let now = lobby_now()
-        let id = state.with_try { mut s =>
+        let id = state.with { mut s =>
             lobby_permit(s, grants, lobby, .ManageInvitations)?
             let at = lobby_sweep(mut s, now)
             lobby_invite(mut s, label, slot, lifetime_ms, code, digits, at)?
@@ -136,7 +136,7 @@ pub layer GuestLobby.Live: GuestLobby needs { std.sys.Clock, std.sys.Random } {
 
     fn run(grants: Vec<GuestManagerPermission>, lobby: u64, command: LobbyCommand) fails { LobbyRefusal } {
         let now = lobby_now()
-        state.with_try { mut s =>
+        state.with { mut s =>
             lobby_permit(s, grants, lobby, command.needs())?
             let at = lobby_sweep(mut s, now)
             lobby_run(mut s, command, at)?
@@ -145,7 +145,7 @@ pub layer GuestLobby.Live: GuestLobby needs { std.sys.Clock, std.sys.Random } {
 
     fn desk(grants: Vec<GuestManagerPermission>, after: u64) -> LobbyDesk fails { LobbyRefusal } {
         let now = lobby_now()
-        state.with_try { mut s =>
+        state.with { mut s =>
             lobby_permit(s, grants, s.lobby, .ViewHealth { scope: .All })?
             let at = lobby_sweep(mut s, now)
             lobby_desk(s, grants, after, at)
@@ -155,7 +155,7 @@ pub layer GuestLobby.Live: GuestLobby needs { std.sys.Clock, std.sys.Random } {
     fn claim(code: str, pin: Option<str>, name: str, key: str) -> LobbySeat fails { LobbyRefusal } {
         let token = lobby_secret(LOBBY_SEAT_PREFIX)?
         let now = lobby_now()
-        let guest = state.with_try { mut s =>
+        let guest = state.with { mut s =>
             let at = lobby_sweep(mut s, now)
             lobby_claim(mut s, code, pin, name, key, token, at)?
         }
@@ -165,7 +165,7 @@ pub layer GuestLobby.Live: GuestLobby needs { std.sys.Clock, std.sys.Random } {
     fn walk_in(name: str, key: str) -> LobbySeat fails { LobbyRefusal } {
         let token = lobby_secret(LOBBY_SEAT_PREFIX)?
         let now = lobby_now()
-        let guest = state.with_try { mut s =>
+        let guest = state.with { mut s =>
             let at = lobby_sweep(mut s, now)
             lobby_walk_in(mut s, name, key, token, at)?
         }
@@ -174,7 +174,7 @@ pub layer GuestLobby.Live: GuestLobby needs { std.sys.Clock, std.sys.Random } {
 
     fn connect(token: str) -> LobbyLink fails { LobbyRefusal } {
         let now = lobby_now()
-        state.with_try { mut s =>
+        state.with { mut s =>
             let at = lobby_sweep(mut s, now)
             lobby_connect(mut s, token, at)?
         }
@@ -182,7 +182,7 @@ pub layer GuestLobby.Live: GuestLobby needs { std.sys.Clock, std.sys.Random } {
 
     fn resolve(token: str, epoch: u64) -> LobbyLink fails { LobbyRefusal } {
         let now = lobby_now()
-        state.with_try { mut s =>
+        state.with { mut s =>
             let _ = lobby_sweep(mut s, now)
             lobby_resolve(s, token, epoch)?
         }
@@ -190,7 +190,7 @@ pub layer GuestLobby.Live: GuestLobby needs { std.sys.Clock, std.sys.Random } {
 
     fn poll(link: LobbyLink, after: u64, signals_after: u64) -> LobbyGuestView fails { LobbyRefusal } {
         let now = lobby_now()
-        state.with_try { mut s =>
+        state.with { mut s =>
             let at = lobby_sweep(mut s, now)
             let i = lobby_linked(mut s, link, at)?
             lobby_view(mut s, i, after, signals_after, at)
@@ -199,7 +199,7 @@ pub layer GuestLobby.Live: GuestLobby needs { std.sys.Clock, std.sys.Random } {
 
     fn pong(link: LobbyLink, probe: u64) fails { LobbyRefusal } {
         let now = lobby_now()
-        state.with_try { mut s =>
+        state.with { mut s =>
             let at = lobby_sweep(mut s, now)
             let i = lobby_linked(mut s, link, at)?
             lobby_pong(mut s, i, probe, at)
@@ -208,7 +208,7 @@ pub layer GuestLobby.Live: GuestLobby needs { std.sys.Clock, std.sys.Random } {
 
     fn report(link: LobbyLink, report: LobbyReport) fails { LobbyRefusal } {
         let now = lobby_now()
-        state.with_try { mut s =>
+        state.with { mut s =>
             let at = lobby_sweep(mut s, now)
             let i = lobby_linked(mut s, link, at)?
             lobby_report(mut s, i, report, at)?
@@ -217,7 +217,7 @@ pub layer GuestLobby.Live: GuestLobby needs { std.sys.Clock, std.sys.Random } {
 
     fn say(link: LobbyLink, to: LobbyAudience, body: str) fails { LobbyRefusal } {
         let now = lobby_now()
-        state.with_try { mut s =>
+        state.with { mut s =>
             let at = lobby_sweep(mut s, now)
             let i = lobby_linked(mut s, link, at)?
             lobby_guest_say(mut s, i, to, body, at)?
@@ -227,7 +227,7 @@ pub layer GuestLobby.Live: GuestLobby needs { std.sys.Clock, std.sys.Random } {
     fn ticket(link: LobbyLink) -> LobbyTicket fails { LobbyRefusal } {
         let token = lobby_secret(LOBBY_TICKET_PREFIX)?
         let now = lobby_now()
-        let generation = state.with_try { mut s =>
+        let generation = state.with { mut s =>
             let at = lobby_sweep(mut s, now)
             let i = lobby_linked(mut s, link, at)?
             lobby_ticket(mut s, i, token, at)?
@@ -237,7 +237,7 @@ pub layer GuestLobby.Live: GuestLobby needs { std.sys.Clock, std.sys.Random } {
 
     fn signal(link: LobbyLink, generation: u64, kind: LobbySignalKind, body: str) fails { LobbyRefusal } {
         let now = lobby_now()
-        state.with_try { mut s =>
+        state.with { mut s =>
             let at = lobby_sweep(mut s, now)
             let i = lobby_linked(mut s, link, at)?
             lobby_signal_in(mut s, i, generation, kind, body)?
@@ -246,7 +246,7 @@ pub layer GuestLobby.Live: GuestLobby needs { std.sys.Clock, std.sys.Random } {
 
     fn leave(link: LobbyLink) fails { LobbyRefusal } {
         let now = lobby_now()
-        state.with_try { mut s =>
+        state.with { mut s =>
             let at = lobby_sweep(mut s, now)
             let i = lobby_linked(mut s, link, at)?
             lobby_end(mut s, i, .Left)
@@ -255,7 +255,7 @@ pub layer GuestLobby.Live: GuestLobby needs { std.sys.Clock, std.sys.Random } {
 
     fn redeem(token: str) -> LobbyMedia fails { LobbyRefusal } {
         let now = lobby_now()
-        state.with_try { mut s =>
+        state.with { mut s =>
             let at = lobby_sweep(mut s, now)
             lobby_redeem(mut s, token, at)?
         }
@@ -263,7 +263,7 @@ pub layer GuestLobby.Live: GuestLobby needs { std.sys.Clock, std.sys.Random } {
 
     fn media(guest: GuestId, generation: u64) -> LobbyMedia fails { LobbyRefusal } {
         let now = lobby_now()
-        state.with_try { mut s =>
+        state.with { mut s =>
             let _ = lobby_sweep(mut s, now)
             lobby_media_of(s, lobby_path(s, guest, generation)?)?
         }
@@ -271,7 +271,7 @@ pub layer GuestLobby.Live: GuestLobby needs { std.sys.Clock, std.sys.Random } {
 
     fn withdraw(guest: GuestId, generation: u64, audio: bool, video: bool) fails { LobbyRefusal } {
         let now = lobby_now()
-        state.with_try { mut s =>
+        state.with { mut s =>
             let _ = lobby_sweep(mut s, now)
             let i = lobby_path(s, guest, generation)?
             lobby_withdraw(mut s, i, audio, video)
@@ -280,7 +280,7 @@ pub layer GuestLobby.Live: GuestLobby needs { std.sys.Clock, std.sys.Random } {
 
     fn withdraw_share(guest: GuestId, generation: u64) fails { LobbyRefusal } {
         let now = lobby_now()
-        state.with_try { mut s =>
+        state.with { mut s =>
             let _ = lobby_sweep(mut s, now)
             let i = lobby_path(s, guest, generation)?
             lobby_withdraw_share(mut s, i)
@@ -289,7 +289,7 @@ pub layer GuestLobby.Live: GuestLobby needs { std.sys.Clock, std.sys.Random } {
 
     fn answer(guest: GuestId, generation: u64, kind: LobbySignalKind, body: str) fails { LobbyRefusal } {
         let now = lobby_now()
-        state.with_try { mut s =>
+        state.with { mut s =>
             let _ = lobby_sweep(mut s, now)
             lobby_signal_out(mut s, guest, generation, kind, body)?
         }
@@ -297,7 +297,7 @@ pub layer GuestLobby.Live: GuestLobby needs { std.sys.Clock, std.sys.Random } {
 
     fn take_signals(guest: GuestId, generation: u64) -> Vec<LobbySignal> fails { LobbyRefusal } {
         let now = lobby_now()
-        state.with_try { mut s =>
+        state.with { mut s =>
             let _ = lobby_sweep(mut s, now)
             let i = lobby_path(s, guest, generation)?
             let taken = s.members[i].to_host.clone()

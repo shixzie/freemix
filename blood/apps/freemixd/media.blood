@@ -154,7 +154,7 @@ priv fn read_monitor(
 ) -> MonitorFrame fails { freemix.live_video.VideoError } {
     let show = freemix.engine.authority_show_view(core.engine)
     if bus is .Input(id) && show.input_index(id).is_none() { fail freemix.live_video.VideoError.MissingInput(id.value) }
-    media.with_try { mut live =>
+    media.with { mut live =>
         media_image(mut live, show, core.project_template, core.revision(), bus)?
     }
 }

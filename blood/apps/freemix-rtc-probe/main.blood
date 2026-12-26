@@ -212,7 +212,7 @@ priv fn call_line(p: Probe, c: freemix.guest_media.GuestCall, h: Heard, now_ms: 
     "${line[..line.len() - 1]},\"pictures\":${h.pictures},\"changed\":${h.changed},\"shown\":${h.shown},\"samples\":${h.samples},\"level\":${(h.level * 1000.0).to_u64()},\"concealed\":${m.concealed},\"picturesOut\":${m.pictures_out},\"keyframesOut\":${m.keyframes_out},\"bitrate\":${m.bitrate_bps},\"restarts\":${m.restarts}}"
 }
 
-priv fn serve(options: Options) -> u8 needs { std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, std.sys.Fs, freemix.process.Processes, std.sys.Env,  std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+priv fn serve(options: Options) -> u8 needs { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.tasks.Tasks, std.sys.Fs, freemix.process.Processes, std.sys.Env,  std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     let listening = std.sys.Net.listen(std.sys.SocketAddr.localhost(options.http), std.sys.ListenOptions {})?
     let set = try std.sys.Net.set_nonblocking(listening, true)
     let http = HttpSide { listener: std.os.into_raw(move listening), conns: [] }
@@ -336,7 +336,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net,
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
-    try { provide { std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { provide { freemix.process.Processes.Posix } { serve(options)? } } } catch {
+    try { provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.tasks.PoolTasks } { provide { freemix.process.Processes.Posix } { serve(options)? } } } catch {
         e => {
             std.sys.Stdio.eprintln("probe: ${std.text.show(e)}")
             1

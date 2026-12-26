@@ -87,7 +87,7 @@ priv fn vmx_put(mut w: VmxWriter, value: u64, bits: u64) {
 @inline(always) @overflow(wrap) @budget(max_heap_allocs: 0)
 priv fn vmx_put_number(mut w: VmxWriter, value: u64) { vmx_put(mut w, value, (63 - value.leading_zeros()) * 2 + 1) }
 
-@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+@inline(always) @overflow(wrap) @budget(max_heap_allocs: 0)
 priv fn vmx_put_zeros(mut w: VmxWriter, count: u64) {
     let bits = 64 - count.leading_zeros()
     vmx_put(mut w, 1u64 << (bits - 1).to_u32(), bits)
@@ -200,7 +200,7 @@ priv fn vmx_divide(sum: simd<i32, 8>, m: VmxMaking, line: u64, mut out: [i32; 64
     let half = std.simd.i32x8.splat(16)
     let low = std.simd.i32x8.splat(65_535)
     let v = (sum + std.simd.i32x8.splat(32_768)) >> half
-    let size = std.simd.i32x8.max(v, zero - v) + std.simd.i32x8.load_slice(m.add[0..64], line * 8)
+    let size = freemix.types.i32x8_max(v, zero - v) + std.simd.i32x8.load_slice(m.add[0..64], line * 8)
     // The product may use the sign bit, so clear what the shift brings in.
     let n = (((size * std.simd.i32x8.load_slice(m.times[0..64], line * 8)) >> half) & low) >>
         std.simd.i32x8.load_slice(m.shift[0..64], line * 8)
@@ -371,7 +371,7 @@ priv fn vmx_line_rgba(d: [u8], from: u64, w: u64, k: [i32; 9], mut planes: Vec<V
 }
 
 /// Nearest 10-bit code. What is no number becomes 0.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @budget(max_heap_allocs: 0)
 priv fn vmx_ten(v: f32) -> i32 { if !(v > 0.0) { 0 } else if v >= 1_023.0 { 1_023 } else { (v + 0.5).to_i32() } }
 
 @budget(max_heap_allocs: 0)

@@ -281,15 +281,15 @@ pub layer freemix.client.ClientTransport.Tcp: freemix.client.ClientTransport nee
     let state: std.sync.Mutex<TcpClientState> = std.sync.Mutex.new(TcpClientState.new())
 
     fn connect(url: str) -> () fails { freemix.client.ClientTransportError } {
-        state.with_try { mut s => tcp_client_connect(mut s, url)? }
+        state.with { mut s => tcp_client_connect(mut s, url)? }
     }
 
     fn send_line(line: str) -> () fails { freemix.client.ClientTransportError } {
-        state.with_try { mut s => tcp_client_send(mut s, line)? }
+        state.with { mut s => tcp_client_send(mut s, line)? }
     }
 
     fn poll() -> Option<str> fails { freemix.client.ClientTransportError } {
-        state.with_try { mut s => tcp_client_poll(mut s)? }
+        state.with { mut s => tcp_client_poll(mut s)? }
     }
 
     fn close() -> () {

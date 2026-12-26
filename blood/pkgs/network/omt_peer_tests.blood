@@ -70,7 +70,7 @@ priv layer SimWire.Memory: SimWire {
     fn open_ends() -> u64 { net.with { s => s.ends.len() } }
 
     fn dial(address: std.sys.SocketAddr) -> u64 fails { OmtLinkError } {
-        net.with_try { mut s =>
+        net.with { mut s =>
             s.dials += 1
             s.called.push(address)
             if s.down { fail OmtLinkError.Failed }
@@ -87,14 +87,14 @@ priv layer SimWire.Memory: SimWire {
         }
     }
     fn connected(id: u64) -> bool fails { OmtLinkError } {
-        net.with_try { mut s =>
+        net.with { mut s =>
             let i = sim_end(s, id)?
             s.ends[i].polls += 1
             s.ends[i].polls > 1
         }
     }
     fn listen(address: std.sys.SocketAddr) -> u64 fails { OmtLinkError } {
-        net.with_try { mut s =>
+        net.with { mut s =>
             for d in s.doors { if d.port == address.port() { fail OmtLinkError.Failed } }
             let id = s.next
             s.next += 1
@@ -103,19 +103,19 @@ priv layer SimWire.Memory: SimWire {
         }
     }
     fn port(id: u64) -> u16 fails { OmtLinkError } {
-        net.with_try { mut s =>
+        net.with { mut s =>
             for d in s.doors { if d.id == id { return d.port } }
             fail OmtLinkError.NotOpen
         }
     }
     fn accept(id: u64) -> Option<OmtArrival> fails { OmtLinkError } {
-        net.with_try { mut s =>
+        net.with { mut s =>
             for i in 0..s.doors.len() { if s.doors[i].id == id { return s.doors[i].waiting.try_remove(0) } }
             fail OmtLinkError.NotOpen
         }
     }
     fn send(id: u64, bytes: [u8]) -> u64 fails { OmtLinkError } {
-        net.with_try { mut s =>
+        net.with { mut s =>
             let i = sim_end(s, id)?
             if !s.ends[i].open { fail OmtLinkError.Failed }
             let to = sim_end(s, s.ends[i].other)?
@@ -126,7 +126,7 @@ priv layer SimWire.Memory: SimWire {
         }
     }
     fn recv(id: u64, max: u64) -> OmtLinkRead fails { OmtLinkError } {
-        net.with_try { mut s =>
+        net.with { mut s =>
             let i = sim_end(s, id)?
             if s.ends[i].reset { fail OmtLinkError.Failed }
             let n = std.num.min<u64>(std.num.min<u64>(max, s.chunk), s.ends[i].rx.len())

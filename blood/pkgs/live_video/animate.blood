@@ -155,7 +155,8 @@ priv fn posed_layer(
             if w == 0 || h == 0 { return .None }
             layer.crop = .Some(freemix.model.CropRect { x: left.to_u32(), y: top.to_u32(), width: w.to_u32(), height: h.to_u32() })
             // Masks are relative to the crop; keep the part still inside it.
-            if layer.mask is .Some(m) {
+            if layer.mask is .Some(set) {
+                let m = set
                 if m.x.to_i64() >= w || m.y.to_i64() >= h {
                     if !m.invert { return .None }
                     layer.mask = .None

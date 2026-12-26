@@ -3,7 +3,7 @@ namespace freemix.process
 // The real `Processes.Posix` layer over real children made of ordinary POSIX tools. Nothing here is
 // simulated, so these tests need `--engine native` (the default chooses it for them).
 
-priv bundle LiveRig = { std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv }
+priv bundle LiveRig = { std.os.Libc, std.sys.ProcSys, SpawnDirSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv }
 
 /// `sh -c script sh args...`. A script with a TERM trap idles in `sleep & wait`: a shell runs the trap
 /// only after a foreground command, and a `sleep` still being started misses the group's signal.
@@ -607,7 +607,7 @@ test "posix live: a guard holds only its lifeline and is gone with its child" {
 
 /// A daemon in a process of its own, which is about to be killed. Tells its children's numbers in
 /// `dir`/pids, and never returns.
-priv fn live_doomed(dir: str, specs: Vec<ProcSpec>) needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Fs } {
+priv fn live_doomed(dir: str, specs: Vec<ProcSpec>) needs { std.os.Libc, std.sys.ProcSys, SpawnDirSys, std.sys.Clock, std.sys.Fs } {
     let done = try {
         provide { Processes.Posix } {
             let pids = ""
@@ -629,7 +629,7 @@ priv fn live_doomed(dir: str, specs: Vec<ProcSpec>) needs { std.os.Libc, std.sys
 /// Starts `specs` from such a daemon, lets it run for `run_ms`, kills it by SIGKILL and answers the
 /// children's numbers. None if it never got that far.
 priv fn live_killed_daemon(dir: str, specs: Vec<ProcSpec>, run_ms: i64) -> Option<Vec<i32>>
-    needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, std.Malformed } {
+    needs { std.os.Libc, std.sys.ProcSys, SpawnDirSys, std.sys.Clock, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, std.Malformed } {
     let daemon = provide { std.test.TrapChild } { std.test.TrapChild.fork()? }
     if daemon == 0 { live_doomed(dir, specs) }
     let up = false

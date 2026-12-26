@@ -42,7 +42,7 @@ pub layer SceneRenderer.Cpu: SceneRenderer {
         frames: Vec<SourceFrame>,
         grades: GradeSet,
     ) -> RenderOutput fails { RenderError } {
-        state.with_try(|mut s: SceneRendererState| -> RenderOutput {
+        state.with(|mut s: SceneRendererState| -> RenderOutput {
             let out = render_scene_plan(
                 input.clone(),
                 target,
@@ -74,7 +74,7 @@ pub layer SceneRenderer.Titled: SceneRenderer needs { freemix.titles.TitleRender
     ) -> RenderOutput fails { RenderError } {
         let plan = plan_scene_render(input.clone(), target)?
         let titles = render_titles_service(plan.clone())?
-        state.with_try(|mut s: SceneRendererState| -> RenderOutput {
+        state.with(|mut s: SceneRendererState| -> RenderOutput {
             let out = assemble_scene_plan(
                 plan.clone(),
                 frames.clone(),

@@ -1,7 +1,7 @@
 namespace freemix.live_source
 
 priv bundle Host = {
-    std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, FileBirths.System
+    std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, FileBirths.System
 }
 
 priv const SMALL: Canvas = Canvas { width: 64, height: 64, rate: freemix.types.FPS_25 }
@@ -452,7 +452,7 @@ test "waiting pictures are bounded by bytes, and never below what an uneven stre
     assert picture_places(sized(2560, 1440, 30)) == 4 && picture_places(sized(3840, 2160, 30)) == 4
     assert picture_places(sized(3840, 2160, 60)) == 6
     let deep = sized(1920, 1080, 30)
-    if deep.video is .Some(c) { c.deep = true; deep.video = .Some(c) }
+    if deep.video is .Some(was) { let c = was; c.deep = true; deep.video = .Some(c) }
     assert picture_places(deep) == 4
     // Eight 2160p30 sources fit the daemon, the ninth is refused with a reason that stays.
     let t = Table {}

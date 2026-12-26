@@ -185,7 +185,7 @@ test "alerts: a signed message reaches a real HTTPS receiver, and a private addr
                 assert sx_header(text, "x-freemix-signature") == freemix.observability.sign_alert(SX_SECRET, seconds, body)
                 assert sx_header(text, "x-freemix-delivery") == "7-test-1" && !text.contains(SX_SECRET)
                 assert (std.sys.Clock.wall().ns / 1_000_000_000 - seconds.to_i64()) < 30
-                // Many receivers name a length here, which HTTP forbids. They have the message, so it is not sent twice.
+                // Many receivers name a length here, which HTTP forbids. The client reads over a zero; the message has arrived.
                 let odd = scope {
                     let receiver = fork { sx_receive(listener, "Content-Length: 0\r\n")? }
                     assert StatisticsDesk.test_webhook(1_700_000_001_000) && StatisticsDesk.errand()
@@ -193,7 +193,7 @@ test "alerts: a signed message reaches a real HTTPS receiver, and a private addr
                 }
                 assert odd is .Ok(second) && sx_header(second, "x-freemix-delivery") == "7-test-2"
                 let after = StatisticsDesk.webhook()
-                assert after.delivered == 1 && after.failed == 1 && after.queued == 0 && after.last_error == .Some("bad_answer") && !StatisticsDesk.errand()
+                assert after.delivered == 2 && after.failed == 0 && after.queued == 0 && after.last_error is .None && !StatisticsDesk.errand()
             } } }
         }
     }

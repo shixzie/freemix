@@ -161,7 +161,7 @@ priv fn gr_gone(who: freemix.guest.GuestId, mut room: freemix.guest_media.RtcRoo
     gone
 }
 
-priv bundle GrRig = { std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.SystemProcess }
+priv bundle GrRig = { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.SystemProcess }
 
 /// A guest of `lobby` with a call whose handshake a real OpenSSL made. `leave`: OpenSSL then says
 /// goodbye, else it falls silent.

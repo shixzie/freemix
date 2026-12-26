@@ -248,7 +248,7 @@ priv fn headphone_feed(a: LiveAudio, source: HeadphoneSource) -> Option<[f32]> {
 priv fn guard_ears(mut block: [f32]) {
     for i in 0..block.len() {
         let v = block[i]
-        if !std.f32.is_finite(v) { block[i] = 0.0 }
+        if !freemix.types.f32_is_finite(v) { block[i] = 0.0 }
         else if v > HEADPHONE_CEILING { block[i] = HEADPHONE_CEILING }
         else if v < -HEADPHONE_CEILING { block[i] = -HEADPHONE_CEILING }
     }

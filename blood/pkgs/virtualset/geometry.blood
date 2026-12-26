@@ -16,8 +16,8 @@ pub fn NormalizedPoint.new(x: f32, y: f32) -> NormalizedPoint {
 }
 
 pub fn NormalizedPoint.is_normalized(p: NormalizedPoint) -> bool {
-    std.f32.is_finite(p.x)
-        && std.f32.is_finite(p.y)
+    freemix.types.f32_is_finite(p.x)
+        && freemix.types.f32_is_finite(p.y)
         && p.x >= 0.0 && p.x <= 1.0
         && p.y >= 0.0 && p.y <= 1.0
 }
@@ -228,7 +228,7 @@ pub fn QuadHomography.unmap_uv(h: QuadHomography, p: NormalizedPoint) -> Option<
     }
     let u = un / w
     let v = vn / w
-    if !std.f32.is_finite(u) || !std.f32.is_finite(v) {
+    if !freemix.types.f32_is_finite(u) || !freemix.types.f32_is_finite(v) {
         return .None
     }
     if u < -1.0e-5 || u > 1.000_01 || v < -1.0e-5 || v > 1.000_01 {
