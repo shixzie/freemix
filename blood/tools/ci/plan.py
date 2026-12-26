@@ -10,7 +10,7 @@ GREEN = ("pass", "flaky", "quarantined", "skipped", "inherited")   # inherited: 
 NAME, DEP = re.compile(r'\bname:\s*"([^"]+)"'), re.compile(r'Dep\s*\{\s*name:\s*"([^"]+)"')
 
 # MiB at the peak, for steps that run side by side. The guard also wants 1,000 MiB to stay free, or it stops its own build.
-WEIGHT = dict(daemon=12800, check=5632, build=5120, suites=13600, test=5120, quality=7424, script=1024)
+WEIGHT = dict(daemon=12800, check=6656, build=5120, whole=14600, suites=13600, test=5120, quality=7680, script=1024)
 SUITES = {"apps/freemixd", "apps/freemix-cli", "apps/freemix-studio"}   # Their tests together took 13,470 MiB on 24 Dec 2026.
 GUARD = 'rm -f "$FM_BIN/freemixd"; code=0; sh tools/e2e/%s || code=$?; [ ! -x "$FM_WORK/freemixd" ] || cp "$FM_WORK/freemixd" "$FM_BIN/freemixd"; exit $code'
 
@@ -29,7 +29,12 @@ def inside(tree, path):
 def packages(tree):
     """name -> (folder, names it depends on, for tests too), for every package and program of the workspace."""
     found = {}
-    for path in sorted(glob.glob(os.path.join(tree, "pkgs/*/package.blood")) + glob.glob(os.path.join(tree, "apps/*/package.blood"))):
+    with open(inside(tree, os.path.join(tree, "workspace.blood")), encoding="utf-8") as file:
+        members = re.search(r"members:\s*\[(.*?)\]", re.sub(r"//[^\n]*", "", file.read()), re.S)
+    named = re.findall(r'"([^"]+)"', members.group(1)) if members else []
+    if not all(re.fullmatch(r"[a-z0-9_-]+/(\*|[a-z0-9_-]+)", m) for m in named):
+        raise Wrong("workspace.blood: members are FOLDER/* or FOLDER/NAME")
+    for path in sorted(p for m in named for p in glob.glob(os.path.join(tree, m, "package.blood"))):
         with open(inside(tree, path), encoding="utf-8") as file:
             text = re.sub(r"//[^\n]*", "", file.read())
         name = NAME.search(text)
@@ -132,7 +137,7 @@ def change(tree, files, conf):
     for script in chosen:
         steps.append(script_step(rows[script]))
     if members:
-        steps.append(dict(name="tests", kind="test", argv=["blood", "test"], members=members, limit=2400, weight=WEIGHT["suites" if SUITES & set(members) else "test"], after=["check"]))
+        steps.append(dict(name="tests", kind="test", argv=["blood", "test"], members=members, limit=3600, weight=WEIGHT["whole" if len(members) > 60 else "suites" if SUITES & set(members) else "test"], after=["check"]))
     steps.append(dict(name="quality", kind="script", argv=["sh", "tools/e2e/quality.sh"], limit=2400, again=False, needs_programs=[], weight=WEIGHT["quality"], db="quality", compare=True))
     why = dict(files=len(files), changed=sorted(changed) if not everything else ["everything, because of " + everything[0]], members=len(members), of=len(found))
     return steps, why

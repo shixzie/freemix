@@ -17,15 +17,18 @@ cd /root/ws; mkdir -p "$S/bin" "$S/blood"; rm -rf "$S/fresh"; mkdir "$S/fresh"
 [ "$(gzip -dc /run-dir/tree.tgz | sha256sum | cut -d' ' -f1)" = "$TREE" ] || { echo "the tree arrived damaged"; exit 90; }
 tar xzf /run-dir/tree.tgz --no-same-owner -C "$S/fresh"
 rsync -a --delete --checksum --exclude .blood "$S/fresh/blood/" "$S/blood/"; rm -rf "$S/fresh"
-cd "$S/blood"; h=$(sha256sum package.lock | cut -d' ' -f1); mkdir -p .blood
-if [ -d "/opt/fm/deps/$h/pkgs" ]; then rsync -a --delete "/opt/fm/deps/$h/pkgs/" .blood/pkgs/; else blood pkg fetch; fi
+cd "$S/blood"; rm -rf "$BLOOD_CACHE_DIR/v1/pkgs"; mkdir -p "$BLOOD_CACHE_DIR/v1"
+[ ! -d "$BLOOD_CACHE_DIR/objs" ] || BLOOD_CACHE_MAX_GB=8 blood cache prune   # It would throw packages out first: they come after it.
+for d in /opt/fm/deps/*/pkgs; do [ ! -d "$d" ] || rsync -a "$d/" "$BLOOD_CACHE_DIR/v1/pkgs/"; done
+blood pkg fetch   # Checks them all, and gets those that the image does not have because package.lock is newer.
 """
 # The same tree with the changed files as they were before the change.
 BASE = r"""set -e
 mkdir -p "/root/ws/$S/base/blood"; rsync -a --delete --checksum "/root/ws/$S/blood/" "/root/ws/$S/base/blood/"
 cd "/root/ws/$S/base"; while IFS= read -r f; do rm -f "$f"; done </run-dir/base.files; tar xzf /run-dir/base.tgz --no-same-owner
 """
-SUMMARY = re.compile(r"listed=(\d+) picked=(\d+) executed=(\d+) passed=(\d+) failed=(\d+) skipped=(\d+) refused=(\d+)")
+LATE = 120   # Seconds for a test that ran out of time at first.
+SUMMARY = re.compile(r"listed=(\d+) picked=(\d+) executed=(\d+) passed=(\d+) failed=(\d+) skipped=(\d+) refused=(\d+)(?: cached=(\d+))?")
 NATURE = re.compile(r" \(depth \d+, [A-Za-z]+\) (?:vm|native)$")
 
 
@@ -58,12 +61,14 @@ def anonymous(path):
 
 
 def failed_tests(text):
-    """The names of the tests that failed: the line before a line that starts with "  fail"."""
-    lines, names = text.splitlines(), []
+    """The tests that failed, and those of them that only ran out of time: the line before one that starts with "  fail" or "  timeout"."""
+    lines, names, late = text.splitlines(), [], []
     for before, line in zip(lines, lines[1:]):
-        if line.startswith("  fail") and NATURE.search(before):
+        if line.startswith(("  fail", "  timeout")) and NATURE.search(before):
             names.append(NATURE.sub("", before))
-    return names
+            if line.startswith("  timeout"):
+                late.append(names[-1])
+    return names, late
 
 
 def reason(text):
@@ -100,7 +105,7 @@ class Run:
         command = ["docker", "run", "--rm", "--init", "--name", box, "--network", "fm", "--privileged", "--shm-size", "2g", "-v", "fm-ws:/root/ws",
                    "-v", "/dev:/dev", "-v", "/lib/modules:/lib/modules:ro", "-v", self.dir + ":/run-dir:ro", "-e", "S=" + self.job["slot"],
                    "-e", "TREE=" + self.job["tree"], "-e", "FM_IMAGE_STRICT=1", "-e", "BLOOD_JOBS=%d" % min(8, os.cpu_count() or 8), "-e", "FM_BIN=%s/bin" % base, "-e", "FM_WORK=%s/scratch-%d" % (base, count),
-                   "-e", "QUALITY_DB=%s/%s" % (base, step.get("db", "db")), "-e", "PATH=/root/.blood/bin:/root/fm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                   "-e", "QUALITY_DB=%s/%s" % (base, step.get("db", "db")), "-e", "BLOOD_CACHE_DIR=%s/cache" % base, "-e", "BLOOD_CACHE_MAX_GB=off", "-e", "PATH=/root/.blood/bin:/root/fm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                    self.job["image"], "sh", "-c", start + 'exec "$@"', "step"] + argv
         self.note(event="start", step=step["name"], attempt=number, at=time.time())
         before, begin, state, peak = stolen(), time.time(), "done", 0
@@ -138,10 +143,10 @@ class Run:
         counts = SUMMARY.findall(text)
         if step["kind"] == "test":
             if counts:
-                result["tests"] = dict(zip(("listed", "picked", "executed", "passed", "failed", "skipped", "refused"), map(int, counts[-1])))
+                result["tests"] = dict(zip(("listed", "picked", "executed", "passed", "failed", "skipped", "refused", "cached"), (int(n or 0) for n in counts[-1])))
             elif code == 0:
                 result.update(code=1, reason="no summary line: nothing shows that tests ran")
-            result["failed"] = failed_tests(text)
+            result["failed"], result["late"] = failed_tests(text)
         return result
 
     def step(self, step):
@@ -164,11 +169,11 @@ class Run:
             return first
         if step["kind"] == "test":
             names = first["failed"]
-            # One failure of a hostile test is a finding. A run that failed without naming tests is not a matter of luck either.
-            if not names or len(names) != first.get("tests", {}).get("failed") or len(names) > 20 or any("hostile:" in n or n.startswith("freemix.persistence.") for n in names):
+            # One failure of a hostile test is a finding; running out of Blood's 30 s beside seven others is none. A run that failed without naming tests is not a matter of luck either.
+            if not names or len(names) != first.get("tests", {}).get("failed") or len(names) > 20 or any(("hostile:" in n or n.startswith("freemix.persistence.")) and n not in first["late"] for n in names):
                 return first
             for name in names:
-                argv += ["-k", name]
+                argv += ["-k", name] + ["--timeout=%s=%d" % (name, LATE)] * (name in first["late"])
         second = self.attempt(step, 2, argv, step["limit"])
         self.note(**second)
         return second

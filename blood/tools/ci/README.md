@@ -22,6 +22,9 @@ the provider's or the budget's. 4 is never green.
 **Limits**, in `fmci`: no new machine when fewer than 80 VM-hours are left in the plan, 60 starts a day, `FMCI_MAX` machines at once. The quality gate
 needs a `large` machine, so every change run has one.
 
+**Tests that run out of time.** Blood gives a test 30 seconds. With the whole tree on 8 CPUs some heavy ones need more, so exactly those are tried again with 120 seconds, and
+the step is then `flaky`. A `hostile:` or persistence test that fails, not one that is late, gets no second try.
+
 **A new image:** a section in `image/CHANGELOG.md`, `image/build.sh NUMBER OUT_DIR`, the new lock files beside it, then `image =` in the pipeline. An image is
 never built while a pipeline waits for it.
 
@@ -91,8 +94,8 @@ What is left:
 
 To leave forks out altogether: remove the `allow-unsafe-pr-checkout` line. Their runs then fail at the checkout; everything else works as before.
 
-**What a run costs:** a small change about 0.3 VM-hours on a machine that has to be started, a change that reaches the daemon about 0.7 to 1, a change of
-`package.lock` or of the CI tools much more, because everything is tested. `fmci` starts nothing when fewer than 80 VM-hours are left.
+**What a run costs:** a small change about 0.3 VM-hours on a machine that has to be started, a change that reaches the daemon 0.5 to 1 (measured: 16 minutes, 0.54), a change
+of `workspace.blood`, `package.lock` or the CI tools 1.5 and about 45 minutes, because everything is tested. `fmci` starts nothing when fewer than 80 VM-hours are left.
 
 **What it does not do:** it judges pull requests and commits given by hand. A push to `master` starts nothing.
 
@@ -102,5 +105,4 @@ The job itself runs on GitHub's own runner. To run it on a boat runner instead: 
 repository variable `FMCI_DISPATCHER` to `boat-small`.
 
 **Not proven yet:** the workflow on GitHub, and the key's list of rights, which was made from the provider's documentation. Rehearsed on 25 December 2026: the text
-of its steps, with a missing key, a refused key, a fork that is behind, a commit already on the default branch, and
-two whole runs on a build machine that was there already: a change in a small program (9:38) and a commit without a change below `blood/` (5:20).
+of its steps, with a missing key, a refused key, a fork that is behind, a commit already on the default branch, and one whole run on a build machine. On 26 December, from a developer's computer: `fmci change` starting its own machine from image 6.

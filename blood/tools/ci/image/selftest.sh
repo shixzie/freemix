@@ -7,7 +7,7 @@ ok() { echo "PASS $1"; }
 no() { echo "FAIL $1"; bad=1; [ ! -s "$W/log" ] || tail -n 5 "$W/log" | cut -c1-300; }
 try() { what=$1; shift; : >"$W/log"; if timeout 120 "$@" >"$W/log" 2>&1; then ok "$what"; else no "$what"; fi; }
 
-try "blood is 0.0.19" sh -c 'blood --version | grep -q "0\.0\.19"'
+try "blood is 0.0.23" sh -c 'blood --version | grep -q "0\.0\.23"'
 try "bandage is 0.1.0" sh -c 'bandage --version | grep -q "0\.1\.0"'
 try "one LLVM only, as tools/package/build.sh wants" sh -c 'v=$(clang -dumpversion | cut -d. -f1); ! ls /usr/bin | sed -n "s/^\(clang\|ld\.lld\)-\([0-9][0-9]*\)$/\2/p" | grep -vqx "$v"'
 if python3 -P /opt/fm/needs.py "$tree"; then ok "every package the scripts name is installed"; else no "packages"; fi
@@ -44,8 +44,12 @@ try "pip installs from the image's wheels only" sh -c "python3 -m pip install -q
 try "OpenTimelineIO installs into an environment of its own" sh -c "python3 -m venv $W/v && $W/v/bin/pip install -q --only-binary :all: --require-hashes -r $tree/tools/e2e/otio_requirements.txt && $W/v/bin/python3 -c 'import opentimelineio'"
 try "the packages of this tree's package.lock are in the image" sh -c "[ -d /opt/fm/deps/\$(sha256sum <$tree/package.lock | cut -d' ' -f1)/pkgs ]"
 
+# `pkg fetch` is content with less than `check` (image 5), so both are asked. pkgs/_deps names every package of the lock file.
+try "those packages are enough without the network" sh -c "mkdir -p $W/cache/v1 $W/deps && cp -a /opt/fm/deps/*/pkgs $W/cache/v1/ && cp -R $tree/. $W/deps/ && cd $W/deps && export BLOOD_CACHE_DIR=$W/cache && unshare -n blood check --db $W/deps.db pkgs/_deps && unshare -n blood pkg fetch"
+try "a version that is not here is refused, not downloaded" sh -c "! BLOOD_TOOLCHAIN=0.0.19 blood --version && [ \"\$(ls /root/.blood/toolchains)\" = v0.0.23 ]"
+
 # The job server as machines start it: a script job that passes, one that fails, and a wrong key.
-mkdir -p /run/fm "$W/up/blood/tools/e2e"; cp "$tree/package.lock" "$W/up/blood/"
+mkdir -p /run/fm "$W/up/blood"; cp -R "$tree/." "$W/up/blood/"
 echo 'echo ran in $(basename "$PWD")' >"$W/up/blood/tools/e2e/good.sh"; echo 'exit 7' >"$W/up/blood/tools/e2e/bad.sh"
 tar -cf - -C "$W/up" blood | zstd -q >"$W/up.tar.zst"
 try "the job server starts" sh -c 'head -c 24 /dev/urandom | od -An -tx1 | tr -d " \n" | /opt/fm/serve.sh --dev 3'

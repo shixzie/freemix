@@ -28,7 +28,7 @@ d5b93904aa435d764f9fe8136daf870671aeaba51655be8c1112131bfe8369cd  python_multipa
 7bd41e383eb98b1a00c6d093b55cda56108ad8982af8d78bb97baef9265306ad  python_rtmidi-1.5.8-cp313-cp313-linux_x86_64.whl
 381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231  referencing-0.37.0-py3-none-any.whl
 ab65e50ee17fdc6bffc64aaf4b5c904b1f0b022f9f823fdfe01929f8e6c2752c  rpds_py-2026.12.2-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
-6541e721b83e15231fff916d9880249e60a857076ef4366e0006b379584074c5  sse_starlette-4.0.1-py3-none-any.whl
+e35ab25d2e5331e7e3bdb86dff5b962561445e599f0e3877bc63721dd5d8b0d3  sse_starlette-4.0.2-py3-none-any.whl
 90b90d0111f9dee1411d613b4a57efb31e6cd8c3f506efddd5f7b15dd32e1aa1  starlette-1.11.2-py3-none-any.whl
 f12c3be35323c691e684d48b64ccf1b734b3a939aa2fc20901b12d01fd6da48f  timecode-1.4.1-py2.py3-none-any.whl
 9aaaedaefaf06d8b206278cf8b5012bc897f485a874503501e12d776df78951c  truststore-0.10.5-py3-none-any.whl

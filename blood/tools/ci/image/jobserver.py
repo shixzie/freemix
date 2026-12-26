@@ -9,7 +9,7 @@ POST /run?slot=S&mode=check|test|build|script&pkgs=a,b&k=f1;;f2&extra=--engine%2
 GET  /job/ID -> {"state": "queued|running|done", "code": n, "seconds": s, "output": "..."}
 Every request needs the X-Fm-Key header.
 """
-import hashlib, hmac, http.server, json, os, re, shutil, subprocess, sys, threading, time, urllib.parse, uuid
+import glob, hashlib, hmac, http.server, json, os, re, shutil, subprocess, sys, threading, time, urllib.parse, uuid
 
 KEYS_FILE = os.environ.get('FM_KEYS', '/run/fm/keys')
 
@@ -26,6 +26,7 @@ def keys():
 
 ROOT = '/root/ws'
 DEPS = '/opt/fm/deps'
+CACHE_GB = '6'   # of compiled objects for a slot
 JOBS = {}
 SLOTS = {}
 SLOTS_LOCK = threading.Lock()
@@ -34,7 +35,7 @@ ENV = dict(os.environ, PATH='/root/.blood/bin:' + os.environ['PATH'], HOME='/roo
 TOOLCHAINS = '/root/.blood/toolchains'
 VERSION = re.compile(r'^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$')
 NAME = re.compile(r'^[a-z0-9][a-z0-9_-]{0,40}$')
-MEMBER = re.compile(r'^(pkgs|apps)/[a-z0-9_-]+$')
+MEMBER = re.compile(r'^(pkgs|apps|vendor)/[a-z0-9_-]+$')
 EXTRA = {'--engine vm', '--engine native', '--all-errors', ''}
 SYMBOL = re.compile(r'^[a-z0-9_.]{3,80}$')
 SCRIPT_FILE = re.compile(r'^tools/e2e/[a-z0-9_-]{1,60}\.sh$')
@@ -43,9 +44,21 @@ SCRIPT_FILE = re.compile(r'^tools/e2e/[a-z0-9_-]{1,60}\.sh$')
 GIB = 1024
 # What a kind of job takes at its peak, in MiB. A caller may declare more (weight=MIB in the query), never less.
 # Measured on 24 Dec 2026, 8 CPUs, empty database: daemon build 10,296; tests of freemixd 13,040, freemix-cli 8,274, freemix-studio 4,885, the first two
-# with the gateway's 13,470; check of everything 5,470; quality gate 7,282; build of the CLI 3,434. Tests of the whole tree: not measured, taken as the daemon's.
-DAEMON, WHOLE, LINT, CHECK, BUILD, SCRIPT, SMALL = 10752, 13600, 7424, 5632, 4 * GIB, 2 * GIB, GIB
+# with the gateway's 13,470; check of everything 5,470; quality gate 7,282; build of the CLI 3,434.
+# On 26 Dec, Blood 0.0.23: tests of the whole tree 14,399, check of everything 6,543, quality gate 7,373.
+DAEMON, WHOLE, LINT, CHECK, BUILD, SCRIPT, SMALL = 10752, 14600, 7680, 6656, 4 * GIB, 2 * GIB, GIB
 SUITES = {'apps/freemixd': 13600, 'apps/freemix-cli': 8448, 'apps/freemix-studio': 5120}
+
+
+def workspace(work):
+    """The folders of the workspace's members, as `members:` in workspace.blood names them: pkgs/*, apps/* and single ones."""
+    with open(os.path.join(work, 'workspace.blood'), encoding='utf-8') as f:
+        found = re.search(r'members:\s*\[(.*?)\]', re.sub(r'//[^\n]*', '', f.read()), re.S)
+    paths = [d for p in re.findall(r'"([^"]+)"', found.group(1) if found else '') for d in glob.glob(os.path.join(work, p, 'package.blood'))]
+    members = sorted({os.path.relpath(os.path.dirname(d), work) for d in paths} - {'pkgs/_deps'})
+    if not members:
+        raise RuntimeError('workspace.blood names no members that are here')
+    return members
 
 
 def weigh(mode, members, whole):
@@ -178,7 +191,7 @@ def sh(cmd, cwd, timeout, env=ENV):
 def compiler(asked, base, work):
     """The Blood version of a job and its environment. The caller's choice (blood=X.Y.Z), else the tree's own pin (`toolchain:` in workspace.blood),
     else the image's default. It is then fixed for the whole job, so that a script which leaves the tree does not fall back to the default."""
-    env = dict(ENV, BLOOD_CACHE_DIR=os.path.join(base, 'cache'), BLOOD_CACHE_MAX_GB='8')
+    env = dict(ENV, BLOOD_CACHE_DIR=os.path.join(base, 'cache'), BLOOD_CACHE_MAX_GB='off')
     if asked:
         env['BLOOD_TOOLCHAIN'] = asked
     code, out = sh(['blood', '--version'], work, 60, env)
@@ -189,42 +202,33 @@ def compiler(asked, base, work):
     return found.group(1), env
 
 
-def store(base, version):
-    """One database for each compiler: a store of another version is built again from nothing at every change."""
-    return os.path.join(base, 'db' if version == '0.0.19' else 'db-' + version)
-
-
-def fetch_packages(base, work, version, env):
-    """The packages that package.lock names: from the image if it has them, else fetched. Again whenever the lock file changes."""
-    if version != '0.0.19':   # Since 0.0.23 they are read from the cache folder, no longer from .blood/pkgs.
-        with open(os.path.join(work, 'package.lock'), 'rb') as f:
-            want = version + ' ' + hashlib.sha256(f.read()).hexdigest()
-        mark = os.path.join(base, 'fetched-%s.lock' % version)
-        shutil.rmtree(os.path.join(work, '.blood'), ignore_errors=True)
-        if os.path.isfile(mark) and open(mark).read() == want and os.path.isdir(os.path.join(env['BLOOD_CACHE_DIR'], 'v1', 'pkgs')):
-            return
-        code, out = sh(['blood', 'pkg', 'fetch'], work, 600, env)
-        if code != 0:
-            raise RuntimeError('pkg fetch failed: ' + out[-800:])
-        with open(mark, 'w') as f:
-            f.write(want)
-        return
-    with open(os.path.join(work, 'package.lock'), 'rb') as f:
-        want = hashlib.sha256(f.read()).hexdigest()
-    mark, pkgs = os.path.join(base, 'fetched.lock'), os.path.join(work, '.blood', 'pkgs')
-    have = open(mark).read() if os.path.isfile(mark) else ''
-    if have == want and os.path.isdir(pkgs):
-        return
-    stored = os.path.join(DEPS, want, 'pkgs')
-    if os.path.isdir(stored):
+def ready_cache(base, work, env):
+    """The slot's cache folder before a job: at most CACHE_GB of compiled objects, and every package that package.lock names, whole.
+    Blood 0.0.23 keeps both in one folder. Its own limit (BLOOD_CACHE_MAX_GB) is judged when a build ends and throws the packages out first, so the next job, or the
+    next build of the same script, failed with "cannot read safe package tree". So the limit is off for jobs, and the objects are pruned here, with the packages
+    out of the way. No mark says that packages are there: `blood pkg fetch` compares each with its checksum, which takes 0.2 s when all are whole."""
+    cache = env['BLOOD_CACHE_DIR']
+    pkgs, aside = os.path.join(cache, 'v1', 'pkgs'), os.path.join(base, 'pkgs.aside')
+    # The image's own copy, by checksum, so it serves a newer package.lock too: only what is new there is fetched.
+    stored = next((d for d in (os.path.join(DEPS, n, 'pkgs') for n in (os.listdir(DEPS) if os.path.isdir(DEPS) else [])) if os.path.isdir(d)), '')
+    shutil.rmtree(aside, ignore_errors=True)
+    if os.path.isdir(os.path.join(cache, 'objs')):
+        if os.path.isdir(pkgs):
+            os.rename(pkgs, aside)
+        sh(['blood', 'cache', 'prune'], work, 300, dict(env, BLOOD_CACHE_MAX_GB=CACHE_GB))
         shutil.rmtree(pkgs, ignore_errors=True)
-        shutil.copytree(stored, pkgs, symlinks=True)
-    else:
-        code, out = sh(['blood', 'pkg', 'fetch'], work, 600)
-        if code != 0:
-            raise RuntimeError('pkg fetch failed: ' + out[-800:])
-    with open(mark, 'w') as f:
-        f.write(want)
+        if os.path.isdir(aside):
+            os.makedirs(os.path.dirname(pkgs), exist_ok=True)
+            os.rename(aside, pkgs)
+    for again in (False, True):
+        if again:   # Damaged: `pkg fetch` finds that and does not repair it.
+            shutil.rmtree(os.path.join(cache, 'v1'), ignore_errors=True)
+        if stored and not os.path.isdir(pkgs):
+            shutil.copytree(stored, pkgs, symlinks=True)
+        code, out = sh(['blood', 'pkg', 'fetch'], work, 600, env)
+        if code == 0:
+            return
+    raise RuntimeError('the packages of package.lock cannot be had (tried twice): ' + out[-800:])
 
 
 def run(job, slot, mode, members, filters, extra, body, declared=0, port=0, asked=''):
@@ -253,12 +257,11 @@ def run(job, slot, mode, members, filters, extra, body, declared=0, port=0, aske
             shutil.rmtree(fresh, ignore_errors=True)
             version, env = compiler(asked, base, work)
             JOBS[job]['blood'] = version
-            db = store(base, version)
-            fetch_packages(base, work, version, env)
+            db = os.path.join(base, 'db')
+            ready_cache(base, work, env)
             whole = not members
             if not members and mode in ('check', 'test'):
-                members = sorted(d for k in ('pkgs', 'apps') for d in (k + '/' + n for n in os.listdir(os.path.join(work, k)))
-                                 if os.path.isdir(os.path.join(work, d)) and not d.endswith('/_deps'))
+                members = workspace(work)
             env['FM_JOB'] = job
             bindir = os.path.join(base, 'bin')
             os.makedirs(bindir, exist_ok=True)

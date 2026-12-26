@@ -2,10 +2,18 @@
 
 A new image is a new number, a line here and new lock files, reviewed like code. An image is never changed in place.
 
-## Laid over image 4 by `machine.sh` (25 Dec 2026), to be part of image 5
-- Blood 0.0.23 next to 0.0.19 (`toolchains`, `toolchain.sh`). 0.0.19 stays the default.
-- `jobserver.py`: a job chooses its compiler (`blood=X.Y.Z`), else the tree's pin decides. Each version has its own database and packages in the slot's
-  folder. A version that is not on the machine is an error; `blood` no longer downloads it by itself.
+## 6 (26 Dec 2026)
+- Blood 0.0.23, by checksum, is the only version. A tree that pins another one is an error; `blood` downloads nothing by itself (`BLOOD_TOOLCHAIN_AUTO=0`).
+- The packages of `package.lock` are in the image; when the tree has a newer lock file, only what is new is fetched. A job server and a CI run copy them into the slot's cache folder (`BLOOD_CACHE_DIR`, `v1/pkgs`) when it has none, and
+  check them by checksum before each job.
+- Blood keeps compiled objects in the same folder, and when a build ends over `BLOOD_CACHE_MAX_GB` it deletes the packages first: the next job then fails with "cannot read
+  safe package tree". So that limit is `off` for jobs, and the objects are pruned to 6 GB between jobs, with the packages out of the way.
+- The job server that `machine.sh` laid over image 4: a job may name its compiler, else the tree's pin decides.
+- The Debian packages are those of image 4: same archive date, same `packages.lock`. The Python packages now have the versions of `wheels.lock`, also those that others need in turn;
+  only sse_starlette differs from image 4 (4.0.2, it was 4.0.1).
+
+## 5 (26 Dec 2026), never used: see 6
+- Its packages lacked the hidden entries of the cache folder. `blood pkg fetch` passed without them and so did the self-test; `blood check` did not. The self-test now runs both.
 
 ## 4 (25 Dec 2026)
 - `jobserver.py`: image 3 answered 502 to every `script` job, because one name stood for two things. Now each kind of job is sent over HTTP in `test_jobserver.py`,

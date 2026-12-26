@@ -486,7 +486,10 @@ def screen(report):
         out.append("SLOW: the target is %d minutes" % report["minutes"])
     for s in report["steps"]:
         last = s["attempts"][-1] if s["attempts"] else {}
-        extra = ", %d tests" % s["attempts"][0]["tests"]["executed"] if last and s["attempts"][0].get("tests") else ""
+        counts = s["attempts"][0].get("tests") if last else None
+        extra = ", %d tests" % counts["picked"] if counts else ""
+        if counts and counts.get("cached"):   # Blood does not repeat a pass of a test that nothing of the change reaches.
+            extra += " (%d had passed before, unchanged)" % counts["cached"]
         out.append("  %-11s %7.1f s  %s%s%s" % (s["verdict"], sum(a["seconds"] for a in s["attempts"]), s["name"], extra, "  " + s["reason"] if s["reason"] else ""))
         out += ["                of this change: " + n for n in last.get("new", [])[:20]]
         for name in last.get("failed", [])[:20]:
@@ -501,7 +504,7 @@ def screen(report):
 
 # ---- commands ----------------------------------------------------------------
 
-SLOT, MEMBER = re.compile(r"[a-z0-9][a-z0-9_-]{0,40}"), re.compile(r"(pkgs|apps)/[a-z0-9_-]+")
+SLOT, MEMBER = re.compile(r"[a-z0-9][a-z0-9_-]{0,40}"), re.compile(r"(pkgs|apps|vendor)/[a-z0-9_-]+")
 EXTRA = {"": [], "--engine vm": ["--engine", "vm"], "--engine native": ["--engine", "native"], "--all-errors": ["--all-errors"]}
 
 
@@ -513,7 +516,7 @@ def verb(slot, mode, args):
     if mode in ("check", "test"):
         members = [] if args[0] in ("", "-") else args[0].split(",")
         if not all(MEMBER.fullmatch(m) for m in members) or args[2] not in EXTRA:
-            raise plan.Wrong("members are pkgs/NAME or apps/NAME; EXTRA is one of " + ", ".join(filter(None, EXTRA)))
+            raise plan.Wrong("members are pkgs/NAME, apps/NAME or vendor/NAME; EXTRA is one of " + ", ".join(filter(None, EXTRA)))
         step = dict(kind=mode, argv=["blood", mode], members=members, extra=EXTRA[args[2]], limit=2400)
         if args[1]:
             step["filters"] = [f for f in args[1].split(";;") if f]

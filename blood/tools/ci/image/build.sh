@@ -18,8 +18,9 @@ put() { boat files put "$id" "$1" "$2" >"$W/put" 2>&1 || { cat "$W/put" >&2; ech
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 mkdir -p "$W/context/lock/pkgs" "$W/context/lock/apps"
 cp $here/* "$W/context/"; cp workspace.blood package.lock "$W/context/lock/"; cp -R pkgs/_deps "$W/context/lock/pkgs/"
+for f in pkgs/*/package.blood apps/*/package.blood vendor/*/package.blood; do mkdir -p "$W/context/lock/${f%/*}"; cp "$f" "$W/context/lock/$f"; done   # The lock file is judged against all of them.
 COPYFILE_DISABLE=1 tar --no-xattrs -czf "$W/context.tgz" -C "$W" context
-COPYFILE_DISABLE=1 tar --no-xattrs --exclude ./.blood --exclude ./dist -czf "$W/tree.tgz" package.lock tools
+COPYFILE_DISABLE=1 tar --no-xattrs --exclude ./.blood --exclude ./dist -czf "$W/tree.tgz" package.lock workspace.blood pkgs apps vendor tools
 
 if [ -z "$id" ]; then
     boat new --no-env --type default --ttl 7200 --inbound open --name "fm-ci-image-$number" --label project=freemix-ci --label role=image --json >"$W/new"

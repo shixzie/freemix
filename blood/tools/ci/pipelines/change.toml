@@ -1,5 +1,5 @@
 # One change, one machine, an answer in under 15 minutes. plan.py turns this into steps; the order here is the order they run in.
-image = 4
+image = 6
 minutes = 15
 # These paths, below blood/, select everything.
 everything = ["workspace.blood", "package.lock", "tools/ci/"]

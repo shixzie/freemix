@@ -314,8 +314,32 @@ class Reading(unittest.TestCase):
             "listed=0 picked=2 executed=2 passed=1 failed=1 skipped=0 refused=0\n")
 
     def test_failed_tests_are_named(self):
-        self.assertEqual(onhost.failed_tests(self.text), ["freemix.a.two"])
+        self.assertEqual(onhost.failed_tests(self.text), (["freemix.a.two"], []))
+        late = self.text.replace("  fail cases=1: blood failure: assert failed", "  timeout cases=1: case timed out after 30000 ms")
+        self.assertEqual(onhost.failed_tests(late), (["freemix.a.two"], ["freemix.a.two"]))
         self.assertEqual(onhost.SUMMARY.findall(self.text)[-1][4], "1")
+        self.assertEqual(onhost.SUMMARY.findall("ok listed=0 picked=510 executed=328 passed=510 failed=0 skipped=0 refused=0 cached=182")[-1][7], "182")
+
+    def test_every_member_of_the_workspace_is_known(self):
+        folders = {f for f, _ in plan.packages(TREE).values()}
+        self.assertLessEqual({"pkgs/engine", "apps/freemixd", "vendor/psychoscript"}, folders)
+        why = plan.change(TREE, ["vendor/psychoscript/package.blood"], plan.pipeline("change"))[1]
+        self.assertGreater(why["members"], 1)
+
+    def test_what_is_tried_again(self):
+        def second(failed, late):
+            """The command of the second attempt, or None."""
+            run, asked = onhost.Run.__new__(onhost.Run), []
+            run.job, run.note = dict(slot="s", members=["pkgs/a"], once=False), lambda **_: None
+            first = dict(state="done", code=1, failed=failed, late=late, tests=dict(failed=len(failed)))
+            run.attempt = lambda step, number, argv, limit: asked.append(list(argv)) or first
+            run.step(dict(name="tests", kind="test", argv=["blood", "test"], members=["pkgs/a"], limit=9))
+            return asked[1] if len(asked) > 1 else None
+
+        self.assertNotIn("--timeout", " ".join(second(["a.b"], [])))
+        self.assertIn("--timeout=x.hostile: y=120", second(["x.hostile: y", "a.b"], ["x.hostile: y"]))
+        self.assertIsNone(second(["x.hostile: y"], []))   # It failed: a finding.
+        self.assertIsNone(second(["freemix.persistence.z"], []))
 
     def test_the_same_files_make_the_same_tree(self):
         with tempfile.TemporaryDirectory() as one, tempfile.TemporaryDirectory() as two:

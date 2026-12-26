@@ -1,6 +1,7 @@
 """python3 -P tools/ci/test_jobserver.py, from blood/. The admission rules, with a clock and a memory of its own; needs no machine."""
 import importlib.util
 import os
+import shutil
 import tempfile
 import threading
 import unittest
@@ -134,7 +135,91 @@ class Compilers(unittest.TestCase):
                     js.compiler("0.0.21", base, base)
             finally:
                 js.ENV = old
-        self.assertNotEqual(js.store("x", "0.0.19"), js.store("x", "0.0.23"))
+
+
+class Cache(unittest.TestCase):
+    """A stand-in for `blood` that does what 0.0.23 did on 26 Dec 2026: `cache prune` takes packages first, `pkg fetch` finds damage and does not repair it."""
+
+    def setUp(self):
+        self.base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.base)
+        self.work, self.cache = os.path.join(self.base, "work"), os.path.join(self.base, "cache")
+        self.pkgs, self.asked, self.reachable = os.path.join(self.cache, "v1", "pkgs"), [], True
+        os.makedirs(self.work)
+        os.makedirs(os.path.join(self.cache, "objs"))
+        self.write(os.path.join(self.work, "package.lock"), "lock")
+        old = js.sh, js.DEPS
+        js.sh, js.DEPS = self.blood, os.path.join(self.base, "deps")
+        self.addCleanup(lambda: vars(js).update(sh=old[0], DEPS=old[1]))
+
+    def write(self, path, text):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as file:
+            file.write(text)
+
+    def blood(self, cmd, cwd, timeout, env):
+        self.asked.append((cmd[1], env["BLOOD_CACHE_MAX_GB"]))
+        if cmd[1] == "cache":
+            shutil.rmtree(self.pkgs, ignore_errors=True)
+            return 0, ""
+        for name in ("a", "b"):
+            path = os.path.join(self.pkgs, name, "file")
+            if not os.path.isdir(os.path.dirname(path)):
+                if not self.reachable:
+                    return 1, "no network"
+                self.write(path, "whole")
+            if self.read(name) != "whole":
+                return 1, "package hash mismatch"
+        return 0, ""
+
+    def read(self, name):
+        try:
+            with open(os.path.join(self.pkgs, name, "file")) as file:
+                return file.read()
+        except OSError:
+            return None
+
+    def ready(self):
+        self.asked.clear()
+        js.ready_cache(self.base, self.work, dict(BLOOD_CACHE_DIR=self.cache, BLOOD_CACHE_MAX_GB="off"))
+        self.assertEqual([self.read("a"), self.read("b")], ["whole", "whole"])
+        return [a[0] for a in self.asked]
+
+    def test_a_prune_never_costs_a_job_its_packages(self):
+        self.ready()
+        self.reachable = False
+        self.assertEqual(self.ready(), ["cache", "pkg"])
+        self.assertEqual(self.asked, [("cache", js.CACHE_GB), ("pkg", "off")])
+
+    def test_what_is_missing_or_damaged_is_fetched_again(self):
+        for harm in (lambda: shutil.rmtree(self.pkgs), lambda: shutil.rmtree(self.pkgs + "/a"), lambda: os.remove(self.pkgs + "/a/file"), lambda: self.write(self.pkgs + "/b/file", "cut"),
+                     lambda: shutil.rmtree(self.cache)):
+            self.ready()
+            harm()
+            self.ready()
+
+    def test_the_copy_in_the_image_needs_no_network(self):
+        self.reachable = False
+        with self.assertRaisesRegex(RuntimeError, r"tried twice\): no network"):
+            self.ready()
+        for name in ("a", "b"):
+            self.write(os.path.join(js.DEPS, "of-an-older-lock-file", "pkgs", name, "file"), "whole")
+        shutil.rmtree(self.pkgs, ignore_errors=True)
+        self.ready()
+        self.write(self.pkgs + "/a/file", "cut")
+        self.ready()
+        shutil.rmtree(js.DEPS + "/of-an-older-lock-file/pkgs/b")   # A package that is new in the lock file.
+        shutil.rmtree(self.pkgs)
+        self.reachable = True
+        self.ready()
+
+
+class Members(unittest.TestCase):
+    def test_the_whole_tree_is_what_the_workspace_names(self):
+        tree = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        members = js.workspace(tree)
+        self.assertLessEqual({"pkgs/engine", "apps/freemixd", "vendor/psychoscript"}, set(members))
+        self.assertFalse([m for m in members if not js.MEMBER.match(m)])
 
 
 class Keys(unittest.TestCase):
