@@ -5450,6 +5450,10 @@ implementation). Each part adds its sentence here when it lands.
 - Project and preset files are at schema 119. A file of another schema is
   refused with both numbers named, also when it holds a word that this version
   does not know.
+- `replay.sources` of a project may not list an input that shows the replay, as
+  a copy, in a scene or as a key input. Such a project, which opened at schema
+  118, is refused with the field, the input and the rule; the file is not
+  changed.
 - 2.200 is refused.
 - An operator says how an opaque web page is drawn (IN-013): the browser order
   `display` takes `auto`, `own` or `capture`, and the page's row tells with

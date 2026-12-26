@@ -136,6 +136,14 @@ test "scene, alias, secondary mix, logical output and audio input cycles are rej
     let rm = pm.validate()
     assert report_has_kind_code(rm, "cycle")
 
+    // A replay camera that is an alias of the replay.
+    let rp = sample_project()?
+    rp.add_input(Input { id: iid(20), name: "Playback", kind: InputKind.Replay, required_capabilities: [] })?
+    rp.add_input(Input { id: iid(21), name: "Playback copy", kind: InputKind.Alias { target: iid(20), crop: Option.None, effects: [], opacity: 255, mask: Option.None }, required_capabilities: [] })?
+    assert !report_has_field_kind(rp.validate(), "replay.sources", ValidationErrorKind.Cycle)
+    rp.replay.sources = [iid(21)]
+    assert report_has_field_kind(rp.validate(), "replay.sources", ValidationErrorKind.Cycle)
+
     // Logical output multiview cycle: slot 2 <-> slot 3.
     let pl = sample_project()?
     pl.outputs.push(Output { id: oid(3), name: "Out 3".clone(), video_source: sid(1), audio_source: bid(1), startup: StartupPolicy.Stopped, required_capabilities: [] })

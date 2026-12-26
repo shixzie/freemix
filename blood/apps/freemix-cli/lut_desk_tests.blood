@@ -43,3 +43,10 @@ test "lut: every reason a file is refused for is told in Spanish, and agents can
     }
     assert lut_refusal(w, [freemix.protocol.FieldIssue.new("name", "lut_limit", "x")]).is_none() && lut_refusal(w, []).is_none()
 }
+
+test "agent: a refused loop says which one" {
+    let w = RemoteWire { rx: freemix.transport.TcpLineSplitter.new(), lines: [], server: .None, sent: false, secrets: [] }
+    let told = "the layer would make scene 2 draw itself"
+    let agent = agent_reasoned(agent_refusal("invalid_command", .None, .Some(4), false), w, [freemix.protocol.FieldIssue.new("source", "source_cycle", told)].to_vec())
+    assert agent.reason == .Some("source_cycle") && agent.message == "The daemon refused: ${told}."
+}

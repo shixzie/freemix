@@ -1,0 +1,53 @@
+namespace freemix.model
+
+/// Whether the picture of `input` contains a Replay input, through aliases,
+/// scenes and key inputs. Each input and scene is looked at once.
+pub fn input_shows_replay(project: Project, input: freemix.types.InputId) -> bool {
+    let work = [SourceRef.Input { id: input }].to_vec()
+    let at = 0
+    while at < work.len() {
+        let next = work[at]
+        at += 1
+        match next {
+            .Input { id } => {
+                let .Some(row) = input_at(project, id) else { continue }
+                match row.kind {
+                    .Replay => return true,
+                    .Alias { target, .. } => note_source(mut work, .Input { id: target }),
+                    .Scene { scene_id, .. } => note_source(mut work, .Scene { id: scene_id }),
+                    _ => {},
+                }
+            },
+            .Scene { id } => {
+                let .Some(i) = project.scene_position(id) else { continue }
+                for layer in project.scenes[i].layers { for shown in layer.shown_sources() { note_source(mut work, shown) } }
+            },
+        }
+    }
+    false
+}
+
+/// The rule in words, for a project that breaks it: the field, its value and what may not be.
+pub fn replay_camera_rule(input: u64) -> str {
+    "replay.sources lists input ${input}, which shows the replay. A camera of the replay may not show the replay: not as a copy, in a scene or as a key input"
+}
+
+/// What a layer draws: its source and the matte of its key.
+pub fn Layer.shown_sources(layer: Layer) -> Vec<SourceRef> {
+    let out = [layer.source].to_vec()
+    if layer.key is .Some(key) && key.key_input() is .Some(matte) { out.push(.Input { id: matte }) }
+    out
+}
+
+priv fn validate_replay_cameras(project: Project, mut errors: Vec<ValidationError>) {
+    for id in project.replay.sources {
+        // The Replay input itself is reported with its own row.
+        if !(input_at(project, id) is .Some(row) && row.kind is .Replay) && input_shows_replay(project, id) {
+            errors.push(ValidationError { entity: .Some(EntityRef.input(id)), field: "replay.sources", kind: .Cycle })
+        }
+    }
+}
+
+priv fn note_source(mut work: Vec<SourceRef>, source: SourceRef) {
+    if !work.contains(source) { work.push(source) }
+}

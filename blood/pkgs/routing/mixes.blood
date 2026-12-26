@@ -120,6 +120,9 @@ priv fn parse_mix(w: [str]) -> freemix.protocol.BankCommand fails { Usage } {
 priv fn parse_bank(words: [str]) -> Action fails { Usage } {
     if words.len() == 2 && words[1] == "list" { return .Mixes }
     let op = if words[0] == "stinger" { parse_stinger(words)? } else { parse_mix(words)? }
+    if op is .SetSecondaryMix { number, config } && (config.program == .Mix(number) || config.preview == .Some(.Mix(number))) {
+        fail problem("a mix cannot show itself")
+    }
     if (try op.validate()).is_err() { fail problem("check the mix name, sources and targets for duplicates or self-references") }
     .Bank(move op)
 }

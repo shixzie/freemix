@@ -26,23 +26,10 @@ priv fn check_scene_input_loop(show: ShowState, scene: freemix.types.SceneId, in
     while at < work.len() {
         let next = work[at]
         at += 1
-        match next {
-            .Input { id } => {
-                if id == input {
-                    return .Err(reject_invalid("source", "source_cycle", "input ${input.value} would make scene ${scene.value} draw itself"))
-                }
-                let .Some(i) = show.input_index(id) else { continue }
-                if show.inputs[i].source is .Scene { scene: inner } { visit_source(mut work, .Scene { id: inner }) }
-                if show.inputs[i].saved_kind is .Some(.Alias { target, .. }) { visit_source(mut work, .Input { id: target }) }
-            },
-            .Scene { id } => {
-                let .Some(i) = show.scene_index(id) else { continue }
-                for layer in show.scenes[i].layers {
-                    visit_source(mut work, layer.source)
-                    if layer.key is .Some(key) && key.key_input() is .Some(matte) { visit_source(mut work, .Input { id: matte }) }
-                }
-            },
+        if next == (freemix.model.SourceRef.Input { id: input }) {
+            return .Err(reject_invalid("source", "source_cycle", "input ${input.value} would make scene ${scene.value} draw itself"))
         }
+        visit_shown(show, mut work, next)
     }
     .Ok(())
 }

@@ -190,7 +190,21 @@ priv fn picker_fault_spanish(message: str) -> str {
     message.clone()
 }
 
+/// The input that a project's rule about replay cameras names, or none if `message` is about something else.
+priv fn picker_replay_camera(message: str) -> Option<u64> {
+    let mark = "replay.sources lists input "
+    let .Ok(at) = (try std.text.find(message, mark)) else { return .None }
+    let rest = message[at + mark.len()..].clone()
+    let end = std.text.find(rest, ",") ?? 0
+    let input: u64 = std.num.parse_u64(rest[0..end]) ?? 0
+    if input > 0 && message.ends_with(freemix.model.replay_camera_rule(input)) { .Some(input) } else { .None }
+}
+
 priv fn picker_fault_text(fault: freemix.studio.LauncherFault) -> freemix.ui.GuideText {
+    if picker_replay_camera(fault.message) is .Some(input) {
+        return freemix.ui.guide_text("This project was not opened or changed: replay.sources lists input ${input}, which shows the replay. A camera of the replay may not show the replay: not as a copy, in a scene or as a key input.",
+            "Este proyecto no se abrió ni se cambió: replay.sources contiene la entrada ${input}, que muestra la repetición. Una cámara de la repetición no puede mostrar la repetición: ni como copia, ni en una escena, ni como entrada de recorte.")
+    }
     let en = if fault.kind == .Cancelled { "Cancelled." } else { "Failed: ${project_plain(fault.message)}." }
     let es = if fault.kind == .Cancelled { "Cancelado." } else { "Error: ${project_plain(picker_fault_spanish(fault.message))}." }
     if !fault.clean {

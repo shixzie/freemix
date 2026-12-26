@@ -26,7 +26,7 @@ pub fn validate_persistable_project(project: freemix.model.Project) fails { Pers
     if !report.is_valid() {
         let issues = report.errors.len()
         let detail = if issues > 0 {
-            std.text.show(report.errors[0])
+            project_fault(report.errors[0])
         } else {
             "unknown validation failure"
         }
@@ -183,4 +183,16 @@ priv fn load_manifest(root: str) -> freemix.model.ProjectDocument needs { std.sy
 pub fn open_project_bundle(root: str) -> LoadedBundle needs { std.sys.Fs } fails { PersistenceError } {
     let project = load_project_bundle(root)?
     LoadedBundle { root: root.clone(), project }
+}
+
+/// A loop is told in a sentence: whoever edited the file can find it by the number.
+priv fn project_fault(fault: freemix.model.ValidationError) -> str {
+    if fault.kind != .Cycle { return std.text.show(fault) }
+    let who = match fault.entity {
+        .Some(.Input { id }) if fault.field == "replay.sources" => return freemix.model.replay_camera_rule(id),
+        .Some(.Scene { id }) => "scene ${id}",
+        .Some(.Input { id }) => "input ${id}",
+        _ => return std.text.show(fault),
+    }
+    "${who} would show itself, directly or through another one (${fault.field})"
 }

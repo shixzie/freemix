@@ -37,6 +37,14 @@ priv fn source_open(show: ShowState, source: freemix.switcher.MixSource) -> Resu
     .Ok(())
 }
 
+priv fn check_saved_mixes(show: ShowState, saved: Vec<freemix.model.SecondaryMixConfig>, mix: u8) -> Result<(), freemix.command.Rejection> {
+    let .Err(why) = (try freemix.model.validate_secondary_mixes(saved, show.switcher.inputs)) else { return .Ok(()) }
+    if why is .Cycle { .. } {
+        return .Err(reject_invalid("config", "source_cycle", "mix ${mix} would show itself, directly or through another mix"))
+    }
+    .Err(reject_invalid("config", "invalid_secondary_mix", "check the name, mode, buses and source dependencies"))
+}
+
 priv fn edit_bank(mut show: ShowState, number: freemix.model.MixBankIndex,
     config: Option<freemix.model.SecondaryMixConfig>, mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
     let mix = number.to_u8()
@@ -55,9 +63,7 @@ priv fn edit_bank(mut show: ShowState, number: freemix.model.MixBankIndex,
         if row.number != number { saved.push(row.clone()) }
     }
     if !inserted && config is .Some(next) { saved.push(next.clone()) }
-    if (try freemix.model.validate_secondary_mixes(saved, show.switcher.inputs)).is_err() {
-        return .Err(reject_invalid("config", "invalid_secondary_mix", "check the name, mode, buses and source dependencies"))
-    }
+    check_saved_mixes(show, saved, mix)?
     // Validate both the saved graph (which will load after a restart) and
     // the live graph (which also includes keys, takes and moving buses).
     if config is .Some(next) {

@@ -120,3 +120,35 @@ test "bundle: property save/load preserves canonical project for seeded generate
         }
     }
 }
+
+test "project file: a loop is told in a sentence" {
+    let scene = freemix.model.ValidationError { entity: .Some(.Scene { id: 2 }), field: "layers.source", kind: .Cycle }
+    let input = freemix.model.ValidationError { entity: .Some(.Input { id: 81 }), field: "replay.sources", kind: .Cycle }
+    assert project_fault(scene) == "scene 2 would show itself, directly or through another one (layers.source)"
+    assert project_fault(input) == freemix.model.replay_camera_rule(81)
+}
+
+/// A whole and otherwise sound project whose replay records `camera`: 20 is the replay, 21 a copy of it.
+priv fn t_replay_document(camera: u64) -> str fails { freemix.model.ModelError } {
+    let project = t_project(1, "Replay show")
+    project.add_input(freemix.model.Input { id: freemix.types.InputId { value: 1 }, name: "Camera", kind: .Color, required_capabilities: [] })?
+    project.add_input(freemix.model.Input { id: freemix.types.InputId { value: 20 }, name: "Playback", kind: .Replay, required_capabilities: [] })?
+    project.add_input(freemix.model.Input { id: freemix.types.InputId { value: 21 }, name: "Playback copy", kind: .Alias { target: freemix.types.InputId { value: 20 }, crop: .None, effects: [], opacity: 255, mask: .None }, required_capabilities: [] })?
+    project.replay.sources = [freemix.types.InputId { value: camera }].to_vec()
+    std.json.encode(freemix.model.ProjectDocument { schema_version: PROJECT_SCHEMA_VERSION, applied_sequence: 0, applied_revision: .None, project })
+}
+
+test "project file: a replay camera that shows the replay is refused by field, input and rule, and the file stays" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("show.freemix")?
+        // The same project with another camera opens: only the camera is wrong.
+        std.sys.Fs.write("show.freemix/project.json", std.bytes.of_str(t_replay_document(1)?))?
+        assert load_project_bundle("show.freemix")?.replay.sources.len() == 1
+        let text = t_replay_document(21)?
+        std.sys.Fs.write("show.freemix/project.json", std.bytes.of_str(text))?
+        let told = try { let _ = load_project_bundle("show.freemix")?; "opened" } catch { why => PersistenceError.message(why) }
+        assert told == "project is invalid (1 issue(s)): replay.sources lists input 21, which shows the replay. A camera of the replay may not show the replay: not as a copy, in a scene or as a key input"
+        assert std.sys.Fs.read_text("show.freemix/project.json")? == text
+        assert std.sys.Fs.list("show.freemix")?.len() == 1
+    }
+}

@@ -1,0 +1,57 @@
+namespace freemix.engine
+
+// A replay camera that shows the replay would record its own playback. The
+// camera list and every layer edit ask here; a Program feed is one picture
+// behind and stays allowed.
+
+/// Whether drawing `source` draws a Replay input, through aliases, scenes and
+/// key inputs. Disabled layers count, as in `source_draws_scene`.
+priv fn source_shows_replay(show: ShowState, source: freemix.model.SourceRef) -> bool {
+    let work = [source].to_vec()
+    let at = 0
+    while at < work.len() {
+        let next = work[at]
+        at += 1
+        if is_replay_input(show, next) { return true }
+        visit_shown(show, mut work, next)
+    }
+    false
+}
+
+priv fn is_replay_input(show: ShowState, source: freemix.model.SourceRef) -> bool {
+    let .Input { id } = source else { return false }
+    let .Some(i) = show.input_index(id) else { return false }
+    show.inputs[i].source is .Replay
+}
+
+/// Notes what `next` draws directly: a scene's layers with their key inputs, the scene or the target of an input.
+priv fn visit_shown(show: ShowState, mut work: Vec<freemix.model.SourceRef>, next: freemix.model.SourceRef) {
+    match next {
+        .Input { id } => {
+            let .Some(i) = show.input_index(id) else { return }
+            if show.inputs[i].source is .Scene { scene } { visit_source(mut work, .Scene { id: scene }) }
+            if show.inputs[i].saved_kind is .Some(.Alias { target, .. }) { visit_source(mut work, .Input { id: target }) }
+        },
+        .Scene { id } => {
+            let .Some(i) = show.scene_index(id) else { return }
+            for layer in show.scenes[i].layers { for shown in layer.shown_sources() { visit_source(mut work, shown) } }
+        },
+    }
+}
+
+priv fn replay_records_scene(show: ShowState, scene: freemix.types.SceneId) -> bool {
+    show.replay_settings.sources.any { id => source_draws_scene(show, .Input { id }, scene) }
+}
+
+priv fn check_replay_cameras(show: ShowState, cameras: [freemix.types.InputId]) -> Result<(), freemix.command.Rejection> {
+    for id in cameras {
+        let index = require_input_index(show, id)?
+        if show.inputs[index].source is .Replay {
+            return .Err(reject_invalid("sources", "replay_feedback", "a Replay input cannot record itself"))
+        }
+        if source_shows_replay(show, .Input { id }) {
+            return .Err(reject_invalid("sources", "replay_feedback", "input ${id.value} shows the replay, so the replay cannot record it"))
+        }
+    }
+    .Ok(())
+}

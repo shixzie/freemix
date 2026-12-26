@@ -284,6 +284,9 @@ test "project picker: every control and fault speaks both languages" {
     }
     let fault = picker_fault_text(freemix.studio.LauncherFault { kind: .Refused, message: freemix.persistence.WorkflowFault.DestinationExists.message() })
     assert fault.en.contains("already exists") && fault.es.contains("ya existe")
+    let camera = picker_fault_text(freemix.studio.LauncherFault { kind: .Refused, message: "project is invalid (1 issue(s)): ${freemix.model.replay_camera_rule(21)}" })
+    assert camera.en.contains("replay.sources lists input 21, which shows the replay") && camera.es.contains("replay.sources contiene la entrada 21, que muestra la repetición")
+    assert picker_replay_camera("replay.sources lists input 21, or something else").is_none()
     // Text from a file cannot add lines or turn the sentence around.
     let odd = picker_fault_text(freemix.studio.LauncherFault { kind: .Failed, message: "a\nb\u{202e}c" })
     assert odd.en == "Failed: a b c." && odd.es == "Error: a b c."

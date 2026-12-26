@@ -1444,12 +1444,7 @@ fn apply_command_body(
             if (try settings.validate(inputs.view_of())).is_err() {
                 return .Err(reject_invalid("settings", "invalid_replay", "invalid replay settings or unknown camera"))
             }
-            for id in settings.sources {
-                let index = require_input_index(show, id)?
-                if show.inputs[index].source is .Replay {
-                    return .Err(reject_invalid("sources", "replay_feedback", "a Replay input cannot record itself"))
-                }
-            }
+            check_replay_cameras(show, settings.sources)?
             show.replay_settings = settings.clone()
             events.push(.ReplayConfigured)
             .Ok(.None)

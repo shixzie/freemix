@@ -99,23 +99,8 @@ priv fn source_draws_scene(show: ShowState, source: freemix.model.SourceRef, sce
     while at < work.len() {
         let next = work[at]
         at += 1
-        match next {
-            .Input { id } => {
-                let .Some(i) = show.input_index(id) else { continue }
-                if show.inputs[i].source is .Scene { scene: inner } { visit_source(mut work, .Scene { id: inner }) }
-                if show.inputs[i].saved_kind is .Some(.Alias { target, .. }) { visit_source(mut work, .Input { id: target }) }
-            },
-            .Scene { id } => {
-                if id == scene { return true }
-                let .Some(i) = show.scene_index(id) else { continue }
-                for layer in show.scenes[i].layers {
-                    visit_source(mut work, layer.source)
-                    if layer.key is .Some(key) && key.key_input() is .Some(matte) {
-                        visit_source(mut work, .Input { id: matte })
-                    }
-                }
-            },
-        }
+        if next == (freemix.model.SourceRef.Scene { id: scene }) { return true }
+        visit_shown(show, mut work, next)
     }
     false
 }
@@ -134,6 +119,9 @@ priv fn check_layer_reference(show: ShowState, scene: freemix.types.SceneId, sou
     }
     if source_draws_scene(show, source, scene) {
         return .Err(reject_invalid(field, "source_cycle", "the layer would make scene ${scene.value} draw itself"))
+    }
+    if source_shows_replay(show, source) && replay_records_scene(show, scene) {
+        return .Err(reject_invalid(field, "replay_feedback", "the replay records scene ${scene.value}, so the scene cannot show the replay"))
     }
     .Ok(())
 }

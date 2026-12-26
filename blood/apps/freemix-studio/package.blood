@@ -3,6 +3,7 @@ Package {
     src: "."
     entry: "freemix_studio_main.main"
     deps: [
+        Dep { name: "freemix.model" }
         Dep { name: "freemix.types" }
         Dep { name: "freemix.color" }
         Dep { name: "freemix.catalog" }
@@ -31,7 +32,6 @@ Package {
         Dep { name: "freemix.preset" }
     ]
     test_deps: [
-        Dep { name: "freemix.model" }
     ]
     ffi: Ffi {
         symbols: [

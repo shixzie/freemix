@@ -159,6 +159,26 @@ test "cli: a project of another schema is refused with both numbers and stays as
     }
 }
 
+test "cli: a project whose replay records the replay is refused in words, in each language, and stays as it is" {
+    provide { freemix.catalog.Catalogs.BuiltIn, freemix.vetting.FileTrial.Off, std.sys.MemFs } {
+        assert run_cli(["new", "loop.freemix"].to_vec()).exit_code == 0u8
+        let doc = std.json.decode<freemix.model.ProjectDocument>(std.sys.Fs.read_text("loop.freemix/project.json")?)?
+        let id = freemix.types.InputId { value: 20 }
+        doc.project.add_input(freemix.model.Input { id, name: "Playback", kind: .Replay, required_capabilities: [] })?
+        doc.project.add_input(freemix.model.Input { id: freemix.types.InputId { value: 21 }, name: "Copy", kind: .Alias { target: id, crop: .None, effects: [], opacity: 255, mask: .None }, required_capabilities: [] })?
+        doc.project.replay.sources = [freemix.types.InputId { value: 21 }].to_vec()
+        let text = std.json.encode(doc)
+        std.sys.Fs.write("loop.freemix/project.json", std.bytes.of_str(text))?
+        for words in [["status", "loop.freemix"].to_vec(), ["cut", "loop.freemix"].to_vec()] {
+            let out = run_cli(words)
+            assert out.exit_code == 1u8 && out.stderr.contains("replay.sources lists input 21, which shows the replay. A camera of the replay may not show the replay")
+            let spanish = cli_translate(out.stderr, "es")
+            assert spanish.contains("replay.sources contiene la entrada 21, que muestra la repetición") && !spanish.contains("which shows")
+            assert std.sys.Fs.read_text("loop.freemix/project.json")? == text
+        }
+    }
+}
+
 test "cli: new rejects existing bundles and invalid roots, honors --name" {
     provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         assert run_cli(["new", "one.freemix"].to_vec()).exit_code == 0u8

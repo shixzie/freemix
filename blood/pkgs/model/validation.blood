@@ -560,6 +560,7 @@ priv fn validate_audio_report(project: Project, mut errors: Vec<ValidationError>
         }
     }
     try { project.replay.validate(project.input_ids())? } catch { e => errors.push(map_model_error(Option.None, e, "replay")) }
+    validate_replay_cameras(project, mut errors)
     try { validate_reels(project.reels.clone(), project.input_ids())? } catch { e => errors.push(map_model_error(Option.None, e, "reels")) }
     try { validate_alert_rules(project.alert_rules.clone())? } catch { e => errors.push(map_model_error(Option.None, e, "alert_rules")) }
 }

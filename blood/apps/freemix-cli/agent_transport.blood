@@ -67,7 +67,7 @@ priv fn agent_refusal(code: str, reason: Option<freemix.protocol.RefusalCode>, r
     AgentError { code: kind, message, currentRevision: agent_wide(revision), retryable: safe_retry }
 }
 
-/// Adds why the daemon refused: its stable word, and for replay and LUT files also its sentence, which is written to say
+/// Adds why the daemon refused: its stable word, and for loops, replay and LUT files also its sentence, which is written to say
 /// what to do and holds no path. Anything of an unexpected shape or with a secret stays out.
 priv fn agent_reasoned(error: AgentError, w: RemoteWire, fields: Vec<freemix.protocol.FieldIssue>) -> AgentError {
     if fields.is_empty() { return error.clone() }
@@ -77,7 +77,7 @@ priv fn agent_reasoned(error: AgentError, w: RemoteWire, fields: Vec<freemix.pro
     let out = error.clone()
     out.reason = .Some(word.clone())
     // A LUT file's sentence names a line and quotes nothing.
-    if (fields[0].field == "replay" || (fields[0].field == "asset" && word.starts_with("lut_"))) && fields[0].message.len() <= 200 {
+    if (word is "source_cycle" | "replay_feedback" || fields[0].field == "replay" || (fields[0].field == "asset" && word.starts_with("lut_"))) && fields[0].message.len() <= 200 {
         out.message = "The daemon refused: ${remote_text(w, fields[0].message)}."
     }
     out

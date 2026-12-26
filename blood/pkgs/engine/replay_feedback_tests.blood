@@ -1,0 +1,37 @@
+namespace freemix.engine
+
+priv fn rf_replay_show() -> ShowState {
+    let show = ld_show()
+    // Input 5 is the replay, 6 an alias of it.
+    show = ok(show, .Catalogue { edit: .Create { input: input5(), name: "Replay", source: .Replay } }).show
+    ok(show, .Catalogue { edit: .Create { input: freemix.types.InputId { value: 6 }, name: "Copy", source: .Alias { target: input5() } } }).show
+}
+
+priv fn rf_cameras(ids: [u64]) -> EngineCommand {
+    .SetReplaySettings { settings: freemix.model.ReplaySettings { sources: ids.to_vec().map { id => freemix.types.InputId { value: id } } } }
+}
+
+test "replay feedback: a camera cannot show the replay, directly, as a copy or in a scene" {
+    let show = rf_replay_show()
+    assert si_code(refused(show, rf_cameras([5]))) == "sources replay_feedback"
+    assert si_code(refused(show, rf_cameras([1, 6]))) == "sources replay_feedback"
+    // Scene 2 with the copy in it, shown by input 7.
+    let with = ok(show, .EditSceneLayer { edit: SceneLayerEdit { scene: ld_scene(2), layer: ld_id(9),
+        change: .Add { index: 0, layer: ld_layer(9, .Input { id: freemix.types.InputId { value: 6 } }) } } }).show
+    let shown = ok(with, .Catalogue { edit: .CreateScene { input: freemix.types.InputId { value: 7 }, name: "Wall", scene: ld_scene(2) } }).show
+    assert si_code(refused(shown, rf_cameras([7]))) == "sources replay_feedback"
+    let _ = ok(shown, rf_cameras([1]))
+}
+
+test "replay feedback: a scene that is recorded cannot take the replay later" {
+    let show = rf_replay_show()
+    show = ok(show, .Catalogue { edit: .CreateScene { input: freemix.types.InputId { value: 7 }, name: "Wall", scene: ld_scene(2) } }).show
+    show = ok(show, rf_cameras([7])).show
+    for id in [5u64, 6] {
+        let late = EngineCommand.EditSceneLayer { edit: SceneLayerEdit { scene: ld_scene(2), layer: ld_id(9),
+            change: .Add { index: 0, layer: ld_layer(9, .Input { id: freemix.types.InputId { value: id } }) } } }
+        assert si_code(refused(show, late)) == "spec replay_feedback"
+        // Once it is no camera any more, it may.
+        let _ = ok(ok(show, rf_cameras([1])).show, late)
+    }
+}
