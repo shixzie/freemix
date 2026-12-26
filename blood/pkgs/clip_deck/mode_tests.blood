@@ -1,0 +1,37 @@
+namespace freemix.clip_deck
+
+test "nine deck blend modes preserve stack order and bypass restores the lower layer" {
+    let deck = Deck.new(freemix.types.FPS_30)?
+    for i in 0..2 { put(mut deck, Pad { layer: i, column: 3 }, cue_for(21 + i, .Hold), true)? }
+    let _ = deck.launch(.Column(3), tick(0))?
+    // The second pixel swaps source and backdrop. Multiples of 51 and 85
+    // keep every product exact, including both branches of Overlay.
+    let batch: Vec<Asset> = [
+        tile(21, 2, 0, [51,153,204,255, 170,85,170,255]),
+        tile(22, 2, 0, [170,85,170,255, 51,153,204,255]),
+    ]
+    let modes: Vec<freemix.video.BlendMode> = [
+        .Normal, .Multiply, .Screen, .Overlay, .Add, .Darken, .Lighten, .Difference, .Exclusion,
+    ]
+    let expected: Vec<Vec<u8>> = [
+        [170,85,170,255, 51,153,204,255],
+        [34,51,136,255, 34,51,136,255],
+        [187,187,238,255, 187,187,238,255],
+        [68,119,221,255, 119,102,221,255],
+        [221,238,255,255, 221,238,255,255],
+        [51,85,170,255, 51,85,170,255],
+        [170,153,204,255, 170,153,204,255],
+        [119,68,34,255, 119,68,34,255],
+        [153,136,102,255, 153,136,102,255],
+    ]
+    let layers = layout()
+    for i in 0..modes.len() {
+        layers[1] = Layer { group: .A, mode: modes[i] }
+        let plan = deck.plan(tick(0), layers)?
+        assert plan.render(tick(0), batch, 2, 1, 0, 1)?.pixels == expected[i]
+        layers[1].bypass = true
+        let bypassed = deck.plan(tick(0), layers)?
+        assert bypassed.request(1).is_none()
+        assert bypassed.render(tick(0), batch[0..1], 2, 1, 0, 1)?.pixels == batch[0].image.pixels
+    }
+}
