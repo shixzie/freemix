@@ -83,7 +83,9 @@ test "agent switch: local search follows launch grants and advertises all mandat
     let full = row.get("schema")?
     assert agent_text(row, "disabled")?.contains("switch") && agent_bool(full, "write")?
     let schema = full.get("input")?
-    assert schema.get("required")?.encode() == r#"["project","log","revision","retryKey"]"#
+    assert schema.get("required")?.encode() == r#"["project","log","revision"]"#
+    // A program may leave this one to its host.
+    assert schema.get("properties")?.get_view("retryKey").is_some()
     assert !agent_bool(schema, "additionalProperties")?
     let granted = AgentAccess { project: "1", grants: ["switch"] }
     let available = agent_search(specs, granted, args)?

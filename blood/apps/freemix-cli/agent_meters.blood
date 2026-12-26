@@ -1,0 +1,115 @@
+namespace freemix_cli_main
+
+// Levels for an agent. The daemon tells them to every session, one rendered
+// block at a time, so one of them says little: this listens for a moment and
+// gives the highest of what it heard. A session has passed over whatever came
+// in before the call, so nothing here is old.
+
+priv const AGENT_LISTEN_MS: i64 = 300
+priv const AGENT_LISTEN_MOST_MS: i64 = 3_000
+/// The daemon tells levels many times a second. Without one for this long, it mixes nothing.
+priv const AGENT_LEVELS_PATIENCE_MS: u64 = 2_000
+
+priv fn agent_meters_spec() -> AgentSpec {
+    agent_spec("mixer.meters", "Listen for a moment and read the highest levels: the Master after its fader, before Fade to Black, and each strip after fader, pan, mute and solo in place. peak and rms are of the Master, or of the strip that input names. Full scale is 0, null is silence.",
+        .Audio, "inspect", false, [
+            agent_param("input", .Id, "Input ID. Without it the Master, and every strip in strips.", true),
+            agent_param("listen_ms", .Int { low: 50, high: AGENT_LISTEN_MOST_MS }, "How long to listen. Default ${AGENT_LISTEN_MS}.", true),
+        ])
+}
+
+@derive(std.Json)
+priv struct AgentStripLevel { input: str, peak_millidb: Option<i32>, rms_millidb: Option<i32> }
+
+@derive(std.Json)
+priv struct AgentLevels {
+    peak_millidb: Option<i32>
+    rms_millidb: Option<i32>
+    /// Rendered blocks that were heard.
+    blocks: u64
+    strips: Vec<AgentStripLevel>
+}
+
+/// The highest that was heard, in millionths of full scale.
+priv struct AgentHeard {
+    blocks: u64 = 0
+    sequence: u64 = 0
+    peak: u32 = 0
+    rms: u32 = 0
+    strips: Vec<(u64, u32, u32)> = []
+}
+
+/// Below -120 dB it is silence.
+priv fn agent_millidb(millionths: u32) -> Option<i32> {
+    if millionths == 0 { return .None }
+    .Some((20_000.0 * std.f64.log10(millionths.to_f64() / 1_000_000.0)).round().to_i64().to_i32())
+}
+
+priv fn agent_loudest(channels: Vec<freemix.protocol.AudioMeterChannel>, from: (u32, u32)) -> (u32, u32) {
+    let (peak, rms) = from
+    for c in channels {
+        peak = std.num.max<u32>(peak, c.peak_millionths)
+        rms = std.num.max<u32>(rms, c.rms_millionths)
+    }
+    (peak, rms)
+}
+
+priv fn agent_hear(mut heard: AgentHeard, sample: freemix.protocol.AudioMetersMessage) {
+    // A stalled clock tells the same block again.
+    if heard.blocks > 0 && sample.sequence == heard.sequence { return }
+    heard.blocks += 1
+    heard.sequence = sample.sequence
+    let (top, power) = agent_loudest(sample.master, (heard.peak, heard.rms))
+    heard.peak = top
+    heard.rms = power
+    for row in sample.inputs {
+        let at = heard.strips.len()
+        for i in 0..heard.strips.len() { if heard.strips[i].0 == row.input.value { at = i } }
+        if at == heard.strips.len() { heard.strips.push((row.input.value, 0, 0)) }
+        let (peak, rms) = agent_loudest(row.channels, (heard.strips[at].1, heard.strips[at].2))
+        heard.strips[at] = (row.input.value, peak, rms)
+    }
+}
+
+priv fn agent_levels(heard: AgentHeard, input: Option<u64>) -> std.json.Value fails { AgentError } {
+    if heard.blocks == 0 {
+        fail AgentError { code: "unavailable", message: "The daemon mixes no sound now, so it has no levels.", retryable: true }
+    }
+    let strips: Vec<AgentStripLevel> = []
+    let of = (heard.peak, heard.rms)
+    let found = input.is_none()
+    for (id, peak, rms) in heard.strips {
+        if input is .Some(asked) {
+            if asked == id {
+                found = true
+                of = (peak, rms)
+            }
+            continue
+        }
+        strips.push(AgentStripLevel { input: "${id}", peak_millidb: agent_millidb(peak), rms_millidb: agent_millidb(rms) })
+    }
+    if !found { fail agent_error("not_found", "The mixer has no strip for this input. mixer.get lists the strips.") }
+    agent_value(AgentLevels { peak_millidb: agent_millidb(of.0), rms_millidb: agent_millidb(of.1), blocks: heard.blocks, strips: move strips })?
+}
+
+priv fn agent_listen_ms(args: std.json.Value) -> i64 fails { AgentError } {
+    if agent_has(args, "listen_ms") { agent_audio_int(args, "listen_ms", 50, AGENT_LISTEN_MOST_MS)? } else { AGENT_LISTEN_MS }
+}
+
+priv fn agent_listen(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protocol.ServerIdentity, args: std.json.Value, until: u64)
+    -> std.json.Value needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { AgentError } {
+    let input: Option<u64> = if agent_has(args, "input") { .Some(agent_audio_input(args)?.value) } else { .None }
+    let listen = agent_listen_ms(args)?
+    let heard = AgentHeard {}
+    let end = std.num.min<u64>(until, remote_now() + AGENT_LEVELS_PATIENCE_MS)
+    loop {
+        let next = remote_next(fd, mut wire, end) catch { e => fail agent_link_error(e) }
+        let .Some(frame) = next else { break }
+        let .Server(.AudioMeters(sample)) = frame else { continue }
+        if sample.server != server { fail agent_foreign() }
+        // The moment begins with the first level, not with the wait for it.
+        if heard.blocks == 0 { end = std.num.min<u64>(until, remote_now() + listen.to_u64()) }
+        agent_hear(mut heard, sample)
+    }
+    agent_levels(heard, input)?
+}

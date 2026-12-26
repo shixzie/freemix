@@ -1,0 +1,104 @@
+namespace freemix.codemode
+
+/// The engine that this package was built with: commit, and the sum of the vendored tree. A test holds
+/// it against the tree itself.
+// bandage-ignore-next-line unused-export -- a test holds the vendored tree against it; stage D names it in saved programs
+pub const ENGINE: str = "psychoscript 430022e5 74bd6c6ae5fd3b3e"
+
+/// What one program may use. None of these can be caught by the program's `try`.
+@derive(Copy)
+pub struct Limits {
+    /// Instructions of the VM. This one also ends a runaway loop when the host's clock stands still.
+    pub steps: u64 = 20_000_000
+    /// Time the program itself runs. Waiting for a held call is not counted. It also bounds the memory
+    /// of the process: `heap_bytes` counts only what the program still holds, and the VM can use up to
+    /// about 450 MB more for each second that it runs.
+    pub active_ms: u64 = 5_000
+    pub heap_bytes: u64 = 67_108_864
+    pub objects: u64 = 1_000_000
+    pub source_bytes: u64 = 65_536
+    pub result_bytes: u64 = 262_144
+    pub log_bytes: u64 = 65_536
+    pub calls: u64 = 1_000
+}
+
+/// One use of a host function. `id` counts from 1 in the order of the calls and is the same after a
+/// save and a load, so run and id together name a write for good.
+pub struct Call {
+    pub id: u64
+    /// Without the root: `mixer.set_fader`, `search`, `sleep`, `wait_for`.
+    pub path: str
+    /// The first argument as JSON. `{}` when there was none.
+    pub input: str
+    /// Every argument, as a JSON array.
+    pub args: str
+}
+
+pub enum Reply {
+    /// JSON text.
+    Value { json: str },
+    /// The program sees an `Error` with this message, which it may catch.
+    Refused { code: str, message: str },
+    /// Only from `Tools.now`: hold the program here. `Run.waiting` then shows the call.
+    Hold,
+}
+
+/// The host's side. A program can do nothing outside the VM but call these.
+pub service Tools {
+    /// Called in the middle of the program. Answer a read here, and `Hold` a write, so that the
+    /// program can be saved before the write is sent.
+    fn now(call: Call) -> Reply
+    /// The names under `path` ("" is the root), for `Object.keys(tools)`.
+    fn keys(path: str) -> Vec<str>
+}
+
+/// A held call and when the program made it, so that a wait keeps its deadline over a restart.
+pub struct Held {
+    pub call: Call
+    pub since_ms: i64
+    /// Only for `sleep`: answer with `null` at this time.
+    pub until_ms: Option<i64> = .None
+}
+
+pub struct Fault {
+    /// syntax_error unsupported type_error reference_error range_error uncaught call_failed not_awaited never_settles
+    /// step_limit time_limit heap_limit result_limit call_limit bad_state, or the word given to `Run.stop`
+    pub error: str
+    pub message: str
+    pub hint: str = ""
+    /// From 1. 0 when there is no place.
+    pub line: u32 = 0
+    pub column: u32 = 0
+    /// For call_failed: the code of the refusal.
+    pub code: str = ""
+}
+
+/// A held call that was refused.
+@derive(std.Json)
+pub struct Refusal {
+    pub id: u64
+    pub path: str
+    pub code: str
+    pub message: str
+}
+
+/// A held call that had no answer when the program ended.
+pub struct Open {
+    pub call: Call
+    /// `Run.waiting` had shown it, so the host may have sent it. Otherwise it was certainly not sent.
+    pub shown: bool
+}
+
+pub struct Report {
+    /// JSON text. `null` when it failed, except for not_awaited, where the program did reach its end.
+    pub result: str
+    pub fault: Option<Fault>
+    pub logs: Vec<str>
+    /// Every held call that was refused, also those the program caught or never awaited. Show them
+    /// to the caller even when the program succeeded.
+    pub refused: Vec<Refusal>
+    /// Empty unless a limit or `Run.stop` ended the program: any other end waits for every call.
+    pub open: Vec<Open>
+    /// Something was left out of the logs.
+    pub truncated: bool
+}

@@ -46,6 +46,7 @@ priv fn agent_audio_mixer_specs(mut out: Vec<AgentSpec>) {
 
     out.push(agent_spec("mixer.get", "Read input strips with faders, mutes, solos, aux sends and processing switches, the strip groups, the Master and aux bus faders, and the true-peak ceilings of the outputs. A muted strip says in still_heard where its sound still goes: solo, headphones, iso, track, intercom, producer or alias.",
         .Audio, "inspect", false, agent_audio_page("strip")))
+    out.push(agent_meters_spec())
     out.push(agent_spec("mixer.buses", "Read the project's audio buses with their faders and mutes, and the Master and aux bus faders.",
         .Audio, "inspect", false, agent_audio_page("bus")))
     out.push(agent_spec("mixer.patch", "Read which source channels one strip hears on its left and right side.",
@@ -525,6 +526,11 @@ priv fn agent_audio_question(path: str, args: std.json.Value, id: str) -> Option
 /// once for its key and only at the revision it names.
 priv fn agent_audio_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
     if agent_audio_question(path, args, id)? is .Some(message) { return .Ask(message.clone()) }
+    if path == "mixer.meters" {
+        let _ = agent_listen_ms(args)?
+        if agent_has(args, "input") { let _ = agent_audio_input(args)? }
+        return .Levels
+    }
     if path.starts_with("mixer.") {
         let operation = agent_audio_mixer_command(path[6..].clone(), args)?
         operation.validate() catch { e => fail agent_audio_wire_bad(e) }

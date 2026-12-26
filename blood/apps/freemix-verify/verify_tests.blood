@@ -28,6 +28,21 @@ test "only the Studio connection boundary may consume transport in the UI" {
     assert (try dependencies(members)).is_err()
 }
 
+test "only freemix.codemode may link the script engine" {
+    for external in [false, true] {
+        for testing in [false, true] {
+            let members: Map<str, Vec<Edge>> = Map.new()
+            members.insert("freemix.codemode", [Edge { target: "psychoscript", external, testing }])
+            dependencies(members)?
+            for other in ["freemix.model", "freemix.server", "freemix-cli", "freemixd"] {
+                let more: Map<str, Vec<Edge>> = Map.new()
+                more.insert(other.clone(), [Edge { target: "psychoscript", external, testing }])
+                assert (try dependencies(more)).is_err()
+            }
+        }
+    }
+}
+
 test "production cycles fail while a test back edge is allowed" {
     let packages: Map<str, Vec<Edge>> = Map.new()
     packages.insert("freemix.model", [Edge { target: "freemix.command", external: false, testing: false }])

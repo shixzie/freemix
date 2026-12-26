@@ -1,7 +1,7 @@
 """The jobs of agent_show.sh. An agent here is Code Mode programs in one `freemix-cli mcp`, and a client that chooses the
 next one only by the codes and answers it gets. Camera pictures carry their number and each camera has its tone, so the
 judge reads from the Program recording and the ISO files what really happened."""
-import csv, glob, json, os, select, subprocess, sys, time
+import csv, glob, json, os, select, signal, statistics, subprocess, sys, threading, time
 
 sys.path.insert(0, "tools/e2e")
 import replay_export as rx
@@ -127,11 +127,87 @@ def cameras():
     return list(out.values())
 
 
+class Witness(threading.Thread):
+    """Reads a camera from the media server as long as the show runs, and not through the daemon: how many pictures behind the
+    clock does each one come? The senders, the media server and the machine show in that; the product does not."""
+
+    def __init__(self, cam):
+        super().__init__(daemon=True)
+        self.cam, self.seen = cam, []
+        self.p = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", "-fflags", "nobuffer", "-rtsp_transport", "tcp", "-i", f"rtsp://127.0.0.1:{rx.RTSP_PORT}/cam{cam}", "-an",
+                                   "-vf", f"scale={rx.W}:{rx.H}:out_range=tv", "-pix_fmt", "gray", "-fps_mode", "passthrough", "-f", "rawvideo", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.start()
+
+    def run(self):
+        while len(raw := self.p.stdout.read(rx.W * rx.H)) == rx.W * rx.H:
+            at, got = time.time(), rx.read_picture(raw)
+            if got:
+                self.seen.append((at, (at - rx.START) * rx.FPS - got[1]))
+
+    def late(self, first, last):
+        """What was wrong with the pictures of that time, or None. A live input keeps six pictures, 0.2 seconds."""
+        seen = [(t, b) for t, b in list(self.seen) if first <= t <= last]
+        if len(seen) < rx.FPS:
+            return f"camera {self.cam} could not be followed at the media server"
+        usual = statistics.median(b for _, b in seen)
+        at, most = max(seen, key=lambda x: x[1])
+        return f"camera {self.cam} came {most - usual:.0f} pictures later than usual to the media server, {at - first:.1f} s after it was live" if most - usual > 6 else None
+
+
+class Queues(threading.Thread):
+    """Once a second: how many pictures of each camera wait in the daemon, and on how many ticks it had none."""
+
+    def __init__(self, d):
+        super().__init__(daemon=True)
+        self.d, self.rows, self.off = d, [], False
+        self.start()
+
+    def run(self):
+        env = dict(os.environ, FREEMIX_CONTROL_TOKEN=rx.TOKEN)
+        while not self.off:
+            at = time.time()
+            r = subprocess.run([rx.BIN + "/freemix-cli", "remote", f"127.0.0.1:{self.d.control}", "stats", "--json"], capture_output=True, text=True, env=env, timeout=30)
+            if r.returncode == 0:
+                rows = {(x["metric"], x.get("subject")): x.get("value") for x in json.loads(r.stdout)["rows"]}
+                self.rows.append((at, {c: (rows.get(("input.pictures_waiting", str(c))) or 0, rows.get(("input.ticks_without_picture", str(c))) or 0) for c in (101, 102)}))
+            time.sleep(max(0, at + 1 - time.time()))
+
+    def cuts(self, cam):
+        """(when, from, to): the queue fell without running dry and stayed low, so the daemon threw pictures away. One
+        low reading is only a tick that was read in the middle."""
+        rows = [(t, *q[cam]) for t, q in list(self.rows)]
+        return [(t, was, now) for (_, was, dry), (t, now, dry2), (_, after, _) in zip(rows, rows[1:], rows[2:]) if was - max(now, after) > 3 and dry2 == dry]
+
+    def tell(self, cam, zero):
+        rows, out = [(t, *q[cam]) for t, q in list(self.rows)], []
+        for t, waiting, without in rows:
+            if not out or abs(waiting - out[-1][1]) > 2 or without != out[-1][2]:
+                out.append((round(t - zero, 1), waiting, without))
+        return " ".join(f"{t}s:{w}/{n}" for t, w, n in out)
+
+
+# Checks of pictures and sound that failed after a camera had come late: they say nothing about the product.
+EXCUSED = []
+
+
+def media(name, good, detail, witnesses, live, until):
+    if not check(name, good, detail):
+        why = [x for x in (w.late(live, until) for w in witnesses) if x]
+        if why:
+            EXCUSED.append((name, why))
+
+
 def questions(d):
     env = dict(os.environ, FREEMIX_CONTROL_TOKEN=rx.OPERATOR, FM_EDITOR_TOKEN=rx.TOKEN)
     r = subprocess.run([sys.executable, "-B", "tools/e2e/agent_evaluation.py", rx.BIN + "/freemix-cli", f"127.0.0.1:{d.control}", "agent-evaluation.md"], env=env, capture_output=True, text=True, timeout=300)
     print("  " + (r.stdout + r.stderr).strip().replace("\n", "\n  "))
     check("the ten questions of agent-evaluation.md, in a show with real media", r.returncode == 0)
+
+
+def pace(d):
+    """What the daemon counts of its own frames. A show that waits for the disk or for a CPU loses pictures in every file."""
+    rows = {r["metric"]: r.get("value") for r in json.loads(d.cli("stats", "--json").stdout)["rows"]}
+    return f"the show ran {rows.get('show.late')} frames late and skipped {rows.get('show.skipped')}, longest work {rows.get('show.work_max')} us"
 
 
 def replay(d, a):
@@ -168,7 +244,7 @@ def replay(d, a):
     a.do("back", "replay.returnTo", f"deck: '{DECK}', to: '101'")
 
 
-def iso(d, a):
+def iso(d, a, witnesses, queues, live):
     now = a.must("the ISO desk", "return await tools.iso.status({});")
     if now["state"] != "off" and not now["closing"]:
         # The launch began a take. The agent ends it, for one of its own.
@@ -182,16 +258,25 @@ def iso(d, a):
     a.do("isoend", "iso.stop", f"run: '{took['run']}', take: '{took['take']}'")
     a.until("the take is closed", "return await tools.iso.status({});", lambda s: not s["closing"] and not s["pending"] and all(l["state"] != "recording" for l in s["lanes"]))
     ended = time.time()
-    behind = {c: late(c) for c in (101, 102)}
+    behind, paced = {c: late(c) for c in (101, 102)}, pace(d)
     files = sorted(set(glob.glob(f"{d.dir}/rec/**/*.mp4", recursive=True)) - held)
     check("the agent's take has a file for each camera", len(files) == len(took["lanes"]) == 2, [os.path.basename(f) for f in files])
     first, last = (began - rx.START) * rx.FPS, (ended - rx.START) * rx.FPS
+    # Statistics are a second old, and a cut takes two of them.
+    time.sleep(2.5)
     for path in files:
+        cam = int(os.path.basename(path)[3:6])
+        cuts = [c for c in queues.cuts(cam) if c[0] >= began]
+        for at, was, now in cuts:
+            print(f"  the daemon cut the queue of camera {cam} from {was} to {now} pictures, {at - live:.0f} s after it was live")
         seen = [p for p in rx.file_numbers(path) if p]
         nums = [n for _, n in seen]
-        check(f"{os.path.basename(path)} holds one camera, whole, at the time the agent recorded",
+        steps = [(i, y[1] - x[1]) for i, (x, y) in enumerate(zip(seen, seen[1:])) if y[1] - x[1] != 1]
+        # A queue that was cut, or a file that jumped, before any camera came late is the daemon's own doing.
+        first_sign = min([c[0] - 1 for c in cuts] + [began + i / rx.FPS for i, step in steps if step > 3] + [ended])
+        media(f"{os.path.basename(path)} holds one camera, whole, at the time the agent recorded",
               len({c for c, _ in seen}) == 1 and len(nums) >= 4 * rx.FPS and nums == list(range(nums[0], nums[0] + len(nums))) and first - 90 < nums[0] and nums[-1] < last + 30,
-              f"camera {seen[0][0] if seen else None}, {len(nums)} pictures {nums[:1]}..{nums[-1:]}, asked for {first:.0f}..{last:.0f}; at the media server the cameras were {behind} pictures late")
+              f"camera {seen[0][0] if seen else None}, {len(nums)} pictures {nums[:1]}..{nums[-1:]}, asked for {first:.0f}..{last:.0f}; at the media server the cameras were {behind} pictures late; steps other than 1: {steps[:12]}; {paced}", witnesses, live, first_sign)
 
 
 def feed(d, a):
@@ -208,18 +293,23 @@ def feed(d, a):
 
 
 def fader(d, a):
+    """The moment of the move, and how many pictures camera 101 was behind the clock then."""
     a.do("follow", "mixer.gain", "input: '101', gain_millidb: 0")
     a.take("101")
     time.sleep(3)
+    behind = late(101)
+    if behind is None:
+        raise SystemExit("camera 101 cannot be read at the media server")
+    time.sleep(1)
     at = time.time()
     a.do("down", "mixer.gain", "input: '101', gain_millidb: -12000")
     strip = a.must("the strip", "return (await tools.mixer.get({})).strips.find(s => s.input === '101');")
     check("the daemon has the fader where the agent put it", strip["gain_millidb"] == -12000, strip)
     time.sleep(3)
-    return at
+    return at, behind
 
 
-def judge(path, moved):
+def judge(path, moved, behind, witnesses, live):
     pictures = rx.pictures(path)
     numbers = [p[1] if p else None for p in pictures]
     jumps = [i for i in range(1, len(numbers)) if numbers[i] is not None and numbers[i - 1] is not None and numbers[i] < numbers[i - 1] - rx.FPS]
@@ -229,7 +319,7 @@ def judge(path, moved):
         while end + 1 < len(numbers) and numbers[end + 1] is not None and 0 <= numbers[end + 1] - numbers[end] <= 1:
             end += 1
         ran.append((end - i + 1, len(set(numbers[i:end + 1])), pictures[i][0]))
-    check("the recording shows camera 101 again, moving, after its live picture", any(n >= rx.FPS and k >= rx.FPS and cam == 101 for n, k, cam in ran), f"jumps back at {jumps}: {ran}")
+    media("the recording shows camera 101 again, moving, after its live picture", any(n >= rx.FPS and k >= rx.FPS and cam == 101 for n, k, cam in ran), f"jumps back at {jumps}: {ran}", witnesses, live, moved + 3)
 
     holes, i = [], 0
     while i < len(numbers):
@@ -248,14 +338,15 @@ def judge(path, moved):
         ink = sum(p > 60 for p in stills[1])
         check("the title filled by the feed looks like the one typed by hand", ink > 200 and apart(*stills) <= ink // 50, f"{apart(*stills)} pixels differ of {ink}")
 
-    # The number in a live picture is the time it was made, so the fader's moment has a place in the file.
+    # The number in a live picture is the time it was made, and it reaches the file only after the camera's delay, which
+    # may be up to three seconds. The fader works on the sound at once, so its place in the file is that delay earlier.
     target = (moved - rx.START) * rx.FPS
     at = min((i for i, n in enumerate(numbers) if n is not None), key=lambda i: abs(numbers[i] - target))
     sound = rx.sound(path)
     part = lambda sec: rx.tone(sound[int((at / rx.FPS + sec) * 48000):int((at / rx.FPS + sec + 0.5) * 48000)], rx.CAMS[101])
-    loud, low = part(-1.5), part(1.5)
+    loud, low = part(-1.5 - behind / rx.FPS), part(1.5 - behind / rx.FPS)
     ratio = low / max(loud, 1e-9)
-    check("the camera's tone in the recording is 12 dB lower after the agent's move", loud > 0.05 and 0.237 < ratio < 0.266, f"{loud:.4f} before, {low:.4f} after, {ratio:.4f} times; 12 dB is 0.2512")
+    media("the camera's tone in the recording is 12 dB lower after the agent's move", loud > 0.05 and 0.237 < ratio < 0.266, f"camera {behind} pictures late; {loud:.4f} before, {low:.4f} after, {ratio:.4f} times; 12 dB is 0.2512", witnesses, live, moved + 3)
 
 
 def main():
@@ -264,10 +355,11 @@ def main():
     with open(FEED + "/rows.csv", "w", newline="") as f:
         csv.writer(f).writerows([("name", "score"), *ROWS])
     mtx = server(WORK, rx.CONFIG)
-    cams = []
+    cams, witnesses = [], []
     d = None
     try:
         cams = cameras()
+        witnesses = [Witness(c) for c in (101, 102)]
         d = Daemon("show")
         show = d.agent_call("show.get")
         a = Agent(d, show["project"])
@@ -287,31 +379,50 @@ def main():
         d.args += ["--data-feeds", WORK + "/feeds.json", "--record-program", record, "--record-on-start"]
         d.launch()
         check("the operator lets camera 101 be replayed", d.do("replay", "set", "--sources", "101", "--retention", "600").returncode == 0)
+        queues = Queues(d)
         a = Agent(d, show["project"])
         a.until("the cameras are live", "return (await tools.inputs.list({ limit: 20 })).items.filter(i => i.id === '101' || i.id === '102').map(i => i.offline || i.preparing);", lambda x: x == [False, False], 40)
+        live = time.time()
         a.take("101")
-        time.sleep(6)
+        if os.environ.get("FM_SHOW_PAUSE") == "1":
+            # To see that late cameras give no verdict: the media server stands still twice.
+            for _ in range(2):
+                time.sleep(1)
+                mtx.send_signal(signal.SIGSTOP)
+                time.sleep(0.4)
+                mtx.send_signal(signal.SIGCONT)
+        time.sleep(max(0, live + 6 - time.time()))
         replay(d, a)
         time.sleep(1)
-        iso(d, a)
+        iso(d, a, witnesses, queues, live)
         feed(d, a)
-        moved = fader(d, a)
+        moved, behind = fader(d, a)
+        print("  at the end " + pace(d))
+        queues.off = True
+        for w in witnesses:
+            print(f"  camera {w.cam} at the media server: " + (w.late(live, time.time()) or "always on time"))
+            print(f"  camera {w.cam} in the daemon, pictures waiting/ticks without one: " + queues.tell(w.cam, live))
         a.p.stdin.close()
         check("the agent's server ends with its client", a.p.wait(20) == 0)
         ask = os.environ.get("FM_SHOW_QUESTIONS", "1") == "1"
         check("the daemon ends in order after the show", d.stop() == 0)
-        judge(record, moved)
+        judge(record, moved, behind, witnesses, live)
         if ask:
             d.args = [x for x in d.args if x not in ("--record-program", record, "--record-on-start")]
             d.launch()
             questions(d)
             check("and once more in order", d.stop() == 0)
     finally:
+        for w in witnesses:
+            w.p.kill()
         for c in cams:
             c.stop()
         if d and d.p.poll() is None:
             d.p.kill()
         mtx.kill()
+    if rx.FAILED and set(rx.FAILED) == {name for name, _ in EXCUSED}:
+        print("NO VERDICT: the cameras were sent late: " + "; ".join(sorted({w for _, why in EXCUSED for w in why})))
+        sys.exit(75)
     sys.exit(1 if rx.FAILED else 0)
 
 

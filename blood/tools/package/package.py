@@ -139,6 +139,9 @@ def layout(bin_dir, out, prefix):
         put(out, "share/doc/freemix/" + name, read(HERE, name).replace(b"@GLIBC@", promised()[0].encode()).replace(b"@KERNEL@", promised()[1].encode()))
     for name in sorted(os.listdir(os.path.join(HERE, "licenses"))):
         put(out, "share/doc/freemix/licenses/" + name, read(HERE, "licenses", name))
+    for name in sorted(os.listdir(os.path.join(ROOT, "vendor"))):
+        if not name.startswith("."):
+            put(out, "share/doc/freemix/licenses/" + name + ".txt", read(ROOT, "vendor", name, "LICENSE"))
     put(out, BILL, bill(release, out, names, tools))
     lines = ["# FreeMix %s for linux-%s: SHA-256, bytes, mode, path. This file itself is not in it." % (release, os.uname().machine)]
     total = 0
@@ -208,6 +211,18 @@ def bill(release, tree, names, tools):
         })
         links.append((ident, "TEST_DEPENDENCY_OF" if d["test_only"] else "DEPENDENCY_OF", "SPDXRef-FreeMix"))
         links += [("SPDXRef-Blood-" + safe(d["name"]), "DEPENDS_ON", "SPDXRef-Blood-" + safe(n)) for n in d["needs"]]
+    for name in sorted(os.listdir(os.path.join(ROOT, "vendor"))):
+        if name.startswith("."):
+            continue
+        note = open(os.path.join(ROOT, "vendor", name, "UPSTREAM"), encoding="utf-8").read()
+        fact = lambda key: re.search(r"^%s +(\S+)" % key, note, re.M).group(1).rstrip(",")
+        ident = "SPDXRef-Vendored-" + safe(name)
+        packages.append({
+            "SPDXID": ident, "name": name, "versionInfo": fact("commit"), "downloadLocation": "git+%s@%s" % (fact("repository"), fact("commit")), "filesAnalyzed": False,
+            "licenseConcluded": "NOASSERTION", "licenseDeclared": fact("licence"), "copyrightText": "NOASSERTION",
+            "comment": "Its source is in vendor/%s, with our changes in its patches folder; see licenses/%s.txt." % (name, name),
+        })
+        links.append((ident, "DEPENDENCY_OF", "SPDXRef-FreeMix"))
     # Started as programs of their own. The system brings them, under its own versions and licences.
     for name in ("ffmpeg", "chromium", "libreoffice", "poppler-utils", "pipewire"):
         packages.append({"SPDXID": "SPDXRef-System-" + name, "name": name, "downloadLocation": "NOASSERTION", "filesAnalyzed": False, "licenseConcluded": "NOASSERTION",

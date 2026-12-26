@@ -65,6 +65,8 @@ priv fn agent_spec(path: str, about: str, role: freemix.protocol.Role, grant: st
 priv enum AgentPlan {
     Snapshot
     Outputs
+    /// Listens to the levels that the daemon tells by itself.
+    Levels
     Ask(freemix.protocol.ClientMessage)
     Change(freemix.protocol.CommandPayload)
     /// A live browser or drawing order, or a save bound to a browser input.

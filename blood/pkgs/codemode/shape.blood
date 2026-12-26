@@ -1,0 +1,159 @@
+namespace freemix.codemode
+
+// A model often ends a program with a bare expression and expects it as the result, as in a console.
+// `shape_of` puts `return` before it when it can tell for sure where the last statement begins.
+
+/// The program as the VM gets it, and what to take off again when it names a place.
+priv struct Shape {
+    source: str
+    /// The line on which `return ` was put in, from 1, and before which column.
+    line: u32 = 0
+    column: u32 = 0
+    returned: bool = false
+    /// Characters before the program on its first line.
+    lead: u32 = 0
+}
+
+/// The program becomes a function, and its end, also by a throw, waits for a call that is only answered
+/// when no other call is open: work that nobody awaited is still done, and its failure is still told.
+///
+/// `setTimeout` stands on `sleep`, so a program that waits with it can be saved too.
+priv const OPEN: str = "let __fm_n = 0; const __fm_off = new Set(); const clearTimeout = (id) => { __fm_off.add(id); }; const setTimeout = (f, ms, ...rest) => { const id = ++__fm_n; sleep(ms ?? 0).then(() => { if (!__fm_off.has(id)) f(...rest); }); return id; }; let __fm_bad = false; let __fm_error; await null; const __fm_value = await (async () => { "
+priv const CLOSE: str = "\n})().catch((e) => { __fm_bad = true; __fm_error = e; if (typeof e === 'object' && e !== null && !(e instanceof Error)) { try { __fm_error = new Error(JSON.stringify(e)); } catch { } } }); await __fm_end(); if (__fm_bad) throw __fm_error; return __fm_value;"
+
+priv fn shape_plain(code: str) -> Shape { Shape { source: code.clone(), lead: OPEN.len().to_u32() } }
+
+priv fn shape_wrapped(shape: Shape) -> str { "${OPEN}${shape.source}${CLOSE}" }
+
+priv fn shape_of(code: str) -> Shape {
+    let plain = shape_plain(code)
+    let at = match last_expression(code) { .Some(at) => at, .None => return plain }
+    let line: u32 = 1
+    let from: u64 = 0
+    for i in 0..at { if code.byte(i) == '\n' { line += 1; from = i + 1 } }
+    Shape {
+        source: "${code[0..at]}return ${code[at..code.len()]}"
+        line
+        column: (at - from).to_u32() + 1
+        returned: true
+        lead: plain.lead
+    }
+}
+
+priv fn shape_place(shape: Shape, line: u32, column: u32) -> (u32, u32) {
+    let col = column
+    if line == 1 { col = if col > shape.lead { col - shape.lead } else { 1 } }
+    if shape.returned && line == shape.line && col >= shape.column + 7 { col -= 7 }
+    (line, col)
+}
+
+priv fn word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$' || b >= 0x80
+}
+
+/// The end of the text or pattern that opens at `at`, or the end of the code.
+priv fn skip_quoted(d: [u8], at: u64, close: u8) -> u64 {
+    let i = at + 1
+    let class = false
+    while i < d.len() {
+        if d[i] == '\\' { i += 2; continue }
+        if close == '/' && d[i] == '[' { class = true }
+        if close == '/' && d[i] == ']' { class = false }
+        if d[i] == close && !class { return i + 1 }
+        i += 1
+    }
+    d.len()
+}
+
+/// Where the last statement begins, when it is an expression. Nothing when that is not certain.
+// bandage-ignore-next-line high-complexity -- one pass over the text with one state: quotes, comments, brackets and statement ends
+priv fn last_expression(code: str) -> Option<u64> {
+    let d: [u8] = code
+    let depth: u64 = 0
+    let i: u64 = 0
+    // The start of the statement being read, and what stood last before this place.
+    let start: Option<u64> = .None
+    let before: u8 = ';'
+    let last_word = ""
+    let newline = false
+    let block_end = false
+    while i < d.len() {
+        let b = d[i]
+        if b == '\n' { newline = true; i += 1; continue }
+        if b == ' ' || b == '\t' || b == '\r' { i += 1; continue }
+        if b == '/' && i + 1 < d.len() && d[i + 1] == '/' {
+            while i < d.len() && d[i] != '\n' { i += 1 }
+            continue
+        }
+        if b == '/' && i + 1 < d.len() && d[i + 1] == '*' {
+            i += 2
+            while i + 1 < d.len() && !(d[i] == '*' && d[i + 1] == '/') {
+                if d[i] == '\n' { newline = true }
+                i += 1
+            }
+            i += 2
+            continue
+        }
+        if depth == 0 && b != ';' {
+            let joins = b == '.' || b == '(' || b == '[' || b == '+' || b == '-' || b == '*' || b == '/' || b == ',' || b == '?' || b == ':' ||
+                b == '&' || b == '|' || b == '^' || b == '<' || b == '>' || b == '=' || b == '%' || b == '`' || b == ')' || b == ']' || b == '}' || b == '!'
+            let open = !(word_byte(before) || before == ')' || before == ']' || before == '}' || before == '"' || before == '\'' || before == '`')
+            let fresh = before == ';' || (newline && !joins && !open) || (block_end && !joins)
+            if fresh { start = .Some(i) }
+        }
+        newline = false
+        block_end = false
+        if b == '"' || b == '\'' { i = skip_quoted(d, i, b); before = b; last_word = ""; continue }
+        // A template may hold code in which quotes nest. Leave such a program as it is.
+        if b == '`' {
+            let end = skip_quoted(d, i, b)
+            for k in i..end {
+                if d[k] != '$' || k + 1 >= end || d[k + 1] != '{' { continue }
+                let n = k + 2
+                while n < end && d[n] != '}' {
+                    if d[n] == '`' || d[n] == '{' { return .None }
+                    n += 1
+                }
+            }
+            i = end
+            before = b
+            last_word = ""
+            continue
+        }
+        if b == '/' {
+            let value = (word_byte(before) && last_word != "return" && last_word != "typeof") || before == ')' || before == ']' || before == '}'
+            if !value { i = skip_quoted(d, i, b); before = ')'; last_word = ""; continue }
+        }
+        if word_byte(b) {
+            let from = i
+            while i < d.len() && word_byte(d[i]) { i += 1 }
+            last_word = code[from..i].clone()
+            before = d[i - 1]
+            continue
+        }
+        if b == '(' || b == '[' || b == '{' { depth += 1 }
+        if b == ')' || b == ']' || b == '}' {
+            if depth == 0 { return .None }
+            depth -= 1
+            block_end = b == '}' && depth == 0
+        }
+        last_word = ""
+        before = b
+        i += 1
+    }
+    let at = start?
+    let end = at
+    while end < d.len() && word_byte(d[end]) { end += 1 }
+    let word: str = code[at..end].clone()
+    for keyword in ["const", "let", "var", "if", "for", "while", "do", "switch", "try", "function", "class", "return", "throw", "break",
+        "continue", "else", "catch", "finally", "import", "export", "debugger", "case", "default"] {
+        if word == keyword { return .None }
+    }
+    if d[at] == '{' || d[at] == '}' || d[at] == ';' { return .None }
+    // `async function` and a label are statements too.
+    let next = end
+    while next < d.len() && d[next] == ' ' { next += 1 }
+    if word == "async" && code[next..code.len()].starts_with("function") { return .None }
+    if word.len() > 0 && next < d.len() && d[next] == ':' { return .None }
+    .Some(at)
+}

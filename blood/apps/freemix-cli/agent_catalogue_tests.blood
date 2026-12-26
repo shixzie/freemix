@@ -110,7 +110,7 @@ test "agent catalogue: no read plans a request that changes anything" {
     for spec in agent_catalogue() {
         if spec.write { continue }
         match (try agent_planned(spec, agent_example(spec), "request-1")) {
-            .Ok(.Snapshot) | .Ok(.Outputs) | .Ok(.Console) => (),
+            .Ok(.Snapshot) | .Ok(.Outputs) | .Ok(.Levels) | .Ok(.Console) => (),
             .Ok(.Ask(ask)) => if !act_only_reads(ask) { agent_problem(mut bad, spec.path, "asks for a change") },
             _ => agent_problem(mut bad, spec.path, "is planned as a change"),
         }

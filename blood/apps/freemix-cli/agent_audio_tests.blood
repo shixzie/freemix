@@ -63,7 +63,7 @@ test "agent audio: the catalogue is unique, granted and callable from a script" 
     let spaces: Vec<str> = ["mixer", "mic", "plugins"]
     let grants: Vec<str> = ["inspect", "audio", "edit", "plugins"]
     let reserved: Vec<str> = ["show", "revision", "key"]
-    assert specs.len() == 61
+    assert specs.len() == 62
     for i in 0..specs.len() {
         let s = specs[i]
         for j in 0..i { assert specs[j].path != s.path }
@@ -104,6 +104,7 @@ test "agent audio: every method takes both ends of its ranges and makes a valid 
                         assert s.grant == (if operation.edits_project() { "edit" } else { "audio" })
                     } else { assert s.role is .Audio }
                 }
+                .Levels => assert !s.write,
                 _ => assert false,
             }
         }

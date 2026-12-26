@@ -1,0 +1,16 @@
+--- a/src/runtime.blood
++++ b/src/runtime.blood
+@@ -290,11 +290,12 @@
+     if !rt.has_active_vm {
+         return rt_fail(mut rt, "No run is suspended on a host call.")
+     }
++    // Before the call settles: settling it already runs the program on.
++    rt_stamp_clocks(mut rt.active_vm)
+     let settled: Option<str> = host_resume_call(mut rt.active_vm, call_id, is_err, err_kind, val_json)
+     if settled is .Some(msg) {
+         return rt_fail(mut rt, msg)
+     }
+-    rt_stamp_clocks(mut rt.active_vm)
+     vm_resume_loop(mut rt.active_vm)
+     prom_drain_jobs(mut rt.active_vm)
+     if rt.active_vm.has_fatal || rt.active_vm.has_exception || rt.active_vm.program_rejected {

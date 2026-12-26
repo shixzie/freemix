@@ -1,0 +1,81 @@
+namespace freemix.codemode
+
+// A saved run: "FMC1", a FNV-1a sum of the rest, the length of a JSON head, the head, and the VM's own
+// snapshot. The sum finds damage, not forgery: keep the file where only its owner can write.
+
+priv const MAGIC: str = "FMC1"
+priv const FRONT: u64 = 16
+/// The VM refuses more than this too.
+priv const MAX_SAVED: u64 = 67_108_864
+
+@derive(std.Json)
+priv struct Head {
+    line: u32
+    column: u32
+    returned: bool
+    lead: u32
+    refused: Vec<Refusal>
+    loose: bool
+    ids: Vec<u64>
+    times: Vec<i64>
+}
+
+pub struct BadState { pub reason: str }
+
+@overflow(wrap)
+priv fn sum_of(bytes: [u8], from: u64) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in from..bytes.len() { h = (h ^ bytes[i].to_u64()) * 1099511628211 }
+    h
+}
+
+/// The whole held program. Refused once it has ended.
+pub fn Run.save(mut run: Run) -> Vec<u8> fails { BadState } {
+    if run.ended.is_some() { fail BadState { reason: "The program has ended." } }
+    let nothing = std.bytes.Bytes.zeroed(1)
+    let none: [u8] = nothing.slice_mut(0, 0)
+    let size = ps.abi_snapshot_out(mut run.vm, mut none)
+    if size <= 0 || size.to_u64() > MAX_SAVED { fail BadState { reason: "The program is too large to save." } }
+    let vm = std.bytes.Bytes.zeroed(size.to_u64())
+    let room: [u8] = vm.slice_mut(0, vm.len())
+    let _ = ps.abi_snapshot_out(mut run.vm, mut room)
+    let head = Head { line: run.shape.line, column: run.shape.column, returned: run.shape.returned, lead: run.shape.lead, refused: run.refused.clone(), loose: run.loose, ids: [], times: [] }
+    for row in run.seen { head.ids.push(row.0); head.times.push(row.1) }
+    let text = std.json.encode(head)
+    let body = std.bytes.Bytes.with_capacity(text.len() + vm.len() + 4)
+    body.push_u32_le(text.len().to_u32())
+    body.push_str(text)
+    body.push_bytes(vm.view_of())
+    let out = std.bytes.Bytes.with_capacity(body.len() + 12)
+    out.push_str(MAGIC)
+    out.push_u64_le(sum_of(body.view_of(), 0))
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+/// A program held where it was saved. Its limits are the ones given here, less what it has used.
+// bandage-ignore-next-line unused-export -- stage D, the resuming of programs, calls it once saved programs are sealed
+pub fn load(bytes: [u8], limits: Limits) -> Run needs { std.sys.Clock } fails { BadState } {
+    let magic: [u8] = MAGIC
+    if bytes.len() < FRONT || !std.bytes.eq(bytes[0..4], magic) { fail BadState { reason: "This is not a saved program." } }
+    if std.bytes.load_u64_le(bytes, 4) != sum_of(bytes, 12) { fail BadState { reason: "The saved program is damaged." } }
+    let long = std.bytes.load_u32_le(bytes, 12).to_u64()
+    if long > bytes.len() - FRONT { fail BadState { reason: "The saved program is damaged." } }
+    let head = try { std.json.decode_bytes<Head>(bytes[FRONT..FRONT + long])? } catch {
+        std.json.Bad { .. } => fail BadState { reason: "The saved program is damaged." },
+    }
+    let vm = machine(limits)
+    if ps.abi_snapshot_in(mut vm, bytes[FRONT + long..bytes.len()]) != 0 {
+        fail BadState { reason: "The saved program was made by another version, or is damaged." }
+    }
+    let seen: Vec<(u64, i64)> = []
+    for i in 0..std.num.min<u64>(head.ids.len(), head.times.len()) {
+        // A time that a day can be added to.
+        seen.push((head.ids[i], std.num.min<i64>(head.times[i], 9_000_000_000_000_000)))
+    }
+    let shape = Shape { source: "", line: head.line, column: head.column, returned: head.returned, lead: head.lead }
+    let run = Run { vm: move vm, limits, shape: move shape, seen: move seen, refused: head.refused.clone(), open: [], loose: head.loose, ended: .None }
+    if run.waiting().is_empty() { fail BadState { reason: "The saved program waits for nothing." } }
+    for held in run.waiting() { run.open.push(Open { call: held.call.clone(), shown: true }) }
+    run
+}

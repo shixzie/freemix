@@ -1,0 +1,103 @@
+namespace freemix_cli_main
+
+// A show that makes a change with one key only once, and that can lose its answers.
+
+priv struct RsState {
+    /// Every change made: key and arguments.
+    made: Vec<(str, str)> = []
+    /// Requests, also repeated ones.
+    asked: Vec<str> = []
+    /// How often the next changes are made without an answer.
+    mute: u64 = 0
+}
+
+priv service RsShow {
+    fn made() -> Vec<(str, str)>
+    fn asked() -> Vec<str>
+    /// What the show made before this process, and how many answers get lost.
+    fn begin(before: Vec<(str, str)>, mute: u64)
+}
+
+priv layer RsMethods: RsShow, AgentMethods needs { std.sys.Clock.TestControl } {
+    let state: std.sync.Mutex<RsState> = std.sync.Mutex.new(RsState {})
+    fn made() -> Vec<(str, str)> { state.with { s => s.made.clone() } }
+    fn asked() -> Vec<str> { state.with { s => s.asked.clone() } }
+    fn begin(before: Vec<(str, str)>, mute: u64) {
+        state.with { mut s =>
+            s.made = before.clone()
+            s.mute = mute
+        }
+    }
+    fn check(path: str, _fields: Vec<str>, _whole: bool) -> bool fails { AgentError } { path.starts_with("mix.") }
+    fn guard(path: str, _args: std.json.Value) -> bool fails { AgentError } { path.starts_with("mix.") }
+    fn names(_space: str) -> Vec<str> { [] }
+    fn rest(ms: u64) fails { AgentError } { std.sys.Clock.Test.advance(std.time.millis(ms.to_i64())) }
+    fn invoke(path: str, args: std.json.Value) -> std.json.Value fails { AgentError } {
+        if path == "show.slow" {
+            let slow = state.with { mut s =>
+                let left = s.mute
+                s.mute = left.saturating_sub(1)
+                left > 0
+            }
+            if slow { fail AgentError { retryable: true, ..agent_error("timeout", "late") } }
+        }
+        if path == "show.gone" { fail agent_error("client_gone", "nobody listens") }
+        let key = mcp_text(args, "retryKey") ?? ""
+        let text = "${path} ${args.encode()}"
+        let (at, muted) = state.with { mut s =>
+            s.asked.push(text.clone())
+            if !path.starts_with("mix.") { (s.made.len(), false) } else {
+                let at = s.made.len()
+                for i in 0..s.made.len() { if s.made[i].0 == key { at = i } }
+                if at == s.made.len() { s.made.push((key.clone(), text.clone())) }
+                let muted = s.mute > 0
+                if muted { s.mute -= 1 }
+                (at, muted)
+            }
+        }
+        if muted { fail agent_unknown() }
+        if path == "show.fail" { fail agent_error("not_found", "nothing there") }
+        ct_json("{\"revision\":\"${at + 1}\"}")
+    }
+}
+
+priv struct RsEnd { answer: str, made: Vec<(str, str)>, asked: Vec<str> }
+
+/// Runs `code` against a show that loses its next `mute` answers.
+priv fn rs_run(code: str, mute: u64) -> RsEnd {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } { provide { RsMethods } {
+        RsShow.begin([], mute)
+        let answer = try { agent_code(code)?.encode() } catch { e => "failed ${std.json.encode(e)}" }
+        RsEnd { answer, made: RsShow.made(), asked: RsShow.asked() }
+    } }
+}
+
+test "agent programs: a change without an answer is sent again with its key until there is one" {
+    let code = "const a = await tools.mix.cut({ n: 1 }); const b = await tools.mix.cut({ n: 2 }); return [a.revision, b.revision]"
+    let run = rs_run(code, 3)
+    assert run.answer.starts_with("{\"result\":[\"1\",\"2\"],") && run.made.len() == 2 && run.asked.len() == 5
+    assert run.asked[0] == run.asked[1] && run.asked[0] == run.asked[3] && run.asked[0] != run.asked[4]
+    // Nobody ever answers: it says which change it was, and sends no other.
+    let never = rs_run(code, 100_000)
+    assert never.made.len() == 1 && never.answer.contains("\"code\":\"outcome_unknown\"") && never.answer.contains("\"outcome\":\"unknown\"")
+    assert never.answer.contains("\"retryKey\":\"${never.made[0].0}\"") && never.asked.len() > 50
+}
+
+test "agent programs: a first read that a slow daemon does not answer is asked again, for a while" {
+    assert rs_run("return (await tools.show.slow({})).revision", 3).answer.starts_with("{\"result\":\"1\"")
+    assert rs_run("return (await tools.show.slow({})).revision", 100_000).answer.contains("\"timeout\"")
+}
+
+/// The time of day stands still, as it seems to where it is set back.
+priv layer RsStoppedDay: std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    ..
+}
+
+test "agent programs: asking again ends although the time of day stands still" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } { provide { RsMethods } {
+        RsShow.begin([], 100_000)
+        let done = provide { RsStoppedDay } { try agent_code("return await tools.show.slow({})") }
+        assert done is .Err(e) && e.code == "timeout"
+    } }
+}

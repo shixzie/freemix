@@ -8605,6 +8605,16 @@
 1	test_only	pkgs/codec/util.blood	freemix.codec.is_ascii_space
 1	test_only	pkgs/codec/util.blood	freemix.codec.slice_owned
 1	test_only	pkgs/codec/util.blood	freemix.codec.split_whitespace
+# the nine of pkgs/codemode below: stage D only; remove with set B + D
+1	test_only	pkgs/codemode/save.blood	freemix.codemode.BadState
+1	test_only	pkgs/codemode/save.blood	freemix.codemode.FRONT
+1	test_only	pkgs/codemode/save.blood	freemix.codemode.Head
+1	test_only	pkgs/codemode/save.blood	freemix.codemode.MAGIC
+1	test_only	pkgs/codemode/save.blood	freemix.codemode.MAX_SAVED
+1	test_only	pkgs/codemode/save.blood	freemix.codemode.Run.save
+1	test_only	pkgs/codemode/save.blood	freemix.codemode.load
+1	test_only	pkgs/codemode/save.blood	freemix.codemode.sum_of
+1	test_only	pkgs/codemode/types.blood	freemix.codemode.ENGINE
 1	test_only	pkgs/color/cdl.blood	freemix.color.Cdl.apply
 1	test_only	pkgs/color/float.blood	freemix.color.FloatSignal.uses_table
 1	test_only	pkgs/color/grade_compiled.blood	freemix.color.CompiledGrade.bake

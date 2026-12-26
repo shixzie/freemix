@@ -55,6 +55,17 @@ cameras draw their picture numbers and each has a tone, so the recorded files sa
 | Look at row 2 of a feed, then move the title to it | the title on Program looks like one that was typed by hand |
 | Lower a fader by 12 dB | the camera's tone in the recording is 12 dB lower |
 
+The script names two faults of the daemon that make it fail now and then. A show that waits for the disk loses frames; it
+prints how many ran late or were skipped. A network input whose queue has grown throws the delay away in one step, up
+to two seconds of picture and sound; it prints how long the queue of each camera was and when it was cut. If the
+cameras themselves came late to the media server, a failed check of pictures or sound says nothing about the daemon,
+and the script ends with NO VERDICT and exit code 75.
+
+`tools/e2e/agent_rundown.sh` gives the same kind of show one program that runs a rundown of ten cues, with a loop, a
+refusal that it recovers from, a wait for a sound level and a stop when the operator takes over. Then the control
+connection is cut right after a change was sent, and programs try to break a limit, a missing grant or the confinement.
+The recorded Program, the show's revision and its journal say that each change was made once, and none by a refused program.
+
 The ten questions are then put to this show too. There, question 4 has an ISO lane to name, and question 10 stops
 with `code_stopped`, because the inputs fill more than two pages.
 
@@ -65,8 +76,8 @@ namespace and a few signatures. A test keeps the description of `execute` at 12 
 
 | Launch | Two tools, with namespaces and signatures | The three tools before |
 | --- | --- | --- |
-| read-only | 8,960 bytes | 4,210 bytes |
-| every grant | 12,202 bytes | 4,326 bytes |
+| read-only | 9,318 bytes, of them 7,559 in the description of `execute` | 4,210 bytes |
+| every grant | 12,791 bytes, of them 11,012 in the description of `execute` | 4,326 bytes |
 
 ## Questions
 

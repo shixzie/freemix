@@ -1,0 +1,44 @@
+--- a/src/builtin/array.blood
++++ b/src/builtin/array.blood
+@@ -511,6 +511,11 @@
+         vm.heap.objs[id.to_u64()].flags = flags | OBJ_SPARSE
+         return .Some(id)
+     }
++    bi_arr_new_dense(mut vm, n)
++}
++
++/// A fresh dense array of `n` holes, for a caller that writes most of them.
++priv fn bi_arr_new_dense(mut vm: Vm, n: u64) -> Option<u32> {
+     if !bi_arr_reserve_ok(mut vm, n) { return .None }
+     if !bi_arr_charge(mut vm, bi_arr_bytes(n)) { return .None }
+     let id: u32 = bi_arr_new(mut vm)
+@@ -2684,12 +2689,13 @@
+     let len_opt: Option<u64> = bi_arr_len_ok(mut vm, this_val)
+     if !(len_opt is .Some(_)) { return SLOT_UNDEF }
+     let len: u64 = if len_opt is .Some(x) { x } else { 0u64 }
+-    let made: Option<u32> = bi_arr_new_len(mut vm, len)
++    // A dense receiver gives a dense result of any length: every element of it is written.
++    let dense: bool = bi_arr_is_dense(vm, this_val)
++    let made: Option<u32> = if dense { bi_arr_new_dense(mut vm, len) } else { bi_arr_new_len(mut vm, len) }
+     if made is .None { return SLOT_UNDEF }
+     let out: u32 = if made is .Some(id) { id } else { 0u32 }
+     bi_arr_pin(mut vm, out)
+     let op: u64 = bi_arr_payload(vm, val_obj(out))
+-    let dense: bool = bi_arr_is_dense(vm, this_val)
+     let p: u64 = if dense { bi_arr_payload(vm, this_val) } else { 0u64 }
+     let keep_recv: u8 = bi_arr_hold(mut vm, this_val)
+     let keep_cb: u8 = bi_arr_hold(mut vm, cb)
+@@ -2725,7 +2731,12 @@
+                 break
+             }
+             let mapped: Slot = if res is .Some(x) { x } else { SLOT_UNDEF }
+-            if i < vm.heap.arrays[op].len() { vm.heap.arrays[op][i] = mapped }
++            if i < vm.heap.arrays[op].len() {
++                vm.heap.arrays[op][i] = mapped
++            } else if !bi_arr_put(mut vm, val_obj(out), i, mapped) {
++                ok = false
++                break
++            }
+         }
+         i += 1u64
+     }

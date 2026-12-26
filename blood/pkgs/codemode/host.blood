@@ -1,0 +1,89 @@
+namespace freemix.codemode
+
+// The VM asks its host through `ps.OsAbi`. Here only two of those questions have an answer, a call and
+// the names of a namespace; files, network, processes, environment and random bytes are all refused.
+
+/// Any number from 4096 up makes the VM ask `invoke`. Nothing ever calls it as an address.
+priv const HOOK: u64 = 4_096
+priv const ANSWER_CUSTOM: i64 = -10
+priv const ANSWER_HOLD: i64 = -100
+priv const NO_NAMES: i64 = -3
+/// The call that ends every program. See `wrapped`.
+priv const DRAIN: str = "__fm_end"
+
+/// `tools.a.b` and `fm.a.b` are the same function, and so are `search` and `tools.search`.
+priv fn bare_path(path: str) -> str {
+    if path.starts_with("tools.") { return path[6..path.len()].clone() }
+    if path.starts_with("fm.") { return path[3..path.len()].clone() }
+    path.clone()
+}
+
+priv fn first_argument(args: str) -> str {
+    let text = try {
+        let cursor = std.json.Cursor.new(args)
+        match cursor.next_elem()? {
+            .Some(first) => std.bytes.to_str(first.raw()?)?,
+            .None => "{}",
+        }
+    } catch {
+        // lint-ignore silent_catch -- the engine writes this array itself; without an object the host refuses the call for its missing fields
+        _ => "{}",
+    }
+    if text == "null" { "{}" } else { text }
+}
+
+priv fn call_of(id: u64, path: str, args: str) -> Call {
+    Call { id, path: bare_path(path), input: first_argument(args), args: args.clone() }
+}
+
+/// Copies as much of `text` as fits and says how long it is.
+priv fn hand_out(text: [u8], mut out: [u8]) -> i64 {
+    let count = std.num.min<u64>(text.len(), out.len())
+    for i in 0..count { out[i] = text[i] }
+    text.len().to_i64()
+}
+
+/// `held` collects the calls held in this stretch, for the case that a limit ends the VM in the middle of it.
+priv layer Hooks(limit: u64, move held: std.sync.Shared<std.sync.Mutex<Vec<Call>>>): ps.OsAbi needs { Tools } {
+    fn invoke(_fp: u64, _ud: u64, call_id: u64, path: [u8], args: [u8], _lent: [u8], _kind: u32, mut out: [u8]) -> i64 {
+        let name = std.text.from_utf8_lossy(path)
+        if name == DRAIN { return ANSWER_HOLD }
+        let call = call_of(call_id, name, std.text.from_utf8_lossy(args))
+        let answer = if call_id > limit || call.path == "sleep" { Reply.Hold } else { Tools.now(call) }
+        if answer is .Hold { held.with_mutex { mut all => all.push(call.clone()) } }
+        match answer {
+            .Hold => ANSWER_HOLD
+            .Value { json } => {
+                // A long answer does not fit here. It is asked for again as a held call.
+                if json.len() > out.len() { return ANSWER_HOLD }
+                hand_out(json, mut out)
+            }
+            .Refused { code, message } => {
+                let text = "${code}\n${message}"
+                if text.len() >= out.len() { return ANSWER_HOLD }
+                let _ = hand_out(text, mut out)
+                out[text.len()] = 0
+                ANSWER_CUSTOM
+            }
+        }
+    }
+    fn ns_keys(_fp: u64, _ud: u64, path: [u8], mut out: [u8]) -> i64 {
+        hand_out(std.json.encode(Tools.keys(std.text.from_utf8_lossy(path))), mut out)
+    }
+    fn label_decide(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0 }
+    fn label_derive(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0 }
+    fn fetch_hook(_fp: u64, _ud: u64, _r: [u8], mut _out: [u8]) -> i64 { -1 }
+    fn module_hook(_fp: u64, _ud: u64, _n: [u8], mut _out: [u8]) -> i64 { NO_NAMES }
+    fn reply_len() -> i64 { 0 }
+    fn take_reply(mut _out: [u8]) -> i64 { 0 }
+    fn sys_random(mut _out: [u8]) -> i64 { -1 }
+    fn sys_env_get(_name: [u8], mut _out: [u8]) -> i64 { -1 }
+    fn sys_fs_read_bounded(_path: [u8], _max: u64, mut _out: [u8]) -> i64 { -1013 }
+    fn sys_fs_write_atomic(_path: [u8], _data: [u8], _mode: i32) -> i64 { 13 }
+    fn sys_fs_stat(_path: [u8], mut _out: [u8]) -> i64 { -1013 }
+    fn sys_fs_list(_path: [u8], mut _out: [u8]) -> i64 { -1013 }
+    fn sys_fs_remove(_path: [u8], _rec: i32) -> i64 { -1013 }
+    fn sys_proc_exec(_a: [u8], _ac: u32, _e: [u8], _ec: u32, _c: [u8], _s: [u8], _hs: i32, _t: u64, _cb: u64, _lb: u64, mut _out: [u8]) -> i64 { -1 }
+    fn sys_dns_resolve(_host: [u8], mut _out: [u8]) -> i64 { -1 }
+    fn sys_http_exchange(_ip: [u8], _port: u32, _v6: i32, _req: [u8], _tm: u32, _mr: u64, mut _out: [u8]) -> i64 { -1 }
+}

@@ -1,0 +1,10 @@
+/// `freemix.codemode`: runs a JavaScript program that a model wrote, on the vendored PsychoScript VM.
+/// It has no capability of its own: a program reaches only what the host hands it through `Tools`.
+Package {
+    name: "freemix.codemode"
+    deps: [
+        Dep { name: "psychoscript", caps: [] }
+    ]
+    caps: []
+    test_caps: [.Clock, .Fs]
+}

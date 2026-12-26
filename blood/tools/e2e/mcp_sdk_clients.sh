@@ -5,6 +5,9 @@
 # and no install script runs. The Inspector needs a newer Node than Debian has,
 # so that too comes from npm. MCP_SDK_DIR keeps the packages for another run.
 . tools/e2e/lib.sh
+if ! command -v npm >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1 && [ "$(id -u)" = 0 ]; then
+    { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends nodejs npm python3-pip; } >"$FM_WORK/apt.log" 2>&1 || fail "cannot install nodejs and npm"
+fi
 need curl python3 ps node npm
 need_binary freemix-cli
 need_binary freemixd

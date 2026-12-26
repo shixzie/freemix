@@ -1,0 +1,12 @@
+--- a/package.blood
++++ b/package.blood
+@@ -7,7 +7,7 @@
+ Package {
+     name: "psychoscript"
+     src: "src"
+-    deps: [Dep { name: "regex", caps: [] }]
++    deps: [Dep { name: "regex", source: .Blood, caps: [] }]
+     caps: []
+     test_caps: [.Clock]
+ }
+\ No newline at end of file

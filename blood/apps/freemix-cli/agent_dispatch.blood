@@ -107,7 +107,7 @@ priv fn agent_reply(path: str, args: std.json.Value, id: str, server: freemix.pr
     }
 }
 
-priv fn agent_resolve(catalogue: Vec<AgentSpec>, access: AgentAccess, path: str, fields: Vec<str>)
+priv fn agent_resolve(catalogue: Vec<AgentSpec>, access: AgentAccess, path: str, fields: Vec<str>, whole: bool = true)
     -> u64 fails { AgentError } {
     for i in 0..catalogue.len() {
         let spec = catalogue[i]
@@ -115,7 +115,7 @@ priv fn agent_resolve(catalogue: Vec<AgentSpec>, access: AgentAccess, path: str,
         if !agent_enabled(access, spec) {
             fail agent_error("grant_required", "This method needs the '${spec.grant}' launch grant. Ask the operator before changing access.")
         }
-        agent_validate_names(agent_parameters(spec), fields) catch { e => fail agent_taught(e, [spec.clone()]) }
+        agent_validate_names(agent_parameters(spec), fields, whole) catch { e => fail agent_taught(e, [spec.clone()]) }
         return i
     }
     // Search ranks by meaning; a slip of the pen is nearest by its letters.
@@ -172,6 +172,8 @@ priv fn agent_guards(access: AgentAccess, spec: AgentSpec, args: std.json.Value)
         fail agent_error("project_mismatch", "This change is for another project. Read show.get before proceeding.")
     }
     if spec.bind != .Console && !agent_identifier(agent_text(args, "log")?) { fail agent_bad("log") }
+    // A program's host fills it in. Nobody does for a single call.
+    if !agent_has(args, "retryKey") { fail agent_error("missing_field", "Supply 'retryKey'.") }
     if !agent_identifier(agent_text(args, "retryKey")?) { fail agent_bad("retryKey") }
 }
 
@@ -179,14 +181,30 @@ priv fn agent_guards(access: AgentAccess, spec: AgentSpec, args: std.json.Value)
 /// Each invocation uses a session at the least role it needs; `agent_links.blood`.
 priv layer NativeAgentMethods(access: AgentAccess, catalogue: Vec<AgentSpec>): AgentMethods
     needs { freemix.vetting.FileTrial, AgentLinks, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
-    fn check(path: str, fields: Vec<str>) -> bool fails { AgentError } {
+    fn check(path: str, fields: Vec<str>, whole: bool) -> bool fails { AgentError } {
         if path == AGENT_FIND {
-            agent_validate_names(agent_search_params(), fields)?
+            agent_validate_names(agent_search_params(), fields, whole)?
             return false
         }
-        let at = agent_resolve(catalogue, access, path, fields)?
+        let at = agent_resolve(catalogue, access, path, fields, whole)?
         catalogue[at].write
     }
+    fn guard(path: str, args: std.json.Value) -> bool fails { AgentError } {
+        let at = agent_resolve(catalogue, access, path, agent_argument_names(args)?)?
+        agent_guards(access, catalogue[at], args)?
+        catalogue[at].write
+    }
+    fn names(space: str) -> Vec<str> {
+        let out: Vec<str> = []
+        for spec in catalogue {
+            if !agent_enabled(access, spec) { continue }
+            let head = mcp_domain(spec)
+            let name = if space == "" { head } else if head == space { spec.path[space.len() + 1..].clone() } else { continue }
+            if !out.contains(name) { out.push(name) }
+        }
+        out
+    }
+    fn rest(ms: u64) fails { AgentError } { agent_rest(ms)? }
     fn invoke(path: str, args: std.json.Value) -> std.json.Value fails { AgentError } {
         if path == AGENT_FIND { return agent_search(catalogue, access, args)? }
         let at = agent_resolve(catalogue, access, path, agent_argument_names(args)?)?

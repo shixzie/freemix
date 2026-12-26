@@ -48,10 +48,12 @@ priv service McpWire {
     fn finish() -> bool
     /// Writes one message. `Some` is the exit status once the client is gone.
     fn send(text: str) -> Option<u8>
-    /// Asked before each call of the running request.
+    /// Asked before each call of the running request, and while it waits.
     fn before() fails { AgentError }
-    /// Told after each call that succeeded.
-    fn after(path: str)
+    /// Sends one note of progress, if the client asked for them.
+    fn tell(message: str)
+    /// The same once in a while, so that a client sees that a waiting request lives.
+    fn waited(ms: u64)
 }
 
 priv struct McpHeld {
@@ -70,7 +72,11 @@ priv struct McpHeld {
     /// The progress token of the running request as JSON, or "".
     token: str = ""
     calls: u64 = 0
+    /// Milliseconds since the last note of progress.
+    quiet: u64 = 0
 }
+
+priv const MCP_QUIET_MS: u64 = 5_000
 
 priv fn mcp_held() -> std.sync.Mutex<McpHeld> {
     let queue: std.VecDeque<(McpLine, u64)> = std.VecDeque.new()
@@ -233,31 +239,51 @@ priv layer McpDesk: McpWire needs { std.sys.Stdio, McpInput } {
         mcp_catch_up(state)
         let (cancelled, lost) = state.with { h => (h.cancelled, h.lost.is_some()) }
         if cancelled {
-            fail agent_error("cancelled", "The client cancelled the request before this call was sent. Changes in completed were accepted and are not undone.")
+            fail agent_error("cancelled", "The client cancelled the request before its next step. Changes in completed were accepted and are not undone.")
         }
         if lost { fail agent_error("client_gone", "The client stopped reading before this call was sent.") }
     }
 
-    fn after(path: str) {
-        mcp_catch_up(state)
-        let note = state.with { mut h =>
-            if h.token == "" || h.cancelled { "" } else {
-                h.calls += 1
-                // There is no total: a program may skip calls that it contains.
-                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":${h.token},\"progress\":${h.calls},\"message\":${std.json.encode("${path} finished")}}}"
-            }
+    fn waited(ms: u64) {
+        let due = state.with { mut h =>
+            h.quiet += ms
+            h.quiet >= MCP_QUIET_MS
         }
-        if note != "" { let _ = mcp_put(state, note) }
+        if due { mcp_note(state, "waiting") }
     }
+
+    fn tell(message: str) {
+        mcp_catch_up(state)
+        mcp_note(state, message)
+    }
+}
+
+priv fn mcp_note(state: std.sync.Mutex<McpHeld>, message: str) needs { std.sys.Stdio } {
+    let note = state.with { mut h =>
+        h.quiet = 0
+        if h.token == "" || h.cancelled { "" } else {
+            h.calls += 1
+            // There is no total: a program may call as often as it likes.
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":${h.token},\"progress\":${h.calls},\"message\":${std.json.encode(message)}}}"
+        }
+    }
+    if note != "" { let _ = mcp_put(state, note) }
 }
 
 /// The same methods, but each call first asks whether the request still stands.
 priv layer McpWatched: AgentMethods needs { AgentMethods, McpWire } {
-    fn check(path: str, fields: Vec<str>) -> bool fails { AgentError } { AgentMethods.check(path, fields)? }
+    fn check(path: str, fields: Vec<str>, whole: bool) -> bool fails { AgentError } { AgentMethods.check(path, fields, whole)? }
+    fn guard(path: str, args: std.json.Value) -> bool fails { AgentError } { AgentMethods.guard(path, args)? }
+    fn names(space: str) -> Vec<str> { AgentMethods.names(space) }
+    fn rest(ms: u64) fails { AgentError } {
+        McpWire.before()?
+        AgentMethods.rest(ms)?
+        McpWire.waited(ms)
+    }
     fn invoke(path: str, args: std.json.Value) -> std.json.Value fails { AgentError } {
         McpWire.before()?
         let result = AgentMethods.invoke(path, args)?
-        McpWire.after(path)
+        McpWire.tell("${path} finished")
         result
     }
 }

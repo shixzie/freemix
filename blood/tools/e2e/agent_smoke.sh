@@ -21,7 +21,7 @@ agent agent search switcher.preview
 check "search hides ungranted writes" "$OUT" 'd["items"] == [] and d["remaining"] == 0 and d["next"] is None'
 agent agent search switcher.preview --all --schema
 check "search --all shows the guards of a write" "$OUT" \
-    '"switch" in d["items"][0]["disabled"] and d["items"][0]["schema"]["write"] is True and {"project", "log", "revision", "retryKey"} <= set(d["items"][0]["schema"]["input"]["required"])'
+    '"switch" in d["items"][0]["disabled"] and d["items"][0]["schema"]["write"] is True and {"project", "log", "revision"} <= set(d["items"][0]["schema"]["input"]["required"]) and "retryKey" in d["items"][0]["schema"]["input"]["properties"]'
 
 agent agent call show.get '{}'
 [ "$CODE" -eq 2 ] || fail "a call without an endpoint exits 2 (got $CODE)"

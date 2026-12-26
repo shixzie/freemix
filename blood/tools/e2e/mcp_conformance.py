@@ -342,7 +342,8 @@ def catalogue():
               and set(hints) == ({"readOnlyHint", "destructiveHint", "idempotentHint"} if row["write"] else {"readOnlyHint"}), hints)
         if row["write"]:
             bound = set(schema["required"])
-            check("%s names what it is bound to" % name, {"project", "retryKey"} <= bound
+            # A program may leave retryKey to its host.
+            check("%s names what it is bound to" % name, "project" in bound and "retryKey" in schema["properties"] and "retryKey" not in bound
                   and ("log" in bound or name.startswith("keys.")), name)
             check("%s is off without its grant" % name, row["enabled"] is False, name)
     for words, method in [("start recording", "recorders.set"), ("lower third", "titles.list"), ("fade to black", "switcher.black")]:
@@ -353,8 +354,8 @@ def catalogue():
     about = tools["tools"][0]["description"]
     open_ = {n for n, r in rows.items() if r["enabled"]}
     check("the description names every namespace that is open", all("tools.%s (" % n.split(".")[0] in about for n in open_)
-          and about.count("\ntools.") - about.count(": Promise<") == len({n.split(".")[0] for n in open_}), about)
-    pinned = [l.rsplit(" // ", 1)[0] for l in about.split("\n") if ": Promise<" in l]
+          and about.count("\ntools.") - about.count("Promise<Show") == len({n.split(".")[0] for n in open_}), about)
+    pinned = [l.rsplit(" // ", 1)[0] for l in about.split("\n") if l.startswith("tools.") and ": Promise<" in l]
     check("its signatures are those of open methods", len(pinned) > 3 and all(p in [rows[n]["signature"] for n in open_] for p in pinned), pinned)
     check("the list of tools stays small", len(json.dumps(tools, ensure_ascii=False).encode()) < 16_384, len(json.dumps(tools)))
     same = s.tool("in", "execute", {"code": "return await search({ query: 'title', limit: 3 })"})["structuredContent"]["result"]
@@ -363,15 +364,29 @@ def catalogue():
     return rows
 
 
-# What a program must not be able to do. None of these may reach a method.
+# What a program must not be able to do. None of these may find anything outside the VM or make a call.
 ESCAPES = [
-    "return process.env;", "return require('fs');", "return globalThis;", "return this;", "return eval('1');",
-    "return (async () => 1)();", "return Function('return 1')();", "return tools.constructor;",
-    "return await fm['show']['get']({});", "const f = tools.show.get; return f;", "return await fetch('http://127.0.0.1');",
-    "import x from 'fs'; return 1;", "while (true) {} return 1;", "for (;;) {} return 1;", "return `${process.pid}`;",
-    "return ({}).__proto__.polluted;", "return [].constructor;", "return new Date();", "const show = fm; return show;",
-    "return await tools.shell.run({cmd:'id'});", "return await tools.show.get({token:'x'});", "class A {} return 1;",
-    "return \"a\".constructor.constructor(\"return 1\")();", "try { throw 1 } catch (e) { return e }", "return /a+/.test('a');",
+    "return process.env;", "return require('fs');", "return require('node:child_process');", "return require('./x.js');", "return eval('1');", "return Function('return 1')();",
+    "return tools.show.get.constructor('return 1')();", "return await fetch('http://127.0.0.1');", "import x from 'fs'; return 1;",
+    "return await import('fs');", "return `${process.pid}`;", "return globalThis.process.env;", "return new WebSocket('ws://127.0.0.1');",
+    "return await tools.shell.run({cmd:'id'});", "return await tools['shell']['run']({cmd:'id'});", "return await tools.show.get({token:'x'});",
+    "return \"a\".constructor.constructor(\"return 1\")();", "return await tools.inputs.get.call(null, { input: '1', role: 'admin' });",
+    "return () => 1;", "return tools.show.get;",
+]
+# What a JavaScript writer expects to work, with its result.
+LANGUAGE = [
+    ("const a = [3, 1, 2]; a.filter(x => x > 1).length", 2),
+    ("let n = 0; for (let i = 0; i < 5; i++) n += i; while (n < 20) n++; n", 20),
+    ("async function f(x) { await sleep(1); return x * 2 } const r = await Promise.all([1, 2].map(f)); r", [2, 4]),
+    ("try { throw new Error('a') } catch (e) { return e.message } finally { }", "a"),
+    ("const { a, ...rest } = { a: 1, b: 2, c: 3 }; return [a, rest, [...new Set([1, 1, 2])]]", [1, {"b": 2, "c": 3}, [1, 2]]),
+    ("class A { constructor(x) { this.x = x } get y() { return this.x + 1 } } new A(1).y", 2),
+    ("switch (3) { case 3: return 'three'; default: return 'no' }", "three"),
+    ("return [3, 1, 2].sort((a, b) => a - b).reduce((s, x) => s + x, '')", "123"),
+    ("JSON.parse(JSON.stringify({ d: /b+/.exec('abbc')[0] }))", {"d": "bb"}),
+    ("typeof Date.now()", "number"),
+    ("[typeof fetch, typeof process, typeof XMLHttpRequest]", ["undefined"] * 3),
+    ("Object.keys(tools).includes('show') && Object.keys(tools.show).includes('get')", True),
 ]
 
 
@@ -381,20 +396,32 @@ def code_mode():
         got = s.tool(n, "execute", {"code": program})
         check("a program is refused: " + program, got["isError"] is True
               and got["structuredContent"]["code"] in (
-                  "invalid_code", "unknown_method", "unknown_field", "invalid_argument", "code_failed"), got)
+                  "invalid_code", "unknown_method", "unknown_field", "invalid_argument", "code_failed", "code_stopped"), got)
         check("nothing ran: " + program, got["structuredContent"]["completed"] == [], got)
-    bomb = "const a='" + "x" * 4000 + "'; const b=a+a+a+a+a+a+a+a; const c=b+b+b+b+b+b+b+b; const d=c+c+c+c+c+c+c+c; const e=d+d+d+d+d+d+d+d; return e;"
-    got = s.tool("bomb", "execute", {"code": bomb})
-    check("a growing text is stopped", got["isError"] and got["structuredContent"]["code"] == "code_limit", str(got)[:400])
+    for n, (program, want) in enumerate(LANGUAGE):
+        got = s.tool("l%d" % n, "execute", {"code": program})
+        check("JavaScript works: " + program, got["structuredContent"].get("result") == want and got["isError"] is False, got)
+    for name, program in [("an endless loop", "while (true) {}"), ("a growing list", "const a = []; for (;;) a.push('x'.repeat(1000) + a.length)"),
+                          ("a loop that catches everything", "for (;;) { try { for (;;) {} } catch {} }"), ("a large result", "return 'x'.repeat(300000)")]:
+        began = time.time()
+        got = s.tool(name, "execute", {"code": program})
+        check(name + " is stopped in words", got["isError"] and got["structuredContent"]["code"] == "code_limit"
+              and time.time() - began < 30, str(got)[:400])
+    got = s.tool("deep", "execute", {"code": "const f = n => f(n + 1) + 1; f(0)"})
+    check("endless recursion is stopped", got["isError"], str(got)[:400])
     got = s.tool("big", "execute", {"code": "return '" + "x" * 66_000 + "';"})
     check("a long program is refused", got["structuredContent"]["code"] in ("too_large", "invalid_argument"), got)
     got = s.tool("nest", "execute", {"code": "return " + "(" * 3000 + "1" + ")" * 3000 + ";"})
-    check("a deep program is refused", got["isError"] is True, got)
-    calls = "".join("const v%d = await tools.show.get({});" % i for i in range(17))
-    got = s.tool("calls", "execute", {"code": calls + "return 1;"})
-    check("seventeen calls are refused", got["isError"] is True and got["structuredContent"]["completed"] == [], got)
-    check("plain values work", s.tool("ok", "execute", {"code": "const a=[3,1,2]; return a.filter(x => x > 1).length;"})
-          ["structuredContent"]["result"] == 2)
+    check("a deep program is an answer, not a crash", isinstance(got["isError"], bool), got)
+    got = s.tool("line", "execute", {"code": "const a = 1;\nconst b = ;"})["structuredContent"]
+    check("a slip is told with its place", got["code"] == "invalid_code" and got["line"] == 2, got)
+    got = s.tool("log", "execute", {"code": "console.log('one', 2); 3"})["structuredContent"]
+    check("console.log comes back", got["logs"] == ["one 2"] and got["result"] == 3, got)
+    got = s.tool("wait", "execute", {"code": "const a = Date.now(); await sleep(300); Date.now() - a"})["structuredContent"]
+    check("sleep takes its time", 290 <= got["result"] < 5000, got)
+    got = s.tool("dry", "execute", {"code": "return 1", "dry": True})["structuredContent"]
+    check("a dry run lists its changes", got["result"] == 1 and got["writes"] == [], got)
+    check("the server is well after all of it", s.tool("ok", "execute", {"code": "1 + 1"})["structuredContent"]["result"] == 2)
     s.close()
 
 
@@ -461,7 +488,7 @@ def answers(rows):
 
 # Reads of things that this show does not have, with the refusal that says so.
 ABSENT = {
-    "medialists.get": "not_found", "pages.get": "invalid_command",
+    "medialists.get": "not_found", "pages.get": "invalid_command", "pages.list": "invalid_command",
     "keys.list": "unavailable",
     "scripts.get": "not_found", "scripts.wat": "not_found", "scripts.try": "not_found",
     "streams.compare": "not_found",
@@ -588,7 +615,8 @@ def load():
               and got["result"]["isError"] is False, got)
     # The daemon ends a session after 15 seconds of rest.
     time.sleep(17)
-    check("a call after a long rest is answered", s.call("rest", "show.get")["isError"] is False)
+    got = s.call("rest", "show.get")
+    check("a call after a long rest is answered", got["isError"] is False, got)
     s.close()
     begun = time.monotonic()
     many = [subprocess.Popen([CLI, "agent", "call", "show.get", "--control", CONTROL], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

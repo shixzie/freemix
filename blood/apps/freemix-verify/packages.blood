@@ -7,7 +7,7 @@ priv fn tier(name: str) -> Tier fails { Invalid } {
     if name.starts_with("freemix-") || name == "freemixd" { return .App }
     if !name.starts_with("freemix.") { fail Invalid { detail: "invalid package ${name}" } }
     match name[8..name.len()] {
-        "types" | "caps" | "capabilities" | "command" | "model" | "protocol" | "ingress" | "observability" | "plugin_api" | "graph" | "catalog" | "install" | "wasm" | "clock" | "color" => .Foundation
+        "types" | "caps" | "capabilities" | "command" | "model" | "protocol" | "ingress" | "observability" | "plugin_api" | "graph" | "catalog" | "install" | "wasm" | "clock" | "color" | "codemode" => .Foundation
         "audio" | "true_peak" | "video" | "scheduler" | "frame" | "playback" | "compositor" | "timecode_ltc" => .Media
         "gpu" | "metal" | "vulkan" => .Gpu
         "io" | "adapter" | "network" | "sip" | "codec" | "devices" | "process" | "confine" | "discovery" | "routing" | "live_source" | "sound_port" => .Io
@@ -138,6 +138,18 @@ priv fn visit(name: str, packages: Map<str, Vec<Edge>>, mut finished: Map<str, b
     finished.insert(name.clone(), true)
 }
 
+/// Edges that the tiers would refuse, each for its own reason.
+priv fn surface(name: str, target: str) -> bool {
+    (name == "freemix.studio_admin" && target == "freemix.transport") ||
+        (name == "freemix.desktop" && target == "freemix.api") ||
+        // The gateway is the HTTP face that serves the web pages; a probe drives an app's own code.
+        (name == "freemix.gateway" && (target == "freemix.webui" || target == "freemix.ui")) ||
+        (name == "freemix-rejoin-probe" && target == "freemix-studio")
+}
+
+/// The vendored script engine. Only its wrapper may link it, so that no program runs without our limits.
+priv fn vendored(name: str, target: str) -> bool { target == "psychoscript" && name == "freemix.codemode" }
+
 priv fn dependencies(packages: Map<str, Vec<Edge>>) fails { Invalid } {
     let finished: Map<str, bool> = Map.new()
     for name in packages.keys_view() {
@@ -145,8 +157,9 @@ priv fn dependencies(packages: Map<str, Vec<Edge>>) fails { Invalid } {
         let edges = packages.lookup(name) ?? Vec.new()
         for edge in edges {
             let target = edge.target.clone()
-            if edge.external {
-                if target.starts_with("freemix") || (!edge.testing && (target == "verify" || from is .Sim)) {
+            if edge.external || vendored(name, target) {
+                let foreign = target.starts_with("freemix") || (target == "psychoscript" && !vendored(name, target))
+                if foreign || (!edge.testing && (target == "verify" || from is .Sim)) {
                     fail Invalid { detail: "forbidden external dependency ${name} -> ${target}" }
                 }
                 continue
@@ -154,13 +167,8 @@ priv fn dependencies(packages: Map<str, Vec<Edge>>) fails { Invalid } {
             if !packages.contains(target) { fail Invalid { detail: "unresolved ${name} -> ${target}" } }
             let to = tier(target)?
             // Keep sim's transitive support packages free of protocol and host imports.
-            let surface = (name == "freemix.studio_admin" && target == "freemix.transport") ||
-                (name == "freemix.desktop" && target == "freemix.api") ||
-                // The gateway is the HTTP face that serves the web pages; a probe drives an app's own code.
-                (name == "freemix.gateway" && (target == "freemix.webui" || target == "freemix.ui")) ||
-                (name == "freemix-rejoin-probe" && target == "freemix-studio")
             if !edge.testing && (name == "freemix.types" || (name == "freemix.caps" && target != "freemix.types") ||
-                (!surface && !allowed(from, to, target))) {
+                (!surface(name, target) && !allowed(from, to, target))) {
                 fail Invalid { detail: "forbidden dependency ${name} -> ${target}" }
             }
         }

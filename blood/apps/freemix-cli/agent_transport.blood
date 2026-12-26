@@ -319,7 +319,7 @@ priv fn agent_on_link(access: AgentAccess, spec: AgentSpec, args: std.json.Value
     snapshot: freemix.protocol.SnapshotMessage, token: str, owner: str)
     -> std.json.Value needs { AgentLinks, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { AgentError } {
     // The most that one call sends: what a change reads first, and the change.
-    let price: u64 = match plan { .Snapshot | .Outputs | .Console => 0, .Ask(_) => 1, .Change(_) => 2, .Page(_) => 8 }
+    let price: u64 = match plan { .Snapshot | .Outputs | .Levels | .Console => 0, .Ask(_) => 1, .Change(_) => 2, .Page(_) => 8 }
     let priced = try agent_pace(mut link, price)
     let fd = std.os.from_raw(link.raw)
     let done: Result<std.json.Value, AgentError> = match priced {
@@ -346,6 +346,7 @@ priv fn agent_answer(fd: std.os.Fd, mut wire: RemoteWire, access: AgentAccess, s
             let reports = agent_sample(fd, mut wire, server, until)?
             AgentReply { revision: snapshot.revision, data: if spec.path == "streams.compare" { agent_value(agent_stream_compared(args, snapshot, reports)?)? } else { agent_output_data(snapshot, reports)? } }
         },
+        .Levels => AgentReply { revision: snapshot.revision, data: agent_listen(fd, mut wire, server, args, until)? },
         .Ask(request) => {
             let first = agent_read_page(fd, mut wire, server, spec.path, args, id, request, snapshot.revision, until)?
             if spec.path == "scripts.try" { agent_trial_wait(fd, mut wire, server, args, id, first, snapshot.revision, until)? } else { move first }

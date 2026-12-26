@@ -1,0 +1,24 @@
+--- a/src/vm/ops.blood
++++ b/src/vm/ops.blood
+@@ -1432,6 +1432,10 @@
+                 vm_gc_if_needed(mut vm)
+                 if vm.has_fatal { return .None }
+             }
++        }
++        if str_len_utf16(vm.strs, ia) + str_len_utf16(vm.strs, ib) > MAX_STRING_LEN {
++            vm_throw_range(mut vm, "Invalid string length")
++            return .None
+         }
+         if !vm_check_str_limit(mut vm) { return .None }
+         return .Some(val_str(str_concat(mut vm.strs, ia, ib)))
+@@ -1492,6 +1496,10 @@
+                 vm_gc_if_needed(mut vm)
+                 if vm.has_fatal { return .None }
+             }
++        }
++        if str_len_utf16(vm.strs, ia) + str_len_utf16(vm.strs, ib) > MAX_STRING_LEN {
++            vm_throw_range(mut vm, "Invalid string length")
++            return .None
+         }
+         if !vm_check_str_limit(mut vm) { return .None }
+         return .Some(val_str(str_concat(mut vm.strs, ia, ib)))

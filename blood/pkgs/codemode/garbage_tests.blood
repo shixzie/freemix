@@ -1,0 +1,29 @@
+namespace freemix.codemode
+
+/// Built-ins that wait for a callback, in the middle of which memory runs short.
+priv const GC: [(str, str); 12] = [
+    ("Uint8Array.from([1,2,3], (v, j) => { if (j == 0) churn(); return v * 10 }).length", "3"),
+    ("JSON.parse('{\"a\":[1,2]}', (k, v) => { churn(); return v })", "{\"a\":[1,2]}"),
+    ("(() => { const { a, ...rest } = { a: 1, b: { n: 1 }, get c() { churn(); return 2 } }; return rest })()", "{\"b\":{\"n\":1},\"c\":2}"),
+    ("Object.groupBy((function* () { churn(); yield 1; churn(); yield 2 })(), x => x % 2 ? 'odd' : 'even')", "{\"odd\":[1],\"even\":[2]}"),
+    ("[...new Map((function* () { yield ['a', { n: 1 }]; churn(); yield ['b', { n: 2 }]; churn() })())]", "[[\"a\",{\"n\":1}],[\"b\",{\"n\":2}]]"),
+    ("await (async () => { const out = []; for await (const x of (function* () { churn(); yield 1; churn(); yield 2 })()) out.push(x); return out })()", "[1,2]"),
+    ("'x'.concat({ toString() { churn(); return 'a' + 1 } }, { toString() { churn(); return 'b' + 2 } })", "\"xa1b2\""),
+    ("[1,2,3].map(v => { churn(); return { v } })", "[{\"v\":1},{\"v\":2},{\"v\":3}]"),
+    ("[3,1,2].map(n => ({ n })).sort((a, b) => { churn(); return a.n - b.n })", "[{\"n\":1},{\"n\":2},{\"n\":3}]"),
+    ("await Promise.all([1,2].map(async v => { const r = await tools.show.get({ v }); churn(); return r }))", "[{\"program\":\"cam1\",\"cues\":[1,2,3]},{\"program\":\"cam1\",\"cues\":[1,2,3]}]"),
+    ("Array.from({ length: 65537 }, (_, i) => i).map(x => x * 2)[65536]", "131072"),
+    ("await Array.fromAsync([1, 2], async (v) => { churn(); return { v } })", "[{\"v\":1},{\"v\":2}]"),
+]
+
+test "codemode: no built-in loses a value when a callback makes garbage" {
+    provide { std.sys.Clock.Test } {
+        for n in [300u64, 2_000, 6_000, 30_000] {
+            for (code, want) in GC {
+                let whole = "const churn = () => { for (let i = 0; i < ${n}; i++) { const t = { i, s: 'x' + i } } }; return ${code}"
+                let (report, _) = drive(whole, Limits { steps: 50_000_000, objects: 1_000_000 }, false)
+                assert report.fault.is_none() && report.result == want
+            }
+        }
+    }
+}

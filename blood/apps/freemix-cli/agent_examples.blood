@@ -138,7 +138,7 @@ priv fn agent_example(spec: AgentSpec) -> std.json.Value {
             continue
         }
         if extra.get_view(p.name) is .Some(value) { out.push(p.name, value.clone()) }
-        else if !p.optional { out.push(p.name, agent_example_value(p)) }
+        else if !p.optional || p.name == "retryKey" { out.push(p.name, agent_example_value(p)) }
     }
     out.finish()
 }

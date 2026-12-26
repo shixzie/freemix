@@ -148,6 +148,7 @@ adapter_daemon.sh	freemixd,freemix-cli	-	900	IN-002,OR-008	network-inputs	check	
 adapter_load.sh	freemixd,freemix-cli,freemix-adapter-uvc	-	530	IN-002	network-inputs	check	quiet
 output_load.sh	freemixd,freemix-cli,freemix-adapter-decklink	-	480	OR-008	network-inputs	check	quiet
 agent_show.sh	freemixd,freemix-cli	mediamtx	900	-	agents	check	-
+agent_rundown.sh	freemixd,freemix-cli	mediamtx	900	-	agents	check	-
 archived_daemon.sh	freemixd,freemix-cli	-	900	IN-030	titles	check	-
 bus_rack_daemon.sh	freemixd,freemix-cli	dbus,pipewire,pipewire-pulse,wireplumber,pulseaudio-utils	900	AU-002	audio	check	-
 ceiling_daemon.sh	freemixd,freemix-cli	-	900	AU-005	audio	check	-

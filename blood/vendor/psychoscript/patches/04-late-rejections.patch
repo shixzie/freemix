@@ -1,0 +1,10 @@
+--- a/src/runtime.blood
++++ b/src/runtime.blood
+@@ -306,6 +306,7 @@
+     if !rt.active_vm.program_done && rt_has_pending(rt.active_vm) {
+         return rt_suspend(mut rt)
+     }
++    prom_collect_unhandled(mut rt.active_vm)
+     if rt.is_session {
+         return rt_unwrap_session_promise(mut rt)
+     }

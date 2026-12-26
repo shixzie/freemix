@@ -22,17 +22,29 @@ priv struct AgentError {
     @std.Json(omit_empty: true) expected: Option<str> = .None
     @std.Json(omit_empty: true) found: Option<str> = .None
     completed: Vec<std.json.Value> = []
+    /// Changes of a program without a receipt: `unknown` was sent, `not_sent` was not.
+    @std.Json(omit_empty: true) pending: Vec<CodePending> = []
+    /// The line of the program.
+    @std.Json(omit_empty: true) line: Option<u64> = .None
+    /// What the program printed.
+    @std.Json(omit_empty: true) logs: Vec<str> = []
 }
 
 priv fn agent_error(code: str, message: str) -> AgentError {
     AgentError { code: code.clone(), message: message.clone() }
 }
 
-/// `check` validates a method, grant and argument names before any code runs.
-/// Returns true for a write. `invoke` validates the values and permissions too.
 priv service AgentMethods {
-    fn check(path: str, fields: Vec<str>) -> bool fails { AgentError }
+    /// Whether the method is a change. Refuses an unknown or disabled method and
+    /// unknown fields; with `whole`, missing ones too.
+    fn check(path: str, fields: Vec<str>, whole: bool) -> bool fails { AgentError }
+    /// Everything that `invoke` checks before it sends. True for a change.
+    fn guard(path: str, args: std.json.Value) -> bool fails { AgentError }
     fn invoke(path: str, args: std.json.Value) -> std.json.Value fails { AgentError }
+    /// The namespaces that this launch may use, or the methods in one of them.
+    fn names(space: str) -> Vec<str>
+    /// Waits, and fails when the request no longer stands.
+    fn rest(ms: u64) fails { AgentError }
 }
 
 /// The only capability needed by the stdio protocol adapter.

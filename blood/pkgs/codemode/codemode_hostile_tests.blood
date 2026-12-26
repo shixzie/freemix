@@ -1,0 +1,85 @@
+namespace freemix.codemode
+
+@overflow(wrap)
+priv fn hostile_next(mut s: u64) -> u64 {
+    s ^= s << 13
+    s ^= s >> 7
+    s ^= s << 17
+    s
+}
+
+@overflow(wrap)
+priv fn hostile_seed(n: u64) -> u64 { (n + 1) * 0x9e37_79b9_7f4a_7c15 }
+
+priv fn hostile_limits() -> Limits { Limits { steps: 100_000, heap_bytes: 4_194_304, objects: 50_000, calls: 50 } }
+
+priv const PIECES: [str; 24] = [
+    "await tools.cues.add({n: 1})", "for (const x of [1, 2, 3])", "{", "}", "(", ")", "return ", "function* g() { yield 1 }", "class A { x = 1 }", "`a\u{24}{1}b`",
+    "/(a+)+$/.test('aaaa')", "=> ", "[...'abc']", "try {", "} catch (e) {", "new Map([[1, 2]])", "'x'.repeat(1e9)", "\u{1f600}", "\n", ";", "x", "= 1", "Promise.all([", "])",
+]
+
+/// Pieces of programs in any order: most are refused by the parser, some run.
+priv fn hostile_source(seed: u64) -> str {
+    let s = hostile_seed(seed)
+    let out = ""
+    for _ in 0..1 + hostile_next(mut s) % 10 { out.push(PIECES[hostile_next(mut s) % 24]) }
+    out
+}
+
+test "codemode: hostile: 24000 sources end with an answer or a word" {
+    provide { std.sys.Clock.Test } {
+        let good: u64 = 0
+        for i in 0..24_000u64 {
+            let code = if i % 2 == 0 { ps.fuzz_gen_hostile_js(i) } else { hostile_source(i) }
+            let (report, _) = drive(code, hostile_limits(), false)
+            match report.fault {
+                .None => good += 1
+                .Some(f) => { assert f.error != "" && f.error != "held" }
+            }
+        }
+        // The seeds are fixed, so this only says that the test does run programs too.
+        assert good > 200
+    }
+}
+
+test "codemode: hostile: 24000 damaged saved programs are refused" {
+    provide { std.sys.Clock.Test, Script } {
+        let run = start("const m = new Map([[1, 'a']]); for (let i = 0; i < 9; i++) { await tools.cues.add({ i }) } return [...m]", Limits {})
+        let saved = run.save()?
+        assert load(saved, Limits {})?.waiting().len() == 1
+        for i in 0..24_000u64 {
+            let s = hostile_seed(i)
+            let bytes = saved.clone()
+            let at = hostile_next(mut s) % bytes.len()
+            if i % 4 == 0 {
+                bytes.truncate(at)
+            } else {
+                bytes[at] = ((bytes[at].to_u64() + 1 + hostile_next(mut s) % 255) & 255).to_u8()
+            }
+            assert (try load(bytes, Limits {})) is .Err(_)
+        }
+    }
+}
+
+test "codemode: hostile: recursion through every callback ends in words, not in the stack" {
+    provide { std.sys.Clock.Test } {
+        for code in [
+            "const o = { get a() { return o.a } }; o.a",
+            "const o = { set a(v) { o.a = v } }; o.a = 1",
+            "const o = { toString() { return o + '' } }; o + ''",
+            "const o = { valueOf() { return +o } }; +o",
+            "const o = { toJSON() { return JSON.stringify(o) } }; JSON.stringify(o)",
+            "const o = { [Symbol.iterator]: () => ({ next() { return [...o] } }) }; [...o]",
+            "function* g() { for (const x of g()) yield x } [...g()]",
+            "async function* g() { for await (const x of g()) yield x } for await (const x of g()) {}",
+            "class A { constructor() { new B() } } class B extends A {} new B()",
+            "const f = () => [2, 1].sort(f); f()",
+            "const f = () => 'a'.replace(/a/, f); f()",
+            "const f = async n => { await Promise.all([1].map(() => f(n + 1))) }; await f(0)",
+            "let o = {}; for (let i = 0; i < 100000; i++) o = { o }; structuredClone(o)",
+        ] {
+            let (report, _) = drive(code, Limits {}, false)
+            assert word_of(report) == "range_error"
+        }
+    }
+}

@@ -1,0 +1,84 @@
+namespace freemix_cli_main
+
+// `wait_for`: repeats one read until one field of its answer is as wanted. The
+// deadline is counted from the call.
+
+priv const CODE_WAIT_HELP: str = "wait_for({ read: string, args?: object, field: string, is|not|above|below: value, timeoutMs?: number, everyMs?: number }): Promise<the read's answer>"
+priv const CODE_WAIT_MS: i64 = 30_000
+priv const CODE_WAIT_EVERY_MS: i64 = 500
+
+priv struct CodeWait {
+    read: str
+    args: std.json.Value
+    field: str
+    /// is, not, above or below
+    test_of: str
+    want: std.json.Value
+    timeout_ms: i64
+    every_ms: i64
+}
+
+priv fn code_wait_bad(message: str) -> AgentError { AgentError { hint: .Some(CODE_WAIT_HELP), ..agent_error("invalid_argument", message) } }
+
+priv fn code_wait_number(input: std.json.Value, name: str, low: i64, high: i64, plain: i64) -> i64 fails { AgentError } {
+    let .Some(value) = input.get_view(name) else { return plain }
+    let n = value.as_i64() ?? -1
+    if n < low || n > high { fail code_wait_bad("wait_for: ${name} is a whole number from ${low} to ${high}.") }
+    n
+}
+
+priv fn code_wait_of(input: std.json.Value) -> CodeWait fails { AgentError } {
+    let .Object { keys, values } = input else { fail code_wait_bad("wait_for takes one object.") }
+    let test_of = ""
+    let want: std.json.Value = .Null
+    for i in 0..keys.len() {
+        match keys.get(i) {
+            "read" | "args" | "field" | "timeoutMs" | "everyMs" => {},
+            "is" | "not" | "above" | "below" => {
+                if test_of != "" { fail code_wait_bad("wait_for takes one of is, not, above and below.") }
+                test_of = keys.get(i).clone()
+                want = values.get(i).clone()
+            },
+            _ => fail code_wait_bad("wait_for has no such field."),
+        }
+    }
+    if test_of == "" { fail code_wait_bad("wait_for needs one of is, not, above and below.") }
+    let read = mcp_text(input, "read") ?? ""
+    let field = mcp_text(input, "field") ?? ""
+    if read == "" || field == "" { fail code_wait_bad("wait_for needs read, such as \"show.get\", and field, such as \"program\" or \"items.0.live\".") }
+    CodeWait {
+        // Copied from a call, the method may still have its root.
+        read: agent_bare(read), args: input.get("args") ?? std.json.object().finish(), field, test_of, want,
+        timeout_ms: code_wait_number(input, "timeoutMs", 0, CODE_WALL_MS, CODE_WAIT_MS)?,
+        every_ms: code_wait_number(input, "everyMs", 100, 60_000, CODE_WAIT_EVERY_MS)?,
+    }
+}
+
+/// `items.0.live` in an answer. What is not there is null.
+priv fn code_field(answer: std.json.Value, field: str) -> std.json.Value {
+    let at = answer.clone()
+    for part in field.split(".") {
+        let next: std.json.Value = if at.is_array() {
+            if part == "length" { std.json.Value.from_u64(at.len()) }
+            else { at.at(std.num.parse_u64(part) ?? at.len()) ?? .Null }
+        } else { at.get(part) ?? .Null }
+        at = move next
+    }
+    at
+}
+
+/// Numbers and whole numbers written as text are the same here, as the show has both.
+priv fn code_plain(value: std.json.Value) -> str { value.as_str() ?? value.encode() }
+
+priv fn code_met(w: CodeWait, got: std.json.Value) -> bool {
+    if w.test_of is "is" | "not" {
+        let same = got.is_null() == w.want.is_null() && code_plain(got) == code_plain(w.want)
+        return same == (w.test_of == "is")
+    }
+    if got.is_null() { return false }
+    // lint-ignore silent_catch -- what is no number is neither above nor below, so the wait goes on to its deadline
+    let a = std.num.parse_f64(code_plain(got)) catch { _ => return false }
+    // lint-ignore silent_catch -- what is no number is neither above nor below, so the wait goes on to its deadline
+    let b = std.num.parse_f64(code_plain(w.want)) catch { _ => return false }
+    if w.test_of == "above" { a > b } else { a < b }
+}

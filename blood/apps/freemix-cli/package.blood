@@ -9,6 +9,7 @@ Package {
         Dep { name: "freemix.types" }
         Dep { name: "freemix.catalog" }
         Dep { name: "freemix.catalog_files", caps: [.Fs, .Process] }
+        Dep { name: "freemix.codemode" }
         Dep { name: "freemix.color" }
         Dep { name: "freemix.model" }
         Dep { name: "freemix.command" }

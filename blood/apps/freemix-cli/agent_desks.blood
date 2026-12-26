@@ -45,7 +45,7 @@ priv fn agent_planned(spec: AgentSpec, args: std.json.Value, id: str) -> AgentPl
             let .Some(.SurfaceDeskRequest(keyed)) = agent_keyed(.SurfaceDeskRequest(req.clone()), key) else { fail keyless }
             .Page(.Surface(keyed))
         }
-        .Change(_) | .Console | .Page(_) | .Snapshot | .Outputs => plan.clone(),
+        .Change(_) | .Console | .Page(_) | .Snapshot | .Outputs | .Levels => plan.clone(),
     }
 }
 

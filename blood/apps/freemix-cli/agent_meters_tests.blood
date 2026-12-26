@@ -1,0 +1,68 @@
+namespace freemix_cli_main
+
+priv fn ml_channel(peak: u32, rms: u32) -> freemix.protocol.AudioMeterChannel { freemix.protocol.AudioMeterChannel { peak_millionths: peak, rms_millionths: rms } }
+
+priv fn ml_sample(server: freemix.protocol.ServerIdentity, sequence: u64, master: u32, strip: u32) -> freemix.protocol.AudioMetersMessage {
+    freemix.protocol.AudioMetersMessage {
+        server: server.clone(), sequence, frame: sequence, start_sample: 0, end_sample: 960,
+        master: [ml_channel(master, master / 2), ml_channel(1_000, 1_000)],
+        inputs: [
+            freemix.protocol.InputAudioMeters { input: freemix.protocol.WireInputId { value: 2 }, channels: [ml_channel(strip, strip)] },
+            freemix.protocol.InputAudioMeters { input: freemix.protocol.WireInputId { value: 3 }, channels: [ml_channel(0, 0)] },
+        ],
+        monitor: .None,
+    }
+}
+
+priv fn ml_server() -> freemix.protocol.ServerIdentity { freemix.control.ControlConfig.default_server() }
+
+test "agent meters: the highest of the blocks counts, and silence is null" {
+    let heard = AgentHeard {}
+    let blocks: Vec<(u64, u32, u32)> = [(1, 100_000, 500_000), (2, 1_000_000, 10_000), (2, 4_000_000, 4_000_000), (3, 10_000, 10_000)]
+    for (at, master, strip) in blocks {
+        agent_hear(mut heard, ml_sample(ml_server(), at, master, strip))
+    }
+    let all = agent_levels(heard, .None)?.encode()
+    std.r#test.assert_eq("levels", all, "{\"peak_millidb\":0,\"rms_millidb\":-6021,\"blocks\":3,\"strips\":[{\"input\":\"2\",\"peak_millidb\":-6021,\"rms_millidb\":-6021},{\"input\":\"3\",\"peak_millidb\":null,\"rms_millidb\":null}]}")
+    assert agent_levels(heard, .Some(2))?.encode() == "{\"peak_millidb\":-6021,\"rms_millidb\":-6021,\"blocks\":3,\"strips\":[]}"
+    assert (try agent_levels(heard, .Some(9))) is .Err(e) && e.code == "not_found"
+    assert (try agent_levels(AgentHeard {}, .None)) is .Err(e) && e.code == "unavailable" && e.retryable
+}
+
+priv struct MlTelling { text: str = "", count: u64 = 0, asked: u64 = 0 }
+
+/// A daemon that tells levels whenever it has nothing else to say.
+priv layer MlLevels: DtDaemon needs { DtDaemon } {
+    let left: std.sync.Mutex<MlTelling> = std.sync.Mutex.new(MlTelling {})
+    fn take(max: u64) -> Option<Vec<u8>> {
+        let own = DtDaemon.take(max)
+        if own is .Some(bytes) && !bytes.is_empty() { return .Some(bytes.clone()) }
+        left.with { mut s =>
+            if s.text.is_empty() {
+                // Between two levels there is nothing to read.
+                s.asked += 1
+                if s.asked % 4 != 0 { return .None }
+                s.count += 1
+                s.text = dt_line(.AudioMeters(ml_sample(ml_server(), s.count, 100_000, 10_000)))
+            }
+            let n = std.num.min<u64>(max, s.text.len())
+            let out = std.bytes.of_str(s.text[0..n])
+            s.text = s.text[n..].clone()
+            .Some(out)
+        }
+    }
+    ..
+}
+
+test "agent meters: a program waits for a level, and is told when nothing is mixed" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        provide { MlLevels } {
+            let got = agt_ok(agt_call("mixer.meters", "{\"input\":\"2\",\"listen_ms\":100}")?)?
+            assert got.get("peak_millidb")?.encode() == "-40000"
+            let met = agt_ok(agt_code("const m = await wait_for({ read: 'mixer.meters', args: { listen_ms: 50 }, field: 'peak_millidb', above: -30000, timeoutMs: 5000 }); return m.strips.length")?)?
+            assert met.get("result")?.encode() == "2"
+        }
+        let none = agt_call("mixer.meters")?
+        assert none.exit_code == 1u8 && none.stderr.contains("\"unavailable\"") && none.stderr.contains("mixes no sound")
+    }
+}

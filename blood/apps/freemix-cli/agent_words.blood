@@ -41,6 +41,7 @@ priv fn agent_synonyms(word: str) -> Vec<str> {
         "multiviewer" | "gallery" | "monitor" => ["multiview."],
         "delay" | "timeshift" => ["delay"],
         "iso" | "isolated" => ["iso."],
+        "meter" | "meters" | "levels" | "vu" | "peak" | "silent" => ["mixer.meters"],
         "aux" | "bus" => ["mixes.", "aux"],
         "countdown" | "timer" | "stopwatch" | "clock" => ["clocks."],
         "whiteboard" | "annotate" | "draw" | "drawing" | "arrow" => ["telestrator."],

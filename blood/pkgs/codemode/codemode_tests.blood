@@ -1,0 +1,263 @@
+namespace freemix.codemode
+
+/// A host with a few answers. `cues.add` is a write, so it is held.
+priv layer Script: Tools {
+    fn now(call: Call) -> Reply { script_reply(call) }
+    fn keys(path: str) -> Vec<str> { if path == "" { ["show", "mixer"].to_vec() } else { ["get"].to_vec() } }
+}
+
+priv fn script_reply(call: Call) -> Reply {
+    match call.path {
+        "show.get" => .Value { json: "{\"program\":\"cam1\",\"cues\":[1,2,3]}" }
+        "echo.back" | "search" => .Value { json: call.input.clone() }
+        "show.fail" => .Refused { code: "not_found", message: "There is no show." }
+        "cues.add" | "cues.refuse" | "wait_for" => .Hold
+        "big.read" => .Value { json: std.json.encode("x".repeat(100_000)) }
+        _ => .Refused { code: "unknown_method", message: "There is no ${call.path}. Did you mean show.get?" }
+    }
+}
+
+/// What the host says to a held call.
+priv fn held_reply(call: Call) -> Reply {
+    match call.path {
+        "cues.add" => .Value { json: "{\"added\":${call.input}}" }
+        "cues.refuse" => .Refused { code: "conflict", message: "Somebody else changed it." }
+        "sleep" => .Value { json: "null" }
+        "wait_for" => .Value { json: "true" }
+        _ => script_reply(call)
+    }
+}
+
+/// Runs to the end. With `saving`, every stop is written to bytes and read back first.
+priv fn drive(code: str, limits: Limits, saving: bool) -> (Report, Vec<str>) needs { std.sys.Clock } {
+    let sent: Vec<str> = []
+    let run = provide { Script } { start(code, limits) }
+    let turns: u64 = 0
+    while run.report().is_none() && turns < 5_000 {
+        turns += 1
+        if saving {
+            let bytes = try { run.save()? } catch { BadState { reason } => return (failed(Fault { error: "save", message: reason }, []), sent) }
+            run = try { load(bytes, limits)? } catch { BadState { reason } => return (failed(Fault { error: "load", message: reason }, []), sent) }
+        }
+        let first = run.waiting()[0].call.clone()
+        sent.push("${first.id} ${first.path} ${first.input}")
+        provide { Script } { let _ = run.answer(first.id, held_reply(first)) }
+    }
+    (run.report() ?? failed(Fault { error: "held", message: "" }, []), sent)
+}
+
+priv fn told(code: str) -> str needs { std.sys.Clock } {
+    let (report, _) = drive(code, Limits {}, false)
+    match report.fault {
+        .None => "${report.result} refused ${report.refused.len()} logs ${report.logs.len()}"
+        .Some(f) => "${f.error} ${f.line}:${f.column} [${f.code}] ${f.message} / ${f.hint}"
+    }
+}
+
+/// The word of the failure, or "ok".
+priv fn word_of(report: Report) -> str { match report.fault { .None => "ok", .Some(f) => f.error.clone() } }
+
+priv fn ended(run: Run) -> Report { run.report() ?? failed(Fault { error: "held", message: "" }, []) }
+
+/// Result, or the word of the failure and its place.
+priv fn brief(code: str) -> str needs { std.sys.Clock } {
+    let (report, _) = drive(code, Limits {}, false)
+    match report.fault {
+        .None => report.result.clone()
+        .Some(f) => "${f.error} ${f.line}:${f.column}"
+    }
+}
+
+test "codemode: programs as models write them give their result" {
+    let cases: [(str, str); 18] = [
+        ("tools.show.get({})", "{\"program\":\"cam1\",\"cues\":[1,2,3]}"),
+        ("const s = await fm.show.get({}); s.cues.length", "3"),
+        ("const s = await tools.show.get(); return s.cues.map(c => c * 2)", "[2,4,6]"),
+        ("return await tools.echo.back({ x: tools.show.get({}) })", "{\"x\":{\"program\":\"cam1\",\"cues\":[1,2,3]}}"),
+        ("await search({ q: 'cue' })", "{\"q\":\"cue\"}"),
+        ("await tools.search({ q: 'cue' })", "{\"q\":\"cue\"}"),
+        ("Object.keys(tools)", "[\"show\",\"mixer\"]"),
+        ("(await tools.big.read({})).length", "100000"),
+        ("await sleep(50); 1", "1"),
+        ("await new Promise(r => setTimeout(r, 50)); 2", "2"),
+        ("let on = 0; const t = setTimeout(() => { on = 1 }, 5); clearTimeout(t); await sleep(9); on", "0"),
+        ("const f = async () => 3\nawait f()", "3"),
+        ("const r = await Promise.allSettled([tools.show.get({}), tools.show.fail({})]); r.map(x => x.status)", "[\"fulfilled\",\"rejected\"]"),
+        ("try { await tools.show.fail({}) } catch (e) { return e.message }", "\"There is no show.\""),
+        ("try { await tools.cues.refuse({}) } catch (e) { return e instanceof Error }", "true"),
+        ("return undefined", "null"),
+        ("({ a: 1, b: undefined, d: new Date(0) })", "{\"a\":1,\"d\":\"1970-01-01T00:00:00.000Z\"}"),
+        ("return '9007199254740993'", "\"9007199254740993\""),
+    ]
+    provide { std.sys.Clock.Test } {
+        for case in cases { assert brief(case.0) == case.1 }
+    }
+}
+
+test "codemode: a failure is a word and a place in the program as it was written" {
+    let cases: [(str, str); 15] = [
+        ("let x = ;", "syntax_error 1:9"),
+        ("const a = 1;\nconst b = a.b.c;", "type_error 2:11"),
+        ("let a = 1;\nthrow new Error('mine')", "uncaught 2:7"),
+        ("nothing + 1", "reference_error 1:1"),
+        ("const a = 1;\n  nothing", "reference_error 2:3"),
+        ("await tools.show.fail({})", "call_failed 1:7"),
+        ("// only a remark", "syntax_error 1:1"),
+        ("await tools.cues.refuse({})", "call_failed 1:1"),
+        ("tools.show.fail({}); return 2", "not_awaited 0:0"),
+        ("tools.cues.refuse({}); return 5", "not_awaited 0:0"),
+        ("setTimeout(() => { throw new Error('t') }, 5); 1", "not_awaited 0:0"),
+        ("await new Promise(() => {})", "never_settles 0:0"),
+        ("return () => 1", "type_error 0:0"),
+        ("} evil(); {", "syntax_error 1:1"),
+        ("return await tools.echo.back({ x: tools.cues.add({}) })", "type_error 1:14"),
+    ]
+    provide { std.sys.Clock.Test } {
+        for case in cases { assert brief(case.0) == case.1 }
+        assert told("await tools.cues.refuse({})").contains("[conflict] Somebody else changed it.")
+        assert told("throw 'text'").contains("Uncaught \"text\"")
+        assert told("throw { a: 1 }").contains("{\"a\":1}")
+        assert told("await tools.shows.get({})").contains("[unknown_method] There is no shows.get. Did you mean show.get?")
+    }
+}
+
+test "codemode: a limit ends the program in words and no try can catch it" {
+    let small = Limits { steps: 100_000, heap_bytes: 4_194_304, objects: 50_000, result_bytes: 1_000, calls: 5, source_bytes: 2_000 }
+    let cases: [(str, str); 8] = [
+        ("while (true) {}", "step_limit"),
+        ("try { while (true) {} } catch { return 1 } finally { while (true) {} }", "step_limit"),
+        ("const a = []; for (let i = 0; i < 9000; i++) a.push('x'.repeat(1000) + i)", "heap_limit"),
+        ("return 'x'.repeat(2000)", "result_limit"),
+        ("for (;;) await tools.show.get({})", "call_limit"),
+        ("for (;;) { try { await tools.cues.add({}) } catch { } }", "call_limit"),
+        ("const f = n => f(n + 1) + 1; f(0)", "range_error"),
+        ("let s = 'a'; for (;;) s += s", "heap_limit"),
+    ]
+    provide { std.sys.Clock.Test } {
+        for case in cases {
+            let (report, _) = drive(case.0, small, false)
+            assert word_of(report) == case.1
+            if report.fault is .Some(f) { assert !f.message.contains("Limits::") }
+        }
+        let (long, _) = drive("//${"x".repeat(2_000)}", small, false)
+        assert word_of(long) == "syntax_error"
+        // What was used before a save still counts after it.
+        let (once, _) = drive("for (let k = 0; k < 1; k++) { for (let i = 0; i < 40000; i++) {} await sleep(1) }", small, true)
+        assert word_of(once) == "ok"
+        let (saved, _) = drive("for (let k = 0; k < 4; k++) { for (let i = 0; i < 40000; i++) {} await sleep(1) }", small, true)
+        assert word_of(saved) == "step_limit"
+    }
+}
+
+/// `sent|open` of the journal and the report: every call a program started has to be in one of them.
+priv fn account(code: str, limits: Limits) -> str needs { std.sys.Clock } {
+    let (report, sent) = drive(code, limits, false)
+    let line = ""
+    for s in sent { line.push("${s};") }
+    line.push("|")
+    for o in report.open { line.push("${o.call.id} ${o.call.path} ${o.shown};") }
+    line.push(match report.fault { .None => "|ok", .Some(f) => "|${f.error}" })
+    line
+}
+
+test "codemode: every call that a program started is answered or named when it ends" {
+    let short = Limits { steps: 50_000 }
+    provide { std.sys.Clock.Test } {
+        assert account("tools.cues.add({ n: 1 })", short) == "1 cues.add {\"n\":1};||ok"
+        assert account("tools.cues.add({ n: 1 }); tools.cues.add({ n: 2 }); return 1", short) == "1 cues.add {\"n\":1};2 cues.add {\"n\":2};||ok"
+        assert account("tools.cues.add({ n: 1 }); throw new Error('x')", short) == "1 cues.add {\"n\":1};||uncaught"
+        assert account("await Promise.all([tools.cues.refuse({}), tools.cues.add({})])", short) == "1 cues.refuse {};2 cues.add {};||call_failed"
+        assert account("await Promise.race([sleep(1), tools.cues.add({})])", short) == "1 sleep 1;2 cues.add {};||ok"
+        // The limit comes before the host has seen the call.
+        assert account("tools.cues.add({}); while (true) {}", short) == "|1 cues.add false;|step_limit"
+        // The limit comes while a call that the host has seen is open, and a new one is made.
+        assert account("const p = tools.cues.add({}); tools.cues.add({}); await p; tools.cues.a({}); wait_for({}); while (true) {}", short) ==
+            "1 cues.add {};|2 cues.add true;4 wait_for false;|step_limit"
+    }
+}
+
+test "codemode: a held program can be stopped from outside" {
+    provide { std.sys.Clock.Test, Script } {
+        let run = start("console.log('a'); await tools.cues.add({}); return 1", Limits {})
+        assert run.report().is_none()
+        run.stop("cancelled", "Somebody pressed stop.")
+        let report = ended(run)
+        assert word_of(report) == "cancelled"
+        assert report.open.len() == 1 && report.open[0].shown
+        assert run.waiting().is_empty()
+        assert !run.answer(1, .Value { json: "1" })
+        // Ended for good.
+        run.stop("other", "")
+        assert word_of(ended(run)) == "cancelled"
+    }
+}
+
+test "codemode: a sleep keeps its deadline over a save and a load" {
+    provide { std.sys.Clock.Test, Script } {
+        let run = start("await sleep(5000); 1", Limits {})
+        let first = run.waiting()[0].until_ms ?? 0
+        assert first == run.waiting()[0].since_ms + 5_000
+        std.sys.Clock.sleep(std.time.millis(3_000))
+        let again = load(run.save()?, Limits {})?
+        assert again.waiting()[0].until_ms == .Some(first)
+    }
+}
+
+/// A dry run is the host's: it answers a write with what it would do, and nothing is held.
+priv layer Dry: Tools {
+    fn now(call: Call) -> Reply {
+        if call.path.starts_with("cues.") { return .Value { json: "{\"dry\":true,\"would\":${std.json.encode(call.path)}}" } }
+        script_reply(call)
+    }
+    fn keys(_path: str) -> Vec<str> { [] }
+}
+
+test "codemode: a dry run is a host that holds no write" {
+    provide { std.sys.Clock.Test, Dry } {
+        let run = start("const r = await tools.cues.add({}); return r.would", Limits {})
+        assert ended(run).result == "\"cues.add\""
+    }
+}
+
+test "codemode: time and chance come from the host's clock" {
+    provide { std.sys.Clock.Test } {
+        let code = "[Date.now(), Math.random(), Math.random(), crypto.randomUUID()]"
+        let first = provide { std.sys.Clock.Test } { brief(code) }
+        let second = provide { std.sys.Clock.Test } { brief(code) }
+        assert first == second
+    }
+}
+
+test "codemode: nothing outside the tools can be reached" {
+    provide { std.sys.Clock.Test } {
+        for name in ["fetch", "fs", "env", "exec", "http", "process", "time", "zip", "Response", "WebAssembly", "Deno", "Bun"] {
+            assert brief("typeof ${name}") == "\"undefined\""
+        }
+        for code in ["await import('fs')", "require('node:child_process')", "eval('1')", "new Function('return 1')()", "(() => {}).constructor('return 1')()",
+            "tools.show.get.constructor('return 1')()", "globalThis.fetch('http://localhost')", "__ps_module('fs')"] {
+            let (report, _) = drive(code, Limits {}, false)
+            assert report.fault.is_some()
+        }
+    }
+}
+
+test "codemode: a run that is saved at every stop ends like one that is not" {
+    provide { std.sys.Clock.Test } {
+        for code in PROGRAMS {
+            let (plain, sent) = drive(code, Limits {}, false)
+            let (saved, again) = drive(code, Limits {}, true)
+            assert plain.fault.is_none()
+            assert saved.result == plain.result
+            assert saved.logs == plain.logs
+            assert again == sent
+            assert sent.len() > 2
+        }
+    }
+}
+
+priv const PROGRAMS: [str; 4] = [
+    "const add = (n) => tools.cues.add({n}); let total = 0; const make = (k) => () => { total += k; return total }; const f = make(3); for (let i = 0; i < 5; i++) { f(); const r = await add(i); if (r.added.n !== i) throw new Error('wrong') } return [total, f()]",
+    "const out = []; const work = async (n) => { try { await tools.cues.add({n}); if (n === 2) await tools.cues.refuse({n}); return n } catch (e) { out.push(e.message); return -n } finally { out.push(n) } }; const r = await Promise.all([1, 2, 3].map(work)); console.log(r); return { r, out }",
+    "const seen = new Map(); function* ids() { let i = 10; while (true) yield i++ } const it = ids(); for (const name of ['a', 'b', 'c']) { const id = it.next().value; seen.set(name, (await tools.cues.add({id})).added.id); await sleep(20) } return [...seen]",
+    "let s = ''; const later = new Promise(r => setTimeout(() => r('late'), 30)); for (const c of 'x\u{1F600}y') { s += c; await wait_for({c}) } const { a = 1, ...rest } = { b: 2, c: 3 }; return [s, await later, a, rest, /(?<y>y)$/.exec(s).groups.y, Math.random() >= 0]",
+]

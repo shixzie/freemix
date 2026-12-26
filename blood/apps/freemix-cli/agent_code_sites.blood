@@ -1,0 +1,199 @@
+namespace freemix_cli_main
+
+// What can be seen of a program before it runs: the calls written out as
+// `tools.namespace.method({ field: ... })`. They are checked first, so that a
+// slip in the last line stops the program before its first change. A name that
+// is put together while the program runs is checked when it is called.
+
+priv struct CodeSite {
+    path: str
+    fields: Vec<str>
+    /// Every field can be seen. False with a spread, a computed name or a variable.
+    whole: bool
+    line: u64
+}
+
+priv fn code_name_byte(b: u8) -> bool { std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '_' || b == '$' }
+
+/// What `code_bare` knows at one place of the program.
+priv struct BareCode {
+    out: Vec<u8> = []
+    /// One entry for each template that is open: how many braces deep its code is.
+    templates: Vec<u64> = []
+    depth: u64 = 0
+    /// The last byte that is no blank. It tells a pattern from a division.
+    before: u8 = ';'
+    i: u64 = 0
+}
+
+/// Blanks `n` bytes. Lines stay lines.
+priv fn bare_skip(mut c: BareCode, d: [u8], n: u64) {
+    for _ in 0..n {
+        if c.i >= d.len() { return }
+        c.out.push(if d[c.i] == '\n' { '\n' } else { ' ' })
+        c.i += 1
+    }
+}
+
+priv fn bare_at(d: [u8], i: u64) -> u8 { if i < d.len() { d[i] } else { 0 } }
+
+/// Blanks the comment that begins here. False if there is none.
+priv fn bare_comment(mut c: BareCode, d: [u8]) -> bool {
+    if d[c.i] != '/' { return false }
+    match bare_at(d, c.i + 1) {
+        '/' => { while c.i < d.len() && d[c.i] != '\n' { bare_skip(mut c, d, 1) } },
+        '*' => {
+            bare_skip(mut c, d, 2)
+            while c.i < d.len() && !(d[c.i] == '*' && bare_at(d, c.i + 1) == '/') { bare_skip(mut c, d, 1) }
+            bare_skip(mut c, d, 2)
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// Blanks the text or pattern that `quote` opens here.
+priv fn bare_text(mut c: BareCode, d: [u8], quote: u8) {
+    c.out.push('"')
+    c.i += 1
+    while c.i < d.len() && d[c.i] != quote && d[c.i] != '\n' { bare_skip(mut c, d, if d[c.i] == '\\' { 2 } else { 1 }) }
+    if bare_at(d, c.i) == quote { c.out.push('"'); c.i += 1 }
+    c.before = '"'
+}
+
+/// Blanks the text of a template, up to its end or to the next `${`.
+priv fn bare_template(mut c: BareCode, d: [u8]) {
+    c.out.push('"')
+    c.i += 1
+    c.before = '"'
+    while c.i < d.len() {
+        if d[c.i] == '`' { c.out.push('"'); c.i += 1; return }
+        if d[c.i] == '$' && bare_at(d, c.i + 1) == '{' {
+            c.templates.push(c.depth)
+            bare_skip(mut c, d, 2)
+            return
+        }
+        bare_skip(mut c, d, if d[c.i] == '\\' { 2 } else { 1 })
+    }
+}
+
+priv fn bare_plain(mut c: BareCode, b: u8) {
+    if b == '{' { c.depth += 1 }
+    if b == '}' && c.depth > 0 { c.depth -= 1 }
+    if b != ' ' && b != '\n' && b != '\t' && b != '\r' { c.before = b }
+    c.out.push(b)
+    c.i += 1
+}
+
+/// The program with the inside of texts, patterns and comments blanked. Code
+/// inside `${ }` stays. Every byte keeps its place.
+priv fn code_bare(code: str) -> Vec<u8> {
+    let d: [u8] = code
+    let c = BareCode {}
+    while c.i < d.len() {
+        if bare_comment(mut c, d) { continue }
+        let b = d[c.i]
+        let after_value = code_name_byte(c.before) || c.before == ')' || c.before == ']' || c.before == '}' || c.before == '"'
+        let closes = b == '}' && !c.templates.is_empty() && c.templates[c.templates.len() - 1] == c.depth
+        if closes { let _ = c.templates.try_remove(c.templates.len() - 1) }
+        if b == '"' || b == '\'' || b == '/' && !after_value { bare_text(mut c, d, b) }
+        else if b == '`' || closes { bare_template(mut c, d) }
+        else { bare_plain(mut c, b) }
+    }
+    c.out.clone()
+}
+
+priv fn code_blank(d: Vec<u8>, from: u64) -> u64 {
+    let i = from
+    while i < d.len() && (d[i] == ' ' || d[i] == '\n' || d[i] == '\t' || d[i] == '\r') { i += 1 }
+    i
+}
+
+priv fn code_word_end(d: Vec<u8>, from: u64) -> u64 {
+    let i = from
+    while i < d.len() && code_name_byte(d[i]) { i += 1 }
+    i
+}
+
+/// Where the value from `from` on ends: at its comma, or at the brace that closes the object.
+priv fn code_value_end(d: Vec<u8>, from: u64) -> u64 {
+    let depth: u64 = 0
+    let i = from
+    while i < d.len() {
+        let b = d[i]
+        if depth == 0 && (b == ',' || b == '}') { break }
+        if b == '(' || b == '[' || b == '{' { depth += 1 }
+        if (b == ')' || b == ']' || b == '}') && depth > 0 { depth -= 1 }
+        i += 1
+    }
+    i
+}
+
+/// The names in the braces that open at `from`, and whether these are all.
+priv fn code_fields(code: str, d: Vec<u8>, from: u64) -> (Vec<str>, bool) {
+    let names: Vec<str> = []
+    let i = from + 1
+    loop {
+        i = code_blank(d, i)
+        if i >= d.len() { return (names, false) }
+        if d[i] == '}' { return (names, true) }
+        let end = code_word_end(d, i)
+        let after = code_blank(d, end)
+        let plain = end > i && after < d.len() && (d[after] == ':' || d[after] == ',' || d[after] == '}')
+        // A quoted or computed name, a spread, or something that is no object.
+        if !plain { return (names, false) }
+        names.push(code[i..end].clone())
+        i = code_value_end(d, after)
+        if i < d.len() && d[i] == ',' { i += 1 }
+    }
+}
+
+priv fn code_sites(code: str) -> Vec<CodeSite> {
+    let d = code_bare(code)
+    let out: Vec<CodeSite> = []
+    let line: u64 = 1
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '\n' { line += 1 }
+        if !code_name_byte(d[i]) { i += 1; continue }
+        let end = code_word_end(d, i)
+        let root: str = code[i..end].clone()
+        let member = i > 0 && d[i - 1] == '.'
+        i = end
+        if member || !(root is "tools" | "fm") { continue }
+        let parts: Vec<str> = []
+        let at = end
+        while at < d.len() && d[at] == '.' {
+            let stop = code_word_end(d, at + 1)
+            if stop == at + 1 { break }
+            parts.push(code[at + 1..stop].clone())
+            at = stop
+        }
+        let open = code_blank(d, at)
+        // `tools.search(...)` and a namespace on its own are no methods.
+        if parts.len() < 2 || open >= d.len() || d[open] != '(' { continue }
+        let first = code_blank(d, open + 1)
+        let site = CodeSite { path: std.text.join(parts, "."), fields: [], whole: false, line }
+        if first < d.len() && d[first] == ')' { site.whole = true }
+        if first < d.len() && d[first] == '{' {
+            let (fields, whole) = code_fields(code, d, first)
+            site.fields = fields.clone()
+            site.whole = whole
+        }
+        out.push(move site)
+    }
+    out
+}
+
+/// Refuses the program before anything is called.
+priv fn code_check(code: str) needs { AgentMethods } fails { AgentError } {
+    for site in code_sites(code) {
+        let _ = AgentMethods.check(site.path, site.fields, site.whole) catch {
+            e => {
+                let told = code_named(e, site.path)
+                told.line = .Some(site.line)
+                fail told
+            }
+        }
+    }
+}

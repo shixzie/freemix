@@ -104,7 +104,7 @@ priv fn mcp_prompt_change(access: AgentAccess, goal: str, method: str) -> str {
     out.push(if method == "" { "1. Find the method with search.\n" }
         else { "1. Look up ${method} with search and check that it does this.\n" })
     out.push(r#"2. Call show.get. Note project, log and revision. Read what the change touches, so that every ID comes from a read and not from memory.
-3. Decide exactly one call. Its args are the method's own fields plus project, log, revision from the latest read, and a new retryKey, for example task-1. Write the retryKey down.
+3. Decide exactly one call. Its args are the method's own fields plus project, log, revision from the latest read, and a new retryKey, for example task-1. Write the retryKey down, so that you can name this change again.
 4. Tell the user what will change, whether it is seen or heard on air at once, and how to go back. Wait for a yes.
 5. Send it once with execute: return await tools.namespace.method({ ... }).
 6. Judge the answer:
@@ -133,13 +133,13 @@ priv fn mcp_prompt_recover(method: str, key: str) -> str {
 
 priv fn mcp_prompt_program(access: AgentAccess, task: str) -> str {
     let out: str = "Write one FreeMix Code Mode program and run it with execute. The task, in the user's words: ${std.json.encode(task)}.\n\n"
-    out.push(r#"1. Read freemix://code-mode for the language. It is a small part of JavaScript without loops or functions.
-2. Look up every method you want with search, which also works inside a program. A wrong name or field refuses the whole program before its first call.
+    out.push(r#"1. The language is JavaScript, with loops, functions, promises and try. freemix://code-mode has the rules and limits.
+2. Look up every method you want with search, which also works inside a program. A wrong name or field that is written out refuses the whole program before its first call.
 3. Start with const s = await tools.show.get({}); and check what you rely on. Stop with throw new Error("reason") if it does not hold.
-4. Return only what the task needs. A program may contain 16 calls.
+4. Return only what the task needs. To wait for the show, use wait_for or sleep, never a loop that only counts.
 "#)
     out.push(if agent_writable(access) {
-        "5. For changes, pass project, log and revision from s and a different retryKey to each call. Take the revision for the next change from the receipt before it. Confirm the changes with the user before you run the program.\n6. If it fails, read completed first. Those changes were made: continue after them, never from the start.\n"
+        "5. For changes, pass project, log and revision from s, and leave retryKey out. Take the revision for the next change from the receipt before it. Run it with dry: true to see its first changes, and confirm them with the user before you run it.\n6. If it fails, read completed and pending first. Those changes were made: continue after them, never from the start.\n"
     } else { "5. This connection is read-only, so search shows only reads.\n" })
     move out
 }

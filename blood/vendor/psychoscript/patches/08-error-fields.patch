@@ -1,0 +1,37 @@
+--- a/src/host.blood
++++ b/src/host.blood
+@@ -1475,10 +1475,32 @@
+     msg.clone()
+ }
+ 
+-/// An error object that carries a host failure kind (`HostFailure`, `NotFound`, a host's own).
++/// An error object that carries a host failure kind (`HostFailure`, `NotFound`, a host's own), which
++/// the program reads as `code`. A message that is a JSON object with a `message` text gives its other
++/// fields to the error as well.
+ priv fn host_make_failure(mut vm: Vm, kind: str, msg: str) -> Slot {
+-    let err: Slot = vm_make_error(mut vm, "Error", msg)
++    let fields: Option<Slot> = if msg.len() > 0u64 && msg.byte(0u64) == '{' { bi_json_parse_str(mut vm, msg) } else { .None }
++    let text: str = msg.clone()
++    let from: Option<u32> = .None
++    if fields is .Some(v) && val_is_obj(v) {
++        if obj_get_own(vm.heap, val_as_id(v), ATOM_MESSAGE, false) is .Some(own) && val_is_str(own.val) {
++            text = str_get_utf8(vm.strs, val_as_id(own.val))
++            from = .Some(val_as_id(v))
++        }
++    }
++    let err: Slot = vm_make_error(mut vm, "Error", text)
+     let id: u32 = val_as_id(err)
++    if from is .Some(source) {
++        for key in obj_own_keys(vm.heap, source, false, false) {
++            if key.key == ATOM_MESSAGE || key.key == ATOM_STACK { continue }
++            if obj_get_own(vm.heap, source, key.key, false) is .Some(own) {
++                obj_define_prop(mut vm.heap, id, key.key, false, own.val, PROP_DEFAULT)
++            }
++        }
++    }
++    let code: u32 = str_intern(mut vm.strs, "code")
++    let word: u32 = str_intern(mut vm.strs, kind)
++    obj_define_prop(mut vm.heap, id, code, false, val_str(word), PROP_DEFAULT)
+     let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+     if payload < vm.heap.errors.len() {
+         vm.heap.errors[payload].host_kind = kind.clone()

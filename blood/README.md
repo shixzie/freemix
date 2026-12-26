@@ -220,11 +220,19 @@ MCP client entry (the token comes from the client's environment, never from a to
 - **Writes are guarded and repeatable.** A mutation names the revision it was planned against and a
   `retryKey`. The same key with the same arguments returns the first receipt; with other arguments it
   is a `conflict`. An error says whether it is `retryable` and whether the outcome is `unknown`.
-- **Code Mode** is a small subset of JavaScript interpreted in Blood: `const`/`let`, `if`, `return`,
-  `throw`, `await tools.namespace.method({...})`, `await search("words")`, and array helpers such as `filter`,
-  `map` and `find`. The value of the last line is the result when nothing is returned. It has no loops, functions, files, network, clock or process access. A program is checked whole before its
-  first call; limits are 64 KiB of source, 16 calls, 64 KiB per argument object and 256 KiB of result.
-  A failed program still returns the receipts of the calls that completed.
+- **Code Mode** runs JavaScript in an engine written in Blood (`vendor/psychoscript`, wrapped by `pkgs/codemode`), inside
+  the `freemix-cli` process and never in the daemon: loops, functions, `try`/`catch`, `Promise.all`, dates and regular
+  expressions, with top-level `await`. The value of the last line is the result when nothing is returned. A program
+  reaches only the catalogue's methods as `await tools.namespace.method({...})`, `await search("words")`,
+  `await sleep(ms)` and `await wait_for({...})`, which repeats a read until a field is as wanted. There are no files,
+  network, modules or processes. Limits: 64 KiB of source, 1,000 calls, 5 s of computing, 64 MiB, an hour with its waits
+  and 256 KiB of result. The memory limit counts what the engine allocates, not the memory of the process.
+  - Calls run one at a time, those of a `Promise.all` too. A refused call throws, `catch` sees its code and message, and
+    the answer lists it in `refused`. A failed program still returns the receipts of what it changed in `completed`.
+  - A change that gets no answer is sent again with its retry key for 30 seconds, so it is made once. If there still is
+    no answer, the program ends with `outcome_unknown` and names the change and its key in `pending`.
+  - A program lives as long as its process. If `freemix-cli` ends, the program is gone; nothing of it is kept.
+- **`mixer.meters`** listens to the show's meters for 50 to 3,000 ms and gives peak and RMS levels of each strip.
 - **MCP has two tools.** `execute` runs a program. Its description has the rules, one line per namespace and the
   signatures of a few methods, 12 KiB at most. `search` finds the other methods, inside a program too, and answers
   `{ items: [{ path, description, signature }], remaining, next }` with signatures as TypeScript writes them;

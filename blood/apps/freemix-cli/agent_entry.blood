@@ -6,7 +6,7 @@ priv const AGENT_HELP: str = r#"
 Agents:
   freemix-cli agent search [QUERY] [--namespace NAME] [--all] [--schema] [--offset N] [--limit N]
   freemix-cli agent call METHOD [JSON|-] --control 127.0.0.1:PORT
-  freemix-cli code --control 127.0.0.1:PORT [--eval PROGRAM]
+  freemix-cli code --control 127.0.0.1:PORT [--eval PROGRAM] [--dry]
   freemix-cli mcp --control 127.0.0.1:PORT
   freemix-cli agent key
   freemix-cli agent help
@@ -33,6 +33,7 @@ priv struct AgentLaunch {
     space: str = ""
     all: bool = false
     schema: bool = false
+    dry: bool = false
     offset: u64 = 0
     limit: u64 = 8
 }
@@ -64,6 +65,17 @@ priv fn agent_grants(mut access: AgentAccess, value: str) fails { AgentError } {
         }
         access.grants.push(grant.clone())
     }
+}
+
+/// An option without a value. False if `key` is none, or none of this mode.
+priv fn agent_switch(mut launch: AgentLaunch, key: str) -> bool {
+    match key {
+        "--all" if launch.mode == .Search => { launch.all = true },
+        "--schema" if launch.mode == .Search => { launch.schema = true },
+        "--dry" if launch.mode == .Execute => { launch.dry = true },
+        _ => return false,
+    }
+    true
 }
 
 priv fn agent_launch(args: Vec<str>) -> AgentLaunch fails { AgentError } {
@@ -100,8 +112,7 @@ priv fn agent_launch(args: Vec<str>) -> AgentLaunch fails { AgentError } {
             seen.push(key.clone())
         }
         i += 1
-        if key == "--all" && mode == .Search { launch.all = true; continue }
-        if key == "--schema" && mode == .Search { launch.schema = true; continue }
+        if agent_switch(mut launch, key) { continue }
         if i >= args.len() { fail agent_usage() }
         let value = args[i]
         i += 1
@@ -173,6 +184,7 @@ priv fn agent_once(launch: AgentLaunch) -> std.json.Value needs { AgentTools, st
         },
         .Execute => {
             args.push("code", agent_string(agent_input(launch, CODE_MAX_BYTES)?))
+            if launch.dry { args.push("dry", .Bool { value: true }) }
             AgentTools.call(AGENT_EXECUTE, args.finish())?
         },
         _ => fail agent_usage(),
@@ -225,7 +237,7 @@ priv fn agent_cli(args: Vec<str>) -> u8 needs { freemix.vetting.FileTrial, std.s
 }
 
 /// Each call goes through the client's streams, where it can be cancelled.
-priv fn agent_serve(access: AgentAccess, specs: Vec<AgentSpec>) -> u8 needs { AgentMethods, std.sys.Net, std.sys.Stdio } {
+priv fn agent_serve(access: AgentAccess, specs: Vec<AgentSpec>) -> u8 needs { AgentMethods, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     provide { McpStdin } {
         provide { McpDesk } {
             provide { McpWatched } {

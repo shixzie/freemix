@@ -1,0 +1,115 @@
+namespace freemix.codemode
+
+priv const VENDOR: str = "vendor/psychoscript"
+
+priv struct Source {
+    path: str
+    lines: Vec<str>
+}
+
+/// Every file under `at`, by its path from the vendored folder.
+priv fn sources_under(at: str, mut out: Vec<Source>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list("${VENDOR}/${at}")? {
+        let path = "${at}/${entry.name}"
+        if entry.kind is .Dir { sources_under(path, mut out)? } else {
+            let bytes = std.sys.Fs.read("${VENDOR}/${path}")?
+            out.push(Source { path, lines: std.text.split(std.text.from_utf8_lossy(bytes), "\n") })
+        }
+    }
+}
+
+priv fn joined(lines: Vec<str>) -> std.bytes.Bytes {
+    let text = std.bytes.Bytes.new()
+    for i in 0..lines.len() {
+        if i > 0 { text.push_byte('\n') }
+        text.push_str(lines[i])
+    }
+    text
+}
+
+/// The sum of the command in UPSTREAM.
+priv fn tree_sum(sources: Vec<Source>) -> str {
+    let all = std.bytes.Bytes.new()
+    for one in sources { all.push_str("${std.enc.hex_str(std.crypto.sha256(joined(one.lines).view_of()))}  ${one.path}\n") }
+    std.enc.hex_str(std.crypto.sha256(all.view_of()))
+}
+
+/// Takes one piece of a patch back. False when the file does not hold what the patch wrote.
+priv fn taken_back(mut source: Source, hunk: Vec<str>) -> bool {
+    let place = std.text.split(std.text.split(hunk[0], " ")[2], ",")[0].clone()
+    let at = (std.num.parse_u64(place[1..place.len()]) ?? 1) - 1
+    let before: Vec<str> = []
+    let next = at
+    for i in 1..hunk.len() {
+        let line: str = hunk[i]
+        // A line is never empty here: one of its own stands as a single space.
+        if line.is_empty() || line.starts_with("\\") { continue }
+        let rest = line[1..line.len()].clone()
+        if !line.starts_with("+") { before.push(rest.clone()) }
+        if !line.starts_with("-") {
+            if next >= source.lines.len() || source.lines[next] != rest { return false }
+            next += 1
+        }
+    }
+    let all: Vec<str> = []
+    for i in 0..at { all.push(source.lines[i].clone()) }
+    for line in before { all.push(line.clone()) }
+    for i in next..source.lines.len() { all.push(source.lines[i].clone()) }
+    source.lines = move all
+    true
+}
+
+/// The pieces of a patch with the file that each belongs to.
+priv fn hunks_of(patch: str) -> Vec<(str, Vec<str>)> {
+    let out: Vec<(str, Vec<str>)> = []
+    let file = ""
+    for line in std.text.split(patch, "\n") {
+        if line.starts_with("--- a/") { continue }
+        if line.starts_with("+++ b/") { file = line[6..line.len()].clone(); continue }
+        if line.starts_with("@@ ") { out.push((file.clone(), [line.clone()].to_vec())); continue }
+        if out.len() > 0 { let last = out.len() - 1; out[last].1.push(line.clone()) }
+    }
+    out
+}
+
+priv fn listed_sum(upstream: str, name: str) -> str {
+    for line in std.text.split(upstream, "\n") {
+        if line.starts_with(name) { return line[name.len()..line.len()].trim().clone() }
+    }
+    ""
+}
+
+test "codemode: the vendored engine is the upstream commit and the listed patches, nothing else" {
+    provide { std.sys.SystemFs } {
+        let upstream = std.sys.Fs.read_text("${VENDOR}/UPSTREAM")?
+        let sources: Vec<Source> = [Source { path: "package.blood", lines: std.text.split(std.sys.Fs.read_text("${VENDOR}/package.blood")?, "\n") }]
+        sources_under("src", mut sources)?
+        sources.sort_by({ a, b => a.path.cmp(b.path) })
+        let is = tree_sum(sources)
+        assert is == listed_sum(upstream, "as it is ")
+        assert ENGINE == "psychoscript 430022e5 ${is[0..16]}"
+        let patches: Vec<str> = []
+        for entry in std.sys.Fs.list("${VENDOR}/patches")? { patches.push(entry.name.clone()) }
+        patches.sort()
+        for back in 0..patches.len() {
+            let name = patches[patches.len() - 1 - back].clone()
+            assert upstream.contains(" ${name[0..name.len() - 6]} ")
+            let hunks = hunks_of(std.sys.Fs.read_text("${VENDOR}/patches/${name}")?)
+            assert hunks.len() > 0
+            for i in 0..hunks.len() {
+                let (file, hunk) = hunks[hunks.len() - 1 - i].clone()
+                let found = false
+                for k in 0..sources.len() {
+                    if sources[k].path == file {
+                        let one = sources[k].clone()
+                        assert taken_back(mut one, hunk)
+                        sources[k] = move one
+                        found = true
+                    }
+                }
+                assert found
+            }
+        }
+        assert tree_sum(sources) == listed_sum(upstream, "as it came ")
+    }
+}

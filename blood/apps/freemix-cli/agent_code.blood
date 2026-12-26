@@ -1,66 +1,444 @@
 namespace freemix_cli_main
 
-// Code Mode: an agent sends a short program in a small part of JavaScript
-// instead of one request per step. A program can read, decide and change the
-// show through `AgentMethods`. There is nothing else in it to reach: no
-// files, network, clock, loops or functions of its own.
+// Code Mode: an agent sends one JavaScript program instead of one request per
+// step. The language is `pkgs/codemode`. A program can reach nothing but the
+// functions served here: the methods of the catalogue, `search`, `sleep` and
+// `wait_for`.
+//
+// Every call holds the program. It is then carried out here, one at a time and
+// in the order the program made them, so the program never ends while a change
+// is under way: each one has a receipt in `completed`, or a line in `pending`.
 
-priv const AGENT_CODE_HELP: str = r#"Write a short program in this subset of JavaScript. Send statements, not a function.
+priv const CODE_MAX_BYTES: u64 = 65_536
+priv const CODE_CALLS: u64 = 1_000
+/// Together with everything the program waits for.
+priv const CODE_WALL_MS: i64 = 3_600_000
+/// How long a change without an answer is sent again.
+priv const CODE_RESEND_MS: i64 = 30_000
+/// How long a program that already reached the daemon looks for it when it is gone.
+priv const CODE_RETRY_MS: i64 = 10_000
+/// The longest rest before the client's cancellation is looked for again.
+priv const CODE_REST_MS: i64 = 250
+priv const CODE_MAX_RECEIPT: u64 = 8_192
+priv const CODE_MAX_RECEIPTS: u64 = 262_144
+priv const CODE_MAX_TOLD: u64 = 2_048
 
-const show = await tools.show.get({});
-if (show.program === null) throw new Error("no program");
+priv const AGENT_CODE_HELP: str = r#"Send a JavaScript program: statements, not a function.
+
+const s = await tools.show.get({});
 const { items } = await tools.inputs.list({ limit: 5 });
-return { program: show.program, live: items.filter(i => i.live).map(i => i.name) };
+for (const i of items) if (i.live) console.log(i.name);
+return { program: s.program, live: items.filter(i => i.live).length };
 
-statement   const NAME = value;  const { a, b: c } = value;  let NAME = value;  NAME = value;
-            if (value) ... else ...   return value;   throw new Error(text);   { ... }
-call        await tools.namespace.method({ field: value })   One object, written in place. Not in callbacks.
-            await search("words") or search({ query, namespace, limit, offset, all, schema })
-result      return value, or the value of the last line
-value       "text"  'text'  `text ${value}`  12.5  true  false  null  undefined
-            { a: value, name }   [value, value]   (value)
-member      value.name   value["name"]   list[0]   value?.name   list.length   text.length
-operators   !  -  *  /  %  +  <  <=  >  >=  ===  !==  &&  ||  ??  a ? b : c   (== null and != null too)
-lists       map filter find findIndex some every, with item => value or (item, index) => value
-            includes at slice join
-text        includes startsWith endsWith toLowerCase toUpperCase trim
-
-Not available: loops, functions, classes, spread, try, Promise, imports, sorting, summing.
-The whole program is checked before the first call: names, methods and field names.
-A field that is undefined stops the call before it is sent.
-Calls run one at a time, in order, and are never retried. A failure stops the program and lists
-the changes already accepted in "completed". Do not send those again.
-Answers {"result": returned value, "completed": [receipts of accepted changes], "calls": count}.
-Limits: 64 KiB of code, 16 calls written out, 64 KiB of arguments per call, 256 KiB of result."#
+calls       await tools.namespace.method({ field: value })      await search("words")
+            await sleep(ms)      await wait_for({ read: "show.get", field: "program", is: "2", timeoutMs: 10000 })
+            wait_for repeats a read until a field of its answer fits: is, not, above or below. It gives
+            that answer, or fails with wait_timeout.
+result      return value, or the value of the last line. console.log lines come back in "logs".
+language    Functions, loops, classes without #private, try, async, Promise.all, destructuring, spread,
+            Map, Set, JSON, Math, Date and regular expressions. No import, require, eval, fetch, files
+            or environment. Time comes from Date.now().
+order       Calls are made one at a time, in the order the program makes them, also inside Promise.all.
+changes     Pass project, log and revision from the latest read, and take the next revision from each
+            receipt. Leave retryKey out: it is made from the run and the number of the call.
+errors      A refused call throws an Error; its message starts with the code, such as "revision_conflict: ".
+            If nobody catches it, the program fails with that code. A change with an unknown outcome,
+            a cancelled request and a limit end the program at once and cannot be caught.
+lost link   A read, and a change that got no answer, is sent again with the same retryKey for a while. The
+            daemon makes a change with one key only once.
+before      Methods and fields that are written out are checked before the first call.
+dry         { code, dry: true } runs the reads, stops at the first change and lists in "writes" what
+            it would have sent. Waits pass at once.
+answer      {"result": value, "completed": [receipts of accepted changes], "calls": count}, with "logs"
+            and "refused" (calls that failed, also if the program caught it) when there are any.
+failure     "completed" lists the changes that were made: do not send them again. "pending" lists those
+            without a receipt: "unknown" may have been made, "not_sent" was not.
+limits      64 KiB of code, 1,000 calls, 5 seconds of computing, 64 MiB, 64 KiB of arguments per call,
+            256 KiB of result, one hour with all waits."#
 
 priv fn agent_code_help() -> str { AGENT_CODE_HELP }
 
-/// Changes accepted before the failure come first. Sending the program again
-/// would repeat them, so it is no longer offered for a retry.
-priv fn code_stopped(before: Vec<std.json.Value>, e: AgentError) -> AgentError {
-    let report = e.clone()
-    if before.is_empty() { return report }
-    let completed = before.clone()
-    completed.append_cloned(e.completed)
-    report.completed = move completed
-    report.retryable = false
-    report
+priv fn code_limit(message: str) -> AgentError { agent_error("code_limit", message) }
+
+@derive(Eq, Show, std.Json)
+priv struct CodePending {
+    path: str
+    retryKey: str
+    /// unknown or not_sent
+    outcome: str
 }
 
-/// Runs one program. Nothing is called until all of it has been checked.
-priv fn agent_code(code: str) -> std.json.Value needs { AgentMethods } fails { AgentError } {
-    let plan = code_plan(code)?
-    for i in 0..plan.calls.len() {
-        let path = plan.calls[i].path.clone()
-        plan.calls[i].write = AgentMethods.check(path, plan.calls[i].fields) catch { e => fail code_named(e, path) }
+/// What the host knows about one run.
+priv struct CodeBook {
+    run: str
+    dry: bool
+    /// When the program has to be over, by the wall clock.
+    end_ms: i64
+    /// A call was answered, so there is a daemon.
+    reached: bool = false
+    calls: u64 = 0
+    completed: Vec<std.json.Value> = []
+    /// Bytes of the receipts so far.
+    kept: u64 = 0
+    pending: Vec<CodePending> = []
+    /// Dry: the changes that were not sent.
+    writes: Vec<std.json.Value> = []
+    /// Refusals by call number. The program itself only sees their words.
+    errors: Vec<(u64, AgentError)> = []
+    /// Why the host ended the program.
+    ended: Option<AgentError> = .None
+    /// When each `wait_for` reads next.
+    looks: Vec<(u64, i64)> = []
+}
+
+priv fn code_named(e: AgentError, path: str) -> AgentError {
+    let named = e.clone()
+    if named.path == "" { named.path = path.clone() }
+    named
+}
+
+priv fn code_cut(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    text[..text.floor_char_boundary(most)].clone()
+}
+
+/// What `catch (e)` finds in `e.message`.
+priv fn code_told(e: AgentError) -> str {
+    let out: str = "${e.code}: ${e.message}"
+    if e.reason is .Some(why) { out.push(" Reason: ${why}.") }
+    if e.currentRevision is .Some(revision) { out.push(" The revision is ${revision}.") }
+    if e.hint is .Some(hint) { out.push(" ${hint}") }
+    code_cut(out, CODE_MAX_TOLD)
+}
+
+/// A program does not go on after these: it cannot know what it would build on.
+priv fn code_final(e: AgentError) -> bool { e.unknown || e.code is "cancelled" | "client_gone" }
+
+/// A failure that came after the daemon took the change.
+priv fn code_made(e: AgentError) -> bool { e.code is "withheld" | "result_too_large" }
+
+/// Every call is held, so that it can be carried out in turn.
+priv layer CodeTools: freemix.codemode.Tools needs { AgentMethods } {
+    fn now(_call: freemix.codemode.Call) -> freemix.codemode.Reply { .Hold }
+    fn keys(path: str) -> Vec<str> { AgentMethods.names(path) }
+}
+
+/// Remembers an accepted change. A long receipt is shortened, and so is every one once they add up.
+priv fn code_keep(mut book: CodeBook, path: str, key: str, receipt: Option<std.json.Value>) {
+    if receipt is .Some(whole) {
+        let size = whole.encode().len()
+        if size <= CODE_MAX_RECEIPT && book.kept + size <= CODE_MAX_RECEIPTS {
+            book.kept += size
+            book.completed.push(whole.clone())
+            return
+        }
     }
-    let m = CodeMachine { cells: plan.cells.clone(), slots: std.Vec.filled<u64>(plan.slots, CODE_UNDEFINED) }
-    let result = code_run(plan, mut m) catch { e => fail code_stopped(m.completed, e) }
-    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
-    for receipt in m.completed { items.push(receipt.clone()) }
-    let answer = std.json.object()
-    answer.push("result", result)
-    answer.push("completed", .List { items: move items })
-    answer.push("calls", std.json.Value.from_u64(m.calls))
-    answer.finish()
+    let short = std.json.object()
+    short.push("path", agent_string(path))
+    short.push("accepted", .Bool { value: true })
+    short.push("retryKey", agent_string(key))
+    if receipt is .Some(whole) && whole.get_view("revision") is .Some(revision) { short.push("revision", revision.clone()) }
+    short.push("receipt_omitted", .Bool { value: true })
+    book.completed.push(short.finish())
+}
+
+priv fn code_input(call: freemix.codemode.Call) -> std.json.Value {
+    // lint-ignore silent_catch -- the engine wrote this text itself; as null every method refuses it as a wrong argument
+    let input = std.json.Value.parse(call.input) catch { _ => std.json.Value.Null }
+    if call.path != AGENT_FIND || !input.is_str() { return input }
+    let args = std.json.object()
+    args.push("query", input)
+    args.finish()
+}
+
+priv fn code_key(book: CodeBook, id: u64) -> str { "${book.run}.${id}" }
+
+/// The arguments with a retry key: the program's own, or one that a repeat of this very call has too.
+priv fn code_keyed(book: CodeBook, args: std.json.Value, id: u64) -> (std.json.Value, str) {
+    if args.get_view("retryKey") is .Some(own) { return (args.clone(), own.as_str() ?? "") }
+    let key = code_key(book, id)
+    let .Object { keys, values } = args else { return (args.clone(), key) }
+    let out = std.json.object()
+    for i in 0..keys.len() { out.push(keys.get(i), values.get(i).clone()) }
+    out.push("retryKey", agent_string(key))
+    (out.finish(), key)
+}
+
+/// Without an answer nobody knows whether the change was made.
+priv fn code_unknown(e: AgentError) -> AgentError {
+    if e.code is "cancelled" | "client_gone" { AgentError { unknown: true, retryable: false, ..e.clone() } } else { agent_unknown() }
+}
+
+/// No answer came, or the daemon cannot be reached. `open`: an earlier try may have been carried out.
+priv fn code_no_answer(e: AgentError, open: bool) -> bool {
+    e.unknown || (e.retryable || open) && e.code is "connection_failed" | "unavailable" | "session_limit" | "timeout"
+}
+
+/// How long it is worth asking again after `e`.
+priv fn code_patience(book: CodeBook, e: AgentError, open: bool) -> i64 {
+    if open { return CODE_RESEND_MS }
+    // Where nobody listens and nobody ever did, waiting helps nothing. A daemon that was only slow is asked again.
+    if book.reached || e.code is "connection_failed" | "timeout" { CODE_RETRY_MS } else { 0 }
+}
+
+/// Sends one call until it has an answer, or nobody can say what became of it.
+/// A repeat has the same retry key, so a change is made only once.
+priv fn code_send(mut book: CodeBook, path: str, args: std.json.Value) -> std.json.Value needs { AgentMethods, std.sys.Clock } fails { AgentError } {
+    let open = false
+    // Not the time of day: that may be set back while this waits.
+    let began = remote_now().to_i64()
+    loop {
+        let e = match (try AgentMethods.invoke(path, args)) {
+            .Ok(answer) => {
+                book.reached = true
+                return answer
+            },
+            .Err(e) => e,
+        }
+        if e.unknown { open = true }
+        let ended = e.code is "cancelled" | "client_gone"
+        // Another run of the daemon: it does not know the key any more.
+        let foreign = open && e.code is "identity_mismatch" | "project_mismatch"
+        // The daemon answers a key that it knows with the first receipt. Any other answer means the change was not made.
+        if !ended && !foreign && !code_no_answer(e, open) { fail e }
+        if ended || foreign || remote_now().to_i64() - began >= code_patience(book, e, open) { fail if open { code_unknown(e) } else { e } }
+        AgentMethods.rest(CODE_REST_MS.to_u64()) catch { gone => fail if open { code_unknown(gone) } else { gone } }
+    }
+}
+
+/// Carries out one call. It fails only where the program must not go on.
+priv fn code_do(mut book: CodeBook, call: freemix.codemode.Call) -> std.json.Value
+    needs { AgentMethods, std.sys.Clock } fails { AgentError } {
+    let args = code_input(call)
+    let write = AgentMethods.check(call.path, [], false)?
+    if !write { return code_send(mut book, call.path, args)? }
+    let (keyed, key) = code_keyed(book, args, call.id)
+    match (try code_send(mut book, call.path, keyed)) {
+        .Ok(receipt) => {
+            code_keep(mut book, call.path, key, .Some(receipt.clone()))
+            receipt
+        },
+        .Err(e) => {
+            for receipt in e.completed { book.completed.push(receipt.clone()) }
+            if code_made(e) { code_keep(mut book, call.path, key, .None) }
+            if e.unknown { book.pending.push(CodePending { path: call.path.clone(), retryKey: key, outcome: "unknown" }) }
+            fail e.clone()
+        },
+    }
+}
+
+/// Dry: writes down every change that waits, with what is wrong with it.
+priv fn code_plan(mut book: CodeBook, run: freemix.codemode.Run) needs { AgentMethods } {
+    for held in run.waiting() {
+        if !code_writes(held.call.path) { continue }
+        let (args, _) = code_keyed(book, code_input(held.call), held.call.id)
+        let row = std.json.object()
+        row.push("path", agent_string(held.call.path))
+        row.push("args", args)
+        if (try AgentMethods.guard(held.call.path, args)) is .Err(e) { row.push("refused", agent_string(code_told(e))) }
+        book.writes.push(row.finish())
+    }
+}
+
+priv fn code_writes(path: str) -> bool needs { AgentMethods } {
+    if path is "sleep" | "wait_for" { return false }
+    (try AgentMethods.check(path, [], false)).ok() ?? false
+}
+
+priv fn code_end(mut run: freemix.codemode.Run, mut book: CodeBook, e: AgentError) {
+    book.ended = .Some(e.clone())
+    run.stop(e.code, e.message)
+}
+
+/// Gives the program its answer, or ends it.
+priv fn code_give(mut run: freemix.codemode.Run, mut book: CodeBook, call: freemix.codemode.Call, done: Result<std.json.Value, AgentError>)
+    needs { AgentMethods, std.sys.Clock } {
+    let reply: freemix.codemode.Reply = match done {
+        .Ok(value) => .Value { json: value.encode() },
+        .Err(plain) => {
+            let e = code_named(plain, call.path)
+            if code_final(e) {
+                code_end(mut run, mut book, e)
+                return
+            }
+            // A program that fails a thousand times is told about its last failures.
+            if book.errors.len() >= 32 { let _ = book.errors.try_remove(0) }
+            book.errors.push((call.id, e.clone()))
+            .Refused { code: e.code.clone(), message: code_told(e) }
+        },
+    }
+    provide { CodeTools } { let _ = run.answer(call.id, reply) }
+}
+
+priv fn code_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Looks once for a `wait_for`. `None` as long as it has to wait.
+priv fn code_look(mut book: CodeBook, held: freemix.codemode.Held) -> Option<std.json.Value> needs { AgentMethods, std.sys.Clock } fails { AgentError } {
+    let w = code_wait_of(code_input(held.call))?
+    if AgentMethods.check(w.read, [], false)? { fail code_wait_bad("wait_for only repeats reads, and ${w.read} is a change.") }
+    let until = held.since_ms + w.timeout_ms
+    let last: str = match (try AgentMethods.invoke(w.read, w.args)) {
+        .Ok(answer) => {
+            let got = code_field(answer, w.field)
+            if book.dry || code_met(w, got) { return .Some(answer) }
+            "${w.field} was ${code_cut(got.encode(), 200)}"
+        },
+        // The daemon may be back before the deadline.
+        .Err(e) => if e.retryable && !code_final(e) { "${w.read} failed: ${e.code}" } else { fail code_named(e, w.read) },
+    }
+    let now = code_now()
+    if now >= until { fail agent_error("wait_timeout", "After ${w.timeout_ms} ms ${last}.") }
+    let next = std.num.min<i64>(now + w.every_ms, until)
+    book.looks.retain { row => row.0 != held.call.id }
+    book.looks.push((held.call.id, next))
+    .None
+}
+
+/// Only waits are left: answers the first that is over, or rests a little.
+priv fn code_rest(mut run: freemix.codemode.Run, mut book: CodeBook) needs { AgentMethods, std.sys.Clock } {
+    let now = code_now()
+    if now >= book.end_ms {
+        code_end(mut run, mut book, code_limit("The program ran for ${CODE_WALL_MS / 60_000} minutes with its waits, which is the most."))
+        return
+    }
+    let due = book.end_ms
+    for held in run.waiting() {
+        if held.until_ms is .Some(until) {
+            if book.dry || until <= now {
+                code_give(mut run, mut book, held.call, .Ok(.Null))
+                return
+            }
+            due = std.num.min<i64>(due, until)
+            continue
+        }
+        let next = now
+        for row in book.looks { if row.0 == held.call.id { next = row.1 } }
+        if next <= now {
+            let done: Result<std.json.Value, AgentError> = match (try code_look(mut book, held)) {
+                .Ok(.Some(answer)) => .Ok(answer),
+                .Ok(.None) => continue,
+                .Err(e) => .Err(e),
+            }
+            code_give(mut run, mut book, held.call, done)
+            return
+        }
+        due = std.num.min<i64>(due, next)
+    }
+    let ms = std.num.clamp<i64>(due - code_now(), 1, CODE_REST_MS)
+    if (try AgentMethods.rest(ms.to_u64())) is .Err(e) { code_end(mut run, mut book, e) }
+}
+
+/// Takes the program from call to call until it ends.
+priv fn code_drive(mut run: freemix.codemode.Run, mut book: CodeBook) needs { AgentMethods, std.sys.Clock } {
+    while run.report().is_none() {
+        let next: Option<freemix.codemode.Call> = .None
+        for held in run.waiting() {
+            if held.call.path is "sleep" | "wait_for" { continue }
+            next = .Some(held.call.clone())
+            break
+        }
+        let .Some(call) = next else {
+            code_rest(mut run, mut book)
+            continue
+        }
+        if code_now() >= book.end_ms { code_rest(mut run, mut book); continue }
+        if book.dry && code_writes(call.path) {
+            code_plan(mut book, run)
+            run.stop("dry_run", "")
+            continue
+        }
+        book.calls += 1
+        let done = try code_do(mut book, call)
+        code_give(mut run, mut book, call, done)
+    }
+}
+
+priv fn code_limits() -> freemix.codemode.Limits { freemix.codemode.Limits { calls: CODE_CALLS, source_bytes: CODE_MAX_BYTES } }
+
+/// Runs one program.
+priv fn agent_code(code: str, dry: bool = false) -> std.json.Value
+    needs { AgentMethods, std.sys.Clock, std.sys.Random } fails { AgentError } {
+    code_check(code)?
+    let id = remote_id() catch { _ => fail agent_error("unavailable", "No request ID available.") }
+    let book = CodeBook { run: "run-${id}", dry, end_ms: code_now() + CODE_WALL_MS }
+    let run = provide { CodeTools } { freemix.codemode.start(code, code_limits()) }
+    code_drive(mut run, mut book)
+    code_outcome(run, book)?
+}
+
+priv fn code_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for item in items { out.push(item.clone()) }
+    .List { items: move out }
+}
+
+priv fn code_outcome(run: freemix.codemode.Run, book: CodeBook) -> std.json.Value needs { AgentMethods } fails { AgentError } {
+    let .Some(report) = run.report() else { fail agent_error("internal", "The program did not end.") }
+    let planned = report.fault is .Some(f) && f.error == "dry_run"
+    if report.fault is .Some(fault) && !planned {
+        let e = code_failure(fault, report, book)
+        e.completed = book.completed.clone()
+        // Sending the program again would repeat what was accepted.
+        if !book.completed.is_empty() || !e.pending.is_empty() { e.retryable = false }
+        e.logs = report.logs.clone()
+        fail e
+    }
+    let out = std.json.object()
+    out.push("result", std.json.Value.parse(report.result) catch { _ => fail agent_error("internal", "The result cannot be read.") })
+    out.push("completed", code_list(book.completed))
+    out.push("calls", std.json.Value.from_u64(book.calls))
+    if book.dry { out.push("writes", code_list(book.writes)) }
+    if !report.logs.is_empty() { out.push("logs", code_list(report.logs.map { line => agent_string(line) })) }
+    if !book.errors.is_empty() {
+        out.push("refused", code_list(book.errors.map { row =>
+            let one = std.json.object()
+            one.push("path", agent_string(row.1.path))
+            one.push("code", agent_string(row.1.code))
+            one.push("message", agent_string(code_cut(row.1.message, 300)))
+            one.finish()
+        }))
+    }
+    out.finish()
+}
+
+/// The error for a program that the engine ended.
+priv fn code_fault(fault: freemix.codemode.Fault, book: CodeBook) -> AgentError {
+    let hint = if fault.hint == "" { "" } else { " ${fault.hint}" }
+    let told = "${fault.message}${hint}"
+    let line = fault.line.to_u64()
+    match fault.error {
+        "syntax_error" | "unsupported" => agent_error("invalid_code", if line > 0 { "line ${line}, column ${fault.column}: ${told}" } else { told }),
+        "uncaught" => agent_error("code_stopped", if fault.message.starts_with("Error: ") { fault.message[7..].clone() } else { fault.message.clone() }),
+        "call_failed" | "not_awaited" => code_refusal(fault, book),
+        _ => if fault.error.ends_with("_limit") { code_limit(told) }
+            else { agent_error("code_failed", if line > 0 { "line ${line}: ${told}" } else { told }) },
+    }
+}
+
+priv fn code_failure(fault: freemix.codemode.Fault, report: freemix.codemode.Report, book: CodeBook) -> AgentError needs { AgentMethods } {
+    let line = fault.line.to_u64()
+    let e = if book.ended is .Some(own) { own.clone() } else { code_fault(fault, book) }
+    if line > 0 { e.line = .Some(line) }
+    e.pending = book.pending.clone()
+    for open in report.open {
+        if !code_writes(open.call.path) { continue }
+        let (_, key) = code_keyed(book, code_input(open.call), open.call.id)
+        // The one that was sent is in the list already.
+        let told = e.pending.any { row => row.path == open.call.path && row.retryKey == key }
+        if !told {
+            e.pending.push(CodePending { path: open.call.path.clone(), retryKey: key, outcome: "not_sent" })
+        }
+    }
+    e
+}
+
+/// The whole error behind the words that ended the program.
+priv fn code_refusal(fault: freemix.codemode.Fault, book: CodeBook) -> AgentError {
+    let i = book.errors.len()
+    while i > 0 {
+        i -= 1
+        let e = book.errors[i].1
+        if fault.error == "not_awaited" || (e.code == fault.code && fault.message.contains(e.message)) { return e.clone() }
+    }
+    agent_error("code_failed", "${fault.message} ${fault.hint}")
 }

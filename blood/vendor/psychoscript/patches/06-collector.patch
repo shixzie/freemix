@@ -1,0 +1,493 @@
+--- a/src/builtin/typed.blood
++++ b/src/builtin/typed.blood
+@@ -1306,30 +1306,46 @@
+                 return SLOT_UNDEF
+             }
+         }
+-        let made: Option<u32> = bi_typed_new_ta(mut vm, kind, got.len(), proto)
+-        if made is .Some(dest) {
+-            let i: u64 = 0
+-            let n: u64 = got.len()
+-            while i < n {
+-                let val: Slot = got[i]
+-                if has_map {
+-                    let argv: Vec<Slot> = [val, val_num(i.to_f64())]
+-                    let mapped: Option<Slot> = vm_call(mut vm, mapper, this_arg, argv)
+-                    if mapped is .Some(mv) {
+-                        if !bi_typed_set_elem(mut vm, dest, i, mv) { return SLOT_UNDEF }
+-                    } else {
+-                        return SLOT_UNDEF
+-                    }
+-                } else {
+-                    if !bi_typed_set_elem(mut vm, dest, i, val) { return SLOT_UNDEF }
+-                }
+-                i += 1u64
+-            }
+-            return val_obj(dest)
++        // The collected items and the new array live only in this function while the mapper runs,
++        // and a collection inside the mapper would free them: keep them on the VM stack until done.
++        let root_mark: u64 = vm.stack.len()
++        let n: u64 = got.len()
++        for k in 0..n {
++            vm.stack.push(got[k])
+         }
+-        return SLOT_UNDEF
++        let made: Option<u32> = bi_typed_new_ta(mut vm, kind, n, proto)
++        let out: Slot = SLOT_UNDEF
++        if made is .Some(dest) {
++            vm.stack.push(val_obj(dest))
++            if bi_typed_from_fill(mut vm, dest, got, has_map, mapper, this_arg) { out = val_obj(dest) }
++        }
++        vm.stack.truncate(root_mark)
++        return out
+     }
+     SLOT_UNDEF
++}
++
++/// Writes `got` (each item passed through `mapper` when `has_map`) into the typed array `dest`;
++/// `false` when an element or the mapper threw.
++priv fn bi_typed_from_fill(mut vm: Vm, dest: u32, got: Vec<Slot>, has_map: bool, mapper: Slot, this_arg: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
++    let i: u64 = 0
++    let n: u64 = got.len()
++    while i < n {
++        let val: Slot = got[i]
++        if has_map {
++            let argv: Vec<Slot> = [val, val_num(i.to_f64())]
++            let mapped: Option<Slot> = vm_call(mut vm, mapper, this_arg, argv)
++            if mapped is .Some(mv) {
++                if !bi_typed_set_elem(mut vm, dest, i, mv) { return false }
++            } else {
++                return false
++            }
++        } else {
++            if !bi_typed_set_elem(mut vm, dest, i, val) { return false }
++        }
++        i += 1u64
++    }
++    true
+ }
+ 
+ /// `TA.of(...items)`.
+@@ -2092,6 +2108,30 @@
+     let e: Option<Slot> = bi_typed_get_elem_mut(mut vm, id, i)
+     if e is .Some(v) { return v }
+     SLOT_UNDEF
++}
++
++/// `%TypedArray%.prototype.map`'s walk: `cb(value, index, receiver)` for each of the `n` elements
++/// of `id`, written into `dest`; `false` when the callback threw or a limit stopped the run.
++priv fn bi_typed_map_fill(mut vm: Vm, id: u32, dest: u32, n: u64, cb: Slot, this_arg: Slot, mut argv: Vec<Slot>) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
++    let i: u64 = 0
++    while i < n {
++        let e: Option<Slot> = bi_typed_get_elem_mut(mut vm, id, i)
++        if e is .Some(v) {
++            argv[0] = v
++            argv[1] = val_num(i.to_f64())
++            let res: Option<Slot> = vm_call(mut vm, cb, this_arg, argv)
++            if res is .Some(rv) {
++                if !bi_typed_set_elem(mut vm, dest, i, rv) { return false }
++            } else {
++                return false
++            }
++        }
++        i += 1u64
++        if (i & 63u64) == 0u64 {
++            if !vm_check_limits(mut vm, 0u64) { return false }
++        }
++    }
++    true
+ }
+ 
+ /// The body of one `%TypedArray%.prototype` callback method.
+@@ -2126,25 +2166,13 @@
+     if op == 0u32 {
+         let made: Option<u32> = bi_typed_new_like(mut vm, id, kind, n)
+         if made is .Some(dest) {
+-            let i: u64 = 0
+-            while i < n {
+-                let e: Option<Slot> = bi_typed_get_elem_mut(mut vm, id, i)
+-                if e is .Some(v) {
+-                    argv[0] = v
+-                    argv[1] = val_num(i.to_f64())
+-                    let res: Option<Slot> = vm_call(mut vm, cb, this_arg, argv)
+-                    if res is .Some(rv) {
+-                        if !bi_typed_set_elem(mut vm, dest, i, rv) { return SLOT_UNDEF }
+-                    } else {
+-                        return SLOT_UNDEF
+-                    }
+-                }
+-                i += 1u64
+-                if (i & 63u64) == 0u64 {
+-                    if !vm_check_limits(mut vm, 0u64) { return SLOT_UNDEF }
+-                }
+-            }
+-            return val_obj(dest)
++            // The new array is only a local while the callback runs: keep it on the VM stack so a
++            // collection inside the callback cannot free it.
++            let root_mark: u64 = vm.stack.len()
++            vm.stack.push(val_obj(dest))
++            let ok: bool = bi_typed_map_fill(mut vm, id, dest, n, cb, this_arg, mut argv)
++            vm.stack.truncate(root_mark)
++            if ok { return val_obj(dest) }
+         }
+         return SLOT_UNDEF
+     }
+--- a/src/builtins_tests.blood
++++ b/src/builtins_tests.blood
+@@ -672,7 +672,7 @@
+         assert !val_is_null(hit ?? SLOT_NULL)
+         assert restored.re_cache.len() == 1u64
+         assert restored.re_cache_bytes >= BI_RE_BASE_BYTES
+-        vm_gc_force(mut restored)
++        let _ = rt_gc_vm(mut restored)
+         assert restored.re_cache.len() == 0u64
+         assert restored.re_cache_bytes == 0u64
+     }
+--- a/src/hostile_tests.blood
++++ b/src/hostile_tests.blood
+@@ -431,19 +431,19 @@
+         }
+         let lim_str: VmLimits = diag_limits_default()
+         lim_str.has_max_strings = true
+-        lim_str.max_strings = vm_live_strs(base_vm) + 500u64
++        lim_str.max_strings = vm_live_strs(base_vm) + 4000u64
+         lim_str.has_max_steps = true
+         lim_str.max_steps = 2_000_000u64
+         let o_gc4: OutcomeData = thost_run(lim_str, "
+             const ls = String.fromCharCode(0xD800);
+-            for (let k = 0; k < 200; k++) {
++            for (let k = 0; k < 2000; k++) {
+                 const s = 'p' + k + ls + ',q';
+                 const p = s.split(/(,.)/);
+                 if (p.length !== 3 || p[0] !== 'p' + k + ls || p[1] !== ',q' || p[2] !== '') throw Error('bad');
+             }
+-            return 200;
++            return 2000;
+         ")
+-        if !o_gc4.ok || o_gc4.value_json != "200" {
++        if !o_gc4.ok || o_gc4.value_json != "2000" {
+             assert "o_gc4:ok=${o_gc4.ok}:val=${o_gc4.value_json}:kind=${diag_kind_name(o_gc4.error)}:${o_gc4.error.message}" == ""
+         }
+     }
+--- a/src/vm.blood
++++ b/src/vm.blood
+@@ -231,6 +231,11 @@
+     program_rejected: bool
+     metadata_json: str
+     native_depth: u32
++    /// Dispatch loops on the native stack. Above one, a built-in waits for program code and holds
++    /// values that the collector cannot see.
++    loops: u32
++    /// Live objects and strings at which the next collection is due whatever the meter says.
++    gc_next: u64
+     pending_new_target: Slot
+     session_exports: Slot
+     has_running_job: bool
+@@ -530,6 +535,8 @@
+         program_rejected: false
+         metadata_json: ""
+         native_depth: 0u32
++        loops: 0u32
++        gc_next: VM_GC_FLOOR
+         pending_new_target: SLOT_UNDEF
+         session_exports: SLOT_UNDEF
+         has_running_job: false
+@@ -2023,7 +2030,9 @@
+     // The leaf executor runs the whole callback for the shapes it knows, and the dispatch loop
+     // takes the frame over from the very instruction it stopped on for every other shape.
+     if !vm_exec_fast_cb(mut vm, stop, at, mark) {
++        vm.loops += 1u32
+         vm_exec_loop(mut vm, stop)
++        vm.loops -= 1u32
+     }
+     // The leaf executor charges its own instructions without a batch boundary, and a walk calls it
+     // once per element: a whole interval of steps can pass with no budget check at all. Once that
+@@ -3598,6 +3607,9 @@
+         roots.push(vm.frames[i].this_val)
+         roots.push(vm.frames[i].callee_val)
+         roots.push(vm.frames[i].ctor_obj)
++        if vm.frames[i].args_obj >= 0i32 {
++            roots.push(val_obj(vm.frames[i].args_obj.to_u32()))
++        }
+         i += 1u64
+     }
+     i = 0u64
+@@ -3622,6 +3634,9 @@
+         roots.push(vm.coroutines[i].saved.this_val)
+         roots.push(vm.coroutines[i].saved.callee_val)
+         roots.push(vm.coroutines[i].saved.ctor_obj)
++        if vm.coroutines[i].saved.args_obj >= 0i32 {
++            roots.push(val_obj(vm.coroutines[i].saved.args_obj.to_u32()))
++        }
+         i += 1u64
+     }
+     i = vm.jobs_head
+@@ -3632,6 +3647,9 @@
+         if vm.jobs[i].reaction.child_promise >= 0i32 {
+             roots.push(val_obj(vm.jobs[i].reaction.child_promise.to_u32()))
+         }
++        if gc_reaction_holds_obj(vm.jobs[i].reaction.kind) {
++            roots.push(val_obj(vm.jobs[i].reaction.aux_id))
++        }
+         roots.push(val_obj(vm.jobs[i].promise_id))
+         roots.push(vm.jobs[i].value)
+         roots.push(vm.jobs[i].thenable)
+@@ -3669,6 +3687,9 @@
+         if vm.running_job.reaction.child_promise >= 0i32 {
+             roots.push(val_obj(vm.running_job.reaction.child_promise.to_u32()))
+         }
++        if gc_reaction_holds_obj(vm.running_job.reaction.kind) {
++            roots.push(val_obj(vm.running_job.reaction.aux_id))
++        }
+         if vm.running_job.promise_id != VM_NO_PROMISE {
+             roots.push(val_obj(vm.running_job.promise_id))
+         }
+@@ -3690,7 +3711,24 @@
+     while i < n {
+         roots.push(vm.program.consts[i])
+         i += 1u64
++    }
++    // Literal strings the bytecode names by id: `OP_STR`, `OP_REGEXP` and `OP_TEMPLATE` operands.
++    // ASCII literals are interned and live forever, but any other literal is a plain table entry
++    // that only these pools refer to.
++    for s in vm.program.const_strs {
++        roots.push(val_str(s))
+     }
++    for s in vm.program.regex_pats {
++        roots.push(val_str(s))
++    }
++    for site in vm.program.templates {
++        for s in site.raw {
++            roots.push(val_str(s))
++        }
++        for c in site.cooked {
++            if c >= 0i32 { roots.push(val_str(c.to_u32())) }
++        }
++    }
+     let mc_vals: Vec<Slot> = vm.module_cache.values()
+     i = 0u64
+     n = mc_vals.len()
+@@ -3730,16 +3768,6 @@
+     let total: u64 = vm.strs.entries.len()
+     let free: u64 = vm.strs.free_ids.len()
+     if total > free { total - free } else { 0u64 }
+-}
+-
+-/// Forces one full mark-sweep collection, recalibrating pending promises and namespace cache.
+-priv fn vm_gc_force(mut vm: Vm) {
+-    let roots: Vec<Slot> = vm_collect_roots(vm)
+-    let _ = gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, roots)
+-    vm.ns_last_oid = 0xffff_ffffu32
+-    bi_re_cache_clear(mut vm)
+-    let recount: u64 = prom_pending_recount(vm)
+-    vm.pending_promises = recount
+ }
+ 
+ /// Sets a fatal diagnostic located at the innermost active frame's current instruction site.
+@@ -3772,7 +3800,7 @@
+     vm.fatal = diag_new(kind, msg)
+ }
+ 
+-/// Checks `Limits.max_objects` before allocating a program object; collects once before stopping
++/// Checks `Limits.max_objects` before allocating a program object; stops
+ /// with a located `ObjectLimitExceeded` diagnostic.
+ @inline
+ priv fn vm_check_obj_limit(mut vm: Vm) -> bool {
+@@ -3783,11 +3811,10 @@
+ }
+ 
+ priv fn vm_check_obj_limit_slow(mut vm: Vm) -> bool {
+-    vm_gc_force(mut vm)
+     let live: u64 = vm_live_objs(vm)
+     if live < vm.limits.max_objects { return true }
+     let setting: str = diag_limit_name_or(vm.limits.names.max_objects, "Limits::max_objects")
+-    let msg: str = "Execution reached its live object limit of ${vm.limits.max_objects} (${live} live objects); raise ${setting}."
++    let msg: str = "Execution reached its live object limit of ${vm.limits.max_objects} (${vm_live_objs(vm)} live objects); raise ${setting}."
+     vm_set_located_fatal(mut vm, DIAG_OBJECT_LIMIT_EXCEEDED, msg)
+     false
+ }
+@@ -3798,7 +3825,6 @@
+     if !vm.limits.has_max_objects { return true }
+     if vm.has_fatal { return false }
+     if vm_live_objs(vm) < vm.limits.max_objects { return true }
+-    vm_gc_force(mut vm)
+     let live: u64 = vm_live_objs(vm)
+     if live < vm.limits.max_objects { return true }
+     let setting: str = diag_limit_name_or(vm.limits.names.max_objects, "Limits::max_objects")
+@@ -3807,8 +3833,8 @@
+     false
+ }
+ 
+-/// Checks `Limits.max_strings` before allocating a new program string; collects once before
+-/// stopping with a located `StringLimitExceeded` diagnostic.
++/// Checks `Limits.max_strings` before allocating a new program string; stops
++/// with a located `StringLimitExceeded` diagnostic.
+ @inline
+ priv fn vm_check_str_limit(mut vm: Vm) -> bool {
+     if !vm.limits.has_max_strings { return true }
+@@ -3818,11 +3844,10 @@
+ }
+ 
+ priv fn vm_check_str_limit_slow(mut vm: Vm) -> bool {
+-    vm_gc_force(mut vm)
+     let live: u64 = vm_live_strs(vm)
+     if live < vm.limits.max_strings { return true }
+     let setting: str = diag_limit_name_or(vm.limits.names.max_strings, "Limits::max_strings")
+-    let msg: str = "Execution reached its live string limit of ${vm.limits.max_strings} (${live} live strings); raise ${setting}."
++    let msg: str = "Execution reached its live string limit of ${vm.limits.max_strings} (${vm_live_strs(vm)} live strings); raise ${setting}."
+     vm_set_located_fatal(mut vm, DIAG_STRING_LIMIT_EXCEEDED, msg)
+     false
+ }
+@@ -3918,9 +3943,25 @@
+     .Some(str_concat(mut vm.strs, a, b))
+ }
+ 
+-/// Collects when the meter says the heap grew enough to be worth a walk.
++/// Measures the heap against its limit when the meter says it grew enough to be worth a walk.
++/// Nothing is freed here: most callers stand in the middle of a built-in, whose locals the collector
++/// cannot see. `vm_gc_point` frees.
+ priv fn vm_gc_if_needed(mut vm: Vm) {
+-    if !gc_meter_needs_measure(vm.meter, vm.heap.objs.len(), vm.strs.entries.len()) {
++    if !vm.limits.has_max_heap_bytes { return }
++    if !gc_meter_needs_measure(vm.meter, vm.heap.objs.len(), vm.strs.entries.len()) { return }
++    let _: bool = vm_check_heap_limit(mut vm)
++}
++
++/// Live objects and strings below which no collection is due by count.
++priv const VM_GC_FLOOR: u64 = 16384u64
++
++/// Collects when due. Only for the two places where every live value is in the VM's own state:
++/// between two instructions of the outermost dispatch loop, and between two jobs.
++priv fn vm_gc_point(mut vm: Vm) {
++    // A count limit stops the program where it stands, so garbage goes before a count comes near it.
++    let near: bool = (vm.limits.has_max_objects && vm_live_objs(vm) > vm.limits.max_objects - vm.limits.max_objects / 4u64) ||
++        (vm.limits.has_max_strings && vm_live_strs(vm) > vm.limits.max_strings - vm.limits.max_strings / 4u64)
++    if !near && vm_live_objs(vm) + vm_live_strs(vm) < vm.gc_next && !gc_meter_needs_measure(vm.meter, vm.heap.objs.len(), vm.strs.entries.len()) {
+         return
+     }
+     let roots: Vec<Slot> = vm_collect_roots(vm)
+@@ -3931,6 +3972,7 @@
+     // high forever; the walk here is already linear, so recalibrating costs nothing extra.
+     let recount: u64 = prom_pending_recount(vm)
+     vm.pending_promises = recount
++    vm.gc_next = (vm_live_objs(vm) + vm_live_strs(vm)) * 2u64 + VM_GC_FLOOR
+     // Without a `maxHeapBytes` budget nothing reads what the heap measures to: the second root
+     // walk, the byte measure and the comparison exist only to decide that one fatal diagnostic, so
+     // the collection is recorded with no measured size and the walk the collector just did is the
+@@ -4626,7 +4668,9 @@
+     if n > 0u64 {
+         stop = n - 1u64
+     }
++    vm.loops += 1u32
+     vm_exec_loop(mut vm, stop)
++    vm.loops -= 1u32
+ }
+ 
+ /// A closure object for prototype `proto_id`, resolving its capture list against frame `fi`.
+@@ -5010,7 +5054,7 @@
+                 fuel = fuel_batch
+                 break
+             }
+-            vm_gc_if_needed(mut vm)
++            if vm.loops <= 1u32 { vm_gc_point(mut vm) } else { vm_gc_if_needed(mut vm) }
+             if vm.has_fatal {
+                 fuel = fuel_batch
+                 break
+--- a/src/vm/gc.blood
++++ b/src/vm/gc.blood
+@@ -507,6 +507,15 @@
+     // through the last branch.
+     if kind == KIND_ORDINARY { return }
+     gc_trace_kind(mut gc, heap, mut grey, mut big_marks, big_count, cells, kind, at)
++}
++
++/// Whether a reaction of `kind` names an object in `aux_id`: an async generator waiting in an
++/// in-body `await` (`REACT_AWAIT_GEN`) or in `return(v)` (`REACT_GEN_RETURN`) may be named by
++/// nothing else, so the reaction must keep it alive. Other kinds keep a coroutine, combinator or
++/// label-set index there, which are not objects.
++@inline
++priv fn gc_reaction_holds_obj(kind: u8) -> bool {
++    kind == REACT_AWAIT_GEN || kind == REACT_GEN_RETURN
+ }
+ 
+ /// Trace the side arena a kind owns. Every branch returns, so a kind with no references (a date, a
+@@ -584,6 +593,9 @@
+                 gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, on_reject)
+                 let child: i32 = heap.promises[p].reactions[j].child_promise
+                 if child >= 0i32 { gc_mark_obj(mut gc, mut grey, child.to_u32()) }
++                let rkind: u8 = heap.promises[p].reactions[j].kind
++                let aux: u32 = heap.promises[p].reactions[j].aux_id
++                if gc_reaction_holds_obj(rkind) { gc_mark_obj(mut gc, mut grey, aux) }
+             }
+         }
+         // The promise's single inline reaction lives beside the arena rather than in
+@@ -597,6 +609,9 @@
+             gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, on_reject)
+             let child: i32 = heap.prom_r0[p].child_promise
+             if child >= 0i32 { gc_mark_obj(mut gc, mut grey, child.to_u32()) }
++            let rkind: u8 = heap.prom_r0[p].kind
++            let aux: u32 = heap.prom_r0[p].aux_id
++            if gc_reaction_holds_obj(rkind) { gc_mark_obj(mut gc, mut grey, aux) }
+         }
+         return
+     }
+@@ -707,7 +722,17 @@
+         return
+     }
+     if kind == KIND_NATIVE {
+-        if p < heap.natives.len() { gc_mark_str(mut gc, heap.natives[p].name) }
++        if p < heap.natives.len() {
++            gc_mark_str(mut gc, heap.natives[p].name)
++            // An unclaimed resolve function settles a promise its `data` names (see
++            // `prom_make_resolver_pair`). That promise may be reachable through nothing else, and
++            // its reactions must still run when the resolver is called.
++            let nat: NativeObj = heap.natives[p]
++            if !nat.is_host && nat.native_id == PROM_NATIVE_RESOLVER && (nat.data & 1i64) == 0i64 {
++                let pid: u32 = ((nat.data >> 1i64) & 0xffff_ffffi64).to_u32()
++                if pid.to_u64() < heap.objs.len() && heap.objs[pid.to_u64()].alive { gc_mark_obj(mut gc, mut grey, pid) }
++            }
++        }
+         return
+     }
+     if kind == KIND_URL {
+@@ -1033,8 +1058,9 @@
+         if gc.str_marked[i] != GC_WHITE { continue }
+         // A lone surrogate is never a key, so the intern table cannot speak for a wide literal or a
+         // slice of one; it stays alive through the roots instead, because `vm_collect_roots` packs
+-        // every `vm.program.consts` slot. An unreachable lone-surrogate string built at runtime
+-        // owns nothing but its own buffers, so it is swept like any other dead string.
++        // every `vm.program.consts` slot and every string, regex pattern and template raw/cooked
++        // id the bytecode names. An unreachable lone-surrogate string built at runtime owns
++        // nothing but its own buffers, so it is swept like any other dead string.
+         if str_gc_sweep_release(mut strs, i.to_u32()) { freed_grow = true }
+     }
+     if freed_grow { str_gc_after_sweep(mut strs) }
+@@ -1042,9 +1068,11 @@
+ 
+ /// Mark every `StrId` the intern map still hands out, so its text outlives the collection.
+ ///
+-/// `const_strs`, `globals`, and the regex pattern pool hold `StrId`s that are not GC roots: the
+-/// compiler interns them, and that intern entry is what keeps them alive. Marking the ids is one
+-/// bounds-checked write each, and it keeps exactly the protection the old per-string probe gave.
++/// Interned ids (atoms, ASCII literals, global names, property keys) are kept alive here, whatever
++/// refers to them. Not every literal is interned: a non-ASCII entry in `const_strs`, the regex
++/// pattern pool or a template site is a plain table entry, so `vm_collect_roots` roots those pools
++/// itself. Marking the ids is one bounds-checked write each, and it keeps exactly the protection
++/// the old per-string probe gave.
+ priv fn gc_mark_interned(mut gc: GcState, strs: StrTable) {
+     let ids: [u32] = strs.intern.values_view()
+     let n: u64 = ids.len()
+--- a/src/vm/promise.blood
++++ b/src/vm/promise.blood
+@@ -1242,6 +1242,11 @@
+             let batch: u64 = if left > 64u64 { 64u64 } else { left }
+             if !vm_check_limits(mut vm, batch) { break }
+         }
++        // Between two jobs nothing but the VM's own state holds a value, unless a built-in drains.
++        if vm.loops == 0u32 {
++            vm_gc_point(mut vm)
++            if vm.has_fatal { break }
++        }
+         budget = if budget == 63u64 { 0u64 } else { budget + 1u64 }
+         // The job is read out of the queue into registers here and is never read back through
+         // `vm.running_job` again: publishing the 88-byte job as a single store and then loading a

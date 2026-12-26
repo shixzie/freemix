@@ -45,7 +45,7 @@ priv fn agent_parameters(spec: AgentSpec) -> Vec<AgentParam> {
         out.push(agent_param("project", .Text { bytes: 128 }, "Project ID from show.get; must match the launch grant."))
         if spec.bind != .Console { out.push(agent_param("log", .Text { bytes: 128 }, "Current daemon log ID from show.get. Changes on restart.")) }
         if spec.bind == .Show { out.push(agent_param("revision", .Counter, "Exact revision read or returned by the previous accepted command.")) }
-        out.push(agent_param("retryKey", .Text { bytes: 96 }, "Unique operation key: letters, digits, dot, colon, underscore, hyphen. Reuse only for an identical retry."))
+        out.push(agent_param("retryKey", .Text { bytes: 96 }, "Unique operation key: letters, digits, dot, colon, underscore, hyphen. Reuse only for an identical retry. A program may leave it out: the host then makes one from the run and the number of the call.", true))
     }
     move out
 }
@@ -59,7 +59,7 @@ priv fn agent_identifier(text: str) -> bool {
     true
 }
 
-priv fn agent_validate_names(params: Vec<AgentParam>, names: Vec<str>) fails { AgentError } {
+priv fn agent_validate_names(params: Vec<AgentParam>, names: Vec<str>, whole: bool = true) fails { AgentError } {
     for i in 0..names.len() {
         let found = false
         for p in params { if p.name == names[i] { found = true; break } }
@@ -70,6 +70,7 @@ priv fn agent_validate_names(params: Vec<AgentParam>, names: Vec<str>) fails { A
             if names[k] == names[i] { fail agent_error("duplicate_field", "Each field may appear only once.") }
         }
     }
+    if !whole { return }
     for p in params {
         if !p.optional && !names.contains(p.name) { fail agent_error("missing_field", "Supply '${p.name}'.") }
     }
@@ -203,7 +204,10 @@ priv fn agent_search_params() -> Vec<AgentParam> {
 }
 
 priv fn agent_program_params() -> Vec<AgentParam> {
-    [agent_param("code", .Text { bytes: CODE_MAX_BYTES }, "The program: statements, not a function.")]
+    [
+        agent_param("code", .Text { bytes: CODE_MAX_BYTES }, "The program: statements, not a function."),
+        agent_param("dry", .Flag, "Run the reads, stop at the first change, and answer with the changes it would have sent.", true),
+    ]
 }
 
 /// One method with its JSON Schema, for the resources.

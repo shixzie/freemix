@@ -1,0 +1,91 @@
+--- a/src/builtin/web.blood
++++ b/src/builtin/web.blood
+@@ -2291,6 +2291,17 @@
+ 
+ // Deep-clone one value; None after a thrown DataCloneError.
+ priv fn bi_web_clone_value(mut vm: Vm, v: Slot, mut seen: Map<u32, Slot>) -> Option<Slot> {
++    if vm.native_depth >= VM_MAX_NATIVE_DEPTH {
++        vm_throw_range(mut vm, "Maximum call stack size exceeded")
++        return .None
++    }
++    vm.native_depth += 1u32
++    let out: Option<Slot> = bi_web_clone_inner(mut vm, v, mut seen)
++    vm.native_depth -= 1u32
++    out
++}
++
++priv fn bi_web_clone_inner(mut vm: Vm, v: Slot, mut seen: Map<u32, Slot>) -> Option<Slot> {
+     if val_is_sym(v) {
+         bi_web_throw_clone(mut vm)
+         return .None
+--- a/src/vm.blood
++++ b/src/vm.blood
+@@ -348,7 +348,7 @@
+ /// Deepest built-in re-entry (a native calling program code that calls a native again). A native
+ /// callback costs real host stack frames, so this stays far below the host's own budget: the
+ /// RangeError arrives while there is still room to unwind.
+-priv const VM_MAX_NATIVE_DEPTH: u32 = 120u32
++priv const VM_MAX_NATIVE_DEPTH: u32 = 48u32
+ 
+ /// Instructions between limit and collector checks.
+ priv const FUEL_CHECK_INTERVAL: u64 = 4096u64
+@@ -1825,6 +1825,10 @@
+ /// pushed exactly as `OP_CALL` pushes it, so the call allocates neither an argument vector nor a
+ /// temporary for the argument, and only a callee that needs the general path builds one.
+ priv fn vm_call1(mut vm: Vm, callee: Slot, this_val: Slot, arg0: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
++    if vm.native_depth >= VM_MAX_NATIVE_DEPTH {
++        vm_throw_range(mut vm, "Maximum call stack size exceeded")
++        return .None
++    }
+     let mark: u64 = vm.stack.len()
+     let fmark: u64 = vm.frames.len()
+     if !vm.has_exception && !vm.has_fatal {
+@@ -1833,7 +1837,9 @@
+         vm.stack.push(callee)
+         vm.stack.push(arg0)
+         if vm_push_hot_frame(mut vm, callee, this_val, (mark + 2u64).to_u32(), 1u32, 2u32) {
++            vm.native_depth += 1u32
+             vm_resume_loop(mut vm)
++            vm.native_depth -= 1u32
+             if vm.has_exception || vm.has_fatal {
+                 while vm.frames.len() > fmark {
+                     vm_pop_frame(mut vm)
+@@ -2849,12 +2855,18 @@
+ 
+ /// Runs a normal (non-async, non-generator) closure to its return; `.None` on an exception.
+ priv fn vm_invoke_closure(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>, is_ctor: bool, ctor_obj: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
++    if vm.native_depth >= VM_MAX_NATIVE_DEPTH {
++        vm_throw_range(mut vm, "Maximum call stack size exceeded")
++        return .None
++    }
+     let mark: u64 = vm.stack.len()
+     let frame_index: u64 = vm.frames.len()
+     if !vm_push_closure_frame(mut vm, callee, this_val, args, FRAME_NORMAL, 0u32, is_ctor, ctor_obj) {
+         return .None
+     }
++    vm.native_depth += 1u32
+     vm_resume_loop(mut vm)
++    vm.native_depth -= 1u32
+     if vm.has_exception || vm.has_fatal {
+         while vm.frames.len() > frame_index {
+             vm_pop_frame(mut vm)
+--- a/src/vm/iter.blood
++++ b/src/vm/iter.blood
+@@ -1904,12 +1904,16 @@
+         stack_drop: 0u32,
+     })
+     vm.heap.generators[gi].state = GEN_EXECUTING
+-    if from_await && is_reject {
++    if vm.native_depth >= VM_MAX_NATIVE_DEPTH {
++        vm_throw_range(mut vm, "Maximum call stack size exceeded")
++    } else if from_await && is_reject {
+         vm_throw(mut vm, arg)
+         vm_unwind_to(mut vm, fbase)
+     }
+     if !vm.has_exception && !vm.has_fatal {
++        vm.native_depth += 1u32
+         vm_resume_loop(mut vm)
++        vm.native_depth -= 1u32
+     }
+     if !vm.suspended {
+         if vm.frames.len() > fbase { vm.frames.truncate(fbase) }

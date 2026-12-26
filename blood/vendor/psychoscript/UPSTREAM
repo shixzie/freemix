@@ -1,0 +1,35 @@
+PsychoScript, the Blood implementation: the JavaScript engine under pkgs/codemode.
+
+repository  https://github.com/anomalyco/psychoscript
+commit      430022e57b26604c9ea329e3c05abd0f8b3e83ba
+fetched     2026-12-24, as an archive of that commit (sha256 3483f5769299ad95ef228b2d3a25443bacf77ce64c673e58792cb82ee3346244)
+licence     MIT, see LICENSE
+directory   blood/psychoscript: package.blood and the whole of src/
+left out    host/ and ffi/ (files, network, processes and environment of the system; nothing here may link them), deps.sh
+
+Sums of package.blood and src/, made in this folder with
+  find package.blood src -type f | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256
+as it came  9a79b68dad990357e65a5a45c1a4403a7dfa18b7ebba45700303383b2f11656c
+as it is    74bd6c6ae5fd3b3ef5d2fd8f9a200fc1f327af77ca94b6a7882f36efa8296534
+
+patches/ holds every change of ours, to be applied in the order of their names with "patch -p1". A test in pkgs/codemode takes them
+back in its memory and holds the result against the first sum. "Known" is upstream's own issue, looked up on 2026-12-24.
+ 01-manifest         regex comes from the packages of our own toolchain (package.lock). Upstream's deps.sh names that of Blood 0.0.19;
+                     upstream's tests pass with that of 0.0.23 too.
+ 02-native-depth     A getter, toString, iterator, generator or constructor that calls itself, and structuredClone of a deep value, ended
+                     the process by a stack overflow. Every such entry counts now; the limit is 48 instead of 120, so that a build
+                     without optimisation fits in 5 MiB of stack. The program gets a RangeError. Known: #489, no fix yet.
+ 03-string-length    a + b beyond 16,777,216 characters lost its end without a word. Now a RangeError. Known: #475, fix in #477.
+ 04-late-rejections  A rejected promise that nobody awaited was not reported once a held call had been answered. Fixed upstream after our
+                     commit (#503).
+ 05-resume-clock     The time for which a call was held was charged to the program's own time. Fixed upstream after our commit (#504).
+ 06-collector        A collection in the middle of a built-in freed values that only the built-in held: undefined, other objects in their
+                     place, mostly without an error. Known: #456, #467, #480, #494, with fixes for one built-in after another (#460,
+                     #469, #484, #498). Here: memory is freed only between two instructions of the outermost loop and between two jobs,
+                     where the VM holds every value itself. The new roots of #460 and #498 are taken over. Garbage that a callback makes
+                     stays until the built-in returns; object and string counts then stop a program earlier. One of upstream's tests
+                     asked for a collection exactly at the string limit; its figures are changed.
+ 07-long-map         map over more than 65,536 elements lost every result. Known: #479, no fix yet.
+ 08-error-fields     A host's refusal can carry fields (code, hint ...) that the program finds on the error. An addition, no fault.
+
+To take a newer commit: replace package.blood and src/, drop the patches that upstream has by then, apply the others, run upstream's own tests, then pkgs/codemode.

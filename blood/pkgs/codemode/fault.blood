@@ -1,0 +1,62 @@
+namespace freemix.codemode
+
+/// The VM's last failure in our words. The kinds are read from its published envelope.
+// lint-ignore empty_catch_swallow -- an envelope that cannot be read leaves kind empty, which fault_word reports as an engine failure
+priv fn report_of(mut run: Run, logs: Vec<str>, truncated: bool) -> Report {
+    let nothing = std.bytes.Bytes.zeroed(1)
+    let none: [u8] = nothing.slice_mut(0, 0)
+    let size = ps.abi_outcome_out(mut run.vm, mut none)
+    let bytes = std.bytes.Bytes.zeroed(if size > 0 { size.to_u64() } else { 0 })
+    let room: [u8] = bytes.slice_mut(0, bytes.len())
+    let _ = ps.abi_outcome_out(mut run.vm, mut room)
+    let kind = ""
+    let message = ""
+    let line: u64 = 0
+    let column: u64 = 0
+    try {
+        let error = std.json.Cursor.new(bytes.view_of())
+        kind = error.str_or("kind", "")?
+        message = error.str_or("message", "")?
+        line = error.u64_or("line", 0)?
+        column = error.u64_or("col", 0)?
+    } catch {
+        _ => {}
+    }
+    let (error, hint, code) = fault_word(kind, message)
+    let place = shape_place(run.shape, line.to_u32(), column.to_u32())
+    // The first line says what is wrong; the rest are frames of the VM.
+    let end: u64 = 0
+    while end < message.len() && message.byte(end) != '\n' { end += 1 }
+    // "; raise Limits::max_steps" speaks to the host, not to the author of the program.
+    if error.ends_with("_limit") { end = std.num.min<u64>(end, message.find("; raise ") ?? end) }
+    let from: u64 = if error == "call_failed" && message.starts_with("Error: ") { 7 } else { 0 }
+    let short: str = message[from..end].clone()
+    Report {
+        result: "null"
+        fault: .Some(Fault { error: move error, message: move short, hint: move hint, line: place.0, column: place.1, code: move code })
+        logs: logs.clone()
+        refused: []
+        open: []
+        truncated
+    }
+}
+
+priv fn fault_word(kind: str, message: str) -> (str, str, str) {
+    match kind {
+        "ParseError" => ("syntax_error", "", "")
+        "UnsupportedSyntax" => ("unsupported", "", "")
+        "StepExceeded" => ("step_limit", "The program ran too long. Look for a loop that never ends, or ask for fewer items.", "")
+        "TimeoutExceeded" | "SliceExceeded" => ("time_limit", "The program ran too long. Use sleep or wait_for to wait; do not count in a loop.", "")
+        "MemoryLimitExceeded" | "ObjectLimitExceeded" | "StringLimitExceeded" => ("heap_limit", "The program holds too much. Ask for fewer items at a time.", "")
+        "ResultLimitExceeded" | "Truncated" => ("result_limit", "Return only the fields that you need.", "")
+        "InvalidDataValue" => ("type_error", "A result and an argument can only hold plain data.", "")
+        "ExecutionFailure" => {
+            if message.starts_with("TypeError") { return ("type_error", if message.contains("Promise") { "Put await before the call." } else { "" }, "") }
+            if message.starts_with("ReferenceError") { return ("reference_error", "Host functions are tools.<domain>.<method>; find them with search.", "") }
+            if message.starts_with("RangeError") { return ("range_error", "", "") }
+            if message.contains("unresolved promise") { return ("never_settles", "A promise in the program is never resolved.", "") }
+            ("uncaught", "", "")
+        }
+        _ => ("call_failed", "", kind.clone())
+    }
+}
