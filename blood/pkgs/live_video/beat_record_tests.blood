@@ -1,0 +1,187 @@
+namespace freemix.live_video
+
+// The prior clip and the armed one have disjoint red codes. Every picture
+// carries its own frame number and two spatial ramps in the other channels.
+priv fn beat_movie(dir: str, base: u64, count: u64) -> str
+    needs { std.sys.Fs, freemix.process.Processes } fails { std.sys.IoError, freemix.process.ProcError } {
+    let raw = "${dir}/plate-${base}.rgb"
+    let path = "${dir}/plate-${base}.mov"
+    let bytes: Vec<u8> = []
+    for n in 0..count {
+        for y in 0..16 {
+            for x in 0..32 {
+                bytes.push((base + n).to_u8())
+                bytes.push((5*x + n).to_u8())
+                bytes.push((9*y + n).to_u8())
+            }
+        }
+    }
+    std.sys.Fs.write_atomic(raw, bytes.view_of())?
+    let made = dio_tool(["-nostdin", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "32x16",
+        "-framerate", "30000/1001", "-i", raw, "-threads", "1", "-c:v", "rawvideo",
+        "-video_track_timescale", "30000", path.clone()])?
+    assert made.is_some()
+    path
+}
+
+@derive(Copy, Eq, Show)
+priv enum BeatTrial { Exact, Missed, Missing }
+
+priv fn beat_bind(mut deck: freemix.clip_deck.Deck, movie: freemix.live_source.LoadedMov, column: u64)
+    fails { freemix.clip_deck.DeckError } {
+    let cue = freemix.clip_deck.Cue {
+        clip: movie.media.clip_id(), source: freemix.types.FPS_2997,
+        marks: freemix.playback.Marks {
+            mark_in: freemix.playback.FrameIndex.new(0),
+            mark_out: freemix.playback.FrameIndex.new(movie.images.len() - 1),
+        },
+        speed: freemix.playback.PlaybackRate.normal(), direction: .Forward, cycle: .Loop, trigger: .Retrigger,
+    }
+    deck.bind(freemix.clip_deck.Pad { layer: 0, column }, cue, movie.media, true)?
+}
+
+priv struct BeatRun {
+    deck: freemix.clip_deck.Deck
+    music: freemix.clip_deck.BeatClock
+    press: freemix.clip_deck.Press
+    target: u64
+    trial: BeatTrial
+}
+
+priv fn beat_run(rate: freemix.types.FrameRate, trial: BeatTrial,
+    old: freemix.live_source.LoadedMov, incoming: freemix.live_source.LoadedMov)
+    -> BeatRun fails { freemix.tempo.Error, freemix.clip_deck.DeckError } {
+    let clock = freemix.tempo.Clock.new(120_000, freemix.tempo.Meter {}, 0)?
+    let music = freemix.clip_deck.BeatClock { clock, running: true, epoch: 1 }
+    let deck = freemix.clip_deck.Deck.new(rate)?
+    beat_bind(mut deck, old, 0)?
+    beat_bind(mut deck, incoming, 1)?
+    let _ = deck.launch(.Column(0), freemix.playback.ScheduleCoordinate.new(0))?
+    let press = deck.arm(.Column(1), .Beat, music, 1)?
+    // Independently round the half-second boundary at each output rate.
+    let target = if rate == freemix.types.FPS_2997 { 15u64 } else { 30u64 }
+    BeatRun { deck, music, press, target, trial }
+}
+
+priv fn beat_dispatch(mut run: BeatRun, incoming: freemix.live_source.LoadedMov,
+    at: freemix.playback.ScheduleCoordinate) fails { freemix.clip_deck.DeckError } {
+    // The recording stays continuous when the scheduler misses a callback.
+    if run.trial == .Missed && at.value == run.target { return }
+    if run.trial == .Missing && at.value == run.target {
+        assert (try run.deck.advance_beat(run.music, at, [])) is .Err(.Missing { clip, .. }) && clip == incoming.media.clip_id()
+        return
+    }
+    // The first frame is available again on every later tick in both
+    // failure cases. Neither may silently substitute a late launch.
+    let key = freemix.clip_deck.AssetKey {
+        clip: incoming.media.clip_id(), frame: freemix.playback.FrameIndex.new(0), at,
+    }
+    let first = freemix.clip_deck.Asset { key, image: incoming.images[0].clone() }
+    let result = run.deck.advance_beat(run.music, at, [first])?
+    if at.value < run.target { assert result == .Waiting(run.target) }
+    else if at.value == run.target { assert result == .Launched(run.press) }
+    else if run.trial == .Missed && at.value == run.target + 1 { assert result == .Missed }
+    else { assert result == .Idle }
+}
+
+priv fn beat_picture(deck: freemix.clip_deck.Deck, at: freemix.playback.ScheduleCoordinate,
+    old: freemix.live_source.LoadedMov, incoming: freemix.live_source.LoadedMov)
+    -> freemix.video.FrameBuffer fails { freemix.clip_deck.RenderError } {
+    let layer = freemix.clip_deck.Layer { group: .A }
+    let plan = deck.plan(at, [layer, layer, layer, layer])?
+    let .Some(key) = plan.request(0) else { fail freemix.clip_deck.RenderError.StalePlan }
+    let image = if key.clip == old.media.clip_id() {
+        old.images[key.frame.value].clone()
+    } else {
+        assert key.clip == incoming.media.clip_id()
+        incoming.images[key.frame.value].clone()
+    }
+    plan.render(at, [freemix.clip_deck.Asset { key, image }], 32, 16, 0, 1)?
+}
+
+priv fn beat_record(path: str, rate: freemix.types.FrameRate, trial: BeatTrial,
+    old: freemix.live_source.LoadedMov, incoming: freemix.live_source.LoadedMov)
+    needs { freemix.live_sink.Sinks, std.sys.Clock }
+    fails { freemix.live_sink.SinkError, freemix.clip_deck.DeckError, freemix.tempo.Error,
+        freemix.clip_deck.RenderError, freemix.video.VideoError, VideoError } {
+    let run = beat_run(rate, trial, old, incoming)?
+    let (show, project) = rig([])
+    let cache = Cache.new()
+    show.frame_rate = rate
+    show.inputs[0].source = .Device { stable_key: "deck" }
+    show.switcher.mixes[0].program = .Input(vid(1))
+    project.settings.video.dims = freemix.types.VideoDimensions { width: 32, height: 16 }
+    let format = freemix.types.VideoFormat { dims: project.settings.video.dims, rate,
+        pixel: .Rgba8, scan: .Progressive, color: freemix.types.BT709_LIMITED }
+    let sink = freemix.live_sink.Sinks.open(freemix.live_sink.SinkSpec {
+        target: .File { path: path.clone(), container: .Mkv, wav: .None }, encoder: .Ffv1, acceleration: .Software,
+        width: 32, height: 16, fps_num: rate.num, fps_den: rate.den, queue_frames: SR_TICKS,
+    })?
+    for t in 0..SR_TICKS {
+        show.current_frame = t
+        let at = freemix.playback.ScheduleCoordinate.new(t)
+        beat_dispatch(mut run, incoming, at)?
+        let image = beat_picture(run.deck, at, old, incoming)?
+        let pts = rate.pts_ns(t)
+        let raw = image.to_rgba8_raw(format, pts, (rate.pts_ns(t + 1) - pts).to_u64())?
+        let program = render(mut cache, show, project, [freemix.render.SourceFrame { input: 1, frame: raw }], .Program, 32, 16)?
+        assert program.pts_ns == pts
+        let silence = Vec.filled(2 * (sr_start(rate, t + 1) - sr_start(rate, t)), 0.0f32)
+        assert freemix.live_sink.Sinks.push(sink, program.data, silence)? == .Queued
+    }
+    sr_finish(sink, sr_start(rate, SR_TICKS))?
+}
+
+// Independent oracle: no transport, render keys, cache or submitted bytes.
+priv fn beat_check(raw: [u8], rate: freemix.types.FrameRate, trial: BeatTrial) -> Option<u64> {
+    assert raw.len() == SR_BYTES * SR_TICKS
+    let target = if rate.num == 30_000 { 15u64 } else { 30u64 }
+    let first: Option<u64> = .None
+    for t in 0..SR_TICKS {
+        let changed = trial == .Exact && t >= target
+        let elapsed = if changed { t - target } else { t }
+        let n = (elapsed * 30_000 / rate.num) % (if changed { 7u64 } else { 11u64 })
+        let r = (if changed { 160u64 } else { 32u64 }) + n
+        if first.is_none() && raw[t * SR_BYTES] == 160 { first = .Some(t) }
+        for y in 0..16 {
+            for x in 0..32 {
+                let i = t * SR_BYTES + 4 * (32*y + x)
+                assert raw[i] == r.to_u8() && raw[i+1] == (5*x+n).to_u8()
+                assert raw[i+2] == (9*y+n).to_u8() && raw[i+3] == 255
+            }
+        }
+    }
+    if trial == .Exact { assert first == .Some(target) } else { assert first.is_none() }
+    first
+}
+
+test "beat recording: preloaded MOV changes Program on the exact beat, missed and missing stay on the prior clip" {
+    provide { DeepIoHost } { provide { std.sys.SystemProcess, freemix.process.Processes.Posix } {
+        provide { freemix.live_source.OfflineMovies.Local, freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            let caps: Option<freemix.live_sink.SinkCaps> = try freemix.live_sink.Sinks.probe()
+            let supported = caps is .Some(c) && c.ffv1
+            if !supported || dio_tool(["-version"], "ffprobe")?.is_none() {
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+                std.sys.Stdio.eprintln("skipped: beat recording needs FFmpeg and ffprobe")
+                return
+            }
+            let tmp = std.test.TempDir.with_prefix("fmbeat")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = std.test.TempDir.path(tmp)
+            let a = beat_movie(dir, 32, 11)?
+            let b = beat_movie(dir, 160, 7)?
+            let (old, incoming) = freemix.live_source.OfflineMovies.load_pair(a, b)?
+            for rate in [freemix.types.FPS_2997, freemix.types.FPS_5994] {
+                for trial in [BeatTrial.Exact, BeatTrial.Missed, BeatTrial.Missing] {
+                    let path = "${dir}/${rate.num}-${trial}.mkv"
+                    beat_record(path, rate, trial, old, incoming)?
+                    let raw = dio_tool(["-nostdin", "-v", "error", "-i", path.clone(), "-map", "0:v:0",
+                        "-fps_mode", "passthrough", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])? ?? Vec.new<u8>()
+                    let first = beat_check(raw, rate, trial)
+                    let origin = sr_timestamps(path, "v:0", rate, true)?
+                    std.sys.Stdio.eprintln("beat recording ${rate.num}/${rate.den} ${trial} FFV1: ${raw.len()} bytes, first new frame ${std.text.show(first)}, origin ${origin} ms")
+                }
+            }
+        }
+    } }
+}
