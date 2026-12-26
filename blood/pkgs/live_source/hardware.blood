@@ -62,6 +62,32 @@ priv fn single_movie(text: str, found: Streams) -> bool {
     count == 1 && groups && mov && movie_track(track, found.turn, found.download)
 }
 
+// Require one matching profile and numeric fourcc. ProRes 4444 and XQ
+// may carry alpha and must never be reduced to a 4:2:2 device surface.
+priv fn movie_profile(track: Vec<str>, download: Download) -> bool {
+    let profile = ""
+    let tag = ""
+    for line in track {
+        if line.starts_with("profile=") {
+            if !profile.is_empty() { return false }
+            profile = line.clone()
+        }
+        if line.starts_with("codec_tag=") {
+            if !tag.is_empty() { return false }
+            tag = line.clone()
+        }
+    }
+    if download == .Av1 { return profile == "profile=Main" && tag == "codec_tag=0x31307661" }
+    if download != .ProRes { return false }
+    match profile {
+        "profile=Proxy" => tag == "codec_tag=0x6f637061"
+        "profile=LT" => tag == "codec_tag=0x73637061"
+        "profile=Standard" => tag == "codec_tag=0x6e637061"
+        "profile=HQ" => tag == "codec_tag=0x68637061"
+        _ => false
+    }
+}
+
 priv fn movie_track(track: Vec<str>, turn: Turn, download: Download) -> bool {
     let finite = false
     let matrix = false
@@ -72,14 +98,11 @@ priv fn movie_track(track: Vec<str>, turn: Turn, download: Download) -> bool {
             matrix = true
         }
     }
-    // Numeric fourccs for av01 and apcn avoid arbitrary tag characters.
-    let (profile, tag) = if download == .Av1 { ("profile=Main", "codec_tag=0x31307661") }
-        else { ("profile=Standard", "codec_tag=0x6e637061") }
-    for field in [profile, tag, "DISPOSITION:dependent=0",
+    for field in ["DISPOSITION:dependent=0",
         "DISPOSITION:still_image=0", "DISPOSITION:multilayer=0"] {
         if !track.contains(field) { return false }
     }
-    finite
+    finite && movie_profile(track, download)
 }
 
 /// Only VideoToolbox has been verified for AV1 and ProRes. Never substitute it for a

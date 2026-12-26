@@ -47,7 +47,9 @@ orientation. H.264 accepts 8-bit 4:2:0 with limited or unspecified range.
 On macOS, `auto` and `videotoolbox` also accept one of these video tracks:
 
 - 8-bit 4:2:0 AV1 Main in MP4 (`av01`).
-- 10-bit 4:2:2 ProRes Standard in QuickTime MOV (`apcn` with `qt` major brand).
+- 10-bit 4:2:2 ProRes Proxy, LT, Standard or HQ in QuickTime MOV
+  (`apco`, `apcs`, `apcn` or `apch` respectively, with `qt` major brand).
+  ProRes 4444 and XQ stay on software to preserve alpha.
 
 Both require explicit limited range and BT.709 matrix, transfer and
 primaries. Audio tracks and a supported display matrix are fine. Missing
