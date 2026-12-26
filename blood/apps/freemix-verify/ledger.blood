@@ -35,9 +35,16 @@ priv fn metadata(id: str, source: toml.Value, copy: toml.Value) fails { Invalid 
     }
 }
 
-priv fn evidence(id: str, row: toml.Value, index: Index) -> str fails { Invalid } {
+/// Links to the tests a row cites. Only a blocked row of the extension may cite none (`bare`), and then its gap says so.
+priv fn evidence(id: str, row: toml.Value, index: Index, bare: bool) -> str fails { Invalid } {
     let .Some(refs) = row.get_array("evidence") else { fail Invalid { detail: "${id}: expected evidence list" } }
-    if refs.is_empty() { fail Invalid { detail: "${id}: no evidence" } }
+    if refs.is_empty() {
+        if !bare { fail Invalid { detail: "${id}: no evidence" } }
+        if row.get_str("status") != .Some("blocked") || !(row.get_str("gap") ?? "").contains("No evidence: ") {
+            fail Invalid { detail: "${id}: only a blocked row whose gap says \"No evidence: \" and why may cite no test" }
+        }
+        return "none"
+    }
     let seen: Map<str, bool> = Map.new()
     let links = ""
     for item in refs {
@@ -158,7 +165,7 @@ priv fn progress(id: str, contract: toml.Value, row: toml.Value) -> (i64, str, s
     (phase, status, gap)
 }
 
-priv fn join(source: Map<str, toml.Value>, docs: Map<str, Requirement>, rows: [toml.Value], index: Index, matrix: bool) -> Section fails { Invalid } {
+priv fn join(source: Map<str, toml.Value>, docs: Map<str, Requirement>, rows: [toml.Value], index: Index, bare: bool, matrix: bool) -> Section fails { Invalid } {
     let seen: Map<str, bool> = Map.new()
     let counts: Map<str, u64> = Map.new()
     let detail = "\n| ID | Phase | Priority | Capability | Blood | Evidence | Remaining work |\n|---|---:|---|---|---|---|---|\n"
@@ -174,7 +181,7 @@ priv fn join(source: Map<str, toml.Value>, docs: Map<str, Requirement>, rows: [t
             fail Invalid { detail: "${id}: specification mismatch" }
         }
         let (phase, status, gap) = progress(id, contract, row)?
-        let refs = evidence(id, row, index)?
+        let refs = evidence(id, row, index, bare)?
         for key in ["${phase}:${status}", status.clone()] { counts.insert(key.clone(), (counts.lookup(key) ?? 0) + 1) }
         if matrix {
             detail.push("| ${id} | ${phase} | ${doc.priority} | ${doc.capability} | ${status} | ${refs} | ${gap} |\n")
@@ -207,7 +214,7 @@ priv fn report(product_file: toml.Value, ledger: toml.Value, spec: str, extensio
         let id = match row.get_table("contract") { .Some(contract) => contract.get_str("id") ?? "", .None => "" }
         if more.contains(id) { added.push(row.clone()) } else { own.push(row.clone()) }
     }
-    let product = join(source, docs, own, index, matrix)?
+    let product = join(source, docs, own, index, false, matrix)?
     let features = if extension is .Some(_) { "${own.len()} contract, ${added.len()} extension features" } else { "${own.len()} features" }
     let out = "# Blood coverage: ${features}, ${index.packages.len()} packages\n\n"
     out.push("Generated from [roadmap.toml](roadmap.toml). See [acceptance criteria](../docs/spec/feature-parity.md) and [how to run the linked tests](apps/freemix-verify/README.md).\n\n")
@@ -224,7 +231,7 @@ priv fn report(product_file: toml.Value, ledger: toml.Value, spec: str, extensio
     }
     if matrix { out.push(product.detail) }
     if extension is .Some(e) {
-        let section = join(more, requirements(e.spec)?, added, index, matrix)?
+        let section = join(more, requirements(e.spec)?, added, index, true, matrix)?
         out.push("\n## Extension\n\nThese rows are FreeMix's own and no part of the product contract. See [their acceptance criteria](extension.md) and [their contract](extension.toml).\n\n")
         out.push("| Model | Adapter | Exercised | Blocked | Total |\n|---:|---:|---:|---:|---:|\n")
         out.push("| ${section.count("model")} | ${section.count("adapter")} | ${section.count("exercised")} | ${section.count("blocked")} | ${section.total} |\n")

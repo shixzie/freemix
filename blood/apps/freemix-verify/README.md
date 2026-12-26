@@ -48,7 +48,9 @@ acceptance cells in `blood/extension.md`. Their local rows stand in
 given apart. An extension row may depend on product rows, never the other
 way round, and must not use a product ID. Its owner, profiles, kind and
 status must be ones the product contract has, so that a row can move there
-as a copy. Both files or neither must exist.
+as a copy. Both files or neither must exist. An extension row that is
+`blocked` may have an empty `evidence` list when its gap says `No evidence: `
+and why; `run` refuses such a row, because there is nothing to run.
 
 The verifier indexes literal `test "name" {` and seeded `test "name" (`
 declarations in local Blood sources. Only `run` executes tests. A test can

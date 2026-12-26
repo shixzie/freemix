@@ -1,0 +1,169 @@
+# FreeMix's own additions to the product contract (features.toml), in its format, so that a row can move there as a copy.
+# Capability and acceptance: extension.md. Local state and evidence: roadmap.toml. freemix-verify checks all of them.
+schema_version = 3
+
+[[tests]]
+id = "accept-vj-001"
+state = "planned"
+[[tests]]
+id = "accept-vj-002"
+state = "planned"
+[[tests]]
+id = "accept-vj-003"
+state = "planned"
+[[tests]]
+id = "accept-vj-004"
+state = "planned"
+[[tests]]
+id = "accept-vj-005"
+state = "planned"
+[[tests]]
+id = "accept-vj-006"
+state = "planned"
+[[tests]]
+id = "accept-vj-007"
+state = "planned"
+[[tests]]
+id = "accept-vj-008"
+state = "planned"
+[[tests]]
+id = "accept-vj-009"
+state = "planned"
+[[tests]]
+id = "accept-vj-010"
+state = "planned"
+[[tests]]
+id = "accept-vj-011"
+state = "planned"
+
+[[features]]
+id = "VJ-001"
+kind = "adapter"
+priority = "P3"
+phase = 9
+owner = "graphics-data-automation-plugins"
+dependencies = ["IN-020", "SW-002", "SW-007", "RC-015"]
+capability_profiles = ["windows-tier1", "macos-tier1", "linux-tier1", "vendor-certified"]
+tests = ["accept-vj-001"]
+status = "planned"
+substitution_policy = "equivalent-behavior-allowed"
+
+[[features]]
+id = "VJ-002"
+kind = "adapter"
+priority = "P3"
+phase = 9
+owner = "graphics-data-automation-plugins"
+dependencies = ["VJ-001"]
+capability_profiles = ["windows-tier1", "macos-tier1", "linux-tier1"]
+tests = ["accept-vj-002"]
+status = "planned"
+substitution_policy = "equivalent-behavior-allowed"
+
+[[features]]
+id = "VJ-003"
+kind = "adapter"
+priority = "P3"
+phase = 9
+owner = "media-core-clocks"
+dependencies = ["RC-005", "RC-010"]
+capability_profiles = ["windows-tier1", "macos-tier1", "linux-tier1"]
+tests = ["accept-vj-003"]
+status = "planned"
+substitution_policy = "equivalent-behavior-allowed"
+
+[[features]]
+id = "VJ-004"
+kind = "adapter"
+priority = "P3"
+phase = 9
+owner = "graphics-data-automation-plugins"
+dependencies = ["VJ-003", "GX-011"]
+capability_profiles = ["windows-tier1", "macos-tier1", "linux-tier1"]
+tests = ["accept-vj-004"]
+status = "planned"
+substitution_policy = "equivalent-behavior-allowed"
+
+[[features]]
+id = "VJ-005"
+kind = "adapter"
+priority = "P3"
+phase = 9
+owner = "gpu-compositor-color"
+dependencies = ["IN-003", "IN-010", "SW-006", "VJ-003"]
+capability_profiles = ["windows-tier1", "macos-tier1", "linux-tier1", "profile-a-hd"]
+tests = ["accept-vj-005"]
+status = "planned"
+substitution_policy = "equivalent-behavior-allowed"
+
+[[features]]
+id = "VJ-006"
+kind = "adapter"
+priority = "P3"
+phase = 9
+owner = "audio-dsp"
+dependencies = ["AU-002", "AU-005", "VJ-004"]
+capability_profiles = ["windows-tier1", "macos-tier1", "linux-tier1"]
+tests = ["accept-vj-006"]
+status = "planned"
+substitution_policy = "equivalent-behavior-allowed"
+
+[[features]]
+id = "VJ-007"
+kind = "adapter"
+priority = "P3"
+phase = 9
+owner = "gpu-compositor-color"
+dependencies = ["OR-011", "SW-012"]
+capability_profiles = ["windows-tier1", "macos-tier1", "linux-tier1", "vendor-certified"]
+tests = ["accept-vj-007"]
+status = "planned"
+substitution_policy = "equivalent-behavior-allowed"
+
+[[features]]
+id = "VJ-008"
+kind = "adapter"
+priority = "P3"
+phase = 9
+owner = "graphics-data-automation-plugins"
+dependencies = ["RC-005", "RC-006"]
+capability_profiles = ["windows-tier1", "macos-tier1", "linux-tier1", "vendor-certified"]
+tests = ["accept-vj-008"]
+status = "planned"
+substitution_policy = "equivalent-behavior-allowed"
+
+[[features]]
+id = "VJ-009"
+kind = "adapter"
+priority = "P3"
+phase = 9
+owner = "codecs-network-recording"
+dependencies = ["IN-004", "VJ-005"]
+capability_profiles = ["windows-tier1", "macos-tier1", "linux-tier1", "profile-b-uhd"]
+tests = ["accept-vj-009"]
+status = "planned"
+substitution_policy = "equivalent-behavior-allowed"
+
+[[features]]
+id = "VJ-010"
+kind = "adapter"
+priority = "P3"
+phase = 9
+owner = "platform-professional-hardware"
+dependencies = ["IN-011", "SW-012"]
+capability_profiles = ["windows-tier1", "macos-tier1", "linux-tier1", "vendor-certified"]
+tests = ["accept-vj-010"]
+status = "planned"
+substitution_policy = "equivalent-behavior-allowed"
+
+[[features]]
+id = "VJ-011"
+kind = "adapter"
+priority = "P3"
+phase = 9
+owner = "media-core-clocks"
+dependencies = ["VJ-003"]
+capability_profiles = ["windows-tier1", "macos-tier1", "linux-tier1", "vendor-certified"]
+tests = ["accept-vj-011"]
+status = "planned"
+substitution_policy = "equivalent-behavior-allowed"

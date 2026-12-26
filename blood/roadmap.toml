@@ -1910,3 +1910,201 @@ capability_profiles = ["windows-tier1", "macos-tier1", "linux-tier1"]
 tests = ["accept-rc-018"]
 status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
+
+[[features]]
+status = "blocked"
+evidence = ["freemix.plugins#plugin live: crashes back off, then quarantine until released", "freemix.browser#browser isolate: crashes and hangs restart with backoff, then quarantine and clear the picture", "freemix.compositor#effects match the reference integer formulas"]
+gap = "Must. Nothing of this row is in the tree; the linked tests cover only prerequisites that a program reaches. A probe outside the tree loaded three example plug-ins of the FFGL SDK and drew them with software OpenGL under Linux. The helper, its place in the daemon, parameters, scanning, warm-up and the fault rules are to be built. The confinement package has a profile for the helper, which no program uses yet. A graphics card, commercial plug-ins, macOS and Windows need hardware that no test machine has."
+capability = "FFGL plug-in host: real-time effects, sources and mixers"
+acceptance = "A supervised helper, never the daemon, loads FFGL 2.x plug-ins only from folders the operator allows, tries each in a throwaway process with a time limit, and lists name, ID, type, version, parameters and load result; an effect on a layer, a source as an input and a mixer as a transition each change the recorded Program; every parameter is set from pages, surfaces, agents and automation, and saved; a layer with an effect is one frame late, always, and the operator sees that number; a frame the helper misses shows the plain picture of the same moment and is counted; an effect goes on air only after it is warmed up; a plug-in that crashes, hangs or leaks restarts with back-off, is disabled by name after repeated failures and never delays Program; a plug-in missing on another machine is named and its layer passes through"
+[features.contract]
+id = "VJ-001"
+kind = "adapter"
+priority = "P3"
+phase = 9
+owner = "graphics-data-automation-plugins"
+dependencies = ["IN-020", "SW-002", "SW-007", "RC-015"]
+capability_profiles = ["windows-tier1", "macos-tier1", "linux-tier1", "vendor-certified"]
+tests = ["accept-vj-001"]
+status = "planned"
+substitution_policy = "equivalent-behavior-allowed"
+
+[[features]]
+status = "blocked"
+evidence = ["freemix.browser#browser isolate: crashes and hangs restart with backoff, then quarantine and clear the picture", "freemix.compositor#effects match the reference integer formulas"]
+gap = "Must. Nothing of this row is in the tree; the linked tests cover only prerequisites that a program reaches. The header, the passes and the compiler errors are to be built in the helper of VJ-001 and compared with reference pictures; speed on a graphics card needs hardware."
+capability = "ISF shaders as effects, generators and transitions"
+acceptance = "ISF 2 files from allowed folders compile in the effects helper, never in the daemon; the JSON header becomes typed parameters with names, ranges and defaults; multi-pass, persistent, float and sized buffers, imported images, time, date and audio inputs behave as the specification says on published reference shaders; a compile error is shown with its line and leaves the last good version on air; an edited file reloads without a late frame"
+[features.contract]
+id = "VJ-002"
+kind = "adapter"
+priority = "P3"
+phase = 9
+owner = "graphics-data-automation-plugins"
+dependencies = ["VJ-001"]
+capability_profiles = ["windows-tier1", "macos-tier1", "linux-tier1"]
+tests = ["accept-vj-002"]
+status = "planned"
+substitution_policy = "equivalent-behavior-allowed"
+
+[[features]]
+status = "blocked"
+evidence = ["freemix.automation#midi parser running status and interleaved realtime"]
+gap = "Must. Nothing of this row is in the tree; the linked tests cover only prerequisites that a program reaches. MIDI clock bytes are parsed and nothing follows them; the show has no tempo. The engine, quantised starts, saving, controls and a recording measured against a click track are to be built; a real sequencer needs hardware."
+capability = "Tempo and beat clock"
+acceptance = "One show tempo from 20 to 300 BPM has beat, bar and phase on the frame clock; tap tempo ignores a stray tap; MIDI clock with start, stop, continue and song position is followed through jitter and loss, and sent; nudge, halve, double and resync work from every control; a cut, transition, cue or clip armed for the next beat, bar or phrase starts in the recording on the frame nearest that beat for one hour without drift; losing the source holds the tempo and raises an alert"
+[features.contract]
+id = "VJ-003"
+kind = "adapter"
+priority = "P3"
+phase = 9
+owner = "media-core-clocks"
+dependencies = ["RC-005", "RC-010"]
+capability_profiles = ["windows-tier1", "macos-tier1", "linux-tier1"]
+tests = ["accept-vj-003"]
+status = "planned"
+substitution_policy = "equivalent-behavior-allowed"
+
+[[features]]
+status = "blocked"
+evidence = ["freemix.live_video#scale about the anchor, size, opacity and crop tracks reach the pixels", "freemix.automation#surface profiles: learning tells faders, touch, buttons, pairs and ways of counting apart"]
+gap = "Must. Nothing of this row is in the tree; the linked tests cover only prerequisites that a program reaches. Keyframes and control surfaces move parameters; nothing modulates them. The engine, a list of addressable parameters, controls and the proof on a recording are to be built."
+capability = "Modulation of parameters"
+acceptance = "Beat-synced or free LFOs, step sequences, envelopes and audio sources drive any numeric parameter that the show exposes, with amount, offset, range, smoothing and curve; a modulation is saved data, never code; the operator's own value stays visible and returns when it is removed; number and cost are bounded and shown; the recorded picture follows the computed curve on every frame and the journal does not grow with it"
+[features.contract]
+id = "VJ-004"
+kind = "adapter"
+priority = "P3"
+phase = 9
+owner = "graphics-data-automation-plugins"
+dependencies = ["VJ-003", "GX-011"]
+capability_profiles = ["windows-tier1", "macos-tier1", "linux-tier1"]
+tests = ["accept-vj-004"]
+status = "planned"
+substitution_policy = "equivalent-behavior-allowed"
+
+[[features]]
+status = "blocked"
+evidence = ["freemix.live_source#clips play with exact counts, bounds, padding, looping, trim, seek and pause", "freemix.live_video#nested scene scales authored geometry and rejects recursive inputs"]
+gap = "Must. Nothing of this row is in the tree; the linked tests cover only prerequisites that a program reaches. Clips, lists and layers exist separately. The compositor has four blend modes and no show can choose one. The grid, launch rules, crossfader, remaining modes and pages are to be built; how many clips play at once needs a measured machine."
+capability = "Clip deck with layers, blend modes and crossfader"
+acceptance = "A saved grid of at least 4 layers by 8 columns launches clips, stills, generators and live inputs one by one or by column, with toggle, hold, retrigger and one-shot starts, loop, ping-pong, speed and beat-matched length; launches wait for the chosen beat; each layer has opacity, solo, bypass, effects and at least nine blend modes; a crossfader mixes layer groups A and B; a preloaded clip shows its first frame on the armed frame of the recording; a missing clip keeps the previous one on air and is named"
+[features.contract]
+id = "VJ-005"
+kind = "adapter"
+priority = "P3"
+phase = 9
+owner = "gpu-compositor-color"
+dependencies = ["IN-003", "IN-010", "SW-006", "VJ-003"]
+capability_profiles = ["windows-tier1", "macos-tier1", "linux-tier1", "profile-a-hd"]
+tests = ["accept-vj-005"]
+status = "planned"
+substitution_policy = "equivalent-behavior-allowed"
+
+[[features]]
+status = "blocked"
+evidence = ["freemixd#loudness: every momentary, short-term, integrated and range value is that of FFmpeg's ebur128, and the true peak too"]
+gap = "Should. Nothing of this row is in the tree; the linked tests cover only prerequisites that a program reaches. Peak, RMS and loudness meters exist; the tree has no spectrum and no onset detection. The analysis, its cost bound and the proof on a recording are to be built."
+capability = "Audio analysis for visuals"
+acceptance = "Level, envelope, at least eight frequency bands, a spectrum and onsets of any chosen bus or strip are published for each frame to modulation, FFGL and ISF; test tones land in the right band, a click is reported within two frames, silence reads zero, gain can follow the programme automatically, and the recorded picture and sound agree within two frames"
+[features.contract]
+id = "VJ-006"
+kind = "adapter"
+priority = "P3"
+phase = 9
+owner = "audio-dsp"
+dependencies = ["AU-002", "AU-005", "VJ-004"]
+capability_profiles = ["windows-tier1", "macos-tier1", "linux-tier1"]
+tests = ["accept-vj-006"]
+status = "planned"
+substitution_policy = "equivalent-behavior-allowed"
+
+[[features]]
+status = "blocked"
+evidence = ["freemix.virtualset#projected quad keeps all four authored corners", "freemixd#routes: a missing input blanks its own output without starving the other display"]
+gap = "Should. Nothing of this row is in the tree; the linked tests cover only prerequisites that a program reaches. Display outputs show a whole picture. Virtual sets already project onto four corners, which slices can reuse. Slices, grids, blending and pages are to be built; projectors and an LED processor need hardware."
+capability = "Output mapping: slices, warp and edge blending"
+acceptance = "Each output is made of slices with source region, target region, rotation, flip and any pixel size; a slice bends by four corners or a grid of points and takes a mask; overlapping projectors blend with adjustable width, curve, gamma and black level; a test grid shows on chosen outputs only; warp and blending affect no recording or stream unless routed there; geometry is within one pixel of a reference and a saved mapping returns after a restart"
+[features.contract]
+id = "VJ-007"
+kind = "adapter"
+priority = "P3"
+phase = 9
+owner = "gpu-compositor-color"
+dependencies = ["OR-011", "SW-012"]
+capability_profiles = ["windows-tier1", "macos-tier1", "linux-tier1", "vendor-certified"]
+tests = ["accept-vj-007"]
+status = "planned"
+substitution_policy = "equivalent-behavior-allowed"
+
+[[features]]
+status = "blocked"
+evidence = ["freemix.automation#net tally: a 3.1 packet is the 18 bytes of the published layout", "freemix.automation#osc message exact fixture"]
+gap = "Should. Nothing of this row is in the tree; the linked tests cover only prerequisites that a program reaches. OSC and TSL tally cross the network; DMX does not. Both protocols, mapping and pixel sampling are to be built; a desk, a node and fixtures need hardware."
+capability = "Lighting control: Art-Net and sACN"
+acceptance = "The show receives DMX universes over Art-Net 4 and sACN (ANSI E1.31), learns channels and 16-bit pairs onto actions and parameters, honours sACN priority and source loss, and sends universes, including pixel maps sampled from any picture, at a bounded rate; only chosen interfaces and universes are open; malformed and flooding packets cost no Program frame; an independent implementation reads and writes the same values"
+[features.contract]
+id = "VJ-008"
+kind = "adapter"
+priority = "P3"
+phase = 9
+owner = "graphics-data-automation-plugins"
+dependencies = ["RC-005", "RC-006"]
+capability_profiles = ["windows-tier1", "macos-tier1", "linux-tier1", "vendor-certified"]
+tests = ["accept-vj-008"]
+status = "planned"
+substitution_policy = "equivalent-behavior-allowed"
+
+[[features]]
+status = "blocked"
+evidence = ["freemix.live_source#clips play with exact counts, bounds, padding, looping, trim, seek and pause"]
+gap = "Should. Nothing of this row is in the tree; the linked tests cover only prerequisites that a program reaches. Files play through FFmpeg, whose HAP and DXV decoders run on the processor; no fixture proves either here. Fast jumps, reverse play, upload of compressed textures, import and the layer count are to be built; the count needs a graphics card."
+capability = "Clips in GPU texture codecs"
+acceptance = "HAP, HAP Alpha, HAP Q and DXV files play, loop, reverse, scrub and jump on the exact frame with alpha; a jump shows its frame within two frames of the show; import makes a HAP copy beside the original with progress and cancel; at least six 1080p60 layers play together on the certified machine, and the capacity shown beforehand is right"
+[features.contract]
+id = "VJ-009"
+kind = "adapter"
+priority = "P3"
+phase = 9
+owner = "codecs-network-recording"
+dependencies = ["IN-004", "VJ-005"]
+capability_profiles = ["windows-tier1", "macos-tier1", "linux-tier1", "profile-b-uhd"]
+tests = ["accept-vj-009"]
+status = "planned"
+substitution_policy = "equivalent-behavior-allowed"
+
+[[features]]
+status = "blocked"
+evidence = ["freemix.devices#pipewire: a published buffer reaches every link of its port, and none while nobody listens"]
+gap = "Later. Nothing of this row is in the tree; the linked tests cover only prerequisites that a program reaches. The PipeWire client moves pictures through shared memory. Named program-to-program sharing, buffers on the graphics card, Syphon and Spout are to be built; the last three need hardware and those systems. OMT covers other machines."
+capability = "Texture sharing with other programs"
+acceptance = "Any output is offered to, and any input taken from, another program on the same machine through Syphon on macOS, Spout on Windows and PipeWire on Linux, with alpha, size changes, name discovery and reconnection; an independent program shows and sends the same frames; the peer's crash costs no Program frame; where buffers are shared on the graphics card the status says so"
+[features.contract]
+id = "VJ-010"
+kind = "adapter"
+priority = "P3"
+phase = 9
+owner = "platform-professional-hardware"
+dependencies = ["IN-011", "SW-012"]
+capability_profiles = ["windows-tier1", "macos-tier1", "linux-tier1", "vendor-certified"]
+tests = ["accept-vj-010"]
+status = "planned"
+substitution_policy = "equivalent-behavior-allowed"
+
+[[features]]
+status = "blocked"
+evidence = []
+gap = "Later. No evidence: nothing in the tree speaks Link, and the tempo it needs (VJ-003) is not in the tree either. The Link library is under the GPL version 2 or later or a proprietary licence, and FreeMix is under MIT or Apache 2.0: the licence is what blocks this row, and the user decides. A separate optional program is one way."
+capability = "Ableton Link"
+acceptance = "The show joins and leaves a Link session, follows and sets tempo, phase and optional start and stop with other peers, stays within 10 ms of an independent peer for one hour, survives network loss by holding its tempo, and is off until the operator turns it on"
+[features.contract]
+id = "VJ-011"
+kind = "adapter"
+priority = "P3"
+phase = 9
+owner = "media-core-clocks"
+dependencies = ["VJ-003"]
+capability_profiles = ["windows-tier1", "macos-tier1", "linux-tier1", "vendor-certified"]
+tests = ["accept-vj-011"]
+status = "planned"
+substitution_policy = "equivalent-behavior-allowed"

@@ -249,3 +249,33 @@ test "the feature file, the ledger and the specification must name the same feat
         assert (try check("r", "check")) is .Err(e) && e.detail == "IN-010: missing specification"
     }
 }
+
+test "only a blocked extension row may cite no test, and its gap says so" {
+    let tests: Map<str, Declaration> = Map.new()
+    tests.insert("freemix.model#case", Declaration { member: "pkgs/model", file: "pkgs/model/cases.blood#L2", name: "freemix.model.case" })
+    let index = Index { packages: Map.new(), tests }
+    let cited = "[[features]]\nstatus = \"blocked\"\ngap = \"Build it\"\nevidence = [\"freemix.model#case\"]\ncapability = \"Camera\"\nacceptance = \"Hot plug\"\n[features.contract]\n"
+    let bare = cited.replace("\"freemix.model#case\"", "").replace("Build it", "No evidence: not begun")
+    let source = "schema_version = 3\n[registry]\nprofiles = [\"hd\"]\nworkstreams = [\"workstream\"]\n"
+    let ledger = "schema_version = 1\n"
+    let spec = ""
+    for n in 1..=9 {
+        let row = fields("IN-00${n}", n.to_i64(), "")
+        source.push("[[features]]\n${row}")
+        ledger.push("${cited}${row}")
+        spec.push("| IN-00${n} | P3 | Camera | Hot plug |\n")
+    }
+    let product = toml.parse(source)?
+    let one = fields("VJ-001", 9, "")
+    let contract = "schema_version = 3\n[[tests]]\nid = \"accept\"\n[[features]]\n${one}"
+    let page = "| VJ-001 | P3 | Camera | Hot plug |\n"
+    assert outcome(product, spec, index, contract, page, "${ledger}${bare}${one}")?.contains("| VJ-001 | 9 | P3 | Camera | blocked | none | No evidence: not begun |")
+    for wrong in [bare.replace("No evidence: not begun", "Build it"), bare.replace("\"blocked\"", "\"model\"")] {
+        assert outcome(product, spec, index, contract, page, "${ledger}${wrong}${one}")?.contains("VJ-001: only a blocked row")
+    }
+    // A row of the product contract always cites a test.
+    let first = fields("IN-001", 1, "")
+    let weaker = ledger.replace("${cited}${first}", "${bare}${first}")
+    assert weaker != ledger && outcome(product, spec, index, contract, page, "${weaker}${bare}${one}")? == "IN-001: no evidence"
+    assert (try select_tests(toml.parse("${ledger}${bare}${one}")?, index.tests, ["VJ-001"])) is .Err(e) && e.detail == "VJ-001: no evidence"
+}
