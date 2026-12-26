@@ -2,7 +2,8 @@
 import hashlib, json, os, threading, time
 from web_cdp import WORK
 from web_daemon import Daemon
-from wasm_daemon import Session, Show, expect, figures, judge, module, pace, passed
+from frame_judge import Frames
+from wasm_daemon import Session, Show, expect, judge, module, pace, passed
 
 TEXT, CUTTER, SPIN, REFUSED, TITLE, ENDS = 1, 2, 3, 4, 5, 6
 
@@ -139,7 +140,8 @@ def main():
 
     # The frame clock with four people who try endless modules.
     time.sleep(256 / 30 + 1)
-    idle, over = pace(show, 4), []
+    frames, over = Frames(show), []
+    frames.begin(pace(show, 4))
     def press():
         while not over: tried(show, SPIN)
     crowd = [threading.Thread(target=press, daemon=True) for _ in range(4)]
@@ -147,11 +149,12 @@ def main():
     busy = pace(show, 10)
     over.append(1)
     for t in crowd: t.join(30)
-    print("idle: " + figures(idle), flush=True)
-    print("four endless trials: " + figures(busy), flush=True)
-    expect(busy["show.work_p99"] < busy["show.budget"] / 2, "the trials hold up the frame clock")
+    state, said = frames.verdict("four endless trials", busy)
+    frames.end()
+    expect(state != "fail", said)
     show.stop()
-    passed("four people trying endless modules at once: 99 of 100 ticks take %.2f of %.2f ms" % (busy["show.work_p99"] / 1000, busy["show.budget"] / 1000))
+    if state == "none": print("NOT JUDGED: whether four people who try endless modules at once cost a frame: " + said, flush=True)
+    else: passed("four people trying endless modules at once: " + said)
 
 
 def programs(batches):

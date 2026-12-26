@@ -7073,6 +7073,10 @@ msgctxt "web.fd59aea7e944"
 msgid "Running on without timecode for"
 msgstr "يعمل دون رمز زمني منذ"
 
+msgctxt "web.b64b28027fae"
+msgid "Longest gap between frames, last minute"
+msgstr "أطول فترة بين إطارين خلال الدقيقة الأخيرة"
+
 msgctxt "web.ccb03762e797"
 msgid "Timecode jumps"
 msgstr "قفزات الرمز الزمني"

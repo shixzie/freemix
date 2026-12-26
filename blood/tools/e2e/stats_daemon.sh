@@ -55,7 +55,7 @@ run_daemon
 sleep 8
 cli stats
 check "the counters are this machine's, and none that is missing reads zero" "$OUT" '(lambda r: r["memory.total"]["value"] == int(open("/proc/meminfo").read().split()[1]) * 1024 and r["memory.resident"]["value"] > 1000000 and r["gpu.busy"].get("value") is None and r["gpu.busy"]["missing"] == "no_reader" and all((x.get("value") is None) != (x.get("missing") is None) for x in d["rows"]))({x["metric"]: x for x in d["rows"]})'
-check "the show's frames are timed" "$OUT" '(lambda r: r["show.budget"]["value"] > 10000 and r["show.used"].get("value") is not None and r["cpu.show_thread"].get("value") is not None)({x["metric"]: x for x in d["rows"]})'
+check "the show's frames are timed" "$OUT" '(lambda r: r["show.budget"]["value"] > 10000 and r["show.used"].get("value") is not None and r["show.gap_max"]["value"] >= r["show.budget"]["value"] / 2 and r["cpu.show_thread"].get("value") is not None)({x["metric"]: x for x in d["rows"]})'
 python3 -c 'import json,sys
 d=json.load(open(sys.argv[1])); print("one sample costs", d["cost_us"], "us; one more encode:", d["extra"]["answer"], d["extra"]["reason"])
 for x in d["rows"]: print("  ", x["metric"], x.get("subject",""), x.get("value"), x["unit"], x.get("missing") or "")' "$OUT"

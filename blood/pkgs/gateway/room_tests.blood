@@ -138,7 +138,7 @@ test "web room: a camera goes to a preset only from where the page saw it, and s
                     assert named.contains((name.en.clone(), name.es.clone()))
                 }
             }
-            for metric in ["input.ticks_without_picture", "input.ticks_without_picture_rate", "input.pictures_waiting", "input.picture_bytes", "input.pictures_dropped", "input.largest_drop", "input.giving_back", "timecode.running_free", "timecode.jumps", "input.page_starts_again",
+            for metric in ["show.gap_max", "input.ticks_without_picture", "input.ticks_without_picture_rate", "input.pictures_waiting", "input.picture_bytes", "input.pictures_dropped", "input.largest_drop", "input.giving_back", "timecode.running_free", "timecode.jumps", "input.page_starts_again",
                 "show.answers_held", "show.answer_hold_max", "show.answers_unknown"] {
                 let (name, _) = freemix.ui.station_row_parts(freemix.protocol.StatisticsRow { metric: metric.clone(), unit: "count", value: .Some(1) })
                 assert named.contains((name.en.clone(), name.es.clone()))

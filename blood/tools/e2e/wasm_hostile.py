@@ -3,9 +3,10 @@
 Each module stays within what a script may have, 256 KiB, and uses it for one kind of work: blocks with many
 operands, br_table, long names, segments and locals for the checker, and bulk operations, calls and a full
 memory with a deep stack for the runtime."""
-import hashlib, os, secrets, threading, time
+import hashlib, os, secrets, sys, threading, time
 from web_cdp import WORK
-from wasm_daemon import Show, expect, figures, judge, pace, passed
+from frame_judge import Frames as Judge
+from wasm_daemon import Show, expect, judge, pace, passed
 
 MARK = "VET" + secrets.token_hex(6)
 MAX = 256 * 1024
@@ -160,22 +161,26 @@ def main():
 
     # The slowest to run, eight at a time.
     time.sleep(256 / 30 + 1)
-    print("idle: " + figures(pace(show, 3)), flush=True)
+    clock, unjudged = Judge(show), set()
     for kinds in (["r_fat"] * 8, ["r_fill_all", "r_fill_63", "r_copy_all", "r_table_copy", "r_locals", "r_indirect", "r_grow_fail", "r_f64_sqrt"]):
         for n, name in enumerate(kinds): show.script("script", "create", "--wasm", path(name), str(n + 1), name, "--as-admin")
+        clock.begin(pace(show, 3))
         busy, end = {}, time.monotonic() + 8
         while time.monotonic() < end:
             for row in show.asked("scripts")["rows"]:
                 if row["run"] == "Idle" or "Faulted" in row["run"]: show.script("script", "run", str(row["script"]), "--as-admin")
             for k, v in pace(show, 0.2).items(): busy[k] = max(busy.get(k, 0), v)
-        print("%s: %s" % (", ".join(sorted(set(kinds))), figures(busy)), flush=True)
-        expect(busy["show.work_p99"] < busy["show.budget"] / 2, "eight of %s hold up the frame clock" % kinds)
+        state, said = clock.verdict("eight of " + ", ".join(sorted(set(kinds))), busy)
+        expect(state != "fail", said)
+        if state == "none": unjudged.add(said)
+        else: passed("their frames: " + said)
         for n, name in enumerate(kinds):
             ends = [t for k, t in show.log_of(n + 1) if k == "failed"]
             expect(all("without a wait" in t or "call stack" in t for t in ends) and ends, "%s ended with %s" % (name, ends[:2]))
         show.script("script", "stop", "all")
         for n in range(len(kinds)): show.script("script", "remove", str(n + 1))
-    passed("eight modules at once that fill memory, copy tables, call and clone their state as much as they can: 99 of 100 ticks fit in half a frame, and each ends by its budget")
+    passed("eight modules at once that fill memory, copy tables, call and clone their state as much as they can: each ends by its budget")
+    clock.end()
 
     # The checker dies, or never ends.
     before, frames = show.status()["revision"], Frames(show)
@@ -193,6 +198,9 @@ def main():
     show.until("the show cuts", lambda: show.status()["revision"] > before)
     show.stop()
     passed("a module that kills its checker and one that keeps it busy for ever are not taken; the show runs on, with no frame longer than %.0f ms" % (worst * 1000))
+    if unjudged:
+        print("NO VERDICT on the frames, all else passed: " + "; ".join(sorted(unjudged)), flush=True)
+        sys.exit(75)
 
 
 judge(main)

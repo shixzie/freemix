@@ -60,3 +60,27 @@ test "capacity: the show's frame time and jitter come from a bounded window" {
     for i in 0..DEFAULT_FRAME_SAMPLES { p.note(30_000_000_000 + i * 26_000_000, 25_000_000, 1, 0) }
     assert p.pace().used_permille == .Value(1_250) && p.pace().jitter_p95_us == .Value(6_000)
 }
+
+test "capacity: the longest gap between two wakes is told whole, for one minute, and while it lasts" {
+    let second: u64 = 1_000_000_000
+    let p = ShowPacer.new(20_000_000)
+    assert p.pace(5 * second).gap_max_us == .Unavailable(.FirstSample)
+    p.note(100 * second, 5_000_000, 1, 0)
+    assert p.pace().gap_max_us == .Unavailable(.FirstSample)
+    for i in 1..=10u64 { p.note(100 * second + i * 20_000_000, 5_000_000, 1, 0) }
+    assert p.pace().gap_max_us == .Value(20_000)
+    // The show thread waits 107 ms for a disk between two wakes, then makes up five frames. The work of a frame shows nothing of it.
+    let after = 100 * second + 200_000_000 + 107_000_000
+    p.note(after, 10_000_000, 5, 0)
+    let seen = p.pace()
+    assert seen.gap_max_us == .Value(107_000) && seen.work_max_us == .Value(5_000) && seen.late == 4
+    // A shorter one in the same second does not hide it, and one that lasts is told before it ends.
+    p.note(after + 40_000_000, 5_000_000, 1, 0)
+    assert p.pace(after + 60_000_000).gap_max_us == .Value(107_000) && p.pace(after + 340_000_000).gap_max_us == .Value(300_000)
+    // It is told for a minute.
+    let beat = after + 40_000_000
+    for i in 1..=2_980u64 { p.note(beat + i * 20_000_000, 5_000_000, 1, 0) }
+    assert p.pace().gap_max_us == .Value(107_000)
+    for i in 2_981..=3_000u64 { p.note(beat + i * 20_000_000, 5_000_000, 1, 0) }
+    assert p.pace().gap_max_us == .Value(20_000) && p.gaps.len() == SHOW_GAP_SECONDS
+}

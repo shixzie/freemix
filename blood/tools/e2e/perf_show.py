@@ -12,6 +12,9 @@ from soak_media import TABLE, checksum
 ROOT = sys.argv[1]
 BIN = ROOT + "/bin"
 SECONDS = int(os.environ.get("PERF_SECONDS", "60"))
+# The longest time between two ticks. The 0.2 % that may be late are meant for stray single frames, and would let one stall of four pictures pass at
+# 30 a second. 100 ms is three pictures there and six at 60 a second, below the eight that the show makes up (from the ninth on it skips).
+GAP_MS = 100
 CPUS = int(os.environ.get("PERF_CPUS", "8"))
 FORMATS = {"720p30": (1280, 720, 30), "720p60": (1280, 720, 60), "1080p30": (1920, 1080, 30), "1080p60": (1920, 1080, 60), "2160p30": (3840, 2160, 30),
            # Not a show size: what a frame costs where the full canvas is too much for the daemon to answer.
@@ -446,7 +449,7 @@ def measure(scene, canvas):
             raise RuntimeError("no statistics")
         out.update(budget=rows[-1]["show.budget"] / 1000, p50=middle(r["show.work_p50"] for r in rows) / 1000, p99=max(r["show.work_p99"] or 0 for r in rows) / 1000,
                    max=max(r["show.work_max"] or 0 for r in rows) / 1000, late=rows[-1]["show.late"] - first["show.late"], skipped=rows[-1]["show.skipped"] - first["show.skipped"],
-                   media_p99=max(r["show.media_p99"] or 0 for r in rows) / 1000, rss=max(r["memory.resident"] or 0 for r in rows) / 2**20, rss_first=(first["memory.resident"] or 0) / 2**20,
+                   gap=max(r["show.gap_max"] for r in rows) / 1000, media_p99=max(r["show.media_p99"] or 0 for r in rows) / 1000, rss=max(r["memory.resident"] or 0 for r in rows) / 2**20, rss_first=(first["memory.resident"] or 0) / 2**20,
                    daemon_cores=cores[0], ffmpeg_cores=cores[1], queued=max([e["queued"] for r in rows for e in r["encoders"]] or [0]),
                    dropped=max([e["dropped"] for e in rows[-1]["encoders"]] or [0]), show_thread=middle(r["cpu.show_thread"] for r in rows) / 1000, frames=round(took * show.fps),
                    threads=dict(sorted(((k, middle(r.get("threads", {}).get(k) for r in rows)) for k in rows[-1].get("threads", {})), key=lambda t: -t[1])[:4]))
@@ -468,6 +471,9 @@ def measure(scene, canvas):
         # A stray catch-up on a shared machine is no failure of the show; a steady one is.
         if out["late"] + out["skipped"] > out["frames"] * 0.002:
             why.append("%d frames late and %d skipped of %d" % (out["late"], out["skipped"], out["frames"]))
+        # Include start-up: a stall there must not disappear in a longer measurement.
+        if out["gap"] > GAP_MS:
+            why.append("%.3f ms between two ticks, %d are allowed" % (out["gap"], GAP_MS))
         if read > out["frames"] // 2 and repeats > max(2, out["frames"] * 0.005):
             why.append("%d repeated pictures" % repeats)
         if out["dropped"]:
@@ -518,13 +524,13 @@ def main():
                 r = measure(scene, canvas)
                 done.append(r)
                 if "p99" in r:
-                    print("%s | load %.1f | show thread %.2f cores, media p99 %.1f ms, queued %d, threads %s | recording %d pictures, %d repeats (longest %d), %d left out, %d numbered, repeats by second %s | memory %.0f to %.0f MiB" % (
-                        line(r), os.getloadavg()[0], r["show_thread"], r["media_p99"], r["queued"], r["threads"], r["recorded"], r["repeats"], r["longest"], r["missing"], r["numbered"], r["repeats_at"], r["rss_first"], r["rss"]), flush=True)
+                    print("%s | load %.1f | longest gap %.1f ms | show thread %.2f cores, media p99 %.1f ms, queued %d, threads %s | recording %d pictures, %d repeats (longest %d), %d left out, %d numbered, repeats by second %s | memory %.0f to %.0f MiB" % (
+                        line(r), os.getloadavg()[0], r["gap"], r["show_thread"], r["media_p99"], r["queued"], r["threads"], r["recorded"], r["repeats"], r["longest"], r["missing"], r["numbered"], r["repeats_at"], r["rss_first"], r["rss"]), flush=True)
                 for n in r["notes"]:
                     print("  " + n)
                 for e in r["errors"]:
                     print("  command refused: " + e.replace("\n", " "))
-                said = "%s %s (%s): p99 frame work within the frame, at most 0.2 %% late or skipped, 0.5 %% repeats" % (r["scene"], canvas, r["row"])
+                said = "%s %s (%s): p99 frame work within the frame, at most 0.2 %% late or skipped, no gap over %d ms, 0.5 %% repeats" % (r["scene"], canvas, r["row"], GAP_MS)
                 print(("FAIL %s | %s" % (said, "; ".join(r["why"]))) if r["why"] else "PASS " + said, flush=True)
                 FAILED.extend([said] if r["why"] else [])
     print("\nms of work for each frame; cores used by the daemon and by its FFmpeg processes\n%s\n%s" % (where, HEAD))

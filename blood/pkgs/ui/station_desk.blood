@@ -427,6 +427,7 @@ priv fn station_metric_name(metric: str) -> GuideText {
         "show.jitter_p99" => guide_text("Frame jitter, 99 of 100", "Variación, 99 de 100"),
         "show.late" => guide_text("Frames late", "Fotogramas tarde"),
         "show.skipped" => guide_text("Frames skipped", "Fotogramas saltados"),
+        "show.gap_max" => guide_text("Longest gap between frames, last minute", "Mayor pausa entre fotogramas, último minuto"),
         "scenes.kept" => guide_text("Precomposed scenes kept", "Escenas precompuestas guardadas"),
         "scenes.kept_bytes" => guide_text("Memory for precomposed scenes", "Memoria para escenas precompuestas"),
         "scenes.kept_limit" => guide_text("Memory limit, precomposed scenes", "Límite de memoria, escenas precompuestas"),

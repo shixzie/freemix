@@ -311,7 +311,7 @@ def pace(show, seconds):
     return out
 
 
-def figures(p): return "work p50 %.2f p99 %.2f worst %.2f of %.2f ms, late %d, skipped %d" % (*(p["show." + k] / 1000 for k in ("work_p50", "work_p99", "work_max", "budget")), p["show.late"], p["show.skipped"])
+def figures(p): return "work p50 %.2f p99 %.2f worst %.2f of %.2f ms, late %d, skipped %d, longest gap %.1f ms" % (*(p["show." + k] / 1000 for k in ("work_p50", "work_p99", "work_max", "budget")), p["show.late"], p["show.skipped"], p["show.gap_max"] / 1000)
 
 
 def main():

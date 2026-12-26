@@ -2,7 +2,8 @@
 # What endless WebAssembly modules cost the show: eight of them at once on the real daemon, and the frames must not notice.
 # The correctness of scripts is in wasm_daemon.sh. This one is judged by the clock, so it asks for an optimised freemixd and a
 # machine with nothing else to do (FM_ALONE=1 where the job server knows it). Without either it judges nothing: it prints
-# NO VERDICT with the reason and ends with 75.
+# NO VERDICT with the reason and ends with 75. This is not a pass. Of the first 10 runs with a machine to themselves,
+# 2 ended this way: processor time taken by the provider counts as somebody else’s.
 # A late frame fails, whatever caused it.
 # Needs freemixd and freemix-cli built in this slot.
 . tools/e2e/lib.sh

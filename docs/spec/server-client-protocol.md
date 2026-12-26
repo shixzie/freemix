@@ -5487,6 +5487,9 @@ implementation). Each part adds its sentence here when it lands.
   makes nothing and refuses it with `outcome_unknown` and the field code
   `receipt_gone`. After a restart every repeat without a receipt is refused so.
   A browser gets no mark and may not repeat.
+- `stats` has the row `show.gap_max` in microseconds: the longest time from
+  the start of one tick to the start of the next in the last 60 seconds,
+  whatever the show thread did in between.
 - 2.200 is refused.
 - An operator says how an opaque web page is drawn (IN-013): the browser order
   `display` takes `auto`, `own` or `capture`, and the page's row tells with

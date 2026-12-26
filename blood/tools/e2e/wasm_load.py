@@ -1,78 +1,18 @@
-"""Eight endless modules against the frame clock of the real freemixd. Run by wasm_load.sh.
-
-The daemon's figure for the work of a frame leaves out what the show thread does between frames, and shares a long
-stand among the frames it then catches up. So late frames are judged too: one process notes every 2 ms in which call the
-show thread stands, and a late or skipped frame fails this script with the longest of those. The processor time that others
-took on the machine decides whether the figures count."""
-import collections, json, os, subprocess, sys, time
-from wasm_daemon import CUTTER, SPIN, Show, Watcher, expect, figures, judge, module, pace, passed, tag
-
-OTHERS = 0.5            # processors that anybody else may take, on average, while a figure is made
-HERTZ = os.sysconf("SC_CLK_TCK")
-CALLS = {0: "read", 1: "write", 7: "poll", 18: "pwrite", 20: "writev", 35: "nanosleep", 74: "fsync", 75: "fdatasync", 82: "rename", 202: "futex",
-         230: "clock_nanosleep", 232: "epoll_wait", 247: "waitid", 257: "openat", 271: "ppoll", 281: "epoll_pwait"}     # x86-64
-RESTS = ("poll", "ppoll", "nanosleep", "clock_nanosleep", "epoll_wait", "epoll_pwait", "futex")
-
-
-def fields(path): return open(path).read().rsplit(")", 1)[1].split()
-
-
-def everybody():
-    """Processor time of the whole machine; time that its host took away counts as somebody's."""
-    t = [int(x) for x in open("/proc/stat").readline().split()[1:9]]
-    return (t[0] + t[1] + t[2] + t[5] + t[6] + t[7]) / HERTZ
-
-
-def ours(show):
-    """This process, its children that ended, the daemon and the recorder."""
-    t = os.times()
-    f = fields("/proc/%d/stat" % show.child.pid)
-    total = t.user + t.system + t.children_user + t.children_system + sum(int(x) for x in f[11:15]) / HERTZ
-    if show.recorder.poll() is None: total += sum(int(x) for x in fields("/proc/%d/stat" % show.recorder.pid)[11:13]) / HERTZ
-    return total
-
-
-class Quiet:
-    """How many processors others took between two moments."""
-    def __init__(self, show): self.show, self.at, self.all, self.own = show, time.monotonic(), everybody(), ours(show)
-    def others(self): return max(0.0, (everybody() - self.all - (ours(self.show) - self.own)) / (time.monotonic() - self.at))
-
-
-def record(pid):
-    """The recorder's process: a line for each stretch over 20 ms in which the show thread, the daemon's main one, did not rest: its
-    start and length, and the time in each call, in ms."""
-    base, rows = "/proc/%d/task/%d/" % (pid, pid), []
-    def tell():
-        if len(rows) > 1 and rows[-1][0] - rows[0][0] > 0.02:
-            part = collections.Counter()
-            for a, b in zip(rows, rows[1:]): part[a[1]] += (b[0] - a[0]) * 1000
-            print(json.dumps(dict(at=rows[0][0], ms=(rows[-1][0] - rows[0][0]) * 1000, calls=part.most_common(4))), flush=True)
-        rows.clear()
-    while True:
-        try: call = open(base + "syscall").read().split()
-        except OSError: return
-        name = "running" if call[0] == "running" else CALLS.get(int(call[0]), "call " + call[0])
-        if name in ("fsync", "fdatasync"):
-            try: name += " " + "/".join(os.readlink("/proc/%d/fd/%d" % (pid, int(call[1], 16))).split("/")[-3:])
-            except OSError: pass
-        rows.append((time.monotonic(), name))
-        if name in RESTS: tell()
-        time.sleep(0.002)
-
-
-def words(s): return "%.1f ms: %s" % (s["ms"], ", ".join("%s %.1f" % tuple(c) for c in s["calls"]))
+"""Eight endless modules against the frame clock of the real freemixd. Run by wasm_load.sh. frame_judge.py says what counts."""
+import sys, time
+from frame_judge import Frames
+from wasm_daemon import CUTTER, SPIN, Show, Watcher, expect, judge, module, pace, passed, tag
 
 
 def main():
     show = Show("load", media=("--sim",))
-    show.recorder = subprocess.Popen([sys.executable, "-B", os.path.abspath(__file__), "record", str(show.child.pid)], stdout=subprocess.PIPE, text=True)
-    try: measure(show)
-    finally: show.recorder.kill()
+    frames = Frames(show)
+    try: measure(show, frames)
+    finally: frames.end()
 
 
-def measure(show):
+def measure(show, frames):
     rate = show.status()["frame_rate_num"] / show.status()["frame_rate_den"]
-    quiet = Quiet(show)
 
     # A module that cuts every five frames keeps its time.
     show.script("script", "create", "--wasm", module("cutter"), str(CUTTER), "Cutter", "--as-admin")
@@ -87,7 +27,7 @@ def measure(show):
     time.sleep(256 / rate + 1.5)
     idle = pace(show, 6)
     watcher = Watcher(show)
-    began = time.monotonic()
+    frames.begin(idle)
     for i in range(8): show.script("script", "run", str(SPIN + i))
     end, busy, ended = time.monotonic() + 12, {}, 0
     while time.monotonic() < end:
@@ -97,34 +37,18 @@ def measure(show):
             if row["script"] >= SPIN and tag(row["run"]) not in ("waiting", "running"):
                 show.script("script", "run", str(row["script"]))
                 ended += 1
-    over = time.monotonic()
     watcher.end()
-    others = quiet.others()
+    state, words = frames.verdict("eight endless modules", busy)
     show.stop()
-    noted = [json.loads(line) for line in show.recorder.communicate(timeout=20)[0].splitlines()]
-    stretches, before = [s for s in noted if began - 0.1 <= s["at"] <= over], [s for s in noted if s["at"] < began - 0.1]
-    late = busy["show.late"] - idle["show.late"] + busy["show.skipped"] - idle["show.skipped"]
-    print("tick idle: " + figures(idle), flush=True)
-    print("tick with eight endless modules: " + figures(busy), flush=True)
-    print("others took %.2f processors; frames late or skipped beside the modules: %d" % (others, late), flush=True)
-    for s in sorted(stretches, key=lambda s: -s["ms"])[:6]: print("  the show thread did not rest for " + words(s), flush=True)
-    if idle["show.late"] or idle["show.skipped"]:
-        print("before the modules, not judged: %d frames late, %d skipped; longest stretch %s" % (idle["show.late"], idle["show.skipped"], words(max(before, key=lambda s: s["ms"])) if before else "none over 20 ms"), flush=True)
-    if others > OTHERS:
-        print("NO VERDICT: this machine was not alone: others took %.2f processors on average, %.1f are allowed" % (others, OTHERS), flush=True)
+    if state == "none":
+        print("NO VERDICT: " + words, flush=True)
         sys.exit(75)
-    why = "; the show thread's longest stretch: " + (words(max(stretches, key=lambda s: s["ms"])) if stretches else "none over 20 ms")
-    expect(cuts >= 3 * rate / 5 * 0.6, "the second client saw only %d cuts in 3 s%s" % (cuts, why))
+    expect(state == "pass", words)
+    expect(cuts >= 3 * rate / 5 * 0.6, "the second client saw only %d cuts in 3 s" % cuts)
     expect(ended >= 8, "only %d loops were ended by their budget" % ended)
-    expect(busy["show.work_p95"] < busy["show.budget"] / 2, "95 of 100 ticks take less than half a frame" + why)
-    expect(busy["show.work_p99"] < busy["show.budget"] / 2, "99 of 100 ticks take less than half a frame" + why)
-    expect(busy["show.work_max"] < busy["show.budget"], "the worst tick fits in a frame" + why)
-    expect(late == 0, "beside the modules %d frames were late or skipped%s" % (late, why))
     passed("a cutter made %d cuts in 3 s at %.4g frames/s" % (cuts, rate))
     passed("eight endless modules cost no frame by computing: worst tick %.2f of %.2f ms, %d loops ended by their budget; slowest read of the second client %.0f ms" % (busy["show.work_max"] / 1000, busy["show.budget"] / 1000, ended, watcher.slowest * 1000))
-    passed("without a late frame")
+    passed(words)
 
 
-if __name__ == "__main__":
-    if sys.argv[1:2] == ["record"]: record(int(sys.argv[2]))
-    else: judge(main)
+if __name__ == "__main__": judge(main)

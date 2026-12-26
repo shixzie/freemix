@@ -201,7 +201,13 @@ pub struct ShowPace {
     pub used_permille: Gauge
     pub late: u64
     pub skipped: u64
+    /// The longest time from the start of one wake to the start of the next in the last minute, whatever the show thread did in it: work
+    /// between frames counts, and nothing is shared among the frames made up afterwards. A wake that is still awaited counts too.
+    pub gap_max_us: Gauge
 }
+
+/// As many seconds as `gap_max_us` looks back.
+pub const SHOW_GAP_SECONDS: u64 = 60
 
 /// Fixed rings, filled on the show thread and read elsewhere.
 pub struct ShowPacer {
@@ -215,10 +221,14 @@ pub struct ShowPacer {
     priv last_ns: Option<u64> = .None
     priv late: u64 = 0
     priv skipped: u64 = 0
+    /// For each second of the last minute: which one it is, and its longest gap.
+    priv gaps: Vec<(u64, u64)>
 }
 
 pub fn ShowPacer.new(budget_ns: u64) -> ShowPacer {
-    ShowPacer { budget_ns: std.num.max<u64>(budget_ns, 1), work: Vec.with_capacity(DEFAULT_FRAME_SAMPLES), drift: Vec.with_capacity(DEFAULT_FRAME_SAMPLES) }
+    let gaps: Vec<(u64, u64)> = Vec.with_capacity(SHOW_GAP_SECONDS)
+    for _ in 0..SHOW_GAP_SECONDS { gaps.push((0, 0)) }
+    ShowPacer { gaps, budget_ns: std.num.max<u64>(budget_ns, 1), work: Vec.with_capacity(DEFAULT_FRAME_SAMPLES), drift: Vec.with_capacity(DEFAULT_FRAME_SAMPLES) }
 }
 
 priv fn ring_put(mut ring: Vec<u64>, mut at: u64, value: u64) {
@@ -239,6 +249,9 @@ pub fn ShowPacer.note(mut p: ShowPacer, began_ns: u64, work_ns: u64, frames: u64
     if p.last_ns is .Some(last) && began_ns >= last {
         let even = p.budget_ns.saturating_mul(frames + skipped)
         let gap = began_ns - last
+        let second = began_ns / 1_000_000_000
+        let (held, longest) = p.gaps[second % SHOW_GAP_SECONDS]
+        p.gaps[second % SHOW_GAP_SECONDS] = (second, if held == second { std.num.max<u64>(longest, gap) } else { gap })
         ring_put(mut p.drift, mut p.drift_at, if gap > even { gap - even } else { even - gap })
     }
     p.last_ns = .Some(began_ns)
@@ -246,8 +259,17 @@ pub fn ShowPacer.note(mut p: ShowPacer, began_ns: u64, work_ns: u64, frames: u64
     p.skipped = p.skipped.saturating_add(skipped)
 }
 
-/// A copy to work on without holding up the show.
-pub fn ShowPacer.pace(p: ShowPacer) -> ShowPace {
+/// The longest gap of the minute before `now_ns`, with the one that is open then.
+priv fn ShowPacer.gap_us(p: ShowPacer, now_ns: u64) -> Gauge {
+    let last = match p.last_ns { .Some(at) => at, .None => return .Unavailable(.FirstSample) }
+    let now = std.num.max<u64>(now_ns, last)
+    let longest = now - last
+    for (second, gap) in p.gaps { if second + SHOW_GAP_SECONDS > now / 1_000_000_000 { longest = std.num.max<u64>(longest, gap) } }
+    if longest == 0 { .Unavailable(.FirstSample) } else { .Value(longest / 1_000) }
+}
+
+/// A copy to work on without holding up the show. `now_ns` is the time of asking, on the clock of `note`.
+pub fn ShowPacer.pace(p: ShowPacer, now_ns: u64 = 0) -> ShowPace {
     let work = p.work.clone()
     let drift = p.drift.clone()
     let io = p.io.clone()
@@ -259,7 +281,7 @@ pub fn ShowPacer.pace(p: ShowPacer) -> ShowPace {
         budget_us: p.budget_ns / 1_000, work_p50_us: rank_us(work, 50), work_p95_us: rank_us(work, 95), work_p99_us: p99, work_max_us: rank_us(work, 100), io_p99_us: rank_us(io, 99),
         jitter_p95_us: rank_us(drift, 95), jitter_p99_us: rank_us(drift, 99),
         used_permille: match p99 { .Value(n) => .Value(n.saturating_mul(1_000_000) / p.budget_ns), other => other },
-        late: p.late, skipped: p.skipped,
+        late: p.late, skipped: p.skipped, gap_max_us: p.gap_us(now_ns),
     }
 }
 
