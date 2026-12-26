@@ -41,6 +41,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 if is_install_word(args.view_of()) { return print_outcome(run_install_word(args.view_of(), cli_localized(["help"], CliOutcome.success(help_text()), tag).stdout)) }
                 let outcome = if !args.is_empty() && args[0] == "doctor" {
                     run_doctor(args.view_of())
+                } else if !args.is_empty() && args[0] == "export" {
+                    provide { freemix.process.Processes.Posix } { run_movie_export(args.view_of()) }
                 } else if !args.is_empty() && args[0] == "support-bundle" {
                     provide { std.tasks.PoolTasks } { run_support(args) }
                 } else if !args.is_empty() && args[0] == "stream-services" {

@@ -1,0 +1,89 @@
+namespace freemix_cli_main
+
+@derive(std.Json)
+priv struct MovieStream {
+    codec_type: str
+    codec_name: str = ""
+    codec_tag_string: str = ""
+    width: u64 = 0
+    height: u64 = 0
+    pix_fmt: str = ""
+    color_space: str = ""
+    color_range: str = ""
+    color_transfer: str = ""
+    color_primaries: str = ""
+    sample_aspect_ratio: str = "1:1"
+    field_order: str = ""
+    channels: u64 = 0
+    sample_rate: str = ""
+    nb_read_frames: str = ""
+}
+
+@derive(std.Json)
+priv struct MovieContainer { duration: str }
+
+@derive(std.Json)
+priv struct MovieReport { streams: Vec<MovieStream>, format: MovieContainer }
+
+priv struct MovieInfo { video: MovieStream, audio: MovieStream, frames: u64, duration: f64 }
+
+priv fn movie_info(text: str) -> MovieInfo fails { CliFailure } {
+    let report = std.json.decode<MovieReport>(text) catch { _ => fail CliFailure.domain("cannot read movie properties") }
+    let duration = std.num.parse_f64(report.format.duration) catch { _ => fail CliFailure.domain("missing movie duration") }
+    if !(duration > 0.0 && duration <= 14_400.0) { fail CliFailure.domain("movie must be at most four hours") }
+    let video: Option<MovieStream> = .None
+    let audio: Option<MovieStream> = .None
+    for stream in report.streams {
+        if stream.codec_type == "video" && video.is_none() { video = .Some(stream.clone()) }
+        else if stream.codec_type == "audio" && audio.is_none() { audio = .Some(stream.clone()) }
+        else if stream.codec_type != "data" || stream.codec_tag_string != "tmcd" {
+            fail CliFailure.domain("expected one video track and one audio track")
+        }
+    }
+    let .Some(v) = video else { fail CliFailure.domain("missing movie video") }
+    let .Some(a) = audio else { fail CliFailure.domain("missing movie audio") }
+    let frames = std.num.parse_u64(v.nb_read_frames) ?? 0
+    if frames == 0 || (std.num.parse_u64(a.nb_read_frames) ?? 0) == 0 { fail CliFailure.domain("missing decoded video or audio") }
+    if v.width < 2 || v.height < 2 || v.width > 4096 || v.height > 2160 || v.width % 2 != 0 || v.height % 2 != 0 ||
+        v.sample_aspect_ratio != "1:1" || !(v.field_order == "" || v.field_order == "progressive") {
+        fail CliFailure.domain("expected progressive square pixels and even dimensions up to 4096x2160")
+    }
+    // QuickTime ProRes 422 conventionally uses video levels. Its colr/nclc
+    // atom has no range flag; still reject any explicit full-range report.
+    let implicit_tv = v.codec_name == "prores" && v.codec_tag_string == "apcn" && v.color_range.is_empty()
+    if v.color_space != "bt709" || !(v.color_range == "tv" || implicit_tv) || v.color_transfer != "bt709" || v.color_primaries != "bt709" {
+        fail CliFailure.domain("expected limited-range BT.709 SDR; no HDR conversion is performed (${v.codec_name}: ${v.color_space}/${v.color_range}/${v.color_transfer}/${v.color_primaries})")
+    }
+    if a.channels != 2 || a.sample_rate != "48000" { fail CliFailure.domain("expected 48 kHz stereo audio") }
+    MovieInfo { video: v.clone(), audio: a.clone(), frames, duration }
+}
+
+priv fn probe_movie(path: str, quicktime: bool, stage: str) -> MovieInfo
+    needs { freemix.process.Processes, std.sys.Clock } fails { CliFailure } {
+    let args = movie_input(path, quicktime)
+    args.append_cloned(["-count_frames", "-of", "json", "-show_entries",
+        "stream=codec_type,codec_name,codec_tag_string,width,height,pix_fmt,color_range,color_space,color_transfer,color_primaries,sample_aspect_ratio,field_order,channels,sample_rate,nb_read_frames:format=duration"])
+    movie_info(movie_tool("ffprobe", args, stage, 900)?)?
+}
+
+priv fn check_movie_source(info: MovieInfo) fails { CliFailure } {
+    let v = info.video
+    if !(v.codec_name == "h264" || v.codec_name == "hevc") || !(v.pix_fmt == "yuv420p" || v.pix_fmt == "yuv420p10le") ||
+        info.audio.codec_name != "aac" {
+        fail CliFailure.domain("expected H.264 or HEVC 4:2:0 with AAC")
+    }
+}
+
+priv fn check_movie_result(before: MovieInfo, after: MovieInfo, mov: bool) fails { CliFailure } {
+    let v = after.video
+    let correct = if mov {
+        v.codec_name == "prores" && v.codec_tag_string == "apcn" && v.pix_fmt == "yuv422p10le" && after.audio.codec_name == "pcm_s24le"
+    } else {
+        v.codec_name == "vp9" && v.pix_fmt == "yuv420p" && after.audio.codec_name == "opus"
+    }
+    // Allow encoder delay and the final padded AAC packet.
+    if !correct || before.frames != after.frames || before.video.width != v.width || before.video.height != v.height ||
+        before.duration > after.duration + 0.1 || after.duration > before.duration + 0.1 {
+        fail CliFailure.domain("export failed codec, frame count, size or duration verification")
+    }
+}

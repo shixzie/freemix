@@ -1,0 +1,130 @@
+namespace freemix_cli_main
+
+priv const MOVIE_EXPORT_USAGE: str = "export INPUT.mp4|INPUT.mkv NEW.mov|NEW.webm"
+priv const MOVIE_LIMIT: u64 = 16_777_216_000
+
+// The operator supplies two local names. Never autodetect a demuxer: even a
+// file-only protocol whitelist would let a playlist read neighbouring files.
+priv fn movie_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 3072 || path.starts_with("-") || path.starts_with("//") ||
+        path.contains(":") || path.contains("\\") || path.contains("/../") || path.starts_with("../") { return false }
+    for i in 0..path.len() { if path.byte(i) < 32 || path.byte(i) == 127 { return false } }
+    let name = freemix.persistence.path_leaf(path)
+    !name.starts_with(".") && !name.is_empty()
+}
+
+priv fn movie_input(path: str, quicktime: bool) -> Vec<str> {
+    let args: Vec<str> = ["-v", "error", "-max_alloc", "134217728", "-threads", "2", "-max_pixels", "8847360",
+        "-protocol_whitelist", "file", "-probesize", "8388608", "-analyzeduration", "5000000", "-max_streams", "16"]
+    if quicktime { args.append_cloned(["-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0"]) }
+    else { args.append_cloned(["-f", "matroska"]) }
+    args.append_cloned(["-i", "file:${path}"])
+    args
+}
+
+priv fn movie_encode(input: str, partial: str, mov: bool) -> Vec<str> {
+    let args: Vec<str> = ["-nostdin", "-n", "-xerror", "-filter_threads", "2", "-noautorotate"]
+    args.append_cloned(movie_input(input, input.ends_with(".mp4")))
+    args.append_cloned(["-map", "0:V:0", "-map", "0:a:0", "-map_metadata", "-1", "-map_chapters", "-1",
+        "-vf", "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+        "-threads:v", "2", "-fps_mode", "passthrough", "-color_range", "tv", "-colorspace", "bt709",
+        "-color_primaries", "bt709", "-color_trc", "bt709", "-ar", "48000", "-fs", "${MOVIE_LIMIT}"])
+    if mov {
+        args.append_cloned(["-c:v", "prores_ks", "-profile:v", "2", "-pix_fmt", "yuv422p10le",
+            "-c:a", "pcm_s24le", "-f", "mov"])
+    } else {
+        args.append_cloned(["-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p", "-crf", "30", "-b:v", "0",
+            "-cpu-used", "4", "-lag-in-frames", "8", "-c:a", "libopus", "-b:a", "160k", "-f", "webm"])
+    }
+    args.push("file:${partial}")
+    args
+}
+
+// Never echo diagnostics containing file metadata or terminal control codes.
+// Error-level stderr, even with exit 0 (e.g. damaged packets), fails closed.
+priv fn movie_tool(program: str, args: Vec<str>, stage: str, seconds: u64) -> str
+    needs { freemix.process.Processes, std.sys.Clock } fails { CliFailure } {
+    let id = freemix.process.Processes.start(freemix.process.ProcSpec {
+        program: program.clone(), args: args.clone(), stdout: true, stderr_limit: 4096,
+        env: .Some(["LC_ALL=C", "PATH=/usr/bin:/bin"]),
+    }) catch { _ => fail CliFailure.domain("cannot start ${program}") }
+    defer { let _ = try freemix.process.Processes.abort(id) }
+    let start = std.sys.Clock.now()
+    let out: Vec<u8> = []
+    let part: [u8; 4096] = [0u8; 4096]
+    let closed = false
+    while std.sys.Clock.now() - start < seconds * 1_000_000_000 {
+        let state = freemix.process.Processes.poll_once(id) catch {
+            _ => fail CliFailure.domain("${stage}: ${program} timed out or stopped responding")
+        }
+        if !closed {
+            match (try freemix.process.Processes.read(id, .Stdout, mut part[0..])) {
+                .Ok(.Moved { bytes }) => {
+                    if out.len() + bytes > 65_536 { fail CliFailure.domain("${stage}: too much output") }
+                    out.push_bytes(part[0..bytes])
+                    continue
+                }
+                .Ok(.Closed) => { closed = true }
+                .Ok(.Blocked) => (),
+                .Err(_) => break,
+            }
+        }
+        if closed && state.phase is .Exited { exit } {
+            let log = freemix.process.Processes.stderr(id) catch {
+                _ => fail CliFailure.domain("${stage}: ${program} timed out or stopped responding")
+            }
+            if exit is .Code { code: 0 } && log.bytes.is_empty() && log.dropped == 0 { return std.text.from_utf8_lossy(out) }
+            fail CliFailure.domain("${stage}: ${program} reported an error; check media, codec availability and disk space")
+        }
+        if (try freemix.process.Processes.wait(id, false, 25)).is_err() { break }
+    }
+    fail CliFailure.domain("${stage}: ${program} timed out or stopped responding")
+}
+
+priv fn export_movie(input: str, output: str) -> CliOutcome
+    needs { std.sys.Fs, std.sys.Clock, freemix.process.Processes } fails { CliFailure } {
+    let source = std.sys.Fs.lstat(input) catch { _ => fail CliFailure.domain("cannot inspect export input") }
+    if source.kind != .File || source.len == 0 || source.len > MOVIE_LIMIT || source.file_id().is_none() {
+        fail CliFailure.domain("expected a finalized regular movie within the export size limit")
+    }
+    if !((try std.sys.Fs.lstat(output)) is .Err(std.sys.IoError { kind: .NotFound, .. })) {
+        fail CliFailure.domain("export destination already exists or cannot be checked")
+    }
+    let mov = output.ends_with(".mov")
+    let before = probe_movie(input, input.ends_with(".mp4"), "inspect input")?
+    check_movie_source(before)?
+    let dir = freemix.persistence.join_path(freemix.persistence.path_parent(output), ".freemix-export-${std.sys.Clock.now()}")
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { _ => fail CliFailure.domain("cannot create private export directory") }
+    let partial = "${dir}/movie.partial"
+    defer {
+        let _ = try std.sys.Fs.remove(partial)
+        let _ = try std.sys.Fs.remove(dir)
+    }
+    let profile = if mov { "ProRes 422 / PCM" } else { "VP9 / Opus" }
+    let _ = movie_tool("ffmpeg", movie_encode(input, partial, mov), profile, 3600)?
+    let made = std.sys.Fs.lstat(partial) catch { _ => fail CliFailure.domain("missing export") }
+    if made.kind != .File || made.len == 0 || made.len >= MOVIE_LIMIT { fail CliFailure.domain("empty or oversized export") }
+    let after = probe_movie(partial, mov, "verify output")?
+    check_movie_result(before, after, mov)?
+    if (try std.sys.Fs.lstat(input)) != .Ok(source) || (try std.sys.Fs.lstat(partial)) != .Ok(made) {
+        fail CliFailure.domain("movie changed during export")
+    }
+    // Hard link only: no check-then-rename fallback, even on filesystems
+    // without links. Publication itself must fail if the name was taken.
+    std.sys.Fs.link_os(std.path.OsPath.from_str(partial), std.path.OsPath.from_str(output)) catch {
+        _ => fail CliFailure.domain("cannot publish export: destination taken or hard links unavailable")
+    }
+    CliOutcome.success("exported ${profile}: ${after.frames} frames, ${made.len} bytes\n")
+}
+
+priv fn run_movie_export(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Clock, freemix.process.Processes } {
+    if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") {
+        return CliOutcome.success("freemix-cli ${MOVIE_EXPORT_USAGE}\nFinalized local BT.709 video with stereo audio. MOV: ProRes 422 + PCM. WebM: VP9 + Opus. Destination must be new.\n")
+    }
+    if args.len() != 3 || !movie_path(args[1]) || !movie_path(args[2]) ||
+        !(args[1].ends_with(".mp4") || args[1].ends_with(".mkv")) ||
+        !(args[2].ends_with(".mov") || args[2].ends_with(".webm")) {
+        return CliOutcome.failure(2, "usage: freemix-cli ${MOVIE_EXPORT_USAGE}")
+    }
+    export_movie(args[1], args[2]) catch { e => CliOutcome.failure(1, e.message) }
+}

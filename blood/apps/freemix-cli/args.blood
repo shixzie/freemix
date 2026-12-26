@@ -258,6 +258,7 @@ pub fn help_text() -> str {
     out.push("  freemix-cli render studio.freemix program.ppm --width 1280 --height 720\n")
     out.push("  freemix-cli demo demo.freemix program.ppm\n")
     out.push(install_help())
+    out.push("  freemix-cli ${MOVIE_EXPORT_USAGE}\n")
     out.push(support_help())
     out.push(stream_services_help())
     out.push(AGENT_HELP)

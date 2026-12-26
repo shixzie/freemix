@@ -31,7 +31,7 @@ test "catalogs: every sentence of the CLI help is in Spanish" {
 
 test "catalogs: both lists have the same values in both languages" {
     let seen: Vec<str> = []
-    for list in [cli_error_phrases(), cli_help_phrases()] {
+    for list in [cli_error_phrases(), cli_help_phrases(), cli_export_phrases()] {
         for row in list {
             if !freemix.catalog.catalog_same_slots(row.0, row.1) || row.1.is_empty() { assert row.0 == "" }
             if seen.contains(row.0) { assert row.0 == "twice" }

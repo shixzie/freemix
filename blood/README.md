@@ -187,6 +187,8 @@ dist/freemixd serve studio.freemix --sim --port 19090 --diagnostic-stop-after 10
 `freemix-cli` exit codes: 0 ok, 1 domain/I-O error, 2 usage. `freemix-cli demo` refuses an
 existing bundle; `status --json` is `@derive(std.Json)` machine-readable.
 
+For a finished local recording, see [offline MOV and WebM export](OFFLINE_EXPORT.md).
+
 ## Agents: search, call, Code Mode and MCP
 
 An agent that has only a release follows the section "For agents" of `tools/package/INSTALL.md`; `tools/e2e/agent_first_hour.sh` does exactly that.

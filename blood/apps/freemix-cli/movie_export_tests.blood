@@ -1,0 +1,133 @@
+namespace freemix_cli_main
+
+priv bundle MovieRig = {
+    std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv
+}
+
+test "movie export: help, usage, nested failures and results in Spanish and Arabic" {
+    provide { MovieRig } { provide { freemix.process.Processes.Posix } {
+        let root = ""
+        for at in [".", "..", "../..", "../../..", "blood"] {
+            if std.sys.Fs.exists("${at}/pkgs/catalog") ?? false { root = at.clone(); break }
+        }
+        let (loaded, problems) = freemix.catalog.catalog_from_po("ar.po", "ar", std.sys.Fs.read_text("${root}/locale/ar.po")?)
+        assert problems.is_empty()
+        let .Some(file) = loaded else { assert false; return }
+        provide { freemix.catalog.Catalogs.Loaded([move file].to_vec()) } {
+            let help = run_movie_export(["export", "--help"])
+            let usage = run_movie_export(["export"])
+            let failure = CliOutcome.failure(1, "inspect input: ffprobe timed out or stopped responding")
+            let success = CliOutcome.success("exported ProRes 422 / PCM: 25 frames, 123 bytes\n")
+            for tag in ["es", "ar"] {
+                let guide = cli_localized(["export", "--help"], help, tag).stdout
+                assert guide.contains(if tag == "es" { "ENTRADA.mp4" } else { "مصدر.mp4" })
+                assert guide.contains(if tag == "es" { "Vídeo local" } else { "فيديو محلي" })
+                let error = cli_localized(["export"], usage, tag)
+                assert error.exit_code == 2 && error.stderr.starts_with(if tag == "es" { "uso:" } else { "الاستخدام:" })
+                let timeout = cli_localized(["export"], failure, tag).stderr
+                assert timeout.contains(if tag == "es" { "comprobación de la entrada" } else { "فحص ملف المصدر" })
+                assert timeout.contains("ffprobe") && timeout.contains(if tag == "es" { "agotó" } else { "مهلة" })
+                let report = cli_localized(["export"], success, tag).stdout
+                assert report.contains("ProRes 422 / PCM") && report.contains("25") && report.contains("123")
+                assert report.contains(if tag == "es" { "fotogramas" } else { "الإطارات" })
+                for row in cli_export_phrases() {
+                    let parts = freemix.catalog.catalog_parts(row.0) ?? []
+                    let values: Vec<(str, str)> = []
+                    for part in parts { if part.slot { values.push((part.text.clone(), "7")) } }
+                    let english = freemix.catalog.catalog_fill(parts.view_of(), values.view_of(), false)
+                    assert cli_translate(english, tag) != english
+                }
+            }
+        }
+    } }
+}
+
+test "movie export: fixed local demuxers, explicit profiles and new destinations" {
+    assert help_text().contains(MOVIE_EXPORT_USAGE)
+    for name in ["http://host/a.mp4", "file:a.mp4", "concat:a.mp4", "../a.mp4", "a/../b.mkv", "//host/movie.mp4", "-i", "a\nb"] {
+        assert !movie_path(name)
+    }
+    for mov in [true, false] {
+        let args = movie_encode(if mov { "clip.mp4" } else { "clip.mkv" }, "movie.partial", mov)
+        assert args.contains("-n") && !args.contains("-y") && args.contains("-protocol_whitelist") && args.contains("file")
+        assert args.contains(if mov { "mov" } else { "matroska" })
+        assert args.contains(if mov { "prores_ks" } else { "libvpx-vp9" })
+        assert args.contains(if mov { "pcm_s24le" } else { "libopus" })
+        assert args[args.len() - 1] == "file:movie.partial"
+    }
+}
+
+test "movie export: HDR, missing audio, extra tracks and partial output fail closed" {
+    let video = "{\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"pix_fmt\":\"yuv420p10le\",\"width\":1280,\"height\":720,\"color_range\":\"tv\",\"color_space\":\"bt709\",\"color_primaries\":\"bt709\",\"nb_read_frames\":\"25\""
+    let sdr = "${video},\"color_transfer\":\"bt709\"}"
+    let hdr = "${video},\"color_transfer\":\"smpte2084\"}"
+    let sound = "{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"channels\":2,\"sample_rate\":\"48000\",\"nb_read_frames\":\"48\"}"
+    for streams in [sdr.clone(), "${hdr},${sound}", "${sdr},${sound},${sound}"] {
+        assert (try movie_info("{\"streams\":[${streams}],\"format\":{\"duration\":\"1\"}}")).is_err()
+    }
+    let input = movie_info("{\"streams\":[${sdr},${sound}],\"format\":{\"duration\":\"1\"}}")?
+    check_movie_source(input)?
+    let output = input.clone()
+    output.video.codec_name = "vp9"
+    output.video.pix_fmt = "yuv420p"
+    output.audio.codec_name = "opus"
+    check_movie_result(input, output, false)?
+    output.duration = 0.75
+    assert (try check_movie_result(input, output, false)).is_err()
+}
+
+test "movie export: actual MP4 and MKV to ProRes and VP9, refusal leaves files alone" {
+    provide { MovieRig } { provide { freemix.process.Processes.Posix } {
+        for tool in ["ffmpeg", "ffprobe"] {
+            if (try movie_tool(tool, ["-version"], "version", 5)).is_err() {
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+                return
+            }
+        }
+        let tmp = std.test.TempDir.with_prefix("fmexport")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        for mov in [true, false] {
+            let input = if mov { "${dir}/a movie.mp4" } else { "${dir}/b.mkv" }
+            let output = if mov { "${dir}/a movie.mov" } else { "${dir}/b.webm" }
+            let args: Vec<str> = ["-v", "error", "-nostdin", "-n", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=25:duration=1",
+                "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=1",
+                "-vf", "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+                "-c:v", "libx264", "-threads:v", "2", "-bf", "0", "-color_range", "tv", "-colorspace", "bt709",
+                "-color_primaries", "bt709", "-color_trc", "bt709", "-ac", "2", "-c:a", "aac"]
+            if mov { args.append_cloned(["-movflags", "+empty_moov+default_base_moof+frag_keyframe"]) }
+            args.push(input.clone())
+            let _ = movie_tool("ffmpeg", args, "test movie", 10)?
+            let saved = std.sys.Fs.read(input)?
+            let result = run_movie_export(["export", input.clone(), output.clone()])
+            assert result.stderr == ""
+            assert result.exit_code == 0 && result.stdout.contains("25 frames")
+            let source = probe_movie(input, mov, "source")?
+            let made = probe_movie(output, mov, "output")?
+            assert made.frames == 25 && made.video.width == 160 && made.video.height == 96
+            assert made.video.codec_name == if mov { "prores" } else { "vp9" }
+            assert made.audio.codec_name == if mov { "pcm_s24le" } else { "opus" }
+            assert made.duration >= 0.99 && made.duration < 1.1
+            assert (try check_movie_result(source, made, !mov)).is_err()
+            let fewer = made
+            fewer.frames -= 1
+            assert (try check_movie_result(source, fewer, mov)).is_err()
+            let prior = std.sys.Fs.read(output)?
+            assert run_movie_export(["export", input.clone(), output.clone()]).exit_code == 1
+            assert std.sys.Fs.read(input)? == saved && std.sys.Fs.read(output)? == prior
+        }
+        assert std.sys.Fs.list(dir)?.len() == 4
+        let bad = "${dir}/bad.mp4"
+        let dest = "${dir}/bad.mov"
+        std.sys.Fs.write(bad, b"ffconcat version 1.0\nfile 'a movie.mp4'\n")?
+        assert run_movie_export(["export", bad.clone(), dest.clone()]).exit_code == 1
+        assert !std.sys.Fs.exists(dest)?
+        std.sys.Fs.symlink("${dir}/b.mkv", "${dir}/alias.mkv")?
+        assert run_movie_export(["export", "${dir}/alias.mkv", dest.clone()]).exit_code == 1
+        std.sys.Fs.symlink("${dir}/missing", dest)?
+        assert run_movie_export(["export", "${dir}/b.mkv", dest.clone()]).exit_code == 1
+        assert !std.sys.Fs.exists("${dir}/missing")?
+        assert run_movie_export(["export", "list.m3u8", "out.mov"]).exit_code == 2
+        assert run_movie_export(["export", "in.mp4", "out.mp4"]).exit_code == 2
+    } }
+}

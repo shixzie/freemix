@@ -9664,3 +9664,123 @@ msgstr "الذروات بعد الترميز تتجاوز السقف"
 msgctxt "cli.ef9ded55061f"
 msgid "A lossy codec can add peaks to a stream or recording. freemixd reads a finished recording again and logs FREEMIXD_RECORDER_PEAK."
 msgstr "قد يضيف الترميز الفاقد ذروات إلى البث أو التسجيل. يقرأ freemixd التسجيل المكتمل مرة أخرى ويسجّل FREEMIXD_RECORDER_PEAK."
+
+msgctxt "cli.7f29c67a1952"
+msgid "freemix-cli export INPUT.mp4|INPUT.mkv NEW.mov|NEW.webm"
+msgstr "freemix-cli export مصدر.mp4|مصدر.mkv جديد.mov|جديد.webm"
+
+msgctxt "cli.385cd1c9759b"
+msgid "usage: freemix-cli export INPUT.mp4|INPUT.mkv NEW.mov|NEW.webm"
+msgstr "الاستخدام: freemix-cli export مصدر.mp4|مصدر.mkv جديد.mov|جديد.webm"
+
+msgctxt "cli.31a40bc6ae79"
+msgid "Finalized local BT.709 video with stereo audio. MOV: ProRes 422 + PCM. WebM: VP9 + Opus. Destination must be new."
+msgstr "فيديو محلي مكتمل بتنسيق BT.709 مع صوت ستيريو. MOV: ProRes 422 + PCM. WebM: VP9 + Opus. يجب أن يكون ملف الوجهة جديدًا."
+
+msgctxt "cli.00cb5d8b281c"
+msgid "exported {profile}: {frames} frames, {bytes} bytes"
+msgstr "تم التصدير بصيغة {profile}: عدد الإطارات {frames}، والحجم بالبايت {bytes}"
+
+msgctxt "cli.4d5f3c88e5fa"
+msgid "inspect input"
+msgstr "فحص ملف المصدر"
+
+msgctxt "cli.77ab43be63f5"
+msgid "verify output"
+msgstr "التحقق من ملف الناتج"
+
+msgctxt "cli.df8eaa6ba707"
+msgid "cannot start {program}"
+msgstr "تعذر تشغيل {program}"
+
+msgctxt "cli.bb32de284aa4"
+msgid "{why}: too much output"
+msgstr "{why}: تجاوز حجم الاستجابة الحد المسموح"
+
+msgctxt "cli.24eb49dffd02"
+msgid "{why}: {program} reported an error; check media, codec availability and disk space"
+msgstr "{why}: أبلغ {program} عن خطأ؛ تحقق من الملف وتوفر برامج الترميز والمساحة المتاحة على القرص"
+
+msgctxt "cli.3cb984b70082"
+msgid "{why}: {program} timed out or stopped responding"
+msgstr "{why}: انتهت مهلة {program} أو توقف عن الاستجابة"
+
+msgctxt "cli.cf3cfb8c2981"
+msgid "cannot inspect export input"
+msgstr "تعذر فحص ملف مصدر التصدير"
+
+msgctxt "cli.28427f7baa01"
+msgid "expected a finalized regular movie within the export size limit"
+msgstr "يلزم ملف فيديو عادي مكتمل لا يتجاوز الحد الأقصى لحجم التصدير"
+
+msgctxt "cli.074c80b6c577"
+msgid "export destination already exists or cannot be checked"
+msgstr "وجهة التصدير موجودة بالفعل أو تعذر فحصها"
+
+msgctxt "cli.f11391314ac6"
+msgid "cannot create private export directory"
+msgstr "تعذر إنشاء مجلد خاص للتصدير"
+
+msgctxt "cli.93070343b8f7"
+msgid "missing export"
+msgstr "ملف التصدير مفقود"
+
+msgctxt "cli.62e54aa4aa8b"
+msgid "empty or oversized export"
+msgstr "ملف التصدير فارغ أو كبير جدًا"
+
+msgctxt "cli.d53fb32f14b6"
+msgid "movie changed during export"
+msgstr "تغير الفيديو أثناء التصدير"
+
+msgctxt "cli.48d61bb38ed0"
+msgid "cannot publish export: destination taken or hard links unavailable"
+msgstr "تعذر حفظ التصدير: الوجهة مستخدمة أو الروابط الصلبة غير متاحة"
+
+msgctxt "cli.5b1a70067d82"
+msgid "cannot read movie properties"
+msgstr "تعذرت قراءة خصائص الفيديو"
+
+msgctxt "cli.589cdc239cb8"
+msgid "missing movie duration"
+msgstr "مدة الفيديو غير متاحة"
+
+msgctxt "cli.ea178793c84b"
+msgid "movie must be at most four hours"
+msgstr "يجب ألا تتجاوز مدة الفيديو أربع ساعات"
+
+msgctxt "cli.2300194f3b40"
+msgid "expected one video track and one audio track"
+msgstr "يلزم مسار فيديو واحد ومسار صوت واحد"
+
+msgctxt "cli.f98e0608defe"
+msgid "missing movie video"
+msgstr "مسار الفيديو مفقود"
+
+msgctxt "cli.4a6c542b86cb"
+msgid "missing movie audio"
+msgstr "مسار الصوت مفقود"
+
+msgctxt "cli.d184b2764a65"
+msgid "missing decoded video or audio"
+msgstr "الفيديو أو الصوت مفقود بعد فك الترميز"
+
+msgctxt "cli.42f1b06b73a1"
+msgid "expected progressive square pixels and even dimensions up to 4096x2160"
+msgstr "يلزم فيديو بمسح تدريجي وبكسلات مربعة وأبعاد زوجية لا تتجاوز 4096x2160"
+
+msgctxt "cli.8101c1f03d7f"
+msgid "expected limited-range BT.709 SDR; no HDR conversion is performed ({details})"
+msgstr "يلزم فيديو SDR بنطاق محدود وفق BT.709؛ لا يتم تحويل فيديو HDR ({details})"
+
+msgctxt "cli.9bb205e469a1"
+msgid "expected 48 kHz stereo audio"
+msgstr "يلزم صوت ستيريو بتردد 48 كيلوهرتز"
+
+msgctxt "cli.227b7f141b81"
+msgid "expected H.264 or HEVC 4:2:0 with AAC"
+msgstr "يلزم فيديو H.264 أو HEVC بتنسيق 4:2:0 مع صوت AAC"
+
+msgctxt "cli.12eee27de124"
+msgid "export failed codec, frame count, size or duration verification"
+msgstr "فشل التحقق من ترميز الملف المصدر أو عدد إطاراته أو أبعاده أو مدته"
