@@ -90,6 +90,8 @@ pub struct DeckLooked {
 }
 
 pub struct DeckSession {
+    // The camera window uses only the authenticated session and heartbeat.
+    ptz: CameraPanel = CameraPanel {}
     looked: DeckLooked = DeckLooked {}
     browse: Option<DeckBrowse> = .None
     view: DeckView = DeckView {}
@@ -147,9 +149,11 @@ priv fn deck_send(mut s: DeckSession, line: str) -> bool needs { freemix.client.
 }
 
 priv fn deck_offline(mut s: DeckSession, reason: str, now_ms: u64, slow: bool = false) needs { freemix.client.ClientTransport } {
+    camera_disconnect(mut s)
     freemix.client.ClientTransport.close()
     if s.sent is .Some(sent) {
-        let text = "${sent.label} UNCONFIRMED: ${reason}. Check the status before repeating it."
+        let text = if s.ptz.enabled { "${sent.label}   ·   Result unknown. Check the camera." }
+            else { "${sent.label} UNCONFIRMED: ${reason}. Check the status before repeating it." }
         deck_say(mut s, .Bad, text)
     }
     s.sent = .None
@@ -223,6 +227,14 @@ pub fn DeckSession.step(mut s: DeckSession, target: DeckTarget, now_ms: u64) nee
         return deck_offline(mut s, "the daemon stopped responding", now_ms)
     }
     if s.phase != .Live { return }
+    if s.ptz.enabled {
+        if s.resync { return deck_offline(mut s, "Camera session out of sync", now_ms) }
+        return camera_tick(mut s, now_ms)
+    }
+    deck_replay_tick(mut s, target, now_ms)
+}
+
+priv fn deck_replay_tick(mut s: DeckSession, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
     if s.resync && s.sent is .None && now_ms >= s.synced_at + DECK_RESYNC_MS {
         // Only a new handshake returns a snapshot.
         freemix.client.ClientTransport.close()
@@ -237,6 +249,7 @@ pub fn DeckSession.step(mut s: DeckSession, target: DeckTarget, now_ms: u64) nee
 }
 
 pub fn DeckSession.close(mut s: DeckSession) needs { freemix.client.ClientTransport } {
+    camera_disconnect(mut s)
     freemix.client.ClientTransport.close()
     s.phase = .Idle
 }
@@ -331,6 +344,20 @@ priv fn deck_take_status(mut s: DeckSession, move status: freemix.protocol.Repla
     deck_page_again(mut s, now_ms)
 }
 
+priv fn deck_welcome(mut s: DeckSession, response: freemix.protocol.HandshakeResponse, now_ms: u64)
+    needs { freemix.client.ClientTransport } {
+    if response.outcome is .Rejected { .. } {
+        return deck_offline(mut s, "the daemon rejected this Studio version", now_ms, true)
+    }
+    if s.phase != .Greeting || s.initial_revision.is_some() || !(response.outcome is .Snapshot { .. }) {
+        return deck_offline(mut s, "Unexpected handshake response", now_ms)
+    }
+    s.server = .Some(response.server.clone())
+    s.initial_revision = .Some(response.current_revision)
+    s.role = response.granted_role
+    s.view.role = response.granted_role.token()
+}
+
 priv fn deck_accept(mut s: DeckSession, line: str, now_ms: u64) needs { freemix.client.ClientTransport } {
     let frame = freemix.client.decode_inbound_line(line) catch {
         _ => {
@@ -342,21 +369,11 @@ priv fn deck_accept(mut s: DeckSession, line: str, now_ms: u64) needs { freemix.
     if s.pending_sheet.is_some() && !(frame is .Server(.PlaylistState(_))) {
         return deck_offline(mut s, "Missing playlist snapshot", now_ms)
     }
+    if s.ptz.enabled && camera_response(mut s, frame, now_ms) { return }
     match move frame {
         .CommandResult(result) => deck_receipt(mut s, result, now_ms),
         .Server(message) => match move message {
-            .HandshakeResponse(response) => {
-                if response.outcome is .Rejected { .. } {
-                    return deck_offline(mut s, "the daemon rejected this Studio version", now_ms, true)
-                }
-                if s.phase != .Greeting || s.initial_revision.is_some() || !(response.outcome is .Snapshot { .. }) {
-                    return deck_offline(mut s, "Unexpected handshake response", now_ms)
-                }
-                s.server = .Some(response.server.clone())
-                s.initial_revision = .Some(response.current_revision)
-                s.role = response.granted_role
-                s.view.role = response.granted_role.token()
-            }
+            .HandshakeResponse(response) => deck_welcome(mut s, response, now_ms),
             .Snapshot(snapshot) => {
                 if s.phase != .Greeting || s.initial_revision != .Some(snapshot.revision) {
                     return deck_offline(mut s, "Unexpected snapshot revision", now_ms)
@@ -451,6 +468,7 @@ priv fn deck_install(mut s: DeckSession, snapshot: freemix.protocol.SnapshotMess
     s.view.replay_refusal = if s.role.allows_replay() { .None } else { .Some("needs the replay or operator role") }
     s.view.return_refusal = if s.role.allows_transition() { .None } else { .Some("needs the operator role") }
     s.view.edit_refusal = if s.role.allows_edit() { .None } else { .Some("needs the graphics or admin role") }
+    if s.ptz.enabled { return }
     deck_note_live(mut s)
     deck_ask_one(mut s, false, now_ms)
     if s.phase == .Live { deck_ask_one(mut s, true, now_ms) }

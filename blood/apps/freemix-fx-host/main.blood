@@ -167,6 +167,15 @@ priv fn usage() -> u8 needs { std.sys.Stdio } {
 
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
+    if std.os.linux() && args.len() == 1 && args[0] == "--prove-isf-gl" {
+        provide { std.Unsafe } { provide { FxSys, freemix.dynlib.Loader, freemix.confine.Kernel } {
+            prove_isf_gl() catch { why => {
+                std.sys.Stdio.eprintln("ISF GL failed: ${why.what}")
+                return why.code
+            } }
+            return 0
+        } }
+    }
     if !std.os.linux() || args.len() != 3 || (args[0] != "--draw" && args[0] != "--inspect-isf") { return usage() }
     let width = std.num.parse_u64(args[1]) ?? 0
     let height = std.num.parse_u64(args[2]) ?? 0

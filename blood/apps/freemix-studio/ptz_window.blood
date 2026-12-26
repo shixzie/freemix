@@ -1,0 +1,252 @@
+namespace freemix_studio_main
+
+priv const CAMERA_HEIGHT: f64 = 318.0
+priv const CAMERA_KEYS: [str; 14] = ["Pan left", "Pan right", "Tilt up", "Tilt down", "Zoom out", "Zoom in", "Focus near", "Focus far",
+    "Stop camera", "Camera home", "Auto focus", "Manual focus", "Recall preset", "Return to mark"]
+
+priv struct CameraWindow {
+    win: Ref
+    picks: Ref
+    inputs: IdMenu
+    speeds: IdMenu
+    slots: IdMenu
+    buttons: Vec<Ref>
+    status: TextLine
+    note: TextLine
+    mark: TextLine
+    remember: Ref
+    saved: Option<freemix.routing.PtzBoardAction> = .None
+    selected: u64 = 0
+}
+
+priv fn camera_box(index: u64) -> Box {
+    spot(14.0 + (index % 4).to_f64() * 150.0, 96.0 + (index / 4).to_f64() * 34.0, 146.0, 30.0, CAMERA_HEIGHT)
+}
+
+priv fn camera_hit(x: f64, y: f64) -> Option<u64> {
+    // Include Stop: AppKit's ordinary button action waits for mouse-up.
+    for i in 0..9 {
+        let r = camera_box(i)
+        if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h { return .Some(i) }
+    }
+    .None
+}
+
+priv fn camera_arrow(code: u16) -> Option<u64> {
+    match code { 123 => .Some(0), 124 => .Some(1), 126 => .Some(2), 125 => .Some(3), _ => .None }
+}
+
+priv fn camera_nudge(input: u64, i: u64, speed: u64) -> freemix.routing.PtzBoardAction {
+    let n = std.num.min(speed, freemix.protocol.PTZ_FULL_SPEED.to_u64()).to_i32()
+    .Nudge { input, pan: if i == 0 { -n } else if i == 1 { n } else { 0 },
+        tilt: if i == 2 { n } else if i == 3 { -n } else { 0 },
+        zoom: if i == 4 { -n } else if i == 5 { n } else { 0 },
+        focus: if i == 6 { -n } else if i == 7 { n } else { 0 } }
+}
+
+priv fn camera_menu(root: Ref, label: str, x: f64, w: f64) -> IdMenu needs { OutputKit, StudioWords } {
+    IdMenu { view: pop_up(root, label, spot(x, 12.0, w, 28.0, CAMERA_HEIGHT)) }
+}
+
+priv fn build_camera_window() -> CameraWindow needs { OutputKit, StudioWords } fails { OutputsError } {
+    let rect = Box { x: 0.0, y: 0.0, w: 624.0, h: CAMERA_HEIGHT }
+    let .Some(win) = OutputKit.window(OutputKit.alloc(OutputKit.window_class()), rect, 7, 2, false) else {
+        fail OutputsError.WindowUnavailable
+    }
+    OutputKit.release_on_close(win, false)
+    OutputKit.title(win, words("FreeMix Studio • PTZ cameras"))
+    let root = OutputKit.content(win)
+    let picks = OutputKit.array(OutputKit.array_class())
+    let buttons: Vec<Ref> = []
+    for i in 0..CAMERA_KEYS.len() { buttons.push(push_button(root, picks, CAMERA_KEYS[i], i.to_i64(), camera_box(i))) }
+    let speeds = camera_menu(root, "Speed", 216.0, 190.0)
+    menu_fill(mut speeds, [100, 250, 500, 1000], ["Speed 10%", "Speed 25%", "Speed 50%", "Speed 100%"])
+    let help = text_line(root, 18.0, 68.0, 590.0, false, CAMERA_HEIGHT)
+    put(mut help, "Arrow keys or mouse: up to 300 ms per press. Release to stop. Esc stops any move.")
+    CameraWindow { win, picks, buttons, speeds, inputs: camera_menu(root, "Camera", 14.0, 196.0),
+        slots: camera_menu(root, "Camera preset", 414.0, 196.0),
+        status: text_line(root, 18.0, 46.0, 590.0, true, CAMERA_HEIGHT),
+        note: text_line(root, 18.0, 278.0, 590.0, false, CAMERA_HEIGHT),
+        mark: text_line(root, 18.0, 244.0, 590.0, false, CAMERA_HEIGHT),
+        remember: push_button(root, picks, "Remember here", 14, camera_box(14)) }
+}
+
+priv fn camera_row(s: DeckSession, input: u64) -> Option<freemix.protocol.PtzDeskCamera> {
+    if s.ptz.page is .Some(page) {
+        for c in page.cameras { if c.input.value == input { return .Some(c.clone()) } }
+    }
+    .None
+}
+
+priv fn camera_slots(mut menu: IdMenu, presets: u16) needs { OutputKit, StudioWords } {
+    let count = std.num.min(255u64, presets.to_u64())
+    if menu.ids.len() == count { return }
+    let slots: Vec<u64> = []
+    let titles: Vec<str> = []
+    for i in 0..count {
+        slots.push(i + 1)
+        titles.push("Camera preset ${i}")
+    }
+    menu_fill(mut menu, slots, titles)
+}
+
+priv fn camera_paint(mut b: CameraWindow, s: DeckSession) needs { OutputKit, StudioWords } {
+    let ids: Vec<u64> = []
+    let names: Vec<str> = []
+    let status = if s.denied { "Camera session refused" } else { "Connecting to camera desk" }
+    let ready = false
+    let settled = false
+    if s.ptz.page is .Some(page) {
+        for c in page.cameras {
+            ids.push(c.input.value)
+            names.push("PTZ input ${c.input.value}")
+        }
+        status = if ids.is_empty() { "No cameras granted at launch" } else { "Waiting for camera" }
+        ready = s.ptz.fresh && !page.closing && s.role.allows_transition() && s.sent.is_none() && s.ptz.motion.is_none() && s.ptz.beat.is_some()
+    }
+    menu_fill(mut b.inputs, ids, names)
+    let input = menu_id(b.inputs)
+    if input != b.selected {
+        b.saved = .None
+        b.selected = input
+        OutputKit.clear_choices(b.slots.view)
+        b.slots.ids = []
+        b.slots.titles = []
+    }
+    if camera_row(s, input) is .Some(c) {
+        ready = ready && c.state == .Ready && !c.held && c.resting
+        settled = c.settled == .Some(true) && c.position.is_some()
+        status = camera_status_title(s, c)
+        camera_slots(mut b.slots, c.presets)
+    } else { ready = false }
+    for i in 0..b.buttons.len() {
+        let allow = match i {
+            8 => input != 0 && s.role.allows_transition(),
+            12 => ready && !b.slots.ids.is_empty(),
+            13 => ready && b.saved.is_some(),
+            _ => ready,
+        }
+        OutputKit.enable(b.buttons[i], allow)
+    }
+    OutputKit.enable(b.remember, ready && settled)
+    OutputKit.enable(b.inputs.view, s.ptz.motion.is_none())
+    OutputKit.enable(b.slots.view, ready && !b.slots.ids.is_empty())
+    OutputKit.enable(b.speeds.view, s.ptz.motion.is_none())
+    put(mut b.status, status)
+    put(mut b.note, s.view.note)
+    let mark = if b.saved is .Some(.Goto { pan, tilt, .. }) { "Camera mark: pan ${pan}, tilt ${tilt}." }
+        else { "Remember a settled position for this selection. Camera presets stay unchanged." }
+    put(mut b.mark, mark)
+}
+
+priv fn camera_button(mut b: CameraWindow, mut s: DeckSession, i: u64, gesture: CameraGesture, now: u64)
+    needs { OutputKit, freemix.client.ClientTransport } {
+    let input = b.selected
+    if input == 0 || input != menu_id(b.inputs) { return }
+    if i == 14 {
+        if OutputKit.enabled(b.remember) && camera_row(s, input) is .Some(c) && c.position is .Some(p) {
+            b.saved = .Some(.Goto { input, pan: p.pan, tilt: p.tilt, zoom: p.zoom })
+        }
+        return
+    }
+    if i >= b.buttons.len() || !OutputKit.enabled(b.buttons[i]) { return }
+    let action: freemix.routing.PtzBoardAction = match i {
+        8 => .Stop { input },
+        9 => .Home { input },
+        10 | 11 => .Focus { input, auto: i == 10 },
+        12 => {
+            let slot = menu_id(b.slots)
+            if slot == 0 { return }
+            .Recall { input, slot: (slot - 1).to_u16() }
+        },
+        13 => match b.saved { .Some(a) => a, .None => return },
+        _ => camera_nudge(input, i, menu_id(b.speeds)),
+    }
+    camera_press(mut s, action, gesture, now)
+}
+
+// No event timestamp is available to this window. After a stalled UI turn,
+// discard queued presses until AppKit reports an empty queue. Releases,
+// Stop and Escape still go through.
+priv fn camera_backlog(last: u64, now: u64, queued: bool, draining: bool) -> bool {
+    queued && (draining || now < last || now.saturating_sub(last) > 150)
+}
+
+priv fn camera_event(mut b: CameraWindow, mut s: DeckSession, event: Ref, now: u64, draining: bool) -> bool
+    needs { OutputKit, KeyKit, freemix.client.ClientTransport } {
+    let kind = OutputKit.kind(event)
+    if kind == 2 && s.ptz.motion is .Some(m) && m.gesture == .Mouse {
+        camera_stop(mut s, m.input, now)
+        return true
+    }
+    if !(OutputKit.owner(event) is .Some(owner) && owner.raw == b.win.raw) { return false }
+    if kind == 1 {
+        let at = OutputKit.point(event)
+        if camera_hit(at.x, at.y) is .Some(i) {
+            if i == 8 || (!draining && OutputKit.pressed(OutputKit.event_class()) & 1 != 0) { camera_button(mut b, mut s, i, .Mouse, now) }
+            return true
+        }
+    }
+    if kind != 10 && kind != 11 { return false }
+    let code = KeyKit.code(event)
+    if kind == 11 {
+        if s.ptz.motion is .Some(m) && m.gesture == .Arrow(code) { camera_stop(mut s, m.input, now) }
+        return false
+    }
+    if code == 53 {
+        camera_stop(mut s, b.selected, now)
+        return true
+    }
+    if KeyKit.flags(event) & 0x1e0000 != 0 { return false }
+    let .Some(i) = camera_arrow(code) else { return false }
+    if !draining && !KeyKit.repeated(event) { camera_button(mut b, mut s, i, .Arrow(code), now) }
+    true
+}
+
+priv fn run_ptz_window(target: DeckTarget)
+    needs { OutputKit, KeyKit, StudioWords, std.sys.Clock, freemix.client.ClientTransport } fails { OutputsError } {
+    if !(std.os.target() is .MacOs) { fail OutputsError.Unsupported }
+    if OutputKit.main_thread() == 0 { fail OutputsError.MainThreadRequired }
+    let pool = OutputKit.pool()
+    defer OutputKit.drain(pool)
+    let app = launch_studio_app()
+    let b = build_camera_window()?
+    defer OutputKit.release(b.win)
+    let bar = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), given("")))
+    item(board_submenu(bar, "FreeMix Studio"), "Quit FreeMix Studio", "addObject:", "q", 0x100000, .Some(b.picks), 99)
+    OutputKit.main_menu(app, bar)
+    OutputKit.center(b.win)
+    OutputKit.show(b.win, .None)
+    OutputKit.activate(app, true)
+    let s = DeckSession.new("camera")
+    s.ptz.enabled = true
+    defer s.close()
+    let mode = given("kCFRunLoopDefaultMode")
+    let last = std.sys.Clock.now() / 1_000_000
+    let draining = false
+    loop {
+        let turn = OutputKit.pool()
+        defer OutputKit.drain(turn)
+        let e = OutputKit.next_event(app, std.u64.MAX, OutputKit.until(OutputKit.date_class(), 0.01), mode, true)
+        let now = std.sys.Clock.now() / 1_000_000
+        draining = camera_backlog(last, now, e.is_some(), draining)
+        last = now
+        let focused = OutputKit.active(app) && KeyKit.is_key(b.win) && OutputKit.visible(b.win) && !OutputKit.minimized(b.win)
+        camera_guard(mut s, focused, OutputKit.pressed(OutputKit.event_class()) & 1 != 0, now)
+        if e is .Some(event) {
+            if !focused || !camera_event(mut b, mut s, event, now, draining) { OutputKit.send(app, event) }
+        }
+        if !OutputKit.visible(b.win) && !OutputKit.minimized(b.win) && !OutputKit.hidden(app) { return }
+        if OutputKit.count(b.picks) > 0 {
+            let tag = OutputKit.tag(OutputKit.object(b.picks, 0))
+            OutputKit.remove_all(b.picks)
+            if tag == 99 { return }
+            // Keep the time from before AppKit tracked the button, so a long
+            // tracking delay cannot give a queued action a new deadline.
+            if focused && KeyKit.is_key(b.win) && tag >= 0 && (!draining || tag == 8) { camera_button(mut b, mut s, tag.to_u64(), .Mouse, now) }
+        }
+        s.step(target, std.sys.Clock.now() / 1_000_000)
+        camera_paint(mut b, s)
+        OutputKit.update(app)
+    }
+}

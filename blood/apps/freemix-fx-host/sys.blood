@@ -39,6 +39,13 @@ pub extern service FxSys {
     /// glGetError and glewInit.
     @indirect priv fn gl_plain(code: u64) -> u32;
 
+    @indirect priv fn gl_source(code: u64, shader: u32, count: i32, strings: u64, lengths: u64);
+    @indirect priv fn gl_query(code: u64, object: u32, key: u32, value: u64);
+    @indirect priv fn gl_log(code: u64, object: u32, room: i32, length: u64, text: u64);
+    @indirect priv fn gl_location(code: u64, program: u32, name: u64) -> i32;
+    @indirect priv fn gl_float(code: u64, location: i32, value: f32);
+    @indirect priv fn gl_arrays(code: u64, mode: u32, first: i32, count: i32);
+
     /// `FFMixed plugMain(FFUInt32, FFMixed, FFInstanceID)`.
     @indirect priv fn ff_main(code: u64, function: u32, value: u64, instance: u64) -> u64;
 }

@@ -2,7 +2,7 @@
 #
 # MACHINE-DRAFTED, NOT REVIEWED. A program wrote every line of this file. No
 # speaker of Arabic has read it. Have it reviewed before anyone relies on it.
-# FreeMix Studio's own windows are not in this file; they stay in English.
+# Studio coverage is partial and includes the PTZ window.
 msgid ""
 msgstr ""
 "Project-Id-Version: FreeMix\n"
@@ -9972,3 +9972,251 @@ msgstr "أكثر ما يفيد إزالته، لكنه لا يكفي"
 msgctxt "web.bf68da2d7423"
 msgid "Half the frame rate would fit"
 msgstr "يكفي الوقت بنصف معدل الإطارات"
+
+msgctxt "studio.405147095a6c"
+msgid "FreeMix Studio • PTZ cameras"
+msgstr "FreeMix Studio • كاميرات PTZ"
+
+msgctxt "studio.31f1a4732f28"
+msgid "Pan left"
+msgstr "تحريك لليسار"
+
+msgctxt "studio.783465164c30"
+msgid "Pan right"
+msgstr "تحريك لليمين"
+
+msgctxt "studio.453c4235eeb8"
+msgid "Tilt up"
+msgstr "إمالة لأعلى"
+
+msgctxt "studio.5c6d1460bb56"
+msgid "Tilt down"
+msgstr "إمالة لأسفل"
+
+msgctxt "studio.bc7b631a689b"
+msgid "Zoom out"
+msgstr "تصغير"
+
+msgctxt "studio.0e47f09a748f"
+msgid "Zoom in"
+msgstr "تكبير"
+
+msgctxt "studio.3c986b6db14e"
+msgid "Focus near"
+msgstr "تركيز قريب"
+
+msgctxt "studio.84f41f3a624d"
+msgid "Focus far"
+msgstr "تركيز بعيد"
+
+msgctxt "studio.c2e8e6cf5611"
+msgid "Stop camera"
+msgstr "إيقاف حركة الكاميرا"
+
+msgctxt "studio.ffda52e8b813"
+msgid "Camera home"
+msgstr "الوضع الأصلي"
+
+msgctxt "studio.191fd179670c"
+msgid "Auto focus"
+msgstr "تركيز تلقائي"
+
+msgctxt "studio.9f236a0a4d72"
+msgid "Manual focus"
+msgstr "تركيز يدوي"
+
+msgctxt "studio.037664470173"
+msgid "Recall preset"
+msgstr "استدعاء وضع محفوظ"
+
+msgctxt "studio.675b9360364b"
+msgid "Return to mark"
+msgstr "العودة إلى العلامة"
+
+msgctxt "studio.95eac63658f7"
+msgid "Remember here"
+msgstr "وضع علامة هنا"
+
+msgctxt "studio.03494b0d1f80"
+msgid "Camera"
+msgstr "الكاميرا"
+
+msgctxt "studio.8d8ee5fb2406"
+msgid "Camera preset"
+msgstr "وضع الكاميرا المحفوظ"
+
+msgctxt "studio.c372fee9b456"
+msgid "Speed"
+msgstr "السرعة"
+
+msgctxt "studio.58bd52b0abd4"
+msgid "Speed {value}%"
+msgstr "السرعة {value}%"
+
+msgctxt "studio.012b3378c329"
+msgid "PTZ input {input}"
+msgstr "مدخل PTZ رقم {input}"
+
+msgctxt "studio.e7ed98e35e83"
+msgid "Camera preset {slot}"
+msgstr "وضع الكاميرا المحفوظ {slot}"
+
+msgctxt "studio.9c79aa6cb514"
+msgid "Camera mark: pan {pan}, tilt {tilt}."
+msgstr "علامة الكاميرا: الدوران {pan}، الإمالة {tilt}."
+
+msgctxt "studio.8ca339275e46"
+msgid "Remember a settled position for this selection. Camera presets stay unchanged."
+msgstr "ضع علامة بعد توقف الكاميرا المحددة. لن تتغير الأوضاع المحفوظة فيها."
+
+msgctxt "studio.216c21ecfe69"
+msgid "Arrow keys or mouse: up to 300 ms per press. Release to stop. Esc stops any move."
+msgstr "الأسهم أو الفأرة: حتى 300 مللي ثانية لكل ضغطة. اترك الزر للتوقف. يوقف Esc أي حركة."
+
+msgctxt "studio.c53f6312e1b2"
+msgid "Camera operator"
+msgstr "مشغّل الكاميرا"
+
+msgctxt "studio.28d2ed5a0239"
+msgid "Camera administrator"
+msgstr "مسؤول الكاميرا"
+
+msgctxt "studio.9b4c6c8590e9"
+msgid "View only"
+msgstr "للعرض فقط"
+
+msgctxt "studio.d2d8bb1dfe76"
+msgid "Camera session refused"
+msgstr "رُفضت جلسة الكاميرا"
+
+msgctxt "studio.29faac1e8180"
+msgid "Connecting to camera desk"
+msgstr "جارٍ الاتصال بلوحة التحكم بالكاميرات"
+
+msgctxt "studio.b3a15a44d8c9"
+msgid "No cameras granted at launch"
+msgstr "لم يُمنح إذن للتحكم بأي كاميرا عند التشغيل"
+
+msgctxt "studio.9cd696d1d58c"
+msgid "Waiting for camera"
+msgstr "في انتظار الكاميرا"
+
+msgctxt "studio.ac677e44a757"
+msgid "Input closed"
+msgstr "المدخل مغلق"
+
+msgctxt "studio.9217c80b0f1a"
+msgid "Input replaced"
+msgstr "استُبدل المدخل"
+
+msgctxt "studio.edbc53433476"
+msgid "Camera disconnected"
+msgstr "انقطع الاتصال بالكاميرا"
+
+msgctxt "studio.447d295ba933"
+msgid "Connecting to camera"
+msgstr "جارٍ الاتصال بالكاميرا"
+
+msgctxt "studio.d37906e3c023"
+msgid "Camera desk closing"
+msgstr "جارٍ إغلاق لوحة التحكم بالكاميرات"
+
+msgctxt "studio.ed77c4868263"
+msgid "Waiting for camera status"
+msgstr "في انتظار حالة الكاميرا"
+
+msgctxt "studio.fb338235ec43"
+msgid "Camera moving"
+msgstr "الكاميرا تتحرك"
+
+msgctxt "studio.976d0408f7c5"
+msgid "Another operator is moving the camera"
+msgstr "مشغّل آخر يحرّك الكاميرا"
+
+msgctxt "studio.ad63d8a09bd0"
+msgid "Stop unconfirmed"
+msgstr "لم يتأكد التوقف"
+
+msgctxt "studio.8e9076eca930"
+msgid "Waiting for server heartbeat"
+msgstr "في انتظار إشارة الخادم الدورية"
+
+msgctxt "studio.558c65ceb356"
+msgid "Camera at rest"
+msgstr "الكاميرا ساكنة"
+
+msgctxt "studio.4ce1ad4db745"
+msgid "Preset reached"
+msgstr "وصلت الكاميرا إلى الوضع المحفوظ"
+
+msgctxt "studio.5bb65bfdbbb7"
+msgid "Preset timed out"
+msgstr "انتهت مهلة استدعاء الوضع"
+
+msgctxt "studio.d79e71367e51"
+msgid "No camera reply"
+msgstr "لم تردّ الكاميرا"
+
+msgctxt "studio.1a53bdc0faf4"
+msgid "Camera sequence error"
+msgstr "خطأ في تسلسل أوامر الكاميرا"
+
+msgctxt "studio.8c4d24d05846"
+msgid "Move cancelled"
+msgstr "أُلغيت الحركة"
+
+msgctxt "studio.e32be4f03e0c"
+msgid "Camera result unknown"
+msgstr "نتيجة أمر الكاميرا مجهولة"
+
+msgctxt "studio.50632cea9b0f"
+msgid "Camera reported an error"
+msgstr "أبلغت الكاميرا عن خطأ"
+
+msgctxt "studio.00d65773d574"
+msgid "Camera nudge"
+msgstr "تحريك قصير للكاميرا"
+
+msgctxt "studio.04dcb125c333"
+msgid "Waiting for camera receipt"
+msgstr "في انتظار تأكيد استلام أمر الكاميرا"
+
+msgctxt "studio.aa3c8c0a2f2b"
+msgid "Result unknown. Check the camera."
+msgstr "النتيجة مجهولة. تحقّق من الكاميرا."
+
+msgctxt "studio.d2d3d6d5a96b"
+msgid "Camera or preset unavailable"
+msgstr "الكاميرا أو الوضع المحفوظ غير متاح"
+
+msgctxt "studio.015ed5391c18"
+msgid "Wait for the camera to rest or press Stop."
+msgstr "انتظر حتى تتوقف الكاميرا أو اضغط على زر إيقاف حركتها."
+
+msgctxt "studio.b073dc0b8995"
+msgid "Camera command expired"
+msgstr "انتهت مهلة أمر الكاميرا"
+
+msgctxt "studio.8f82c01bc352"
+msgid "Camera control denied"
+msgstr "رُفض الإذن بالتحكم في الكاميرا"
+
+msgctxt "studio.1f0a5cd5a37a"
+msgid "Show changed. Check the camera."
+msgstr "تغيّر العرض. تحقّق من الكاميرا."
+
+msgctxt "studio.32d8511a74a8"
+msgid "Camera command refused. Check the camera."
+msgstr "رُفض أمر الكاميرا. تحقّق من الكاميرا."
+
+msgctxt "studio.9a8592834fe6"
+msgid "Accepted by the daemon"
+msgstr "قبِل الخادم الأمر"
+
+msgctxt "studio.9abea64b6c36"
+msgid "FreeMix Studio"
+msgstr "FreeMix Studio"
+
+msgctxt "studio.91fb8a5d1622"
+msgid "Quit FreeMix Studio"
+msgstr "إنهاء FreeMix Studio"

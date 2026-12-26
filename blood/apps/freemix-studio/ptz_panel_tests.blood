@@ -1,0 +1,236 @@
+namespace freemix_studio_main
+
+priv fn camera_fixture(id: str) -> freemix.protocol.PtzDeskStatus {
+    freemix.protocol.PtzDeskStatus { request_id: id.clone(), server: td_server(), revision: 5, run: 11, closing: false,
+        cameras: [freemix.protocol.PtzDeskCamera { input: deck_wire(2), generation: 7, epoch: 9, serial: 4,
+            state: .Ready, resting: true, held: false, yours: false, recalling: .None, presets: 3, position: .None, last: .None }] }
+}
+
+priv fn camera_session(role: freemix.protocol.Role) -> DeckSession needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let s = DeckSession.new("camera")
+    s.scrub = false
+    s.ptz.enabled = true
+    s.step(td_target()?, 1)
+    td_hello(role)?
+    s.step(td_target()?, 2)
+    for line in td_sent()? {
+        if line is .PtzDeskRequest(ask) { td_inject(.PtzDesk(camera_fixture(ask.request_id)))? }
+    }
+    td_inject(.Heartbeat(freemix.protocol.HeartbeatMessage { server: td_server(), sequence: 1, sent_at_ms: 9_000, last_applied: .None }))?
+    s.step(td_target()?, 3)
+    let _ = td_sent()?
+    s
+}
+
+test "PTZ window: explicit control connection and exclusive mode" {
+    assert t_parse_fails(["--ptz-window"])
+    assert t_parse_fails(["--control", "127.0.0.1:8123", "--ptz-window", "--replay"])
+    assert parse_args(["--ptz-window", "--control", "127.0.0.1:8123"])? is .Run(o) && o.ptz_window
+    assert parse_args(["--ptz-window", "--control", "127.0.0.1:8123", "--lang", "ar", "--locale-dir", "locale"])? is .Run(ar) && ar.language_tag == .Some("ar")
+}
+
+test "PTZ window: every mouse direction sends one bounded drive and a priority stop before a receipt" {
+    provide { freemix.client.ClientTransport.Memory } {
+        for i in 0..8 {
+            let s = camera_session(.Operator)?
+            let box = camera_box(i)
+            assert camera_hit(box.x + 12.0, box.y + 12.0) == .Some(i)
+            let action = camera_nudge(2, i, 250)
+            camera_press(mut s, action, .Mouse, 4)
+            camera_press(mut s, action, .Mouse, 5)
+            camera_guard(mut s, true, false, 6)
+            camera_guard(mut s, false, false, 7)
+            let lines = td_sent()?
+            assert lines.len() == 2 && s.ptz.motion.is_none()
+            let .PtzControlRequest(a) = lines[0] else { assert false; return }
+            let .PtzControlRequest(b) = lines[1] else { assert false; return }
+            assert a.expected_revision == .Some(5) && b.expected_revision.is_none() && b.command == .Stop { input: deck_wire(2) }
+            assert a.deadline_ms == .Some(9_151) && b.deadline_ms.is_none()
+            let .Drive { target, serial, pan, tilt, zoom, focus, hold_ms } = a.command else { assert false; return }
+            assert target == camera_fixture("x").cameras[0].target(11) && serial == 5 && hold_ms == 300
+            let speeds = [pan, tilt, zoom, focus]
+            let expected: [i32; 8] = [-250, 250, 250, -250, -250, 250, -250, 250]
+            for j in 0..4 { assert speeds[j] == if j == i / 2 { expected[i] } else { 0 } }
+            td_answer(.Accepted { id: a.request_id.clone(), revision: 5, scheduled_frame: .None })?
+            s.step(td_target()?, 8)
+            assert s.sent is .Some(pending) && pending.id == b.request_id
+            let _ = td_sent()?
+            s.close()
+        }
+    }
+}
+
+test "PTZ window: only a recent daemon heartbeat permits motion and Stop ignores the clock" {
+    assert camera_backlog(10, 161, true, false)
+    assert camera_backlog(161, 162, true, true)
+    assert !camera_backlog(162, 172, false, true)
+    assert !camera_backlog(172, 175, true, false)
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = camera_session(.Operator)?
+        let box = camera_box(8)
+        assert camera_hit(box.x + 2.0, box.y + 4.0) == .Some(8)
+        assert camera_deadline(s.ptz, 2).is_none() && camera_deadline(s.ptz, 10_004).is_none()
+        s.ptz.beat = .None
+        camera_press(mut s, camera_nudge(2, 0, 250), .Mouse, 4)
+        assert td_sent()?.is_empty()
+        camera_stop(mut s, 2, 5)
+        let .PtzControlRequest(stop) = td_sent()?[0] else { assert false; return }
+        assert stop.deadline_ms.is_none() && stop.command == .Stop { input: deck_wire(2) }
+        s.close()
+    }
+}
+
+test "PTZ window: deadline refusal ends motion and never displays a daemon label as a key" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = camera_session(.Operator)?
+        camera_press(mut s, camera_nudge(2, 1, 100), .Mouse, 20)
+        let .PtzControlRequest(r) = td_sent()?[0] else { assert false; return }
+        assert r.deadline_ms == .Some(9_167)
+        td_answer(.Rejected { id: r.request_id.clone(), code: "deadline_exceeded", message: "Pan left", fields: [],
+            current_revision: 5, retryable: true, reason: .Some(.DeadlineExceeded) })?
+        s.step(td_target()?, 180)
+        assert s.ptz.motion.is_none() && s.view.note == "Camera nudge   ·   Camera command expired"
+        for line in td_sent()? { assert line is .PtzDeskRequest(_) }
+        s.close()
+    }
+}
+
+test "PTZ window: invalid command reports the encoding failure without a write" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = camera_session(.Operator)?
+        assert !camera_write(mut s, .Stop { input: deck_wire(0) }, .None, 6)
+        assert s.view.tone == .Bad && s.view.note == "Camera or preset unavailable"
+        assert s.sent.is_none() && td_sent()?.is_empty()
+        s.close()
+    }
+}
+
+test "PTZ window: StudioWords translates the camera table, joined status and numeric values in Arabic" {
+    provide { WordsDisk } {
+        let .Some(root) = wt_root() else { assert false; return }
+        let po = std.sys.Fs.read_text("${root}/locale/ar.po")?
+        let source = std.sys.Fs.read_text("${root}/apps/freemix-studio/ptz_words.blood")?
+        let rows = freemix.catalog.catalog_entries(freemix.catalog.scan_catalog("studio", [("ptz_words.blood", source)]).view_of())
+        let (loaded, bad) = freemix.catalog.catalog_from_po("ar.po", "ar", po)
+        assert bad.is_empty()
+        let .Some(c) = loaded else { assert false; return }
+        let file = freemix.catalog.read_po(po)?
+        for pair in camera_words() {
+            let id = freemix.catalog.catalog_id("studio", pair.0)
+            std.test.assert_msg(rows.any({ r => r.0.id == id }), "not exported: ${pair.0}")
+            std.test.assert_msg(file.entries.any({ e => e.id == id && e.en == pair.0 }), "not translated: ${pair.0}")
+        }
+        provide { StudioWords.Loaded(freemix.catalog.catalog_speech(c, "studio")) } {
+            for title in CAMERA_KEYS { assert StudioWords.say(title) != title }
+            let s = DeckSession.new("test")
+            s.role = .Operator
+            s.ptz.fresh = true
+            s.ptz.beat = .Some((100, 1))
+            let camera = camera_fixture("x").cameras[0].clone()
+            camera.last = .Some("no_answer")
+            let translated = StudioWords.say(camera_status_title(s, camera))
+            assert translated.contains("مشغّل") && translated.contains("مدخل") && translated.contains("ساكنة") && translated.contains("لم تردّ")
+            assert StudioWords.say("Camera mark: pan -100, tilt 12.").contains("الدوران")
+            assert StudioWords.say("Speed 25%").contains("السرعة")
+            assert StudioWords.say("Camera preset 5").contains("المحفوظ")
+            assert StudioWords.say("Stop camera   ·   Accepted by the daemon").contains("قبِل")
+        }
+    }
+}
+
+test "PTZ window: arrow deadline, blur, device loss and session close stop the original camera" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let keys: [u16; 4] = [123, 124, 126, 125]
+        for i in 0..4 {
+            let s = camera_session(.Operator)?
+            assert camera_arrow(keys[i]) == .Some(i)
+            camera_press(mut s, camera_nudge(2, i, 500), .Arrow(keys[i]), 10)
+            camera_guard(mut s, true, false, 309)
+            assert td_sent()?.len() == 1
+            match i {
+                0 => camera_guard(mut s, true, false, 310),
+                1 => camera_guard(mut s, false, true, 309),
+                2 => {
+                    camera_tick(mut s, 309)
+                    let .PtzDeskRequest(q) = td_sent()?[0] else { assert false; return }
+                    let page = camera_fixture(q.request_id)
+                    page.cameras[0].state = .Lost
+                    page.cameras[0].resting = false
+                    td_inject(.PtzDesk(page))?
+                    s.step(td_target()?, 309)
+                },
+                _ => s.close(),
+            }
+            let lines = td_sent()?
+            assert lines[0] is .PtzControlRequest(r) && r.command == .Stop { input: deck_wire(2) }
+            assert s.ptz.motion.is_none()
+            s.close()
+        }
+    }
+}
+
+test "PTZ window: roles, stale status, missing grants, offline cameras and ungranted slots fail closed" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let v = camera_session(.Viewer)?
+        camera_press(mut v, .Home { input: 2 }, .Mouse, 5)
+        camera_stop(mut v, 2, 6)
+        v.close()
+        let s = camera_session(.Operator)?
+        camera_press(mut s, .Home { input: 1 }, .Mouse, 5)
+        camera_press(mut s, .Recall { input: 2, slot: 3 }, .Mouse, 6)
+        camera_press(mut s, .Focus { input: 2, auto: true }, .Mouse, 800)
+        let page = camera_fixture("x")
+        page.cameras[0].state = .Lost
+        s.ptz.page = .Some(page)
+        camera_press(mut s, camera_nudge(2, 0, 500), .Mouse, 10)
+        assert td_sent()?.is_empty()
+        s.close()
+    }
+}
+
+test "PTZ window: focus modes, home, granted recall and return use the displayed target" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let actions: [freemix.routing.PtzBoardAction; 5] = [.Focus { input: 2, auto: false }, .Focus { input: 2, auto: true },
+            .Home { input: 2 }, .Recall { input: 2, slot: 2 }, .Goto { input: 2, pan: -10, tilt: 44, zoom: .Some(5) }]
+        let target = camera_fixture("x").cameras[0].target(11)
+        let commands: [freemix.protocol.PtzCommand; 5] = [.Focus { target, auto: false }, .Focus { target, auto: true },
+            .Home { target }, .Recall { target, slot: 2 }, .Place { target, pan: -10, tilt: 44, zoom: .Some(5) }]
+        for i in 0..5 {
+            let s = camera_session(.Admin)?
+            camera_press(mut s, actions[i], .Mouse, 4)
+            let lines = td_sent()?
+            assert lines.len() == 1 && lines[0] is .PtzControlRequest(r) && r.command == commands[i]
+            camera_guard(mut s, false, false, 5)
+            assert td_sent()?.len() == if i < 2 { 0 } else { 1 }
+            s.close()
+        }
+    }
+}
+
+test "PTZ window: accepted stop needs a fresh resting status before a second press" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = camera_session(.Operator)?
+        camera_press(mut s, camera_nudge(2, 1, 1000), .Mouse, 4)
+        let .PtzControlRequest(start) = td_sent()?[0] else { assert false; return }
+        td_answer(.Accepted { id: start.request_id.clone(), revision: 5, scheduled_frame: .None })?
+        s.step(td_target()?, 5)
+        let .PtzDeskRequest(old) = td_sent()?[0] else { assert false; return }
+        camera_guard(mut s, true, false, 6)
+        let .PtzControlRequest(stop) = td_sent()?[0] else { assert false; return }
+        assert stop.command == .Stop { input: deck_wire(2) }
+        td_answer(.Accepted { id: stop.request_id.clone(), revision: 5, scheduled_frame: .None })?
+        td_inject(.PtzDesk(camera_fixture(old.request_id)))?
+        s.step(td_target()?, 7)
+        let .PtzDeskRequest(q) = td_sent()?[0] else { assert false; return }
+        camera_press(mut s, .Home { input: 2 }, .Mouse, 8)
+        assert td_sent()?.is_empty()
+        let next = camera_fixture(q.request_id)
+        next.cameras[0].epoch = 10
+        td_inject(.PtzDesk(next))?
+        s.step(td_target()?, 9)
+        camera_press(mut s, .Home { input: 2 }, .Mouse, 10)
+        assert td_sent()?[0] is .PtzControlRequest(r) && r.command is .Home { target } && target.epoch == 10
+        s.close()
+    }
+}

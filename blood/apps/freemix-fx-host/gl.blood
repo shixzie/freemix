@@ -6,6 +6,7 @@ priv const RGBA: u32 = 0x1908
 priv const BYTES: u32 = 0x1401
 
 pub struct Gl {
+    finder: u64
     display: u64
     context: u64
     current: u64
@@ -18,10 +19,10 @@ pub struct Gl {
 
 /// Opens OpenGL 4.1 core without a window, and starts the GLEW that plug-ins on Linux share.
 priv fn open_gl() -> Gl needs { FxSys, freemix.dynlib.Loader } fails { Stuck } {
-    try { open_gl_here()? } catch { Stuck { what, .. } => fail Stuck { what: "no OpenGL 4.1: ${what}", code: 25 } }
+    try { open_gl_here(true)? } catch { Stuck { what, .. } => fail Stuck { what: "no OpenGL 4.1: ${what}", code: 25 } }
 }
 
-priv fn open_gl_here() -> Gl needs { FxSys, freemix.dynlib.Loader } fails { Stuck } {
+priv fn open_gl_here(for_ffgl: bool) -> Gl needs { FxSys, freemix.dynlib.Loader } fails { Stuck } {
     let egl = load("libEGL.so.1")?
     let s = Scratch { at: memory(SCRATCH_BYTES)? }
     // EGL_PLATFORM_SURFACELESS_MESA.
@@ -48,10 +49,12 @@ priv fn open_gl_here() -> Gl needs { FxSys, freemix.dynlib.Loader } fails { Stuc
         if at == 0 { fail Stuck { what: "no ${name}" } }
         f.push(at)
     }
-    let glew = load("libGLEW.so.2.2")?
-    // It answers 4, "no GLX display", without a window system, and has found every function all the same.
-    let _ = FxSys.gl_plain(symbol(glew, "glewInit")?)
-    let gl = Gl { display, context, current, gen_textures: f[0], bind_texture: f[1], is_texture: f[2], image: f[3], set_texture: f[4], gen_frames: f[5],
+    if for_ffgl {
+        let glew = load("libGLEW.so.2.2")?
+        // It answers 4, "no GLX display", without a window system, and has found every function all the same.
+        let _ = FxSys.gl_plain(symbol(glew, "glewInit")?)
+    }
+    let gl = Gl { finder, display, context, current, gen_textures: f[0], bind_texture: f[1], is_texture: f[2], image: f[3], set_texture: f[4], gen_frames: f[5],
         bind_frame: f[6], is_frame: f[7], attach: f[8], status: f[9], view: f[10], colour: f[11], clear: f[12], read: f[13], text: f[14], error: f[15],
         enable: f[16], disable: f[17], mask: f[18], depth_mask: f[19], blend: f[20], program: f[21], vertices: f[22], buffer: f[23], active: f[24],
         store: f[25], sampler: f[26], copy: symbol(load("libc.so.6")?, "memcpy")? }

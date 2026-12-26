@@ -256,6 +256,14 @@ priv fn drive_project_picker(mut d: ProjectPickerDrive, mut w: ProjectPickerWind
     }
 }
 
+// Standalone windows call this on the main thread inside their outer pool.
+priv fn launch_studio_app() -> Ref needs { OutputKit } {
+    let app = OutputKit.shared(OutputKit.app_class())
+    let _ = OutputKit.policy(app, 0)
+    OutputKit.launch(app)
+    app
+}
+
 /// Shows the project picker and returns the arguments for `parse_args`, or None
 /// when the operator quit. `recent` is the file of the recent list; without one
 /// nothing is remembered. When this returns, no project is locked, no file work
@@ -266,9 +274,7 @@ priv fn run_project_picker(recent: Option<str>) -> Option<Vec<str>>
         if OutputKit.main_thread() == 0 { fail OutputsError.MainThreadRequired }
         let pool = OutputKit.pool()
         defer OutputKit.drain(pool)
-        let app = OutputKit.shared(OutputKit.app_class())
-        let _ = OutputKit.policy(app, 0)
-        OutputKit.launch(app)
+        let app = launch_studio_app()
         let w = build_project_picker()?
         defer OutputKit.release(w.win)
         let d = ProjectPickerDrive { state: new_project_picker(recent.is_some(), guidance_start(.None).language) }

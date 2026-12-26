@@ -16,6 +16,7 @@ Tests generate synthetic clips with numbered pictures and timed sound.
 | Matroska, WebM | VP9, AV1 |
 | WebM | VP8 |
 | QuickTime MOV | H.264, ProRes including 4444 alpha, DNxHR HQ |
+| QuickTime MOV texture codecs | HAP, HAP Alpha and HAP Q (raw or Snappy), legacy raw DXT5 DXV |
 | Packaged M4V, 3GP | H.264 and MPEG-4 Part 2 respectively, each with AAC |
 | MXF | MPEG-2, DNxHR LB |
 | MPEG-TS | H.264, HEVC |

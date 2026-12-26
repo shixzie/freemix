@@ -789,17 +789,18 @@ The daemon does not select this diagnostic encoder.
 
 Row: IN-028.
 
-**Already proven.** Stand-in: a model of a VISCA camera on UDP (`web_room_camera.sh`, `vmix_desks.sh`).
+**Already proven.** Stand-in: a model of a VISCA camera on UDP (`web_room_camera.sh`, `vmix_desks.sh`). The Studio PTZ window has separate in-memory session tests. AppKit event delivery and physical camera timing still need measurement.
 
 **Steps**
 
-1. Start with `--ptz 1=192.0.2.50:52381,presets=8`.
+1. On an isolated test rig, use an off-air input and a clear travel area. Start the native daemon with an explicit grant such as `--ptz 1=192.0.2.50:52381,presets=8` (substitute the rig address) and local control. Have a separate way to stop the camera if the network fails.
 2. `$R ptz status`, `$R ptz nudge 1 20 0`, `$R ptz stop 1`, `$R ptz recall 1 3`, `$R ptz focus 1 manual`.
-3. The same from Studio's switcher and from `/room`.
-4. Pull the network while the camera turns. Stop the daemon while it turns.
-5. Press stop while a preset is recalled.
+3. On macOS, open `freemix-studio --control 127.0.0.1:PORT --ptz-window` with the operator token. Wait for the first server heartbeat. Check all eight mouse directions at different speeds and the four arrow keys. A held press requests one nudge of at most 300 ms. Release early, switch applications, and close the window during separate moves. Check that each sends Stop. Try manual and auto focus, Camera home, a granted preset, and Remember here followed by Return to mark after moving. A viewer can read status only. Check preset recall separately on `/room`.
+4. Press Stop camera during recall and test Esc separately. Measure from the stop request to physical rest, including when the motion receipt is delayed. Delay a nudge past its deadline and check that the daemon refuses it. Check that a lost answer never replays a move.
+5. Disconnect the test network during motion and record any continued travel. Restore the link and verify a stop before another drive. Test daemon shutdown during motion separately.
+6. Preview two virtual inputs whose aliases specify different camera positions. Check one move per selection, deferred while that camera is on air. A position saved on an alias and a temporary window mark are distinct from a numbered preset stored by the camera.
 
-**Pass.** Stop is confirmed only when the camera rests. The camera stops when the daemon starts and ends. After an unknown outcome the CLI exits with 3. With the network pulled the camera may go on: write down for how long. UVC PTZ and ONVIF were not found in the options. **Script.** The two above, stand-in.
+**Pass.** On the connected rig, the camera must rest within 200 ms of the stop request, even during a 300 ms nudge. An accepted request alone does not confirm rest. Check preset accuracy within 0.5 degrees on 10 of 10 recalls. The camera stops when the daemon starts and ends. After an unknown outcome the CLI exits with 3. Record lost-link behavior separately. **Script.** The two above, stand-in.
 
 ---
 
@@ -1378,7 +1379,7 @@ Where a limit names something that is still engineering work, the row cannot pas
 | IN-025 | Virtual inputs/aliases | exercised | 3.1 | S: 0 effects of a change in one alias on the other, for each of the five properties |
 | IN-026 | Input lifecycle | exercised | 1.1 page 39, 3.1, 12.3 | S: each of the 11 actions done and undone once on air; 0 pictures of another source |
 | IN-027 | Per-input triggers | exercised | 1.1 page 24 | S: each of the 12 triggers fires exactly once, within 1 frame of its moment |
-| IN-028 | PTZ cameras | adapter | 3.5; presets as inputs and control by joystick or mouse are engineering work | P: stops within 200 ms of the order; preset within 0.5 degrees in 10 of 10; `unknown` after a lost answer |
+| IN-028 | PTZ cameras | adapter | 3.5; Studio mouse and arrow nudges and Preview positions have simulated coverage. Joystick, UVC PTZ and camera preset slots as inputs remain open. Native and physical checks pending. | P: stops within 200 ms of the stop request; preset within 0.5 degrees in 10 of 10; `unknown` after a lost answer |
 | IN-029 | Open meeting guests | adapter | 2.4, 7.1 | S: each way of joining, 5 of 5; P: back within 15 s after a change of network |
 | IN-030 | Archived-format inputs | exercised | needs no sitting: engineering work left (SWF and FLV are only reported) | S: 0 silent losses: every part left out is in the report |
 | SW-001 | Main preview/program switcher | exercised | 1.3, 4 | S: every cut on one frame, 100 of 100; four surfaces show the same state within 200 ms |

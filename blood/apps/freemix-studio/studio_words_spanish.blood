@@ -5,7 +5,7 @@ namespace freemix_studio_main
 // `{name}` is a value and has the same name in both.
 
 priv fn studio_spanish() -> Vec<(str, str)> {
-    [
+    let rows = [
         ("Start T-Bar", "Iniciar palanca"),
         ("Move Back 1%", "Retroceder 1 %"),
         ("Move Forward 1%", "Avanzar 1 %"),
@@ -447,4 +447,6 @@ priv fn studio_spanish() -> Vec<(str, str)> {
         ("Plugins", "Plugins"),
         ("Auto", "Auto"),
     ].to_vec()
+    for pair in camera_words() { rows.push(pair.clone()) }
+    rows
 }

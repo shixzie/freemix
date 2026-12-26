@@ -1,18 +1,22 @@
 namespace freemix.live_source
 
-// One unwrapped texture per sample (no Snappy). This also works with FFmpeg
-// builds that can read Hap but lack the optional texture encoder.
-priv fn hap_sample(tag: str, frame: u64) -> Vec<u8> {
-    // Little-endian 24-bit payload length, then compressor and texture type.
-    let sample: Vec<u8> = if tag == "Hap1" { [0, 8, 0, 0xab] }
-        else if tag == "Hap5" { [0, 16, 0, 0xae] } else { [0, 16, 0, 0xaf] }
+// Build the texture directly so a decoder-only FFmpeg can run the test.
+priv fn texture_sample(tag: str, frame: u64) -> Vec<u8> {
+    // Both short headers start with the little-endian 24-bit payload length.
+    // Legacy DXV uses raw (0x80) DXT5 (0x40); Hap uses compressor + texture.
+    let sample: Vec<u8> = match tag {
+        "DXV" => [0, 16, 0, 0xc3]
+        "Hap1" => [0, 8, 0, 0xab]
+        "Hap5" => [0, 16, 0, 0xae]
+        _ => [0, 16, 0, 0xaf]
+    }
     for y in 0..16 {
         for x in 0..16 {
             // Sixteen 4x4 blocks across: two per bit of the frame number.
             // All selectors zero pick endpoint zero throughout each block.
             let bright = (frame & (1 << (x / 2))) != 0
             let level: u8 = if bright { 255 } else { 0 }
-            if tag == "Hap5" {
+            if tag == "Hap5" || tag == "DXV" {
                 // Rotate clear, half and solid across the top band.
                 let alpha: u8 = if y >= 4 { 255 } else { [0u8, 128, 255][(x / 5 + frame) % 3] }
                 sample.push_bytes([alpha, 0, 0, 0, 0, 0, 0, 0])
@@ -30,7 +34,31 @@ priv fn hap_sample(tag: str, frame: u64) -> Vec<u8> {
     sample
 }
 
-priv fn hap_frames(id: u64, tag: str, want: Vec<u64>)
+priv fn snappy_hap(sample: [u8]) -> Vec<u8> {
+    // Raw Snappy block: varint texture size (2048 or 4096), then two
+    // bands of identical block rows. Only Alpha changes at row four.
+    let stride = (sample.len() - 4) / 16
+    let packed: Vec<u8> = [0, 0, 0, sample[3] | 0x10, 0x80, (stride / 8).to_u8()]
+    for y in 0..16 {
+        if y == 0 || y == 4 {
+            // Long literal with one extra byte for length minus one.
+            let start = 4 + y * stride
+            packed.push_bytes([0xf0, (stride - 1).to_u8()])
+            packed.push_bytes(sample[start..start + stride])
+        } else {
+            // COPY_2: 64 bytes from the same columns one row back.
+            for _ in 0..(stride / 64) {
+                packed.push_bytes([0xfe, (stride % 256).to_u8(), (stride / 256).to_u8()])
+            }
+        }
+    }
+    let size = packed.len() - 4
+    packed[0] = (size % 256).to_u8()
+    packed[1] = (size / 256).to_u8()
+    packed
+}
+
+priv fn texture_frames(id: u64, tag: str, want: Vec<u64>)
     needs { Sources, std.sys.Clock, std.test.Asserts } fails { SourceError } {
     let seen: Vec<u64> = []
     let until = std.sys.Clock.now() + 10_000 * NS_PER_MS
@@ -44,11 +72,48 @@ priv fn hap_frames(id: u64, tag: str, want: Vec<u64>)
         seen.push(number_of(f.data))
         for i in 0..3 {
             let a = f.data[(8 * 64 + 10 + i * 20) * 4 + 3]
-            let expected = if tag == "Hap5" { [0u8, 128, 255][(i + n) % 3] } else { 255u8 }
+            let expected = if tag == "Hap5" || tag == "DXV" { [0u8, 128, 255][(i + n) % 3] } else { 255u8 }
             assert a == expected
         }
     }
     assert "${tag} ${seen}" == "${tag} ${want}"
+}
+
+priv fn play_texture(path: str, tag: str)
+    needs { Sources, std.sys.Clock, std.test.Asserts } fails { SourceError } {
+    let id = Sources.open(SourceSpec { input: clips([path.clone()], true), video: .Some(SMALL) })?
+    let round = numbers(0, 16)
+    for n in 0..4 { round.push(n) }
+    texture_frames(id, tag, round)?
+    Sources.seek(id, 0, 480)?
+    texture_frames(id, tag, [12, 13, 14])?
+    Sources.seek(id, 0, 80)?
+    texture_frames(id, tag, [2, 3, 4])?
+    Sources.close(id)?
+}
+
+test "DXV QuickTime: numbered alpha frames loop and seek" {
+    provide { Host } { provide { freemix.process.Processes.Posix, std.sys.SystemProcess } { provide { Sources.Ffmpeg } {
+        if !format_tools()? { return }
+        if !output_of(["-hide_banner", "-decoders"]).contains(" dxv ") {
+            let _ = try std.os.print("SKIPPED without FFmpeg DXV decoder\n")
+            assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
+            return
+        }
+        let dir = std.test.TempDir.with_prefix("fmdxv")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        for n in 0..16 {
+            std.sys.Fs.write("${root}/${n}.dxv", texture_sample("DXV", n))?
+        }
+        let path = "${root}/dxv.mov"
+        assert run("ffmpeg", ["-nostdin", "-v", "error", "-f", "image2", "-framerate", "25",
+            "-video_size", "64x64", "-c:v", "dxv", "-i", "${root}/%d.dxv",
+            "-c:v", "copy", path.clone()])?
+        let info = inspect_clip(path)?
+        assert info.streams.len() == 1 && info.streams[0].codec_name == .Some("dxv")
+        play_texture(path, "DXV")?
+    } } }
 }
 
 test "HAP QuickTime: HAP, HAP Alpha and HAP Q keep frame numbers and alpha through loops and seeks" {
@@ -62,23 +127,26 @@ test "HAP QuickTime: HAP, HAP Alpha and HAP Q keep frame numbers and alpha throu
         let dir = std.test.TempDir.with_prefix("fmhap")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = std.test.TempDir.path(dir)
-        for tag in ["Hap1", "Hap5", "HapY"] {
-            for n in 0..16 { std.sys.Fs.write("${root}/${n}.hap", hap_sample(tag, n))? }
-            let path = "${root}/${tag}.mov"
-            assert run("ffmpeg", ["-nostdin", "-v", "error", "-f", "image2", "-framerate", "25",
-                "-video_size", "64x64", "-c:v", "hap", "-i", "${root}/%d.hap",
-                "-c:v", "copy", "-tag:v", tag.clone(), path.clone()])?
-            let info = inspect_clip(path)?
-            assert info.streams.len() == 1 && info.streams[0].codec_name == .Some("hap")
-            let id = Sources.open(SourceSpec { input: clips([path.clone()], true), video: .Some(SMALL) })?
-            let round = numbers(0, 16)
-            for n in 0..4 { round.push(n) }
-            hap_frames(id, tag, round)?
-            Sources.seek(id, 0, 480)?
-            hap_frames(id, tag, [12, 13, 14])?
-            Sources.seek(id, 0, 80)?
-            hap_frames(id, tag, [2, 3, 4])?
-            Sources.close(id)?
+        for snappy in [false, true] {
+            for tag in ["Hap1", "Hap5", "HapY"] {
+                for n in 0..16 {
+                    let sample = texture_sample(tag, n)
+                    if snappy {
+                        let packed = snappy_hap(sample)
+                        assert (packed[3] & 0xf0) == 0xb0
+                        assert packed.len() < sample.len()
+                        sample = move packed
+                    }
+                    std.sys.Fs.write("${root}/${n}.hap", sample)?
+                }
+                let path = "${root}/${tag}-${snappy}.mov"
+                assert run("ffmpeg", ["-nostdin", "-v", "error", "-f", "image2", "-framerate", "25",
+                    "-video_size", "64x64", "-c:v", "hap", "-i", "${root}/%d.hap",
+                    "-c:v", "copy", "-tag:v", tag.clone(), path.clone()])?
+                let info = inspect_clip(path)?
+                assert info.streams.len() == 1 && info.streams[0].codec_name == .Some("hap")
+                play_texture(path, tag)?
+            }
         }
     } } }
 }

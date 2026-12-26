@@ -206,6 +206,15 @@ priv fn run_modes(opts: StudioCliOptions, control: Option<freemix.studio_admin.A
             }
         }
     }
+    if opts.ptz_window {
+        let .Some(target) = deck else { return refuse("--ptz-window requires --control") }
+        provide { freemix.client.ClientTransport.Tcp } {
+            return match (try run_ptz_window(target)) {
+                .Ok(()) => 0u8,
+                .Err(error) => refuse("PTZ window failed: ${error}"),
+            }
+        }
+    }
     if opts.replay || opts.replay_snapshot is .Some(_) {
         let .Some(target) = deck else { return refuse("--replay requires --control") }
         return match (try run_deck_window(target, opts.replay_snapshot)) {

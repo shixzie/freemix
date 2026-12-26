@@ -39,3 +39,10 @@ test "$status" = 1
 printf '%s\n' "$diagnostic" | grep -Fq 'ISF line 4:'
 printf '%s\n' "$diagnostic" | grep -Fq 'DEFAULT above MAX'
 echo 'PASS offline ISF inspection: typed input, two passes and original line diagnostic'
+
+# The CI image has Mesa. Keep software rendering explicit in this diagnostic.
+result=0
+output=$(timeout -k 2 15 env -i PATH=/usr/bin:/bin LC_ALL=C MESA_SHADER_CACHE_DISABLE=true LP_NUM_THREADS=1 LIBGL_ALWAYS_SOFTWARE=1 "$FM_BIN/freemix-fx-host" --prove-isf-gl </dev/null 2>&1) || result=$?
+printf '%s\n' "$output"
+test "$result" = 0
+printf '%s\n' "$output" | grep -Fxq 'PASS ISF GL: 3 x 8x4 RGBA8, line 8 diagnostic, original program retained'

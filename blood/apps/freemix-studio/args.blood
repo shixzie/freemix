@@ -110,6 +110,7 @@ pub struct StudioCliOptions {
     /// The Multiview window, over the same control session.
     pub multiview: bool = false,
     pub multiview_snapshot: Option<str> = .None,
+    pub ptz_window: bool = false,
     /// The Replay window, over its own control session.
     pub replay: bool = false,
     pub replay_snapshot: Option<str> = .None,
@@ -328,6 +329,20 @@ priv fn check_replay_grants(grants: freemix.studio.StudioDaemonGrants) fails { S
 // Names no path: it may say more about this computer than a log should.
 priv const PREFERENCES_USAGE: str = "--preferences requires an absolute path to a file outside project folders"
 
+priv fn check_window_language(tag_option: Option<str>, dir: Option<str>, built_in: bool, supported: bool)
+    fails { StudioUsageError } {
+    if tag_option is .Some(tag) && (dir.is_none() || freemix.catalog.catalog_tag(tag).is_empty()) {
+        fail StudioUsageError { message: "unknown language `${tag}`: expected en or es, such as es-MX, or a file in --locale-dir" }
+    }
+    if supported { return }
+    if dir.is_some() {
+        fail StudioUsageError { message: "--locale-dir requires an Outputs page, such as --outputs or --mixes" }
+    }
+    if built_in || tag_option.is_some() {
+        fail StudioUsageError { message: "--lang requires an Outputs page, such as --outputs or --mixes" }
+    }
+}
+
 pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError } {
     let url: str = DEFAULT_STUDIO_URL.clone()
     let token: Option<str> = .None
@@ -348,6 +363,7 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     let preferences: Option<str> = .None
     let multiview = false
     let multiview_snapshot: Option<str> = .None
+    let ptz_window = false
     let replay = false
     let replay_snapshot: Option<str> = .None
     let project: Option<str> = .None
@@ -456,6 +472,9 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
         } else if arg == "--multiview" {
             multiview = true
             at += 1
+        } else if arg == "--ptz-window" {
+            ptz_window = true
+            at += 1
         } else if arg == "--replay" {
             replay = true
             at += 1
@@ -516,21 +535,14 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     if native && (demo || once is .Some(_)) {
         fail StudioUsageError { message: "--window requires a live interactive session" }
     }
+    if ptz_window && control.is_none() { fail StudioUsageError { message: "--ptz-window requires --control" } }
     let panels: u64 = 0
-    for chosen in [outputs, outputs_snapshot is .Some(_), multiview, multiview_snapshot is .Some(_), replay, replay_snapshot is .Some(_)] { if chosen { panels += 1 } }
+    for chosen in [ptz_window, outputs, outputs_snapshot is .Some(_), multiview, multiview_snapshot is .Some(_), replay, replay_snapshot is .Some(_)] { if chosen { panels += 1 } }
     let console = panels > 0
     if panels > 1 || (console && (native || demo || once is .Some(_))) {
         fail StudioUsageError { message: "choose one Studio window or snapshot without other modes" }
     }
-    if language_tag is .Some(tag) && (locale_dir.is_none() || freemix.catalog.catalog_tag(tag).is_empty()) {
-        fail StudioUsageError { message: "unknown language `${tag}`: expected en or es, such as es-MX, or a file in --locale-dir" }
-    }
-    if locale_dir.is_some() && !outputs && outputs_snapshot is .None {
-        fail StudioUsageError { message: "--locale-dir requires an Outputs page, such as --outputs or --mixes" }
-    }
-    if (language.is_some() || language_tag.is_some()) && !outputs && outputs_snapshot is .None {
-        fail StudioUsageError { message: "--lang requires an Outputs page, such as --outputs or --mixes" }
-    }
+    check_window_language(language_tag, locale_dir, language.is_some(), outputs || ptz_window || outputs_snapshot.is_some())?
     if preferences.is_some() && !outputs && outputs_snapshot is .None {
         fail StudioUsageError { message: "--preferences requires an Outputs page, such as --outputs or --settings" }
     }
@@ -560,7 +572,7 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     }
     let (width, height) = size ?? (1180, 760)
     StudioCliCommand.Run(StudioCliOptions { url, token, demo, once, role, window, snapshot, width, height, admin_control, devices,
-        control, outputs, outputs_snapshot, page, language, language_tag, locale_dir, preferences, multiview, multiview_snapshot, replay, replay_snapshot, project, daemon, grants })
+        control, outputs, outputs_snapshot, page, language, language_tag, locale_dir, preferences, multiview, multiview_snapshot, ptz_window, replay, replay_snapshot, project, daemon, grants })
 }
 
 pub fn version_text() -> str {
@@ -680,6 +692,9 @@ pub fn help_text() -> str {
     out.push("                     cell for Preview, and edit the two saved grids\n")
     out.push("  --multiview-snapshot <png>\n")
     out.push("                     Write the live Multiview window as a PNG without opening it\n\n")
+    out.push("  --ptz-window       Open macOS camera controls for existing --ptz grants (needs --control).\n")
+    out.push("                     Supports --lang and --locale-dir. Wait for the first server heartbeat.\n")
+    out.push("                     Arrows or mouse: one nudge per press. Escape stops the camera.\n\n")
     out.push("Replay (needs --control or --project):\n")
     out.push("  --replay           Open the macOS Replay window: marks and captures, both players,\n")
     out.push("                     playlists, reels and exports\n")

@@ -1,0 +1,110 @@
+namespace freemix_studio_main
+
+// Only fixed messages and numeric slots reach StudioWords. Camera names,
+// daemon diagnostics and wire tokens are never catalog keys.
+priv fn camera_command_title(cmd: freemix.protocol.PtzCommand) -> str {
+    match cmd {
+        .Drive { .. } => "Camera nudge",
+        .Stop { .. } => "Stop camera",
+        .Recall { slot, .. } => "Camera preset ${slot}",
+        .Focus { auto, .. } => if auto { "Auto focus" } else { "Manual focus" },
+        .Home { .. } => "Camera home",
+        .Place { .. } => "Return to mark",
+        .Clear { .. } | .Store { .. } => "Camera or preset unavailable",
+    }
+}
+
+priv fn camera_status_title(s: DeckSession, c: freemix.protocol.PtzDeskCamera) -> str {
+    let role = match s.role {
+        .Operator => "Camera operator", .Admin => "Camera administrator", _ => "View only",
+    }
+    let state = match c.state {
+        .Unbound => "Input closed", .Replaced => "Input replaced", .Lost => "Camera disconnected",
+        .Connecting => "Connecting to camera",
+        .Ready => if s.ptz.page is .Some(p) && p.closing { "Camera desk closing" }
+            else if !s.ptz.fresh { "Waiting for camera status" }
+            else if c.yours { "Camera moving" }
+            else if c.held { "Another operator is moving the camera" }
+            else if !c.resting { "Stop unconfirmed" }
+            else if s.ptz.beat.is_none() && s.role.allows_transition() { "Waiting for server heartbeat" }
+            else { "Camera at rest" },
+    }
+    let out = "${role}   ·   PTZ input ${c.input.value}   ·   ${state}"
+    if c.last is .Some(last) {
+        let note = match last {
+            "recalled" => "Preset reached", "recall_timeout" => "Preset timed out",
+            "no_answer" => "No camera reply", "sequence_fault" => "Camera sequence error",
+            "cancelled" => "Move cancelled", "unconfirmed" => "Camera result unknown",
+            _ => "Camera reported an error",
+        }
+        out.push("   ·   ${note}")
+    }
+    out
+}
+
+priv fn camera_words() -> Vec<(str, str)> {
+    [
+        ("FreeMix Studio • PTZ cameras", "FreeMix Studio • Cámaras PTZ"),
+        ("Pan left", "Girar a la izquierda"),
+        ("Pan right", "Girar a la derecha"),
+        ("Tilt up", "Inclinar arriba"),
+        ("Tilt down", "Inclinar abajo"),
+        ("Zoom out", "Alejar"),
+        ("Zoom in", "Acercar"),
+        ("Focus near", "Enfocar cerca"),
+        ("Focus far", "Enfocar lejos"),
+        ("Stop camera", "Detener cámara"),
+        ("Camera home", "Centrar cámara"),
+        ("Auto focus", "Enfoque automático"),
+        ("Manual focus", "Enfoque manual"),
+        ("Recall preset", "Ir a preajuste"),
+        ("Return to mark", "Volver a la marca"),
+        ("Remember here", "Marcar posición"),
+        ("Camera", "Cámara"),
+        ("Camera preset", "Preajuste de cámara"),
+        ("Speed", "Velocidad"),
+        ("Speed {value}%", "Velocidad {value}%"),
+        ("PTZ input {input}", "Entrada PTZ {input}"),
+        ("Camera preset {slot}", "Preajuste de cámara {slot}"),
+        ("Camera mark: pan {pan}, tilt {tilt}.", "Marca: giro {pan}, inclinación {tilt}."),
+        ("Remember a settled position for this selection. Camera presets stay unchanged.", "Marca una posición estable mientras siga seleccionada esta cámara. No cambia los preajustes."),
+        ("Arrow keys or mouse: up to 300 ms per press. Release to stop. Esc stops any move.", "Flechas o ratón: hasta 300 ms por pulsación. Suelta para parar. Esc detiene el movimiento."),
+        ("Camera operator", "Operador de cámara"),
+        ("Camera administrator", "Administrador de cámara"),
+        ("View only", "Solo lectura"),
+        ("Camera session refused", "Sesión de cámara rechazada"),
+        ("Connecting to camera desk", "Conectando al control de cámaras"),
+        ("No cameras granted at launch", "No se autorizaron cámaras al iniciar"),
+        ("Waiting for camera", "Esperando a la cámara"),
+        ("Input closed", "Entrada cerrada"),
+        ("Input replaced", "Entrada sustituida"),
+        ("Camera disconnected", "Cámara desconectada"),
+        ("Connecting to camera", "Conectando a la cámara"),
+        ("Camera desk closing", "Cerrando el control de cámaras"),
+        ("Waiting for camera status", "Esperando el estado de la cámara"),
+        ("Camera moving", "Cámara en movimiento"),
+        ("Another operator is moving the camera", "Otro operador mueve la cámara"),
+        ("Stop unconfirmed", "Parada sin confirmar"),
+        ("Waiting for server heartbeat", "Esperando la señal del servidor"),
+        ("Camera at rest", "Cámara detenida"),
+        ("Preset reached", "Preajuste alcanzado"),
+        ("Preset timed out", "Tiempo de preajuste agotado"),
+        ("No camera reply", "Cámara sin respuesta"),
+        ("Camera sequence error", "Error de secuencia de cámara"),
+        ("Move cancelled", "Movimiento cancelado"),
+        ("Camera result unknown", "Resultado de cámara desconocido"),
+        ("Camera reported an error", "La cámara indicó un error"),
+        ("Camera nudge", "Movimiento breve"),
+        ("Waiting for camera receipt", "Esperando confirmación del servidor"),
+        ("Result unknown. Check the camera.", "Resultado desconocido. Comprueba la cámara."),
+        ("Camera or preset unavailable", "Cámara o preajuste no disponible"),
+        ("Wait for the camera to rest or press Stop.", "Espera a que la cámara se detenga o pulsa Detener cámara."),
+        ("Camera command expired", "Orden de cámara caducada"),
+        ("Camera control denied", "Control de cámara denegado"),
+        ("Show changed. Check the camera.", "El programa ha cambiado. Comprueba la cámara."),
+        ("Camera command refused. Check the camera.", "Orden rechazada. Comprueba la cámara."),
+        ("Accepted by the daemon", "Aceptado por el servidor"),
+        ("FreeMix Studio", "FreeMix Studio"),
+        ("Quit FreeMix Studio", "Salir de FreeMix Studio"),
+    ].to_vec()
+}

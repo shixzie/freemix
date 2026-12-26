@@ -491,8 +491,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "adapter"
-evidence = ["freemix.ptz#visca ip packets encode a big endian header and round trip", "freemix.ptz#visca pan tilt drive directions encode real bytes"]
-gap = "Presets as inputs of their own and control by joystick or mouse are missing: the code is tested, but no program uses it. USB cameras cannot be moved. Network cameras are moved from the command line, by agents and through vMix commands, and the control room page recalls presets. Exercise operator controls, presets and command acknowledgments with physical cameras."
+evidence = ["freemix.ptz#visca ip packets encode a big endian header and round trip", "freemix.ptz#visca pan tilt drive directions encode real bytes", "freemix-studio#PTZ window: every mouse direction sends one bounded drive and a priority stop before a receipt", "freemix-studio#PTZ window: only a recent daemon heartbeat permits motion and Stop ignores the clock", "freemix-studio#PTZ window: arrow deadline, blur, device loss and session close stop the original camera"]
+gap = "The macOS Studio PTZ window offers mouse and arrow controls, focus and preset recall for granted network cameras. Tests simulate the camera and transport. Verify native input delivery, physical stop timing, position accuracy and preset use through virtual inputs. Joystick and UVC control remain open."
 capability = "PTZ cameras"
 acceptance = "Network-controlled/UVC PTZ supports pan/tilt/zoom/focus/speed, presets as virtual inputs, joystick/mouse/shortcut operation; serial-only and additional ONVIF breadth are FreeMix extensions"
 [features.contract]
@@ -1932,7 +1932,7 @@ substitution_policy = "equivalent-behavior-allowed"
 [[features]]
 status = "blocked"
 evidence = ["freemix.effects#ISF: typed controls and the exact source suffix survive header parsing", "freemix.effects#ISF: pass graph separates current targets from previous-frame feedback", "freemix.effects#ISF: diagnostics locate the actual input and field on original lines"]
-gap = "Must. The confined Linux helper inspects ISF headers offline, validates typed inputs, plans pass buffers and reports errors on the original source lines. Shader compilation, rendering, resource inputs, live reload, reference pictures and hardware timing remain open."
+gap = "Must. The confined Linux helper inspects ISF headers and plans pass buffers. A built-in generator rendered three frames on software OpenGL and retained the original program after a failed edit. User shaders, multiple rendering passes, resource inputs, live reload, reference pictures and hardware timing remain open."
 capability = "ISF shaders as effects, generators and transitions"
 acceptance = "ISF 2 files from allowed folders compile in the effects helper, never in the daemon; the JSON header becomes typed parameters with names, ranges and defaults; multi-pass, persistent, float and sized buffers, imported images, time, date and audio inputs behave as the specification says on published reference shaders; a compile error is shown with its line and leaves the last good version on air; an edited file reloads without a late frame"
 [features.contract]
@@ -2057,8 +2057,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "exercised"
-evidence = ["freemix.live_source#HAP QuickTime: HAP, HAP Alpha and HAP Q keep frame numbers and alpha through loops and seeks"]
-gap = "Should. The local FFmpeg child played synthetic 64x64 QuickTime clips at a source rate of 25 fps on macOS. HAP, HAP Alpha and HAP Q preserved numbered pictures across a loop and seeks in both directions. HAP Alpha preserved clear, half and opaque regions. DXV and Snappy compression remain untested. Reverse play, scrubbing, jumps within two show frames, import with progress and cancel, GPU texture upload, six simultaneous 1080p60 layers and capacity prediction remain open."
+evidence = ["freemix.live_source#HAP QuickTime: HAP, HAP Alpha and HAP Q keep frame numbers and alpha through loops and seeks", "freemix.live_source#DXV QuickTime: numbered alpha frames loop and seek"]
+gap = "Should. The local FFmpeg child played synthetic 64x64 QuickTime clips at 25 fps through a loop and seeks in both directions. Linux tests cover raw and Snappy HAP, HAP Alpha and HAP Q plus legacy raw DXT5 DXV. The macOS test covered raw HAP variants. Other DXV encodings, reverse play, scrubbing, jumps within two show frames, import with progress and cancel, GPU texture upload, six simultaneous 1080p60 layers and capacity prediction remain open."
 capability = "Clips in GPU texture codecs"
 acceptance = "HAP, HAP Alpha, HAP Q and DXV files play, loop, reverse, scrub and jump on the exact frame with alpha; a jump shows its frame within two frames of the show; import makes a HAP copy beside the original with progress and cancel; at least six 1080p60 layers play together on the certified machine, and the capacity shown beforehand is right"
 [features.contract]

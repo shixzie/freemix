@@ -1,0 +1,189 @@
+namespace freemix_studio_main
+
+// One gesture, one command. A drive has two independent ends: the window
+// sends Stop, and the daemon expires it even if the window disappears.
+@derive(Copy, Eq)
+priv enum CameraGesture { Mouse, Arrow(u16), Automatic }
+
+@derive(Copy)
+priv struct CameraMotion { input: u64, gesture: CameraGesture, until: u64 }
+
+priv struct CameraPanel {
+    enabled: bool = false
+    page: Option<freemix.protocol.PtzDeskStatus> = .None
+    read_at: u64 = 0
+    fresh: bool = false
+    poll_at: u64 = 0
+    motion: Option<CameraMotion> = .None
+    beat: Option<(u64, u64)> = .None
+}
+
+// The daemon compares deadline_ms with the same monotonic milliseconds it
+// stamps on heartbeats. Age that sample by local elapsed time only. A delayed
+// heartbeat shortens the allowance. Never compare two clock origins.
+priv fn camera_deadline(p: CameraPanel, now: u64) -> Option<u64> {
+    let .Some((sent, heard)) = p.beat else { return .None }
+    if now < heard || now - heard > 10_000 { return .None }
+    .Some(sent.saturating_add(now - heard).saturating_add(150))
+}
+
+priv fn camera_id(mut s: DeckSession) -> str {
+    s.serial += 1
+    "ptz-${s.serial}"
+}
+
+priv fn camera_write(mut s: DeckSession, cmd: freemix.protocol.PtzCommand, revision: Option<u64>, now: u64)
+    -> bool needs { freemix.client.ClientTransport } {
+    let id = camera_id(mut s)
+    let deadline: Option<u64> = if cmd is .Stop { .. } { .None } else { camera_deadline(s.ptz, now) }
+    if !(cmd is .Stop { .. }) && deadline.is_none() { return false }
+    let encoded = try freemix.protocol.encode_client_line(.PtzControlRequest(freemix.protocol.PtzControlRequest {
+        request_id: id.clone(), command: cmd, expected_revision: revision, deadline_ms: deadline,
+    }))
+    let line = match encoded {
+        .Ok(value) => value,
+        .Err(error) => {
+            // Never expose the rejected field value in the window.
+            let reason = if error is .InvalidField { .. } { "Camera or preset unavailable" }
+                else { "Camera command refused. Check the camera." }
+            deck_say(mut s, .Bad, reason)
+            return false
+        }
+    }
+    // A stop supersedes an unanswered drive. Ignore all earlier reads too.
+    s.asked = .None
+    s.ptz.fresh = false
+    s.ptz.poll_at = 0
+    let label = camera_command_title(cmd)
+    s.sent = .Some(DeckSent { id, label: label.clone(), at: now })
+    deck_say(mut s, .Quiet, "${label}   ·   Waiting for camera receipt")
+    deck_send(mut s, line)
+}
+
+priv fn camera_disconnect(mut s: DeckSession) needs { freemix.client.ClientTransport } {
+    if !s.ptz.enabled { return }
+    if s.ptz.motion.take() is .Some(m) {
+        let _ = camera_write(mut s, .Stop { input: deck_wire(m.input) }, .None, 0)
+    }
+    s.ptz = CameraPanel { enabled: true }
+}
+
+priv fn camera_stop(mut s: DeckSession, input: u64, now: u64) needs { freemix.client.ClientTransport } {
+    if s.phase != .Live || !s.role.allows_transition() { return }
+    let id = if s.ptz.motion.take() is .Some(m) { m.input } else { input }
+    if id == 0 { return }
+    if !camera_write(mut s, .Stop { input: deck_wire(id) }, .None, now) {
+        deck_offline(mut s, "Stop unconfirmed. Check the camera.", now)
+    }
+}
+
+priv fn camera_guard(mut s: DeckSession, focused: bool, pressed: bool, now: u64) needs { freemix.client.ClientTransport } {
+    let .Some(m) = s.ptz.motion else { return }
+    if !focused || now >= m.until || (m.gesture == .Mouse && !pressed) {
+        camera_stop(mut s, m.input, now)
+    }
+}
+
+priv fn camera_press(mut s: DeckSession, action: freemix.routing.PtzBoardAction, gesture: CameraGesture, now: u64)
+    needs { freemix.client.ClientTransport } {
+    if !s.ptz.enabled || s.phase != .Live || s.resync || !s.role.allows_transition() { return }
+    if action is .Stop { input } { return camera_stop(mut s, input, now) }
+    if camera_deadline(s.ptz, now).is_none() { return }
+    if !s.ptz.fresh || s.sent.is_some() || s.ptz.motion.is_some() || now.saturating_sub(s.ptz.read_at) > 750 { return }
+    let .Some(page) = s.ptz.page else { return }
+    let cmd = match freemix.routing.bind_ptz_board(page, action) {
+        .Ok(value) => value,
+        .Err(_) => return deck_say(mut s, .Warn, "Camera or preset unavailable"),
+    }
+    let input = cmd.input().value
+    if !(page.cameras.any { c => c.input.value == input && c.resting && !c.held }) {
+        return deck_say(mut s, .Warn, "Wait for the camera to rest or press Stop.")
+    }
+    let revision = page.revision
+    if cmd is .Drive { hold_ms, .. } {
+        s.ptz.motion = .Some(CameraMotion { input, gesture, until: now.saturating_add(hold_ms) })
+    } else if cmd is .Recall { .. } | .Home { .. } | .Place { .. } {
+        s.ptz.motion = .Some(CameraMotion { input, gesture: .Automatic, until: now.saturating_add(30_000) })
+    }
+    if !camera_write(mut s, cmd, .Some(revision), now) { deck_offline(mut s, "Camera command unconfirmed", now) }
+}
+
+priv fn camera_tick(mut s: DeckSession, now: u64) needs { freemix.client.ClientTransport } {
+    camera_guard(mut s, true, true, now)
+    if camera_deadline(s.ptz, now).is_none() { s.ptz.beat = .None }
+    if s.phase != .Live { return }
+    if s.asked is .Some(q) {
+        if now.saturating_sub(q.at) >= 750 { deck_offline(mut s, "Camera status timed out", now) }
+        return
+    }
+    if now < s.ptz.poll_at { return }
+    let id = camera_id(mut s)
+    let encoded = try freemix.protocol.encode_client_line(.PtzDeskRequest(freemix.protocol.PtzDeskRequest { request_id: id.clone() }))
+    let line = match encoded {
+        .Ok(value) => value,
+        .Err(error) => return deck_offline(mut s, "Camera status unavailable: ${error.code()}", now),
+    }
+    s.asked = .Some(DeckAsk { id, at: now })
+    if !deck_send(mut s, line) { deck_offline(mut s, "Camera status unavailable", now) }
+}
+
+priv fn camera_receipt(mut s: DeckSession, result: freemix.protocol.CommandResult, now: u64)
+    needs { freemix.client.ClientTransport } {
+    let id = freemix.client.command_result_id(result)
+    if s.sent is .Some(sent) && sent.id == id {
+        let label = sent.label.clone()
+        s.sent = .None
+        if result is .Rejected { code, .. } {
+            s.ptz.motion = .None
+            let why = match code {
+                "deadline_exceeded" => "Camera command expired",
+                "forbidden" => "Camera control denied",
+                "revision_conflict" => "Show changed. Check the camera.",
+                _ => "Camera command refused. Check the camera.",
+            }
+            deck_say(mut s, .Warn, "${label}   ·   ${why}")
+        } else {
+            deck_say(mut s, .Good, "${label}   ·   Accepted by the daemon")
+        }
+    } else if s.asked is .Some(q) && q.id == id {
+        deck_offline(mut s, "Camera status refused", now, true)
+    }
+}
+
+priv fn camera_response(mut s: DeckSession, frame: freemix.client.InboundFrame, now: u64) -> bool
+    needs { freemix.client.ClientTransport } {
+    if frame is .Server(.Heartbeat(h)) {
+        if s.phase == .Live && s.server == .Some(h.server.clone()) {
+            s.ptz.beat = .Some((h.sent_at_ms, now))
+        }
+        return false
+    }
+    if frame is .CommandResult(result) {
+        camera_receipt(mut s, result, now)
+        return true
+    }
+    if frame is .Server(.Error(_)) && s.phase == .Live {
+        deck_offline(mut s, "Camera session error", now)
+        return true
+    }
+    let .Server(.PtzDesk(page)) = frame else { return false }
+    let .Some(q) = s.asked else { return true }
+    if page.request_id != q.id { return true }
+    if s.server != .Some(page.server.clone()) || now.saturating_sub(q.at) >= 750 {
+        deck_offline(mut s, "Stale camera status", now)
+        return true
+    }
+    s.ptz.read_at = q.at
+    s.asked = .None
+    s.ptz.fresh = s.sent.is_none()
+    s.ptz.page = .Some(page.clone())
+    s.ptz.poll_at = now.saturating_add(if s.ptz.motion.is_some() { 100 } else { 300 })
+    if s.ptz.motion is .Some(m) {
+        if page.closing || !(page.cameras.any { c => c.input.value == m.input && c.state == .Ready }) {
+            camera_stop(mut s, m.input, now)
+        } else if s.sent.is_none() && (page.cameras.any { c => c.input.value == m.input && !c.yours && (c.resting || c.held) }) {
+            s.ptz.motion = .None
+        }
+    }
+    true
+}
