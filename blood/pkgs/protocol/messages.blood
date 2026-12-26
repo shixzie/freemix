@@ -1978,6 +1978,7 @@ pub enum ClientMessage {
     PtzDeskRequest(PtzDeskRequest)
     PtzControlRequest(PtzControlRequest)
     SnapshotRequest(SnapshotRequest)
+    AutoKeyRequest(AutoKeyRequest)
 }
 
 /// Server-to-client messages.
@@ -2053,6 +2054,7 @@ pub enum ServerMessage {
     PtzPresetsResponse(PtzPresetsResponse)
     PtzDesk(PtzDeskStatus)
     Error(ErrorMessage)
+    AutoKey(AutoKeyMessage)
 }
 
 /// Transport-independent union of both directions.

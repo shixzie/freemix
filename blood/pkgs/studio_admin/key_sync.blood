@@ -1,0 +1,93 @@
+namespace freemix.studio_admin
+
+// One question at a time to the daemon: which key would remove the backing of
+// a layer's picture. It is asked once. A failure is told, never repeated.
+
+/// `token` is the caller's own. The same wish is not asked twice.
+@derive(Copy, Eq, Show)
+pub struct KeyWish { pub token: u64, pub scene: u64, pub layer: u32 }
+
+@derive(Eq, Show)
+pub enum KeyOutcome {
+    Found { key: freemix.protocol.WireLayerKey, coverage: u16 }
+    /// Shown to the operator.
+    Failed { reason: str }
+}
+
+@derive(Eq, Show)
+pub struct KeyAnswer { pub wish: KeyWish, pub outcome: KeyOutcome }
+
+pub struct KeySync {
+    priv nonce: str
+    priv serial: u64 = 0
+    priv wish: Option<KeyWish> = .None
+    priv due: bool = false
+    priv flight: Option<(str, u64)> = .None
+    priv server: Option<freemix.protocol.ServerIdentity> = .None
+    priv answer: Option<KeyAnswer> = .None
+}
+
+/// Safe to call on every pass. None forgets the question and its answer.
+pub fn KeySync.want(mut s: KeySync, wish: Option<KeyWish>) {
+    if wish == s.wish { return }
+    s.wish = wish
+    s.due = wish.is_some()
+    s.flight = .None
+    s.answer = .None
+}
+
+pub fn KeySync.answer(s: KeySync) -> Option<KeyAnswer> { s.answer.clone() }
+
+pub fn KeySync.connect(mut s: KeySync, server: freemix.protocol.ServerIdentity) { s.server = .Some(server.clone()) }
+
+pub fn KeySync.disconnect(mut s: KeySync) {
+    s.server = .None
+    key_failed(mut s, "The connection was lost.")
+}
+
+priv fn key_failed(mut s: KeySync, reason: str) {
+    s.due = false
+    s.flight = .None
+    if s.answer.is_some() { return }
+    if s.wish is .Some(wish) { s.answer = .Some(KeyAnswer { wish, outcome: .Failed { reason: reason.clone() } }) }
+}
+
+pub fn KeySync.next(mut s: KeySync, now_ms: u64) -> Option<freemix.protocol.AutoKeyRequest> {
+    if s.flight is .Some(f) && now_ms.saturating_sub(f.1) >= DS_ANSWER_MS { key_failed(mut s, "The daemon did not answer in time.") }
+    if !s.due || s.server.is_none() { return .None }
+    let .Some(wish) = s.wish else { return .None }
+    s.due = false
+    s.serial += 1
+    let id = "${s.nonce}-key${s.serial}"
+    s.flight = .Some((id.clone(), now_ms))
+    .Some(freemix.protocol.AutoKeyRequest { request_id: id, scene: freemix.protocol.WireSceneId { value: wish.scene },
+        layer: freemix.protocol.WireSceneLayerId { value: wish.layer } })
+}
+
+pub fn KeySync.refuse(mut s: KeySync, request_id: str, code: str) -> bool {
+    let .Some(f) = s.flight.clone() else { return false }
+    if f.0 != request_id { return false }
+    key_failed(mut s, match code {
+        "permission_denied" => "This role may not read the picture.",
+        "not_found" => "The layer no longer exists.",
+        "conflict" => "No clear green or blue backing in this picture.",
+        "resource_exhausted" => "The daemon is busy. Try again.",
+        "unavailable" => "The layer has no picture now.",
+        _ => "The picture could not be read.",
+    })
+    true
+}
+
+/// Ignores everything but the answer to the request in flight.
+pub fn KeySync.receive(mut s: KeySync, message: freemix.protocol.AutoKeyMessage) -> bool {
+    let .Some(f) = s.flight.clone() else { return false }
+    let .Some(wish) = s.wish else { return false }
+    if f.0 != message.request_id || s.server != .Some(message.server.clone()) { return false }
+    if message.scene.value != wish.scene || message.layer.value != wish.layer || (try message.validate()).is_err() {
+        key_failed(mut s, "The daemon sent a key Studio cannot use.")
+        return true
+    }
+    s.flight = .None
+    s.answer = .Some(KeyAnswer { wish, outcome: .Found { key: message.key, coverage: message.coverage } })
+    true
+}

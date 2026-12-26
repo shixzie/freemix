@@ -87,7 +87,7 @@ priv fn session_record(message: freemix.protocol.ServerMessage, role: freemix.pr
             if (web || !role.allows_edit()) && page.reply is .Title { state } &&
                 (state.fields.any { field => !field.exposed }) { fail denied }
         },
-        .SceneLayout(_) => if web || !role.allows_edit() { fail denied },
+        .SceneLayout(_) | .AutoKey(_) => if web || !role.allows_edit() { fail denied },
         .MixerDesk(page) => if !role.allows_audio() {
             if !role.allows_edit() || !(page.reply is .Patch { .. }) || !page.auxiliary.is_empty() ||
                 page.master.gain_millidb != 0 || page.master.muted { fail denied }

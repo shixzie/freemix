@@ -52,6 +52,7 @@ priv fn ask_preview(mut s: OutputSession, now_ms: u64) -> Option<(str, freemix.p
     .Some((request.request_id.clone(), .TitlePreviewRequest(request)))
 }
 
+// The requests whose refusals have words of their own.
 priv fn refuse_title_preview(mut s: OutputSession, id: str, code: str, retryable: bool, now_ms: u64) -> bool {
     let reason = match code {
         "permission_denied" => "This role may not preview this title.",
@@ -61,7 +62,7 @@ priv fn refuse_title_preview(mut s: OutputSession, id: str, code: str, retryable
         "unavailable" => if retryable { "The title preview is not ready yet." } else { "This daemon cannot draw previews." },
         _ => "The title could not be drawn.",
     }
-    s.editors.preview.refuse(id, reason, retryable, now_ms)
+    s.editors.keys.refuse(id, code) || s.editors.preview.refuse(id, reason, retryable, now_ms)
 }
 
 // The daemon checks a picture against the live title before sending it, and

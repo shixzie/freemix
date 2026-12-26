@@ -319,6 +319,7 @@ priv fn guide_designer_reason(s: DesignerState, data: DesignerData, tag: i64) ->
     }
     if tag == DS_RELOAD { return GUIDE_SAVED.clone() }
     if tag == DS_KEEP { return "No other operator changed this." }
+    if tag == DS_AUTO_KEY { return if s.keying.is_some() { "Reading the backing." } else { "Select a layer." } }
     // Save is also off without a draft, whatever the plan makes of it.
     match designer_plan(s, data, tag) { .Ok(_) => "These settings are already saved.", .Err(why) => why }
 }

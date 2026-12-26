@@ -1,0 +1,36 @@
+namespace freemix.server
+
+/// A key read out of a layer's picture (SW-008).
+@derive(Copy)
+pub struct AutoKeyFound {
+    pub revision: u64
+    pub key: freemix.protocol.WireLayerKey
+    pub coverage: u16
+}
+
+/// Costs one command of the session's budget. Browsers are always refused.
+priv fn dispatch_auto_key(mut core: ServerCore, index: u64, session_id: u64,
+    request: freemix.protocol.AutoKeyRequest, now_ms: u64) -> SubmitReport needs { ShowHost } {
+    let id = request.request_id
+    if charge_request(mut core, index, id, now_ms) is .Some(outcome) {
+        return dispatch_report(core, session_id, outcome, false)
+    }
+    let found: Result<AutoKeyFound, freemix.protocol.AutoKeyFault> = .Err(.Denied)
+    if core.sessions[index].caller is .Some(caller) && core.sessions[index].server.is_some() &&
+        freemix.protocol.auto_key_allowed(caller.role, caller.web || core.sessions[index].web) {
+        found = ShowHost.propose_key(caller, request, now_ms)
+    }
+    let why: freemix.protocol.AutoKeyFault = .Internal
+    match found {
+        .Ok(key) => if core.sessions[index].server.clone() is .Some(server) {
+            let answer = freemix.protocol.AutoKeyMessage { request_id: id.clone(), server, revision: key.revision,
+                scene: request.scene, layer: request.layer, key: key.key, coverage: key.coverage }
+            if !(enqueue_server_message_at(mut core, index, .AutoKey(move answer), now_ms) is .InvalidMessage) {
+                return dispatch_report(core, session_id, .Handled, true)
+            }
+        },
+        .Err(fault) => { why = fault }
+    }
+    enqueue_error_message(mut core, index, .Some(id.clone()), why.code().token(), why.message(), why.retryable(), now_ms)
+    dispatch_report(core, session_id, .Refused { code: why.code().token() }, false)
+}

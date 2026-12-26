@@ -166,11 +166,16 @@ priv fn public_scene_refinement(r: freemix.model.KeyRefinement) -> freemix.proto
     }
 }
 
+/// A chroma key as the wire has it, for a proposal that no layer holds yet.
+pub fn public_chroma_key(c: freemix.model.ChromaLayerKey) -> freemix.protocol.WireLayerKey {
+    .Chroma { red: c.red, green: c.green, blue: c.blue, similarity: c.similarity,
+        smoothness: c.smoothness, spill: c.spill, refinement: public_scene_refinement(c.refinement) }
+}
+
 priv fn public_scene_key(key: Option<freemix.model.LayerKey>) -> Option<freemix.protocol.WireLayerKey> {
     let .Some(k) = key else { return .None }
     .Some(match k {
-        .Chroma(c) => .Chroma { red: c.red, green: c.green, blue: c.blue, similarity: c.similarity,
-            smoothness: c.smoothness, spill: c.spill, refinement: public_scene_refinement(c.refinement) },
+        .Chroma(c) => public_chroma_key(c),
         .Luma(l) => .Luma { low: l.low, high: l.high, softness: l.softness, invert: l.invert,
             refinement: public_scene_refinement(l.refinement) },
         .Fill(f) => .Fill { input: snapshot_wire_input(f.key_input),

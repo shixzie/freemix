@@ -133,6 +133,9 @@ priv fn gx_scene_specs(mut out: Vec<AgentSpec>) {
     ]))
     out.push(gx_layer_spec("scenes.setKey", "Sets a layer's key.", [agent_param("layerKey", .Object,
         "{kind: chroma, red, green, blue, similarity, smoothness, spill}, {kind: luma, low, high, softness, invert} or {kind: fill, input: ID, channel: luma|alpha, low, high, softness, invert}. All take an optional refinement {clipBlack, clipWhite, choke, edgeSoftness, despill: off|green|blue, despillStrength, lightWrap, lightWrapWidth}; without it there is none.")]))
+    out.push(agent_spec("scenes.proposeKey", "Reads the green or blue backing out of a layer's picture and proposes a chroma key for it. Changes nothing: look at layerKey, then give it to scenes.setKey.",
+        .Graphics, GX_READ, false, [gx_scene_param(), agent_param("layer", .Id, "Layer ID in the scene."),
+            agent_param("sample", .Object, "{x, y, width, height} in thousandths of the cropped picture: a patch that is mostly backing. Without it the whole picture is searched.", true)]))
     out.push(gx_layer_spec("scenes.setMatte", "Sets a layer's garbage matte.", [
         agent_param("matte", .Object, "{points: 3 to 8 of {x, y} in 0-1000, invert, feather 0-64}."),
     ]))
@@ -184,6 +187,14 @@ priv fn gx_scene_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fai
         "scenes.layers" => {
             let _ = gx_offset(args)?
             return gx_scene_ask(id, .Layout { scene: gx_scene_id(args)? })?
+        },
+        "scenes.proposeKey" => {
+            let sample: Option<freemix.protocol.AutoKeySample> = .None
+            if args.get_view("sample").is_some() { sample = .Some(gx_record<freemix.protocol.AutoKeySample>(args, "sample")?) }
+            let request = freemix.protocol.AutoKeyRequest { request_id: id.clone(), scene: gx_scene_id(args)?,
+                layer: freemix.protocol.WireSceneLayerId { value: gx_id32(args, "layer")? }, sample }
+            request.validate() catch { e => fail gx_wire(e) }
+            return .Ask(.AutoKeyRequest(request))
         },
         "scenes.addInput" => return .Change(.Inputs { operation: gx_scene_input(args)? }),
         _ => {},
@@ -348,6 +359,19 @@ priv fn gx_key(key: freemix.protocol.WireLayerKey) -> GxKey {
 }
 
 // ---- Answers -------------------------------------------------------------
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GxKeyProposal {
+    scene: str
+    layer: str
+    coverage: u16
+    layerKey: GxKey
+}
+
+priv fn gx_key_proposal(m: freemix.protocol.AutoKeyMessage) -> std.json.Value fails { AgentError } {
+    agent_value(GxKeyProposal { scene: "${m.scene.value}", layer: "${m.layer.value}", coverage: m.coverage, layerKey: gx_key(m.key) })?
+}
 
 priv fn gx_layer(l: freemix.protocol.WireSceneLayer, index: u64) -> GxLayer {
     let g = l.geometry

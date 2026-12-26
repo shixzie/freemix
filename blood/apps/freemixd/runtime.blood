@@ -603,6 +603,9 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn finished_grade_previews() -> Vec<freemix.server.GradePreviewAnswer> { finish_grade_previews(state, media) }
 
+    fn propose_key(caller: freemix.ingress.CallerContext, request: freemix.protocol.AutoKeyRequest, now_ms: u64)
+        -> Result<freemix.server.AutoKeyFound, freemix.protocol.AutoKeyFault> { propose_layer_key(state, media, caller, request, now_ms) }
+
     fn revision() -> u64 {
         state.with { core => freemix.control.ControlCore.revision(core) }
     }

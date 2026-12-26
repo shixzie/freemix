@@ -156,6 +156,7 @@ priv fn guide_designer_entries(mut o: Vec<GuideEntry>) {
     guide_add(mut o, "layer.keep", DS_KEEP, 1, .Edit, "Keep my layer settings", "Conservar mis ajustes de capa", "Keeps your values over another operator's. Then save.", "Conserva tus valores frente a los de otro operador. Luego guarda.")
     guide_add(mut o, "layer.center", DS_CENTER, 1, .Edit, "Center layer", "Centrar capa", "Moves this layer to the middle at once.", "Lleva esta capa al centro al instante.")
     guide_add(mut o, "layer.full", DS_FULL, 1, .Edit, "Full frame", "Cuadro completo", "Fills the canvas and removes rotation.", "Llena el lienzo y quita la rotación.")
+    guide_add(mut o, "layer.autokey", DS_AUTO_KEY, 1, .Open, "Auto key", "Clave automática", "Reads the green or blue backing and fills in a key. Check it, then save.", "Lee el fondo verde o azul y propone una clave. Revísala y luego guarda.")
     guide_add(mut o, "layer.row", DS_ROW, DS_ROWS.to_i64(), .Open, "Layer line {n}", "Línea de capa {n}", "Selects this layer.", "Selecciona esta capa.")
     guide_add(mut o, "matte.save", MT_SAVE, 1, .Edit, "Save matte", "Guardar máscara", "Sends this matte to the show.", "Envía esta máscara al proyecto.")
     guide_add(mut o, "matte.reload", MT_RELOAD, 1, .Open, "Reload matte", "Recargar máscara", "Drops what you changed here.", "Descarta lo que cambiaste aquí.")

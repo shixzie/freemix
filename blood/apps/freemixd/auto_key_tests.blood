@@ -1,0 +1,44 @@
+namespace freemixd_main
+
+priv service KeyStage { fn propose(caller: freemix.ingress.CallerContext, request: freemix.protocol.AutoKeyRequest, now_ms: u64)
+    -> Result<freemix.server.AutoKeyFound, freemix.protocol.AutoKeyFault> }
+
+priv layer KeyStage.Rig(core: freemix.control.ControlCore, move initial: MediaState): KeyStage needs { GradePreviewQueue } {
+    let state: std.sync.Mutex<freemix.control.ControlCore> = preview_state(core)
+    let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move initial)
+
+    fn propose(caller: freemix.ingress.CallerContext, request: freemix.protocol.AutoKeyRequest, now_ms: u64)
+        -> Result<freemix.server.AutoKeyFound, freemix.protocol.AutoKeyFault> { propose_layer_key(state, media, caller, request, now_ms) }
+}
+
+priv fn key_stage_core(color: freemix.engine.EngineInputSource) -> freemix.control.ControlCore fails { freemix.model.ModelError, freemix.titles.InstantiateError } {
+    let core = preview_core()?
+    core.engine.runtime_update { mut show => {
+        show.inputs[0].source = color.clone()
+        show.scenes.push(freemix.model.Scene { id: freemix.types.SceneId { value: 9 }, name: "Desk",
+            layers: [freemix.model.Layer { id: freemix.types.LayerId { value: 2 }, ..freemix.model.Layer {} }] })
+    } }
+    core
+}
+
+test "auto key: the backing of a live layer comes back as a key, within rights and limits" {
+    provide { GradePreviewQueue.Live } {
+        let core = key_stage_core(.Color { r: 40, g: 170, b: 60, a: 255 })?
+        let ask = freemix.protocol.AutoKeyRequest { request_id: "k1", scene: freemix.protocol.WireSceneId { value: 9 },
+            layer: freemix.protocol.WireSceneLayerId { value: 2 } }
+        provide { KeyStage.Rig(core, new_media()) } {
+            let caller = preview_caller(7)
+            let .Ok(found) = KeyStage.propose(caller, ask, 0) else { assert false; return }
+            assert found.coverage == 1_000 && found.key is .Chroma { red: 40, green: 170, blue: 60, .. }
+            // It gave its place back, and shares the time between stills.
+            assert KeyStage.propose(caller, ask, 1) is .Err(.Busy) && KeyStage.propose(caller, ask, 200).is_ok()
+            let web = preview_caller(8)
+            web.web = true
+            assert KeyStage.propose(web, ask, 400) is .Err(.Denied)
+            let other = freemix.protocol.AutoKeyRequest { layer: freemix.protocol.WireSceneLayerId { value: 5 }, ..ask.clone() }
+            assert KeyStage.propose(caller, other, 600) is .Err(.UnknownLayer)
+        }
+        let grey = key_stage_core(.Color { r: 90, g: 90, b: 90, a: 255 })?
+        provide { KeyStage.Rig(grey, new_media()) } { assert KeyStage.propose(preview_caller(7), ask, 900) is .Err(.NoBacking) }
+    }
+}

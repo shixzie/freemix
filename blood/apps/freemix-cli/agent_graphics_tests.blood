@@ -55,6 +55,7 @@ priv fn gxt_calls() -> Vec<(str, str)> {
         ("scenes.setCrop", "{'scene':'9','layer':'1','crop':{'x':0,'y':0,'width':10,'height':10}}"),
         ("scenes.setMask", "{'scene':'9','layer':'1','mask':{'x':0,'y':0,'width':10,'height':10,'invert':false}}"),
         ("scenes.setKey", "{'scene':'9','layer':'1','layerKey':{'kind':'luma','low':1,'high':9,'softness':0,'invert':false}}"),
+        ("scenes.proposeKey", "{'scene':'9','layer':'1','sample':{'x':0,'y':0,'width':200,'height':1000}}"),
         ("scenes.setMatte", "{'scene':'9','layer':'1','matte':{'points':[{'x':0,'y':0},{'x':1000,'y':0},{'x':0,'y':1000}],'invert':false,'feather':2}}"),
         ("scenes.setEffects", "{'scene':'9','layer':'1','effects':[{'name':'blur','parameters':[4]}]}"),
         ("scenes.clearLayer", "{'scene':'9','layer':'1','property':'key'}"),
@@ -288,6 +289,18 @@ priv fn gxt_layer(id: u32) -> freemix.protocol.WireSceneLayer {
             invert: true, refinement: freemix.protocol.WireKeyRefinement { clip_black: 1, clip_white: 250, choke: -2,
                 edge_softness: 1, despill: .Green { strength: 9 }, light_wrap: 0, light_wrap_width: 0 } }),
     }
+}
+
+test "agent graphics: a proposed key is checked against the question and can be set as it came" {
+    let msg = freemix.protocol.AutoKeyMessage { request_id: "r1", server: gxt_server(), revision: 7, scene: freemix.protocol.WireSceneId { value: 9 },
+        layer: freemix.protocol.WireSceneLayerId { value: 2 }, coverage: 640, key: .Chroma { red: 45, green: 175, blue: 60, similarity: 21,
+            smoothness: 17, spill: 192, refinement: freemix.protocol.WireKeyRefinement.identity() } }
+    let data = gxt_json(gxt_reply("scenes.proposeKey", "{'scene':'9','layer':'2'}", .AutoKey(msg.clone())))
+    assert agent_int(data, "coverage")? == 640 && agent_text(data, "layer")? == "2"
+    let key = data.get("layerKey")?.encode()
+    let .Some(.Scene { edit }) = gxt_change("scenes.setKey", "{'scene':'9','layer':'2','layerKey':${key}}") else { assert false; return }
+    assert edit.operation is .Layer { change: .Key { key: .Some(set) }, .. } && set == msg.key
+    assert gxt_reply("scenes.proposeKey", "{'scene':'9','layer':'3'}", .AutoKey(msg.clone())) == "bad_answer"
 }
 
 test "agent graphics: a large scene is read in pages and its key can be sent back" {

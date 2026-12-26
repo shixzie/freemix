@@ -58,3 +58,40 @@ pub fn propose_auto_key(
         coverage_permille: e.coverage_permille,
     }
 }
+
+/// A small still of what a layer's key would meet, for `propose_auto_key`.
+/// The live show is only read. Pixels are picked, not mixed, so the backing
+/// keeps its codes.
+pub fn auto_key_still(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project, sources: [freemix.render.SourceFrame],
+    scene: freemix.types.SceneId, layer: freemix.types.LayerId,
+) -> freemix.types.RawVideo fails { GradePreviewError } {
+    let d = project.settings.video.dims
+    let .Some(size) = freemix.render.fit_within(d.width, d.height, MAX_GRADE_PREVIEW_WIDTH, MAX_GRADE_PREVIEW_HEIGHT) else {
+        fail GradePreviewError.InvalidSize
+    }
+    let scratch = Cache.new()
+    cache.swap_rasters(mut scratch)
+    let drawn = try auto_key_drawn(mut cache, show, project, sources, scene, layer, size.0.to_u64(), size.1.to_u64())
+    cache.swap_rasters(mut scratch)
+    match move drawn { .Ok(picture) => picture, .Err(error) => fail grade_preview_error(error) }
+}
+
+priv fn auto_key_drawn(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project, sources: [freemix.render.SourceFrame],
+    scene: freemix.types.SceneId, layer: freemix.types.LayerId, width: u64, height: u64,
+) -> freemix.types.RawVideo fails { VideoError } {
+    let c = begin(mut cache, show, project, width, height)?
+    provide { Raster.Cpu, Bands.Inline } { ungraded_layer(mut cache, c, show, project, sources, scene, layer, true)? }
+}
+
+/// A patch in thousandths of `picture`, at least one pixel each way.
+pub fn auto_key_patch(picture: freemix.types.RawVideo, x: u16, y: u16, width: u16, height: u16) -> freemix.model.CropRect {
+    let d = picture.format.dims
+    let left = std.num.min(x.to_u64() * d.width / 1_000, d.width.saturating_sub(1))
+    let top = std.num.min(y.to_u64() * d.height / 1_000, d.height.saturating_sub(1))
+    let right = std.num.min((x.to_u64() + width.to_u64()) * d.width / 1_000, d.width)
+    let bottom = std.num.min((y.to_u64() + height.to_u64()) * d.height / 1_000, d.height)
+    freemix.model.CropRect { x: left.to_u32(), y: top.to_u32(),
+        width: std.num.max(right.saturating_sub(left), 1).to_u32(), height: std.num.max(bottom.saturating_sub(top), 1).to_u32() }
+}

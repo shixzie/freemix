@@ -33,6 +33,7 @@ priv struct EditorTag { desk: EditorDesk, token: u64 }
 /// Read the syncs freely. Change them only through the session.
 pub struct EditorSession {
     pub scenes: DesignerSync
+    pub keys: KeySync
     pub titles: TitleSync
     pub mixer: MixerSync
     pub cues: CueSync
@@ -54,7 +55,7 @@ pub struct EditorSession {
 priv fn new_editors(nonce: str) -> EditorSession {
     let nobody = freemix.protocol.ServerIdentity { engine_id: "", project_id: "", state_epoch: 0, log_id: "" }
     EditorSession {
-        scenes: DesignerSync { nonce: nonce.clone() }, titles: TitleSync { nonce: nonce.clone() }, cues: CueSync { nonce: nonce.clone() },
+        scenes: DesignerSync { nonce: nonce.clone() }, keys: KeySync { nonce: nonce.clone() }, titles: TitleSync { nonce: nonce.clone() }, cues: CueSync { nonce: nonce.clone() },
         patch: PatchSync { nonce: nonce.clone() }, preview: TitlePreviewSync { nonce: nonce.clone() },
         mixer: MixerSync { nonce: nonce.clone(), desk: freemix.protocol.MixerDeskView.new(nobody, 0) },
     }
@@ -67,6 +68,10 @@ pub fn OutputSession.show_scenes(mut s: OutputSession, shown: bool) { s.editors.
 
 /// The scene to edit, or 0. Safe to call on every pass.
 pub fn OutputSession.open_scene(mut s: OutputSession, scene: u64) { s.editors.scenes.open(scene) }
+
+/// Asks for a key that removes the backing of a layer's picture. Safe to call
+/// on every pass; the answer stays in `editors.keys` until the wish changes.
+pub fn OutputSession.wish_key(mut s: OutputSession, wish: Option<KeyWish>) { s.editors.keys.want(wish) }
 
 /// Whether the title page is on screen. Only then are titles asked for.
 pub fn OutputSession.show_titles(mut s: OutputSession, shown: bool) { s.editors.titles_shown = shown }
@@ -240,6 +245,7 @@ priv fn editor_step(s: OutputSession, payload: freemix.protocol.CommandPayload) 
 priv fn ask_desk(mut s: OutputSession, desk: EditorDesk, now_ms: u64) -> Option<(str, freemix.protocol.ClientMessage)> {
     match desk {
         .Scenes => {
+            if s.editors.keys.next(now_ms) is .Some(ask) { return .Some((ask.request_id.clone(), .AutoKeyRequest(ask))) }
             if !s.editors.scenes_shown { return .None }
             let .Some(request) = s.editors.scenes.next(now_ms) else { return .None }
             .Some((request.request_id.clone(), .SceneLayoutRequest(request)))
@@ -444,6 +450,7 @@ priv fn connect_editors(mut s: OutputSession, old: freemix.ui.StudioModel, same:
     if !same || revision != old.revision { s.editors.preview.shown = .None }
     s.editors.preview.connect(server)
     s.editors.scenes.connect(server, revision)
+    s.editors.keys.connect(server)
     s.editors.titles.connect(server, revision)
     s.editors.mixer.connect(server, revision)
     s.editors.cues.connect(server, revision)
@@ -452,6 +459,7 @@ priv fn connect_editors(mut s: OutputSession, old: freemix.ui.StudioModel, same:
 
 priv fn disconnect_editors(mut s: OutputSession) {
     s.editors.scenes.disconnect()
+    s.editors.keys.disconnect()
     s.editors.titles.disconnect()
     s.editors.mixer.disconnect()
     s.editors.cues.disconnect()

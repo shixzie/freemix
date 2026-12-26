@@ -18,6 +18,7 @@ priv fn link_desk(desk: freemix.studio_admin.EditorDesk) -> NativeDesk {
 priv fn link_show(mut s: freemix.studio_admin.OutputSession, want: NativeWant) {
     s.open_scene(want.scene)
     s.show_scenes(want.scenes)
+    s.wish_key(want.key)
     s.open_title(want.title)
     s.show_titles(want.titles)
     s.show_mixer(want.mixer)
@@ -105,6 +106,7 @@ priv fn link_feed(l: NativeLink, s: freemix.studio_admin.OutputSession) -> Nativ
         feed.patch = s.editors.patch.view()
         feed.patch_problem = s.editors.patch.problem()
     }
+    if l.want.key.is_some() { feed.key = s.editors.keys.answer() }
     if l.want.scenes {
         feed.scenes = s.editors.scenes.scenes()
         feed.scene_total = s.editors.scenes.total()

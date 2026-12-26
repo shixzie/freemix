@@ -1,0 +1,60 @@
+namespace freemixd_main
+
+// Auto key for native editors (SW-008). It takes the same small still as a
+// grade preview, under the same locks and out of the same allowance, and reads
+// it without them. What goes out is a colour and a few numbers, no picture.
+
+/// Under the authority lock.
+priv fn take_key_still(core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>, request: freemix.protocol.AutoKeyRequest)
+    -> Result<freemix.types.RawVideo, freemix.protocol.AutoKeyFault> {
+    let show = freemix.engine.authority_show_view(core.engine)
+    let scene = freemix.types.SceneId { value: request.scene.value }
+    let layer = freemix.types.LayerId { value: request.layer.value.to_u64() }
+    let .Some(at) = show.scene_index(scene) else { return .Err(.UnknownLayer) }
+    if show.scenes[at].layer_index(layer).is_none() { return .Err(.UnknownLayer) }
+    // The order in which a monitor picture takes the two.
+    media.with { mut live => draw_key_still(core, mut live, scene, layer) }
+}
+
+priv fn draw_key_still(core: freemix.control.ControlCore, mut live: MediaState, scene: freemix.types.SceneId, layer: freemix.types.LayerId)
+    -> Result<freemix.types.RawVideo, freemix.protocol.AutoKeyFault> {
+    let show = freemix.engine.authority_show_view(core.engine)
+    let still = try freemix.live_video.auto_key_still(mut live.video, show, core.project_template, live.frames.view_of(), scene, layer)
+    match move still {
+        .Ok(picture) => .Ok(move picture),
+        .Err(why) => .Err(if why is .NotReady { .NotReady } else { .Internal }),
+    }
+}
+
+priv fn read_key_still(picture: freemix.types.RawVideo, revision: u64, request: freemix.protocol.AutoKeyRequest)
+    -> Result<freemix.server.AutoKeyFound, freemix.protocol.AutoKeyFault> {
+    let patch: Option<freemix.model.CropRect> = match request.sample {
+        .Some(s) => .Some(freemix.live_video.auto_key_patch(picture, s.x, s.y, s.width, s.height)),
+        .None => .None,
+    }
+    match (try freemix.live_video.propose_auto_key(picture, patch)) {
+        .Ok(found) => .Ok(freemix.server.AutoKeyFound { revision, coverage: found.coverage_permille.to_u16(),
+            key: freemix.control.public_chroma_key(found.key) }),
+        .Err(why) => .Err(match why {
+            .Transparent => .NotReady,
+            .Unsupported => .NoBacking,
+            .Ambiguous => .Ambiguous,
+            .InvalidPicture | .InvalidSample => .Internal,
+        }),
+    }
+}
+
+/// `ShowHost.propose_key` of the layer that owns both locks.
+priv fn propose_layer_key(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>,
+    caller: freemix.ingress.CallerContext, request: freemix.protocol.AutoKeyRequest, now_ms: u64)
+    -> Result<freemix.server.AutoKeyFound, freemix.protocol.AutoKeyFault> needs { GradePreviewQueue } {
+    if !freemix.protocol.auto_key_allowed(caller.role, caller.web) { return .Err(.Denied) }
+    if (try request.validate()).is_err() { return .Err(.Invalid) }
+    if GradePreviewQueue.reserve(caller.session_id, now_ms) is .Some(why) { return .Err(if why is .Busy { .Busy } else { .Unavailable }) }
+    let (revision, taken) = state.with { core => (core.revision(), take_key_still(core, media, request)) }
+    GradePreviewQueue.release(caller.session_id)
+    match move taken {
+        .Ok(picture) => read_key_still(picture, revision, request),
+        .Err(why) => .Err(why),
+    }
+}

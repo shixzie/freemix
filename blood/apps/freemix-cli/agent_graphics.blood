@@ -45,6 +45,7 @@ priv fn agent_graphics_reply(path: str, args: std.json.Value, id: str, server: f
             let data = gx_scene_data(asked.query, args, m)?
             .Some(AgentReply { revision: m.revision, data: move data })
         },
+        .AutoKey(m) => gx_key_reply(path, args, id, server, m)?,
         .Animation(m) => {
             if m.request_id != id { return .None }
             let .Ask(.AnimationRequest(asked)) = agent_graphics_plan(path, args, id)? else { fail gx_mismatch() }
@@ -68,6 +69,15 @@ priv fn agent_graphics_reply(path: str, args: std.json.Value, id: str, server: f
         },
         _ => .None,
     }
+}
+
+priv fn gx_key_reply(path: str, args: std.json.Value, id: str, server: freemix.protocol.ServerIdentity,
+    m: freemix.protocol.AutoKeyMessage) -> Option<AgentReply> fails { AgentError } {
+    if m.request_id != id { return .None }
+    let .Ask(.AutoKeyRequest(asked)) = agent_graphics_plan(path, args, id)? else { fail gx_mismatch() }
+    if m.server != server || m.scene != asked.scene || m.layer != asked.layer || (try m.validate()).is_err() { fail gx_mismatch() }
+    let data = gx_key_proposal(m)?
+    .Some(AgentReply { revision: m.revision, data: move data })
 }
 
 // ---- Failures ------------------------------------------------------------

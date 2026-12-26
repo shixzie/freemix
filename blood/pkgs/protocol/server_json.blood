@@ -111,6 +111,7 @@ impl std.Json for ServerMessage {
             .PtzPresetsResponse(m) => server_json("PtzPresetsResponse", m, mut out, mut at),
             .PtzDesk(m) => server_json("PtzDesk", m, mut out, mut at),
             .Error(m) => server_json("Error", m, mut out, mut at),
+            .AutoKey(m) => server_json("AutoKey", m, mut out, mut at),
         }
     }
 
@@ -197,6 +198,7 @@ impl std.Json for ServerMessage {
             "PtzPresetsResponse" => .PtzPresetsResponse(server_item<PtzPresetsResponse>(bytes, mut at, inner)?),
             "PtzDesk" => .PtzDesk(server_item<PtzDeskStatus>(bytes, mut at, inner)?),
             "Error" => .Error(server_item<ErrorMessage>(bytes, mut at, inner)?),
+            "AutoKey" => .AutoKey(server_item<AutoKeyMessage>(bytes, mut at, inner)?),
             _ => fail std.json.Bad { at, field: .None, expected: SERVER_TAG, found: .Str },
         }
         server_delimiter(bytes, mut at, '}')?

@@ -20,6 +20,7 @@ priv const DS_RELOAD: i64 = 612
 priv const DS_KEEP: i64 = 613
 priv const DS_CENTER: i64 = 614
 priv const DS_FULL: i64 = 615
+priv const DS_AUTO_KEY: i64 = 616
 priv const DS_ROW: i64 = 620
 priv const DS_ROWS: u64 = 9
 priv const DS_LAST: i64 = 628
@@ -36,6 +37,7 @@ priv struct DesignerData {
     scenes: Vec<freemix.protocol.SceneSummary> = []
     total: Option<u32> = .None
     layout: Option<freemix.protocol.SceneLayoutView> = .None
+    key: Option<freemix.studio_admin.KeyAnswer> = .None
 }
 
 /// What the designer asks its host to do. Every edit and history step is
@@ -86,6 +88,8 @@ priv struct DesignerState {
     drafts: Vec<DesignerDraft> = []
     mattes: MatteState = MatteState {}
     adding: Vec<str> = ["", ""]
+    // The picture whose backing is being read.
+    keying: Option<freemix.studio_admin.KeyWish> = .None
     snapping: Vec<str>
     snap: freemix.desktop.CanvasSnap = freemix.desktop.CanvasSnap {}
     pending: Vec<DesignerPending> = []
@@ -259,6 +263,7 @@ priv fn designer_disconnect(mut s: DesignerState) {
     s.asked = .None
     s.choose = 0
     s.confirm = 0
+    s.keying = .None
     s.stale = true
     s.redraw = true
 }
@@ -320,10 +325,45 @@ priv fn designer_sync(mut s: DesignerState, data: DesignerData, now: u64) {
         s.lock = move lock
     }
     if now >= s.confirm { s.confirm = 0 }
+    designer_key_answer(mut s, data)
     let known = s.mattes.drafts.len()
     let mattes = designer_matte_context(s, data)
     matte_sync(mut s.mattes, mattes)
     if s.mattes.drafts.len() < known && s.mattes.note == MATTE_REMOVED { designer_say(mut s, MATTE_REMOVED) }
+}
+
+/// Asks for a key for the chosen layer. It only fills the fields.
+priv fn designer_ask_key(mut s: DesignerState, data: DesignerData) {
+    if !designer_can_ask_key(s, data) { return }
+    s.keying = .Some(freemix.studio_admin.KeyWish { token: designer_token(mut s), scene: s.scene, layer: designer_chosen(s) })
+    designer_say(mut s, "Reading the backing.", false)
+}
+
+priv fn designer_can_ask_key(s: DesignerState, data: DesignerData) -> bool {
+    s.section == .Key && s.keying.is_none() && s.loaded && !s.stale && designer_refusal(s, data).is_empty() && designer_layer(s).is_some()
+}
+
+// A proposal is a draft like one that was typed: Save sends it. What the
+// proposal does not know, such as choke and light wrap, stays as it was.
+priv fn designer_key_answer(mut s: DesignerState, data: DesignerData) {
+    let .Some(wish) = s.keying else { return }
+    let .Some(answer) = data.key else { return }
+    if answer.wish != wish { return }
+    s.keying = .None
+    match answer.outcome {
+        .Failed { reason } => designer_say(mut s, reason),
+        .Found { key, coverage } => {
+            if wish.scene != s.scene || wish.layer != designer_chosen(s) || !s.loaded {
+                designer_say(mut s, "Another layer was chosen, so the key was dropped.")
+                return
+            }
+            let values = designer_shown(s, .Key)
+            let found = designer_key_values(.Some(key))
+            for i in [0u64, 1, 2, 3, 4, 15, 16] { values[i] = found[i].clone() }
+            designer_typed(mut s, .Key, wish.layer, values)
+            designer_say(mut s, "Backing found on ${coverage.to_u64() / 10} % of the picture. Check the key, then Save.", false)
+        }
+    }
 }
 
 /// Opens another scene. Typed drafts are kept for when it is opened again.
@@ -849,6 +889,10 @@ priv fn designer_press(mut s: DesignerState, data: DesignerData, tag: i64, now: 
             if !s.loaded { return }
             let _ = s.canvas.key(if tag == DS_ZOOM_IN { .ZoomIn } else if tag == DS_ZOOM_OUT { .ZoomOut } else { .ZoomFit })
             s.redraw = true
+            return
+        }
+        DS_AUTO_KEY => {
+            designer_ask_key(mut s, data)
             return
         }
         DS_RELOAD | DS_KEEP => {

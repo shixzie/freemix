@@ -57,7 +57,7 @@ priv fn sr_settle(mut r: ReuseRig) -> u64 fails { VideoError } {
     n
 }
 
-priv const SR_CHANGES: u64 = 17
+priv const SR_CHANGES: u64 = 18
 
 /// Each kind of change that has to show on the very next frame.
 priv fn sr_change(mut r: ReuseRig, kind: u64, seed: u64) fails { freemix.titles.UpdateError } {
@@ -81,6 +81,7 @@ priv fn sr_change(mut r: ReuseRig, kind: u64, seed: u64) fails { freemix.titles.
         13 => r.show.scenes[0].layers[0].effects = [freemix.model.LayerEffect { name: "saturation", parameters: [v.to_i32() % 100 - 50].to_vec() }].to_vec()
         14 => { let k = at(r.show, 21); r.show.inputs[k].saved_kind = .Some(.Alias { target: vid(20), crop: .Some(freemix.model.CropRect { x: (seed % 16).to_u32(), y: 2, width: 24, height: 12 }), effects: [], opacity: v, mask: .None }) }
         15 => { let k = at(r.show, 20); r.show.inputs[k].lifecycle.closed = !r.show.inputs[k].lifecycle.closed }
+        16 => r.show.scenes[0].layers[0].key = .Some(.Chroma(freemix.model.ChromaLayerKey { red: 90, green: 80, blue: v }))
         _ => r.project.settings.video.dims = freemix.types.VideoDimensions { width: W * (1 + seed % 2), height: H * (1 + seed % 2) }
     }
 }
@@ -96,6 +97,30 @@ test "precompose: a still scene is drawn twice and shown again, and every change
         // Seen to stand still once, then kept.
         assert sr_settle(mut r)? == 1
     }
+}
+
+test "precompose: asking for an auto key keeps the kept picture, and the key shows on the next frame" {
+    let r = sr_rig()?
+    // A green screen with a block in front, seen by the first layer and by the alias.
+    for i in 0..W * H {
+        let block = i % W >= 20 && i % W < 40 && i / W >= 8
+        let rgb: [u8; 3] = if block { [205, 150, 125] } else { [45, 175, 60] }
+        for k in 0..3u64 { r.sources[0].frame.data[i * 4 + k] = rgb[k] }
+    }
+    let _ = sr_settle(mut r)?
+    let before = render(mut r.cache, r.show, r.project, r.sources, .Scene(SR_SCENE), W, H)?
+    let still = auto_key_still(mut r.cache, r.show, r.project, r.sources, SR_SCENE, r.show.scenes[0].layers[0].id)?
+    let found = propose_auto_key(still, .None)?
+    assert found.backing == .Green
+    assert sr_next(mut r)?
+    r.show.scenes[0].layers[0].key = .Some(.Chroma(found.key))
+    assert !sr_next(mut r)?
+    assert render(mut r.cache, r.show, r.project, r.sources, .Scene(SR_SCENE), W, H)?.data != before.data
+    assert sr_settle(mut r)? <= 1
+    // Taken away again, the first picture is back.
+    r.show.scenes[0].layers[0].key = .None
+    assert !sr_next(mut r)?
+    assert render(mut r.cache, r.show, r.project, r.sources, .Scene(SR_SCENE), W, H)?.data == before.data
 }
 
 test "precompose: changes in any order never leave an old picture" {

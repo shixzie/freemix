@@ -552,6 +552,7 @@ priv fn accept(mut s: OutputSession, line: str, now_ms: u64) needs { freemix.cli
                 refused_request(mut s, error, now_ms)
             }
             .DisplayInventory(reply) => receive_screens(mut s, reply),
+            .AutoKey(reply) => { let _ = s.editors.keys.receive(reply) }
             .SceneLayout(reply) => { let _ = s.editors.scenes.receive(reply, now_ms) }
             .TitleDesk(reply) => { let _ = s.editors.titles.receive(reply, now_ms) }
             .MixerDesk(reply) => { if !s.editors.patch.receive(reply, now_ms) { let _ = s.editors.mixer.receive(reply, now_ms) } }

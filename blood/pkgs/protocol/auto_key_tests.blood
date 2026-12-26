@@ -1,0 +1,21 @@
+namespace freemix.protocol
+
+test "auto key: request and answer survive the wire, and nonsense does not" {
+    let ask = AutoKeyRequest { request_id: "k1", scene: WireSceneId { value: 9 }, layer: WireSceneLayerId { value: 2 },
+        sample: .Some(AutoKeySample { x: 0, y: 900, width: 1_000, height: 100 }) }
+    let line = "{\"Client\":{\"0\":{\"AutoKeyRequest\":{\"0\":{\"request_id\":\"k1\",\"scene\":9,\"layer\":2,\"sample\":{\"x\":0,\"y\":900,\"width\":1000,\"height\":100}}}}}}\n"
+    assert encode_client_line(.AutoKeyRequest(ask.clone()))? == line
+    assert decode_client_line(line)? == .AutoKeyRequest(ask.clone())
+    for bad in [AutoKeySample { x: 1, y: 0, width: 1_000, height: 1 }, AutoKeySample { x: 0, y: 65_535, width: 1, height: 65_535 },
+        AutoKeySample { x: 0, y: 0, width: 0, height: 5 }] {
+        let wrong = AutoKeyRequest { request_id: "k1", scene: ask.scene, layer: ask.layer, sample: .Some(bad) }
+        assert (try encode_client_line(.AutoKeyRequest(wrong))).is_err()
+    }
+    let server = ServerIdentity { engine_id: "engine", project_id: "project", state_epoch: 1, log_id: "log" }
+    let answer = AutoKeyMessage { request_id: "k1", server, revision: 3, scene: ask.scene, layer: ask.layer, coverage: 1_000,
+        key: .Chroma { red: 1, green: 200, blue: 3, similarity: 20, smoothness: 9, spill: 192, refinement: WireKeyRefinement.identity() } }
+    assert decode_server_line(encode_server_line(.AutoKey(answer.clone()))?)? == .AutoKey(answer.clone())
+    let luma = answer.clone()
+    luma.key = .Luma { low: 1, high: 2, softness: 0, invert: false, refinement: WireKeyRefinement.identity() }
+    assert (try encode_server_line(.AutoKey(luma))).is_err()
+}

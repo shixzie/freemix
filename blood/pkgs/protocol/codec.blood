@@ -191,6 +191,7 @@ pub fn validate_client_message(message: ClientMessage) -> () fails { WireError }
             validate_request_id(req.request_id)?
         },
         .Handshake(_) | .HeartbeatAcknowledgement(_) | .InputThumbnailSubscription(_) => (),
+        .AutoKeyRequest(req) => req.validate()?,
     }
 }
 
@@ -339,6 +340,7 @@ pub fn validate_server_message(message: ServerMessage) -> () fails { WireError }
         },
         .Error(error) => validate_error_message(error)?,
         .RuntimeEvent(_) | .Heartbeat(_) => (),
+        .AutoKey(msg) => msg.validate()?,
     }
 }
 

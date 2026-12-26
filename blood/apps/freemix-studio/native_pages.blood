@@ -152,6 +152,8 @@ priv struct NativeFeed {
     scenes: Vec<freemix.protocol.SceneSummary> = []
     scene_total: Option<u32> = .None
     layout: Option<freemix.protocol.SceneLayoutView> = .None
+    // What was read out of the picture that `NativeWant.key` names.
+    key: Option<freemix.studio_admin.KeyAnswer> = .None
     titles: Vec<freemix.protocol.TitleSummary> = []
     title_total: Option<u32> = .None
     title: Option<freemix.protocol.TitleDeskView> = .None
@@ -188,6 +190,7 @@ priv struct NativeWant {
     page: WindowPage = .Controls
     scenes: bool = false
     scene: u64 = 0
+    key: Option<freemix.studio_admin.KeyWish> = .None
     titles: bool = false
     title: u64 = 0
     mixer: bool = false
@@ -265,7 +268,7 @@ priv struct NativeState {
 }
 
 priv fn native_designer_data(view: freemix.studio_admin.OutputView, feed: NativeFeed) -> DesignerData {
-    DesignerData { view: view.clone(), scenes: feed.scenes.clone(), total: feed.scene_total, layout: feed.layout.clone() }
+    DesignerData { view: view.clone(), scenes: feed.scenes.clone(), total: feed.scene_total, layout: feed.layout.clone(), key: feed.key.clone() }
 }
 
 priv fn native_title_data(view: freemix.studio_admin.OutputView, feed: NativeFeed) -> TitleDeskData {
@@ -501,7 +504,7 @@ priv fn native_patch(s: MixerDeskState, page: WindowPage) -> u64 {
 priv fn native_want(n: NativeState, page: WindowPage) -> NativeWant {
     NativeWant {
         page
-        scenes: page == .Designer || !designer_settled(n.designer), scene: n.designer.scene
+        scenes: page == .Designer || !designer_settled(n.designer), scene: n.designer.scene, key: n.designer.keying
         titles: page == .Titles || n.titles.flight.is_some(), title: n.titles.title
         mixer: page == .Mixer || native_mixing(n.mixer) || keys_want_levels(n.console), patch: native_patch(n.mixer, page)
         cues: page == .Cues || n.cues.flight.is_some(), list: n.cues.list, go: if page == .Cues { cue_board_wish(n.cues) } else { .None }

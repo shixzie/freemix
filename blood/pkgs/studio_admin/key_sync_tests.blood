@@ -1,0 +1,39 @@
+namespace freemix.studio_admin
+
+priv fn kst_answer(id: str, layer: u32) -> freemix.protocol.AutoKeyMessage {
+    freemix.protocol.AutoKeyMessage { request_id: id.clone(), server: identity(), revision: 4, scene: freemix.protocol.WireSceneId { value: 9 },
+        layer: freemix.protocol.WireSceneLayerId { value: layer }, coverage: 500, key: .Chroma { red: 1, green: 200, blue: 3,
+            similarity: 20, smoothness: 9, spill: 192, refinement: freemix.protocol.WireKeyRefinement.identity() } }
+}
+
+test "auto key sync: a wish is asked once, and only its own answer counts" {
+    let s = KeySync { nonce: "run1" }
+    let wish = KeyWish { token: 1, scene: 9, layer: 2 }
+    s.want(.Some(wish))
+    assert s.next(0) is .None
+    s.connect(identity())
+    let .Some(first) = s.next(1) else { return assert false }
+    s.want(.Some(wish))
+    assert first.request_id == "run1-key1" && first.layer.value == 2 && s.next(2) is .None && s.answer().is_none()
+    assert !s.receive(kst_answer("other", 2)) && !s.refuse("other", "conflict")
+    assert s.receive(kst_answer("run1-key1", 2)) && !s.receive(kst_answer("run1-key1", 2))
+    assert s.answer() is .Some(a) && a.wish == wish && a.outcome is .Found { coverage: 500, .. }
+    // Asking again needs a new token.
+    s.want(.Some(KeyWish { token: 2, ..wish }))
+    let .Some(second) = s.next(3) else { return assert false }
+    assert s.answer().is_none() && s.receive(kst_answer(second.request_id, 5))
+    assert s.answer() is .Some(b) && b.outcome is .Failed { .. }
+}
+
+test "auto key sync: silence, a refusal and a lost connection each end the question" {
+    for n in 0..3u64 {
+        let s = KeySync { nonce: "run1" }
+        s.connect(identity())
+        s.want(.Some(KeyWish { token: 1, scene: 9, layer: 2 }))
+        assert s.next(0).is_some()
+        if n == 0 { assert s.next(DS_ANSWER_MS) is .None } else if n == 1 { assert s.refuse("run1-key1", "conflict") } else { s.disconnect() }
+        assert s.answer() is .Some(a) && a.outcome is .Failed { .. } && s.next(DS_ANSWER_MS + 1) is .None
+        s.want(.None)
+        assert s.answer().is_none()
+    }
+}

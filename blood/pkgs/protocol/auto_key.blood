@@ -1,0 +1,106 @@
+namespace freemix.protocol
+
+// Reads the green or blue backing out of a layer's picture and answers with a
+// chroma key for it (SW-008). Nothing is changed: the operator looks at the
+// proposal and sets it like any other key. The answer is one message, or an
+// ordinary `Error` with the request's id.
+
+/// A patch of backing, in thousandths of the layer's cropped picture.
+@derive(Copy, Eq, Show, std.Json)
+pub struct AutoKeySample {
+    pub x: u16
+    pub y: u16
+    pub width: u16
+    pub height: u16
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AutoKeyRequest {
+    pub request_id: str
+    pub scene: WireSceneId
+    pub layer: WireSceneLayerId
+    /// Where to look. Absent: everywhere.
+    @std.Json(omit_empty: true) pub sample: Option<AutoKeySample> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AutoKeyMessage {
+    pub request_id: str
+    pub server: ServerIdentity
+    /// The show's revision when the picture was read.
+    pub revision: u64
+    pub scene: WireSceneId
+    pub layer: WireSceneLayerId
+    /// Always a chroma key.
+    pub key: WireLayerKey
+    /// Thousandths of the visible part looked at that are backing.
+    pub coverage: u16
+}
+
+/// Why there is no proposal. Each has one fixed text.
+@derive(Copy, Eq, Show)
+pub enum AutoKeyFault {
+    Invalid
+    Denied
+    UnknownLayer
+    /// The layer has no picture now, or a transparent one.
+    NotReady
+    NoBacking
+    /// Two backing colours fill about as much.
+    Ambiguous
+    Busy
+    Unavailable
+    Internal
+}
+
+pub fn AutoKeyFault.code(f: AutoKeyFault) -> RefusalCode {
+    match f {
+        .Invalid => .InvalidCommand,
+        .Denied => .PermissionDenied,
+        .UnknownLayer => .NotFound,
+        .NoBacking | .Ambiguous => .Conflict,
+        .Busy => .ResourceExhausted,
+        .NotReady | .Unavailable => .Unavailable,
+        .Internal => .Internal,
+    }
+}
+
+pub fn AutoKeyFault.message(f: AutoKeyFault) -> str {
+    match f {
+        .Invalid => "the auto key request is invalid",
+        .Denied => "auto key denied",
+        .UnknownLayer => "there is no such layer",
+        .NotReady => "the layer has no picture now",
+        .NoBacking => "no green or blue backing was found",
+        .Ambiguous => "both a green and a blue backing were found",
+        .Busy => "another picture is being read",
+        .Unavailable => "auto key is not available",
+        .Internal => "the picture could not be read",
+    }
+}
+
+/// Whether the same request may succeed a little later.
+pub fn AutoKeyFault.retryable(f: AutoKeyFault) -> bool { f is .Busy | .NotReady }
+
+/// Whoever may edit a layer's key, and never a browser.
+pub fn auto_key_allowed(role: Role, web: bool) -> bool { !web && role.allows_edit() }
+
+priv fn bad_auto_key(field: str) -> WireError { .InvalidField { field: field.clone(), value: "invalid auto key" } }
+
+pub fn AutoKeyRequest.validate(req: AutoKeyRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    if req.scene.value == 0 { fail bad_auto_key("scene") }
+    if req.layer.value == 0 { fail bad_auto_key("layer") }
+    if req.sample is .Some(s) {
+        if s.width == 0 || s.height == 0 || s.x.to_u64() + s.width.to_u64() > 1_000 || s.y.to_u64() + s.height.to_u64() > 1_000 {
+            fail bad_auto_key("sample")
+        }
+    }
+}
+
+pub fn AutoKeyMessage.validate(msg: AutoKeyMessage) fails { WireError } {
+    validate_request_id(msg.request_id)?
+    if msg.scene.value == 0 || msg.layer.value == 0 { fail bad_auto_key("layer") }
+    if !(msg.key is .Chroma { .. }) { fail bad_auto_key("key") }
+    if msg.coverage > 1_000 { fail bad_auto_key("coverage") }
+}

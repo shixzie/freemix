@@ -505,3 +505,49 @@ test "studio designer: every section is listed once with its own title" {
     }
     assert titles.len() == 8 && designer_layered(.Matte)
 }
+
+test "studio designer: auto key fills a draft for the layer that asked, and Save sends it" {
+    let data = dz_data([dz_layer(1), dz_layer(2)], 9)?
+    let s = dz_open(data)?
+    let _ = s.canvas.select([2])
+    s.section = .Key
+    dz_type(mut s, .Key, 13, "2")
+    designer_press(mut s, data, DS_AUTO_KEY, 1)
+    let .Some(wish) = s.keying else { return assert false }
+    assert wish.scene == 7 && wish.layer == 2 && !designer_can_ask_key(s, data)
+    let refinement = freemix.protocol.WireKeyRefinement.identity()
+    refinement.despill = .Green { strength: 128 }
+    let found = freemix.studio_admin.KeyOutcome.Found { coverage: 640,
+        key: .Chroma { red: 45, green: 175, blue: 60, similarity: 21, smoothness: 17, spill: 192, refinement } }
+    // An older answer does nothing.
+    data.key = .Some(freemix.studio_admin.KeyAnswer { wish: freemix.studio_admin.KeyWish { token: 99, ..wish }, outcome: found.clone() })
+    designer_sync(mut s, data, 1)
+    assert s.keying == .Some(wish) && designer_shown(s, .Key)[0] == "none"
+    data.key = .Some(freemix.studio_admin.KeyAnswer { wish, outcome: found.clone() })
+    designer_sync(mut s, data, 1)
+    let shown = designer_shown(s, .Key)
+    assert s.keying.is_none() && shown[0] == "chroma" && shown[1] == "2DAF3C" && shown[2] == "21" && shown[13] == "2" && shown[15] == "green"
+    assert designer_next(mut s, data, 5) is .None && designer_unsaved(s).contains("1 layer")
+    designer_press(mut s, data, DS_APPLY, 1)
+    let .Some(.Submit { edit, .. }) = designer_next(mut s, data, 6) else { return assert false }
+    assert edit.operation is .Layer { change: .Key { key: .Some(.Chroma { green: 175, .. }) }, .. }
+}
+
+test "studio designer: an auto key that failed or came too late leaves the fields alone" {
+    let data = dz_data([dz_layer(1), dz_layer(2)], 9)?
+    let s = dz_open(data)?
+    let _ = s.canvas.select([2])
+    // The button belongs to the Key section.
+    designer_press(mut s, data, DS_AUTO_KEY, 1)
+    assert s.keying.is_none()
+    s.section = .Key
+    designer_press(mut s, data, DS_AUTO_KEY, 1)
+    let .Some(wish) = s.keying else { return assert false }
+    data.key = .Some(freemix.studio_admin.KeyAnswer { wish, outcome: .Failed { reason: "No clear green or blue backing in this picture." } })
+    designer_sync(mut s, data, 1)
+    assert s.keying.is_none() && s.warn && s.note.contains("backing") && s.drafts.is_empty() && designer_can_ask_key(s, data)
+    designer_press(mut s, data, DS_AUTO_KEY, 1)
+    data.view.online = false
+    designer_sync(mut s, data, 2)
+    assert s.keying.is_none()
+}

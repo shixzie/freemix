@@ -33,6 +33,12 @@ priv layer GradeHostStub: ShowHost {
         if request.request_id == "busy" { .Some(.Busy) } else { .None }
     }
     fn finished_grade_previews() -> Vec<GradePreviewAnswer> { [] }
+    fn propose_key(caller: freemix.ingress.CallerContext, request: freemix.protocol.AutoKeyRequest, now_ms: u64)
+        -> Result<AutoKeyFound, freemix.protocol.AutoKeyFault> {
+        if request.request_id == "none" { return .Err(.NoBacking) }
+        .Ok(AutoKeyFound { revision: 7, coverage: 640, key: .Chroma { red: 40, green: 170, blue: 60, similarity: 20, smoothness: 9, spill: 192,
+            refinement: freemix.protocol.WireKeyRefinement.identity() } })
+    }
 }
 
 test "grade preview: a request line reaches the host only from a native grade session" {

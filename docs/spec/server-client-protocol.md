@@ -5454,6 +5454,9 @@ implementation). Each part adds its sentence here when it lands.
   a copy, in a scene or as a key input. Such a project, which opened at schema
   118, is refused with the field, the input and the rule; the file is not
   changed.
+- `AutoKeyRequest` reads the green or blue backing out of a layer's picture;
+  `AutoKey` answers with a chroma key and how much of the picture is backing.
+  It changes nothing, and only native sessions that may edit get an answer.
 - 2.200 is refused.
 - An operator says how an opaque web page is drawn (IN-013): the browser order
   `display` takes `auto`, `own` or `capture`, and the page's row tells with

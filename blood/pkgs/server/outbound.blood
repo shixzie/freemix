@@ -303,6 +303,7 @@ pub fn classify_server_message(message: freemix.protocol.ServerMessage) -> Outbo
         | .OverlayDesk(_)
         | .TitlePreviewPart(_)
         | .GradePreviewPart(_)
+        | .AutoKey(_)
         | .SceneLayout(_)
         | .ScreenCaptureTargets(_)
         | .WebAccess(_)

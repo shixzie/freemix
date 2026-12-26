@@ -111,6 +111,7 @@ deep_daemon.sh	freemixd	-	80	SW-009	color	check	quiet
 fade_daemon.sh	freemixd,freemix-cli	-	20	SW-004	switcher	check	-
 precompose_daemon.sh	freemixd,freemix-cli	-	60	SW-018	switcher	check	-
 grade_daemon.sh	freemixd,freemix-cli	python3-pyopencolorio	90	SW-019	color	check	-
+auto_key_daemon.sh	freemixd,freemix-cli	-	60	SW-008	keying	check	-
 grade_daemon_large.sh	freemixd,freemix-cli	python3-pyopencolorio	100	SW-019	color	check	-
 grade_daemon_linear.sh	freemixd,freemix-cli	python3-pyopencolorio	90	SW-019	color	check	-
 grade_show_bench.sh	-	-	50	SW-019	color	bench	quiet

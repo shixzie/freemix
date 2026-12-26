@@ -27,6 +27,9 @@ pub service ShowHost default ShowHost.Unavailable {
         -> Option<freemix.protocol.GradePreviewFault> { .Some(.Unavailable) }
     /// Never waits for a drawing. Each picture may still be shown.
     fn finished_grade_previews() -> Vec<GradePreviewAnswer> { [] }
+    /// Answers at once, from a still like that of a grade preview.
+    fn propose_key(caller: freemix.ingress.CallerContext, request: freemix.protocol.AutoKeyRequest, now_ms: u64)
+        -> Result<AutoKeyFound, freemix.protocol.AutoKeyFault> { .Err(.Unavailable) }
     fn ptz_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.PtzControlRequest, now_ms: u64)
         -> freemix.protocol.CommandResult { no_ptz(request.request_id) }
     fn ptz_read(caller: freemix.ingress.CallerContext, request: freemix.protocol.PtzDeskRequest, now_ms: u64)

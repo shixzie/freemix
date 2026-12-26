@@ -145,3 +145,21 @@ test "layer matte: an accepted auto key removes the backing and keeps the subjec
     sources[0].frame.format.pixel = .Bgra8
     assert (try propose_auto_key(sources[0].frame, .None)) == .Err(freemix.compositor.AutoKeyError.InvalidPicture)
 }
+
+test "auto key: the still shows what the key meets, not what an old key, matte or effect left" {
+    let sources = matte_source(45, 175, 60)
+    let layer = box(0, 0, 64, 48)
+    layer.key = .Some(.Chroma(freemix.model.ChromaLayerKey { red: 45, green: 175, blue: 60 }))
+    layer.matte = .Some(left_half(false, 0))
+    layer.effects = [freemix.model.LayerEffect { name: "saturation", parameters: [-100] }]
+    let (show, project) = matte_show(layer)
+    let scene = show.scenes[0].id
+    let cache = Cache.new()
+    let still = auto_key_still(mut cache, show, project, sources, scene, layer.id)?
+    let found = propose_auto_key(still, .None)?
+    assert found.backing == .Green && found.coverage_permille == 1_000
+    assert found.key.red == 45 && found.key.green == 175 && found.key.blue == 60
+    let patch = auto_key_patch(still, 0, 999, 1, 1)
+    assert patch.width == 1 && patch.height == 1 && propose_auto_key(still, .Some(patch))? == found
+    assert (try auto_key_still(mut cache, show, project, sources, scene, freemix.types.LayerId { value: 77 })).is_err()
+}

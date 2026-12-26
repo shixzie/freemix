@@ -1,0 +1,32 @@
+namespace freemix.server
+
+priv fn akt_request(id: str) -> freemix.protocol.AutoKeyRequest {
+    freemix.protocol.AutoKeyRequest { request_id: id.clone(), scene: freemix.protocol.WireSceneId { value: 9 },
+        layer: freemix.protocol.WireSceneLayerId { value: 2 } }
+}
+
+test "auto key: a proposal goes to the native editor who asked, and a refusal says why" {
+    let core = ready_core(test_config())?
+    let admin = pd_session(mut core, .Admin, false)?
+    let web = pd_session(mut core, .Admin, true)?
+    let viewer = pd_session(mut core, .Viewer, false)?
+    let line = freemix.protocol.encode_client_line(.AutoKeyRequest(akt_request("mine")))?
+    let id = core.sessions[admin].id
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { GradeHostStub } {
+            assert dispatch_managed_line(mut core, id, line, 5).outcome == .Handled
+            let .AutoKey(found) = freemix.protocol.decode_server_line(take_outbound(mut core, id).lines[0])? else { assert false; return }
+            assert found.request_id == "mine" && found.scene.value == 9 && found.layer.value == 2 && found.coverage == 640 && found.revision == 7
+            for index in [web, viewer] {
+                let other = core.sessions[index].id
+                assert !dispatch_managed_line(mut core, other, line, 5).authority_invoked
+                let .Error(why) = freemix.protocol.decode_server_line(take_outbound(mut core, other).lines[0])? else { assert false; return }
+                assert why.request_id == .Some("mine") && why.error.code == "permission_denied"
+            }
+            assert dispatch_auto_key(mut core, admin, id, akt_request("none"), 6).outcome == .Refused { code: "conflict" }
+            let .Error(none) = freemix.protocol.decode_server_line(take_outbound(mut core, id).lines[0])? else { assert false; return }
+            assert none.error.message == "no green or blue backing was found" && !none.error.retryable
+        }
+        assert dispatch_managed_line(mut core, id, line, 7).outcome == .Refused { code: "unavailable" }
+    }
+}

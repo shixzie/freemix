@@ -147,6 +147,12 @@ priv fn build_designer_pane(win: Ref, root: Ref, picks: Ref) -> DesignerPane
             buttons.push((DS_CENTER, center))
             buttons.push((DS_FULL, full))
         }
+        if section == .Key {
+            // The place after its last field.
+            let auto = push_button(root, picks, "Auto key", DS_AUTO_KEY, spot(533.0, 569.0, 127.0, 28.0))
+            sheet.views.push(auto)
+            buttons.push((DS_AUTO_KEY, auto))
+        }
         for view in sheet.views { OutputKit.hide(view, true) }
         sheets.push(move sheet)
     }
@@ -161,6 +167,7 @@ priv fn build_designer_pane(win: Ref, root: Ref, picks: Ref) -> DesignerPane
             DS_REMOVE => "Press twice to remove this layer. / Pulsa dos veces para quitarla.",
             DS_APPLY => "Send these settings to the show. / Enviar al proyecto.", DS_RELOAD => "Discard what you typed here. / Descartar los cambios.",
             DS_KEEP => "Keep your settings over another operator's. / Conservar los tuyos.",
+            DS_AUTO_KEY => "Read the green or blue backing and fill in a key. / Leer el fondo verde o azul y proponer una clave.",
             DS_CENTER => "Center this layer now. / Centrar ahora.", _ => "Fill the canvas, without rotation. / Llenar el lienzo.",
         }
         OutputKit.tip(row.1, words(help))
@@ -327,6 +334,7 @@ priv fn paint_designer(mut p: DesignerPane, mut s: DesignerState, data: Designer
         let on = match tag {
             DS_ZOOM_OUT | DS_ZOOM_FIT | DS_ZOOM_IN | DS_KEYS => s.loaded,
             DS_KEEP => editable && clash,
+            DS_AUTO_KEY => designer_can_ask_key(s, data),
             DS_RELOAD => if s.section == .Snap { s.snapping != designer_snap_values(s.snap) } else if s.section == .Add { s.adding != ["", ""].to_vec() }
                 else { draft.is_some() },
             DS_APPLY => (draft.is_some() || s.section == .Add) && designer_plan(s, data, tag).is_ok(),

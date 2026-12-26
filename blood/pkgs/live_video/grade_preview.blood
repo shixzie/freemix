@@ -189,7 +189,7 @@ priv fn ungraded_target(
             keyed(mut cache, c, show, project, sources, mix, .None, move base, 0)?
         }
         .Input(id) => ungraded_input(mut cache, c, show, project, sources, id)?
-        .Layer { scene, layer } => ungraded_layer(mut cache, c, show, project, sources, scene, layer)?
+        .Layer { scene, layer } => ungraded_layer(mut cache, c, show, project, sources, scene, layer, false)?
     }
 }
 
@@ -223,10 +223,11 @@ priv fn ungraded_input(
 }
 
 // The layer alone, cropped, keyed and with its effects, as its grade meets it.
-// Where it stands, and whether it is on, does not matter to its colour.
+// Where it stands, and whether it is on, does not matter to its colour. `raw`
+// is the picture as its key meets it: cropped, and nothing else.
 priv fn ungraded_layer(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
-    sources: [freemix.render.SourceFrame], scene: freemix.types.SceneId, wanted: freemix.types.LayerId,
+    sources: [freemix.render.SourceFrame], scene: freemix.types.SceneId, wanted: freemix.types.LayerId, raw: bool,
 ) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     let .Some(index) = show.scene_index(scene) else { fail VideoError.MissingScene(scene.value) }
     for n in 0..show.scenes[index].layers.len() {
@@ -235,7 +236,13 @@ priv fn ungraded_layer(
             .Input { id } => source_frame(mut cache, c, show, project, sources, id, 1)?
             .Scene { id } => scene_picture(mut cache, c, show, project, sources, id, 1)?
         }
-        return prepared_owned(mut cache, c, show, project, sources, show.scenes[index].layers[n], move f, 1)?
+        if !raw { return prepared_owned(mut cache, c, show, project, sources, show.scenes[index].layers[n], move f, 1)? }
+        let bare = show.scenes[index].layers[n].clone()
+        bare.mask = .None
+        bare.key = .None
+        bare.matte = .None
+        bare.effects = []
+        return prepared_owned(mut cache, c, show, project, sources, bare, move f, 1)?
     }
     fail VideoError.InvalidLayer(wanted.value)
 }
