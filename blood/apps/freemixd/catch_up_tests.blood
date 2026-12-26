@@ -1,0 +1,59 @@
+namespace freemixd_main
+
+// A turn that has to make up for a stall, against a reader that holds less than the turn needs.
+
+/// `held` pictures wait; `missed` of the `ran` frames found none.
+@derive(Copy)
+priv struct CatchUpCount { held: u64 = 0, missed: u64 = 0, ran: u64 = 0 }
+
+priv service CatchUpReader {
+    fn refill()
+    fn take()
+    fn count() -> CatchUpCount
+}
+
+/// A reader of six pictures, as many as a file's holds by default. Its file always has more to give.
+priv layer CatchUpReader.Six: CatchUpReader {
+    let state: std.sync.Mutex<CatchUpCount> = std.sync.Mutex.new(CatchUpCount {})
+    fn refill() { state.with { mut r => r.held = 6 } }
+    fn take() {
+        state.with { mut r =>
+            r.ran += 1
+            if r.held == 0 { r.missed += 1 } else { r.held -= 1 }
+        }
+    }
+    fn count() -> CatchUpCount { state.with { r => r } }
+}
+
+priv layer CatchUpDriver: MediaDriver needs { CatchUpReader } {
+    fn restart_processor(mut live: MediaState, show: freemix.engine.ShowState, target: freemix.control.PluginRestartTarget) -> bool { false }
+    fn direct_status(live: MediaState) -> Vec<DirectReport> { [] }
+    fn publisher_status(live: MediaState) -> Option<RtmpPublishReport> { .None }
+    fn catalogue(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> Option<InputActivation> { .None }
+    fn display_change(mut live: MediaState, project: freemix.model.Project) {}
+    fn viewer_change(mut live: MediaState, config: freemix.model.LiveLanConfig, project: freemix.model.Project, now_ms: u64) {}
+    fn advance(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64) -> Vec<MediaStep> {
+        CatchUpReader.take()
+        []
+    }
+    fn service_io(mut live: MediaState, draining: bool) -> bool {
+        CatchUpReader.refill()
+        true
+    }
+}
+
+test "daemon: a turn of eight late frames finds a picture for each, though a reader holds six" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        DetachedWorkers, freemix.live_replay.ReplayDesk.Off, CatchUpReader.Six } {
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), default_demo_project()?)?
+        provide { CatchUpDriver } {
+            provide { DaemonControlLayer(core, new_media()), ProgressQueue.Live, DaemonTicker(timeline.Timebase.new(25, 1)?, 5_000, 0, 0) } {
+                assert http.Ticker.on_tick(5_040) is .Continue
+                assert http.Ticker.on_tick(5_360) is .Continue
+                let seen = CatchUpReader.count()
+                assert seen.ran == 9
+                assert seen.missed == 0
+            }
+        }
+    }
+}
