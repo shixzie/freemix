@@ -1,7 +1,7 @@
 namespace freemix.model
 
 /// Current persisted `project.json` schema version (fm-model CURRENT_SCHEMA_VERSION).
-pub const CURRENT_SCHEMA_VERSION: u64 = 118
+pub const CURRENT_SCHEMA_VERSION: u64 = 119
 
 pub const MAX_INPUT_NAME_BYTES: u64 = 128
 pub const MAX_VIDEO_WIDTH: u64 = 8_192

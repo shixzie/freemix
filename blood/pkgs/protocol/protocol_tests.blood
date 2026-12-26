@@ -704,15 +704,15 @@ priv fn sample_messages() -> Vec<WireMessage> {
 
 test "protocol version constants and parse are exact" {
     assert PROTOCOL_MAJOR == 2
-    assert PROTOCOL_MINOR == 200
-    assert CURRENT_PROTOCOL_VERSION.major == 2 && CURRENT_PROTOCOL_VERSION.minor == 200
-    assert CURRENT_PROTOCOL_VERSION.text() == "2.200"
+    assert PROTOCOL_MINOR == 201
+    assert CURRENT_PROTOCOL_VERSION.major == 2 && CURRENT_PROTOCOL_VERSION.minor == 201
+    assert CURRENT_PROTOCOL_VERSION.text() == "2.201"
     assert CURRENT_PROTOCOL_VERSION.is_current()
-    assert ProtocolVersion.new(2, 199).is_current() == false
-    assert ProtocolVersion.parse("2.200") is .Some(v) && v.major == 2 && v.minor == 200
-    assert ProtocolVersion.parse("2.199") is .Some(v) && v.minor == 199
-    assert ProtocolVersion.parse("02.200") is .None
-    assert ProtocolVersion.parse("2.200.1") is .None
+    assert ProtocolVersion.new(2, 200).is_current() == false
+    assert ProtocolVersion.parse("2.201") is .Some(v) && v.major == 2 && v.minor == 201
+    assert ProtocolVersion.parse("2.200") is .Some(v) && v.minor == 200
+    assert ProtocolVersion.parse("02.201") is .None
+    assert ProtocolVersion.parse("2.201.1") is .None
     assert ProtocolVersion.parse("2.") is .None
     assert ProtocolVersion.parse("nope") is .None
 }

@@ -2,7 +2,7 @@ namespace freemix.persistence
 
 /// A decoded `.freemix` bundle: its durable manifest plus the absolute root
 /// it lives at. `project.json` is the model's exact `ProjectDocument`
-/// (schema 118, journal watermarks and project).
+/// (schema, journal watermarks and project).
 @derive(Eq, Show)
 pub struct LoadedBundle {
     pub root: str
@@ -55,12 +55,15 @@ priv fn encode_project_at(project: freemix.model.Project, sequence: u64, revisio
 }
 
 /// Decodes and validates one `project.json` document. Any schema version
-/// other than 118, malformed JSON, or an invalid project is refused; there
+/// other than the current one, malformed JSON, or an invalid project is refused; there
 /// are no legacy migration paths.
 pub fn decode_project_document(source: str) -> freemix.model.Project fails { PersistenceError } {
     let doc = decode_manifest(source)?
     doc.project
 }
+
+@derive(Copy, std.Json)
+priv struct ManifestNumber { schema_version: u64 = PROJECT_SCHEMA_VERSION }
 
 priv fn decode_manifest(source: str) -> freemix.model.ProjectDocument fails { PersistenceError } {
     let bytes = source.len()
@@ -70,7 +73,13 @@ priv fn decode_manifest(source: str) -> freemix.model.ProjectDocument fails { Pe
     let doc = try {
         std.json.decode<freemix.model.ProjectDocument>(source)?
     } catch {
-        e => fail PersistenceError.MalformedManifest { detail: std.text.show(e) }
+        e => {
+            // A newer project may hold a word that this build cannot read. Its number says more than that word.
+            if (try std.json.decode<ManifestNumber>(source)) is .Ok(told) && told.schema_version != PROJECT_SCHEMA_VERSION {
+                fail PersistenceError.UnsupportedSchema { found: told.schema_version, expected: PROJECT_SCHEMA_VERSION }
+            }
+            fail PersistenceError.MalformedManifest { detail: std.text.show(e) }
+        }
     }
     if doc.schema_version != PROJECT_SCHEMA_VERSION {
         fail PersistenceError.UnsupportedSchema { found: doc.schema_version, expected: PROJECT_SCHEMA_VERSION }

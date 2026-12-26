@@ -131,7 +131,7 @@ running” are separate fields with explicit restart policy. Recovery restores
 configuration, reconciles safe desired states, and never repeats an irreversible
 action merely because its acknowledgement was lost.
 
-The project file is at schema 118. During current development, loading accepts the
+The project file is at schema 119. During current development, loading accepts the
 exact current schema only.
 Breaking schema changes replace the contract and its current-state coverage in
 place; old-version loading is outside this development contract.

@@ -1,9 +1,9 @@
 namespace freemix.persistence
 
-/// The persisted project schema. Mirrors `fm-model::CURRENT_SCHEMA_VERSION` (schema 118).
+/// The persisted project schema. Mirrors `fm-model::CURRENT_SCHEMA_VERSION`.
 /// No legacy migration paths exist: any other version is refused with `UnsupportedSchema`.
 pub const PROJECT_SCHEMA_VERSION: u64 = freemix.model.CURRENT_SCHEMA_VERSION
-pub const PERSISTENCE_SCHEMA_VERSION: u64 = 118
+pub const PERSISTENCE_SCHEMA_VERSION: u64 = PROJECT_SCHEMA_VERSION
 
 /// Bundle layout names, ported from `fm-persistence` (`store.rs`, `autosave.rs`,
 /// `lut.rs`, `title_template.rs`, `asset.rs`, `recent.rs`).

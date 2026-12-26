@@ -284,7 +284,7 @@ test "a saved replay deck cannot be its own recorder source" {
 test "default project validates and minimal JSON decodes" {
     let minimal = std.json.decode<Project>("{}")?
     assert minimal.schema_version == CURRENT_SCHEMA_VERSION
-    assert CURRENT_SCHEMA_VERSION == 118
+    assert CURRENT_SCHEMA_VERSION == 119
     assert minimal.name == "Untitled Show"
     let report = minimal.validate()
     assert report.is_valid()
@@ -321,8 +321,8 @@ test "rich project validates and JSON round-trips" {
     let json = std.json.encode(project)
     let back = std.json.decode<Project>(json)?
     assert back == project
-    assert back.schema_version == 118
-    let doc = ProjectDocument { schema_version: 118, project }
+    assert back.schema_version == 119
+    let doc = ProjectDocument { schema_version: 119, project }
     let doc_json = std.json.encode(doc)
     let doc_back = std.json.decode<ProjectDocument>(doc_json)?
     assert doc_back == doc

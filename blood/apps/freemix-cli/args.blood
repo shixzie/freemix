@@ -241,7 +241,7 @@ pub fn help_text() -> str {
     out.push(keymap_help())
     out.push("  freemix-cli help\n\n")
     out.push("Commands:\n")
-    out.push("  new      Create a fresh .freemix bundle with a four-input simulated show (schema 118).\n")
+    out.push("  new      Create a fresh .freemix bundle with a four-input simulated show.\n")
     out.push("  status   Print show, revision, Program/Preview inputs, inputs table and recording summary.\n")
     out.push("  preview  Select the Preview input by id or exact name through the engine reducer.\n")
     out.push("  cut      Cut Preview to Program through the engine reducer.\n")

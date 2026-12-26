@@ -220,9 +220,9 @@ def automation(show):
 
 def from_catalogue(show):
     """Writes a module from nothing but what the catalogue says, as somebody without a compiler does, and runs it."""
-    found = json.loads(show.cli("agent", "search", "script", "--all", "--limit", "20"))
-    entry = next(m for m in found["items"] if m["method"] == "scripts.put")
-    schema = entry["inputSchema"]
+    found = json.loads(show.cli("agent", "search", "scripts.put", "--all", "--schema", "--limit", "20"))
+    entry = next(m for m in found["items"] if m["path"] == "scripts.put")
+    schema = entry["schema"]["input"]
     about, example = schema["properties"]["wat"]["description"], schema["examples"][0]
     # "(INPUT, i64, TEXT): title_text[edit]; ..." gives the type of each host function.
     types = {}

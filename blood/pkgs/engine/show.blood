@@ -239,7 +239,7 @@ pub fn ShowState.frames_for_ms(show: ShowState, ms: u64) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// Project bridge (schema 118). Validation happens before any state change.
+// Project bridge. Validation happens before any state change.
 // ---------------------------------------------------------------------------
 
 fn engine_strip_from_model(state: freemix.model.InputAudioStripState) -> EngineStrip {

@@ -6,7 +6,7 @@ namespace freemix_cli_main
 //   * arguments are parsed by pure `parse_cli` (returns Result via `fails`);
 //   * switcher mutations go through `freemix.engine`'s single-writer authority
 //     (`restore_authority` -> `prepare` -> `commit`) — never raw state pokes;
-//   * durable state is a `.freemix` directory bundle written with schema 118
+//   * durable state is a `.freemix` directory bundle written with the current schema
 //     `ProjectDocument` (`freemix.persistence.save_project_bundle`) plus
 //     accepted/refused journal records (`append_accepted` / `append_refusal`)
 //     that carry the monotonic revision and idempotency receipts;

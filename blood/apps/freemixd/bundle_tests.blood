@@ -48,12 +48,27 @@ priv fn bun_wire_input(value: u64) -> freemix.protocol.WireInputId {
     freemix.protocol.WireInputId { value }
 }
 
-test "bundle: bootstrap creates schema 118 four-input project and preserves existing edits" {
+test "bundle: the daemon refuses a project of another schema with both numbers and leaves it alone" {
+    provide { std.sys.MemFs } {
+        let _ = ensure_daemon_bundle("show.freemix")?
+        let here = freemix.model.CURRENT_SCHEMA_VERSION
+        let raw = std.sys.Fs.read_text("show.freemix/project.json")?
+        for found in [here - 1, here + 1] {
+            let text = raw.replace("\"schema_version\":${here}", "\"schema_version\":${found}")
+            std.sys.Fs.write("show.freemix/project.json", std.bytes.of_str(text))?
+            let told = try { let _ = ensure_daemon_bundle("show.freemix")?; "opened" } catch { why => boot_error_message(why) }
+            assert told == "project schema ${found} is unsupported; expected ${here}"
+            assert std.sys.Fs.read_text("show.freemix/project.json")? == text
+        }
+    }
+}
+
+test "bundle: bootstrap creates a four-input project of the current schema and preserves existing edits" {
     provide { std.sys.MemFs } {
         let first = ensure_daemon_bundle("show.freemix")?
         assert first.status == BundleStatus.CreatedDefault
         assert first.project.schema_version == freemix.model.CURRENT_SCHEMA_VERSION
-        assert first.project.schema_version == 118u64
+        assert first.project.schema_version == 119u64
         assert first.project.inputs.len() == 4u64
         assert first.project.outputs.len() == 4 && first.project.logical_outputs.len() == 1
         assert first.project.logical_outputs[0].source == .Program
@@ -69,7 +84,7 @@ test "bundle: bootstrap creates schema 118 four-input project and preserves exis
         assert std.sys.Fs.exists("show.freemix/project.json")?
         let text = std.sys.Fs.read_text("show.freemix/project.json")?
         let doc = std.json.decode<freemix.model.ProjectDocument>(text)?
-        assert doc.schema_version == 118u64
+        assert doc.schema_version == 119u64
         assert doc.project.inputs.len() == 4u64
         assert doc.project.name == "Demo ShowState"
 
@@ -230,7 +245,7 @@ test "bundle: recovered authority checkpoint persists program preview and revisi
             }
             let manifest_text = std.sys.Fs.read_text("show.freemix/project.json")?
             let doc = std.json.decode<freemix.model.ProjectDocument>(manifest_text)?
-            assert doc.schema_version == 118u64
+            assert doc.schema_version == 119u64
             match doc.project.main_mix.clone() {
                 .Some(mix) => {
                     assert mix.desired_program.value == 3u64

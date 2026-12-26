@@ -117,7 +117,7 @@ pub fn write_autosave(root: str, project: freemix.model.Project, retain: u64) ->
     AutosaveWrite { generation, path, pruned }
 }
 
-/// Finds the newest autosave that strictly parses, validates, has schema 118,
+/// Finds the newest autosave that strictly parses, validates, has the current schema,
 /// and belongs to the bundle's project when the manifest loads. Unusable
 /// newer generations are reported, not returned as errors.
 pub fn recover_autosave(root: str) -> AutosaveRecovery needs { std.sys.Fs } fails { PersistenceError } {

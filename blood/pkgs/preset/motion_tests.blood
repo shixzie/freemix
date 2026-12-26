@@ -2,7 +2,7 @@ namespace freemix.preset
 
 priv fn t_motion_fixture() -> str {
     """
-    {"schema_version": 118, "kind": "animation_preset", "name": "Swoosh",
+    {"schema_version": 119, "kind": "animation_preset", "name": "Swoosh",
      "phase": "out", "timebase": "30/1", "frames": 15, "width": 400, "height": 100,
      "tracks": [{"property": "position_x",
                  "keys": [{"frame": 0, "value": -400, "easing": "cubic-out"},
@@ -67,7 +67,7 @@ test "motion: fixture matching source schema keys decodes and round-trips" {
     assert preset.motion.frames == 15 && preset.motion.width == 400 && preset.motion.height == 100
     assert preset == t_motion_preset()
     let encoded = encode_animation_preset_file(preset.clone())?
-    assert encoded.starts_with("{\n  \"schema_version\": 118,")
+    assert encoded.starts_with("{\n  \"schema_version\": 119,")
     assert encoded.contains("\"kind\": \"animation_preset\"")
     assert encoded.contains("\"phase\": \"out\"")
     assert encoded.contains("\"timebase\": \"30/1\"")
@@ -82,21 +82,21 @@ test "motion: fixture matching source schema keys decodes and round-trips" {
 test "motion: strict envelope and semantic refusals" {
     let fixture = t_motion_fixture()
     let text = encode_animation_preset_file(t_motion_preset())?
-    let schema_bad = text.replace("\"schema_version\": 118", "\"schema_version\": 91")
+    let schema_bad = text.replace("\"schema_version\": 119", "\"schema_version\": 91")
     let schema_refused = try {
         let _ = decode_animation_preset_file(schema_bad)?
         false
     } catch {
-        PresetError.UnsupportedSchema { found, supported } => found == 91 && supported == 118
+        PresetError.UnsupportedSchema { found, supported } => found == 91 && supported == 119
         _ => false
     }
     assert schema_refused
-    let newer = text.replace("\"schema_version\": 118", "\"schema_version\": 119")
+    let newer = text.replace("\"schema_version\": 119", "\"schema_version\": 120")
     let newer_refused = try {
         let _ = decode_animation_preset_file(newer)?
         false
     } catch {
-        PresetError.UnsupportedSchema { found, .. } => found == 119
+        PresetError.UnsupportedSchema { found, .. } => found == 120
         _ => false
     }
     assert newer_refused

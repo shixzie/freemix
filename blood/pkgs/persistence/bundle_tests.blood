@@ -4,23 +4,23 @@ priv fn t_project(id: u64, name: str) -> freemix.model.Project {
     freemix.model.Project { id: freemix.types.ProjectId { value: id }, name: name.clone(), ..freemix.model.Project {} }
 }
 
-test "bundle: save and load round-trip the exact ProjectDocument with schema 118" {
+test "bundle: save and load round-trip the exact ProjectDocument with the current schema" {
     provide { std.sys.MemFs } {
         let root = "show.freemix"
         let project = t_project(7, "Studio Show")
         save_project_bundle(root, project.clone())?
         assert std.sys.Fs.exists("show.freemix/project.json")?
         let raw = std.sys.Fs.read_text("show.freemix/project.json")?
-        assert raw.contains("\"schema_version\":118")
+        assert raw.contains("\"schema_version\":119")
         assert raw.contains("\"project\"")
         assert raw.contains("\"Studio Show\"")
         let loaded = load_project_bundle(root)?
         assert loaded == project
         assert loaded.name == "Studio Show"
-        assert loaded.schema_version == 118
+        assert loaded.schema_version == 119
         let opened = open_project_bundle(root)?
         assert opened.root == root && opened.project == project
-        assert PROJECT_SCHEMA_VERSION == 118
+        assert PROJECT_SCHEMA_VERSION == 119
     }
 }
 
@@ -33,7 +33,7 @@ test "bundle: overwriting an existing bundle stays valid and replaces the manife
         let second = std.sys.Fs.read_text("show.freemix/project.json")?
         assert first != second
         let decoded = std.json.decode<freemix.model.ProjectDocument>(second.clone())?
-        assert decoded.schema_version == 118
+        assert decoded.schema_version == 119
         assert decoded.project.name == "Second"
         assert load_project_bundle(root)?.name == "Second"
         // No temporary sibling is left behind by write_atomic.
@@ -66,19 +66,26 @@ test "bundle: unsupported schema, malformed JSON, oversized manifest, and invali
         let root = "show.freemix"
         let project = t_project(1, "Show")
         let encoded = encode_project_document(project.clone())?
-        let old_schema = encoded.replace("\"schema_version\":118", "\"schema_version\":117")
+        let old_schema = encoded.replace("\"schema_version\":119", "\"schema_version\":118")
         std.sys.Fs.make_dir_all(root)?
         std.sys.Fs.write("show.freemix/project.json", std.bytes.of_str(old_schema))?
-        assert (try { let _ = load_project_bundle(root)?; false } catch { PersistenceError.UnsupportedSchema { found, expected } => found == 117 && expected == 118, _ => false })
+        assert (try { let _ = load_project_bundle(root)?; false } catch { PersistenceError.UnsupportedSchema { found, expected } => found == 118 && expected == 119, _ => false })
         // Project's embedded schema is checked too.
-        let embedded_old = encoded.replace("\"schema_version\":118", "\"schema_version\":1")
+        let embedded_old = encoded.replace("\"schema_version\":119", "\"schema_version\":1")
         std.sys.Fs.write("show.freemix/project.json", std.bytes.of_str(embedded_old))?
         assert (try { let _ = load_project_bundle(root)?; false } catch { PersistenceError.UnsupportedSchema { .. } => true, _ => false })
-        std.sys.Fs.write("show.freemix/project.json", std.bytes.of_str("{\"schema_version\":118,"))?
+        // A newer project is refused by its number, also when it holds a word that this build does not know.
+        let newer = encoded.replace("\"schema_version\":119", "\"schema_version\":120").replace("\"stream_targets\":[]", "\"stream_targets\":[{\"protocol\":\"Later\"}]")
+        assert newer.contains("Later")
+        std.sys.Fs.write("show.freemix/project.json", std.bytes.of_str(newer))?
+        assert (try load_project_bundle(root)) is .Err(.UnsupportedSchema { found: 120, expected: 119 })
+        std.sys.Fs.write("show.freemix/project.json", std.bytes.of_str(newer.replace("\"schema_version\":120", "\"schema_version\":119")))?
+        assert (try load_project_bundle(root)) is .Err(.MalformedManifest { .. })
+        std.sys.Fs.write("show.freemix/project.json", std.bytes.of_str("{\"schema_version\":119,"))?
         assert (try { let _ = load_project_bundle(root)?; false } catch { PersistenceError.MalformedManifest { .. } => true, _ => false })
         // Invalid project (blank name) fails validate_project on load, never overwriting active state.
         let invalid = freemix.model.Project { id: freemix.types.ProjectId { value: 1 }, name: "   ", ..freemix.model.Project {} }
-        let doc = freemix.model.ProjectDocument { schema_version: 118, project: invalid }
+        let doc = freemix.model.ProjectDocument { schema_version: 119, project: invalid }
         std.sys.Fs.write("show.freemix/project.json", std.bytes.of_str(std.json.encode(doc)))?
         assert (try { let _ = load_project_bundle(root)?; false } catch { PersistenceError.InvalidProject { .. } => true, _ => false })
         // Oversized manifest is refused from metadata without parsing.

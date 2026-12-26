@@ -50,8 +50,8 @@ test "settings exchange: a file round-trips and refuses other versions, sizes an
         SettingsEntry { field: "high_contrast", value: .Flag(true) }]
     let text = encode_settings_file(file)?
     assert decode_settings_file(text)? == file && decode_settings_source(text)? == file
-    assert (try decode_settings_file(text.replace("118", "117"))) is .Err(.UnsupportedSchema { found: 117, .. })
-    assert (try decode_settings_file(text.replace("118", "119"))) is .Err(.UnsupportedSchema { .. })
+    assert (try decode_settings_file(text.replace("119", "118"))) is .Err(.UnsupportedSchema { found: 118, .. })
+    assert (try decode_settings_file(text.replace("119", "120"))) is .Err(.UnsupportedSchema { .. })
     for extra in ["last_server_url", "last_project_path", "midi_device", "osc_listen", "token", "grants"] {
         assert (try decode_settings_file(text.replace("\"language\"", "\"${extra}\": \"x\", \"language\""))).is_err()
         assert (try decode_settings_file(text.replace("\"name\": \"Studio A\"", "\"name\": \"Studio A\", \"${extra}\": \"x\""))).is_err()

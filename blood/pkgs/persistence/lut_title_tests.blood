@@ -2,9 +2,9 @@ namespace freemix.persistence
 
 priv const TEST_CUBE_2: str = "TITLE \"Identity\"\n# comment\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n"
 
-priv const TEST_DESIGN: str = "{\"contract\":\"freemix.title-design\",\"schema_version\":118,\"id\":1,\"name\":\"Lower Third\",\"width\":1920,\"height\":1080,\"background\":\"#000000ff\",\"fields\":[],\"nodes\":[],\"roots\":[],\"children\":[],\"animation\":{\"timebase\":\"30/1\",\"revision\":0,\"in_frames\":0,\"out_frames\":0,\"tracks\":[]}}"
+priv const TEST_DESIGN: str = "{\"contract\":\"freemix.title-design\",\"schema_version\":119,\"id\":1,\"name\":\"Lower Third\",\"width\":1920,\"height\":1080,\"background\":\"#000000ff\",\"fields\":[],\"nodes\":[],\"roots\":[],\"children\":[],\"animation\":{\"timebase\":\"30/1\",\"revision\":0,\"in_frames\":0,\"out_frames\":0,\"tracks\":[]}}"
 
-priv const TEST_TEMPLATE: str = "{\"schema_version\":118,\"template\":{\"id\":1,\"name\":\"Lower Third\",\"width\":1920,\"height\":1080,\"background\":\"#000000ff\",\"fields\":[],\"elements\":[],\"animation\":{\"timebase\":\"30/1\",\"revision\":0,\"in_frames\":0,\"out_frames\":0,\"tracks\":[]}},\"fonts\":[],\"clocks\":[]}"
+priv const TEST_TEMPLATE: str = "{\"schema_version\":119,\"template\":{\"id\":1,\"name\":\"Lower Third\",\"width\":1920,\"height\":1080,\"background\":\"#000000ff\",\"fields\":[],\"elements\":[],\"animation\":{\"timebase\":\"30/1\",\"revision\":0,\"in_frames\":0,\"out_frames\":0,\"tracks\":[]}},\"fonts\":[],\"clocks\":[]}"
 
 test "lut: validates real .cube headers, warnings, and exact entry counts" {
     let info = validate_cube_text(TEST_CUBE_2)?
@@ -143,9 +143,9 @@ test "title: strict design/template validation, storage, collision policy, and l
         // Strict refusals: unknown fields, wrong contract, wrong schema, bad font URI.
         assert (try { let _ = validate_title_design_text(TEST_DESIGN.replace("\"fields\":[]", "\"fields\":[],\"extra\":1"))?; false } catch { PersistenceError.TitleInvalid { .. } => true, _ => false })
         assert (try { let _ = validate_title_design_text(TEST_DESIGN.replace("freemix.title-design", "other"))?; false } catch { PersistenceError.TitleContract { .. } => true, _ => false })
-        assert (try { let _ = validate_title_design_text(TEST_DESIGN.replace("\"schema_version\":118", "\"schema_version\":117"))?; false } catch { PersistenceError.TitleSchema { .. } => true, _ => false })
+        assert (try { let _ = validate_title_design_text(TEST_DESIGN.replace("\"schema_version\":119", "\"schema_version\":118"))?; false } catch { PersistenceError.TitleSchema { .. } => true, _ => false })
         assert (try { let _ = validate_title_design_text(TEST_DESIGN.replace("\"name\":\"Lower Third\"", "\"name\":\"\""))?; false } catch { PersistenceError.TitleInvalid { .. } => true, _ => false })
-        assert (try { let _ = validate_title_template_text(TEST_TEMPLATE.replace("\"schema_version\":118", "\"schema_version\":99"))?; false } catch { PersistenceError.TitleSchema { .. } => true, _ => false })
+        assert (try { let _ = validate_title_template_text(TEST_TEMPLATE.replace("\"schema_version\":119", "\"schema_version\":99"))?; false } catch { PersistenceError.TitleSchema { .. } => true, _ => false })
         assert (try { let _ = validate_title_template_text(TEST_TEMPLATE.replace("\"fonts\":[]", "\"fonts\":[{\"family\":\"F\",\"asset_uri\":\"file:///etc/passwd\"}]"))?; false } catch { PersistenceError.InvalidRecord { .. } => true, _ => false })
         assert (try { let _ = validate_title_template_text(TEST_TEMPLATE.replace("\"template\"", "\"unknown\":1,\"template\""))?; false } catch { PersistenceError.TitleInvalid { .. } => true, _ => false })
         assert validate_title_template_text(TEST_TEMPLATE.replace("\"fonts\":[]", "\"fonts\":[{\"family\":\"Inter\",\"asset_uri\":\"asset://fonts/Inter.ttf\"}]"))?.name == "Lower Third"

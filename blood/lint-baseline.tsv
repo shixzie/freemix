@@ -3016,10 +3016,10 @@
 1	needless_clone	apps/freemix-cli/agent_reach_tests.blood	freemix_cli_main.reach_gap
 1	needless_clone	apps/freemix-cli/agent_station.blood	freemix_cli_main.agent_station_specs
 1	needless_clone	apps/freemix-cli/args.blood	freemix_cli_main.parse_frames
-2	needless_clone	apps/freemix-cli/cli_tests.blood	freemix_cli_main.cli: demo end to end creates schema-118 bundle and valid P6 PPM
+2	needless_clone	apps/freemix-cli/cli_tests.blood	freemix_cli_main.cli: demo end to end creates a bundle of the current schema and valid P6 PPM
 1	needless_clone	apps/freemix-cli/cli_tests.blood	freemix_cli_main.cli: demo supports PNG output extension
 2	needless_clone	apps/freemix-cli/cli_tests.blood	freemix_cli_main.cli: fade with explicit frames completes transition and persists
-2	needless_clone	apps/freemix-cli/cli_tests.blood	freemix_cli_main.cli: new creates four-input simulated schema-118 bundle and human status
+2	needless_clone	apps/freemix-cli/cli_tests.blood	freemix_cli_main.cli: new creates four-input simulated bundle of the current schema and human status
 1	needless_clone	apps/freemix-cli/cli_tests.blood	freemix_cli_main.cli: rendered bytes reflect Program/Preview switcher state
 1	needless_clone	apps/freemix-cli/cli_tests.blood	freemix_cli_main.cli: second demo on an existing bundle refuses cleanly and preserves bundle
 7	needless_clone	apps/freemix-cli/intercom_desk.blood	freemix_cli_main.monitor_text
@@ -3160,7 +3160,7 @@
 2	needless_clone	apps/freemixd/bundle.blood	freemixd_main.default_demo_project
 3	needless_clone	apps/freemixd/bundle.blood	freemixd_main.ensure_daemon_bundle
 4	needless_clone	apps/freemixd/bundle_tests.blood	freemixd_main.bun_options
-1	needless_clone	apps/freemixd/bundle_tests.blood	freemixd_main.bundle: bootstrap creates schema 118 four-input project and preserves existing edits
+1	needless_clone	apps/freemixd/bundle_tests.blood	freemixd_main.bundle: bootstrap creates a four-input project of the current schema and preserves existing edits
 3	needless_clone	apps/freemixd/bundle_tests.blood	freemixd_main.bundle: recovered authority checkpoint persists program preview and revision across restart
 15	needless_clone	apps/freemixd/daemon_tests.blood	freemixd_main.daemon: loopback HTTP ControlApi mutates real authority and persists on maintenance checkpoint
 5	needless_clone	apps/freemixd/daemon_tests.blood	freemixd_main.daemon_options
@@ -3956,7 +3956,7 @@
 3	needless_clone	pkgs/persistence/autosave_tests.blood	freemix.persistence.autosave: generations increment, rotate with retention, and never overwrite project.json
 2	needless_clone	pkgs/persistence/autosave_tests.blood	freemix.persistence.autosave: recovery picks newest valid matching project and reports skipped generations
 1	needless_clone	pkgs/persistence/bundle_tests.blood	freemix.persistence.bundle: property save/load preserves canonical project for seeded generated names
-1	needless_clone	pkgs/persistence/bundle_tests.blood	freemix.persistence.bundle: save and load round-trip the exact ProjectDocument with schema 118
+1	needless_clone	pkgs/persistence/bundle_tests.blood	freemix.persistence.bundle: save and load round-trip the exact ProjectDocument with the current schema
 1	needless_clone	pkgs/persistence/bundle_tests.blood	freemix.persistence.bundle: unsupported schema, malformed JSON, oversized manifest, and invalid project are refused
 2	needless_clone	pkgs/persistence/journal.blood	freemix.persistence.accepted_mutation
 1	needless_clone	pkgs/persistence/journal.blood	freemix.persistence.append_scanned_record
@@ -4692,7 +4692,7 @@
 1	redundant_self_copy	apps/freemix-studio/mixerdesk.blood	freemix_studio_main.mixer_heard_words
 1	redundant_self_copy	apps/freemix-studio/mixerdesk.blood	freemix_studio_main.mixer_share_words
 1	redundant_self_copy	apps/freemix-verify/studio_bundle_tests.blood	freemix_verify.sbt_bits
-1	redundant_self_copy	apps/freemixd/bundle_tests.blood	freemixd_main.bundle: bootstrap creates schema 118 four-input project and preserves existing edits
+1	redundant_self_copy	apps/freemixd/bundle_tests.blood	freemixd_main.bundle: bootstrap creates a four-input project of the current schema and preserves existing edits
 1	redundant_self_copy	apps/freemixd/bundle_tests.blood	freemixd_main.bundle: recovered authority checkpoint persists program preview and revision across restart
 1	redundant_self_copy	apps/freemixd/daemon_tests.blood	freemixd_main.daemon: loopback HTTP ControlApi mutates real authority and persists on maintenance checkpoint
 7	redundant_self_copy	apps/freemixd/options.blood	freemixd_main.resolve_serve

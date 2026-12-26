@@ -8,8 +8,8 @@ What each feature has proven, and what it lacks, is in the
 | | |
 |---|---|
 | Language | Blood `0.0.23`, a pre-alpha compiler. This is the only place in this document that names the version |
-| Wire protocol | 2.200 |
-| Project and preset schema | 118 |
+| Wire protocol | 2.201 |
+| Project and preset schema | 119 |
 | Built and tested on | Linux x64 only |
 
 ---
@@ -242,7 +242,7 @@ A `.freemix` project is a directory:
 
 ```text
 show.freemix/
-  project.json          the saved state, schema 118
+  project.json          the saved state, schema 119
   journal/journal.log   changes and receipts since then
   autosave/  assets/  titles/
 ```

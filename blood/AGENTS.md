@@ -77,6 +77,23 @@ If you have a checkout of Blood's own source, use it as a READ ONLY reference (n
 - The `http` server drives a listener itself (io_uring) when the network layer gives it a socket number. A layer that adds something above the socket, such as `SecureNet` with TLS, must answer `.None` from `native_fd`, or the server reads and writes past it in plain text.
 - `std.fs.Stat` holds the number of links (`nlink`), so a grant taken from a file before a link to it is made no longer equals the file.
 
+## While protocol 2.201 is open
+
+Protocol 2.201 and project schema 119 were raised once, for several parts that land one after the other. The list is open until the coordinator writes
+"2.201 CLOSED"; no build leaves the tree before that. The names that each part may use on the wire and in saved files are kept by the coordinator in
+`sbx/ready/g3-wasm.2201.md`; the wire and the project are JSON, so there are names to reserve and no numbers.
+
+1. Do not touch either number, in code, in a test or in a document. A test that needs one takes `CURRENT_PROTOCOL_VERSION` or `CURRENT_SCHEMA_VERSION`.
+2. Use the reserved names. For another one, enter it in that table first.
+3. Only add: new messages, new enum values, new fields that have a default. A changed limit or meaning, or a removed field, goes into the table marked CHANGED.
+4. Put new rows at the end of the lists in `messages`, `client_json`, `server_json` and `codec` of `pkgs/protocol`.
+5. Bring a test of the exact text on the wire or in the file, one refused bad value, and one sentence for the section "Protocol 2.201" of
+   `docs/spec/server-client-protocol.md`.
+6. Protocol 2.200 and schema 118 are refused with both numbers named. No migration, no fixtures of older versions.
+7. Two builds can both say 2.201 and differ. Test daemon, command line and Studio from one tree.
+
+After the freeze this section goes, and the next change on the wire or in the project raises the numbers again.
+
 ## `package.blood` cheat sheet (verified against authority checker)
 
 Minimal package:

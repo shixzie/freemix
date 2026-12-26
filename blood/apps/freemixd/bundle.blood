@@ -40,7 +40,7 @@ pub fn authority_error_message(error: freemix.ingress.AuthorityError) -> str {
     }
 }
 
-/// Builds the deterministic four-input default show project (schema 118).
+/// Builds the deterministic four-input default show project.
 pub fn default_demo_project() -> freemix.model.Project fails { BootError } {
     let base = try {
         freemix.model.Project.new(freemix.types.ProjectId { value: 1u64 }, "FreeMix Show")?

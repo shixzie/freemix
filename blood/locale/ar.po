@@ -1973,9 +1973,9 @@ msgctxt "cli.b18870e3a9ef"
 msgid "A local shortcut-run is a rehearsal and saves nothing. Cues, scripts and media need freemixd."
 msgstr "تشغيل shortcut-run محليًا تجربة ولا يحفظ شيئًا. تحتاج الإشارات والنصوص البرمجية والوسائط إلى freemixd."
 
-msgctxt "cli.ce04973c5349"
-msgid "Create a fresh .freemix bundle with a four-input simulated show (schema 118)."
-msgstr "ينشئ مجلد .freemix جديدًا بعرض محاكى من أربعة مدخلات (المخطط 118)."
+msgctxt "cli.02aff765cef6"
+msgid "Create a fresh .freemix bundle with a four-input simulated show."
+msgstr "ينشئ مجلد .freemix جديدًا بعرض محاكى من أربعة مدخلات."
 
 msgctxt "cli.f9fc96a9e8e3"
 msgid "Print show, revision, Program/Preview inputs, inputs table and recording summary."

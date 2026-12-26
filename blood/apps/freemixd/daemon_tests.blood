@@ -174,7 +174,7 @@ test "daemon: loopback HTTP ControlApi mutates real authority and persists on ma
             }
             let manifest_text = std.sys.Fs.read_text("show.freemix/project.json")?
             let doc = std.json.decode<freemix.model.ProjectDocument>(manifest_text)?
-            assert doc.schema_version == 118u64
+            assert doc.schema_version == 119u64
             match doc.project.main_mix.clone() {
                 .Some(mix) => {
                     assert mix.desired_program.value == 3u64

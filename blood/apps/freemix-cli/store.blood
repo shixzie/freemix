@@ -4,7 +4,7 @@ namespace freemix_cli_main
 //
 // A `.freemix` bundle is the single source of truth across separate CLI
 // processes:
-//   * `<bundle>/project.json` is the exact schema-118 `ProjectDocument`
+//   * `<bundle>/project.json` is the exact current `ProjectDocument`
 //     written atomically by `save_project_bundle`. Its `main_mix` field is
 //     synced from the engine's committed Program/Preview after every accepted
 //     command, exactly like the Rust CLI's `save_engine`.
@@ -89,7 +89,7 @@ pub fn preview_value(show: freemix.engine.ShowState) -> u64 {
 /// Input 1..4 all generate deterministic BT.709 bars/marker/counter frames.
 /// Main Program starts on Input 1 and Preview on Input 3, so the canonical
 /// `preview 2` -> `cut` (Program 2) -> `preview 3` -> `fade 4` sequence has
-/// explicit distinct targets. Project schema is 118.
+/// explicit distinct targets.
 pub fn default_project(name: str) -> freemix.model.Project fails { CliFailure } {
     let project = try {
         freemix.model.Project.new(freemix.types.ProjectId { value: 1u64 }, name.clone())?

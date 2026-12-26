@@ -132,7 +132,7 @@ test "store: preset paths and kind helpers" {
     assert PresetKind.Grade.store_dir() == "grade"
     assert PresetKind.Grade.max_file_bytes() == MAX_PRESET_FILE_BYTES
     assert PresetKind.ShortcutSet.max_file_bytes() == MAX_SHORTCUT_SET_FILE_BYTES
-    assert PRESET_FORMAT_VERSION == 118 && PRESET_SCHEMA_VERSION == 118
+    assert PRESET_FORMAT_VERSION == 119 && PRESET_SCHEMA_VERSION == 119
 }
 
 test "store: save, load, list, overwrite, and remove presets under MemFs" {
@@ -147,7 +147,7 @@ test "store: save, load, list, overwrite, and remove presets under MemFs" {
         assert preset_exists(root, PresetKind.Grade, "Warm")?
         assert load_grade_preset(root, "Warm")? == grade
         let stored_text = std.sys.Fs.read_text(grade_path)?
-        assert stored_text.contains("\"schema_version\": 118")
+        assert stored_text.contains("\"schema_version\": 119")
         assert stored_text.contains("\"kind\": \"grade\"")
 
         let motion_path = save_animation_preset(root, "Slide", motion.clone())?
@@ -299,7 +299,7 @@ test "preset: generic dispatch reports unknown kinds, newer schemas, and malform
     }
     assert as_wrong
     let unknown = try {
-        let _ = decode_preset_document("{\"schema_version\": 118, \"kind\": \"weird\", \"name\": \"x\"}")?
+        let _ = decode_preset_document("{\"schema_version\": 119, \"kind\": \"weird\", \"name\": \"x\"}")?
         false
     } catch {
         PresetError.UnknownKind { found } => found == "weird"
@@ -307,18 +307,18 @@ test "preset: generic dispatch reports unknown kinds, newer schemas, and malform
     }
     assert unknown
     let newer = try {
-        let _ = decode_preset_document("{\"schema_version\": 119, \"kind\": \"grade\"}")?
+        let _ = decode_preset_document("{\"schema_version\": 120, \"kind\": \"grade\"}")?
         false
     } catch {
-        PresetError.UnsupportedSchema { found, supported } => found == 119 && supported == 118
+        PresetError.UnsupportedSchema { found, supported } => found == 120 && supported == 119
         _ => false
     }
     assert newer
     let older = try {
-        let _ = decode_preset_document("{\"schema_version\": 117, \"kind\": \"grade\"}")?
+        let _ = decode_preset_document("{\"schema_version\": 118, \"kind\": \"grade\"}")?
         false
     } catch {
-        PresetError.UnsupportedSchema { found, .. } => found == 117
+        PresetError.UnsupportedSchema { found, .. } => found == 118
         _ => false
     }
     assert older

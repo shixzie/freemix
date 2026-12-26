@@ -28,7 +28,7 @@ priv fn t_cube_rejects(source: str) -> bool {
 
 priv fn t_grade_fixture() -> str {
     """
-    {"schema_version": 118, "kind": "grade", "name": "Warm",
+    {"schema_version": 119, "kind": "grade", "name": "Warm",
      "grade": {"enabled": true, "white_balance": {"temperature": 0, "tint": 0},
       "exposure_millistops": 0, "contrast": {"amount": 0, "pivot_bp": 5000},
       "saturation_permille": 1300,
@@ -51,7 +51,7 @@ test "grade: fixture matching source schema keys decodes and round-trips" {
     assert preset.grade == t_grade_warm()
     preset.grade.validate()?
     let encoded = encode_grade_preset_file(preset.clone())?
-    assert encoded.starts_with("{\n  \"schema_version\": 118,")
+    assert encoded.starts_with("{\n  \"schema_version\": 119,")
     assert encoded.contains("\"kind\": \"grade\"")
     assert encoded.contains("\"saturation_permille\": 1300")
     assert encoded.ends_with("\n")
@@ -379,12 +379,12 @@ test "grade: preset files validate names, LUT shapes, and strict envelope" {
     assert decode_grade_preset_file(sibling_text)? == sibling
 
     // Strict envelope refusals.
-    let schema_bad = text.replace("\"schema_version\": 118", "\"schema_version\": 117")
+    let schema_bad = text.replace("\"schema_version\": 119", "\"schema_version\": 118")
     let schema_refused = try {
         let _ = decode_grade_preset_file(schema_bad)?
         false
     } catch {
-        PresetError.UnsupportedSchema { found, supported } => found == 117 && supported == 118
+        PresetError.UnsupportedSchema { found, supported } => found == 118 && supported == 119
         _ => false
     }
     assert schema_refused
@@ -408,13 +408,13 @@ test "grade: preset files validate names, LUT shapes, and strict envelope" {
     assert (try { let _ = encode_grade_preset_file(long_preset)?; false } catch { _ => true })
 
     // Use a direct compact document instead of fragile pretty replacement.
-    let lut_both = "{\"schema_version\": 118, \"kind\": \"grade\", \"name\": \"Warm\", \"grade\": ${grade_to_compact_json(t_grade_warm())}, \"lut\": {\"name\": \"Invert\", \"strength_permille\": 600, \"cube\": \"TITLE \\\"I\\\"\\nLUT_1D_SIZE 2\\n0 0 0\\n1 1 1\", \"file\": \"x.cube\"}}"
+    let lut_both = "{\"schema_version\": 119, \"kind\": \"grade\", \"name\": \"Warm\", \"grade\": ${grade_to_compact_json(t_grade_warm())}, \"lut\": {\"name\": \"Invert\", \"strength_permille\": 600, \"cube\": \"TITLE \\\"I\\\"\\nLUT_1D_SIZE 2\\n0 0 0\\n1 1 1\", \"file\": \"x.cube\"}}"
     assert (try { let _ = decode_grade_preset_file(lut_both)?; false } catch { _ => true })
-    let lut_neither = "{\"schema_version\": 118, \"kind\": \"grade\", \"name\": \"Warm\", \"grade\": ${grade_to_compact_json(t_grade_warm())}, \"lut\": {\"name\": \"Invert\", \"strength_permille\": 600}}"
+    let lut_neither = "{\"schema_version\": 119, \"kind\": \"grade\", \"name\": \"Warm\", \"grade\": ${grade_to_compact_json(t_grade_warm())}, \"lut\": {\"name\": \"Invert\", \"strength_permille\": 600}}"
     assert (try { let _ = decode_grade_preset_file(lut_neither)?; false } catch { _ => true })
-    let lut_escape = "{\"schema_version\": 118, \"kind\": \"grade\", \"name\": \"Warm\", \"grade\": ${grade_to_compact_json(t_grade_warm())}, \"lut\": {\"name\": \"Invert\", \"strength_permille\": 600, \"file\": \"../escape.cube\"}}"
+    let lut_escape = "{\"schema_version\": 119, \"kind\": \"grade\", \"name\": \"Warm\", \"grade\": ${grade_to_compact_json(t_grade_warm())}, \"lut\": {\"name\": \"Invert\", \"strength_permille\": 600, \"file\": \"../escape.cube\"}}"
     assert (try { let _ = decode_grade_preset_file(lut_escape)?; false } catch { _ => true })
-    let lut_bad_cube = "{\"schema_version\": 118, \"kind\": \"grade\", \"name\": \"Warm\", \"grade\": ${grade_to_compact_json(t_grade_warm())}, \"lut\": {\"name\": \"Invert\", \"strength_permille\": 600, \"cube\": \"LUT_3D_SIZE 9\"}}"
+    let lut_bad_cube = "{\"schema_version\": 119, \"kind\": \"grade\", \"name\": \"Warm\", \"grade\": ${grade_to_compact_json(t_grade_warm())}, \"lut\": {\"name\": \"Invert\", \"strength_permille\": 600, \"cube\": \"LUT_3D_SIZE 9\"}}"
     assert (try { let _ = decode_grade_preset_file(lut_bad_cube)?; false } catch { _ => true })
 
     // Large embedded LUT is refused.

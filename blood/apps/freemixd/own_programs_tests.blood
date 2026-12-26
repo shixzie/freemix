@@ -18,5 +18,5 @@ test "install: the daemon names every wire it shares with a helper" {
     let names: Vec<str> = []
     for wire in answer.wires { names.push(wire.0.clone()) }
     assert names == ["protocol", "schema", "desktop-bridge", "browser-wire", "plugin-ipc", "relay"].to_vec()
-    assert answer.wires[0].1 == "2.200" && answer.wires[1].1 == "118"
+    assert answer.wires[0].1 == freemix.protocol.CURRENT_PROTOCOL_VERSION.text() && answer.wires[1].1 == "${freemix.model.CURRENT_SCHEMA_VERSION}"
 }

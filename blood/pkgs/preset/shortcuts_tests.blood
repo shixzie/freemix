@@ -2,7 +2,7 @@ namespace freemix.preset
 
 priv fn t_shortcut_fixture() -> str {
     """
-    {"schema_version": 118, "kind": "shortcut_set", "name": "Studio A",
+    {"schema_version": 119, "kind": "shortcut_set", "name": "Studio A",
      "shortcuts": [
        {"name": "Intro", "enabled": true,
         "key": {"key": "F9", "command": false, "shift": true, "alt": false,
@@ -144,7 +144,7 @@ test "shortcuts: fixture matching source schema keys decodes and round-trips" {
     assert set.name == "Studio A"
     assert set.shortcuts.len() == 3
     let encoded = encode_shortcut_set_file(set.clone())?
-    assert encoded.starts_with("{\n  \"schema_version\": 118,")
+    assert encoded.starts_with("{\n  \"schema_version\": 119,")
     assert encoded.contains("\"kind\": \"shortcut_set\"")
     assert encoded.contains("\"name\": \"Studio A\"")
     assert encoded.contains("\"key\": \"F9\"")
@@ -164,12 +164,12 @@ test "shortcuts: fixture matching source schema keys decodes and round-trips" {
 test "shortcuts: strict envelope, action, key, and set validation" {
     let set = t_shortcut_sample()
     let text = encode_shortcut_set_file(set.clone())?
-    let schema_bad = text.replace("\"schema_version\": 118", "\"schema_version\": 1")
+    let schema_bad = text.replace("\"schema_version\": 119", "\"schema_version\": 1")
     let schema_refused = try {
         let _ = decode_shortcut_set_file(schema_bad)?
         false
     } catch {
-        PresetError.UnsupportedSchema { found, supported } => found == 1 && supported == 118
+        PresetError.UnsupportedSchema { found, supported } => found == 1 && supported == 119
         _ => false
     }
     assert schema_refused
@@ -185,7 +185,7 @@ test "shortcuts: strict envelope, action, key, and set validation" {
     // Pretty output places enabled on its own line; add the field right after the kind tag instead.
     let extra_root = text.replace("\"kind\": \"shortcut_set\"", "\"kind\": \"shortcut_set\", \"id\": 2")
     assert (try { let _ = decode_shortcut_set_file(extra_root)?; false } catch { _ => true })
-    let nested = "{\"schema_version\": 118, \"kind\": \"shortcut_set\", \"name\": \"S\", \"shortcuts\": [{\"name\": \"A\", \"enabled\": true, \"key\": {\"key\": \"K\", \"command\": true, \"shift\": false, \"alt\": false, \"then\": {\"key\": \"1\", \"command\": false, \"shift\": false, \"alt\": false, \"then\": null}, \"scope\": null}, \"osc\": null, \"action\": \"script:1\"}]}"
+    let nested = "{\"schema_version\": 119, \"kind\": \"shortcut_set\", \"name\": \"S\", \"shortcuts\": [{\"name\": \"A\", \"enabled\": true, \"key\": {\"key\": \"K\", \"command\": true, \"shift\": false, \"alt\": false, \"then\": {\"key\": \"1\", \"command\": false, \"shift\": false, \"alt\": false, \"then\": null}, \"scope\": null}, \"osc\": null, \"action\": \"script:1\"}]}"
     assert (try { let _ = decode_shortcut_set_file(nested)?; false } catch { _ => true })
 
     for action in ["cue:0:stop", "actions:wait.100", "macro:1", "script:x"] {

@@ -287,7 +287,7 @@ test "wasm scripts: a project without modules is encoded as before" {
         before.script_resume = freemix.engine.saved_script_runs(core.show(), core.script_grants, core.script_held)
         let now = authority_project(core, core.show())
         assert std.json.encode(now) == std.json.encode(before) && now.script_resume.len() == 1
-        assert now.schema_version == 118 && now.script_run == freemix.model.default_script_run_state()
+        assert now.schema_version == 119 && now.script_run == freemix.model.default_script_run_state()
         // Neither does a plain question on the wire look any different.
         assert std.json.encode(freemix.protocol.ScriptDeskRequest { request_id: "q" }) == "{\"request_id\":\"q\",\"script\":null,\"page\":0}"
         // Text scripts have the same log.

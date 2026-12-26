@@ -34,7 +34,7 @@ into control messages.
    replacement, restore, log compaction, or engine identity change forces a
    snapshot and a new cursor.
 
-The current Protocol 2.130 implementation uses bounded newline-delimited raw TCP.
+The implementation uses bounded newline-delimited raw TCP.
 Studio keeps one expected heartbeat sequence and waits for its matching
 acknowledgement within the bounded peer wait. EOF, timeout, wrong server
 identity, or wrong sequence enters the existing reconnect backoff. The server
@@ -5443,6 +5443,14 @@ implementation).
   what that service publishes. The alert page carries `past`: up to 100 alerts
   of earlier runs, when the station has an alert file.
 - 2.199 is refused.
+
+Protocol 2.201 is open: it collects the parts that missed 2.200 (Blood
+implementation). Each part adds its sentence here when it lands.
+
+- Project and preset files are at schema 119. A file of another schema is
+  refused with both numbers named, also when it holds a word that this version
+  does not know.
+- 2.200 is refused.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

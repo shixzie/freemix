@@ -78,7 +78,7 @@ priv fn value_nonzero_id(value: std.json.Value) -> bool {
 }
 
 /// Strictly validates one `.fmdesign` JSON document: exact contract
-/// `freemix.title-design`, schema 118, bounded name, positive dimensions,
+/// `freemix.title-design`, the current schema, bounded name, positive dimensions,
 /// `#rrggbbaa` background, array/object shapes for fields/nodes/roots/children/
 /// animation, and unknown top-level keys refused.
 pub fn validate_title_design_text(source: str) -> TitleDocumentInfo fails { PersistenceError } {
@@ -114,7 +114,7 @@ pub fn validate_title_design_text(source: str) -> TitleDocumentInfo fails { Pers
     TitleDocumentInfo { name: doc.name.clone(), width: doc.width, height: doc.height, bytes: source.len() }
 }
 
-/// Strictly validates one stored `.fmtitle` JSON document: schema 118 and a
+/// Strictly validates one stored `.fmtitle` JSON document: the current schema and a
 /// `template` object with a bounded name, positive dimensions, `#rrggbbaa`
 /// background, fields/elements arrays and animation object; `fonts` and
 /// `clocks` must be arrays; font asset URIs must be strict `asset://` keys.

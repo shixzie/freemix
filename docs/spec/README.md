@@ -11,8 +11,8 @@ Implementation language: Blood (the tree under `blood/`)
 >
 > - [server-client-protocol.md](server-client-protocol.md) describes an earlier
 >   implementation in its details. At the last count 250 of the 696 field and
->   message names in it do not occur in the code, and it calls 2.130 the current
->   version. The code speaks 2.200, and `blood/pkgs/protocol` decides.
+>   message names in it do not occur in the code, and it describes older
+>   versions as current. The code speaks 2.201, and `blood/pkgs/protocol` decides.
 > - [feature-parity.md](feature-parity.md) is the list of requirements. It does not
 >   say what works. The [ledger](../../blood/roadmap.toml) does.
 
@@ -89,9 +89,9 @@ Faults known on the present tree:
 | Agents | MCP with two tools, `search` and `execute` (Code Mode), in `freemix-cli mcp` | Works on Linux |
 | Codecs and containers | FFmpeg as child processes | Works on Linux |
 | Network media | OMT with VMX, WebRTC, RTMP ingest and SIP written in Blood; SRT and the rest through FFmpeg | Works on Linux |
-| Control protocol | Version 2.200: commands and ordered events; no other version is accepted | In use |
+| Control protocol | Version 2.201: commands and ordered events; no other version is accepted | In use |
 | State | One writer, revisions that only grow, snapshots for clients | In use |
-| Projects | A `.freemix` folder at schema 118 with a journal | In use |
+| Projects | A `.freemix` folder at schema 119 with a journal | In use |
 | Scripts | WebAssembly in an interpreter with fuel, memory and size limits | Works on Linux |
 | Plugins | Separate processes; native plugins are trusted code | Stereo audio only |
 

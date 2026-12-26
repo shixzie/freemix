@@ -7,7 +7,7 @@ feature surface.
 ## Current development
 
 - `freemixd` owns the production: the show, the mixers, recording, streaming
-  and the control protocol (currently 2.200, project schema 118).
+  and the control protocol (currently 2.201, project schema 119).
 - `freemix-studio` supervises or connects to the daemon.
 - `freemix-cli` runs simulated shows, controls a daemon remotely, and is the
   MCP server for agents (two tools, `search` and `execute`).

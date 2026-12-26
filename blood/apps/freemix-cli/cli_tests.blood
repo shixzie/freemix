@@ -32,7 +32,7 @@ priv fn assert_png(bytes: Vec<u8>) {
     assert bytes[7] == 0x0au8
 }
 
-test "cli: demo end to end creates schema-118 bundle and valid P6 PPM" {
+test "cli: demo end to end creates a bundle of the current schema and valid P6 PPM" {
     provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let out = run_cli(["demo", "demo.freemix", "program.ppm"].to_vec())
         assert out.exit_code == 0u8
@@ -43,11 +43,11 @@ test "cli: demo end to end creates schema-118 bundle and valid P6 PPM" {
 
         assert std.sys.Fs.exists("demo.freemix/project.json")?
         let raw = std.sys.Fs.read_text("demo.freemix/project.json")?
-        assert raw.contains("\"schema_version\":118")
+        assert raw.contains("\"schema_version\":119")
         assert raw.contains("\"project\"")
         let doc = std.json.decode<freemix.model.ProjectDocument>(raw)?
-        assert doc.schema_version == 118u64
-        assert doc.project.schema_version == 118u64
+        assert doc.schema_version == 119u64
+        assert doc.project.schema_version == 119u64
         assert doc.project.name == "FreeMix MVP Demo"
         assert doc.project.inputs.len() == 4u64
         match doc.project.main_mix {
@@ -62,7 +62,7 @@ test "cli: demo end to end creates schema-118 bundle and valid P6 PPM" {
         assert session.revision == 4u64
         assert program_value(session.show.clone()) == 3u64
         assert preview_value(session.show.clone()) == 2u64
-        assert session.project.schema_version == 118u64
+        assert session.project.schema_version == 119u64
 
         let ppm = read_bytes("program.ppm")?
         assert_ppm(ppm, 640u64, 360u64)?
@@ -114,13 +114,13 @@ test "cli: demo supports PNG output extension" {
     }
 }
 
-test "cli: new creates four-input simulated schema-118 bundle and human status" {
+test "cli: new creates four-input simulated bundle of the current schema and human status" {
     provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let out = run_cli(["new", "studio.freemix"].to_vec())
         assert out.exit_code == 0u8
         assert out.stderr == ""
-        assert out.stdout.contains("created bundle studio.freemix inputs=4 schema_version=118")
-        assert out.stdout.contains("project_id=1 show=\"FreeMix Show\" schema_version=118 revision=0 frame=0")
+        assert out.stdout.contains("created bundle studio.freemix inputs=4 schema_version=119")
+        assert out.stdout.contains("project_id=1 show=\"FreeMix Show\" schema_version=119 revision=0 frame=0")
         assert out.stdout.contains("program=1 name=\"Input 1\" preview=3 name=\"Input 3\"")
         assert out.stdout.contains("inputs=4 recording=[false,false] overlays=0")
         assert out.stdout.contains("input id=1 name=\"Input 1\" kind=simulated-bars")
@@ -128,7 +128,7 @@ test "cli: new creates four-input simulated schema-118 bundle and human status" 
 
         let raw = std.sys.Fs.read_text("studio.freemix/project.json")?
         let doc = std.json.decode<freemix.model.ProjectDocument>(raw)?
-        assert doc.schema_version == 118u64
+        assert doc.schema_version == 119u64
         assert doc.project.inputs.len() == 4u64
         let session = load_session("studio.freemix")?
         assert session.revision == 0u64
@@ -138,7 +138,24 @@ test "cli: new creates four-input simulated schema-118 bundle and human status" 
         let status = run_cli(["status", "studio.freemix"].to_vec())
         assert status.exit_code == 0u8
         assert status.stdout.contains("program=1 name=\"Input 1\" preview=3 name=\"Input 3\"")
-        assert status.stdout.contains("schema_version=118 revision=0")
+        assert status.stdout.contains("schema_version=119 revision=0")
+    }
+}
+
+test "cli: a project of another schema is refused with both numbers and stays as it is" {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
+        assert run_cli(["new", "other.freemix"].to_vec()).exit_code == 0u8
+        let here = freemix.model.CURRENT_SCHEMA_VERSION
+        let raw = std.sys.Fs.read_text("other.freemix/project.json")?
+        for found in [here - 1, here + 1] {
+            let text = raw.replace("\"schema_version\":${here}", "\"schema_version\":${found}")
+            std.sys.Fs.write("other.freemix/project.json", std.bytes.of_str(text))?
+            for words in [["status", "other.freemix"].to_vec(), ["cut", "other.freemix"].to_vec()] {
+                let out = run_cli(words)
+                assert out.exit_code == 1u8 && out.stderr.contains("project schema ${found} is unsupported; expected ${here}")
+                assert std.sys.Fs.read_text("other.freemix/project.json")? == text
+            }
+        }
     }
 }
 
@@ -174,7 +191,7 @@ test "cli: status --json decodes CliStatus with defaults and inputs table" {
         let status = std.json.decode<CliStatus>(out.stdout.clone())?
         assert status.name == "FreeMix Show"
         assert status.project_id == 1u64
-        assert status.schema_version == 118u64
+        assert status.schema_version == 119u64
         assert status.revision == 0u64
         assert status.frame == 0u64
         assert status.program == 1u64

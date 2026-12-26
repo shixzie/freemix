@@ -149,7 +149,7 @@ pub fn default_recording_desired() -> Vec<bool> {
     [false, false].to_vec()
 }
 
-/// Persisted project document (schema 118).
+/// Persisted project document.
 @derive(Eq, Show, std.Default, std.Json)
 pub struct Project {
     pub schema_version: u64 = CURRENT_SCHEMA_VERSION
