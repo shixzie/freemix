@@ -54,7 +54,8 @@ data_feeds.sh	-	postgresql,sqlite3,python3-openpyxl,libreoffice-calc,ngircd,open
 data_daemon.sh	freemixd,freemix-cli	postgresql,sqlite3,python3-openpyxl,libreoffice-calc,ngircd,openssl,iproute2	180	GX-004	data-feeds	check	-
 vmix_compat.sh	freemix-vmix-probe	node,companion-module-studiocoast-vmix	50	RC-009	vmix	check	-
 vmix_daemon.sh	freemixd,freemix-cli	node,companion-module-studiocoast-vmix	70	RC-009	vmix	check	-
-wasm_daemon.sh	freemixd,freemix-cli	clang,lld	130	RC-011	scripts	check	-
+wasm_daemon.sh	freemixd,freemix-cli	clang,lld	30	RC-011	scripts	check	-
+wasm_load.sh	freemixd,freemix-cli	clang,lld	40	RC-011	scripts	check	quiet
 wasm_scripts.sh	-	clang,lld	30	RC-011	scripts	check	-
 wasm_spec.sh	-	wabt	30	RC-011	scripts	survey	-
 wasm_compilers.sh	-	clang,lld,wabt,nodejs,npm	30	RC-011	scripts	survey	-

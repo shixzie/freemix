@@ -1,10 +1,12 @@
-"""WebAssembly scripts on the real freemixd, driven only through freemix-cli and HTTP. Run by wasm_daemon.sh."""
+"""WebAssembly scripts on the real freemixd, driven only through freemix-cli and HTTP. Run by wasm_daemon.sh.
+
+Only what is right or wrong at any speed: how long a frame takes is judged by wasm_load.py, alone on a machine."""
 import base64, glob, hashlib, json, os, re, secrets, signal, socket, subprocess, sys, threading, time, urllib.request
 from web_daemon import Daemon
 from web_cdp import BIN, WORK, Failed, free_port
 
 MODULES = os.environ["FM_MODULES"]
-TITLE, CUTTER, BOMB, LAPS, SPIN = 11, 12, 13, 15, 21      # script numbers; SPIN and the seven after it
+TITLE, CUTTER, BOMB, LAPS, SPIN = 11, 12, 13, 15, 21      # script numbers; wasm_load.py uses SPIN and the seven after it
 
 
 def passed(text): print("PASS " + text, flush=True)
@@ -317,7 +319,6 @@ def main():
     show = Show("wasm", media=("--sim", "--vmix-http-listen", "127.0.0.1:%d" % ports[0], "--osc-listen", "127.0.0.1:%d" % ports[1]))
     show.vmix, show.osc = ports
     Daemon.make_title(show)
-    rate = show.status()["frame_rate_num"] / show.status()["frame_rate_den"]
 
     # Rights.
     before = show.status()["revision"]
@@ -335,22 +336,21 @@ def main():
     show.until("the title shows the computed text", lambda: "Lap 1:23.4" in show.cli("agent", "call", "titles.get", '{"title":"5"}', "--control", "127.0.0.1:%d" % show.control, "--grant", "graphics-read"))
     passed("a module writes the text it computed into a title: Lap 1:23.4")
 
-    # A cutter, while the second client watches the program.
+    # A cutter, while the second client watches the program. Cuts that it saw one revision apart are in the order of the module.
     show.script("script", "create", "--wasm", module("cutter"), str(CUTTER), "Cutter", "--as-admin")
     watcher = Watcher(show)
     show.script("script", "run", str(CUTTER))
-    time.sleep(3)
+    steps = lambda: [(a[1], b[1]) for a, b in zip(watcher.seen, watcher.seen[1:]) if b[2] == a[2] + 1 and a[1] != b[1]]
+    show.until("the second client sees six cuts", lambda: len(steps()) >= 6, 60)
     show.script("script", "stop", str(CUTTER))
-    seen = watcher.end()
-    cuts = [b[1] for a, b in zip(seen, seen[1:]) if a[1] != b[1]]
-    expect(len(cuts) >= 3 * rate / 5 * 0.6, "the second client saw only %d cuts" % len(cuts))
-    expect(all(b == a % 3 + 1 for a, b in zip(cuts, cuts[1:])) or len(cuts) < 3 * rate / 5 * 0.95, "the cuts are out of order: %s" % cuts[:20])
+    watcher.end()
+    expect(all(b == a % 3 + 1 for a, b in steps()), "the cuts are out of order: %s" % steps()[:20])
     settled = show.status()["realized_program"]
     time.sleep(0.5)
     expect(show.status()["realized_program"] == settled, "a stopped cutter still cuts")
     log = show.log_of(CUTTER)
     expect(log[0][0] == "started" and ("said", "cutter runs") in log and log[-1][0] == "stopped", "log of the cutter: %s" % log[:4])
-    passed("a cutter cuts every 5 frames until it is stopped; the second client saw %d cuts in 3 s at %.4g frames/s" % (len(cuts), rate))
+    passed("a cutter cuts from input to input until it is stopped; the second client saw %d cuts one after the other" % len(steps()))
 
     # The memory bomb.
     show.script("script", "create", "--wasm", module("bomb"), str(BOMB), "Bomb")
@@ -360,27 +360,13 @@ def main():
     expect(("said", "pages 16") in log and log[-1][0] == "failed" and "out of bounds" in log[-1][1], "log of the bomb: %s" % log)
     passed("a memory bomb gets 16 pages and fails: " + log[-1][1])
 
-    # Eight endless loops against the frame clock.
-    for i in range(8): show.script("script", "create", "--wasm", module("spin"), str(SPIN + i), "Spin %d" % i)
-    time.sleep(256 / rate + 1.5)
-    idle = pace(show, 6)
-    watcher = Watcher(show)
-    for i in range(8): show.script("script", "run", str(SPIN + i))
-    late, end, busy = idle["show.late"], time.monotonic() + 12, {}
-    while time.monotonic() < end:
-        for name, value in pace(show, 0.2).items(): busy[name] = max(busy.get(name, 0), value)
-        # A loop that ended by its budget starts again, so that eight always run.
-        for row in show.asked("scripts")["rows"]:
-            if row["script"] >= SPIN and tag(row["run"]) != "waiting" and tag(row["run"]) != "running": show.script("script", "run", str(row["script"]))
-    watcher.end()
-    print("tick idle: " + figures(idle), flush=True)
-    print("tick with eight endless modules: " + figures(busy), flush=True)
-    expect(busy["show.work_p99"] < busy["show.budget"] / 2, "99 of 100 ticks take less than half a frame")
-    expect(busy["show.work_max"] < busy["show.budget"], "the worst tick fits in a frame")
+    # An endless loop ends by its budget. How it weighs on the frames is wasm_load.py's question.
+    show.script("script", "create", "--wasm", module("spin"), str(SPIN), "Spin")
+    show.script("script", "run", str(SPIN))
+    show.until("the endless loop ends", lambda: show.run_state(SPIN) == "faulted", 60)
     log = show.log_of(SPIN)
-    expect(any(kind == "failed" and "without a wait" in text for kind, text in log), "log of an endless loop: %s" % log)
-    passed("eight endless modules: worst tick %.2f of %.2f ms, and each ends by its budget; slowest read of the second client %.0f ms" % (busy["show.work_max"] / 1000, busy["show.budget"] / 1000, watcher.slowest * 1000))
-    show.script("script", "stop", "all")
+    expect(log[-1][0] == "failed" and "without a wait" in log[-1][1], "log of an endless loop: %s" % log)
+    passed("an endless loop is ended by its budget: " + log[-1][1])
 
     # An agent sees the same, and gets no further than its grant.
     now = show.agent("show.get", {})

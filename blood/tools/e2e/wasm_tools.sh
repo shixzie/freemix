@@ -44,3 +44,13 @@ if len(found) != 1: sys.exit("%s has %d constants named %s" % (sys.argv[1], len(
 open(sys.argv[3], "wb").write(base64.b64decode(found[0], validate=True))
 PY
 }
+
+# wasm_modules NAME...: compiles tools/e2e/wasm/NAME.c into $modules.
+wasm_modules() {
+    modules="$FM_WORK/modules"
+    mkdir -p "$modules"
+    for name in "$@"; do
+        clang-19 --target=wasm32 -O2 -std=c11 -nostdlib -ffreestanding -DTITLE=5 -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast \
+            -Wl,--no-entry -Wl,--strip-all -Wl,-z,stack-size=8192 -o "$modules/$name.wasm" "tools/e2e/wasm/$name.c" || fail "clang compiles $name.c"
+    done
+}

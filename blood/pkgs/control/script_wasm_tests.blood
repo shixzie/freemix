@@ -139,7 +139,7 @@ test "wasm scripts: a module writes a title from text it computed, only for some
     }
 }
 
-test "wasm scripts: an endless loop never holds up the frame clock and ends by its budget" {
+test "wasm scripts: of eight endless loops only four compute on a frame, and each ends by its budget" {
     provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         let core = sw_core()?
         let source = sw_send(mut core, WASM_SPIN)?
@@ -149,25 +149,20 @@ test "wasm scripts: an endless loop never holds up the frame clock and ends by i
             assert sw_do(mut core, .Admin, "run${script}", .RunScript { script })? == "accepted"
         }
         let base = core.revision()
-        let times: Vec<u64> = []
         let frame: u64 = 0
         while (core.show().script_runs.any { row => row.fault.is_none() }) {
             frame += 1
-            let from = std.perf.now_ns()
             let _ = tick_control_in_place(mut core, frame, frame * 33)
-            times.push(std.perf.now_ns() - from)
             assert frame < 1_000
         }
-        // Every run had its 100 parts, four on each frame.
+        // Every run had its 100 parts, four on each frame: that bounds the work of a frame. Its time is tools/e2e/wasm_load.sh's to judge,
+        // in an optimised daemon on a machine of its own.
         assert frame >= 200 && frame < 210
         // Computing alone saves nothing. Each run saved its fault.
         assert core.revision() == base + 8
         for script in 1..=8u64 { assert script_playout_status(core.show(), script, frame) is .Faulted { failure: .InstructionBudget, .. } }
         let log = sw_log(mut core, 3)?
         assert log[0] == "started by admin" && log[1] == "said spinning" && log.len() == 3 && log[2].starts_with("failed script_failed:instructions:1:1: it ran")
-        // Half of a frame at 60 frames a second, with four modules computing.
-        times.sort()
-        assert times[times.len() / 2] < 8_000_000
     }
 }
 
