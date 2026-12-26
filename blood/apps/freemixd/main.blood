@@ -799,7 +799,7 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
         std.sys.Process, std.sys.Env, InputQueue, TimedImageQueue, StingerPasses, TitlePreviewQueue, GradePreviewQueue, LutQueue, DeckQueue, VetDesk, DataFeeds, freemix.live_sink.VolumeSys,
         freemix.server.ShowHost, freemix.server.TitlePreviewHost, freemix.server.ProductionHost, freemix.ptz.PtzDesk, freemix.gateway.TallySource,
         freemix.web_access.WebAccess, freemix.discovery.Discovery, freemix.presenter.Presenter,
-        freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance,
+        freemix.ingress.Editors, DaemonMaintenance,
     } {
     let imports = !files.is_empty() || Admissions.enabled()
     let cameras = !options.ptz.is_empty()

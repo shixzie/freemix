@@ -1,0 +1,16 @@
+namespace freemix.server
+
+test "vmix functions: a list beyond the command budget is refused whole, with one correlated answer" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        let core = ready_core(ServerConfig { command_rate: RateLimit { per_second: 1, burst: 1 }, ..test_config() })?
+        let id = admit_and_activate(mut core, .Operator, .Operator, 0)?
+        let _ = take_outbound(mut core, id)
+        let line = freemix.protocol.encode_client_line(.VmixFunctionsRequest(freemix.protocol.VmixFunctionsRequest {
+            request_id: "two", functions: ["Cut", "Cut"].to_vec() }))?
+        assert dispatch_managed_line(mut core, id, line, 1).outcome is .RateLimited { retryable: true }
+        let answers = take_outbound(mut core, id).lines
+        assert answers.len() == 1
+        assert decode_command_result_line(answers[0]) is .Rejected { id: "two", code: "resource_exhausted", current_revision: 7, retryable: true, .. }
+        assert core.metrics.commands_rate_limited_total == 1 && core.metrics.commands_admitted_total == 0
+    }
+}

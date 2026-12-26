@@ -41,13 +41,7 @@ priv fn dispatch_ptz_control(mut core: ServerCore, index: u64, session: u64,
     caller.web = caller.web || core.sessions[index].web
     let allowed = caller.role.allows_transition()
     let within = core.sessions[index].command_limiter.check(ns_from_ms(now_ms)) is .Allowed
-    if !within && !(allowed && request.command is .Stop { .. }) {
-        core.metrics.commands_rate_limited_total = core.metrics.commands_rate_limited_total.saturating_add(1)
-        let result = rejected_command_result(id, "resource_exhausted", "inbound command rate limit exceeded",
-            revision, true, .Some(.ResourceExhausted))
-        let _ = enqueue_command_result_at(mut core, index, result, now_ms)
-        return dispatch_report(core, session, .RateLimited { retryable: true }, false)
-    }
+    if !within && !(allowed && request.command is .Stop { .. }) { return refuse_over_budget(mut core, index, session, id, now_ms) }
     core.metrics.commands_admitted_total = core.metrics.commands_admitted_total.saturating_add(1)
     // A stop is never held back by a key.
     let change: Option<DeskChange> = if allowed && !(request.command is .Stop { .. }) { desk_change(caller, request.retry_key, "ptz:${std.json.encode(request.command)}") } else { .None }

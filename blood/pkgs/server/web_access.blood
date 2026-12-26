@@ -63,6 +63,42 @@ priv fn charge_request(
     .None
 }
 
+/// The caller of an order that is answered with a command result, once it is
+/// charged as one command. The refusal is sent already.
+priv fn admit_order(mut core: ServerCore, index: u64, session: u64, id: str, now_ms: u64)
+    -> Result<freemix.ingress.CallerContext, SubmitReport> {
+    let .Some(caller) = desk_caller(core, index) else {
+        return .Err(media_refusal(mut core, index, session, id, "session_invalid", "no caller", now_ms))
+    }
+    if !(core.sessions[index].command_limiter.check(ns_from_ms(now_ms)) is .Allowed) {
+        return .Err(refuse_over_budget(mut core, index, session, id, now_ms))
+    }
+    core.metrics.commands_admitted_total = core.metrics.commands_admitted_total.saturating_add(1)
+    .Ok(caller)
+}
+
+/// Sends the result of an admitted order: the host's answer, or why there is none.
+priv fn answer_order(mut core: ServerCore, index: u64, session: u64, id: str, allowed: bool,
+    answer: Option<freemix.protocol.CommandResult>, missing: str, denied: str, now_ms: u64) -> SubmitReport {
+    let revision = core.sessions[index].current_revision
+    let result = if allowed {
+        answer ?? rejected_command_result(id, "unavailable", missing, revision, false, .Some(.Unavailable))
+    } else {
+        rejected_command_result(id, "forbidden", denied, revision, false, .Some(.PermissionDenied))
+    }
+    let _ = enqueue_command_result_at(mut core, index, result, now_ms)
+    dispatch_report(core, session, .Handled, allowed)
+}
+
+/// Answers an order beyond the command budget with a correlated result.
+priv fn refuse_over_budget(mut core: ServerCore, index: u64, session: u64, id: str, now_ms: u64) -> SubmitReport {
+    core.metrics.commands_rate_limited_total = core.metrics.commands_rate_limited_total.saturating_add(1)
+    let result = rejected_command_result(id, "resource_exhausted", "inbound command rate limit exceeded",
+        core.sessions[index].current_revision, true, .Some(.ResourceExhausted))
+    let _ = enqueue_command_result_at(mut core, index, result, now_ms)
+    dispatch_report(core, session, .RateLimited { retryable: true }, false)
+}
+
 priv fn admit_web_access(
     mut core: ServerCore,
     index: u64,

@@ -14,10 +14,7 @@ priv fn dispatch_vmix_functions(mut core: ServerCore, index: u64, session: u64,
     // Each counts as the command that it is.
     for _ in request.functions {
         if core.sessions[index].command_limiter.check(ns_from_ms(now_ms)) is .Allowed { continue }
-        core.metrics.commands_rate_limited_total = core.metrics.commands_rate_limited_total.saturating_add(1)
-        let result = rejected_command_result(id, "resource_exhausted", "inbound command rate limit exceeded", revision, true, .Some(.ResourceExhausted))
-        let _ = enqueue_command_result_at(mut core, index, result, now_ms)
-        return dispatch_report(core, session, .RateLimited { retryable: true }, false)
+        return refuse_over_budget(mut core, index, session, id, now_ms)
     }
     core.metrics.commands_admitted_total = core.metrics.commands_admitted_total.saturating_add(request.functions.len())
     dispatch_report(core, session, .VmixFunctions { request_id: id.clone(), functions: request.functions.clone() }, true)

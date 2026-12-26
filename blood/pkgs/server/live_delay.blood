@@ -32,26 +32,8 @@ priv fn dispatch_delay_status(mut core: ServerCore, index: u64, session: u64,
 priv fn dispatch_delay_control(mut core: ServerCore, index: u64, session: u64,
     request: freemix.protocol.LiveDelayRequest, now_ms: u64) -> SubmitReport needs { ProductionHost } {
     let id = request.request_id
-    let revision = core.sessions[index].current_revision
-    let .Some(caller) = core.sessions[index].caller else {
-        return media_refusal(mut core, index, session, id, "session_invalid", "no caller", now_ms)
-    }
-    caller.web = caller.web || core.sessions[index].web
-    if !(core.sessions[index].command_limiter.check(ns_from_ms(now_ms)) is .Allowed) {
-        core.metrics.commands_rate_limited_total = core.metrics.commands_rate_limited_total.saturating_add(1)
-        let result = rejected_command_result(id, "resource_exhausted", "inbound command rate limit exceeded",
-            revision, true, .Some(.ResourceExhausted))
-        let _ = enqueue_command_result_at(mut core, index, result, now_ms)
-        return dispatch_report(core, session, .RateLimited { retryable: true }, false)
-    }
-    core.metrics.commands_admitted_total = core.metrics.commands_admitted_total.saturating_add(1)
+    let caller = match admit_order(mut core, index, session, id, now_ms) { .Ok(admitted) => admitted, .Err(report) => return report }
     let allowed = !caller.web && (caller.role is .Admin | .Operator)
-    let result = if allowed {
-        ProductionHost.delay_control(caller, request, now_ms) ?? rejected_command_result(
-            id, "unavailable", "no live delay service", revision, false, .Some(.Unavailable))
-    } else {
-        rejected_command_result(id, "forbidden", "live delay control denied", revision, false, .Some(.PermissionDenied))
-    }
-    let _ = enqueue_command_result_at(mut core, index, result, now_ms)
-    dispatch_report(core, session, .Handled, allowed)
+    let answer: Option<freemix.protocol.CommandResult> = if allowed { ProductionHost.delay_control(caller, request, now_ms) } else { .None }
+    answer_order(mut core, index, session, id, allowed, answer, "no live delay service", "live delay control denied", now_ms)
 }
