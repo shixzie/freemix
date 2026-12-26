@@ -1,7 +1,7 @@
 """The release train: every end-to-end script against one set of executables.
 
 Exit status: 0 all passed, 1 something failed, 2 the manifest or the call is wrong,
-3 nothing failed but something was skipped (an executable is missing, or nobody listed the script)."""
+3 nothing failed but something was skipped (an executable is missing, or nobody listed the script) or gave no verdict."""
 import argparse
 import glob
 import json
@@ -18,6 +18,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 COLUMNS = ["script", "executables", "packages", "seconds", "features", "area", "kind", "needs"]
 KINDS = ("check", "bench", "survey")
 NEEDS = 77
+NO_VERDICT = 75
 
 
 def die(text):
@@ -177,6 +178,11 @@ def run(row, out, bin_dir, limit, keep):
     if code == NEEDS and lacks:
         result["result"], result["reason"] = "SKIP", "; ".join(["needs " + lacks[-1][:200]] + notes)
         return result
+    # A script that finds this machine too small or too busy to judge by says "NO VERDICT: why" and ends with 75.
+    none = re.findall(r"^NO VERDICT:? *(.*)$", text, re.M)
+    if code == NO_VERDICT and none:
+        result["result"], result["reason"] = "NONE", "; ".join(["no verdict: " + none[-1][:300]] + notes)
+        return result
     result["reason"] = "; ".join(([why or "exit %d: %s" % (code, reason_of(text))] if code else []) + notes)
     if not keep or code == 0:
         shutil.rmtree(work, ignore_errors=True)
@@ -189,13 +195,13 @@ def table(results):
     for r in results:
         print("%-*s  %-6s %8.1f %6d %5d  %s" % (width, r["script"], r["result"], r["seconds"], r["passes"], r["before"], r["reason"]))
     count = lambda k: sum(r["result"] == k for r in results)
-    print("total %d: %d passed, %d failed, %d skipped, %.0f s, %d PASS lines" % (
-        len(results), count("PASS"), count("FAIL"), count("SKIP"), sum(r["seconds"] for r in results), sum(r["passes"] for r in results)))
+    print("total %d: %d passed, %d failed, %d skipped, %d without a verdict, %.0f s, %d PASS lines" % (
+        len(results), count("PASS"), count("FAIL"), count("SKIP"), count("NONE"), sum(r["seconds"] for r in results), sum(r["passes"] for r in results)))
 
 
 def verdict(results):
     kinds = {r["result"] for r in results}
-    return 1 if "FAIL" in kinds else 3 if "SKIP" in kinds else 0
+    return 1 if "FAIL" in kinds else 3 if kinds & {"SKIP", "NONE"} else 0
 
 
 def load(out):

@@ -7,7 +7,8 @@
 #library lib.sh data_lib.sh deep_speed_lib.sh mem_lib.sh omt_lib.sh pipewire_lib.sh relay_run.sh url_server.sh vmix_lib.sh web_lib.sh forky_root.sh portal_lib.sh soak_poll.sh wasm_tools.sh box_lib.sh otio.sh tls_lab.sh uvc_guest.sh mtc_tools.sh stream_receivers_install.sh
 #mac hui_reference.sh mac_sitting.sh
 # needs: what the machine must offer: quiet (nothing beside it, its numbers judge), kernel (modules or block devices), desktop (a
-#   graphical session), chromium, vulkan (a driver). May be left out. A script that misses something prints "NEEDS what" and ends with 77.
+#   graphical session), cores32 (32 cores; with fewer the script may say "NO VERDICT: why" and end with 75, which is no pass),
+#   chromium, vulkan (a driver). May be left out. A script that misses something prints "NEEDS what" and ends with 77.
 # script: a name in this directory, and its arguments if it has several modes.
 #script	executables	packages	seconds	features	area	kind	needs
 capture_node_smoke.sh	freemix-capture-node	-	30	IN-012	capture-node	check	-
@@ -136,7 +137,7 @@ replay_library.sh	freemixd,freemix-cli	mediamtx	260	OR-013	replay	check	quiet
 restart_daemon.sh	freemixd,freemix-cli	mediamtx	240	-	daemon	check	-
 schedule_late.sh	freemixd,freemix-cli	-	300	OR-015	schedule	check	-
 stinger_paging.sh	freemixd,freemix-cli	-	50	SW-003	switcher	check	-
-stinger_replay.sh	freemixd,freemix-cli	mediamtx	900	SW-003,OR-013	switcher	check	quiet
+stinger_replay.sh	freemixd,freemix-cli	mediamtx	900	SW-003,OR-013	switcher	check	quiet,cores32
 vet_daemon.sh	freemixd,freemix-cli	-	80	-	hostile	check	-
 confine_hostile.sh	freemix-confine-probe	-	60	-	hostile	check	-
 program_child.sh	freemix-cli	-	120	-	hostile	check	-

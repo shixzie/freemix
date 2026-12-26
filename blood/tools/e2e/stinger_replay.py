@@ -8,6 +8,7 @@ import stinger_paging as sp
 from url_lib import server
 
 SECONDS, EVENT = 10, 20
+CORES = 32  # With fewer, a show that is behind before the first Stinger is no verdict on Stingers.
 WAVES = [int(n) for n in os.environ.get("STINGERS_AT_ONCE", "4").split()]
 sp.FRAMES, sp.CUT = SECONDS * sp.FPS, SECONDS * sp.FPS // 2
 short = sp.code
@@ -76,6 +77,42 @@ def ready(d):
     return rows if all(r and r["state"] in ("ready", "failed") for r in rows) else None
 
 
+def ended(d):
+    """Asks the daemon to stop. One that does not end in order says why in its log, or was killed after a minute."""
+    began = time.time()
+    code = d.stop()
+    if not rx.check("the daemon ends in order", code == 0, f"{code} after {time.time() - began:.1f} s"):
+        print("--- end of the daemon log\n" + "".join(open(d.log, errors="replace").readlines()[-30:]), flush=True)
+    return code == 0
+
+
+def too_small(d, why):
+    """Ends a run that says nothing about Stingers: no verdict on a small machine, a failure on one that should do. The daemon must
+    end in order in both."""
+    ended(d)
+    if os.cpu_count() >= CORES:
+        rx.check("the machine carries the show before the first Stinger", False, why)
+    if rx.FAILED:
+        raise SystemExit(1)
+    print(f"NO VERDICT: {why} on {os.cpu_count()} cores, so nothing was learnt about Stingers beside a replay; this needs {CORES} cores with nothing beside it")
+    raise SystemExit(75)
+
+
+def loaded(d):
+    """The clips once all are ready or failed. Loading that is only slow is the machine's; loading that stands still is a fault."""
+    end, moved, most = time.time() + 240, time.time(), -1
+    while time.time() < end:
+        if ready(d):
+            return ready(d)
+        rows = [r for r in d.stingers() if r]
+        if sum(r["frames"] for r in rows) > most:
+            most, moved = sum(r["frames"] for r in rows), time.time()
+        if time.time() - moved > 60:
+            raise SystemExit(f"FAIL no picture of a Stinger was loaded for 60 s | {rows}")
+        time.sleep(0.2)
+    too_small(d, f"after 240 s only {sum(r['state'] == 'ready' for r in rows)} of 8 Stingers were loaded and the show had skipped {d.skipped()} ticks")
+
+
 def wave(d, count):
     """Slot n on mix n + 2, `count` of them as near to each other as one operator can start them."""
     before, skipped = wait("all slots to be ready", lambda: ready(d)), d.skipped()
@@ -115,7 +152,7 @@ def main():
         cams = [rx.Camera(c) for c in rs.STORED]
         time.sleep(3)
         d = Daemon("many")
-        rows = wait("every slot to load or fail", lambda: ready(d), 240, lambda: d.stingers())
+        rows = loaded(d)
         rx.check(f"eight 1080p Stingers of {SECONDS} s are ready together", all(r["state"] == "ready" and r["frames"] == sp.FRAMES for r in rows), [r["fault"] for r in rows if r["fault"]])
         rx.check("mix 2 is recorded", d.do("record", "start", 2, "--wait").returncode == 0)
         time.sleep(EVENT)
@@ -124,13 +161,17 @@ def main():
         d.event, behind = event["id"], d.skipped()
         rows = [(r["metric"], r["value"]) for r in json.loads(d.cli("stats", "--json").stdout)["rows"] if r["metric"].startswith("show.work") or r["metric"] in ("cpu.system", "cpu.pressure", "cpu.show_thread")]
         print(f"  before any Stinger: the show skipped {behind}; {rows}; load {os.getloadavg()[0]:.1f}")
-        if d.do("replay", "cue", rs.DECK, d.event, "--angle", rs.CAM).returncode != 0:
-            raise SystemExit(f"FAIL the show was behind before any Stinger ({behind} ticks skipped), so nothing was judged: {event}")
+        if behind:
+            too_small(d, f"the show had skipped {behind} ticks before the first Stinger")
+        rx.check("the event can be played", d.do("replay", "cue", rs.DECK, d.event, "--angle", rs.CAM).returncode == 0, event)
+        if rx.FAILED:
+            raise SystemExit(1)
         d.switch("preview", input=rs.DECK)
         d.switch("cut")
         for count in WAVES:
             wave(d, count)
-        rx.check("the daemon ends in order", d.stop() == 0)
+        if not ended(d):
+            raise SystemExit(1)  # Its files are cut short, so nothing can be read from them.
         m = d.session()
     finally:
         for c in cams:
