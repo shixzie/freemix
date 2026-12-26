@@ -50,6 +50,7 @@ pub struct RtcView {
 /// One answered offer on its way to the worker.
 pub struct RtcSeat {
     priv software_since: u64 = 0
+    priv handover: SoftwareHandover = SoftwareHandover {}
     priv token: str
     priv ufrag: str
     priv call: GuestCall
@@ -325,6 +326,7 @@ priv fn seat_follow(mut s: RtcSeat, now: freemix.guest.LobbyMedia, now_ms: u64) 
         s.shares_ms = now_ms + LATE_PACKETS_MS
     }
     if now.return_video_term != old.return_video_term || now.return_video != old.return_video {
+        s.handover = SoftwareHandover {}
         s.call.cut_picture()
         for b in mut s.back { b.broken() }
     }
@@ -439,9 +441,11 @@ priv fn room_returns(mut r: RtcRoom, now_ms: u64) needs { GuestReturns, GuestRtc
     let shares = return_shares(wishes)
     for i in 0..r.seats.len() {
         if r.seats[i].back.is_empty() { continue }
-        r.seats[i].back[0].follow(shares[i])
+        software_follow(mut r.seats[i], shares[i], now_ms)
         if !vt_room_turn(mut r.device, mut r.seats[i], pictures.view_of(), now_ms) {
-            room_software(mut r.seats[i], pictures.view_of())
+            room_software(mut r.seats[i], pictures.view_of(), now_ms)
+        } else {
+            r.seats[i].handover = SoftwareHandover {}
         }
         room_watch(r.seats[i].back[0], mut wanted)
     }
@@ -455,21 +459,6 @@ priv fn room_watch(b: ReturnSeat, mut wanted: Vec<ReturnKey>) {
             if !wanted.contains(key) { wanted.push(key) }
         }
     }
-}
-
-priv fn room_software(mut s: RtcSeat, pictures: [ReturnPicture]) needs { GuestReturns } {
-    let asks = s.call.wished()
-    if asks { s.back[0].broken() }
-    for p in pictures {
-        if p.route_epoch < s.software_since { continue }
-        let (theirs, needs_key) = s.back[0].accepts(p, s.media)
-        if needs_key { asks = true }
-        if theirs && !s.call.give_shared(s.back[0].stamp(), p.payloads.view_of()) {
-            s.back[0].broken()
-            asks = true
-        }
-    }
-    if asks && s.back[0].wanted() is .Some(key) { GuestReturns.keyframe(key) }
 }
 
 /// One round of everything but the socket.

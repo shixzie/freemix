@@ -1,0 +1,72 @@
+namespace freemix.guest_media
+
+test "RTC handover: late promotion cannot rewind a browser while phones retain delayed keyframes" {
+    let me = rt_media(1, 5)
+    let b = ReturnSeat.new(.Vp8)
+    b.follow(.Some(rt_key(1)))
+    assert software_accept(mut b, rt_picture(1, 1300, true, [rt_viewer(1, 5)]), me) == (true, false)
+    b.follow(.Some(rt_key(2)))
+    let phone = b.clone()
+    let late = rt_picture(2, 1266, true, [rt_viewer(1, 5)])
+    assert phone.accepts(late, me) == (true, false) && phone.stamp() == 1301
+    assert software_accept(mut b, late, me) == (false, true)
+    assert software_accept(mut b, rt_picture(2, 1300, true, [rt_viewer(1, 5)]), me) == (false, true)
+    assert software_accept(mut b, rt_picture(2, 1300, false, [rt_viewer(1, 5)]), me) == (false, true)
+    assert b.shown() == .Some(rt_key(1)) && b.whole && b.stamp() == 1300 && b.draw_ms == 1300
+    assert software_accept(mut b, rt_picture(2, 1333, true, [rt_viewer(1, 5)]), me) == (true, false)
+    assert b.shown() == .Some(rt_key(2)) && b.stamp() == 1333 && !software_changing(b)
+}
+
+test "RTC handover: stale terms cannot request a switch or steal a pending promotion" {
+    let b = ReturnSeat.new(.Vp8)
+    let me = rt_media(1, 5)
+    b.follow(.Some(rt_key(2)))
+    assert software_accept(mut b, rt_picture(2, 100, true, [rt_viewer(1, 5)]), me) == (true, false)
+    b.follow(.Some(rt_key(1)))
+    for at in [66u64, 133u64] {
+        assert software_accept(mut b, rt_picture(1, at, true, [rt_viewer(1, 4)]), me) == (false, false)
+    }
+    assert b.draw_ms == 100 && b.shown() == .Some(rt_key(2)) && b.whole
+    assert software_accept(mut b, rt_picture(1, 133, true, [rt_viewer(1, 5)]), me) == (true, false)
+}
+
+test "RTC handover: a stalled candidate releases old draws in order on their own deadlines" {
+    let h = SoftwareHandover {}
+    for i in 0..3 {
+        let p = rt_picture(1, 100 + i * 33, false, [rt_viewer(1, 5)])
+        p.previous_ms = .Some(p.at_ms - 33)
+        assert software_hold(mut h, p, p.at_ms)
+    }
+    assert !software_hold(mut h, rt_picture(1, 199, false, [rt_viewer(1, 5)]), 199)
+    assert software_take(mut h, 199, false).is_none() && h.bytes == 3
+    let .Some(first) = software_take(mut h, 200, false) else { assert false; return }
+    assert first.at_ms == 100 && first.previous_ms == .Some(67) && h.bytes == 2
+    assert software_take(mut h, 200, false).is_none()
+    for i in 1..3 {
+        let .Some(p) = software_take(mut h, 201, true) else { assert false; return }
+        assert p.at_ms == 100 + i * 33 && p.viewers == [rt_viewer(1, 5)]
+    }
+    assert h.held.is_empty() && h.bytes == 0
+}
+
+test "RTC handover: only draws from the switch request onward need a hold" {
+    let h = SoftwareHandover { requested_ms: 1266 }
+    assert !software_hold(mut h, rt_picture(1, 1233, false, [rt_viewer(1, 5)]), 1270)
+    assert h.bytes == 0 && h.held.is_empty()
+    assert software_hold(mut h, rt_picture(1, 1266, false, [rt_viewer(1, 5)]), 1271)
+    assert h.held.len() == 1
+}
+
+test "RTC handover: aggregate payload limit retains the entire old chain" {
+    let h = SoftwareHandover {}
+    let w = vt_window_live()
+    let .Some(mark) = vt_window_admit(mut w, 0, 967, 967) else { assert false; return }
+    let sample = vt_window_sample(mark, 262_144)
+    assert software_hold(mut h, sample.picture, 970)
+    assert software_hold(mut h, sample.picture, 980)
+    assert !software_hold(mut h, vt_window_sample(mark, 1).picture, 990)
+    assert h.bytes == 524_288 && h.held.len() == 2
+    let .Some(p) = software_take(mut h, 1070, false) else { assert false; return }
+    assert p.payloads == sample.picture.payloads && p.viewers == sample.picture.viewers
+    assert h.bytes == 262_144 && h.held.len() == 1
+}

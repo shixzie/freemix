@@ -702,12 +702,15 @@ pub fn ReturnSeat.follow(mut s: ReturnSeat, key: Option<ReturnKey>) -> () {
     if s.shown is .Some(shown) && key is .Some(k) && shown.source != k.source { s.shown = .None; s.whole = false }
 }
 
+priv fn return_seen(p: ReturnPicture, media: freemix.guest.LobbyMedia) -> bool {
+    media.return_video == p.key.source && (p.viewers.any { v => v.guest == media.guest && v.generation == media.generation && v.term == media.return_video_term })
+}
+
 /// Whether this picture is for the guest. The second says that they need a keyframe of it.
 pub fn ReturnSeat.accepts(mut s: ReturnSeat, p: ReturnPicture, media: freemix.guest.LobbyMedia) -> (bool, bool) {
     let .Some(wanted) = s.wanted else { return (false, false) }
     if p.key != wanted && s.shown != .Some(p.key) { return (false, false) }
-    let seen = media.return_video == p.key.source && (p.viewers.any { v => v.guest == media.guest && v.generation == media.generation && v.term == media.return_video_term })
-    if !seen {
+    if !return_seen(p, media) {
         if s.shown == .Some(p.key) { s.whole = false }
         return (false, false)
     }

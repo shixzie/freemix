@@ -1,0 +1,94 @@
+namespace freemix.guest_media
+
+// The incumbent can finish several draws ahead of a newly started encoder.
+// Give the new keyframe a bounded head start. A slow or absent encoder must
+// never stop the old stream: release each held picture at its own deadline.
+priv struct SoftwareHandover {
+    requested_ms: u64 = 0
+    held: Vec<(u64, ReturnPicture)> = []
+    bytes: u64 = 0
+}
+
+priv fn software_changing(b: ReturnSeat) -> bool {
+    b.shown.is_some() && b.wanted.is_some() && b.shown != b.wanted
+}
+
+priv fn software_follow(mut s: RtcSeat, wanted: Option<ReturnKey>, now: u64) {
+    if s.back[0].wanted() != wanted && s.handover.held.is_empty() {
+        s.handover.requested_ms = now
+    }
+    s.back[0].follow(wanted)
+}
+
+priv fn software_hold(mut h: SoftwareHandover, p: ReturnPicture, now: u64) -> bool {
+    // A newly watched encoder cannot have started on an earlier live draw.
+    // Do not throw that last incumbent picture away at a successful switch.
+    if p.at_ms < h.requested_ms { return false }
+    if h.held.len() >= 3 { return false }
+    let .Some(size) = vt_payload_size(p.payloads.view_of()) else { return false }
+    if size > 524_288 - h.bytes { return false }
+    h.held.push((now, p.clone()))
+    h.bytes += size
+    true
+}
+
+priv fn software_take(mut h: SoftwareHandover, now: u64, flush: bool) -> Option<ReturnPicture> {
+    if h.held.is_empty() || (!flush && now.saturating_sub(h.held[0].0) < 100) { return .None }
+    let .Some(item) = h.held.try_remove(0) else { return .None }
+    for part in item.1.payloads { h.bytes -= part.len() }
+    .Some(move item.1)
+}
+
+// Keep the public ReturnSeat contract for phones. Browser RTP timestamps
+// alone cannot detect a rewind: stamp() advances even on an older draw.
+priv fn software_accept(mut b: ReturnSeat, p: ReturnPicture, media: freemix.guest.LobbyMedia) -> (bool, bool) {
+    if software_changing(b) && b.wanted == .Some(p.key) && p.keyframe && p.at_ms <= b.draw_ms {
+        return (false, return_seen(p, media))
+    }
+    b.accepts(p, media)
+}
+
+priv fn software_send(mut s: RtcSeat, p: ReturnPicture) -> bool {
+    if p.route_epoch < s.software_since { return false }
+    let prior = s.back[0].shown
+    let (theirs, ask) = software_accept(mut s.back[0], p, s.media)
+    if !theirs {
+        if !s.back[0].whole { s.handover = SoftwareHandover {} }
+        return ask
+    }
+    if prior != s.back[0].shown { s.handover = SoftwareHandover {} }
+    if s.call.give_shared(s.back[0].stamp(), p.payloads.view_of()) { return false }
+    s.back[0].broken()
+    s.handover = SoftwareHandover {}
+    true
+}
+
+priv fn software_release(mut s: RtcSeat, now: u64, flush: bool) -> bool {
+    let ask = false
+    while software_take(mut s.handover, now, flush) is .Some(p) {
+        if software_send(mut s, p) { ask = true }
+    }
+    ask
+}
+
+priv fn software_offer(mut s: RtcSeat, p: ReturnPicture, now: u64) -> bool {
+    if p.route_epoch < s.software_since { return false }
+    let ask = false
+    while s.back[0].whole && software_changing(s.back[0]) && s.back[0].shown == .Some(p.key) {
+        if software_hold(mut s.handover, p, now) { return ask }
+        let .Some(old) = software_take(mut s.handover, now, true) else { break }
+        if software_send(mut s, old) { ask = true }
+    }
+    software_send(mut s, p) || ask
+}
+
+priv fn room_software(mut s: RtcSeat, pictures: [ReturnPicture], now: u64) needs { GuestReturns } {
+    let asks = s.call.wished()
+    if asks { s.back[0].broken() }
+    if !s.back[0].whole { s.handover = SoftwareHandover {} }
+    if software_release(mut s, now, !software_changing(s.back[0])) { asks = true }
+    for p in pictures {
+        if software_offer(mut s, p, now) { asks = true }
+    }
+    if asks && s.back[0].wanted() is .Some(key) { GuestReturns.keyframe(key) }
+}
