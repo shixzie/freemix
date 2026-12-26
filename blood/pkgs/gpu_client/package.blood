@@ -1,0 +1,12 @@
+/// One worker owns the child and ring. The rendering thread has no process or driver effects.
+Package {
+    name: "freemix.gpu_client"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.gpu_job", allow_ffi: true }
+        Dep { name: "freemix.picture_ring", allow_ffi: true }
+        Dep { name: "freemix.process", allow_ffi: true }
+        Dep { name: "freemix.compositor" }
+        Dep { name: "freemix.types" }
+    ]
+}

@@ -1,0 +1,28 @@
+namespace freemix_gpu_rig
+
+// Drive both endpoints inline in this diagnostic program only.
+priv fn scheduled(mut link: freemix.gpu_client.Link, id: u64, mut rings: [freemix.picture_ring.Ring],
+    ticket: freemix.gpu_client.Ticket, plan: freemix.compositor.RenderPlan, inputs: [freemix.types.RawVideo]) -> (freemix.gpu_client.Event, Vec<u8>)
+    needs { freemix.process.Processes, std.sys.Clock, freemix.picture_ring.Sealed }
+    fails { Failure, freemix.process.ProcError } {
+    let show = ticket.tag.generation
+    let box = freemix.gpu_client.Mailbox.new(show, 200_000_000)
+    defer freemix.gpu_client.Mailbox.release(move box)
+    defer box.close()
+    let worker = box.scheduler()
+    let event = box.submit(show, ticket, .Diagnostic, plan, inputs)
+    if event != .Pending { return (event, []) }
+    let reference: Vec<u8> = if ticket.route == .Shadow { cpu(plan, inputs)? } else { [] }
+    while event == .Pending {
+        event = worker.step(box, mut link, mut rings)
+        if event == .Pending && link.blocked_on_write() is .Some(writing) {
+            let left = ticket.until.saturating_sub(std.sys.Clock.now()) / 1_000_000
+            let _ = freemix.process.Processes.wait(id, writing, std.num.min(2u64, left))?
+        }
+    }
+    let delivery = box.poll(show, ticket, reference)
+    if delivery is .Compared(true) { return (.Finished, move reference) }
+    if delivery is .Fallback(reason) { return (reason, []) }
+    let .Picture(pixels) = move delivery else { fail Failure.Unexpected { detail: "missing or incorrect mailbox result" } }
+    (.Finished, move pixels)
+}

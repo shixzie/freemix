@@ -1,0 +1,57 @@
+namespace freemix.gpu_client
+
+test "cutoff reserves CPU, rest and period margin with conservative bounds" {
+    assert cutoff(100, 16 * MS, .Some(6 * MS), .Some(5 * MS)) == .Some(100 + 4 * MS)
+    assert cutoff(100, 33 * MS, .Some(10 * MS), .Some(8 * MS)) == .Some(100 + 13 * MS)
+    assert cutoff(0, 16 * MS, .Some(6 * MS + 1), .Some(5 * MS)) is .None
+    assert cutoff(0, 16 * MS, .Some(3 * MS), .Some(1)) is .None
+    assert cutoff(0, 16 * MS, .None, .Some(1)) is .None
+    assert cutoff(0, 16 * MS, .Some(6 * MS), .None) is .None
+    assert cutoff(0, 0, .Some(4 * MS), .Some(9)) is .None
+    assert cutoff(0xffff_ffff_ffff_ffff, 16 * MS, .Some(6 * MS), .Some(1)) is .None
+}
+
+test "two consecutive misses or three in sixty and immediate fault open the breaker" {
+    let b = breaker()
+    assert b.route(0, 0, .None) == .Cpu
+    assert b.route(1, 1, .Some(1)) == .Cpu
+    b.record(1, 100, .Late)
+    assert b.route(2, 101, .Some(500)) == .Draw
+    b.record(2, 110, .Late)
+    assert b.route(10, 111, .Some(500)) == .Cpu
+    let c = breaker()
+    for f in [1u64, 15, 60] { c.record(f, f, .Late) }
+    assert c.route(61, 100, .Some(500)) == .Cpu
+    let d = breaker()
+    for f in [1u64, 15, 61] { d.record(f, f, .Late) }
+    assert d.route(62, 100, .Some(500)) == .Draw
+    d.record(62, 100, .Broken)
+    assert d.route(63, 101, .Some(500)) == .Cpu
+}
+
+test "shadow cadence, duplicate replies, exponential backoff, clean minute and recovery" {
+    let b = breaker()
+    b.record(1, 0, .Broken)
+    let now = 0u64
+    let frame = 0u64
+    for delay in [2u64, 4, 8, 16, 32, 64, 64] {
+        now += delay * SECOND
+        frame += 10
+        assert b.route(frame, now - 1, .Some(now + 1)) == .Cpu
+        assert b.route(frame, now, .Some(now + 1)) == .Shadow
+        b.record(frame, now, .Late)
+    }
+    now += 64 * SECOND
+    for i in 0..30 {
+        frame += 10
+        assert b.route(frame - 1, now, .Some(now + 2)) == .Cpu
+        assert b.route(frame, now, .Some(now + 2)) == .Shadow
+        b.record(frame, now, .Exact)
+        b.record(frame, now, .Exact)
+    }
+    assert b.route(frame + 1, now, .Some(now + 2)) == .Draw
+    now += 60 * SECOND
+    b.record(frame + 1, now, .Exact)
+    b.record(frame + 2, now, .Broken)
+    assert b.route(frame + 10, now + 2 * SECOND, .Some(now + 3 * SECOND)) == .Shadow
+}

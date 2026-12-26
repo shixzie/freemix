@@ -4,6 +4,7 @@ Package {
     entry: "freemix_gpu_rig.main"
     ffi: Ffi {}
     deps: [
+        Dep { name: "freemix.gpu_client", allow_ffi: true }
         Dep { name: "freemix.gpu_job", allow_ffi: true }
         Dep { name: "freemix.picture_ring", allow_ffi: true }
         Dep { name: "freemix.process", allow_ffi: true }

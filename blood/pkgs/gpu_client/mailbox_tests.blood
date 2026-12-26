@@ -1,0 +1,138 @@
+namespace freemix.gpu_client
+
+priv fn costs() -> Budget { .Show { tick: 0, period: 16 * MS, cpu: .Some(6 * MS), rest: .Some(5 * MS) } }
+
+test "mailbox admission enforces payload cap, exact plan, show cost and absolute cutoff" {
+    let t = sample(4 * MS)
+    let c = t.canvas
+    let p = c.plan(overlay())
+    let inputs = [source(), source()]
+    let cap = payload(c, std.os.target() is .MacOs)
+    let hd = freemix.gpu_job.Canvas { width: 1920, height: 1080 }
+    let uhd = freemix.gpu_job.Canvas { width: 3840, height: 2160 }
+    assert payload(hd, false) == 49_766_400 && payload(hd, true) == 41_472_000
+    assert payload(uhd, false) == 199_065_600 && payload(uhd, true) == 165_888_000
+    provide { std.sys.Clock.Test } {
+        let small = Mailbox.new(8, cap - 1)
+        defer Mailbox.release(move small)
+        assert small.submit(8, t, costs(), p, inputs) == .Declined
+        assert small.jobs.try_recv() is .Err(.Empty)
+        let m = Mailbox.new(8, cap)
+        defer Mailbox.release(move m)
+        assert m.submit(9, t, costs(), p, inputs) == .Declined
+        assert m.submit(8, Ticket { until: t.until + 1, ..t }, costs(), p, inputs) == .Declined
+        assert m.submit(8, t, .Show { tick: 0, period: 16 * MS, cpu: .None, rest: .Some(1) }, p, inputs) == .Declined
+        assert m.submit(8, Ticket { route: .Cpu, ..t }, costs(), p, inputs) == .Declined
+        let wrong = p.clone()
+        wrong.layers[1].z = 1
+        assert m.submit(8, t, costs(), wrong, inputs) == .Declined
+        wrong = p.clone()
+        wrong.layers[1].scene_index = 0
+        assert m.submit(8, t, costs(), wrong, inputs) == .Declined
+        assert m.submit(8, t, costs(), p, inputs) == .Pending
+        assert m.poll(8, t, []) is .Waiting
+        std.sys.Clock.Test.advance(std.time.millis(4))
+        assert m.poll(8, t, []) is .Fallback(.Late)
+        assert m.submit(8, t, costs(), p, inputs) == .Late
+        m.close()
+    }
+}
+
+test "mailbox owns immutable snapshots and holds a single reservation until the reply is consumed" {
+    let t = sample(4 * MS)
+    let inputs = [source(), source()]
+    inputs[0].data[5] = 91
+    let p = t.canvas.plan(overlay())
+    let wanted = freemix.gpu_job.pipe_command(t.canvas, t.tag, overlay(), inputs[0].data, inputs[1].data)?
+    wanted.push_bytes(inputs[0].data)
+    wanted.push_bytes(inputs[1].data)
+    let pixels = Vec.zeroed_u8(60)
+    pixels[3] = 22
+    let bytes: Vec<u8> = ['H']
+    bytes.push_bytes(freemix.gpu_job.pipe_reply(t.canvas, t.tag, pixels)?)
+    bytes.push_bytes(pixels)
+    provide { std.Unsafe, std.sys.Clock.Test, Fragments(move bytes) } { provide { freemix.picture_ring.Sealed } {
+        let m = Mailbox.new(7, 4096)
+        defer Mailbox.release(move m)
+        let worker = m.scheduler()
+        let link = attach(1, t.canvas, t.until)
+        link.framed = true
+        let rings: Vec<freemix.picture_ring.Ring> = []
+        assert link.hello() == .Ready
+        assert m.submit(7, t, costs(), p, inputs) == .Pending
+        inputs[0].data[5] = 42
+        assert m.submit(7, t, costs(), p, inputs) == .Busy
+        p.layers[1].translation_x = 2
+        assert worker.step(m, mut link, mut rings) == .Pending
+        assert m.submit(7, t, costs(), p, inputs) == .Busy
+        let event = Event.Pending
+        for _ in 0..100 {
+            event = worker.step(m, mut link, mut rings)
+            if event != .Pending { break }
+        }
+        assert event == .Finished && PipeLog.sent() == wanted && PipeLog.waits() == 0
+        assert m.submit(7, t, costs(), p, inputs) == .Busy
+        assert m.poll(7, t, []) is .Picture(data) && data == pixels
+        assert m.poll(7, t, []) is .Fallback(_)
+        m.close()
+        assert m.submit(7, t, costs(), p, inputs) == .Busy
+    } }
+}
+
+test "completion before or after cancellation, expiry, close or show replacement never publishes stale bytes" {
+    for mode in 0..9 {
+        let t = sample(4 * MS)
+        if mode >= 6 { t.route = .Shadow }
+        provide { std.sys.Clock.Test } {
+            let m = Mailbox.new(10, 4096)
+            defer Mailbox.release(move m)
+            assert m.submit(10, t, costs(), t.canvas.plan(overlay()), [source(), source()]) == .Pending
+            assert m.jobs.try_recv() is .Ok(_)
+            if mode == 0 { m.cancel() }
+            if mode == 1 { std.sys.Clock.Test.advance(std.time.millis(4)) }
+            let pixels = Vec.zeroed_u8(60)
+            let done = Completed { ticket: t, hardware: mode != 8, pixels: pixels.clone() }
+            assert m.replies.try_send(Reply { ticket: t, event: .Finished, result: .Some(move done) }) is .Ok(_)
+            if mode == 2 { m.cancel() }
+            if mode == 3 { m.close() }
+            let current = t
+            if mode == 4 { current.scene += 1 }
+            if mode == 7 { pixels[0] = 1 }
+            let answer = m.poll(if mode == 5 { 11 } else { 10 }, current, pixels)
+            if mode >= 6 { assert answer is .Compared(exact) && exact == (mode != 7) }
+            else { assert answer is .Fallback(_) }
+            assert m.poll(10, t, pixels) is .Fallback(_)
+        }
+    }
+}
+
+test "scheduler handles cancellation before and during transport, child loss and expiry after staging" {
+    for mode in 0..4 {
+        let t = sample(4 * MS)
+        provide { std.Unsafe, std.sys.Clock.Test, Fragments([72u8]) } { provide { freemix.picture_ring.Sealed } {
+            let m = Mailbox.new(9, 4096)
+            defer Mailbox.release(move m)
+            let worker = m.scheduler()
+            let link = attach(1, t.canvas, t.until)
+            link.framed = true
+            let rings: Vec<freemix.picture_ring.Ring> = []
+            let p = t.canvas.plan(overlay())
+            assert link.hello() == .Ready
+            assert m.submit(9, t, costs(), p, [source(), source()]) == .Pending
+            if mode != 0 { assert worker.step(m, mut link, mut rings) == .Pending }
+            if mode < 2 { m.cancel() }
+            assert m.submit(9, t, costs(), p, [source(), source()]) == .Busy
+            if mode == 2 { std.sys.Clock.Test.advance(std.time.millis(4)) }
+            let event = Event.Pending
+            for _ in 0..100 {
+                event = worker.step(m, mut link, mut rings)
+                if event != .Pending { break }
+            }
+            let expected: Event = match mode { 0 | 1 => .Superseded, 2 => .Late, _ => .Lost }
+            assert event == expected && PipeLog.waits() == 0
+            assert m.poll(9, t, []) is .Fallback(reason) && reason == expected
+            assert m.poll(9, t, []) is .Fallback(_)
+            if mode == 0 { assert m.submit(9, t, costs(), p, [source(), source()]) == .Pending }
+        } }
+    }
+}

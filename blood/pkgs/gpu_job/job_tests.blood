@@ -28,6 +28,13 @@ test "GPU command bounds and layout are checked before reading shared pictures" 
     let bytes = command(order, p)
     let (decoded, work) = unpack(c, bytes)?
     assert decoded == order && work == .Some(p)
+    assert std.bytes.load_u32_le(bytes, COMMAND_BYTES - 4) == 2
+    for mode in [0u8, 1, 3, 4, 255] {
+        let changed = bytes.clone()
+        changed[COMMAND_BYTES - 4] = mode
+        let (_, declined) = unpack(c, changed)?
+        assert declined is .None
+    }
     for at in [32u64, 56, 80, 104] {
         let bad = bytes.clone()
         bad[at] = 1

@@ -1,0 +1,47 @@
+namespace freemix.gpu_client
+
+/// Reconstruct the exact plan the helper would draw. A new layer field defaults to a refusal
+/// whenever it would change that equality. Only an evidence run can send bilinear for a decline.
+priv fn describe(c: freemix.gpu_job.Canvas, plan: freemix.compositor.RenderPlan, inputs: [freemix.types.RawVideo], evidence: bool) -> Option<freemix.gpu_job.Overlay> {
+    if freemix.gpu_job.canvas(plan.width, plan.height) != .Some(c) || plan.layers.len() != 2 || inputs.len() != 2 { return .None }
+    let l = plan.layers[1]
+    if l.translation_x < 0 || l.translation_y < 0 || l.translation_x >= plan.width.to_i64() || l.translation_y >= plan.height.to_i64() || l.opacity_bp > 10_000 { return .None }
+    let p = freemix.gpu_job.Overlay { x: l.translation_x.to_u32(), y: l.translation_y.to_u32(), opacity: l.opacity_bp.to_u32(), smooth: evidence && l.sampling == .Bilinear }
+    if plan != c.plan(p) { return .None }
+    for f in inputs {
+        if f.format != inputs[0].format || f.format.pixel != .Rgba8 || f.format.scan != .Progressive || f.format.color != freemix.types.BT709_LIMITED ||
+            f.format.dims.width != plan.width || f.format.dims.height != plan.height || f.data.len() != c.source().bytes() { return .None }
+    }
+    .Some(p)
+}
+
+pub fn eligible(c: freemix.gpu_job.Canvas, plan: freemix.compositor.RenderPlan, inputs: [freemix.types.RawVideo]) -> bool {
+    describe(c, plan, inputs, false) is .Some(_)
+}
+
+/// Scene is the caller's revision of the prepared scene including source bindings. It is local,
+/// never sent to the child. A request number is never reused on the same ring.
+@derive(Copy, Eq)
+pub struct Ticket {
+    pub tag: freemix.picture_ring.Tag
+    pub scene: u64
+    pub canvas: freemix.gpu_job.Canvas
+    pub until: u64
+    pub route: Route
+}
+
+/// Owned result. Only a hardware reply for the still-current ticket can be published.
+pub struct Completed {
+    priv ticket: Ticket
+    priv hardware: bool
+    priv pixels: Vec<u8>
+}
+
+pub fn Completed.take(move result: Completed, current: Ticket, now: u64) -> Option<Vec<u8>> {
+    if !result.hardware || current.route != .Draw || result.ticket != current || now >= current.until { return .None }
+    .Some(move result.pixels)
+}
+
+pub fn Completed.agrees(result: Completed, current: Ticket, now: u64, reference: [u8]) -> bool {
+    result.ticket == current && now < current.until && result.pixels[..] == reference
+}

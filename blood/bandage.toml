@@ -67,7 +67,7 @@ reason = "system calls stay in the packages that wrap them"
 to = "freemix.process"
 only_from = [
     "freemix.effects", "freemix_fx_host", "freemix_fx_probe",
-    "freemix_gpu_rig",
+    "freemix_gpu_rig", "freemix.gpu_client",
     # Starts and ends the one confined process of each agent program. No other package of the script engine
     # (freemix.codemode, vendor/psychoscript) may use freemix.process: programs must not reach it.
     "freemix.program_child",

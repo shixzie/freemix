@@ -25,18 +25,23 @@ pub struct Overlay { pub x: u32, pub y: u32, pub opacity: u32, pub smooth: bool 
 
 pub fn Canvas.plan(c: Canvas, p: Overlay) -> freemix.compositor.RenderPlan {
     let (w, h) = (c.width.to_u64(), c.height.to_u64())
+    // live_video orders layers before compile_scene assigns their indices at equal z.
     freemix.compositor.RenderPlan {
-        width: w, height: h, background: freemix.compositor.Rgba8.new(12, 34, 56, 255)
+        width: w, height: h, background: freemix.compositor.Rgba8.new(0, 0, 0, 255)
         target: .Program, safe_areas: [], center_cross: freemix.compositor.CenterCross {}
         layers: [freemix.compositor.LayerSpec { source_slot: 0, z: 0, scale_width: w, scale_height: h },
-            freemix.compositor.LayerSpec { source_slot: 1, z: 1, translation_x: p.x.to_i64(), translation_y: p.y.to_i64(),
+            freemix.compositor.LayerSpec { source_slot: 1, z: 0, scene_index: 1, translation_x: p.x.to_i64(), translation_y: p.y.to_i64(),
                 scale_width: w / 2, scale_height: h / 2, opacity_bp: p.opacity.to_u64(), sampling: if p.smooth { .Bilinear } else { .Nearest } }]
     }
 }
 
+// Bit 1 selects the opaque black Program background. Helpers that only
+// understand the original diagnostic backdrop decline this combination.
+priv const BLACK_NEAREST: u32 = 2
+
 pub fn command(order: freemix.picture_ring.Order, p: Overlay) -> Vec<u8> {
     let b = order.encode()
-    for v in [p.x, p.y, p.opacity, if p.smooth { 1u32 } else { 0u32 }] { b.push_u32_le(v) }
+    for v in [p.x, p.y, p.opacity, if p.smooth { BLACK_NEAREST | 1 } else { BLACK_NEAREST }] { b.push_u32_le(v) }
     b
 }
 
@@ -52,7 +57,7 @@ pub fn unpack(c: Canvas, b: [u8]) -> (freemix.picture_ring.Order, Option<Overlay
     let y = std.bytes.load_u32_le(b, n + 4)
     let opacity = std.bytes.load_u32_le(b, n + 8)
     if o.answer.form != c.output() || o.pictures[0].form != c.source() || o.pictures[1].form != c.source() ||
-        x >= c.width || y >= c.height || opacity > 10_000 || std.bytes.load_u32_le(b, n + 12) != 0 { return (move o, .None) }
+        x >= c.width || y >= c.height || opacity > 10_000 || std.bytes.load_u32_le(b, n + 12) != BLACK_NEAREST { return (move o, .None) }
     (move o, .Some(Overlay { x, y, opacity, smooth: false }))
 }
 

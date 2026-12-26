@@ -1,0 +1,199 @@
+namespace freemix.gpu_client
+
+// Only the worker touches a Link. Its owner supplies one approved process and a fresh one-slot
+// ring on Linux or no ring on macOS. Retire the entire session after a terminal event. No call here starts, waits for or reaps a child.
+@derive(Copy, Eq, Show)
+pub enum Event { Pending, Ready, EvidenceOnly, NoCard, Busy, Declined, Lost, Late, Superseded, Mismatch, BadSum, Finished }
+
+@derive(Copy, Eq)
+priv enum Phase { Hello, Idle, Writing, Reading, Done, Retired }
+
+pub struct Link {
+    priv id: u64
+    priv phase: Phase = .Hello
+    priv hardware: bool = false
+    priv startup: u64
+    priv canvas: freemix.gpu_job.Canvas
+    priv pending: Option<Ticket> = .None
+    priv framed: bool
+    priv last: u64 = 0
+    priv bodies: Vec<Vec<u8>> = []
+    priv checksum: Option<u64> = .None
+    priv blocked: Option<bool> = .None
+    priv send: Vec<u8> = []
+    priv reply: Vec<u8> = []
+    priv at: u64 = 0
+    priv slot: u32 = 0
+    priv done: Option<Completed> = .None
+}
+
+pub fn attach(id: u64, canvas: freemix.gpu_job.Canvas, startup: u64) -> Link { Link { id, canvas, startup, framed: std.os.target() is .MacOs } }
+
+priv fn retire(mut link: Link, event: Event) -> Event {
+    link.phase = .Retired
+    link.send = []
+    link.bodies = []
+    link.reply = []
+    link.blocked = .None
+    link.done = .None
+    link.pending = .None
+    event
+}
+
+/// One readiness poll. A test handshake can only produce shadow comparisons, never pixels.
+pub fn Link.hello(mut link: Link) -> Event needs { freemix.process.Processes, std.sys.Clock } {
+    if link.phase != .Hello { return .Busy }
+    if std.sys.Clock.now() >= link.startup { return retire(mut link, .Late) }
+    let b: [u8; 1] = [0]
+    if (try freemix.process.Processes.poll_once(link.id)).is_err() { return retire(mut link, .Lost) }
+    let .Ok(step) = (try freemix.process.Processes.read(link.id, .Stdout, mut b)) else { return retire(mut link, .Lost) }
+    if std.sys.Clock.now() >= link.startup { return retire(mut link, .Late) }
+    if step == .Blocked { return .Pending }
+    if step != (freemix.process.Transfer.Moved { bytes: 1 }) { return retire(mut link, .Lost) }
+    if b[0] == 'N' { return retire(mut link, .NoCard) }
+    if b[0] != 'H' && b[0] != 'T' { return retire(mut link, .Mismatch) }
+    link.hardware = b[0] == 'H'
+    link.phase = .Idle
+    if link.hardware { .Ready } else { .EvidenceOnly }
+}
+
+priv fn prepare_ring(mut link: Link, mut ring: freemix.picture_ring.Ring, ticket: Ticket,
+    p: freemix.gpu_job.Overlay, inputs: [freemix.types.RawVideo]) -> Event needs { freemix.picture_ring.Sealed } {
+    let c = link.canvas
+    let .Ok(taken) = (try ring.begin(ticket.tag, c.output())) else { return retire(mut link, .Mismatch) }
+    let .Some(order) = taken else { return .Busy }
+    let work = order
+    for input in inputs {
+        if (try ring.add(mut work, c.source(), input.data)).is_err() {
+            ring.cancel(work)
+            return retire(mut link, .Lost)
+        }
+    }
+    link.send = freemix.gpu_job.command(work, p)
+    link.reply = Vec.zeroed_u8(freemix.gpu_job.REPLY_BYTES)
+    link.slot = work.slot
+    .Pending
+}
+
+/// Keep the two immutable bodies separate, in reverse order for pop. No per-turn frame copies.
+priv fn prepare_pipe(mut link: Link, ticket: Ticket, p: freemix.gpu_job.Overlay, inputs: [freemix.types.RawVideo]) -> Event {
+    let .Ok(command) = (try freemix.gpu_job.pipe_command(link.canvas, ticket.tag, p, inputs[0].data, inputs[1].data))
+        else { return retire(mut link, .Mismatch) }
+    link.send = move command
+    link.bodies.push(inputs[1].data.clone())
+    link.bodies.push(inputs[0].data.clone())
+    link.reply = Vec.zeroed_u8(freemix.gpu_job.PIPE_REPLY_BYTES)
+    link.checksum = .None
+    .Pending
+}
+
+/// A busy client never displaces an earlier job. No copy is made for refused work.
+pub fn Link.offer(mut link: Link, mut rings: [freemix.picture_ring.Ring], ticket: Ticket, plan: freemix.compositor.RenderPlan,
+    inputs: [freemix.types.RawVideo]) -> Event needs { freemix.picture_ring.Sealed, std.sys.Clock } {
+    if link.phase != .Idle { return .Busy }
+    if ticket.route == .Cpu || (!link.hardware && ticket.route != .Shadow) || ticket.canvas != link.canvas { return .Declined }
+    if std.sys.Clock.now() >= ticket.until { return retire(mut link, .Late) }
+    let .Some(p) = describe(link.canvas, plan, inputs, !link.hardware) else { return .Declined }
+    if ticket.tag.request <= link.last || rings.len() != (if link.framed { 0 } else { 1 }) { return retire(mut link, .Mismatch) }
+    let event = if link.framed { prepare_pipe(mut link, ticket, p, inputs) } else { prepare_ring(mut link, mut rings[0], ticket, p, inputs) }
+    if event != .Pending { return event }
+    link.last = ticket.tag.request
+    link.pending = .Some(ticket)
+    link.blocked = .None
+    link.at = 0
+    link.phase = .Writing
+    if std.sys.Clock.now() >= ticket.until { return retire(mut link, .Late) }
+    .Pending
+}
+
+/// For an isolated worker's scheduler only: Some(true) means wait for writable stdin,
+/// Some(false) for readable stdout. None means progress, so no wait is necessary.
+pub fn Link.blocked_on_write(link: Link) -> Option<bool> { link.blocked }
+
+/// One nonblocking transfer. Partial progress is retained across turns.
+priv fn transfer(mut link: Link) -> Event needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let _ = freemix.process.Processes.poll_once(link.id)?
+    let writing = link.phase == .Writing
+    let step = if writing { freemix.process.Processes.write(link.id, .Stdin, link.send[link.at..])? }
+        else { freemix.process.Processes.read(link.id, .Stdout, mut link.reply[link.at..])? }
+    link.blocked = .None
+    if step == .Blocked { link.blocked = .Some(writing); return .Pending }
+    let .Moved { bytes } = step else { return .Lost }
+    if bytes == 0 { return .Lost }
+    link.at += bytes
+    if writing && link.at == link.send.len() {
+        link.at = 0
+        if !link.bodies.is_empty() {
+            let .Ok(body) = (try link.bodies.pop()) else { return .Lost }
+            link.send = move body
+        } else {
+            link.send = []
+            link.phase = .Reading
+        }
+    }
+    if !writing && link.at == link.reply.len() { .Finished } else { .Pending }
+}
+
+priv fn collect(mut link: Link, mut ring: freemix.picture_ring.Ring, ticket: Ticket) -> Event needs { freemix.picture_ring.Sealed } {
+    let .Ok(answer) = (try freemix.gpu_job.matched(link.reply, ticket.tag, link.slot)) else { return retire(mut link, .Mismatch) }
+    let pixels: Vec<u8> = []
+    let .Ok(settled) = (try ring.settle(answer, ticket.tag.generation, mut pixels)) else { return retire(mut link, .BadSum) }
+    if ring.outstanding() != 0 { return retire(mut link, .Mismatch) }
+    link.pending = .None
+    match settled {
+        .Picture { tag, form } if tag == ticket.tag && form == ticket.canvas.output() => {
+            link.done = .Some(Completed { ticket, hardware: link.hardware, pixels: move pixels })
+            link.phase = .Done
+            .Finished
+        }
+        .Declined { tag } if tag == ticket.tag => { link.phase = .Idle; .Declined }
+        _ => retire(mut link, .Mismatch)
+    }
+}
+
+priv fn collect_pipe(mut link: Link, ticket: Ticket) -> Event {
+    if link.checksum is .Some(sum) {
+        let .Ok(valid) = (try freemix.gpu_job.pipe_verified(link.canvas, sum, link.reply)) else { return retire(mut link, .Mismatch) }
+        if !valid { return retire(mut link, .BadSum) }
+        let pixels = std.mem.take(mut link.reply)
+        link.done = .Some(Completed { ticket, hardware: link.hardware, pixels: move pixels })
+        link.pending = .None
+        link.phase = .Done
+        return .Finished
+    }
+    // Match identity and advertised length before allocating the locally bounded output.
+    let .Ok(checksum) = (try freemix.gpu_job.pipe_matched(link.canvas, ticket.tag, link.reply)) else { return retire(mut link, .Mismatch) }
+    link.checksum = checksum
+    if link.checksum is .None {
+        link.pending = .None
+        link.phase = .Idle
+        return .Declined
+    }
+    let .Ok(n) = (try freemix.gpu_job.pipe_bytes(link.canvas)) else { return retire(mut link, .Mismatch) }
+    link.reply = Vec.zeroed_u8(n)
+    link.at = 0
+    .Pending
+}
+
+pub fn Link.turn(mut link: Link, mut rings: [freemix.picture_ring.Ring], current: Ticket) -> Event
+    needs { freemix.process.Processes, freemix.picture_ring.Sealed, std.sys.Clock } {
+    let .Some(ticket) = link.pending else { return .Busy }
+    if ticket != current { return retire(mut link, .Superseded) }
+    if std.sys.Clock.now() >= ticket.until { return retire(mut link, .Late) }
+    let .Ok(event) = (try transfer(mut link)) else { return retire(mut link, .Lost) }
+    if event == .Lost { return retire(mut link, .Lost) }
+    if std.sys.Clock.now() >= ticket.until { return retire(mut link, .Late) }
+    let result = if event != .Finished { event }
+        else if link.framed { collect_pipe(mut link, ticket) }
+        else if rings.len() == 1 { collect(mut link, mut rings[0], ticket) }
+        else { retire(mut link, .Mismatch) }
+    if std.sys.Clock.now() >= ticket.until { return retire(mut link, .Late) }
+    result
+}
+
+/// Pass this value through a bounded channel. Recheck time and ticket on the receiving side.
+pub fn Link.remove(mut link: Link) -> Option<Completed> {
+    if link.phase != .Done { return .None }
+    link.phase = .Idle
+    link.done.take()
+}

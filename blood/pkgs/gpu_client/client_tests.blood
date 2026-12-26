@@ -1,0 +1,200 @@
+namespace freemix.gpu_client
+
+priv service PipeLog {
+    fn sent() -> Vec<u8>
+    fn waits() -> u64
+}
+
+// The first write blocks. Every subsequent transfer is short. No call may wait.
+priv layer Fragments(move bytes: Vec<u8>): freemix.process.Processes, PipeLog {
+    let remaining: std.sync.Mutex<Vec<u8>> = std.sync.Mutex.new(move bytes)
+    let written: std.sync.Mutex<Vec<u8>> = std.sync.Mutex.new([])
+    let blocked: std.sync.Mutex<bool> = std.sync.Mutex.new(true)
+    let waited: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn sent() -> Vec<u8> { written.with { v => v.clone() } }
+    fn waits() -> u64 { waited.with { n => n } }
+    fn start(spec: freemix.process.ProcSpec) -> u64 { 1 }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus {
+        freemix.process.ProcStatus { id, pid: 1, phase: .Running, stdin_open: true, stdout_open: true, extra_open: false, stderr_bytes: 0 }
+    }
+    fn read(id: u64, port: freemix.process.ProcPort, mut into: [u8]) -> freemix.process.Transfer {
+        let cap = std.num.min(7u64, into.len())
+        let part = remaining.with { mut v =>
+            let n = std.num.min(cap, v.len())
+            let data = v[..n].to_vec()
+            v.consume(n)
+            data
+        }
+        if part.is_empty() { return .Closed }
+        for i in 0..part.len() { into[i] = part[i] }
+        .Moved { bytes: part.len() }
+    }
+    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer {
+        let stuck = blocked.with { mut b => let previous = b; b = false; previous }
+        if stuck { return .Blocked }
+        let part = bytes[..std.num.min(13u64, bytes.len())].to_vec()
+        written.with { mut v => v.push_bytes(part) }
+        .Moved { bytes: part.len() }
+    }
+    fn wait(id: u64, writes: bool, timeout_ms: u64) -> freemix.process.ProcReady {
+        waited.with { mut n => n += 1 }
+        freemix.process.ProcReady {}
+    }
+    fn close(id: u64, port: freemix.process.ProcPort) {}
+    fn stop(id: u64, policy: freemix.process.StopPolicy) {}
+    fn release(id: u64) {}
+    fn abort(id: u64) {}
+    fn stderr(id: u64) -> freemix.process.StderrTail { freemix.process.StderrTail { bytes: [], dropped: 0 } }
+}
+
+priv fn sample(until: u64) -> Ticket {
+    Ticket { tag: freemix.picture_ring.Tag { request: 2, frame: 5, layer: 7, generation: 11 }, scene: 8,
+        canvas: freemix.gpu_job.Canvas { width: 5, height: 3 }, until, route: .Draw }
+}
+
+priv fn overlay() -> freemix.gpu_job.Overlay { freemix.gpu_job.Overlay { x: 1, y: 0, opacity: 7600, smooth: false } }
+
+priv fn source() -> freemix.types.RawVideo {
+    freemix.types.RawVideo { format: freemix.types.VideoFormat { dims: freemix.types.VideoDimensions { width: 5, height: 3 },
+        rate: freemix.types.FPS_30, pixel: .Rgba8, scan: .Progressive, color: freemix.types.BT709_LIMITED },
+        data: Vec.zeroed_u8(60), pts_ns: 0, duration_ns: 1 }
+}
+
+test "eligibility compares complete plans, roles, color, scan and exact sizes" {
+    let c = sample(1).canvas
+    let p = c.plan(overlay())
+    let inputs = [source(), source()]
+    assert eligible(c, p, inputs)
+    assert !eligible(c, p, inputs[..1])
+    assert !eligible(c, c.plan(freemix.gpu_job.Overlay { smooth: true, ..overlay() }), inputs)
+    let other = p.clone()
+    other.layers[0].source_slot = 1
+    assert !eligible(c, other, inputs)
+    other = p.clone()
+    other.layers[1].rotation = .Deg90
+    assert !eligible(c, other, inputs)
+    other = p.clone()
+    other.background.r = 1
+    assert !eligible(c, other, inputs)
+    let f = source()
+    f.format.color.transfer = .Pq
+    assert !eligible(c, p, [f.clone(), f.clone()])
+    f = source()
+    f.format.scan = .InterlacedTff
+    assert !eligible(c, p, [source(), f.clone()])
+    f = source()
+    f.data.truncate(59)
+    assert !eligible(c, p, [source(), f])
+}
+
+priv fn response(ticket: Ticket) -> Vec<u8> {
+    // The new output slot is all zeros. A correct checksum lets the real ring settle it.
+    let answer = freemix.picture_ring.Answer { request: ticket.tag.request, slot: 0, sum: .Some(freemix.picture_ring.picture_sum(Vec.zeroed_u8(60))) }
+    let b: Vec<u8> = ['H']
+    b.push_bytes(freemix.gpu_job.reply(answer, ticket.tag))
+    b
+}
+
+test "single nonblocking steps preserve fragments, backpressure and exactly one completion" {
+    if !std.os.linux() { return }
+    let t = sample(100 * MS)
+    let c = t.canvas
+    provide { std.Unsafe, std.sys.Clock.Test, Fragments(response(t)) } { provide { freemix.picture_ring.Sealed } {
+        let rings: Vec<freemix.picture_ring.Ring> = [freemix.picture_ring.new_ring(1, c.room(), c.room())?]
+        defer rings[0].shut()
+        let link = attach(1, c, t.until)
+        assert link.hello() == .Ready
+        let plan = c.plan(overlay())
+        let inputs = [source(), source()]
+        assert link.offer(mut rings, t, plan, inputs) == .Pending
+        assert link.offer(mut rings, t, plan, inputs) == .Busy
+        assert link.turn(mut rings, t) == .Pending && PipeLog.sent().is_empty()
+        assert link.turn(mut rings, t) == .Pending && PipeLog.sent().len() == 13
+        let event = Event.Pending
+        for _ in 0..40 {
+            event = link.turn(mut rings, t)
+            if event != .Pending { break }
+        }
+        assert event == .Finished && PipeLog.waits() == 0 && rings[0].outstanding() == 0
+        let (order, op) = freemix.gpu_job.unpack(c, PipeLog.sent())?
+        assert order.tag == t.tag && op == .Some(overlay())
+        assert link.offer(mut rings, t, plan, inputs) == .Busy
+        let .Some(done) = link.remove() else { fail freemix.picture_ring.RingFailure.Invalid { detail: "missing" } }
+        assert link.remove() is .None
+        assert Completed.take(move done, t, std.sys.Clock.now()) == .Some(Vec.zeroed_u8(60))
+    } }
+}
+
+test "expired, superseded or lost jobs retire the link without recycling a lent slot" {
+    if !std.os.linux() { return }
+    let t = sample(5 * MS)
+    let c = t.canvas
+    for mode in 0..3 {
+        provide { std.Unsafe, std.sys.Clock.Test, Fragments([72u8]) } { provide { freemix.picture_ring.Sealed } {
+            let rings: Vec<freemix.picture_ring.Ring> = [freemix.picture_ring.new_ring(1, c.room(), c.room())?]
+            defer rings[0].shut()
+            let link = attach(1, c, t.until)
+            assert link.hello() == .Ready
+            let plan = c.plan(overlay())
+            assert link.offer(mut rings, t, plan, [source(), source()]) == .Pending
+            let current = t
+            if mode == 0 { std.sys.Clock.Test.advance(std.time.millis(5)) }
+            if mode == 1 { current.scene += 1 }
+            let result = Event.Pending
+            for _ in 0..30 {
+                result = link.turn(mut rings, current)
+                if result != .Pending { break }
+            }
+            assert result == (match mode { 0 => .Late, 1 => .Superseded, _ => .Lost })
+            assert rings[0].outstanding() == 1 && link.remove() is .None
+            assert link.offer(mut rings, t, plan, [source(), source()]) == .Busy
+        } }
+    }
+}
+
+test "publication checks all identity fields, scene, canvas, deadline, route and device again" {
+    let t = sample(100)
+    for mode in 0..10 {
+        let current = t
+        match mode {
+            0 => current.tag.frame += 1
+            1 => current.tag.layer += 1
+            2 => current.tag.generation += 1
+            3 => current.tag.request += 1
+            4 => current.scene += 1
+            5 => current.canvas.width += 1
+            6 => current.until += 1
+            7 => current.route = .Shadow
+            _ => {}
+        }
+        let done = Completed { ticket: t, hardware: mode != 8, pixels: [1] }
+        assert Completed.take(move done, current, if mode == 9 { 100 } else { 99 }) is .None
+    }
+    let shadow = Ticket { route: .Shadow, ..t }
+    let done = Completed { ticket: shadow, hardware: true, pixels: [1] }
+    assert done.agrees(shadow, 99, [1]) && !done.agrees(shadow, 99, [2])
+    assert Completed.take(move done, shadow, 99) is .None
+}
+
+test "a software handshake cannot take a live frame and missing or expired greetings never start" {
+    if !std.os.linux() { return }
+    let t = sample(100 * MS)
+    let c = t.canvas
+    provide { std.Unsafe, std.sys.Clock.Test, Fragments([84u8]) } { provide { freemix.picture_ring.Sealed } {
+        let rings: Vec<freemix.picture_ring.Ring> = [freemix.picture_ring.new_ring(1, c.room(), c.room())?]
+        defer rings[0].shut()
+        let link = attach(1, c, t.until)
+        assert link.hello() == .EvidenceOnly
+        assert link.offer(mut rings, t, c.plan(overlay()), [source(), source()]) == .Declined
+        assert rings[0].outstanding() == 0 && PipeLog.sent().is_empty()
+    } }
+    provide { std.sys.Clock.Test, Fragments([78u8]) } {
+        let link = attach(1, c, t.until)
+        assert link.hello() == .NoCard
+        assert link.hello() == .Busy
+    }
+    provide { std.sys.Clock.Test, Fragments([72u8]) } {
+        let link = attach(1, c, std.sys.Clock.now())
+        assert link.hello() == .Late
+    }
+}

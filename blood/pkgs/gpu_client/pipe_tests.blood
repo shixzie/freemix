@@ -1,0 +1,88 @@
+namespace freemix.gpu_client
+
+// Exercise the Mac state machine with deterministic fragments on either host. Only these
+// same-package tests override the transport; a normal Link uses the build target.
+priv fn feed(mut link: Link, ticket: Ticket) -> Event needs { freemix.process.Processes, freemix.picture_ring.Sealed, std.sys.Clock } {
+    let rings: Vec<freemix.picture_ring.Ring> = []
+    let event = Event.Pending
+    for _ in 0..100 {
+        event = link.turn(mut rings, ticket)
+        if event != .Pending { break }
+    }
+    event
+}
+
+test "framed link pins the two inputs, survives a decline, consumes only exact replies and rejects replay" {
+    let t = sample(100 * MS)
+    let next = t
+    next.tag.request += 1
+    next.tag.frame += 1
+    let c = t.canvas
+    let data = Vec.zeroed_u8(60)
+    data[59] = 171
+    let messages: Vec<u8> = ['H']
+    messages.push_bytes(freemix.gpu_job.pipe_reply(c, t.tag, [])?)
+    messages.push_bytes(freemix.gpu_job.pipe_reply(c, next.tag, data)?)
+    messages.push_bytes(data)
+    provide { std.Unsafe, std.sys.Clock.Test, Fragments(move messages) } { provide { freemix.picture_ring.Sealed } {
+        let link = attach(1, c, t.until)
+        link.framed = true
+        let rings: Vec<freemix.picture_ring.Ring> = []
+        let inputs = [source(), source()]
+        inputs[0].data[1] = 23
+        inputs[1].data[1] = 90
+        let plan = c.plan(overlay())
+        let wanted = freemix.gpu_job.pipe_command(c, t.tag, overlay(), inputs[0].data, inputs[1].data)?
+        wanted.push_bytes(inputs[0].data)
+        wanted.push_bytes(inputs[1].data)
+        assert link.hello() == .Ready
+        assert link.offer(mut rings, t, plan, inputs) == .Pending
+        inputs[0].data[1] = 44
+        assert link.turn(mut rings, t) == .Pending && link.blocked_on_write() == .Some(true)
+        assert feed(mut link, t) == .Declined && link.remove() is .None
+        assert PipeLog.sent() == wanted
+        assert link.offer(mut rings, next, plan, inputs) == .Pending
+        assert feed(mut link, next) == .Finished
+        let .Some(done) = link.remove() else { fail freemix.picture_ring.RingFailure.Broken { detail: "missing completion" } }
+        assert Completed.take(move done, next, 1) == .Some(data)
+        assert link.offer(mut rings, next, plan, inputs) == .Mismatch
+        assert PipeLog.waits() == 0
+    } }
+}
+
+test "framed link rejects identity, size, checksum, short body, supersession and expiry during payload" {
+    let t = sample(5 * MS)
+    let c = t.canvas
+    for fault in 0..6 {
+        let data = Vec.zeroed_u8(60)
+        let head = freemix.gpu_job.pipe_reply(c, t.tag, data)?
+        if fault == 0 { head[56] = head[56] ^ 1 }
+        if fault == 1 { head[64] = 255 }
+        if fault == 2 { data[0] = 42 }
+        if fault == 3 { data.truncate(59) }
+        let messages: Vec<u8> = ['H']
+        messages.push_bytes(head)
+        messages.push_bytes(data)
+        provide { std.Unsafe, std.sys.Clock.Test, Fragments(move messages) } { provide { freemix.picture_ring.Sealed } {
+            let link = attach(1, c, t.until)
+            link.framed = true
+            let rings: Vec<freemix.picture_ring.Ring> = []
+            let current = t
+            assert link.hello() == .Ready
+            assert link.offer(mut rings, t, c.plan(overlay()), [source(), source()]) == .Pending
+            let event = Event.Pending
+            for _ in 0..100 {
+                event = link.turn(mut rings, current)
+                if event != .Pending { break }
+                if link.checksum is .Some(_) && link.at > 0 {
+                    if fault == 4 { current.scene += 1 }
+                    if fault == 5 { std.sys.Clock.Test.advance(std.time.millis(5)) }
+                }
+            }
+            let expected: Event = match fault { 0 | 1 => .Mismatch, 2 => .BadSum, 3 => .Lost, 4 => .Superseded, _ => .Late }
+            assert event == expected && link.remove() is .None
+            assert link.reply.is_empty() && link.send.is_empty() && link.bodies.is_empty()
+            assert link.offer(mut rings, t, c.plan(overlay()), [source(), source()]) == .Busy
+        } }
+    }
+}

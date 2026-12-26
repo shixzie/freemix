@@ -1,33 +1,7 @@
 namespace freemix_gpu_rig
 
 @derive(Show)
-priv enum Failure { Deadline, Lost, Unexpected { detail: str } }
-
-priv fn check_time(until: u64) needs { std.sys.Clock } fails { Failure } {
-    if std.sys.Clock.now() >= until { fail Failure.Deadline }
-}
-
-/// One absolute deadline across short writes, short reads and all waits.
-priv fn exchange(id: u64, send: [u8], count: u64, until: u64) -> Vec<u8>
-    needs { freemix.process.Processes, std.sys.Clock } fails { Failure, freemix.process.ProcError } {
-    check_time(until)?
-    let out = Vec.zeroed_u8(count)
-    let (w, r) = (0u64, 0u64)
-    while w < send.len() || r < count {
-        check_time(until)?
-        let _ = freemix.process.Processes.poll_once(id)?
-        let writing = w < send.len()
-        let progress = if writing { freemix.process.Processes.write(id, .Stdin, send[w..])? }
-            else { freemix.process.Processes.read(id, .Stdout, mut out[r..])? }
-        match progress {
-            .Moved { bytes } => if writing { w += bytes } else { r += bytes }
-            .Closed => fail Failure.Lost
-            .Blocked => { let _ = freemix.process.Processes.wait(id, writing, 2)? }
-        }
-    }
-    check_time(until)?
-    out
-}
+priv enum Failure { Unexpected { detail: str } }
 
 priv fn source(c: freemix.gpu_job.Canvas, seed: u64, solid: bool) -> freemix.types.RawVideo {
     let dims = freemix.types.VideoDimensions { width: c.width.to_u64(), height: c.height.to_u64() }
@@ -52,77 +26,23 @@ priv fn cpu(plan: freemix.compositor.RenderPlan, inputs: [freemix.types.RawVideo
 @derive(Copy, Eq, Show)
 priv enum Path { Device, Decline, NoCard, Dead, Late, Mismatch, BadSum }
 
-priv fn request(id: u64, mut ring: freemix.picture_ring.Ring, c: freemix.gpu_job.Canvas, tag: freemix.picture_ring.Tag,
-    overlay: freemix.gpu_job.Overlay, inputs: [freemix.types.RawVideo], until: u64) -> (Path, Vec<u8>)
+// This executable owns its entire worker loop. The library only advances one nonblocking
+// transfer at a time; scheduling waits belong here, never in a picture consumer.
+priv fn attempt(mut link: freemix.gpu_client.Link, id: u64, mut rings: [freemix.picture_ring.Ring],
+    ticket: freemix.gpu_client.Ticket, plan: freemix.compositor.RenderPlan, inputs: [freemix.types.RawVideo]) -> (Path, Vec<u8>)
     needs { freemix.process.Processes, std.sys.Clock, freemix.picture_ring.Sealed }
-    fails { Failure, freemix.process.ProcError, freemix.picture_ring.RingFailure } {
-    let .Some(order) = ring.begin(tag, c.output())? else { fail Failure.Unexpected { detail: "slot unavailable" } }
-    let work = order
-    for input in inputs {
-        ring.add(mut work, c.source(), input.data) catch {
-            e => { ring.cancel(work); fail move e }
-        }
+    fails { Failure, freemix.process.ProcError } {
+    let (event, pixels) = scheduled(mut link, id, mut rings, ticket, plan, inputs)?
+    match event {
+        .Lost => return (.Dead, [])
+        .Late => return (.Late, [])
+        .Mismatch | .Superseded => return (.Mismatch, [])
+        .BadSum => return (.BadSum, [])
+        .Declined => return (.Decline, [])
+        .Finished => {}
+        _ => fail Failure.Unexpected { detail: "unexpected frame event ${event}" }
     }
-    let bytes = exchange(id, freemix.gpu_job.command(work, overlay), freemix.gpu_job.REPLY_BYTES, until)?
-    let answer = freemix.gpu_job.matched(bytes, tag, work.slot) catch {
-        freemix.picture_ring.RingFailure.Broken { .. } => return (.Mismatch, [])
-        e => fail move e
-    }
-    let out: Vec<u8> = []
-    let settled = ring.settle(answer, tag.generation, mut out) catch {
-        freemix.picture_ring.RingFailure.Broken { .. } => return (.BadSum, [])
-        e => fail move e
-    }
-    check_time(until)?
-    if ring.outstanding() != 0 { fail Failure.Unexpected { detail: "slot still lent" } }
-    match settled {
-        .Picture { tag: got, form } if got == tag && form == c.output() => (.Device, move out)
-        .Declined { tag: got } if got == tag => (.Decline, [])
-        _ => (.Mismatch, [])
-    }
-}
-
-/// Send each slice directly so the client needs no concatenated copy of the two pictures.
-priv fn pipe_request(id: u64, c: freemix.gpu_job.Canvas, tag: freemix.picture_ring.Tag, overlay: freemix.gpu_job.Overlay,
-    inputs: [freemix.types.RawVideo], until: u64) -> (Path, Vec<u8>)
-    needs { freemix.process.Processes, std.sys.Clock }
-    fails { Failure, freemix.process.ProcError, freemix.picture_ring.RingFailure } {
-    check_time(until)?
-    if inputs.len() != 2 { return (.Mismatch, []) }
-    let header = freemix.gpu_job.pipe_command(c, tag, overlay, inputs[0].data, inputs[1].data)?
-    let _ = exchange(id, header, 0, until)?
-    let _ = exchange(id, inputs[0].data, 0, until)?
-    let reply = exchange(id, inputs[1].data, freemix.gpu_job.PIPE_REPLY_BYTES, until)?
-    let sum = freemix.gpu_job.pipe_matched(c, tag, reply)?
-    check_time(until)?
-    let .Some(expected_sum) = sum else { return (.Decline, []) }
-    let pixels = exchange(id, [], freemix.gpu_job.pipe_bytes(c)?, until)?
-    let good = freemix.gpu_job.pipe_verified(c, expected_sum, pixels)?
-    check_time(until)?
-    if !good { return (.BadSum, []) }
     (.Device, move pixels)
-}
-
-priv fn attempt(id: u64, mut rings: [freemix.picture_ring.Ring], c: freemix.gpu_job.Canvas, tag: freemix.picture_ring.Tag,
-    overlay: freemix.gpu_job.Overlay, inputs: [freemix.types.RawVideo], limit: u64) -> (Path, Vec<u8>)
-    needs { freemix.process.Processes, std.sys.Clock, freemix.picture_ring.Sealed }
-    fails { Failure, freemix.process.ProcError, freemix.picture_ring.RingFailure } {
-    let until = std.sys.Clock.now() + limit
-    if std.os.target() is .MacOs {
-        return try { pipe_request(id, c, tag, overlay, inputs, until)? } catch {
-            Failure.Deadline => (.Late, [])
-            Failure.Lost => (.Dead, [])
-            freemix.process.ProcError.Io { .. } => (.Dead, [])
-            freemix.picture_ring.RingFailure.Invalid { .. } => (.Mismatch, [])
-            freemix.picture_ring.RingFailure.Broken { .. } => (.Mismatch, [])
-            e => fail e
-        }
-    }
-    try { request(id, mut rings[0], c, tag, overlay, inputs, until)? } catch {
-        Failure.Deadline => (.Late, [])
-        Failure.Lost => (.Dead, [])
-        e => fail e
-    }
 }
 
 priv fn expected(mode: str, n: u64) -> Path {
@@ -138,21 +58,34 @@ priv fn expected(mode: str, n: u64) -> Path {
 
 priv fn frames(id: u64, mut rings: [freemix.picture_ring.Ring], c: freemix.gpu_job.Canvas, mode: str, generation: u64)
     needs { freemix.process.Processes, std.sys.Clock, std.sys.Stdio, freemix.picture_ring.Sealed }
-    fails { Failure, freemix.process.ProcError, freemix.picture_ring.RingFailure } {
-    let hello = exchange(id, [], 1, std.sys.Clock.now() + 8_000_000_000)?
+    fails { Failure, freemix.process.ProcError } {
+    let link = freemix.gpu_client.attach(id, c, std.sys.Clock.now() + 8_000_000_000)
+    let hello = link.hello()
+    while hello == .Pending {
+        let _ = freemix.process.Processes.wait(id, false, 1)?
+        hello = link.hello()
+    }
     // Only the explicit two-binary validation run accepts a test handshake. A hardware run
     // takes no fixture path and must never accept a software worker, even by mistake.
-    let wanted: u8 = match mode { "hardware" => 'N', "live" => 'H', _ => 'T' }
-    if hello[0] != wanted { fail Failure.Unexpected { detail: "unexpected device policy" } }
+    let wanted: freemix.gpu_client.Event = match mode { "hardware" => .NoCard, "live" => .Ready, _ => .EvidenceOnly }
+    if hello != wanted { fail Failure.Unexpected { detail: "unexpected device policy" } }
     if std.os.target() is .MacOs && mode == "live" { std.sys.Stdio.eprintln("macOS pipes: production hardware handshake H") }
     let count = if mode == "render" || mode == "live" { 5u64 } else { 1u64 }
     let limit = if mode == "stall" { 50_000_000u64 } else { 3_000_000_000u64 }
+    let breaker = freemix.gpu_client.breaker()
     for n in 0..count {
         let tag = freemix.picture_ring.Tag { request: 71 + n, frame: 1234 + n, layer: 9 + n, generation }
         let overlay = freemix.gpu_job.Overlay { x: (n * 7 + 3).to_u32(), y: (n * 3 + 1).to_u32(), opacity: (3500 + 1200 * n).to_u32(), smooth: n == 2 }
         let inputs = [source(c, n + generation, true), source(c, n + 11, false)]
         let plan = c.plan(overlay)
-        let (path, pixels): (Path, Vec<u8>) = if hello[0] == 'N' { (.NoCard, []) } else { attempt(id, mut rings, c, tag, overlay, inputs, limit)? }
+        let now = std.sys.Clock.now()
+        let until = now + limit
+        let decision = breaker.route(tag.frame, now, .Some(until))
+        if decision == .Cpu { fail Failure.Unexpected { detail: "breaker bypassed an expected fixture" } }
+        let route = if hello == .EvidenceOnly { freemix.gpu_client.Route.Shadow } else { decision }
+        let ticket = freemix.gpu_client.Ticket { tag, scene: n + 1, canvas: c, until, route }
+        let (path, pixels): (Path, Vec<u8>) = if hello == .NoCard { (.NoCard, []) } else { attempt(mut link, id, mut rings, ticket, plan, inputs)? }
+        breaker.record(tag.frame, std.sys.Clock.now(), match path { .Device => .Exact, .Decline => .Declined, .Late => .Late, _ => .Broken })
         // A failed session never gets another order. Nothing copied from its output survives fallback.
         let result = if path == .Device { move pixels } else { cpu(plan, inputs)? }
         if path != expected(mode, n) || result != cpu(plan, inputs)? || result.len() != c.output().bytes() || result == inputs[0].data {

@@ -1,0 +1,84 @@
+namespace freemix.gpu_client
+
+priv const MS: u64 = 1_000_000
+priv const SECOND: u64 = 1_000_000_000
+
+/// Absolute monotonic deadline. The owner provides conservative p95 estimates for this scene.
+/// No hold or previous-frame result when either estimate is missing or there is too little slack.
+pub fn cutoff(tick: u64, period: u64, cpu: Option<u64>, rest: Option<u64>) -> Option<u64> {
+    let .Some(c) = cpu else { return .None }
+    let .Some(r) = rest else { return .None }
+    if c < 4 * MS || c >= period || r >= period - c { return .None }
+    let margin = if period <= 20 * MS { MS } else { 2 * MS }
+    let spare = period - c - r
+    if spare < margin + 4 * MS || tick > 0xffff_ffff_ffff_ffffu64 - (spare - margin) { return .None }
+    .Some(tick + (spare - margin))
+}
+
+@derive(Copy, Eq, Show)
+pub enum Route { Cpu, Draw, Shadow }
+
+@derive(Copy, Eq, Show)
+pub enum Outcome { Exact, Late, Broken, Declined }
+
+/// One worker-local breaker. Frame numbers are monotone within a show. A new show gets a new breaker.
+pub struct Breaker {
+    priv retry: u64 = 0
+    priv delay: u64 = 2_000_000_000
+    priv clean: Option<u64> = .None
+    priv last: Option<u64> = .None
+    priv older: Option<u64> = .None
+    priv probing: bool = false
+    priv matches: u64 = 0
+    priv sampled: Option<u64> = .None
+    priv counted: Option<u64> = .None
+}
+
+pub fn breaker() -> Breaker { Breaker {} }
+
+/// Call once per eligible frame. Never queue work behind an unfinished offer.
+pub fn Breaker.route(mut b: Breaker, frame: u64, now: u64, until: Option<u64>) -> Route {
+    if now >= (until ?? 0) || now < b.retry { return .Cpu }
+    if !b.probing { return .Draw }
+    if frame % 10 != 0 || (b.sampled is .Some(prev) && frame <= prev) { return .Cpu }
+    b.sampled = .Some(frame)
+    .Shadow
+}
+
+priv fn trip(mut b: Breaker, now: u64) {
+    b.retry = now + std.num.min(b.delay, 0xffff_ffff_ffff_ffffu64 - now)
+    b.delay = std.num.min(b.delay * 2, 64 * SECOND)
+    b.clean = .None
+    b.matches = 0
+    b.probing = true
+    b.last = .None
+    b.older = .None
+}
+
+/// A shadow is Exact only after comparing it to the CPU. No shadow can supply a show picture.
+pub fn Breaker.record(mut b: Breaker, frame: u64, now: u64, outcome: Outcome) {
+    if outcome == .Broken { trip(mut b, now); return }
+    if b.probing {
+        if now < b.retry || b.sampled != .Some(frame) || b.counted == .Some(frame) { return }
+        b.counted = .Some(frame)
+        if outcome != .Exact { trip(mut b, now); return }
+        b.matches += 1
+        if b.matches == 30 {
+            b.probing = false
+            b.clean = .Some(now)
+            b.sampled = .None
+        }
+        return
+    }
+    if outcome == .Late {
+        b.clean = .None
+        if (b.last is .Some(last) && frame > last && frame - last == 1) ||
+            (b.older is .Some(older) && frame >= older && frame - older < 60) { trip(mut b, now); return }
+        b.older = b.last
+        b.last = .Some(frame)
+    } else if outcome == .Exact {
+        let start = b.clean ?? now
+        b.clean = .Some(start)
+        if now >= start && now - start >= 60 * SECOND { b.delay = 2 * SECOND }
+    }
+}

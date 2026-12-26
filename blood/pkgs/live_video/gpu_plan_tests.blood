@@ -1,0 +1,68 @@
+namespace freemix.live_video
+
+priv fn inset_plan(bp: u32) -> freemix.compositor.RenderPlan {
+    let canvas = freemix.gpu_job.Canvas { width: 64, height: 32 }
+    canvas.plan(freemix.gpu_job.Overlay { x: 7, y: 3, opacity: bp, smooth: false })
+}
+
+// A successful match deliberately stops this pass so a bypass cannot pass the test.
+priv layer Raster.ProbeJob: Raster {
+    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo]) -> freemix.types.RawVideo
+        fails { freemix.compositor.CompositorError } {
+        if frames.len() == 2 && frames[0] == ht_picture(ht_canvas(), 17) && frames[1] == ht_picture(ht_canvas(), 99) {
+            if plan == inset_plan(10000) { fail freemix.compositor.CompositorError.ConflictingKeys { layer: 0 } }
+            if plan == inset_plan(5020) { fail freemix.compositor.CompositorError.ConflictingKeys { layer: 1 } }
+        }
+        freemix.compositor.compose_cpu(plan, frames)?
+    }
+    fn transition(plan: freemix.compositor.TransitionPlan, from: freemix.types.RawVideo, to: freemix.types.RawVideo) -> freemix.types.RawVideo
+        fails { freemix.compositor.TransitionError } {
+        freemix.compositor.execute_transition(plan, from, to)?
+    }
+    fn rows(mut out: [u8], line: u64, work: PixelWork) { pixel_rows(work, line, 0, mut out) }
+    fn opaque(data: [u8], line: u64) -> bool { all_opaque(data) }
+    fn same(a: [u8], b: [u8], line: u64) -> bool { same_bytes(a, b) }
+    fn set(plan: freemix.virtualset.FramePlan, pictures: [freemix.virtualset.SetSource]) -> freemix.virtualset.SetSurface
+        fails { freemix.virtualset.CompositeError } {
+        freemix.virtualset.composite_frame(plan, pictures)?
+    }
+}
+
+test "GPU worker plan is reachable from Program with two device pictures" {
+    let base = box(0, 0, 64, 32)
+    let inset = box(7, 3, 32, 16)
+    inset.id = freemix.types.LayerId { value: 2 }
+    inset.source = .Input { id: freemix.switcher.input(3) }
+    inset.z_order = 1
+    // Deliberately author in reverse order. Source slots follow draw order.
+    let (show, project) = rig([inset, base].to_vec())
+    show.inputs[0].source = .Scene { scene: show.scenes[0].id }
+    show.inputs[1].source = .Device { stable_key: "wide" }
+    show.inputs[2].source = .Device { stable_key: "detail" }
+    let sources = [freemix.render.SourceFrame.new(2, ht_picture(ht_canvas(), 17)),
+        freemix.render.SourceFrame.new(3, ht_picture(ht_canvas(), 99))].to_vec()
+    provide { Raster.ProbeJob, Bands.Inline } {
+        let previous: Vec<u8> = []
+        for (alpha, bp, width) in [(255u8, 10000u32, 32u32), (128, 5020, 32), (128, 5020, 31)] {
+            show.scenes[0].layers[0].opacity = alpha
+            show.scenes[0].layers[0].geometry.width = width
+            let worker = inset_plan(bp)
+            let probe = Cache.new()
+            let result = try render_on(mut probe, show, project, sources, .Program, W, H)
+            let cache = Cache.new()
+            let program = render(mut cache, show, project, sources, .Program, W, H)?
+            let cpu = freemix.compositor.compose_cpu(worker, [sources[0].frame.clone(), sources[1].frame.clone()])?
+            if width == 32 {
+                if alpha == 255 { assert result is .Err(.Composite(.ConflictingKeys { layer: 0 })) }
+                else { assert result is .Err(.Composite(.ConflictingKeys { layer: 1 })) }
+                assert program.data == cpu.data
+            } else {
+                // No width field on the wire: this inset must stay on the CPU.
+                assert result == .Ok(program.clone())
+                assert program.data != cpu.data
+            }
+            assert program.data != previous
+            previous = program.data.clone()
+        }
+    }
+}

@@ -1,0 +1,146 @@
+namespace freemix.gpu_client
+
+// One show owner offers, cancels and polls. One worker advances its own Link.
+// Neither queue can admit another picture while the worker holds the first.
+priv const FREE: u64 = 0
+priv const ACTIVE: u64 = 1
+priv const CANCELLED: u64 = 2
+priv const CLOSED: u64 = 3
+
+priv struct Snapshot {
+    ticket: Ticket
+    overlay: freemix.gpu_job.Overlay
+    inputs: Vec<freemix.types.RawVideo>
+}
+
+priv struct Reply {
+    ticket: Ticket
+    event: Event
+    result: Option<Completed>
+}
+
+pub struct Mailbox {
+    priv show: u64
+    priv cap: u64
+    priv state: std.sync.Atomic<u64>
+    priv jobs: std.sync.Channel<Snapshot>
+    priv replies: std.sync.Channel<Reply>
+}
+
+pub fn Mailbox.new(show: u64, cap: u64) -> Mailbox {
+    Mailbox { show, cap, state: std.sync.Atomic.new<u64>(FREE), jobs: std.sync.Channel.new<Snapshot>(1), replies: std.sync.Channel.new<Reply>(1) }
+}
+
+pub fn Mailbox.close(m: Mailbox) {
+    m.state.store(CLOSED, std.sync.Ordering.Release)
+    std.sync.Channel.close(m.jobs)
+    std.sync.Channel.close(m.replies)
+}
+
+/// Only after the worker has stopped borrowing the mailbox.
+pub fn Mailbox.release(move m: Mailbox) {
+    let Mailbox { show: _, cap: _, state, jobs, replies } = move m
+    let _ = std.sync.Atomic.into_inner(move state)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move replies)
+}
+
+priv fn change(m: Mailbox, before: u64, after: u64) -> bool {
+    let (_, ok) = m.state.compare_exchange(before, after, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+    ok
+}
+
+/// Keep the reservation until the worker's acknowledgement is consumed, even on cancellation.
+pub fn Mailbox.cancel(m: Mailbox) { let _ = change(m, ACTIVE, CANCELLED) }
+
+@derive(Copy)
+pub enum Budget {
+    Show { tick: u64, period: u64, cpu: Option<u64>, rest: Option<u64> }
+    Diagnostic
+}
+
+// Charge two snapshots, one private output and either the one-slot ring or two pipe copies.
+priv fn payload(c: freemix.gpu_job.Canvas, framed: bool) -> u64 {
+    let n = c.source().bytes()
+    let room = c.room()
+    3 * n + (if framed { 2 * n } else { room.input + room.output })
+}
+
+pub fn Mailbox.submit(m: Mailbox, show: u64, ticket: Ticket, budget: Budget, plan: freemix.compositor.RenderPlan,
+    inputs: [freemix.types.RawVideo]) -> Event needs { std.sys.Clock } {
+    if show != m.show || ticket.route == .Cpu || ticket.tag.request == 0 { return .Declined }
+    if budget is .Show { tick, period, cpu, rest } {
+        if ticket.until > (cutoff(tick, period, cpu, rest) ?? 0) { return .Declined }
+    }
+    if std.sys.Clock.now() >= ticket.until { return .Late }
+    let c = ticket.canvas
+    let fixture = budget is .Diagnostic && ticket.route == .Shadow
+    if !fixture && !eligible(c, plan, inputs) { return .Declined }
+    let .Some(overlay) = describe(c, plan, inputs, fixture) else { return .Declined }
+    if payload(c, std.os.target() is .MacOs) > m.cap { return .Declined }
+    if !change(m, FREE, ACTIVE) { return .Busy }
+    let job = Snapshot { ticket, overlay, inputs: inputs.to_vec() }
+    if std.sys.Clock.now() >= ticket.until || m.state.load(std.sync.Ordering.Acquire) != ACTIVE {
+        let _ = change(m, ACTIVE, FREE)
+        let _ = change(m, CANCELLED, FREE)
+        return .Late
+    }
+    if m.jobs.try_send(move job) is .Err(_) { m.close(); return .Lost }
+    .Pending
+}
+
+/// Worker-local state. A terminal transport failure requires a fresh child and ring.
+pub struct Scheduler {
+    priv show: u64
+    priv current: Option<Ticket> = .None
+}
+pub fn Mailbox.scheduler(m: Mailbox) -> Scheduler { Scheduler { show: m.show } }
+
+priv fn start_job(m: Mailbox, mut s: Scheduler, mut link: Link, mut rings: [freemix.picture_ring.Ring]) -> Event
+    needs { std.sys.Clock, freemix.picture_ring.Sealed } {
+    let .Ok(job) = m.jobs.try_recv() else { return .Busy }
+    s.current = .Some(job.ticket)
+    if m.state.load(std.sync.Ordering.Acquire) != ACTIVE { return .Superseded }
+    link.offer(mut rings, job.ticket, job.ticket.canvas.plan(job.overlay), job.inputs)
+}
+
+/// At most one staging operation or transport step. No scheduling waits.
+pub fn Scheduler.step(mut s: Scheduler, m: Mailbox, mut link: Link, mut rings: [freemix.picture_ring.Ring]) -> Event
+    needs { std.sys.Clock, freemix.picture_ring.Sealed, freemix.process.Processes } {
+    if s.show != m.show { return retire(mut link, .Superseded) }
+    let event = if s.current is .Some(t) {
+        if m.state.load(std.sync.Ordering.Acquire) != ACTIVE { retire(mut link, .Superseded) }
+        else { link.turn(mut rings, t) }
+    } else { start_job(m, mut s, mut link, mut rings) }
+    if event == .Pending { return event }
+    let .Some(ticket) = s.current.take() else { return event }
+    let result: Option<Completed> = if event == .Finished { link.remove() } else { .None }
+    if m.replies.try_send(Reply { ticket, event, result: move result }) is .Err(_) { m.close(); return .Lost }
+    event
+}
+
+pub enum Delivery { Waiting, Fallback(Event), Picture(Vec<u8>), Compared(bool) }
+
+/// The show owner cancels when choosing CPU. A shadow yields only a comparison against that CPU picture.
+pub fn Mailbox.poll(m: Mailbox, show: u64, current: Ticket, reference: [u8]) -> Delivery needs { std.sys.Clock } {
+    if show != m.show { m.close(); return .Fallback(.Superseded) }
+    if std.sys.Clock.now() >= current.until { m.cancel() }
+    let .Ok(reply) = m.replies.try_recv() else {
+        if std.sys.Clock.now() >= current.until { return .Fallback(.Late) }
+        if m.state.load(std.sync.Ordering.Acquire) != ACTIVE { return .Fallback(.Superseded) }
+        return .Waiting
+    }
+    let live = change(m, ACTIVE, FREE)
+    if !live { let _ = change(m, CANCELLED, FREE) }
+    if std.sys.Clock.now() >= current.until { return .Fallback(.Late) }
+    if !live || reply.ticket != current { return .Fallback(.Superseded) }
+    if reply.event != .Finished { return .Fallback(reply.event) }
+    let .Some(done) = reply.result else { return .Fallback(.Lost) }
+    if current.route == .Shadow {
+        let exact = done.agrees(current, std.sys.Clock.now(), reference)
+        if std.sys.Clock.now() >= current.until { return .Fallback(.Late) }
+        return .Compared(exact)
+    }
+    let .Some(pixels) = Completed.take(move done, current, std.sys.Clock.now()) else { return .Fallback(.Mismatch) }
+    .Picture(move pixels)
+}
