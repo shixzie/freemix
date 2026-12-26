@@ -343,6 +343,9 @@ priv fn seat_return(mut s: RtcSeat, sound: freemix.guest.MediaSound, now_ms: u64
 priv fn seat_step(mut s: RtcSeat, now_ms: u64, mut sends: Vec<freemix.network.WebrtcSend>) -> bool
     needs { freemix.av.Opus, freemix.guest.MediaLinks, freemix.process.Processes, std.sys.Env } {
     if s.call.ended() is .Some(_) { return false }
+    // The HTTP worker can admit a new seat after the socket worker sampled
+    // this round's clock. Leave its sequence and media deadlines untouched.
+    if now_ms < s.offered_ms { return true }
     let turn = now_ms - s.first_ms + 2
     let here = now_ms < s.call.heard_ms() + SILENT_MS
     if here && now_ms >= s.sound_ms {

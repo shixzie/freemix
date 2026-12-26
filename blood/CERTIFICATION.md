@@ -653,6 +653,13 @@ Row: GX-007.
 
 Rows: RC-001, RC-002, RC-003, IN-029.
 
+RTC cameras share a budget of 96 pictures/s. Each RTC input is capped at
+the show rate or 30 pictures/s, whichever is lower. The scheduler reserves
+up to 12 pictures/s per HTTPS camera. Reconnect after increasing the show
+rate to update the decoder filter. The separate 120 pictures/s experiment
+had excessive CPU contention in all eight runs. Throughput under load
+remains unverified.
+
 **Direct FFmpeg returns.** On Linux x86-64 with FFmpeg 7.1.6, one Chromium
 guest received the same test show with each encoder backend. `rtc_voice.sh`
 checked the 1 kHz tone, silence and recovery at a 20 ms packet interval.
