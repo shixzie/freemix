@@ -1,5 +1,5 @@
 """The cases of browser_memory.sh."""
-import os, signal, sys, time
+import os, re, signal, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from browser_show import *
@@ -85,6 +85,14 @@ def storm(name, greedy, *words):
         check("%s: the kernel ended pages only" % name, number(UNIT + "/freemixd/memory.events", "oom_kill") == 0 and number(UNIT + "/memory.events.local", "oom") == 0 and kills > 0, kills)
         check("%s: the page on air never stopped" % name, d.feed(calm).get("state") == "playing" and d.feed(calm).get("reconnects") == tries, d.feed(calm))
         check("%s: the picture on air is its picture" % name, near(d.pixel(960, 100), (0, 0, 255)), d.pixel(960, 100))
+        # What the operator sees of it: the list and the statistics name the page, the number of new starts and the reason.
+        code, listed, err = d.cli("remote", "127.0.0.1:%d" % d.control, "browser", "list")
+        rows = {n: next((l for l in listed.splitlines() if l.startswith("input %d " % n)), "") for n in where}
+        check("%s: browser list says how often and why each page was started again" % name, code == 0 and all(
+            re.search(r" restarts=[1-9]\d* last-fault=page_memory \(It used more memory", rows[n]) for n in greedy), (code, rows, err))
+        told = until(lambda: (lambda out: out if all(re.search(r"input\.page_starts_again\[%d\.page_memory\] [1-9]" % n, out) for n in greedy) else None)(
+            d.cli("remote", "127.0.0.1:%d" % d.control, "stats")[1]), 10, 0.5)
+        check("%s: so do the statistics" % name, bool(told), [l for l in d.cli("remote", "127.0.0.1:%d" % d.control, "stats")[1].splitlines() if "page_starts" in l])
         until(lambda: os.path.exists(take), 20)
         time.sleep(2)
         got = [recorded(take)]

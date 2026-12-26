@@ -130,9 +130,14 @@ test "web room: a camera goes to a preset only from where the page saw it, and s
             assert state.stats.len() == 1 && state.stats[0] == "Processor, whole machine|Procesador, todo el equipo|: 12.5 %|: 12.5 %"
             // The page's script names these counters word for word, or a loaded language would not find them.
             let named = freemix.catalog.catalog_page_texts(html)
-            for metric in ["input.ticks_without_picture", "input.ticks_without_picture_rate", "input.pictures_waiting", "input.picture_bytes", "input.pictures_dropped", "input.largest_drop", "input.giving_back", "timecode.running_free", "timecode.jumps"] {
+            for metric in ["input.ticks_without_picture", "input.ticks_without_picture_rate", "input.pictures_waiting", "input.picture_bytes", "input.pictures_dropped", "input.largest_drop", "input.giving_back", "timecode.running_free", "timecode.jumps", "input.page_starts_again"] {
                 let (name, _) = freemix.ui.station_row_parts(freemix.protocol.StatisticsRow { metric: metric.clone(), unit: "count", value: .Some(1) })
                 assert named.contains((name.en.clone(), name.es.clone()))
+            }
+            for word in ["helper_changed", "launch", "transport", "exited", "protocol", "handshake", "unsandboxed", "approval_mode", "stalled", "backlog", "page_hung", "page_memory",
+                "engine_ended", "no_engine", "engine_unfit", "proxy_ignored", "page_unsafe", "start_engine_slow", "start_proxy_slow", "start_page_slow", "picture_slow", "a_newer_one"] {
+                let why = freemix.ui.browser_fault_words(word)
+                assert named.contains((why.en.clone(), why.es.clone()))
             }
             let (_, moved) = rm_do(server, jar, rm_key(html), 1, "op=recall&input=2&slot=1&run=7&generation=1&epoch=5")
             assert moved.ok

@@ -95,6 +95,7 @@ test "browser control: orders reach the running page once, and never one that re
             assert !text.contains(BCD_TEXT) && !text.contains("overlay") && !text.contains("evil")
             let .Ok(public) = read_browser_pages(media, core, receipts, bun_viewer(), ask) else { assert false; return }
             assert public.recent.is_empty() && public.pages == status.pages
+            assert status.pages[0].starts_again == 0 && status.pages[0].last_fault.is_none()
             assert core.revision() == 0 && core.journal_sequence == 0
             assert media.with { mut live => close_browser(mut live.browser) }
         }

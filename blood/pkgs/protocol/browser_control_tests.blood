@@ -71,11 +71,21 @@ test "browser control: a status is bounded, has one row per input and holds no a
     let row = BrowserPageRow { input: WireInputId { value: 3 }, generation: 1, page: 2, state: .Live, load_failed: false, interactive: true, audio: true,
         muted: false, zoom: 100, width: 640, height: 360, back: false, forward: false, away: false }
     let entry = BrowserLogEntry { at_ms: 1, principal: 2, input: row.input, action: "text", outcome: "accepted" }
-    let good = BrowserPagesMessage { request_id: "q", server, revision: 4, run: 9, pages: [row], recent: [entry.clone()] }
+    let good = BrowserPagesMessage { request_id: "q", server, revision: 4, run: 9, pages: [row.clone()], recent: [entry.clone()] }
     let line = encode_server_line(.BrowserPages(good.clone()))?
     assert decode_server_line(line)? == .BrowserPages(good.clone())
+    assert line.contains("\"away\":false,\"starts_again\":0,\"last_fault\":null}")
+    let again = good.clone()
+    again.pages[0].starts_again = 2
+    again.pages[0].last_fault = .Some("page_memory")
+    let told = encode_server_line(.BrowserPages(again.clone()))?
+    assert told.contains("\"starts_again\":2,\"last_fault\":\"page_memory\"}") && decode_server_line(told)? == .BrowserPages(again.clone())
+    for word in ["", "Page memory", "https://a.example/", "a_word_that_is_longer_than_32_bytes"] {
+        again.pages[0].last_fault = .Some(word.clone())
+        assert (try again.validate()).is_err()
+    }
     let twice = good.clone()
-    twice.pages.push(row)
+    twice.pages.push(row.clone())
     let unlaunched = good.clone()
     unlaunched.run = 0
     let long = good.clone()

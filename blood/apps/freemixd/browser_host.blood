@@ -499,6 +499,19 @@ priv fn browser_feed_status(s: freemix.browser.BrowserIsolateStatus, delay_fault
     }
 }
 
+/// Each approved page: its input, how often a fault made it start again, and why it last did.
+pub fn page_restarts(desk: BrowserDesk) -> Vec<(u64, u64, Option<str>)> {
+    let out: Vec<(u64, u64, Option<str>)> = []
+    let .Some(host) = desk.host else { return out }
+    for feed in desk.feeds {
+        let .Ok(s) = (try host.status(feed.id.value)) else { continue }
+        let why: Option<str> = .None
+        if s.fault is .Some(fault) { why = .Some(fault.token()) }
+        out.push((s.input, s.starts_again, why))
+    }
+    out
+}
+
 /// Rows for `MediaStatus.inputs`. They hold no address, path or page text.
 pub fn describe_browser(desk: BrowserDesk) -> Vec<FeedStatus> {
     let out: Vec<FeedStatus> = []

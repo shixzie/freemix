@@ -16,6 +16,8 @@ pub struct ShowFacts {
     pub scenes: Option<freemix.live_video.SceneReuseStatus> = .None
     /// How well each input that delivers pictures keeps up.
     pub inputs: Vec<freemix.daemon_statistics.InputPace> = []
+    /// Web pages: the input, how often a fault made it start again, and the word of the last one.
+    pub pages: Vec<(u64, u64, Option<str>)> = []
     /// With a timecode source: whole seconds without it, and jumps since it was chosen.
     pub timecode: Option<(u64, u64)> = .None
 }
@@ -296,6 +298,15 @@ priv fn scene_rows(s: freemix.live_video.SceneReuseStatus, mut out: Vec<freemix.
     }
 }
 
+/// Web pages by input number, with the word of the last fault behind it: `3.page_memory`.
+priv fn page_restart_rows(pages: [(u64, u64, Option<str>)], mut out: Vec<freemix.protocol.StatisticsRow>) {
+    for (input, again, fault) in pages {
+        if out.len() >= freemix.protocol.MAX_STATISTICS_ROWS { return }
+        let subject = if fault is .Some(word) { "${input}.${word}" } else { "${input}" }
+        out.push(stat_row("input.page_starts_again", "count", .Value(again), plain_subject(subject)))
+    }
+}
+
 priv fn encoder_rows(rows: [freemix.daemon_statistics.EncoderCapacity]) -> Vec<freemix.protocol.EncoderRow> {
     let out: Vec<freemix.protocol.EncoderRow> = []
     for c in rows {
@@ -473,7 +484,7 @@ pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): S
 
     fn measure() {
         let began = std.sys.Clock.now()
-        let (thread, facts, pace) = board.with { b => (b.show_thread, ShowFacts { encoders: b.facts.encoders.clone(), volumes: b.facts.volumes.clone(), returns: b.facts.returns.clone(), scenes: b.facts.scenes, inputs: b.facts.inputs.clone(), timecode: b.facts.timecode }, b.pacer.clone()) }
+        let (thread, facts, pace) = board.with { b => (b.show_thread, ShowFacts { encoders: b.facts.encoders.clone(), volumes: b.facts.volumes.clone(), returns: b.facts.returns.clone(), scenes: b.facts.scenes, inputs: b.facts.inputs.clone(), pages: b.facts.pages.clone(), timecode: b.facts.timecode }, b.pacer.clone()) }
         let show = pace.pace()
         let (host, report) = sampler.with { mut s =>
             s.host.follow(thread)
@@ -485,6 +496,7 @@ pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): S
         let rows = statistics_rows(host, show, facts.inputs, facts.timecode)
         if facts.returns is .Some(r) { return_rows(r, mut rows) }
         if facts.scenes is .Some(s) { scene_rows(s, mut rows) }
+        page_restart_rows(facts.pages, mut rows)
         let page = freemix.protocol.StatisticsPage {
             at_ms: 0, cost_us: (done - began) / 1_000, rows, encoders: encoder_rows(report.encoders),
             extra: freemix.protocol.ExtraEncodeRow { answer: report.extra.answer.token(), reason: report.extra.reason.token(),

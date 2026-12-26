@@ -178,6 +178,7 @@ test "browser control: remote orders name the page just read, are sent once and 
         provide { BtMemory(bt_core()?) } { provide { DtNet } {
             assert dt_run("browser")?.stderr == ""
             assert dt_run("browser")?.stdout.contains("input 2 live page=2 640x360 zoom=100 interactive sound") && DtDaemon.role() == .Viewer
+            assert !dt_run("browser")?.stdout.contains("restarts")
             assert dt_run("browser 2 click 10 20")?.stdout == "browser_click accepted input=2\n" && DtDaemon.role() == .Operator
             let sent = BtDesk.done()
             assert sent.len() == 1 && sent[0].run == 77 && sent[0].generation == 3 && sent[0].page == .Some(2)
@@ -208,6 +209,14 @@ test "browser control: remote orders name the page just read, are sent once and 
     }
 }
 
+test "browser control: a page that was started again says how often and why, in words" {
+    let row = bt_row(2)
+    row.starts_again = 2
+    row.last_fault = .Some("start_proxy_slow")
+    let status = freemix.protocol.BrowserPagesMessage { request_id: "q", server: freemix.control.ControlConfig.default_server(), revision: 5, run: 77, pages: [row] }
+    assert browser_pages_text(status).contains(" sound restarts=2 last-fault=start_proxy_slow (The network test before the start took too long.)\n")
+}
+
 test "browser control: agent methods declare roles, grants and closed values" {
     let specs = agent_catalogue().filter { s => s.path.starts_with("browser.") }
     let names = specs.map { s => s.path.clone() }
@@ -236,6 +245,7 @@ test "browser control: agent orders are bound to what was read, applied once and
         let listed = agt_ok(agt_call("browser.list")?)?
         let row = listed.get("pages")?.at(0)?
         assert agent_text(listed, "run")? == "77" && agent_text(row, "generation")? == "3" && agent_text(row, "page")? == "2"
+        assert agent_text(row, "starts_again")? == "0" && row.get("last_fault")? == .Null
         let guard = r#""project":"1","log":"log-1","revision":"5","input":"2""#
         let bound = "${guard},\"run\":\"77\",\"generation\":\"3\",\"page\":\"2\""
         let typing = "{${bound},\"retryKey\":\"t1\",\"text\":\"${BCT_TEXT}\"}"

@@ -135,6 +135,8 @@ priv fn page_rows(desk: BrowserDesk, show: freemix.engine.ShowState) -> Vec<free
             row.back = v.back
             row.forward = v.forward
             row.away = v.away
+            row.starts_again = s.starts_again
+            if s.fault is .Some(why) { row.last_fault = .Some(why.token()) }
         }
         out.push(row)
     }

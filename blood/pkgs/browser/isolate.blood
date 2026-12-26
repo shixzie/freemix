@@ -44,12 +44,29 @@ pub enum BrowserFault {
     Engine
     /// No browser engine is installed where the helper looks.
     NoEngine
+    /// The engine lacks a control the helper depends on.
+    EngineUnfit
+    /// A test load did not go through the helper's proxy.
+    ProxyIgnored
+    /// The start test's page looked wrong.
+    PageUnsafe
+    /// A part of the start test took too long: the engine's own start, the load through the proxy, the test page.
+    StartEngineSlow
+    StartProxySlow
+    StartPageSlow
+    /// The engine owed a picture for too long.
+    PictureSlow
 }
 
-/// Why a helper ended, from its exit code. `ChromiumEnd.exit_code` makes these.
+/// Why a helper ended, from its exit code. `ChromiumEnd.exit_code` and `WebkitExit.exit_code` make these.
 priv fn browser_exit_fault(exit: freemix.process.ProcExit) -> BrowserFault {
     match exit {
-        .Code { code } => match code { 20 | 21 => .Engine, 22 => .Hung, 23 => .Memory, 24 => .Unsandboxed, 25 => .NoEngine, _ => .Exited },
+        .Code { code } => match code {
+            20 | 21 => .Engine, 22 => .Hung, 23 => .Memory, 24 => .Unsandboxed, 25 => .NoEngine,
+            30 => .Protocol, 31 => .Backlog, 32 => .EngineUnfit, 33 => .ProxyIgnored, 34 => .PageUnsafe,
+            35 => .StartEngineSlow, 36 => .StartProxySlow, 37 => .StartPageSlow, 38 => .PictureSlow, 39 => .Approval,
+            _ => .Exited,
+        },
         _ => .Exited,
     }
 }
@@ -77,6 +94,9 @@ pub fn BrowserFault.token(fault: BrowserFault) -> str {
         .Approval => "approval_mode",
         .Unresponsive => "stalled", .Backlog => "backlog",
         .Hung => "page_hung", .Memory => "page_memory", .Engine => "engine_ended", .NoEngine => "no_engine",
+        .EngineUnfit => "engine_unfit", .ProxyIgnored => "proxy_ignored", .PageUnsafe => "page_unsafe",
+        .StartEngineSlow => "start_engine_slow", .StartProxySlow => "start_proxy_slow", .StartPageSlow => "start_page_slow",
+        .PictureSlow => "picture_slow",
     }
 }
 
@@ -114,6 +134,8 @@ pub struct BrowserIsolateStatus {
     pub silent: bool = false
     /// The page had sound and the sound server stopped giving it. Its pictures go on.
     pub sound_lost: bool = false
+    /// Starts that followed a fault. An operator's own do not count.
+    pub starts_again: u64 = 0
 }
 
 /// One show tick from one page.
@@ -193,6 +215,9 @@ priv struct Isolate {
     // Counters for the status.
     fault: Option<BrowserFault> = .None
     starts: u64 = 0
+    /// Its helper ended by a fault and has not been started since.
+    fallen: bool = false
+    starts_again: u64 = 0
     taken: u64 = 0
     dropped: u64 = 0
     underruns: u64 = 0
@@ -294,6 +319,7 @@ priv fn crash_isolate(mut s: Isolate, mut retiring: Vec<u64>, fault: BrowserFaul
     needs { freemix.process.Processes } {
     end_isolate(mut s, mut retiring)
     s.fault = .Some(fault)
+    s.fallen = true
     if fault == .Changed {
         s.refused = true
         s.clear = true
@@ -647,6 +673,8 @@ priv fn start_isolate(mut s: Isolate, program: BrowserProgram, settings: Browser
     s.child = .Some(child)
     s.closed_ms = .None
     s.starts += 1
+    if s.fallen { s.starts_again += 1 }
+    s.fallen = false
     s.started_ms = now_ms
 }
 
@@ -688,6 +716,7 @@ pub fn BrowserIsolates.update(mut b: BrowserIsolates, input: u64, wanted: bool, 
     let was = b.rows[i].active
     if b.rows[i].wanted && !wanted {
         end_isolate(mut b.rows[i], mut b.retiring)
+        b.rows[i].fallen = false
         b.rows[i].clear = true
         // Closing does not wipe a crash history, or it would defeat quarantine.
         if b.rows[i].supervisor.state is .Running { b.rows[i].supervisor.state = .Stopped }
@@ -731,6 +760,7 @@ pub fn BrowserIsolates.forget(mut b: BrowserIsolates, input: u64, now_ms: u64) f
 
 priv fn leave_session(mut s: Isolate, mut retiring: Vec<u64>) needs { freemix.process.Processes } {
     s.leaving = false
+    s.fallen = false
     end_isolate(mut s, mut retiring)
     if s.supervisor.state is .Running { s.supervisor.state = .Stopped }
 }
@@ -859,6 +889,7 @@ priv fn isolate_status(s: Isolate) -> BrowserIsolateStatus {
         input: s.grant.input, state, fault: s.fault, load_failed: s.load_failed, generation: s.generation,
         starts: s.starts, frames: s.taken, dropped: s.dropped, underruns: s.underruns, trimmed_samples: s.trimmed,
         allowed: s.allowed, denied: s.denied, stderr_bytes: s.stderr_bytes, silent: s.silent, sound_lost: s.sound_lost,
+        starts_again: s.starts_again,
     }
 }
 

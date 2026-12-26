@@ -16,7 +16,7 @@ priv fn serve(sandbox: bool, sound: bool) -> u8
     if reason == .Done { return 0 }
     // Fixed words only: the page's address never leaves through here.
     std.sys.Stdio.eprintln("freemix-browser: ${reason.token()}")
-    match ended { .Some(end) => end.exit_code(), .None => 1 }
+    match ended { .Some(end) => end.exit_code(), .None => reason.exit_code() }
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {

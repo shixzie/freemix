@@ -253,8 +253,31 @@ priv const ROOM_SCRIPT: str = r##"(()=>{'use strict';
 const code=document.currentScript.text,es=document.documentElement.lang==='es',W=JSON.parse((document.getElementById('page-words')||{}).textContent||'{}'),t=(en,sp)=>W[en+'|'+sp]||(es?sp:en),$=id=>document.getElementById(id);
 const EVERY=200,SILENCE=2500,OLD=1500,ASK=3000,words=s=>{const w=(s||'').split('|');return w[0]?t(w[0],w[1]):'';};
 // A counter's name comes from the server. The table of a loaded language holds only what this script names.
-const NAMED=[t('Frames without a new picture, input','Fotogramas sin imagen nueva, entrada'),t('Without a new picture in the last 10 s, input','Sin imagen nueva en los \u00faltimos 10 s, entrada'),t('Frames waiting, input','Fotogramas en espera, entrada'),t('Memory for frames, input','Memoria para fotogramas, entrada'),t('Frames dropped, input','Fotogramas descartados, entrada'),t('Most frames dropped at once, input','M\u00e1ximo de fotogramas descartados de una vez, entrada'),t('Catching up, frames to go, input','Recuperando retraso, fotogramas restantes, entrada'),t('Running on without timecode for','Funcionando sin c\u00f3digo de tiempo desde hace'),t('Timecode jumps','Saltos del c\u00f3digo de tiempo')],
-  counter=q=>{const w=q.split('|');return t(w[0],w[1])+(es?w[3]:w[2]);};
+const NAMED=[t('Frames without a new picture, input','Fotogramas sin imagen nueva, entrada'),t('Without a new picture in the last 10 s, input','Sin imagen nueva en los \u00faltimos 10 s, entrada'),t('Frames waiting, input','Fotogramas en espera, entrada'),t('Memory for frames, input','Memoria para fotogramas, entrada'),t('Frames dropped, input','Fotogramas descartados, entrada'),t('Most frames dropped at once, input','M\u00e1ximo de fotogramas descartados de una vez, entrada'),t('Catching up, frames to go, input','Recuperando retraso, fotogramas restantes, entrada'),t('Running on without timecode for','Funcionando sin c\u00f3digo de tiempo desde hace'),t('Timecode jumps','Saltos del c\u00f3digo de tiempo'),t('Web page started again after a fault, input','P\u00e1gina web reiniciada tras un fallo, entrada')],
+// Why a web page was started again, which follows the number.
+BECAUSE=()=>[t('It used more memory than a page may.','Us\u00f3 m\u00e1s memoria de la que puede usar una p\u00e1gina.'),
+t('Its scripts did not let go of the processor.','Sus scripts no soltaron el procesador.'),
+t('Its browser ran without its sandbox.','Su navegador funcionaba sin su aislamiento.'),
+t('Its browser ended by itself.','Su navegador termin\u00f3 por s\u00ed solo.'),
+t('No browser was found on the server.','No se encontr\u00f3 ning\u00fan navegador en el servidor.'),
+t('The browser on the server cannot be used.','El navegador del servidor no se puede usar.'),
+t('The browser did not start in time.','El navegador no arranc\u00f3 a tiempo.'),
+t('The network test before the start took too long.','La prueba de red previa al arranque tard\u00f3 demasiado.'),
+t('The test page before the start took too long.','La p\u00e1gina de prueba previa al arranque tard\u00f3 demasiado.'),
+t('The browser stopped giving pictures.','El navegador dej\u00f3 de dar im\u00e1genes.'),
+t('The browser went around the network check.','El navegador eludi\u00f3 el control de red.'),
+t('The test page before the start looked wrong.','La p\u00e1gina de prueba previa al arranque se vio mal.'),
+t('Its helper did not get ready in time.','Su programa auxiliar no estuvo listo a tiempo.'),
+t('Its helper stopped answering.','Su programa auxiliar dej\u00f3 de responder.'),
+t('Its helper asks for approval in another way than was granted.','Su programa auxiliar pide la aprobaci\u00f3n de otra forma que la concedida.'),
+t('Its helper program was replaced on the disk.','Su programa auxiliar se cambi\u00f3 en el disco.'),
+t('Its helper program could not be started.','No se pudo iniciar su programa auxiliar.'),
+t('Its helper ended without a reason.','Su programa auxiliar termin\u00f3 sin dar un motivo.'),
+t('Its helper and the server did not understand each other.','Su programa auxiliar y el servidor no se entendieron.'),
+t('Its helper and the server could not keep up with each other.','Su programa auxiliar y el servidor no se siguieron el ritmo.'),
+t('The connection to its helper broke.','Se cort\u00f3 la conexi\u00f3n con su programa auxiliar.'),
+t('It failed for a reason that this program does not know.','Fall\u00f3 por un motivo que este programa no conoce.')],
+  counter=q=>{const w=q.split('|'),dash=' \u2014 ',a=w[2].split(dash),b=w[3].split(dash);return t(w[0],w[1])+(es?b[0]:a[0])+(a[1]?dash+t(a[1],b[1]):'');};
 // What the server answers with, here only for the table of the page's language.
 const SAID=()=>[
 t('Your role may not choose Preview.','Tu rol no puede elegir la vista previa.'),

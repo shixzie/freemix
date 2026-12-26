@@ -38,6 +38,10 @@ priv struct SceneState {
     slow_names: bool = false
     /// This many dials fail before one opens.
     dead: u64 = 0
+    /// The system has no random bytes.
+    barren: bool = false
+    /// The engine starts no picture.
+    blind: bool = false
 }
 
 priv service Scene {
@@ -75,8 +79,10 @@ priv layer SceneLayer: WebkitEngine, WebkitNet, WebkitHost, Scene, std.sys.Rando
     }
     fn stop() { state.with { mut s => s.stops += 1 } }
     fn snapshot(width: u64, height: u64) -> bool {
-        state.with { mut s => s.shots += 1 }
-        true
+        state.with { mut s =>
+            s.shots += 1
+            !s.blind
+        }
     }
     fn input(event: WebkitInput) {
         let e = event.clone()
@@ -84,6 +90,8 @@ priv layer SceneLayer: WebkitEngine, WebkitNet, WebkitHost, Scene, std.sys.Rando
     }
     fn bytes(n: u64) -> Vec<u8> {
         let out: Vec<u8> = []
+        let barren = state.with { mut s => s.barren }
+        if barren { return out }
         for i in 0..n { out.push_byte((i * 7 + 160).to_u8()) }
         out
     }
@@ -435,7 +443,71 @@ test "webkit component: an engine that skips the proxy or keeps unsafe interface
     provide { SceneLayer } {
         let h = WebkitHelper.start()?
         Scene.with { mut s => s.now_ns += 11_000_000_000 }
-        assert ended(try step(mut h, 1)) == .Some(.Timeout)
+        assert ended(try step(mut h, 1)) == .Some(.EngineSlow)
+    }
+    // Each part of the start test has its own limit and its own reason.
+    for (stage, reason) in [(WebkitStage.ProxyTest, WebkitExit.ProxySlow), (.PageTest, .PageSlow)] {
+        provide { SceneLayer } {
+            let h = WebkitHelper.start()?
+            h.stage = stage
+            Scene.with { mut s => s.now_ns += 11_000_000_000 }
+            assert ended(try step(mut h, 1)) == .Some(reason)
+        }
+    }
+    // The daemon names every reason of the helper, and never one for another.
+    let said: Vec<BrowserFault> = []
+    for reason in [WebkitExit.Protocol, .Backlog, .Engine, .EngineGone, .ProxyIgnored, .PageUnsafe, .EngineSlow, .ProxySlow, .PageSlow, .PictureSlow, .Unsupported] {
+        let fault = browser_exit_fault(.Code { code: reason.exit_code() })
+        assert fault != .Exited && !said.contains(fault) && reason.exit_code() != 26
+        said.push(fault)
+    }
+    assert WebkitExit.Done.exit_code() == 0 && browser_exit_fault(.Code { code: 37 }).token() == "start_page_slow"
+}
+
+test "webkit component: a page's process that ends before the first page is an engine that ended, not one that cannot be used" {
+    for stage in [WebkitStage.Preparing, .ProxyTest, .PageTest, .Waiting] {
+        provide { SceneLayer } {
+            let h = WebkitHelper.start()?
+            match stage {
+                .Preparing => (),
+                .ProxyTest => {
+                    happen(.Prepared)
+                    step(mut h, 1)?
+                }
+                .PageTest => pass_proxy(mut h)?,
+                _ => pass_tests(mut h)?,
+            }
+            assert h.stage == stage
+            happen(.Gone)
+            let reason = ended(try step(mut h, 1))
+            assert reason == .Some(.EngineGone)
+            let fault = browser_exit_fault(.Code { code: WebkitExit.EngineGone.exit_code() })
+            assert fault == .Engine && fault.token() == "engine_ended" && WebkitExit.EngineGone.token() == fault.token()
+        }
+    }
+}
+
+test "webkit component: no random bytes and no picture are not blamed on an unfit engine" {
+    provide { SceneLayer } {
+        Scene.with { mut s => s.barren = true }
+        let refused: Option<WebkitExit> = .None
+        if (try WebkitHelper.start()) is .Err(e) { refused = .Some(e) }
+        assert refused == .Some(.NoSecret) && Scene.look().secret.is_empty()
+        assert browser_exit_fault(.Code { code: WebkitExit.NoSecret.exit_code() }) == .Exited
+    }
+    // The first picture of the test page, then one of a page on screen.
+    provide { SceneLayer } {
+        let h = WebkitHelper.start()?
+        pass_proxy(mut h)?
+        Scene.with { mut s => s.blind = true }
+        happen(.Finished { page: 2 })
+        assert ended(try step(mut h, 1)) == .Some(.PictureSlow)
+    }
+    provide { SceneLayer } {
+        let h = running()?
+        Scene.with { mut s => s.blind = true }
+        happen(.Committed { page: 3 })
+        assert ended(try step(mut h, 1)) == .Some(.PictureSlow)
     }
 }
 

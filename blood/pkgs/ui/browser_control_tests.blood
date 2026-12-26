@@ -64,7 +64,13 @@ test "browser control: the desk says in two languages why each control is off, b
         let still = BrowserDeskData { status: .Some(one.clone()), ..data.clone() }
         assert !browser_desk_off(s, still, .Click).en.is_empty() && !browser_desk_off(s, still, .Mute).en.is_empty() && browser_desk_off(s, still, .Reload).en.is_empty()
         one.pages = [ended]
-        let over = BrowserDeskData { status: .Some(one), ..data.clone() }
+        let over = BrowserDeskData { status: .Some(one.clone()), ..data.clone() }
+        let fallen = bdt_row(2)
+        fallen.starts_again = 3
+        fallen.last_fault = .Some("page_memory")
+        one.pages = [fallen]
+        let told = browser_desk_line(s, BrowserDeskData { status: .Some(one.clone()), ..data.clone() })
+        assert told.en.ends_with(". Started again after a fault: 3. It used more memory than a page may.") && told.es.contains("Reinicios tras un fallo: 3.")
         assert browser_desk_off(s, over, .Reload).en.contains("ended") && browser_desk_line(s, over).en == "Ended"
     }
     for bad in ["", "file:///etc/passwd", "javascript:alert(1)", "https://u:p@a.example/"] {

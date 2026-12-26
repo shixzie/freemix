@@ -361,6 +361,7 @@ priv fn show_facts(live: MediaState, status: MediaStatus) -> ShowFacts {
     }
     if live.guests is .Some(g) { out.returns = .Some(g.pictures.tallies.clone()) }
     out.scenes = live.video.scene_reuse()
+    out.pages = page_restarts(live.browser)
     out
 }
 

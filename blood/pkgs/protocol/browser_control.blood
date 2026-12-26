@@ -190,7 +190,7 @@ pub fn BrowserPageState.token(s: BrowserPageState) -> str {
 }
 
 /// One approved input. It holds no address, title or text of the page.
-@derive(Copy, Eq, Show, std.Json)
+@derive(Eq, Show, std.Json)
 pub struct BrowserPageRow {
     pub input: WireInputId
     pub generation: u64
@@ -207,6 +207,17 @@ pub struct BrowserPageRow {
     pub forward: bool
     /// Whether it shows another address than the approved one.
     pub away: bool
+    /// How often its helper was started again after a fault, since the page was approved. An operator's own starts do not count.
+    pub starts_again: u64 = 0
+    /// Why it last ended by a fault, such as `page_memory`. Kept after it plays again.
+    pub last_fault: Option<str> = .None
+}
+
+/// Whether a text can be the word of a page's fault.
+priv fn browser_fault_token(word: str) -> bool {
+    if word.is_empty() || word.len() > 32 { return false }
+    for b in std.bytes.of_str(word) { if !((b >= 'a' && b <= 'z') || b == '_') { return false } }
+    true
 }
 
 /// Who did what, without text, keys, places or addresses.
@@ -289,6 +300,7 @@ pub fn BrowserPagesMessage.validate(m: BrowserPagesMessage) fails { WireError } 
     for i in 0..m.pages.len() {
         let row = m.pages[i]
         if row.input.value == 0 { fail bad_browser("input") }
+        if row.last_fault is .Some(word) && !browser_fault_token(word) { fail bad_browser("last_fault") }
         if row.width > MAX_BROWSER_SIDE || row.height > MAX_BROWSER_SIDE { fail bad_browser("size") }
         for j in 0..i { if m.pages[j].input == row.input { fail bad_browser("input") } }
     }

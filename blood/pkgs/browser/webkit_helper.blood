@@ -75,13 +75,22 @@ pub enum WebkitExit {
     HostGone
     Protocol
     Backlog
+    /// The system gave no random bytes for the proxy's password.
+    NoSecret
     /// WebKit lacks a control this helper depends on.
     Engine
+    /// The page's process ended before the host had a page to load again.
+    EngineGone
     /// A load did not go through the proxy.
     ProxyIgnored
     /// The test page looked wrong, or had an interface that skips the proxy.
     PageUnsafe
-    Timeout
+    /// A part of the start test took too long: the engine's own start, the load through the proxy, the test page.
+    EngineSlow
+    ProxySlow
+    PageSlow
+    /// The engine owed a picture for too long, or would not start one.
+    PictureSlow
     /// The host grants the other way of asking for approval.
     Unsupported
 }
@@ -89,8 +98,18 @@ pub enum WebkitExit {
 pub fn WebkitExit.token(e: WebkitExit) -> str {
     match e {
         .Done => "done", .HostGone => "host_gone", .Protocol => "protocol", .Backlog => "backlog",
-        .Engine => "engine", .ProxyIgnored => "proxy_ignored", .PageUnsafe => "page_unsafe",
-        .Timeout => "timeout", .Unsupported => "unsupported",
+        .NoSecret => "no_secret", .Engine => "engine", .EngineGone => "engine_ended", .ProxyIgnored => "proxy_ignored", .PageUnsafe => "page_unsafe",
+        .EngineSlow => "start_engine_slow", .ProxySlow => "start_proxy_slow", .PageSlow => "start_page_slow",
+        .PictureSlow => "picture_slow", .Unsupported => "unsupported",
+    }
+}
+
+/// The helper's exit code, which `browser_exit_fault` reads. `ChromiumEnd.exit_code` has 20 to 24, of which
+/// 20 means the same here. 25 is a missing Chromium, and 26 is kept for its display.
+pub fn WebkitExit.exit_code(e: WebkitExit) -> u8 {
+    match e {
+        .Done => 0, .HostGone | .NoSecret => 1, .EngineGone => 20, .Protocol => 30, .Backlog => 31, .Engine => 32, .ProxyIgnored => 33, .PageUnsafe => 34,
+        .EngineSlow => 35, .ProxySlow => 36, .PageSlow => 37, .PictureSlow => 38, .Unsupported => 39,
     }
 }
 
@@ -173,7 +192,7 @@ pub struct WebkitHelper {
 }
 
 pub fn WebkitHelper.start(ways: WebkitWays = WebkitWays {}) -> WebkitHelper needs { WebkitEngine, WebkitHost, std.sys.Random } fails { WebkitExit } {
-    let .Some(secret) = webkit_secret() else { fail WebkitExit.Engine }
+    let .Some(secret) = webkit_secret() else { fail WebkitExit.NoSecret }
     WebkitEngine.begin(secret)
     let now = WebkitHost.now_ns()
     WebkitHelper { ways, proxy: WebkitProxy { secret, holds: ways.holds }, stage_ms: now / NS_PER_MS, begun_ns: now }
@@ -517,7 +536,7 @@ priv fn take_event(mut h: WebkitHelper, event: WebkitEvent, now_ns: u64)
         }
         .SoundLost => h.mute = true,
         .Gone => {
-            if h.stage != .Running { fail WebkitExit.Engine }
+            if h.stage != .Running { fail WebkitExit.EngineGone }
             leave_page(mut h)
             h.shot = .None
             h.awaited = true
@@ -530,7 +549,7 @@ priv fn take_event(mut h: WebkitHelper, event: WebkitEvent, now_ns: u64)
 /// last one has left for the host.
 priv fn want_picture(mut h: WebkitHelper, now_ns: u64) needs { WebkitEngine } fails { WebkitExit } {
     if h.shot.is_some() {
-        if now_ns / NS_PER_MS - h.shot_ms >= WEBKIT_SHOT_MS { fail WebkitExit.Timeout }
+        if now_ns / NS_PER_MS - h.shot_ms >= WEBKIT_SHOT_MS { fail WebkitExit.PictureSlow }
         return
     }
     if !h.visible || now_ns < h.due_ns || !h.outbox.is_empty() { return }
@@ -539,7 +558,7 @@ priv fn want_picture(mut h: WebkitHelper, now_ns: u64) needs { WebkitEngine } fa
         .None => (WEBKIT_TEST_WIDTH, WEBKIT_TEST_HEIGHT, 0),
     }
     let (width, height, step) = shape
-    if !WebkitEngine.snapshot(width, height) { fail WebkitExit.Engine }
+    if !WebkitEngine.snapshot(width, height) { fail WebkitExit.PictureSlow }
     h.shot = .Some(h.generation)
     h.shot_ms = now_ns / NS_PER_MS
     // Keeps the pace, but never tries to catch up.
@@ -605,8 +624,14 @@ pub fn WebkitHelper.turn(mut h: WebkitHelper) needs { WebkitEngine, WebkitNet, W
         let .Some(event) = WebkitEngine.event() else { break }
         take_event(mut h, event, now_ns)?
     }
-    let testing = h.stage == .Preparing || h.stage == .ProxyTest || h.stage == .PageTest
-    if testing && now_ms.saturating_sub(h.stage_ms) >= WEBKIT_TEST_MS { fail WebkitExit.Timeout }
+    if now_ms.saturating_sub(h.stage_ms) >= WEBKIT_TEST_MS {
+        match h.stage {
+            .Preparing => fail WebkitExit.EngineSlow,
+            .ProxyTest => fail WebkitExit.ProxySlow,
+            .PageTest => fail WebkitExit.PageSlow,
+            .Waiting | .Running => (),
+        }
+    }
     step_held(mut h, now_ms)
     let ids = h.ids
     proxy_step(mut h.proxy, mut ids, now_ms)

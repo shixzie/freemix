@@ -389,6 +389,8 @@ test "browser host: a page that failed leaves the screen while it starts again, 
             page_turns(mut desk, 5_010)
             browser_tick(mut desk, show, [], 1_600, 5_033, mut frames, mut blocks)
             assert PageStage.count() == 2 && describe_browser(desk)[0].state == "buffering" && frames.is_empty() == slate
+            // Statistics still say so once it runs again.
+            assert page_restarts(desk) == [(desk.feeds[0].id.value, 1u64, Option<str>.Some("protocol"))].to_vec()
             assert close_browser(mut desk)
         } }
     }

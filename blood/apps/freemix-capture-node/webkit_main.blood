@@ -16,5 +16,5 @@ pub fn webkit_helper_main() -> u8
     if reason == .Done { return 0 }
     // One fixed word. The host counts these bytes and never shows them.
     std.sys.Stdio.eprintln("freemix-browser: ${reason.token()}")
-    1
+    reason.exit_code()
 }

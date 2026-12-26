@@ -318,6 +318,10 @@ test "statistics: inputs are named by number, and an overfull page keeps those t
         assert (rows.any { r => r.metric == "input.ticks_without_picture" && r.subject == "200" && r.value == .Some(200) && r.unit == "count" })
         assert (rows.any { r => r.metric == "input.ticks_without_picture_rate" && r.subject == "200" && r.value == .Some(140) && r.unit == "permille" })
         assert (rows.any { r => r.subject == "1" }) && !(rows.any { r => r.subject == "199" })
+        let few = statistics_rows(host, pace, [])
+        page_restart_rows([(3, 2, .Some("page_memory")), (4, 0, .None)], mut few)
+        assert (few.any { r => r.metric == "input.page_starts_again" && r.subject == "3.page_memory" && r.value == .Some(2) })
+        assert (few.any { r => r.metric == "input.page_starts_again" && r.subject == "4" && r.value == .Some(0) })
     }
 }
 

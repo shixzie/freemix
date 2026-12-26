@@ -1,0 +1,30 @@
+namespace freemix.ui
+
+/// Why a web page last had to be started again, in words, from the word in `BrowserPageRow.last_fault`.
+/// The web page of the control room names each of these texts in its script, for the languages it can load.
+pub fn browser_fault_words(word: str) -> GuideText {
+    match word {
+        "page_memory" => guide_text("It used more memory than a page may.", "Usó más memoria de la que puede usar una página."),
+        "page_hung" => guide_text("Its scripts did not let go of the processor.", "Sus scripts no soltaron el procesador."),
+        "unsandboxed" => guide_text("Its browser ran without its sandbox.", "Su navegador funcionaba sin su aislamiento."),
+        "engine_ended" => guide_text("Its browser ended by itself.", "Su navegador terminó por sí solo."),
+        "no_engine" => guide_text("No browser was found on the server.", "No se encontró ningún navegador en el servidor."),
+        "engine_unfit" => guide_text("The browser on the server cannot be used.", "El navegador del servidor no se puede usar."),
+        "start_engine_slow" => guide_text("The browser did not start in time.", "El navegador no arrancó a tiempo."),
+        "start_proxy_slow" => guide_text("The network test before the start took too long.", "La prueba de red previa al arranque tardó demasiado."),
+        "start_page_slow" => guide_text("The test page before the start took too long.", "La página de prueba previa al arranque tardó demasiado."),
+        "picture_slow" => guide_text("The browser stopped giving pictures.", "El navegador dejó de dar imágenes."),
+        "proxy_ignored" => guide_text("The browser went around the network check.", "El navegador eludió el control de red."),
+        "page_unsafe" => guide_text("The test page before the start looked wrong.", "La página de prueba previa al arranque se vio mal."),
+        "handshake" => guide_text("Its helper did not get ready in time.", "Su programa auxiliar no estuvo listo a tiempo."),
+        "stalled" => guide_text("Its helper stopped answering.", "Su programa auxiliar dejó de responder."),
+        "approval_mode" => guide_text("Its helper asks for approval in another way than was granted.", "Su programa auxiliar pide la aprobación de otra forma que la concedida."),
+        "helper_changed" => guide_text("Its helper program was replaced on the disk.", "Su programa auxiliar se cambió en el disco."),
+        "launch" => guide_text("Its helper program could not be started.", "No se pudo iniciar su programa auxiliar."),
+        "exited" => guide_text("Its helper ended without a reason.", "Su programa auxiliar terminó sin dar un motivo."),
+        "protocol" => guide_text("Its helper and the server did not understand each other.", "Su programa auxiliar y el servidor no se entendieron."),
+        "backlog" => guide_text("Its helper and the server could not keep up with each other.", "Su programa auxiliar y el servidor no se siguieron el ritmo."),
+        "transport" => guide_text("The connection to its helper broke.", "Se cortó la conexión con su programa auxiliar."),
+        _ => guide_text("It failed for a reason that this program does not know.", "Falló por un motivo que este programa no conoce."),
+    }
+}

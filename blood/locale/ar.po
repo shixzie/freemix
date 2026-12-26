@@ -9784,3 +9784,95 @@ msgstr "يلزم فيديو H.264 أو HEVC بتنسيق 4:2:0 مع صوت AAC"
 msgctxt "cli.12eee27de124"
 msgid "export failed codec, frame count, size or duration verification"
 msgstr "فشل التحقق من ترميز الملف المصدر أو عدد إطاراته أو أبعاده أو مدته"
+
+msgctxt "web.b2c687002ff5"
+msgid "Web page started again after a fault, input"
+msgstr "صفحة ويب أُعيد تشغيلها بعد عطل، المدخل"
+
+msgctxt "web.5402f3e7b346"
+msgid "It used more memory than a page may."
+msgstr "استخدمت ذاكرة أكثر مما يُسمح به لصفحة."
+
+msgctxt "web.961acb7c4330"
+msgid "Its scripts did not let go of the processor."
+msgstr "لم تترك نصوصها البرمجية المعالج."
+
+msgctxt "web.b73ffaa37219"
+msgid "Its browser ran without its sandbox."
+msgstr "كان متصفحها يعمل دون عزله الأمني."
+
+msgctxt "web.ca6fc23e4646"
+msgid "Its browser ended by itself."
+msgstr "توقف متصفحها من تلقاء نفسه."
+
+msgctxt "web.02051f450dd0"
+msgid "No browser was found on the server."
+msgstr "لم يُعثر على متصفح على الخادم."
+
+msgctxt "web.3f40f31230bd"
+msgid "The browser on the server cannot be used."
+msgstr "لا يمكن استخدام المتصفح الموجود على الخادم."
+
+msgctxt "web.525a5079c110"
+msgid "The browser did not start in time."
+msgstr "لم يبدأ المتصفح في الوقت المحدد."
+
+msgctxt "web.0dfceb7b088a"
+msgid "The network test before the start took too long."
+msgstr "استغرق اختبار الشبكة قبل البدء وقتًا طويلًا."
+
+msgctxt "web.ac46c90206e8"
+msgid "The test page before the start took too long."
+msgstr "استغرقت صفحة الاختبار قبل البدء وقتًا طويلًا."
+
+msgctxt "web.c38d3dcf3e16"
+msgid "The browser stopped giving pictures."
+msgstr "توقف المتصفح عن إعطاء الصور."
+
+msgctxt "web.cf76197b4e77"
+msgid "The browser went around the network check."
+msgstr "تجاوز المتصفح فحص الشبكة."
+
+msgctxt "web.e1b7989169ce"
+msgid "The test page before the start looked wrong."
+msgstr "لم تظهر صفحة الاختبار قبل البدء كما يجب."
+
+msgctxt "web.b9dfc6049f7e"
+msgid "Its helper did not get ready in time."
+msgstr "لم يصبح برنامجها المساعد جاهزًا في الوقت المحدد."
+
+msgctxt "web.46224b4de3ce"
+msgid "Its helper stopped answering."
+msgstr "توقف برنامجها المساعد عن الرد."
+
+msgctxt "web.7119cf62dffa"
+msgid "Its helper asks for approval in another way than was granted."
+msgstr "يطلب برنامجها المساعد الموافقة بطريقة غير التي مُنحت."
+
+msgctxt "web.46f696e70192"
+msgid "Its helper program was replaced on the disk."
+msgstr "استُبدل برنامجها المساعد على القرص."
+
+msgctxt "web.e09091b6ae29"
+msgid "Its helper program could not be started."
+msgstr "تعذّر تشغيل برنامجها المساعد."
+
+msgctxt "web.600e6c4cc06b"
+msgid "Its helper ended without a reason."
+msgstr "انتهى برنامجها المساعد دون ذكر سبب."
+
+msgctxt "web.7812e653dee1"
+msgid "Its helper and the server did not understand each other."
+msgstr "لم يتفاهم برنامجها المساعد والخادم."
+
+msgctxt "web.30d437b74e5f"
+msgid "Its helper and the server could not keep up with each other."
+msgstr "لم يستطع برنامجها المساعد والخادم مجاراة أحدهما الآخر."
+
+msgctxt "web.79c5434b48a0"
+msgid "The connection to its helper broke."
+msgstr "انقطع الاتصال ببرنامجها المساعد."
+
+msgctxt "web.f4eeb398c2de"
+msgid "It failed for a reason that this program does not know."
+msgstr "تعطلت لسبب لا يعرفه هذا البرنامج."

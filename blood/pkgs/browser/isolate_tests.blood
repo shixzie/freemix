@@ -457,12 +457,24 @@ test "browser isolate: the reason of an end is waited for while the system still
         // One that never says is not waited for longer than half a second.
         turns(mut b, 2_000)
         assert HelperDesk.count() == 2
+        // The reason stays, and the start after it is counted.
+        assert b.status(7)?.starts_again == 1 && b.status(7)?.fault == .Some(.Memory)
         HelperDesk.shut(2)
         turns(mut b, 2_010)
         turns(mut b, 2_509)
         assert b.status(7)?.state == .Starting
         turns(mut b, 2_510)
         assert b.status(7)?.fault == .Some(.Exited) && b.status(7)?.state == .Restarting
+        // The helper's own reason comes through. An operator who closes and opens a page starts it, not the fault.
+        turns(mut b, 6_000)
+        assert HelperDesk.count() == 3
+        HelperDesk.end_with(3, 36)
+        turns(mut b, 6_010)
+        assert b.status(7)?.fault == .Some(.StartProxySlow) && b.status(7)?.starts_again == 2
+        b.update(7, false, false, 6_020)?
+        b.update(7, true, false, 6_030)?
+        turns(mut b, 60_000)
+        assert HelperDesk.count() == 4 && b.status(7)?.starts_again == 2
         assert b.shutdown()
     }
 }

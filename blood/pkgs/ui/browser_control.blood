@@ -63,7 +63,7 @@ priv fn browser_desk_none() -> GuideText { guide_text("", "") }
 
 pub fn browser_desk_row(s: BrowserDeskState, data: BrowserDeskData) -> Option<freemix.protocol.BrowserPageRow> {
     let .Some(status) = data.status else { return .None }
-    for row in status.pages { if row.input.value == s.input { return .Some(row) } }
+    for row in status.pages { if row.input.value == s.input { return .Some(row.clone()) } }
     .None
 }
 
@@ -281,6 +281,11 @@ pub fn browser_desk_line(s: BrowserDeskState, data: BrowserDeskData) -> GuideTex
     if row.muted {
         en.push(", muted")
         es.push(", sin sonido")
+    }
+    if row.last_fault is .Some(word) {
+        let why = browser_fault_words(word)
+        en.push(". Started again after a fault: ${row.starts_again}. ${why.en}")
+        es.push(". Reinicios tras un fallo: ${row.starts_again}. ${why.es}")
     }
     guide_text(en, es)
 }

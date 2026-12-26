@@ -160,6 +160,9 @@ pub fn browser_pages_text(status: freemix.protocol.BrowserPagesMessage) -> str {
             if row.audio { out.push(if row.muted { " muted" } else { " sound" }) }
             if row.away { out.push(" away") }
             if row.load_failed { out.push(" load-failed") }
+            if row.last_fault is .Some(word) {
+                out.push(" restarts=${row.starts_again} last-fault=${remote_clean(word)} (${freemix.ui.browser_fault_words(word).en})")
+            }
         } else { out.push("; its address or source changed, so only a new launch can approve a page again") }
         out.push("\n")
     }
@@ -168,7 +171,7 @@ pub fn browser_pages_text(status: freemix.protocol.BrowserPagesMessage) -> str {
 }
 
 priv fn browser_row(status: freemix.protocol.BrowserPagesMessage, input: u64) -> freemix.protocol.BrowserPageRow fails { CliFailure } {
-    for row in status.pages { if row.input.value == input { return row } }
+    for row in status.pages { if row.input.value == input { return row.clone() } }
     fail CliFailure.domain("input ${input} has no browser page; nothing was changed")
 }
 

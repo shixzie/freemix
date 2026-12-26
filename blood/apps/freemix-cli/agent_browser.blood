@@ -30,7 +30,7 @@ priv fn agent_browser_specs(mut out: Vec<AgentSpec>) {
     let y = agent_param("y", .Int { low: 0, high: freemix.protocol.MAX_BROWSER_SIDE.to_i64() - 1 }, "Pixels from the top of the page picture; below its height.")
     let url = agent_param("url", .Text { bytes: 1_024 }, "http or https address with a host. No credentials, query or fragment.")
     let live = "The page is live and may be on air. "
-    out.push(agent_spec("browser.list", "Browser pages approved at launch: run, generation, page, state, size, zoom, sound and history steps. Never an address or page text.", .Viewer, "inspect", false))
+    out.push(agent_spec("browser.list", "Browser pages approved at launch: run, generation, page, state, size, zoom, sound and history steps, how often a fault made it start again (starts_again) and why it last did (last_fault, kept after it plays again). Never an address or page text.", .Viewer, "inspect", false))
     let rows: Vec<(str, str, Vec<AgentParam>)> = [
         ("navigate", "Open another address inside the page's launch approval, for this run only.", [url.clone()]),
         ("reload", "Load the last opened address again.", []),
@@ -120,6 +120,8 @@ priv struct AgentBrowserRow {
     back: bool
     forward: bool
     away: bool
+    starts_again: str
+    last_fault: Option<str>
 }
 
 @derive(std.Json)
@@ -135,7 +137,7 @@ priv fn agent_browser_reply(id: str, server: freemix.protocol.ServerIdentity, ms
         rows.push(AgentBrowserRow {
             input: "${p.input.value}", generation: "${p.generation}", page: "${p.page}", state: p.state.token(), load_failed: p.load_failed,
             interactive: p.interactive, sound: p.audio, muted: p.muted, zoom: p.zoom, width: p.width, height: p.height,
-            back: p.back, forward: p.forward, away: p.away,
+            back: p.back, forward: p.forward, away: p.away, starts_again: "${p.starts_again}", last_fault: p.last_fault.clone(),
         })
     }
     .Some(AgentReply { revision: status.revision, data: agent_value(AgentBrowserPages { run: "${status.run}", pages: rows })? })

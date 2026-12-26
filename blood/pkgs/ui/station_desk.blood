@@ -436,6 +436,7 @@ priv fn station_metric_name(metric: str) -> GuideText {
         "guest.return.kbps" => guide_text("Return to guests, kbit/s", "Retorno a invitados, kbit/s"),
         "input.ticks_without_picture" => guide_text("Frames without a new picture, input", "Fotogramas sin imagen nueva, entrada"),
         "input.ticks_without_picture_rate" => guide_text("Without a new picture in the last 10 s, input", "Sin imagen nueva en los últimos 10 s, entrada"),
+        "input.page_starts_again" => guide_text("Web page started again after a fault, input", "Página web reiniciada tras un fallo, entrada"),
         "timecode.running_free" => guide_text("Running on without timecode for", "Funcionando sin código de tiempo desde hace"),
         "timecode.jumps" => guide_text("Timecode jumps", "Saltos del código de tiempo"),
         "input.pictures_waiting" => guide_text("Frames waiting, input", "Fotogramas en espera, entrada"),
@@ -500,6 +501,12 @@ pub fn station_row_text(row: freemix.protocol.StatisticsRow) -> GuideText {
 /// The name of the counter, which a page may have in more languages, and what follows it.
 pub fn station_row_parts(row: freemix.protocol.StatisticsRow) -> (GuideText, GuideText) {
     let value = if row.value is .Some(n) { station_value(n, row.unit) } else { station_missing(row.missing ?? "") }
+    // A web page's row can name its last fault: "3.page_memory".
+    if row.metric == "input.page_starts_again" && (try std.text.find_from(row.subject, ".", 0)) is .Ok(dot) {
+        let why = browser_fault_words(row.subject[dot + 1..row.subject.len()].clone())
+        let of = " ${row.subject[0..dot]}: "
+        return (station_metric_name(row.metric), guide_text("${of}${value.en} — ${why.en}", "${of}${value.es} — ${why.es}"))
+    }
     let of = if row.subject.is_empty() { "" } else { " ${row.subject}" }
     (station_metric_name(row.metric), guide_text("${of}: ${value.en}", "${of}: ${value.es}"))
 }
