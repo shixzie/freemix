@@ -718,9 +718,13 @@ counts missing draws due before feedback or revocation and `omitted_since_*`
 counts those due at or after the event through the first replacement keyframe.
 Both count toward `omitted_draws`. Scheduled time alone cannot establish
 whether a particular picture reached the encoder. `feedback_to_key_ms` measures
-the time from the request to receipt of the recovery keyframe. A request
-within 500 ms of the preceding force can invalidate a pending picture while
-the encoder still waits for permission to force another keyframe.
+the time from the request to receipt of the recovery keyframe. After a
+forced hardware keyframe takes over from software, the switch may request
+one recovery keyframe as early as 250 ms after the startup force. It spends
+this allowance at admission, even if the worker reports Full. The switch
+waits 500 ms before issuing another force. The worker can retry the same
+request sooner after Full. The incoming feedback limit and the software
+encoder's 500 ms interval are unchanged.
 In this trial only a keyframe at a
 software bitrate change may repeat a draw. It requires one unambiguous record
 per received picture. This measures a simple scene and an in-memory peer;

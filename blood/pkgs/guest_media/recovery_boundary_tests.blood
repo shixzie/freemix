@@ -37,10 +37,9 @@ test "FMVT boundary: a pending or already submitted draw cannot pay new feedback
     }
 }
 
-// The earlier, eight-picture PLI trial asked inside the force cooldown.
-// A spontaneous IDR could recover sooner; this replay supplies only deltas
-// until the worker is explicitly asked to produce a keyframe.
-test "FMVT boundary: feedback at 283 ms leaves six scheduled draws before the next force" {
+// Replay the eight-picture PLI trial. Without the startup allowance, the
+// first new force was draw 122, six draws after the first eligible one.
+test "FMVT boundary: feedback at 283 ms forces draw 116 and leaves the ordinary retry bound intact" {
     let s = VtSwitch {}
     assert vt_switch_route(mut s, 1) && vt_switch_start(mut s, 1, 1)
     let .Some(first) = vt_switch_admit(mut s, 1, 3566, 3566) else { assert false; return }
@@ -50,15 +49,19 @@ test "FMVT boundary: feedback at 283 ms leaves six scheduled draws before the ne
     assert vt_switch_picture(mut s, last, false) == .Forward
     vt_switch_request(mut s)
     assert vt_switch_picture(mut s, old, true) == .Drop
-    for frame in 116..122 {
+    let .Some(recovery) = vt_switch_admit(mut s, 1, 3866, 3866) else { assert false; return }
+    assert recovery.force && vt_switch_picture(mut s, recovery, true) == .Begin
+    assert vt_switch_paced(s, recovery) && !vt_switch_paced(s, last)
+    vt_switch_request(mut s)
+    for frame in 117..131 {
         let due = frame * 1000 / 30
-        assert due > 3566 + 283 && due < 3566 + 500
+        assert due > 3866 && due < 3866 + 500
         let .Some(mark) = vt_switch_admit(mut s, 1, due, due) else { assert false; return }
         assert !mark.force && vt_switch_picture(mut s, mark, false) == .Drop
     }
-    assert s.last_ms == .Some(3800) && s.hardware.broken
-    let .Some(recovery) = vt_switch_admit(mut s, 1, 4066, 4066) else { assert false; return }
-    assert recovery.force && vt_switch_picture(mut s, recovery, true) == .Begin
+    assert s.last_ms == .Some(3866) && s.hardware.broken
+    let .Some(retry) = vt_switch_admit(mut s, 1, 4366, 4366) else { assert false; return }
+    assert retry.force && vt_switch_picture(mut s, retry, true) == .Begin
 }
 
 // Run on the connected test peer, without sending any test payloads.

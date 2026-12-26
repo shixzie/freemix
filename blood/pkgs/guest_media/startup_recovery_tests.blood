@@ -1,0 +1,56 @@
+namespace freemix.guest_media
+
+test "FMVT startup: only an accepted hardware promotion opens the shorter interval" {
+    for accepted in [false, true] {
+        let w = vt_window_live()
+        let .Some(start) = vt_window_admit(mut w, 7, 1000, 1000) else { assert false; return }
+        assert start.force && vt_window_trial(mut w, start, true, 1040) == .Begin
+        assert !w.state.hardware.startup_recovery
+        let outcome = if accepted { VtWindowPacer.Accepted } else { VtWindowPacer.Refused }
+        let decision = vt_window_finish(mut w, start, true, outcome, 1040)
+        assert (decision == .Begin) == accepted
+        vt_switch_request(mut w.state)
+        let .Some(early) = vt_window_admit(mut w, 7, 1249, 1249) else { assert false; return }
+        assert !early.force && vt_window_trial(mut w, early, false, 1249) == .Drop
+        let .Some(next) = vt_window_admit(mut w, 7, 1250, 1250) else { assert false; return }
+        assert next.force == accepted
+        if !accepted {
+            let .Some(retry) = vt_window_admit(mut w, 7, 1500, 1500) else { assert false; return }
+            assert retry.force
+        }
+    }
+}
+
+test "FMVT startup: Full and repeated feedback cannot refresh the one early force" {
+    let w = vt_window_live()
+    let .Some(start) = vt_window_admit(mut w, 7, 1000, 1000) else { assert false; return }
+    assert vt_window_finish(mut w, start, true, .Accepted, 1040) == .Begin
+    vt_switch_request(mut w.state)
+    let .Some(force) = vt_window_admit(mut w, 7, 1250, 1250) else { assert false; return }
+    assert force.force
+    vt_window_full(mut w, force, 1251)
+    for now in 1251..1750 {
+        vt_switch_request(mut w.state)
+        let .Some(mark) = vt_window_admit(mut w, 7, now, now) else { assert false; return }
+        assert !mark.force
+    }
+    assert vt_window_trial(mut w, force, true, 1750) == .Drop
+    let .Some(next) = vt_window_admit(mut w, 7, 1750, 1750) else { assert false; return }
+    assert next.force && vt_window_finish(mut w, next, true, .Accepted, 1790) == .Begin
+    vt_switch_request(mut w.state)
+    let .Some(later) = vt_window_admit(mut w, 7, 2000, 2000) else { assert false; return }
+    assert !later.force
+}
+
+test "FMVT startup: revocation discards the allowance and preserves software cooldown" {
+    let w = vt_window_live()
+    let .Some(start) = vt_window_admit(mut w, 7, 1000, 1000) else { assert false; return }
+    assert vt_window_finish(mut w, start, true, .Accepted, 1040) == .Begin
+    assert w.state.hardware.startup_recovery && !w.state.software.startup_recovery
+    assert vt_switch_route(mut w.state, 2)
+    assert !w.state.hardware.startup_recovery && !vt_switch_paced(w.state, start)
+    let .Some(early) = vt_window_admit(mut w, 0, 1300, 1300) else { assert false; return }
+    assert !early.force
+    let .Some(ready) = vt_window_admit(mut w, 0, 1400, 1400) else { assert false; return }
+    assert ready.force
+}

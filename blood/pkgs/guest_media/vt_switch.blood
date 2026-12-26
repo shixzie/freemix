@@ -15,6 +15,7 @@ priv struct VtSwitchMark {
 priv struct VtSwitchLane {
     revision: u64 = 0
     broken: bool = true
+    startup_recovery: bool = false
     forced_ms: Option<u64> = .None
     admitted_ms: Option<u64> = .None
 }
@@ -70,13 +71,23 @@ priv fn vt_switch_admit(mut s: VtSwitch, generation: u64, draw_ms: u64, now_ms: 
         if draw_ms <= previous { return .None }
     }
     lane.admitted_ms = .Some(draw_ms)
-    let force = lane.broken
-    if lane.forced_ms is .Some(at) {
-        force = force && now_ms.saturating_sub(at) >= RETURN_KEYFRAME_MS
-    }
-    if force { lane.forced_ms = .Some(now_ms) }
+    let force = vt_switch_force(mut lane, now_ms)
     if generation == 0 { s.software = lane } else { s.hardware = lane }
     .Some(VtSwitchMark { epoch: s.epoch, generation, revision: lane.revision, draw_ms, force })
+}
+
+// The startup IDR was for handover, not recovery. Allow one shorter
+// interval after it. Spend this at admission, even if the worker later
+// reports Full or the request is superseded. Subsequent forces wait 500 ms.
+priv fn vt_switch_force(mut lane: VtSwitchLane, now_ms: u64) -> bool {
+    if !lane.broken { return false }
+    let interval = if lane.startup_recovery { 250u64 } else { RETURN_KEYFRAME_MS }
+    if lane.forced_ms is .Some(at) {
+        if now_ms.saturating_sub(at) < interval { return false }
+    }
+    lane.startup_recovery = false
+    lane.forced_ms = .Some(now_ms)
+    true
 }
 
 priv fn vt_switch_current(s: VtSwitch, mark: VtSwitchMark) -> bool {
@@ -122,6 +133,9 @@ priv fn vt_switch_picture(mut s: VtSwitch, mark: VtSwitchMark, idr: bool) -> VtS
     let lane = if mark.generation == 0 { s.software } else { s.hardware }
     let begin = lane.broken || mark.generation != s.active
     if begin && !idr { return .Drop }
+    if s.active == 0 && mark.generation != 0 && mark.force {
+        s.hardware.startup_recovery = true
+    }
     if begin { s.first_ms = mark.draw_ms }
     s.last_ms = .Some(mark.draw_ms)
     s.active = mark.generation
