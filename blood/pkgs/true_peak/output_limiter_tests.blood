@@ -1,5 +1,12 @@
 namespace freemix.true_peak
 
+/// Scalar reference for [[limiter_smooth]], in the same order.
+priv fn limiter_smooth_scalar(window: [f64], steps: [f64], from: u64) -> f64 {
+    let four: [f64; 4] = [0.0f64; 4]
+    for k in 0..LIMITER_WINDOW { four[k % 4] = four[k % 4] + window[k] * steps[from + k] }
+    four[0] + four[1] + four[2] + four[3]
+}
+
 priv fn ol_next(mut seed: u64) -> f64 {
     seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
     (seed >> 40).to_f64() / 8_388_608.0 - 1.0
@@ -246,4 +253,31 @@ test "output limiter: the new ceiling holds from the end of its glide on, on hos
         l.process(ol_pairs(x, x), mut out)
         assert ol_peak_db(taps, ol_side(out[(OUTPUT_LIMITER_GLIDE + 200) * 2..], 0)) < -9.0
     }
+}
+
+test "output limiter: windows that are left out change no sample and no reading, also while the ceiling moves" (seed: u64) {
+    let state = seed | 1
+    let every = OutputLimiter.new(.Some(-1.0))
+    let some = OutputLimiter.new(.Some(-1.0))
+    // Never quiet enough to leave anything out.
+    every.reach = 1.0e300
+    let a: Vec<f32> = []
+    let b: Vec<f32> = []
+    let left_out = false
+    for part in 0..24u64 {
+        if part % 5 == 4 {
+            let want: Option<f64> = match part % 4 { 0 => .None, 1 => .Some(-20.0), 2 => .Some(-6.0), _ => .Some(0.0) }
+            every.set_ceiling(want)
+            some.set_ceiling(want)
+        }
+        let level = match (part + seed) % 4 { 0 => 0.02, 1 => 1.0, 2 => 0.3, _ => 3.0 }
+        let block: Vec<f32> = []
+        for _ in 0..1_600u64 { block.push((ol_next(mut state) * level).to_f32()) }
+        every.process(block, mut a)
+        some.process(block, mut b)
+        for i in 0..a.len() { assert a[i].to_bits() == b[i].to_bits() }
+        assert every.take_reduction_db() == some.take_reduction_db()
+        if some.near == 0 { left_out = true }
+    }
+    assert left_out
 }

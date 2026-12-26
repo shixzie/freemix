@@ -249,6 +249,12 @@ pub struct LoudnessMeter {
     partial_hop: bool
     interval_peak: f64
     max_peak: f64
+    /// The greatest sum of magnitudes that one place between the samples has: no peak is over that many times the samples.
+    reach: f64
+    /// Frames until the samples that could raise the peak have left the window.
+    near: u64
+    /// With `LoudnessMeter.leave_peaks`: the last block with the TRUE_PEAK_TAPS - 1 frames before it, and nothing measured.
+    left: Option<Vec<f32>>
     interval_sample_peak: f64
     max_sample_peak: f64
 }
@@ -317,12 +323,13 @@ pub fn LoudnessMeter.new_with_weights(sample_rate_hz: u64, weights: [f64]) -> Lo
     let bin_energy: Vec<f64> = Vec.filled(LOUDNESS_HISTOGRAM_BINS, 0.0f64)
     let range_counts: Vec<u64> = Vec.filled(LOUDNESS_HISTOGRAM_BINS, 0u64)
     let range_energy: Vec<f64> = Vec.filled(LOUDNESS_HISTOGRAM_BINS, 0.0f64)
+    let taps = freemix.true_peak.true_peak_taps()
     LoudnessMeter {
         sample_rate_hz: sample_rate_hz,
         channels: count,
         shelf: shelf,
         high_pass: high_pass,
-        taps: freemix.true_peak.true_peak_taps(),
+        taps,
         channel_states: channel_states,
         position: 0,
         hop_samples: hop_samples,
@@ -339,6 +346,9 @@ pub fn LoudnessMeter.new_with_weights(sample_rate_hz: u64, weights: [f64]) -> Lo
         partial_hop: false,
         interval_peak: 0.0,
         max_peak: 0.0,
+        reach: freemix.true_peak.true_peak_reach(taps),
+        near: 0,
+        left: .None,
         interval_sample_peak: 0.0,
         max_sample_peak: 0.0,
     }
@@ -356,7 +366,11 @@ pub fn LoudnessMeter.k_weighting(m: LoudnessMeter) -> (LoudnessBiquadCoeffs, Lou
 /// Measure one sample frame: one value per channel in layout order. Missing
 /// channels read as silence, extra values are ignored, and non-finite values
 /// are measured as silence.
-pub fn LoudnessMeter.push_frame(mut m: LoudnessMeter, frame: [f32]) {
+/// `sure` is a peak that this interval has in any case, 0 for none.
+@inline(always)
+priv fn measure_frame(mut m: LoudnessMeter, frame: [f32], sure: f64) {
+    let known = if m.interval_peak < m.max_peak { m.interval_peak } else { m.max_peak }
+    if sure > known { known = sure }
     let position = m.position
     let channels = m.channels
     let energy: f64 = 0.0
@@ -368,26 +382,32 @@ pub fn LoudnessMeter.push_frame(mut m: LoudnessMeter, frame: [f32]) {
         let s64 = sample.to_f64()
         let abs_sample = std.f64.abs(s64)
         if abs_sample > sample_peak { sample_peak = abs_sample }
-        let ch = m.channel_states[index]
+        // In place: a copy of the whole state, with its history, for each sample costs more than the filters.
+        let shelf = m.channel_states[index].shelf
+        let high_pass = m.channel_states[index].high_pass
         // Stage 1: shelf biquad in transposed direct form II.
-        let y1 = m.shelf.b0 * s64 + ch.shelf.z1
-        let z1_new = m.shelf.b1 * s64 - m.shelf.a1 * y1 + ch.shelf.z2
+        let y1 = m.shelf.b0 * s64 + shelf.z1
+        let z1_new = m.shelf.b1 * s64 - m.shelf.a1 * y1 + shelf.z2
         let z2_new = m.shelf.b2 * s64 - m.shelf.a2 * y1
-        ch.shelf.z1 = z1_new
-        ch.shelf.z2 = z2_new
+        m.channel_states[index].shelf = LoudnessBiquadState { z1: z1_new, z2: z2_new }
         // Stage 2: RLB high-pass biquad.
-        let y2 = m.high_pass.b0 * y1 + ch.high_pass.z1
-        let h1_new = m.high_pass.b1 * y1 - m.high_pass.a1 * y2 + ch.high_pass.z2
+        let y2 = m.high_pass.b0 * y1 + high_pass.z1
+        let h1_new = m.high_pass.b1 * y1 - m.high_pass.a1 * y2 + high_pass.z2
         let h2_new = m.high_pass.b2 * y1 - m.high_pass.a2 * y2
-        ch.high_pass.z1 = h1_new
-        ch.high_pass.z2 = h2_new
-        energy += ch.weight * y2 * y2
-        ch.history[position] = sample
-        ch.history[position + freemix.true_peak.TRUE_PEAK_TAPS] = sample
+        m.channel_states[index].high_pass = LoudnessBiquadState { z1: h1_new, z2: h2_new }
+        energy += m.channel_states[index].weight * y2 * y2
+        m.channel_states[index].history[position] = sample
+        m.channel_states[index].history[position + freemix.true_peak.TRUE_PEAK_TAPS] = sample
         if abs_sample > peak { peak = abs_sample }
-        let between = freemix.true_peak.true_peak_simd(m.taps, ch.history, position + freemix.true_peak.TRUE_PEAK_TAPS)
-        if between > peak { peak = between }
-        m.channel_states[index] = ch
+        // Whoever has seen the whole block knows a peak already, and quiet samples cannot reach it. The readings are the same.
+        if m.left.is_none() && abs_sample * m.reach > known { m.near = freemix.true_peak.TRUE_PEAK_TAPS }
+    }
+    if m.near > 0 {
+        m.near -= 1
+        for index in 0..channels {
+            let between = freemix.true_peak.true_peak_simd(m.taps, m.channel_states[index].history, position + freemix.true_peak.TRUE_PEAK_TAPS)
+            if between > peak { peak = between }
+        }
     }
     m.position = (position + 1) % freemix.true_peak.TRUE_PEAK_TAPS
     if peak > m.interval_peak { m.interval_peak = peak }
@@ -404,7 +424,7 @@ pub fn LoudnessMeter.push_frame(mut m: LoudnessMeter, frame: [f32]) {
 pub fn LoudnessMeter.push_silence(mut m: LoudnessMeter, frames: u64) {
     let silent: [f32; 1] = [0.0f32; 1]
     for _ in 0..frames {
-        LoudnessMeter.push_frame(mut m, silent)
+        measure_frame(mut m, silent, 0.0)
     }
 }
 
@@ -429,9 +449,65 @@ pub fn LoudnessMeter.push_interleaved(
     if frames > LOUDNESS_MAX_BLOCK_FRAMES {
         fail LoudnessError.BlockFramesOutOfRange { frames: frames, maximum: LOUDNESS_MAX_BLOCK_FRAMES }
     }
-    for f in 0..frames {
-        LoudnessMeter.push_frame(mut m, samples[f * channels..f * channels + channels])
+    let sure: f64 = 0.0
+    for x in samples {
+        let size = std.f64.abs(x.to_f64())
+        if size > sure && freemix.types.f32_is_finite(x) { sure = size }
     }
+    for f in 0..frames {
+        measure_frame(mut m, samples[f * channels..f * channels + channels], sure)
+    }
+    if m.left.take() is .Some(held) {
+        let keep = (freemix.true_peak.TRUE_PEAK_TAPS - 1) * channels
+        if held.len() < keep { held = Vec.filled(keep, 0.0f32) }
+        let from = held.len() - keep
+        for i in 0..keep { held[i] = held[from + i] }
+        held.truncate(keep)
+        held.reserve(samples.len())
+        for x in samples { held.push(x) }
+        m.left = .Some(move held)
+    }
+}
+
+/// From now on `push_interleaved` measures no true peak and only keeps its last block for `left_true_peak_dbtp`: for a
+/// meter that is asked now and then. The readings have no true peak then.
+pub fn LoudnessMeter.leave_peaks(mut m: LoudnessMeter) { m.left = .Some([]) }
+
+/// The true peak of the last block, as a reading after each block would have had it. Works anew at each call.
+pub fn LoudnessMeter.left_true_peak_dbtp(m: LoudnessMeter) -> Option<f64> {
+    let .Some(held) = m.left else { return .None }
+    let before = freemix.true_peak.TRUE_PEAK_TAPS - 1
+    let frames = held.len() / m.channels
+    if frames <= before { return .None }
+    let peak: f64 = 0.0
+    let line: Vec<f32> = Vec.filled(frames, 0.0f32)
+    for c in 0..m.channels {
+        for i in 0..frames {
+            let x = held[i * m.channels + c]
+            line[i] = if freemix.types.f32_is_finite(x) { x } else { 0.0 }
+        }
+        peak = line_peak(m, line, before, peak)
+    }
+    loudness_dbtp_of(peak)
+}
+
+/// The greatest of `known` and the peaks of `line` from its frame `before` on.
+priv fn line_peak(m: LoudnessMeter, line: [f32], before: u64, known: f64) -> f64 {
+    let peak = known
+    for x in line[before..] {
+        let size = std.f64.abs(x.to_f64())
+        if size > peak { peak = size }
+    }
+    let near: u64 = 0
+    for i in 0..line.len() {
+        if std.f64.abs(line[i].to_f64()) * m.reach > peak { near = freemix.true_peak.TRUE_PEAK_TAPS }
+        if near == 0 { continue }
+        near -= 1
+        if i < before { continue }
+        let between = freemix.true_peak.true_peak_simd(m.taps, line, i)
+        if between > peak { peak = between }
+    }
+    peak
 }
 
 /// Alias matching the block-oriented API name.
@@ -471,7 +547,7 @@ pub fn LoudnessMeter.push_planar(
         for c in 0..channels {
             frame[c] = planar[c * frames + f]
         }
-        LoudnessMeter.push_frame(mut m, frame)
+        measure_frame(mut m, frame, 0.0)
     }
 }
 
@@ -652,6 +728,8 @@ pub fn LoudnessMeter.reset_measurement(mut m: LoudnessMeter) {
     }
     m.measured_hops = 0
     m.partial_hop = m.hop_count > 0
+    // What was too quiet beside the old peak may not be beside the next.
+    m.near = if m.left.is_none() { freemix.true_peak.TRUE_PEAK_TAPS } else { 0 }
     m.max_peak = 0.0
     m.max_sample_peak = 0.0
 }
@@ -671,8 +749,8 @@ pub fn LoudnessMeter.reading(m: LoudnessMeter) -> LoudnessReading {
         momentary_lufs: momentary,
         short_term_lufs: short_term,
         lra_lu: loudness_range_value(m),
-        true_peak_dbtp: loudness_dbtp_of(m.interval_peak),
-        max_true_peak_dbtp: loudness_dbtp_of(m.max_peak),
+        true_peak_dbtp: if m.left.is_none() { loudness_dbtp_of(m.interval_peak) } else { .None },
+        max_true_peak_dbtp: if m.left.is_none() { loudness_dbtp_of(m.max_peak) } else { .None },
         sample_peak_dbfs: loudness_dbtp_of(m.interval_sample_peak),
         max_sample_peak_dbfs: loudness_dbtp_of(m.max_sample_peak),
         gated_blocks: gated_blocks,
@@ -684,5 +762,6 @@ pub fn LoudnessMeter.take_reading(mut m: LoudnessMeter) -> LoudnessReading {
     let reading = LoudnessMeter.reading(m)
     m.interval_peak = 0.0
     m.interval_sample_peak = 0.0
+    m.near = if m.left.is_none() { freemix.true_peak.TRUE_PEAK_TAPS } else { 0 }
     reading
 }

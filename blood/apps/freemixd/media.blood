@@ -220,7 +220,8 @@ priv fn render_audio(
     status.integrated_lufs = report.loudness.integrated_lufs
     status.momentary_lufs = report.loudness.momentary_lufs
     status.short_term_lufs = report.loudness.short_term_lufs
-    status.true_peak_dbtp = report.loudness.true_peak_dbtp
+    // Whoever asks for the meters has it worked out: see `meters_now`.
+    status.true_peak_dbtp = .None
     status.error = .None
     status.inputs.clear()
     let peaks = freemix.live_audio.stereo_peaks(mixer.program())
@@ -331,4 +332,12 @@ priv layer MonitorRoutes: http.App needs { http.App, DaemonMaintenance, freemix.
             .with_header("X-Content-Type-Options", "nosniff")
             .with_header("Cross-Origin-Resource-Policy", "same-origin")
     }
+}
+
+/// The meters of the last tick with Master's true peak, which is measured once for all that ask in the same tick.
+priv fn meters_now(mut live: MediaState) -> AudioStatus {
+    if live.meters.true_peak_dbtp.is_none() && live.meters.error.is_none() {
+        if live.audio is .Some(mixer) { live.meters.true_peak_dbtp = mixer.master_true_peak_dbtp() }
+    }
+    live.meters.clone()
 }

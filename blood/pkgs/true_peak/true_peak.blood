@@ -47,6 +47,17 @@ pub fn true_peak_taps() -> [f64; 384] {
     taps
 }
 
+/// The greatest sum of magnitudes that one place has, rounded up: no peak is over that many times the greatest sample around it.
+pub fn true_peak_reach(taps: [f64]) -> f64 {
+    let most: f64 = 0.0
+    for place in 0..TRUE_PEAK_PLACES {
+        let sum: f64 = 0.0
+        for k in 0..TRUE_PEAK_TAPS { sum += std.f64.abs(taps[k * TRUE_PEAK_PLACES + place]) }
+        if sum > most { most = sum }
+    }
+    most * 1.000_000_001
+}
+
 /// The greatest magnitude from the sample that is 24 older than `newest` up
 /// to the next one. `newest` is a place in `history` with the 47 older samples
 /// before it. One lane is one place, so every sum is made in the order of
@@ -66,13 +77,3 @@ pub fn true_peak_simd(taps: [f64], history: [f32], newest: u64) -> f64 {
     peak
 }
 
-/// Scalar reference for [[true_peak_simd]].
-priv fn true_peak_scalar(taps: [f64], history: [f32], newest: u64) -> f64 {
-    let peak: f64 = 0.0
-    for place in 0..TRUE_PEAK_PLACES {
-        let sum: f64 = 0.0
-        for k in 0..TRUE_PEAK_TAPS { sum += taps[k * TRUE_PEAK_PLACES + place] * history[newest - k].to_f64() }
-        if std.f64.abs(sum) > peak { peak = std.f64.abs(sum) }
-    }
-    peak
-}

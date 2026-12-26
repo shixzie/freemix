@@ -717,7 +717,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     }
 
     fn meters() -> AudioStatus {
-        media.with { live => live.meters.clone() }
+        media.with { mut live => meters_now(mut live) }
     }
 
     fn display_settings() -> freemix.protocol.DisplaySettings {

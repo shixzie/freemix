@@ -403,7 +403,7 @@ test "interleaved, planar and frame APIs measure the same" {
     for i in 0..frames {
         frame[0] = left[i]
         frame[1] = right[i]
-        LoudnessMeter.push_frame(mut m3, frame)
+        LoudnessMeter.push_interleaved(mut m3, frame, 2, sr)?
     }
     let r1 = LoudnessMeter.reading(m1)
     let r2 = LoudnessMeter.reading(m2)
@@ -446,4 +446,47 @@ test "cross-check against Blood audio package measure_lufs reference" {
     let reference = audio.measure_lufs(data.view_of(), 48_000u32)
     let theirs = reference.integrated_lufs.to_f64()
     assert lufs_test_close(ours, theirs, 0.2)
+}
+
+/// Every place of every window, with nothing left out.
+priv fn lufs_plain_peak(samples: [f32], from: u64, to: u64) -> f64 {
+    let taps = freemix.true_peak.true_peak_taps()
+    let peak: f64 = 0.0
+    for c in 0..2u64 {
+        let line: Vec<f32> = Vec.filled(47 + to, 0.0f32)
+        for i in 0..to { line[47 + i] = samples[i * 2 + c] }
+        for i in from..to {
+            peak = std.f64.max(peak, std.f64.max(std.f64.abs(line[47 + i].to_f64()), freemix.true_peak.true_peak_simd(taps, line, 47 + i)))
+        }
+    }
+    peak
+}
+
+test "loudness: true peaks that are left out or worked out later are those of every window, tick by tick" (seed: u64) {
+    let state = seed | 1
+    let samples: Vec<f32> = []
+    for i in 0..9_600u64 {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+        let noise = (state >> 40).to_f64() / 8_388_608.0 - 1.0
+        // Loud, quiet, silent and clipped stretches that change inside the ticks.
+        let level = match (i / 700 + seed % 5) % 5 { 0 => 1.0, 1 => 0.01, 2 => 0.0, 3 => 0.2, _ => 4.0 }
+        samples.push(std.f64.max(-1.0, std.f64.min(1.0, noise * level)).to_f32())
+        samples.push((noise * level * 0.3).to_f32())
+    }
+    let now = LoudnessMeter.new(48_000, .Stereo, 2)?
+    let later = LoudnessMeter.new(48_000, .Stereo, 2)?
+    later.leave_peaks()
+    let most: f64 = 0.0
+    for tick in 0..6u64 {
+        now.push_interleaved(samples[tick * 3_200..(tick + 1) * 3_200], 2, 48_000)?
+        later.push_interleaved(samples[tick * 3_200..(tick + 1) * 3_200], 2, 48_000)?
+        let plain = lufs_plain_peak(samples, tick * 1_600, (tick + 1) * 1_600)
+        most = std.f64.max(most, plain)
+        let want: Option<f64> = if plain > 0.0 { .Some(20.0 * std.f64.log10(plain)) } else { .None }
+        let a = now.take_reading()
+        let b = later.take_reading()
+        assert a.true_peak_dbtp == want && later.left_true_peak_dbtp() == want
+        assert a.max_true_peak_dbtp == .Some(20.0 * std.f64.log10(most))
+        assert b.true_peak_dbtp is .None && a.momentary_lufs == b.momentary_lufs && a.integrated_lufs == b.integrated_lufs
+    }
 }

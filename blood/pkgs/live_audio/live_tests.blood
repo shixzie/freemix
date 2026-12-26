@@ -53,7 +53,7 @@ test "fractional frames carry exact phase and persistent loudness across blocks"
         assert r.frames == n
         assert a.master().len() == n * 2
         assert r.master.peak > 0.05
-        assert r.loudness.true_peak_dbtp is .Some(_)
+        assert a.master_true_peak_dbtp() is .Some(_)
         if r.loudness.integrated_lufs is .Some(_) { measured = true }
         let (l, _) = freemix.audio.pan_coefficients(0)
         let expected = std.f64.sin(6.283185307179586 * (total % 48).to_f64() / 48.0).to_f32() * 0.125 * l

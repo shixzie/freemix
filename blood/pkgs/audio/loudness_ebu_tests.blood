@@ -10,7 +10,7 @@ priv fn ebu_play(mut m: LoudnessMeter, parts: [(f64, u64)], mut at: u64) {
         let gain = std.f64.pow(10.0, level / 20.0)
         for _ in 0..tenths * 4_800 {
             let v = (gain * std.f64.sin(std.f64.TAU * (at % 48).to_f64() / 48.0)).to_f32()
-            m.push_frame([v, v])
+            measure_frame(mut m, [v, v], 0.0)
             at += 1
         }
     }
@@ -48,7 +48,7 @@ test "loudness: EBU 3341 case 6, five channels with their weights" {
         let front = (s * std.f64.pow(10.0, -28.0 / 20.0)).to_f32()
         let middle = (s * std.f64.pow(10.0, -24.0 / 20.0)).to_f32()
         let rear = (s * std.f64.pow(10.0, -30.0 / 20.0)).to_f32()
-        m.push_frame([front, front, middle, rear, rear])
+        measure_frame(mut m, [front, front, middle, rear, rear], 0.0)
     }
     assert ebu_near(m.reading().integrated_lufs, -23.0)
 }
@@ -63,7 +63,7 @@ test "loudness: EBU 3341 cases 9 and 12, short-term and momentary hold still on 
         let gain = std.f64.pow(10.0, samples[i] / 20.0)
         for _ in 0..480 {
             let v = (gain * std.f64.sin(std.f64.TAU * (at % 48).to_f64() / 48.0)).to_f32()
-            short.push_frame([v, v])
+            measure_frame(mut short, [v, v], 0.0)
             at += 1
         }
         if i >= 300 && (i + 1) % 10 == 0 { assert ebu_near(short.reading().short_term_lufs, -23.0) }
@@ -74,7 +74,7 @@ test "loudness: EBU 3341 cases 9 and 12, short-term and momentary hold still on 
         let gain = std.f64.pow(10.0, (if i % 40 < 18 { -20.0 } else { -30.0 }) / 20.0)
         for _ in 0..480 {
             let v = (gain * std.f64.sin(std.f64.TAU * (at % 48).to_f64() / 48.0)).to_f32()
-            fast.push_frame([v, v])
+            measure_frame(mut fast, [v, v], 0.0)
             at += 1
         }
         if i >= 100 && (i + 1) % 10 == 0 { assert ebu_near(fast.reading().momentary_lufs, -23.0) }
@@ -89,7 +89,7 @@ test "loudness: EBU 3341 cases 15 to 19, the true peak between samples within +0
         for i in 0..48_000u64 {
             let ramp = std.f64.min(1.0, std.f64.min(i.to_f64(), (47_999 - i).to_f64()) / 4_800.0)
             let v = (ramp * amplitude * std.f64.sin(std.f64.TAU * i.to_f64() / divisor + degrees * std.f64.PI / 180.0)).to_f32()
-            m.push_frame([v, v])
+            measure_frame(mut m, [v, v], 0.0)
         }
         assert ebu_near(m.reading().max_true_peak_dbtp, want, 0.4, 0.2)
     }

@@ -378,6 +378,7 @@ pub fn LiveAudio.new_patched(p: freemix.model.Project, show: freemix.engine.Show
     let output_lanes = lanes.len()
     sync_lanes(mut lanes, output_lanes, show, mixes, n)
     let loudness = try { freemix.audio.LoudnessMeter.new(RATE, .Stereo, 2)? } catch { _ => fail RenderError.Loudness }
+    loudness.leave_peaks()
     LiveAudio {
         rate, remainder: 0, position: 0, length: 0, channels, patches: patches.to_vec(), mixes, destinations, lanes, output_lanes,
         layout: layout(p), project, bank: make_bank(show), buses, automix, fade: Ramp {}, program: zeros(n), order,
@@ -496,6 +497,10 @@ pub fn LiveAudio.rebuild(a: LiveAudio, p: freemix.model.Project, show: freemix.e
     -> LiveAudio fails { RenderError } {
     a.rebuild_patched(p, show, a.patches)?
 }
+
+/// Of the last tick of Master. The report of a tick has none, because few ask for it and it costs more than the rest of
+/// the meter.
+pub fn LiveAudio.master_true_peak_dbtp(a: LiveAudio) -> Option<f64> { a.loudness.left_true_peak_dbtp() }
 
 /// `rebuild` keeps the current channel patches; this replaces them.
 pub fn LiveAudio.rebuild_patched(a: LiveAudio, p: freemix.model.Project, show: freemix.engine.ShowState,

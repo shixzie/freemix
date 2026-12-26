@@ -1,5 +1,16 @@
 namespace freemix.true_peak
 
+/// Scalar reference for [[true_peak_simd]].
+priv fn true_peak_scalar(taps: [f64], history: [f32], newest: u64) -> f64 {
+    let peak: f64 = 0.0
+    for place in 0..TRUE_PEAK_PLACES {
+        let sum: f64 = 0.0
+        for k in 0..TRUE_PEAK_TAPS { sum += taps[k * TRUE_PEAK_PLACES + place] * history[newest - k].to_f64() }
+        if std.f64.abs(sum) > peak { peak = std.f64.abs(sum) }
+    }
+    peak
+}
+
 test "true peak: the vector true peak is the scalar one, bit for bit" {
     let taps = true_peak_taps()
     let seed: u64 = 7
