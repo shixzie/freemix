@@ -175,6 +175,22 @@ priv fn device_format(spec: SourceSpec) -> freemix.devices.Format {
     .Audio { rate: RATE, channels: 2, samples: 1 }
 }
 
+/// Keeps a network's pictures on the beat of the show, before `fps` rounds their times.
+///
+/// Many senders write whole milliseconds. Rounded each alone, the pictures of a connection that starts half a picture
+/// off the show's places would fall now on one side and now on the other: one repeated and one skipped in every three.
+/// So while the average distance of the last pictures is within a tenth of the show's, a picture takes the next place,
+/// unless its own time is over three quarters of a picture away from there. Any other rate passes untouched.
+/// Registers: 0 the place, 1 the time before, 2 the average distance, 3 the time, all in show pictures; 4 on the beat.
+pub fn beat_filter(rate: freemix.types.FrameRate) -> str {
+    let r = "${rate.num}/${rate.den}"
+    let place = "st(3,PTS*TB*${r});if(eq(N,0),st(2,1);st(0,round(ld(3))),st(2,ld(2)+(clip(ld(3)-ld(1),0,2)-ld(2))/16);"
+    let hold = "st(4,lt(abs(ld(2)-1),0.1)*lte(abs(ld(3)-ld(0)-1),0.75));st(0,if(ld(4),ld(0)+1,round(ld(3)))));"
+    "setpts='${place}${hold}st(1,ld(3));if(eq(N,0)+ld(4),ld(0)/(TB*${r}),PTS)',"
+}
+
+priv fn stream_beat(input: Input, rate: freemix.types.FrameRate) -> str { if input is .Url(_) { beat_filter(rate) } else { "" } }
+
 /// FFmpeg options for one run. `video` and `audio` say which streams this run decodes, and
 /// `channels` how many of a discrete source's channels.
 priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio: bool, channels: u64 = 2, look: Picture = Picture {}, listed: bool = false) -> Vec<str> fails { SourceError } {
@@ -231,8 +247,9 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
             let s = seconds(span.lead_us)
             "trim=start=${s},setpts=PTS-${s}/TB,"
         }
+        let beat = stream_beat(spec.input, c.rate)
         let label = if described { DESCRIBE_FIRST.clone() } else { deep_label(look) }
-        pair(mut args, "-vf", "${label}${deinterlace_filter(look)}${lead}${turn_filter(look.turn)}${clock}fps=${c.rate.num}/${c.rate.den}:start_time=0,scale=iw*sar:ih,setsar=1,scale=${size}:force_original_aspect_ratio=decrease,${layout_filter(look, size)}")
+        pair(mut args, "-vf", "${label}${deinterlace_filter(look)}${lead}${turn_filter(look.turn)}${clock}${beat}fps=${c.rate.num}/${c.rate.den}:start_time=0,scale=iw*sar:ih,setsar=1,scale=${size}:force_original_aspect_ratio=decrease,${layout_filter(look, size)}")
         pair(mut args, "-fps_mode", "passthrough")
         // The last source frame may outlast the trim, which `-t` does not cut.
         if span.frames is .Some(n) { pair(mut args, "-frames:v", "${n}") }

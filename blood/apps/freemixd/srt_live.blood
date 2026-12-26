@@ -141,7 +141,7 @@ priv fn srt_decode_args(p: SrtInputPlan) -> Vec<str> {
     if p.grant.video {
         let size = "${c.width}:${c.height}"
         for a in ["-map", "0:V:0", "-vf",
-            "fps=${c.rate.num}/${c.rate.den}:start_time=0,scale=iw*sar:ih,setsar=1,scale=${size}:force_original_aspect_ratio=decrease,format=rgba,pad=${size}:(ow-iw)/2:(oh-ih)/2:color=black@0",
+            "${freemix.live_source.beat_filter(c.rate)}fps=${c.rate.num}/${c.rate.den}:start_time=0,scale=iw*sar:ih,setsar=1,scale=${size}:force_original_aspect_ratio=decrease,format=rgba,pad=${size}:(ow-iw)/2:(oh-ih)/2:color=black@0",
             "-fps_mode", "passthrough", "-c:v", "rawvideo", "-f", "rawvideo", "pipe:1"] { more.push(a.clone()) }
     }
     if p.grant.audio {
