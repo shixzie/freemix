@@ -1,5 +1,5 @@
 """One run of studio_rejoin.sh. Every key is held in memory or in the probe's own 0600 file, never in argv or output."""
-import http.client, json, os, re, signal, socket, stat, subprocess, sys, threading, time, urllib.parse
+import base64, http.client, json, os, re, secrets, signal, socket, stat, struct, subprocess, sys, threading, time, urllib.parse
 
 BIN, WORK = os.environ["FM_BIN"], os.environ["FM_WORK"]
 HOME = WORK + "/home"
@@ -144,21 +144,36 @@ class Control(threading.Thread):
         super().__init__(daemon=True)
         self.s = socket.create_connection(("127.0.0.1", port), 5)
         self.s.settimeout(None)
-        hello = {"Client": {"0": {"Handshake": {"0": {"protocol": VERSION, "build": "e2e", "client_type": "Cli", "desired_role": role, "resume_cursor": None}}}}}
-        self.s.sendall(("Bearer %s\n%s\n" % (token, json.dumps(hello))).encode())
+        self.join(port, token)
+        self.send("Handshake", {"protocol": VERSION, "build": "e2e", "client_type": self.client, "desired_role": role, "resume_cursor": None})
         self.lines, self.heard, self.ended, self.cond = [], 0.0, None, threading.Condition()
         self.start()
         self.wait("HandshakeResponse", 10)
 
+    client = "Cli"
+
+    def join(self, port, token):
+        self.s.sendall(("Bearer %s\n" % token).encode())
+        self.stream = self.s.makefile("rb")
+
+    def send(self, name, message):
+        self.put((json.dumps({"Client": {"0": {name: {"0": message}}}}) + "\n").encode())
+
+    def put(self, line):
+        self.s.sendall(line)
+
+    def records(self):
+        return self.stream
+
     def run(self):
         try:
-            for raw in self.s.makefile("rb"):
+            for raw in self.records():
                 with self.cond:
                     self.heard = time.monotonic()
                     if b'"MonitorFrame"' not in raw[:40]:
                         self.lines.append(raw.decode("utf-8", "replace"))
                     self.cond.notify_all()
-        except OSError:
+        except (OSError, EOFError):
             pass
         with self.cond:
             self.ended = time.monotonic()
@@ -176,8 +191,54 @@ class Control(threading.Thread):
                 self.cond.wait(left)
 
     def ask(self, name, message, answer, seconds=10):
-        self.s.sendall((json.dumps({"Client": {"0": {name: {"0": message}}}}) + "\n").encode())
+        self.send(name, message)
         return json.loads(self.wait(answer, seconds))["Server"]["0"]
+
+
+class WebControl(Control):
+    """The same session over the web port, as a paired device has it: a WebSocket with one or more records in a message."""
+    client = "Web"
+
+    def join(self, port, token):
+        bearer = base64.urlsafe_b64encode(token.encode()).decode().rstrip("=")
+        SECRETS.add(bearer)
+        self.s.sendall(("GET /v1/control HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                        "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nOrigin: http://127.0.0.1:%d\r\n"
+                        "Sec-WebSocket-Protocol: freemix.control.v1, freemix.bearer.%s\r\n\r\n"
+                        % (port, base64.b64encode(secrets.token_bytes(16)).decode(), port, bearer)).encode())
+        self.stream = self.s.makefile("rb")
+        first = self.stream.readline().decode()
+        need(" 101 " in first, "the web port answered %r" % first[:200])
+        while self.stream.readline().strip():
+            pass
+
+    def put(self, line, code=1):
+        size = struct.pack("!B", 128 | len(line)) if len(line) < 126 else struct.pack("!BH", 254, len(line))
+        key = secrets.token_bytes(4)
+        self.s.sendall(bytes([128 | code]) + size + key + bytes(b ^ key[i % 4] for i, b in enumerate(line)))
+
+    def exactly(self, n):
+        got = self.stream.read(n)
+        if len(got) < n:
+            raise EOFError
+        return got
+
+    def records(self):
+        whole = b""
+        while True:
+            a, b = self.exactly(2)
+            n = b & 127
+            n = struct.unpack("!H", self.exactly(2))[0] if n == 126 else struct.unpack("!Q", self.exactly(8))[0] if n == 127 else n
+            body = self.exactly(n)
+            if a & 15 == 8:
+                return
+            if a & 15 == 9:
+                self.put(body, 10)
+            if a & 15 < 8:
+                whole += body
+                if a & 128:
+                    yield from whole.splitlines()
+                    whole = b""
 
 
 class Page(threading.Thread):
@@ -350,7 +411,12 @@ def main():
     SECRETS.add(tablet)
     frames = Frames(a.http, tablet)
     phone = Page(a.http, {"code": device("page"), "name": "Phone"})
-    paired = Control(a.control, tablet, "Operator")
+    try:
+        Control(a.control, tablet, "Operator")
+        raise RuntimeError("the control port admitted a paired device")
+    except (AssertionError, OSError):
+        pass
+    paired = WebControl(a.http, tablet, "Operator")
     guest = Page(a.http, {"token": a.viewer})
     watcher = spawn([BIN + "/freemix-cli", "remote", "127.0.0.1:%d" % a.control, "watch", "--seconds", "600"], WORK + "/watch.log", {"FREEMIX_CONTROL_TOKEN": a.viewer})
     time.sleep(1)
@@ -359,7 +425,7 @@ def main():
     need("controller_lost" not in before, "no loss is told while Studio lives")
     said = json.loads(cli(a, a.viewer, "remote", "127.0.0.1:%d" % a.control, "controller", "--json").stdout)
     need(said["controller"] == "present", "controller is %s" % said)
-    ok("a freemix-cli viewer, a paired phone and a paired tablet are connected; the controller is present")
+    ok("a freemix-cli viewer, a paired phone and a paired tablet are connected, the tablet at the web port only; the controller is present")
 
     crash = time.monotonic()
     a.crash()
@@ -401,7 +467,9 @@ def main():
     time.sleep(3)
     for name, session in (("phone stream", phone), ("tablet session", paired)):
         need(session.ended is None and session.heard > rotated + 1, "%s goes on: ended %s, last %s" % (name, session.ended, session.last if name == "phone stream" else session.lines[-1][:200]))
-    ok("the paired phone's live stream and the paired tablet's control session went on")
+    paired.send("DiagnosticsRequest", {"protocol": VERSION, "request_id": "tablet-after"})
+    paired.wait('"tablet-after"', 5)
+    ok("the paired phone's live stream and the paired tablet's control session went on, and the tablet is still answered")
 
     c = Studio(*grants).says("Another Studio controls this show", 10).says("Type retry or quit:", 5)
     c.type("stop")
