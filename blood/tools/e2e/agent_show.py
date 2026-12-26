@@ -239,10 +239,13 @@ def pace(d):
     return f"the show ran {rows.get('show.late')} frames late and skipped {rows.get('show.skipped')}, longest work {rows.get('show.work_max')} us"
 
 
-def dropped(d):
-    """What the daemon says it dropped of each camera after its first picture was shown, and the most in one step."""
+def dropped(d, witnesses, live):
+    """What the daemon says it dropped of each camera after its first picture was shown, and the most in one step. The files
+    of `iso` cover five seconds; this covers the whole show. Delay is given back one picture at a time, so two at once is a cut."""
     rows = {(r["metric"], r.get("subject")): r.get("value") for r in json.loads(d.cli("stats", "--json").stdout)["rows"]}
-    return "; ".join(f"camera {c}: {rows.get(('input.pictures_dropped', str(c)))} pictures, at most {rows.get(('input.largest_drop', str(c)))} in one step" for c in (101, 102))
+    most = [rows.get(("input.largest_drop", str(c))) for c in (101, 102)]
+    media("the daemon never dropped two pictures of a camera at once", all(n is not None and n <= 1 for n in most),
+          "; ".join(f"camera {c}: {rows.get(('input.pictures_dropped', str(c)))} pictures, at most {n} in one step" for c, n in zip((101, 102), most)), witnesses, live, time.time())
 
 
 def replay(d, a):
@@ -444,7 +447,7 @@ def main():
         feed(d, a)
         moved, behind = fader(d, a)
         print("  at the end " + pace(d))
-        print("  the daemon dropped, " + dropped(d))
+        dropped(d, witnesses, live)
         queues.off = True
         for w in witnesses:
             print(f"  camera {w.cam} at the media server: " + (w.late(live, time.time()) or "always on time"))

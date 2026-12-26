@@ -55,11 +55,11 @@ cameras draw their picture numbers and each has a tone, so the recorded files sa
 | Look at row 2 of a feed, then move the title to it | the title on Program looks like one that was typed by hand |
 | Lower a fader by 12 dB | the camera's tone in the recording is 12 dB lower |
 
-The script names two faults of the daemon that make it fail now and then. A show that waits for the disk loses frames; it
-prints how many ran late or were skipped. A network input whose queue has grown throws the delay away in one step, up
-to two seconds of picture and sound; it prints how long the queue of each camera was and when it was cut. If the
-cameras themselves came late to the media server, a failed check of pictures or sound says nothing about the daemon,
-and the script ends with NO VERDICT and exit code 75.
+The script also prints how many frames ran late or were skipped, how long the queue of each camera was, and what the
+daemon dropped to give delay back. A picture missing in a camera's file passes only if the daemon counted it, and the
+daemon may never drop two at once. If the cameras themselves came late to the media server, a failed check of pictures
+or sound says nothing about the daemon, and the script ends with NO VERDICT and exit code 75. Judge it with release
+programs, alone on the machine: development programs are too slow to say anything about real time.
 
 `tools/e2e/agent_rundown.sh` gives the same kind of show one program that runs a rundown of ten cues, with a loop, a
 refusal that it recovers from, a wait for a sound level and a stop when the operator takes over. Then the control
