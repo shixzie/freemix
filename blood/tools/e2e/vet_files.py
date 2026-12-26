@@ -183,6 +183,74 @@ def crashes(samples):
     check(out.strip() == "opened", "studio opens a good project: %s" % (out + err))
 
 
+def notes():
+    """What a child has read well is not tried again. With the trap on, a project that opens was answered from the note: a child would have failed."""
+    print("== a verdict is remembered, and only a good one")
+    path, kept = show("noted"), WORK + "/.local/state/freemix/checked"
+    file = path + "/project.json"
+    body = json.load(open(file))
+    body.get("project", body)["name"] = MARK + "-trap"
+    json.dump(body, open(file, "w"))
+    call = [CLI, "status", path]
+    opens = lambda **more: run(call, **more)[0] == 0
+    names = lambda: set(os.listdir(kept)) if os.path.isdir(kept) else set()
+    before = names()
+    check(opens(), "a project that has just changed opens")
+    check(names() == before and not opens(marked=True), "one that has just changed is not remembered")
+    time.sleep(2.5)
+    check(not opens(marked=True) and not opens(marked=True) and names() == before, "a refusal leaves no note, and is made again")
+    check(opens() and len(names() - before) == 1, "a good reading leaves one note")
+    check(opens(marked=True), "the note answers: no child was started")
+    note = kept + "/" + (names() - before).pop()
+    check(os.stat(kept).st_mode & 0o777 == 0o700 and os.stat(note).st_mode & 0o777 == 0o600, "folder and note are private")
+
+    def again(what):
+        check(not opens(marked=True), what + ": a child read it again")
+        time.sleep(2.5)
+        check(opens() and opens(marked=True), what + ": afterwards it is remembered again")
+
+    # Same length, and the old time put back: only the system's own time of change tells.
+    st, data = os.stat(file), open(file, "rb").read()
+    with open(file, "r+b") as f: f.write(data.replace(b"Input 1", b"Input 9", 1))
+    os.utime(file, ns=(st.st_atime_ns, st.st_mtime_ns))
+    check(os.stat(file).st_size == st.st_size and os.stat(file).st_mtime_ns == st.st_mtime_ns, "the file looks as old and as long as before")
+    again("a file changed under its old time and length")
+    os.makedirs(path + "/journal", exist_ok=True)
+    extra = path + "/journal/.other"
+    open(extra, "w").close()
+    again("a new file in the journal")
+    os.remove(extra)
+    check(not opens(marked=True), "a file gone from the journal: a child read it again")
+    time.sleep(2.5)
+    check(opens() and opens(marked=True), "remembered once more")
+    os.symlink(file, path + "/journal/.link")
+    time.sleep(2.5)
+    check(opens() and not opens(marked=True), "with a link among the files nothing is remembered")
+    os.remove(path + "/journal/.link")
+    check(opens(marked=True) or (opens() and opens(marked=True)), "without it the note counts again")
+    # Another build of the program: same readers here, but nobody can know that.
+    other = WORK + "/other-cli"
+    shutil.copy(CLI, other)
+    check(run([other, "status", path], marked=True)[0] != 0, "another build does not take this one's note")
+    check(run([CLI, "status", path], marked=True)[0] == 0, "and this one's note is still there")
+    # The note of now: each fault below must be the only reason to refuse it.
+    good = open(note, "rb").read()
+    check(opens(marked=True), "the note counts before it is damaged")
+    for what, bad in (("cut short", good[:-9]), ("empty", b""), ("of another version", good.replace(b".1\n", b".0\n", 1))):
+        with open(note, "wb") as f: f.write(bad)
+        check(not opens(marked=True), "a note that is %s does not count" % what)
+    with open(note, "wb") as f: f.write(good)
+    check(opens(marked=True), "the whole note counts")
+    os.chmod(note, 0o644)
+    check(not opens(marked=True), "a note that others can read does not count")
+    os.chmod(note, 0o600)
+    os.rename(kept, kept + "-real")
+    os.symlink(path, kept)
+    check(not opens(marked=True) and opens(), "without a usable folder every call tries the file, and still works")
+    os.remove(kept)
+    os.rename(kept + "-real", kept)
+
+
 def bench():
     """What the check adds: the child's whole life, which includes a reading of its own."""
     print("== a project with 256 inputs, the most a show takes")
@@ -202,9 +270,11 @@ def bench():
     data = pack(path)
     small = show("small")
 
-    def times(call, n=40, stdin=None):
+    def times(call, n=100, stdin=None, touch=None):
+        run(call, stdin=stdin)
         out = []
         for _ in range(n):
+            if touch: os.utime(touch)
             t = time.perf_counter()
             code, _, err = run(call, stdin=stdin)
             out.append((time.perf_counter() - t) * 1000)
@@ -212,9 +282,13 @@ def bench():
         out.sort()
         return out[n // 2], out[-1]
 
+    # A file that has only just changed is not remembered.
+    time.sleep(2.5)
     for name, folder in (("4 inputs", small), ("256 inputs", path)):
-        rows = [("status", times([CLI, "status", folder])), ("of that, the checker's child", times([CLI, "try-input", "project"], stdin=pack(folder)))]
-        for what, (mid, worst) in rows: print("   %-11s %-30s median %6.1f ms, worst %6.1f ms" % (name, what, mid, worst))
+        rows = [("status, nothing changed", times([CLI, "status", folder])), ("status, just changed", times([CLI, "status", folder], touch=folder + "/project.json"))]
+        # The program of before has no checker.
+        if run([CLI, "try-input", "project"], stdin=pack(folder))[0] == 0: rows.append(("of that, the checker's child", times([CLI, "try-input", "project"], stdin=pack(folder))))
+        for what, (mid, worst) in rows: print("   %-11s %-30s median %6.2f ms, worst %6.2f ms" % (name, what, mid, worst))
     print("   project.json of 256 inputs: %d bytes; %s" % (size, report(CLI, "project", data)))
 
 
@@ -224,6 +298,7 @@ try:
         found = make_samples()
         whole(found)
         crashes(found)
+        notes()
 except Exception as e:
     import traceback
     traceback.print_exc()

@@ -3,6 +3,8 @@ namespace freemix_cli_main
 /// A checker that fails on every file.
 layer TrialBad(fault: freemix.vetting.VetFault): freemix.vetting.FileTrial {
     fn refuse(word: str, bytes: [u8]) -> Option<freemix.vetting.VetFault> { .Some(fault) }
+    fn noted(word: str, place: str, mark: freemix.vetting.VetMark) -> bool { false }
+    fn note(word: str, place: str, mark: freemix.vetting.VetMark) {}
 }
 
 test "foreign files: what the checker failed on is refused by every command, and nothing is written" {

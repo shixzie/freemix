@@ -2,6 +2,8 @@ namespace freemix_studio_main
 
 layer TrialBad(fault: freemix.vetting.VetFault): freemix.vetting.FileTrial {
     fn refuse(word: str, bytes: [u8]) -> Option<freemix.vetting.VetFault> { .Some(fault) }
+    fn noted(word: str, place: str, mark: freemix.vetting.VetMark) -> bool { false }
+    fn note(word: str, place: str, mark: freemix.vetting.VetMark) {}
 }
 
 test "foreign files: the launcher refuses a project that the checker failed on, and leaves it as it was" {

@@ -37,6 +37,8 @@ only_from = [
     "freemix_screen_probe", "freemix_sip_probe", "freemix_source_probe", "freemix_studio_main",
     "freemix_surface_probe", "freemix_svg_probe", "freemix_tele_probe", "freemix_verify",
     "freemix_vmix_probe", "freemix_web_probe", "freemixd_main",
+    # The checker: a program starts itself on a file before it reads it.
+    "freemix.vetting",
 ]
 reason = "a child process has an owner that ends it: use freemix.process"
 
@@ -52,6 +54,8 @@ only_from = [
     "freemix_sip_probe", "freemix_source_probe", "freemix_studio_main", "freemix_surface_probe",
     "freemix_svg_probe", "freemix_tele_probe", "freemix_verify", "freemix_vmix_probe", "freemix_web_probe",
     "freemixd_main",
+    # The checker: a program starts itself on a file before it reads it.
+    "freemix.vetting",
 ]
 reason = "system calls stay in the packages that wrap them"
 
@@ -67,6 +71,8 @@ only_from = [
     "freemix_sip_probe", "freemix_source_probe", "freemix_studio_main", "freemix_surface_probe",
     "freemix_svg_probe", "freemix_tele_probe", "freemix_verify", "freemix_vmix_probe", "freemix_web_probe",
     "freemixd_main",
+    # The checker: a program starts itself on a file before it reads it.
+    "freemix.vetting",
 ]
 reason = "only media helpers and apps start programs"
 
@@ -108,6 +114,8 @@ only_from = [
     "freemix_rtc_probe", "freemix_screen_probe", "freemix_sip_probe", "freemix_source_probe",
     "freemix_studio_main", "freemix_surface_probe", "freemix_svg_probe", "freemix_tele_probe",
     "freemix_verify", "freemix_vmix_probe", "freemix_web_probe", "freemixd_main",
+    # The checker: a program starts itself on a file before it reads it.
+    "freemix.vetting",
 ]
 reason = "the project and its journal have one writer"
 

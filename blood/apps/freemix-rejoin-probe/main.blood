@@ -11,11 +11,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
     if provide { freemix.vetting.VetSys } { freemix_studio_main.try_input_command(args) } is .Some(code) { return code }
     // `opens WORD PATH`: how Studio opens a file that someone else made.
     if args.len() == 3 && args[0] == "opens" {
-        let why = provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys } { provide { freemix.vetting.FileTrial.Live(freemix.vetting.vet_launch()) } { freemix_studio_main.studio_opens(args[1], args[2]) } }
-        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(if why.is_empty() { "opened
+        let why = provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys } { provide { freemix.vetting.FileTrial.Live(freemix.vetting.vet_launch_brief()) } { freemix_studio_main.studio_opens(args[1], args[2]) } }
+        let told = try std.sys.Stdio.write_out(std.bytes.of_str(if why.is_empty() { "opened
 " } else { "refused: ${why}
 " }).view_of())
-        return 0u8
+        return if told.is_ok() { 0u8 } else { 1u8 }
     }
     if args.len() < 3 {
         std.sys.Stdio.eprintln("usage: freemix-rejoin-probe PROJECT FREEMIXD KEY-FILE [daemon grants]")

@@ -31,3 +31,31 @@ test "vetting pack: a project cut short is not taken for a whole one" {
         for len in 1..pack.len() { assert !vet_unpack(pack.view_of()[0..len])? }
     }
 }
+
+test "vetting limits: a refused one stops the child, but for address space on macOS" {
+    for what in [4i32, 0, 9, 7] { assert vet_must_hold(what, true) }
+    for what in [4i32, 0, 8] { assert vet_must_hold(what, false) }
+    assert !vet_must_hold(5, false)
+}
+
+test "vetting notes: only the same files, read by the same program, count as read" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/s/a.freemix/journal")?
+        std.sys.Fs.make_dir_all("/n")?
+        std.sys.Fs.write_atomic("/s/a.freemix/project.json", "{}")?
+        std.sys.Fs.write_atomic("/bin1", "one")?
+        std.sys.Fs.write_atomic("/bin2", "other")?
+        let .Some(mark) = vet_project_mark("/s/a.freemix") else { assert false; return }
+        assert !vet_noted(VetSubject { folder: "/n", program: "/bin1", word: "project", place: "/s/a.freemix" }, mark)
+        let .Some(text) = vet_note("/bin1", mark) else { assert false; return }
+        let whole = std.bytes.of_str(text).view_of()
+        let .Some(other) = vet_note("/bin2", mark) else { assert false; return }
+        assert text != other && whole.len > 0
+        assert vet_note("/gone", mark) == .None
+        std.sys.Fs.write_atomic("/s/a.freemix/project.json", "{ }")?
+        assert vet_project_mark("/s/a.freemix") != .Some(mark)
+        let .Some(now) = vet_project_mark("/s/a.freemix") else { assert false; return }
+        std.sys.Fs.write_atomic("/s/a.freemix/journal/x", "1")?
+        assert vet_project_mark("/s/a.freemix") != .Some(now)
+    }
+}

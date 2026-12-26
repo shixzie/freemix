@@ -5,7 +5,7 @@ namespace freemix_studio_main
 /// 2 usage error.
 pub fn main() -> u8 needs { std.sys.Host } {
     if provide { freemix.vetting.VetSys } { try_input_command(std.os.args()) } is .Some(code) { return code }
-    provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys } { provide { freemix.vetting.FileTrial.Live(freemix.vetting.vet_launch()) } {
+    provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys } { provide { freemix.vetting.FileTrial.Live(freemix.vetting.vet_launch_brief()) } {
             let args: Vec<str> = std.os.args()
             let bundled = false
             if std.os.target() is .MacOs && finder_launch(args) {
@@ -42,8 +42,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     return 2u8
                 },
                 .Ok(command) => match command {
-                    .Help => if studio_write_stdout("${help_text()}\n".clone()) { 0u8 } else { 1u8 },
-                    .Version => if studio_write_stdout("${version_text()}\n".clone()) { 0u8 } else { 1u8 },
+                    .Help => studio_print(help_text()),
+                    .Version => studio_print(version_text()),
                     .Run(opts) => {
                         if opts.demo {
                             let demo_token: str = match opts.token.clone() {
@@ -285,3 +285,6 @@ priv fn run_live(opts: StudioCliOptions, control: Option<freemix.studio_admin.Ad
         }
     }
 }
+
+/// The exit code: 1 if the text could not be written.
+priv fn studio_print(text: str) -> u8 needs { std.sys.Stdio } { if studio_write_stdout("${text}\n") { 0u8 } else { 1u8 } }

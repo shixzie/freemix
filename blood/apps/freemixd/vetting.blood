@@ -146,20 +146,36 @@ priv fn vet_begin(mut book: VetBook, kind: VetKind, digest: str) -> Option<Optio
 pub layer Vetting.Live(launch: freemix.vetting.VetLaunch): Vetting needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Clock, std.sys.Stdio } {
     let book: std.sync.Mutex<VetBook> = vet_book()
     let places: std.sync.Channel<u8> = vet_places()
+    // What `counts` answers, beside the book: the show's loop asks, and must not wait for a worker that holds the book.
+    let tried: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let known: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let refused: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let most: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     defer release_vet_places(move places)
 
     fn check(kind: VetKind, bytes: [u8]) -> Option<freemix.vetting.VetFault> {
         let digest = freemix.persistence.sha256_hex(bytes)
-        let first = book.with { mut b => vet_ask(mut b, kind, digest) }
+        let first = book.with { mut b =>
+            let got = vet_ask(mut b, kind, digest)
+            vet_tell(b.counts, tried, known, refused, most)
+            got
+        }
         if first is .Some(answer) { return answer }
         let _ = try places.recv()
-        let second = book.with { mut b => vet_begin(mut b, kind, digest) }
+        let second = book.with { mut b =>
+            let got = vet_begin(mut b, kind, digest)
+            vet_tell(b.counts, tried, known, refused, most)
+            got
+        }
         if second is .Some(answer) {
             let _ = places.try_send(1)
             return answer
         }
         let answer = provide { freemix.process.Processes.Posix } { freemix.vetting.vet_child(launch, vet_word(kind), bytes, vet_deadline_ms(kind)) }.err()
-        book.with { mut b => vet_remember(mut b, kind, digest, answer) }
+        book.with { mut b =>
+            vet_remember(mut b, kind, digest, answer)
+            vet_tell(b.counts, tried, known, refused, most)
+        }
         let _ = places.try_send(1)
         if answer is .Some(fault) {
             // The digest finds the file: `sha256sum` prints the same.
@@ -167,7 +183,16 @@ pub layer Vetting.Live(launch: freemix.vetting.VetLaunch): Vetting needs { std.s
         }
         answer
     }
-    fn counts() -> VetCounts { book.with { b => b.counts } }
+    fn counts() -> VetCounts {
+        VetCounts { tried: tried.load(.Relaxed), known: known.load(.Relaxed), refused: refused.load(.Relaxed), most_at_once: most.load(.Relaxed) }
+    }
+}
+
+priv fn vet_tell(now: VetCounts, tried: std.sync.Atomic<u64>, known: std.sync.Atomic<u64>, refused: std.sync.Atomic<u64>, most: std.sync.Atomic<u64>) {
+    tried.store(now.tried, .Relaxed)
+    known.store(now.known, .Relaxed)
+    refused.store(now.refused, .Relaxed)
+    most.store(now.most_at_once, .Relaxed)
 }
 
 priv fn vet_log(kind: VetKind, fault: freemix.vetting.VetFault) -> str {

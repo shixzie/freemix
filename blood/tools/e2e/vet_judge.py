@@ -562,6 +562,20 @@ def commands():
     print("   %.1f s; answers of the show's loop: median %.1f ms, worst %.1f ms; longest time without a new frame %.0f ms" % (took, median, worst, held))
     accepted("an edit after them", c.ask(edit(41, rename("Third")), now()))
 
+    print("== a checker that gets no processor time at all")
+    watch, base = Watch(d), now()
+    name, child = c.begin(edit(41, rename(MARK + "-slow frozen")), base), ""
+    until = time.monotonic() + 5
+    while not child and time.monotonic() < until: child = subprocess.run("pgrep -P %d -f try-input" % d.child.pid, shell=True, capture_output=True, text=True).stdout.split()[:1]
+    check(bool(child), "a child was there to freeze")
+    began = time.monotonic()
+    if child: os.kill(int(child[0]), signal.SIGSTOP)
+    answer = c.end(name, 60)
+    took = time.monotonic() - began
+    median, worst, held = watch.stop("a frozen checker")
+    check(answer[1] == "checker_too_slow" and now() == base, "a frozen checker: refused at its deadline: %s" % (answer,))
+    print("   refused after %.1f s; answers of the show's loop: median %.1f ms, worst %.1f ms; longest time without a new frame %.0f ms" % (took, median, worst, held))
+
     print("== fifty checks against an idle show")
     memory = lambda: int(next(l for l in open("/proc/%d/status" % d.child.pid) if l.startswith("VmRSS")).split()[1]) // 1024
     watch, had = Watch(d), memory()

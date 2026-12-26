@@ -50,14 +50,14 @@ pub fn vet_pack(root: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails
 }
 
 /// Name and bytes of each file, each with its length in front: eight bytes, little end first.
-/// False if it was cut short.
+/// False if it was cut short, or the disk in memory refused a file.
 pub fn vet_unpack(bytes: [u8]) -> bool needs { std.sys.Fs } fails { freemix.persistence.PersistenceError } {
     let at: u64 = 0
     while at + 8 <= bytes.len {
         let name_len = std.bytes.load_u64_le(bytes, at)
         at += 8
         if name_len > 512 || name_len > bytes.len - at { return false }
-        let name = std.text.from_utf8_slice(bytes[at..at + name_len]) catch { _ => return false }
+        let .Ok(name) = (try std.text.from_utf8_slice(bytes[at..at + name_len])) else { return false }
         at += name_len
         if bytes.len - at < 8 { return false }
         let len = std.bytes.load_u64_le(bytes, at)
@@ -65,7 +65,7 @@ pub fn vet_unpack(bytes: [u8]) -> bool needs { std.sys.Fs } fails { freemix.pers
         if len > bytes.len - at { return false }
         let path = freemix.persistence.join_path(VET_ROOT, name)
         freemix.persistence.ensure_dir(freemix.persistence.path_parent(path))?
-        std.sys.Fs.write_atomic(path, bytes[at..at + len]) catch { _ => return false }
+        if (try std.sys.Fs.write_atomic(path, bytes[at..at + len])).is_err() { return false }
         at += len
     }
     at == bytes.len

@@ -11,7 +11,11 @@ pub shareable extern service VetSys {
 }
 
 /// `whole` is for a project, which is read with its journal, and for a font: some have 65,535 outlines.
-priv fn vet_limits(whole: bool) needs { VetSys } {
+/// Every limit, but for that of address space on macOS, which refuses it to every program.
+priv fn vet_must_hold(what: i32, linux: bool) -> bool { linux || what != 5 }
+
+/// False if one was refused: then nothing may be read.
+priv fn vet_limits(whole: bool) -> bool needs { VetSys } {
     let linux = std.os.target() is .Linux
     let rows: [(i32, u64); 4] = [
         // No core file, processor seconds, address space, and no descriptor beyond the three it has.
@@ -21,16 +25,17 @@ priv fn vet_limits(whole: bool) needs { VetSys } {
     for row in rows {
         // The hard limit of processor time kills. A second above it, the soft one says what happened.
         let pair: [u64; 2] = [row.1, if row.0 == 0 { row.1 + 1 } else { row.1 }]
-        let _ = VetSys.set_limit(row.0, mut pair)
+        if VetSys.set_limit(row.0, mut pair) != 0 && vet_must_hold(row.0, linux) { return false }
     }
+    true
 }
 
 /// Everything from standard input, under the limits. None if it cannot be read or is too much.
 pub fn vet_input(whole: bool) -> Option<std.bytes.Bytes> needs { std.sys.Stdio, std.sys.Env, VetSys } {
-    vet_limits(whole)
+    if !vet_limits(whole) { return .None }
     let bytes = std.bytes.Bytes.with_capacity(65_536)
     loop {
-        let n = std.sys.Stdio.read_in_max(mut bytes, 1_048_576) catch { _ => return .None }
+        let .Ok(n) = (try std.sys.Stdio.read_in_max(mut bytes, 1_048_576)) else { return .None }
         if n == 0 { break }
         if bytes.len() > VET_MAX_BYTES { return .None }
     }

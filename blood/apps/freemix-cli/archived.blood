@@ -154,10 +154,14 @@ priv fn archived_text(report: freemix.titles.ArchivedReport) -> str {
     out
 }
 
+priv fn try_archived(bytes: [u8]) needs { freemix.vetting.FileTrial } fails { CliFailure } {
+    if freemix.vetting.FileTrial.refuse("archived", bytes) is .Some(fault) { fail CliFailure.domain(fault.message()) }
+}
+
 pub fn run_archived_cli(call: ArchivedCli) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     // Read and check the whole file before touching the project.
     let bytes = read_archived_source(call.source)?
-    if freemix.vetting.FileTrial.refuse("archived", bytes.view_of()) is .Some(fault) { fail CliFailure.domain(fault.message()) }
+    try_archived(bytes.view_of())?
     let .Some(path) = call.path.clone() else {
         let report = freemix.titles.inspect_archived(bytes.view_of()) catch { e => fail archived_failure(e) }
         return CliOutcome.success(if call.json { "${std.json.encode(report)}\n" } else { archived_text(report) })

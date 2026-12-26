@@ -1,0 +1,85 @@
+namespace freemix.vetting
+
+// What a child has read well is not tried again while it stays the same file. Only that is remembered, never a
+// refusal: whatever is missing, unreadable, different or too young here means that a child reads the bytes again. The
+// notes lie in a folder that only this user can enter, never in the project: it could come with a note of its own.
+
+/// Raise it when a reader or a limit changes without the program changing.
+priv const VET_NOTE_VERSION: str = "freemix.checked.1"
+priv const VET_NOTE_BYTES: u64 = 1_048_576
+/// One for each path. Beyond that all go, and are made again as they are needed.
+priv const VET_NOTES: u64 = 256
+/// A file that changed this lately could change once more under the same time.
+priv const VET_SETTLE_NS: u64 = 2_000_000_000
+
+/// `$XDG_STATE_HOME/freemix/checked`, or the same place under the home folder. None: nothing is remembered.
+pub fn vet_notes_folder() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(dir) && dir.starts_with("/") { return .Some("${dir}/freemix/checked") }
+    if std.sys.Env.var("HOME") is .Some(dir) && dir.starts_with("/") { return .Some("${dir}/.local/state/freemix/checked") }
+    .None
+}
+
+/// Which files, exactly, and when the last of them changed.
+@derive(Eq)
+pub struct VetMark { text: str, newest: u64 }
+
+/// None if one of them cannot be told: then nothing is remembered.
+priv fn vet_mark(paths: Vec<str>) -> Option<VetMark> needs { std.sys.Fs } {
+    let text = ""
+    let newest: u64 = 0
+    for path in paths {
+        let .Ok(st) = (try std.sys.Fs.stat(path)) else { return .None }
+        // A link would stand for whatever it leads to.
+        if st.kind != .File { return .None }
+        // The time of change is the system's own: a program that sets the other one back moves it.
+        text.push("${path.len()}:${path}:${st.dev}:${st.inode_hi}:${st.inode}:${st.len}:${st.modified.ns}:${st.changed.ns}\n")
+        let (made, moved) = (st.modified.ns.to_u64(), st.changed.ns.to_u64())
+        newest = std.num.max(newest, std.num.max(made, moved))
+    }
+    .Some(VetMark { text, newest })
+}
+
+/// Everything that opening a project may read, and the folders that would show another file.
+priv fn vet_project_mark(root: str) -> Option<VetMark> needs { std.sys.Fs } {
+    let paths = [freemix.persistence.manifest_path(root)].to_vec()
+    let folder = freemix.persistence.journal_directory(root)
+    let .Ok(there) = (try std.sys.Fs.exists(folder)) else { return .None }
+    if there {
+        let .Ok(entries) = (try std.sys.Fs.list(folder)) else { return .None }
+        for entry in entries { paths.push(freemix.persistence.join_path(folder, entry.name)) }
+    }
+    let .Ok(assets) = (try freemix.persistence.list_assets(root)) else { return .None }
+    for asset in assets { paths.push(freemix.persistence.join_path(root, asset.key)) }
+    paths.sort()
+    vet_mark(paths)
+}
+
+/// Whose note, about what: `place` is the project or folder, `word` its reader.
+priv struct VetSubject { folder: str, program: str, word: str, place: str }
+
+priv fn vet_note_path(s: VetSubject) -> str { "${s.folder}/${freemix.persistence.sha256_text("${s.word}\0${s.place}")}" }
+
+/// The program is part of it: another build has other readers.
+priv fn vet_note(program: str, mark: VetMark) -> Option<str> needs { std.sys.Fs } {
+    // On Linux the name is a link that is new in every process.
+    let .Ok(file) = (try std.sys.Fs.resolve(program)) else { return .None }
+    let own = vet_mark([file.clone()].to_vec())?
+    .Some("${VET_NOTE_VERSION}\n${own.text}${mark.text}")
+}
+
+priv fn vet_noted(s: VetSubject, mark: VetMark) -> bool needs { std.sys.Fs } {
+    let .Some(want) = vet_note(s.program, mark) else { return false }
+    let .Ok(.Some(have)) = (try freemix.persistence.read_private(vet_note_path(s), VET_NOTE_BYTES)) else { return false }
+    std.bytes.of_str(want).view_of() == have.view_of()
+}
+
+/// Without a note the next call tries the file again, which is all that a failure here costs.
+priv fn vet_make_note(s: VetSubject, mark: VetMark, now: u64) needs { std.sys.Fs } {
+    if now < mark.newest + VET_SETTLE_NS { return }
+    let .Some(text) = vet_note(s.program, mark) else { return }
+    if text.len() > VET_NOTE_BYTES { return }
+    let .Ok(own) = (try freemix.persistence.private_dir(s.folder)) else { return }
+    let .Ok(rows) = (try std.sys.Fs.list(own)) else { return }
+    if rows.len() >= VET_NOTES { for row in rows { if (try std.sys.Fs.remove("${own}/${row.name}")).is_err() { return } } }
+    if (try freemix.persistence.replace_private(vet_note_path(s), std.bytes.of_str(text).view_of())).is_err() { return }
+}

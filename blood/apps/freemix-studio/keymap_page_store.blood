@@ -31,6 +31,14 @@ priv fn keys_refused(text: str) -> Option<str> needs { freemix.vetting.FileTrial
     freemix.vetting.FileTrial.refuse("keys", std.bytes.of_str(text).view_of()).map({ move fault => fault.message() })
 }
 
+/// What was read from the disk, as keys, once a child has read it too.
+priv fn keys_tried(read: Result<str, str>) -> Result<freemix.automation.Keymap, str> needs { freemix.vetting.FileTrial } {
+    match read {
+        .Ok(text) => if keys_refused(text) is .Some(why) { .Err(why) } else { keys_read(text) }
+        .Err(why) => .Err(why.clone())
+    }
+}
+
 priv fn keys_read(text: str) -> Result<freemix.automation.Keymap, str> {
     if text.is_empty() { return .Ok(freemix.automation.Keymap {}) }
     match (try freemix.automation.Keymap.read(text)) { .Ok(map) => .Ok(map), .Err(why) => .Err(why.message()) }
@@ -52,7 +60,7 @@ priv fn keys_work(path: str, mut seen: str, job: KeysJob) -> KeysReply needs { f
         }
         .Import(from) => match keys_read_text(from) {
             .Ok(text) => if text.is_empty() { .Imported(.Err("there is no such file, or it is empty")) }
-                else if keys_refused(text) is .Some(why) { .Imported(.Err(why)) } else { .Imported(keys_read(text)) }
+                else { .Imported(keys_tried(.Ok(text))) }
             .Err(why) => .Imported(.Err(why))
         }
         .Export { path: to, text } => {
@@ -84,7 +92,7 @@ priv fn keys_worker(path: Option<str>, jobs: std.sync.Channel<KeysJob>, replies:
                     let read = keys_read_text(file)
                     let text = match read { .Ok(whole) => whole.clone(), .Err(why) => "\u{0}${why}" }
                     if !told || text != seen {
-                        let reply: KeysReply = .Loaded(match read { .Ok(whole) => if keys_refused(whole) is .Some(why) { .Err(why) } else { keys_read(whole) }, .Err(why) => .Err(why) })
+                        let reply: KeysReply = .Loaded(keys_tried(read))
                         if replies.try_send(reply) is .Ok(_) {
                             told = true
                             seen = text
