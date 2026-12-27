@@ -2,7 +2,8 @@ namespace freemix_cli_main
 
 // A newsroom show to start from: the starter show with a lower third, a news
 // ticker and a station identifier with a clock. The project holds the designs
-// themselves, so no file, font or picture has to be there.
+// themselves, so no file, font or picture has to be there. FreeMix brings no
+// font: the operator can name one, and the bundle then keeps a copy.
 
 priv const NEWSROOM_LOWER_THIRD: u64 = 5
 priv const NEWSROOM_TICKER: u64 = 6
@@ -11,6 +12,68 @@ priv const NEWSROOM_STATION: u64 = 7
 priv const NEWSROOM_CLOCK: str = "Newsroom clock"
 priv const NEWSROOM_WIDTH: u32 = 1920
 priv const NEWSROOM_HEIGHT: u32 = 1080
+/// The titles find the operator's font by this name.
+priv const NEWSROOM_FAMILY: str = "Newsroom"
+priv const NEWSROOM_FONT_BYTES: u64 = 16 * 1024 * 1024
+
+/// A font file as it was read and checked, and the asset it becomes.
+priv struct NewsroomFont { bytes: std.bytes.Bytes, asset: freemix.persistence.AssetRef }
+
+/// `bold` is absent if one file serves every weight.
+priv struct NewsroomFonts { regular: NewsroomFont, bold: Option<NewsroomFont> }
+
+/// Only a child process parses the font. These very bytes are stored later, not the file read again.
+priv fn newsroom_font(path: str) -> NewsroomFont needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, NEWSROOM_FONT_BYTES) catch {
+        e => fail CliFailure.domain("cannot read font `${path}` (a regular file of at most 16 MiB, not a link): ${std.text.show(e)}")
+    }
+    match freemix.vetting.FileTrial.inspect("font", bytes.view_of()) {
+        .Ok(report) => if !report.taken { fail CliFailure.domain("`${path}` is not a font that FreeMix can use") }
+        .Err(fault) => fail CliFailure.domain("cannot use font `${path}`: ${fault.message()}")
+    }
+    let asset = freemix.persistence.asset_ref_for_hash(freemix.persistence.asset_digest(bytes.view_of()), bytes.len()) catch {
+        e => fail CliFailure.domain(e.message())
+    }
+    NewsroomFont { bytes: move bytes, asset }
+}
+
+/// Writes nothing.
+priv fn newsroom_fonts(font: Option<str>, bold: Option<str>) -> Option<NewsroomFonts>
+    needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
+    let .Some(path) = font else {
+        if bold.is_some() { fail CliFailure.domain("--font-bold needs --font") }
+        return .None
+    }
+    let regular = newsroom_font(path)?
+    let heavy: Option<NewsroomFont> = .None
+    if bold is .Some(other) { heavy = .Some(newsroom_font(other)?) }
+    .Some(NewsroomFonts { regular: move regular, bold: move heavy })
+}
+
+/// What each design declares: every weight that the three titles use.
+priv fn newsroom_font_rows(fonts: Option<NewsroomFonts>) -> Vec<freemix.titles.DesignFont> {
+    let .Some(f) = fonts else { return [] }
+    let regular = f.regular.asset.uri.clone()
+    let bold = if f.bold is .Some(b) { b.asset.uri.clone() } else { regular.clone() }
+    [
+        freemix.titles.DesignFont { family: NEWSROOM_FAMILY.clone(), weight: .Regular, asset_uri: regular.clone() },
+        freemix.titles.DesignFont { family: NEWSROOM_FAMILY.clone(), weight: .Medium, asset_uri: regular.clone() },
+        freemix.titles.DesignFont { family: NEWSROOM_FAMILY.clone(), weight: .Bold, asset_uri: bold },
+    ].to_vec()
+}
+
+priv fn newsroom_store_font(root: str, font: NewsroomFont) needs { std.sys.Fs } fails { CliFailure } {
+    let stored = freemix.persistence.store_asset_bounded(root, font.bytes.view_of(), NEWSROOM_FONT_BYTES) catch {
+        e => fail CliFailure.domain(e.message())
+    }
+    if stored != font.asset { fail CliFailure.domain("the font was not stored as it was checked") }
+}
+
+priv fn newsroom_store_fonts(root: str, fonts: Option<NewsroomFonts>) needs { std.sys.Fs } fails { CliFailure } {
+    let .Some(f) = fonts else { return }
+    newsroom_store_font(root, f.regular)?
+    if f.bold is .Some(bold) { newsroom_store_font(root, bold)? }
+}
 
 priv fn newsroom_fault(detail: str) -> freemix.persistence.WorkflowFault {
     freemix.persistence.WorkflowFault.Project {
@@ -79,9 +142,15 @@ priv fn newsroom_station(name: str) -> freemix.titles.TitleDesign fails { freemi
     move design
 }
 
-priv fn newsroom_add(mut project: freemix.model.Project, id: u64, name: str, design: freemix.titles.TitleDesign)
-    fails { freemix.persistence.WorkflowFault } {
-    let saved = freemix.engine.save_title_design(design) catch { error => fail newsroom_fault(std.text.show(error)) }
+priv fn newsroom_add(mut project: freemix.model.Project, id: u64, name: str, design: freemix.titles.TitleDesign,
+    fonts: Vec<freemix.titles.DesignFont>) fails { freemix.persistence.WorkflowFault } {
+    let dressed = design.clone()
+    if !fonts.is_empty() {
+        dressed.fonts = fonts.clone()
+        for i in 0..dressed.template.elements.len() { dressed.template.elements[i].style.font_family = NEWSROOM_FAMILY.clone() }
+        dressed.check() catch { error => fail newsroom_fault(std.text.show(error)) }
+    }
+    let saved = freemix.engine.save_title_design(dressed) catch { error => fail newsroom_fault(std.text.show(error)) }
     project.add_input(freemix.model.Input {
         id: freemix.types.InputId { value: id }, name: name.clone(),
         kind: .Title { title: freemix.model.TitleInput { design: .Some(saved) } },
@@ -91,15 +160,16 @@ priv fn newsroom_add(mut project: freemix.model.Project, id: u64, name: str, des
 /// The starter show with its newsroom titles, off air. Output 1 is Program with
 /// every overlay, output 2 is Program without any, and multiview 1 shows both
 /// buses and all inputs. It names no device, file, address or display. The
-/// clock shows UTC until someone sets another offset.
-priv fn newsroom_project(name: str) -> freemix.model.Project fails { freemix.persistence.WorkflowFault } {
+/// clock shows UTC until someone sets another offset. The caller stores the
+/// files of `fonts`; without any the titles use the built-in letters.
+priv fn newsroom_project(name: str, fonts: Vec<freemix.titles.DesignFont> = []) -> freemix.model.Project fails { freemix.persistence.WorkflowFault } {
     let project = freemix.persistence.starter_project(name)?
     let lower = newsroom_preset(.LowerThird, NEWSROOM_LOWER_THIRD, "Lower third")?
     let ticker = newsroom_preset(.NewsTicker, NEWSROOM_TICKER, "News ticker")?
     let station = newsroom_station("Station and clock")?
-    newsroom_add(mut project, NEWSROOM_LOWER_THIRD, "Lower third", lower)?
-    newsroom_add(mut project, NEWSROOM_TICKER, "News ticker", ticker)?
-    newsroom_add(mut project, NEWSROOM_STATION, "Station and clock", station)?
+    newsroom_add(mut project, NEWSROOM_LOWER_THIRD, "Lower third", lower, fonts)?
+    newsroom_add(mut project, NEWSROOM_TICKER, "News ticker", ticker, fonts)?
+    newsroom_add(mut project, NEWSROOM_STATION, "Station and clock", station, fonts)?
     project.production_clocks.push(freemix.model.ProductionClock { id: 1, name: NEWSROOM_CLOCK.clone(), kind: .TimeOfDay })
     project.production_clock_setups.push(freemix.model.ProductionClockSetup { clock: 1, format: .HoursMinutes })
 

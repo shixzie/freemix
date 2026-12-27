@@ -3,6 +3,7 @@ namespace freemix_cli_main
 /// A checker that fails on every file.
 layer TrialBad(fault: freemix.vetting.VetFault): freemix.vetting.FileTrial {
     fn refuse(word: str, bytes: [u8]) -> Option<freemix.vetting.VetFault> { .Some(fault) }
+    fn inspect(word: str, bytes: [u8]) -> Result<freemix.vetting.VetReport, freemix.vetting.VetFault> { .Err(fault) }
     fn noted(word: str, place: str, mark: freemix.vetting.VetMark) -> bool { false }
     fn note(word: str, place: str, mark: freemix.vetting.VetMark) {}
 }
@@ -31,11 +32,32 @@ test "foreign files: what the checker failed on is refused by every command, and
 
 test "foreign files: every word has a reader, and an unknown one has none" {
     provide { std.sys.MemFs } {
-        for word in ["project", "psd", "svg", "archived", "inputs", "playlist", "keys", "shortcuts", "settings", "catalogue"] {
+        for word in ["project", "psd", "svg", "archived", "inputs", "playlist", "keys", "shortcuts", "settings", "catalogue", "font"] {
             assert !trial_unit(word).is_empty()
             for text in ["{}", "<", "\u{0}", "8BPS"] { let _ = trial_read(word, std.bytes.of_str(text).view_of()) }
         }
         assert trial_unit("").is_empty() && trial_unit("lut").is_empty()
         assert trial_read("inputs", std.bytes.of_str("name,source\nTruck,admission:1\nVan,admission:2\n").view_of()) == .Some(2)
     }
+}
+
+/// A TrueType face of three glyphs, the one of the SVG tests in `pkgs/titles`. Made with fontTools.
+priv const TRIAL_FACE: str = "000100000007004000020030636d6170006001be00000100000000f2676c796649f66610000001fc00000030686561642faf099e0000007c000000366868656105160516000000b400000024686d747803e80000000000f8000000086c6f636100180024000001f4000000086d61787000050006000000d8000000200001000000010000cd7fc6725f0f3cf5000303e800000000e752636500000000e75263650000000001f401f4000000030002000000000000000100000320ff38000003e8000001f401f4000100000000000000000000000000000001000100000003000400010000000000020000000000000000000000000000000003e80000000000000000000200000003000000140003000100000014000400de00000004000400010000007effff00000020ffff00000001000400000002000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100000000000c0018001800010000000001f401f4000300003111211101f401f4fe0c00010000000001f401f4000300003111211101f401f4fe0c"
+
+priv fn trial_nibble(b: u8) -> u8 { if b >= 'a' { b - 'a' + 10 } else { b - '0' } }
+
+priv fn trial_face() -> Vec<u8> {
+    let text = std.bytes.of_str(TRIAL_FACE)
+    let out: Vec<u8> = []
+    for i in 0..text.len() / 2 { out.push(trial_nibble(text[i * 2]) * 16 + trial_nibble(text[i * 2 + 1])) }
+    out
+}
+
+test "foreign files: a font is taken only if its face can be read" {
+    let face = trial_face()
+    assert trial_unit("font") == "glyphs"
+    assert trial_read("font", face.view_of()) == .Some(3)
+    for text in ["", "not a font", "wOFF", "wOF2"] { assert trial_read("font", std.bytes.of_str(text).view_of()) == .None }
+    // Cut off within its table directory, or without the tables that the directory names.
+    for len in [4u64, 12, 100] { assert trial_read("font", face.view_of()[0..len]) == .None }
 }

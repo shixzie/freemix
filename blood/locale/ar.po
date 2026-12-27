@@ -1993,6 +1993,38 @@ msgctxt "cli.ade3b5bc3783"
 msgid "--newsroom adds titles, a clock, a clean feed and a multiview."
 msgstr "يضيف الخيار --newsroom عناوين وساعة وإشارة نظيفة وعرضًا متعددًا."
 
+msgctxt "cli.89dc12f94154"
+msgid "--font copies your font file into the bundle for the titles, and --font-bold copies one for bold text."
+msgstr "ينسخ الخيار --font ملف الخط إلى الحزمة لاستخدامه في العناوين، وينسخ الخيار --font-bold ملفًا للنص العريض."
+
+msgctxt "cli.2bdd20a7e45d"
+msgid "Use only font files that you have permission to embed. The show then no longer needs the original files."
+msgstr "استخدم فقط ملفات الخطوط التي لديك إذن بتضمينها. بعد ذلك لن يحتاج العرض إلى الملفات الأصلية."
+
+msgctxt "cli.431e01657ca1"
+msgid "--font needs --newsroom"
+msgstr "يتطلب الخيار --font استخدام --newsroom"
+
+msgctxt "cli.9245907a7832"
+msgid "--font-bold needs --font"
+msgstr "يتطلب الخيار --font-bold استخدام --font"
+
+msgctxt "cli.2add3b982012"
+msgid "cannot read font `{a}` (a regular file of at most 16 MiB, not a link): {b}"
+msgstr "تعذّرت قراءة الخط `{a}` (يلزم ملف عادي لا يتجاوز حجمه 16 MiB، ولا يُقبل رابط): {b}"
+
+msgctxt "cli.917eacb3b7bd"
+msgid "`{a}` is not a font that FreeMix can use"
+msgstr "لا يستطيع FreeMix استخدام `{a}` كخط"
+
+msgctxt "cli.e607594f9052"
+msgid "cannot use font `{a}`: {b}"
+msgstr "تعذّر استخدام الخط `{a}`: {b}"
+
+msgctxt "cli.f89d29702982"
+msgid "the font was not stored as it was checked"
+msgstr "لا يطابق الخط المحفوظ الخط الذي تم فحصه"
+
 msgctxt "cli.f9fc96a9e8e3"
 msgid "Print show, revision, Program/Preview inputs, inputs table and recording summary."
 msgstr "يطبع العرض والمراجعة ومدخلي البرنامج والمعاينة وجدول المدخلات وملخص التسجيل."

@@ -59,3 +59,19 @@ test "vetting notes: only the same files, read by the same program, count as rea
         assert vet_project_mark("/s/a.freemix") != .Some(now)
     }
 }
+
+test "file trial: without a checker nothing is vouched for, though readers may go on" {
+    provide { FileTrial.Off } {
+        for word in ["font", "project", ""] {
+            assert FileTrial.inspect(word, []) == .Err(.NoChecker)
+            assert FileTrial.refuse(word, []) == .None
+        }
+    }
+}
+
+test "file trial: a font gets the time and limits of a whole file, and other words keep theirs" {
+    for word in ["project", "psd", "archived", "font"] { assert vet_is_whole(word) && trial_deadline_ms(word) == 30_000 }
+    for word in ["svg", "inputs", "playlist", "keys", "shortcuts", "settings", "catalogue", "cdl", "surface", ""] {
+        assert !vet_is_whole(word) && trial_deadline_ms(word) == 10_000
+    }
+}

@@ -33,10 +33,23 @@ priv fn parse_frames(text: str) -> u32 fails { CliUsageError } {
     value.to_u32()
 }
 
+/// The file after a font option. Another option in its place is a missing
+/// value; a file with such a name can be written as `./--name`.
+priv fn new_font_file(args: Vec<str>, at: u64, before: Option<str>) -> str fails { CliUsageError } {
+    let option = args[at].clone()
+    if before.is_some() { fail CliUsageError { message: "${option} is repeated" } }
+    if at + 1 >= args.len() || args[at + 1].trim().is_empty() || args[at + 1].starts_with("--") {
+        fail CliUsageError { message: "missing value for ${option}" }
+    }
+    args[at + 1].clone()
+}
+
 priv fn parse_new(args: Vec<str>) -> CliInvocation fails { CliUsageError } {
     let path = require_arg(args, 1u64, "project path")?
     let name = DEFAULT_SHOW_NAME
     let newsroom = false
+    let font: Option<str> = .None
+    let font_bold: Option<str> = .None
     let at = 2u64
     while at < args.len() {
         let option = args[at].clone()
@@ -53,11 +66,19 @@ priv fn parse_new(args: Vec<str>) -> CliInvocation fails { CliUsageError } {
             if newsroom { fail CliUsageError { message: "unexpected argument `${option}`" } }
             newsroom = true
             at += 1
+        } else if option == "--font" {
+            font = .Some(new_font_file(args, at, font)?)
+            at += 2
+        } else if option == "--font-bold" {
+            font_bold = .Some(new_font_file(args, at, font_bold)?)
+            at += 2
         } else {
             fail CliUsageError { message: "unknown option `${option}`" }
         }
     }
-    CliInvocation.New { path, name, newsroom }
+    if font_bold.is_some() && font.is_none() { fail CliUsageError { message: "--font-bold needs --font" } }
+    if font.is_some() && !newsroom { fail CliUsageError { message: "--font needs --newsroom" } }
+    CliInvocation.New { path, name, newsroom, font, font_bold }
 }
 
 priv fn parse_status(args: Vec<str>) -> CliInvocation fails { CliUsageError } {
@@ -210,7 +231,7 @@ pub fn help_text() -> str {
     out.push("FreeMix deterministic CLI (pure Blood)\n\n")
     out.push("Usage:\n")
     out.push("  freemix-cli new <show.freemix> [--name <name>]\n")
-    out.push("  freemix-cli new <show.freemix> --newsroom [--name <name>]\n")
+    out.push("  freemix-cli new <show.freemix> --newsroom [--name <name>] [--font FILE [--font-bold FILE]]\n")
     out.push("  freemix-cli status <show.freemix> [--json]\n")
     out.push("  freemix-cli preview <show.freemix> <input-id|input-name>\n")
     out.push("  freemix-cli cut <show.freemix>\n")
@@ -249,6 +270,8 @@ pub fn help_text() -> str {
     out.push("Commands:\n")
     out.push("  new      Create a fresh .freemix bundle with a four-input simulated show.\n")
     out.push("           --newsroom adds titles, a clock, a clean feed and a multiview.\n")
+    out.push("           --font copies your font file into the bundle for the titles, and --font-bold copies one for bold text.\n")
+    out.push("           Use only font files that you have permission to embed. The show then no longer needs the original files.\n")
     out.push("  status   Print show, revision, Program/Preview inputs, inputs table and recording summary.\n")
     out.push("  preview  Select the Preview input by id or exact name through the engine reducer.\n")
     out.push("  cut      Cut Preview to Program through the engine reducer.\n")

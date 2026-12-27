@@ -21,7 +21,8 @@ priv fn try_input_command(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio, s
 priv fn trial_unit(word: str) -> str {
     match word {
         "project" => "records", "psd" | "svg" | "archived" => "layers", "inputs" => "inputs", "playlist" => "bytes",
-        "keys" => "keys", "shortcuts" => "shortcuts", "settings" => "entries", "catalogue" => "messages", _ => "",
+        "keys" => "keys", "shortcuts" => "shortcuts", "settings" => "entries", "catalogue" => "messages",
+        "font" => "glyphs", _ => "",
     }
 }
 
@@ -77,8 +78,22 @@ priv fn trial_read(word: str, bytes: [u8]) -> Option<u64> {
             let .Ok(file) = (try freemix.studio.settings_read(text)) else { return .None }
             .Some(file.shortcuts.len() + file.console.len())
         }
+        "font" => trial_font(bytes),
         _ => freemix.vetting.vet_catalogue(bytes),
     }
+}
+
+/// Glyphs of a font that can be drawn at each weight that a title made here may ask for. A variable face reads other
+/// tables at each, and most outlines are first read when they are drawn.
+priv fn trial_font(bytes: [u8]) -> Option<u64> {
+    let glyphs: u64 = 0
+    for weight in [freemix.titles.FontWeight.Regular, .Medium, .Bold] {
+        let assets = freemix.titles.TitleAssets.empty()
+        if (try assets.add_font("Checked", weight, bytes.to_vec())).is_err() { return .None }
+        glyphs = assets.walk_fonts()
+        if glyphs == 0 { return .None }
+    }
+    .Some(glyphs)
 }
 
 /// `load_session`, on a copy in memory. Counts the inputs and the records of the journal.

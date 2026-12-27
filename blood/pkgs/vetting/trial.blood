@@ -7,21 +7,28 @@ pub shareable service FileTrial default FileTrial.Off {
     /// None: a child of this program read these bytes and ended well, so the program may read them too. That includes
     /// bytes that its reader refuses in the ordinary way, which then does so here, with its own message.
     fn refuse(word: str, bytes: [u8]) -> Option<VetFault>
+    /// For a caller that does not read the bytes itself: what the child's reader made of them. They are good only if the
+    /// report says `taken`; a fault means that nothing is known of them.
+    fn inspect(word: str, bytes: [u8]) -> Result<VetReport, VetFault>
     /// Whether a child of this very program has read these very files well.
     fn noted(word: str, place: str, mark: VetMark) -> bool
     fn note(word: str, place: str, mark: VetMark)
 }
 
-/// Trusts everything. For tests.
+/// Lets every reader go on without a child, but vouches for nothing: `inspect` has no checker here. For tests.
 pub layer FileTrial.Off: FileTrial {
     fn refuse(word: str, bytes: [u8]) -> Option<VetFault> { .None }
+    fn inspect(word: str, bytes: [u8]) -> Result<VetReport, VetFault> { .Err(.NoChecker) }
     fn noted(word: str, place: str, mark: VetMark) -> bool { false }
     fn note(word: str, place: str, mark: VetMark) {}
 }
 
 pub layer FileTrial.Live(launch: VetLaunch): FileTrial needs { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Clock, std.sys.Fs } {
     fn refuse(word: str, bytes: [u8]) -> Option<VetFault> {
-        provide { freemix.process.Processes.Posix } { vet_child(launch, word, bytes, if vet_is_whole(word) { 30_000 } else { 10_000 }) }.err()
+        provide { freemix.process.Processes.Posix } { vet_child(launch, word, bytes, trial_deadline_ms(word)) }.err()
+    }
+    fn inspect(word: str, bytes: [u8]) -> Result<VetReport, VetFault> {
+        provide { freemix.process.Processes.Posix } { vet_child(launch, word, bytes, trial_deadline_ms(word)) }
     }
     fn noted(word: str, place: str, mark: VetMark) -> bool {
         if launch.notes is .Some(folder) { vet_noted(VetSubject { folder: folder.clone(), program: launch.program.clone(), word: word.clone(), place: place.clone() }, mark) } else { false }
@@ -33,7 +40,9 @@ pub layer FileTrial.Live(launch: VetLaunch): FileTrial needs { std.os.Libc, std.
 
 /// Words of the readers that get the larger limits, in every program.
 pub const VET_PROJECT: str = "project"
-pub fn vet_is_whole(word: str) -> bool { word is "project" | "psd" | "archived" }
+pub fn vet_is_whole(word: str) -> bool { word is "project" | "psd" | "archived" | "font" }
+
+priv fn trial_deadline_ms(word: str) -> u64 { if vet_is_whole(word) { 30_000 } else { 10_000 } }
 
 /// Every opening of a project that someone else may have written comes through here first.
 pub fn refuse_project(root: str) -> Option<VetFault> needs { FileTrial, std.sys.Fs } {
