@@ -173,6 +173,30 @@ priv fn ask(mut feed: Feed, jobs: std.sync.Channel<Job>, program: bool, desk: De
     }
 }
 
+priv fn stamp_matches(feed: Feed, desk: Desk, program: bool, stamp: Option<MonitorStamp>) -> bool {
+    if !desk.online { return false }
+    let .Some(s) = desk.status else { return false }
+    let .Some(frame) = stamp else { return false }
+    if feed.buses != buses(desk) { return false }
+    let expected = if program { feed.buses.program } else { feed.buses.preview }
+    // Newer data updates need not stall the monitors. A tick can swap
+    // the inputs with no new revision, so check the actual tally too.
+    match frame.input {
+        .Some(input) => input == expected && frame.revision >= s.revision,
+        .None => frame.revision == s.revision,
+    }
+}
+
+// Another controller can cut between our status poll and the PNG request.
+// Discard both picture and measurements in that case, without extending
+// the lifetime of the previous picture or spinning on a bad response.
+priv fn monitor_current(mut feed: Feed, desk: Desk, program: bool, stamp: Option<MonitorStamp>, now: u64) -> bool {
+    if stamp_matches(feed, desk, program, stamp) { return true }
+    feed.busy = false
+    feed.due = now + if stamp.is_some() { 80 * MS } else { 1_000 * MS }
+    false
+}
+
 // Takes a measurement only together with the picture it was made from.
 priv fn adopt(mut desk: Desk, mut traffic: Traffic, canvas: Surface, reference: Reference, program: bool, move study: Study) -> bool
     needs { AppKit } {
@@ -251,30 +275,34 @@ priv fn look_marks(look: Look, spots: Spots) -> Vec<Mark> {
     out
 }
 
+priv fn receive_status(mut desk: Desk, mut traffic: Traffic, move probe: Probe, now: u64) -> bool {
+    traffic.polling = false
+    if traffic.discard {
+        traffic.discard = false
+        traffic.poll_at = now
+        return false
+    }
+    let before = buses(desk)
+    accept(mut desk, move probe, now, traffic.sending)
+    if desk.online {
+        traffic.poll_at = now + if mixing(desk) { 80 * MS } else { 250 * MS }
+        if before != buses(desk) {
+            renew(mut traffic.preview, now)
+            renew(mut traffic.program, now)
+        }
+    } else {
+        traffic.poll_at = desk.retry_at
+    }
+    true
+}
+
 priv fn receive(mut desk: Desk, mut traffic: Traffic, canvas: Surface, lanes: Lanes, reference: Reference, now: u64) -> bool
     needs { AppKit } {
     let dirty = false
     while lanes.replies.try_recv() is .Ok(reply) {
         match move reply {
             .Status(probe) => {
-                traffic.polling = false
-                if traffic.discard {
-                    traffic.discard = false
-                    traffic.poll_at = now
-                    continue
-                }
-                let before = buses(desk)
-                accept(mut desk, move probe, now, traffic.sending)
-                if desk.online {
-                    traffic.poll_at = now + if mixing(desk) { 80 * MS } else { 250 * MS }
-                    if before != buses(desk) {
-                        renew(mut traffic.preview, now)
-                        renew(mut traffic.program, now)
-                    }
-                } else {
-                    traffic.poll_at = desk.retry_at
-                }
-                dirty = true
+                if receive_status(mut desk, mut traffic, move probe, now) { dirty = true }
             },
             .Done(outcome) => {
                 conclude(mut desk, outcome)
@@ -283,7 +311,10 @@ priv fn receive(mut desk: Desk, mut traffic: Traffic, canvas: Surface, lanes: La
                 traffic.poll_at = now
                 dirty = true
             },
-            .Monitor { program, png, study } => {
+            .Monitor { program, stamp, png, study } => {
+                let current = if program { monitor_current(mut traffic.program, desk, true, stamp, now) }
+                    else { monitor_current(mut traffic.preview, desk, false, stamp, now) }
+                if !current { continue }
                 let kept = desk.online && png.len() > 0
                     && (if program { traffic.program.buses } else { traffic.preview.buses }) == buses(desk)
                 if program {
@@ -380,6 +411,75 @@ priv fn advance_trial(mut desk: Desk, mut traffic: Traffic, lanes: Lanes, trial:
     desk.preview_image && desk.program_image && traffic.meter_at > 0 && elapsed >= trial.hold
 }
 
+priv fn change_graphics_page(mut desk: Desk, next: bool) -> bool {
+    if !desk.graphics_open { return false }
+    let .Some(view) = desk.graphics else { return false }
+    let last = view.sources.len().saturating_sub(1) / 8
+    desk.graphics_page = if next { std.num.min(last, desk.graphics_page + 1) } else { desk.graphics_page.saturating_sub(1) }
+    true
+}
+
+// A consumed action can leave the display unchanged, e.g. a press after Quit.
+priv fn consume_graphics(mut desk: Desk, action: Action, was_open: bool, linked: bool, quit: bool, mut changed: bool) -> bool
+    needs { GraphicsLink, std.sys.Clock } {
+    // Do not let the tail of a burst reach a newly exposed switcher.
+    let guarded = was_open || desk.graphics_open
+    if guarded && !graphics_allows(action) { return true }
+    if action == .GraphicsOpen {
+        if linked && desk.graphics.is_some() && desk.work.active == .Switcher && !desk.admin.open && desk.pending.is_none() {
+            graphics_open(mut desk, true)
+            changed = true
+        }
+        return true
+    }
+    if !guarded { return false }
+    match action {
+        .GraphicsBack => {
+            graphics_open(mut desk, false)
+            changed = true
+        },
+        .GraphicsPage(next) => {
+            if change_graphics_page(mut desk, next) { changed = true }
+        },
+        .GraphicsPress(op) => {
+            if desk.graphics_open && linked && !quit {
+                if graphics_turn(mut desk, std.sys.Clock.now(), .Some(op)) { changed = true }
+            }
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn consume_workspace(mut desk: Desk, mut reference: Reference, traffic: Traffic, action: Action, rows: u64, mut ticked: bool) -> bool
+    needs { std.sys.Clock } {
+    if action is .Scene(op) {
+        if desk.work.active == .Editor { scene_action(mut desk, op) }
+        return true
+    }
+    if action == .TapTempo { desk.now = std.sys.Clock.now() }
+    if workspace_action(mut desk, action) {
+        ticked = false
+        return true
+    }
+    if compare_action(mut desk, mut reference, traffic, action) { return true }
+    if look_action(mut desk.look, action) { return true }
+    window_panel_action(mut desk, action, rows)
+}
+
+// Countdown and confirmation text change without a network reply.
+priv fn advance_countdown(mut desk: Desk, now: u64) -> bool {
+    let second = seconds_left(desk.retry_at, desk.now)
+    desk.now = now
+    let changed = desk.pending.is_some()
+    if !desk.online && seconds_left(desk.retry_at, now) != second { changed = true }
+    if desk.confirm is .Some(_) && now >= desk.confirm_until {
+        cancel_confirmation(mut desk)
+        changed = true
+    }
+    changed
+}
+
 // Returns whether the desk went live and, offscreen, finished `trial`.
 priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, mut desk: Desk) -> bool
     needs { AppKit, std.sys.Clock, GraphicsLink } {
@@ -440,63 +540,12 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         let painted_page = desk.page
         let graphics_was_open = desk.graphics_open
         for action in actions {
-            if (graphics_was_open || desk.graphics_open) && !graphics_allows(action) { continue }
-            if action == .GraphicsOpen {
-                if linked && desk.graphics.is_some() && desk.work.active == .Switcher && !desk.admin.open && desk.pending.is_none() {
-                    graphics_open(mut desk, true)
-                    changed = true
-                }
-                continue
-            }
-            // Do not let the tail of a burst reach a newly exposed switcher.
-            if graphics_was_open || desk.graphics_open {
-                match action {
-                    .GraphicsBack => {
-                        graphics_open(mut desk, false)
-                        changed = true
-                        continue
-                    },
-                    .GraphicsPage(next) => {
-                        if desk.graphics_open && desk.graphics is .Some(view) {
-                            let last = view.sources.len().saturating_sub(1) / 8
-                            desk.graphics_page = if next { std.num.min(last, desk.graphics_page + 1) } else { desk.graphics_page.saturating_sub(1) }
-                            changed = true
-                        }
-                        continue
-                    },
-                    .GraphicsPress(op) => {
-                        if desk.graphics_open && linked && !quit {
-                            if graphics_turn(mut desk, std.sys.Clock.now(), .Some(op)) { changed = true }
-                        }
-                        continue
-                    },
-                    _ => (),
-                }
-            }
+            if consume_graphics(mut desk, action, graphics_was_open, linked, quit, mut changed) { continue }
             if action == .Wall(.Full) {
                 if desk.work.active == .Wall && !desk.admin.open { AppKit.full_screen(win, .None) }
                 continue
             }
-            if action is .Scene(op) {
-                if desk.work.active == .Editor { scene_action(mut desk, op) }
-                changed = true
-                continue
-            }
-            if action == .TapTempo { desk.now = std.sys.Clock.now() }
-            if workspace_action(mut desk, action) {
-                changed = true
-                ticked = false
-                continue
-            }
-            if compare_action(mut desk, mut reference, traffic, action) {
-                changed = true
-                continue
-            }
-            if look_action(mut desk.look, action) {
-                changed = true
-                continue
-            }
-            if window_panel_action(mut desk, action, rows) {
+            if consume_workspace(mut desk, mut reference, traffic, action, rows, mut ticked) {
                 changed = true
                 continue
             }
@@ -529,15 +578,7 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         }
         let now = std.sys.Clock.now()
         if linked && graphics_turn(mut desk, now, .None) { changed = true }
-        // Countdown and confirmation text change without a network reply.
-        let second = seconds_left(desk.retry_at, desk.now)
-        desk.now = now
-        if desk.pending is .Some(_) { changed = true }
-        if !desk.online && seconds_left(desk.retry_at, now) != second { changed = true }
-        if desk.confirm is .Some(_) && now >= desk.confirm_until {
-            cancel_confirmation(mut desk)
-            changed = true
-        }
+        if advance_countdown(mut desk, now) { changed = true }
         if advance_admin(mut desk.admin, mut shown_left, rows, now) { changed = true }
         if receive(mut desk, mut traffic, canvas, lanes, reference, now) { changed = true }
         if desk.follow is .Some(_) && desk.pending is .None {

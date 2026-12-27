@@ -34,8 +34,9 @@ priv fn source_fetch(endpoint: Endpoint, job: SourceJob) -> SourceReply needs { 
         let sheet = fetch_sheet(endpoint, sequence, job.page)
         return SourceReply { job, png: [], finished: std.sys.Clock.now(), sheet: .Some(move sheet) }
     }
-    let bytes = monitor(endpoint, "/api/monitor/preview?input=${job.id}")
-    let png: Vec<u8> = if bytes.len() > 0 { source_small(bytes.view_of()) } else { [] }
+    let (stamp, bytes) = monitor(endpoint, "/api/monitor/preview?input=${job.id}")
+    let matches = stamp is .Some(frame) && (frame.input.is_none() || frame.input == .Some(job.id))
+    let png: Vec<u8> = if matches && bytes.len() > 0 { source_small(bytes.view_of()) } else { [] }
     SourceReply { job, png: move png, finished: std.sys.Clock.now() }
 }
 

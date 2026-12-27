@@ -51,6 +51,79 @@ priv fn silence() -> Levels {
     Levels { peak_dbfs: -20.0, rms_dbfs: -26.0, inputs: [InputLevel { input: 41, peak_dbfs: -30.0, rms_dbfs: -36.0, muted: false }] }
 }
 
+priv fn test_monitors() needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
+    for path in ["/api/monitor/preview", "/api/monitor/program"] {
+        let headers = http.ClientHeaders.new()
+        headers.append("X-FreeMix-Revision", "73")?
+        headers.append("X-FreeMix-Input", if path == "/api/monitor/program" { "41" } else { "42" })?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: path.clone() }, 200, headers, pixel()))
+    }
+}
+
+test "monitor revision: only one canonical revision can identify a monitor picture" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        for i in 0..4 {
+            let headers = http.ClientHeaders.new()
+            if i > 0 { headers.append("X-FreeMix-Revision", if i == 1 { "073" } else { "73" })? }
+            if i == 2 { headers.append("x-freemix-revision", "74")? }
+            let path = "/api/monitor/test${i}"
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: path.clone() }, 200, headers, pixel()))
+            let (stamp, png) = monitor(test_endpoint(), path)
+            assert png == pixel()
+            if i == 3 { assert stamp == .Some(MonitorStamp { revision: 73 }) } else { assert stamp.is_none() }
+        }
+    }
+}
+
+test "monitor revision: a remote cut cannot put a new picture under an old tally" {
+    let desk = online(8)
+    let feed = Feed { busy: true, buses: buses(desk), expires: 900 * MS }
+    for stamp in [Option.Some(MonitorStamp { revision: 74 }), .Some(MonitorStamp { revision: 72 }), .None] {
+        feed.busy = true
+        assert !monitor_current(mut feed, desk, true, stamp, 10 * MS)
+        assert !feed.busy && feed.due > 10 * MS && feed.expires == 900 * MS
+    }
+    let frame = MonitorStamp { revision: 73, input: .Some(42) }
+    assert !monitor_current(mut feed, desk, true, .Some(frame), 100 * MS)
+    assert monitor_current(mut feed, desk, false, .Some(frame), 100 * MS)
+    frame.revision += 1
+    assert monitor_current(mut feed, desk, false, .Some(frame), 100 * MS)
+    assert !monitor_current(mut feed, desk, true, .Some(frame), 100 * MS)
+    frame.revision = 72
+    assert !monitor_current(mut feed, desk, false, .Some(frame), 100 * MS)
+    assert monitor_current(mut feed, desk, true, .Some(MonitorStamp { revision: 73 }), 100 * MS)
+    feed.buses.program = 99
+    assert !monitor_current(mut feed, desk, true, .Some(MonitorStamp { revision: 73 }), 100 * MS)
+}
+
+test "monitor revision: an individual source request refuses a different input's thumbnail" {
+    provide { http.Client.Stub(http.ClientStubConfig {}), std.sys.Clock.Live } {
+        for id in [41u64, 42] {
+            let headers = http.ClientHeaders.new()
+            headers.append("X-FreeMix-Revision", "73")?
+            headers.append("X-FreeMix-Input", "41")?
+            let target = "/api/monitor/preview?input=${id}"
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Target { target }, 200, headers, pixel()))
+            let job = SourceJob { epoch: 1, slot: 0, id, sent: 0 }
+            let reply = source_fetch(test_endpoint(), job)
+            assert reply.png.is_empty() == (id != 41)
+        }
+    }
+}
+
+test "monitor revision: malformed input identity cannot fall back to revision alone" {
+    for id in ["0", "042", "42,43", "42"] {
+        let headers = http.ClientHeaders.new()
+        headers.append("X-FreeMix-Revision", "73")?
+        headers.append("X-FreeMix-Input", id)?
+        if id == "42" {
+            assert monitor_stamp(headers) == .Some(MonitorStamp { revision: 73, input: .Some(42) })
+            headers.append("x-freemix-input", "42")?
+        }
+        assert monitor_stamp(headers).is_none()
+    }
+}
+
 test "offscreen AppKit loop shows authenticated monitors and meters, sends one take and joins workers" {
     if std.os.target_os() == 1u8 {
         provide { AppKit, GraphicsLink.Off, std.sys.Host, std.tasks.PoolTasks, freemix.studio_admin.AdminLink.Off, http.Client.Stub(http.ClientStubConfig {}) } {
@@ -60,8 +133,7 @@ test "offscreen AppKit loop shows authenticated monitors and meters, sends one t
             })
             http.ClientStubCtrl.on_json(.Get, "/api/audio/meters", 200, silence())
             http.ClientStubCtrl.on_json(.Post, "/api/switch/cut", 200, ack(74))
-            http.ClientStubCtrl.on_bytes(.Get, .Exact("/api/monitor/preview"), 200, pixel())
-            http.ClientStubCtrl.on_bytes(.Get, .Exact("/api/monitor/program"), 200, pixel())
+            test_monitors()?
             let desk = session(test_endpoint(), Size { w: 900.0, h: 600.0 }, true, Trial { script: [.Cut], hold: 300_000_000 }, "")?
             assert desk.frames >= 2
             assert desk.online && desk.preview_image && desk.program_image

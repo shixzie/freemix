@@ -15,7 +15,7 @@ pub fn RenderOptions.at(time_ms: u64, phase: AnimationPhase) -> RenderOptions {
 }
 
 pub fn RenderOptions.hold(time_ms: u64) -> RenderOptions {
-    RenderOptions { time_ms, phase: .Hold }
+    RenderOptions.at(time_ms, .Hold)
 }
 
 @derive(Eq, Show, std.Json)
@@ -117,7 +117,7 @@ fn fill_rect(
     color: Color,
     opacity: f64,
 ) {
-    if rect.width == 0 || rect.height == 0 { return }
+    if rect.width == 0 || rect.height == 0 || color.a == 0 { return }
     let x0 = std.num.max(rect.x, 0)
     let y0 = std.num.max(rect.y, 0)
     let x1 = std.num.min(rect.x + rect.width.to_i64(), canvas_w.to_i64())
@@ -426,6 +426,14 @@ struct PlacedGlyph {
 /// Identifies a glyph's mask within one text block.
 fn PlacedGlyph.key(g: PlacedGlyph) -> u64 { g.face * 0x200000 + g.glyph }
 
+// A crawl clips horizontally. Measure its cycle at the painted size,
+// including any reduction to fit the height.
+priv fn ticker_origin(ticker: Option<(TickerSpec, u64)>, clip: DrawRect, shaped: ShapedText, pixels: [GlyphPixels]) -> Option<i64> {
+    let .Some((spec, time_ms)) = ticker else { return .None }
+    let width = std.num.min(shaped_width(shaped, pixels), 4_294_967_295).to_u32()
+    .Some(evaluate_ticker_position(spec, time_ms, clip.width, width))
+}
+
 fn draw_text_in_rect(
     mut pixels: Vec<u8>,
     canvas_w: u64,
@@ -442,9 +450,7 @@ fn draw_text_in_rect(
 ) -> u64 {
     if clip.width == 0 || clip.height == 0 { return 0 }
     if style.background is .Some(background) {
-        if background.a > 0 {
-            fill_rect(mut pixels, canvas_w, canvas_h, clip, background, opacity)
-        }
+        fill_rect(mut pixels, canvas_w, canvas_h, clip, background, opacity)
     }
     let font = assets.font_index(style.font_family, style.weight)
     if font is .None && !text.is_empty() {
@@ -468,15 +474,7 @@ fn draw_text_in_rect(
             laid = layout_shaped(shaped, pixels_at, metrics, wrap, max_lines)
         }
     }
-    // The viewport clips a crawl horizontally. Measure its cycle at the
-    // actual painted size, including any reduction to fit the height.
-    let forced_x: Option<i64> = match ticker {
-        .Some((spec, time_ms)) => {
-            let width = std.num.min(shaped_width(shaped, pixels_at), 4_294_967_295).to_u32()
-            Option.Some(evaluate_ticker_position(spec, time_ms, clip.width, width))
-        }
-        .None => .None
-    }
+    let forced_x = ticker_origin(ticker, clip, shaped, pixels_at)
     let told = if laid.ellipsis_applied { shaped.issues.len() } else { shaped.text_issues }
     for i in 0..told { notes.warn(element, shaped.issues[i]) }
 

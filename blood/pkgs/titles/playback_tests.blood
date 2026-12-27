@@ -169,6 +169,7 @@ test "runtime loads scene, updates fields live, and samples pose" {
     runtime.off_air()
     assert runtime.state() == .Out
     assert runtime.phase() == .Out
+    assert runtime.pose(ElementId.new(1)).opacity > 0.99
     runtime.set_mode(.Loop)
     runtime.advance(1_000)
     assert runtime.state() == .In

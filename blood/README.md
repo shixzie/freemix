@@ -201,6 +201,10 @@ dist/freemix-studio --help
 # source, up to eight refreshed per update, at most five updates per second).
 # Later pages and daemons without the shared picture use rotating stills.
 # Preview and Program reuse the live monitor connections.
+# Studio checks X-FreeMix-Input and X-FreeMix-Revision on monitor PNGs
+# against the status that supplies the tally. Proxies should forward both.
+# With only a revision, Studio requires an exact revision match and cannot
+# detect a transition finishing between status updates.
 # --multiview with --control opens the separate editor for two saved grids
 # with up to sixteen cells each. Use it to configure individual cell meters,
 # clocks, labels, tally and confidence views for the show.

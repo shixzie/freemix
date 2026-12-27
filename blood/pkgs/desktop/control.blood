@@ -233,7 +233,10 @@ priv fn levels(endpoint: Endpoint) -> Option<Levels> needs { http.Client } {
 // `reference` travels once per grab; the worker keeps it.
 priv enum Job { Status(bool), Send(Command), Monitor { program: bool, ask: Inquiry, reference: Option<Vec<u8>> }, Audio }
 
-priv enum Reply { Status(Probe), Done(Outcome), Monitor { program: bool, png: Vec<u8>, study: Study }, Audio(Option<Levels>), Devices(AdminReply) }
+@derive(Copy, Eq)
+priv struct MonitorStamp { revision: u64, input: Option<u64> = .None }
+
+priv enum Reply { Status(Probe), Done(Outcome), Monitor { program: bool, stamp: Option<MonitorStamp>, png: Vec<u8>, study: Study }, Audio(Option<Levels>), Devices(AdminReply) }
 
 // Every lane has at most one job in flight, so a stalled monitor cannot delay a take.
 priv fn worker(endpoint: Endpoint, jobs: std.sync.Channel<Job>, replies: std.sync.Channel<Reply>)
@@ -244,9 +247,9 @@ priv fn worker(endpoint: Endpoint, jobs: std.sync.Channel<Job>, replies: std.syn
             .Status(identify) => Reply.Status(poll(endpoint, identify)),
             .Send(command) => Reply.Done(perform(endpoint, command)),
             .Monitor { program, ask, reference } => {
-                let png = monitor(endpoint, if program { "/api/monitor/program" } else { "/api/monitor/preview" })
+                let (stamp, png) = monitor(endpoint, if program { "/api/monitor/program" } else { "/api/monitor/preview" })
                 let found = inspect(mut bench, png, program, ask, move reference)
-                Reply.Monitor { program, png: move png, study: move found }
+                Reply.Monitor { program, stamp, png: move png, study: move found }
             },
             .Audio => Reply.Audio(levels(endpoint)),
         }
@@ -270,8 +273,16 @@ priv fn valid_png(bytes: [u8]) -> bool {
     w > 0 && h > 0 && w <= 4096 && h <= 4096 && w * h <= 9_000_000
 }
 
-priv fn monitor(endpoint: Endpoint, path: str) -> Vec<u8> needs { http.Client } {
-    let .Ok(reply) = (try execute(endpoint, path, .None)) else { return [] }
-    if !valid_png(reply.bytes()) { return [] }
-    reply.bytes().to_vec()
+priv fn monitor_stamp(headers: http.ClientHeaders) -> Option<MonitorStamp> {
+    let revision = sheet_number(sheet_header(headers, "X-FreeMix-Revision")?)?
+    if headers.get_all("X-FreeMix-Input").is_empty() { return .Some(MonitorStamp { revision }) }
+    let input = sheet_number(sheet_header(headers, "X-FreeMix-Input")?)?
+    if input == 0 { return .None }
+    .Some(MonitorStamp { revision, input: .Some(input) })
+}
+
+priv fn monitor(endpoint: Endpoint, path: str) -> (Option<MonitorStamp>, Vec<u8>) needs { http.Client } {
+    let .Ok(reply) = (try execute(endpoint, path, .None)) else { return (.None, []) }
+    if !valid_png(reply.bytes()) { return (.None, []) }
+    (monitor_stamp(reply.headers), reply.bytes().to_vec())
 }

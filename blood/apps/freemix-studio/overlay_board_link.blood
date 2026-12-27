@@ -237,6 +237,15 @@ priv fn overlay_board_next(mut l: OverlayBoardLink, now_ms: u64) -> Option<Overl
 
 // ---- What the page asks --------------------------------------------------
 
+priv fn ob_link_remember(mut l: OverlayBoardLink, operation: OverlayBoardOperation, revision: u64) {
+    let keep: Vec<(u64, u64)> = []
+    for first in l.first {
+        if operation.retain.contains(first.0) && keep.len() <= OB_DEFERRED { keep.push(first) }
+    }
+    keep.push((operation.token, revision))
+    l.first = move keep
+}
+
 priv fn ob_link_send(mut l: OverlayBoardLink, epoch: u64, operation: OverlayBoardOperation) {
     // Made for a connection that broke. The page has it in doubt.
     if epoch != l.epoch { return }
@@ -267,12 +276,7 @@ priv fn ob_link_send(mut l: OverlayBoardLink, epoch: u64, operation: OverlayBoar
         let off = command.operation is .Off { .. }
         if !same && !off { return ob_link_report(mut l, token, .Stale) }
         revision = rows.revision
-        let keep: Vec<(u64, u64)> = []
-        for first in l.first {
-            if operation.retain.contains(first.0) && keep.len() <= OB_DEFERRED { keep.push(first) }
-        }
-        keep.push((token, revision))
-        l.first = move keep
+        ob_link_remember(mut l, operation, revision)
     }
     let sent = ObSent { token, id: id.clone(), settings: !command.operation.is_live(), until_ms: 0 }
     l.ready = .Some((OverlayBoardTell.Command { id, key, revision, operation: command }, sent))

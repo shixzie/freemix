@@ -35,6 +35,20 @@ priv fn monitor_request(path: str) -> http.TestReq {
     http.TestReq.get(path).header("Authorization", "Bearer test-viewer-token")
 }
 
+test "daemon: monitor Preview shedding never reuses the other input after a same-revision swap" {
+    let show = freemix.engine.ShowState.demo()
+    let live = new_media()
+    live.shed.step = 5
+    let project = default_demo_project()?
+    let before = media_image(mut live, show, project, 7, .Preview)?
+    show.current_frame += 1
+    let same = media_image(mut live, show, project, 7, .Preview)?
+    assert same.frame == before.frame && same.input == 2
+    show.switcher.mixes[0].preview = .Some(.Input(freemix.switcher.input(3)))
+    let next = media_image(mut live, show, project, 7, .Preview)?
+    assert next.frame == show.current_frame && next.input == 3 && next.png != before.png
+}
+
 test "daemon: monitors serve the committed bus even between clock ticks and the mixer meters real samples" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
         let project = default_demo_project()?
@@ -75,6 +89,9 @@ test "daemon: monitors serve the committed bus even between clock ticks and the 
                         let after = server.call(monitor_request(pgm))
                         assert after.header("X-FreeMix-Frame") == .Some("0")
                         assert after.header("X-FreeMix-Revision") == .Some("1")
+                        assert before.header("X-FreeMix-Input") == .Some("1")
+                        assert red.header("X-FreeMix-Input") == .Some("2")
+                        assert after.header("X-FreeMix-Input") == .Some("2")
                         assert after.body == red.body
                         for i in 1..=13 { let _ = DaemonMaintenance.tick(i, i * 33) }
                         let audio = server.call(monitor_request(levels)).json<AudioStatus>()?

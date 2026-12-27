@@ -11,7 +11,7 @@ priv const WORKSPACES_MAX_BYTES: u64 = 65_536
 priv struct WorkspaceSave { station: Station, preset: ViewPreset }
 
 // Any version can be told from this much.
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct WorkspaceHead { version: u64 }
 
 @derive(std.Json)

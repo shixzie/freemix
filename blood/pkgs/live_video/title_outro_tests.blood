@@ -2,7 +2,8 @@ namespace freemix.live_video
 
 /// The brightness of the tag of `animated_tag` over black in every frame after
 /// Off. Its way out takes 1000 ms, which are 25 frames.
-priv fn outro_levels(transition: freemix.switcher.OverlayTransitionKind, duration: u32, frames: u64, stagger: u64 = 0) -> Vec<u8>
+priv fn outro_levels(transition: freemix.switcher.OverlayTransitionKind, duration: u32, frames: u64, stagger: u64 = 0,
+    looping: bool = false) -> Vec<u8>
     fails { VideoError, freemix.titles.InstantiateError } {
     let cache = Cache.new()
     let show = test_show()
@@ -11,6 +12,7 @@ priv fn outro_levels(transition: freemix.switcher.OverlayTransitionKind, duratio
     let id = freemix.switcher.input(3)
     show.inputs[2].source = .Title
     let tag = animated_tag()?
+    if looping { tag.set_mode(.Loop) }
     if stagger > 0 {
         let delayed = tag.scene.elements[0].clone()
         tag.scene.elements[0].id = freemix.titles.ElementId.new(2)
@@ -33,6 +35,10 @@ priv fn outro_levels(transition: freemix.switcher.OverlayTransitionKind, duratio
         show = freemix.engine.tick_frame(show, freemix.engine.EngineRuntime.new(), n, n * 40).show.clone()
         levels.push(render(mut cache, show, project, [], .Program, 64, 32)?.data[(10 * 64 + 10) * 4])
     }
+    if looping {
+        assert show.titles[0].runtime.playback.state == .OffAir
+        assert show.titles[0].runtime.playback.mode == .Loop
+    }
     move levels
 }
 
@@ -48,6 +54,13 @@ test "a title that has faded out does not come back while its channel still fade
     assert levels[0] > 230 && levels[11] > 0
     for i in 1..levels.len() { assert levels[i] <= levels[i - 1] }
     for i in 24..levels.len() { assert levels[i] == 0 }
+}
+
+test "a title with stagger and Loop stays dark once its last element leaves during a longer fade" {
+    let levels = outro_levels(.Fade, 50, 55, 400, true)?
+    assert levels[9] > 0 && levels[24] > 0
+    for i in 1..levels.len() { assert levels[i] <= levels[i - 1] }
+    for i in 34..levels.len() { assert levels[i] == 0 }
 }
 
 test "a title with stagger finishes the last animated element before the channel cuts" {

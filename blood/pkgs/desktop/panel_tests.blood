@@ -139,8 +139,7 @@ test "the native window lists devices through its own worker" {
         provide { AppKit, std.sys.Host, std.tasks.PoolTasks, TwoPhones, http.Client.Stub(http.ClientStubConfig {}) } {
             http.ClientStubCtrl.on_json(.Get, "/api/status", 200, fixture(4))
             http.ClientStubCtrl.on_json(.Get, "/api/audio/meters", 200, silence())
-            http.ClientStubCtrl.on_bytes(.Get, .Exact("/api/monitor/preview"), 200, pixel())
-            http.ClientStubCtrl.on_bytes(.Get, .Exact("/api/monitor/program"), 200, pixel())
+            test_monitors()?
             let path = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/freemix-devices-test.png"
             let desk = provide { GraphicsLink.Off } { session(test_endpoint(), Size { w: 1180.0, h: 760.0 }, true, Trial {}, path, true)? }
             let .Some(status) = desk.admin.gateway else { return assert false }

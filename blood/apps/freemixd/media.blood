@@ -5,6 +5,7 @@ namespace freemixd_main
 pub struct MonitorFrame {
     pub revision: u64
     pub frame: u64
+    pub input: u64
     pub png: Vec<u8>
 }
 
@@ -171,15 +172,23 @@ priv fn media_image(
     revision: u64, bus: freemix.live_video.Bus,
 ) -> MonitorFrame fails { freemix.live_video.VideoError } {
     let frame = show.current_frame
+    // Transition completion swaps buses on a tick without changing revision.
+    // Use the same fallback as the control snapshot for a non-input route.
+    let input = match bus {
+        .Program => if show.current_program() is .Some(id) { id.value } else { freemix.control.desired_program_wire(show).value },
+        .Preview => if show.current_preview() is .Some(id) { id.value } else { freemix.control.desired_preview_wire(show).value },
+        .Input(id) => id.value,
+        _ => 0u64,
+    }
     if bus == .Program {
-        if live.program is .Some(p) && p.revision == revision && p.frame == frame { return p.clone() }
+        if live.program is .Some(p) && p.revision == revision && p.input == input && p.frame == frame { return p.clone() }
     } else if bus == .Preview {
         // A late show draws Preview less often, here too.
         let every = SHED_STEPS[live.shed.step].1
-        if live.preview is .Some(p) && p.revision == revision && p.frame <= frame && frame - p.frame < every { return p.clone() }
+        if live.preview is .Some(p) && p.revision == revision && p.input == input && p.frame <= frame && frame - p.frame < every { return p.clone() }
     }
     let png = freemix.live_video.monitor_png(mut live.video, show, project, live.frames.view_of(), bus)?
-    let image = MonitorFrame { revision, frame, png: move png }
+    let image = MonitorFrame { revision, frame, input, png: move png }
     if bus == .Program { live.program = .Some(image.clone()) }
     else if bus == .Preview { live.preview = .Some(image.clone()) }
     move image
@@ -278,8 +287,10 @@ priv fn monitor_image(bus: freemix.live_video.Bus) -> http.Response needs { Daem
         .Ok(image) => {
             let stamp = "${image.frame}"
             let revision = "${image.revision}"
+            let input = "${image.input}"
             http.Response.bytes(200, move image.png).with_content_type("image/png")
                 .with_header("X-FreeMix-Frame", stamp).with_header("X-FreeMix-Revision", revision)
+                .with_header("X-FreeMix-Input", input)
         },
         .Err(why) => if why is .MissingInput(_) { http.Response.status(404) } else { http.Response.text(503, "Monitor unavailable") },
     }

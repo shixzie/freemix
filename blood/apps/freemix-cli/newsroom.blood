@@ -163,7 +163,7 @@ priv fn newsroom_add(mut project: freemix.model.Project, id: u64, name: str, des
     let dressed = design.clone()
     if !fonts.is_empty() {
         dressed.fonts = fonts.clone()
-        for i in 0..dressed.template.elements.len() { dressed.template.elements[i].style.font_family = NEWSROOM_FAMILY.clone() }
+        for element in mut dressed.template.elements { element.style.font_family = NEWSROOM_FAMILY.clone() }
         dressed.check() catch { error => fail newsroom_fault(std.text.show(error)) }
     }
     let saved = freemix.engine.save_title_design(dressed) catch { error => fail newsroom_fault(std.text.show(error)) }

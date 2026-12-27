@@ -12,7 +12,6 @@ pub const MAX_SLICE_FEATHER: u32 = 8192
 /// therefore follows the source pixels through turns and flips, and intersects
 /// the crop rather than moving with it. Bounds follow `SourceMask`: left/top
 /// inclusive, right/bottom exclusive, with 1000 inclusive.
-@derive(Copy)
 pub struct OutputSlice {
     pub crop: freemix.video.CropRect
     pub corners: [(u32, u32); 4]
@@ -26,12 +25,12 @@ pub struct OutputSlice {
 /// Sets `mask` from raw normalized source UV permille bounds. Invalid bounds
 /// are kept and refused by `OutputSlice.render`.
 pub fn OutputSlice.with_source_mask(s: OutputSlice, left: u64, top: u64, right: u64, bottom: u64) -> OutputSlice {
-    OutputSlice { mask: .Some(freemix.virtualset.SourceMask { left, top, right, bottom, invert: false }), ..s }
+    OutputSlice { mask: .Some(freemix.virtualset.SourceMask { left, top, right, bottom, invert: false }), ..s.clone() }
 }
 
 /// The inverted form of `OutputSlice.with_source_mask`.
 pub fn OutputSlice.with_inverted_source_mask(s: OutputSlice, left: u64, top: u64, right: u64, bottom: u64) -> OutputSlice {
-    OutputSlice { mask: .Some(freemix.virtualset.SourceMask { left, top, right, bottom, invert: true }), ..s }
+    OutputSlice { mask: .Some(freemix.virtualset.SourceMask { left, top, right, bottom, invert: true }), ..s.clone() }
 }
 
 @derive(Copy)

@@ -344,6 +344,34 @@ pub fn tick_frame(
     FrameTick.with_show(move tick, move draft, move next_runtime)
 }
 
+priv fn finish_title_outro(
+    mut draft: ShowState,
+    i: u64,
+    frame: u64,
+    mut events: Vec<EngineEvent>,
+    mut diagnostics: Vec<EngineDiagnostic>,
+) {
+    let .Some(ch) = draft.titles[i].on_air_channel else { return }
+    let input = draft.titles[i].input
+    // A late outro can only close its own picture.
+    let owns = draft.switcher.overlay_channel(ch) is .Some(row) && row.shows(input)
+    if owns {
+        if apply_switcher(
+            mut draft,
+            freemix.switcher.SwitcherCommand.OverlayOff { channel: ch },
+            mut events,
+        ) is .Err(rejection) {
+            diagnostics.push(EngineDiagnostic.RefusedWork {
+                frame
+                detail: rejection.message.clone()
+            })
+            return
+        }
+    }
+    draft.titles[i].on_air_channel = .None
+    events.push(EngineEvent.TitleOffAir { input })
+}
+
 /// Advances every frame-driven subsystem by one output frame, in place. No
 /// clock or host service is read: frame and now_ms are provided by the outer
 /// authority; the durable revision does not move, and volatile observations
@@ -403,7 +431,6 @@ pub fn tick_show(
             draft.titles[i].runtime.playback = played
         }
         let after = draft.titles[i].runtime.playback.state
-        let channel = draft.titles[i].on_air_channel
         if before != after {
             let input = draft.titles[i].input
             events.push(EngineEvent.TitlePlaybackChanged {
@@ -411,32 +438,7 @@ pub fn tick_show(
                 state: title_state_token(after)
             })
             if after == .OffAir {
-                match channel {
-                    .Some(ch) => {
-                        // A late outro can only close its own picture.
-                        if !(draft.switcher.overlay_channel(ch) is .Some(row) && row.shows(input)) {
-                            draft.titles[i].on_air_channel = .None
-                            events.push(EngineEvent.TitleOffAir { input })
-                            i += 1
-                            continue
-                        }
-                        match apply_switcher(
-                            mut draft,
-                            freemix.switcher.SwitcherCommand.OverlayOff { channel: ch },
-                            mut events,
-                        ) {
-                            .Ok(()) => {
-                                draft.titles[i].on_air_channel = .None
-                                events.push(EngineEvent.TitleOffAir { input })
-                            }
-                            .Err(rejection) => diagnostics.push(EngineDiagnostic.RefusedWork {
-                                frame
-                                detail: rejection.message.clone()
-                            }),
-                        }
-                    }
-                    .None => {}
-                }
+                finish_title_outro(mut draft, i, frame, mut events, mut diagnostics)
             }
         }
         i += 1

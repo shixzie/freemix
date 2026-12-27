@@ -5447,6 +5447,11 @@ implementation).
 Protocol 2.201 is open: it collects the parts that missed 2.200 (Blood
 implementation). Each part adds its sentence here when it lands.
 
+- HTTP Program and Preview PNGs carry `X-FreeMix-Input`, the realized
+  input ID in decimal at capture time (the requested ID for an input
+  still), alongside `X-FreeMix-Frame` and `X-FreeMix-Revision`. A
+  transition can swap inputs without advancing the revision.
+
 - `StillRequest { request_id, name, input?, retry_key? }` asks for a lossless
   PNG of Program, or of `input`, in the folder that the daemon was granted;
   `Still { request_id, file }` acknowledges queuing with the requested name,

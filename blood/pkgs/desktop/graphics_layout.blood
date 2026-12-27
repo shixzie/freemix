@@ -173,7 +173,7 @@ priv fn graphics_recovery(mut tiles: Vec<Tile>, start: u64, area: Rect, view: Gr
 // Replace the existing surface in place. All unused targets, including the
 // entire device panel, must lose both their actions and their accessibility text.
 priv fn graphics_layout(mut tiles: Vec<Tile>, desk: Desk, area: Rect, view: GraphicsView) {
-    for i in 0..tiles.len() { tiles[i] = blank() }
+    for item in mut tiles { item = blank() }
     graphics_monitors(mut tiles, desk, area, view.online && view.current)
     graphics_chrome(mut tiles, area, view)
     let start = tiles.len() - PANEL_TILES - SCENE_TILES

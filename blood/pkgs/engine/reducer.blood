@@ -454,6 +454,19 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.edits_before_start = source.edits_before_start
 }
 
+priv fn take_input_to_program(
+    mut show: ShowState,
+    input: freemix.types.InputId,
+    mut events: Vec<EngineEvent>,
+) -> Result<(), freemix.command.Rejection> {
+    let settings = show.replay_settings
+    let fade = settings.transition_kind == .Fade && show.input_by_id(input) is .Some(row) && row.source is .Replay
+    if fade {
+        return take_with_transition(mut show, input, .Fade, settings.transition_frames, mut events)
+    }
+    take_to_program(mut show, input, mut events)
+}
+
 fn apply_command_body(
     mut show: ShowState,
     command: EngineCommand,
@@ -499,12 +512,7 @@ fn apply_command_body(
             .Ok(.None)
         }
         .TakeInput { input } => {
-            let settings = show.replay_settings
-            if settings.transition_kind == .Fade && show.input_by_id(input) is .Some(row) && row.source is .Replay {
-                take_with_transition(mut show, input, .Fade, settings.transition_frames, mut events)?
-            } else {
-                take_to_program(mut show, input, mut events)?
-            }
+            take_input_to_program(mut show, input, mut events)?
             .Ok(.None)
         }
         .TakeWithTransition { input, kind, duration_frames } => {

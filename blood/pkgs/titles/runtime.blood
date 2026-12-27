@@ -110,9 +110,9 @@ pub fn TitleRuntime.paint_order(r: TitleRuntime) -> Vec<ElementId> {
     r.scene.paint_order()
 }
 
-/// Samples an element's pose at the runtime's current scene time and phase.
+/// Keyframes follow the current phase, even when the scene has been on air for hours.
 pub fn TitleRuntime.pose(r: TitleRuntime, element: ElementId) -> ElementPose {
-    sample_scene_pose(r.scene.clone(), element, r.playback.scene_time_ms, r.playback.animation_phase())
+    sample_scene_pose(r.scene.clone(), element, r.playback.phase_elapsed_ms, r.playback.animation_phase())
 }
 
 /// Samples an element's pose at an explicit title-local time.

@@ -31,7 +31,8 @@ priv enum SheetResult {
 
 /// A number exactly as the daemon writes it.
 priv fn sheet_number(text: str) -> Option<u64> {
-    let n = std.num.parse_u64(text) catch { _ => return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    let .Some(n) = parsed else { return .None }
     if "${n}" != text { return .None }
     .Some(n)
 }
@@ -83,7 +84,7 @@ priv fn sheet_crop(pixels: [u8], index: u64) -> Vec<u8> {
 /// The cells of one page. None if the picture is not the sheet of these inputs.
 priv fn sheet_cells(body: [u8], ids: [u64], page: u64) -> Option<Vec<SheetCell>> {
     if !sheet_fits(body, ids.len()) { return .None }
-    let picture = image.jpeg_decode(body, image.Caps { max_pixels: SHEET_MAX_PIXELS }, 8) catch { _ => return .None }
+    let .Ok(picture) = (try image.jpeg_decode(body, image.Caps { max_pixels: SHEET_MAX_PIXELS }, 8)) else { return .None }
     if picture.w.to_u64() != SHEET_WIDTH || picture.h.to_u64() != sheet_height(ids.len())
         || picture.pixels.len() != SHEET_WIDTH * sheet_height(ids.len()) * 4 { return .None }
     let out: Vec<SheetCell> = []
@@ -93,7 +94,7 @@ priv fn sheet_cells(body: [u8], ids: [u64], page: u64) -> Option<Vec<SheetCell>>
         let cell = image.Image {
             w: SHEET_CELL_WIDTH.to_u32(), h: SHEET_CELL_HEIGHT.to_u32(), pixels: sheet_crop(picture.pixels.view_of(), i),
         }
-        let png = image.png_encode(cell) catch { _ => return .None }
+        let .Ok(png) = (try image.png_encode(cell)) else { return .None }
         out.push(SheetCell { id: ids[i], png: move png })
     }
     .Some(move out)
@@ -126,8 +127,8 @@ priv fn read_sheet(status: u16, headers: http.ClientHeaders, body: [u8], after: 
 priv fn fetch_sheet(endpoint: Endpoint, after: u64, page: u64) -> SheetResult needs { http.Client } {
     if page >= SHEET_INPUTS / SHEET_PAGE { return .Unsupported }
     // `request` refuses only a token that cannot be a bearer.
-    let plain = request(endpoint, "/api/monitor/room?after=${after}", .None) catch { _ => return .Denied }
+    let .Ok(plain) = (try request(endpoint, "/api/monitor/room?after=${after}", .None)) else { return .Denied }
     let req = plain.with_max_response_bytes(SHEET_MAX_BYTES)
-    let reply = try { http.Client.execute(req)? } catch { _ => return .Failed }
+    let .Ok(reply) = (try http.Client.execute(req)) else { return .Failed }
     read_sheet(reply.status, reply.headers, reply.bytes(), after, page)
 }
