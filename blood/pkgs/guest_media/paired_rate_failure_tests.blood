@@ -37,16 +37,22 @@ priv fn rate_recover(mut s: RtcSeat, mut peer: PairReceiver, mut route: VtRoute,
     delta.payloads = [[0x41,3]]
     room_software(mut s, [delta.clone()], now + 2)
     assert s.call.shared_out == prior && s.call.paced.is_empty() && GuestReturns.wishes() == [a.key]
+    assert s.back[0].stamp() == 77966 && s.back[0].draw_ms == 77966
+    let offset = peer.capture.len()
+    let packets = peer.packets
     p.route_epoch = 4
     p.at_ms = 78033
     GuestReturns.finish(move p)
     room_software(mut s, GuestReturns.take().view_of(), now + 33)
     assert s.back[0].whole && s.back[0].draw_epoch == 4 && s.call.shared_out == prior + 1
     rate_receive(mut s, mut peer, now + 33, 78033, true)?
+    assert peer.packets == packets + 3 && s.back[0].draw_ms == 78033
+    assert peer.capture[offset..].to_vec() == [0,0,0,1,0x67,66,192,31,1,0,0,0,1,0x68,1,0,0,0,1,0x65,2]
     delta.at_ms = 78066
     delta.previous_ms = .Some(78033)
     room_software(mut s, [move delta], now + 66)
     rate_receive(mut s, mut peer, now + 66, 78066, false)?
+    assert peer.packets == packets + 4 && peer.capture[(offset+21)..].to_vec() == [0,0,0,1,0x41,3]
     assert s.call.shared_out == prior + 2 && peer.frames == 32 && peer.packets == s.call.stats().sent
 }
 
@@ -70,7 +76,12 @@ priv fn rate_session(mut s: RtcSeat, mut peer: PairReceiver, desk: ReturnDesk, s
     let stream = fmvt_start(.Some("/opt/bin"), 3, true)?
     assert vt_owner_turn(desk.state, id, mut stream)? && stream.run.ready
     s.call.wish = false
-    s.call.device_route = true
+    let incumbent = ReturnPicture { key: a.key, at_ms: 76966, route_epoch: id.epoch,
+        keyframe: true, viewers: [a.viewer], payloads: [[0x65,1]] }
+    assert s.back[0].accepts(incumbent, s.media) == (true, false)
+    // The first turn adopts software and publishes the new revision
+    // before the producer asks for its first hardware ticket.
+    assert vt_room_turn(mut route, mut s, [], start - 1) && s.call.device_route
     for i in 0..30 {
         let now = start + i * 1000 / 30
         rate_input(desk, a, i)
@@ -80,6 +91,7 @@ priv fn rate_session(mut s: RtcSeat, mut peer: PairReceiver, desk: ReturnDesk, s
             if (desk.state.with { b => !b.transit.results.is_empty() }) { break }
         }
         assert vt_room_turn(mut route, mut s, [], now + 1)
+        vt_room_guard(mut route, mut s, now + 1)
         assert s.call.device_route && s.call.paced_mark is .Some(mark) && mark.generation == 3
         rate_receive(mut s, mut peer, now + 1, 77000 + i * 1000 / 30, true)?
     }
@@ -97,6 +109,7 @@ priv fn rate_session(mut s: RtcSeat, mut peer: PairReceiver, desk: ReturnDesk, s
     vt_owner_fail(desk.state, id)
     assert vt_owner_wanted(desk.state).is_none() && !vt_transit_send(desk.state, 3, 3, vr_idr(78000))
     assert vt_owner_reap(mut stream, id)? && VtLog.trace().released == 1
+    assert VtLog.trace().stops == 1 && VtLog.trace().aborted == 0 && fmvt_used(stream.run) == 0
     rate_recover(mut s, mut peer, mut route, a, start + 1001)?
 }
 
