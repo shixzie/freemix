@@ -3,14 +3,31 @@ namespace freemix.desktop
 // Two monitor triples, thirteen footer cells and eight permanent source slots.
 priv const WALL_TILES: u64 = 27
 
+// Keep the row reserved even when quiet: a reply must never move a live target.
+priv const WALL_STAGE_Y: f64 = 64.0
+
 priv fn wall_stage(area: Rect) -> Rect {
-    box_at(area.x + 8.0, area.y + 44.0, area.w - 16.0, area.h - TAB_HEIGHT - 44.0)
+    box_at(area.x + 8.0, area.y + WALL_STAGE_Y, area.w - 16.0, area.h - TAB_HEIGHT - WALL_STAGE_Y)
+}
+
+priv fn wall_feedback(desk: Desk, area: Rect) -> Tile {
+    if desk.note.is_empty() { return blank() }
+    let text = match desk.confirm {
+        .Some(.Record) if desk.note == desk.confirm_prompt => "Shift+R   ·   ${desk.note}   ·   Esc to cancel",
+        .Some(.Stream) if desk.note == desk.confirm_prompt => "Shift+S   ·   ${desk.note}   ·   Esc to cancel",
+        _ => desk.note.clone(),
+    }
+    let ink = match desk.tone { .Quiet => DIM, .Good => GREEN, .Warn => GOLD, .Bad => RED }
+    let row = box_at(area.x + 8.0, area.y + 40.0, area.w - 16.0, WALL_STAGE_Y - 44.0)
+    let feedback = studio_caption(row, text, ink, true)
+    feedback.hint = text.clone()
+    feedback
 }
 
 // AppKit measures from the bottom; channel numbers read across the top row first.
 priv fn wall_card(area: Rect, prefs: WallPrefs, slot: u64) -> Rect {
     if slot >= 8 || prefs.mode == .Program { return no_box() }
-    let position = prefs.positions[slot]
+    let position = prefs.positions[slot].to_u64()
     let quad = prefs.mode == .Quad
     if quad && (position >= 4) != prefs.last { return no_box() }
     let stage = wall_stage(area)

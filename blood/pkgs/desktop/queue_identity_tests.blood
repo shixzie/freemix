@@ -1,0 +1,128 @@
+namespace freemix.desktop
+
+test "queue: a click in the paging burst keeps the painted source even behind Preview" {
+    for pending in [false, true] {
+        let desk = online(12)
+        if pending { assert next_command(mut desk, .Select(1)) == .Some(.Preview(42)) }
+        let page = desk.page
+        assert painted_command(mut desk, .Next, page).is_none() && desk.page == 1
+        let picked = painted_command(mut desk, .Select(0), page)
+        if pending {
+            assert picked.is_none()
+            settle_preview(mut desk, 42, fixture(12))
+            assert follow_up(mut desk) == .Some(.Preview(41))
+        } else { assert picked == .Some(.Preview(41)) }
+    }
+}
+
+test "wall: lock stays visible over Devices and withdraws a take waiting for Preview" {
+    let desk = online(12)
+    assert workspace_action(mut desk, .Workspace(.Wall))
+    assert next_command(mut desk, .Select(1)) == .Some(.Preview(42))
+    assert next_command(mut desk, .Cut).is_none() && desk.follow == .Some(.Cut)
+    assert workspace_action(mut desk, .Wall(.Lock))
+    desk.admin.open = true
+    let tiles = layout(desk, box_at(0.0, 0.0, 1180.0, 760.0))
+    assert tiles[6].action == .Wall(.Lock) && tiles[6].rect.w > 0.0
+    settle_preview(mut desk, 42, fixture(12))
+    assert workspace_action(mut desk, .Wall(.Lock))
+    assert follow_up(mut desk).is_none() && desk.pending.is_none()
+}
+
+// Deliver our own acknowledgement and the snapshot that carries it.
+priv fn settle_preview(mut desk: Desk, id: u64, move next: freemix.api.ApiStatusView) {
+    next.revision = 74
+    conclude(mut desk, Outcome { command: .Preview(id), accepted: true, revision: .Some(74) })
+    accept(mut desk, Probe { status: .Some(move next) }, 6, false)
+}
+
+test "queue: a queued source keeps its input when the page changes" {
+    let desk = online(16)
+    assert next_command(mut desk, .Select(1)) == .Some(.Preview(42))
+    assert next_command(mut desk, .Select(3)) is .None && desk.follow == .Some(.Select(3))
+    assert next_command(mut desk, .Next) is .None && desk.page == 1
+    settle_preview(mut desk, 42, fixture(16))
+    assert follow_up(mut desk) == .Some(.Preview(44))
+    assert desk.follow.is_none() && desk.follow_input.is_none()
+    // A new key uses the page now on screen.
+    desk.pending = .None
+    assert next_command(mut desk, .Select(3)) == .Some(.Preview(52))
+}
+
+test "queue: a source on a page that disappears is not replaced by another" {
+    let desk = online(16)
+    desk.page = 1
+    assert next_command(mut desk, .Select(0)) == .Some(.Preview(49))
+    assert next_command(mut desk, .Select(1)) is .None
+    settle_preview(mut desk, 49, fixture(8))
+    assert desk.page == 0
+    assert follow_up(mut desk) is .None && desk.pending.is_none()
+}
+
+test "queue: the last key wins and a cancelled source leaves nothing behind" {
+    let desk = online(16)
+    assert next_command(mut desk, .Select(1)) is .Some(_)
+    let _ = next_command(mut desk, .Select(3))
+    let _ = next_command(mut desk, .Cut)
+    assert desk.follow == .Some(.Cut) && desk.follow_input.is_none()
+    // Camera 3 is closed, so it withdraws the take without queuing itself.
+    let _ = next_command(mut desk, .Select(2))
+    assert desk.follow.is_none() && desk.note == "Camera 3 is offline"
+    let _ = next_command(mut desk, .Select(3))
+    let _ = next_command(mut desk, .Clear)
+    settle_preview(mut desk, 42, fixture(16))
+    assert follow_up(mut desk) is .None
+    assert next_command(mut desk, .Select(4)) == .Some(.Preview(45))
+}
+
+test "queue: style and speed keys leave a queued transition alone" {
+    let desk = online(8)
+    assert next_command(mut desk, .Select(3)) is .Some(_)
+    let _ = next_command(mut desk, .Mix)
+    let _ = next_command(mut desk, .Style)
+    let _ = next_command(mut desk, .Speed)
+    settle_preview(mut desk, 44, fixture(8))
+    assert follow_up(mut desk) == .Some(.Mix(0, 500))
+    let _ = next_command(mut desk, .Style)
+    let _ = next_command(mut desk, .Speed)
+    assert desk.style == 1 && desk.speed == 1000
+}
+
+test "confirm: a changed output state asks again instead of doing the opposite" {
+    for action in [Action.Record, Action.Stream] {
+        for active in [false, true] {
+            let desk = online(8)
+            let before = fixture(8)
+            before.recording_active = active
+            before.streaming_active = active
+            desk.status = .Some(move before)
+            assert next_command(mut desk, action) is .None
+            let first = desk.note.clone()
+            let after = fixture(8)
+            after.recording_active = !active
+            after.streaming_active = !active
+            accept(mut desk, Probe { status: .Some(move after) }, 2, false)
+            assert next_command(mut desk, action) is .None && desk.pending.is_none()
+            assert desk.confirm == .Some(action) && desk.note != first
+            let expected = if action == .Record { Command.Record(active) } else { Command.Stream(active) }
+            assert next_command(mut desk, action) == .Some(expected)
+            assert desk.confirm.is_none() && desk.confirm_command.is_none()
+        }
+    }
+}
+
+test "confirm: cancelling clears only its own prompt" {
+    let desk = online(8)
+    desk.follow = .Some(.Cut)
+    let _ = next_command(mut desk, .Record)
+    assert desk.note == "Press again to stop recording"
+    cancel_confirmation(mut desk)
+    assert desk.confirm.is_none() && desk.note.is_empty() && desk.tone == .Quiet
+    assert desk.follow == .Some(.Cut)
+    let _ = next_command(mut desk, .Record)
+    say(mut desk, .Bad, "Cut UNCONFIRMED")
+    cancel_confirmation(mut desk)
+    assert desk.confirm.is_none() && desk.note == "Cut UNCONFIRMED" && desk.tone == .Bad
+    cancel_confirmation(mut desk)
+    assert desk.note == "Cut UNCONFIRMED"
+}

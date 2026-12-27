@@ -1,0 +1,87 @@
+namespace freemix.desktop
+
+test "wall: refusals and unknown outcomes remain visible without labels or monitors" {
+    let desk = online(8)
+    assert workspace_action(mut desk, .Workspace(.Wall))
+    let area = box_at(0.0, 0.0, 800.0, 560.0)
+    for mode in [WallMode.Director, WallMode.Grid, WallMode.Quad, WallMode.Program] {
+        desk.work.wall.mode = mode
+        for labels in [false, true] {
+            desk.work.wall.labels = labels
+            say(mut desk, .Quiet, "")
+            let before = layout(desk, area)
+            for fate in [Fate.Refused, Fate.Unknown] {
+                conclude(mut desk, Outcome { command: .Cut(73), accepted: false, fate, detail: "late" })
+                let tiles = layout(desk, area)
+                assert tiles.len() == before.len() && tiles[8].action == .Refresh
+                let note = tiles[WALL_TILES + 1]
+                assert note.title == desk.note && note.hint == desk.note && speak(note) == desk.note
+                assert note.ink == (if fate == .Unknown { RED } else { GOLD })
+                assert note.rect.w > 700.0 && note.rect.h >= note.size
+                assert note.rect.y >= tiles[8].rect.y + tiles[8].rect.h
+                assert note.rect.y + note.rect.h <= wall_stage(area).y
+                for i in 0..tiles.len() {
+                    if before[i].action == .Idle { continue }
+                    assert tiles[i].rect == before[i].rect && tiles[i].action == before[i].action
+                }
+            }
+        }
+    }
+}
+
+test "wall: output confirmation keeps the lock available in one click" {
+    let area = box_at(0.0, 0.0, 800.0, 560.0)
+    for action in [Action.Record, Action.Stream] {
+        let desk = online(8)
+        assert workspace_action(mut desk, .Workspace(.Wall))
+        desk.work.wall.labels = false
+        assert next_command(mut desk, action).is_none()
+        let tiles = layout(desk, area)
+        let prompt = tiles[WALL_TILES + 1]
+        let key = if action == .Record { "Shift+R" } else { "Shift+S" }
+        assert prompt.title.contains(key) && prompt.title.contains(desk.note)
+        assert speak(prompt).contains("Esc to cancel")
+        let lock = hit(tiles, Point { x: 70.0, y: area.h - 21.0 })
+        assert lock == .Wall(.Lock) && tiles[WALL_TILES].action == lock
+        assert workspace_action(mut desk, lock)
+        assert desk.work.wall_locked && desk.confirm.is_none() && desk.note.is_empty()
+        let locked = layout(desk, area)
+        assert locked[WALL_TILES + 1].rect == no_box()
+    }
+}
+
+test "wall: arranging and switching withdraw only the active prompt" {
+    for action in [Action.Arrange, Action.Workspace(.Switcher)] {
+        let desk = online(8)
+        assert workspace_action(mut desk, .Workspace(.Wall))
+        assert next_command(mut desk, .Record).is_none()
+        assert workspace_action(mut desk, action)
+        assert desk.confirm.is_none() && desk.note.is_empty()
+    }
+    let desk = online(8)
+    assert workspace_action(mut desk, .Workspace(.Wall))
+    assert next_command(mut desk, .Stream).is_none()
+    say(mut desk, .Bad, "Cut UNCONFIRMED")
+    let area = box_at(0.0, 0.0, 800.0, 560.0)
+    assert wall_feedback(desk, area).title == desk.note
+    assert workspace_action(mut desk, .Wall(.Lock))
+    assert desk.confirm.is_none() && desk.note == "Cut UNCONFIRMED"
+}
+
+test "wall: arranging with labels off keeps the source name and lock clears queued identity" {
+    let desk = online(8)
+    assert workspace_action(mut desk, .Workspace(.Wall))
+    desk.work.wall.labels = false
+    let area = box_at(0.0, 0.0, 800.0, 560.0)
+    let before = layout(desk, area)
+    assert workspace_action(mut desk, .Arrange)
+    let after = layout(desk, area)
+    let slot = WALL_TILES - 8
+    assert after[slot].action == .SwapTool(.Wall, 0)
+    assert speak(after[slot]).contains(speak(before[slot]))
+    assert workspace_action(mut desk, .Arrange)
+    assert next_command(mut desk, .Select(0)).is_some()
+    assert next_command(mut desk, .Select(1)).is_none() && desk.follow_input.is_some()
+    assert workspace_action(mut desk, .Wall(.Lock))
+    assert desk.follow.is_none() && desk.follow_input.is_none()
+}

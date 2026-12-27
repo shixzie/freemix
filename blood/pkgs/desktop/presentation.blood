@@ -249,7 +249,10 @@ priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
     let base = if desk.admin.open { console_base(area) } else { transport + 37.0 }
     let scene = box_at(8.0, transport, w, h - transport)
     monitor_tiles(mut tiles, desk, scene, editor, half, base, h)
-    tiles.push(studio_caption(box_at(8.0, h + 7.0, 134.0, 28.0), " ◈  FreeMix Studio", WHITE, true))
+    let brand = box_at(8.0, h + 7.0, 134.0, 28.0)
+    if station == .Wall && desk.work.wall_locked && desk.admin.open {
+        tiles.push(studio_tile(brand, .Wall(.Lock), "Locked  ·  Unlock", .Selected))
+    } else { tiles.push(studio_caption(brand, " ◈  FreeMix Studio", WHITE, true)) }
     tiles.push(studio_caption(box_at(8.0, 2.0, w * 0.40, 24.0), operating(desk), if live { WHITE } else { GOLD }))
     tiles.push(studio_tile(box_at(w - 65.0, 2.0, 73.0, 24.0), .Refresh, if live { "Refresh" } else { "Retry" }, .Tab))
     tiles.push(studio_tile(box_at(w - 136.0, 2.0, 68.0, 24.0), .Devices, "Devices", .Tab))
@@ -295,6 +298,17 @@ priv fn push_meter(mut bars: Vec<Bar>, track: Rect, peak: Option<f32>, muted: bo
     bars.push(Bar { rect: box_at(track.x, track.y, track.w * portion(db), track.h), color })
 }
 
+priv fn bank_meter(desk: Desk, slot: u64) -> (Option<f32>, bool) {
+    let .Some(status) = desk.status else { return (.None, false) }
+    let .Some(levels) = desk.levels else { return (.None, false) }
+    let index = desk.page * 8 + slot
+    if index >= status.inputs.len() { return (.None, false) }
+    for row in levels.inputs {
+        if row.input == status.inputs[index].id { return (.Some(row.peak_dbfs), row.muted) }
+    }
+    (.None, false)
+}
+
 // The Program master runs under both monitors; each bank tile carries its own strip.
 priv fn meter_bars(desk: Desk, area: Rect) -> Vec<Bar> {
     let bars: Vec<Bar> = []
@@ -305,26 +319,12 @@ priv fn meter_bars(desk: Desk, area: Rect) -> Vec<Bar> {
     let master: Option<f32> = match desk.levels { .Some(l) => .Some(l.peak_dbfs), .None => .None }
     push_meter(mut bars, if desk.work.active == .Editor { no_box() } else { box_at(18.0, base, w - 20.0, 3.0) }, master, false)
     for slot in 0..8 {
-        let peak: Option<f32> = .None
-        let muted = false
-        if desk.status is .Some(status) {
-            let index = desk.page * 8 + slot
-            if index < status.inputs.len() {
-                if desk.levels is .Some(l) {
-                    for row in l.inputs {
-                        if row.input == status.inputs[index].id {
-                            peak = .Some(row.peak_dbfs)
-                            muted = row.muted
-                        }
-                    }
-                }
-            }
-        }
+        let (peak, muted) = bank_meter(desk, slot)
         push_meter(mut bars, box_at(12.0 + slot.to_f64() * (col + 6.0), source + 1.0, col - 8.0, 2.0), peak, muted)
     }
     mixer_bars(mut bars, desk, mixer_rect(area))
     if desk.work.active == .Wall && !desk.admin.open {
-        for i in 0..bars.len() { bars[i].rect = no_box() }
+        for bar in mut bars { bar.rect = no_box() }
     }
     wall_bars(mut bars, desk, area)
     bars

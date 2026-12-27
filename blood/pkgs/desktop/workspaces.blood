@@ -96,8 +96,9 @@ priv fn workspace_action(mut desk: Desk, action: Action) -> bool {
         .DefaultView => ViewPreset { look: station_default(desk.work.active) },
         .Wall(op) => {
             if op == .Lock && desk.work.active == .Wall {
-                desk.confirm = .None
+                cancel_confirmation(mut desk)
                 desk.follow = .None
+                desk.follow_input = .None
             }
             wall_change(mut desk.work, op)
             return true
@@ -105,7 +106,7 @@ priv fn workspace_action(mut desk: Desk, action: Action) -> bool {
         .Arrange => {
             desk.work.arranging = !desk.work.arranging
             desk.work.picked = .None
-            desk.confirm = .None
+            cancel_confirmation(mut desk)
             return true
         },
         .SwapTool(station, slot) => {
@@ -121,7 +122,7 @@ priv fn workspace_action(mut desk: Desk, action: Action) -> bool {
     desk.look = preset.look
     // A reference can have been cleared from another tab.
     if desk.held.is_empty() { desk.look.compare = false }
-    desk.confirm = .None
+    cancel_confirmation(mut desk)
     true
 }
 

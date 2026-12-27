@@ -161,12 +161,7 @@ priv fn build_player(root: Ref, picks: Ref, at: u64) -> PlayerBox needs { Output
 }
 
 priv fn build_deck() -> DeckBoard needs { OutputKit, StudioWords } fails { OutputsError } {
-    let area = Box { x: 0.0, y: 0.0, w: DECK_W, h: DECK_H }
-    let .Some(win) = OutputKit.window(OutputKit.alloc(OutputKit.window_class()), area, 7, 2, false) else {
-        fail OutputsError.WindowUnavailable
-    }
-    OutputKit.release_on_close(win, false)
-    studio_board_appearance(win)
+    let win = studio_board_window(DECK_W, DECK_H)?
     OutputKit.title(win, words("FreeMix Studio Replay"))
     let root = OutputKit.content(win)
     let picks = OutputKit.array(OutputKit.array_class())

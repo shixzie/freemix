@@ -413,6 +413,7 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         }
         for action in take_choices(menu) { actions.push(action) }
         let rows = panel_rows(area)
+        let painted_page = desk.page
         for action in actions {
             if action == .Wall(.Full) {
                 if desk.work.active == .Wall && !desk.admin.open { AppKit.full_screen(win, .None) }
@@ -453,7 +454,7 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
                     traffic.program.due = 0
                 },
                 other => {
-                    dispatch(mut desk, mut traffic, lanes, next_command(mut desk, other))
+                    dispatch(mut desk, mut traffic, lanes, painted_command(mut desk, other, painted_page))
                     changed = true
                 },
             }
@@ -466,8 +467,7 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         if desk.pending is .Some(_) { changed = true }
         if !desk.online && seconds_left(desk.retry_at, now) != second { changed = true }
         if desk.confirm is .Some(_) && now >= desk.confirm_until {
-            desk.confirm = .None
-            say(mut desk, .Quiet, "")
+            cancel_confirmation(mut desk)
             changed = true
         }
         if advance_admin(mut desk.admin, mut shown_left, rows, now) { changed = true }

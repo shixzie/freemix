@@ -20,11 +20,16 @@ priv struct Desk {
     priv style: u64 = 0
     priv pending: Option<Command> = .None
     priv follow: Option<Action> = .None
+    // The input a queued Select named when pressed; paging must not change it.
+    priv follow_input: Option<u64> = .None
     priv receipt: Option<u64> = .None
     priv sent_at: u64 = 0
     priv frames: u64 = 0
     priv confirm: Option<Action> = .None
     priv confirm_until: u64 = 0
+    // What the prompt promised, so a second press can never do the opposite.
+    priv confirm_command: Option<Command> = .None
+    priv confirm_prompt: str = ""
     priv now: u64 = 0
     priv preview_image: bool = false
     priv program_image: bool = false
@@ -79,7 +84,8 @@ priv fn accept(mut desk: Desk, move probe: Probe, now: u64, sending: bool) {
         desk.retry_at = now + retry_delay(desk.attempts, denied)
         if !sending { desk.pending = .None }
         desk.follow = .None
-        desk.confirm = .None
+        desk.follow_input = .None
+        cancel_confirmation(mut desk)
         desk.levels = .None
         return
     }
@@ -120,25 +126,90 @@ priv fn conclude(mut desk: Desk, outcome: Outcome) {
 // selection is the latest edit; otherwise the operator chose from an old picture.
 priv fn follow_up(mut desk: Desk) -> Option<Command> {
     let .Some(action) = desk.follow else { return .None }
+    let source = desk.follow_input
     desk.follow = .None
+    desk.follow_input = .None
     let .Some(status) = desk.status else { return .None }
     if desk.receipt != .Some(status.revision) {
         if desk.receipt is .Some(_) { say(mut desk, .Warn, "Show changed · queued command cancelled") }
         return .None
     }
-    next_command(mut desk, action)
+    next_command(mut desk, action, source)
 }
 
-// Starting or stopping an output takes two deliberate presses.
-priv fn confirmed(mut desk: Desk, action: Action, prompt: str) -> bool {
-    if desk.confirm == .Some(action) && desk.now < desk.confirm_until {
-        desk.confirm = .None
+// Withdraws a confirmation and its prompt, but never a newer note.
+priv fn cancel_confirmation(mut desk: Desk) {
+    let stale = desk.confirm_prompt.len > 0 && desk.note == desk.confirm_prompt
+    desk.confirm = .None
+    desk.confirm_command = .None
+    desk.confirm_prompt = ""
+    if stale { say(mut desk, .Quiet, "") }
+}
+
+// Starting or stopping an output takes two deliberate presses for the same command.
+priv fn confirmed(mut desk: Desk, action: Action, command: Command, prompt: str) -> bool {
+    if desk.confirm == .Some(action) && desk.confirm_command == .Some(command) && desk.now < desk.confirm_until {
         return true
     }
     desk.confirm = .Some(action)
+    desk.confirm_command = .Some(command)
+    desk.confirm_prompt = prompt.clone()
     desk.confirm_until = desk.now + 3_000_000_000
     say(mut desk, .Warn, prompt)
     false
+}
+
+priv fn output_command(mut desk: Desk, action: Action, on: bool) -> Option<Command> {
+    let verb = if on { "start" } else { "stop" }
+    let command = if action == .Record { Command.Record(on) } else { Command.Stream(on) }
+    let name = if action == .Record { "recording" } else { "the stream" }
+    if confirmed(mut desk, action, command, "Press again to ${verb} ${name}") { return .Some(command) }
+    .None
+}
+
+priv fn slot_input(desk: Desk, slot: u64, page: u64) -> Option<u64> {
+    let .Some(status) = desk.status else { return .None }
+    if slot >= 8 || page > last_page(desk) { return .None }
+    let index = page * 8 + slot
+    if index >= status.inputs.len() { return .None }
+    .Some(status.inputs[index].id)
+}
+
+// Every event in a burst refers to the bank painted before the burst began.
+// Zero prevents an empty card from resolving against a newly selected page.
+priv fn painted_command(mut desk: Desk, action: Action, page: u64) -> Option<Command> {
+    if action is .Select(slot) {
+        let id = slot_input(desk, slot, page) ?? 0
+        return next_command(mut desk, action, .Some(id))
+    }
+    next_command(mut desk, action)
+}
+
+// Input 0 means no source.
+priv fn preview_command(mut desk: Desk, id: u64) -> Option<Command> {
+    if id == 0 { return .None }
+    let .Some(status) = desk.status else { return .None }
+    let blocked = ""
+    for item in status.inputs {
+        if item.id != id { continue }
+        if !item.closed && item.offline is .None { return .Some(.Preview(id)) }
+        blocked = "${item.name} is offline"
+    }
+    if blocked.len > 0 { say(mut desk, .Warn, blocked) }
+    .None
+}
+
+// The latest key replaces an earlier one. A Select keeps the input it named.
+priv fn queue_action(mut desk: Desk, action: Action, source: Option<u64>) {
+    desk.follow = .None
+    desk.follow_input = .None
+    if action is .Select(slot) {
+        let target = if source.is_some() { source } else { slot_input(desk, slot, desk.page) }
+        let .Some(id) = target else { return }
+        if preview_command(mut desk, id) is .None { return }
+        desk.follow_input = .Some(id)
+    }
+    desk.follow = .Some(action)
 }
 
 priv fn overlay_command(status: freemix.api.ApiStatusView, channel: u8) -> Option<Command> {
@@ -150,7 +221,12 @@ priv fn overlay_command(status: freemix.api.ApiStatusView, channel: u8) -> Optio
     .None
 }
 
-priv fn next_command(mut desk: Desk, action: Action) -> Option<Command> {
+priv fn next_speed(speed: u32) -> u32 {
+    match speed { 250 => 500, 500 => 1000, 1000 => 2000, _ => 250 }
+}
+
+// `source` is the input of a queued Select; without it the slot is on the current page.
+priv fn next_command(mut desk: Desk, action: Action, source: Option<u64> = .None) -> Option<Command> {
     match action {
         .Previous => {
             if desk.page > 0 { desk.page -= 1 }
@@ -161,17 +237,19 @@ priv fn next_command(mut desk: Desk, action: Action) -> Option<Command> {
             return .None
         },
         .Speed => {
-            desk.speed = match desk.speed { 250 => 500, 500 => 1000, 1000 => 2000, _ => 250 }
+            // A queued transition keeps the style and duration it was pressed with.
+            if desk.follow != .Some(.Mix) { desk.speed = next_speed(desk.speed) }
             return .None
         },
         .Style => {
-            desk.style = (desk.style + 1) % 6
+            if desk.follow != .Some(.Mix) { desk.style = (desk.style + 1) % 6 }
             return .None
         },
         .Clear => {
             say(mut desk, .Quiet, "")
-            desk.confirm = .None
+            cancel_confirmation(mut desk)
             desk.follow = .None
+            desk.follow_input = .None
             return .None
         },
         .Select(_) | .Cut | .Mix | .Black | .Record | .Stream | .Overlay(_) => (),
@@ -188,50 +266,37 @@ priv fn next_command(mut desk: Desk, action: Action) -> Option<Command> {
     }
     if desk.pending is .Some(current) {
         if current is .Preview(_) {
-            desk.follow = .Some(action)
+            queue_action(mut desk, action, source)
         } else {
             say(mut desk, .Warn, "Ignored   ·   still sending ${describe(current)}")
         }
         return .None
     }
     let .Some(status) = desk.status else { return .None }
-    let command = match action {
-        .Select(slot) if slot < 8 => {
-            let index = desk.page * 8 + slot
-            if index >= status.inputs.len() { return .None }
-            let item = status.inputs[index]
-            if item.closed || item.offline is .Some(_) {
-                let text = "${item.name} is offline"
-                say(mut desk, .Warn, text)
-                return .None
-            }
-            Command.Preview(item.id)
+    let ready: Option<Command> = match action {
+        .Select(slot) => {
+            let target = if source.is_some() { source } else { slot_input(desk, slot, desk.page) }
+            preview_command(mut desk, target ?? 0)
         },
-        .Cut => Command.Cut(status.revision),
-        .Mix => Command.Mix(desk.style, desk.speed),
-        .Black => Command.Black,
+        .Cut => .Some(.Cut(status.revision)),
+        .Mix => .Some(.Mix(desk.style, desk.speed)),
+        .Black => .Some(.Black),
         .Record => {
             let on = !status.recording_active
-            let verb = if on { "start" } else { "stop" }
-            if !confirmed(mut desk, action, "Press again to ${verb} recording") { return .None }
-            Command.Record(on)
+            output_command(mut desk, action, on)
         },
         .Stream => {
             let on = !status.streaming_active
-            let verb = if on { "start" } else { "stop" }
-            if !confirmed(mut desk, action, "Press again to ${verb} the stream") { return .None }
-            Command.Stream(on)
+            output_command(mut desk, action, on)
         },
-        .Overlay(channel) => {
-            let .Some(value) = overlay_command(status, channel) else { return .None }
-            value
-        },
-        _ => return .None,
+        .Overlay(channel) => overlay_command(status, channel),
+        _ => .None,
     }
+    let .Some(command) = ready else { return .None }
     desk.pending = .Some(command)
     desk.sent_at = desk.now
     desk.receipt = .None
-    desk.confirm = .None
+    cancel_confirmation(mut desk)
     .Some(command)
 }
 

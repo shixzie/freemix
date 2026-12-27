@@ -1,5 +1,16 @@
 namespace freemix_studio_main
 
+// Titled, closable and minimizable. The owning board releases it after close.
+priv fn studio_board_window(w: f64, h: f64) -> Ref needs { OutputKit } fails { OutputsError } {
+    let area = Box { x: 0.0, y: 0.0, w, h }
+    let .Some(win) = OutputKit.window(OutputKit.alloc(OutputKit.window_class()), area, 7, 2, false) else {
+        fail OutputsError.WindowUnavailable
+    }
+    OutputKit.release_on_close(win, false)
+    studio_board_appearance(win)
+    win
+}
+
 // Keep AppKit's dynamic colors, focus rings and disabled states in every
 // window that shares these controls, including those using light Aqua.
 priv fn studio_control_font(view: Ref, role: freemix.desktop.StudioRole) needs { OutputKit } {

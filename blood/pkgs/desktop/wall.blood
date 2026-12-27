@@ -14,7 +14,7 @@ priv struct WallPrefs {
     meters: bool = true
     clock: bool = true
     // Indexed by source slot. Moving a card never changes its input number.
-    positions: [u64; 8] = [0,1,2,3,4,5,6,7]
+    positions: [u8; 8] = [0,1,2,3,4,5,6,7]
 }
 
 priv fn wall_change(mut work: Workspaces, op: WallOp) {
@@ -50,22 +50,19 @@ priv fn wall_replace(mut tiles: Vec<Tile>, desk: Desk, area: Rect) {
     let wall: Vec<Tile> = []
     wall_layout(mut wall, desk, area)
     let locked = desk.work.wall_locked
-    let title = if locked { "Locked  ·  Unlock" } else if desk.confirm == .Some(.Record) {
-        "Confirm REC  ⇧R"
-    } else if desk.confirm == .Some(.Stream) { "Confirm stream  ⇧S" } else { "Lock controls" }
+    let title = if locked { "Locked  ·  Unlock" } else { "Lock controls" }
     let control = studio_tile(box_at(8.0, area.h - TAB_HEIGHT + 7.0, 134.0, 28.0), .Wall(.Lock), title,
-        if locked { .Selected } else if desk.confirm.is_some() { .Danger } else { .Button })
-    control.hint = "Block new live commands from this workspace. Layout, paging and metering stay available."
-    if desk.confirm.is_some() {
-        control.action = .Clear
-        control.hint = "${desk.note}. Click to cancel."
-    }
+        if locked { .Selected } else { .Button })
+    control.hint = if locked { "Allow live commands from this workspace." }
+        else { "Block new live commands from this workspace. Layout, paging and metering stay available." }
     wall.push(move control)
+    // Reuse one of the unused transport views after the fixed lock slot.
+    wall.push(wall_feedback(desk, area))
     for i in 0..capacity {
         let item = if i < wall.len() { wall[i].clone() } else { blank() }
         if desk.work.arranging && item.action is .Select(slot) {
             item.action = .SwapTool(.Wall, slot)
-            item.spoken = "Move ${item.title}, choose two sources to swap"
+            item.spoken = "Move ${item.spoken}, choose two sources to swap"
             if desk.work.picked == .Some(slot) { item.bg = GOLD; item.ink = CANVAS }
         }
         tiles[i] = move item
