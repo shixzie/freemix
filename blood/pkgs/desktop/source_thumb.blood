@@ -95,6 +95,8 @@ priv fn paint_thumbs(canvas: Surface, desk: Desk, tiles: Vec<Tile>, traffic: Tra
         // Otherwise a withdrawn bus could be mistaken for its last still.
         if bus != .Blank || rect.w == 0.0 || !desk.online {
             cache.bank.expires[slot] = 0
+        } else if !cache.bank.sheet.pending.is_empty() {
+            sheet_install(mut cache.bank, slot, picture, desk.now)
         } else if pending is .Some(reply) && reply.job.slot == slot {
             if install(picture, reply.png.view_of()) {
                 cache.bank.expires[slot] = reply.job.sent + SOURCE_LIFETIME
@@ -111,4 +113,5 @@ priv fn paint_thumbs(canvas: Surface, desk: Desk, tiles: Vec<Tile>, traffic: Tra
         draw_thumb(canvas.thumbs[slot], state, image, cache.slots[slot])
         cache.slots[slot] = .Some(state)
     }
+    cache.bank.sheet.pending = []
 }

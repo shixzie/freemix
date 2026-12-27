@@ -280,7 +280,8 @@ priv fn run_live(opts: StudioCliOptions, control: Option<freemix.studio_admin.Ad
         if opts.window || opts.snapshot is .Some(_) {
             let shown = match opts.snapshot {
                 .Some(path) => try freemix.desktop.snapshot(opts.url, opts.token, path, opts.width, opts.height, opts.devices),
-                .None => try freemix.desktop.run(opts.url, opts.token, opts.width, opts.height, opts.devices),
+                .None => try freemix.desktop.run(opts.url, opts.token, opts.width, opts.height, opts.devices,
+                    studio_local_file(opts.preferences, std.sys.Env.vars(), std.os.macos(), "workspaces.json")),
             }
             match shown {
                 .Ok(()) => 0u8,

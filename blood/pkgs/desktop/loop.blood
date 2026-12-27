@@ -1,6 +1,7 @@
 namespace freemix.desktop
 
 priv struct Lanes {
+    priv writer: ViewWriter
     priv sources: SourceLane
     priv status: std.sync.Channel<Job>
     priv command: std.sync.Channel<Job>
@@ -459,6 +460,7 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
                 },
             }
         }
+        if advance_view_writer(mut desk.work, lanes.writer) { changed = true }
         if quit { break }
         let now = std.sys.Clock.now()
         // Countdown and confirmation text change without a network reply.
@@ -534,7 +536,7 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
 }
 
 priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, picture: str,
-    devices: bool = false) -> Desk needs { AppKit, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Clock } fails { DesktopError } {
+    devices: bool = false, storage: Option<str> = .None) -> Desk needs { AppKit, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { DesktopError } {
     if AppKit.main_thread() == 0 { fail DesktopError.MainThreadRequired }
     let pool = AppKit.pool()
     defer AppKit.drain(pool)
@@ -546,6 +548,7 @@ priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, p
     let win = make_window(size)?
     defer AppKit.release(win)
     let lanes = Lanes {
+        writer: view_writer(),
         sources: source_lane(),
         status: std.sync.Channel.new<Job>(1), command: std.sync.Channel.new<Job>(1),
         preview: std.sync.Channel.new<Job>(1), program: std.sync.Channel.new<Job>(1),
@@ -553,6 +556,8 @@ priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, p
         replies: std.sync.Channel.new<Reply>(8),
     }
     let desk = Desk { admin: Admin { enabled: freemix.studio_admin.AdminLink.enabled(), open: devices } }
+    let file: Option<str> = if offscreen { .None } else { storage.clone() }
+    restore_views(mut desk.work, file)
     let saved = true
     let ok = scope {
         let a = fork { worker(endpoint, lanes.status, lanes.replies) }
@@ -562,6 +567,7 @@ priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, p
         let e = fork { worker(endpoint, lanes.audio, lanes.replies) }
         let f = fork { admin_worker(lanes.devices, lanes.replies) }
         let g = fork { source_worker(endpoint, lanes.sources) }
+        let h = fork { write_views(file, lanes.writer) }
         let done = drive(app, win, lanes, offscreen, trial, mut desk)
         if picture.len > 0 { saved = capture(win, picture) }
         if offscreen || AppKit.visible(win) || AppKit.minimized(win) { AppKit.close(win) }
@@ -572,6 +578,7 @@ priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, p
         lanes.audio.close()
         lanes.devices.close()
         lanes.sources.jobs.close()
+        lanes.writer.jobs.close()
         a.join_ok()
         b.join_ok()
         c.join_ok()
@@ -579,9 +586,12 @@ priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, p
         e.join_ok()
         f.join_ok()
         g.join_ok()
+        h.join_ok()
         done
     }
-    let Lanes { status, command, preview, program, audio, devices: device_jobs, replies, sources } = move lanes
+    let Lanes { status, command, preview, program, audio, devices: device_jobs, replies, sources, writer } = move lanes
+    let stored = flush_views(mut desk.work, writer, file)
+    release_writer(move writer)
     source_release(move sources)
     std.sync.Channel.release(move status)
     std.sync.Channel.release(move command)
@@ -591,16 +601,17 @@ priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, p
     std.sync.Channel.release(move device_jobs)
     std.sync.Channel.release(move replies)
     if !saved { fail DesktopError.SnapshotFailed }
+    if !stored { fail DesktopError.ViewSaveFailed }
     if offscreen && !ok { fail DesktopError.NotLive }
     desk
 }
 
 /// Call on the process main thread, with a single-hop http.ClientFetch and PoolTasks.
 /// The caller owns transport policy, daemon lifetime and credentials.
-pub fn run(base: str, token: Option<str>, width: u64, height: u64, devices: bool = false)
-    needs { AppKit, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Clock } fails { DesktopError } {
+pub fn run(base: str, token: Option<str>, width: u64, height: u64, devices: bool = false, storage: Option<str> = .None)
+    needs { AppKit, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { DesktopError } {
     if std.os.target() is .MacOs {
-        let _ = session(Endpoint { base: base.clone(), token: token.clone() }, Size { w: width.to_f64(), h: height.to_f64() }, false, Trial {}, "", devices)?
+        let _ = session(Endpoint { base: base.clone(), token: token.clone() }, Size { w: width.to_f64(), h: height.to_f64() }, false, Trial {}, "", devices, storage)?
     } else {
         fail DesktopError.Unsupported
     }
@@ -609,7 +620,7 @@ pub fn run(base: str, token: Option<str>, width: u64, height: u64, devices: bool
 /// Connect offscreen, write the operator window as a PNG and return. Sends no command.
 /// If the daemon does not go live in time, the offline window is still written.
 pub fn snapshot(base: str, token: Option<str>, path: str, width: u64, height: u64, devices: bool = false)
-    needs { AppKit, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Clock } fails { DesktopError } {
+    needs { AppKit, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { DesktopError } {
     if std.os.target() is .MacOs {
         let size = Size { w: width.to_f64(), h: height.to_f64() }
         let _ = session(Endpoint { base: base.clone(), token: token.clone() }, size, true, Trial {}, path, devices)?

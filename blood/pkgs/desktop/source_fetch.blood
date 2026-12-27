@@ -2,8 +2,8 @@ namespace freemix.desktop
 
 // Separate from the live monitor channels, including the return path.
 @derive(Copy, Eq)
-priv struct SourceJob { epoch: u64, slot: u64, id: u64, sent: u64 }
-priv struct SourceReply { job: SourceJob, png: Vec<u8>, finished: u64 }
+priv struct SourceJob { epoch: u64, slot: u64, id: u64, sent: u64, after: Option<u64> = .None, page: u64 = 0 }
+priv struct SourceReply { job: SourceJob, png: Vec<u8>, finished: u64, sheet: Option<SheetResult> = .None }
 priv struct SourceLane {
     jobs: std.sync.Channel<SourceJob>
     replies: std.sync.Channel<SourceReply>
@@ -29,11 +29,19 @@ priv fn source_small(png: [u8]) -> Vec<u8> {
     small.to_png() ?? Vec.new()
 }
 
+priv fn source_fetch(endpoint: Endpoint, job: SourceJob) -> SourceReply needs { http.Client, std.sys.Clock } {
+    if job.after is .Some(sequence) {
+        let sheet = fetch_sheet(endpoint, sequence, job.page)
+        return SourceReply { job, png: [], finished: std.sys.Clock.now(), sheet: .Some(move sheet) }
+    }
+    let bytes = monitor(endpoint, "/api/monitor/preview?input=${job.id}")
+    let png: Vec<u8> = if bytes.len() > 0 { source_small(bytes.view_of()) } else { [] }
+    SourceReply { job, png: move png, finished: std.sys.Clock.now() }
+}
+
 priv fn source_worker(endpoint: Endpoint, lane: SourceLane) needs { http.Client, std.sys.Clock } {
     while (try lane.jobs.recv()) is .Ok(job) {
-        let bytes = monitor(endpoint, "/api/monitor/preview?input=${job.id}")
-        let png: Vec<u8> = if bytes.len() > 0 { source_small(bytes.view_of()) } else { [] }
-        let reply = SourceReply { job, png: move png, finished: std.sys.Clock.now() }
+        let reply = source_fetch(endpoint, job)
         if lane.replies.try_send(move reply) is .Err(_) { return }
     }
 }
@@ -42,6 +50,7 @@ priv const SOURCE_INTERVAL: u64 = 250 * MS
 priv const SOURCE_LIFETIME: u64 = 4_000 * MS
 
 priv struct SourceBank {
+    sheet: SheetState = SheetState {}
     epoch: u64 = 0
     active: bool = false
     page: u64 = 0
@@ -59,6 +68,7 @@ priv struct SourceBank {
 // Retain the in-flight flag and rate limit across invalidation. A reply from
 // before a disconnect or page round trip must still drain before the next job.
 priv fn source_reset(mut bank: SourceBank) {
+    bank.sheet = SheetState {}
     bank.epoch += 1
     bank.active = false
     bank.inputs = []
@@ -74,8 +84,9 @@ priv fn source_sync(mut bank: SourceBank, desk: Desk, watching: bool) {
     let .Some(status) = desk.status else { return }
     let first = desk.page * 8
     let count = std.num.min(8u64, status.inputs.len().saturating_sub(first))
-    let changed = !bank.active || bank.page != desk.page || bank.show != status.show_name
-        || bank.revision != status.revision || bank.frame > status.frame || bank.inputs.len() != count
+    let wall = desk.work.active == .Wall && !desk.admin.open && desk.page < 2 && desk.work.wall.mode != .Program
+    let changed = !bank.active || bank.sheet.wall != wall || bank.page != desk.page || bank.show != status.show_name
+        || bank.frame > status.frame || bank.inputs.len() != count
     if !changed {
         for i in 0..count {
             if bank.inputs[i] != status.inputs[first + i] {
@@ -85,8 +96,15 @@ priv fn source_sync(mut bank: SourceBank, desk: Desk, watching: bool) {
         }
     }
     bank.frame = status.frame
-    if !changed { return }
+    if !changed && bank.revision == status.revision { return }
+    // A command can change the revision without replacing a monitored input.
+    // Retain already painted cells only until their original expiry. Pending
+    // replies still have to pass the new epoch and frame checks.
+    let retain = !changed && wall && !bank.sheet.fallback && status.revision > bank.revision
+    let expires = bank.expires
     source_reset(mut bank)
+    if retain { bank.expires = expires }
+    bank.sheet = SheetState { wall, floor: status.frame, warm: status.inputs.len() > 8 }
     bank.page = desk.page
     bank.show = status.show_name.clone()
     bank.revision = status.revision
@@ -105,6 +123,12 @@ priv fn source_accept(mut bank: SourceBank, move reply: SourceReply, now: u64) {
     bank.busy = false
     bank.due = reply.finished + SOURCE_INTERVAL
     let job = reply.job
+    if job.after.is_some() {
+        if job.epoch == bank.epoch && bank.active && bank.sheet.wall {
+            sheet_accept(mut bank, move reply, now)
+        }
+        return
+    }
     if job.epoch != bank.epoch || !source_available(bank, job.slot)
         || bank.inputs[job.slot].id != job.id { return }
     bank.expires[job.slot] = 0
@@ -117,6 +141,10 @@ priv fn source_next(bank: SourceBank, desk: Desk, traffic: Traffic, visible: [bo
     for offset in 0..8 {
         let slot = (bank.cursor + offset) % 8
         if visible[slot] && source_available(bank, slot) && thumb_bus(desk, traffic, slot) == .Blank {
+            if bank.sheet.wall && !bank.sheet.fallback {
+                return .Some(SourceJob { epoch: bank.epoch, slot, id: bank.inputs[slot].id, sent: desk.now,
+                    page: bank.page, after: .Some(bank.sheet.sequence) })
+            }
             return .Some(SourceJob { epoch: bank.epoch, slot, id: bank.inputs[slot].id, sent: desk.now })
         }
     }

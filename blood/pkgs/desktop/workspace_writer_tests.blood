@@ -1,0 +1,107 @@
+namespace freemix.desktop
+
+// Uses WST_PATH, WstFullDisk, wst_preset, wst_same and wst_read of
+// workspace_store_tests.blood.
+
+// What Save view does to the state that the writer reads.
+priv fn wwt_save(mut work: Workspaces, station: Station, n: u64) {
+    let i = station_index(station)
+    work.saved[i] = .Some(wst_preset(n))
+    work.writes.pending[i] = work.writes.enabled
+}
+
+test "view writer: saves during a write become one save of the newest view" {
+    provide { std.sys.MemFs } {
+        let i = station_index(.Wall)
+        let work = Workspaces {}
+        let writer = view_writer()
+        defer release_writer(move writer)
+        restore_views(mut work, .Some(WST_PATH))
+        wwt_save(mut work, .Wall, 1)
+        assert !advance_view_writer(mut work, writer)
+        assert work.writes.busy == .Some(i) && !work.writes.pending[i]
+
+        // The first job is still out, so neither of these may join the queue.
+        for n in 2..4 {
+            wwt_save(mut work, .Wall, n)
+            assert !advance_view_writer(mut work, writer)
+            assert work.writes.pending[i] && writer.jobs.len() == 1
+        }
+
+        // One turn of the worker by hand. The job kept its own copy.
+        let .Ok(first) = writer.jobs.try_recv() else { assert false; return }
+        assert first.station == .Wall && wst_same(.Some(first.preset.clone()), wst_preset(1))
+        assert writer.results.try_send(workspaces_save(WST_PATH, first)).is_ok()
+
+        assert advance_view_writer(mut work, writer)
+        assert work.writes.busy == .Some(i) && !work.writes.pending[i]
+        assert writer.jobs.len() == 1
+        writer.jobs.close()
+        write_views(.Some(WST_PATH), writer)
+        assert advance_view_writer(mut work, writer)
+        assert work.writes.busy.is_none() && !work.writes.pending[i] && work.writes.errors[i] == ""
+        assert wst_same(wst_read()?[i], wst_preset(3))
+    }
+}
+
+test "view writer: a failed save keeps the old file and the view until a retry" {
+    provide { std.sys.MemFs } {
+        let i = station_index(.Wall)
+        assert workspaces_save(WST_PATH, WorkspaceSave { station: .Wall, preset: wst_preset(1) }) is .Ok(_)
+        let work = Workspaces { active: .Wall }
+        let writer = view_writer()
+        defer release_writer(move writer)
+        restore_views(mut work, .Some(WST_PATH))
+        assert wst_same(work.saved[i], wst_preset(1))
+        wwt_save(mut work, .Wall, 2)
+        assert !advance_view_writer(mut work, writer)
+        writer.jobs.close()
+        provide { WstFullDisk } { write_views(.Some(WST_PATH), writer) }
+
+        assert advance_view_writer(mut work, writer)
+        assert work.writes.busy.is_none() && !work.writes.pending[i]
+        assert work.writes.errors[i].len() > 0
+        assert wst_same(work.saved[i], wst_preset(2)) && wst_same(wst_read()?[i], wst_preset(1))
+        let button = studio_tile(box_at(0.0, 0.0, 90.0, 28.0), .StoreView, "Save view", .Tab)
+        view_save_button(mut button, work)
+        assert button.title == "Save error" && button.hint.contains("Save again to retry")
+
+        // Closing now must report the loss. Only another Save writes the view.
+        assert !flush_views(mut work, writer, .Some(WST_PATH))
+        assert wst_same(wst_read()?[i], wst_preset(1))
+        wwt_save(mut work, .Wall, 2)
+        assert flush_views(mut work, writer, .Some(WST_PATH))
+        assert wst_same(wst_read()?[i], wst_preset(2))
+    }
+}
+
+test "view writer: after the worker has joined, a flush writes what was still waiting" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let wall = station_index(.Wall)
+        let color = station_index(.Color)
+        let storage: Option<str> = .Some(WST_PATH)
+        let work = Workspaces {}
+        let writer = view_writer()
+        defer release_writer(move writer)
+        restore_views(mut work, storage)
+        scope {
+            let worker = fork { write_views(storage, writer) }
+            wwt_save(mut work, .Wall, 1)
+            let _ = advance_view_writer(mut work, writer)
+            // Saved again, and on another tab, in the burst that closes the window.
+            wwt_save(mut work, .Wall, 2)
+            wwt_save(mut work, .Color, 3)
+            writer.jobs.close()
+            worker.join_ok()
+        }
+        // The worker took the queued job only; its answer has not been read.
+        assert work.writes.busy == .Some(wall)
+        let found = wst_read()?
+        assert wst_same(found[wall], wst_preset(1)) && found[color].is_none()
+
+        assert flush_views(mut work, writer, storage)
+        assert work.writes.busy.is_none()
+        let stored = wst_read()?
+        assert wst_same(stored[wall], wst_preset(2)) && wst_same(stored[color], wst_preset(3))
+    }
+}

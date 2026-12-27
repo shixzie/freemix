@@ -1,5 +1,9 @@
 namespace freemix.live_video
 
+priv fn slice_mask_test_pixel(x: u32, y: u32) -> freemix.video.Rgba8 {
+    freemix.video.Rgba8.new((y * 8 + x).to_u8(), x.to_u8(), y.to_u8(), 200u8)
+}
+
 test "slices rotate padded rows into an offset destination and retain hidden RGB" {
     let data: Vec<u8> = Vec.filled(36, 255u8)
     let src = freemix.video.FrameBuffer.from_strided(2, 3, 12, move data)?
@@ -100,4 +104,72 @@ test "slices edge feather measures sloped destination edges and rejects excess f
     assert turned_out.pixel(3, 2) == .Some(sloped)
     s.edge_feather = MAX_SLICE_FEATHER + 1
     assert (try s.render(src, 6, 6)) is .Err(.InvalidCanvas)
+}
+
+test "slices mask uses the full source after crop and ignores destination space" {
+    let src = freemix.video.FrameBuffer.packed(6, 6)?
+    for y in 0..6 {
+        for x in 0..6 { src.set_pixel(x.to_u32(), y.to_u32(), slice_mask_test_pixel(x.to_u32(), y.to_u32())) }
+    }
+    let s = OutputSlice {
+        crop: freemix.video.CropRect.new(1, 1, 4, 4)
+        corners: [(0, 0), (8, 0), (8, 8), (0, 8)]
+        mask: .Some(freemix.virtualset.SourceMask.new(200, 200, 700, 700))
+    }
+    let out = s.render(src, 8, 8)?
+    // At 6x6 pixel centres in permille the bounds 200..700 admit source
+    // pixels 1, 2 and 3 only: 250, 417 and 583 pass; 750 fails.
+    for y in 0..8 {
+        for x in 0..8 {
+            let want = if x < 6 && y < 6 {
+                slice_mask_test_pixel((x / 2 + 1).to_u32(), (y / 2 + 1).to_u32())
+            } else { freemix.video.Rgba8.transparent() }
+            assert out.pixel(x.to_u32(), y.to_u32()) == .Some(want)
+        }
+    }
+    s.mask = .Some(freemix.virtualset.SourceMask.new(200, 200, 700, 700).with_invert(true))
+    let outside = s.render(src, 8, 8)?
+    assert outside.pixel(0, 0) == .Some(freemix.video.Rgba8.transparent())
+    assert outside.pixel(6, 6) == .Some(slice_mask_test_pixel(4, 4))
+    s.mask = .Some(freemix.virtualset.SourceMask.new(0, 0, 1000, 1000))
+    let whole = s.render(src, 8, 8)?
+    s.mask = .None
+    assert whole == s.render(src, 8, 8)?
+}
+
+test "slices reject invalid source masks" {
+    let src = freemix.video.FrameBuffer.packed(4, 3)?
+    let s = OutputSlice {
+        crop: freemix.video.CropRect.new(0, 0, 4, 3)
+        corners: [(0, 0), (4, 0), (4, 3), (0, 3)]
+    }
+    let bad = [
+        freemix.virtualset.SourceMask.new(500, 0, 500, 1000),
+        freemix.virtualset.SourceMask.new(0, 200, 1000, 100),
+        freemix.virtualset.SourceMask.new(0, 0, 1001, 1000),
+        freemix.virtualset.SourceMask.new(0, 0, 1000, 1001),
+    ]
+    for mask in bad {
+        s.mask = .Some(mask)
+        assert (try s.render(src, 4, 3)) is .Err(.InvalidCanvas)
+    }
+    s.mask = .None
+    assert s.render(src, 4, 3)? == src
+}
+
+test "slices mask and feather both keep transparent pixels and preserve inside RGB" {
+    let src = freemix.video.FrameBuffer.solid(1, 1, freemix.video.Rgba8.new(200, 100, 50, 200))?
+    let s = OutputSlice {
+        crop: freemix.video.CropRect.new(0, 0, 1, 1)
+        corners: [(0, 0), (6, 0), (6, 6), (0, 6)]
+        edge_feather: 2
+    }
+    let feathered = s.render(src, 6, 6)?
+    s.mask = .Some(freemix.virtualset.SourceMask.new(0, 0, 500, 1000))
+    let cut = s.render(src, 6, 6)?
+    for y in 0..6 {
+        for x in 0..6 { assert cut.pixel(x.to_u32(), y.to_u32()) == .Some(freemix.video.Rgba8.transparent()) }
+    }
+    s.mask = .Some(freemix.virtualset.SourceMask.new(0, 0, 501, 1000))
+    assert s.render(src, 6, 6)? == feathered
 }

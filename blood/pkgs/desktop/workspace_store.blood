@@ -1,0 +1,200 @@
+namespace freemix.desktop
+
+// Saved views of this console, in a file beside its preferences. The file has
+// its own types, so a new field of Look or WallPrefs is never saved unnoticed.
+// The comparison split is written, but never that it was on: its reference
+// picture belongs to one session. The wall lock is not part of a view.
+
+priv const WORKSPACES_VERSION: u64 = 1
+priv const WORKSPACES_MAX_BYTES: u64 = 65_536
+
+priv struct WorkspaceSave { station: Station, preset: ViewPreset }
+
+// Any version can be told from this much.
+@derive(std.Json)
+priv struct WorkspaceHead { version: u64 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WorkspaceFile { version: u64, views: Vec<WorkspaceRow> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WorkspaceRow { station: str, look: WorkspaceLook, order: Vec<u64>, wall: WorkspaceWall }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WorkspaceLook {
+    preview: bool
+    program: bool
+    action_safe: bool
+    title_safe: bool
+    center: bool
+    crop: u64
+    strength: u64
+    scope: u64
+    scope_program: bool
+    sampler: bool
+    sample_program: bool
+    sample_x: u64
+    sample_y: u64
+    check: u64
+    check_program: bool
+    split: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WorkspaceWall { mode: str, last: bool, labels: bool, meters: bool, clock: bool, positions: Vec<u64> }
+
+// Names in the file. They stay when a tab is renamed or moved.
+priv fn workspace_key(station: Station) -> str {
+    match station { .Switcher => "switcher", .Editor => "editor", .Wall => "multiview", .Vj => "vj", .Mapping => "mapping", .Color => "color" }
+}
+
+priv fn workspace_station(key: str) -> Option<Station> {
+    for station in STATIONS {
+        if workspace_key(station) == key { return .Some(station) }
+    }
+    .None
+}
+
+priv fn workspace_mode_key(mode: WallMode) -> str {
+    match mode { .Director => "director", .Grid => "grid", .Quad => "quad", .Program => "program" }
+}
+
+priv fn workspace_mode(key: str) -> Option<WallMode> {
+    match key {
+        "director" => .Some(.Director),
+        "grid" => .Some(.Grid),
+        "quad" => .Some(.Quad),
+        "program" => .Some(.Program),
+        _ => .None,
+    }
+}
+
+/// Each of 0 to 7 once: the window uses these numbers as places in a list.
+priv fn workspace_places(found: Vec<u64>) -> bool {
+    if found.len() != 8 { return false }
+    for place in 0..8 {
+        if !(found.any { n => n == place }) { return false }
+    }
+    true
+}
+
+priv fn workspace_look_fits(look: WorkspaceLook) -> bool {
+    look.crop < CROPS.len() && look.strength < SHADE_ALPHA.len() && look.scope < SCOPE_NAMES.len() && look.check < 4
+        && look.sample_x <= 9_999 && look.sample_y <= 9_999 && look.split <= 10_000
+}
+
+priv fn workspace_row(station: Station, preset: ViewPreset) -> WorkspaceRow {
+    let look = preset.look
+    let wall = preset.wall
+    let order: Vec<u64> = []
+    let positions: Vec<u64> = []
+    for i in 0..8 {
+        order.push(preset.order[i])
+        positions.push(wall.positions[i].to_u64())
+    }
+    WorkspaceRow {
+        station: workspace_key(station)
+        look: WorkspaceLook {
+            preview: look.preview, program: look.program, action_safe: look.action_safe, title_safe: look.title_safe,
+            center: look.center, crop: look.crop, strength: look.strength, scope: look.scope, scope_program: look.scope_program,
+            sampler: look.sampler, sample_program: look.sample_program, sample_x: look.sample_x, sample_y: look.sample_y,
+            check: look.check, check_program: look.check_program, split: look.split,
+        }
+        order
+        wall: WorkspaceWall { mode: workspace_mode_key(wall.mode), last: wall.last, labels: wall.labels, meters: wall.meters, clock: wall.clock, positions }
+    }
+}
+
+/// The view of a row, or why it cannot be used.
+priv fn workspace_preset(row: WorkspaceRow) -> Result<ViewPreset, str> {
+    if !workspace_look_fits(row.look) { return .Err("a monitor setting is out of range") }
+    if !workspace_places(row.order) { return .Err("a tool order does not hold each place once") }
+    if !workspace_places(row.wall.positions) { return .Err("a multiview order does not hold each place once") }
+    let .Some(mode) = workspace_mode(row.wall.mode) else { return .Err("a multiview layout is unknown") }
+    let order: [u64; 8] = [0,1,2,3,4,5,6,7]
+    let positions: [u8; 8] = [0,1,2,3,4,5,6,7]
+    for i in 0..8 {
+        order[i] = row.order[i]
+        positions[i] = row.wall.positions[i].to_u8()
+    }
+    let look = Look {
+        preview: row.look.preview, program: row.look.program, action_safe: row.look.action_safe, title_safe: row.look.title_safe,
+        center: row.look.center, crop: row.look.crop, strength: row.look.strength, scope: row.look.scope, scope_program: row.look.scope_program,
+        sampler: row.look.sampler, sample_program: row.look.sample_program, sample_x: row.look.sample_x, sample_y: row.look.sample_y,
+        check: row.look.check, compare: false, check_program: row.look.check_program, split: row.look.split,
+    }
+    let wall = WallPrefs { mode, last: row.wall.last, labels: row.wall.labels, meters: row.wall.meters, clock: row.wall.clock, positions }
+    .Ok(ViewPreset { wall, look, order })
+}
+
+priv fn workspaces_encode(saved: [Option<ViewPreset>; 6]) -> str {
+    let views: Vec<WorkspaceRow> = []
+    for station in STATIONS {
+        if saved[station_index(station)] is .Some(preset) { views.push(workspace_row(station, preset)) }
+    }
+    std.json.encode<WorkspaceFile>(WorkspaceFile { version: WORKSPACES_VERSION, views })
+}
+
+/// All of the file or none of it.
+priv fn workspaces_decode(bytes: [u8]) -> Result<[Option<ViewPreset>; 6], str> {
+    let head = std.json.decode_bytes<WorkspaceHead>(bytes) catch { _ => return .Err("the saved views file is damaged") }
+    if head.version != WORKSPACES_VERSION { return .Err("the saved views file has version ${head.version}; this Studio reads version ${WORKSPACES_VERSION}") }
+    let file = std.json.decode_bytes<WorkspaceFile>(bytes) catch { _ => return .Err("the saved views file is damaged") }
+    let out: [Option<ViewPreset>; 6] = [.None, .None, .None, .None, .None, .None]
+    for row in file.views {
+        let .Some(station) = workspace_station(row.station) else { return .Err("the saved views file names an unknown tab") }
+        let index = station_index(station)
+        if out[index].is_some() { return .Err("the saved views file names a tab twice") }
+        match workspace_preset(row) {
+            .Ok(preset) => { out[index] = .Some(preset) },
+            .Err(why) => return .Err("the saved views file is damaged: ${why}"),
+        }
+    }
+    .Ok(out)
+}
+
+/// The saved view of each tab, at `station_index`. No file means no views. A
+/// link, a file that is too long and a damaged one are errors.
+priv fn workspaces_read(path: str) -> Result<[Option<ViewPreset>; 6], str> needs { std.sys.Fs } {
+    let none: [Option<ViewPreset>; 6] = [.None, .None, .None, .None, .None, .None]
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, WORKSPACES_MAX_BYTES) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Ok(none),
+        _ => return .Err("the saved views file cannot be read, or is too large"),
+    }
+    workspaces_decode(bytes.view_of())
+}
+
+/// Puts one view into the file and keeps those of the other tabs as they are
+/// on the disk now. A file that cannot be read is never written over.
+/// A second writer must retry after the first one has finished.
+/// If only the last flush of the folder fails, the new file is in place
+/// although this answers an error.
+priv fn workspaces_save(path: str, save: WorkspaceSave) -> Result<(), str> needs { std.sys.Fs } {
+    if !path.starts_with("/") || path.ends_with("/") { return .Err("the saved views need a full path to a file") }
+    // What could not be read back must not reach the disk.
+    if workspace_preset(workspace_row(save.station, save.preset)) is .Err(why) { return .Err("this view cannot be saved: ${why}") }
+    let slash = std.text.rfind(path, "/") catch { _ => return .Err("missing saved views folder") }
+    let folder = path[0..std.num.max(1u64, slash)].clone()
+    std.sys.Fs.make_dir_all(folder) catch { _ => return .Err("the folder of the saved views cannot be made") }
+    let sibling = std.path.OsPath.from_str("${path}.lock")
+    let lock = std.sys.Fs.open_mode_os(sibling, .ReadWriteCreateNoFollow, 0o600) catch {
+        _ => return .Err("the saved views cannot be locked")
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return .Err("another window is saving a view"),
+        _ => return .Err("the saved views cannot be locked"),
+    }
+    let saved = match workspaces_read(path) { .Ok(found) => found, .Err(why) => return .Err(why) }
+    saved[station_index(save.station)] = .Some(save.preset.clone())
+    let text = workspaces_encode(saved)
+    if text.len() > WORKSPACES_MAX_BYTES { return .Err("the saved views are too large") }
+    match (try std.sys.Fs.write_durable(path, std.bytes.of_str(text), .Stable)) {
+        .Ok(_) => .Ok(()),
+        .Err(_) => .Err("could not confirm that the saved views reached disk"),
+    }
+}

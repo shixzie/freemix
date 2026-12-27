@@ -59,7 +59,7 @@ pub service DaemonMaintenance {
     fn sample_utc(utc_ms: i64)
     fn monitor(bus: freemix.live_video.Bus) -> MonitorFrame fails { freemix.live_video.VideoError }
     /// The picture of the web control room, not yet encoded.
-    fn room_sheet() -> RoomSheet
+    fn room_sheet(now_ms: u64) -> RoomSheet
     /// Cameras and statistics for it, or the recall of a camera's preset.
     fn room_desk(caller: freemix.ingress.CallerContext, recall: Option<freemix.protocol.PtzCommand>, now_ms: u64) -> RoomDeskPage
     /// The intercom channels a page may carry, and the sound of one of them.
@@ -708,7 +708,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     }
 
     fn page_view(input: u64) -> Option<PageView> { read_page_view(media, input) }
-    fn room_sheet() -> RoomSheet { state.with { core => read_room(media, core) } }
+    fn room_sheet(now_ms: u64) -> RoomSheet { state.with { core => read_room(media, core, now_ms) } }
     fn place_guest(guest: u64, input: u64) -> bool { media.with { mut live => GuestStudio.place(mut live, guest, input) } }
     fn guest_key(guest: u64, key: str) { state.with { mut core => media.with { live => observe_trigger_key(mut core, live, guest, key) } } }
 

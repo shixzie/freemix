@@ -1,0 +1,93 @@
+namespace freemix.desktop
+
+priv fn sheet_test_job(bank: SourceBank, desk: Desk) -> SourceJob {
+    let traffic = Traffic { preview: Feed {}, program: Feed {} }
+    let next = source_next(bank, desk, traffic, [true,true,true,true,true,true,true,true])
+    next ?? SourceJob { epoch: 0, id: 0, slot: 0, sent: 0 }
+}
+
+priv fn sheet_test_reply(mut bank: SourceBank, mut desk: Desk, move result: SheetResult) {
+    let job = sheet_test_job(bank, desk)
+    assert job.after == .Some(bank.sheet.sequence)
+    bank.busy = true
+    let reply = SourceReply { job, finished: desk.now, png: [], sheet: .Some(move result) }
+    source_accept(mut bank, move reply, desk.now)
+    assert !bank.busy
+    desk.now = bank.due
+}
+
+test "sheet: a page change drains an old reply and warms both halves of the rotating sheet" {
+    let desk = online(19)
+    desk.work.active = .Wall
+    let bank = SourceBank {}
+    source_sync(mut bank, desk, true)
+    let old = sheet_test_job(bank, desk)
+    assert old.page == 0 && old.after == .Some(0)
+    desk.page = 1
+    source_sync(mut bank, desk, true)
+    source_accept(mut bank, SourceReply { job: old, finished: desk.now, png: [], sheet: .Some(.Unsupported) }, desk.now)
+    assert !bank.sheet.fallback && bank.sheet.pending.is_empty()
+    desk.now = bank.due
+    let frame = bank.frame
+    sheet_test_reply(mut bank, mut desk, .Picture { sequence: 5, frame, cells: [SheetCell { id: 49, png: pixel() }] })
+    assert bank.sheet.pending.is_empty() && bank.sheet.sequence == 5
+    let job = sheet_test_job(bank, desk)
+    assert job.page == 1 && job.after == .Some(5)
+    sheet_test_reply(mut bank, mut desk, .Picture { sequence: 6, frame: frame + 1, cells: [SheetCell { id: 50, png: pixel() }] })
+    assert bank.sheet.pending.len() == 1 && bank.sheet.pending[0].id == 50
+    assert bank.sheet.until == job.sent + SHEET_LIFETIME
+    desk.page = 2
+    source_sync(mut bank, desk, true)
+    assert bank.sheet.pending.is_empty()
+    let next = sheet_test_job(bank, desk)
+    assert next.after.is_none() && next.id == 57
+}
+
+test "sheet: empty responses pace reads, failed requests fall back and denial removes pictures" {
+    let desk = online(8)
+    desk.work.active = .Wall
+    let bank = SourceBank {}
+    source_sync(mut bank, desk, true)
+    let start = desk.now
+    sheet_test_reply(mut bank, mut desk, .Waiting)
+    assert desk.now == start + 50 * MS
+    bank.expires[0] = desk.now + SOURCE_LIFETIME
+    sheet_test_reply(mut bank, mut desk, .Denied)
+    assert bank.expires[0] == 0
+    for _ in 0..3 { sheet_test_reply(mut bank, mut desk, .Failed) }
+    assert bank.sheet.fallback && sheet_test_job(bank, desk).after.is_none()
+    source_sync(mut bank, desk, false)
+    assert !bank.active && sheet_test_job(bank, desk).id == 0
+    source_sync(mut bank, desk, true)
+    sheet_test_reply(mut bank, mut desk, .Unsupported)
+    assert bank.sheet.fallback && sheet_test_job(bank, desk).after.is_none()
+}
+
+test "sheet: a revision alone preserves the original expiry but a new input clears it" {
+    let desk = online(12)
+    desk.work.active = .Wall
+    let bank = SourceBank {}
+    source_sync(mut bank, desk, true)
+    let epoch = bank.epoch
+    bank.expires[3] = 123
+    let status = fixture(12)
+    status.revision += 1
+    desk.status = .Some(status.clone())
+    source_sync(mut bank, desk, true)
+    assert bank.epoch > epoch && bank.sheet.warm && bank.expires[3] == 123
+    status.inputs[3].id = 1234
+    desk.status = .Some(move status)
+    source_sync(mut bank, desk, true)
+    assert bank.expires[3] == 0
+}
+
+test "sheet: a stale frame or repeated sequence cannot renew a picture" {
+    let state = SheetState { wall: true, floor: 100 }
+    sheet_admit(mut state, 4, 99, [], 1)
+    assert state.sequence == 0 && state.until == 0
+    sheet_admit(mut state, 5, 101, [SheetCell { id: 41, png: pixel() }], 2)
+    assert state.sequence == 5 && state.pending.len() == 1
+    sheet_admit(mut state, 5, 102, [], 3)
+    sheet_admit(mut state, 6, 100, [], 4)
+    assert state.sequence == 5 && state.until == 2 + SHEET_LIFETIME
+}

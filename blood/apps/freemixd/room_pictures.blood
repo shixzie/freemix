@@ -12,7 +12,8 @@ namespace freemixd_main
 priv const ROOM_PATH: str = "/api/monitor/room"
 /// Shortest time between two pictures: five in a second.
 priv const ROOM_EVERY_MS: u64 = 200
-/// Inputs drawn anew for one picture. The others keep their last cell.
+/// Inputs drawn anew for one picture. The others keep their last cell, unless
+/// nobody watched for `ROOM_OLD_MS`.
 priv const ROOM_TURN: u64 = 8
 priv const ROOM_JPEG_QUALITY: u32 = 70
 /// A picture from when somebody last watched is not shown to the next one.
@@ -36,6 +37,8 @@ priv struct RoomCells {
     height: u64 = 0
     pixels: Vec<u8> = []
     turn: u64 = 0
+    /// When the cells were last drawn, on the clock of the requests.
+    drawn_ms: Option<u64> = .None
 }
 
 priv struct RoomShelf {
@@ -122,11 +125,17 @@ pub layer RoomPictures.Live: RoomPictures {
     }
 }
 
+// A failed render must not renew the previous frame with a new timestamp.
+priv fn room_clear(mut cells: RoomCells, left: u64, top: u64, width: u64, height: u64) {
+    let row = freemix.gateway.ROOM_SHEET_WIDTH * 4
+    for y in 0..height { for x in 0..width * 4 { cells.pixels[(top + y) * row + left * 4 + x] = if x % 4 == 3 { 255u8 } else { 0u8 } } }
+}
+
 /// Puts a picture into the middle of a cell, on black.
 priv fn room_place(mut cells: RoomCells, frame: freemix.types.RawVideo, left: u64, top: u64, width: u64, height: u64) {
     let d = frame.format.dims
     let row = freemix.gateway.ROOM_SHEET_WIDTH * 4
-    for y in 0..height { for x in 0..width * 4 { cells.pixels[(top + y) * row + left * 4 + x] = if x % 4 == 3 { 255u8 } else { 0u8 } } }
+    room_clear(mut cells, left, top, width, height)
     if frame.format.pixel != .Rgba8 || d.width > width || d.height > height || frame.data.len() != d.width * d.height * 4 { return }
     let x0 = left + (width - d.width) / 2
     let y0 = top + (height - d.height) / 2
@@ -147,7 +156,13 @@ priv fn room_fit(canvas: freemix.types.VideoDimensions, width: u64, height: u64)
     else { (std.num.max<u64>(canvas.width * height / canvas.height, 1), height) }
 }
 
-priv fn room_draw(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> RoomSheet {
+/// Inputs to draw now. After a pause every kept cell is old, so none is kept.
+priv fn room_count(cells: RoomCells, inputs: u64, now_ms: u64) -> u64 {
+    let .Some(at) = cells.drawn_ms else { return inputs }
+    if now_ms >= at.saturating_add(ROOM_OLD_MS) { inputs } else { std.num.min(inputs, ROOM_TURN) }
+}
+
+priv fn room_draw(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64) -> RoomSheet {
     let inputs: Vec<u64> = []
     for row in show.inputs {
         if inputs.len() == freemix.gateway.ROOM_TILES { break }
@@ -157,8 +172,7 @@ priv fn room_draw(mut live: MediaState, show: freemix.engine.ShowState, project:
     let small = freemix.gateway.ROOM_TILE_HEIGHT
     let width = freemix.gateway.ROOM_SHEET_WIDTH
     let height = big + (inputs.len() + 3) / 4 * small
-    let fresh = live.room.inputs != inputs || live.room.height != height
-    if fresh {
+    if live.room.inputs != inputs || live.room.height != height {
         live.room = RoomCells { inputs: inputs.clone(), height, pixels: Vec.filled(width * height * 4, 0u8) }
         for i in 0..width * height { live.room.pixels[i * 4 + 3] = 255 }
     }
@@ -167,23 +181,24 @@ priv fn room_draw(mut live: MediaState, show: freemix.engine.ShowState, project:
     for (bus, left) in [(freemix.live_video.Bus.Preview, 0u64), (.Program, width / 2)] {
         if (try freemix.live_video.render(mut live.room_big, show, project, live.frames.view_of(), bus, bw, bh)) is .Ok(frame) {
             room_place(mut live.room, frame, left, 0, width / 2, big)
-        }
+        } else { room_clear(mut live.room, left, 0, width / 2, big) }
     }
     let (sw, sh) = room_fit(canvas, width / 4, small)
-    let count = if fresh { inputs.len() } else { std.num.min(inputs.len(), ROOM_TURN) }
+    let count = room_count(live.room, inputs.len(), now_ms)
     for n in 0..count {
         let i = (live.room.turn + n) % inputs.len()
         let cell = freemix.live_video.Bus.Input(freemix.types.InputId { value: inputs[i] })
         if (try freemix.live_video.render(mut live.room_small, show, project, live.frames.view_of(), cell, sw, sh)) is .Ok(frame) {
             room_place(mut live.room, frame, i % 4 * (width / 4), big + i / 4 * small, width / 4, small)
-        }
+        } else { room_clear(mut live.room, i % 4 * (width / 4), big + i / 4 * small, width / 4, small) }
     }
     if !inputs.is_empty() { live.room.turn = (live.room.turn + count) % inputs.len() }
+    live.room.drawn_ms = .Some(now_ms)
     RoomSheet { frame: show.current_frame, inputs, picture: image.Image { w: width.to_u32(), h: height.to_u32(), pixels: live.room.pixels.clone() } }
 }
 
-priv fn read_room(media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore) -> RoomSheet {
-    media.with { mut live => room_draw(mut live, freemix.engine.authority_show_view(core.engine), core.project_template) }
+priv fn read_room(media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore, now_ms: u64) -> RoomSheet {
+    media.with { mut live => room_draw(mut live, freemix.engine.authority_show_view(core.engine), core.project_template, now_ms) }
 }
 
 /// Encodes one picture. False once the queue is closed.
@@ -202,7 +217,7 @@ priv fn room_image(query: str) -> http.Response needs { DaemonMaintenance, RoomP
     if !RoomPictures.enabled() { return http.Response.status(404) }
     let now = std.sys.Clock.now() / 1_000_000
     if RoomPictures.due(now) {
-        let sheet = DaemonMaintenance.room_sheet()
+        let sheet = DaemonMaintenance.room_sheet(now)
         if !RoomPictures.offer(move sheet) { RoomPictures.give_up() }
     }
     let .Some(shot) = RoomPictures.look(std.num.parse_u64(freemix.api.form_field(query, "after") ?? "") ?? 0, now) else { return http.Response.no_content() }

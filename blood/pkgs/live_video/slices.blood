@@ -6,7 +6,12 @@ pub const MAX_SLICE_FEATHER: u32 = 8192
 /// Destination pixel edges, clockwise from top left. Flip the cropped
 /// source on its own axes before rotating clockwise in quarter turns.
 /// `edge_feather` ramps alpha inward from the destination quad's edges by
-/// that many pixels; zero leaves every channel untouched.
+/// that many pixels; zero leaves every channel untouched. `mask` is in the
+/// full, uncropped source frame's normalized UV permille, evaluated after
+/// turns, flips and crop at the actual sampled source pixel centre. It
+/// therefore follows the source pixels through turns and flips, and intersects
+/// the crop rather than moving with it. Bounds follow `SourceMask`: left/top
+/// inclusive, right/bottom exclusive, with 1000 inclusive.
 @derive(Copy)
 pub struct OutputSlice {
     pub crop: freemix.video.CropRect
@@ -15,6 +20,18 @@ pub struct OutputSlice {
     pub flip_y: bool = false
     pub turns: u32 = 0
     pub edge_feather: u32 = 0
+    pub mask: Option<freemix.virtualset.SourceMask> = .None
+}
+
+/// Sets `mask` from raw normalized source UV permille bounds. Invalid bounds
+/// are kept and refused by `OutputSlice.render`.
+pub fn OutputSlice.with_source_mask(s: OutputSlice, left: u64, top: u64, right: u64, bottom: u64) -> OutputSlice {
+    OutputSlice { mask: .Some(freemix.virtualset.SourceMask { left, top, right, bottom, invert: false }), ..s }
+}
+
+/// The inverted form of `OutputSlice.with_source_mask`.
+pub fn OutputSlice.with_inverted_source_mask(s: OutputSlice, left: u64, top: u64, right: u64, bottom: u64) -> OutputSlice {
+    OutputSlice { mask: .Some(freemix.virtualset.SourceMask { left, top, right, bottom, invert: true }), ..s }
 }
 
 @derive(Copy)
@@ -71,17 +88,45 @@ priv fn slice_matte(pixel: freemix.video.Rgba8, edges: [SliceEdge; 4], x: u64, y
     pixel.with_alpha(std.num.min(alpha, 255).to_u8())
 }
 
-/// Offline nearest-neighbour sampling at destination pixel centres. Copy all
-/// four channels verbatim; pixels outside the quad stay transparent black.
-/// With `edge_feather > 0`, alpha is multiplied by a linear ramp from zero at
-/// the destination quad's edges to one at that distance inward; RGB is kept.
-pub fn OutputSlice.render(s: OutputSlice, src: freemix.video.FrameBuffer, w: u32, h: u32)
-    -> freemix.video.FrameBuffer fails { VideoError } {
-    if w == 0 || h == 0 || w > 8192 || h > 8192 || s.turns > 3
-        || s.edge_feather > MAX_SLICE_FEATHER
+priv fn slice_mask_valid(mask: Option<freemix.virtualset.SourceMask>) -> bool {
+    match mask {
+        .Some(m) => m.is_valid()
+        .None => true
+    }
+}
+
+priv fn slice_invalid(s: OutputSlice, src: freemix.video.FrameBuffer, w: u32, h: u32) -> bool {
+    w == 0 || h == 0 || w > 8192 || h > 8192 || s.turns > 3
+        || s.edge_feather > MAX_SLICE_FEATHER || !slice_mask_valid(s.mask)
         || src.width > 8192 || src.height > 8192 || src.stride < src.row_bytes()
         || src.stride > freemix.video.MAX_FRAME_BYTES || src.byte_len() != src.pixels.len()
-        || s.crop.clamp_to(src.width, src.height) != .Some(s.crop) {
+        || s.crop.clamp_to(src.width, src.height) != .Some(s.crop)
+}
+
+// Mask coordinates are permille of the full source frame at each sampled
+// pixel's centre. Keep this integer so boundary pixels are exact.
+@inline(always)
+priv fn slice_mask_keeps(mask: Option<freemix.virtualset.SourceMask>, sx: u32, sy: u32, width: u32, height: u32) -> bool {
+    let .Some(m) = mask else { return true }
+    let span_x = 2u64 * width.to_u64()
+    let span_y = 2u64 * height.to_u64()
+    let px = (2u64 * sx.to_u64() + 1u64) * 1000u64
+    let py = (2u64 * sy.to_u64() + 1u64) * 1000u64
+    let inside_x = px >= m.left * span_x && px < m.right * span_x
+    let inside_y = py >= m.top * span_y && py < m.bottom * span_y
+    (inside_x && inside_y) != m.invert
+}
+
+/// Offline nearest-neighbour sampling at destination pixel centres. Copy all
+/// four channels verbatim; pixels outside the quad, crop or mask stay
+/// transparent black. The mask is checked on the actual full-source pixel
+/// after turns, flips and crop, so it moves with the source image and does not
+/// rotate or mirror with the destination. With `edge_feather > 0`, alpha is
+/// multiplied by a linear ramp from zero at the destination quad's edges to
+/// one at that distance inward; RGB is kept.
+pub fn OutputSlice.render(s: OutputSlice, src: freemix.video.FrameBuffer, w: u32, h: u32)
+    -> freemix.video.FrameBuffer fails { VideoError } {
+    if slice_invalid(s, src, w, h) {
         fail VideoError.InvalidCanvas
     }
     let c = s.corners
@@ -115,6 +160,7 @@ pub fn OutputSlice.render(s: OutputSlice, src: freemix.video.FrameBuffer, w: u32
             }
             let sx = s.crop.x + slice_index(if s.flip_x { 1.0 - a } else { a }, s.crop.width)
             let sy = s.crop.y + slice_index(if s.flip_y { 1.0 - b } else { b }, s.crop.height)
+            if !slice_mask_keeps(s.mask, sx, sy, src.width, src.height) { continue }
             let .Some(pixel) = src.pixel(sx, sy) else { fail VideoError.InvalidCanvas }
             let shown = if s.edge_feather == 0 { pixel } else { slice_matte(pixel, edges, x, y, feather) }
             out.set_pixel(x.to_u32(), y.to_u32(), shown)

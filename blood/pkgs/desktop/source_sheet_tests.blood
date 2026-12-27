@@ -1,0 +1,134 @@
+namespace freemix.desktop
+
+// In memory only: no window, socket or daemon.
+
+priv fn sht_shade(cell: u64) -> u8 { (20 + cell % 16 * 14).to_u8() }
+
+/// A sheet whose cells are flat greys, each its own.
+priv fn sht_jpeg(width: u64, height: u64) -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.with_capacity(width * height * 4)
+    for y in 0..height {
+        for x in 0..width {
+            let shade = if y < 180 { 0u8 } else { sht_shade((y - 180) / 90 * 4 + x / 160 % 4) }
+            for c in [shade, shade, shade, 255u8] { pixels.push(c) }
+        }
+    }
+    image.jpeg_encode_420(image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move pixels }, 95) ?? Vec.new()
+}
+
+priv fn sht_headers(kind: str, sequence: str, frame: str, ids: str) -> http.ClientHeaders fails { http.InvalidHeader } {
+    let out = http.ClientHeaders.new()
+    out.append("Content-Type", kind)?
+    out.append("X-FreeMix-Sequence", sequence)?
+    out.append("X-FreeMix-Frame", frame)?
+    out.append("X-FreeMix-Room", ids)?
+    move out
+}
+
+priv fn sht_near(png: Vec<u8>, x: u64, y: u64, want: u8) -> bool {
+    let got = rgba_at(png, x, y)
+    let low = want.to_u64() - 6
+    for c in 0..3 { if got[c].to_u64() < low || got[c].to_u64() > low + 12 { return false } }
+    got[3] == 255
+}
+
+test "source sheet: the input list is taken whole or not at all" {
+    assert sheet_ids("") == .Some([])
+    assert sheet_ids("7") == .Some([7])
+    assert sheet_ids("41,3,18446744073709551615") == .Some([41, 3, 18446744073709551615])
+    assert sheet_ids("1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16") is .Some(_)
+    for bad in ["0", "1,1", "1,", ",1", "1,,2", "01", "+1", "-1", " 1", "1, 2", "x", "18446744073709551616",
+        "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17"] { assert sheet_ids(bad) is .None }
+    let long = ""
+    for _ in 0..336 { long.push("1") }
+    assert sheet_ids(long) is .None
+}
+
+test "source sheet: the size follows the number of inputs and is read before any pixel" {
+    assert sheet_height(0) == 180 && sheet_height(1) == 270 && sheet_height(4) == 270
+    assert sheet_height(5) == 360 && sheet_height(16) == 540
+    let two_rows = sht_jpeg(640, 360)
+    assert sheet_fits(two_rows.view_of(), 5) && sheet_fits(two_rows.view_of(), 8)
+    assert !sheet_fits(two_rows.view_of(), 4) && !sheet_fits(two_rows.view_of(), 9)
+    assert !sheet_fits(sht_jpeg(320, 360).view_of(), 8)
+    assert !sheet_fits(sht_jpeg(640, 630).view_of(), 16)
+    // Right size, wrong kind.
+    assert !sheet_fits(flat(640, 270, 9, 9, 9).view_of(), 4)
+    assert !sheet_fits(b"", 0) && !sheet_fits(b"not a picture", 0)
+    let heavy = two_rows.clone()
+    while heavy.len() <= SHEET_MAX_BYTES { heavy.push(0) }
+    assert !sheet_fits(heavy.view_of(), 8)
+}
+
+test "source sheet: each page gets its own cells, in order and to their edges" {
+    let jpeg = sht_jpeg(640, 450)
+    let ids: Vec<u64> = [90, 80, 70, 60, 50, 40, 30, 20, 11, 12]
+    let .Some(first) = sheet_cells(jpeg.view_of(), ids.view_of(), 0) else { assert false; return }
+    let .Some(second) = sheet_cells(jpeg.view_of(), ids.view_of(), 1) else { assert false; return }
+    assert first.len() == 8 && second.len() == 2
+    for i in 0..10 {
+        let cell = if i < 8 { first[i].clone() } else { second[i - 8].clone() }
+        assert cell.id == ids[i] && valid_png(cell.png.view_of())
+        assert dimension(cell.png.view_of(), 16) == 160 && dimension(cell.png.view_of(), 20) == 90
+        // JPEG blocks cross the rows, so stay a block away from the upper and lower edge.
+        for (x, y) in [(80u64, 45u64), (0u64, 45u64), (159u64, 45u64), (80u64, 17u64), (80u64, 72u64)] {
+            assert sht_near(cell.png, x, y, sht_shade(i))
+        }
+    }
+    let few: Vec<u64> = [1, 2]
+    let .Some(none) = sheet_cells(sht_jpeg(640, 270).view_of(), few.view_of(), 1) else { assert false; return }
+    assert none.is_empty()
+}
+
+test "source sheet: a cut off picture and wrong or repeated headers fail" {
+    let jpeg = sht_jpeg(640, 270)
+    let good = sht_headers("image/jpeg", "9", "77", "5,6")?
+    assert read_sheet(200, good, jpeg.view_of(), 0, 0) is .Picture { .. }
+    // A restarted daemon counts from one again.
+    assert read_sheet(200, good, jpeg.view_of(), 5_000, 0) is .Picture { .. }
+    assert read_sheet(200, good, jpeg.view_of(), 9, 0) is .Failed
+    assert read_sheet(200, good, jpeg.view_of()[0..40], 0, 0) is .Failed
+    for (kind, sequence, frame, ids) in [("image/png", "9", "77", "5,6"), ("image/jpeg", "0", "77", "5,6"),
+        ("image/jpeg", "x", "77", "5,6"), ("image/jpeg", "9", "", "5,6"), ("image/jpeg", "9", "77", "5,5"),
+        ("image/jpeg", "9", "77", "1,2,3,4,5")] {
+        assert read_sheet(200, sht_headers(kind, sequence, frame, ids)?, jpeg.view_of(), 0, 0) is .Failed
+    }
+    assert read_sheet(200, http.ClientHeaders.new(), jpeg.view_of(), 0, 0) is .Failed
+    let twice = good.clone()
+    twice.append("X-FreeMix-Room", "5,6")?
+    assert read_sheet(200, twice, jpeg.view_of(), 0, 0) is .Failed
+}
+
+test "source sheet: each answer of the daemon has its own result" {
+    let none = http.ClientHeaders.new()
+    assert read_sheet(204, none, b"", 0, 0) is .Waiting
+    assert read_sheet(401, none, b"", 0, 0) is .Denied && read_sheet(403, none, b"", 0, 0) is .Denied
+    assert read_sheet(404, none, b"", 0, 0) is .Unsupported
+    for status in [202u16, 302, 400, 429, 500, 503] { assert read_sheet(status, none, b"", 0, 0) is .Failed }
+}
+
+test "source sheet: one request carries the bearer and the last number" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let headers = sht_headers("image/jpeg", "8", "77", "5,6")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Target { target: "/api/monitor/room?after=7" }, 200, headers, sht_jpeg(640, 270)))
+        // Beyond the sixteenth input nothing is asked.
+        assert fetch_sheet(test_endpoint(), 7, 2) is .Unsupported && fetch_sheet(test_endpoint(), 7, std.u64.MAX) is .Unsupported
+        assert http.ClientStubCtrl.request_count() == 0
+        let .Picture { sequence, frame, cells } = fetch_sheet(test_endpoint(), 7, 0) else { assert false; return }
+        assert sequence == 8 && frame == 77 && cells.len() == 2 && cells[0].id == 5 && cells[1].id == 6
+        assert http.ClientStubCtrl.request_count() == 1
+        for req in http.ClientStubCtrl.requests() { assert req.headers.get("Authorization") == .Some("Bearer desk-test") }
+        // No route: the connection fails.
+        assert fetch_sheet(test_endpoint(), 8, 0) is .Failed
+    }
+}
+
+test "source sheet: an answer over the byte limit is not kept" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let headers = sht_headers("image/jpeg", "8", "77", "5,6")?
+        let body = sht_jpeg(640, 270)
+        while body.len() <= SHEET_MAX_BYTES { body.push(0) }
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/api/monitor/room" }, 200, headers, move body))
+        assert fetch_sheet(test_endpoint(), 0, 0) is .Failed
+    }
+}

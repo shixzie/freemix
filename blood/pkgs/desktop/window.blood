@@ -1,7 +1,7 @@
 namespace freemix.desktop
 
 @derive(Copy, Eq, Show)
-pub enum DesktopError { Unsupported, MainThreadRequired, WindowUnavailable, DiagnosticFailed, NotLive, SnapshotFailed }
+pub enum DesktopError { Unsupported, MainThreadRequired, WindowUnavailable, DiagnosticFailed, NotLive, SnapshotFailed, ViewSaveFailed }
 
 priv fn ns(value: str) -> Obj needs { AppKit } {
     let obj = AppKit.alloc(AppKit.string_class())

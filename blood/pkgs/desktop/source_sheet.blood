@@ -1,0 +1,133 @@
+namespace freemix.desktop
+
+// The shared picture of the first sixteen inputs, cut into the cells of one
+// source page. It runs on the source worker and never touches AppKit.
+//
+// The shape is the daemon's (`ROOM_*` in `pkgs/gateway/room.blood`): Preview and
+// Program side by side, then rows of four inputs.
+priv const SHEET_WIDTH: u64 = 640
+priv const SHEET_TOP: u64 = 180
+priv const SHEET_COLUMNS: u64 = 4
+priv const SHEET_CELL_WIDTH: u64 = 160
+priv const SHEET_CELL_HEIGHT: u64 = 90
+priv const SHEET_INPUTS: u64 = 16
+priv const SHEET_PAGE: u64 = 8
+priv const SHEET_MAX_PIXELS: u64 = 640 * 540
+priv const SHEET_MAX_BYTES: u64 = 1_048_576
+/// Sixteen numbers of at most twenty digits, and the commas between them.
+priv const SHEET_MAX_LIST: u64 = 335
+
+/// One input's picture. The PNG is 160 by 90, with the daemon's black bars.
+priv struct SheetCell { id: u64, png: Vec<u8> }
+
+/// Unsupported: this daemon or this page has no sheet, so use the single pictures.
+priv enum SheetResult {
+    Waiting,
+    Denied,
+    Unsupported,
+    Failed,
+    Picture { sequence: u64, frame: u64, cells: Vec<SheetCell> },
+}
+
+/// A number exactly as the daemon writes it.
+priv fn sheet_number(text: str) -> Option<u64> {
+    let n = std.num.parse_u64(text) catch { _ => return .None }
+    if "${n}" != text { return .None }
+    .Some(n)
+}
+
+/// The value of a header that was sent exactly once.
+priv fn sheet_header(headers: http.ClientHeaders, name: str) -> Option<str> {
+    let found = headers.get_all(name)
+    if found.len() != 1 { return .None }
+    .Some(found[0].clone())
+}
+
+/// The whole list, or nothing if any entry is wrong. A show without inputs has an empty one.
+priv fn sheet_ids(text: str) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    if text.is_empty() { return .Some(move out) }
+    if text.len() > SHEET_MAX_LIST { return .None }
+    for part in std.text.split(text, ",") {
+        let id = sheet_number(part)?
+        if id == 0 || out.len() == SHEET_INPUTS || out.contains(id) { return .None }
+        out.push(id)
+    }
+    .Some(move out)
+}
+
+priv fn sheet_height(count: u64) -> u64 {
+    SHEET_TOP + (count + SHEET_COLUMNS - 1) / SHEET_COLUMNS * SHEET_CELL_HEIGHT
+}
+
+/// Reads only the JPEG's header, so that a wrong size costs no pixel memory.
+priv fn sheet_fits(body: [u8], count: u64) -> bool {
+    if body.len() == 0 || body.len() > SHEET_MAX_BYTES { return false }
+    let .Some(head) = image.probe(body, image.Caps { max_pixels: SHEET_MAX_PIXELS }) else { return false }
+    head.format == .Jpeg && head.w.to_u64() == SHEET_WIDTH && head.h.to_u64() == sheet_height(count)
+}
+
+/// Cell `index` of a decoded sheet, whose size was checked.
+priv fn sheet_crop(pixels: [u8], index: u64) -> Vec<u8> {
+    let row = SHEET_CELL_WIDTH * 4
+    let left = index % SHEET_COLUMNS * row
+    let top = SHEET_TOP + index / SHEET_COLUMNS * SHEET_CELL_HEIGHT
+    let out: Vec<u8> = Vec.with_capacity(row * SHEET_CELL_HEIGHT)
+    for y in 0..SHEET_CELL_HEIGHT {
+        let at = (top + y) * SHEET_WIDTH * 4 + left
+        out.push_bytes(pixels[at..at + row])
+    }
+    move out
+}
+
+/// The cells of one page. None if the picture is not the sheet of these inputs.
+priv fn sheet_cells(body: [u8], ids: [u64], page: u64) -> Option<Vec<SheetCell>> {
+    if !sheet_fits(body, ids.len()) { return .None }
+    let picture = image.jpeg_decode(body, image.Caps { max_pixels: SHEET_MAX_PIXELS }, 8) catch { _ => return .None }
+    if picture.w.to_u64() != SHEET_WIDTH || picture.h.to_u64() != sheet_height(ids.len())
+        || picture.pixels.len() != SHEET_WIDTH * sheet_height(ids.len()) * 4 { return .None }
+    let out: Vec<SheetCell> = []
+    let first = std.num.min<u64>(page * SHEET_PAGE, ids.len())
+    let end = std.num.min<u64>(first + SHEET_PAGE, ids.len())
+    for i in first..end {
+        let cell = image.Image {
+            w: SHEET_CELL_WIDTH.to_u32(), h: SHEET_CELL_HEIGHT.to_u32(), pixels: sheet_crop(picture.pixels.view_of(), i),
+        }
+        let png = image.png_encode(cell) catch { _ => return .None }
+        out.push(SheetCell { id: ids[i], png: move png })
+    }
+    .Some(move out)
+}
+
+priv fn sheet_picture(headers: http.ClientHeaders, body: [u8], after: u64, page: u64) -> Option<SheetResult> {
+    if sheet_header(headers, "Content-Type")? != "image/jpeg" { return .None }
+    let sequence = sheet_number(sheet_header(headers, "X-FreeMix-Sequence")?)?
+    let frame = sheet_number(sheet_header(headers, "X-FreeMix-Frame")?)?
+    // The daemon numbers from one and never sends the picture that was named.
+    // A smaller number is right after a restart.
+    if sequence == 0 || sequence == after { return .None }
+    let ids = sheet_ids(sheet_header(headers, "X-FreeMix-Room")?)?
+    let cells = sheet_cells(body, ids.view_of(), page)?
+    .Some(SheetResult.Picture { sequence, frame, cells: move cells })
+}
+
+priv fn read_sheet(status: u16, headers: http.ClientHeaders, body: [u8], after: u64, page: u64) -> SheetResult {
+    match status {
+        200 => sheet_picture(headers, body, after, page) ?? SheetResult.Failed,
+        204 => .Waiting,
+        401 | 403 => .Denied,
+        404 => .Unsupported,
+        _ => .Failed,
+    }
+}
+
+/// One request for the newest sheet, unless it is number `after`; 0 asks for any.
+/// Blocks for at most the 1.5 seconds of `request`.
+priv fn fetch_sheet(endpoint: Endpoint, after: u64, page: u64) -> SheetResult needs { http.Client } {
+    if page >= SHEET_INPUTS / SHEET_PAGE { return .Unsupported }
+    // `request` refuses only a token that cannot be a bearer.
+    let plain = request(endpoint, "/api/monitor/room?after=${after}", .None) catch { _ => return .Denied }
+    let req = plain.with_max_response_bytes(SHEET_MAX_BYTES)
+    let reply = try { http.Client.execute(req)? } catch { _ => return .Failed }
+    read_sheet(reply.status, reply.headers, reply.bytes(), after, page)
+}

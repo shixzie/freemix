@@ -81,7 +81,7 @@ priv fn entries() -> Vec<Entry> {
         add_entry(mut list, "Workspace", station_name(station), "", 0, .Workspace(station))
     }
     add_entry(mut list, "Workspace", "Arrange Tools", "", 0, .Arrange)
-    add_entry(mut list, "Workspace", "Save View for This Session", "", 0, .StoreView)
+    add_entry(mut list, "Workspace", "Save View", "", 0, .StoreView)
     add_entry(mut list, "Workspace", "Recall View", "", 0, .RecallView)
     add_entry(mut list, "Workspace", "Restore Default View", "", 0, .DefaultView)
     add_entry(mut list, "Workspace", "VJ: Tap Tempo", "", 0, .TapTempo)

@@ -1,5 +1,20 @@
 namespace freemixd_main
 
+test "web room: losing a source clears exactly its cell to opaque black" {
+    let cells = RoomCells { height: 360, pixels: Vec.filled(640 * 360 * 4, 97u8) }
+    room_clear(mut cells, 160, 270, 160, 90)
+    for y in 0..360 {
+        for x in 0..640 {
+            let cleared = y >= 270 && x >= 160 && x < 320
+            let at = (y * 640 + x) * 4
+            for c in 0..4 {
+                let expected = if !cleared { 97u8 } else if c == 3 { 255u8 } else { 0u8 }
+                assert cells.pixels[at + c] == expected
+            }
+        }
+    }
+}
+
 // In memory only: a synthetic show, no device, codec process or socket.
 
 priv fn rmp_frame(width: u64, height: u64, value: u8, alpha: u8) -> freemix.types.RawVideo {
@@ -60,4 +75,42 @@ test "web room: a browser gets the machine's figures without a name of a volume,
     for name in ["/srv/people/ana", "eth0"] { rows.push(freemix.protocol.StatisticsRow { metric: "disk.free", unit: "bytes", subject: name.clone(), value: .Some(1) }) }
     let figures = room_figures(rows)
     assert figures.len() == 1 && figures[0].metric == "cpu.system"
+}
+
+/// Marks every input cell, draws once and counts the cells that were kept.
+priv fn rmp_kept(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64) -> u64 {
+    for i in 0..live.room.pixels.len() { live.room.pixels[i] = 9 }
+    let sheet = room_draw(mut live, show, project, now_ms)
+    let kept: u64 = 0
+    for i in 0..sheet.inputs.len() {
+        // Alpha is 255 in every drawn or cleared cell, whatever it shows.
+        let at = ((180 + i / 4 * 90) * 640 + i % 4 * 160) * 4 + 3
+        if sheet.picture.pixels[at] == 9 { kept += 1 }
+    }
+    kept
+}
+
+test "web room: after a pause no input keeps its old cell, and while somebody watches they take turns" {
+    let project = default_demo_project()?
+    for i in project.inputs.len()..16 {
+        let row = project.inputs[0].clone()
+        row.id = freemix.types.InputId { value: 100 + i }
+        row.name = "Extra ${i}"
+        let strip = project.input_audio_strips[0].clone()
+        strip.input = row.id
+        project.inputs.push(move row)
+        project.input_audio_strips.push(move strip)
+    }
+    let show = freemix.engine.from_project(project)?
+    let live = new_media()
+    assert room_draw(mut live, show, project, 1_000).inputs.len() == 16
+    // Two turns of eight renew all sixteen.
+    assert rmp_kept(mut live, show, project, 1_200) == 8 && live.room.turn == 8
+    assert rmp_kept(mut live, show, project, 1_400) == 8 && live.room.turn == 0
+    // The pause counts from the last drawing, not from the first.
+    assert rmp_kept(mut live, show, project, 1_400 + ROOM_OLD_MS - 1) == 8
+    let last = 1_400 + ROOM_OLD_MS - 1
+    assert rmp_kept(mut live, show, project, last + ROOM_OLD_MS) == 0
+    assert rmp_kept(mut live, show, project, last + ROOM_OLD_MS + 200) == 8
+    assert rmp_kept(mut live, show, project, 3_600_000) == 0
 }

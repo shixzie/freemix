@@ -26,6 +26,66 @@ priv fn slice_expected(x: u64, y: u64, inset: u64, turns: u64, flips: u64) -> fr
     numbered_pixel(col + 1, row + 1)
 }
 
+priv fn mask_permille(x: u64, size: u64, low: u64, high: u64) -> bool {
+    let centre = (2 * x + 1) * 1000
+    let span = 2 * size
+    centre >= low * span && (high == 1000 || centre < high * span)
+}
+
+// Independent of the renderer: turn and flip the destination cell, derive
+// its full-source pixel, then test the mask at that pixel centre.
+priv fn slice_mask_expected(x: u64, y: u64, turns: u64, flips: u64, invert: u64) -> freemix.video.Rgba8 {
+    let col = x / 2
+    let row = y / 2
+    for _ in 0..turns {
+        let old = col
+        col = row
+        row = 3 - old
+    }
+    if flips % 2 == 1 { col = 3 - col }
+    if flips >= 2 { row = 3 - row }
+    let sx = col + 1
+    let sy = row + 1
+    let inside = mask_permille(sx, 6, 200, 700) && mask_permille(sy, 6, 200, 700)
+    if inside != (invert == 1) { numbered_pixel(sx, sy) } else { freemix.video.Rgba8.transparent() }
+}
+
+priv fn check_masked_slice(frame: freemix.video.FrameBuffer, turns: u64, flips: u64, invert: u64) -> u64 fails { ProbeError } {
+    let checked: u64 = 0
+    for y in 0..8 {
+        for x in 0..8 {
+            let expected = slice_mask_expected(x, y, turns, flips, invert)
+            if frame.pixel(x.to_u32(), y.to_u32()) != .Some(expected) {
+                fail ProbeError { why: "masked slice mismatch at ${x},${y} turns=${turns} flips=${flips} invert=${invert}" }
+            }
+            checked += 1
+        }
+    }
+    checked
+}
+
+priv fn slice_mask_probe(grid: freemix.video.FrameBuffer) -> u64 fails { ProbeError } {
+    let checked: u64 = 0
+    for turns in 0..4 {
+        for flips in 0..4 {
+            let plain = freemix.live_video.OutputSlice {
+                crop: freemix.video.CropRect.new(1, 1, 4, 4)
+                corners: [(0, 0), (8, 0), (8, 8), (0, 8)]
+                turns: turns.to_u32()
+                flip_x: flips % 2 == 1
+                flip_y: flips >= 2
+            }
+            let masked = plain.with_source_mask(200, 200, 700, 700)
+            let shown = masked.render(grid, 8, 8) catch { _ => fail ProbeError { why: "masked slice refused" } }
+            checked += check_masked_slice(shown, turns, flips, 0)?
+            let inverted = plain.with_inverted_source_mask(200, 200, 700, 700)
+            let hidden = inverted.render(grid, 8, 8) catch { _ => fail ProbeError { why: "inverted masked slice refused" } }
+            checked += check_masked_slice(hidden, turns, flips, 1)?
+        }
+    }
+    checked
+}
+
 priv fn check_slice(frame: freemix.video.FrameBuffer, inset: u64, turns: u64, flips: u64) -> u64 fails { ProbeError } {
     let checked: u64 = 0
     for y in 0..8 {
@@ -78,10 +138,11 @@ priv fn slices_probe() -> str fails { ProbeError } {
             fail ProbeError { why: "slice feather mismatch at row ${y}" }
         }
     }
-    "slices frames=48 pixels=${checked} crop=4x4 turns=4 flips=4 corners=3 rgba=exact\n"
+    checked += slice_mask_probe(grid)?
+    "slices frames=80 pixels=${checked} crop=4x4 turns=4 flips=4 corners=3 rgba=exact mask=32\n"
 }
 
 test "slices diagnostic checks animated trapezoids and all orientations" {
     let args: Vec<str> = ["slices"]
-    assert diagnostic(args)? == "slices frames=48 pixels=3072 crop=4x4 turns=4 flips=4 corners=3 rgba=exact\n"
+    assert diagnostic(args)? == "slices frames=80 pixels=5120 crop=4x4 turns=4 flips=4 corners=3 rgba=exact mask=32\n"
 }

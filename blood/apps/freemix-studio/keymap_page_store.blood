@@ -9,12 +9,16 @@ priv const KEYS_LOOK_MS: u64 = 500
 
 /// `preferences` is the file of `--preferences`; without it, the usual one.
 priv fn studio_keys_file(preferences: Option<str>, vars: Vec<(str, str)>, macos: bool) -> Option<str> {
+    studio_local_file(preferences, vars, macos, KEYS_FILE_NAME)
+}
+
+priv fn studio_local_file(preferences: Option<str>, vars: Vec<(str, str)>, macos: bool, name: str) -> Option<str> {
     let env: Map<str, str> = Map.new()
     for v in vars { env.insert(v.0.clone(), v.1.clone()) }
     let .Some(prefs) = (if preferences.is_some() { preferences.clone() } else { freemix.studio.studio_preferences_path(env, false, macos) }) else { return .None }
     let slash = std.text.rfind(prefs, "/") catch { _ => return .None }
     if !prefs.starts_with("/") || slash == 0 { return .None }
-    .Some("${prefs[0..slash]}/${KEYS_FILE_NAME}")
+    .Some("${prefs[0..slash]}/${name}")
 }
 
 /// The text of the file, or "" without one.

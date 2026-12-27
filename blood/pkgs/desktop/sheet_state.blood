@@ -1,0 +1,62 @@
+namespace freemix.desktop
+
+priv const SHEET_LIFETIME: u64 = 2_000 * MS
+
+priv struct SheetState {
+    wall: bool = false
+    fallback: bool = false
+    failures: u64 = 0
+    sequence: u64 = 0
+    floor: u64 = 0
+    warm: bool = false
+    until: u64 = 0
+    pending: Vec<SheetCell> = []
+}
+
+priv fn sheet_admit(mut state: SheetState, sequence: u64, frame: u64, move cells: Vec<SheetCell>, sent: u64) {
+    if sequence <= state.sequence || frame < state.floor { return }
+    state.sequence = sequence
+    state.floor = frame
+    state.failures = 0
+    // With nine or more inputs each sheet updates eight sources in rotation.
+    // Wait through one refresh so no cell predates the new status epoch.
+    if state.warm {
+        state.warm = false
+        return
+    }
+    state.until = sent + SHEET_LIFETIME
+    state.pending = move cells
+}
+
+priv fn sheet_accept(mut bank: SourceBank, move reply: SourceReply, now: u64) {
+    let job = reply.job
+    if job.page != bank.page || job.after != .Some(bank.sheet.sequence) { return }
+    if now >= job.sent + SHEET_LIFETIME { return }
+    bank.due = reply.finished + 200 * MS
+    let .Some(result) = move reply.sheet else { return }
+    match move result {
+        .Waiting => bank.due = reply.finished + 50 * MS,
+        .Unsupported => bank.sheet.fallback = true,
+        .Denied => {
+            bank.expires = [0,0,0,0,0,0,0,0]
+            bank.sheet.pending = []
+            bank.due = reply.finished + 1_000 * MS
+        },
+        .Failed => {
+            bank.sheet.failures += 1
+            bank.sheet.fallback = bank.sheet.failures >= 3
+            bank.due = reply.finished + 1_000 * MS
+        },
+        .Picture { sequence, frame, cells } => sheet_admit(mut bank.sheet, sequence, frame, move cells, job.sent),
+    }
+}
+
+priv fn sheet_install(mut bank: SourceBank, slot: u64, picture: Obj, now: u64) needs { AppKit } {
+    if now >= bank.sheet.until || !source_available(bank, slot) { return }
+    for cell in bank.sheet.pending {
+        if cell.id != bank.inputs[slot].id { continue }
+        bank.expires[slot] = if install(picture, cell.png.view_of()) { bank.sheet.until } else { 0 }
+        return
+    }
+    bank.expires[slot] = 0
+}

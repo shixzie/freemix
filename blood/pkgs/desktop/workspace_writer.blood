@@ -1,0 +1,96 @@
+namespace freemix.desktop
+
+// One writer per window. Keep the latest explicit Save per tab, never a
+// reference to a draft that can still change before the disk is ready.
+priv struct ViewWriter {
+    jobs: std.sync.Channel<WorkspaceSave>
+    results: std.sync.Channel<Result<(), str>>
+}
+
+priv struct ViewWrites {
+    enabled: bool = false
+    busy: Option<u64> = .None
+    pending: [bool; 6] = [false,false,false,false,false,false]
+    errors: [str; 6] = ["","","","","",""]
+}
+
+priv fn view_writer() -> ViewWriter {
+    ViewWriter { jobs: std.sync.Channel.new<WorkspaceSave>(1), results: std.sync.Channel.new<Result<(), str>>(1) }
+}
+
+priv fn release_writer(move writer: ViewWriter) {
+    let ViewWriter { jobs, results } = move writer
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move results)
+}
+
+priv fn restore_views(mut work: Workspaces, storage: Option<str>) needs { std.sys.Fs } {
+    let .Some(path) = storage else { return }
+    work.writes.enabled = true
+    match workspaces_read(path) {
+        .Ok(saved) => work.saved = saved,
+        .Err(reason) => for error in mut work.writes.errors { error = reason.clone() },
+    }
+}
+
+priv fn write_views(storage: Option<str>, writer: ViewWriter) needs { std.sys.Fs } {
+    let .Some(path) = storage else { return }
+    while (try writer.jobs.recv()) is .Ok(save) {
+        let result = workspaces_save(path, save)
+        if writer.results.try_send(move result).is_err() { return }
+    }
+}
+
+priv fn finish_view_write(mut writes: ViewWrites, writer: ViewWriter) -> bool {
+    let .Some(i) = writes.busy else { return false }
+    let .Ok(result) = writer.results.try_recv() else { return false }
+    writes.busy = .None
+    writes.errors[i] = match result { .Ok(_) => "", .Err(reason) => reason.clone() }
+    true
+}
+
+priv fn advance_view_writer(mut work: Workspaces, writer: ViewWriter) -> bool {
+    if !work.writes.enabled { return false }
+    let changed = finish_view_write(mut work.writes, writer)
+    if work.writes.busy.is_some() { return changed }
+    for i in 0..STATIONS.len() {
+        if !work.writes.pending[i] { continue }
+        let .Some(preset) = work.saved[i] else { continue }
+        let save = WorkspaceSave { station: STATIONS[i], preset: preset.clone() }
+        if writer.jobs.try_send(move save).is_ok() {
+            work.writes.pending[i] = false
+            work.writes.busy = .Some(i)
+        }
+        break
+    }
+    changed
+}
+
+// Called after the worker has joined. A user can close the window in the
+// same burst as Save. Only then may the window thread finish pending writes.
+priv fn flush_views(mut work: Workspaces, writer: ViewWriter, storage: Option<str>) -> bool needs { std.sys.Fs } {
+    let .Some(path) = storage else { return true }
+    let _ = finish_view_write(mut work.writes, writer)
+    let ok = work.writes.busy.is_none()
+    for i in 0..STATIONS.len() {
+        if work.writes.pending[i] && work.saved[i] is .Some(preset) {
+            let save = WorkspaceSave { station: STATIONS[i], preset: preset.clone() }
+            if workspaces_save(path, save).is_err() { ok = false }
+        } else if work.writes.errors[i].len > 0 && work.saved[i].is_some() { ok = false }
+    }
+    ok
+}
+
+priv fn view_save_button(mut button: Tile, work: Workspaces) {
+    let i = station_index(work.active)
+    if !work.writes.enabled {
+        button.hint = "Save this preset for the current window only."
+    } else if work.writes.busy == .Some(i) || work.writes.pending[i] {
+        button.title = "Saving…"
+    } else if work.writes.errors[i].len > 0 {
+        button.title = "Save error"
+        button.ink = GOLD
+        button.hint = "${work.writes.errors[i]} · Save again to retry. Recall uses the copy in this window."
+        button.spoken = button.hint.clone()
+    }
+}

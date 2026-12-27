@@ -1,0 +1,190 @@
+namespace freemix.desktop
+
+priv const WST_PATH: str = "/home/op/FreeMix/workspaces.json"
+
+priv layer WstFullDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(.Denied, "/private/host") }
+    ..
+}
+
+// Another value in every field that is saved, different for each tab.
+priv fn wst_preset(n: u64) -> ViewPreset {
+    let preset = ViewPreset {
+        look: Look { preview: true, program: true, action_safe: false, title_safe: false, center: true, crop: n % 6, strength: 3,
+            scope: n % 5, scope_program: false, sampler: true, sample_program: false, sample_x: 9_999, sample_y: n,
+            check: n % 4, compare: false, check_program: true, split: 10_000 - n }
+        wall: WallPrefs { mode: .Quad, last: true, labels: false, meters: false, clock: false }
+    }
+    preset.order[0] = n + 1
+    preset.order[n + 1] = 0
+    preset.wall.positions[7] = n.to_u8()
+    preset.wall.positions[n] = 7
+    preset
+}
+
+priv fn wst_same(found: Option<ViewPreset>, want: ViewPreset) -> bool {
+    let .Some(got) = found else { return false }
+    got.look == want.look && got.order == want.order && got.wall == want.wall
+}
+
+priv fn wst_read() -> [Option<ViewPreset>; 6] needs { std.sys.Fs } fails { std.sys.IoError } {
+    match workspaces_read(WST_PATH) { .Ok(found) => found, .Err(why) => fail std.sys.io(.Invalid, why) }
+}
+
+priv fn wst_put(text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/home/op/FreeMix")?
+    std.sys.Fs.write_atomic(WST_PATH, std.bytes.of_str(text))?
+}
+
+// The file with one saved view, to be damaged by a test.
+priv fn wst_text() -> str {
+    let saved: [Option<ViewPreset>; 6] = [.None, .None, .None, .None, .None, .None]
+    saved[0] = .Some(ViewPreset { look: Look {} })
+    workspaces_encode(saved)
+}
+
+test "workspace store: every tab comes back after a restart, and no file means no views" {
+    provide { std.sys.MemFs } {
+        for view in wst_read()? { assert view.is_none() }
+        assert !std.sys.Fs.exists(WST_PATH)?
+        for i in 0..6 {
+            assert workspaces_save(WST_PATH, WorkspaceSave { station: STATIONS[i], preset: wst_preset(i) }) is .Ok(_)
+            let found = wst_read()?
+            for k in 0..6 {
+                if k <= i { assert wst_same(found[k], wst_preset(k)) } else { assert found[k].is_none() }
+            }
+        }
+        // Saving again changes that tab only.
+        assert workspaces_save(WST_PATH, WorkspaceSave { station: .Wall, preset: wst_preset(5) }) is .Ok(_)
+        let found = wst_read()?
+        assert wst_same(found[station_index(.Wall)], wst_preset(5)) && wst_same(found[station_index(.Color)], wst_preset(5))
+        assert wst_same(found[station_index(.Switcher)], wst_preset(0))
+        assert std.sys.Fs.exists("${WST_PATH}.lock")?
+        assert std.sys.Fs.list("/home/op/FreeMix")?.len() == 2
+    }
+}
+
+test "workspace store: each multiview layout keeps its name" {
+    for mode in [WallMode.Director, WallMode.Grid, WallMode.Quad, WallMode.Program] {
+        assert workspace_mode(workspace_mode_key(mode)) == .Some(mode)
+    }
+    assert workspace_mode("Quad").is_none() && workspace_station("Switcher").is_none()
+}
+
+test "workspace store: a comparison and the wall lock are never written" {
+    provide { std.sys.MemFs } {
+        let preset = wst_preset(2)
+        preset.look.compare = true
+        assert workspaces_save(WST_PATH, WorkspaceSave { station: .Wall, preset }) is .Ok(_)
+        let text = std.sys.Fs.read_text(WST_PATH)?
+        assert !text.contains("compare") && !text.contains("locked")
+        assert wst_same(wst_read()?[station_index(.Wall)], wst_preset(2))
+    }
+}
+
+test "workspace store: damaged and foreign files are refused and never written over" {
+    let good = wst_text()
+    let row = good[(std.text.find(good, "[") ?? 0) + 1..good.len() - 2].clone()
+    let bad: Vec<str> = [
+        "", "{", "[]", "{}", "\u{0}",
+        good[0..good.len() - 1].clone(),
+        good.replace("\"version\":1", "\"version\":2"),
+        good.replace("\"version\":1", "\"version\":1,\"more\":0"),
+        good.replace("\"split\":5000", "\"split\":5000,\"compare\":true"),
+        good.replace("\"center\":false,", ""),
+        good.replace("\"switcher\"", "\"Switcher\""),
+        good.replace("\"director\"", "\"wide\""),
+        good.replace("\"crop\":0", "\"crop\":6"),
+        good.replace("\"crop\":0", "\"crop\":-1"),
+        good.replace("\"strength\":1", "\"strength\":4"),
+        good.replace("\"scope\":0", "\"scope\":5"),
+        good.replace("\"check\":0", "\"check\":4"),
+        good.replace("\"sample_x\":5000", "\"sample_x\":10000"),
+        good.replace("\"sample_y\":5000", "\"sample_y\":10000"),
+        good.replace("\"split\":5000", "\"split\":10001"),
+        good.replace("\"order\":[0,1", "\"order\":[1,1"),
+        good.replace("\"order\":[0,1", "\"order\":[8,1"),
+        good.replace("\"order\":[0,1", "\"order\":[1"),
+        good.replace("\"order\":[0,1", "\"order\":[0,0,1"),
+        good.replace("\"positions\":[0,1", "\"positions\":[1,1"),
+        good.replace("\"positions\":[0,1", "\"positions\":[256,1"),
+        good.replace(row, "${row},${row}"),
+    ]
+    provide { std.sys.MemFs } {
+        wst_put(good)?
+        assert wst_read()?[0].is_some()
+        for text in bad {
+            // A replacement that found nothing would test nothing.
+            assert text != good
+            wst_put(text)?
+            assert workspaces_read(WST_PATH) is .Err(_)
+            assert workspaces_save(WST_PATH, WorkspaceSave { station: .Vj, preset: wst_preset(1) }) is .Err(_)
+            assert std.sys.Fs.read(WST_PATH)? == std.bytes.of_str(text)
+        }
+    }
+}
+
+test "workspace store: a file over the limit is refused, one at the limit is read" {
+    provide { std.sys.MemFs } {
+        let text = wst_text()
+        while text.len() < WORKSPACES_MAX_BYTES { text.push(" ") }
+        wst_put(text)?
+        assert wst_read()?[0].is_some()
+        text.push(" ")
+        wst_put(text)?
+        assert workspaces_read(WST_PATH) is .Err(_)
+        assert workspaces_save(WST_PATH, WorkspaceSave { station: .Vj, preset: wst_preset(1) }) is .Err(_)
+        assert std.sys.Fs.read(WST_PATH)?.len() == WORKSPACES_MAX_BYTES + 1
+    }
+}
+
+test "workspace store: links, folders and paths that are not full are refused" {
+    provide { std.sys.MemFs } {
+        wst_put(wst_text())?
+        std.sys.Fs.symlink(WST_PATH, "/home/op/link.json")?
+        let save = WorkspaceSave { station: .Vj, preset: wst_preset(1) }
+        for path in ["/home/op/link.json", "/home/op/FreeMix"] {
+            assert workspaces_read(path) is .Err(_)
+            assert workspaces_save(path, save) is .Err(_)
+        }
+        for path in ["", "workspaces.json", "/home/op/"] { assert workspaces_save(path, save) is .Err(_) }
+        assert std.sys.Fs.read_text(WST_PATH)? == wst_text()
+    }
+}
+
+test "workspace store: a view that could not be read back is not saved" {
+    provide { std.sys.MemFs } {
+        let look = wst_preset(1)
+        look.look.crop = 6
+        let order = wst_preset(1)
+        order.order[3] = order.order[4]
+        let wall = wst_preset(1)
+        wall.wall.positions[3] = 8
+        for preset in [look, order, wall] {
+            assert workspaces_save(WST_PATH, WorkspaceSave { station: .Vj, preset: preset.clone() }) is .Err(_)
+        }
+        assert !std.sys.Fs.exists(WST_PATH)?
+    }
+}
+
+test "workspace store: a disk that refuses the new file keeps the old one" {
+    provide { std.sys.MemFs } {
+        wst_put(wst_text())?
+        let result = provide { WstFullDisk } { workspaces_save(WST_PATH, WorkspaceSave { station: .Vj, preset: wst_preset(1) }) }
+        assert result is .Err(_)
+        assert std.sys.Fs.read_text(WST_PATH)? == wst_text()
+        assert std.sys.Fs.list("/home/op/FreeMix")?.len() == 2
+    }
+}
+
+test "workspace store: contention leaves another window's views intact" {
+    provide { std.sys.MemFs } {
+        wst_put(wst_text())?
+        let sibling = std.path.OsPath.from_str("${WST_PATH}.lock")
+        let lock = std.sys.Fs.open_mode_os(sibling, .ReadWriteCreateNoFollow, 0o600)?
+        defer std.sys.Fs.close_quiet(move lock)
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+        assert workspaces_save(WST_PATH, WorkspaceSave { station: .Wall, preset: wst_preset(1) }) is .Err(_)
+        assert std.sys.Fs.read_text(WST_PATH)? == wst_text()
+    }
+}
