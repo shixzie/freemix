@@ -121,6 +121,8 @@ priv fn cli_error_phrases() -> Vec<(str, str)> {
             "FreeMix no puede usar `{a}` como fuente"),
         ("cannot use font `{a}`: {b}",
             "no se puede usar la fuente `{a}`: {b}"),
+        ("the three font weights exceed the 24 MiB title preview limit",
+            "los tres pesos de la fuente superan el límite de 24 MiB de la vista previa del título"),
         ("the font was not stored as it was checked",
             "la fuente guardada no coincide con la que se comprobó"),
         ("--name needs 1 to 128 bytes without control characters",

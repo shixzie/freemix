@@ -17,7 +17,7 @@ priv const NEWSROOM_FAMILY: str = "Newsroom"
 priv const NEWSROOM_FONT_BYTES: u64 = 16 * 1024 * 1024
 
 /// A font file as it was read and checked, and the asset it becomes.
-priv struct NewsroomFont { bytes: std.bytes.Bytes, asset: freemix.persistence.AssetRef }
+priv struct NewsroomFont { bytes: std.bytes.Bytes, asset: freemix.persistence.AssetRef, face_bytes: u64 }
 
 /// `bold` is absent if one file serves every weight.
 priv struct NewsroomFonts { regular: NewsroomFont, bold: Option<NewsroomFont> }
@@ -27,14 +27,26 @@ priv fn newsroom_font(path: str) -> NewsroomFont needs { freemix.vetting.FileTri
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, NEWSROOM_FONT_BYTES) catch {
         e => fail CliFailure.domain("cannot read font `${path}` (a regular file of at most 16 MiB, not a link): ${std.text.show(e)}")
     }
-    match freemix.vetting.FileTrial.inspect("font", bytes.view_of()) {
-        .Ok(report) => if !report.taken { fail CliFailure.domain("`${path}` is not a font that FreeMix can use") }
+    let face_bytes = match freemix.vetting.FileTrial.inspect("font", bytes.view_of()) {
+        .Ok(report) => {
+            if !report.taken || report.unit != "face_bytes" || report.walked < bytes.len() || report.walked == 0 {
+                fail CliFailure.domain("`${path}` is not a font that FreeMix can use")
+            }
+            report.walked
+        }
         .Err(fault) => fail CliFailure.domain("cannot use font `${path}`: ${fault.message()}")
     }
     let asset = freemix.persistence.asset_ref_for_hash(freemix.persistence.asset_digest(bytes.view_of()), bytes.len()) catch {
         e => fail CliFailure.domain(e.message())
     }
-    NewsroomFont { bytes: move bytes, asset }
+    NewsroomFont { bytes: move bytes, asset, face_bytes }
+}
+
+// The station clock uses all three faces. A snapshot copies each face even
+// when two weights use the same file. No newsroom title uses an image.
+priv fn newsroom_fits_preview(regular: u64, bold: u64) -> bool {
+    let limit = freemix.titles.TITLE_PREVIEW_ASSET_BUDGET
+    bold <= limit && regular <= (limit - bold) / 2
 }
 
 /// Writes nothing.
@@ -47,6 +59,10 @@ priv fn newsroom_fonts(font: Option<str>, bold: Option<str>) -> Option<NewsroomF
     let regular = newsroom_font(path)?
     let heavy: Option<NewsroomFont> = .None
     if bold is .Some(other) { heavy = .Some(newsroom_font(other)?) }
+    let bold_size = if heavy is .Some(b) { b.face_bytes } else { regular.face_bytes }
+    if !newsroom_fits_preview(regular.face_bytes, bold_size) {
+        fail CliFailure.domain("the three font weights exceed the 24 MiB title preview limit")
+    }
     .Some(NewsroomFonts { regular: move regular, bold: move heavy })
 }
 

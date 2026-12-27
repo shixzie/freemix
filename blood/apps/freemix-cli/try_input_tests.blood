@@ -55,8 +55,8 @@ priv fn trial_face() -> Vec<u8> {
 
 test "foreign files: a font is taken only if its face can be read" {
     let face = trial_face()
-    assert trial_unit("font") == "glyphs"
-    assert trial_read("font", face.view_of()) == .Some(3)
+    assert trial_unit("font") == "face_bytes"
+    assert trial_read("font", face.view_of()) == .Some(face.len())
     for text in ["", "not a font", "wOFF", "wOF2"] { assert trial_read("font", std.bytes.of_str(text).view_of()) == .None }
     // Cut off within its table directory, or without the tables that the directory names.
     for len in [4u64, 12, 100] { assert trial_read("font", face.view_of()[0..len]) == .None }

@@ -178,6 +178,10 @@ priv struct Probe {
     priv denied: bool = false
 }
 
+// Paired devices have a device ID and name in place of the token's two IDs.
+@derive(std.Json)
+priv struct DeviceIdentity { pub kind: str, pub device: str, pub name: str, pub role: str }
+
 priv fn poll(endpoint: Endpoint, identify: bool) -> Probe needs { http.Client } {
     let reply = match (try execute(endpoint, "/api/status", .None)) {
         .Ok(value) => value,
@@ -189,7 +193,11 @@ priv fn poll(endpoint: Endpoint, identify: bool) -> Probe needs { http.Client } 
     let role = ""
     if identify {
         if (try execute(endpoint, "/v1/whoami", .None)) is .Ok(who) {
-            if (try who.json<freemix.api.ApiWhoAmI>()) is .Ok(me) { role = me.role.clone() }
+            if (try who.json<freemix.api.ApiWhoAmI>()) is .Ok(me) && me.kind == "token" {
+                role = me.role.clone()
+            } else if (try who.json<DeviceIdentity>()) is .Ok(device) && device.kind == "device" {
+                role = device.role.clone()
+            }
         }
     }
     Probe { status: .Some(status), role }

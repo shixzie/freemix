@@ -1,0 +1,50 @@
+namespace freemix_cli_main
+
+test "newsroom fonts: titles of a reopened bundle are drawn with the saved font" {
+    provide { NewsroomTrial("bad", .None), std.sys.MemFs } {
+        let face = trial_face()
+        let root = "/drawn.freemix"
+        std.sys.Fs.make_dir_all("/fonts")?
+        std.sys.Fs.write_atomic("/fonts/tiny.ttf", face)?
+        assert cmd_new(root, "News", true, .Some("/fonts/tiny.ttf"), .None)?.exit_code == 0
+        // From here on only the bundle can supply the face.
+        std.sys.Fs.remove("/fonts/tiny.ttf")?
+        let p = load_session(root)?.project
+        for (id, texts) in [(NEWSROOM_LOWER_THIRD, 2u64), (NEWSROOM_TICKER, 2), (NEWSROOM_STATION, 3)] {
+            let saved = newsroom_saved(p, id) ?? freemix.model.TitleInput {}
+            let .Some(design) = saved.design else { assert false; return }
+            let .Some(live) = freemix.engine.live_title_design(design) else { assert false; return }
+            assert live.fonts.len() == 3
+            let assets = freemix.titles.TitleAssets.empty()
+            for font in live.fonts {
+                // The key is `<2-char-prefix>/<sha256>`.
+                let key = freemix.persistence.asset_uri_key(font.asset_uri)?
+                assert key.len() == 67
+                let bytes = freemix.persistence.load_asset(root, key[3..67].clone())?
+                assert bytes == face
+                assets.add_font(font.family, font.weight, move bytes)?
+            }
+            let .Some(title) = freemix.engine.open_designed_title(freemix.types.InputId { value: id }, id, design, saved) else {
+                assert false
+                return
+            }
+            let scene = title.runtime.scene.clone()
+            // Eight seconds in, the ticker's text is inside its box.
+            let drawn = freemix.render.render_title_overlay_with(scene, assets, 8_000, .Hold, 1920, 1080)?
+            let fallback = freemix.render.render_title_overlay_with(scene, freemix.titles.TitleAssets.empty(), 8_000, .Hold, 1920, 1080)?
+            assert drawn.diagnostics.is_empty()
+            assert fallback.diagnostics.len() == texts
+            for note in fallback.diagnostics {
+                assert note is .FontFallback { family, .. } && family == NEWSROOM_FAMILY
+            }
+            assert drawn.video.data.len() == 1920 * 1080 * 4
+            assert drawn.video.data != fallback.video.data
+            // The saved face leaves ink: without the letters the picture is another one.
+            for element in mut scene.elements {
+                if !(element.kind is .Shape { .. }) { element.visible = false }
+            }
+            let bare = freemix.render.render_title_overlay_with(scene, assets, 8_000, .Hold, 1920, 1080)?
+            assert drawn.video.data != bare.video.data
+        }
+    }
+}

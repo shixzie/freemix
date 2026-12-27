@@ -181,6 +181,44 @@ test "overlay board: a replacement with the same number needs a new picture befo
     assert overlay_board_press(mut s, data, OB_TAKE, fresh).is_some()
 }
 
+test "overlay board: an entry marked replaced with the same number and generation needs a new picture" {
+    let data = obt_data(.Admin)
+    let s = obt_state(data)
+    let seen = ob_seen(s)
+    let rows = obt_rows(6, [2, 4, 2])
+    rows.queue[0].replaced = .Some(true)
+    data.rows = .Some(move rows)
+    overlay_board_sync(mut s, data, 1_050)
+    let fresh = ob_seen(s)
+    assert fresh.queue[0].input == seen.queue[0].input && fresh.queue[0].generation == seen.queue[0].generation && fresh.queue != seen.queue
+    // The control works, so only the outdated picture stops it.
+    assert ob_enabled(s, data, OB_REMOVE)
+    assert overlay_board_press(mut s, data, OB_REMOVE, seen).is_none() && s.flight.is_none() && s.warn && s.note.en == ob_moved_on().en
+    let .Some(sent) = overlay_board_press(mut s, data, OB_REMOVE, fresh) else { assert false; return }
+    assert sent.command.operation == .Dequeue { place: obt_place(0, 2) } && sent.revision == 6
+}
+
+test "overlay board: Off and Off Cut go on when every generation on screen changed" {
+    for tag in [OB_OFF, OB_OFF_CUT] {
+        let data = obt_data(.Operator)
+        let s = obt_state(data)
+        ob_choose_input(mut s, 2)
+        let seen = ob_seen(s)
+        let rows = obt_rows(6, [2, 4, 2])
+        let on = obt_input(1)
+        on.generation += 1
+        rows.channels[0].source = .Some(on)
+        rows.sources[1].generation += 1
+        rows.queue[0].generation += 1
+        data.rows = .Some(move rows)
+        overlay_board_sync(mut s, data, 1_050)
+        let now = ob_seen(s)
+        assert now.row != seen.row && now.generation != seen.generation && now.queue != seen.queue
+        let .Some(sent) = overlay_board_press(mut s, data, tag, seen) else { assert false; return }
+        assert sent.command.operation == .Off { cut: tag == OB_OFF_CUT } && sent.revision == 6 && !s.warn
+    }
+}
+
 test "overlay board: the end of a transition is no change to an operator" {
     let row = obt_channels(0)[0].clone()
     let coming = row.clone()

@@ -4,6 +4,9 @@ namespace freemix.titles
 // it can be drawn after the originals are gone and without holding whatever
 // lock guards them. Copying never shares: `TitleAssets` stays plain data.
 
+/// Live title preview budget shared with authors preparing a bundle.
+pub const TITLE_PREVIEW_ASSET_BUDGET: u64 = 25_165_824
+
 /// Why a scene's assets were not copied or drawn. Nothing was copied.
 @derive(Copy, Eq, Show)
 pub enum TitleSnapshotError {

@@ -1,0 +1,19 @@
+namespace freemix.desktop
+
+test "switching: paired operators can switch after a failed identity lookup" {
+    let desk = Desk { admin: Admin {} }
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        http.ClientStubCtrl.on_json(.Get, "/api/status", 200, fixture(4))
+        http.ClientStubCtrl.on_get("/v1/whoami", 503, "{}")
+        accept(mut desk, poll(test_endpoint(), true), 1, false)
+        assert desk.online && desk.role.is_empty() && !can_control(desk)
+        assert next_command(mut desk, .Cut).is_none() && desk.pending.is_none()
+    }
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        http.ClientStubCtrl.on_json(.Get, "/api/status", 200, fixture(4))
+        http.ClientStubCtrl.on_get("/v1/whoami", 200, "{\"kind\":\"device\",\"device\":\"123\",\"name\":\"Desk\",\"role\":\"operator\"}")
+        accept(mut desk, poll(test_endpoint(), true), 2, false)
+        assert desk.role == "operator" && can_control(desk)
+        assert next_command(mut desk, .Cut) == .Some(.Cut(73))
+    }
+}

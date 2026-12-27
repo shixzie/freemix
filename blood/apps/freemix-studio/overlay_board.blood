@@ -129,7 +129,8 @@ priv struct ObSeen {
     input: u64 = 0
     generation: Option<u64> = .None
     place: u64 = 0
-    queue: Vec<freemix.protocol.OverlayDeskSource> = []
+    /// Whole entries: one can be marked replaced and keep its input and generation.
+    queue: Vec<freemix.protocol.OverlayDeskInput> = []
     output: u64 = 0
 }
 
@@ -226,9 +227,8 @@ priv fn ob_generation(s: OverlayBoardState) -> Option<u64> {
 }
 
 priv fn ob_seen(s: OverlayBoardState) -> ObSeen {
-    let queue = ob_queue(s).map { row => freemix.protocol.OverlayDeskSource { input: row.input, generation: row.generation } }
     ObSeen { epoch: s.epoch, channel: s.channel, row: ob_row(s), input: s.input, generation: ob_generation(s),
-        place: s.place, queue, output: s.output }
+        place: s.place, queue: ob_queue(s), output: s.output }
 }
 
 priv fn ob_choose_place(mut s: OverlayBoardState, place: u64) {

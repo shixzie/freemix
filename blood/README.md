@@ -151,6 +151,8 @@ dist/freemix-cli new evening.freemix --newsroom --name "Evening News"
 # Supply regular files (TrueType or OpenType, up to 16 MiB each).
 # dist/freemix-cli new late.freemix --newsroom --font News.ttf --font-bold NewsBold.ttf
 # Without --font-bold the regular file supplies all three weights.
+# Each weight counts separately toward the 24 MiB title preview limit.
+# FreeMix uses the largest parsed size of each file across the three weights.
 dist/freemix-cli status evening.freemix --json
 # In Studio, edit the lower third (input 5), ticker (6) and station name (7).
 # The station title includes a UTC clock. All titles start off air. Take them

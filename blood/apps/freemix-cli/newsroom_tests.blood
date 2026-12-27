@@ -108,7 +108,7 @@ layer NewsroomTrial(bad: str, fault: Option<freemix.vetting.VetFault>): freemix.
     fn inspect(word: str, bytes: [u8]) -> Result<freemix.vetting.VetReport, freemix.vetting.VetFault> {
         let refused = word != "font" || bytes == std.bytes.of_str(bad).view_of()
         if refused && fault is .Some(f) { return .Err(f) }
-        .Ok(freemix.vetting.VetReport { bytes: bytes.len(), unit: "glyphs", walked: if refused { 0 } else { 1 }, taken: !refused })
+        .Ok(freemix.vetting.VetReport { bytes: bytes.len(), unit: "face_bytes", walked: if refused { 0 } else { bytes.len() }, taken: !refused })
     }
     fn refuse(word: str, bytes: [u8]) -> Option<freemix.vetting.VetFault> { .None }
     fn noted(word: str, place: str, mark: freemix.vetting.VetMark) -> bool { false }
@@ -170,11 +170,21 @@ test "newsroom fonts: a file that cannot be used leaves nothing behind" {
     }
 }
 
-test "newsroom fonts: sixteen mebibytes are taken and one byte more is not" {
+test "newsroom fonts: three parsed weights must fit in one preview" {
+    let third = freemix.titles.TITLE_PREVIEW_ASSET_BUDGET / 3
+    assert newsroom_fits_preview(third, third)
+    assert !newsroom_fits_preview(third, third + 1)
+    assert !newsroom_fits_preview(third + 1, third)
+    assert newsroom_fits_preview(third / 2, third * 2)
+    assert !newsroom_fits_preview(1, third * 3 + 1)
+}
+
+test "newsroom fonts: file and three-face preview limits are separate" {
     provide { NewsroomTrial("bad", .None), std.sys.MemFs } {
         let bytes: Vec<u8> = Vec.filled(NEWSROOM_FONT_BYTES, 7u8)
         std.sys.Fs.write_atomic("/most.ttf", bytes)?
         assert newsroom_font("/most.ttf")?.asset.size == NEWSROOM_FONT_BYTES
+        assert newsroom_font_refused(.Some("/most.ttf"), .None)
         bytes.push(7)
         std.sys.Fs.write_atomic("/over.ttf", bytes)?
         assert newsroom_font_refused(.Some("/over.ttf"), .None)

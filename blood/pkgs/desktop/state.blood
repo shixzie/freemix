@@ -265,7 +265,8 @@ priv fn next_command(mut desk: Desk, action: Action, source: Option<u64> = .None
         return .None
     }
     if !can_control(desk) {
-        say(mut desk, .Warn, "Not sent   ·   switcher is view-only   ·   needs Operator or Admin")
+        say(mut desk, .Warn, if desk.role.is_empty() { "Not sent   ·   checking switcher access" }
+            else { "Not sent   ·   switcher is view-only   ·   needs an operator token" })
         return .None
     }
     if desk.pending is .Some(current) {

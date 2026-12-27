@@ -2021,6 +2021,10 @@ msgctxt "cli.e607594f9052"
 msgid "cannot use font `{a}`: {b}"
 msgstr "تعذّر استخدام الخط `{a}`: {b}"
 
+msgctxt "cli.c1241ee12671"
+msgid "the three font weights exceed the 24 MiB title preview limit"
+msgstr "تتجاوز أوزان الخط الثلاثة حد معاينة العنوان البالغ 24 MiB"
+
 msgctxt "cli.f89d29702982"
 msgid "the font was not stored as it was checked"
 msgstr "لا يطابق الخط المحفوظ الخط الذي تم فحصه"

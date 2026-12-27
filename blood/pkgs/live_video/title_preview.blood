@@ -25,7 +25,7 @@ pub const MAX_TITLE_PREVIEW_WORK: u64 = 33_554_432
 pub const MAX_TITLE_PREVIEW_IMAGES: u64 = 32
 /// Pixels and font files one snapshot may copy: a full HD picture and a large
 /// CJK face. This is the longest the media lock is held for copying.
-pub const MAX_TITLE_PREVIEW_ASSET_BYTES: u64 = 25_165_824
+pub const MAX_TITLE_PREVIEW_ASSET_BYTES: u64 = freemix.titles.TITLE_PREVIEW_ASSET_BUDGET
 /// Text bytes and glyph lookups spent choosing faces under the media lock.
 pub const MAX_TITLE_PREVIEW_LOOKUPS: u64 = 65_536
 pub const MAX_TITLE_PREVIEW_WARNINGS: u64 = 32
