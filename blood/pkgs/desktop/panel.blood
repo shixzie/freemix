@@ -218,7 +218,7 @@ priv fn pairing_link(admin: Admin) -> Option<str> {
 // Panel rectangle and visible device rows for this window size.
 priv fn panel_area(area: Rect) -> Rect {
     let base = 104.0 + bank_height(area.h) + 40.0 + 62.0
-    box_at(18.0, base, (area.w - 48.0) / 2.0, area.h - base - 52.0)
+    box_at(18.0, base, (area.w - 48.0) / 2.0, area.h - base - 52.0 - TAB_HEIGHT)
 }
 
 priv fn panel_rows(area: Rect) -> u64 {

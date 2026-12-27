@@ -30,6 +30,7 @@ priv struct Desk {
     priv program_image: bool = false
     priv levels: Option<Levels> = .None
     priv look: Look = Look {}
+    priv work: Workspaces = Workspaces {}
     priv sample: Option<Sample> = .None
     // Where the comparison reference came from; empty without one.
     priv held: str = ""

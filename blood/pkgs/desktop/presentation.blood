@@ -110,9 +110,9 @@ priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
     let w = area.w - 36.0
     let half = (w - 12.0) / 2.0
     let col = (w - 7.0 * 6.0) / 8.0
-    let h = area.h
+    let h = area.h - TAB_HEIGHT
     let live = desk.online
-    let bank = bank_height(h)
+    let bank = bank_height(area.h)
     let transport = 104.0 + bank + 40.0
     let base = transport + 62.0
     for i in 0..2 {
@@ -174,10 +174,11 @@ priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
     for slot in 0..8 {
         let cx = 18.0 + slot.to_f64() * (col + 6.0)
         tiles.push(bank_tile(desk, slot, box_at(cx, 104.0, col, bank)))
-        tiles.push(overlay_tile(desk, (slot + 1).to_u8(), box_at(cx, 44.0, col, 34.0)))
+        tiles.push(work_tool(desk, slot, box_at(cx, 44.0, col, 34.0)))
     }
     tiles.push(tile(box_at(18.0, 81.0, w, 19.0), .Idle,
-        if desk.look.sampler { sample_text(desk) } else if desk.look.check > 0 || desk.look.compare { check_text(desk) } else { "OVERLAYS   ·   Shift + 1–8 puts the Preview source on air, or clears it" },
+        if desk.work.arranging { "ARRANGE   ·   Select two tools below to swap them, then choose Done. Keyboard shortcuts stay the same." }
+        else if desk.look.sampler { sample_text(desk) } else if desk.look.check > 0 || desk.look.compare { check_text(desk) } else { work_caption(desk.work.active) },
         "", CANVAS, if desk.look.sampler || desk.look.check > 0 || desk.look.compare { WHITE } else { DIM }, 11.0))
     let footer = if desk.pending is .Some(command) && desk.now > desk.sent_at + 150_000_000 {
         "Sending ${describe(command)}…"
@@ -189,6 +190,7 @@ priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
     look_tiles(mut tiles, desk.look, false, 18.0 + half - 3.0, h - 84.0)
     look_tiles(mut tiles, desk.look, true, 18.0 + half * 2.0 + 9.0, h - 84.0)
     check_tiles(mut tiles, desk, w - 100.0, nav)
+    work_tabs(mut tiles, desk.work, w, h)
     panel_layout(mut tiles, desk, area)
     tiles
 }

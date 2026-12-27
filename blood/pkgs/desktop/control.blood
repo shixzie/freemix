@@ -2,6 +2,8 @@ namespace freemix.desktop
 
 @derive(Copy, Eq, Show)
 priv enum Action {
+    Workspace(Station), StoreView, RecallView, DefaultView, TransitionStyle(u64), Arrange, SwapTool(Station, u64),
+    TapTempo, UseBeat,
     Idle, Quit, Minimize, FullScreen, Hide, Refresh, Clear, Previous, Next, Speed, Style,
     Select(u64), Cut, Mix, Black, Record, Stream, Overlay(u8),
     // Only what this window shows. See look_action.

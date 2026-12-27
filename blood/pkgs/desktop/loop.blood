@@ -351,6 +351,12 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         for action in take_choices(menu) { actions.push(action) }
         let rows = panel_rows(area)
         for action in actions {
+            if action == .TapTempo { desk.now = std.sys.Clock.now() }
+            if workspace_action(mut desk, action) {
+                changed = true
+                ticked = false
+                continue
+            }
             if compare_action(mut desk, mut reference, traffic, action) {
                 changed = true
                 continue
@@ -452,7 +458,7 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
             let next_marks = look_marks(desk.look, pictures)
             paint_marks(canvas, marks, next_marks)
             marks = move next_marks
-            tick_menu(mut menu, desk.look)
+            tick_menu(mut menu, desk.look, desk.work)
             ticked = true
         }
         let over = if !traffic.veil.shown { no_box() } else if traffic.veil.program { pictures.program } else { pictures.preview }

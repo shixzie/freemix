@@ -77,6 +77,15 @@ priv fn entries() -> Vec<Entry> {
     add_entry(mut list, "Window", "Minimize", "m", cmd, .Minimize)
     add_entry(mut list, "Window", "Enter or Leave Full Screen", "f", cmd | 0x40000, .FullScreen)
     add_entry(mut list, "Window", "Refresh", "r", 0, .Refresh)
+    for station in STATIONS {
+        add_entry(mut list, "Workspace", station_name(station), "", 0, .Workspace(station))
+    }
+    add_entry(mut list, "Workspace", "Arrange Tools", "", 0, .Arrange)
+    add_entry(mut list, "Workspace", "Save View for This Session", "", 0, .StoreView)
+    add_entry(mut list, "Workspace", "Recall View", "", 0, .RecallView)
+    add_entry(mut list, "Workspace", "Restore Default View", "", 0, .DefaultView)
+    add_entry(mut list, "Workspace", "VJ: Tap Tempo", "", 0, .TapTempo)
+    add_entry(mut list, "Workspace", "VJ: Set One-Beat Transition", "", 0, .UseBeat)
     list
 }
 
@@ -127,9 +136,13 @@ priv fn build_menu() -> Menu needs { AppKit } {
 }
 
 // Check marks follow the state however it was changed.
-priv fn tick_menu(mut menu: Menu, look: Look) needs { AppKit } {
+priv fn tick_menu(mut menu: Menu, look: Look, work: Workspaces) needs { AppKit } {
     for i in 0..menu.entries.len() {
-        let on = checked(look, menu.entries[i].action)
+        let on = match menu.entries[i].action {
+            .Workspace(station) => station == work.active
+            .Arrange => work.arranging
+            other => checked(look, other)
+        }
         if on == menu.ticks[i] { continue }
         menu.ticks[i] = on
         AppKit.set_state(menu.items[i], if on { 1 } else { 0 })

@@ -151,6 +151,11 @@ dist/freemix-cli render studio.freemix program.ppm --width 640 --height 360
 dist/freemix-studio --demo
 FREEMIX_OPERATOR_TOKEN=... dist/freemix-studio --url http://127.0.0.1:19090 --once status   # needs a running daemon, see below
 dist/freemix-studio --help
+# --window: Switcher, Editor, VJ, Mapping and Color share the same live transport.
+# Arrange swaps two bottom-row tools. Save view and Recall keep one preset per
+# tab in this window until it closes. Default resets the tab without erasing it.
+# Editor and Mapping adjust monitor guides only. VJ: tap 30–240 BPM, then
+# click the BPM to set a one-beat transition. F executes the transition.
 
 # freemix-capture-node — capture node, broker wire, camera/audio routing
 dist/freemix-capture-node --help

@@ -1,0 +1,88 @@
+namespace freemix.desktop
+
+test "workspace: VJ taps average four intervals and applying a beat cannot change a queued transition" {
+    let desk = online(8)
+    assert workspace_action(mut desk, .Workspace(.Vj))
+    for ms in [0u64, 100, 500, 900, 1300, 1700, 2100] {
+        desk.now = ms * MS
+        assert workspace_action(mut desk, .TapTempo)
+    }
+    assert desk.work.tempo.beat_ms == 400 && desk.speed == 500
+    desk.follow = .Some(.Mix)
+    assert workspace_action(mut desk, .UseBeat) && desk.speed == 500
+    desk.follow = .None
+    assert workspace_action(mut desk, .UseBeat) && desk.speed == 400
+    assert desk.pending.is_none() && next_command(mut desk, .Mix) == .Some(.Mix(0, 400))
+    desk.now = 4101 * MS
+    assert workspace_action(mut desk, .TapTempo) && desk.work.tempo.beat_ms == 0
+    assert workspace_action(mut desk, .UseBeat) && desk.speed == 400
+}
+
+test "workspace: arranging live overlays never fires one, and recall restores both tools and guides" {
+    let desk = online(8)
+    let r = box_at(18.0, 44.0, 92.0, 34.0)
+    assert workspace_action(mut desk, .Arrange)
+    assert work_tool(desk, 0, r).action == .SwapTool(.Switcher, 0)
+    assert workspace_action(mut desk, work_tool(desk, 0, r).action)
+    assert workspace_action(mut desk, work_tool(desk, 7, r).action)
+    assert look_action(mut desk.look, .Crop(3))
+    assert workspace_action(mut desk, .StoreView)
+    assert !desk.work.arranging && work_tool(desk, 0, r).action == .Overlay(8)
+    assert workspace_action(mut desk, .DefaultView)
+    assert desk.look == Look {} && work_tool(desk, 0, r).action == .Overlay(1)
+    assert workspace_action(mut desk, .RecallView)
+    assert desk.look.crop == 3 && work_tool(desk, 7, r).action == .Overlay(1)
+    assert desk.pending.is_none() && desk.follow.is_none()
+    assert shortcut(18, 0x20000, false) == .Overlay(1)
+}
+
+test "workspace: drafts and presets stay local and leave queued takes intact" {
+    let desk = online(8)
+    desk.follow = .Some(.Mix)
+    desk.confirm = .Some(.Record)
+    assert workspace_action(mut desk, .Workspace(.Editor))
+    assert desk.confirm.is_none() && desk.look.preview && !desk.look.program
+    desk.held = "Preview"
+    desk.look.compare = true
+    assert workspace_action(mut desk, .StoreView)
+    assert workspace_action(mut desk, .Workspace(.Mapping))
+    assert desk.look.center && desk.look.program && !desk.look.compare
+    assert workspace_action(mut desk, .RecallView) && desk.look.crop == 5
+    desk.held = ""
+    assert workspace_action(mut desk, .Workspace(.Editor))
+    assert !desk.look.compare
+    assert workspace_action(mut desk, .RecallView) && !desk.look.compare
+    assert workspace_action(mut desk, .Workspace(.Vj))
+    assert workspace_action(mut desk, .TransitionStyle(3))
+    assert desk.style == 0 && desk.follow == .Some(.Mix)
+    desk.follow = .None
+    assert workspace_action(mut desk, .TransitionStyle(3)) && desk.style == 3
+    assert workspace_action(mut desk, .Workspace(.Color)) && desk.look.scope == 1
+    assert workspace_action(mut desk, .TransitionStyle(4)) && desk.style == 3
+    assert workspace_action(mut desk, .Workspace(.Switcher)) && desk.look == Look {}
+}
+
+test "workspace: every tab keeps the live controls and all tool targets reachable" {
+    let desk = online(8)
+    for size in [Size { w: 800.0, h: 560.0 }, Size { w: 1180.0, h: 760.0 }, Size { w: 2560.0, h: 1440.0 }] {
+        let area = box_at(0.0, 0.0, size.w, size.h)
+        let base = layout(desk, area)
+        for station in STATIONS {
+            assert workspace_action(mut desk, .Workspace(station))
+            let tiles = layout(desk, area)
+            assert tiles.len() == base.len() && tiles[1].rect == panel_area(area)
+            let tabs = 0u64
+            for i in 0..tiles.len() {
+                let item = tiles[i]
+                let r = item.rect
+                if r.w == 0.0 { continue }
+                if item.action is .Workspace(_) { tabs += 1 }
+                if r.y >= 104.0 && r.y < area.h - TAB_HEIGHT {
+                    assert r == base[i].rect && item.action == base[i].action
+                }
+                assert hit(tiles, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }) == item.action
+            }
+            assert tabs == 5
+        }
+    }
+}
