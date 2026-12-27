@@ -56,7 +56,11 @@ priv fn last_page(desk: Desk) -> u64 {
     0
 }
 
-priv fn can_control(desk: Desk) -> bool { desk.online && desk.role != "viewer" }
+// Status can arrive before the console knows which controls to enable.
+priv fn can_control(desk: Desk) -> bool {
+    let .Some(role) = freemix.protocol.Role.from_token(desk.role) else { return false }
+    desk.online && role.allows_transition()
+}
 
 // 0.5, 1, 2, 4, then every 5 seconds. A rejected token goes straight to the slow rate.
 priv fn retry_delay(attempts: u64, denied: bool) -> u64 {
@@ -261,7 +265,7 @@ priv fn next_command(mut desk: Desk, action: Action, source: Option<u64> = .None
         return .None
     }
     if !can_control(desk) {
-        say(mut desk, .Warn, "Not sent   ·   this token is view-only")
+        say(mut desk, .Warn, "Not sent   ·   switcher is view-only   ·   needs Operator or Admin")
         return .None
     }
     if desk.pending is .Some(current) {
@@ -371,7 +375,7 @@ priv fn operating(desk: Desk) -> str {
         return "OFFLINE   ·   ${desk.link}   ·   ${next}"
     }
     let .Some(status) = desk.status else { return "" }
-    let view = if desk.role == "viewer" { "   ·   VIEW ONLY" } else { "" }
+    let view = if can_control(desk) { "" } else { "   ·   VIEW ONLY" }
     let den = if status.frame_rate_den > 0 { status.frame_rate_den } else { 1 }
     let cents = status.frame_rate_num * 100 / den
     let part = cents % 100
