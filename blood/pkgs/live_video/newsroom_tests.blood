@@ -1,0 +1,45 @@
+namespace freemix.live_video
+
+test "newsroom: lower third and ticker key independently over Program while the clean feed stays clean" {
+    let (show, project) = out_rig([(.Program, .All), (.Program, .Clean),
+        (.Program, .Channels { channels: [1] }), (.Program, .Channels { channels: [2] })])
+    let cache = Cache.new()
+    let presets = [freemix.titles.TitlePreset.LowerThird, .NewsTicker]
+    for i in 0..2 {
+        let n = i + 1
+        let id = freemix.switcher.input(n + 1)
+        let design = presets[i].design(freemix.titles.TemplateId.new(n), presets[i].label(), 320, 180)?
+        let runtime = freemix.titles.TitleRuntime.load(design.compile()?, freemix.titles.TitleId.new(n))?
+        runtime.take_air()
+        let _ = runtime.advance(1500)
+        show.inputs[n].source = .Title
+        show.titles.push(freemix.engine.ShowTitle { input: id, runtime, template_id: n, on_air_channel: .Some(n.to_u8()) })
+        show.switcher.overlays[i].take(id)
+    }
+    let all = render_output(mut cache, show, project, [], oid(1), 320, 180)?
+    let clean = render_output(mut cache, show, project, [], oid(2), 320, 180)?
+    let lower = render_output(mut cache, show, project, [], oid(3), 320, 180)?
+    let ticker = render_output(mut cache, show, project, [], oid(4), 320, 180)?
+    // Compare every pixel against its isolated key, including the gap between bands.
+    let lower_pixels = 0u64
+    let ticker_pixels = 0u64
+    for y in 0..180 {
+        for x in 0..320 {
+            let base = rgb(clean, x, y)
+            assert base == (0u8, 0u8, 0u8)
+            let a = rgb(lower, x, y)
+            let b = rgb(ticker, x, y)
+            if a != base { lower_pixels += 1 }
+            if b != base { ticker_pixels += 1 }
+            assert a == base || b == base
+            assert rgb(all, x, y) == (if a == base { b } else { a })
+        }
+    }
+    assert lower_pixels > 1000 && ticker_pixels > 1000
+    show.switcher.overlays[0].off()
+    show.titles[0].on_air_channel = .None
+    assert render_output(mut cache, show, project, [], oid(1), 320, 180)?.data == ticker.data
+    show.switcher.overlays[1].off()
+    show.titles[1].on_air_channel = .None
+    assert render_output(mut cache, show, project, [], oid(1), 320, 180)?.data == clean.data
+}

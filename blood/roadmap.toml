@@ -617,8 +617,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "exercised"
-evidence = ["freemix.switcher#overlays take, update, configure, off retention, and inclusion", "freemix.engine#overlay take, queue, next, off and configure", "freemix.live_video#motion overlays reveal by source coordinates, stacking channels in numeric order"]
-gap = "Expose all channel settings and queues in Studio."
+evidence = ["freemix.switcher#overlays take, update, configure, off retention, and inclusion", "freemix.engine#overlay take, queue, next, off and configure", "freemix.live_video#motion overlays reveal by source coordinates, stacking channels in numeric order", "freemix.live_video#newsroom: lower third and ticker key independently over Program while the clean feed stays clean", "freemix.live_video#output: overlay policies choose channels without leaking Main keys onto secondary mixes", "freemix-studio#overlay board: each control makes exactly its command with the generation on screen", "freemix-studio#overlay board: a full queue has pages and takes no more", "freemix-studio#overlay board: settings wait for Save, each half is saved apart, and playing goes on"]
+gap = "Studio has a channel settings and queue board. Verify an operator can run it during a live show, including concurrent title updates, per-output inclusion and clean feeds on physical displays."
 capability = "Eight overlay channels"
 acceptance = "Independent source, transition, duration, position/border preset, queue, on/off, and per-output inclusion"
 [features.contract]
@@ -725,8 +725,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "exercised"
-evidence = ["freemix.control#multiview: edit two slots under role checks, replay, undo and restore the saved grid", "freemix.live_video#multiview: chosen meters follow measured levels by input, then labels and clock draw", "freemix.live_video#wall label: project faces spell names the bitmap face cannot", "freemixd#multiview: the authority resolves clicks against committed cells and withdraws cached pictures on edits", "freemix.studio_admin#wall: one picture is outstanding, parts are strict and failures back off"]
-gap = "Add visual meter selection and verify two walls on physical displays and touch devices."
+evidence = ["freemix.control#multiview: edit two slots under role checks, replay, undo and restore the saved grid", "freemix.live_video#multiview: chosen meters follow measured levels by input, then labels and clock draw", "freemix.live_video#wall label: project faces spell names the bitmap face cannot", "freemixd#multiview: the authority resolves clicks against committed cells and withdraws cached pictures on edits", "freemix.studio_admin#wall: one picture is outstanding, parts are strict and failures back off", "freemix-studio#wall meters: swapped sources take their choices along through the duplicate in between", "freemix.desktop#wall: all modes reserve tabs and keep source, monitor and footer hit targets separate", "freemix.desktop#wall: swapping and recalling a monitor layout leaves the show and transport alone", "freemix.desktop#wall meters: sparse bank readings follow source IDs and page, with distinct RMS and peak"]
+gap = "The saved grid editor includes per-cell meters. The local Director, Grid, Quad and Program layouts use rotating source stills and session presets. Verify two simultaneous walls on physical displays, touch selection and sustained refresh under load."
 capability = "Two independent multiviews"
 acceptance = "Each selects Mix, layout/order, Program/Preview/inputs, labels, tally, clocks, chosen audio meters, inputs-only or single-input confidence mode, and click/touch-to-Preview"
 [features.contract]
