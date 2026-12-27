@@ -54,6 +54,7 @@ priv fn build_camera_window() -> CameraWindow needs { OutputKit, StudioWords } f
         fail OutputsError.WindowUnavailable
     }
     OutputKit.release_on_close(win, false)
+    studio_board_appearance(win)
     OutputKit.title(win, words("FreeMix Studio • PTZ cameras"))
     let root = OutputKit.content(win)
     let picks = OutputKit.array(OutputKit.array_class())

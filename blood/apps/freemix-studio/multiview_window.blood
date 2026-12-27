@@ -140,6 +140,7 @@ priv fn build_wall(lang: freemix.ui.GuideLanguage) -> WallBoard needs { OutputKi
         fail OutputsError.WindowUnavailable
     }
     OutputKit.release_on_close(win, false)
+    studio_board_appearance(win)
     OutputKit.title(win, words("FreeMix Studio Multiview"))
     let root = OutputKit.content(win)
     let picks = OutputKit.array(OutputKit.array_class())
@@ -161,6 +162,7 @@ priv fn build_wall(lang: freemix.ui.GuideLanguage) -> WallBoard needs { OutputKi
         "Marca una celda para ver sus medidores de audio. ⌥⌘1–9: celdas 1–9."))
     let _ = wall_text(root, 20.0, 498.0, 50.0, wall_say(lang, "Name", "Nombre"))
     let name = OutputKit.autorelease(OutputKit.with_frame(OutputKit.alloc(OutputKit.field_class()), spot(72.0, 496.0, 270.0, 22.0, WALL_H)))
+    studio_control_font(name, .Field)
     OutputKit.speak(name, words(wall_say(lang, "Multiview name", "Nombre del multiview")))
     OutputKit.add(root, name)
     let sizes = ["1", "2", "3", "4"].to_vec()

@@ -46,6 +46,7 @@ priv fn build_project_picker() -> ProjectPickerWindow needs { OutputKit, StudioW
         fail OutputsError.WindowUnavailable
     }
     OutputKit.release_on_close(win, false)
+    studio_board_appearance(win)
     OutputKit.title(win, words("FreeMix Studio"))
     let root = OutputKit.content(win)
     let picks = OutputKit.array(OutputKit.array_class())
