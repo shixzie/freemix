@@ -135,7 +135,11 @@ priv fn graphics_recovery(mut tiles: Vec<Tile>, start: u64, area: Rect, view: Gr
     let ink = if view.warn { GOLD } else { DIM }
     if view.doubt is .Some(doubt) {
         let token = doubt.token
-        text = "Unconfirmed · Key ${doubt.channel} · ${doubt.what} · ${doubt.text}"
+        text = "Unconfirmed · Key ${doubt.channel} · ${doubt.what}"
+        if view.earlier > 0 { text.push(" · ${view.earlier} earlier") }
+        if view.forgotten > 0 { text.push(" · ${view.forgotten} no longer listed") }
+        if view.flight is .Some(active) { text = "Sending on key ${active.channel} · ${text}" }
+        text.push(" · ${doubt.text}")
         ink = GOLD
         tiles[start + 1] = graphics_command(graphics_repeat_box(area), graphics_action(view, .Repeat { token }),
             "Repeat", .Danger, view.repeat, "Send ${doubt.what} again on key ${doubt.channel}. It may already have run.")

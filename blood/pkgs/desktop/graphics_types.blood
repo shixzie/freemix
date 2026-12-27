@@ -70,6 +70,8 @@ pub struct GraphicsView {
     pub message: str = ""
     pub warn: bool = false
     pub closing: bool = false
+    pub earlier: u64 = 0
+    pub forgotten: u64 = 0
     pub channel: u8 = 1
     pub channels: Vec<GraphicsChannel> = []
     pub sources: Vec<GraphicsSource> = []

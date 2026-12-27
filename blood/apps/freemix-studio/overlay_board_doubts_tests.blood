@@ -1,0 +1,195 @@
+namespace freemix_studio_main
+
+// Several changes in doubt at once. Uses the `obt_*` helpers of
+// overlay_board_tests.blood.
+
+// Channels 1 and 2 are on, so that each can be taken off.
+priv fn obd_data() -> OverlayBoardData {
+    let data = obt_data(.Operator)
+    let rows = obt_rows(5, [])
+    rows.channels[1].source = .Some(obt_input(4))
+    rows.channels[1].air = .On
+    data.rows = .Some(rows)
+    data
+}
+
+// The page reads the queue of the channel it shows.
+priv fn obd_go(mut s: OverlayBoardState, mut data: OverlayBoardData, channel: u8) {
+    let .Some(old) = data.rows else { return }
+    let rows = old.clone()
+    rows.channel = channel
+    data.rows = .Some(rows)
+    ob_choose_channel(mut s, channel)
+    overlay_board_sync(mut s, data, s.now_ms)
+}
+
+priv fn obd_token(s: OverlayBoardState) -> u64 { if s.doubt is .Some(doubt) { doubt.operation.token } else { 0 } }
+
+test "overlay doubts: a recovered command needs its own close warning" {
+    let m = OverlayBoardMount { data: obd_data() }
+    m.state = obt_state(m.data)
+    assert obd_two(mut m.state, mut m.data)
+    assert overlay_board_keep_open(mut m, 1_000_000_000)
+    let _ = obt_press(mut m.state, m.data, OB_DISMISS)
+    assert obd_token(m.state) == 1 && overlay_board_keep_open(mut m, 1_100_000_000)
+    assert !overlay_board_keep_open(mut m, 1_200_000_000)
+}
+
+test "overlay doubts: the worker remembers the first wire revision across a later Off" {
+    let r = obl_open(.Operator)?
+    overlay_board_commit(mut r.link, obl_batch(6, "mixer_changed"))
+    r.revision = 6
+    obl_press(mut r, OB_NEXT)
+    let (id, key, revision) = obl_command(obl_run(mut r))
+    assert revision == 6
+    overlay_board_lost(mut r.link, false, ob_text("Offline.", "Sin conexión."))
+    assert obl_run(mut r).is_empty()
+    overlay_board_connected(mut r.link, td_server(), 7, .Operator)
+    r.revision = 7
+    assert obl_run(mut r).is_empty() && r.page.state.doubt.is_some()
+    obl_press(mut r, OB_OFF)
+    let (off, _, later) = obl_command(obl_run(mut r))
+    assert later == 7 && obl_accept(mut r, off, 8)
+    r.revision = 8
+    r.rows.channels[0].air = .Off
+    overlay_board_commit(mut r.link, obl_batch(8, "overlay_changed"))
+    assert obl_run(mut r).is_empty() && r.page.state.doubt.is_some() && r.page.data.current
+    assert r.link.first.len() == 2 && ob_enabled(r.page.state, r.page.data, OB_REPEAT)
+    obl_press(mut r, OB_REPEAT)
+    let again = obl_command(obl_run(mut r))
+    assert again.0 != id && again.1 == key && again.2 == revision
+}
+
+// Presses and never hears what became of it. The token, or 0.
+priv fn obd_lose(mut s: OverlayBoardState, data: OverlayBoardData, tag: i64) -> u64 {
+    let .Some(sent) = obt_press(mut s, data, tag) else { return 0 }
+    if overlay_board_answer(mut s, sent.token, .Unknown) { sent.token } else { 0 }
+}
+
+// Take on channel 1, then Off on channel 2, both in doubt.
+priv fn obd_two(mut s: OverlayBoardState, mut data: OverlayBoardData) -> bool {
+    ob_choose_input(mut s, 2)
+    let take = obd_lose(mut s, data, OB_TAKE)
+    obd_go(mut s, mut data, 2)
+    let off = obd_lose(mut s, data, OB_OFF)
+    take == 1 && off == 2 && obd_token(s) == 2 && s.deferred.len() == 1
+}
+
+test "overlay doubts: an uncertain Off on another channel keeps the Take, which returns when Off is confirmed" {
+    let data = obd_data()
+    let s = obt_state(data)
+    assert obd_two(mut s, mut data)
+    assert ob_hint(s, data).en.contains("Off, channel 2") && ob_hint(s, data).en.contains("Earlier changes in doubt: 1.")
+    let .Some(off) = obt_press(mut s, data, OB_REPEAT) else { assert false; return }
+    assert off.again && off.token == 2 && off.command.operation is .Off { .. } && s.deferred.len() == 1 && overlay_board_unsaved(s)
+    assert overlay_board_answer(mut s, 2, .Accepted { revision: 6 })
+    // It is only shown again. Nothing was sent by itself.
+    assert s.flight.is_none() && obd_token(s) == 1 && s.deferred.is_empty() && !ob_enabled(s, data, OB_TAKE)
+    assert ob_hint(s, data).en.contains("Take, channel 1")
+    let .Some(take) = obt_press(mut s, data, OB_REPEAT) else { assert false; return }
+    assert take.again && take.token == 1 && take.revision == 5 && take.command.channel.number == 1
+    assert take.command.operation == .Take { source: obt_source(2), cut: false }
+    assert overlay_board_answer(mut s, 1, .Accepted { revision: 7 }) && s.doubt.is_none() && !overlay_board_unsaved(s)
+}
+
+test "overlay doubts: Dismiss drops only the one that was on screen" {
+    let data = obd_data()
+    let s = obt_state(data)
+    assert obd_two(mut s, mut data)
+    let seen = ob_seen(s)
+    assert overlay_board_press(mut s, data, OB_DISMISS, seen).is_none() && obd_token(s) == 1 && s.flight.is_none()
+    // The second press of a double click was meant for the one that is gone.
+    for tag in [OB_DISMISS, OB_REPEAT] {
+        assert overlay_board_press(mut s, data, tag, seen).is_none() && obd_token(s) == 1 && s.warn && s.note.en == ob_other_doubt().en
+    }
+    assert obt_press(mut s, data, OB_DISMISS).is_none() && s.doubt.is_none() && !overlay_board_unsaved(s)
+}
+
+test "overlay doubts: a first Off that is answered leaves the earlier doubt alone" {
+    let outcomes: Vec<OverlayBoardOutcome> = [.Accepted { revision: 6 }, .Stale, .Refused { issue: "resource_exhausted" }, .Unsent]
+    for outcome in outcomes {
+        let data = obd_data()
+        let s = obt_state(data)
+        ob_choose_input(mut s, 2)
+        assert obd_lose(mut s, data, OB_TAKE) == 1
+        obd_go(mut s, mut data, 2)
+        let .Some(off) = obt_press(mut s, data, OB_OFF) else { assert false; return }
+        assert overlay_board_answer(mut s, off.token, outcome) && obd_token(s) == 1 && s.deferred.is_empty() && s.flight.is_none()
+    }
+}
+
+test "overlay doubts: a repeat that settles nothing stays in front with its token" {
+    let outcomes: Vec<OverlayBoardOutcome> = [.Unknown, .Unsent, .Refused { issue: "resource_exhausted" }]
+    for outcome in outcomes {
+        let data = obd_data()
+        let s = obt_state(data)
+        assert obd_two(mut s, mut data)
+        assert obt_press(mut s, data, OB_REPEAT).is_some()
+        assert overlay_board_answer(mut s, 2, outcome) && obd_token(s) == 2 && s.deferred.len() == 1 && s.deferred[0].operation.token == 1
+    }
+}
+
+test "overlay doubts: a break and a wait without end keep the earlier doubt too" {
+    let data = obd_data()
+    let s = obt_state(data)
+    ob_choose_input(mut s, 2)
+    assert obd_lose(mut s, data, OB_TAKE) == 1
+    obd_go(mut s, mut data, 2)
+    assert obt_press(mut s, data, OB_OFF).is_some()
+    overlay_board_sync(mut s, data, 1_000 + OB_WAIT_MS)
+    assert obd_token(s) == 2 && s.deferred.len() == 1
+    assert obt_press(mut s, data, OB_REPEAT).is_some()
+    data.epoch = 2
+    overlay_board_sync(mut s, data, 1_050 + OB_WAIT_MS)
+    assert s.flight.is_none() && obd_token(s) == 2 && s.deferred.len() == 1
+}
+
+test "overlay doubts: a later Off on the same channel takes the place of the earlier Off only" {
+    let data = obd_data()
+    let s = obt_state(data)
+    assert obd_two(mut s, mut data)
+    assert obd_lose(mut s, data, OB_OFF_CUT) == 3 && s.deferred.len() == 1 && s.deferred[0].operation.token == 1
+    // An Off never takes the place of a Take, not even on its channel.
+    obd_go(mut s, mut data, 1)
+    assert obd_lose(mut s, data, OB_OFF) == 4 && s.deferred.len() == 2
+    assert s.deferred[0].operation.token == 1 && s.deferred[1].operation.token == 3 && s.forgotten == 0
+}
+
+test "overlay doubts: a role that may not play can dismiss each, and one that may not read keeps none" {
+    let data = obd_data()
+    let s = obt_state(data)
+    assert obd_two(mut s, mut data)
+    data.role = .Some(.Graphics)
+    overlay_board_sync(mut s, data, 1_100)
+    assert obd_token(s) == 2 && s.deferred.len() == 1 && !ob_enabled(s, data, OB_REPEAT)
+    assert obt_press(mut s, data, OB_DISMISS).is_none() && obd_token(s) == 1 && !ob_enabled(s, data, OB_REPEAT) && ob_enabled(s, data, OB_DISMISS)
+    let other = obd_data()
+    let o = obt_state(other)
+    assert obd_two(mut o, mut other)
+    other.role = .Some(.Viewer)
+    overlay_board_sync(mut o, other, 1_100)
+    assert o.doubt.is_none() && o.deferred.is_empty() && o.forgotten == 0
+    // Nothing comes back with the role.
+    other.role = .Some(.Operator)
+    overlay_board_sync(mut o, other, 1_150)
+    assert o.doubt.is_none() && !overlay_board_unsaved(o)
+}
+
+test "overlay doubts: when the list is full, one of another show goes and the page says so, while Off goes on" {
+    let data = obd_data()
+    let s = obt_state(data)
+    ob_choose_input(mut s, 2)
+    assert obd_lose(mut s, data, OB_TAKE) == 1
+    // The same Off in one show after another, so that none covers another.
+    for n in 0..=OB_DEFERRED {
+        let server = td_server()
+        server.project_id = "${100 + n}"
+        data.server = .Some(server)
+        overlay_board_sync(mut s, data, 1_100 + n)
+        assert obd_lose(mut s, data, OB_OFF) == n + 2
+    }
+    assert s.deferred.len() == OB_DEFERRED && s.forgotten == 1 && s.deferred[0].operation.token == 2 && obd_token(s) == OB_DEFERRED + 2
+    assert ob_hint(s, data).en.contains("no longer listed: 1") && ob_hint(s, data).es.contains("ya no aparecen: 1") && ob_enabled(s, data, OB_OFF)
+    for _ in 0..=OB_DEFERRED { assert obt_press(mut s, data, OB_DISMISS).is_none() }
+    assert s.doubt.is_none() && s.deferred.is_empty() && s.forgotten == 0
+}

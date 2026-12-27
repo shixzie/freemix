@@ -10,7 +10,9 @@ namespace freemix_studio_main
 //
 // A command whose outcome is unknown is a doubt. The operator repeats it with
 // its first key, so the server does it at most once, or dismisses it. Only
-// taking a channel off goes on meanwhile.
+// taking a channel off goes on meanwhile. An off that ends in doubt as well puts
+// the earlier doubt aside. It comes back once the later one is settled, and
+// nothing is ever repeated by itself.
 
 priv const OB_FIRST: i64 = 2501
 priv const OB_REFRESH: i64 = 2501
@@ -52,6 +54,10 @@ priv const OB_LAST: i64 = 2599
 priv const OB_AGAIN_MS: u64 = 4_000
 /// Longer than the link's own limit, so that the page hears it from there.
 priv const OB_WAIT_MS: u64 = 12_000
+/// Doubts kept behind the current one. One show needs at most eight: one change
+/// that is no off, and one off for each channel. Only doubts left over from
+/// other shows can fill the rest.
+priv const OB_DEFERRED: u64 = 16
 
 /// What the page knows of its session.
 @derive(Eq)
@@ -77,6 +83,9 @@ priv struct OverlayBoardOperation {
     revision: u64
     row: freemix.protocol.OverlayDeskChannel
     again: bool = false
+    // Local only. The worker must retain the actual sent revisions for
+    // unresolved commands while a new Off goes out.
+    retain: Vec<u64> = []
 }
 
 @derive(Eq, Show)
@@ -132,6 +141,8 @@ priv struct ObSeen {
     /// Whole entries: one can be marked replaced and keep its input and generation.
     queue: Vec<freemix.protocol.OverlayDeskInput> = []
     output: u64 = 0
+    /// The token of the change in doubt, or 0.
+    doubt: u64 = 0
 }
 
 priv struct OverlayBoardState {
@@ -143,7 +154,13 @@ priv struct OverlayBoardState {
     // Never starts over: a token names a retry key.
     tokens: u64 = 0
     flight: Option<ObFlight> = .None
+    // The one that Repeat and Dismiss are about.
     doubt: Option<ObFlight> = .None
+    // Earlier ones that are not settled, the latest last. While any is here,
+    // there is a doubt or its repeat is out.
+    deferred: Vec<ObFlight> = []
+    // Doubts dropped for want of room since the last time none was left.
+    forgotten: u64 = 0
     rows: Option<freemix.ui.OverlayDeskRows> = .None
 
     channel: u8 = 1
@@ -228,7 +245,7 @@ priv fn ob_generation(s: OverlayBoardState) -> Option<u64> {
 
 priv fn ob_seen(s: OverlayBoardState) -> ObSeen {
     ObSeen { epoch: s.epoch, channel: s.channel, row: ob_row(s), input: s.input, generation: ob_generation(s),
-        place: s.place, queue: ob_queue(s), output: s.output }
+        place: s.place, queue: ob_queue(s), output: s.output, doubt: if s.doubt is .Some(doubt) { doubt.operation.token } else { 0 } }
 }
 
 priv fn ob_choose_place(mut s: OverlayBoardState, place: u64) {
@@ -381,9 +398,46 @@ priv fn ob_blank(mut s: OverlayBoardState) {
     ob_calm(mut s)
 }
 
+/// Whether a later off leaves nothing to ask about an earlier one: the same
+/// channel of the same show.
+priv fn ob_covers(later: ObFlight, earlier: ObFlight) -> bool {
+    let (a, b) = (later.operation.command, earlier.operation.command)
+    a.operation is .Off { .. } && b.operation is .Off { .. } && a.channel == b.channel && ob_home(later.server, earlier.server)
+}
+
+/// Makes this the current doubt and keeps the earlier ones behind it.
+priv fn ob_hold(mut s: OverlayBoardState, flight: ObFlight) {
+    let kept: Vec<ObFlight> = []
+    for old in s.deferred { if !ob_covers(flight, old) { kept.push(old.clone()) } }
+    if s.doubt is .Some(old) && !ob_covers(flight, old) { kept.push(old.clone()) }
+    if kept.len() > OB_DEFERRED {
+        // One of another show can never be repeated, so it goes first. The page
+        // says that it went.
+        let gone: u64 = 0
+        for i in 0..kept.len() {
+            if !ob_home(kept[i].server, flight.server) {
+                gone = i
+                break
+            }
+        }
+        let fits: Vec<ObFlight> = []
+        for i in 0..kept.len() { if i != gone { fits.push(kept[i].clone()) } }
+        kept = fits
+        s.forgotten = s.forgotten.saturating_add(1)
+    }
+    s.deferred = kept
+    s.doubt = .Some(flight.clone())
+}
+
+/// After an answer or Dismiss: the latest earlier doubt is the current one again.
+priv fn ob_recover(mut s: OverlayBoardState) {
+    if s.doubt.is_none() { s.doubt = s.deferred.try_pop() }
+    if s.doubt.is_none() { s.forgotten = 0 }
+}
+
 priv fn ob_unsure(mut s: OverlayBoardState) {
     let .Some(flight) = s.flight.take() else { return }
-    s.doubt = .Some(flight)
+    ob_hold(mut s, flight)
     ob_say(mut s, ob_fine())
 }
 
@@ -445,6 +499,8 @@ priv fn overlay_board_sync(mut s: OverlayBoardState, data: OverlayBoardData, now
             ob_blank(mut s)
             s.flight = .None
             s.doubt = .None
+            s.deferred = []
+            s.forgotten = 0
             ob_say(mut s, ob_fine())
         }
         s.role = data.role
@@ -692,7 +748,9 @@ priv fn ob_local(mut s: OverlayBoardState, tag: i64, seen: ObSeen) -> bool {
             }
         }
         OB_DISMISS => {
+            // Only the one on screen.
             s.doubt = .None
+            ob_recover(mut s)
             ob_say(mut s, ob_fine())
         }
         _ => return false,
@@ -701,9 +759,14 @@ priv fn ob_local(mut s: OverlayBoardState, tag: i64, seen: ObSeen) -> bool {
 }
 
 priv fn ob_launch(mut s: OverlayBoardState, operation: OverlayBoardOperation, server: freemix.protocol.ServerIdentity) -> Option<OverlayBoardOperation> {
-    s.flight = .Some(ObFlight { operation: operation.clone(), server: server.clone(), at_ms: s.now_ms })
+    let send = operation.clone()
+    if !send.again {
+        for old in s.deferred { send.retain.push(old.operation.token) }
+        if s.doubt is .Some(old) { send.retain.push(old.operation.token) }
+    }
+    s.flight = .Some(ObFlight { operation: send.clone(), server: server.clone(), at_ms: s.now_ms })
     ob_say(mut s, ob_fine())
-    .Some(operation.clone())
+    .Some(send)
 }
 
 /// Presses a control of the picture the operator saw. Hand the result over at
@@ -715,6 +778,11 @@ priv fn overlay_board_press(mut s: OverlayBoardState, data: OverlayBoardData, ta
     let now = ob_seen(s)
     if ob_acts(tag) && !ob_fits(tag, seen, now) {
         ob_say(mut s, ob_moved_on())
+        return .None
+    }
+    // Another doubt may have come forward since the picture was made.
+    if (tag == OB_REPEAT || tag == OB_DISMISS) && seen.doubt != now.doubt {
+        ob_say(mut s, ob_other_doubt())
         return .None
     }
     let why = ob_off(s, data, tag)
@@ -789,15 +857,16 @@ priv fn overlay_board_answer(mut s: OverlayBoardState, token: u64, outcome: Over
                 "El servidor no hizo este cambio: el proyecto avanzó. Revisa antes de volver a hacerlo.") } else { ob_reason("revision_conflict") }),
         .Refused { issue } => {
             // Refused at the door, which says nothing about the first time.
-            if again && (issue == "resource_exhausted" || issue == "permission_denied" || issue == "forbidden") { s.doubt = .Some(flight) }
+            if again && (issue == "resource_exhausted" || issue == "permission_denied" || issue == "forbidden") { ob_hold(mut s, flight) }
             ob_say(mut s, ob_reason(issue))
         }
         .Unsent => {
-            if again { s.doubt = .Some(flight) }
+            if again { ob_hold(mut s, flight) }
             ob_say(mut s, ob_text("NOT SENT. Try again.", "NO SE ENVIÓ. Inténtalo otra vez."))
         }
         .Unknown => {}
     }
+    ob_recover(mut s)
     true
 }
 

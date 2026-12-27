@@ -66,8 +66,9 @@ priv struct OverlayBoardLink {
     ready: Option<(OverlayBoardTell, ObSent)> = .None
     sent: Option<ObSent> = .None
     last_token: u64 = 0
-    // The revision that the newest command first went out with.
-    first: Option<(u64, u64)> = .None
+    // Actual sent revisions can be newer than the painted revisions.
+    // Retain only the outstanding doubts and the newest command.
+    first: Vec<(u64, u64)> = []
     serial: u64 = 0
     accepted: u64 = 0
     catch_until: u64 = 0
@@ -250,7 +251,8 @@ priv fn ob_link_send(mut l: OverlayBoardLink, epoch: u64, operation: OverlayBoar
     let id = key.clone()
     let revision: u64 = 0
     if operation.again {
-        let known = if l.first is .Some(first) && first.0 == token { first.1 } else { 0 }
+        let known: u64 = 0
+        for first in l.first { if first.0 == token { known = first.1 } }
         // Another revision would make it another command.
         if known == 0 { return ob_link_report(mut l, token, .Unsent) }
         revision = known
@@ -265,7 +267,12 @@ priv fn ob_link_send(mut l: OverlayBoardLink, epoch: u64, operation: OverlayBoar
         let off = command.operation is .Off { .. }
         if !same && !off { return ob_link_report(mut l, token, .Stale) }
         revision = rows.revision
-        l.first = .Some((token, revision))
+        let keep: Vec<(u64, u64)> = []
+        for first in l.first {
+            if operation.retain.contains(first.0) && keep.len() <= OB_DEFERRED { keep.push(first) }
+        }
+        keep.push((token, revision))
+        l.first = move keep
     }
     let sent = ObSent { token, id: id.clone(), settings: !command.operation.is_live(), until_ms: 0 }
     l.ready = .Some((OverlayBoardTell.Command { id, key, revision, operation: command }, sent))
@@ -332,6 +339,7 @@ priv struct OverlayBoardMount {
     channel: u8 = 1
     // Until when closing the window again loses what is unsaved.
     leave_until: u64 = 0
+    leave_token: u64 = 0
 }
 
 priv fn overlay_board_take(mut m: OverlayBoardMount, frame: OverlayBoardFrame) {
@@ -374,10 +382,20 @@ priv fn overlay_board_submit(mut m: OverlayBoardMount, operation: Option<Overlay
     if jobs.try_send(.Send { epoch: m.data.epoch, operation: ready.clone() }) is .Err(_) { let _ = overlay_board_answer(mut m.state, token, .Unsent) }
 }
 
-/// Whether to keep the window open, because closing would lose something and
-/// the operator was not asked yet. Show the page: it says so.
+// Dismissing one doubt can expose a different unresolved command.
+priv fn ob_leave_token(s: OverlayBoardState) -> u64 {
+    if s.flight is .Some(active) { return active.operation.token }
+    if s.doubt is .Some(held) { return held.operation.token }
+    0
+}
+
+priv fn ob_leave_warned(m: OverlayBoardMount, now: u64) -> bool {
+    now < m.leave_until && m.leave_token == ob_leave_token(m.state) && overlay_board_unsaved(m.state)
+}
+
 priv fn overlay_board_keep_open(mut m: OverlayBoardMount, now: u64) -> bool {
-    if !overlay_board_unsaved(m.state) || now < m.leave_until { return false }
+    if !overlay_board_unsaved(m.state) || ob_leave_warned(m, now) { return false }
+    m.leave_token = ob_leave_token(m.state)
     m.leave_until = now.saturating_add(CONFIRM_NS)
     ob_say(mut m.state, if m.state.drafts.is_empty() { ob_text("A change is not confirmed. Wait, or close again to leave.", "Hay un cambio sin confirmar. Espera, o cierra otra vez para salir.") }
         else { ob_text("Unsaved settings. Save them, or close again to lose them.", "Ajustes sin guardar. Guárdalos, o cierra otra vez para perderlos.") })

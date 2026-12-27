@@ -22,6 +22,8 @@ priv fn ob_clash_text() -> freemix.ui.GuideText { ob_text("Somebody else changed
 
 priv fn ob_moved_on() -> freemix.ui.GuideText { ob_text("The channel changed. Look again before pressing.", "El canal cambió. Revisa antes de pulsar.") }
 
+priv fn ob_other_doubt() -> freemix.ui.GuideText { ob_text("The change in doubt is another one now. Look again before pressing.", "El cambio en duda ahora es otro. Revisa antes de pulsar.") }
+
 priv fn ob_no_outputs() -> freemix.ui.GuideText { ob_text("The show has no outputs.", "El proyecto no tiene salidas.") }
 
 /// For a refusal code or a field's issue code.
@@ -288,7 +290,17 @@ priv fn ob_doubt_text(s: OverlayBoardState, data: OverlayBoardData, doubt: ObFli
         .Changed => ob_text("The show has changed. Repeating cannot do it twice.", "El proyecto ha cambiado. Repetirlo no lo hace dos veces."),
         .Gone => ob_text("The show was replaced. Dismiss it.", "El proyecto se reemplazó. Olvídalo."),
     }
-    ob_text("UNKNOWN OUTCOME: ${what.en}. ${more.en}", "RESULTADO DESCONOCIDO: ${what.es}. ${more.es}")
+    let en = "UNKNOWN OUTCOME: ${what.en}. ${more.en}"
+    let es = "RESULTADO DESCONOCIDO: ${what.es}. ${more.es}"
+    if !s.deferred.is_empty() {
+        en.push(" Earlier changes in doubt: ${s.deferred.len()}.")
+        es.push(" Cambios anteriores en duda: ${s.deferred.len()}.")
+    }
+    if s.forgotten > 0 {
+        en.push(" TOO MANY IN DOUBT, no longer listed: ${s.forgotten}. Check the channels.")
+        es.push(" DEMASIADOS EN DUDA, ya no aparecen: ${s.forgotten}. Revisa los canales.")
+    }
+    ob_text(en, es)
 }
 
 priv fn ob_hint(s: OverlayBoardState, data: OverlayBoardData) -> freemix.ui.GuideText {

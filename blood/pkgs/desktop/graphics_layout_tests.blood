@@ -96,6 +96,8 @@ test "graphics: uncertainty uses its own token and stale rows lose live indicati
     let start = tiles.len() - PANEL_TILES - SCENE_TILES
     let view = graphics_layout_fixture()
     view.doubt = .Some(GraphicsDoubt { token: 207, channel: 2, what: "Take", verdict: .Untouched, text: "Check output" })
+    view.earlier = 2
+    view.forgotten = 1
     view.repeat.enabled = true
     view.dismiss.enabled = true
     view.take = GraphicsControl { why: "Resolve the previous command" }
@@ -103,6 +105,7 @@ test "graphics: uncertainty uses its own token and stale rows lose live indicati
     assert tiles[start + 28].action == .Idle && tiles[start + 28].ink == DIM
     assert tiles[start + 28].hint == view.take.why
     assert tiles[start + 30].title.contains("Key 2")
+    assert tiles[start + 30].title.contains("2 earlier") && tiles[start + 30].title.contains("1 no longer listed")
     assert graphics_test_hit(tiles, graphics_repeat_box(area)) ==
         .GraphicsPress(GraphicsPress { serial: 39, act: .Repeat { token: 207 } })
     assert graphics_test_hit(tiles, graphics_dismiss_box(area)) ==
