@@ -118,6 +118,16 @@ pub extern service AppKit {
     priv fn background(view: Obj, color: Obj);
     @objc("boldSystemFontOfSize:")
     priv fn font(cls: Obj, size: f64) -> Obj;
+    @objc("systemFontOfSize:")
+    priv fn regular(cls: Obj, size: f64) -> Obj;
+    @objc("setWantsLayer:")
+    priv fn wants_layer(view: Obj, flag: bool);
+    @objc("layer")
+    priv fn backing_layer(view: Obj) -> Option<Obj>;
+    @objc("setCornerRadius:")
+    priv fn corner_radius(layer: Obj, radius: f64);
+    @objc("setMasksToBounds:")
+    priv fn clip_layer(layer: Obj, flag: bool);
     @objc("labelWithString:")
     priv fn label(cls: Obj, text: Obj) -> Obj;
     @objc("setStringValue:")
@@ -144,6 +154,8 @@ pub extern service AppKit {
     priv fn decode(obj: Obj, data: Obj) -> Option<Obj>;
     @objc("setImage:")
     priv fn image(view: Obj, image: Option<Obj>);
+    @objc("image")
+    priv fn image_of(view: Obj) -> Option<Obj>;
     @objc("setImageScaling:")
     priv fn scale(view: Obj, mode: u64);
     @objc("miniaturize:")

@@ -395,6 +395,32 @@ test "guidance web: the help lists exactly the keys that the scripts handle" {
     assert freemix.catalog.PAGE_GUIDE_SCRIPT.contains("e.ctrlKey||e.metaKey||e.altKey||e.isComposing)return") && freemix.catalog.PAGE_GUIDE_SCRIPT.contains("showModal()")
 }
 
+test "guidance web: controls with an access key name its shortcut in both languages" {
+    let rows = web_guides()
+    let want = [
+        ("op.cut", "Shortcut: C.", "Atajo: C."),
+        ("op.fade", "Shortcut: F.", "Atajo: F."),
+        ("op.black", "Shortcut: B.", "Atajo: B."),
+        ("op.restore", "Shortcut: B.", "Atajo: B."),
+        ("op.preview", "Shortcut: 1 to 9", "Atajo: del 1 al 9"),
+        ("room.preview", "Shortcut: 1 to 9", "Atajo: del 1 al 9"),
+        ("room.cut", "Shortcut: C.", "Atajo: C."),
+        ("room.auto", "Shortcut: A.", "Atajo: A."),
+        ("room.black", "Shortcut: B.", "Atajo: B."),
+        ("presenter.back", "Shortcut: P.", "Atajo: P."),
+        ("presenter.next", "Shortcut: N.", "Atajo: N."),
+    ]
+    for (key, en, es) in want {
+        let found = false
+        for row in rows {
+            if row.key != key { continue }
+            assert row.en.contains(en) && row.es.contains(es)
+            found = true
+        }
+        assert found
+    }
+}
+
 test "guidance web: the table is complete, bilingual and says each thing once" {
     let rows = web_guides()
     let keys: Vec<str> = []

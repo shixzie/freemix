@@ -1,0 +1,93 @@
+namespace freemix.desktop
+
+test "mixer strip: eight hit targets follow Arrange and the new overlay order" {
+    let desk = online(8)
+    for area in [box_at(12.0, 24.0, 776.0, 100.0), box_at(12.0, 24.0, 2500.0, 168.0)] {
+        let tiles: Vec<Tile> = []
+        mixer_strip(mut tiles, desk, area)
+        assert tiles.len() == MIXER_TILES
+        for slot in 0..8 {
+            let r = tiles[2 + slot].rect
+            assert r.x >= area.x && r.x + r.w <= area.x + area.w * 0.35
+            assert r.y >= area.y && r.y + r.h <= area.y + area.h
+            let point = Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }
+            assert hit(tiles, point) == .Overlay((slot + 1).to_u8())
+        }
+        assert workspace_action(mut desk, tiles[1].action)
+        let swapping: Vec<Tile> = []
+        mixer_strip(mut swapping, desk, area)
+        assert swapping[2].action == .SwapTool(.Switcher, 0)
+        assert workspace_action(mut desk, swapping[2].action)
+        assert workspace_action(mut desk, swapping[9].action)
+        assert workspace_action(mut desk, swapping[1].action)
+        let reordered: Vec<Tile> = []
+        mixer_strip(mut reordered, desk, area)
+        assert reordered[2].action == .Overlay(8) && reordered[9].action == .Overlay(1)
+        assert desk.pending.is_none()
+        assert workspace_action(mut desk, .DefaultView)
+    }
+}
+
+test "mixer strip: pair RMS and peak by bank id, mark mute and clamp master overload" {
+    let desk = online(9)
+    desk.levels = .Some(Levels { peak_dbfs: 1.5, rms_dbfs: -12.0, inputs: [
+        InputLevel { input: 49, peak_dbfs: -2.0, rms_dbfs: -11.0, muted: false },
+        InputLevel { input: 42, peak_dbfs: -6.0, rms_dbfs: -13.0, muted: true },
+        InputLevel { input: 41, peak_dbfs: -30.0, rms_dbfs: -80.0, muted: false },
+    ] })
+    let area = box_at(12.0, 24.0, 1126.0, 143.0)
+    let tiles: Vec<Tile> = []
+    let bars: Vec<Bar> = []
+    mixer_strip(mut tiles, desk, area)
+    mixer_bars(mut bars, desk, area)
+    assert tiles.len() == MIXER_TILES && bars.len() == MIXER_BARS
+    assert tiles[12].title == "Camera 1" && tiles[14].title == "−30.0 dB"
+    assert tiles[15].title == "Camera 2" && tiles[17].title == "Muted"
+    assert tiles[18].title == "Master" && tiles[20].title == "1.5 dB"
+    assert bars[1].rect.h == 0.0 && bars[5].rect.h * 2.0 == bars[4].rect.h
+    assert bars[13].color == DIM && bars[14].color == DIM
+    assert bars[21].color == GREEN && bars[22].color == GOLD && bars[23].color == RED
+    assert bars[23].rect.y + bars[23].rect.h == bars[20].rect.y + bars[20].rect.h
+    desk.page = 1
+    let rows = mixer_channels(desk)
+    assert rows.len() == 2 && rows[0].input == 49
+}
+
+test "mixer strip: unavailable readings and other tabs preserve view counts without stale meters" {
+    let desk = online(8)
+    let area = box_at(12.0, 24.0, 776.0, 100.0)
+    let tiles: Vec<Tile> = [blank()]
+    let bars: Vec<Bar> = []
+    mixer_strip(mut tiles, desk, area)
+    mixer_bars(mut bars, desk, area)
+    assert tiles[13].title == "Audio meters unavailable"
+    desk.levels = .Some(silence())
+    assert workspace_action(mut desk, .Workspace(.Editor))
+    mixer_strip(mut tiles, desk, area)
+    mixer_bars(mut bars, desk, area)
+    assert tiles.len() == 1 + 2 * MIXER_TILES && bars.len() == 2 * MIXER_BARS
+    let start = 1 + MIXER_TILES
+    for i in start..tiles.len() { assert tiles[i].rect.w == 0.0 && tiles[i].action == .Idle }
+    for bar in bars { assert bar.rect.w == 0.0 && bar.rect.h == 0.0 }
+}
+
+test "mixer strip: a full bank and master fit at minimum size" {
+    let desk = online(8)
+    let audio = Levels { peak_dbfs: -3.0, rms_dbfs: -12.0 }
+    for i in 0..8 {
+        audio.inputs.push(InputLevel { input: 41 + i, peak_dbfs: -2.0, rms_dbfs: -10.0, muted: false })
+    }
+    desk.levels = .Some(move audio)
+    let area = box_at(12.0, 24.0, 776.0, 100.0)
+    let tiles: Vec<Tile> = []
+    let bars: Vec<Bar> = []
+    mixer_strip(mut tiles, desk, area)
+    mixer_bars(mut bars, desk, area)
+    assert tiles.len() == MIXER_TILES && bars.len() == MIXER_BARS
+    for bar in bars {
+        let r = bar.rect
+        assert r.w > 0.0 && r.h >= 0.0
+        assert r.x >= area.x + area.w * 0.35 && r.x + r.w <= area.x + area.w
+        assert r.y >= area.y && r.y + r.h <= area.y + area.h
+    }
+}

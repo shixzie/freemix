@@ -58,11 +58,11 @@ test "workspace: drafts and presets stay local and leave queued takes intact" {
     desk.follow = .None
     assert workspace_action(mut desk, .TransitionStyle(3)) && desk.style == 3
     assert workspace_action(mut desk, .Workspace(.Color)) && desk.look.scope == 1
-    assert workspace_action(mut desk, .TransitionStyle(4)) && desk.style == 3
+    assert workspace_action(mut desk, .TransitionStyle(6)) && desk.style == 3
     assert workspace_action(mut desk, .Workspace(.Switcher)) && desk.look == Look {}
 }
 
-test "workspace: every tab keeps the live controls and all tool targets reachable" {
+test "workspace: each specialized layout preserves source and navigation targets" {
     let desk = online(8)
     for size in [Size { w: 800.0, h: 560.0 }, Size { w: 1180.0, h: 760.0 }, Size { w: 2560.0, h: 1440.0 }] {
         let area = box_at(0.0, 0.0, size.w, size.h)
@@ -70,17 +70,24 @@ test "workspace: every tab keeps the live controls and all tool targets reachabl
         for station in STATIONS {
             assert workspace_action(mut desk, .Workspace(station))
             let tiles = layout(desk, area)
-            assert tiles.len() == base.len() && tiles[1].rect == panel_area(area)
+            assert tiles.len() == base.len()
+            if station == .Switcher { assert tiles[1].rect == panel_area(area) }
+            if station == .Editor {
+                assert tiles[3].rect == no_box() && tiles[0].rect.w > 300.0
+                assert !tiles.any { t => t.action == .Cut || t.action == .Mix }
+            }
             let tabs = 0u64
             for i in 0..tiles.len() {
                 let item = tiles[i]
                 let r = item.rect
                 if r.w == 0.0 { continue }
                 if item.action is .Workspace(_) { tabs += 1 }
-                if r.y >= 104.0 && r.y < area.h - TAB_HEIGHT {
-                    assert r == base[i].rect && item.action == base[i].action
+                if item.action is .Select(_) || item.action is .Workspace(_) {
+                    assert item.action == base[i].action && r.x == base[i].rect.x
                 }
-                assert hit(tiles, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }) == item.action
+                if item.action != .Idle {
+                    assert hit(tiles, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }) == item.action
+                }
             }
             assert tabs == 5
         }

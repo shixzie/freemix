@@ -1,6 +1,7 @@
 namespace freemix.desktop
 
 priv struct Lanes {
+    priv sources: SourceLane
     priv status: std.sync.Channel<Job>
     priv command: std.sync.Channel<Job>
     priv preview: std.sync.Channel<Job>
@@ -309,6 +310,7 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
     let area = AppKit.bounds(root)
     let tiles = layout(desk, area)
     let canvas = surface(root, tiles, meter_bars(desk, area).len())
+    let thumb_cache = ThumbCache {}
     let mode = ns("kCFRunLoopDefaultMode")
     paint(root, canvas, [], tiles, desk.look)
     paint_bars(canvas, meter_bars(desk, area))
@@ -351,6 +353,11 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         for action in take_choices(menu) { actions.push(action) }
         let rows = panel_rows(area)
         for action in actions {
+            if action is .Scene(op) {
+                if desk.work.active == .Editor { scene_action(mut desk, op) }
+                changed = true
+                continue
+            }
             if action == .TapTempo { desk.now = std.sys.Clock.now() }
             if workspace_action(mut desk, action) {
                 changed = true
@@ -447,6 +454,9 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
             tiles = move next
             paint_bars(canvas, meter_bars(desk, area))
         }
+        let watching = offscreen || AppKit.occlusion(win) & 2 != 0
+        source_tick(desk, tiles, traffic, watching, lanes.sources, mut thumb_cache)
+        paint_thumbs(canvas, desk, tiles, traffic, mut thumb_cache)
         // Picture sizes can change without any other change.
         let boxes = Spots {
             preview: picture_box(monitor_box(desk.look, tiles[0].rect, false), traffic.preview.png, desk.preview_image),
@@ -469,7 +479,6 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         AppKit.update(app)
 
         // A covered, hidden or minimized window keeps its tally but fetches no media.
-        let watching = offscreen || AppKit.occlusion(win) & 2 != 0
         if !traffic.polling && now >= traffic.poll_at {
             if lanes.status.try_send(.Status(desk.role.len == 0)) is .Ok(_) { traffic.polling = true }
         }
@@ -513,6 +522,7 @@ priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, p
     let win = make_window(size)?
     defer AppKit.release(win)
     let lanes = Lanes {
+        sources: source_lane(),
         status: std.sync.Channel.new<Job>(1), command: std.sync.Channel.new<Job>(1),
         preview: std.sync.Channel.new<Job>(1), program: std.sync.Channel.new<Job>(1),
         audio: std.sync.Channel.new<Job>(1), devices: std.sync.Channel.new<freemix.protocol.WebAccessAction>(1),
@@ -527,6 +537,7 @@ priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, p
         let d = fork { worker(endpoint, lanes.program, lanes.replies) }
         let e = fork { worker(endpoint, lanes.audio, lanes.replies) }
         let f = fork { admin_worker(lanes.devices, lanes.replies) }
+        let g = fork { source_worker(endpoint, lanes.sources) }
         let done = drive(app, win, lanes, offscreen, trial, mut desk)
         if picture.len > 0 { saved = capture(win, picture) }
         if offscreen || AppKit.visible(win) || AppKit.minimized(win) { AppKit.close(win) }
@@ -536,15 +547,18 @@ priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, p
         lanes.program.close()
         lanes.audio.close()
         lanes.devices.close()
+        lanes.sources.jobs.close()
         a.join_ok()
         b.join_ok()
         c.join_ok()
         d.join_ok()
         e.join_ok()
         f.join_ok()
+        g.join_ok()
         done
     }
-    let Lanes { status, command, preview, program, audio, devices: device_jobs, replies } = move lanes
+    let Lanes { status, command, preview, program, audio, devices: device_jobs, replies, sources } = move lanes
+    source_release(move sources)
     std.sync.Channel.release(move status)
     std.sync.Channel.release(move command)
     std.sync.Channel.release(move preview)

@@ -182,7 +182,7 @@ test "layout keeps hit targets inside the window at every size with a constant t
                 if state == 0 && item.action == .Select(0) { assert item.ink == RED }
                 if state == 0 && item.action == .Select(1) { assert item.ink == GREEN }
             }
-            assert meter_bars(desk, area).len() == 18
+            assert meter_bars(desk, area).len() == 18 + MIXER_BARS
         }
     }
     desk.levels = .Some(silence())

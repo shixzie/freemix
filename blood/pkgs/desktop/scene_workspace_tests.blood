@@ -1,0 +1,95 @@
+namespace freemix.desktop
+
+test "scene workspace: local edits survive selection and never enqueue a take" {
+    let desk = online(4)
+    scene_action(mut desk, .Fill)
+    assert desk.scene.session.is_none()
+    desk.work.active = .Editor
+    desk.follow = .Some(.Mix)
+    scene_action(mut desk, .Select(2))
+    scene_action(mut desk, .X(true))
+    scene_action(mut desk, .Height(false))
+    scene_action(mut desk, .Select(3))
+    scene_action(mut desk, .Select(99))
+    let expected = CanvasGeometry { x: 82, y: 108, width: 864, height: 602 }
+    if desk.scene.session is .Some(s) {
+        assert s.selected() == [3u32].to_vec()
+        assert s.geometry(2) == .Some(expected)
+        assert s.geometry(3) == .Some(scene_initial(3))
+        assert !s.is_dirty()
+    } else { assert false }
+    scene_action(mut desk, .Undo)
+    if desk.scene.session is .Some(s) {
+        assert s.selected() == [2u32].to_vec()
+        assert s.geometry(2) == .Some(CanvasGeometry { height: 612, ..expected })
+    } else { assert false }
+    scene_action(mut desk, .Redo)
+    if desk.scene.session is .Some(s) {
+        assert s.geometry(2) == .Some(expected)
+    } else { assert false }
+    assert desk.pending.is_none() && desk.follow == .Some(.Mix)
+}
+
+test "scene workspace: alignment, size limits and branched history" {
+    let desk = online(0)
+    desk.work.active = .Editor
+    scene_action(mut desk, .Fill)
+    scene_action(mut desk, .X(true))
+    scene_action(mut desk, .Height(true))
+    assert desk.scene.undo.len() == 1
+    scene_action(mut desk, .Undo)
+    scene_action(mut desk, .Right)
+    scene_action(mut desk, .Bottom)
+    scene_action(mut desk, .Width(true))
+    assert desk.scene.redo.len() == 0
+    if desk.scene.session is .Some(s) {
+        assert s.geometry(3) == .Some(CanvasGeometry { x: 1056, y: 468, width: 864, height: 612 })
+    } else { assert false }
+    scene_action(mut desk, .Step)
+    assert desk.scene.step == 50
+    for _ in 0..20 { scene_action(mut desk, .Width(false)) }
+    scene_action(mut desk, .Center)
+    if desk.scene.session is .Some(s) {
+        assert s.geometry(3) == .Some(CanvasGeometry { x: 912, y: 468, width: 96, height: 612 })
+    } else { assert false }
+    scene_action(mut desk, .Reset)
+    if desk.scene.session is .Some(s) {
+        assert s.geometry(3) == .Some(scene_initial(3))
+    } else { assert false }
+}
+
+test "scene workspace: fixed view allocation and reachable controls on offset stages" {
+    let desk = online(2)
+    for area in [box_at(8.0, 140.0, 784.0, 284.0), box_at(0.0, 150.0, 1152.0, 540.0), box_at(4.0, 190.0, 2048.0, 960.0)] {
+        let tiles: Vec<Tile> = [blank()]
+        desk.work.active = .Switcher
+        scene_tools(mut tiles, desk, area)
+        assert tiles.len() == 1 + SCENE_TILES
+        for item in tiles { assert item.rect.w == 0.0 && item.action == .Idle }
+        desk.work.active = .Editor
+        let stage = scene_stage(area)
+        assert stage.w > 0.0 && (stage.w * 9.0 - stage.h * 16.0).abs() < 0.001
+        let full = scene_frame(stage, scene_initial(1))
+        assert full.x == stage.x && full.y == stage.y
+        assert (full.w - stage.w).abs() < 0.001 && (full.h - stage.h).abs() < 0.001
+        for visible in [false, true] {
+            desk.preview_image = visible
+            let start = tiles.len()
+            scene_tools(mut tiles, desk, area)
+            assert tiles.len() == start + SCENE_TILES
+            let layers = 0u64
+            for i in start..tiles.len() {
+                let item = tiles[i]
+                let r = item.rect
+                if r.w == 0.0 { continue }
+                assert r.x >= area.x && r.y >= area.y
+                assert r.x + r.w <= area.x + area.w + 0.001 && r.y + r.h <= area.y + area.h + 0.001
+                if item.action == .Idle { continue }
+                if item.action is .Scene(.Select(_)) && item.title.len > 0 { layers += 1 }
+                assert hit(tiles, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }) == item.action
+            }
+            assert layers == 4
+            scene_action(mut desk, .Guides)
+        }
+    }
+}

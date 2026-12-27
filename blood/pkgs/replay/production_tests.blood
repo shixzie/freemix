@@ -226,6 +226,33 @@ test "export holds protection until the final commit" {
     assert job.state is RecordExportState.Completed
 }
 
+test "export prepare retry keeps the prepared window and resumes after partial commit" {
+    let state = pr_state()?
+    let timeline = pr_timeline()?
+    let id = ExportJobId { value: 12 }
+    RecordExportQueue.submit(mut state.exports, id, "out.mp4", pr_reel(state)?, mut state.catalog, timeline)?
+    let first = RecordExportQueue.prepare(mut state.exports, id, 50, mut state.catalog, timeline)?
+    assert first.frames == ReelFrameRange { start: 0, end: 50 } && first.resolved.len() == 50
+    // A smaller retry respects its limit without discarding the original window.
+    let smaller = RecordExportQueue.prepare(mut state.exports, id, 10, mut state.catalog, timeline)?
+    let larger = RecordExportQueue.prepare(mut state.exports, id, 1_024, mut state.catalog, timeline)?
+    assert smaller.frames == ReelFrameRange { start: 0, end: 10 } && smaller.resolved.len() == 10
+    assert larger == first
+    // A partial commit keeps the uncommitted suffix of that prepared window.
+    let partial = RecordExportQueue.commit(mut state.exports, id, 20, mut state.catalog)?
+    assert partial.completed_frames == 20 && partial.total_frames == 86
+    let rest = RecordExportQueue.prepare(mut state.exports, id, 5, mut state.catalog, timeline)?
+    assert rest.frames == ReelFrameRange { start: 20, end: 25 } && rest.resolved.len() == 5
+    assert rest.resolved[0].output_frame == 20 && rest.resolved[4].output_frame == 24
+    let committed = RecordExportQueue.commit(mut state.exports, id, 50, mut state.catalog)?
+    assert committed.completed_frames == 50 && committed.total_frames == 86
+    // Once the window is committed, a new chunk starts at the new head.
+    let next = RecordExportQueue.prepare(mut state.exports, id, 10, mut state.catalog, timeline)?
+    assert next.frames == ReelFrameRange { start: 50, end: 60 } && next.resolved.len() == 10
+    assert next.resolved[0].output_frame == 50 && next.resolved[9].output_frame == 59
+    assert (try RecordExportQueue.commit(mut state.exports, id, 61, mut state.catalog)).is_err()
+}
+
 test "export cancel sink failure and lost media release protection" {
     let state = pr_state()?
     let timeline = pr_timeline()?

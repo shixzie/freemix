@@ -2021,8 +2021,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "blocked"
-evidence = ["freemix.live_video#slices rotate padded rows into an offset destination and retain hidden RGB", "freemix.live_video#slices reject invalid frames, bounds, orientations and folded corners", "freemix-vj-probe#slices diagnostic checks animated trapezoids and all orientations"]
-gap = "Should. The offline probe checks a numbered crop with flips, quarter turns and animated four-corner projection. Live output routing, mesh warps, masks, edge blending, operator controls, persistence and projector or LED hardware checks remain open."
+evidence = ["freemix.live_video#slices rotate padded rows into an offset destination and retain hidden RGB", "freemix.live_video#slices reject invalid frames, bounds, orientations and folded corners", "freemix.live_video#slices edge feather ramps alpha inward and zero leaves pixels unchanged", "freemix.live_video#slices edge feather measures sloped destination edges and rejects excess feather", "freemix-vj-probe#slices diagnostic checks animated trapezoids and all orientations"]
+gap = "Should. The offline probe checks a numbered crop with flips, quarter turns, animated four-corner projection and linear alpha feathering in destination pixels. Live output routing, mesh warps, masks, calibrated projector blending, operator controls, persistence and projector or LED hardware checks remain open."
 capability = "Output mapping: slices, warp and edge blending"
 acceptance = "Each output is made of slices with source region, target region, rotation, flip and any pixel size; a slice bends by four corners or a grid of points and takes a mask; overlapping projectors blend with adjustable width, curve, gamma and black level; a test grid shows on chosen outputs only; warp and blending affect no recording or stream unless routed there; geometry is within one pixel of a reference and a saved mapping returns after a restart"
 [features.contract]

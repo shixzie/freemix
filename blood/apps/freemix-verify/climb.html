@@ -22,13 +22,19 @@ details{overflow-wrap:anywhere}summary{cursor:pointer}details.history>summary{co
 .cards p{font-size:14px;margin:9px 0 12px}.cards .eyebrow{margin-bottom:10px;display:block;font-size:11px}.cards section:last-child .eyebrow{color:var(--orange)}
 .filters{gap:6px;margin-bottom:16px}label{position:relative;cursor:pointer;border:1px solid var(--rule);border-radius:9px;padding:7px 13px;font-size:13px;color:#c7d4dd}
 label:has(:checked){color:#09241c;background:var(--mint);font-weight:650}label:hover{border-color:var(--mint)}label:focus-within{outline:2px solid white;outline-offset:3px}input{position:absolute;opacity:0;inset:0;cursor:pointer;width:100%;height:100%;margin:0}
-#ledger:has(#blocked:checked) .row:not(.blocked),#ledger:has(#adapter:checked) .row:not(.adapter),#ledger:has(#tested:checked) .row:not(.exercised),#ledger:has(#vj:checked) .row:not(.vj),#ledger:has(#core:checked) .row:not(.core){display:none}
+#ledger:has(#blocked:checked) .row:not(.blocked),#ledger:has(#adapter:checked) .row:not(.adapter),#ledger:has(#model:checked) .row:not(.model),#ledger:has(#tested:checked) .row:not(.exercised),#ledger:has(#below:checked) .row.exercised,#ledger:has(#vj:checked) .row:not(.vj),#ledger:has(#core:checked) .row:not(.core){display:none}
+.breakdown{margin:20px 0 4px}.breakdown .heading{margin:0 0 12px}.workstreams{list-style:none;padding:0;margin:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.workstream{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:5px 12px;align-items:center;border:1px solid var(--rule);background:#131b22;border-radius:12px;padding:12px 15px;margin:0;overflow-wrap:anywhere}
+.workstream code{color:var(--mint);font-size:12px}.workstream-count{font-size:13px;color:var(--muted);text-align:right}.workstream-count b{color:white}
+.workstream progress{grid-column:1/-1;width:100%;height:7px;accent-color:var(--mint);border:0;border-radius:20px;background:#26343f;overflow:hidden}
+.workstream progress::-webkit-progress-bar{background:#26343f;border-radius:20px}.workstream progress::-webkit-progress-value{background:var(--mint);border-radius:20px}.workstream progress::-moz-progress-bar{background:var(--mint);border-radius:20px}
+.workstream small{grid-column:1/-1;color:var(--orange);font-size:11px}
 .row{border-top:1px solid var(--rule)}.row>summary{display:grid;grid-template-columns:78px 1fr 48px 88px 14px;align-items:center;gap:14px;padding:16px 6px}
 .row>summary:after{content:'+';color:var(--muted);font-size:20px}.row[open]>summary:after{content:'−'}.row strong{font-weight:520;font-size:14px}
 .row span{color:var(--mint);font-size:12px;text-transform:capitalize}.blocked span{color:var(--orange)}.adapter span{color:#94c8ff}
 .row article{margin:0 6px 18px;padding:16px 22px;background:#141e26;border-radius:12px;font-size:14px}.row p{color:#cad5dd;margin-bottom:15px;max-width:90ch}
 h4{color:var(--mint);margin:0 0 5px}li{margin:7px 0;color:#bbcad2}footer{margin-top:28px;color:var(--muted);font-size:13px}
-@media(max-width:760px){.cards{grid-template-columns:1fr}.stats{display:grid;grid-template-columns:1fr 1fr;padding:14px;gap:5px;font-size:12px}.metric{padding:18px 14px 0}.metric b{font-size:38px}.history div{grid-template-columns:65px 90px 1fr}.history p{grid-column:1/-1}.row>summary{grid-template-columns:70px 1fr 14px;gap:6px}.row strong{grid-column:1/4;grid-row:2}.row small{display:none}.row>summary:after{grid-column:3;grid-row:1}.charttext{font-size:21px}.heading{margin-top:24px}nav{gap:12px}.metric strong{font-size:19px}}
+@media(max-width:760px){.cards,.workstreams{grid-template-columns:1fr}.stats{display:grid;grid-template-columns:1fr 1fr;padding:14px;gap:5px;font-size:12px}.metric{padding:18px 14px 0}.metric b{font-size:38px}.history div{grid-template-columns:65px 90px 1fr}.history p{grid-column:1/-1}.row>summary{grid-template-columns:70px 1fr 14px;gap:6px}.row strong{grid-column:1/4;grid-row:2}.row small{display:none}.row>summary:after{grid-column:3;grid-row:1}.charttext{font-size:21px}.heading{margin-top:24px}nav{gap:12px}.metric strong{font-size:19px}}
 </style></head>
 <body><main id="top">
 <header><b><svg width="34" height="29" viewBox="0 0 34 29" aria-hidden="true"><path d="M2 23 13 6l5 8L25 3l8 20H2Z" stroke="#80f1c1" stroke-width="2.7" fill="none" stroke-linejoin="round"/><path d="m12 23 6-9 6 9" stroke="#80f1c1" stroke-width="2.7" fill="none"/></svg>FreeMix</b><nav><a href="#history">History</a><a href="#gates">Release gates</a><a href="#ledger">Roadmap ↘</a></nav></header>
@@ -57,6 +63,7 @@ h4{color:var(--mint);margin:0 0 5px}li{margin:7px 0;color:#bbcad2}footer{margin-
 <div class="stats"><span><b>@refs@</b> Test citations</span><span><b>@adapter@</b> Adapter</span><span><b>@blocked@</b> Blocked</span><span><b>@model@</b> Model</span></div>
 </div>
 <p class="note">Each point is a selected roadmap revision. The dashed path shows the remaining goal. Exercised means local behavior has test coverage; release acceptance is separate.</p>
+<section class="breakdown" aria-labelledby="workstreams-title"><div class="heading"><h2 id="workstreams-title">Workstreams</h2><small>Exercised against total · remaining</small></div><ul class="workstreams">@workstreams@</ul></section>
 <details class="history" id="history"><summary>Explore the climb · December 2026</summary>
 <div>Dec 23 <code>e4bd9c284</code><b>49/106</b><p>First Blood ledger</p></div>
 <div>Dec 23 <code>6125e369f</code><b>73/106</b><p>Ledger aligned with tested code</p></div>
@@ -78,7 +85,9 @@ h4{color:var(--mint);margin:0 0 5px}li{margin:7px 0;color:#bbcad2}footer{margin-
 <label><input type="radio" name="filter" checked>All @total@</label>
 <label><input type="radio" name="filter" id="blocked">Blocked @blocked@</label>
 <label><input type="radio" name="filter" id="adapter">Adapter @adapter@</label>
+<label><input type="radio" name="filter" id="model">Model @model@</label>
 <label><input type="radio" name="filter" id="tested">Exercised @exercised@</label>
+<label><input type="radio" name="filter" id="below">Below exercised @left@</label>
 <label><input type="radio" name="filter" id="core">Original scope</label>
 <label><input type="radio" name="filter" id="vj">VJ @vj@</label></div>
 @rows@

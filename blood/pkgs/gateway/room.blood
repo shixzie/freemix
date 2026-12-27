@@ -561,13 +561,13 @@ priv fn room_open(ctx: Context, room: std.sync.Mutex<RoomDesk>, caller: freemix.
 
 priv fn guide_room_texts(mut o: Vec<freemix.catalog.PageGuide>) {
     web_guide(mut o, "page./room", "Opens the control room: pictures, switcher, sound and outputs on one page.", "Abre la sala de control: imágenes, mezclador, sonido y salidas en una página.")
-    web_guide(mut o, "room.preview", "Puts this input on Preview.", "Pone esta entrada en vista previa.")
-    web_guide(mut o, "room.cut", "Puts the picture of Preview on air at once.", "Saca al aire de inmediato la imagen de vista previa.")
-    web_guide(mut o, "room.auto", "Puts Preview on air with the chosen transition and duration.", "Saca al aire la vista previa con la transición y la duración elegidas.")
+    web_guide(mut o, "room.preview", "Puts this input on Preview. Shortcut: 1 to 9, by its place in the multiview.", "Pone esta entrada en vista previa. Atajo: del 1 al 9, según su lugar en el multivista.")
+    web_guide(mut o, "room.cut", "Puts the picture of Preview on air at once. Shortcut: C.", "Saca al aire de inmediato la imagen de vista previa. Atajo: C.")
+    web_guide(mut o, "room.auto", "Puts Preview on air with the chosen transition and duration. Shortcut: A.", "Saca al aire la vista previa con la transición y la duración elegidas. Atajo: A.")
     web_guide(mut o, "room.kind", "The transition that Auto uses.", "La transición que usa Automática.")
     web_guide(mut o, "room.ms", "How long a transition takes, in thousandths of a second.", "Cuánto dura una transición, en milésimas de segundo.")
     web_guide(mut o, "room.share", "Lets this microphone share its group's gain, or play at its own fader.", "Hace que este micrófono comparta la ganancia de su grupo o suene según su propio fader.")
-    web_guide(mut o, "room.black", "Fades the program to black. Press it twice.", "Funde el programa a negro. Púlsalo dos veces.")
+    web_guide(mut o, "room.black", "Fades the program to black. Press it twice. Shortcut: B.", "Funde el programa a negro. Púlsalo dos veces. Atajo: B.")
     web_guide(mut o, "room.restore", "Brings the program back from black.", "Recupera el programa desde el negro.")
     web_guide(mut o, "room.source", "The input for the buttons beside it.", "La entrada para los botones de al lado.")
     web_guide(mut o, "room.overlay-on", "Shows the chosen input over the program.", "Muestra la entrada elegida sobre el programa.")

@@ -331,9 +331,11 @@ priv fn finish_job(
     queue.jobs[index].state = state.clone()
 }
 
-/// Resolves up to `max_frames` frames after the last committed one. Preparing
-/// again without a commit returns the same frames, so a retry is safe. Missing
-/// or changed media fails the job and releases its protection.
+/// Resolves up to `max_frames` frames after the last committed one. If frames
+/// after the last commit were already prepared, return a bounded prefix of that
+/// window. A smaller retry never revokes the rest of the original preparation.
+/// A larger retry stops at the original boundary. Missing or
+/// changed media fails the job and releases its protection.
 pub fn RecordExportQueue.prepare(
     mut queue: RecordExportQueue,
     id: ExportJobId,
@@ -345,14 +347,20 @@ pub fn RecordExportQueue.prepare(
         fail RecordExportError.InvalidChunk { requested: max_frames, maximum: MAX_EXPORT_CHUNK_FRAMES }
     }
     let index = active_job_index(queue, id)?
-    let end = min_u64(queue.jobs[index].completed_frames + max_frames, queue.jobs[index].reel.total_frames)
+    let committed = queue.jobs[index].completed_frames
+    let prepared = queue.jobs[index].prepared_frames
+    let end = if prepared > committed {
+        min_u64(committed + max_frames, prepared)
+    } else {
+        min_u64(committed + max_frames, queue.jobs[index].reel.total_frames)
+    }
     let chunk = try { resolve_chunk(queue.jobs[index], end, catalog, timeline)? } catch {
         failure => {
             finish_job(mut queue, index, RecordExportState.Failed(failure.clone()), mut catalog)
             fail RecordExportError.Failed { job: id, failure }
         }
     }
-    queue.jobs[index].prepared_frames = end
+    if end > prepared { queue.jobs[index].prepared_frames = end }
     queue.jobs[index].state = RecordExportState.Running
     chunk
 }

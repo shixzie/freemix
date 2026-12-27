@@ -144,7 +144,7 @@ priv fn strip_height(h: f64) -> f64 {
 
 // The scope takes a strip below the picture instead of covering it.
 priv fn monitor_box(look: Look, area: Rect, program: bool) -> Rect {
-    if !scoped(look, program) { return area }
+    if area.h == 0.0 || !scoped(look, program) { return area }
     let strip = strip_height(area.h) + 4.0
     box_at(area.x, area.y + strip, area.w, area.h - strip)
 }
@@ -152,6 +152,7 @@ priv fn monitor_box(look: Look, area: Rect, program: bool) -> Rect {
 priv fn scope_box(look: Look, preview: Rect, program: Rect) -> Rect {
     if look.scope == 0 { return no_box() }
     let area = if look.scope_program { program } else { preview }
+    if area.h == 0.0 { return no_box() }
     box_at(area.x, area.y, area.w, strip_height(area.h))
 }
 

@@ -11,6 +11,26 @@ test "climb: count local statuses, include VJ and escape ledger text" {
     assert page.contains("<p>@total@</p>")
 }
 
+test "climb: group progress by workstream owner and escape owner text" {
+    let ledger = toml.parse("[[features]]\nstatus = 'exercised'\nevidence = []\ngap = 'still testing'\ncapability = 'first'\nacceptance = 'works'\n[features.contract]\nid = 'IN-001'\nphase = 1\npriority = 'P0'\nowner = 'audio-dsp'\n[[features]]\nstatus = 'adapter'\nevidence = []\ngap = 'more work'\ncapability = 'second'\nacceptance = 'works'\n[features.contract]\nid = 'IN-002'\nphase = 1\npriority = 'P1'\nowner = 'audio-dsp'\n[[features]]\nstatus = 'blocked'\nevidence = []\ngap = 'waiting'\ncapability = 'third'\nacceptance = 'works'\n[features.contract]\nid = 'VJ-001'\nphase = 1\npriority = 'P0'\nowner = 'gpu-<&>'\n[[features]]\nstatus = 'model'\nevidence = []\ngap = 'prototype'\ncapability = 'fourth'\nacceptance = 'works'\n[features.contract]\nid = 'VJ-002'\nphase = 1\npriority = 'P1'\nowner = 'gpu-<&>'\n")?
+    let page = climb(ledger, "@total@ @exercised@ @model@ @left@ @workstreams@")?
+    assert page.starts_with("4 1 1 3 ")
+    assert page.contains("<code>audio-dsp</code>")
+    assert page.contains("<b>1</b> / 2 exercised") && page.contains("1 remaining")
+    assert page.contains("<code>gpu-&lt;&amp;&gt;</code>")
+    assert page.contains("aria-label='gpu-&lt;&amp;&gt;: 0 of 2 exercised'")
+    assert !page.contains("gpu-<&>")
+    assert page.contains("<small>2 remaining</small>") && page.contains("<small>1 remaining</small>")
+}
+
+test "climb: rows without an owner share an unassigned workstream" {
+    let row = "evidence = []\ngap = 'open'\ncapability = 'x'\nacceptance = 'y'\n[features.contract]\nid = 'IN-001'\nphase = 1\n"
+    let ledger = toml.parse("[[features]]\nstatus = 'model'\n${row}[[features]]\nstatus = 'exercised'\n${row}")?
+    let page = climb(ledger, "@workstreams@")?
+    assert page.contains("<code>unassigned</code>")
+    assert page.contains("<b>1</b> / 2 exercised") && page.contains("<small>1 remaining</small>")
+}
+
 test "climb: refuse an empty ledger" {
     let ledger = toml.parse("features = []")?
     assert (try climb(ledger, "@rows@")).is_err()

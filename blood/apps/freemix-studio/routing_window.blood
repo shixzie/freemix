@@ -142,6 +142,7 @@ priv struct RouteEditor {
 
 priv fn route_field(root: Ref, name: str, help: str, x: f64, top: f64, width: f64) -> Ref needs { OutputKit, StudioWords } {
     let view = OutputKit.autorelease(OutputKit.with_frame(OutputKit.alloc(OutputKit.field_class()), spot(x, top, width, 22.0)))
+    studio_control_font(view, .Field)
     OutputKit.speak(view, words(name))
     OutputKit.tip(view, words(help))
     OutputKit.add(root, view)

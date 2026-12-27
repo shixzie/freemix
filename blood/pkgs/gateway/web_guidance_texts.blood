@@ -48,11 +48,11 @@ priv fn guide_session_texts(mut o: Vec<freemix.catalog.PageGuide>) {
 }
 
 priv fn guide_switch_texts(mut o: Vec<freemix.catalog.PageGuide>) {
-    web_guide(mut o, "op.cut", "Takes Preview to Program at once.", "Pasa la vista previa a Programa al instante.")
-    web_guide(mut o, "op.fade", "Fades from Program to Preview over the time beside it.", "Funde de Programa a la vista previa en el tiempo indicado al lado.")
-    web_guide(mut o, "op.black", "Fades Program to black over the time beside it. You are asked once more first.", "Funde Programa a negro en el tiempo indicado al lado. Antes se te pregunta otra vez.")
-    web_guide(mut o, "op.restore", "Brings Program back from black over the time beside it.", "Recupera Programa desde negro en el tiempo indicado al lado.")
-    web_guide(mut o, "op.preview", "Puts this input on Preview. Program does not change.", "Pone esta entrada en vista previa. Programa no cambia.")
+    web_guide(mut o, "op.cut", "Takes Preview to Program at once. Shortcut: C.", "Pasa la vista previa a Programa al instante. Atajo: C.")
+    web_guide(mut o, "op.fade", "Fades from Program to Preview over the time beside it. Shortcut: F.", "Funde de Programa a la vista previa en el tiempo indicado al lado. Atajo: F.")
+    web_guide(mut o, "op.black", "Fades Program to black over the time beside it. You are asked once more first. Shortcut: B.", "Funde Programa a negro en el tiempo indicado al lado. Antes se te pregunta otra vez. Atajo: B.")
+    web_guide(mut o, "op.restore", "Brings Program back from black over the time beside it. Shortcut: B.", "Recupera Programa desde negro en el tiempo indicado al lado. Atajo: B.")
+    web_guide(mut o, "op.preview", "Puts this input on Preview. Program does not change. Shortcut: 1 to 9, in the order of the list.", "Pone esta entrada en vista previa. Programa no cambia. Atajo: del 1 al 9, según el orden de la lista.")
     web_guide(mut o, "op.show", "Shows the chosen source on the chosen overlay channel, on air.", "Muestra la fuente elegida en el canal de superposición elegido, al aire.")
     web_guide(mut o, "op.hide", "Takes the chosen overlay channel off air.", "Quita del aire el canal de superposición elegido.")
     web_guide(mut o, "op.record", "Starts the chosen recorder.", "Inicia el grabador elegido.")

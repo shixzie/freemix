@@ -1,0 +1,65 @@
+namespace freemix.desktop
+
+test "source thumbnail leaves a two point border and a separate bottom caption" {
+    let r = box_at(13.0, 91.0, 160.0, 112.0)
+    assert thumb_box(r) == box_at(15.0, 111.0, 156.0, 90.0)
+    assert thumb_title(r, 11.0) == box_at(16.0, 93.0, 154.0, 16.0)
+    assert thumb_box(no_box()) == no_box()
+    assert thumb_title(no_box(), 11.0) == no_box()
+    assert thumb_box(box_at(2.0, 4.0, 90.0, 22.0)) == no_box()
+}
+
+test "source thumbnails follow realized input IDs and drop retained frames after a take" {
+    let desk = online(10)
+    desk.preview_image = true
+    desk.program_image = true
+    let traffic = Traffic {
+        preview: Feed { shown: buses(desk), expires: 20 },
+        program: Feed { shown: buses(desk), expires: 20 },
+    }
+    assert thumb_bus(desk, traffic, 0) == .Program
+    assert thumb_bus(desk, traffic, 1) == .Preview
+    assert thumb_bus(desk, traffic, 3) == .Blank
+    desk.page = 1
+    assert thumb_bus(desk, traffic, 0) == .Blank
+    assert thumb_bus(desk, traffic, 2) == .Blank
+    desk.page = 0
+    let snapshot = fixture(10)
+    snapshot.realized_program = 42
+    snapshot.desired_program = 42
+    snapshot.realized_preview = 41
+    snapshot.desired_preview = 41
+    desk.status = .Some(move snapshot)
+    assert thumb_bus(desk, traffic, 0) == .Blank
+    assert thumb_bus(desk, traffic, 1) == .Blank
+    traffic.preview.shown = buses(desk)
+    assert thumb_bus(desk, traffic, 0) == .Preview
+    assert thumb_bus(desk, traffic, 1) == .Blank
+}
+
+test "source thumbnails reject expired, missing, offline and mixed pictures" {
+    let desk = online(2)
+    let traffic = Traffic {
+        preview: Feed { shown: buses(desk), expires: 20 },
+        program: Feed { shown: buses(desk), expires: 20 },
+    }
+    assert thumb_bus(desk, traffic, 0) == .Blank
+    desk.program_image = true
+    desk.preview_image = true
+    desk.online = false
+    assert thumb_bus(desk, traffic, 1) == .Blank
+    desk.online = true
+    desk.now = 20
+    assert thumb_bus(desk, traffic, 0) == .Blank
+    desk.now = 10
+    let snapshot = fixture(2)
+    snapshot.transition_duration_frames = 10
+    desk.status = .Some(snapshot.clone())
+    assert thumb_bus(desk, traffic, 0) == .Blank
+    snapshot.transition_duration_frames = 0
+    snapshot.inputs[0].offline = .Some("No signal")
+    snapshot.inputs[1].closed = true
+    desk.status = .Some(move snapshot)
+    assert thumb_bus(desk, traffic, 0) == .Blank
+    assert thumb_bus(desk, traffic, 1) == .Blank
+}

@@ -31,6 +31,8 @@ priv fn climb(ledger: toml.Value, template: str) -> str fails { Invalid } {
     let total = rows.len()
     if total == 0 { fail Invalid { detail: "empty roadmap" } }
     let counts: Map<str, u64> = Map.new()
+    let totals: Map<str, u64> = Map.new()
+    let exercised: Map<str, u64> = Map.new()
     let body = ""
     let citations = 0u64
     for row in rows {
@@ -40,8 +42,23 @@ priv fn climb(ledger: toml.Value, template: str) -> str fails { Invalid } {
         let (_, status, _) = progress(id, contract, row)?
         counts.insert(status.clone(), (counts.lookup(status) ?? 0) + 1)
         if id.starts_with("VJ-") { counts.insert("vj", (counts.lookup("vj") ?? 0) + 1) }
+        let owner = contract.get_str("owner") ?? ""
+        let workstream = if owner.is_empty() { "unassigned" } else { owner.clone() }
+        totals.insert(workstream.clone(), (totals.lookup(workstream) ?? 0) + 1)
+        if status == "exercised" { exercised.insert(workstream.clone(), (exercised.lookup(workstream) ?? 0) + 1) }
         citations += refs.len()
         body.push(climb_row(row, contract, status, refs))
+    }
+    let owners: Vec<str> = []
+    for owner in totals.keys_view() { owners.push(owner.clone()) }
+    owners.sort()
+    let workstreams = ""
+    for owner in owners {
+        let count = totals.lookup(owner) ?? 0
+        let done = exercised.lookup(owner) ?? 0
+        let left = count - done
+        let label = freemix.catalog.catalog_html_escape(owner)
+        workstreams.push("<li class='workstream'><code>${label}</code><span class='workstream-count'><b>${done}</b> / ${count} exercised</span><progress max='${count}' value='${done}' aria-label='${label}: ${done} of ${count} exercised'></progress><small>${left} remaining</small></li>")
     }
     let done = counts.lookup("exercised") ?? 0
     let pct = (done * 1000 + total / 2) / total
@@ -57,5 +74,6 @@ priv fn climb(ledger: toml.Value, template: str) -> str fails { Invalid } {
         page = page.replace("@y${n}@", "${y}")
         if n == done { page = page.replace("@now@", "${y}") }
     }
-    page.replace("@rows@", body)
+    page = page.replace("@rows@", body)
+    page.replace("@workstreams@", workstreams)
 }

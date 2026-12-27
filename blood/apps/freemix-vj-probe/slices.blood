@@ -62,6 +62,22 @@ priv fn slices_probe() -> str fails { ProbeError } {
             }
         }
     }
+    // Check the destination matte independently of the source alpha. At
+    // pixel centres the first two rows retain 1/4 and 3/4 of each input.
+    let feather = freemix.live_video.OutputSlice {
+        crop: freemix.video.CropRect.new(1, 1, 4, 4)
+        corners: [(0, 0), (8, 0), (8, 8), (0, 8)]
+        edge_feather: 2
+    }
+    let soft = feather.render(grid, 8, 8) catch { _ => fail ProbeError { why: "feather refused" } }
+    for y in 0..8 {
+        let p = numbered_pixel(2, 1 + y / 2)
+        let weight: u32 = match y { 0 | 7 => 1, 1 | 6 => 3, _ => 4 }
+        let a = ((p.a.to_u32() * weight + 2) / 4).to_u8()
+        if soft.pixel(3, y.to_u32()) != .Some(freemix.video.Rgba8.with_alpha(p, a)) {
+            fail ProbeError { why: "slice feather mismatch at row ${y}" }
+        }
+    }
     "slices frames=48 pixels=${checked} crop=4x4 turns=4 flips=4 corners=3 rgba=exact\n"
 }
 

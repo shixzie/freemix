@@ -1,10 +1,9 @@
 # FreeMix — Pure Blood Workspace
 
-This directory is the pure-Blood rewrite of FreeMix: a live production system targeting the
+FreeMix is a live production system targeting the
 vMix 29 Pro/Max feature surface, frozen at protocol **2.201** and project/preset schema
 **119** (exact current versions, no legacy migrations). Everything here is Blood `0.0.23`
-(Anomaly, pre-alpha). The Rust implementation this tree was ported from has been removed from the
-repository; its last commit is `40aeab3a`.
+(Anomaly, pre-alpha).
 
 For the architecture, the end-to-end flows and what is and is not covered, see [`../docs/blood-architecture.md`](../docs/blood-architecture.md).
 
@@ -50,7 +49,6 @@ blood/
   locale/             translation files
   features.toml, roadmap.toml, coverage.md   the feature list, its ledger and the table made from them
   AGENTS.md           Blood language and agent playbook (syntax, deps, patterns)
-  INTEGRATION_NOTES.md  dated notes from the port; history, not the present state
 ```
 
 **Do not delete `pkgs/_deps`.** It is a non-library anchor package that keeps

@@ -41,6 +41,7 @@ priv struct Surface {
     priv veil: Obj
     // MARKS views for Preview, then as many for Program.
     priv marks: Vec<Obj>
+    priv thumbs: Vec<ThumbView>
 }
 
 priv fn label(root: Obj) -> Obj needs { AppKit } {
@@ -71,9 +72,11 @@ priv fn surface(root: Obj, tiles: Vec<Tile>, count: u64) -> Surface needs { AppK
     let scope = backdrop
     let veil = backdrop
     let marks: Vec<Obj> = []
+    let thumbs: Vec<ThumbView> = []
     for i in 0..tiles.len() {
-        // Panel tiles cover the Preview monitor.
-        if i + PANEL_TILES == tiles.len() {
+        // Scene and panel controls must draw above the monitor views.
+        if i + PANEL_TILES + SCENE_TILES == tiles.len() {
+            for _ in 0..8 { thumbs.push(thumb_view(root)) }
             for _ in 0..count { bars.push(filled(root)) }
             preview = image_view(root)
             program = image_view(root)
@@ -95,7 +98,7 @@ priv fn surface(root: Obj, tiles: Vec<Tile>, count: u64) -> Surface needs { AppK
     for bar in bars { AppKit.ax_element(bar, false) }
     for mark in marks { AppKit.ax_element(mark, false) }
     AppKit.ax_element(backdrop, false)
-    Surface { cells, bars, backdrop, preview, program, scope, veil, marks }
+    Surface { cells, bars, backdrop, preview, program, scope, veil, marks, thumbs }
 }
 
 priv fn filled(root: Obj) -> Obj needs { AppKit } {
@@ -104,10 +107,10 @@ priv fn filled(root: Obj) -> Obj needs { AppKit } {
     view
 }
 
-priv fn caption(view: Obj, rect: Rect, text: str, color: u64, size: f64) needs { AppKit } {
+priv fn caption(view: Obj, rect: Rect, text: str, color: u64, size: f64, bold: bool = false) needs { AppKit } {
     AppKit.frame(view, rect)
     AppKit.ink(view, rgb(color))
-    AppKit.set_font(view, AppKit.font(AppKit.font_class(), size))
+    AppKit.set_font(view, if bold { AppKit.font(AppKit.font_class(), size) } else { AppKit.regular(AppKit.font_class(), size) })
     AppKit.text(view, ns(text))
 }
 
@@ -124,6 +127,14 @@ priv fn paint(root: Obj, canvas: Surface, before: Vec<Tile>, tiles: Vec<Tile>, l
         let r = item.rect
         AppKit.frame(cell.back, r)
         AppKit.background(cell.back, rgb(item.bg))
+        if item.radius > 0.0 || (i < before.len() && before[i].radius > 0.0) {
+            AppKit.wants_layer(cell.back, true)
+            if AppKit.backing_layer(cell.back) is .Some(layer) {
+                AppKit.corner_radius(layer, item.radius)
+                AppKit.clip_layer(layer, true)
+            }
+        }
+        AppKit.align(cell.title, if item.left { 0 } else { 1 })
         let spoken = speak(item)
         AppKit.ax_element(cell.back, spoken.len > 0)
         AppKit.ax_label(cell.back, ns(spoken))
@@ -132,14 +143,25 @@ priv fn paint(root: Obj, canvas: Surface, before: Vec<Tile>, tiles: Vec<Tile>, l
             let tip: Option<Obj> = if item.hint.len > 0 { .Some(ns(item.hint)) } else { .None }
             AppKit.tip(cell.back, tip)
             AppKit.tip(cell.title, tip)
+            if item.action is .Select(slot) && slot < 8 { AppKit.tip(canvas.thumbs[slot].picture, tip) }
             AppKit.ax_help(cell.back, ns(item.hint))
         }
         AppKit.ax_role(cell.back, ns(if item.action == .Idle { "AXStaticText" } else { "AXButton" }))
+        if r.w < 6.0 || r.h == 0.0 || (item.title.is_empty() && item.subtitle.is_empty()) {
+            AppKit.text(cell.title, ns(""))
+            AppKit.text(cell.sub, ns(""))
+            continue
+        }
+        if item.action is .Select(_) && item.subtitle.len == 0 {
+            caption(cell.title, thumb_title(r, item.size), item.title, item.ink, item.size)
+            AppKit.text(cell.sub, ns(""))
+            continue
+        }
         let mid = r.y + r.h / 2.0
         let shift = if item.subtitle.len > 0 { 9.0 } else { 0.0 }
         let line = item.size + 5.0
         caption(cell.title, box_at(r.x + 3.0, mid + shift - line / 2.0, r.w - 6.0, line),
-            item.title, item.ink, item.size)
+            item.title, item.ink, item.size, item.bold)
         if item.subtitle.len > 0 {
             caption(cell.sub, box_at(r.x + 2.0, mid - 20.0, r.w - 4.0, 15.0), item.subtitle, item.ink, 10.0)
         } else {
@@ -200,7 +222,7 @@ priv fn offscreen_setup() needs { AppKit } fails { DesktopError } {
     let root = AppKit.content(win)
     let desk = Desk { admin: Admin {} }
     let initial = layout(desk, AppKit.bounds(root))
-    let canvas = surface(root, initial, 18)
+    let canvas = surface(root, initial, meter_bars(desk, AppKit.bounds(root)).len())
     paint(root, canvas, [], initial, desk.look)
     AppKit.resize(win, Size { w: 900.0, h: 600.0 })
     let bounds = AppKit.bounds(root)
@@ -215,7 +237,13 @@ priv fn offscreen_setup() needs { AppKit } fails { DesktopError } {
         fail DesktopError.DiagnosticFailed
     }
     let cls = AppKit.event_class()
-    let point = Point { x: 50.0, y: 230.0 }
+    let point = Point { x: 0.0, y: 0.0 }
+    for item in tiles {
+        if item.action == .Cut {
+            point = Point { x: item.rect.x + item.rect.w / 2.0, y: item.rect.y + item.rect.h / 2.0 }
+            break
+        }
+    }
     let number = AppKit.number(win)
     let .Some(mouse) = AppKit.click(cls, 1, point, 0, 0.0, number, .None, 1, 1, 1.0) else {
         fail DesktopError.DiagnosticFailed

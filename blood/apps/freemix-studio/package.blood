@@ -37,6 +37,8 @@ Package {
         symbols: [
             "pthread_main_np", "readpassphrase", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop",
             "NSView", "setToolTip:",
+            "NSWorkspace", "sharedWorkspace", "accessibilityDisplayShouldIncreaseContrast",
+            "NSAppearance", "appearanceNamed:", "setAppearance:", "systemFontOfSize:",
             "NSSavePanel", "NSOpenPanel", "savePanel", "openPanel", "setMessage:", "setPrompt:",
             "setNameFieldStringValue:", "setCanCreateDirectories:", "setCanChooseFiles:", "setCanChooseDirectories:",
             "setAllowsMultipleSelection:", "setTreatsFilePackagesAsDirectories:", "runModal", "URL", "path",

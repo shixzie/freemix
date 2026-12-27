@@ -1,0 +1,69 @@
+namespace freemix.desktop
+
+priv fn inspector_inside(tiles: Vec<Tile>, frame: Rect) -> bool {
+    for item in tiles {
+        let r = item.rect
+        if r.x < frame.x || r.y < frame.y || r.w < 0.0 || r.h < 0.0 { return false }
+        if r.x + r.w > frame.x + frame.w || r.y + r.h > frame.y + frame.h { return false }
+        if hit(tiles, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }) != item.action { return false }
+    }
+    true
+}
+
+test "inspector labels and track share every target including boundaries and split thumb" {
+    let frame = box_at(13.5, 29.0, 101.0, 18.0)
+    let actions: Vec<Action> = [.SetDuration(250), .SetDuration(500), .SetDuration(1000), .SetDuration(2000)]
+    let labels: Vec<str> = ["250 ms", "500 ms", "1000 ms", "2000 ms"]
+    let segments: Vec<Tile> = []
+    inspector_segments(mut segments, frame, 1, labels, actions)
+    assert inspector_inside(segments, frame)
+    assert segments[1].spoken == "500 ms, selected"
+    for amount in [-1.0f64, 0.0, 0.5, 1.0, 2.0, std.f64.NAN] {
+        let slider: Vec<Tile> = []
+        inspector_slider(mut slider, frame, amount, actions, labels)
+        assert inspector_inside(slider, frame)
+        assert slider.len() == 16
+        assert slider[4].spoken == "500 ms"
+        if amount >= 1.0 { assert slider[15].rect.x == 104.5 }
+        if amount <= 0.0 { assert slider[3].rect.x == frame.x }
+        if amount == 0.5 { assert slider[7].rect.w == 5.0 && slider[11].rect.w == 5.0 }
+        for i in 0..404 {
+            let x = frame.x + i.to_f64() / 4.0
+            let expected = actions[i / 101]
+            assert hit(segments, Point { x, y: frame.y }) == expected
+            for dy in [0.0f64, 5.0, 9.0, 17.99] {
+                assert hit(slider, Point { x, y: frame.y + dy }) == expected
+            }
+        }
+    }
+}
+
+test "inspector toggle label, margins and thumb all operate the switch" {
+    for frame in [box_at(2.0, 5.0, 113.0, 22.0), box_at(2.0, 5.0, 7.0, 4.0)] {
+        for on in [true, false] {
+            let tiles: Vec<Tile> = []
+            inspector_toggle(mut tiles, frame, "Mapping", on, .Guides)
+            assert inspector_inside(tiles, frame)
+            assert tiles[0].spoken == (if on { "Mapping, on" } else { "Mapping, off" })
+            assert (tiles[3].rect.x > frame.x + frame.w - tiles[1].rect.w / 2.0) == on
+            for i in 0..frame.w.to_u64() {
+                assert hit(tiles, Point { x: frame.x + i.to_f64(), y: frame.y }) == .Guides
+            }
+        }
+    }
+}
+
+test "inspector stepper retains its columns and hit areas across digit changes" {
+    let frame = box_at(10.0, 4.0, 100.0, 20.0)
+    for value in [9u64, 10, 1000, 12000] {
+        let tiles: Vec<Tile> = []
+        inspector_stepper(mut tiles, frame, value, .Previous, .Next)
+        assert inspector_inside(tiles, frame)
+        assert tiles[1].rect == box_at(30.0, 4.0, 60.0, 20.0)
+        assert tiles[1].title.ends_with("${value}")
+        for i in 0..100 {
+            let action = hit(tiles, Point { x: frame.x + i.to_f64(), y: frame.y })
+            assert action == (if i < 20 { Action.Previous } else { Action.Next })
+        }
+    }
+}

@@ -1,0 +1,104 @@
+namespace freemix.desktop
+
+test "source tick queues just one visible input and drains a hidden window's reply" {
+    let desk = online(4)
+    let lane = source_lane()
+    let cache = ThumbCache {}
+    let traffic = Traffic { preview: Feed {}, program: Feed {} }
+    let card = tile(box_at(0.0, 0.0, 100.0, 90.0), .Select(3), "Camera", "", PANEL, WHITE, 11.0)
+    let tiles: Vec<Tile> = [card]
+    source_tick(desk, tiles, traffic, true, lane, mut cache)
+    let request = lane.jobs.try_recv()
+    let passed = false
+    if request is .Ok(job) {
+        desk.now += 1_000 * MS
+        source_tick(desk, tiles, traffic, true, lane, mut cache)
+        let empty = lane.jobs.try_recv() is .Err(_)
+        let sent = lane.replies.try_send(SourceReply { job, finished: desk.now, png: pixel() }) is .Ok(_)
+        source_tick(desk, tiles, traffic, false, lane, mut cache)
+        passed = job.slot == 3 && job.id == 44 && empty && sent && !cache.bank.busy && cache.bank.pending is .None
+    }
+    lane.jobs.close()
+    source_release(move lane)
+    assert passed
+}
+
+test "source worker shrinks large frames before delivery and refuses bad pixels" {
+    let png = flat(640, 360, 31, 60, 90)
+    let small = source_small(png.view_of())
+    assert valid_png(small.view_of())
+    assert dimension(small.view_of(), 16) == 320
+    assert dimension(small.view_of(), 20) == 180
+    assert rgba_at(small, 319, 179) == [31u8, 60, 90, 255]
+    assert source_small(b"bad").len() == 0
+}
+
+test "source bank skips live, closed and invisible slots and spaces even failed requests" {
+    let desk = online(8)
+    desk.preview_image = true
+    desk.program_image = true
+    let traffic = Traffic {
+        preview: Feed { shown: buses(desk), expires: STALE },
+        program: Feed { shown: buses(desk), expires: STALE },
+    }
+    let visible = [true,true,true,false,true,true,true,true]
+    let bank = SourceBank {}
+    source_sync(mut bank, desk, false)
+    assert source_next(bank, desk, traffic, visible) is .None
+    source_sync(mut bank, desk, true)
+    let .Some(job) = source_next(bank, desk, traffic, visible) else { return assert false }
+    assert job.slot == 4 && job.id == 45
+    bank.busy = true
+    bank.cursor = 5
+    assert source_next(bank, desk, traffic, visible) is .None
+    source_accept(mut bank, SourceReply { job, finished: 100 * MS, png: [] }, 101 * MS)
+    desk.now = 350 * MS - 1
+    assert source_next(bank, desk, traffic, visible) is .None
+    desk.now += 1
+    let .Some(next) = source_next(bank, desk, traffic, visible) else { return assert false }
+    assert next.slot == 5 && next.id == 46
+}
+
+test "source bank discards outstanding replies across page, connection, show and input changes" {
+    for change in 0..7 {
+        let desk = online(10)
+        let bank = SourceBank {}
+        source_sync(mut bank, desk, true)
+        let job = SourceJob { epoch: bank.epoch, slot: 0, id: 41, sent: desk.now }
+        bank.busy = true
+        bank.expires[0] = 500
+        let status = fixture(10)
+        if change == 0 { desk.page = 1 }
+        if change == 1 { desk.online = false }
+        if change == 2 { status.show_name = "Another show" }
+        if change == 3 { status.inputs[0].id = 99 }
+        if change == 4 { status.inputs[0].name = "Replacement" }
+        if change == 5 { status.revision += 1 }
+        desk.status = .Some(move status)
+        source_sync(mut bank, desk, change != 6)
+        assert bank.expires[0] == 0 && bank.busy
+        desk = online(10)
+        source_sync(mut bank, desk, true)
+        source_accept(mut bank, SourceReply { job, finished: 100, png: pixel() }, 101)
+        assert bank.pending is .None && !bank.busy
+    }
+}
+
+test "source bank keeps a fresh still over normal frame advances and rejects late responses" {
+    let desk = online(4)
+    let bank = SourceBank {}
+    source_sync(mut bank, desk, true)
+    let job = SourceJob { epoch: bank.epoch, slot: 3, id: 44, sent: desk.now }
+    let status = fixture(4)
+    status.frame = 9
+    desk.status = .Some(move status)
+    source_sync(mut bank, desk, true)
+    source_accept(mut bank, SourceReply { job, finished: 200, png: pixel() }, 201)
+    assert bank.pending is .Some(_)
+    bank.pending = .None
+    source_accept(mut bank, SourceReply { job, finished: 200, png: pixel() }, job.sent + SOURCE_LIFETIME)
+    assert bank.pending is .None
+    desk.status = .Some(fixture(4))
+    source_sync(mut bank, desk, true)
+    assert bank.epoch != job.epoch
+}

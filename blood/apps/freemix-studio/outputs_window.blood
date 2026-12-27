@@ -109,7 +109,7 @@ priv fn text_line(root: Ref, x: f64, top: f64, w: f64, bold: bool = false, tall:
     let view = OutputKit.label(OutputKit.field_class(), given(""))
     OutputKit.frame(view, spot(x, top, w, 18.0, tall))
     OutputKit.truncate(view, 4)
-    if bold { OutputKit.set_font(view, OutputKit.bold(OutputKit.font_class(), 13.0)) }
+    studio_control_font(view, if bold { .Header } else { .Label })
     OutputKit.add(root, view)
     TextLine { view, text: "" }
 }
@@ -133,8 +133,9 @@ priv fn caption(root: Ref, mut faces: Vec<Face>, top: f64, text: str) needs { Ou
     faces.push(Face { view: line.view, text: guide_label_text(text) })
 }
 
-priv fn push_button(root: Ref, picks: Ref, title: str, tag: i64, rect: Box) -> Ref needs { OutputKit, StudioWords } {
+priv fn push_button(root: Ref, picks: Ref, title: str, tag: i64, rect: Box, role: freemix.desktop.StudioRole = .Button) -> Ref needs { OutputKit, StudioWords } {
     let view = OutputKit.button(OutputKit.button_class(), words(title), picks, select_name("addObject:"))
+    studio_control_font(view, role)
     OutputKit.set_tag(view, tag)
     OutputKit.frame(view, rect)
     OutputKit.add(root, view)
@@ -143,6 +144,7 @@ priv fn push_button(root: Ref, picks: Ref, title: str, tag: i64, rect: Box) -> R
 
 priv fn check_box(root: Ref, picks: Ref, title: str, rect: Box) -> Ref needs { OutputKit, StudioWords } {
     let view = OutputKit.checkbox(OutputKit.button_class(), words(title), picks, select_name("addObject:"))
+    studio_control_font(view, .Label)
     OutputKit.frame(view, rect)
     OutputKit.add(root, view)
     view
@@ -150,6 +152,7 @@ priv fn check_box(root: Ref, picks: Ref, title: str, rect: Box) -> Ref needs { O
 
 priv fn pop_up(root: Ref, spoken: str, rect: Box) -> Ref needs { OutputKit, StudioWords } {
     let view = OutputKit.autorelease(OutputKit.popup(OutputKit.alloc(OutputKit.popup_class()), rect, false))
+    studio_control_font(view, .Field)
     OutputKit.speak(view, words(spoken))
     OutputKit.add(root, view)
     view
@@ -176,6 +179,7 @@ priv fn build_board() -> Board needs { OutputKit, StudioWords } fails { OutputsE
         fail OutputsError.WindowUnavailable
     }
     OutputKit.release_on_close(win, false)
+    studio_board_appearance(win)
     OutputKit.title(win, words(PP_WINDOW))
     let parent = OutputKit.content(win)
     let picks = OutputKit.array(OutputKit.array_class())
@@ -221,11 +225,12 @@ priv fn build_board() -> Board needs { OutputKit, StudioWords } fails { OutputsE
     for i in 1..=32 { OutputKit.add_choice(viewers, words("${i}")) }
     caption(root, mut faces, 218.0, "New PIN")
     let pin = OutputKit.autorelease(OutputKit.with_frame(OutputKit.alloc(OutputKit.secure_class()), spot(141.0, 216.0, 150.0, 22.0)))
+    studio_control_font(pin, .Field)
     OutputKit.speak(pin, words("New LiveLAN PIN, 4 to 12 digits"))
     OutputKit.add(root, pin)
     let clear = check_box(root, picks, "Remove the current PIN", spot(305.0, 216.0, 220.0, 22.0))
     let hint = text_line(root, 140.0, 244.0, 520.0)
-    let apply = push_button(root, picks, "Apply", TAG_APPLY, spot(134.0, 268.0, 110.0, 28.0))
+    let apply = push_button(root, picks, "Apply", TAG_APPLY, spot(134.0, 268.0, 110.0, 28.0), .Primary)
     let revert = push_button(root, picks, "Revert", TAG_REVERT, spot(246.0, 268.0, 110.0, 28.0))
     heading(root, mut faces, 314.0, "Recorders")
     let recorders: Vec<RunRow> = []
@@ -233,7 +238,7 @@ priv fn build_board() -> Board needs { OutputKit, StudioWords } fails { OutputsE
     heading(root, mut faces, 404.0, "Streams")
     let group: Vec<Ref> = [
         push_button(root, picks, "Start All", TAG_GROUP_START, spot(295.0, 398.0, 120.0, 26.0)),
-        push_button(root, picks, "Stop All", TAG_GROUP_STOP, spot(420.0, 398.0, 120.0, 26.0)),
+        push_button(root, picks, "Stop All", TAG_GROUP_STOP, spot(420.0, 398.0, 120.0, 26.0), .Danger),
         push_button(root, picks, "Retry Failed", TAG_GROUP_RETRY, spot(545.0, 398.0, 120.0, 26.0)),
     ]
     OutputKit.tip(group[0], words("Start every stream. Recorders are not touched. / Iniciar todas las emisiones, sin tocar los grabadores."))

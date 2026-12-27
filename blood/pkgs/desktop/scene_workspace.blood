@@ -1,0 +1,150 @@
+namespace freemix.desktop
+
+// /api/status carries no scene graph. This is a window-local layout over a
+// Preview reference, with its own layer ids, geometry and history.
+priv struct SceneWorkspace {
+    priv session: Option<CanvasSession> = .None
+    priv guides: bool = true
+    priv step: i32 = 10
+    priv undo: Vec<SceneChange> = []
+    priv redo: Vec<SceneChange> = []
+}
+
+@derive(Copy)
+priv struct SceneChange {
+    priv layer: u32
+    priv before: CanvasGeometry
+    priv after: CanvasGeometry
+}
+
+@derive(Copy, Eq, Show)
+priv enum SceneOp {
+    Select(u32)
+    Guides
+    Step
+    X(bool)
+    Y(bool)
+    Width(bool)
+    Height(bool)
+    Left
+    Center
+    Right
+    Top
+    Middle
+    Bottom
+    Fill
+    Reset
+    Undo
+    Redo
+}
+
+priv fn scene_initial(id: u32) -> CanvasGeometry {
+    match id {
+        4 => CanvasGeometry { x: 984, y: 804, width: 888, height: 228 },
+        3 => CanvasGeometry { x: 984, y: 108, width: 864, height: 612 },
+        2 => CanvasGeometry { x: 72, y: 108, width: 864, height: 612 },
+        _ => CanvasGeometry { x: 0, y: 0, width: 1920, height: 1080 },
+    }
+}
+
+priv fn scene_open() -> CanvasSession fails { CanvasError } {
+    let draft = CanvasScene { scene: 1, revision: 0, width: 1920, height: 1080 }
+    for name in ["Background", "Left frame", "Right frame", "Lower third"] {
+        let id = draft.layers.len().to_u32() + 1
+        draft.layers.push(CanvasLayer { id, name: name.clone(), geometry: scene_initial(id) })
+    }
+    let s = CanvasSession.open(move draft, 1920.0, 1080.0, 0, CanvasSnap {})?
+    let _ = s.select([3])
+    s
+}
+
+// Apply each change to the local scene immediately. In particular a nudge
+// must never leave a pending edit in the session's outbound queue.
+priv fn scene_apply(mut s: CanvasSession, id: u32, geometry: CanvasGeometry) fails { CanvasError } {
+    let .Some(index) = canvas_index(s.scene, id) else { return }
+    let next = s.scene.clone()
+    next.layers[index].geometry = geometry
+    s.resync(move next)?
+    let _ = s.select([id])
+}
+
+priv fn scene_edit(mut work: SceneWorkspace, mut s: CanvasSession, op: SceneOp) fails { CanvasError } {
+    match op {
+        .Select(id) => {
+            if canvas_index(s.scene, id).is_some() { let _ = s.select([id]) }
+            return
+        }
+        .Step => {
+            work.step = match work.step { 1 => 10, 10 => 50, _ => 1 }
+            return
+        }
+        .Guides => {
+            work.guides = !work.guides
+            return
+        }
+        .Undo => {
+            if work.undo.try_pop() is .Some(change) {
+                scene_apply(mut s, change.layer, change.before)?
+                work.redo.push(change)
+            }
+            return
+        }
+        .Redo => {
+            if work.redo.try_pop() is .Some(change) {
+                scene_apply(mut s, change.layer, change.after)?
+                work.undo.push(change)
+            }
+            return
+        }
+        _ => (),
+    }
+    let .Some((id, before)) = canvas_handled(s) else { return }
+    let g = before
+    let delta = match op {
+        .X(false) | .Y(false) | .Width(false) | .Height(false) => -work.step,
+        _ => work.step,
+    }
+    let right = 1920 - g.width.to_i32()
+    let bottom = 1080 - g.height.to_i32()
+    match op {
+        .X(_) => { g.x = std.num.clamp(g.x + delta, 0, right) }
+        .Y(_) => { g.y = std.num.clamp(g.y + delta, 0, bottom) }
+        .Width(_) => { g.width = std.num.clamp(g.width.to_i32() + delta, 96, 1920 - g.x).to_u32() }
+        .Height(_) => { g.height = std.num.clamp(g.height.to_i32() + delta, 96, 1080 - g.y).to_u32() }
+        .Left => { g.x = 0 }
+        .Center => { g.x = right / 2 }
+        .Right => { g.x = right }
+        .Top => { g.y = 0 }
+        .Middle => { g.y = bottom / 2 }
+        .Bottom => { g.y = bottom }
+        .Fill => { g = scene_initial(1) }
+        .Reset => { g = scene_initial(id) }
+        _ => return,
+    }
+    if before == g { return }
+    if g.width == before.width && g.height == before.height {
+        let _ = s.nudge(g.x - before.x, g.y - before.y)
+        g = s.geometry(id) ?? before
+    }
+    scene_apply(mut s, id, g)?
+    if work.undo.len() >= 100 { let _ = work.undo.try_remove(0) }
+    work.undo.push(SceneChange { layer: id, before, after: g })
+    work.redo = []
+}
+
+priv fn scene_action(mut desk: Desk, op: SceneOp) {
+    if desk.work.active != .Editor { return }
+    if desk.scene.session.is_none() {
+        let .Ok(initial) = try scene_open() else {
+            say(mut desk, .Warn, "Unable to open the local scene draft")
+            return
+        }
+        desk.scene.session = .Some(move initial)
+    }
+    let taken = desk.scene.session.take()
+    let .Some(s) = move taken else { return }
+    if (try scene_edit(mut desk.scene, mut s, op)).is_err() {
+        say(mut desk, .Warn, "Unable to edit local layout")
+    }
+    desk.scene.session = .Some(move s)
+}

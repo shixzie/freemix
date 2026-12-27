@@ -6,7 +6,7 @@ namespace freemix.desktop
 priv enum Station { Switcher, Editor, Vj, Mapping, Color }
 
 priv const STATIONS: [Station; 5] = [.Switcher, .Editor, .Vj, .Mapping, .Color]
-priv const TAB_HEIGHT: f64 = 34.0
+priv const TAB_HEIGHT: f64 = 42.0
 
 priv struct ViewPreset {
     look: Look
@@ -57,7 +57,7 @@ priv fn station_index(station: Station) -> u64 {
 }
 
 priv fn station_name(station: Station) -> str {
-    match station { .Switcher => "Switcher", .Editor => "Editor", .Vj => "VJ", .Mapping => "Mapping", .Color => "Color" }
+    match station { .Switcher => "Switcher", .Editor => "Scene Editor", .Vj => "VJ", .Mapping => "Mapping", .Color => "Color" }
 }
 
 priv fn station_default(station: Station) -> Look {
@@ -106,8 +106,14 @@ priv fn workspace_action(mut desk: Desk, action: Action) -> bool {
             return true
         },
         .TransitionStyle(style) => {
-            if desk.work.active == .Vj && style < STYLES.len() && desk.follow != .Some(.Mix) {
+            if style < STYLES.len() && desk.follow != .Some(.Mix) {
                 desk.style = style
+            }
+            return true
+        },
+        .SetDuration(ms) => {
+            if (ms == 250 || ms == 500 || ms == 1000 || ms == 2000) && desk.follow != .Some(.Mix) {
+                desk.speed = ms
             }
             return true
         },
@@ -136,7 +142,7 @@ priv fn workspace_action(mut desk: Desk, action: Action) -> bool {
 priv fn work_caption(station: Station) -> str {
     match station {
         .Switcher => "OVERLAYS   ·   Shift + 1–8 puts the Preview source on air, or clears it",
-        .Editor => "FRAMING   ·   Edit monitor guides only",
+        .Editor => "Local scene draft   ·   Edits stay in this window",
         .Vj => "TRANSITIONS   ·   Tap at least twice, then choose the BPM to set a one-beat mix. F takes Preview to air.",
         .Mapping => "FRAMING MAP   ·   Monitor crops only   ·   Outputs stay unchanged",
         .Color => "SCOPES   ·   Inspect the monitor signal",
@@ -144,15 +150,14 @@ priv fn work_caption(station: Station) -> str {
 }
 
 priv fn work_tabs(mut tiles: Vec<Tile>, work: Workspaces, width: f64, y: f64) {
-    let step = (width + 4.0) / 9.0
+    let step = std.f64.min(96.0, (width - 138.0) / 9.0)
+    let start = std.f64.min(width - 9.0 * step, (width - step * 5.0) / 2.0)
     let active = station_index(work.active)
     for i in 0..9 {
-        let rect = box_at(18.0 + step * i.to_f64(), y, step - 4.0, 28.0)
+        let rect = box_at(8.0 + start + step * i.to_f64(), y + 7.0, step - 2.0, 28.0)
         if i < STATIONS.len() {
-            let name = station_name(STATIONS[i])
-            let tab = tile(rect, .Workspace(STATIONS[i]), name, "", if i == active { BLUE } else { PANEL },
-                if i == active { CANVAS } else { WHITE }, 13.0)
-            tab.spoken = if i == active { "${name}, selected" } else { name.clone() }
+            let name = if i == 1 && step < 96.0 { "Editor" } else { station_name(STATIONS[i]) }
+            let tab = studio_segment(rect, .Workspace(STATIONS[i]), name, i == active)
             tab.hint = work_caption(STATIONS[i])
             tiles.push(move tab)
         } else {
@@ -163,7 +168,10 @@ priv fn work_tabs(mut tiles: Vec<Tile>, work: Workspaces, width: f64, y: f64) {
                 7 => ("Recall", if saved { Action.RecallView } else { Action.Idle }, "Restore this tab’s saved preset."),
                 _ => ("Default", Action.DefaultView, "Reset this view without erasing its saved preset."),
             }
-            let button = tile(rect, action, name, "", BUTTON, if action == .Idle { DIM } else if i == 5 && work.arranging { GOLD } else { WHITE }, 12.0)
+            rect.x = 8.0 + width - step * (9 - i).to_f64()
+            let button = studio_tile(rect, action, name, .Tab)
+            if action == .Idle { button.ink = 0x838a90 }
+            if i == 5 && work.arranging { button.ink = GOLD }
             button.hint = help
             tiles.push(move button)
         }
@@ -204,7 +212,7 @@ priv fn station_tool(desk: Desk, i: u64, rect: Rect) -> Tile {
         .Switcher => return blank(),
     }
     let selected = if station == .Vj { i == desk.style || (i == 7 && desk.speed == desk.work.tempo.beat_ms) } else { checked(look, action) }
-    let tool = tile(rect, action, title, "", if selected { BLUE } else { BUTTON }, if selected { CANVAS } else { WHITE }, 12.0)
+    let tool = studio_tile(rect, action, title, if selected { .Selected } else { .Button })
     if action == .UseBeat { tool.hint = "Set the next transition to ${desk.work.tempo.beat_ms} ms without taking it." }
     if action == .TapTempo { tool.hint = "Measure 30–240 BPM using the last four intervals. Pause over two seconds to restart." }
     tool

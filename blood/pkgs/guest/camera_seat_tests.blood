@@ -1,0 +1,98 @@
+namespace freemix.guest
+
+priv fn cs_add(mut s: MediaCore, id: u64, generation: u64, rtc: bool, now_ms: u64) fails { LobbyRefusal } {
+    let media = LobbyMedia {
+        guest: GuestId { value: id }, slot: GuestSlot { number: id.to_u8() }, epoch: 1, generation: generation,
+        audio_in: false, video_in: true, return_video: .Program, return_audio: .Master, talkback: .On,
+        audio_term: 1, video_term: 1, return_audio_term: 1, return_video_term: 1 }
+    media_add(mut s, media, "camera-${id}-${generation}", now_ms)?
+    let i = s.rows.len() - 1
+    s.rows[i].rtc = rtc
+}
+
+priv fn cs_check(counts: Vec<u64>, total: u64, duration_us: u64, webs: [u64], rtcs: [u64], absent: [u64])
+    needs { std.test.Asserts } {
+    let web_span = std.num.max(33_334u64, camera_step(CAMERA_WEB, 1))
+    let web_expected = (duration_us + web_span / 2) / web_span
+    for id in webs {
+        let n = counts[id]
+        assert n + 2 >= web_expected && n <= web_expected + 2
+    }
+    if rtcs.len() > 0 {
+        let rtc_span = camera_share(33_334u64, webs.len(), rtcs.len())
+        let rtc_expected = (duration_us + rtc_span / 2) / rtc_span
+        for id in rtcs {
+            let n = counts[id]
+            assert n + 2 >= rtc_expected && n <= rtc_expected + 2
+        }
+    }
+    for id in absent { assert counts[id] == 0 }
+    assert total * 1_000_000 <= duration_us * CAMERA_TOTAL + 1_500_000
+}
+
+test "camera: joining leaving and changing transport rebalances shares under the cap" {
+    let s = media_core()
+    cs_add(mut s, 1, 1, false, 0)?
+    cs_add(mut s, 2, 1, false, 0)?
+    cs_add(mut s, 3, 1, true, 0)?
+    cs_add(mut s, 4, 1, true, 0)?
+    let counts = Vec.filled(8, 0u64)
+    let total: u64 = 0
+    let phase_start: u64 = 0
+    let grand: u64 = 0
+    for tick in 0..22_000u64 {
+        if tick == 2_000 {
+            cs_check(counts, total, (tick - phase_start) * 2_000, [1u64, 2], [3, 4], [5, 6, 7])
+            counts = Vec.filled(8, 0u64)
+            total = 0
+            phase_start = tick
+            cs_add(mut s, 5, 1, true, tick * 2)?
+            cs_add(mut s, 6, 1, true, tick * 2)?
+            assert s.rows.len() == 6
+        }
+        if tick == 7_000 {
+            cs_check(counts, total, (tick - phase_start) * 2_000, [1u64, 2], [3, 4, 5, 6], [7])
+            counts = Vec.filled(8, 0u64)
+            total = 0
+            phase_start = tick
+            media_drop(mut s, GuestId { value: 1 }, 1)
+            cs_add(mut s, 3, 2, false, tick * 2)?
+            assert s.rows.len() == 5
+        }
+        if tick == 12_000 {
+            cs_check(counts, total, (tick - phase_start) * 2_000, [2u64, 3], [4, 5, 6], [1, 7])
+            counts = Vec.filled(8, 0u64)
+            total = 0
+            phase_start = tick
+            for i in 0..s.rows.len() {
+                if s.rows[i].media.guest.value == 4 { s.rows[i].rtc = false }
+            }
+        }
+        if tick == 17_000 {
+            cs_check(counts, total, (tick - phase_start) * 2_000, [2u64, 3, 4], [5, 6], [1, 7])
+            counts = Vec.filled(8, 0u64)
+            total = 0
+            phase_start = tick
+            media_drop(mut s, GuestId { value: 2 }, 1)
+            media_drop(mut s, GuestId { value: 3 }, 2)
+            media_drop(mut s, GuestId { value: 5 }, 1)
+            assert s.rows.len() == 2
+        }
+        let now = tick * 2_000
+        for i in 0..s.rows.len() {
+            if tick % 8 == 0 { s.rows[i].photo = .Some([1u8].to_vec()) }
+        }
+        camera_dispatch(mut s, now)
+        for i in 0..s.rows.len() {
+            if !s.rows[i].camera.ready { continue }
+            s.rows[i].camera.ready = false
+            s.rows[i].photo = .None
+            let id = s.rows[i].media.guest.value
+            counts[id] = counts[id] + 1
+            total += 1
+            grand += 1
+        }
+        assert grand * 1_000_000 <= (tick + 1) * 2_000 * CAMERA_TOTAL + 1_500_000
+    }
+    cs_check(counts, total, (22_000 - phase_start) * 2_000, [4u64], [6], [1, 2, 3, 5, 7])
+}

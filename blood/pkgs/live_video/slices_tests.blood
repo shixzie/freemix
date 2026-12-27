@@ -53,3 +53,51 @@ test "slices reject invalid frames, bounds, orientations and folded corners" {
     s.corners = [(0, 0), (4, 0), (4, 0), (0, 3)]
     assert (try s.render(src, 4, 3)).is_err()
 }
+
+test "slices edge feather ramps alpha inward and zero leaves pixels unchanged" {
+    let src = freemix.video.FrameBuffer.solid(1, 1, freemix.video.Rgba8.new(200, 100, 50, 200))?
+    let base = OutputSlice {
+        crop: freemix.video.CropRect.new(0, 0, 1, 1)
+        corners: [(0, 0), (6, 0), (6, 6), (0, 6)]
+    }
+    assert base.edge_feather == 0
+    let plain = base.render(src, 6, 6)?
+    assert plain.pixel(0, 0) == .Some(freemix.video.Rgba8.new(200, 100, 50, 200))
+    let s = base
+    s.edge_feather = 2
+    let out = s.render(src, 6, 6)?
+    assert out.pixel(0, 0) == .Some(freemix.video.Rgba8.new(200, 100, 50, 50))
+    assert out.pixel(1, 1) == .Some(freemix.video.Rgba8.new(200, 100, 50, 150))
+    assert out.pixel(2, 2) == .Some(freemix.video.Rgba8.new(200, 100, 50, 200))
+    let shifted = base
+    shifted.corners = [(2, 0), (8, 0), (8, 6), (2, 6)]
+    shifted.edge_feather = 2
+    let edge = shifted.render(src, 8, 6)?
+    assert edge.pixel(0, 0) == .Some(freemix.video.Rgba8.transparent())
+    assert edge.pixel(2, 3) == out.pixel(0, 0)
+    assert edge.pixel(3, 3) == out.pixel(1, 1)
+    assert edge.pixel(4, 3) == out.pixel(2, 2)
+    assert edge.pixel(7, 3) == out.pixel(0, 0)
+}
+
+test "slices edge feather measures sloped destination edges and rejects excess feather" {
+    let src = freemix.video.FrameBuffer.solid(1, 1, freemix.video.Rgba8.new(200, 100, 50, 255))?
+    let s = OutputSlice {
+        crop: freemix.video.CropRect.new(0, 0, 1, 1)
+        corners: [(3, 0), (6, 3), (3, 6), (0, 3)]
+        edge_feather: 2
+    }
+    let out = s.render(src, 6, 6)?
+    assert out.pixel(0, 0) == .Some(freemix.video.Rgba8.transparent())
+    let sloped = out.pixel(3, 2) ?? freemix.video.Rgba8.transparent()
+    assert sloped.r == 200 && sloped.g == 100 && sloped.b == 50
+    // Distance to (3,0)-(6,3) is sqrt(2), so the ramp keeps 1/sqrt(2).
+    assert sloped.a >= 179 && sloped.a <= 181
+    let turned = s
+    turned.turns = 1
+    let turned_out = turned.render(src, 6, 6)?
+    assert turned_out.pixel(0, 0) == .Some(freemix.video.Rgba8.transparent())
+    assert turned_out.pixel(3, 2) == .Some(sloped)
+    s.edge_feather = MAX_SLICE_FEATHER + 1
+    assert (try s.render(src, 6, 6)) is .Err(.InvalidCanvas)
+}

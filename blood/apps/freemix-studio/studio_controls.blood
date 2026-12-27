@@ -1,0 +1,19 @@
+namespace freemix_studio_main
+
+// Keep AppKit's dynamic colors, focus rings and disabled states in every
+// window that shares these controls, including those using light Aqua.
+priv fn studio_control_font(view: Ref, role: freemix.desktop.StudioRole) needs { OutputKit } {
+    let style = freemix.desktop.studio_style(role)
+    let cls = OutputKit.font_class()
+    let font = if style.bold { OutputKit.bold(cls, style.size) } else { OutputKit.regular(cls, style.size) }
+    OutputKit.set_font(view, font)
+}
+
+// Scope Dark Aqua to the board. In increased contrast, inherit the user's
+// accessibility appearance, including their choice of light or dark.
+priv fn studio_board_appearance(win: Ref) needs { OutputKit } {
+    if OutputKit.increased_contrast(OutputKit.workspace(OutputKit.workspace_class())) { return }
+    if OutputKit.appearance(OutputKit.appearance_class(), given("NSAppearanceNameDarkAqua")) is .Some(dark) {
+        OutputKit.set_appearance(win, dark)
+    }
+}

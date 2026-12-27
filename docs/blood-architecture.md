@@ -321,10 +321,10 @@ has not been proven on GitHub. One run of `fmci` was green, in 18:56; the target
 minutes. `.github/workflows/tools.yml` needs no secret: it runs the tests of the CI tools
 and fails if a Rust file comes back.
 
-**Last results.** On commit `40aeab3a`, 8,554 of 8,561 tests passed in one run on Linux x64.
-The other 7 pass when they run alone. The ledger has 106 rows: 85 are `exercised`, 20 are
-`adapter` and 1 is `model`. `exercised` means that tests or scripts ran the code. It does
-not mean that the feature is finished; each row states its gap.
+**Progress.** [The ledger](../blood/roadmap.toml) covers 106 original requirements and 11 VJ
+requirements. From `blood/`, run `freemix-verify climb .. > dist/climb.html` to compare
+evidence across revisions. `exercised` means a test or script ran the code. Check each
+row's remaining gap before making a release claim.
 
 **WebAssembly.** `freemix.webui` can be built as a module for a browser
 ([`blood/README.md`](../blood/README.md)). No page that `freemixd` serves loads the module. The
@@ -333,7 +333,7 @@ This is apart from `freemix.wasm`, an interpreter that runs the scripts of a sho
 
 ---
 
-## 7. Limits, faults and history
+## 7. Limits and integration checks
 
 ### 7.1 Known faults
 
@@ -361,37 +361,28 @@ internet.
 The daemon makes its own access tokens when none are given, and it refuses the old example
 tokens. The open findings are in [`SECURITY_REVIEW.md`](../blood/SECURITY_REVIEW.md).
 
-### 7.3 Where the Rust code went
+### 7.3 Integration checks
 
-FreeMix was first written in Rust. **None of the crates named here exist in this tree.** Read
-them with `git show 40aeab3a:PATH`. A comment in the code that says "ported from" means one
-of them. Most crates `fm-NAME` became `freemix.NAME`. The others:
-
-| Former crate | Now |
-|---|---|
-| `fm-grade`, `fm-scopes` | `freemix.color` |
-| `fm-preset-file` | `freemix.preset` |
-| `fm-record-doc` | `freemix.record` |
-| `fm-plugin-host-api`, `fm-plugin-host` | `freemix.plugin_api`, `freemix.plugins` |
-| `fm-dsp-host` | `freemix.audio`, `freemix-dsp-host` |
-| `fm-codec-api`, `fm-codec-ffmpeg` | `freemix.codec`; the running processes are in `freemix.live_source` and `freemix.live_sink` |
-| `fm-codec-image` | `freemix.video`, `freemix.render` |
-| `fm-io-api`, `fm-io-linux`, `fm-io-macos`, `fm-io-pipewire` | `freemix.caps`, `freemix.io`, `freemix.devices` |
-| `fm-io-network`, `fm-io-omt`, `fm-io-srt`, `fm-io-webrtc` | `freemix.network` |
-| `fm-browser-input` | `freemix.browser` |
-| `fm-virtual-set` | `freemix.virtualset` |
-| `fm-daemon-render`, `fm-overlay-layout`, `fm-title-render` | `freemix.render`, `freemix.titles` |
-| `fm-daemon-web`, `fm-vmix-compat` | `freemix.api`, `freemix.gateway`, `freemix.web_access` |
-| `fm-daemon-native` | `freemixd` and the `freemix.live_*` packages |
-| `fm-daemon-status` | `freemix.observability`, `freemixd` |
-| `fm-ui-model`, `fm-ui-egui` | `freemix.ui`; the windows are new, in `freemix.desktop` |
-| `freemix-web` | `freemix.webui` |
-| `xtask` | `freemix-verify` |
+- Check the bounds on receipts (1,024), history (100), inputs (256) and queued overlays
+  (64). A slow reader needs an explicit drop or resync policy. Pictures, levels and
+  health have their own clocks and must never advance the durable revision.
+- Track preparation, scheduling and realization, failure or supersession per domain.
+  Persist a mutation and its receipt before publishing it. Send the result before its
+  events. Check line framing at 65,536 bytes, rejection of CR and decoder reset after
+  overflow. The client answers `Heartbeat` with `HeartbeatAcknowledgement`.
+- Keep `freemix.sim` independent of engine, persistence, protocol and server. Use the VM
+  for deterministic task and simulated clock tests. A zero-capacity channel is unbounded;
+  close queues before joining workers and avoid blocking sends during shutdown.
+- Verify replay event and reel persistence across restart, controller bindings, third-party
+  audio plug-in loading, capture format enumeration and continuous streaming separately.
+  A batch media job cannot establish continuous delivery. For data, social and preset
+  adapters, trace a mapped value through to the actual title, colour or automation target.
 
 ### 7.4 Repository hygiene
 
-- The original Rust tree is removed; its last commit is `40aeab3a`. The feature list is
-  `blood/features.toml`, which `freemix-verify` reads.
+- `freemix-verify` reads `blood/features.toml`. Keep capability grants on workspace
+  dependencies that wrap HTTP as well as on the external dependency: check the root
+  authority for Clock, Fs, Net, Process, Random and Scheduler.
 - `blood/.gitignore` ignores `.blood/`, `*.wasm`, `*.o`, `*.dll`, `*.exe`. `.blood/` is a
   local compiler store/package-mount cache: never commit it, especially an untrusted store
   (security boundary per Blood docs). Keep `pkgs/_deps` committed — it anchors

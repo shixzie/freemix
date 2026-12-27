@@ -1,0 +1,144 @@
+namespace freemix.desktop
+
+// Eight overlay buttons, two section headings and their two trailing controls,
+// then a name, track background and peak readout per input and master.
+priv const MIXER_TILES: u64 = 39
+priv const MIXER_BARS: u64 = 72
+
+priv fn mixer_audio_area(area: Rect) -> Rect {
+    let offset = (area.w * 0.35).floor() + 4.0
+    box_at(area.x + offset, area.y, area.w - offset, area.h)
+}
+
+priv fn mixer_overlays(mut tiles: Vec<Tile>, desk: Desk, area: Rect) {
+    let y = area.y + area.h - 22.0
+    let arranging = desk.work.arranging
+    let heading = if arranging { "Overlays   ·   Select two to swap" } else { "Overlays   ·   ⇧ 1–8" }
+    let title = tile(box_at(area.x, y, area.w - 72.0, 22.0), .Idle, heading, "", PANEL, WHITE, 11.0)
+    title.left = true
+    tiles.push(move title)
+    tiles.push(tile(box_at(area.x + area.w - 70.0, y, 70.0, 22.0), .Arrange,
+        if arranging { "Done" } else { "Arrange" }, "", BUTTON, if arranging { GOLD } else { BLUE }, 11.0))
+    // Prefer long rows for source names when four rows fit comfortably.
+    let columns = if area.h >= 122.0 { 2u64 } else { 4u64 }
+    let step = (area.w + 3.0) / columns.to_f64()
+    let row = (area.h - 22.0) / (8 / columns).to_f64()
+    for slot in 0..8 {
+        let x = area.x + (slot % columns).to_f64() * step
+        let bottom = y - (slot / columns + 1).to_f64() * row
+        let item = work_tool(desk, slot, box_at(x, bottom, step - 3.0, row - 3.0))
+        item.size = 11.0
+        item.left = step >= 120.0
+        if !arranging && item.action is .Overlay(channel) {
+            item.hint = "${item.title}   ·   Shift + ${channel} toggles this overlay using Preview."
+            if item.bg == GOLD {
+                item.bg = 0x19365b
+                item.ink = WHITE
+                item.title = "●  ${item.title}"
+            }
+        }
+        tiles.push(move item)
+    }
+}
+
+// Resolve names and readings by id: the audio endpoint can omit inputs and
+// return them in a different order from the video bank. Master is always last.
+priv fn mixer_channels(desk: Desk) -> Vec<InputLevel> {
+    let rows: Vec<InputLevel> = []
+    let .Some(audio) = desk.levels else { return rows }
+    if desk.status is .Some(status) {
+        for slot in 0..8 {
+            let index = desk.page * 8 + slot
+            if index >= status.inputs.len() { break }
+            for level in audio.inputs {
+                if level.input == status.inputs[index].id {
+                    rows.push(level)
+                    break
+                }
+            }
+        }
+    }
+    rows.push(InputLevel { input: 0, peak_dbfs: audio.peak_dbfs, rms_dbfs: audio.rms_dbfs, muted: false })
+    rows
+}
+
+priv fn mixer_column(audio: Rect, index: u64, count: u64) -> Rect {
+    let step = audio.w / count.to_f64()
+    box_at(audio.x + step * index.to_f64(), audio.y, step - 1.0, audio.h - 23.0)
+}
+
+priv fn mixer_db(db: f32) -> str {
+    if !(db >= -999.9 && db <= 999.9) { return "—" }
+    let value = (db.to_f64() * 10.0).round().to_i64()
+    let magnitude = if value < 0 { -value } else { value }
+    let sign = if value < 0 { "−" } else { "" }
+    "${sign}${magnitude / 10}.${magnitude % 10}"
+}
+
+priv fn mixer_strip(mut tiles: Vec<Tile>, desk: Desk, area: Rect) {
+    let end = tiles.len() + MIXER_TILES
+    if desk.work.active == .Switcher {
+        let audio = mixer_audio_area(area)
+        mixer_overlays(mut tiles, desk, box_at(area.x, area.y, audio.x - area.x - 4.0, area.h))
+        let y = area.y + area.h - 22.0
+        let title = tile(box_at(audio.x, y, 108.0, 22.0), .Idle, "Audio Mixer", "", PANEL, WHITE, 11.0)
+        title.left = true
+        tiles.push(move title)
+        tiles.push(tile(box_at(audio.x + 108.0, y, audio.w - 108.0, 22.0), .Idle,
+            "RMS  /  Peak     ·     −60 to 0 dBFS", "", PANEL, DIM, 10.0))
+        let rows = mixer_channels(desk)
+        if rows.is_empty() {
+            tiles.push(tile(box_at(audio.x, audio.y, audio.w, audio.h - 23.0), .Idle,
+                "Audio meters unavailable", "", PANEL, DIM, 11.0))
+        }
+        for i in 0..rows.len() {
+            let r = mixer_column(audio, i, rows.len())
+            let level = rows[i]
+            let master = i + 1 == rows.len()
+            let name = if master { "Master" } else if desk.status is .Some(status) {
+                input_name(status, level.input)
+            } else { "Input ${level.input}" }
+            let bg = if master { BUTTON } else { PANEL }
+            let peak = mixer_db(level.peak_dbfs)
+            let label = tile(box_at(r.x, r.y + r.h - 19.0, r.w, 19.0), .Idle,
+                name, "", bg, if level.muted { DIM } else { WHITE }, 11.0)
+            label.hint = "${name}   ·   RMS ${mixer_db(level.rms_dbfs)} dBFS   ·   Peak ${peak} dBFS"
+            tiles.push(move label)
+            let text = if level.muted { "Muted" } else if r.w < 66.0 { peak.clone() } else { "${peak} dB" }
+            let ink = if level.muted { DIM } else if level.peak_dbfs >= -1.0 { RED }
+                else if level.peak_dbfs >= -9.0 { GOLD } else { WHITE }
+            tiles.push(tile(box_at(r.x, r.y + 17.0, r.w, r.h - 36.0), .Idle, "", "", bg, ink, 10.0))
+            tiles.push(tile(box_at(r.x, r.y, r.w, 17.0), .Idle, text, "", bg, ink, 10.0))
+        }
+    }
+    while tiles.len() < end { tiles.push(blank()) }
+}
+
+priv fn mixer_track(mut bars: Vec<Bar>, track: Rect, db: f32, muted: bool) {
+    bars.push(Bar { rect: track, color: 0x101215 })
+    let top = portion(db) * track.h
+    let bottom = 0.0
+    for limit in [-9.0f32, -1.0f32, 0.0f32] {
+        let edge = portion(limit) * track.h
+        let high = if top < edge { top } else { edge }
+        let color = if muted { DIM } else if limit == -9.0 { GREEN } else if limit == -1.0 { GOLD } else { RED }
+        bars.push(Bar { rect: box_at(track.x, track.y + bottom, track.w, high - bottom), color })
+        bottom = high
+    }
+}
+
+priv fn mixer_bars(mut bars: Vec<Bar>, desk: Desk, area: Rect) {
+    let end = bars.len() + MIXER_BARS
+    if desk.work.active == .Switcher {
+        let audio = mixer_audio_area(area)
+        let rows = mixer_channels(desk)
+        for i in 0..rows.len() {
+            let r = mixer_column(audio, i, rows.len())
+            let level = rows[i]
+            let center = (r.x + r.w / 2.0).floor()
+            mixer_track(mut bars, box_at(center - 11.0, r.y + 19.0, 10.0, r.h - 40.0), level.rms_dbfs, level.muted)
+            mixer_track(mut bars, box_at(center + 1.0, r.y + 19.0, 10.0, r.h - 40.0), level.peak_dbfs, level.muted)
+        }
+    }
+    while bars.len() < end { bars.push(Bar { rect: box_at(0.0, 0.0, 0.0, 0.0), color: CANVAS }) }
+}

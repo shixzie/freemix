@@ -1,0 +1,142 @@
+namespace freemix.desktop
+
+// Separate from the live monitor channels, including the return path.
+@derive(Copy, Eq)
+priv struct SourceJob { epoch: u64, slot: u64, id: u64, sent: u64 }
+priv struct SourceReply { job: SourceJob, png: Vec<u8>, finished: u64 }
+priv struct SourceLane {
+    jobs: std.sync.Channel<SourceJob>
+    replies: std.sync.Channel<SourceReply>
+}
+
+priv fn source_lane() -> SourceLane {
+    SourceLane { jobs: std.sync.Channel.new<SourceJob>(1), replies: std.sync.Channel.new<SourceReply>(1) }
+}
+
+priv fn source_release(move lane: SourceLane) {
+    let SourceLane { jobs, replies } = move lane
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move replies)
+}
+
+// Decode and shrink off the UI thread. Only a bounded PNG reaches AppKit.
+priv fn source_small(png: [u8]) -> Vec<u8> {
+    let raster = open_picture(png)
+    if raster.w == 0 || raster.h == 0 { return [] }
+    let step = std.num.max((raster.w + 319) / 320, (raster.h + 319) / 320)
+    let (w, h, rgba) = thin(raster.rgba.view_of(), raster.w, raster.h, step)
+    let small = CanvasImage { width: w.to_u32(), height: h.to_u32(), rgba: move rgba }
+    small.to_png() ?? Vec.new()
+}
+
+priv fn source_worker(endpoint: Endpoint, lane: SourceLane) needs { http.Client, std.sys.Clock } {
+    while (try lane.jobs.recv()) is .Ok(job) {
+        let bytes = monitor(endpoint, "/api/monitor/preview?input=${job.id}")
+        let png: Vec<u8> = if bytes.len() > 0 { source_small(bytes.view_of()) } else { [] }
+        let reply = SourceReply { job, png: move png, finished: std.sys.Clock.now() }
+        if lane.replies.try_send(move reply) is .Err(_) { return }
+    }
+}
+
+priv const SOURCE_INTERVAL: u64 = 250 * MS
+priv const SOURCE_LIFETIME: u64 = 4_000 * MS
+
+priv struct SourceBank {
+    epoch: u64 = 0
+    active: bool = false
+    page: u64 = 0
+    show: str = ""
+    revision: u64 = 0
+    frame: u64 = 0
+    inputs: Vec<freemix.api.ApiInputView> = []
+    cursor: u64 = 0
+    busy: bool = false
+    due: u64 = 0
+    pending: Option<SourceReply> = .None
+    expires: [u64; 8] = [0,0,0,0,0,0,0,0]
+}
+
+// Retain the in-flight flag and rate limit across invalidation. A reply from
+// before a disconnect or page round trip must still drain before the next job.
+priv fn source_reset(mut bank: SourceBank) {
+    bank.epoch += 1
+    bank.active = false
+    bank.inputs = []
+    bank.pending = .None
+    bank.expires = [0,0,0,0,0,0,0,0]
+}
+
+priv fn source_sync(mut bank: SourceBank, desk: Desk, watching: bool) {
+    if !watching || !desk.online || desk.status is .None {
+        if bank.active { source_reset(mut bank) }
+        return
+    }
+    let .Some(status) = desk.status else { return }
+    let first = desk.page * 8
+    let count = std.num.min(8u64, status.inputs.len().saturating_sub(first))
+    let changed = !bank.active || bank.page != desk.page || bank.show != status.show_name
+        || bank.revision != status.revision || bank.frame > status.frame || bank.inputs.len() != count
+    if !changed {
+        for i in 0..count {
+            if bank.inputs[i] != status.inputs[first + i] {
+                changed = true
+                break
+            }
+        }
+    }
+    bank.frame = status.frame
+    if !changed { return }
+    source_reset(mut bank)
+    bank.page = desk.page
+    bank.show = status.show_name.clone()
+    bank.revision = status.revision
+    for i in 0..count { bank.inputs.push(status.inputs[first + i].clone()) }
+    bank.active = true
+}
+
+priv fn source_available(bank: SourceBank, slot: u64) -> bool {
+    if !bank.active || slot >= bank.inputs.len() { return false }
+    let item = bank.inputs[slot]
+    item.id != 0 && !item.closed && !item.preparing && item.offline is .None
+}
+
+priv fn source_accept(mut bank: SourceBank, move reply: SourceReply, now: u64) {
+    // Space requests from completion, even after slow replies or failures.
+    bank.busy = false
+    bank.due = reply.finished + SOURCE_INTERVAL
+    let job = reply.job
+    if job.epoch != bank.epoch || !source_available(bank, job.slot)
+        || bank.inputs[job.slot].id != job.id { return }
+    bank.expires[job.slot] = 0
+    if reply.png.len() == 0 || now >= job.sent + SOURCE_LIFETIME { return }
+    bank.pending = .Some(move reply)
+}
+
+priv fn source_next(bank: SourceBank, desk: Desk, traffic: Traffic, visible: [bool; 8]) -> Option<SourceJob> {
+    if !bank.active || bank.busy || desk.now < bank.due { return .None }
+    for offset in 0..8 {
+        let slot = (bank.cursor + offset) % 8
+        if visible[slot] && source_available(bank, slot) && thumb_bus(desk, traffic, slot) == .Blank {
+            return .Some(SourceJob { epoch: bank.epoch, slot, id: bank.inputs[slot].id, sent: desk.now })
+        }
+    }
+    .None
+}
+
+priv fn source_tick(desk: Desk, tiles: Vec<Tile>, traffic: Traffic, watching: bool, lane: SourceLane, mut cache: ThumbCache) {
+    source_sync(mut cache.bank, desk, watching)
+    if lane.replies.try_recv() is .Ok(reply) { source_accept(mut cache.bank, move reply, desk.now) }
+    if !cache.bank.active || cache.bank.busy || desk.now < cache.bank.due { return }
+    let visible = [false,false,false,false,false,false,false,false]
+    for item in tiles {
+        if item.action is .Select(slot) && slot < 8 && item.subtitle.len == 0 {
+            visible[slot] = thumb_box(item.rect).w > 0.0
+        }
+    }
+    if source_next(cache.bank, desk, traffic, visible) is .Some(job) {
+        if lane.jobs.try_send(job) is .Ok(_) {
+            cache.bank.busy = true
+            cache.bank.cursor = (job.slot + 1) % 8
+        }
+    }
+}

@@ -1,0 +1,82 @@
+namespace freemix.desktop
+
+// Shared boundaries keep the labels and the track on the same hit grid.
+priv fn inspector_cell(frame: Rect, i: u64, count: u64) -> Rect {
+    let left = frame.x + frame.w * (i.to_f64() / count.to_f64())
+    let right = frame.x + frame.w * ((i + 1).to_f64() / count.to_f64())
+    box_at(left, frame.y, right - left, frame.h)
+}
+
+priv fn inspector_segments(mut tiles: Vec<Tile>, frame: Rect, selected: u64, titles: Vec<str>, actions: Vec<Action>) {
+    if frame.w <= 0.0 || frame.h <= 0.0 || titles.len() != actions.len() { return }
+    for i in 0..actions.len() {
+        let cell = inspector_cell(frame, i, actions.len())
+        tiles.push(studio_segment(cell, actions[i], titles[i], i == selected))
+    }
+}
+
+// Paint each layer only in the target it belongs to. Even a thumb straddling
+// two targets must dispatch the same action as the space directly above it.
+// Empty intersections retain a zero-width slot for the next AppKit paint.
+priv fn inspector_strip(mut tiles: Vec<Tile>, cell: Rect, action: Action, start: f64, end: f64, height: f64, color: u64, rounded: bool = false) {
+    let left = canvas_within(start, cell.x, cell.x + cell.w)
+    let right = canvas_within(end, cell.x, cell.x + cell.w)
+    let x = if right == left { cell.x + cell.w / 2.0 } else { left }
+    let rect = box_at(x, cell.y + (cell.h - height) / 2.0, right - left, height)
+    let strip = tile(rect, action, "", "", color, color, 10.0)
+    strip.radius = if rounded && left == start && right == end { height / 2.0 } else { 0.0 }
+    tiles.push(strip)
+}
+
+priv fn inspector_slider(mut tiles: Vec<Tile>, frame: Rect, amount: f64, actions: Vec<Action>, labels: Vec<str> = []) {
+    if frame.w <= 0.0 || frame.h <= 0.0 || actions.len() == 0 { return }
+    let knob = std.f64.min(10.0, std.f64.min(frame.h, frame.w))
+    let x = frame.x + (frame.w - knob) * canvas_within(amount, 0.0, 1.0)
+    let rail = std.f64.min(3.0, knob)
+    for i in 0..actions.len() {
+        let cell = inspector_cell(frame, i, actions.len())
+        let action = actions[i]
+        let target = studio_tile(cell, action, "", .Panel)
+        target.spoken = if i < labels.len() { labels[i].clone() } else { "${i + 1} of ${actions.len()}" }
+        tiles.push(target)
+        inspector_strip(mut tiles, cell, action, frame.x, frame.x + frame.w, rail, 0x383c42)
+        inspector_strip(mut tiles, cell, action, frame.x, x + knob / 2.0, rail, 0x3878ed)
+        inspector_strip(mut tiles, cell, action, x, x + knob, knob, WHITE, true)
+    }
+}
+
+priv fn inspector_toggle(mut tiles: Vec<Tile>, frame: Rect, title: str, on: bool, action: Action) {
+    if frame.w <= 0.0 || frame.h <= 0.0 { return }
+    let h = std.f64.min(12.0, std.f64.min(frame.h, frame.w / 2.0))
+    let x = frame.x + frame.w - 2.0 * h
+    let label = studio_tile(box_at(frame.x, frame.y, x - frame.x, frame.h), action, title, .Label)
+    label.left = true
+    label.spoken = "${title}, ${if on { "on" } else { "off" }}"
+    tiles.push(label)
+    let track = box_at(x, frame.y, 2.0 * h, frame.h)
+    tiles.push(studio_tile(track, action, "", .Panel))
+    inspector_strip(mut tiles, track, action, x, x + track.w, h, if on { 0x3878ed } else { 0x555b64 }, true)
+    let thumb = if on { x + h } else { x }
+    inspector_strip(mut tiles, track, action, thumb + h / 8.0, thumb + h * 0.875, h * 0.75, WHITE, true)
+}
+
+// Figure spaces reserve digit columns as the value crosses a power of ten.
+// Click the value to advance, or use the explicit minus and plus buttons.
+priv fn inspector_stepper(mut tiles: Vec<Tile>, frame: Rect, value: u64, decrease: Action, increase: Action) {
+    if frame.w <= 0.0 || frame.h <= 0.0 { return }
+    let side = std.f64.min(20.0, frame.w / 4.0)
+    let right = frame.x + frame.w - side
+    let digits = "${value}"
+    let text = ""
+    for _ in 0..(std.num.max(4u64, digits.len) - digits.len) { text.push(" ") }
+    text.push(digits)
+    let minus = studio_tile(box_at(frame.x, frame.y, side, frame.h), decrease, "−", .Button)
+    minus.spoken = "Decrease, ${value}"
+    tiles.push(minus)
+    let field = studio_tile(box_at(frame.x + side, frame.y, right - (frame.x + side), frame.h), increase, text, .Field)
+    field.spoken = "${value}, increase"
+    tiles.push(field)
+    let plus = studio_tile(box_at(right, frame.y, side, frame.h), increase, "+", .Button)
+    plus.spoken = "Increase, ${value}"
+    tiles.push(plus)
+}

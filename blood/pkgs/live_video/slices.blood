@@ -1,7 +1,12 @@
 namespace freemix.live_video
 
+/// Largest edge feather accepted by `OutputSlice.render`, in destination pixels.
+pub const MAX_SLICE_FEATHER: u32 = 8192
+
 /// Destination pixel edges, clockwise from top left. Flip the cropped
 /// source on its own axes before rotating clockwise in quarter turns.
+/// `edge_feather` ramps alpha inward from the destination quad's edges by
+/// that many pixels; zero leaves every channel untouched.
 @derive(Copy)
 pub struct OutputSlice {
     pub crop: freemix.video.CropRect
@@ -9,6 +14,42 @@ pub struct OutputSlice {
     pub flip_x: bool = false
     pub flip_y: bool = false
     pub turns: u32 = 0
+    pub edge_feather: u32 = 0
+}
+
+@derive(Copy)
+priv struct SliceEdge {
+    ax: f32
+    ay: f32
+    ex: f32
+    ey: f32
+    inv_len: f32
+}
+
+priv fn slice_edge(a: (u32, u32), b: (u32, u32)) -> SliceEdge {
+    let ax = a.0.to_f32()
+    let ay = a.1.to_f32()
+    let ex = b.0.to_f32() - ax
+    let ey = b.1.to_f32() - ay
+    let len = std.f32.sqrt(ex * ex + ey * ey)
+    SliceEdge { ax, ay, ex, ey, inv_len: if len > 0.0 { 1.0 / len } else { 0.0 } }
+}
+
+@inline(always)
+priv fn slice_edge_distance(edge: SliceEdge, px: f32, py: f32) -> f32 {
+    if edge.inv_len == 0.0 { return 0.0 }
+    let cross = edge.ex * (py - edge.ay) - edge.ey * (px - edge.ax)
+    if cross <= 0.0 { 0.0 } else { cross * edge.inv_len }
+}
+
+priv fn slice_feather_keep(edges: [SliceEdge; 4], px: f32, py: f32, feather: f32) -> f32 {
+    let nearest = slice_edge_distance(edges[0], px, py)
+    for i in 1..4u64 {
+        let other = slice_edge_distance(edges[i], px, py)
+        if other < nearest { nearest = other }
+    }
+    let keep = nearest / feather
+    if keep <= 0.0 { 0.0 } else if keep >= 1.0 { 1.0 } else { keep }
 }
 
 priv fn slice_point(p: (u32, u32), w: u32, h: u32) -> freemix.virtualset.NormalizedPoint {
@@ -26,9 +67,12 @@ priv fn slice_index(t: f32, size: u32) -> u32 {
 
 /// Offline nearest-neighbour sampling at destination pixel centres. Copy all
 /// four channels verbatim; pixels outside the quad stay transparent black.
+/// With `edge_feather > 0`, alpha is multiplied by a linear ramp from zero at
+/// the destination quad's edges to one at that distance inward; RGB is kept.
 pub fn OutputSlice.render(s: OutputSlice, src: freemix.video.FrameBuffer, w: u32, h: u32)
     -> freemix.video.FrameBuffer fails { VideoError } {
     if w == 0 || h == 0 || w > 8192 || h > 8192 || s.turns > 3
+        || s.edge_feather > MAX_SLICE_FEATHER
         || src.width > 8192 || src.height > 8192 || src.stride < src.row_bytes()
         || src.stride > freemix.video.MAX_FRAME_BYTES || src.byte_len() != src.pixels.len()
         || s.crop.clamp_to(src.width, src.height) != .Some(s.crop) {
@@ -47,6 +91,8 @@ pub fn OutputSlice.render(s: OutputSlice, src: freemix.video.FrameBuffer, w: u32
         fail VideoError.InvalidCanvas
     }
     let map = plane.homography()
+    let edges = [slice_edge(c[0], c[1]), slice_edge(c[1], c[2]), slice_edge(c[2], c[3]), slice_edge(c[3], c[0])]
+    let feather = s.edge_feather.to_f32()
     let out = freemix.video.FrameBuffer.packed(w, h) catch { _ => fail VideoError.InvalidCanvas }
     for y in 0..h.to_u64() {
         for x in 0..w.to_u64() {
@@ -64,6 +110,15 @@ pub fn OutputSlice.render(s: OutputSlice, src: freemix.video.FrameBuffer, w: u32
             let sx = s.crop.x + slice_index(if s.flip_x { 1.0 - a } else { a }, s.crop.width)
             let sy = s.crop.y + slice_index(if s.flip_y { 1.0 - b } else { b }, s.crop.height)
             let .Some(pixel) = src.pixel(sx, sy) else { fail VideoError.InvalidCanvas }
+            if s.edge_feather > 0 {
+                let keep = slice_feather_keep(edges, x.to_f32() + 0.5, y.to_f32() + 0.5, feather)
+                if keep < 1.0 {
+                    let alpha = (pixel.a.to_f32() * keep + 0.5).to_u32()
+                    let shown = if alpha > 255 { 255u8 } else { alpha.to_u8() }
+                    out.set_pixel(x.to_u32(), y.to_u32(), freemix.video.Rgba8.with_alpha(pixel, shown))
+                    continue
+                }
+            }
             out.set_pixel(x.to_u32(), y.to_u32(), pixel)
         }
     }

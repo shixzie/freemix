@@ -30,6 +30,18 @@ pub extern service OutputKit {
     priv fn app_class() -> Ref;
     @objc_class("NSWindow")
     priv fn window_class() -> Ref;
+    @objc_class("NSWorkspace")
+    priv fn workspace_class() -> Ref;
+    @objc("sharedWorkspace")
+    priv fn workspace(cls: Ref) -> Ref;
+    @objc("accessibilityDisplayShouldIncreaseContrast")
+    priv fn increased_contrast(workspace: Ref) -> bool;
+    @objc_class("NSAppearance")
+    priv fn appearance_class() -> Ref;
+    @objc("appearanceNamed:")
+    priv fn appearance(cls: Ref, name: Ref) -> Option<Ref>;
+    @objc("setAppearance:")
+    priv fn set_appearance(win: Ref, appearance: Ref);
     @objc_class("NSView")
     priv fn view_class() -> Ref;
     @objc_class("NSString")
@@ -143,6 +155,8 @@ pub extern service OutputKit {
     priv fn ink(view: Ref, color: Ref);
     @objc("setFont:")
     priv fn set_font(view: Ref, font: Ref);
+    @objc("systemFontOfSize:")
+    priv fn regular(cls: Ref, size: f64) -> Ref;
     @objc("boldSystemFontOfSize:")
     priv fn bold(cls: Ref, size: f64) -> Ref;
     @objc("labelColor")

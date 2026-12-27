@@ -49,9 +49,6 @@ See the [repository guide](AGENTS.md) for the layout, checks and CI, and the
 [Blood architecture](docs/blood-architecture.md) describes the
 implementation.
 
-The Rust implementation this project started as was removed; its last commit
-is `40aeab3a`.
-
 ## License
 
 MIT OR Apache-2.0, at your choice.

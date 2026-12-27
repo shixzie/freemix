@@ -1,0 +1,50 @@
+namespace freemix.desktop
+
+// Values are in AppKit points and sRGB. The operator window and the native
+// tool windows share a type scale even when macOS paints the control itself.
+@derive(Copy, Eq, Show)
+pub enum StudioRole { Header, Label, Button, Field, Tab, Selected, Panel, Danger, Primary }
+
+@derive(Copy)
+pub struct StudioStyle {
+    pub size: f64 = 12.0
+    pub bg: u64 = PANEL
+    pub ink: u64 = WHITE
+    pub radius: f64 = 0.0
+    pub bold: bool = false
+}
+
+pub fn studio_style(role: StudioRole) -> StudioStyle {
+    match role {
+        .Header => StudioStyle { size: 13.0, bold: true },
+        .Label => StudioStyle { ink: DIM },
+        .Button => StudioStyle { bg: BUTTON, radius: 4.0 },
+        .Field => StudioStyle { bg: 0x141618, radius: 3.0 },
+        .Tab => StudioStyle { bg: 0x191c20, ink: 0xc2c6ca, radius: 4.0 },
+        .Selected => StudioStyle { bg: 0x354d70, ink: 0xe8f1ff, radius: 4.0, bold: true },
+        .Panel => StudioStyle { bg: 0x1b1e21 },
+        .Danger => StudioStyle { bg: 0x412127, ink: 0xff9a9d, radius: 4.0, bold: true },
+        .Primary => StudioStyle { bg: 0x275fbe, radius: 4.0, bold: true },
+    }
+}
+
+priv fn studio_tile(rect: Rect, action: Action, title: str, role: StudioRole) -> Tile {
+    let style = studio_style(role)
+    let item = tile(rect, action, title, "", style.bg, style.ink, style.size)
+    item.bold = style.bold
+    item.radius = style.radius
+    item
+}
+
+priv fn studio_caption(rect: Rect, title: str, ink: u64, strong: bool = false) -> Tile {
+    let item = studio_tile(rect, .Idle, title, if strong { .Header } else { .Label })
+    item.left = true
+    item.ink = ink
+    item
+}
+
+priv fn studio_segment(rect: Rect, action: Action, title: str, selected: bool) -> Tile {
+    let item = studio_tile(rect, action, title, if selected { .Selected } else { .Tab })
+    if selected { item.spoken = "${title}, selected" }
+    item
+}
