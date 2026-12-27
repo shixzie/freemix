@@ -160,8 +160,8 @@ test "newsroom fonts: a file that cannot be used leaves nothing behind" {
             std.sys.Fs.write_atomic("/fonts/bad.ttf", b"bad")?
             std.sys.Fs.symlink("/fonts/good.ttf", "/fonts/link.ttf")?
             for path in ["/fonts/bad.ttf", "/fonts/link.ttf", "/fonts/folder", "/fonts/missing.ttf"] {
-                assert newsroom_font_refused(.Some(path), .None)
-                assert newsroom_font_refused(.Some("/fonts/good.ttf"), .Some(path))
+                assert newsroom_font_refused(.Some(path.clone()), .None)
+                assert newsroom_font_refused(.Some("/fonts/good.ttf"), .Some(path.clone()))
             }
             // A bold face alone, and a font for a show without titles.
             assert newsroom_font_refused(.None, .Some("/fonts/good.ttf"))
