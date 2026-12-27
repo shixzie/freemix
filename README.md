@@ -22,9 +22,10 @@ the tests that prove it and what is still missing, is in the
 certified; what only people and real devices can prove is in
 [CERTIFICATION.md](blood/CERTIFICATION.md).
 
-Linux x64 is the only system the tree is built and tested on today. Windows,
-macOS and arm64 builds are in progress, and nothing has run on a graphics
-card yet.
+Linux x64 is the only system on which whole shows have been tested. On an
+Apple M5 the Metal and Vulkan picture tests and VideoToolbox trials pass, but
+no full show has run there. Linux arm64 is in progress and Windows is
+untested. On Linux the CPU still draws every picture that goes on air.
 
 ## Simulated quick start
 

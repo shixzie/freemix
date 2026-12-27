@@ -2,14 +2,15 @@
 
 [Specification index](README.md)
 
-Last updated: 2026-12-25
+Last updated: 2026-12-26
 
 These are the workflows FreeMix shall offer. Studio's controls are listed in
 [console-contract.md](console-contract.md).
 
-**State.** Studio is an AppKit program for macOS. Its page models have automated tests.
-Offscreen AppKit checks cover the switcher and selected tool windows. Hands-on
-operator acceptance remains open. There is no Studio window for Linux or Windows. The browser pages of the
+**State.** Studio is an AppKit program for macOS. Its page models are tested without
+a window. The switcher and selected tool windows passed offscreen tests on a Mac.
+Hands-on operator acceptance remains open. There is no Studio window for Linux
+or Windows. The browser pages of the
 daemon were tested on Linux in Chromium, Firefox and WebKitGTK.
 
 ## 1. UI technology boundary

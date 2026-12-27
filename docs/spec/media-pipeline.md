@@ -2,7 +2,7 @@
 
 [Specification index](README.md)
 
-Last updated: 2026-12-25
+Last updated: 2026-12-26
 
 Sections 1 to 10 are requirements. Section 11 says how the present tree does it and
 what is missing.
@@ -226,7 +226,7 @@ QR/audio-loop measurement fixtures validate true glass-to-glass latency.
 | RTMP ingest | Written in Blood | No RTMPS. Tried with FFmpeg as the publisher, not with hardware encoders |
 | OMT with VMX | Written in Blood | Tried on one machine only |
 | Guests (WebRTC) | Written in Blood, with FFmpeg for the codecs | No simulcast. Safari untested. The cryptography was not audited |
-| Telephones (SIP) | Written in Blood | No video calls |
+| Telephones (SIP) | Written in Blood | Video calls are opt-in. No real carrier was used |
 | Linux screens and sound | X11 and PipeWire, written in Blood | KDE's portal not tried |
 | Slides | LibreOffice, with poppler or MuPDF | The programs must be installed |
 | macOS cameras and screens | AVFoundation and ScreenCaptureKit helpers | Type-checked only |

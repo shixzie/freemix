@@ -2,7 +2,7 @@
 
 [Specification index](README.md)
 
-Last updated: 2026-12-25
+Last updated: 2026-12-26
 
 ## 1. Decision and present state
 
@@ -20,15 +20,18 @@ FreeMix is GPU-first: every picture that goes on air shall be drawn on the GPU.
 | Part | State |
 |---|---|
 | Picture on air | Drawn by the CPU renderer (`freemix.compositor`, `freemix.live_video`). |
-| `freemix.vulkan` | Finds a device, runs compute shaders, reads the result back. Two shaders exist: invert and a 3D LUT. |
-| `freemix-gpu-probe` | Runs both shaders on one 1920x1080 picture and compares the result with the CPU. It is a test program and not part of a release. |
-| `freemix-gpu` | Not in the tree. |
-| Link between the GPU renderer and `freemixd` | None. |
-| Real graphics cards | **Nothing has run on one.** The probe has run on a software Vulkan device only. |
+| `freemix.vulkan` | Finds a device, runs compute shaders, reads the result back. Its shaders composite two-layer scenes in 8 bits and in linear light, besides invert and a 3D LUT. |
+| `freemix-gpu-probe` | Runs the shaders and compares the result with the CPU. It is a test program and not part of a release. |
+| `freemix-gpu` | Draws two-layer scenes in a process of its own. It declines what it cannot draw exactly, and the CPU draws that picture. It is not part of a release. |
+| Link between the GPU renderer and `freemixd` | None. `freemix-gpu-rig`, a test program, starts the helper. |
+| Real graphics cards | One: an Apple M5 through MoltenVK. 300 eight-bit scenes matched the CPU byte for byte and 39 linear-light scenes passed. On Linux only a software Vulkan device was used. |
 | `freemix.gpu` | A simulated device model with tests. No program uses it. |
-| `freemix.metal` | An older Metal path. `freemixd` still chooses it on a Mac outside simulation. It is only type-checked. It contradicts the one-implementation decision, and it shall be removed or replaced when `freemix-gpu` exists. |
+| `freemix.metal` | An older Metal path. `freemixd` still chooses it on a Mac outside simulation. All ten of its tests passed on an Apple M5, but no full show has run on it. It contradicts the one-implementation decision, and it shall be removed or replaced when `freemix-gpu` is connected. |
 
-No timing measured so far says anything about a graphics card.
+The one timing of the helper is of a small scene: on the M5 a two-layer 1080p picture took
+11.8 ms through `freemix-gpu`, copies included, and 1.2 ms on the CPU. Heavy scenes, for which
+the GPU is meant, are not measured. The steps are in
+[CERTIFICATION.md](../../blood/CERTIFICATION.md#isolated-vulkan-helper).
 
 Browser WebGPU may be used for client-side previews. It is never the renderer of
 the show. OpenGL is not supported.
@@ -81,7 +84,8 @@ The shader set shall cover:
 - text, image and shape composition and title animation;
 - waveform, parade, vectorscope, histogram, false colour and pixel sampling.
 
-Only invert and the 3D LUT exist as shaders today. The rest exists, where the
+Scaling, placing and blending of two layers, the conversions they need, invert and the
+3D LUT exist as shaders today. The rest exists, where the
 [ledger](../../blood/roadmap.toml) says so, in the CPU renderer.
 
 Shader sources are in `blood/pkgs/vulkan/shaders`. `blood/tools/vulkan_shaders.py`
@@ -166,7 +170,8 @@ When the device or the renderer process is lost, the daemon shall:
 5. go back to the GPU at a frame boundary;
 6. ask the operator after repeated losses.
 
-This is untested, because the renderer process does not exist.
+The test program goes on with the CPU renderer when the helper declines a picture or
+fails. The daemon does none of this yet, because the helper is not connected to it.
 
 The CPU renderer must stay correct, since it is the reference. Its speed is not the
 target. The ledger records where it misses the frame time; many effects at 1080p do.

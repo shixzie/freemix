@@ -2,7 +2,7 @@
 
 [Specification index](README.md)
 
-Last updated: 2026-12-25
+Last updated: 2026-12-26
 
 This document says what FreeMix is for and what it must do. It does not say what
 works today. That is in the [roadmap ledger](../../blood/roadmap.toml), row by
@@ -41,7 +41,7 @@ The studio app shall start a supervised engine child process, sign in through a
 local credential made for that start, and present one operator interface. The
 project shall remain on air if the studio restarts.
 
-Studio is a macOS program today, and its windows have only been type-checked. No
+Studio is a macOS program today. Its windows passed offscreen tests on a Mac, and no
 person has used one. On Linux the start, the crash and the return were tested
 without a window.
 
