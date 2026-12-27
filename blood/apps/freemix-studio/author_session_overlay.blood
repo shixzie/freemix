@@ -15,7 +15,7 @@ priv fn author_overlay_up(mut w: AuthorOverlay, server: freemix.protocol.ServerI
     let moved = w.link.server is .Some(old) && !ob_home(old, server)
     if moved {
         // What the page still asks was meant for the other show, also a repeat.
-        w.link.first = .None
+        w.link.first = []
         w.link.answers = []
         w.link.epoch += 1
     }
