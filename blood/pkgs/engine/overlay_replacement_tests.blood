@@ -1,0 +1,70 @@
+namespace freemix.engine
+
+/// Input 4 is a title that the overlay desk took on channel 2.
+priv fn orp_taken() -> ShowState {
+    let show = odk_titled()
+    assert odk_quiet(mut show, 2, .Take { source: odk_source(4), cut: true }) == "ok"
+    assert show.titles[0].on_air_channel == .Some(2)
+    show
+}
+
+/// The title is off air, and neither a command, a cue nor a script that ends
+/// it again changes channel 2.
+priv fn orp_released(out: StepOutcome) {
+    let show = out.show.clone()
+    assert out.events.contains(EngineEvent.TitleOffAir { input: input4() })
+    assert show.titles[0].on_air_channel.is_none()
+    let commands: Vec<EngineCommand> = [.TitleOffAir { input: input4() }]
+    let .Ok(cue) = cue_action_to_command(show, .TitleOff { input: cs_fix(4) }, 1) else { assert false; return }
+    commands.push(cue)
+    let .Ok(script) = script_action_to_command(show, .TitleOff(.Number(4u32)), 1) else { assert false; return }
+    commands.push(script)
+    for command in commands {
+        assert command is .TitleOffAir { input } && input == input4()
+        assert refused(show, command).show.switcher.overlays[1] == show.switcher.overlays[1]
+    }
+}
+
+test "overlay replacement: plain commands release the desk's title and a late title off spares the new picture" {
+    for command in [EngineCommand.TakeOverlay { channel: 2, source: input1() }, .UpdateOverlay { channel: 2, source: input1() }] {
+        let out = ok(orp_taken(), command)
+        orp_released(out)
+        assert out.show.switcher.overlays[1].active && out.show.switcher.overlays[1].source == .Some(input1())
+    }
+    let queued = ok(orp_taken(), .QueueOverlay { channel: 2, source: input1() }).show
+    assert queued.titles[0].on_air_channel == .Some(2)
+    let next = ok(queued, .TakeNextOverlay { channel: 2 })
+    orp_released(next)
+    assert overlay_desk_wanted(next.show.switcher.overlays[1]) && next.show.switcher.overlays[1].source == .Some(input1())
+}
+
+test "overlay replacement: off and an empty queue release the title" {
+    for command in [EngineCommand.OverlayOff { channel: 2 }, .TakeNextOverlay { channel: 2 }] {
+        let out = ok(orp_taken(), command)
+        orp_released(out)
+        assert !out.show.switcher.overlays[1].active
+    }
+}
+
+test "overlay replacement: another title on the channel releases the first" {
+    let show = orp_taken()
+    let second = show.titles[0].clone()
+    second.input = input3()
+    second.on_air_channel = .None
+    show.inputs[2].source = .Title
+    show.titles.push(second)
+    let out = ok(show, .TitleTake { input: input3(), channel: 2 })
+    orp_released(out)
+    assert out.show.titles[1].on_air_channel == .Some(2) && out.show.switcher.overlays[1].source == .Some(input3())
+}
+
+test "overlay replacement: the same title and other channels keep it on air" {
+    let commands: Vec<EngineCommand> = [.TakeOverlay { channel: 2, source: input4() }, .UpdateOverlay { channel: 2, source: input4() },
+        .TakeOverlay { channel: 1, source: input1() }, .OverlayOff { channel: 1 }]
+    for command in commands {
+        let out = ok(orp_taken(), command)
+        assert out.show.titles[0].on_air_channel == .Some(2) && !out.events.contains(EngineEvent.TitleOffAir { input: input4() })
+        let off = ok(out.show, .TitleOffAir { input: input4() }).show
+        assert !off.switcher.overlays[1].active && off.titles[0].on_air_channel.is_none()
+    }
+}

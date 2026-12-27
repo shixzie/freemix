@@ -1,0 +1,118 @@
+namespace freemix.engine
+
+/// Input 4 is a title with a way in of 400 ms and out of 300 ms, as in the
+/// newsroom designs, on air on channel 2. At 25 frames per second: 40 ms each.
+priv fn oot_show(transition: freemix.switcher.OverlayTransitionKind, frames: u32, out_ms: u64 = 300) -> ShowState {
+    let show = ShowState.demo()
+    show.frame_rate = freemix.types.FPS_25
+    let template = score_template()
+    template.animation = freemix.titles.TitleAnimation.empty().with_durations(400, out_ms)
+    let .Ok(runtime) = (try freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(1))) else { assert false; return show }
+    show.inputs[3].source = .Title
+    show.titles.push(ShowTitle { input: input4(), runtime, template_id: 1, on_air_channel: .None })
+    show = ok(show, .ConfigureOverlayTransition { channel: 2, transition, duration_frames: frames }).show
+    assert odk_quiet(mut show, 2, .Take { source: odk_source(4), cut: true }) == "ok"
+    oot_ticks(show, 20)
+}
+
+priv fn oot_ticks(show: ShowState, frames: u64) -> ShowState {
+    let next = show.clone()
+    for _ in 0..frames {
+        let frame = next.current_frame + 1
+        next = tick_frame(next, EngineRuntime.new(), frame, frame * 40).show.clone()
+    }
+    next
+}
+
+priv fn oot_state(show: ShowState) -> freemix.titles.RuntimeState { show.titles[0].runtime.playback.state }
+
+test "overlay outro: stale ownership cannot remove a replacement at command or tick time" {
+    let show = oot_show(.Cut, 1)
+    show.switcher.overlays[1].source = .Some(input1())
+    assert refused(show, .TitleOffAir { input: input4() }).show.switcher.overlays[1].shows(input1())
+    show.titles[0].runtime.off_air()
+    let done = oot_ticks(show, 8)
+    assert done.switcher.overlays[1].shows(input1()) && done.titles[0].on_air_channel.is_none()
+}
+
+test "overlay outro: Off and re-take have separate trigger edges without a flash of an updated source" {
+    for kind in [freemix.switcher.OverlayTransitionKind.Cut, .Fade] {
+        let show = oot_show(kind, 20)
+        assert trigger_overlays(show)[1] == .Some(input4())
+        assert odk_quiet(mut show, 2, .Off { cut: false }) == "ok"
+        assert trigger_overlays(show)[1].is_none()
+        let kept = refused(show, .UpdateOverlay { channel: 2, source: input1() }).show
+        assert kept.switcher.overlays[1].shows(input4())
+        assert odk_quiet(mut show, 2, .Take { source: odk_source(4), cut: true }) == "ok"
+        assert trigger_overlays(show)[1] == .Some(input4())
+    }
+}
+
+test "overlay outro: a channel that cuts stays up until its title has played out" {
+    let show = oot_show(.Cut, 1)
+    assert oot_state(show) == .OnAir
+    let events: Vec<EngineEvent> = []
+    assert odk_do(mut show, 2, .Off { cut: false }, mut events) == "ok"
+    assert events.contains(EngineEvent.TitleOffAir { input: input4() }) && show.titles[0].on_air_channel.is_none()
+    assert !overlay_desk_wanted(show.switcher.overlays[1])
+    assert odk_quiet(mut show, 2, .Off { cut: false }) == "overlay_off"
+    // 300 ms are eight frames of 40 ms.
+    for _ in 0..7 {
+        show = oot_ticks(show, 1)
+        assert show.switcher.overlays[1].active && show.switcher.overlays[1].opacity == 255 && oot_state(show) == .Out
+    }
+    show = oot_ticks(show, 1)
+    assert !show.switcher.overlays[1].active && show.switcher.overlays[1].opacity == 0 && oot_state(show) == .OffAir
+}
+
+test "overlay outro: cut off, a title without a way out and other inputs go at once" {
+    let show = oot_show(.Cut, 1)
+    let cut = show.clone()
+    assert odk_quiet(mut cut, 2, .Off { cut: true }) == "ok" && !cut.switcher.overlays[1].active
+    // Also in the middle of the way out.
+    assert odk_quiet(mut show, 2, .Off { cut: false }) == "ok"
+    show = oot_ticks(show, 3)
+    assert odk_quiet(mut show, 2, .Off { cut: true }) == "ok" && !show.switcher.overlays[1].active
+    let plain = oot_show(.Cut, 1, 0)
+    assert odk_quiet(mut plain, 2, .Off { cut: false }) == "ok" && !plain.switcher.overlays[1].active
+    let other = oot_show(.Cut, 1)
+    assert odk_quiet(mut other, 2, .Update { source: odk_source(1) }) == "ok"
+    assert odk_quiet(mut other, 2, .Off { cut: false }) == "ok" && !other.switcher.overlays[1].active
+}
+
+test "overlay outro: a title that cannot play does not keep its channel up" {
+    let paused = oot_show(.Cut, 1)
+    paused.inputs[3].lifecycle.paused = true
+    assert odk_quiet(mut paused, 2, .Off { cut: false }) == "ok" && !paused.switcher.overlays[1].active
+    let still = oot_show(.Cut, 1)
+    still.titles[0].runtime.set_speed_permille(0)
+    assert odk_quiet(mut still, 2, .Off { cut: false }) == "ok" && !still.switcher.overlays[1].active
+}
+
+test "overlay outro: a title stays out until a longer fade has ended" {
+    let show = oot_show(.Fade, 20)
+    assert odk_quiet(mut show, 2, .Off { cut: false }) == "ok"
+    for _ in 0..19 {
+        show = oot_ticks(show, 1)
+        assert show.switcher.overlays[1].active && oot_state(show) == .Out
+    }
+    assert show.titles[0].runtime.playback.phase_elapsed_ms == 760
+    show = oot_ticks(show, 1)
+    assert !show.switcher.overlays[1].active && oot_state(show) == .OffAir
+}
+
+test "overlay outro: what comes next is not touched by the title that leaves" {
+    for kind in [freemix.switcher.OverlayTransitionKind.Cut, .Fade] {
+        let show = oot_show(kind, 20)
+        assert odk_quiet(mut show, 2, .Off { cut: false }) == "ok"
+        show = oot_ticks(show, 3)
+        let back = show.clone()
+        assert odk_quiet(mut show, 2, .Take { source: odk_source(1), cut: true }) == "ok"
+        show = oot_ticks(show, 30)
+        assert show.switcher.overlays[1].active && show.switcher.overlays[1].source == .Some(input1()) && oot_state(show) == .OffAir
+        // The title itself may be called back, and plays in again.
+        assert odk_quiet(mut back, 2, .Take { source: odk_source(4), cut: true }) == "ok" && oot_state(back) == .In
+        back = oot_ticks(back, 30)
+        assert back.switcher.overlays[1].active && oot_state(back) == .OnAir && back.titles[0].on_air_channel == .Some(2)
+    }
+}

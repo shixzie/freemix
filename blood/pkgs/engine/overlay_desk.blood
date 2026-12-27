@@ -27,7 +27,8 @@ pub enum OverlayDeskChange {
     Take { source: OverlayDeskSource, cut: bool }
     /// Another picture in a channel that is on, without a transition.
     Update { source: OverlayDeskSource }
-    /// `cut` also ends a transition that is already taking it off.
+    /// With the channel's transition. A channel that cuts lets its title play
+    /// out first. `cut` goes off at once, also in the middle of either.
     Off { cut: bool }
     /// Over the Preview picture only, or away again. What is on air stays.
     Preview { input: Option<freemix.types.InputId> }
@@ -191,6 +192,49 @@ priv fn overlay_desk_shown(mut show: ShowState, channel: u8, input: freemix.type
     events.push(.TitlePlaybackChanged { input, state: "in" })
 }
 
+/// How many frames a channel that cuts stays up after Off, so that its title can
+/// play out. Zero when there is nothing to wait for. A channel with a transition
+/// of its own goes off with that one. Ask before the title is released.
+priv fn overlay_desk_outro(show: ShowState, channel: u8) -> u32 {
+    let ch = show.switcher.overlays[(channel - 1).to_u64()].clone()
+    if ch.transition != .Cut || !ch.active { return 0 }
+    let .Some(input) = ch.source else { return 0 }
+    let .Some(i) = show.title_index(input) else { return 0 }
+    if show.titles[i].on_air_channel != .Some(channel) || !show.provider_running(input) { return 0 }
+    let playback = show.titles[i].runtime.playback
+    if playback.out_duration_ms == 0 { return 0 }
+    let scene = show.titles[i].runtime.scene
+    let delay: u64 = 0
+    if scene.animation.stagger_ms > 0 {
+        for index in 0..scene.elements.len() {
+            let id = scene.elements[index].id
+            if scene.animation.tracks.any({ track => track.element == id }) {
+                delay = index.saturating_mul(scene.animation.stagger_ms)
+            }
+        }
+    }
+    let duration = delay.saturating_add(playback.out_duration_ms)
+    let left = match playback.state {
+        .In | .OnAir => duration,
+        // Already on its way out. A paused one would never get there.
+        .Out => if playback.playing { duration.saturating_sub(playback.phase_elapsed_ms) } else { 0 },
+        _ => 0,
+    }
+    // What one tick of `tick_show` plays, which is whole milliseconds.
+    let step = show.frame_ms().saturating_mul(playback.speed_permille) / 1000
+    if left == 0 || step == 0 { return 0 }
+    let frames = left / step + (if left % step == 0 { 0u64 } else { 1u64 })
+    std.num.min(frames, freemix.switcher.MAX_OVERLAY_TRANSITION_DURATION_FRAMES.to_u64()).to_u32()
+}
+
+/// Whether `input` is still in the picture of a channel that is going off.
+priv fn overlay_desk_leaving(show: ShowState, input: freemix.types.InputId) -> bool {
+    for ch in show.switcher.overlays {
+        if ch.source == .Some(input) && ch.automatic is .Some(run) && !run.target_active { return true }
+    }
+    false
+}
+
 /// Applies an edit whole or not at all. Returns whether it changed a queue in
 /// a way that `events` does not tell: the caller then has to say so.
 pub fn apply_overlay_desk(mut show: ShowState, edit: OverlayDeskEdit, mut events: Vec<EngineEvent>)
@@ -211,7 +255,10 @@ pub fn apply_overlay_desk(mut show: ShowState, edit: OverlayDeskEdit, mut events
             overlay_desk_shown(mut show, channel, source.input, mut events)
         },
         .Off { cut } => {
-            let command: freemix.switcher.SwitcherCommand = if cut { .OverlayOff { channel } } else { .RequestOverlayOff { channel } }
+            let outro: u32 = if cut { 0 } else { overlay_desk_outro(show, channel) }
+            let command: freemix.switcher.SwitcherCommand = if cut { .OverlayOff { channel } }
+                else if outro > 0 { .RequestOverlayOffAfter { channel, frames: outro } }
+                else { .RequestOverlayOff { channel } }
             apply_switcher(mut show, command, mut events)?
             overlay_desk_release(mut show, channel, .None, mut events)
         },

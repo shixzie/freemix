@@ -147,8 +147,9 @@ pub fn InputTriggerWatch.drain(mut watch: InputTriggerWatch) -> Vec<InputTrigger
 priv fn trigger_overlays(show: ShowState) -> Vec<Option<freemix.types.InputId>> {
     let out: Vec<Option<freemix.types.InputId>> = []
     for ch in show.switcher.overlays {
-        // An overlay fading out was already turned off.
-        let leaving = ch.automatic is .Some(run) && !run.target_active && !run.hold
+        // Off is an edge at the request, even if a title stays visible
+        // during its exit animation. A re-take must give a fresh On edge.
+        let leaving = ch.automatic is .Some(run) && !run.target_active
         out.push(if ch.active && !leaving { ch.source } else { .None })
     }
     out

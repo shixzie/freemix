@@ -107,6 +107,21 @@ test "graphics desk: a take goes out once with the generation that was shown" {
     assert v.serial > serial && v.flight is .Some(flight) && flight.token == sent.token && !flight.repeated && !v.take.enabled && !v.off.enabled
 }
 
+test "graphics desk: Swap targets the live key and refuses a replaced source" {
+    let r = grt_open(.Operator)
+    let _ = grt_now(mut r, .Pick { source: grt_key(2) })
+    let view = grt_view(mut r)
+    let swap: freemix.desktop.GraphicsAct = .Update { channel: 1, source: grt_key(2) }
+    assert view.update.enabled
+    let .Some(sent) = grt_press(mut r, view.serial, swap) else { assert false; return }
+    assert sent.command.channel.number == 1 && sent.command.operation == .Update { source: obt_source(2) }
+    assert overlay_board_answer(mut r.page.state, sent.token, .Unsent)
+    let serial = grt_view(mut r).serial
+    grt_reopen(mut r, 2)
+    assert grt_press(mut r, serial, swap).is_none() && grt_now(mut r, swap).is_none()
+    assert r.page.state.flight.is_none()
+}
+
 test "graphics desk: a take for a replaced source, another channel or another picture does nothing" {
     let r = grt_open(.Operator)
     let _ = grt_now(mut r, .Pick { source: grt_key(2) })

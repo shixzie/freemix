@@ -123,11 +123,23 @@ priv fn graphics_output(mut tiles: Vec<Tile>, start: u64, area: Rect, view: Grap
     let name = graphics_selection(view)
     tiles[start] = studio_caption(graphics_selection_box(area), "  Key ${channel}   ›   ${name}", BLUE, true)
     let take = Action.Idle
-    if view.picked is .Some(source) { take = graphics_action(view, .Take { channel, source, cut: false }) }
+    let cut = Action.Idle
+    let update = Action.Idle
+    if view.picked is .Some(source) {
+        take = graphics_action(view, .Take { channel, source, cut: false })
+        cut = graphics_action(view, .Take { channel, source, cut: true })
+        update = graphics_action(view, .Update { channel, source })
+    }
     tiles[start + 1] = graphics_command(graphics_take_box(area), take, "Take", .Primary, view.take,
         "Take ${name} to air on key ${channel}")
     tiles[start + 2] = graphics_command(graphics_off_box(area), graphics_action(view, .Off { channel, cut: false }),
         "Off", .Danger, view.off, "Take key ${channel} off air")
+    tiles[start + 3] = graphics_command(graphics_cut_box(area), cut, "Cut in", .Button, view.cut,
+        "Take ${name} immediately without a channel transition on key ${channel}")
+    tiles[start + 4] = graphics_command(graphics_update_box(area), update, "Swap", .Button, view.update,
+        "Replace the picture on live key ${channel} with ${name}")
+    tiles[start + 5] = graphics_command(graphics_cut_off_box(area), graphics_action(view, .Off { channel, cut: true }),
+        "Cut off", .Danger, view.off_cut, "Clear key ${channel} immediately, even during a transition")
 }
 
 priv fn graphics_recovery(mut tiles: Vec<Tile>, start: u64, area: Rect, view: GraphicsView) {
@@ -167,5 +179,5 @@ priv fn graphics_layout(mut tiles: Vec<Tile>, desk: Desk, area: Rect, view: Grap
     let start = tiles.len() - PANEL_TILES - SCENE_TILES
     graphics_bank(mut tiles, start, area, view, desk.graphics_page)
     graphics_output(mut tiles, start + 27, area, view)
-    graphics_recovery(mut tiles, start + 30, area, view)
+    graphics_recovery(mut tiles, start + 33, area, view)
 }

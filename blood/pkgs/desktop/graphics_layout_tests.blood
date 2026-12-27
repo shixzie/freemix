@@ -4,7 +4,8 @@ priv fn graphics_layout_fixture() -> GraphicsView {
     let key = GraphicsSourceKey { input: 73, generation: 94 }
     let view = GraphicsView { serial: 39, online: true, current: true, channel: 6, picked: .Some(key),
         title: "1 of 8 on air", message: "Ready", take: GraphicsControl { enabled: true },
-        off: GraphicsControl { enabled: true } }
+        off: GraphicsControl { enabled: true }, cut: GraphicsControl { enabled: true },
+        update: GraphicsControl { enabled: true }, off_cut: GraphicsControl { enabled: true } }
     // A sparse channel list must still put key six in column six.
     view.channels.push(GraphicsChannel { channel: 6, chosen: true, air: .On, source: .Some(key),
         name: "Lower third", queued: 0, locked: false })
@@ -38,7 +39,7 @@ test "graphics: reuse AppKit monitor and scene slots and retire every unrelated 
         for i in 0..count {
             let item = tiles[i]
             assert item.action is .Idle | .GraphicsBack | .GraphicsPage(_) | .GraphicsPress(_)
-            if i >= 11 && (i < start || i >= start + 31) { assert same(item, blank()) }
+            if i >= 11 && (i < start || i >= start + 34) { assert same(item, blank()) }
             let r = item.rect
             if r == no_box() { continue }
             assert r.x >= area.x && r.x + r.w <= area.x + area.w
@@ -75,6 +76,12 @@ test "graphics: page changes preserve the selected opening and encode the displa
         .GraphicsPress(GraphicsPress { serial: 39, act: .Take { channel: 6, source: key, cut: false } })
     assert graphics_test_hit(tiles, graphics_off_box(area)) ==
         .GraphicsPress(GraphicsPress { serial: 39, act: .Off { channel: 6, cut: false } })
+    assert graphics_test_hit(tiles, graphics_cut_box(area)) ==
+        .GraphicsPress(GraphicsPress { serial: 39, act: .Take { channel: 6, source: key, cut: true } })
+    assert graphics_test_hit(tiles, graphics_update_box(area)) ==
+        .GraphicsPress(GraphicsPress { serial: 39, act: .Update { channel: 6, source: key } })
+    assert graphics_test_hit(tiles, graphics_cut_off_box(area)) ==
+        .GraphicsPress(GraphicsPress { serial: 39, act: .Off { channel: 6, cut: true } })
     assert graphics_test_hit(tiles, graphics_source_box(area, 1)) == .Idle
     assert graphics_test_hit(tiles, graphics_arrow_box(area, false)) == .Idle
     assert graphics_test_hit(tiles, graphics_arrow_box(area, true)) == .GraphicsPage(true)
@@ -104,8 +111,8 @@ test "graphics: uncertainty uses its own token and stale rows lose live indicati
     graphics_layout(mut tiles, desk, area, view)
     assert tiles[start + 28].action == .Idle && tiles[start + 28].ink == DIM
     assert tiles[start + 28].hint == view.take.why
-    assert tiles[start + 30].title.contains("Key 2")
-    assert tiles[start + 30].title.contains("2 earlier") && tiles[start + 30].title.contains("1 no longer listed")
+    assert tiles[start + 33].title.contains("Key 2")
+    assert tiles[start + 33].title.contains("2 earlier") && tiles[start + 33].title.contains("1 no longer listed")
     assert graphics_test_hit(tiles, graphics_repeat_box(area)) ==
         .GraphicsPress(GraphicsPress { serial: 39, act: .Repeat { token: 207 } })
     assert graphics_test_hit(tiles, graphics_dismiss_box(area)) ==
@@ -117,7 +124,7 @@ test "graphics: uncertainty uses its own token and stale rows lose live indicati
     assert tiles[9].title == "SYNCING" && !tiles[10].title.contains("on air")
     assert tiles[1].bg == DIM && tiles[4].bg == DIM
     assert tiles[start + 13].title == "—" && tiles[start + 16].ink != RED
-    assert same(tiles[start + 31], blank()) && same(tiles[start + 32], blank())
+    assert same(tiles[start + 34], blank()) && same(tiles[start + 35], blank())
     view.online = false
     view.serial = 0
     graphics_layout(mut tiles, desk, area, view)

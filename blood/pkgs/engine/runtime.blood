@@ -385,8 +385,18 @@ pub fn tick_show(
             i += 1
             continue
         }
-        let before = draft.titles[i].runtime.playback.state
-        let _ = draft.titles[i].runtime.advance(frame_ms)
+        let played = draft.titles[i].runtime.playback
+        let before = played.state
+        let applied = draft.titles[i].runtime.advance(frame_ms)
+        // At rest a title shows whole again. One that has played out before its
+        // channel is off stays out until then, or it would come back into view.
+        if before == .Out && draft.titles[i].runtime.playback.state != .Out && draft.titles[i].on_air_channel.is_none() &&
+            overlay_desk_leaving(draft, draft.titles[i].input) {
+            // The time goes on: with a stagger the last elements end later.
+            played.phase_elapsed_ms = played.phase_elapsed_ms.saturating_add(applied)
+            played.scene_time_ms = played.scene_time_ms.saturating_add(applied)
+            draft.titles[i].runtime.playback = played
+        }
         let after = draft.titles[i].runtime.playback.state
         let channel = draft.titles[i].on_air_channel
         if before != after {
@@ -398,6 +408,13 @@ pub fn tick_show(
             if after == .OffAir {
                 match channel {
                     .Some(ch) => {
+                        // A late outro can only close its own picture.
+                        if !(draft.switcher.overlay_channel(ch) is .Some(row) && row.shows(input)) {
+                            draft.titles[i].on_air_channel = .None
+                            events.push(EngineEvent.TitleOffAir { input })
+                            i += 1
+                            continue
+                        }
                         match apply_switcher(
                             mut draft,
                             freemix.switcher.SwitcherCommand.OverlayOff { channel: ch },

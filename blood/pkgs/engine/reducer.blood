@@ -209,6 +209,14 @@ pub fn apply_switcher(
     }
 }
 
+/// Takes off air the titles that `channel` no longer shows, so that a later
+/// `TitleOffAir` of one of them cannot turn off what replaced it.
+priv fn release_replaced_titles(mut show: ShowState, channel: u8, mut events: Vec<EngineEvent>) {
+    let .Some(ch) = show.switcher.overlay_channel(channel) else { return }
+    let shown: Option<freemix.types.InputId> = if overlay_desk_wanted(ch) { ch.source } else { .None }
+    overlay_desk_release(mut show, channel, shown, mut events)
+}
+
 fn direct_air_source(show: ShowState, input: freemix.types.InputId) -> bool {
     // A live cut can temporarily take a saved Program source off air. The
     // bundle must still be able to restore that bank with its input open.
@@ -573,19 +581,25 @@ fn apply_command_body(
                 freemix.switcher.SwitcherCommand.TakeOverlay { channel, source },
                 mut events,
             )?
+            release_replaced_titles(mut show, channel, mut events)
             .Ok(.None)
         }
         .UpdateOverlay { channel, source } => {
             check_input_open(show, source)?
+            if show.switcher.overlay_channel(channel) is .Some(ch) && ch.automatic is .Some(run) && !run.target_active {
+                return .Err(reject_conflict("channel", "overlay_off", "the channel is going off; take the input instead"))
+            }
             apply_switcher(
                 mut show,
                 freemix.switcher.SwitcherCommand.UpdateOverlay { channel, source },
                 mut events,
             )?
+            release_replaced_titles(mut show, channel, mut events)
             .Ok(.None)
         }
         .OverlayOff { channel } => {
             apply_switcher(mut show, freemix.switcher.SwitcherCommand.OverlayOff { channel }, mut events)?
+            release_replaced_titles(mut show, channel, mut events)
             .Ok(.None)
         }
         .QueueOverlay { channel, source } => {
@@ -604,6 +618,7 @@ fn apply_command_body(
                 freemix.switcher.SwitcherCommand.TakeNextOverlay { channel },
                 mut events,
             )?
+            release_replaced_titles(mut show, channel, mut events)
             .Ok(.None)
         }
         .ConfigureOverlayTransition { channel, transition, duration_frames } => {
@@ -1239,6 +1254,7 @@ fn apply_command_body(
                 freemix.switcher.SwitcherCommand.TakeOverlay { channel, source: input },
                 mut events,
             )?
+            release_replaced_titles(mut show, channel, mut events)
             let runtime = show.titles[index].runtime.clone()
             runtime.take_air()
             show.titles[index].runtime = runtime
@@ -1251,6 +1267,9 @@ fn apply_command_body(
             let index = title_index_required(show, input)?
             match show.titles[index].on_air_channel {
                 .Some(channel) => {
+                    if !(show.switcher.overlay_channel(channel) is .Some(ch) && ch.shows(input)) {
+                        return .Err(reject_conflict("input", "title_not_on_air", "title is not on air"))
+                    }
                     apply_switcher(
                         mut show,
                         freemix.switcher.SwitcherCommand.OverlayOff { channel },
