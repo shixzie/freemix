@@ -1,7 +1,7 @@
 # FreeMix product and architecture specification
 
 Status: draft baseline  
-Last updated: 2026-12-25
+Last updated: 2026-12-26
 
 Target: vMix-class live production, not binary or UI compatibility with vMix  
 Implementation language: Blood (the tree under `blood/`)
@@ -58,33 +58,35 @@ FreeMix shall:
 
 ## 3. What exists today
 
-- **Linux x64 is the only system built and tested.** Windows, macOS and arm64 are in
-  progress.
-- **Nothing has run on a real graphics card.** The GPU renderer is not connected to
-  the daemon. The CPU renderer draws every picture on air.
+- **Linux x64 is the only system on which whole shows were tested.** macOS arm64 has
+  passed checks of single parts on an Apple M5. Linux arm64 is in progress. Windows is
+  untested.
+- **No show has been drawn by a graphics card.** The Vulkan compositor and the Metal
+  package passed picture comparisons on an Apple M5. `freemix-gpu` is not connected to
+  the daemon, and on Linux the CPU renderer draws every picture on air.
 - No physical capture or output card, camera, controller or display wall was used.
 - Studio is a macOS program. No person has used its windows.
-- The ledger has 106 rows, and each states what is missing.
+- The ledger has 117 rows, and each states what is missing: 106 for vMix parity and 11
+  for [live visuals](../../blood/extension.md). 89 are `exercised`, 18 `adapter` and
+  10 `blocked`.
 
 Faults known on the present tree:
 
 - 4:2:0 chroma is sited about half a pixel off.
-- The journal is written on the show's thread. When the project's disk stalls, the
-  picture stalls.
-- The true-peak meter always runs and costs time. The smallest show falls behind on
-  a loaded machine.
+- Journal writes left the show's thread, but some callers still wait there for a
+  result. A project disk that stalls for seconds can still hold the picture.
+- The smallest show falls behind on a loaded machine.
 - Local commands on a project are slower than before, except `status` on an
   unchanged project.
-- Page sound can be silent with a real PulseAudio server.
 
 ## 4. Architecture decisions at a glance
 
 | Concern | Decision | State |
 |---|---|---|
-| GPU | One Vulkan compute implementation and one checked-in SPIR-V set on all three systems, through MoltenVK on macOS | Two shaders and a probe |
-| Renderer | A process of its own, `freemix-gpu`, one per show | Not in the tree |
+| GPU | One Vulkan compute implementation and one checked-in SPIR-V set on all three systems, through MoltenVK on macOS | Composites two-layer scenes; matched the CPU on an Apple M5 |
+| Renderer | A process of its own, `freemix-gpu`, one per show | Runs under a test program; not connected to `freemixd` |
 | CPU renderer | Reference and fallback | Draws everything today |
-| Studio | Native windows over a UI model without a toolkit (`freemix.ui`) | AppKit on macOS, type-checked |
+| Studio | Native windows over a UI model without a toolkit (`freemix.ui`) | AppKit on macOS; tested offscreen, used by no person |
 | Browser control | HTML pages served by `freemixd` | Works on Linux |
 | Agents | MCP with two tools, `search` and `execute` (Code Mode), in `freemix-cli mcp` | Works on Linux |
 | Codecs and containers | FFmpeg as child processes | Works on Linux |

@@ -2,14 +2,14 @@
 
 [Specification index](README.md)
 
-Last updated: 2026-12-25
+Last updated: 2026-12-26
 
 This is the list of controls that Studio shall offer: what each needs, what it sends,
 what it shows while it waits, and why it may refuse. It is a product contract. Where
 the Blood tree was checked, the text says what exists.
 
 **State of the evidence.** Studio is an AppKit program for macOS. Its models are tested
-without a window. Its windows are only type-checked, and no person has used one. Lines
+without a window. Its windows passed only offscreen tests on a Mac, and no person has used one. Lines
 marked *not evidenced* are requirements for which no counterpart was found in the Blood
 tree. That does not prove that there is none.
 

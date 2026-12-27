@@ -2,20 +2,20 @@
 
 [Specification index](README.md)
 
-Last updated: 2026-12-25
+Last updated: 2026-12-26
 
 ## 0. Present state
 
-**Linux x64 is the only system on which FreeMix has been built and tested.** All
-tables below are aims.
+**Linux x64 is the only system on which whole FreeMix shows have been tested.** All
+tables after this one are aims.
 
 | System | State |
 |---|---|
 | Linux x64 | Built, tested, packaged as deb and rpm. Needs AVX2, glibc 2.34 and Linux 5.4 |
 | Linux arm64 | In progress |
-| macOS arm64 | In progress. The code is type-checked. Linking, signing and every window need a Mac and have not been tried |
+| macOS arm64 | In progress. Metal, Vulkan, VideoToolbox and offscreen window tests passed on an Apple M5. A full show, signing, packaging and a person at the windows are open |
 | Windows | In progress. There is no capture, service or installer |
-| Real graphics cards | None used on any system |
+| Real graphics cards | Picture tests on an Apple M5. No show has used one |
 
 ## 1. Support tiers
 

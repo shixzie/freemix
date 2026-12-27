@@ -22,17 +22,19 @@ FreeMix is written in Blood. The two capture helpers for macOS are Swift
 The protocol and the schema accept exactly their current version. Another version is
 refused and never converted.
 
-- `blood/pkgs/` holds 96 libraries, and `_deps`, which anchors the locked dependencies.
-- `blood/apps/` holds 32 programs. 14 of them are listed for a release in
-  `blood/tools/package/programs.tsv`. The other 18 are probes: small programs that the
-  test scripts use.
-- `freemix-verify deps` reads the manifests of all 129.
+- `blood/pkgs/` holds 107 libraries, and `_deps`, which anchors the locked dependencies.
+- `blood/apps/` holds 40 programs. `blood/tools/package/programs.tsv` marks 13 of them for a
+  Linux or macOS release. The others are probes, test programs, and adapters and helpers
+  that are not shipped yet.
+- `freemix-verify deps` reads the manifests of all 148.
 
 Platform evidence:
 
 - On Apple M5, the Metal package passed native compositor tests, including pixel comparisons
   against the CPU. The Vulkan probe also passed [two shader comparisons on the
-  M5 through MoltenVK](../blood/CERTIFICATION.md#vulkan-compute-probe).
+  M5 through MoltenVK](../blood/CERTIFICATION.md#vulkan-compute-probe) and matched the CPU
+  on two-layer scenes. `freemix-gpu` draws such scenes in a process of its own under a test
+  program; the daemon does not use it.
   The CPU draws every picture on air on Linux.
 - The macOS arm64 checks include offscreen AppKit windows and VideoToolbox media trials.
   Full show and packaging checks remain open. Windows is untested.
@@ -294,7 +296,7 @@ project open only when the launch or an admission during the show allows them.
 |---|---|---|
 | Sources | `freemix.sim` | `Sources.Ffmpeg`, adapters, network code in Blood |
 | Files | `std.sys.MemFs` | The file system |
-| Compositing | CPU | CPU; `freemix.metal` on a Mac, never run |
+| Compositing | CPU | CPU; `freemix.metal` on a Mac, where no full show has run |
 | Client and server | `ClientTransport.AuthorityBridge`, no socket | TCP, HTTP, WebSocket |
 | Clock | Clocks moved by hand | The clock of the system |
 
@@ -322,8 +324,8 @@ minutes. `.github/workflows/tools.yml` needs no secret: it runs the tests of the
 and fails if a Rust file comes back.
 
 **Last results.** On commit `40aeab3a`, 8,554 of 8,561 tests passed in one run on Linux x64.
-The other 7 pass when they run alone. The ledger has 106 rows: 85 are `exercised`, 20 are
-`adapter` and 1 is `model`. `exercised` means that tests or scripts ran the code. It does
+The other 7 pass when they run alone. The ledger now has 117 rows, 11 of them for live
+visuals: 89 are `exercised`, 18 are `adapter` and 10 are `blocked`. `exercised` means that tests or scripts ran the code. It does
 not mean that the feature is finished; each row states its gap.
 
 **WebAssembly.** `freemix.webui` can be built as a module for a browser
@@ -346,10 +348,8 @@ direction has since been corrected.
   of disk stalls every five seconds, the gap between pictures reached 315 ms and
   64 to 77 of 160 vMix functions were refused per run. One outcome was unknown.
   See OR-003 in the [coverage matrix](../blood/coverage.md).
-- The true-peak meter always runs, also when nobody reads it.
-- `status`, and every local command that opens a project, takes 17.5 ms where it took
-  3.4 ms, with four inputs.
-- A web page that was approved with sound is silent with a real PulseAudio server.
+- Every local command that opens a project takes 17.5 ms where it took 3.4 ms, with four
+  inputs. `status` on an unchanged project is fast again.
 - The smallest show falls behind when other work loads the machine.
 
 ### 7.2 Security
