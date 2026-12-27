@@ -129,7 +129,7 @@ priv fn source_tick(desk: Desk, tiles: Vec<Tile>, traffic: Traffic, watching: bo
     if !cache.bank.active || cache.bank.busy || desk.now < cache.bank.due { return }
     let visible = [false,false,false,false,false,false,false,false]
     for item in tiles {
-        if item.action is .Select(slot) && slot < 8 && item.subtitle.len == 0 {
+        if source_slot(item.action) is .Some(slot) && slot < 8 && item.subtitle.len == 0 {
             visible[slot] = thumb_box(item.rect).w > 0.0
         }
     }

@@ -1,0 +1,40 @@
+namespace freemix.desktop
+
+test "wall: program reports only current recording and active overlay channels" {
+    let desk = online(8)
+    assert wall_status(desk) == "   ·   REC   ·   OV 2"
+    desk.online = false
+    assert wall_status(desk) == "   ·   OFFLINE"
+}
+
+test "wall: swapping and recalling a monitor layout leaves the show and transport alone" {
+    let desk = online(8)
+    let before = buses(desk)
+    assert workspace_action(mut desk, .Workspace(.Wall))
+    assert workspace_action(mut desk, .Wall(.Choose(.Grid)))
+    assert workspace_action(mut desk, .Wall(.Meters))
+    assert workspace_action(mut desk, .Arrange)
+    let area = box_at(0.0, 0.0, 1180.0, 760.0)
+    for slot in [0u64, 6] {
+        let r = wall_card(area, desk.work.wall, slot)
+        let choice = hit(layout(desk, area), Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 })
+        assert choice == .SwapTool(.Wall, slot)
+        assert workspace_action(mut desk, choice)
+    }
+    assert workspace_action(mut desk, .StoreView)
+    assert workspace_action(mut desk, .DefaultView)
+    assert desk.work.wall == WallPrefs {}
+    assert workspace_action(mut desk, .Workspace(.Switcher))
+    assert workspace_action(mut desk, .Workspace(.Wall))
+    assert workspace_action(mut desk, .RecallView)
+    assert desk.work.wall.mode == .Grid && !desk.work.wall.meters
+    assert desk.work.wall.positions[6] == 0 && desk.work.wall.positions[0] == 6
+    assert desk.pending.is_none() && desk.follow.is_none() && buses(desk) == before
+    assert workspace_action(mut desk, .Wall(.Half))
+    assert desk.work.wall.mode == .Quad && !desk.work.wall.last
+    assert workspace_action(mut desk, .Wall(.Half)) && desk.work.wall.last
+    desk.work.utc_seconds = 86_399
+    assert wall_clock(desk) == "23:59:59 UTC"
+    desk.work.utc_seconds += 1
+    assert wall_clock(desk) == "00:00:00 UTC"
+}

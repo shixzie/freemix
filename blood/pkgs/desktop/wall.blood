@@ -1,0 +1,68 @@
+namespace freemix.desktop
+
+@derive(Copy, Eq, Show)
+priv enum WallMode { Director, Grid, Quad, Program }
+
+@derive(Copy, Eq, Show)
+priv enum WallOp { Choose(WallMode), Half, Labels, Meters, Clock, Full }
+
+@derive(Copy, Eq, Show)
+priv struct WallPrefs {
+    mode: WallMode = .Director
+    last: bool = false
+    labels: bool = true
+    meters: bool = true
+    clock: bool = true
+    // Indexed by source slot. Moving a card never changes its input number.
+    positions: [u64; 8] = [0,1,2,3,4,5,6,7]
+}
+
+priv fn wall_change(mut work: Workspaces, op: WallOp) {
+    if work.active != .Wall { return }
+    work.picked = .None
+    match op {
+        .Choose(mode) => work.wall.mode = mode,
+        .Half => {
+            if work.wall.mode == .Quad { work.wall.last = !work.wall.last }
+            work.wall.mode = .Quad
+        },
+        .Labels => work.wall.labels = !work.wall.labels,
+        .Meters => work.wall.meters = !work.wall.meters,
+        .Clock => work.wall.clock = !work.wall.clock,
+        .Full => (),
+    }
+}
+
+priv fn wall_pair(n: u64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+priv fn wall_clock(desk: Desk) -> str {
+    let s = desk.work.utc_seconds % 86400
+    "${wall_pair(s / 3600)}:${wall_pair(s / 60 % 60)}:${wall_pair(s % 60)} UTC"
+}
+
+// Reuse the same AppKit views across tabs. Indices 0/3 are monitor images,
+// 1/4 their tally borders, and 8 the reconnect target.
+priv fn wall_replace(mut tiles: Vec<Tile>, desk: Desk, area: Rect) {
+    let capacity = tiles.len()
+    let wall: Vec<Tile> = []
+    wall_layout(mut wall, desk, area)
+    wall.push(studio_caption(box_at(8.0, area.h - TAB_HEIGHT + 7.0, 134.0, 28.0), " ◈  FreeMix Studio", WHITE, true))
+    for i in 0..capacity {
+        let item = if i < wall.len() { wall[i].clone() } else { blank() }
+        if desk.work.arranging && item.action is .Select(slot) {
+            item.action = .SwapTool(.Wall, slot)
+            item.spoken = "Move ${item.title}, choose two sources to swap"
+            if desk.work.picked == .Some(slot) { item.bg = GOLD; item.ink = CANVAS }
+        }
+        tiles[i] = move item
+    }
+}
+
+priv fn source_slot(action: Action) -> Option<u64> {
+    match action {
+        .Select(slot) | .SwapTool(.Wall, slot) => .Some(slot),
+        _ => .None,
+    }
+}

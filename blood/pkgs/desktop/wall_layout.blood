@@ -1,0 +1,144 @@
+namespace freemix.desktop
+
+// Two monitor triples, thirteen footer cells and eight permanent source slots.
+priv const WALL_TILES: u64 = 27
+
+priv fn wall_stage(area: Rect) -> Rect {
+    box_at(area.x + 8.0, area.y + 44.0, area.w - 16.0, area.h - TAB_HEIGHT - 44.0)
+}
+
+// AppKit measures from the bottom; channel numbers read across the top row first.
+priv fn wall_card(area: Rect, prefs: WallPrefs, slot: u64) -> Rect {
+    if slot >= 8 || prefs.mode == .Program { return no_box() }
+    let position = prefs.positions[slot]
+    let quad = prefs.mode == .Quad
+    if quad && (position >= 4) != prefs.last { return no_box() }
+    let stage = wall_stage(area)
+    let columns = if quad { 2u64 } else { 4u64 }
+    let rows = if prefs.mode == .Director { (stage.h - 6.0) / 2.0 } else { stage.h }
+    let dx = (stage.w + 6.0) / columns.to_f64()
+    let dy = (rows + 6.0) / 2.0
+    let x = stage.x + (position % columns).to_f64() * dx
+    let y = if (position / columns) % 2 == 0 { stage.y + dy } else { stage.y }
+    box_at(x, y, dx - 6.0, dy - 6.0)
+}
+
+priv fn wall_frame(area: Rect, prefs: WallPrefs, program: bool) -> Rect {
+    let stage = wall_stage(area)
+    if prefs.mode == .Program && program { return stage }
+    if prefs.mode != .Director { return no_box() }
+    let w = (stage.w - 6.0) / 2.0
+    let h = (stage.h - 6.0) / 2.0
+    let x = if program { stage.x + w + 6.0 } else { stage.x }
+    box_at(x, stage.y + h + 6.0, w, h)
+}
+
+priv fn wall_picture(frame: Rect, labels: bool) -> Rect {
+    if frame.w == 0.0 { return no_box() }
+    let header = if labels { 24.0 } else { 0.0 }
+    box_at(frame.x + 2.0, frame.y + 2.0, frame.w - 4.0, frame.h - 4.0 - header)
+}
+
+priv fn wall_program(area: Rect, prefs: WallPrefs) -> Rect {
+    wall_picture(wall_frame(area, prefs, true), prefs.labels)
+}
+
+// Only report the channel state supplied by the daemon. A clean output
+// may omit an active overlay, so this is not a per-destination tally.
+priv fn wall_status(desk: Desk) -> str {
+    if !desk.online { return "   ·   OFFLINE" }
+    let .Some(status) = desk.status else { return "" }
+    let text = ""
+    if status.fade_to_black_active { text.push("   ·   BLACK") }
+    if status.recording_active { text.push("   ·   REC") }
+    if status.streaming_active { text.push("   ·   LIVE") }
+    let channels = ""
+    for row in status.overlays {
+        if row.active {
+            if channels.len > 0 { channels.push(",") }
+            channels.push("${row.channel}")
+        }
+    }
+    if channels.len > 0 { text.push("   ·   OV ${channels}") }
+    text
+}
+
+priv fn wall_monitor(mut tiles: Vec<Tile>, desk: Desk, area: Rect, program: bool) {
+    let prefs = desk.work.wall
+    let frame = wall_frame(area, prefs, program)
+    if frame.w == 0.0 {
+        for _ in 0..3 { tiles.push(blank()) }
+        return
+    }
+    let picture = wall_picture(frame, prefs.labels)
+    let available = if program { desk.program_image } else { desk.preview_image }
+    let text = if available { "" } else if desk.online { "Monitor unavailable" } else { "No signal" }
+    let accent = if !desk.online { DIM } else if program { RED } else { GREEN }
+    tiles.push(tile(picture, .Idle, text, "", 0x06080c, DIM, 13.0))
+    tiles.push(tile(frame, .Idle, "", "", accent, CANVAS, 13.0))
+    if prefs.labels {
+        let title = if program { "PROGRAM" } else { "PREVIEW" }
+        let r = box_at(picture.x, picture.y + picture.h, picture.w, 24.0)
+        let status = if program { wall_status(desk) } else { "" }
+        let label = studio_caption(r, "  ●  ${title}${status}   ·   ${bus_name(desk, program)}", accent, true)
+        label.hint = if program { "Program, recording, streaming and active overlay channels" } else { "Preview" }
+        tiles.push(move label)
+    } else { tiles.push(blank()) }
+}
+
+// Fourteen proportional units leave room for the time even at 800 points.
+priv fn wall_cell(area: Rect, start: f64, width: f64) -> Rect {
+    let unit = (area.w - 12.0) / 14.0
+    box_at(area.x + 8.0 + start * unit, area.y + 7.0, width * unit - 4.0, 30.0)
+}
+
+priv fn wall_footer(mut tiles: Vec<Tile>, desk: Desk, area: Rect) {
+    let p = desk.work.wall
+    let last = last_page(desk)
+    let prev = studio_tile(wall_cell(area, 0.0, 0.65), .Previous, "←", .Button)
+    let next = studio_tile(wall_cell(area, 1.65, 0.65), .Next, "→", .Button)
+    prev.spoken = "Previous source page"
+    next.spoken = "Next source page"
+    if desk.page == 0 { prev.ink = DIM }
+    if desk.page >= last { next.ink = DIM }
+    tiles.push(move prev)
+    tiles.push(move next)
+    tiles.push(studio_tile(wall_cell(area, 12.7, 1.3), .Refresh, if desk.online { "Refresh" } else { "Retry" }, .Button))
+    tiles.push(studio_tile(wall_cell(area, 0.65, 1.0), .Idle, "${desk.page + 1} / ${last + 1}", .Label))
+    tiles.push(studio_segment(wall_cell(area, 2.3, 1.25), .Wall(.Choose(.Director)), "Director", p.mode == .Director))
+    tiles.push(studio_segment(wall_cell(area, 3.55, 0.9), .Wall(.Choose(.Grid)), "Grid", p.mode == .Grid))
+    tiles.push(studio_segment(wall_cell(area, 4.45, 1.0), .Wall(.Choose(.Quad)), "Quad", p.mode == .Quad))
+    tiles.push(studio_segment(wall_cell(area, 5.45, 1.35), .Wall(.Choose(.Program)), "Program", p.mode == .Program))
+    let half = studio_tile(wall_cell(area, 6.8, 0.9), .Wall(.Half), if p.last { "5–8" } else { "1–4" }, .Button)
+    half.hint = "Show four sources or switch to the other four positions"
+    tiles.push(move half)
+    tiles.push(studio_segment(wall_cell(area, 7.7, 1.1), .Wall(.Labels), "Labels", p.labels))
+    tiles.push(studio_segment(wall_cell(area, 8.8, 1.1), .Wall(.Meters), "Meters", p.meters))
+    let clock = studio_segment(wall_cell(area, 9.9, 1.8), .Wall(.Clock), if p.clock { wall_clock(desk) } else { "Clock" }, p.clock)
+    if area.w < 980.0 { clock.size = 10.0 }
+    clock.hint = if p.clock { "Hide clock" } else { "Show clock" }
+    tiles.push(move clock)
+    let full = studio_tile(wall_cell(area, 11.7, 1.0), .Wall(.Full), "Full", .Button)
+    full.spoken = "Toggle full screen"
+    tiles.push(move full)
+}
+
+priv fn wall_layout(mut tiles: Vec<Tile>, desk: Desk, area: Rect) {
+    wall_monitor(mut tiles, desk, area, false)
+    wall_monitor(mut tiles, desk, area, true)
+    wall_footer(mut tiles, desk, area)
+    for slot in 0..8 {
+        let rect = wall_card(area, desk.work.wall, slot)
+        let card = bank_tile(desk, slot, rect)
+        if card.action == .Idle {
+            card.spoken = "Empty source slot ${slot + 1}"
+        }
+        if !desk.work.wall.labels {
+            card.title = ""
+        } else if card.ink == RED || card.ink == GREEN {
+            let tally = if card.ink == RED { "PGM" } else { "PVW" }
+            card.title = "${tally}   ${card.title}"
+        }
+        tiles.push(move card)
+    }
+}

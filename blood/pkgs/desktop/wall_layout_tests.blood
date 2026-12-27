@@ -1,0 +1,68 @@
+namespace freemix.desktop
+
+test "wall: all modes reserve tabs and keep source, monitor and footer hit targets separate" {
+    let desk = online(9)
+    for area in [box_at(0.0, 0.0, 800.0, 560.0), box_at(0.0, 0.0, 1920.0, 1080.0)] {
+        for mode in [WallMode.Director, WallMode.Grid, WallMode.Quad, WallMode.Program] {
+            desk.work.wall.mode = mode
+            for last in [false, true] {
+                desk.work.wall.last = last
+                desk.work.wall.labels = !last
+                let tiles: Vec<Tile> = []
+                wall_layout(mut tiles, desk, area)
+                assert tiles.len() == WALL_TILES && tiles[8].action == .Refresh
+                assert tiles[3].rect == wall_program(area, desk.work.wall)
+                assert (tiles[0].rect.w > 0.0) == (mode == .Director)
+                assert (tiles[3].rect.w > 0.0) == (mode == .Director || mode == .Program)
+                for slot in 0..8 {
+                    let card = tiles[WALL_TILES - 8 + slot]
+                    assert card.action == .Select(slot) && card.subtitle.is_empty()
+                    assert card.rect == wall_card(area, desk.work.wall, slot)
+                    let visible = mode != .Program && (mode != .Quad || (slot >= 4) == last)
+                    assert (card.rect != no_box()) == visible
+                    if visible { assert thumb_box(card.rect).h > 60.0 }
+                }
+                for i in 0..tiles.len() {
+                    let r = tiles[i].rect
+                    if r == no_box() { continue }
+                    assert r.x >= 0.0 && r.x + r.w <= area.w
+                    assert r.y >= 0.0 && r.y + r.h <= area.h - TAB_HEIGHT
+                    if tiles[i].action != .Idle {
+                        assert hit(tiles, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }) == tiles[i].action
+                    }
+                    // Monitor borders intentionally enclose their picture and caption.
+                    if i == 1 || i == 4 { continue }
+                    for j in 0..i {
+                        if j == 1 || j == 4 { continue }
+                        let other = tiles[j].rect
+                        assert r.x + r.w <= other.x || other.x + other.w <= r.x
+                            || r.y + r.h <= other.y || other.y + other.h <= r.y
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "wall: rearranging across Quad halves moves the source with its tally and accessible label" {
+    let desk = online(8)
+    let area = box_at(0.0, 0.0, 800.0, 560.0)
+    desk.work.wall.mode = .Quad
+    desk.work.wall.last = false
+    desk.work.wall.labels = true
+    let first = wall_card(area, desk.work.wall, 0)
+    desk.work.wall.positions = [4,1,2,3,0,5,6,7]
+    assert wall_card(area, desk.work.wall, 4) == first
+    assert wall_card(area, desk.work.wall, 0) == no_box()
+    desk.work.wall.last = true
+    let shown: Vec<Tile> = []
+    wall_layout(mut shown, desk, area)
+    let pgm = shown[WALL_TILES - 8]
+    assert pgm.rect == first && pgm.title.starts_with("PGM") && pgm.ink == RED
+    desk.work.wall.labels = false
+    let hidden: Vec<Tile> = []
+    wall_layout(mut hidden, desk, area)
+    let card = hidden[WALL_TILES - 8]
+    assert card.title.is_empty() && card.subtitle.is_empty()
+    assert card.spoken == pgm.spoken && card.ink == RED && card.action == .Select(0)
+}

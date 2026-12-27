@@ -1,0 +1,45 @@
+namespace freemix.desktop
+
+// Fixed AppKit views: eight source pairs and the Program master, each with
+// a background and three dBFS bands per reading.
+priv const WALL_BARS: u64 = 72
+
+priv fn wall_meter_pair(mut bars: Vec<Bar>, frame: Rect, rms: f32, peak: f32, muted: bool) {
+    if frame.w < 32.0 || frame.h < 48.0 { return }
+    // Keep the name and tally edges clear. The broad strip is RMS and the
+    // narrower one is peak; both share the mixer's -60 to 0 dBFS scale.
+    let wide = frame.w >= 400.0
+    let width = if wide { 6.0 } else { 4.0 }
+    let x = frame.x + frame.w - 8.0 - width * 1.5
+    let y = frame.y + 28.0
+    let h = frame.h - 36.0
+    mixer_track(mut bars, box_at(x, y, width, h), rms, muted)
+    mixer_track(mut bars, box_at(x + width + 1.0, y, width / 2.0, h), peak, muted)
+}
+
+priv fn wall_meter_readings(mut bars: Vec<Bar>, desk: Desk, area: Rect) {
+    if desk.work.active != .Wall || desk.admin.open || !desk.work.wall.meters || !desk.online { return }
+    let .Some(audio) = desk.levels else { return }
+    if audio.error is .Some(_) { return }
+    if desk.status is .Some(status) {
+        for slot in 0..8 {
+            let index = desk.page * 8 + slot
+            if index >= status.inputs.len() { break }
+            let frame = wall_card(area, desk.work.wall, slot)
+            if frame.w <= 0.0 { continue }
+            for row in audio.inputs {
+                if row.input == status.inputs[index].id {
+                    wall_meter_pair(mut bars, frame, row.rms_dbfs, row.peak_dbfs, row.muted)
+                    break
+                }
+            }
+        }
+    }
+    wall_meter_pair(mut bars, wall_program(area, desk.work.wall), audio.rms_dbfs, audio.peak_dbfs, false)
+}
+
+priv fn wall_bars(mut bars: Vec<Bar>, desk: Desk, area: Rect) {
+    let end = bars.len() + WALL_BARS
+    wall_meter_readings(mut bars, desk, area)
+    while bars.len() < end { bars.push(Bar { rect: no_box(), color: CANVAS }) }
+}

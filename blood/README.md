@@ -149,11 +149,20 @@ dist/freemix-cli render studio.freemix program.ppm --width 640 --height 360
 dist/freemix-studio --demo
 FREEMIX_OPERATOR_TOKEN=... dist/freemix-studio --url http://127.0.0.1:19090 --once status   # needs a running daemon, see below
 dist/freemix-studio --help
-# --window: Switcher, Editor, VJ, Mapping and Color share the same live transport.
+# --window: Switcher, Scene Editor, Multiview, VJ, Mapping and Color.
 # Arrange swaps two bottom-row tools. Save view and Recall keep one preset per
 # tab in this window until it closes. Default resets the tab without erasing it.
-# Editor and Mapping adjust monitor guides only. VJ: tap 30–240 BPM, then
+# Scene Editor edits a local split layout over Preview. Mapping adjusts
+# monitor guides only. VJ: tap 30–240 BPM, then
 # click the BPM to set a one-beat transition. F executes the transition.
+# Multiview: Director pairs Preview and Program above eight sources. Grid
+# shows the eight sources alone, Quad shows four, Program fills the stage.
+# Arrange swaps source positions. Labels, RMS/peak meters and the UTC clock
+# stay off air. The source stills refresh in rotation (up to four requests
+# per second total); Preview and Program reuse the live monitor connections.
+# --multiview with --control opens the separate editor for two saved grids
+# with up to sixteen cells each. Use it to configure individual cell meters,
+# clocks, labels, tally and confidence views for the show.
 
 # freemix-capture-node — capture node, broker wire, camera/audio routing
 dist/freemix-capture-node --help

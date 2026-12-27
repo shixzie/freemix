@@ -230,6 +230,8 @@ priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
         look_tiles(mut tiles, desk.look, true, 16.0 + half * 2.0 - 1.5, h - 30.0)
     }
     check_tiles(mut tiles, desk, w + 8.0, nav)
+    while tiles.len() < WALL_TILES + 1 { tiles.push(blank()) }
+    if station == .Wall && !desk.admin.open { wall_replace(mut tiles, desk, area) }
     work_tabs(mut tiles, desk.work, w, h)
     mixer_strip(mut tiles, desk, mixer_rect(area))
     if editor { scene_tools(mut tiles, desk, scene) }
@@ -290,5 +292,9 @@ priv fn meter_bars(desk: Desk, area: Rect) -> Vec<Bar> {
         push_meter(mut bars, box_at(12.0 + slot.to_f64() * (col + 6.0), source + 1.0, col - 8.0, 2.0), peak, muted)
     }
     mixer_bars(mut bars, desk, mixer_rect(area))
+    if desk.work.active == .Wall && !desk.admin.open {
+        for i in 0..bars.len() { bars[i].rect = no_box() }
+    }
+    wall_bars(mut bars, desk, area)
     bars
 }

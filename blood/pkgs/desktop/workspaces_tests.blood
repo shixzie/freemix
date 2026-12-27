@@ -82,14 +82,14 @@ test "workspace: each specialized layout preserves source and navigation targets
                 let r = item.rect
                 if r.w == 0.0 { continue }
                 if item.action is .Workspace(_) { tabs += 1 }
-                if item.action is .Select(_) || item.action is .Workspace(_) {
+                if (station != .Wall && item.action is .Select(_)) || item.action is .Workspace(_) {
                     assert item.action == base[i].action && r.x == base[i].rect.x
                 }
                 if item.action != .Idle {
                     assert hit(tiles, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }) == item.action
                 }
             }
-            assert tabs == 5
+            assert tabs == STATIONS.len()
         }
     }
 }

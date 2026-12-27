@@ -353,6 +353,10 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         for action in take_choices(menu) { actions.push(action) }
         let rows = panel_rows(area)
         for action in actions {
+            if action == .Wall(.Full) {
+                if desk.work.active == .Wall && !desk.admin.open { AppKit.full_screen(win, .None) }
+                continue
+            }
             if action is .Scene(op) {
                 if desk.work.active == .Editor { scene_action(mut desk, op) }
                 changed = true
@@ -445,6 +449,14 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         desk.program_image = program
         if retire(mut desk, mut traffic, canvas, reference) { changed = true }
 
+        if desk.work.active == .Wall && desk.work.wall.clock {
+            let ns = std.sys.Clock.wall().ns
+            let seconds = if ns > 0 { ns.to_u64() / 1_000_000_000 } else { 0u64 }
+            if seconds != desk.work.utc_seconds {
+                desk.work.utc_seconds = seconds
+                changed = true
+            }
+        }
         let current = AppKit.bounds(root)
         if changed || current.w != area.w || current.h != area.h {
             area = current

@@ -3,24 +3,27 @@ namespace freemix.desktop
 // Presets belong to this window. Never capture a show, a queued take, a
 // reference image, or a device grant in a monitor preset.
 @derive(Copy, Eq, Show)
-priv enum Station { Switcher, Editor, Vj, Mapping, Color }
+priv enum Station { Switcher, Editor, Vj, Mapping, Color, Wall }
 
-priv const STATIONS: [Station; 5] = [.Switcher, .Editor, .Vj, .Mapping, .Color]
+priv const STATIONS: [Station; 6] = [.Switcher, .Editor, .Wall, .Vj, .Mapping, .Color]
 priv const TAB_HEIGHT: f64 = 42.0
 
 priv struct ViewPreset {
+    wall: WallPrefs = WallPrefs {}
     look: Look
     order: [u64; 8] = [0,1,2,3,4,5,6,7]
 }
 
 priv struct Workspaces {
+    wall: WallPrefs = WallPrefs {}
+    utc_seconds: u64 = 0
     active: Station = .Switcher
     order: [u64; 8] = [0,1,2,3,4,5,6,7]
     arranging: bool = false
     picked: Option<u64> = .None
     tempo: TapTempo = TapTempo {}
-    drafts: [Option<ViewPreset>; 5] = [.None, .None, .None, .None, .None]
-    saved: [Option<ViewPreset>; 5] = [.None, .None, .None, .None, .None]
+    drafts: [Option<ViewPreset>; 6] = [.None, .None, .None, .None, .None, .None]
+    saved: [Option<ViewPreset>; 6] = [.None, .None, .None, .None, .None, .None]
 }
 
 // Tap only measures. Applying the last interval is a separate action and
@@ -53,11 +56,11 @@ priv fn work_tap(mut t: TapTempo, now: u64) {
 }
 
 priv fn station_index(station: Station) -> u64 {
-    match station { .Switcher => 0, .Editor => 1, .Vj => 2, .Mapping => 3, .Color => 4 }
+    match station { .Switcher => 0, .Editor => 1, .Wall => 2, .Vj => 3, .Mapping => 4, .Color => 5 }
 }
 
 priv fn station_name(station: Station) -> str {
-    match station { .Switcher => "Switcher", .Editor => "Scene Editor", .Vj => "VJ", .Mapping => "Mapping", .Color => "Color" }
+    match station { .Switcher => "Switcher", .Editor => "Scene Editor", .Wall => "Multiview", .Vj => "VJ", .Mapping => "Mapping", .Color => "Color" }
 }
 
 priv fn station_default(station: Station) -> Look {
@@ -65,7 +68,7 @@ priv fn station_default(station: Station) -> Look {
         .Editor => Look { preview: true },
         .Mapping => Look { preview: true, program: true, center: true, crop: 5 },
         .Color => Look { scope: 1, scope_program: false },
-        .Switcher | .Vj => Look {},
+        .Switcher | .Vj | .Wall => Look {},
     }
 }
 
@@ -74,12 +77,12 @@ priv fn workspace_action(mut desk: Desk, action: Action) -> bool {
     let preset = match action {
         .Workspace(next) => {
             if desk.work.active == next { return true }
-            desk.work.drafts[index] = .Some(ViewPreset { look: desk.look, order: desk.work.order })
+            desk.work.drafts[index] = .Some(ViewPreset { look: desk.look, order: desk.work.order, wall: desk.work.wall })
             desk.work.active = next
             desk.work.drafts[station_index(next)].take() ?? ViewPreset { look: station_default(next) }
         },
         .StoreView => {
-            desk.work.saved[index] = .Some(ViewPreset { look: desk.look, order: desk.work.order })
+            desk.work.saved[index] = .Some(ViewPreset { look: desk.look, order: desk.work.order, wall: desk.work.wall })
             desk.work.picked = .None
             desk.work.arranging = false
             return true
@@ -89,6 +92,10 @@ priv fn workspace_action(mut desk: Desk, action: Action) -> bool {
             saved.clone()
         },
         .DefaultView => ViewPreset { look: station_default(desk.work.active) },
+        .Wall(op) => {
+            wall_change(mut desk.work, op)
+            return true
+        },
         .Arrange => {
             desk.work.arranging = !desk.work.arranging
             desk.work.picked = .None
@@ -98,6 +105,13 @@ priv fn workspace_action(mut desk: Desk, action: Action) -> bool {
         .SwapTool(station, slot) => {
             if !desk.work.arranging || station != desk.work.active || slot >= 8 { return true }
             if desk.work.picked is .Some(first) {
+                if station == .Wall {
+                    let pos = desk.work.wall.positions[first]
+                    desk.work.wall.positions[first] = desk.work.wall.positions[slot]
+                    desk.work.wall.positions[slot] = pos
+                    desk.work.picked = .None
+                    return true
+                }
                 let old = desk.work.order[first]
                 desk.work.order[first] = desk.work.order[slot]
                 desk.work.order[slot] = old
@@ -132,6 +146,7 @@ priv fn workspace_action(mut desk: Desk, action: Action) -> bool {
     desk.work.arranging = false
     desk.work.picked = .None
     desk.work.order = preset.order
+    desk.work.wall = preset.wall
     desk.look = preset.look
     // A reference can have been cleared from another tab.
     if desk.held.is_empty() { desk.look.compare = false }
@@ -143,6 +158,7 @@ priv fn work_caption(station: Station) -> str {
     match station {
         .Switcher => "OVERLAYS   ·   Shift + 1–8 puts the Preview source on air, or clears it",
         .Editor => "Local scene draft   ·   Edits stay in this window",
+        .Wall => "Multiview   ·   Source stills refresh in rotation. Labels, meters and UTC clock stay off air.",
         .Vj => "TRANSITIONS   ·   Tap at least twice, then choose the BPM to set a one-beat mix. F takes Preview to air.",
         .Mapping => "FRAMING MAP   ·   Monitor crops only   ·   Outputs stay unchanged",
         .Color => "SCOPES   ·   Inspect the monitor signal",
@@ -150,28 +166,30 @@ priv fn work_caption(station: Station) -> str {
 }
 
 priv fn work_tabs(mut tiles: Vec<Tile>, work: Workspaces, width: f64, y: f64) {
-    let step = std.f64.min(96.0, (width - 138.0) / 9.0)
-    let start = std.f64.min(width - 9.0 * step, (width - step * 5.0) / 2.0)
+    let step = std.f64.min(96.0, (width - 138.0) / 10.0)
+    let start = std.f64.min(width - 10.0 * step, (width - step * 6.0) / 2.0)
     let active = station_index(work.active)
-    for i in 0..9 {
+    for i in 0..10 {
         let rect = box_at(8.0 + start + step * i.to_f64(), y + 7.0, step - 2.0, 28.0)
         if i < STATIONS.len() {
             let name = if i == 1 && step < 96.0 { "Editor" } else { station_name(STATIONS[i]) }
             let tab = studio_segment(rect, .Workspace(STATIONS[i]), name, i == active)
+            if step < 84.0 { tab.size = 10.0 }
             tab.hint = work_caption(STATIONS[i])
             tiles.push(move tab)
         } else {
             let saved = work.saved[active].is_some()
             let (name, action, help) = match i {
-                5 => (if work.arranging { "Done" } else { "Arrange" }, Action.Arrange, "Swap two tools in the bottom row. Keyboard shortcuts stay the same."),
-                6 => ("Save view", Action.StoreView, "Replace this tab’s tools and monitor preset for this session."),
-                7 => ("Recall", if saved { Action.RecallView } else { Action.Idle }, "Restore this tab’s saved preset."),
+                6 => (if work.arranging { "Done" } else { "Arrange" }, Action.Arrange, if work.active == .Wall { "Select two sources to exchange their positions on the wall." } else { "Swap two tools in the bottom row. Keyboard shortcuts stay the same." }),
+                7 => ("Save view", Action.StoreView, "Replace this tab’s tools and monitor preset for this session."),
+                8 => ("Recall", if saved { Action.RecallView } else { Action.Idle }, "Restore this tab’s saved preset."),
                 _ => ("Default", Action.DefaultView, "Reset this view without erasing its saved preset."),
             }
-            rect.x = 8.0 + width - step * (9 - i).to_f64()
+            rect.x = 8.0 + width - step * (10 - i).to_f64()
             let button = studio_tile(rect, action, name, .Tab)
             if action == .Idle { button.ink = 0x838a90 }
-            if i == 5 && work.arranging { button.ink = GOLD }
+            if step < 84.0 { button.size = 10.0 }
+            if i == 6 && work.arranging { button.ink = GOLD }
             button.hint = help
             tiles.push(move button)
         }
@@ -209,7 +227,7 @@ priv fn station_tool(desk: Desk, i: u64, rect: Rect) -> Tile {
             else if i == 6 { ("Tap tempo", Action.TapTempo) }
             else if desk.work.tempo.beat_ms == 0 { ("– BPM", Action.Idle) }
             else { ("${(60000 + desk.work.tempo.beat_ms / 2) / desk.work.tempo.beat_ms} BPM", Action.UseBeat) },
-        .Switcher => return blank(),
+        .Switcher | .Wall => return blank(),
     }
     let selected = if station == .Vj { i == desk.style || (i == 7 && desk.speed == desk.work.tempo.beat_ms) } else { checked(look, action) }
     let tool = studio_tile(rect, action, title, if selected { .Selected } else { .Button })

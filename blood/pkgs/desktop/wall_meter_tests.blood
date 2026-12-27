@@ -1,0 +1,103 @@
+namespace freemix.desktop
+
+test "wall meters: missing, disabled and stale readings clear all views and preserve earlier bars" {
+    let desk = online(8)
+    let area = box_at(0.0, 0.0, 1440.0, 900.0)
+    let bars: Vec<Bar> = [Bar { rect: area, color: WHITE }]
+    desk.work.wall.meters = true
+    desk.levels = .Some(silence())
+    wall_bars(mut bars, desk, area)
+    desk.work.active = .Wall
+    desk.admin.open = true
+    wall_bars(mut bars, desk, area)
+    desk.admin.open = false
+    desk.work.wall.meters = false
+    wall_bars(mut bars, desk, area)
+    desk.work.wall.meters = true
+    desk.online = false
+    wall_bars(mut bars, desk, area)
+    desk.online = true
+    desk.levels = .None
+    wall_bars(mut bars, desk, area)
+    assert bars.len() == 1 + 5 * WALL_BARS && bars[0].rect.w == area.w
+    for i in 1..bars.len() { assert bars[i].rect.w == 0.0 && bars[i].rect.h == 0.0 }
+}
+
+test "wall meters: sparse bank readings follow source IDs and page, with distinct RMS and peak" {
+    let desk = online(9)
+    desk.work.active = .Wall
+    desk.work.wall.mode = .Grid
+    desk.work.wall.meters = true
+    desk.levels = .Some(Levels { rms_dbfs: -24.0, peak_dbfs: -8.0, inputs: [
+        InputLevel { input: 49, rms_dbfs: -80.0, peak_dbfs: -30.0, muted: false },
+        InputLevel { input: 48, rms_dbfs: -14.0, peak_dbfs: -6.0, muted: true },
+        InputLevel { input: 42, rms_dbfs: -30.0, peak_dbfs: 2.0, muted: false },
+    ] })
+    let area = box_at(0.0, 0.0, 1440.0, 900.0)
+    let bars: Vec<Bar> = []
+    wall_bars(mut bars, desk, area)
+    assert bars.len() == WALL_BARS
+    let second = wall_card(area, desk.work.wall, 1)
+    let eighth = wall_card(area, desk.work.wall, 7)
+    assert bars[0].rect.x > second.x && bars[4].rect.x < second.x + second.w
+    assert bars[1].rect.h * 2.0 == bars[0].rect.h && bars[1].color == GREEN
+    assert bars[6].color == GOLD && bars[7].color == RED && bars[7].rect.h > 0.0
+    assert bars[8].rect.y > eighth.y && bars[8].rect.y < eighth.y + eighth.h
+    assert bars[9].color == DIM && bars[14].color == DIM
+    desk.page = 1
+    let next: Vec<Bar> = []
+    wall_bars(mut next, desk, area)
+    assert next[0].rect.h > 0.0 && next[1].rect.h == 0.0
+    assert next[5].rect.h * 2.0 == next[4].rect.h
+}
+
+test "wall meters: Director and Quad meter only visible cards and Program" {
+    let desk = online(8)
+    desk.work.active = .Wall
+    desk.work.wall.meters = true
+    let audio = Levels { rms_dbfs: -13.0, peak_dbfs: -4.0 }
+    for slot in 0..8 {
+        audio.inputs.push(InputLevel { input: 41 + slot, rms_dbfs: -20.0, peak_dbfs: -6.0, muted: false })
+    }
+    desk.levels = .Some(move audio)
+    let area = box_at(0.0, 0.0, 1440.0, 900.0)
+    for quad in [false, true] {
+        desk.work.wall.mode = .Director
+        if quad { desk.work.wall.mode = .Quad }
+        let bars: Vec<Bar> = []
+        wall_bars(mut bars, desk, area)
+        assert bars.len() == WALL_BARS
+        let used = 0u64
+        for slot in 0..8 {
+            let card = wall_card(area, desk.work.wall, slot)
+            if card.w == 0.0 { continue }
+            let r = bars[used].rect
+            assert r.w > 0.0 && r.h > 0.0
+            assert r.x >= card.x && r.x + r.w <= card.x + card.w
+            assert r.y >= card.y && r.y + r.h <= card.y + card.h
+            used += 8
+        }
+        if wall_program(area, desk.work.wall).w > 0.0 {
+            assert bars[used].rect.h > 0.0
+            used += 8
+        }
+        for i in used..WALL_BARS { assert bars[i].rect.w == 0.0 }
+    }
+}
+
+test "wall meters: Program shows the master alone even with a bank reading" {
+    let desk = online(8)
+    desk.work.active = .Wall
+    desk.work.wall.mode = .Program
+    desk.work.wall.meters = true
+    desk.levels = .Some(silence())
+    let area = box_at(0.0, 0.0, 1440.0, 900.0)
+    let program = wall_program(area, desk.work.wall)
+    let bars: Vec<Bar> = []
+    wall_bars(mut bars, desk, area)
+    assert bars.len() == WALL_BARS && bars[0].rect.h > 0.0
+    assert bars[0].rect.x > program.x && bars[4].rect.x + bars[4].rect.w <= program.x + program.w
+    assert bars[1].rect.h == portion(-26.0) * bars[0].rect.h
+    assert bars[5].rect.h == portion(-20.0) * bars[4].rect.h
+    for i in 8..WALL_BARS { assert bars[i].rect.w == 0.0 }
+}

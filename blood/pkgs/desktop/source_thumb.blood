@@ -82,7 +82,7 @@ priv fn draw_thumb(view: ThumbView, state: ThumbState, image: Option<Obj>, previ
 priv fn paint_thumbs(canvas: Surface, desk: Desk, tiles: Vec<Tile>, traffic: Traffic, mut cache: ThumbCache) needs { AppKit } {
     let visible: [Option<Rect>; 8] = [.None, .None, .None, .None, .None, .None, .None, .None]
     for item in tiles {
-        if item.action is .Select(slot) && slot < 8 && item.subtitle.len == 0 {
+        if source_slot(item.action) is .Some(slot) && slot < 8 && item.subtitle.len == 0 {
             visible[slot] = .Some(thumb_box(item.rect))
         }
     }
