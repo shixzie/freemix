@@ -215,7 +215,8 @@ test "overlay board: Off and Off Cut go on when every generation on screen chang
         let now = ob_seen(s)
         assert now.row != seen.row && now.generation != seen.generation && now.queue != seen.queue
         let .Some(sent) = overlay_board_press(mut s, data, tag, seen) else { assert false; return }
-        assert sent.command.operation == .Off { cut: tag == OB_OFF_CUT } && sent.revision == 6 && !s.warn
+        assert sent.command.operation == .Off { cut: tag == OB_OFF_CUT }
+        assert sent.revision == 6 && s.flight.is_some() && s.note.en == ob_fine().en
     }
 }
 
