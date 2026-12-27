@@ -6,8 +6,16 @@ From `blood/`:
 blood build --db "$TMPDIR/freemix-verify-db" freemix_verify.main -o "$TMPDIR/freemix-verify"
 "$TMPDIR/freemix-verify" check ..
 "$TMPDIR/freemix-verify" deps ..
+"$TMPDIR/freemix-verify" climb .. > "$TMPDIR/freemix-climb.html"
 "$TMPDIR/freemix-verify" run .. "$TMPDIR/freemix-evidence-db" SW-012 AU-002
 ```
+
+Open the generated HTML file in a browser. `climb` validates the ledger
+and coverage table before rendering an offline snapshot. Regenerate it
+after a roadmap change. The final point, counts, filters and row details
+come from the checkout. Historical points and dated release notes in
+`climb.html` are curated; the horizontal spacing represents selected
+revisions, not elapsed time. Test citations can recur across rows.
 
 The repository root defaults to `.`. `check` (the default) validates the
 manifests, roadmap and checked-in coverage table and prints phase counts.

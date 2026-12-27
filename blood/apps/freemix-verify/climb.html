@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>FreeMix · Hill climb</title>
+<style>
+*{box-sizing:border-box}body{background:#0c1116;color:#eff5f7;font:15px/1.55 system-ui,sans-serif;margin:0;--mint:#80f1c1;--muted:#a1b1be;--rule:#29343e;--orange:#ffc084}
+main{max-width:1190px;margin:auto;padding:24px clamp(16px,4vw,50px) 70px}header,nav,.heading,.stats,.filters{display:flex;align-items:center;gap:16px;flex-wrap:wrap}header,.heading{justify-content:space-between}
+header{border-bottom:1px solid var(--rule);padding-bottom:20px}header b{font-size:19px;letter-spacing:-.6px;display:flex;gap:10px;align-items:center}
+a{color:inherit;text-decoration:none}nav{font-size:13px;color:var(--muted)}a:hover,summary:hover{color:var(--mint)}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(31px,5vw,54px);letter-spacing:-.055em;line-height:1.15}h2{font-size:24px;letter-spacing:-.04em}h3{font-size:17px}
+.eyebrow,code,h4,.tag,small{font:12px/1.45 ui-monospace,monospace;letter-spacing:.035em}.eyebrow,h4,.tag{text-transform:uppercase;letter-spacing:.11em}
+.eyebrow,code{color:var(--mint)}.tag{color:var(--orange);border:1px solid #69513c;border-radius:40px;padding:7px 13px;font-size:11px}
+.heading{margin:30px 0 20px}p,small{color:var(--muted)}.hero{background:linear-gradient(145deg,#162932,#121e27 60%,#182633);border:1px solid #2c424b;border-radius:20px;overflow:hidden}
+.metric{padding:24px 28px 0;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}.metric b{font-size:50px;letter-spacing:-.06em;line-height:1.15}.metric b span{color:#a8bbc6;font-size:28px;font-weight:400}
+.metric strong{font-size:24px;color:var(--mint)}.metric p{font-size:13px}.plot{display:block;width:100%;height:auto}.charttext{fill:#c2d6da;font:14px ui-monospace,monospace}
+.stats{border-top:1px solid #34505a;padding:18px 26px;gap:20px;justify-content:space-between;font-size:14px;background:#101e26}
+.stats b{font-size:20px;margin-right:5px;color:white}.note{font-size:13px;margin:12px 0;color:var(--muted)}
+details{overflow-wrap:anywhere}summary{cursor:pointer}details.history>summary{color:var(--mint);font-size:14px;padding:8px 0}
+.history div{display:grid;grid-template-columns:78px 105px 80px 1fr;align-items:center;padding:9px 0;gap:12px;border-top:1px solid var(--rule);font-size:14px}
+.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}.cards section{border:1px solid var(--rule);background:#131b22;border-radius:14px;padding:19px}
+.cards p{font-size:14px;margin:9px 0 12px}.cards .eyebrow{margin-bottom:10px;display:block;font-size:11px}.cards section:last-child .eyebrow{color:var(--orange)}
+.filters{gap:6px;margin-bottom:16px}label{position:relative;cursor:pointer;border:1px solid var(--rule);border-radius:9px;padding:7px 13px;font-size:13px;color:#c7d4dd}
+label:has(:checked){color:#09241c;background:var(--mint);font-weight:650}label:hover{border-color:var(--mint)}label:focus-within{outline:2px solid white;outline-offset:3px}input{position:absolute;opacity:0;inset:0;cursor:pointer;width:100%;height:100%;margin:0}
+#ledger:has(#blocked:checked) .row:not(.blocked),#ledger:has(#adapter:checked) .row:not(.adapter),#ledger:has(#tested:checked) .row:not(.exercised),#ledger:has(#vj:checked) .row:not(.vj),#ledger:has(#core:checked) .row:not(.core){display:none}
+.row{border-top:1px solid var(--rule)}.row>summary{display:grid;grid-template-columns:78px 1fr 48px 88px 14px;align-items:center;gap:14px;padding:16px 6px}
+.row>summary:after{content:'+';color:var(--muted);font-size:20px}.row[open]>summary:after{content:'−'}.row strong{font-weight:520;font-size:14px}
+.row span{color:var(--mint);font-size:12px;text-transform:capitalize}.blocked span{color:var(--orange)}.adapter span{color:#94c8ff}
+.row article{margin:0 6px 18px;padding:16px 22px;background:#141e26;border-radius:12px;font-size:14px}.row p{color:#cad5dd;margin-bottom:15px;max-width:90ch}
+h4{color:var(--mint);margin:0 0 5px}li{margin:7px 0;color:#bbcad2}footer{margin-top:28px;color:var(--muted);font-size:13px}
+@media(max-width:760px){.cards{grid-template-columns:1fr}.stats{display:grid;grid-template-columns:1fr 1fr;padding:14px;gap:5px;font-size:12px}.metric{padding:18px 14px 0}.metric b{font-size:38px}.history div{grid-template-columns:65px 90px 1fr}.history p{grid-column:1/-1}.row>summary{grid-template-columns:70px 1fr 14px;gap:6px}.row strong{grid-column:1/4;grid-row:2}.row small{display:none}.row>summary:after{grid-column:3;grid-row:1}.charttext{font-size:21px}.heading{margin-top:24px}nav{gap:12px}.metric strong{font-size:19px}}
+</style></head>
+<body><main id="top">
+<header><b><svg width="34" height="29" viewBox="0 0 34 29" aria-hidden="true"><path d="M2 23 13 6l5 8L25 3l8 20H2Z" stroke="#80f1c1" stroke-width="2.7" fill="none" stroke-linejoin="round"/><path d="m12 23 6-9 6 9" stroke="#80f1c1" stroke-width="2.7" fill="none"/></svg>FreeMix</b><nav><a href="#history">History</a><a href="#gates">Release gates</a><a href="#ledger">Roadmap ↘</a></nav></header>
+<div class="heading"><h1>Hill climb</h1><span class="tag">Release pending</span></div>
+<div class="hero">
+<div class="metric"><div><div class="eyebrow">Features exercised</div><b>@exercised@ <span>/ @total@</span></b></div><div><strong>@pct@%</strong><p>@left@ still below exercised</p></div></div>
+<svg class="plot" viewBox="0 0 1000 340" role="img" aria-label="Exercised rows by selected revision: 49, 73, 91, 93, 85, 85, 87, 89 and now @exercised@. Goal: @total@.">
+<defs>
+<linearGradient id="hill" x2="0" y2="1"><stop stop-color="#58e1ac" stop-opacity=".38"/><stop offset="1" stop-color="#58e1ac" stop-opacity=".015"/></linearGradient>
+<radialGradient id="sun"><stop stop-color="#f9ba7e" stop-opacity=".15"/><stop offset="1" stop-color="#f9ba7e" stop-opacity="0"/></radialGradient>
+</defs>
+<circle cx="924" cy="74" r="146" fill="url(#sun)"/>
+<path d="M0 203 76 146 129 166 244 62 291 88 328 49 450 166 559 114 624 140 686 94 741 159 815 128 923 60 1000 135V300H0Z" fill="#29404a" opacity=".67"/>
+<path d="M0 252 116 183 267 221 350 171 444 212 552 154 638 192 751 139 784 163 923 60 1000 158V300H0Z" fill="#20353f"/>
+<path d="m923 60-62 46 36-16 9 6 17-36 24 42 2-15 26 23Z" fill="#9ab2bc" opacity=".43"/>
+<g stroke="#8eb4bc" opacity=".25" stroke-dasharray="4 6"><path d="M45 60H925M45 140H950M45 220H950M45 300H950"/></g>
+<path d="M45 300V@y49@ L145 @y73@ 245 @y91@ 345 @y93@ 445 @y85@ 545 @y85@ 645 @y87@ 745 @y89@ 845 @now@ V300Z" fill="url(#hill)"/>
+<path d="M45 @y49@ L145 @y73@ 245 @y91@ 345 @y93@ 445 @y85@ 545 @y85@ 645 @y87@ 745 @y89@ 845 @now@" stroke="#80f1c1" stroke-width="4" stroke-linejoin="round" fill="none"/>
+<path d="M845 @now@ L923 60" stroke="#ffc084" stroke-dasharray="5 6" stroke-width="2" fill="none"/>
+<path d="M923 60V16" stroke="#ffc084" stroke-width="2"/><path d="M924 16l34 8-34 10Z" fill="#ffc084"/>
+<g fill="#11292c" stroke="#80f1c1" stroke-width="3">
+<circle cx="45" cy="@y49@" r="5"/><circle cx="145" cy="@y73@" r="5"/><circle cx="245" cy="@y91@" r="5"/><circle cx="345" cy="@y93@" r="5"/><circle cx="445" cy="@y85@" r="5"/><circle cx="545" cy="@y85@" r="5"/><circle cx="645" cy="@y87@" r="5"/><circle cx="745" cy="@y89@" r="5"/></g>
+<g transform="translate(845 @now@)"><circle r="19" fill="#80f1c1" opacity=".17"/><circle r="8" fill="#80f1c1" stroke="#122832" stroke-width="3"/><text y="43" fill="#80f1c1" text-anchor="middle" font-size="22" font-weight="700">@exercised@</text></g>
+<g class="charttext" text-anchor="middle"><text x="45" y="179">49</text><text x="345" y="89">93</text><text x="495" y="159">85</text><text x="855" y="37" fill="#ffc084">Goal @total@</text><text x="92" y="326">Dec 23</text><text x="345" y="326">Dec 24</text><text x="545" y="326">Dec 25</text><text x="695" y="326">Dec 26</text><text x="845" y="326" fill="#80f1c1">Current</text></g>
+</svg>
+<div class="stats"><span><b>@refs@</b> Test citations</span><span><b>@adapter@</b> Adapter</span><span><b>@blocked@</b> Blocked</span><span><b>@model@</b> Model</span></div>
+</div>
+<p class="note">Each point is a selected roadmap revision. The dashed path shows the remaining goal. Exercised means local behavior has test coverage; release acceptance is separate.</p>
+<details class="history" id="history"><summary>Explore the climb · December 2026</summary>
+<div>Dec 23 <code>e4bd9c284</code><b>49/106</b><p>First Blood ledger</p></div>
+<div>Dec 23 <code>6125e369f</code><b>73/106</b><p>Ledger aligned with tested code</p></div>
+<div>Dec 24 <code>605c14800</code><b>91/106</b><p>New evidence recorded</p></div>
+<div>Dec 24 <code>6788a5d69</code><b>93/106</b><p>Highest count before review</p></div>
+<div>Dec 24 <code>40ec0db49</code><b>85/106</b><p>Coverage classifications corrected</p></div>
+<div>Dec 25 <code>ae135dd88</code><b>85/117</b><p>Scope expanded by eleven VJ features</p></div>
+<div>Dec 26 <code>516036459</code><b>87/117</b><p>Auto Key sampling on live layers</p></div>
+<div>Dec 26 <code>f85cb2cbe</code><b>89/117</b><p>Still capture and recording improvements</p></div>
+</details>
+<div class="heading" id="gates"><h2>Release gates</h2><small>26 DEC 2026 · FIELD NOTES</small></div>
+<div class="cards">
+<section><span class="eyebrow">Mac · candidate</span><h3>Browser video return</h3><p>Startup peak fell from 2.87 to 2.46 Mb/s. A forced worker failure recovered to software in 30 ms, losing one draw.</p><code>0ace68868 · a54196d47</code></section>
+<section><span class="eyebrow">VJ · offline</span><h3>From clips to live output</h3><p>Beat launches, slices and lighting have offline trials. Live routing, device tests and saved setups remain open.</p><code>4d9103914 · ff3395b3b</code></section>
+<section><span class="eyebrow">Open · verification</span><h3>Before release</h3><p>Verify the candidate on Linux, sustain eight browser guests, and prove Windows operation and signed Mac installation.</p><small>CERTIFICATION.md</small></section>
+</div>
+<section id="ledger"><div class="heading"><h2>Roadmap</h2><small>Expand a feature for evidence and gaps</small></div>
+<div class="filters" role="radiogroup" aria-label="Filter roadmap">
+<label><input type="radio" name="filter" checked>All @total@</label>
+<label><input type="radio" name="filter" id="blocked">Blocked @blocked@</label>
+<label><input type="radio" name="filter" id="adapter">Adapter @adapter@</label>
+<label><input type="radio" name="filter" id="tested">Exercised @exercised@</label>
+<label><input type="radio" name="filter" id="core">Original scope</label>
+<label><input type="radio" name="filter" id="vj">VJ @vj@</label></div>
+@rows@
+</section><footer>Snapshot from blood/roadmap.toml · <a href="#top">Back to summit ↑</a></footer>
+</main></body></html>

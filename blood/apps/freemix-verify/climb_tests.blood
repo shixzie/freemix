@@ -1,0 +1,17 @@
+namespace freemix_verify
+
+test "climb: count local statuses, include VJ and escape ledger text" {
+    let row = "evidence = ['a#<test>']\ngap = 'open & pending'\ncapability = '<script>'\nacceptance = '@total@'\n[features.contract]\nphase = 3\n"
+    let ledger = toml.parse("[[features]]\nstatus = 'exercised'\n${row}id = 'IN-001'\n[[features]]\nstatus = 'blocked'\n${row}id = 'VJ-001'\n")?
+    let page = climb(ledger, "@total@ @exercised@ @blocked@ @vj@ @pct@ @now@ @refs@ @rows@")?
+    assert page.starts_with("2 1 1 1 50.0 180 2 ")
+    assert page.contains("row blocked vj") && page.contains("row exercised core")
+    assert page.contains("&lt;script&gt;") && !page.contains("<script>")
+    assert page.contains("a#&lt;test&gt;") && page.contains("open &amp; pending")
+    assert page.contains("<p>@total@</p>")
+}
+
+test "climb: refuse an empty ledger" {
+    let ledger = toml.parse("features = []")?
+    assert (try climb(ledger, "@rows@")).is_err()
+}

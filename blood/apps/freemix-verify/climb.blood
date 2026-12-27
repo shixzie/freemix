@@ -1,0 +1,61 @@
+namespace freemix_verify
+
+priv fn climb_text(row: toml.Value, name: str) -> str {
+    freemix.catalog.catalog_html_escape(row.get_str(name) ?? "")
+}
+
+// The normal matrix check resolves every test and validates contract fields
+// before rendering. Keep free text out of styles and attribute selectors.
+priv fn climb_row(row: toml.Value, contract: toml.Value, status: str, refs: [toml.Value]) -> str {
+    let id = climb_text(contract, "id")
+    let group = if id.starts_with("VJ-") { "vj" } else { "core" }
+    let priority = climb_text(contract, "priority")
+    let title = climb_text(row, "capability")
+    let gap = climb_text(row, "gap")
+    let accept = climb_text(row, "acceptance")
+    let out = "<details class='row ${status} ${group}'><summary><code>${id}</code><strong>${title}</strong><small>${priority}</small><span>${status}</span></summary>"
+    out.push("<article><h4>Acceptance</h4><p>${accept}</p><h4>Remaining work</h4><p>${gap}</p>")
+    if !refs.is_empty() {
+        out.push("<details><summary>${refs.len()} evidence references</summary><ul>")
+        for item in refs {
+            if item is .Str(name) { out.push("<li>${freemix.catalog.catalog_html_escape(name)}</li>") }
+        }
+        out.push("</ul></details>")
+    }
+    out.push("</article></details>\n")
+    out
+}
+
+priv fn climb(ledger: toml.Value, template: str) -> str fails { Invalid } {
+    let .Some(rows) = ledger.get_array("features") else { fail Invalid { detail: "missing roadmap" } }
+    let total = rows.len()
+    if total == 0 { fail Invalid { detail: "empty roadmap" } }
+    let counts: Map<str, u64> = Map.new()
+    let body = ""
+    let citations = 0u64
+    for row in rows {
+        let .Some(contract) = row.get_table("contract") else { fail Invalid { detail: "missing contract" } }
+        let .Some(refs) = row.get_array("evidence") else { fail Invalid { detail: "missing evidence" } }
+        let id = contract.get_str("id") ?? ""
+        let (_, status, _) = progress(id, contract, row)?
+        counts.insert(status.clone(), (counts.lookup(status) ?? 0) + 1)
+        if id.starts_with("VJ-") { counts.insert("vj", (counts.lookup("vj") ?? 0) + 1) }
+        citations += refs.len()
+        body.push(climb_row(row, contract, status, refs))
+    }
+    let done = counts.lookup("exercised") ?? 0
+    let pct = (done * 1000 + total / 2) / total
+    let page = template.replace("@total@", "${total}").replace("@refs@", "${citations}")
+    page = page.replace("@left@", "${total - done}").replace("@pct@", "${pct / 10}.${pct % 10}")
+    for key in ["exercised", "blocked", "adapter", "model", "vj"] {
+        page = page.replace("@${key}@", "${counts.lookup(key) ?? 0}")
+    }
+    // Plot absolute counts against today's scope. Historical snapshots are
+    // selected ledger revisions, equally spaced rather than elapsed time.
+    for n in [49u64, 73, 91, 93, 85, 87, 89, done] {
+        let y = 300 - 240 * std.num.min(n, total) / total
+        page = page.replace("@y${n}@", "${y}")
+        if n == done { page = page.replace("@now@", "${y}") }
+    }
+    page.replace("@rows@", body)
+}

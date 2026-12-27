@@ -48,6 +48,7 @@ priv fn check(root: str, mode: str) -> str needs { std.sys.Fs } fails { Invalid 
     if read("${root}/blood/coverage.md")? != matrix {
         fail Invalid { detail: "stale blood/coverage.md; regenerate with freemix-verify matrix" }
     }
+    if mode == "climb" { return climb(ledger, read("${root}/blood/apps/freemix-verify/climb.html")?)? }
     report(product, ledger, spec, added, index, false)?
 }
 
@@ -60,8 +61,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
     if mode == "studio-bundle" { return studio_bundle(args[1..]) }
     if mode == "catalogs" { return finish(try catalogs(args[1..])) }
     if (mode == "run" && (args.len() < 4 || args.len() > 19)) ||
-        (mode != "run" && (args.len() > 2 || (mode != "check" && mode != "matrix" && mode != "deps"))) {
-        std.sys.Stdio.eprintln("usage: freemix-verify [check|matrix|deps] [repository-root]\n       freemix-verify run repository-root absolute-db-path FEATURE-ID... (1 to 16)\n       freemix-verify studio-bundle (without options, shows its usage)\n       freemix-verify catalogs export|check DIR [repository-root]")
+        (mode != "run" && (args.len() > 2 || (mode != "check" && mode != "matrix" && mode != "deps" && mode != "climb"))) {
+        std.sys.Stdio.eprintln("usage: freemix-verify [check|matrix|deps|climb] [repository-root]\n       freemix-verify run repository-root absolute-db-path FEATURE-ID... (1 to 16)\n       freemix-verify studio-bundle (without options, shows its usage)\n       freemix-verify catalogs export|check DIR [repository-root]")
         return 2
     }
     let root = args.get_cloned(1) ?? "."
