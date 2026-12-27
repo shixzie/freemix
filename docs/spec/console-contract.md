@@ -8,8 +8,9 @@ This is the list of controls that Studio shall offer: what each needs, what it s
 what it shows while it waits, and why it may refuse. It is a product contract. Where
 the Blood tree was checked, the text says what exists.
 
-**State of the evidence.** Studio is an AppKit program for macOS. Its models are tested
-without a window. Its windows are only type-checked, and no person has used one. Lines
+**State of the evidence.** Studio is an AppKit program for macOS. Automated checks
+have exercised offscreen Switcher, Multiview, Outputs and Replay windows. Physical
+display routing, touch, VoiceOver and live operator acceptance remain open. Lines
 marked *not evidenced* are requirements for which no counterpart was found in the Blood
 tree. That does not prove that there is none.
 

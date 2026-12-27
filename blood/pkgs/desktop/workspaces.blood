@@ -17,6 +17,8 @@ priv struct ViewPreset {
 priv struct Workspaces {
     wall: WallPrefs = WallPrefs {}
     utc_seconds: u64 = 0
+    // A preset must never unlock the live controls.
+    wall_locked: bool = false
     active: Station = .Switcher
     order: [u64; 8] = [0,1,2,3,4,5,6,7]
     arranging: bool = false
@@ -93,6 +95,10 @@ priv fn workspace_action(mut desk: Desk, action: Action) -> bool {
         },
         .DefaultView => ViewPreset { look: station_default(desk.work.active) },
         .Wall(op) => {
+            if op == .Lock && desk.work.active == .Wall {
+                desk.confirm = .None
+                desk.follow = .None
+            }
             wall_change(mut desk.work, op)
             return true
         },

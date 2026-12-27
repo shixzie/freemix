@@ -1,5 +1,23 @@
 namespace freemix.desktop
 
+test "wall: monitor lock blocks live shortcuts and queued actions through preset changes" {
+    let desk = online(12)
+    assert workspace_action(mut desk, .Workspace(.Wall))
+    assert workspace_action(mut desk, .StoreView)
+    desk.follow = .Some(.Cut)
+    assert workspace_action(mut desk, .Wall(.Lock))
+    assert desk.follow.is_none() && desk.work.wall_locked
+    assert workspace_action(mut desk, .DefaultView)
+    assert workspace_action(mut desk, .RecallView)
+    for action in [Action.Select(1), .Cut, .Mix, .Record, .Stream, .Black, .Overlay(2)] {
+        assert next_command(mut desk, action).is_none()
+    }
+    assert desk.confirm.is_none() && desk.pending.is_none() && desk.follow.is_none()
+    assert next_command(mut desk, .Next).is_none() && desk.page == 1
+    assert workspace_action(mut desk, .Wall(.Lock))
+    assert next_command(mut desk, .Select(0)) == .Some(.Preview(49))
+}
+
 test "wall: program reports only current recording and active overlay channels" {
     let desk = online(8)
     assert wall_status(desk) == "   ·   REC   ·   OV 2"

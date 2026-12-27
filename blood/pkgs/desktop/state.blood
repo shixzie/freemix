@@ -168,6 +168,7 @@ priv fn next_command(mut desk: Desk, action: Action) -> Option<Command> {
         .Select(_) | .Cut | .Mix | .Black | .Record | .Stream | .Overlay(_) => (),
         _ => return .None,
     }
+    if desk.work.active == .Wall && desk.work.wall_locked { return .None }
     if !desk.online {
         say(mut desk, .Bad, "Not sent   ·   daemon is offline")
         return .None

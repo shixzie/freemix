@@ -158,7 +158,9 @@ dist/freemix-studio --help
 # Multiview: Director pairs Preview and Program above eight sources. Grid
 # shows the eight sources alone, Quad shows four, Program fills the stage.
 # Arrange swaps source positions. Labels, RMS/peak meters and the UTC clock
-# stay off air. The source stills refresh in rotation (up to four requests
+# stay off air. Lock controls blocks new live commands in this tab and
+# cancels queued actions. Commands already sent can still complete.
+# The source stills refresh in rotation (up to four requests
 # per second total); Preview and Program reuse the live monitor connections.
 # --multiview with --control opens the separate editor for two saved grids
 # with up to sixteen cells each. Use it to configure individual cell meters,
