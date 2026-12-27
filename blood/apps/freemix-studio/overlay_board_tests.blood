@@ -163,6 +163,24 @@ test "overlay board: a press on an outdated picture sends nothing, except to tak
     for tag in [OB_NEXT, OB_REMOVE, OB_LATER, OB_CLEAR] { assert overlay_board_press(mut q, queue, tag, before).is_none() && q.warn }
 }
 
+test "overlay board: a replacement with the same number needs a new picture before Take or Queue" {
+    let data = obt_data(.Admin)
+    let s = obt_state(data)
+    ob_choose_input(mut s, 2)
+    let seen = ob_seen(s)
+    let rows = obt_rows(6, [2, 4, 2])
+    rows.sources[1].generation += 1
+    rows.queue[0].generation += 1
+    data.rows = .Some(move rows)
+    overlay_board_sync(mut s, data, 1_050)
+    for tag in [OB_TAKE, OB_CUT, OB_UPDATE, OB_ADD, OB_INSERT, OB_NEXT, OB_REMOVE, OB_LATER] {
+        assert overlay_board_press(mut s, data, tag, seen).is_none() && s.flight.is_none() && s.warn
+    }
+    let fresh = ob_seen(s)
+    assert fresh.generation == .Some(13) && fresh.queue[0].generation == 13
+    assert overlay_board_press(mut s, data, OB_TAKE, fresh).is_some()
+}
+
 test "overlay board: the end of a transition is no change to an operator" {
     let row = obt_channels(0)[0].clone()
     let coming = row.clone()

@@ -134,6 +134,7 @@ priv fn overlay_board_collect(mut p: OverlayBoardPane, mut s: OverlayBoardState)
         ob_choose_input(mut s, input)
         // The operator's own choice is what is on screen.
         p.seen.input = s.input
+        p.seen.generation = ob_generation(s)
     }
     if selected(p.outputs) is .Some(output) && output != p.outputs_shown {
         p.outputs_shown = output
