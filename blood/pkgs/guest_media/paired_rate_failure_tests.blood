@@ -1,0 +1,110 @@
+namespace freemix.guest_media
+
+// Only the worker pipe and encoded payloads are scripted. The connected
+// peer decrypts the pacer's packets and reassembles their access units.
+priv fn rate_receive(mut s: RtcSeat, mut peer: PairReceiver, now: u64, draw: u64, key: bool)
+    needs { std.test.Asserts, std.sys.Clock, std.sys.Stdio }
+    fails { freemix.network.SrtpError, freemix.network.RtcpError, freemix.network.RtpError } {
+    let .Some(lane) = s.call.sight else { assert false; return }
+    let sends: Vec<freemix.network.WebrtcSend> = []
+    let before = peer.frames
+    call_paced(mut s.call, now, lane, mut sends)
+    assert s.call.paced.is_empty() && !sends.is_empty()
+    pair_consume(mut peer, sends)?
+    assert peer.frames == before + 1 && peer.timestamp == .Some((draw * 90).to_u32())
+    assert (peer.last_key == peer.timestamp) == key && peer.assembler.dropped() == 0
+}
+
+priv fn rate_recover(mut s: RtcSeat, mut peer: PairReceiver, mut route: VtRoute, a: VtAgreement, now: u64)
+    needs { std.test.Asserts, std.sys.Clock, std.sys.Stdio, GuestRtc, GuestReturns, VtDesk }
+    fails { freemix.network.SrtpError, freemix.network.RtcpError, freemix.network.RtpError } {
+    assert vt_room_turn(mut route, mut s, [], now)
+    assert route.delivery.is_none() && route.epoch == 4 && route.retry_ms == now + 5000
+    assert !s.call.device_route && s.software_since == 4 && !s.back[0].whole
+    assert s.call.paced.is_empty() && s.call.paced_mark.is_none()
+    assert GuestReturns.wishes() == [a.key]
+    let prior = s.call.shared_out
+    let p = ReturnPicture { key: a.key, at_ms: 78000, keyframe: true, route_epoch: 3,
+        viewers: [a.viewer], payloads: [[0x67,66,192,31,1], [0x68,1], [0x65,2]] }
+    GuestReturns.finish(p.clone())
+    assert !vt_room_turn(mut route, mut s, [], now + 1)
+    room_software(mut s, GuestReturns.take().view_of(), now + 1)
+    assert s.call.shared_out == prior && s.call.paced.is_empty() && !s.back[0].whole
+    let delta = p.clone()
+    delta.route_epoch = 4
+    delta.previous_ms = .Some(77966)
+    delta.keyframe = false
+    delta.payloads = [[0x41,3]]
+    room_software(mut s, [delta.clone()], now + 2)
+    assert s.call.shared_out == prior && s.call.paced.is_empty() && GuestReturns.wishes() == [a.key]
+    p.route_epoch = 4
+    p.at_ms = 78033
+    GuestReturns.finish(move p)
+    room_software(mut s, GuestReturns.take().view_of(), now + 33)
+    assert s.back[0].whole && s.back[0].draw_epoch == 4 && s.call.shared_out == prior + 1
+    rate_receive(mut s, mut peer, now + 33, 78033, true)?
+    delta.at_ms = 78066
+    delta.previous_ms = .Some(78033)
+    room_software(mut s, [move delta], now + 66)
+    rate_receive(mut s, mut peer, now + 66, 78066, false)?
+    assert s.call.shared_out == prior + 2 && peer.frames == 32 && peer.packets == s.call.stats().sent
+}
+
+priv fn rate_input(desk: ReturnDesk, a: VtAgreement, index: u64) needs { std.test.Asserts, GuestReturns } {
+    let due = 77000 + index * 1000 / 30
+    let ask = desk.asks(1280, 720, due)
+    let draw = vt_draw_sample(ask.draw[0].ticket, index, due)
+    draw.viewers = [a.viewer]
+    assert desk.offer(move draw)
+    let .Some(input) = GuestReturns.next(0) else { assert false; return }
+    GuestReturns.device_draw(move input)
+}
+
+priv fn rate_session(mut s: RtcSeat, mut peer: PairReceiver, desk: ReturnDesk, start: u64)
+    needs { std.test.Asserts, std.sys.Clock, std.sys.Stdio, GuestRtc, GuestReturns, VtDesk, VtLog, freemix.process.Processes }
+    fails { freemix.network.SrtpError, freemix.network.RtcpError, freemix.network.RtpError, VtWorkerFault, freemix.process.ProcError } {
+    let .Some(a) = vt_live(s) else { assert false; return }
+    GuestReturns.watch([a.key], [a.viewer.guest])
+    let id = VtOwnerId { epoch: 3, generation: 3 }
+    let route = VtRoute { epoch: 3, delivery: VtDesk.open(a, id) }
+    let stream = fmvt_start(.Some("/opt/bin"), 3, true)?
+    assert vt_owner_turn(desk.state, id, mut stream)? && stream.run.ready
+    s.call.wish = false
+    s.call.device_route = true
+    for i in 0..30 {
+        let now = start + i * 1000 / 30
+        rate_input(desk, a, i)
+        assert vt_room_turn(mut route, mut s, [], now)
+        for _ in 0..16 {
+            assert vt_owner_turn(desk.state, id, mut stream)?
+            if (desk.state.with { b => !b.transit.results.is_empty() }) { break }
+        }
+        assert vt_room_turn(mut route, mut s, [], now + 1)
+        assert s.call.device_route && s.call.paced_mark is .Some(mark) && mark.generation == 3
+        rate_receive(mut s, mut peer, now + 1, 77000 + i * 1000 / 30, true)?
+    }
+    rate_input(desk, a, 30)
+    assert vt_room_turn(mut route, mut s, [], start + 1000)
+    let failed = false
+    for _ in 0..16 {
+        let more = vt_owner_turn(desk.state, id, mut stream) catch {
+            VtWorkerFault.Protocol => false
+            _ => { assert false; return }
+        }
+        if !more { failed = stream.run.failed; break }
+    }
+    assert failed && VtLog.trace().sent == 31 * FMVT_RECORD
+    vt_owner_fail(desk.state, id)
+    assert vt_owner_wanted(desk.state).is_none() && !vt_transit_send(desk.state, 3, 3, vr_idr(78000))
+    assert vt_owner_reap(mut stream, id)? && VtLog.trace().released == 1
+    rate_recover(mut s, mut peer, mut route, a, start + 1001)?
+}
+
+priv fn paired_rate_failure(mut s: RtcSeat, mut peer: PairReceiver, desk: ReturnDesk)
+    needs { std.test.Asserts, std.sys.Clock, std.sys.Stdio, GuestRtc }
+    fails { freemix.network.SrtpError, freemix.network.RtcpError, freemix.network.RtpError, VtWorkerFault, freemix.process.ProcError } {
+    let start = rtc_now() + 10
+    provide { std.sys.Clock.Test, GuestReturns.On(desk), VtDeskOn(desk.state) } {
+        provide { VtSim(rate_failure_script()) } { rate_session(mut s, mut peer, desk, start)? }
+    }
+}
