@@ -65,6 +65,12 @@ test "newsroom: the station title shows a clock that the show has" {
     assert p.production_clock_setups.len() == 1 && p.production_clock_setups[0].utc_offset_minutes == 0
     assert p.production_clock_setups[0].clock == p.production_clocks[0].id
     let show = freemix.engine.from_project(p)?
+    // Saved designs are opened after project restoration, one per daemon tick.
+    for _ in 0..3 {
+        let .Some(title) = freemix.engine.next_unopened_title(show) else { assert false; return }
+        show.titles.push(title)
+    }
+    assert freemix.engine.next_unopened_title(show).is_none()
     let input = freemix.types.InputId { value: NEWSROOM_STATION }
     for (ms, text) in [(86_399_999i64, "23:59"), (86_400_000, "00:00")] {
         let .Some(scene) = freemix.engine.production_clock_scene(show, input, .Some(ms)) else { assert false; return }
