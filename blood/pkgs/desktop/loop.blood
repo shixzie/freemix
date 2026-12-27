@@ -676,7 +676,9 @@ pub fn snapshot(base: str, token: Option<str>, path: str, width: u64, height: u6
     needs { AppKit, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { DesktopError } {
     if std.os.target() is .MacOs {
         let size = Size { w: width.to_f64(), h: height.to_f64() }
-        let _ = session(Endpoint { base: base.clone(), token: token.clone() }, size, true, Trial {}, path, devices)?
+        provide { GraphicsLink.Off } {
+            let _ = session(Endpoint { base: base.clone(), token: token.clone() }, size, true, Trial {}, path, devices)?
+        }
     } else {
         fail DesktopError.Unsupported
     }

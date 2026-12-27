@@ -288,7 +288,11 @@ priv fn run_live(opts: StudioCliOptions, control: Option<freemix.studio_admin.Ad
                 .None => {
                     let file = studio_local_file(opts.preferences, std.sys.Env.vars(), std.os.macos(), "workspaces.json")
                     if graphics is .Some(target) { run_graphics_window(opts, target, file) }
-                    else { try freemix.desktop.run(opts.url, opts.token, opts.width, opts.height, opts.devices, file) }
+                    else {
+                        provide { freemix.desktop.GraphicsLink.Off } {
+                            try freemix.desktop.run(opts.url, opts.token, opts.width, opts.height, opts.devices, file)
+                        }
+                    }
                 },
             }
             match shown {

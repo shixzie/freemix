@@ -12,7 +12,7 @@ priv fn grl_run(mut r: OblRig, mut p: GraphicsPort, shown: bool, press: Option<f
     let out = GrlSeen {}
     for i in 0..8 {
         r.now += OB_GAP_MS
-        let made = if i == 0 { press } else { .None }
+        let made: Option<freemix.desktop.GraphicsPress> = if i == 0 { press } else { .None }
         if graphics_port_turn(mut p, shown, r.now, made, jobs, frames) is .Some(view) {
             out.views += 1
             out.last = .Some(view.clone())
