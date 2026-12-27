@@ -2,7 +2,7 @@
 
 [Specification index](README.md)
 
-Last updated: 2026-12-25
+Last updated: 2026-12-26
 
 This document gives the design that FreeMix shall have. Section 7.1 lists where the
 present tree differs.
@@ -14,7 +14,7 @@ FreeMix uses one authoritative engine process per production.
 | Process | Owns | Must not own |
 |---|---|---|
 | `freemixd` | Devices, clocks, routing, audio, recorders, streams, replay, web pages, durable production state | Operator window state |
-| `freemix-gpu` (not in the tree) | The Vulkan device and all drawing for one show | Project state, devices, outputs |
+| `freemix-gpu` (not connected yet) | The Vulkan device and all drawing for one show | Project state, devices, outputs |
 | `freemix-studio` | Native windows, panel layout, selection, drafts, local key handling, preview presentation | Source devices or authoritative state |
 | Web pages, served by `freemixd` | Browser layout, commands of the user's role, previews | Production media |
 | `freemix-plugin-host` | The life of a native plugin | Global project state |
@@ -201,12 +201,12 @@ cache. Each overflow policy is declared in the graph plan and counted.
 
 ### 7.1 Where the present tree differs
 
-- **The renderer is inside the daemon.** `freemixd` draws on the CPU. `freemix-gpu`
-  does not exist, and nothing has run on a real graphics card
-  ([gpu-and-rendering.md](gpu-and-rendering.md)).
-- **The journal is written on the thread that runs the show.** A disk that stalls
-  under the journal stalls the picture. Recordings are written by disk workers of
-  their own.
+- **The renderer is inside the daemon.** `freemixd` draws on the CPU on Linux.
+  `freemix-gpu` exists and matched the CPU on an Apple M5, but only a test program
+  starts it ([gpu-and-rendering.md](gpu-and-rendering.md)).
+- **Some callers wait on the show's thread for the journal.** The journal itself is
+  written by a worker. A disk that stalls for seconds can still hold the picture.
+  Recordings are written by disk workers of their own.
 - **There is no graph compiler in the daemon that chooses GPU memory or shared
   surfaces.** Pictures are copied through main memory.
 - **Workers draw rows of a picture in parallel.** They may touch pixels only. The

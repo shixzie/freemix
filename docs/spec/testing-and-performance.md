@@ -2,7 +2,7 @@
 
 [Specification index](README.md)
 
-Last updated: 2026-12-25
+Last updated: 2026-12-26
 
 Sections 1 to 7 are requirements. Section 8 says which tools exist and section 9
 what was measured.
@@ -69,7 +69,8 @@ one source frame of the intended time; storage pressure is visible before loss.
 
 **The frame-time targets are targets for the GPU renderer.** A frame has 33.3 ms at
 30 pictures a second and 16.7 ms at 60. The GPU renderer is not connected to the
-daemon and has never run on a real graphics card, so no target is met or missed yet.
+daemon, so no target is met or missed yet. It has run on one real device, an Apple M5,
+outside a show.
 
 Every frame time in the ledger comes from the CPU renderer. Those are figures of the
 fallback. They must be named so wherever they are quoted.
@@ -181,16 +182,17 @@ the CI tools and refuses Rust files.
 
 ## 9. State of the evidence
 
-Linux x64 is the only system built and tested. Windows, macOS and arm64 are in
-progress: macOS code is type-checked, and there is no evidence for the others.
+Linux x64 is the only system on which whole shows were tested. On macOS arm64 the Metal,
+Vulkan, VideoToolbox and offscreen window tests passed on an Apple M5. Linux arm64 is in
+progress, and there is no evidence for Windows.
 
 In one run of the frozen tree 8,554 of 8,561 tests passed. The seven others passed
 when run alone. The quality gate was red shortly before that freeze.
 
-The ledger has 106 rows: 85 `exercised`, 20 `adapter`, 1 `model`. No row is accepted
+The ledger has 117 rows: 89 `exercised`, 18 `adapter`, 10 `blocked`. No row is accepted
 as finished. Each states its gap.
 
-Not done at all: a real graphics card, a physical capture or output card, a Studio
+Not done at all: a show on a graphics card, a physical capture or output card, a Studio
 window used by a person, and an independent security review.
 
 ## 10. Counters
