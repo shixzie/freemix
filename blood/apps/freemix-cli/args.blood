@@ -36,6 +36,7 @@ priv fn parse_frames(text: str) -> u32 fails { CliUsageError } {
 priv fn parse_new(args: Vec<str>) -> CliInvocation fails { CliUsageError } {
     let path = require_arg(args, 1u64, "project path")?
     let name = DEFAULT_SHOW_NAME
+    let newsroom = false
     let at = 2u64
     while at < args.len() {
         let option = args[at].clone()
@@ -48,11 +49,15 @@ priv fn parse_new(args: Vec<str>) -> CliInvocation fails { CliUsageError } {
                 fail CliUsageError { message: "--name must not be blank" }
             }
             at += 2u64
+        } else if option == "--newsroom" {
+            if newsroom { fail CliUsageError { message: "unexpected argument `${option}`" } }
+            newsroom = true
+            at += 1
         } else {
             fail CliUsageError { message: "unknown option `${option}`" }
         }
     }
-    CliInvocation.New { path, name }
+    CliInvocation.New { path, name, newsroom }
 }
 
 priv fn parse_status(args: Vec<str>) -> CliInvocation fails { CliUsageError } {
@@ -205,6 +210,7 @@ pub fn help_text() -> str {
     out.push("FreeMix deterministic CLI (pure Blood)\n\n")
     out.push("Usage:\n")
     out.push("  freemix-cli new <show.freemix> [--name <name>]\n")
+    out.push("  freemix-cli new <show.freemix> --newsroom [--name <name>]\n")
     out.push("  freemix-cli status <show.freemix> [--json]\n")
     out.push("  freemix-cli preview <show.freemix> <input-id|input-name>\n")
     out.push("  freemix-cli cut <show.freemix>\n")
@@ -242,6 +248,7 @@ pub fn help_text() -> str {
     out.push("  freemix-cli help\n\n")
     out.push("Commands:\n")
     out.push("  new      Create a fresh .freemix bundle with a four-input simulated show.\n")
+    out.push("           --newsroom adds titles, a clock, a clean feed and a multiview.\n")
     out.push("  status   Print show, revision, Program/Preview inputs, inputs table and recording summary.\n")
     out.push("  preview  Select the Preview input by id or exact name through the engine reducer.\n")
     out.push("  cut      Cut Preview to Program through the engine reducer.\n")

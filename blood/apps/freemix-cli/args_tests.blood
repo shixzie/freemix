@@ -18,14 +18,16 @@ test "args: help aliases parse and reject extra arguments" {
 
 test "args: new parses path and optional name" {
     match parse_cli(["new", "studio.freemix"].to_vec())? {
-        .New { path, name } => {
+        .New { path, name, newsroom } => {
+            assert !newsroom
             assert path == "studio.freemix"
             assert name == "FreeMix Show"
         },
         _ => assert false,
     }
     match parse_cli(["new", "studio.freemix", "--name", "Studio Show"].to_vec())? {
-        .New { path, name } => {
+        .New { path, name, newsroom } => {
+            assert !newsroom
             assert path == "studio.freemix"
             assert name == "Studio Show"
         },
@@ -35,6 +37,9 @@ test "args: new parses path and optional name" {
     assert parse_usage_fails(["new", "a.freemix", "--name"].to_vec())
     assert parse_usage_fails(["new", "a.freemix", "--bogus"].to_vec())
     assert parse_usage_fails(["new", "a.freemix", "--name", "  "].to_vec())
+    assert parse_usage_fails(["new", "a.freemix", "--newsroom", "--newsroom"].to_vec())
+    assert parse_cli(["new", "a.freemix", "--name", "News", "--newsroom"].to_vec())? ==
+        CliInvocation.New { path: "a.freemix", name: "News", newsroom: true }
 }
 
 test "args: status parses optional --json" {

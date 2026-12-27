@@ -35,7 +35,7 @@ fn dispatch(invocation: CliInvocation) -> CliOutcome needs { freemix.vetting.Fil
         .Keymap { call } => run_keymap(call)?
         .Ceiling { call } => run_ceiling(call)?
         .DelayEstimate { call } => run_delay_estimate(call)?
-        .New { path, name } => cmd_new(path, name)?
+        .New { path, name, newsroom } => cmd_new(path, name, newsroom)?
         .Status { path, json } => cmd_status(path, json)?
         .Routing { path, action, json, expected, key, following } => local_routing(path, action, json, expected, key, following)?
         .Desk { path, action, json } => local_desk(path, action, json)?
@@ -80,16 +80,18 @@ priv fn begin_local(path: str, create: bool) -> std.os.Fd needs { std.sys.Fs } f
     move fd
 }
 
-pub fn cmd_new(path: str, name: str) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
-    let project = default_project(name)?
-    let writer = begin_local(path, true)?
-    defer std.sys.Fs.close_quiet(move writer)
-    save_session_manifest(path, project.clone())?
+pub fn cmd_new(path: str, name: str, newsroom: bool = false) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+    let project = if newsroom {
+        newsroom_project(name) catch { e => fail CliFailure.domain("default project is invalid: ${std.text.show(e)}") }
+    } else { default_project(name)? }
     let show = try {
         freemix.engine.from_project(project.clone())?
     } catch {
         e => fail CliFailure.domain("cannot load default show: ${std.text.show(e)}")
     }
+    let writer = begin_local(path, true)?
+    defer std.sys.Fs.close_quiet(move writer)
+    save_session_manifest(path, project.clone())?
     let status = build_status(project.clone(), show, 0u64)
     let summary = status_human(status)
     let out: str = "created bundle ${path} inputs=${status.inputs.len()} schema_version=${status.schema_version}\n"

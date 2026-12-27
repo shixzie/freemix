@@ -1989,6 +1989,10 @@ msgctxt "cli.02aff765cef6"
 msgid "Create a fresh .freemix bundle with a four-input simulated show."
 msgstr "ينشئ مجلد .freemix جديدًا بعرض محاكى من أربعة مدخلات."
 
+msgctxt "cli.ade3b5bc3783"
+msgid "--newsroom adds titles, a clock, a clean feed and a multiview."
+msgstr "يضيف الخيار --newsroom عناوين وساعة وإشارة نظيفة وعرضًا متعددًا."
+
 msgctxt "cli.f9fc96a9e8e3"
 msgid "Print show, revision, Program/Preview inputs, inputs table and recording summary."
 msgstr "يطبع العرض والمراجعة ومدخلي البرنامج والمعاينة وجدول المدخلات وملخص التسجيل."

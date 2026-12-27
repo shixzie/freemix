@@ -143,7 +143,17 @@ dist/freemix-cli cut studio.freemix
 dist/freemix-cli fade studio.freemix 30
 dist/freemix-cli status studio.freemix --json
 dist/freemix-cli render studio.freemix program.ppm --width 640 --height 360
-# Writes P6 PPM (691,215 bytes at 640x360) or PNG.
+# Choose P6 PPM (691,215 bytes at 640x360), PNG or WebP by file extension.
+
+# Newsroom starter: four simulated sources, Program on 1 and Preview on 3.
+dist/freemix-cli new evening.freemix --newsroom --name "Evening News"
+dist/freemix-cli status evening.freemix --json
+# In Studio, edit the lower third (input 5), ticker (6) and station name (7).
+# The station title includes a UTC clock. All titles start off air. Take them
+# on separate overlay channels, e.g. 1, 2 and 3, to clear each independently.
+# Logical output 1 includes all keys; output 2 carries clean Program.
+# Open saved Multiview 1 for both buses and seven inputs in a 3×3 grid.
+# Physical displays and stream destinations are left unassigned.
 
 # freemix-studio — AppKit windows on a Mac (--window, --outputs, --projects ...), and a text console over HTTP
 dist/freemix-studio --demo

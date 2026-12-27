@@ -1,0 +1,123 @@
+namespace freemix_cli_main
+
+// A newsroom show to start from: the starter show with a lower third, a news
+// ticker and a station identifier with a clock. The project holds the designs
+// themselves, so no file, font or picture has to be there.
+
+priv const NEWSROOM_LOWER_THIRD: u64 = 5
+priv const NEWSROOM_TICKER: u64 = 6
+priv const NEWSROOM_STATION: u64 = 7
+/// The station title finds its clock by this name.
+priv const NEWSROOM_CLOCK: str = "Newsroom clock"
+priv const NEWSROOM_WIDTH: u32 = 1920
+priv const NEWSROOM_HEIGHT: u32 = 1080
+
+priv fn newsroom_fault(detail: str) -> freemix.persistence.WorkflowFault {
+    freemix.persistence.WorkflowFault.Project {
+        error: freemix.persistence.PersistenceError.InvalidProject { issues: 1, detail: detail.clone() },
+    }
+}
+
+priv fn newsroom_preset(preset: freemix.titles.TitlePreset, id: u64, name: str)
+    -> freemix.titles.TitleDesign fails { freemix.persistence.WorkflowFault } {
+    preset.design(freemix.titles.TemplateId.new(id), name, NEWSROOM_WIDTH, NEWSROOM_HEIGHT) catch {
+        error => fail newsroom_fault(std.text.show(error))
+    }
+}
+
+priv fn newsroom_style(size_px: u32, weight: freemix.titles.FontWeight, color: freemix.titles.Color,
+    side: freemix.titles.HorizontalAlignment) -> freemix.titles.TextStyle {
+    freemix.titles.TextStyle {
+        size_px, weight, color, alignment: freemix.titles.Alignment { horizontal: side, vertical: .Center },
+        auto_fit_min_px: size_px / 2, max_lines: 1, ..freemix.titles.TextStyle.default()
+    }
+}
+
+/// The station's name over the time, at the top right. No ready design has a
+/// production clock, so this one starts blank.
+priv fn newsroom_station(name: str) -> freemix.titles.TitleDesign fails { freemix.persistence.WorkflowFault } {
+    let design = newsroom_preset(.Blank, NEWSROOM_STATION, name)?
+    let blue = freemix.titles.Color.rgb(0, 132, 255)
+    let soft = freemix.titles.Color.rgb(200, 210, 224)
+    let station = freemix.titles.FieldId.new(1)
+    let zone = freemix.titles.FieldId.new(2)
+    let accent = freemix.titles.FieldId.new(3)
+    design.template.fields = [
+        freemix.titles.FieldDefinition.new(station, "Station", .Text("STATION")),
+        // Not for operators: it must agree with the clock's own setting.
+        freemix.titles.FieldDefinition { id: zone, name: "Clock zone", default: .Text("UTC"), exposed: false },
+        freemix.titles.FieldDefinition.new(accent, "Accent", .Color(blue)),
+    ].to_vec()
+    let bar = freemix.titles.Element.new_shape(freemix.titles.ElementId.new(2), "Accent bar",
+        freemix.titles.Bounds.new(1520, 54, 10, 112), freemix.titles.ShapeStyle.rect(blue))
+    bar.color_field = .Some(accent)
+    let clock = freemix.titles.ProductionClockSpec.new(NEWSROOM_CLOCK, .CountUp, 0)
+    let elements: Vec<freemix.titles.Element> = [
+        freemix.titles.Element.new_shape(freemix.titles.ElementId.new(1), "Panel",
+            freemix.titles.Bounds.new(1520, 54, 304, 112), freemix.titles.ShapeStyle.rect(freemix.titles.Color.new(16, 22, 34, 235))),
+        bar,
+        freemix.titles.Element.new_text(freemix.titles.ElementId.new(3), "Station", freemix.titles.Bounds.new(1546, 58, 262, 52),
+            station, newsroom_style(40, .Bold, freemix.titles.COLOR_WHITE, .Start)),
+        freemix.titles.Element.new_production_clock(freemix.titles.ElementId.new(4), "Clock", freemix.titles.Bounds.new(1546, 110, 160, 48),
+            clock, newsroom_style(38, .Medium, freemix.titles.COLOR_WHITE, .Start)),
+        freemix.titles.Element.new_text(freemix.titles.ElementId.new(5), "Clock zone", freemix.titles.Bounds.new(1710, 110, 98, 48),
+            zone, newsroom_style(28, .Regular, soft, .End)),
+    ].to_vec()
+    let animation = freemix.titles.TitleAnimation.empty().with_durations(400, 300)
+    let members: Vec<freemix.titles.ElementId> = []
+    for element in mut elements {
+        let id = element.id
+        // Later elements lie on top.
+        element.z_index = (id.value * 10).to_i32()
+        members.push(id)
+        animation.push_track(freemix.titles.AnimationTrack.fade(id, 0, 255, 400, .CubicOut))
+    }
+    design.template.elements = elements
+    design.template.animation = animation
+    design.groups = [freemix.titles.DesignGroup.new(freemix.titles.DesignGroupId.new(1), "Station", members)].to_vec()
+    design.check() catch { error => fail newsroom_fault(std.text.show(error)) }
+    move design
+}
+
+priv fn newsroom_add(mut project: freemix.model.Project, id: u64, name: str, design: freemix.titles.TitleDesign)
+    fails { freemix.persistence.WorkflowFault } {
+    let saved = freemix.engine.save_title_design(design) catch { error => fail newsroom_fault(std.text.show(error)) }
+    project.add_input(freemix.model.Input {
+        id: freemix.types.InputId { value: id }, name: name.clone(),
+        kind: .Title { title: freemix.model.TitleInput { design: .Some(saved) } },
+    }) catch { error => fail newsroom_fault(std.text.show(error)) }
+}
+
+/// The starter show with its newsroom titles, off air. Output 1 is Program with
+/// every overlay, output 2 is Program without any, and multiview 1 shows both
+/// buses and all inputs. It names no device, file, address or display. The
+/// clock shows UTC until someone sets another offset.
+priv fn newsroom_project(name: str) -> freemix.model.Project fails { freemix.persistence.WorkflowFault } {
+    let project = freemix.persistence.starter_project(name)?
+    let lower = newsroom_preset(.LowerThird, NEWSROOM_LOWER_THIRD, "Lower third")?
+    let ticker = newsroom_preset(.NewsTicker, NEWSROOM_TICKER, "News ticker")?
+    let station = newsroom_station("Station and clock")?
+    newsroom_add(mut project, NEWSROOM_LOWER_THIRD, "Lower third", lower)?
+    newsroom_add(mut project, NEWSROOM_TICKER, "News ticker", ticker)?
+    newsroom_add(mut project, NEWSROOM_STATION, "Station and clock", station)?
+    project.production_clocks.push(freemix.model.ProductionClock { id: 1, name: NEWSROOM_CLOCK.clone(), kind: .TimeOfDay })
+    project.production_clock_setups.push(freemix.model.ProductionClockSetup { clock: 1, format: .HoursMinutes })
+
+    project.outputs[0].name = "Program"
+    project.outputs[1].name = "Clean feed"
+    project.logical_outputs = [
+        freemix.model.LogicalOutputConfig { slot: 1, output: freemix.types.OutputId { value: 1 }, source: .Program, overlays: .All },
+        freemix.model.LogicalOutputConfig { slot: 2, output: freemix.types.OutputId { value: 2 }, source: .Program, overlays: .Clean },
+    ].to_vec()
+
+    let sources = freemix.model.default_multiview_sources()
+    for input in project.inputs { sources.push(.Input(input.id)) }
+    project.set_multiview(1, freemix.model.MultiviewDefinition {
+        name: "Newsroom", columns: 3, rows: 3, sources,
+        overlays: freemix.model.MultiviewOverlayFlags { labels: true, tally: true, clocks: true },
+    }) catch { error => fail newsroom_fault(std.text.show(error)) }
+    freemix.persistence.validate_persistable_project(project) catch {
+        error => fail freemix.persistence.WorkflowFault.Project { error }
+    }
+    move project
+}

@@ -1,0 +1,98 @@
+namespace freemix_cli_main
+
+test "newsroom: CLI creates a reusable bundle and refuses to overwrite it" {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
+        let args = ["new", "desk.freemix", "--newsroom", "--name", "Evening"].to_vec()
+        let created = run_cli(args)
+        assert created.exit_code == 0 && created.stdout.contains("inputs=7")
+        let saved = std.sys.Fs.read("desk.freemix/project.json")?
+        assert run_cli(["new", "desk.freemix"].to_vec()).exit_code == 1
+        assert std.sys.Fs.read("desk.freemix/project.json")? == saved
+        let loaded = load_session("desk.freemix")?
+        assert loaded.project == newsroom_project("Evening")?
+    }
+}
+
+priv fn newsroom_saved(p: freemix.model.Project, id: u64) -> Option<freemix.model.TitleInput> {
+    let .Some(input) = p.input(freemix.types.InputId { value: id }) else { return .None }
+    let .Title { title } = input.kind else { return .None }
+    .Some(title.clone())
+}
+
+test "newsroom: the show is valid and comes back whole from its file" {
+    let p = newsroom_project("Evening news")?
+    freemix.persistence.validate_persistable_project(p)?
+    assert p.name == "Evening news" && p.inputs.len() == 7 && p.input_audio_strips.len() == 7
+    let text = freemix.persistence.encode_project_document(p)?
+    assert freemix.persistence.decode_project_document(text)? == p
+    for bad in ["", "  ", "a\nb"] { assert (try newsroom_project(bad)) is .Err(.InvalidName) }
+}
+
+test "newsroom: each title opens from the saved show alone, off air" {
+    let made = newsroom_project("News")?
+    let p = freemix.persistence.decode_project_document(freemix.persistence.encode_project_document(made)?)?
+    for id in [NEWSROOM_LOWER_THIRD, NEWSROOM_TICKER, NEWSROOM_STATION] {
+        let saved = newsroom_saved(p, id) ?? freemix.model.TitleInput {}
+        assert saved.template_uri.is_empty()
+        let .Some(design) = saved.design else {
+            assert false
+            return
+        }
+        assert design.assets().is_empty() && design.width == 1920 && design.height == 1080
+        let .Some(title) = freemix.engine.open_designed_title(freemix.types.InputId { value: id }, id, design, saved) else {
+            assert false
+            return
+        }
+        assert title.on_air_channel.is_none()
+    }
+    let ticker = newsroom_saved(p, NEWSROOM_TICKER) ?? freemix.model.TitleInput {}
+    assert ticker.design is .Some(d) && d.elements.any { e => e.kind is .Ticker { .. } }
+}
+
+test "newsroom: the station title shows a clock that the show has" {
+    let p = newsroom_project("News")?
+    let station = newsroom_saved(p, NEWSROOM_STATION) ?? freemix.model.TitleInput {}
+    let shown = ""
+    if station.design is .Some(design) {
+        for e in design.elements {
+            if e.kind is .Clock { production: .Some(name), .. } { shown = name.clone() }
+        }
+    }
+    assert shown == NEWSROOM_CLOCK
+    assert p.production_clocks.len() == 1 && p.production_clocks[0].name == shown
+    assert p.production_clocks[0].kind is .TimeOfDay
+    // The label next to the clock says UTC.
+    assert p.production_clock_setups.len() == 1 && p.production_clock_setups[0].utc_offset_minutes == 0
+    assert p.production_clock_setups[0].clock == p.production_clocks[0].id
+    let show = freemix.engine.from_project(p)?
+    let input = freemix.types.InputId { value: NEWSROOM_STATION }
+    for (ms, text) in [(86_399_999i64, "23:59"), (86_400_000, "00:00")] {
+        let .Some(scene) = freemix.engine.production_clock_scene(show, input, .Some(ms)) else { assert false; return }
+        let .Text { field: .Some(field), .. } = scene.elements[3].kind else { assert false; return }
+        assert scene.value_text(field) == .Some(text.clone())
+    }
+}
+
+test "newsroom: Program and clean feed are routed and the multiview is saved" {
+    let p = newsroom_project("News")?
+    assert p.logical_outputs.len() == 2
+    assert p.logical_outputs[0].source is .Program && p.logical_outputs[0].overlays is .All
+    assert p.logical_outputs[1].source is .Program && p.logical_outputs[1].overlays is .Clean
+    assert p.logical_outputs[0].output.value == 1 && p.logical_outputs[1].output.value == 2
+    let .Some(wall) = p.multiview(1) else {
+        assert false
+        return
+    }
+    assert wall.sources.len() == 9 && wall.sources[0] is .Program && wall.sources[1] is .Preview
+    for input in p.inputs { assert wall.uses_input(input.id) }
+}
+
+test "newsroom: nothing is keyed, recorded, sent or opened from outside" {
+    let p = newsroom_project("News")?
+    // A project saves channel settings and queues, never a key that is on air.
+    assert p.overlay_channels.is_empty() && p.secondary_mixes.is_empty()
+    assert p.main_mix is .Some(mix) && mix.desired_program.value == 1 && mix.desired_preview.value == 3
+    for input in p.inputs { assert input.kind is .Simulated { .. } | .Title { .. } }
+    assert p.stream_targets.is_empty() && p.display_outputs.is_empty() && !p.live_lan.enabled
+    assert !(p.recording_desired.any { on => on })
+}

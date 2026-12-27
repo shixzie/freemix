@@ -66,6 +66,8 @@ priv fn cli_help_phrases() -> Vec<(str, str)> {
             "Un shortcut-run local es un ensayo y no guarda nada. Los cues, guiones y medios necesitan freemixd."),
         ("Create a fresh .freemix bundle with a four-input simulated show.",
             "Crea una carpeta .freemix nueva con un proyecto simulado de cuatro entradas."),
+        ("--newsroom adds titles, a clock, a clean feed and a multiview.",
+            "--newsroom añade títulos, un reloj, una señal limpia y una vista múltiple."),
         ("Print show, revision, Program/Preview inputs, inputs table and recording summary.",
             "Muestra el proyecto, la revisión, Programa y Previo, la tabla de entradas y las grabaciones."),
         ("Select the Preview input by id or exact name through the engine reducer.",
