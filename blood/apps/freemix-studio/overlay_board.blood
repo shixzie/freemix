@@ -127,8 +127,9 @@ priv struct ObSeen {
     channel: u8 = 0
     row: Option<freemix.protocol.OverlayDeskChannel> = .None
     input: u64 = 0
+    generation: Option<u64> = .None
     place: u64 = 0
-    queue: Vec<u64> = []
+    queue: Vec<freemix.protocol.OverlayDeskSource> = []
     output: u64 = 0
 }
 
@@ -216,8 +217,18 @@ priv fn ob_same(a: freemix.protocol.OverlayDeskChannel, b: freemix.protocol.Over
     a == other
 }
 
+priv fn ob_generation(s: OverlayBoardState) -> Option<u64> {
+    let .Some(rows) = s.rows else { return .None }
+    for row in rows.sources {
+        if row.input.value == s.input { return .Some(row.generation) }
+    }
+    .None
+}
+
 priv fn ob_seen(s: OverlayBoardState) -> ObSeen {
-    ObSeen { epoch: s.epoch, channel: s.channel, row: ob_row(s), input: s.input, place: s.place, queue: ob_queue(s).map { row => row.input.value }, output: s.output }
+    let queue = ob_queue(s).map { row => freemix.protocol.OverlayDeskSource { input: row.input, generation: row.generation } }
+    ObSeen { epoch: s.epoch, channel: s.channel, row: ob_row(s), input: s.input, generation: ob_generation(s),
+        place: s.place, queue, output: s.output }
 }
 
 priv fn ob_choose_place(mut s: OverlayBoardState, place: u64) {
@@ -522,6 +533,10 @@ priv fn ob_form_off(s: OverlayBoardState) -> freemix.ui.GuideText {
 
 priv fn ob_acts(tag: i64) -> bool { (tag >= OB_TAKE && tag <= OB_CLEAR) || tag == OB_SAVE_MOVE || tag == OB_SAVE_LOOK || tag == OB_OUTPUT }
 
+priv fn ob_picks_input(tag: i64) -> bool {
+    tag == OB_TAKE || tag == OB_CUT || tag == OB_UPDATE || tag == OB_ADD || tag == OB_INSERT
+}
+
 /// The command behind a control, or why it is off. The channel's own rules are
 /// those of `freemix.ui.overlay_desk_send`.
 priv fn ob_plan(s: OverlayBoardState, data: OverlayBoardData, tag: i64) -> Result<freemix.ui.OverlayDeskSend, freemix.ui.GuideText> {
@@ -530,8 +545,7 @@ priv fn ob_plan(s: OverlayBoardState, data: OverlayBoardData, tag: i64) -> Resul
     if why.en.is_empty() { why = if settings { ob_editor_off(s) } else { ob_player_off(s) } }
     if !why.en.is_empty() { return .Err(why) }
     let (.Some(rows), .Some(role), .Some(form)) = (s.rows.clone(), s.role, ob_shown(s)) else { return .Err(ob_reading()) }
-    let picks = tag == OB_TAKE || tag == OB_CUT || tag == OB_UPDATE || tag == OB_ADD || tag == OB_INSERT
-    if picks && s.input == 0 { return .Err(ob_text("Choose an input first.", "Elige antes una entrada.")) }
+    if ob_picks_input(tag) && s.input == 0 { return .Err(ob_text("Choose an input first.", "Elige antes una entrada.")) }
     let places = tag == OB_INSERT || tag == OB_REMOVE || tag == OB_EARLIER || tag == OB_LATER
     if places && rows.queue.is_empty() { return .Err(ob_text("The queue of this channel is empty.", "La cola de este canal está vacía.")) }
     let input = freemix.types.InputId { value: s.input }
@@ -632,6 +646,7 @@ priv fn ob_fits(tag: i64, seen: ObSeen, now: ObSeen) -> bool {
     if tag == OB_OFF || tag == OB_OFF_CUT { return true }
     let (.Some(a), .Some(b)) = (seen.row.clone(), now.row.clone()) else { return false }
     if !ob_same(a, b) || seen.input != now.input { return false }
+    if ob_picks_input(tag) && seen.generation != now.generation { return false }
     // The button says what it does to the output that was shown.
     if tag == OB_OUTPUT && seen.output != now.output { return false }
     !ob_queued_tag(tag) || (seen.queue == now.queue && seen.place == now.place)
