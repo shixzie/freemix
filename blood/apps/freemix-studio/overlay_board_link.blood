@@ -345,11 +345,18 @@ priv fn overlay_board_take(mut m: OverlayBoardMount, frame: OverlayBoardFrame) {
 /// Call once per pass, also while another page is shown and before any press.
 /// `visible` is whether the Overlays page is on screen.
 priv fn overlay_board_pull(mut m: OverlayBoardMount, visible: bool, now_ms: u64, jobs: std.sync.Channel<OverlayBoardJob>, frames: std.sync.Channel<OverlayBoardFrame>) {
-    while frames.try_recv() is .Ok(frame) {
-        overlay_board_take(mut m, frame)
-        // One frame at a time, so that no picture between two is skipped.
-        overlay_board_sync(mut m.state, m.data, now_ms)
-    }
+    while overlay_board_step(mut m, now_ms, frames) {}
+    overlay_board_watch(mut m, visible, now_ms, jobs)
+}
+
+priv fn overlay_board_step(mut m: OverlayBoardMount, now_ms: u64, frames: std.sync.Channel<OverlayBoardFrame>) -> bool {
+    let .Ok(frame) = frames.try_recv() else { return false }
+    overlay_board_take(mut m, frame)
+    overlay_board_sync(mut m.state, m.data, now_ms)
+    true
+}
+
+priv fn overlay_board_watch(mut m: OverlayBoardMount, visible: bool, now_ms: u64, jobs: std.sync.Channel<OverlayBoardJob>) {
     overlay_board_sync(mut m.state, m.data, now_ms)
     let channel = m.state.channel
     if channel != m.channel && jobs.try_send(.Channel { channel }) is .Ok(_) { m.channel = channel }
@@ -361,6 +368,8 @@ priv fn overlay_board_pull(mut m: OverlayBoardMount, visible: bool, now_ms: u64,
 /// sent, and never waits for a later picture.
 priv fn overlay_board_submit(mut m: OverlayBoardMount, operation: Option<OverlayBoardOperation>, jobs: std.sync.Channel<OverlayBoardJob>) {
     let .Some(ready) = operation else { return }
+    // A second close can only confirm leaving the operation we warned about.
+    m.leave_until = 0
     let token = ready.token
     if jobs.try_send(.Send { epoch: m.data.epoch, operation: ready.clone() }) is .Err(_) { let _ = overlay_board_answer(mut m.state, token, .Unsent) }
 }

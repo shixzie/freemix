@@ -424,7 +424,6 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         let rows = panel_rows(area)
         let painted_page = desk.page
         let graphics_was_open = desk.graphics_open
-        let press: Option<GraphicsPress> = .None
         for action in actions {
             if (graphics_was_open || desk.graphics_open) && !graphics_allows(action) { continue }
             if action == .GraphicsOpen {
@@ -451,7 +450,9 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
                         continue
                     },
                     .GraphicsPress(op) => {
-                        if desk.graphics_open && press.is_none() { press = .Some(op) }
+                        if desk.graphics_open && linked && !quit {
+                            if graphics_turn(mut desk, std.sys.Clock.now(), .Some(op)) { changed = true }
+                        }
                         continue
                     },
                     _ => (),
@@ -508,14 +509,7 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
             changed = true
         }
         let now = std.sys.Clock.now()
-        if linked {
-            let next = GraphicsLink.turn(desk.graphics_open, now, if desk.graphics_open && !quit { press } else { .None })
-            if next is .Some(view) {
-                desk.graphics_page = std.num.min(desk.graphics_page, view.sources.len().saturating_sub(1) / 8)
-                desk.graphics = move next
-                changed = true
-            }
-        }
+        if linked && graphics_turn(mut desk, now, .None) { changed = true }
         // Countdown and confirmation text change without a network reply.
         let second = seconds_left(desk.retry_at, desk.now)
         desk.now = now

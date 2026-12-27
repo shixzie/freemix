@@ -20,6 +20,13 @@ priv fn graphics_allows(action: Action) -> bool {
     action is .GraphicsBack | .GraphicsPage(_) | .GraphicsPress(_) | .Quit | .Minimize | .FullScreen | .Hide | .Refresh
 }
 
+priv fn graphics_turn(mut desk: Desk, now: u64, press: Option<GraphicsPress>) -> bool needs { GraphicsLink } {
+    let .Some(view) = GraphicsLink.turn(desk.graphics_open, now, press) else { return false }
+    desk.graphics_page = std.num.min(desk.graphics_page, view.sources.len().saturating_sub(1) / 8)
+    desk.graphics = .Some(view)
+    true
+}
+
 priv fn graphics_open(mut desk: Desk, shown: bool) {
     if shown && !desk.graphics_open {
         let _ = workspace_action(mut desk, .Workspace(.Switcher))

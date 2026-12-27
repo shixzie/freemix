@@ -13,11 +13,21 @@ priv struct GraphicsPort {
     shown: bool = false
 }
 
+// A key can go off and back on between two paints. The intervening Off
+// invalidates the old button even if the final channel looks unchanged.
+priv fn graphics_pull(mut p: GraphicsPort, shown: bool, now_ms: u64,
+    jobs: std.sync.Channel<OverlayBoardJob>, frames: std.sync.Channel<OverlayBoardFrame>) {
+    while overlay_board_step(mut p.page, now_ms, frames) {
+        graphics_desk_follow(mut p.desk, p.page)
+    }
+    overlay_board_watch(mut p.page, shown, now_ms, jobs)
+}
+
 /// One pass. None: the window's view still holds, or the tab is hidden and has
 /// a view already. Answers are taken in either way.
 priv fn graphics_port_turn(mut p: GraphicsPort, shown: bool, now_ms: u64, press: Option<freemix.desktop.GraphicsPress>,
     jobs: std.sync.Channel<OverlayBoardJob>, frames: std.sync.Channel<OverlayBoardFrame>) -> Option<freemix.desktop.GraphicsView> {
-    overlay_board_pull(mut p.page, shown, now_ms, jobs, frames)
+    graphics_pull(mut p, shown, now_ms, jobs, frames)
     // The view from before the tab was hidden is old. Nothing counts on it.
     let fresh = shown && p.shown
     p.shown = shown
@@ -40,7 +50,7 @@ priv fn graphics_port_turn(mut p: GraphicsPort, shown: bool, now_ms: u64, press:
 priv fn graphics_port_keep(mut p: GraphicsPort, now_ns: u64, jobs: std.sync.Channel<OverlayBoardJob>, frames: std.sync.Channel<OverlayBoardFrame>) -> bool {
     // The answer may be here already.
     let shown = p.shown
-    overlay_board_pull(mut p.page, shown, now_ns / 1_000_000, jobs, frames)
+    graphics_pull(mut p, shown, now_ns / 1_000_000, jobs, frames)
     overlay_board_keep_open(mut p.page, now_ns)
 }
 

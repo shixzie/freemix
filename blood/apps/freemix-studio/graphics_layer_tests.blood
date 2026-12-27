@@ -100,3 +100,39 @@ test "graphics layer: the service gives a view first and then only changes" {
     std.sync.Channel.release(move frames)
     assert on && first && !second
 }
+
+test "graphics layer: an Off then On in one drain retires the old Off button" {
+    let p = GraphicsPort { shown: true }
+    p.page.data = obt_data(.Operator)
+    overlay_board_sync(mut p.page.state, p.page.data, 1000)
+    let first = graphics_desk_view(mut p.desk, p.page, .En)
+    let data = p.page.data.clone()
+    let row = obt_first(data)
+    let jobs = std.sync.Channel.new<OverlayBoardJob>(OB_JOB_ROOM)
+    let frames = std.sync.Channel.new<OverlayBoardFrame>(OB_FRAME_ROOM)
+    row.air = .Off
+    obt_row(mut data, 6, row)
+    let a = frames.try_send(OverlayBoardFrame { data: data.clone() }).is_ok()
+    row.air = .On
+    obt_row(mut data, 7, row)
+    let b = frames.try_send(OverlayBoardFrame { data: move data }).is_ok()
+    let press = freemix.desktop.GraphicsPress { serial: first.serial, act: .Off { channel: 1, cut: false } }
+    let _ = graphics_port_turn(mut p, true, 1050, .Some(press), jobs, frames)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move frames)
+    assert a && b && p.page.state.flight.is_none() && p.desk.off_from > first.serial
+}
+
+test "graphics layer: another command needs its own close warning" {
+    let r = grt_open(.Operator)
+    let off: freemix.desktop.GraphicsAct = .Off { channel: 1, cut: false }
+    let .Some(first) = grt_now(mut r, off) else { assert false; return }
+    assert overlay_board_keep_open(mut r.page, 1_000_000_000)
+    assert overlay_board_answer(mut r.page.state, first.token, .Unsent)
+    let .Some(second) = grt_now(mut r, off) else { assert false; return }
+    let jobs = std.sync.Channel.new<OverlayBoardJob>(OB_JOB_ROOM)
+    overlay_board_submit(mut r.page, .Some(second.clone()), jobs)
+    std.sync.Channel.release(move jobs)
+    assert second.token != first.token && overlay_board_keep_open(mut r.page, 1_100_000_000)
+    assert !overlay_board_keep_open(mut r.page, 1_200_000_000)
+}
