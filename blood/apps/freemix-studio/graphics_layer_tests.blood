@@ -1,0 +1,102 @@
+namespace freemix_studio_main
+
+// The Graphics tab's port with the page's bridge behind it. Uses `obl_*`; the
+// rig's own page is not used. No window, socket or clock.
+
+priv struct GrlSeen { views: u64 = 0, last: Option<freemix.desktop.GraphicsView> = .None, sent: Vec<OverlayBoardTell> = [] }
+
+// Eight passes. The press is made in the first one.
+priv fn grl_run(mut r: OblRig, mut p: GraphicsPort, shown: bool, press: Option<freemix.desktop.GraphicsPress> = .None) -> GrlSeen {
+    let jobs = std.sync.Channel.new<OverlayBoardJob>(OB_JOB_ROOM)
+    let frames = std.sync.Channel.new<OverlayBoardFrame>(OB_FRAME_ROOM)
+    let out = GrlSeen {}
+    for i in 0..8 {
+        r.now += OB_GAP_MS
+        let made = if i == 0 { press } else { .None }
+        if graphics_port_turn(mut p, shown, r.now, made, jobs, frames) is .Some(view) {
+            out.views += 1
+            out.last = .Some(view.clone())
+        }
+        overlay_board_serve(mut r.link, jobs, frames)
+        while overlay_board_next(mut r.link, r.now) is .Some(tell) {
+            if tell is .Ask(request) { overlay_board_receive(mut r.link, obl_reply(r, request), r.now) } else { out.sent.push(tell.clone()) }
+        }
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move frames)
+    out
+}
+
+priv fn grl_open() -> OblRig fails { freemix.protocol.WireError } {
+    let r = obl_new()?
+    overlay_board_connected(mut r.link, td_server(), 5, .Operator)
+    r
+}
+
+priv fn grl_off(view: Option<freemix.desktop.GraphicsView>) -> Option<freemix.desktop.GraphicsPress> {
+    let .Some(now) = view else { return .None }
+    .Some(freemix.desktop.GraphicsPress { serial: now.serial, act: .Off { channel: 1, cut: false } })
+}
+
+test "graphics layer: a hidden tab gets one view and reads nothing" {
+    let r = grl_open()?
+    let p = GraphicsPort {}
+    let hidden = grl_run(mut r, mut p, false)
+    assert hidden.views == 1 && hidden.sent.is_empty() && r.link.sync.rows().is_none()
+    // It still hears of the session.
+    assert p.page.data.online
+    let shown = grl_run(mut r, mut p, true)
+    assert shown.views > 0 && shown.last is .Some(view) && view.online && view.current && view.channels.len() == 8
+    assert grl_run(mut r, mut p, true).views == 0 && grl_run(mut r, mut p, false).views == 0
+}
+
+test "graphics layer: one press is one command, and a hidden tab takes its answer" {
+    let r = grl_open()?
+    let p = GraphicsPort {}
+    let press = grl_off(grl_run(mut r, mut p, true).last)
+    let pressed = grl_run(mut r, mut p, true, press)
+    let (id, _, revision) = obl_command(pressed.sent)
+    assert press.is_some() && revision == 5 && pressed.last is .Some(view) && view.flight.is_some()
+    assert grl_run(mut r, mut p, true, press).sent.is_empty()
+    assert obl_accept(mut r, id, 6)
+    let hidden = grl_run(mut r, mut p, false)
+    assert hidden.views == 0 && hidden.sent.is_empty() && p.page.state.flight.is_none()
+    let back = grl_run(mut r, mut p, true)
+    assert back.last is .Some(view) && view.flight.is_none() && view.doubt.is_none()
+}
+
+test "graphics layer: a press on a hidden tab, or on the view from before, does nothing" {
+    let r = grl_open()?
+    let p = GraphicsPort {}
+    let press = grl_off(grl_run(mut r, mut p, true).last)
+    assert press.is_some() && grl_run(mut r, mut p, false, press).sent.is_empty()
+    assert grl_run(mut r, mut p, true, press).sent.is_empty() && p.page.state.flight.is_none()
+}
+
+test "graphics layer: closing asks once while a command is out" {
+    let r = grl_open()?
+    let p = GraphicsPort {}
+    let press = grl_off(grl_run(mut r, mut p, true).last)
+    let jobs = std.sync.Channel.new<OverlayBoardJob>(OB_JOB_ROOM)
+    let frames = std.sync.Channel.new<OverlayBoardFrame>(OB_FRAME_ROOM)
+    let idle = graphics_port_keep(mut p, r.now * 1_000_000, jobs, frames)
+    let _ = graphics_port_turn(mut p, true, r.now, press, jobs, frames)
+    let first = graphics_port_keep(mut p, r.now * 1_000_000, jobs, frames)
+    let second = graphics_port_keep(mut p, r.now * 1_000_000 + 1, jobs, frames)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move frames)
+    assert !idle && first && !second
+}
+
+test "graphics layer: the service gives a view first and then only changes" {
+    let jobs = std.sync.Channel.new<OverlayBoardJob>(OB_JOB_ROOM)
+    let frames = std.sync.Channel.new<OverlayBoardFrame>(OB_FRAME_ROOM)
+    let (on, first, second) = provide { GraphicsPortLive(jobs, frames) } {
+        let on = freemix.desktop.GraphicsLink.enabled()
+        let first = freemix.desktop.GraphicsLink.turn(false, 1_000_000, .None).is_some()
+        (on, first, freemix.desktop.GraphicsLink.turn(false, 2_000_000, .None).is_some())
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move frames)
+    assert on && first && !second
+}

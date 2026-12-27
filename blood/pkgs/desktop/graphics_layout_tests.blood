@@ -1,0 +1,123 @@
+namespace freemix.desktop
+
+priv fn graphics_layout_fixture() -> GraphicsView {
+    let key = GraphicsSourceKey { input: 73, generation: 94 }
+    let view = GraphicsView { serial: 39, online: true, current: true, channel: 6, picked: .Some(key),
+        title: "1 of 8 on air", message: "Ready", take: GraphicsControl { enabled: true },
+        off: GraphicsControl { enabled: true } }
+    // A sparse channel list must still put key six in column six.
+    view.channels.push(GraphicsChannel { channel: 6, chosen: true, air: .On, source: .Some(key),
+        name: "Lower third", queued: 0, locked: false })
+    for i in 0..8 {
+        view.sources.push(GraphicsSource { key: GraphicsSourceKey { input: 101 + i, generation: 3 },
+            name: "Title ${i}", closed: i == 1, picked: false, live: false })
+    }
+    view.sources.push(GraphicsSource { key, name: "Lower third", closed: false, picked: true, live: true })
+    view
+}
+
+priv fn graphics_test_hit(tiles: Vec<Tile>, r: Rect) -> Action {
+    hit(tiles, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 })
+}
+
+test "graphics: reuse AppKit monitor and scene slots and retire every unrelated target" {
+    let desk = online(9)
+    let view = graphics_layout_fixture()
+    for area in [box_at(0.0, 0.0, 800.0, 560.0), box_at(13.5, 4.0, 1536.0, 960.0)] {
+        let tiles = layout(desk, area)
+        let count = tiles.len()
+        let start = count - PANEL_TILES - SCENE_TILES
+        graphics_layout(mut tiles, desk, area, view)
+        assert tiles.len() == count
+        assert tiles[0].rect == graphics_monitor_box(area, false)
+        assert tiles[3].rect == graphics_monitor_box(area, true)
+        assert tiles[1].bg == GREEN && tiles[4].bg == RED
+        assert tiles[6].action == .GraphicsBack
+        assert tiles[8].action == .GraphicsPress(GraphicsPress { serial: 39, act: .Refresh })
+        assert tiles[9].title == "LIVE" && tiles[10].title == view.title
+        for i in 0..count {
+            let item = tiles[i]
+            assert item.action is .Idle | .GraphicsBack | .GraphicsPage(_) | .GraphicsPress(_)
+            if i >= 11 && (i < start || i >= start + 31) { assert same(item, blank()) }
+            let r = item.rect
+            if r == no_box() { continue }
+            assert r.x >= area.x && r.x + r.w <= area.x + area.w
+            assert r.y >= area.y && r.y + r.h <= area.y + area.h
+            if item.action != .Idle {
+                assert graphics_test_hit(tiles, r) == item.action
+                assert !item.hint.is_empty()
+            }
+            // AppKit draws the two tally backgrounds behind the picture.
+            if i == 1 || i == 4 { continue }
+            for j in 0..i {
+                if j == 1 || j == 4 || tiles[j].rect == no_box() { continue }
+                let other = tiles[j].rect
+                assert r.x + r.w <= other.x || other.x + other.w <= r.x
+                    || r.y + r.h <= other.y || other.y + other.h <= r.y
+            }
+        }
+    }
+}
+
+test "graphics: page changes preserve the selected opening and encode the displayed serial" {
+    let desk = online(9)
+    let area = box_at(0.0, 0.0, 800.0, 560.0)
+    let view = graphics_layout_fixture()
+    let tiles = layout(desk, area)
+    graphics_layout(mut tiles, desk, area, view)
+    let key = GraphicsSourceKey { input: 73, generation: 94 }
+    let start = tiles.len() - PANEL_TILES - SCENE_TILES
+    assert tiles[start + 27].title.contains("Lower third")
+    assert tiles[start + 13].title.contains("ON")
+    assert graphics_test_hit(tiles, graphics_channel_box(area, 5)) ==
+        .GraphicsPress(GraphicsPress { serial: 39, act: .Choose { channel: 6 } })
+    assert graphics_test_hit(tiles, graphics_take_box(area)) ==
+        .GraphicsPress(GraphicsPress { serial: 39, act: .Take { channel: 6, source: key, cut: false } })
+    assert graphics_test_hit(tiles, graphics_off_box(area)) ==
+        .GraphicsPress(GraphicsPress { serial: 39, act: .Off { channel: 6, cut: false } })
+    assert graphics_test_hit(tiles, graphics_source_box(area, 1)) == .Idle
+    assert graphics_test_hit(tiles, graphics_arrow_box(area, false)) == .Idle
+    assert graphics_test_hit(tiles, graphics_arrow_box(area, true)) == .GraphicsPage(true)
+    desk.graphics_page = 1
+    view.serial = 40
+    graphics_layout(mut tiles, desk, area, view)
+    assert graphics_test_hit(tiles, graphics_arrow_box(area, false)) == .GraphicsPage(false)
+    assert graphics_test_hit(tiles, graphics_arrow_box(area, true)) == .Idle
+    assert graphics_test_hit(tiles, graphics_source_box(area, 0)) ==
+        .GraphicsPress(GraphicsPress { serial: 40, act: .Pick { source: key } })
+    assert graphics_test_hit(tiles, graphics_source_box(area, 7)) == .Idle
+}
+
+test "graphics: uncertainty uses its own token and stale rows lose live indications" {
+    let area = box_at(0.0, 0.0, 800.0, 560.0)
+    let desk = online(9)
+    desk.graphics_page = 1
+    let tiles = layout(desk, area)
+    let start = tiles.len() - PANEL_TILES - SCENE_TILES
+    let view = graphics_layout_fixture()
+    view.doubt = .Some(GraphicsDoubt { token: 207, channel: 2, what: "Take", verdict: .Untouched, text: "Check output" })
+    view.repeat.enabled = true
+    view.dismiss.enabled = true
+    view.take = GraphicsControl { why: "Resolve the previous command" }
+    graphics_layout(mut tiles, desk, area, view)
+    assert tiles[start + 28].action == .Idle && tiles[start + 28].ink == DIM
+    assert tiles[start + 28].hint == view.take.why
+    assert tiles[start + 30].title.contains("Key 2")
+    assert graphics_test_hit(tiles, graphics_repeat_box(area)) ==
+        .GraphicsPress(GraphicsPress { serial: 39, act: .Repeat { token: 207 } })
+    assert graphics_test_hit(tiles, graphics_dismiss_box(area)) ==
+        .GraphicsPress(GraphicsPress { serial: 39, act: .Dismiss { token: 207 } })
+    view.doubt = .None
+    view.current = false
+    view.off = GraphicsControl { why: "Reading" }
+    graphics_layout(mut tiles, desk, area, view)
+    assert tiles[9].title == "SYNCING" && !tiles[10].title.contains("on air")
+    assert tiles[1].bg == DIM && tiles[4].bg == DIM
+    assert tiles[start + 13].title == "—" && tiles[start + 16].ink != RED
+    assert same(tiles[start + 31], blank()) && same(tiles[start + 32], blank())
+    view.online = false
+    view.serial = 0
+    graphics_layout(mut tiles, desk, area, view)
+    assert tiles[9].title == "OFFLINE"
+    for item in tiles { assert !(item.action is .GraphicsPress(_)) }
+}

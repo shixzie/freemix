@@ -1,0 +1,38 @@
+namespace freemix.desktop
+
+// Only the supervisor can pair the control session with this HTTP monitor.
+// All calls stay on the window thread; the native worker owns the socket.
+pub service GraphicsLink default GraphicsLink.Off {
+    fn enabled() -> bool
+    fn turn(shown: bool, now_ns: u64, press: Option<GraphicsPress>) -> Option<GraphicsView>
+    fn keep_open(now_ns: u64) -> bool
+}
+
+pub layer GraphicsLink.Off: GraphicsLink {
+    fn enabled() -> bool { false }
+    fn turn(shown: bool, now_ns: u64, press: Option<GraphicsPress>) -> Option<GraphicsView> { .None }
+    fn keep_open(now_ns: u64) -> bool { false }
+}
+
+// Menu commands and keyboard shortcuts share the same filter as mouse hits.
+// Keep it in force for the entire burst in which the page closes.
+priv fn graphics_allows(action: Action) -> bool {
+    action is .GraphicsBack | .GraphicsPage(_) | .GraphicsPress(_) | .Quit | .Minimize | .FullScreen | .Hide | .Refresh
+}
+
+priv fn graphics_open(mut desk: Desk, shown: bool) {
+    if shown && !desk.graphics_open {
+        let _ = workspace_action(mut desk, .Workspace(.Switcher))
+        desk.graphics_look = desk.look
+        desk.look = Look {}
+        desk.admin.open = false
+    } else if !shown && desk.graphics_open {
+        desk.look = desk.graphics_look
+    }
+    desk.graphics_open = shown
+    desk.follow = .None
+    desk.follow_input = .None
+    cancel_confirmation(mut desk)
+    desk.work.arranging = false
+    desk.work.picked = .None
+}

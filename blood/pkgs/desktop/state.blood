@@ -5,6 +5,10 @@ priv enum Tone { Quiet, Good, Warn, Bad }
 
 // The last snapshot stays on screen while offline, but only an online desk is armed.
 priv struct Desk {
+    priv graphics: Option<GraphicsView> = .None
+    priv graphics_open: bool = false
+    priv graphics_page: u64 = 0
+    priv graphics_look: Look = Look {}
     priv status: Option<freemix.api.ApiStatusView> = .None
     priv online: bool = false
     priv denied: bool = false

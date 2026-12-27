@@ -150,6 +150,11 @@ priv fn run_planned(opts: StudioCliOptions, plan: LaunchPlan) -> u8
     needs { freemix.vetting.FileTrial, DaemonDoor, std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, std.os.Libc, OutputKit, StudioWords, ProjectPanelKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks, freemix.process.Processes } {
     let control = plan.target() catch { error => return refuse(error.message) }
     let deck = plan.deck() catch { error => return refuse(error.message) }
+    // Only a supervised launch pairs the HTTP monitor and control socket.
+    // Use the operator key even when the devices panel also has admin access.
+    let graphics: Option<DeckTarget> = if opts.window && opts.snapshot.is_none() {
+        .Some(DeckTarget.open("127.0.0.1:${plan.control_port}", plan.operator_key()) catch { error => return refuse(error.message) })
+    } else { .None }
     // Before `scope` starts a thread: see `hold_launch_signals`.
     let held = hold_launch_signals() catch {
         _ => {
@@ -173,7 +178,7 @@ priv fn run_planned(opts: StudioCliOptions, plan: LaunchPlan) -> u8
             let session = opts.clone()
             session.url = "http://127.0.0.1:${plan.http_port}"
             session.token = .Some(plan.operator_key())
-            result = run_modes(session, .Some(control.clone()), .Some(control), .Some(deck))
+            result = run_modes(session, .Some(control.clone()), .Some(control), .Some(deck), graphics)
         }
         stop.close()
         match std.tasks.Task.join(move child) {
@@ -190,7 +195,7 @@ priv fn run_planned(opts: StudioCliOptions, plan: LaunchPlan) -> u8
 }
 
 priv fn run_modes(opts: StudioCliOptions, control: Option<freemix.studio_admin.AdminTarget>,
-    admin: Option<freemix.studio_admin.AdminTarget>, deck: Option<DeckTarget>) -> u8
+    admin: Option<freemix.studio_admin.AdminTarget>, deck: Option<DeckTarget>, graphics: Option<DeckTarget> = .None) -> u8
     needs { freemix.vetting.FileTrial, std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, std.os.Libc, OutputKit, StudioWords, ProjectPanelKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks } {
     if opts.outputs || opts.outputs_snapshot is .Some(_) {
         let .Some(target) = control else { return refuse("--outputs requires --control") }
@@ -228,9 +233,9 @@ priv fn run_modes(opts: StudioCliOptions, control: Option<freemix.studio_admin.A
     provide { freemix.client.ClientTransport.Tcp } {
         provide { SecretInput.Terminal } {
             if admin is .Some(target) {
-                provide { freemix.studio_admin.AdminLink.Live(target.clone()) } { run_live(opts, control, deck) }
+                provide { freemix.studio_admin.AdminLink.Live(target.clone()) } { run_live(opts, control, deck, graphics) }
             } else {
-                provide { freemix.studio_admin.AdminLink.Off } { run_live(opts, control, deck) }
+                provide { freemix.studio_admin.AdminLink.Off } { run_live(opts, control, deck, graphics) }
             }
         }
     }
@@ -268,7 +273,7 @@ priv fn run_outputs(opts: StudioCliOptions, target: freemix.studio_admin.AdminTa
     }
 }
 
-priv fn run_live(opts: StudioCliOptions, control: Option<freemix.studio_admin.AdminTarget>, deck: Option<DeckTarget>) -> u8
+priv fn run_live(opts: StudioCliOptions, control: Option<freemix.studio_admin.AdminTarget>, deck: Option<DeckTarget>, graphics: Option<DeckTarget>) -> u8
     needs { freemix.client.ClientTransport, SecretInput, std.sys.Host,
         freemix.studio_admin.AdminLink, freemix.desktop.AppKit, std.tasks.Tasks } {
     let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
@@ -280,8 +285,11 @@ priv fn run_live(opts: StudioCliOptions, control: Option<freemix.studio_admin.Ad
         if opts.window || opts.snapshot is .Some(_) {
             let shown = match opts.snapshot {
                 .Some(path) => try freemix.desktop.snapshot(opts.url, opts.token, path, opts.width, opts.height, opts.devices),
-                .None => try freemix.desktop.run(opts.url, opts.token, opts.width, opts.height, opts.devices,
-                    studio_local_file(opts.preferences, std.sys.Env.vars(), std.os.macos(), "workspaces.json")),
+                .None => {
+                    let file = studio_local_file(opts.preferences, std.sys.Env.vars(), std.os.macos(), "workspaces.json")
+                    if graphics is .Some(target) { run_graphics_window(opts, target, file) }
+                    else { try freemix.desktop.run(opts.url, opts.token, opts.width, opts.height, opts.devices, file) }
+                },
             }
             match shown {
                 .Ok(()) => 0u8,

@@ -1,0 +1,61 @@
+namespace freemix.desktop
+
+test "graphics: monitors and all controls clear tabs, footer and one another" {
+    for area in [box_at(0.0, 0.0, 800.0, 560.0), box_at(17.0, 9.0, 801.5, 569.5),
+        box_at(0.0, 0.0, 1440.0, 560.0), box_at(0.0, 0.0, 800.0, 800.0),
+        box_at(0.0, 0.0, 1920.0, 1080.0)] {
+        let cells: Vec<Rect> = []
+        for program in [false, true] {
+            let picture = graphics_monitor_box(area, program)
+            let header = graphics_header_box(area, program)
+            assert picture.w >= 388.0 && picture.h >= 213.0
+            assert picture.x == header.x && picture.w == header.w
+            assert picture.y + picture.h < header.y
+            assert (picture.x > area.x + area.w / 2.0) == program
+            cells.push(picture)
+            cells.push(header)
+        }
+        for slot in 0..8 {
+            let channel = graphics_channel_box(area, slot)
+            let tally = graphics_tally_box(area, slot)
+            let source = graphics_source_box(area, slot)
+            assert source.x == channel.x && tally.x == channel.x
+            assert source.w == channel.w && tally.w == channel.w
+            assert channel.w >= 91.0 && channel.h >= 34.0 && source.h >= 36.0
+            assert channel.y > tally.y && tally.y > graphics_page_box(area).y
+            assert graphics_page_box(area).y > source.y && source.y > graphics_take_box(area).y
+            cells.push(channel)
+            cells.push(tally)
+            cells.push(source)
+        }
+        cells.push(graphics_page_box(area))
+        cells.push(graphics_arrow_box(area, false))
+        cells.push(graphics_arrow_box(area, true))
+        cells.push(graphics_selection_box(area))
+        cells.push(graphics_take_box(area))
+        cells.push(graphics_off_box(area))
+        cells.push(graphics_feedback_box(area))
+        cells.push(graphics_repeat_box(area))
+        cells.push(graphics_dismiss_box(area))
+        assert cells.len() - 4 <= 87
+        for i in 0..cells.len() {
+            let r = cells[i]
+            assert r.w > 0.0 && r.h > 0.0
+            assert r.x >= area.x && r.x + r.w <= area.x + area.w
+            assert r.y >= area.y + 29.0 && r.y + r.h <= area.y + area.h - TAB_HEIGHT
+            if i >= 4 { assert r.y + r.h < cells[0].y }
+            for j in 0..i {
+                let other = cells[j]
+                assert r.x + r.w <= other.x || other.x + other.w <= r.x
+                    || r.y + r.h <= other.y || other.y + other.h <= r.y
+            }
+        }
+    }
+}
+
+test "graphics: slots outside the eight visible columns have no hit target" {
+    let area = box_at(0.0, 0.0, 800.0, 560.0)
+    assert graphics_channel_box(area, 8) == no_box()
+    assert graphics_tally_box(area, 8) == no_box()
+    assert graphics_source_box(area, 8) == no_box()
+}

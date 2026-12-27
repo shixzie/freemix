@@ -1,0 +1,167 @@
+namespace freemix.desktop
+
+priv fn graphics_action(view: GraphicsView, act: GraphicsAct) -> Action {
+    if view.serial == 0 { return .Idle }
+    if !view.online || !view.current {
+        match act {
+            .Choose { .. } | .Pick { .. } | .Refresh => (),
+            _ => { return .Idle }
+        }
+    }
+    .GraphicsPress(GraphicsPress { serial: view.serial, act })
+}
+
+priv fn graphics_button(r: Rect, action: Action, title: str, role: StudioRole, hint: str) -> Tile {
+    let item = studio_tile(r, action, title, role)
+    item.hint = hint.clone()
+    if action == .Idle {
+        item.ink = DIM
+        item.bg = PANEL
+        item.spoken = "${title}, unavailable"
+    }
+    item
+}
+
+priv fn graphics_command(r: Rect, action: Action, title: str, role: StudioRole, control: GraphicsControl, hint: str) -> Tile {
+    let enabled = control.enabled && action != .Idle
+    let help = if enabled { hint.clone() } else if control.why.is_empty() { "Waiting for graphics data" } else { control.why.clone() }
+    graphics_button(r, if enabled { action } else { .Idle }, title, role, help)
+}
+
+priv fn graphics_monitors(mut tiles: Vec<Tile>, desk: Desk, area: Rect, current: bool) {
+    for i in 0..2 {
+        let program = i == 1
+        let picture = graphics_monitor_box(area, program)
+        let header = graphics_header_box(area, program)
+        let accent = if !current || !desk.online { DIM } else if program { RED } else { GREEN }
+        let bus = if program { "PROGRAM" } else { "PREVIEW" }
+        let name = if current && desk.online { bus_name(desk, program) } else { "—" }
+        // AppKit places these two backgrounds behind the native image views.
+        let frame = box_at(picture.x - 2.0, picture.y - 2.0, picture.w + 4.0, picture.h + 4.0)
+        tiles[i * 3] = tile(picture, .Idle, monitor_placeholder(desk, program), "", 0x06080c, DIM, 13.0)
+        tiles[i * 3 + 1] = tile(frame, .Idle, "", "", accent, CANVAS, 12.0)
+        tiles[i * 3 + 2] = studio_caption(header, "  ${bus}   ·   ${name}", accent, true)
+    }
+}
+
+priv fn graphics_chrome(mut tiles: Vec<Tile>, area: Rect, view: GraphicsView) {
+    let y = area.y + area.h - TAB_HEIGHT + 7.0
+    let x = area.x + 8.0
+    let current = view.online && view.current
+    let status = if !view.online { "OFFLINE" } else if !current { "SYNCING" } else { "LIVE" }
+    tiles[6] = graphics_button(box_at(x, y, 96.0, 28.0), .GraphicsBack, "‹  Back", .Button, "Return to the studio")
+    tiles[7] = studio_caption(box_at(x + 104.0, y, area.w - 328.0, 28.0), "  Graphics", WHITE, true)
+    tiles[8] = graphics_button(box_at(area.x + area.w - 104.0, y, 96.0, 28.0),
+        graphics_action(view, .Refresh), "Refresh", .Button, "Read graphics status again without repeating a command")
+    tiles[9] = studio_caption(box_at(area.x + area.w - 208.0, y, 96.0, 28.0), status, if current { GREEN } else { GOLD }, true)
+    // The adapter title may contain the previous on-air count while reading.
+    let footer = if current { view.title.clone() } else if view.online { "Reading channel status…" } else { "Offline   ·   Showing last known selections" }
+    tiles[10] = studio_caption(box_at(x, area.y + 2.0, area.w - 16.0, 24.0), footer, DIM)
+}
+
+priv fn graphics_channel_tally(r: Rect, view: GraphicsView, channel: u8) -> Tile {
+    if view.online && view.current {
+        for row in view.channels {
+            if row.channel != channel { continue }
+            let state = match row.air { .Off => "OFF", .Entering => "IN", .On => "ON", .Leaving => "OUT" }
+            let text = if row.air == .Off || row.name.is_empty() { state.clone() } else { "${state} · ${row.name}" }
+            let item = studio_tile(r, .Idle, text, .Label)
+            item.size = 11.0
+            item.ink = if row.air == .On { RED } else if row.air == .Off { DIM } else { GOLD }
+            let lock = if row.locked { " · Locked" } else { "" }
+            item.hint = "Key ${channel} · ${text} · ${row.queued} queued${lock}"
+            return item
+        }
+    }
+    studio_tile(r, .Idle, "—", .Label)
+}
+
+priv fn graphics_source_tile(r: Rect, view: GraphicsView, index: u64) -> Tile {
+    if index >= view.sources.len() { return studio_tile(r, .Idle, "—", .Label) }
+    let row = view.sources[index]
+    let live = view.online && view.current && row.live
+    let title = if row.closed { "Closed · ${row.name}" } else if live { "● ${row.name}" } else { row.name.clone() }
+    let action = if row.closed { Action.Idle } else { graphics_action(view, .Pick { source: row.key }) }
+    let detail = if row.closed { "Closed" } else if live { "On key ${view.channel}" } else { "Select for key ${view.channel}" }
+    let item = graphics_button(r, action, title, if row.picked { .Selected } else { .Button },
+        "${detail} · ${row.name} · Input ${row.key.input}, generation ${row.key.generation}")
+    if live && action != .Idle { item.ink = RED }
+    if row.picked && action != .Idle { item.spoken = "${title}, selected" }
+    item
+}
+
+priv fn graphics_bank(mut tiles: Vec<Tile>, start: u64, area: Rect, view: GraphicsView, requested: u64) {
+    let last = view.sources.len().saturating_sub(1) / 8
+    let page = if requested > last { last } else { requested }
+    for slot in 0..8 {
+        let channel = (slot + 1).to_u8()
+        let chosen = channel == view.channel
+        let key = graphics_button(graphics_channel_box(area, slot), graphics_action(view, .Choose { channel }),
+            "Key ${channel}", if chosen { .Selected } else { .Button }, "Select key ${channel} without changing the output")
+        if chosen && key.action != .Idle { key.spoken = "Key ${channel}, selected" }
+        tiles[start + slot] = move key
+        tiles[start + 8 + slot] = graphics_channel_tally(graphics_tally_box(area, slot), view, channel)
+        tiles[start + 16 + slot] = graphics_source_tile(graphics_source_box(area, slot), view, page * 8 + slot)
+    }
+    tiles[start + 24] = studio_caption(graphics_page_box(area), "  Sources   ·   ${page + 1} / ${last + 1}", WHITE, true)
+    tiles[start + 25] = graphics_button(graphics_arrow_box(area, false), if page > 0 { .GraphicsPage(false) } else { .Idle },
+        "←", .Button, "Previous source page")
+    tiles[start + 26] = graphics_button(graphics_arrow_box(area, true), if page < last { .GraphicsPage(true) } else { .Idle },
+        "→", .Button, "Next source page")
+}
+
+priv fn graphics_selection(view: GraphicsView) -> str {
+    let .Some(key) = view.picked else { return "Choose a source" }
+    for row in view.sources {
+        if row.key == key { return "${row.name}   ·   #${key.input}" }
+    }
+    "Input #${key.input} unavailable"
+}
+
+priv fn graphics_output(mut tiles: Vec<Tile>, start: u64, area: Rect, view: GraphicsView) {
+    let channel = view.channel
+    let name = graphics_selection(view)
+    tiles[start] = studio_caption(graphics_selection_box(area), "  Key ${channel}   ›   ${name}", BLUE, true)
+    let take = Action.Idle
+    if view.picked is .Some(source) { take = graphics_action(view, .Take { channel, source, cut: false }) }
+    tiles[start + 1] = graphics_command(graphics_take_box(area), take, "Take", .Primary, view.take,
+        "Take ${name} to air on key ${channel}")
+    tiles[start + 2] = graphics_command(graphics_off_box(area), graphics_action(view, .Off { channel, cut: false }),
+        "Off", .Danger, view.off, "Take key ${channel} off air")
+}
+
+priv fn graphics_recovery(mut tiles: Vec<Tile>, start: u64, area: Rect, view: GraphicsView) {
+    let text = view.message.clone()
+    let ink = if view.warn { GOLD } else { DIM }
+    if view.doubt is .Some(doubt) {
+        let token = doubt.token
+        text = "Unconfirmed · Key ${doubt.channel} · ${doubt.what} · ${doubt.text}"
+        ink = GOLD
+        tiles[start + 1] = graphics_command(graphics_repeat_box(area), graphics_action(view, .Repeat { token }),
+            "Repeat", .Danger, view.repeat, "Send ${doubt.what} again on key ${doubt.channel}. It may already have run.")
+        tiles[start + 2] = graphics_command(graphics_dismiss_box(area), graphics_action(view, .Dismiss { token }),
+            "Dismiss", .Button, view.dismiss, "Clear the warning for ${doubt.what} without sending it again")
+    } else if view.flight is .Some(flight) {
+        text = "Sending · Key ${flight.channel} · ${flight.what}"
+        ink = BLUE
+    }
+    if view.closing {
+        text = "Change unconfirmed   ·   Wait for an answer or close again to leave"
+        ink = GOLD
+    }
+    let feedback = studio_caption(graphics_feedback_box(area), text, ink)
+    feedback.hint = text.clone()
+    tiles[start] = move feedback
+}
+
+// Replace the existing surface in place. All unused targets, including the
+// entire device panel, must lose both their actions and their accessibility text.
+priv fn graphics_layout(mut tiles: Vec<Tile>, desk: Desk, area: Rect, view: GraphicsView) {
+    for i in 0..tiles.len() { tiles[i] = blank() }
+    graphics_monitors(mut tiles, desk, area, view.online && view.current)
+    graphics_chrome(mut tiles, area, view)
+    let start = tiles.len() - PANEL_TILES - SCENE_TILES
+    graphics_bank(mut tiles, start, area, view, desk.graphics_page)
+    graphics_output(mut tiles, start + 27, area, view)
+    graphics_recovery(mut tiles, start + 30, area, view)
+}

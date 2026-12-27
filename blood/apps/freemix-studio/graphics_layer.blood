@@ -1,0 +1,82 @@
+namespace freemix_studio_main
+
+// The Graphics tab of the native window, on an overlay session of its own. The
+// window's thread calls the layer and never waits here; `author_overlay_worker`
+// owns the socket. Destined for `apps/freemix-studio/graphics_layer.blood`.
+
+/// All that the window's side keeps between two calls.
+priv struct GraphicsPort {
+    page: OverlayBoardMount = OverlayBoardMount {}
+    desk: GraphicsDesk = GraphicsDesk {}
+    // The view that the window has.
+    given: Option<freemix.desktop.GraphicsView> = .None
+    shown: bool = false
+}
+
+/// One pass. None: the window's view still holds, or the tab is hidden and has
+/// a view already. Answers are taken in either way.
+priv fn graphics_port_turn(mut p: GraphicsPort, shown: bool, now_ms: u64, press: Option<freemix.desktop.GraphicsPress>,
+    jobs: std.sync.Channel<OverlayBoardJob>, frames: std.sync.Channel<OverlayBoardFrame>) -> Option<freemix.desktop.GraphicsView> {
+    overlay_board_pull(mut p.page, shown, now_ms, jobs, frames)
+    // The view from before the tab was hidden is old. Nothing counts on it.
+    let fresh = shown && p.shown
+    p.shown = shown
+    if fresh && press is .Some(made) {
+        match graphics_desk_press(mut p.desk, mut p.page, made, now_ms) {
+            .Nothing => {}
+            .Refresh => { let _ = jobs.try_send(.Refresh) }
+            .Send(operation) => overlay_board_submit(mut p.page, .Some(operation.clone()), jobs),
+        }
+    }
+    if !shown && p.given.is_some() { return .None }
+    let view = graphics_desk_view(mut p.desk, p.page, .En)
+    let same = p.given is .Some(old) && old == view
+    if same { return .None }
+    p.given = .Some(view.clone())
+    .Some(view)
+}
+
+/// Whether closing now would lose an answer that the operator was not told of.
+priv fn graphics_port_keep(mut p: GraphicsPort, now_ns: u64, jobs: std.sync.Channel<OverlayBoardJob>, frames: std.sync.Channel<OverlayBoardFrame>) -> bool {
+    // The answer may be here already.
+    let shown = p.shown
+    overlay_board_pull(mut p.page, shown, now_ns / 1_000_000, jobs, frames)
+    overlay_board_keep_open(mut p.page, now_ns)
+}
+
+priv layer GraphicsPortLive(jobs: std.sync.Channel<OverlayBoardJob>, frames: std.sync.Channel<OverlayBoardFrame>): freemix.desktop.GraphicsLink {
+    let port: std.sync.Mutex<GraphicsPort> = std.sync.Mutex.new(GraphicsPort {})
+
+    fn enabled() -> bool { true }
+    fn turn(shown: bool, now_ns: u64, press: Option<freemix.desktop.GraphicsPress>) -> Option<freemix.desktop.GraphicsView> {
+        port.with { mut p => graphics_port_turn(mut p, shown, now_ns / 1_000_000, press, jobs, frames) }
+    }
+    fn keep_open(now_ns: u64) -> bool {
+        port.with { mut p => graphics_port_keep(mut p, now_ns, jobs, frames) }
+    }
+}
+
+/// The native window of a supervised project, with its Graphics tab. `target`
+/// is the operator's control session of the same daemon as `opts.url`; `file`
+/// keeps the workspaces. Call on the main thread. The worker has ended when
+/// this returns, also after an error.
+priv fn run_graphics_window(opts: StudioCliOptions, target: DeckTarget, file: Option<str>) -> Result<(), freemix.desktop.DesktopError>
+    needs { freemix.desktop.AppKit, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if !(std.os.target() is .MacOs) { return .Err(.Unsupported) }
+    let nonce = std.Uuid.v4() catch { _ => return .Err(.WindowUnavailable) }
+    let jobs = std.sync.Channel.new<OverlayBoardJob>(OB_JOB_ROOM)
+    let frames = std.sync.Channel.new<OverlayBoardFrame>(OB_FRAME_ROOM)
+    let result = scope {
+        let work = fork { author_overlay_worker(target, nonce.text(), jobs, frames) }
+        let ended = provide { GraphicsPortLive(jobs, frames) } {
+            try freemix.desktop.run(opts.url, opts.token, opts.width, opts.height, opts.devices, file)
+        }
+        // This is what ends the worker, so it comes before the join.
+        jobs.close()
+        work.join_ok()
+        ended
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move frames)
+    result
+}

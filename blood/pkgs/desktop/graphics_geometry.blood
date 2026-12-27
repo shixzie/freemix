@@ -1,0 +1,73 @@
+namespace freemix.desktop
+
+// AppKit points, bottom up. Eight columns share the monitor centre gutter.
+// Keep both recovery targets reserved even when no reply is outstanding.
+priv fn graphics_span(area: Rect, column: u64, count: u64, y: f64, h: f64) -> Rect {
+    let step = (area.w - 8.0) / 8.0
+    box_at(area.x + 8.0 + column.to_f64() * step, area.y + y, count.to_f64() * step - 8.0, h)
+}
+
+// Grow the three button rows together, then give all further height to video.
+priv fn graphics_extra(area: Rect) -> f64 {
+    canvas_within(((area.h - 560.0) / 10.0).floor(), 0.0, 24.0)
+}
+
+priv fn graphics_feedback_box(area: Rect) -> Rect {
+    graphics_span(area, 0, 6, 35.0, 30.0)
+}
+
+priv fn graphics_repeat_box(area: Rect) -> Rect {
+    graphics_span(area, 6, 1, 35.0, 30.0)
+}
+
+priv fn graphics_dismiss_box(area: Rect) -> Rect {
+    graphics_span(area, 7, 1, 35.0, 30.0)
+}
+
+priv fn graphics_selection_box(area: Rect) -> Rect {
+    graphics_span(area, 0, 5, 73.0, 42.0 + graphics_extra(area))
+}
+
+priv fn graphics_take_box(area: Rect) -> Rect {
+    graphics_span(area, 5, 2, 73.0, 42.0 + graphics_extra(area))
+}
+
+priv fn graphics_off_box(area: Rect) -> Rect {
+    graphics_span(area, 7, 1, 73.0, 42.0 + graphics_extra(area))
+}
+
+priv fn graphics_source_box(area: Rect, slot: u64) -> Rect {
+    if slot >= 8 { return no_box() }
+    let extra = graphics_extra(area)
+    graphics_span(area, slot, 1, 125.0 + extra, 36.0 + extra)
+}
+
+priv fn graphics_page_box(area: Rect) -> Rect {
+    graphics_span(area, 0, 6, 167.0 + 2.0 * graphics_extra(area), 28.0)
+}
+
+priv fn graphics_arrow_box(area: Rect, next: bool) -> Rect {
+    graphics_span(area, if next { 7 } else { 6 }, 1, 167.0 + 2.0 * graphics_extra(area), 28.0)
+}
+
+priv fn graphics_tally_box(area: Rect, slot: u64) -> Rect {
+    if slot >= 8 { return no_box() }
+    graphics_span(area, slot, 1, 203.0 + 2.0 * graphics_extra(area), 22.0)
+}
+
+priv fn graphics_channel_box(area: Rect, slot: u64) -> Rect {
+    if slot >= 8 { return no_box() }
+    let extra = graphics_extra(area)
+    graphics_span(area, slot, 1, 227.0 + 2.0 * extra, 34.0 + extra)
+}
+
+priv fn graphics_header_box(area: Rect, program: bool) -> Rect {
+    graphics_span(area, if program { 4 } else { 0 }, 4, area.h - TAB_HEIGHT - 32.0, 28.0)
+}
+
+// The native image view and its no-signal placeholder use this exact rectangle.
+priv fn graphics_monitor_box(area: Rect, program: bool) -> Rect {
+    let header = graphics_header_box(area, program)
+    let y = area.y + 271.0 + 3.0 * graphics_extra(area)
+    box_at(header.x, y, header.w, header.y - 2.0 - y)
+}

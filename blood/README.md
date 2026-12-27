@@ -166,6 +166,14 @@ dist/freemix-studio --demo
 FREEMIX_OPERATOR_TOKEN=... dist/freemix-studio --url http://127.0.0.1:19090 --once status   # needs a running daemon, see below
 dist/freemix-studio --help
 # --window: Switcher, Scene Editor, Multiview, VJ, Mapping and Color.
+# For the newsroom created above, start or rejoin its local daemon:
+# dist/freemix-studio --project evening.freemix --window
+# In Switcher, open Graphics. Select a key and a source, then Take.
+# Selection leaves Preview alone. Off clears just the selected key.
+# If the result is unconfirmed, check Program before choosing Repeat
+# (same command) or Dismiss (no command). Back returns to Switcher.
+# Graphics requires a supervised project so the controls and monitors
+# refer to the same daemon. Separate --url and --control do not enable it.
 # Arrange swaps two bottom-row tools. Save view and Recall keep one preset per
 # tab in workspaces.json beside the console preferences. Recall applies it
 # explicitly. Default resets the tab without erasing the saved view.

@@ -271,6 +271,11 @@ priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
     if editor { scene_tools(mut tiles, desk, scene) }
     else { for _ in 0..SCENE_TILES { tiles.push(blank()) } }
     panel_layout(mut tiles, desk, area)
+    if desk.graphics_open && desk.graphics is .Some(view) {
+        graphics_layout(mut tiles, desk, area, view)
+    } else if desk.graphics.is_some() && station == .Switcher && !desk.admin.open {
+        tiles[6] = studio_tile(brand, .GraphicsOpen, "Graphics  ›", .Button)
+    }
     tiles
 }
 
@@ -327,5 +332,6 @@ priv fn meter_bars(desk: Desk, area: Rect) -> Vec<Bar> {
         for bar in mut bars { bar.rect = no_box() }
     }
     wall_bars(mut bars, desk, area)
+    if desk.graphics_open { for bar in mut bars { bar.rect = no_box() } }
     bars
 }

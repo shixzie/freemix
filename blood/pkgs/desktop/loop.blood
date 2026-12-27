@@ -367,7 +367,9 @@ priv fn advance_trial(mut desk: Desk, mut traffic: Traffic, lanes: Lanes, trial:
 
 // Returns whether the desk went live and, offscreen, finished `trial`.
 priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, mut desk: Desk) -> bool
-    needs { AppKit, std.sys.Clock } {
+    needs { AppKit, std.sys.Clock, GraphicsLink } {
+    let linked = !offscreen && GraphicsLink.enabled()
+    if linked { desk.graphics = GraphicsLink.turn(false, std.sys.Clock.now(), .None) }
     let root = AppKit.content(win)
     let area = AppKit.bounds(root)
     let tiles = layout(desk, area)
@@ -397,11 +399,17 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
     let shown_left = 0u64
     let ticked = false
     let done = false
-    while offscreen || AppKit.visible(win) || AppKit.minimized(win) || AppKit.hidden(app) {
+    loop {
         let pool = AppKit.pool()
         defer AppKit.drain(pool)
         // Drain a burst of input before painting once.
         let changed = false
+        if !offscreen && !AppKit.visible(win) && !AppKit.minimized(win) && !AppKit.hidden(app) {
+            if !linked || !GraphicsLink.keep_open(std.sys.Clock.now()) { break }
+            graphics_open(mut desk, true)
+            AppKit.show(win, .None)
+            changed = true
+        }
         let wait = 0.012
         let quit = false
         let actions: Vec<Action> = []
@@ -415,7 +423,40 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         for action in take_choices(menu) { actions.push(action) }
         let rows = panel_rows(area)
         let painted_page = desk.page
+        let graphics_was_open = desk.graphics_open
+        let press: Option<GraphicsPress> = .None
         for action in actions {
+            if (graphics_was_open || desk.graphics_open) && !graphics_allows(action) { continue }
+            if action == .GraphicsOpen {
+                if linked && desk.graphics.is_some() && desk.work.active == .Switcher && !desk.admin.open && desk.pending.is_none() {
+                    graphics_open(mut desk, true)
+                    changed = true
+                }
+                continue
+            }
+            // Do not let the tail of a burst reach a newly exposed switcher.
+            if graphics_was_open || desk.graphics_open {
+                match action {
+                    .GraphicsBack => {
+                        graphics_open(mut desk, false)
+                        changed = true
+                        continue
+                    },
+                    .GraphicsPage(next) => {
+                        if desk.graphics_open && desk.graphics is .Some(view) {
+                            let last = view.sources.len().saturating_sub(1) / 8
+                            desk.graphics_page = if next { std.num.min(last, desk.graphics_page + 1) } else { desk.graphics_page.saturating_sub(1) }
+                            changed = true
+                        }
+                        continue
+                    },
+                    .GraphicsPress(op) => {
+                        if desk.graphics_open && press.is_none() { press = .Some(op) }
+                        continue
+                    },
+                    _ => (),
+                }
+            }
             if action == .Wall(.Full) {
                 if desk.work.active == .Wall && !desk.admin.open { AppKit.full_screen(win, .None) }
                 continue
@@ -461,8 +502,20 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
             }
         }
         if advance_view_writer(mut desk.work, lanes.writer) { changed = true }
-        if quit { break }
+        if quit {
+            if !linked || !GraphicsLink.keep_open(std.sys.Clock.now()) { break }
+            graphics_open(mut desk, true)
+            changed = true
+        }
         let now = std.sys.Clock.now()
+        if linked {
+            let next = GraphicsLink.turn(desk.graphics_open, now, if desk.graphics_open && !quit { press } else { .None })
+            if next is .Some(view) {
+                desk.graphics_page = std.num.min(desk.graphics_page, view.sources.len().saturating_sub(1) / 8)
+                desk.graphics = move next
+                changed = true
+            }
+        }
         // Countdown and confirmation text change without a network reply.
         let second = seconds_left(desk.retry_at, desk.now)
         desk.now = now
@@ -503,7 +556,7 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
             paint_bars(canvas, meter_bars(desk, area))
         }
         let watching = offscreen || AppKit.occlusion(win) & 2 != 0
-        source_tick(desk, tiles, traffic, watching, lanes.sources, mut thumb_cache)
+        source_tick(desk, tiles, traffic, watching && !desk.graphics_open, lanes.sources, mut thumb_cache)
         paint_thumbs(canvas, desk, tiles, traffic, mut thumb_cache)
         // Picture sizes can change without any other change.
         let boxes = Spots {
@@ -536,7 +589,7 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
 }
 
 priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, picture: str,
-    devices: bool = false, storage: Option<str> = .None) -> Desk needs { AppKit, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { DesktopError } {
+    devices: bool = false, storage: Option<str> = .None) -> Desk needs { AppKit, GraphicsLink, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { DesktopError } {
     if AppKit.main_thread() == 0 { fail DesktopError.MainThreadRequired }
     let pool = AppKit.pool()
     defer AppKit.drain(pool)
@@ -609,7 +662,7 @@ priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, p
 /// Call on the process main thread, with a single-hop http.ClientFetch and PoolTasks.
 /// The caller owns transport policy, daemon lifetime and credentials.
 pub fn run(base: str, token: Option<str>, width: u64, height: u64, devices: bool = false, storage: Option<str> = .None)
-    needs { AppKit, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { DesktopError } {
+    needs { AppKit, GraphicsLink, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { DesktopError } {
     if std.os.target() is .MacOs {
         let _ = session(Endpoint { base: base.clone(), token: token.clone() }, Size { w: width.to_f64(), h: height.to_f64() }, false, Trial {}, "", devices, storage)?
     } else {

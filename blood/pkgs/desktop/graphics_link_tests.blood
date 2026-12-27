@@ -1,0 +1,26 @@
+namespace freemix.desktop
+
+test "graphics window: menu and shortcut actions cannot take the preview or toggle a key" {
+    for action in [Action.Cut, .Mix, .Black, .Select(0), .Record, .Stream, .Devices, .RecallView, .Workspace(.Wall)] {
+        assert !graphics_allows(action)
+    }
+    for channel in 1..=8 { assert !graphics_allows(.Overlay(channel.to_u8())) }
+    assert graphics_allows(.GraphicsBack) && graphics_allows(.Quit)
+    assert graphics_allows(.GraphicsPress(GraphicsPress { serial: 1, act: .Off { channel: 2, cut: false } }))
+}
+
+test "graphics window: entering clears queued actions and restores monitor settings on return" {
+    let desk = online(8)
+    desk.look = Look { preview: true, center: true, crop: 5 }
+    let before = desk.look
+    desk.follow = .Some(.Cut)
+    desk.follow_input = .Some(44)
+    desk.confirm = .Some(.Record)
+    desk.confirm_command = .Some(.Record(true))
+    graphics_open(mut desk, true)
+    assert desk.graphics_open && desk.look == Look {}
+    assert desk.follow.is_none() && desk.follow_input.is_none()
+    assert desk.confirm.is_none() && desk.confirm_command.is_none()
+    graphics_open(mut desk, false)
+    assert !desk.graphics_open && desk.look == before && desk.pending.is_none()
+}

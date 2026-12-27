@@ -1,0 +1,233 @@
+namespace freemix_studio_main
+
+// The Graphics adapter on the page's own state. No window, transport or clock.
+// Uses the `obt_*` and `obl_*` helpers of the overlay board tests.
+
+priv struct GrtRig { desk: GraphicsDesk = GraphicsDesk {}, page: OverlayBoardMount = OverlayBoardMount {}, now: u64 = 1_000 }
+
+priv fn grt_view(mut r: GrtRig) -> freemix.desktop.GraphicsView {
+    overlay_board_sync(mut r.page.state, r.page.data, r.now)
+    graphics_desk_view(mut r.desk, r.page, .En)
+}
+
+priv fn grt_open(role: freemix.protocol.Role) -> GrtRig {
+    let r = GrtRig {}
+    r.page.data = obt_data(role)
+    let _ = grt_view(mut r)
+    r
+}
+
+priv fn grt_key(id: u64) -> freemix.desktop.GraphicsSourceKey { freemix.desktop.GraphicsSourceKey { input: id, generation: 10 + id } }
+
+priv fn grt_press(mut r: GrtRig, serial: u64, act: freemix.desktop.GraphicsAct) -> Option<OverlayBoardOperation> {
+    if graphics_desk_press(mut r.desk, mut r.page, freemix.desktop.GraphicsPress { serial, act }, r.now) is .Send(operation) { .Some(operation.clone()) } else { .None }
+}
+
+// Presses on the picture as it is now.
+priv fn grt_now(mut r: GrtRig, act: freemix.desktop.GraphicsAct) -> Option<OverlayBoardOperation> {
+    let serial = grt_view(mut r).serial
+    grt_press(mut r, serial, act)
+}
+
+// Channel 1 shows another input, at a newer revision.
+priv fn grt_shows(mut r: GrtRig, id: u64) {
+    let row = obt_first(r.page.data)
+    row.source = .Some(obt_input(id))
+    obt_row(mut r.page.data, 6, row)
+}
+
+priv fn grt_reopen(mut r: GrtRig, id: u64) {
+    let .Some(rows) = r.page.data.rows else { return }
+    let next = rows.clone()
+    next.revision += 1
+    next.sources[id - 1].generation += 100
+    r.page.data.rows = .Some(next)
+}
+
+test "graphics desk: the view keeps source generations, channels and the role" {
+    let r = grt_open(.Operator)
+    let _ = grt_now(mut r, .Pick { source: grt_key(2) })
+    let v = grt_view(mut r)
+    assert v.online && v.current && v.role == .Operator && v.channel == 1 && v.channels.len() == 8 && v.sources.len() == 4
+    assert v.channels[0].chosen && v.channels[0].air == .On && v.channels[0].source == .Some(grt_key(1)) && v.channels[0].queued == 3
+    assert v.sources[0].live && !v.sources[0].picked && v.sources[1].picked && !v.sources[1].live && v.sources[2].closed
+    assert v.picked == .Some(grt_key(2)) && v.take.enabled && v.take.why.is_empty() && v.off.enabled && !v.repeat.enabled
+    // A reopened input is not the one on air.
+    grt_reopen(mut r, 1)
+    assert !grt_view(mut r).sources[0].live
+}
+
+test "graphics desk: only an operator plays, and the others are told why" {
+    let g = grt_open(.Graphics)
+    let v = grt_view(mut g)
+    assert v.role == .Graphics && !v.take.enabled && !v.off.enabled && !v.off.why.is_empty() && v.channels.len() == 8
+    assert grt_now(mut g, .Off { channel: 1, cut: false }).is_none()
+    let a = grt_open(.Audio)
+    let w = grt_view(mut a)
+    assert w.role == .Audio && w.channels.is_empty() && w.sources.is_empty()
+}
+
+test "graphics desk: the serial moves only with what a press would mean" {
+    let r = grt_open(.Operator)
+    let first = grt_view(mut r).serial
+    assert first == 1 && grt_view(mut r).serial == first
+    // Other work, a new name and another channel are painted, no more.
+    let .Some(rows) = r.page.data.rows else { assert false; return }
+    let next = rows.clone()
+    next.revision = 9
+    next.sources[1].name = "Lower third"
+    next.channels[4].queued = 2
+    r.page.data.rows = .Some(next)
+    let v = grt_view(mut r)
+    assert v.serial == first && v.sources[1].name == "Lower third" && v.channels[4].queued == 2
+    let row = obt_first(r.page.data)
+    row.air = .Entering
+    obt_row(mut r.page.data, 10, row)
+    let entering = grt_view(mut r)
+    assert entering.serial == first && entering.channels[0].air == .Entering
+    // These change it, and it never goes back to an old value.
+    grt_reopen(mut r, 4)
+    let second = grt_view(mut r).serial
+    r.page.data.current = false
+    let third = grt_view(mut r).serial
+    r.page.data.current = true
+    let fourth = grt_view(mut r).serial
+    assert second == first + 1 && third == second + 1 && fourth == third + 1
+}
+
+test "graphics desk: a take goes out once with the generation that was shown" {
+    let r = grt_open(.Operator)
+    let _ = grt_now(mut r, .Pick { source: grt_key(2) })
+    let serial = grt_view(mut r).serial
+    let take: freemix.desktop.GraphicsAct = .Take { channel: 1, source: grt_key(2), cut: true }
+    let .Some(sent) = grt_press(mut r, serial, take) else { assert false; return }
+    assert sent.command.channel.number == 1 && sent.command.operation == .Take { source: obt_source(2), cut: true } && !sent.again
+    assert grt_press(mut r, serial, take).is_none()
+    let v = grt_view(mut r)
+    assert v.serial > serial && v.flight is .Some(flight) && flight.token == sent.token && !flight.repeated && !v.take.enabled && !v.off.enabled
+}
+
+test "graphics desk: a take for a replaced source, another channel or another picture does nothing" {
+    let r = grt_open(.Operator)
+    let _ = grt_now(mut r, .Pick { source: grt_key(2) })
+    let serial = grt_view(mut r).serial
+    let take: freemix.desktop.GraphicsAct = .Take { channel: 1, source: grt_key(2), cut: false }
+    // Arrived after the paint and before the press.
+    grt_reopen(mut r, 2)
+    assert grt_press(mut r, serial, take).is_none() && grt_view(mut r).warn
+    // Even with the new serial, the old generation is refused.
+    assert grt_now(mut r, take).is_none() && grt_now(mut r, .Pick { source: grt_key(2) }).is_none()
+    assert grt_now(mut r, .Take { channel: 2, source: freemix.desktop.GraphicsSourceKey { input: 2, generation: 112 }, cut: false }).is_none()
+    assert r.page.state.flight.is_none()
+
+    let s = grt_open(.Operator)
+    let _ = grt_now(mut s, .Pick { source: grt_key(2) })
+    let old = grt_view(mut s).serial
+    grt_shows(mut s, 4)
+    assert grt_press(mut s, old, take).is_none() && s.page.state.flight.is_none()
+    // From no view at all.
+    for bad in [0u64, 99] { assert grt_press(mut s, bad, take).is_none() }
+}
+
+test "graphics desk: a take never takes a channel off" {
+    let r = grt_open(.Operator)
+    let _ = grt_now(mut r, .Pick { source: grt_key(1) })
+    assert !grt_view(mut r).take.enabled
+    assert grt_now(mut r, .Take { channel: 1, source: grt_key(1), cut: false }).is_none() && r.page.state.flight.is_none()
+}
+
+test "graphics desk: off holds when the picture changed, but not for another channel" {
+    let r = grt_open(.Operator)
+    let serial = grt_view(mut r).serial
+    grt_shows(mut r, 4)
+    assert grt_view(mut r).serial > serial
+    assert grt_press(mut r, serial, .Off { channel: 2, cut: false }).is_none()
+    let .Some(sent) = grt_press(mut r, serial, .Off { channel: 1, cut: false }) else { assert false; return }
+    assert sent.command.operation == .Off { cut: false } && sent.command.channel.number == 1
+
+    let s = grt_open(.Operator)
+    let old = grt_view(mut s).serial
+    let _ = grt_press(mut s, old, .Choose { channel: 2 })
+    assert grt_view(mut s).channel == 2
+    // Not even after coming back.
+    let _ = grt_now(mut s, .Choose { channel: 1 })
+    assert grt_press(mut s, old, .Off { channel: 1, cut: false }).is_none()
+}
+
+test "graphics desk: an old off does not hit what was taken after it" {
+    let r = grt_open(.Operator)
+    let serial = grt_view(mut r).serial
+    let off: freemix.desktop.GraphicsAct = .Off { channel: 1, cut: false }
+    let .Some(sent) = grt_press(mut r, serial, off) else { assert false; return }
+    assert overlay_board_answer(mut r.page.state, sent.token, .Accepted { revision: 6 })
+    // Still read as on: the second click of a double click is not a new wish.
+    assert grt_press(mut r, serial, off).is_none() && r.page.state.flight.is_none()
+
+    let s = grt_open(.Operator)
+    let old = grt_view(mut s).serial
+    let row = obt_first(s.page.data)
+    row.air = .Off
+    obt_row(mut s.page.data, 6, row)
+    let _ = grt_view(mut s)
+    row.air = .On
+    obt_row(mut s.page.data, 7, row)
+    assert grt_press(mut s, old, off).is_none() && grt_now(mut s, off).is_some()
+}
+
+test "graphics desk: an unknown outcome waits for the operator and repeats with its first token" {
+    let r = grt_open(.Operator)
+    let _ = grt_now(mut r, .Pick { source: grt_key(2) })
+    let .Some(sent) = grt_now(mut r, .Take { channel: 1, source: grt_key(2), cut: false }) else { assert false; return }
+    assert overlay_board_answer(mut r.page.state, sent.token, .Unknown)
+    let v = grt_view(mut r)
+    assert v.flight.is_none() && v.doubt is .Some(doubt) && doubt.token == sent.token && doubt.verdict == .Untouched && !doubt.text.is_empty()
+    assert !v.take.enabled && v.off.enabled && v.repeat.enabled && v.dismiss.enabled
+    // Time and reading alone send nothing.
+    r.now += OB_WAIT_MS
+    let read = graphics_desk_press(mut r.desk, mut r.page, freemix.desktop.GraphicsPress { serial: v.serial, act: .Refresh }, r.now)
+    assert read == .Refresh && r.page.state.flight.is_none() && r.page.state.doubt.is_some()
+    assert grt_now(mut r, .Repeat { token: sent.token + 1 }).is_none()
+    let serial = grt_view(mut r).serial
+    let .Some(again) = grt_press(mut r, serial, .Repeat { token: sent.token }) else { assert false; return }
+    assert again.again && again.token == sent.token && again.revision == sent.revision && again.command == sent.command
+    assert grt_press(mut r, serial, .Repeat { token: sent.token }).is_none()
+    assert grt_view(mut r).flight is .Some(flight) && flight.repeated
+}
+
+test "graphics desk: a doubt is dismissed only by name" {
+    let r = grt_open(.Operator)
+    let .Some(sent) = grt_now(mut r, .Off { channel: 1, cut: true }) else { assert false; return }
+    assert overlay_board_answer(mut r.page.state, sent.token, .Unknown)
+    let _ = grt_now(mut r, .Dismiss { token: sent.token + 1 })
+    assert r.page.state.doubt.is_some()
+    let _ = grt_now(mut r, .Dismiss { token: sent.token })
+    assert r.page.state.doubt.is_none() && r.page.state.flight.is_none() && grt_view(mut r).doubt.is_none()
+}
+
+test "graphics desk: a break shows the last rows as old and drops every earlier press" {
+    let r = grt_open(.Operator)
+    let serial = grt_view(mut r).serial
+    r.page.data.online = false
+    let v = grt_view(mut r)
+    assert !v.online && !v.current && v.channels.len() == 8 && !v.take.enabled && !v.off.enabled && !v.off.why.is_empty()
+    r.page.data.online = true
+    r.page.data.epoch += 1
+    assert grt_press(mut r, serial, .Off { channel: 1, cut: false }).is_none()
+    assert grt_now(mut r, .Off { channel: 1, cut: false }).is_some()
+}
+
+test "graphics desk: through the page's bridge one off is one command" {
+    let r = obl_open(.Operator)?
+    let desk = GraphicsDesk {}
+    let serial = graphics_desk_view(mut desk, r.page, .En).serial
+    let press = freemix.desktop.GraphicsPress { serial, act: .Off { channel: 1, cut: false } }
+    for _ in 0..2 {
+        if graphics_desk_press(mut desk, mut r.page, press, r.now) is .Send(operation) {
+            overlay_board_job(mut r.link, .Send { epoch: r.page.data.epoch, operation: operation.clone() })
+        }
+    }
+    let (id, key, revision) = obl_command(obl_run(mut r))
+    assert id == "run1-overlaydo-1" && key == id && revision == 5
+    assert obl_accept(mut r, id, 6)
+    assert obl_run(mut r).is_empty() && r.page.state.flight.is_none()
+}

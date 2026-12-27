@@ -1,0 +1,106 @@
+namespace freemix.desktop
+
+// What a native Graphics tab shows and what it can ask for. Plain values only:
+// no handle, no socket, no reference to the page that made them.
+//
+// Paint again whenever the view differs. `serial` is no paint counter: it moves
+// only when what a press would mean has changed. Every press gives back the
+// serial of the view that was on screen.
+
+@derive(Copy, Eq, Show)
+pub enum GraphicsRole { Unknown, Viewer, Graphics, Audio, Replay, Operator, Admin }
+
+@derive(Copy, Eq, Show)
+pub enum GraphicsAir { Off, Entering, On, Leaving }
+
+/// One opening of an input. The same input with another generation is another
+/// source.
+@derive(Copy, Eq, Show)
+pub struct GraphicsSourceKey { pub input: u64, pub generation: u64 }
+
+@derive(Eq, Show)
+pub struct GraphicsSource {
+    pub key: GraphicsSourceKey
+    pub name: str
+    pub closed: bool
+    /// The one that Take, Cut and Update act with.
+    pub picked: bool
+    /// The chosen channel shows exactly this one now.
+    pub live: bool
+}
+
+@derive(Eq, Show)
+pub struct GraphicsChannel {
+    pub channel: u8
+    pub chosen: bool
+    pub air: GraphicsAir
+    /// What it shows, or the last one it showed when `air` is Off.
+    pub source: Option<GraphicsSourceKey>
+    pub name: str
+    pub queued: u32
+    pub locked: bool
+}
+
+/// `why` says why it is off, and is empty when it works.
+@derive(Eq, Show)
+pub struct GraphicsControl { pub enabled: bool = false, pub why: str = "" }
+
+/// A command that is out.
+@derive(Eq, Show)
+pub struct GraphicsFlight { pub token: u64, pub channel: u8, pub what: str, pub repeated: bool }
+
+/// What the channels say about a command without an answer. None of these
+/// proves that it was done.
+@derive(Copy, Eq, Show)
+pub enum GraphicsVerdict { Reading, Untouched, Looks, Changed, Gone }
+
+/// A command that may have been done. It stays until Repeat or Dismiss.
+@derive(Eq, Show)
+pub struct GraphicsDoubt { pub token: u64, pub channel: u8, pub what: str, pub verdict: GraphicsVerdict, pub text: str }
+
+@derive(Eq, Show)
+pub struct GraphicsView {
+    /// 0: nothing can be pressed yet.
+    pub serial: u64 = 0
+    pub online: bool = false
+    /// False: the rows are the last known ones, not the present ones.
+    pub current: bool = false
+    pub role: GraphicsRole = .Unknown
+    pub title: str = ""
+    pub message: str = ""
+    pub warn: bool = false
+    pub closing: bool = false
+    pub channel: u8 = 1
+    pub channels: Vec<GraphicsChannel> = []
+    pub sources: Vec<GraphicsSource> = []
+    pub picked: Option<GraphicsSourceKey> = .None
+    pub take: GraphicsControl = GraphicsControl {}
+    pub cut: GraphicsControl = GraphicsControl {}
+    pub update: GraphicsControl = GraphicsControl {}
+    pub off: GraphicsControl = GraphicsControl {}
+    pub off_cut: GraphicsControl = GraphicsControl {}
+    pub repeat: GraphicsControl = GraphicsControl {}
+    pub dismiss: GraphicsControl = GraphicsControl {}
+    pub flight: Option<GraphicsFlight> = .None
+    pub doubt: Option<GraphicsDoubt> = .None
+}
+
+/// Every act names what it is about, as it was on screen. There is no toggle:
+/// only `Off` takes a channel off.
+@derive(Copy, Eq, Show)
+pub enum GraphicsAct {
+    Choose { channel: u8 }
+    Pick { source: GraphicsSourceKey }
+    Take { channel: u8, source: GraphicsSourceKey, cut: bool }
+    /// Another picture in a channel that is on.
+    Update { channel: u8, source: GraphicsSourceKey }
+    Off { channel: u8, cut: bool }
+    /// The operator's own repeat of the command in doubt.
+    Repeat { token: u64 }
+    Dismiss { token: u64 }
+    /// Reads again. It never sends a command again.
+    Refresh
+}
+
+@derive(Copy, Eq, Show)
+pub struct GraphicsPress { pub serial: u64, pub act: GraphicsAct }

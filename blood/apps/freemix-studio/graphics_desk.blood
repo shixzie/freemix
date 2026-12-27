@@ -1,0 +1,260 @@
+namespace freemix_studio_main
+
+// Between the Overlays page's own state and a native Graphics tab. It keeps no
+// second copy of the show: `OverlayBoardMount` stays the only one, with its one
+// flight, its doubt and its retry keys. Nothing here sends, waits or repeats.
+// Destined for `apps/freemix-studio/graphics_desk.blood`.
+//
+// The host, once per pass: `overlay_board_pull` with `visible` true while either
+// page is shown, `graphics_desk_press` for each press, `overlay_board_submit`
+// for a `Send`, then `graphics_desk_view`.
+
+/// All that decides what a press would do. Names, other channels, the project
+/// revision and the end of a transition in are not in it.
+@derive(Eq)
+priv struct GraphicsKey {
+    online: bool
+    epoch: u64
+    current: bool
+    role: Option<freemix.protocol.Role>
+    server: Option<freemix.protocol.ServerIdentity>
+    channel: u8
+    row: Option<freemix.protocol.OverlayDeskChannel>
+    picked: Option<freemix.desktop.GraphicsSourceKey>
+    sources: Vec<(u64, u64, bool)>
+    enabled: Vec<bool>
+    flight: u64
+    doubt: u64
+}
+
+priv struct GraphicsDesk {
+    serial: u64 = 0
+    // The first serial whose Off still means the same: this channel, this
+    // session, still on, and no command since.
+    off_from: u64 = 0
+    key: Option<GraphicsKey> = .None
+}
+
+/// What the host has to do after a press, once.
+@derive(Eq)
+priv enum GraphicsEffect {
+    Nothing
+    /// As `OverlayBoardJob.Refresh`.
+    Refresh
+    /// Hand to `overlay_board_submit` at once.
+    Send(OverlayBoardOperation)
+}
+
+priv const GRD_TAGS: [i64; 7] = [OB_TAKE, OB_CUT, OB_UPDATE, OB_OFF, OB_OFF_CUT, OB_REPEAT, OB_DISMISS]
+
+// ---- What a press depends on ---------------------------------------------
+
+priv fn grd_source(row: freemix.protocol.OverlayDeskInput) -> freemix.desktop.GraphicsSourceKey {
+    freemix.desktop.GraphicsSourceKey { input: row.input.value, generation: row.generation }
+}
+
+priv fn grd_picked(s: OverlayBoardState) -> Option<freemix.desktop.GraphicsSourceKey> {
+    let .Some(generation) = ob_generation(s) else { return .None }
+    .Some(freemix.desktop.GraphicsSourceKey { input: s.input, generation })
+}
+
+// The chosen channel without its names, and with a transition in as "on".
+priv fn grd_row(s: OverlayBoardState) -> Option<freemix.protocol.OverlayDeskChannel> {
+    let .Some(found) = ob_row(s) else { return .None }
+    let row = found.clone()
+    if ob_wanted(row.air) { row.air = .On }
+    if row.source is .Some(source) { row.source = .Some(freemix.protocol.OverlayDeskInput { name: "", ..source.clone() }) }
+    if row.preview is .Some(preview) { row.preview = .Some(freemix.protocol.OverlayDeskInput { name: "", ..preview.clone() }) }
+    .Some(row)
+}
+
+priv fn grd_token(held: Option<ObFlight>) -> u64 { if held is .Some(one) { one.operation.token } else { 0 } }
+
+priv fn grd_key(m: OverlayBoardMount) -> GraphicsKey {
+    let sources: Vec<(u64, u64, bool)> = []
+    if m.state.rows is .Some(rows) { for row in rows.sources { sources.push((row.input.value, row.generation, row.closed)) } }
+    let enabled: Vec<bool> = []
+    for tag in GRD_TAGS { enabled.push(ob_enabled(m.state, m.data, tag)) }
+    GraphicsKey { online: m.data.online, epoch: m.data.epoch, current: m.data.current, role: m.data.role, server: m.data.server.clone(),
+        channel: m.state.channel, row: grd_row(m.state), picked: grd_picked(m.state), sources, enabled,
+        flight: grd_token(m.state.flight), doubt: grd_token(m.state.doubt) }
+}
+
+priv fn grd_on(key: GraphicsKey) -> bool { if key.row is .Some(row) { ob_wanted(row.air) } else { false } }
+
+/// Whether an Off that was meant for `old` is still meant for `new`. What the
+/// channel shows does not matter: who wants it off wants it off.
+priv fn grd_off_holds(old: GraphicsKey, new: GraphicsKey) -> bool {
+    old.online == new.online && old.epoch == new.epoch && old.role == new.role && old.server == new.server &&
+        old.channel == new.channel && old.flight == new.flight && grd_on(old) == grd_on(new)
+}
+
+/// Moves the serial if a press would mean something else now.
+priv fn graphics_desk_follow(mut g: GraphicsDesk, m: OverlayBoardMount) {
+    let now = grd_key(m)
+    let same = false
+    let holds = false
+    if g.key is .Some(old) {
+        same = old == now
+        holds = grd_off_holds(old, now)
+    }
+    if same { return }
+    g.serial += 1
+    if !holds { g.off_from = g.serial }
+    g.key = .Some(now)
+}
+
+// ---- The picture ---------------------------------------------------------
+
+priv fn grd_role(role: Option<freemix.protocol.Role>) -> freemix.desktop.GraphicsRole {
+    let .Some(known) = role else { return .Unknown }
+    match known {
+        .Viewer => .Viewer,
+        .Graphics => .Graphics,
+        .Audio => .Audio,
+        .Replay => .Replay,
+        .Operator => .Operator,
+        .Admin => .Admin,
+    }
+}
+
+priv fn grd_air(air: freemix.protocol.OverlayDeskAir) -> freemix.desktop.GraphicsAir {
+    match air { .Off => .Off, .Entering => .Entering, .On => .On, .Leaving => .Leaving }
+}
+
+priv fn grd_verdict(verdict: ObVerdict) -> freemix.desktop.GraphicsVerdict {
+    match verdict { .Reading => .Reading, .Untouched => .Untouched, .Looks => .Looks, .Changed => .Changed, .Gone => .Gone }
+}
+
+priv fn grd_control(m: OverlayBoardMount, tag: i64, lang: freemix.ui.GuideLanguage) -> freemix.desktop.GraphicsControl {
+    let why = ob_off(m.state, m.data, tag)
+    freemix.desktop.GraphicsControl { enabled: why.en.is_empty(), why: why.pick(lang) }
+}
+
+/// The view as a pure function of the page and a serial.
+priv fn graphics_view(m: OverlayBoardMount, serial: u64, lang: freemix.ui.GuideLanguage) -> freemix.desktop.GraphicsView {
+    let channels: Vec<freemix.desktop.GraphicsChannel> = []
+    let sources: Vec<freemix.desktop.GraphicsSource> = []
+    let picked = grd_picked(m.state)
+    let live: Option<freemix.desktop.GraphicsSourceKey> = .None
+    if ob_row(m.state) is .Some(row) && row.air != .Off && row.source is .Some(source) { live = .Some(grd_source(source)) }
+    if m.state.rows is .Some(rows) {
+        for row in rows.channels {
+            let source: Option<freemix.desktop.GraphicsSourceKey> = .None
+            let name = ""
+            if row.source is .Some(shown) {
+                source = .Some(grd_source(shown))
+                name = shown.name.clone()
+            }
+            channels.push(freemix.desktop.GraphicsChannel { channel: row.channel.number, chosen: row.channel.number == m.state.channel,
+                air: grd_air(row.air), source, name, queued: row.queued, locked: row.locked })
+        }
+        for row in rows.sources {
+            let key = grd_source(row)
+            sources.push(freemix.desktop.GraphicsSource { key, name: row.name.clone(), closed: row.closed,
+                picked: picked == .Some(key), live: live == .Some(key) })
+        }
+    }
+    let flight: Option<freemix.desktop.GraphicsFlight> = .None
+    if m.state.flight is .Some(held) {
+        flight = .Some(freemix.desktop.GraphicsFlight { token: held.operation.token, channel: held.operation.command.channel.number,
+            what: ob_command_text(held.operation.command).pick(lang), repeated: held.operation.again })
+    }
+    let doubt: Option<freemix.desktop.GraphicsDoubt> = .None
+    if m.state.doubt is .Some(held) {
+        doubt = .Some(freemix.desktop.GraphicsDoubt { token: held.operation.token, channel: held.operation.command.channel.number,
+            what: ob_command_text(held.operation.command).pick(lang), verdict: grd_verdict(ob_verdict(m.state, m.data)),
+            text: ob_doubt_text(m.state, m.data, held).pick(lang) })
+    }
+    freemix.desktop.GraphicsView {
+        serial,
+        online: m.data.online,
+        current: m.data.online && m.data.current,
+        role: grd_role(m.data.role),
+        title: ob_header(m.state, m.data).pick(lang),
+        message: ob_hint(m.state, m.data).pick(lang),
+        warn: m.state.warn && !m.state.note.en.is_empty(),
+        closing: m.leave_until / 1_000_000 > m.state.now_ms && overlay_board_unsaved(m.state),
+        channel: m.state.channel,
+        channels,
+        sources,
+        picked,
+        take: grd_control(m, OB_TAKE, lang),
+        cut: grd_control(m, OB_CUT, lang),
+        update: grd_control(m, OB_UPDATE, lang),
+        off: grd_control(m, OB_OFF, lang),
+        off_cut: grd_control(m, OB_OFF_CUT, lang),
+        repeat: grd_control(m, OB_REPEAT, lang),
+        dismiss: grd_control(m, OB_DISMISS, lang),
+        flight,
+        doubt,
+    }
+}
+
+/// Call after `overlay_board_pull` and after the presses of this pass.
+priv fn graphics_desk_view(mut g: GraphicsDesk, m: OverlayBoardMount, lang: freemix.ui.GuideLanguage) -> freemix.desktop.GraphicsView {
+    graphics_desk_follow(mut g, m)
+    graphics_view(m, g.serial, lang)
+}
+
+// ---- Presses -------------------------------------------------------------
+
+/// The page's control for an act, if the act still means what was on screen.
+priv fn grd_tag(g: GraphicsDesk, s: OverlayBoardState, press: freemix.desktop.GraphicsPress) -> Option<i64> {
+    let now = press.serial == g.serial
+    match press.act {
+        .Take { channel, source, cut } => {
+            if !now || channel != s.channel || grd_picked(s) != .Some(source) { return .None }
+            .Some(if cut { OB_CUT } else { OB_TAKE })
+        }
+        .Update { channel, source } => {
+            if !now || channel != s.channel || grd_picked(s) != .Some(source) { return .None }
+            .Some(OB_UPDATE)
+        }
+        .Off { channel, cut } => {
+            if press.serial < g.off_from || channel != s.channel { return .None }
+            .Some(if cut { OB_OFF_CUT } else { OB_OFF })
+        }
+        .Repeat { token } => if now && token != 0 && token == grd_token(s.doubt) { .Some(OB_REPEAT) } else { .None },
+        .Dismiss { token } => if now && token != 0 && token == grd_token(s.doubt) { .Some(OB_DISMISS) } else { .None },
+        .Choose { .. } | .Pick { .. } | .Refresh => .None,
+    }
+}
+
+/// One press on a view that was shown. A press that no longer fits is said on
+/// the page and dropped. It is never kept for later.
+priv fn graphics_desk_press(mut g: GraphicsDesk, mut m: OverlayBoardMount, press: freemix.desktop.GraphicsPress, now_ms: u64) -> GraphicsEffect {
+    overlay_board_sync(mut m.state, m.data, now_ms)
+    // What arrived since the view was painted counts against the press.
+    graphics_desk_follow(mut g, m)
+    // From no view of this desk.
+    if press.serial == 0 || press.serial > g.serial { return .Nothing }
+    let effect: GraphicsEffect = .Nothing
+    match press.act {
+        .Refresh => { return .Refresh }
+        .Choose { channel } => {
+            // It names its channel and touches nothing on air.
+            if channel >= 1 && channel.to_u64() <= OB_CHANNELS {
+                ob_choose_channel(mut m.state, channel)
+                ob_say(mut m.state, ob_fine())
+            }
+        }
+        .Pick { source } => {
+            // The very opening that was on screen, or none.
+            let known = m.state.rows is .Some(rows) && rows.sources.any({ row => grd_source(row) == source })
+            if known {
+                ob_choose_input(mut m.state, source.input)
+                ob_say(mut m.state, ob_fine())
+            } else { ob_say(mut m.state, ob_moved_on()) }
+        }
+        _ => {
+            if grd_tag(g, m.state, press) is .Some(tag) {
+                let seen = ob_seen(m.state)
+                if overlay_board_press(mut m.state, m.data, tag, seen) is .Some(operation) { effect = .Send(operation.clone()) }
+            } else { ob_say(mut m.state, ob_moved_on()) }
+        }
+    }
+    // A second press from the same picture finds another serial.
+    graphics_desk_follow(mut g, m)
+    effect
+}
