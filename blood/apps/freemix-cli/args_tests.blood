@@ -18,16 +18,16 @@ test "args: help aliases parse and reject extra arguments" {
 
 test "args: new parses path and optional name" {
     match parse_cli(["new", "studio.freemix"].to_vec())? {
-        .New { path, name, newsroom } => {
-            assert !newsroom
+        .New { path, name, newsroom, font, font_bold } => {
+            assert !newsroom && font.is_none() && font_bold.is_none()
             assert path == "studio.freemix"
             assert name == "FreeMix Show"
         },
         _ => assert false,
     }
     match parse_cli(["new", "studio.freemix", "--name", "Studio Show"].to_vec())? {
-        .New { path, name, newsroom } => {
-            assert !newsroom
+        .New { path, name, newsroom, font, font_bold } => {
+            assert !newsroom && font.is_none() && font_bold.is_none()
             assert path == "studio.freemix"
             assert name == "Studio Show"
         },
@@ -39,7 +39,36 @@ test "args: new parses path and optional name" {
     assert parse_usage_fails(["new", "a.freemix", "--name", "  "].to_vec())
     assert parse_usage_fails(["new", "a.freemix", "--newsroom", "--newsroom"].to_vec())
     assert parse_cli(["new", "a.freemix", "--name", "News", "--newsroom"].to_vec())? ==
-        CliInvocation.New { path: "a.freemix", name: "News", newsroom: true }
+        CliInvocation.New { path: "a.freemix", name: "News", newsroom: true, font: .None, font_bold: .None }
+}
+
+priv fn new_refusal(args: [str]) -> str {
+    try {
+        let _ = parse_cli(args.to_vec())?
+        ""
+    } catch {
+        CliUsageError { message } => message
+    }
+}
+
+test "args: new takes font files for a newsroom, in any order" {
+    assert parse_cli(["new", "a.freemix", "--newsroom", "--font", "/f/News.ttf"].to_vec())? ==
+        CliInvocation.New { path: "a.freemix", name: DEFAULT_SHOW_NAME, newsroom: true, font: .Some("/f/News.ttf"), font_bold: .None }
+    assert parse_cli(["new", "a.freemix", "--font-bold", "My Bold.otf", "--font", "-News.ttf", "--name", "News", "--newsroom"].to_vec())? ==
+        CliInvocation.New { path: "a.freemix", name: "News", newsroom: true, font: .Some("-News.ttf"), font_bold: .Some("My Bold.otf") }
+}
+
+test "args: new refuses font options that are repeated, empty or alone" {
+    for option in ["--font", "--font-bold"] {
+        assert new_refusal(["new", "a.freemix", "--newsroom", option.clone(), "a.ttf", option.clone(), "b.ttf"]) == "${option} is repeated"
+        assert new_refusal(["new", "a.freemix", "--newsroom", option.clone()]) == "missing value for ${option}"
+        assert new_refusal(["new", "a.freemix", "--newsroom", option.clone(), " "]) == "missing value for ${option}"
+        assert new_refusal(["new", "a.freemix", option.clone(), "--newsroom"]) == "missing value for ${option}"
+    }
+    assert new_refusal(["new", "a.freemix", "--font", "a.ttf"]) == "--font needs --newsroom"
+    assert new_refusal(["new", "a.freemix", "--font", "a.ttf", "--font-bold", "b.ttf"]) == "--font needs --newsroom"
+    assert new_refusal(["new", "a.freemix", "--newsroom", "--font-bold", "b.ttf"]) == "--font-bold needs --font"
+    assert new_refusal(["new", "a.freemix", "--font-bold", "b.ttf"]) == "--font-bold needs --font"
 }
 
 test "args: status parses optional --json" {
@@ -172,6 +201,8 @@ test "args: missing commands and unknown commands are usage errors" {
 test "args: help text lists every subcommand and canonical demo example" {
     let text = help_text()
     assert text.contains("new <show.freemix>")
+    assert text.contains("new <show.freemix> --newsroom [--name <name>] [--font FILE [--font-bold FILE]]")
+    assert text.contains("copies your font file into the bundle") && text.contains("permission to embed")
     assert text.contains("status <show.freemix> [--json]")
     assert text.contains("preview <show.freemix>")
     assert text.contains("cut <show.freemix>")

@@ -147,6 +147,10 @@ dist/freemix-cli render studio.freemix program.ppm --width 640 --height 360
 
 # Newsroom starter: four simulated sources, Program on 1 and Preview on 3.
 dist/freemix-cli new evening.freemix --newsroom --name "Evening News"
+# Optional: embed fonts you have permission to copy and share with the show.
+# Supply regular files (TrueType or OpenType, up to 16 MiB each).
+# dist/freemix-cli new late.freemix --newsroom --font News.ttf --font-bold NewsBold.ttf
+# Without --font-bold the regular file supplies all three weights.
 dist/freemix-cli status evening.freemix --json
 # In Studio, edit the lower third (input 5), ticker (6) and station name (7).
 # The station title includes a UTC clock. All titles start off air. Take them

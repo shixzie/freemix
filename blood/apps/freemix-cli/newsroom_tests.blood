@@ -102,3 +102,89 @@ test "newsroom: nothing is keyed, recorded, sent or opened from outside" {
     assert p.stream_targets.is_empty() && p.display_outputs.is_empty() && !p.live_lan.enabled
     assert !(p.recording_desired.any { on => on })
 }
+
+/// The one file it does not like is `bad`: with a fault the checker failed on it, without one the reader refused it.
+layer NewsroomTrial(bad: str, fault: Option<freemix.vetting.VetFault>): freemix.vetting.FileTrial {
+    fn inspect(word: str, bytes: [u8]) -> Result<freemix.vetting.VetReport, freemix.vetting.VetFault> {
+        let refused = word != "font" || bytes == std.bytes.of_str(bad).view_of()
+        if refused && fault is .Some(f) { return .Err(f) }
+        .Ok(freemix.vetting.VetReport { bytes: bytes.len(), unit: "glyphs", walked: if refused { 0 } else { 1 }, taken: !refused })
+    }
+    fn refuse(word: str, bytes: [u8]) -> Option<freemix.vetting.VetFault> { .None }
+    fn noted(word: str, place: str, mark: freemix.vetting.VetMark) -> bool { false }
+    fn note(word: str, place: str, mark: freemix.vetting.VetMark) {}
+}
+
+/// Whether the command failed and left no bundle.
+priv fn newsroom_font_refused(font: Option<str>, bold: Option<str>, newsroom: bool = true) -> bool
+    needs { freemix.vetting.FileTrial, std.sys.Fs } {
+    let failed = (try cmd_new("/out/no.freemix", "News", newsroom, font, bold)).is_err()
+    failed && (try std.sys.Fs.exists("/out")) is .Ok(false)
+}
+
+test "newsroom fonts: the checked bytes are in the bundle and every title uses them" {
+    provide { NewsroomTrial("bad", .None), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/fonts")?
+        std.sys.Fs.write_atomic("/fonts/a.ttf", b"regular face")?
+        std.sys.Fs.write_atomic("/fonts/b.ttf", b"bold face")?
+        for with_bold in [false, true] {
+            let root = if with_bold { "/two.freemix" } else { "/one.freemix" }
+            let bold: Option<str> = if with_bold { .Some("/fonts/b.ttf") } else { .None }
+            assert cmd_new(root, "News", true, .Some("/fonts/a.ttf"), bold)?.exit_code == 0
+            let p = load_session(root)?.project
+            for id in [NEWSROOM_LOWER_THIRD, NEWSROOM_TICKER, NEWSROOM_STATION] {
+                let saved = newsroom_saved(p, id) ?? freemix.model.TitleInput {}
+                let .Some(design) = saved.design else { assert false; return }
+                assert design.fonts.len() == 3
+                assert design.fonts[0].weight is .Regular && design.fonts[1].weight is .Medium && design.fonts[2].weight is .Bold
+                for font in design.fonts {
+                    assert font.family == NEWSROOM_FAMILY
+                    let text = if with_bold && font.weight is .Bold { "bold face" } else { "regular face" }
+                    let bytes = std.bytes.of_str(text)
+                    let hash = freemix.persistence.asset_digest(bytes.view_of())
+                    assert font.asset_uri == freemix.persistence.asset_ref_for_hash(hash, bytes.len())?.uri
+                    assert freemix.persistence.load_asset(root, hash)? == bytes
+                }
+                for element in design.elements { assert element.style.family == NEWSROOM_FAMILY }
+            }
+        }
+    }
+}
+
+test "newsroom fonts: a file that cannot be used leaves nothing behind" {
+    let faults: Vec<Option<freemix.vetting.VetFault>> = [.None, .Some(.Crashed), .Some(.TooSlow), .Some(.Busy), .Some(.NoChecker)]
+    for fault in faults {
+        provide { NewsroomTrial("bad", fault), std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/fonts/folder")?
+            std.sys.Fs.write_atomic("/fonts/good.ttf", b"good")?
+            std.sys.Fs.write_atomic("/fonts/bad.ttf", b"bad")?
+            std.sys.Fs.symlink("/fonts/good.ttf", "/fonts/link.ttf")?
+            for path in ["/fonts/bad.ttf", "/fonts/link.ttf", "/fonts/folder", "/fonts/missing.ttf"] {
+                assert newsroom_font_refused(.Some(path), .None)
+                assert newsroom_font_refused(.Some("/fonts/good.ttf"), .Some(path))
+            }
+            // A bold face alone, and a font for a show without titles.
+            assert newsroom_font_refused(.None, .Some("/fonts/good.ttf"))
+            assert newsroom_font_refused(.Some("/fonts/good.ttf"), .None, false)
+        }
+    }
+}
+
+test "newsroom fonts: sixteen mebibytes are taken and one byte more is not" {
+    provide { NewsroomTrial("bad", .None), std.sys.MemFs } {
+        let bytes: Vec<u8> = Vec.filled(NEWSROOM_FONT_BYTES, 7u8)
+        std.sys.Fs.write_atomic("/most.ttf", bytes)?
+        assert newsroom_font("/most.ttf")?.asset.size == NEWSROOM_FONT_BYTES
+        bytes.push(7)
+        std.sys.Fs.write_atomic("/over.ttf", bytes)?
+        assert newsroom_font_refused(.Some("/over.ttf"), .None)
+    }
+}
+
+test "newsroom fonts: a show made without one names none" {
+    let p = newsroom_project("News")?
+    for id in [NEWSROOM_LOWER_THIRD, NEWSROOM_TICKER, NEWSROOM_STATION] {
+        let saved = newsroom_saved(p, id) ?? freemix.model.TitleInput {}
+        assert saved.design is .Some(d) && d.fonts.is_empty() && !(d.elements.any { e => e.style.family == NEWSROOM_FAMILY })
+    }
+}

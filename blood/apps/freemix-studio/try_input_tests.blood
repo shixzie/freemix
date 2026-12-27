@@ -2,6 +2,7 @@ namespace freemix_studio_main
 
 layer TrialBad(fault: freemix.vetting.VetFault): freemix.vetting.FileTrial {
     fn refuse(word: str, bytes: [u8]) -> Option<freemix.vetting.VetFault> { .Some(fault) }
+    fn inspect(word: str, bytes: [u8]) -> Result<freemix.vetting.VetReport, freemix.vetting.VetFault> { .Err(fault) }
     fn noted(word: str, place: str, mark: freemix.vetting.VetMark) -> bool { false }
     fn note(word: str, place: str, mark: freemix.vetting.VetMark) {}
 }

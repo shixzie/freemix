@@ -82,7 +82,7 @@ pub enum CliInvocation {
     Keymap { call: KeymapCli }
     Ceiling { call: CeilingCli }
     DelayEstimate { call: DelayEstimateCli }
-    New { path: str, name: str, newsroom: bool }
+    New { path: str, name: str, newsroom: bool, font: Option<str>, font_bold: Option<str> }
     Status { path: str, json: bool }
     Routing { path: str, action: freemix.routing.Action, json: bool, expected: Option<u64>, key: Option<str>,
         following: Vec<freemix.protocol.BankCommand> }
