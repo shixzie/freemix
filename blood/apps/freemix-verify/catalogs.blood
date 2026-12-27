@@ -38,7 +38,7 @@ priv fn catalog_messages(root: str) -> Vec<freemix.catalog.CatalogMessage> needs
             let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
             let .Some(rows) = listed else { fail Invalid { detail: "cannot list ${dir}" } }
             for row in rows {
-                if !row.name.ends_with(".blood") || row.name.ends_with("_tests.blood") || row.name == "package.blood" || !row.name.starts_with(source.2) { continue }
+                if row.name == ".blood" || !row.name.ends_with(".blood") || row.name.ends_with("_tests.blood") || row.name == "package.blood" || !row.name.starts_with(source.2) { continue }
                 files.push(("${source.1}/${row.name}", read("${dir}/${row.name}")?))
             }
         }
