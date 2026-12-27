@@ -75,6 +75,23 @@ priv fn mixer_db(db: f32) -> str {
     "${sign}${magnitude / 10}.${magnitude % 10}"
 }
 
+priv fn mixer_channel_tiles(mut tiles: Vec<Tile>, desk: Desk, r: Rect, level: InputLevel, master: bool) {
+    let name = if master { "Master" } else if desk.status is .Some(status) {
+        input_name(status, level.input)
+    } else { "Input ${level.input}" }
+    let bg = if master { BUTTON } else { PANEL }
+    let peak = mixer_db(level.peak_dbfs)
+    let label = tile(box_at(r.x, r.y + r.h - 19.0, r.w, 19.0), .Idle,
+        name, "", bg, if level.muted { DIM } else { WHITE }, 11.0)
+    label.hint = "${name}   ·   RMS ${mixer_db(level.rms_dbfs)} dBFS   ·   Peak ${peak} dBFS"
+    tiles.push(move label)
+    let text = if level.muted { "Muted" } else if r.w < 66.0 { peak.clone() } else { "${peak} dB" }
+    let ink = if level.muted { DIM } else if level.peak_dbfs >= -1.0 { RED }
+        else if level.peak_dbfs >= -9.0 { GOLD } else { WHITE }
+    tiles.push(tile(box_at(r.x, r.y + 17.0, r.w, r.h - 36.0), .Idle, "", "", bg, ink, 10.0))
+    tiles.push(tile(box_at(r.x, r.y, r.w, 17.0), .Idle, text, "", bg, ink, 10.0))
+}
+
 priv fn mixer_strip(mut tiles: Vec<Tile>, desk: Desk, area: Rect) {
     let end = tiles.len() + MIXER_TILES
     if desk.work.active == .Switcher {
@@ -93,22 +110,7 @@ priv fn mixer_strip(mut tiles: Vec<Tile>, desk: Desk, area: Rect) {
         }
         for i in 0..rows.len() {
             let r = mixer_column(audio, i, rows.len())
-            let level = rows[i]
-            let master = i + 1 == rows.len()
-            let name = if master { "Master" } else if desk.status is .Some(status) {
-                input_name(status, level.input)
-            } else { "Input ${level.input}" }
-            let bg = if master { BUTTON } else { PANEL }
-            let peak = mixer_db(level.peak_dbfs)
-            let label = tile(box_at(r.x, r.y + r.h - 19.0, r.w, 19.0), .Idle,
-                name, "", bg, if level.muted { DIM } else { WHITE }, 11.0)
-            label.hint = "${name}   ·   RMS ${mixer_db(level.rms_dbfs)} dBFS   ·   Peak ${peak} dBFS"
-            tiles.push(move label)
-            let text = if level.muted { "Muted" } else if r.w < 66.0 { peak.clone() } else { "${peak} dB" }
-            let ink = if level.muted { DIM } else if level.peak_dbfs >= -1.0 { RED }
-                else if level.peak_dbfs >= -9.0 { GOLD } else { WHITE }
-            tiles.push(tile(box_at(r.x, r.y + 17.0, r.w, r.h - 36.0), .Idle, "", "", bg, ink, 10.0))
-            tiles.push(tile(box_at(r.x, r.y, r.w, 17.0), .Idle, text, "", bg, ink, 10.0))
+            mixer_channel_tiles(mut tiles, desk, r, rows[i], i + 1 == rows.len())
         }
     }
     while tiles.len() < end { tiles.push(blank()) }

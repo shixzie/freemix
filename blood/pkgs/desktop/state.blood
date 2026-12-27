@@ -141,6 +141,15 @@ priv fn confirmed(mut desk: Desk, action: Action, prompt: str) -> bool {
     false
 }
 
+priv fn overlay_command(status: freemix.api.ApiStatusView, channel: u8) -> Option<Command> {
+    for overlay in status.overlays {
+        if overlay.channel != channel { continue }
+        if overlay.active { return .Some(.Overlay(channel, .None)) }
+        if status.desired_preview > 0 { return .Some(.Overlay(channel, .Some(status.desired_preview))) }
+    }
+    .None
+}
+
 priv fn next_command(mut desk: Desk, action: Action) -> Option<Command> {
     match action {
         .Previous => {
@@ -214,16 +223,7 @@ priv fn next_command(mut desk: Desk, action: Action) -> Option<Command> {
             Command.Stream(on)
         },
         .Overlay(channel) => {
-            let found: Option<Command> = .None
-            for overlay in status.overlays {
-                if overlay.channel == channel {
-                    if overlay.active { found = .Some(.Overlay(channel, .None)) }
-                    else if status.desired_preview > 0 {
-                        found = .Some(.Overlay(channel, .Some(status.desired_preview)))
-                    }
-                }
-            }
-            let .Some(value) = found else { return .None }
+            let .Some(value) = overlay_command(status, channel) else { return .None }
             value
         },
         _ => return .None,

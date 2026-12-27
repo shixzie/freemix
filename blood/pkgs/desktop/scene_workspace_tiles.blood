@@ -1,6 +1,6 @@
 namespace freemix.desktop
 
-priv const SCENE_TILES: u64 = 80
+priv const SCENE_TILES: u64 = 87
 priv const SCENE_ACCENT: u64 = 0x508aff
 priv const SCENE_PICK: u64 = 0x314a70
 
@@ -61,8 +61,7 @@ priv fn scene_bar(mut tiles: Vec<Tile>, middle: Rect, work: SceneWorkspace) {
     let y = middle.y + middle.h - 36.0
     let end = middle.x + middle.w
     tiles.push(tile(box_at(middle.x, y, middle.w - 218.0, 34.0), .Idle, "Split layout   ·   Local draft", "", PANEL, WHITE, 12.0))
-    tiles.push(tile(box_at(end - 216.0, y, 86.0, 34.0), .Scene(.Guides),
-        if work.guides { "✓  Guides" } else { "Guides" }, "", if work.guides { SCENE_PICK } else { BUTTON }, WHITE, 11.0))
+    inspector_toggle(mut tiles, box_at(end - 216.0, y, 86.0, 34.0), "Guides", work.guides, .Scene(.Guides))
     let undo = work.undo.len() > 0
     let redo = work.redo.len() > 0
     tiles.push(tile(box_at(end - 128.0, y, 63.0, 34.0), if undo { .Scene(.Undo) } else { .Idle },
@@ -114,13 +113,11 @@ priv fn scene_label(mut tiles: Vec<Tile>, r: Rect, title: str) {
 }
 
 priv fn scene_stepper(mut tiles: Vec<Tile>, r: Rect, label: str, value: i32, less: SceneOp, more: SceneOp) {
-    tiles.push(tile(box_at(r.x, r.y, r.w - 62.0, r.h), .Idle, "${label}    ${value}", "", CANVAS, WHITE, 12.0))
-    let minus = tile(box_at(r.x + r.w - 60.0, r.y, 29.0, r.h), .Scene(less), "−", "", BUTTON, WHITE, 14.0)
-    minus.spoken = "Decrease ${label}"
-    tiles.push(move minus)
-    let plus = tile(box_at(r.x + r.w - 29.0, r.y, 29.0, r.h), .Scene(more), "+", "", BUTTON, WHITE, 14.0)
-    plus.spoken = "Increase ${label}"
-    tiles.push(move plus)
+    let name = studio_caption(box_at(r.x, r.y, 54.0, r.h), label, WHITE)
+    tiles.push(move name)
+    let start = tiles.len()
+    inspector_stepper(mut tiles, box_at(r.x + 54.0, r.y, r.w - 54.0, r.h), value.to_u64(), .Scene(less), .Scene(more))
+    for i in start..tiles.len() { tiles[i].spoken = "${label}, ${tiles[i].spoken}" }
 }
 
 priv fn scene_inspector(mut tiles: Vec<Tile>, r: Rect, layer: CanvasLayer, step: i32) {

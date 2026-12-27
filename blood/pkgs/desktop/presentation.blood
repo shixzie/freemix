@@ -123,6 +123,25 @@ priv fn mix_title(desk: Desk) -> str {
     "AUTO"
 }
 
+priv fn transport_output(desk: Desk, rect: Rect, record: bool) -> Tile {
+    let action: Action = if record { .Record } else { .Stream }
+    let on = desk.online && (match desk.status {
+        .Some(s) => if record { s.recording_active } else { s.streaming_active }
+        .None => false
+    })
+    let confirm = desk.confirm == .Some(action)
+    let title = if confirm { "Confirm" }
+        else if record { if on { "● REC" } else { "Record" } }
+        else if on { "● LIVE" } else { "Stream" }
+    let item = studio_tile(rect, action, title, if on || confirm { .Danger } else { .Button })
+    if confirm { item.ink = GOLD }
+    item
+}
+
+priv fn transport_style_index(style: u64) -> u64 {
+    match style { 0 => 0, 1 => 1, 5 => 2, _ => 3 }
+}
+
 priv fn transport_strip(mut tiles: Vec<Tile>, desk: Desk, r: Rect, editor: bool) {
     let first = tiles.len()
     let unit = r.w / 14.0
@@ -136,7 +155,7 @@ priv fn transport_strip(mut tiles: Vec<Tile>, desk: Desk, r: Rect, editor: bool)
         tiles.push(move cut)
         tiles.push(move mix)
         inspector_segments(mut tiles, box_at(r.x + unit * 2.5, y, unit * 3.1, r.h),
-            if desk.style == 5 { 2 } else if desk.style < 2 { desk.style } else { 3 },
+            transport_style_index(desk.style),
             ["Fade", "Wipe", "Merge"], [.TransitionStyle(0), .TransitionStyle(1), .TransitionStyle(5)])
         tiles.push(studio_tile(box_at(r.x + unit * 5.65, y, unit * 1.1, r.h), .Style, "${STYLE_NAMES[desk.style]} ⌄", .Field))
         tiles.push(studio_tile(box_at(r.x + unit * 6.8, y, unit * 1.32, r.h), .Speed, "${desk.speed} ms", .Field))
@@ -147,42 +166,25 @@ priv fn transport_strip(mut tiles: Vec<Tile>, desk: Desk, r: Rect, editor: bool)
         let black = desk.online && desk.status is .Some(s) && s.fade_to_black_active
         tiles.push(studio_tile(box_at(r.x + unit * 10.7, y, unit, r.h), .Black, if black { "BLACK" } else { "FTB" }, .Danger))
         for i in 0..2 {
-            let action: Action = if i == 0 { .Record } else { .Stream }
-            let on = desk.online && (match desk.status { .Some(s) => if i == 0 { s.recording_active } else { s.streaming_active }, .None => false })
-            let confirm = desk.confirm == .Some(action)
-            let title = if confirm { "Confirm" } else if i == 0 { if on { "● REC" } else { "Record" } } else if on { "● LIVE" } else { "Stream" }
             let rect = box_at(r.x + unit * (11.8 + 1.12 * i.to_f64()), y, unit * 1.08, r.h)
-            let item = studio_tile(rect, action, title, if on || confirm { .Danger } else { .Button })
-            if confirm { item.ink = GOLD }
-            tiles.push(move item)
+            tiles.push(transport_output(desk, rect, i == 0))
         }
     }
     while tiles.len() < first + 26 { tiles.push(blank()) }
 }
 
-// Coordinates are AppKit points, measured up from the content view's lower left.
-// The number and order of tiles never change, so painting can compare by index.
-priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
-    let tiles: Vec<Tile> = []
-    let w = area.w - 16.0
-    let half = (w - 8.0) / 2.0
-    let col = (w - 7.0 * 6.0) / 8.0
-    let h = area.h - TAB_HEIGHT
+priv fn monitor_placeholder(desk: Desk, program: bool) -> str {
+    let available = if program { desk.program_image } else { desk.preview_image }
+    if available { "" } else if desk.online { "Monitor unavailable" } else { "No signal" }
+}
+
+priv fn monitor_tiles(mut tiles: Vec<Tile>, desk: Desk, scene: Rect, editor: bool, half: f64, base: f64, h: f64) {
     let live = desk.online
-    let bank = bank_height(area.h)
-    let station = desk.work.active
-    let editor = station == .Editor && !desk.admin.open
-    let source = sources_y(area, station)
-    let nav = source + bank + 4.0
-    let transport = nav + 33.0
-    let base = if desk.admin.open { console_base(area) } else { transport + 37.0 }
-    let scene = box_at(8.0, transport, w, h - transport)
     for i in 0..2 {
         let program = i == 1
         let x = 8.0 + i.to_f64() * (half + 8.0)
         let accent = if !live { DIM } else if program { RED } else { GREEN }
-        let available = if program { desk.program_image } else { desk.preview_image }
-        let placeholder = if available { "" } else if live { "Monitor unavailable" } else { "No signal" }
+        let placeholder = monitor_placeholder(desk, program)
         if editor {
             let stage = if program { no_box() } else { scene_stage(scene) }
             tiles.push(tile(stage, .Idle, placeholder, "", 0x090a0c, DIM, 12.0))
@@ -196,11 +198,11 @@ priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
         tiles.push(studio_caption(box_at(x + 1.5, h - 30.0, half - 3.0 - CAPTION_BUTTONS, 28.5),
             "  ●  ${caption}   ·   ${bus_name(desk, program)}", accent, true))
     }
-    tiles.push(studio_caption(box_at(8.0, h + 7.0, 134.0, 28.0), " ◈  FreeMix Studio", WHITE, true))
-    tiles.push(studio_caption(box_at(8.0, 2.0, w * 0.40, 24.0), operating(desk), if live { WHITE } else { GOLD }))
-    tiles.push(studio_tile(box_at(w - 65.0, 2.0, 73.0, 24.0), .Refresh, if live { "Refresh" } else { "Retry" }, .Tab))
-    tiles.push(studio_tile(box_at(w - 136.0, 2.0, 68.0, 24.0), .Devices, "Devices", .Tab))
-    transport_strip(mut tiles, desk, box_at(8.0, transport, w, 28.0), editor)
+}
+
+priv fn source_tiles(mut tiles: Vec<Tile>, desk: Desk, w: f64, source: f64, bank: f64, nav: f64) {
+    let station = desk.work.active
+    let col = (w - 7.0 * 6.0) / 8.0
     let more = last_page(desk) > 0
     tiles.push(tile(box_at(8.0, nav, 36.0, 26.0), .Previous, "←", "", PANEL,
         if more && desk.page > 0 { WHITE } else { 0x4b5768 }, 12.0))
@@ -218,13 +220,42 @@ priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
         if desk.work.arranging { "ARRANGE   ·   Select two tools below to swap them, then choose Done. Keyboard shortcuts stay the same." }
         else if desk.look.sampler { sample_text(desk) } else if desk.look.check > 0 || desk.look.compare { check_text(desk) } else { work_caption(desk.work.active) },
         "", CANVAS, if desk.look.sampler || desk.look.check > 0 || desk.look.compare { WHITE } else { DIM }, 11.0))
+}
+
+priv fn footer_tiles(mut tiles: Vec<Tile>, desk: Desk, w: f64) {
     let footer = if desk.pending is .Some(command) && desk.now > desk.sent_at + 150_000_000 {
         "Sending ${describe(command)}…"
-    } else if desk.note.len > 0 { desk.note.clone() } else if live { "Ready" } else { "Controls resume when the daemon is back" }
+    } else if desk.note.len > 0 { desk.note.clone() } else if desk.online { "Ready" } else { "Controls resume when the daemon is back" }
     let ink = match desk.tone { .Quiet => DIM, .Good => GREEN, .Warn => GOLD, .Bad => RED }
     tiles.push(tile(box_at(10.0 + w * 0.40, 2.0, w * 0.60 - 322.0, 24.0), .Idle, footer, "", CANVAS, ink, 11.0))
     tiles.push(tile(box_at(w - 310.0, 2.0, 114.0, 24.0), .Idle, loudness(desk), "", CANVAS, DIM, 11.0))
     tiles.push(tile(box_at(w - 194.0, 2.0, 55.0, 24.0), .Clear, "Clear", "", PANEL, DIM, 11.0))
+}
+
+// Coordinates are AppKit points, measured up from the content view's lower left.
+// The number and order of tiles never change, so painting can compare by index.
+priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
+    let tiles: Vec<Tile> = []
+    let w = area.w - 16.0
+    let half = (w - 8.0) / 2.0
+    let h = area.h - TAB_HEIGHT
+    let live = desk.online
+    let bank = bank_height(area.h)
+    let station = desk.work.active
+    let editor = station == .Editor && !desk.admin.open
+    let source = sources_y(area, station)
+    let nav = source + bank + 4.0
+    let transport = nav + 33.0
+    let base = if desk.admin.open { console_base(area) } else { transport + 37.0 }
+    let scene = box_at(8.0, transport, w, h - transport)
+    monitor_tiles(mut tiles, desk, scene, editor, half, base, h)
+    tiles.push(studio_caption(box_at(8.0, h + 7.0, 134.0, 28.0), " ◈  FreeMix Studio", WHITE, true))
+    tiles.push(studio_caption(box_at(8.0, 2.0, w * 0.40, 24.0), operating(desk), if live { WHITE } else { GOLD }))
+    tiles.push(studio_tile(box_at(w - 65.0, 2.0, 73.0, 24.0), .Refresh, if live { "Refresh" } else { "Retry" }, .Tab))
+    tiles.push(studio_tile(box_at(w - 136.0, 2.0, 68.0, 24.0), .Devices, "Devices", .Tab))
+    transport_strip(mut tiles, desk, box_at(8.0, transport, w, 28.0), editor)
+    source_tiles(mut tiles, desk, w, source, bank, nav)
+    footer_tiles(mut tiles, desk, w)
     if editor { for _ in 0..4 { tiles.push(blank()) } } else {
         look_tiles(mut tiles, desk.look, false, 8.0 + half - 1.5, h - 30.0)
         look_tiles(mut tiles, desk.look, true, 16.0 + half * 2.0 - 1.5, h - 30.0)

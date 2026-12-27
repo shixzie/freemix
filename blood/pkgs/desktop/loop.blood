@@ -303,6 +303,67 @@ priv fn dispatch(mut desk: Desk, mut traffic: Traffic, lanes: Lanes, command: Op
     }
 }
 
+priv fn advance_admin(mut admin: Admin, mut shown_left: u64, rows: u64, now: u64) -> bool needs { AppKit } {
+    let changed = false
+    if admin.open {
+        // The code countdown changes without a network reply.
+        if offer(admin, now) is .Some(open) {
+            if open.1 != shown_left { changed = true }
+            shown_left = open.1
+        } else if shown_left > 0 {
+            shown_left = 0
+            admin.reveal = false
+            changed = true
+        }
+        if admin.confirm is .Some(_) && now >= admin.confirm_until {
+            admin.confirm = .None
+            tell(mut admin, .Quiet, "")
+            changed = true
+        }
+        clamp_page(mut admin, rows)
+    }
+    if admin.copy {
+        admin.copy = false
+        if pairing_link(admin) is .Some(link) {
+            let board = AppKit.pasteboard(AppKit.pasteboard_class())
+            let _ = AppKit.clear_pasteboard(board)
+            let ok = AppKit.put(board, ns(link), ns("public.utf8-plain-text"))
+            tell(mut admin, if ok { .Good } else { .Bad },
+                if ok { "Pairing link copied. Anyone with it can pair until it expires." } else { "Could not copy the link" })
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn schedule_requests(mut desk: Desk, mut traffic: Traffic, lanes: Lanes, reference: Reference, watching: bool, now: u64) {
+    if !traffic.polling && now >= traffic.poll_at {
+        if lanes.status.try_send(.Status(desk.role.len == 0)) is .Ok(_) { traffic.polling = true }
+    }
+    if wanted(mut desk.admin, now) is .Some(action) {
+        desk.admin.busy = lanes.devices.try_send(move action) is .Ok(_)
+    }
+    // A covered, hidden or minimized window keeps its tally but fetches no media.
+    if !watching { return }
+    ask(mut traffic.preview, lanes.preview, false, desk, reference, now)
+    ask(mut traffic.program, lanes.program, true, desk, reference, now)
+    if desk.online && !traffic.metering && now >= traffic.meter_at {
+        if lanes.audio.try_send(.Audio) is .Ok(_) { traffic.metering = true }
+    }
+}
+
+priv fn advance_trial(mut desk: Desk, mut traffic: Traffic, lanes: Lanes, trial: Trial, mut step: u64, elapsed: u64) -> bool {
+    let settled = desk.online && desk.pending is .None && desk.follow is .None && !traffic.sending
+    let listed = !desk.admin.open || !desk.admin.enabled || (desk.admin.gateway is .Some(_) && !desk.admin.busy)
+    if !settled || !listed || mixing(desk) { return false }
+    if step < trial.script.len() {
+        dispatch(mut desk, mut traffic, lanes, next_command(mut desk, trial.script[step]))
+        step += 1
+        return false
+    }
+    desk.preview_image && desk.program_image && traffic.meter_at > 0 && elapsed >= trial.hold
+}
+
 // Returns whether the desk went live and, offscreen, finished `trial`.
 priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, mut desk: Desk) -> bool
     needs { AppKit, std.sys.Clock } {
@@ -409,34 +470,7 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
             say(mut desk, .Quiet, "")
             changed = true
         }
-        if desk.admin.open {
-            // The code countdown changes without a network reply.
-            if offer(desk.admin, now) is .Some(open) {
-                if open.1 != shown_left { changed = true }
-                shown_left = open.1
-            } else if shown_left > 0 {
-                shown_left = 0
-                desk.admin.reveal = false
-                changed = true
-            }
-            if desk.admin.confirm is .Some(_) && now >= desk.admin.confirm_until {
-                desk.admin.confirm = .None
-                tell(mut desk.admin, .Quiet, "")
-                changed = true
-            }
-            clamp_page(mut desk.admin, rows)
-        }
-        if desk.admin.copy {
-            desk.admin.copy = false
-            if pairing_link(desk.admin) is .Some(link) {
-                let board = AppKit.pasteboard(AppKit.pasteboard_class())
-                let _ = AppKit.clear_pasteboard(board)
-                let ok = AppKit.put(board, ns(link), ns("public.utf8-plain-text"))
-                tell(mut desk.admin, if ok { .Good } else { .Bad },
-                    if ok { "Pairing link copied. Anyone with it can pair until it expires." } else { "Could not copy the link" })
-                changed = true
-            }
-        }
+        if advance_admin(mut desk.admin, mut shown_left, rows, now) { changed = true }
         if receive(mut desk, mut traffic, canvas, lanes, reference, now) { changed = true }
         if desk.follow is .Some(_) && desk.pending is .None {
             dispatch(mut desk, mut traffic, lanes, follow_up(mut desk))
@@ -490,31 +524,9 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         }
         AppKit.update(app)
 
-        // A covered, hidden or minimized window keeps its tally but fetches no media.
-        if !traffic.polling && now >= traffic.poll_at {
-            if lanes.status.try_send(.Status(desk.role.len == 0)) is .Ok(_) { traffic.polling = true }
-        }
-        if wanted(mut desk.admin, now) is .Some(action) {
-            desk.admin.busy = lanes.devices.try_send(move action) is .Ok(_)
-        }
-        if watching {
-            ask(mut traffic.preview, lanes.preview, false, desk, reference, now)
-            ask(mut traffic.program, lanes.program, true, desk, reference, now)
-            if desk.online && !traffic.metering && now >= traffic.meter_at {
-                if lanes.audio.try_send(.Audio) is .Ok(_) { traffic.metering = true }
-            }
-        }
+        schedule_requests(mut desk, mut traffic, lanes, reference, watching, now)
         if offscreen {
-            let settled = desk.online && desk.pending is .None && desk.follow is .None && !traffic.sending
-            let listed = !desk.admin.open || !desk.admin.enabled || (desk.admin.gateway is .Some(_) && !desk.admin.busy)
-            if settled && listed && !mixing(desk) {
-                if step < trial.script.len() {
-                    dispatch(mut desk, mut traffic, lanes, next_command(mut desk, trial.script[step]))
-                    step += 1
-                } else if desk.preview_image && desk.program_image && traffic.meter_at > 0 && now - started >= trial.hold {
-                    done = true
-                }
-            }
+            done = advance_trial(mut desk, mut traffic, lanes, trial, mut step, now - started)
             if done || now - started > trial.hold + 6_000 * MS { break }
         }
     }

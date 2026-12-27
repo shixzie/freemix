@@ -118,55 +118,62 @@ priv fn speak(item: Tile) -> str {
     if item.rect.w == 0.0 { "" } else if item.spoken.len > 0 { item.spoken.clone() } else if item.subtitle.len > 0 { "${item.title}, ${item.subtitle}" } else { item.title.clone() }
 }
 
+priv fn paint_caption(cell: Cell, item: Tile) needs { AppKit } {
+    let r = item.rect
+    if r.w < 6.0 || r.h == 0.0 || (item.title.is_empty() && item.subtitle.is_empty()) {
+        AppKit.text(cell.title, ns(""))
+        AppKit.text(cell.sub, ns(""))
+        return
+    }
+    if source_slot(item.action).is_some() && item.subtitle.len == 0 {
+        caption(cell.title, thumb_title(r, item.size), item.title, item.ink, item.size)
+        AppKit.text(cell.sub, ns(""))
+        return
+    }
+    let mid = r.y + r.h / 2.0
+    let shift = if item.subtitle.len > 0 { 9.0 } else { 0.0 }
+    let line = item.size + 5.0
+    caption(cell.title, box_at(r.x + 3.0, mid + shift - line / 2.0, r.w - 6.0, line),
+        item.title, item.ink, item.size, item.bold)
+    if item.subtitle.len > 0 {
+        caption(cell.sub, box_at(r.x + 2.0, mid - 20.0, r.w - 4.0, 15.0), item.subtitle, item.ink, 10.0)
+    } else {
+        AppKit.text(cell.sub, ns(""))
+    }
+}
+
+priv fn paint_cell(canvas: Surface, i: u64, item: Tile, before: Vec<Tile>) needs { AppKit } {
+    let cell = canvas.cells[i]
+    AppKit.frame(cell.back, item.rect)
+    AppKit.background(cell.back, rgb(item.bg))
+    if item.radius > 0.0 || (i < before.len() && before[i].radius > 0.0) {
+        AppKit.wants_layer(cell.back, true)
+        if AppKit.backing_layer(cell.back) is .Some(layer) {
+            AppKit.corner_radius(layer, item.radius)
+            AppKit.clip_layer(layer, true)
+        }
+    }
+    AppKit.align(cell.title, if item.left { 0 } else { 1 })
+    let spoken = speak(item)
+    AppKit.ax_element(cell.back, spoken.len > 0)
+    AppKit.ax_label(cell.back, ns(spoken))
+    if i >= before.len() || before[i].hint != item.hint {
+        // The labels cover the background, so each carries the tooltip.
+        let tip: Option<Obj> = if item.hint.len > 0 { .Some(ns(item.hint)) } else { .None }
+        AppKit.tip(cell.back, tip)
+        AppKit.tip(cell.title, tip)
+        if item.action is .Select(slot) && slot < 8 { AppKit.tip(canvas.thumbs[slot].picture, tip) }
+        AppKit.ax_help(cell.back, ns(item.hint))
+    }
+    AppKit.ax_role(cell.back, ns(if item.action == .Idle { "AXStaticText" } else { "AXButton" }))
+    paint_caption(cell, item)
+}
+
 // Only touch views whose contents changed. `before` is empty on the first paint.
 priv fn paint(root: Obj, canvas: Surface, before: Vec<Tile>, tiles: Vec<Tile>, look: Look, was: Look = Look {}) needs { AppKit } {
     for i in 0..tiles.len() {
-        let item = tiles[i]
-        if i < before.len() && same(before[i], item) { continue }
-        let cell = canvas.cells[i]
-        let r = item.rect
-        AppKit.frame(cell.back, r)
-        AppKit.background(cell.back, rgb(item.bg))
-        if item.radius > 0.0 || (i < before.len() && before[i].radius > 0.0) {
-            AppKit.wants_layer(cell.back, true)
-            if AppKit.backing_layer(cell.back) is .Some(layer) {
-                AppKit.corner_radius(layer, item.radius)
-                AppKit.clip_layer(layer, true)
-            }
-        }
-        AppKit.align(cell.title, if item.left { 0 } else { 1 })
-        let spoken = speak(item)
-        AppKit.ax_element(cell.back, spoken.len > 0)
-        AppKit.ax_label(cell.back, ns(spoken))
-        if i >= before.len() || before[i].hint != item.hint {
-            // The labels cover the background, so each carries the tooltip.
-            let tip: Option<Obj> = if item.hint.len > 0 { .Some(ns(item.hint)) } else { .None }
-            AppKit.tip(cell.back, tip)
-            AppKit.tip(cell.title, tip)
-            if item.action is .Select(slot) && slot < 8 { AppKit.tip(canvas.thumbs[slot].picture, tip) }
-            AppKit.ax_help(cell.back, ns(item.hint))
-        }
-        AppKit.ax_role(cell.back, ns(if item.action == .Idle { "AXStaticText" } else { "AXButton" }))
-        if r.w < 6.0 || r.h == 0.0 || (item.title.is_empty() && item.subtitle.is_empty()) {
-            AppKit.text(cell.title, ns(""))
-            AppKit.text(cell.sub, ns(""))
-            continue
-        }
-        if source_slot(item.action).is_some() && item.subtitle.len == 0 {
-            caption(cell.title, thumb_title(r, item.size), item.title, item.ink, item.size)
-            AppKit.text(cell.sub, ns(""))
-            continue
-        }
-        let mid = r.y + r.h / 2.0
-        let shift = if item.subtitle.len > 0 { 9.0 } else { 0.0 }
-        let line = item.size + 5.0
-        caption(cell.title, box_at(r.x + 3.0, mid + shift - line / 2.0, r.w - 6.0, line),
-            item.title, item.ink, item.size, item.bold)
-        if item.subtitle.len > 0 {
-            caption(cell.sub, box_at(r.x + 2.0, mid - 20.0, r.w - 4.0, 15.0), item.subtitle, item.ink, 10.0)
-        } else {
-            AppKit.text(cell.sub, ns(""))
-        }
+        if i < before.len() && same(before[i], tiles[i]) { continue }
+        paint_cell(canvas, i, tiles[i], before)
     }
     if before.len() > 0 && look == was && before[0].rect == tiles[0].rect && before[3].rect == tiles[3].rect { return }
     AppKit.frame(canvas.backdrop, AppKit.bounds(root))

@@ -71,8 +71,7 @@ priv fn wall_monitor(mut tiles: Vec<Tile>, desk: Desk, area: Rect, program: bool
         return
     }
     let picture = wall_picture(frame, prefs.labels)
-    let available = if program { desk.program_image } else { desk.preview_image }
-    let text = if available { "" } else if desk.online { "Monitor unavailable" } else { "No signal" }
+    let text = monitor_placeholder(desk, program)
     let accent = if !desk.online { DIM } else if program { RED } else { GREEN }
     tiles.push(tile(picture, .Idle, text, "", 0x06080c, DIM, 13.0))
     tiles.push(tile(frame, .Idle, "", "", accent, CANVAS, 13.0))
