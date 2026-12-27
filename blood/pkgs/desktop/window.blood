@@ -262,6 +262,13 @@ priv fn offscreen_setup() needs { AppKit } fails { DesktopError } {
     if event_action(win, mouse, tiles) != .Cut || event_action(win, press, tiles) != .Mix {
         fail DesktopError.DiagnosticFailed
     }
+    for pair in [("a", 12u16, Action.Idle), ("z", 13u16, .Idle), ("q", 0u16, .Quit), ("w", 6u16, .Quit), ("m", 41u16, .Minimize)] {
+        let letter = ns(pair.0)
+        let .Some(event) = AppKit.press(cls, 10, point, 0x100000, 0.0, number, .None, letter, letter, false, pair.1) else {
+            fail DesktopError.DiagnosticFailed
+        }
+        if event_action(win, event, tiles) != pair.2 { fail DesktopError.DiagnosticFailed }
+    }
     if AppKit.ax_label_of(canvas.cells[8].back) is .Some(spoken) {
         if !AppKit.equal(spoken, ns(speak(tiles[8]))) { fail DesktopError.DiagnosticFailed }
     } else { fail DesktopError.DiagnosticFailed }

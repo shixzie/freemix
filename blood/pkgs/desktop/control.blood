@@ -10,6 +10,8 @@ priv enum Action {
     Idle, Quit, Minimize, FullScreen, Hide, Refresh, Clear, Previous, Next, Speed, Style,
     Select(u64), Cut, Mix, Black, Record, Stream, Overlay(u8),
     // Only what this window shows. See look_action.
+    // CropAdjust only changes the Mapping tools. See workspace_action.
+    CropAdjust, CropMove(i64, i64), CropSize(i64), CropReset,
     Guides, GuideBus(bool), Crop(u64), CropNext, ActionSafe, TitleSafe, CenterMark, Fainter, Stronger,
     Scope(u64), ScopeNext, ScopeBus(bool), ScopeCycle(bool),
     Sampler, SampleBus(bool), SampleAt(bool, u64, u64), SampleMove(i64, i64),

@@ -166,6 +166,8 @@ priv struct OverlayBoardState {
     channel: u8 = 1
     // The input to take or to queue, or 0.
     input: u64 = 0
+    // Graphics requires a new pick even if the board found a fallback.
+    input_lost: bool = false
     // The output to assign or to take back, or 0.
     output: u64 = 0
     // The chosen place of the queue, from 0, and the input that was there.
@@ -269,7 +271,10 @@ priv fn ob_choose_channel(mut s: OverlayBoardState, channel: u8) {
 
 priv fn ob_choose_input(mut s: OverlayBoardState, input: u64) {
     let known = s.rows is .Some(rows) && rows.sources.any({ row => row.input.value == input })
-    if known { s.input = input }
+    if known {
+        s.input = input
+        s.input_lost = !(s.rows is .Some(rows) && rows.sources.any({ row => row.input.value == input && !row.closed }))
+    }
 }
 
 /// The project's outputs, or none while they are read.
@@ -388,6 +393,7 @@ priv fn ob_home(a: freemix.protocol.ServerIdentity, b: freemix.protocol.ServerId
 
 // Everything the server said, and all that was made of it.
 priv fn ob_blank(mut s: OverlayBoardState) {
+    if s.input != 0 { s.input_lost = true }
     s.rows = .None
     s.drafts = []
     s.input = 0
@@ -468,6 +474,10 @@ priv fn ob_follow_queue(mut s: OverlayBoardState) {
 }
 
 priv fn ob_follow(mut s: OverlayBoardState, rows: freemix.ui.OverlayDeskRows) {
+    if s.input != 0 && !s.input_lost {
+        let generation = ob_generation(s)
+        s.input_lost = !rows.sources.any({ row => row.input.value == s.input && !row.closed && generation == .Some(row.generation) })
+    }
     s.rows = .Some(rows.clone())
     if rows.channel == s.channel { ob_follow_queue(mut s) }
     if !rows.sources.any({ row => row.input.value == s.input }) {

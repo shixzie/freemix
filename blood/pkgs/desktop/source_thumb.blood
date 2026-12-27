@@ -26,29 +26,7 @@ priv fn thumb_title(r: Rect, size: f64) -> Rect {
     box_at(r.x + 3.0, r.y + (20.0 - line) / 2.0, r.w - 6.0, line)
 }
 
-// A monitor can briefly keep the previous picture after a take. Only the
-// tally that accompanied the displayed frame can identify its source.
-@derive(Copy, Eq)
-priv enum ThumbBus { Preview, Program, Blank }
-
-priv fn thumb_bus(desk: Desk, traffic: Traffic, slot: u64) -> ThumbBus {
-    if !desk.online || slot >= 8 || mixing(desk) { return .Blank }
-    let .Some(status) = desk.status else { return .Blank }
-    let index = desk.page * 8 + slot
-    if index >= status.inputs.len() { return .Blank }
-    let input = status.inputs[index]
-    if input.closed || input.preparing || input.offline is .Some(_) { return .Blank }
-    let tally = buses(desk)
-    if input.id == tally.program && desk.program_image && traffic.program.shown == tally
-        && desk.now < traffic.program.expires && !status.fade_to_black_active && status.fade_to_black_numerator == 0 {
-        return .Program
-    }
-    if input.id == tally.preview && desk.preview_image && traffic.preview.shown == tally
-        && desk.now < traffic.preview.expires {
-        return .Preview
-    }
-    .Blank
-}
+priv fn source_channel(page: u64, slot: u64) -> u64 { page * SHEET_PAGE + slot + 1 }
 
 @derive(Copy, Eq)
 priv struct ThumbState { rect: Rect, channel: u64, image: u64 }
@@ -73,13 +51,15 @@ priv fn draw_thumb(view: ThumbView, state: ThumbState, image: Option<Obj>, previ
     if image is .None && r.h >= 16.0 {
         let size = if r.h > 60.0 { 30.0 } else { r.h / 2.0 }
         let line = size + 6.0
-        caption(view.number, box_at(r.x, r.y + (r.h - line) / 2.0, r.w, line), "0${state.channel}", 0x515866, size)
+        caption(view.number, box_at(r.x, r.y + (r.h - line) / 2.0, r.w, line), wall_pair(state.channel), 0x515866, size)
     } else {
         AppKit.frame(view.number, no_box())
     }
 }
 
-priv fn paint_thumbs(canvas: Surface, desk: Desk, tiles: Vec<Tile>, traffic: Traffic, mut cache: ThumbCache) needs { AppKit } {
+// A tally identifies the selected input, but neither monitor certifies that
+// its pixels are free of overlays or grading. Only display input captures.
+priv fn paint_thumbs(thumbs: Vec<ThumbView>, desk: Desk, tiles: Vec<Tile>, mut cache: ThumbCache) needs { AppKit } {
     let visible: [Option<Rect>; 8] = [.None, .None, .None, .None, .None, .None, .None, .None]
     for item in tiles {
         if source_slot(item.action) is .Some(slot) && slot < 8 && item.subtitle.len == 0 {
@@ -89,11 +69,8 @@ priv fn paint_thumbs(canvas: Surface, desk: Desk, tiles: Vec<Tile>, traffic: Tra
     let pending = cache.bank.pending.take()
     for slot in 0..8 {
         let rect = visible[slot] ?? no_box()
-        let bus = if rect.w > 0.0 { thumb_bus(desk, traffic, slot) } else { ThumbBus.Blank }
-        let picture = canvas.thumbs[slot].picture
-        // Only leave a source expiry on a view that actually holds that source.
-        // Otherwise a withdrawn bus could be mistaken for its last still.
-        if bus != .Blank || rect.w == 0.0 || !desk.online {
+        let picture = thumbs[slot].picture
+        if rect.w == 0.0 || !desk.online || !source_available(cache.bank, slot) {
             cache.bank.expires[slot] = 0
         } else if !cache.bank.sheet.pending.is_empty() {
             sheet_install(mut cache.bank, slot, picture, desk.now)
@@ -103,14 +80,10 @@ priv fn paint_thumbs(canvas: Surface, desk: Desk, tiles: Vec<Tile>, traffic: Tra
             }
         }
         // NSImageView retains its image. Cache only identity, never a borrowed object.
-        let image: Option<Obj> = match bus {
-            .Program => AppKit.image_of(canvas.program),
-            .Preview => AppKit.image_of(canvas.preview),
-            .Blank => if cache.bank.expires[slot] > desk.now { AppKit.image_of(picture) } else { .None },
-        }
+        let image: Option<Obj> = if cache.bank.expires[slot] > desk.now { AppKit.image_of(picture) } else { .None }
         let raw = match image { .Some(obj) => obj.raw, .None => 0u64 }
-        let state = ThumbState { rect, channel: slot + 1, image: raw }
-        draw_thumb(canvas.thumbs[slot], state, image, cache.slots[slot])
+        let state = ThumbState { rect, channel: source_channel(desk.page, slot), image: raw }
+        draw_thumb(thumbs[slot], state, image, cache.slots[slot])
         cache.slots[slot] = .Some(state)
     }
     cache.bank.sheet.pending = []

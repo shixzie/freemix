@@ -89,6 +89,17 @@ test "overlay outro: a title that cannot play does not keep its channel up" {
     assert odk_quiet(mut still, 2, .Off { cut: false }) == "ok" && !still.switcher.overlays[1].active
 }
 
+test "overlay outro: releasing a looping title finishes once and preserves the next take's mode" {
+    for duration in [1u32, 20] {
+        let show = oot_show(if duration == 1 { .Cut } else { .Fade }, duration)
+        show.titles[0].runtime.set_mode(.Loop)
+        assert odk_quiet(mut show, 2, .Off { cut: false }) == "ok"
+        show = oot_ticks(show, 24)
+        assert !show.switcher.overlays[1].active && oot_state(show) == .OffAir
+        assert show.titles[0].runtime.playback.mode == .Loop
+    }
+}
+
 test "overlay outro: a title stays out until a longer fade has ended" {
     let show = oot_show(.Fade, 20)
     assert odk_quiet(mut show, 2, .Off { cut: false }) == "ok"

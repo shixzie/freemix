@@ -1,0 +1,108 @@
+namespace freemix.desktop
+
+// Use the Switcher mixer's reserved cells. The first eight are always the
+// arranged tools, even before a second tap makes the BPM pad actionable.
+priv fn performance_deck(mut tiles: Vec<Tile>, desk: Desk, area: Rect) {
+    let end = tiles.len() + MIXER_TILES
+    let step = (area.w + 6.0) / 8.0
+    let pad = (area.h * 0.36).floor()
+    for slot in 0..8 {
+        let r = box_at(area.x + step * slot.to_f64(), area.y, step - 6.0, pad)
+        let item = work_tool(desk, slot, r)
+        if desk.work.arranging {
+            item.hint = "Select two tools to exchange their positions."
+        } else if item.action == .TapTempo {
+            item.bg = 0x49377c
+            item.bold = true
+        } else if item.action == .Idle {
+            item.bg = PANEL
+            item.ink = DIM
+            item.spoken = "Tempo unmeasured"
+        } else if item.action == .UseBeat {
+            item.size = 14.0
+            item.bold = true
+            item.spoken = "${item.title}, set a one-beat transition"
+        } else if desk.work.order[slot] == desk.style {
+            item.spoken = "${item.title}, selected"
+        }
+        tiles.push(move item)
+    }
+    let y = area.y + pad + 5.0
+    let h = area.h - pad - 5.0
+    let header = box_at(area.x, y + h - 22.0, area.w, 22.0)
+    let preview = box_at(area.x, y, step * 3.0 - 6.0, h - 22.0)
+    let mix = box_at(area.x + step * 3.0, y, step * 2.0 - 6.0, h - 22.0)
+    let tempo = box_at(area.x + step * 5.0, y, step * 3.0 - 6.0, h - 22.0)
+    performance_headings(mut tiles, desk, header, preview, mix, tempo)
+    performance_preview(mut tiles, desk, preview)
+    let queued = desk.follow == .Some(.Mix)
+    let style = STYLE_NAMES[desk.style]
+    let summary = tile(mix, .Idle, "${style}   ·   ${desk.speed} ms", "", PANEL,
+        if queued { GOLD } else { WHITE }, if mix.w < 210.0 { 13.0 } else { 15.0 })
+    summary.bold = true
+    tiles.push(move summary)
+    performance_intervals(mut tiles, desk.work.tempo, tempo)
+    while tiles.len() < end { tiles.push(blank()) }
+}
+
+priv fn performance_headings(mut tiles: Vec<Tile>, desk: Desk, row: Rect, preview: Rect, mix: Rect, tempo: Rect) {
+    let look = desk.look
+    if desk.work.arranging || look.sampler || look.check > 0 || look.compare {
+        let message = if desk.work.arranging { "Arrange   ·   Select two tools below to swap, then choose Done." }
+            else if look.sampler { sample_text(desk) } else { check_text(desk) }
+        let note = studio_caption(row, message, if desk.work.arranging { GOLD } else { WHITE })
+        note.hint = message.clone()
+        tiles.push(move note)
+        tiles.push(blank())
+        tiles.push(blank())
+        return
+    }
+    let beat = desk.work.tempo.beat_ms
+    let help = if beat == 0 { "Tap twice to measure" }
+        else if desk.follow == .Some(.Mix) { "${beat} ms" }
+        else if desk.speed == beat { "One beat  ·  ${beat} ms" }
+        else { "Choose BPM for ${beat} ms" }
+    tiles.push(studio_caption(box_at(preview.x, row.y, preview.w, row.h), "  Preview inspector", DIM))
+    tiles.push(studio_caption(box_at(mix.x, row.y, mix.w, row.h),
+        if desk.follow == .Some(.Mix) { "  Queued transition" } else { "  Transition" }, DIM))
+    tiles.push(studio_caption(box_at(tempo.x, row.y, tempo.w, row.h), "  Tempo   ·   ${help}", DIM))
+}
+
+// Inspect the realized bus. A pending Preview command can name another input.
+priv fn performance_preview(mut tiles: Vec<Tile>, desk: Desk, r: Rect) {
+    let name = if desk.online { "No source" } else { "Offline" }
+    let detail = ""
+    let ink = DIM
+    if desk.online && desk.status is .Some(status) {
+        name = input_name(status, status.realized_preview)
+        for input in status.inputs {
+            if input.id != status.realized_preview { continue }
+            let state = if input.closed { "Closed" } else if input.offline.is_some() { "Offline" }
+                else if input.preparing { "Preparing" } else if input.paused { "Paused" }
+                else if input.movie { "Movie" } else { input.category.clone() }
+            detail = if state.is_empty() { "#${input.id}" } else { "#${input.id}  ·  ${state}" }
+            ink = if input.closed || input.offline.is_some() || input.preparing { GOLD } else { GREEN }
+            break
+        }
+    }
+    let split = (r.w * 0.58).floor()
+    let source = studio_caption(box_at(r.x, r.y, split, r.h), "  ${name}", ink, true)
+    source.hint = "${name}  ${detail}"
+    tiles.push(move source)
+    tiles.push(tile(box_at(r.x + split, r.y, r.w - split, r.h), .Idle, detail, "", PANEL, DIM, 11.0))
+}
+
+// Oldest to newest, right aligned. Each rail spans the same 0–2000 ms scale.
+priv fn performance_intervals(mut tiles: Vec<Tile>, tempo: TapTempo, r: Rect) {
+    for i in 0..4 {
+        let gap = tempo.intervals[(tempo.next + i) % 4]
+        let cell = inspector_cell(r, i, 4)
+        let value = if gap == 0 { "—" } else { "${(gap + MS / 2) / MS} ms" }
+        let ink = if gap == 0 { DIM } else if i == 3 { 0xc5afffu64 } else { WHITE }
+        tiles.push(tile(cell, .Idle, value, "", PANEL, ink, 11.0))
+        let rail = box_at(cell.x + 5.0, cell.y + 5.0, cell.w - 10.0, 3.0)
+        let right = rail.x + rail.w * gap.to_f64() / (2000 * MS).to_f64()
+        inspector_strip(mut tiles, rail, .Idle, rail.x, rail.x + rail.w, 3.0, BUTTON)
+        inspector_strip(mut tiles, rail, .Idle, rail.x, right, 3.0, 0xa384ff)
+    }
+}

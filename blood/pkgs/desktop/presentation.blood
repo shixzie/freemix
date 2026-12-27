@@ -57,7 +57,8 @@ priv fn same(a: Tile, b: Tile) -> bool {
 }
 
 priv fn bank_tile(desk: Desk, slot: u64, rect: Rect) -> Tile {
-    let index = desk.page * 8 + slot
+    let channel = source_channel(desk.page, slot)
+    let index = channel - 1
     if desk.status is .Some(status) {
         if index < status.inputs.len() {
             let item = status.inputs[index]
@@ -69,14 +70,14 @@ priv fn bank_tile(desk: Desk, slot: u64, rect: Rect) -> Tile {
             let detail = if disabled { "OFFLINE" } else { tally }
             let color = if disabled || !desk.online { DIM } else if pgm { RED } else if pvw { GREEN } else { WHITE }
             let bg = if pgm { 0x482129u64 } else if pvw { 0x15392fu64 } else { PANEL }
-            let card = tile(rect, .Select(slot), "0${slot + 1}  ${item.name}", "", bg, color, 11.0)
-            card.spoken = "${slot + 1}, ${item.name}, ${detail}"
+            let card = tile(rect, .Select(slot), "${wall_pair(channel)}  ${item.name}", "", bg, color, 11.0)
+            card.spoken = "${channel}, ${item.name}, ${detail}"
             card.hint = card.spoken.clone()
             card.left = true
             return card
         }
     }
-    tile(rect, .Idle, "0${slot + 1}", "", PANEL, 0x767b82, 12.0)
+    tile(rect, .Idle, wall_pair(channel), "", PANEL, 0x767b82, 12.0)
 }
 
 priv fn overlay_tile(desk: Desk, channel: u8, rect: Rect) -> Tile {
@@ -105,7 +106,7 @@ priv fn mixer_rect(area: Rect) -> Rect {
 }
 
 priv fn sources_y(area: Rect, station: Station) -> f64 {
-    if station == .Switcher { 36.0 + mixer_rect(area).h } else { 94.0 }
+    if station == .Switcher || station == .Vj { 36.0 + mixer_rect(area).h } else { 94.0 }
 }
 
 priv fn console_base(area: Rect) -> f64 {
@@ -213,13 +214,33 @@ priv fn source_tiles(mut tiles: Vec<Tile>, desk: Desk, w: f64, source: f64, bank
     for slot in 0..8 {
         let cx = 8.0 + slot.to_f64() * (col + 6.0)
         tiles.push(bank_tile(desk, slot, box_at(cx, source, col, bank)))
-        tiles.push(if station == .Switcher { blank() } else { work_tool(desk, slot, box_at(cx, 31.0, col, 33.0)) })
+        tiles.push(if station == .Switcher || station == .Vj { blank() } else { work_tool(desk, slot, box_at(cx, 31.0, col, 33.0)) })
     }
-    let info = if station == .Switcher { no_box() } else { box_at(8.0, 68.0, w, 22.0) }
+    let info = if station == .Switcher || station == .Vj { no_box() } else { box_at(8.0, 68.0, w, 22.0) }
+    if framing_available(desk) { info.w -= 132.0 }
     tiles.push(tile(info, .Idle,
         if desk.work.arranging { "ARRANGE   ·   Select two tools below to swap them, then choose Done. Keyboard shortcuts stay the same." }
+        else if desk.work.adjusting { framing_text(desk.look) }
         else if desk.look.sampler { sample_text(desk) } else if desk.look.check > 0 || desk.look.compare { check_text(desk) } else { work_caption(desk.work.active) },
-        "", CANVAS, if desk.look.sampler || desk.look.check > 0 || desk.look.compare { WHITE } else { DIM }, 11.0))
+        "", CANVAS, if desk.work.adjusting || desk.look.sampler || desk.look.check > 0 || desk.look.compare { WHITE } else { DIM }, 11.0))
+}
+
+priv fn monitor_readout(desk: Desk, rect: Rect) -> Tile {
+    let look = desk.look
+    let bus = if (if look.sampler { look.sample_program } else { look.check_program }) { "PGM" } else { "PVW" }
+    let text = if look.sampler {
+        if desk.sample is .Some(s) && s.program == look.sample_program {
+            "${bus}  R ${s.red}  G ${s.green}  B ${s.blue}  Y ${s.luma}%"
+        } else { sample_text(desk) }
+    } else {
+        let mode = match look.check { 1 => "Mono", 2 => "Exposure", 3 => "Clipping", _ => "" }
+        let split = if look.compare { "Reference | Live" } else { "" }
+        "${bus}  ${mode}  ${split}"
+    }
+    let item = studio_caption(rect, text, WHITE)
+    item.hint = if look.sampler { sample_text(desk) } else { check_text(desk) }
+    item.spoken = item.hint.clone()
+    item
 }
 
 priv fn footer_tiles(mut tiles: Vec<Tile>, desk: Desk, w: f64) {
@@ -237,7 +258,6 @@ priv fn footer_tiles(mut tiles: Vec<Tile>, desk: Desk, w: f64) {
 priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
     let tiles: Vec<Tile> = []
     let w = area.w - 16.0
-    let half = (w - 8.0) / 2.0
     let h = area.h - TAB_HEIGHT
     let live = desk.online
     let bank = bank_height(area.h)
@@ -248,12 +268,19 @@ priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
     let transport = nav + 33.0
     let base = if desk.admin.open { console_base(area) } else { transport + 37.0 }
     let scene = box_at(8.0, transport, w, h - transport)
+    let half = (color_monitor_width(desk, w, h - base) - 8.0) / 2.0
     monitor_tiles(mut tiles, desk, scene, editor, half, base, h)
     let brand = box_at(8.0, h + 7.0, 134.0, 28.0)
     if station == .Wall && desk.work.wall_locked && desk.admin.open {
         tiles.push(studio_tile(brand, .Wall(.Lock), "Locked  ·  Unlock", .Selected))
     } else { tiles.push(studio_caption(brand, " ◈  FreeMix Studio", WHITE, true)) }
-    tiles.push(studio_caption(box_at(8.0, 2.0, w * 0.40, 24.0), operating(desk), if live { WHITE } else { GOLD }))
+    let status_box = box_at(8.0, 2.0, w * 0.40, 24.0)
+    if station == .Switcher && live && (desk.look.sampler || desk.look.check > 0 || desk.look.compare) {
+        let reading = monitor_readout(desk, status_box)
+        if !can_control(desk) { reading.title.push("  ·  VIEW ONLY") }
+        reading.hint.push("   ·   ${operating(desk)}")
+        tiles.push(move reading)
+    } else { tiles.push(studio_caption(status_box, operating(desk), if live { WHITE } else { GOLD })) }
     tiles.push(studio_tile(box_at(w - 65.0, 2.0, 73.0, 24.0), .Refresh, if live { "Refresh" } else { "Retry" }, .Tab))
     tiles.push(studio_tile(box_at(w - 136.0, 2.0, 68.0, 24.0), .Devices, "Devices", .Tab))
     transport_strip(mut tiles, desk, box_at(8.0, transport, w, 28.0), editor)
@@ -263,18 +290,34 @@ priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
         look_tiles(mut tiles, desk.look, false, 8.0 + half - 1.5, h - 30.0)
         look_tiles(mut tiles, desk.look, true, 16.0 + half * 2.0 - 1.5, h - 30.0)
     }
+    let checks = tiles.len()
     check_tiles(mut tiles, desk, w + 8.0, nav)
+    if station == .Color { color_reference_buttons(mut tiles, desk, checks) }
     while tiles.len() < WALL_TILES + 1 { tiles.push(blank()) }
     if station == .Wall && !desk.admin.open { wall_replace(mut tiles, desk, area) }
     work_tabs(mut tiles, desk.work, w, h)
-    mixer_strip(mut tiles, desk, mixer_rect(area))
+    if station == .Vj { performance_deck(mut tiles, desk, mixer_rect(area)) }
+    else { mixer_strip(mut tiles, desk, mixer_rect(area)) }
     if editor { scene_tools(mut tiles, desk, scene) }
+    else if station == .Color { color_tools(mut tiles, desk, box_at(8.0, base, w, h - base)) }
     else { for _ in 0..SCENE_TILES { tiles.push(blank()) } }
+    if framing_available(desk) {
+        let slot = tiles.len() - SCENE_TILES
+        let tool = studio_tile(box_at(w + 8.0 - 126.0, 68.0, 126.0, 22.0), .CropAdjust, "Adjust crop", .Button)
+        tool.spoken = "Adjust crop position and size"
+        tool.hint = "Move or resize the crop on the monitors. Outputs stay unchanged."
+        tiles[slot] = move tool
+    }
     panel_layout(mut tiles, desk, area)
     if desk.graphics_open && desk.graphics is .Some(view) {
         graphics_layout(mut tiles, desk, area, view)
     } else if desk.graphics.is_some() && station == .Switcher && !desk.admin.open {
-        tiles[6] = studio_tile(brand, .GraphicsOpen, "Graphics  ›", .Button)
+        if desk.pending.is_some() {
+            tiles[6] = studio_caption(brand, "Graphics  ·  Wait", DIM)
+            tiles[6].hint = "Graphics becomes available after the switcher answers."
+        } else {
+            tiles[6] = studio_tile(brand, .GraphicsOpen, "Graphics  ›", .Button)
+        }
     }
     tiles
 }

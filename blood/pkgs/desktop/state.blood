@@ -326,10 +326,8 @@ priv fn shortcut(code: u16, flags: u64, repeated: bool) -> Action {
         if code == 47 { return .SplitMove(200) }
     }
     if repeated { return .Idle }
-    if flags & 0x100000 != 0 {
-        if flags & 0x40000 != 0 { return if code == 3 { Action.FullScreen } else { Action.Idle } }
-        return match code { 12 | 13 => .Quit, 2 => .Devices, 46 => .Minimize, 4 => .Hide, _ => .Idle }
-    }
+    // Command shortcuts require the layout's characters, handled in event_action.
+    if flags & 0x100000 != 0 { return .Idle }
     if flags & 0xc0000 != 0 { return .Idle }
     let slot: u64 = match code {
         18 | 83 => 0, 19 | 84 => 1, 20 | 85 => 2, 21 | 86 => 3,

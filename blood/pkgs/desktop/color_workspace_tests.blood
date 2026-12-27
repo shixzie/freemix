@@ -1,0 +1,214 @@
+namespace freemix.desktop
+
+priv fn color_desk() -> Desk {
+    let desk = online(8)
+    let _ = workspace_action(mut desk, .Workspace(.Color))
+    desk
+}
+
+priv fn color_actions(desk: Desk, area: Rect) -> Vec<Action> {
+    let tiles: Vec<Tile> = []
+    color_tools(mut tiles, desk, area)
+    let found: Vec<Action> = []
+    for item in tiles { if item.action != .Idle && !found.contains(item.action) { found.push(item.action) } }
+    found
+}
+
+test "color inspector: fixed slots, only on Color, every visible target reachable" {
+    for area in [box_at(8.0, 246.4, 784.0, 271.6), box_at(8.0, 280.0, 1164.0, 430.0), box_at(8.0, 300.0, 2544.0, 1000.0)] {
+        for on in [false, true] {
+            let desk = color_desk()
+            desk.preview_image = on
+            desk.look.sampler = on
+            desk.look.sample_program = false
+            desk.look.compare = on
+            if on {
+                desk.held = "Preview Camera 2"
+                desk.sample = .Some(Sample { program: false, x: 4, y: 2, width: 8, height: 4, red: 255, green: 16, blue: 1, luma: 30 })
+            }
+            let tiles: Vec<Tile> = [blank()]
+            color_tools(mut tiles, desk, area)
+            assert tiles.len() == 1 + SCENE_TILES
+            let panel = color_panel(desk, area)
+            assert panel.x >= area.x + color_monitor_width(desk, area.w, area.h)
+            for i in 1..tiles.len() {
+                let r = tiles[i].rect
+                if r.w == 0.0 || r.h == 0.0 { continue }
+                assert r.x >= panel.x && r.x + r.w <= panel.x + panel.w + 0.001
+                assert r.y >= panel.y && r.y + r.h <= panel.y + panel.h + 0.001
+                if !tiles[i].title.is_empty() { assert r.h >= tiles[i].size + 5.0 }
+                if tiles[i].action == .Idle { continue }
+                assert hit(tiles, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }) == tiles[i].action
+                assert tiles[i].hint.contains(" / ")
+            }
+        }
+    }
+    let area = box_at(8.0, 246.4, 784.0, 271.6)
+    let desk = color_desk()
+    desk.admin.open = true
+    assert color_actions(desk, area).len() == 0 && color_monitor_width(desk, 784.0, 271.6) == 784.0
+    desk.admin.open = false
+    desk.graphics_open = true
+    assert color_actions(desk, area).is_empty()
+    desk.graphics_open = false
+    assert color_actions(desk, box_at(8.0, 246.4, 784.0, 260.0)).is_empty()
+    assert color_actions(desk, box_at(8.0, 246.4, 700.0, 271.6)).len() == 0
+    for station in [Station.Switcher, .Editor, .Wall, .Vj, .Mapping] {
+        let _ = workspace_action(mut desk, .Workspace(station))
+        assert color_actions(desk, area).len() == 0 && color_monitor_width(desk, 784.0, 271.6) == 784.0
+    }
+}
+
+test "color inspector: controls appear only while they can act, and never send a command" {
+    let area = box_at(8.0, 280.0, 1164.0, 430.0)
+    let desk = color_desk()
+    let idle = color_actions(desk, area)
+    for action in [Action.Compare, .GrabChecked, .DropReference, .SampleMove(100, 0), .SplitAt(5_000), .SplitMove(200)] {
+        assert !idle.contains(action)
+    }
+    for kind in 0..5 { assert idle.contains(.Scope(kind)) }
+    let traffic = pictures_on()
+    let reference = Reference {}
+    desk.preview_image = true
+    assert color_actions(desk, area).contains(.Compare)
+    assert compare_action(mut desk, mut reference, traffic, .Compare) && desk.look.compare
+    assert look_action(mut desk.look, .SampleBus(false)) && desk.look.sampler
+    let active = color_actions(desk, area)
+    for action in [Action.DropReference, .GrabChecked, .SampleMove(-100, 0), .SampleMove(0, 100), .SplitAt(7_500), .SplitMove(-200)] {
+        assert active.contains(action)
+    }
+    for action in active {
+        assert next_command(mut desk, action) is .None && desk.pending is .None
+        let look = desk.look
+        let owned = look_action(mut look, action)
+        assert owned || (action is .Compare | .GrabChecked | .DropReference)
+    }
+    // A limit removes the button that would do nothing.
+    desk.look.split = 10_000
+    desk.look.sample_x = 0
+    desk.look.sample_y = 9_999
+    let ends = color_actions(desk, area)
+    assert !ends.contains(.SplitMove(200)) && ends.contains(.SplitMove(-200))
+    assert !ends.contains(.SampleMove(0, 100)) && ends.contains(.SampleMove(0, -100))
+    assert !ends.contains(.SampleMove(-100, 0)) && ends.contains(.SampleMove(100, 0))
+}
+
+test "color inspector: the reading belongs to the sampled monitor" {
+    let area = box_at(8.0, 280.0, 1164.0, 430.0)
+    let desk = color_desk()
+    desk.look.sampler = true
+    desk.look.sample_program = false
+    desk.preview_image = true
+    desk.program_image = true
+    desk.sample = .Some(Sample { program: false, x: 4, y: 2, width: 8, height: 4, red: 255, green: 16, blue: 1, luma: 30 })
+    for state in 0..3 {
+        desk.look.sample_program = state == 1
+        if state == 2 { desk.look.sample_x = 0 }
+        let tiles: Vec<Tile> = []
+        color_tools(mut tiles, desk, area)
+        let read = false
+        let swatch = false
+        let waiting = false
+        for item in tiles {
+            if item.title == "#FF1001   Y 30 %" { read = true }
+            if item.bg == 0xff1001 { swatch = true }
+            if item.title == "Reading…" { waiting = true }
+        }
+        assert read == (state == 0) && swatch == read && waiting == !read
+    }
+}
+
+test "color inspector: the window keeps its slots, tool row and arrangement" {
+    for size in [Size { w: 800.0, h: 560.0 }, Size { w: 1180.0, h: 760.0 }, Size { w: 2560.0, h: 1440.0 }] {
+        let area = box_at(0.0, 0.0, size.w, size.h)
+        let desk = online(8)
+        let count = layout(desk, area).len()
+        let _ = workspace_action(mut desk, .Workspace(.Color))
+        let tiles = layout(desk, area)
+        assert tiles.len() == count && tiles[0].rect.w > 0.0 && tiles[3].rect.w == tiles[0].rect.w
+        let start = count - PANEL_TILES - SCENE_TILES
+        assert tiles[start].rect.w > 0.0 && tiles[3].rect.x + tiles[3].rect.w < tiles[start].rect.x
+        let col = (size.w - 16.0 - 42.0) / 8.0
+        for slot in 0..8 {
+            let at = Point { x: 8.0 + slot.to_f64() * (col + 6.0) + col / 2.0, y: 47.0 }
+            assert hit(tiles, at) == station_tool(desk, slot, no_box()).action
+        }
+        let _ = workspace_action(mut desk, .Arrange)
+        let arranged = layout(desk, area)
+        assert hit(arranged, Point { x: 8.0 + col / 2.0, y: 47.0 }) == .SwapTool(.Color, 0)
+    }
+}
+
+test "color inspector: signal loss disables both grab targets and leaves an escape from compare" {
+    let desk = color_desk()
+    desk.program_image = true
+    desk.look.sample_program = false
+    desk.look.sampler = true
+    desk.held = "Preview Camera 2"
+    let area = box_at(0.0, 0.0, 800.0, 560.0)
+    for comparing in [false, true] {
+        desk.look.compare = comparing
+        let tiles = layout(desk, area)
+        let grabs = 0u64
+        let can_stop = false
+        let can_forget = false
+        for item in tiles {
+            assert item.action != .GrabChecked
+            assert !(item.action is .SampleMove(_, _) | .SplitMove(_) | .SplitAt(_))
+            if item.title == "Grab" || item.title == "Grab  K" {
+                assert item.action == .Idle && item.ink == DIM && speak(item).contains("unavailable")
+                let r = item.rect
+                assert hit(tiles, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }) == .Idle
+                grabs += 1
+            }
+            if item.action == .Compare { can_stop = true }
+            if item.action == .DropReference { can_forget = true }
+        }
+        assert grabs == 2 && can_stop == comparing && can_forget
+    }
+}
+
+test "color inspector: VJ deck and Mapping adjustment keep their slots across tab switches" {
+    let desk = color_desk()
+    desk.preview_image = true
+    desk.look.scope = 4
+    desk.look.sampler = true
+    desk.look.sample_program = false
+    desk.look.compare = true
+    desk.held = "Preview Camera 2"
+    let area = box_at(0.0, 0.0, 800.0, 560.0)
+    let color = layout(desk, area)
+    let start = color.len() - PANEL_TILES - SCENE_TILES
+    let panel = color[start].rect
+    assert panel.w == 196.0 && panel.x + panel.w == 792.0
+    assert color[1].rect.w == 286.0 && color[4].rect.x + color[4].rect.w + COLOR_GAP == panel.x
+    for i in start..(start + SCENE_TILES) {
+        let item = color[i]
+        let r = item.rect
+        if item.action == .Idle || r.w == 0.0 { continue }
+        assert hit(color, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }) == item.action
+    }
+    for station in [Station.Vj, .Mapping] {
+        assert workspace_action(mut desk, .Workspace(station))
+        let tiles = layout(desk, area)
+        assert tiles.len() == color.len() && tiles[1].rect.w == 388.0
+        let target: Action = if station == .Vj { .TapTempo } else { .CropAdjust }
+        let found = false
+        for item in tiles {
+            if item.action == target {
+                let r = item.rect
+                assert hit(tiles, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }) == target
+                found = true
+            }
+        }
+        assert found
+        if station == .Mapping {
+            assert tiles[start].action == .CropAdjust
+            assert workspace_action(mut desk, .CropAdjust) && desk.work.adjusting
+        } else { assert tiles[start].rect.w == 0.0 }
+        assert workspace_action(mut desk, .Workspace(.Color))
+        assert !desk.work.adjusting && desk.look.scope == 4 && desk.look.sampler && desk.look.compare
+        let back = layout(desk, area)
+        for i in start..(start + SCENE_TILES) { assert same(back[i], color[i]) }
+    }
+}

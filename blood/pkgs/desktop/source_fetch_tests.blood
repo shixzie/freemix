@@ -4,18 +4,17 @@ test "source tick queues just one visible input and drains a hidden window's rep
     let desk = online(4)
     let lane = source_lane()
     let cache = ThumbCache {}
-    let traffic = Traffic { preview: Feed {}, program: Feed {} }
     let card = tile(box_at(0.0, 0.0, 100.0, 90.0), .Select(3), "Camera", "", PANEL, WHITE, 11.0)
     let tiles: Vec<Tile> = [card]
-    source_tick(desk, tiles, traffic, true, lane, mut cache)
+    source_tick(desk, tiles, true, lane, mut cache)
     let request = lane.jobs.try_recv()
     let passed = false
     if request is .Ok(job) {
         desk.now += 1_000 * MS
-        source_tick(desk, tiles, traffic, true, lane, mut cache)
+        source_tick(desk, tiles, true, lane, mut cache)
         let empty = lane.jobs.try_recv() is .Err(_)
         let sent = lane.replies.try_send(SourceReply { job, finished: desk.now, png: pixel() }) is .Ok(_)
-        source_tick(desk, tiles, traffic, false, lane, mut cache)
+        source_tick(desk, tiles, false, lane, mut cache)
         passed = job.slot == 3 && job.id == 44 && empty && sent && !cache.bank.busy && cache.bank.pending is .None
     }
     lane.jobs.close()
@@ -33,29 +32,23 @@ test "source worker shrinks large frames before delivery and refuses bad pixels"
     assert source_small(b"bad").len() == 0
 }
 
-test "source bank skips live, closed and invisible slots and spaces even failed requests" {
+test "source bank skips closed and invisible slots and spaces even failed requests" {
     let desk = online(8)
-    desk.preview_image = true
-    desk.program_image = true
-    let traffic = Traffic {
-        preview: Feed { shown: buses(desk), expires: STALE },
-        program: Feed { shown: buses(desk), expires: STALE },
-    }
     let visible = [true,true,true,false,true,true,true,true]
-    let bank = SourceBank {}
+    let bank = SourceBank { cursor: 2 }
     source_sync(mut bank, desk, false)
-    assert source_next(bank, desk, traffic, visible) is .None
+    assert source_next(bank, desk, visible) is .None
     source_sync(mut bank, desk, true)
-    let .Some(job) = source_next(bank, desk, traffic, visible) else { return assert false }
+    let .Some(job) = source_next(bank, desk, visible) else { return assert false }
     assert job.slot == 4 && job.id == 45
     bank.busy = true
     bank.cursor = 5
-    assert source_next(bank, desk, traffic, visible) is .None
+    assert source_next(bank, desk, visible) is .None
     source_accept(mut bank, SourceReply { job, finished: 100 * MS, png: [] }, 101 * MS)
     desk.now = 350 * MS - 1
-    assert source_next(bank, desk, traffic, visible) is .None
+    assert source_next(bank, desk, visible) is .None
     desk.now += 1
-    let .Some(next) = source_next(bank, desk, traffic, visible) else { return assert false }
+    let .Some(next) = source_next(bank, desk, visible) else { return assert false }
     assert next.slot == 5 && next.id == 46
 }
 
@@ -76,11 +69,12 @@ test "source bank discards outstanding replies across page, connection, show and
         if change == 5 { status.revision += 1 }
         desk.status = .Some(move status)
         source_sync(mut bank, desk, change != 6)
-        assert bank.expires[0] == 0 && bank.busy
+        let expected = if change == 5 { 500u64 } else { 0 }
+        assert bank.expires[0] == expected && bank.busy
         desk = online(10)
         source_sync(mut bank, desk, true)
         source_accept(mut bank, SourceReply { job, finished: 100, png: pixel() }, 101)
-        assert bank.pending is .None && !bank.busy
+        assert bank.pending is .None && !bank.busy && bank.expires[0] == 0
     }
 }
 

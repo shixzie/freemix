@@ -1,5 +1,21 @@
 namespace freemix.desktop
 
+test "graphics window: pending switcher work disables entry and Escape clears queued work through Devices" {
+    let desk = online(8)
+    desk.graphics = .Some(graphics_layout_fixture())
+    let area = box_at(0.0, 0.0, 1180.0, 760.0)
+    assert layout(desk, area)[6].action == .GraphicsOpen
+    desk.pending = .Some(.Preview(43))
+    assert layout(desk, area)[6].action == .Idle
+    desk.admin.open = true
+    desk.follow = .Some(.Mix)
+    desk.confirm = .Some(.Record)
+    desk.confirm_command = .Some(.Record(true))
+    assert window_panel_action(mut desk, .Clear, 4)
+    assert desk.follow.is_none() && desk.confirm.is_none() && desk.confirm_command.is_none()
+    assert !desk.admin.open && desk.pending == .Some(.Preview(43))
+}
+
 test "graphics window: menu and shortcut actions cannot take the preview or toggle a key" {
     for action in [Action.Cut, .Mix, .Black, .Select(0), .Record, .Stream, .Devices, .RecallView, .Workspace(.Wall)] {
         assert !graphics_allows(action)

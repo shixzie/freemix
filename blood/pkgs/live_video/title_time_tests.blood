@@ -1,0 +1,81 @@
+namespace freemix.live_video
+
+priv fn timed_tag() -> freemix.titles.TitleRuntime fails { freemix.titles.InstantiateError } {
+    let tag = animated_tag()?
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "Time", 64, 54, freemix.titles.COLOR_TRANSPARENT)
+    template.animation = tag.scene.animation.clone()
+    template.elements.push(tag.scene.elements[0].clone())
+    let field = freemix.titles.FieldId.new(1)
+    template.fields.push(freemix.titles.FieldDefinition.new(field, "News", freemix.titles.FieldValue.Text("BREAKING")))
+    let style = freemix.titles.TextStyle.new("Sans", 7, freemix.titles.COLOR_WHITE)
+    template.elements.push(freemix.titles.Element.new_ticker(freemix.titles.ElementId.new(2), "News",
+        freemix.titles.Bounds.new(0, 24, 64, 10), freemix.titles.TickerSpec {
+            field, direction: .Left, pixels_per_second: 20, gap_px: 4, starts_at_ms: 1010,
+        }, style))
+    template.elements.push(freemix.titles.Element.new_clock(freemix.titles.ElementId.new(3), "Up",
+        freemix.titles.Bounds.new(0, 34, 64, 10), freemix.titles.ClockSpec {
+            direction: .CountUp, start_value_ms: 0, starts_at_ms: 0, format: .MinutesSeconds,
+        }, style))
+    template.elements.push(freemix.titles.Element.new_production_clock(freemix.titles.ElementId.new(4), "Down",
+        freemix.titles.Bounds.new(0, 44, 64, 10), freemix.titles.ProductionClockSpec {
+            clock: "Unbound", direction: .CountDown, start_value_ms: 60_000, starts_at_ms: 0, format: .MinutesSeconds,
+        }, style))
+    freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(1))?
+}
+
+test "Off restarts only keyframes; clocks and ticker keep scene time on fresh and cached frames" {
+    let cache = Cache.new()
+    let c = owned_canvas(64, 54)
+    let tag = timed_tag()?
+    // The first pair differs only in crawl position. The last pair crosses
+    // a clock second halfway through the fade, within the same crawl pixel.
+    for at in [1800u64, 1900, 2499, 2500] {
+        tag.take_air()
+        let _ = tag.advance(at)
+        let held = freemix.titles.render_scene_at(tag.scene, at, .Hold)?
+        tag.off_air()
+        let first = title_picture(mut cache, c, tag.scene, tag.playback)?
+        assert first == held
+        let _ = tag.advance(500)
+        let half = title_picture(mut cache, c, tag.scene, tag.playback)?
+        let expected = freemix.titles.render_scene_at(tag.scene, at + 500, .Hold)?
+        let alpha = half.data[(10 * 64 + 10) * 4 + 3]
+        assert alpha > 120 && alpha < 135
+        let start: u64 = 24 * 64 * 4
+        for i in start..half.data.len() { assert half.data[i] == expected.data[i] }
+        assert half.pts_ns == expected.pts_ns
+        let hits = cache.titles.hits
+        let _ = tag.advance(1)
+        // At 501ms the last two takes have the same clock and crawl pixel.
+        // A hit must still carry the new scene timestamp.
+        let next = title_picture(mut cache, c, tag.scene, tag.playback)?
+        assert next.pts_ns == (at + 501).to_i64() * 1_000_000
+        assert cache.titles.hits == hits + (if at == 2500 { 1u64 } else { 0u64 })
+        let before = cache.titles.hits
+        assert title_picture(mut cache, c, tag.scene, tag.playback)? == next
+        assert cache.titles.hits == before + 1
+    }
+}
+
+test "precomposed title facts distinguish identical outro positions with different scene times" {
+    let show = test_show()
+    let cache = Cache.new()
+    let id = freemix.switcher.input(3)
+    show.inputs[2].source = .Title
+    let tag = timed_tag()?
+    tag.take_air()
+    let _ = tag.advance(1800)
+    tag.off_air()
+    show.titles.push(freemix.engine.ShowTitle { input: id, runtime: tag, template_id: 1, on_air_channel: .None })
+    let empty = SceneFacts { design: owned_canvas(64, 54).design, rate: show.frame_rate, clip_local: false, luts: [], tables: 0 }
+    let first = empty.clone()
+    assert title_facts(mut first, cache, show, id)
+    show.titles[0].runtime.playback.scene_time_ms += 100
+    let later = empty.clone()
+    assert title_facts(mut later, cache, show, id)
+    assert first != later
+    show.titles[0].runtime.playback.scene_time_ms += 1
+    let still = empty.clone()
+    assert title_facts(mut still, cache, show, id)
+    assert still == later
+}

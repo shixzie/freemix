@@ -387,10 +387,15 @@ pub fn tick_show(
         }
         let played = draft.titles[i].runtime.playback
         let before = played.state
+        // A released key has no owner to take it again. Finish this exit
+        // once, keeping the operator's loop setting for the next take.
+        let released = before == .Out && draft.titles[i].on_air_channel.is_none()
+        if released { draft.titles[i].runtime.set_mode(.Once) }
         let applied = draft.titles[i].runtime.advance(frame_ms)
+        if released { draft.titles[i].runtime.set_mode(played.mode) }
         // At rest a title shows whole again. One that has played out before its
         // channel is off stays out until then, or it would come back into view.
-        if before == .Out && draft.titles[i].runtime.playback.state != .Out && draft.titles[i].on_air_channel.is_none() &&
+        if released && draft.titles[i].runtime.playback.state != .Out &&
             overlay_desk_leaving(draft, draft.titles[i].input) {
             // The time goes on: with a stagger the last elements end later.
             played.phase_elapsed_ms = played.phase_elapsed_ms.saturating_add(applied)

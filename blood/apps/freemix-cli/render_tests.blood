@@ -1,0 +1,38 @@
+namespace freemix_cli_main
+
+test "cli: offline render refuses a title only on the selected bus and preserves existing output" {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
+        assert run_cli(["new", "desk.freemix", "--newsroom"].to_vec()).exit_code == 0
+        assert run_cli(["preview", "desk.freemix", "${NEWSROOM_LOWER_THIRD}"].to_vec()).exit_code == 0
+        let program = ["render", "desk.freemix", "program.png", "--width", "64", "--height", "36"].to_vec()
+        let preview = ["render", "desk.freemix", "preview.png", "--target", "preview", "--width", "64", "--height", "36"].to_vec()
+        assert run_cli(program).exit_code == 0
+        let original = std.sys.Fs.read("program.png")?
+        let refused = run_cli(preview)
+        assert refused.exit_code == 1 && refused.stdout == ""
+        assert refused.stderr.contains("cannot render input ${NEWSROOM_LOWER_THIRD} (title) offline")
+        assert !std.sys.Fs.exists("preview.png")?
+
+        assert run_cli(["cut", "desk.freemix"].to_vec()).exit_code == 0
+        let on_air = run_cli(program)
+        assert on_air.exit_code == 1 && on_air.stdout == ""
+        assert on_air.stderr == refused.stderr
+        assert std.sys.Fs.read("program.png")? == original
+        assert run_cli(preview).exit_code == 0
+        assert std.sys.Fs.read("preview.png")? == original
+    }
+}
+
+test "cli: offline source frames preserve simulated RGBA and refuse replay" {
+    let project = default_project("Sources")?
+    let input = project.inputs[0].clone()
+    input.kind = .Simulated {
+        video: .Solid { red: 19, green: 32, blue: 47, alpha: 128 }
+        audio: .Silence
+        video_format: freemix.model.SimulatedVideoFormat {}
+    }
+    let frame = source_frame_for_input(project, input, 0, 64, 36)?
+    assert frame.data == solid_frame(64, 36, project.settings.frame_rate, 19, 32, 47, 128).data
+    input.kind = .Replay
+    assert (try source_frame_for_input(project, input, 0, 64, 36)) is .Err(e) && e.message.contains("input 1 (replay) offline")
+}

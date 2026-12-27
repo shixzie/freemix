@@ -95,6 +95,8 @@ pub extern service AppKit {
     priv fn owner(event: Obj) -> Option<Obj>;
     @objc("keyCode")
     priv fn key(event: Obj) -> u16;
+    @objc("charactersIgnoringModifiers")
+    priv fn plain_key(event: Obj) -> Option<Obj>;
     @objc("modifierFlags")
     priv fn modifiers(event: Obj) -> u64;
     @objc("isARepeat")
@@ -160,6 +162,10 @@ pub extern service AppKit {
     priv fn scale(view: Obj, mode: u64);
     @objc("miniaturize:")
     priv fn minimize(win: Obj, sender: Option<Obj>);
+    @objc("deminiaturize:")
+    priv fn restore(win: Obj, sender: Option<Obj>);
+    @objc("unhide:")
+    priv fn unhide(app: Obj, sender: Option<Obj>);
     @objc("toggleFullScreen:")
     priv fn full_screen(win: Obj, sender: Option<Obj>);
     @objc("hide:")

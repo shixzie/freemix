@@ -54,6 +54,7 @@ priv fn grd_source(row: freemix.protocol.OverlayDeskInput) -> freemix.desktop.Gr
 }
 
 priv fn grd_picked(s: OverlayBoardState) -> Option<freemix.desktop.GraphicsSourceKey> {
+    if s.input_lost { return .None }
     let .Some(generation) = ob_generation(s) else { return .None }
     .Some(freemix.desktop.GraphicsSourceKey { input: s.input, generation })
 }
@@ -74,7 +75,7 @@ priv fn grd_key(m: OverlayBoardMount) -> GraphicsKey {
     let sources: Vec<(u64, u64, bool)> = []
     if m.state.rows is .Some(rows) { for row in rows.sources { sources.push((row.input.value, row.generation, row.closed)) } }
     let enabled: Vec<bool> = []
-    for tag in GRD_TAGS { enabled.push(ob_enabled(m.state, m.data, tag)) }
+    for tag in GRD_TAGS { enabled.push(grd_reason(m, tag).en.is_empty()) }
     GraphicsKey { online: m.data.online, epoch: m.data.epoch, current: m.data.current, role: m.data.role, server: m.data.server.clone(),
         channel: m.state.channel, row: grd_row(m.state), picked: grd_picked(m.state), sources, enabled,
         flight: grd_token(m.state.flight), doubt: grd_token(m.state.doubt) }
@@ -126,8 +127,25 @@ priv fn grd_verdict(verdict: ObVerdict) -> freemix.desktop.GraphicsVerdict {
     match verdict { .Reading => .Reading, .Untouched => .Untouched, .Looks => .Looks, .Changed => .Changed, .Gone => .Gone }
 }
 
+priv fn grd_repick() -> freemix.ui.GuideText {
+    ob_text("Source changed or unavailable. Pick again.", "La fuente cambió o no está disponible. Vuelve a elegir.")
+}
+
+priv fn grd_message(m: OverlayBoardMount, lang: freemix.ui.GuideLanguage) -> str {
+    let hint = ob_hint(m.state, m.data).pick(lang)
+    if !m.state.input_lost { return hint }
+    let warning = grd_repick().pick(lang)
+    if !m.data.online || !m.data.current || !m.state.note.en.is_empty() { return "${hint} ${warning}" }
+    warning
+}
+
+priv fn grd_reason(m: OverlayBoardMount, tag: i64) -> freemix.ui.GuideText {
+    if m.state.input_lost && ob_picks_input(tag) { return grd_repick() }
+    ob_off(m.state, m.data, tag)
+}
+
 priv fn grd_control(m: OverlayBoardMount, tag: i64, lang: freemix.ui.GuideLanguage) -> freemix.desktop.GraphicsControl {
-    let why = ob_off(m.state, m.data, tag)
+    let why = grd_reason(m, tag)
     freemix.desktop.GraphicsControl { enabled: why.en.is_empty(), why: why.pick(lang) }
 }
 
@@ -172,8 +190,8 @@ priv fn graphics_view(m: OverlayBoardMount, serial: u64, lang: freemix.ui.GuideL
         current: m.data.online && m.data.current,
         role: grd_role(m.data.role),
         title: ob_header(m.state, m.data).pick(lang),
-        message: ob_hint(m.state, m.data).pick(lang),
-        warn: m.state.warn && !m.state.note.en.is_empty(),
+        message: grd_message(m, lang),
+        warn: m.state.input_lost || (m.state.warn && !m.state.note.en.is_empty()),
         closing: ob_leave_warned(m, m.state.now_ms * 1_000_000),
         earlier: m.state.deferred.len(),
         forgotten: m.state.forgotten,
@@ -243,8 +261,8 @@ priv fn graphics_desk_press(mut g: GraphicsDesk, mut m: OverlayBoardMount, press
         }
         .Pick { source } => {
             // The very opening that was on screen, or none.
-            let known = m.state.rows is .Some(rows) && rows.sources.any({ row => grd_source(row) == source })
-            if known {
+            let known = m.state.rows is .Some(rows) && rows.sources.any({ row => !row.closed && grd_source(row) == source })
+            if known && (!m.state.input_lost || press.serial == g.serial) {
                 ob_choose_input(mut m.state, source.input)
                 ob_say(mut m.state, ob_fine())
             } else { ob_say(mut m.state, ob_moved_on()) }

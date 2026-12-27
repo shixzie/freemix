@@ -99,8 +99,10 @@ priv fn source_sync(mut bank: SourceBank, desk: Desk, watching: bool) {
     if !changed && bank.revision == status.revision { return }
     // A command can change the revision without replacing a monitored input.
     // Retain already painted cells only until their original expiry. Pending
-    // replies still have to pass the new epoch and frame checks.
-    let retain = !changed && wall && !bank.sheet.fallback && status.revision > bank.revision
+    // replies still have to pass the new epoch and frame checks. An unchanged
+    // ApiInputView cannot prove the generation stayed the same, so a rotating
+    // sheet still needs a full refresh before it can renew those expiries.
+    let retain = !changed && status.revision > bank.revision
     let expires = bank.expires
     source_reset(mut bank)
     if retain { bank.expires = expires }
@@ -136,11 +138,11 @@ priv fn source_accept(mut bank: SourceBank, move reply: SourceReply, now: u64) {
     bank.pending = .Some(move reply)
 }
 
-priv fn source_next(bank: SourceBank, desk: Desk, traffic: Traffic, visible: [bool; 8]) -> Option<SourceJob> {
+priv fn source_next(bank: SourceBank, desk: Desk, visible: [bool; 8]) -> Option<SourceJob> {
     if !bank.active || bank.busy || desk.now < bank.due { return .None }
     for offset in 0..8 {
         let slot = (bank.cursor + offset) % 8
-        if visible[slot] && source_available(bank, slot) && thumb_bus(desk, traffic, slot) == .Blank {
+        if visible[slot] && source_available(bank, slot) {
             if bank.sheet.wall && !bank.sheet.fallback {
                 return .Some(SourceJob { epoch: bank.epoch, slot, id: bank.inputs[slot].id, sent: desk.now,
                     page: bank.page, after: .Some(bank.sheet.sequence) })
@@ -151,7 +153,7 @@ priv fn source_next(bank: SourceBank, desk: Desk, traffic: Traffic, visible: [bo
     .None
 }
 
-priv fn source_tick(desk: Desk, tiles: Vec<Tile>, traffic: Traffic, watching: bool, lane: SourceLane, mut cache: ThumbCache) {
+priv fn source_tick(desk: Desk, tiles: Vec<Tile>, watching: bool, lane: SourceLane, mut cache: ThumbCache) {
     source_sync(mut cache.bank, desk, watching)
     if lane.replies.try_recv() is .Ok(reply) { source_accept(mut cache.bank, move reply, desk.now) }
     if !cache.bank.active || cache.bank.busy || desk.now < cache.bank.due { return }
@@ -161,7 +163,7 @@ priv fn source_tick(desk: Desk, tiles: Vec<Tile>, traffic: Traffic, watching: bo
             visible[slot] = thumb_box(item.rect).w > 0.0
         }
     }
-    if source_next(cache.bank, desk, traffic, visible) is .Some(job) {
+    if source_next(cache.bank, desk, visible) is .Some(job) {
         if lane.jobs.try_send(job) is .Ok(_) {
             cache.bank.busy = true
             cache.bank.cursor = (job.slot + 1) % 8

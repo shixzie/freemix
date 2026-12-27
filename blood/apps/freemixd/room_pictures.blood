@@ -162,6 +162,14 @@ priv fn room_count(cells: RoomCells, inputs: u64, now_ms: u64) -> u64 {
     if now_ms >= at.saturating_add(ROOM_OLD_MS) { inputs } else { std.num.min(inputs, ROOM_TURN) }
 }
 
+/// Draw against the show's captured buses and mixes. Keep the room's
+/// raster, scene and linear rendering budgets and counters separate.
+priv fn room_swap(mut video: freemix.live_video.Cache, mut room: freemix.live_video.Cache) {
+    video.swap_rasters(mut room)
+    std.mem.swap(mut video.linear, mut room.linear)
+    std.mem.swap(mut video.scenes, mut room.scenes)
+}
+
 priv fn room_draw(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64) -> RoomSheet {
     let inputs: Vec<u64> = []
     for row in show.inputs {
@@ -178,20 +186,24 @@ priv fn room_draw(mut live: MediaState, show: freemix.engine.ShowState, project:
     }
     let canvas = project.settings.video.dims
     let (bw, bh) = room_fit(canvas, width / 2, big)
+    room_swap(mut live.video, mut live.room_big)
     for (bus, left) in [(freemix.live_video.Bus.Preview, 0u64), (.Program, width / 2)] {
-        if (try freemix.live_video.render(mut live.room_big, show, project, live.frames.view_of(), bus, bw, bh)) is .Ok(frame) {
+        if (try freemix.live_video.render(mut live.video, show, project, live.frames.view_of(), bus, bw, bh)) is .Ok(frame) {
             room_place(mut live.room, frame, left, 0, width / 2, big)
         } else { room_clear(mut live.room, left, 0, width / 2, big) }
     }
+    room_swap(mut live.video, mut live.room_big)
     let (sw, sh) = room_fit(canvas, width / 4, small)
     let count = room_count(live.room, inputs.len(), now_ms)
+    room_swap(mut live.video, mut live.room_small)
     for n in 0..count {
         let i = (live.room.turn + n) % inputs.len()
         let cell = freemix.live_video.Bus.Input(freemix.types.InputId { value: inputs[i] })
-        if (try freemix.live_video.render(mut live.room_small, show, project, live.frames.view_of(), cell, sw, sh)) is .Ok(frame) {
+        if (try freemix.live_video.render(mut live.video, show, project, live.frames.view_of(), cell, sw, sh)) is .Ok(frame) {
             room_place(mut live.room, frame, i % 4 * (width / 4), big + i / 4 * small, width / 4, small)
         } else { room_clear(mut live.room, i % 4 * (width / 4), big + i / 4 * small, width / 4, small) }
     }
+    room_swap(mut live.video, mut live.room_small)
     if !inputs.is_empty() { live.room.turn = (live.room.turn + count) % inputs.len() }
     live.room.drawn_ms = .Some(now_ms)
     RoomSheet { frame: show.current_frame, inputs, picture: image.Image { w: width.to_u32(), h: height.to_u32(), pixels: live.room.pixels.clone() } }

@@ -11,14 +11,17 @@ priv fn wall_stage(area: Rect) -> Rect {
 }
 
 priv fn wall_feedback(desk: Desk, area: Rect) -> Tile {
-    if desk.note.is_empty() { return blank() }
+    let row = box_at(area.x + 8.0, area.y + 40.0, area.w - 16.0, WALL_STAGE_Y - 44.0)
+    if desk.note.is_empty() {
+        if desk.online && (desk.look.sampler || desk.look.check > 0 || desk.look.compare) { return monitor_readout(desk, row) }
+        return blank()
+    }
     let text = match desk.confirm {
         .Some(.Record) if desk.note == desk.confirm_prompt => "Shift+R   ·   ${desk.note}   ·   Esc to cancel",
         .Some(.Stream) if desk.note == desk.confirm_prompt => "Shift+S   ·   ${desk.note}   ·   Esc to cancel",
         _ => desk.note.clone(),
     }
     let ink = match desk.tone { .Quiet => DIM, .Good => GREEN, .Warn => GOLD, .Bad => RED }
-    let row = box_at(area.x + 8.0, area.y + 40.0, area.w - 16.0, WALL_STAGE_Y - 44.0)
     let feedback = studio_caption(row, text, ink, true)
     feedback.hint = text.clone()
     feedback
@@ -147,7 +150,7 @@ priv fn wall_layout(mut tiles: Vec<Tile>, desk: Desk, area: Rect) {
         let rect = wall_card(area, desk.work.wall, slot)
         let card = bank_tile(desk, slot, rect)
         if card.action == .Idle {
-            card.spoken = "Empty source slot ${slot + 1}"
+            card.spoken = "Empty source slot ${source_channel(desk.page, slot)}"
         }
         if !desk.work.wall.labels {
             card.title = ""

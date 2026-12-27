@@ -300,9 +300,11 @@ pub fn render_title_overlay_with(
 priv fn draw_title_overlay(
     scene: freemix.titles.TitleScene, assets: freemix.titles.TitleAssets, time_ms: u64, phase: freemix.titles.AnimationPhase,
     width: u64, height: u64, mut drawings: freemix.titles.DrawingCache,
+    phase_elapsed_ms: Option<u64> = .None,
 ) -> freemix.titles.TitleFrame fails { RenderError } {
+    let options = freemix.titles.RenderOptions { time_ms, phase, phase_elapsed_ms }
     let rendered = try {
-        freemix.titles.render_scene_cached(scene, assets, freemix.titles.RenderOptions.at(time_ms, phase), mut drawings)?
+        freemix.titles.render_scene_cached(scene, assets, options, mut drawings)?
     } catch { e => fail RenderError.Title(e) }
     let dims = rendered.video.format.dims
     if dims.width != width || dims.height != height {
@@ -333,9 +335,10 @@ pub fn render_title_cached_with(
     assets: freemix.titles.TitleAssets, asset_revision: u64,
     time_ms: u64, phase: freemix.titles.AnimationPhase, width: u64, height: u64,
     clock_readings: str = "",
+    phase_elapsed_ms: Option<u64> = .None,
 ) -> (freemix.titles.TitleFrame, bool) fails { RenderError } {
     // Time passes for a title that stands still too, but does not change it.
-    let moment = scene.moment(time_ms, phase)
+    let moment = scene.moment(time_ms, phase, phase_elapsed_ms)
     let key = title_render_key(scene, moment.time_ms, moment.phase, width, height)
     key.asset_revision = asset_revision
     let known = find_title_source(cache, scene)
@@ -366,7 +369,7 @@ pub fn render_title_cached_with(
         cache.hits += 1u64
         return (move frame, true)
     }
-    let frame = draw_title_overlay(scene, assets, time_ms, phase, width, height, mut cache.drawings)?
+    let frame = draw_title_overlay(scene, assets, time_ms, phase, width, height, mut cache.drawings, phase_elapsed_ms)?
     cache.renders += 1u64
     if cache.max_entries > 0 {
         if known.is_none() { key.animation = keep_title_source(mut cache, scene) }

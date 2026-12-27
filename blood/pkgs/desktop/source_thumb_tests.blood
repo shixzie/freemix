@@ -9,57 +9,67 @@ test "source thumbnail leaves a two point border and a separate bottom caption" 
     assert thumb_box(box_at(2.0, 4.0, 90.0, 22.0)) == no_box()
 }
 
-test "source thumbnails follow realized input IDs and drop retained frames after a take" {
-    let desk = online(10)
-    desk.preview_image = true
-    desk.program_image = true
-    let traffic = Traffic {
-        preview: Feed { shown: buses(desk), expires: 20 },
-        program: Feed { shown: buses(desk), expires: 20 },
-    }
-    assert thumb_bus(desk, traffic, 0) == .Program
-    assert thumb_bus(desk, traffic, 1) == .Preview
-    assert thumb_bus(desk, traffic, 3) == .Blank
+test "source placeholders and captions follow the page while actions stay local" {
+    let desk = online(17)
+    let rect = box_at(0.0, 0.0, 160.0, 112.0)
+    assert wall_pair(source_channel(0, 0)) == "01"
     desk.page = 1
-    assert thumb_bus(desk, traffic, 0) == .Blank
-    assert thumb_bus(desk, traffic, 2) == .Blank
-    desk.page = 0
-    let snapshot = fixture(10)
-    snapshot.realized_program = 42
-    snapshot.desired_program = 42
-    snapshot.realized_preview = 41
-    snapshot.desired_preview = 41
-    desk.status = .Some(move snapshot)
-    assert thumb_bus(desk, traffic, 0) == .Blank
-    assert thumb_bus(desk, traffic, 1) == .Blank
-    traffic.preview.shown = buses(desk)
-    assert thumb_bus(desk, traffic, 0) == .Preview
-    assert thumb_bus(desk, traffic, 1) == .Blank
+    assert wall_pair(source_channel(desk.page, 0)) == "09"
+    assert bank_tile(desk, 0, rect).title == "09  Camera 9"
+    let card = bank_tile(desk, 1, rect)
+    assert card.title == "10  Camera 10" && card.action == .Select(1)
+    assert card.spoken == "10, Camera 10, #50" && card.hint == card.spoken
+    assert wall_pair(source_channel(desk.page, 7)) == "16"
+    desk.page = 2
+    assert bank_tile(desk, 0, rect).title == "17  Camera 17"
+    assert bank_tile(desk, 1, rect).title == "18"
 }
 
-test "source thumbnails reject expired, missing, offline and mixed pictures" {
+test "both tallied sources request input pixels even with active overlays and live monitors" {
     let desk = online(2)
-    let traffic = Traffic {
-        preview: Feed { shown: buses(desk), expires: 20 },
-        program: Feed { shown: buses(desk), expires: 20 },
-    }
-    assert thumb_bus(desk, traffic, 0) == .Blank
     desk.program_image = true
     desk.preview_image = true
+    desk.work.active = .Wall
+    let status = fixture(2)
+    status.overlays[1].source = .Some(42)
+    desk.status = .Some(status.clone())
+    let bank = SourceBank {}
+    source_sync(mut bank, desk, true)
+    for take in 0..2 {
+        for slot in 0..2 {
+            let visible = [false,false,false,false,false,false,false,false]
+            visible[slot] = true
+            bank.sheet.fallback = false
+            let .Some(sheet) = source_next(bank, desk, visible) else { return assert false }
+            assert sheet.after == .Some(0) && sheet.id == 41 + slot
+            bank.sheet.fallback = true
+            let .Some(single) = source_next(bank, desk, visible) else { return assert false }
+            assert single.after.is_none() && single.id == 41 + slot
+        }
+        if take == 0 {
+            status.realized_program = 42
+            status.realized_preview = 41
+            status.overlays = []
+            desk.status = .Some(status.clone())
+            source_sync(mut bank, desk, true)
+        }
+    }
+}
+
+test "source thumbnails refuse unavailable sources even when the monitors remain live" {
+    let desk = online(5)
+    desk.program_image = true
+    desk.preview_image = true
+    let status = fixture(5)
+    status.inputs[0].offline = .Some("No signal")
+    status.inputs[1].preparing = true
+    status.inputs[3].id = 0
+    desk.status = .Some(move status)
+    let bank = SourceBank {}
+    source_sync(mut bank, desk, true)
+    for slot in 0..4 { assert !source_available(bank, slot) }
+    assert source_available(bank, 4) && !source_available(bank, 5)
     desk.online = false
-    assert thumb_bus(desk, traffic, 1) == .Blank
-    desk.online = true
-    desk.now = 20
-    assert thumb_bus(desk, traffic, 0) == .Blank
-    desk.now = 10
-    let snapshot = fixture(2)
-    snapshot.transition_duration_frames = 10
-    desk.status = .Some(snapshot.clone())
-    assert thumb_bus(desk, traffic, 0) == .Blank
-    snapshot.transition_duration_frames = 0
-    snapshot.inputs[0].offline = .Some("No signal")
-    snapshot.inputs[1].closed = true
-    desk.status = .Some(move snapshot)
-    assert thumb_bus(desk, traffic, 0) == .Blank
-    assert thumb_bus(desk, traffic, 1) == .Blank
+    source_sync(mut bank, desk, true)
+    assert !source_available(bank, 4)
 }

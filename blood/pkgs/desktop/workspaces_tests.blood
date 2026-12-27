@@ -93,3 +93,43 @@ test "workspace: each specialized layout preserves source and navigation targets
         }
     }
 }
+
+test "workspace: Mapping adjusts the crop with named tools and keeps it as a local draft" {
+    let desk = online(8)
+    let r = box_at(18.0, 44.0, 92.0, 34.0)
+    desk.follow = .Some(.Mix)
+    // Only Mapping has these tools.
+    assert workspace_action(mut desk, .CropAdjust) && !desk.work.adjusting && desk.look == Look {}
+    assert workspace_action(mut desk, .Workspace(.Mapping))
+    assert work_tool(desk, 7, r).action == .GuideBus(true) && work_tool(desk, 6, r).action == .GuideBus(false)
+    let available = layout(desk, box_at(0.0, 0.0, 800.0, 560.0))
+    assert available.any { t => t.action == .CropAdjust && t.spoken == "Adjust crop position and size" }
+    assert look_action(mut desk.look, .Crop(0)) && workspace_action(mut desk, .CropAdjust)
+    assert desk.work.adjusting && desk.look.crop == 5
+    assert workspace_action(mut desk, .CropNext) && !desk.work.adjusting && desk.look.crop == 0
+    assert workspace_action(mut desk, .CropSize(-500)) && desk.look.crop == 0 && !framed(desk.look)
+    assert workspace_action(mut desk, .CropAdjust) && desk.work.adjusting && desk.look.crop == 5
+    let names = ["Move crop left", "Move crop right", "Move crop up", "Move crop down", "Make crop smaller",
+        "Make crop larger, unavailable", "Reset crop position and size, unavailable", "Finish adjusting the crop"]
+    for i in 0..8 { assert speak(work_tool(desk, i, r)) == names[i] }
+    assert work_tool(desk, 5, r).action == .Idle && work_tool(desk, 6, r).action == .Idle
+    for i in [4u64, 0, 2] { assert look_action(mut desk.look, work_tool(desk, i, r).action) }
+    assert desk.look.crop_size == 9_500 && desk.look.crop_x == 4_800 && desk.look.crop_y == 4_800
+    assert layout(desk, box_at(0.0, 0.0, 1180.0, 760.0)).any { t => t.title == framing_text(desk.look) }
+    // Saving keeps the framing and leaves the tools open.
+    assert workspace_action(mut desk, .StoreView) && desk.work.adjusting
+    assert look_action(mut desk.look, work_tool(desk, 6, r).action) && !framed(desk.look)
+    assert workspace_action(mut desk, .RecallView) && desk.look.crop_x == 4_800 && !desk.work.adjusting
+    // The draft survives another tab; the open tools do not.
+    assert look_action(mut desk.look, .CropMove(-200, 0)) && workspace_action(mut desk, .CropAdjust)
+    assert workspace_action(mut desk, .Workspace(.Color)) && !desk.work.adjusting && !framed(desk.look)
+    assert workspace_action(mut desk, .Workspace(.Mapping)) && desk.look.crop_x == 4_600 && !desk.work.adjusting
+    assert workspace_action(mut desk, .CropAdjust) && workspace_action(mut desk, work_tool(desk, 7, r).action)
+    assert !desk.work.adjusting && work_tool(desk, 0, r).action == .Crop(0)
+    // Arranging swaps the normal tools.
+    assert workspace_action(mut desk, .CropAdjust) && workspace_action(mut desk, .Arrange)
+    assert !desk.work.adjusting && work_tool(desk, 7, r).action == .SwapTool(.Mapping, 7)
+    assert workspace_action(mut desk, .CropAdjust) && !desk.work.adjusting
+    assert workspace_action(mut desk, .DefaultView) && !framed(desk.look)
+    assert desk.pending.is_none() && desk.follow == .Some(.Mix)
+}

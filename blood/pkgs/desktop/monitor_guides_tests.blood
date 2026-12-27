@@ -53,7 +53,7 @@ test "monitor guides: no view change can reach the switcher and no command is a 
     let desk = online(4)
     for action in [Action.Guides, .GuideBus(true), .Crop(1), .CropNext, .ActionSafe, .TitleSafe, .CenterMark, .Fainter,
         .Stronger, .Scope(1), .ScopeNext, .ScopeBus(false), .ScopeCycle(true), .Sampler, .SampleBus(true),
-        .SampleAt(true, 1, 1), .SampleMove(1, 1)] {
+        .SampleAt(true, 1, 1), .SampleMove(1, 1), .CropMove(200, -200), .CropSize(-500), .CropReset] {
         assert next_command(mut desk, action) is .None
         assert desk.pending is .None && desk.note.len == 0
         assert look_action(mut desk.look, action)
@@ -80,6 +80,51 @@ test "monitor guides: portrait and wide crops are centered in the real picture" 
     assert near_box(crop_box(look, tall), 106.0, 0.0, 108.0, 192.0)
     look.crop = 5
     assert near_box(crop_box(look, tall), 106.0, 65.625, 108.0, 60.75)
+}
+
+test "monitor guides: an adjusted crop keeps its shape inside the picture, and reset restores the marks" {
+    for picture in [box_at(10.0, 50.0, 320.0, 180.0), box_at(106.0, 0.0, 108.0, 192.0)] {
+        for crop in 1..6 {
+            for x in [0u64, 5_000, 10_000] {
+                for y in [0u64, 5_000, 10_000] {
+                    for size in [CROP_SIZE_MIN, 10_000] {
+                        let look = Look { program: true, crop, center: true, crop_x: x, crop_y: y, crop_size: size }
+                        let cut = crop_box(look, picture)
+                        let (w, h) = CROPS[crop]
+                        assert near(cut.w * h.to_f64(), cut.h * w.to_f64())
+                        assert cut.x >= picture.x - 0.01 && cut.x + cut.w <= picture.x + picture.w + 0.01
+                        assert cut.y >= picture.y - 0.01 && cut.y + cut.h <= picture.y + picture.h + 0.01
+                        let marks: Vec<Mark> = []
+                        monitor_marks(mut marks, look, true, picture)
+                        assert marks.len() == MARKS
+                        let shaded = 0.0
+                        for i in 0..4 { if marks[i].alpha > 0.0 { shaded += marks[i].rect.w * marks[i].rect.h } }
+                        assert near(shaded, picture.w * picture.h - cut.w * cut.h)
+                    }
+                }
+            }
+        }
+    }
+    let picture = box_at(10.0, 50.0, 320.0, 180.0)
+    let look = Look { program: true, crop: 1 }
+    let before: Vec<Mark> = []
+    monitor_marks(mut before, look, true, picture)
+    for _ in 0..5 { assert look_action(mut look, .CropSize(-1_000)) }
+    let half = crop_box(look, picture)
+    assert near_box(half, 144.6875, 95.0, 50.625, 90.0)
+    assert look_action(mut look, .CropMove(-200, -200))
+    let up = crop_box(look, picture)
+    assert up.x < half.x && up.y > half.y
+    assert monitor_label(look, true).contains("9:16 crop at 48 % across, 48 % down, 50 % size")
+    for _ in 0..60 {
+        let _ = look_action(mut look, .CropMove(-200, 200))
+        let _ = look_action(mut look, .CropSize(-500))
+    }
+    assert look.crop_x == 0 && look.crop_y == 10_000 && look.crop_size == CROP_SIZE_MIN
+    assert look_action(mut look, .CropReset) && look.crop == 1 && !framed(look)
+    let after: Vec<Mark> = []
+    monitor_marks(mut after, look, true, picture)
+    for i in 0..MARKS { assert after[i] == before[i] }
 }
 
 test "monitor guides: marks shade only outside the crop and stay on the picture" {
@@ -126,7 +171,7 @@ test "monitor guides: keys follow the menu and only the sampler repeats" {
     assert shortcut(123, option | 0x100000, false) == .Idle && shortcut(49, option, false) == .Idle
     // The switcher keeps its own keys.
     assert shortcut(123, 0xa00000, false) == .Previous && shortcut(17, 0, false) == .Style
-    assert shortcut(13, 0x100000, false) == .Quit && shortcut(15, shift, false) == .Record
+    assert shortcut(13, 0x100000, false) == .Idle && shortcut(15, shift, false) == .Record
     for entry in entries() {
         if entry.key == "g" && entry.flags == 0 { assert entry.action == .Guides }
         if entry.key == "w" { assert entry.action == .ScopeNext }

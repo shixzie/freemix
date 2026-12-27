@@ -179,7 +179,7 @@ test "monitor compare: an old answer is withdrawn when the question changes" {
 test "monitor compare: keys, mouse and divider follow the split and older keys stay" {
     assert shortcut(8, 0, false) == .Compare && shortcut(40, 0, false) == .GrabChecked && shortcut(46, 0, false) == .CheckNext
     assert shortcut(43, 0, true) == .SplitMove(-200) && shortcut(47, 0, false) == .SplitMove(200) && shortcut(8, 0, true) == .Idle
-    assert shortcut(8, 0x20000, false) == .CenterMark && shortcut(46, 0x100000, false) == .Minimize
+    assert shortcut(8, 0x20000, false) == .CenterMark && shortcut(46, 0x100000, false) == .Idle
     assert shortcut(5, 0, false) == .Guides && shortcut(13, 0, false) == .ScopeNext && shortcut(34, 0, false) == .Sampler
     assert shortcut(49, 0, false) == .Cut && shortcut(43, 0x100000, false) == .Idle
     let desk = online(2)

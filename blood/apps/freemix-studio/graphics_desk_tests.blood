@@ -144,6 +144,52 @@ test "graphics desk: a take for a replaced source, another channel or another pi
     for bad in [0u64, 99] { assert grt_press(mut s, bad, take).is_none() }
 }
 
+test "graphics desk: removal and closure require a fresh pick even if the same opening returns" {
+    for removed in [true, false] {
+        let r = grt_open(.Operator)
+        let _ = grt_now(mut r, .Pick { source: grt_key(2) })
+        let old = grt_view(mut r).serial
+        let changed = obt_rows(6, [])
+        if removed {
+            changed.sources = [obt_input(4), obt_input(1)]
+        } else {
+            changed.sources[1].closed = true
+        }
+        r.page.data.rows = .Some(changed)
+        let lost = grt_view(mut r)
+        assert lost.picked.is_none() && lost.warn && !lost.message.is_empty() && lost.off.enabled
+        assert !lost.take.enabled && !lost.cut.enabled && !lost.update.enabled
+        ob_choose_input(mut r.page.state, 2)
+        assert r.page.state.input_lost
+        let _ = grt_now(mut r, .Pick { source: grt_key(2) })
+        r.page.data.rows = .Some(obt_rows(7, []))
+        let _ = grt_press(mut r, old, .Pick { source: grt_key(2) })
+        let back = grt_view(mut r)
+        assert back.picked.is_none() && back.warn && !back.sources.any({ row => row.picked })
+        assert !back.take.enabled && !back.cut.enabled && !back.update.enabled
+        let source = if removed { grt_key(4) } else { grt_key(2) }
+        assert grt_now(mut r, .Take { channel: 1, source, cut: false }).is_none()
+        assert grt_now(mut r, .Take { channel: 1, source, cut: true }).is_none()
+        assert grt_now(mut r, .Update { channel: 1, source }).is_none()
+        let _ = grt_now(mut r, .Pick { source })
+        let ready = grt_view(mut r)
+        assert ready.picked == .Some(source) && !ready.warn && ready.take.enabled && ready.cut.enabled && ready.update.enabled
+    }
+}
+
+test "graphics desk: replacement cannot be taken with a new serial until picked" {
+    let r = grt_open(.Operator)
+    let _ = grt_now(mut r, .Pick { source: grt_key(2) })
+    grt_reopen(mut r, 2)
+    let source = freemix.desktop.GraphicsSourceKey { input: 2, generation: 112 }
+    let view = grt_view(mut r)
+    assert view.warn && view.picked.is_none() && !view.take.enabled && !view.cut.enabled && !view.update.enabled
+    let swap: freemix.desktop.GraphicsAct = .Update { channel: 1, source }
+    assert grt_now(mut r, swap).is_none()
+    let _ = grt_now(mut r, .Pick { source })
+    assert grt_view(mut r).picked == .Some(source) && grt_now(mut r, swap).is_some()
+}
+
 test "graphics desk: a take never takes a channel off" {
     let r = grt_open(.Operator)
     let _ = grt_now(mut r, .Pick { source: grt_key(1) })
@@ -207,6 +253,43 @@ test "graphics desk: an unknown outcome waits for the operator and repeats with 
     assert again.again && again.token == sent.token && again.revision == sent.revision && again.command == sent.command
     assert grt_press(mut r, serial, .Repeat { token: sent.token }).is_none()
     assert grt_view(mut r).flight is .Some(flight) && flight.repeated
+}
+
+test "graphics desk: losing the picked opening leaves recovery bound to the first command" {
+    for dismiss in [true, false] {
+        let r = grt_open(.Operator)
+        let _ = grt_now(mut r, .Pick { source: grt_key(2) })
+        let .Some(sent) = grt_now(mut r, .Take { channel: 1, source: grt_key(2), cut: false }) else { assert false; return }
+        grt_reopen(mut r, 2)
+        let waiting = grt_view(mut r)
+        assert waiting.picked.is_none() && waiting.flight.is_some()
+        assert overlay_board_answer(mut r.page.state, sent.token, .Unknown)
+        let uncertain = grt_view(mut r)
+        assert uncertain.picked.is_none() && !uncertain.take.enabled && uncertain.off.enabled
+        if dismiss {
+            let _ = grt_now(mut r, .Dismiss { token: sent.token })
+            let cleared = grt_view(mut r)
+            assert cleared.doubt.is_none() && !cleared.take.enabled && cleared.picked.is_none()
+            assert grt_now(mut r, .Off { channel: 1, cut: true }).is_some()
+        } else {
+            let .Some(again) = grt_now(mut r, .Repeat { token: sent.token }) else { assert false; return }
+            assert again.again && again.command == sent.command && again.revision == sent.revision
+        }
+    }
+}
+
+test "graphics desk: reconnect checks the selected opening before enabling Take" {
+    for replaced in [true, false] {
+        let r = grt_open(.Operator)
+        let _ = grt_now(mut r, .Pick { source: grt_key(2) })
+        r.page.data.online = false
+        assert !grt_view(mut r).take.enabled
+        if replaced { grt_reopen(mut r, 2) }
+        r.page.data.online = true
+        r.page.data.epoch += 1
+        let back = grt_view(mut r)
+        assert back.picked.is_none() == replaced && back.take.enabled == !replaced
+    }
 }
 
 test "graphics desk: a doubt is dismissed only by name" {

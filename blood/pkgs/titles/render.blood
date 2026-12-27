@@ -5,6 +5,9 @@ namespace freemix.titles
 pub struct RenderOptions {
     pub time_ms: u64
     pub phase: AnimationPhase
+    /// Playback restarts the animation at Off while scene time keeps advancing.
+    /// Single-time callers sample the animation at time_ms as before.
+    pub phase_elapsed_ms: Option<u64> = .None
 }
 
 pub fn RenderOptions.at(time_ms: u64, phase: AnimationPhase) -> RenderOptions {
@@ -435,7 +438,7 @@ fn draw_text_in_rect(
     style: TextStyle,
     color: Color,
     opacity: f64,
-    forced_x: Option<i64>,
+    ticker: Option<(TickerSpec, u64)>,
 ) -> u64 {
     if clip.width == 0 || clip.height == 0 { return 0 }
     if style.background is .Some(background) {
@@ -451,19 +454,28 @@ fn draw_text_in_rect(
     let shaped = shape_text(assets, faces, text, style.ellipsis)
     // A ticker is one line that scrolls through its box, so it never wraps.
     let box_w: u64 = clip.width.to_u64()
-    let wrap: u64 = if forced_x is .Some(_) { 0 } else { box_w }
+    let wrap: u64 = if ticker.is_some() { 0 } else { box_w }
     let max_lines = style.max_lines.to_u64()
     let size = style.size_px
     let metrics = face_metrics(assets, font, style, size)
     let pixels_at = size_glyphs(assets, shaped.glyphs, metrics)
     let laid = layout_shaped(shaped, pixels_at, metrics, wrap, max_lines)
     if style.auto_fit_min_px > 0 {
-        while size > style.auto_fit_min_px && (laid.width_px > box_w || laid.height_px > clip.height.to_u64()) {
+        while size > style.auto_fit_min_px && ((ticker.is_none() && laid.width_px > box_w) || laid.height_px > clip.height.to_u64()) {
             size -= 1
             metrics = face_metrics(assets, font, style, size)
             pixels_at = size_glyphs(assets, shaped.glyphs, metrics)
             laid = layout_shaped(shaped, pixels_at, metrics, wrap, max_lines)
         }
+    }
+    // The viewport clips a crawl horizontally. Measure its cycle at the
+    // actual painted size, including any reduction to fit the height.
+    let forced_x: Option<i64> = match ticker {
+        .Some((spec, time_ms)) => {
+            let width = std.num.min(shaped_width(shaped, pixels_at), 4_294_967_295).to_u32()
+            Option.Some(evaluate_ticker_position(spec, time_ms, clip.width, width))
+        }
+        .None => .None
     }
     let told = if laid.ellipsis_applied { shaped.issues.len() } else { shaped.text_issues }
     for i in 0..told { notes.warn(element, shaped.issues[i]) }
@@ -827,14 +839,9 @@ fn render_element(
                 .Some(t) => t
                 .None => ""
             }
-            let font = assets.font_index(style.font_family, style.weight)
-            let metrics = face_metrics(assets, font, style, style.size_px)
-            let shaped = shape_text(assets, assets.face_order(font, style), text, "")
-            let measured = shaped_width(shaped, size_glyphs(assets, shaped.glyphs, metrics))
-            let content_width = std.num.min(measured, 4_294_967_295).to_u32()
-            let x = evaluate_ticker_position(spec, options.time_ms, rect.width, content_width)
             let _ = draw_text_in_rect(
-                mut pixels, canvas_w, canvas_h, assets, mut notes, element.id, rect, text, style, base_color, opacity, .Some(x),
+                mut pixels, canvas_w, canvas_h, assets, mut notes, element.id, rect, text, style, base_color, opacity,
+                .Some((spec, options.time_ms)),
             )
             return
         }

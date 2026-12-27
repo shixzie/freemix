@@ -170,6 +170,8 @@ dist/freemix-studio --help
 # dist/freemix-studio --project evening.freemix --window
 # In Switcher, open Graphics. Select a key and a source, then Take.
 # Selection leaves Preview alone. Off clears just the selected key.
+# If the selected source closes, disappears or is replaced, pick a source
+# again before Take, Cut in or Swap. Off remains available.
 # On a Cut channel, Off lets a playing title finish its exit animation.
 # On a channel with a transition, the channel sets the exit time.
 # Cut in skips the channel transition. Swap replaces a live key's source.
@@ -184,8 +186,11 @@ dist/freemix-studio --help
 # tab in workspaces.json beside the console preferences. Recall applies it
 # explicitly. Default resets the tab without erasing the saved view.
 # Without a preferences path, presets last until this window closes.
-# Scene Editor edits a local split layout over Preview. Mapping adjusts
-# monitor guides only. VJ: tap 30–240 BPM, then
+# Scene Editor edits a local split layout over Preview. In Mapping choose
+# Adjust crop, then Smaller to make room to move the monitor guides.
+# Save view keeps the crop position and size. Outputs stay unchanged.
+# Color lets you inspect a scope, sample pixels and compare a held frame.
+# VJ shows the last four tap intervals. Tap 30–240 BPM, then
 # click the BPM to set a one-beat transition. F executes the transition.
 # Multiview: Director pairs Preview and Program above eight sources. Grid
 # shows the eight sources alone, Quad shows four, Program fills the stage.

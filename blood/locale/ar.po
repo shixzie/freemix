@@ -277,6 +277,10 @@ msgctxt "cli.a7a622ca0042"
 msgid "cannot read the {a}; nothing was sent"
 msgstr "تعذرت قراءة {a}؛ لم يُرسل شيء"
 
+msgctxt "cli.b978e4cdda5a"
+msgid "cannot render input {a} ({b}) offline; only simulated bars and solid colors are supported"
+msgstr "يتعذر عرض المدخل {a} ({b}) دون اتصال؛ لا تُدعم إلا أشرطة الألوان والألوان الموحدة المحاكاة"
+
 msgctxt "cli.9ca9020b28dd"
 msgid "cannot render simulated input {a}: {b}"
 msgstr "تعذر رسم المدخل المحاكى {a}: {b}"

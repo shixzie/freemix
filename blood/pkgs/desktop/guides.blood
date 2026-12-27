@@ -5,7 +5,7 @@ namespace freemix.desktop
 // above the monitor pictures and scopes read a copy, so no command is sent and
 // Program, recordings, streams and clean feeds cannot change.
 
-// Aspect crops, each the largest centered cut of the picture.
+// Aspect crops. Each starts as the largest centered cut of the picture.
 priv const CROPS: [(u64, u64); 6] = [(0, 0), (9, 16), (4, 5), (1, 1), (4, 3), (16, 9)]
 priv const CROP_NAMES: [str; 6] = ["Full Frame", "9:16", "4:5", "1:1", "4:3", "16:9"]
 priv const SCOPE_NAMES: [str; 5] = ["Off", "Waveform", "Parade", "Vector", "Histogram"]
@@ -14,6 +14,10 @@ priv const SCOPE_VECTOR: u64 = 3
 priv const SHADE_ALPHA: [f64; 4] = [0.35, 0.55, 0.75, 1.0]
 priv const LINE_ALPHA: [f64; 4] = [0.35, 0.6, 0.85, 1.0]
 priv const MARKS: u64 = 23
+// Basis points for one press of a framing tool, and the smallest crop.
+priv const CROP_STEP: i64 = 200
+priv const CROP_SIZE_STEP: i64 = 500
+priv const CROP_SIZE_MIN: u64 = 2_500
 priv const CAPTION_BUTTONS: f64 = 148.0
 
 @derive(Copy, Eq)
@@ -24,6 +28,11 @@ priv struct Look {
     priv title_safe: bool = true
     priv center: bool = false
     priv crop: u64 = 0
+    // Where the crop lies in the room around it, in basis points from the
+    // upper left, and its size as a part of the largest one that fits.
+    priv crop_x: u64 = 5_000
+    priv crop_y: u64 = 5_000
+    priv crop_size: u64 = 10_000
     priv strength: u64 = 1
     priv scope: u64 = 0
     priv scope_program: bool = true
@@ -54,6 +63,19 @@ priv fn moved(at: u64, by: i64) -> u64 {
     if next < 0 { 0 } else if next > 9_999 { 9_999 } else { next.to_u64() }
 }
 
+priv fn frame_to(at: u64, by: i64, low: u64) -> u64 {
+    let next = at.to_i64() + by
+    if next < low.to_i64() { low } else if next > 10_000 { 10_000 } else { next.to_u64() }
+}
+
+priv fn framed(look: Look) -> bool { look.crop_x != 5_000 || look.crop_y != 5_000 || look.crop_size != 10_000 }
+
+// Full Frame has nothing to move, so framing starts from the 16:9 crop.
+priv fn reveal_crop(mut look: Look) {
+    if look.crop == 0 { look.crop = 5 }
+    let _ = reveal_guides(mut look)
+}
+
 /// Returns true when `action` changed only what this window shows.
 priv fn look_action(mut look: Look, action: Action) -> bool {
     match action {
@@ -69,6 +91,20 @@ priv fn look_action(mut look: Look, action: Action) -> bool {
         .CropNext => {
             look.crop = (look.crop + 1) % 6
             let _ = reveal_guides(mut look)
+        },
+        .CropMove(x, y) => {
+            reveal_crop(mut look)
+            look.crop_x = frame_to(look.crop_x, x, 0)
+            look.crop_y = frame_to(look.crop_y, y, 0)
+        },
+        .CropSize(by) => {
+            reveal_crop(mut look)
+            look.crop_size = frame_to(look.crop_size, by, CROP_SIZE_MIN)
+        },
+        .CropReset => {
+            look.crop_x = 5_000
+            look.crop_y = 5_000
+            look.crop_size = 10_000
         },
         .ActionSafe => look.action_safe = reveal_guides(mut look) || !look.action_safe,
         .TitleSafe => look.title_safe = reveal_guides(mut look) || !look.title_safe,
@@ -176,7 +212,13 @@ priv fn picture_box(area: Rect, png: Vec<u8>, shown: bool) -> Rect {
 priv fn crop_box(look: Look, picture: Rect) -> Rect {
     if look.crop == 0 { return picture }
     let (w, h) = CROPS[look.crop]
-    fitted(picture, w.to_f64(), h.to_f64())
+    let most = fitted(picture, w.to_f64(), h.to_f64())
+    let size = look.crop_size.to_f64() / 10_000.0
+    let cw = most.w * size
+    let ch = most.h * size
+    // AppKit measures up from the bottom, crop_y down from the top.
+    box_at(picture.x + (picture.w - cw) * (look.crop_x.to_f64() / 10_000.0),
+        picture.y + (picture.h - ch) * (1.0 - look.crop_y.to_f64() / 10_000.0), cw, ch)
 }
 
 priv fn inset(area: Rect, part: f64) -> Rect {
@@ -268,7 +310,10 @@ priv fn monitor_label(look: Look, program: bool) -> str {
     let text = if program { "Program monitor" } else { "Preview monitor" }
     if guided(look, program) {
         text.push(", guides on")
-        if look.crop > 0 { text.push(", ${CROP_NAMES[look.crop]} crop") }
+        if look.crop > 0 {
+            text.push(", ${CROP_NAMES[look.crop]} crop")
+            if framed(look) { text.push(" at ${look.crop_x / 100} % across, ${look.crop_y / 100} % down, ${look.crop_size / 100} % size") }
+        }
         if look.action_safe { text.push(", action safe") }
         if look.title_safe { text.push(", title safe") }
         if look.center { text.push(", center mark") }
@@ -279,6 +324,34 @@ priv fn monitor_label(look: Look, program: bool) -> str {
         if look.check > 0 { text.push(", ${CHECK_NAMES[look.check]} check") }
     }
     text
+}
+
+priv fn framing_available(desk: Desk) -> bool {
+    desk.work.active == .Mapping && !desk.work.adjusting && !desk.work.arranging && !desk.admin.open
+}
+
+priv fn framing_text(look: Look) -> str {
+    let help = if look.crop_size == 10_000 { "Shrink to move on a full axis" } else { "Monitor only" }
+    "FRAMING   ·   ${CROP_NAMES[look.crop]}   ·   across ${look.crop_x / 100} %   ·   down ${look.crop_y / 100} %   ·   size ${look.crop_size / 100} %   ·   ${help}   ·   Outputs stay unchanged"
+}
+
+// The Mapping tools while the crop is adjusted. One that can go no further is idle.
+priv fn framing_tool(look: Look, i: u64, rect: Rect) -> Tile {
+    let (title, spoken, action, ready) = match i {
+        0 => ("Left", "Move crop left", Action.CropMove(-CROP_STEP, 0), look.crop_x > 0),
+        1 => ("Right", "Move crop right", Action.CropMove(CROP_STEP, 0), look.crop_x < 10_000),
+        2 => ("Up", "Move crop up", Action.CropMove(0, -CROP_STEP), look.crop_y > 0),
+        3 => ("Down", "Move crop down", Action.CropMove(0, CROP_STEP), look.crop_y < 10_000),
+        4 => ("Smaller", "Make crop smaller", Action.CropSize(-CROP_SIZE_STEP), look.crop_size > CROP_SIZE_MIN),
+        5 => ("Larger", "Make crop larger", Action.CropSize(CROP_SIZE_STEP), look.crop_size < 10_000),
+        6 => ("Reset", "Reset crop position and size", Action.CropReset, framed(look)),
+        _ => ("Done", "Finish adjusting the crop", Action.CropAdjust, true),
+    }
+    let tool = studio_tile(rect, if ready { action } else { Action.Idle }, title, if i == 7 { .Selected } else { .Button })
+    if !ready { tool.ink = 0x838a90 }
+    tool.spoken = if ready { spoken.clone() } else { "${spoken}, unavailable" }
+    tool.hint = if i == 7 { "Return to the crop shapes. The framing stays." } else { "${spoken}. Only the monitor guides change." }
+    tool
 }
 
 // Two buttons at the right end of a monitor caption.

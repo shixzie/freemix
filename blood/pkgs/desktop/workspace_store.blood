@@ -41,6 +41,10 @@ priv struct WorkspaceLook {
     check: u64
     check_program: bool
     split: u64
+    // A file without them has the centered crop at full size.
+    crop_x: u64 = 5_000
+    crop_y: u64 = 5_000
+    crop_size: u64 = 10_000
 }
 
 @derive(std.Json)
@@ -85,6 +89,7 @@ priv fn workspace_places(found: Vec<u64>) -> bool {
 priv fn workspace_look_fits(look: WorkspaceLook) -> bool {
     look.crop < CROPS.len() && look.strength < SHADE_ALPHA.len() && look.scope < SCOPE_NAMES.len() && look.check < 4
         && look.sample_x <= 9_999 && look.sample_y <= 9_999 && look.split <= 10_000
+        && look.crop_x <= 10_000 && look.crop_y <= 10_000 && look.crop_size >= CROP_SIZE_MIN && look.crop_size <= 10_000
 }
 
 priv fn workspace_row(station: Station, preset: ViewPreset) -> WorkspaceRow {
@@ -103,6 +108,7 @@ priv fn workspace_row(station: Station, preset: ViewPreset) -> WorkspaceRow {
             center: look.center, crop: look.crop, strength: look.strength, scope: look.scope, scope_program: look.scope_program,
             sampler: look.sampler, sample_program: look.sample_program, sample_x: look.sample_x, sample_y: look.sample_y,
             check: look.check, check_program: look.check_program, split: look.split,
+            crop_x: look.crop_x, crop_y: look.crop_y, crop_size: look.crop_size,
         }
         order
         wall: WorkspaceWall { mode: workspace_mode_key(wall.mode), last: wall.last, labels: wall.labels, meters: wall.meters, clock: wall.clock, positions }
@@ -126,6 +132,7 @@ priv fn workspace_preset(row: WorkspaceRow) -> Result<ViewPreset, str> {
         center: row.look.center, crop: row.look.crop, strength: row.look.strength, scope: row.look.scope, scope_program: row.look.scope_program,
         sampler: row.look.sampler, sample_program: row.look.sample_program, sample_x: row.look.sample_x, sample_y: row.look.sample_y,
         check: row.look.check, compare: false, check_program: row.look.check_program, split: row.look.split,
+        crop_x: row.look.crop_x, crop_y: row.look.crop_y, crop_size: row.look.crop_size,
     }
     let wall = WallPrefs { mode, last: row.wall.last, labels: row.wall.labels, meters: row.wall.meters, clock: row.wall.clock, positions }
     .Ok(ViewPreset { wall, look, order })

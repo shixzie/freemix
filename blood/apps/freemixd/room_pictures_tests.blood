@@ -114,3 +114,49 @@ test "web room: after a pause no input keeps its old cell, and while somebody wa
     assert rmp_kept(mut live, show, project, last + ROOM_OLD_MS + 200) == 8
     assert rmp_kept(mut live, show, project, 3_600_000) == 0
 }
+
+test "web room: Preview and the feed tile share the previous Program across repeated reads" {
+    let project = freemix.model.Project {}
+    project.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 36 }
+    let show = freemix.engine.ShowState.demo()
+    show.inputs[0].saved_kind = .Some(.MixFeed(.Program))
+    show.switcher.mixes[0].preview = .Some(.Input(freemix.switcher.input(1)))
+    show.switcher.mixes[0].program = .Input(freemix.switcher.input(2))
+    let live = new_media()
+    freemix.live_video.advance_mixes(mut live.video, show, project, [])
+    show.current_frame += 1
+    show.switcher.mixes[0].program = .Input(freemix.switcher.input(3))
+    freemix.live_video.advance_mixes(mut live.video, show, project, [])
+    for now in [1_000u64, 1_200u64] {
+        let sheet = room_draw(mut live, show, project, now)
+        // Camera 2 was red, Camera 3 is green.
+        assert sheet.picture.pixels[(90 * 640 + 160) * 4] == 200
+        assert sheet.picture.pixels[(225 * 640 + 80) * 4] == 200
+        assert sheet.picture.pixels[(90 * 640 + 480) * 4 + 1] == 200
+    }
+    show.current_frame += 1
+    freemix.live_video.advance_mixes(mut live.video, show, project, [])
+    let next = room_draw(mut live, show, project, 1_400)
+    assert next.picture.pixels[(225 * 640 + 80) * 4 + 1] == 200
+}
+
+test "web room: Program shows the captured upstream mix even when Preview fails" {
+    let project = freemix.model.Project {}
+    project.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 36 }
+    let show = freemix.engine.ShowState.demo()
+    show.switcher.mixes.push(freemix.switcher.MixState.new(2, .OutputOnly { program: .Input(freemix.switcher.input(2)) }))
+    show.switcher.mixes[0].program = .Mix(2)
+    show.switcher.mixes[0].preview = .Some(.Input(freemix.switcher.input(99)))
+    let live = new_media()
+    let limit = live.video.scenes.limit
+    freemix.live_video.advance_mixes(mut live.video, show, project, [])
+    show.current_frame += 1
+    show.switcher.mixes[1].program = .Input(freemix.switcher.input(3))
+    freemix.live_video.advance_mixes(mut live.video, show, project, [])
+    live.video.linear.enabled = true
+    let sheet = room_draw(mut live, show, project, 1_000)
+    assert live.video.linear.enabled && !live.room_big.linear.enabled && !live.room_small.linear.enabled
+    assert sheet.picture.pixels[(90 * 640 + 160) * 4] == 0
+    assert sheet.picture.pixels[(90 * 640 + 480) * 4] == 200
+    assert live.video.scenes.limit == limit && live.room_big.scenes.limit == 0 && live.room_small.scenes.limit == 0
+}

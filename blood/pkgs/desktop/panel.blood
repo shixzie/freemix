@@ -65,6 +65,11 @@ priv fn hide_panel(mut admin: Admin) {
 }
 
 /// Returns true when `action` belonged to the Devices panel.
+priv fn window_panel_action(mut desk: Desk, action: Action, rows: u64) -> bool {
+    if action == .Clear && desk.admin.open { let _ = next_command(mut desk, .Clear) }
+    panel_action(mut desk.admin, action, desk.now, rows)
+}
+
 priv fn panel_action(mut admin: Admin, action: Action, now: u64, rows: u64) -> bool {
     match action {
         .Devices => {

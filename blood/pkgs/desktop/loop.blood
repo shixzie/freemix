@@ -55,13 +55,28 @@ priv const MS: u64 = 1_000_000
 // A picture older than this is blanked, never presented as live.
 priv const STALE: u64 = 2_000 * MS
 
+// Menu shortcuts follow the keyboard layout. Physical Q and W are A and
+// Z on AZERTY, so their key codes alone must never close the show.
+priv fn command_shortcut(event: Obj, flags: u64) -> Action needs { AppKit } {
+    if AppKit.repeating(event) || flags & 0xa0000 != 0 { return .Idle }
+    let .Some(text) = AppKit.plain_key(event) else { return .Idle }
+    if flags & 0x40000 != 0 { return if AppKit.equal(text, ns("f")) { Action.FullScreen } else { Action.Idle } }
+    if AppKit.equal(text, ns("q")) || AppKit.equal(text, ns("w")) { return .Quit }
+    if AppKit.equal(text, ns("d")) { return .Devices }
+    if AppKit.equal(text, ns("m")) { return .Minimize }
+    if AppKit.equal(text, ns("h")) { return .Hide }
+    .Idle
+}
+
 priv fn event_action(win: Obj, event: Obj, tiles: Vec<Tile>) -> Action needs { AppKit } {
     let kind = AppKit.kind(event)
     if kind == 1 || kind == 10 {
         if AppKit.owner(event) is .Some(owner) {
             if owner.raw == win.raw {
                 if kind == 10 {
-                    return shortcut(AppKit.key(event), AppKit.modifiers(event), AppKit.repeating(event))
+                    let flags = AppKit.modifiers(event)
+                    if flags & 0x100000 != 0 { return command_shortcut(event, flags) }
+                    return shortcut(AppKit.key(event), flags, AppKit.repeating(event))
                 }
                 return hit(tiles, AppKit.point(event))
             }
@@ -481,7 +496,7 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
                 changed = true
                 continue
             }
-            if panel_action(mut desk.admin, action, desk.now, rows) {
+            if window_panel_action(mut desk, action, rows) {
                 changed = true
                 continue
             }
@@ -506,6 +521,10 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         if quit {
             if !linked || !GraphicsLink.keep_open(std.sys.Clock.now()) { break }
             graphics_open(mut desk, true)
+            if AppKit.hidden(app) { AppKit.unhide(app, .None) }
+            if AppKit.minimized(win) { AppKit.restore(win, .None) }
+            AppKit.show(win, .None)
+            AppKit.activate(app, true)
             changed = true
         }
         let now = std.sys.Clock.now()
@@ -550,8 +569,8 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
             paint_bars(canvas, meter_bars(desk, area))
         }
         let watching = offscreen || AppKit.occlusion(win) & 2 != 0
-        source_tick(desk, tiles, traffic, watching && !desk.graphics_open, lanes.sources, mut thumb_cache)
-        paint_thumbs(canvas, desk, tiles, traffic, mut thumb_cache)
+        source_tick(desk, tiles, watching && !desk.graphics_open, lanes.sources, mut thumb_cache)
+        paint_thumbs(canvas.thumbs, desk, tiles, mut thumb_cache)
         // Picture sizes can change without any other change.
         let boxes = Spots {
             preview: picture_box(monitor_box(desk.look, tiles[0].rect, false), traffic.preview.png, desk.preview_image),

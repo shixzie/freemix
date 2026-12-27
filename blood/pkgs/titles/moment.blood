@@ -12,8 +12,9 @@ pub struct TitleMoment {
     pub live: str
 }
 
-/// `time_ms` is the time since the phase began, or in `.Hold` since the title did.
-pub fn TitleScene.moment(scene: TitleScene, time_ms: u64, phase: AnimationPhase) -> TitleMoment {
+/// Clocks and crawls follow scene time. Only keyframes restart at Off.
+pub fn TitleScene.moment(scene: TitleScene, time_ms: u64, phase: AnimationPhase,
+    phase_elapsed_ms: Option<u64> = .None) -> TitleMoment {
     let live: str = ""
     for element in scene.elements {
         match element.kind {
@@ -38,9 +39,10 @@ pub fn TitleScene.moment(scene: TitleScene, time_ms: u64, phase: AnimationPhase)
             break
         }
     }
+    let elapsed = phase_elapsed_ms ?? time_ms
     match phase {
-        .In => if time_ms >= end { still } else { TitleMoment { time_ms, phase: .In, live: still.live.clone() } }
-        .Out => TitleMoment { time_ms: std.num.min(time_ms, wait.saturating_add(anim.out_duration_ms)), phase: .Out, live: still.live.clone() }
+        .In => if elapsed >= end { still } else { TitleMoment { time_ms: elapsed, phase: .In, live: still.live.clone() } }
+        .Out => TitleMoment { time_ms: std.num.min(elapsed, wait.saturating_add(anim.out_duration_ms)), phase: .Out, live: still.live.clone() }
         .Hold => still
     }
 }

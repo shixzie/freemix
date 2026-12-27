@@ -23,6 +23,8 @@ priv struct Workspaces {
     active: Station = .Switcher
     order: [u64; 8] = [0,1,2,3,4,5,6,7]
     arranging: bool = false
+    // The Mapping tools move the crop. Never part of a view.
+    adjusting: bool = false
     picked: Option<u64> = .None
     tempo: TapTempo = TapTempo {}
     drafts: [Option<ViewPreset>; 6] = [.None, .None, .None, .None, .None, .None]
@@ -107,8 +109,26 @@ priv fn workspace_action(mut desk: Desk, action: Action) -> bool {
         },
         .Arrange => {
             desk.work.arranging = !desk.work.arranging
+            desk.work.adjusting = false
             desk.work.picked = .None
             cancel_confirmation(mut desk)
+            return true
+        },
+        .CropAdjust => {
+            if desk.work.active != .Mapping || desk.work.arranging { return true }
+            desk.work.adjusting = !desk.work.adjusting
+            if desk.work.adjusting { reveal_crop(mut desk.look) }
+            cancel_confirmation(mut desk)
+            return true
+        },
+        .Crop(_) | .CropNext if desk.work.adjusting => {
+            let _ = look_action(mut desk.look, action)
+            if desk.look.crop == 0 { desk.work.adjusting = false }
+            return true
+        },
+        .CropMove(_, _) | .CropSize(_) | .CropReset => {
+            // A trailing click may still name a tool from the previous paint.
+            if desk.work.active == .Mapping && desk.work.adjusting { let _ = look_action(mut desk.look, action) }
             return true
         },
         .SwapTool(station, slot) => {
@@ -118,6 +138,7 @@ priv fn workspace_action(mut desk: Desk, action: Action) -> bool {
         _ => return workspace_transition(mut desk, action),
     }
     desk.work.arranging = false
+    desk.work.adjusting = false
     desk.work.picked = .None
     desk.work.order = preset.order
     desk.work.wall = preset.wall
@@ -249,6 +270,7 @@ priv fn station_tool(desk: Desk, i: u64, rect: Rect) -> Tile {
     let station = desk.work.active
     if station == .Switcher { return overlay_tile(desk, (i + 1).to_u8(), rect) }
     let look = desk.look
+    if station == .Mapping && desk.work.adjusting { return framing_tool(look, i, rect) }
     let (title, action) = match station {
         .Editor => station_editor_tool(i),
         .Mapping => if i < CROPS.len() { (CROP_NAMES[i].clone(), Action.Crop(i)) }

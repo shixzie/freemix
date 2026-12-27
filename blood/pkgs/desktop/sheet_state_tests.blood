@@ -1,8 +1,7 @@
 namespace freemix.desktop
 
 priv fn sheet_test_job(bank: SourceBank, desk: Desk) -> SourceJob {
-    let traffic = Traffic { preview: Feed {}, program: Feed {} }
-    let next = source_next(bank, desk, traffic, [true,true,true,true,true,true,true,true])
+    let next = source_next(bank, desk, [true,true,true,true,true,true,true,true])
     next ?? SourceJob { epoch: 0, id: 0, slot: 0, sent: 0 }
 }
 
@@ -90,4 +89,34 @@ test "sheet: a stale frame or repeated sequence cannot renew a picture" {
     sheet_admit(mut state, 5, 102, [], 3)
     sheet_admit(mut state, 6, 100, [], 4)
     assert state.sequence == 5 && state.until == 2 + SHEET_LIFETIME
+}
+
+test "sheet: a revision drains the old request and a rotating cell cannot renew before the second fresh sheet" {
+    let desk = online(12)
+    desk.work.active = .Wall
+    let bank = SourceBank {}
+    source_sync(mut bank, desk, true)
+    sheet_test_reply(mut bank, mut desk, .Picture { sequence: 1, frame: 1, cells: [] })
+    sheet_test_reply(mut bank, mut desk, .Picture { sequence: 2, frame: 2, cells: [SheetCell { id: 41, png: pixel() }] })
+    let expiry = bank.sheet.until
+    bank.expires[0] = expiry
+    let old = sheet_test_job(bank, desk)
+    bank.busy = true
+    let status = fixture(12)
+    status.revision += 1
+    status.frame = 10
+    desk.status = .Some(move status)
+    source_sync(mut bank, desk, true)
+    assert bank.busy && bank.epoch != old.epoch && bank.sheet.pending.is_empty()
+    assert bank.expires[0] == expiry && bank.sheet.warm && bank.sheet.floor == 10
+    let stale = SheetResult.Picture { sequence: 3, frame: 10, cells: [SheetCell { id: 41, png: pixel() }] }
+    source_accept(mut bank, SourceReply { job: old, finished: desk.now, png: [], sheet: .Some(move stale) }, desk.now)
+    assert !bank.busy && bank.sheet.warm && bank.sheet.pending.is_empty()
+    desk.now = bank.due
+    sheet_test_reply(mut bank, mut desk, .Picture { sequence: 4, frame: 9, cells: [] })
+    assert bank.sheet.warm
+    sheet_test_reply(mut bank, mut desk, .Picture { sequence: 5, frame: 10, cells: [SheetCell { id: 41, png: pixel() }] })
+    assert !bank.sheet.warm && bank.sheet.pending.is_empty() && bank.expires[0] == expiry
+    sheet_test_reply(mut bank, mut desk, .Picture { sequence: 6, frame: 11, cells: [SheetCell { id: 41, png: pixel() }] })
+    assert bank.sheet.pending.len() == 1 && bank.sheet.until > expiry
 }

@@ -1,5 +1,24 @@
 namespace freemix.desktop
 
+test "monitor guides: Switcher and Wall show sampled values without hiding warnings" {
+    let desk = online(8)
+    let area = box_at(0.0, 0.0, 800.0, 560.0)
+    for station in [Station.Switcher, .Wall] {
+        assert workspace_action(mut desk, .Workspace(station))
+        desk.look.sampler = true
+        desk.look.sample_program = false
+        desk.sample = take_sample([35, 43, 61, 255], 1, 1, false, inquiry(desk.look, false))
+        let tiles = layout(desk, area)
+        assert tiles.any { t => t.rect.w > 0.0 && t.title.contains("R 35  G 43  B 61") && t.hint.contains("#232B3D") }
+        desk.look.sampler = false
+        desk.look.check = 2
+        assert layout(desk, area).any { t => t.rect.w > 0.0 && t.title.contains("Exposure") }
+        say(mut desk, .Warn, "Cut UNCONFIRMED")
+        assert layout(desk, area).any { t => t.rect.w > 0.0 && t.title == "Cut UNCONFIRMED" }
+        say(mut desk, .Quiet, "")
+    }
+}
+
 test "wall: refusals and unknown outcomes remain visible without labels or monitors" {
     let desk = online(8)
     assert workspace_action(mut desk, .Workspace(.Wall))

@@ -1,6 +1,6 @@
 namespace freemix_cli_main
 
-// Program/Preview rendering: deterministic frames from each project input's
+// Program/Preview rendering: deterministic frames from the selected input's
 // simulated source, composited through `freemix.render.render_program` /
 // `render_preview` (busy full-frame scene) and encoded to PPM, PNG, JPEG or WebP.
 //
@@ -83,7 +83,7 @@ pub fn source_frame_for_input(
             .Solid { red, green, blue, alpha } => solid_frame(width, height, rate, red, green, blue, alpha),
             .Bars => simulated_bars_frame(frame_number, source_id, rate, width, height)?,
         },
-        _ => simulated_bars_frame(frame_number, source_id, rate, width, height)?,
+        _ => fail CliFailure.domain("cannot render input ${source_id} (${input_kind_token(input.kind)}) offline; only simulated bars and solid colors are supported"),
     }
 }
 
@@ -107,13 +107,17 @@ pub fn render_bus_frame(
         fail CliFailure.domain("engine show has no Program/Preview input")
     }
     let frame_number = session.show.current_frame
-    let frames: Vec<freemix.render.SourceFrame> = []
-    for input in session.project.inputs {
-        let raw = source_frame_for_input(session.project.clone(), input.clone(), frame_number, width, height)?
-        frames.push(freemix.render.SourceFrame.new(input.id.value, raw))
+    // The full-frame scene binds only the selected bus. Other inputs can be
+    // live sources or titles that the offline renderer cannot open.
+    let selected = if preview { preview_id } else { program_id }
+    let .Some(input) = session.project.input(input_id(selected)) else {
+        fail CliFailure.domain("unknown input `${selected}`")
     }
+    let raw = source_frame_for_input(session.project, input, frame_number, width, height)?
+    let frames: Vec<freemix.render.SourceFrame> = [freemix.render.SourceFrame.new(selected, raw)]
     let pts_ns = 0i64
     let request = freemix.render.ShowRenderInput.new(program_id, preview_id, frame_number, pts_ns, width, height)
+    request.missing_policy = .Fail
     let grades = freemix.render.GradeSet.new()
     let grade_cache = freemix.render.CompiledGradeCache.new()
     let title_cache = freemix.render.TitleRenderCache.new()

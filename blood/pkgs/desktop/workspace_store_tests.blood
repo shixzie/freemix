@@ -12,7 +12,8 @@ priv fn wst_preset(n: u64) -> ViewPreset {
     let preset = ViewPreset {
         look: Look { preview: true, program: true, action_safe: false, title_safe: false, center: true, crop: n % 6, strength: 3,
             scope: n % 5, scope_program: false, sampler: true, sample_program: false, sample_x: 9_999, sample_y: n,
-            check: n % 4, compare: false, check_program: true, split: 10_000 - n }
+            check: n % 4, compare: false, check_program: true, split: 10_000 - n,
+            crop_x: 10_000 - n, crop_y: n, crop_size: 2_500 + n }
         wall: WallPrefs { mode: .Quad, last: true, labels: false, meters: false, clock: false }
     }
     preset.order[0] = n + 1
@@ -102,6 +103,11 @@ test "workspace store: damaged and foreign files are refused and never written o
         good.replace("\"sample_x\":5000", "\"sample_x\":10000"),
         good.replace("\"sample_y\":5000", "\"sample_y\":10000"),
         good.replace("\"split\":5000", "\"split\":10001"),
+        good.replace("\"crop_x\":5000", "\"crop_x\":10001"),
+        good.replace("\"crop_x\":5000", "\"crop_x\":-1"),
+        good.replace("\"crop_y\":5000", "\"crop_y\":10001"),
+        good.replace("\"crop_size\":10000", "\"crop_size\":2499"),
+        good.replace("\"crop_size\":10000", "\"crop_size\":10001"),
         good.replace("\"order\":[0,1", "\"order\":[1,1"),
         good.replace("\"order\":[0,1", "\"order\":[8,1"),
         good.replace("\"order\":[0,1", "\"order\":[1"),
@@ -121,6 +127,21 @@ test "workspace store: damaged and foreign files are refused and never written o
             assert workspaces_save(WST_PATH, WorkspaceSave { station: .Vj, preset: wst_preset(1) }) is .Err(_)
             assert std.sys.Fs.read(WST_PATH)? == std.bytes.of_str(text)
         }
+    }
+}
+
+test "workspace store: a view without framing is centered at full size, and adjusting is never written" {
+    provide { std.sys.MemFs } {
+        let good = wst_text()
+        let old = good.replace(",\"crop_x\":5000,\"crop_y\":5000,\"crop_size\":10000", "")
+        assert old != good && !old.contains("crop_x") && !old.contains("crop_size")
+        wst_put(old)?
+        assert wst_same(wst_read()?[0], ViewPreset { look: Look {} })
+        let desk = online(8)
+        assert workspace_action(mut desk, .Workspace(.Mapping)) && workspace_action(mut desk, .CropAdjust)
+        assert look_action(mut desk.look, .CropSize(-500)) && workspace_action(mut desk, .StoreView)
+        let text = workspaces_encode(desk.work.saved)
+        assert text.contains("\"crop_size\":9500") && !text.contains("adjusting")
     }
 }
 
@@ -160,7 +181,9 @@ test "workspace store: a view that could not be read back is not saved" {
         order.order[3] = order.order[4]
         let wall = wst_preset(1)
         wall.wall.positions[3] = 8
-        for preset in [look, order, wall] {
+        let frame = wst_preset(1)
+        frame.look.crop_size = CROP_SIZE_MIN - 1
+        for preset in [look, order, wall, frame] {
             assert workspaces_save(WST_PATH, WorkspaceSave { station: .Vj, preset: preset.clone() }) is .Err(_)
         }
         assert !std.sys.Fs.exists(WST_PATH)?

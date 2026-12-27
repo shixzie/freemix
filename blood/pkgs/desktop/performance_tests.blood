@@ -1,0 +1,103 @@
+namespace freemix.desktop
+
+test "performance: fixed deck keeps both monitor images and all source targets" {
+    for area in [box_at(0.0, 0.0, 800.0, 560.0), box_at(0.0, 0.0, 1180.0, 760.0), box_at(0.0, 0.0, 2560.0, 1440.0)] {
+        let desk = online(8)
+        desk.preview_image = true
+        desk.program_image = true
+        let base = layout(desk, area)
+        assert workspace_action(mut desk, .Workspace(.Vj))
+        let tiles = layout(desk, area)
+        assert tiles.len() == base.len()
+        for i in 0..6 { assert same(tiles[i], base[i]) }
+        let cards = 0u64
+        for i in 0..tiles.len() {
+            if tiles[i].action is .Select(_) {
+                assert same(tiles[i], base[i])
+                cards += 1
+            }
+        }
+        assert cards == 8
+        let r = mixer_rect(area)
+        let deck: Vec<Tile> = []
+        performance_deck(mut deck, desk, r)
+        assert deck.len() == MIXER_TILES
+        for slot in 0..8 {
+            let pad = deck[slot].rect
+            let action = deck[slot].action
+            if slot < 6 { assert action == .TransitionStyle(slot) }
+            if slot == 6 { assert action == .TapTempo }
+            if slot == 7 { assert action == .Idle }
+            assert hit(tiles, Point { x: pad.x + pad.w / 2.0, y: pad.y + pad.h / 2.0 }) == action
+        }
+        for item in deck {
+            let b = item.rect
+            if b.w == 0.0 { continue }
+            assert b.x >= r.x && b.y >= r.y
+            assert b.x + b.w <= r.x + r.w + 0.001 && b.y + b.h <= r.y + r.h
+        }
+    }
+}
+
+test "performance: tap history rolls in order and clears on a long pause" {
+    let desk = online(8)
+    assert workspace_action(mut desk, .Workspace(.Vj))
+    for ms in [0u64, 250, 550, 950, 1450, 2250] {
+        desk.now = ms * MS
+        assert workspace_action(mut desk, .TapTempo)
+    }
+    let r = box_at(8.0, 30.0, 784.0, 100.0)
+    let taps: Vec<Tile> = []
+    performance_intervals(mut taps, desk.work.tempo, r)
+    assert taps[0].title == "300 ms" && taps[3].title == "400 ms"
+    assert taps[6].title == "500 ms" && taps[9].title == "800 ms"
+    assert taps[2].rect.w < taps[11].rect.w
+    desk.now += 2001 * MS
+    assert workspace_action(mut desk, .TapTempo)
+    let reset: Vec<Tile> = []
+    performance_intervals(mut reset, desk.work.tempo, r)
+    for i in 0..4 {
+        assert reset[i * 3].title == "—" && reset[i * 3 + 2].rect.w == 0.0
+    }
+}
+
+test "performance: recalled BPM pad applies the measured beat without firing a take" {
+    let desk = online(8)
+    assert workspace_action(mut desk, .Workspace(.Vj))
+    let r = box_at(8.0, 30.0, 784.0, 100.0)
+    assert workspace_action(mut desk, .Arrange)
+    let swap: Vec<Tile> = []
+    performance_deck(mut swap, desk, r)
+    for slot in 0..8 { assert swap[slot].action == .SwapTool(.Vj, slot) }
+    assert workspace_action(mut desk, swap[7].action)
+    assert workspace_action(mut desk, swap[0].action)
+    assert workspace_action(mut desk, .StoreView)
+    assert workspace_action(mut desk, .DefaultView)
+    assert workspace_action(mut desk, .RecallView)
+    assert workspace_action(mut desk, .TapTempo)
+    desk.now += 400 * MS
+    assert workspace_action(mut desk, .TapTempo)
+    let deck: Vec<Tile> = []
+    performance_deck(mut deck, desk, r)
+    assert deck[0].action == .UseBeat && deck[0].title == "150 BPM"
+    assert deck[7].action == .TransitionStyle(0)
+    desk.follow = .Some(.Mix)
+    assert workspace_action(mut desk, deck[0].action) && desk.speed == 500
+    desk.follow = .None
+    assert workspace_action(mut desk, deck[0].action) && desk.speed == 400
+    assert desk.pending.is_none() && desk.follow.is_none()
+}
+
+test "performance: inspector follows realized Preview and clears stale details offline" {
+    let desk = online(8)
+    let status = fixture(8)
+    status.desired_preview = 43
+    desk.status = .Some(move status)
+    let r = box_at(8.0, 80.0, 280.0, 40.0)
+    let tiles: Vec<Tile> = []
+    performance_preview(mut tiles, desk, r)
+    assert tiles[0].title == "  Camera 2" && tiles[1].title == "#42  ·  camera"
+    desk.online = false
+    performance_preview(mut tiles, desk, r)
+    assert tiles[2].title == "  Offline" && tiles[3].title.is_empty()
+}

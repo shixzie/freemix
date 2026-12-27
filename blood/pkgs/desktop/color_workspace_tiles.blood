@@ -1,0 +1,200 @@
+namespace freemix.desktop
+
+// The Color tab's inspector. It only sends actions that the menu and the tool
+// row already have; all of them change this window and never an output.
+// It draws in the scene tiles, which AppKit stacks above the monitors.
+
+priv const COLOR_ROWS: u64 = 15
+priv const COLOR_GAP: f64 = 8.0
+
+// Zero hides the inspector and gives the monitors the whole width. `room` is
+// the height between the transport and the tabs.
+priv fn color_width(desk: Desk, w: f64, room: f64) -> f64 {
+    if desk.work.active != .Color || desk.admin.open || desk.graphics_open { return 0.0 }
+    if w < 740.0 || room < 6.0 + 17.0 * COLOR_ROWS.to_f64() { return 0.0 }
+    canvas_within(w * 0.2, 196.0, 280.0)
+}
+
+// The width that both monitors share. `layout` takes `half` from this.
+priv fn color_monitor_width(desk: Desk, w: f64, room: f64) -> f64 {
+    let side = color_width(desk, w, room)
+    if side > 0.0 { w - side - COLOR_GAP } else { w }
+}
+
+// `area` spans both monitors and the inspector.
+priv fn color_panel(desk: Desk, area: Rect) -> Rect {
+    let side = color_width(desk, area.w, area.h)
+    if side == 0.0 { return no_box() }
+    box_at(area.x + area.w - side, area.y + 2.0, side, area.h - 2.0)
+}
+
+// AppKit captions occupy size + 5 points. At 800 × 560 we have 271.6
+// points, enough for fifteen 16-point captions and one-point gutters.
+priv fn color_row(panel: Rect, i: u64) -> Rect {
+    let step = std.f64.min(30.0, (panel.h - 4.0) / COLOR_ROWS.to_f64())
+    box_at(panel.x + 6.0, panel.y + panel.h - 2.0 - (i + 1).to_f64() * step, panel.w - 12.0, step - 1.0)
+}
+
+priv fn color_hint(action: Action) -> str {
+    match action {
+        .Scope(0) => "Hides the scope. / Oculta el instrumento de medición.",
+        .Scope(1) => "Shows brightness across the picture. / Muestra el brillo a lo ancho de la imagen.",
+        .Scope(2) => "Shows red, green and blue side by side. / Muestra rojo, verde y azul uno al lado del otro.",
+        .Scope(3) => "Shows hue and saturation. / Muestra el tono y la saturación.",
+        .ScopeBus(_) => "Chooses the monitor that the scope measures. / Elige el monitor que se mide.",
+        .Sampler => "Reads one pixel. Click the picture to place it. / Lee un píxel. Haga clic en la imagen para situarlo.",
+        .SampleBus(_) => "Turns the sampler on for this monitor. / Activa el muestreador en este monitor.",
+        .SampleMove(_, _) => "Moves the sampler by one percent of the picture. / Mueve el muestreador un uno por ciento de la imagen.",
+        .SplitAt(_) => "Places the line between the reference and the live picture. / Sitúa la línea entre la referencia y la imagen en vivo.",
+        _ => action_hint(action),
+    }
+}
+
+priv fn color_button(mut tiles: Vec<Tile>, r: Rect, action: Action, title: str, spoken: str) {
+    let item = studio_tile(r, action, title, .Button)
+    item.spoken = spoken.clone()
+    if action == .Idle {
+        item.bg = PANEL
+        item.ink = DIM
+        item.spoken = "${spoken}, unavailable"
+    }
+    tiles.push(move item)
+}
+
+// Equal choices in one row; `selected` past the end marks none.
+priv fn color_choices(mut tiles: Vec<Tile>, r: Rect, selected: u64, titles: Vec<str>, actions: Vec<Action>, spoken: Vec<str>) {
+    if spoken.len() != actions.len() { return }
+    let start = tiles.len()
+    inspector_segments(mut tiles, r, selected, titles, actions)
+    for i in start..tiles.len() {
+        let at = i - start
+        tiles[i].spoken = if at == selected { "${spoken[at]}, selected" } else { spoken[at].clone() }
+    }
+}
+
+// A section name with its monitor choice at the right.
+priv fn color_heading(mut tiles: Vec<Tile>, r: Rect, title: str, selected: u64, preview: Action, program: Action, what: str) {
+    let side = r.w * 0.52
+    tiles.push(studio_caption(box_at(r.x, r.y, r.w - side, r.h), title, DIM, true))
+    color_choices(mut tiles, box_at(r.x + r.w - side, r.y, side, r.h), selected, ["PVW", "PGM"],
+        [preview, program], ["${what} Preview", "${what} Program"])
+}
+
+priv fn color_bus(program: bool) -> u64 { if program { 1 } else { 0 } }
+
+// Whole percent. A button that could not move the value has no action.
+priv fn color_stepper(mut tiles: Vec<Tile>, r: Rect, title: str, value: u64, top: u64, less: Action, more: Action) {
+    tiles.push(studio_caption(box_at(r.x, r.y, 54.0, r.h), title, WHITE))
+    let start = tiles.len()
+    inspector_stepper(mut tiles, box_at(r.x + 54.0, r.y, r.w - 54.0, r.h), value / 100,
+        if value > 0 { less } else { .Idle }, if value < top { more } else { .Idle })
+    for i in start..tiles.len() {
+        tiles[i].spoken = "${title}, ${tiles[i].spoken}"
+        if tiles[i].action == .Idle {
+            tiles[i].ink = DIM
+            tiles[i].spoken = if i == start + 1 { "${title}, ${value / 100}" } else { "${tiles[i].spoken}, unavailable" }
+        }
+    }
+}
+
+priv fn color_scope(mut tiles: Vec<Tile>, look: Look, panel: Rect) {
+    color_heading(mut tiles, color_row(panel, 0), "SCOPE", color_bus(look.scope_program), .ScopeBus(false), .ScopeBus(true), "Measure")
+    color_choices(mut tiles, color_row(panel, 1), look.scope, ["Off", "Wave", "Parade"],
+        [.Scope(0), .Scope(1), .Scope(2)], ["Scope off", "Waveform", "RGB parade"])
+    // Kinds 3 and 4 are the first two choices of this row.
+    let second = if look.scope >= 3 { look.scope - 3 } else { 2 }
+    color_choices(mut tiles, color_row(panel, 2), second, ["Vector", "Histogram"],
+        [.Scope(3), .Scope(4)], ["Vectorscope", "Histogram"])
+}
+
+priv fn color_reading(mut tiles: Vec<Tile>, desk: Desk, first: Rect, second: Rect) {
+    if desk.sample is .Some(s) && s.program == desk.look.sample_program
+        && s.x == desk.look.sample_x * s.width / 10_000 && s.y == desk.look.sample_y * s.height / 10_000 {
+        let color = s.red.to_u64() * 65_536 + s.green.to_u64() * 256 + s.blue.to_u64()
+        let hex = "#${hex_byte(s.red)}${hex_byte(s.green)}${hex_byte(s.blue)}"
+        let swatch = tile(box_at(first.x, first.y + 1.0, 46.0, first.h - 2.0), .Idle, "", "", color, color, 10.0)
+        swatch.spoken = "Sampled color ${hex}"
+        tiles.push(move swatch)
+        tiles.push(studio_caption(box_at(first.x + 54.0, first.y, first.w - 54.0, first.h), "${hex}   Y ${s.luma} %", WHITE))
+        tiles.push(studio_caption(second, "R ${s.red}   G ${s.green}   B ${s.blue}", WHITE))
+        return
+    }
+    tiles.push(studio_caption(first, "Reading…", DIM))
+}
+
+priv fn color_sampler(mut tiles: Vec<Tile>, desk: Desk, panel: Rect) {
+    let look = desk.look
+    // Keep the toggle and the two bus choices together, even at minimum size.
+    let row = color_row(panel, 3)
+    let side = row.w * 0.52
+    inspector_toggle(mut tiles, box_at(row.x, row.y, row.w - side - 4.0, row.h), "Sampler", look.sampler, .Sampler)
+    color_choices(mut tiles, box_at(row.x + row.w - side, row.y, side, row.h),
+        if look.sampler { color_bus(look.sample_program) } else { 2 }, ["PVW", "PGM"],
+        [.SampleBus(false), .SampleBus(true)], ["Sample Preview", "Sample Program"])
+    let shown = if look.sample_program { desk.program_image } else { desk.preview_image }
+    if !look.sampler || !shown {
+        let text = if look.sampler { "No picture" } else { "Turn on to read a pixel" }
+        tiles.push(studio_caption(color_row(panel, 4), text, DIM))
+        return
+    }
+    color_stepper(mut tiles, color_row(panel, 4), "X %", look.sample_x, 9_999, .SampleMove(-100, 0), .SampleMove(100, 0))
+    color_stepper(mut tiles, color_row(panel, 5), "Y %", look.sample_y, 9_999, .SampleMove(0, -100), .SampleMove(0, 100))
+    color_reading(mut tiles, desk, color_row(panel, 6), color_row(panel, 7))
+}
+
+// Keep the duplicate reference actions in the source header consistent with
+// the inspector. A lost picture must never prevent switching the wipe off.
+priv fn color_reference_buttons(mut tiles: Vec<Tile>, desk: Desk, start: u64) {
+    let shown = if desk.look.check_program { desk.program_image } else { desk.preview_image }
+    if shown { return }
+    for i in start..tiles.len() {
+        let action = tiles[i].action
+        if action == .GrabChecked || (action == .Compare && !desk.look.compare) {
+            tiles[i].action = .Idle
+            tiles[i].ink = DIM
+            tiles[i].spoken = "${tiles[i].spoken}, unavailable"
+            tiles[i].hint = "No picture on this monitor. / No hay imagen en este monitor."
+        }
+    }
+}
+
+priv fn color_compare(mut tiles: Vec<Tile>, desk: Desk, panel: Rect) {
+    let look = desk.look
+    let bus = if look.check_program { "Program" } else { "Preview" }
+    let shown = if look.check_program { desk.program_image } else { desk.preview_image }
+    let held = !desk.held.is_empty()
+    color_heading(mut tiles, color_row(panel, 8), "MATCH", color_bus(look.check_program), .CheckBus(false), .CheckBus(true), "Compare on")
+    // The first comparison grabs the picture on screen, so it needs one.
+    if look.compare || shown { inspector_toggle(mut tiles, color_row(panel, 9), "Reference wipe", look.compare, .Compare) }
+    else { tiles.push(studio_caption(color_row(panel, 9), "No ${bus} picture", DIM)) }
+    let pair = color_row(panel, 10)
+    color_button(mut tiles, inspector_cell(pair, 0, 2), if shown { .GrabChecked } else { .Idle }, "Grab", "Grab ${bus} as reference")
+    color_button(mut tiles, inspector_cell(pair, 1, 2), if held { .DropReference } else { .Idle }, "Forget", "Forget reference")
+    tiles.push(studio_caption(color_row(panel, 11), if held { "Ref: ${desk.held}" } else { "No reference" }, if held { WHITE } else { DIM }))
+    if look.compare && shown && held {
+        inspector_slider(mut tiles, color_row(panel, 12), look.split.to_f64() / 10_000.0,
+            [.SplitAt(0), .SplitAt(2_500), .SplitAt(5_000), .SplitAt(7_500), .SplitAt(10_000)],
+            ["Wipe 0 %", "Wipe 25 %", "Wipe 50 %", "Wipe 75 %", "Wipe 100 %"])
+        color_stepper(mut tiles, color_row(panel, 13), "Wipe %", look.split, 10_000, .SplitMove(-200), .SplitMove(200))
+    } else { tiles.push(studio_caption(color_row(panel, 12), if look.compare { "Wipe paused" } else { "Wipe is off" }, DIM)) }
+    color_choices(mut tiles, color_row(panel, 14), look.check, ["Off", "Mono", "Expo", "Clip"],
+        [.Check(0), .Check(1), .Check(2), .Check(3)],
+        ["Picture check off", "Monochrome check", "Exposure check", "Clipping check"])
+}
+
+// Always SCENE_TILES entries, all blank outside the Color tab.
+priv fn color_tools(mut tiles: Vec<Tile>, desk: Desk, area: Rect) {
+    let start = tiles.len()
+    let panel = color_panel(desk, area)
+    if panel.w > 0.0 {
+        scene_solid(mut tiles, panel, PANEL)
+        color_scope(mut tiles, desk.look, panel)
+        color_sampler(mut tiles, desk, panel)
+        color_compare(mut tiles, desk, panel)
+        for i in start..tiles.len() {
+            if tiles[i].size > 11.0 { tiles[i].size = 11.0 }
+            if tiles[i].action != .Idle { tiles[i].hint = color_hint(tiles[i].action) }
+        }
+    }
+    while tiles.len() < start + SCENE_TILES { tiles.push(blank()) }
+}

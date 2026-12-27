@@ -233,6 +233,8 @@ priv fn cli_error_phrases() -> Vec<(str, str)> {
             "no se puede leer el archivo ({a})"),
         ("cannot read the {a}; nothing was sent",
             "no se puede leer ({a}); no se envió nada"),
+        ("cannot render input {a} ({b}) offline; only simulated bars and solid colors are supported",
+            "no se puede generar la imagen de la entrada {a} ({b}) sin conexión; solo se admiten barras y colores sólidos simulados"),
         ("cannot render simulated input {a}: {b}",
             "no se puede generar la imagen de la entrada simulada {a}: {b}"),
         ("cannot write `{a}`: {b}",
