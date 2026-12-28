@@ -49,10 +49,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     }
                 } else if !args.is_empty() && args[0] == "support-bundle" {
                     provide { std.tasks.PoolTasks } { run_support(args) }
-                } else if !args.is_empty() && args[0] == "stream-services" {
-                    run_stream_services(args.view_of())
-                } else if !args.is_empty() && args[0] == PROJECT_WORD {
-                    run_project(args.view_of())
+                } else if run_file_word(args.view_of()) is .Some(done) {
+                    done
                 } else if is_keymap_listen(args.view_of()) {
                     provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.tasks.PoolTasks } { provide { freemix.process.Processes.Posix } { run_keymap_listen(args) } }
                 } else if is_keymap_press(args.view_of()) {
@@ -66,6 +64,14 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 code
             }
     } }
+}
+
+/// The commands that need nothing but the files here.
+priv fn run_file_word(args: [str]) -> Option<CliOutcome> needs { freemix.vetting.FileTrial, std.sys.Fs, std.sys.Clock, std.sys.Signals } {
+    if args.is_empty() { return .None }
+    if args[0] == "stream-services" { return .Some(run_stream_services(args)) }
+    if args[0] == PROJECT_WORD { return .Some(run_project(args)) }
+    .None
 }
 
 priv fn print_outcome(outcome: CliOutcome) -> u8 needs { std.sys.Stdio } {
