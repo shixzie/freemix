@@ -1,12 +1,20 @@
 namespace freemixd_main
 
-priv service HdrOrders { fn orders() -> Vec<(u64, bool)> }
+priv service HdrOrders {
+    fn note_order(id: u64, unconverted: bool)
+    fn orders() -> Vec<(u64, bool)>
+}
+
+priv layer HdrBook: HdrOrders {
+    let heard: std.sync.Mutex<Vec<(u64, bool)>> = std.sync.Mutex.new([])
+    fn note_order(id: u64, unconverted: bool) { heard.with { mut all => all.push((id, unconverted)) } }
+    /// What came since the last call.
+    fn orders() -> Vec<(u64, bool)> { heard.with { mut all => std.mem.take(mut all) } }
+}
 
 /// Writes down what the readers are told.
-priv layer HdrEar: freemix.live_source.Sources, HdrOrders needs { freemix.live_source.Sources } {
-    let heard: std.sync.Mutex<Vec<(u64, bool)>> = std.sync.Mutex.new([])
-    fn orders() -> Vec<(u64, bool)> { heard.with { mut all => std.mem.take(mut all) } }
-    fn set_hdr(id: u64, unconverted: bool) { heard.with { mut all => all.push((id, unconverted)) } }
+priv layer HdrEar: freemix.live_source.Sources needs { freemix.live_source.Sources, HdrOrders } {
+    fn set_hdr(id: u64, unconverted: bool) { HdrOrders.note_order(id, unconverted) }
     ..
 }
 
@@ -19,7 +27,7 @@ test "hdr switch: every reader of an input is told its choice, the ones that wai
     let waiting = MovieAheadState { reader: .Some(MovieReader { handle: 13, frame: 0, settings: freemix.model.MediaPlaybackSettings {} }) }
     let feed = Feed { id: ticket.input, owner: ticket.generation, list: .Some(list), handle: 11, ahead: waiting,
         status: FeedStatus { input: ticket.input.value, kind: "list" }, video: true, paused: false }
-    provide { CountedReader } { provide { HdrEar } {
+    provide { CountedReader, HdrBook } { provide { HdrEar } {
         for unconverted in [true, false] {
             show.inputs[0].lifecycle.hdr_unconverted = unconverted
             follow_hdr(feed, show)
