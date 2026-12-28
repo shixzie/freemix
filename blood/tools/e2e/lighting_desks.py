@@ -342,9 +342,8 @@ def run():
             stop(daemon)
         assert daemon.returncode == 0, daemon.returncode
     if not package:
-        print("NEEDS python package sacn %s for one part, found %s; all other parts passed. In a new folder DIR: python3 -m venv DIR && "
-              "DIR/bin/pip install --no-deps --only-binary :all: --require-hashes -r tools/e2e/lighting_requirements.txt, "
-              "then FM_SACN_PYTHON=DIR/bin/python3" % (PACKAGE, found))
+        print("NEEDS python package sacn %s for one part, found %s; all other parts passed. Put what tools/e2e/lighting_requirements.txt lists into a virtual "
+              "environment of your own (pip with --no-deps --only-binary :all: --require-hashes) and name its python3 in FM_SACN_PYTHON" % (PACKAGE, found))
         return 77
     return 0
 
