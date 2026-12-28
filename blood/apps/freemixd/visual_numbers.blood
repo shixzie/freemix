@@ -6,9 +6,6 @@ priv fn visual_state(state: freemix.live_effects.State) -> u64 {
     }
 }
 
-/// A notice is for reading: a compile error keeps its place and its words.
-priv const VISUAL_NOTICE: u64 = 240
-
 /// Nothing in a statistic reveals a file name. A slot number distinguishes
 /// two layers using the same selection. A saved key with no grant has its
 /// own row even when the machine has no helper.
@@ -28,7 +25,11 @@ priv fn visual_rows(rack: VisualRack) -> Vec<freemix.protocol.StatisticsRow> {
         rows.push(stat_row("show.visual_us", "microseconds", .Value(b.elapsed), who))
         rows.push(stat_row("show.visual_reloads", "count", .Value(b.reloads), who))
         rows.push(stat_row("show.visual_refused", "count", .Value(b.refused), who))
-        if b.notice is .Some(detail) { rows.push(stat_row("show.visual_notice", "slot", .Value(i + 1), plain_subject(detail, true, VISUAL_NOTICE))) }
+        if b.notice is .Some(detail) {
+            // For reading: a compile error keeps its place and its words.
+            let words = plain_subject(detail, true, freemix.protocol.MAX_VISUAL_NOTICE_BYTES)
+            rows.push(stat_row("show.visual_notice", "slot", .Value(i + 1), words))
+        }
     }
     rows
 }

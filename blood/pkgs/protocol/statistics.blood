@@ -6,6 +6,10 @@ namespace freemix.protocol
 
 pub const MAX_STATISTICS_ROWS: u64 = 160
 pub const MAX_STATISTICS_ENCODERS: u64 = 64
+/// The subject of a row is a short name.
+pub const MAX_STATISTICS_SUBJECT: u64 = 32
+/// The subject of `show.visual_notice` is a sentence: a compile error with its place and words.
+pub const MAX_VISUAL_NOTICE_BYTES: u64 = 240
 /// Alerts that the daemon remembers for this run.
 pub const MAX_ALERT_HISTORY: u64 = 200
 /// Alerts of earlier runs in one page.
@@ -350,8 +354,12 @@ pub fn StatisticsRow.correction_text(row: StatisticsRow) -> Option<str> {
     .Some(if n > 0 { "+${n} ppm" } else { "${n} ppm" })
 }
 
+priv fn subject_room(metric: str) -> u64 {
+    if metric == "show.visual_notice" { MAX_VISUAL_NOTICE_BYTES } else { MAX_STATISTICS_SUBJECT }
+}
+
 priv fn validate_counter(row: StatisticsRow) fails { WireError } {
-    if !statistics_token(row.metric, 40) || !statistics_token(row.unit, 24) || !printable(row.subject, 32) { fail bad_statistics("rows") }
+    if !statistics_token(row.metric, 40) || !statistics_token(row.unit, 24) || !printable(row.subject, subject_room(row.metric)) { fail bad_statistics("rows") }
     if row.value.is_some() == row.missing.is_some() { fail bad_statistics("missing") }
     if row.missing is .Some(why) && !statistics_token(why, 24) { fail bad_statistics("missing") }
     if row.metric is "encoder.hardware_open" | "encoder.hardware_active" | "encoder.hardware_draining" | "encoder.hardware_limit" {
