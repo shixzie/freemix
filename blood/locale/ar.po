@@ -3129,6 +3129,26 @@ msgctxt "cli.0011f2ca5bff"
 msgid "Keys, clicks and wheel of one console. Studio reads keymap.json beside its preferences and follows a change."
 msgstr "مفاتيح ونقرات وعجلة لوحة تحكم واحدة. يقرأ Studio الملف keymap.json بجانب تفضيلاته ويتابع أي تغيير."
 
+msgctxt "cli.cf273f1fc222"
+msgid "camera left|right|up|down|up-left|up-right|down-left|down-right|zoom-in|zoom-out SPEED INPUT moves a PTZ camera while the key is held. SPEED is 1 to 1000."
+msgstr "camera left|right|up|down|up-left|up-right|down-left|down-right|zoom-in|zoom-out SPEED INPUT يحرّك كاميرا PTZ ما دام المفتاح مضغوطًا. SPEED من 1 إلى 1000."
+
+msgctxt "cli.fd0a98588416"
+msgid "camera recall PRESET INPUT, camera stop INPUT and camera home INPUT act at once. camera store and camera go keep a position in a virtual input and return to it."
+msgstr "camera recall PRESET INPUT و camera stop INPUT و camera home INPUT تعمل فورًا. أما camera store و camera go فتحفظان موضعًا في مدخل افتراضي وتعودان إليه."
+
+msgctxt "cli.3d85d82acfbb"
+msgid "press taps a camera key. With hold=MS it is held for that long, up to 60000."
+msgstr "ينقر press مفتاح الكاميرا نقرة واحدة. ومع hold=MS يبقى مضغوطًا تلك المدة، حتى 60000."
+
+msgctxt "cli.155c01d44f00"
+msgid "A button moves a PTZ camera while it is held with camera.left.300.INPUT: left, right, up, down, up-left and the other diagonals, zoom-in or zoom-out, and a speed of 1 to 1000."
+msgstr "يحرّك الزر كاميرا PTZ ما دام مضغوطًا مع camera.left.300.INPUT: أي left أو right أو up أو down أو up-left وبقية الأقطار أو zoom-in أو zoom-out، وسرعة من 1 إلى 1000."
+
+msgctxt "cli.8551f494c7cd"
+msgid "camera.recall.PRESET.INPUT, camera.stop.INPUT, camera.home.INPUT and camera.go.INPUT also need the operator role; camera.store.INPUT needs a graphics device."
+msgstr "تحتاج camera.recall.PRESET.INPUT و camera.stop.INPUT و camera.home.INPUT و camera.go.INPUT أيضًا إلى دور operator؛ وتحتاج camera.store.INPUT إلى جهاز graphics."
+
 msgctxt "cli.5b0d662eb942"
 msgid "Primary is Cmd on a Mac and Ctrl elsewhere. A change that leaves two keys in each other's way is refused."
 msgstr "‏Primary هو Cmd على Mac وCtrl في غيره. يُرفض التغيير الذي يجعل مفتاحين يتعارضان."
