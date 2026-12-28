@@ -1,0 +1,39 @@
+namespace freemix.record
+
+/// More than these are not listed: `dry_known_to` then says how far the list goes.
+pub const MAX_SESSION_DRY_SPELLS: u64 = 4_096
+
+/// A sound device brought its sound too late, or not at all. The mix has silence for `samples` in these show frames, and
+/// so has every recording that this input is heard in.
+@derive(Eq, Show, std.Json)
+pub struct SessionDrySpell {
+    pub input: u64
+    pub name: str
+    pub start: u64
+    pub end: u64
+    /// Sample frames at 48 kHz.
+    pub samples: u64
+}
+
+/// In show frame `frame` the sound of `input` had `samples` missing. Frames in a row are one spell.
+pub fn SessionLog.note_dry(mut log: SessionLog, frame: u64, input: u64, name: str, samples: u64) {
+    if samples == 0 || frame < log.first || log.dry_full is .Some(_) { return }
+    let at = frame - log.first
+    // Other devices may have run dry since: the newest entry of this one is not far back.
+    let i = log.dry.len()
+    while i > 0 && log.dry.len() - i < 64 {
+        i -= 1
+        if log.dry[i].input != input { continue }
+        if log.dry[i].end < at { break }
+        log.dry[i].end = at + 1
+        log.dry[i].samples += samples
+        return
+    }
+    if log.dry.len() >= MAX_SESSION_DRY_SPELLS { log.dry_full = .Some(at) }
+    else { log.dry.push(SessionDrySpell { input, name: name.clone(), start: at, end: at + 1, samples }) }
+}
+
+priv fn check_dry(m: SessionManifest) fails { SessionManifestError } {
+    if m.dry.len() > MAX_SESSION_DRY_SPELLS { wrong("too many dry spells")? }
+    for d in m.dry { if d.input == 0 || d.start >= d.end || d.samples == 0 { wrong("an empty dry spell")? } }
+}

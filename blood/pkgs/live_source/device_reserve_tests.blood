@@ -1,0 +1,211 @@
+namespace freemix.live_source
+
+/// A device whose pieces come on time, and a show that pulls from it. Time is counted in frames of the show.
+priv struct RsvRig {
+    clock: DeviceClock = DeviceClock {}
+    fill: u64 = 0
+    /// Frames handed over so far.
+    made: u64 = 0
+    pulls: u64 = 0
+    begun: bool = false
+    run: u64 = 0
+    /// The longest silence after the first sound, and all of it, in frames.
+    worst: u64 = 0
+    silent: u64 = 0
+}
+
+/// What `made` says has come by now is read, as `bound_device` and `bound_screen_audio` bound it.
+priv fn rsv_arrive(mut r: RsvRig, made: u64, jitter: u64) {
+    r.fill += made.saturating_sub(r.made)
+    r.made = std.num.max<u64>(r.made, made)
+    if overfull(r.clock, r.fill, jitter) is .Some(keep) {
+        r.fill = keep
+        break_clock(mut r.clock, false)
+    }
+}
+
+priv fn rsv_pull(mut r: RsvRig, n: u64, jitter: u64) {
+    r.pulls += 1
+    let got: u64 = 0
+    if capture_pull(mut r.clock, n, r.fill, jitter) is .Some(p) {
+        assert p.taken <= r.fill && p.got <= n
+        r.fill -= p.taken
+        got = p.got
+    }
+    if got > 0 { r.begun = true }
+    if !r.begun || got == n { r.run = 0; return }
+    // Silence at the end of this pull goes on in the next one.
+    if got > 0 { r.run = 0 }
+    r.run += n - got
+    r.silent += n - got
+    r.worst = std.num.max<u64>(r.worst, r.run)
+}
+
+/// The show frame at which pull `i` begins.
+priv fn rsv_at(i: u64, num: u64, den: u64) -> u64 { i * RATE * den / num }
+
+/// Pieces of `piece` frames, the first `phase` frames before the show, on a clock that is `ppm` fast.
+priv fn rsv_made(at: u64, piece: u64, phase: u64, ppm: i64) -> u64 {
+    let now = (at.to_i64() * (1_000_000 + ppm) / 1_000_000).to_u64() + phase
+    now / piece * piece
+}
+
+priv fn rsv_show(piece: u64, phase: u64, num: u64, den: u64, seconds: u64, ppm: i64, jitter: u64) -> RsvRig {
+    let r = RsvRig {}
+    for i in 1..seconds * num / den {
+        let at = rsv_at(i, num, den)
+        rsv_arrive(mut r, rsv_made(at, piece, phase, ppm), jitter)
+        rsv_pull(mut r, rsv_at(i + 1, num, den) - at, jitter)
+    }
+    r
+}
+
+priv const RSV_PIECES: [u64; 6] = [128, 256, 512, 1_024, 2_048, 4_096]
+
+test "device reserve: sound that comes on time never runs dry, whatever its pieces, the frame rate and the moment of the start" {
+    for piece in RSV_PIECES {
+        for (num, den) in [(30u64, 1u64), (50, 1), (60_000, 1_001), (60, 1)] {
+            for k in 0..64u64 {
+                let r = rsv_show(piece, k * piece / 64, num, den, 60, 0, RESERVE)
+                assert r.begun && r.clock.underruns == 0 && r.clock.overruns == 0 && r.silent == 0
+                // It knows the piece, or the pull where one is as good as the other, and holds no more than it needs.
+                assert r.clock.deliveries.size() >= std.num.min<u64>(piece, 960) / 2 && r.clock.deliveries.size() <= piece + 2
+            }
+        }
+    }
+}
+
+test "device reserve: screen taps neither, nor a device whose clock is 200 millionths fast or slow" {
+    for piece in RSV_PIECES {
+        for (num, den) in [(30u64, 1u64), (50, 1), (60, 1)] {
+            for k in 0..8u64 {
+                let phase = k * piece / 8
+                assert rsv_show(piece, phase, num, den, 60, 0, TAP_LEAD).silent == 0
+                for ppm in [-200i64, 200] {
+                    let r = rsv_show(piece, phase, num, den, 60, ppm, RESERVE)
+                    assert r.begun && r.silent == 0 && r.clock.overruns == 0
+                }
+            }
+        }
+    }
+}
+
+test "device reserve: one piece that is 30 ms late costs no more than it was late, and nothing is lost" {
+    let heard: u64 = 0
+    for piece in RSV_PIECES {
+        for num in [30u64, 60] {
+            for k in 0..16u64 {
+                let r = RsvRig {}
+                let phase = k * piece / 16
+                for i in 1..20 * num {
+                    let at = rsv_at(i, num, 1)
+                    let made = rsv_made(at, piece, phase, 0)
+                    // The piece that is due after eight seconds holds up those behind it.
+                    let due = (8 * RATE + phase) / piece * piece
+                    if made >= due && at + phase < due + 1_440 { made = due - piece }
+                    rsv_arrive(mut r, made, RESERVE)
+                    rsv_pull(mut r, RATE / num, RESERVE)
+                }
+                assert r.silent <= 1_440 && r.clock.missing == r.silent && r.clock.overruns == 0
+                if r.silent > 0 { heard += 1 }
+            }
+        }
+    }
+    // Some of these starts have too little in reserve for it, or this proved nothing.
+    assert heard > 0
+}
+
+test "device reserve: pieces that change their length while the show runs cost at most one of the new ones, once" {
+    for (one, other) in [(256u64, 2_048u64), (1_024, 4_096), (4_096, 256), (128, 1_024)] {
+        for num in [30u64, 60] {
+            for k in 0..16u64 {
+                let r = RsvRig {}
+                let after: u64 = 0
+                for i in 1..60 * num {
+                    let at = rsv_at(i, num, 1) + k * one / 16
+                    let change = 8 * RATE / one * one
+                    let made = if at < change { at / one * one } else { change + (at - change) / other * other }
+                    rsv_arrive(mut r, made, RESERVE)
+                    rsv_pull(mut r, RATE / num, RESERVE)
+                    if i == 20 * num { after = r.silent }
+                }
+                assert r.silent <= other && (other > one || r.silent == 0)
+                // Learned once, and forgotten when it is not needed any more.
+                assert r.silent == after && r.clock.deliveries.size() <= other + 2
+            }
+        }
+    }
+}
+
+test "device reserve: a show that goes round in 5 to 250 ms is never silent for longer than a tenth of a second" {
+    for piece in RSV_PIECES {
+        for num in [30u64, 60] {
+            for round in [5u64, 20, 50, 83, 100, 150, 160, 185, 195, 200, 205, 210, 225, 250] {
+                for k in 0..8u64 {
+                    for jitter in [RESERVE, TAP_LEAD] {
+                        let r = RsvRig {}
+                        let done: u64 = 0
+                        for i in 1..20_000 / round {
+                            let at = i * round * 48
+                            rsv_arrive(mut r, rsv_made(at, piece, k * piece / 8, 0), jitter)
+                            let tick = at * num / RATE
+                            // As the daemon catches up: eight frames in a round.
+                            done = std.num.max<u64>(done, tick.saturating_sub(8))
+                            while done < tick {
+                                done += 1
+                                rsv_pull(mut r, RATE / num, jitter)
+                            }
+                        }
+                        assert r.begun && r.worst <= DELIVERY_MOST
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "device reserve: pieces over a tenth of a second get no more room, and the device says so" {
+    let r = rsv_show(9_600, 0, 30, 1, 20, 0, RESERVE)
+    let told = clock_sample(r.clock, .Microphone, r.fill, RESERVE)
+    assert told.delivery == 9_600 && told.target_frames == RESERVE + DELIVERY_MOST && told.missing == r.clock.missing
+    assert r.clock.underruns > 0 && r.fill < DEVICE_CAP
+}
+
+test "device reserve: a device that was idle is learned anew, and its silence is not taken for a piece" {
+    let r = RsvRig {}
+    for i in 1..3_000u64 {
+        let at = i * 1_600
+        // Ten seconds of nothing after ten of sound.
+        let made = if at < 480_000 { at / 256 * 256 } else if at < 960_000 { 480_000 / 256 * 256 } else { (at - 480_000) / 256 * 256 }
+        rsv_arrive(mut r, made, RESERVE)
+        rsv_pull(mut r, 1_600, RESERVE)
+        if i == 599 { assert !r.clock.primed && r.clock.underruns == 1 && r.clock.deliveries.count == 0 }
+        if i == 620 { assert r.clock.primed && r.clock.deliveries.size() <= 1_600 && r.clock.underruns == 1 }
+    }
+    assert r.clock.underruns == 1 && r.clock.deliveries.size() == 256
+}
+
+test "device reserve: a device that was held up for a moment does not stay late" {
+    // With PipeWire's usual pieces. All that was held up comes at once.
+    for (hold, most) in [(1_440u64, 480u64), (4_800, 2_500), (9_600, 800), (14_400, 800), (48_000, 480)] {
+        for num in [30u64, 60] {
+            for k in 0..8u64 {
+                let r = RsvRig {}
+                let phase = k * 128
+                let usual: u64 = 0
+                let late: u64 = 0
+                for i in 1..30 * num {
+                    let at = rsv_at(i, num, 1)
+                    let held_up = at >= 8 * RATE && at < 8 * RATE + hold
+                    rsv_arrive(mut r, rsv_made(if held_up { 8 * RATE } else { at }, 1_024, phase, 0), RESERVE)
+                    rsv_pull(mut r, RATE / num, RESERVE)
+                    // How old the next sound is.
+                    let age = at + phase + r.fill - r.made
+                    if at > 6 * RATE && at < 8 * RATE { usual = std.num.max<u64>(usual, age) }
+                    if at > 8 * RATE + hold + 120_000 { late = std.num.max<u64>(late, age) }
+                }
+                assert r.silent < hold && late <= usual + most
+            }
+        }
+    }
+}

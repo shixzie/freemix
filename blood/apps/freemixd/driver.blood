@@ -448,6 +448,7 @@ priv fn update_feed_status(mut feed: Feed, block: freemix.live_source.Block, sta
     if status.generation == block.generation {
         feed.device_sync = status.device_sync
         feed.status.device_latency_frames = status.device_latency
+        tell_dry_sound(mut feed.status, status.device_sync)
         feed.status.priority = if status.device_priority is .Some(p) { .Some(p.word()) } else { .None }
     } else { clear_feed_clock(mut feed) }
 }

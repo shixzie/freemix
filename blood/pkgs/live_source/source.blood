@@ -198,6 +198,7 @@ priv fn sample_cap(spec: SourceSpec) -> u64 {
     // Sound that runs ahead of its pictures costs next to nothing to keep.
     if spec.video is .Some(_) && spec.input is .Url(_) { return std.num.max<u64>(tick_at(spec, spec.buffer_frames), LIVE_LIMIT) + RATE / 2 }
     if spec.video is .Some(_) { tick_at(spec, spec.buffer_frames) + RATE / 2 }
+    else if sound_device(spec) { DEVICE_CAP }
     else { std.num.max<u64>(MAX_READ * 2, spec.buffer_frames * 1600) }
 }
 
@@ -604,6 +605,7 @@ priv fn read_audio(mut s: Source, child: u64, now: u64) -> bool
                 moved = true
                 healthy(mut s, now)
                 take_pcm(mut s, buf[0..bytes])
+                if bound_device(mut s) { continue }
                 while live && held(s) > cap + lone_room(s) { if has_video(s) || !widen(mut s) { drop_tick(mut s) } }
             }
         }

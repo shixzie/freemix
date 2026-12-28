@@ -6,49 +6,80 @@ test "device clock: sixteen discrete channels share one phase, including a frame
         let id = Sources.open(SourceSpec { input: .Device(d), audio: true, audio_channels: .Discrete { channels: 16 } })?
         wide_later(1)
         let child = ScreenScript.running("freemix-desktop")
-        let initial = coded_pcm(16, 0, RESERVE + 160)
+        let initial = coded_pcm(16, 0, 160)
         ScreenScript.send(child, initial[0..initial.len() - 3])
         wide_later(1)
-        assert Sources.read(id, 160)?.state == .Buffering
-        assert Sources.status(id)?.underruns == 0
+        assert Sources.status(id)?.buffered_samples == 159
         ScreenScript.send(child, initial[initial.len() - 3..])
         wide_later(1)
+        assert Sources.read(id, 160)?.state == .Buffering
+        // A pull, the reserve and one piece of the device: 1,040 frames.
+        for k in 1..6u64 {
+            ScreenScript.send(child, coded_pcm(16, k * 160, k * 160 + 160))
+            wide_later(1)
+            assert Sources.read(id, 160)?.state == .Buffering
+        }
+        assert Sources.status(id)?.underruns == 0
+        ScreenScript.send(child, coded_pcm(16, 960, 1120))
+        wide_later(1)
         let .Some(first) = Sources.read(id, 160)?.embedded else { assert false; return }
-        assert carries(first, 0, 16, 0) && carries(first, 159, 16, 159)
+        assert carries(first, 0, 16, 80) && carries(first, 159, 16, 239)
         let .Some(steady) = Sources.status(id)?.device_sync else { assert false; return }
         assert steady.kind == .Microphone && steady.primed && steady.correction_ppm == 0
-        assert steady.buffered_frames == RESERVE && steady.target_frames == RESERVE
-        // Put the queue 240 frames ahead. The controller slews by 50 ppm.
-        ScreenScript.send(child, coded_pcm(16, RESERVE + 160, RESERVE + 560))
+        assert steady.buffered_frames == RESERVE + 160 && steady.target_frames == RESERVE + 160 && steady.delivery == 160
+        // 400 at once: the piece is longer than was known, and the queue is 160 frames ahead of the new target.
+        ScreenScript.send(child, coded_pcm(16, 1120, 1520))
         wide_later(1)
         let .Some(fast) = Sources.read(id, 160)?.embedded else { assert false; return }
         let .Some(measured) = Sources.status(id)?.device_sync else { assert false; return }
-        assert measured.correction_ppm == 50 && carries(fast, 0, 16, 160)
+        assert measured.delivery == 240 && measured.target_frames == RESERVE + 240
+        assert measured.correction_ppm == 35 && carries(fast, 0, 16, 240)
         for c in 0..16 {
             let heard = fast.samples[159 * 16 + c]
-            let shifted = (heard - coded(c, 319)) * 65_536.0
-            assert shifted > 0.0078 && shifted < 0.0081
+            let shifted = (heard - coded(c, 399)) * 65_536.0
+            assert shifted > 0.0050 && shifted < 0.0061
         }
     } }
 }
 
-test "device clock: a short pull re-primes once, pause stays live and an unplug erases the old measurement" {
+/// Pieces of `frames` for pulls of as many, until it plays.
+priv fn play_device(id: u64, child: u64, frames: u64, value: f32) -> bool
+    needs { Sources, ScreenScript, std.sys.Clock.TestControl } fails { SourceError } {
+    for _ in 0..12u64 {
+        ScreenScript.send(child, tone(frames, value))
+        wide_later(1)
+        if Sources.read(id, frames)?.state == .Playing { return true }
+    }
+    false
+}
+
+test "device clock: a short pull costs what was missing, a long one starts afresh, and an unplug erases the measurement" {
     provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Test, ScreenKids, FileBirths.Unknown } { provide { Sources.Ffmpeg } {
         let .Some(d) = freemix.devices.pulse_device("desk.monitor") else { assert false; return }
         let id = Sources.open(SourceSpec { input: .Device(d), audio: true })?
         wide_later(1)
         let child = ScreenScript.running("freemix-desktop")
-        ScreenScript.send(child, tone(RESERVE + 800, 0.5))
-        wide_later(1)
+        assert play_device(id, child, 800, 0.5)?
+        // 1,520 frames are left. One whole pull, then most of one.
         assert Sources.read(id, 800)?.state == .Playing
-        for _ in 0..4 { assert Sources.read(id, 800)?.state == .Buffering }
+        let short = Sources.read(id, 800)?
+        assert short.state == .Playing
+        let .Some(part) = short.audio else { assert false; return }
+        assert part.len() == 1600 && part[0] == 0.5 && part[1500] == 0.0 && part[1599] == 0.0
         let .Some(dry) = Sources.status(id)?.device_sync else { assert false; return }
-        assert dry.kind == .SystemAudio && !dry.primed && dry.underruns == 1 && dry.buffered_frames == 0
-        ScreenScript.send(child, tone(RESERVE + 800, -0.5))
+        assert dry.kind == .SystemAudio && dry.primed && dry.underruns == 1 && dry.missing > 70 && dry.missing < 90
+        // Late, but not lost: the next pull goes on with it.
+        ScreenScript.send(child, tone(2400, -0.5))
         wide_later(1)
-        assert Sources.read(id, 800)?.audio == .Some(Vec.filled(1600, -0.5f32))
+        let .Some(late) = Sources.read(id, 800)?.audio else { assert false; return }
+        assert late[0] == 0.0 && late[200] == -0.5 && Sources.status(id)?.device_sync is .Some(on) && on.underruns == 1 && on.missing == dry.missing
+        for _ in 0..20u64 { let _ = Sources.read(id, 800)? }
+        let .Some(gone) = Sources.status(id)?.device_sync else { assert false; return }
+        assert !gone.primed && gone.underruns == 2 && gone.missing > 12_000 && gone.buffered_frames == 0 && gone.delivery == 0
+        assert Sources.status(id)?.underruns == 2
+        assert play_device(id, child, 800, -0.5)?
         Sources.pause(id)?
-        ScreenScript.send(child, tone(RESERVE + 800, 0.25))
+        ScreenScript.send(child, tone(8000, 0.25))
         wide_later(1)
         assert Sources.status(id)?.device_sync.is_none()
         Sources.resume(id)?
@@ -60,26 +91,23 @@ test "device clock: a short pull re-primes once, pause stays live and an unplug 
         assert lost.device_sync.is_none() && lost.generation > before.generation
         wide_later(1100)
         let .Some(back) = Sources.status(id)?.device_sync else { assert false; return }
-        assert !back.primed && back.underruns == 0 && back.correction_ppm == 0
+        assert !back.primed && back.underruns == 0 && back.missing == 0 && back.correction_ppm == 0
     } }
 }
 
 test "device clock: a burst past the cap counts once, then only the newest samples play" {
     provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Test, ScreenKids, FileBirths.Unknown } { provide { Sources.Ffmpeg } {
         let .Some(d) = freemix.devices.pulse_device("desk.in") else { assert false; return }
-        let spec = SourceSpec { input: .Device(d), audio: true }
-        let id = Sources.open(spec)?
+        let id = Sources.open(SourceSpec { input: .Device(d), audio: true })?
         wide_later(1)
         let child = ScreenScript.running("freemix-desktop")
-        ScreenScript.send(child, tone(RESERVE + 480, 0.5))
-        wide_later(1)
-        assert Sources.read(id, 480)?.state == .Playing
-        ScreenScript.send(child, tone(sample_cap(spec), 0.5))
-        ScreenScript.send(child, tone(RESERVE + 480, -0.5))
+        assert play_device(id, child, 480, 0.5)?
+        ScreenScript.send(child, tone(OVERFULL_ROOM + 2_000, 0.5))
+        ScreenScript.send(child, tone(480 + RESERVE + 480, -0.5))
         wide_later(1)
         assert Sources.read(id, 480)?.audio == .Some(Vec.filled(960, -0.5f32))
         let .Some(after) = Sources.status(id)?.device_sync else { assert false; return }
-        assert after.primed && after.overruns == 1 && after.correction_ppm == 0
-        assert after.buffered_frames == RESERVE
+        assert after.primed && after.overruns == 1 && after.underruns == 0 && after.correction_ppm == 0
+        assert after.buffered_frames == RESERVE + 480 && after.target_frames == RESERVE + 480
     } }
 }

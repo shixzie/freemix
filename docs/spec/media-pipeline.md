@@ -117,6 +117,17 @@ Per bus:
 sum -> bus DSP/plugins -> limiter/meter -> destinations
 ```
 
+The sound of a capture device waits for 15 ms (20 ms for screen and window
+sound) plus the longest piece that the device has handed over in the last 5 to
+10 s, at most 100 ms. A device with longer pieces is reported
+(`device_reserve_limited`). When sound is missing, what is there is played, the
+rest of the pull is silent, and nothing is discarded; after 250 ms without sound
+the clock starts afresh. Sound that stays more than 40 ms late for a second is
+skipped. The media report gives `device_delivery_frames` and
+`device_missing_frames`; a session file lists each such spell of a sound device
+under `dry` in show frames from the session's first, `end` exclusive, with the
+missing `samples`.
+
 The audio plan shall be flat and preallocated. Parameter changes must not wait on a
 lock. Gain changes interpolate over a configured sample window.
 Plugin latency contributes to delay compensation. A plugin that cannot complete

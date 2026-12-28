@@ -3,6 +3,7 @@ namespace freemixd_main
 priv fn clear_feed_clock(mut feed: Feed) {
     feed.device_sync = .None
     feed.status.device_latency_frames = .None
+    tell_dry_sound(mut feed.status, .None)
     feed.status.priority = .None
 }
 

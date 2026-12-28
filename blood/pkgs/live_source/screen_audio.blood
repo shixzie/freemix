@@ -8,8 +8,9 @@ priv struct ScreenAudio {
 }
 
 priv fn bound_screen_audio(mut q: ScreenAudio) {
-    if q.held.len() <= TAP_LIMIT * 2 { return }
-    q.held = q.held[q.held.len() - TAP_LEAD * 2..].to_vec()
+    let have = q.held.len() / 2
+    let .Some(keep) = overfull(q.clock, have, TAP_LEAD) else { return }
+    q.held = q.held[(have - keep) * 2..].to_vec()
     break_clock(mut q.clock, false)
 }
 
@@ -24,6 +25,7 @@ priv fn note_screen_clock(mut block: ScreenBlock, q: ScreenAudio) {
         let chosen = if keep { prev } else { sample }
         chosen.underruns = prev.underruns + sample.underruns
         chosen.overruns = prev.overruns + sample.overruns
+        chosen.missing = prev.missing + sample.missing
         block.device_sync = .Some(chosen)
     } else { block.device_sync = .Some(sample) }
 }
@@ -31,24 +33,28 @@ priv fn note_screen_clock(mut block: ScreenBlock, q: ScreenAudio) {
 priv fn mix_screen_pcm(mut q: ScreenAudio, n: u64, p: ClockPull, mut block: ScreenBlock) {
     let queued = std.mem.take(mut q.held)
     if p.taken * 2 < queued.len() { q.held = queued[p.taken * 2..].to_vec() }
-    if !p.short && p.step == ONE && p.phase == 0 && block.audio.is_none() {
+    if p.got == 0 { return }
+    if p.got == n && !p.back && p.step == ONE && p.phase == 0 && block.audio.is_none() {
         // Hand over the first tap's samples directly. Only its reserve
         // stays in the queue. Other taps can sum into this same block.
         queued.truncate(n * 2)
         block.audio = .Some(move queued)
         return
     }
-    let mixed = block.audio.take() ?? Vec.filled(n * 2, 0.0f32)
+    let own: Vec<f32> = Vec.with_capacity(p.got * 2)
     if p.step == ONE && p.phase % ONE == 0 {
         let begin = p.phase / ONE * 2
-        // A short final packet is heard once, then re-prime on fresh PCM.
-        for i in 0..std.num.min<u64>(n * 2, queued.len() - begin) { mixed[i] += queued[begin + i] }
+        for i in 0..p.got * 2 { own.push(queued[begin + i]) }
     } else {
-        for frame in 0..n {
+        for frame in 0..p.got {
             let (at, frac) = clock_point(p, frame, 2)
-            for c in 0..2 { mixed[frame * 2 + c] += clock_blend(queued[at + c], queued[at + c + 2], frac) }
+            for c in 0..2u64 { own.push(clock_blend(queued[at + c], queued[at + c + 2], frac)) }
         }
     }
+    if p.back { soften(mut own, 2, p.got, false) }
+    if p.got < n { soften(mut own, 2, p.got, true) }
+    let mixed = block.audio.take() ?? Vec.filled(n * 2, 0.0f32)
+    for i in 0..own.len() { mixed[i] += own[i] }
     block.audio = .Some(move mixed)
 }
 

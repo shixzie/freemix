@@ -1,0 +1,48 @@
+namespace freemixd_main
+
+// Where a sound device ran dry while something was recorded: the media report says how much, the session file when.
+//
+// Screen and window sound is left out. A program that stops playing ends its stream, and that is no fault.
+
+/// What a device's clock had counted, in which of its runs.
+@derive(Copy)
+priv struct DrySeen {
+    input: u64
+    generation: u64
+    missing: u64
+}
+
+priv fn tell_dry_sound(mut status: FeedStatus, sync: Option<freemix.live_source.DeviceSync>) {
+    status.device_delivery_frames = .None
+    status.device_reserve_limited = .None
+    status.device_missing_frames = .None
+    let .Some(c) = sync else { return }
+    status.device_delivery_frames = .Some(c.delivery)
+    if c.delivery > freemix.live_source.DELIVERY_MOST { status.device_reserve_limited = .Some(true) }
+    status.device_missing_frames = .Some(c.missing)
+}
+
+priv fn dry_marks(live: MediaState) -> Vec<DrySeen> {
+    let out: Vec<DrySeen> = []
+    for feed in live.feeds {
+        if feed.device_sync is .Some(c) {
+            out.push(DrySeen { input: feed.id.value, generation: feed.status.generation, missing: c.missing })
+        }
+    }
+    out
+}
+
+/// After the sound of this show frame was pulled.
+priv fn note_dry_sound(mut live: MediaState, mut log: freemix.record.SessionLog, show: freemix.engine.ShowState) {
+    let now = dry_marks(live)
+    if now.is_empty() { return }
+    for d in now {
+        let before: u64 = 0
+        for old in live.session.dry { if old.input == d.input && old.generation == d.generation { before = old.missing } }
+        if d.missing <= before { continue }
+        let name = "Input ${d.input}"
+        if show.input_index(freemix.types.InputId { value: d.input }) is .Some(k) { name = show.inputs[k].name.clone() }
+        log.note_dry(show.current_frame, d.input, name, d.missing - before)
+    }
+    live.session.dry = move now
+}

@@ -238,17 +238,21 @@ test "screen live: application sound mixes its own streams and stops with the wi
             later(2100)
             let tap = ScreenScript.running("parec")
             assert ScreenScript.args(tap).contains("--monitor-stream=8")
-            let pcm = tone(2000, 0.25f32)
+            let pcm = tone(1000, 0.25f32)
             ScreenScript.send(tap, pcm[0..5])
             ScreenFeeds.poll()
             assert ScreenFeeds.read(id, 960)?.audio.is_none()
             ScreenScript.send(tap, pcm[5..])
             ScreenFeeds.poll()
+            // One piece does not say yet how long they are.
+            assert ScreenFeeds.read(id, 960)?.audio.is_none()
+            ScreenScript.send(tap, tone(3000, 0.25f32))
+            ScreenFeeds.poll()
             let taken = ScreenFeeds.read(id, 960)?
             let .Some(sound) = taken.audio else { assert false; return }
             assert sound.len() == 1920 && sound[0] == 0.25 && sound[1919] == 0.25
             let .Some(clock) = taken.device_sync else { assert false; return }
-            assert clock.kind == .Screen && clock.primed && clock.buffered_frames == TAP_LEAD
+            assert clock.kind == .Screen && clock.primed && clock.buffered_frames == clock.target_frames
             assert ScreenFeeds.status(id)?.sound == .Live
             screen_process(40, 1, 9000)?
             later(600)
@@ -307,6 +311,9 @@ test "pipewire: a video node comes back by itself, and the default output is hea
             for _ in 0..3 { ScreenFeeds.poll() }
             let tap = ScreenScript.running("freemix-desktop")
             assert ScreenScript.args(tap) == ["sound", "default"].to_vec()
+            ScreenScript.send(tap, tone(2000, 0.25))
+            ScreenFeeds.poll()
+            assert ScreenFeeds.read(id, 1920)?.audio.is_none()
             ScreenScript.send(tap, tone(4000, 0.25))
             ScreenFeeds.poll()
             assert ScreenFeeds.read(id, 1920)?.audio == .Some(Vec.filled(3840, 0.25f32)) && ScreenFeeds.status(id)?.sound == .Live

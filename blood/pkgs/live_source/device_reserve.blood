@@ -1,0 +1,123 @@
+namespace freemix.live_source
+
+// How much sound of a device must wait (F102, F103).
+//
+// A device hands over its sound in pieces, and the show takes it in pulls of
+// another length. Between two pieces the queue falls by a whole one, so that
+// much must wait beside the room for jitter: 1,024 frames with PipeWire's
+// usual setting, 128 or 4,096 with others, and another program that opens the
+// device can change it while the show runs. The reader is only looked at
+// between two pulls. What came since the last one says enough: how far the
+// queue swings around an even clock and, as a piece just as long as a pull
+// does not make it swing until the two clocks slip, the measure that all
+// arrivals have in common.
+
+/// A longer piece, over 100 ms, is not made room for: the sound would be that late. Such a device runs dry.
+pub const DELIVERY_MOST: u64 = RATE / 10
+/// What was seen is forgotten after one to two of these.
+priv const DELIVERY_WINDOW: u64 = RATE * 5
+/// Sound beyond a pull and its reserve that may wait. Only a show that stood still leaves more.
+priv const OVERFULL_ROOM: u64 = RATE / 4
+/// Missing in one go: then there is no clock left to go on with.
+priv const DRY_MOST: u64 = RATE / 4
+/// So much sound that no pull of a whole second needed is only delay, which would come off at 5 ms a second.
+priv const LATE_MOST: u64 = RATE / 25
+/// The sound of a device beside a pull: `MAX_READ`, both reserves and the room above them.
+priv const DEVICE_CAP: u64 = MAX_READ + 1_024 + DELIVERY_MOST + OVERFULL_ROOM
+
+@derive(Copy)
+priv struct Deliveries {
+    count: u64 = 0
+    first: u64 = 0
+    /// Frames that came, less those of the pulls since the first came.
+    level: i64 = 0
+    high: i64 = 0
+    low: i64 = 0
+    common: u64 = 0
+    age: u64 = 0
+    /// The same of the window before.
+    old_high: i64 = 0
+    old_low: i64 = 0
+    old_common: u64 = 0
+}
+
+/// Before a pull of `n` frames, with what `came` since the last one.
+priv fn Deliveries.note(mut d: Deliveries, n: u64, came: u64) {
+    if d.count == 0 && came == 0 { return }
+    if came > 0 {
+        d.count += 1
+        d.common = freemix.types.gcd_u64(d.common, came)
+        if d.count == 1 {
+            d.first = came
+            return
+        }
+    }
+    d.level += came.to_i64() - n.to_i64()
+    d.high = std.num.max<i64>(d.high, d.level)
+    d.low = std.num.min<i64>(d.low, d.level)
+    d.age += n
+    if d.age < DELIVERY_WINDOW { return }
+    d = Deliveries {
+        count: d.count, first: d.first, level: d.level, high: d.level, low: d.level,
+        old_high: d.high, old_low: d.low, old_common: d.common,
+    }
+}
+
+/// A piece that was late is not a long piece: the swing is measured anew.
+priv fn Deliveries.forget(mut d: Deliveries) {
+    d.high = d.level
+    d.low = d.level
+}
+
+/// The frames that a delivery has, as far as is known.
+priv fn Deliveries.size(d: Deliveries) -> u64 {
+    if d.count < 2 { return d.first }
+    let swing = std.num.max<i64>(d.high, d.old_high) - std.num.min<i64>(d.low, d.old_low)
+    std.num.max<u64>(swing.to_u64(), freemix.types.gcd_u64(d.common, d.old_common))
+}
+
+/// What waits beside a pull. `jitter` is the part that every device gets.
+priv fn reserve_of(c: DeviceClock, jitter: u64) -> u64 { jitter + std.num.min<u64>(c.deliveries.size(), DELIVERY_MOST) }
+
+/// Once a second: how many frames to skip because the sound came late and stayed late.
+priv fn late_by(mut c: DeviceClock, jitter: u64) -> u64 {
+    if c.slack_age < RATE { return 0 }
+    c.slack_age = 0
+    let reserve = reserve_of(c, jitter)
+    if c.slack > reserve + LATE_MOST { c.slack - reserve } else { 0 }
+}
+
+/// How many of `fill` frames stay when too many wait: enough for the next pull to play at once, whatever its length.
+priv fn overfull(c: DeviceClock, fill: u64, jitter: u64) -> Option<u64> {
+    let keep = c.pull + reserve_of(c, jitter)
+    if fill > keep + OVERFULL_ROOM { .Some(keep) } else { .None }
+}
+
+/// Output frames that `waiting` queued ones are enough for, each between two of them.
+priv fn frames_within(phase: u64, step: u64, waiting: u64, n: u64) -> u64 {
+    if waiting < 2 { return 0 }
+    std.num.min<u64>(n, ((waiting - 1) * ONE - 1 - phase) / step + 1)
+}
+
+/// The end of the sound before a hole, or the start after it, in 1 ms, so that it does not click.
+priv fn soften(mut out: Vec<f32>, width: u64, frames: u64, end: bool) {
+    let most = std.num.min<u64>(frames, 48)
+    for i in 0..most {
+        let at = if end { frames - 1 - i } else { i }
+        for c in 0..width { out[at * width + c] *= i.to_f32() / most.to_f32() }
+    }
+}
+
+/// The reader brought more than may wait: the oldest goes. True for a device, which has no other limit.
+priv fn bound_device(mut s: Source) -> bool {
+    let .Some(c) = s.device_clock else { return false }
+    if overfull(c, held(s), RESERVE) is .Some(keep) {
+        let gone = held(s) - keep
+        discard_sound(mut s, gone)
+        // As `drop_tick` counts them.
+        s.dropped += (gone + 479) / 480
+        break_clock(mut c, s.paused)
+        s.device_clock = .Some(c)
+    }
+    true
+}

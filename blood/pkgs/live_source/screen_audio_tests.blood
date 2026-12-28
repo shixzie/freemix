@@ -1,8 +1,14 @@
 namespace freemix.live_source
 
+/// A tap that has played before: its deliveries are known, or that there were none yet.
+priv fn tap_with(frames: u64, value: f32, delivery: u64) -> ScreenAudio {
+    let known = if delivery == 0 { Deliveries {} } else { Deliveries { count: 2, first: delivery, common: delivery } }
+    ScreenAudio { held: Vec.filled(frames * 2, value), clock: DeviceClock { left: .None, deliveries: known } }
+}
+
 test "device clock: screen taps mix once, correct independently and report the largest running correction" {
-    let a = ScreenAudio { held: Vec.filled((TAP_LEAD + 480) * 2, 0.25f32) }
-    let b = ScreenAudio { held: Vec.filled((TAP_LEAD + 480) * 2, 0.5f32) }
+    let a = tap_with(TAP_LEAD + 720 + 480, 0.25, 720)
+    let b = tap_with(TAP_LEAD + 480, 0.5, 0)
     let initial = ScreenBlock { state: .Live }
     screen_audio(mut a, 480, mut initial)
     assert initial.audio == .Some(Vec.filled(960, 0.25f32))
@@ -14,30 +20,48 @@ test "device clock: screen taps mix once, correct independently and report the l
     let after = ScreenBlock { state: .Live }
     screen_audio(mut a, 480, mut after)
     screen_audio(mut b, 480, mut after)
-    assert a.clock.drift.ppm == 41 && b.clock.drift.ppm == -50
-    assert a.held.len() == 2 * 1200 && b.held.len() == 2 * 481
+    assert a.clock.drift.ppm == 27 && b.clock.drift.ppm == -50
+    assert a.held.len() == 2 * 1920 && b.held.len() == 2 * 481
     let .Some(clock) = after.device_sync else { assert false; return }
     assert clock.correction_ppm == -50 && clock.buffered_frames == 481 && clock.target_frames == TAP_LEAD
-    assert after.audio == .Some(Vec.filled(960, 0.75f32))
+    let .Some(mixed) = after.audio else { assert false; return }
+    assert mixed.len() == 960 && mixed.all { v => std.f32.abs(v - 0.75) < 0.00001 }
 }
 
-test "device clock: screen audio preserves the partial tail once and never carries its phase over a gap" {
-    let q = ScreenAudio { held: Vec.filled((TAP_LEAD + 960) * 2, 0.25f32) }
+test "device clock: a tap that runs dry plays what it has, is silent for what is missing, and goes on with what comes late" {
+    let q = tap_with(TAP_LEAD + 960, 0.25, 0)
     let initial = ScreenBlock { state: .Live }
     screen_audio(mut q, 960, mut initial)
     let short = ScreenBlock { state: .Live }
     screen_audio(mut q, 1200, mut short)
     let .Some(pcm) = short.audio else { assert false; return }
-    assert pcm.len() == 2400 && pcm[1919] == 0.25 && pcm[1920] == 0.0 && pcm[2399] == 0.0
+    assert pcm.len() == 2400 && pcm[1800] == 0.25 && pcm[1919] == 0.0 && pcm[1920] == 0.0 && pcm[2399] == 0.0
+    assert q.clock.primed && q.clock.underruns == 1 && q.clock.missing == 240
     let quiet = ScreenBlock { state: .Live }
     screen_audio(mut q, 1200, mut quiet)
-    assert quiet.audio.is_none() && q.held.is_empty() && q.clock.underruns == 1
-    q.held = Vec.filled((TAP_LEAD + 1200) * 2, -0.25f32)
+    assert quiet.audio.is_none() && q.clock.underruns == 1 && q.clock.missing == 1440
+    for _ in 0..2_400u64 * 2 { q.held.push(-0.25) }
     let back = ScreenBlock { state: .Live }
     screen_audio(mut q, 1200, mut back)
-    assert back.audio == .Some(Vec.filled(2400, -0.25f32))
-    assert q.clock.primed && q.clock.phase == 0 && q.clock.drift.ppm == 0
-    q.held = Vec.filled((TAP_LIMIT + 1) * 2, 0.5f32)
-    bound_screen_audio(mut q)
-    assert !q.clock.primed && q.clock.overruns == 1 && q.held.len() == TAP_LEAD * 2
+    let .Some(late) = back.audio else { assert false; return }
+    // It comes up from nothing in a millisecond, so that it does not click.
+    assert late.len() == 2400 && late[0] == 0.0 && late[200] == -0.25 && late[2399] == -0.25
+    assert q.clock.primed && q.clock.underruns == 1 && q.clock.missing == 1440
+}
+
+test "device clock: a tap that was not read for long keeps enough to play at once, whatever the pull" {
+    for n in [1u64, 480, 800, 1600, 4096] {
+        for delivery in [0u64, 128, 1024, 4096] {
+            let q = tap_with(20_000, 0.25, delivery)
+            q.clock.primed = true
+            // The pull before it told the length.
+            q.clock.pull = n
+            for _ in 0..80_000u64 { q.held.push(0.5) }
+            bound_screen_audio(mut q)
+            assert !q.clock.primed && q.clock.overruns == 1 && q.held.len() == (n + TAP_LEAD + delivery) * 2
+            let next = ScreenBlock { state: .Live }
+            screen_audio(mut q, n, mut next)
+            assert next.audio == .Some(Vec.filled(n * 2, 0.5f32)) && q.clock.missing == 0
+        }
+    }
 }

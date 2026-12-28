@@ -1,0 +1,41 @@
+namespace freemixd_main
+
+priv fn dst_clock(delivery: u64, missing: u64) -> Option<freemix.live_source.DeviceSync> {
+    .Some(freemix.live_source.DeviceSync { kind: .Microphone, primed: true, correction_ppm: 0, buffered_frames: 720,
+        underruns: 0, overruns: 0, missing, delivery })
+}
+
+test "dry sound: the report of a device names its delivery, a reserve that is too short for it, and what was missing" {
+    let status = FeedStatus { input: 4, kind: "Microphone" }
+    let plain = std.json.encode(status)
+    tell_dry_sound(mut status, dst_clock(1_024, 0))
+    assert status.device_delivery_frames == .Some(1_024) && status.device_reserve_limited.is_none()
+    assert status.device_missing_frames == .Some(0)
+    tell_dry_sound(mut status, dst_clock(4_801, 77))
+    assert status.device_reserve_limited == .Some(true) && status.device_missing_frames == .Some(77)
+    // Without a device the row is what it was.
+    tell_dry_sound(mut status, .None)
+    assert std.json.encode(status) == plain
+}
+
+test "dry sound: the session lists where a device ran dry, not what was missing before it, and starts over with the device" {
+    let project = ses_project()?
+    let show = freemix.engine.from_project(project)?
+    let live = new_media()
+    let input = show.inputs[0].id
+    live.feeds.push(Feed { id: input, handle: 1, video: false, paused: false,
+        status: FeedStatus { input: input.value, kind: "Microphone", generation: 1 }, device_sync: dst_clock(1_024, 500) })
+    let .Some(log) = freemix.record.SessionLog.begin("20261228T140000Z-1-1", 100, 0, 0, 30, 1) else { assert false; return }
+    live.session.dry = dry_marks(live)
+    for (frame, generation, missing) in [(100u64, 1u64, 500u64), (101, 1, 740), (102, 1, 2_340), (103, 1, 2_340), (110, 2, 60), (111, 2, 60)] {
+        show.current_frame = frame
+        live.feeds[0].status.generation = generation
+        live.feeds[0].device_sync = dst_clock(1_024, missing)
+        note_dry_sound(mut live, mut log, show)
+    }
+    let rows = log.manifest("/rec", true).dry
+    let name = show.inputs[0].name.clone()
+    assert rows.len() == 2
+    assert rows[0] == freemix.record.SessionDrySpell { input: input.value, name: name.clone(), start: 1, end: 3, samples: 1_840 }
+    assert rows[1] == freemix.record.SessionDrySpell { input: input.value, name, start: 10, end: 11, samples: 60 }
+}
