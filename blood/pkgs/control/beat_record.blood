@@ -41,13 +41,21 @@ priv fn beat_fired(mut core: ControlCore, job: BeatReservation, move events: Vec
     core.beat_record.next_frame = core.now_frame.saturating_add(1)
 }
 
-/// The launch first, as it happened. The engine and the triggers do not see its events a second time.
-priv fn after_fired_beat(events: Vec<freemix.command.DurableEvent<freemix.engine.EngineEvent>>, fired: FiredBeat)
+/// The launch first, as it happened. The event of the tempo ends its part, so that a client can tell a take
+/// of the launch from one of the command that tells it. The engine and the triggers do not see these events a
+/// second time. A command that changed nothing has no events, and tells the launch all the same.
+priv fn after_fired_beat(core: ControlCore, events: Vec<freemix.command.DurableEvent<freemix.engine.EngineEvent>>, fired: FiredBeat, revision: u64)
     -> Vec<freemix.command.DurableEvent<freemix.engine.EngineEvent>> {
     let out: Vec<freemix.command.DurableEvent<freemix.engine.EngineEvent>> = []
-    if events.is_empty() { return out }
-    let first = events[0].clone()
-    for payload in fired.events { out.push(freemix.command.DurableEvent { payload: payload.clone(), ..first.clone() }) }
+    let launch = fired.events.clone()
+    launch.push(.ClockChanged { name: "tempo" })
+    for payload in launch {
+        // A batch has only the revision and the payload of these.
+        out.push(freemix.command.DurableEvent {
+            state_epoch: freemix.command.StateEpoch.new(core.server.state_epoch), sequence: freemix.command.EventSequence.new(0),
+            revision: freemix.command.Revision.new(revision), payload: payload.clone(),
+        })
+    }
     for event in events { out.push(event.clone()) }
     move out
 }

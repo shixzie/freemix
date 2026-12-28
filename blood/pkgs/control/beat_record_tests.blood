@@ -121,6 +121,19 @@ priv fn br_tellers(core: ControlCore, revision: u64) -> Vec<u64> {
     out
 }
 
+/// The kinds of event before and after the first event of the tempo in this revision's batch.
+priv fn br_parts(core: ControlCore, revision: u64) -> (Vec<str>, Vec<str>) {
+    let before: Vec<str> = []
+    let after: Vec<str> = []
+    let passed = false
+    for event in core.events_page(revision - 1, 1).batches[0].events {
+        if !passed && event.event_type == "clock_changed" && event.payload.contains("\"tempo\"") { passed = true }
+        else if passed { after.push(event.event_type.clone()) }
+        else { before.push(event.event_type.clone()) }
+    }
+    if passed { (before, after) } else { ([], []) }
+}
+
 test "beat record: whatever the disk takes first tells the launch, one command or several together" {
     for together in [false, true] {
         provide { SlowDisk } {
@@ -148,6 +161,10 @@ test "beat record: whatever the disk takes first tells the launch, one command o
             core.land_journal(0)
             assert core.revision() == if together { 3u64 } else { 2 }
             assert cc_program(core.show()) == 2 && br_follows(mut replica, core)? && br_tellers(core, 1) == [2]
+            // The event of the tempo stands between the launch and the command.
+            let (launch, own) = br_parts(core, 2)
+            assert launch.contains("desired_switcher") && !launch.contains("input_lifecycle_changed")
+            assert own == ["input_lifecycle_changed"]
             bt_advance(mut core, 1210)
             assert core.revision() == if together { 3u64 } else { 2 }
             assert !core.journal_busy()
@@ -229,6 +246,42 @@ test "beat record: undo after a launch takes back the last edit and never the la
         let _ = aat_commit(mut core, admin, "undo2", .Undo { expected_edit: second })?
         assert core.show().inputs[2].name == "Band" && cc_program(core.show()) == 2
         assert cc_program(cc_recover()?.show()) == 2
+    }
+}
+
+test "beat record: undo of the very edit that told the launch takes back the edit alone" {
+    provide { CueClockTestHost } {
+        let core = bt_core()?
+        let replica = br_replica(core)?
+        let admin = pc_caller(.Admin)
+        let was = core.show().inputs[2].name.clone()
+        assert br_arm(mut core, "take", .Cut)? is .Accepted { .. }
+        bt_advance(mut core, 1015)
+        let _ = aat_commit(mut core, admin, "name", .RenameInput { input: pc_id(3), name: "Band" })?
+        assert cc_program(core.show()) == 2 && br_tellers(core, 1) == [2]
+        let .Some(edit) = core.snapshot().edit_history.next_undo else { assert false; return }
+        let _ = aat_commit(mut core, admin, "undo", .Undo { expected_edit: edit })?
+        assert core.show().inputs[2].name == was && cc_program(core.show()) == 2
+        assert br_tellers(core, 1) == [2] && br_follows(mut replica, core)? && cc_program(cc_recover()?.show()) == 2
+        let _ = aat_commit(mut core, admin, "redo", .Redo { expected_edit: edit })?
+        assert core.show().inputs[2].name == "Band" && cc_program(core.show()) == 2
+        bt_advance(mut core, 1020)
+        assert core.revision() == 4 && br_follows(mut replica, core)? && cc_program(cc_recover()?.show()) == 2
+    }
+}
+
+test "beat record: a command that changes nothing tells the launch as well" {
+    provide { CueClockTestHost } {
+        let core = bt_core()?
+        let replica = br_replica(core)?
+        assert br_arm(mut core, "take", .Cut)? is .Accepted { .. }
+        bt_advance(mut core, 1015)
+        // The list has this name already, so the engine has no event for it.
+        let _ = aat_commit(mut core, pc_caller(.Admin), "same", .CueEdit { operation: .Rename { list: 4, name: "Break" } })?
+        let (launch, own) = br_parts(core, 2)
+        assert launch.contains("desired_switcher") && own.is_empty()
+        bt_advance(mut core, 1020)
+        assert core.revision() == 2 && cc_program(core.show()) == 2 && br_follows(mut replica, core)?
     }
 }
 

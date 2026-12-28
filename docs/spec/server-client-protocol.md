@@ -5591,7 +5591,10 @@ implementation). Each part adds its sentence here when it lands.
   outcome. Firing is a live frame update, without the disk. The next revision
   tells it, whatever command that is: its batch carries first what the launch
   did, as a take or a cue GO does (`desired_switcher`, `cue_changed`,
-  `media_changed`), with the Main buses as they are then. If no command comes
+  `media_changed`), with the Main buses as they are then. The `clock_changed`
+  event named `tempo` ends that part, and the command's own events follow it:
+  a client can tell a take of the launch from one of the command by the first
+  such event of the batch. If no command comes
   first, the daemon commits a revision of its own in the name of whoever armed
   the launch, on the next frame that finds the journal free. Connected clients
   follow and a restart opens on the realized Program. A crash between the beat

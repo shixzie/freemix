@@ -16,13 +16,18 @@ priv struct ClockLinkHeld { order: ClockPageOrder, until_ms: u64, whole_ms: u64,
 
 priv fn clock_arms(command: freemix.protocol.ClockDeskCommand) -> bool { command is .Beat { action: .Arm { .. } } }
 
-/// Whether this revision can have changed what an Arm would launch. The record
-/// of a launch moves the buses as well, but it has the event of the tempo.
+/// Whether this revision can have changed what an Arm would launch. A launch
+/// that fired moves the buses as well. It comes first in the batch that tells
+/// it, up to the first event of the tempo. What follows is the command's own.
 priv fn clock_arm_moved(batch: freemix.protocol.DurableEventBatch) -> bool {
     let moved = false
+    let launch = true
     for event in batch.events {
         match event.event_type {
-            "clock_changed" => if event.payload.contains("\"tempo\"") { return false },
+            "clock_changed" => if launch && event.payload.contains("\"tempo\"") {
+                moved = false
+                launch = false
+            },
             "desired_switcher" | "playlist_changed" | "cue_changed" | "input_lifecycle_changed" => moved = true,
             _ => {},
         }

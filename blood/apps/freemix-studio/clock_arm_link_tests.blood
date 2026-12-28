@@ -47,9 +47,15 @@ priv fn cal_open(launches: Option<freemix.types.BeatLaunches>, role: freemix.pro
 
 priv fn cal_batch(revision: u64, kinds: Vec<str>) -> freemix.protocol.ServerMessage {
     let events: Vec<freemix.protocol.DurableEvent> = []
+    // The wire reads what a `cue_changed` says.
+    let cue: freemix.protocol.EventPayload = .CueChanged { status: .None, frame: 100 }
     for kind in kinds {
-        events.push(freemix.protocol.DurableEvent { sequence: events.len().to_u16(), event_type: kind.clone(),
-            payload: if kind == "clock_changed" { "{\"ClockChanged\":{\"name\":\"tempo\"}}" } else { "{}" } })
+        let payload: str = match kind {
+            "clock_changed" => "{\"ClockChanged\":{\"name\":\"tempo\"}}",
+            "cue_changed" => std.json.encode(cue),
+            _ => "{}",
+        }
+        events.push(freemix.protocol.DurableEvent { sequence: events.len().to_u16(), event_type: kind.clone(), payload })
     }
     .DurableEventBatch(freemix.protocol.DurableEventBatch { cursor: freemix.protocol.ResumeCursor { server: td_server(), revision }, events })
 }
@@ -120,6 +126,26 @@ test "clock arm: another take, another launch or a changed tempo desk is never a
             let shown = if armed { cal_armed(.Fade { duration_frames: 9 }) } else { cal_fired() }
             assert cal_serve(mut r, 6, shown)?.is_empty()
             assert r.page.state.flight.is_none() && r.page.state.warn && r.page.refused == 1
+        }
+    }
+}
+
+test "clock arm: a launch that another command told is armed over, and a take of that command is not" {
+    let media = ["desired_switcher", "clock_changed", "media_changed"].to_vec()
+    let mute = ["cue_changed", "desired_switcher", "clock_changed", "strip_changed"].to_vec()
+    let take = ["desired_switcher", "clock_changed", "desired_switcher"].to_vec()
+    // A take and then an edit of the tempo: only the first event of the tempo ends the launch.
+    let both = ["desired_switcher", "clock_changed", "desired_switcher", "clock_changed"].to_vec()
+    for (kinds, goes) in [(media, true), (mute, true), (take, false), (both, false)] {
+        provide { freemix.client.ClientTransport.Memory } {
+            let r = cal_open(cal_fired())?
+            ckl_press(mut r, CK_ARM_BEAT)
+            let first = ckl_command(cal_serve(mut r, 5, cal_fired())?)?
+            td_inject(cal_batch(6, kinds.clone()))?
+            td_answer(ckl_rejected(first.id, "revision_conflict", ""))?
+            let again = cal_serve(mut r, 6, cal_fired())?
+            if goes { assert ckl_command(again)?.expected_revision == .Some(6) && r.page.state.flight.is_some() && r.page.refused == 0 }
+            else { assert again.is_empty() && r.page.state.flight.is_none() && r.page.state.warn && r.page.refused == 1 }
         }
     }
 }

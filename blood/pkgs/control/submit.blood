@@ -797,7 +797,7 @@ priv fn draft_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommandP
                     // Whichever revision is next tells what the last beat launch did. Only if there
                     // is no room for that does the command go alone, and the launch has the next one.
                     if staging.is_ok() && core.beat_record.owed is .Some(fired) {
-                        let whole = stage_batch(core, catalogue, draft_project, draft_show, after_fired_beat(prepared.events(), fired), new_revision, cmd.actor)
+                        let whole = stage_batch(core, catalogue, draft_project, draft_show, after_fired_beat(core, prepared.events(), fired, new_revision), new_revision, cmd.actor)
                         if whole.is_ok() || cmd.origin is .BeatLaunch(_) {
                             staging = move whole
                             tells_beat = true
