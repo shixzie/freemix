@@ -152,6 +152,18 @@ priv fn parse_input(words: [str]) -> Action fails { Usage } {
     .Inputs(move operation)
 }
 
+/// What the daemon says of an input's media, where there is something to say.
+priv fn media_words(s: freemix.protocol.InputLifecycleStatus) -> str {
+    let out = ""
+    if s.offline is .Some(reason) { out.push(" offline=${reason}") }
+    if s.preparing { out.push(" preparing=true") }
+    if s.without_sound == .Some(true) { out.push(" without_sound=true") }
+    if s.hdr is .Some(word) { out.push(" hdr=${word}") }
+    if s.hdr_reason is .Some(word) { out.push(" hdr_reason=${word}") }
+    if s.silent { out.push(" silent=true") }
+    out
+}
+
 /// `frozen` is the snapshot's `frozen_inputs`; a freeze is not a lifecycle state.
 /// `states` tells which of those the daemon holds, and why it does not.
 pub fn catalogue_text(inputs: [freemix.protocol.InputStatus], groups: [freemix.protocol.InputCategoryStatus],
@@ -170,13 +182,7 @@ pub fn catalogue_text(inputs: [freemix.protocol.InputStatus], groups: [freemix.p
         }
         if row.look is .Some(look) { out.push(" virtual=true ${input_look_text(look)}") }
         for d in delays { if d.input == row.input && d.frames > 0 { out.push(" delay=${d.frames}") } }
-        if s.offline is .Some(reason) { out.push(" offline=${reason}") }
-        if s.preparing { out.push(" preparing=true") }
-        if s.without_sound == .Some(true) { out.push(" without_sound=true") }
-        if s.hdr is .Some(word) { out.push(" hdr=${word}") }
-        if s.hdr_reason is .Some(word) { out.push(" hdr_reason=${word}") }
-        if s.silent { out.push(" silent=true") }
-        out.push("\n")
+        out.push("${media_words(s)}\n")
     }
     out
 }
