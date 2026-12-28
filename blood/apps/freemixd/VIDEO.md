@@ -117,6 +117,13 @@ in whole fragments of a quarter of a second, shorter for very large
 pictures. FreeMix writes each to the disk, syncs it and only then counts
 its pictures, as it does for a managed `.mp4`.
 
+- When FFmpeg dies, the file keeps every synced picture and the take goes on
+  in the next numbered file.
+- When the daemon or the machine dies, the next launch cuts off the last
+  incomplete fragment and writes the file's index. No synced fragment is lost.
+- With `--record-fallback-dir` the take goes on in that folder when the disk
+  fails or runs low.
+
 A disk that stops answering may fall behind by ten seconds of pictures and
 by five seconds at the expected rate, at least 128 MiB and at most 512 MiB.
 Past either, whole fragments are left out and counted as lost.

@@ -106,3 +106,19 @@ test "recorder format: the later files of a MOV recorder keep its ending" {
     assert file_target("/takes/a.mov", true, 12)? == .File { path: "/takes/a-012.mov", container: .Mov, wav: .Some("/takes/a-012.wav") }
     assert (try file_target("/takes/a.avi", false, 1)) is .Err(e) && e.message == "recording path must end in .mp4, .mkv or .mov"
 }
+
+test "recorder format: a second disk is taken for a MOV as for an MP4, and for nothing else" {
+    let args = iso_args(["--native-media", "--record-program=/takes/a.mov", "--record-codec=prores", "--record-program-2=/takes/b.mp4", "--record-fallback-dir=/spare"])
+    let options = opt_serve(args.clone())?
+    let .Some(config) = options.native else { assert false; return }
+    assert recording_fallback(config, "/") == .Some("/spare")
+    let project = default_demo_project()?
+    let show = freemix.engine.from_project(project)?
+    let live = new_media()
+    prepare_recorder(mut live, mut show, project, config, 1, "/takes", options.recorder_formats, options.record_tracks)?
+    assert live.destinations[0].spec.recording == .Some(freemix.live_sink.RecordPlan { fallback: .Some("/spare"), minimum_free: SPACE_FLOOR })
+    for name in ["/takes/a.mkv", "/takes/a.avi", "/takes/amov"] {
+        let other = iso_args(["--native-media", "--record-program=${name}", "--record-fallback-dir=/spare"])
+        assert opt_error(other) == "--record-fallback-dir requires .mp4 or .mov recording outputs"
+    }
+}
