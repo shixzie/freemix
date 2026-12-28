@@ -4,6 +4,7 @@ namespace freemix_cli_main
 // a running daemon exactly as Studio does, through the same session, without a
 // window. Keys go in as fast as they come; the session keeps their order.
 
+/// For the sign-in, and then for each key. The daemon answers a key sooner: `freemix.session_io.KEY_ANSWER_MS`.
 priv const KEYMAP_PRESS_MS: u64 = 5_000
 
 @derive(Eq, Show)
@@ -75,6 +76,20 @@ pub fn run_keymap_press(args: Vec<str>) -> CliOutcome needs { freemix.vetting.Fi
     }
 }
 
+/// `warned` is what went wrong last. The newest line of the session can be about a later key that went well.
+priv fn keymap_told(out: str, refused: u64, failed: u64, warned: str) -> CliOutcome {
+    let why = if refused > 0 { warned.clone() } else if failed > 0 { "a key stands for nothing here" } else { "" }
+    CliOutcome { exit_code: if refused > 0 || failed > 0 { 1u8 } else { 0u8 }, stdout: out.clone(), stderr: if why.is_empty() { "" } else { "error: ${why}" } }
+}
+
+/// What was sent and never answered: nobody knows whether it was done.
+priv fn keymap_lost(count: u64) -> str { if count > 0 { " lost=${count}" } else { "" } }
+
+priv fn keymap_untold(online: bool, given: bool, link: str) -> str {
+    let why = if online { "the show did not answer in time" } else { link.clone() }
+    if given { "${why}; what was sent may still be carried out, look before you press again" } else { why }
+}
+
 priv fn keymap_send(mut s: freemix.studio_admin.OutputSession, target: freemix.studio_admin.AdminTarget, call: KeymapPressCli, asked: Vec<(str, Option<freemix.automation.KeymapAction>)>) -> CliOutcome
     needs { freemix.client.ClientTransport, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let levels = false
@@ -85,7 +100,6 @@ priv fn keymap_send(mut s: freemix.studio_admin.OutputSession, target: freemix.s
     let given = false
     let out = ""
     let failed = 0u64
-    let note = ""
     loop {
         let now = remote_now()
         s.step(target, now)
@@ -101,14 +115,14 @@ priv fn keymap_send(mut s: freemix.studio_admin.OutputSession, target: freemix.s
                 let _ = s.act(.Keymap(freemix.studio_admin.KeymapAsk { action, selected: call.selected, pointed: call.pointed }), now)
             }
             given = true
+            end = now + KEYMAP_PRESS_MS * asked.len()
         } else if given && !view.busy {
             let refused = s.change_progress().refused
             let level = s.keymap_show(call.selected, call.pointed, now)
-            out.push("program=${view.program} preview=${view.preview} black=${level.black} refused=${refused}\n")
-            if refused > 0 || failed > 0 { note = view.note.clone() }
-            return CliOutcome { exit_code: if refused > 0 || failed > 0 { 1u8 } else { 0u8 }, stdout: out, stderr: if note.is_empty() { "" } else { "error: ${note}" } }
+            out.push("program=${view.program} preview=${view.preview} black=${level.black} refused=${refused}${keymap_lost(s.change_progress().lost)}\n")
+            return keymap_told(out, refused + s.change_progress().lost, failed, s.last_warning())
         }
-        if now >= end { return CliOutcome { exit_code: 1u8, stdout: out, stderr: "error: ${if view.online { "the show did not answer in time" } else { view.link.clone() }}" } }
+        if now >= end { return CliOutcome { exit_code: 1u8, stdout: out, stderr: "error: ${keymap_untold(view.online, given, view.link)}" } }
         std.tasks.sleep(std.time.millis(4)) catch { _ => return CliOutcome.failure(1, "error: interrupted") }
     }
 }

@@ -6,6 +6,8 @@ namespace freemixd_main
 
 /// More would only make each of them later. The next one is refused, with nothing written.
 priv const PEER_QUEUE: u64 = 64
+/// Places that vMix clients and OSC senders cannot take, so that whoever is signed in can still work when they are many.
+priv const PEER_KEPT: u64 = 16
 priv const PEER_ANSWERS: u64 = 128
 /// So many of them go to the journal's writer at once. It has work while the show makes its picture, and the show has no
 /// long row of them to carry out in one go.
@@ -29,6 +31,14 @@ priv struct PeerCall {
     before: Option<(u64, u64)> = .None
     /// The initial gesture, including its original beat if it arms a launch.
     beat: Option<freemix.control.BeatArrival> = .None
+    behind: Option<PeerLead> = .None
+}
+
+/// The command right before this one in the queue, without which it is not carried out.
+priv struct PeerLead {
+    key: str
+    /// What it left, once it was accepted.
+    revision: Option<u64> = .None
 }
 
 priv struct PeerAnswer {
@@ -47,6 +57,11 @@ priv struct PeerDesk {
 }
 
 priv fn peer_desk() -> std.sync.Mutex<PeerDesk> { std.sync.Mutex.new(PeerDesk {}) }
+
+/// How far this caller may fill the queue.
+priv fn peer_places(caller: freemix.ingress.CallerContext) -> u64 {
+    if caller.via is .Some(.Vmix) | .Some(.Osc) { PEER_QUEUE - PEER_KEPT } else { PEER_QUEUE }
+}
 
 /// `result` with another command id.
 priv fn renamed_result(result: freemix.protocol.CommandResult, name: str) -> freemix.protocol.CommandResult {
@@ -73,8 +88,7 @@ priv fn submit_peer(state: std.sync.Mutex<freemix.control.ControlCore>, media: s
     caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
     -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, DiscFeeds, freemix.ptz.PtzDesk, ZoneFiles, StatisticsDesk }
     fails { freemix.ingress.AuthorityError } {
-    let when: Option<u64> = if cmd.payload is .ProductionClock { operation: .Beat { .. } } { StatisticsDesk.monotonic_ms() } else { .None }
-    submit_scoped_peer(state, media, desk, caller, cmd, freemix.control.peer_command(caller, cmd), .None, false, when)?
+    submit_scoped_peer(state, media, desk, caller, cmd, freemix.control.peer_command(caller, cmd), .None, false, beat_time(cmd))?
 }
 
 /// A role change on a retry is relevant even before an arm reaches
@@ -109,12 +123,9 @@ priv fn submit_scoped_peer(state: std.sync.Mutex<freemix.control.ControlCore>, m
         let queued = !d.waiting.is_empty()
         let (kept, beat) = state.with { mut core =>
             if queued { core.observe_beat_grant(caller) }
-            let stamp: Option<freemix.control.BeatArrival> = if cmd.payload is .ProductionClock { operation: .Beat { action } } {
-                Option.Some(core.beat_arrival(action, when_ms))
-            } else { .None }
-            (core.receipt_exists(scoped.idempotency_key), stamp)
+            (core.receipt_exists(scoped.idempotency_key), beat_stamp(core, cmd, when_ms))
         }
-        if d.waiting.len() >= PEER_QUEUE && !kept {
+        if d.waiting.len() >= peer_places(caller) && !kept {
             if (state.with { core => core.knows(scoped.idempotency_key) }) { fail freemix.ingress.AuthorityError.OutcomeUnknown { detail: freemix.ingress.PENDING_WORDS } }
             fail freemix.ingress.AuthorityError.Busy
         }
@@ -125,9 +136,90 @@ priv fn submit_scoped_peer(state: std.sync.Mutex<freemix.control.ControlCore>, m
             let done = try run_peer(state, media, mut call)
             if !(done is .Err(.Pending)) { return done? }
         }
+        call.caller = d.aimed(state, caller, cmd)
         d.waiting.push(move call)
         d.taken += 1
         fail freemix.ingress.AuthorityError.Pending
+    }
+}
+
+/// What a beat was when it came. Its command may wait for the disk.
+priv fn beat_stamp(core: freemix.control.ControlCore, cmd: freemix.protocol.CommandMessage, when_ms: Option<u64>) -> Option<freemix.control.BeatArrival> {
+    if cmd.payload is .ProductionClock { operation: .Beat { action } } { return .Some(core.beat_arrival(action, when_ms)) }
+    .None
+}
+
+priv fn beat_time(cmd: freemix.protocol.CommandMessage) -> Option<u64> needs { StatisticsDesk } {
+    if cmd.payload is .ProductionClock { operation: .Beat { .. } } { StatisticsDesk.monotonic_ms() } else { .None }
+}
+
+/// The caller of a command that joins the queue. A take is for the Preview of now, with what the same caller's commands
+/// before it in the queue will change; `ControlCore` refuses it on another one.
+fn PeerDesk.aimed(desk: PeerDesk, state: std.sync.Mutex<freemix.control.ControlCore>, caller: freemix.ingress.CallerContext,
+    cmd: freemix.protocol.CommandMessage) -> freemix.ingress.CallerContext {
+    if caller.aimed.is_some() || !freemix.ingress.takes_preview(cmd.payload) { return caller }
+    let book = state.with { core => core.previews() }
+    for row in desk.waiting {
+        if !row.caller.same(caller) { continue }
+        // What has just ended is in the show already.
+        let key = row.scoped.idempotency_key.clone()
+        if !(state.with { core => core.knows(key) && !core.in_flight(key) }) { book.follow(row.command.payload) }
+    }
+    freemix.ingress.CallerContext { aimed: book.aim(cmd.payload), ..caller }
+}
+
+/// `Authority.follow`. The caller has just sent the one before it, so that one is the last in the queue.
+priv fn follow_peer(state: std.sync.Mutex<freemix.control.ControlCore>, desk: std.sync.Mutex<PeerDesk>,
+    caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, after: str)
+    needs { ZoneFiles, StatisticsDesk } fails { freemix.ingress.AuthorityError } {
+    let when = beat_time(cmd)
+    desk.with { mut d =>
+        let at = d.waiting.len()
+        if at == 0 || !d.waiting[at - 1].caller.same(caller) || d.waiting[at - 1].command.idempotency_key != after {
+            fail freemix.ingress.AuthorityError.Unavailable { detail: "nothing waits that this command could follow" }
+        }
+        let key = d.waiting[at - 1].scoped.idempotency_key.clone()
+        let sender = d.aimed(state, caller, cmd)
+        d.waiting.push(PeerCall { caller: sender, command: cmd.clone(), scoped: freemix.control.peer_command(caller, cmd), lut: .None, importing: false,
+            zones: read_clock_zones(caller, cmd), beat: state.with { core => beat_stamp(core, cmd, when) }, behind: .Some(PeerLead { key }) })
+        d.taken += 1
+    }
+}
+
+/// `Authority.takes`. Only the steps of vMix functions come in rows.
+priv fn peers_take(desk: std.sync.Mutex<PeerDesk>, count: u64) -> bool { desk.with { d => d.waiting.len() + count <= PEER_QUEUE - PEER_KEPT } }
+
+/// `Authority.outcome`: what became of a command that was taken. It never sends one again.
+priv fn peer_outcome(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>, desk: std.sync.Mutex<PeerDesk>,
+    caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, last: bool)
+    -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, DiscFeeds, freemix.ptz.PtzDesk, ZoneFiles, StatisticsDesk }
+    fails { freemix.ingress.AuthorityError } {
+    let key = caller.scoped_key(cmd.idempotency_key)
+    if peer_waits(desk, key) {
+        if !last { fail freemix.ingress.AuthorityError.Pending }
+    } else if desk.with({ d => d.answers.any { row => row.key == key } }) || state.with({ core => core.receipt_exists(key) }) {
+        // The kept answer or the receipt: neither carries anything out.
+        return submit_peer(state, media, desk, caller, cmd)?
+    }
+    StatisticsDesk.answered(0, true)
+    fail freemix.ingress.AuthorityError.OutcomeUnknown { detail: freemix.ingress.PENDING_WORDS }
+}
+
+/// The first of the queue has ended. Whoever follows it goes on with what it left, or goes out with it.
+fn PeerDesk.end_first(mut d: PeerDesk, done: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>) {
+    let left: Option<u64> = .None
+    if done is .Ok(.Accepted { revision, outputs, .. }) && outputs.all({ row => row.outcome.accepted() }) { left = .Some(revision) }
+    let .Some(first) = d.waiting.try_remove(0) else { return }
+    d.ended += 1
+    let key = first.scoped.idempotency_key.clone()
+    while d.waiting.len() > 0 && d.waiting[0].behind is .Some(lead) && lead.key == key {
+        if left.is_some() {
+            d.waiting[0].behind = .Some(PeerLead { key: move key, revision: left })
+            return
+        }
+        key = d.waiting[0].scoped.idempotency_key.clone()
+        let _ = d.waiting.try_remove(0)
+        d.ended += 1
     }
 }
 
@@ -135,7 +227,7 @@ priv fn submit_scoped_peer(state: std.sync.Mutex<freemix.control.ControlCore>, m
 priv fn goes_with_others(call: PeerCall) -> bool {
     call.lut.is_none() && call.zones.is_empty() && call.command.payload is .SelectPreview { .. } | .Cut | .Fade { .. } | .Transition { .. } | .SetFadeToBlack { .. }
         | .SetOverlay { .. } | .RenameInput { .. } | .ReorderInputs { .. } | .Mixer { .. } | .Title { .. } | .Scene { .. } | .OverlayDesk { .. }
-        | .MultiviewSet { .. } | .AudioRoute { .. }
+        | .MultiviewSet { .. } | .AudioRoute { .. } | .TakeInput { .. }
 }
 
 /// For the lists, before each frame.
@@ -194,8 +286,7 @@ priv fn turn_peers(state: std.sync.Mutex<freemix.control.ControlCore>, media: st
                 d.waiting[0] = move call
                 return
             }
-            let _ = d.waiting.try_remove(0)
-            d.ended += 1
+            d.end_first(done)
             let result: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError> = match done {
                 .Ok(answer) => .Ok(renamed_result(answer, call.scoped.id)),
                 .Err(error) => .Err(error.clone()),

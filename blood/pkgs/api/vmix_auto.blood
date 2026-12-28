@@ -34,11 +34,11 @@ priv fn vmix_fullscreen(mut job: VmixJob, mut presets: VmixPresets, want: VmixWa
     if next {
         if presets.displays.is_empty() { fail vmix_unavailable("no display output is set up") }
         for row in presets.displays { job.send(.SetDisplayOutput { slot: row.slot, config: row.config.clone() })? }
-        presets.displays = []
+        job.after.push(.Displays { off: [] })
         return
     }
     for row in displays { job.send(.ClearDisplayOutput { slot: row.slot })? }
-    presets.displays = displays.clone()
+    job.after.push(.Displays { off: displays.clone() })
 }
 
 priv fn vmix_fullscreen_source(mut job: VmixJob, slot: u8) needs { freemix.ingress.Authority, freemix.server.ProductionHost } fails { ApiError } {
@@ -118,8 +118,7 @@ priv fn vmix_auto(mut job: VmixJob, what: VmixAuto, on: bool) needs { freemix.in
     }
     // An edit has disarmed the others, which go on as they were.
     if !on && (!others || waiting) { return }
-    job.caller = operator
-    vmix_arm(job, input)?
+    job.after.push(.Arm { caller: operator, input })
 }
 
 priv fn vmix_rules(job: VmixJob, caller: freemix.ingress.CallerContext, input: freemix.protocol.WireInputId) -> freemix.protocol.TriggerEditSheet
@@ -131,13 +130,13 @@ priv fn vmix_rules(job: VmixJob, caller: freemix.ingress.CallerContext, input: f
 }
 
 /// Arms the rules of an input as they are now.
-priv fn vmix_arm(job: VmixJob, input: freemix.protocol.WireInputId) needs { freemix.server.ProductionHost } fails { ApiError } {
+priv fn vmix_arm(caller: freemix.ingress.CallerContext, input: freemix.protocol.WireInputId) needs { freemix.server.ProductionHost } fails { ApiError } {
     let read = freemix.protocol.TriggerEditRequest { request_id: VMIX_READ.clone(), action: .Input { input: input.value } }
-    let .Some(page) = freemix.server.ProductionHost.trigger_edit(job.caller, read) else { fail vmix_unavailable("the rule is saved, but not armed") }
+    let .Some(page) = freemix.server.ProductionHost.trigger_edit(caller, read) else { fail vmix_unavailable("the rule is saved, but not armed") }
     let .Sheet { sheet } = page.reply else { fail vmix_unavailable("the rule is saved, but not armed") }
     let request = freemix.protocol.TriggerEditRequest { request_id: VMIX_READ.clone(), action: .Arm { input: input.value, generation: sheet.generation,
         fingerprint: sheet.fingerprint, revision: page.revision, server: page.server.clone() } }
-    match freemix.server.ProductionHost.trigger_edit(job.caller, request) {
+    match freemix.server.ProductionHost.trigger_edit(caller, request) {
         .Some(answer) => match answer.reply {
             .Sheet { .. } => {},
             .Refused { issue } => fail vmix_unavailable("the rule is saved, but not armed: ${issue}"),

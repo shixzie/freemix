@@ -5686,6 +5686,25 @@ implementation). Each part adds its sentence here when it lands.
   often a fault made the page's helper start again, and `last_fault`, the word
   of the last reason (`[a-z_]`, 32 bytes at most), kept after the page plays
   again (IN-013). An operator's own starts do not count.
+- `FadeToBlackSettings { operation }` sets what Fade to Black does, and
+  `FadeToBlackSettingsChanged { settings }` (`fade_to_black_settings_changed`)
+  and `fade_to_black_settings` in every snapshot tell it whole: `excluded_outputs`
+  and `output_durations`, by output ID, and `curve`. The operations are
+  `fade_to_black_output` (`output`, `affected`), `fade_to_black_output_duration`
+  (`output`, `duration_frames` 1 to 3600, or null for the length of each fade) and
+  `fade_to_black_curve` (`Linear`, `EaseInOut` or `Smoothstep`). They are project
+  edits with undo that need `edit_project`, not `transition` as in 2.48; an
+  unknown output is `not_found`. A fade that runs keeps its length and curve.
+  An output left out keeps its picture and its sound, from the next frame; the
+  sound gets there within that frame, without a step. The sound of every other
+  output fades with Program. Its picture does so while it shows Program or, in a
+  grid, in the Program cells; mix 2 and up fade the picture in their own length.
+- `TakeInput { input, kind, duration_frames }` (`take_input`) puts a named source
+  on Program in one revision, whatever stands on Preview: `kind` null is a cut
+  with `duration_frames` 0, otherwise it is an automatic transition of 1 to 3600
+  frames. The old Program goes to Preview, as with a cut. It needs both
+  `select_preview` and `transition`, is refused while a transition or T-bar runs,
+  and changes no picture if Program names the source already.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
@@ -5758,6 +5777,12 @@ persistent TCP/tally model to FreeMix commands/events. It:
   loopback only until authentication exists; and
 - passes exact-current contract coverage for the persistent TCP command/response
   and subscription semantics.
+
+Subscription lines follow the show, which changes once the change is saved. No
+order is promised between them and the answer to a function; after `ER`, tally
+says what is on air. After an `ER` with `outcome unknown` the change may still
+come, with its tally, and a function of several commands can end in `ER` after
+its first command took effect.
 
 This adapter is isolated from the native protocol and is not the basis of new
 features. FreeMix-only capabilities use a separate namespace and do not alter

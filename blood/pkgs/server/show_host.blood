@@ -6,7 +6,9 @@ namespace freemix.server
 /// function above. A host answers what it has. The rest keeps the answer of a daemon without that desk.
 pub service ShowHost default ShowHost.Unavailable {
     fn request(caller: freemix.ingress.CallerContext, request: freemix.protocol.MultiviewRequest)
-        -> Option<MultiviewAnswer> { .None }
+        -> MultiviewOutcome { .Unavailable }
+    /// The answers that have come since the last call. Never waits.
+    fn finished_multiviews() -> Vec<MultiviewReply> { [] }
     fn picture(request: freemix.protocol.MultiviewFrameRequest) -> Option<MultiviewPixels> { .None }
     fn execute(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64)
         -> ReplaySubmission { .Unavailable }

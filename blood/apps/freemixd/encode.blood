@@ -608,8 +608,8 @@ priv fn shared_output_tick(
     freemix.process.Processes, SharedTaps } {
     sync_ceilings(mut live, show.output_ceilings)
     let routes = shared_plan_routes(plan)
-    lighting_due(mut live.lighting, mut routes, now_ms)
-    if routes.is_empty() && live.destinations.is_empty() && live.renditions.runs.is_empty() && !live.presenting && live.key_fill.plan.is_none() &&
+    let lit = lighting_due(mut live.lighting, now_ms)
+    if routes.is_empty() && lit.is_none() && live.destinations.is_empty() && live.renditions.runs.is_empty() && !live.presenting && live.key_fill.plan.is_none() &&
         live.iso.plans.is_empty() && live.virtual_cameras.lanes.is_empty() {
         // Nobody is left to draw these for.
         live.output_caches.clear()
@@ -645,6 +645,10 @@ priv fn shared_output_tick(
     }
     rendition_pictures(live.renditions, mut routes)
     virtual_routes(live.virtual_cameras, mut routes)
+    // The lighting takes only some of the frames. Behind the others and not counted, a picture of its own
+    // moves no turn of theirs and does not end a measurement.
+    let steady = routes.len()
+    if lit is .Some(route) && !routes.contains(route) { routes.push(route) }
     let i = live.output_caches.len()
     while i > 0 {
         i -= 1
@@ -667,7 +671,7 @@ priv fn shared_output_tick(
             let fresh = try render_route(mut live, show, p, route)
             if fresh is .Ok(frame) {
                 shed_keep(mut live.shed, kind, route, .None, frame)
-                texture_draw(mut live.texture, show, p, route, routes.len(), frame)
+                texture_draw(mut live.texture, show, p, route, steady, frame)
             }
             move fresh
         }

@@ -171,39 +171,31 @@ pub layer ControlApiLive: ControlApi needs { freemix.ingress.Authority, TokenAut
         let caller = require_caller(auth)?
         let snapshot = authority_snapshot()?
         let effect = api_transition_kind(body.kind)?
-        if body.expected_revision.is_some() && body.input.is_some() {
-            fail ApiError.BadRequest { detail: "select Preview separately before a revision-guarded take" }
+        if effect is .Stinger(_) && body.input.is_some() {
+            fail ApiError.BadRequest { detail: "a Stinger takes Preview; select its source there first" }
         }
         let duration_ms = match body.duration_ms {
             .Some(value) => value,
             .None => DEFAULT_TRANSITION_MILLIS,
         }
         let duration_frames = api_ms_to_frames(duration_ms, snapshot.frame_rate)?
+        let named: Option<freemix.protocol.WireInputId> = match body.input {
+            .Some(raw) => .Some(require_input_id(raw)?),
+            .None => .None,
+        }
         let payload = match effect {
             .Cut => fail ApiError.BadRequest { detail: "use /api/switch/cut for an instant cut" },
-            .Mix(kind) => match kind {
-                .Fade => freemix.protocol.CommandPayload.Fade { duration_frames },
-                other => freemix.protocol.CommandPayload.Transition {
-                    kind: other.clone(),
-                    duration_frames,
-                },
+            .Mix(kind) => if named is .Some(input) {
+                freemix.protocol.CommandPayload.TakeInput { input, kind: .Some(kind), duration_frames }
+            } else if kind == .Fade {
+                freemix.protocol.CommandPayload.Fade { duration_frames }
+            } else {
+                freemix.protocol.CommandPayload.Transition { kind, duration_frames }
             },
             .Stinger(slot) => stinger_payload(body, snapshot, slot, duration_frames)?,
         }
-        let payloads: Vec<freemix.protocol.CommandPayload> = []
-        match body.input {
-            .Some(raw) => payloads.push(freemix.protocol.CommandPayload.SelectPreview {
-                input: require_input_id(raw)?,
-            }),
-            .None => (),
-        }
-        payloads.push(payload)
         let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
-        let acks = submit_api_payloads(caller, payloads, cmd_id, body.expected_revision)?
-        if acks.len() == 0 {
-            fail ApiError.Internal { detail: "no command was submitted" }
-        }
-        acks[acks.len() - 1].clone()
+        submit_api_command(caller, payload, cmd_id, body.expected_revision)?
     }
 
     fn overlays_set(body: ApiOverlaySetRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {

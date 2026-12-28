@@ -1,0 +1,41 @@
+namespace freemixd_main
+
+test "peer desk: a named source that waits behind somebody else's Preview goes on air itself, in one job with that Preview" {
+    provide { std.sys.MemFs, std.sys.Random.Live, PeerClock, freemix.persistence.JournalLane.Live } {
+        let ready = ensure_daemon_bundle("named.freemix")?
+        let config = control_config_for(daemon_options("named.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
+        provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "named.freemix")?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+                let who = pdt_admin()
+                let other = freemix.ingress.CallerContext { principal_id: 9, session_id: 9, role: .Operator }
+                let disk = freemix.persistence.JournalWriter.new()
+                let before = freemix.ingress.Authority.snapshot()?
+                let from = DaemonMaintenance.revision()
+                let free: Vec<freemix.protocol.WireInputId> = []
+                for row in before.inputs { if row.input != before.desired_program && row.input != before.desired_preview { free.push(row.input) } }
+                assert !free.is_empty()
+                freemix.persistence.JournalLane.begin()
+                freemix.persistence.ProjectPersistence.frame(1_000_000)
+                assert (try freemix.ingress.Authority.submit(who, pdt_name("name"))) is .Err(.Pending)
+                assert (try freemix.ingress.Authority.submit(other, bun_command("else", "else", .SelectPreview { input: free[0] }))) is .Err(.Pending)
+                // It stands on Preview now and will not when its turn comes. A plan made on the show of now would be a plain cut,
+                // which puts the other operator's choice on air.
+                let take = bun_command("take", "take", .TakeInput { input: before.desired_preview, kind: .None, duration_frames: 0 })
+                assert (try freemix.ingress.Authority.submit(who, take)) is .Err(.Pending)
+                // Job by job: the name; the other two together.
+                for reached in [from + 1, from + 3] {
+                    assert freemix.ingress.Authority.waiting().is_some() && disk.turn()
+                    let _ = DaemonMaintenance.journal_turn(false)
+                    assert DaemonMaintenance.revision() == reached
+                }
+                assert freemix.ingress.Authority.waiting().is_none()
+                assert (try freemix.ingress.Authority.outcome(who, take, false)) is .Ok(.Accepted { id: "take", .. })
+                let shown = freemix.ingress.Authority.snapshot()?
+                assert shown.desired_program == before.desired_preview && shown.desired_preview == before.desired_program
+                freemix.persistence.JournalLane.close()
+                freemix.persistence.JournalLane.end()
+            }
+        }
+    }
+}

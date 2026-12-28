@@ -392,7 +392,7 @@ priv fn tbl_touch(mut s: TbLink, event: freemix.protocol.DurableEvent) -> TblTou
         "desired_switcher" | "overlay_changed" | "audio_mixer_changed" | "mixer_changed" | "mic_automix_changed" | "plugin_desk_changed" | "grade_changed"
             | "dsp_changed" | "virtual_set_changed" | "animation_changed" | "scene_layout_changed" | "output_renamed" | "recording_changed" | "stream_changed"
             | "live_lan_changed" | "multiview_changed" | "secondary_mix_changed" | "secondary_mix_live" | "stinger_slots_changed" | "playlist_changed"
-            | "logical_output_changed" | "display_output_changed" | "replay_changed" | "reel_changed" | "reel_removed" | "paged_changed" | "media_changed"
+            | "logical_output_changed" | "fade_to_black_settings_changed" | "display_output_changed" | "replay_changed" | "reel_changed" | "reel_removed" | "paged_changed" | "media_changed"
             | "script_run_changed" => .Nothing,
         "trigger_edit_changed" | "cue_changed" | "script_changed" | "script_removed" | "title_changed" => .Read,
         // Also an edit of a list. Its sums can be the same after it.

@@ -7,7 +7,7 @@ namespace freemix.studio_admin
 
 /// More would only be a cat on the keyboard.
 priv const KEYMAP_WAITING: u64 = 16
-/// A key that had to wait longer does nothing: the show has moved on.
+/// A key that had to wait longer does nothing: the show has moved on. Not so a take behind a take, see `drive_keymap`.
 priv const KEYMAP_PATIENCE_MS: u64 = 1_500
 /// How long a level that was sent counts before the mixer confirms it.
 priv const KEYMAP_LEVEL_MS: u64 = 700
@@ -22,14 +22,42 @@ pub struct KeymapAsk {
 
 priv struct KeymapSent { level: freemix.automation.KeymapDeskLevel, until: u64 }
 
+priv struct KeymapTaking { id: str, input: u64 }
+
 priv struct KeymapDesk {
+    /// The command of a take key that is not done yet.
+    taking: Option<KeymapTaking> = .None
     waiting: Vec<(KeymapAsk, u64)> = []
-    /// The cut or fade that follows once this input is on Preview.
-    follow: Option<(freemix.automation.KeymapOrder, u64, u64)> = .None
     levels: Vec<KeymapSent> = []
 }
 
-priv fn keymap_busy(k: KeymapDesk) -> bool { !k.waiting.is_empty() || k.follow.is_some() }
+/// A take whose input is the same one whenever its turn comes.
+priv fn keymap_names_input(action: freemix.automation.KeymapAction) -> bool {
+    match action {
+        .Take(input) | .Fade { input, .. } => input is .Place(_) | .Id(_) | .Named(_) | .Selected | .Pointed
+        _ => false
+    }
+}
+
+/// The place of the take that waits behind another one for as long as that takes: the last key that can change Program,
+/// if it names its input. After a later cut, for example, it is no longer what the operator wants on air.
+priv fn keymap_kept(k: KeymapDesk) -> Option<u64> {
+    let at = if k.taking.is_some() { k.waiting.len() } else { 0 }
+    while at > 0 {
+        at -= 1
+        let action = k.waiting[at].0.action.clone()
+        if keymap_names_input(action) { return .Some(at) }
+        if action is .Cut | .Auto(_) | .Take(_) | .Fade { .. } | .Shortcut(_) | .Vmix(_) { return .None }
+    }
+    .None
+}
+
+/// Losing it must be said.
+priv fn keymap_last_take(k: KeymapDesk) -> Option<freemix.automation.KeymapAction> {
+    match keymap_kept(k) { .Some(at) => .Some(k.waiting[at].0.action.clone()), .None => .None }
+}
+
+priv fn keymap_busy(k: KeymapDesk) -> bool { !k.waiting.is_empty() }
 
 priv fn keymap_reset(mut s: OutputSession) { s.keys = KeymapDesk {} }
 
@@ -95,35 +123,42 @@ priv fn ask_keymap(mut s: OutputSession, ask: KeymapAsk, now_ms: u64) -> bool ne
             return true
         }
     }
+    // Of the takes that wait behind a take only the newest counts: what the operator wants on air now.
+    if s.keys.taking.is_some() && keymap_names_input(ask.action) {
+        while !s.keys.waiting.is_empty() {
+            let last = s.keys.waiting.len() - 1
+            if s.keys.waiting[last].0 == ask { return true }
+            if !(s.keys.waiting[last].0.action is .Take(_) | .Fade { .. }) { break }
+            let _ = s.keys.waiting.try_remove(last)
+        }
+    }
     if s.keys.waiting.len() >= KEYMAP_WAITING {
         keymap_warn(mut s, ask.action, "too many keys wait already")
         return false
     }
     s.keys.waiting.push((ask.clone(), now_ms))
     drive_keymap(mut s, now_ms)
+    if keymap_kept(s.keys) is .Some(at) && s.keys.waiting[at].0 == ask && s.sent is .Some(sent) {
+        let text = "${freemix.automation.keymap_action_text(ask.action)}: waits for ${sent.label}"
+        say(mut s, .Quiet, text)
+    }
     true
 }
 
 /// Sends what is due. At most one command is out at a time.
 priv fn drive_keymap(mut s: OutputSession, now_ms: u64) needs { freemix.client.ClientTransport } {
-    if s.phase != .Live { return keymap_reset(mut s) }
-    s.keys.levels.retain { row => now_ms < row.until }
-    if s.keys.follow.clone() is .Some((order, input, until)) {
-        // A refused Preview has said why. Nothing may follow it.
-        if s.resync || now_ms >= until {
-            if !s.resync { say(mut s, .Warn, "Take: not sent, Preview did not change in time") }
-            s.keys.follow = .None
-            return
-        }
-        if !s.settled() || s.queued.is_some() { return }
-        s.keys.follow = .None
-        if s.model.preview.value != input {
-            s.refused_changes = s.refused_changes.saturating_add(1)
-            return say(mut s, .Warn, "Take: not sent, somebody else changed Preview")
-        }
-        let _ = s.act(.Live { order, guarded: true }, now_ms)
-        return
+    if s.phase != .Live {
+        if keymap_last_take(s.keys) is .Some(action) { keymap_warn(mut s, action, "the show is refreshing; try again") }
+        return keymap_reset(mut s)
     }
+    s.keys.levels.retain { row => now_ms < row.until }
+    // Time spent behind an earlier take does not count for the one that the operator wants on air now. Dropped, it would
+    // leave the earlier input there for good.
+    let behind = s.keys.taking.is_some()
+    if keymap_kept(s.keys) is .Some(at) { s.keys.waiting[at].1 = now_ms }
+    let over = s.settled()
+    if s.sent is .Some(sent) && s.keys.taking is .Some(out) && out.id != sent.id { over = true }
+    if over { s.keys.taking = .None }
     while !s.keys.waiting.is_empty() {
         let (ask, at) = s.keys.waiting[0].clone()
         if now_ms >= at.saturating_add(KEYMAP_PATIENCE_MS) {
@@ -137,6 +172,8 @@ priv fn drive_keymap(mut s: OutputSession, now_ms: u64) needs { freemix.client.C
         let _ = s.keys.waiting.try_remove(0)
         let show = s.keymap_show(ask.selected, ask.pointed, now_ms)
         match freemix.automation.keymap_order(ask.action, show) {
+            // The earlier take has put it there.
+            .Err(.OnProgram) if behind && keymap_names_input(ask.action) => {}
             .Err(why) => keymap_warn(mut s, ask.action, why.message())
             .Ok(order) => if send_order(mut s, order, ask, show, now_ms) { return }
         }
@@ -147,18 +184,6 @@ priv fn drive_keymap(mut s: OutputSession, now_ms: u64) needs { freemix.client.C
 priv fn send_order(mut s: OutputSession, order: freemix.automation.KeymapOrder, ask: KeymapAsk, show: freemix.automation.KeymapShow, now_ms: u64) -> bool
     needs { freemix.client.ClientTransport } {
     match order {
-        .Take(input) | .Fade { input, .. } => {
-            let then: freemix.automation.KeymapOrder = if order is .Fade { frames, .. } { .Auto(frames) } else { .Cut }
-            if s.model.preview.value == input { return s.act(.Live { order: then, guarded: true }, now_ms) }
-            // Both rights are needed, or the first half would be left standing.
-            if editor_gate(s, .Transition) is .Some(why) {
-                keymap_warn(mut s, ask.action, why)
-                return false
-            }
-            if !s.act(.Live { order: .Preview(input), guarded: false }, now_ms) { return false }
-            s.keys.follow = .Some((then, input, now_ms.saturating_add(KEYMAP_PATIENCE_MS)))
-            true
-        }
         .Shortcut(shortcut) => {
             let selected: Option<freemix.protocol.WireInputId> = if ask.selected is .Some(value) { .Some(freemix.protocol.WireInputId { value }) } else { .None }
             s.act(.Shortcut { operation: .Invoke { shortcut, selected }, revision: s.model.revision }, now_ms)
@@ -182,7 +207,12 @@ priv fn send_order(mut s: OutputSession, order: freemix.automation.KeymapOrder, 
                 request_id: id.clone(), functions: std.text.split(list, ";"),
             }), now_ms)
         }
-        _ => s.act(.Live { order, guarded: false }, now_ms)
+        _ => {
+            let taken: Option<u64> = match order { .Take(input) | .Fade { input, .. } => .Some(input), _ => .None }
+            let sent = s.act(.Live { order }, now_ms)
+            if sent && taken is .Some(input) && s.sent is .Some(out) { s.keys.taking = .Some(KeymapTaking { id: out.id.clone(), input }) }
+            sent
+        }
     }
 }
 
@@ -204,6 +234,8 @@ priv fn live_label(order: freemix.automation.KeymapOrder) -> str {
         .Preview(id) => "Preview input ${id}"
         .Cut => "Cut"
         .Auto(_) => "Fade"
+        .Take(id) => "Cut to input ${id}"
+        .Fade { input, .. } => "Fade to input ${input}"
         .Black { on, .. } => if on { "Fade to black" } else { "Back from black" }
         .Overlay { channel, .. } => "Overlay ${channel}"
         .OverlayOff(channel) => "Overlay ${channel} off"
@@ -228,8 +260,12 @@ priv fn live_message(order: freemix.automation.KeymapOrder) -> Option<freemix.ui
 
 /// The reducer has no message for these.
 priv fn live_command(s: OutputSession, order: freemix.automation.KeymapOrder) -> Result<freemix.protocol.CommandPayload, str> {
+    if (order is .Take(_) | .Fade { .. }) && editor_gate(s, .SelectPreview) is .Some(why) { return .Err(why) }
     if editor_gate(s, .Transition) is .Some(why) { return .Err(why) }
     match order {
+        // One command names the source, so a press never stops half way.
+        .Take(value) => .Ok(.TakeInput { input: freemix.protocol.WireInputId { value }, kind: .None, duration_frames: 0 })
+        .Fade { frames, input } => .Ok(.TakeInput { input: freemix.protocol.WireInputId { value: input }, kind: .Some(.Fade), duration_frames: frames })
         .Media { does, input } => .Ok(.Media { input: freemix.protocol.WireInputId { value: input }, operation: match does { .Play => .Play, .Pause => .Pause, .Restart => .Restart } })
         .Replay(.MarkIn) => .Ok(.Replay { operation: .MarkIn })
         .Replay(.MarkOut) => .Ok(.Replay { operation: .MarkOut })
