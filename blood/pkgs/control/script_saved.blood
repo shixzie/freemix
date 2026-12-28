@@ -89,9 +89,10 @@ priv fn script_log_gather(core: ControlCore) -> u64 {
 
 /// What there is to write after this frame. It copies the memory of at most
 /// one run, so eight at once do not add up on one frame. `last` takes the
-/// lines of the log however few they are.
+/// lines of the log however few they are, and is for the daemon's end.
 pub fn ControlCore.script_disk_work(mut core: ControlCore, last: bool = false) -> Option<ScriptDiskWork> {
     if core.bundle_root.is_none() { return .None }
+    if last { core.tell_last_failures() }
     save_module_runs(mut core)
     let out = ScriptDiskWork { log: core.script_log.unsaved(mut core.script_saves, core.now_frame, script_log_gather(core), last), runs: .None }
     if core.script_saves.changed {

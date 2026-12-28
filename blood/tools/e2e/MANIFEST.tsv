@@ -335,3 +335,4 @@ texture_capacity.sh	freemixd,freemix-cli	-	135	VJ-009	performance	check	quiet
 gpu_probe.sh	freemix-gpu-probe	libvulkan1,mesa-vulkan-drivers,vulkan-tools,glslang-tools,spirv-tools,vulkan-validationlayers	60	-	performance	check	vulkan
 schedule_cues_media.sh	freemixd,freemix-cli	-	150	RC-017	schedule	check	quiet
 web_room_bar.sh	freemixd,freemix-cli,freemix-web-probe	chromium	150	SW-004,RC-007	web	check	chromium
+script_log_slow.sh	freemixd,freemix-cli	gcc	900	RC-010	scripts	check	-
