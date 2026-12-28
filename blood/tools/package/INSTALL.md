@@ -202,6 +202,19 @@ Every program looks for FreeMix's other programs in its own folder, and for data
 used only if the installation has no such data. The current folder and `PATH` are never
 searched for them. FFmpeg and other programs of the system come from `PATH`.
 
+## Displays
+
+Program or another picture can fill a display of an X11 desktop: add
+`--display-output display=index:0,source=program` to the options. No package is needed
+for it. freemixd must be told which desktop, by `DISPLAY` and `XAUTHORITY`, and be allowed
+to read the file that `XAUTHORITY` names. The system service has neither. Start freemixd
+from a terminal of that desktop, or use the service of your own session, after
+
+    systemctl --user import-environment DISPLAY XAUTHORITY
+
+Without them freemixd refuses to start and names the reason. With
+`--display-presenter-if-available` it starts anyway, without the displays.
+
 ## Web pages and memory
 
 Web pages used as inputs may take half of the machine's memory together, or half of

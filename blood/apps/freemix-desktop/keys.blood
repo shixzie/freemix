@@ -43,12 +43,12 @@ priv fn tell_keys(events: Vec<freemix.io.SystemKeyEvent>) -> bool needs { std.sy
 
 priv fn keys_x11(display: str, keys: Vec<freemix.io.SystemKey>)
     needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Ending } {
-    let .Some(place) = x11_place(display) else { fail Ending.Unsupported }
+    let .Some(place) = freemix.devices.x11_place(display) else { fail Ending.Unsupported }
     let fd = std.sys.Unix.connect(place.path) catch { _ => fail Ending.NoServer }
     let raw = std.os.into_raw(move fd)
     let port = freemix.devices.pipewire_port(raw) catch { _ => { freemix.devices.pipewire_close(raw); fail Ending.Broken } }
     defer port.shut()
-    let c = freemix.io.x11_keys(place.screen, keys, x11_permission(place.display))
+    let c = freemix.io.x11_keys(place.screen, keys, freemix.devices.x11_permission(place.display))
     let since = std.sys.Clock.now()
     loop {
         send_keys(port, mut c.outbox)?
