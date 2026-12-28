@@ -204,7 +204,7 @@ priv fn live_mirror(mut deck: MonitorDeck, position: DeckPosition, show: freemix
     LiveMirror { input: .Some(input), picture: takes_picture(show, row) }
 }
 
-fn LiveMirror.take_camera(mut m: LiveMirror, mut deck: MonitorDeck, position: DeckPosition, camera: freemix.replay.CameraId,
+priv fn take_live_camera(mut m: LiveMirror, mut deck: MonitorDeck, position: DeckPosition, camera: freemix.replay.CameraId,
     frame: freemix.types.RawVideo, audio: Vec<f32>, mut frames: Vec<freemix.render.SourceFrame>) {
     let .Some(input) = m.input else { return }
     if position.live == .Some(camera) {
@@ -220,7 +220,7 @@ fn LiveMirror.take_camera(mut m: LiveMirror, mut deck: MonitorDeck, position: De
     }
 }
 
-fn LiveMirror.finish(mut m: LiveMirror, mut blocks: Vec<freemix.live_audio.SourceBlock>, channels: u64) -> bool {
+priv fn finish_live_mirror(mut m: LiveMirror, mut blocks: Vec<freemix.live_audio.SourceBlock>, channels: u64) -> bool {
     if m.shown && m.input is .Some(input) && !m.audio.is_empty() {
         blocks.push(freemix.live_audio.SourceBlock { input, samples: std.mem.take(mut m.audio), channels })
     }
@@ -277,8 +277,8 @@ pub fn ReplaySession.frame(
                     continue
                 }
             }
-            live_a.take_camera(mut s.media.a, a, camera, image, audio, mut frames)
-            live_b.take_camera(mut s.media.b, b, camera, image, audio, mut frames)
+            take_live_camera(mut live_a, mut s.media.a, a, camera, image, audio, mut frames)
+            take_live_camera(mut live_b, mut s.media.b, b, camera, image, audio, mut frames)
             if direct { continue }
             let frame = ReplayInput {
                 camera, at_ns, duration_ns, width: dims.width, height: dims.height,
@@ -288,11 +288,11 @@ pub fn ReplaySession.frame(
             let _ = ReplayDesk.offer(move frame)
         }
     }
-    if !live_a.finish(mut blocks, s.audio_channels) {
+    if !finish_live_mirror(mut live_a, mut blocks, s.audio_channels) {
         present_deck(mut s.media.a, a, pair.a.take(), show, format, samples,
             mut frames, mut blocks, mut s.media.dropped_samples, s.audio_channels)
     }
-    if !live_b.finish(mut blocks, s.audio_channels) {
+    if !finish_live_mirror(mut live_b, mut blocks, s.audio_channels) {
         present_deck(mut s.media.b, b, pair.b.take(), show, format, samples,
             mut frames, mut blocks, mut s.media.dropped_samples, s.audio_channels)
     }
