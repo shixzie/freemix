@@ -11,7 +11,7 @@ pub struct SessionDrySpell {
     pub name: str
     pub start: u64
     pub end: u64
-    /// Sample frames at 48 kHz.
+    /// Sample frames at 48 kHz. Of a hole longer than ten seconds only those are listed: the device was idle or gone.
     pub samples: u64
 }
 

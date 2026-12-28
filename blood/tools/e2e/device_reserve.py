@@ -50,7 +50,11 @@ def holes(path):
 
 
 def judge(work):
-    before, after = row_of(work + "/before.json"), row_of(work + "/after.json")
+    first, changed, before, after = [row_of("%s/%s.json" % (work, n)) for n in ("first", "changed", "before", "after")]
+    missing = [r.get("device_missing_frames") for r in (first, changed, before, after)]
+    if None in missing:
+        print("  the report does not say what is missing:", missing)
+        return 1
     names = glob.glob(work + "/rec/freemix-session-*.json")
     if len(names) != 1:
         print("  session files:", names)
@@ -67,15 +71,20 @@ def judge(work):
     start = min(f["start"] for f in session["files"] if f.get("start") is not None)
     print("  recording: %.1f s of sound, holes (s, frames) %s" % (length / RATE, [(round(a / RATE, 2), n) for a, n in kept]))
     print("  session file:", dry)
-    print("  missing frames in the report: %s, then %s" % (before.get("device_missing_frames"), after.get("device_missing_frames")))
+    print("  missing frames with 1,024, just after the change, with 2,048, after the stop: %s" % missing)
     if given:
         print("NO VERDICT: the player itself left holes in the device's sound:", given[:8])
         return 75
     bad = []
-    if before.get("device_missing_frames") != 0:
-        bad.append("the device ran dry before its reader was stopped")
-    if not after.get("device_missing_frames"):
-        bad.append("the report does not tell of the stop")
+    if missing[0] != 0:
+        bad.append("the device ran dry with 1,024 frames")
+    if missing[1] - missing[0] > 2048:
+        bad.append("the change cost more than one delivery")
+    if missing[2] != missing[1]:
+        bad.append("the device ran dry with 2,048 frames")
+    # 400 ms are 19,200 frames, of which the reserve and a delivery may cover up to 5,000.
+    if missing[3] - missing[2] < 13000:
+        bad.append("the report does not tell of the whole stop")
     if not kept or not dry:
         bad.append("no hole was heard or listed, so nothing was proven")
     places = [((d["start"] - start) / fps, (d["end"] - start) / fps, d["samples"]) for d in dry if d["input"] == 1]
@@ -86,7 +95,7 @@ def judge(work):
     heard, listed = sum(n for _, n in kept), sum(n for _, _, n in places)
     if abs(heard - listed) > 100 * max(1, len(kept)):
         bad.append("%d frames are silent and %d are listed" % (heard, listed))
-    if listed != (after.get("device_missing_frames") or 0):
+    if listed != missing[3]:
         bad.append("the report and the session file differ")
     for line in bad:
         print("  WRONG:", line)

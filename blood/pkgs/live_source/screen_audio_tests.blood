@@ -1,9 +1,8 @@
 namespace freemix.live_source
 
-/// A tap that has played before: its deliveries are known, or that there were none yet.
+/// A tap that has played before, so that its deliveries are known.
 priv fn tap_with(frames: u64, value: f32, delivery: u64) -> ScreenAudio {
-    let known = if delivery == 0 { Deliveries {} } else { Deliveries { count: 2, first: delivery, common: delivery } }
-    ScreenAudio { held: Vec.filled(frames * 2, value), clock: DeviceClock { left: .None, deliveries: known } }
+    ScreenAudio { held: Vec.filled(frames * 2, value), clock: DeviceClock { deliveries: Deliveries { begun: true, known: true, size: delivery } } }
 }
 
 test "device clock: screen taps mix once, correct independently and report the largest running correction" {
@@ -45,7 +44,7 @@ test "device clock: a tap that runs dry plays what it has, is silent for what is
     screen_audio(mut q, 1200, mut back)
     let .Some(late) = back.audio else { assert false; return }
     // It comes up from nothing in a millisecond, so that it does not click.
-    assert late.len() == 2400 && late[0] == 0.0 && late[200] == -0.25 && late[2399] == -0.25
+    assert late.len() == 2400 && late[0] == 0.0 && std.f32.abs(late[200] + 0.25) < 0.00001 && std.f32.abs(late[2399] + 0.25) < 0.00001
     assert q.clock.primed && q.clock.underruns == 1 && q.clock.missing == 1440
 }
 
@@ -58,10 +57,13 @@ test "device clock: a tap that was not read for long keeps enough to play at onc
             q.clock.pull = n
             for _ in 0..80_000u64 { q.held.push(0.5) }
             bound_screen_audio(mut q)
-            assert !q.clock.primed && q.clock.overruns == 1 && q.held.len() == (n + TAP_LEAD + delivery) * 2
+            assert q.clock.primed && q.clock.overruns == 1 && q.held.len() == (n + TAP_LEAD + delivery) * 2
             let next = ScreenBlock { state: .Live }
             screen_audio(mut q, n, mut next)
-            assert next.audio == .Some(Vec.filled(n * 2, 0.5f32)) && q.clock.missing == 0
+            let .Some(heard) = next.audio else { assert false; return }
+            // From the old sound to the new one, without a step.
+            assert heard.len() == n * 2 && heard[0] == 0.25 && rsv_step(heard, 2) < 0.0005 && q.clock.missing == 0
+            if n > SPLICE { assert heard[n * 2 - 1] == 0.5 }
         }
     }
 }

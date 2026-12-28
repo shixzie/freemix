@@ -32,17 +32,23 @@ priv fn dry_marks(live: MediaState) -> Vec<DrySeen> {
     out
 }
 
-/// After the sound of this show frame was pulled.
+/// After the sound of this show frame was pulled. A device that says nothing for a while, such as a paused one, keeps
+/// its mark. One that is seen for the first time only gets one: what it lacked before was not in this session.
 priv fn note_dry_sound(mut live: MediaState, mut log: freemix.record.SessionLog, show: freemix.engine.ShowState) {
-    let now = dry_marks(live)
-    if now.is_empty() { return }
-    for d in now {
-        let before: u64 = 0
-        for old in live.session.dry { if old.input == d.input && old.generation == d.generation { before = old.missing } }
-        if d.missing <= before { continue }
-        let name = "Input ${d.input}"
-        if show.input_index(freemix.types.InputId { value: d.input }) is .Some(k) { name = show.inputs[k].name.clone() }
-        log.note_dry(show.current_frame, d.input, name, d.missing - before)
+    for now in dry_marks(live) {
+        let at = 0u64
+        while at < live.session.dry.len() && live.session.dry[at].input != now.input { at += 1 }
+        if at == live.session.dry.len() {
+            live.session.dry.push(now)
+            continue
+        }
+        let old = live.session.dry[at]
+        live.session.dry[at] = now
+        // Opened again, it counts from nothing.
+        let before = if old.generation == now.generation && old.missing <= now.missing { old.missing } else { 0 }
+        if now.missing == before { continue }
+        let name = "Input ${now.input}"
+        if show.input_index(freemix.types.InputId { value: now.input }) is .Some(k) { name = show.inputs[k].name.clone() }
+        log.note_dry(show.current_frame, now.input, name, now.missing - before)
     }
-    live.session.dry = move now
 }

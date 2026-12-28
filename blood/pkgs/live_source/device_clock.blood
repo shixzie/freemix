@@ -16,7 +16,7 @@ pub struct DeviceSync {
     pub target_frames: u64 = RESERVE
     pub underruns: u64
     pub overruns: u64
-    /// Frames that were silent because the device had not brought them.
+    /// Frames that were silent because the device had not brought them, at most ten seconds of each hole.
     pub missing: u64 = 0
     /// The frames that the device hands over in one piece, as far as is known.
     pub delivery: u64 = 0
@@ -31,10 +31,8 @@ priv struct DeviceClock {
     underruns: u64 = 0
     overruns: u64 = 0
     missing: u64 = 0
-    /// Frames missing since the last whole pull.
-    dry: u64 = 0
-    /// Frames that the last pull left. None when others were discarded since.
-    left: Option<u64> = .Some(0)
+    /// The length of the hole that the sound is in. It ends with a whole pull.
+    hole: u64 = 0
     /// The length of the last pull.
     pull: u64 = 1_600
     /// The fewest frames that a pull left in the last second, of which `slack_age` have gone by.
@@ -62,12 +60,14 @@ priv fn clock_sample(c: DeviceClock, kind: freemix.devices.Kind, fill: u64, rese
     DeviceSync {
         kind, primed: c.primed, correction_ppm: c.drift.ppm, buffered_frames: fill,
         target_frames: reserve_of(c, reserve), underruns: c.underruns, overruns: c.overruns,
-        missing: c.missing, delivery: c.deliveries.size(),
+        missing: c.missing, delivery: c.deliveries.size,
     }
 }
 
 priv fn break_clock(mut c: DeviceClock, paused: bool) {
     if c.primed && !paused { c.overruns += 1 }
+    if paused { c.hole = 0 }
+    forget_deliveries(mut c.deliveries)
     start_over(mut c)
 }
 
@@ -76,8 +76,6 @@ priv fn start_over(mut c: DeviceClock) {
     c.drift = freemix.types.AudioDrift.new()
     c.phase = 0
     c.primed = false
-    c.dry = 0
-    c.left = .None
     c.slack_age = 0
 }
 
@@ -100,6 +98,8 @@ priv fn discard_sound(mut s: Source, frames: u64) {
 priv struct ClockPull {
     phase: u64 = 0
     step: u64 = ONE
+    /// Frames to leave out first, with a splice. The others count from behind them.
+    cut: u64 = 0
     taken: u64
     /// Frames of sound from the start of the pull. The rest is silent.
     got: u64
@@ -111,13 +111,15 @@ priv struct ClockPull {
 /// drift loop takes a small delay back; `late_by` ends a large one.
 priv fn capture_pull(mut c: DeviceClock, n: u64, fill: u64, jitter: u64) -> Option<ClockPull> {
     c.pull = n
-    if c.left is .Some(left) { c.deliveries.note(n, fill.saturating_sub(left)) }
-    c.left = .Some(fill)
     let target = n + reserve_of(c, jitter)
     let phase = c.phase
     let waiting = fill
     if !c.primed {
-        if fill < target { return .None }
+        if fill < target {
+            // The hole that the clock stopped in goes on.
+            if c.hole > 0 { lack(mut c, n) }
+            return .None
+        }
         // Start live, even after a long pause. No backlog to play through
         // and no initial speed correction for an arbitrary first packet.
         phase = (fill - target) * ONE
@@ -126,38 +128,36 @@ priv fn capture_pull(mut c: DeviceClock, n: u64, fill: u64, jitter: u64) -> Opti
     }
     let cut = late_by(mut c, jitter)
     if cut > 0 {
-        phase += cut * ONE
         waiting -= cut
-        c.drift = freemix.types.AudioDrift.new()
-        c.overruns += 1
+        overran(mut c)
     }
     let step = if waiting == 0 { ONE } else { c.drift.step(ONE, waiting, target) }
     let direct = step == ONE && c.phase == 0
     let got = if direct { std.num.min<u64>(n, waiting) } else { frames_within(c.phase, step, waiting, n) }
     let end = phase + step * got
-    let p = ClockPull { phase, step, taken: end / ONE, got, back: c.dry > 0 || cut > 0 }
+    let p = ClockPull { phase, step, cut, taken: end / ONE, got, back: c.hole > 0 }
     c.phase = end % ONE
-    if got == n {
-        if c.dry > 0 { c.deliveries.forget() }
-        c.dry = 0
-    } else {
-        if c.dry == 0 { c.underruns += 1 }
-        c.dry += n - got
-        c.missing += n - got
-        if c.dry >= DRY_MOST {
-            // The silence of an idle device is not a delivery.
+    if got == n { c.hole = 0 } else {
+        if c.hole == 0 { c.underruns += 1 }
+        lack(mut c, n - got)
+        if c.hole >= DRY_MOST {
             start_over(mut c)
-            c.deliveries = Deliveries {}
-            p.taken = fill
+            forget_deliveries(mut c.deliveries)
+            p.taken = fill - cut
         }
     }
-    let left = fill - p.taken
-    c.left = .Some(left)
     if c.primed {
+        let left = fill - cut - p.taken
         if c.slack_age == 0 || left < c.slack { c.slack = left }
         c.slack_age += n
     }
     .Some(p)
+}
+
+/// `n` more frames of silence.
+priv fn lack(mut c: DeviceClock, n: u64) {
+    if c.hole < HOLE_MOST { c.missing += n }
+    c.hole += n
 }
 
 @inline(always)
@@ -173,6 +173,10 @@ priv fn device_pull(mut s: Source, mut c: DeviceClock, n: u64) -> Option<Vec<f32
     let before = c.underruns
     let p = capture_pull(mut c, n, held(s), RESERVE)?
     s.underruns += c.underruns - before
+    if p.cut > 0 {
+        splice_sound(mut s, p.cut)
+        discard_sound(mut s, p.cut)
+    }
     if p.got == 0 {
         discard_sound(mut s, p.taken)
         return .None

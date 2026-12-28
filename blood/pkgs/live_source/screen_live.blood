@@ -466,22 +466,25 @@ priv fn pump_query(mut f: ScreenFeed, mut dead: Vec<u64>, now: u64)
     if ready is .Err(error) { fail error }
 }
 
-priv fn tap_pcm(mut t: ScreenTap, data: [u8]) {
+/// The whole frames that came.
+priv fn tap_pcm(mut t: ScreenTap, data: [u8]) -> u64 {
     t.carry.push_bytes(data)
     let whole = t.carry.len() / 8 * 2
     for i in 0..whole { t.audio.held.push(queued_sample(t.carry, i)) }
     t.carry.consume(whole * 4)
     bound_screen_audio(mut t.audio)
+    whole / 2
 }
 
-priv fn pump_taps(mut f: ScreenFeed, mut dead: Vec<u64>) needs { freemix.process.Processes } {
+priv fn pump_taps(mut f: ScreenFeed, mut dead: Vec<u64>, now: u64) needs { freemix.process.Processes } {
     let buf: [u8; 16384] = [0u8; 16384]
     let i = 0u64
     while i < f.taps.len() {
         let open = true
+        let came = 0u64
         for _ in 0..8 {
             match (try read_port(f.taps[i].child, .Stdout, mut buf)) {
-                .Ok(.Moved { bytes }) => tap_pcm(mut f.taps[i], buf[0..bytes]),
+                .Ok(.Moved { bytes }) => came += tap_pcm(mut f.taps[i], buf[0..bytes]),
                 .Ok(.Blocked) => break,
                 _ => {
                     open = false
@@ -489,6 +492,7 @@ priv fn pump_taps(mut f: ScreenFeed, mut dead: Vec<u64>) needs { freemix.process
                 }
             }
         }
+        note_screen_audio(mut f.taps[i].audio, now, came)
         if open && (try check_child(f.taps[i].child)).is_err() { open = false }
         if open { i += 1 } else {
             // The stream ended. The next query finds a new one.
@@ -505,7 +509,7 @@ priv fn pump_sound(mut f: ScreenFeed, mut dead: Vec<u64>, now: u64)
     if f.spec.sound == .Off || !f.proven || f.sound == .Unsupported { return }
     if f.native_sound || f.spec.target.is_desktop() {
         // The tap ends when the default output changes, and the next one finds the new output.
-        pump_taps(mut f, mut dead)
+        pump_taps(mut f, mut dead, now)
         if now >= f.next_query {
             f.next_query = now + SCREEN_SOUND_NS
             if (try sync_taps(mut f, mut dead, [freemix.devices.screen_desktop_sound()])) is .Err(error) {
@@ -530,7 +534,7 @@ priv fn pump_sound(mut f: ScreenFeed, mut dead: Vec<u64>, now: u64)
         f.sound = if error == .MissingTool { .Unsupported } else { .Failed }
         f.next_query = now + 2 * SCREEN_SOUND_NS
     }
-    pump_taps(mut f, mut dead)
+    pump_taps(mut f, mut dead, now)
 }
 
 priv fn pump_screen(mut f: ScreenFeed, mut dead: Vec<u64>, now: u64)

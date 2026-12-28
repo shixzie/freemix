@@ -589,6 +589,7 @@ priv fn read_audio(mut s: Source, child: u64, now: u64) -> bool
     let cap = sample_cap(s.spec)
     let buf: [u8; 32768] = [0u8; 32768]
     let moved = false
+    let before = samples_in(s)
     let rounds: u64 = 0
     while !s.audio_done && rounds < 32 && (live && !holds(s) || held(s) < cap + lone_room(s)) {
         rounds += 1
@@ -609,6 +610,11 @@ priv fn read_audio(mut s: Source, child: u64, now: u64) -> bool
                 while live && held(s) > cap + lone_room(s) { if has_video(s) || !widen(mut s) { drop_tick(mut s) } }
             }
         }
+    }
+    if s.device_clock.take() is .Some(previous) {
+        let clock = previous
+        note_delivery(mut clock.deliveries, now, samples_in(s) - before)
+        s.device_clock = .Some(clock)
     }
     moved
 }

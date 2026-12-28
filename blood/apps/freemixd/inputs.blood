@@ -35,7 +35,8 @@ pub struct FeedStatus {
     @std.Json(omit_empty: true) pub device_delivery_frames: Option<u64> = .None
     /// True while such a piece is longer than what is made room for.
     @std.Json(omit_empty: true) pub device_reserve_limited: Option<bool> = .None
-    /// Sample frames that were silent since the device was opened, because it had not brought them in time.
+    /// Sample frames that were silent since the device was opened, because it had not brought them in time. At most the
+    /// first ten seconds of each hole: a device that is quiet for longer is idle.
     @std.Json(omit_empty: true) pub device_missing_frames: Option<u64> = .None
     /// realtime, realtime_kit, high or normal: how the thread that serves the device runs.
     @std.Json(omit_empty: true) pub priority: Option<str> = .None

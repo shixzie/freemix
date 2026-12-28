@@ -1,7 +1,8 @@
 #!/bin/sh
 # Sound of a device in the real daemon (IN-005, AU-001): a tone goes through a PipeWire sink, whose monitor is an input.
-# It must be in the recording without a hole while the device hands over 1,024 and then 2,048 frames at a time. Then its
-# reader is stopped for 400 ms: the hole must be in the media report, and in the session file at its place and length.
+# It must be in the recording without a hole while the device hands over 1,024 and then 2,048 frames at a time; only
+# the change itself may cost up to one delivery. Then its reader is stopped for 400 ms: the whole hole must be in the
+# media report, and in the session file at its place and length.
 # FM_DRY_NOSTOP=1 leaves the stop out: the script must fail then.
 . tools/e2e/lib.sh
 . tools/e2e/pipewire_lib.sh
@@ -35,9 +36,12 @@ mkdir -p "$FM_WORK/rec"
 serve --allow-capture 1 --record-program "$FM_WORK/rec/show.mkv" --record-on-start --record-track Desk=strip:1 --record-track-codec pcm --allow-record-strip 1
 until_ok 150 "sound of the device" report "r['state'] == 'playing'"
 parec --raw --format=float32le --rate=48000 --channels=2 --device=fm_desk.monitor >"$FM_WORK/monitor.f32" 2>/dev/null & PIDS="$PIDS $!"
-sleep 12; report "print('  1,024 frames:', r) or r['device_delivery_frames'] > 0" || fail "the report does not name the delivery"
+sleep 12; report "print('  1,024 frames:', r) or 950 <= r['device_delivery_frames'] <= 1300" || fail "the report does not name a delivery of 1,024 frames"
+report "True" || fail "no report"; cp "$FM_WORK/body" "$FM_WORK/first.json"
 piece 2048
-sleep 12; report "print('  2,048 frames:', r) or r['device_delivery_frames'] > 0" || fail "the report does not name the delivery after the change"
+# The change itself may cost a part of one delivery. After that nothing may be missing.
+sleep 8; report "True" || fail "no report after the change"; cp "$FM_WORK/body" "$FM_WORK/changed.json"
+sleep 12; report "print('  2,048 frames:', r) or 1900 <= r['device_delivery_frames'] <= 2500" || fail "the report does not name a delivery of 2,048 frames"
 cp "$FM_WORK/body" "$FM_WORK/before.json"
 READER=$(pgrep -P "$DAEMON" -f 'freemix-desktop|parec|pulse' | head -1); [ -n "$READER" ] || fail "no reader of the device was found"
 echo "  the reader: $(tr '\0' ' ' <"/proc/$READER/cmdline" | cut -c1-120)"

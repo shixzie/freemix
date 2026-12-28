@@ -238,16 +238,20 @@ test "screen live: application sound mixes its own streams and stops with the wi
             later(2100)
             let tap = ScreenScript.running("parec")
             assert ScreenScript.args(tap).contains("--monitor-stream=8")
-            let pcm = tone(1000, 0.25f32)
+            // Pieces of 20 ms, the first one split inside a sample.
+            let pcm = tone(960, 0.25f32)
             ScreenScript.send(tap, pcm[0..5])
-            ScreenFeeds.poll()
+            later(20)
             assert ScreenFeeds.read(id, 960)?.audio.is_none()
             ScreenScript.send(tap, pcm[5..])
-            ScreenFeeds.poll()
-            // One piece does not say yet how long they are.
+            later(20)
             assert ScreenFeeds.read(id, 960)?.audio.is_none()
-            ScreenScript.send(tap, tone(3000, 0.25f32))
-            ScreenFeeds.poll()
+            ScreenScript.send(tap, pcm)
+            later(20)
+            // A pull and the room for jitter are there, and not yet a piece more.
+            assert ScreenFeeds.read(id, 960)?.audio.is_none()
+            ScreenScript.send(tap, pcm)
+            later(20)
             let taken = ScreenFeeds.read(id, 960)?
             let .Some(sound) = taken.audio else { assert false; return }
             assert sound.len() == 1920 && sound[0] == 0.25 && sound[1919] == 0.25
@@ -311,11 +315,13 @@ test "pipewire: a video node comes back by itself, and the default output is hea
             for _ in 0..3 { ScreenFeeds.poll() }
             let tap = ScreenScript.running("freemix-desktop")
             assert ScreenScript.args(tap) == ["sound", "default"].to_vec()
-            ScreenScript.send(tap, tone(2000, 0.25))
-            ScreenFeeds.poll()
-            assert ScreenFeeds.read(id, 1920)?.audio.is_none()
-            ScreenScript.send(tap, tone(4000, 0.25))
-            ScreenFeeds.poll()
+            for _ in 0..2 {
+                ScreenScript.send(tap, tone(1920, 0.25))
+                later(40)
+                assert ScreenFeeds.read(id, 1920)?.audio.is_none()
+            }
+            ScreenScript.send(tap, tone(1920, 0.25))
+            later(40)
             assert ScreenFeeds.read(id, 1920)?.audio == .Some(Vec.filled(3840, 0.25f32)) && ScreenFeeds.status(id)?.sound == .Live
             // The default output changed: the tap ends and the next one follows it.
             ScreenScript.finish(tap, "No such device", 5)

@@ -118,15 +118,19 @@ sum -> bus DSP/plugins -> limiter/meter -> destinations
 ```
 
 The sound of a capture device waits for 15 ms (20 ms for screen and window
-sound) plus the longest piece that the device has handed over in the last 5 to
-10 s, at most 100 ms. A device with longer pieces is reported
-(`device_reserve_limited`). When sound is missing, what is there is played, the
-rest of the pull is silent, and nothing is discarded; after 250 ms without sound
-the clock starts afresh. Sound that stays more than 40 ms late for a second is
-skipped. The media report gives `device_delivery_frames` and
-`device_missing_frames`; a session file lists each such spell of a sound device
-under `dry` in show frames from the session's first, `end` exclusive, with the
-missing `samples`.
+sound) plus the longest piece that the device hands over at a time, at most
+100 ms. The pieces are measured where they are read, against the time, so the
+show's own lateness does not count; the size changes when three seconds in a row
+show longer pieces, or five much shorter ones. A device with longer pieces is
+reported (`device_reserve_limited`). When sound is missing, what is there is
+played and the rest of the pull is silent; what comes late is played late. After
+250 ms without sound the clock starts afresh. Sound that stays more than 40 ms
+late for a second is left out, and so is what a show that stood still left over,
+each with a crossfade of 20 ms. The media report gives `device_delivery_frames`
+and `device_missing_frames`; a session file lists each such spell of a sound
+device under `dry` in show frames from the session's first, `end` exclusive, with
+the missing `samples`. Both count at most ten seconds of one hole: a device that
+is quiet for longer is idle.
 
 The audio plan shall be flat and preallocated. Parameter changes must not wait on a
 lock. Gain changes interpolate over a configured sample window.
