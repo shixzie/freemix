@@ -93,7 +93,7 @@ own_mount_sound() {
             net) net=1
                  shift ;;
             address) [ -n "$net" ] || fail "own_mount: address comes after net"
-                     case ${2:-} in ""|*[!0-9.]*) fail "own_mount: ${2:-nothing} is no address" ;; esac
+                     python3 -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' "${2:-}" 2>/dev/null || fail "own_mount: ${2:-nothing} is no address"
                      shift 2 ;;
             lowports) [ -n "$net" ] || fail "own_mount: lowports comes after net"
                       shift ;;
@@ -154,7 +154,9 @@ own_mount_second() {
     outside=$(own_mount_space mnt "$OWN_MOUNT_FIRST")
     [ -n "$here" ] && [ -n "$outside" ] && [ "$here" != "$outside" ] || fail "this is not the second run of own_mount: no mount namespace of its own"
     own_mount_from "$$" "$OWN_MOUNT_FIRST" || fail "this is not the second run of own_mount: it does not come from process $OWN_MOUNT_FIRST"
-    for pid in $(own_mount_in "$here"); do
+    all=$(own_mount_in "$here")
+    echo "$all" | grep -qx "$$" || fail "this is not the second run of own_mount: the search for processes does not even find this one"
+    for pid in $all; do
         # The search itself has gone by now.
         own_mount_from "$pid" "$$" || [ ! -e "/proc/$pid" ] || fail "this is not the second run of own_mount: process $pid is in here too"
     done
@@ -179,7 +181,8 @@ own_mount_there() {
     done
 }
 
-# SPACE [PID]: ends every process of the caller in the mount namespace SPACE but PID.
+# SPACE [PID]: ends every process of the caller in the mount namespace SPACE but PID. The kernel gives the number of a namespace that
+# has gone to the next one at once, which may be another script's. So whoever calls this keeps SPACE alive until it is done.
 own_mount_end() {
     # shellcheck disable=SC2034
     for round in 1 2 3 4 5; do
@@ -191,16 +194,28 @@ own_mount_end() {
     done
 }
 
-# For the first run: the namespace that the second one named, and never its own.
-own_mount_named() {
+# For the first run: opens the namespace that the second one named, and never its own. As long as this shell has descriptor 9, no other
+# namespace gets that number. It is opened through a process that is in there, the waiting shell or the second run itself, and what was
+# opened has to be the one that was named. If neither lives, nothing is looked for by a number that may be somebody else's by now:
+# run_all.py finds what is left by its work folder.
+HELD=""
+own_mount_hold() {
+    [ -z "$HELD" ] || return 0
     space=$(cat "$FM_WORK/own_mount.space" 2>/dev/null) || return 1
     case $space in ""|*[!0-9]*|"$(own_mount_space mnt)") return 1 ;; esac
+    for pid in $(cat "$FM_WORK/own_mount.watch" "$FM_WORK/own_mount.second" 2>/dev/null); do
+        # `command`, because a plain `exec` that cannot open a file ends the shell.
+        command exec 9<"/proc/$pid/ns/mnt" || continue
+        if [ "$(readlink /proc/self/fd/9)" = "mnt:[$space]" ]; then HELD=1; return 0; fi
+        exec 9<&-
+    done 2>/dev/null
+    return 1
 }
-own_mount_sweep() { own_mount_named || return 0; own_mount_end "$space"; }
+own_mount_sweep() { own_mount_hold || return 0; own_mount_end "$space"; }
 
-# For the first run: what is still running in there, but for the shell that waits for the first run and its `tail`.
+# For the first run, which holds the namespace: what is still running in there, but for the waiting shell and its `tail`.
 own_mount_left() {
-    own_mount_named || return 0
+    [ -n "$HELD" ] || return 0
     watch=$(cat "$FM_WORK/own_mount.watch" 2>/dev/null) || watch=0
     for pid in $(own_mount_in "$space"); do
         [ "$pid" != "$watch" ] && [ "$(own_mount_parent "$pid")" != "$watch" ] || continue
@@ -218,6 +233,7 @@ own_mount() {
         # A script that is started from here is no second run.
         unset OWN_MOUNT_FIRST OWN_MOUNT_USER
         # In this order, and the first run does it the other way round: so one of the two sees the other's file.
+        echo "$$" >"$FM_WORK/own_mount.second"
         own_mount_space mnt >"$FM_WORK/own_mount.space"
         [ ! -e "$FM_WORK/own_mount.stop" ] || exit 143
         OWN_MOUNT=1
@@ -231,7 +247,7 @@ own_mount() {
         return 0
     fi
     [ "$(id -u)" = 0 ] || [ "${FM_E2E_SUDO_MOUNT:-}" = 1 ] || { OWN_MOUNT_WHY="FM_E2E_SUDO_MOUNT=1 is not set"; return 0; }
-    rm -f "$FM_WORK/own_mount.space" "$FM_WORK/own_mount.stop" "$FM_WORK/own_mount.watch"
+    rm -f "$FM_WORK/own_mount.space" "$FM_WORK/own_mount.stop" "$FM_WORK/own_mount.watch" "$FM_WORK/own_mount.second"
     # Once with a program that does nothing, to learn whether it can be had.
     own_mount_beside true "$@" 2>"$FM_WORK/own_mount.err" || { OWN_MOUNT_WHY="not to be had: $(head -c 300 "$FM_WORK/own_mount.err")"; return 0; }
     SECOND=""
@@ -242,6 +258,7 @@ own_mount() {
     code=0
     wait "$SECOND" || code=$?
     SECOND=""
+    own_mount_hold || true
     # As long as run_all.py gives a script's processes to end by themselves.
     tries=0
     left=$(own_mount_left)
@@ -252,7 +269,7 @@ own_mount() {
     done
     if [ -n "$left" ]; then
         echo "$left"
-        case $code in 0|77) echo "FAIL something was still running 2 s after the script had ended"; code=1 ;; esac
+        case $code in 0|75|77) echo "FAIL something was still running 2 s after the script had ended"; code=1 ;; esac
     fi
     exit "$code"
 }
