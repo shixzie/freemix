@@ -117,15 +117,16 @@ of its delay.
 
 A camera on Linux opens in one of the modes it lists: the nearest size to the
 saved one, then the nearest rate, then the best pixel format, raw before Motion
-JPEG. So a webcam that reaches 1080p30 only in Motion JPEG is
-opened in that, and not in raw pictures at 5 a second. A saved format that the
-camera has (`Nv12`, `I420`, `Bgra8`) comes before size and rate; `Rgba8`, the
-default, chooses none. Only formats that FFmpeg can be asked for by name take
-part. H.264 is taken only when no other format comes within 3 pictures a second
-of the asked rate, or above it, at that size. A camera that gives no picture in the chosen format is opened again at once
-without a format, and stays so until it is unplugged. The daemon's log says at
-each opening what was asked, offered and taken, and the capture report of the
-input has the mode.
+JPEG. So a webcam that reaches 1080p30 only in Motion JPEG is opened in that,
+and not in raw pictures at 5 a second. A saved format that the camera has
+(`Nv12`, `I420`, `Bgra8`) comes before size and rate; `Rgba8`, the default,
+chooses none. Only formats that FFmpeg can be asked for by name take part.
+H.264 is taken only when no other format comes within 3 pictures a second of
+the asked rate, or above it, at that size; where the H.264 itself stays below
+the asked rate, its own rate counts. A camera that gives no picture in the
+chosen format is opened again at once without a format, and stays so until it
+is unplugged. The daemon's log says at each opening what was asked, offered and
+taken, and the capture report of the input has the mode.
 
 ## 5. Audio pipeline
 

@@ -101,17 +101,18 @@ priv fn camera_mode_usable(m: VideoMode) -> bool {
 
 priv fn camera_geometry(m: VideoMode, target: VideoMode) -> u64 { distance(m.width, target.width) + distance(m.height, target.height) }
 
-/// How far below the asked rate another format may stay and still be taken before H.264.
+/// How far below the asked rate, or below H.264 where that does not reach it, another format may stay and still be
+/// taken before H.264.
 priv const H264_LAST: u64 = 3
 
-/// The nearest among the formats with a name, or among those of them that `wished` allows. `spared` leaves out H.264
-/// and what is too slow to stand in for it.
-priv fn closest_named(modes: Vec<VideoMode>, target: VideoMode, wished: bool, spared: bool = false) -> Option<VideoMode> {
+/// The nearest among the formats with a name, or among those of them that `wished` allows. With `instead`, what
+/// can stand in for H.264 at that rate.
+priv fn closest_named(modes: Vec<VideoMode>, target: VideoMode, wished: bool, instead: Option<u64> = .None) -> Option<VideoMode> {
     let best: Option<VideoMode> = .None
     let score = 0u64
     for mode in modes {
         if !camera_mode_usable(mode) || mode.pixels == .Other || wished && !camera_meets(mode.pixels, target.pixels) { continue }
-        if spared && (mode.pixels == .H264 || mode.fps + H264_LAST < target.fps) { continue }
+        if instead is .Some(rate) && (mode.pixels == .H264 || mode.fps + H264_LAST < rate) { continue }
         let slower: u64 = if mode.fps < target.fps { 1 } else { 0 }
         let cost = ((camera_geometry(mode, target) * 1024 + distance(mode.fps, target.fps)) * 2 + slower) * 16 + camera_rank(mode.pixels)
         if best.is_none() || cost < score {
@@ -124,16 +125,16 @@ priv fn closest_named(modes: Vec<VideoMode>, target: VideoMode, wished: bool, sp
 
 /// The nearest size, then the nearest rate (of two as near the higher), then the best format, among the formats that
 /// FFmpeg can be asked for: what it opens without a name is not ours to say. H.264 is taken only when no other format
-/// reaches the asked rate at that size, within `H264_LAST`: it hides a delay of several pictures, and one that is
-/// lost spoils all until the next key picture. A wished format that the camera has comes before all of this, and one
-/// that it does not have changes nothing.
+/// reaches the asked rate at that size, or the rate of the H.264 if that is lower, within `H264_LAST`: it hides a
+/// delay of several pictures, and one that is lost spoils all until the next key picture. A wished format that the
+/// camera has comes before all of this, and one that it does not have changes nothing.
 ///
 /// None of them, or `plain`: the nearest size and rate in any format, and FFmpeg takes the first format that opens.
 priv fn closest(modes: Vec<VideoMode>, target: VideoMode, plain: bool = false) -> Option<VideoMode> {
     if !plain {
         let wished = target.pixels != .Other && modes.any { m => camera_mode_usable(m) && camera_meets(m.pixels, target.pixels) }
         let named = closest_named(modes, target, wished)
-        if named is .Some(first) && first.pixels == .H264 && closest_named(modes, target, wished, true) is .Some(other) {
+        if named is .Some(first) && first.pixels == .H264 && closest_named(modes, target, wished, .Some(std.num.min<u64>(target.fps, first.fps))) is .Some(other) {
             if camera_geometry(other, target) == camera_geometry(first, target) { return .Some(other) }
         }
         if named.is_some() { return named }
@@ -173,6 +174,7 @@ pub fn camera_account(device: Device, target: VideoMode, plain: bool) -> str {
     for (pixels, fps) in offers { list.push("${if list.is_empty() { "" } else { ", " }}${pixels.name()} up to ${fps}") }
     let how = if plain { "without a format, as before, because nothing came in the chosen one" }
         else if taken.pixels == .Other { "without a format" } else { "in ${taken.pixels.name()}" }
-    let why = if passed && taken.pixels != .H264 && taken.pixels != .Other { "; h264 passed over: ${taken.pixels.name()} reaches ${taken.fps}" } else { "" }
+    let why = if !plain && target.pixels != .Other && camera_meets(taken.pixels, target.pixels) { ", the format saved with the input" }
+        else if passed && taken.pixels != .H264 && taken.pixels != .Other { "; h264 passed over: ${taken.pixels.name()} reaches ${taken.fps}" } else { "" }
     "camera ${asked}; it offers ${list} at ${taken.width}x${taken.height}; opens at ${taken.width}x${taken.height} at ${taken.fps} ${how}${why}"
 }
