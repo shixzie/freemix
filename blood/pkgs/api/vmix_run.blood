@@ -579,6 +579,18 @@ priv fn vmix_overlay_cut(mut job: VmixJob, channel: freemix.protocol.WireOverlay
     }
 }
 
+/// What the channel shows on this mix. On Main what is going off counts as off, so that the next press brings it back and
+/// Out does not cut it short.
+priv fn vmix_overlay_shown(job: VmixJob, channel: freemix.protocol.WireOverlayChannelId, mix: u8) -> Option<freemix.protocol.WireInputId> fails { ApiError } {
+    if mix == 1 {
+        let leaving = job.snapshot.overlays.any { row => row.channel == channel && row.leaving == .Some(true) }
+        return if leaving { .None } else { job.state.overlays[channel.number.to_u64() - 1] }
+    }
+    let shown: Option<freemix.protocol.WireInputId> = .None
+    for row in job.bank(mix)?.overlays { if row.channel == channel && row.target_active && row.source is .Input(id) { shown = .Some(id) } }
+    shown
+}
+
 priv fn vmix_overlay(mut job: VmixJob, number: u8, act: VmixOverlayAct) needs { freemix.ingress.Authority } fails { ApiError } {
     let channel = freemix.protocol.WireOverlayChannelId { number }
     let at = number.to_u64() - 1
@@ -588,14 +600,7 @@ priv fn vmix_overlay(mut job: VmixJob, number: u8, act: VmixOverlayAct) needs { 
             if job.state.overlays[at].is_some() { vmix_overlay_cut(mut job, channel, false)? }
             continue
         }
-        let shown: Option<freemix.protocol.WireInputId> = .None
-        if mix == 1 {
-            // What is going off counts as off, so that the next press brings it back and Out does not cut it short.
-            let leaving = job.snapshot.overlays.any { row => row.channel == channel && row.leaving == .Some(true) }
-            if !leaving { shown = job.state.overlays[at] }
-        } else {
-            for row in job.bank(mix)?.overlays { if row.channel == channel && row.target_active && row.source is .Input(id) { shown = .Some(id) } }
-        }
+        let shown = vmix_overlay_shown(job, channel, mix)?
         let want: Option<freemix.protocol.WireInputId> = match act {
             .In => named,
             .Toggle => if shown == named { .None } else { named },
