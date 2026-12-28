@@ -583,6 +583,24 @@ priv fn wire_export(w: ReplayWiring, x: ReplayExportInfo, step: freemix.replay_i
     }
 }
 
+/// The exports that fit beside `taken` bytes of reels: those still at work first, then the finished ones, newest first.
+priv fn wire_exports(w: ReplayWiring, all: Vec<ReplayExportInfo>, step: freemix.replay_io.ExportStep, taken: u64) -> Vec<freemix.protocol.ReelExportStatus> {
+    let used = taken
+    let exports: Vec<freemix.protocol.ReelExportStatus> = []
+    for ended in [false, true] {
+        for i in 0..all.len() {
+            let x = all[all.len() - 1 - i].clone()
+            if x.state.is_terminal() != ended || exports.len() >= freemix.protocol.MAX_REEL_EXPORTS { continue }
+            let row = wire_export(w, x, step)
+            let size = std.json.encode<freemix.protocol.ReelExportStatus>(row).len() + 1
+            if used + size > REEL_STATUS_BUDGET { continue }
+            used += size
+            exports.push(row)
+        }
+    }
+    exports
+}
+
 /// Reels and exports as last reported, always valid and within one protocol line. The reels with the
 /// highest IDs are listed, or those of `page`, as many as fit. Exports still at work come before finished ones, newest first
 /// among those; `reel` is 0 when it is not known any more.
@@ -621,18 +639,7 @@ pub fn reel_status(
         last = reel.id.value
         reels.push(status)
     }
-    let exports: Vec<freemix.protocol.ReelExportStatus> = []
-    for ended in [false, true] {
-        for i in 0..library.exports.len() {
-            let x = library.exports[library.exports.len() - 1 - i].clone()
-            if x.state.is_terminal() != ended || exports.len() >= freemix.protocol.MAX_REEL_EXPORTS { continue }
-            let row = wire_export(w, x, step)
-            let size = std.json.encode<freemix.protocol.ReelExportStatus>(row).len() + 1
-            if used + size > REEL_STATUS_BUDGET { continue }
-            used += size
-            exports.push(row)
-        }
-    }
+    let exports = wire_exports(w, library.exports, step, used)
     let part: Option<freemix.protocol.ReelLibraryPart> = .None
     if page is .Some(_) || library.reel_total != reels.len() {
         part = .Some(freemix.protocol.ReelLibraryPart { reels: library.reel_total, newest: library.newest_reel, next })
