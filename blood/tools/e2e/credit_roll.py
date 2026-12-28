@@ -7,10 +7,12 @@ from hostile_wire import Control
 
 ROOT = os.environ["FM_WORK"] + "/roll"
 W, H, TITLE, SPEED = 320, 180, 40, 120
-BOX_Y, BOX_H, SIZE, GAP, LINE, SHADOW = 10, 160, 56, 16, 56, 6
+BOX_Y, BOX_H, SIZE, LINE, SHADOW = 10, 160, 56, 56, 6
 TEXT = "HH\nHH"
 # Pictures between a take and the first ink, at most: a line has some space above its letters.
 LEAD = 16
+# Pixels between two rounds: the box must stay empty for more than LEAD pictures, or a round begins in the tail of the last.
+GAP = 48
 
 
 class Plan:

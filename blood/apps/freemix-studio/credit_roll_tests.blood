@@ -45,6 +45,12 @@ test "studio credit roll: a speed with uneven steps names an even one, and the p
     tpl_turn(mut s, .Toward)
     assert tpl_slot_text(s, .Toward).starts_with("Up, again") && template_board_hint(s, data, .En).contains("as large as the show")
     assert template_board_hint(s, data, .Es).contains("pueden temblar")
+    // An uneven roll has both to say.
+    assert tpl_type(mut s, .Speed, "120")
+    for lang in [freemix.ui.GuideLanguage.En, .Es] {
+        let both = template_board_hint(s, data, lang)
+        assert both.contains("125 px/s") && both.contains(if lang == .En { "shown at full size" } else { "tamaño completo" })
+    }
 }
 
 test "studio credit roll: the size of a title with a roll says what another size does" {

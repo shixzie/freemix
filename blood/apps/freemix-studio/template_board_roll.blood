@@ -28,9 +28,9 @@ priv fn tpl_uneven_steps(speed: u32, rate: freemix.types.FrameRate) -> Option<(u
 }
 
 /// A roll moves by whole pixels of the title. A title of another size than the
-/// show is scaled afterwards, and then they are no whole pixels any more. The
-/// page is not told the size of the show, so it says so of every roll.
-priv const TPL_ROLL_SIZE: str = "A credit roll is clean when the title is as large as the show. Any other size is scaled and can shimmer. / Los créditos se ven limpios si el título mide lo mismo que el proyecto. Con otro tamaño se escalan y pueden temblar."
+/// show, or in a smaller place of it, is scaled afterwards, and then they are no
+/// whole pixels any more. The page is told neither, so it says so of every roll.
+priv const TPL_ROLL_SIZE: str = "A credit roll is clean when the title is as large as the show and is shown at full size. Any other size is scaled and can shimmer. / Los créditos se ven limpios si el título mide lo mismo que el proyecto y se muestra a tamaño completo. Con otro tamaño se escalan y pueden temblar."
 
 /// Said while a ticker that is uneven or rolls is chosen, and where the size
 /// of a title with a roll is set; empty otherwise.
@@ -43,6 +43,9 @@ priv fn tpl_step_hint(s: TplState, data: TplData) -> str {
     let .Element(e) = mine else { return "" }
     let .Ticker { speed, roll, .. } = e.kind else { return "" }
     if data.rate is .Some(rate) && tpl_uneven_steps(speed, rate) is .Some((low, high, even)) {
+        if roll.is_some() {
+            return "This speed moves in steps of ${low} and ${high} pixels of the title; ${even} px/s would be even. A credit roll is clean when the title is as large as the show and is shown at full size; any other size can shimmer. / Esta velocidad avanza a pasos de ${low} y ${high} píxeles del título; ${even} px/s sería uniforme. Los créditos se ven limpios si el título mide lo mismo que el proyecto y se muestra a tamaño completo; con otro tamaño pueden temblar."
+        }
         return "This speed moves in steps of ${low} and ${high} pixels of the title; ${even} px/s would be even. / Esta velocidad avanza a pasos de ${low} y ${high} píxeles del título; ${even} px/s sería uniforme."
     }
     if roll.is_some() { TPL_ROLL_SIZE.clone() } else { "" }

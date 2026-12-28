@@ -5471,23 +5471,27 @@ implementation). Each part adds its sentence here when it lands.
 - `WireDesignKind.Ticker` may carry `roll` with `once`, left out for a crawl;
   `right` must then be false. The text wraps at the width of the element's
   box, enters at its lower edge at `at_ms` and moves up at `speed`. With
-  `once` false it comes again after its own height, that of the box and
-  `gap`. With `once` true it leaves the box empty and the overlay stays on.
-  The height counts everything drawn: outline, shadow and letters that reach
-  out of their lines. A roll shows one field, so at most 4,096 characters
-  (Unicode code points). `fit_min`, `max_lines` and the vertical alignment do
-  not apply to it. An older program shows a roll as a crawl to the left.
-- A roll starts with the first frame that shows its title on a Program: on
-  the bus of any bank, on an overlay, or routed to an output by itself, also
-  inside a scene or under another input's name. Everywhere else, as in
-  Preview and on a multiview, it stands at its start, where the box is still
-  empty. Off and on again starts it from the top. `at_ms` counts from that
-  start. A title in the clip of a Stinger goes by the clip's time.
+  `once` false it comes again after its own height, that of the box and `gap`.
+  With `once` true it leaves the box empty and the overlay stays on. The
+  height counts everything drawn: outline, shadow and letters that reach out
+  of their lines. A roll shows one field, so at most 4,096 characters (Unicode
+  code points). All fields of a title together hold 12,288 bytes, so a text of
+  only four-byte characters stops at 3,072. `fit_min`, `max_lines` and the
+  vertical alignment do not apply to it. An older program shows a roll as a
+  crawl to the left.
+- A roll starts with the first frame that shows its title on a Program: on the
+  bus of any bank, on an overlay, or routed to an output by itself, also
+  inside a scene or under another input's name. Everywhere else, as in Preview
+  and on a multiview, it stands at its start, where the box is still empty.
+  Off and on again starts it from the top. A roll on bank 2 may be over before
+  bank 2 is cut to Main. `at_ms` counts from that start. A title in the clip
+  of a Stinger goes by the clip's time.
 - A new `speed` of a roll on Program counts from the place it has reached. A
-  roll moves by whole pixels of the title; a title of another size than the
-  show is scaled afterwards, and its roll can shimmer. A repeating roll moves
-  to another place when its text or box gets another height or its gap
-  changes. One that is set to run one time after its first round is over.
+  roll moves by whole pixels of the title. It is clean when the title is as
+  large as the show and is shown at full size; any other size is scaled
+  afterwards, and the roll can shimmer. A repeating roll moves to another
+  place when its text or box gets another height or its gap changes. One that
+  is set to run one time after its first round is over.
 - `InputAvailabilityMessage.ended_rolls`, left out when empty, names the
   titles on a Program whose rolls with `once` have all gone through. The
   empty overlay stays on until somebody or a cue takes it off; no cue, agent,
