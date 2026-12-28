@@ -7,7 +7,7 @@ namespace freemixd_main
 /// More would only make each of them later. The next one is refused, with nothing written.
 priv const ACTION_QUEUE: u64 = 32
 /// A message to guests that has waited this long for its reservation is never sent. The Guests page goes on asking
-/// for longer (9.5 s), so "not sent" is what the show says and not what the page guesses.
+/// for longer (nine seconds at least), so "not sent" is what the show says and not what the page guesses.
 priv const SAY_WAIT_MS: u64 = 8_000
 /// The outcome of such a message in the journal.
 priv const SAY_LATE: str = "not sent: the project's disk took too long"
