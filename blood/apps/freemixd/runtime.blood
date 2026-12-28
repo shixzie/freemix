@@ -31,6 +31,11 @@ pub service DaemonMaintenance {
     fn show_takes(_count: u64) -> bool { true }
     fn show_follow(_caller: freemix.ingress.CallerContext, _cmd: freemix.protocol.CommandMessage, _after: str)
         fails { freemix.ingress.AuthorityError } { fail freemix.ingress.AuthorityError.Unavailable { detail: "one command at a time" } }
+    // Without a default, so that nobody forgets them: a place that does not arrive here is lost without a word.
+    fn show_arrive() -> u64
+    fn show_arrived_at(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, place: u64)
+    fn show_overtaken(cmd: freemix.protocol.CommandMessage, place: u64) -> bool
+    fn show_kept_back(oldest: u64)
     fn show_waiting() -> Option<freemix.ingress.ShowMark>
     fn show_settled(mark: freemix.ingress.ShowMark, hold: bool) -> bool
     /// Lets the commands go on that wait for the project's disk; all of them, however long it takes, if `last`.
@@ -268,6 +273,14 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         note_arrival(state, caller, cmd)
         follow_peer(state, desk, caller, cmd, after)?
     }
+    fn arrive() -> u64 { LightingQueue.place() }
+    fn show_arrive() -> u64 { LightingQueue.place() }
+    fn arrived_at(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, place: u64) { note_place_of(caller, cmd, place) }
+    fn show_arrived_at(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, place: u64) { note_place_of(caller, cmd, place) }
+    fn overtaken(cmd: freemix.protocol.CommandMessage, place: u64) -> bool { desk_overtakes(cmd, place) }
+    fn show_overtaken(cmd: freemix.protocol.CommandMessage, place: u64) -> bool { desk_overtakes(cmd, place) }
+    fn kept_back(oldest: u64) { LightingQueue.hold_after(oldest) }
+    fn show_kept_back(oldest: u64) { LightingQueue.hold_after(oldest) }
     fn waiting() -> Option<freemix.ingress.ShowMark> { mark_peers(state, desk, orders_wait(media, actions)) }
     fn show_waiting() -> Option<freemix.ingress.ShowMark> { mark_peers(state, desk, orders_wait(media, actions)) }
     fn settled(mark: freemix.ingress.ShowMark, hold: bool) -> bool {
@@ -615,6 +628,11 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn control_iso(caller: freemix.ingress.CallerContext, request: freemix.protocol.IsoControlRequest, now_ms: u64)
         -> freemix.server.ReplaySubmission {
         state.with { mut core => order_iso(media, mut core, actions, delay_answers, caller, request, now_ms) }
+    }
+
+    fn order_result(caller: freemix.ingress.CallerContext, idempotency_key: str) -> freemix.server.ReplaySubmission {
+        // Under the authority's lock: `completed` has the rows in its hands for a moment.
+        state.with { _core => actions.with { mut d => collect_order(mut d, caller, idempotency_key) } }
     }
 
     fn delay_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.LiveDelayStatusRequest)

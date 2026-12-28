@@ -103,7 +103,11 @@ pub layer SessionIo.Live(config: Config): SessionIo needs {
     }
 
     fn poll_once(now_ms: u64) -> u64 {
-        state.with { mut s => poll_all(mut s, config, now_ms) }
+        state.with { mut s =>
+            let open = poll_all(mut s, config, now_ms)
+            freemix.ingress.Authority.kept_back(oldest_place(s))
+            open
+        }
     }
 
     fn publish_status(message: freemix.protocol.ServerMessage, now_ms: u64) {
@@ -179,6 +183,7 @@ pub layer SessionIo.Live(config: Config): SessionIo needs {
             close_listeners(mut s)
             s.stopped = true
             end_parked(mut s)
+            freemix.ingress.Authority.kept_back(0)
             while s.peers.try_remove(0) is .Some(peer) {
                 release(peer, .ServerShutdown)
             }

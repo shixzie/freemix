@@ -63,6 +63,16 @@ priv fn note_arrival(state: std.sync.Mutex<freemix.control.ControlCore>, caller:
     LightingQueue.arrived(key, done)
 }
 
+/// `Authority.arrived_at`.
+priv fn note_place_of(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, place: u64) needs { LightingQueue } {
+    if !(faders_touched(cmd.payload) is .Nothing) { LightingQueue.placed(caller.scoped_key(cmd.idempotency_key), place) }
+}
+
+/// `Authority.overtaken`.
+priv fn desk_overtakes(cmd: freemix.protocol.CommandMessage, place: u64) -> bool needs { LightingQueue } {
+    if faders_touched(cmd.payload) is .One { mute, fader, .. } { LightingQueue.overtakes(mute, fader, place) } else { false }
+}
+
 /// A command that the queue for the disk had no room for was never taken. Its number would push out that of one that waits.
 priv fn forget_busy(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage,
     sent: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>) needs { LightingQueue } {
@@ -141,6 +151,14 @@ pub shareable service LightingQueue default LightingQueue.Off {
     /// A command that may set faders came in. Levels and commands are counted together, in the order they reach the
     /// daemon. `done`: the show has answered it before.
     fn arrived(key: str, done: bool)
+    /// The place of a call that comes now and is sent later, counted like a command. 0 while no desk is served.
+    fn place() -> u64
+    /// A command of such a call is sent now.
+    fn placed(key: str, at: u64)
+    /// A call that came at this place and may set faders is not sent yet: what the desk did after it waits. 0: none.
+    fn hold_after(oldest: u64)
+    /// Whether the desk has moved this control since that place, and the level still waits.
+    fn overtakes(mute: bool, fader: freemix.automation.SurfaceFader, place: u64) -> bool
     /// It was not taken after all.
     fn forget(key: str)
     /// The show has accepted these. Whatever was sent after a level counts more than it, and what was sent before it less,
@@ -166,6 +184,10 @@ pub layer LightingQueue.Off: LightingQueue {
     fn looks(revision: u64) -> Option<LightingLook> { .None }
     fn seen(revision: u64, asked: [freemix.automation.SurfaceFader], levels: [freemix.automation.SurfaceLevel], held: bool) {}
     fn arrived(key: str, done: bool) {}
+    fn place() -> u64 { 0 }
+    fn placed(key: str, at: u64) {}
+    fn hold_after(oldest: u64) {}
+    fn overtakes(mute: bool, fader: freemix.automation.SurfaceFader, place: u64) -> bool { false }
     fn forget(key: str) {}
     fn landed(rows: [LightingLanding]) {}
     fn answer(expected: u64, accepted: Option<u64>) {}
@@ -201,6 +223,8 @@ priv struct LightingMailbox {
     count: u64 = 0
     serving: bool = false
     arrivals: Vec<LightingArrival> = []
+    /// From `hold_after`.
+    oldest: u64 = 0
     closed: bool = false
     image: Option<LightingImage> = .None
     /// No level leaves before.
@@ -298,6 +322,19 @@ priv fn arrival_place(mut arrivals: Vec<LightingArrival>, key: str) -> Option<u6
     .Some(std.u64.MAX)
 }
 
+/// The first level that came before `oldest`, or of all if that is 0.
+priv fn lighting_free(pending: [LightingWait], oldest: u64) -> Option<u64> {
+    for i in 0..pending.len() {
+        if lighting_level(pending[i].order).is_some() && (oldest == 0 || pending[i].came < oldest) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn note_place(mut arrivals: Vec<LightingArrival>, key: str, at: u64, done: bool) {
+    if arrivals.len() >= LIGHTING_COMMANDS { let _ = arrivals.try_remove(0) }
+    arrivals.push(LightingArrival { key: key.clone(), at, done })
+}
+
 pub layer LightingQueue.Live: LightingQueue {
     let state: std.sync.Mutex<LightingMailbox> = std.sync.Mutex.new(LightingMailbox {})
 
@@ -312,8 +349,13 @@ pub layer LightingQueue.Live: LightingQueue {
             s.out = .None
             if image.is_some() { s.image = move image }
             if s.pending.is_empty() { return .None }
-            if (held || now_ms < s.from_ms) && lighting_level(s.pending[0].order).is_some() { return .None }
-            let row = s.pending.try_remove(0)?
+            let next: u64 = 0
+            if lighting_level(s.pending[0].order).is_some() {
+                if held || now_ms < s.from_ms { return .None }
+                let .Some(free) = lighting_free(s.pending, s.oldest) else { return .None }
+                next = free
+            }
+            let row = s.pending.try_remove(next)?
             if row.serial.is_none() {
                 s.serial += 1
                 row.serial = .Some(s.serial)
@@ -356,9 +398,29 @@ pub layer LightingQueue.Live: LightingQueue {
         state.with { mut s =>
             if s.closed || !s.serving || (s.arrivals.any { row => row.key == key }) { return }
             s.count += 1
-            if s.arrivals.len() >= LIGHTING_COMMANDS { let _ = s.arrivals.try_remove(0) }
-            s.arrivals.push(LightingArrival { key: key.clone(), at: s.count, done })
+            note_place(mut s.arrivals, key, s.count, done)
         }
+    }
+
+    fn place() -> u64 {
+        state.with { mut s =>
+            if s.closed || !s.serving { return 0 }
+            s.count += 1
+            s.count
+        }
+    }
+
+    fn placed(key: str, at: u64) {
+        state.with { mut s =>
+            if s.closed || at == 0 || (s.arrivals.any { row => row.key == key }) { return }
+            note_place(mut s.arrivals, key, at, false)
+        }
+    }
+
+    fn hold_after(oldest: u64) { state.with { mut s => s.oldest = oldest } }
+
+    fn overtakes(mute: bool, fader: freemix.automation.SurfaceFader, place: u64) -> bool {
+        state.with { s => s.pending.any { w => w.came > place && lighting_level(w.order) == .Some((mute, fader)) } }
     }
 
     fn forget(key: str) { state.with { mut s => s.arrivals.retain { row => row.done || row.key != key } } }

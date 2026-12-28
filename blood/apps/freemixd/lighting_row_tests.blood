@@ -2,9 +2,15 @@ namespace freemixd_main
 
 // A console's mute that is a later step of a vMix function (`Authority.follow`), and a lighting desk on the same control,
 // while the project's disk is slow. Whoever reached the daemon last has it.
+// The tests turn the journal's writer themselves, more often than it has jobs: `LaneByHand` never sleeps.
+
+/// Commands that never landed, in words.
+priv fn row_waits() -> str needs { freemix.ingress.Authority } {
+    if freemix.ingress.Authority.waiting() is .Some(mark) { "commands up to ${mark.commands}, writes up to ${mark.appends}" } else { "nothing" }
+}
 
 test "lighting row: the desk's mute stands that came after an unmute inside a row of vMix steps" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, LaneByHand } {
         let ready = ensure_daemon_bundle("rowfirst.freemix")?
         let config = control_config_for(daemon_options("rowfirst.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
         provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
@@ -25,7 +31,8 @@ test "lighting row: the desk's mute stands that came after an unmute inside a ro
                         ControlSurface.poll_once(now)
                     }
                 }
-                assert freemix.ingress.Authority.waiting().is_none() && ls_level(ll_strip(1)).muted
+                std.test.assert_eq_str("still waiting after 12 turns of the writer", row_waits(), "nothing")
+                assert ls_level(ll_strip(1)).muted
                 assert (try freemix.ingress.Authority.submit(pdt_admin(), pdt_name("step"))) is .Err(.Pending)
                 assert (try freemix.ingress.Authority.follow(pdt_admin(), ls_console("open", false), "step")) is .Ok(.None)
                 LightingQueue.offer([ll_order(1, true, 1)], now)
@@ -39,7 +46,7 @@ test "lighting row: the desk's mute stands that came after an unmute inside a ro
                         ControlSurface.poll_once(now)
                     }
                 }
-                assert freemix.ingress.Authority.waiting().is_none()
+                std.test.assert_eq_str("still waiting after 12 turns of the writer", row_waits(), "nothing")
                 // The unmute was carried out, and the desk's later mute after it.
                 assert (try freemix.ingress.Authority.outcome(pdt_admin(), ls_console("open", false), false)) is .Ok(.Accepted { .. })
                 assert ls_level(ll_strip(1)).muted
@@ -51,7 +58,7 @@ test "lighting row: the desk's mute stands that came after an unmute inside a ro
 }
 
 test "lighting row: a mute inside a row of vMix steps stands that came after the desk's waiting unmute" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, LaneByHand } {
         let ready = ensure_daemon_bundle("rowlast.freemix")?
         let config = control_config_for(daemon_options("rowlast.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
         provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
@@ -80,7 +87,56 @@ test "lighting row: a mute inside a row of vMix steps stands that came after the
                         ControlSurface.poll_once(now)
                     }
                 }
-                assert freemix.ingress.Authority.waiting().is_none() && ls_level(ll_strip(1)).muted
+                std.test.assert_eq_str("still waiting after 12 turns of the writer", row_waits(), "nothing")
+                assert ls_level(ll_strip(1)).muted
+                freemix.persistence.JournalLane.close()
+                freemix.persistence.JournalLane.end()
+            } } } }
+        }
+    }
+}
+
+test "lighting row: the desk's mute stands also when the row came through the layer that serves the pages and imports" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, LaneByHand } {
+        let ready = ensure_daemon_bundle("rowshow.freemix")?
+        let config = control_config_for(daemon_options("rowshow.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
+        provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "rowshow.freemix")?
+            // `DetachedWorkers` has the queue off, so the live one goes inside.
+            provide { DetachedWorkers } { provide { LightingQueue.Live } { provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
+                DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingSurface(93) } {
+                let disk = freemix.persistence.JournalWriter.new()
+                freemix.persistence.JournalLane.begin()
+                let now: u64 = 5
+                ControlSurface.poll_once(now)
+                assert (try freemix.ingress.Authority.submit(pdt_admin(), ls_console("hush", true))) is .Err(.Pending)
+                for _ in 0..12 {
+                    let _ = disk.turn()
+                    let _ = DaemonMaintenance.journal_turn(false)
+                    for _ in 0..3 {
+                        now += 5
+                        ControlSurface.poll_once(now)
+                    }
+                }
+                std.test.assert_eq_str("still waiting after 12 turns of the writer", row_waits(), "nothing")
+                assert ls_level(ll_strip(1)).muted
+                assert (try DaemonMaintenance.show_submit(pdt_admin(), pdt_name("step"))) is .Err(.Pending)
+                assert (try DaemonMaintenance.show_follow(pdt_admin(), ls_console("open", false), "step")) is .Ok(_)
+                LightingQueue.offer([ll_order(1, true, 1)], now)
+                now += 5
+                ControlSurface.poll_once(now)
+                for _ in 0..12 {
+                    let _ = disk.turn()
+                    let _ = DaemonMaintenance.journal_turn(false)
+                    for _ in 0..3 {
+                        now += 5
+                        ControlSurface.poll_once(now)
+                    }
+                }
+                std.test.assert_eq_str("still waiting after 12 turns of the writer", row_waits(), "nothing")
+                // The unmute was carried out, and the desk's later mute after it.
+                assert (try freemix.ingress.Authority.outcome(pdt_admin(), ls_console("open", false), false)) is .Ok(.Accepted { .. })
+                assert ls_level(ll_strip(1)).muted
                 freemix.persistence.JournalLane.close()
                 freemix.persistence.JournalLane.end()
             } } } }

@@ -1,0 +1,55 @@
+namespace freemixd_main
+
+priv struct HandLane {
+    jobs: Vec<freemix.persistence.JournalJob> = []
+    answers: Vec<freemix.persistence.JournalDone> = []
+    open: bool = false
+    ended: bool = false
+}
+
+/// The lane of a test that turns the journal's writer itself, on the one thread that also gives it its jobs.
+/// `JournalLane.Live` puts a writer without a job to sleep until somebody gives one. Here nobody else could, and the test
+/// would sleep for good. This one says that there is nothing to do: `JournalWriter.turn` answers false.
+priv layer LaneByHand: freemix.persistence.JournalLane {
+    let state: std.sync.Mutex<HandLane> = std.sync.Mutex.new(HandLane {})
+    fn give(move job: freemix.persistence.JournalJob) -> Option<freemix.persistence.JournalJob> {
+        if !(state.with { s => s.open }) { return .Some(move job) }
+        state.with { mut s => s.jobs.push(move job) }
+        .None
+    }
+    fn next() -> Option<freemix.persistence.JournalJob> {
+        state.with { mut s => if s.jobs.is_empty() { Option<freemix.persistence.JournalJob>.None } else { s.jobs.try_remove(0) } }
+    }
+    fn done(move item: freemix.persistence.JournalDone) { state.with { mut s => s.answers.push(move item) } }
+    fn answer() -> Option<freemix.persistence.JournalDone> {
+        state.with { mut s => if s.answers.is_empty() { Option<freemix.persistence.JournalDone>.None } else { s.answers.try_remove(0) } }
+    }
+    fn begin() { state.with { mut s => s.open = true } }
+    fn end() {
+        state.with { mut s =>
+            s.open = false
+            s.ended = true
+        }
+    }
+    fn over() -> bool { state.with { s => s.ended } }
+    fn close() { state.with { mut s => s.open = false } }
+}
+
+test "lane by hand: a writer without a job goes on, and a job comes back with its answer" {
+    provide { std.sys.MemFs, LaneByHand } {
+        let disk = freemix.persistence.JournalWriter.new()
+        let job = freemix.persistence.JournalJob.SyncManifest { root: "nowhere.freemix" }
+        // Nobody has begun: the caller does the work itself.
+        assert freemix.persistence.JournalLane.give(move job) is .Some(_)
+        freemix.persistence.JournalLane.begin()
+        assert !disk.turn() && freemix.persistence.JournalLane.answer().is_none()
+        assert freemix.persistence.JournalLane.give(.SyncManifest { root: "nowhere.freemix" }).is_none()
+        assert disk.turn() && !disk.turn()
+        assert freemix.persistence.JournalLane.answer() is .Some(item) && item.kind == .Other
+        assert freemix.persistence.JournalLane.answer().is_none() && !freemix.persistence.JournalLane.over()
+        freemix.persistence.JournalLane.close()
+        assert freemix.persistence.JournalLane.give(.SyncManifest { root: "nowhere.freemix" }) is .Some(_)
+        freemix.persistence.JournalLane.end()
+        assert freemix.persistence.JournalLane.over()
+    }
+}
