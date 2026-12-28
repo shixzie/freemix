@@ -46,6 +46,19 @@ test "net inputs: a port that is taken, a payload without its description and a 
     } }
 }
 
+test "net inputs: a missing filter with an unnamed option is a missing tool too, and ends the tries of a source" {
+    let log = "[AVFilterGraph @ 0x3] No option name near '25/1:start_time=0'\n[AVFilterGraph @ 0x3] Error parsing a filter description around: ,format=rgba\n[AVFilterGraph @ 0x3] Error parsing filterchain 'fps=25/1:start_time=0,format=rgba' around: ,format=rgba\nError opening output file pipe:1.\nError opening output files: Invalid argument\n"
+    assert classify(log, 234) == .MissingTool
+    provide { Told } { provide { Sources.Ffmpeg } {
+        let id = Sources.open(url_spec("rtp://h:1"))?
+        wide_later(1)
+        assert told(id, log, 234)? == .Failed { error: .MissingTool }
+        wide_later(3_600_000)
+        assert ScreenScript.live() == 0
+        Sources.close(id)?
+    } }
+}
+
 test "net inputs: MPEG-TS over RTP and over TCP plays, says why it stopped, and plays again when the sender is back" {
     provide { Host, std.sys.Net.Live } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
         let dir = std.test.TempDir.with_prefix("fmnetin")?

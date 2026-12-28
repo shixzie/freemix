@@ -603,8 +603,9 @@ priv fn mentions(log: str, words: Vec<str>) -> bool {
 
 priv fn classify(log: str, code: u8) -> SourceError {
     if mentions(log, ["matches no streams", "did not match any stream"]) { return .MissingStream }
-    // An FFmpeg that was built without a filter the show needs. Trying again does not help.
-    if mentions(log, ["No such filter"]) { return .MissingTool }
+    // An FFmpeg that was built without a filter the show needs. Trying again does not help. It says the second when the
+    // filter was given an option without its name, as in `fps=25`: only the filter would know what that is.
+    if mentions(log, ["No such filter", "No option name near"]) { return .MissingTool }
     if mentions(log, ["certificate failed verification", "certificate verify failed", "does not match hostname", "verify peer certificate"]) {
         return .Untrusted
     }

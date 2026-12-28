@@ -93,7 +93,8 @@ priv fn srt_statuses(desk: SrtDesk, mut inputs: Vec<FeedStatus>) {
         }
         if row.state == "failed" || row.state == "recovering" {
             // "unsupported" is an FFmpeg that was built without SRT.
-            row.offline = if row.fault == .Some("missing_tool") || row.fault == .Some("unsupported") { .Some(.ToolUnavailable) }
+            let fault = feed.fault.clone() ?? ""
+            row.offline = if fault == "missing_tool" || fault == "unsupported" || fault.starts_with("missing_filter") { .Some(.ToolUnavailable) }
                 else { .Some(.NetworkUnavailable) }
         }
         inputs.push(move row)
