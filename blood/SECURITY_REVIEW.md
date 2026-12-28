@@ -144,8 +144,8 @@ to look at every parser here. It has happened: a malformed SIP message ended the
 | MIDI, HID, control surfaces | a plugged device | `pkgs/automation/midi.blood`, `surface*.blood` | 40,000 |
 | VISCA answers | a camera | `pkgs/ptz/visca.blood`, `visca_ip.blood` | 30,000 |
 | Linear and MIDI timecode | a sound input or MIDI port | `pkgs/timecode_ltc`, `pkgs/protocol` | 10,000 and 30,000 |
-| Chat of Twitch, YouTube, Facebook, Bluesky | the platform, and whoever writes there | `pkgs/social/irc.blood`, `platforms.blood` | 40,000 |
 | Chat of Zoom | whoever is in the meeting | `pkgs/data/zoom.blood`. As a data feed (`"zoom"` in `--data-feeds`) it goes to its title without a moderator and without the list of blocked authors. A station that wants moderation gives the same chat to the social desk (`"zoom"` in `--social`) and maps the approved messages (`"social"` in `--data-feeds`) | - |
+| Chat of Twitch, YouTube, Facebook, Bluesky | the platform, and whoever writes there | `pkgs/social/irc.blood`, `platforms.blood` | 40,000 |
 | PostgreSQL and MySQL answers, JSON, CSV | the server of a feed | `pkgs/data/postgres.blood`, `mysql.blood`, `parse.blood` | 20,000 sessions each, 50,000 payloads |
 | HLS playlists of an input | the web server | `pkgs/network/hls.blood` | 12,000 |
 | D-Bus, PipeWire, X11 | the desktop of the same user | `pkgs/io`, `pkgs/devices` | 52,000 |
