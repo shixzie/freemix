@@ -61,6 +61,9 @@ pub struct MediaState {
     /// What the encoders were told last. See `sync_ceilings`.
     ceilings: Option<Vec<freemix.model.OutputCeiling>> = .None
     walls: Vec<WallCache> = []
+    /// Who waits for the next tick's wall, and what the last tick drew for them.
+    wall_asks: Vec<WallAsk> = []
+    wall_answers: Vec<freemix.server.MultiviewPicture> = []
     clock: Option<str> = .None
     levels: freemix.live_video.MultiviewAudio = freemix.live_video.MultiviewAudio {}
     /// The web control room's picture. Titles are kept in one size per cache.

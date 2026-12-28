@@ -66,26 +66,82 @@ priv fn display_wall(
     }
 }
 
-priv fn read_wall(
-    media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore, request: freemix.protocol.MultiviewFrameRequest,
-) -> Option<freemix.server.MultiviewPixels> {
-    media.with { mut live => wall_sample(mut live, freemix.engine.authority_show_view(core.engine),
-        core.project_template, core.revision(), request) }
+/// A request that came when the show may already have moved on from the last tick. The next tick draws its wall.
+priv struct WallAsk {
+    caller: freemix.ingress.CallerContext
+    request: freemix.protocol.MultiviewFrameRequest
 }
 
+/// 24 sessions, two walls with two views each.
+priv const WALL_ASKS: u64 = 96
+
+priv fn read_wall(
+    media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext,
+    request: freemix.protocol.MultiviewFrameRequest,
+) -> freemix.server.MultiviewSight {
+    media.with { mut live => ask_wall(mut live, freemix.engine.authority_show_view(core.engine),
+        core.project_template, core.revision(), caller, request) }
+}
+
+/// Between two ticks the show may hold a cut that no output has shown yet, beside the pictures and the number of
+/// the tick before. So nothing is drawn here: a wall is the last tick's as it was, or it waits for the next tick.
+priv fn ask_wall(
+    mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, revision: u64,
+    caller: freemix.ingress.CallerContext, request: freemix.protocol.MultiviewFrameRequest,
+) -> freemix.server.MultiviewSight {
+    if !wall_exists(project, request) { return .Unavailable }
+    let i = wall_index(mut live.walls, asked_wall(request), true)
+    if live.walls[i].sample is .Some(sample) && wall_holds(sample, request, show.current_frame, revision, SHED_STEPS[live.shed.step].0) {
+        return .Ready(freemix.server.MultiviewPixels { frame: sample.frame, qoi: sample.qoi.clone() })
+    }
+    // Its newer request for the same wall takes the place of the older, as its newer picture does in the queue.
+    live.wall_asks.retain { ask =>
+        ask.caller.session_id != caller.session_id || ask.request.slot != request.slot || ask.request.view != request.view
+    }
+    if live.wall_asks.len() >= WALL_ASKS { return .Unavailable }
+    live.wall_asks.push(WallAsk { caller, request: request.clone() })
+    .Later
+}
+
+/// Draws what was asked for since the last tick. The show is still the one that this tick's outputs were drawn from.
+priv fn answer_walls(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, revision: u64) {
+    if live.wall_asks.is_empty() { return }
+    let asks = std.mem.replace(mut live.wall_asks, [])
+    for ask in asks {
+        let pixels = wall_sample(mut live, show, project, revision, ask.request)
+        live.wall_answers.push(freemix.server.MultiviewPicture { caller: ask.caller, request: ask.request.clone(), pixels: move pixels })
+    }
+}
+
+priv fn asked_wall(request: freemix.protocol.MultiviewFrameRequest) -> Wall {
+    Wall { slot: request.slot, view: wall_view(request.view) }
+}
+
+priv fn wall_exists(project: freemix.model.Project, request: freemix.protocol.MultiviewFrameRequest) -> bool {
+    if !freemix.protocol.monitor_frame_size_valid(request.width, request.height) || request.slot < 1 || request.slot > 2 {
+        return false
+    }
+    (try freemix.live_video.multiview_source_at(project, request.slot, wall_view(request.view),
+        request.width.to_u64(), request.height.to_u64(), 0, 0)).is_ok()
+}
+
+/// Whether a drawn wall still answers. On its own tick always: one number never stands for two pictures. A show that
+/// is short of time may repeat it for `every` ticks, until something is changed.
+priv fn wall_holds(sample: WallSample, request: freemix.protocol.MultiviewFrameRequest, frame: u64, revision: u64, every: u64) -> bool {
+    if request.width != sample.width || request.height != sample.height || sample.frame > frame { return false }
+    sample.frame == frame || (sample.revision == revision && frame - sample.frame < every)
+}
+
+/// Only within a tick, once its outputs are drawn.
 priv fn wall_sample(
     mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, revision: u64,
     request: freemix.protocol.MultiviewFrameRequest,
 ) -> Option<freemix.server.MultiviewPixels> {
-    if !freemix.protocol.monitor_frame_size_valid(request.width, request.height) || request.slot < 1 || request.slot > 2 {
-        return .None
-    }
-    let wall = Wall { slot: request.slot, view: wall_view(request.view) }
+    if !wall_exists(project, request) { return .None }
+    let wall = asked_wall(request)
     let i = wall_index(mut live.walls, wall, true)
     let frame = show.current_frame
-    if live.walls[i].sample is .Some(sample) && sample.frame <= frame &&
-        frame - sample.frame < SHED_STEPS[live.shed.step].0 && sample.revision == revision &&
-        request.width == sample.width && request.height == sample.height {
+    if live.walls[i].sample is .Some(sample) && wall_holds(sample, request, frame, revision, SHED_STEPS[live.shed.step].0) {
         return .Some(freemix.server.MultiviewPixels { frame: sample.frame, qoi: sample.qoi.clone() })
     }
     live.walls[i].sample = .None
