@@ -52,6 +52,8 @@ pub struct SurfaceView {
     /// Inputs that can be heard.
     pub peaks: Vec<SurfacePeak> = []
     pub levels: Vec<SurfaceLevel> = []
+    /// Every mix of the show, for the faders that are a T-bar.
+    pub bars: Vec<SurfaceBar> = []
     /// Nothing while the host has no replay desk.
     pub replay: Option<SurfaceReplayView> = .None
 }
@@ -61,8 +63,14 @@ pub fn SurfaceView.level(view: SurfaceView, target: SurfaceFader) -> Option<Surf
     .None
 }
 
-/// Absolute values only, so repeating one is harmless. The exception is a
-/// shortcut, which the host must bind to the revision it was pressed at.
+pub fn SurfaceView.bar(view: SurfaceView, mix: u8) -> Option<SurfaceBar> {
+    for row in view.bars { if row.mix == mix { return .Some(row.clone()) } }
+    .None
+}
+
+/// Absolute values only, so repeating one is harmless. The exceptions are a
+/// shortcut and a T-bar, which the host must bind to the revision they were
+/// decided at.
 @derive(Copy, Eq, Show)
 pub enum SurfaceCommand {
     Gain { target: SurfaceFader, gain_millidb: i32 }
@@ -70,6 +78,7 @@ pub enum SurfaceCommand {
     Shortcut { shortcut: u64 }
     Visual { button: u64 }
     Replay(SurfaceReplayCommand)
+    Bar { mix: u8, change: SurfaceBarChange }
 }
 
 @derive(Copy, Eq, Show)
@@ -199,6 +208,7 @@ pub struct SurfaceDesk {
     priv devices: Vec<SurfaceDeviceState>
     priv faders: Vec<SurfaceFaderState>
     priv buttons: Vec<SurfaceButtonState>
+    priv bars: Vec<SurfaceBarState>
     priv queue: ControlCoalescer
     priv router: FeedbackRouter
     priv targets: Vec<SurfaceFader>
@@ -219,6 +229,9 @@ pub struct SurfaceDesk {
 priv fn surface_reader(layout: SurfaceLayout, device: u64) -> SurfaceDeviceState {
     let decoder = MidiControlDecoder.new()
     for row in layout.faders {
+        if row.device == device && row.control is .MidiCc14 { channel, controller } { let _ = try decoder.enable_14bit(channel, controller) }
+    }
+    for row in layout.bars {
         if row.device == device && row.control is .MidiCc14 { channel, controller } { let _ = try decoder.enable_14bit(channel, controller) }
     }
     SurfaceDeviceState { parser: MidiParser.default_parser(), decoder }
@@ -259,8 +272,10 @@ pub fn SurfaceDesk.new(layout: SurfaceLayout) -> SurfaceDesk fails { CoalesceErr
     }
     let devices: Vec<SurfaceDeviceState> = []
     for i in 0..layout.devices.len() { devices.push(surface_reader(layout, i)) }
+    let bars: Vec<SurfaceBarState> = []
+    for _ in 0..layout.bars.len() { bars.push(SurfaceBarState {}) }
     SurfaceDesk {
-        layout: layout.clone(), devices, queue, router, air, signs, follows_tally, audio,
+        layout: layout.clone(), devices, bars, queue, router, air, signs, follows_tally, audio,
         faders: Vec.filled(layout.faders.len(), SurfaceFaderState {}), buttons: Vec.filled(layout.buttons.len(), SurfaceButtonState {}),
         shown: targets.map { _ => .None }, targets,
     }
@@ -288,6 +303,13 @@ priv fn surface_forget(mut d: SurfaceDesk, device: u64) {
     d.queue.discard_port("${device}")
     for i in 0..d.layout.faders.len() { if d.layout.faders[i].device == device { d.faders[i] = SurfaceFaderState {} } }
     for i in 0..d.layout.buttons.len() { if d.layout.buttons[i].device == device { d.buttons[i] = SurfaceButtonState {} } }
+    // Its T-bar stays in the show as it is. The same fader comes back with
+    // the same way up, but must find the T-bar again.
+    for i in 0..d.layout.bars.len() {
+        if d.layout.bars[i].device != device { continue }
+        let home = d.bars[i].home
+        d.bars[i] = SurfaceBarState { home }
+    }
 }
 
 /// Call before every read. A new generation starts the device over: nothing
@@ -328,6 +350,15 @@ priv fn surface_moved_by_hand(state: SurfaceFaderState, row: SurfaceFaderRow, ra
 /// Queues the event if it is an operator's. Decided for each event, because
 /// merging a motor's report into an operator's move would hide the difference.
 priv fn surface_event(mut d: SurfaceDesk, device: u64, event: ControlEvent, now_ms: u64) {
+    for i in 0..d.layout.bars.len() {
+        if d.layout.bars[i].device != device || d.layout.bars[i].control != event.control { continue }
+        if event.value is .Absolute { raw, .. } {
+            d.stats.events += 1
+            let top = surface_top(d.layout.bars[i].control)
+            surface_bar_heard(mut d.bars[i], raw, top)
+        }
+        return
+    }
     let wanted = false
     for i in 0..d.layout.faders.len() {
         let row = d.layout.faders[i]
@@ -414,7 +445,23 @@ priv fn surface_move(mut d: SurfaceDesk, i: u64, raw: u16, view: SurfaceView) {
 /// While the show is busy the same queue keeps the latest fader positions
 /// and each press and release of the buttons, with their own timestamps.
 pub fn SurfaceDesk.waiting(d: SurfaceDesk) -> bool {
-    d.queue.pending() > 0 || d.faders.any { row => row.pending.is_some() }
+    // A held T-bar waits too: whether an order moved it shows only afterwards.
+    d.queue.pending() > 0 || d.faders.any({ row => row.pending.is_some() }) || d.bars.any({ row => row.grip || row.raw != row.seen })
+}
+
+/// Before the levels, and beside their limit: a full frame of levels takes no
+/// place from a T-bar.
+priv fn surface_bar_orders(mut d: SurfaceDesk, view: SurfaceView) -> Vec<SurfaceOrder> {
+    let out: Vec<SurfaceOrder> = []
+    for i in 0..d.bars.len() {
+        let row = d.layout.bars[i].clone()
+        if d.bars[i].raw != d.bars[i].seen && view.bar(row.mix).is_none() { d.stats.unknown += 1 }
+        let operator = d.layout.devices[row.device].operator
+        for change in surface_bar_turn(mut d.bars[i], row, view) {
+            out.push(SurfaceOrder { device: row.device, operator, command: .Bar { mix: row.mix, change } })
+        }
+    }
+    out
 }
 
 /// What the operator did since the last frame: at most one level for each
@@ -422,7 +469,6 @@ pub fn SurfaceDesk.waiting(d: SurfaceDesk) -> bool {
 /// place keeps its newest value for the next frame. With `late` set, presses
 /// are discarded because they waited too long.
 pub fn SurfaceDesk.orders(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64, late: bool) -> Vec<SurfaceOrder> {
-    let out: Vec<SurfaceOrder> = []
     if !(d.show is .Some(id) && id == view.show) {
         // What was moved for one show must not reach another.
         if d.show.is_some() {
@@ -433,9 +479,15 @@ pub fn SurfaceDesk.orders(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64, la
                 d.faders[i].pending = .None
                 d.faders[i].latched = false
             }
+            for i in 0..d.bars.len() {
+                let top = surface_top(d.layout.bars[i].control)
+                surface_bar_reset(mut d.bars[i], top)
+            }
         }
         d.show = .Some(view.show.clone())
     }
+    let bars = surface_bar_orders(mut d, view)
+    let out: Vec<SurfaceOrder> = []
     let presses: Vec<SurfaceOrder> = []
     let mutes: Vec<(SurfaceFader, bool)> = []
     d.presses.retain { at => now_ms.saturating_sub(at) < 1_000 }
@@ -506,15 +558,23 @@ pub fn SurfaceDesk.orders(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64, la
         let device = d.layout.faders[i].device
         out.push(SurfaceOrder { device, operator: d.layout.devices[device].operator, command: .Gain { target, gain_millidb } })
     }
-    for order in presses { out.push(order) }
-    out
+    for order in out { bars.push(order) }
+    for order in presses { bars.push(order) }
+    bars
 }
 
 /// Tell the desk what became of each order. After a refusal the motor goes
-/// back to the show's level, and a fader without one must meet it again.
+/// back to the show's level, and a fader without one must meet it again. A
+/// fader that is a T-bar lets go of it.
 pub fn SurfaceDesk.answered(mut d: SurfaceDesk, order: SurfaceOrder, accepted: bool) {
     if accepted { return }
     d.stats.refused += 1
+    if order.command is .Bar { mix, .. } {
+        for i in 0..d.bars.len() {
+            if d.layout.bars[i].device == order.device && d.layout.bars[i].mix == mix { surface_bar_refused(mut d.bars[i]) }
+        }
+        return
+    }
     let .Gain { target, .. } = order.command else { return }
     for i in 0..d.faders.len() {
         if d.layout.faders[i].device != order.device || d.layout.faders[i].target != target { continue }

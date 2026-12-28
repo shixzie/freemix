@@ -1,0 +1,245 @@
+namespace freemix.automation
+
+// A fader that is the T-bar of a mix. It has two ends and no fixed direction:
+// it rests at one end, its home, and the way to the other end is the way from
+// Program to Preview. After a take the other end is home. Leaving home starts
+// the transition, the far end takes it, and back at home cancels it.
+//
+// Everything is decided from where the fader is at a show frame, never from
+// single messages, and only on what the show says it holds. A fader that finds
+// the T-bar moved, taken or replaced by somebody else lets go of it, and takes
+// hold again only where the T-bar really stands.
+
+/// The words of the wire, in its order.
+pub const SURFACE_EFFECTS: [str; 13] = ["fade", "alpha_fade", "wipe", "vertical_wipe", "slide", "vertical_slide", "zoom", "fly", "fly_rotate", "cube", "cube_zoom", "cross_zoom", "merge"]
+priv const SURFACE_BAR_TOP: u64 = 10_000
+
+/// One of `SURFACE_EFFECTS`.
+@derive(Copy, Eq, Show)
+pub struct SurfaceEffect { index: u8 }
+
+pub fn SurfaceEffect.token(effect: SurfaceEffect) -> str { SURFACE_EFFECTS[effect.index.to_u64()].clone() }
+
+pub fn SurfaceEffect.from_token(word: str) -> Option<SurfaceEffect> {
+    for i in 0..SURFACE_EFFECTS.len() { if SURFACE_EFFECTS[i] == word { return .Some(SurfaceEffect { index: i.to_u8() }) } }
+    .None
+}
+
+/// `device` is an index into the layout's devices.
+pub struct SurfaceBarRow {
+    pub device: u64
+    pub control: ControlId
+    /// 1 is the main mix.
+    pub mix: u8
+    /// Of the transition that leaving home starts.
+    pub effect: SurfaceEffect
+}
+
+/// `tbar.EFFECT` for the main mix, or `tbar.EFFECT.MIX` with 2 to 16.
+priv fn surface_bar_target(text: str) -> Option<(u8, SurfaceEffect)> {
+    let words = std.text.split(text, ".")
+    if words[0] != "tbar" || words.len() < 2 || words.len() > 3 { return .None }
+    let .Some(effect) = SurfaceEffect.from_token(words[1]) else { return .None }
+    if words.len() == 2 { return .Some((1u8, effect)) }
+    let .Some(mix) = surface_number(words[2], 2, 16) else { return .None }
+    .Some((mix.to_u8(), effect))
+}
+
+/// A T-bar that is held in the show, by whomever.
+@derive(Eq, Show)
+pub struct SurfaceHeldBar {
+    /// Its effect and both sources: the same words for as long as it is the
+    /// same transition.
+    pub run: str
+    /// 0 is Program and 10,000 is Preview.
+    pub position: u16
+}
+
+/// One mix of the show.
+@derive(Eq, Show)
+pub struct SurfaceBar {
+    pub mix: u8
+    /// A transition runs by itself.
+    pub busy: bool = false
+    pub held: Option<SurfaceHeldBar> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum SurfaceBarChange {
+    Start(SurfaceEffect)
+    Move(u16)
+    Commit
+    Cancel
+}
+
+// ---------------------------------------------------------------- positions
+
+/// Both ends reach this far in. Many 14-bit faders never send their very last
+/// value, and a 7-bit one may spring back a step after it was pushed home.
+priv fn surface_bar_zone(top: u16) -> u16 { top / 127 }
+
+/// The end that the fader lies at: false is the bottom, true the top.
+priv fn surface_bar_end(raw: u16, top: u16) -> Option<bool> {
+    let zone = surface_bar_zone(top)
+    if raw <= zone { return .Some(false) }
+    if raw >= top - zone { .Some(true) } else { .None }
+}
+
+/// How far from home, 0 and 10,000 only at the ends.
+priv fn surface_bar_progress(raw: u16, top: u16, home: bool) -> u16 {
+    if surface_bar_end(raw, top) is .Some(end) { return if end == home { 0u16 } else { SURFACE_BAR_TOP.to_u16() } }
+    let zone = surface_bar_zone(top).to_u64()
+    let span = top.to_u64() - 2 * zone
+    let far = if home { (top - raw).to_u64() } else { raw.to_u64() }
+    let part = ((far - zone) * SURFACE_BAR_TOP + span / 2) / span
+    std.num.max(1, std.num.min(part, SURFACE_BAR_TOP - 1)).to_u16()
+}
+
+/// Where the fader has to be for a T-bar at `position`.
+priv fn surface_bar_place(position: u16, top: u16, home: bool) -> u16 {
+    let zone = surface_bar_zone(top).to_u64()
+    let span = top.to_u64() - 2 * zone
+    let part = std.num.min(position.to_u64(), SURFACE_BAR_TOP)
+    let far = (zone + (part * span + SURFACE_BAR_TOP / 2) / SURFACE_BAR_TOP).to_u16()
+    if home { top - far } else { far }
+}
+
+// -------------------------------------------------------------------- state
+
+priv struct SurfaceBarState {
+    /// Where the fader is, once this connection has said so.
+    raw: Option<u16> = .None
+    /// Where it was when the last frame decided.
+    seen: Option<u16> = .None
+    /// The end that it last lay at. Unknown counts as the bottom.
+    home: Option<bool> = .None
+    /// It lies at home, so that leaving starts a transition.
+    ready: bool = false
+    /// It moves the T-bar.
+    grip: bool = false
+    /// The transition that it moves, once the show has named it.
+    run: Option<str> = .None
+    /// Where the T-bar was before the last order, and where that put it.
+    before: u16 = 0
+    sent: u16 = 0
+    /// The end that is home once the T-bar is gone, after a take or a cancel.
+    landing: Option<bool> = .None
+}
+
+priv fn surface_bar_drop(mut b: SurfaceBarState) {
+    if b.landing is .Some(end) { b.home = .Some(end) }
+    b.ready = b.landing.is_some()
+    b.landing = .None
+    b.grip = false
+    b.run = .None
+}
+
+/// The show took no order: it holds whatever it holds.
+priv fn surface_bar_refused(mut b: SurfaceBarState) {
+    if !b.grip { return }
+    b.landing = .None
+    surface_bar_drop(mut b)
+}
+
+/// Another show: nothing that was begun in the last one goes on.
+priv fn surface_bar_reset(mut b: SurfaceBarState, top: u16) {
+    let raw = b.raw
+    let home: Option<bool> = if raw is .Some(at) { surface_bar_end(at, top) } else { .None }
+    b = SurfaceBarState { raw, seen: raw, home, ready: home.is_some() }
+}
+
+/// The first position of a connection tells where the fader lay before: one
+/// close to an end comes from there, because a fader at rest sends nothing.
+priv fn surface_bar_heard(mut b: SurfaceBarState, raw: u16, top: u16) {
+    if b.raw.is_none() {
+        let near = 3 * surface_bar_zone(top)
+        if raw <= near || raw >= top - near {
+            b.home = .Some(raw > near)
+            b.ready = true
+        }
+    }
+    b.raw = .Some(raw)
+}
+
+/// Whether the T-bar in the show is still where this fader put it. The place
+/// before counts too: the order may be on its way.
+priv fn surface_bar_ours(b: SurfaceBarState, held: SurfaceHeldBar) -> bool {
+    if b.run is .Some(run) && run != held.run { return false }
+    held.position == b.sent || held.position == b.before
+}
+
+/// The fader's place becomes the T-bar's. At an end this repeats until the
+/// T-bar is gone, so an order that got lost does not leave it hanging.
+priv fn surface_bar_follow(mut b: SurfaceBarState, raw: u16, top: u16, position: u16) -> Vec<SurfaceBarChange> {
+    let home = b.home ?? false
+    let at = surface_bar_progress(raw, top, home)
+    b.landing = .None
+    b.before = position
+    b.sent = position
+    if at == 0 {
+        b.landing = .Some(home)
+        return [SurfaceBarChange.Cancel]
+    }
+    if at.to_u64() == SURFACE_BAR_TOP {
+        b.landing = .Some(!home)
+        return [SurfaceBarChange.Commit]
+    }
+    if at == position { return [] }
+    b.sent = at
+    [SurfaceBarChange.Move(at)]
+}
+
+/// A T-bar is held that this fader does not move: it takes hold when it passes
+/// the place where that T-bar stands, and only then.
+priv fn surface_bar_meet(mut b: SurfaceBarState, before: Option<u16>, raw: u16, top: u16, held: SurfaceHeldBar) -> Vec<SurfaceBarChange> {
+    if before == .Some(raw) { return [] }
+    let home = b.home ?? false
+    let end = surface_bar_end(raw, top)
+    let at = surface_bar_place(held.position, top, home)
+    let passed = surface_near(raw, at, top) || (before is .Some(old) && ((old <= at && raw >= at) || (old >= at && raw <= at)))
+    // Lying at home it must not cancel what somebody else has just begun.
+    if !passed || end == .Some(home) {
+        b.ready = end.is_some()
+        if end.is_some() { b.home = end }
+        return []
+    }
+    b.grip = true
+    b.run = .Some(held.run.clone())
+    surface_bar_follow(mut b, raw, top, held.position)
+}
+
+priv fn surface_bar_leave(mut b: SurfaceBarState, raw: u16, top: u16, busy: bool, effect: SurfaceEffect) -> Vec<SurfaceBarChange> {
+    let end = surface_bar_end(raw, top)
+    if b.ready && !busy && b.home is .Some(home) && end != .Some(home) {
+        b.grip = true
+        b.run = .None
+        // A fast pull starts and moves, or starts and takes, in one frame.
+        let out: Vec<SurfaceBarChange> = [SurfaceBarChange.Start(effect)]
+        for change in surface_bar_follow(mut b, raw, top, 0) { out.push(change) }
+        return out
+    }
+    b.ready = end.is_some()
+    if end.is_some() { b.home = end }
+    []
+}
+
+/// What the fader does to its mix at this frame.
+priv fn surface_bar_turn(mut b: SurfaceBarState, row: SurfaceBarRow, view: SurfaceView) -> Vec<SurfaceBarChange> {
+    let .Some(raw) = b.raw else { return [] }
+    let before = b.seen
+    b.seen = .Some(raw)
+    let top = surface_top(row.control)
+    let .Some(mix) = view.bar(row.mix) else {
+        surface_bar_drop(mut b)
+        return []
+    }
+    if b.grip {
+        if mix.held is .Some(held) && surface_bar_ours(b, held) {
+            b.run = .Some(held.run.clone())
+            return surface_bar_follow(mut b, raw, top, held.position)
+        }
+        surface_bar_drop(mut b)
+    }
+    if mix.held is .Some(held) { return surface_bar_meet(mut b, before, raw, top, held) }
+    surface_bar_leave(mut b, raw, top, mix.busy, row.effect)
+}
