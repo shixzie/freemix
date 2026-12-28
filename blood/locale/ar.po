@@ -16253,9 +16253,9 @@ msgctxt "studio.85f01309f38b"
 msgid "it refused the login"
 msgstr "رفض تسجيل الدخول"
 
-msgctxt "studio.465627e945e5"
-msgid "it wants the password itself, which is never sent without TLS: turn TLS on for this source, or sign in to the server once over TLS with the same login"
-msgstr "يطلب كلمة المرور نفسها، ولا تُرسل أبدًا دون TLS. فعّل TLS لهذا المصدر، أو سجّل الدخول إلى الخادم مرة واحدة عبر TLS ببيانات الدخول نفسها"
+msgctxt "studio.4fafcf3293cb"
+msgid "its login needs TLS: turn TLS on for this source. Without TLS the password is never sent, and MySQL's digest of it only if the launch file says plain_login. MySQL may then want one sign-in over TLS after each restart"
+msgstr "يحتاج تسجيل الدخول إلى TLS. فعّل TLS لهذا المصدر. دون TLS لا تُرسل كلمة المرور أبدًا، ولا يُرسل ملخصها الذي يطلبه MySQL إلا إذا ذكر ملف التشغيل plain_login. وقد يطلب MySQL عندئذ تسجيل دخول واحدًا عبر TLS بعد كل إعادة تشغيل"
 
 msgctxt "studio.4f0e6bba0416"
 msgid "its data made the checker fail and was not read"

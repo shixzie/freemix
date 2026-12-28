@@ -129,7 +129,7 @@ priv fn peer_ask_for(max_bytes: u64, speech: PeerSpeech, peer: ProviderPeer, use
     let .Some(password) = ProviderSecrets.bearer(secret) else { fail ProviderFault.SecretUnavailable }
     ProviderPeers.query(PeerQuery { peer: peer.clone(), speech, query: SqlQuery {
         user: user.clone(), database: database.clone(), password, statement: statement.clone()
-        timeout_ms: PROVIDER_IDLE_TIMEOUT_MS, max_rows: rows, max_bytes
+        timeout_ms: PROVIDER_IDLE_TIMEOUT_MS, max_rows: rows, max_bytes, plain_login: peer.plain_login
     } })?
 }
 

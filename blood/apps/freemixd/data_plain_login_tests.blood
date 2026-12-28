@@ -1,0 +1,11 @@
+namespace freemixd_main
+
+priv const DPL_DB: str = "\"host\":\"10.0.0.5\",\"private\":true,\"user\":\"feed\",\"database\":\"show\",\"secret_env\":\"FREEMIXD_FEED_DB\",\"query\":\"SELECT name FROM game\""
+
+test "plain login: a launch file may allow MySQL's digest without TLS, and no other source knows the word" {
+    for more in ["", ",\"tls\":false", ",\"tls\":false,\"plain_login\":true", ",\"plain_login\":false"] {
+        assert dlt_problem("\"mysql\":{${DPL_DB}${more}}") == "ok"
+    }
+    assert dlt_problem("\"mysql\":{${DPL_DB},\"plain_login\":\"yes\"}") == "file FeedManifestError.Invalid"
+    assert dlt_problem("\"postgres\":{${DPL_DB},\"tls\":false,\"plain_login\":true}") == "file FeedManifestError.Invalid"
+}

@@ -119,7 +119,7 @@ priv fn agent_feed_hint(fault: str) -> str {
         "schema" => "Its columns are not as expected. Look at the columns with data.test."
         "table_limit" => "It has too many rows, columns or cells. Make it smaller."
         "login_refused" => "The server refused the login. The operator must correct the name or the secret and restart."
-        "login_needs_tls" => "The server wants the password itself, which is never sent without TLS. MySQL does so after each of its restarts. The operator must set tls for the source, or sign in to the server once over TLS with the same login."
+        "login_needs_tls" => "The login needs TLS. The operator must set tls for the source. Without TLS the password is never sent, and MySQL's digest of it only if the launch file says plain_login for the source. MySQL then wants one sign-in over TLS with the same login after each of its restarts."
         "unsupported" => "The daemon does not know this kind of content. See the list of formats."
         "checker_failed" => "The content stopped the program that tries it, so it was not used. Do not use this file."
         "checker_too_slow" => "The content took too long to try, so it was not used. Make it smaller."
