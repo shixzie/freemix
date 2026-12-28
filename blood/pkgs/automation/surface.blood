@@ -525,11 +525,7 @@ pub fn SurfaceDesk.unended(mut d: SurfaceDesk) -> Vec<u8> {
     out
 }
 
-/// What the operator did since the last frame: at most one level for each
-/// fader, and a limited number of levels and presses. A level that finds no
-/// place keeps its newest value for the next frame. With `late` set, presses
-/// are discarded because they waited too long.
-pub fn SurfaceDesk.orders(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64, late: bool) -> Vec<SurfaceOrder> {
+priv fn surface_follow_show(mut d: SurfaceDesk, view: SurfaceView) {
     if !(d.show is .Some(id) && id == view.show) {
         // What was moved for one show must not reach another.
         if d.show.is_some() {
@@ -547,6 +543,14 @@ pub fn SurfaceDesk.orders(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64, la
         }
         d.show = .Some(view.show.clone())
     }
+}
+
+/// What the operator did since the last frame: at most one level for each
+/// fader, and a limited number of levels and presses. A level that finds no
+/// place keeps its newest value for the next frame. With `late` set, presses
+/// are discarded because they waited too long.
+pub fn SurfaceDesk.orders(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64, late: bool) -> Vec<SurfaceOrder> {
+    surface_follow_show(mut d, view)
     let bars = surface_bar_orders(mut d, view, now_ms, late)
     let out: Vec<SurfaceOrder> = []
     let presses: Vec<SurfaceOrder> = []
