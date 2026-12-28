@@ -61,7 +61,10 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 } else if remote_command_line(args) is .Some(remote) {
                     provide { std.tasks.PoolTasks } { run_remote_files(remote) }
                 } else { run_cli(args) }
-                print_outcome(cli_localized(args.view_of(), outcome, tag))
+                let code = print_outcome(cli_localized(args.view_of(), outcome, tag))
+                // The answer is out: a script that calls us again need not wait for a child to read what we have written.
+                freemix.vetting.note_own_projects(|bytes| trial_project(bytes).is_some())
+                code
             }
     } }
 }

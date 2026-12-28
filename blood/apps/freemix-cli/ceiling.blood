@@ -86,6 +86,7 @@ priv fn run_ceiling(call: CeilingCli) -> CliOutcome needs { freemix.vetting.File
         freemix.persistence.save_project_at(call.path, next, done.sequence, .Some(session.revision + 1)) catch {
             e => fail CliFailure.domain(e.message())
         }
+        freemix.vetting.vet_wrote(call.path)
     }
     CliOutcome.success(ceiling_text(next))
 }

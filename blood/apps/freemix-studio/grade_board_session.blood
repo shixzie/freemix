@@ -442,6 +442,7 @@ priv fn gbs_reason(code: str, issue: str) -> str {
         "duplicate_lut_name" => "Another LUT has that name. / Otra LUT tiene ese nombre.",
         "unknown_asset" => "The project has no such file. / El proyecto no tiene ese archivo.",
         "checker_failed" | "checker_too_slow" | "checker_missing" => "The file could not be checked safely and was not loaded. / El archivo no se pudo comprobar con seguridad y no se cargó.",
+        "checker_starved" => "The computer was too busy to check the file, so it was not loaded. Try again. / El equipo estaba demasiado ocupado para comprobar el archivo y no se cargó. Repite.",
         "checker_busy" => "Too many files are being checked. Try again shortly. / Se están comprobando demasiados archivos. Repite en un momento.",
         _ => "The server refused this. Nothing was done. / El servidor lo rechazó. No se hizo nada.",
     }

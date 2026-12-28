@@ -7429,6 +7429,10 @@ msgctxt "cli.0e0ba47411eb"
 msgid "this file took the checker too long; it was not loaded"
 msgstr "استغرق فحص هذا الملف وقتًا طويلًا؛ لم يُحمَّل"
 
+msgctxt "cli.9bb1a2d23e2d"
+msgid "the checker did not get enough processor time, so the file was not loaded; try again"
+msgstr "لم يحصل الفاحص على وقت كافٍ من المعالج، فلم يُحمَّل الملف؛ حاول مرة أخرى"
+
 msgctxt "cli.55bc08f78fd7"
 msgid "too many files are being checked; try again shortly"
 msgstr "يجري فحص ملفات كثيرة؛ حاول مرة أخرى بعد قليل"
@@ -7436,6 +7440,10 @@ msgstr "يجري فحص ملفات كثيرة؛ حاول مرة أخرى بعد 
 msgctxt "cli.da178f2de180"
 msgid "the checker could not be started; the file was not loaded"
 msgstr "تعذّر تشغيل الفاحص؛ لم يُحمَّل الملف"
+
+msgctxt "cli.c53c81baa347"
+msgid "the project could not be read; it was not loaded"
+msgstr "تعذّرت قراءة المشروع؛ لم يُحمَّل"
 
 msgctxt "cli.3eec288ad147"
 msgid "LUTs of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):"

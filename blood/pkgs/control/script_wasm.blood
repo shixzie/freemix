@@ -27,6 +27,14 @@ pub struct ScriptFiles {
     priv reread_ms: Option<u64> = .None
     /// See [[ControlCore.offer_stored_module]].
     priv stored: Option<str> = .None
+    /// See [[ControlConfig.checked_modules]].
+    priv checked: Option<Vec<str>> = .None
+    /// See [[ControlConfig.damaged_modules]].
+    priv damaged: Vec<str> = []
+}
+
+fn ScriptFiles.may_read(files: ScriptFiles, sha256: str) -> bool {
+    if files.checked is .Some(known) { known.contains(sha256) } else { true }
 }
 
 /// `issue` is `script_module_missing`, `script_module_damaged` or, when the
@@ -79,7 +87,7 @@ priv fn load_script_modules(mut core: ControlCore) needs { freemix.persistence.P
 priv fn unread_module(core: ControlCore, source: str) -> Vec<u8> needs { freemix.persistence.ProjectPersistence } {
     let none: Vec<u8> = []
     let .Some(wanted) = freemix.script.wasm_reference(source) else { return move none }
-    if core.script_modules.index(wanted.sha256).is_some() { return move none }
+    if core.script_modules.index(wanted.sha256).is_some() || !core.script_files.may_read(wanted.sha256) { return move none }
     if core.script_files.lost_row(wanted.sha256) is .Some(lost) && !lost.open() { return move none }
     let .Some(root) = core.bundle_root else { return move none }
     (try freemix.persistence.ProjectPersistence.load_asset(root, wanted.sha256)).ok() ?? none
@@ -96,7 +104,9 @@ priv fn fetch_script_module(mut core: ControlCore, sha256: str) -> bool needs { 
         failures = before.failures
     }
     let found: Option<freemix.script.WasmScript> = .None
-    if core.bundle_root is .Some(root) {
+    // The first read and each later one. A module that was not checked is not read. It counts as missing, or as
+    // damaged if the host saw that, and is never tried again.
+    if core.bundle_root is .Some(root) && core.script_files.may_read(sha256) {
         // The store checks the digest of what it reads.
         match (try freemix.persistence.ProjectPersistence.load_asset(root, sha256)) {
             .Ok(bytes) => if freemix.script.load_wasm_script(bytes) is .Ok(script) { found = .Some(script.clone()) } else { lost.issue = "script_module_damaged" },
@@ -109,7 +119,7 @@ priv fn fetch_script_module(mut core: ControlCore, sha256: str) -> bool needs { 
             },
             .Err(_) => lost.issue = "script_module_damaged",
         }
-    }
+    } else if core.script_files.damaged.contains(sha256) { lost.issue = "script_module_damaged" }
     let .Some(script) = found else {
         core.script_files.lose(move lost)
         return false
@@ -241,6 +251,12 @@ priv fn take_module_piece(mut core: ControlCore, piece: freemix.protocol.ScriptM
             }
             state.source = .Some(script.manifest.clone())
             core.script_files.lost.retain { lost => lost.sha256 != script.sha256 }
+            // It came through a trial of its own, and the file has its digest.
+            if core.script_files.checked is .Some(had) && !had.contains(script.sha256) {
+                let known = had.clone()
+                known.push(script.sha256.clone())
+                core.script_files.checked = .Some(known)
+            }
             if core.script_modules.index(script.sha256).is_none() { core.script_modules.loaded.push(script.clone()) }
             // Drops the longest unused beyond the cap.
             load_script_modules(mut core)
@@ -250,11 +266,13 @@ priv fn take_module_piece(mut core: ControlCore, piece: freemix.protocol.ScriptM
 }
 
 /// Part of the module that a script of the show runs, from its stored file.
+/// One that was not checked counts as missing here too: no client gets from us what the checker never saw.
 priv fn read_module_piece(core: ControlCore, script: u64, at: u64) -> Option<freemix.protocol.ScriptModulePiece>
     needs { freemix.persistence.ProjectPersistence } {
     let show = freemix.engine.authority_show_view(core.engine)
     let .Some(index) = show.script_index(script) else { return .None }
     let .Some(wanted) = freemix.script.wasm_reference(show.scripts[index].source) else { return .None }
+    if !core.script_files.may_read(wanted.sha256) { return .None }
     let .Some(root) = core.bundle_root.clone() else { return .None }
     let .Ok(bytes) = (try freemix.persistence.ProjectPersistence.load_asset(root, wanted.sha256)) else { return .None }
     if at >= bytes.len() || bytes.len() > freemix.protocol.MAX_SCRIPT_MODULE_BYTES { return .None }
