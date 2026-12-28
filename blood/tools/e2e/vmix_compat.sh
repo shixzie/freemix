@@ -1,8 +1,8 @@
 #!/bin/sh
 # FreeMix's vMix HTTP and TCP listeners against clients that know nothing of
-# FreeMix: one in plain Python, and the vMix module of Bitfocus Companion, which
-# is fetched here at a fixed commit and runs under a fixed Node.
-# Needs freemix-vmix-probe in $FM_BIN, python3, and the network for Companion.
+# FreeMix: one in plain Python, and the vMix module of Bitfocus Companion at a fixed
+# commit, from tools/ci/peers.sh. It runs under a fixed Node, which is fetched for it.
+# Needs freemix-vmix-probe in $FM_BIN and python3. Without Companion the first client is judged alone, and the end is 77.
 # FM_VMIX_RUNS says how often in a row, three times by default.
 set -eu
 : "${FM_BIN:?}" "${FM_WORK:?}"
@@ -11,8 +11,12 @@ PROBE=""
 trap 'if [ -n "$PROBE" ]; then kill -KILL "$PROBE" 2>/dev/null || true; fi' EXIT
 trap 'exit 1' INT TERM
 [ -x "$FM_BIN/freemix-vmix-probe" ] || fail "freemix-vmix-probe is not built"
-install_tools python3 curl xz
-install_companion
+install_tools python3
+if has_peer companion ok-$MODULE; then
+    install_tools curl xz
+    install_companion
+    companion=1
+else companion=""; fi
 
 port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 runs="${FM_VMIX_RUNS:-3}"
@@ -33,7 +37,8 @@ while [ "$n" -le "$runs" ]; do
     timeout 150 python3 -I tools/e2e/vmix_client.py "$web" "$tcp" tools/e2e/vmix_functions_29.txt || fail "the Python client, run $n"
     # The places of its last connections are free again.
     sleep 0.3
-    if timeout 60 node tools/e2e/vmix_companion.mjs "$REF/module/dist" "$tcp" >"$FM_WORK/companion-$n" 2>&1; then
+    if [ -z "$companion" ]; then :
+    elif timeout 60 node tools/e2e/vmix_companion.mjs "$REF/module/dist" "$tcp" >"$FM_WORK/companion-$n" 2>&1; then
         # Without the module's own log.
         grep -E '^(PASS|LATENCY)' "$FM_WORK/companion-$n"
     else
@@ -46,4 +51,5 @@ while [ "$n" -le "$runs" ]; do
     PROBE=""
     n=$((n + 1))
 done
+[ -n "$companion" ] || { echo "PASS the Python client alone: $runs runs in a row"; want_peer companion ok-$MODULE; }
 echo "PASS vmix_compat: $runs runs in a row"

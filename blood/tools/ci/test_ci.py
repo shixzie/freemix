@@ -23,6 +23,8 @@ loader = importlib.machinery.SourceFileLoader("fmci", os.path.join(HERE, "fmci")
 fmci = importlib.util.module_from_spec(importlib.util.spec_from_loader("fmci", loader))
 loader.exec_module(fmci)
 TREE = os.path.dirname(os.path.dirname(HERE))
+sys.path.append(os.path.join(TREE, "tools/e2e"))
+import run_all  # noqa: E402
 
 
 def done(code, **more):
@@ -590,13 +592,23 @@ class Reading(unittest.TestCase):
 
 
 class Installers(unittest.TestCase):
-    """A script of tools/e2e runs on the machine of somebody who only wanted a test. It installs nothing: tools/e2e/present.sh."""
-    CALL = re.compile(r"""\b(?:apt-get|apt-cache|aptitude|debootstrap|npx|dotnet-install)\b|-m[\s"',]+(?:pip|venv|ensurepip)\b|\bpacman\s+-S|\bgo\s+install\b|\bgit\b[^|;&]*?\bclone\b|\b(?:docker|podman)\s+(?:pull|run|build)\b
-        |\b(?:apt|dnf|yum|zypper|brew|snap|pipx?[\d.]*|npm|pnpm|yarn|gem|cargo|rustup|apk|conda|uv)\b[\s"',]+(?:[^|;&]*?[\s"',])?(?:install|add|ci|update|upgrade|swap|download)\b""", re.X)
-    FETCH = re.compile(r"\b(?:curl|wget|tls_get)\b[^|;&]*https?://(?!127\.|localhost|\[::1\]|\$)")
-    # The subject of these is a package manager inside a system of their own, and none starts without FM_NETWORK=1.
-    GUESTS = {"install_smoke.sh": r'inside |debootstrap .* trixie "\$BASE" ', "systems_smoke.sh": r"quietly inside |ubuntu22\) oldest docker", "ubuntu_chromium.sh": None}
-    # A pinned archive, checked by its published sum before it is used. A new one belongs here only with such a check.
+    """A script of tools/e2e runs on the machine of somebody who only wanted a test. It installs nothing: tools/e2e/present.sh.
+    A name in a variable, or a download in Python, gets past any pattern: for those run_all.py puts traps first in PATH."""
+    CALL = re.compile(r"""\b(?:apt-get|apt-cache|aptitude|add-apt-repository|debootstrap|npx|bunx|uvx|microdnf|easy_install|nix-env|corepack|dotnet-install|rustup-init)\b
+        |-m[\s"',]*(?:pip|venv|ensurepip)\b|\bpacman\s+(?:-S|--sync)|\bgo\s+(?:install|get)\b|\bgo\s+run\s+\S*@|\bgit\b[^|;&]*?\s(?:clone|pull|fetch|submodule)\b
+        |\b(?:docker|podman)\s+(?:[^|;&]*\s)?(?:pull|run|build|create|up)\b|\bdpkg\s+(?:[^|;&]*\s)?(?:-i|--install)\b|\brpm\s+(?:-[iUF]|--install|--upgrade)
+        |\bblood\s+pkg\s+(?:fetch|add|update|lock|remove)\b|\bnpm\s+(?:[^|;&]*\s)?(?:i|x|exec)\b|\b(?:pnpm|yarn)\s+dlx\b|\bpipx\s+run\b|\bsnap\s+refresh\b|\bzypper\s+(?:[^|;&]*\s)?in\b
+        |\bsh\s+\S*ci/peers|(?<!\|)\|\s*(?:sudo\s+)?(?:ba|da)?sh\b(?!\s+-c)|\$\{?\w+\}?["']?\s+(?:-\S+\s+)*install\b
+        |\b(?:apt|dnf|yum|zypper|brew|snap|flatpak|pipx?[\d.]*|npm|pnpm|yarn|gem|cargo|rustup|apk|conda|uv)\b[\s"',]+(?:[^|;&]*?[\s"',])?(?:install|add|ci|update|upgrade|swap|download)\b""", re.X)
+    FETCH = re.compile(r"""\b(?:curl|wget|tls_get)\b[^|;&]*(?:https?://(?!127\.|localhost|\[::1\]|\$)|\s["']?\$\{?\w*(?:URL|BASE|MIRROR)\b)""")
+    SUM = re.compile(r"\bsha(?:256|512)sum\b")
+    # The subject of these is a package manager inside a system of their own, or a cache of the toolchain. None starts that without FM_NETWORK=1.
+    # What is excused is one command that begins so, and nothing else on its line.
+    ALLOWED = {"install_smoke.sh": r'(?:! *)?(?:inside|box) |debootstrap .* trixie "\$BASE" ', "systems_smoke.sh": r"(?:quietly )?(?:inside|box) |ubuntu22\) oldest docker", "ubuntu_chromium.sh": None,
+               "rebuild_compare.sh": "again blood pkg fetch "}
+    # A person starts this one, by hand on a Mac.
+    BY_HAND = {"mac_sitting.sh": "blood pkg fetch$"}
+    # Pinned archives, each checked by its published sum before it is used. A new one belongs here only with such a check.
     PINNED = {"data_lib.sh", "hls_low_latency.sh", "hls_player.sh", "srt_rendezvous.sh", "swf_reference.sh", "tls_lab.sh", "url_server.sh", "vmix_clients.sh", "vmix_lib.sh"}
 
     def lines(self, text):
@@ -604,44 +616,119 @@ class Installers(unittest.TestCase):
         text = re.sub(r"\\\n\s*", " ", text)
         return [l.strip() for l in text.split("\n") if l.strip() and not l.strip().startswith("#")]
 
+    def commands(self, line):
+        """The commands of one line, split at ; & and | where these are not quoted."""
+        return [c.strip(" {}") for c in re.findall(r"""(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|\d?>&\d?|[^"';&|\\]|["'])+""", line)]
+
     def scripts(self):
         folder = os.path.join(TREE, "tools/e2e")
         for at, _, names in os.walk(folder):
             for name in sorted(names):
-                if name.endswith((".sh", ".py")):
+                if name.endswith((".sh", ".py", ".mjs", ".cjs", ".js")):
                     with open(os.path.join(at, name), encoding="utf-8") as file:
                         yield os.path.relpath(os.path.join(at, name), folder), file.read()
+
+    def calls(self, name, text):
+        """The lines that install something, as a script of this name."""
+        found, excused = [], self.ALLOWED.get(name) or self.BY_HAND.get(name)
+        if name == "run_all.py":    # the names of the traps
+            text = re.sub(r"(?ms)^REFUSED = .*?^def ", "def ", text)
+        if name == "ubuntu_chromium.sh":    # what the guest runs itself
+            text = re.sub(r"(?ms)<<'I'\n.*?^I$", "", text)
+        for line in self.lines(text):
+            line = re.sub(r"""\b(?:lacks|want)_packages\b[^|;&]*|echo "NEEDS [^"]*"|\b(?:fail|pass) "[^"$]*\"""", "", line)
+            if self.CALL.search(line):
+                rest = [c for c in self.commands(line) if self.CALL.search(c)] or [line]
+                if not excused or not all(re.match(excused, c) for c in rest):
+                    found.append("%s: %s" % (name, line[:160]))
+        return found
 
     def test_no_script_installs_anything(self):
         found, seen = [], 0
         for name, text in self.scripts():
             seen += 1
-            if name in self.GUESTS:
+            if name in self.ALLOWED:
                 self.assertRegex(text, r"(?m)^asks_network ", name)
-                if self.GUESTS[name] is None:   # what the guest runs itself
-                    text = re.sub(r"(?ms)<<'I'\n.*?^I$", "", text)
-            for line in self.lines(text):
-                line = re.sub(r"\b(?:lacks|want)_packages\b[^|;&]*", "", line)
-                if self.CALL.search(line) and not (self.GUESTS.get(name) and re.match(self.GUESTS[name], line)):
-                    found.append("%s: %s" % (name, line[:160]))
+            found += self.calls(name, text)
         self.assertGreater(seen, 300)
         self.assertEqual(found, [], "tools/e2e/present.sh has what to write in their place")
 
+    def test_what_is_excused_is_one_command_and_not_its_line(self):
+        for name, line in (("install_smoke.sh", "inside apt-get install -y ffmpeg"), ("install_smoke.sh", 'inside "apt-get update && apt-get install x" >y 2>&1 || fail "x"'),
+                           ("rebuild_compare.sh", 'again blood pkg fetch >"$FM_WORK/fetch" 2>&1 || fail "x"'), ("mac_sitting.sh", "blood pkg fetch")):
+            self.assertEqual(self.calls(name, line), [], line)
+        for name, line in (("install_smoke.sh", "inside true; apt-get install -y x"), ("install_smoke.sh", "inside apt-get install -y x && apt-get install y"), ("rebuild_compare.sh", "blood pkg fetch"),
+                           ("other.sh", "inside apt-get install x"), ("other.sh", "sudo -n apt install x"), ("other.sh", "npm i x"), ("other.sh", "blood pkg fetch"), ("other.mjs", 'execSync("npm install x")')):
+            self.assertEqual(len(self.calls(name, line)), 1, line)
+
     def test_only_the_known_scripts_fetch_an_archive_and_each_checks_its_sum(self):
-        fetching = {name: text for name, text in self.scripts() if name not in self.GUESTS and any(self.FETCH.search(l) for l in self.lines(text))}
+        fetching = {}
+        for name, text in self.scripts():
+            count = sum(len(self.FETCH.findall(l)) for l in self.lines(text)) if name not in self.ALLOWED else 0
+            if count:
+                fetching[name] = count
+                self.assertGreaterEqual(sum(bool(self.SUM.search(l)) for l in self.lines(text)), count, "%s: a sum for each download" % name)
         self.assertEqual(set(fetching), self.PINNED)
-        for name, text in fetching.items():
-            self.assertRegex(text, r"sha(?:256|512)sum", name)
 
     def test_an_installer_call_is_recognised(self):
         for line in ("apt-get -o DPkg::Lock::Timeout=180 install -y -qq chromium", "[ -x /bin/x ] || { apt update && apt install -y x; }", "sudo dnf -y install rpm", "snap install chromium", "pacman -Syu ffmpeg",
                      "python3 -m pip install -q mido", '"$D/bin/pip" install x', "pip3 install x", 'subprocess.run(["pip", "install", "x"])', '[sys.executable, "-m", "pip", "install", "x"]', "npm install --silent x",
-                     "npx asc", "git clone -q https://x.example/y", 'git -C "$D" clone x', "cargo install x", "go install x@latest", "docker run x", "brew install x", "bash dotnet-install.sh", "debootstrap trixie x"):
+                     "npx asc", "git clone -q https://x.example/y", 'git -C "$D" clone x', "cargo install x", "go install x@latest", "docker run x", "brew install x", "bash dotnet-install.sh", "debootstrap trixie x",
+                     "A=apt; $A install -y x", '"$PM" install x', "npm i x", "npm exec x", "bunx x", "uvx x", "pipx run x", "python3 -mpip install x", "flatpak install x", "snap refresh x", "dpkg -i x.deb",
+                     "dpkg --force-confold -i x.deb", "rpm -i x.rpm", "rpm -Uvh x.rpm", "zypper in x", "zypper -n in x", "pacman --sync x", "go run x@latest", "go get x", "git pull", "git fetch https://x.example/y",
+                     "git submodule update --init", "blood pkg fetch", "docker compose up -d", "docker create x", "podman build .", 'curl "$X" | sh', "curl -s x | sudo bash", "sh tools/ci/peers.sh mcp"):
             self.assertRegex(line, self.CALL)
-        for line in ("install -d -m 700 x", "install_desktop dbus pipewire", "web_install ip iproute2", 'pass "dnf installs the package"', "git describe --tags", "go on until the add button", "systemd-run --pipe x", "ip addr add 10.0.0.1/8 dev lo"):
+        for line in ("install -d -m 700 x", "install_desktop dbus pipewire", "web_install ip iproute2", 'pass "dnf installs the package"', "git describe --tags", "go on until the add button", "systemd-run --pipe x", "ip addr add 10.0.0.1/8 dev lo",
+                     "[ -x ltcgen ] || sh tools/e2e/ltc_tools.sh || exit $?", "dpkg-query -W -f x", "dpkg -s x", "rpm -qp --requires x.rpm", "rpm -K x.rpm", "dpkg-deb -x x.deb y", "x | sh -c y"):
             self.assertNotRegex(line, self.CALL)
-        self.assertRegex('curl -sfL -o x "https://example.org/x"', self.FETCH)
+        for line in ('curl -sfL -o x "https://example.org/x"', 'curl -o x "$URL"', "wget $MODULE_URL"):
+            self.assertRegex(line, self.FETCH)
         self.assertNotRegex('curl -s "http://127.0.0.1:80/x"', self.FETCH)
+
+
+class Traps(unittest.TestCase):
+    """run_all.py: an installer that a script starts by any spelling fails the run."""
+
+    def run_script(self, body, **env):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "tools/e2e"))
+            with open(os.path.join(root, "tools/e2e/x.sh"), "w", encoding="utf-8") as file:
+                file.write(body)
+            row = dict(script="x.sh", executables="-", why="", kind="check")
+            out = os.path.join(root, "out")
+            os.makedirs(os.path.join(out, "logs"))
+            clean = {k: v for k, v in os.environ.items() if k != "FM_NETWORK"}
+            with mock.patch.object(run_all, "ROOT", root), mock.patch.object(run_all, "busy", return_value=0), mock.patch.object(run_all, "sweep", return_value=[]), mock.patch.dict(os.environ, dict(clean, **env), clear=True):
+                return run_all.run(row, out, root, 60, False)
+
+    def test_a_call_fails_the_run_however_it_is_spelled_and_whatever_the_script_says(self):
+        for body in ("A=apt; $A install -y x || true\necho PASS x\n", "apt-get -qq install x >/dev/null 2>&1\necho NEEDS x; exit 77\n", "sh -c 'npm i x' || echo PASS x\n", "python3 -c 'import subprocess; subprocess.run([\"snap\", \"install\", \"x\"])'; echo PASS x\n"):
+            said = self.run_script(body)
+            self.assertEqual(said["result"], "FAIL", body)
+            self.assertIn("it called an installer: ", said["reason"])
+
+    @unittest.skipUnless(shutil.which("git"), "no git")
+    def test_git_works_but_for_what_it_fetches(self):
+        self.assertEqual(self.run_script("git --version && echo PASS x\n")["result"], "PASS")
+        self.assertIn("git clone y", self.run_script("git clone y; echo PASS x\n")["reason"])
+
+    def test_only_a_script_that_asks_may_install_and_only_when_a_person_allows_it(self):
+        asks = '# asks_network\n. "$TREE/tools/e2e/present.sh"\nasks_network "x"\ncase "$PATH" in */traps:*) echo FAIL; exit 1 ;; esac\necho PASS x\n'
+        self.assertEqual(self.run_script(asks, TREE=TREE, FM_NETWORK="1")["result"], "PASS")
+        self.assertEqual(self.run_script(asks, TREE=TREE)["result"], "SKIP")
+        self.assertEqual(self.run_script("# asks_network x\napt install x; echo PASS x\n", FM_NETWORK="1")["result"], "FAIL")
+
+    def test_a_folder_that_others_may_write_is_not_run(self):
+        with tempfile.TemporaryDirectory() as peers:
+            os.makedirs(os.path.join(peers, "a/b"))
+            ask = lambda: subprocess.run(["sh", "-c", '. tools/e2e/present.sh; want_peer a b; echo there'], cwd=TREE, env=dict(os.environ, FM_PEERS=peers), capture_output=True, text=True)
+            self.assertEqual((ask().returncode, ask().stdout), (0, "there\n"))
+            for folder in (peers, os.path.join(peers, "a")):
+                os.chmod(folder, 0o777)
+                said = ask()
+                self.assertEqual(said.returncode, 77, said.stderr)
+                self.assertIn("NEEDS %s to belong to root or to this user" % folder, said.stdout)
+                os.chmod(folder, 0o700)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""The runs behind vmix_daemon.sh. Usage: vmix_daemon.py COMPANION_DIST RUNS."""
+"""The runs behind vmix_daemon.sh. Usage: vmix_daemon.py COMPANION_DIST RUNS. An empty COMPANION_DIST leaves Companion out."""
 import collections, glob, json, os, re, secrets, signal, socket, subprocess, sys, threading, time, urllib.request
 import xml.etree.ElementTree as ET
 
@@ -319,8 +319,9 @@ def restarted(daemon):
     line.ask("TALLY", b"TALLY OK 00120\r\n")
     line.sock.close()
     time.sleep(0.1)
-    app, log = companion(daemon.tcp, "follow", "3", "4")
-    until("Companion before the restart", lambda: "READY" in heard(log))
+    if DIST:
+        app, log = companion(daemon.tcp, "follow", "3", "4")
+        until("Companion before the restart", lambda: "READY" in heard(log))
     crowd = [Follower(b"TALLY OK 00120\r\n") for _ in range(PLACES - 3)]
     for one in crowd:
         one.start()
@@ -333,11 +334,16 @@ def restarted(daemon):
         one.join(30)
     states = collections.Counter((one.tally, one.why) for one in crowd)
     check(states == {(b"TALLY OK 00120\r\n", ""): len(crowd)}, "every client is back with the saved state", states)
-    companion_done(app, log, 60)
-    # Its direct cut to input 1, which leaves Preview alone, reaches the new subscriptions as well.
+    if DIST:
+        companion_done(app, log, 60)
+    else:
+        line = Line()
+        line.ask("FUNCTION CutDirect Input=1", DONE)
+        line.sock.close()
+    # This direct cut to input 1, which leaves Preview alone, reaches the new subscriptions as well.
     after = collections.Counter(one.line.until(b"TALLY OK 10020\r\n")[-1] for one in crowd)
     root = vmix.state(OPERATOR)
-    check(sum(after.values()) == len(crowd) and root.findtext("active") == "1", "Companion's cut after the restart", root.findtext("active"))
+    check(sum(after.values()) == len(crowd) and root.findtext("active") == "1", "the direct cut after the restart", root.findtext("active"))
     for one in crowd:
         one.line.sock.close()
     passed(f"restart: exit 0 after {took:.2f} s at revision {saved}, on the same ports again {ready:.2f} s after its start; {len(crowd)} clients saw the close, "
@@ -453,12 +459,14 @@ def run(number):
     ungranted(daemon)
     recorded(daemon)
     time.sleep(0.3)
-    app, log = companion(daemon.tcp, "daemon")
-    companion_done(app, log, 60)
-    time.sleep(0.3)
+    if DIST:
+        app, log = companion(daemon.tcp, "daemon")
+        companion_done(app, log, 60)
+        time.sleep(0.3)
     restarted(daemon)
-    time.sleep(0.3)
-    full(daemon)
+    if DIST:
+        time.sleep(0.3)
+        full(daemon)
     daemon.stop()
     daemon.start("--vmix-tcp-role", "operator+graphics")
     granted(daemon)
@@ -473,7 +481,7 @@ try:
     misused()
     for number in range(1, RUNS + 1):
         run(number)
-    print(f"PASS vmix_daemon: {RUNS} runs in a row")
+    print(f"PASS vmix_daemon: {RUNS} runs in a row" if DIST else f"PASS all but Companion: {RUNS} runs in a row", flush=True)
 finally:
     for p in RUNNING:
         if p.poll() is None:

@@ -27,6 +27,7 @@ omt_tools() {
 }
 
 omt_build() {
+    trust_folder "$REF"; trust_folder "$DOTNET_ROOT"
     [ -e "$REF/done" ] || lacks_peer omt "$REF"
     echo "PASS reference peer (built before)"
 }

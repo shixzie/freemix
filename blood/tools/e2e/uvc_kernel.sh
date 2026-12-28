@@ -10,6 +10,7 @@ command -v qemu-system-x86_64 >/dev/null 2>&1 && command -v socat >/dev/null 2>&
     lacks_packages qemu-system-x86 socat v4l-utils busybox-static cpio kmod xz-utils
 need python3 ffmpeg curl
 K="${FM_KERNEL_DIR:-/var/tmp/fm-guest-kernel}"
+trust_folder "$K"
 [ -s "$K/ok" ] || lacks_peer guest-kernel "a kernel in $K"
 V=$(cat "$K/ok"); echo "VERSIONS kernel $V, $(qemu-system-x86_64 --version | head -1)"
 for m in vivid uvcvideo vhci-hcd 9p; do modprobe -d "$K" -S "$V" --show-depends "$m" >/dev/null 2>&1 || fail "this kernel has no $m"; done

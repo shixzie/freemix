@@ -2,6 +2,9 @@
 
 A new image is a new number, a line here and new lock files, reviewed like code. An image is never changed in place.
 
+## 7 (not built yet)
+- `apt-get install` of something that is not here always fails. Before, it did only with `FM_IMAGE_STRICT=1`. That variable means nothing any more, but `onhost.py` goes on giving it while image 6 is in use.
+
 ## 6 (26 Dec 2026)
 - Blood 0.0.23, by checksum, is the only version. A tree that pins another one is an error; `blood` downloads nothing by itself (`BLOOD_TOOLCHAIN_AUTO=0`).
 - The packages of `package.lock` are in the image; when the tree has a newer lock file, only what is new is fetched. A job server and a CI run copy them into the slot's cache folder (`BLOOD_CACHE_DIR`, `v1/pkgs`) when it has none, and

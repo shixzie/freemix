@@ -14,7 +14,7 @@ RUNS="${FM_RUNS:-1}"
 BASE="$FM_WORK/base"
 . tools/e2e/box_lib.sh
 # ---- A Debian of its own, with what the package depends on and nothing of FreeMix.
-debootstrap --variant=minbase --include=systemd,systemd-sysv,dbus,libpam-systemd,ca-certificates trixie "$BASE" http://deb.debian.org/debian >"$FM_WORK/debootstrap" 2>&1 || { tail -5 "$FM_WORK/debootstrap"; fail "debootstrap"; }
+debootstrap --variant=minbase --include=systemd,systemd-sysv,dbus,libpam-systemd,ca-certificates trixie "$BASE" http://deb.debian.org/debian >"$FM_WORK/base.log" 2>&1 || { tail -5 "$FM_WORK/base.log"; fail "debootstrap"; }
 # Without the services of a running system, as in an image build.
 printf '#!/bin/sh\nexit 101\n' >"$BASE/usr/sbin/policy-rc.d"
 chmod 755 "$BASE/usr/sbin/policy-rc.d"

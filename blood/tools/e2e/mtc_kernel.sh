@@ -18,6 +18,7 @@ MTC_TOOLS=${MTC_TOOLS:-/root/mtc-tools/lib}
 [ -d "$MTC_TOOLS/rtmidi" ] || lacks_peer mtc-tools "python-rtmidi in $MTC_TOOLS"
 
 K="${FM_KERNEL_DIR:-/var/tmp/fm-guest-kernel}"
+trust_folder "$K"
 [ -s "$K/ok" ] || lacks_peer guest-kernel "a kernel in $K"
 V=$(cat "$K/ok")
 echo "VERSIONS kernel $V, $(qemu-system-x86_64 --version | head -1)"

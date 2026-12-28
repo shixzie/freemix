@@ -11,6 +11,7 @@
 . tools/e2e/lib.sh
 need python3 ffmpeg ffprobe setsid taskset
 HOME_OF="${PERF_DIR:-/var/tmp/fm-perf}"
+trust_folder "$HOME_OF"
 if [ -n "${PERF_POLL:-}" ]; then
     cat "$HOME_OF/log" 2>/dev/null || true
     [ -e "$HOME_OF/running" ] && kill -0 "$(cat "$HOME_OF/running")" 2>/dev/null && echo "still running" || echo "ended"

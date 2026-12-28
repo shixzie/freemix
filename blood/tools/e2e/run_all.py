@@ -126,6 +126,41 @@ def reason_of(text):
     return lines[-1][:220] if lines else "no output"
 
 
+# These only fetch and install: tools/e2e/present.sh. The other three are refused such a call and do the rest of their work.
+REFUSED = ("apt apt-get apt-cache aptitude dnf yum microdnf zypper pacman apk brew snap flatpak npm npx pnpm yarn bunx uv uvx pip pip3 pipx gem cargo rustup go conda "
+           "docker podman debootstrap").split()
+PARTLY = {"git": "clone | fetch | pull | submodule", "dpkg": "-i | --install", "rpm": "-i* | -U* | -F* | --install | --upgrade"}
+
+
+def traps(folder):
+    """A folder that goes first in PATH. Every installer in it writes down its call and fails."""
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder)
+    called = os.path.join(folder, "called")
+    open(called, "w").close()
+    os.chmod(called, 0o666)
+    for name in REFUSED + sorted(PARTLY):
+        refuse = "{ echo \"%s $*\" >>'%s'; echo \"INSTALLER REFUSED: %s $*\" >&2; exit 99; }" % (name, called, name)
+        if name in PARTLY:
+            real = shutil.which(name)
+            if not real:
+                continue
+            body = "for word in \"$@\"; do case \"$word\" in %s) %s ;; esac; done\nexec '%s' \"$@\"\n" % (PARTLY[name], refuse, real)
+        else:
+            body = refuse + "\n"
+        path = os.path.join(folder, name)
+        with open(path, "w", encoding="utf-8") as file:
+            file.write("#!/bin/sh\n" + body)
+        os.chmod(path, 0o755)
+    return called
+
+
+def may_install(script):
+    """The few that say so in their text, and only when a person has allowed it."""
+    with open(os.path.join(ROOT, "tools/e2e", file_of(script)), encoding="utf-8") as file:
+        return os.environ.get("FM_NETWORK") == "1" and bool(re.search(r"^[^#\n]*\basks_network ", file.read(), re.M))
+
+
 def run(row, out, bin_dir, limit, keep):
     name = row["script"]
     short = re.sub(r"[^A-Za-z0-9_]+", "-", name.replace(".sh", "", 1))
@@ -146,7 +181,11 @@ def run(row, out, bin_dir, limit, keep):
     work = os.path.join(out, "work", short)
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(work)
-    env = dict(os.environ, FM_BIN=bin_dir, FM_WORK=work)
+    env, called = dict(os.environ, FM_BIN=bin_dir, FM_WORK=work), ""
+    if not may_install(name):
+        called = traps(os.path.join(out, "traps"))
+        # pip is also reached as a module of Python: then it finds no index.
+        env.update(PATH=os.path.dirname(called) + os.pathsep + env.get("PATH", os.defpath), PIP_NO_INDEX="1", PIP_REQUIRE_VIRTUALENV="1")
     begin, why = time.time(), ""
     with open(log, "wb") as file:
         child = subprocess.Popen(["sh", "tools/e2e/" + file_of(name)] + name.split()[1:], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
@@ -165,7 +204,8 @@ def run(row, out, bin_dir, limit, keep):
             code = -1
     result["seconds"] = round(time.time() - begin, 1)
     left = sweep(work)
-    text = open(log, encoding="utf-8", errors="replace").read()
+    with open(log, encoding="utf-8", errors="replace") as file:
+        text = file.read()
     result["passes"] = len(re.findall(r"^PASS\b", text, re.M))
     notes = []
     if code == 0 and row["kind"] == "check" and result["passes"] == 0 and not re.search(r"\bok\b|^PASS|same ", text, re.M | re.I):
@@ -173,6 +213,13 @@ def run(row, out, bin_dir, limit, keep):
     if left:
         notes.append("left running: " + "; ".join(sorted({c for _, c in left}))[:160])
     result["result"] = "PASS" if code == 0 else "FAIL"
+    calls = []
+    if called:
+        with open(called, encoding="utf-8", errors="replace") as file:
+            calls = file.read().splitlines()
+    if calls:
+        result["result"], result["reason"] = "FAIL", "; ".join(["it called an installer: " + calls[0][:200]] + notes)
+        return result
     # A script that finds this machine lacks something says "NEEDS what" and ends with 77. Neither alone is enough.
     lacks = re.findall(r"^NEEDS (.+)$", text, re.M)
     if code == NEEDS and lacks:

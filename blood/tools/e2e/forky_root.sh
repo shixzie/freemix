@@ -3,6 +3,7 @@
 . tools/e2e/present.sh
 if [ -z "${FM_INSIDE:-}" ]; then
     ROOT_SUITE=${ROOT_SUITE:-forky}; ROOT=/var/tmp/fm-$ROOT_SUITE
+    trust_folder "$ROOT"
     if [ ! -e "$ROOT/ready" ]; then
         lacks_peer "root-$ROOT_SUITE" "$ROOT"
     fi

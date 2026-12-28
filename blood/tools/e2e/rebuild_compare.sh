@@ -3,7 +3,7 @@
 # (or beside FM_BIN), which package_linux.sh made. It builds in another folder, with an empty
 # cache, another home, time zone, language and number of jobs: none of these may be in a program.
 # FM_ONLY="NAME NAME" limits it to those programs, and then the packages are not compared.
-# Needs blood, clang and the network, for the toolchain packages that package.lock names.
+# Needs blood, clang and, with FM_NETWORK=1, the network, for the toolchain packages that package.lock names.
 . tools/e2e/lib.sh
 need_x86 "tools/package/build.sh builds for x86-64-v3 only"
 need blood clang ld.lld python3 sha256sum tar xz
@@ -20,6 +20,7 @@ tar --exclude=./.blood --exclude=./dist -cf - . | tar -xf - -C "$SOURCE"
 JOBS="${FM_OTHER_JOBS:-3}"
 # A flag in the environment must not get in either.
 again() { (cd "$SOURCE" && env HOME="$FM_WORK/home" XDG_CACHE_HOME="$FM_WORK/home/cache" TZ=Pacific/Kiritimati LC_ALL=C BLOOD_JOBS="$JOBS" LDFLAGS=-Wl,-z,pack-relative-relocs BLOOD_CPU=x86-64-v2 PATH="$(dirname "$(readlink -f "$(command -v blood)")"):$PATH" "$@"); }
+asks_network "the toolchain packages of package.lock, into an empty cache"
 again blood pkg fetch >"$FM_WORK/fetch" 2>&1 || { tail "$FM_WORK/fetch"; fail "the toolchain packages cannot be fetched"; }
 [ -d "$FM_WORK/home/cache" ] || fail "the build does not use the empty cache"
 echo "compiler: $(blood --version | head -1); $(clang --version | head -1); $JOBS jobs"
