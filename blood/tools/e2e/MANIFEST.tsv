@@ -265,7 +265,7 @@ web_guidance_more.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	RC-018	
 web_inputs.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	RC-007	web	check	chromium
 web_presenter.sh	freemixd,freemix-cli,freemix-web-probe	chromium,libreoffice-impress	900	IN-014	web	check	chromium
 web_room_camera.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	IN-028,RC-007	web	check	chromium
-zoom_chat.sh	freemixd,freemix-cli	-	900	GX-004	data-feeds	check	-
+zoom_chat.sh	freemixd,freemix-cli	-	900	GX-004,GX-010	data-feeds	check	-
 relay_lossy.sh	-	-	900	IN-012	capture-node	check	-
 # stream_blocked.sh asks for less than 1 ms a frame for a blocked receiver. It cost 3.1 ms at p50 on 24 December 2026, before a stalled pipe lost its extra time; no run since then is recorded.
 stream_blocked.sh	freemixd,freemix-cli	mediamtx,nginx,srt-tools	900	OR-005,OR-006	outputs	check	quiet
