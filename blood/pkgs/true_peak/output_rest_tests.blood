@@ -1,0 +1,30 @@
+namespace freemix.true_peak
+
+test "output limiter: without a ceiling whole blocks give what single frames give, also when one is set later" {
+    for (channels, limited) in [(1u64, 1u64), (2, 2), (6, 2)] {
+        let seed: u64 = 5
+        let whole = OutputLimiter.new(.None, channels, limited)
+        let single = OutputLimiter.new(.None, channels, limited)
+        let ceilings: Vec<Option<f64>> = [.None, .Some(-6.0), .None, .None, .Some(-1.0), .None]
+        for ceiling in ceilings {
+            whole.set_ceiling(ceiling)
+            single.set_ceiling(ceiling)
+            // Longer than a glide and the release after it, so that both come to rest.
+            for size in [73u64, 1, 800, 74, 1_920, 60_000, 72, 1_601, 480] {
+                let x: Vec<f32> = []
+                for _ in 0..size * channels { x.push((ol_next(mut seed) * 1.8).to_f32()) }
+                if ceiling.is_none() && size == 800 { x[7] = std.f32.from_bits(0x7fc00000) }
+                let a: Vec<f32> = []
+                let b: Vec<f32> = []
+                let same = true
+                whole.process(x, mut a)
+                assert a.len() == x.len()
+                for f in 0..size {
+                    single.process(x[f * channels..(f + 1) * channels], mut b)
+                    for c in 0..channels { if b[c].to_bits() != a[f * channels + c].to_bits() { same = false } }
+                }
+                assert same
+            }
+        }
+    }
+}

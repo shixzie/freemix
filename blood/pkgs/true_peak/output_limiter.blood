@@ -181,12 +181,41 @@ priv fn limiter_step(mut l: OutputLimiter, peak: f64) {
     l.calm = if l.gain < 1.0 { 0 } else { l.calm + 1 }
 }
 
+/// `process` for a block at least as long as the delay while `limiter_rests`, which nothing in a block can end:
+/// the same samples, and the same state for what comes later, at the price of a copy.
+priv fn limiter_wait(mut l: OutputLimiter, block: [f32], mut out: Vec<f32>) {
+    let frames = block.len() / l.channels
+    let first = l.held_at * l.channels
+    for v in l.held[first..] { out.push(v) }
+    for v in l.held[0..first] { out.push(v) }
+    let kept = OUTPUT_LIMITER_DELAY * l.channels
+    let gone = frames * l.channels - kept
+    for v in block[0..gone] { out.push(v) }
+    for i in 0..kept { l.held[i] = block[gone + i] }
+    l.held_at = 0
+    // A ceiling that is set later begins with the sound before it.
+    for c in 0..l.limited {
+        let base = c * 2 * TRUE_PEAK_TAPS
+        for k in 0..TRUE_PEAK_TAPS {
+            let v = block[(frames - TRUE_PEAK_TAPS + k) * l.channels + c]
+            let x: f32 = if freemix.types.f32_is_finite(v) { v } else { 0.0f32 }
+            let at = (l.at + k) % TRUE_PEAK_TAPS
+            l.history[base + at] = x
+            l.history[base + at + TRUE_PEAK_TAPS] = x
+        }
+    }
+}
+
 /// Interleaved frames in, as many out, OUTPUT_LIMITER_DELAY later. What is no number counts as silence.
 pub fn OutputLimiter.process(mut l: OutputLimiter, block: [f32], mut out: Vec<f32>) {
     out.clear()
     out.reserve(block.len())
     let frames = block.len() / l.channels
     let open = l.ceiling == LIMITER_NONE
+    if open && frames >= OUTPUT_LIMITER_DELAY && limiter_rests(l) {
+        limiter_wait(mut l, block, mut out)
+        return
+    }
     for f in 0..frames {
         let frame = block[f * l.channels..(f + 1) * l.channels]
         let rests = open && limiter_rests(l)
