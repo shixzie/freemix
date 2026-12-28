@@ -5546,6 +5546,9 @@ implementation). Each part adds its sentence here when it lands.
   carry the overlay `channel` it changes, and each previewed picture says
   with `black` whether Program is black or on its way there. A saved shortcut
   still holds no wait: a timed sequence is a cue or a script.
+  A build from before this addition cannot read a snapshot that contains one
+  of the new steps, so it cannot connect to such a show, although it says
+  2.201 too.
 - A saved or wire scene layer can carry `modulation`, edited with
   `WireLayerChange.Modulation { settings }` (null clears it) and returned
   in scene order as optional `modulations` entries with `layer` and
