@@ -18,7 +18,7 @@ test "web room: an open page learns of edited project guides and asks for their 
             assert after.shape == before.shape
             let html = page_text(server, "/room", jar)
             assert html.contains("background:var(--room-guides,") && html.contains("if(root.dataset.guides!==s.guides)")
-            assert html.contains("setProperty('--room-guides',\"url('/monitor/room-guides?at=\"+s.at+\"')\")")
+            assert html.contains("url='/monitor/room-guides?at='+s.at") && html.contains("setProperty('--room-guides',\"url('\"+url+\"')\")")
         } } }
     }
 }

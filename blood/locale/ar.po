@@ -36504,3 +36504,11 @@ msgstr "أحد مربعات الأدلّة فارغ أو خارج الصورة �
 msgctxt "studio.2288393f9d6e"
 msgid "These guides are already set."
 msgstr "هذه الأدلّة مطبّقة بالفعل."
+
+msgctxt "cli.cdebc54c5e44"
+msgid "Guides set replaces all of them, also what another operator has just set. With --expect-revision N it is"
+msgstr "يستبدل Guides set كل خطوط الإرشاد، حتى ما ضبطه مشغّل آخر للتو. ومع --expect-revision N"
+
+msgctxt "cli.725ed2e1a36a"
+msgid "refused if the show has changed since revision N of guides list."
+msgstr "يُرفض الأمر إذا تغيّر العرض منذ المراجعة N التي أظهرها guides list."
