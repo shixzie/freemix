@@ -61,8 +61,7 @@ pub service GpioLamps {
 pub layer GpioLamps.Linux: GpioLamps needs { LinuxDeviceSys } {
     fn claim(bank: GpioBank) -> Option<i32> {
         if !(std.os.target() is .Linux) { return .None }
-        // O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
-        let chip = linux_device_open("/dev/gpiochip${bank.number}", 0x000a_0800) catch { _ => return .None }
+        let chip = linux_node_open("/dev/gpiochip${bank.number}", std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC) catch { _ => return .None }
         defer { let _ = LinuxDeviceSys.vls_close(chip) }
         let info: [u8; 68] = [0u8; 68]
         linux_device_request(chip, GPIO_INFO, mut info) catch { _ => return .None }

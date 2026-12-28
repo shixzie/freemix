@@ -235,6 +235,7 @@ State on 24 December, 18:50Z. "Commit" is what the message of `195882b6` names a
 | The slide converter has the network where the system forbids namespaces, as Ubuntu 24.04 does by default | `g3-stats`, seen on Ubuntu 24.04.5 | open; LibreOffice's own settings remain, and `doctor` says so |
 | `--vmix-files DIR`: any local process may create files there without limit | `g3-stats` | open, read in the source |
 | One router's colleagues share five wrong tokens a minute | `g3-stats` | open by design |
+| On Linux arm64 a symbolic link was followed where three places mean to refuse it: a numbered camera node, a GPIO chip (`pkgs/devices`) and the effect file that `freemix-fx-host` pins. They passed the x86-64 number of `O_NOFOLLOW`, which is `O_LARGEFILE` on arm64. So since the places were written (`ef762fb35`, 28 December); x86-64 was never affected. No way to use it is known: only root can put a link into `/dev`, the chip's label and the camera's identity are compared afterwards, and so is the resolved path of the effect | reading, `arm64-abi` | **closed** in the tree: the number is taken for the processor that runs. Tests plant a link and see the refusal: `pkgs/devices/linux_device_tests.blood`, `apps/freemix-fx-host/pinned_tests.blood` |
 | Tokens as arguments are visible in `ps` | `g3-stats` | open by design, with a warning |
 
 ## 9. Never reviewed or tried

@@ -1,0 +1,36 @@
+namespace freemix.devices
+
+test "linux devices: a link in the place of a device node is refused, and the node itself opens" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, LinuxDeviceSys } {
+        let tmp = std.test.TempDir.with_prefix("fmnode")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let link = "${std.test.TempDir.path(tmp)}/video0"
+        std.sys.Fs.symlink("/dev/null", link)?
+        let way = std.os.O_RDWR | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+        let node = linux_node_open("/dev/null", way)?
+        assert LinuxDeviceSys.vls_close(node) == 0
+        // The link is good: whoever may follow it gets the device.
+        let followed = linux_device_open(link, way)?
+        assert LinuxDeviceSys.vls_close(followed) == 0
+        let got = try linux_node_open(link, way)
+        assert got is .Err(std.os.Errno { code }) && code == std.os.ELOOP
+    }
+}
+
+// The offsets are the same on x86-64 and AArch64: `struct stat` is 144 bytes on one and 128 on the
+// other, with the mode at byte 24 or 16, but `st_size` is at byte 48 on both (<bits/struct_stat.h>).
+test "linux devices: the size of a shared file and the bytes in a pipe are read where this kernel puts them" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.sys.ProcSys, PipewireSys, std.mem.Arena } {
+        let memory = pwt_memory(70_001)
+        defer pipewire_close(memory)
+        let stat: [u64; 32] = [0u64; 32]
+        let _ = PipewireSys.pws_stat(memory, mut stat)?
+        assert stat[6] == 70_001 && std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("/proc/self/fd/${memory}"))?.len == stat[6]
+        let pair: std.sys.PipePair = std.sys.PipePair { read: -1, write: -1 }
+        let _ = std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC)?
+        defer { pipewire_close(pair.read); pipewire_close(pair.write) }
+        assert pipewire_waiting(pair.read) == 0 && pipewire_write(pair.write, [1u8, 2, 3, 4, 5])? == 5 && pipewire_waiting(pair.read) == 5
+    }
+}
