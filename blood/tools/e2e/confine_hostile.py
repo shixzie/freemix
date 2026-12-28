@@ -3,6 +3,8 @@ import ctypes, json, os, shutil, socket, struct, subprocess, sys
 
 PROBE, WORK = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 NOBODY = 65534
+ARM = os.uname().machine == "aarch64"
+SECCOMP = 277 if ARM else 317  # the other calls that are taken away here have one number on both
 bad = 0
 
 
@@ -81,11 +83,12 @@ for user in (0, NOBODY):
         ("namespace", "-", "done 0", NO + "1", NO + "1"),
         ("run_memory", "-", "done", NO + "1", "done"),
         ("new_call", "-", NO + "38", NO + "1", NO + "38"),
-        ("x32", "-", None, KILL, KILL),
         ("memory", 1500, "done 1500", "!done", "!done"),
         ("spin", "-", "KILLED: no answer in time", "ENDED by signal 24", "ENDED by signal 24"),
         ("big_file", at("scratch/big"), "done %d" % (64 << 20), NO + "13", "ENDED by signal 25"),
     ]
+    # AArch64 has no second set of numbers.
+    if not ARM: rows.append(("x32", "-", None, KILL, KILL))
     for attempt, target, control, in_program, in_effects in rows:
         for word, name, want in ((program, "Program", in_program), (effects, "Effects", in_effects), ("none", "control", control)):
             text = run(word, attempt, target, user)
@@ -118,9 +121,9 @@ for user in (0, NOBODY):
     judge("%s, no Landlock, Effects: said in words, the files are open" % who, "missing=1" in text and "WARNING" in text and "can open every file" in text and "done 16" in text, text)
     text = run(program, "read", key, user, without(444))
     judge("%s, no Landlock, Program: still no file" % who, "landlock=0 calls=true missing=0" in text and NO + "13" in text, text)
-    text = run(program, "read", key, user, without(317))
+    text = run(program, "read", key, user, without(SECCOMP))
     judge("%s, no seccomp, Program: said in words, still no file" % who, "calls=false missing=2" in text and "can use the network" in text and (NO + "13" in text or NO + "24" in text), text)
-    text = run(program, "nothing", "-", user, without(444, 317))
+    text = run(program, "nothing", "-", user, without(444, SECCOMP))
     judge("%s, neither: three rules are missing and named" % who, "calls=false missing=3" in text, text)
     text = run(effects, "nothing", "-", user, without(436))
     judge("%s, no close_range: the descriptors are closed one by one" % who, "missing=0" in text and "done 0" in text, text)
