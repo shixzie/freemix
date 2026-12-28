@@ -17,8 +17,9 @@ test "UVC PTZ: the rows of a call lie at the address that the kernel gets, and n
             body[4] = count
             assert (try linux_device_rows(fd, freemix.io.V4L2_S_EXT_CTRLS, mut body)) is .Err(e) && e.code == 22
         }
+        // Times 20 this one is 40 again, in 32 bits.
         body[4] = 2
-        body[7] = 1
+        body[7] = 0x40
         assert (try linux_device_rows(fd, freemix.io.V4L2_S_EXT_CTRLS, mut body)) is .Err(e) && e.code == 22
         for bytes in [0u64, 31, 32] {
             let short: Vec<u8> = Vec.filled(bytes, 0u8)

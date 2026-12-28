@@ -10,8 +10,9 @@ the plug. With `cached` or `live` the camera has motors for pan, tilt, zoom and 
 change by themselves, so each reading comes from the motor; of a `cached` one the kernel repeats the last value written. Orders go
 to DIR/orders and the motors' true places to DIR/motors, a line of JSON each. DIR/motor.json may set `speed` (the units a second of
 pan and tilt), `short` (they rest so many units before the place), `answer_ms` (the time that each request takes), `apart` (an
-order that sends pan and tilt both somewhere new is stalled, and goes to DIR/refused instead) and `reason` (the number that the
-camera gives when the kernel asks why it stalled; without it that question is stalled too).
+order that sends pan and tilt both somewhere new is stalled, and goes to DIR/refused instead), `asleep` (the same for every order
+for pan and tilt) and `reason` (the number that the camera gives when the kernel asks why it stalled; without it that question is
+stalled too).
 """
 import json, os, select, signal, socket, struct, sys, time
 
@@ -93,7 +94,7 @@ def motors(request, selector, data):
         row = {"selector": selector, "to": list(places), "from": [a.now() for a in axes]}
         # For an axis that it is not asked to move, the kernel sends the last order or the place that it has just read.
         new = [min(abs(p - a.now()), abs(p - a.goal)) > a.step / 2 for a, p in zip(axes, places)]
-        if selector == 0x0D and all(new) and tuning("apart", False): note("refused", row); return None
+        if selector == 0x0D and (tuning("asleep", False) or all(new) and tuning("apart", False)): note("refused", row); return None
         note("orders", row)
         for axis, place in zip(axes, places): axis.go(place)
         return b""

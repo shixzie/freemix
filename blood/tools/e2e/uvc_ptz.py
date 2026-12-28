@@ -261,14 +261,31 @@ for kind in ("cached", "live"):
     tune()
     ok("%s: motors that rest between two steps have arrived" % kind)
 
+    # Standby. The camera stalls every order, two axes and then one, and names its state: "wrong state" or "power". It wakes after some
+    # orders, well before the 50 turns after which the daemon gives it up. The reason stays set until the last question is answered.
+    reason = {"cached": 2, "live": 3}[kind]
+    for x, y in ((-3, 5), (-3, -2)):
+        n, m = len(orders()), len(orders("refused"))
+        tune(asleep=True, reason=reason); ptz("goto", 1, x, y)
+        end = time.monotonic() + 10
+        while len(orders("refused")) < m + 3:
+            if time.monotonic() > end: fail("a sleeping camera is not asked again: " + line())
+            time.sleep(0.02)
+        slept = orders()[n:]; tune(reason=reason)
+        at = rest(30, "a camera that woke up"); true = truth(); tune()
+        print("    standby (reason %d): %d orders refused, then the daemon says %r, the motors stand at %r" % (reason, len(orders("refused")) - m, at, true))
+        need(not slept, "a sleeping camera got an order: %r" % slept)
+        need(at == (x, y) and close(true, (x * STEP, y * STEP), STEP / 2), "goto %d %d after standby" % (x, y))
+    ok("%s: a camera in standby is asked again, and moves when it wakes" % kind)
+
     # A camera that stalls every order for two axes. It is asked once, and then each axis by itself. The kernel says EPIPE when the
     # camera gives no reason, and EIO (EINVAL up to Linux 5.15) for the reason 7, "invalid request".
     reason = {"cached": None, "live": 7}[kind]
-    tune(apart=True, reason=reason); ptz("goto", 1, 7, 8)
+    m = len(orders("refused")); tune(apart=True, reason=reason); ptz("goto", 1, 7, 8)
     at = rest(30, "one axis after the other"); true = truth(); tune()
-    print("    a camera that takes one axis at a time (reason %s): %d refused, the daemon says %r, the motors stand at %r" % (reason, len(orders("refused")), at, true))
+    print("    a camera that takes one axis at a time (reason %s): %d refused, the daemon says %r, the motors stand at %r" % (reason, len(orders("refused")) - m, at, true))
     need(at == (7, 8) and close(true, (7 * STEP, 8 * STEP), STEP / 2), "goto 7 8, one axis at a time")
-    need(len(orders("refused")) == 1, "it was asked again: %r" % orders("refused"))
+    need(len(orders("refused")) == m + 1, "it was asked again: %r" % orders("refused")[m:])
     ok("%s: a camera that refuses pan and tilt together is asked once, and reaches its place" % kind)
 
     # The place was reached and nothing moves any more.

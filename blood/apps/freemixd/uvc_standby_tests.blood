@@ -1,0 +1,78 @@
+namespace freemixd_main
+
+// What the kernel's uvcvideo gives when a camera stalls an order and names
+// its state (Linux 7.0, tools/e2e/uvc_usbip.py): EACCES for "wrong state"
+// and EREMOTE for "power".
+test "UVC PTZ: a camera in standby is asked again on one axis and on two, moves when it wakes, and is lost only after fifty turns" {
+    for code in [13i32, 66] {
+        for tilt in [0i32, 1] {
+            let core = ph_core()
+            let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+            provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+                let run = UvcRun {}
+                let device = uv_ready(mut run, core, input)?
+                defer freemix.devices.V4l2Door.close(device.fd)
+                let .Some(c) = ph_look(core, 200) else { assert false; return }
+                UvcLab.unready(code, false)
+                assert uv_order(core, 210, .Place { target: c.target(5), pan: 1, tilt, zoom: .None })
+                for n in 0..49u64 { assert !uv_test_tick(mut run, device, 211 + n * 40)? }
+                assert ph_look(core, 2132) is .Some(m) && m.state == .Ready && UvcLab.writes().is_empty()
+                UvcLab.fault(.None)
+                assert !uv_test_tick(mut run, device, 2171)?
+                let woken = [(UV_PAN, 3600i32)].to_vec()
+                if tilt != 0 { woken.push((UV_TILT, 3600)) }
+                // Asked for both together until the end: standby is no refusal.
+                assert UvcLab.writes() == woken && UvcLab.pairs() == (if tilt != 0 { 50 } else { 0 }) && !run.apart
+                assert uv_run(mut run, device, 2181, 2581)?
+                let .Some(again) = ph_look(core, 2582) else { assert false; return }
+                UvcLab.unready(code, false)
+                assert uv_order(core, 2590, .Place { target: again.target(5), pan: 9, tilt: tilt * 9, zoom: .None })
+                for n in 0..49u64 { assert !uv_test_tick(mut run, device, 2591 + n * 40)? }
+                assert (try uv_test_tick(mut run, device, 4551)) is .Err(.Unknown)
+                assert UvcLab.writes() == woken
+                freemix.ptz.PtzDesk.close(4552)
+            } }
+        }
+    }
+}
+
+test "UVC PTZ: a camera that gives no reading in standby may miss some, and is lost after 500 ms" {
+    for code in [13i32, 16, 66] {
+        let core = ph_core()
+        let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+        provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+            let run = UvcRun {}
+            let device = uv_ready(mut run, core, input)?
+            defer freemix.devices.V4l2Door.close(device.fd)
+            UvcLab.unready(code, true)
+            assert !uv_test_tick(mut run, device, 301)? && !uv_test_tick(mut run, device, 401)?
+            UvcLab.fault(.None)
+            assert uv_test_tick(mut run, device, 501)?
+            assert ph_look(core, 502) is .Some(row) && row.state == .Ready
+            UvcLab.unready(code, true)
+            for n in 0..4u64 { assert !uv_test_tick(mut run, device, 601 + n * 100)? }
+            freemix.ptz.PtzDesk.poll_once(1002)
+            assert ph_look(core, 1003) is .Some(lost) && lost.state == .Lost && UvcLab.writes().is_empty()
+            freemix.ptz.PtzDesk.close(1004)
+        } }
+    }
+}
+
+// EILSEQ: "wrong state" up to Linux 6.1, and a transfer that broke.
+test "UVC PTZ: an order that may have been broken on its way is no standby and loses the camera" {
+    for tilt in [0i32, 1] {
+        let core = ph_core()
+        let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+        provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+            let run = UvcRun {}
+            let device = uv_ready(mut run, core, input)?
+            defer freemix.devices.V4l2Door.close(device.fd)
+            let .Some(c) = ph_look(core, 200) else { assert false; return }
+            UvcLab.unready(84, false)
+            assert uv_order(core, 210, .Place { target: c.target(5), pan: 1, tilt, zoom: .None })
+            assert (try uv_test_tick(mut run, device, 211)) is .Err(.Unknown)
+            assert UvcLab.writes().is_empty() && UvcLab.pairs() == (if tilt != 0 { 1 } else { 0 })
+            freemix.ptz.PtzDesk.close(212)
+        } }
+    }
+}

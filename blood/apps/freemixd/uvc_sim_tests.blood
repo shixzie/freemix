@@ -23,6 +23,9 @@ priv struct UvcFixture {
     // Orders for pan and tilt together, and the errno that refuses them.
     pairs: u64 = 0
     refuse: i32 = 0
+    // What `.NotReady` answers to every order, and to readings if `deaf`.
+    unready: i32 = 16
+    deaf: bool = false
 }
 
 priv fn uvc_mock_run(mut s: UvcFixture) {
@@ -76,6 +79,7 @@ priv fn uvc_mock_control(mut s: UvcFixture, request: u64, mut b: [u8]) -> i32 {
     }
     if b.len() != 8 { return 22 }
     if request == 0xc008561b {
+        if s.fault == .NotReady && s.deaf { return s.unready }
         if s.fault == .Late && i == 0 { s.now += 250 }
         if s.fault == .Slow && i == 0 { s.now += 60 }
         std.bytes.store_u32_le_slice(mut b, 4, s.values[i].to_u32())
@@ -83,7 +87,7 @@ priv fn uvc_mock_control(mut s: UvcFixture, request: u64, mut b: [u8]) -> i32 {
     }
     if request != 0xc008561c { return 22 }
     let value = std.bytes.load_u32_le(b, 4).cast_signed()
-    if s.fault == .NotReady { return 16 }
+    if s.fault == .NotReady { return s.unready }
     s.writes.push((id, value))
     if (s.fault == .Cached || s.fault == .Live) && i < 2 {
         // As below: a live camera gets the other axis' present place.
@@ -116,7 +120,7 @@ priv fn uvc_mock_pair(mut s: UvcFixture, b: [u8]) -> i32 {
     word[11] = 0
     word[16] = 0
     if word != [0, 2, 0, 0, 0, 0, 0, 0, 0x009a0908, 0, 0, 0, 0, 0x009a0909, 0, 0, 0, 0] { return 22 }
-    if s.fault == .NotReady { return 16 }
+    if s.fault == .NotReady { return s.unready }
     s.writes.push((0x009a0908, pan))
     s.writes.push((0x009a0909, tilt))
     if s.fault == .Interrupted { return 4 }
@@ -163,6 +167,9 @@ priv service UvcLab {
     fn tilt() -> (i32, i32)
     /// Every order for pan and tilt together ends with this errno.
     fn refuse(code: i32)
+    /// From now on every order ends with this errno, and so do the readings
+    /// of a deaf camera. `fault` ends it.
+    fn unready(code: i32, deaf: bool)
     /// How often both were asked for together.
     fn pairs() -> u64
 }
@@ -186,6 +193,7 @@ priv layer UvcMemory: freemix.devices.V4l2Door, UvcLab, std.sys.Clock {
     fn truth() -> (i32, i32) { state.with { mut s => uvc_mock_run(mut s); (s.truth[0], s.goals[0] - s.truth[0]) } }
     fn tilt() -> (i32, i32) { state.with { mut s => uvc_mock_run(mut s); (s.truth[1], s.goals[1] - s.truth[1]) } }
     fn refuse(code: i32) { state.with { mut s => s.refuse = code } }
+    fn unready(code: i32, deaf: bool) { state.with { mut s => s.fault = .NotReady; s.unready = code; s.deaf = deaf } }
     fn pairs() -> u64 { state.with { s => s.pairs } }
     fn now() -> u64 { state.with { s => s.now * 1_000_000 } }
     fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }

@@ -75,16 +75,19 @@ priv fn open_uvc(permit: UvcPermit) -> UvcDevice needs { freemix.devices.V4l2Doo
     }
 }
 
-/// EBUSY. The driver says it when the camera answers "not ready", as one
-/// may that is still busy with its last order. Nothing was done.
-priv const UVC_NOT_READY: i32 = 16
+/// The camera stalled the request and named a state that passes, so nothing
+/// was done. EBUSY: "not ready", as one may be that is still busy with its
+/// last order. EACCES: "wrong state", and EREMOTE: "power", as in privacy or
+/// standby. Up to Linux 6.1 "wrong state" is EILSEQ. A broken transfer gives
+/// that too, so it is not one of these.
+priv fn uvc_not_ready(code: i32) -> bool { code == 13 || code == 16 || code == 66 }
 
 /// The nearest step, and the driver's own number. None: not ready.
 priv fn uvc_read(fd: i32, axis: freemix.io.V4l2Range) -> Option<(i32, i32)>
     needs { freemix.devices.V4l2Door } fails { freemix.ptz.UvcLoss } {
     let body = freemix.io.v4l2_control(axis.control)
     if (try freemix.devices.V4l2Door.ask(fd, freemix.io.V4L2_G_CTRL, mut body)) is .Err(e) {
-        if e.code == UVC_NOT_READY { return .None }
+        if uvc_not_ready(e.code) { return .None }
         fail .Unknown
     }
     let .Some(step) = axis.read(body) else { fail .Unknown }
@@ -137,7 +140,7 @@ priv fn uvc_write(device: UvcDevice, order: freemix.ptz.UvcOrder, axis: freemix.
     if freemix.ptz.PtzDesk.uvc(device.input, now) != .Some(order) { return .Replaced }
     if now >= before { return .Late }
     if (try freemix.devices.V4l2Door.ask(device.fd, freemix.io.V4L2_S_CTRL, mut body)) is .Err(e) {
-        if e.code == UVC_NOT_READY { return .Busy }
+        if uvc_not_ready(e.code) { return .Busy }
         fail .Unknown
     }
     if freemix.io.v4l2_control_reply(axis.control, body) != .Some(step * axis.step) { fail .Unknown }
@@ -161,7 +164,7 @@ priv fn uvc_write_pair(device: UvcDevice, order: freemix.ptz.UvcOrder, pan: i32,
     if freemix.ptz.PtzDesk.uvc(device.input, now) != .Some(order) { return .Replaced }
     if now >= before { return .Late }
     if (try freemix.devices.V4l2Door.ask(device.fd, freemix.io.V4L2_S_EXT_CTRLS, mut body)) is .Err(e) {
-        if e.code == UVC_NOT_READY { return .Busy }
+        if uvc_not_ready(e.code) { return .Busy }
         if uvc_refused(e.code) { return .Refused }
         fail .Unknown
     }
