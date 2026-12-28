@@ -9,7 +9,8 @@ priv layer OtherCamera(at: u64, byte: u8): freemix.devices.V4l2Door needs { free
     }
     fn ask(fd: i32, request: u64, mut body: [u8]) fails { std.os.Errno } {
         freemix.devices.V4l2Door.ask(fd, request, mut body)?
-        if request == freemix.io.V4L2_QUERYCAP && opened.with { n => n } > 1 { body[at] = byte }
+        let times = opened.with { n => n }
+        if request == freemix.io.V4L2_QUERYCAP && times > 1 { body[at] = byte }
     }
     fn map(fd: i32, offset: u64, bytes: u64) -> u64 fails { std.os.Errno } { freemix.devices.V4l2Door.map(fd, offset, bytes)? }
     fn take(at: u64, bytes: u64) -> Vec<u8> { freemix.devices.V4l2Door.take(at, bytes) }
