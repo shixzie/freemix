@@ -170,3 +170,69 @@ test "web guests: when the disk refuses the record of how a message ended, the p
         } } } }
     } }
 }
+
+priv struct LosingLane {
+    outcomes: u64 = 0
+    lost: bool = false
+}
+
+/// The writer of a disk that is quick and good for one record and refuses the next. Whoever gives the first writes it
+/// at once; the second is taken and answered as not written.
+priv layer LaneLosesSecond: freemix.persistence.JournalLane {
+    let state: std.sync.Mutex<LosingLane> = std.sync.Mutex.new(LosingLane {})
+    fn give(move job: freemix.persistence.JournalJob) -> Option<freemix.persistence.JournalJob> {
+        if !(job is .Outcome { .. }) { return .Some(move job) }
+        let second = state.with { mut s =>
+            s.outcomes += 1
+            s.lost = s.outcomes == 2
+            s.lost
+        }
+        if second { .None } else { .Some(move job) }
+    }
+    fn next() -> Option<freemix.persistence.JournalJob> { .None }
+    fn done(move _item: freemix.persistence.JournalDone) {}
+    fn answer() -> Option<freemix.persistence.JournalDone> {
+        let lost = state.with { mut s =>
+            let now = s.lost
+            s.lost = false
+            now
+        }
+        if !lost { return .None }
+        .Some(freemix.persistence.JournalDone { kind: .Append, result: .Err(.InvalidRecord { detail: "not written" }) })
+    }
+    fn begin() {}
+    fn end() {}
+    fn over() -> bool { false }
+    fn close() {}
+}
+
+test "web guests: a page hears at once that its message went out when a quick disk takes the reservation and refuses the outcome" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, GuestDice, LaneLosesSecond, freemix.auth.AuthGate.Memory, GuestPictureQueue.Off,
+        Admissions.Off, freemix.ptz.PtzDesk.Off, freemix.playback.LiveClips.Off } { provide { freemix.persistence.ProjectPersistence.Behind } {
+        provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } { provide { GuestStudio.Live } {
+            let s = gs_stage()?
+            let core = freemix.control.ControlCore.demo(freemix.control.ControlConfig.demo().with_bundle("atonce.freemix").with_checkpoint_cadence(0, 0))
+            let _ = freemix.control.save_control_project(mut core)?
+            let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move s.live)
+            defer { let _ = std.sync.Mutex.into_inner(move media) }
+            let desk = action_desk()
+            defer { let _ = std.sync.Mutex.into_inner(move desk) }
+            let receipts = media.with { live => delay_receipts(live) }
+            defer { let _ = std.sync.Mutex.into_inner(move receipts) }
+            let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+            let (ana, _) = gm_join(lobby, "Ana")?
+            let operator = td_caller(5, .Operator)
+            operator.web = true
+            let message = wdh_say(lobby, "once", .Guest { guest: ana.guest.value }, "Stand by")
+            // The first answer, then the page that asks again: from the desk, as the journal has only the reservation.
+            for at in [1_000u64, 1_500, 10_000] {
+                assert web_desk_read(mut core, media, desk, receipts, operator, message, at) is .Page(.GuestLobby(m)) && m.reply == .Done
+                assert turn_actions(media, mut core, desk, receipts, at + 100, false).is_empty() && desk.with({ d => d.rows.len() }) == 1
+                assert wdh_heard(ana)?.len() == 1 && core.journal_sequence == 1
+            }
+            assert turn_actions(media, mut core, desk, receipts, 13_000, false).is_empty() && desk.with({ d => d.rows.is_empty() })
+            assert web_desk_read(mut core, media, desk, receipts, operator, message, 30_000) is .Result(.Rejected { code: "unavailable", retryable: false, .. })
+            assert wdh_heard(ana)?.len() == 1
+        } } } }
+    } }
+}
