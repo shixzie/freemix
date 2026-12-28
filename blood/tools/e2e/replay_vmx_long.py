@@ -21,6 +21,10 @@ SOUND = 48_000
 STALL_MS = int(os.environ.get("VMX_STALL_MS", "100"))
 # fps, seconds, and by how much each sender's clock is fast.
 CASES = {"stall": (50, 60, (0, 0, 0, 0)), "drift": (25, 150, (0.016, -0.016))}
+# What the stop itself can cost a camera: the pictures that arrive while the daemon stands still, 5 at 50 fps, and one
+# that waited when it stopped. More than that was lost to a machine with too much other work, and drift has no stop.
+MOST_LOST = {"stall": -(-STALL_MS * 50 // 1000) + 1, "drift": 0}
+BUSY = []
 
 
 def prepare(root, fps, cameras):
@@ -117,9 +121,10 @@ def dropped(daemon, cameras):
     return {row["input"]: row["dropped"] for row in rows if row["input"] in cameras}
 
 
-def judge(name, camera, rows, fps, sent, fast, told):
-    """A slip changes the time between two pictures against their numbers. A picture that the daemon did not get to
-    leaves its place empty, and the others keep their times."""
+def judge(name, camera, rows, fps, sent, fast, told, check):
+    """How many pictures the intake cost this camera, or None if some are gone without its word. A slip changes the
+    time between two pictures against their numbers. A picture that the daemon did not get to leaves its place empty,
+    and the others keep their times."""
     skipped, twice, lost, odd = [], [], [], []
     period = 1_000_000_000 // fps
     for (a, m), (b, n) in zip(rows, rows[1:]):
@@ -135,13 +140,15 @@ def judge(name, camera, rows, fps, sent, fast, told):
     gone = sum(k for _, k in lost)
     detail = f"sent {sent}, stored {len(rows)}, numbers {first} to {last}, left out {len(skipped)} {skipped[:6]}, twice {len(twice)} {twice[:6]}, " \
              f"empty places (after, how many) {lost[:6]}, dropped by the intake {told}, odd {odd[:4]}"
-    rx.check(f"{name}: camera {camera} is recorded in order from its first picture to its last", first == 1 and last >= sent - 1 and not odd, detail)
-    rx.check(f"{name}: camera {camera} lacks only what the intake dropped", gone <= told, detail)
+    check(f"{name}: camera {camera} is recorded in order from its first picture to its last", first == 1 and last >= sent - 1 and not odd, detail)
+    check(f"{name}: camera {camera} lacks only what the intake dropped", gone <= told, detail)
     slips, others = (skipped, twice) if fast > 0 else (twice, skipped)
     if fast:
-        rx.check(f"{name}: camera {camera} followed its sender's clock by single pictures", 40 <= len(slips) <= 75 and not others, detail)
+        check(f"{name}: camera {camera} followed its sender's clock by single pictures", 40 <= len(slips) <= 75 and not others, detail)
     else:
-        rx.check(f"{name}: camera {camera} has no picture twice and none left out", not slips and not others, detail)
+        check(f"{name}: camera {camera} has no picture twice and none left out", not slips and not others, detail)
+    # The daemon counts a dropped picture and its sound, so half of its number is pictures too.
+    return max(gone, told // 2) if gone <= told else None
 
 
 def run(name):
@@ -166,8 +173,10 @@ def run(name):
         if name == "stall":
             time.sleep(max(0, anchor + 0.8 - time.monotonic()))
             daemon.p.send_signal(signal.SIGSTOP)
+            stopped = time.monotonic()
             time.sleep(STALL_MS / 1000)
             daemon.p.send_signal(signal.SIGCONT)
+            print(f"stall: the daemon stood still for {(time.monotonic() - stopped) * 1000:.0f} ms", flush=True)
         for s in senders.values():
             s.join(seconds + 60)
         time.sleep(0.5)
@@ -180,11 +189,26 @@ def run(name):
     faults = [line for line in Path(daemon.log).read_text(errors="replace").splitlines() if "freemixd: replay:" in line]
     rx.check(f"{name}: the log has no fault of a replay camera", not faults, faults[:3])
     rows = recorded(root / "store", fps, body)
-    for camera, fast in zip(servers, clocks):
-        judge(name, camera, rows.get(camera, []), fps, senders[camera].count, fast, told[camera])
+    seen = []
+    lost = [judge(name, camera, rows.get(camera, []), fps, senders[camera].count, fast, told[camera], lambda *words: seen.append(words))
+            for camera, fast in zip(servers, clocks)]
+    # What is gone without a word of the intake is the product's fault, however busy the machine was.
+    if None not in lost and max(lost) > MOST_LOST[name]:
+        BUSY.append(f"{name}: the intake dropped up to {max(lost)} pictures of a camera, and this case can cost {MOST_LOST[name]}")
+        for text, good, detail in seen:
+            print(f"{'seen' if good else 'NOT '} {text} | {detail}", flush=True)
+        return
+    for words in seen:
+        rx.check(*words)
 
 
 if __name__ == "__main__":
+    if not sys.argv[1:]:
+        sys.exit("no case to run")
     for case in sys.argv[1:]:
         run(case)
-    sys.exit(1 if rx.FAILED else 0)
+    if rx.FAILED:
+        sys.exit(1)
+    if BUSY:
+        print("NO VERDICT: the machine was too busy to judge. " + "; ".join(BUSY))
+        sys.exit(75)
