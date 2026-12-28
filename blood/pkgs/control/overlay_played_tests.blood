@@ -49,6 +49,46 @@ test "mapping: SetOverlay cuts on a channel that is set up to cut, and a length 
     assert opt_goes(faded, true, 10) && opt_channel(faded).opacity == 0
 }
 
+test "mapping: SetOverlay with a length of its own changes the length and keeps the kind, and a cut becomes a fade" {
+    for kind in [freemix.switcher.OverlayTransitionKind.Cut, .Fade, .Wipe, .VerticalWipe, .Slide, .VerticalSlide, .Zoom, .Fly, .FlyRotate, .Cube, .CubeZoom,
+        .CrossZoom, .Merge] {
+        let show = freemix.engine.step(freemix.engine.ShowState.demo(), .ConfigureOverlayTransition { channel: 2, transition: kind, duration_frames: 12 }).show
+        let on = opt_set(show, .Some(3), 20)
+        let kept: freemix.switcher.OverlayTransitionKind = if kind == .Cut { .Fade } else { kind }
+        assert opt_goes(on, true, 20) && opt_channel(on).transition == kept
+        // Off has no length of its own.
+        assert opt_goes(opt_set(on, .None, 5), false, 20)
+        // The length that it has already is no change, so there is one command and nothing for a padlock to refuse.
+        let .Ok(same) = command_payload_to_engine_plan(.SetOverlay { channel: mt_channel(2), source: .Some(mt_id(3)), active: true, duration_frames: 12 }, show, 7)
+            else { return assert false }
+        assert (same.commands.len() == 2) == (kind == .Cut)
+    }
+}
+
+test "mapping: the snapshot tells a channel that is going off from one that is on" {
+    let demo = freemix.engine.ShowState.demo()
+    let show = freemix.engine.step(demo, .ConfigureOverlayTransition { channel: 2, transition: .Wipe, duration_frames: 12 }).show
+    let on = opt_set(show, .Some(3))
+    let off = opt_set(on, .None)
+    assert overlay_statuses_from_show(show)[1].leaving is .None && overlay_statuses_from_show(on)[1].leaving is .None
+    assert overlay_statuses_from_show(off)[1].leaving == .Some(true) && overlay_statuses_from_show(off)[1].active
+    assert overlay_statuses_from_show(opt_set(off, .Some(3)))[1].leaving is .None && overlay_statuses_from_show(opt_set(off, .None))[1].leaving is .None
+}
+
+test "mapping: a title on a channel that cuts plays in with SetOverlay, plays out, and can be taken back meanwhile" {
+    // Input 2 is a title that goes out in 300 ms, which are eight frames of 40.
+    let show = kfd_show(1)
+    show.frame_rate = freemix.types.FPS_25
+    let on = opt_set(show, .Some(2))
+    assert opt_channel(on).active && opt_channel(on).automatic.is_none() && on.titles[0].on_air_channel == .Some(2)
+    assert on.titles[0].runtime.playback.state == .In
+    let off = opt_set(on, .None)
+    assert opt_goes(off, false, 8) && opt_channel(off).active && off.titles[0].on_air_channel.is_none()
+    assert overlay_statuses_from_show(off)[1].leaving == .Some(true)
+    let back = opt_set(off, .Some(2))
+    assert opt_channel(back).active && opt_channel(back).automatic.is_none() && back.titles[0].on_air_channel == .Some(2)
+}
+
 test "mapping: what the overlay desk refuses is still the plain command, with the refusal that it always had" {
     let show = freemix.engine.ShowState.demo()
     let .Ok(plan) = command_payload_to_engine_plan(.SetOverlay { channel: mt_channel(2), source: .Some(mt_id(99)), active: true, duration_frames: 1 }, show, 7)

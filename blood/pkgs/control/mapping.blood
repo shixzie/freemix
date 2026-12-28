@@ -240,8 +240,9 @@ priv fn overlay_played(show: freemix.engine.ShowState, channel: u8, change: free
     .Some(.OverlayDesk { edit })
 }
 
-/// On and off with the transition that the channel is set up with; more than one frame sets it to a fade of that length
-/// first. Off again while the channel is still going off ends that at once.
+/// On and off with the transition that the channel is set up with. A take of more than one frame first gives the channel that
+/// length and leaves it its kind; one that cuts has no length, so it becomes a fade. Off again while the channel is still going
+/// off ends that at once.
 fn set_overlay_plan(
     channel_wire: freemix.protocol.WireOverlayChannelId,
     source: Option<freemix.protocol.WireInputId>,
@@ -275,17 +276,14 @@ fn set_overlay_plan(
     if duration_frames < 1 {
         return .Err(ControlRefusal.invalid("duration_frames", "out_of_range", "fade duration must be at least 1 frame"))
     }
-    let already_showing = match show.switcher.overlay_channel(channel) {
+    let already_showing = false
+    if show.switcher.overlay_channel(channel) is .Some(current) {
         // One that is going off is taken again.
-        .Some(current) => freemix.engine.overlay_desk_wanted(current) && current.source == .Some(source_id),
-        .None => false,
-    }
-    if duration_frames > 1 {
-        commands.push(freemix.engine.EngineCommand.ConfigureOverlayTransition {
-            channel
-            transition: .Fade
-            duration_frames
-        })
+        already_showing = freemix.engine.overlay_desk_wanted(current) && current.source == .Some(source_id)
+        let transition: freemix.switcher.OverlayTransitionKind = if current.transition == .Cut { .Fade } else { current.transition }
+        if duration_frames > 1 && (transition != current.transition || duration_frames != current.duration_frames) {
+            commands.push(freemix.engine.EngineCommand.ConfigureOverlayTransition { channel, transition, duration_frames })
+        }
     }
     if already_showing {
         commands.push(freemix.engine.EngineCommand.UpdateOverlay { channel, source: source_id })
