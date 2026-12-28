@@ -74,7 +74,12 @@ def holds():
 def never_read(show):
     """Requests for more answers than a connection takes."""
     head = b"GET /api/monitor/program HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nAuthorization: Bearer %s\r\n\r\n" % (show.port, show.keys["viewer"].encode())
-    status, picture = show.api("GET", "/api/monitor/program", role="viewer")
+    # Just after the start it is empty and small.
+    end = time.monotonic() + 20
+    while True:
+        status, picture = show.api("GET", "/api/monitor/program", role="viewer")
+        if status == 200 and len(picture) >= 5_000 or time.monotonic() > end: break
+        time.sleep(0.2)
     if status != 200 or len(picture) < 5_000: raise Failed("the picture that the third crowd asks for: %d, %d bytes" % (status, len(picture)))
     room = holds()
     count = room * 3 // 2 // len(picture) + 2
@@ -123,8 +128,8 @@ try:
     # A body that never comes, within what a stranger may send.
     held = b"POST /login HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 4000\r\n\r\nx" % show.port
     # Before the rule for the last kind, its connections kept their places for 30 s.
-    for name, words, most in (("say nothing", b"", 3), ("never send their bodies", held, 8), ("ask and never read", never_read(show), 12)):
-        lines = crowd(show.port, words)
+    for name, words, most in (("say nothing", lambda: b"", 3), ("never send their bodies", lambda: held, 8), ("ask and never read", lambda: never_read(show), 12)):
+        lines = crowd(show.port, words())
         time.sleep(0.3)
         if name == "ask and never read":
             end = time.monotonic() + 4

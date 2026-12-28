@@ -9,7 +9,7 @@ web_install ffmpeg ffmpeg
 web_install baresip baresip-core
 web_install linphonec linphone-cli
 web_install kamailio kamailio
-[ -n "$(find /usr/lib -name tls.so -path '*kamailio*' 2>/dev/null)" ] || { apt-get install -y kamailio-tls-modules >/dev/null 2>&1 || { echo "FAIL kamailio has no TLS"; exit 1; }; }
+[ -n "$(find /usr/lib -name tls.so -path '*kamailio*' 2>/dev/null)" ] || lacks_packages kamailio-tls-modules
 web_install gcc gcc libc6-dev
 web_install ip iproute2
 web_install iptables iptables

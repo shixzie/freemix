@@ -13,11 +13,8 @@ PIDS=""
 stop_all() { code=$?; trap - EXIT INT TERM; for p in $PIDS; do kill "$p" 2>/dev/null || true; done; [ -z "$DAEMON" ] || kill -KILL "$DAEMON" 2>/dev/null || true; exit "$code"; }
 trap stop_all EXIT INT TERM
 
-export DEBIAN_FRONTEND=noninteractive
 if ! command -v Xvfb >/dev/null || ! command -v openbox >/dev/null || ! command -v xdotool >/dev/null || ! command -v xterm >/dev/null || ! command -v setxkbmap >/dev/null; then
-    apt-get -o DPkg::Lock::Timeout=180 update -qq >"$FM_WORK/apt.log" 2>&1 || true
-    apt-get -o DPkg::Lock::Timeout=180 install -y -qq --no-install-recommends xvfb xterm x11-utils x11-xkb-utils xkb-data openbox xdotool xfonts-base >>"$FM_WORK/apt.log" 2>&1 ||
-        { tail -n 5 "$FM_WORK/apt.log" >&2; fail "the X11 packages could not be installed"; }
+    lacks_packages xvfb xterm x11-utils x11-xkb-utils xkb-data openbox xdotool xfonts-base
 fi
 need Xvfb xterm xprop openbox xdotool setxkbmap
 echo "VERSIONS xvfb $(dpkg-query -W -f='${Version}' xvfb), xdotool $(dpkg-query -W -f='${Version}' xdotool), openbox $(dpkg-query -W -f='${Version}' openbox)"

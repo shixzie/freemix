@@ -24,12 +24,13 @@ web_story() {
     return "$story_code"
 }
 
-# web_install PROGRAM PACKAGE...: only what the machine lacks.
+. tools/e2e/present.sh
+# web_install PROGRAM PACKAGE...: the machine must have the program, and a Chromium must be able to use $FM_WORK.
+# It installs nothing any more.
 web_install() {
     program=$1; shift
-    command -v "$program" >/dev/null 2>&1 && return 0
-    { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@"; } >"$FM_WORK/apt.log" 2>&1 ||
-        { tail -5 "$FM_WORK/apt.log"; echo "FAIL cannot install $*"; exit 1; }
+    command -v "$program" >/dev/null 2>&1 || lacks_packages "$@"
+    [ "$program" != chromium ] || python3 -B tools/e2e/chromium_start.py --place || exit 77
 }
 
 # web_runs RUNS STORY...: every story RUNS times in a row.
@@ -37,10 +38,6 @@ web_runs() {
     runs=$1; shift
     for tool in python3; do command -v "$tool" >/dev/null || { echo "FAIL $tool is missing"; exit 1; }; done
     [ "$FM_WEB_BROWSER" != chromium ] || web_install chromium chromium
-    # Ubuntu's Chromium is a snap with a /tmp of its own: this script would never see its profile there.
-    if [ "$FM_WEB_BROWSER" = chromium ] && [ "$(readlink -f "$(command -v chromium)")" = /usr/bin/snap ]; then
-        case "$FM_WORK/" in "$HOME"/[!.]*) ;; *) echo "NEEDS FM_WORK in a folder of $HOME, or a Chromium that is no snap"; exit 77 ;; esac
-    fi
     needs="freemix-web-probe"
     [ "$FM_WEB_SERVER" = probe ] || needs="$needs freemixd freemix-cli"
     [ "$FM_WEB_SERVER" != daemon-tls ] || web_install certutil libnss3-tools

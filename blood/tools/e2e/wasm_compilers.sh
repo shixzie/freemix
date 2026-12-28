@@ -1,14 +1,14 @@
 #!/bin/sh
 # What real compilers put into a module when nobody asks for anything special: clang 19 and 22 for C and C++ at
-# -O2, and AssemblyScript, each in the version named in wasm_tools.sh, which this installs. Prints the features each
+# -O2, and AssemblyScript, each in the version named in wasm_tools.sh. Prints the features each
 # module declares and uses, and fails unless board.cpp and counter.ts give the modules that
-# pkgs/script/wasm_compiled_tests.blood runs. Needs network for packages.
+# pkgs/script/wasm_compiled_tests.blood runs. AssemblyScript comes from tools/ci/peers.sh.
 set -eu
 : "${FM_WORK:?}"
 . tools/e2e/wasm_tools.sh
 here="$PWD/tools/e2e/wasm"
 tests="$PWD/pkgs/script/wasm_compiled_tests.blood"
-wasm_packages ca-certificates python3 wabt nodejs npm
+wasm_packages python3 wabt nodejs
 wasm_clang 19 "$CLANG_19"
 wasm_clang 22 "$CLANG_22"
 emit() { # NAME MODULE
@@ -50,10 +50,12 @@ for major in 19 22; do
     wasm_constant "$tests" "WM_BOARD_$major" "$FM_WORK/board-$major.test" || wasm_fail "no WM_BOARD_$major"
     wasm_same "board.cpp by clang $major" "$out" "$FM_WORK/board-$major.test" "WM_BOARD_$major"
 done
+want_peer "assemblyscript-$ASSEMBLYSCRIPT" node_modules/assemblyscript/bin/asc.js
 mkdir -p "$FM_WORK/as" && cd "$FM_WORK/as"
-npm install --silent --no-audit --no-fund "assemblyscript@$ASSEMBLYSCRIPT" >npm.log 2>&1 || { tail -n 5 npm.log >&2; wasm_fail "could not install AssemblyScript $ASSEMBLYSCRIPT"; }
-npx asc --version
-npx asc "$here/counter.ts" -O2 --runtime stub --use abort= --outFile counter.wasm || wasm_fail "AssemblyScript compiles counter.ts"
+cp -R "$FM_PEERS/assemblyscript-$ASSEMBLYSCRIPT/node_modules" .
+asc() { node node_modules/assemblyscript/bin/asc.js "$@"; }
+asc --version
+asc "$here/counter.ts" -O2 --runtime stub --use abort= --outFile counter.wasm || wasm_fail "AssemblyScript compiles counter.ts"
 emit "AssemblyScript counter.ts" counter.wasm
 wasm_constant "$tests" WM_COUNTER counter.test || wasm_fail "no WM_COUNTER"
 wasm_same counter.ts counter.wasm counter.test WM_COUNTER
