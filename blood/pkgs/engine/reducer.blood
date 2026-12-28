@@ -184,12 +184,15 @@ fn check_locked_inputs(show: ShowState, command: EngineCommand) -> Result<(), fr
 /// Whether the edit changes the library grade that `input` follows, and with
 /// it the input's picture. Undo and redo of such an edit come here too.
 priv fn follows_library_edit(show: ShowState, input: freemix.types.InputId, edit: GradeEdit) -> bool {
-    let id = match edit {
-        .SetLibrary { grade } => grade.id,
-        .RemoveLibrary { id } => id,
-        _ => return false,
-    }
-    show.grading.inputs.any { row => row.input == input && row.source == .Library { id } }
+    edit is .SetLibrary { grade } && show.grading.inputs.any { row => row.input == input && row.source == .Library { id: grade.id } }
+}
+
+/// A target may follow a grade whose making is the next step to undo: the
+/// step that made it follow can be forgotten with an input.
+priv fn grade_in_use(show: ShowState, id: u64) -> bool {
+    let source = freemix.model.GradeSource.Library { id }
+    show.grading.program == .Some(source) || show.grading.inputs.any { row => row.source == source } ||
+        show.grading.layers.any { row => row.source == source }
 }
 
 // ---------------------------------------------------------------------------
@@ -2050,6 +2053,9 @@ fn apply_grade_edit(
             }
             if !found {
                 return .Err(reject_not_found("grade", "unknown_grade", "grade ${id} does not exist"))
+            }
+            if grade_in_use(show, id) {
+                return .Err(reject_conflict("grade", "grade_in_use", "grade ${id} is used by the program, an input or a layer"))
             }
             show.grading.grades = kept
         }

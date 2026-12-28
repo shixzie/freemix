@@ -27,7 +27,6 @@ test "input padlock: it holds the library grade its input follows, in an edit, i
     let undo = refused(held, .Undo { expected_edit: .None })
     assert cm_locked(undo) && undo.show == held
     assert cm_locked(refused(held, plh_library(900)))
-    assert cm_locked(refused(held, .Grade { target: .Program, edit: .RemoveLibrary { id: 7 } }))
     let back = plh_lock(ld_undo(plh_lock(held, input3(), false)), input3())
     let redo = refused(back, .Redo { expected_edit: .None })
     assert cm_locked(redo) && redo.show == back
@@ -40,19 +39,22 @@ test "input padlock: it holds the library grade its input follows, in an edit, i
     assert ld_undo(spare).grading == held.grading
 }
 
-test "input padlock: a forgotten input leaves no undo that takes a held scene's library grade away" {
-    // Removing input 4 forgets every step that counts on the layers of scene 1, also the one that
-    // gave layer 1 its grade. The step that made the grade is then the next to be undone.
-    let show = ok(ld_show(), plh_library(500)).show
-    show = ok(show, .Grade { target: .Layer { scene: ld_scene(1), layer: ld_id(1) }, edit: .Assign { source: .Some(.Library { id: 7 }) } }).show
-    show = ok(ok(show, ld_add(.Input { id: input4() })).show, ld_edit(9, .Remove)).show
-    show = ok(show, .RemoveInput { input: input4() }).show
-    assert show.history.undo.len() == 1 && show.grading.layers.len() == 1
-    let held = plh_lock(show, input2())
-    for command in [EngineCommand.Undo { expected_edit: .None }, .Grade { target: .Program, edit: .RemoveLibrary { id: 7 } }] {
-        let out = refused(held, command)
-        assert cm_locked(out) && out.show == held
-    }
+test "library grade: one that the program, an input or a layer follows is not removed, padlock or not" {
+    let remove = EngineCommand.Grade { target: .Program, edit: .RemoveLibrary { id: 7 } }
+    let refusal = "conflict grade grade_in_use"
+    let free = plh_graded()
+    free.grading.inputs = []
+    free.grading.layers = []
+    let program = free.clone()
+    program.grading.program = .Some(.Library { id: 7 })
+    let input = free.clone()
+    input.grading.inputs = plh_graded().grading.inputs
+    let layer = free.clone()
+    layer.grading.layers = plh_graded().grading.layers
+    for show in [program, input, layer] { assert ld_issue(show, remove) == refusal }
+    // Unlocking alone would not help, so the padlock is not the reason given.
+    assert ld_issue(plh_lock(plh_graded(), input3()), remove) == refusal && ld_issue(plh_lock(plh_graded(), input2()), remove) == refusal
+    assert ok(free, remove).show.grading.grades.is_empty()
 }
 
 /// What gets past the padlock of `input`: the edit, its undo or its redo.
