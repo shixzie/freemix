@@ -232,6 +232,8 @@ pub struct SyncTelemetry {
     pub resyncs: u64
     pub concealed_frames: u64
     pub trimmed_frames: u64
+    /// Pulls read slower than the loop asked, because a few frames were missing.
+    pub stretched_pulls: u64
 }
 
 /// Async-source synchronizer: rational phase tracking, buffer-fill drift
@@ -257,6 +259,7 @@ pub struct SourceSyncState {
     resyncs: u64
     concealed_frames: u64
     trimmed_frames: u64
+    stretched_pulls: u64
 }
 
 pub fn SourceSyncState.new(config: SourceSyncConfig, instance_id: u64) -> SourceSyncState fails { AudioMixError } {
@@ -281,6 +284,7 @@ pub fn SourceSyncState.new(config: SourceSyncConfig, instance_id: u64) -> Source
         resyncs: 0,
         concealed_frames: 0,
         trimmed_frames: 0,
+        stretched_pulls: 0,
     }
 }
 
@@ -304,6 +308,7 @@ pub fn SourceSyncState.telemetry(s: SourceSyncState) -> SyncTelemetry {
         resyncs: s.resyncs,
         concealed_frames: s.concealed_frames,
         trimmed_frames: s.trimmed_frames,
+        stretched_pulls: s.stretched_pulls,
     }
 }
 

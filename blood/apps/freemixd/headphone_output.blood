@@ -243,7 +243,7 @@ priv fn output_backoff(attempts: u64) -> u64 {
 /// The counts so far, of the running child too.
 priv fn output_holes(o: HeadphoneOutput) -> OutputHoles {
     let t = o.queues[0].telemetry()
-    OutputHoles { underruns: o.past.underruns + t.underruns, trimmed: o.past.trimmed + t.trimmed_frames,
+    OutputHoles { underruns: o.past.underruns + t.short_pulls(), trimmed: o.past.trimmed + t.trimmed_frames,
         gaps: o.past.gaps + (if o.stage == .Playing { o.log.gaps.saturating_sub(o.gaps_from) } else { 0u64 }) }
 }
 

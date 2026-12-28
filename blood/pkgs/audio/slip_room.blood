@@ -47,10 +47,9 @@ priv fn SlipRoom.steer(mut r: SlipRoom, c: SourceSyncConfig, fill: u64, frames: 
         }
     } else {
         r.clean = 0
-        // Far below that it was no slip: a block is late or lost, and more
-        // delay is not the answer.
-        let reach = if r.push > pull { (r.push / 8).to_i64() } else { guard }
-        if room >= -reach && room < r.least {
+        // Short by more than an eighth of a block it was no slip: a block is
+        // late or lost, and more delay is not the answer.
+        if room >= -(r.push / 8).to_i64() && room < r.least {
             r.extra = min_u64(r.extra + (r.least - room).to_u64(), r.push / 4)
             r.least = room
         }
@@ -60,13 +59,15 @@ priv fn SlipRoom.steer(mut r: SlipRoom, c: SourceSyncConfig, fill: u64, frames: 
 }
 
 /// A pull that lacks a few frames is read that much slower, once, instead of
-/// breaking off: at most four times the limit of the loop. This carries the
-/// first slip, which nobody could know of.
+/// breaking off: at most four times the limit of the loop, 2 per cent. This
+/// carries the first slip, which nobody could know of. It leaves one frame
+/// over, or blocks of 800 and 801 would fall short again two pulls later.
 priv fn fit_step(step: u64, base: u64, fill: u64, phase: u64, frames: u64, limit_ppm: i64) -> u64 {
     if frames < 2 || fill < 2 || (phase + step * (frames - 1)) / PHASE_ONE + 2 <= fill { return step }
     let fit = ((fill - 1) * PHASE_ONE - 1 - phase) / (frames - 1)
     let least = base - base * (4 * limit_ppm).to_u64() / 1_000_000
-    if fit >= least { fit } else { step }
+    if fit < least { return step }
+    std.num.max<u64>(least, fit.saturating_sub(PHASE_ONE / (frames - 1)))
 }
 
 /// The read step of the next pull, once for the whole block.
@@ -76,9 +77,15 @@ priv fn pull_step(mut s: SourceSyncState, frames: u64) -> u64 {
     s.steered = s.room.steer(c, fill, frames)
     let base = c.input_rate_hz * PHASE_ONE / c.output_rate_hz
     let step = s.drift.step(base, fill, s.steered, c.drift_limit_ppm, c.drift_slew_ppm)
-    fit_step(step, base, fill, s.phase_q24, frames, c.drift_limit_ppm)
+    let fitted = fit_step(step, base, fill, s.phase_q24, frames, c.drift_limit_ppm)
+    if fitted < step { s.stretched_pulls += 1 }
+    fitted
 }
 
 /// The fill the loop steers to: the configured target, and what the slips of
 /// the two clocks have been found to need on top.
 pub fn SourceSyncState.target_frames(s: SourceSyncState) -> u64 { s.steered }
+
+/// Pulls that found fewer frames than they needed: those that broke off and
+/// those that were read slower to get by. Statistics tell both as underruns.
+pub fn SyncTelemetry.short_pulls(t: SyncTelemetry) -> u64 { t.underruns + t.stretched_pulls }

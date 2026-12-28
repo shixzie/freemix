@@ -229,6 +229,9 @@ priv fn hold_offsets(setups: [DriftSetup], offsets: [i64], seconds: u64) needs {
             assert no_faults(s)
             assert r.fill_max <= d.fill_most && r.fill_mean <= d.mean_most && r.ppm_max <= d.ppm_most
             assert (r.ppm - ppm.to_f64()).abs() <= 0.2 + d.block_ppm((seconds - 300).to_f64())
+            // The first slip of a source 500 ppm slow, and no other pull in all
+            // that time, is read slower than the loop asks.
+            assert s.telemetry().stretched_pulls == if d.tight && ppm == -500 { 1u64 } else { 0u64 }
             // Only a window without room for a slip is ever filled higher.
             assert d.tight || r.steered == d.config.target_fill_frames
         }
@@ -258,7 +261,18 @@ test "source sync drift: the slip after a long rest does not starve a pull, down
             let s = SourceSyncState.new(d.config, 1)?
             let c = drift_source((ppm * 120 * 48 / 1_000 + 1) % d.push_at(0))
             let _ = coast(mut s, mut c, d, -ppm.to_i64(), 300, 0)
-            assert no_faults(s)
+            assert no_faults(s) && s.telemetry().stretched_pulls <= 1
+        }
+    }
+}
+
+test "source sync drift: a source 700 ppm slow costs one break at most, then the queue has learned" {
+    for d in tight_setups() {
+        for place in [0u64, 1, 2, 3] {
+            let s = SourceSyncState.new(d.config, 1)?
+            let c = drift_source(place * d.push_at(0) / 4)
+            let _ = coast(mut s, mut c, d, -700, 1_800, 0)
+            assert s.telemetry().underruns <= 1 && s.telemetry().overruns == 0
         }
     }
 }
@@ -361,26 +375,52 @@ test "source sync drift: posts longer than the window was made for dry it out tw
     }
 }
 
-test "source sync: a pull that lacks a few frames is read slower once, and one that lacks more breaks off" {
+test "source sync: a pull that lacks a few frames is read slower once, by 2 per cent at most, and is counted" {
     let c = drift_setup("card 60 in 60", 48_000, (800, 1), (800, 1), (1_600, 3_200), true, (0.0, 0, 0)).config
+    let ramp: Vec<f32> = Vec.with_capacity(1_600)
+    for i in 0..1_600 { ramp.push(i.to_f32() / 2_048.0) }
     let out = Vec.filled(800, 0.0f32)
-    // 784 frames are 2 per cent short, 780 are more.
-    for (fill, whole) in [(784u64, false), (790, true), (800, true)] {
+    // Of 799 steps 785 frames carry 98.1 per cent, and 784 less than 98.
+    for (fill, slower, broken) in [(784u64, 0u64, true), (785, 1, false), (790, 1, false), (800, 0, false)] {
         let s = SourceSyncState.new(c, 1)?
-        let ramp: Vec<f32> = Vec.with_capacity(1_600)
-        for i in 0..1_600 { ramp.push(i.to_f32() / 2_048.0) }
         let _ = s.push_block(ramp)
         s.primed = true
         let _ = s.ring.discard_frames(1_600 - fill)
         let r = s.pull_block(mut out)
-        assert r.underrun == !whole
-        if !whole { continue }
-        // Read to the last frame, in even steps.
+        let t = s.telemetry()
+        assert r.underrun == broken && t.stretched_pulls == slower && t.short_pulls() == if fill < 800 { 1u64 } else { 0u64 }
+        if broken { continue }
+        // The whole block in even steps, none of them under 98 per cent.
         let step = (out[799] - out[0]) / 799.0
+        assert step * 2_048.0 >= 0.979_9 && step * 2_048.0 <= 1.000_1
         for i in 1..800 { assert std.f32.abs(out[i] - out[i - 1] - step) < 0.000_002 }
-        assert std.f32.abs(out[799] - 1_599.0 / 2_048.0) < 0.001
-        assert r.correction_ppm >= -50 && s.telemetry().underruns == 0
+        // The next pull is not touched.
+        let _ = s.push_block(ramp)
+        assert !s.pull_block(mut out).underrun && s.telemetry().stretched_pulls == slower
+        assert (out[700] - out[699]) * 2_048.0 >= 0.999_7
     }
+}
+
+test "source sync: whatever is missing, a slower read stays within 2 per cent and takes only what is there" {
+    let slower: u64 = 0
+    for base in [PHASE_ONE, PHASE_ONE * 2, PHASE_ONE * 441 / 480] {
+        for frames in [480u64, 800, 1_920] {
+            for ppm in [-2_000i64, 0, 5_000] {
+                let step = (base.to_i64() + base.to_i64() * ppm / 1_000_000).to_u64()
+                let whole = base * frames / PHASE_ONE
+                for fill in (whole - whole / 40)..(whole + 12) {
+                    for phase in [0u64, PHASE_ONE / 2, PHASE_ONE - 1] {
+                        let got = fit_step(step, base, fill, phase, frames, 5_000)
+                        if got == step { continue }
+                        slower += 1
+                        assert got < step && got >= base - base / 50
+                        assert (phase + got * (frames - 1)) / PHASE_ONE + 2 <= fill && (phase + got * frames) / PHASE_ONE <= fill
+                    }
+                }
+            }
+        }
+    }
+    assert slower > 1_000
 }
 
 test "source sync drift: equal clocks pass every sample unchanged" {

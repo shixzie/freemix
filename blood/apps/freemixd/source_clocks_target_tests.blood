@@ -1,6 +1,6 @@
 namespace freemixd_main
 
-test "source clocks: the reported target is the one the loop steers to, also after a slip" {
+test "source clocks: the reported target is the one the loop steers to, and a pull read slower counts as an underrun" {
     let config = freemix.audio.source_sync_default_config(48_000, 48_000)
     config.target_fill_frames = 1_600
     let clock = freemix.audio.SourceSyncState.new(config, 1)?
@@ -17,4 +17,8 @@ test "source clocks: the reported target is the one the loop steers to, also aft
     let _ = clock.pull_block(mut out)
     let after = sync_reading(status, .Capture, clock).sample
     assert after.target_us == 1_602 * 1_000_000 / 48_000 && after.underruns == 0 && after.is_valid()
+    // Ten frames short: that pull is read slower, and the statistics count it.
+    let _ = clock.push_block(block[0..790 - clock.fill_frames()])
+    assert !clock.pull_block(mut out).underrun && clock.telemetry().underruns == 0
+    assert sync_reading(status, .Capture, clock).sample.underruns == 1
 }
