@@ -31,6 +31,11 @@ priv fn input_issue(feeds: [FeedStatus], id: u64) -> Option<freemix.protocol.Inp
     .None
 }
 
+/// Its picture is live, and the sound that it is set to have is not there.
+priv fn input_without_sound(feeds: [FeedStatus], id: u64) -> bool {
+    feeds.any { f => f.input == id && f.state != "closed" && f.without_sound == .Some(true) }
+}
+
 priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>)
     -> Option<freemix.protocol.ServerMessage> {
     let show = freemix.engine.authority_show_view(core.engine)
@@ -39,12 +44,15 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
     // Without native media there are no sources to lose, only freezes and titles whose file nobody reads.
     if !status.native && freezes.is_empty() && status.inputs.is_empty() { return .None }
     let issues: Vec<freemix.protocol.InputIssue> = []
+    let silent: Vec<freemix.protocol.WireInputId> = []
     for row in show.inputs {
         if row.lifecycle.closed { continue }
         if input_issue(status.inputs, row.id.value) is .Some(issue) { issues.push(issue) }
+        else if input_without_sound(status.inputs, row.id.value) { silent.push(freemix.protocol.WireInputId { value: row.id.value }) }
     }
     .Some(.InputAvailability(freemix.protocol.InputAvailabilityMessage {
         server: core.server.clone(), revision: core.revision(), frame: show.current_frame, issues: move issues, freezes: move freezes,
+        without_sound: move silent,
     }))
 }
 
@@ -77,6 +85,7 @@ priv fn alias_statuses(aliases: [AliasBinding], mut feeds: Vec<FeedStatus>) {
             for i in 0..count {
                 if feeds[i].input != source.value { continue }
                 if !found { status.state = feeds[i].state.clone() }
+                if feeds[i].without_sound == .Some(true) { status.without_sound = .Some(true) }
                 found = true
             }
             if !found { continue }

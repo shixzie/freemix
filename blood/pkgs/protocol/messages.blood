@@ -600,6 +600,8 @@ pub struct InputLifecycleStatus {
     pub closed: bool,
     pub offline: Option<str>,
     pub preparing: bool = false,
+    /// It is live, but the sound that it is set to have is not there.
+    @std.Json(omit_empty: true) pub without_sound: Option<bool> = .None,
 }
 
 @derive(Eq, Show, std.Json)

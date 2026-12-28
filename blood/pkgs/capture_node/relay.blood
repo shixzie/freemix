@@ -13,7 +13,7 @@ namespace freemix.capture_node
 // a stream the studio opened, and only at a length its format can have, so
 // every length is checked before memory is reserved for it.
 
-pub const RELAY_PROTOCOL: u32 = 3
+pub const RELAY_PROTOCOL: u32 = 4
 pub const RELAY_HEADER_BYTES: u64 = 40
 pub const RELAY_CONTROL_BYTES: u64 = 65_536
 /// One 3840x2160 BGRA picture.
@@ -143,6 +143,9 @@ priv enum RelayToStudio {
     }
     Offers { offers: Vec<RelayOffer> }
     Opened { stream: u64, sound: bool, coding: RelayCoding }
+    /// The sound of an open camera from now on. The answer to `Listen`, and
+    /// said unasked when its microphone goes.
+    Sounds { stream: u64, sound: Option<RelaySound> }
     Closed { stream: u64, reason: RelayStop }
     Pong { id: u64, node_ns: u64 }
     /// Only from a node that was started with a speaker, after the welcome.
@@ -155,6 +158,8 @@ priv enum RelayToNode {
     Refused { reason: RelayRefusal }
     Open { stream: u64, source: u64, format: Option<freemix.io.CaptureFormat>, sound: bool }
     Close { stream: u64 }
+    /// The studio wants the sound of a camera that it opened without one.
+    Listen { stream: u64 }
     /// The studio holds every picture up to this one.
     Seen { stream: u64, sequence: u64 }
     Tally { stream: u64, preview: bool, program: bool }
@@ -321,6 +326,11 @@ priv fn relay_forget(mut lane: RelayLane, stream: u64) {
     lane.waiting.retain { r => r.header.kind == .Control || r.header.stream != stream }
     lane.flights.retain { f => f.stream != stream }
     lane.inbox.limits.retain { l => l.stream != stream }
+}
+
+/// What waits of a stream's sound. Its pictures stay.
+priv fn relay_forget_sound(mut lane: RelayLane, stream: u64) {
+    lane.waiting.retain { r => r.header.kind != .Sound || r.header.stream != stream }
 }
 
 priv fn relay_flying(lane: RelayLane, stream: u64) -> u64 {

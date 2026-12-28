@@ -288,6 +288,8 @@ pub struct InputAvailabilityMessage {
     pub issues: Vec<InputIssue>
     /// Every frozen input that the media side has tried to hold.
     pub freezes: Vec<InputFreezeStatus> = []
+    /// Live inputs whose picture is there and whose sound is not.
+    @std.Json(omit_empty: true) pub without_sound: Vec<WireInputId> = []
 }
 
 pub fn InputAvailabilityMessage.validate(msg: InputAvailabilityMessage) fails { WireError } {
@@ -299,19 +301,29 @@ pub fn InputAvailabilityMessage.validate(msg: InputAvailabilityMessage) fails { 
             if msg.issues[j].input == msg.issues[i].input { fail catalogue_error("input_availability") }
         }
     }
+    if msg.without_sound.len() > MAX_LIST_ITEMS { fail catalogue_error("input_availability") }
+    for i in 0..msg.without_sound.len() {
+        let id = msg.without_sound[i]
+        // Without a picture there is nothing to be without sound.
+        if id.value == 0 || (msg.issues.any { issue => issue.input == id }) { fail catalogue_error("input_availability") }
+        for j in 0..i { if msg.without_sound[j] == id { fail catalogue_error("input_availability") } }
+    }
 }
 
 pub fn InputAvailabilityMessage.matches(msg: InputAvailabilityMessage, revision: u64, frame: u64,
     open: Vec<WireInputId>) -> bool {
     if msg.revision != revision || msg.frame <= frame || (try msg.validate()).is_err() { return false }
     for issue in msg.issues { if !open.contains(issue.input) { return false } }
+    for id in msg.without_sound { if !open.contains(id) { return false } }
     true
 }
 
 pub fn InputAvailabilityMessage.apply_row(msg: InputAvailabilityMessage, id: WireInputId, mut state: InputLifecycleStatus) {
     state.offline = .None
     state.preparing = false
+    state.without_sound = .None
     if state.closed { return }
+    if msg.without_sound.contains(id) { state.without_sound = .Some(true) }
     for issue in msg.issues {
         if issue.input != id { continue }
         if issue.reason is .Some(reason) { state.offline = .Some(reason.token()) }
@@ -328,6 +340,7 @@ priv fn validate_public_row(row: InputStatus) fails { WireError } {
         fail catalogue_error("input_lifecycle")
     }
     if row.look is .Some(look) && !look_valid(look) { fail catalogue_error("look") }
+    if state.without_sound == .Some(true) && (state.closed || state.preparing || state.offline.is_some()) { fail catalogue_error("input_availability") }
     if state.preparing && (state.closed || state.offline.is_some()) { fail catalogue_error("input_availability") }
     if state.offline is .Some(reason) && (state.closed || InputOfflineReason.from_token(reason).is_none()) {
         fail catalogue_error("input_availability")
@@ -357,7 +370,8 @@ pub fn validate_catalogue(inputs: [InputStatus], categories: [InputCategoryStatu
 
 priv fn check_public_update(update: InputUpdate) fails { WireError } {
     validate_public_row(update.row)?
-    if update.delay > MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES || update.row.lifecycle.offline.is_some() || update.row.lifecycle.preparing {
+    if update.delay > MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES || update.row.lifecycle.offline.is_some() || update.row.lifecycle.preparing ||
+        update.row.lifecycle.without_sound.is_some() {
         fail catalogue_error("input_lifecycle")
     }
 }
@@ -425,10 +439,12 @@ pub fn InputChange.apply(change: InputChange, mut inputs: Vec<InputStatus>, mut 
                 }
                 let offline = current.lifecycle.offline.clone()
                 let preparing = current.lifecycle.preparing
+                let without_sound = current.lifecycle.without_sound
                 current = row.row.clone()
                 if !replaced && !current.lifecycle.closed {
                     current.lifecycle.offline = offline
                     current.lifecycle.preparing = preparing
+                    current.lifecycle.without_sound = without_sound
                 }
                 found = true
             }

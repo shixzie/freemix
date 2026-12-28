@@ -1,0 +1,97 @@
+namespace freemixd_main
+
+priv const SOUND_CAMERA: str = "av:video:uid:Cam-1"
+
+priv fn relay_camera_offer(sound: bool) -> freemix.capture_node.RelayOffer {
+    freemix.capture_node.RelayOffer {
+        id: 1, source: .Camera, key: SOUND_CAMERA, name: "Desk camera", formats: [freemix.io.CaptureFormat {
+            width: 16, height: 16, rate: freemix.types.FPS_30, pixel_format: .Bgra, scan: .Progressive,
+        }],
+        sound: if sound { .Some(freemix.capture_node.RelaySound { sample_rate: 48_000, channels: 2 }) } else { .None },
+    }
+}
+
+/// One frame at a time. The picture must be there in each and never go back.
+priv fn relay_play_seen(mut r: RelayRig, count: u64, mut shade: u8, mut heard: u64)
+    needs { freemix.capture_node.RelayLink, freemix.capture_node.RelayGate, std.test.Asserts } {
+    for _ in 0..count {
+        let before = relay_blue(r)
+        shade += 1
+        relay_send(mut r, shade, 0.25)
+        relay_step(mut r)
+        let now = relay_blue(r)
+        assert now >= before && now > 0 && now + 8 >= shade.to_u64()
+        if !r.blocks.is_empty() { heard += 1 }
+    }
+}
+
+test "relay host: a camera on Program gets its late microphone, loses it and gets it back without one frame of loss" {
+    let launch = plan_relay(std.bytes.of_str(relay_test_file("suite", RELAY_SECRET, "").replace("[\"screen\"]", "[\"camera\"]")).view_of(), relay_test_keys(), [])?
+    provide { MemoryRelay } { provide { freemix.capture_node.RelayGate.Table(launch.grants.clone()) } {
+        let project = relay_test_project()?
+        if project.inputs[0].kind is .Device { capture, .. } { project.inputs[0].kind = .Device { stable_key: "relay:suite:${SOUND_CAMERA}", capture } }
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let host = prepare_relay(.Some(launch), project, relay_test_grants(), mut frames)?
+        let node = freemix.capture_node.RelayNode.new(freemix.capture_node.RelayNodeConfig {
+            studio: freemix.capture_node.BrokerEndpoint { host: "127.0.0.1", port: 9_480 }, node_id: "suite", node_name: "Suite",
+            session_id: "user", token: RELAY_SECRET,
+        }, [relay_camera_offer(false)])?
+        node.permit(.Camera, .Granted)
+        node.start()
+        let r = RelayRig { host: move host, node: move node, show: freemix.engine.from_project(project)?, frames: move frames }
+        for _ in 0..6 { relay_step(mut r) }
+        relay_play(mut r, 6, 20, 0.25)
+        let shade = 20u8
+        let heard: u64 = 0
+        relay_play_seen(mut r, 6, mut shade, mut heard)
+        let silent = relay_test_state(r)
+        assert heard == 0 && silent.state == "playing" && silent.without_sound == .Some(true) && silent.fault.is_none()
+        assert std.json.encode(silent).contains("\"without_sound\":true")
+
+        r.node.offer([relay_camera_offer(true)])?
+        relay_play_seen(mut r, 20, mut shade, mut heard)
+        assert heard >= 12 && r.blocks.len() == 1 && std.f32.abs(r.blocks[0].samples[3198] - 0.25) < 0.001
+        let whole = relay_test_state(r)
+        assert whole.without_sound.is_none() && whole.capture is .Some(c) && c.audio
+        assert !std.json.encode(whole).contains("without_sound")
+
+        r.node.offer([relay_camera_offer(false)])?
+        heard = 0
+        relay_play_seen(mut r, 40, mut shade, mut heard)
+        assert heard <= 1 && r.blocks.is_empty() && relay_test_state(r).without_sound == .Some(true)
+        r.node.offer([relay_camera_offer(true)])?
+        relay_play_seen(mut r, 40, mut shade, mut heard)
+        assert r.blocks.len() == 1 && relay_test_state(r).without_sound.is_none()
+
+        let end = relay_test_state(r)
+        assert r.starts == 1 && r.stops == 0 && end.generation == 1 && end.reconnects == 0 && r.program
+        close_relay(mut r.host)
+    } }
+}
+
+test "input availability: a live input without its sound reaches the snapshot and the sample alike, and a fault wins" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let p = default_demo_project()?
+        let config = control_config_for(bun_options("volatile.freemix")?, p)
+        let core = freemix.control.ControlCore.from_project(config, p)?
+        let live = new_media()
+        live.native = true
+        live.inactive_inputs = [
+            FeedStatus { kind: "relay", input: 1, state: "playing", without_sound: .Some(true) },
+            FeedStatus { kind: "relay", input: 2, state: "playing" },
+            FeedStatus { kind: "relay", input: 3, state: "recovering", offline: .Some(.DeviceUnavailable), fault: .Some("node_offline"), without_sound: .Some(true) },
+        ]
+        provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, move live) } {
+            let snap = freemix.ingress.Authority.snapshot()?
+            let .Some(.InputAvailability(sample)) = DaemonMaintenance.availability_sample() else { assert false; return }
+            assert sample.without_sound == [freemix.protocol.WireInputId { value: 1 }]
+            assert snap.inputs[0].lifecycle.without_sound == .Some(true) && snap.inputs[1].lifecycle.without_sound.is_none()
+            assert snap.inputs[2].lifecycle.without_sound.is_none() && snap.inputs[2].lifecycle.offline.is_some()
+            for row in snap.inputs {
+                let state = row.lifecycle.clone()
+                sample.apply_row(row.input, mut state)
+                assert state == row.lifecycle
+            }
+        }
+    }
+}

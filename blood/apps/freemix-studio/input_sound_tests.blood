@@ -1,0 +1,13 @@
+namespace freemix_studio_main
+
+test "inputs board: a live camera without its microphone says so in both languages, and a fault says more" {
+    let view = input_check_view()
+    let before = input_state_text(view, view.catalogue[0])
+    assert !roster_summary(view).contains("without sound")
+    view.catalogue[0].lifecycle.without_sound = .Some(true)
+    assert input_state_text(view, view.catalogue[0]) == "${before}, LIVE WITHOUT ITS SOUND"
+    assert input_state_text(view, view.catalogue[0], .Es).contains("EN VIVO SIN SU SONIDO")
+    assert roster_summary(view).contains("1 without sound")
+    view.catalogue[0].lifecycle.offline = .Some("device_unavailable")
+    assert !input_state_text(view, view.catalogue[0]).contains("WITHOUT")
+}

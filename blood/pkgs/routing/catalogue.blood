@@ -172,6 +172,7 @@ pub fn catalogue_text(inputs: [freemix.protocol.InputStatus], groups: [freemix.p
         for d in delays { if d.input == row.input && d.frames > 0 { out.push(" delay=${d.frames}") } }
         if s.offline is .Some(reason) { out.push(" offline=${reason}") }
         if s.preparing { out.push(" preparing=true") }
+        if s.without_sound == .Some(true) { out.push(" without_sound=true") }
         out.push("\n")
     }
     out

@@ -44,6 +44,8 @@ pub enum RelayNodeEvent {
     /// Begin capturing exactly this and offer it under `stream`.
     Start { stream: u64, source: u64, key: str, format: Option<freemix.io.CaptureFormat>, sound: Option<RelaySound> }
     Stop { stream: u64, source: u64, reason: RelayStop }
+    /// The sound of a running camera begins or ends; its picture goes on.
+    Sound { stream: u64, sound: Option<RelaySound> }
     Tally { stream: u64, source: u64, preview: bool, program: bool }
 }
 
@@ -310,6 +312,34 @@ priv fn relay_node_open(
     .None
 }
 
+/// Gives an open stream a sound, or takes it away, and leaves its picture alone.
+priv fn relay_node_sound(mut n: RelayNode, at: u64, sound: Option<RelaySound>) {
+    let stream = n.streams[at].stream
+    if n.lane.take() is .Some(lane) {
+        // The studio takes none after it has heard that there is none.
+        relay_forget_sound(mut lane, stream)
+        n.lane = .Some(move lane)
+    }
+    n.streams[at].sound = sound
+    n.streams[at].sounds = 0
+    n.streams[at].sound_pts = .None
+    n.events.push(RelayNodeEvent.Sound { stream, sound })
+    let _ = try relay_say_studio(mut n, .Sounds { stream, sound })
+}
+
+/// The studio asks for the sound of a camera that had none when it was opened.
+/// It gets an answer in any case, also that there is still none.
+priv fn relay_node_listen(mut n: RelayNode, stream: u64) fails { RelayFault } {
+    for i in 0..n.streams.len() {
+        if n.streams[i].stream != stream { continue }
+        let sound: Option<RelaySound> = .None
+        for o in n.offers { if o.id == n.streams[i].source && o.source == .Camera && o.source == n.streams[i].kind { sound = o.sound } }
+        if n.streams[i].sound.is_none() && sound.is_some() { relay_node_sound(mut n, i, sound) }
+        else { relay_say_studio(mut n, .Sounds { stream, sound: n.streams[i].sound })? }
+        return
+    }
+}
+
 /// Reports what the OS allows. Losing a permission ends its streams at once.
 pub fn RelayNode.permit(mut n: RelayNode, kind: PermissionKind, state: PermissionState) {
     let _ = n.broker.update_permission(kind, state)
@@ -334,22 +364,27 @@ pub fn RelayNode.end(mut n: RelayNode, stream: u64) {
     }
 }
 
-/// Replaces the list of sources. Streams whose source is gone end. Fails only
-/// for a list that can never be sent, and then keeps the old one.
+/// Replaces the list of sources. Streams whose source is gone end; a camera
+/// whose microphone is gone goes on without it. Fails only for a list that can
+/// never be sent, and then keeps the old one.
 pub fn RelayNode.offer(mut n: RelayNode, offers: Vec<RelayOffer>) fails { RelayFault } {
     if !relay_offers_ok(offers) || !relay_offers_fit(offers) { fail RelayFault.Config }
     if n.offers != offers { n.listed = false }
     n.offers = offers.clone()
     let gone: Vec<u64> = []
+    let muted: Vec<u64> = []
     for s in n.streams {
         let kept = false
         for o in offers {
             if o.id != s.source || o.source != s.kind { continue }
             kept = if s.format is .Some(f) { o.formats.contains(f) } else { true }
-            if s.sound.is_some() && o.sound != s.sound { kept = false }
+            if s.sound.is_none() || o.sound == s.sound { continue }
+            // Another sound is asked for anew, once the studio knows of it.
+            if s.kind == .Camera && s.format.is_some() { muted.push(s.stream) } else { kept = false }
         }
         if !kept { gone.push(s.stream) }
     }
+    for i in 0..n.streams.len() { if muted.contains(n.streams[i].stream) { relay_node_sound(mut n, i, .None) } }
     for stream in gone { n.end(stream) }
     relay_node_list(mut n)
 }
@@ -521,6 +556,11 @@ priv fn relay_node_control(mut n: RelayNode, body: [u8], now_ns: u64) fails { Re
             if live && relay_node_end(mut n, stream, .Studio) {
                 relay_say_studio(mut n, .Closed { stream, reason: .Studio })?
             }
+        }
+        .Listen { stream } => {
+            if !live { fail RelayFault.Protocol }
+            // An unknown one has just ended, which was reported.
+            relay_node_listen(mut n, stream)?
         }
         .Seen { stream, sequence } => {
             if n.lane.take() is .Some(lane) {

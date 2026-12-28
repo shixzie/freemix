@@ -118,11 +118,12 @@ priv fn apply_output_status(mut snapshot: freemix.protocol.SnapshotMessage, stat
     for row in mut snapshot.inputs {
         row.lifecycle.offline = .None
         row.lifecycle.preparing = false
+        row.lifecycle.without_sound = .None
         if row.lifecycle.closed { continue }
         if input_issue(status.inputs, row.input.value) is .Some(issue) {
             if issue.reason is .Some(reason) { row.lifecycle.offline = .Some(reason.token()) }
             else { row.lifecycle.preparing = true }
-        }
+        } else if input_without_sound(status.inputs, row.input.value) { row.lifecycle.without_sound = .Some(true) }
     }
     if !status.native { return }
     snapshot.display_output_status = status.display_output_status.clone()

@@ -3,9 +3,18 @@ namespace freemix_capture_node
 // Helpers are scripted answers, the network is byte vectors and files are in
 // memory. Nothing starts a process or reaches a device, socket or disk.
 
-priv struct ToolChild { args: Vec<str>, out: Vec<u8>, exited: bool, gone: bool = false }
+/// `made` counts the records after the first ones.
+priv struct ToolChild { args: Vec<str>, out: Vec<u8>, exited: bool, gone: bool = false, made: u64 = 0 }
+
+/// What the helper answers when it is asked for microphones. `Mute` is no answer yet.
+@derive(Copy, Eq, Show)
+priv enum BenchMic { Here, Gone, Mute, Broken }
 
 priv service ToolBench {
+    /// Also answers who asked and got nothing so far.
+    fn mics(m: BenchMic)
+    /// One more record of every camera and microphone that runs.
+    fn roll()
     fn permission(p: freemix.io.MacHelperPermission)
     /// The first arguments of every helper started, in order.
     fn started() -> Vec<str>
@@ -13,7 +22,29 @@ priv service ToolBench {
     fn quit(verb: str)
 }
 
-priv fn tool_answer(args: Vec<str>, p: freemix.io.MacHelperPermission) -> (Vec<u8>, bool) {
+/// Rows with four bytes of padding.
+priv fn bench_picture(n: u64) -> Vec<u8> {
+    let rows: Vec<u8> = []
+    for _ in 0..16 {
+        for _ in 0..16 { rows.push_bytes([20u8, 40, 60, 255]) }
+        rows.push_bytes([9u8, 9, 9, 9])
+    }
+    (try freemix.io.mac_encode_frame_record(freemix.io.MacFrameMetadata {
+        sequence: n, native_dropped_total: 0, pts_value: 30 + n.to_i64(), pts_timescale: 30, duration_value: 1,
+        duration_timescale: 30, width: 16, height: 16, stride: 68, payload_len: 1_088, primaries: 1, transfer: 1,
+    }, rows)) catch { _ => [] }
+}
+
+priv fn bench_block(n: u64) -> Vec<u8> {
+    let sound: Vec<u8> = []
+    for _ in 0..12_000 { sound.push_u32_le(0.25f32.to_bits()) }
+    (try freemix.io.mac_encode_audio_block_record(freemix.io.MacAudioBlockMetadata {
+        sequence: n, native_dropped_total: 0, pts_value: 48_000 + n.to_i64() * 6_000, pts_timescale: 48_000, sample_rate: 48_000,
+        channels: 2, sample_count: 6_000, payload_len: 48_000,
+    }, sound)) catch { _ => [] }
+}
+
+priv fn tool_answer(args: Vec<str>, p: freemix.io.MacHelperPermission, mic: BenchMic) -> (Vec<u8>, bool) {
     let out: Vec<u8> = []
     let done = false
     let made = try {
@@ -28,12 +59,13 @@ priv fn tool_answer(args: Vec<str>, p: freemix.io.MacHelperPermission) -> (Vec<u
                 })?
             }
             "discover-audio" => {
-                done = true
-                out = freemix.io.mac_encode_audio_discovery(freemix.io.MacAudioDiscovery {
-                    permission: p, devices: if p != .Granted { [] } else { [freemix.io.MacAudioDevice {
+                done = mic != .Mute
+                if mic == .Broken { out.push_bytes(b"nonsense") }
+                else if done { out = freemix.io.mac_encode_audio_discovery(freemix.io.MacAudioDiscovery {
+                    permission: p, devices: if p != .Granted || mic == .Gone { [] } else { [freemix.io.MacAudioDevice {
                         id: "Mic-1", name: "Desk mic", formats: [freemix.io.MacAudioFormat { sample_rate: 48_000, channels: 2 }],
                     }] },
-                })?
+                })? }
             }
             "list" => {
                 done = true
@@ -43,27 +75,13 @@ priv fn tool_answer(args: Vec<str>, p: freemix.io.MacHelperPermission) -> (Vec<u
                 if args[1] == "display" {
                     for _ in 0..256 { out.push_bytes([1u8, 2, 3, 0]) }
                 } else {
-                    // Rows with four bytes of padding.
                     out.push_bytes(freemix.io.MAC_CAPTURE_MAGIC)
-                    let rows: Vec<u8> = []
-                    for _ in 0..16 {
-                        for _ in 0..16 { rows.push_bytes([20u8, 40, 60, 255]) }
-                        rows.push_bytes([9u8, 9, 9, 9])
-                    }
-                    out.push_bytes(freemix.io.mac_encode_frame_record(freemix.io.MacFrameMetadata {
-                        sequence: 0, native_dropped_total: 0, pts_value: 30, pts_timescale: 30, duration_value: 1,
-                        duration_timescale: 30, width: 16, height: 16, stride: 68, payload_len: 1_088, primaries: 1, transfer: 1,
-                    }, rows)?)
+                    out.push_bytes(bench_picture(0))
                 }
             }
             "capture-audio" => {
                 out.push_bytes(freemix.io.MAC_AUDIO_CAPTURE_MAGIC)
-                let sound: Vec<u8> = []
-                for _ in 0..12_000 { sound.push_u32_le(0.25f32.to_bits()) }
-                out.push_bytes(freemix.io.mac_encode_audio_block_record(freemix.io.MacAudioBlockMetadata {
-                    sequence: 0, native_dropped_total: 0, pts_value: 48_000, pts_timescale: 48_000, sample_rate: 48_000,
-                    channels: 2, sample_count: 6_000, payload_len: 48_000,
-                }, sound)?)
+                out.push_bytes(bench_block(0))
             }
             _ => {
                 for _ in 0..1_600 { out.push_u32_le(0.5f32.to_bits()) }
@@ -78,7 +96,29 @@ priv fn tool_answer(args: Vec<str>, p: freemix.io.MacHelperPermission) -> (Vec<u
 priv layer ToolBenchMemory: freemix.process.Processes, ToolBench {
     let rows: std.sync.Mutex<Vec<ToolChild>> = std.sync.Mutex.new([])
     let allowed: std.sync.Mutex<freemix.io.MacHelperPermission> = std.sync.Mutex.new(freemix.io.MacHelperPermission.Granted)
+    let heard: std.sync.Mutex<BenchMic> = std.sync.Mutex.new(BenchMic.Here)
     fn permission(p: freemix.io.MacHelperPermission) { allowed.with { mut a => a = p } }
+    fn mics(m: BenchMic) {
+        heard.with { mut h => h = m }
+        rows.with { mut list =>
+            for c in mut list {
+                if c.args[0] != "discover-audio" || c.exited || c.gone { continue }
+                let (out, exited) = tool_answer(c.args, .Granted, m)
+                c.out = move out
+                c.exited = exited
+            }
+        }
+    }
+    fn roll() {
+        rows.with { mut list =>
+            for c in mut list {
+                if c.exited || c.gone || c.args.contains("display") { continue }
+                c.made += 1
+                if c.args[0] == "capture" { c.out.push_bytes(bench_picture(c.made)) }
+                if c.args[0] == "capture-audio" { c.out.push_bytes(bench_block(c.made)) }
+            }
+        }
+    }
     fn started() -> Vec<str> {
         rows.with { list =>
             let out: Vec<str> = []
@@ -97,7 +137,7 @@ priv layer ToolBenchMemory: freemix.process.Processes, ToolBench {
     fn start(spec: freemix.process.ProcSpec) -> u64 {
         assert spec.env == .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"].to_vec())
         let p = allowed.with { a => a }
-        let (out, exited) = tool_answer(spec.args, p)
+        let (out, exited) = tool_answer(spec.args, p, heard.with { h => h })
         rows.with { mut list =>
             list.push(ToolChild { args: spec.args.clone(), out: out.clone(), exited })
             list.len()

@@ -100,6 +100,8 @@ pub struct ApiInputView {
     pub closed: bool
     pub offline: Option<str>
     pub preparing: bool = false
+    /// Live, but the sound that it is set to have is not there.
+    @std.Json(omit_empty: true) pub without_sound: Option<bool> = .None
     /// Frames that it is shown and heard late.
     pub delay_frames: u32 = 0
 }
@@ -235,6 +237,7 @@ pub fn api_input_view(status: freemix.protocol.InputStatus) -> ApiInputView {
         closed: status.lifecycle.closed,
         offline: status.lifecycle.offline.clone(),
         preparing: status.lifecycle.preparing,
+        without_sound: status.lifecycle.without_sound,
     }
 }
 

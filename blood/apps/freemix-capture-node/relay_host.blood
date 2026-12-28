@@ -24,7 +24,14 @@ priv struct RelayHost {
     retiring: Vec<u64> = []
     fault: Option<freemix.capture_node.RelayFault> = .None
     said: Vec<str> = []
+    /// When the camera was found that waits for its microphone.
+    found_ms: Option<u64> = .None
 }
+
+/// How long the first camera waits for the first answer about its microphone,
+/// once it was found itself. Listing takes well under a second when nothing is
+/// wrong, and the studio calls an input offline after five.
+priv const HOST_SOUND_WAIT_MS: u64 = 2_000
 
 priv fn host_say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("freemix-capture-node: ${text}") }
 
@@ -177,12 +184,28 @@ priv fn host_look(mut h: RelayHost, now: u64)
         }
     }
     let offers = freemix.capture_node.relay_host_offers(h.options, h.inventory)
+    if host_waits(mut h, offers, now) { offers.retain { o => !host_with_microphone(o) } }
     if offers == h.offers { return }
     for o in offers {
         if !(h.offers.any { old => old.key == o.key }) { host_say("offering relay:${h.options.node_id}:${o.key}") }
     }
     if (try h.node.offer(offers)).is_err() { host_trouble(mut h, "a source could not be offered") }
     h.offers = move offers
+    // Before a microphone that is gone sends another block.
+    host_events(mut h)
+}
+
+/// The microphone belongs to the first camera, whose ID is 1.
+priv fn host_with_microphone(o: freemix.capture_node.RelayOffer) -> bool { o.source == .Camera && o.id == 1 }
+
+/// Whether the first camera is still held back: a studio that opens it before
+/// the microphone is known would open it without sound.
+priv fn host_waits(mut h: RelayHost, offers: Vec<freemix.capture_node.RelayOffer>, now: u64) -> bool {
+    // An answer of any kind, a failure too, sets when to ask again.
+    if h.options.microphone.is_none() || h.microphones.due > 0 || !(offers.any { o => host_with_microphone(o) }) { return false }
+    let since = h.found_ms ?? now
+    h.found_ms = .Some(since)
+    now.saturating_sub(since) < HOST_SOUND_WAIT_MS
 }
 
 // ---------------------------------------------------------------- captures
@@ -219,12 +242,28 @@ priv fn host_open(mut h: RelayHost, stream: u64, key: str, format: Option<freemi
             "capture", device.path.clone(), "${f.width}", "${f.height}", "${f.rate.num}", "${f.rate.den}",
         ], format, .None))
     }
-    if sound is .Some(s) {
-        let .Some(wanted) = h.options.microphone else { return false }
-        let .Some((id, _)) = freemix.capture_node.relay_find_microphone(h.inventory, wanted) else { return false }
-        h.feeds.push(feed_new(stream, .Microphone, ["capture-audio", id, "${s.sample_rate}", "${s.channels}"], .None, sound))
-    }
+    if sound is .Some(s) { return host_listen(mut h, stream, s) }
     true
+}
+
+priv fn host_listen(mut h: RelayHost, stream: u64, s: freemix.capture_node.RelaySound) -> bool {
+    let .Some(wanted) = h.options.microphone else { return false }
+    let .Some((id, _)) = freemix.capture_node.relay_find_microphone(h.inventory, wanted) else { return false }
+    h.feeds.push(feed_new(stream, .Microphone, ["capture-audio", id, "${s.sample_rate}", "${s.channels}"], .None, .Some(s)))
+    true
+}
+
+/// Ends the microphone of a stream and leaves its camera alone.
+priv fn host_hush(mut h: RelayHost, stream: u64) needs { freemix.process.Processes } {
+    let i: u64 = 0
+    while i < h.feeds.len() {
+        if h.feeds[i].stream != stream || h.feeds[i].kind != .Microphone {
+            i += 1
+            continue
+        }
+        if h.feeds[i].child.take() is .Some(child) { host_retire(mut h.retiring, child) }
+        let _ = h.feeds.try_remove(i)
+    }
 }
 
 priv fn host_close(mut h: RelayHost, stream: u64) needs { freemix.process.Processes, Desktop } {
@@ -256,6 +295,13 @@ priv fn host_events(mut h: RelayHost) needs { std.sys.Stdio, freemix.process.Pro
                     host_close(mut h, stream)
                     h.node.end(stream)
                 }
+            }
+            .Sound { stream, sound } => {
+                host_hush(mut h, stream)
+                if sound is .Some(s) {
+                    if host_listen(mut h, stream, s) { host_say("the microphone joins the camera") }
+                    else { host_trouble(mut h, "the microphone could not join the camera") }
+                } else { host_say("the microphone is gone; the camera goes on without it") }
             }
             .Stop { stream, reason, .. } => {
                 if (h.feeds.any { f => f.stream == stream }) || (h.shares.any { f => f.stream == stream }) { host_say("stopped sharing (${std.text.show(reason)})") }
