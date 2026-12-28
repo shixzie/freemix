@@ -789,6 +789,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
     fn service_io(mut live: MediaState, draining: bool) -> bool {
         watch_sound(mut live, draining, std.sys.Clock.now() / 1_000_000)
         say_sources(mut live)
+        tell_work(mut live.work)
         if !live.native { return true }
         if draining {
             GuestStudio.close(mut live)

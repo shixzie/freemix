@@ -80,12 +80,12 @@ If you have a checkout of Blood's own source, use it as a READ ONLY reference (n
 ## While protocol 2.201 is open
 
 Protocol 2.201 and project schema 119 were raised once, for several parts that land one after the other. The list is open until the coordinator writes
-"2.201 CLOSED"; no build leaves the tree before that. The names that each part uses on the wire and in saved files are told in the section "Protocol 2.201" of
-`docs/spec/server-client-protocol.md`; the wire and the project are JSON, so there are names to keep apart and no numbers.
+"2.201 CLOSED"; no build leaves the tree before that. The names that each part may use on the wire and in saved files are kept by the coordinator in
+`sbx/ready/g3-wasm.2201.md`; the wire and the project are JSON, so there are names to reserve and no numbers.
 
 1. Do not touch either number, in code, in a test or in a document. A test that needs one takes `CURRENT_PROTOCOL_VERSION` or `CURRENT_SCHEMA_VERSION`.
-2. Before you add a name, look for it in that section and in `pkgs/protocol`: no two parts may use the same one.
-3. Only add: new messages, new enum values, new fields that have a default. A changed limit or meaning, or a removed field, is told in that section as a change.
+2. Use the reserved names. For another one, enter it in that table first.
+3. Only add: new messages, new enum values, new fields that have a default. A changed limit or meaning, or a removed field, goes into the table marked CHANGED.
 4. Put new rows at the end of the lists in `messages`, `client_json`, `server_json` and `codec` of `pkgs/protocol`.
 5. Bring a test of the exact text on the wire or in the file, one refused bad value, and one sentence for the section "Protocol 2.201" of
    `docs/spec/server-client-protocol.md`.

@@ -5676,6 +5676,11 @@ implementation). Each part adds its sentence here when it lands.
   catalogue row) or `CertificateUntrusted` (`certificate_untrusted`): the server
   of a network source refuses the login, or shows a certificate that nobody this
   station trusts vouches for (IN-015).
+- A row of the script desk whose WebAssembly module could not be read just now
+  has the `issue` `script_module_unread` (RC-011), and `SetScript` names the
+  same word for `source`. The daemon reads the file again at growing intervals.
+  `script_module_damaged` is left for a file that was read and is not the
+  module.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
