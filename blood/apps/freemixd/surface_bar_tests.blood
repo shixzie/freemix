@@ -202,13 +202,16 @@ test "surface t-bar: a pull made while the disk held the show takes only the Pre
                         // The desk waits for the show, and the show for the disk.
                         assert freemix.ingress.Authority.waiting().is_some() && ControlSurface.report().accepted == 0
                         for _ in 0..12 {
-                            let _ = disk.turn()
-                            let _ = DaemonMaintenance.journal_turn(false)
+                            // Without a job the writer sleeps until somebody gives one, and only this thread could.
+                            if freemix.ingress.Authority.waiting().is_some() {
+                                assert disk.turn()
+                                let _ = DaemonMaintenance.journal_turn(false)
+                            }
                             frame += 1
                             let _ = DaemonMaintenance.tick(frame, frame * 33)
                             ControlSurface.poll_once(frame * 33)
                         }
-                        assert freemix.ingress.Authority.waiting().is_none()
+                        std.test.assert_eq("a command still waits for the disk after 12 turns", "${freemix.ingress.Authority.waiting().is_some()}", "false")
                         let after = SurfaceShow.read_surface([])
                         let .Some(mix) = after.bar(1) else { assert false; return }
                         assert mix.held.is_none() && ControlSurface.report().input.refused == 0
@@ -233,11 +236,11 @@ priv fn sub_tick(frame: u64) needs { SuStage, http.Ticker, std.sys.Clock, std.sy
 }
 
 /// The journal takes no end of a T-bar for as many times as `left` says.
-priv layer SubFull(left: std.sync.Mutex<u64>): freemix.ingress.Authority needs { freemix.ingress.Authority } {
+priv layer SubFull(left: std.sync.Shared<std.sync.Mutex<u64>>): freemix.ingress.Authority needs { freemix.ingress.Authority } {
     fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
         -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
         if cmd.payload is .Bank { operation: .SecondaryMixCommitTBar { .. } | .SecondaryMixCancelTBar { .. } } {
-            let no = left.with { mut n => {
+            let no = left.with_mutex { mut n => {
                 let full = n > 0
                 if full { n -= 1 }
                 full
@@ -252,8 +255,8 @@ priv layer SubFull(left: std.sync.Mutex<u64>): freemix.ingress.Authority needs {
 test "surface t-bar: a take that the journal refuses is made as soon as it can be, and the log says when it cannot" {
     let config = sub_config()?
     let core = su_core()
-    let left: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
-    defer { let _ = std.sync.Mutex.into_inner(move left) }
+    let left = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex(move left)
     provide { std.sys.Stdio.Capture, std.sys.Clock.Test, SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         provide { OscNet, SuAuthority(core), DoorIdle } { provide { SubFull(left) } {
             provide { SurfaceBook.Off, ControlSurface.Live(config) } { provide { SurfaceTicker } {
@@ -263,37 +266,37 @@ test "surface t-bar: a take that the journal refuses is made as soon as it can b
                 su_turn(2)
                 assert sub_held() == .Some(4_720)
                 // One refusal each: the fader lies still, and the next frame asks again.
-                left.with { mut n => n = 1 }
+                left.with_mutex { mut n => n = 1 }
                 SuMidi.play([0xB0u8, 7, 0])
                 su_turn(3)
                 assert sub_held() == .Some(4_720)
                 su_turn(4)
                 assert sub_held().is_none() && sub_program(1)
-                left.with { mut n => n = 1 }
+                left.with_mutex { mut n => n = 1 }
                 SuMidi.play([0xB0u8, 7, 127])
                 su_turn(5)
                 assert sub_held() == .Some(0) && sub_program(1)
                 su_turn(6)
                 assert sub_held().is_none() && sub_program(2) && ControlSurface.report().input.refused == 2
 
-                left.with { mut n => n = 1_000_000 }
+                left.with_mutex { mut n => n = 1_000_000 }
                 SuMidi.play([0xB0u8, 7, 0])
                 for frame in 7..310 { sub_tick(frame) }
                 assert sub_held() == .Some(0) && sub_program(2)
                 // Ten seconds.
                 assert ControlSurface.report().input.refused == 2 + 15 && ControlSurface.report().stuck == 2
-                left.with { mut n => n = 0 }
+                left.with_mutex { mut n => n = 0 }
                 for frame in 310..342 { sub_tick(frame) }
                 assert sub_held().is_none() && sub_program(1) && ControlSurface.report().stuck == 0
 
                 // Unplugged it is stuck all the same, until somebody ends it.
-                left.with { mut n => n = 1_000_000 }
+                left.with_mutex { mut n => n = 1_000_000 }
                 SuMidi.play([0xB0u8, 7, 127])
                 for frame in 342..440 { sub_tick(frame) }
                 SuMidi.plug(.None)
                 for frame in 440..450 { sub_tick(frame) }
                 assert sub_held() == .Some(0) && ControlSurface.report().stuck == 2
-                left.with { mut n => n = 0 }
+                left.with_mutex { mut n => n = 0 }
                 assert sub_other(.Commit, "by hand")
                 sub_tick(450)
                 assert sub_program(2) && ControlSurface.report().stuck == 0
