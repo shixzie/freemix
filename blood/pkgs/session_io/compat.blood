@@ -84,7 +84,7 @@ priv fn vmix_input(
         .Respond { payload, close } => {
             peer.closing = close
             // Only for the lines that are here already.
-            if peer.has_lines() { peer.own = move own }
+            if has_lines(peer) { peer.own = move own }
             queue(mut peer, payload, now)
         }
         .Dispatch(call) => {
@@ -98,7 +98,7 @@ priv fn vmix_input(
                 mut desk, mut sequence, now)
             match move start {
                 .Done(outcome, left) => {
-                    if asked.aimed.is_some() && peer.has_lines() { peer.own = if left.is_some() { left.clone() } else { asked.aimed.clone() } }
+                    if asked.aimed.is_some() && has_lines(peer) { peer.own = if left.is_some() { left.clone() } else { asked.aimed.clone() } }
                     answer_function(mut peer, outcome, now)
                 }
                 .Parked(function) => {

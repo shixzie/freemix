@@ -90,7 +90,7 @@ priv fn from_browser(line: str) -> bool {
 }
 
 /// Whether lines of it are here that nobody has looked at.
-fn Peer.has_lines(peer: Peer) -> bool { peer.unread || peer.next_line < peer.pending.len() }
+priv fn has_lines(peer: Peer) -> bool { peer.unread || peer.next_line < peer.pending.len() }
 
 priv fn split_lines(mut peer: Peer) -> bool {
     let .Ok(lines) = (try peer.rx.extract_lines()) else {
