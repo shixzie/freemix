@@ -4,11 +4,8 @@
 . tools/e2e/lib.sh
 . tools/e2e/relay_run.sh
 HERE="$PWD/tools/e2e"
-export DEBIAN_FRONTEND=noninteractive
 if ! command -v Xvfb >/dev/null || ! command -v openbox >/dev/null || ! /usr/bin/python3 -c 'import Xlib' 2>/dev/null; then
-    apt-get -o DPkg::Lock::Timeout=180 update -qq >"$FM_WORK/apt.log" 2>&1 || true
-    apt-get -o DPkg::Lock::Timeout=180 install -y -qq --no-install-recommends xvfb x11-utils x11-xserver-utils openbox python3-xlib >>"$FM_WORK/apt.log" 2>&1 ||
-        { tail -n 5 "$FM_WORK/apt.log" >&2; fail "the X11 packages could not be installed"; }
+    lacks_packages xvfb x11-utils x11-xserver-utils openbox python3-xlib
 fi
 need Xvfb xprop xsetroot openbox ffmpeg python3 blood
 build_release

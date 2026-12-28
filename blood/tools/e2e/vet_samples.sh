@@ -1,10 +1,10 @@
 #!/bin/sh
 # Costs of the input checker with files that other programs made: presentations by LibreOffice, fonts as Debian ships
-# them, a title of ours. Linux with root: installs LibreOffice and fonts. Then the whole of vet_daemon.sh runs with them.
+# them, a title of ours. Then the whole of vet_daemon.sh runs with them.
 . tools/e2e/lib.sh
 need_binary freemixd
-command -v soffice >/dev/null 2>&1 || { apt-get update && apt-get install -y --no-install-recommends libreoffice-impress; } >"$FM_WORK/apt.log" 2>&1 || fail "cannot install LibreOffice"
-apt-get install -y --no-install-recommends fonts-dejavu-core fonts-noto-core fonts-noto-cjk >>"$FM_WORK/apt.log" 2>&1 || fail "cannot install fonts"
+command -v soffice >/dev/null 2>&1 || lacks_packages libreoffice-impress
+want_packages fonts-dejavu-core fonts-noto-core fonts-noto-cjk
 export FM_VET_SAMPLES="$FM_WORK/samples" HOME="$FM_WORK/home"
 mkdir -p "$FM_VET_SAMPLES" "$HOME"
 # Two hundred slides of text, which LibreOffice then writes in each format.

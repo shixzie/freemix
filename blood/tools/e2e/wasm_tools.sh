@@ -1,21 +1,13 @@
-# Sourced by the wasm_*.sh scripts. Installs the exact compilers whose modules are in the tree, and compares
-# with those modules. Whatever is missing is a failure: nothing here passes without having compared.
+# Sourced by the wasm_*.sh scripts. Finds the exact compilers whose modules are in the tree, and compares
+# with those modules. Nothing here passes without having compared.
 CLANG_19=19.1.7
 CLANG_22=22.1
 ASSEMBLYSCRIPT=0.28.21
 
 wasm_fail() { echo "FAIL $1" >&2; exit 1; }
 
-# wasm_packages NAME...: installs Debian packages that are not here yet.
-wasm_packages() {
-    missing=""
-    for p in "$@"; do dpkg-query -W -f '${Status}' "$p" 2>/dev/null | grep -q 'ok installed' || missing="$missing $p"; done
-    [ -n "$missing" ] || return 0
-    [ "$(id -u)" = 0 ] && command -v apt-get >/dev/null || wasm_fail "these packages are needed:$missing"
-    # shellcheck disable=SC2086
-    { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $missing; } >"$FM_WORK/apt.log" 2>&1 ||
-        { tail -n 5 "$FM_WORK/apt.log" >&2; wasm_fail "could not install:$missing"; }
-}
+. tools/e2e/present.sh
+wasm_packages() { want_packages "$@"; } # NAME...
 
 # wasm_clang MAJOR VERSION: another version makes other modules, so it is refused.
 # FM_WASM_LLVM names a folder with LLVM's own release of that version, for a system whose packages have another one.

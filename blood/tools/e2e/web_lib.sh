@@ -24,12 +24,12 @@ web_story() {
     return "$story_code"
 }
 
-# web_install PROGRAM PACKAGE...: only what the machine lacks. A Chromium must also be able to use $FM_WORK.
+. tools/e2e/present.sh
+# web_install PROGRAM PACKAGE...: the machine must have the program, and a Chromium must be able to use $FM_WORK.
+# It installs nothing any more.
 web_install() {
     program=$1; shift
-    command -v "$program" >/dev/null 2>&1 ||
-    { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@"; } >"$FM_WORK/apt.log" 2>&1 ||
-        { tail -5 "$FM_WORK/apt.log"; echo "FAIL cannot install $*"; exit 1; }
+    command -v "$program" >/dev/null 2>&1 || lacks_packages "$@"
     [ "$program" != chromium ] || python3 -B tools/e2e/chromium_start.py --place || exit 77
 }
 
