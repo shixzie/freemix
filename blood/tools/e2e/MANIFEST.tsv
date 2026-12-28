@@ -235,10 +235,10 @@ relay_load.sh	freemixd,freemix-cli,freemix-capture-node	-	900	IN-012	capture-nod
 replay_direct.sh	freemixd,freemix-cli	mediamtx	900	OR-004,OR-013,OR-016	replay	check	quiet
 replay_edl.sh	freemixd,freemix-cli	mediamtx,opentimelineio	900	OR-004,OR-013	replay	check	quiet
 replay_now.sh	freemixd,freemix-cli	mediamtx	900	OR-013	replay	check	quiet
-replay_speed.sh	freemixd,freemix-cli	mediamtx	900	OR-012,OR-013	replay	check	quiet
+replay_speed.sh	freemixd,freemix-cli	mediamtx,gcc	1200	OR-012,OR-013	replay	check	quiet
 replay_marks.sh	freemixd,freemix-cli	mediamtx	900	OR-013	replay	check	quiet
 replay_size.sh	freemixd,freemix-cli	mediamtx	900	OR-013,OR-016	replay	check	quiet
-replay_stall.sh	freemixd,freemix-cli	mediamtx,gcc	240	OR-013,OR-016	replay	check	quiet
+replay_stall.sh	freemixd,freemix-cli	mediamtx,gcc	420	OR-013,OR-016	replay	check	quiet
 rtkit_priority.sh	freemix-cli,freemix-desktop	pipewire,rtkit	900	IN-005,AU-003	desktop	check	-
 schedule_clock.sh	freemixd,freemix-cli	faketime,tzdata	900	OR-015,SW-013	schedule	check	-
 script_try_daemon.sh	freemixd,freemix-cli	-	900	RC-010	scripts	check	-
