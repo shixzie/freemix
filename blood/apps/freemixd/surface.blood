@@ -76,6 +76,8 @@ pub struct SurfaceReport {
     pub motions: u64 = 0
     pub tally_sent: u64 = 0
     pub tally_unsent: u64 = 0
+    /// Mixes with a T-bar that its fader could not end, as bits 1 to 16, until the show no longer holds it.
+    pub stuck: u64 = 0
 }
 
 /// Faders, buttons and lamps, and beside them the encoders and wheels of the
@@ -261,12 +263,23 @@ priv fn surface_send_all(mut parts: SurfaceParts) {
     for i in 0..parts.tallies.rows.len() { parts.tallies.unsent(i) }
 }
 
-priv fn surface_unended_line(mix: u8) -> str {
+priv fn surface_has(mixes: u64, mix: u64) -> bool { (mixes >> mix) % 2 == 1 }
+
+/// Those whose T-bar is still held, by whomever: it stays so when the fader is unplugged.
+priv fn surface_still(mixes: u64, view: freemix.automation.SurfaceView) -> u64 {
+    let out = 0u64
+    for mix in 1..=16u64 {
+        if surface_has(mixes, mix) && view.bar(mix.to_u8()) is .Some(bar) && bar.held.is_some() { out += 1u64 << mix }
+    }
+    out
+}
+
+priv fn surface_unended_line(mix: u64) -> str {
     "freemixd: the T-bar of mix ${mix} cannot be ended although its fader lies at the end, and the picture may still be mixed; it is tried again once a second. Check the project's disk, or end it with `freemix-cli remote 127.0.0.1:PORT mix tbar-commit ${mix}` or `mix tbar-cancel ${mix}`"
 }
 
 priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now_ms: u64)
-    needs { std.sys.Net, std.sys.Stdio, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, freemix.ingress.Authority } {
+    needs { std.sys.Net, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, freemix.ingress.Authority } {
     if s.polled_ms is .Some(last) && now_ms.saturating_sub(last) > freemix.automation.SURFACE_PRESS_MS { s.late = true }
     s.polled_ms = .Some(now_ms)
     let waiting = false
@@ -338,7 +351,7 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
         } else if order.command is .Bar { mix, .. } { stuck.push(mix) }
         parts.desk.answered(order, !(result is .Err(.Refused)))
     }
-    for mix in parts.desk.unended() { std.sys.Stdio.eprintln(surface_unended_line(mix)) }
+    for mix in parts.desk.unended() { if !surface_has(s.report.stuck, mix.to_u64()) { s.report.stuck += 1u64 << mix.to_u64() } }
     if parts.replay {
         // A selection made in this frame already counts for the wheels.
         parts.wheels.follow(parts.desk.selected())
@@ -448,7 +461,7 @@ priv fn surface_dark(mut s: SurfaceState, desk: freemix.automation.SurfaceDesk, 
 }
 
 pub layer ControlSurface.Live(config: SurfaceConfig): ControlSurface
-    needs { std.sys.Net, std.sys.Stdio, std.os.Libc, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, freemix.ingress.Authority } {
+    needs { std.sys.Net, std.os.Libc, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, freemix.ingress.Authority } {
     let state: std.sync.Mutex<SurfaceState> = std.sync.Mutex.new(SurfaceState {})
 
     fn open() -> u64 fails { SurfaceOpenError } {
@@ -468,6 +481,7 @@ pub layer ControlSurface.Live(config: SurfaceConfig): ControlSurface
                 surface_poll(mut s, mut parts, config.run, now_ms)
                 s.parts = .Some(move parts)
             }
+            if s.report.stuck != 0 { s.report.stuck = surface_still(s.report.stuck, SurfaceShow.read_surface([])) }
         }
     }
 
@@ -486,11 +500,23 @@ pub layer ControlSurface.Live(config: SurfaceConfig): ControlSurface
     }
 }
 
-/// Serves surfaces from the reactor, and only while the server is not stopping.
-priv layer SurfaceTicker: http.Ticker needs { http.Ticker, ControlSurface } {
+/// Serves surfaces from the reactor, and only while the server is not stopping. It writes the log line of a T-bar that
+/// cannot be ended, once for each time.
+priv layer SurfaceTicker: http.Ticker needs { http.Ticker, ControlSurface, std.sys.Stdio } {
+    let told: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+
     fn on_tick(now_ms: u64) -> http.TickAction {
         let action = http.Ticker.on_tick(now_ms)
-        if action is .Continue { ControlSurface.poll_once(now_ms) }
+        if action is .Continue {
+            ControlSurface.poll_once(now_ms)
+            let stuck = ControlSurface.report().stuck
+            let before = told.with { mut mixes => std.mem.replace<u64>(mut mixes, stuck) }
+            if stuck != before {
+                for mix in 1..=16u64 {
+                    if surface_has(stuck, mix) && !surface_has(before, mix) { std.sys.Stdio.eprintln(surface_unended_line(mix)) }
+                }
+            }
+        }
         action
     }
 }
