@@ -60,7 +60,7 @@ priv fn ogh_look(mine: str) -> str needs { std.sys.Process } fails { std.sys.IoE
     std.text.trim(std.text.from_utf8_lossy(av_tool("sh", ["-c", std.text.replace(OGH_LOOK, "OGH", mine)].to_vec(), 65_536)?.stdout))
 }
 
-test "output group: a stop ends an encoder that ignores signals, with the recording whole and nothing left behind" {
+test "output group: a stop ends an encoder that ignores signals at its deadline, with the recording whole and nothing left behind" {
     provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
         if !std.sys.Fs.exists("/proc/self/stat")? { return }
         let tmp = std.test.TempDir.with_prefix("freemix-hang")?

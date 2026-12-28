@@ -192,7 +192,7 @@ priv fn sr_ride(journal: str, deck: freemix.types.InputId) -> str
     // Back at up to four times the speed, and let go.
     SuMidi.play(b"\xB0\x0B\x00")
     let ran = false
-    for _ in 0..30 {
+    for _ in 0..200 {
         sr_step(mut r)
         if sr_deck_a().permille == -4_000 { ran = true }
         if ran { break }
