@@ -112,6 +112,8 @@ def run(bundle, codec, fps, seconds):
             end = time.time() + 30
             while time.time() < end and d.encoder():
                 time.sleep(0.1)
+            # Its counts are those of the take. What came after the first look, up to the stop, is only in the second.
+            out["rows"] = [out["row"], d.slot()]
         d.p.terminate()
         check("%s: the daemon ends in order" % d.name, d.p.wait(60) == 0)
         out["log"] = d.said()
@@ -131,6 +133,13 @@ def steady(pictures, holds, step=1):
         else:
             runs.append([p, 1])
     return [r for r in runs[1:-1] if r[0] is None or r[1] != holds] + [(a[0], b[0]) for a, b in zip(runs, runs[1:]) if a[0] and b[0] and b[0][1] != a[0][1] + step]
+
+
+def drift(pictures, fps, holds, step):
+    """By how many frames of the show the end of the file is later than its beginning, by the numbers in its pictures. A tick that is in
+    no file makes this less than 0 and stays; a repeat for a tick that the show skipped is made good by the next picture."""
+    late = [i - p[1] * holds / step for i, p in enumerate(pictures) if p]
+    return min(late[-fps:]) - min(late[:fps])
 
 
 def kept(folder, name):
@@ -162,13 +171,17 @@ def case(size, codec, fps, seconds):
     if not alone or not got:
         return
     note(timing % (codec, got["p50"], got["p99"], got["max"], 1000 / fps, got["late"], got["skipped"], got["ticks"]))
-    row, gaps = got["row"], got["row"].get("gaps") or {}
-    note("the encoder had %s of %d processors; the recorder: %s" % ("%.2f" % got["cores"] if got["cores"] else "an unknown share", os.cpu_count(), row))
+    gaps = [r.get("gaps") or {} for r in got["rows"]]
+    repeated, silent, missing = (max(g.get(k, 0) for g in gaps) for k in ("repeated", "silent", "missing"))
+    dropped = max(r.get("dropped_frames", 0) for r in got["rows"])
+    note("the encoder had %s of %d processors; the recorder: %s" % ("%.2f" % got["cores"] if got["cores"] else "an unknown share", os.cpu_count(), got["rows"][1]))
     small = re.findall(r"FREEMIXD_RECORDER_PIPE\t.*", got["log"])
     check("the system gave the encoder a wide pipe", not small, small)
     cuts = re.findall(r"FREEMIXD_RECORDER_CUT\t.*", got["log"])
     check("no cut", not cuts, cuts)
-    check("the daemon tells no repeated and no missing picture", not any(gaps.get(k) for k in ("repeated", "missing")) and not row.get("dropped_frames"), row)
+    # `silent` are the repeats for ticks that the show itself skipped, for which there never was a picture. Nothing else is excused.
+    check("the recorder repeated nothing but what the show skipped, and misses nothing", repeated == silent and dropped == repeated and missing == 0,
+          {"repeated": repeated, "skipped by the show": silent, "missing": missing, "dropped": dropped})
     if not check("one file", len(got["files"]) == 1, got["files"]):
         return
     path = got["files"][0]
@@ -179,9 +192,11 @@ def case(size, codec, fps, seconds):
     if not check("it has the pictures of the whole time", len(pictures) >= seconds * fps, (len(pictures), seconds * fps)):
         return
     # The movie has 30 pictures a second: at 60 each is shown twice, at 15 every second one once.
-    odd = steady(pictures, max(1, fps // 30), max(1, 30 // fps))
-    # A frame that the show skipped is in the file as a repeat of the one before it, and no fault of the recorder.
-    check("no picture is repeated or left out but for what the show skipped", len(odd) <= 2 * got["skipped"], (len(odd), got["skipped"], odd[:6]))
+    holds, step = max(1, fps // 30), max(1, 30 // fps)
+    odd = steady(pictures, holds, step)
+    # Each skipped tick is a repeat of the picture before it, and its own picture is one less: two marks.
+    check("no picture is repeated or left out but for what the show skipped", len(odd) <= 2 * silent, (len(odd), silent, odd[:6]))
+    check("no tick is missing from the file, whatever the show skipped", all(pictures) and drift(pictures, fps, holds, step) == 0, (pictures.count(None), drift(pictures, fps, holds, step)))
 
 
 size, codec, fps, seconds = (sys.argv[1:] + ["1080", "dnxhr-hqx", "60", "10"][len(sys.argv) - 1:])[:4]

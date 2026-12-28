@@ -165,3 +165,38 @@ test "recorder pipe: a killed ProRes encoder leaves the same with the reader and
         assert done
     } } } }
 }
+
+/// A child that runs, takes all it is given and says nothing.
+priv layer RpRunning: freemix.process.Processes needs { freemix.process.Processes } {
+    fn poll_once(id: u64) -> freemix.process.ProcStatus fails { freemix.process.ProcError } {
+        freemix.process.ProcStatus { id, pid: 7, phase: .Running, stdin_open: true, stdout_open: false, extra_open: true, stderr_bytes: 0 }
+    }
+    ..
+}
+
+test "recorder pipe: bytes that came after the show looked at the clock are progress, and a silent encoder is still ended" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Volume.Unavailable, BlChild } { provide { RpRunning, RecordDesk.Live } {
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        let now = std.sys.Clock.now()
+        let spec = rd_spec("/rec/take.mp4")
+        let f = record_feed(RecordDesk.begin(spec, RecordPlan {}), spec)
+        f.half = .Show
+        let id = f.id
+        let s = bl_sink(30, 1, 3)
+        s.stall_ns = 500 * NS_PER_MS
+        s.feed = .Some(move f)
+        assert push_tick(mut s, [1, 2, 3, 4], rd_sound(0), now)? == .Queued
+        assert queued_bytes(s) > 0
+        // The reader took its time a little after `now`.
+        RecordDesk.note(id, RecordPipe { moved_ns: now + 3 * NS_PER_MS })
+        advance(mut s)?
+        assert s.failure is .None && s.progress_ns == now + 3 * NS_PER_MS
+        std.sys.Clock.Test.advance(std.time.millis(502))
+        advance(mut s)?
+        assert s.failure is .None
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        advance(mut s)?
+        assert s.failure == .Some(.Stalled)
+        RecordDesk.close()
+    } }
+}

@@ -678,9 +678,10 @@ priv fn read_desk(mut s: Sink) -> Option<SinkFailure> needs { RecordDesk } {
 
 /// The child is gone. Its recording is over once the writer has it all, or the wait for it has been long enough.
 priv fn settle_record(mut s: Sink, now: u64) needs { RecordDesk } {
+    // Looked at first: once it says that the writer has ended, the numbers read after it are the last ones.
+    let view = if s.feed is .Some(f) { RecordDesk.look(f.id) } else { return }
     let failed = read_desk(mut s)
     let .Some(f) = s.feed.take() else { return }
-    let view = RecordDesk.look(f.id)
     let late = s.settling is .Some(until) && now >= until
     if !view.ended && !late {
         s.feed = .Some(move f)
@@ -883,7 +884,8 @@ priv fn advance(mut s: Sink) needs { freemix.process.Processes, std.sys.Fs, std.
     }
     if s.stopping {
         drain_child(mut s, now)?
-    } else if queued_bytes(s) > 0 && now - s.progress_ns >= s.stall_ns {
+    } else if queued_bytes(s) > 0 && now.saturating_sub(s.progress_ns) >= s.stall_ns {
+        // The reader of the pipe has its own look at the clock, which can be later than `now`.
         end_child(mut s, .Stalled)?
     }
 }

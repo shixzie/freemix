@@ -10,7 +10,7 @@
 need ffmpeg ffprobe python3 mount
 need_binary freemixd
 need_binary freemix-cli
-case "$1" in 1080|720)
+case "${1-}" in 1080|720)
     python3 -B tools/e2e/record_movie_large.py "$@"
     exit ;;
 esac
