@@ -163,6 +163,7 @@ rpm_system() {
 archive_service() {
     unpack "$ROOT/opt"
     box useradd --system --user-group --home-dir /var/lib/freemix --no-create-home --shell /usr/sbin/nologin freemix
+    box sh -c 'getent group render >/dev/null || groupadd --system render'
     box systemctl enable --now /opt/freemix/lib/systemd/system/freemix.service >/dev/null 2>&1 || { box journalctl -u freemix --no-pager | tail; fail "$SYSTEM: the archive's service"; }
     used /opt/freemix/bin /var/lib/freemix
     main=$(box systemctl show -p MainPID --value freemix)

@@ -6,7 +6,7 @@
 need_binary freemixd; need_binary freemix-cli; need_binary freemix-desktop
 need python3
 missing=""
-for pair in Xvfb:xvfb xdotool:xdotool xprop:x11-utils setxkbmap:x11-xkb-utils; do command -v "${pair%%:*}" >/dev/null 2>&1 || missing="$missing ${pair#*:}"; done
+for pair in Xvfb:xvfb xdotool:xdotool xprop:x11-utils setxkbmap:x11-xkb-utils pkill:procps; do command -v "${pair%%:*}" >/dev/null 2>&1 || missing="$missing ${pair#*:}"; done
 [ -z "$missing" ] || lacks "the packages$missing; nothing was tested"
 echo "VERSIONS xvfb $(dpkg-query -W -f='${Version}' xvfb), xdotool $(dpkg-query -W -f='${Version}' xdotool)"
 unset WAYLAND_DISPLAY

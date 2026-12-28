@@ -1,3 +1,5 @@
 if ! getent passwd freemix >/dev/null; then
     useradd --system --user-group --home-dir /var/lib/freemix --no-create-home --shell /sbin/nologin --comment "FreeMix daemon" freemix || exit 1
 fi
+# The unit names this group, and systemd does not start a unit with a group that the system lacks.
+getent group render >/dev/null || groupadd --system render || exit 1

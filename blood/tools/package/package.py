@@ -41,12 +41,12 @@ def rows(path, cells):
     return out
 
 
-def suggested(kind):
-    """What a package suggests: a program that FreeMix starts, and the packages of the libraries it opens by name."""
-    out = ["libreoffice-impress", "pipewire"]
-    for _, deb, rpm, _ in rows("libraries.tsv", 4):
+def wanted(kind, level):
+    """What a package recommends or suggests: programs that FreeMix starts, and the packages of the libraries it opens by name."""
+    out = {"Recommends": ["chromium", "poppler-utils"], "Suggests": ["libreoffice-impress", "pipewire"]}[level]
+    for _, deb, rpm, said, _ in rows("libraries.tsv", 5):
         name = {"deb": deb, "rpm": rpm}[kind]
-        if name != "-" and name not in out:
+        if said == level and name not in out:
             out.append(name)
     return ", ".join(out)
 
@@ -341,12 +341,12 @@ Priority: optional
 Maintainer: FreeMix <packages@freemix.invalid>
 Installed-Size: %d
 Depends: libc6 (>= %s), ffmpeg, tzdata, passwd, coreutils
-Recommends: chromium, poppler-utils
+Recommends: %s
 Suggests: %s
 Description: live video production: switcher, mixer, titles, replay and streaming
  The FreeMix daemon with its helpers, its command line and a service for
  systemd. The desktop application Studio is for macOS only.
-""" % (release, machine, size, newest_glibc(tree), suggested("deb"))).encode())
+""" % (release, machine, size, newest_glibc(tree), wanted("deb", "Recommends"), wanted("deb", "Suggests"))).encode())
     put(stage, "DEBIAN/conffiles", b"/etc/default/freemix\n")
     sums = "".join("%s  %s\n" % (hashlib.md5(read(stage, p)).hexdigest(), p) for p in files_of(stage) if not p.startswith(("DEBIAN/", "etc/")))
     put(stage, "DEBIAN/md5sums", sums.encode())
@@ -408,7 +408,7 @@ AutoReqProv: no
 Requires: libc.so.6(GLIBC_%s)(64bit)
 Requires: /usr/bin/ffmpeg, /usr/bin/ffprobe, tzdata, coreutils
 Requires(pre): shadow-utils
-Recommends: chromium, poppler-utils
+Recommends: %s
 Suggests: %s
 %%description
 The FreeMix daemon with its helpers, its command line and a service for
@@ -424,7 +424,7 @@ systemd. The desktop application Studio is for macOS only.
 %%files
 %%defattr(-,root,root,-)
 %s
-""" % (release, newest_glibc(tree), suggested("rpm"), scripts["pre"], scripts["post"], scripts["preun"], scripts["postun"], "\n".join(paths))
+""" % (release, newest_glibc(tree), wanted("rpm", "Recommends"), wanted("rpm", "Suggests"), scripts["pre"], scripts["post"], scripts["preun"], scripts["postun"], "\n".join(paths))
     put(work, "freemix.spec", spec.encode())
     flags = {
         "_topdir": work, "_rpmdir": work, "_dbpath": os.path.join(work, "db"), "_buildhost": "freemix.invalid", "_build_id_links": "none", "debug_package": "%{nil}", "__os_install_post": "%{nil}",

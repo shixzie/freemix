@@ -101,15 +101,16 @@ import json, sys
 d = json.load(open(sys.argv[1]))
 by = {c["check"]: c for c in d["checks"]}
 want = ["place", "files", "system.kernel", "media.ffmpeg", "media.ffprobe", "media.codecs", "media.trial", "data.languages", "data.zones", "state.folder", "port.8870", "port.8871"]
-want += ["program." + n for n in ("freemixd", "freemix-desktop", "freemix-browser", "freemix-plugin-host", "freemix-dsp-host", "freemix-capture-node", "freemix-verify")]
+want += ["program." + n for n in ("freemixd", "freemix-desktop", "freemix-browser", "freemix-plugin-host", "freemix-dsp-host", "freemix-capture-node", "freemix-verify", "freemix-fx-host")] + ["service.groups"]
 bad = [w for w in want if by.get(w, {}).get("state") != "ok"]
 # This small system has no desktop, browser, office or fonts, and doctor must say just that.
-# The kernel and the limits of the host decide about slides.wall and sound.priority.
-gaps = {c["check"] + " " + c["finding"] for c in d["checks"] if c["state"] == "warning"} - {"slides.wall blocked", "sound.priority ordinary"}
+# The kernel and the limits of the host decide about slides.wall, sound.priority and effects.confinement.
+# It has no libraries for effects either; install_effects.sh installs them and draws one.
+gaps = {c["check"] + " " + c["finding"] for c in d["checks"] if c["state"] == "warning"} - {"slides.wall blocked", "sound.priority ordinary", "effects.confinement missing"}
 # FFmpeg brings a font for Latin; how many scripts others cover differs between releases.
 fonts = {g for g in gaps if g.startswith("fonts")}
 if not {"fonts.ja lacks", "fonts.zh-cn lacks"} <= fonts or {g.split()[1] for g in fonts} != {"lacks"}: bad.append(fonts)
-if gaps - fonts != {"web.chromium missing", "slides.office missing", "slides.pages missing", "desktop.pipewire unreachable", "desktop.portal unreachable"}: bad.append(gaps)
+if gaps - fonts != {"web.chromium missing", "slides.office missing", "slides.pages missing", "desktop.pipewire unreachable", "desktop.portal unreachable", "effects.libraries missing"}: bad.append(gaps)
 sys.exit("not ok: %s" % bad if bad or not d["ok"] or d["failed"] else 0)
 P
     box sh -c "$look --lang ar doctor --state-dir /var/lib/freemix" | grep -q 'يعمل هذا التثبيت' || fail "doctor in Arabic, from the installed file"

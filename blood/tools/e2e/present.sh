@@ -1,4 +1,4 @@
-# Sourced by the scripts that need more than blood, python3, curl and ffmpeg. No script in this directory installs anything:
+# Sourced by the scripts that need more than blood, python3, curl, ffmpeg and procps. No script in this directory installs anything:
 # it uses what the machine has, and what is missing it names after "NEEDS" and ends with 77. tools/ci/test_ci.py keeps it so.
 FM_PEERS="${FM_PEERS:-/var/tmp/fm-peers}"
 
@@ -11,6 +11,8 @@ lacks_packages() {
     [ -n "$absent" ] || absent=" $*"
     echo "NEEDS the Debian packages$absent"; exit 77
 }
+# Without pgrep a check that nothing is left would pass, and a clean-up would leave everything.
+command -v pgrep >/dev/null 2>&1 && command -v pkill >/dev/null 2>&1 || lacks_packages procps
 # want_packages NAME...: goes on only if every one is installed.
 want_packages() { for one in "$@"; do has_package "$one" || lacks_packages "$@"; done; }
 

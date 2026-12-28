@@ -1,0 +1,15 @@
+namespace freemix_fx_host
+
+test "effects: the line about Landlock is what the confinement of an effect will find" {
+    if !std.os.linux() { return }
+    provide { freemix.confine.Kernel } {
+        let version: Option<u64> = try freemix.confine.landlock_version()
+        assert landlock_line() == (if version is .Some(n) && n > 0 { "landlock ok\n" } else { "landlock missing\n" })
+    }
+}
+
+test "effects: Landlock whose question is forbidden counts as missing" {
+    assert landlock_word(.None) == "landlock missing\n"
+    assert landlock_word(.Some(0)) == "landlock missing\n"
+    assert landlock_word(.Some(1)) == "landlock ok\n"
+}

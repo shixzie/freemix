@@ -621,6 +621,7 @@ class Installers(unittest.TestCase):
     # The subject of these is a package manager inside a system of their own, or a cache of the toolchain. None starts that without FM_NETWORK=1.
     # What is excused is one command that begins so, and nothing else on its line.
     ALLOWED = {"install_smoke.sh": r'(?:! *)?(?:inside|box) |debootstrap .* trixie "\$BASE" ', "systems_smoke.sh": r"(?:quietly )?(?:inside|box) |ubuntu22\) oldest docker", "ubuntu_chromium.sh": None,
+               "install_effects.sh": r'(?:! *)?(?:inside|box|command -v) |debootstrap .* trixie "\$ROOT" ',
                "rebuild_compare.sh": "again blood pkg fetch "}
 
     def lines(self, text):
@@ -831,6 +832,11 @@ class OutsideChanges(unittest.TestCase):
         self.assertEqual(len(self.judge("true", "changes:hosts", head)), 2)
         self.assertEqual(len(self.judge(good, "changes:hosts,changes:user", head)), 1)
 
+    def test_python_that_writes_outside_is_seen_and_a_path_in_a_text_is_not(self):
+        for line, wrong in (('Path("/etc/x").write_text("a")', True), ('open("/etc/x", "w").write("a")', True), ('shutil.copy(a, "/etc/x")', True),
+                            ('grant.write_text(json.dumps(dict(program="/usr/bin/x")))', False), ('(state / "x").write_bytes(b"/etc/x")', False), ('Path("/etc/x").read_text()', False)):
+            self.assertEqual(bool(self.judge("python3 -B tools/e2e/p.py", p_py=line + "\n")), wrong, line)
+
     def test_its_own_machine_or_folder_is_no_change(self):
         for body in ('mkdir -p "$FM_WORK/tmp/x"', 'cp a "$ROOT/etc/hosts"', "echo x >/dev/null 2>&1", 'box sh -c "echo x >/etc/hosts"', '# useradd x', 'fail "write to >/etc/hosts"', "exec unshare -n -m sh x.sh\nip addr add 10.0.0.1/8 dev lo\nmkdir -p /run/dbus",
                      'tee "$FM_WORK/etc/x"', "cat /etc/hosts >\"$FM_WORK/kept\"", "modprobe -n uhid", 'A=$(mktemp -d "$FM_WORK/x.XXXX")'):
@@ -854,7 +860,7 @@ class OutsideChanges(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             os.makedirs(root + "/tools/e2e")
             for body, wrong in (('pkill -KILL -f "$FM_BIN/freemixd" 2>/dev/null || true\n', 1), ("killall freemixd\n", 1), ("x || { pkill -x freemixd; }\n", 1),
-                                ('pkill -KILL -f "$FM_BIN/freemixd serve $FM_WORK" || true\n', 0), ('pkill -u "$WHO" -x pipewire\n', 0), ("box pkill -TERM -x freemixd\n", 0)):
+                                ('pkill -KILL -f "$FM_BIN/freemixd serve $FM_WORK" || true\n', 0), ('pkill -u "$WHO" -x pipewire\n', 0), ("box pkill -TERM -x freemixd\n", 0), ("command -v pkill >/dev/null || exit 77\n", 0)):
                 with open(root + "/tools/e2e/x.sh", "w", encoding="utf-8") as file:
                     file.write(body)
                 self.assertEqual(len(outside.unfinished(root)), wrong, body)

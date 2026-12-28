@@ -43,7 +43,8 @@ WRITES = re.compile(r"""(?:^|[\s;|&({!])(?:cp|mv|ln|install|mkdir|touch|tee|rm|c
     |(?<![<=\-\w])\d?>>?\s*["']?(?P<b>/(?:etc|tmp|var|root|opt|usr|home|srv|run|lib)/[^\s"';|&)]*)""", re.X)
 MKTEMP = re.compile(r"\bmktemp\b(?P<args>[^)`;|&]*)")
 PYTHON = re.compile(r"""\btempfile\.(?:mkdtemp|mkstemp|TemporaryDirectory|NamedTemporaryFile)\((?![^)]*\bdir=)|\bopen\(\s*["'](?P<a>/(?:etc|tmp|var|root|opt|usr)/[^"']*)["']\s*,\s*["'][wa]
-    |\b(?:makedirs|mkdir|rmtree|copy\w*|write_\w+)\([^)\n]*["'](?P<b>/(?:etc|tmp|var|root|opt|usr)/[^"']*)["']""", re.X)
+    |\b(?:makedirs|mkdir|rmtree|copy\w*|write_(?!text\b|bytes\b)\w+)\([^)\n]*["'](?P<b>/(?:etc|tmp|var|root|opt|usr)/[^"']*)["']
+    |\bPath\(\s*["'](?P<c>/(?:etc|tmp|var|root|opt|usr)/[^"']*)["']\)\.(?:write_\w+|mkdir|touch|unlink|rmdir|rename|symlink_to|chmod)\(""", re.X)
 
 
 def mark_of(path):
@@ -76,7 +77,7 @@ def direct(name, text):
                     found.setdefault(mark, line.strip())
             hit = PYTHON.search(line.split("  # ")[0])
             if hit and not line.lstrip().startswith("#"):
-                found.setdefault(mark_of(hit["a"] or hit["b"] or "/tmp/"), line.strip())
+                found.setdefault(mark_of(hit["a"] or hit["b"] or hit["c"] or "/tmp/"), line.strip())
         return found
     lines = list(commands(text))
     alone = "\n".join(lines)
@@ -149,7 +150,7 @@ def unfinished(tree):
                 out.append("%s: after a failure `(exit $code)` ends its clean-up there; `set +e` belongs before it" % name)
     for name, text in texts.items():
         for line in commands(text):
-            for call in re.findall(r"(?:^|[\s;|&({'])((?:pkill|killall)\s(?:(?!;|\|\||&&).)*)", line):
+            for call in re.findall(r"(?:^|[\s;|&({'])(?<!-v )((?:pkill|killall)\s(?:(?!;|\|\||&&).)*)", line):
                 if name not in GUESTS and not WHOSE.search(call):
                     out.append("%s: `%s` also ends what another run has started: end_own of present.sh" % (name, call.strip()))
     # A library is judged with each script that uses it.

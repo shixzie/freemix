@@ -289,6 +289,7 @@ being replaced before every start, except those found through `PATH` (FFmpeg, ff
 | `freemix-browser` and Chromium (`pkgs/browser`) | web pages | hosts granted to the page, through our own SOCKS proxy; one profile folder | Chromium's sandbox (`--browser-sandbox off` removes it, with a warning), memory limit, no name lookups of its own |
 | LibreOffice, pdftoppm, mutool (`pkgs/presentations`) | slides | all files of the account | no network, by a namespace or else by our filter, macros off, 8 GiB, 600 s, 1 GiB on disk |
 | `freemix-plugin-host`, `freemix-dsp-host` | plugins from third parties | what the account may | clean environment, memory limit, deadline. A native plugin is **trusted code** |
+| `freemix-fx-host` | effects (FFGL, ISF) that the operator approved, one file each | the approved file, the system's libraries, `/dev/dri` and the other nodes of a graphics card | Landlock, a system call filter, no network and no other program (`pkgs/confine`); without Landlock it does not start. With `"software": true` no graphics device either |
 | `freemix-adapter-uvc`, `-decklink` | a capture device | the device, all files of the account | clean environment, identity on standard input |
 | `freemix-desktop`, PipeWire tools | screens and sound of the desktop | the desktop session | the portal asks the person |
 | `freemixd try-input` | files, see 5.2 | nothing new can be opened | limits of processor time, memory and descriptors |
@@ -299,6 +300,14 @@ The packaged system service narrows all of them together: `NoNewPrivileges`, no 
 `ProtectHome`, `PrivateTmp`, no other kernel modules, clocks or logs (`tools/package/systemd/system.service`). It has no
 `SystemCallFilter`, and FFmpeg still reads `/var/lib/freemix`, **where the access tokens are**. The service of a desktop
 user has much less of this. A decoder fault in FFmpeg is therefore the shortest way from a guest's video to an Admin token.
+
+The unit has the groups `video` (cameras, but on many systems also `/dev/dri/card*`, with which a program can set what a
+screen shows), `audio` and, since the package has the effects helper, `render`. By udev's own rules `render` opens
+`/dev/dri/renderD*`, `/dev/kfd` (computing on AMD cards) and `/dev/accel/*` (processors for neural networks). The daemon has
+these groups and hands them to every program that it starts, FFmpeg, Chromium and LibreOffice among them. Whoever takes over
+one that is not confined further can give such a device work, fill its memory, make it hang and reach its driver in the
+kernel. The render node shows no other program's pictures and sets no screen. The effects helper is shown all of `/dev/dri`,
+not only the render nodes, and also `/dev/kfd` and NVIDIA's devices, but not `/dev/accel`.
 
 ## 7. What was attacked, for how long, and the result
 
