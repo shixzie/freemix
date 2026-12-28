@@ -29,9 +29,10 @@ priv fn relay_play_seen(mut r: RelayRig, count: u64, mut shade: u8, mut heard: u
 priv fn relay_camera_rig(launch: RelayLaunch) -> RelayRig needs { freemix.capture_node.RelayLink }
     fails { BootError, MediaError, freemix.capture_node.RelayFault, freemix.engine.EngineLoadError } {
     let project = relay_test_project()?
-    if project.inputs[0].kind is .Device { capture, .. } { project.inputs[0].kind = .Device { stable_key: "relay:suite:${SOUND_CAMERA}", capture } }
+    let .Device { capture, .. } = project.inputs[0].kind.clone() else { fail MediaError { message: "the test project has no device" } }
+    project.inputs[0].kind = .Device { stable_key: "relay:suite:${SOUND_CAMERA}", capture: capture.clone() }
     let frames: Vec<freemix.render.SourceFrame> = []
-    let host = prepare_relay(.Some(launch), project, relay_test_grants(), mut frames)?
+    let host = prepare_relay(.Some(launch.clone()), project, relay_test_grants(), mut frames)?
     let node = freemix.capture_node.RelayNode.new(freemix.capture_node.RelayNodeConfig {
         studio: freemix.capture_node.BrokerEndpoint { host: "127.0.0.1", port: 9_480 }, node_id: "suite", node_name: "Suite",
         session_id: "user", token: RELAY_SECRET,
@@ -107,43 +108,46 @@ test "input availability: a live input without its sound reaches the snapshot an
 }
 
 test "relay host: a microphone that joins far behind the camera does not stop the picture, and the lost lip sync is told" {
-    let launch = relay_camera_launch()?
-    provide { MemoryRelay } { provide { freemix.capture_node.RelayGate.Table(launch.grants.clone()) } {
-        let r = relay_camera_rig(launch)?
-        for _ in 0..6 { relay_step(mut r) }
-        relay_play(mut r, 12, 20, 0.25)
-        assert relay_blue(r) == 20
-        r.node.offer([relay_camera_offer(true)])?
-        let samples: Vec<f32> = Vec.filled(3200, 0.25f32)
-        let shade = 20u8
-        let heard: u64 = 0
-        let still: u64 = 0
-        let longest: u64 = 0
-        for _ in 0..90 {
-            let before = relay_blue(r)
-            shade += 1
-            let stream = r.stream
-            let now = r.now_ns
-            let data: Vec<u8> = []
-            for _ in 0..256 { data.push_bytes([shade, 0u8, 9u8, 0u8]) }
-            let _ = r.node.picture(stream, now.to_i64(), now, move data)
-            // What the microphone hears now is stamped 200 ms before the picture.
-            let _ = r.node.sound(stream, now.to_i64() - 200_000_000, now, samples)
-            relay_step(mut r)
-            if !r.blocks.is_empty() { heard += 1 }
-            let shown = relay_blue(r)
-            assert shown >= before && shown + 8 >= shade.to_u64()
-            if shown == before { still += 1 } else { still = 0 }
-            longest = std.num.max<u64>(longest, still)
-        }
-        assert heard > 60 && longest <= 6
-        let end = relay_test_state(r)
-        assert end.state == "playing" && end.generation == 1 && end.without_sound.is_none()
-        assert end.capture is .Some(c) && c.pictures_early > 40 && c.picture_lead_ms > 40 && c.picture_lead_ms < 200
-        let live = new_media()
-        live.relay = r.host.take()
-        let told = sync_readings(live)
-        assert told.len() == 1 && told[0].limited
-        close_relay(mut live.relay)
-    } }
+    // Within a second the pictures wait as long as they can; beyond it they do not wait.
+    for lag in [200i64, 1_500] {
+        let launch = relay_camera_launch()?
+        provide { MemoryRelay } { provide { freemix.capture_node.RelayGate.Table(launch.grants.clone()) } {
+            let r = relay_camera_rig(launch)?
+            for _ in 0..6 { relay_step(mut r) }
+            relay_play(mut r, 12, 20, 0.25)
+            assert relay_blue(r) == 20
+            r.node.offer([relay_camera_offer(true)])?
+            let samples: Vec<f32> = Vec.filled(3200, 0.25f32)
+            let shade = 20u8
+            let heard: u64 = 0
+            let still: u64 = 0
+            let longest: u64 = 0
+            for _ in 0..90 {
+                let before = relay_blue(r)
+                shade += 1
+                let stream = r.stream
+                let now = r.now_ns
+                let data: Vec<u8> = []
+                for _ in 0..256 { data.push_bytes([shade, 0u8, 9u8, 0u8]) }
+                let _ = r.node.picture(stream, now.to_i64(), now, move data)
+                // What the microphone hears now is stamped `lag` ms before the picture.
+                let _ = r.node.sound(stream, now.to_i64() - lag * 1_000_000, now, samples)
+                relay_step(mut r)
+                if !r.blocks.is_empty() { heard += 1 }
+                let shown = relay_blue(r)
+                assert shown >= before && shown + 8 >= shade.to_u64()
+                if shown == before { still += 1 } else { still = 0 }
+                longest = std.num.max<u64>(longest, still)
+            }
+            assert heard > 60 && longest <= 6
+            let end = relay_test_state(r)
+            assert end.state == "playing" && end.generation == 1 && end.without_sound.is_none()
+            assert end.capture is .Some(c) && c.pictures_early > 40 && c.picture_lead_ms.to_i64() > lag - 160 && c.picture_lead_ms.to_i64() < lag + 120
+            let live = new_media()
+            live.relay = r.host.take()
+            let told = sync_readings(live)
+            assert told.len() == 1 && told[0].limited
+            close_relay(mut live.relay)
+        } }
+    }
 }

@@ -106,7 +106,10 @@ test "relay desk: a node's own name never carries control or direction character
         let page = relay_desk_page(book, [rd_listing(name), rd_listing(name)], server, "q")
         assert page.nodes[0].online && page.nodes[0].offers == 2 && page.nodes[0].name == shown
     }
-    for (seen, outdated, told) in [([].to_vec(), ["edit"].to_vec(), true), ([].to_vec(), ["other"].to_vec(), false), ([rd_listing("Edit")].to_vec(), ["edit"].to_vec(), false)] {
-        assert (relay_desk_page(book, seen, server, "q", outdated).nodes[0].other_version == .Some(true)) == told
-    }
+    let nobody: Vec<freemix.capture_node.RelayListing> = []
+    let edit: Vec<str> = ["edit"]
+    let other: Vec<str> = ["other"]
+    assert relay_desk_page(book, nobody, server, "q", edit).nodes[0].other_version == .Some(true)
+    assert relay_desk_page(book, nobody, server, "q", other).nodes[0].other_version.is_none()
+    assert relay_desk_page(book, [rd_listing("Edit")], server, "q", edit).nodes[0].other_version.is_none()
 }

@@ -29,19 +29,19 @@ priv fn bench_picture(n: u64) -> Vec<u8> {
         for _ in 0..16 { rows.push_bytes([20u8, 40, 60, 255]) }
         rows.push_bytes([9u8, 9, 9, 9])
     }
-    (try freemix.io.mac_encode_frame_record(freemix.io.MacFrameMetadata {
+    freemix.io.mac_encode_frame_record(freemix.io.MacFrameMetadata {
         sequence: n, native_dropped_total: 0, pts_value: 30 + n.to_i64(), pts_timescale: 30, duration_value: 1,
         duration_timescale: 30, width: 16, height: 16, stride: 68, payload_len: 1_088, primaries: 1, transfer: 1,
-    }, rows)) catch { _ => [] }
+    }, rows) catch { _ => [] }
 }
 
 priv fn bench_block(n: u64) -> Vec<u8> {
     let sound: Vec<u8> = []
     for _ in 0..12_000 { sound.push_u32_le(0.25f32.to_bits()) }
-    (try freemix.io.mac_encode_audio_block_record(freemix.io.MacAudioBlockMetadata {
+    freemix.io.mac_encode_audio_block_record(freemix.io.MacAudioBlockMetadata {
         sequence: n, native_dropped_total: 0, pts_value: 48_000 + n.to_i64() * 6_000, pts_timescale: 48_000, sample_rate: 48_000,
         channels: 2, sample_count: 6_000, payload_len: 48_000,
-    }, sound)) catch { _ => [] }
+    }, sound) catch { _ => [] }
 }
 
 priv fn tool_answer(args: Vec<str>, p: freemix.io.MacHelperPermission, mic: BenchMic) -> (Vec<u8>, bool) {

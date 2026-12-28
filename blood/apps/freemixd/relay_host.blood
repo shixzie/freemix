@@ -252,9 +252,10 @@ priv fn relay_hold(mut bind: RelayBind, move frame: freemix.types.RawVideo) {
 }
 
 /// The newest picture due at `at_ns`, or simply the newest without sound or
-/// when the two stamps are a second apart and so share no clock. When no more
-/// pictures can wait, the oldest is shown before its sound: sound that is far
-/// behind costs lip sync, never a picture that stands still.
+/// when the sound is over a second behind, which no waiting can make good. When
+/// no more pictures can wait, the oldest is shown before its sound: sound that
+/// is far behind costs lip sync, never a picture that stands still. Every
+/// picture before its sound is counted, with its real lead.
 priv fn relay_due(mut bind: RelayBind, at_ns: Option<i64>) -> Option<freemix.types.RawVideo> {
     if bind.pending.is_empty() { return .None }
     let due = 9_223_372_036_854_775_807i64
@@ -262,9 +263,12 @@ priv fn relay_due(mut bind: RelayBind, at_ns: Option<i64>) -> Option<freemix.typ
     while bind.pending.len() > 1 && bind.pending[1].pts_ns <= due { relay_drop_first(mut bind) }
     if bind.pending[0].pts_ns > due {
         if relay_holds(bind, bind.pending.len() + 1) { return .None }
+    }
+    bind.lead_ns = 0
+    if at_ns is .Some(at) && bind.pending[0].pts_ns > at {
         bind.early += 1
-        bind.lead_ns = bind.pending[0].pts_ns.saturating_sub(due).to_u64()
-    } else { bind.lead_ns = 0 }
+        bind.lead_ns = bind.pending[0].pts_ns.saturating_sub(at).to_u64()
+    }
     bind.pending.try_remove(0)
 }
 

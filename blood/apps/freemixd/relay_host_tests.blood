@@ -504,6 +504,14 @@ test "relay host: held pictures stay bounded and follow the sound" {
     assert bind.early == 1 && bind.lead_ns == 0
     assert relay_due(mut bind, .None) is .Some(p) && p.pts_ns == 900
     assert bind.pending.is_empty()
+    // Sound that is over a second behind: the newest at once, and its real lead.
+    for i in 0..3 {
+        let p = one.clone()
+        p.pts_ns = 5_000_000_000 + (i * 100).to_i64()
+        relay_hold(mut bind, move p)
+    }
+    assert relay_due(mut bind, .Some(200)) is .Some(p) && p.pts_ns == 5_000_000_200
+    assert bind.pending.is_empty() && bind.early == 2 && bind.lead_ns == 5_000_000_000
 }
 
 test "relay host: a node that speaks another version is named as the reason" {
