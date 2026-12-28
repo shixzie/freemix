@@ -240,8 +240,16 @@ def run(browser, held):
     boss.page.run("document.getElementById('aux').dispatchEvent(new Event('change',{bubbles:true}))")
     mix = next(s for s in boss.state()["sound"]["strips"] if s["key"] == "strip-10")
     web_room_note.idle(boss.page)
+    web_room_note.arm(boss.page)
     boss.page.run("(f=>{f.value=640;f.dispatchEvent(new Event('input',{bubbles:true}))})(document.querySelector(\"[data-fader='strip-10']\"))")
-    sent, _ = wait("the send moves", PATIENCE, lambda: boss.page.run("fetch('/room/state?aux=1').then(r=>r.json()).then(s=>s.sound.strips.find(x=>x.key==='strip-10')).then(x=>Math.abs(x.at-640)<=1&&x.db)"))
+    send = lambda: boss.page.run("fetch('/room/state?aux=1').then(r=>r.json()).then(s=>s.sound.strips.find(x=>x.key==='strip-10')).then(x=>Math.abs(x.at-640)<=1&&x.db)")
+    try:
+        sent, moved = wait("the send moves", PATIENCE, send)
+    except Failed as why:
+        raise Failed("%s; %s" % (why, web_room_note.fader(boss.page, "strip-10")))
+    behind = web_room_note.waited(boss.page)
+    check("the send moves within %.1f s, or the page says that it waits for the disk" % web_room_note.PROMPT, moved <= web_room_note.PROMPT or behind,
+          "%.2f s%s; %s" % (moved, ", waited for the disk" if behind else "", web_room_note.fader(boss.page, "strip-10")))
     still = next(s for s in boss.state()["sound"]["strips"] if s["key"] == "strip-10")
     check("a fader moves the send to aux A and not the mix", still["at"] == mix["at"], "send %s, mix %s" % (sent, still["db"]))
     boss.choose("aux", 0)
@@ -345,7 +353,8 @@ def run(browser, held):
     check("a click reaches Program at once", statistics.median(every) < 150, "median of all cuts %.0f ms, worst %.0f ms" % (statistics.median(every), max(every)))
     check("the second operator sees a cut within a second", max(seen_by) < 1000, "median %.0f ms, worst %.0f ms" % (statistics.median(seen_by), max(seen_by)))
     check("and one that waited within a second after it is on Program", max(late, default=0) < 1000, "worst %.0f ms" % max(late, default=0))
-    return "%d s, %d cuts, click to Program median %.0f ms" % (SECONDS, len(every), statistics.median(every))
+    return "%d s, %d cuts, click to Program median %.0f ms, a fader's move %.2f s%s" % (
+        SECONDS, len(every), statistics.median(every), moved, " with a wait for the disk" if behind else "")
 
 
 if __name__ == "__main__":

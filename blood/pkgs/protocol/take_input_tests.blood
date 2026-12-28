@@ -17,6 +17,16 @@ test "take input: the exact words of a cut and of a transition on the wire" {
     }
 }
 
+test "take input: without a word about Preview it does not stay" {
+    let rows: Vec<(str, CommandPayload)> = [
+        ("{\"TakeInput\":{\"input\":3,\"kind\":null,\"duration_frames\":0}}",
+            .TakeInput { input: WireInputId { value: 3 }, kind: .None, duration_frames: 0, keep_preview: false }),
+        ("{\"TakeInput\":{\"input\":3,\"kind\":\"Fade\",\"duration_frames\":12}}",
+            .TakeInput { input: WireInputId { value: 3 }, kind: .Some(.Fade), duration_frames: 12, keep_preview: false }),
+    ]
+    for (text, payload) in rows { assert std.json.decode<CommandPayload>(text)? == payload }
+}
+
 test "take input: no input, a cut with a length, a transition without one or that keeps Preview, and an unknown kind are refused" {
     let three = WireInputId { value: 3 }
     let bad: Vec<CommandPayload> = [
