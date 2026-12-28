@@ -20,8 +20,8 @@ test "multiview: an answer that comes later goes once to the session that asked,
         let answer = MultiviewAnswer { revision: 12, response: freemix.protocol.MultiviewResponse {
             request_id: "edit", protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, slots: [], selected: .None, error: .None } }
         deliver_multiviews(mut core, [
-            MultiviewReply { caller, answer },
-            MultiviewReply { caller: freemix.ingress.CallerContext { principal_id: caller.principal_id + 1, ..caller }, answer },
+            MultiviewReply { caller, answer: answer.clone() },
+            MultiviewReply { caller: freemix.ingress.CallerContext { principal_id: caller.principal_id + 1, ..caller }, answer: answer.clone() },
             MultiviewReply { caller: freemix.ingress.CallerContext { session_id: caller.session_id + 1, ..caller }, answer },
         ], 2)
         let lines = take_outbound(mut core, id).lines
