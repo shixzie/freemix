@@ -35149,6 +35149,22 @@ msgctxt "studio.404027f10e4e"
 msgid "New zip file for the support bundle."
 msgstr "ملف zip جديد لحزمة الدعم."
 
+msgctxt "studio.0122367632f6"
+msgid "It cannot start. Reading: {why}."
+msgstr "لا يمكن أن يبدأ. القراءة: {why}."
+
+msgctxt "studio.1f6829a01db4"
+msgid "unavailable: this machine does not offer it"
+msgstr "غير متاحة: هذا الجهاز لا يوفرها"
+
+msgctxt "studio.12a0659fe5f7"
+msgid "unavailable: the system's answer cannot be read"
+msgstr "غير متاحة: تتعذر قراءة إجابة النظام"
+
+msgctxt "studio.a0c089081c5c"
+msgid "unavailable: FreeMix cannot measure this"
+msgstr "غير متاحة: لا يستطيع FreeMix قياسها"
+
 msgctxt "studio.5b7c6822527b"
 msgid "Starts at, ends at ({unit}), after seconds. This alert is {value}."
 msgstr "قيمة البدء وقيمة الانتهاء ({unit}) ومهلة الانتظار بالثواني. هذا التنبيه {value}."
