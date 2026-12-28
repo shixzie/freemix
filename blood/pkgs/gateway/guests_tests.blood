@@ -35,16 +35,18 @@ priv layer GuestsShow(open: bool): freemix.ingress.Editors needs { freemix.ingre
     ..
 }
 
-/// A show whose disk confirms a message only at the third time of asking.
+/// A show with a slow disk: the message waits at the first two questions and has gone out at the third. "late" is
+/// given up, and of "lost" nobody knows the end.
 priv layer GuestsSlowDisk: freemix.ingress.Editors needs { freemix.ingress.Editors, GuestsProbe } {
     fn page_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.PagedPageRequest)
         -> Option<Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult>> { .None }
     fn web_desk(caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage, now_ms: u64) -> freemix.ingress.WebDeskAnswer {
         let .GuestLobby(request) = message else { return .Missing }
         GuestsProbe.note(request.request_id)
-        if GuestsProbe.sent().len() < 3 {
-            return .Result(freemix.protocol.CommandResult.Rejected { id: request.request_id.clone(), code: "unavailable", message: "ask again",
-                fields: [], current_revision: 0, retryable: true, reason: .Some(.Unavailable) })
+        let body = if request.action is .Run { command: .Say { body, .. }, .. } { body.clone() } else { "" }
+        if body == "late" || body == "lost" || GuestsProbe.sent().len() < 3 {
+            return .Result(freemix.protocol.CommandResult.Rejected { id: request.request_id.clone(), code: if body == "late" { "journal_busy" } else { "unavailable" },
+                message: "x", fields: [], current_revision: 0, retryable: body != "lost", reason: .Some(.Unavailable) })
         }
         .Page(.GuestLobby(freemix.protocol.GuestLobbyMessage { request_id: request.request_id.clone(), reply: .Done }))
     }
@@ -169,12 +171,16 @@ test "web guests: a message that waits for the disk is not refused, and the same
             for want in [202u16, 202, 200] {
                 let (status, reply) = gp_do(server, jar, key, "op=guest-say&once=${once}&to=guest-4&body=x")
                 assert status == want && reply.ok == (want == 200)
-                assert reply.ok || reply.why == GUEST_SAY_OPEN
+                assert reply.ok || reply.why == GUEST_SAY_WAITS
             }
             // One press for the show, however often it was asked.
             assert GuestsProbe.sent() == ["web-${once}", "web-${once}", "web-${once}"]
-            // The script asks again for this answer only, and a refusal stays one.
-            assert DESK_SCRIPT.contains("r.status===202&&pauses.length") && gp_do(server, jar, key, "op=guest-say&once=${once}&to=&body=x").0 == 200
+            // The script asks again for this answer only. Given up, not known and refused are each an end.
+            assert DESK_SCRIPT.contains("waits=r.status===202") && gp_do(server, jar, key, "op=guest-say&once=${once}&to=&body=x").0 == 200
+            for (body, words) in [("late", "The message was not sent: "), ("lost", "The show did not confirm the message. ")] {
+                let (status, reply) = gp_do(server, jar, key, "op=guest-say&once=${once}&to=guest-4&body=${body}")
+                assert status == 200 && !reply.ok && reply.why.starts_with(words)
+            }
         } } }
     }
 }

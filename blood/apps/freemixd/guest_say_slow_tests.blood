@@ -1,0 +1,73 @@
+namespace freemixd_main
+
+// A browser operator's message to guests while the project's disk is slow. `gs_*` comes from `guest_mount_tests`,
+// `gm_join` from `guest_media_tests`, `wdh_*` from `web_desk_hostile_tests`.
+
+test "web guests: on a slow disk a message goes out once and after its reservation, and one that waited too long never does" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, GuestDice, freemix.persistence.JournalLane.Live, freemix.auth.AuthGate.Memory, GuestPictureQueue.Off,
+        Admissions.Off, freemix.ptz.PtzDesk.Off, freemix.playback.LiveClips.Off } { provide { freemix.persistence.ProjectPersistence.Behind } {
+        provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } { provide { GuestStudio.Live } {
+            let s = gs_stage()?
+            let core = freemix.control.ControlCore.demo(freemix.control.ControlConfig.demo().with_bundle("say.freemix").with_checkpoint_cadence(0, 0))
+            let _ = freemix.control.save_control_project(mut core)?
+            let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move s.live)
+            defer { let _ = std.sync.Mutex.into_inner(move media) }
+            let desk = action_desk()
+            defer { let _ = std.sync.Mutex.into_inner(move desk) }
+            let receipts = media.with { live => delay_receipts(live) }
+            defer { let _ = std.sync.Mutex.into_inner(move receipts) }
+            let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+            let (ana, _) = gm_join(lobby, "Ana")?
+            let to = freemix.protocol.GuestAddress.Guest { guest: ana.guest.value }
+            let operator = td_caller(5, .Operator)
+            operator.web = true
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+
+            // Nothing goes out before the reservation is on the disk, however often the page asks.
+            let one = wdh_say(lobby, "one", to, "Stand by")
+            for at in [1_000u64, 1_500] {
+                assert web_desk_read(mut core, media, desk, receipts, operator, one, at) is .Result(.Rejected { code: "unavailable", retryable: true, .. })
+            }
+            assert wdh_heard(ana)?.is_empty() && disk.turn()
+            core.land_journal(0)
+            assert turn_actions(media, mut core, desk, receipts, 2_000, false).is_empty() && wdh_heard(ana)? == ["Stand by"].to_vec()
+            // Now it has. The record of that still waits, and the page hears the truth and not that it is unknown.
+            for at in [2_100u64, 60_000] {
+                assert web_desk_read(mut core, media, desk, receipts, operator, one, at) is .Page(.GuestLobby(m)) && m.reply == .Done
+            }
+            assert core.journal_sequence == 1 && disk.turn()
+            core.land_journal(0)
+            assert turn_actions(media, mut core, desk, receipts, 2_200, false).is_empty() && desk.with({ d => d.rows.is_empty() })
+            assert web_desk_read(mut core, media, desk, receipts, operator, one, 2_300) is .Page(.GuestLobby(m)) && m.reply == .Done
+            assert wdh_heard(ana)?.len() == 1 && core.journal_sequence == 2
+
+            // The disk needs longer than eight seconds. The page hears that it was not sent, and it stays so when the disk is back.
+            let late = wdh_say(lobby, "late", to, "Too late")
+            assert web_desk_read(mut core, media, desk, receipts, operator, late, 3_000) is .Result(.Rejected { code: "unavailable", .. })
+            assert turn_actions(media, mut core, desk, receipts, 10_999, false).is_empty()
+            assert web_desk_read(mut core, media, desk, receipts, operator, late, 10_999) is .Result(.Rejected { code: "unavailable", .. })
+            assert web_desk_read(mut core, media, desk, receipts, operator, late, 11_000) is .Result(.Rejected { code: "journal_busy", .. })
+            assert disk.turn()
+            core.land_journal(0)
+            assert turn_actions(media, mut core, desk, receipts, 11_100, false).is_empty()
+            assert web_desk_read(mut core, media, desk, receipts, operator, late, 11_100) is .Result(.Rejected { code: "journal_busy", .. })
+            assert disk.turn()
+            core.land_journal(0)
+            assert turn_actions(media, mut core, desk, receipts, 11_200, false).is_empty() && desk.with({ d => d.rows.is_empty() })
+            assert web_desk_read(mut core, media, desk, receipts, operator, late, 30_000) is .Result(.Rejected { code: "journal_busy", .. })
+            assert wdh_heard(ana)?.len() == 1 && core.journal_sequence == 4
+
+            // The same when the page asks no more and the reservation lands in the tick after the limit.
+            let gone = wdh_say(lobby, "gone", to, "Nobody asks")
+            assert web_desk_read(mut core, media, desk, receipts, operator, gone, 40_000) is .Result(.Rejected { code: "unavailable", .. })
+            assert disk.turn()
+            core.land_journal(0)
+            assert turn_actions(media, mut core, desk, receipts, 48_000, false).is_empty() && disk.turn()
+            core.land_journal(0)
+            assert turn_actions(media, mut core, desk, receipts, 48_100, false).is_empty() && desk.with({ d => d.rows.is_empty() })
+            assert wdh_heard(ana)?.len() == 1 && core.journal_sequence == 6
+            freemix.persistence.JournalLane.close()
+        } } } }
+    } }
+}

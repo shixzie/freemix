@@ -6,14 +6,20 @@ namespace freemixd_main
 
 /// More would only make each of them later. The next one is refused, with nothing written.
 priv const ACTION_QUEUE: u64 = 32
+/// A message to guests that has waited this long for its reservation is never sent. The Guests page goes on asking
+/// for longer (9.5 s), so "not sent" is what the show says and not what the page guesses.
+priv const SAY_WAIT_MS: u64 = 8_000
+/// The outcome of such a message in the journal.
+priv const SAY_LATE: str = "not sent: the project's disk took too long"
 
 priv enum DeskAction {
     IsoStart { ticket: freemix.control.IsoTicket, command: freemix.protocol.IsoCommand }
     IsoEnd { permit: freemix.control.IsoPermit, fault: Option<freemix.protocol.IsoFault> }
     DelayStart { ticket: freemix.control.LiveDelayTicket, command: freemix.protocol.LiveDelayCommand }
     DelayEnd { permit: freemix.control.LiveDelayPermit, fault: Option<freemix.protocol.LiveDelayFault> }
-    SayStart { ticket: freemix.control.GuestSayTicket, request: freemix.protocol.GuestLobbyRequest }
-    SayEnd { ticket: freemix.control.GuestSayTicket, refused: Option<str>, reply: freemix.protocol.GuestLobbyReply }
+    SayStart { ticket: freemix.control.GuestSayTicket, request: freemix.protocol.GuestLobbyRequest, until_ms: u64 }
+    /// Without a reply it waited too long and was never sent.
+    SayEnd { ticket: freemix.control.GuestSayTicket, refused: Option<str>, reply: Option<freemix.protocol.GuestLobbyReply> }
 }
 
 priv struct ActionRow {
@@ -29,7 +35,7 @@ priv enum ActionEnd {
     Result(freemix.protocol.CommandResult)
     /// Whether it was sent, in the lobby's words.
     Said(freemix.protocol.GuestLobbyReply)
-    /// The journal took no reservation, so nothing was sent.
+    /// The journal took no reservation, or not in time, so nothing was sent.
     Unsaid
 }
 
@@ -57,12 +63,12 @@ priv fn run_action(media: std.sync.Mutex<MediaState>, mut core: freemix.control.
             }
             row.action = .DelayEnd { permit, fault: media.with { mut live => apply_live_delay(mut live.delays, command) } }
         },
-        .SayStart { ticket, request } => {
+        .SayStart { ticket, request, until_ms } => if now_ms >= until_ms { row.action = say_too_late(ticket) } else {
             if !freemix.control.start_guest_say(mut core, ticket, now_ms)? { return .Some(.Unsaid) }
             let answer = media.with { live => GuestStudio.lobby(live, row.caller, request) }
             let reply: freemix.protocol.GuestLobbyReply = if answer is .Some(message) { message.reply.clone() } else { .Refused { refusal: .Unavailable } }
             let refused: Option<str> = if reply is .Refused { refusal } { .Some(std.json.encode(refusal)) } else { .None }
-            row.action = .SayEnd { ticket, refused, reply }
+            row.action = .SayEnd { ticket, refused, reply: .Some(reply) }
         },
         _ => (),
     }
@@ -77,7 +83,10 @@ priv fn end_action(mut core: freemix.control.ControlCore, receipts: std.sync.Mut
             let ended = receipts.with { mut rows => freemix.control.end_live_delay_action(mut core, mut rows, permit, fault, now_ms) }
             .Some(.Result(ended?))
         },
-        .SayEnd { ticket, refused, reply } => if freemix.control.end_guest_say(mut core, ticket, refused, now_ms) { .Some(.Said(reply.clone())) } else { .None },
+        .SayEnd { ticket, refused, reply } => {
+            if !freemix.control.end_guest_say(mut core, ticket, refused, now_ms) { return .None }
+            match reply { .Some(said) => .Some(.Said(said.clone())), .None => .Some(.Unsaid) }
+        },
         _ => .None,
     }
 }
@@ -85,6 +94,35 @@ priv fn end_action(mut core: freemix.control.ControlCore, receipts: std.sync.Mut
 priv fn ActionDesk.find(desk: ActionDesk, key: str) -> Option<u64> {
     for i in 0..desk.rows.len() { if desk.rows[i].key == key { return .Some(i) } }
     .None
+}
+
+priv fn say_too_late(ticket: freemix.control.GuestSayTicket) -> DeskAction {
+    .SayEnd { ticket: ticket.clone(), refused: .Some(SAY_LATE.clone()), reply: .None }
+}
+
+/// What is true of a message that is still in the desk.
+priv enum SayNow {
+    /// Nothing has gone out yet.
+    Waits
+    /// Nothing has gone out, and nothing will.
+    Dropped
+    /// It was handed to the lobby, which said this. Only the record of it still waits for the disk.
+    Went(freemix.protocol.GuestLobbyReply)
+}
+
+/// None: the desk has no message with this key. One that has waited too long is given up here as well as in a tick.
+priv fn say_now(mut d: ActionDesk, key: str, now_ms: u64) -> Option<SayNow> {
+    let at = d.find(key)?
+    let action = d.rows[at].action.clone()
+    match action {
+        .SayStart { ticket, until_ms, .. } => {
+            if now_ms < until_ms { return .Some(.Waits) }
+            d.rows[at].action = say_too_late(ticket)
+            .Some(.Dropped)
+        },
+        .SayEnd { reply, .. } => match reply { .Some(said) => .Some(.Went(said.clone())), .None => .Some(.Dropped) },
+        _ => .None,
+    }
 }
 
 /// Starts an order, or lets it wait. The caller has checked it; `key` is not yet in the desk.
