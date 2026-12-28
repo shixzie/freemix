@@ -299,7 +299,7 @@ priv layer DkClock: std.sys.Clock {
 test "lighting desks: a flood on one socket costs no more than its share of a turn, and an oversized packet does not stop a desk" {
     let plan = lighting_plan(dk_file()?, rend_project()?, [], .None)?
     let intakes: Vec<LightingIntake> = [LightingIntake { socket: 800, port: 1 }, LightingIntake { socket: 900, port: 0 }]
-    provide { DkWire, DkClock } { provide { DkNet } {
+    provide { DkWire, OscNet, DkClock } { provide { DkNet } {
         OscWire.deliver(dk_at(9, 9), Vec.filled(1_400, 0u8))
         for n in 1..6 { OscWire.deliver(dk_at(2, 40_001), dk_sacn(42, 1, n.to_u8(), 100, [0, 1])?) }
         for first in 0..2 {
@@ -329,7 +329,7 @@ test "lighting desks: a poll is answered to the granted address only, late and a
     let poll: Vec<u8> = [65, 114, 116, 45, 78, 101, 116, 0, 0, 0x20, 0, 14, 0, 0]
     plan.ports[1].socket = .Some(900)
     plan.ports[1].seed = 7_250
-    provide { SuPostBox } { provide { SuNet } {
+    provide { DkWire, OscNet, SuPostBox } { provide { SuNet } {
         assert !lighting_asked(mut plan.ports[1], dk_at(9, 6_454), poll, 1_000)
         // The port that sends sACN has no `polls`.
         assert !lighting_asked(mut plan.ports[0], dk_at(2, 6_454), poll, 1_000)
