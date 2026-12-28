@@ -1026,9 +1026,13 @@ import, besides the existing add, remove, rename, and reorder):
   answers or the connection is lost. An SRT server that refuses the passphrase
   gives `login_refused`; many answer a wrong login, which SRT puts into the
   stream ID, just as a stream that nobody sends, and then it is
-  `source_missing`. A reason that comes from a server's words and not from a
+  `source_missing`. A refusal of the login that is only a server's words and no
   number of the protocol (RTMP has none) makes the next tries rare, and never
-  ends them. How often a network source is tried again is its
+  ends them. `unsupported` is also said when an `https` address with a login
+  sends no stream but a page or a playlist: FFmpeg does not check the
+  certificates of a playlist's further connections, so the login goes no
+  further. The address of the stream itself helps, or for a playlist a name that
+  ends in `.m3u8` and `allow_unchecked_tls` in the login's file. How often a network source is tried again is its
   `reconnect_attempts`, 0 unless the project says otherwise (`source admit NAME
   network URL retries=N` in `freemix-cli`): then every one of these reasons
   stays until the input is closed and opened. Offline

@@ -814,11 +814,9 @@ priv fn pump_run(mut s: Source, child: u64, now: u64) -> bool
                 // A page of another kind may stand where the stream will be, so the next try starts over.
                 if s.listed && error == .UnsupportedMedia { s.listed = false }
                 else if error == .UnsupportedMedia && frames_in(s) == s.run_frames && samples_in(s) == s.run_samples && may_be_playlist(s.spec) {
-                    if leaks_login(s.spec) {
-                        // It may as well be a page that stands there for a while.
-                        s.sure = false
-                        fail SourceError.Untrusted
-                    }
+                    // A playlist, or a page that stands there for a while. Nothing is wrong with its certificate, but
+                    // those of a playlist's further connections would go unchecked.
+                    if leaks_login(s.spec) { fail error }
                     s.listed = true
                     release_child(child)?
                     s.child = .None
@@ -884,7 +882,7 @@ priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemi
         let again = s.stage == .Running && learn_signal(mut s, child)
         if s.stage == .Running && learn_fields(mut s, child, now)? { again = true }
         if again {
-            // Nothing was shown yet. A server gets a moment to see that the first caller left.
+            // At most the first second and a little was shown. A server gets a moment to see that the first caller left.
             drop_child(mut s, mut dead)
             flush(mut s)
             s.stage = .Waiting { until: now + 200 * NS_PER_MS }
