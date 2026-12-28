@@ -49,7 +49,8 @@ priv fn doctor_groups(prefix: str, mut out: Vec<DoctorRow>) needs { std.sys.Fs, 
     let lacks = false
     for line in text.split("\n") {
         if !line.starts_with(key) { continue }
-        for name in line[key.len()..].split(" ") {
+        let names: str = line[key.len()..].clone()
+        for name in names.split(" ") {
             if name.is_empty() { continue }
             let said = doctor_try("getent", ["group", name.clone()])
             // 2 is "no such name". Without getent nobody knows, and a guess would only alarm.
