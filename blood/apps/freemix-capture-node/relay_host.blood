@@ -283,7 +283,7 @@ priv fn host_close(mut h: RelayHost, stream: u64) needs { freemix.process.Proces
 
 /// The microphone of a running camera comes or goes.
 priv fn host_sound(mut h: RelayHost, stream: u64, sound: Option<freemix.capture_node.RelaySound>)
-    needs { std.sys.Stdio, freemix.process.Processes, Desktop } {
+    needs { std.sys.Stdio, freemix.process.Processes } {
     host_hush(mut h, stream)
     if sound is .Some(s) {
         if host_listen(mut h, stream, s) { host_say("the microphone joins the camera") }
