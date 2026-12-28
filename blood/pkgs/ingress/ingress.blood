@@ -112,11 +112,11 @@ pub service Authority default Authority.Unavailable {
     /// Whether all that is in `mark` has ended. With `hold` it may wait a short while for that.
     /// Whoever works a new value out of the show, as a toggle does, must have this first.
     fn settled(_mark: ShowMark, _hold: bool) -> bool { true }
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { AuthorityError }
+    fn events_page(after_revision: u64, max_batches: u64) -> EventPage fails { AuthorityError }
     /// These callers are still there, though they ask for nothing. About once a second for each connection. The show
     /// warns of a held T-bar whose last mover is gone.
     fn heard(_callers: Vec<CallerContext>) {}
-    fn snapshot() -> freemix.protocol.SnapshotMessage fails { AuthorityError }
-    fn events_page(after_revision: u64, max_batches: u64) -> EventPage fails { AuthorityError }
 }
 
 /// How far the authority had taken commands, and written them, at one moment.

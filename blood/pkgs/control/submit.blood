@@ -457,7 +457,10 @@ pub fn control_submit_at(
         let refusal = ControlRefusal.invalid("payload", "empty_plan", "command produced no engine command")
         return refused_result(cmd.id.clone(), refusal, core.revision())
     }
-    let intent = caller_submission(caller, cmd)
+    let intent = Submission {
+        id: cmd.id.clone(), idempotency_key: cmd.idempotency_key.clone(),
+        expected_revision: cmd.expected_revision, deadline_ms: cmd.deadline_ms, origin: .Peer(cmd.payload.clone()), actor: submission_actor(caller, cmd), web: caller.web,
+    }
     submit_sender_plan(mut core, caller, intent, plan, now_ms)?
 }
 
@@ -465,7 +468,9 @@ pub fn control_submit_at(
 /// finishes on another frame.
 priv fn submit_sender_plan(mut core: ControlCore, caller: freemix.ingress.CallerContext, intent: Submission, plan: ControlCommandPlan, now_ms: u64)
     -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.ingress.AuthorityError } {
-    let sent = try submit_plan(mut core, intent, plan, now_ms)
+    let signed = intent.clone()
+    signed.sender = .Some(bar_sender(caller))
+    let sent = try submit_plan(mut core, signed, plan, now_ms)
     flight_of(mut core, intent.idempotency_key, plan_sender(caller))
     let answer = sent?
     if answer is .Accepted { .. } { grant_to_sender(mut core, plan_sender(caller)) }
@@ -477,7 +482,10 @@ priv fn resume_script(mut core: ControlCore, caller: freemix.ingress.CallerConte
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.ingress.AuthorityError } {
     if core.journal_busy() { fail freemix.ingress.AuthorityError.Pending }
     let held = std.mem.replace(mut core.script_held, freemix.engine.ScriptHeld {})
-    let intent = caller_submission(caller, cmd)
+    let intent = Submission {
+        id: cmd.id.clone(), idempotency_key: cmd.idempotency_key.clone(),
+        expected_revision: cmd.expected_revision, deadline_ms: cmd.deadline_ms, origin: .Peer(cmd.payload.clone()), actor: submission_actor(caller, cmd), web: caller.web,
+    }
     let out = run_script_resume(mut core, held, caller, cmd.id, script_recovery_request(operation),
         { mut c, remaining, plan =>
             // The pending project must already exclude the released row.
@@ -606,15 +614,8 @@ priv struct Submission {
     origin: Origin
     actor: Option<freemix.protocol.Actor> = .None
     web: bool = false
+    /// Who may still have a hand on a T-bar after this.
     sender: Option<BarSender> = .None
-}
-
-priv fn caller_submission(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> Submission {
-    Submission {
-        id: cmd.id.clone(), idempotency_key: cmd.idempotency_key.clone(),
-        expected_revision: cmd.expected_revision, deadline_ms: cmd.deadline_ms, origin: .Peer(cmd.payload.clone()), actor: submission_actor(caller, cmd), web: caller.web,
-        sender: .Some(bar_sender(caller)),
-    }
 }
 
 /// None unless the key has this caller's own scope. A key of another form
