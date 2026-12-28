@@ -1,0 +1,23 @@
+namespace freemix_vmix_probe
+
+test "vmix data: a source that is just filling the title when the timer is due does not end auto next" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { ProbeEditors, ProbeProduction } {
+        let presets = freemix.api.VmixPresets.new()
+        assert vp_data("AutoNextOn", mut presets).is_none() && presets.timed.len() == 1
+        let still = Gear.feed()
+        let busy = still.clone()
+        busy.state = .Pending
+        // The title has the new texts already, the desk has not heard of it.
+        let .Some(detail) = busy.detail.take() else { assert false; return }
+        detail.title_revision = .Some(8)
+        busy.detail = .Some(move detail)
+        Gear.set_feed(busy)
+        freemix.api.vmix_tick(mut presets, 6_000)
+        assert presets.timed.len() == 1 && Gear.orders().is_empty()
+        Gear.set_feed(still)
+        freemix.api.vmix_tick(mut presets, 10_999)
+        assert Gear.orders().is_empty()
+        freemix.api.vmix_tick(mut presets, 11_000)
+        assert vp_row() == .Some(1) && Gear.orders().len() == 1 && presets.timed.len() == 1
+    } } }
+}

@@ -5640,14 +5640,34 @@ implementation). Each part adds its sentence here when it lands.
   optional `tempo` reports the beat, bar, phrase, phases and position
   on its frame, along with MIDI lock and loss. Positions and phases use
   millionths. The server dates taps from the authenticated sender.
+  `Tap`, `Resync`, `Start`, `Continue` and `Position` put the beat where the
+  music was when the command arrived, up to 2 s before the picture on which
+  the journal has it.
   `Beat.Arm` requires the current revision and the direct target's
   permissions. A cut or fade takes the current preview. A clip restarts
   an open media input. A cue GO can contain immediate switcher and media
   steps, without timers, follow or nested steps. The daemon records the
   arm before it can fire. Its receipt gives the initial estimate. The
   optional `launches` reading gives the current frame estimate and the last
-  outcome. Firing is a live frame update. The next normal save or commit
-  captures the resulting project state. No launch resumes on restart.
+  outcome. Firing is a live frame update, without the disk. The next revision
+  tells it, whatever command that is: its batch carries first what the launch
+  did, as a take or a cue GO does (`desired_switcher`, `cue_changed`,
+  `media_changed`), with the Main buses as they are then. The `clock_changed`
+  event named `tempo` ends that part, and the command's own events follow it:
+  a client can tell a take of the launch from one of the command by the first
+  such event of the batch. That event alone does not prove a launch: an edit
+  or a gesture of the tempo and a clock named `tempo` send it too. If no
+  command comes
+  first, the daemon commits a revision of its own in the name of whoever armed
+  the launch, on the next frame that finds the journal free. Connected clients
+  follow and a restart opens on the realized Program. A crash between the beat
+  and that revision's record loses it: the restart then opens on the Program
+  from before the launch. The daemon's own record is a live operation: it ends
+  no pending launch, is no undo step and keeps redo. On a disk that fails it
+  is tried again, at first at once and then every 25 frames. An `Arm` that
+  names the revision before it is refused as `revision_conflict`; the client
+  reads the show and sends it again. A launch that only presses a grid pad has
+  no record. No launch resumes on restart.
   `Beat.Cancel` withdraws the pending launch. A changed binding, loss of
   sync or permission, a competing commit or a skipped frame can also
   disarm it. A missed launch cannot run late.

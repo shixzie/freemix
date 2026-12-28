@@ -44,11 +44,11 @@ priv fn clock_set_tempo(s: ClockPageState, tag: i64) -> Result<freemix.protocol.
     .Err(freemix.ui.guide_text("Enter 20–300 BPM, then beats=4 bars=4 midi=off, in or out.", "Escribe 20–300 BPM y luego beats=4 bars=4 midi=off, in u out."))
 }
 
-priv fn clock_beat_plan(s: ClockPageState, tag: i64) -> Result<freemix.protocol.ClockDeskCommand, freemix.ui.GuideText> {
+priv fn clock_beat_plan(s: ClockPageState, tag: i64, current: bool) -> Result<freemix.protocol.ClockDeskCommand, freemix.ui.GuideText> {
     if s.sheet != .Tempo { return .Err(freemix.ui.guide_text("Open Tempo.", "Abre Tempo.")) }
     if tag == CK_TEMPO || tag == CK_NO_TEMPO { return clock_set_tempo(s, tag) }
     if !clock_page_runs(s.role) { return .Err(clock_page_reason("permission_denied")) }
-    if tag == CK_ARM_BEAT || tag == CK_CANCEL_BEAT { return clock_launch_plan(s, tag) }
+    if tag == CK_ARM_BEAT || tag == CK_CANCEL_BEAT { return clock_launch_plan(s, tag, current) }
     let .Some(t) = clock_tempo_setup(s) else { return .Err(freemix.ui.guide_text("Set a tempo first.", "Fija el tempo antes.")) }
     if t.follow_midi { return .Err(freemix.ui.guide_text("External MIDI controls the tempo.", "El MIDI externo controla el tempo.")) }
     let action: freemix.types.BeatAction = match tag {
@@ -132,20 +132,21 @@ priv fn clock_not_armed(s: ClockPageState) -> Result<(), freemix.ui.GuideText> {
     .Ok(())
 }
 
-priv fn clock_armable(s: ClockPageState) -> Result<(), freemix.ui.GuideText> {
-    clock_not_armed(s)?
+/// While a change is still being read, the launch that is shown may have fired. The daemon refuses a second one.
+priv fn clock_armable(s: ClockPageState, current: bool = true) -> Result<(), freemix.ui.GuideText> {
+    if current { clock_not_armed(s)? }
     if !(s.picture is .Some(p) && p.tempo is .Some(t) && t.running && (!t.setup.follow_midi || t.locked)) {
         return .Err(freemix.ui.guide_text("Start the beat clock first.", "Inicia primero el reloj del tempo."))
     }
     .Ok(())
 }
 
-priv fn clock_launch_plan(s: ClockPageState, tag: i64) -> Result<freemix.protocol.ClockDeskCommand, freemix.ui.GuideText> {
+priv fn clock_launch_plan(s: ClockPageState, tag: i64, current: bool) -> Result<freemix.protocol.ClockDeskCommand, freemix.ui.GuideText> {
     if tag == CK_CANCEL_BEAT {
         if clock_armed(s).is_none() { return .Err(freemix.ui.guide_text("No pending launch.", "No hay lanzamiento pendiente.")) }
         return .Ok(.Beat { action: .Cancel })
     }
-    clock_armable(s)?
+    clock_armable(s, current)?
     let words = std.text.split_whitespace("clock beat arm ${s.launch_text}")
     if (try freemix.routing.parse_production_clock(words)) is .Ok(.Beat { action }) { return .Ok(.Beat { action }) }
     .Err(freemix.ui.guide_text("Enter beat, bar or phrase, then cut, fade FRAMES, cue LIST ID, clip INPUT, pad L C or column C.", "Escribe beat, bar o phrase y luego cut, fade CUADROS, cue LISTA ID, clip ENTRADA, pad L C o column C."))

@@ -165,6 +165,8 @@ pub struct ControlCore {
     priv input_fault: Option<InputFault> = .None
     priv armed_beat: Option<BeatReservation> = .None
     priv last_beat: Option<freemix.types.BeatNotice> = .None
+    /// The launch that has fired and that the next revision tells of.
+    priv beat_record: BeatRecord = BeatRecord {}
     priv playlist_retry: Option<PlaylistRetry> = .None
     priv cue_retries: CueClockRetries = CueClockRetries {}
     /// Grants never survive a restart. Held runs require a fresh decision.

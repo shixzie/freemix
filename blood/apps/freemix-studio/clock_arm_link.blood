@@ -1,0 +1,89 @@
+namespace freemix_studio_main
+
+// Arming the next launch just after one has fired. The daemon then saves what
+// the last one did in a revision of its own, and an Arm must name the newest
+// revision. So an Arm waits here for the reading of that revision, and one
+// that the daemon refused for it goes out once more. Both only while nothing
+// that the operator chose it by has changed; else the operator hears of it.
+
+/// How long an Arm waits for a reading.
+priv const CLOCK_ARM_READ_MS: u64 = 2_000
+/// Both tries together, so that the page hears the end from here.
+priv const CLOCK_ARM_WHOLE_MS: u64 = 11_000
+
+/// An Arm that is not on its way.
+priv struct ClockLinkHeld { order: ClockPageOrder, until_ms: u64, whole_ms: u64, refused: bool = false }
+
+priv fn clock_arms(command: freemix.protocol.ClockDeskCommand) -> bool { command is .Beat { action: .Arm { .. } } }
+
+/// Whether this revision can have changed what an Arm would launch. A launch
+/// that fired moves the buses as well. It comes first in the batch that tells
+/// it, up to the first event of the tempo. What follows is the command's own.
+/// A clock with that name has the same event. Then no launch is told from a take.
+priv fn clock_arm_moved(batch: freemix.protocol.DurableEventBatch, named: bool) -> bool {
+    let moved = false
+    let launch = !named
+    for event in batch.events {
+        match event.event_type {
+            "clock_changed" => if launch && event.payload.contains("\"tempo\"") {
+                moved = false
+                launch = false
+            },
+            "desired_switcher" | "playlist_changed" | "cue_changed" | "input_lifecycle_changed" => moved = true,
+            _ => {},
+        }
+    }
+    moved
+}
+
+priv fn clock_arm_named(picture: Option<ClockPagePicture>) -> bool {
+    let .Some(shown) = picture else { return false }
+    shown.rows.any { row => row.definition.name == "tempo" }
+}
+
+/// The same for what the tempo desk shows. A launch that fired is no change: only another one that waits is.
+priv fn clock_arm_other(old: ClockPagePicture, next: ClockPagePicture) -> bool {
+    if clock_read_setup(old.tempo) != clock_read_setup(next.tempo) || clock_read_grid(old) != clock_read_grid(next) { return true }
+    let armed = clock_read_armed(next)
+    armed.is_some() && armed != clock_read_armed(old)
+}
+
+priv fn clock_read_grid(p: ClockPagePicture) -> Option<freemix.types.ClipGrid> {
+    if p.clip_grid is .Some(status) { .Some(status.grid.clone()) } else { .None }
+}
+
+priv fn clock_read_armed(p: ClockPagePicture) -> Option<(freemix.types.BeatQuantum, freemix.types.BeatTarget)> {
+    if p.launches is .Some(log) && log.armed is .Some(row) { .Some((row.quantum, row.target)) } else { .None }
+}
+
+/// Takes a new Arm of the page.
+priv fn clock_arm_take(mut s: ClockLink, order: ClockPageOrder, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.held = .Some(ClockLinkHeld { order: order.clone(), until_ms: now_ms.saturating_add(CLOCK_ARM_READ_MS), whole_ms: now_ms.saturating_add(CLOCK_ARM_WHOLE_MS) })
+    clock_arm_step(mut s, now_ms)
+}
+
+/// Sends the Arm that waits as soon as the newest revision has been read.
+priv fn clock_arm_step(mut s: ClockLink, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let .Some(arm) = s.held.clone() else { return }
+    if now_ms >= arm.until_ms {
+        s.held = .None
+        return clock_link_report(mut s, arm.order.token, .Stale)
+    }
+    if s.stale || s.sent.is_some() { return }
+    let .Some(picture) = s.picture else { return }
+    // A reading can be ahead of the events, and they say what changed.
+    if picture.revision > s.revision { return }
+    let revision = picture.revision
+    s.held = .None
+    if s.arm_since > arm.order.revision { return clock_link_report(mut s, arm.order.token, .Stale) }
+    clock_link_put(mut s, arm.order, revision, now_ms, arm.whole_ms, arm.refused)
+}
+
+/// True if the refused command is an Arm that goes out once more.
+priv fn clock_arm_again(mut s: ClockLink, sent: ClockLinkSent, now_ms: u64) -> bool {
+    let .Some(order) = sent.arm else { return false }
+    s.sent = .None
+    s.held = .Some(ClockLinkHeld { order: order.clone(), until_ms: std.num.min(now_ms.saturating_add(CLOCK_ARM_READ_MS), sent.whole_ms), whole_ms: sent.whole_ms, refused: true })
+    clock_link_stale(mut s, 0)
+    true
+}

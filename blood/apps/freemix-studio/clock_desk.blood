@@ -58,6 +58,8 @@ priv struct ClockPagePicture {
     clip_grid: Option<freemix.types.ClipStatus> = .None
     /// Zones whose rules changed on the server since the show saved them.
     zones: Vec<str> = []
+    /// The last revision that can have changed what an Arm launches.
+    arm_since: u64 = 0
 }
 
 /// What the page knows of its session.
@@ -482,14 +484,15 @@ priv fn clock_page_unrepeatable(s: ClockPageState, data: ClockPageData) -> freem
 // ---- Commands ------------------------------------------------------------
 
 /// Why no command can be sent now, or "".
-priv fn clock_page_blocked(s: ClockPageState, data: ClockPageData) -> freemix.ui.GuideText {
+/// `arming`: the session waits for the reading itself.
+priv fn clock_page_blocked(s: ClockPageState, data: ClockPageData, arming: bool = false) -> freemix.ui.GuideText {
     if !data.online {
         return if data.problem.en.is_empty() { freemix.ui.guide_text("Waiting for the server.", "Esperando al servidor.") } else { data.problem.clone() }
     }
     if s.flight.is_some() { return freemix.ui.guide_text("Waiting for the last change.", "Esperando el último cambio.") }
     if s.doubt.is_some() { return freemix.ui.guide_text("Repeat or dismiss the last change first.", "Repite u olvida antes el último cambio.") }
     if !data.problem.en.is_empty() { return data.problem.clone() }
-    if s.picture.is_none() || !data.current { return freemix.ui.guide_text("Reading the clocks.", "Leyendo los relojes.") }
+    if s.picture.is_none() || !(data.current || arming && data.picture.is_some()) { return freemix.ui.guide_text("Reading the clocks.", "Leyendo los relojes.") }
     freemix.ui.guide_text("", "")
 }
 
@@ -586,9 +589,9 @@ priv fn clock_page_save_plan(s: ClockPageState) -> Result<freemix.protocol.Clock
 }
 
 priv fn clock_page_plan(s: ClockPageState, data: ClockPageData, tag: i64) -> Result<freemix.protocol.ClockDeskCommand, freemix.ui.GuideText> {
-    let why = clock_page_blocked(s, data)
+    let why = clock_page_blocked(s, data, tag == CK_ARM_BEAT)
     if !why.en.is_empty() { return .Err(why) }
-    if clock_beat_tag(tag) { return clock_beat_plan(s, tag) }
+    if clock_beat_tag(tag) { return clock_beat_plan(s, tag, data.current) }
     if grid_tag(tag) { return grid_plan(s, tag) }
     if clock_page_operates(tag) {
         return clock_page_run_plan(s, tag)
@@ -699,7 +702,8 @@ priv fn clock_page_moved(s: ClockPageState, tag: i64, seen: ClockPageSeen) -> bo
         let now = clock_page_seen(s)
         moved = seen.rows.get_cloned(at) != now.rows.get_cloned(at)
     } else if clock_beat_tag(tag) || (tag == CK_KEEP && clock_tempo_asks(s)) {
-        moved = seen.tempo != clock_tempo_setup(s) || ((tag == CK_ARM_BEAT || tag == CK_CANCEL_BEAT) && s.picture is .Some(p) && p.revision != seen.revision)
+        moved = seen.tempo != clock_tempo_setup(s) || (tag == CK_CANCEL_BEAT && s.picture is .Some(p) && p.revision != seen.revision) ||
+            (tag == CK_ARM_BEAT && s.picture is .Some(q) && q.arm_since > seen.revision)
     } else if tag != CK_DISMISS && tag != CK_DISCARD && tag != CK_BACK && tag != CK_NEXT && tag != CK_NEW {
         moved = !clock_page_same(seen.chosen, clock_page_seen(s).chosen)
     }
