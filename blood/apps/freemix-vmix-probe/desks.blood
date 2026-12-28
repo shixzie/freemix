@@ -456,6 +456,7 @@ priv layer ProbeProduction: freemix.server.ProductionHost needs { freemix.server
     }
     fn input_playback() -> Vec<freemix.server.InputPlayback> { Desk.playback() }
     fn vmix_kinds() -> Vec<(freemix.protocol.WireInputId, str)> { Desk.kinds() }
+    fn vmix_note(line: str) { Gear.note(line) }
     fn playlist_running() -> bool { Desk.playlist() }
     fn show_facts() -> freemix.server.ShowFacts { Desk.facts() }
     fn trigger_edit(caller: freemix.ingress.CallerContext, request: freemix.protocol.TriggerEditRequest) -> Option<freemix.protocol.TriggerEditMessage> {

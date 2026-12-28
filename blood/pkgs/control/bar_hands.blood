@@ -42,3 +42,26 @@ priv fn note_bars(mut core: ControlCore, before: Vec<(u8, freemix.switcher.TBarS
 
 /// One for each T-bar that is held and whose last movement this daemon saw.
 pub fn ControlCore.bar_hands(core: ControlCore) -> Vec<BarHand> { core.bar_hands.clone() }
+
+/// The refusal of an order that was given to another T-bar than the one that is held now, or to another place of it. None
+/// also if none is held: the show has its own refusal for that. As with a take, the disk is asked first.
+priv fn bar_refusal(core: ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> Option<freemix.protocol.CommandResult> {
+    let .Some(aim) = caller.bar else { return .None }
+    let mix = match cmd.payload {
+        .Bank { operation: .SecondaryMixSetTBarPosition { number, .. } } => number.number,
+        .Bank { operation: .SecondaryMixCommitTBar { number } } => number.number,
+        .Bank { operation: .SecondaryMixCancelTBar { number } } => number.number,
+        _ => return .None,
+    }
+    if core.knows(cmd.idempotency_key) { return .None }
+    for hand in core.bar_hands {
+        if hand.mix != mix { continue }
+        if hand.began != aim.began {
+            return .Some(simple_rejected(cmd.id, freemix.ingress.TBAR_REPLACED_CODE, freemix.ingress.TBAR_REPLACED_WORDS, core.revision(), false, .Some(.Conflict)))
+        }
+        if aim.moved is .Some(moved) && hand.moved != moved {
+            return .Some(simple_rejected(cmd.id, freemix.ingress.TBAR_MOVED_CODE, freemix.ingress.TBAR_MOVED_WORDS, core.revision(), false, .Some(.Conflict)))
+        }
+    }
+    .None
+}

@@ -320,7 +320,10 @@ Preview that the earlier ones choose. One sender is one console session, one vMi
 connection, or one bearer token of the vMix HTTP address. A take that did not wait takes
 what is there, and the takes inside a shortcut, a cue or a script are not compared. When
 the daemon stops, waiting vMix clients are told what is known by then; what they had
-sent is still saved. A checkpoint rewrites `project.json` and shortens the journal, by
+sent is still saved. An order of the web room to a T-bar carries the revisions that began
+that T-bar and, for a movement, moved it last. They are compared when the order is carried
+out, behind everything that lay before it: `tbar_replaced` means that another T-bar is
+held there, `tbar_moved` that somebody else moved this one. A checkpoint rewrites `project.json` and shortens the journal, by
 default after 30 changes or 10 seconds.
 
 `ServerMessage` has no variant for the result of a command. The result travels in an

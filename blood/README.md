@@ -379,6 +379,23 @@ everything off and releases the bank. If a device is gone, the final
 level cannot be guaranteed. On reconnect, only fresh values apply.
 The daemon never waits on the device.
 
+## vMix controllers: where `SetFader` differs from vMix
+
+The vMix function `SetFader` moves the T-bar of the main mix. If somebody
+else finishes or cancels that T-bar during a pull, the controller's next
+values are answered with OK and change nothing, and the daemon's log says
+so once. The controller counts again after it has sent 0 or 255, or after
+10 seconds without a value. That 0 or 255 changes nothing either, and
+the same value sent again counts only from 10 seconds after the first
+one. vMix, as far as we know, would mix back to the old picture there;
+we have not tried it on vMix itself.
+
+Two limits. After 10 seconds without a value, the next `SetFader` value
+acts on whatever T-bar is there, also on another operator's, and if none
+is held it begins to mix the old picture back in. And if the T-bar is
+cancelled and started again with the same effect and the same pictures,
+with no value in between, the controller moves the new one.
+
 ## Recording for editing
 
 Choose either Program slot independently. This example starts two

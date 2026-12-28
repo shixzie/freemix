@@ -683,7 +683,7 @@ document.addEventListener('change',e=>{if(e.target.id==='aux'){for(const k of [.
 let keyed=false;
 const leave=e=>{const f=e.target;if(e.type!=='change')keyed=false;if(keyed||!(f instanceof Element)||!f.matches('#room [data-bar]'))return;grabs.delete('bar-'+f.dataset.bar);loose.delete('bar-'+f.dataset.bar);};
 document.addEventListener('keydown',e=>{if(e.target instanceof Element&&e.target.matches('#room [data-bar]'))keyed=true;});
-for(const type of ['change','keyup','pointerup','pointercancel','focusout'])document.addEventListener(type,leave);
+for(const type of ['change','keyup','pointerdown','pointerup','pointercancel','focusout'])document.addEventListener(type,leave);
 document.addEventListener('visibilitychange',()=>{age();if(document.visibilityState==='visible'&&Date.now()-heard>SILENCE)lost();});
 window.addEventListener('offline',()=>lost());
 follow();watch();
