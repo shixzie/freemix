@@ -130,6 +130,16 @@ test "fade settings: an output that gives up its length in a fade runs on withou
     assert !turned.outputs[0].fade_rejoins && fs_at(turned, 7) == fs_main(turned).position
 }
 
+test "fade settings: after a late frame Main and an output with the same length of its own are still together" {
+    let show = ok(fs_show(), .SetFadeToBlackOutputDuration { output: fs_out(7), duration_frames: .Some(6) }).show
+    show = ok(show, .SetFadeToBlack { active: true, duration_frames: 6 }).show
+    for frame in [1u64, 2, 9, 10, 30, 31, 32, 33] {
+        show = tick_frame(show, EngineRuntime.new(), frame, frame * 33).show
+        assert fs_at(show, 7) == fs_main(show).position && fs_main(show).position > 0
+    }
+    assert fs_main(show).automatic.is_none() && show.outputs[0].fade == fs_main(show)
+}
+
 test "fade settings: no order of edits, presses and frames makes an output jump, and all come to rest together" (seed: u64, mut t: std.Tape) {
     for _ in 0..12 {
         let show = fs_show()
