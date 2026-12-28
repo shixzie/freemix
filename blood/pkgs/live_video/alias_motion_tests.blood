@@ -1,0 +1,46 @@
+namespace freemix.live_video
+
+test "layer modulation: a layer over a cropped alias moves and grows by the project canvas, like one over the whole input" {
+    let (show, project) = camera_show()
+    show.inputs[at(show, 21)].saved_kind = .Some(.Alias { target: vid(20),
+        crop: .Some(freemix.model.CropRect { x: 4, y: 0, width: 4, height: 2 }), effects: [], opacity: 255, mask: .None })
+    let whole = box(0, 0, 4, 2)
+    whole.source = .Input { id: vid(20) }
+    whole.modulation = .Some(freemix.types.LayerModulation { routes: [
+        lm_wave("x", 500_000), lm_wave("y", 500_000), lm_wave("width", 250_000), lm_wave("height", 250_000),
+    ] })
+    let cropped = whole.clone()
+    cropped.id.value = 2
+    cropped.source = .Input { id: vid(21) }
+    let cache = Cache.new()
+    // Without a reference the unit is the 8x4 canvas, with one it is the reference: fitted into 8x4 it places alike.
+    for reference in [Option<freemix.types.SceneReference>.None, .Some(freemix.types.SceneReference { width: 16, height: 8, fit: .Fit })] {
+        show.scenes = [freemix.model.Scene { id: SR_SCENE, reference, layers: [whole.clone(), cropped.clone()] }]
+        lc_publish(show, mut cache)
+        let c = canvas_now(show, project, 8, 4)?
+        let .Some((plain, area)) = frame_layer(cache.mixes.opacity, c, show, show.scenes[0], whole, .None)? else { assert false; return }
+        let .Some((got, inner)) = frame_layer(cache.mixes.opacity, c, show, show.scenes[0], cropped, .None)? else { assert false; return }
+        if reference.is_none() {
+            assert plain.geometry.translation_x == 4 && plain.geometry.translation_y == 2
+            assert plain.geometry.width == 6 && plain.geometry.height == 3
+        }
+        assert got.geometry == plain.geometry
+        // The layer's own crop still counts in the pixels of the picture that it shows.
+        assert area.design == c.design && inner.design == freemix.types.VideoDimensions { width: 4, height: 2 }
+    }
+}
+
+test "layer modulation: a crop route over a cropped alias still counts in the alias's own pixels" {
+    let (show, project) = camera_show()
+    show.inputs[at(show, 21)].saved_kind = .Some(.Alias { target: vid(20),
+        crop: .Some(freemix.model.CropRect { x: 4, y: 0, width: 4, height: 2 }), effects: [], opacity: 255, mask: .None })
+    let layer = box(0, 0, 8, 4)
+    layer.source = .Input { id: vid(21) }
+    layer.modulation = .Some(freemix.types.LayerModulation { routes: [lm_wave("crop_x", 500_000), lm_wave("x", 125_000)] })
+    show.scenes = [freemix.model.Scene { id: SR_SCENE, layers: [layer.clone()] }]
+    let cache = Cache.new()
+    lc_publish(show, mut cache)
+    let .Some((got, _)) = frame_layer(cache.mixes.opacity, canvas_now(show, project, 8, 4)?, show, show.scenes[0], layer, .None)? else { assert false; return }
+    assert got.crop == .Some(freemix.model.CropRect { x: 2, y: 0, width: 2, height: 2 })
+    assert got.geometry.translation_x == 1
+}

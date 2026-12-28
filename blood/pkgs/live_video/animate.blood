@@ -112,8 +112,10 @@ priv fn anchor_shift(
 
 /// `layer` as drawn now: tracks sampled, scale and turn resolved about the
 /// anchor, the anchor back at the centre. `None` when nothing is visible.
+/// Its place and size move in the units of canvas `c`, its crop and mask in
+/// those of `area`, the picture that it shows.
 priv fn posed_layer(
-    c: Canvas, scene: freemix.model.Scene, source: freemix.model.Layer,
+    c: Canvas, area: Canvas, scene: freemix.model.Scene, source: freemix.model.Layer,
     at: Option<freemix.animation.ClipPosition>, delta: LayerOffsets, adjustments: [LayerAdjustment],
 ) -> Option<freemix.model.Layer> fails { VideoError } {
     let layer = source.clone()
@@ -139,7 +141,7 @@ priv fn posed_layer(
         layer.opacity = clamped(track_value(scene, id, "opacity", now)? ?? layer.opacity.to_i64(), 0, 255).to_u8()
     }
     if at.is_some() || !adjustments.is_empty() {
-        if !pose_material(c, scene, mut layer, at, adjustments)? { return .None }
+        if !pose_material(area, scene, mut layer, at, adjustments)? { return .None }
         g.anchor = layer.geometry.anchor
     }
     // Compose all contributions against the animated base before culling.
