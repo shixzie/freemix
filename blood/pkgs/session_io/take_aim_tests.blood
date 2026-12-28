@@ -129,9 +129,9 @@ test "keymap: a press that waits behind another one is for the Preview that it s
 }
 
 /// An HTTP call, which has a connection of its own, read as far as it goes now.
-priv fn ta_call(function: str, from: u64) -> i32 needs { VwWire, SessionIo } {
+priv fn ta_call(function: str, from: u64, token: str = "operator") -> i32 needs { VwWire, SessionIo } {
     let raw = VwWire.dial(VW_LISTENER)
-    VwWire.say(raw, "GET /api/?Function=${function} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer operator\r\n\r\n")
+    VwWire.say(raw, "GET /api/?Function=${function} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ${token}\r\n\r\n")
     for now in from..from + 3 { let _ = SessionIo.poll_once(now) }
     raw
 }
@@ -199,6 +199,28 @@ test "vmix park: lines that a client sent while it waited are for the Preview th
                         assert PtDisk.at_once("other", .SelectPreview { input: pt_input(2) })
                     }
                 }
+                SessionIo.close()
+            }
+        }
+    }
+}
+
+test "vmix park: a Preview that another token chose is somebody else's, and the cut that waited behind it is refused" {
+    let tokens = bindings()
+    tokens.push(freemix.api.TokenBinding { token: "second", caller: freemix.ingress.CallerContext { principal_id: 8, session_id: 43, role: .Operator } })
+    let config = Config { ports: Ports { vmix_http: .Some(0) } }
+    provide { VmixRig, freemix.api.TokenAuthenticator.Memory(tokens), BearerRoles } {
+        provide { PtShow } {
+            provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(config) } {
+                let _ = SessionIo.open()?
+                PtDisk.slow(true)
+                let choose = ta_call("PreviewInput&Input=4", 1, "second")
+                let cut = ta_call("Cut", 4)
+                assert PtDisk.waits() == 1 && PtDisk.land(1) == 0
+                let _ = SessionIo.poll_once(7)
+                assert PtDisk.waits() == 1 && PtDisk.land(1) == 0
+                let _ = SessionIo.poll_once(8)
+                assert vw_text(choose).starts_with("HTTP/1.1 200") && vw_text(cut).contains("Preview changed while this take waited") && pt_show()? == (1u64, 4u64)
                 SessionIo.close()
             }
         }
