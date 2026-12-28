@@ -8,52 +8,64 @@ priv fn lft_alert(run: SstRun, lang: freemix.ui.GuideLanguage = .En) -> str need
 }
 
 test "launch failed: a wrong argument is told with the daemon's error, not with its hint about usage" {
-    let run = sst_run(SstScript { crashes: 1_000, crash: .Code { code: 2 }, ready: false, words: .Usage })
-    assert run.outcome == .GaveUp && run.outcome.exit_code(0) == 1
-    std.test.assert_eq("alert", lft_alert(run), "freemixd ended with exit code 2.\n\nThe last that it wrote:\nunknown option `--rejoin`")
-    std.test.assert_eq("Spanish", lft_alert(run, .Es), "freemixd terminó con el código de salida 2.\n\nLo último que escribió:\nunknown option `--rejoin`")
+    provide { StudioWords.BuiltIn } {
+        let run = sst_run(SstScript { crashes: 1_000, crash: .Code { code: 2 }, ready: false, words: .Usage })
+        assert run.outcome == .GaveUp && run.outcome.exit_code(0) == 1
+        std.test.assert_eq("alert", lft_alert(run), "freemixd ended with exit code 2.\n\nThe last that it wrote:\nunknown option `--rejoin`")
+        std.test.assert_eq("Spanish", lft_alert(run, .Es), "freemixd terminó con el código de salida 2.\n\nLo último que escribió:\nunknown option `--rejoin`")
+    }
 }
 
 test "launch failed: a crash is told as one, and what the daemon wrote before is not given as the reason" {
-    let run = sst_run(SstScript { crashes: 1_000, crash: .Signal { number: 11 }, ready: false, words: .Opened })
-    std.test.assert_eq("alert", lft_alert(run), "freemixd was ended by signal 11.\n\nThe last that it wrote:\nloaded existing bundle `/s/a.freemix` (schema 119)")
+    provide { StudioWords.BuiltIn } {
+        let run = sst_run(SstScript { crashes: 1_000, crash: .Signal { number: 11 }, ready: false, words: .Opened })
+        std.test.assert_eq("alert", lft_alert(run), "freemixd was ended by signal 11.\n\nThe last that it wrote:\nloaded existing bundle `/s/a.freemix` (schema 119)")
+    }
 }
 
 test "launch failed: a daemon that never answers is told as that, without the words of an earlier start" {
-    let hung = sst_run(SstScript { ready: false, words: .FirstRefuses, crashes: 1 })
-    assert hung.outcome == .GaveUp && hung.seen.children.len() == 4 && (hung.seen.said.any { line => line.contains("the disk is full") })
-    std.test.assert_eq("alert", lft_alert(hung), "freemixd was not ready after 10 seconds and was ended.")
-    let wrote = sst_run(SstScript { ready: false, words: .Opened })
-    assert lft_alert(wrote).starts_with("freemixd was not ready after 10 seconds and was ended.\n\nThe last that it wrote:\nloaded existing")
+    provide { StudioWords.BuiltIn } {
+        let hung = sst_run(SstScript { ready: false, words: .FirstRefuses, crashes: 1 })
+        assert hung.outcome == .GaveUp && hung.seen.children.len() == 4 && (hung.seen.said.any { line => line.contains("the disk is full") })
+        std.test.assert_eq("alert", lft_alert(hung), "freemixd was not ready after 10 seconds and was ended.")
+        let wrote = sst_run(SstScript { ready: false, words: .Opened })
+        assert lft_alert(wrote).starts_with("freemixd was not ready after 10 seconds and was ended.\n\nThe last that it wrote:\nloaded existing")
+    }
 }
 
 test "launch failed: a program that the system does not run is told in words, with its path" {
-    for (code, text) in [(2i32, "/opt/freemixd is missing."), (13, "this user may not run /opt/freemixd."), (8, "the system refused /opt/freemixd with error 8.")] {
-        let run = sst_run(SstScript { refused: .Some(code) })
-        assert run.outcome == .GaveUp
-        std.test.assert_eq("alert", lft_alert(run), "freemixd could not be started: ${text}")
+    provide { StudioWords.BuiltIn } {
+        for (code, text) in [(2i32, "/opt/freemixd is missing."), (13, "this user may not run /opt/freemixd."), (8, "the system refused /opt/freemixd with error 8.")] {
+            let run = sst_run(SstScript { refused: .Some(code) })
+            assert run.outcome == .GaveUp
+            std.test.assert_eq("alert", lft_alert(run), "freemixd could not be started: ${text}")
+        }
+        assert launch_not_run(sst_plan(), .TooManyChildren) == launch_not_started()
     }
-    assert launch_not_run(sst_plan(), .TooManyChildren) == launch_not_started()
 }
 
 test "launch failed: the alert holds no key" {
-    let run = sst_run(SstScript { crashes: 1_000, ready: false })
-    let text = lft_alert(run)
-    assert text.ends_with("\nmedia shutdown failed for [key]") && !text.contains(SST_ADMIN)
+    provide { StudioWords.BuiltIn } {
+        let run = sst_run(SstScript { crashes: 1_000, ready: false })
+        let text = lft_alert(run)
+        assert text.ends_with("\nmedia shutdown failed for [key]") && !text.contains(SST_ADMIN)
+    }
 }
 
 test "launch failed: a daemon that cannot be ended is told too, although the outcome has another name" {
-    let run = sst_run(SstScript { ready: false, tough: 1_000 })
-    assert run.outcome == .Stranded
-    assert lft_alert(run) == "The last freemixd has not ended, so no other was started."
-    for (script, words, told) in [(RjsScript { finds: [.Open], deaf: true, close_at: 1_000_000 }, "The show was left running.", "left running"),
-        (RjsScript { finds: [.Open], deaf: true, close_at: 1_000_000, dies_after: 12, frees_after: 1_000_000 }, "so no other was started.", "still held")] {
-        let (end, seen, reports) = rjs_run(script)
-        assert end is .Ran(.Stranded) && reports.len() == 1 && seen.starts == 0
-        let stage = LaunchStage.Waiting
-        assert !stage_over(mut stage)
-        let .Some(why) = stage_first(mut stage, reports[0]) else { return assert false }
-        assert launch_failed_text(why).ends_with(words) && (seen.said.any { line => line.contains(told) })
+    provide { StudioWords.BuiltIn } {
+        let run = sst_run(SstScript { ready: false, tough: 1_000 })
+        assert run.outcome == .Stranded
+        assert lft_alert(run) == "The last freemixd has not ended, so no other was started."
+        for (script, words, told) in [(RjsScript { finds: [.Open], deaf: true, close_at: 1_000_000 }, "The show was left running.", "left running"),
+            (RjsScript { finds: [.Open], deaf: true, close_at: 1_000_000, dies_after: 12, frees_after: 1_000_000 }, "so no other was started.", "still held")] {
+            let (end, seen, reports) = rjs_run(script)
+            assert end is .Ran(.Stranded) && reports.len() == 1 && seen.starts == 0
+            let stage = LaunchStage.Waiting
+            assert !stage_over(mut stage)
+            let .Some(why) = stage_first(mut stage, reports[0]) else { return assert false }
+            assert launch_failed_text(why).ends_with(words) && (seen.said.any { line => line.contains(told) })
+        }
     }
 }
 
@@ -90,7 +102,7 @@ test "launch failed: the alert is in Spanish and Arabic too, but the daemon's wo
     let .Failed(lost) = launch_lost() else { assert false; return }
     all.push(lost)
     for code in [2i32, 13, 8] { all.push(launch_not_run(sst_plan(), .SpawnFailed { program: "/opt/freemixd", code })) }
-    for f in all { assert launch_failed_text(f, .Es) != launch_failed_text(f) }
+    provide { StudioWords.BuiltIn } { for f in all { assert launch_failed_text(f, .Es) != launch_failed_text(f) } }
     provide { WordsDisk } {
         let .Some(root) = wt_root() else { assert false; return }
         let (loaded, bad) = freemix.catalog.catalog_from_po("ar.po", "ar", std.sys.Fs.read_text("${root}/locale/ar.po")?)
