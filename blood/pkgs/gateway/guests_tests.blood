@@ -35,12 +35,30 @@ priv layer GuestsShow(open: bool): freemix.ingress.Editors needs { freemix.ingre
     ..
 }
 
+/// A show with a slow disk: the message waits at the first two questions and has gone out at the third. "late" is
+/// given up, and of "lost" nobody knows the end.
+priv layer GuestsSlowDisk: freemix.ingress.Editors needs { freemix.ingress.Editors, GuestsProbe } {
+    fn page_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.PagedPageRequest)
+        -> Option<Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult>> { .None }
+    fn web_desk(caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage, now_ms: u64) -> freemix.ingress.WebDeskAnswer {
+        let .GuestLobby(request) = message else { return .Missing }
+        GuestsProbe.note(request.request_id)
+        let body = if request.action is .Run { command: .Say { body, .. }, .. } { body.clone() } else { "" }
+        if body == "late" || body == "lost" || GuestsProbe.sent().len() < 3 {
+            return .Result(freemix.protocol.CommandResult.Rejected { id: request.request_id.clone(), code: if body == "late" { "journal_busy" } else { "unavailable" },
+                message: "x", fields: [], current_revision: 0, retryable: body != "lost", reason: .Some(.Unavailable) })
+        }
+        .Page(.GuestLobby(freemix.protocol.GuestLobbyMessage { request_id: request.request_id.clone(), reply: .Done }))
+    }
+    ..
+}
+
 priv fn gp_status(open: bool) -> freemix.protocol.GuestLobbyStatus {
     let chat = freemix.protocol.GuestChatPage { rows: [], cursor: 0, more: false, gap: false }
     if !open { return freemix.protocol.GuestLobbyStatus { lobby: .None, people: [], invites: [], groups: [], chat } }
     let waits = freemix.protocol.GuestPerson { guest: 3, name: "<b>Ana</b>", slot: .None, connected: true, grant: freemix.protocol.GuestGrantSet {}, talkback: false,
         video: .Program, audio: .Master, report: .None, report_age_ms: .None, lag_ms: .Some(80), media: false }
-    let report = freemix.protocol.GuestDeviceReport { camera: .Ready, microphone: .PermissionDenied, speaker: .Ready, audio_on: false, video_on: true, loss_permille: .Some(12) }
+    let report = freemix.protocol.GuestDeviceReport { camera: .Ready, microphone: .PermissionDenied, speaker: .Ready, audio_on: false, video_on: true, loss_permille: .Some(12), echo_loss_db10: .Some(364) }
     let inside = freemix.protocol.GuestPerson { guest: 4, name: "Bo", slot: .Some(2), grant: freemix.protocol.GuestGrantSet { audio: true, screen: .Some(9) },
         video: .Input { input: freemix.protocol.WireInputId { value: 2 } }, audio: .Aux { number: 3 }, report: .Some(report),
         channels: [freemix.protocol.GuestChannel { number: 3, name: "Floor <i>", muted: false, page: true }], ..waits }
@@ -70,6 +88,10 @@ test "web guests: the page shows people, health and the number of links, in both
                 wg_help("guests ${lang}", html)
                 assert html.contains("&lt;b&gt;Ana") && !html.contains("<b>Ana") && html.contains("<bdi id='links'>5</bdi>")
                 assert html.contains("value='input-2' selected") && html.contains("value='aux-3' selected") && html.contains("1.2 %") && html.contains("80 ms")
+                // One guest's browser gave a figure for the echo. It stands there once, and not in the help as well.
+                assert html.split(" dB</bdi>").len() == 2 && html.contains("${if lang == "en" { "Echo: little echo" } else { "Eco: poco eco" }} (<bdi>36.4 dB</bdi>)<details>")
+                assert html.contains(if lang == "en" { "<dt>What this figure means</dt>" } else { "<dt>Qué significa esta cifra</dt>" })
+                assert html.contains(if lang == "en" { "It is a warning and keeps nobody out." } else { "Es un aviso y no impide admitir a nadie." })
                 // The newest message first, and markup in one is text.
                 let ready = std.text.find(html, "Ready</span>") ?? 0
                 assert ready > 0 && ready < (std.text.find(html, "On in ten &lt;script&gt;x") ?? 0) && !html.contains("On in ten <script")
@@ -133,6 +155,32 @@ test "web guests: a press changes only what it names" {
             assert server.call(post("/desk/do", jar, "csrf=0&page=%2Fguests&lobby=7&guest=4&op=guest-hold")).status == 403
             assert server.call(post("/desk/do", "", "csrf=${key}&page=%2Fguests&lobby=7&guest=4&op=guest-hold")).status == 401
             assert server.call(get("/desk/do", jar)).status == 405
+        } } }
+    }
+}
+
+test "web guests: a message that waits for the disk is not refused, and the same press hears how it ended" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(4, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off, GuestsLog } {
+        provide { MixerMeters, GuestsSlowDisk } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "switch"), COOKIE)
+            let key = rm_key(page_text(server, "/clocks", jar))
+            let once = "0123456789abcdef0123456789abcdef"
+            for want in [202u16, 202, 200] {
+                let (status, reply) = gp_do(server, jar, key, "op=guest-say&once=${once}&to=guest-4&body=x")
+                assert status == want && reply.ok == (want == 200)
+                assert reply.ok || reply.why == GUEST_SAY_WAITS
+            }
+            // One press for the show, however often it was asked.
+            assert GuestsProbe.sent() == ["web-${once}", "web-${once}", "web-${once}"]
+            // The script asks again for this answer only. Given up, not known and refused are each an end.
+            assert DESK_SCRIPT.contains("waits=r.status===202") && gp_do(server, jar, key, "op=guest-say&once=${once}&to=&body=x").0 == 200
+            for (body, words) in [("late", "The message was not sent: "), ("lost", "The show did not confirm the message. ")] {
+                let (status, reply) = gp_do(server, jar, key, "op=guest-say&once=${once}&to=guest-4&body=${body}")
+                assert status == 200 && !reply.ok && reply.why.starts_with(words)
+            }
         } } }
     }
 }

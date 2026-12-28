@@ -1,0 +1,104 @@
+namespace freemix.titles
+
+// What a roll draws beyond its lines. At 20 px one pixel is 50 units of the
+// face, and the baseline is 16 px below the top of a line. `g` reaches from
+// 14 px above it to 4 px below, `E` 18 px above, which is higher than a line.
+
+priv fn ink_faces() -> TitleAssets fails { TitleAssetError } {
+    let assets = TitleAssets.empty()
+    let tall = block(1000, 0, 900, 900)
+    let tail = Block { advance: 1000, left: 0, width: 900, y: 65_336, height: 900 }
+    assets.add_font("Main", .Regular, block_font([tall, tail], map_of([69, 103]), []))?
+    assets
+}
+
+priv struct InkCase {
+    outline: u32 = 0
+    /// Down, or up when negative; none at zero.
+    shadow: i32 = 0
+    line_height: u32 = 0
+    /// Rows above the first line and below the last.
+    above: u64
+    below: u64
+}
+
+/// A tall letter in the first line and one with a tail in the last.
+priv fn ink_title(c: InkCase, direction: TickerDirection) -> TitleScene fails { InstantiateError } {
+    let style = TextStyle { line_height_px: c.line_height, ..TextStyle.new("Main", 20, COLOR_WHITE) }
+    if c.outline > 0 { style.outline = .Some(TextOutline { color: COLOR_RED, width_px: c.outline }) }
+    if c.shadow != 0 { style.shadow = .Some(TextShadow { color: COLOR_BLUE, offset_x_px: 1, offset_y_px: c.shadow }) }
+    roll_title("E\nE\ng", RollFixture { direction, speed: 1_000, gap: 0 }, style)?
+}
+
+priv fn ink_cases() -> Vec<InkCase> {
+    [
+        InkCase { above: 2, below: 0 },
+        InkCase { outline: 2, above: 4, below: 2 },
+        InkCase { shadow: 3, above: 2, below: 3 },
+        InkCase { shadow: -3, above: 5, below: 0 },
+        InkCase { outline: 2, shadow: 3, above: 4, below: 5 },
+        InkCase { line_height: 14, above: 2, below: 6 },
+        InkCase { outline: 2, shadow: 3, line_height: 14, above: 4, below: 11 },
+    ].to_vec()
+}
+
+test "credit roll ink: the box is empty at the start and once the roll is over, and not a frame before" {
+    let assets = ink_faces()?
+    for c in ink_cases() {
+        let scene = ink_title(c, .UpOnce)?
+        let line = if c.line_height == 0 { 20u64 } else { c.line_height.to_u64() }
+        let way = 40 + 3 * line + c.above + c.below
+        for d in 0..way + 30 {
+            // One pixel in a millisecond.
+            let frame = render_scene_with(scene, assets, RenderOptions.hold(d))?
+            let rows = roll_rows(frame.video)
+            assert frame.rolls_over == (d >= way)
+            if d == 0 || d >= way { assert rows.is_empty() }
+            // The first ink is on the lowest row of the box, the last on its highest.
+            if d == 1 { assert rows == [ROLL_Y + 39] }
+            if c.below > 0 && d + 1 == way { assert rows == [ROLL_Y] }
+        }
+    }
+}
+
+test "credit roll ink: a repeating roll drops nothing where it turns over" {
+    let assets = ink_faces()?
+    let row = 60 * 4
+    for c in ink_cases() {
+        let scene = ink_title(c, .Up)?
+        let line = if c.line_height == 0 { 20u64 } else { c.line_height.to_u64() }
+        let round = 40 + 3 * line + c.above + c.below
+        let before = render_scene_with(scene, assets, RenderOptions.hold(0))?.video
+        for d in 1..2 * round + 5 {
+            let now = render_scene_with(scene, assets, RenderOptions.hold(d))?.video
+            assert now.data[ROLL_Y * row..(ROLL_Y + 39) * row] == before.data[(ROLL_Y + 1) * row..(ROLL_Y + 40) * row]
+            before = move now
+        }
+    }
+}
+
+test "credit roll ink: a text without ink ends, and a shadow alone changes the way without a new layout" {
+    let assets = ink_faces()?
+    let blank = roll_title("\n \n", RollFixture { direction: .UpOnce, speed: 1_000 }, TextStyle.new("Main", 20, COLOR_WHITE))?
+    assert !render_scene_with(blank, assets, RenderOptions.hold(10))?.rolls_over
+    assert render_scene_with(blank, assets, RenderOptions.hold(200))?.rolls_over
+    let kept = DrawingCache.new()
+    let plain = ink_title(InkCase { above: 2, below: 0 }, .UpOnce)?
+    let shaded = ink_title(InkCase { shadow: 3, above: 2, below: 3 }, .UpOnce)?
+    assert render_scene_cached(plain, assets, RenderOptions.hold(102), mut kept)?.rolls_over
+    assert !render_scene_cached(shaded, assets, RenderOptions.hold(104), mut kept)?.rolls_over
+    assert render_scene_cached(shaded, assets, RenderOptions.hold(105), mut kept)?.rolls_over && kept.shaped == 1
+}
+
+test "credit roll ink: right-to-left and joined text rolls like any other and ends empty" {
+    let assets = snapshot_faces()?
+    let scene = roll_title("لا A\nا ل", RollFixture { direction: .UpOnce, speed: 1_000 }, TextStyle.new("Arabic", 14, COLOR_WHITE))?
+    let seen: u64 = 0
+    for d in 0..200u64 {
+        let frame = render_scene_with(scene, assets, RenderOptions.hold(d))?
+        let rows = roll_rows(frame.video)
+        if !rows.is_empty() { seen += 1 }
+        if d == 0 || frame.rolls_over { assert rows.is_empty() }
+    }
+    assert seen > 40 && render_scene_with(scene, assets, RenderOptions.hold(199))?.rolls_over
+}

@@ -61,6 +61,11 @@ pub struct MediaState {
     /// What the encoders were told last. See `sync_ceilings`.
     ceilings: Option<Vec<freemix.model.OutputCeiling>> = .None
     walls: Vec<WallCache> = []
+    /// Who waits for the next tick's wall, and what the last tick drew for them.
+    wall_asks: Vec<WallAsk> = []
+    /// The revision of the show that this tick draws.
+    wall_revision: u64 = 0
+    wall_answers: Vec<freemix.server.MultiviewPicture> = []
     clock: Option<str> = .None
     levels: freemix.live_video.MultiviewAudio = freemix.live_video.MultiviewAudio {}
     /// The web control room's picture. Titles are kept in one size per cache.
@@ -88,6 +93,7 @@ pub struct MediaState {
     images: TimedImages = TimedImages {}
     pages: PageDesk = PageDesk {}
     decks: Vec<DeckPlaying> = []
+    deck_saving: Option<DeckSaving> = .None
     discs: DiscDesk = DiscDesk {}
     guests: Option<GuestMount> = .None
     intercom: IntercomBooth = IntercomBooth {}
@@ -108,6 +114,8 @@ pub struct MediaState {
     browser: BrowserDesk = BrowserDesk {}
     delays: LiveDelayDesk = LiveDelayDesk {}
     timecode: TimecodeDesk = TimecodeDesk {}
+    /// None without a control surface.
+    surface: Option<SurfaceCounts> = .None
     tempo_sender: freemix.tempo.MidiSender = freemix.tempo.MidiSender.new()
     beat_movie: Option<freemix.engine.MovieAhead> = .None
     delay_movie: Option<freemix.live_sink.SinkSpec> = .None
@@ -153,6 +161,7 @@ priv fn update_media(
 ) -> Vec<MediaStep> needs { MediaDriver } {
     media.with { mut live =>
         live.beat_movie = beat_movie
+        live.wall_revision = revision
         reconcile_visuals(mut live.visuals, show, revision)
         live.motion.reconcile(show, revision, live.visuals.active)
         live.video.reconcile_holds(show, project, live.frames)
@@ -344,6 +353,7 @@ priv fn guide_image(room: bool) -> http.Response needs { DaemonMaintenance } {
     let .Ok(png) = (try freemix.live_video.monitor_guide_png(guides.selection, guides.canvas, cell))
         else { return http.Response.text(503, "Monitor guides unavailable") }
     http.Response.bytes(200, move png).with_content_type("image/png").with_header("X-FreeMix-Revision", "${guides.revision}")
+        .with_header("X-FreeMix-Guides", freemix.control.public_project_guides(guides.selection).line())
 }
 
 /// Browser sessions redispatch only fixed monitor targets through this

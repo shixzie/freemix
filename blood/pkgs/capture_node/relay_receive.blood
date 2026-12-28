@@ -159,6 +159,7 @@ priv struct RelayPeer {
     /// It takes nothing, and a message to it was lost.
     choked: bool = false
     speaker: bool = false
+    speaker_short: Option<u64> = .None
     returns: u64 = 0
 }
 
@@ -363,36 +364,38 @@ priv fn relay_listen(mut d: RelayDesk, want: u64, now_ns: u64) {
     relay_say_node(mut d, p, .Listen { stream })
 }
 
+/// A want that has a stream: takes back a question without an answer, and
+/// looks after the sound of a live camera.
+priv fn relay_attend(mut d: RelayDesk, want: u64, now_ns: u64) {
+    if d.wants[want].report.live {
+        d.wants[want].quiet = d.wants[want].steady && d.wants[want].sound.is_some() && now_ns.saturating_sub(d.wants[want].sound_ns) >= RELAY_QUIET_NS
+        relay_listen(mut d, want, now_ns)
+    } else if now_ns.saturating_sub(d.wants[want].asked_ns) >= d.config.stall_ms * 1_000_000 {
+        relay_unanswered(mut d, want, now_ns)
+    }
+}
+
+/// The node that offers this source, its offer, and whether its grant allows it.
+priv fn relay_pick(d: RelayDesk, choice: RelayChoice) -> Option<(u64, RelayOffer, bool)> {
+    let picked: Option<(u64, RelayOffer, bool)> = .None
+    for i in 0..d.peers.len() {
+        let .Some(m) = d.peers[i].member else { continue }
+        if m.grant.node_id != choice.node_id { continue }
+        for o in m.offers { if o.key == choice.key { picked = .Some((i, o.clone(), m.grant.sources.contains(o.source))) } }
+    }
+    picked
+}
+
 /// Asks for every wanted source its node offers and its grant allows.
 priv fn relay_open_wants(mut d: RelayDesk, now_ns: u64) {
     for i in 0..d.wants.len() {
         if d.wants[i].stream != 0 {
-            if !d.wants[i].report.live && now_ns.saturating_sub(d.wants[i].asked_ns) >= d.config.stall_ms * 1_000_000 {
-                relay_unanswered(mut d, i, now_ns)
-            } else if d.wants[i].report.live {
-                d.wants[i].quiet = d.wants[i].steady && d.wants[i].sound.is_some() && now_ns.saturating_sub(d.wants[i].sound_ns) >= RELAY_QUIET_NS
-                relay_listen(mut d, i, now_ns)
-            }
+            relay_attend(mut d, i, now_ns)
             continue
         }
         if now_ns < d.wants[i].retry_ns { continue }
         let choice = d.wants[i].choice.clone()
-        let place: Option<u64> = .None
-        let picked: Option<RelayOffer> = .None
-        let allowed = false
-        for j in 0..d.peers.len() {
-            if d.peers[j].member is .Some(m) {
-                if m.grant.node_id != choice.node_id { continue }
-                for o in m.offers {
-                    if o.key != choice.key { continue }
-                    place = .Some(j)
-                    picked = .Some(o.clone())
-                    allowed = m.grant.sources.contains(o.source)
-                }
-            }
-        }
-        let .Some(p) = place else { continue }
-        let .Some(offer) = picked else { continue }
+        let .Some((p, offer, allowed)) = relay_pick(d, choice) else { continue }
         let format: Option<freemix.io.CaptureFormat> = if choice.picture {
             freemix.io.capture_negotiate(offer.formats.clone(), .None, choice.target)
         } else { .None }
@@ -558,28 +561,33 @@ priv fn relay_want_of(d: RelayDesk, conn: u64, stream: u64) -> Option<u64> {
     .None
 }
 
+/// Changes what a node may send in one stream. None leaves a figure as it is.
+priv fn relay_limit(mut inbox: RelayInbox, stream: u64, channels: Option<u64>, coded: bool = false, picture: Option<u64> = .None) {
+    for l in mut inbox.limits {
+        if l.stream != stream { continue }
+        if channels is .Some(count) { l.channels = count }
+        if coded { l.coded = true }
+        if picture is .Some(most) { l.picture = most }
+    }
+}
+
 priv fn relay_opened(mut d: RelayDesk, conn: u64, stream: u64, sound: bool, coding: RelayCoding, now_ns: u64) fails { RelayFault } {
     let .Some(p) = relay_peer(d, conn) else { return }
     if d.peers[p].closing.contains(stream) {
         // Too late. Its pictures are dropped, and may be shorter than raw ones.
-        if coding == .Vmx { for l in mut d.peers[p].lane.inbox.limits { if l.stream == stream { l.coded = true } } }
+        if coding == .Vmx { relay_limit(mut d.peers[p].lane.inbox, stream, .None, true) }
         return
     }
     let .Some(i) = relay_want_of(d, conn, stream) else { fail RelayFault.Protocol }
     if d.wants[i].report.live || (sound && d.wants[i].sound.is_none()) { fail RelayFault.Protocol }
     if !sound {
         d.wants[i].sound = .None
-        for l in mut d.peers[p].lane.inbox.limits { if l.stream == stream { l.channels = 0 } }
+        relay_limit(mut d.peers[p].lane.inbox, stream, .Some(0))
     }
     if coding == .Vmx {
         let .Some(f) = d.wants[i].format else { fail RelayFault.Protocol }
         if relay_coded_size(f).is_none() { fail RelayFault.Protocol }
-        for l in mut d.peers[p].lane.inbox.limits {
-            if l.stream == stream {
-                l.coded = true
-                l.picture = relay_coded_limit(f)
-            }
-        }
+        relay_limit(mut d.peers[p].lane.inbox, stream, .None, true, .Some(relay_coded_limit(f)))
     }
     d.wants[i].report.coding = coding
     d.wants[i].report.live = true
@@ -606,9 +614,7 @@ priv fn relay_sounds(mut d: RelayDesk, conn: u64, stream: u64, sound: Option<Rel
     d.wants[i].sound_pts = .None
     d.wants[i].sound_ns = now_ns
     d.wants[i].quiet = false
-    for l in mut d.peers[p].lane.inbox.limits {
-        if l.stream == stream { l.channels = if sound is .Some(s) { s.channels } else { 0 } }
-    }
+    relay_limit(mut d.peers[p].lane.inbox, stream, .Some(if sound is .Some(s) { s.channels } else { 0 }))
     if changed { d.events.push(RelayDeskEvent.Sounds { input: d.wants[i].input, sound }) }
 }
 
@@ -666,7 +672,10 @@ priv fn relay_desk_control(mut d: RelayDesk, conn: u64, body: [u8], now_ns: u64)
         .Sounds { stream, sound } => relay_sounds(mut d, conn, stream, sound, now_ns)?,
         .Closed { stream, reason } => relay_closed(mut d, conn, stream, reason, now_ns)?,
         .Speaker { on } => d.peers[p].speaker = on,
-        .Pong { id, node_ns } => relay_pong(mut d, conn, id, node_ns, now_ns)?,
+        .Pong { id, node_ns, speaker_short } => {
+            relay_pong(mut d, conn, id, node_ns, now_ns)?
+            if speaker_short.is_some() { d.peers[p].speaker_short = speaker_short }
+        }
     }
 }
 
@@ -676,6 +685,13 @@ priv fn relay_desk_control(mut d: RelayDesk, conn: u64, body: [u8], now_ns: u64)
 pub fn RelayDesk.has_speaker(d: RelayDesk, node_id: str) -> bool {
     for p in d.peers { if p.speaker && p.member is .Some(m) { if m.grant.node_id == node_id { return true } } }
     false
+}
+
+/// How often the speaker of this node found too little sound, as it says with
+/// each answer to a ping. `None` while it is away or has not said it.
+pub fn RelayDesk.speaker_short(d: RelayDesk, node_id: str) -> Option<u64> {
+    for p in d.peers { if p.member is .Some(m) { if m.grant.node_id == node_id { return p.speaker_short } } }
+    .None
 }
 
 /// Stereo at 48 kHz for the speaker of one node. It goes out with the next

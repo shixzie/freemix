@@ -109,6 +109,7 @@ priv struct TbLink {
     ask: Option<TblAsk> = .None
     // A reading of a revision whose events are still on their way.
     ahead: Option<freemix.protocol.TriggerEditMessage> = .None
+    list: TblList = TblList {}
 
     sent: Option<TblSent> = .None
     deed: Option<TblDeed> = .None
@@ -144,6 +145,7 @@ priv fn tbl_unread(mut s: TbLink) {
     s.gone = false
     s.ask = .None
     s.ahead = .None
+    s.list = TblList {}
     s.due = 0
     tbl_stale(mut s, 0)
 }
@@ -241,6 +243,7 @@ priv fn trigger_board_link_step(mut s: TbLink, target: DeckTarget, now_ms: u64) 
         return tbl_greet(mut s, target, now_ms)
     }
     tbl_ask(mut s, now_ms)
+    tbl_list_ask(mut s, now_ms)
 }
 
 /// Ends the session. A request still out may be done. Armed rules stay armed:
@@ -267,6 +270,7 @@ priv fn tbl_stale(mut s: TbLink, revision: u64) {
     s.ask = .None
     s.view_at = 0
     s.overview_at = 0
+    s.list.next_at = 0
     s.changed = true
 }
 
@@ -388,9 +392,14 @@ priv fn tbl_touch(mut s: TbLink, event: freemix.protocol.DurableEvent) -> TblTou
         "desired_switcher" | "overlay_changed" | "audio_mixer_changed" | "mixer_changed" | "mic_automix_changed" | "plugin_desk_changed" | "grade_changed"
             | "dsp_changed" | "virtual_set_changed" | "animation_changed" | "scene_layout_changed" | "output_renamed" | "recording_changed" | "stream_changed"
             | "live_lan_changed" | "multiview_changed" | "secondary_mix_changed" | "secondary_mix_live" | "stinger_slots_changed" | "playlist_changed"
-            | "logical_output_changed" | "fade_to_black_settings_changed" | "display_output_changed" | "replay_changed" | "reel_changed" | "reel_removed" | "paged_changed" | "media_changed"
+            | "logical_output_changed" | "fade_to_black_settings_changed" | "project_guides_changed" | "display_output_changed" | "replay_changed" | "reel_changed" | "reel_removed" | "paged_changed" | "media_changed"
             | "script_run_changed" => .Nothing,
-        "trigger_edit_changed" | "cue_changed" | "script_changed" | "script_removed" | "title_changed" | "input_lifecycle_changed" => .Read,
+        "trigger_edit_changed" | "cue_changed" | "script_changed" | "script_removed" | "title_changed" => .Read,
+        // Also an edit of a list. Its sums can be the same after it.
+        "input_lifecycle_changed" => {
+            tbl_list_unread(mut s.list)
+            .Read
+        }
         "shortcut_changed" => {
             let .Ok(.ShortcutChanged { change, total, .. }) = (try std.json.decode<freemix.protocol.EventPayload>(event.payload)) else { return .Names }
             // Every fire is an event, also those of an armed rule.
@@ -484,8 +493,11 @@ priv fn tbl_accept(mut s: TbLink, line: str, now_ms: u64) needs { freemix.client
                 s.problem = tb_fine()
                 // Another show, or the same one opened again, has revisions and
                 // rules of its own.
+                // An event that is not known here can have changed a list.
+                tbl_list_unread(mut s.list)
                 if s.known.is_some() && s.known != s.server {
                     s.epoch += 1
+                    s.list = TblList {}
                     s.overview = .None
                     s.view = .None
                 }
@@ -515,6 +527,7 @@ priv fn tbl_accept(mut s: TbLink, line: str, now_ms: u64) needs { freemix.client
                 }
                 if error.request_id is .Some(id) { tbl_error(mut s, id, error.error.code, now_ms) }
             }
+            .ListEdit(reading) => tbl_list_take(mut s, reading, now_ms),
             _ => (),
         },
     }
@@ -685,7 +698,7 @@ priv fn trigger_board_link_frame(s: TbLink) -> TbFrame {
     TbFrame {
         data: TbData { online: live, epoch: s.epoch, role: if s.phase == .Greeting && !live { .None } else { s.role }, problem: s.problem.clone(),
             current: s.phase == .Live && !s.resync && !s.stale, stamp: s.stamp, server: s.server.clone(), inputs: s.inputs.clone(), shortcuts,
-            unnamed: s.entries.is_empty() && s.entry_count != 0, overview: s.overview.clone(), view, gone: s.gone },
+            unnamed: s.entries.is_empty() && s.entry_count != 0, overview: s.overview.clone(), view, gone: s.gone, endless: tbl_endless(s), blends: tbl_blends(s) },
         answers: s.answers.clone(),
     }
 }

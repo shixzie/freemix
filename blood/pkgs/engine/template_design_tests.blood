@@ -108,7 +108,7 @@ test "title author: an edit keeps live values and playhead, and undo brings back
     show = ok(show, .SetTitleField { input: input6(), field: tde_field(1), value: .Text("Ana") }).show
     show = ok(show, .SetTitleField { input: input6(), field: tde_field(2), value: .Text("Chair") }).show
     show = ok(show, .TitleTake { input: input6(), channel: 1 }).show
-    show.titles[0].runtime.advance(100)
+    show.titles[0].runtime.advance_frames(100, TITLE_TEST_MS)
     let before = tde_title(show)
     // Drop the role line and its field, rename the default of a field nobody edited.
     let next = design.edited([

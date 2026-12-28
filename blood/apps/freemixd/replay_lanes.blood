@@ -1,0 +1,75 @@
+namespace freemixd_main
+
+// Two threads for each `--replay-camera-dir`, which make all calls on that folder. They are outside of everything that
+// holds the project: a call that never comes back keeps its thread, and must not keep the project from closing.
+
+/// So long the daemon waits at its end for a replay disk that hangs.
+priv const LANE_PATIENCE_MS: u64 = 5_000
+
+/// The workers that outlive the project: the one that reads a TLS pair again, and the threads of the camera folders. One
+/// task of `run_serve` has them all, because a `fork` where the whole show can be reached costs the compiler much.
+/// False if one of them failed.
+@inline(never)
+priv fn outside_workers(reload: bool, folders: u64) -> bool needs { TlsRotation, WorkerWatch, freemix.live_replay.CameraLanes,
+    freemix.live_sink.VolumeSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    scope {
+        let certificates = fork {
+            if reload {
+                defer WorkerWatch.left(.Certificate)
+                tls_rotation_worker()
+            }
+        }
+        let lanes = hold_lanes(folders * freemix.live_replay.LANES_OF_A_FOLDER)
+        std.tasks.Task.join(move certificates).is_ok() && lanes
+    }
+}
+
+/// The inputs with a replay folder of their own, in the order of their lanes.
+priv fn lane_inputs(options: DaemonRuntimeOptions) -> Vec<u64> {
+    let .Some(c) = options.native else { return [] }
+    c.replay_camera_dirs.map { row => row.0 }
+}
+
+/// So many threads, each in a scope of its own. False if one of them failed.
+priv fn hold_lanes(threads: u64) -> bool needs { freemix.live_replay.CameraLanes, freemix.live_sink.VolumeSys, std.tasks.Tasks, std.sys.Fs } {
+    if threads == 0 { return true }
+    scope {
+        let one = fork { provide { freemix.live_sink.Volume.Posix } { freemix.live_replay.run_camera_lane() } }
+        let rest = hold_lanes(threads - 1)
+        std.tasks.Task.join(move one).is_ok() && rest
+    }
+}
+
+/// The show is over and its project is closed. Whatever else a call on a disk that hangs would do, nobody waits for it:
+/// after a while the process ends with the thread that made it.
+priv fn end_lanes(inputs: Vec<u64>, status: u8, lock: Option<i32> = .None)
+    needs { std.sys.Fs, freemix.live_replay.CameraLanes, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    freemix.live_replay.CameraLanes.close()
+    let end = std.sys.Clock.now() + LANE_PATIENCE_MS * 1_000_000
+    while !freemix.live_replay.CameraLanes.hanging().is_empty() {
+        if std.sys.Clock.now() < end {
+            std.sys.Clock.sleep(std.time.millis(10))
+            continue
+        }
+        return give_up_lanes(inputs, freemix.live_replay.CameraLanes.hanging(), status, lock)
+    }
+}
+
+/// The kernel keeps a thread that hangs in it, and with the thread all open files and their locks, until the disk answers.
+/// So the lock of the web state goes first, or no daemon with that state could start before. That is safe: the show and its
+/// server have ended, and the call that hangs is on a camera's folder, where no web state can be. The locks of the project and of
+/// the replay library are back already. That of the camera's own folder goes only with the call, which may still write there.
+priv fn give_up_lanes(inputs: Vec<u64>, folders: Vec<u64>, status: u8, lock: Option<i32> = .None)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    for folder in folders {
+        let input = inputs.get_cloned(folder) ?? 0
+        std.sys.Stdio.eprintln("freemixd: replay: the --replay-camera-dir of input ${input} does not answer. The project is closed, and the daemon ends without waiting for that disk")
+    }
+    if lock is .Some(file) {
+        let fd = std.os.from_raw(file)
+        let freed = try std.sys.Fs.lock(fd, .Unlock)
+        let _ = std.os.into_raw(move fd)
+        if freed.is_err() { std.sys.Stdio.eprintln("freemixd: the lock of the web state could not be given back") }
+    }
+    std.sys.Process.exit(status)
+}

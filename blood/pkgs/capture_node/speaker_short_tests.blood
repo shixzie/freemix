@@ -1,0 +1,44 @@
+namespace freemix.capture_node
+
+/// The answer to a ping as builds before `speaker_short` know it.
+@derive(std.Json)
+priv enum RelayPlainAnswer { Pong { id: u64, node_ns: u64 } }
+
+test "relay return: the studio learns with each answer to a ping how often a node's speaker found too little" {
+    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
+        let d = relay_test_desk()?
+        let config = relay_test_config("desk", RELAY_TEST_TOKEN)
+        config.speaker = true
+        let n = RelayNode.new(config, [relay_test_offer(1, .Screen, "screen:1")])?
+        n.start()
+        assert d.speaker_short("desk").is_none()
+        let now = relay_test_run(mut n, mut d, 0, 20)
+        assert d.has_speaker("desk") && d.speaker_short("desk") == .Some(0) && d.speaker_short("other").is_none()
+        n.speaker_short(5)
+        now = relay_test_run(mut n, mut d, now, 110)
+        assert d.speaker_short("desk") == .Some(5) && n.status().phase == .Live && n.status().connections == 1
+    } }
+}
+
+test "relay return: a node without a speaker says no count" {
+    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
+        let d = relay_test_desk()?
+        let n = relay_test_node("desk")?
+        let _ = relay_test_run(mut n, mut d, 0, 130)
+        assert n.status().phase == .Live && !d.has_speaker("desk") && d.speaker_short("desk").is_none()
+    } }
+}
+
+test "relay return: the count needs no new protocol number, since either end does without it" {
+    assert RELAY_PROTOCOL == 3
+    let line = std.json.encode(RelayToStudio.Pong { id: 4, node_ns: 9, speaker_short: .Some(2) })
+    assert line.contains("speaker_short")
+    // A studio from before reads the new answer.
+    match std.json.decode<RelayPlainAnswer>(line)? { .Pong { id, node_ns } => assert id == 4 && node_ns == 9 }
+    // This studio reads the answer of a node from before.
+    let old = std.json.encode(RelayPlainAnswer.Pong { id: 4, node_ns: 9 })
+    match std.json.decode<RelayToStudio>(old)? {
+        .Pong { id, node_ns, speaker_short } => assert id == 4 && node_ns == 9 && speaker_short.is_none(),
+        _ => assert false,
+    }
+}

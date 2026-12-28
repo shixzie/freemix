@@ -12,9 +12,12 @@ pub const MAX_MOD_STEPS: u64 = 64
 pub const MAX_MOD_BANDS: u64 = 32
 pub const MOD_SPECTRUM_SIZE: u64 = 513
 pub const MAX_MOD_TARGET_BYTES: u64 = 256
-/// The longest cycle: 256 beats, or ten minutes.
-priv const MAX_CYCLE_BEATS: i64 = 256_000_000
-priv const MAX_CYCLE_MS: i64 = 600_000
+/// The shortest and the longest cycle: a hundredth of a beat to 256 beats, in
+/// millionths of a beat, or ten milliseconds to ten minutes.
+pub const MIN_CYCLE_BEATS: i64 = 10_000
+pub const MAX_CYCLE_BEATS: i64 = 256_000_000
+pub const MIN_CYCLE_MS: i64 = 10
+pub const MAX_CYCLE_MS: i64 = 600_000
 priv const MAX_SMOOTH_MS: i64 = 10_000
 
 @derive(Copy, Eq, Show, std.Json)
@@ -87,10 +90,11 @@ pub enum BindingError {
     Crowded { index: u64 }
 }
 
-priv fn mod_cycle_ok(cycle: ModCycle) -> bool {
+/// Whether a cycle may be saved and run.
+pub fn ModCycle.is_valid(cycle: ModCycle) -> bool {
     match cycle {
-        .Beats { length } => length >= 10_000 && length <= MAX_CYCLE_BEATS
-        .Free { millis } => millis >= 10 && millis <= MAX_CYCLE_MS
+        .Beats { length } => length >= MIN_CYCLE_BEATS && length <= MAX_CYCLE_BEATS
+        .Free { millis } => millis >= MIN_CYCLE_MS && millis <= MAX_CYCLE_MS
     }
 }
 
@@ -114,18 +118,18 @@ priv fn mod_envelope_ok(attack: i64, hold: i64, release: i64) -> bool {
 priv fn mod_wrong_source(source: ModSource) -> Option<str> {
     match source {
         .Wave { shape, cycle, phase } => {
-            if !mod_cycle_ok(cycle) { return .Some("cycle") }
+            if !cycle.is_valid() { return .Some("cycle") }
             if !mod_part(phase) { return .Some("phase") }
             if shape is .Square { duty } && !mod_part(duty) { return .Some("duty") }
         }
         .Steps { values, each, glide } => {
             if values.is_empty() || values.len() > MAX_MOD_STEPS { return .Some("steps") }
             if (values.any { value => !mod_part(value) }) { return .Some("steps") }
-            if !mod_cycle_ok(each) { return .Some("cycle") }
+            if !each.is_valid() { return .Some("cycle") }
             if !mod_part(glide) { return .Some("glide") }
         }
         .Envelope { cycle, attack, hold, release } => {
-            if !mod_cycle_ok(cycle) { return .Some("cycle") }
+            if !cycle.is_valid() { return .Some("cycle") }
             if !mod_envelope_ok(attack, hold, release) { return .Some("envelope") }
         }
         .Level | .Follower | .Onset => ()

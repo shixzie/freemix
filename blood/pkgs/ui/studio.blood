@@ -16,6 +16,8 @@ pub struct UiInputEntry {
     pub frozen: bool = false,
     /// What the media side made of `frozen`.
     pub freeze: freemix.protocol.InputFreeze = .Live,
+    /// A title on air whose credit roll has run through.
+    pub roll_over: bool = false,
     /// Frames that this input is shown and heard late.
     pub delay: u32 = 0,
     pub lifecycle: freemix.protocol.InputLifecycleStatus = freemix.protocol.InputLifecycleStatus {
@@ -134,6 +136,7 @@ pub struct StudioModel {
     pub multiviews: Vec<freemix.protocol.WireMultiviewSlot> = [],
     pub logical_outputs: Vec<freemix.protocol.WireLogicalOutputConfig> = [],
     pub fade_settings: freemix.protocol.FadeToBlackSettings = freemix.protocol.FadeToBlackSettings {},
+    pub project_guides: freemix.protocol.ProjectGuides = freemix.protocol.ProjectGuides {},
     pub display_outputs: Vec<freemix.protocol.DisplayRoute> = [],
     pub display_output_status: Vec<freemix.protocol.DisplaySignalStatus> = [],
     pub display_sequence: Option<u64> = .None,
@@ -417,6 +420,7 @@ fn studio_apply_snapshot(
     next.multiviews = snapshot.multiviews.clone()
     next.logical_outputs = snapshot.logical_outputs.clone()
     next.fade_settings = snapshot.fade_to_black_settings.clone()
+    next.project_guides = snapshot.project_guides.clone()
     next.display_outputs = snapshot.display_outputs.clone()
     next.display_output_status = snapshot.display_output_status.clone()
     next.display_sequence = .None
@@ -721,6 +725,9 @@ fn studio_apply_event(
         .FadeToBlackSettingsChanged { settings } => {
             if (try settings.validate()).is_ok() { next.fade_settings = settings.clone() }
         }
+        .ProjectGuidesChanged { guides } => {
+            if (try guides.validate()).is_ok() { next.project_guides = guides.clone() }
+        }
         .SecondaryMixLive { .. } | .SecondaryMixChanged { .. } | .StingerSlotsChanged { .. } => {
             if model.engine != .Some(event.cursor.engine.clone()) || revision <= model.revision || revision - model.revision != 1 ||
                 !install_bank_event(mut next, event.payload) {
@@ -845,6 +852,7 @@ pub fn apply_server_message(
                 for row in mut next.inputs {
                     status.apply_row(wire_input(row.input), mut row.lifecycle)
                     row.freeze = freemix.protocol.input_freeze(row.frozen, status.freezes, wire_input(row.input))
+                    row.roll_over = status.ended_rolls.contains(wire_input(row.input))
                 }
                 next.availability_frame = status.frame
             }
@@ -1072,6 +1080,7 @@ pub enum StudioMsg {
     ConfigureLogicalOutput { slot: freemix.protocol.WireLogicalOutputSlot, config: Option<freemix.protocol.WireLogicalOutputConfig> }
     ConfigureDisplayOutput { slot: freemix.protocol.DisplayOutputSlot, config: Option<freemix.protocol.DisplayOutputConfig> }
     ConfigureFadeToBlack(freemix.protocol.FadeToBlackSettingsCommand)
+    ConfigureProjectGuides(freemix.protocol.ProjectGuides)
     History(HistoryVerb)
     SetEditLock { scope: freemix.protocol.EditLockScope, locked: bool }
 }
@@ -1144,6 +1153,37 @@ fn studio_update_title_draft(
             studio_step_refused(model, out)
         }
     }
+}
+
+priv fn studio_fade_settings(model: StudioModel, operation: freemix.protocol.FadeToBlackSettingsCommand) -> UiStep {
+    if studio_gate(model).control_refusal(.EditProject) is .Some(reason) {
+        return studio_step_refused(model, [switching_refusal_text(reason)])
+    }
+    if model.edit_locks_project { return studio_step_refused(model, [PROJECT_LOCKED_REASON]) }
+    if (try operation.validate()).is_err() { return studio_step_refused(model, ["A fade takes 1 to 3600 frames."]) }
+    let now = model.fade_settings
+    let same = match operation {
+        .Output { output, affected } => now.affects(output) == affected,
+        .OutputDuration { output, duration_frames } => now.duration(output) == duration_frames,
+        .Curve { curve } => now.curve == curve,
+    }
+    let known = match operation {
+        .Output { output, .. } | .OutputDuration { output, .. } => model.outputs.any { row => row.output.value == output.value },
+        .Curve { .. } => true,
+    }
+    if !known { return studio_step_refused(model, ["The selected output is unavailable."]) }
+    if same { return studio_step_refused(model, ["This Fade to Black setting is unchanged."]) }
+    studio_project_edit(model, .FadeToBlackSettings { operation: operation.clone() })
+}
+
+priv fn studio_set_guides(model: StudioModel, guides: freemix.protocol.ProjectGuides) -> UiStep {
+    if studio_gate(model).control_refusal(.EditProject) is .Some(reason) {
+        return studio_step_refused(model, [switching_refusal_text(reason)])
+    }
+    if model.edit_locks_project { return studio_step_refused(model, [PROJECT_LOCKED_REASON]) }
+    if (try guides.validate()).is_err() { return studio_step_refused(model, ["A guide box is empty, outside the picture or there twice."]) }
+    if model.project_guides == guides { return studio_step_refused(model, ["These guides are already set."]) }
+    studio_project_edit(model, .SetProjectGuides { guides: guides.clone() })
 }
 
 /// Pure root reducer. Never reads a clock, filesystem or socket.
@@ -2011,26 +2051,8 @@ pub fn update(model: StudioModel, msg: StudioMsg) -> UiStep {
                 .None => .ClearLogicalOutput { slot },
             })
         }
-        .ConfigureFadeToBlack(operation) => {
-            if studio_gate(model).control_refusal(.EditProject) is .Some(reason) {
-                return studio_step_refused(model, [switching_refusal_text(reason)])
-            }
-            if model.edit_locks_project { return studio_step_refused(model, [PROJECT_LOCKED_REASON]) }
-            if (try operation.validate()).is_err() { return studio_step_refused(model, ["A fade takes 1 to 3600 frames."]) }
-            let now = model.fade_settings
-            let same = match operation {
-                .Output { output, affected } => now.affects(output) == affected,
-                .OutputDuration { output, duration_frames } => now.duration(output) == duration_frames,
-                .Curve { curve } => now.curve == curve,
-            }
-            let known = match operation {
-                .Output { output, .. } | .OutputDuration { output, .. } => model.outputs.any { row => row.output.value == output.value },
-                .Curve { .. } => true,
-            }
-            if !known { return studio_step_refused(model, ["The selected output is unavailable."]) }
-            if same { return studio_step_refused(model, ["This Fade to Black setting is unchanged."]) }
-            studio_project_edit(model, .FadeToBlackSettings { operation: operation.clone() })
-        }
+        .ConfigureFadeToBlack(operation) => studio_fade_settings(model, operation),
+        .ConfigureProjectGuides(guides) => studio_set_guides(model, guides),
         .ConfigureLiveLan(settings) => {
             if studio_gate(model).control_refusal(.EditProject) is .Some(reason) {
                 return studio_step_refused(model, [switching_refusal_text(reason)])

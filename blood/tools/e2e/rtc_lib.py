@@ -235,15 +235,7 @@ class Chromium(web_cdp.Browser):
     """With a camera and microphone of its own."""
     def __init__(self, name, trust, video=None, audio=None, more=(), shows=None, studio="127.0.0.1"):
         """`studio` is the address behind HOST. `shows` is the title of the tab that is picked when a page asks for a screen."""
-        self.profile, home = "%s/%s.profile" % (WORK, name), "%s/%s.home" % (WORK, name)
-        for one in (self.profile, home):
-            shutil.rmtree(one, ignore_errors=True)
-        store = home + "/.pki/nssdb"
-        os.makedirs(store)
-        for step in (["-N", "--empty-password"], ["-A", "-t", "C,,", "-n", "FreeMix", "-i", trust]):
-            subprocess.run(["certutil", "-d", "sql:" + store] + step, check=True, capture_output=True)
-        words = ["chromium", "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run", "--disable-extensions", "--disable-background-networking",
-                 "--disable-component-update", "--disable-sync", "--disable-dev-shm-usage", "--autoplay-policy=no-user-gesture-required",
+        words = ["--autoplay-policy=no-user-gesture-required",
                  "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
                  "--use-fake-device-for-media-stream",
                  "--host-resolver-rules=MAP %s %s, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE 198.51.100.10" % (HOST, studio)]
@@ -258,15 +250,7 @@ class Chromium(web_cdp.Browser):
             words.append("--use-file-for-fake-video-capture=" + video)
         if audio:
             words.append("--use-file-for-fake-audio-capture=" + audio)
-        self.child = subprocess.Popen(words + list(more) + ["--user-data-dir=" + self.profile, "--remote-debugging-port=0", "about:blank"],
-                                      env=dict(os.environ, HOME=home), stdout=subprocess.DEVNULL, stderr=open("%s/%s.log" % (WORK, name), "ab"), start_new_session=True)
-        ports = self.profile + "/DevToolsActivePort"
-        wait("Chromium starts", 40, lambda: os.path.exists(ports) and open(ports).read().count("\n") >= 1)
-        info = json.load(urllib.request.urlopen("http://127.0.0.1:%s/json/version" % open(ports).read().split()[0]))
-        self.version = info["Browser"]
-        self.ws = Socket(info["webSocketDebuggerUrl"])
-        self.next, self.waiting, self.pages, self.lock = 0, {}, {}, threading.Lock()
-        threading.Thread(target=self.listen, daemon=True).start()
+        self.begin(name, words + list(more), trust)
 
 
 FOX_TONE = 700

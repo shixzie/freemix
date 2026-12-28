@@ -51,15 +51,40 @@ priv fn rtmp_login(log: str) -> bool {
         "401 Unauthorized", "403 Forbidden"])
 }
 
+/// What the number means with which a server answered.
+priv fn status_reason(why: str) -> SourceError {
+    if why.starts_with("Server returned 401") || why.starts_with("Server returned 403") { return .Denied }
+    if why.starts_with("Server returned 404") { .NotFound } else { .Unreachable }
+}
+
+/// What an SRT server's refusal says, if it says anything.
+priv fn srt_refusal(log: str) -> Option<SourceError> {
+    // The handshake carries a number, and the library its words. These two are about the passphrase.
+    if mentions(log, ["BADSECRET", "UNSECURE"]) { return .Some(.Denied) }
+    // Many servers have this one answer for a wrong login and for a stream that nobody sends yet.
+    if mentions(log, ["ERROR:PEER", "Peer rejected connection"]) { return .Some(.NotFound) }
+    .None
+}
+
+/// What `found`, which `classify` made of `words`, means for the address `url`.
+priv fn network_reason(found: SourceError, words: str, url: str) -> SourceError {
+    match found {
+        // Of a number that is this computer's, or a firewall that lets nothing out.
+        .Denied | .Untrusted | .MissingStream => .Unreachable,
+        // All that FFmpeg says when an RTSP or a TCP server hangs up before it sends anything.
+        .UnsupportedMedia => if url.starts_with("rtsp") || url.starts_with("tcp://") { .Unreachable } else { found },
+        .Decoder { .. } => if mentions(words, ["End of file", "Input/output error", "Network is down", "Broken pipe",
+            "Software caused connection abort"]) { .Unreachable } else { found },
+        _ => found,
+    }
+}
+
 priv fn judge_url(log: str, code: u8, url: str) -> Verdict {
     let why = open_reason(log)
     let rtmp = url.starts_with("rtmp")
     // This text may hold several lines, so after it no line is certain to be FFmpeg's.
     let told = rtmp && log.contains("Server error: ")
-    if !rtmp && why.starts_with("Server returned ") {
-        if why.starts_with("Server returned 401") || why.starts_with("Server returned 403") { return Verdict { error: .Denied } }
-        return Verdict { error: if why.starts_with("Server returned 404") { .NotFound } else { .Unreachable } }
-    }
+    if !rtmp && why.starts_with("Server returned ") { return Verdict { error: status_reason(why) } }
     if refuses_certificate(log) { return Verdict { error: .Untrusted, sure: !told } }
     if lacks_stream(log) { return Verdict { error: .MissingStream, sure: !told } }
     if why == "Protocol not found" {
@@ -67,12 +92,7 @@ priv fn judge_url(log: str, code: u8, url: str) -> Verdict {
         let ours = url.starts_with("https") || url.starts_with("rtsps") || url.starts_with("rtmps") || url.starts_with("srt")
         return Verdict { error: .MissingTool, sure: ours && !told }
     }
-    if url.starts_with("srt") && !why.is_empty() {
-        // The handshake carries a number, and the library its words. These two are about the passphrase.
-        if mentions(log, ["BADSECRET", "UNSECURE"]) { return Verdict { error: .Denied } }
-        // Many servers have this one answer for a wrong login and for a stream that nobody sends yet.
-        if mentions(log, ["ERROR:PEER", "Peer rejected connection"]) { return Verdict { error: .NotFound } }
-    }
+    if url.starts_with("srt") && !why.is_empty() && srt_refusal(log) is .Some(error) { return Verdict { error } }
     if rtmp && rtmp_login(log) { return Verdict { error: .Denied, sure: false } }
     // The server was reached and refused the application or the stream.
     if told { return Verdict { error: .NotFound } }
@@ -85,13 +105,5 @@ priv fn judge_url(log: str, code: u8, url: str) -> Verdict {
     let found = classify(if why.is_empty() { log } else { why }, code)
     // The whole log also holds the addresses in a playlist.
     let sure = found != .MissingTool || !why.is_empty() || output_failed(log)
-    Verdict { sure, error: match found {
-        // Of a number that is this computer's, or a firewall that lets nothing out.
-        .Denied | .Untrusted | .MissingStream => .Unreachable,
-        // All that FFmpeg says when an RTSP or a TCP server hangs up before it sends anything.
-        .UnsupportedMedia => if url.starts_with("rtsp") || url.starts_with("tcp://") { .Unreachable } else { found },
-        .Decoder { .. } => if mentions(if why.is_empty() { log } else { why }, ["End of file", "Input/output error", "Network is down", "Broken pipe",
-            "Software caused connection abort"]) { .Unreachable } else { found },
-        _ => found,
-    } }
+    Verdict { sure, error: network_reason(found, if why.is_empty() { log } else { why }, url) }
 }

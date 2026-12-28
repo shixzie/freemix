@@ -29,11 +29,7 @@ pub fn ms_to_frames(show: freemix.engine.ShowState, ms: u64) -> u32 {
 
 /// Converts whole output frames to milliseconds at the show frame rate.
 pub fn frames_to_ms(show: freemix.engine.ShowState, frames: u64) -> u64 {
-    let rate = show.frame_rate
-    if rate.num == 0 { return frames.saturating_mul(show.frame_ms()) }
-    let scale = rate.den.saturating_mul(1_000)
-    let whole = (frames / rate.num).saturating_mul(scale)
-    whole.saturating_add((frames % rate.num).saturating_mul(scale) / rate.num)
+    show.frames_as_ms(frames)
 }
 
 pub fn auto_transition_kind(kind: freemix.protocol.AutoTransitionKind) -> freemix.switcher.TransitionKind {
@@ -195,17 +191,13 @@ fn replay_operation_to_engine(
             if frames == 0 {
                 return .Err(ControlRefusal.invalid("operation", "invalid_step", "replay step must be nonzero"))
             }
-            let frame_ms = show.frame_ms().to_i64()
-            let delta = frames.to_i64() * frame_ms
-            let current = show.replay.position_ms.to_i64()
-            let raw = current + delta
-            let target: u64 = if raw <= 0 {
-                0
-            } else if raw >= show.replay.duration_ms.to_i64() {
-                show.replay.duration_ms
-            } else {
-                raw.to_u64()
-            }
+            // From the frame nearest to the position, so that ten steps go as far as one of ten.
+            let rate = show.frame_rate
+            let whole = std.num.max(rate.den.saturating_mul(1_000), 1)
+            let at = show.replay.position_ms.saturating_mul(rate.num).saturating_add(whole / 2) / whole
+            let by = std.i64.unsigned_abs(frames.to_i64())
+            let next = if frames < 0 { at.saturating_sub(by) } else { at.saturating_add(by) }
+            let target = std.num.min(frames_to_ms(show, next), show.replay.duration_ms)
             .Ok(freemix.engine.ReplayOperation.Seek { position_ms: target })
         }
         .Live { input, live } => {
@@ -232,6 +224,17 @@ fn replay_operation_to_engine(
     }
 }
 
+/// What the overlay desk does with this change, which plays the channel's own transition. None where it refuses: a
+/// plain command to a channel does what it can and is not refused for what the desk asks of an operator.
+priv fn overlay_played(show: freemix.engine.ShowState, channel: u8, change: freemix.engine.OverlayDeskChange) -> Option<freemix.engine.EngineCommand> {
+    let edit = freemix.engine.OverlayDeskEdit { channel, change }
+    if freemix.engine.check_overlay_desk(show, edit).is_err() { return .None }
+    .Some(.OverlayDesk { edit })
+}
+
+/// On and off with the transition that the channel is set up with. A take of more than one frame first gives the channel that
+/// length and leaves it its kind; one that cuts has no length, so it becomes a fade. Off again while the channel is still going
+/// off ends that at once.
 fn set_overlay_plan(
     channel_wire: freemix.protocol.WireOverlayChannelId,
     source: Option<freemix.protocol.WireInputId>,
@@ -248,7 +251,7 @@ fn set_overlay_plan(
     }
     let commands: Vec<freemix.engine.EngineCommand> = Vec.new()
     if !active {
-        commands.push(freemix.engine.EngineCommand.OverlayOff { channel })
+        commands.push(overlay_played(show, channel, .Off { cut: false }) ?? freemix.engine.EngineCommand.OverlayOff { channel })
         return .Ok(ControlCommandPlan { commands })
     }
     let source_id = match source {
@@ -265,21 +268,21 @@ fn set_overlay_plan(
     if duration_frames < 1 {
         return .Err(ControlRefusal.invalid("duration_frames", "out_of_range", "fade duration must be at least 1 frame"))
     }
-    let already_showing = match show.switcher.overlay_channel(channel) {
-        .Some(current) => current.active && current.source == .Some(source_id),
-        .None => false,
-    }
-    if duration_frames > 1 {
-        commands.push(freemix.engine.EngineCommand.ConfigureOverlayTransition {
-            channel
-            transition: .Fade
-            duration_frames
-        })
+    let already_showing = false
+    if show.switcher.overlay_channel(channel) is .Some(current) {
+        // One that is going off is taken again.
+        already_showing = freemix.engine.overlay_desk_wanted(current) && current.source == .Some(source_id)
+        let transition: freemix.switcher.OverlayTransitionKind = if current.transition == .Cut { .Fade } else { current.transition }
+        if duration_frames > 1 && (transition != current.transition || duration_frames != current.duration_frames) {
+            commands.push(freemix.engine.EngineCommand.ConfigureOverlayTransition { channel, transition, duration_frames })
+        }
     }
     if already_showing {
         commands.push(freemix.engine.EngineCommand.UpdateOverlay { channel, source: source_id })
     } else {
-        commands.push(freemix.engine.EngineCommand.TakeOverlay { channel, source: source_id })
+        let generation: u64 = if show.input_by_id(source_id) is .Some(row) { row.generation } else { 0 }
+        let taken = overlay_played(show, channel, .Take { source: freemix.engine.OverlayDeskSource { input: source_id, generation }, cut: false })
+        commands.push(taken ?? freemix.engine.EngineCommand.TakeOverlay { channel, source: source_id })
     }
     .Ok(ControlCommandPlan { commands })
 }
@@ -367,6 +370,7 @@ pub fn command_payload_to_engine_plan(
             }),
             .Err(error) => .Err(error),
         },
+        .TakeInput { input, kind, duration_frames, keep_preview } => take_input_plan(input, kind, duration_frames, keep_preview, show),
         .Cut => .Ok(ControlCommandPlan {
             commands: [freemix.engine.EngineCommand.Cut].to_vec(),
         }),
@@ -444,6 +448,7 @@ pub fn command_payload_to_engine_plan(
         },
         .ClearLogicalOutput { slot } => .Ok(ControlCommandPlan { commands: [.DisableLogicalOutput { slot: slot.number }] }),
         .FadeToBlackSettings { operation } => fade_settings_plan(operation),
+        .SetProjectGuides { guides } => project_guides_plan(guides),
         .SetDisplayOutput { slot, config } => {
             if !config.is_valid() {
                 return .Err(ControlRefusal.invalid("display", "invalid_display", "invalid display configuration"))
@@ -699,6 +704,7 @@ pub fn payload_required_action(
         .Cut => freemix.auth.Action.Cut,
         .Fade { .. } => freemix.auth.Action.Fade,
         .Transition { .. } => freemix.auth.Action.AutoTransition,
+        .TakeInput { kind, .. } => take_input_action(kind),
         .SetFadeToBlack { .. } => freemix.auth.Action.FadeToBlack,
         .SetOverlay { active, .. } => {
             if active {
@@ -714,7 +720,7 @@ pub fn payload_required_action(
         .Disc { .. } | .PageNavigate { .. } | .Media { .. } => freemix.auth.Action.MediaTransport,
         .ConfigureMedia { .. } | .LiveLanSet { .. } | .MultiviewSet { .. } | .SetLogicalOutput { .. }
         | .ClearLogicalOutput { .. } | .SetDisplayOutput { .. } | .ClearDisplayOutput { .. }
-        | .Undo { .. } | .Redo { .. } | .FadeToBlackSettings { .. } => freemix.auth.Action.EditProject,
+        | .Undo { .. } | .Redo { .. } | .FadeToBlackSettings { .. } | .SetProjectGuides { .. } => freemix.auth.Action.EditProject,
         .SetEditLock { .. } => .SetEditLock,
         .Playlist { operation: .Set { .. } | .Times { .. } } => .EditProject,
         .Playlist { .. } => freemix.auth.Action.PlaylistControl,
@@ -724,7 +730,8 @@ pub fn payload_required_action(
             _ => freemix.auth.Action.ReplayLive,
         },
         .Reel { operation } => match operation {
-            .Set { .. } | .Edit { .. } | .Clip { .. } | .Music { .. } | .Build { .. } | .Undo | .Redo | .Delete { .. } => freemix.auth.Action.EditProject,
+            .Set { .. } | .Edit { .. } | .Clip { .. } | .Music { .. } | .Build { .. } | .Undo | .Redo | .Delete { .. } | .Sound { .. } =>
+                freemix.auth.Action.EditProject,
             .Export { .. } | .CancelExport { .. } | .ForgetExport { .. } => freemix.auth.Action.ReplayLive,
         },
         .SetScript { .. } | .RemoveScript { .. } => freemix.auth.Action.EditProject,
@@ -740,6 +747,7 @@ pub fn payload_permitted_for_role(
         .Some(value) => value,
         .None => return false,
     }
+    if payload is .TakeInput { input, .. } && !payload_permitted_for_role(role, .SelectPreview { input }) { return false }
     let action = payload_required_action(payload)
     freemix.auth.Policy.production().can_role(
         auth_role,

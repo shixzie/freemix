@@ -30,7 +30,8 @@ FreeMix is GPU-first: every picture that goes on air shall be drawn on the GPU.
 
 The one timing of the helper is of a small scene: on the M5 a two-layer 1080p picture took
 11.8 ms through `freemix-gpu`, copies included, and 1.2 ms on the CPU. Heavy scenes, for which
-the GPU is meant, are not measured. The steps are in
+the GPU is meant, are not measured. The timing predates the inset being sent at half its
+former width and height, so it must be taken again. The steps are in
 [CERTIFICATION.md](../../blood/CERTIFICATION.md#isolated-vulkan-helper).
 
 Browser WebGPU may be used for client-side previews. It is never the renderer of

@@ -193,9 +193,9 @@ msgctxt "cli.83f9af1d6a00"
 msgid "a reel name must be 1 to 64 bytes without control characters"
 msgstr "يجب أن يكون اسم الشريط من 1 إلى 64 بايت بلا محارف تحكم"
 
-msgctxt "cli.c0e41ddbc46e"
-msgid "a reel needs 1 to 64 clips"
-msgstr "يحتاج الشريط إلى 1 إلى 64 مقطعًا"
+msgctxt "cli.d5bab3d9e277"
+msgid "a reel needs 1 to 256 clips"
+msgstr "يحتاج الشريط إلى 1 إلى 256 مقطعًا"
 
 msgctxt "cli.36cad3ad0be3"
 msgid "a saved project holds no ISO recording state; use `freemix-cli remote 127.0.0.1:PORT iso`. Nothing was changed"
@@ -532,6 +532,14 @@ msgstr "يحتاج live-lan إلى status أو set"
 msgctxt "cli.534cbb9c5aa4"
 msgid "live-lan set needs at least one change"
 msgstr "يحتاج live-lan set إلى تغيير واحد على الأقل"
+
+msgctxt "cli.ceb551345cf9"
+msgid "Choose 20 to 300 BPM, up to three decimals. The default meter is 4 beats per bar and 4 bars per phrase."
+msgstr "اختر من 20 إلى 300 BPM، بما لا يزيد على ثلاث منازل عشرية. الميزان الافتراضي هو 4 نبضات في كل مازورة و4 مازورات في كل جملة."
+
+msgctxt "cli.5ca3987f1207"
+msgid "MIDI in follows the device granted with --tempo-midi. MIDI out sends transport and 24 pulses per beat."
+msgstr "يتبع دخل MIDI الجهاز المسموح به عبر --tempo-midi. ويرسل خرج MIDI أوامر التشغيل والإيقاف و24 نبضة لكل ضربة."
 
 msgctxt "cli.46593c2753fa"
 msgid "midi=in follows MIDI timecode from the device of the daemon's --timecode-midi, midi=out sends the show's there, midi=both does both."
@@ -1477,17 +1485,21 @@ msgctxt "cli.72c5e8f35e0d"
 msgid "invalid capture node request"
 msgstr "طلب عقد التقاط غير صالح"
 
-msgctxt "cli.9d797227d257"
-msgid "clip settings are speed=P, trim-in=F, trim-out=F, dissolve=F, reverse and id=N"
-msgstr "إعدادات المقطع هي speed=P وtrim-in=F وtrim-out=F وdissolve=F وreverse وid=N"
+msgctxt "cli.279323d41b34"
+msgid "clip settings are speed=P, trim-in=F, trim-out=F, dissolve=F, reverse, sound=on|off and id=N"
+msgstr "إعدادات المقطع هي speed=P وtrim-in=F وtrim-out=F وdissolve=F وreverse وsound=on|off وid=N"
 
 msgctxt "cli.6a3025ff4278"
 msgid "name a clip as id:N, or at:N for its position from 0"
 msgstr "سمِّ المقطع بالشكل id:N أو at:N حسب موضعه بدءًا من 0"
 
-msgctxt "cli.9c1335629b09"
-msgid "reel clip needs move, remove or set"
-msgstr "يحتاج reel clip إلى move أو remove أو set"
+msgctxt "cli.3087cb4e6951"
+msgid "reel clip needs move, remove, set or sound"
+msgstr "يحتاج reel clip إلى move أو remove أو set أو sound"
+
+msgctxt "cli.ec5d445a5ea7"
+msgid "a reel's sound is angle, off or an input ID"
+msgstr "صوت الشريط هو angle أو off أو معرّف مدخل"
 
 msgctxt "cli.de5ee7ceb4a3"
 msgid "capture-recorded takes a session ID and two different timecodes, HH:MM:SS:FF"
@@ -2101,6 +2113,10 @@ msgctxt "cli.b8863f69e868"
 msgid "All need operator access and a daemon started with --control-surface FILE, where edits are kept."
 msgstr "تحتاج كلها إلى صلاحية المشغّل وخادم بدأ باستخدام --control-surface FILE، وفيه تُحفظ التعديلات."
 
+msgctxt "cli.abefef1f6066"
+msgid "Use operator access and start the daemon with --control-surface FILE. Graphics devices and visual.SCENE.LAYER.KEY.INDEX.MILLIONTHS buttons require admin."
+msgstr "استخدم صلاحية المشغّل وابدأ الخادم باستخدام --control-surface FILE. تتطلب أجهزة graphics وأزرار visual.SCENE.LAYER.KEY.INDEX.MILLIONTHS صلاحية admin."
+
 msgctxt "cli.dc880c44cf49"
 msgid "learn listens while you move one control and prints its name; meanwhile that device moves nothing."
 msgstr "ينصت learn أثناء تحريك عنصر تحكم واحد ويطبع اسمه؛ وفي هذه الأثناء لا يحرك ذلك الجهاز شيئًا."
@@ -2449,9 +2465,17 @@ msgctxt "cli.f13c837f3c69"
 msgid "Status needs viewer access, everything else operator. stop goes out at once, whatever the camera's state,"
 msgstr "تحتاج الحالة إلى صلاحية المشاهد، والباقي إلى المشغّل. يُرسل stop فورًا مهما كانت حالة الكاميرا،"
 
-msgctxt "cli.c3168fe8169a"
-msgid "and succeeds only when the camera confirms that it rests. Repeating it is always safe."
-msgstr "ولا ينجح إلا عندما تؤكد الكاميرا أنها ساكنة. وتكراره آمن دائمًا."
+msgctxt "cli.a5bd6b47813b"
+msgid "and succeeds when the camera confirms that it rests. A USB camera that does not tell its own place cannot:"
+msgstr "وينجح عندما تؤكد الكاميرا أنها ساكنة. أما كاميرا USB التي لا تخبر بموضعها فلا تستطيع ذلك:"
+
+msgctxt "cli.623733360421"
+msgid "there it succeeds once a slow motor has had the time for everything that was sent. That takes about as long"
+msgstr "فينجح معها بعد أن يكون محرك بطيء قد نال الوقت الكافي لكل ما أُرسل. ويستغرق ذلك تقريبًا مدة"
+
+msgctxt "cli.0941e35aab1f"
+msgid "as the move took, 75 s at most. The stop itself is not delayed. Repeating it is always safe."
+msgstr "الحركة نفسها، و75 ثانية على الأكثر. أما الإيقاف نفسه فلا يتأخر. وتكراره آمن دائمًا."
 
 msgctxt "cli.cf6d789ce4d6"
 msgid "Other commands apply only if the camera has not stopped or changed since the status read just before."
@@ -2472,6 +2496,10 @@ msgstr "التحكم عن بعد في خادم يعمل (عنوان --control-li
 msgctxt "cli.7c408cd0f9d5"
 msgid "Input edits need graphics or admin. Import takes up to 64 bundle URIs. Use - for automatic names."
 msgstr "تحتاج تعديلات المدخلات إلى graphics أو admin. يقبل الاستيراد حتى 64 من عناوين الحزم. استخدم - للأسماء التلقائية."
+
+msgctxt "cli.727148c1cb2c"
+msgid "Shortcut edits need graphics or admin. Use --as-admin and an admin token to run a shortcut marked needs=edit."
+msgstr "تحتاج تعديلات الاختصارات إلى graphics أو admin. استخدم --as-admin ورمز admin لتشغيل اختصار يحمل العلامة needs=edit."
 
 msgctxt "cli.efb2b2ae5644"
 msgid "Shortcut edits need graphics or admin. A run needs operator, plus the rights of everything it does."
@@ -3029,13 +3057,25 @@ msgctxt "cli.07d2dc004230"
 msgid "duck the percent of it that is left while a clip's own sound plays. Defaults are 80 and 25."
 msgstr "وduck النسبة التي تبقى منه أثناء صوت المقطع نفسه. الافتراضي 80 و25."
 
+msgctxt "cli.9f36bb1f8597"
+msgid "preserve event order, main angles and speeds"
+msgstr "يحافظ على ترتيب الأحداث والزوايا الرئيسية والسرعات"
+
 msgctxt "cli.d94147178f78"
 msgid "Take back the last change of reels, tags, marks, bins or event names, or a deletion."
 msgstr "يتراجع عن آخر تغيير في الأشرطة أو الوسوم أو العلامات أو السلال أو أسماء الأحداث، أو عن حذف."
 
-msgctxt "cli.32e44dc2eb6a"
-msgid "CLIP is EVENT:ANGLE[,speed=25|50|75|100][,trim-in=F][,trim-out=F][,dissolve=F][,reverse][,id=N], in frames."
-msgstr "‏CLIP هو EVENT:ANGLE[,speed=25|50|75|100][,trim-in=F][,trim-out=F][,dissolve=F][,reverse][,id=N] بالإطارات."
+msgctxt "cli.226d3be377fb"
+msgid "whose sound the clips play: each angle's, none, or one input's"
+msgstr "صوت مَن يُسمَع في المقاطع: صوت كل زاوية، أو لا صوت، أو صوت مدخل واحد"
+
+msgctxt "cli.fddc5004079c"
+msgid "counts in exports only; under slow motion it is slowed or muted with the clip"
+msgstr "يسري في التصدير فقط؛ وفي الحركة البطيئة يُبطَّأ الصوت أو يُكتم مع المقطع"
+
+msgctxt "cli.648765717254"
+msgid "CLIP is EVENT:ANGLE[,speed=25|50|75|100][,trim-in=F][,trim-out=F][,dissolve=F][,reverse][,sound=on|off][,id=N], in frames."
+msgstr "‏CLIP هو EVENT:ANGLE[,speed=25|50|75|100][,trim-in=F][,trim-out=F][,dissolve=F][,reverse][,sound=on|off][,id=N] بالإطارات."
 
 msgctxt "cli.58b678fed081"
 msgid "capture-recorded makes an event from the ISO files of a recording session, also while they"
@@ -3069,9 +3109,17 @@ msgctxt "cli.a31d4f717f48"
 msgid "says unavailable and why. Values are in the rule's own unit: shares from 0 to 1, bytes, seconds, frames or a count."
 msgstr "يظهر غير متاح مع السبب. القيم بوحدة القاعدة نفسها: نسب من 0 إلى 1 أو بايتات أو ثوانٍ أو إطارات أو عدد."
 
-msgctxt "cli.d52d2ce8e6db"
-msgid "the show was late, so silence was sent to the sound output"
-msgstr "تأخر العرض فأُرسل صمت إلى مخرج الصوت"
+msgctxt "cli.44161586865f"
+msgid "too little sound was waiting for the output: silence was sent, or a few samples were stretched"
+msgstr "كان الصوت المنتظر للمخرج غير كافٍ: أُرسل صمت أو مُدِّدت بضع عينات"
+
+msgctxt "cli.a913ed6f7e6c"
+msgid "button presses of control surfaces that waited too long or were too many"
+msgstr "ضغطات أزرار أسطح التحكم التي انتظرت طويلًا أو كانت كثيرة جدًا"
+
+msgctxt "cli.03e930d2f09f"
+msgid "T-bar pulls that waited too long, or Preview had changed; pull again from the end"
+msgstr "حركات ذراع T-bar التي انتظرت طويلًا أو تغيّرت المعاينة أثناءها؛ اسحب مرة أخرى من الطرف"
 
 msgctxt "cli.8c0a5ae8a037"
 msgid "times the sound device got nothing from its player; one hole can count twice"
@@ -3121,9 +3169,41 @@ msgctxt "cli.870f64887045"
 msgid "A key that the file has already stays as it is, unless --replace. Controllers and the number pad are left out."
 msgstr "يبقى المفتاح الموجود في الملف كما هو إلا مع --replace. لا تُؤخذ وحدات التحكم ولوحة الأرقام."
 
+msgctxt "cli.48339ccee0ce"
+msgid "press sends one key after the other. A key that waits over 1.5 s behind a slow one is not sent, and press says so."
+msgstr "يرسل press المفاتيح واحدًا بعد الآخر. المفتاح الذي ينتظر أكثر من 1.5 ثانية خلف مفتاح بطيء لا يُرسل، ويخبرك press بذلك."
+
 msgctxt "cli.0011f2ca5bff"
 msgid "Keys, clicks and wheel of one console. Studio reads keymap.json beside its preferences and follows a change."
 msgstr "مفاتيح ونقرات وعجلة لوحة تحكم واحدة. يقرأ Studio الملف keymap.json بجانب تفضيلاته ويتابع أي تغيير."
+
+msgctxt "cli.cf273f1fc222"
+msgid "camera left|right|up|down|up-left|up-right|down-left|down-right|zoom-in|zoom-out SPEED INPUT moves a PTZ camera while the key is held. SPEED is 1 to 1000."
+msgstr "camera left|right|up|down|up-left|up-right|down-left|down-right|zoom-in|zoom-out SPEED INPUT يحرّك كاميرا PTZ ما دام المفتاح مضغوطًا. SPEED من 1 إلى 1000."
+
+msgctxt "cli.fd0a98588416"
+msgid "camera recall PRESET INPUT, camera stop INPUT and camera home INPUT act at once. camera store and camera go keep a position in a virtual input and return to it."
+msgstr "camera recall PRESET INPUT و camera stop INPUT و camera home INPUT تعمل فورًا. أما camera store و camera go فتحفظان موضعًا في مدخل افتراضي وتعودان إليه."
+
+msgctxt "cli.2ad1bea1d2f4"
+msgid "A USB camera has no home and no presets. camera store waits until the camera rests, for 1.5 seconds at most."
+msgstr "لا تملك كاميرا USB موضعًا رئيسيًا ولا مواضع محفوظة. وينتظر camera store حتى تتوقف الكاميرا، لمدة 1.5 ثانية على الأكثر."
+
+msgctxt "cli.3d85d82acfbb"
+msgid "press taps a camera key. With hold=MS it is held for that long, up to 60000."
+msgstr "ينقر press مفتاح الكاميرا نقرة واحدة. ومع hold=MS يبقى مضغوطًا تلك المدة، حتى 60000."
+
+msgctxt "cli.155c01d44f00"
+msgid "A button moves a PTZ camera while it is held with camera.left.300.INPUT: left, right, up, down, up-left and the other diagonals, zoom-in or zoom-out, and a speed of 1 to 1000."
+msgstr "يحرّك الزر كاميرا PTZ ما دام مضغوطًا مع camera.left.300.INPUT: أي left أو right أو up أو down أو up-left وبقية الأقطار أو zoom-in أو zoom-out، وسرعة من 1 إلى 1000."
+
+msgctxt "cli.8551f494c7cd"
+msgid "camera.recall.PRESET.INPUT, camera.stop.INPUT, camera.home.INPUT and camera.go.INPUT also need the operator role; camera.store.INPUT needs a graphics device."
+msgstr "تحتاج camera.recall.PRESET.INPUT و camera.stop.INPUT و camera.home.INPUT و camera.go.INPUT أيضًا إلى دور operator؛ وتحتاج camera.store.INPUT إلى جهاز graphics."
+
+msgctxt "cli.42b22790f54d"
+msgid "Such a button must be momentary: one that latches keeps the camera moving until it is pressed again, for a minute at most."
+msgstr "يجب أن يكون هذا الزر لحظيًا: فالزر الذي يبقى مضغوطًا يُبقي الكاميرا متحركة حتى يُضغط مرة أخرى، لمدة دقيقة على الأكثر."
 
 msgctxt "cli.5b0d662eb942"
 msgid "Primary is Cmd on a Mac and Ctrl elsewhere. A change that leaves two keys in each other's way is refused."
@@ -4121,9 +4201,77 @@ msgctxt "web.8e113a1671a1"
 msgid "Puts Preview on air with the chosen transition and duration. Shortcut: A."
 msgstr "يضع المعاينة على الهواء بالانتقال والمدة المختارين. الاختصار: A."
 
-msgctxt "web.ec75785068b2"
-msgid "The transition that Auto uses."
-msgstr "الانتقال الذي يستخدمه الزر التلقائي."
+msgctxt "web.118f9721936e"
+msgid "The transition that Auto and Start T-bar use."
+msgstr "الانتقال الذي يستخدمه الزر التلقائي وبدء ذراع T-bar."
+
+msgctxt "web.6063d665f711"
+msgid "Starts the chosen transition from Program to Preview, for you to move by hand with the slider beside it."
+msgstr "يبدأ الانتقال المختار من البرنامج إلى المعاينة، لتحركه يدويًا بشريط التمرير المجاور."
+
+msgctxt "web.fb483644f7af"
+msgid "Mixes Program with the picture that comes, at once and on air. Letting go ends nothing."
+msgstr "يمزج البرنامج بالصورة القادمة فورًا وعلى الهواء. إفلاته لا ينهي شيئًا."
+
+msgctxt "web.d0c597771985"
+msgid "Ends this T-bar with the new picture on air, whoever began it."
+msgstr "ينهي ذراع T-bar هذا والصورة الجديدة على الهواء، أيًا كان من بدأه."
+
+msgctxt "web.2210039b0f7f"
+msgid "Ends this T-bar and goes back to the picture from before it, whoever began it."
+msgstr "ينهي ذراع T-bar هذا ويعود إلى الصورة التي سبقته، أيًا كان من بدأه."
+
+msgctxt "web.1a19e35550c7"
+msgid "T-bar"
+msgstr "ذراع T-bar"
+
+msgctxt "web.742afd36a988"
+msgid "Start T-bar"
+msgstr "بدء ذراع T-bar"
+
+msgctxt "web.323406cd2c7b"
+msgid "Another T-bar is held there now, and Program shows its mix. Nothing changed. Look and press again."
+msgstr "ذراع T-bar آخر قيد الحركة هناك الآن، والبرنامج يعرض مزيجه. لم يتغير شيء. انظر ثم اضغط مجددًا."
+
+msgctxt "web.b71aefe7cb4a"
+msgid "The slider let go: somebody else moved the T-bar. Take hold of it again to go on from there."
+msgstr "أفلت شريط التمرير: حرّك شخص آخر ذراع T-bar. أمسكه مجددًا للمتابعة من هناك."
+
+msgctxt "web.a6553594436a"
+msgid "No T-bar is held there any more."
+msgstr "لم يعد هناك ذراع T-bar قيد الحركة."
+
+msgctxt "web.f472b2fb7ffd"
+msgid "a control surface"
+msgstr "سطح تحكم"
+
+msgctxt "web.9755bb7a8313"
+msgid "a web page"
+msgstr "صفحة ويب"
+
+msgctxt "web.647936ec3e40"
+msgid "an agent"
+msgstr "وكيل"
+
+msgctxt "web.1036e924804b"
+msgid "Studio or the command line"
+msgstr "Studio أو سطر الأوامر"
+
+msgctxt "web.4c2c786ef30b"
+msgid "a vMix client"
+msgstr "عميل vMix"
+
+msgctxt "web.125307ff8777"
+msgid "an automation"
+msgstr "أتمتة"
+
+msgctxt "web.c761bca73142"
+msgid "Held by"
+msgstr "بيد"
+
+msgctxt "web.a6c7a84baa67"
+msgid "Finish"
+msgstr "إنهاء"
 
 msgctxt "web.69901d9dcf63"
 msgid "How long a transition takes, in thousandths of a second."
@@ -4353,6 +4501,18 @@ msgctxt "web.1b2f550d8464"
 msgid "Press again to confirm:"
 msgstr "اضغط مرة أخرى للتأكيد:"
 
+msgctxt "web.30ad7660eceb"
+msgid "Waiting for the project disk:"
+msgstr "بانتظار قرص المشروع:"
+
+msgctxt "web.5eb62dadd7d7"
+msgid "Preview changed while this press waited for the project disk. Nothing was put on air. Look and press again."
+msgstr "تغيرت المعاينة بينما كانت هذه الضغطة تنتظر قرص المشروع. لم يُبث شيء على الهواء. انظر ثم اضغط مرة أخرى."
+
+msgctxt "web.69a464e87df4"
+msgid "An earlier press still waits for the project disk. This one was not sent."
+msgstr "ما زالت ضغطة سابقة تنتظر قرص المشروع. لم تُرسل هذه الضغطة."
+
 msgctxt "web.39a75cc4d7e2"
 msgid "No answer. Look at the show before you repeat it."
 msgstr "لا يوجد رد. انظر إلى العرض قبل أن تكرر."
@@ -4505,9 +4665,9 @@ msgctxt "web.d29a0939bcb5"
 msgid "(empty)"
 msgstr "(فارغ)"
 
-msgctxt "web.21dd6d4a4012"
-msgid "This text is too long."
-msgstr "هذا النص طويل جدًا."
+msgctxt "web.8c579c95d729"
+msgid "This text is too long. It can hold at most {MAX_TITLE_FIELD_CHARS} characters."
+msgstr "هذا النص طويل جدًا. يتسع لـ {MAX_TITLE_FIELD_CHARS} محرف على الأكثر."
 
 msgctxt "web.b0a800d6ab5e"
 msgid "Enter a whole number."
@@ -5621,6 +5781,112 @@ msgctxt "web.bb9de6b5565e"
 msgid "After you unblock an author, only their new messages appear."
 msgstr "بعد إلغاء حظر كاتب تظهر رسائله الجديدة فقط."
 
+msgctxt "web.6f2d76cde6b0"
+msgid "The check of the file took too long."
+msgstr "استغرق فحص الملف وقتًا طويلًا."
+
+msgctxt "web.98f5bd2a263e"
+msgid "The computer was too busy to check the file."
+msgstr "كان الحاسوب مشغولًا جدًا فلم يُفحص الملف."
+
+msgctxt "web.ee8b63128abd"
+msgid "Too many other files were being checked."
+msgstr "كان يجري فحص ملفات أخرى كثيرة."
+
+msgctxt "web.37e7394ed9f2"
+msgid "The check of the file could not be started."
+msgstr "تعذّر بدء فحص الملف."
+
+msgctxt "web.5c78dd5a038e"
+msgid "It is a folder, a link or another thing that is no file."
+msgstr "إنه مجلد أو رابط أو شيء آخر ليس ملفًا."
+
+msgctxt "web.e356d689c5eb"
+msgid "Others on this computer may open the file. It needs mode 600."
+msgstr "يمكن لآخرين على هذا الحاسوب فتح الملف. يجب أن تكون أذوناته 600."
+
+msgctxt "web.95906accc456"
+msgid "The file is longer than {mib} MiB."
+msgstr "حجم الملف أكبر من {mib} ميبيبايت."
+
+msgctxt "web.307ec902d159"
+msgid "The file is damaged and could not be set aside."
+msgstr "الملف تالف وتعذّر وضعه جانبًا."
+
+msgctxt "web.8d3a505af072"
+msgid "The file is damaged and was set aside."
+msgstr "الملف تالف ووُضع جانبًا."
+
+msgctxt "web.f60f4735bf99"
+msgid "The file could not be read."
+msgstr "تعذّرت قراءة الملف."
+
+msgctxt "web.87f57a051c65"
+msgid "The saved messages and the list of blocked authors were not loaded."
+msgstr "لم تُحمَّل الرسائل المحفوظة ولا قائمة الكتّاب المحظورين."
+
+msgctxt "web.7e912188d833"
+msgid "Nobody on that list is blocked. Look at the author before you approve a message."
+msgstr "لا أحد في تلك القائمة محظور الآن. انظر إلى الكاتب قبل الموافقة على رسالة."
+
+msgctxt "web.7f458ee6068c"
+msgid "The title may still show a message from before the start. “Take message off air” empties it."
+msgstr "قد يعرض العنوان رسالة من قبل التشغيل. الزر «إزالة الرسالة من الهواء» يفرغه."
+
+msgctxt "web.ed6dabb0e814"
+msgid "The saved list of blocked authors is not loaded. This author may be on it."
+msgstr "قائمة الكتّاب المحظورين المحفوظة غير محمّلة. قد يكون هذا الكاتب فيها."
+
+msgctxt "web.211483170c97"
+msgid "Blocked authors: the saved list is not loaded"
+msgstr "الكتّاب المحظورون: القائمة المحفوظة غير محمّلة"
+
+msgctxt "web.6cdfb1e34521"
+msgid "Nobody on the saved list is blocked."
+msgstr "لا أحد في القائمة المحفوظة محظور."
+
+msgctxt "web.e8eb711c202c"
+msgid "Blocked since then:"
+msgstr "المحظورون منذ ذلك الحين:"
+
+msgctxt "web.fd0741f4503f"
+msgid "The saved list of blocked authors is not loaded, so nobody on it can be unblocked."
+msgstr "قائمة الكتّاب المحظورين المحفوظة غير محمّلة، لذلك لا يمكن إلغاء حظر أحد فيها."
+
+msgctxt "web.e8db32b80c47"
+msgid "The check of the file ended without a result."
+msgstr "انتهى فحص الملف دون نتيجة."
+
+msgctxt "web.701a809a4c48"
+msgid "Its blocks could not be saved in the new list."
+msgstr "تعذّر حفظ عمليات الحظر التي فيه في القائمة الجديدة."
+
+msgctxt "web.b21629465c4c"
+msgid "A file with older messages and blocked authors was not loaded."
+msgstr "لم يُحمَّل ملف فيه رسائل وكتّاب محظورون من قبل."
+
+msgctxt "web.670e5ca72174"
+msgid "Messages and authors you block now are saved in a new list. Repair the file where it lies. The next start of FreeMix then adds its blocks to the new list. If you move the file away, its blocks are given up."
+msgstr "تُحفظ الرسائل والكتّاب الذين تحظرهم الآن في قائمة جديدة. أصلح الملف في مكانه، وعندها يضيف التشغيل التالي لـ FreeMix عمليات الحظر التي فيه إلى القائمة الجديدة. إن نقلت الملف إلى مكان آخر فستفقد عمليات الحظر التي فيه."
+
+msgctxt "web.aa2685269790"
+msgid "No messages are saved, and authors you block now are forgotten at the next start. Start FreeMix again to load the list. If that does not help, repair the file where it lies. If you move it away, a new list begins and its blocks are given up."
+msgstr "لا تُحفظ أي رسائل، ويُنسى الكتّاب الذين تحظرهم الآن عند التشغيل التالي. شغّل FreeMix من جديد لتحميل القائمة. إن لم ينفع ذلك فأصلح الملف في مكانه. إن نقلته إلى مكان آخر فستبدأ قائمة جديدة وتفقد عمليات الحظر التي فيه."
+
+msgctxt "web.0fafc31e5891"
+msgid "{n} author from an older list is blocked again."
+msgid_plural "{n} authors from an older list are blocked again."
+msgstr[0] "لم يُضَف أي كاتب من قائمة سابقة ({n})"
+msgstr[1] "عاد كاتب واحد من قائمة سابقة محظورًا ({n})"
+msgstr[2] "عاد كاتبان من قائمة سابقة محظورين ({n})"
+msgstr[3] "عاد {n} كتّاب من قائمة سابقة محظورين"
+msgstr[4] "عاد {n} كاتبًا من قائمة سابقة محظورين"
+msgstr[5] "عاد {n} كاتب من قائمة سابقة محظورين"
+
+msgctxt "web.06f4ce44b302"
+msgid "What they had sent since is hidden, and taken off air. The messages in the older file were not taken over."
+msgstr "ما أرسلوه منذ ذلك الحين مخفي وأُزيل من الهواء. لم تُنقل الرسائل التي في الملف السابق."
+
 msgctxt "web.caf85b0888d7"
 msgid "Sources"
 msgstr "المصادر"
@@ -6537,6 +6803,10 @@ msgctxt "web.fa6a0757f045"
 msgid "A transition is running on this mix."
 msgstr "هناك انتقال جارٍ في هذا المزيج."
 
+msgctxt "web.f310874e2d06"
+msgid "This overlay is already off."
+msgstr "هذه الطبقة مزالة بالفعل."
+
 msgctxt "web.81127bbc645e"
 msgid "This mix has no Preview. Take an input directly."
 msgstr "ليس لهذا المزيج معاينة. أخرج مدخلًا مباشرة."
@@ -7144,6 +7414,10 @@ msgstr "تتطلب الشرائح والملاحظات مشغّلًا."
 msgctxt "web.669552cbae94"
 msgid "The changed file is not on air:"
 msgstr "الملف المعدّل ليس على الهواء:"
+
+msgctxt "web.0a7e453a3b36"
+msgid "A page turn of a script, cue or shortcut came too late and was dropped."
+msgstr "وصل تقليب صفحة من برنامج نصي أو إشارة أو اختصار متأخرًا جدًا فأُهمل."
 
 msgctxt "web.e95206bce73d"
 msgid "The clock starts now."
@@ -7853,6 +8127,58 @@ msgctxt "web.5ce90261899a"
 msgid "Lost packets"
 msgstr "الحزم المفقودة"
 
+msgctxt "web.2a18adb7b380"
+msgid "What this figure means"
+msgstr "معنى هذا الرقم"
+
+msgctxt "web.e01fa5429890"
+msgid "The message waits for the project's disk. It is not sent yet."
+msgstr "الرسالة تنتظر قرص المشروع. لم تُرسل بعد."
+
+msgctxt "web.1072cf20616a"
+msgid "The message has no answer yet."
+msgstr "لا يوجد رد على الرسالة بعد."
+
+msgctxt "web.216c083c5859"
+msgid "The message before this one has no answer yet. This one was not sent."
+msgstr "لا يوجد رد على الرسالة السابقة بعد. لم تُرسل هذه."
+
+msgctxt "web.f9324401973e"
+msgid "The message was not sent: the project's disk did not take it in time. Try again later."
+msgstr "لم تُرسل الرسالة: لم يقبلها قرص المشروع في الوقت المناسب. حاول لاحقًا."
+
+msgctxt "web.fe471169b552"
+msgid "The message was sent."
+msgstr "أُرسلت الرسالة."
+
+msgctxt "web.b0284817c0ba"
+msgid "The show did not confirm the message. Look before you repeat it."
+msgstr "لم يؤكد العرض الرسالة. انظر قبل أن تكررها."
+
+msgctxt "web.8335e4c92c40"
+msgid "Echo"
+msgstr "الصدى"
+
+msgctxt "web.85eb7eda282f"
+msgid "little echo"
+msgstr "صدى قليل"
+
+msgctxt "web.f423bd8dbfff"
+msgid "some echo"
+msgstr "بعض الصدى"
+
+msgctxt "web.78cc6d4adb39"
+msgid "strong echo, headphones would help"
+msgstr "صدى قوي، قد تفيد سماعات الرأس"
+
+msgctxt "web.99a23f1b0276"
+msgid "The more dB, the less comes back of what this guest hears. The guest's browser measures it."
+msgstr "كلما زادت قيمة dB قلّ ما يعود مما يسمعه هذا الضيف. يقيسها متصفح الضيف."
+
+msgctxt "web.cdd921428564"
+msgid "Shows or hides what the echo figure means. It is a warning and keeps nobody out."
+msgstr "يعرض معنى قيمة الصدى أو يخفيه. هذا تنبيه ولا يمنع قبول أحد."
+
 msgctxt "web.91fbe4c855fb"
 msgid "Jitter"
 msgstr "تذبذب التأخير"
@@ -8056,6 +8382,314 @@ msgstr "هذه غرفة انتظار أخرى الآن. لم يتم فعل شي�
 msgctxt "web.22372d89fee2"
 msgid "There is no free place."
 msgstr "لا يوجد مكان شاغر."
+
+msgctxt "web.67a926f7008e"
+msgid "Not available"
+msgstr "غير متاح"
+
+msgctxt "web.c6566cb1297a"
+msgid "Only shows a time"
+msgstr "يعرض وقتًا فقط"
+
+msgctxt "web.3b05ed8c7f0c"
+msgid "Running past its end"
+msgstr "يعمل بعد انتهائه"
+
+msgctxt "web.97ef6be1205d"
+msgid "At its start"
+msgstr "عند بدايته"
+
+msgctxt "web.f4ccae29e1bb"
+msgid "Running"
+msgstr "يعمل"
+
+msgctxt "web.a9b16bbe5637"
+msgid "Has run out"
+msgstr "انتهى"
+
+msgctxt "web.daee7606b339"
+msgid "Reset"
+msgstr "إعادة ضبط"
+
+msgctxt "web.e0e39c441a8c"
+msgid "Set the time"
+msgstr "ضبط الوقت"
+
+msgctxt "web.33b93476cf59"
+msgid "Time"
+msgstr "الوقت"
+
+msgctxt "web.dad19d55495c"
+msgid "The clocks cannot be read now."
+msgstr "تتعذر قراءة الساعات الآن."
+
+msgctxt "web.ab6ae57b0b7f"
+msgid "This show has no clocks. They are made in Studio, on the Clocks page."
+msgstr "لا توجد ساعات في هذا العرض. تُنشأ في Studio، في صفحة الساعات."
+
+msgctxt "web.3530d1806b6a"
+msgid "Basketball"
+msgstr "كرة السلة"
+
+msgctxt "web.2eb3ff0fb926"
+msgid "American football"
+msgstr "كرة القدم الأمريكية"
+
+msgctxt "web.841ff4420c8d"
+msgid "Ice hockey"
+msgstr "هوكي الجليد"
+
+msgctxt "web.863e3defeef2"
+msgid "Soccer"
+msgstr "كرة القدم"
+
+msgctxt "web.3af6009c238c"
+msgid "Type a number"
+msgstr "كتابة رقم"
+
+msgctxt "web.f48570f44b23"
+msgid "Scoreboard"
+msgstr "لوحة النتائج"
+
+msgctxt "web.83d2f577072b"
+msgid "This title is not a scoreboard. Its template needs one field \"Home score\" and one \"Away score\", and browsers must be allowed to see both."
+msgstr "هذا العنوان ليس لوحة نتائج. يحتاج قالبه إلى حقل \"Home score\" وحقل \"Away score\"، ويجب السماح للمتصفح برؤيتهما."
+
+msgctxt "web.3a78695388b3"
+msgid "Home"
+msgstr "المضيف"
+
+msgctxt "web.af16c830c510"
+msgid "Away"
+msgstr "الضيف"
+
+msgctxt "web.6e795d4d3cc2"
+msgid "Period"
+msgstr "الفترة"
+
+msgctxt "web.9a085dd854f0"
+msgid "Sport"
+msgstr "الرياضة"
+
+msgctxt "web.946ed70539f0"
+msgid "New game"
+msgstr "مباراة جديدة"
+
+msgctxt "web.e7d9cd26b66d"
+msgid "Set both scores to 0"
+msgstr "جعل النتيجتين 0"
+
+msgctxt "web.8abfe7dead40"
+msgid "Names and other fields"
+msgstr "الأسماء والحقول الأخرى"
+
+msgctxt "web.f58f7ee4f0bb"
+msgid "Your role cannot see scoreboards here."
+msgstr "لا يتيح لك دورك رؤية لوحات النتائج هنا."
+
+msgctxt "web.29557fa2ff0c"
+msgid "The titles cannot be read now."
+msgstr "تتعذر قراءة العناوين الآن."
+
+msgctxt "web.c7cdde962050"
+msgid "Choose the title that shows the score."
+msgstr "اختر العنوان الذي يعرض النتيجة."
+
+msgctxt "web.e474152478bb"
+msgid "Choose another title"
+msgstr "اختيار عنوان آخر"
+
+msgctxt "web.43cab7199ad6"
+msgid "Clocks and scores"
+msgstr "الساعات والنتائج"
+
+msgctxt "web.c27ebe6d005a"
+msgid "Opens the clocks of the show and the scoreboard of a title."
+msgstr "يفتح ساعات العرض ولوحة النتائج في أحد العناوين."
+
+msgctxt "web.a512824451cd"
+msgid "Starts this clock, or lets it go on after a pause."
+msgstr "يبدأ هذه الساعة أو يتابعها بعد التوقف المؤقت."
+
+msgctxt "web.5b7353cb0104"
+msgid "Holds this clock where it is."
+msgstr "يوقف هذه الساعة حيث هي."
+
+msgctxt "web.25ef6708fc1e"
+msgid "Puts this clock back to its start."
+msgstr "يعيد هذه الساعة إلى بدايتها."
+
+msgctxt "web.db516acf3dd1"
+msgid "Moves this clock by the time on the button, also while it runs."
+msgstr "يحرك هذه الساعة بالمقدار المكتوب على الزر، حتى أثناء عملها."
+
+msgctxt "web.167048412154"
+msgid "Shows or hides the field for another time."
+msgstr "يعرض حقل الوقت الآخر أو يخفيه."
+
+msgctxt "web.68f0befcdf76"
+msgid "A time such as 90, 12:30 or 0:09.5."
+msgstr "وقت مثل 90 أو 12:30 أو 0:09.5."
+
+msgctxt "web.5843fb5a5e69"
+msgid "Puts this clock to the typed time. Enter does the same."
+msgstr "يضبط هذه الساعة على الوقت المكتوب. ومفتاح Enter يفعل الشيء نفسه."
+
+msgctxt "web.4401757e2142"
+msgid "Changes the home score by the number on the button."
+msgstr "يغيّر نتيجة المضيف بالرقم المكتوب على الزر."
+
+msgctxt "web.bb38e93a799d"
+msgid "Changes the away score by the number on the button."
+msgstr "يغيّر نتيجة الضيف بالرقم المكتوب على الزر."
+
+msgctxt "web.1fcf7e8df7b2"
+msgid "Sets the home score to the typed number."
+msgstr "يجعل نتيجة المضيف الرقم المكتوب."
+
+msgctxt "web.3c43fee30f2a"
+msgid "Sets the away score to the typed number."
+msgstr "يجعل نتيجة الضيف الرقم المكتوب."
+
+msgctxt "web.292baf867054"
+msgid "Shows or hides the field for a typed number."
+msgstr "يعرض حقل كتابة الرقم أو يخفيه."
+
+msgctxt "web.db13469ba23b"
+msgid "A whole number. The chosen sport sets the highest one."
+msgstr "رقم صحيح. تحدد الرياضة المختارة أعلى قيمة."
+
+msgctxt "web.a895a86ecefd"
+msgid "Goes one period back or on."
+msgstr "يرجع فترة واحدة أو يتقدم فترة."
+
+msgctxt "web.779b686a1f21"
+msgid "Sets the period to the typed number."
+msgstr "يجعل الفترة الرقم المكتوب."
+
+msgctxt "web.a680c35b2c3f"
+msgid "The sport whose highest score and last period apply on this page."
+msgstr "الرياضة التي تسري في هذه الصفحة أعلى نتيجة وآخر فترة فيها."
+
+msgctxt "web.74b683767135"
+msgid "Shows or hides the button for a new game."
+msgstr "يعرض زر المباراة الجديدة أو يخفيه."
+
+msgctxt "web.06dfa28b5854"
+msgid "Sets both scores to 0 at once. Period and clock stay."
+msgstr "يجعل النتيجتين 0 معًا. تبقى الفترة والساعة كما هما."
+
+msgctxt "web.8aae541a5ffa"
+msgid "Shows the scores of this title here."
+msgstr "يعرض نتائج هذا العنوان هنا."
+
+msgctxt "web.4057c03d3af8"
+msgid "Goes back to the list of titles."
+msgstr "يعود إلى قائمة العناوين."
+
+msgctxt "web.faf71cda6942"
+msgid "only an operator or an administrator runs the clocks"
+msgstr "لا يشغّل الساعات إلا مشغّل أو مدير"
+
+msgctxt "web.ab910df50a9d"
+msgid "this clock is running already"
+msgstr "هذه الساعة تعمل بالفعل"
+
+msgctxt "web.c82c98c8e40d"
+msgid "this clock has run out; reset or set it first"
+msgstr "انتهت هذه الساعة؛ أعد ضبطها أو اضبط وقتها أولًا"
+
+msgctxt "web.5900d02332ab"
+msgid "this clock is not running"
+msgstr "هذه الساعة لا تعمل"
+
+msgctxt "web.9835546bccc9"
+msgid "this clock is at its start already"
+msgstr "هذه الساعة عند بدايتها بالفعل"
+
+msgctxt "web.c7b93e38422c"
+msgid "only graphics or an administrator changes the score"
+msgstr "لا يغيّر النتيجة إلا مسؤول الرسومات أو مدير"
+
+msgctxt "web.8a1d1bc0e168"
+msgid "this title is on several overlays; turn the extra ones off"
+msgstr "هذا العنوان على عدة طبقات؛ أوقف الزائد منها"
+
+msgctxt "web.a47e6a0efa30"
+msgid "The show did not answer. Nothing was sent."
+msgstr "لم يرد العرض. لم يُرسل شيء."
+
+msgctxt "web.97cb9c3265e0"
+msgid "This clock is gone."
+msgstr "لم تعد هذه الساعة موجودة."
+
+msgctxt "web.1bca885635d7"
+msgid "This clock was changed. Look, then press again."
+msgstr "تغيّرت هذه الساعة. انظر ثم اضغط مرة أخرى."
+
+msgctxt "web.6072e059e6f2"
+msgid "Enter a time such as 90, 12:30 or 0:09.5."
+msgstr "اكتب وقتًا مثل 90 أو 12:30 أو 0:09.5."
+
+msgctxt "web.980f3fb05992"
+msgid "The clock is running already."
+msgstr "الساعة تعمل بالفعل."
+
+msgctxt "web.d9645502377a"
+msgid "The clock has run out. Reset or set it first."
+msgstr "انتهت الساعة. أعد ضبطها أو اضبط وقتها أولًا."
+
+msgctxt "web.bd816f4a0e58"
+msgid "The clock is not running."
+msgstr "الساعة لا تعمل."
+
+msgctxt "web.382648c7f9c8"
+msgid "The clock is at its start already."
+msgstr "الساعة عند بدايتها بالفعل."
+
+msgctxt "web.db6b59752344"
+msgid "That is past the end of this clock."
+msgstr "هذا يتجاوز نهاية هذه الساعة."
+
+msgctxt "web.a8d94ae89a9b"
+msgid "A clock holds at most 100 hours."
+msgstr "تتسع الساعة لما لا يزيد على 100 ساعة."
+
+msgctxt "web.a1d98f6296c4"
+msgid "This title is gone or its template is not loaded."
+msgstr "لم يعد هذا العنوان موجودًا أو لم يُحمّل قالبه."
+
+msgctxt "web.bf002ac65f80"
+msgid "Somebody changed this number meanwhile. Look, then press again."
+msgstr "غيّر شخص هذا الرقم في هذه الأثناء. انظر ثم اضغط مرة أخرى."
+
+msgctxt "web.0534983eb39c"
+msgid "This is the limit for the chosen sport."
+msgstr "هذا هو حد الرياضة المختارة."
+
+msgctxt "web.159843f93274"
+msgid "The title shows this already."
+msgstr "يعرض العنوان هذا بالفعل."
+
+msgctxt "web.0f84b211a30b"
+msgid "The title is on the Program bus. Show it on an overlay instead."
+msgstr "العنوان على البرنامج. اعرضه على طبقة بدلًا من ذلك."
+
+msgctxt "web.6edf0f6c537b"
+msgid "The title is on several overlays. Turn the extra ones off."
+msgstr "العنوان على عدة طبقات. أوقف الزائد منها."
+
+msgctxt "web.6f213b97e329"
+msgid "This title or the whole project is locked against edits."
+msgstr "هذا العنوان أو المشروع كله مقفل ضد التعديل."
+
+msgctxt "web.65323ed9b004"
+msgid "This is not a number now. Type a new one and press Set."
+msgstr "هذا ليس رقمًا الآن. اكتب رقمًا جديدًا واضغط «ضبط»."
+
+msgctxt "web.03c0b461548f"
+msgid "This clock only shows a time. Choose a timer."
+msgstr "هذه الساعة تعرض وقتًا فقط. اختر مؤقتًا."
 
 msgctxt "web.054b79ba0855"
 msgid "Admit the guest first."
@@ -8717,6 +9351,10 @@ msgctxt "cli.45ef42a2c19e"
 msgid "network inputs"
 msgstr "مداخل الشبكة"
 
+msgctxt "cli.c5ac93064ce6"
+msgid "pictures of guests"
+msgstr "صور الضيوف"
+
 msgctxt "cli.c1b2d0837d91"
 msgid "recordings with several audio tracks"
 msgstr "التسجيلات ذات المسارات الصوتية المتعددة"
@@ -8880,6 +9518,34 @@ msgstr "لا تشارك بوابة سطح المكتب أي شاشات؛ لا ي
 msgctxt "cli.fd3e761cfa6b"
 msgid "the desktop's portal gives no system-wide keys; under Wayland they do not work"
 msgstr "لا تتيح بوابة سطح المكتب المفاتيح العامة للنظام؛ فهي لا تعمل تحت Wayland"
+
+msgctxt "cli.c2e7251dc6bb"
+msgid "the system library {a} cannot be loaded; FFGL plug-ins cannot be visual effects, ISF shaders can"
+msgstr "تعذّر تحميل مكتبة النظام {a}؛ لا يمكن استخدام إضافات FFGL مؤثراتٍ بصرية، أما تظليلات ISF فيمكن"
+
+msgctxt "cli.710e5a52d7af"
+msgid "Install the system's package libglew2.2, on Fedora libGLEW. Debian forky and Ubuntu 26.10 have only libglew2.3, with which FFGL plug-ins do not work yet."
+msgstr "ثبّت الحزمة libglew2.2 من حزم النظام، وفي Fedora الحزمة libGLEW. لا يوجد في Debian forky وUbuntu 26.10 سوى libglew2.3، ولا تعمل معها إضافات FFGL بعد."
+
+msgctxt "cli.1466575bdb9d"
+msgid "the system library {a} cannot be loaded; there are no visual effects"
+msgstr "تعذّر تحميل مكتبة النظام {a}؛ لا توجد مؤثرات بصرية"
+
+msgctxt "cli.107032c5f15b"
+msgid "Install the system's package libegl1, on Fedora mesa-libEGL."
+msgstr "ثبّت الحزمة libegl1 من حزم النظام، وفي Fedora الحزمة mesa-libEGL."
+
+msgctxt "cli.e7e72ed9cc28"
+msgid "the helper for visual effects does not say which system libraries it finds"
+msgstr "لا يذكر البرنامج المساعد للمؤثرات البصرية أي مكتبات النظام يجدها"
+
+msgctxt "cli.2689abfeb335"
+msgid "Build freemix-fx-host again from the sources of this release."
+msgstr "ابنِ freemix-fx-host من جديد من مصادر هذا الإصدار."
+
+msgctxt "cli.4e6074982346"
+msgid "the system has the libraries for visual effects: {a}"
+msgstr "توجد في النظام مكتبات المؤثرات البصرية: {a}"
 
 msgctxt "cli.78f9191b9d8c"
 msgid "fc-list does not run; the fonts for web pages and presentations are unknown"
@@ -9985,17 +10651,17 @@ msgctxt "cli.ca61f460b935"
 msgid "transition says how one item comes in; list goes back to the list's own. select cues an item now and needs an Operator token."
 msgstr "‏transition يحدد كيف يدخل عنصر واحد؛ list يعيد انتقال القائمة. select يجهّز عنصرًا الآن ويحتاج إلى رمز Operator."
 
-msgctxt "cli.a578875c9b00"
-msgid "OUTPUT = stream|stream:ID|recording|recording:1|recording:2|iso|iso:INPUT|replay. replay is exported and live-delay clips; follow gives one output its kind's limit again."
-msgstr "OUTPUT = stream|stream:ID|recording|recording:1|recording:2|iso|iso:INPUT|replay. replay هي المقاطع المصدّرة ومقاطع التأخير المباشر؛ وfollow يعيد إلى مخرج واحد حدّ نوعه."
+msgctxt "cli.07358c72d6d1"
+msgid "OUTPUT = stream|stream:ID|recording|recording:1|recording:2|iso|iso:INPUT|replay|headphones|patch. replay is exported and live-delay clips, headphones and patch are the daemon's sound devices; follow gives one output its kind's limit again."
+msgstr "OUTPUT = stream|stream:ID|recording|recording:1|recording:2|iso|iso:INPUT|replay|headphones|patch. replay هي المقاطع المصدّرة ومقاطع التأخير المباشر، وheadphones وpatch هما جهازا الصوت في الخادم؛ وfollow يعيد إلى مخرج واحد حدّ نوعه."
 
-msgctxt "cli.4bda042e0e55"
-msgid "No true peak of the output's sound goes over it before the codec, from the next start of freemixd. A running show: remote mixer ceiling. A new show has -1 dBTP, ISO recordings none."
-msgstr "لا تتجاوزه أي ذروة حقيقية في صوت المخرج قبل الترميز، ابتداءً من التشغيل التالي لـ freemixd. لعرض قيد التشغيل: remote mixer ceiling. للعرض الجديد ‎-1 dBTP، ولا حدّ لتسجيلات ISO."
+msgctxt "cli.893dd8303b03"
+msgid "No true peak of the output's sound goes over it, before the codec or on the sound device, from the next start of freemixd. off lets every peak pass; a sound device then cuts at full scale. A running show: remote mixer ceiling. A new show has -1 dBTP, ISO recordings none."
+msgstr "لا تتجاوزه أي ذروة حقيقية في صوت المخرج، قبل الترميز أو في جهاز الصوت، ابتداءً من التشغيل التالي لـ freemixd. وoff يترك كل الذروات تمر، وعندها يقطع جهاز الصوت عند أقصى مستوى رقمي. لعرض قيد التشغيل: remote mixer ceiling. للعرض الجديد ‎-1 dBTP، ولا حدّ لتسجيلات ISO."
 
-msgctxt "cli.392d190ec11e"
-msgid "the output is stream, stream:ID, recording, recording:1, recording:2, iso, iso:INPUT or replay"
-msgstr "المخرج هو stream أو stream:ID أو recording أو recording:1 أو recording:2 أو iso أو iso:INPUT أو replay"
+msgctxt "cli.3e69615f922c"
+msgid "the output is stream, stream:ID, recording, recording:1, recording:2, iso, iso:INPUT, replay, headphones or patch"
+msgstr "المخرج هو stream أو stream:ID أو recording أو recording:1 أو recording:2 أو iso أو iso:INPUT أو replay أو headphones أو patch"
 
 msgctxt "cli.6f2430dbf714"
 msgid "the limit is off, follow or -20 to 0 dBTP"
@@ -10020,6 +10686,10 @@ msgstr "تسجيلات ISO"
 msgctxt "web.18706343c3e5"
 msgid "Replay clips"
 msgstr "مقاطع الإعادة"
+
+msgctxt "web.05fded42ef70"
+msgid "Output patch"
+msgstr "توصيل المخارج"
 
 msgctxt "web.21e013d129ff"
 msgid "ISO of input"
@@ -10069,9 +10739,9 @@ msgctxt "web.7339d4525e07"
 msgid "Nothing was changed. The show is locked, or it has no such output."
 msgstr "لم يتغير شيء. العرض مقفل أو ليس فيه هذا المخرج."
 
-msgctxt "web.db3f2a06d62d"
-msgid "The highest true peak that goes to the codec: -20 to 0 dBTP. -1 is usual."
-msgstr "أعلى ذروة حقيقية تصل إلى الترميز: من ‎-20 إلى 0 dBTP. المعتاد ‎-1."
+msgctxt "web.a594e6624301"
+msgid "The highest true peak that goes to the codec or to the sound device: -20 to 0 dBTP. -1 is usual."
+msgstr "أعلى ذروة حقيقية تصل إلى الترميز أو إلى جهاز الصوت: من ‎-20 إلى 0 dBTP. المعتاد ‎-1."
 
 msgctxt "cli.156eb7d2843d"
 msgid "Stills of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):"
@@ -10105,9 +10775,9 @@ msgctxt "web.30de8750dc81"
 msgid "Moves this ceiling to the typed level, also on air."
 msgstr "ينقل هذا السقف إلى المستوى المكتوب، حتى على الهواء."
 
-msgctxt "web.f18804ca95d2"
-msgid "Lets every peak pass as it is."
-msgstr "يترك كل الذروات تمر كما هي."
+msgctxt "web.e26db3d262fd"
+msgid "Lets every peak pass as it is. A sound device then cuts at full scale."
+msgstr "يترك كل الذروات تمر كما هي. وعندها يقطع جهاز الصوت عند أقصى مستوى رقمي."
 
 msgctxt "web.2d0cf73b8ab7"
 msgid "Removes this output's own ceiling. It then has that of its kind."
@@ -10121,9 +10791,9 @@ msgctxt "cli.e172dc971c13"
 msgid "`page INPUT list` names the slides in list order, a folder's files as it is played now, at most 64 at a time."
 msgstr "‏`page INPUT list` يسمّي الشرائح بترتيب القائمة، وملفات المجلد كما يُعرض الآن، بحد أقصى 64 في كل مرة."
 
-msgctxt "web.79ea9df1df40"
-msgid "No true peak goes over it before the codec. A change glides in within a quarter of a second, also on air. AAC can add up to about 1 dB in ordinary sound: a finished recording is read again, and the control room says if it went over."
-msgstr "لا تتجاوزه أي ذروة حقيقية قبل الترميز. ويدخل التغيير تدريجيًا خلال ربع ثانية، حتى على الهواء. قد يضيف AAC نحو 1 ديسيبل إلى الصوت العادي: يُقرأ التسجيل المكتمل مرة أخرى، وتنبّه غرفة التحكم إن تجاوز السقف."
+msgctxt "web.aa91ebd6e0ed"
+msgid "No true peak goes over it before the codec, nor on a sound device. A change glides in within a quarter of a second, also on air. AAC can add up to about 1 dB in ordinary sound: a finished recording is read again, and the control room says if it went over."
+msgstr "لا تتجاوزه أي ذروة حقيقية قبل الترميز ولا في جهاز الصوت. ويدخل التغيير تدريجيًا خلال ربع ثانية، حتى على الهواء. قد يضيف AAC نحو 1 ديسيبل إلى الصوت العادي: يُقرأ التسجيل المكتمل مرة أخرى، وتنبّه غرفة التحكم إن تجاوز السقف."
 
 msgctxt "web.d7f68e13cadc"
 msgid "Peaks after the codec go over the ceiling"
@@ -10441,6 +11111,14 @@ msgctxt "web.f4eeb398c2de"
 msgid "It failed for a reason that this program does not know."
 msgstr "تعطلت لسبب لا يعرفه هذا البرنامج."
 
+msgctxt "web.b00c482612f4"
+msgid "Presses on control surfaces not carried out"
+msgstr "ضغطات على أسطح التحكم لم تُنفَّذ"
+
+msgctxt "web.79948e31f8a5"
+msgid "T-bar pulls on control surfaces not carried out"
+msgstr "حركات ذراع T-bar على أسطح التحكم لم تُنفَّذ"
+
 msgctxt "web.eba205da1ae1"
 msgid "Answers that held the show"
 msgstr "ردود أخّرت العرض"
@@ -10480,6 +11158,10 @@ msgstr "لا يمكن للمزيج أن يعرض نفسه"
 msgctxt "studio.62510a5bdded"
 msgid "This project was not opened or changed: replay.sources lists input {input}, which shows the replay. A camera of the replay may not show the replay: not as a copy, in a scene or as a key input."
 msgstr "لم يُفتح هذا المشروع ولم يتغيّر: يتضمن replay.sources المدخل {input} الذي يعرض الإعادة. لا يجوز لكاميرا الإعادة أن تعرض الإعادة: لا كنسخة ولا في مشهد ولا كمدخل مفتاح."
+
+msgctxt "web.b8881c8a2f9d"
+msgid "T-bar stuck: finish or cancel it"
+msgstr "ذراع T-bar عالق: أكمله أو ألغِه"
 
 msgctxt "web.7c904dd1c62d"
 msgid "Sound does not get through"
@@ -10636,6 +11318,14 @@ msgstr "لم يُمنح إذن للتحكم بأي كاميرا عند التش�
 msgctxt "studio.9cd696d1d58c"
 msgid "Waiting for camera"
 msgstr "في انتظار الكاميرا"
+
+msgctxt "studio.466e9bc62b73"
+msgid "The chosen camera is gone. Choose a camera."
+msgstr "الكاميرا المختارة لم تعد موجودة. اختر كاميرا."
+
+msgctxt "studio.de74f59ba4b2"
+msgid "The server restarted. Choose the camera again."
+msgstr "أعيد تشغيل الخادم. اختر الكاميرا مرة أخرى."
 
 msgctxt "studio.ac677e44a757"
 msgid "Input closed"
@@ -10949,6 +11639,18 @@ msgctxt "studio.c3deffc92f39"
 msgid "Frames missing in a recording"
 msgstr "إطارات مفقودة في تسجيل"
 
+msgctxt "studio.b8881c8a2f9d"
+msgid "T-bar stuck: finish or cancel it"
+msgstr "ذراع T-bar عالق: أكمله أو ألغِه"
+
+msgctxt "studio.b00c482612f4"
+msgid "Presses on control surfaces not carried out"
+msgstr "ضغطات على أسطح التحكم لم تُنفَّذ"
+
+msgctxt "studio.79948e31f8a5"
+msgid "T-bar pulls on control surfaces not carried out"
+msgstr "حركات ذراع T-bar على أسطح التحكم لم تُنفَّذ"
+
 msgctxt "studio.7c904dd1c62d"
 msgid "Sound does not get through"
 msgstr "الصوت لا يصل"
@@ -11013,9 +11715,9 @@ msgctxt "cli.a20449a20235"
 msgid "projected with one more layer from an already running reader"
 msgstr "تقدير مع طبقة إضافية من قارئ يعمل بالفعل"
 
-msgctxt "web.8feb84fe9af3"
-msgid "Show too late for the sound output"
-msgstr "تأخر البرنامج عن إرسال الصوت إلى المخرج"
+msgctxt "web.95dfb738e02a"
+msgid "Too little sound waiting for the sound output"
+msgstr "الصوت المنتظر لمخرج الصوت غير كافٍ"
 
 msgctxt "web.e616caf1d33b"
 msgid "Sound device got nothing from its player"
@@ -12489,6 +13191,38 @@ msgctxt "studio.4bf209f3a3a9"
 msgid "A clock is not saved. Close again to lose it."
 msgstr "هناك ساعة غير محفوظة. أغلق مرة أخرى للتخلي عنها."
 
+msgctxt "studio.5e8aea8d0df6"
+msgid "A clock and the typed tempo are not saved. Close again to lose them."
+msgstr "هناك ساعة وإيقاع مكتوب غير محفوظين. أغلق مرة أخرى للتخلي عنهما."
+
+msgctxt "studio.b339af10a2bd"
+msgid "The typed tempo is not saved. Close again to lose it."
+msgstr "الإيقاع المكتوب غير محفوظ. أغلق مرة أخرى للتخلي عنه."
+
+msgctxt "studio.20f6fdd470c4"
+msgid "Your tempo is kept. Save tempo sends it."
+msgstr "بقي إيقاعك كما كتبته. يرسله زر حفظ الإيقاع."
+
+msgctxt "studio.2c16c006bdad"
+msgid "The show tempo changed since you typed. Keep yours or discard it."
+msgstr "تغيّر إيقاع العرض بعد إدخالك. احتفظ بإيقاعك أو تجاهله."
+
+msgctxt "studio.0301fa5747f8"
+msgid "the show tempo is off now"
+msgstr "إيقاع العرض متوقف الآن"
+
+msgctxt "studio.091c7c715124"
+msgid "saved now: {now}"
+msgstr "المحفوظ الآن: {now}"
+
+msgctxt "studio.58cc2be3eede"
+msgid "This is another show now, so the typed tempo was dropped."
+msgstr "هذا عرض آخر الآن، لذلك أُزيل الإيقاع المكتوب."
+
+msgctxt "studio.22c22f7ec8eb"
+msgid "Your role may not edit clocks now, so the typed tempo was dropped."
+msgstr "لا يسمح دورك الآن بتعديل الساعات، لذلك أُزيل الإيقاع المكتوب."
+
 msgctxt "studio.4174394a1c99"
 msgid "Close again to leave without knowing."
 msgstr "أغلق مرة أخرى للمغادرة دون معرفة النتيجة."
@@ -13733,9 +14467,29 @@ msgctxt "studio.e5b754f5cf8b"
 msgid "A cue cannot run a script."
 msgstr "لا يمكن للإشارة تشغيل برنامج نصي."
 
-msgctxt "studio.dc4f089afec4"
-msgid "A cue cannot turn pages."
-msgstr "لا يمكن للإشارة تقليب الصفحات."
+msgctxt "studio.77da8cd4af78"
+msgid "A page step needs a slideshow."
+msgstr "تتطلب خطوة الصفحة عرض شرائح."
+
+msgctxt "studio.d3d718a91805"
+msgid "A transition still runs. Put a wait before this step."
+msgstr "لا يزال هناك انتقال جارٍ. ضع انتظارًا قبل هذه الخطوة."
+
+msgctxt "studio.0105c25b5990"
+msgid "That input is on Program, so it cannot go on Preview."
+msgstr "هذا المدخل على البرنامج، فلا يمكن وضعه على المعاينة."
+
+msgctxt "studio.397e241422aa"
+msgid "That input is on Preview already."
+msgstr "هذا المدخل على المعاينة بالفعل."
+
+msgctxt "studio.78ce2001bc36"
+msgid "That overlay channel is off already."
+msgstr "قناة الطبقة العلوية هذه مخفية بالفعل."
+
+msgctxt "studio.8731e7a46e19"
+msgid "An input of this cue is closed. Reopen it first."
+msgstr "أحد مدخلات هذه الإشارة مغلق. أعد فتحه أولًا."
 
 msgctxt "studio.3446900593b5"
 msgid "The pause does not fit the show's frame rate."
@@ -13837,6 +14591,14 @@ msgctxt "studio.9ce30d2685bb"
 msgid "Visual control"
 msgstr "تحكم مرئي"
 
+msgctxt "studio.d70aaa9e418e"
+msgid "Select on Preview"
+msgstr "اختيار على المعاينة"
+
+msgctxt "studio.636fcf61e179"
+msgid "Fade from black"
+msgstr "العودة من الأسود"
+
 msgctxt "studio.4e125a3ef68a"
 msgid "Gain"
 msgstr "الكسب"
@@ -13893,9 +14655,13 @@ msgctxt "studio.2bf6a5645c6b"
 msgid "Script {script}, cannot run from a cue"
 msgstr "البرنامج النصي {script}، لا يمكن تشغيله من إشارة"
 
-msgctxt "studio.0e3b0a0892ca"
-msgid "Page, cannot run from a cue"
-msgstr "صفحة، لا يمكن تشغيلها من إشارة"
+msgctxt "studio.dbdc3c05be6b"
+msgid "Go to page {number}"
+msgstr "الانتقال إلى الصفحة {number}"
+
+msgctxt "studio.fd957208dd85"
+msgid "Page of a slideshow"
+msgstr "صفحة من عرض شرائح"
 
 msgctxt "studio.34c30715fca6"
 msgid "Cue Editor"
@@ -14601,6 +15367,30 @@ msgctxt "studio.1557e0ab1ef8"
 msgid "visual control"
 msgstr "تحكم مرئي"
 
+msgctxt "studio.0a3b99ddfd80"
+msgid "select on Preview"
+msgstr "اختيار على المعاينة"
+
+msgctxt "studio.df89464545f3"
+msgid "overlay off"
+msgstr "إخفاء الطبقة العلوية"
+
+msgctxt "studio.caa2cd2f09a8"
+msgid "fade to black"
+msgstr "التلاشي إلى الأسود"
+
+msgctxt "studio.b488d9beaa85"
+msgid "fade from black"
+msgstr "العودة من الأسود"
+
+msgctxt "studio.f9c9390ffedb"
+msgid "Program goes black"
+msgstr "يتحول البرنامج إلى الأسود"
+
+msgctxt "studio.13e0d5cac601"
+msgid "Program comes back from black"
+msgstr "يعود البرنامج من الأسود"
+
 msgctxt "studio.21a0270b7f66"
 msgid "script"
 msgstr "برنامج نصي"
@@ -15289,13 +16079,13 @@ msgctxt "studio.f1c68d7fbff3"
 msgid "Choose an audio bus or input."
 msgstr "اختر ناقل صوت أو مدخلًا."
 
-msgctxt "studio.f8aa3752e1e2"
-msgid "Use a period of 1 to 600000 milliseconds."
-msgstr "استخدم دورة من 1 إلى 600000 ملّي ثانية."
+msgctxt "studio.7b1439be4247"
+msgid "Use a period of {low} to {high} milliseconds."
+msgstr "استخدم دورة من {low} إلى {high} ملّي ثانية."
 
-msgctxt "studio.ee83151ced3d"
-msgid "Choose a period above zero and up to 256 beats."
-msgstr "اختر دورة أكبر من صفر ولا تتجاوز 256 نبضة."
+msgctxt "studio.1397e6e9357f"
+msgid "Use a period of {low} to {high} beats."
+msgstr "استخدم دورة من {low} إلى {high} نبضة."
 
 msgctxt "studio.555532749834"
 msgid "Use a whole number as the random seed."
@@ -16881,6 +17671,34 @@ msgctxt "studio.f243901a503e"
 msgid "the value has the wrong type"
 msgstr "نوع القيمة غير صحيح"
 
+msgctxt "studio.21fd23cf2278"
+msgid "hidden by the data feed {mapping}"
+msgstr "مخفي بواسطة تدفّق البيانات {mapping}"
+
+msgctxt "studio.42f73741ec54"
+msgid "{name}: stays hidden"
+msgstr "{name}: يبقى مخفيًا"
+
+msgctxt "studio.35f315237bea"
+msgid "{name}: will be hidden"
+msgstr "{name}: سيُخفى"
+
+msgctxt "studio.547beefaef1d"
+msgid "{name}: will be shown again"
+msgstr "{name}: سيظهر من جديد"
+
+msgctxt "studio.72307b1e6c2a"
+msgid "{name}: stays shown"
+msgstr "{name}: يبقى ظاهرًا"
+
+msgctxt "studio.870228b16270"
+msgid " · PROBLEM, the source has no such column"
+msgstr " · مشكلة، لا يحتوي المصدر على هذا العمود"
+
+msgctxt "studio.691e185c3197"
+msgid "{name}: PROBLEM, the title has no such element"
+msgstr "{name}: مشكلة، لا يحتوي العنوان على هذا العنصر"
+
 msgctxt "studio.1c7b4392c961"
 msgid "its column is not in the source"
 msgstr "عموده غير موجود في المصدر"
@@ -16905,9 +17723,17 @@ msgctxt "studio.60506c1b7606"
 msgid "the number is out of range"
 msgstr "العدد خارج النطاق"
 
+msgctxt "studio.e3d09cf5c10c"
+msgid "the value is not a date in the expected form"
+msgstr "القيمة ليست تاريخًا بالصيغة المتوقعة"
+
 msgctxt "studio.b40746369230"
 msgid "the value cannot be used ({status})"
 msgstr "يتعذّر استخدام القيمة ({status})"
+
+msgctxt "studio.0aae343747b4"
+msgid "{name}: “{text}” instead, {why}"
+msgstr "{name}: “{text}” بدلًا منها، {why}"
 
 msgctxt "studio.ba8a2ccdeacb"
 msgid "{name}: PROBLEM, {why}"
@@ -16957,9 +17783,9 @@ msgctxt "studio.07ca4ab8cf31"
 msgid "Data feed to control"
 msgstr "تدفّق البيانات المراد التحكم فيه"
 
-msgctxt "studio.76da2793d73a"
-msgid "Feeds are granted in a file when the server starts."
-msgstr "يُصرّح بالتدفّقات في ملف عند بدء تشغيل الخادم."
+msgctxt "studio.bdef3cd00286"
+msgid "Feeds are granted in a file when the server starts. Time offsets in it do not follow daylight saving: when the clocks change, set the new ones and restart."
+msgstr "يُصرّح بالتدفّقات في ملف عند بدء تشغيل الخادم. فروق التوقيت فيه لا تتبع التوقيت الصيفي: عند تغيير الساعة اضبط الفروق الجديدة وأعد التشغيل."
 
 msgctxt "studio.88dbdbade1b1"
 msgid "Data row number"
@@ -19096,10 +19922,6 @@ msgstr "مشكلة في الكاميرا"
 msgctxt "studio.5a2ece736868"
 msgid "connection too slow"
 msgstr "الاتصال بطيء جدًا"
-
-msgctxt "studio.99c6df3fbd7b"
-msgid "echo; needs headphones"
-msgstr "يوجد صدى، يلزم استخدام سماعات رأس"
 
 msgctxt "studio.9b09b6af0924.fe61db"
 msgid "Choose a guest first."
@@ -21769,9 +22591,9 @@ msgctxt "studio.de4d1e7726bc"
 msgid "Effect {value} mode"
 msgstr "وضع المؤثر {value}"
 
-msgctxt "studio.86ae4fb76a5d"
-msgid "Select the flip axes or the deinterlacing method."
-msgstr "حدّد محاور القلب أو طريقة إزالة التشابك."
+msgctxt "studio.276bb5a52e57"
+msgid "Select the flip axes or the deinterlacing method. Motion adaptive is for interlaced pictures with fine detail that stand still or move fast. For slow vertical movement, such as a roll of credits, choose the top field. A still thin line on a slant can look broken with Motion adaptive."
+msgstr "حدّد محاور القلب أو طريقة إزالة التشابك. الوضع «متكيّف مع الحركة» مخصّص للصور المتشابكة ذات التفاصيل الدقيقة الثابتة أو السريعة الحركة. للحركة الرأسية البطيئة، مثل شارة الأسماء الصاعدة، اختر الحقل العلوي. قد يظهر خط رفيع ثابت ومائل متقطعًا مع «متكيّف مع الحركة»."
 
 msgctxt "studio.417732353c3c"
 msgid "No control has the keyboard. Explain Next Control goes through them all."
@@ -24041,6 +24863,14 @@ msgctxt "studio.748d89021fbe"
 msgid "Replay clips dBTP"
 msgstr "مقاطع الإعادة dBTP"
 
+msgctxt "studio.4f976a27b199"
+msgid "Headphones dBTP"
+msgstr "سماعات الرأس dBTP"
+
+msgctxt "studio.6b0f3d66f729"
+msgid "Output patch dBTP"
+msgstr "توصيل المخارج dBTP"
+
 msgctxt "studio.418c4b745e23"
 msgid "Pan %"
 msgstr "التوزيع الجانبي %"
@@ -24780,6 +25610,10 @@ msgstr "المصدر غير متاح"
 msgctxt "studio.4369c9ee6507.d1551f"
 msgid "Unknown while offline"
 msgstr "غير معروف دون اتصال"
+
+msgctxt "studio.9e4a58bdc0a8"
+msgid "ROLL HAS ENDED"
+msgstr "انتهت شارة النهاية"
 
 msgctxt "studio.cec695eee918"
 msgid "PROGRAM"
@@ -28533,6 +29367,10 @@ msgctxt "studio.1f315424a058"
 msgid "A name makes the group; an empty one deletes it. 1 to 64 bytes on one line."
 msgstr "إدخال اسم ينشئ المجموعة وتركه فارغًا يحذفها. من 1 إلى 64 بايت في سطر واحد."
 
+msgctxt "studio.b758b3c7ed73"
+msgid "True-peak ceiling: off, or -20 to 0 dBTP. Off cuts at full scale."
+msgstr "سقف الذروة الحقيقية: معطّل أو من -20 إلى 0 dBTP. عند التعطيل يُقطع الصوت عند أقصى مستوى رقمي."
+
 msgctxt "studio.d43a38741444"
 msgid "True-peak ceiling: off, or -20 to 0 dBTP."
 msgstr "سقف الذروة الحقيقية: معطّل أو من -20 إلى 0 dBTP."
@@ -29129,6 +29967,50 @@ msgctxt "studio.c11f3ea10b53"
 msgid "Revert Grid"
 msgstr "استعادة الشبكة"
 
+msgctxt "studio.da72be6a7d97"
+msgid "On, waiting for the daemon's status"
+msgstr "قيد التشغيل، بانتظار حالة الخادم"
+
+msgctxt "studio.9e5e016553e8"
+msgid "Unavailable: the daemon was started without --live-lan-listen"
+msgstr "غير متاح: بدأ الخادم من دون ‎--live-lan-listen"
+
+msgctxt "studio.7789a12cd596"
+msgid "LIVE, {taken} of {places} viewers"
+msgstr "بث مباشر، {taken} من {places} مشاهدين"
+
+msgctxt "studio.b14ee93540e0"
+msgid ", full"
+msgstr "، ممتلئ"
+
+msgctxt "studio.ecc299487cd6"
+msgid ", {rate} Mbit/s (measured)"
+msgstr "، {rate} Mbit/s (قياس فعلي)"
+
+msgctxt "studio.7a9ceff9b8bd"
+msgid "All {places} places taken: {full} Mbit/s, {seat} each (calculated)"
+msgstr "عند شغل كل الأماكن ({places}): ‏{full} Mbit/s، و{seat} لكل مشاهد (محسوب)"
+
+msgctxt "studio.98e9cf229327"
+msgid ", {n} was turned away"
+msgid_plural ", {n} were turned away"
+msgstr[0] "، لم يُرفض أحد ({n})"
+msgstr[1] "، لم يجد مشاهد واحد مكانًا ({n})"
+msgstr[2] "، لم يجد مشاهدان مكانًا ({n})"
+msgstr[3] "، لم يجد {n} مشاهدين مكانًا"
+msgstr[4] "، لم يجد {n} مشاهدًا مكانًا"
+msgstr[5] "، لم يجد {n} مشاهد مكانًا"
+
+msgctxt "studio.59fc98c2d488"
+msgid "{n} viewer missed pictures"
+msgid_plural "{n} viewers missed pictures"
+msgstr[0] "لم تفت صور أي مشاهد ({n})"
+msgstr[1] "فاتت صور مشاهدًا واحدًا ({n})"
+msgstr[2] "فاتت صور مشاهدَين ({n})"
+msgstr[3] "فاتت صور {n} مشاهدين"
+msgstr[4] "فاتت صور {n} مشاهدًا"
+msgstr[5] "فاتت صور {n} مشاهد"
+
 msgctxt "studio.ef12909382f0.3f890e"
 msgid "Keep My Changes"
 msgstr "الاحتفاظ بتغييراتي"
@@ -29409,9 +30291,9 @@ msgctxt "studio.a9b9c65ca257"
 msgid "Chooses this layer."
 msgstr "يختار هذه الطبقة."
 
-msgctxt "studio.3a3ea8b9835c"
-msgid "Camera preset {n}"
-msgstr "إعداد الكاميرا المسبق {n}"
+msgctxt "studio.5a77121109af"
+msgid "Set camera preset {n}"
+msgstr "إعداد مسبق لكاميرا الاستوديو الافتراضي {n}"
 
 msgctxt "studio.f1aef0883c2a"
 msgid "Chooses this preset. The camera does not move."
@@ -32632,6 +33514,10 @@ msgstr "لا توجد ملاحظات لهذه الشريحة."
 msgctxt "studio.0ce77abe6de2"
 msgid "The changed file is not on air: {why}"
 msgstr "الملف المعدّل ليس على الهواء: {why}"
+
+msgctxt "studio.0a7e453a3b36"
+msgid "A page turn of a script, cue or shortcut came too late and was dropped."
+msgstr "وصل تقليب صفحة من برنامج نصي أو إشارة أو اختصار متأخرًا جدًا فأُهمل."
 
 msgctxt "studio.bfb549220c60"
 msgid "Previous slide"
@@ -37024,3 +37910,71 @@ msgstr "الصوت فقط: الصورة على المزيج {n}. {why}"
 msgctxt "studio.3ad297a427a7"
 msgid "Sound and Program cells. {why}"
 msgstr "الصوت وخلايا البرنامج. {why}"
+
+msgctxt "studio.1aec9a678096"
+msgid "Action safe"
+msgstr "منطقة الحركة الآمنة"
+
+msgctxt "studio.16f7fab20b6c"
+msgid "Title safe"
+msgstr "منطقة العناوين الآمنة"
+
+msgctxt "studio.5509dc678c23"
+msgid "Boxes"
+msgstr "المربعات"
+
+msgctxt "studio.5e78f64d9d61"
+msgid "Guide boxes in percent"
+msgstr "مربعات الأدلّة بالنسبة المئوية"
+
+msgctxt "studio.51d0dc5f4e92"
+msgid "X,Y,WIDTH,HEIGHT in percent, up to 8 with a space between, such as 25,20,50,60.5."
+msgstr "X,Y,WIDTH,HEIGHT بالنسبة المئوية، حتى 8 مربعات تفصل بينها مسافة، مثل 25,20,50,60.5."
+
+msgctxt "studio.e08ea4a1a714"
+msgid "Set Guides"
+msgstr "تطبيق الأدلّة"
+
+msgctxt "studio.782012a0345e"
+msgid "Revert Guides"
+msgstr "استعادة الأدلّة"
+
+msgctxt "studio.0abc2898105e"
+msgid "A box is X,Y,WIDTH,HEIGHT in percent, inside the picture"
+msgstr "المربع هو X,Y,WIDTH,HEIGHT بالنسبة المئوية داخل الصورة"
+
+msgctxt "studio.82ed753aff11"
+msgid "One box is there twice"
+msgstr "يوجد مربع مكرر"
+
+msgctxt "studio.735743f94736"
+msgid "At most 8 boxes"
+msgstr "8 مربعات على الأكثر"
+
+msgctxt "studio.81ad1247adb6"
+msgid "Changed in another session. Set replaces that."
+msgstr "غُيّرت في جلسة أخرى. التطبيق يستبدلها."
+
+msgctxt "studio.c4f0e49939c8"
+msgid "Clean outputs never show them."
+msgstr "لا تظهر أبدًا في المخارج النظيفة."
+
+msgctxt "studio.80e3e4334c9c"
+msgid "Not set yet."
+msgstr "لم تُطبّق بعد."
+
+msgctxt "studio.fff4d1e9a80b"
+msgid "A guide box is empty, outside the picture or there twice."
+msgstr "أحد مربعات الأدلّة فارغ أو خارج الصورة أو مكرر."
+
+msgctxt "studio.2288393f9d6e"
+msgid "These guides are already set."
+msgstr "هذه الأدلّة مطبّقة بالفعل."
+
+msgctxt "cli.cdebc54c5e44"
+msgid "Guides set replaces all of them, also what another operator has just set. With --expect-revision N it is"
+msgstr "يستبدل Guides set كل خطوط الإرشاد، حتى ما ضبطه مشغّل آخر للتو. ومع --expect-revision N"
+
+msgctxt "cli.725ed2e1a36a"
+msgid "refused if the show has changed since revision N of guides list."
+msgstr "يُرفض الأمر إذا تغيّر العرض منذ المراجعة N التي أظهرها guides list."

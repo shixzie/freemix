@@ -1,0 +1,61 @@
+namespace freemix.live_replay
+
+/// Three seconds at 10 fps of a file that a recorder made of `input`.
+priv fn rx_recording(input: u64) -> freemix.replay.RecordingRef {
+    freemix.replay.RecordingRef {
+        segment: freemix.replay.SegmentId { value: 0 }, input, session: "20261224-100000-1-1", reel: "CAM${input}", path: "/iso/cam${input}.mp4"
+        volume: 1, file: input, file_high: 0, codec: "avc1", width: 8, height: 8, fps_num: 10, fps_den: 1
+        zero_ns: 0, zero_timecode: 0, start: 0, end: 30, bytes: 100
+    }
+}
+
+/// Second 1 to 2 of inputs 1 and 2 as event 1. All of it is decoded, except frame `broken` of input 2.
+priv fn rx_event(mut w: Worker, broken: Option<u64>) needs { std.sys.Fs } fails { freemix.replay_io.ReplayIoError } {
+    let first = freemix.replay.recorded_camera(1) ?? cam(1)
+    let second = freemix.replay.recorded_camera(2) ?? cam(2)
+    w.store.capture_recorded([rx_recording(1), rx_recording(2)], freemix.replay.ReplayEvent {
+        id: freemix.replay.EventId { value: 1 }, name: "goal", timeline: freemix.replay.TimelineRange { start_ns: 1_000_000_000, end_ns: 2_000_000_000 }
+        angles: [first, second], preferred_angle: first, tags: [], note: "", folders: []
+    })?
+    for r in w.store.state.recordings.clone() {
+        for frame in 0..30u64 {
+            if r.input == 2 && broken == .Some(frame) { w.store.undecodable(r.segment, frame, 0) }
+            else { w.store.deliver(freemix.replay_io.DecodedFrame { segment: r.segment, frame, rgba: Vec.filled(256, 90u8), audio: Vec.filled(9_600, 0.25f32) }, []) }
+        }
+    }
+}
+
+test "reel sound: a chosen sound that cannot be decoded fails the export with the event and the way out" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } { provide { PaperSinks, freemix.live_sink.Volume.Unavailable } {
+        let run = 0u64
+        for mode in [freemix.replay.VariableSpeedAudio.Mute, .Resample, .PitchCorrect] {
+            // The last one is broken before the event begins, where nothing is read.
+            for (broken, chosen) in [(Option<u64>.Some(15), true), (.Some(15), false), (.None, true), (.Some(8), true)] {
+                run += 1
+                let dir = "/sound-${run}"
+                let c = test_config(dir)
+                c.export.audio.variable_speed = mode
+                std.sys.Fs.make_dir_all(c.export_dir)?
+                provide { ReplayDesk.Live(c.clone()) } {
+                    let w = mount_worker(c)?
+                    rx_event(mut w, broken)?
+                    let reel = reel_of(1)?
+                    reel.clips[0].angle = freemix.replay.recorded_camera(1) ?? cam(1)
+                    if chosen { reel.sound = .Some(.Input { input: 2 }) }
+                    w.store.submit_export(freemix.replay.ExportJobId { value: 1 }, "${dir}/out/a.mp4", reel)?
+                    turns(mut w, 50)
+                    let state = told_state(mut w)
+                    let status = reel_status(wiring(dir), server_id(), 8, .None).exports[0].clone()
+                    if chosen && broken == .Some(15) {
+                        assert state == .Failed(.SoundUnreadable { event: freemix.replay.EventId { value: 1 }, input: 2 })
+                        assert status.failure == .Some("event 1 has no sound of input 2: turn that clip's sound off, or take the reel's sound from the angle")
+                        assert !there("${dir}/out/a.mp4") && !there("${dir}/out/a.mp4.replay-1.partial")
+                        // It is saved as it was told.
+                        assert freemix.replay_io.mount_replay(c.store)?.store.state.exports.jobs[0].state == state
+                    } else { assert state == .Completed && status.failure.is_none() }
+                    stop_worker(mut w)?
+                }
+            }
+        }
+    } }
+}

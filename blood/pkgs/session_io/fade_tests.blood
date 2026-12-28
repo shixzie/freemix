@@ -1,0 +1,110 @@
+namespace freemix.session_io
+
+// Who has a fader while a vMix fade of it waits for the disk.
+
+/// The demo show, which also answers for its mixer. `VmixRig` alone does not.
+priv layer FdShow: freemix.ingress.Editors, freemix.ingress.Authority needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let core: std.sync.Mutex<freemix.control.ControlCore> = freemix.control.control_default_state()
+
+    fn handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest) -> freemix.ingress.HandshakeReply
+        fails { freemix.ingress.AuthorityError } { freemix.control.control_handshake(core, caller, req) }
+    fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult
+        fails { freemix.ingress.AuthorityError } { freemix.control.control_submit(core, caller, cmd)? }
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } { freemix.control.control_snapshot(core) }
+    fn events_page(after_revision: u64, max_batches: u64) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
+        freemix.control.control_events_page(core, after_revision, max_batches)
+    }
+
+    fn mixer_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.MixerDeskRequest)
+        -> Option<freemix.protocol.MixerDeskMessage> { core.with { c => freemix.control.editor_mixer(c, caller, request) } }
+    fn scene_layout(_caller: freemix.ingress.CallerContext, _request: freemix.protocol.SceneLayoutRequest)
+        -> Option<freemix.protocol.SceneLayoutMessage> { .None }
+    fn title_desk(_caller: freemix.ingress.CallerContext, _request: freemix.protocol.TitleDeskRequest)
+        -> Option<freemix.protocol.TitleDeskMessage> { .None }
+    fn cue_desk(_caller: freemix.ingress.CallerContext, _request: freemix.protocol.CueDeskRequest)
+        -> Option<freemix.protocol.CueDeskMessage> { .None }
+    fn page_desk(_caller: freemix.ingress.CallerContext, _request: freemix.protocol.PagedPageRequest)
+        -> Option<Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult>> { .None }
+    fn web_desk(_caller: freemix.ingress.CallerContext, _message: freemix.protocol.ClientMessage, _now_ms: u64)
+        -> freemix.ingress.WebDeskAnswer { .Missing }
+}
+
+/// The gain of the first input.
+priv fn fd_gain() -> i32 needs { freemix.ingress.Authority, freemix.ingress.Editors, freemix.server.ProductionHost }
+    fails { freemix.ingress.AuthorityError } {
+    let desks = freemix.api.VmixDesks {}
+    desks.refresh(caller(.Operator), freemix.ingress.Authority.snapshot()?, false)
+    if desks.mixer is .Some(mixer) {
+        for row in mixer.strips { if row.input == pt_input(1) { return row.gain_millidb } }
+    }
+    assert false
+    0
+}
+
+/// The listener has its turn, and then the disk does all that waits. Each time the next step of a fade is due.
+priv fn fd_turns(mut now: u64, count: u64) needs { PtDisk, SessionIo } {
+    for _ in 0..count {
+        now += 45
+        let _ = SessionIo.poll_once(now)
+        assert PtDisk.land(9) == 0
+    }
+}
+
+test "vmix fade: a newer fade does not take the older one's step, which waited for the disk, for somebody's hand" {
+    // `NoMediaHost` has no mixer to show, so `FdShow` goes inside.
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles, freemix.server.NoMediaHost } {
+        provide { FdShow } { provide { PtShow } { provide { ArShow } {
+            provide { freemix.server.SessionServer.Memory, SessionIo.Live(vmix_config(.Operator)) } {
+                let _ = SessionIo.open()?
+                let mixer = pt_meet()
+                let recorder = pt_meet()
+                PtDisk.slow(true)
+                VwWire.say(mixer, "FUNCTION SetVolumeFade Input=1&Value=0,1000\r\n")
+                let _ = SessionIo.poll_once(1)
+                assert vw_text(mixer) == PT_OK && PtDisk.waits() == 1 && PtDisk.land(1) == 0
+                // A function that waits for a recorder. Those that come after it do not begin at once.
+                ArLog.recorder(true)
+                VwWire.say(recorder, "FUNCTION Cut\r\n")
+                let _ = SessionIo.poll_once(2)
+                assert vw_text(recorder) == "" && PtDisk.waits() == 0
+                VwWire.say(mixer, "FUNCTION SetVolumeFade Input=1&Value=50,1000\r\n")
+                let _ = SessionIo.poll_once(60)
+                // The older fade has made another step before the newer one begins.
+                assert vw_text(mixer) == "" && PtDisk.waits() == 1
+                let found = fd_gain()?
+                let _ = SessionIo.poll_once(61)
+                assert vw_text(mixer) == PT_OK && PtDisk.waits() == 1 && fd_gain()? == found
+                assert PtDisk.land(1) == 0 && fd_gain()? != found
+                let now: u64 = 61
+                fd_turns(mut now, 30)
+                assert fd_gain()? == freemix.api.vmix_level_to_millidb(50.0) && vw_text(recorder) == ""
+                SessionIo.close()
+            }
+        } } }
+    }
+}
+
+test "vmix fade: a fade whose first step has to wait leaves the fader to whoever has moved it since" {
+    // `NoMediaHost` has no mixer to show, so `FdShow` goes inside.
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles, freemix.server.NoMediaHost } {
+        provide { FdShow } { provide { PtShow } {
+            provide { freemix.server.SessionServer.Memory, SessionIo.Live(vmix_config(.Operator)) } {
+                let _ = SessionIo.open()?
+                let mixer = pt_meet()
+                PtDisk.slow(true)
+                PtDisk.other("before", .SelectPreview { input: pt_input(3) })
+                VwWire.say(mixer, "FUNCTION SetVolumeFade Input=1&Value=0,1000\r\n")
+                let _ = SessionIo.poll_once(1)
+                PtDisk.other("hand", .Mixer { operation: .Strip { input: pt_input(1), change: .Gain { gain_millidb: -6_000 } } })
+                assert vw_text(mixer) == "" && PtDisk.land(1) == 1
+                // It begins, and its first step waits for the hand.
+                let _ = SessionIo.poll_once(2)
+                assert vw_text(mixer) == PT_OK && PtDisk.waits() == 1 && PtDisk.land(1) == 0 && fd_gain()? == -6_000
+                let now: u64 = 2
+                fd_turns(mut now, 30)
+                assert fd_gain()? == -6_000 && PtDisk.carried() == 2
+                SessionIo.close()
+            }
+        } }
+    }
+}

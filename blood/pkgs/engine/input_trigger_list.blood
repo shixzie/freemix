@@ -1,0 +1,97 @@
+namespace freemix.engine
+
+// Time marks on a media list, for trigger rules (IN-006, IN-027).
+//
+// A list has no transport of its own in the show: its reader reports the place
+// in the active item each frame. Marks count within that item, from its
+// mark-in, in frames of the show. So a rule fires in every item that reaches
+// its mark, and each time an item plays again.
+//
+// Another item, a restart and a new pass all give the list a new cue, which is
+// a new starting point. A mark that the old item had not reached is not made
+// up for, with one exception: an item that gives way by itself has ended, so
+// its marks before the end fire then, once. This is where a mark fires that
+// lies inside the transition to the next item, or in a part that the file
+// claims and does not have. An item without a known length has no marks before
+// its end.
+//
+// What a rule does belongs to the item that it fired for. When the list has
+// left that item, by itself or by a command, a Next, Previous or Restart of the
+// same list comes too late: it would skip or repeat the item that has just
+// begun. So it is left out, and the rule's other steps are done. A script and
+// what a cue does after a wait are not followed: they act as they are written.
+
+/// A reader reports from the first frame of an item. A first report further in
+/// than this comes from one that was lost before anyone looked.
+priv const TRIGGER_LIST_START_FRAMES: u64 = 30
+
+/// The reader rounds its times down to milliseconds. The nearest frame is the
+/// one it meant.
+priv fn trigger_list_frames(ms: u64, rate: freemix.types.FrameRate) -> u64 {
+    let unit = rate.den.saturating_mul(1_000)
+    if unit == 0 { return 0 }
+    ms.saturating_mul(rate.num).saturating_add(unit / 2) / unit
+}
+
+priv fn trigger_list_clip(slot: ShowMediaList, rate: freemix.types.FrameRate) -> TriggerClip {
+    let out = TriggerClip {
+        input: slot.input, cue: slot.cue_generation, active: slot.playing && !slot.ended, ended: slot.ended,
+        loops: 0, elapsed: 0, length: 0, complete: false, list: true, placed: false, gave_way: slot.gave_way,
+    }
+    let .Some(at) = slot.timing else { return out }
+    if !slot.provider || at.cue != slot.cue_generation || at.item != slot.list.active || at.cycle != slot.list.cycle { return out }
+    out.placed = true
+    out.elapsed = trigger_list_frames(at.position_ms, rate)
+    if at.duration_ms is .Some(whole) {
+        out.length = trigger_list_frames(whole, rate)
+        out.complete = true
+    }
+    out
+}
+
+/// An item as it was when the list went on without it.
+priv fn trigger_list_over(before: TriggerClip) -> TriggerClip {
+    let out = before
+    out.over = true
+    out
+}
+
+/// The list, if it has left the item with this cue.
+priv fn list_left(show: ShowState, item: Option<(freemix.types.InputId, u64)>) -> Option<freemix.types.InputId> {
+    let .Some(at) = item else { return .None }
+    let .Some(i) = show.media_list_index(at.0) else { return .None }
+    if show.media_lists[i].cue_generation == at.1 { .None } else { .Some(at.0) }
+}
+
+/// Whether nothing is left to do of a shortcut that a rule fired for this item.
+pub fn shortcut_left_to_list(show: ShowState, shortcut: u64, item: Option<(freemix.types.InputId, u64)>) -> bool {
+    let .Some(list) = list_left(show, item) else { return false }
+    let .Some(i) = show.shortcut_index(shortcut) else { return false }
+    let .Actions { actions } = show.shortcuts[i].action else { return false }
+    if !show.shortcuts[i].enabled || actions.is_empty() { return false }
+    actions.all { action => action is .Media { input, operation } && (input is .Selected || input.fixed() == .Some(list)) &&
+        operation is .Next | .Previous | .Restart }
+}
+
+/// The same item before and after a frame. A reader that recovers says nothing
+/// for a while: the item is where it was, and its marks do not come again. The
+/// length may be known only after the first pictures, and then holds for them.
+priv fn trigger_list_step(before: TriggerClip, after: TriggerClip) -> (TriggerClip, TriggerClip) {
+    let was = before
+    let seen = after
+    if !after.placed {
+        seen.elapsed = before.elapsed
+        seen.placed = before.placed
+    } else if !before.placed && after.elapsed > TRIGGER_LIST_START_FRAMES {
+        // Where it was found is the starting point, and nothing before it counts.
+        was.elapsed = after.elapsed
+    }
+    if after.complete {
+        was.length = after.length
+        was.complete = true
+    } else {
+        seen.length = before.length
+        seen.complete = before.complete
+    }
+    (was, seen)
+}

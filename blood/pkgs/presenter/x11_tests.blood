@@ -1,0 +1,670 @@
+namespace freemix.presenter
+
+// Without an X server: the scaling, the board between the show and the worker,
+// and the worker against a small server written here, which can stop reading.
+// x11_server_tests.blood has the real one.
+
+priv fn xt_raster(frame: freemix.types.RawVideo, scaling: freemix.types.OutputScaling, w: u64, h: u64) -> Vec<u8> {
+    // A buffer that another picture used: every bar must come out black.
+    let out: Vec<u8> = Vec.filled(w * h * 4, 77u8)
+    if x11_raster(frame, scaling, w, h, mut out) { out } else { [] }
+}
+
+/// Red, green and blue of a pixel in the server's order.
+priv fn xt_at(data: [u8], w: u64, x: u64, y: u64) -> (u8, u8, u8) {
+    let at = (y * w + x) * 4
+    (data[at + 2], data[at + 1], data[at])
+}
+
+test "x11 pictures: all four scalings place a picture as macOS does, exact to the pixel" {
+    let red = (255u8, 0u8, 0u8)
+    let blue = (0u8, 0u8, 255u8)
+    let black = (0u8, 0u8, 0u8)
+    // 16 x 8 in 32 x 32: twice as large with 8 rows of black above and below.
+    let fit = xt_raster(halves(), .Fit, 32, 32)
+    for x in 0..32u64 {
+        assert xt_at(fit, 32, x, 0) == black && xt_at(fit, 32, x, 7) == black && xt_at(fit, 32, x, 8) == red && xt_at(fit, 32, x, 14) == red
+        assert xt_at(fit, 32, x, 17) == blue && xt_at(fit, 32, x, 23) == blue && xt_at(fit, 32, x, 24) == black && xt_at(fit, 32, x, 31) == black
+    }
+    // Only the two rows at the edge between the colours are mixed.
+    assert xt_at(fit, 32, 5, 15) == (191u8, 0u8, 64u8) && xt_at(fit, 32, 5, 16) == (64u8, 0u8, 191u8)
+    let stretch = xt_raster(halves(), .Stretch, 32, 32)
+    assert xt_at(stretch, 32, 0, 0) == red && xt_at(stretch, 32, 31, 13) == red && xt_at(stretch, 32, 0, 18) == blue && xt_at(stretch, 32, 31, 31) == blue
+    let fill = xt_raster(halves(), .Fill, 32, 32)
+    assert xt_at(fill, 32, 0, 0) == red && xt_at(fill, 32, 31, 13) == red && xt_at(fill, 32, 0, 18) == blue && xt_at(fill, 32, 31, 31) == blue
+    let exact = xt_raster(halves(), .OneToOne, 32, 32)
+    for y in 0..32u64 {
+        for x in 0..32u64 {
+            let want = if x < 8 || x >= 24 || y < 12 || y >= 20 { black } else if y < 16 { red } else { blue }
+            assert xt_at(exact, 32, x, y) == want
+        }
+    }
+}
+
+priv fn xt_noise(w: u64, h: u64, seed: u64) -> freemix.types.RawVideo {
+    let data: Vec<u8> = []
+    let state = seed
+    for _ in 0..w * h * 4 {
+        state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+        data.push((state / 65_536 % 256).to_u8())
+    }
+    picture(w, h, data)
+}
+
+test "x11 pictures: a picture of the window's size is copied exactly, also when it is larger or off the centre" {
+    let frame = xt_noise(9, 7, 3)
+    for scaling in [freemix.types.OutputScaling.Fit, .Fill, .Stretch, .OneToOne] {
+        let out = xt_raster(frame, scaling, 9, 7)
+        for i in 0..63u64 { assert xt_at(out, 9, i % 9, i / 9) == (frame.data[i * 4], frame.data[i * 4 + 1], frame.data[i * 4 + 2]) }
+    }
+    // One to one in a smaller window: its middle.
+    let part = xt_raster(frame, .OneToOne, 5, 3)
+    for i in 0..15u64 {
+        let from = ((i / 5 + 2) * 9 + i % 5 + 2) * 4
+        assert xt_at(part, 5, i % 5, i / 5) == (frame.data[from], frame.data[from + 1], frame.data[from + 2])
+    }
+    assert xt_raster(picture(0, 0, []), .Fit, 5, 3).is_empty()
+}
+
+test "x11 pictures: scaling agrees with the plain formula, keeps an even colour and reads nothing outside" (seed: u64, mut t: std.Tape) {
+    for round in 0..4u64 {
+        let (w, h) = (t.uint_span(1, 11), t.uint_span(1, 9))
+        let (ow, oh) = (t.uint_span(1, 14), t.uint_span(1, 12))
+        let scaling = [freemix.types.OutputScaling.Fit, .Fill, .Stretch, .OneToOne][round % 4]
+        let frame = xt_noise(w, h, seed % 1_000 + round)
+        let out = xt_raster(frame, scaling, ow, oh)
+        assert out.len() == ow * oh * 4
+        let .Some(at) = freemix.video.output_scaling_viewport(scaling, w, h, ow, oh) else { assert false; return }
+        for y in 0..oh {
+            for x in 0..ow {
+                let (px, py) = (x.to_i64() - at.x, y.to_i64() - at.y)
+                let (r, g, b) = xt_at(out, ow, x, y)
+                if px < 0 || py < 0 || px >= at.width.to_i64() || py >= at.height.to_i64() { assert r == 0 && g == 0 && b == 0; continue }
+                for (channel, got) in [(0u64, r), (1, g), (2, b)] {
+                    let want = xt_formula(frame, at.width, at.height, px.to_u64(), py.to_u64(), channel)
+                    // Two roundings of the weights to 1/256 and two of the sums.
+                    assert (got.to_f64() - want).abs() <= 6.0
+                }
+            }
+        }
+        let even = picture(w, h, Vec.filled(w * h * 4, 201u8))
+        let flat = xt_raster(even, .Stretch, ow, oh)
+        for i in 0..ow * oh { assert xt_at(flat, ow, i % ow, i / ow) == (201u8, 201u8, 201u8) }
+    }
+}
+
+priv fn xt_shares(source: u64, placed: u64, at: u64) -> Vec<f64> {
+    let scale = source.to_f64() / placed.to_f64()
+    let radius = if scale > 1.0 { scale } else { 1.0 }
+    let out: Vec<f64> = []
+    let sum = 0.0
+    for i in 0..source {
+        let away = (i.to_f64() + 0.5 - (at.to_f64() + 0.5) * scale).abs() / radius
+        out.push(if away < 1.0 { 1.0 - away } else { 0.0 })
+        sum += out[i]
+    }
+    for i in 0..source { out[i] = out[i] / sum }
+    out
+}
+
+priv fn xt_formula(frame: freemix.types.RawVideo, w: u64, h: u64, x: u64, y: u64, channel: u64) -> f64 {
+    let d = frame.format.dims
+    let across = xt_shares(d.width, w, x)
+    let down = xt_shares(d.height, h, y)
+    let sum = 0.0
+    for sy in 0..d.height {
+        for sx in 0..d.width { sum += down[sy] * across[sx] * frame.data[(sy * d.width + sx) * 4 + channel].to_f64() }
+    }
+    sum
+}
+
+priv fn xt_place(id: str, x: i64) -> freemix.io.ActiveDisplay {
+    freemix.io.ActiveDisplay { id: freemix.io.DisplayId { value: id.clone() }, name: id.clone(), x, y: 0,
+        mode: freemix.io.DisplayMode.new(1920, 1080, 60_000), mode_fallback: false, hdr: .Sdr }
+}
+
+test "x11 board: the newest picture replaces an unsent one, and a new display never gets an old one" {
+    if !std.os.linux() { return }
+    provide { freemix.devices.PipewireSys, FakeDesk.Memory } { provide { X11Desk.Live(true), Stage.Fake } { provide { Stage.X11(true) } {
+        let one = picture(1, 1, [1, 2, 3, 4])
+        let two = picture(1, 1, [5, 6, 7, 8])
+        assert (try Stage.displays()) is .Err(.InventoryFailed)
+        assert error_of(try Stage.attach(0, xt_place("a", 0))) == .Some(.WindowFailed)
+        assert error_of(try Stage.paint(0, one, .Fit)) == .Some(.NotAttached)
+        X11Desk.report(.Up([screen("a", 0), screen("b", 1920)]))
+        assert Stage.displays()?.len() == 2
+        Stage.attach(0, xt_place("a", 0))?
+        Stage.attach(1, xt_place("b", 1920))?
+        Stage.paint(0, one, .Fit)?
+        Stage.paint(0, two, .Fill)?
+        // Busy: it stays on the board. Free: the newest, once.
+        let held = X11Desk.orders([false, true])
+        assert held.pictures[0].is_none() && held.pictures[1].is_none() && held.targets[1] is .Some(d) && d.value == "b"
+        let taken = X11Desk.orders([true, true])
+        assert taken.pictures[0] is .Some(p) && p.frame == two && p.scaling == .Fill
+        assert X11Desk.orders([true, true]).pictures[0].is_none()
+        // Another display, another source or a detached output: what waited is gone.
+        Stage.paint(0, one, .Fit)?
+        Stage.attach(0, xt_place("b", 1920))?
+        let moved = X11Desk.orders([true, true])
+        assert moved.pictures[0].is_none() && moved.blanks[0] && moved.targets[0] is .Some(e) && e.value == "b"
+        Stage.paint(0, one, .Fit)?
+        Stage.blank(0)
+        let black = X11Desk.orders([true, true])
+        assert black.pictures[0].is_none() && black.blanks[0] && !X11Desk.orders([true, true]).blanks[0]
+        Stage.paint(0, one, .Fit)?
+        Stage.detach(0)
+        assert X11Desk.orders([true, true]).targets[0].is_none()
+        assert error_of(try Stage.paint(0, one, .Fit)) == .Some(.NotAttached)
+        // Pictures that never leave are reported, and the newest is still kept.
+        let faults = 0u64
+        for _ in 0..40 { if (try Stage.paint(1, one, .Fit)).is_err() { faults += 1 } }
+        assert faults == 10 && X11Desk.orders([true, true]).pictures[1].is_some()
+        Stage.paint(1, two, .Fit)?
+        // What the server has drawn is counted, not what the show has offered.
+        assert Stage.landed(1) == .Some(0)
+        X11Desk.confirm(1, 2)
+        X11Desk.confirm(1, 1)
+        assert Stage.landed(1) == .Some(3) && Stage.landed(0) == .Some(0)
+        // No key ends the show, and nothing of this reached the stage below.
+        assert !Stage.pump()
+        Stage.end()
+        assert X11Desk.orders([true, true]).targets[1].is_none() && FakeDesk.log().is_empty()
+        X11Desk.finish()
+        assert X11Desk.finished()
+    } } }
+}
+
+test "x11 stage: off, every call goes to the stage below" {
+    provide { FakeDesk.Memory, X11Desk.Off } { provide { Stage.Fake } { provide { Stage.X11(false) } {
+        FakeDesk.edit(.Plug(screen("a", 0)))
+        FakeDesk.edit(.Escape)
+        Stage.begin()?
+        assert Stage.displays()?.len() == 1 && Stage.pump() && Stage.landed(0).is_none()
+        Stage.attach(0, xt_place("a", 0))?
+        Stage.paint(0, picture(1, 1, [1, 2, 3, 4]), .Fit)?
+        Stage.blank(0)
+        Stage.detach(0)
+        Stage.end()
+        assert FakeDesk.log() == ["begin", "attach 0 a", "paint 0", "blank 0", "detach 0", "end"].to_vec()
+    } } }
+}
+
+test "x11 seat: without a usable DISPLAY the reason is named" {
+    for (value, want) in [("", X11Trouble.NoDisplay), ("studio:0", X11Trouble.NotLocal), (":x", X11Trouble.NotLocal)] {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("DISPLAY", value.clone())])?) } {
+            assert (try x11_seat()) is .Err(why) && why == want && !why.message().is_empty()
+        }
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("DISPLAY", ":3.1"), ("HOME", "/home/op")])?) } {
+        assert x11_seat()? == X11Seat { path: "/tmp/.X11-unix/X3", display: 3, screen: 1, authority: "/home/op/.Xauthority" }
+    }
+}
+
+// ---- A small X server. The test's own task is both the show and this server.
+
+priv struct XwMonitor { name: str, x: i64, y: i64, width: u64, height: u64 }
+priv struct XwWindow { id: u32, x: i64, y: i64, width: u64, height: u64, shown: bool, pixels: Vec<u8> }
+
+priv struct XwServer {
+    listener: i32
+    port: Option<freemix.devices.PipewirePort> = .None
+    inbox: Vec<u8> = []
+    outbox: Vec<u8> = []
+    greeted: bool = false
+    sequence: u64 = 0
+    monitors: Vec<XwMonitor> = []
+    windows: Vec<XwWindow> = []
+    /// A window came to another place with a picture in it.
+    stale: bool = false
+    /// Windows that were put above all others again.
+    raises: u64 = 0
+}
+
+priv fn xw_greeting() -> Vec<u8> {
+    let b: Vec<u8> = [1, 0, 11, 0, 0, 0, 0, 0]
+    for word in [1u32, 0x20_0000, 0x1f_ffff, 256] { b.push_u32_le(word) }
+    b.push_u16_le(0)
+    b.push_u16_le(65535)
+    b.push_bytes([1, 1, 0, 0, 32, 32, 8, 255, 0, 0, 0, 0])
+    b.push_bytes([24, 32, 32, 0, 0, 0, 0, 0])
+    for word in [0x50fu32, 0x20, 0xff_ffff, 0, 0] { b.push_u32_le(word) }
+    for side in [1600u16, 600, 400, 150, 1, 1] { b.push_u16_le(side) }
+    b.push_u32_le(0x21)
+    b.push_bytes([0, 0, 24, 1, 24, 0, 1, 0, 0, 0, 0, 0])
+    for word in [0x21u32, 0x100_0804, 0xff_0000, 0xff00, 0xff, 0] { b.push_u32_le(word) }
+    b.put_u16_le(6, ((b.len() - 8) / 4).to_u16())
+    b
+}
+
+priv fn XwServer.accept(mut s: XwServer) needs { std.sys.Unix, freemix.devices.PipewireSys } fails { std.sys.IoError, freemix.devices.PipewireSysError } {
+    let listener = std.os.from_raw(s.listener)
+    let got = try std.sys.Unix.accept(listener)
+    let _ = std.os.into_raw(move listener)
+    let fd: std.os.Fd = match move got { .Ok(fd) => fd, .Err(e) => fail e }
+    s.port = .Some(freemix.devices.pipewire_port(std.os.into_raw(move fd))?)
+    s.inbox.clear()
+    s.outbox.clear()
+    s.windows.clear()
+    s.greeted = false
+    s.sequence = 0
+}
+
+priv fn XwServer.hang_up(mut s: XwServer) needs { freemix.devices.PipewireSys } {
+    if s.port is .Some(p) { let port = p; port.shut() }
+    s.port = .None
+}
+
+priv fn XwServer.reply(mut s: XwServer, detail: u8, head: [u32], data: [u8]) {
+    let b: Vec<u8> = [1, detail]
+    b.push_u16_le((s.sequence % 65_536).to_u16())
+    b.push_u32_le((data.len() / 4).to_u32())
+    for word in head { b.push_u32_le(word) }
+    while b.len() < 32 { b.push(0) }
+    s.outbox.push_bytes(b)
+    s.outbox.push_bytes(data)
+}
+
+priv fn xw_signed(v: u16) -> i64 { if v >= 32_768 { v.to_i64() - 65_536 } else { v.to_i64() } }
+
+priv fn XwServer.find(s: XwServer, id: u32) -> u64 {
+    for i in 0..s.windows.len() { if s.windows[i].id == id { return i } }
+    s.windows.len()
+}
+
+priv fn XwServer.event(mut s: XwServer, kind: u8, id: u32) {
+    let b: Vec<u8> = Vec.filled(32, 0u8)
+    b[0] = kind
+    b.put_u32_le(4, id)
+    b.put_u32_le(8, id)
+    s.outbox.push_bytes(b)
+}
+
+/// As another client can: the window at `x` is gone, and what still comes for it is an error.
+priv fn XwServer.close(mut s: XwServer, x: i64) {
+    for i in 0..s.windows.len() {
+        if s.windows[i].x != x { continue }
+        let id = s.windows[i].id
+        let _ = s.windows.try_remove(i)
+        s.event(18, id)
+        s.event(17, id)
+        return
+    }
+}
+
+priv fn XwServer.id_at(s: XwServer, x: i64) -> u32 {
+    for w in s.windows { if w.x == x { return w.id } }
+    0
+}
+
+priv fn XwServer.request(mut s: XwServer, b: [u8]) {
+    s.sequence += 1
+    let id = if b.len() >= 8 { std.bytes.load_u32_le(b, 4) } else { 0 }
+    let w = s.find(id)
+    if w == s.windows.len() && (b[0] == 4 || b[0] == 8 || b[0] == 12 || b[0] == 61 || b[0] == 72) {
+        // BadDrawable or BadWindow.
+        let error: Vec<u8> = Vec.filled(32, 0u8)
+        error[0] = 0
+        error[1] = if b[0] == 72 { 9 } else { 3 }
+        error.put_u16_le(2, (s.sequence % 65_536).to_u16())
+        error.put_u32_le(4, id)
+        s.outbox.push_bytes(error)
+        return
+    }
+    match b[0] {
+        98 => s.reply(0, [if b[8] == 'R' { 89u32 << 16 | 140 << 8 | 1 } else { 0 }], []),
+        16 => s.reply(0, [77], []),
+        43 => s.reply(0, [], []),
+        17 => {
+            let name = s.monitors[(id - 300).to_u64()].name.clone()
+            let text = std.bytes.of_str(name)
+            while text.len() % 4 != 0 { text.push(0) }
+            s.reply(0, [name.len().to_u32()], text)
+        },
+        140 => match b[1] {
+            0 => s.reply(0, [1, 5], []),
+            25 => s.reply(0, [1, 1, 0, 0], []),
+            42 => {
+                let data: Vec<u8> = []
+                for i in 0..s.monitors.len() {
+                    data.push_u32_le(300 + i.to_u32())
+                    data.push_u32_le(0)
+                    for v in [s.monitors[i].x.to_u64(), s.monitors[i].y.to_u64(), s.monitors[i].width, s.monitors[i].height] { data.push_u16_le(v.to_u16()) }
+                    data.push_u32_le(0)
+                    data.push_u32_le(0)
+                }
+                s.reply(0, [1, s.monitors.len().to_u32(), 0], data)
+            },
+            _ => (),
+        },
+        1 => {
+            let (width, height) = (std.bytes.load_u16_le(b, 16).to_u64(), std.bytes.load_u16_le(b, 18).to_u64())
+            s.windows.push(XwWindow { id, x: xw_signed(std.bytes.load_u16_le(b, 12)), y: xw_signed(std.bytes.load_u16_le(b, 14)), width, height,
+                shown: false, pixels: Vec.zeroed_u8(width * height * 4) })
+        },
+        4 => if w < s.windows.len() { let _ = s.windows.try_remove(w) },
+        8 => if w < s.windows.len() { s.windows[w].shown = true },
+        12 => if b[8] == 0x40 { s.raises += 1 } else if w < s.windows.len() && b[8] & 15 == 15 {
+            let x = xw_signed(std.bytes.load_u16_le(b, 12))
+            if x != s.windows[w].x && s.windows[w].pixels[0..3] != [0u8, 0, 0] { s.stale = true }
+            s.windows[w].x = x
+            s.windows[w].width = std.bytes.load_u16_le(b, 20).to_u64()
+            s.windows[w].height = std.bytes.load_u16_le(b, 24).to_u64()
+            s.windows[w].pixels = Vec.zeroed_u8(s.windows[w].width * s.windows[w].height * 4)
+        },
+        61 => if w < s.windows.len() { s.windows[w].pixels = Vec.zeroed_u8(s.windows[w].pixels.len()) },
+        72 => if w < s.windows.len() {
+            let from = std.bytes.load_u16_le(b, 18).to_u64() * s.windows[w].width * 4
+            s.windows[w].pixels.copy_from_slice(from, b, 24, b.len() - 24)
+        },
+        _ => (),
+    }
+}
+
+/// Reads and answers what is there now.
+priv fn XwServer.step(mut s: XwServer) needs { freemix.devices.PipewireSys } {
+    let .Some(port) = s.port else { return }
+    let fds: Vec<i32> = []
+    for _ in 0..64 { if (try port.receive(mut s.inbox, mut fds)).is_err() { break } }
+    if !s.greeted && s.inbox.len() >= 12 {
+        s.greeted = true
+        s.inbox.consume(12)
+        s.outbox.push_bytes(xw_greeting())
+    }
+    while s.greeted && s.inbox.len() >= 4 {
+        let size = std.bytes.load_u16_le(s.inbox, 2).to_u64() * 4
+        if s.inbox.len() < size { break }
+        let one = s.inbox[0..size].to_vec()
+        s.inbox.consume(size)
+        s.request(one)
+    }
+    while !s.outbox.is_empty() {
+        let n = port.send(s.outbox, []) catch { _ => break }
+        s.outbox.consume(n)
+    }
+}
+
+priv fn XwServer.lights(s: XwServer, x: i64) -> Option<(u8, u8, u8)> {
+    for w in s.windows { if w.shown && w.x == x { return .Some(xt_at(w.pixels, w.width, 0, 0)) } }
+    .None
+}
+
+/// Serves until the window at `x` shows that colour everywhere, or has gone for `.None`.
+priv fn XwServer.until(mut s: XwServer, x: i64, want: Option<(u8, u8, u8)>) -> bool needs { freemix.devices.PipewireSys, std.sys.Clock } {
+    for _ in 0..4_000 {
+        s.step()
+        if s.lights(x) == want {
+            for w in s.windows { if w.x == x { return w.pixels[w.pixels.len() - 4..] == w.pixels[0..4] } }
+            return want.is_none()
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+priv fn XwServer.connected(mut s: XwServer) -> bool needs { X11Desk, freemix.devices.PipewireSys, std.sys.Clock } {
+    for _ in 0..4_000 {
+        s.step()
+        if X11Desk.link() is .Up(_) { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+priv fn xt_colour(w: u64, h: u64, r: u8, g: u8, b: u8) -> freemix.types.RawVideo {
+    let data: Vec<u8> = []
+    for _ in 0..w * h { data.push_bytes([r, g, b, 255]) }
+    picture(w, h, data)
+}
+
+priv fn xt_pair() -> Vec<XwMonitor> {
+    [XwMonitor { name: "LEFT", x: 0, y: 0, width: 80, height: 60 }, XwMonitor { name: "RIGHT", x: 80, y: 0, width: 64, height: 48 }]
+}
+
+priv fn XwServer.changed(mut s: XwServer) {
+    // RRScreenChangeNotify.
+    s.outbox.push(89)
+    for _ in 1..32 { s.outbox.push(0) }
+}
+
+/// The step that went wrong, or nothing.
+priv fn xt_follow(mut s: XwServer) -> str
+    needs { Presenter, X11Desk, std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock }
+    fails { std.sys.IoError, freemix.devices.PipewireSysError, PresenterError } {
+    let black = Option.Some((0u8, 0u8, 0u8))
+    s.accept()?
+    if !s.connected() { return "no connection" }
+    Presenter.start([program_on(0), program_on(1)])?
+    let _ = Presenter.poll(0)
+    let routes = Presenter.routes()
+    if routes.len() != 2 || routes[0].width != 80 || routes[1].height != 48 { return "routes" }
+    if !s.until(0, black) || !s.until(80, black) { return "black windows" }
+    Presenter.present(0, .Program, xt_colour(80, 60, 200, 10, 20))?
+    if !s.until(0, .Some((200u8, 10u8, 20u8))) { return "first picture" }
+    // Smaller than the window: scaled.
+    Presenter.present(1, .Program, xt_colour(32, 24, 10, 20, 200))?
+    if !s.until(80, .Some((10u8, 20u8, 200u8))) { return "scaled picture" }
+    Presenter.present(0, .Program, xt_colour(80, 60, 10, 200, 20))?
+    if !s.until(0, .Some((10u8, 200u8, 20u8))) || s.lights(80) != .Some((10u8, 20u8, 200u8)) { return "cut on one output" }
+    Presenter.blank(0, .Program)
+    if !s.until(0, black) { return "blank" }
+    // The second monitor is unplugged: its window goes at once, before the presenter knows.
+    let _ = s.monitors.try_remove(1)
+    s.changed()
+    if !s.until(80, .None) { return "unplugged" }
+    let _ = Presenter.poll(600)
+    let lost = Presenter.status()
+    if lost.outputs[1].health != .Waiting || lost.outputs[0].health != .Blank || lost.error.is_some() { return "state while unplugged" }
+    // It comes back at another place, by its name.
+    s.monitors.push(XwMonitor { name: "RIGHT", x: 100, y: 0, width: 64, height: 48 })
+    s.changed()
+    for _ in 0..2_000 { if X11Desk.link() is .Up(d) && d.len() == 2 { break }; s.step(); std.sys.Clock.sleep(std.time.millis(2)) }
+    let _ = Presenter.poll(1_200)
+    if !s.until(100, black) { return "plugged in again" }
+    Presenter.present(1, .Program, xt_colour(64, 48, 1, 2, 3))?
+    if !s.until(100, .Some((1u8, 2u8, 3u8))) { return "picture after the return" }
+    // Another program closes the first window: it opens again at once, and the second one is never touched.
+    let other = s.id_at(100)
+    let old = s.id_at(0)
+    s.close(0)
+    if !s.until(0, black) || s.id_at(0) == old { return "a closed window" }
+    if s.id_at(100) != other || s.lights(100) != .Some((1u8, 2u8, 3u8)) { return "the output beside a closed window" }
+    Presenter.present(0, .Program, xt_colour(80, 60, 9, 8, 7))?
+    if !s.until(0, .Some((9u8, 8u8, 7u8))) { return "picture in the window that opened again" }
+    let calm = Presenter.poll(1_800)
+    if calm.stop_requested || !calm.changes.is_empty() || X11Desk.link() is .Down(_) { return "a closed window changes the show" }
+    // The server ends the connection as a whole, as xkill has it do: both windows are there again before the
+    // presenter looks.
+    s.hang_up()
+    s.accept()?
+    // Nothing is answered yet, so a loss that was reported still stands here.
+    if X11Desk.link() is .Down(_) { return "the outputs were given up before the server was dialled again" }
+    if !s.until(0, black) || !s.until(100, black) { return "windows after the connection was ended" }
+    if X11Desk.link() is .Down(_) { return "an ended connection counts as a lost server" }
+    // An output that goes to another display is black before it moves.
+    Presenter.present(0, .Program, xt_colour(80, 60, 5, 6, 7))?
+    if !s.until(0, .Some((5u8, 6u8, 7u8))) { return "picture on the new connection" }
+    Presenter.revoke(1)?
+    if !s.until(100, .None) || !X11Desk.aim(0, freemix.io.DisplayId { value: "x11:RIGHT" }) || !s.until(100, black) { return "another display" }
+    if s.stale { return "an old picture on another display" }
+    if Presenter.status().outputs[0].frames != 4 { return "confirmed pictures: ${Presenter.status().outputs[0].frames}" }
+    Presenter.shutdown()
+    if !s.until(0, .None) || !s.until(100, .None) { return "windows left behind" }
+    ""
+}
+
+/// The server stops reading for good, with a picture under way that fills every buffer.
+priv fn xt_stall(mut s: XwServer) -> str
+    needs { Presenter, X11Desk, std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock }
+    fails { std.sys.IoError, freemix.devices.PipewireSysError, PresenterError } {
+    s.accept()?
+    if !s.connected() { return "no connection" }
+    Presenter.start([program_on(0)])?
+    let _ = Presenter.poll(0)
+    let red = xt_colour(1600, 600, 200, 0, 0)
+    Presenter.present(0, .Program, red)?
+    if !s.until(0, .Some((200u8, 0u8, 0u8))) { return "first picture" }
+    for _ in 0..500 { if Presenter.status().outputs[0].frames == 1 { break }; s.step(); std.sys.Clock.sleep(std.time.millis(2)) }
+    let confirmed = Presenter.status().outputs[0].frames
+    let times: Vec<u64> = []
+    let faults = 0u64
+    for i in 0..120u64 {
+        let began = std.sys.Clock.now()
+        if (try Presenter.present(0, .Program, red)).is_err() { faults += 1 }
+        let _ = Presenter.poll(1 + i)
+        times.push(std.sys.Clock.now() - began)
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+    // The show copies the picture, four megabytes, and waits for nothing. The worker's shortest wait is 250 ms. Other
+    // programs of the machine may take the processor away from a few calls, not from one in ten.
+    times.sort()
+    if times[107] > 20_000_000 || times[119] > 250_000_000 { return "the show waited ${times[107] / 1_000_000} and ${times[119] / 1_000_000} ms" }
+    if confirmed != 1 || Presenter.status().outputs[0].frames != 1 { return "pictures counted that nobody saw" }
+    if faults < 60 || Presenter.status().outputs[0].health != .Faulted(.ImageFailed) { return "an output that stands still is called healthy (${faults})" }
+    for _ in 0..4_000 { if X11Desk.link() is .Down(_) { break }; std.sys.Clock.sleep(std.time.millis(5)) }
+    if X11Desk.link() != .Down(.NoAnswer) { return "a silent server is not given up" }
+    let _ = Presenter.poll(1_000)
+    if Presenter.status().error != .Some(.InventoryFailed) || Presenter.status().outputs[0].health != .Waiting { return "state after the loss" }
+    // Another server at the same place, with the same monitor.
+    s.hang_up()
+    s.accept()?
+    if !s.connected() { return "no second connection" }
+    let _ = Presenter.poll(2_000)
+    Presenter.present(0, .Program, xt_colour(1600, 600, 0, 200, 0))?
+    if !s.until(0, .Some((0u8, 200u8, 0u8))) { return "picture on the new server" }
+    if Presenter.status().outputs[0].health != .Live { return "health on the new server" }
+    ""
+}
+
+/// The server does not admit us.
+/// Everything the worker sent has arrived, so its socket has room for more. Then a window comes over the output.
+priv fn xt_cover(mut s: XwServer) -> str
+    needs { Presenter, X11Desk, std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock }
+    fails { std.sys.IoError, freemix.devices.PipewireSysError, PresenterError } {
+    s.accept()?
+    if !s.connected() { return "no connection" }
+    Presenter.start([program_on(0)])?
+    let _ = Presenter.poll(0)
+    Presenter.present(0, .Program, xt_colour(80, 60, 200, 0, 0))?
+    if !s.until(0, .Some((200u8, 0u8, 0u8))) { return "first picture" }
+    // VisibilityNotify: partly covered.
+    let event: Vec<u8> = Vec.filled(32, 0u8)
+    event[0] = 15
+    event.put_u32_le(4, s.id_at(0))
+    event[8] = 1
+    s.outbox.push_bytes(event)
+    for _ in 0..1_000 { if s.raises > 0 { break }; s.step(); std.sys.Clock.sleep(std.time.millis(2)) }
+    if s.raises == 0 { return "a covered output is not raised" }
+    // From here on the server stands still. It is given up after five seconds, and the question before them.
+    for _ in 0..2_000 { if X11Desk.link() is .Down(_) { break }; std.sys.Clock.sleep(std.time.millis(5)) }
+    if X11Desk.link() != .Down(.NoAnswer) { return "a silent server under a covered output is not given up" }
+    ""
+}
+
+priv fn xt_refuse(mut s: XwServer) -> str
+    needs { Presenter, X11Desk, std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock }
+    fails { std.sys.IoError, freemix.devices.PipewireSysError, PresenterError } {
+    s.accept()?
+    if s.port is .Some(port) { let _ = port.send([0u8, 0, 11, 0, 0, 0, 0, 0], [])? }
+    if (try x11_ready()) != .Err(.Refused) { return "a refusal is not named" }
+    if (try Presenter.inventory()) != .Err(.InventoryFailed) { return "inventory without a server" }
+    ""
+}
+
+priv enum XtStory { Follow, Stall, Cover, Refuse }
+
+priv fn xt_tell(story: XtStory, mut s: XwServer) -> str
+    needs { Presenter, X11Desk, std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock }
+    fails { std.sys.IoError, freemix.devices.PipewireSysError, PresenterError } {
+    match story {
+        .Follow => xt_follow(mut s)?,
+        .Stall => xt_stall(mut s)?,
+        .Cover => xt_cover(mut s)?,
+        .Refuse => xt_refuse(mut s)?,
+    }
+}
+
+priv fn xt_run(story: XtStory, monitors: Vec<XwMonitor>) -> str
+    needs { freemix.devices.PipewireSys, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks, std.test.Asserts }
+    fails { std.sys.IoError } {
+    // Not in the test's own directory: a socket's name has room for 107 bytes.
+    let path = "/tmp/fmx11-${std.sys.Clock.now()}"
+    defer { let _ = try std.sys.Fs.remove(path) }
+    provide { FakeDesk.Memory } {
+        provide { X11Desk.Live(true), Stage.Fake } { provide { Stage.X11(true) } { provide { DirectPresenter } {
+            let s = XwServer { listener: std.os.into_raw(std.sys.Unix.listen(path, 4)?), monitors: monitors.clone() }
+            let seat = X11Seat { path: path.clone(), display: 0, screen: 0, authority: "${path}.none" }
+            let wrong = ""
+            scope {
+                let worker = fork { x11_stage_worker(seat) }
+                let told: Option<str> = try xt_tell(story, mut s)
+                wrong = told ?? "a call failed"
+                X11Desk.finish()
+                std.tasks.Task.join_ok(move worker)
+            }
+            s.hang_up()
+            freemix.devices.pipewire_close(s.listener)
+            wrong
+        } } }
+    }
+}
+
+/// What the worker told the log.
+priv fn xt_said() -> str needs { std.sys.Stdio.CaptureControl } { std.sys.Stdio.CaptureControl.stderr_text() ?? "" }
+
+test "x11 output: pictures, cuts, black, an unplugged monitor and closed windows leave the other output alone" {
+    if !std.os.linux() { return }
+    provide { freemix.devices.PipewireSys, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Unix.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        std.test.assert_eq("the step that failed", xt_run(.Follow, xt_pair())?, "")
+        let log = xt_said()
+        assert log.contains("another program closed the window of display output 1; it opens again") && !log.contains("output 2")
+        assert log.contains("lost: the X11 server ended the connection") && log.contains("the display outputs are back")
+    }
+}
+
+test "x11 output: a server that stops reading never holds the show, is reported, and is found again" {
+    if !std.os.linux() { return }
+    provide { freemix.devices.PipewireSys, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Unix.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        std.test.assert_eq("the step that failed", xt_run(.Stall, [XwMonitor { name: "WALL", x: 0, y: 0, width: 1600, height: 600 }])?, "")
+        assert xt_said().contains("lost: the X11 server does not answer")
+    }
+}
+
+test "x11 output: a server that falls silent under a covered output is given up as fast as any other" {
+    if !std.os.linux() { return }
+    provide { freemix.devices.PipewireSys, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Unix.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        std.test.assert_eq("the step that failed", xt_run(.Cover, [XwMonitor { name: "WALL", x: 0, y: 0, width: 80, height: 60 }])?, "")
+        assert xt_said().contains("lost: the X11 server does not answer")
+    }
+}
+
+test "x11 output: a server that refuses this user is named as the reason" {
+    if !std.os.linux() { return }
+    provide { freemix.devices.PipewireSys, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Unix.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        std.test.assert_eq("the step that failed", xt_run(.Refuse, [])?, "")
+        // The daemon says it at the start.
+        assert xt_said().is_empty()
+    }
+}
+
+test "x11 pictures: every size from one pixel up has weights of 256 and keeps an even colour" {
+    for source in [1u64, 2, 3, 5, 719, 720, 1080, 1920, 2160, 3840] {
+        for placed in 1..141u64 {
+            let axis = raster_axis(source, placed, 0, placed)
+            for i in 0..placed {
+                let sum = 0u64
+                for k in 0..axis.taps { sum += axis.weights[i * axis.taps + k] }
+                assert sum == 256 && axis.first[i] + axis.taps <= source
+            }
+        }
+    }
+    // Sizes that a rounding of each share by itself could not serve.
+    for (w, h, ow, oh) in [(8u64, 1080u64, 8u64, 3u64), (8, 1080, 8, 11), (3840, 4, 16, 4), (3840, 2, 39, 1), (1920, 2, 5, 2), (2, 2160, 2, 9)] {
+        let out = xt_raster(picture(w, h, Vec.filled(w * h * 4, 201u8)), .Stretch, ow, oh)
+        for i in 0..ow * oh { assert xt_at(out, ow, i % ow, i / ow) == (201u8, 201u8, 201u8) }
+    }
+    // Black bars in the memory of an earlier picture, without new memory.
+    let out: Vec<u8> = Vec.filled(40 * 10 * 4, 77u8)
+    assert x11_raster(picture(1, 1, [9, 9, 9, 255]), .Fit, 40, 10, mut out)
+    for i in 0..400u64 { assert xt_at(out, 40, i % 40, i / 40) == (if i % 40 < 15 || i % 40 >= 25 { (0u8, 0u8, 0u8) } else { (9u8, 9u8, 9u8) }) }
+}

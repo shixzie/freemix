@@ -49,9 +49,13 @@ pub struct CoercionPolicy {
     pub rounding: NumberRounding
     pub empty_string_is_missing: bool
     pub max_text_bytes: u64
+    /// Unicode characters of a text, as everywhere else that takes title texts.
+    pub max_text_chars: u64 = DEFAULT_COERCION_MAX_TEXT_CHARS
 }
 
-pub const DEFAULT_COERCION_MAX_TEXT_BYTES: u64 = 4096
+/// Room for the longest text in characters of four bytes.
+pub const DEFAULT_COERCION_MAX_TEXT_BYTES: u64 = 16_384
+pub const DEFAULT_COERCION_MAX_TEXT_CHARS: u64 = 4_096
 
 pub fn CoercionPolicy.default() -> CoercionPolicy {
     CoercionPolicy {
@@ -71,6 +75,7 @@ pub enum CoercionError {
     EmptyImageReference
     ControlCharacter
     TextTooLong { limit: u64, actual: u64 }
+    TooManyCharacters { limit: u64, actual: u64 }
 }
 
 pub fn CoercionError.message(e: CoercionError) -> str {
@@ -83,6 +88,7 @@ pub fn CoercionError.message(e: CoercionError) -> str {
         .EmptyImageReference => "image reference is empty"
         .ControlCharacter => "image reference contains a control character"
         .TextTooLong { limit, actual } => "text is ${actual} bytes; limit is ${limit}"
+        .TooManyCharacters { limit, actual } => "text has ${actual} characters; limit is ${limit}"
     }
 }
 
@@ -100,6 +106,14 @@ fn title_check_length(text: str, policy: CoercionPolicy) -> () fails { CoercionE
     if text.len() > policy.max_text_bytes {
         fail CoercionError.TextTooLong { limit: policy.max_text_bytes, actual: text.len() }
     }
+}
+
+fn title_check_text(text: str, policy: CoercionPolicy) -> () fails { CoercionError } {
+    title_check_length(text.clone(), policy)?
+    if text.len() <= policy.max_text_chars { return }
+    let chars: u64 = 0
+    for _c: u32 in text.chars() { chars += 1 }
+    if chars > policy.max_text_chars { fail CoercionError.TooManyCharacters { limit: policy.max_text_chars, actual: chars } }
 }
 
 fn signed_from_magnitude(magnitude: u64, negative: bool) -> i64 fails { CoercionError } {
@@ -214,7 +228,7 @@ pub fn coerce_title_value(value: DataValue, kind: TitleFieldKind, policy: Coerci
                 }
                 _ => { fail CoercionError.Unsupported { kind, actual: value.value_type() } }
             }
-            title_check_length(text.clone(), policy)?
+            title_check_text(text.clone(), policy)?
             .Text(text)
         }
         .Number => {
@@ -349,6 +363,8 @@ pub enum TitleFieldStatus {
     Transform(TransformError)
     Coercion(CoercionError)
     Rule(TitleRuleError)
+    /// The value is wrong, so the fallback was taken.
+    Replaced(TitleRuleError)
 }
 
 pub fn TitleFieldStatus.is_error(s: TitleFieldStatus) -> bool {
@@ -369,6 +385,7 @@ pub fn TitleFieldStatus.message(s: TitleFieldStatus) -> str {
         .Transform(e) => TransformError.message(e)
         .Coercion(e) => CoercionError.message(e)
         .Rule(e) => e.message()
+        .Replaced(e) => "fallback: ${e.message()}"
     }
 }
 
@@ -434,7 +451,7 @@ pub const TITLE_MAX_TRANSFORMS_PER_BINDING: u64 = 16
 
 fn validate_fallback_value(fallback: TitleFieldValue, policy: CoercionPolicy) -> () fails { CoercionError } {
     match fallback {
-        .Text(text) => title_check_length(text.clone(), policy)?
+        .Text(text) => title_check_text(text.clone(), policy)?
         .Image(reference) => {
             let coerced = coerce_title_value(.String(reference.clone()), .Image, policy)?
             let _ = coerced
@@ -490,6 +507,7 @@ pub fn TitleMapper.new(raw_bindings: Vec<TitleFieldBinding>, policy: CoercionPol
 }
 
 priv fn map_title_binding(binding: TitleFieldBinding, row: DataValue, policy: CoercionPolicy) -> (Option<TitleFieldValue>, TitleFieldStatus) {
+    if binding.rule is .Some(rule) && rule.hide is .Some(hide) { return hide_answer(hide, binding.source, row) }
     let chain_has_fallback = has_fallback(binding.transforms.clone())
     let extracted: DataValue = try {
         DataPath.extract(binding.source.clone(), row.clone())?
@@ -557,6 +575,9 @@ pub fn TitleMapper.map_row(mapper: TitleMapper, row: DataValue) -> TitleMappingR
                         }
                         .None => if binding.required { TitleFieldStatus.Missing } else { TitleFieldStatus.Omitted }
                     }
+                } else if status is .Rule(error) && binding.rule is .Some(rule) && rule.writes_text() && binding.fallback is .Some(fallback) {
+                    values.insert(binding.field.clone(), fallback.clone())
+                    TitleFieldStatus.Replaced(error)
                 } else {
                     status
                 }

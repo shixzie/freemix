@@ -101,9 +101,14 @@ pub struct SurfaceStats {
     pub stale: u64 = 0
     /// Echoes, motor travel, and moves of a fader that nobody touched.
     pub suppressed: u64 = 0
-    /// Presses over the limit or too old, pulls of a T-bar that waited too
-    /// long or for another Preview, and events that found no room.
+    /// Events that found no room, and T-bars that a late movement passed
+    /// without taking hold.
     pub dropped: u64 = 0
+    /// Presses of buttons over the limit or too old.
+    pub dropped_presses: u64 = 0
+    /// Pulls of a T-bar that began nothing, because they waited too long or
+    /// for another Preview.
+    pub dropped_pulls: u64 = 0
     /// The show has no such strip or bus.
     pub unknown: u64 = 0
     pub refused: u64 = 0
@@ -190,8 +195,8 @@ priv struct SurfaceFaderState {
 @derive(Copy)
 priv struct SurfaceButtonState {
     down: bool = false
-    /// The message its lamp was sent, which some devices repeat back.
-    echo: Option<(bool, u64)> = .None
+    /// Until when its lamp, which was lit, may come back as a press.
+    echo_ms: u64 = 0
 }
 
 priv struct SurfaceDeviceState {
@@ -238,6 +243,12 @@ priv fn surface_reader(layout: SurfaceLayout, device: u64) -> SurfaceDeviceState
     SurfaceDeviceState { parser: MidiParser.default_parser(), decoder }
 }
 
+priv fn surface_bar_states(count: u64) -> Vec<SurfaceBarState> {
+    let bars: Vec<SurfaceBarState> = []
+    for _ in 0..count { bars.push(SurfaceBarState {}) }
+    bars
+}
+
 /// `layout` must come from `parse_surface`.
 pub fn SurfaceDesk.new(layout: SurfaceLayout) -> SurfaceDesk fails { CoalesceError, FeedbackError } {
     let router = FeedbackRouter.new()
@@ -273,8 +284,7 @@ pub fn SurfaceDesk.new(layout: SurfaceLayout) -> SurfaceDesk fails { CoalesceErr
     }
     let devices: Vec<SurfaceDeviceState> = []
     for i in 0..layout.devices.len() { devices.push(surface_reader(layout, i)) }
-    let bars: Vec<SurfaceBarState> = []
-    for _ in 0..layout.bars.len() { bars.push(SurfaceBarState {}) }
+    let bars = surface_bar_states(layout.bars.len())
     SurfaceDesk {
         layout: layout.clone(), devices, bars, queue, router, air, signs, follows_tally, audio,
         faders: Vec.filled(layout.faders.len(), SurfaceFaderState {}), buttons: Vec.filled(layout.buttons.len(), SurfaceButtonState {}),
@@ -336,22 +346,31 @@ priv fn surface_grab(mut d: SurfaceDesk, i: u64, on: bool) {
 }
 
 /// Whether a position is the operator's. A device may report the travel of
-/// its own motor, and that must never become a command.
-priv fn surface_moved_by_hand(state: SurfaceFaderState, row: SurfaceFaderRow, raw: u16, now_ms: u64) -> bool {
+/// its own motor, and that must never become a command. `since_ms` is as in
+/// `SurfaceDesk.receive_since`.
+priv fn surface_moved_by_hand(state: SurfaceFaderState, row: SurfaceFaderRow, raw: u16, since_ms: u64) -> bool {
     if row.touch.is_some() && !state.held { return false }
     if !row.motor || state.held { return true }
     if !state.primed { return false }
     let .Some(travel) = state.travel else { return true }
-    if now_ms >= travel.until_ms { return true }
+    if since_ms >= travel.until_ms { return true }
     let top = surface_top(row.control)
     let low = std.num.min(travel.from, travel.to)
     let high = std.num.max(travel.from, travel.to)
     !((raw >= low && raw <= high) || surface_near(raw, low, top) || surface_near(raw, high, top))
 }
 
-/// Queues the event if it is an operator's. Decided for each event, because
-/// merging a motor's report into an operator's move would hide the difference.
-priv fn surface_event(mut d: SurfaceDesk, device: u64, event: ControlEvent, now_ms: u64) {
+/// Whether this is the button's lamp, sent back. `since_ms` is as in
+/// `SurfaceDesk.receive_since`. Only a press can be one: a release that is taken
+/// for an echo leaves the button down, and its next press is lost.
+priv fn surface_lamp_echo(mut button: SurfaceButtonState, pressed: bool, since_ms: u64) -> bool {
+    if !pressed || since_ms >= button.echo_ms { return false }
+    button.echo_ms = 0
+    true
+}
+
+/// Takes the event if it is a T-bar fader's. Such a fader does nothing else.
+priv fn surface_bar_event(mut d: SurfaceDesk, device: u64, event: ControlEvent, now_ms: u64) -> bool {
     for i in 0..d.layout.bars.len() {
         if d.layout.bars[i].device != device || d.layout.bars[i].control != event.control { continue }
         if event.value is .Absolute { raw, .. } {
@@ -359,8 +378,14 @@ priv fn surface_event(mut d: SurfaceDesk, device: u64, event: ControlEvent, now_
             let top = surface_top(d.layout.bars[i].control)
             surface_bar_heard(mut d.bars[i], raw, top, now_ms)
         }
-        return
+        return true
     }
+    false
+}
+
+/// Queues the event if it is an operator's. Decided for each event, because
+/// merging a motor's report into an operator's move would hide the difference.
+priv fn surface_event(mut d: SurfaceDesk, device: u64, event: ControlEvent, since_ms: u64, now_ms: u64) {
     let wanted = false
     for i in 0..d.layout.faders.len() {
         let row = d.layout.faders[i]
@@ -376,7 +401,7 @@ priv fn surface_event(mut d: SurfaceDesk, device: u64, event: ControlEvent, now_
         if row.control != event.control { continue }
         let .Absolute { raw, .. } = event.value else { return }
         d.stats.events += 1
-        if !surface_moved_by_hand(d.faders[i], row, raw, now_ms) {
+        if !surface_moved_by_hand(d.faders[i], row, raw, since_ms) {
             d.stats.suppressed += 1
             return
         }
@@ -387,15 +412,12 @@ priv fn surface_event(mut d: SurfaceDesk, device: u64, event: ControlEvent, now_
     }
     if !wanted {
         for i in 0..d.layout.buttons.len() {
-            if d.layout.buttons[i].device != device || d.layout.buttons[i].control != event.control { continue }
+            // `SurfaceCameras` takes its own from the same bytes, without a frame's wait.
+            if d.layout.buttons[i].device != device || d.layout.buttons[i].control != event.control || d.layout.buttons[i].action is .Camera { .. } { continue }
             d.stats.events += 1
-            if d.buttons[i].echo is .Some((on, until_ms)) {
-                if now_ms >= until_ms { d.buttons[i].echo = .None }
-                else if on == surface_pressed(event.value) {
-                    d.buttons[i].echo = .None
-                    d.stats.suppressed += 1
-                    return
-                }
+            if surface_lamp_echo(mut d.buttons[i], surface_pressed(event.value), since_ms) {
+                d.stats.suppressed += 1
+                return
             }
             wanted = true
             break
@@ -415,13 +437,21 @@ priv fn surface_pressed(value: ControlValue) -> bool {
 
 /// Takes bytes read from one connection. False when that connection has ended.
 pub fn SurfaceDesk.receive(mut d: SurfaceDesk, device: u64, generation: u64, bytes: [u8], now_ms: u64) -> bool {
+    d.receive_since(device, generation, bytes, now_ms, now_ms)
+}
+
+/// The same for bytes that may have come at any time since `since_ms`, the last
+/// look at the devices. What the device itself sends back is judged by that
+/// time, because it may have waited for as long. The operator's moves are as
+/// old as `now_ms`.
+pub fn SurfaceDesk.receive_since(mut d: SurfaceDesk, device: u64, generation: u64, bytes: [u8], since_ms: u64, now_ms: u64) -> bool {
     if device >= d.devices.len() || d.devices[device].generation != .Some(generation) {
         d.stats.stale = d.stats.stale.saturating_add(bytes.len())
         return false
     }
     for item in d.devices[device].parser.feed(bytes) {
         let .Ok(message) = item else { continue }
-        if d.devices[device].decoder.decode(message) is .Some(event) { surface_event(mut d, device, event, now_ms) }
+        if d.devices[device].decoder.decode(message) is .Some(event) && !surface_bar_event(mut d, device, event, now_ms) { surface_event(mut d, device, event, since_ms, now_ms) }
     }
     true
 }
@@ -466,6 +496,10 @@ priv fn surface_bar_orders(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64, l
             d.bars[i].dropped = false
             d.stats.dropped += 1
         }
+        if d.bars[i].stale {
+            d.bars[i].stale = false
+            d.stats.dropped_pulls += 1
+        }
     }
     out
 }
@@ -491,11 +525,7 @@ pub fn SurfaceDesk.unended(mut d: SurfaceDesk) -> Vec<u8> {
     out
 }
 
-/// What the operator did since the last frame: at most one level for each
-/// fader, and a limited number of levels and presses. A level that finds no
-/// place keeps its newest value for the next frame. With `late` set, presses
-/// are discarded because they waited too long.
-pub fn SurfaceDesk.orders(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64, late: bool) -> Vec<SurfaceOrder> {
+priv fn surface_follow_show(mut d: SurfaceDesk, view: SurfaceView) {
     if !(d.show is .Some(id) && id == view.show) {
         // What was moved for one show must not reach another.
         if d.show.is_some() {
@@ -513,6 +543,14 @@ pub fn SurfaceDesk.orders(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64, la
         }
         d.show = .Some(view.show.clone())
     }
+}
+
+/// What the operator did since the last frame: at most one level for each
+/// fader, and a limited number of levels and presses. A level that finds no
+/// place keeps its newest value for the next frame. With `late` set, presses
+/// are discarded because they waited too long.
+pub fn SurfaceDesk.orders(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64, late: bool) -> Vec<SurfaceOrder> {
+    surface_follow_show(mut d, view)
     let bars = surface_bar_orders(mut d, view, now_ms, late)
     let out: Vec<SurfaceOrder> = []
     let presses: Vec<SurfaceOrder> = []
@@ -531,13 +569,14 @@ pub fn SurfaceDesk.orders(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64, la
             d.buttons[i].down = pressed
             if !edge { continue }
             if late || now_ms.saturating_sub(item.last_at_ms) > SURFACE_PRESS_MS || d.presses.len() >= SURFACE_PRESSES_PER_SECOND {
-                d.stats.dropped += 1
+                d.stats.dropped_presses += 1
                 continue
             }
             let operator = d.layout.devices[row.device].operator
             let command: SurfaceCommand = match row.action {
                 .Visual(_) => .Visual { button: i }
                 .Shortcut(shortcut) => .Shortcut { shortcut }
+                .Camera { .. } => continue
                 .Replay(action) => match surface_replay_press(mut d.decks, d.layout.devices[row.device].deck, action, view.replay, now_ms) {
                     .Order(command) => .Replay(command)
                     .Done => {
@@ -701,7 +740,7 @@ priv fn surface_expect(mut d: SurfaceDesk, message: FeedbackMessage, view: Surfa
         }
         if !same { continue }
         let on = if row.output is .MidiNote { .. } { bytes[2] > 0 } else { bytes[2] >= 64 }
-        d.buttons[i].echo = .Some((on, now_ms.saturating_add(SURFACE_ECHO_MS)))
+        if on { d.buttons[i].echo_ms = now_ms.saturating_add(SURFACE_ECHO_MS) }
     }
 }
 

@@ -639,6 +639,10 @@ pub struct TitleInput {
     /// `field_revision` as the data feed that fills this title last left it. A
     /// mapped field that is newer was edited by someone else since.
     @std.Json(omit_empty: true) pub fed_revision: Option<u64> = .None
+    /// The elements that a data feed hides now, in ascending order, and the name of its mapping. The design stays as it
+    /// is. Both are absent when nothing is hidden.
+    @std.Json(omit_empty: true) pub hidden: Vec<u64> = []
+    @std.Json(omit_empty: true) pub hidden_by: Option<str> = .None
 }
 
 /// Most bytes all title designs of a project may take together. The rest of

@@ -12,6 +12,7 @@ need_binary freemixd
 need_binary freemix-cli
 install_desktop dbus pipewire pipewire-pulse wireplumber pulseaudio-utils chromium libnss3-tools python3-numpy
 need ffmpeg ffprobe python3 parec pacat chromium certutil
+python3 -B tools/e2e/chromium_start.py --place || exit 77
 need_ffmpeg srt
 start_session
 STEREO=front-left,front-right

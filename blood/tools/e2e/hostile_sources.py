@@ -5,7 +5,7 @@ usage: hostile_sources.py        (FM_BIN, FM_WORK)
 The stream's own server is 127.0.0.1. A second server on 127.0.0.2 stands for a service of this computer or
 its network that no operator named: whatever reaches it was sent there by the stream.
 """
-import http.client, http.server, json, os, secrets, signal, socket, ssl, subprocess, sys, threading, time
+import base64, http.client, http.server, json, os, secrets, signal, socket, ssl, subprocess, sys, threading, time
 
 BIN, WORK = os.environ["FM_BIN"], os.environ["FM_WORK"]
 bad, asked, reached = [], [], []
@@ -74,8 +74,9 @@ OUTER = serve("127.0.0.1", outer)
 keys = {k: secrets.token_hex(32) for k in ("OPERATOR", "VIEWER")}
 
 
-def play(name, seconds, until=None, more=(), url=None, extra=None):
-    """A daemon whose input 4 is the playlist of this name, or the address `url`; the state of the input at the end."""
+def play(name, seconds, until=None, more=(), url=None, extra=None, also=None):
+    """A daemon whose input 4 is the playlist of this name, or the address `url`; the state of the input at the end.
+    `also` sees every whole status and may end it."""
     home, show = "%s/%s" % (WORK, name), "%s/%s.freemix" % (WORK, name)
     os.makedirs(home, exist_ok=True)
     env = {"PATH": os.environ["PATH"], "HOME": home, "FREEMIX_OPERATOR_TOKEN": keys["OPERATOR"], "FREEMIX_VIEWER_TOKEN": keys["VIEWER"]}
@@ -95,9 +96,11 @@ def play(name, seconds, until=None, more=(), url=None, extra=None):
         try:
             c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
             c.request("GET", "/api/media/status", headers={"Authorization": "Bearer " + keys["OPERATOR"]})
-            rows = json.loads(c.getresponse().read()).get("inputs") or []
+            whole = json.loads(c.getresponse().read())
+            rows = whole.get("inputs") or []
             c.close()
             state = ([r.get("state") for r in rows if str(r.get("id", r.get("input"))) == "4"] + [state])[0]
+            if also and also(whole): break
         except (OSError, ValueError, http.client.HTTPException): pass
         if until and state == until: break
         time.sleep(0.2)
@@ -137,11 +140,20 @@ FILM = open(WORK + "/film.ts", "rb").read()
 RATE = len(FILM) / 60
 
 
+def rtp(kind, n, ticks, body, last=False): return bytes([128, kind | (128 if last else 0)]) + (n & 65535).to_bytes(2, "big") + (int(ticks) & 0xffffffff).to_bytes(4, "big") + b"\0\0\0\7" + body
+
+
+# What a camera sends: the lines that describe its tracks, and each packet with its time and its track.
+TRACKS = "m=video 0 RTP/AVP 33\r\na=control:BASEtrack0\r\n"
+PACKETS = [(at / RATE, 0, rtp(33, n, at / RATE * 90000, FILM[at:at + 1316])) for n, at in enumerate(range(0, len(FILM), 1316))]
+
+
 class Rtsp:
     """A camera. `moves` maps a path to the address of a redirect; every other path plays the film over the connection, or by UDP when it is asked to.
     `lie` is the first line and the text of an answer that names 127.0.0.2 for FFmpeg's packets.
     With `tls` it speaks TLS alone and shows a certificate that nobody vouches for."""
-    def __init__(self, where, login=None, tls=None):
+    def __init__(self, where, login=None, tls=None, tracks=TRACKS, packets=None):
+        self.tracks, self.packets, self.links = tracks, packets or PACKETS, []
         self.tls, self.scheme, self.calls = tls, "rtsps" if tls else "rtsp", 0
         self.asked, self.moves, self.login, self.lie, self.flood, self.told = [], {}, login, None, False, []
         self.door = socket.create_server((where, 0)); self.port = self.door.getsockname()[1]
@@ -153,14 +165,14 @@ class Rtsp:
             threading.Thread(target=self.serve, args=(link, far[0]), daemon=True).start()
 
     def serve(self, link, far):
-        self.calls += 1
+        self.calls += 1; self.links.append(link)
         try:
             if self.tls: link = self.tls.wrap_socket(link, server_side=True)
             with link, link.makefile("rb") as lines: self.talk(link, lines, far)
         except (OSError, ValueError, IndexError): pass
 
     def talk(self, link, lines, far):
-        udp = None
+        udp, channels = {}, {}
         while True:
             line = lines.readline()
             if not line: return
@@ -176,38 +188,37 @@ class Rtsp:
             if verb == "OPTIONS": say("200 OK", "Public: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN")
             elif verb == "DESCRIBE":
                 base = self.scheme + "://%s:%d%s/" % (self.door.getsockname()[0], self.port, path)
-                say("200 OK", "Content-Base: " + base, "Content-Type: application/sdp", body="v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=x\r\nt=0 0\r\nm=video 0 RTP/AVP 33\r\na=control:%strack\r\n" % base)
+                say("200 OK", "Content-Base: " + base, "Content-Type: application/sdp", body="v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=x\r\nt=0 0\r\n" + self.tracks.replace("BASE", base))
             elif verb == "SETUP":
-                ask, first = head["transport"], "200 OK"
+                ask, first, k = head["transport"], "200 OK", int(path[-1])
+                if "interleaved=" in ask: channels[k] = int(ask.split("interleaved=")[1].split("-")[0])
                 if "/TCP" not in ask:
-                    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); udp.bind((self.door.getsockname()[0], 0)); udp.connect((far, int(ask.split("client_port=")[1].split("-")[0])))
-                    n = udp.getsockname()[1]; port = udp.getpeername()[1]; plain = ask; ask += ";server_port=%d-%d" % (n, n + 1)
+                    udp[k] = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); udp[k].bind((self.door.getsockname()[0], 0)); udp[k].connect((far, int(ask.split("client_port=")[1].split("-")[0])))
+                    n = udp[k].getsockname()[1]; plain = ask; ask += ";server_port=%d-%d" % (n, n + 1)
                     if self.lie:
-                        named = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); named.bind(("127.0.0.2", n))
+                        if k == 0: named = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); named.bind(("127.0.0.2", n))
                         first = self.lie[0]; ask = self.lie[1].replace("ASK", plain).replace("PORT", "%d-%d" % (n, n + 1))
                 say(first, "Session: 1", "Transport: " + ask)
             elif verb == "PLAY":
                 say("200 OK", "Session: 1")
                 if udp:
+                    port = udp[0].getpeername()[1]
                     # Whoever sends to a port that takes packets from the camera alone hears that nobody is there.
                     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as other:
                         other.bind(("127.0.0.2", 0)); other.connect(("127.0.0.1", port))
                         try: [(other.send(b"stranger" * 4), time.sleep(0.1)) for _ in range(3)]; self.told.append("stranger heard")
                         except ConnectionRefusedError: self.told.append("stranger refused")
                 if udp and self.lie:
-                    for which, s in (("here", udp), ("named", named)):
+                    for which, s in (("here", udp[0]), ("named", named)):
                         s.settimeout(0.3)
                         try: s.recv(2000); self.told.append(which)
                         except OSError: pass
-                    udp.settimeout(None)
-                began, at, n = time.monotonic(), 0, 0
-                while at < len(FILM):
-                    body = FILM[at:at + 1316]; when = at / RATE
-                    packet = bytes([128, 33]) + (n & 65535).to_bytes(2, "big") + int(when * 90000).to_bytes(4, "big") + b"\0\0\0\7" + body
-                    if udp: udp.send(packet)
-                    else: link.sendall(b"$\0" + len(packet).to_bytes(2, "big") + packet)
-                    at += 1316; n += 1
+                    udp[0].settimeout(None)
+                began = time.monotonic()
+                for when, k, packet in self.packets:
                     if (wait := began + when - time.monotonic()) > 0: time.sleep(wait)
+                    if udp: udp[k].send(packet)
+                    else: link.sendall(b"$" + bytes([channels.get(k, 2 * k)]) + len(packet).to_bytes(2, "big") + packet)
                 return
             else: say("200 OK", "Session: 1")
 
@@ -252,6 +263,71 @@ check("the login reaches the camera as Digest, and stands in no log", state == "
 seen = len(inside.asked)
 state, log = play("rtsp-away", 9, url=at(locked, "/away"), extra={"credential": "cam"}, more=("--network-secret", "cam=" + WORK + "/login", "--allow-stream-host", "127.0.0.2:%d" % inside.port))
 check("a server behind an RTSP redirect gets no login", len(inside.asked) > seen and not any(x[2] for x in inside.asked[seen:]), (state, inside.asked[seen:][:3]))
+
+# ---- --record-direct opens the camera a second time, with an FFmpeg of its own that stores the camera's own packets.
+# It keeps H.264 and AAC, which a real camera sends as two tracks.
+def two_tracks():
+    raw = lambda what, *how: subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", what, "-t", "60", *how, "pipe:1"], check=True, capture_output=True).stdout
+    film = raw("testsrc=size=320x180:rate=25", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "25", "-f", "h264")
+    parts, sets, out, n, picture = [p.rstrip(b"\0") for p in film.split(b"\0\0\1")[1:]], {}, [], 0, 0
+    for part in parts:
+        kind, shows = part[0] & 31, (part[0] & 31) in (1, 5)
+        if kind in (7, 8): sets[kind] = base64.b64encode(part).decode()
+        cuts = [part] if len(part) <= 1300 else [bytes([part[0] & 96 | 28, kind | (128 if at == 1 else 0) | (64 if at + 1300 >= len(part) else 0)]) + part[at:at + 1300] for at in range(1, len(part), 1300)]
+        for i, body in enumerate(cuts): out.append((picture / 25, 0, rtp(96, n, picture * 3600, body, shows and i + 1 == len(cuts)))); n += 1
+        picture += shows
+    sound, at, n = raw("sine=r=48000", "-ac", "1", "-c:a", "aac", "-f", "adts"), 0, 0
+    while at < len(sound):
+        size = (sound[at + 3] & 3) << 11 | sound[at + 4] << 3 | sound[at + 5] >> 5
+        body = sound[at + 7:at + size]
+        out.append((n * 1024 / 48000, 1, rtp(97, n, n * 1024, b"\0\x10" + (len(body) << 3).to_bytes(2, "big") + body, True))); at += size; n += 1
+    out.sort(key=lambda x: x[0])
+    return ("m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1;sprop-parameter-sets=%s,%s\r\na=control:BASEtrack0\r\n" % (sets[7], sets[8]) +
+            "m=audio 0 RTP/AVP 97\r\na=rtpmap:97 mpeg4-generic/48000/1\r\na=fmtp:97 streamtype=5;profile-level-id=1;mode=AAC-hbr;sizelength=13;indexlength=3;indexdeltalength=3;config=1188\r\na=control:BASEtrack1\r\n"), out
+
+
+tracks, packets = two_tracks()
+twice = Rtsp("127.0.0.1", tracks=tracks, packets=packets)
+
+
+def copied(name, seconds, enough, extra=None):
+    """The input and its direct recording: the state, the recording's last report, the pictures in its first file, the log."""
+    last = {}
+    def seen(whole): last.update((whole.get("direct") or [{}])[0]); return enough(last)
+    movie = WORK + "/" + name + ".mp4"
+    state, log = play(name, seconds, url=at(twice, "/cam"), extra=dict({"reconnect_attempts": 50}, **(extra or {})), more=("--record-direct", "4=" + movie), also=seen)
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", movie], capture_output=True, text=True)
+    return state, last, int(r.stdout.split()[0]) if r.returncode == 0 and r.stdout.split() else 0, log
+
+
+plays = lambda: len([x for x in twice.asked if x[0] == "PLAY"])
+some = lambda d: d.get("pictures", 0) >= 50
+state, d, kept, log = copied("direct", 40, some)
+check("a camera is recorded directly, over a connection of its own", kept >= 50 and plays() >= 2, (state, d, kept, twice.asked[-6:], log[-400:]))
+twice.told, before = [], plays()
+state, d, kept, log = copied("direct-udp", 40, some, {"transport": "RtspUdp"})
+check("a direct recording by UDP takes packets from that camera alone", kept >= 50 and plays() - before >= 2 and len(twice.told) >= 2 and "stranger heard" not in twice.told, (state, d, kept, twice.told, log[-400:]))
+twice.told, twice.lie = [], (OK, "ASK;server_port=PORT;source=127.0.0.2")
+state, d, kept, log = copied("direct-lie", 40, some, {"transport": "RtspUdp"})
+check("a camera cannot name another address for a direct recording's packets", kept >= 50 and twice.told.count("here") >= 2 and "named" not in twice.told, (state, d, kept, twice.told, log[-400:]))
+twice.lie = None
+
+
+def leave(d):
+    """Once the recording runs the camera hangs up and sends every later caller on. True 9 s later."""
+    if "since" not in moved and d.get("pictures", 0) >= 25:
+        moved["since"], moved["asked"], twice.moves = time.monotonic(), len(twice.asked), {"/cam": at(inside, "/later")}
+        for link in twice.links:
+            try: link.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+    return "since" in moved and time.monotonic() - moved["since"] > 9
+
+
+moved, seen = {}, len(inside.asked)
+# The input gives up at its first loss, so whoever asks the camera after that is the recording.
+state, d, kept, log = copied("direct-later", 50, leave, {"reconnect_attempts": 0})
+check("a camera that redirects later leads its direct recording nowhere", "since" in moved and d.get("reason") in ("source_lost", "source_ended") and len(twice.asked) > moved["asked"] and len(inside.asked) == seen and "kept from 127.0.0.2:%d" % inside.port in log,
+      (state, d, inside.asked[seen:][:4], log[-500:]))
 
 # ---- RTSP in TLS. FFmpeg follows the redirect, and the gate judges where to. Some FFmpegs are built without TLS.
 if TLS:

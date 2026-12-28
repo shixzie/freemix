@@ -301,9 +301,30 @@ Rules that hold the control part together:
 4. The change and its receipt are appended to the journal.
 5. Only then the draft becomes the state, and the events go out as one durable batch.
 
-If the daemon cannot tell whether the append reached the disk, it answers that the outcome
-is unknown. A checkpoint rewrites `project.json` and shortens the journal, by default after
-30 changes or 10 seconds.
+On a slow disk the answer comes later and the show goes on. A session gets it as a
+message. A vMix client waits for it on its connection, and its next function waits
+behind it. The control-room page asks again and says which press waits; until then its
+next press is refused, so presses cannot pass each other. If the daemon cannot tell
+whether the append reached the disk, or no answer came within 10 seconds, it answers
+that the outcome is unknown. A vMix function that was sent goes on to its end also when
+its client has gone. At most 64 commands wait, and vMix and OSC senders can take 48 of
+these places. The vMix functions of one press of a console key go one after the other
+and get one answer, within 4 seconds, because Studio and `freemix-cli keymap press` wait
+5 seconds. If some of them were not sent, or have an unknown outcome, the answer counts
+these and those that were carried out. The next such press of that session waits behind
+it. Other commands of the session do not: Studio and the command line send one thing at
+a time. A take that waited, whoever pressed it, goes on air only if Preview is still the
+one of its press, with the sender's own changes; otherwise it is refused with
+`preview_changed`. Calls of one sender that wait together are one row: a take is for the
+Preview that the earlier ones choose. One sender is one console session, one vMix TCP
+connection, or one bearer token of the vMix HTTP address. A take that did not wait takes
+what is there, and the takes inside a shortcut, a cue or a script are not compared. When
+the daemon stops, waiting vMix clients are told what is known by then; what they had
+sent is still saved. An order of the web room to a T-bar carries the revisions that began
+that T-bar and, for a movement, moved it last. They are compared when the order is carried
+out, behind everything that lay before it: `tbar_replaced` means that another T-bar is
+held there, `tbar_moved` that somebody else moved this one. A checkpoint rewrites `project.json` and shortens the journal, by
+default after 30 changes or 10 seconds.
 
 `ServerMessage` has no variant for the result of a command. The result travels in an
 envelope of its own, `{"kind":"command_result","result":...}`.
@@ -340,6 +361,21 @@ encoders (`record_pipe.blood`), cuts FFmpeg's output into whole fragments and ha
 four disk workers (`record_desk.blood`). The show thread only asks how far they are. A disk
 that falls more than 10 seconds or 128 MiB behind (up to 512 MiB for the codecs of a `.mov`)
 loses whole fragments, and the manifest says so.
+
+The replay worker takes the pictures of all replay cameras from one queue and a writer flushes them. Each
+`--replay-camera-dir` has two threads of its own, at most 16 (`camera_lanes.blood`): the worker hands one whole
+picture over and goes on, so a disk that is slow or hangs keeps only its own camera from being recorded. Its next
+pictures wait in the queue (60, and of the memory only its share) and are lost when that is full. What a deck, a monitor or an
+export reads from such a folder is waited for up to 400 ms a call. While the worker keeps up it may read as much as it
+likes. It is behind when a moving deck is two ticks late, when a picture that nothing else holds up has waited 100 ms, or
+when another camera's queue is half full. From then on its waiting counts: up to 400 ms in a second for each folder, and
+only 25 ms for all folders together while such a queue is half full. After that such reads fail until the next second: the
+deck keeps its last picture and is silent. So a slow disk under one deck costs the other some pictures at most. A call that nobody waited for to the end is not waited for again: the folder is refused
+to all others until that call is back. A folder counts as hanging after 3 s, or after 400 ms with its camera's queue
+half full. The price: a deck cued on a disk that begins to hang can hold up the other deck once for about 0.3 s.
+These threads are outside of the scope that holds the project: at the end the project closes
+first, the calls still on their way get 5 s, and then the daemon ends without them. Cameras without a folder of their
+own share `--replay-dir` with the library. If that disk hangs, all of them stop.
 
 One journal worker handles normal appends and checkpoints. The show can keep
 rendering the last committed state while a draft awaits its receipt. A writer
@@ -423,7 +459,12 @@ direction has since been corrected.
   into H.265, and into Matroska files by FFmpeg 9.1 but not by 5.1 to 8.0; H.264 without it means left, which is what is written.
 - A stalled journal previously left a 315 ms gap between pictures. Two later
   [slow-disk runs](../blood/TEST-RUNS.md#live-behavior) had no late or skipped
-  frames. Confirm control latency and the fallback after a writer exits on a
+  frames. The vMix listeners, the vMix functions of console keys, the
+  control-room page and OSC come back for a late answer. The other web pages, the
+  HTTP API and the web telestrator wait at most 100 ms and then say that the
+  outcome is unknown; an API client that sent an `idempotency_key` repeats the
+  request for the answer. A control surface has no words: it counts such a press
+  as unknown and shows the state on its lamps. Confirm control latency and the fallback after a writer exits on a
   production system. See OR-003 and RC-012 in the [coverage matrix](../blood/coverage.md).
 - A local command that opens a project for the first time, or after someone else has changed it,
   starts a child that reads it first. That takes several times as long as the reading itself.

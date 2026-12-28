@@ -39,9 +39,12 @@ priv fn vet_limits(whole: bool, brief: bool) -> bool needs { VetSys } {
 }
 
 /// Everything from standard input, under the limits. None if it cannot be read or is too much.
-pub fn vet_input(whole: bool, brief: bool = false) -> Option<std.bytes.Bytes> needs { std.sys.Stdio, std.sys.Env, VetSys } {
-    // This process (0), and all of it. A refusal costs no safety, so it does not end the check.
-    let _ = VetSys.set_priority(0, 0, VET_NICE)
+/// `first` is for what a daemon reads only at its start: no show of its own runs yet, and the start waits for the check. One that
+/// is starved ends the start, or the show runs without what was in the file.
+pub fn vet_input(whole: bool, brief: bool = false, first: bool = false) -> Option<std.bytes.Bytes> needs { std.sys.Stdio, std.sys.Env, VetSys } {
+    // On Linux this is for the calling thread and those it starts later; there is no other yet. A refusal costs no safety, so
+    // it does not end the check.
+    if !first { let _ = VetSys.set_priority(0, 0, VET_NICE) }
     if !vet_limits(whole, brief) { return .None }
     let bytes = std.bytes.Bytes.with_capacity(65_536)
     loop {

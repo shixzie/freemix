@@ -95,6 +95,22 @@ priv fn waits_after_fault(s: Source) -> Option<Stage> {
     }
 }
 
+/// Lets the address in place `i` go on under an edit of its bus or of its login.
+priv fn retry_after_edit(mut t: Table, i: u64, fresh_login: bool) needs { freemix.process.Processes } {
+    if !fresh_login && waits_after_fault(t.sources[i]) is .Some(until) {
+        // The server is asked again when it would have been without this edit, and no more often.
+        flush(mut t.sources[i])
+        t.sources[i].stage = until
+    } else {
+        // A try that is under way has to be made again for the new bus, but it is no better than before.
+        let tries = if fresh_login || t.sources[i].stage == .Stopped { 0 } else { t.sources[i].attempts }
+        move_to(mut t.sources[i], mut t.dead, 0, 0)
+        t.sources[i].attempts = tries
+    }
+    // Another login has yet to prove itself.
+    if fresh_login { t.sources[i].proven = false }
+}
+
 priv fn reconfigure_source(mut t: Table, id: u64, spec: SourceSpec, clip: u64, at_ms: u64)
     needs { freemix.process.Processes, std.sys.Fs, FileBirths } fails { SourceError } {
     let i = index_of(t, id)?
@@ -106,18 +122,7 @@ priv fn reconfigure_source(mut t: Table, id: u64, spec: SourceSpec, clip: u64, a
         check_budget(t, spec, id)?
         drop_relief(mut t, id)
         let fresh_login = t.sources[i].spec.access != spec.access
-        if !fresh_login && waits_after_fault(t.sources[i]) is .Some(until) {
-            // The server is asked again when it would have been without this edit, and no more often.
-            flush(mut t.sources[i])
-            t.sources[i].stage = until
-        } else {
-            // A try that is under way has to be made again for the new bus, but it is no better than before.
-            let tries = if fresh_login || t.sources[i].stage == .Stopped { 0 } else { t.sources[i].attempts }
-            move_to(mut t.sources[i], mut t.dead, 0, 0)
-            t.sources[i].attempts = tries
-        }
-        // Another login has yet to prove itself.
-        if fresh_login { t.sources[i].proven = false }
+        retry_after_edit(mut t, i, fresh_login)
         t.sources[i].spec = spec.clone()
         t.sources[i].paused = spec.paused
         return
@@ -271,6 +276,19 @@ priv fn pump_all(mut t: Table, now: u64, short: bool) -> Pass needs { freemix.pr
     pass
 }
 
+/// The source in place for which a second connection was opened, and whether it has lost its own. None when it has gone
+/// on without it.
+priv fn relief_owner(t: Table, id: u64, was: u64) -> (Option<u64>, bool) {
+    let own: Option<u64> = .None
+    let lost = false
+    for i in 0..t.sources.len() {
+        if t.sources[i].id != id { continue }
+        if t.sources[i].stage == .Running && t.sources[i].generation == was { own = .Some(i) }
+        else if t.sources[i].fault is .Some(_) && t.sources[i].child is .None { own = .Some(i); lost = true }
+    }
+    (own, lost)
+}
+
 /// Opens a second connection for each source that wants one, lets those that are ready take over, and closes those
 /// that failed or are late. The source they were for has gone on playing. A server that takes one reader and prefers
 /// the newer one ends the first connection; then the second is all there is.
@@ -295,13 +313,7 @@ priv fn relieve(mut t: Table, now: u64) needs { freemix.process.Processes } {
     let j: u64 = 0
     while j < t.sources.len() {
         let .For { id, was, since, until } = t.sources[j].relief else { j += 1; continue }
-        let own: Option<u64> = .None
-        let lost = false
-        for i in 0..t.sources.len() {
-            if t.sources[i].id != id { continue }
-            if t.sources[i].stage == .Running && t.sources[i].generation == was { own = .Some(i) }
-            else if t.sources[i].fault is .Some(_) && t.sources[i].child is .None { own = .Some(i); lost = true }
-        }
+        let (own, lost) = relief_owner(t, id, was)
         if since == 0 && t.sources[j].stage == .Running && ready_ticks(t.sources[j]) > 0 {
             since = now
             t.sources[j].relief = .For { id, was, since, until }

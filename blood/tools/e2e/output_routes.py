@@ -254,7 +254,7 @@ def recording(slot, path, dimensions, lead, seconds):
         pixels, samples = Path(tmp) / "pixels", Path(tmp) / "samples"
         subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", path,
                         "-map", "0:v:0", "-vf", f"scale={WIDTH}:{HEIGHT}:flags=neighbor,format=gray",
-                        "-vsync", "0", "-f", "rawvideo", pixels,
+                        "-fps_mode", "passthrough", "-f", "rawvideo", pixels,
                         "-map", "0:a:0", "-ar", str(SAMPLE), "-f", "s16le", samples],
                        check=True, timeout=max(45, 4 * clock.frames / FPS))
         with pixels.open("rb") as v, samples.open("rb") as a:

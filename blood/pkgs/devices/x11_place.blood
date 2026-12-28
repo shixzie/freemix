@@ -1,0 +1,32 @@
+namespace freemix.devices
+
+// Where the X11 server of this session is and what it wants to see. The
+// conversation with it is in `freemix.io`.
+
+pub struct X11Place { pub path: str, pub display: u64, pub screen: u64 }
+
+/// Local servers only: `:1` or `:1.0`.
+pub fn x11_place(name: str) -> Option<X11Place> {
+    if !name.starts_with(":") { return .None }
+    let parts = name[1..].clone().split(".")
+    if parts.len() > 2 || parts[0].is_empty() || parts[0].len() > 5 { return .None }
+    let display = std.num.parse_u64(parts[0]) catch { _ => return .None }
+    let screen = if parts.len() == 2 { std.num.parse_u64(parts[1]) catch { _ => return .None } } else { 0u64 }
+    .Some(X11Place { path: "/tmp/.X11-unix/X${display}", display, screen })
+}
+
+/// The file with the cookies of this session.
+pub fn x11_authority() -> str needs { std.sys.Env } {
+    std.sys.Env.var("XAUTHORITY") ?? "${std.sys.Env.var("HOME") ?? ""}/.Xauthority"
+}
+
+/// The cookie for `display` in that file. Read it again for each connection: a new server has a new one.
+pub fn x11_permission_in(path: str, display: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let file = std.sys.Fs.read(path) catch { _ => return .None }
+    let host = std.sys.Fs.read_text("/proc/sys/kernel/hostname") catch { _ => "" }
+    freemix.io.x11_cookie(file.view_of(), display, host.trim())
+}
+
+pub fn x11_permission(display: u64) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs } {
+    x11_permission_in(x11_authority(), display)
+}

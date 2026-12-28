@@ -270,8 +270,12 @@ priv fn PipewireStream.absorb(mut s: PipewireStream, event: freemix.io.PipewireE
         },
         .Buffers { port, mix, rows } => { s.use_buffers(port, mix, rows)?; true },
         .Peer { node, signal, activation } => {
-            for i in 0..s.peers.len() {
-                if s.peers[i].node == node { s.drop_peer(i); break }
+            // A server before 1.2 names a node twice that is linked to this one and also drives it, and then waits
+            // for two signals. So another entry never replaces the first, and an empty one takes away only one.
+            if activation.is_none() {
+                for i in 0..s.peers.len() {
+                    if s.peers[i].node == node { s.drop_peer(i); break }
+                }
             }
             if activation.is_none() || activation.size < ACT_SIZE || s.peers.len() >= PWT_MAX_PEERS {
                 pipewire_close(signal)

@@ -1,0 +1,21 @@
+namespace freemix.api
+
+/// A show that takes every command and answers none in time.
+priv layer UnsureShow: freemix.ingress.Authority needs { freemix.ingress.Authority } {
+    fn submit(_caller: freemix.ingress.CallerContext, _cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult
+        fails { freemix.ingress.AuthorityError } { fail freemix.ingress.AuthorityError.Pending }
+    fn linger(_caller: freemix.ingress.CallerContext, _cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult
+        fails { freemix.ingress.AuthorityError } { fail freemix.ingress.AuthorityError.Pending }
+    ..
+}
+
+test "http api: a command without an answer in time says how its client gets one, if it can" {
+    provide { freemix.ingress.Authority.Unavailable } { provide { UnsureShow } {
+        let who = freemix.ingress.CallerContext { principal_id: 4, session_id: 4, role: .Operator }
+        for (id, helps) in [("retry-4-1-k", true), ("api-1", false)] {
+            let .Err(error) = (try submit_api_command(who, .Cut, id, .None)) else { assert false; return }
+            assert http.status_of(error.clone()) == 503 && error.message().starts_with("outcome unknown: ")
+            assert error.message().contains("same idempotency_key") == helps
+        }
+    } }
+}

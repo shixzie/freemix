@@ -103,7 +103,11 @@ pub layer SessionIo.Live(config: Config): SessionIo needs {
     }
 
     fn poll_once(now_ms: u64) -> u64 {
-        state.with { mut s => poll_all(mut s, config, now_ms) }
+        state.with { mut s =>
+            let open = poll_all(mut s, config, now_ms)
+            freemix.ingress.Authority.kept_back(oldest_place(s))
+            open
+        }
     }
 
     fn publish_status(message: freemix.protocol.ServerMessage, now_ms: u64) {
@@ -178,6 +182,8 @@ pub layer SessionIo.Live(config: Config): SessionIo needs {
         state.with { mut s =>
             close_listeners(mut s)
             s.stopped = true
+            end_parked(mut s)
+            freemix.ingress.Authority.kept_back(0)
             while s.peers.try_remove(0) is .Some(peer) {
                 release(peer, .ServerShutdown)
             }
@@ -296,11 +302,19 @@ priv fn release(peer: Peer, reason: freemix.server.CloseReason)
     close_socket(peer.raw)
 }
 
+/// `release` for a client that may still wait for its function.
+priv fn release_waiting(mut peer: Peer, mut desk: VmixDesk) needs { std.sys.Net, freemix.server.SessionServer } {
+    if peer.parked.take() is .Some(function) { leave_function(mut desk, move function) }
+    release(peer, peer.reason)
+}
+
 priv fn poll_all(mut s: LoopState, config: Config, now: u64) -> u64 needs {
     std.sys.Net, freemix.server.SessionServer, freemix.api.VmixHost,
     freemix.api.TokenAuthenticator,
 } {
     if s.listeners.len() == 0 && s.webs.len() == 0 { return 0 }
+    // Before anything new is read: it came after them.
+    turn_parked(mut s, now)
     for listener in s.listeners {
         for _ in 0..4 {
             // A client waits in the queue of the listener, which is short, unread
@@ -333,7 +347,7 @@ priv fn poll_all(mut s: LoopState, config: Config, now: u64) -> u64 needs {
             peer.greeted = true
             continue
         }
-        if !peer.closing && !receive(mut peer, config, mut s.vmix, mut s.sequence, now) {
+        if !peer.closing && !peer.drop_now && !receive(mut peer, config, mut s.vmix, mut s.sequence, now) {
             peer.drop_now = true
         }
     }
@@ -347,7 +361,7 @@ priv fn poll_all(mut s: LoopState, config: Config, now: u64) -> u64 needs {
         if !peer.drop_now && publish(mut peer, now, config, mut cache, mut s.vmix, mut shared) && flush(mut peer, now) {
             kept.push(peer)
         } else {
-            release(peer, peer.reason)
+            release_waiting(mut peer, mut s.vmix)
         }
     }
     s.peers = kept

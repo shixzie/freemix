@@ -41,6 +41,10 @@ priv struct TalkPath {
     /// The `audio_term` that the sound in `voice` was sent in.
     term: u64
     voice: freemix.audio.SourceSyncState
+    /// What a media link asks `voice` to hold. 0 without one. See `guest_voice`.
+    hold: u64 = 0
+    /// Ticks that found too little of this guest's voice while it was on.
+    short: u64 = 0
     out: TalkOut = TalkOut {}
 }
 
@@ -49,6 +53,11 @@ priv struct TalkSeat {
     session: u64
     epoch: u64
     mic: freemix.audio.SourceSyncState
+    /// The longest post that `mic` was made for.
+    post: u64 = 0
+    /// Ticks that found too little sound, and those not yet known to be holes.
+    short: u64 = 0
+    missed: u64 = 0
     out: TalkOut = TalkOut {}
 }
 
@@ -67,6 +76,8 @@ priv struct Talkback {
     linked: Vec<(u64, u64)> = []
     seat: Option<TalkSeat> = .None
     seats: u64 = 0
+    /// `short` of all seats so far.
+    mic_short: u64 = 0
     /// This tick's talkers and length.
     talk: Vec<freemix.live_audio.TalkBlock> = []
     frames: u64 = 0
@@ -74,6 +85,8 @@ priv struct Talkback {
     /// others. See `guest_flush`.
     feeds: Vec<VoiceFeed> = []
     stale: Vec<freemix.types.InputId> = []
+    /// Guest, generation and term of those the producer heard in this tick.
+    ears: Vec<(u64, u64, u64)> = []
 }
 
 priv fn new_talkback(rate: freemix.types.FrameRate) -> Talkback fails { MediaError } {
@@ -108,10 +121,11 @@ priv fn push_talk_in(mut queue: freemix.audio.SourceSyncState, samples: [f32]) -
     true
 }
 
-priv fn pull_talk_in(mut queue: freemix.audio.SourceSyncState, frames: u64) -> Vec<f32> {
+/// The sound, and whether there was too little of it.
+priv fn pull_talk_in(mut queue: freemix.audio.SourceSyncState, frames: u64) -> (Vec<f32>, bool) {
     let block = Vec.filled(frames, 0.0f32)
-    let _ = queue.pull_block(mut block[0..frames])
-    move block
+    let report = queue.pull_block(mut block[0..frames])
+    (move block, report.fell_short())
 }
 
 priv fn talk_grants(role: freemix.protocol.Role) -> Vec<freemix.guest.GuestManagerPermission> {
@@ -253,6 +267,7 @@ priv fn begin_talkback(mut t: Talkback, project: freemix.model.Project, rate: fr
         t.routes.clear()
         let nobody: Vec<VoiceFeed> = []
         settle_voice_feeds(mut t, move nobody)
+        t.ears.clear()
         return []
     }
     freemix.guest.refresh_guest_returns(mut t.desk)
@@ -261,6 +276,7 @@ priv fn begin_talkback(mut t: Talkback, project: freemix.model.Project, rate: fr
 
     let sources: Vec<freemix.live_audio.SourceBlock> = []
     let feeds: Vec<VoiceFeed> = []
+    let ears: Vec<(u64, u64, u64)> = []
     let plans: Vec<freemix.live_audio.ReturnPlan> = []
     let routes: Vec<freemix.live_audio.TalkRoute> = []
     for line in lines {
@@ -271,7 +287,7 @@ priv fn begin_talkback(mut t: Talkback, project: freemix.model.Project, rate: fr
         // The permission may have ended after the queue was filled.
         let term = freemix.guest.guest_voice_term(t.desk, line.guest, line.generation) ?? 0
         if term != t.paths[i].term {
-            let .Ok(clean) = (try output_side(t.config)) else {
+            let .Ok(clean) = (try guest_voice_queue(t.config, t.paths[i].hold)) else {
                 t.paths.retain { p => p.guest != guest }
                 continue
             }
@@ -279,7 +295,8 @@ priv fn begin_talkback(mut t: Talkback, project: freemix.model.Project, rate: fr
             t.paths[i].term = term
         }
         // Also while off, so that nothing old is heard later.
-        let voice = pull_talk_in(mut t.paths[i].voice, frames)
+        let (voice, short) = pull_talk_in(mut t.paths[i].voice, frames)
+        if short && line.audio_in { t.paths[i].short += 1 }
         if line.audio_in {
             if line.input is .Some(input) {
                 feeds.push(VoiceFeed { input, guest, generation: line.generation, term })
@@ -296,25 +313,31 @@ priv fn begin_talkback(mut t: Talkback, project: freemix.model.Project, rate: fr
         })
         if t.seat.is_none() { continue }
         if line.talk { routes.push(freemix.live_audio.TalkRoute { talker: TALK_PRODUCER, line: guest }) }
-        if line.listen { routes.push(freemix.live_audio.TalkRoute { talker: guest, line: TALK_PRODUCER }) }
+        if line.listen {
+            routes.push(freemix.live_audio.TalkRoute { talker: guest, line: TALK_PRODUCER })
+            if line.audio_in { ears.push((guest, line.generation, term)) }
+        }
     }
     if t.seat.take() is .Some(seat) {
-        t.talk.push(freemix.live_audio.TalkBlock { key: TALK_PRODUCER, samples: pull_talk_in(mut seat.mic, frames) })
+        t.talk.push(freemix.live_audio.TalkBlock { key: TALK_PRODUCER, samples: pull_talk_mic(mut seat, frames) })
         plans.push(freemix.live_audio.ReturnPlan { key: TALK_PRODUCER, epoch: seat.epoch, source: .Silent, dim: false })
         t.seat = .Some(move seat)
     }
     settle_voice_feeds(mut t, move feeds)
+    settle_talk_ears(mut t, move ears)
     t.plans = move plans
     t.routes = move routes
     move sources
 }
 
-/// Queues are sized for one video frame. Waiting sound is dropped.
+/// Queues are sized for one video frame. Waiting sound is dropped. Only a voice
+/// from a media link is not: what it holds does not depend on the frame.
 priv fn retime_talkback(mut t: Talkback, rate: freemix.types.FrameRate) fails { MediaError } {
     let config = output_queue(rate)?
-    for path in mut t.paths { path.voice = output_side(config)? }
+    for path in mut t.paths { if path.hold == 0 { path.voice = output_side(config)? } }
     if t.seat.take() is .Some(seat) {
-        t.seat = .Some(TalkSeat { session: seat.session, epoch: seat.epoch, mic: output_side(config)? })
+        let mic = output_side(talk_mic_config(config, seat.post))?
+        t.seat = .Some(TalkSeat { session: seat.session, epoch: seat.epoch, mic: move mic, post: seat.post, short: seat.short })
     }
     t.config = config
     t.rate = rate
@@ -378,6 +401,7 @@ priv fn close_talkback(mut t: Talkback) {
     t.talk.clear()
     t.feeds.clear()
     t.stale.clear()
+    t.ears.clear()
     t.seat = .None
     t.desk = freemix.guest.GuestReturns.new()
 }

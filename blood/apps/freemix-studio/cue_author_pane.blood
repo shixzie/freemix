@@ -234,7 +234,7 @@ priv fn paint_ca_step(mut p: CaPane, s: CaState, data: CaData, names: [(u64, str
     let live = ca_field_off(s, data, .Kind).en.is_empty()
     let kinds: Vec<(CaKind, str)> = []
     for kind in CA_KINDS { kinds.push((kind, ca_kind_text(kind).pick(p.lang))) }
-    if step.kind == .Kept { kinds.push((.Kept, ca_kind_text(.Kept).pick(p.lang))) }
+    if step.kind == .Kept { kinds.push((.Kept, ca_kept_text(step).pick(p.lang))) }
     fill_picker(mut p.kind, kinds)
     pick_value(p.kind, step.kind)
     p.kind_shown = step.kind

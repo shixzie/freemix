@@ -190,6 +190,9 @@ priv fn replace_definition(mut show: ShowState, input: freemix.types.InputId, de
     if !definition_plays_media(definition) && cue_playing_media(show, input) is .Some(list) {
         return .Err(reject_conflict("input", "cue_reference", "cue list ${list} plays this input, which needs a media file"))
     }
+    if !(definition.kind is .Some(.Slideshow { .. })) && cue_turning_pages(show, input) is .Some(list) {
+        return .Err(reject_conflict("input", "cue_reference", "cue list ${list} turns pages of this input, which needs a slideshow"))
+    }
     drop_transport(mut show, input, mut events)
     show.input_generation = show.input_generation.wrapping_add(1)
     show.inputs[i].generation = show.input_generation
@@ -299,8 +302,8 @@ priv fn copy_input(show: ShowState, i: u64, input: freemix.types.InputId, name: 
             template_animation: show.titles[k].template_animation.clone() })
     }
     // No feed has filled the copy.
-    if source != input && copy.row.saved_kind is .Some(.Title { title }) && title.fed_revision is .Some(_) {
-        copy.row.saved_kind = .Some(.Title { title: freemix.model.TitleInput { fed_revision: .None, ..title.clone() } })
+    if source != input && copy.row.saved_kind is .Some(.Title { title }) && (title.fed_revision is .Some(_) || !title.hidden.is_empty()) {
+        copy.row.saved_kind = .Some(.Title { title: freemix.model.TitleInput { fed_revision: .None, hidden: [], hidden_by: .None, ..title.clone() } })
     }
     copy.triggers = if source == input { freemix.model.input_triggers_of(show.input_triggers, input) }
         else { freemix.model.copied_input_triggers(show.input_triggers, source, input, show.id_marks.rules) }

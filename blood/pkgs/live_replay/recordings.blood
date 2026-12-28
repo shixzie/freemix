@@ -63,7 +63,7 @@ priv fn with_angles(w: Worker, action: ReplayAction) -> ReplayAction {
         }
         .SetReel { id, name, timeline } => .SetReel { id, name: name.clone(), timeline: angled_reel(events, timeline) },
         .SetReelMusic { id, name, timeline, music } => .SetReelMusic { id, name: name.clone(), timeline: angled_reel(events, timeline), music: music.clone() },
-        .EditReel { id, base, name, timeline } => .EditReel { id, base, name: name.clone(), timeline: angled_reel(events, timeline) },
+        .EditReel { id, base, name, timeline, said } => .EditReel { id, base, name: name.clone(), timeline: angled_reel(events, timeline), said: said.clone() },
         _ => action.clone(),
     }
 }

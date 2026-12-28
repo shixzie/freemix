@@ -54,7 +54,14 @@ freemix-cli remote "$desk" clock list --json
 Read `tempo`, `launches` and `clip_grid` in the clock response.
 The grid includes voices and per-input issues. The launch is a reservation
 for one future frame. A changed source, clock loss or a late reader can
-cancel it. Reopen restores the grid with no active presses or pending launch.
+cancel it. A launch that changed the show is saved with the next revision,
+which the daemon makes itself just after the beat if nobody else does. So an
+edit or an arm made from the revision before it is refused, and you read the
+show and send it again. Studio does that by itself for the next arm. Undo
+never takes a launch back. If the daemon or the machine crashes after the
+beat and before that revision is on the disk, the show opens with the Program
+from before the launch. Reopen restores the grid with no active presses or
+pending launch.
 A physical MIDI clock also needs the daemon's `--tempo-midi NAME` grant.
 Set clock input with `clock tempo 120 midi=in` and turn off with
 `clock tempo off`.
@@ -121,7 +128,9 @@ The current helper uses Linux OpenGL and 8-bit native media. Use an
 operator-selected folder and inspect it with the FX probe before granting
 a file. The [helper test](tools/e2e/effects_helper.sh) shows the scan
 arguments and an image grant. The scan tries each file in a separate
-time-limited process.
+time-limited process. Every effect needs the system's `libEGL.so.1`, and
+FFGL plug-ins also `libGLEW.so.2.2`; [INSTALL.md](tools/package/INSTALL.md)
+names their packages.
 
 Use a private directory outside the project. The grant below binds one
 file to scene 45, layer 1 showing input 52. Replace the example paths and
@@ -150,7 +159,49 @@ layer's ordinary input supplies its plain picture when needed. Replacing
 an input invalidates its grant. For an ISF file, `images` lists approved
 PNG or JPEG file names in that directory. Optional `follow: true` also
 allows edits to those named ISF resources. A candidate must compile and
-warm up before replacing the previous renderer.
+warm up before replacing the previous renderer. It compiles as soon as
+the file is saved, so an error is reported at once: `show.visual_notice`
+has the place and the first error, such as "ISF compile error at 0:31: no
+function with name 'ink'", and the daemon's log has all that the driver
+said. It warms up on the
+pictures of the effect: an edit saved while the layer is off the air, or
+between the fades of a transition, waits and takes over a few pictures
+after the effect is drawn again. A newer save replaces an edit that
+waits, of the same effect or of another: it is compiled within seconds
+too, and the one that waited is started again later. While an edit waits
+its slot has the `show.visual_notice` "shader edit waits for airtime".
+If several edited effects wait, one whose edit has to be started again
+must first be drawn for two seconds, and then compiles. Short fades add
+up while the effect whose edit is ready is not drawn itself. Each further
+time that this ends without the edit being applied, it must be drawn
+twice as long. So transitions used in turn all get their edits, and so
+does one with short fades beside an edited effect that nobody uses.
+
+### What an ISF file can have
+
+The helper reads ISF 2 files as they are published. A file without
+`ISFVSN` was written for ISF 1 and is refused with that reason.
+
+- A `bool` can start with 0 or 1. `VSN` and `IDENTITY` are read over.
+- A field that has no effect here refuses nothing. The scan lists it
+  under `ignored`, and the daemon's log names it once for each file that
+  it loads, with its line. A field that decides something may be there
+  once only.
+- The last pass can have a `TARGET`, also a persistent one or one of
+  another size. It is then drawn there and copied to the output. The
+  output counts for the 128 MiB that the passes of a file may use.
+- A vertex shader has the file's name with `.vs` and lies beside it. To
+  approve `wash.fs` is to approve `wash.vs` too, also one that is added
+  later if the slot has `follow`. It must be a regular file of at most
+  1 MiB, and only the confined helper reads it. Nothing in a file can name
+  another one. In an error the place 0:31 is line 31 of the `.fs` file, and
+  1:31 is line 31 of the `.vs` file.
+- Inputs can be `float`, `bool`, `long`, `event`, `point2D`, `color`,
+  `image`, `audio` and `audioFFT`, with at most two images.
+
+[isf_published.sh](tools/e2e/isf_published.sh) draws one file for each of
+these forms. With `FM_ISF_SET=/path/to/a/folder` it also loads every file
+of a published set and says for each why it was refused.
 
 Use 1–30 ASCII letters, digits, hyphens or underscores for the key.
 In the Visual plug-in section set the key, enable it, and choose the
@@ -181,6 +232,22 @@ the local grant and the exact layer input. If a worker is disabled,
 switch the effect off, apply the correction, then switch it back on.
 The worker warms up again. Unrelated show edits leave it disabled.
 A grant change needs a daemon restart.
+
+An effect is shown after five pictures in time, one after the other. The
+time counts only while its layer is drawn, so an effect that waits off
+the air or between two fades does not become slow. It is slow if it has
+not got there after ten seconds of drawing, or if later more than one
+picture in five is late for a while: five late ones in a row, or fourteen
+pictures of which every other one is late. One late picture now and then
+changes nothing. A slow effect keeps getting the pictures, but its layer
+stays plain, so the picture does not flicker between the two. The slot's
+`show.visual_notice` says "The effect is too slow: its layer is plain
+until it keeps up", and the daemon's log says how long the last picture
+took. After fifty pictures in time it is shown again and the notice goes,
+or says again that an edit waits, if one does.
+Each time that it turns slow again it needs twice as many, up to 3,200.
+With `follow` a lighter shader that is saved meanwhile takes over as
+usual.
 
 ### Recalling a single control
 
@@ -259,6 +326,91 @@ from fixtures for the initial check. The [two-port example](tools/e2e/lighting.p
 shows the 16-byte sACN sender ID, 16-bit level, learned mute, blackout
 channel and pixel rectangle. A blackout gate starts dark, passes only
 a fresh low signal and returns to dark when that signal disappears.
+An sACN source is lost after 2.5 s without a packet. An Art-Net source is
+lost after 10 s, because Art-Net lets a desk at rest repeat its levels only
+about every 4 s. Until then the gate stays as the desk left it.
+While a source is present, the last position of each granted fader and
+mute reaches the mixer, also when somebody else edits the show or its
+disk is slow. If a person sets the same fader or mute after the desk did,
+while the desk's position still waits, the person's setting stays until
+the desk moves that control again. What counts is the order in which both
+reach the daemon, not the order in which a slow disk lets them through.
+A vMix function or a console key that may set a fader counts from when it
+came, also while it still waits for its turn. Until it is sent, every later
+position of the desk waits for it, also one of another fader: 10 seconds at
+most. A `SetVolumeFade` ends when the desk moves its fader. A mute from the
+desk neither ends the fade nor waits for its end. Whoever moves the fader ends
+the fade: the gain stays where they put it, nobody is told that the fade has
+ended, and nothing is sent back to the desk. The order does not
+hold for the faders of a MIDI surface yet: while the disk is slow, those count
+from when they are sent.
+What still waits is dropped when its source is lost or another takes
+over, and when the show no longer has the strip.
+A shortcut press is dropped after 150 ms or after another edit.
+
+### Several desks
+
+A `receive` row without `peers` hears one desk only: the port's `peer`, and
+only from that address and that port. To hear up to four desks, whatever
+port they send from, name them in the row:
+
+```json
+{"version": 1, "ports": [
+  {"protocol": "Sacn", "bind": "192.0.2.5:5568", "receive": [
+    {"universe": 42, "peers": ["192.0.2.10", "192.0.2.11"], "multicast": true,
+     "controls": [{"channel": {"coarse": 1}, "target": "gain.master"}]}]},
+  {"protocol": "ArtNet", "bind": "192.0.2.5:6454", "polls": "192.0.2.255", "receive": [
+    {"universe": 20, "peers": ["192.0.2.10"],
+     "controls": [{"channel": {"coarse": 1}, "target": "mute.master"}]}]}]}
+```
+
+- **One desk is live, the others stand by.** Levels are never merged,
+  because the channels are positions of faders, mutes and buttons. The
+  highest sACN priority counts, and at the same priority the desk that is
+  named first. Art-Net has no priority, so the order of the names alone
+  decides. sACN priority for single channels (start code DD) is ignored,
+  and the daemon's standard error says so once. A channel that a desk marks
+  as not its own still counts with the level that the desk sends there.
+  For two desks that work at the same time, use two universes. FreeMix
+  handles four desks for each universe and two sources (sACN senders or
+  Art-Net physical ports) for each desk.
+- **A takeover moves no fader, mute or shortcut.** The next desk is live
+  when the first one is lost (sACN 2.5 s, Art-Net 10 s without a packet),
+  or at once when an sACN desk ends its stream. A control acts when it is
+  moved. The better desk is live again as soon as it sends.
+- An Art-Net desk that starts again is heard after at most 1 s, or with its
+  first packet if it was silent for longer. That packet moves no fader,
+  mute or shortcut, unless its number happens to follow the last one from
+  before: then nothing shows that the desk started again.
+- **The blackout channel is the exception.** It always follows the desk
+  that is live. If the first desk holds the blackout and fails, a backup
+  whose channel is low brings the picture back, and one whose channel is
+  high makes it dark. **Let the backup desk track the blackout of the
+  first one.**
+- **`multicast`** also joins the sACN group of the universe, on the
+  interface of `bind` only. **`polls`** is the broadcast address of the
+  lighting network. Art-Net desks named in the port's `peers` get an answer
+  when they ask who is there, with their own universes and nothing about
+  the show. Levels are not heard there: set an Art-Net desk to send them
+  to the address of `bind` (unicast). The daemon's standard error names a
+  desk that broadcasts them.
+- A synchronization address is ignored and the levels are used at once.
+  sACN preview data is refused.
+- `freemix-cli remote ... stats` shows for each universe which desk is live, by
+  its place in `peers` (`lighting.live_desk`, 0 for none), and how often
+  another one took over. For each port it counts the packets from senders
+  that no row names (`lighting.packets_refused`) and the turns in which more
+  came than could be read (`lighting.reads_cut`).
+- The daemon's standard error names the live desk, each takeover with its
+  reason, two desks at the same priority, and more than 1,000 packets
+  from other senders in ten seconds.
+
+**Keep the lighting network closed.** Art-Net and sACN have no passwords. A
+machine on that network that forges the address of a named desk can do
+what that desk may do. A flood of more packets than the daemon can read
+also costs packets of the desks, whoever sends it. Only the network can
+prevent both.
+
 Check shutdown on the receiver before connecting any physical rig.
 
 
@@ -290,7 +442,16 @@ for opaque video. A graphic needs its alpha setting. These grants do
 not carry audio, timecode or an external reference.
 
 The adapter fits a changed source size into the granted dimensions.
-A slow bridge keeps the newest waiting frame. On loss the camera input
+A slow bridge keeps the newest waiting frame. A source may send only
+when its picture changes: after its first picture it stays live, with
+its last picture, for as long as its node and its link exist, also
+while it is paused and has no format. A program that hangs with its
+node still in the graph therefore keeps its last picture on the input.
+The last picture is sent again about twice a second and counted in
+`presented`, so a count that rises by about two a second means a still
+or hung source. A source that sends no picture within eight seconds of
+the connection or of a changed format is tried again. When the
+node or the link goes, the input is lost at once. On loss the camera input
 uses its configured loss policy. A restarted source must have the same
 name, though its PipeWire serial may change. Check `device_ports` in
 `/api/media/status`. Running lanes identify `device.transport` as

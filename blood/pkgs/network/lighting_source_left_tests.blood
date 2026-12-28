@@ -1,0 +1,21 @@
+namespace freemix.network
+
+test "vj lighting: a receiver tells once that its source was lost, replaced or lost and back again" {
+    let r = LightingReceiver.new(.Sacn, 1, [LightingChannel { coarse: .Some(1) }])?
+    assert !r.source_left()
+    // The first source replaces nobody.
+    assert r.offer(received_sacn(1, 1, 100, 0), 1) && r.poll(1).is_empty() && !r.source_left()
+    assert r.offer(received_sacn(1, 2, 100, 9), 2) && r.poll(2).len() == 1 && !r.source_left()
+    // One of higher priority takes over, and gives it back when it is lost.
+    assert r.offer(received_sacn(2, 1, 110, 7), 3) && r.poll(3).is_empty() && r.source_left() && !r.source_left()
+    assert r.offer(received_sacn(1, 3, 100, 9), 2_000) && r.poll(2_000).is_empty() && !r.source_left()
+    assert r.poll(2_600).is_empty() && r.source_left() && !r.source_left()
+    // Then nobody is left.
+    assert r.poll(2_000 + DMX_SOURCE_LOSS_MS).is_empty() && r.source_left() && !r.source_left()
+    assert r.poll(9_000).is_empty() && !r.source_left()
+    // Gone and back between two polls.
+    let art = LightingReceiver.new(.ArtNet, 1, [LightingChannel { coarse: .Some(1) }])?
+    assert art.offer(received_art(1, 5, 0), 1) && art.poll(1).is_empty()
+    assert art.offer(received_art(1, 6, 0), 1 + ART_SOURCE_LOSS_MS) && art.poll(1 + ART_SOURCE_LOSS_MS).is_empty()
+    assert art.source_left() && !art.source_left()
+}

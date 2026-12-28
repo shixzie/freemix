@@ -10,6 +10,13 @@ priv const EVENT_KEY: u64 = 10
 priv const EVENT_SYSTEM: u64 = 14
 priv const EVENT_WHEEL: u64 = 22
 priv const EVENT_OTHER: u64 = 25
+// The releases of the same. EVENT_KEY_UP is in `intercom_own.blood`.
+priv const EVENT_LEFT_UP: u64 = 2
+priv const EVENT_RIGHT_UP: u64 = 4
+priv const EVENT_OTHER_UP: u64 = 26
+// What an event of the system says about a system-wide key.
+priv const HOT_DOWN: i16 = 6
+priv const HOT_UP: i16 = 9
 
 /// The presses that an event holds, most often one or none. `tile` is the
 /// input under the pointer; a key has none.
@@ -38,17 +45,57 @@ priv fn keys_window_event(mut s: KeysPage, mut rest: WheelRest, win: Ref, event:
     if !ours || !KeyKit.is_key(win) || (s.map.bindings.is_empty() && s.recording_until == 0) { return false }
     let focus = keys_focus(focus_for(window_responder(win)))
     let used = false
+    let (id, code) = keys_event_place(event)
     for press in keys_presses(event, mut rest, tile) {
         match keys_event(mut s, press, page, focus, selected, now / 1_000_000) {
             .Pass => {}
             .Used => { used = true }
             .Ask(ask) => {
                 used = true
-                asks.push(ask)
+                let given: Option<freemix.studio_admin.KeymapAsk> = if id is .Some(n) { keys_hold(mut s, n, code, ask, now / 1_000_000) } else { .Some(ask) }
+                if given is .Some(one) { asks.push(one) }
             }
         }
     }
     used
+}
+
+/// The number of what an event presses or releases, and its place on the keyboard.
+priv fn keys_event_place(event: Ref) -> (Option<u64>, Option<u16>) needs { OutputKit, KeyKit } {
+    let kind = OutputKit.kind(event)
+    let key = kind == EVENT_KEY || kind == EVENT_KEY_UP
+    let code: u16 = if key { KeyKit.code(event) } else { 0 }
+    let button: i64 = if kind == EVENT_OTHER || kind == EVENT_OTHER_UP { KeyKit.button(event) } else { 0 }
+    (keys_event_id(kind, code, button), if key { .Some(code) } else { .None })
+}
+
+/// The release of a key or button that moves a camera. Offer it first, before
+/// anything else can take it.
+priv fn keys_released(mut s: KeysPage, event: Ref) -> Option<freemix.studio_admin.KeymapAsk> needs { OutputKit, KeyKit } {
+    if s.held.is_empty() || event.raw == 0 { return .None }
+    let kind = OutputKit.kind(event)
+    if kind != EVENT_KEY_UP && kind != EVENT_LEFT_UP && kind != EVENT_RIGHT_UP && kind != EVENT_OTHER_UP { return .None }
+    let .Some(id) = keys_event_place(event).0 else { return .None }
+    keys_lift(mut s, id)
+}
+
+/// Once per pass: what is still held, and what is not although no release came.
+priv fn keys_held_turn(mut s: KeysPage, win: Ref, now: u64, mut asks: Vec<freemix.studio_admin.KeymapAsk>) needs { OutputKit, KeyKit } {
+    if s.held.is_empty() { return }
+    let buttons = OutputKit.pressed(OutputKit.event_class())
+    let downs: Vec<bool> = []
+    for row in s.held {
+        downs.push(match row.code {
+            .Some(code) => KeyKit.key_down(0, code) != 0
+            .None => row.id >= KEYS_BUTTONS && row.id < KEYS_BUTTONS + 64 && buttons & (1u64 << (row.id - KEYS_BUTTONS)) != 0
+        })
+    }
+    for ask in move keys_keep(mut s, win.raw != 0 && KeyKit.is_key(win), downs.view_of(), now / 1_000_000) { asks.push(move ask) }
+}
+
+/// The same for the main window, whose last pass admits nothing more.
+priv fn board_held(mut s: KeysPage, win: Ref, draining: bool, mut asks: Vec<freemix.studio_admin.KeymapAsk>) needs { OutputKit, KeyKit, std.sys.Clock } {
+    if !draining { keys_held_turn(mut s, win, std.sys.Clock.now(), mut asks) }
 }
 
 /// The system-wide keys that the system gave us, with its name for each.
@@ -80,15 +127,22 @@ priv fn keys_system_end(mut g: KeysSystem) needs { KeyKit } {
     g.held.clear()
 }
 
-/// A press of a system-wide key, which comes as an event of the system: 6 is
-/// down, and its data is the system's name for the key.
+/// The release of a held key or button, or a system-wide key, which comes as an
+/// event of the system. Its data is the system's name for the key. A camera
+/// stops when its key goes up, whoever would use that event.
 priv fn keys_system_event(g: KeysSystem, mut s: KeysPage, event: Ref, selected: Option<u64>, now: u64) -> Option<freemix.studio_admin.KeymapAsk> needs { OutputKit, KeyKit } {
-    if g.held.is_empty() || OutputKit.kind(event) != EVENT_SYSTEM || KeyKit.subtype(event) != 6 { return .None }
+    if keys_released(mut s, event) is .Some(ask) { return .Some(ask) }
+    if g.held.is_empty() || OutputKit.kind(event) != EVENT_SYSTEM { return .None }
+    let what = KeyKit.subtype(event)
+    if what != HOT_DOWN && what != HOT_UP { return .None }
     let name = KeyKit.data(event)
     for row in g.held {
         if row.1.to_i64() != name { continue }
+        // The place in this list may change while it is held; the name does not.
+        let id = KEYS_SYSTEM.saturating_add(row.1)
+        if what == HOT_UP { return keys_lift(mut s, id) }
         let press = freemix.automation.KeymapPress { stroke: row.0.stroke.clone(), system: true }
-        if keys_event(mut s, press, .None, .Free, selected, now / 1_000_000) is .Ask(ask) { return .Some(ask) }
+        if keys_event(mut s, press, .None, .Free, selected, now / 1_000_000) is .Ask(ask) { return keys_hold(mut s, id, .Some(row.0.code.to_u16()), ask, now / 1_000_000) }
     }
     .None
 }

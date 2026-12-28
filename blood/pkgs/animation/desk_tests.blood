@@ -59,7 +59,7 @@ test "keyframe editor: title curves move as the title renderer does" {
         }
         assert key_curve_saved(curve.name()) == .Some(curve) && curve.is_saved(.Title)
     }
-    assert key_curve_saved("Hold").is_none() && !KeyCurve.Hold.is_saved(.Title) && !KeyCurve.CubicIn.is_saved(.Scene)
+    assert key_curve_saved("Hold").is_none() && !KeyCurve.Hold.is_saved(.Title) && KeyCurve.Hold.is_saved(.Scene) && !KeyCurve.BounceIn.is_saved(.Scene)
 }
 
 priv fn dt_refused(saved: SavedKeys) -> bool { (try KeyDoc.read(saved)).is_err() }
@@ -74,15 +74,17 @@ test "keyframe editor: files that would lose something are refused" {
 }
 
 test "keyframe editor: other curves become few lines close to the curve" {
-    let curves = [KeyCurve.CubicInOut, .BackOut, .BounceOut, .Hold, .Custom(key_bezier(0.1, 1.6, 0.4, -0.5))]
-    for curve in curves {
+    // Numbers of a title cannot hold; the others have no saved name at all.
+    let curves: [(KeyCurve, KeyKind); 5] = [(.BounceIn, .Scene), (.BounceInOut, .Scene), (.BounceOut, .Scene), (.Hold, .Title),
+        (.Custom(key_bezier(0.1, 1.6, 0.4, -0.5)), .Scene)]
+    for (curve, kind) in curves {
         let track = KeyTrack { target: 1, channel: .X, keys: [dt_key(0, -300, curve), dt_key(60, 900)].to_vec() }
-        let flat = track.plain(.Scene)
+        let flat = track.plain(kind)
         assert flat.keys.len() > 2 && flat.keys.len() <= 61
         for k in flat.keys { assert k.curve == .Linear }
         for t in 0..=60u64 { assert (flat.at(t.to_f64()) - track.at(t.to_f64())).abs() <= 1.51 }
         // Flat tracks are what the file already holds.
-        assert flat.plain(.Scene) == flat
+        assert flat.plain(kind) == flat
     }
     // A long title segment stays bounded too.
     let long = KeyTrack { target: 1, channel: .Y, keys: [dt_key(0, 0, .BounceOut), dt_key(3_000_000, 30_000)].to_vec() }
@@ -154,7 +156,7 @@ test "keyframe editor: a drag is one undo step and undo is bounded" {
 test "keyframe editor: a save waits for its state and keeps the curve that was drawn" {
     let s = dt_open()
     s.select([dt_mark(1, .X, 0)])
-    assert s.set_curve(.CubicInOut)
+    assert s.set_curve(.BounceInOut)
     s.save()
     let .Some(out) = s.next_save() else { assert false; return }
     assert out.revision == 5 && out.owner == 7 && s.next_save().is_none()
@@ -164,7 +166,7 @@ test "keyframe editor: a save waits for its state and keeps the curve that was d
     s.sync(dt_source(6, out.saved), "")
     assert !s.is_saving() && !s.is_dirty() && !s.conflict
     // The file holds lines, this session still the curve.
-    assert s.doc.point(dt_mark(1, .X, 0)) == .Some(dt_key(0, 0, .CubicInOut))
+    assert s.doc.point(dt_mark(1, .X, 0)) == .Some(dt_key(0, 0, .BounceInOut))
     // Another session reads only the lines.
     let other = KeyDoc.read(out.saved)?
     assert other.tracks[0].keys.len() > 3

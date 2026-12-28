@@ -190,17 +190,7 @@ pub fn run_psd_cli(call: PsdCli) -> CliOutcome needs { freemix.vetting.FileTrial
             .Rejected { code, message, .. } => fail CliFailure.domain("${code}: ${message}"),
         }
     }
-    if call.expected is .Some(n) && session.revision != n {
-        fail CliFailure.domain("expected revision ${n}, found ${session.revision}; nothing was changed")
-    }
-
-    // The show refuses the number of an input that was removed.
-    let last = freemix.engine.top_input_number(session.show)
-    if call.input.is_none() && last == 0xffffffffffffffff { fail CliFailure.domain("no input number follows the last one; choose one with --id") }
-    let input = freemix.types.InputId { value: call.input ?? (last.saturating_add(1)) }
-    let name = call.name.clone() ?? freemix.model.unique_input_name(
-        freemix.model.media_input_name(call.source), session.show.inputs.map { row => row.name.clone() })
-    freemix.model.validate_input_name(name) catch { _ => fail CliFailure.domain("the file name cannot name an input; use --name") }
+    let (input, name) = new_title_place(session, call.expected, call.input, call.name, call.source)?
 
     // Ask the engine before storing anything. A refusal goes through the
     // normal path, which records its receipt.

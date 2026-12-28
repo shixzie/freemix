@@ -1,0 +1,21 @@
+namespace freemix.live_video
+
+test "scene curves: an overshoot of opacity or size stops at what a layer can be" {
+    let (show, project) = rig([box(16, 8, 32, 16)].to_vec())
+    show.frame_rate = freemix.types.FPS_30
+    // Two thirds of the way Back-Out is at 269 of 255.
+    show.scenes[0].animation.tracks = [scu_track("opacity", (0, 0), .BackOut, (30, 255))].to_vec()
+    show.current_frame = 20
+    let full = draw(show, project)?
+    assert red(full, 16, 8) == 200 && red(full, 47, 23) == 200
+    // One third of the way Back-In is below zero: there is no layer to draw.
+    let shrunk: [(str, i32); 4] = [("width", 32), ("height", 16), ("scale", 10_000), ("opacity", 255)]
+    for (property, end) in shrunk {
+        show.scenes[0].animation.tracks = [scu_track(property, (0, 0), .BackIn, (30, end))].to_vec()
+        show.current_frame = 10
+        let gone = draw(show, project)?
+        for y in 0..H { for x in 0..W { assert red(gone, x, y) == 0 } }
+        show.current_frame = 30
+        assert red(draw(show, project)?, 32, 16) == 200
+    }
+}

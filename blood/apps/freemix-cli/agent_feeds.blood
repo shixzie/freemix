@@ -5,6 +5,8 @@ namespace freemix_cli_main
 
 priv const AGENT_FEED_CHANGES: [str; 7] = ["data.refresh", "data.select", "data.hold", "data.resume", "data.add", "data.map", "data.remove"]
 
+priv const AGENT_FEED_RULE: str = "Two more are optional. fallback is text shown when the value is missing; for a number, whole digits. rule changes the value; for text: trim, blank_is_missing, case (upper or lower), prefix, suffix, format {decimals 0 to 6, thousands, point} to write a number as text, or date {pattern such as %d.%m.%Y %H:%M, input iso or seconds since 1970, utc_offset such as +02:00, source_offset for times that name none, while a date without a time is never moved, language en or es}. Offsets do not follow daylight saving time. For text and numbers: number {multiply, divide, offset, rounding: reject, truncate or half_away}. Under format and date a wrong value shows the fallback."
+
 priv fn agent_feed_owns(path: str) -> bool {
     path is "feeds.mappings" | "data.mappings" | "feeds.sources" | "data.sources" | "data.preview" | "data.grants" | "data.test" || agent_feed_writes(path)
 }
@@ -38,12 +40,13 @@ priv fn agent_feed_specs() -> Vec<AgentSpec> {
         agent_feed_id("mapping", "A name for the mapping, of letters, digits, - and _."),
         agent_feed_id("source", "Source from data.sources: one that was added, or one in may_map of data.grants."),
         agent_param("input", .Id, "Input ID of the title."),
-        agent_param("fields", .Array { limit: freemix.protocol.MAX_FEED_PREVIEW_FIELDS }, "Objects with field (field ID from titles.get), column (as data.test shows it) and kind (text, number or color)."),
+        agent_param("fields", .Array { limit: freemix.protocol.MAX_FEED_PREVIEW_FIELDS }, "Objects with field (field ID from titles.get), column (as data.test shows it) and kind (text, number or color). ${AGENT_FEED_RULE}"),
+        agent_param("elements", .Array { limit: freemix.protocol.MAX_FEED_ELEMENTS }, "Elements of the title that the row hides or shows: objects with element (element ID from designs.elements), column, and optionally hide_when (off, the default, or on) and off_word. A cell is off when it is empty, false, 0 or off_word. A column that the source does not have is empty.", true),
         agent_param("row", .Int { low: 0, high: freemix.protocol.MAX_FEED_ROW.to_i64() }, "Row counted from 0. Give a row, or key_column and value.", true),
         agent_param("key_column", .Text { bytes: freemix.protocol.MAX_FEED_COLUMN_BYTES }, "The column that names the row to follow.", true),
         agent_param("value", .Text { bytes: freemix.protocol.MAX_FEED_KEY_BYTES }, "What that column reads in the row.", true),
         agent_param("clear_when_missing", .Flag, "Empty the title when the row is gone. Otherwise it keeps what it shows.", true), run.clone()]))
-    out.push(agent_run_spec("data.remove", "Take back a mapping or a source that data.map or data.add made. The title keeps what it shows. A source must have no mapping.", .Graphics, "edit", [
+    out.push(agent_run_spec("data.remove", "Take back a mapping or a source that data.map or data.add made. The title keeps its fields, and elements that the mapping hid are shown again. A source must have no mapping.", .Graphics, "edit", [
         agent_param("kind", .Choice(["mapping", "source"]), "Which of the two the name is."),
         agent_feed_id("name", "Its name, from data.grants."), run]))
     out.push(agent_run_spec("data.hold", "Keep a title as it is: its mapping writes nothing until data.resume. A restart of the daemon ends the hold.", .Graphics, "edit", agent_feed_target()))
@@ -72,10 +75,24 @@ priv fn agent_feed_bind(args: std.json.Value) -> freemix.protocol.FeedDeskBind f
     for i in 0..agent_replay_rows(args, "fields", freemix.protocol.MAX_FEED_PREVIEW_FIELDS)? {
         let row = agent_replay_row(args, "fields", i)?
         let one = try {
-            agent_replay_fields(row, ["field", "column", "kind"])?
-            freemix.protocol.FeedDeskBindField { field: agent_id(row, "field")?, column: agent_text(row, "column")?, kind: agent_text(row, "kind")? }
+            agent_replay_fields(row, ["field", "column", "kind", "fallback", "rule"])?
+            let rule: Option<freemix.protocol.FeedRule> = .None
+            if agent_has(row, "rule") { rule = .Some(gx_record<freemix.protocol.FeedRule>(row, "rule")?) }
+            freemix.protocol.FeedDeskBindField { field: agent_id(row, "field")?, column: agent_text(row, "column")?, kind: agent_text(row, "kind")?
+                fallback: agent_feed_optional(row, "fallback")?, rule }
         } catch { e => fail agent_replay_row_error("fields", i, e) }
         fields.push(one)
+    }
+    let elements: Vec<freemix.protocol.FeedElementRule> = []
+    let given = if agent_has(args, "elements") { agent_replay_rows(args, "elements", freemix.protocol.MAX_FEED_ELEMENTS)? } else { 0 }
+    for i in 0..given {
+        let row = agent_replay_row(args, "elements", i)?
+        let one = try {
+            agent_replay_fields(row, ["element", "column", "hide_when", "off_word"])?
+            freemix.protocol.FeedElementRule { element: agent_id(row, "element")?, column: agent_text(row, "column")?
+                hide_when: agent_feed_optional(row, "hide_when")? ?? "off", off_word: agent_feed_optional(row, "off_word")? }
+        } catch { e => fail agent_replay_row_error("elements", i, e) }
+        elements.push(one)
     }
     let row: Option<u64> = .None
     if agent_has(args, "row") { row = .Some(agent_ranged(args, "row", 0, freemix.protocol.MAX_FEED_ROW.to_i64())?.to_u64()) }
@@ -83,6 +100,7 @@ priv fn agent_feed_bind(args: std.json.Value) -> freemix.protocol.FeedDeskBind f
         id: agent_text(args, "mapping")?, source: agent_text(args, "source")?, input: freemix.protocol.WireInputId { value: agent_id(args, "input")? }
         fields, row, key_column: agent_feed_optional(args, "key_column")?, key: agent_feed_optional(args, "value")?
         clear_when_missing: agent_has(args, "clear_when_missing") && agent_bool(args, "clear_when_missing")?
+        elements
     }
 }
 
@@ -157,7 +175,7 @@ priv fn agent_feed_refused(fault: freemix.protocol.FeedDeskFault) -> AgentError 
             .Closing => "The daemon is stopping."
             .NotAllowed => "Use only names from data.grants, a secret only for its own host, and only port 443."
             .BadSource => "Give folder and path, or url; table for sqlite and rows_xpath for xml; interval_ms from 1000."
-            .BadMapping => "Take field IDs and kinds from titles.get, columns from data.test, and give either row or key_column and value."
+            .BadMapping => "Take field IDs and kinds from titles.get, columns from data.test, and give either row or key_column and value. A rule and a fallback must fit the kind of their field. Take element IDs from designs.elements, each once."
             .IdTaken => "Choose another name."
             .InputTaken => "Remove the other mapping of this title first, or map another title."
             .InUse => "Remove its mappings first with data.remove."

@@ -1,0 +1,66 @@
+namespace freemixd_main
+
+// The gate before signed pushes. Their proof is a signature over the body, so
+// the headers decide only what cannot be one. `feed_*`, `zlt_*` and `social_*`
+// come from the tests beside this file.
+
+/// A push of `bytes` with these headers.
+priv fn ggp_push(path: str, headers: [(str, str)], bytes: u64 = 200_000) -> http.TestReq {
+    let req = http.TestReq.post(path).header("Host", "localhost")
+    for row in headers { req = req.header(row.0, row.1) }
+    req.body_text("x".repeat(bytes)).expect_continue()
+}
+
+priv fn ggp_refused(answer: http.TestRes, status: u16) -> bool { answer.status == status && !answer.saw_continue && answer.closed }
+
+test "hostile: a data push is asked for only when its headers can be those of one" {
+    let sessions = freemix.gateway.session_table()
+    defer freemix.gateway.end_sessions(move sessions)
+    let launch = feed_launch("live")?
+    provide { std.sys.Clock.Test, DataFeeds.Live(launch), SocialDesk.Off, FeedInnerApp, freemix.guest.MediaLinks.Off,
+        freemix.api.TokenAuthenticator.DenyAll, freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared } {
+        provide { DataPush } { provide { http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443, sessions, push_doors()) } {
+            let server = http.TestServer.new()?
+            let now = zoom_clock().1
+            let sign = std.text.repeat("0", 64)
+            let zoom = "v0=${sign}"
+            let stamp = "${now}"
+            let late = "${now + FEED_PUSH_AHEAD_MS + 1_000}"
+            let seconds = "${now / 1_000}"
+            let other = "${now / 1_000 + 3_600}"
+            for path in ["/v1/data/live", "/v1/data/none"] {
+                assert ggp_refused(server.call(ggp_push(path, [])), 401)
+                assert ggp_refused(server.call(ggp_push(path, [("X-FreeMix-Timestamp", stamp.clone()), ("X-FreeMix-Signature", "00")])), 401)
+                assert ggp_refused(server.call(ggp_push(path, [("x-zm-request-timestamp", seconds.clone()), ("x-zm-signature", "v0=")])), 401)
+                assert ggp_refused(server.call(ggp_push(path, [("X-FreeMix-Timestamp", late.clone()), ("X-FreeMix-Signature", sign.clone())])), 409)
+                assert ggp_refused(server.call(ggp_push(path, [("x-zm-request-timestamp", other.clone()), ("x-zm-signature", zoom.clone())])), 409)
+                for row in [("Origin", "https://evil.example"), ("Cookie", "a=b"), ("Sec-Fetch-Site", "cross-site")] {
+                    let answer = server.call(ggp_push(path, [("X-FreeMix-Timestamp", stamp.clone()), ("X-FreeMix-Signature", sign.clone()), (row.0.clone(), row.1.clone())]))
+                    assert ggp_refused(answer, 403)
+                }
+                // Read, and then refused alike whether the source exists or not.
+                let read = server.call(ggp_push(path, [("X-FreeMix-Timestamp", stamp.clone()), ("X-FreeMix-Signature", sign.clone())]))
+                assert read.saw_continue && read.status == 401
+            }
+            // More than the route takes stays refused by its length.
+            let flood = server.call(ggp_push("/v1/data/live", [("X-FreeMix-Timestamp", stamp.clone()), ("X-FreeMix-Signature", sign.clone())], MAX_FEED_PUSH_BYTES + 1))
+            assert flood.status == 413 && !flood.saw_continue
+            // A small one without a signature is still the route's to refuse and to count.
+            assert server.call(ggp_push("/v1/data/live", [], 100)).status == 401
+        } }
+    }
+}
+
+test "hostile: without data feeds nobody's push is asked for" {
+    let sessions = freemix.gateway.session_table()
+    defer freemix.gateway.end_sessions(move sessions)
+    provide { std.sys.Clock.Test, DataFeeds.Off, SocialDesk.Off, FeedInnerApp, freemix.guest.MediaLinks.Off,
+        freemix.api.TokenAuthenticator.DenyAll, freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared } {
+        provide { DataPush } { provide { http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443, sessions, push_doors()) } {
+            let server = http.TestServer.new()?
+            let signed = [("X-FreeMix-Timestamp", "${zoom_clock().1}"), ("X-FreeMix-Signature", std.text.repeat("0", 64))]
+            assert ggp_refused(server.call(ggp_push("/v1/data/live", signed)), 401)
+            assert ggp_refused(server.call(ggp_push("/v1/data/live", [])), 401)
+        } }
+    }
+}

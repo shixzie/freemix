@@ -1,0 +1,177 @@
+namespace freemix.engine
+
+// Cue and shortcut steps that select Preview, take an overlay off and fade to
+// black. The helpers `cs_` are in cue_sheet_tests, `odk_` in overlay_desk_tests.
+
+/// Input 4 is on overlay 2, which goes in 6 frames. Preview is input 2.
+priv fn cst_ready(show: ShowState) -> ShowState {
+    let out = step(show, .ConfigureOverlayTransition { channel: 2, transition: .Fade, duration_frames: 6 }).show
+    out = step(out, .TakeOverlay { channel: 2, source: cs_in(4) }).show
+    assert out.current_program() == .Some(cs_in(1)) && out.current_preview() == .Some(cs_in(2))
+    odk_tick(mut out, 10)
+    out
+}
+
+priv fn cst_one(actions: Vec<freemix.model.CueAction>) -> ShowState { cst_ready(cs_one(actions)) }
+
+/// Runs `frame` as the authority does: the pictures move on, then what is due.
+priv fn cst_frame(mut show: ShowState, frame: u64) {
+    odk_tick(mut show, 1)
+    for list in due_cue_lists(show, frame) {
+        let .Ok(plan) = plan_cue(show, list, .Advance, frame) else { assert false; return }
+        show = plan.show.clone()
+    }
+}
+
+test "cue steps: each does exactly what the operator's own command does" {
+    let rows: Vec<(freemix.model.CueAction, EngineCommand)> = [
+        (.Preview { input: cs_fix(3) }, .SelectPreview { input: cs_in(3) }),
+        (.OverlayOff { channel: 2 }, .OverlayDesk { edit: OverlayDeskEdit { channel: 2, change: .Off { cut: false } } }),
+        (.FadeToBlack { active: true, duration_frames: 9 }, .SetFadeToBlack { active: true, duration_frames: 9 }),
+        (.FadeToBlack { active: false, duration_frames: 9 }, .SetFadeToBlack { active: false, duration_frames: 9 }),
+    ]
+    for (action, command) in rows {
+        let show = cst_one([action.clone()])
+        let hand = step(show, command)
+        assert hand.accepted()
+        let cue = cs_go(show)?
+        assert cue.commands == [command.clone()] && cue.show.switcher == hand.show.switcher && cue.show.outputs == hand.show.outputs
+        let keyed = cs_shortcut(show, .Actions { actions: [action.clone()] })
+        let key = step(keyed, .FireShortcut { shortcut: 1, frame: 10 })
+        assert key.accepted() && key.show.switcher == hand.show.switcher && key.show.history == keyed.history
+    }
+    // The overlay goes with its own transition and is not cut.
+    let gone = cs_go(cst_one([.OverlayOff { channel: 2 }]))?.show
+    assert gone.switcher.overlays[1].active && gone.switcher.overlays[1].automatic.is_some()
+    odk_tick(mut gone, 6)
+    assert !gone.switcher.overlays[1].active
+}
+
+test "cue steps: Preview and the take of it are one turn, in the order they are written" {
+    let pair: Vec<freemix.model.CueAction> = [.Preview { input: cs_fix(3) }, .Cut, .OverlayOff { channel: 2 }, .FadeToBlack { active: true, duration_frames: 5 }]
+    let show = cst_one(pair)
+    let old = show.current_program()
+    let plan = cs_go(show)?
+    assert plan.commands.len() == 4 && plan.ran.map { r => (r.step, r.frame) } == [(0, 10), (1, 10), (2, 10), (3, 10)]
+    assert plan.ran[0].input == .Some(cs_in(3)) && plan.ran[1].input == .Some(cs_in(3)) && plan.ran[2].input.is_none()
+    assert plan.show.current_program() == .Some(cs_in(3)) && plan.show.current_preview() == old
+    let key = step(cs_shortcut(show, .Actions { actions: pair }), .FireShortcut { shortcut: 1, frame: 10 })
+    assert key.show.switcher == plan.show.switcher
+    // The other way round the old Preview goes to Program and input 3 stays on Preview.
+    let after = cs_go(cst_one([.Cut, .Preview { input: cs_fix(3) }]))?.show
+    assert after.current_program() == .Some(cs_in(2)) && after.current_preview() == .Some(cs_in(3))
+    // A selection is no take: the one take of a frame is still free, and only one.
+    assert cs_issue(plan_cue(cst_one([.Preview { input: cs_fix(3) }, .Preview { input: cs_fix(4) }, .Cut]), 1, .Go { cue: .None }, 10)) == ""
+    assert cs_issue(plan_cue(cst_one([.Cut, .Preview { input: cs_fix(3) }, .Cut]), 1, .Go { cue: .None }, 10)) == "conflicting_takes"
+}
+
+test "cue steps: after a selection the word Preview means the input it selected" {
+    let actions: Vec<freemix.model.CueAction> = [.Preview { input: cs_fix(3) }, .Fade { input: .Preview, duration_frames: 1 }]
+    let show = cst_one(actions)
+    let plan = cs_go(show)?
+    assert plan.ran[1].input == .Some(cs_in(3)) && plan.commands[1] == .TakeWithTransition { input: cs_in(3), kind: .Fade, duration_frames: 1 }
+    let key = step(cs_shortcut(show, .Actions { actions }), .FireShortcut { shortcut: 1, frame: 10 })
+    assert key.accepted() && key.show.switcher == plan.show.switcher
+    // Also after a wait, whatever the operator selected meanwhile.
+    let late = cs_go(cst_one([.Preview { input: cs_fix(3) }, .Wait { frames: 2 }, .Take { input: .Preview }]))?.show
+    late = step(late, .SelectPreview { input: cs_in(4) }).show
+    for frame in 11..=12u64 { cst_frame(mut late, frame) }
+    assert late.current_program() == .Some(cs_in(3))
+}
+
+test "cue steps: an input that is on Preview already is no refusal, and a fade that runs still is one" {
+    let actions: Vec<freemix.model.CueAction> = [.Preview { input: cs_fix(2) }, .Cut]
+    let show = cst_one(actions)
+    let plan = cs_go(show)?
+    assert plan.show.current_program() == .Some(cs_in(2)) && plan.ran.len() == 2 && plan.ran[1].input == .Some(cs_in(2))
+    let key = step(cs_shortcut(show, .Actions { actions }), .FireShortcut { shortcut: 1, frame: 10 })
+    assert key.accepted() && key.show.switcher == plan.show.switcher
+    // Alone it changes nothing, and the forecast says the same as the GO.
+    let still = cst_one([.Preview { input: cs_fix(2) }])
+    let alone = cs_go(still)?
+    assert alone.show.switcher == still.switcher
+    let .Ok(seen) = forecast_cue(still, 1, .None, 10) else { assert false; return }
+    assert seen.ran.len() == 1 && seen.fault.is_none() && seen.after == seen.before
+    // Closed since then, it is refused like any other selection of it.
+    still.inputs[1].lifecycle.closed = true
+    assert cs_issue(plan_cue(still, 1, .Go { cue: .None }, 10)) == "input_closed"
+    // While a fade to it runs it is on its way to Program and will not be on Preview after it.
+    let moving: Vec<freemix.model.CueAction> = [.Fade { input: cs_fix(2), duration_frames: 9 }, .Preview { input: cs_fix(2) }]
+    assert cs_issue(plan_cue(cst_one(moving), 1, .Go { cue: .None }, 10)) == "transition_in_progress"
+    assert cs_refused(step(cs_shortcut(show, .Actions { actions: moving }), .FireShortcut { shortcut: 1, frame: 10 })) == "transition_in_progress"
+    // The operator's own command keeps its answer, and so does a selection of what is on Program.
+    assert cs_refused(step(show, .SelectPreview { input: cs_in(2) })) == "preview_already_selected"
+    assert cs_issue(plan_cue(cst_one([.Preview { input: cs_fix(1) }]), 1, .Go { cue: .None }, 10)) == "preview_equals_program"
+}
+
+test "cue steps: a take before a selection never puts the old Preview on air" {
+    // Input 1 is on Program and 2 on Preview. The take leaves 1 on Preview, where the selection finds it.
+    let actions: Vec<freemix.model.CueAction> = [.Take { input: cs_fix(3) }, .Preview { input: cs_fix(1) }, .Overlay { channel: 1, input: .Preview }]
+    let show = cst_one(actions)
+    let plan = cs_go(show)?
+    let key = step(cs_shortcut(show, .Actions { actions }), .FireShortcut { shortcut: 1, frame: 10 })
+    assert key.accepted()
+    for after in [plan.show.clone(), key.show.clone()] {
+        assert after.current_program() == .Some(cs_in(3)) && after.current_preview() == .Some(cs_in(1))
+        assert after.switcher.overlays[0].source == .Some(cs_in(1))
+    }
+}
+
+test "cue steps: a step that is refused takes back all of its GO, and is told before the GO" {
+    let before: Vec<freemix.model.CueAction> = [.Preview { input: cs_fix(3) }, .FadeToBlack { active: true, duration_frames: 5 }]
+    let rows: Vec<(freemix.model.CueAction, str)> = [(.OverlayOff { channel: 5 }, "overlay_off"), (.Preview { input: cs_fix(4) }, "input_closed")]
+    for (last, issue) in rows {
+        let actions = before.clone()
+        actions.push(last.clone())
+        let show = cst_one(actions)
+        show.inputs[3].lifecycle.closed = issue == "input_closed"
+        assert cs_issue(plan_cue(show, 1, .Go { cue: .None }, 10)) == issue
+        let .Err(why) = forecast_cue(show, 1, .None, 10) else { assert false; return }
+        assert why.fields[0].code == issue
+        let go = step(show, .CueControl { list: 1, operation: .Go { cue: .None }, frame: 10 })
+        assert cs_refused(go) == issue && go.show == show && go.events.is_empty()
+        let keyed = cs_shortcut(show, .Actions { actions })
+        let pressed = step(keyed, .FireShortcut { shortcut: 1, frame: 10 })
+        assert cs_refused(pressed) == issue && pressed.show == keyed && pressed.events.is_empty()
+    }
+    // Behind a wait the GO runs, and the forecast has named the step that then fails.
+    let show = cst_one([.Preview { input: cs_fix(3) }, .Wait { frames: 2 }, .OverlayOff { channel: 5 }])
+    let .Ok(seen) = forecast_cue(show, 1, .None, 10) else { assert false; return }
+    let .Some((place, why)) = seen.fault else { assert false; return }
+    assert place.step == 2 && place.frame == 12 && why.fields[0].code == "overlay_off"
+    let real = cs_go(show)?.show
+    for frame in 11..=12u64 { cst_frame(mut real, frame) }
+    assert real.cues[0].fault_issue == .Some("overlay_off") && real.current_preview() == .Some(cs_in(3))
+}
+
+test "cue steps: the forecast ends where the GO ends, with black and the overlay in it" {
+    let show = cst_one([.Preview { input: cs_fix(3) }, .OverlayOff { channel: 2 }, .FadeToBlack { active: true, duration_frames: 10 },
+        .Wait { frames: 20 }, .Take { input: .Preview }, .FadeToBlack { active: false, duration_frames: 10 }])
+    let .Ok(seen) = forecast_cue(show, 1, .None, 10) else { assert false; return }
+    assert seen.fault.is_none() && !seen.more && seen.ran.map { r => (r.step, r.frame) } == [(0, 10), (1, 10), (2, 10), (4, 30), (5, 30)]
+    assert !seen.before.black && seen.before.overlays == [CueOverlay { channel: 2, input: cs_in(4) }]
+    assert seen.now.black && seen.now.overlays.is_empty() && seen.now.preview == .Some(cs_in(3)) && seen.now.program == seen.before.program
+    assert !seen.after.black && seen.after.program == .Some(cs_in(3))
+    let real = cs_go(show)?.show
+    for frame in 11..=29u64 { cst_frame(mut real, frame) }
+    std.test.assert_eq("before the wait ends", cue_picture(real), seen.now)
+    let .Some(main) = real.switcher.mix(1) else { assert false; return }
+    assert main.fade_to_black.automatic.is_none() && main.fade_to_black.position > 0
+    for frame in 30..=45u64 { cst_frame(mut real, frame) }
+    std.test.assert_eq("at its end", cue_picture(real), seen.after)
+}
+
+test "cue steps: a list that names a missing input or an impossible value cannot be saved or run" {
+    let show = cst_one([.Preview { input: cs_fix(99) }])
+    assert show.cues[0].unavailable == .Some(.MissingInput { cue: 1, action: 0, input: cs_in(99) })
+    let good = cst_one([.Cut])
+    assert ce_issue(good, .PutCue { list: 1, cue: cs_cue(2, [.Preview { input: cs_fix(99) }]) }) == "unknown_input"
+    for frames in [0u32, 3_601] {
+        assert ce_issue(good, .PutCue { list: 1, cue: cs_cue(2, [.FadeToBlack { active: true, duration_frames: frames }]) }) == "out_of_range"
+    }
+    let steps: Vec<freemix.model.CueAction> = [.Preview { input: .Selected }, .OverlayOff { channel: 8 }, .FadeToBlack { active: false, duration_frames: 3_600 }]
+    let saved = ce_apply(good, .PutCue { list: 1, cue: cs_cue(2, steps) })
+    let .Ok(sheets) = saved_cue_sheets(saved, 0) else { assert false; return }
+    assert sheets.lists[0].cues[1].actions == steps
+    assert std.json.decode<freemix.model.CueList>(std.json.encode(sheets.lists[0]))? == sheets.lists[0]
+}

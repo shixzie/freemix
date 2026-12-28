@@ -1,0 +1,387 @@
+namespace freemix.compositor
+
+// Deinterlacing against the truth. A woven picture is made as an interlaced
+// camera makes it: the even lines of the moment 0 and the odd lines of the
+// moment 1. The progressive picture of the moment 0 is what should come out.
+
+priv const DW: u64 = 320
+priv const DH: u64 = 180
+
+/// How the pattern moves from one field to the next.
+@derive(Copy)
+priv struct FieldMove {
+    dx: u64 = 0
+    dy: u64 = 0
+    /// Only a box of 120 by 80 moves, over a still background.
+    object: bool = false
+    /// `di_hard` instead of `di_scene`.
+    hard: bool = false
+    /// How far mode 3 is above mode 1, in decibels: measured, and rounded down
+    /// to a hundredth. A change of the rule may not make it less.
+    ahead: f64
+    /// The same above the woven picture, which is what doing nothing shows.
+    over: f64 = 0.0
+}
+
+@overflow(wrap)
+priv fn di_hash(x: u64, y: u64, seed: u64) -> i64 {
+    let v = x * 374_761_393 + y * 668_265_263 + seed * 2_246_822_519
+    let w = (v ^ (v >> 13)) * 1_274_126_177
+    ((w >> 16) & 255).to_i64()
+}
+
+/// Noise on a grid of `cell` pixels, even between its points.
+priv fn di_noise(x: u64, y: u64, cell: u64, seed: u64) -> i64 {
+    let (cx, cy, fx, fy) = (x / cell, y / cell, (x % cell).to_i64(), (y % cell).to_i64())
+    let n = cell.to_i64()
+    let top = di_hash(cx, cy, seed) * (n - fx) + di_hash(cx + 1, cy, seed) * fx
+    let low = di_hash(cx, cy + 1, seed) * (n - fx) + di_hash(cx + 1, cy + 1, seed) * fx
+    (top * (n - fy) + low * fy) / (n * n)
+}
+
+/// Channel `k` of a pattern with soft texture, slanted edges, upright bars
+/// and level lines of one to three pixels.
+priv fn di_scene(x: u64, y: u64, k: u64) -> u8 {
+    let v = di_noise(x, y, 24, k + 1) / 2 + di_noise(x, y, 7, k + 5) / 4
+    if (x * 3 + y * 2) % 131 < 50 { v += 70 }
+    if x % 53 < 4 { v -= 60 }
+    let line = y % 45
+    if line == 10 || line == 24 || line == 25 || (line >= 36 && line < 39) { v += 50 }
+    clamp_u8_i64(v)
+}
+
+/// A harder pattern, like a test card: flat boxes with hard edges, bars of six
+/// lines and bright hairlines on a slant.
+priv fn di_hard(x: u64, y: u64, k: u64) -> u8 {
+    let v = di_hash(x / 26, y / 22, k + 11)
+    if (x + y) % 37 == 0 || (x + 3 * y) % 71 < 2 { v = if k == 1 { 255i64 } else { 230i64 } }
+    if x % 64 < 8 && y / 6 % 2 == 1 { v = 255 - v }
+    clamp_u8_i64(v)
+}
+
+/// The progressive picture at a moment, counted in fields.
+priv fn di_view(m: FieldMove, time: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(DW * DH * 4)
+    for y in 0..DH {
+        for x in 0..DW {
+            let (sx, sy, flip) = if !m.object { (x + time * m.dx, y + time * m.dy, false) } else {
+                let (left, top) = (100 + time * m.dx, 50 + time * m.dy)
+                if x >= left && x < left + 120 && y >= top && y < top + 80 { (x + 500 - left, y + 700 - top, true) } else { (x, y, false) }
+            }
+            for k in 0..3u64 {
+                let v = if m.hard { di_hard(sx, sy, k) } else { di_scene(sx, sy, k) }
+                out.push(if flip { 255u8 - v } else { v })
+            }
+            out.push(255)
+        }
+    }
+    out
+}
+
+priv fn di_weave(even: [u8], odd: [u8], line: u64) -> Vec<u8> {
+    let out = even.to_vec()
+    for y in 0..even.len() / line { if y % 2 == 1 { for i in y * line..(y + 1) * line { out[i] = odd[i] } } }
+    out
+}
+
+/// Peak signal to noise in decibels over the colours; 99 for the same bytes.
+priv fn di_psnr(a: [u8], b: [u8]) -> f64 {
+    let sum: u64 = 0
+    for i in 0..a.len() {
+        if i % 4 == 3 { continue }
+        let d = effect_diff(a[i], b[i]).to_u64()
+        sum += d * d
+    }
+    if sum == 0 { return 99.0 }
+    10.0 * std.f64.log10(65_025.0 * (a.len() / 4 * 3).to_f64() / sum.to_f64())
+}
+
+/// Pixels that stick out from the lines above and below but not from their own field.
+priv fn di_combs(d: [u8], width: u64, height: u64) -> u64 {
+    let line = width * 4
+    let n: u64 = 0
+    for y in 2..height - 2 {
+        for x in 0..width {
+            let i = y * line + x * 4
+            let (c, up, down) = (d[i].to_i64(), d[i - line].to_i64(), d[i + line].to_i64())
+            if (c - up) * (c - down) > 900 && std.i64.abs(c - d[i - 2 * line].to_i64()) < 15 && std.i64.abs(c - d[i + 2 * line].to_i64()) < 15 { n += 1 }
+        }
+    }
+    n
+}
+
+priv fn di_mode(d: [u8], mode: u64) -> Vec<u8> { apply_video_effect(d, DW, DH, .Deinterlace { mode }) }
+
+priv fn di_tenths(v: f64) -> str {
+    let n = (v * 10.0).round().to_i64()
+    "${n / 10}.${n % 10}"
+}
+
+/// Every line of the bottom field from the lines above and below: one field
+/// alone, but drawn more smoothly than mode 1.
+priv fn di_smooth(d: [u8], line: u64) -> Vec<u8> {
+    let out = d.to_vec()
+    for y in 0..d.len() / line {
+        if y % 2 == 0 { continue }
+        let up = (y - 1) * line
+        let down = if (y + 1) * line < d.len() { (y + 1) * line } else { up }
+        for i in 0..line { out[y * line + i] = mean_u8(d[up + i], d[down + i]) }
+    }
+    out
+}
+
+/// Prints how near each mode comes to the progressive picture, and says what
+/// mode 3 does worse than it may. `still` is what it must reach where nothing moves.
+priv fn di_judge(moves: [FieldMove], still: f64) -> Vec<str> needs { std.sys.Stdio } {
+    let wrong: Vec<str> = []
+    let table: Vec<str> = ["DEINTERLACE dB against the progressive picture (combed pixels)"]
+    for m in moves {
+        let truth = di_view(m, 0)
+        let woven = di_weave(truth, di_view(m, 1), DW * 4)
+        let before = di_combs(woven, DW, DH)
+        let name = "${if m.hard { "hard " } else { "" }}${if m.object { "box" } else { "pan" }} ${m.dx},${m.dy}"
+        let row = "${name}: woven ${di_tenths(di_psnr(truth, woven))} (${before})"
+        let got: Vec<f64> = []
+        let combs: Vec<u64> = []
+        for mode in 0..4u64 {
+            let out = di_mode(woven, mode)
+            got.push(di_psnr(truth, out))
+            combs.push(di_combs(out, DW, DH))
+            row = "${row}  mode ${mode} ${di_tenths(got[mode])} (${combs[mode]})"
+        }
+        table.push("${row}  smooth field ${di_tenths(di_psnr(truth, di_smooth(woven, DW * 4)))}")
+        if got[3] < got[1] + m.ahead { wrong.push("${name}: ${got[3] - got[1]} dB above one field, was ${m.ahead}") }
+        if m.dx == 0 && m.dy == 0 {
+            // The woven picture is the truth here.
+            if got[3] < still { wrong.push("${name}: still detail is lost") }
+        } else {
+            let nothing = di_psnr(truth, woven)
+            if got[3] < nothing + m.over { wrong.push("${name}: ${got[3] - nothing} dB above doing nothing, may be ${m.over}") }
+            if combs[3] * 10 > before { wrong.push("${name}: combs are left") }
+        }
+    }
+    for row in table { std.sys.Stdio.eprintln(row) }
+    wrong
+}
+
+test "deinterlace: the adaptive mode keeps a still picture and takes the combs out of a moving one" {
+    // Where nothing moves it reaches 44.28 dB and not 99: on the two rows beside
+    // the one-pixel level line 139 pixels still pass for combs, where another
+    // edge crosses it. One field reaches 24.2 there. In the pictures with a box
+    // most of the picture stands still.
+    let moves: Vec<FieldMove> = [
+        FieldMove { ahead: 20.06 }, FieldMove { dx: 1, ahead: 3.30 }, FieldMove { dx: 3, ahead: 2.95 }, FieldMove { dx: 13, ahead: 2.41 },
+        // A known limit, for the reason given at the test card below.
+        FieldMove { dy: 1, ahead: 0.02 }, FieldMove { dy: 2, ahead: -0.73 },
+        // The dearest place of `COMB_MARGIN` and the weights that keep a still
+        // level line under noise: 1.65 without them.
+        FieldMove { dy: 3, ahead: 0.01 }, FieldMove { dx: 5, dy: 3, ahead: 1.80 },
+        FieldMove { dx: 4, object: true, ahead: 9.54 }, FieldMove { dx: 12, dy: 5, object: true, ahead: 8.35 }]
+    let wrong = provide { std.sys.SystemStdio } { di_judge(moves, 44.28) }
+    assert wrong == []
+}
+
+test "deinterlace: the known limit of the adaptive mode on a test card with hard edges and hairlines" {
+    // Below zero one field alone is better. That is a known limit and no goal:
+    // the mode sees one picture, in which a move of one line for each field
+    // looks like still detail, so slow moves up and down keep their combs. Only
+    // the picture before could tell. Mode 1 is the choice for a roll of credits.
+    // A still hairline on a slant looks like a comb and is broken, which is why
+    // the card reaches only 22.29 dB where nothing moves. The one moving case
+    // that is worse than doing nothing has the same cause: a small box moves
+    // slowly, and the hairlines that stand still around it lose more than the
+    // box gains.
+    let moves: Vec<FieldMove> = [
+        FieldMove { hard: true, ahead: 3.62 }, FieldMove { dx: 1, hard: true, ahead: 0.61 }, FieldMove { dx: 3, hard: true, ahead: -0.01 },
+        FieldMove { dx: 13, hard: true, ahead: 0.01 }, FieldMove { dy: 1, hard: true, ahead: -2.63 }, FieldMove { dy: 2, hard: true, ahead: -1.87 },
+        FieldMove { dy: 3, hard: true, ahead: -1.70 }, FieldMove { dx: 5, dy: 3, hard: true, ahead: -1.19 },
+        FieldMove { dx: 4, hard: true, object: true, ahead: 2.72, over: -0.95 }, FieldMove { dx: 12, dy: 5, hard: true, object: true, ahead: 2.59 }]
+    let wrong = provide { std.sys.SystemStdio } { di_judge(moves, 22.29) }
+    assert wrong == []
+}
+
+/// Samples that are off by more than `seen` codes, and those that jump by more
+/// from one frame to the next, on the line `at` and beside it: a still line
+/// `high` codes above grey under noise as strong as `sigma` codes, the same in
+/// all colours or not.
+priv fn di_flicker(high: i64, seen: u8, grey: bool, sigma: i64, at: u64) -> (u64, u64) {
+    let (width, height): (u64, u64) = (320, 24)
+    let (wrong, jumps): (u64, u64) = (0, 0)
+    let last: Vec<u8> = []
+    for frame in 0..8u64 {
+        let from: Vec<u8> = []
+        for y in 0..height { for x in 0..width { for k in 0..4u64 {
+            let sum: i64 = 0
+            for n in 0..4u64 { sum += di_hash(x, y, frame * 16 + (if grey { 0u64 } else { k }) * 4 + n + 100) }
+            let v = (if y == at { 100 + high } else { 100i64 }) + effect_round_div((sum - 510) * sigma * 10, 1478)
+            from.push(if k == 3 { 255u8 } else { clamp_u8_i64(v) })
+        } } }
+        let out = apply_video_effect(from, width, height, .Deinterlace { mode: 3 })
+        for y in at - 1..at + 2 {
+            let want = clamp_u8_i64(if y == at { 100 + high } else { 100i64 })
+            for i in y * width * 4..(y + 1) * width * 4 {
+                if i % 4 == 3 { continue }
+                if effect_diff(out[i], want) > seen { wrong += 1 }
+                if frame > 0 && effect_diff(out[i], last[i]) > seen { jumps += 1 }
+            }
+        }
+        last = move out
+    }
+    (wrong, jumps)
+}
+
+test "deinterlace: a still level line does not flicker under noise, on either field" {
+    let faults: Vec<str> = []
+    for (high, seen) in [(120i64, 20u8), (40, 12)] {
+        for grey in [false, true] {
+            for sigma in [1i64, 2] {
+                for at in [10u64, 11] {
+                    let (wrong, jumps) = di_flicker(high, seen, grey, sigma, at)
+                    // A known limit: a faint line on the top field under noise of
+                    // two codes, of 23,040 samples. The margin grows with the gap,
+                    // and beside a faint line the gap is small.
+                    let (most, often): (u64, u64) = if high != 40 || sigma != 2 || at != 10 { (0, 0) } else if grey { (150, 279) } else { (405, 717) }
+                    if wrong > most || jumps > often { faults.push("${high} codes high, grey ${grey}, sigma ${sigma}, line ${at}: ${wrong} wrong samples, ${jumps} jumps") }
+                }
+            }
+        }
+    }
+    assert faults == []
+}
+
+test "deinterlace: the adaptive mode gives back a still picture without single lines byte for byte" {
+    let still: Vec<u8> = []
+    for y in 0..DH {
+        for x in 0..DW {
+            let v = di_noise(x, y, 24, 3) / 2 + (if (x * 3 + y * 2) % 131 < 50 { 90i64 } else { 0i64 }) + (if y % 30 < 3 { 40i64 } else { 0i64 })
+            for k in 0..3u64 { still.push(clamp_u8_i64(v + k.to_i64() * 9)) }
+            still.push(if x / 40 % 2 == 0 { 255u8 } else { 90u8 })
+        }
+    }
+    assert di_mode(still, 3) == still
+    // A single level line is no comb, on either field.
+    for at in [51u64, 80] {
+        let plain: Vec<u8> = []
+        for y in 0..DH { for _ in 0..DW { for v in (if y == at { [250u8, 240, 20, 255] } else { [30u8, 40, 90, 255] }) { plain.push(v) } } }
+        assert di_mode(plain, 3) == plain
+    }
+}
+
+test "deinterlace: the adaptive mode shows one field on every line, the first and the last too" {
+    // A flash: the fields have nothing in common, in every channel or in one.
+    let dark = Rgba8.new(40, 60, 80, 255)
+    for bright in [Rgba8.new(200, 180, 160, 255), Rgba8.new(40, 60, 230, 255), Rgba8.new(40, 60, 80, 0)] {
+        for width in [1u64, 7, 8, 9, 20] {
+            for height in 1..=12u64 {
+                let from: Vec<u8> = []
+                let want: Vec<u8> = []
+                for y in 0..height {
+                    for _ in 0..width {
+                        let p = if y % 2 == 0 { dark } else { bright }
+                        for v in [p.r, p.g, p.b, p.a] { from.push(v) }
+                        for v in [dark.r, dark.g, dark.b, dark.a] { want.push(v) }
+                    }
+                }
+                for mode in [1u64, 3] {
+                    // Nothing below the last even line is known to mode 1 either.
+                    assert apply_video_effect(from, width, height, .Deinterlace { mode }) == want
+                    let rows = Vec.zeroed_u8(from.len())
+                    effect_band(from, width, height, .Deinterlace { mode }, 0, mut rows)
+                    assert rows == want
+                }
+            }
+        }
+    }
+}
+
+test "deinterlace: rows and float take the decisions of the plain 8-bit form on woven pictures" {
+    for (width, height) in [(61u64, 23u64), (64, 24), (9, 6), (8, 5), (5, 9), (320, 40)] {
+        for (dx, dy) in [(0u64, 0u64), (3, 0), (40, 9)] {
+            let from: Vec<u8> = []
+            for y in 0..height {
+                for x in 0..width {
+                    for k in 0..4u64 { from.push(di_scene(x + y % 2 * dx, y + y % 2 * dy, k)) }
+                }
+            }
+            let signal: Vec<f32> = []
+            for v in from { signal.push(code_unit(v)) }
+            for mode in 0..4u64 {
+                let effect: VideoEffect = .Deinterlace { mode }
+                let want = apply_video_effect(from, width, height, effect)
+                let float = apply_float_effect(signal, width, height, effect)?
+                for i in 0..want.len() { assert (float[i] * 255.0 - want[i].to_f32()).abs() < 0.6 }
+                for rows in [1u64, 2, 5, height] {
+                    let line = width * 4
+                    let codes = Vec.zeroed_u8(from.len())
+                    let wide_rows: Vec<f32> = Vec.filled(from.len(), 2.0f32)
+                    for n in 0..(height + rows - 1) / rows {
+                        let (at, end) = (n * rows * line, std.num.min((n + 1) * rows, height) * line)
+                        effect_band(from, width, height, effect, n * rows, mut codes[at..end])
+                        float_effect_band(effect, signal, width, height, n * rows, mut wide_rows[at..end])
+                    }
+                    assert codes == want
+                    assert wide_rows == float
+                }
+            }
+        }
+    }
+}
+
+test "deinterlace: the adaptive mode makes the pictures that the shader's functions make" {
+    // The sums come from the field functions of `EFFECTS_MSL` in pkgs/metal,
+    // compiled as C++ and run on these pictures; no GPU took part. Whoever
+    // changes the rule changes both and takes the sums again.
+    let sums: [(u64, u64, u64); 10] = [
+        (1u64, 1u64, 3635690025u64), (1, 8, 689761760), (17, 1, 2351301569), (7, 4, 525329935),
+        (8, 5, 1702693969), (9, 6, 3124559499), (19, 23, 2413594065), (61, 24, 3536211958),
+        (128, 7, 1843043758), (91, 35, 3280966540)]
+    for (width, height, want) in sums {
+        let from: Vec<u8> = []
+        for y in 0..height { for x in 0..width { for k in 0..4u64 {
+            from.push(((x * 7 + y / 3 * 40 + k * 30 + y % 2 * (x / 16 % 2) * 90 + x * y * 13 % 23) % 256).to_u8())
+        } } }
+        let sum: u64 = 1_469_598_103
+        for v in apply_video_effect(from, width, height, .Deinterlace { mode: 3 }) { sum = (sum * 31 + v.to_u64()) % 4_294_967_291 }
+        assert sum == want
+    }
+}
+
+// Costs on a full HD picture: `blood bench -k deinterlace pkgs/compositor`.
+
+priv const BENCH_WIDTH: u64 = 1920
+priv const BENCH_HEIGHT: u64 = 1080
+
+priv fn bench_woven() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(BENCH_WIDTH * BENCH_HEIGHT * 4)
+    for y in 0..BENCH_HEIGHT {
+        // The left half stands still.
+        for x in 0..BENCH_WIDTH { for k in 0..4u64 { out.push(di_scene(if x < BENCH_WIDTH / 2 { x } else { x + y % 2 * 6 }, y, k)) } }
+    }
+    out
+}
+
+priv fn bench_codes(mut b: std.perf.Bencher, mode: u64) -> u64 {
+    let from = bench_woven()
+    let out = Vec.zeroed_u8(from.len())
+    while b.step() { effect_band(from, BENCH_WIDTH, BENCH_HEIGHT, .Deinterlace { mode }, 0, mut out) }
+    out[out.len() / 2].to_u64()
+}
+
+pub fn bench_deinterlace_codes_blend(mut b: std.perf.Bencher) -> u64 { bench_codes(mut b, 0) }
+
+pub fn bench_deinterlace_codes_adaptive(mut b: std.perf.Bencher) -> u64 { bench_codes(mut b, 3) }
+
+pub fn bench_deinterlace_plain_adaptive(mut b: std.perf.Bencher) -> u64 {
+    let from = bench_woven()
+    let n: u64 = 0
+    while b.step() { n += apply_video_effect(from, BENCH_WIDTH, BENCH_HEIGHT, .Deinterlace { mode: 3 })[from.len() / 2].to_u64() }
+    n
+}
+
+pub fn bench_deinterlace_float_adaptive(mut b: std.perf.Bencher) -> u64 {
+    let from: Vec<f32> = []
+    for v in bench_woven() { from.push(code_unit(v)) }
+    let out: Vec<f32> = Vec.filled(from.len(), 0.0f32)
+    while b.step() { float_effect_band(.Deinterlace { mode: 3 }, from, BENCH_WIDTH, BENCH_HEIGHT, 0, mut out) }
+    (out[out.len() / 2] * 255.0).to_u64()
+}

@@ -126,6 +126,8 @@ pub shareable service WebAccess default WebAccess.Off {
     /// answers with the seconds to wait, refuse even a good one: the address
     /// has tried too many.
     fn attempt(client: str, token: str, known: bool) -> Option<u64>
+    /// A line of the gateway for the daemon's log. It holds nothing secret and nothing that a client wrote.
+    fn note(_line: str) {}
 }
 
 pub layer WebAccess.Off: WebAccess {
@@ -386,6 +388,7 @@ pub layer WebAccess.Logged: WebAccess needs { WebAccess, std.sys.Stdio } {
         if answer.revoked_principal is .Some(_) && line is .Some(text) { std.sys.Stdio.eprintln(text) }
         answer
     }
+    fn note(line: str) { std.sys.Stdio.eprintln(line) }
     ..
 }
 

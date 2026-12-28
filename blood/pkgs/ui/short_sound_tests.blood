@@ -1,0 +1,7 @@
+namespace freemix.ui
+
+test "statistics: the row of the sound output says too little sound, not a late show" {
+    let text = station_row_text(freemix.protocol.StatisticsRow { metric: "sound.output_underruns", subject: "headphones", unit: "count", value: .Some(3) })
+    assert text.en.starts_with("Too little sound waiting for the sound output") && text.es.starts_with("Muy poco sonido en espera para la salida de sonido")
+    assert !text.en.contains("late") && !text.es.contains("tarde")
+}

@@ -164,6 +164,7 @@ pub struct ControlCore {
     pub engine: freemix.command.CommandState<freemix.engine.ShowState, Vec<freemix.engine.EngineOutcome>>
     /// Process-local capability and tally. Neither belongs in a project file.
     priv recorded_replay: Option<RecordedReplay> = .None
+    priv bar_hands: Vec<BarHand> = []
     priv native_inputs: Option<Vec<freemix.types.InputId>> = .None
     /// The histories that the host keeps for delays. None where it plays no media.
     priv delay_rooms: Option<Vec<DelayRoom>> = .None
@@ -181,6 +182,8 @@ pub struct ControlCore {
     priv input_fault: Option<InputFault> = .None
     priv armed_beat: Option<BeatReservation> = .None
     priv last_beat: Option<freemix.types.BeatNotice> = .None
+    /// The launch that has fired and that the next revision tells of.
+    priv beat_record: BeatRecord = BeatRecord {}
     priv playlist_retry: Option<PlaylistRetry> = .None
     priv cue_retries: CueClockRetries = CueClockRetries {}
     /// Grants never survive a restart. Held runs require a fresh decision.
@@ -226,6 +229,11 @@ pub struct ControlCore {
     priv deciding: Option<DecisionFlight> = .None
     priv lost_decisions: Vec<str> = []
     priv decision_waits: bool = false
+    /// See list_turn.blood.
+    priv commands: CommandQueue = CommandQueue {}
+    priv list_turns: Vec<ListTurn> = []
+    /// In this frame the journal is kept for a list.
+    priv list_next: bool = false
     priv published: Option<bool> = .None
     /// The appends of the writer that have ended, for `ShowMark`.
     priv appends: u64 = 0

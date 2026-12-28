@@ -488,6 +488,16 @@ priv fn rtmp_take_sound(mut r: RtmpReader, n: u64, cut: Option<freemix.live_sour
     out
 }
 
+/// A tick for which nothing was there.
+priv fn rtmp_run_dry(mut r: RtmpReader, video: bool) {
+    if r.pace.begun || (!video && r.deck.primed) { r.underruns += 1 }
+    if video && r.deck.primed {
+        r.deck.primed = false
+        r.reserve = std.num.min<u64>(r.reserve + 2, r.most / 2)
+    }
+    pace_dry(mut r.pace, rtmp_owed(r))
+}
+
 priv fn rtmp_take(mut r: RtmpReader, samples: u64) -> Option<RtmpPublishTick> {
     if r.child is .None || samples > RTMP_DECK_RATE / 2 { return .None }
     let video = r.deck.video && !r.deck.blind
@@ -499,12 +509,7 @@ priv fn rtmp_take(mut r: RtmpReader, samples: u64) -> Option<RtmpPublishTick> {
     let need = if video && r.pace.begun && !r.deck.primed { r.reserve } else { 1u64 }
     let ready = if video { rtmp_waiting(r) >= need || (sounds && r.deck.frames.len() >= r.most) } else { sounds }
     if !ready {
-        if r.pace.begun || (!video && r.deck.primed) { r.underruns += 1 }
-        if video && r.deck.primed {
-            r.deck.primed = false
-            r.reserve = std.num.min<u64>(r.reserve + 2, r.most / 2)
-        }
-        pace_dry(mut r.pace, rtmp_owed(r))
+        rtmp_run_dry(mut r, video)
         return .None
     }
     if video && !r.pace.begun && !rtmp_open(mut r) { return .None }

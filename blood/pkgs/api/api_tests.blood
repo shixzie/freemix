@@ -402,9 +402,8 @@ test "ControlApi transition converts milliseconds using snapshot frame rate" {
                 Option<str>.Some("Bearer test-token"),
             )?
             let with_input = AuthorityProbe.commands()
-            assert with_input.len() == 2u64
-            assert with_input[0].payload == freemix.protocol.CommandPayload.SelectPreview { input: api_id(3) }
-            assert with_input[1].payload == freemix.protocol.CommandPayload.Fade { duration_frames: 30u32 }
+            assert with_input.len() == 1u64
+            assert with_input[0].payload == freemix.protocol.CommandPayload.TakeInput { input: api_id(3), kind: .Some(.Fade), duration_frames: 30u32 }
             AuthorityProbe.clear()
             AuthorityProbe.set_snapshot(api_snapshot_at(12, 30000, 1001))
             let _: ApiCommandAck = client.switch_transition(
@@ -596,9 +595,8 @@ test "ControlApi raw vMix HTTP route serves XML and executes translated commands
         let cut = http.call(http.Method.Get, "/api?Function=Cut&Input=3", "Authorization: Bearer test-token")
         assert response_body(cut) == "OK"
         let cut_commands = AuthorityProbe.commands()
-        assert cut_commands.len() == 2u64
-        assert cut_commands[0].payload == freemix.protocol.CommandPayload.SelectPreview { input: api_id(3) }
-        assert cut_commands[1].payload == freemix.protocol.CommandPayload.Cut
+        assert cut_commands.len() == 1u64
+        assert cut_commands[0].payload == freemix.protocol.CommandPayload.TakeInput { input: api_id(3), kind: .None, duration_frames: 0 }
         AuthorityProbe.clear()
 
         let fade = http.call(http.Method.Get, "/api?Function=Fade&Duration=1000", "Authorization: Bearer test-token")

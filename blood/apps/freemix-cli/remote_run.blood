@@ -138,7 +138,7 @@ priv fn remote_role(action: RemoteAction) -> freemix.protocol.Role {
         .Replay { op: .Return { .. } } => .Operator,
         .Replay { .. } => .Replay,
         .Reel { edit } => match edit {
-            .Create { .. } | .Replace { .. } | .Clip { .. } | .Build { .. } | .Music { .. } | .Undo | .Redo | .Delete { .. } => .Graphics,
+            .Create { .. } | .Replace { .. } | .Clip { .. } | .Build { .. } | .Music { .. } | .Sound { .. } | .Undo | .Redo | .Delete { .. } => .Graphics,
             .Export { .. } | .Cancel { .. } | .Forget { .. } => .Replay,
         },
     }
@@ -239,6 +239,7 @@ priv fn remote_session_as(call: RemoteInvocation, role: freemix.protocol.Role) -
         .Routing(.Displays) => display_list(snapshot, call.json),
         .Routing(.Routes) => route_list(snapshot, call.json),
         .Routing(.FadeSettings) => fade_list(snapshot, call.json),
+        .Routing(.Guides) => guides_list(snapshot, call.json),
         .Routing(.Mixes) => bank_list(snapshot, call.json, false),
         .Routing(.PlaylistStatus) => playlist_list(snapshot, w.playlist, call.json),
         .Desk { action, .. } => desk_session(fd, mut w, call, action, role, snapshot, until)?,
@@ -354,6 +355,20 @@ priv fn remote_stream_text(s: freemix.protocol.StreamStatusSample) -> str {
 priv fn remote_live_lan_text(s: freemix.protocol.LiveLanStatus) -> str {
     let out = "state=${s.state.token()} viewers=${s.viewers} egress_kbps=${s.egress_kbps}"
     if !s.url.is_empty() { out.push(" url=${remote_clean(s.url)}") }
+    if s.load is .Some(load) {
+        out.push(" sent_kbps=${load.sent_kbps} window_ms=${load.window_ms} planned_seat_kbps=${load.planned_seat_kbps} planned_full_kbps=${load.planned_full_kbps} turned_away=${load.turned_away}")
+    }
+    out
+}
+
+/// A line for each viewer.
+priv fn remote_viewer_text(s: freemix.protocol.LiveLanStatus) -> str {
+    let out: str = ""
+    if s.load is .Some(load) {
+        for row in load.viewers {
+            out.push("live-lan viewer ${row.number} sent_kbps=${row.sent_kbps} skipped=${row.skipped} quiet_ms=${row.quiet_ms}\n")
+        }
+    }
     out
 }
 
@@ -366,6 +381,7 @@ pub fn remote_status_text(status: RemoteStatus) -> str {
             .None => if s.enabled { "state=unreported" } else { "state=off" },
         }
         out.push("live-lan saved=${remote_flag(s.enabled)} source=${s.source.token()} max_viewers=${s.max_viewers} pin=${if s.has_pin { "set" } else { "none" }} ${runtime}\n")
+        if lan.runtime is .Some(report) { out.push(remote_viewer_text(report)) }
     }
     for row in status.recorders {
         let runtime = match row.runtime.clone() { .Some(s) => remote_recorder_text(s), .None => "state=unreported" }
@@ -407,7 +423,7 @@ priv fn remote_update(w: RemoteWire, snapshot: freemix.protocol.SnapshotMessage,
 priv fn remote_update_text(update: RemoteUpdate, inputs: Vec<freemix.protocol.InputStatus>) -> str {
     let out: str = ""
     if update.revision is .Some(n) { out.push("revision ${n} changed=${std.text.join(update.changed, ",")}\n") }
-    if update.live_lan is .Some(s) { out.push("live-lan ${remote_live_lan_text(s)}\n") }
+    if update.live_lan is .Some(s) { out.push("live-lan ${remote_live_lan_text(s)}\n${remote_viewer_text(s)}") }
     for s in update.recorders { out.push("recorder id=${s.recorder.value} ${remote_recorder_text(s)}\n") }
     for s in update.streams { out.push("stream id=${s.target.value} ${remote_stream_text(s)}\n") }
     for s in update.displays { out.push("${freemix.routing.signal_text(s)}\n") }

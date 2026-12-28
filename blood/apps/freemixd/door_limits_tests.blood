@@ -1,0 +1,70 @@
+namespace freemixd_main
+
+// How much a stranger can make the daemon hold where the proof is in the body:
+// the numbers of SECURITY_REVIEW.md, 3.3. In small chunks the framing counts as
+// well, since Blood's `http` package keeps a chunked request whole until its
+// end: up to twice the limit of the route and 65,536 bytes.
+
+/// A chunked body of one byte in each chunk, `bytes` * 6 + 5 on the wire.
+priv fn dlm_drip(bytes: u64) -> str { "${"1\r\nx\r\n".repeat(bytes)}0\r\n\r\n" }
+
+/// `most` on the wire is 2 * the route's limit + 65,536: a little less is read to its end, a little more is not.
+priv fn dlm_holds(server: http.TestServer, req: http.TestReq, most: u64, read: u16) -> bool needs { http.Exchange } {
+    let inside = server.call(req.clone().header("Transfer-Encoding", "chunked").body_text(dlm_drip(most / 6 - 50)))
+    let outside = server.call(req.clone().header("Transfer-Encoding", "chunked").body_text(dlm_drip(most / 6 + 50)))
+    inside.status == read && outside.status == 413 && outside.closed
+}
+
+test "door limits: a push with made-up headers, whole and in small chunks" {
+    let sessions = freemix.gateway.session_table()
+    defer freemix.gateway.end_sessions(move sessions)
+    let feeds = feed_launch("live")?
+    let source = "{\"id\":\"hook\",\"zoom\":{},\"secret_env\":\"FREEMIXD_SOCIAL_ZOOM\"}"
+    let social: SocialLaunch = provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("FREEMIXD_SOCIAL_ZOOM", ZLT_SECRET)
+        plan_social(std.bytes.of_str(social_text(source, SOCIAL_TITLE)).view_of(), feed_logins(), [])?
+    }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, SocialDesk.Live(social), DataFeeds.Live(feeds), SocialInnerApp, freemix.guest.MediaLinks.Off,
+        freemix.api.TokenAuthenticator.DenyAll, freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        provide { DataPush, SocialRoutes(true) } { provide { http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443, sessions, push_doors()) } {
+            let server = http.TestServer.new()?
+            let wall = zoom_clock().1
+            let zeros = std.text.repeat("0", 64)
+            let data = http.TestReq.post("/v1/data/none").header("Host", "localhost").header("X-FreeMix-Timestamp", "${wall}").header("X-FreeMix-Signature", zeros)
+            let zoom = http.TestReq.post("/v1/social/zoom/none").header("Host", "localhost").header("x-zm-request-timestamp", "${wall / 1_000}").header("x-zm-signature", "v0=${zeros}")
+            for (req, limit) in [(data.clone(), 262_144u64), (zoom.clone(), 65_536u64)] {
+                assert server.call(req.clone().body_text("x".repeat(limit))).status == 401
+                assert server.call(req.clone().body_text("x".repeat(limit + 1))).status == 413
+            }
+            assert dlm_holds(server, data, 589_824, 401) && dlm_holds(server, zoom, 196_608, 401)
+            // Zoom's headers at the door of the data feeds: refused by its length, but not when it comes in chunks.
+            let both = http.TestReq.post("/v1/data/none").header("Host", "localhost").header("x-zm-request-timestamp", "${wall / 1_000}").header("x-zm-signature", "v0=${zeros}")
+            assert ggp_refused(server.call(both.clone().body_text("x".repeat(65_537)).expect_continue()), 413)
+        } }
+    }
+}
+
+test "door limits: a guest's request with an invitation nobody gave, whole and in small chunks" {
+    let sessions = freemix.gateway.session_table()
+    defer freemix.gateway.end_sessions(move sessions)
+    provide { std.sys.Clock.Test, GuestDice, GuestBodyNeighbour, GuestDeskProbe } { provide { freemix.guest.GuestLobby.Live } {
+        provide { freemix.guest.MediaLinks.Live } { provide { freemix.guest_media.GuestRtc.Off, GuestRoutes(true), freemix.web_access.ClientAddress.Shared, GuestMediaRoutes(true) } {
+            provide { freemix.api.TokenAuthenticator.DenyAll, freemix.web_access.WebAccess.Off, http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443, sessions, PushDoors {}) } {
+                let server = http.TestServer.new()?
+                // Read, for the invitation is in the body. Without a seat's token nothing of the others is.
+                assert server.call(gr_post("/v1/guest/claim", "x".repeat(40_960)).expect_continue()).saw_continue
+                let long = server.call(gr_post("/v1/guest/claim", "x".repeat(40_961)).expect_continue())
+                assert long.status == 413 && !long.saw_continue
+                assert !server.call(gr_post("/v1/guest/poll", "x".repeat(40_960)).expect_continue()).saw_continue
+                let claim = http.TestReq.post("/v1/guest/claim").header("Host", "mix.local:8443").header("Origin", "https://mix.local:8443").header("Content-Type", "application/json")
+                let read = server.call(claim.clone().body_text("x".repeat(100))).status
+                assert dlm_holds(server, claim, 147_456, read)
+                // A token of the right form is enough here, whoever made it up.
+                let made_up = http.TestReq.post("/v1/guest/poll").header("Host", "mix.local:8443").header("Origin", "https://mix.local:8443")
+                    .header("Content-Type", "application/json").header("Authorization", "Bearer fms1_${GR_HEX}")
+                assert server.call(made_up.body_text("x".repeat(40_960)).expect_continue()).saw_continue
+            }
+        } }
+    } }
+}

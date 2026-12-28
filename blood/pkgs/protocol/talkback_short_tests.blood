@@ -1,0 +1,15 @@
+namespace freemix.protocol
+
+test "talkback desk: the counts of holes are left out where nobody counts, and kept where one does" {
+    let status = TalkDeskStatus { run: 7, held: true, lease: .Some(wt_lease()), expires_in_ms: 2000, key: 3, lines: [], inputs: [] }
+    status.lines.push(TalkLine {
+        guest: wt_guest(), name: "Ana", input: .None, microphone: true, talking: false, listening: false,
+        levels: TalkLevels { gain_millidb: 0, muted: false, talk_gain_millidb: 0, dim: true }, fault: .None,
+        delay_ms: .None, delay: .Unknown, echo: .Unknown })
+    assert !std.json.encode(status).contains("underruns")
+    status.mic_underruns = .Some(0)
+    status.lines[0].voice_underruns = .Some(3)
+    let line = std.json.encode(status)
+    assert line.contains("\"mic_underruns\":0") && line.contains("\"voice_underruns\":3")
+    assert std.json.decode<TalkDeskStatus>(line)? == status
+}

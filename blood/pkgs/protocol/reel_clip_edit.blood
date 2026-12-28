@@ -23,6 +23,8 @@ pub enum ReelClipChange {
     Remove
     /// New settings. The clip keeps its ID whatever `clip.id` says.
     Replace { clip: ReelClip }
+    /// The clip's own sound, and nothing else.
+    Sound { on: bool }
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -38,7 +40,7 @@ pub fn ReelClipEdit.is_valid(e: ReelClipEdit) -> bool {
     if e.clip is .Position { position, .. } { if position.to_u64() >= MAX_REEL_CLIPS { return false } }
     match e.change {
         .Move { to } => to.to_u64() < MAX_REEL_CLIPS,
-        .Remove => true,
+        .Remove | .Sound { .. } => true,
         .Replace { clip } => {
             // A dissolve is checked against the clip's position by the worker.
             let alone = ReelClip { id: .None, dissolve_frames: 0, ..clip }

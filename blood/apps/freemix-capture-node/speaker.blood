@@ -53,6 +53,8 @@ priv struct Speaker {
     read: u64 = 0
     holes: u64 = 0
     minute_ms: u64 = 0
+    /// Pulls of ten milliseconds that found too little sound of the studio.
+    short: u64 = 0
 }
 
 /// `--verbose` makes the player say when it ran dry.
@@ -94,7 +96,10 @@ priv fn speaker_push(mut s: Speaker, samples: Vec<f32>) {
 priv fn speaker_ten(mut s: Speaker) -> Vec<f32> {
     let left = Vec.filled(SPEAKER_STEP, 0.0f32)
     let right = Vec.filled(SPEAKER_STEP, 0.0f32)
-    if s.left.take() is .Some(queue) { let _ = queue.pull_block(mut left); s.left = .Some(move queue) }
+    if s.left.take() is .Some(queue) {
+        if queue.pull_block(mut left).fell_short() { s.short += 1 }
+        s.left = .Some(move queue)
+    }
     if s.right.take() is .Some(queue) { let _ = queue.pull_block(mut right); s.right = .Some(move queue) }
     let both: Vec<f32> = Vec.with_capacity(SPEAKER_STEP * 2)
     for f in 0..SPEAKER_STEP {

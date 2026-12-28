@@ -216,7 +216,7 @@ test "surface t-bar: a pull made while the disk held the show takes only the Pre
                         let .Some(mix) = after.bar(1) else { assert false; return }
                         assert mix.held.is_none() && ControlSurface.report().input.refused == 0
                         assert after.program == if made { before.preview } else { before.program }
-                        assert ControlSurface.report().input.dropped == if made { 0u64 } else { 1u64 }
+                        assert ControlSurface.report().input.dropped_pulls == if made { 0u64 } else { 1u64 }
                         if rival { assert after.preview == .Some(other) }
                         freemix.persistence.JournalLane.close()
                         freemix.persistence.JournalLane.end()
@@ -228,9 +228,10 @@ test "surface t-bar: a pull made while the disk held the show takes only the Pre
     }
 }
 
-/// One show frame, then the ticker as the daemon mounts it.
-priv fn sub_tick(frame: u64) needs { SuStage, http.Ticker } {
+/// One show frame, then the ticker as the daemon mounts it. It reads the clock itself.
+priv fn sub_tick(frame: u64) needs { SuStage, http.Ticker, std.sys.Clock, std.sys.Clock.TestControl } {
     SuStage.tick(frame)
+    std.sys.Clock.Test.advance(std.time.millis((frame * 33).saturating_sub(ptz_now()).to_i64()))
     let _ = http.Ticker.on_tick(frame * 33)
 }
 
@@ -256,7 +257,7 @@ test "surface t-bar: a take that the journal refuses is made as soon as it can b
     let core = su_core()
     let left = std.sync.Shared.new_mutex<u64>(0u64)
     defer std.sync.Shared.release_mutex(move left)
-    provide { std.sys.Stdio.Capture, SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         provide { OscNet, SuAuthority(core), DoorIdle } { provide { SubFull(left) } {
             provide { SurfaceBook.Off, ControlSurface.Live(config) } { provide { SurfaceTicker } {
                 let _ = ControlSurface.open()?
@@ -283,10 +284,10 @@ test "surface t-bar: a take that the journal refuses is made as soon as it can b
                 for frame in 7..310 { sub_tick(frame) }
                 assert sub_held() == .Some(0) && sub_program(2)
                 // Ten seconds.
-                assert ControlSurface.report().input.refused == 2 + 15 && ControlSurface.report().stuck == 2
+                assert ControlSurface.report().input.refused == 2 + 15 && SuStage.counts() == .Some(SurfaceCounts { stuck: 1 })
                 left.with_mutex { mut n => n = 0 }
                 for frame in 310..342 { sub_tick(frame) }
-                assert sub_held().is_none() && sub_program(1) && ControlSurface.report().stuck == 0
+                assert sub_held().is_none() && sub_program(1) && SuStage.counts() == .Some(SurfaceCounts {})
 
                 // Unplugged it is stuck all the same, until somebody ends it.
                 left.with_mutex { mut n => n = 1_000_000 }
@@ -294,15 +295,46 @@ test "surface t-bar: a take that the journal refuses is made as soon as it can b
                 for frame in 342..440 { sub_tick(frame) }
                 SuMidi.plug(.None)
                 for frame in 440..450 { sub_tick(frame) }
-                assert sub_held() == .Some(0) && ControlSurface.report().stuck == 2
+                assert sub_held() == .Some(0) && SuStage.counts() == .Some(SurfaceCounts { stuck: 1 })
                 left.with_mutex { mut n => n = 0 }
                 assert sub_other(.Commit, "by hand")
                 sub_tick(450)
-                assert sub_program(2) && ControlSurface.report().stuck == 0
+                assert sub_program(2) && SuStage.counts() == .Some(SurfaceCounts {})
                 ControlSurface.close()
             } }
         } }
         let said = std.sys.Stdio.Capture.stderr_text()?
         assert std.text.split(said, "the T-bar of mix 1 cannot be ended").len() == 3 && said.contains("mix tbar-cancel 1")
+    }
+}
+
+test "surface t-bar: a stuck one raises its alert until the show holds none, and the two counts are rows of the statistics" {
+    provide { StatisticsDesk.Off, MediaDriver.Generated, LightingQueue.Off } {
+        let live = new_media()
+        assert show_facts(live, describe_media(live)).surface.is_none()
+        live.surface = .Some(SurfaceCounts { stuck: 2, presses: 3, pulls: 5 })
+        let facts = show_facts(live, describe_media(live))
+        assert facts.surface == .Some((3, 5))
+        let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move live)
+        defer { let _ = std.sync.Mutex.into_inner(move media) }
+        let health: std.sync.Mutex<DiagnosticWatch> = std.sync.Mutex.new(new_diagnostics())
+        defer { let _ = std.sync.Mutex.into_inner(move health) }
+        watch_health(media, health, 1, 1, 1_000)
+        // The value is how many there are, not which mix.
+        assert (health.with { w => dgd_value(w, .TBarStuck, 1_000) }) == .Some(2_000)
+        assert health_web_rows(health) == [freemix.gateway.WebAlert { rule: .TBarStuck, severity: .Critical, seen: false }].to_vec()
+        media.with { mut m => m.surface = .Some(SurfaceCounts { presses: 3, pulls: 5 }) }
+        watch_health(media, health, 2, 2, 2_000)
+        assert (health.with { w => dgd_value(w, .TBarStuck, 2_000) }) is .None
+        provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent } {
+            let sampler = freemix.daemon_statistics.HostSampler.new(1)
+            let host = sampler.sample(1, [])
+            let pace = freemix.daemon_statistics.ShowPacer.new(1).pace()
+            let rows = desk_rows(host, pace, facts)
+            for (metric, value) in [("surface.dropped_presses", 3u64), ("surface.dropped_pulls", 5)] {
+                assert (rows.filter { r => r.metric == metric && r.unit == "count" && r.value == .Some(value) }).len() == 1
+            }
+            assert !(desk_rows(host, pace, ShowFacts {}).any { r => r.metric.starts_with("surface.") })
+        }
     }
 }

@@ -237,16 +237,19 @@ def hidden():
         began = time.time()
         run([CLI, "status", pipe], slow=20)
         check(time.time() - began < 15, "a pipe in place of %s: the command ends" % name)
-    # Moved away while the project is tried, and back: the verdict of then is not one on the journal of now.
-    moved = show("moved-journal")
-    check(run([CLI, "cut", moved])[0] == 0, "a project with a journal")
-    os.rename(moved + "/journal", WORK + "/away")
+    # A journal that comes after a good verdict: that was one on a project without it. The journal is another project's,
+    # because one that has had edits does not open without its own.
+    gives, gets = show("gives-journal"), show("gets-journal")
+    check(run([CLI, "cut", gives])[0] == 0, "a project with a journal")
+    with open(gives + "/journal/journal.log", "ab") as f: f.write(MARK.encode() + b"-trap")
+    check(not os.path.exists(gets + "/journal"), "a new project has no journal")
     time.sleep(2.5)
-    check(run([CLI, "status", moved])[0] == 0 and run([CLI, "status", moved], marked=True)[0] == 0, "without its journal it is remembered")
-    with open(WORK + "/away/journal.log", "ab") as f: f.write(MARK.encode() + b"-trap")
-    os.rename(WORK + "/away", moved + "/journal")
-    code, _, err = run([CLI, "status", moved], marked=True)
-    check(code == 1 and CRASHED in err, "with the journal back a child reads it: %d %s" % (code, err[-200:]))
+    for word in (False, True):
+        code, _, err = run([CLI, "status", gets], marked=word)
+        check(code == 0, "without a journal it opens: %d %s" % (code, err[-200:]))
+    os.rename(gives + "/journal", gets + "/journal")
+    code, _, err = run([CLI, "status", gets], marked=True)
+    check(code == 1 and CRASHED in err, "with the journal there a child reads it: %d %s" % (code, err[-200:]))
 
 
 def notes():

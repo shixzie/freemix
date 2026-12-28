@@ -1,0 +1,35 @@
+namespace freemix.guest
+
+// `ml_*` and `lt_*` come from the tests beside this file.
+
+test "guest media: a host with a queue of its own gets all that came, once, and is told how much to hold" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _, key) = ml_open(lobby, "Ana")?
+        let g = MediaLinks.lines()[0].generation
+        assert ml_sound(key, 1, 2_880).is_none()
+        let first = MediaLinks.hear_voice(link.guest, g)
+        assert first.samples == Vec.filled(2_880, 0.5f32) && first.hold == MEDIA_VOICE_START
+        let row = MediaLinks.status(lobby_operator_grants())?[0]
+        assert MediaLinks.hear_voice(link.guest, g).samples.is_empty() && row.voice_ms == 0 && row.gaps == 0
+
+        // Pieces of 100 ms need more, and what they need passes with them.
+        lt_wait(200)
+        assert ml_sound(key, 2, 4_800).is_none()
+        let large = MediaLinks.hear_voice(link.guest, g)
+        assert large.samples.len() == 4_800 && large.hold == 7_200
+        for seq in 3..11 {
+            lt_wait(60)
+            assert ml_sound(key, seq, 2_880).is_none()
+        }
+        assert MediaLinks.hear_voice(link.guest, g).hold == MEDIA_VOICE_START
+        assert media_voice_most(MEDIA_VOICE_START) == 14_400 && media_voice_most(9_600) == 19_200
+
+        // Another connection has nothing, and a voice that is off leaves nothing.
+        assert MediaLinks.hear_voice(link.guest, g + 1).hold == 0
+        lt_wait(60)
+        assert ml_sound(key, 11, 2_880).is_none()
+        assert lt_do(lobby, .Allow { guest: link.guest, allows: LobbyAllows {} }).is_none()
+        assert MediaLinks.hear_voice(link.guest, g).samples.is_empty()
+    } } }
+}

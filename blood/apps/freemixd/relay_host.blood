@@ -82,6 +82,9 @@ pub struct RelayReturnStatus {
     pub blocks: u64 = 0
     /// Left out because the link was slow.
     pub dropped: u64 = 0
+    /// How often the speaker found too little sound since the node began, as
+    /// the node says once a second. Its last word, while it is away.
+    @std.Json(omit_empty: true) pub underruns: Option<u64> = .None
 }
 
 /// Holds no node, source, port, path or token.
@@ -224,7 +227,7 @@ priv fn relay_pull(mut bind: RelayBind, frames: u64) -> Option<(Vec<f32>, i64)> 
     let l = c.left.pull_block(mut left)
     let r = c.right.pull_block(mut right)
     bind.clock = .Some(move c)
-    if l.underrun { bind.status.underruns += 1 }
+    if l.fell_short() { bind.status.underruns += 1 }
     if l != r || l.rendered_frames == 0 { return .None }
     let out: Vec<f32> = Vec.with_capacity(frames * 2)
     for i in 0..frames {
@@ -367,6 +370,14 @@ priv fn relay_release(mut h: RelayHost, i: u64, rate: freemix.types.FrameRate) {
     h.binds[i].lost = false
 }
 
+/// Paused or closed: nothing is wrong and nothing is missing.
+priv fn relay_rest(mut status: FeedStatus, state: str) {
+    status.state = state.clone()
+    status.fault = .None
+    status.without_sound = .None
+    status.offline = .None
+}
+
 /// The row, while it still has the source this binding was approved for.
 priv fn relay_row(bind: RelayBind, show: freemix.engine.ShowState) -> Option<u64> {
     let .Some(i) = show.input_index(bind.id) else { return .None }
@@ -394,10 +405,7 @@ priv fn retire_relays(mut host: Option<RelayHost>, show: freemix.engine.ShowStat
             h.binds[i].status = FeedStatus { input: id.value, kind: "relay", state: if row.is_none() { "closed" } else { "buffering" } }
         } else if !freemix.live_video.acquisition_needed(show, id) {
             relay_release(mut h, i, show.frame_rate)
-            h.binds[i].status.state = "paused"
-            h.binds[i].status.fault = .None
-            h.binds[i].status.without_sound = .None
-            h.binds[i].status.offline = .None
+            relay_rest(mut h.binds[i].status, "paused")
         }
     }
     host = .Some(move h)
@@ -590,19 +598,13 @@ priv fn relay_frame(mut host: Option<RelayHost>, show: freemix.engine.ShowState,
                 clear_picture(mut frames, id.value)
                 h.binds[i].shown = false
             }
-            h.binds[i].status.state = "closed"
-            h.binds[i].status.fault = .None
-            h.binds[i].status.without_sound = .None
-            h.binds[i].status.offline = .None
+            relay_rest(mut h.binds[i].status, "closed")
             continue
         }
         if !freemix.live_video.acquisition_needed(show, id) {
             // The node stops capturing; the last picture stays on screen.
             relay_release(mut h, i, show.frame_rate)
-            h.binds[i].status.state = "paused"
-            h.binds[i].status.fault = .None
-            h.binds[i].status.without_sound = .None
-            h.binds[i].status.offline = .None
+            relay_rest(mut h.binds[i].status, "paused")
             continue
         }
         if h.binds[i].owner.is_none() {
@@ -663,6 +665,7 @@ priv fn feed_relay_returns(mut host: Option<RelayHost>, now_ns: u64) needs { fre
     let any = false
     for r in mut h.returns {
         r.status.hears = h.desk.has_speaker(r.grant.node_id)
+        if h.desk.speaker_short(r.grant.node_id) is .Some(n) { r.status.underruns = .Some(n) }
         let sound = std.mem.replace(mut r.mixed, [])
         if !r.status.hears || sound.is_empty() { continue }
         if h.desk.speak(r.grant.node_id, sound, now_ns) is .Queued { displaced } {

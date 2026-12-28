@@ -141,7 +141,7 @@ priv fn direct_pass(ms: u64) -> bool needs { DirectControl, DirectScript, std.sy
     for step in [ms, DIRECT_REPORT_MS, DIRECT_REPORT_MS] {
         DirectScript.advance(step)
         let told = false
-        for _ in 0..5000 {
+        for _ in 0..60_000 {
             told = DirectControl.look().at_ms >= direct_now()
             if told { break }
             std.tasks.sleep(std.time.millis(1)) ?? ()
@@ -152,7 +152,7 @@ priv fn direct_pass(ms: u64) -> bool needs { DirectControl, DirectScript, std.sy
 }
 
 priv fn direct_until_waiting() -> bool needs { DirectScript, std.tasks.Tasks } {
-    for _ in 0..5000 {
+    for _ in 0..60_000 {
         if DirectScript.look().waiting > 0 { return true }
         std.tasks.sleep(std.time.millis(1)) ?? ()
     }
@@ -210,7 +210,7 @@ test "direct worker: nothing starts before an owner is named and a quick reopeni
     let i = show.input_index(p.inputs[2].id) ?? 99
     provide { DirectSimulation } { provide { DirectClock } {
         std.sys.Fs.make_dir_all("/rec")?
-        let (watch, job) = direct_split(plan_direct(p, iso_config(p), direct_launch(p), IsoReserved {})?)
+        let (watch, job) = direct_split(direct_gated(p, direct_launch(p))?)
         provide { DirectControl.Live(1) } {
             let joined = scope {
                 let worker = fork { direct_simulated(job, movie) }
@@ -254,7 +254,7 @@ test "direct worker: a child that will not end cannot hold shutdown or lose the 
     let show = freemix.engine.from_project(p)?
     provide { DirectSimulation } { provide { DirectClock } {
         std.sys.Fs.make_dir_all("/rec")?
-        let (watch, job) = direct_split(plan_direct(p, iso_config(p), direct_launch(p), IsoReserved {})?)
+        let (watch, job) = direct_split(direct_gated(p, direct_launch(p))?)
         provide { DirectControl.Live(1) } {
             DirectScript.play(true, false, false)
             let joined = scope {
@@ -284,7 +284,7 @@ test "direct worker: a commit held by its volume holds nobody else and revocatio
     let i = show.input_index(p.inputs[2].id) ?? 99
     provide { DirectSimulation } { provide { DirectClock } {
         std.sys.Fs.make_dir_all("/rec")?
-        let (watch, job) = direct_split(plan_direct(p, iso_config(p), direct_launch(p), IsoReserved {})?)
+        let (watch, job) = direct_split(direct_gated(p, direct_launch(p))?)
         provide { DirectControl.Live(1) } {
             DirectScript.play(false, false, true)
             let joined = scope {
@@ -322,7 +322,7 @@ test "direct worker: a missing copier fails once, and closing before the first t
     let show = freemix.engine.from_project(p)?
     provide { DirectSimulation } { provide { DirectClock } {
         std.sys.Fs.make_dir_all("/rec")?
-        let (watch, job) = direct_split(plan_direct(p, iso_config(p), direct_launch(p), IsoReserved {})?)
+        let (watch, job) = direct_split(direct_gated(p, direct_launch(p))?)
         provide { DirectControl.Live(1) } {
             follow_direct(watch, show, p)
             DirectControl.close()

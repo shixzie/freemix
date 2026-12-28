@@ -863,7 +863,7 @@ pub layer Processes.Posix: Processes, ProcessShutdown needs { std.os.Libc, std.s
             match port {
                 .Stdout => { t.children[i].stdout = -1 }
                 .Extra => { t.children[i].extra = -1 }
-                .Stdin => ()
+                _ => ()
             }
             own
         }

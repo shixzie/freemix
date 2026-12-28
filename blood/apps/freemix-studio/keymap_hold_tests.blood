@@ -1,0 +1,40 @@
+namespace freemix_studio_main
+
+priv fn kh_holds(rows: Vec<freemix.studio_admin.KeymapAsk>) -> Vec<freemix.studio_admin.KeymapHold> { rows.map { row => row.hold } }
+
+test "keymap: a camera key asks once, says that it is held, and asks again when it goes up" {
+    let s = kp_page([kp_bind("Left", "camera left 300 2")?, kp_bind("Space", "cut")?, kp_bind("MouseMiddle", "camera zoom-in 80 preview")?])
+    let .Ask(ask) = kp_type(mut s, 123, "", 0, 10) else { assert false; return }
+    let .Some(down) = keys_hold(mut s, 123, .Some(123), ask, 10) else { assert false; return }
+    assert down.hold == .Down(123) && down.action == ask.action
+    // The keyboard repeats a held key. That is no other press, here or after its end.
+    assert kp_does(kp_type(mut s, 123, "", 0, 20, "", .Free, true)) == "used" && keys_hold(mut s, 123, .Some(123), ask, 20).is_none()
+    assert keys_keep(mut s, true, [true], 50).is_empty()
+    assert kh_holds(keys_keep(mut s, true, [true], 110)) == [freemix.studio_admin.KeymapHold.Still(123)].to_vec()
+    assert keys_keep(mut s, true, [true], 150).is_empty()
+    let .Some(up) = keys_lift(mut s, 123) else { assert false; return }
+    assert up.hold == .Up(123) && up.action == ask.action && keys_lift(mut s, 123).is_none() && keys_keep(mut s, true, [], 900).is_empty()
+    // Any other key has no release.
+    let .Ask(cut) = kp_type(mut s, 49, " ", 0, 1_000) else { assert false; return }
+    assert keys_hold(mut s, 49, .Some(49), cut, 1_000) == .Some(cut) && s.held.is_empty()
+}
+
+test "keymap: a hold ends with the front window, or when the Mac says that the key is up" {
+    let s = kp_page([kp_bind("Left", "camera left 300 2")?])
+    let .Ask(ask) = kp_type(mut s, 123, "", 0, 10) else { assert false; return }
+    for id in [123u64, KEYS_BUTTONS + 2, KEYS_SYSTEM + 7] { assert keys_hold(mut s, id, .None, ask, 10).is_some() }
+    // A Mac that never called it down says nothing by a No.
+    assert keys_keep(mut s, true, [false, false, false], 20).is_empty()
+    assert keys_keep(mut s, true, [true, false, true], 30).is_empty()
+    assert kh_holds(keys_keep(mut s, true, [false, false, true], 40)) == [freemix.studio_admin.KeymapHold.Up(123)].to_vec() && s.held.len() == 2
+    // Another window is in front: only the system-wide key goes on.
+    assert kh_holds(keys_keep(mut s, false, [false, true], 50)) == [freemix.studio_admin.KeymapHold.Up(KEYS_BUTTONS + 2)].to_vec()
+    assert kh_holds(keys_keep(mut s, false, [false], 60)) == [freemix.studio_admin.KeymapHold.Up(KEYS_SYSTEM + 7)].to_vec() && s.held.is_empty()
+}
+
+test "keymap: a release has the number of its press" {
+    for (down, up) in [(EVENT_KEY, EVENT_KEY_UP), (EVENT_LEFT, EVENT_LEFT_UP), (EVENT_RIGHT, EVENT_RIGHT_UP), (EVENT_OTHER, EVENT_OTHER_UP)] {
+        assert keys_event_id(down, 7, 3).is_some() && keys_event_id(down, 7, 3) == keys_event_id(up, 7, 3)
+    }
+    assert keys_event_id(EVENT_WHEEL, 0, 0).is_none() && keys_event_id(EVENT_SYSTEM, 0, 0).is_none() && keys_event_id(EVENT_OTHER, 0, -1).is_none()
+}

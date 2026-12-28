@@ -9,7 +9,7 @@ pub const MAX_FEED_MAPPINGS: u64 = 64
 pub const MAX_FEED_SOURCES: u64 = 32
 /// Rows in one status page.
 pub const FEED_DESK_PAGE: u64 = 16
-/// Field problems listed for one mapping; the rest are only counted.
+/// Problems listed for one mapping; the rest are only counted.
 pub const MAX_FEED_PROBLEMS: u64 = 8
 pub const MAX_FEED_ID_BYTES: u64 = 64
 pub const MAX_FEED_TOKEN_BYTES: u64 = 32
@@ -226,7 +226,13 @@ pub fn FeedDeskState.held(s: FeedDeskState) -> bool { s is .Conflict | .Refused 
 
 /// `status` is a fixed token such as `missing` or `coercion`.
 @derive(Eq, Show, std.Json)
-pub struct FeedDeskProblem { pub field: u64, pub status: str }
+pub struct FeedDeskProblem {
+    /// 0 when `element` is there.
+    pub field: u64
+    pub status: str
+    /// A mapped element that the title does not have now: `missing`. The row is written without it.
+    @std.Json(omit_empty: true) pub element: Option<u64> = .None
+}
 
 /// Only for sessions that may change a mapping.
 @derive(Eq, Show, std.Json)
@@ -315,6 +321,20 @@ pub struct FeedDeskValue {
     pub shown: Option<str>
 }
 
+/// What a row does to one element of the title.
+@derive(Eq, Show, std.Json)
+pub struct FeedDeskElement {
+    pub element: u64
+    pub name: str
+    /// As for a field. `fallback`: the source does not have the column, so the cell counts as empty.
+    /// `missing`: the title does not have the element, so nothing happens to it.
+    pub status: str
+    /// Whether the row would hide it. Absent when it stays as it is.
+    @std.Json(omit_empty: true) pub hides: Option<bool> = .None
+    /// Whether a feed hides it now.
+    pub hidden: bool
+}
+
 @derive(Eq, Show, std.Json)
 pub struct FeedDeskPreview {
     pub mapping: str
@@ -330,6 +350,8 @@ pub struct FeedDeskPreview {
     pub writes: bool
     pub fields: Vec<FeedDeskValue>
     pub more_fields: u32
+    /// The elements that the mapping hides or shows.
+    @std.Json(omit_empty: true) pub elements: Vec<FeedDeskElement> = []
 }
 
 @derive(Eq, Show, std.Json)
@@ -481,6 +503,8 @@ pub fn FeedDeskPreview.validate(p: FeedDeskPreview) fails { WireError } {
     for f in p.fields {
         if f.name.len() > MAX_FEED_VALUE_BYTES || !feed_desk_token(f.status) || !feed_value_ok(f.value) || !feed_value_ok(f.shown) { fail bad_feed("fields") }
     }
+    if p.elements.len() > MAX_FEED_ELEMENTS || (!p.ready && !p.elements.is_empty()) { fail bad_feed("elements") }
+    for e in p.elements { if e.element == 0 || e.name.len() > MAX_FEED_VALUE_BYTES || !feed_desk_token(e.status) { fail bad_feed("elements") } }
 }
 
 priv fn check_feed_page(start: u32, total: u32, rows: u64, limit: u64) fails { WireError } {
@@ -497,7 +521,9 @@ pub fn FeedDeskMapping.validate(row: FeedDeskMapping) fails { WireError } {
     if row.input.value == 0 { fail bad_feed("input") }
     let .Some(d) = row.detail else { return }
     if d.problems.len() > MAX_FEED_PROBLEMS { fail bad_feed("problems") }
-    for problem in d.problems { if !feed_desk_token(problem.status) { fail bad_feed("problems") } }
+    for problem in d.problems {
+        if !feed_desk_token(problem.status) || (problem.element is .Some(id) && (id == 0 || problem.field != 0)) { fail bad_feed("problems") }
+    }
     if d.last is .Some(last) && (last.serial == 0 || last.serial > d.serial) { fail bad_feed("last") }
     let done = if d.last is .Some(last) { last.serial == d.serial } else { d.serial == 0 }
     if d.waiting == done { fail bad_feed("waiting") }

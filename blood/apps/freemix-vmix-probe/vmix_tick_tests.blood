@@ -1,0 +1,122 @@
+namespace freemix_vmix_probe
+
+// Steps of a timed function whose answer comes only after the listener has gone on, as from the daemon's queue.
+
+priv struct VtHeld {
+    caller: freemix.ingress.CallerContext
+    command: freemix.protocol.CommandMessage
+    after: Option<str> = .None
+}
+
+priv struct VtState {
+    slow: bool = false
+    queue: Vec<VtHeld> = []
+    answers: Vec<(str, freemix.protocol.CommandResult)> = []
+    taken: u64 = 0
+    ended: u64 = 0
+}
+
+priv service VtDisk {
+    fn slow(on: bool)
+    /// The disk finishes all that waits. Whoever follows a refused command goes out with it.
+    fn land()
+    fn waits() -> u64
+}
+
+priv fn vt_state() -> std.sync.Mutex<VtState> { std.sync.Mutex.new(VtState {}) }
+
+priv layer VtShow: freemix.ingress.Authority, VtDisk needs { freemix.ingress.Authority } {
+    let state: std.sync.Mutex<VtState> = vt_state()
+    fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult
+        fails { freemix.ingress.AuthorityError } {
+        state.with { mut s =>
+            if !s.slow { return freemix.ingress.Authority.submit(caller, cmd)? }
+            s.taken += 1
+            s.queue.push(VtHeld { caller, command: cmd.clone() })
+            fail freemix.ingress.AuthorityError.Pending
+        }
+    }
+    fn follow(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, after: str) -> Option<freemix.protocol.CommandResult>
+        fails { freemix.ingress.AuthorityError } {
+        state.with { mut s =>
+            s.taken += 1
+            s.queue.push(VtHeld { caller, command: cmd.clone(), after: .Some(after.clone()) })
+        }
+        .None
+    }
+    fn linger(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult
+        fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.submit(caller, cmd)? }
+    fn outcome(_caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, _last: bool) -> freemix.protocol.CommandResult
+        fails { freemix.ingress.AuthorityError } {
+        state.with { s =>
+            for (key, answer) in s.answers { if key == cmd.idempotency_key { return answer.clone() } }
+            fail freemix.ingress.AuthorityError.Pending
+        }
+    }
+    fn waiting() -> Option<freemix.ingress.ShowMark> {
+        state.with { s => if s.ended == s.taken { .None } else { .Some(freemix.ingress.ShowMark { commands: s.taken, appends: 0 }) } }
+    }
+    fn settled(mark: freemix.ingress.ShowMark, _hold: bool) -> bool { state.with { s => s.ended >= mark.commands } }
+    fn slow(on: bool) { state.with { mut s => s.slow = on } }
+    fn land() {
+        state.with { mut s =>
+            let refused = ""
+            for held in s.queue {
+                let key = held.command.idempotency_key.clone()
+                if held.after is .Some(before) && before == refused {
+                    refused = key
+                    continue
+                }
+                let .Ok(answer) = (try freemix.ingress.Authority.submit(held.caller, held.command)) else { continue }
+                if answer is .Rejected { .. } { refused = key.clone() }
+                s.answers.push((key, answer))
+            }
+            s.queue = []
+            s.ended = s.taken
+        }
+    }
+    fn waits() -> u64 { state.with { s => s.queue.len() } }
+    fn handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest) -> freemix.ingress.HandshakeReply
+        fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.handshake(caller, req)? }
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.snapshot()? }
+    fn events_page(after_revision: u64, max_batches: u64) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
+        freemix.ingress.Authority.events_page(after_revision, max_batches)?
+    }
+}
+
+test "vmix compat: layers on their way stop when one of them is deleted, also if the refusal comes late" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { VtShow } { provide { ProbeEditors, ProbeProduction } {
+        let presets = freemix.api.VmixPresets.new()
+        let editor = vp_caller(2, .Graphics)
+        for (i, call) in [(0u64, "SetLayer2Zoom&Input=7&Value=0.5"), (1, "SetLayer2PanX&Input=7&Value=0.5")] {
+            assert "${vp_as(editor, "Function=${call}", "set-${i}", mut presets)}" == "Option.None"
+        }
+        assert "${vp_as(editor, "Function=SwapLayerAnimated&Input=7&Value=1,2,1000", "swap", mut presets)}" == "Option.None"
+        assert presets.timed.len() == 1
+        VtDisk.slow(true)
+        // Each step has one command for each layer, and the answers come after the listener has gone on.
+        for now in [1_000u64, 1_100, 1_200] {
+            freemix.api.vmix_tick(mut presets, now)
+            assert VtDisk.waits() == 2 && presets.timed.len() == 1
+            // Nothing is sent behind a step that still waits.
+            freemix.api.vmix_tick(mut presets, now + 50)
+            assert VtDisk.waits() == 2
+            VtDisk.land()
+        }
+        // Somebody deletes the second one. The first may still go.
+        let .Layers { scene, b, .. } = presets.timed[0].task else { assert false; return }
+        let gone = freemix.ingress.Authority.linger(editor, freemix.protocol.CommandMessage { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+            id: "delete", idempotency_key: "delete", expected_revision: .None, deadline_ms: .None,
+            payload: .Scene { edit: freemix.protocol.SceneEdit { scene, operation: .Layer { layer: b.layer, change: .Remove, continues: false, gesture: 0 } } } })?
+        assert gone is .Accepted { .. }
+        freemix.api.vmix_tick(mut presets, 1_300)
+        assert VtDisk.waits() == 2
+        VtDisk.land()
+        let stood = freemix.ingress.Authority.snapshot()?.revision
+        for now in [1_400u64, 1_500, 2_100] {
+            freemix.api.vmix_tick(mut presets, now)
+            VtDisk.land()
+        }
+        assert presets.timed.is_empty() && freemix.ingress.Authority.snapshot()?.revision == stood
+    } } } }
+}

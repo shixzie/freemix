@@ -153,6 +153,20 @@ test "vetting open: a project whose disk fails stops the start and gets no stand
     }
 }
 
+test "vetting open: a new stand-in is tried only where files of an older one lie" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let own = ensure_daemon_bundle(VO_ROOT)?
+        own.project.name = "Trapping Show"
+        freemix.persistence.save_project_bundle(VO_ROOT, own.project)?
+        let options = daemon_options(VO_ROOT)?
+        std.sys.Fs.make_dir_all("show.standby.freemix/journal")?
+        std.sys.Fs.write_atomic(freemix.persistence.script_runs_path("show.standby.freemix"), "Trapping Runs")?
+        provide { VtJudge(["Trapping Show", "Trapping Runs", "NOT OPENED"], .Crashed) } {
+            assert choose_project(options)?.bundle == "show.standby-2.freemix"
+        }
+    }
+}
+
 test "vetting open: the child reads the saved script runs, both script logs and every module" {
     provide { std.sys.MemFs } {
         let _ = ensure_daemon_bundle(VO_ROOT)?
@@ -193,21 +207,31 @@ test "vetting open: the social desk reads no saved messages that its checker fai
             assert load_social_store(SST_ROOT, launch.desk)? is .Some(_)
         }
         provide { VtBad(.Social, .Crashed) } {
-            assert (try load_social_store(SST_ROOT, launch.desk)) is .Err(.SetAside { name }) && name == "desk.damaged"
-            assert std.sys.Fs.read_text(freemix.persistence.join_path(folder, "desk.damaged"))? == text && !std.sys.Fs.exists(desk)?
+            // The system may have killed the child, so the file is neither read nor called damaged.
+            assert (try load_social_store(SST_ROOT, launch.desk)) is .Err(.Unjudged { why }) && why == SocialUnread.Check(.Crashed)
+            assert std.sys.Fs.read_text(desk)? == text && std.sys.Fs.list(folder)?.len() == 1
         }
     }
 }
 
 test "hostile: 3000 damaged files of saved messages are read or refused by the child" {
     let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
-    let text = freemix.social.SocialArchive { desk: launch.desk.clone(), pictures: [], title: .None }.to_document()
+    // With a blocked author, so that the rows of authors and of their names are damaged as well.
+    let desk = launch.desk.clone()
+    let one = pic_message("m1", "", "")
+    let _ = desk.ingest(one, freemix.social.Timestamp.new(20))?
+    desk.execute_as(freemix.social.OperatorId.new("test"), .Moderator, .Block(one.key()), freemix.social.Timestamp.new(30))?
+    let text = freemix.social.SocialArchive { desk, pictures: [], title: .None }.to_document()
+    assert text.contains("\nauthor ") && text.contains("\nblocked-author ")
     let good = std.bytes.of_str(text).view_of().to_vec()
     let state: u64 = 88_172_645_463_325_252
     provide { std.sys.MemFs } {
-        for _ in 0..3000u64 {
+        assert try_input(.Social, good.view_of()).taken
+        for turn in 0..3000u64 {
             let bad = good.clone()
-            for _ in 0..3u64 {
+            // Three faults seldom leave the last rows to be read, and those are the blocked authors.
+            let faults: u64 = if turn % 2 == 0 { 1 } else { 3 }
+            for _ in 0..faults {
                 state = state ^ (state << 13)
                 state = state ^ (state >> 7)
                 state = state ^ (state << 17)

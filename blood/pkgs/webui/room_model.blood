@@ -69,6 +69,8 @@ priv fn room_bank(model: freemix.ui.StudioModel, press: RoomPress) -> Option<fre
         "mix-auto" => .SecondaryMixTransition { number, kind: freemix.protocol.AutoTransitionKind.from_token(press.kind)?,
             duration_frames: room_frames(press.ms, model.show_rate)? },
         "mix-take" => .SecondaryMixCutTo { number, source: .Input(freemix.protocol.WireInputId { value: press.input }) },
+        "bar-start" => .SecondaryMixStartTBar { number, kind: freemix.protocol.AutoTransitionKind.from_token(press.kind)? },
+        "bar-cancel" => .SecondaryMixCancelTBar { number },
         _ => return .None,
     }
     .Some(bank)
@@ -99,7 +101,7 @@ pub fn room_message(model: freemix.ui.StudioModel, press: RoomPress) -> Option<f
         "list-next" => .Playlist(.Next),
         "list-back" => .Playlist(.Previous),
         "list-jump" if press.input != 0 => .Playlist(.Jump { entry: press.input }),
-        "stinger" | "mix-preview" | "mix-cut" | "mix-auto" | "mix-take" => .Bank(room_bank(model, press)?),
+        "stinger" | "mix-preview" | "mix-cut" | "mix-auto" | "mix-take" | "bar-start" | "bar-cancel" => .Bank(room_bank(model, press)?),
         _ => return .None,
     }
     .Some(message)
@@ -126,10 +128,13 @@ priv fn room_off(model: freemix.ui.StudioModel, press: RoomPress) -> Option<(str
     }
 }
 
+priv const ROOM_OVERLAY_OFF: str = "this overlay channel is already off"
+
 /// The reducer's sentences for this page. One it does not know is still a
 /// refusal, in general words.
 pub fn room_reason(text: str) -> (str, str) {
     for row in ROOM_REASONS { if row.0 == text { return (row.1.clone(), row.2.clone()) } }
+    if text == ROOM_OVERLAY_OFF { return ("This overlay is already off.", "Esta superposición ya está quitada.") }
     if text.starts_with("Mix ") && text.ends_with(" needs an idle Preview bus for this Stinger.") {
         return ("That mix needs a free Preview for this Stinger.", "Esa mezcla necesita una vista previa libre para este stinger.")
     }
@@ -140,16 +145,18 @@ pub fn room_reason(text: str) -> (str, str) {
 pub fn room_reasons() -> Vec<(str, str)> {
     let out: Vec<(str, str)> = [room_reason("Mix 2 needs an idle Preview bus for this Stinger."), room_reason("")]
     for row in ROOM_REASONS { out.push((row.1.clone(), row.2.clone())) }
+    out.push(room_reason(ROOM_OVERLAY_OFF))
     out
 }
 
-priv const ROOM_REASONS: [(str, str, str); 33] = [
+priv const ROOM_REASONS: [(str, str, str); 34] = [
     ("this session lacks the select_preview permission", "Your role may not choose Preview.", "Tu rol no puede elegir la vista previa."),
     ("this session lacks the transition permission", "Your role may not switch the show or run outputs.", "Tu rol no puede conmutar la producción ni manejar las salidas."),
     ("this session lacks the control_audio permission", "Your role may not change the sound.", "Tu rol no puede cambiar el sonido."),
     ("this session lacks the edit_project permission", "Your role may not edit the project.", "Tu rol no puede editar el proyecto."),
     ("a manual T-bar transition is in progress", "Someone is moving the T-bar.", "Alguien está moviendo la palanca de transición."),
     ("a transition is in progress; wait for it to finish", "A transition is running. Wait for it to end.", "Hay una transición en curso. Espera a que termine."),
+    ("Start a T-bar on this mix first.", "No T-bar is held there any more.", "Ya no hay ninguna palanca en curso ahí."),
     ("this input is on Program", "This input is already on Program.", "Esta entrada ya está en Programa."),
     ("the input no longer exists", "This input is no longer in the show.", "Esta entrada ya no está en la producción."),
     ("the current state does not allow it", "The show does not allow this right now.", "La producción no permite esto ahora mismo."),
@@ -241,6 +248,35 @@ pub struct RoomMix {
     pub busy: bool
 }
 
+/// A T-bar that is held, by whomever.
+@derive(Eq, Show, std.Json)
+pub struct RoomBar {
+    /// 1 is Program.
+    pub mix: u64
+    /// The token of its effect; "stinger_2" for a Stinger.
+    pub kind: str
+    /// The input that it brings, or 0 for another mix.
+    pub to: u64
+    /// Up to 10,000.
+    pub at: u64
+    /// Why this role cannot move or end it: an index into `why`, or 0.
+    pub off: u64 = 0
+}
+
+priv fn room_held(model: freemix.ui.StudioModel, mix: u64) -> Option<RoomBar> {
+    if mix == 1 {
+        let .Active { state } = model.desired_manual_transition else { return .None }
+        return .Some(RoomBar { mix, kind: state.kind.token(), to: state.to.value, at: state.position.basis_points.to_u64() })
+    }
+    for state in model.secondary_mix_states {
+        if state.number.number.to_u64() != mix || !state.manual { continue }
+        let .Some(kind) = state.kind else { continue }
+        return .Some(RoomBar { mix, kind: kind.token(), to: room_source(state.preview),
+            at: std.num.min(state.numerator.to_u64() * 10_000 / std.num.max(state.denominator.to_u64(), 1), 10_000) })
+    }
+    .None
+}
+
 @derive(Eq, Show, std.Json)
 pub struct RoomOutput {
     /// "record" or "stream".
@@ -276,13 +312,16 @@ pub struct RoomView {
     pub overlays: Vec<RoomOverlay>
     pub stingers: Vec<RoomStinger>
     pub mixes: Vec<RoomMix>
+    /// The T-bars that are held now, Program's first.
+    pub bars: Vec<RoomBar>
     pub outputs: Vec<RoomOutput>
     pub playlist: RoomList
     /// Reasons in the page's two languages, "en|es". The first is empty.
     pub why: Vec<str>
-    /// Indexes into `why` for Cut, Auto, black, overlays and outputs.
+    /// Indexes into `why` for Cut, Auto, the start of a T-bar, black, overlays and outputs.
     pub cut: u64
     pub auto: u64
+    pub bar: u64
     pub ftb: u64
     pub layer: u64
     pub output: u64
@@ -335,6 +374,15 @@ pub fn room_view(model: freemix.ui.StudioModel, snapshot: freemix.protocol.Snaps
             })
         }
     }
+    let bars: Vec<RoomBar> = []
+    let held: Vec<u64> = [1]
+    for row in mixes { held.push(row.slot) }
+    for mix in held {
+        if room_held(model, mix) is .Some(bar) {
+            let off = room_note(mut why, room_off(model, RoomPress { op: "bar-cancel", slot: mix }))
+            bars.push(RoomBar { off, ..bar.clone() })
+        }
+    }
     let outputs: Vec<RoomOutput> = []
     for row in model.recordings {
         outputs.push(RoomOutput { kind: "record", slot: row.slot.to_u64(), name: "", wanted: row.desired_active, state: "" })
@@ -356,7 +404,7 @@ pub fn room_view(model: freemix.ui.StudioModel, snapshot: freemix.protocol.Snaps
         program: model.realized_program.value, preview: model.realized_preview.value,
         done: snapshot.transition_elapsed_frames.to_u64(), total: snapshot.transition_duration_frames.to_u64(),
         black, dark: std.num.min(model.realized_fade_to_black.position.numerator.to_u64() * 1_000 / freemix.protocol.FadeToBlackPosition.black().numerator.to_u64(), 1_000),
-        inputs, mixes, outputs,
+        inputs, mixes, bars, outputs,
         overlays: snapshot.overlays.map { o => RoomOverlay { slot: o.channel.number.to_u64(), source: if o.source is .Some(s) { s.value } else { 0 }, on: o.active } },
         stingers: model.stingers.map { s => room_stinger(s) },
         playlist: RoomList {
@@ -364,6 +412,7 @@ pub fn room_view(model: freemix.ui.StudioModel, snapshot: freemix.protocol.Snaps
             more: status.entries.len() > entries.len(), entries,
         },
         cut: room_note(mut why, room_off(model, RoomPress { op: "cut" })), auto: room_note(mut why, room_off(model, fade)),
+        bar: room_note(mut why, room_off(model, RoomPress { op: "bar-start", slot: 1, kind: "fade" })),
         ftb: room_note(mut why, room_off(model, RoomPress { op: if black { "restore" } else { "black" }, ms: 1_000 })),
         layer: room_note(mut why, room_off(model, RoomPress { op: "overlay-on", slot: 1, input: model.realized_program.value })),
         output: room_note(mut why, room_off(model, RoomPress { op: "record", slot: 1 })),

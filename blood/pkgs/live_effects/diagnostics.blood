@@ -1,7 +1,9 @@
 namespace freemix.live_effects
 
-// These messages can reach a show monitor. Never forward helper or driver
-// text, which can contain machine paths, shader text and control characters.
+// These messages can reach a show monitor. Of the helper's text only the first
+// error goes there, on one line and never with a path. The log has all of it.
+priv const NOTICE_WORDS: u64 = 160
+
 priv fn line_after(text: str, prefix: str) -> Option<u64> {
     if !text.starts_with(prefix) { return .None }
     let b = std.bytes.of_str(text)
@@ -14,20 +16,102 @@ priv fn line_after(text: str, prefix: str) -> Option<u64> {
     if n == 0 { .None } else { .Some(n) }
 }
 
-priv fn refusal(why: str) -> str {
-    for marker in ["0:", "ERROR: 0:", "0("] {
-        if line_after(why, marker) is .Some(n) { return "ISF compile error at 0:${n}" }
+/// Printable ASCII on one line, at most `most` bytes.
+priv fn plain_words(text: str, most: u64) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 32 && b < 127 && out.len() < most { out.push(text[i..i + 1].clone()) }
     }
+    out.trim().clone()
+}
+
+/// What follows a place, unless it could hold a path.
+priv fn told_words(text: str) -> str {
+    if text.contains("/") || text.contains("\\") { return "" }
+    plain_words(text, NOTICE_WORDS)
+}
+
+/// A driver lists warnings too. The first error is the one to correct.
+priv fn first_error(why: str) -> str {
+    let lines = std.text.lines(why)
+    for line in lines { if line.contains("error") || line.contains("ERROR") { return line.clone() } }
+    if lines.is_empty() { "" } else { lines[0].clone() }
+}
+
+/// The words after "error:", or after "error C1008:" as another driver has it.
+priv fn error_words(line: str) -> str {
+    let at = std.text.find(line, "error") catch { _ => return "" }
+    let end = std.text.find(line[at..line.len()], ": ") catch { _ => return "" }
+    told_words(line[at + end + 2..line.len()])
+}
+
+/// The driver calls the file with the header 0 and its vertex shader 1.
+priv fn compile_error(why: str) -> Option<str> {
+    let line = first_error(why)
+    for source in 0..2u64 {
+        for marker in ["${source}:", "ERROR: ${source}:", "${source}("] {
+            let .Some(n) = line_after(line, marker) else { continue }
+            let out = "ISF compile error at ${source}:${n}"
+            if source == 1 { out.push(" of the vertex shader") }
+            let words = error_words(line)
+            if !words.is_empty() { out.push(": ${words}") }
+            return .Some(out)
+        }
+    }
+    // Two shaders that compile and do not fit together have no line.
+    if !line.starts_with("error: ") { return .None }
+    .Some("ISF shaders do not fit together: ${error_words(line)}")
+}
+
+priv fn refusal(why: str) -> str {
+    if compile_error(why) is .Some(text) { return text }
     if line_after(why, "ISF line ") is .Some(n) {
         if why.contains("requires approval") { return "ISF line ${n}: image requires approval" }
         if why.contains("invalid or oversized image") { return "ISF line ${n}: invalid or oversized image" }
-        return "ISF line ${n}: unsupported shader or control"
+        // These words are the header reader's own. They can name a field or an input.
+        let at = std.text.find(why, ": ") catch { _ => return "ISF line ${n}: unsupported shader or control" }
+        let words = told_words(why[at + 2..why.len()])
+        return if words.is_empty() { "ISF line ${n}: unsupported shader or control" } else { "ISF line ${n}: ${words}" }
     }
+    if freemix.effects.faulty_library(why) is .Some(name) { return "The system library ${name} cannot be loaded; install ${freemix.effects.library_package(name)}" }
     if why.contains("approval") || why.contains("approved") { return "The approved effect or helper changed" }
     if why.contains("OpenGL") { return "Required OpenGL features are unavailable" }
     if why.contains("FFGL") { return "FFGL refused the selected role, parameter or picture" }
     if why.contains("audio") { return "The effect needs an audio feed" }
     "The effects helper refused this effect"
+}
+
+// The log of the machine is for its operator, so it has the helper's own words, in full and by line.
+priv fn log_fault(mut a: Approval, fault: Option<freemix.effects.FxFault>) {
+    if fault is .Some(.Refused { why }) {
+        for line in std.text.lines(why) {
+            let words = plain_words(line, 400)
+            if !words.is_empty() { log_line(mut a, words) }
+        }
+        return
+    }
+    log_line(mut a, failure_message(fault))
+}
+
+/// At most this many lines wait for the log. A helper sends 2,000 bytes at most.
+priv const LOG_LINES: u64 = 64
+
+priv fn log_line(mut a: Approval, text: str) {
+    if a.log.len() >= LOG_LINES { return }
+    let line = "visual effect ${plain_words(a.config.leaf, 64)}: ${text}"
+    a.log.push(line)
+}
+
+/// Header fields that have no effect here, once per file that was read.
+priv fn log_ignored(mut a: Approval, fields: [str]) {
+    if fields.is_empty() { return }
+    let list = ""
+    for field in fields {
+        if !list.is_empty() { list.push(", ") }
+        list.push(plain_words(field, 96))
+    }
+    log_line(mut a, "header fields without effect here: ${list}")
 }
 
 priv fn failure_message(fault: Option<freemix.effects.FxFault>) -> str {
@@ -42,17 +126,31 @@ priv fn failure_message(fault: Option<freemix.effects.FxFault>) -> str {
     }
 }
 
-priv fn report_state(p: Port, s: freemix.effects.FxSlot) {
-    let next = worker_state(s.state())
+priv fn report_state(p: Port, mut a: Approval) {
+    let next = worker_state(a.slot.state())
     let previous = status(p)
     if previous == .Closed || next == previous { return }
     publish(p, next)
+    if next == .Warming && !a.listed {
+        a.listed = true
+        let unused = a.slot.ignored()
+        log_ignored(mut a, unused)
+    }
+    if previous == .Slow && next == .On {
+        log_line(mut a, "keeps up again and is shown")
+        // The notice of an edit that still waits comes back. One that was just refused is the newer word.
+        let news: Edit = if edit_waits(a) { .Waiting } else { .Recovered }
+        let _ = p.edits.try_send(move news)
+        return
+    }
     if next != .Disabled && next != .Waiting && next != .Slow { return }
-    let r = s.report()
+    let r = a.slot.report()
     if r.starts == 0 { return }
     if next == .Slow {
-        notify_edit(p, .Unavailable { detail: "The effect missed the picture budget" })
+        log_line(mut a, "too slow, its layer is plain: the last picture took ${r.last_us} us of ${a.config.budget_us}")
+        notify_edit(p, .Unavailable { detail: TOO_SLOW })
     } else if r.fault.is_some() {
+        log_fault(mut a, r.fault)
         notify_edit(p, .Unavailable { detail: failure_message(r.fault) })
     }
 }

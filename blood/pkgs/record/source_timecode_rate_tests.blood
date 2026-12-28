@@ -1,0 +1,219 @@
+namespace freemix.record
+
+priv fn camera_mark(n: u64, rate: freemix.types.FrameRate) -> CaptureMark fails { freemix.types.Error } {
+    let drop = rate.is_drop_frame()
+    CaptureMark { rate, label: freemix.types.Timecode.from_frames(n % label_day(rate, drop), rate, drop)? }
+}
+
+/// What the camera shows in tick `n`, when its picture `first` came in tick 0. A slower camera's picture stays until the next.
+priv fn camera_picture(n: u64, camera: freemix.types.FrameRate, show: freemix.types.FrameRate) -> u64 {
+    n * (camera.num * show.den) / (show.num * camera.den)
+}
+
+/// The recorder's side of one tick: only a new picture has a label.
+priv fn note_camera(mut log: SessionLog, take: u64, n: u64, first: u64, camera: freemix.types.FrameRate, show: freemix.types.FrameRate)
+    fails { freemix.types.Error } {
+    let p = camera_picture(n, camera, show)
+    let mark: Option<CaptureMark> = .None
+    if n == 0 || p != camera_picture(n - 1, camera, show) { mark = .Some(camera_mark(first + p, camera)?) }
+    log.note(take, n, false, false, mark)
+}
+
+/// Every new picture from `from` up to `end` has a label, and each label is that of the picture the camera showed there.
+/// `late` counts the show's frames for which the camera's first picture had already been there.
+priv fn labels_true(runs: [SourceTimecodeRun], from: u64, end: u64, first: u64, late: u64, camera: freemix.types.FrameRate, show: freemix.types.FrameRate)
+    -> bool fails { freemix.types.Error } {
+    let i = 0u64
+    let base = camera_picture(late, camera, show)
+    for n in from..end {
+        while i < runs.len() && runs[i].end <= n { i += 1 }
+        if i == runs.len() || runs[i].start > n {
+            if n == 0 || camera_picture(late + n, camera, show) != camera_picture(late + n - 1, camera, show) { return false }
+            continue
+        }
+        if runs[i].mark_at(n, show.num, show.den) != .Some(camera_mark(first + camera_picture(late + n, camera, show) - base, camera)?) { return false }
+    }
+    true
+}
+
+test "camera timecode: an hour of a camera at the show's rate, half of it or twice it keeps every label to the end" {
+    let pal = freemix.types.FPS_25
+    let fast = freemix.types.FPS_50
+    let film = freemix.types.FPS_2997
+    let double = freemix.types.FPS_5994
+    for (camera, show) in [(pal, fast), (fast, pal), (film, double), (double, film), (pal, pal), (film, film)] {
+        let log = edl_log(show.num, show.den)?
+        let path = "/rec/cam.mp4"
+        let wide = log.open(sm_iso(1, "Wide", path), 0)
+        let hour = 3600 * show.num / show.den
+        // Half an hour before midnight, so the labels also pass it.
+        let first = label_day(camera, camera.is_drop_frame()) - 1800 * camera.num / camera.den
+        for n in 0..hour { note_camera(mut log, wide, n, first, camera, show)? }
+        log.found(wide, [sm_piece(path, hour)], true, true)
+        let m = log.manifest("/rec", true)
+        check_session(m)?
+        assert decode_session(encode_session(m))? == m
+        let runs = m.files[0].source_timecodes
+        assert runs.len() > 0 && runs[runs.len() - 1].end == hour
+        let next = 0u64
+        for run in runs {
+            assert run.start == next
+            next = run.end
+        }
+        assert labels_true(runs, 0, hour, first, 0, camera, show)?
+        assert !encode_session(m).contains("source_timecodes_known_to")
+    }
+}
+
+test "camera timecode: any pair of rates, begun at any moment, settles into long runs and survives cuts anywhere" {
+    let rates = [freemix.types.FPS_2398, freemix.types.FrameRate { num: 24, den: 1 }, freemix.types.FPS_25, freemix.types.FPS_2997,
+        freemix.types.FPS_30, freemix.types.FPS_50, freemix.types.FPS_5994, freemix.types.FPS_60]
+    let path = "/rec/cam.mp4"
+    for camera in rates {
+        for show in rates {
+            for late in [0u64, 7, 502] {
+                let log = edl_log(show.num, show.den)?
+                let wide = log.open(sm_iso(1, "Wide", path), 0)
+                let base = camera_picture(late, camera, show)
+                // The first picture can already have been held for a while, but its label comes with frame 0. Until the
+                // log has found the camera's step, a held picture that it did not expect has no label.
+                for n in 0..4_000 {
+                    let p = camera_picture(late + n, camera, show)
+                    let mark: Option<CaptureMark> = .None
+                    if n == 0 || p != camera_picture(late + n - 1, camera, show) { mark = .Some(camera_mark(500 + p - base, camera)?) }
+                    log.note(wide, n, false, false, mark)
+                }
+                let whole = log.takes[0].labels.clone()
+                assert whole.len() <= 128 && whole[whole.len() - 1].end - whole[whole.len() - 1].start >= 500
+                // Two files, the second of which begins anywhere, and a hole that the disk left in it.
+                for cut in [1u64, 1_333, 2_002] {
+                    log.found(wide, [sm_piece(path, cut), sm_piece("/backup/cam.mp4", 4_000 - cut)], false, false, [(3_001, 6)])
+                    let m = log.manifest("/rec", false)
+                    check_session(m)?
+                    let all = m.files[0].source_timecodes.clone()
+                    for run in m.files[1].source_timecodes { all.push(run.clone()) }
+                    assert labels_true(all, 0, 3_001, 500, late, camera, show)?
+                    assert all[all.len() - 1].end == 4_000 && all[all.len() - 1].mark_at(3_999, show.num, show.den) ==
+                        .Some(camera_mark(500 + camera_picture(late + 3_999, camera, show) - base, camera)?)
+                }
+            }
+        }
+    }
+}
+
+test "camera timecode: a slower camera's held picture keeps its label, and a late, lost or early one ends the run" {
+    let log = edl_log(50, 1)?
+    let path = "/rec/cam.mp4"
+    let wide = log.open(sm_iso(1, "Wide", path), 0)
+    let pal = freemix.types.FPS_25
+    // New pictures in frames 0, 2, 4, then one frame late in 7, then 9. Frame 11 is black, 12 and 13 are new.
+    for (n, p) in [(0u64, 0u64), (2, 1), (4, 2), (7, 3), (9, 4), (12, 6), (13, 7)] {
+        while log.takes[0].next < n { log.note(wide, log.takes[0].next, log.takes[0].next == 11, false) }
+        log.note(wide, n, false, false, .Some(camera_mark(p, pal)?))
+    }
+    log.found(wide, [sm_piece(path, 14)], true, true)
+    let m = log.manifest("/rec", true)
+    check_session(m)?
+    let runs = m.files[0].source_timecodes
+    let ends = runs.map { r => (r.start, r.end) }
+    // Frame 6 should have had a new picture and has no label.
+    assert ends == [(0, 6), (7, 11), (12, 13), (13, 14)]
+    assert runs[0].timecode.label == "00:00:00:00" && runs[0].mark_at(5, 50, 1) == .Some(camera_mark(2, pal)?)
+    assert runs[1].mark_at(8, 50, 1) == .Some(camera_mark(3, pal)?) && runs[1].mark_at(10, 50, 1) == .Some(camera_mark(4, pal)?)
+}
+
+test "camera timecode: a list that is full says where it ends, in later files and after a repair too" {
+    let log = edl_log(25, 1)?
+    let path = "/rec/cam.mp4"
+    let wide = log.open(sm_iso(1, "Wide", path), 0)
+    // A label generator that jumps in every frame.
+    for n in 0..5_000 { log.note(wide, n, false, false, .Some(camera_mark(n * 3, freemix.types.FPS_25)?)) }
+    log.found(wide, [sm_piece(path, 2_000), sm_piece("/backup/cam.mp4", 2_500)], false, false)
+    let m = log.manifest("/rec", false)
+    check_session(m)?
+    assert m.files[0].source_timecodes.len() == 2_000 && m.files[0].source_timecodes_known_to == .None
+    assert m.files[1].source_timecodes.len() == 2_096 && m.files[1].source_timecodes_known_to == .Some(MAX_SESSION_GAPS)
+    assert std.json.encode(m.files[1]).contains("\"source_timecodes_known_to\":4096")
+    assert decode_session(encode_session(m))? == m
+    let done = repair_session(m, [SessionTakeFound { take: 1, pieces: [sm_piece(path, 2_000), sm_piece("/backup/cam.mp4", 2_400),
+        sm_piece("/third/cam.mp4", 600)] }], "/rec")
+    check_session(done)?
+    let ends = done.files.map { f => f.source_timecodes_known_to }
+    assert ends == [Option<u64>.None, .Some(4_096), .Some(4_400)]
+    for wrong_end in [4_095u64, 5_001, 1_999] {
+        let bad = m.clone()
+        bad.files[1].source_timecodes_known_to = .Some(wrong_end)
+        assert (try decode_session(encode_session(bad))) is .Err(.Invalid { .. })
+    }
+}
+
+test "camera timecode: a file that still grows tells how far its labels are confirmed" {
+    let log = edl_log(50, 1)?
+    let path = "/rec/cam.mp4"
+    let wide = log.open(sm_iso(1, "Wide", path), 0)
+    for n in 0..100 { note_camera(mut log, wide, n, 0, freemix.types.FPS_25, freemix.types.FPS_50)? }
+    log.found(wide, [sm_piece(path, 71)], false, false)
+    let m = log.manifest("/rec", false)
+    check_session(m)?
+    assert m.files[0].source_timecodes.len() == 1 && m.files[0].source_timecodes[0].end == 71
+    assert m.files[0].source_timecodes_known_to == .Some(71)
+    // The whole file is there after a crash, and the labels that were never written down are owned up to.
+    let done = repair_session(m, [SessionTakeFound { take: 1, pieces: [sm_piece(path, 100)] }], "/rec")
+    check_session(done)?
+    assert done.files[0].source_timecodes == m.files[0].source_timecodes && done.files[0].source_timecodes_known_to == .Some(71)
+}
+
+/// The hour that a cut leaves behind has few runs, however long it is, and all of them are true.
+priv fn hour_after_cuts(camera: freemix.types.FrameRate, show: freemix.types.FrameRate, most: u64)
+    needs { std.test.Asserts } fails { freemix.types.Error, RecError, SessionManifestError } {
+    let log = edl_log(show.num, show.den)?
+    let path = "/rec/cam.mp4"
+    let wide = log.open(sm_iso(1, "Wide", path), 0)
+    let hour = 3600 * show.num / show.den
+    for n in 0..hour { note_camera(mut log, wide, n, 500, camera, show)? }
+    // Until it is in step, at most one picture's hold after another.
+    let whole = log.takes[0].labels.len()
+    assert whole <= 8
+    for cut in [1_001u64, 1_004, 1_338, 1_340] {
+        // A second file begins there, and later the disk leaves a hole.
+        log.found(wide, [sm_piece(path, cut), sm_piece("/backup/cam.mp4", hour - cut)], false, false, [(5_003, 7)])
+        let m = log.manifest("/rec", false)
+        check_session(m)?
+        assert m.files[0].source_timecodes_known_to == .None && m.files[1].source_timecodes_known_to == .None
+        let runs = m.files[1].source_timecodes
+        assert runs.len() <= whole + 2 * most && runs[runs.len() - 1].end == hour
+        assert labels_true(runs, cut, 5_003, 500, 0, camera, show)? && labels_true(runs, 5_010, 9_000, 500, 0, camera, show)?
+        assert labels_true(runs, hour - 4_000, hour, 500, 0, camera, show)?
+    }
+}
+
+test "camera timecode: an hour after a cut or a hole keeps every label in a few runs, 24 and 25 in 30" {
+    let whole = freemix.types.FrameRate { num: 24, den: 1 }
+    for (camera, show) in [(freemix.types.FPS_2398, freemix.types.FPS_2997), (whole, freemix.types.FPS_30), (freemix.types.FPS_25, freemix.types.FPS_30)] {
+        hour_after_cuts(camera, show, 3)?
+    }
+}
+
+test "camera timecode: an hour after a cut or a hole keeps every label in a few runs, 30 in 50 and 50 in 60" {
+    for (camera, show) in [(freemix.types.FPS_30, freemix.types.FPS_50), (freemix.types.FPS_50, freemix.types.FPS_60)] { hour_after_cuts(camera, show, 3)? }
+}
+
+test "camera timecode: an hour after a cut or a hole has a bound where the rates are a thousandth apart" {
+    hour_after_cuts(freemix.types.FPS_30, freemix.types.FPS_5994, 3)?
+    hour_after_cuts(freemix.types.FPS_2398, freemix.types.FPS_30, 101)?
+}
+
+test "camera timecode: a repair after a cut in the power does not claim labels that were never written down" {
+    let log = edl_log(25, 1)?
+    let path = "/rec/cam.mp4"
+    let wide = log.open(sm_iso(1, "Wide", path), 0)
+    for n in 0..100 { note_camera(mut log, wide, n, 0, freemix.types.FPS_25, freemix.types.FPS_25)? }
+    // Nothing is confirmed on disk yet, so the file says nothing about labels.
+    let m = log.manifest("/rec", false)
+    assert m.files[0].frames == .None && m.files[0].gaps_known_to == 100 && !encode_session(m).contains("source_timecodes")
+    let done = repair_session(m, [SessionTakeFound { take: 1, pieces: [sm_piece(path, 80)] }], "/rec")
+    check_session(done)?
+    assert done.files[0].frames == .Some(80) && done.files[0].source_timecodes.is_empty()
+    assert done.files[0].source_timecodes_known_to == .Some(0)
+    assert decode_session(encode_session(done))? == done
+}

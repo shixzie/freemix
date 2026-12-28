@@ -48,6 +48,8 @@ priv fn guide_window_phrases() -> Vec<(str, str)> {
         ("Save applies to all users of this output", "Guardar afecta a todo lo que usa esta salida"),
         ("Used by another grid. Clear disabled.", "La usa otra cuadrícula. No se puede quitar."), ("Matches saved route", "Igual que la ruta guardada"),
         ("This Fade to Black setting is unchanged.", "Este ajuste del fundido a negro no cambia."),
+        ("These guides are already set.", "Estas guías ya están aplicadas."),
+        ("A guide box is empty, outside the picture or there twice.", "Un recuadro de guía está vacío, fuera de la imagen o repetido."),
         ("Linear curve", "Curva lineal"), ("Ease curve", "Curva suave"), ("Smooth curve", "Curva muy suave"),
         ("Output {n} is left out, picture and sound. {why}.", "Salida {n}: no participa, ni imagen ni sonido. {why}."),
         ("Sound only: no Program picture. {why}", "Solo sonido: no muestra Programa. {why}"),
@@ -223,7 +225,8 @@ priv fn guide_slot_phrases() -> Vec<(str, str)> {
         ("New layer name", "Nombre de la capa nueva"), ("New layer source", "Fuente de la capa nueva"), ("Snapping", "Ajuste al arrastrar"), ("Canvas edges", "Bordes del lienzo"),
         ("Center", "Centro"), ("Safe areas", "Áreas seguras"), ("Other layers", "Otras capas"), ("Grid", "Cuadrícula"), ("Reach", "Alcance"), ("Guides", "Guías"),
         ("Gain dB", "Ganancia dB"), ("Aux name", "Nombre del auxiliar"), ("Group name", "Nombre del grupo"), ("Group 0-4", "Grupo 0-4"),
-        ("Streams dBTP", "Transmisiones dBTP"), ("Recordings dBTP", "Grabaciones dBTP"), ("ISO dBTP", "ISO dBTP"), ("Replay clips dBTP", "Repeticiones dBTP"), ("Pan %", "Panorama %"), ("Balance %", "Balance %"), ("Delay samples", "Retardo en muestras"),
+        ("Streams dBTP", "Transmisiones dBTP"), ("Recordings dBTP", "Grabaciones dBTP"), ("ISO dBTP", "ISO dBTP"), ("Replay clips dBTP", "Repeticiones dBTP"),
+        ("Headphones dBTP", "Auriculares dBTP"), ("Output patch dBTP", "Conexionado dBTP"), ("Pan %", "Panorama %"), ("Balance %", "Balance %"), ("Delay samples", "Retardo en muestras"),
         ("Follow video", "Seguir vídeo"), ("To Master", "Al Máster"), ("Send {n}", "Envío {n}"), ("Pre {n}", "Pre {n}"), ("Level {n} dB", "Nivel {n} dB"),
         ("Bypass", "Omitir proceso"), ("Invert polarity", "Invertir polaridad"), ("Delay ms", "Retardo ms"), ("High pass", "Paso alto"), ("High pass Hz", "Paso alto Hz"),
         ("Equalizer", "Ecualizador"), ("Gate", "Puerta"), ("Gate dB", "Puerta dB"), ("Compressor", "Compresor"), ("Limiter", "Limitador"), ("Ceiling dB", "Techo dB")].to_vec()

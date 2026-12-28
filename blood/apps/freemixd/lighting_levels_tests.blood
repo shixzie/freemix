@@ -1,0 +1,292 @@
+namespace freemixd_main
+
+// Faders and mutes of a lighting desk: whatever happens on the way, the show ends at the last value of each.
+
+priv fn ll_strip(n: u64) -> freemix.automation.SurfaceFader { .Strip(freemix.types.InputId { value: n }) }
+
+priv fn ll_gain(n: u64, value: u16) -> freemix.automation.SurfaceOrder {
+    lighting_order(.Gain(ll_strip(n)), 1, 0, value, 255) ?? ll_press()
+}
+
+priv fn ll_mute() -> freemix.automation.SurfaceOrder { lighting_order(.Mute(.Master), 1, 0, 255, 255) ?? ll_press() }
+
+priv fn ll_press() -> freemix.automation.SurfaceOrder {
+    freemix.automation.SurfaceOrder { device: 1, operator: true, command: .Shortcut { shortcut: 1 } }
+}
+
+/// A turn of the reactor in a show that takes every order. Returns the order.
+priv fn ll_turn(now_ms: u64, mut revision: u64) -> Option<freemix.automation.SurfaceOrder> needs { LightingQueue } {
+    let .Some(item) = LightingQueue.exchange(now_ms, revision, .None, false) else { return .None }
+    LightingQueue.answer(revision, .Some(revision + 1))
+    revision += 1
+    .Some(item.order)
+}
+
+test "lighting levels: faders that move together all end at their last value" {
+    provide { LightingQueue.Live } {
+        let revision: u64 = 1
+        let shown: Vec<Option<freemix.automation.SurfaceOrder>> = Vec.filled(6, .None)
+        // Six faders in ten samples, and time for two orders between them.
+        for step in 0..10u64 {
+            let moved: Vec<freemix.automation.SurfaceOrder> = []
+            for n in 0..6u64 { moved.push(ll_gain(n + 1, (step * 10 + n + 1).to_u16())) }
+            LightingQueue.offer(move moved, step * 50)
+            for turn in 1..=2u64 {
+                if ll_turn(step * 50 + turn * 20, mut revision) is .Some(order) {
+                    for n in 0..6u64 { if lighting_level(order) == .Some((false, ll_strip(n + 1))) { shown[n] = .Some(order) } }
+                }
+            }
+        }
+        let left: u64 = 0
+        while ll_turn(500 + left * 20, mut revision) is .Some(order) {
+            left += 1
+            for n in 0..6u64 { if lighting_level(order) == .Some((false, ll_strip(n + 1))) { shown[n] = .Some(order) } }
+        }
+        // No more than one value of each was waiting.
+        assert left > 0 && left <= 6
+        for n in 0..6u64 { assert shown[n] == .Some(ll_gain(n + 1, (90 + n + 1).to_u16())) }
+    }
+}
+
+test "lighting levels: a cue that snaps all 32 controls arrives whole, however long it takes" {
+    provide { LightingQueue.Live } {
+        let revision: u64 = 1
+        let cue: Vec<freemix.automation.SurfaceOrder> = []
+        for n in 1..=32u64 { cue.push(ll_gain(n, 200)) }
+        LightingQueue.offer(cue.clone(), 0)
+        let seen: Vec<freemix.automation.SurfaceOrder> = []
+        for turn in 1..=40u64 {
+            if ll_turn(turn * 40, mut revision) is .Some(order) { seen.push(order) }
+        }
+        assert seen == cue
+    }
+}
+
+test "lighting levels: another desk's edit costs no fader or mute, and still ends a press" {
+    provide { LightingQueue.Live } {
+        assert LightingQueue.exchange(0, 1, .None, false).is_none()
+        LightingQueue.offer([ll_press(), ll_mute(), ll_gain(1, 40)], 1)
+        // Somebody else took the show from 1 to 7.
+        assert LightingQueue.exchange(2, 7, .None, false) is .Some(item) && item.order == ll_mute() && !item.is_press()
+        LightingQueue.answer(7, .Some(8))
+        assert LightingQueue.exchange(3, 12, .None, false) is .Some(item) && item.order == ll_gain(1, 40)
+        LightingQueue.answer(12, .Some(13))
+        assert LightingQueue.exchange(4, 13, .None, false).is_none()
+        // Even a reactor that stood still takes the levels it missed, and no press.
+        LightingQueue.offer([ll_press(), ll_gain(1, 60)], 4_000)
+        assert LightingQueue.exchange(4_300, 13, .None, false) is .Some(item) && item.order == ll_gain(1, 60)
+        LightingQueue.answer(13, .Some(14))
+        assert LightingQueue.exchange(4_301, 14, .None, false).is_none()
+    }
+}
+
+test "lighting levels: a late or refused answer for one control loses none of the others" {
+    provide { LightingQueue.Live } {
+        assert LightingQueue.exchange(0, 1, .None, false).is_none()
+        LightingQueue.offer([ll_mute(), ll_press(), ll_gain(1, 40), ll_gain(2, 50)], 1)
+        let .Some(first) = LightingQueue.exchange(2, 1, .None, false) else { assert false; return }
+        assert first.order == ll_mute() && first.serial == 1
+        // The disk is slow. Until it is done the levels wait, and a newer value takes the place of an older one.
+        LightingQueue.again(2)
+        assert LightingQueue.exchange(3, 1, .None, true).is_none()
+        LightingQueue.offer([ll_gain(1, 90)], 50)
+        assert LightingQueue.exchange(900, 1, .None, true).is_none()
+        // The show refuses the next one for good, because that strip is gone.
+        assert LightingQueue.exchange(901, 2, .None, false) is .Some(item) && item.order == ll_gain(1, 90) && item.serial == 2
+        LightingQueue.answer(2, .None)
+        // The disk refuses this one. It is sent again later, by the same number.
+        let .Some(third) = LightingQueue.exchange(902, 2, .None, false) else { assert false; return }
+        assert third.order == ll_gain(2, 50) && third.serial == 3
+        LightingQueue.again(1_152)
+        assert LightingQueue.exchange(1_151, 2, .None, false).is_none()
+        assert LightingQueue.exchange(1_152, 2, .None, false) is .Some(item) && item.order == ll_mute() && item.serial == 1
+        LightingQueue.answer(2, .Some(2))
+        assert LightingQueue.exchange(1_153, 2, .None, false) is .Some(item) && item.order == ll_gain(2, 50) && item.serial == 3
+        LightingQueue.answer(2, .Some(3))
+        assert LightingQueue.exchange(1_154, 3, .None, false).is_none()
+        // A control that moved while its last order was away is not set back.
+        LightingQueue.offer([ll_gain(2, 60)], 1_200)
+        assert LightingQueue.exchange(1_201, 3, .None, false) is .Some(item) && item.order == ll_gain(2, 60) && item.serial == 4
+        LightingQueue.offer([ll_gain(2, 70)], 1_202)
+        LightingQueue.again(1_203)
+        assert LightingQueue.exchange(1_203, 3, .None, false) is .Some(item) && item.order == ll_gain(2, 70) && item.serial == 5
+        LightingQueue.answer(3, .Some(4))
+        assert LightingQueue.exchange(1_204, 4, .None, false).is_none()
+    }
+}
+
+test "lighting levels: a press that nobody could answer is not made twice" {
+    provide { LightingQueue.Live } {
+        assert LightingQueue.exchange(0, 1, .None, false).is_none()
+        LightingQueue.offer([ll_press()], 1)
+        // It does not wait for the disk either: the show queues it, bound to the revision it was made at.
+        let .Some(item) = LightingQueue.exchange(2, 1, .None, true) else { assert false; return }
+        assert item.is_press() && item.revision == 1
+        LightingQueue.again(2)
+        assert LightingQueue.exchange(3, 1, .None, false).is_none()
+    }
+}
+
+priv fn ll_order(n: u64, muted: bool, device: u64) -> freemix.automation.SurfaceOrder {
+    freemix.automation.SurfaceOrder { device, operator: false, command: .Mute { target: ll_strip(n), muted } }
+}
+
+priv fn ll_level(n: u64, gain_millidb: i32, muted: bool) -> freemix.automation.SurfaceLevel {
+    freemix.automation.SurfaceLevel { target: ll_strip(n), gain_millidb, muted }
+}
+
+test "lighting levels: what a lost desk still wanted leaves the queue, and what another wants stays" {
+    provide { LightingQueue.Live } {
+        LightingQueue.offer([ll_order(1, true, 1), ll_order(2, true, 2), ll_order(3, true, 1)], 1)
+        assert LightingQueue.exchange(2, 1, .None, false) is .Some(item) && item.order == ll_order(1, true, 1)
+        // One is being sent when its desk goes. It does not come back.
+        LightingQueue.withdraw(1)
+        LightingQueue.again(3)
+        assert LightingQueue.exchange(4, 1, .None, false) is .Some(item) && item.order == ll_order(2, true, 2)
+        LightingQueue.again(5)
+        LightingQueue.withdraw(1)
+        assert LightingQueue.exchange(6, 1, .None, false) is .Some(item) && item.order == ll_order(2, true, 2)
+        LightingQueue.answer(1, .Some(2))
+        assert LightingQueue.exchange(7, 2, .None, false).is_none()
+    }
+}
+
+test "lighting levels: what a person sets after the desk's level came counts, on the same control only" {
+    provide { LightingQueue.Live } {
+        let one: [freemix.automation.SurfaceFader] = [ll_strip(1)]
+        assert LightingQueue.looks(5).is_none()
+        // The desk opens strip 1 and sets its fader. Both wait.
+        LightingQueue.offer([ll_order(1, false, 1), ll_gain(1, 90)], 1)
+        assert LightingQueue.looks(5) == .Some(LightingLook { faders: one.to_vec(), controls: [(true, ll_strip(1)), (false, ll_strip(1))], news: true })
+        LightingQueue.seen(5, one, [ll_level(1, 0, false)], false)
+        assert LightingQueue.looks(5) is .Some(look) && !look.news
+        // Somebody else changes something else.
+        assert LightingQueue.looks(6) is .Some(look) && look.news
+        LightingQueue.seen(6, one, [ll_level(1, 0, false)], false)
+        assert LightingQueue.exchange(2, 6, .None, true).is_none()
+        // Then the operator mutes strip 1. The fader is another control.
+        LightingQueue.arrived("operator", false)
+        LightingQueue.landed([ll_landing("operator", ll_order(1, true, 1), 0, true)])
+        LightingQueue.seen(7, one, [ll_level(1, 0, true)], false)
+        assert LightingQueue.exchange(3, 7, .None, false) is .Some(item) && item.order == ll_gain(1, 90)
+        // Its own change is no news.
+        LightingQueue.answer(7, .Some(8))
+        assert LightingQueue.exchange(4, 8, .None, false).is_none()
+        // The desk's next movement counts as usual, and a strip that is taken away ends one that waits.
+        LightingQueue.offer([ll_order(1, false, 1), ll_gain(1, 50)], 5)
+        LightingQueue.seen(8, one, [ll_level(1, 0, true)], false)
+        assert LightingQueue.exchange(6, 8, .None, false) is .Some(item) && item.order == ll_order(1, false, 1)
+        LightingQueue.answer(8, .Some(9))
+        LightingQueue.seen(10, one, [], false)
+        assert LightingQueue.exchange(7, 10, .None, false).is_none()
+    }
+}
+
+priv fn ll_millidb(value: u16) -> i32 { freemix.automation.surface_gain(value, 255, -60_000, 0) }
+
+priv fn ll_heard(revision: u64, value: u16) needs { LightingQueue } {
+    let one: [freemix.automation.SurfaceFader] = [ll_strip(1)]
+    LightingQueue.seen(revision, one, [ll_level(1, ll_millidb(value), false)], false)
+}
+
+/// The show has accepted `order`, of somebody with `key` or of the desk itself without one.
+priv fn ll_landing(key: str, order: freemix.automation.SurfaceOrder, gain_millidb: i32, muted: bool) -> LightingLanding {
+    LightingLanding { key: key.clone(), own: key.is_empty(), control: lighting_level(order), value: lighting_value(order),
+        watched: [ll_strip(1)], levels: [ll_level(1, gain_millidb, muted)] }
+}
+
+test "lighting levels: the order in which things came counts, and not the order in which the disk let them through" {
+    // The fader moved on while its first value waited for the disk, or in the very turn it was sent.
+    for early in [false, true] {
+        provide { LightingQueue.Live } {
+            LightingQueue.offer([ll_gain(1, 40)], 1)
+            ll_heard(1, 10)
+            assert LightingQueue.exchange(2, 1, .None, false) is .Some(item) && item.order == ll_gain(1, 40)
+            if early { LightingQueue.offer([ll_gain(1, 80)], 2) }
+            LightingQueue.again(2)
+            if !early { LightingQueue.offer([ll_gain(1, 80)], 3) }
+            LightingQueue.offer([ll_gain(1, 90)], 3)
+            ll_heard(1, 10)
+            // The desk's own first value.
+            LightingQueue.landed([ll_landing("", ll_gain(1, 40), ll_millidb(40), false)])
+            ll_heard(2, 40)
+            assert LightingQueue.exchange(4, 2, .None, false) is .Some(item) && item.order == ll_gain(1, 90)
+            LightingQueue.answer(2, .Some(3))
+            // A person's that came before the desk's, and lands after it came.
+            LightingQueue.arrived("before", false)
+            LightingQueue.offer([ll_gain(1, 60)], 5)
+            ll_heard(3, 90)
+            LightingQueue.landed([ll_landing("before", ll_gain(1, 30), ll_millidb(30), false)])
+            ll_heard(4, 30)
+            assert LightingQueue.exchange(6, 4, .None, false) is .Some(item) && item.order == ll_gain(1, 60)
+            // That one waits for the disk, the desk moves on, and then a person sets the very value it had.
+            LightingQueue.again(6)
+            LightingQueue.offer([ll_gain(1, 80)], 7)
+            ll_heard(4, 30)
+            LightingQueue.arrived("after", false)
+            LightingQueue.landed([ll_landing("", ll_gain(1, 60), ll_millidb(60), false), ll_landing("after", ll_gain(1, 60), ll_millidb(60), false)])
+            ll_heard(5, 60)
+            assert LightingQueue.exchange(8, 5, .None, false).is_none()
+            // Whoever asks for that answer again changes nothing.
+            LightingQueue.offer([ll_gain(1, 70)], 9)
+            LightingQueue.arrived("after", true)
+            LightingQueue.landed([ll_landing("after", ll_gain(1, 60), ll_millidb(60), false)])
+            ll_heard(5, 60)
+            // An undo counts where it changes the fader, and only then.
+            for (key, value, stays) in [("undo-1", 60u16, true), ("undo-2", 20, false)] {
+                LightingQueue.arrived(key, false)
+                LightingQueue.landed([ll_landing(key, ll_press(), ll_millidb(value), false)])
+                ll_heard(6, value)
+                assert LightingQueue.looks(6).is_some() == stays
+            }
+        }
+    }
+}
+
+test "lighting levels: only a command that may set the same fader holds a level up" {
+    let controls: [(bool, freemix.automation.SurfaceFader)] = [(true, ll_strip(1)), (true, .Master)]
+    let by = freemix.ingress.CallerContext { principal_id: 1, session_id: 1, role: .Operator }
+    let .Some(one) = surface_payload(ll_order(1, true, 1).command) else { assert false; return }
+    let .Some(two) = surface_payload(ll_order(2, true, 1).command) else { assert false; return }
+    assert may_set_faders(by, surface_deck_command("person", .None, one), controls)
+    // Nor does the gain of the same strip hold its mute up.
+    let .Some(gain) = surface_payload(ll_gain(1, 40).command) else { assert false; return }
+    assert !may_set_faders(by, surface_deck_command("person", .None, gain), controls)
+    assert !may_set_faders(by, surface_deck_command("person", .None, two), controls)
+    assert !may_set_faders(by, surface_deck_command("person", .None, .Cut), controls)
+    assert may_set_faders(by, surface_deck_command("person", .None, .Undo { expected_edit: 1 }), controls)
+    // No plain edit of the show holds the desk up, not even one of the same strip's sound.
+    let input = freemix.protocol.WireInputId { value: 1 }
+    assert !may_set_faders(by, surface_deck_command("person", .None, .Media { input, operation: .Play }), controls)
+    assert !may_set_faders(by, surface_deck_command("person", .None, .Mixer { operation: .Strip { input, change: .Pan { pan_bp: 10 } } }), controls)
+    assert !may_set_faders(by, surface_deck_command("person", .None, .SceneLifecycle { request: .Create { name: .None } }), controls)
+    let desk = freemix.ingress.CallerContext { principal_id: SURFACE_PRINCIPAL_ID, session_id: SURFACE_PRINCIPAL_ID, role: .Audio }
+    assert may_set_faders(desk, surface_deck_command("lighting:1:1", .None, two), controls)
+    assert !may_set_faders(desk, surface_deck_command("surface:1:1", .None, two), controls)
+}
+
+test "lighting levels: a control that the show refuses is told of once until it works again" {
+    provide { LightingQueue.Live } {
+        for round in 0..3u64 {
+            LightingQueue.offer([ll_gain(9, (50 + round).to_u16())], round)
+            assert LightingQueue.exchange(round, 1, .None, false).is_some()
+            if round == 0 { LightingQueue.offer([ll_gain(1, 40)], round) }
+            LightingQueue.refuse("not_found")
+            let told = LightingQueue.troubles()
+            assert told.len() == (if round == 0 { 1u64 } else { 0 })
+            if round == 0 {
+                assert told[0].contains("gain") && told[0].contains("9") && told[0].contains("not_found")
+                // The next control does not wait for it.
+                assert LightingQueue.exchange(round, 1, .None, false) is .Some(item) && item.order == ll_gain(1, 40)
+                LightingQueue.answer(1, .Some(1))
+            }
+        }
+        LightingQueue.offer([ll_gain(9, 60)], 10)
+        assert LightingQueue.exchange(10, 1, .None, false).is_some()
+        LightingQueue.answer(1, .Some(2))
+        LightingQueue.offer([ll_gain(9, 70)], 11)
+        assert LightingQueue.exchange(11, 2, .None, false).is_some()
+        LightingQueue.refuse("not_found")
+        assert LightingQueue.troubles().len() == 1
+    }
+}

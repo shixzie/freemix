@@ -159,6 +159,18 @@ priv fn clock_page_doubt_text(s: ClockPageState, data: ClockPageData, doubt: Clo
     freemix.ui.guide_text("OUTCOME UNKNOWN: ${what.en}. ${more.en}", "RESULTADO DESCONOCIDO: ${what.es}. ${more.es}")
 }
 
+/// What is not saved yet, or "".
+priv fn clock_page_draft_hint(s: ClockPageState, data: ClockPageData) -> freemix.ui.GuideText {
+    if clock_tempo_asks(s) { return clock_tempo_choice() }
+    let .Some(draft) = s.draft else { return freemix.ui.guide_text("", "") }
+    if clock_page_drafted(s).is_none() {
+        return if draft.clock == 0 { freemix.ui.guide_text("The new clock is not saved. New clock returns to it.", "El reloj nuevo está sin guardar. Nuevo reloj vuelve a él.") }
+            else { freemix.ui.guide_text("Clock ${draft.clock} is not saved. Discard drops it.", "El reloj ${draft.clock} está sin guardar. Descartar lo borra.") }
+    }
+    if clock_page_plan(s, data, CK_SAVE) is .Err(bad) { return bad }
+    freemix.ui.guide_text("", "")
+}
+
 /// The one sentence below everything.
 priv fn clock_page_hint(s: ClockPageState, data: ClockPageData) -> freemix.ui.GuideText {
     if !s.leave.en.is_empty() { return s.leave.clone() }
@@ -176,13 +188,8 @@ priv fn clock_page_hint(s: ClockPageState, data: ClockPageData) -> freemix.ui.Gu
     // The picture catches up in a moment; the result matters more.
     if !why.en.is_empty() && (s.note.en.is_empty() || !data.online) { return why }
     if !s.note.en.is_empty() { return s.note.clone() }
-    if s.draft is .Some(draft) {
-        if clock_page_drafted(s).is_none() {
-            return if draft.clock == 0 { freemix.ui.guide_text("The new clock is not saved. New clock returns to it.", "El reloj nuevo está sin guardar. Nuevo reloj vuelve a él.") }
-                else { freemix.ui.guide_text("Clock ${draft.clock} is not saved. Discard drops it.", "El reloj ${draft.clock} está sin guardar. Descartar lo borra.") }
-        }
-        if clock_page_plan(s, data, CK_SAVE) is .Err(bad) && !bad.en.is_empty() { return bad }
-    }
+    let draft = clock_page_draft_hint(s, data)
+    if !draft.en.is_empty() { return draft }
     if s.picture is .Some(picture) && !picture.zones.is_empty() {
         let names = ""
         for i in 0..std.num.min(picture.zones.len(), 3) { names.push("${if i == 0 { "" } else { ", " }}${picture.zones[i]}") }

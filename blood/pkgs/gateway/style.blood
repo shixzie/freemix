@@ -12,6 +12,6 @@ priv fn style() -> str {
     // No script or second video stream. Only checked controls request the
     // transparent layer. In the room it repeats over the two tall cells only.
     css.push("#project-guides{vertical-align:middle;min-height:1.5rem;width:1.5rem}#project-guides+label{cursor:pointer;padding:.5rem}.monitor-frame{position:relative}#project-guides:checked~.monitors .monitor-frame:after{content:'';position:absolute;inset:0;pointer-events:none;background:url('/monitor/guides') center/contain no-repeat}")
-    css.push("#room[data-link=live][data-picture=new] #project-guides:checked~#sheet:before{content:'';position:absolute;inset:0 0 auto;pointer-events:none;aspect-ratio:${ROOM_SHEET_WIDTH}/${ROOM_BIG_HEIGHT};background:url('/monitor/room-guides') left top/50% 100% repeat-x}")
+    css.push("#room[data-link=live][data-picture=new] #project-guides:checked~#sheet:before{content:'';position:absolute;inset:0 0 auto;pointer-events:none;aspect-ratio:${ROOM_SHEET_WIDTH}/${ROOM_BIG_HEIGHT};background:var(--room-guides,url('/monitor/room-guides')) left top/50% 100% repeat-x}")
     css
 }

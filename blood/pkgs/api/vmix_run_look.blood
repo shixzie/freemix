@@ -136,11 +136,7 @@ priv fn vmix_effect(mut job: VmixJob, mut presets: VmixPresets, number: u8, want
     effects[index] = next.clone()
     vmix_set_look(mut job, input, freemix.protocol.WireInputLook { effects: .Some(effects) })?
     if on && !vmix_effect_on(next) || next.name != now.name {
-        presets.effects_off.retain({ row => row.input != input || row.index != index })
-        if on {
-            if presets.effects_off.len() >= 64 { let _ = try presets.effects_off.remove(0) }
-            presets.effects_off.push(VmixEffectMemory { input, index, effect: now })
-        }
+        job.after.push(.Effect { input, index, off: if on { .Some(VmixEffectMemory { input, index, effect: now }) } else { .None } })
     }
 }
 
@@ -230,10 +226,17 @@ priv fn vmix_slides(mut job: VmixJob) needs { freemix.ingress.Authority } fails 
 }
 
 /// 0 is Program, 255 takes Preview, and in between the two are mixed.
-priv fn vmix_tbar(mut job: VmixJob) needs { freemix.ingress.Authority } fails { ApiError } {
+priv fn vmix_tbar(mut job: VmixJob, mut presets: VmixPresets) needs { VmixHost } fails { ApiError } {
     let value = vmix_whole(job.value()?, 0, 255)?
     let number = vmix_wire_mix(1)
-    let held = job.snapshot.desired_manual_transition is .Active { .. }
+    let bar: Option<freemix.protocol.ManualTransitionState> = if job.snapshot.desired_manual_transition is .Active { state } { .Some(state) } else { .None }
+    if presets.passes_over(value, bar, job.now_ms) { return }
+    // Remembered once the authority has accepted it.
+    let pull = VmixPull { kind: .Fade, from: job.snapshot.desired_program, to: job.snapshot.desired_preview, at_ms: job.now_ms }
+    if bar is .Some(state) { pull = VmixPull { kind: state.kind, from: state.from, to: state.to, at_ms: job.now_ms } }
+    let kept: Option<VmixPull> = if value == 0 || value == 255 { .None } else { .Some(pull) }
+    job.after.push(.Pull(kept))
+    let held = bar.is_some()
     if value == 0 {
         if held { job.send(.Bank { operation: .SecondaryMixCancelTBar { number } })? }
         return

@@ -79,6 +79,7 @@ pub struct MediaLinkStatus {
     pub video_in: bool
     pub return_video: ReturnVideoSelection
     pub idle_ms: u64
+    /// The guest's sound that the host has not taken yet.
     pub voice_ms: u64
     pub return_ms: u64
     pub samples: u64
@@ -88,7 +89,7 @@ pub struct MediaLinkStatus {
     pub refused: u64
     /// Samples dropped for being late, both ways.
     pub dropped: u64
-    /// How often the guest's sound ran out.
+    /// How often the guest's sound ran out in `take_voice`.
     pub gaps: u64
 }
 
@@ -249,7 +250,7 @@ priv fn media_hear(mut row: MediaRow, term: Option<u64>, samples: [f32], now: u6
     row.piece = std.num.max(samples.len(), row.piece * 15 / 16)
     for v in samples { row.voice.push(v) }
     let target = media_voice_target(row)
-    if row.voice.len() > std.num.max(target * 2, 14_400) {
+    if row.voice.len() > media_voice_most(target) {
         // Catch up in one step, so that delay does not stay.
         let late = row.voice.len() - target
         row.voice.drop_front(late)
@@ -378,8 +379,12 @@ pub shareable service MediaLinks default MediaLinks.Off {
 
     /// The open connections, asked again now, by slot.
     fn lines() -> Vec<LobbyMedia>
-    /// Ask after `lines` and before `take_voice`. Each new term is told once.
+    /// Ask after `lines` and before `hear_voice`. Each new term is told once.
     fn renewed(guest: GuestId, generation: u64) -> MediaRenewed
+    /// All that came, for a host whose queue follows the guest's clock.
+    fn hear_voice(guest: GuestId, generation: u64) -> MediaHeard
+    /// Exact ticks for a host without such a queue. It breaks off or skips now
+    /// and then, because two clocks differ. Use one of the two.
     fn take_voice(guest: GuestId, generation: u64, frames: u64) -> Vec<f32>
     /// The newest picture, a checked JPEG header with unchecked content.
     fn take_photo(guest: GuestId, generation: u64) -> Option<Vec<u8>>
@@ -416,6 +421,7 @@ pub layer MediaLinks.Off: MediaLinks {
     fn air(_voices: Vec<MediaVoice>) -> MediaAir { .Nothing }
     fn lines() -> Vec<LobbyMedia> { [] }
     fn renewed(_guest: GuestId, _generation: u64) -> MediaRenewed { MediaRenewed { voice: true, back: true } }
+    fn hear_voice(_guest: GuestId, _generation: u64) -> MediaHeard { MediaHeard {} }
     fn take_voice(_guest: GuestId, _generation: u64, _frames: u64) -> Vec<f32> { [] }
     fn camera_interval_us() -> u64 { 33_334 }
     fn camera_tick(_num: u64, _den: u64) {}
@@ -609,6 +615,13 @@ pub layer MediaLinks.Live: MediaLinks needs { GuestLobby, std.sys.Clock, std.sys
                 s.rows[i].host_back = media.return_audio_term
                 out
             } else { MediaRenewed { voice: true, back: true } }
+        }
+    }
+
+    fn hear_voice(guest: GuestId, generation: u64) -> MediaHeard {
+        if !media_allowed(state, guest, generation) { return MediaHeard {} }
+        state.with { mut s =>
+            if media_row(s, guest, generation) is .Some(i) { media_heard(mut s.rows[i]) } else { MediaHeard {} }
         }
     }
 
