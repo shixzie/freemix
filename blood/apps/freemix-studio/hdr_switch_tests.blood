@@ -22,3 +22,104 @@ test "hdr switch: the button is there for HDR and for a choice already made, and
     view.catalogue[3].shows = .Some(input_wire(1))
     assert !offers_hdr(.Some(view.catalogue[3].clone())) && t_why(view, form, IN_HDR).contains("virtual input")
 }
+
+test "hdr switch: a first press on air arms the button and says what stops and for how long, and only there" {
+    let view = input_check_view()
+    let form = t_form(4, view)
+    let stop: freemix.protocol.InputCommand = .Hdr { input: input_wire(4), unconverted: true }
+    let start: freemix.protocol.InputCommand = .Hdr { input: input_wire(4), unconverted: false }
+    view.catalogue[3].lifecycle.set_hdr(.Some(.Mapped))
+    assert plan_input(view, form, IN_HDR) == .Ok(stop.clone()) && !hdr_stops_air(view, stop)
+    let source: freemix.protocol.WireSecondaryMixSource = .Input(input_wire(4))
+    let other: freemix.protocol.WireSecondaryMixSource = .Input(input_wire(2))
+    let route = freemix.protocol.WireLogicalOutputConfig { slot: freemix.protocol.WireLogicalOutputSlot { number: 2 }
+        output: freemix.protocol.WireOutputId { value: 2 }, source: .Program, overlays: .All, audio: .Master }
+    for place in 0..8u64 {
+        let on = view.clone()
+        if place == 0 { on.program = 4 }
+        if place == 1 { on.preview = 4; on.main_mix_busy = true }
+        if place == 2 || place == 3 {
+            let mix = freemix.protocol.WireSecondaryMixState { number: freemix.protocol.WireMixNumber { number: 3 }, program: .Some(other), preview: .Some(source) }
+            on.secondary_mix_states = [mix.clone()]
+            assert !hdr_stops_air(on, stop)
+            if place == 2 { mix.program = .Some(source) } else { mix.kind = .Some(.Fade) }
+            on.secondary_mix_states = [mix]
+        }
+        if place == 4 { route.source = .Input(input_wire(4)); on.routes = [route.clone()] }
+        if place == 5 { on.preview = 4; route.source = .Preview; on.routes = [route.clone()] }
+        if place == 6 { route.source = .MultiView([freemix.protocol.WireLogicalOutputCell.Program, .Input(input_wire(4))].to_vec()); on.routes = [route.clone()] }
+        // A virtual input shows what its source shows.
+        if place == 7 { on.catalogue[1].shows = .Some(input_wire(4)); on.program = 2 }
+        std.test.assert_msg(hdr_stops_air(on, stop), "place ${place}")
+        // Back to the conversion there is nothing to stop yet, and neither is there where the picture is the same.
+        assert !hdr_stops_air(on, start)
+        let same_pictures: Vec<Option<freemix.protocol.InputHdr>> = [.None, .Some(.FilterMissing), .Some(.CodingUnsupported)]
+        for same in same_pictures {
+            on.catalogue[3].lifecycle.set_hdr(same)
+            assert !hdr_stops_air(on, stop) && !hdr_stops_air(on, start)
+        }
+        on.catalogue[3].lifecycle.set_hdr(.Some(.SwitchedOff))
+        assert hdr_stops_air(on, start) && !hdr_stops_air(on, stop)
+    }
+    // The Preview alone is nobody's picture.
+    view.preview = 4
+    assert !hdr_stops_air(view, stop)
+    // The second press has to ask for the same; every press forgets the armed one first.
+    assert press_confirms(10, .Some(stop.clone()), stop, 9) && !press_confirms(10, .Some(stop.clone()), stop, 10)
+    assert !press_confirms(10, .Some(stop.clone()), start, 9) && !press_confirms(10, .None, stop, 9)
+    let .Some(off) = freemix.ui.guide_split(confirm_hint(.Some(stop))) else { assert false; return }
+    let .Some(on) = freemix.ui.guide_split(confirm_hint(.Some(start))) else { assert false; return }
+    assert off.en.contains("a stream has to connect first") && off.es.contains("tiene que conectarse antes") && on.en.contains("at most 20") && on.es.contains("20 como máximo")
+}
+
+/// Points that a text takes in the bold 13 of the detail line. Nothing can be measured without a Mac, so this is an
+/// estimate: every letter counts as one of the wider ones of its kind.
+priv fn hdr_line_points(text: str) -> f64 {
+    let em = 0.0f64
+    for c in text.chars() {
+        // Vowel marks stand over their letter.
+        if c >= 0x64B && c <= 0x652 { continue }
+        em += if c == 'I' || c == ' ' || c == ',' || c == ':' || c == '\'' { 0.28f64 }
+            else if c == 'i' || c == 'l' || c == 'r' || c == 't' || c == 'f' { 0.39f64 }
+            else if c >= 'A' && c <= 'Z' { 0.75f64 } else { 0.56f64 }
+    }
+    em * 13.0f64
+}
+
+test "hdr switch: beside the button the line says on air and what becomes of the HDR, whole, in three languages" {
+    provide { WordsDisk } {
+        let .Some(root) = wt_root() else { assert false; return }
+        let (loaded, bad) = freemix.catalog.catalog_from_po("ar.po", "ar", std.sys.Fs.read_text("${root}/locale/ar.po")?)
+        assert bad.is_empty()
+        let .Some(catalog) = loaded else { assert false; return }
+        provide { StudioWords.Loaded(freemix.catalog.catalog_speech(catalog, "studio")) } { check_hdr_line() }
+    }
+}
+
+priv fn check_hdr_line() needs { StudioWords, std.test.Asserts } {
+    let view = input_check_view()
+    view.catalogue[3].lifecycle.offline = .None
+    for hdr in [freemix.protocol.InputHdr.Mapped, .SwitchedOff, .FilterMissing, .TableFailed, .CodingUnsupported] {
+        view.catalogue[3].lifecycle.set_hdr(.Some(hdr))
+        for bus in 0..3u64 {
+            view.program = if bus == 1 { 4 } else { 1 }
+            view.preview = if bus == 2 { 4 } else { 2 }
+            let en = input_state_text(view, view.catalogue[3], .En, true)
+            let es = input_state_text(view, view.catalogue[3], .Es, true)
+            let words = if hdr == .Mapped { ("HDR converted", "HDR convertido", "HDR محوَّل") } else { ("HDR not converted", "HDR sin convertir", "HDR غير محوَّل") }
+            let place = if bus == 0 { ("", "", "") } else if bus == 1 { ("PROGRAM, ", "PROGRAMA, ", "البرنامج") } else { ("Preview, ", "Vista previa, ", "المعاينة") }
+            assert en == "${place.0}${words.0}" && es == "${place.1}${words.1}"
+            let ar = StudioWords.say(en)
+            std.test.assert_msg(ar.starts_with(place.2) && ar.ends_with(words.2) && !ar.contains("converted") && !ar.contains("PROGRAM"), ar)
+            // Four of the 208 points are the margins of the field.
+            for text in [en, es, ar] { std.test.assert_msg(hdr_line_points(text) <= 204.0, "${text}: ${hdr_line_points(text)}") }
+            // With the room of the whole line the reason is there too.
+            assert input_state_text(view, view.catalogue[3]).ends_with(input_hdr_text(hdr).en)
+        }
+    }
+    // The question before a change on air is there in Arabic as well.
+    for unconverted in [true, false] {
+        let said = StudioWords.say(confirm_hint(.Some(.Hdr { input: input_wire(4), unconverted })))
+        std.test.assert_msg(said.contains("تأكيد") && !said.contains("Confirm") && !said.contains("source"), said)
+    }
+}

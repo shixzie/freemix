@@ -227,6 +227,7 @@ data_formats.sh	freemixd,freemix-cli	-	900	GX-004	data-feeds	check	-
 deep_islands.sh	freemixd,freemix-cli	-	900	SW-009	color	check	quiet
 doctor_tools.sh	freemixd,freemix-cli,freemix-desktop	chromium,libreoffice-impress,poppler-utils,pipewire,wireplumber,fontconfig,dbus	900	RC-015	agents	check	chromium
 group_daemon.sh	freemixd,freemix-cli	libnss3-tools	900	AU-001,AU-009	audio	check	-
+hdr_switch_daemon.sh	freemixd,freemix-cli	-	900	IN-004	playback	check	quiet
 hls_low_latency.sh	freemixd,freemix-cli	chromium	900	OR-007	outputs	check	quiet,chromium
 hls_player.sh	freemixd,freemix-cli	chromium	900	OR-007	outputs	check	chromium
 hostile_tokens.sh	freemixd,freemix-cli	-	900	RC-008	hostile	check	-

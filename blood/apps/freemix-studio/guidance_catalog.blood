@@ -112,8 +112,8 @@ priv fn guide_input_entries(mut o: Vec<GuideEntry>) {
         "Shows and plays this input that many frames late. The daemon must keep that much history.",
         "Muestra y reproduce esta entrada con ese retardo. El servidor debe guardar tanto historial.")
     guide_add(mut o, "input.hdr", IN_HDR, 1, .Edit, "Convert HDR or not", "Convertir HDR o no",
-        "Shows HDR of this input as it is, flat and pale, or converts it for the show. Converting takes much processor time. The source starts again.",
-        "Muestra el HDR de esta entrada tal cual, plano y pálido, o lo convierte. Convertir exige mucho procesador. La fuente vuelve a empezar.")
+        "Shows HDR of this input as it is, flat and pale, or converts it for the show. Converting takes much processor time. The source starts again. On Program, press twice.",
+        "Muestra el HDR de esta entrada tal cual, plano y pálido, o lo convierte. Convertir exige mucho procesador. La fuente vuelve a empezar. En Programa, pulsa dos veces.")
     guide_add(mut o, "input.lock", IN_LOCK_INPUT, 1, .Edit, "Lock or unlock input", "Bloquear o desbloquear entrada",
         "Protects this input from edits. Live switching continues. Press again to unlock.",
         "Protege esta entrada de cambios. La conmutación en directo continúa. Pulsa de nuevo para desbloquear.")

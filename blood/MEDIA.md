@@ -162,20 +162,38 @@ network stream cannot wait: if it is converted too slowly, it falls behind and
 may lose pictures or its connection.
 
 You can switch the conversion off for one input. HDR then looks flat and pale,
-as it did before FreeMix converted it, and costs no more than SDR of the same
-size and coding:
+and costs no more than SDR of the same size and coding. It looks as it did
+before FreeMix converted it, except where the source names no matrix: such a
+source is now read as HD or SD by its size, which moves its colors a little:
 
 - `freemix-cli remote ... input hdr ID unconverted`, and `convert` to undo it.
 - In Studio, on the Inputs page, `Don't convert HDR`. The button is there for an
   input that is HDR, and for one whose conversion is switched off.
 - For an agent, `inputs.setHdr`.
 
-The choice is saved with the project, and undo takes it back. You can make it
-at any time, also before the input shows anything. If the input is HDR and
-running, a clip goes on from its place with a new decoder, a network stream is
-opened again. Until then the last picture stays and there is no sound, so do it
-before the input is on air. A virtual input shows what its source shows; set it
-there. In a linear show it changes nothing.
+The choice is saved with the project. Undo takes it back until the daemon ends;
+after a restart make the other choice instead. You can make it at any time,
+also before the input shows anything, and it stays when another source takes the
+place of this one (`replace`). A virtual input shows what its source shows; set
+it there. In a linear show it changes nothing.
+
+If the input is HDR and running, its source starts again: a clip goes on from
+its place with a new decoder, a network stream is opened again. Until then the
+last picture stands, without sound:
+
+- a clip, until its file has been examined and the new decoder has its first
+  pictures. The first change to `convert` also waits for the table, see below;
+- a stream, until it is connected again and a whole picture has come. After 10
+  seconds it counts as lost, and then shows its loss slate if it has one.
+
+So make the choice before the input is on air. Studio asks for a second press
+when the input is on Program, in another mix, in an overlay or on an output of
+its own. It cannot see what a scene or a clip pad shows, and does not ask for
+those. The console and agents are not asked, nor are undo and redo.
+
+A Stinger or a clip pad that plays the input's movie follows the choice too. Its
+clip is read again and cannot be taken until it is loaded. One that is on air
+plays to its end first.
 
 The table is made once in each run of the daemon for each kind of HDR (PQ or
 HLG, and each set of primaries). That takes one to two seconds of processor
