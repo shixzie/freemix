@@ -13,8 +13,8 @@ priv fn agent_extra_owns(path: str) -> bool {
 }
 
 priv fn agent_extra_specs(mut out: Vec<AgentSpec>) {
-    let mix = agent_param("mix", .Int { low: 2, high: 16 }, "Secondary mix, from mixes.list.")
-    out.push(agent_spec("mixes.tbarStart", "Takes hold of the T-bar of a secondary mix: a transition to its preview that moves only with mixes.tbarMove. The main mix has no T-bar for agents.", .Operator, "switch", true, [
+    let mix = agent_param("mix", .Int { low: 1, high: 16 }, "Mix, from mixes.list. 1 is the main mix, Program.")
+    out.push(agent_spec("mixes.tbarStart", "Takes hold of the T-bar of a mix: a transition to its preview that moves only with mixes.tbarMove. Refused while a transition runs or anybody holds the T-bar; tbar in mixes.list shows it.", .Operator, "switch", true, [
         mix.clone(), agent_param("effect", .Choice(["fade", "alpha_fade", "wipe", "vertical_wipe", "slide", "vertical_slide", "zoom", "fly", "fly_rotate", "cube", "cube_zoom", "cross_zoom", "merge"]), "Transition effect.")]))
     out.push(agent_spec("mixes.tbarMove", "Moves the T-bar of a mix, seen at once.", .Operator, "switch", true, [mix.clone(), agent_param("position", .Int { low: 0, high: 10_000 }, "0 is the start, 10000 the end.")]))
     out.push(agent_spec("mixes.tbarFinish", "Ends the T-bar move of a mix with its preview on program.", .Operator, "switch", true, [mix.clone()]))

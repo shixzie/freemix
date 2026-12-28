@@ -146,6 +146,7 @@ priv fn surface_used_by_layout(layout: SurfaceLayout, device: u64, control: Cont
         if row.touch is .Some(touch) && surface_same_control(touch, control) { return true }
     }
     for row in layout.buttons { if row.device == device && surface_same_control(row.control, control) { return true } }
+    for row in layout.bars { if row.device == device && surface_same_control(row.control, control) { return true } }
     false
 }
 
