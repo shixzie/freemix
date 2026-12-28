@@ -111,8 +111,6 @@ priv layer SuAuthority(core: freemix.control.ControlCore): freemix.ingress.Autho
         state.with { core => surface_view(core, media, targets) }
     }
     fn input_names(inputs: [freemix.types.InputId]) -> Vec<Option<str>> { state.with { core => surface_names(core, inputs) } }
-    fn surface_counts(counts: Option<SurfaceCounts>) { media.with { mut live => live.surface = counts } }
-    fn counts() -> Option<SurfaceCounts> { media.with { live => live.surface } }
     // A daemon without a replay worker.
     fn read_replay(events: bool) -> Option<freemix.automation.SurfaceReplayView> { .None }
     fn press_replay(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64) -> bool { false }
@@ -132,6 +130,8 @@ priv layer SuAuthority(core: freemix.control.ControlCore): freemix.ingress.Autho
                 route: .Bus(.Program), recorder: kind == "recorder" })
         }
     }
+    fn surface_counts(counts: Option<SurfaceCounts>) { media.with { mut live => live.surface = counts } }
+    fn counts() -> Option<SurfaceCounts> { media.with { live => live.surface } }
     fn visual() -> Option<freemix.types.LayerModulation> {
         state.with { core => freemix.engine.authority_show_view(core.engine).scenes[0].layers[0].modulation.clone() }
     }
