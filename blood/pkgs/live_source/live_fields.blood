@@ -16,7 +16,11 @@ namespace freemix.live_source
 /// of a film sent in fields, which has 2 in 5. Counted in a row those would never do. A stray one in five or less
 /// never does. The line comes again after 250 more, because a damaged stream may fill the log. Unlike `showinfo` this
 /// needs no other log level.
-priv const LISTEN_FOR_FIELDS: str = "split=3[one][more][on];[one]select='not(eq(interlace_type,PROGRESSIVE))',trim=end_frame=1,metadata=mode=add:key=freemix_fields:value=seen,metadata=mode=print:key=freemix_fields:file='pipe\\:2':direct=1,nullsink;[more]select='st(0,ld(0)+if(eq(interlace_type,PROGRESSIVE),-gt(ld(0),0),4));if(gte(ld(0),100),st(0,-900)+901,0)',metadata=mode=add:key=freemix_fields:value=steady,metadata=mode=print:key=freemix_fields:file='pipe\\:2':direct=1,nullsink;[on]"
+///
+/// FFmpeg 7.1 always works for the end of the filters that is furthest behind in time. A side branch that drops
+/// pictures stays behind for good, and then the show gets none. So this one passes every picture on, and with times far
+/// ahead of the show's: what there is to say, 1 or 2, is the rest of the second divided by 4.
+priv const LISTEN_FOR_FIELDS: str = "split[felt][on];[felt]setpts='st(0,ld(0)+if(INTERLACED,4,-gt(ld(0),0)));st(2,if(gte(ld(0),100),st(0,-900)+902,if(INTERLACED*not(ld(1)),st(1,1),0)));(100000000+4*N+ld(2))/TB',metadata=mode=add:key=freemix_fields:value=seen:enable='eq(mod(round(t),4),1)',metadata=mode=add:key=freemix_fields:value=steady:enable='eq(mod(round(t),4),2)',metadata=mode=print:key=freemix_fields:file='pipe\\:2':direct=1,nullsink;[on]"
 priv const FIELDS_SEEN: str = "freemix_fields=seen"
 priv const FIELDS_STEADY: str = "freemix_fields=steady"
 /// How long a second connection may take, and how long its pictures go by unseen, as a server's backlog does.
