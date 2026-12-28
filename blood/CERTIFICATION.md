@@ -1277,7 +1277,7 @@ Rows: AU-001, AU-008, RC-002.
 6. Measure the time from mouth to ear for each path, ten times.
 7. A camera with a talkback connector: there is no support for hardware talkback connectors. Do not claim it.
 
-**Pass.** Nothing of any talkback or cue is on Program. Nobody hears themself. For `/listen` the design note expects 140 to 180 ms and names 250 ms as the limit; the others have none. A talk page that posts its microphone in pieces of 60 ms waits up to 17 ms longer (calculated), so that speech does not break up. **Script.** As above, virtual.
+**Pass.** Nothing of any talkback or cue is on Program. Nobody hears themself. For `/listen` the design note expects 140 to 180 ms and names 250 ms as the limit; the others have none. A talk page that posts its microphone in pieces of 60 ms waits 10 to 25 ms longer, depending on the show's rate (calculated), so that speech does not break up. **Script.** As above, virtual.
 
 ## 5.4 System sound and virtual devices on Linux
 

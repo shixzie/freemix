@@ -365,13 +365,59 @@ test "source sync drift: a clock that keeps the show's time never waits longer, 
     }
 }
 
-test "source sync drift: posts longer than the window was made for dry it out twice, not at every post" {
-    let d = drift_setup("talk posts", 48_000, (2_880, 1), (800, 1), (1_760, 5_856), true, (0.0, 0, 0))
-    for ppm in [-200i64, 0, 200] {
-        let s = SourceSyncState.new(d.config, 1)?
-        let c = drift_source(1_440)
-        let _ = coast(mut s, mut c, d, ppm, 1_800, 0)
-        assert s.telemetry().underruns <= 2 && s.telemetry().overruns == 0
+/// The talk queue of the daemon, for posts of `post` frames and a show whose
+/// blocks are `show.0 / show.1` long.
+priv fn talk_setup(post: u64, show: (u64, u64)) -> DriftSetup {
+    let target = (show.0 + show.1 - 1) / show.1 + 960
+    drift_setup("talk posts", 48_000, (post, 1), show, (target, target + 4_096), true, (0.0, 0, 0))
+}
+
+/// Pulls that broke off and that were read slower, in the first half hour and
+/// in the second.
+priv fn two_half_hours(mut s: SourceSyncState, d: DriftSetup, place: u64, ppm: i64) -> [(u64, u64); 2] {
+    let c = drift_source(place)
+    let _ = coast(mut s, mut c, d, ppm, 1_800, 0)
+    let first = s.telemetry()
+    let _ = coast(mut s, mut c, d, ppm, 1_800, 0)
+    let all = s.telemetry()
+    [(first.underruns, first.stretched_pulls), (all.underruns - first.underruns, all.stretched_pulls - first.stretched_pulls)]
+}
+
+test "source sync drift: long posts at 59.94 are not read slower for ever" {
+    // From these places a pull fell short every 1.7 seconds, too often for a
+    // rule that waits for a quiet time before it learns again.
+    let d = talk_setup(2_880, (4_004, 5))
+    for ppm in [-500i64, -200] {
+        for place in [360u64, 1_260, 1_440] {
+            let s = SourceSyncState.new(d.config, 1)?
+            let half = two_half_hours(mut s, d, place, ppm)
+            assert half[0].0 <= 2 && half[0].1 <= if ppm == -200 { 40u64 } else { 150u64 }
+            assert half[1] == (0, 0)
+        }
+    }
+}
+
+test "source sync drift: long posts at 60 dry the queue out a few times and never again" {
+    for post in [1_920u64, 2_880] {
+        let d = talk_setup(post, (800, 1))
+        for place in [0u64, 180, 360, 1_260] {
+            let s = SourceSyncState.new(d.config, 1)?
+            let half = two_half_hours(mut s, d, place, -500)
+            assert half[0].0 <= 8 && half[0].1 <= 8
+            assert half[1] == (0, 0)
+        }
+    }
+}
+
+test "source sync drift: posts of 60 ms find their room at every show rate, 25 ms at most" {
+    for show in [(800u64, 1u64), (4_004, 5), (960, 1), (1_600, 1), (8_008, 5), (1_920, 1), (2_000, 1)] {
+        let d = talk_setup(2_880, show)
+        for ppm in [-500i64, 0, 500] {
+            let s = SourceSyncState.new(d.config, 1)?
+            let half = two_half_hours(mut s, d, 360, ppm)
+            assert half[0].0 <= 8 && half[1] == (0, 0)
+            assert s.target_frames() <= d.config.target_fill_frames + 1_200
+        }
     }
 }
 
@@ -388,7 +434,7 @@ test "source sync: a pull that lacks a few frames is read slower once, by 2 per 
         let _ = s.ring.discard_frames(1_600 - fill)
         let r = s.pull_block(mut out)
         let t = s.telemetry()
-        assert r.underrun == broken && t.stretched_pulls == slower && t.short_pulls() == if fill < 800 { 1u64 } else { 0u64 }
+        assert r.underrun == broken && r.stretched == (slower > 0) && r.fell_short() == (fill < 800) && t.stretched_pulls == slower && t.short_pulls() == if fill < 800 { 1u64 } else { 0u64 }
         if broken { continue }
         // The whole block in even steps, none of them under 98 per cent.
         let step = (out[799] - out[0]) / 799.0

@@ -216,6 +216,8 @@ pub struct SyncPullReport {
     pub requested_frames: u64
     pub rendered_frames: u64
     pub underrun: bool
+    /// Read slower than the loop asked, because a few frames were missing.
+    pub stretched: bool
     pub fade_frames_applied: u64
     pub fill_frames: u64
     pub correction_ppm: i64
@@ -400,6 +402,7 @@ pub fn SourceSyncState.pull_block(mut s: SourceSyncState, mut out: [f32]) -> Syn
                 requested_frames: requested,
                 rendered_frames: 0,
                 underrun: false,
+                stretched: false,
                 fade_frames_applied: 0,
                 fill_frames: s.ring.len_frames(),
                 correction_ppm: s.drift.ppm,
@@ -407,6 +410,7 @@ pub fn SourceSyncState.pull_block(mut s: SourceSyncState, mut out: [f32]) -> Syn
             }
         }
     }
+    let before = s.stretched_pulls
     let step_q24 = pull_step(mut s, render_n)
     while f < render_n {
         let avail = s.ring.len_frames()
@@ -456,6 +460,7 @@ pub fn SourceSyncState.pull_block(mut s: SourceSyncState, mut out: [f32]) -> Syn
         requested_frames: requested,
         rendered_frames: rendered,
         underrun: underrun,
+        stretched: s.stretched_pulls > before,
         fade_frames_applied: fade_applied,
         fill_frames: fill_after,
         correction_ppm: s.drift.ppm,

@@ -15,6 +15,8 @@ priv struct SlipRoom {
     extra: u64 = 0
     /// The least room, in frames, for which `extra` has been raised.
     least: i64 = 0
+    /// Output frames since `extra` was last raised.
+    since: u64 = 0
     /// Output frames since a pull last found too little room.
     clean: u64 = 0
 }
@@ -22,7 +24,8 @@ priv struct SlipRoom {
 /// A sixteenth of a block stays beside the pull at the lowest point.
 priv const SLIP_GUARD_PARTS: u64 = 16
 /// The loop has come to rest after three of its time constants, each 200
-/// times the target.
+/// times the target. Then what a pull lacks is not on its way any more, and
+/// the queue learns again, however often pulls have fallen short since.
 priv const SLIP_SETTLE_TARGETS: u64 = 600
 /// One held frame a minute goes back. No step of it can be heard.
 priv const SLIP_GIVE_BACK_FRAMES: u64 = 60 * 48_000
@@ -37,10 +40,11 @@ priv fn SlipRoom.steer(mut r: SlipRoom, c: SourceSyncConfig, fill: u64, frames: 
     if swing > target && swing + r.push <= c.max_fill_frames { target = swing }
     let guard = (min_u64(r.push, pull) / SLIP_GUARD_PARTS).to_i64()
     let room = fill.to_i64() - pull.to_i64() - 2
+    let settle = SLIP_SETTLE_TARGETS * c.target_fill_frames
+    r.since += frames
+    if r.since >= settle { r.least = guard }
     if room >= guard {
-        let settle = SLIP_SETTLE_TARGETS * c.target_fill_frames
         r.clean += frames
-        if r.clean >= settle { r.least = guard }
         if r.clean >= settle && r.clean >= SLIP_GIVE_BACK_FRAMES {
             r.clean = 0
             r.extra = r.extra.saturating_sub(1)
@@ -52,6 +56,7 @@ priv fn SlipRoom.steer(mut r: SlipRoom, c: SourceSyncConfig, fill: u64, frames: 
         if room >= -(r.push / 8).to_i64() && room < r.least {
             r.extra = min_u64(r.extra + (r.least - room).to_u64(), r.push / 4)
             r.least = room
+            r.since = 0
         }
     }
     // Another block must still find its place.
@@ -89,3 +94,6 @@ pub fn SourceSyncState.target_frames(s: SourceSyncState) -> u64 { s.steered }
 /// Pulls that found fewer frames than they needed: those that broke off and
 /// those that were read slower to get by. Statistics tell both as underruns.
 pub fn SyncTelemetry.short_pulls(t: SyncTelemetry) -> u64 { t.underruns + t.stretched_pulls }
+
+/// Whether this pull was one of them.
+pub fn SyncPullReport.fell_short(r: SyncPullReport) -> bool { r.underrun || r.stretched }

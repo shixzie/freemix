@@ -2844,7 +2844,7 @@ drift-correcting resampler and keeps its pictures following that audio.
   correction)`); the backlog and its target are microseconds of source
   audio, the target being the one the loop steers to at that moment; the
   counts are read-side hard resyncs, underruns (pulls that found too few
-  samples, whether they broke off or were read slower), overruns, extra
+  samples, whether they broke off or were read up to 2 per cent slower), overruns, extra
   pictures dropped and pictures repeated to follow the audio, and
   connections. Anything else is refused.
 - Native `freemixd` builds it at most once a second while any live source
