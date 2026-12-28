@@ -386,6 +386,30 @@ report lock. For `:ref=external`, a missing or expired reading yields
 `reference_unknown` after three seconds even when pictures continue.
 See the [hardware checks](CERTIFICATION.md) for the physical tests.
 
+## Title data: rules, numbers and dates
+
+`freemixd --data-feeds FILE` fills titles from files, web addresses, databases and pushes. In the file, a field of a
+title may have a `rule` that changes the value on its way, and a `fallback`:
+
+```json
+{"field": 2, "column": "votes", "kind": "text", "fallback": "–",
+ "rule": {"number": {"divide": 1000}, "format": {"decimals": 1, "thousands": ".", "point": ","}, "suffix": " k"}}
+{"field": 3, "column": "kickoff", "kind": "text", "fallback": "TBC",
+ "rule": {"date": {"pattern": "%d.%m. %H:%M", "utc_offset": "+01:00", "source_offset": "Z"}}}
+```
+
+- `format` writes 0 to 6 decimals. Halves round away from zero, unless `number` has the
+  `rounding` `truncate`, or `reject`, which shows the fallback instead. So does a value that is no number.
+- `date` reads `2026-12-28`, or with a time `2026-12-28T20:15:00+01:00`; with `"input": "seconds"` it reads seconds since
+  1970. `utc_offset` is the offset to show.
+  - A time that names its own offset is moved from that to `utc_offset`.
+  - A time without an offset has `source_offset`. Without `source_offset` it is shown as it is written.
+  - A date without a time is a day and is never moved. A spreadsheet cell at exactly midnight arrives as such a date.
+- **Daylight saving is not followed.** When the clocks change, times that name an offset, and times with a
+  `source_offset`, are one hour wrong on air until `utc_offset` has its new value. For the file this needs a restart of
+  the daemon. A mapping that an agent added is removed and added again with the new offset, without a restart.
+- An agent gives the same words to `data.map` (see Agents below), without a change of the file.
+
 ## Live visuals
 
 The [live visuals guide](LIVE-VISUALS.md) covers beat launches, the

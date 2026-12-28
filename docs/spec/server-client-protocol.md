@@ -5643,9 +5643,12 @@ implementation). Each part adds its sentence here when it lands.
   whatever the show thread did in between.
 - 2.200 is refused.
 - A field of a mapping that is added while the daemon runs takes two optional
-  members: `fallback`, the text shown when the value is missing, and `rule`,
-  the rule of the title data file with the same words (GX-005). A field without
-  them has the bytes it had. A rule that does not fit answers `bad_mapping`.
+  members: `fallback`, the text shown when the value is missing, or wrong under
+  `format` or `date`, and `rule`, the rule of the title data file with the same
+  words (GX-005). A field without them has the bytes it had. A rule that does
+  not fit answers `bad_mapping`. The offsets of `date` do not follow daylight
+  saving: after the clocks change, times that carry an offset are an hour wrong
+  until the mapping has its new `utc_offset`.
 - An operator says how an opaque web page is drawn (IN-013): the browser order
   `display` takes `auto`, `own` or `capture`, and the page's row tells with
   `display`, `display_reason` and `display_pin` how its pictures come now, why,

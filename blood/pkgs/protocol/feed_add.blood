@@ -61,7 +61,8 @@ pub struct FeedRuleDate {
     pub input: str = "iso"
     /// The offset to show.
     pub utc_offset: str = "Z"
-    /// That of a value that names none. Left out, such a value is shown as it is written.
+    /// That of a date with a time that names none. Left out, such a value is shown as it is written. A date without a
+    /// time is a day, and never moved.
     @std.Json(omit_empty: true) pub source_offset: Option<str> = .None
     /// For the names of days and months: `en` or `es`.
     pub language: str = "en"

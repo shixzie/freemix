@@ -5,7 +5,7 @@ namespace freemix_cli_main
 
 priv const AGENT_FEED_CHANGES: [str; 7] = ["data.refresh", "data.select", "data.hold", "data.resume", "data.add", "data.map", "data.remove"]
 
-priv const AGENT_FEED_RULE: str = "Two more are optional. fallback is text shown when the value is missing; for a number, whole digits. rule changes the value; for text: trim, blank_is_missing, case (upper or lower), prefix, suffix, format {decimals 0 to 6, thousands, point} to write a number as text, or date {pattern such as %d.%m.%Y %H:%M, input iso or seconds since 1970, utc_offset such as +02:00, source_offset for values that name none, language en or es}. Offsets do not follow daylight saving time. For text and numbers: number {multiply, divide, offset, rounding: reject, truncate or half_away}. Under format and date a wrong value shows the fallback."
+priv const AGENT_FEED_RULE: str = "Two more are optional. fallback is text shown when the value is missing; for a number, whole digits. rule changes the value; for text: trim, blank_is_missing, case (upper or lower), prefix, suffix, format {decimals 0 to 6, thousands, point} to write a number as text, or date {pattern such as %d.%m.%Y %H:%M, input iso or seconds since 1970, utc_offset such as +02:00, source_offset for times that name none, while a date without a time is never moved, language en or es}. Offsets do not follow daylight saving time. For text and numbers: number {multiply, divide, offset, rounding: reject, truncate or half_away}. Under format and date a wrong value shows the fallback."
 
 priv fn agent_feed_owns(path: str) -> bool {
     path is "feeds.mappings" | "data.mappings" | "feeds.sources" | "data.sources" | "data.preview" | "data.grants" | "data.test" || agent_feed_writes(path)

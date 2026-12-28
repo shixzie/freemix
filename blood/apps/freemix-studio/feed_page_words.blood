@@ -333,7 +333,7 @@ priv fn feed_page_guides(mut o: Vec<GuideEntry>) {
 }
 
 priv fn feed_page_fields(mut o: Vec<GuideEntry>) {
-    guide_field(mut o, "feeds.mapping", .Open, "Data feed to control", "Fuente que se controla", "Feeds are granted in a file when the server starts.", "Las fuentes se conceden en un archivo al arrancar el servidor.")
+    guide_field(mut o, "feeds.mapping", .Open, "Data feed to control", "Fuente que se controla", "Feeds are granted in a file when the server starts. Time offsets in it do not follow daylight saving: when the clocks change, set the new ones and restart.", "Las fuentes se conceden en un archivo al arrancar el servidor. Los desfases horarios que contiene no siguen el horario de verano: al cambiar la hora, pon los nuevos y reinicia.")
     guide_field(mut o, "feeds.row", .Open, "Data row number", "Número de fila", "Counted from 0. Nothing happens until you press a button.", "Se cuenta desde 0. No pasa nada hasta que pulses un botón.")
     guide_field(mut o, "feeds.value", .Open, "Value in the key column", "Valor en la columna clave", "For example a player's number. Only one row may have it.", "Por ejemplo, el dorsal de un jugador. Solo una fila puede tenerlo.")
 }

@@ -16557,9 +16557,9 @@ msgctxt "studio.07ca4ab8cf31"
 msgid "Data feed to control"
 msgstr "تدفّق البيانات المراد التحكم فيه"
 
-msgctxt "studio.76da2793d73a"
-msgid "Feeds are granted in a file when the server starts."
-msgstr "يُصرّح بالتدفّقات في ملف عند بدء تشغيل الخادم."
+msgctxt "studio.bdef3cd00286"
+msgid "Feeds are granted in a file when the server starts. Time offsets in it do not follow daylight saving: when the clocks change, set the new ones and restart."
+msgstr "يُصرّح بالتدفّقات في ملف عند بدء تشغيل الخادم. فروق التوقيت فيه لا تتبع التوقيت الصيفي: عند تغيير الساعة اضبط الفروق الجديدة وأعد التشغيل."
 
 msgctxt "studio.88dbdbade1b1"
 msgid "Data row number"

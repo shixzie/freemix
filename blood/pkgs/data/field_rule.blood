@@ -237,9 +237,17 @@ priv fn rule_decimal(value: DataValue) -> DataDecimal fails { TitleRuleError } {
     match value {
         .Integer(i) => DataDecimal.from_integer(i)
         .Decimal(d) => d
-        .String(text) => title_text_decimal(text) catch { _ => fail TitleRuleError.NotNumber }
-        // Databases have columns of this type.
-        .Float(_) => numeric_value(value) catch { _ => fail TitleRuleError.NotNumber }
+        .String(text) => {
+            if (try title_text_decimal(text)) is .Ok(d) { return d }
+            // An exact database column with more decimals than a `DataDecimal`
+            // comes as text. `1e3` in a text is more likely a name than 1000.
+            wide_decimal(std.text.trim(text), false) catch { _ => fail TitleRuleError.NotNumber }
+        }
+        // Columns of databases, and what JSON has beyond a `DataDecimal`.
+        .Float(f) => float_decimal(f) catch {
+            DecimalError.OutOfRange => fail TitleRuleError.OutOfRange
+            _ => fail TitleRuleError.NotNumber
+        }
         _ => fail TitleRuleError.NotNumber
     }
 }

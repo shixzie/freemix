@@ -1,0 +1,57 @@
+namespace freemix.data
+
+// What databases and JSON give beyond a `DataDecimal`, and days that have no time.
+
+priv fn wd_text(text: str, exponents: bool = true) -> str {
+    let d = wide_decimal(text, exponents) catch { e => return "${e}" }
+    d.text()
+}
+
+test "feed formats: numbers of databases and JSON with many decimals or an exponent are read and rounded" {
+    let two = ff_number(2, .Some(','), '.')
+    // 18, 19 and 30 decimals, as an exact database column gives them.
+    for (cell, want) in [("0.333333333333333333", "0.33"), ("0.3333333333333333333", "0.33"), ("0.333333333333333333333333333333", "0.33"),
+        ("72512345.666666666666666666666666666667", "72,512,345.67"), ("-0.005000000000000000000000000001", "-0.01"), ("-0.004999999999999999999999999999", "0.00"),
+        ("0.0000000000000000000000000001", "0.00"), ("1.10000000000000000000000000000", "1.10")] {
+        std.test.assert_eq("text ${cell}", ff_shown(two, .String(cell.clone()))?, want)
+    }
+    let floats: Vec<(f64, str)> = [(1.0 / 300.0, "0.00"), (1.5e-7, "0.00"), (-1.5e-7, "0.00"), (1.0e-300, "0.00"), (0.1 + 0.2, "0.30"), (2.0e16, "20,000,000,000,000,000.00"),
+        (-1.25e3, "-1,250.00"), (1.0e300, "TBC (fallback_out_of_range)"), (-1.0e19, "TBC (fallback_out_of_range)")]
+    for (cell, want) in floats { std.test.assert_eq("float ${cell}", ff_shown(two, .Float(cell))?, want) }
+    let json = parse_json("[0.0033333333333333335, 15e-8, 1.234567890123456789012345678901, 1.5E+3]", ParseLimits.default())?
+    let .List(cells) = json else { fail FormatError.NumberOutOfRange }
+    let shown: Vec<str> = []
+    for cell in cells { shown.push(ff_shown(ff_number(6, .None, '.'), cell)?) }
+    assert shown == ["0.003333", "0.000000", "1.234568", "1500.000000"].to_vec()
+    // The rounding that the rule states, also where only a dropped digit decides.
+    let strict = TitleFieldRule { number: .Some(TitleNumberScale {}), ..two.clone() }
+    assert ff_shown(strict, .String("1.0000000000000000000000001"))? == "TBC (fallback_fraction)"
+    let cut = TitleFieldRule { number: .Some(TitleNumberScale { rounding: .Truncate }), ..two }
+    assert ff_shown(cut, .String("0.009999999999999999999999999999"))? == "0.00"
+    assert fr_map(TitleFieldRule { number: .Some(TitleNumberScale { multiply: 1_000_000, rounding: .HalfAwayFromZero }) }, .Number, .Float(1.5e-6), .None)?.0 == .Some(.Number(2))
+}
+
+test "feed formats: a wide number is exact or on the right side of every half, and nothing else is read" {
+    for (text, want) in [("0", "0"), ("-0.0e5", "0"), ("12.5", "12.5"), ("12e2", "1200"), ("1.5E-3", "0.0015"), ("9223372036854775807", "9223372036854775807"), ("92233720368547758070e-1", "9223372036854775807"),
+        ("0.5000000000000000000000001", "0.500000000000000001"), ("1e-9999999999999", "0.000000000000000001")] { std.test.assert_eq(text, wd_text(text), want) }
+    for text in ["", "-", ".", ".5", "5.", "+5", "1e", "1e+", "1e1.5", "e5", "1.2.3", "0x10", "inf", "NaN", "1 "] { std.test.assert_eq(text, wd_text(text), "DecimalError.Invalid") }
+    for text in ["9223372036854775808", "1e19", "123456789012345678901234567890", "9223372036854775807.5", "1e9999999999999"] { std.test.assert_eq(text, wd_text(text), "DecimalError.OutOfRange") }
+    assert wd_text(std.text.repeat("1", 1_025)) == "DecimalError.OutOfRange" && wd_text("1e3", false) == "DecimalError.Invalid"
+}
+
+test "feed formats: a day without a time is never moved, a time without an offset has that of the source" {
+    // `source_offset` Z and `utc_offset` -05:00, and the other way about.
+    let west = ff_date("%d.%m.%Y %H:%M", .Iso8601, 0, -300)?
+    let east = ff_date("%d.%m.%Y %H:%M", .Iso8601, -300, 600)?
+    for (cell, in_west, in_east) in [
+        ("2026-12-28", "28.12.2026 00:00", "28.12.2026 00:00"),
+        (" 2026-12-28 ", "28.12.2026 00:00", "28.12.2026 00:00"),
+        ("2026-12-28T00:00", "27.12.2026 19:00", "28.12.2026 15:00"),
+        ("2026-12-28 23:30:00", "28.12.2026 18:30", "29.12.2026 14:30"),
+        ("2026-12-28T00:00:00Z", "27.12.2026 19:00", "28.12.2026 10:00"),
+        ("2026-12-28T00:00:00+01:00", "27.12.2026 18:00", "28.12.2026 09:00"),
+    ] {
+        std.test.assert_eq("west ${cell}", ff_shown(west, .String(cell.clone()))?, in_west)
+        std.test.assert_eq("east ${cell}", ff_shown(east, .String(cell.clone()))?, in_east)
+    }
+}
