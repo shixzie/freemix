@@ -29,7 +29,7 @@ pub fn refusal_of(code: i32) -> freemix.io.BridgeRefusal {
 
 /// A capture node. `device` and an input's number together are the connector's identity.
 @derive(Eq, Show)
-pub struct Node { pub path: str, pub device: str, pub card: str, pub driver: str }
+pub struct Node { pub path: str, pub device: str, pub bus: str, pub card: str, pub driver: str }
 
 /// The bus is what stays when a camera is plugged into the same socket again. A key may hold no space, comma, slash or equals sign.
 priv fn device_name(bus: str, path: str, ordinal: u64) -> str {
@@ -65,9 +65,22 @@ pub fn cameras() -> (Vec<Node>, bool) needs { freemix.devices.V4l2Door } {
         let ordinal = 1u64
         for b in buses { if b == id.bus { ordinal += 1 } }
         buses.push(id.bus.clone())
-        out.push(Node { device: device_name(id.bus, path, ordinal), path, card: id.card.clone(), driver: id.driver.clone() })
+        out.push(Node { device: device_name(id.bus, path, ordinal), path, bus: id.bus.clone(), card: id.card.clone(), driver: id.driver.clone() })
     }
     (out, denied)
+}
+
+/// Opens a node that `cameras` found. Its number can belong to another device by now, and that one was not granted.
+pub fn open_node(node: Node) -> i32 needs { freemix.devices.V4l2Door } fails { freemix.adapter.AdapterEnd } {
+    let fd = freemix.devices.V4l2Door.open(node.path) catch { std.os.Errno { code } => fail .Refused(refusal_of(code)) }
+    let body = freemix.io.v4l2_body(freemix.io.V4L2_QUERYCAP)
+    let told = (try freemix.devices.V4l2Door.ask(fd, freemix.io.V4L2_QUERYCAP, mut body)).is_ok()
+    let id = freemix.io.v4l2_identity(body)
+    if !told || !id.camera || id.bus != node.bus || id.card != node.card || id.driver != node.driver {
+        freemix.devices.V4l2Door.close(fd)
+        fail .Refused(.Identity)
+    }
+    fd
 }
 
 /// Whether the wire carries a picture. A driver that cannot say is believed to have one.
