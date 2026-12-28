@@ -7,9 +7,12 @@ pub fn ControlCore.previews(core: ControlCore) -> freemix.ingress.PreviewBook {
 }
 
 /// The refusal of a take that waited, if its Preview is not the one it was pressed for. Whether the disk has the command
-/// already is asked first: what it has was checked before it went there.
+/// already is asked first: what it has was checked before it went there. An order with the numbers of its T-bar is left
+/// to those: Preview cannot change under a T-bar that is held, and if none is held, the show says that. Two people may
+/// have pressed Finish, and then the new picture is on air.
 priv fn aim_refusal(core: ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> Option<freemix.protocol.CommandResult> {
     let .Some(aim) = caller.aimed else { return .None }
+    if caller.bar.is_some() { return .None }
     if core.knows(cmd.idempotency_key) { return .None }
     let .Some(now) = core.previews().aim(cmd.payload) else { return .None }
     if now == aim { return .None }

@@ -5799,8 +5799,9 @@ somebody else has completed the T-bar mixes back towards the old picture, and 25
 it; this was not tried on vMix itself. In FreeMix the rest of such a pull changes nothing:
 if somebody else finishes or cancels the T-bar, or another one takes its place, later
 values are answered with OK and not carried out until the controller sends 0 or 255, which
-itself does nothing either, or until 10 seconds pass without a value. The daemon's log
-says so once for each pull. The limit is there because a client may also send one fixed
+itself does nothing either, or until 10 seconds pass without a value. The same 0 or 255
+sent again within 10 seconds does nothing too; any other value counts again. The daemon's
+log says so once for each pull. The limit is there because a client may also send one fixed
 value now and then. Its price: a hand that rests longer than 10 seconds half way brings
 the old picture back when it moves again. After the controller's own 0 or 255 everything
 is as in vMix: a value of 254 after 255 begins a new mix, nearly whole in the old picture.

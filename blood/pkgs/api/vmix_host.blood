@@ -44,7 +44,7 @@ pub struct VmixPresets {
     pub delays: Vec<VmixDelayMark> = []
     /// The effects of virtual inputs that were turned off here.
     pub effects_off: Vec<VmixEffectMemory> = []
-    /// The T-bar that `SetFader` moves, until it sends 0 or 255.
+    /// The T-bar that `SetFader` moves, until it ends it with 0 or 255.
     pub pull: Option<VmixPull> = .None
     /// Work that goes on after its function was answered; see `vmix_tick`.
     pub timed: Vec<VmixTimed> = []
@@ -66,6 +66,9 @@ pub struct VmixPull {
     pub at_ms: u64
     /// Somebody else ended it. Nothing is sent before the controller has come to an end or rested.
     pub over: bool = false
+    /// The end that the controller has come to since. The same value again is still a part of this pull: a fader can
+    /// repeat it, and a client can send it twice. Any other value counts.
+    pub ended: Option<u64> = .None
 }
 
 /// A client may also send one fixed value now and then. After this time without one the next value counts again.
@@ -81,9 +84,14 @@ fn VmixPresets.passes_over(mut p: VmixPresets, value: u64, held: Option<freemix.
         p.pull = .None
         return false
     }
+    if pull.ended is .Some(end) && value != end {
+        p.pull = .None
+        return false
+    }
     if !pull.over && held is .Some(bar) && bar.kind == pull.kind && bar.from == pull.from && bar.to == pull.to { return false }
     if !pull.over { freemix.server.ProductionHost.vmix_note(VMIX_PULL_WORDS) }
-    p.pull = if value == 0 || value == 255 { .None } else { .Some(VmixPull { at_ms: now_ms, over: true, ..pull }) }
+    let ended: Option<u64> = if value == 0 || value == 255 { .Some(value) } else { .None }
+    p.pull = .Some(VmixPull { at_ms: now_ms, over: true, ended, ..pull })
     true
 }
 

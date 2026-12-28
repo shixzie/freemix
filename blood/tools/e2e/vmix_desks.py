@@ -734,9 +734,11 @@ def mixing(d, v):
     check((v.state().findtext("active"), v.state().findtext("preview")) == (blue, red), "both buses after the fader")
     v.do("SetFader", Value=128)
     until("the way back at half", lambda: all(80 < d.pixel(0.5, 0.5)[c] < 145 for c in (0, 2)))
+    # The memory lasts ten seconds, and the wait for the picture may have taken them on a busy machine.
+    v.do("SetFader", Value=128)
     check(d.do("mix", "tbar-commit", 1).returncode == 0, "somebody else finishes it")
     paints(d, "somebody else's Finish", (0.5, 0.5, RED))
-    for value in (160, 200, 254, 255):
+    for value in (160, 200, 254, 255, 255):
         v.do("SetFader", Value=value)
         time.sleep(0.1)
         check(like(d.pixel(0.5, 0.5), RED), "the rest of the pull changes nothing", value)

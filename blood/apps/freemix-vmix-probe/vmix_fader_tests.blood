@@ -35,16 +35,16 @@ test "vmix compat: when somebody else finishes the T-bar, the rest of a controll
         assert none == -1 && vf_pull(100, 1_000, mut presets) && vf_look()? == (program, preview, 3_921) && vf_said() == 0
         assert vf_other("finish", .SecondaryMixCommitTBar { number }) && vf_look()? == (preview, program, -1)
         let revision = freemix.ingress.Authority.snapshot()?.revision
-        // Each value begins the ten seconds anew, and the end itself does not cut back.
-        for (value, now) in [(200u64, 1_100u64), (254, 11_099), (255, 21_098)] {
+        // Each value begins the ten seconds anew, and the end does not cut back, however often it is sent.
+        for (value, now) in [(200u64, 1_100u64), (254, 11_099), (255, 21_098), (255, 21_150), (255, 31_149)] {
             assert vf_pull(value, now, mut presets) && vf_look()? == (preview, program, -1)
         }
         assert freemix.ingress.Authority.snapshot()?.revision == revision && vf_said() == 1
         // From its end on the controller counts again, as it does after an end of its own.
-        assert vf_pull(128, 21_200, mut presets) && vf_look()? == (preview, program, 5_019)
-        assert vf_pull(255, 21_300, mut presets) && vf_look()? == (program, preview, -1)
-        assert vf_pull(254, 21_400, mut presets) && vf_look()? == (program, preview, 9_960)
-        assert vf_pull(0, 21_500, mut presets) && vf_look()? == (program, preview, -1) && vf_said() == 1
+        assert vf_pull(128, 31_200, mut presets) && vf_look()? == (preview, program, 5_019)
+        assert vf_pull(255, 31_300, mut presets) && vf_look()? == (program, preview, -1)
+        assert vf_pull(254, 31_400, mut presets) && vf_look()? == (program, preview, 9_960)
+        assert vf_pull(0, 31_500, mut presets) && vf_look()? == (program, preview, -1) && vf_said() == 1
     } } }
 }
 
@@ -58,7 +58,8 @@ test "vmix compat: after somebody else's Cancel a controller moves neither the o
         // Also one with the same effect and pictures as before.
         assert vf_other("start-1", .SecondaryMixStartTBar { number, kind: .Fade })
         assert vf_pull(210, 1_200, mut presets) && vf_look()? == (program, preview, 0)
-        assert vf_pull(0, 1_300, mut presets) && vf_look()? == (program, preview, 0) && vf_said() == 1
+        // Nor does the end cancel it, sent once or twice.
+        for now in [1_300u64, 1_350] { assert vf_pull(0, now, mut presets) && vf_look()? == (program, preview, 0) && vf_said() == 1 }
         // It has been at its end, so now it may move what is held, whoever began it.
         assert vf_pull(100, 1_400, mut presets) && vf_look()? == (program, preview, 3_921)
         // Another effect took the place between two values.
