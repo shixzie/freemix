@@ -70,6 +70,11 @@ pub shareable service ReplayFeed {
     fn relaxed() -> bool
     /// The same without the cameras of these folders, by their numbers in `camera_dirs`.
     fn relaxed_beside(folders: Vec<u64>) -> bool
+    /// Two ticks after the time of the next tick that a moving deck has to make. Nothing while none moves.
+    fn decks_late_from(at_ns: Option<u64>)
+    /// From when on the worker is behind, as things are now: a moving deck is two ticks late, or a picture has waited for
+    /// 100 ms, though not one of the cameras of these folders. That time may still be to come.
+    fn behind_from(folders: Vec<u64>) -> Option<u64>
     /// These cameras have folders with threads of their own. A disk there that is late may fill the camera's share of the
     /// queue, and not that of the others.
     fn keep_apart(cameras: Vec<freemix.replay.CameraId>)
@@ -133,6 +138,8 @@ priv struct Inbox {
     order: u64 = 0
     bytes: u64 = 0
     actions: u64 = 0
+    /// See `ReplayFeed.decks_late_from`.
+    decks_late_ns: Option<u64> = .None
     cameras: Vec<CameraHealth>
     next_ticket: u64 = 1
     pending: Vec<u64> = []
@@ -368,6 +375,21 @@ priv fn queue_calm(b: Inbox, c: LiveReplayConfig, aside: Vec<freemix.replay.Came
     bytes * 2 <= c.queue_bytes
 }
 
+/// A picture that has waited so long for the worker shows that this is behind.
+priv const PICTURE_WAITS_NS: u64 = 100_000_000
+
+priv fn queue_behind_from(b: Inbox, aside: Vec<freemix.replay.CameraId>) -> Option<u64> {
+    let from = b.decks_late_ns
+    for i in 0..b.queues.len() {
+        if aside.contains(b.cameras[i].camera) { continue }
+        if b.queues[i].frames.front() is .Some(q) {
+            let at = q.frame.at_ns + PICTURE_WAITS_NS
+            from = .Some(std.num.min<u64>(from ?? at, at))
+        }
+    }
+    from
+}
+
 priv fn cameras_of(c: LiveReplayConfig, folders: Vec<u64>) -> Vec<freemix.replay.CameraId> {
     let out: Vec<freemix.replay.CameraId> = []
     for i in folders { if i < c.store.camera_dirs.len() { out.push(c.store.camera_dirs[i].camera) } }
@@ -564,6 +586,13 @@ pub layer ReplayDesk.Live(move settings: LiveReplayConfig): ReplayDesk, ReplayFe
     fn relaxed_beside(folders: Vec<u64>) -> bool {
         let aside = cameras_of(settings, folders)
         inbox.with { b => queue_calm(b, settings, aside) }
+    }
+
+    fn decks_late_from(at_ns: Option<u64>) { inbox.with { mut b => { b.decks_late_ns = at_ns } } }
+
+    fn behind_from(folders: Vec<u64>) -> Option<u64> {
+        let aside = cameras_of(settings, folders)
+        inbox.with { b => queue_behind_from(b, aside) }
     }
 
     fn keep_apart(cameras: Vec<freemix.replay.CameraId>) {

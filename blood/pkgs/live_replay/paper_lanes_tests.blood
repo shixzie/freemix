@@ -14,11 +14,15 @@ priv shareable service PaperTime {
     /// Every further call of this lane takes so long.
     fn slow(lane: u64, ns: u64)
     fn takes(lane: u64) -> u64
+    /// How long this lane has worked so far.
+    fn worked(lane: u64) -> u64
+    fn works(lane: u64, ns: u64)
 }
 
 priv struct PaperState {
     now: u64 = 1_000_000_000
     takes: Vec<(u64, u64)> = []
+    worked: Vec<u64> = [0, 0, 0, 0]
 }
 
 priv layer PaperTime.Live: PaperTime needs { PaperArrivals } {
@@ -48,6 +52,10 @@ priv layer PaperTime.Live: PaperTime needs { PaperArrivals } {
     }
 
     fn takes(lane: u64) -> u64 { state.with { s => paper_takes(s, lane) } }
+
+    fn worked(lane: u64) -> u64 { state.with { s => s.worked[lane] } }
+
+    fn works(lane: u64, ns: u64) { state.with { mut s => { s.worked[lane] += ns } } }
 }
 
 priv fn paper_takes(s: PaperState, lane: u64) -> u64 {
@@ -119,7 +127,9 @@ priv layer PaperLanes(folders: u64): CameraLanes needs { PaperTime, std.sys.Fs }
     fn begin(lane: u64, move job: LaneJob) -> bool {
         let later = job.later
         if !(state.with { mut p => lane_begins(mut p.lanes, lane, later) }) { return false }
-        let until = PaperTime.now() + PaperTime.takes(lane) * paper_calls(job.call)
+        let length = PaperTime.takes(lane) * paper_calls(job.call)
+        let until = PaperTime.now() + length
+        PaperTime.works(lane, length)
         let answer = provide { freemix.live_sink.Volume.Unavailable } { lane_answer(move job.call) }
         state.with { mut p => {
             p.lanes.slots[lane].begun = true
@@ -155,7 +165,7 @@ priv layer PaperLanes(folders: u64): CameraLanes needs { PaperTime, std.sys.Fs }
         state.with { p => lane_looks(p.lanes, lane) }
     }
 
-    fn spend(lane: u64, ns: u64) { state.with { mut p => lane_spends(mut p.lanes, lane, ns) } }
+    fn spend(lane: u64, ns: u64, late: u64) { state.with { mut p => lane_spends(mut p.lanes, lane, ns, late) } }
 
     fn new_second() { state.with { mut p => for i in 0..p.lanes.slots.len() { p.lanes.slots[i].spent = 0 } } }
 
@@ -234,11 +244,12 @@ test "paper lanes: the writer waits once for a flush that hangs, and not again u
     }
 }
 
-test "paper lanes: reads take 400 ms of a second from the worker, however quick each of them is" {
+test "paper lanes: reads take 400 ms of a second from a worker that is behind, however quick each of them is" {
     provide { std.sys.MemFs, freemix.live_sink.Volume.Unavailable, PaperArrivals.None, PaperTime.Live, PaperClock, PaperLanes(2),
         ReplayDesk.Live(test_config("/t")) } { provide { CameraDisks(lane_dirs(), false) } {
         for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
         ReplayFeed.enter(.Running)
+        ReplayFeed.decks_late_from(.Some(0))
         for ns in [3_000_000u64, 24_000_000, 90_000_000, PAPER_MINUTE] {
             PaperTime.slow(2, ns)
             let began = std.sys.Clock.now()
@@ -252,6 +263,100 @@ test "paper lanes: reads take 400 ms of a second from the worker, however quick 
         let began = std.sys.Clock.now()
         for _ in 0..1000 { let _ = look_at("/two") }
         assert std.sys.Clock.now() == began
+    } }
+}
+
+test "paper lanes: a worker that keeps up may read all the time, and what it read does not count once it is behind" {
+    provide { std.sys.MemFs, freemix.live_sink.Volume.Unavailable, PaperArrivals.None, PaperTime.Live, PaperClock, PaperLanes(2),
+        ReplayDesk.Live(test_config("/t")) } { provide { CameraDisks(lane_dirs(), false) } {
+        for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
+        ReplayFeed.enter(.Running)
+        PaperTime.slow(2, 3_000_000)
+        for _ in 0..300 { assert look_at("/two").is_ok() }
+        // The next tick of a deck is two ticks late 100 ms from now. Only from then on time counts.
+        let began = std.sys.Clock.now()
+        ReplayFeed.decks_late_from(.Some(began + 100_000_000))
+        for _ in 0..1000 { let _ = look_at("/two") }
+        assert std.sys.Clock.now() - began == 500_000_000
+        assert look_at("/one").is_ok()
+        // One call has its limit also while nobody waits.
+        ReplayFeed.decks_late_from(.None)
+        PaperTime.pass(1_000_000_000)
+        CameraLanes.new_second()
+        PaperTime.slow(2, PAPER_MINUTE)
+        let began = std.sys.Clock.now()
+        for _ in 0..1000 { assert look_at("/two").is_err() }
+        assert std.sys.Clock.now() - began == 400_000_000
+    } }
+}
+
+/// How many files are open.
+priv shareable service OpenFiles {
+    fn add(n: i64)
+    fn count() -> i64
+}
+
+priv layer OpenFiles.Live: OpenFiles {
+    let open: std.sync.Mutex<i64> = std.sync.Mutex.new(0)
+    fn add(n: i64) { open.with { mut x => { x += n } } }
+    fn count() -> i64 { open.with { x => x } }
+}
+
+priv layer CountedFiles: std.sys.Fs needs { std.sys.Fs, OpenFiles } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, how)?
+        OpenFiles.add(1)
+        move fd
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        OpenFiles.add(-1)
+        std.sys.Fs.close(move fd)?
+    }
+    ..
+}
+
+/// As the store reads for a deck.
+priv fn read_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    let out = std.bytes.Bytes.new()
+    let got = try std.sys.Fs.read_at(fd, 0, 3, mut out)
+    std.sys.Fs.close_quiet(move fd)
+    if got is .Err(e) { fail e.clone() }
+}
+
+test "paper lanes: a file that was read is closed, also when there is no time left or the folder hangs" {
+    provide { std.sys.MemFs, OpenFiles.Live } { provide { CountedFiles } {
+        provide { freemix.live_sink.Volume.Unavailable, PaperArrivals.None, PaperTime.Live, PaperClock, PaperLanes(2), ReplayDesk.Live(test_config("/t")) } {
+            for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
+            ReplayFeed.enter(.Running)
+            provide { CameraDisks(lane_dirs(), false) } {
+                put_file("/two/a", [1, 2, 3])?
+                assert OpenFiles.count() == 0
+                ReplayFeed.decks_late_from(.Some(0))
+                // The time runs out after 13 calls, so in turn at each call of a read.
+                PaperTime.slow(2, 30_000_000)
+                let refused: u64 = 0
+                for calls in 0..16 {
+                    for _ in 0..calls { let _ = look_at("/two") }
+                    if (try read_file("/two/a")).is_err() { refused += 1 }
+                    PaperTime.pass(1_000_000_000)
+                    CameraLanes.new_second()
+                    assert !CameraLanes.look(2).busy && OpenFiles.count() == 0
+                }
+                assert refused >= 3 && refused < 8
+            }
+            // The writer closes its file while the worker's call hangs there.
+            provide { CameraDisks(lane_dirs(), true) } {
+                let fd = std.sys.Fs.open("/two/a", .ReadWriteNoFollow)?
+                PaperTime.slow(2, PAPER_MINUTE)
+                assert CameraLanes.begin(2, LaneJob { lane: 2, call: LaneCall.Look { path: "/two/a" }, later: true })
+                CameraLanes.give_up(2)
+                std.sys.Fs.close(move fd)?
+                assert OpenFiles.count() == 1
+                PaperTime.pass(PAPER_MINUTE)
+                assert !CameraLanes.look(2).busy && OpenFiles.count() == 0
+            }
+        }
     } }
 }
 
@@ -322,6 +427,28 @@ priv layer PaperWriter.Live: PaperWriter needs { ReplayFeed, std.sys.Fs } {
     fn work() { while ReplayFeed.disk_next(0) is .Some(job) { ReplayFeed.disk_done(job.run()) } }
 }
 
+test "paper lanes: the worker is behind when a deck is late or a picture has waited, and a queue that fills leaves 25 ms" {
+    provide { std.sys.MemFs, freemix.live_sink.Volume.Unavailable, PaperArrivals.None, PaperTime.Live, PaperClock, PaperLanes(2),
+        ReplayDesk.Live(two_disks()) } { provide { CameraDisks(lane_dirs(), false) } {
+        for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
+        ReplayFeed.enter(.Running)
+        assert ReplayFeed.behind_from([]).is_none()
+        ReplayFeed.decks_late_from(.Some(700))
+        assert ReplayFeed.behind_from([]) == .Some(700)
+        ReplayFeed.decks_late_from(.None)
+        PaperTime.slow(2, 3_000_000)
+        for _ in 0..200 { assert look_at("/two").is_ok() }
+        // They are for later, so that none of them has waited yet.
+        let later = std.sys.Clock.now() + PAPER_MINUTE
+        for n in 0u64..21 { assert ReplayDesk.offer(picture(1, n, later + n * FRAME)) == .Queued }
+        assert ReplayFeed.behind_from([]) == .Some(later + 100_000_000) && ReplayFeed.behind_from([1]).is_some()
+        assert ReplayFeed.behind_from([0]).is_none()
+        let began = std.sys.Clock.now()
+        for _ in 0..1000 { let _ = look_at("/two") }
+        assert std.sys.Clock.now() - began == 25_000_000
+    } }
+}
+
 /// The worker's rounds for so long.
 priv fn paper_rounds(mut w: Worker, ms: u64)
     needs { ReplayFeed, CameraLanes, PaperTime, PaperWriter, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
@@ -330,6 +457,58 @@ priv fn paper_rounds(mut w: Worker, ms: u64)
         let _ = take_turn_beside(mut w)
         PaperWriter.work()
         PaperTime.pass(1_000_000)
+    }
+}
+
+/// The same with a show that takes one tick of the decks in every 100 ms. Says how many pictures it got from each.
+priv fn paper_show(mut w: Worker, ms: u64) -> (u64, u64)
+    needs { ReplayDesk, ReplayFeed, CameraLanes, PaperTime, PaperWriter, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    let began = std.sys.Clock.now()
+    let taken: u64 = 0
+    let a: u64 = 0
+    let b: u64 = 0
+    while std.sys.Clock.now() < began + ms * 1_000_000 {
+        paper_rounds(mut w, 1)
+        while taken < (std.sys.Clock.now() - began) / FRAME {
+            taken += 1
+            let got = ReplayDesk.playout()
+            if got.a is .Some(out) && out.picture.is_some() { a += 1 }
+            if got.b is .Some(out) && out.picture.is_some() { b += 1 }
+        }
+    }
+    (a, b)
+}
+
+/// Both decks play this event of ten seconds, or each its own.
+priv fn paper_plays(mut w: Worker, a: u64, b: u64) -> bool needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    did(mut w, .Cue { deck: .A, event: freemix.replay.EventId { value: a } }) && did(mut w, .Cue { deck: .B, event: freemix.replay.EventId { value: b } }) &&
+        did(mut w, .Play { deck: .A, permille: 1000 }) && did(mut w, .Play { deck: .B, permille: 1000 })
+}
+
+priv fn deck_faults() -> Vec<str> needs { ReplayDesk } { ReplayDesk.take_faults().filter { x => x.starts_with("deck ") } }
+
+/// 4 ms a call, and more than 400 ms of them in every second. With 25 ms in a tick nobody has to wait.
+test "paper lanes: two decks that play from one healthy disk get every picture and all sound, however much they read" {
+    provide { std.sys.MemFs, NoSinks, freemix.live_sink.Volume.Unavailable, ReplayDesk.Live(two_disks()), PaperSender, PaperTime.Live, PaperClock, PaperLanes(2),
+        PaperWriter.Live } {
+        for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
+        provide { CameraDisks(lane_dirs(), false), CameraVolumes(lane_dirs()) } {
+            let w = open_show(two_disks())?
+            ReplayFeed.disk_writer(true)
+            PaperShow.send(w.host_ns, 0, 110, FRAME)
+            paper_rounds(mut w, 11_500)
+            assert ReplayDesk.health().cameras[1].stored == 110
+            assert did(mut w, .SaveLast { seconds: 10, name: "goal", angles: [cam(2)] })
+            assert paper_plays(mut w, 1, 1)
+            PaperTime.slow(2, 4_000_000)
+            let before = PaperTime.worked(2)
+            let (a, b) = paper_show(mut w, 8_000)
+            assert PaperTime.worked(2) - before > 8 * 410_000_000
+            assert deck_faults().is_empty()
+            assert a >= 75 && b >= 75
+            ReplayFeed.disk_writer(false)
+            stop_worker_beside(mut w)?
+        }
     }
 }
 
@@ -362,7 +541,7 @@ test "paper lanes: a disk that takes 40 ms for every call costs the other camera
 }
 
 /// Each call is quicker than a turn, and those of one tick take longer than the tick.
-test "paper lanes: a deck that plays from a slow disk costs the other camera no picture" {
+test "paper lanes: a deck that plays from a slow disk costs the other camera no picture, and the other deck few" {
     provide { std.sys.MemFs, NoSinks, freemix.live_sink.Volume.Unavailable, ReplayDesk.Live(two_disks()), PaperSender, PaperTime.Live, PaperClock, PaperLanes(2),
         PaperWriter.Live } {
         for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
@@ -373,10 +552,11 @@ test "paper lanes: a deck that plays from a slow disk costs the other camera no 
             paper_rounds(mut w, 10_500)
             assert ReplayDesk.health().cameras[1].stored >= 100
             assert did(mut w, .SaveLast { seconds: 10, name: "goal", angles: [cam(2)] })
-            assert did(mut w, .Cue { deck: .A, event: freemix.replay.EventId { value: 1 } })
-            assert did(mut w, .Play { deck: .A, permille: 1000 })
+            assert did(mut w, .SaveLast { seconds: 10, name: "goal", angles: [cam(1)] })
+            assert paper_plays(mut w, 1, 2)
             PaperTime.slow(2, 24_000_000)
-            paper_rounds(mut w, 9_000)
+            let (_, good) = paper_show(mut w, 9_000)
+            assert good >= 60 && !deck_faults().is_empty()
             let h = ReplayDesk.health()
             assert h.cameras[0].dropped_queue == 0 && h.cameras[0].stored >= 185
             PaperTime.slow(2, 0)

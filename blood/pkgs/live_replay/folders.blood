@@ -323,7 +323,8 @@ priv fn rest_beside(w: Worker, most_ns: u64) needs { ReplayFeed, CameraLanes } {
     let _ = CameraLanes.doze(false, std.num.min<u64>(most_ns, rest))
 }
 
-/// An export gives way when a deck moves and a folder has used half of the time there is for reading from it.
+/// An export gives way when a deck moves and a folder has used half of the time there is for reading from it, which it
+/// does only while the worker is behind.
 priv fn folders_spare(w: Worker) -> bool needs { CameraLanes } {
     if !moves(w.decks.a) && !moves(w.decks.b) { return true }
     for o in w.own { if CameraLanes.look(o.lane).spent >= LANE_READ_NS / 2 { return false } }

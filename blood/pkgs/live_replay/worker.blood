@@ -328,10 +328,17 @@ priv fn reach_frame(timeline: freemix.replay.SourceTimeline, mut c: freemix.repl
     }
 }
 
+/// This tick is the next one that has to be made. What is read from a camera's folder counts against that folder only once
+/// a deck that moves is two ticks late, or a picture waits, see `lane_paid`.
+priv fn note_tick(w: Worker, tick: u64) needs { ReplayFeed } {
+    let moving = moves(w.decks.a) || moves(w.decks.b)
+    ReplayFeed.decks_late_from(if moving { .Some(w.host_ns + tick_ns(w.rate, tick + 2)) } else { .None })
+}
+
 /// Runs the deck ticks that are due. Each presents the cursor and then moves it.
 priv fn play_decks(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs } {
     let due = due_tick(w.rate, now_ns.saturating_sub(w.host_ns))
-    if due <= w.tick { return }
+    if due <= w.tick { return note_tick(w, w.tick + 1) }
     // After half a second without ticks a deck resumes where it was instead of jumping.
     let most = std.num.max<u64>(w.rate.num / w.rate.den / 2, 1)
     if due - w.tick > most {
@@ -339,12 +346,14 @@ priv fn play_decks(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs } 
         w.tick = due - 1
     }
     for t in w.tick + 1..=due {
+        note_tick(w, t)
         // As many pictures of late ticks as the desk keeps.
         let (held_a, held_b) = tick_decks(mut w, t, t + WAITING_TICKS > due, true, true)
         if held_a { w.owed_a += 1 }
         if held_b { w.owed_b += 1 }
     }
     w.tick = due
+    note_tick(w, due + 1)
 }
 
 /// One tick of the decks that run. Says which of them stood still for want of a decoded frame. Linked decks run

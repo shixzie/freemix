@@ -258,7 +258,9 @@ test "camera lanes: how long to wait" {
     // A deck waits 400 ms in one second, and all together no longer than a turn while the other cameras need the worker.
     assert lane_left(show, true) == 400_000_000 && lane_left(show, false) == 25_000_000
     assert lane_left(LaneLook { spent: 390_000_000, all: 390_000_000, ..show }, true) == 10_000_000
-    assert lane_turn(LaneLook { spent: 390_000_000, ..show }, false, true) == 10_000_000 && lane_turn(show, false, true) == 25_000_000
+    assert lane_turn(LaneLook { spent: 390_000_000, ..show }, 0, false, true) == 10_000_000 && lane_turn(show, 0, false, true) == 25_000_000
+    // One call has no more, also while its time does not count.
+    assert lane_turn(show, 390_000_000, false, true) == 10_000_000 && lane_goes_on(show, 399_000_000, false, true) && !lane_goes_on(show, 400_000_000, false, true)
     assert !lane_goes_on(LaneLook { spent: 400_000_000, ..show }, 0, false, true) && lane_goes_on(LaneLook { spent: 399_000_000, ..show }, 0, false, true)
     assert !lane_goes_on(LaneLook { all: 25_000_000, ..show }, 0, false, false) && lane_goes_on(LaneLook { all: 24_000_000, ..show }, 0, false, false)
     assert lane_goes_on(LaneLook { spent: 9_000_000_000, ..show }, 9_000_000_000, true, false) && !lane_goes_on(show, 10_000_000_000, true, true)
