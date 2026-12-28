@@ -3,7 +3,7 @@ namespace freemixd_main
 // A camera driver in memory. The public typed bytes must agree with
 // these independent ABI values. No device node or network is touched.
 @derive(Copy, Eq)
-priv enum UvcFault { None, Denied, Sibling, Bus, Label, Before617, Disabled, BadId, Input, MissingLens, Stuck, Late, Slow, Travels, Unplug, Interrupted }
+priv enum UvcFault { None, Denied, Sibling, Bus, Label, Before617, Disabled, BadId, Input, MissingLens, Stuck, Late, Slow, Travels, Unplug, Interrupted, Cached, Live, NotReady }
 
 priv struct UvcFixture {
     now: u64 = 0
@@ -15,6 +15,21 @@ priv struct UvcFixture {
     values: [i32; 5] = [0, 0, 150, 70, 0]
     // With `.Travels` pan and tilt are on their way here until `at`.
     goals: [i32; 2] = [0, 0]
+    // With `.Cached` and `.Live` they truly travel, `speed` seconds of arc
+    // a millisecond. Only a live camera answers with the true place.
+    truth: [i32; 2] = [0, 0]
+    speed: i32 = 0
+    since: u64 = 0
+}
+
+priv fn uvc_mock_run(mut s: UvcFixture) {
+    let room = s.speed * s.now.saturating_sub(s.since).to_i32()
+    s.since = s.now
+    for i in 0..2u64 {
+        let left = s.goals[i] - s.truth[i]
+        s.truth[i] += std.num.max<i32>(-room, std.num.min<i32>(room, left))
+        if s.fault == .Live { s.values[i] = s.truth[i] }
+    }
 }
 
 priv fn uvc_text(mut b: [u8], at: u64, text: str) {
@@ -65,7 +80,15 @@ priv fn uvc_mock_control(mut s: UvcFixture, request: u64, mut b: [u8]) -> i32 {
     }
     if request != 0xc008561c { return 22 }
     let value = std.bytes.load_u32_le(b, 4).cast_signed()
+    if s.fault == .NotReady { return 16 }
     s.writes.push((id, value))
+    if (s.fault == .Cached || s.fault == .Live) && i < 2 {
+        // As below: a live camera gets the other axis' present place.
+        if s.fault == .Live { s.goals = s.truth }
+        s.goals[i] = value
+        s.values[i] = if s.fault == .Live { s.truth[i] } else { value }
+        return 0
+    }
     if s.fault == .Interrupted { return 4 }
     if s.fault == .Travels && i < 2 {
         // One control on the wire: the driver reads the other axis back
@@ -80,6 +103,7 @@ priv fn uvc_mock_control(mut s: UvcFixture, request: u64, mut b: [u8]) -> i32 {
 
 priv fn uvc_mock_reply(mut s: UvcFixture, request: u64, mut b: [u8]) -> i32 {
     s.asked += 1
+    uvc_mock_run(mut s)
     if s.fault == .Unplug { return 19 }
     if request == 0x80685600 && b.len() == 104 {
         uvc_text(mut b, 0, "uvcvideo")
@@ -104,6 +128,10 @@ priv service UvcLab {
     fn place(axis: u64, raw: i32)
     fn writes() -> Vec<(u32, i32)>
     fn counts() -> (u64, u64, u64)
+    /// Motors with a speed, in seconds of arc a millisecond.
+    fn motor(kind: UvcFault, speed: i32)
+    /// Where the pan motor truly is, and how far it still has to go.
+    fn truth() -> (i32, i32)
 }
 
 priv layer UvcMemory: freemix.devices.V4l2Door, UvcLab, std.sys.Clock {
@@ -121,6 +149,8 @@ priv layer UvcMemory: freemix.devices.V4l2Door, UvcLab, std.sys.Clock {
     fn place(axis: u64, raw: i32) { state.with { mut s => s.values[axis] = raw } }
     fn writes() -> Vec<(u32, i32)> { state.with { s => s.writes.clone() } }
     fn counts() -> (u64, u64, u64) { state.with { s => (s.opened, s.closed, s.asked) } }
+    fn motor(kind: UvcFault, speed: i32) { state.with { mut s => s.fault = kind; s.speed = speed; s.since = s.now } }
+    fn truth() -> (i32, i32) { state.with { mut s => uvc_mock_run(mut s); (s.truth[0], s.goals[0] - s.truth[0]) } }
     fn now() -> u64 { state.with { s => s.now * 1_000_000 } }
     fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
     fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }

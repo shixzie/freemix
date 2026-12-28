@@ -4,7 +4,7 @@ namespace freemix_cli_main
 // other command is tied to the status just read, so the daemon refuses it
 // once the camera has stopped or changed. Nothing is ever sent twice.
 
-/// How long to watch for the camera's own confirmation of a stop.
+/// How long to watch for what the daemon says after a stop.
 priv const PTZ_REST_MS: u64 = 1_000
 priv const PTZ_LOOK_MS: i64 = 100
 
@@ -13,8 +13,9 @@ pub struct PtzReceipt {
     pub command: str
     pub input: u64
     pub revision: u64
-    /// The camera itself has confirmed that it rests. Always false for a
-    /// move, which the daemon has only accepted.
+    /// The camera's own readings show that it rests. False for a move, which
+    /// the daemon has only accepted, and after the stop of a camera that
+    /// does not tell its own place.
     pub resting: bool
 }
 
@@ -78,16 +79,17 @@ priv fn ptz_send(fd: std.os.Fd, mut w: RemoteWire, cmd: freemix.protocol.PtzComm
     fail remote_fault(w, "the daemon did not answer in time")
 }
 
-/// Whether the camera has confirmed that it rests. Only looks.
-priv fn ptz_rests(fd: std.os.Fd, mut w: RemoteWire, input: u64) -> bool
+/// Whether the camera has confirmed that it rests. None: something may
+/// still move it, or a slow motor may still be on its way. Only looks.
+priv fn ptz_rests(fd: std.os.Fd, mut w: RemoteWire, input: u64) -> Option<bool>
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let end = remote_now() + PTZ_REST_MS
     while remote_now() < end {
-        let status = ptz_ask(fd, mut w, end) catch { _ => return false }
-        for c in status.cameras { if c.input.value == input && c.resting { return true } }
-        std.tasks.sleep(std.time.millis(PTZ_LOOK_MS)) catch { _ => return false }
+        let status = ptz_ask(fd, mut w, end) catch { _ => return .None }
+        for c in status.cameras { if c.input.value == input && c.idle() { return .Some(c.resting) } }
+        std.tasks.sleep(std.time.millis(PTZ_LOOK_MS)) catch { _ => return .None }
     }
-    false
+    .None
 }
 
 priv fn ptz_stop(fd: std.os.Fd, mut w: RemoteWire, cmd: freemix.protocol.PtzCommand, json: bool, until: u64) -> str
@@ -99,11 +101,13 @@ priv fn ptz_stop(fd: std.os.Fd, mut w: RemoteWire, cmd: freemix.protocol.PtzComm
             fail CliFailure { code: 3, message: "the stop was sent but not answered. Send it again now; repeating a stop is safe" }
         }
     }
-    if !ptz_rests(fd, mut w, input) {
+    let .Some(resting) = ptz_rests(fd, mut w, input) else {
         fail CliFailure { code: 3, message: "the daemon took the stop, but the camera has not confirmed that it rests. Watch the camera, check `ptz status`, and send the stop again if needed" }
     }
-    if json { return "${std.json.encode(PtzReceipt { command: cmd.token(), input, revision, resting: true })}\n" }
-    "${cmd.token()} accepted input=${input}; the camera confirmed that it rests\n"
+    if json { return "${std.json.encode(PtzReceipt { command: cmd.token(), input, revision, resting })}\n" }
+    let after = if resting { "the camera confirmed that it rests" }
+        else { "nothing more is sent to it. This camera does not tell where it is: a motor of 5 degrees a second or more rests by now" }
+    "${cmd.token()} accepted input=${input}; ${after}\n"
 }
 
 priv fn ptz_session(
@@ -137,7 +141,7 @@ priv fn ptz_remote_help() -> str {
     let out: str = "\nPTZ cameras of a running daemon, after freemix-cli remote <127.0.0.1:PORT>:\n"
     out.push(freemix.routing.ptz_board_help())
     out.push("  Status needs viewer access, everything else operator. stop goes out at once, whatever the camera's state,\n")
-    out.push("  and succeeds only when the camera confirms that it rests. Repeating it is always safe.\n")
+    out.push("  and succeeds when the camera confirms that it rests or, of a USB camera that does not tell its own place,\n  when a slow motor has had the time to end its last step. Repeating it is always safe.\n")
     out.push("  Other commands apply only if the camera has not stopped or changed since the status read just before.\n")
     out.push("  They are never sent again: after exit code 3 read ptz status first. Accepted does not mean finished.\n")
     out.push("  While a recalled preset runs, only stop and status work.\n")

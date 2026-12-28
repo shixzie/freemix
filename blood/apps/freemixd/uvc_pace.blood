@@ -1,0 +1,99 @@
+namespace freemixd_main
+
+// What the readings of one axis are worth. Some cameras answer a reading
+// with the place their motor has reached, others repeat the last order
+// while the motor still travels: the kernel does that for every control
+// that the camera does not declare as changing by itself (GET_INFO), and
+// firmware may do it too. No flag of the driver tells which kind it is.
+
+/// Pan and tilt of an axis whose readings prove nothing: 10 degrees a
+/// second, so 36 seconds of arc a millisecond.
+priv const UVC_ASSUMED_ARC: u64 = 36
+/// Zoom and focus of such an axis: the time for the whole range.
+priv const UVC_ASSUMED_LENS_MS: u64 = 6000
+/// No lens crosses its range faster than this.
+priv const UVC_FASTEST_LENS_MS: u64 = 500
+/// A shorter way of pan and tilt than a quarter of a degree tells nothing.
+priv const UVC_TELLING_ARC: u64 = 900
+
+@derive(Copy, Eq)
+priv enum UvcKind { Unknown, Repeats, Follows }
+
+/// `from` and `to` are the driver's numbers at the last order.
+@derive(Copy)
+priv struct UvcPace {
+    kind: UvcKind = .Unknown
+    ordered: bool = false
+    from: i32 = 0
+    to: i32 = 0
+    /// When a motor of the assumed speed has carried out every order.
+    free: u64 = 0
+    /// The same for one of half that speed.
+    rest: u64 = 0
+}
+
+priv fn uvc_slot(axis: freemix.io.V4l2Range) -> u64 {
+    match axis.control { .Pan => 0, .Tilt => 1, .Zoom => 2, _ => 3 }
+}
+
+priv fn uvc_turns(axis: freemix.io.V4l2Range) -> bool { axis.control is .Pan | .Tilt }
+
+priv fn uvc_apart(a: i32, b: i32) -> u64 { std.num.max<i64>(a.to_i64() - b.to_i64(), b.to_i64() - a.to_i64()).to_u64() }
+
+/// What a motor of the assumed speed needs for so many steps.
+priv fn uvc_travel_ms(axis: freemix.io.V4l2Range, steps: u64) -> u64 {
+    if uvc_turns(axis) { return (steps * axis.step.to_u64() + UVC_ASSUMED_ARC - 1) / UVC_ASSUMED_ARC }
+    let span = uvc_apart(axis.min, axis.max)
+    (steps * UVC_ASSUMED_LENS_MS + span - 1) / span
+}
+
+/// Whether no motor can have made this way from rest in so few
+/// milliseconds. For pan and tilt that is a motor that gains and then
+/// loses 4,000 degrees a second in every second: a degree takes it 31 ms.
+priv fn uvc_impossible(axis: freemix.io.V4l2Range, way: u64, ms: u64) -> bool {
+    if uvc_turns(axis) { return 18 * ms * ms < 5 * way }
+    ms * uvc_apart(axis.min, axis.max) * axis.step.to_u64() < way * UVC_FASTEST_LENS_MS
+}
+
+/// `now` is the start of the turn, `at` the time of the write.
+priv fn uvc_ordered(mut p: UvcPace, axis: freemix.io.V4l2Range, from: i32, step: i32, steps: u64, now: u64, at: u64) {
+    p.ordered = true
+    p.from = from
+    p.to = step * axis.step
+    let ms = uvc_travel_ms(axis, steps)
+    p.free = std.num.max<u64>(p.free, now) + ms
+    // A slower motor needs at most the time for the whole range.
+    let most = at + 2 * uvc_travel_ms(axis, uvc_apart(axis.min, axis.max))
+    p.rest = std.num.min<u64>(std.num.max<u64>(p.rest, at) + 2 * ms, most)
+}
+
+/// A reading right after an order. One that is there already is the order.
+priv fn uvc_judge(mut p: UvcPace, axis: freemix.io.V4l2Range, raw: i32, ms: u64) {
+    let way = uvc_apart(p.from, p.to)
+    if p.kind != .Unknown || (uvc_turns(axis) && way < UVC_TELLING_ARC) { return }
+    if uvc_apart(raw, p.to) * 4 <= way && uvc_impossible(axis, way, ms + 1) { p.kind = .Repeats }
+}
+
+/// Only a reading well between the two ends of a way shows a motor. A
+/// camera that is there at the next look may still have repeated the order.
+priv fn uvc_learn(mut p: UvcPace, axis: freemix.io.V4l2Range, raw: i32) {
+    if p.kind != .Unknown || !p.ordered { return }
+    let (way, gone, left) = (uvc_apart(p.from, p.to), uvc_apart(p.from, raw), uvc_apart(raw, p.to))
+    if uvc_turns(axis) && way < UVC_TELLING_ARC { return }
+    if way > 0 && gone + left == way && gone * 4 >= way && left * 4 >= way { p.kind = .Follows }
+}
+
+/// Another step now could run ahead of a motor of the assumed speed.
+priv fn uvc_held(p: UvcPace, now: u64) -> bool { p.kind != .Follows && now < p.free }
+
+/// A motor of half the assumed speed may still be on its way.
+priv fn uvc_travels(paces: [UvcPace; 4], now: u64) -> bool {
+    for p in paces { if p.ordered && p.kind != .Follows && now < p.rest { return true } }
+    false
+}
+
+/// Every axis that was sent anywhere tells its own place.
+priv fn uvc_told(paces: [UvcPace; 4]) -> bool {
+    for p in paces { if p.ordered && p.kind != .Follows { return false } }
+    true
+}

@@ -82,7 +82,8 @@ test "UVC PTZ: a motor that rests one step beside its place has arrived and is n
         assert uv_order(core, 210, .Place { target: c.target(5), pan: 2, tilt: 0, zoom: .None })
         assert !uv_test_tick(mut run, device, 211)?
         UvcLab.place(0, 3600)
-        assert !uv_test_tick(mut run, device, 255)?
+        assert !uv_test_tick(mut run, device, 255)? && UvcLab.writes().len() == 1
+        assert !uv_test_tick(mut run, device, 315)?
         let asked = [(0x009a0908u32, 3600i32), (0x009a0908, 7200)].to_vec()
         assert UvcLab.writes() == asked
         // Still travelling after the usual time, then at rest at 4,000.

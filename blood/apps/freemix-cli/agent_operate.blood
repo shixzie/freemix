@@ -83,7 +83,7 @@ priv fn agent_operate_specs(mut out: Vec<AgentSpec>) {
     let auto = bound.clone()
     auto.push(agent_param("auto", .Flag, "True for autofocus, false for manual."))
     let once = "The camera may be on air. A repeat is refused, not repeated: read ptz.list after a lost answer."
-    out.push(agent_spec("ptz.list", "Pan, tilt and zoom cameras granted at launch: state, position, presets, who holds them, and the run, generation, epoch and serial that moves need. The position of a USB camera is the commanded one, which its motor may not have reached. Never an address.", .Operator, "inspect", false))
+    out.push(agent_spec("ptz.list", "Pan, tilt and zoom cameras granted at launch: state, position, presets, who holds them, and the run, generation, epoch and serial that moves need. settled without resting: the camera does not tell its own place, and the position is the last order. Never an address.", .Operator, "inspect", false))
     out.push(agent_spec("ptz.nudge", "Moves a camera for at most a second. ${once} Refused while an operator holds the camera.", .Operator, "media", true, nudge))
     out.push(agent_spec("ptz.recall", "Moves a camera to a preset it stores. ${once}", .Operator, "media", true, recall))
     out.push(agent_spec("ptz.home", "Moves a camera to its home position. ${once}", .Operator, "media", true, bound))
@@ -288,8 +288,8 @@ priv struct AgentPtzCamera {
     pan: Option<i32>
     tilt: Option<i32>
     zoom: Option<i32>
-    /// Two looks in a row gave this pan, tilt and zoom. Of a USB camera
-    /// they are the commanded position.
+    /// No order waits. Without `resting` pan, tilt and zoom are the last
+    /// order: the camera does not tell its own place.
     settled: bool
     last: Option<str>
 }

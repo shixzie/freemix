@@ -13,11 +13,11 @@ test "UVC PTZ: on a camera that reports its travel a diagonal moves both axes in
         let .Some(c) = ph_look(core, 200) else { assert false; return }
         UvcLab.fault(.Travels)
         assert uv_order(core, 210, .Drive { target: c.target(5), serial: 1, pan: 1000, tilt: -1000, zoom: 0, focus: 0, hold_ms: 1000 })
-        for n in 0..4u64 { assert !uv_test_tick(mut run, device, 211 + n * 45)? }
+        for n in 0..4u64 { assert !uv_test_tick(mut run, device, 211 + n * 105)? }
         assert UvcLab.writes() == [(0x009a0908u32, 3600i32), (0x009a0909, -3600), (0x009a0908, 7200), (0x009a0909, -7200)].to_vec()
-        assert uv_order(core, 350, .Stop { input: c.input })
-        assert !uv_test_tick(mut run, device, 391)? && uv_test_tick(mut run, device, 591)?
-        assert ph_look(core, 592) is .Some(end) && end.settled == .Some(true) && end.position is .Some(p) && p.pan == 2 && p.tilt == -2
-        freemix.ptz.PtzDesk.close(593)
+        assert uv_order(core, 530, .Stop { input: c.input })
+        assert !uv_test_tick(mut run, device, 571)? && uv_test_tick(mut run, device, 771)?
+        assert ph_look(core, 772) is .Some(end) && end.settled == .Some(true) && end.position is .Some(p) && p.pan == 2 && p.tilt == -2
+        freemix.ptz.PtzDesk.close(773)
     } }
 }

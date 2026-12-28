@@ -20,9 +20,11 @@ priv struct ZtState {
     race: bool = false
     /// Cameras never confirm a stop.
     deaf: bool = false
+    /// Cameras repeat the last order instead of telling their own place.
+    repeats: bool = false
 }
 
-priv enum ZtSet { Cameras(Vec<ZtCamera>), Closing(bool), Lose, Race, Deaf(bool) }
+priv enum ZtSet { Cameras(Vec<ZtCamera>), Closing(bool), Lose, Race, Deaf(bool), Repeats(bool) }
 
 priv fn zt_set(mut p: ZtState, edit: ZtSet) {
     match edit {
@@ -31,6 +33,7 @@ priv fn zt_set(mut p: ZtState, edit: ZtSet) {
         .Lose => p.lose = true,
         .Race => p.race = true,
         .Deaf(on) => p.deaf = on,
+        .Repeats(on) => p.repeats = on,
     }
 }
 
@@ -91,7 +94,8 @@ priv fn zt_carry(mut p: ZtState, cmd: freemix.protocol.PtzCommand, who: u64) -> 
         match cmd {
             .Stop { .. } => {
                 zt_release(mut c)
-                c.row.resting = c.row.state == .Ready && !p.deaf
+                c.row.resting = c.row.state == .Ready && !p.deaf && !p.repeats
+                c.row.settled = if p.repeats { .Some(true) } else { .None }
             }
             .Recall { slot, .. } => {
                 zt_release(mut c)
@@ -169,14 +173,21 @@ test "cli ptz: a stop goes first, whatever the camera's state, and waits for its
             DtDaemon.set(.Ptz(.Deaf(true)))
             assert dt_run("ptz stop 2")?.exit_code == 3 && DtDaemon.ptz().requests.len() == 5
             DtDaemon.set(.Ptz(.Deaf(false)))
+            // One that does not tell its own place: done, and nothing claimed.
+            DtDaemon.set(.Ptz(.Repeats(true)))
+            let told = dt_run("ptz stop 2")?
+            assert told.exit_code == 0 && told.stdout.contains("does not tell where it is") && !told.stdout.contains("confirmed")
+            assert !std.json.decode<PtzReceipt>(dt_run("ptz stop 2 --json")?.stdout)?.resting && DtDaemon.ptz().requests.len() == 7
+            assert dt_run("ptz")?.stdout.contains("ptz input 2 ready settled")
+            DtDaemon.set(.Ptz(.Repeats(false)))
 
             DtDaemon.set(.Ptz(.Lose))
             let dials = DtDaemon.counts().0
             let silent = dt_run("ptz stop 2")?
             assert silent.exit_code == 3 && silent.stderr.contains("repeating a stop is safe")
-            assert DtDaemon.ptz().requests.len() == 6 && DtDaemon.counts().0 == dials + 1
+            assert DtDaemon.ptz().requests.len() == 8 && DtDaemon.counts().0 == dials + 1
             DtDaemon.set(.Max(.Viewer))
-            assert dt_run("ptz stop 2")?.stderr.contains("needs operator access") && DtDaemon.ptz().requests.len() == 6
+            assert dt_run("ptz stop 2")?.stderr.contains("needs operator access") && DtDaemon.ptz().requests.len() == 8
             assert dt_run("ptz")?.exit_code == 0 && DtDaemon.role() == .Viewer
         }
     }
