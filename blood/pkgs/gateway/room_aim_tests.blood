@@ -37,8 +37,11 @@ test "web room: a cut that was held for the disk goes on air only with the Previ
             assert rm_do(server, other, pass, 3, "op=black&ms=100&held=1").1.ok
             // One that does not wait takes what is there, whoever put it there.
             RmDisk.slow(false)
-            let next = before.view.inputs[4].id
-            assert rm_do(server, other, pass, 5, "op=preview&input=${next}").1.ok
+            // The switcher of this show knows the inputs 1 to 4: neither the one on Program now nor the one on Preview.
+            let next = before.view.inputs[2].id
+            let (_, chosen) = rm_do(server, other, pass, 5, "op=preview&input=${next}")
+            std.test.assert_eq_str("why not", chosen.why, "")
+            assert chosen.ok
             let (_, quick) = rm_do(server, jar, key, 6, "op=cut")
             assert quick.ok && quick.state is .Some(last) && last.view.program == next
         } } }
