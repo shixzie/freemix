@@ -269,6 +269,7 @@ zoom_chat.sh	freemixd,freemix-cli	-	900	GX-004,GX-010	data-feeds	check	-
 relay_lossy.sh	-	-	900	IN-012	capture-node	check	-
 # stream_blocked.sh asks for less than 1 ms a frame for a blocked receiver. It cost 3.1 ms at p50 on 24 December 2026, before a stalled pipe lost its extra time; no run since then is recorded.
 stream_blocked.sh	freemixd,freemix-cli	mediamtx,nginx,srt-tools	900	OR-005,OR-006	outputs	check	quiet
+output_stop.sh	freemixd,freemix-cli	-	90	OR-006,OR-001	outputs	check	quiet
 web_stream_words.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	OR-005,RC-007	web	check	chromium
 package_linux.sh	freemixd,freemix-cli,freemix-capture-node,freemix-desktop,freemix-browser,freemix-dsp-host,freemix-plugin-host,freemix-verify	man-db	70	-	install	check	-
 install_smoke.sh	freemixd,freemix-cli	debootstrap,systemd-container	50	-	install	check	-
