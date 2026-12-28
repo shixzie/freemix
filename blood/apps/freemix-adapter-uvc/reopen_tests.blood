@@ -1,0 +1,67 @@
+namespace freemix_adapter_uvc
+
+/// From the second time that the camera's node is opened, its description has another byte at `at`, or is refused with `code`.
+priv layer OtherCamera(at: u64, byte: u8, code: i32): freemix.devices.V4l2Door needs { freemix.devices.V4l2Door } {
+    let opened: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn open(path: str) -> i32 fails { std.os.Errno } {
+        if path == "/dev/video0" { opened.with { mut n => n += 1 } }
+        freemix.devices.V4l2Door.open(path)?
+    }
+    fn ask(fd: i32, request: u64, mut body: [u8]) fails { std.os.Errno } {
+        let times = opened.with { n => n }
+        let again = request == freemix.io.V4L2_QUERYCAP && times > 1
+        if again && code != 0 { fail std.os.Errno { code } }
+        freemix.devices.V4l2Door.ask(fd, request, mut body)?
+        if again { body[at] = byte }
+    }
+    fn map(fd: i32, offset: u64, bytes: u64) -> u64 fails { std.os.Errno } { freemix.devices.V4l2Door.map(fd, offset, bytes)? }
+    fn take(at: u64, bytes: u64) -> Vec<u8> { freemix.devices.V4l2Door.take(at, bytes) }
+    fn unmap(at: u64, bytes: u64) { freemix.devices.V4l2Door.unmap(at, bytes) }
+    fn close(fd: i32) { freemix.devices.V4l2Door.close(fd) }
+}
+
+priv const RO_KEY: str = "usb-0000:00:14.0-1/0"
+
+/// The daemon's greeting, which names the granted camera.
+priv fn ro_greeted() -> Job fails { freemix.adapter.AdapterEnd, freemix.io.BridgeFault } {
+    let j = Job {}
+    let h = freemix.io.BridgeHost.new(7, .Capture, RO_KEY, freemix.io.bridge_config("64x64@30:nv12")?)?
+    while !h.outbox.is_empty() {
+        let part = h.outbox.next()
+        let n = std.num.min<u64>(part.len(), j.core.room())
+        let from = j.core.peer.reader.filled
+        for i in 0..n { j.core.peer.reader.buffer[from + i] = part[i] }
+        h.outbox.sent(n)
+        let _ = j.core.filled(n, 0)?
+    }
+    move j
+}
+
+test "adapter reopen: a node that is another device when it is opened again is refused and left closed" {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, CtDoor } {
+        let j = ro_greeted()?
+        look_for(mut j, .Capture, RO_KEY)?
+        assert j.fd == 10 && CtDriver.left() == (1i64, 0i64)
+    }
+    // Another socket, another model, another driver, and a node that takes no pictures.
+    for (at, byte) in [(65u64, 50u8), (16, 66), (0, 120), (88, 0)] {
+        provide { std.sim.SimClockStore(), std.sim.SimClock, CtDoor, OtherCamera(at, byte, 0) } {
+            let j = ro_greeted()?
+            let got = try look_for(mut j, .Capture, RO_KEY)
+            assert got is .Err(.Refused(.Identity))
+            assert j.fd == -1 && CtDriver.left() == (0i64, 0i64)
+        }
+    }
+}
+
+test "adapter reopen: a camera that is unplugged at that moment is missing, and a node that is no camera is another device" {
+    for (code, why) in [(19i32, freemix.io.BridgeRefusal.Missing), (25, .Identity), (5, .Device)] {
+        provide { std.sim.SimClockStore(), std.sim.SimClock, CtDoor, OtherCamera(0, 0, code) } {
+            let j = ro_greeted()?
+            let got = try look_for(mut j, .Capture, RO_KEY)
+            let end: freemix.adapter.AdapterEnd = if got is .Err(e) { e } else { .Done }
+            assert end == .Refused(why)
+            assert j.fd == -1 && CtDriver.left() == (0i64, 0i64)
+        }
+    }
+}

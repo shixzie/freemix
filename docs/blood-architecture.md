@@ -136,6 +136,28 @@ reach a device or a window is refused. Two rules follow in `freemixd`:
 - Most other workers start from one `fork` (`workers.blood`). More forks in the function
   that runs the show stop the build.
 
+### 2.6 Linux on x86-64 and on arm64
+
+The code calls the kernel with numbers. Those below differ between the two processors; the
+choice is made while the program runs, by the processor that it runs on.
+
+| What | x86-64 | arm64 | Where the tree chooses |
+|---|---|---|---|
+| `O_NOFOLLOW` | `0x20000` | `0x8000` | `std.os.o_nofollow()`: `linux_node_open` in `pkgs/devices` (cameras, GPIO chips), `pin_selected` in `apps/freemix-fx-host` |
+| `O_DIRECTORY` | `0x10000` | `0x4000` | `std.os.o_directory()`: `apps/freemix-confine-probe` |
+| `O_DIRECT` | `0x4000` | `0x10000` | Not used |
+| Numbers of system calls | `openat` 257 | `openat` 56 | Pairs, x86-64 first, chosen by `std.os.host_cpu()`: `pkgs/confine`, `pkgs/devices/pipewire_sys.blood`, `apps/freemix-confine-probe` |
+| Processor word of a seccomp filter | `0xc000003e` | `0xc00000b7` | `pkgs/confine/calls.blood` |
+| `struct stat` | 144 bytes, mode at 24 | 128 bytes, mode at 16 | Nowhere: by hand only the size is read, at 48 on both (`pkgs/picture_ring`, `pkgs/devices/pipewire_sys.blood`) |
+| `struct epoll_event` | 12 bytes | 16 bytes | Not used by hand |
+| Memory page | 4 KiB | 4, 16 or 64 KiB | Nowhere: `freemix-browser` weighs pages in KiB, from `/proc/ID/status` |
+| Structures of FFmpeg | read | not checked | `pkgs/av/ffi.blood` refuses the direct encoder on Linux arm64 |
+
+The `ioctl` requests of V4L2, GPIO, raw MIDI and hidraw, the structures that go with them,
+`struct statvfs`, the limits, the signals and the seals are the same on both. The values come from
+the headers `asm/fcntl.h`, `asm/unistd.h`, `linux/audit.h` and `bits/struct_stat.h` of both processors.
+Linux packages are built for x86-64 only; Linux arm64 is still untested as a release target.
+
 ---
 
 ## 3. Programs and processes

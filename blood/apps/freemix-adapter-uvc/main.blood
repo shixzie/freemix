@@ -39,7 +39,7 @@ priv fn caps(key: str, model: str, modes: Vec<freemix.io.BridgeMode>) -> freemix
 priv const TEST_SIZES: [(u64, u64); 4] = [(320, 180), (640, 360), (1280, 720), (1920, 1080)]
 priv const TEST_RATES: [(u64, u64); 6] = [(24, 1), (25, 1), (30, 1), (50, 1), (60, 1), (30_000, 1001)]
 
-priv fn Job.look(mut j: Job, direction: freemix.io.BridgeDirection, key: str) needs { std.sys.Clock, freemix.devices.V4l2Door } fails { freemix.adapter.AdapterEnd } {
+priv fn look_for(mut j: Job, direction: freemix.io.BridgeDirection, key: str) needs { std.sys.Clock, freemix.devices.V4l2Door } fails { freemix.adapter.AdapterEnd } {
     if direction != .Capture { fail .Refused(.Direction) }
     let .Some((device, input)) = split_key(key) else { fail .Refused(.Identity) }
     if !j.pipe.is_empty() {
@@ -52,7 +52,7 @@ priv fn Job.look(mut j: Job, direction: freemix.io.BridgeDirection, key: str) ne
     let (found, denied) = cameras()
     for node in found {
         if node.device != device { continue }
-        j.fd = freemix.devices.V4l2Door.open(node.path) catch { std.os.Errno { code } => fail .Refused(refusal_of(code)) }
+        j.fd = open_node(node)?
         j.input = input
         choose_input(j.fd, input)?
         j.formats = offered(j.fd, node, input, j.measure)
@@ -162,7 +162,7 @@ priv fn Job.run(mut j: Job) needs { freemix.devices.V4l2Door, freemix.devices.Pi
         let now = std.sys.Clock.now()
         for task in j.core.tasks(now)? {
             match task {
-                .Look { direction, key } => j.look(direction, key)?,
+                .Look { direction, key } => look_for(mut j, direction, key)?,
                 .Open(config) => j.open(config, now)?,
                 .Show(_) => fail .Protocol,
                 .Close => {
@@ -192,7 +192,7 @@ priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write
 priv fn list(measure: bool) -> u8 needs { freemix.devices.V4l2Door, std.sys.Clock, std.sys.Stdio } {
     let (found, denied) = cameras()
     for node in found {
-        let fd = freemix.devices.V4l2Door.open(node.path) catch { _ => continue }
+        let fd = open_node(node) catch { _ => continue }
         say("${node.device}: ${node.card} (${node.driver}, ${node.path})")
         let now = freemix.io.v4l2_body(freemix.io.V4L2_G_INPUT)
         let _ = try freemix.devices.V4l2Door.ask(fd, freemix.io.V4L2_G_INPUT, mut now)

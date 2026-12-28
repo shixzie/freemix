@@ -20,6 +20,12 @@ priv fn linux_device_open(path: str, flags: i32) -> i32 needs { LinuxDeviceSys }
     }
 }
 
+/// Opens a device node by its own name. A link in its place is refused with ELOOP, wherever it points.
+priv fn linux_node_open(path: str, way: i32) -> i32 needs { LinuxDeviceSys } fails { std.os.Errno } {
+    // O_NOFOLLOW has another number on each processor: 0o400000 on x86-64, 0o100000 on AArch64.
+    linux_device_open(path, way | std.os.o_nofollow())?
+}
+
 priv fn linux_device_request(fd: i32, request: u64, mut body: [u8]) needs { LinuxDeviceSys } fails { std.os.Errno } {
     for _ in 0..100 {
         match (try LinuxDeviceSys.vls_ask(fd, request, mut body)) {
