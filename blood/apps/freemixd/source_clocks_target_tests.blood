@@ -1,0 +1,20 @@
+namespace freemixd_main
+
+test "source clocks: the reported target is the one the loop steers to, also after a slip" {
+    let config = freemix.audio.source_sync_default_config(48_000, 48_000)
+    config.target_fill_frames = 1_600
+    let clock = freemix.audio.SourceSyncState.new(config, 1)?
+    let status = FeedStatus { input: 7, kind: "device", underruns: 0 }
+    let block = Vec.filled(800, 0.0f32)
+    let out = Vec.filled(800, 0.0f32)
+    let _ = clock.push_block(block)
+    for _ in 0..20 {
+        let _ = clock.push_block(block)
+        let _ = clock.pull_block(mut out)
+    }
+    assert sync_reading(status, .Capture, clock).sample.target_us == 33_333
+    // One block stays away: the pull finds 800 frames and needs 802.
+    let _ = clock.pull_block(mut out)
+    let after = sync_reading(status, .Capture, clock).sample
+    assert after.target_us == 1_602 * 1_000_000 / 48_000 && after.underruns == 0 && after.is_valid()
+}

@@ -243,8 +243,9 @@ pub struct SourceSyncState {
     cursor: u64
     phase_q24: u64
     drift: freemix.types.AudioDrift
-    /// Frames of the last block pushed.
-    push_frames: u64
+    room: SlipRoom
+    /// The fill that the last pull steered to.
+    steered: u64
     primed: bool
     fade_remaining: u64
     next_source_index: u64
@@ -267,7 +268,8 @@ pub fn SourceSyncState.new(config: SourceSyncConfig, instance_id: u64) -> Source
         cursor: 0,
         phase_q24: 0,
         drift: freemix.types.AudioDrift.new(),
-        push_frames: 0,
+        room: SlipRoom {},
+        steered: config.target_fill_frames,
         primed: false,
         fade_remaining: 0,
         next_source_index: 0,
@@ -355,7 +357,7 @@ pub fn SourceSyncState.push_stamped(mut s: SourceSyncState, samples: [f32], sour
     }
     let concealed = s.ring.push_silence(gap)
     let pushed = s.ring.push_frames(samples[start..samples.len()])
-    if !samples.is_empty() { s.push_frames = samples.len() }
+    if !samples.is_empty() { s.room.push = samples.len() }
     s.pushes += 1
     s.trimmed_frames = s.trimmed_frames.saturating_add(trimmed)
     s.concealed_frames = s.concealed_frames.saturating_add(concealed)
@@ -363,37 +365,6 @@ pub fn SourceSyncState.push_stamped(mut s: SourceSyncState, samples: [f32], sour
         pushed_frames: pushed, trimmed_frames: trimmed, concealed_frames: concealed,
         spliced, fill_frames: s.ring.len_frames(),
     }
-}
-
-/// How far the fill falls at once when two clocks slip past each other: the
-/// largest step that measures both blocks. A remainder below a 32nd counts as
-/// none, because the blocks of a rate like 59.94 differ by one sample.
-priv fn slip_frames(a: u64, b: u64) -> u64 {
-    let least = std.num.max<u64>(a, b) / 32
-    let whole = a
-    let rest = b
-    while rest > least {
-        let next = whole % rest
-        whole = rest
-        rest = next
-    }
-    whole
-}
-
-/// The fill to hold before a pull. Whole blocks spread it around its mean, and
-/// a slip takes it one step lower still. Then the pull must fit, with the two
-/// frames that interpolation looks ahead. An eighth on top is for the loop,
-/// which settles below its target by a tenth for a source 500 ppm slow. A
-/// window with this room keeps its target, as does one that has no space for a
-/// block above, and a source that never moved against the show: its samples
-/// pass unchanged.
-priv fn steer_fill(s: SourceSyncState, pull_frames: u64) -> u64 {
-    let target = s.config.target_fill_frames
-    if s.drift.ppm == 0 && s.ring.len_frames() == target { return target }
-    let pull = (pull_frames * s.config.input_rate_hz + s.config.output_rate_hz - 1) / s.config.output_rate_hz
-    let need = pull + (s.push_frames + slip_frames(pull, s.push_frames)) / 2 + 2
-    let fill = need + need / 8
-    if fill > target && fill + s.push_frames <= s.config.max_fill_frames { fill } else { target }
 }
 
 /// Render `out.len()` mono frames at the master rate, advancing the read
@@ -431,9 +402,7 @@ pub fn SourceSyncState.pull_block(mut s: SourceSyncState, mut out: [f32]) -> Syn
             }
         }
     }
-    let base = s.config.input_rate_hz * PHASE_ONE / s.config.output_rate_hz
-    let step_q24 = s.drift.step(base, s.ring.len_frames(), steer_fill(s, render_n),
-        s.config.drift_limit_ppm, s.config.drift_slew_ppm)
+    let step_q24 = pull_step(mut s, render_n)
     while f < render_n {
         let avail = s.ring.len_frames()
         if avail < s.cursor + 2 {
