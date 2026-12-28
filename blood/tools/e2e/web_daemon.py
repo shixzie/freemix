@@ -5,7 +5,7 @@ control link (freemix-web-probe --admin; Studio itself runs only on macOS), free
 A stall is a stopped process, a crash is SIGKILL.
 """
 import http.client, json, os, re, secrets, signal, ssl, subprocess, threading, time
-from web_cdp import AGAIN, BIN, MORE, WORK, Failed, free_port
+from web_cdp import AGAIN, BIN, MORE, ORDERS, WORK, Failed, free_port
 
 NAME = "mixer.local"        # what the certificate and the browser call this machine
 
@@ -122,9 +122,11 @@ class Daemon:
             if code != 503 or time.monotonic() > end:
                 break
             time.sleep(0.1)
-        AGAIN[0] += asked - 1
+        ORDERS[0] += 1
         if asked > 1:
-            print("  info %s was asked %d times in %.2f s, then %d: the disk was slow" % (what, asked, time.time() - at / 1e6, code), flush=True)
+            took = time.time() - at / 1e6
+            AGAIN.append((took, code))
+            print("NOTE %s was asked %d times in %.2f s: 503 until then, at last %d" % (what, asked, took, code), flush=True)
         self.last = (code, got)
         return at, code == 200
 
@@ -150,7 +152,8 @@ class Daemon:
                 # Another cut would swap it out again.
                 return {"ok": True, "at_us": time.time_ns() // 1000}
             if words[0] == "cut":
-                if not self.switch("preview", {"input": number})[1]:
+                # What is on Preview already is refused with 409.
+                if not self.switch("preview", {"input": number})[1] and self.status()["realized_preview"] != number:
                     raise Failed("the daemon did not take %d on Preview: %s" % (number, self.last))
             at, _ = self.switch("cut") if words[0] == "cut" else self.switch("preview", {"input": number})
             more = {"at_us": at}

@@ -42,8 +42,10 @@ web_runs() {
     [ "$FM_WEB_SERVER" = probe ] || needs="$needs freemixd freemix-cli"
     [ "$FM_WEB_SERVER" != daemon-tls ] || web_install certutil libnss3-tools
     for one in $needs; do [ -x "$FM_BIN/$one" ] || { echo "FAIL $one is not built"; exit 1; }; done
+    unjudged=0
     for story in "$@"; do
         n=1
+        whole=1
         while [ "$n" -le "$runs" ]; do
             dir="$FM_WORK/$story-$FM_WEB_SERVER-$FM_WEB_BROWSER-$n"
             mkdir -p "$dir"
@@ -52,6 +54,11 @@ web_runs() {
             if FM_WORK="$dir" timeout -k 5 400 ${FM_WEB_WRAP:-} python3 -B "tools/e2e/$story.py" >"$dir.out" 2>&1; then
                 web_cleanup
                 if [ "$n" -eq 1 ]; then cat "$dir.out"; else grep '^PASS\|NOTE' "$dir.out"; fi
+            elif [ "$?" -eq 75 ]; then
+                # The machine was too busy for a part of it. The other runs may still find a fault, which counts first.
+                web_cleanup
+                cat "$dir.out"
+                unjudged=1 whole=0
             else
                 cat "$dir.out"
                 tail -5 "$dir"/*.err 2>/dev/null || true
@@ -60,6 +67,7 @@ web_runs() {
             fi
             n=$((n + 1))
         done
-        echo "PASS $story: $runs runs in a row ($FM_WEB_SERVER, $FM_WEB_BROWSER)"
+        [ "$whole" -eq 0 ] || echo "PASS $story: $runs runs in a row ($FM_WEB_SERVER, $FM_WEB_BROWSER)"
     done
+    [ "$unjudged" -eq 0 ] || exit 75
 }

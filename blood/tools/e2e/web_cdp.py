@@ -42,7 +42,8 @@ def free_port():
 
 
 MADE = []
-AGAIN = [0]    # requests of web_daemon.py sent once more, because the project's disk was slow
+ORDERS = [0]   # what web_daemon.py asked of the switcher
+AGAIN = []     # those that it had to ask again after a 503: the seconds until the last answer, and that answer
 MORE = []      # further options for the server, the same for the probe and the daemon
 
 
@@ -368,11 +369,18 @@ class Page:
 
 
 def counted(run):
-    """`run`, whose last words also say how many requests to a daemon had to be repeated."""
+    """`run`, whose last words also say how many orders had to be asked again. Too many, one that took long or one that
+    never got its answer leave no verdict: the story then shows more of the daemon's waiting than of its pages."""
     def told(browser, held):
         line = run(browser, held)
-        daemon = AGAIN[0] or os.environ.get("FM_WEB_SERVER", "probe") != "probe"
-        return "%s, %d requests repeated after a 503" % (line, AGAIN[0]) if daemon else line
+        if not ORDERS[0]:
+            return line
+        longest = max((took for took, _ in AGAIN), default=0)
+        sum_up = "%d of %d orders asked again after a 503, longest %.1f s" % (len(AGAIN), ORDERS[0], longest)
+        if len(AGAIN) > 3 or longest > 5 or any(code == 503 for _, code in AGAIN):
+            print("NO VERDICT: %s%s" % (sum_up, ", one without an answer" if any(code == 503 for _, code in AGAIN) else ""), flush=True)
+            sys.exit(75)
+        return "%s, %s" % (line, sum_up)
     return told
 
 
