@@ -40,7 +40,7 @@ priv fn suc_until(from: u64, to: u64) needs { ControlSurface, freemix.ptz.PtzDes
 test "surface cameras: a button moves the real desk's camera while it is held, and the next turn after its release stops it" {
     let core = su_core()
     let config = suc_config()?
-    provide { SuCables, PhWire.Memory, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+    provide { std.sys.Stdio.Capture, SuCables, PhWire.Memory, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         provide { PhNet } {
             provide { SuAuthority(core), freemix.ptz.PtzDesk.Live(freemix.ptz.PtzConfig { run: 5, grants: ph_grants(1) }) } {
                 provide { SurfaceBook.Off, SucEyes(core) } {
@@ -76,7 +76,7 @@ test "surface cameras: a button moves the real desk's camera while it is held, a
 test "surface cameras: a stop of another operator and a camera in other hands end what a button holds" {
     let core = su_core()
     let config = suc_config()?
-    provide { SuCables, PhWire.Memory, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+    provide { std.sys.Stdio.Capture, SuCables, PhWire.Memory, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         provide { PhNet } {
             provide { SuAuthority(core), freemix.ptz.PtzDesk.Live(freemix.ptz.PtzConfig { run: 5, grants: ph_grants(1) }) } {
                 provide { SurfaceBook.Off, SucEyes(core) } {
@@ -154,7 +154,7 @@ test "surface cameras: an unplugged controller, a new file and the end of the da
     for way in 0..3u64 {
         let core = su_core()
         let config = suc_config()?
-        provide { SuCables, PhWire.Memory, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { std.sys.Stdio.Capture, SuCables, PhWire.Memory, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
             provide { PhNet } {
                 provide { SuAuthority(core), freemix.ptz.PtzDesk.Live(freemix.ptz.PtzConfig { run: 5, grants: ph_grants(1) }) } {
                     provide { SucBook, SucEyes(core) } {
@@ -213,7 +213,7 @@ test "surface cameras: the camera and the kept position of an input come from th
 test "surface cameras: what was pressed while the reactor stood still moves nothing, and a release in it still sends its stop" {
     let core = su_core()
     let config = suc_config()?
-    provide { SuCables, PhWire.Memory, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+    provide { std.sys.Stdio.Capture, SuCables, PhWire.Memory, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         provide { PhNet } {
             provide { SuAuthority(core), freemix.ptz.PtzDesk.Live(freemix.ptz.PtzConfig { run: 5, grants: ph_grants(1) }) } {
                 provide { SurfaceBook.Off, SucEyes(core) } {

@@ -18,12 +18,16 @@ priv struct SbRig {
     step: u16 = 0
     /// Orders get no answer and change nothing yet.
     lost: bool = false
+    /// So many orders are refused, whatever they are.
+    refuse: u64 = 0
 }
 
 priv fn sb_rig(file: str) -> SbRig fails { SurfaceConfigError, CoalesceError, FeedbackError } {
     let desk = SurfaceDesk.new(parse_surface(file)?)?
     desk.connection(0, .Some(1), 0)
-    SbRig { desk: move desk, view: SurfaceView { show: "a", revision: 1, frame: 1, bars: [SurfaceBar { mix: 1 }] } }
+    let view = SurfaceView { show: "a", revision: 1, frame: 1, bars: [SurfaceBar { mix: 1, preview: "2" }] }
+    desk.saw(view)
+    SbRig { desk: move desk, view }
 }
 
 priv fn sb_step(mut r: SbRig, to: u16) {
@@ -34,6 +38,10 @@ priv fn sb_step(mut r: SbRig, to: u16) {
 
 /// What the switcher would do. False: refused.
 priv fn sb_show(mut r: SbRig, change: SurfaceBarChange) -> bool {
+    if r.refuse > 0 {
+        r.refuse -= 1
+        return false
+    }
     let held = r.view.bars[0].held.clone()
     if change is .Start(effect) {
         if held.is_some() || r.view.bars[0].busy { return false }
@@ -50,6 +58,7 @@ priv fn sb_show(mut r: SbRig, change: SurfaceBarChange) -> bool {
         }
         .Commit => {
             sb_step(mut r, 10_000)
+            r.view.bars[0].preview = "${r.program}"
             r.program = 3 - r.program
             r.takes += 1
             r.view.bars[0].held = .None
@@ -67,17 +76,28 @@ priv fn sb_word(change: SurfaceBarChange) -> str {
     match change { .Start(effect) => "start ${effect.token()}", .Move(at) => "move ${at}", .Commit => "commit", .Cancel => "cancel" }
 }
 
-/// One frame in which the desk sent `bytes`. Returns the orders in words.
-priv fn sb_send(mut r: SbRig, bytes: [u8]) -> str {
+/// The desk sent `bytes`, and the show takes no orders yet.
+priv fn sb_hear(mut r: SbRig, bytes: [u8]) {
     r.now += 33
     r.desk.receive(0, r.generation, bytes, r.now)
+    r.desk.saw(r.view)
+}
+
+/// One frame in which the desk sent `bytes`. Returns the orders in words.
+priv fn sb_send(mut r: SbRig, bytes: [u8]) -> str {
+    sb_hear(mut r, bytes)
+    sb_frame(mut r, false)
+}
+
+priv fn sb_frame(mut r: SbRig, late: bool) -> str {
     let words: Vec<str> = []
-    for order in r.desk.orders(r.view, r.now, false) {
+    for order in r.desk.orders(r.view, r.now, late) {
         let .Bar { change, .. } = order.command else { continue }
         words.push(sb_word(change))
         let good = r.lost || sb_show(mut r, change)
         r.desk.answered(order, good)
     }
+    r.desk.saw(r.view)
     std.text.join(words, ", ")
 }
 
@@ -210,22 +230,27 @@ test "surface t-bar: unplugged it leaves the transition held, and finds it again
     assert sb_to(mut r, 79) == "move 3760" && sb_to(mut r, 0) == "commit" && r.takes == 2
 }
 
-test "surface t-bar: a refused order lets go, and one without an answer is asked again" {
+test "surface t-bar: a refused start lets go, a refused move is made again, and so is one without an answer" {
     let r = sb_rig(SB_FILE)?
-    let _ = sb_pull(mut r, 0, 40)
-    // Somebody took the bar away after the desk had looked.
-    r.desk.receive(0, 1, [0xB0u8, 7, 41], r.now)
+    assert sb_to(mut r, 0).is_empty()
+    r.desk.receive(0, 1, [0xB0u8, 7, 40], r.now)
     let orders = r.desk.orders(r.view, r.now, false)
-    assert orders.len() == 1 && orders[0].operator && orders[0].command is .Bar { mix: 1, .. }
+    assert orders.len() == 2 && orders[0].operator && orders[0].command is .Bar { mix: 1, change: .Start(_) }
     r.desk.answered(orders[0], false)
     assert r.desk.stats().refused == 1 && !r.desk.waiting()
-    assert sb_pull(mut r, 42, 60).is_empty() && sb_to(mut r, 30) == "move 2320"
+    assert sb_pull(mut r, 41, 60).is_empty() && sb_held(r).is_none()
+
+    assert sb_to(mut r, 0).is_empty() && sb_to(mut r, 60) == "start fade, move 4720"
+    r.refuse = 1
+    assert sb_to(mut r, 61) == "move 4800" && sb_held(r) == .Some(4_720)
+    assert sb_rest(mut r) == "move 4800" && sb_to(mut r, 62) == "move 4880" && sb_held(r) == .Some(4_880)
 
     // The disk is slow: the take may still come, or not.
     r.lost = true
     assert sb_to(mut r, 127) == "commit" && r.desk.waiting() && sb_rest(mut r) == "commit" && r.takes == 0
     r.lost = false
-    assert sb_rest(mut r) == "commit" && r.takes == 1 && sb_rest(mut r).is_empty() && !r.desk.waiting()
+    assert sb_rest(mut r).is_empty() && sb_rest(mut r) == "commit" && r.takes == 1
+    assert sb_rest(mut r).is_empty() && !r.desk.waiting()
 }
 
 test "surface t-bar: 14-bit faders reach both ends, also those that stop short of the last value" {
@@ -336,4 +361,118 @@ test "surface t-bar: a first position close to an end comes from there, and one 
         let r = sb_rig(SB_FILE)?
         std.r#test.assert_eq("first at ${row.0}", sb_to(mut r, row.0), row.1)
     }
+}
+
+test "surface t-bar: a pull that waited goes on air only with the Preview it was made for, and not after a second" {
+    // The Preview after the wait, the frames that it took, and what comes of the pull.
+    for row in [("2", 2u64, "start fade, commit"), ("3", 2, ""), ("2", 40, "")] {
+        let r = sb_rig(SB_FILE)?
+        assert sb_to(mut r, 0).is_empty()
+        sb_hear(mut r, [0xB0u8, 7, 127])
+        let none: Vec<u8> = []
+        for _ in 0..row.1 { sb_hear(mut r, none) }
+        r.view.bars[0].preview = row.0.clone()
+        r.desk.saw(r.view)
+        let what = "Preview ${row.0} after ${row.1} frames"
+        std.r#test.assert_eq(what, sb_frame(mut r, false), row.2)
+        std.r#test.assert_eq(what, r.desk.stats().dropped, if row.2.is_empty() { 1u64 } else { 0u64 })
+        std.r#test.assert_eq(what, r.takes, if row.2.is_empty() { 0u64 } else { 1u64 })
+        // At rest nothing more comes of it, and the next pull is a new one.
+        assert sb_rest(mut r).is_empty() && sb_held(r).is_none()
+        assert sb_to(mut r, 0) == "start fade, commit"
+    }
+    // The reactor stood still, and nobody knows for how long the pull has waited.
+    let r = sb_rig(SB_FILE)?
+    assert sb_to(mut r, 0).is_empty()
+    sb_hear(mut r, [0xB0u8, 7, 60])
+    assert sb_frame(mut r, true).is_empty() && r.desk.stats().dropped == 1
+    assert sb_to(mut r, 100).is_empty() && sb_to(mut r, 127).is_empty() && sb_held(r).is_none()
+    assert sb_to(mut r, 60) == "start fade, move 5280"
+}
+
+test "surface t-bar: a fader that moved while the show waited does not take what somebody else began meanwhile" {
+    let r = sb_rig(SB_FILE)?
+    assert sb_to(mut r, 30).is_empty()
+    sb_hear(mut r, [0xB0u8, 7, 127])
+    r.view.bars[0].held = .Some(SurfaceHeldBar { run: "slide from 1", position: 5_000 })
+    r.desk.saw(r.view)
+    assert sb_frame(mut r, false).is_empty() && sb_held(r) == .Some(5_000) && r.desk.stats().dropped == 1
+    // Now it can be seen, and is met like any other.
+    assert sb_to(mut r, 100).is_empty() && sb_to(mut r, 63) == "move 5040"
+}
+
+test "surface t-bar: a refused take or cancel is asked again with the fader at rest, and is made once" {
+    let r = sb_rig(SB_FILE)?
+    let _ = sb_pull(mut r, 0, 125)
+    r.refuse = 1
+    assert sb_to(mut r, 126) == "commit" && sb_held(r) == .Some(9_920) && r.takes == 0
+    assert sb_rest(mut r) == "commit" && r.takes == 1 && r.desk.stats().refused == 1
+    for _ in 0..40 { assert sb_rest(mut r).is_empty() }
+
+    let r = sb_rig(SB_FILE)?
+    let _ = sb_pull(mut r, 0, 60)
+    r.refuse = 1
+    assert sb_to(mut r, 0) == "cancel" && sb_held(r) == .Some(4_720)
+    assert sb_rest(mut r) == "cancel" && r.cancels == 1 && r.takes == 0 && sb_held(r).is_none()
+    for _ in 0..40 { assert sb_rest(mut r).is_empty() }
+    assert r.desk.unended().is_empty()
+}
+
+test "surface t-bar: a take that is refused for ever is asked once a second, told once, and made as soon as it can be" {
+    let r = sb_rig(SB_FILE)?
+    let _ = sb_pull(mut r, 0, 90)
+    r.refuse = 1_000_000
+    assert sb_to(mut r, 127) == "commit"
+    let asked: Vec<u64> = []
+    let told: Vec<u64> = []
+    for frame in 1..303u64 {
+        if sb_rest(mut r) == "commit" { asked.push(frame) }
+        for mix in r.desk.unended() {
+            assert mix == 1
+            told.push(frame)
+        }
+    }
+    assert asked == [1u64, 3, 7, 14, 27, 52, 83, 114, 145, 176, 207, 238, 269, 300].to_vec()
+    // Three seconds are 91 frames.
+    assert told == [91u64].to_vec() && sb_held(r) == .Some(7_120)
+    r.refuse = 0
+    let taken = 0u64
+    for _ in 0..32 { if sb_rest(mut r) == "commit" { taken += 1 } }
+    assert taken == 1 && r.takes == 1 && sb_held(r).is_none()
+}
+
+test "surface t-bar: going home past a T-bar cancels it in one frame as in two" {
+    for way in [[0u8].to_vec(), [30u8, 0].to_vec()] {
+        let r = sb_rig(SB_FILE)?
+        let _ = sb_pull(mut r, 0, 40)
+        r.view.bars[0].held = .Some(SurfaceHeldBar { run: "fade from 1", position: 3_000 })
+        assert sb_rest(mut r).is_empty() && sb_to(mut r, 60).is_empty() && sb_held(r) == .Some(3_000)
+        for raw in way { let _ = sb_to(mut r, raw) }
+        assert r.cancels == 1 && r.takes == 0 && sb_held(r).is_none()
+    }
+}
+
+test "surface t-bar: an old pull does not become a new one when the fader is moved back from the far end" {
+    // The operator pulls, sees nothing happen for five seconds and moves back.
+    let r = sb_rig(SB_FILE)?
+    assert sb_to(mut r, 0).is_empty()
+    sb_hear(mut r, [0xB0u8, 7, 127])
+    let none: Vec<u8> = []
+    for _ in 0..150 { sb_hear(mut r, none) }
+    sb_hear(mut r, [0xB0u8, 7, 120])
+    std.r#test.assert_eq("after five seconds", sb_frame(mut r, false), "")
+    assert sb_held(r).is_none() && r.takes == 0 && r.desk.stats().dropped == 1
+
+    // Somebody else's Preview lands, and the show still waits for another command.
+    let r = sb_rig(SB_FILE)?
+    assert sb_to(mut r, 0).is_empty()
+    sb_hear(mut r, [0xB0u8, 7, 127])
+    r.view.bars[0].preview = "3"
+    r.desk.saw(r.view)
+    sb_hear(mut r, none)
+    sb_hear(mut r, [0xB0u8, 7, 120])
+    std.r#test.assert_eq("with another Preview", sb_frame(mut r, false), "")
+    assert sb_held(r).is_none() && r.takes == 0 && r.desk.stats().dropped == 1
+    // From an end it is a new pull, with the picture that can be seen now.
+    assert sb_to(mut r, 127).is_empty() && sb_to(mut r, 120) == "start fade, move 480"
 }

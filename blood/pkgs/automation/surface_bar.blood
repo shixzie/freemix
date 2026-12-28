@@ -9,10 +9,19 @@ namespace freemix.automation
 // single messages, and only on what the show says it holds. A fader that finds
 // the T-bar moved, taken or replaced by somebody else lets go of it, and takes
 // hold again only where the T-bar really stands.
+//
+// The show can wait for its disk while the fader moves. What was pulled then
+// was meant for the picture that stood on Preview when the fader left its end,
+// so another picture, or too long a wait, drops the pull as it drops a press.
 
 /// The words of the wire, in its order.
 pub const SURFACE_EFFECTS: [str; 13] = ["fade", "alpha_fade", "wipe", "vertical_wipe", "slide", "vertical_slide", "zoom", "fly", "fly_rotate", "cube", "cube_zoom", "cross_zoom", "merge"]
 priv const SURFACE_BAR_TOP: u64 = 10_000
+/// An order that did nothing is repeated at the next frame, then after 50 ms,
+/// and after twice as long each time up to this.
+priv const SURFACE_BAR_AGAIN_MS: u64 = 1_000
+/// The fader lies at an end for this long and the T-bar cannot be ended.
+pub const SURFACE_BAR_NOTICE_MS: u64 = 3_000
 
 /// One of `SURFACE_EFFECTS`.
 @derive(Copy, Eq, Show)
@@ -62,6 +71,8 @@ pub struct SurfaceBar {
     /// A transition runs by itself.
     pub busy: bool = false
     pub held: Option<SurfaceHeldBar> = .None
+    /// What stands on its Preview, in words that are only compared.
+    pub preview: str = ""
 }
 
 @derive(Copy, Eq, Show)
@@ -124,6 +135,22 @@ priv struct SurfaceBarState {
     sent: u16 = 0
     /// The end that is home once the T-bar is gone, after a take or a cancel.
     landing: Option<bool> = .None
+    /// The Preview that the operator saw last, and the one that stood there
+    /// when the fader left its home.
+    shown: Option<str> = .None
+    aim: Option<str> = .None
+    left_ms: u64 = 0
+    moved_ms: u64 = 0
+    /// The transition that was held when the last frame decided.
+    met: Option<str> = .None
+    /// Orders in a row that did nothing, since when, and when the next may go.
+    tries: u64 = 0
+    since_ms: u64 = 0
+    again_ms: u64 = 0
+    /// For the host, until it has taken them.
+    dropped: bool = false
+    unended: bool = false
+    told: bool = false
 }
 
 priv fn surface_bar_drop(mut b: SurfaceBarState) {
@@ -132,32 +159,53 @@ priv fn surface_bar_drop(mut b: SurfaceBarState) {
     b.landing = .None
     b.grip = false
     b.run = .None
+    b.tries = 0
+    b.told = false
 }
 
-/// The show took no order: it holds whatever it holds.
-priv fn surface_bar_refused(mut b: SurfaceBarState) {
-    if !b.grip { return }
+/// The show took no start, so there is nothing to hold. Any other order is
+/// repeated for as long as the show still has the T-bar where this fader put
+/// it: a refusal can be over in a moment, and the picture must not stay mixed.
+priv fn surface_bar_refused(mut b: SurfaceBarState, change: SurfaceBarChange) {
+    if !b.grip || !(change is .Start(_)) { return }
     b.landing = .None
     surface_bar_drop(mut b)
+}
+
+/// What the operator can see from now on.
+priv fn surface_bar_saw(mut b: SurfaceBarState, mix: SurfaceBar) {
+    if b.shown is .Some(old) && old == mix.preview { return }
+    b.shown = .Some(mix.preview.clone())
 }
 
 /// Another show: nothing that was begun in the last one goes on.
 priv fn surface_bar_reset(mut b: SurfaceBarState, top: u16) {
     let raw = b.raw
+    let shown = b.shown.clone()
     let home: Option<bool> = if raw is .Some(at) { surface_bar_end(at, top) } else { .None }
-    b = SurfaceBarState { raw, seen: raw, home, ready: home.is_some() }
+    b = SurfaceBarState { raw, seen: raw, home, ready: home.is_some(), shown }
 }
 
 /// The first position of a connection tells where the fader lay before: one
 /// close to an end comes from there, because a fader at rest sends nothing.
-priv fn surface_bar_heard(mut b: SurfaceBarState, raw: u16, top: u16) {
-    if b.raw.is_none() {
+priv fn surface_bar_heard(mut b: SurfaceBarState, raw: u16, top: u16, now_ms: u64) {
+    let lay: Option<bool> = .None
+    if b.raw is .Some(old) { lay = surface_bar_end(old, top) } else {
         let near = 3 * surface_bar_zone(top)
         if raw <= near || raw >= top - near {
-            b.home = .Some(raw > near)
+            lay = .Some(raw > near)
+            b.home = lay
             b.ready = true
         }
     }
+    // Only from the end that the next pull counts from. At the other one the
+    // fader ends a pull, and moving back from there does not make it anew.
+    let from = if b.landing.is_some() { b.landing } else { b.home }
+    if lay.is_some() && lay == from && surface_bar_end(raw, top) != lay {
+        b.aim = b.shown.clone()
+        b.left_ms = now_ms
+    }
+    b.moved_ms = now_ms
     b.raw = .Some(raw)
 }
 
@@ -169,10 +217,28 @@ priv fn surface_bar_ours(b: SurfaceBarState, held: SurfaceHeldBar) -> bool {
 }
 
 /// The fader's place becomes the T-bar's. At an end this repeats until the
-/// T-bar is gone, so an order that got lost does not leave it hanging.
-priv fn surface_bar_follow(mut b: SurfaceBarState, raw: u16, top: u16, position: u16) -> Vec<SurfaceBarChange> {
+/// T-bar is gone, so an order that was refused or got lost does not leave it
+/// hanging. Each repeat waits longer than the last.
+priv fn surface_bar_follow(mut b: SurfaceBarState, raw: u16, top: u16, position: u16, now_ms: u64) -> Vec<SurfaceBarChange> {
     let home = b.home ?? false
     let at = surface_bar_progress(raw, top, home)
+    let end = surface_bar_end(raw, top).is_some()
+    // The show has not done what it was asked last.
+    if b.tries > 0 && (b.landing.is_some() || position != b.sent) && (end || at != position) {
+        if end && !b.told && now_ms.saturating_sub(b.since_ms) >= SURFACE_BAR_NOTICE_MS {
+            b.told = true
+            b.unended = true
+        }
+        if now_ms < b.again_ms { return [] }
+        let wait = 50u64 << std.num.min<u64>(b.tries - 1, 5)
+        b.again_ms = now_ms.saturating_add(std.num.min(wait, SURFACE_BAR_AGAIN_MS))
+        b.tries += 1
+    } else {
+        b.told = false
+        b.since_ms = now_ms
+        b.again_ms = now_ms
+        b.tries = 1
+    }
     b.landing = .None
     b.before = position
     b.sent = position
@@ -184,39 +250,51 @@ priv fn surface_bar_follow(mut b: SurfaceBarState, raw: u16, top: u16, position:
         b.landing = .Some(!home)
         return [SurfaceBarChange.Commit]
     }
-    if at == position { return [] }
+    if at == position {
+        b.tries = 0
+        return []
+    }
     b.sent = at
     [SurfaceBarChange.Move(at)]
 }
 
 /// A T-bar is held that this fader does not move: it takes hold when it passes
-/// the place where that T-bar stands, and only then.
-priv fn surface_bar_meet(mut b: SurfaceBarState, before: Option<u16>, raw: u16, top: u16, held: SurfaceHeldBar) -> Vec<SurfaceBarChange> {
+/// the place where that T-bar stands, and only then. `fresh`: the last frame
+/// showed the same transition, and the movement did not wait too long.
+priv fn surface_bar_meet(mut b: SurfaceBarState, before: Option<u16>, raw: u16, top: u16, held: SurfaceHeldBar, fresh: bool, now_ms: u64) -> Vec<SurfaceBarChange> {
     if before == .Some(raw) { return [] }
     let home = b.home ?? false
     let end = surface_bar_end(raw, top)
     let at = surface_bar_place(held.position, top, home)
     let passed = surface_near(raw, at, top) || (before is .Some(old) && ((old <= at && raw >= at) || (old >= at && raw <= at)))
     // Lying at home it must not cancel what somebody else has just begun.
-    if !passed || end == .Some(home) {
+    let lies = end == .Some(home) && (if before is .Some(old) { surface_bar_end(old, top) == end } else { true })
+    if !passed || lies || !fresh {
+        if passed && !lies { b.dropped = true }
         b.ready = end.is_some()
         if end.is_some() { b.home = end }
         return []
     }
     b.grip = true
     b.run = .Some(held.run.clone())
-    surface_bar_follow(mut b, raw, top, held.position)
+    surface_bar_follow(mut b, raw, top, held.position, now_ms)
 }
 
-priv fn surface_bar_leave(mut b: SurfaceBarState, raw: u16, top: u16, busy: bool, effect: SurfaceEffect) -> Vec<SurfaceBarChange> {
+priv fn surface_bar_leave(mut b: SurfaceBarState, raw: u16, top: u16, mix: SurfaceBar, effect: SurfaceEffect, now_ms: u64, late: bool) -> Vec<SurfaceBarChange> {
     let end = surface_bar_end(raw, top)
-    if b.ready && !busy && b.home is .Some(home) && end != .Some(home) {
-        b.grip = true
-        b.run = .None
-        // A fast pull starts and moves, or starts and takes, in one frame.
-        let out: Vec<SurfaceBarChange> = [SurfaceBarChange.Start(effect)]
-        for change in surface_bar_follow(mut b, raw, top, 0) { out.push(change) }
-        return out
+    if b.ready && !mix.busy && b.home is .Some(home) && end != .Some(home) {
+        let meant = b.aim is .Some(aim) && aim == mix.preview
+        if meant && !late && now_ms.saturating_sub(b.left_ms) <= SURFACE_PRESS_MS {
+            b.grip = true
+            b.run = .None
+            b.tries = 0
+            // A fast pull starts and moves, or starts and takes, in one frame.
+            let out: Vec<SurfaceBarChange> = [SurfaceBarChange.Start(effect)]
+            for change in surface_bar_follow(mut b, raw, top, 0, now_ms) { out.push(change) }
+            return out
+        }
+        // Nobody has looked at what would go on air. It starts from an end again.
+        b.dropped = true
     }
     b.ready = end.is_some()
     if end.is_some() { b.home = end }
@@ -224,7 +302,11 @@ priv fn surface_bar_leave(mut b: SurfaceBarState, raw: u16, top: u16, busy: bool
 }
 
 /// What the fader does to its mix at this frame.
-priv fn surface_bar_turn(mut b: SurfaceBarState, row: SurfaceBarRow, view: SurfaceView) -> Vec<SurfaceBarChange> {
+priv fn surface_bar_turn(mut b: SurfaceBarState, row: SurfaceBarRow, view: SurfaceView, now_ms: u64, late: bool) -> Vec<SurfaceBarChange> {
+    let now_held: Option<str> = .None
+    if view.bar(row.mix) is .Some(mix) && mix.held is .Some(held) { now_held = .Some(held.run.clone()) }
+    let known = now_held.is_some() && b.met == now_held
+    b.met = now_held
     let .Some(raw) = b.raw else { return [] }
     let before = b.seen
     b.seen = .Some(raw)
@@ -236,10 +318,13 @@ priv fn surface_bar_turn(mut b: SurfaceBarState, row: SurfaceBarRow, view: Surfa
     if b.grip {
         if mix.held is .Some(held) && surface_bar_ours(b, held) {
             b.run = .Some(held.run.clone())
-            return surface_bar_follow(mut b, raw, top, held.position)
+            return surface_bar_follow(mut b, raw, top, held.position, now_ms)
         }
         surface_bar_drop(mut b)
     }
-    if mix.held is .Some(held) { return surface_bar_meet(mut b, before, raw, top, held) }
-    surface_bar_leave(mut b, raw, top, mix.busy, row.effect)
+    if mix.held is .Some(held) {
+        let fresh = known && !late && now_ms.saturating_sub(b.moved_ms) <= SURFACE_PRESS_MS
+        return surface_bar_meet(mut b, before, raw, top, held, fresh, now_ms)
+    }
+    surface_bar_leave(mut b, raw, top, mix, row.effect, now_ms, late)
 }

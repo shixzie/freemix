@@ -80,6 +80,8 @@ priv fn guide_live_phrases() -> Vec<(str, str)> {
         ("Save a clip in this slot before firing.", "Guarda un clip antes de lanzar."), ("Save or reload the edited slot before firing.", "Guarda o recarga los cambios antes de lanzar."),
         ("Choose a duration of 1 to 3600 frames.", "Elige una duración de 1 a 3600 fotogramas."), ("Select at least one target mix.", "Marca al menos una mezcla."),
         ("Enable preload and save this slot before firing.", "Activa la precarga y guarda antes de lanzar."), ("Wait for this Stinger slot to be ready.", "Espera a que la cortinilla esté lista."),
+        ("This Stinger is still loading.", "La cortinilla aún se está cargando."), ("There is no memory free for this Stinger.", "No hay memoria libre para la cortinilla."),
+        ("This Stinger's clip could not be loaded.", "No se pudo cargar el clip de la cortinilla."),
         ("The Stinger cut point exceeds this duration.", "El corte de la cortinilla supera esta duración."), ("Configure this Stinger slot first.", "Configura antes esta cortinilla."),
         ("Main needs an idle Preview bus for this Stinger.", "La mezcla principal necesita un Previo libre."), ("Mix {n} needs an idle Preview bus for this Stinger.", "La mezcla {n} necesita un Previo libre."),
         ("The playlist is not running.", "La lista no está en marcha."), ("The playlist is already running.", "La lista ya está en marcha."),

@@ -2121,6 +2121,10 @@ msgctxt "cli.ee9d7491d1ba"
 msgid "brightness is that of a Stream Deck, whose program freemix-surface-streamdeck stands beside freemixd."
 msgstr "brightness هو سطوع Stream Deck، وبرنامجه freemix-surface-streamdeck موجود بجانب freemixd."
 
+msgctxt "cli.d81a752d8465"
+msgid "A fader is a T-bar with the target tbar.EFFECT, or tbar.EFFECT.MIX for mix 2 to 16, on a device with the operator role. EFFECT is fade, alpha_fade, wipe, vertical_wipe, slide, vertical_slide, zoom, fly, fly_rotate, cube, cube_zoom, cross_zoom or merge."
+msgstr "يعمل المنزلق ذراعَ T-bar مع الهدف tbar.EFFECT، أو tbar.EFFECT.MIX للمزيج من 2 إلى 16، على جهاز دوره operator. قيمة EFFECT هي fade أو alpha_fade أو wipe أو vertical_wipe أو slide أو vertical_slide أو zoom أو fly أو fly_rotate أو cube أو cube_zoom أو cross_zoom أو merge."
+
 msgctxt "cli.3e48f9defacb"
 msgid "KIND is fader, button, lamp, encoder, wheel, pad or screen. A profile replaces the device with this ID."
 msgstr "قيمة KIND هي fader أو button أو lamp أو encoder أو wheel أو pad أو screen. يستبدل الملف التعريفي الجهاز بهذا المعرّف."
@@ -4300,6 +4304,22 @@ msgstr "مباشر"
 msgctxt "web.dc380888c4e2"
 msgid "Loading"
 msgstr "جارٍ التحميل"
+
+msgctxt "web.bd39fcf6ce8d"
+msgid "No memory free"
+msgstr "لا ذاكرة متاحة"
+
+msgctxt "web.9b41ba20b8a3"
+msgid "Not loaded"
+msgstr "غير محمَّل"
+
+msgctxt "web.44c6277bb469"
+msgid "source unavailable"
+msgstr "المصدر غير متاح"
+
+msgctxt "web.8812185eb97c"
+msgid "Cannot be loaded"
+msgstr "يتعذّر تحميله"
 
 msgctxt "web.80e8dd1a5a05.f277c8"
 msgid "Recording"
@@ -6517,6 +6537,18 @@ msgctxt "web.1a7763262bfa"
 msgid "This Stinger is still loading, or its file is missing."
 msgstr "ما زال هذا الستينغر قيد التحميل، أو ملفه مفقود."
 
+msgctxt "web.5bc376a61438"
+msgid "This Stinger is still loading."
+msgstr "ما زال هذا الستينغر قيد التحميل."
+
+msgctxt "web.0d28abe74095"
+msgid "There is no memory free for this Stinger."
+msgstr "لا توجد ذاكرة متاحة لهذا الستينغر."
+
+msgctxt "web.c94b64c2d1b7"
+msgid "This Stinger’s clip could not be loaded."
+msgstr "تعذّر تحميل مقطع هذا الستينغر."
+
 msgctxt "web.19f4f1afec90"
 msgid "The duration is shorter than this Stinger’s cut point."
 msgstr "المدة أقصر من نقطة القطع في هذا الستينغر."
@@ -6576,6 +6608,66 @@ msgstr "ما زالت قائمة التشغيل قيد التحميل."
 msgctxt "web.c9280f319c48"
 msgid "That mix needs a free Preview for this Stinger."
 msgstr "يحتاج ذلك المزيج إلى معاينة شاغرة لهذا الستينغر."
+
+msgctxt "web.eda671fbae9d"
+msgid "source missing"
+msgstr "المصدر مفقود"
+
+msgctxt "web.43ad51e7db43"
+msgid "source changed"
+msgstr "تغيّر المصدر"
+
+msgctxt "web.77bb6be15ce7"
+msgid "unsupported format"
+msgstr "تنسيق غير مدعوم"
+
+msgctxt "web.6722d8524fa8"
+msgid "cannot decode"
+msgstr "يتعذّر فك الترميز"
+
+msgctxt "web.a3b1e6959f2d"
+msgid "media tool missing"
+msgstr "أداة الوسائط مفقودة"
+
+msgctxt "web.93b11aa8f202"
+msgid "device unavailable"
+msgstr "الجهاز غير متاح"
+
+msgctxt "web.aad5249be2c8"
+msgid "network unavailable"
+msgstr "الشبكة غير متاحة"
+
+msgctxt "web.f492db0242ff"
+msgid "title file not read; start the server with --native-media"
+msgstr "لم يُقرأ ملف العنوان. شغّل الخادم مع --native-media"
+
+msgctxt "web.3dfce12e914a"
+msgid "Clip too long"
+msgstr "المقطع أطول من اللازم"
+
+msgctxt "web.f52edea4c267"
+msgid "File missing"
+msgstr "الملف مفقود"
+
+msgctxt "web.1c50fcfb6367"
+msgid "Input refused"
+msgstr "رُفض المدخل"
+
+msgctxt "web.03e133879837"
+msgid "Format not supported"
+msgstr "التنسيق غير مدعوم"
+
+msgctxt "web.a57d8f3977f1"
+msgid "No pictures in the clip"
+msgstr "لا صور في المقطع"
+
+msgctxt "web.4267cfdeb239"
+msgid "File damaged"
+msgstr "الملف تالف"
+
+msgctxt "web.7bb841888f37"
+msgid "File changed"
+msgstr "تغيّر الملف"
 
 msgctxt "web.6e293a8c009e"
 msgid "Waiting"
@@ -8045,6 +8137,34 @@ msgctxt "web.6a03885c2bd8"
 msgid "This title's file is read only when the server runs with --native-media."
 msgstr "لا يُقرأ ملف هذا العنوان إلا عندما يعمل الخادم مع --native-media."
 
+msgctxt "web.d1b918440734"
+msgid "The source's server refuses the login."
+msgstr "يرفض خادم المصدر بيانات تسجيل الدخول."
+
+msgctxt "web.ef69f2972369"
+msgid "The certificate of the source's server is not trusted."
+msgstr "شهادة خادم المصدر غير موثوقة."
+
+msgctxt "web.c611758a6379"
+msgid "The source cannot be reached over the network."
+msgstr "لا يمكن الوصول إلى المصدر عبر الشبكة."
+
+msgctxt "web.049c811972a0"
+msgid "The source was not found."
+msgstr "لم يُعثر على المصدر."
+
+msgctxt "web.a98ec4557a3f"
+msgid "The source's format is not supported."
+msgstr "تنسيق المصدر غير مدعوم."
+
+msgctxt "web.915a7fcae721"
+msgid "The server lacks a media tool that this source needs."
+msgstr "تنقص الخادمَ أداة وسائط يحتاج إليها هذا المصدر."
+
+msgctxt "web.4def3c551e2a"
+msgid "The device is not connected or cannot be opened."
+msgstr "الجهاز غير متصل أو لا يمكن فتحه."
+
 msgctxt "cli.50b8dba16784"
 msgid "output-ceiling needs an output and its limit"
 msgstr "يحتاج output-ceiling إلى مخرج وحدّه"
@@ -9364,6 +9484,14 @@ msgstr "غير مؤكد"
 msgctxt "web.d5e6a754c78c"
 msgid "This stream differs from what the service publishes."
 msgstr "يختلف هذا البث عما تنشره الخدمة."
+
+msgctxt "studio.bf2b19e8e9f4"
+msgid "the server refuses the login"
+msgstr "يرفض الخادم بيانات تسجيل الدخول"
+
+msgctxt "studio.61c8505ad1ca"
+msgid "the server's certificate is not trusted"
+msgstr "شهادة الخادم غير موثوقة"
 
 msgctxt "studio.7fe29b992c67"
 msgid "The server did not accept the connection. Check the address and that the event is open there."
@@ -19360,6 +19488,22 @@ msgstr "العودة إلى البث المباشر"
 msgctxt "studio.80b509b55f80"
 msgid "Fades this mix back from black."
 msgstr "يعيد هذا المزيج تدريجيًا من الأسود."
+
+msgctxt "studio.66cccf8c7aad"
+msgid "T-bar of mix {value}: {label}"
+msgstr "ذراع T-bar للمزيج {value}: {label}"
+
+msgctxt "studio.074e2599db8c"
+msgid "T-bar: {label}"
+msgstr "ذراع T-bar: {label}"
+
+msgctxt "studio.efad7d2b80eb"
+msgid "Set access to ‘{access}’ first."
+msgstr "اختر أولًا صلاحية «{access}»."
+
+msgctxt "studio.e5c9bd6d8a39"
+msgid "Use shortcut.3, bus.2, tbar.wipe, tbar.fade.2 for mix 2, or visual.scene.layer.key.index.millionths. Leave blank to use the menu."
+msgstr "استخدم shortcut.3 أو bus.2 أو tbar.wipe أو tbar.fade.2 للمزيج 2 أو visual.scene.layer.key.index.millionths. اتركه فارغًا لاستخدام القائمة."
 
 msgctxt "studio.742afd36a988"
 msgid "Start T-bar"
