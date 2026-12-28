@@ -110,15 +110,20 @@ def ink(a):
     return min(xs), min(ys), max(xs) + 1, max(ys) + 1
 
 
+# What one title may differ from the same words typed by hand: of 255, and the share of pixels off by over 40.
+MEAN, LOUD = 0.3, 0.002
+
+
 def judge(shots, pairs):
     worst, nearest = (0.0, 0.0), 255.0
     for fed, typed in pairs:
         box = ink(shots[typed])
         if box is None: fail("Program is empty where twin %d should be" % typed)
         mean, loud = data_daemon.differ(shots[fed], shots[typed], box); worst = max(worst[0], mean), max(worst[1], loud)
-        if mean > 0.6 or loud > 0.004: fail("moment %d of title %d is not its twin %d: mean %.2f, %.2f%% loud, in %r" % (fed, fed % 1000, typed, mean, 100 * loud, box))
-        nearest = min([nearest] + [data_daemon.differ(shots[fed], shots[other], box)[0] for _, other in pairs if other != typed])
-    if nearest < 2 * max(worst[0], 0.2): fail("the judge cannot tell titles apart (%.2f against %.2f)" % (nearest, worst[0]))
+        if mean > MEAN or loud > LOUD: fail("moment %d of title %d is not its twin %d: mean %.2f, %.2f%% loud, in %r" % (fed, fed % 1000, typed, mean, 100 * loud, box))
+        for other in {o for _, o in pairs if o != typed}:
+            far, wild = data_daemon.differ(shots[fed], shots[other], box); nearest = min(nearest, far)
+            if far <= MEAN and wild <= LOUD: fail("the judge cannot tell twin %d from twin %d: mean %.2f, %.2f%% loud" % (other, typed, far, 100 * wild))
     passed("on Program: %d moments of %d titles filled by files match the ones typed by hand (mean difference at most %.2f of 255, %.2f%% of pixels off by over 40; any other title differs by at least %.2f)"
            % (len(pairs), len(CASES), worst[0], 100 * worst[1], nearest))
 
