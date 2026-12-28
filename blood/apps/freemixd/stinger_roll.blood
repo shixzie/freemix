@@ -264,6 +264,7 @@ priv fn empty_clip(mut pool: StingerPool, mut video: freemix.live_video.Cache, i
     let input = pool.loads[index].input
     close_clip_reader(mut pool.loads[index])
     pool.loads[index].frames = []
+    pool.loads[index].needs = 0
     retire_passes(mut pool.loads[index], mut pool.roll)
     video.drop_stinger(input)
     for i in 0..pool.tracks.len() {

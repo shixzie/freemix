@@ -19,6 +19,13 @@ A missing last clip must leave every previous voice in that column intact.
 Choose another clip or stop the layer to end a voice. A hold release uses the
 press ID so it cannot stop a newer press.
 
+A pad plays a movie only when the whole of it is in memory. The clips of
+the pads and the Stinger slots share eight places and 800 MiB, about 100
+pictures at 1080p in all. A Stinger needs only its first pictures there and
+always comes first: it takes the place of the last pad's clip that is not
+playing. A pad without room shows `Capacity`. It loads by itself when
+another clip leaves and there is enough room.
+
 This example uses input 4 as the deck, inputs 1 and 2 as material, and the
 first two layers. Choose the deck as Preview before taking it to Program.
 

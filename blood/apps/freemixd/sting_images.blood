@@ -18,6 +18,8 @@ priv struct StingImageLoad {
     /// A slice is queued or running.
     out: bool = false
     reserved: u64 = 0
+    /// As `StingerLoad.needs`.
+    needs: u64 = 0
     report: StingerBuffer
 }
 
@@ -68,15 +70,6 @@ priv fn refused_sting_images(live: MediaState, show: freemix.engine.ShowState) -
     move out
 }
 
-priv fn sting_image_wanted(show: freemix.engine.ShowState, input: freemix.types.InputId) -> bool {
-    for slot in show.switcher.stingers {
-        if slot.descriptor is .Some(d) && d.preload && freemix.live_video.open_source(show, d.media_input) == .Some(input) {
-            return true
-        }
-    }
-    false
-}
-
 /// Whether the clip still is the one these settings ask for.
 priv fn sting_image_current(load: StingImageLoad, show: freemix.engine.ShowState) -> bool {
     sting_image_source(show, load.ticket.input) is .Some(found) &&
@@ -103,6 +96,7 @@ priv fn reserve_sting_image(mut pool: StingerPool, mut held: u64, bytes: u64) ->
 priv fn fail_sting_image(mut load: StingImageLoad, mut pool: StingerPool, fault: str) needs { freemix.live_source.Sources } {
     let _ = reserve_sting_image(mut pool, mut load.reserved, 0)
     load.clip = .None
+    load.needs = 0
     load.report = StingerBuffer { input: load.ticket.input.value, generation: load.report.generation
         state: "failed", fault: .Some(fault.clone()) }
 }
@@ -146,6 +140,7 @@ priv fn retry_sting_image(mut images: StingImages, mut pool: StingerPool, named:
     for load in mut images.loads {
         if load.ticket.input.value != input || load.report.state != "failed" { continue }
         pool.generation = pool.generation.wrapping_add(1)
+        load.needs = 0
         load.report = StingerBuffer { input, generation: pool.generation }
     }
 }
@@ -170,7 +165,7 @@ priv fn reconcile_sting_images(mut images: StingImages, mut pool: StingerPool, m
     needs { TimedImageQueue, freemix.live_source.Sources } {
     let i = 0u64
     while i < images.loads.len() {
-        let keep = sting_image_wanted(show, images.loads[i].ticket.input) && sting_image_current(images.loads[i], show)
+        let keep = stinger_uses(show, images.loads[i].ticket.input) && sting_image_current(images.loads[i], show)
         if keep { i += 1 } else { retire_sting_image(mut images, mut pool, mut video, i) }
     }
     for slot in show.switcher.stingers {
@@ -256,6 +251,7 @@ priv fn take_sting_slice(mut images: StingImages, mut pool: StingerPool, ticket:
                 let .Some(size) = work.size() else { return .None }
                 if !reserve_sting_image(mut pool, mut load.reserved, size.bytes + size.scratch) {
                     fail_sting_image(mut load, mut pool, "Capacity")
+                    load.needs = std.num.max(size.bytes + size.scratch, stinger_room(pool.bytes) + 1)
                     return .None
                 }
                 load.report.bytes = load.reserved
@@ -284,7 +280,9 @@ priv fn finish_sting_image(mut images: StingImages, mut pool: StingerPool, input
     needs { freemix.live_source.Sources } {
     for load in mut images.loads {
         if load.ticket.input != input || load.report.state != "loading" { continue }
-        if installed { load.report.state = "ready" } else { fail_sting_image(mut load, mut pool, "Capacity") }
+        if installed { load.report.state = "ready"; return }
+        fail_sting_image(mut load, mut pool, "Capacity")
+        load.needs = stinger_room(pool.bytes) + 1
         return
     }
 }

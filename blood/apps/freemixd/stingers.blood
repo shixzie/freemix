@@ -23,6 +23,8 @@ priv struct StingerLoad {
     whole: bool = false
     /// A failed full read must leave a working paged stinger available.
     grid_blocked: Option<freemix.types.ClipReason> = .None
+    /// Free bytes to wait for after a refusal for lack of room, else 0. See stinger_room.blood.
+    needs: u64 = 0
     input: freemix.types.InputId
     owner: u64 = 0
     uri: str
@@ -51,6 +53,8 @@ priv struct StingerPool {
     bytes: u64 = 0
     generation: u64 = 0
     roll: StingerRoll = StingerRoll {}
+    /// A pad lost its clip since the grid was last settled.
+    recalled: bool = false
 }
 
 priv fn frame_authority(core: freemix.control.ControlCore, live: MediaState) -> std.sync.Mutex<freemix.control.ControlCore> {
@@ -127,12 +131,7 @@ priv fn requested_movie(show: freemix.engine.ShowState, input: freemix.types.Inp
     let .Some(settings) = show.inputs[row].playback else { return .None }
     if settings.is_growing() || show.media_list_index(input).is_some() { return .None }
     if show.clip_grid is .Some(g) && g.setup.uses(input.value) { return .Some(freemix.engine.stinger_settings(settings)) }
-    for slot in show.switcher.stingers {
-        if slot.descriptor is .Some(d) && d.preload && freemix.live_video.open_source(show, d.media_input) == .Some(input) {
-            return .Some(freemix.engine.stinger_settings(settings))
-        }
-    }
-    .None
+    if stinger_uses(show, input) { .Some(freemix.engine.stinger_settings(settings)) } else { .None }
 }
 
 priv fn close_clip_reader(mut clip: StingerLoad) needs { freemix.live_source.Sources } {
@@ -159,8 +158,8 @@ priv fn retry_stinger(mut pool: StingerPool, named: u64) {
     }
     for clip in mut pool.loads {
         if clip.input.value != input || clip.report.state != "failed" { continue }
-        pool.generation = pool.generation.wrapping_add(1)
-        clip.report = StingerBuffer { input, generation: pool.generation }
+        // The slot that asks can page, whatever a pad wanted before.
+        queue_clip(mut clip, mut pool.generation, false)
     }
 }
 
@@ -196,7 +195,8 @@ priv fn stage_preload(mut pool: StingerPool, show: freemix.engine.ShowState, inp
     let .Some(settings) = requested_movie(show, input) else { return }
     let .Some(row) = show.input_index(input) else { return }
     let .Media { asset_uri } = show.inputs[row].source else { return }
-    let whole = show.clip_grid is .Some(grid) && grid.setup.uses(input.value)
+    // A Stinger is ready from its first pictures. `prepare_grid_read` completes them for a pad if there is room.
+    let whole = show.clip_grid is .Some(grid) && grid.setup.uses(input.value) && !stinger_uses(show, input)
     pool.generation = pool.generation.wrapping_add(1)
     let generation = pool.generation
     pool.loads.push(StingerLoad { input, whole, owner: show.inputs[row].generation, uri: asset_uri.clone(), settings, rate: show.frame_rate,
@@ -224,7 +224,7 @@ priv fn release_old_preloads(mut live: MediaState, show: freemix.engine.ShowStat
 
 /// Stage at most one additional FFmpeg reader at a time. There is no
 /// synchronous probe, seek, wait or decode in the frame callback.
-priv fn reconcile_stingers(mut live: MediaState, show: freemix.engine.ShowState) needs { freemix.live_source.Sources, std.sys.Fs } {
+priv fn reconcile_stingers(mut live: MediaState, show: freemix.engine.ShowState) needs { freemix.live_source.Sources, StingerPasses, std.sys.Fs } {
     // `reconcile_sting_images` follows and cannot see the roster.
     live.sting_images.refused = refused_sting_images(live, show)
     release_old_preloads(mut live, show)
@@ -234,24 +234,27 @@ priv fn reconcile_stingers(mut live: MediaState, show: freemix.engine.ShowState)
         let .Some(input) = freemix.live_video.open_source(show, desc.media_input) else { continue }
         stage_preload(mut live.stingers, show, input)
     }
+    make_stinger_room(mut live, show)
     if show.clip_grid is .Some(grid) {
         for pad in grid.setup.pads {
-            if live.stingers.loads.len() >= 8 { break }
+            if clip_places(live) >= freemix.live_video.STINGER_PLACES { break }
             stage_preload(mut live.stingers, show, freemix.types.InputId { value: pad.input })
         }
     }
     if (live.stingers.loads.any { clip => clip.reader.is_some() }) { return }
-    for clip in mut live.stingers.loads {
-        if clip.report.state != "queued" { continue }
-        if (live.inactive_inputs.any { item => item.input == clip.input.value && item.state == "preparing" }) { continue }
-        match (try open_stinger(show, live.feeds, mut clip)) {
+    if next_stinger_load(live, show) is .Some(i) {
+        match (try open_stinger(show, live.feeds, mut live.stingers.loads[i])) {
             .Ok(id) => {
-                clip.reader = .Some(id)
-                clip.report.state = "loading"
+                live.stingers.loads[i].reader = .Some(id)
+                live.stingers.loads[i].report.state = "loading"
             }
             .Err(error) => {
-                clip.report.state = "failed"
-                clip.report.fault = .Some(std.text.show(error))
+                live.stingers.loads[i].report.state = "failed"
+                live.stingers.loads[i].report.fault = .Some(std.text.show(error))
+                // The reader's own queue did not fit beside the clips.
+                if error == .Capacity && freemix.live_source.Sources.list().len() < freemix.live_source.MAX_SOURCES {
+                    live.stingers.loads[i].needs = stinger_room(live.stingers.bytes) + 1
+                }
             }
         }
         return
@@ -275,10 +278,17 @@ priv fn keep_stinger_frame(mut clip: StingerLoad, mut bytes: u64, move frame: fr
     // With a worker to bring them again, later pictures of a long clip are only counted.
     let kept = clip.whole || clip.frames.len() < stinger_head_places(clip.frame_bytes, clip.rate) || !StingerPasses.working()
     let charge = sound.len() * 4 + if kept { frame.data.len() } else { 0 }
-    if clip.report.frames >= 3600 || bytes + charge > freemix.live_video.STINGER_PICTURE_LIMIT {
+    if clip.report.frames >= 3600 {
+        // No room is enough for this one.
+        clip.needs = std.u64.MAX
         fail freemix.live_source.SourceError.Capacity
     }
-    freemix.live_source.Sources.reserve_stinger_bytes(bytes + charge)?
+    if bytes + charge > freemix.live_video.STINGER_PICTURE_LIMIT ||
+        (try freemix.live_source.Sources.reserve_stinger_bytes(bytes + charge)).is_err() {
+        // The inputs' queues share the second limit. More room among the clips is all that can be waited for here.
+        clip.needs = std.num.max(clip.report.bytes + charge, stinger_room(bytes - clip.report.bytes) + 1)
+        fail freemix.live_source.SourceError.Capacity
+    }
     bytes += charge
     clip.report.bytes += charge
     clip.report.frames += 1
@@ -359,6 +369,11 @@ priv fn pump_stingers(mut pool: StingerPool, mut video: freemix.live_video.Cache
         }
         pool.bytes -= clip.report.bytes
         let _ = try freemix.live_source.Sources.reserve_stinger_bytes(pool.bytes)
+        // The clips of image sequences can take the last place while this one is read.
+        if result is .Ok(true) && video.stinger_count() >= freemix.live_video.STINGER_PLACES {
+            fault = .Capacity
+            clip.needs = stinger_room(pool.bytes) + 1
+        }
         clip.frames = []
         clip.samples = []
         clip.report = StingerBuffer { input: clip.input.value, generation: clip.report.generation,
