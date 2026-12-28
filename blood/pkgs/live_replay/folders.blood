@@ -49,8 +49,11 @@ priv const PICTURE_LATE_NS: u64 = 400_000_000
 /// A folder hangs when it is at one thing this long. With half of the camera's queue full `PICTURE_LATE_NS` is enough.
 priv const FOLDER_HANGS_NS: u64 = 3_000_000_000
 priv const FOLDER_LOOK_NS: u64 = 1_000_000_000
-/// So long the end waits for folders that still take pictures.
+/// So long the end waits for folders that still take pictures, and then for files that are to go from all of them.
 priv const DRAIN_MOST_NS: u64 = 2_000_000_000
+priv const DELETE_MOST_NS: u64 = 1_000_000_000
+/// How often the worker looks for new pictures while a folder works. It is there at once when that is done.
+priv const FOLDER_WORKS_NS: u64 = 1_000_000
 
 priv const HANG_TEXT: str = "its replay disk does not answer. It is recorded again as soon as the disk does"
 
@@ -302,14 +305,29 @@ priv fn serve_item(mut w: Worker, move item: Item, now_ns: u64)
     }
 }
 
-/// How long the worker may rest. Nothing wakes it when a thread is done, so it looks.
+/// How long the worker may rest.
 priv fn folders_rest(w: Worker) -> u64 {
     let rest: u64 = 50_000_000
     for o in w.own {
         if o.work.is_none() { continue }
-        rest = std.num.min<u64>(rest, if o.hung || o.work == .Some(.Read) { 5_000_000 } else { 1_000_000 })
+        rest = std.num.min<u64>(rest, if o.hung || o.work == .Some(.Read) { 5_000_000 } else { FOLDER_WORKS_NS })
     }
     rest
+}
+
+/// Rests until there is something to do. A new picture or action does not wake the worker while it waits for a folder, but
+/// is seen a millisecond later at most.
+priv fn rest_beside(w: Worker, most_ns: u64) needs { ReplayFeed, CameraLanes } {
+    let rest = folders_rest(w)
+    if rest > FOLDER_WORKS_NS { return ReplayFeed.rest(std.num.min<u64>(most_ns, rest)) }
+    let _ = CameraLanes.doze(false, std.num.min<u64>(most_ns, rest))
+}
+
+/// An export gives way when a deck moves and a folder has used half of the time there is for reading from it.
+priv fn folders_spare(w: Worker) -> bool needs { CameraLanes } {
+    if !moves(w.decks.a) && !moves(w.decks.b) { return true }
+    for o in w.own { if CameraLanes.look(o.lane).spent >= LANE_READ_NS / 2 { return false } }
+    true
 }
 
 /// Whether some folder still takes pictures. One that is late is not waited for.
@@ -339,13 +357,14 @@ priv fn drain_queue(mut w: Worker)
             }
         }
         if now >= most + FOLDER_HANGS_NS || !folders_go_on(w, now, false) { return }
-        ReplayFeed.rest(1_000_000)
+        let _ = CameraLanes.doze(false, FOLDER_WORKS_NS)
     }
 }
 
 /// The threads get nothing more. What is still to be done there is done as ever, by calls that wait, and what a folder is
 /// late with is left to the next mount.
-priv fn leave_folders(mut w: Worker) needs { ReplayFeed, CameraLanes, std.sys.Fs } {
+priv fn leave_folders(mut w: Worker) needs { ReplayFeed, CameraLanes, std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now() + DELETE_MOST_NS
     let own = std.mem.take(mut w.own)
     w.store.keep_apart(false)
     for o in own {
@@ -356,6 +375,7 @@ priv fn leave_folders(mut w: Worker) needs { ReplayFeed, CameraLanes, std.sys.Fs
             tell_stop(mut w, o.camera, .Hangs, "its replay disk does not answer, and the daemon ends without it")
             continue
         }
-        for r in o.removals { w.store.removal_done(r, r.run()) }
+        // The next mount takes what is left. The time belongs to the pictures that are not on the disk yet.
+        for r in o.removals { w.store.removal_done(r, std.sys.Clock.now() < until && r.run()) }
     }
 }

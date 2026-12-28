@@ -321,8 +321,12 @@ The replay worker takes the pictures of all replay cameras from one queue and a 
 `--replay-camera-dir` has two threads of its own, at most 16 (`camera_lanes.blood`): the worker hands one whole
 picture over and goes on, so a disk that is slow or hangs keeps only its own camera from being recorded. Its next
 pictures wait in the queue (60, and of the memory only its share) and are lost when that is full. What a deck, a monitor or an
-export reads from such a folder is waited for up to 400 ms in a second, and one turn of 25 ms while another camera's
-queue is half full. These threads are outside of the scope that holds the project: at the end the project closes
+export reads from such a folder is waited for up to 400 ms in a second, slow or not, and for all folders together only
+25 ms in a second once another camera's queue is half full. After that such reads fail until the next second, and the
+deck keeps its last picture. A call that nobody waited for to the end is not waited for again: the folder is refused
+to all others until that call is back. A folder counts as hanging after 3 s, or after 400 ms with its camera's queue
+half full. The price: a deck cued on a disk that begins to hang can hold up the other deck once for about 0.3 s.
+These threads are outside of the scope that holds the project: at the end the project closes
 first, the calls still on their way get 5 s, and then the daemon ends without them. Cameras without a folder of their
 own share `--replay-dir` with the library. If that disk hangs, all of them stop.
 

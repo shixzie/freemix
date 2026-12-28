@@ -620,7 +620,7 @@ priv fn take_turn_beside(mut w: Worker) -> u64
     tidy_when_idle(mut w, now)
     let busy = w.export is .Rendering { .. } || w.export is .Finishing { .. }
     let moved = false
-    if lanes_calm() && has_export(w) { moved = export_some(mut w) }
+    if lanes_calm() && folders_spare(w) && has_export(w) { moved = export_some(mut w) }
     report_view(mut w, now, false)
     if w.away { send_disk(mut w, now) }
     if taken == 32 || moved { return 0 }
@@ -716,7 +716,7 @@ priv fn serve_quad(c: LiveReplayConfig)
         if decode_turn(mut w, std.sys.Clock.now()) { rest = std.num.min<u64>(rest, 1_000_000) }
         if rest > 0 {
             freemix.live_sink.Sinks.collect()
-            ReplayFeed.rest(std.num.min<u64>(rest, folders_rest(w)))
+            rest_beside(w, rest)
         }
     }
     stop_decoding(mut w)

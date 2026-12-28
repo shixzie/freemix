@@ -13,16 +13,15 @@ namespace freemix.live_replay
 /// Threads of each camera folder. With the most that a launch can have, eight folders, that is 16.
 pub const LANES_OF_A_FOLDER: u64 = 2
 
-/// The time is counted in turns this long, and only from when the thread has begun the call, so that a machine with too
-/// much work does not make a disk look worse.
+/// The longest wait before it is asked again whether to wait on. It is also all that the worker waits in one second, for
+/// all folders together, once the queue of another camera is half full.
 priv const LANE_TURN_NS: u64 = 25_000_000
-/// So long the worker waits in one second for what it reads from one folder, and only while the queues of the other
-/// cameras are less than half full. That is all that a slow folder can take from them.
+/// So long the worker waits in one second for what it reads from one folder.
 priv const LANE_READ_NS: u64 = 400_000_000
 /// For what no picture waits for: all of the writer's calls, and everything before the first picture. A spinning disk
 /// that wakes up, or that takes seconds for a flush, does not hang.
 priv const LANE_LONG_NS: u64 = 10_000_000_000
-/// At the stop: for one call, for all calls on all folders together, and for each one after that.
+/// At the stop: for one call, for all calls on all folders together, and for all of one lane after that.
 priv const LANE_LAST_CALL_NS: u64 = 3_000_000_000
 priv const LANE_LAST_NS: u64 = 10_000_000_000
 priv const LANE_AFTER_LAST_NS: u64 = 500_000_000
@@ -80,8 +79,9 @@ priv struct LaneSlot {
     answer: Option<LaneAnswer> = .None
     /// Files that were given back during a call.
     closing: Vec<i32> = []
-    /// So long somebody has waited for this lane in this second.
+    /// So long somebody has waited for this lane in this second, and since the time for all was used up at the end.
     spent: u64 = 0
+    over: u64 = 0
 }
 
 priv struct LaneTable {
@@ -102,7 +102,12 @@ priv struct LaneLook {
     begun: bool = false
     /// The folder counts as hanging.
     hangs: bool = false
+    /// Whoever waited has gone on, and the call is not back.
+    left: bool = false
     spent: u64 = 0
+    over: u64 = 0
+    /// What the worker has waited for all folders in this second.
+    all: u64 = 0
     last: Option<u64> = .None
 }
 
@@ -193,8 +198,12 @@ priv fn lane_begins(mut t: LaneTable, lane: u64, later: bool) -> bool {
 
 priv fn lane_looks(t: LaneTable, lane: u64) -> LaneLook {
     if lane >= t.slots.len() { return LaneLook { hangs: true } }
+    let all: u64 = 0
+    for i in 0..t.hangs.len() { all += t.slots[i * LANES_OF_A_FOLDER].spent }
+    let slot = t.slots[lane]
     LaneLook {
-        busy: t.slots[lane].busy, begun: t.slots[lane].begun, hangs: t.closed || t.hangs[lane / 2], spent: t.slots[lane].spent, last: t.last
+        busy: slot.busy, begun: slot.begun, hangs: t.closed || t.hangs[lane / 2], left: slot.busy && slot.left, spent: slot.spent, over: slot.over
+        all, last: t.last
     }
 }
 
@@ -205,7 +214,9 @@ priv fn lanes_busy(t: LaneTable) -> Vec<u64> {
 }
 
 priv fn lane_spends(mut t: LaneTable, lane: u64, ns: u64) {
-    if lane < t.slots.len() { t.slots[lane].spent = t.slots[lane].spent.saturating_add(ns) }
+    if lane >= t.slots.len() { return }
+    t.slots[lane].spent = t.slots[lane].spent.saturating_add(ns)
+    if t.last == .Some(0) { t.slots[lane].over = t.slots[lane].over.saturating_add(ns) }
     if t.last is .Some(left) { t.last = .Some(left.saturating_sub(ns)) }
 }
 
@@ -464,57 +475,76 @@ priv fn lane_serves(move job: LaneJob) needs { CameraLanes, std.sys.Fs, freemix.
     std.rt.exit_blocking(place)
 }
 
-/// Whether to wait another turn, after so long. `patient` is for what the show does not wait for.
+/// How much longer the worker may wait for a folder in this second. That is all that slow folders can take from the
+/// other cameras, so it counts the time that has passed, whatever it was needed for.
+priv fn lane_left(look: LaneLook, calm: bool) -> u64 {
+    if calm { LANE_READ_NS.saturating_sub(look.spent) } else { LANE_TURN_NS.saturating_sub(look.all) }
+}
+
+/// Whether to wait for a call that has taken so long. `patient` is for what the show does not wait for.
 priv fn lane_goes_on(look: LaneLook, waited: u64, patient: bool, calm: bool) -> bool {
-    if look.hangs { return false }
-    if look.last is .Some(left) { return waited < if left > 0 { LANE_LAST_CALL_NS } else { LANE_AFTER_LAST_NS } }
-    if patient { return waited < LANE_LONG_NS }
-    calm && look.spent < LANE_READ_NS
+    // Somebody has waited in vain already, and nobody does so twice.
+    if look.hangs || look.left { return false }
+    if look.last is .Some(left) { return if left > 0 { waited < LANE_LAST_CALL_NS } else { look.over < LANE_AFTER_LAST_NS } }
+    if patient { waited < LANE_LONG_NS } else { lane_left(look, calm) > 0 }
+}
+
+priv fn lane_turn(look: LaneLook, patient: bool, calm: bool) -> u64 {
+    if patient || look.last.is_some() { LANE_TURN_NS } else { std.num.min<u64>(LANE_TURN_NS, lane_left(look, calm)) }
 }
 
 /// Has a lane do one call and waits for it as long as there is time.
-priv fn ask_lane(lane: u64, dir: str, move call: LaneCall) -> LaneAnswer needs { CameraLanes, ReplayFeed } {
+priv fn ask_lane(lane: u64, dir: str, move call: LaneCall) -> LaneAnswer needs { CameraLanes, ReplayFeed, std.sys.Clock } {
     let writer = lane % 2 == 1
     // While the store is opened and closed no picture waits.
     let patient = writer || !ReplayFeed.running()
     let late = std.sys.io(.TimedOut, dir)
-    // What it has taken from this second is gone, also for a call that would be quick.
-    let first = CameraLanes.look(lane)
-    if first.hangs || (!patient && first.spent >= LANE_READ_NS) { return .Failed(late) }
-    // A picture may be on its way there.
     let waited: u64 = 0
-    while CameraLanes.look(lane).busy {
-        if CameraLanes.doze(writer, LANE_TURN_NS) { continue }
-        waited += LANE_TURN_NS
-        CameraLanes.spend(lane, LANE_TURN_NS)
-        if !lane_goes_on(CameraLanes.look(lane), waited, patient, lanes_calm()) { return .Failed(give_way(lane, patient, move late)) }
+    while true {
+        let look = CameraLanes.look(lane)
+        let calm = lanes_calm()
+        if !lane_goes_on(look, waited, patient, calm) {
+            if waited > 0 { lane_was_late(lane) }
+            return .Failed(late)
+        }
+        if !look.busy { break }
+        // A picture is on its way there.
+        let began = std.sys.Clock.now()
+        let _ = CameraLanes.doze(writer, lane_turn(look, patient, calm))
+        waited += lane_paid(lane, began)
     }
     if !CameraLanes.begin(lane, LaneJob { lane, call: move call }) { return .Failed(late) }
+    // Until a thread has begun the call a machine with too much work is to blame, and not the disk.
     let rested: u64 = 0
     while true {
-        if CameraLanes.wait(lane, LANE_TURN_NS) is .Some(answer) { return move answer }
+        let began = std.sys.Clock.now()
+        let answer = CameraLanes.wait(lane, lane_turn(CameraLanes.look(lane), patient, lanes_calm()))
+        let took = lane_paid(lane, began)
+        if move answer is .Some(a) { return move a }
         let look = CameraLanes.look(lane)
-        if look.begun {
-            waited += LANE_TURN_NS
-            CameraLanes.spend(lane, LANE_TURN_NS)
-        } else { rested += LANE_TURN_NS }
-        if rested < LANE_LONG_NS && lane_goes_on(CameraLanes.look(lane), waited, patient, lanes_calm()) { continue }
+        if look.begun { waited += took } else { rested += took }
+        if rested < LANE_LONG_NS && lane_goes_on(look, waited, patient, lanes_calm()) { continue }
         // If it came back at the last moment, the next turn has the answer.
-        if CameraLanes.leave(lane) { return .Failed(give_way(lane, patient, move late)) }
+        if CameraLanes.leave(lane) {
+            lane_was_late(lane)
+            return .Failed(late)
+        }
     }
     .Failed(late)
 }
 
+/// Counts the time since `began` as waited for this lane.
+priv fn lane_paid(lane: u64, began: u64) -> u64 needs { CameraLanes, std.sys.Clock } {
+    let took = std.sys.Clock.now().saturating_sub(began)
+    CameraLanes.spend(lane, took)
+    took
+}
+
+/// At the end the whole folder is given up: neither the writer nor the worker then has the time to find out twice.
+priv fn lane_was_late(lane: u64) needs { CameraLanes } { if CameraLanes.look(lane).last.is_some() { CameraLanes.give_up(lane) } }
+
 /// The cameras whose own folder is at work now do not get their pictures stored earlier if the worker hurries.
 priv fn lanes_calm() -> bool needs { CameraLanes, ReplayFeed } { ReplayFeed.relaxed_beside(CameraLanes.busy()) }
-
-/// Nobody waits for this folder any more. During the show it is not asked again in this second. At the end it is not
-/// asked at all: neither the writer nor the worker then has the time to find out twice.
-priv fn give_way(lane: u64, patient: bool, move late: std.sys.IoError) -> std.sys.IoError needs { CameraLanes } {
-    if !patient { CameraLanes.spend(lane, LANE_READ_NS) }
-    if CameraLanes.look(lane).last.is_some() { CameraLanes.give_up(lane) }
-    late
-}
 
 /// The number of the camera folder that a path is in.
 priv fn lane_folder(dirs: Vec<str>, path: str) -> Option<u64> {
@@ -534,7 +564,7 @@ priv fn lane_side(writer: bool) -> u64 { if writer { 1 } else { 0 } }
 /// The file system for the worker, or for the writer. A call on a camera's folder, or on a file opened there, goes to
 /// its lane, and all others straight on. What only the mount asks for is not among them: `list`, `exists`, `lock` and
 /// `resolve` come after the first look at the folder.
-pub layer CameraDisks(dirs: Vec<str>, writer: bool): std.sys.Fs needs { std.sys.Fs, CameraLanes, ReplayFeed } {
+pub layer CameraDisks(dirs: Vec<str>, writer: bool): std.sys.Fs needs { std.sys.Fs, CameraLanes, ReplayFeed, std.sys.Clock } {
     let side: u64 = lane_side(writer)
     /// Open files in the folders.
     let files: std.sync.Mutex<Vec<(i32, u64)>> = std.sync.Mutex.new([])
@@ -634,7 +664,7 @@ priv fn take_file(mut files: Vec<(i32, u64)>, file: i32) -> Option<u64> {
 }
 
 /// The worker's look at the free space of a camera's folder can hang like any other call.
-pub layer CameraVolumes(dirs: Vec<str>): freemix.live_sink.Volume needs { freemix.live_sink.Volume, CameraLanes, ReplayFeed } {
+pub layer CameraVolumes(dirs: Vec<str>): freemix.live_sink.Volume needs { freemix.live_sink.Volume, CameraLanes, ReplayFeed, std.sys.Clock } {
     fn available(directory: str) -> Option<u64> {
         let .Some(i) = lane_folder(dirs, directory) else { return freemix.live_sink.Volume.available(directory) }
         match ask_lane(i * 2, dirs[i], LaneCall.Space { path: directory.clone() }) {
