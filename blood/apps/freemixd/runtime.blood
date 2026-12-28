@@ -632,7 +632,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn order_result(caller: freemix.ingress.CallerContext, idempotency_key: str) -> freemix.server.ReplaySubmission {
         // Under the authority's lock: `completed` has the rows in its hands for a moment.
-        state.with { _core => actions.with { mut d => d.collect(caller, idempotency_key) } }
+        state.with { _core => actions.with { mut d => collect_order(mut d, caller, idempotency_key) } }
     }
 
     fn delay_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.LiveDelayStatusRequest)

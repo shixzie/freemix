@@ -38,6 +38,14 @@ priv fn vo_answer(mut row: freemix.api.VmixRow, mut presets: freemix.api.VmixPre
     .None
 }
 
+/// The disk fails at its next job, and the show's next frame.
+priv fn vo_lose() -> bool needs { freemix.persistence.JournalLane, DaemonMaintenance, freemix.server.ShowHost } {
+    let had = freemix.persistence.JournalLane.next() is .Some(_)
+    freemix.persistence.JournalLane.done(freemix.persistence.JournalDone { kind: .Append, result: .Err(.InvalidRecord { detail: "not written" }) })
+    let _ = DaemonMaintenance.journal_turn(false)
+    had && freemix.server.ShowHost.completed(1_000).is_empty()
+}
+
 priv fn vo_core(p: freemix.model.Project, bundle: str) -> freemix.control.ControlCore
     needs { freemix.persistence.ProjectPersistence } fails { freemix.ingress.AuthorityError } {
     let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo().with_bundle(bundle).with_checkpoint_cadence(0, 0), p)?
@@ -131,6 +139,33 @@ test "vmix orders: a recording of a live delay goes once its clip is taken, and 
     } }
 }
 
+test "vmix orders: a clip that is taken while the disk loses its outcome is an unknown outcome, and its recording is over" {
+    provide { std.sys.MemFs, std.sys.Random.Live, PeerClock, LaneByHand, freemix.auth.AuthGate.Memory, IsoCalls(false, 1000) } { provide { freemix.persistence.ProjectPersistence.Behind } {
+        let p = iso_project()?
+        let core = vo_core(p, "vmix-lost.freemix")?
+        let live = vo_delays(p)?
+        provide { TitlePreviewQueue.Off, GradePreviewQueue.Off, DataFeeds.Off, DetachedLiveDesks, freemix.ptz.PtzDesk.Off, ZoneFiles.Off, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
+            LiveClipMovies(live_clip_spec(p, iso_config(p), vo_launch(p))?), DaemonControlLayer(core, move live) } {
+            let presets = freemix.api.VmixPresets.new()
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            let .Some(mark) = vo_mark(3) else { assert false; return }
+            presets.delays = [mark]
+            let .Ok(stop) = vo_start("Function=VideoDelayStopRecording&Input=1", "stop", mut presets) else { assert false; return }
+            assert stop.go_on(mut presets).is_none() && vo_frame(mut disk)
+            assert stop.go_on(mut presets).is_none() && presets.delays.len() == 1
+            assert vo_lane() is .Some((_, taken)) && taken.clip_ticket == .Some(1)
+            assert vo_lose()
+            let .Some(.Err(why)) = stop.go_on(mut presets) else { assert false; return }
+            assert why.message().starts_with("outcome unknown: ")
+            // A later stop would save the same pictures again.
+            assert presets.delays.is_empty()
+            freemix.persistence.JournalLane.close()
+            freemix.persistence.JournalLane.end()
+        }
+    } }
+}
+
 test "vmix orders: a recording of a live delay that ends by itself is saved on a slow disk too" {
     provide { std.sys.MemFs, std.sys.Random.Live, PeerClock, LaneByHand, freemix.auth.AuthGate.Memory, IsoCalls(false, 1000) } { provide { freemix.persistence.ProjectPersistence.Behind } {
         let p = iso_project()?
@@ -192,10 +227,10 @@ test "vmix orders: an answer is given once, to the caller who ordered, and only 
     let other = freemix.ingress.CallerContext { principal_id: 2, ..caller }
     let desk = ActionDesk {}
     for n in 0..ACTION_ENDED + 1 {
-        desk.keep_end("delay ${caller.scoped_key("k${n}")}", .Accepted { id: "k${n}", revision: 0, scheduled_frame: .None, outputs: [] })
+        keep_order_end(mut desk, "delay ${caller.scoped_key("k${n}")}", .Accepted { id: "k${n}", revision: 0, scheduled_frame: .None, outputs: [] })
     }
-    assert desk.ended.len() == ACTION_ENDED && desk.collect(caller, "k0") is .Unavailable
-    assert desk.collect(other, "k1") is .Unavailable
-    assert desk.collect(caller, "k1") is .Answer(.Accepted { id: "k1", .. })
-    assert desk.collect(caller, "k1") is .Unavailable && desk.ended.len() == ACTION_ENDED - 1
+    assert desk.ended.len() == ACTION_ENDED && collect_order(mut desk, caller, "k0") is .Unavailable
+    assert collect_order(mut desk, other, "k1") is .Unavailable
+    assert collect_order(mut desk, caller, "k1") is .Answer(.Accepted { id: "k1", .. })
+    assert collect_order(mut desk, caller, "k1") is .Unavailable && desk.ended.len() == ACTION_ENDED - 1
 }
