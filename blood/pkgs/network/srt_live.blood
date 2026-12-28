@@ -275,6 +275,10 @@ pub fn SrtLiveLife.is_connected(l: SrtLiveLife) -> bool { l.session.state is .Co
 /// Waiting for a caller may take forever and is no stall.
 pub fn SrtLiveLife.is_listening(l: SrtLiveLife) -> bool { l.session.state is .Listening { .. } }
 
+/// What a run gets on top of its wait for media until the first arrives: FFmpeg does not say when it reached the peer, so it
+/// may still have been calling for so long.
+pub fn SrtLiveLife.calling_ms(l: SrtLiveLife) -> u64 { if l.session.state is .Connecting { .. } { SRT_LIVE_CONNECT_MS } else { 0 } }
+
 pub fn SrtLiveLife.connected_ms(l: SrtLiveLife, now_ms: u64) -> u64 {
     if l.session.state is .Connected { connected_at_ms, .. } { now_ms.saturating_sub(connected_at_ms) } else { 0 }
 }
