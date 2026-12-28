@@ -6477,6 +6477,10 @@ msgctxt "web.fa6a0757f045"
 msgid "A transition is running on this mix."
 msgstr "هناك انتقال جارٍ في هذا المزيج."
 
+msgctxt "web.f310874e2d06"
+msgid "This overlay is already off."
+msgstr "هذه الطبقة مزالة بالفعل."
+
 msgctxt "web.81127bbc645e"
 msgid "This mix has no Preview. Take an input directly."
 msgstr "ليس لهذا المزيج معاينة. أخرج مدخلًا مباشرة."

@@ -143,7 +143,7 @@ pub fn room_reasons() -> Vec<(str, str)> {
     out
 }
 
-priv const ROOM_REASONS: [(str, str, str); 30] = [
+priv const ROOM_REASONS: [(str, str, str); 31] = [
     ("this session lacks the select_preview permission", "Your role may not choose Preview.", "Tu rol no puede elegir la vista previa."),
     ("this session lacks the transition permission", "Your role may not switch the show or run outputs.", "Tu rol no puede conmutar la producción ni manejar las salidas."),
     ("this session lacks the control_audio permission", "Your role may not change the sound.", "Tu rol no puede cambiar el sonido."),
@@ -153,6 +153,7 @@ priv const ROOM_REASONS: [(str, str, str); 30] = [
     ("this input is on Program", "This input is already on Program.", "Esta entrada ya está en Programa."),
     ("the input no longer exists", "This input is no longer in the show.", "Esta entrada ya no está en la producción."),
     ("the current state does not allow it", "The show does not allow this right now.", "La producción no permite esto ahora mismo."),
+    ("this overlay channel is already off", "This overlay is already off.", "Esta superposición ya está quitada."),
     ("Reopen this input before previewing it.", "This input is closed. Open it first.", "Esta entrada está cerrada. Ábrela primero."),
     ("The Preview input is closed.", "The input on Preview is closed.", "La entrada en vista previa está cerrada."),
     ("Configure this Stinger slot first.", "This Stinger slot is empty.", "Este espacio de stinger está vacío."),

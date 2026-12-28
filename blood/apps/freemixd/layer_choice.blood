@@ -125,6 +125,7 @@ priv layer PresenterWhen(on: bool): freemix.presenter.Presenter needs { freemix.
 }
 
 priv layer WebAccessWhen(on: bool): freemix.web_access.WebAccess needs { freemix.web_access.WebAccess } {
+    fn note(line: str) { freemix.web_access.WebAccess.note(line) }
     fn enabled() -> bool { on && freemix.web_access.WebAccess.enabled() }
     fn publish(reach: Option<freemix.web_access.WebReach>) fails { freemix.web_access.InvalidReach } {
         if on { freemix.web_access.WebAccess.publish(reach)? }

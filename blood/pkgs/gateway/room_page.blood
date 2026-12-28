@@ -317,6 +317,7 @@ t('The duration is shorter than this Stinger\u2019s cut point.','La duraci\u00f3
 t('Put another input on Preview first, and let transitions end.','Pon antes otra entrada en vista previa y deja que terminen las transiciones.'),
 t('Choose a duration up to 10 seconds.','Elige una duraci\u00f3n de hasta 10 segundos.'),
 t('A transition is running on this mix.','Hay una transici\u00f3n en curso en esta mezcla.'),
+t('This overlay is already off.','Esta superposici\u00f3n ya est\u00e1 quitada.'),
 t('This mix has no Preview. Take an input directly.','Esta mezcla no tiene vista previa. Saca una entrada directamente.'),
 t('This mix is switched through its Preview.','Esta mezcla se conmuta desde su vista previa.'),
 t('That input is already on Program.','Esa entrada ya est\u00e1 en Programa.'),

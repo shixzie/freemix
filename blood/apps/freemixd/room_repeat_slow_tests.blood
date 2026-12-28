@@ -1,0 +1,77 @@
+namespace freemixd_main
+
+// Presses of the control room that are sent again, over the daemon's own queue and a disk that is turned by hand.
+
+@derive(std.Json)
+priv struct RrReply {
+    ok: bool
+    wait: bool = false
+    revision: u64 = 0
+    why: str = ""
+}
+
+/// A press as the page's script sends it. `n` makes its id.
+priv fn rr_press(server: http.TestServer, jar: str, key: str, n: u64, form: str) -> RrReply needs { http.Exchange } {
+    let once = std.enc.hex_32(std.crypto.sha256("${n}"))[0..32]
+    let res = server.call(http.TestReq.post("/room/do").header("Cookie", jar).header("Origin", "https://localhost")
+        .header("Content-Type", "application/x-www-form-urlencoded").body_text("csrf=${key}&once=${once}&${form}"))
+    std.json.decode<RrReply>(res.body_text() ?? "") catch { _ => RrReply { ok: false, why: "unreadable: ${res.status}" } }
+}
+
+/// The disk finishes all that waits. False if it had nothing to do.
+priv fn rr_land(mut disk: freemix.persistence.JournalWriter) -> bool
+    needs { freemix.persistence.JournalLane, std.sys.Fs, DaemonMaintenance, freemix.ingress.Authority } {
+    if freemix.ingress.Authority.waiting().is_none() { return false }
+    while freemix.ingress.Authority.waiting().is_some() {
+        if !disk.turn() { return false }
+        let _ = DaemonMaintenance.journal_turn(false)
+    }
+    true
+}
+
+test "web room: on a slow disk a press that is sent again waits with the first one and gets its answer" {
+    provide { std.sys.MemFs, std.sys.Random.Live, PeerClock, LaneByHand } {
+        let ready = ensure_daemon_bundle("repeat.freemix")?
+        let config = control_config_for(daemon_options("repeat.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
+        provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "repeat.freemix")?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()),
+                freemix.api.TokenAuthenticator.Memory(wt_tokens()), freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared,
+                freemix.gateway.TallyDesk.Off, freemix.gateway.WebPreviews.Off } {
+                provide { freemix.api.ControlApiLive } { provide { freemix.api.ControlApi.Http.App } { provide { freemix.gateway.PairedBrowser } { provide { http.Exchange.FromApp } {
+                    std.sys.Clock.sleep(std.time.millis(100_000))
+                    let server = http.TestServer.new()?
+                    let jar = wtl_sign_in(server)
+                    let page = server.call(http.TestReq.get("/room").header("Cookie", jar)).body_text() ?? ""
+                    let parts = std.text.split(page, "data-key='")
+                    assert parts.len() == 2
+                    let key = std.text.split(parts[1], "'")[0].clone()
+                    let show = freemix.ingress.Authority.snapshot()?
+                    let free: Vec<u64> = []
+                    for row in show.inputs { if row.input != show.desired_program && row.input != show.desired_preview { free.push(row.input.value) } }
+                    assert free.len() >= 2 && rr_press(server, jar, key, 1, "op=overlay-on&slot=2&input=${free[1]}").ok
+                    let disk = freemix.persistence.JournalWriter.new()
+                    freemix.persistence.JournalLane.begin()
+                    let from = DaemonMaintenance.revision()
+                    let forms = ["op=preview&input=${free[0]}", "op=cut", "op=overlay-off&slot=2", "op=auto&kind=wipe&ms=500"]
+                    for i in 0..forms.len() {
+                        // The first answer, that it waits, was not heard: the page sends the press as if nothing had come.
+                        for _ in 0..2 { assert rr_press(server, jar, key, 10 + i, forms[i]).wait }
+                        assert DaemonMaintenance.revision() == from + i && rr_land(mut disk)
+                        // Nor was the last one.
+                        for _ in 0..2 {
+                            let said = rr_press(server, jar, key, 10 + i, forms[i])
+                            assert said.ok && !said.wait && said.revision == from + i + 1
+                        }
+                        assert freemix.ingress.Authority.waiting().is_none() && DaemonMaintenance.revision() == from + i + 1
+                    }
+                    // Long after the cut, the choice of its input is still answered as it was then.
+                    let late = rr_press(server, jar, key, 10, forms[0])
+                    assert late.ok && late.revision == from + 1 && DaemonMaintenance.revision() == from + forms.len()
+                    freemix.persistence.JournalLane.close()
+                    freemix.persistence.JournalLane.end()
+                } } } }
+            }
+        }
+    }
+}
