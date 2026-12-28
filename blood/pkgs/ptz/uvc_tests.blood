@@ -26,7 +26,8 @@ test "UVC PTZ: a rebind at rest ends the grant without an order, and during a mo
         let rest = UvcReading { at: CameraStand { pan: 0, tilt: 0 }, pan: range, tilt: range, stable: true }
         ptz_bind(mut desk, [row], .None, 0)
         ptz_follow(mut desk, .None, .None, 0)
-        assert uvc_request(mut desk, 3, 1) is .Some(first) && first.motion == .Stop
+        let .Some(first) = uvc_request(mut desk, 3, 1) else { assert false; return }
+        assert first.motion == .Stop
         uvc_observed(mut desk, 3, first.ticket, .Ok(rest), 200)
         assert uvc_request(mut desk, 3, 201) is .Some(idle) && idle.motion == .Idle
         if moving {
@@ -39,7 +40,8 @@ test "UVC PTZ: a rebind at rest ends the grant without an order, and during a mo
         ptz_follow(mut desk, .None, .None, 220)
         assert ptz_state(desk.cameras[0]) == .Replaced
         if moving {
-            assert uvc_request(mut desk, 3, 221) is .Some(stop) && stop.motion == .Stop
+            let .Some(stop) = uvc_request(mut desk, 3, 221) else { assert false; return }
+            assert stop.motion == .Stop
             uvc_observed(mut desk, 3, stop.ticket, .Ok(rest), 421)
         }
         assert uvc_request(mut desk, 3, 422).is_none()
