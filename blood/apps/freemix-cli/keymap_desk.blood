@@ -101,7 +101,7 @@ priv fn keymap_help() -> str {
     out.push("  A key that the file has already stays as it is, unless --replace. Controllers and the number pad are left out.\n")
     out.push("  freemix-cli keymap FILE press KEYS... --control 127.0.0.1:PORT [page=PAGE] [selected=ID] [pointed=ID]\n")
     out.push("  press sends one key after the other. A key that waits over 1.5 s behind a slow one is not sent, and press says so.\n")
-    out.push("  Takes that name an input wait as long as the take before them does, and only the last of them is sent.\n")
+    out.push("  A take that names an input waits as long as the take before it, unless a later key changes Program. Only the last one is sent.\n")
     out.push("  freemix-cli keymap FILE listen --control 127.0.0.1:PORT [--display :N | --portal]\n")
     out.push("  On Linux, listen runs the page=system keys while any program is in front. It needs freemix-desktop.\n")
     out.push("  Keys, clicks and wheel of one console. Studio reads keymap.json beside its preferences and follows a change.\n")
