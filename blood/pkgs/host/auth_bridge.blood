@@ -169,9 +169,11 @@ pub fn command_required_action(payload: freemix.protocol.CommandPayload) -> free
         .ConfigureMedia { .. } | .LiveLanSet { .. } | .MultiviewSet { .. } | .SetLogicalOutput { .. }
         | .ClearLogicalOutput { .. } | .SetDisplayOutput { .. } | .ClearDisplayOutput { .. }
         | .Undo { .. } | .Redo { .. } => .EditProject,
+        .SetEditLock { .. } => .SetEditLock,
         .Playlist { operation: .Set { .. } } => .EditProject,
         .Playlist { .. } => .PlaylistControl,
-        .ProductionClock { operation: .Operate { .. } } => .Transition,
+        .ProductionClock { operation: .Operate { .. } | .Beat { .. } } => .Transition,
+        .ProductionClock { operation: .PlayGrid { .. } } => .MediaTransport,
         .ProductionClock { .. } => .EditProject,
         .Replay { operation } => match operation {
             .Configure { .. } => .ReplayConfigure,

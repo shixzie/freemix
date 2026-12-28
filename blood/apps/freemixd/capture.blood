@@ -26,6 +26,7 @@ priv struct Camera {
     id: freemix.types.InputId
     supervisor: freemix.io.CaptureSupervisor
     status: FeedStatus
+    pace: PicturePace = PicturePace {}
     queue: PictureDelay = PictureDelay {}
     helper: Option<HelperSource> = .None
 }
@@ -211,6 +212,7 @@ priv fn camera_input(mut track: Camera, show: freemix.engine.ShowState, mut fram
         }
     }
     track.supervisor.set_closed(true)
+    track.pace = PicturePace {}
     track.queue.pending.clear()
     clear_picture(mut frames, id.value)
     camera_health(mut track, false)
@@ -224,6 +226,8 @@ priv fn publish_camera(mut track: Camera, show: freemix.engine.ShowState, index:
         track.queue.pending.clear()
         return
     }
+    let rate: Option<freemix.types.FrameRate> = if track.supervisor.status.format is .Some(f) { .Some(f.rate) } else { .None }
+    picture_tick(mut track.pace, show.frame_rate, frame, false, rate)
     if frame is .Some(picture) {
         if (try deliver_picture(mut track.queue, mut frames, input, move picture)).is_err() {
             track.status.fault = .Some("delay_capacity")

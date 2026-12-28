@@ -45,4 +45,23 @@ test "recorder desk: a slow disk is a warning, lost frames are an alert, and an 
     assert rs_value(after, .RecordingBehind) == 0 && rs_value(after, .RecordingGap) == 60_000 && rs_value(after, .DiskWriteFailed) == 1_000
     let sample = recorder_sample(slot)
     assert sample.is_valid() && sample.take is .Some(take) && take.lost_frames == 60
+    assert sample.gaps.is_none() && sample.dropped_frames == 0
+}
+
+test "recording gaps: a file failure stays visible during recovery and only for the affected take" {
+    let slot = rs_slot(1)?
+    slot.status.state = "recording"
+    slot.status.dropped = 3
+    slot.status.missing = 8
+    slot.status.repeated = 5
+    slot.status.silent = 2
+    slot.status.cut_by = .Some(freemix.protocol.OutputFailure.new(.FellBehind))
+    slot.status.recording = .Some(freemix.protocol.RecordingTake { number: 1, opened: true, lost_frames: 4 })
+    let sample = recorder_sample(slot.status)
+    assert sample.is_valid() && sample.realized == .Recording && sample.failure.is_none()
+    assert sample.dropped_frames == 8 && sample.take is .Some(disk) && disk.lost_frames == 4
+    assert sample.gaps == .Some(freemix.protocol.RecordingGaps { repeated: 5, silent: 2, missing: 8, cut_by: slot.status.cut_by })
+    fresh_take(mut slot)
+    let next = recorder_sample(slot.status)
+    assert next.is_valid() && next.dropped_frames == 0 && next.gaps.is_none() && next.take.is_none()
 }

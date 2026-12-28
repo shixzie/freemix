@@ -11,6 +11,7 @@ Package {
         Dep { name: "freemix.protocol" }
         Dep { name: "freemix.titles" }
         Dep { name: "freemix.routing" }
+        Dep { name: "freemix.ptz" }
         Dep { name: "freemix.ui" }
         Dep { name: "freemix.observability" }
         Dep { name: "freemix.presentations", allow_ffi: true }

@@ -10,6 +10,7 @@ priv struct ProjectPickerWindow {
     faces: Vec<Face>
     language: Picker<freemix.ui.GuideLanguage>
     name: Ref
+    video: Ref
     recent: Picker<str>
     missing: Picker<str>
     surface: Picker<ProjectPickerSurface>
@@ -60,10 +61,13 @@ priv fn build_project_picker() -> ProjectPickerWindow needs { OutputKit, StudioW
         language.titles.push(freemix.ui.guide_language_name(lang))
     }
     picker_face(root, mut faces, 20.0, 50.0, 110.0, false, "Show name", "Nombre")
-    let name = input_field(root, "Show name", "", 132.0, 48.0, 528.0)
+    let name = input_field(root, "Show name", "", 132.0, 48.0, 204.0)
+    picker_face(root, mut faces, 348.0, 50.0, 106.0, false, "New canvas", "Lienzo nuevo")
+    let video = input_field(root, "New canvas", "", 456.0, 48.0, 204.0)
     picker_button(root, picks, mut buttons, .New, 14.0, 80.0, 150.0)
-    picker_button(root, picks, mut buttons, .FromTemplate, 164.0, 80.0, 220.0)
-    picker_button(root, picks, mut buttons, .Open, 384.0, 80.0, 150.0)
+    picker_button(root, picks, mut buttons, .FromTemplate, 164.0, 80.0, 190.0)
+    picker_button(root, picks, mut buttons, .Open, 354.0, 80.0, 100.0)
+    picker_face(root, mut faces, 456.0, 84.0, 204.0, false, "e.g. 1080x1920@60/1", "Ej. 1080x1920@60/1")
     picker_face(root, mut faces, 20.0, 124.0, 400.0, true, "Recent projects", "Proyectos recientes")
     let recent = picker<str>(root, "Recent projects", "", 17.0, 146.0, 646.0)
     picker_button(root, picks, mut buttons, .OpenRecent, 14.0, 178.0, 150.0)
@@ -73,9 +77,10 @@ priv fn build_project_picker() -> ProjectPickerWindow needs { OutputKit, StudioW
     let project = text_line(root, 20.0, 244.0, 640.0)
     let place = text_line(root, 20.0, 266.0, 640.0)
     OutputKit.selectable(place.view, true)
-    picker_button(root, picks, mut buttons, .SaveAs, 14.0, 290.0, 150.0)
-    picker_button(root, picks, mut buttons, .SaveTemplate, 164.0, 290.0, 220.0)
-    picker_button(root, picks, mut buttons, .Recheck, 384.0, 290.0, 180.0)
+    picker_button(root, picks, mut buttons, .SaveAs, 14.0, 290.0, 140.0)
+    picker_button(root, picks, mut buttons, .SaveTemplate, 154.0, 290.0, 170.0)
+    picker_button(root, picks, mut buttons, .Append, 324.0, 290.0, 188.0)
+    picker_button(root, picks, mut buttons, .Recheck, 512.0, 290.0, 154.0)
     picker_face(root, mut faces, 20.0, 334.0, 400.0, true, "Missing media", "Archivos ausentes")
     let missing = picker<str>(root, "Missing media", "", 17.0, 356.0, 646.0)
     let detail = text_line(root, 20.0, 386.0, 640.0)
@@ -91,7 +96,7 @@ priv fn build_project_picker() -> ProjectPickerWindow needs { OutputKit, StudioW
     picker_button(root, picks, mut buttons, .Quit, 444.0, 564.0, 222.0)
     let activity = text_line(root, 20.0, 612.0, 640.0, true)
     let note = text_line(root, 20.0, 638.0, 640.0)
-    ProjectPickerWindow { win, picks, faces: move faces, language: move language, name, recent: move recent, missing: move missing,
+    ProjectPickerWindow { win, picks, faces: move faces, language: move language, name, video, recent: move recent, missing: move missing,
         surface: move surface, project, place, detail, hint, activity, note, buttons: move buttons }
 }
 
@@ -100,9 +105,9 @@ priv fn picker_menus(lang: freemix.ui.GuideLanguage, picks: Ref) -> Ref needs { 
     let command = 0x100000u64
     let shift = 0x20000u64
     let bar = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), given("")))
-    let files: [(ProjectPickerPress, str, u64); 9] = [
+    let files: [(ProjectPickerPress, str, u64); 10] = [
         (.New, "n", command), (.FromTemplate, "n", command | shift), (.Open, "o", command), (.SaveAs, "s", command | shift), (.SaveTemplate, "", 0),
-        (.Recheck, "r", command | shift), (.Relink, "l", command), (.Launch, "r", command), (.Cancel, ".", command),
+        (.Append, "", 0), (.Recheck, "r", command | shift), (.Relink, "l", command), (.Launch, "r", command), (.Cancel, ".", command),
     ]
     for at in 0..3 {
         let title = match at {
@@ -153,6 +158,9 @@ priv fn picker_name_controls(mut w: ProjectPickerWindow, app: Ref, lang: freemix
     picker_describe(w.name, freemix.ui.guide_text("Show name", "Nombre del programa"),
         freemix.ui.guide_text("For the next new project or copy. Empty: a new project takes the name of its file, a copy keeps its name.",
             "Para el próximo proyecto o copia. Vacío: un proyecto nuevo toma el nombre del archivo y una copia conserva el suyo."), lang)
+    picker_describe(w.video, freemix.ui.guide_text("Canvas and rate for a new show", "Lienzo y frecuencia para un programa nuevo"),
+        freemix.ui.guide_text("Leave blank for 1920x1080@30/1 or enter a size and exact frame rate. Templates keep their settings.",
+            "Vacío usa 1920x1080@30/1. Admite tamaño y frecuencia exacta. Las plantillas conservan sus ajustes."), lang)
     picker_describe(w.recent.view, freemix.ui.guide_text("Recent projects", "Proyectos recientes"),
         freemix.ui.guide_text("Projects opened before, newest first.", "Proyectos abiertos antes, primero el más reciente."), lang)
     picker_describe(w.missing.view, freemix.ui.guide_text("Missing media", "Archivos ausentes"),
@@ -173,11 +181,17 @@ priv fn paint_project_picker(mut w: ProjectPickerWindow, app: Ref, state: Projec
     fill_picker(mut w.surface, surfaces)
     let free = !picker_working(state) && !state.quitting
     OutputKit.enable(w.name, free)
+    OutputKit.enable(w.video, free)
     OutputKit.enable(w.recent.view, free && !w.recent.values.is_empty())
     OutputKit.enable(w.missing.view, free && !w.missing.values.is_empty())
     put_field(w.name, state.form.name)
+    put_field(w.video, state.form.video)
     for row in w.buttons {
         OutputKit.enable(row.1, picker_refusal(state, row.0).is_none())
+        if row.0 == .Append {
+            let title = if state.append_from.is_some() { freemix.ui.guide_text("Confirm Append", "Confirmar adición") } else { picker_press_words(.Append).0 }
+            OutputKit.title(row.1, words(title.pick(lang)))
+        }
         // The state decides. A click that was refused must not stay visible.
         if row.0 == .Accept { OutputKit.set_state(row.1, if state.accept_missing { 1 } else { 0 }) }
         if row.0 == .Native { OutputKit.set_state(row.1, if state.native_media { 1 } else { 0 }) }
@@ -195,7 +209,7 @@ priv fn paint_project_picker(mut w: ProjectPickerWindow, app: Ref, state: Projec
 
 priv fn read_project_picker(w: ProjectPickerWindow, before: ProjectPickerForm) -> ProjectPickerForm needs { OutputKit } {
     ProjectPickerForm {
-        name: exact_text(w.name), recent: selected(w.recent) ?? "", missing: selected(w.missing) ?? "",
+        name: exact_text(w.name), video: exact_text(w.video), recent: selected(w.recent) ?? "", missing: selected(w.missing) ?? "",
         surface: selected(w.surface) ?? before.surface, lang: selected(w.language) ?? before.lang,
     }
 }

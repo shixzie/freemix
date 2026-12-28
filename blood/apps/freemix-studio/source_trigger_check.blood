@@ -1,0 +1,74 @@
+namespace freemix_studio_main
+
+// Mounted snapshot checks. Both pages send only to private channels.
+priv fn source_check_server() -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "check", project_id: "1", state_epoch: 1, log_id: "log" }
+}
+
+priv fn check_sources_page(mut b: Board) -> bool needs { OutputKit, StudioWords } {
+    let p = build_sources_pane(author_root(b, .Sources), b.picks)
+    let status = freemix.protocol.AdmissionMessage { server: source_check_server(), request_id: "read", version: "v3", file: "saved" }
+    let m = SourcesMount { data: SourcesPageData { online: true, role: .Some(.Operator), epoch: 1, current: true, status: .Some(status) } }
+    sources_sync(mut m.state, m.data, 1_000)
+    paint_sources(mut p, m)
+    if OutputKit.enabled(p.target) || OutputKit.enabled(p.kinds.view) { return false }
+    m.data.role = .Some(.Admin)
+    paint_sources(mut p, m)
+    put_field(p.target, "srt://example.invalid:9000")
+    pick_value(p.kinds, "files")
+    sources_pane_collect(p, mut m)
+    sources_pane_language(mut p, .Es)
+    paint_sources(mut p, m)
+    // Changing the kind must clear the old address before the next edit.
+    if exact_text(p.target) != "" || OutputKit.enabled(p.extra) || !OutputKit.enabled(p.target) { return false }
+    put_field(p.name, "Sesión")
+    put_field(p.target, "/media/show")
+    sources_pane_collect(p, mut m)
+    paint_sources(mut p, m)
+    if !check_page_click(mut b, p.buttons, AM_ADMIT) { return false }
+    let jobs = std.sync.Channel.new<SourcesJob>(1)
+    defer std.sync.Channel.release(move jobs)
+    sources_pane_pressed(p, mut m, AM_ADMIT, 1_050, jobs)
+    let .Ok(.Send { epoch, order }) = jobs.try_recv() else { return false }
+    epoch == 1 && order.action == .Admit { version: "v3", name: "Sesión", source: .Files { path: "/media/show" } }
+}
+
+priv fn check_trigger_data() -> TbData {
+    let server = source_check_server()
+    let sheet = freemix.protocol.TriggerEditSheet {
+        input: 2, generation: 6, fingerprint: freemix.protocol.trigger_edit_fingerprint([]), locked: false, next_rule: 9, rows: [],
+    }
+    TbData {
+        online: true, epoch: 1, role: .Some(.Admin), current: true, stamp: 5, server: .Some(server.clone()), inputs: [(2u64, "Host")],
+        shortcuts: [TbShortcut { id: 3, name: "Lower third", enabled: true }], overview: .Some([]),
+        view: .Some(freemix.ui.TriggerDeskView { server, revision: 5, sheet })
+    }
+}
+
+priv fn check_trigger_board(mut b: Board) -> bool needs { OutputKit, StudioWords } {
+    let p = build_trigger_board_pane(author_root(b, .Triggers), b.picks)
+    let port = TriggerBoardPort { data: check_trigger_data() }
+    let jobs = std.sync.Channel.new<TbJob>(1)
+    defer std.sync.Channel.release(move jobs)
+    tb_sync(mut port.state, port.data, 1_000)
+    paint_trigger_board(mut p, port.state, port.data)
+    if !check_page_click(mut b, p.buttons, TB_NEW) { return false }
+    trigger_board_pressed(mut p, mut port, TB_NEW, 1_010, jobs)
+    paint_trigger_board(mut p, port.state, port.data)
+    if !OutputKit.enabled(p.places.view) || OutputKit.covered(p.places.view) { return false }
+    let rule = freemix.protocol.TriggerEditRule {
+        rule: 9, event: .SpeakerStarted, shortcut: 3, delay_frames: 7, while_in: .Some(.Output { output: 3 })
+    }
+    let form = tb_form(rule)
+    pick_value(p.events, form.event)
+    pick_value(p.places, form.place)
+    for cell in p.cells { if cell.id == "trigger.delay" { put_field(cell.view, form.delay) } }
+    trigger_board_collect(mut p, mut port.state, port.data)
+    trigger_board_language(mut p, .Es)
+    paint_trigger_board(mut p, port.state, port.data)
+    if selected(p.places) != .Some(form.place) || !check_page_click(mut b, p.buttons, TB_SAVE) { return false }
+    trigger_board_pressed(mut p, mut port, TB_SAVE, 1_020, jobs)
+    let .Ok(.Send { epoch, operation }) = jobs.try_recv() else { return false }
+    let .Edit { command, .. } = operation.act else { return false }
+    epoch == 1 && command.input == 2 && command.generation == 6 && command.operation == .Add { rule, index: .None }
+}

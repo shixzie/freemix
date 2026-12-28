@@ -1,0 +1,84 @@
+namespace freemix.plugins
+
+// One plugin per worker. Construct the candidate separately so a refused
+// edit (including excess latency) cannot replace the last working state.
+priv fn audio_configure<T: std.Storable>(mut active: Option<T>, setup: AudioPluginSetup,
+    configure: (AudioPluginSetup) -> Option<(T, u32)>) -> Vec<u8> {
+    let .Some((candidate, latency)) = configure(setup) else {
+        return encode_child_reply(HOST_MSG_AUDIO_SETUP, false, "unsupported plugin or state")
+    }
+    if latency > setup.latency_limit || latency > freemix.plugin_api.MAX_PLUGIN_LATENCY_FRAMES {
+        return encode_child_reply(HOST_MSG_AUDIO_SETUP, false, "latency exceeds approval")
+    }
+    active = .Some(move candidate)
+    encode_child_reply(HOST_MSG_AUDIO_SETUP, true, audio_latency_text(latency))
+}
+
+priv fn audio_render<T: std.Storable>(mut active: Option<T>, bits: [u32], process: (mut T, mut [f32]) -> ()) -> Vec<u8> {
+    let .Some(owner) = active.take() else {
+        return encode_child_reply(HOST_MSG_AUDIO_BLOCK, false, "no audio plugin is set up")
+    }
+    let effect = move owner
+    let samples: Vec<f32> = Vec.with_capacity(bits.len())
+    for word in bits { samples.push(std.f32.from_bits(word)) }
+    let finite = !(samples.any { v => !v.is_finite() })
+    if finite { process(mut effect, mut samples[0..]) }
+    active = .Some(move effect)
+    if !finite || (samples.any { v => !v.is_finite() }) { return encode_child_fatal("nonfinite audio sample") }
+    encode_child_rack(samples)
+}
+
+priv struct AudioPeer<T> {
+    active: Option<T> = .None
+    last: u64 = 0
+    stopped: bool = false
+}
+
+priv fn audio_answer<T: std.Storable>(mut peer: AudioPeer<T>, plugin: str, version: u32, message: IpcMessage,
+    configure: (AudioPluginSetup) -> Option<(T, u32)>, process: (mut T, mut [f32]) -> ()) -> Vec<u8> {
+    if peer.stopped || message.id <= peer.last { return encode_child_fatal("unexpected message id") }
+    let greeting = peer.last == 0
+    peer.last = message.id
+    let request = decode_host_request(message.payload)
+    if greeting {
+        if request == (.Hello { api_major: AUDIO_API_MAJOR, api_minor: AUDIO_API_MINOR }) { return encode_child_ready() }
+        return encode_child_fatal("expected live audio hello")
+    }
+    match request {
+        .AudioSetup { setup } => {
+            if setup.plugin != plugin || setup.state_version != version {
+                return encode_child_reply(HOST_MSG_AUDIO_SETUP, false, "wrong plugin or state version")
+            }
+            audio_configure(mut peer.active, setup, configure)
+        }
+        .AudioBlock { samples_bits } => audio_render(mut peer.active, samples_bits, process)
+        .Shutdown => { peer.stopped = true; encode_child_reply(HOST_MSG_SHUTDOWN, true, "shutting-down") }
+        _ => encode_child_fatal("unexpected live audio request")
+    }
+}
+
+/// Run from the plugin executable's --mode native entry. Configuration
+/// returns (new processor, latency in 48 kHz frames) or None. The second
+/// callback transforms an interleaved stereo block in place. Only this
+/// function uses stdin and stdout. False denotes a protocol failure.
+pub fn serve_audio<T: std.Storable>(plugin: str, state_version: u32,
+    configure: (AudioPluginSetup) -> Option<(T, u32)>, process: (mut T, mut [f32]) -> ())
+    -> bool needs { std.sys.Stdio } fails { std.sys.IoError, IpcError } {
+    let limits = audio_ipc_limits()
+    let stream = IpcStream.new(limits)?
+    let peer = AudioPeer<T> {}
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        chunk.clear()
+        if std.sys.Stdio.read_in(mut chunk)? == 0 { return peer.last > 0 && stream.is_empty() }
+        stream.push(chunk.view_of())
+        loop {
+            let .Some(message) = stream.next_frame()? else { break }
+            let body = audio_answer(mut peer, plugin, state_version, message, configure, process)
+            let fatal = body[0] == CHILD_SIGNAL_FATAL
+            let frame = encode_frame(IpcMessage { id: message.id, payload: move body }, limits)?
+            std.sys.Stdio.write_out(frame.view_of())?
+            if fatal || peer.stopped { return !fatal && stream.is_empty() }
+        }
+    }
+}

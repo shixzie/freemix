@@ -58,7 +58,7 @@ priv fn room_wall(es: bool, view: freemix.webui.RoomView) -> str {
     let tiles: u64 = 0
     for row in view.inputs { if row.tile != 0 { tiles += 1 } }
     let height = ROOM_BIG_HEIGHT + (tiles + 3) / 4 * ROOM_TILE_HEIGHT
-    let out = "<section id='wall' aria-label='${tr(es, "Multiview", "Multivista")}'><div id='sheet'><canvas id='picture' width='${ROOM_SHEET_WIDTH}' height='${height}' aria-hidden='true'></canvas><div id='tiles'>"
+    let out = "<section id='wall' aria-label='${tr(es, "Multiview", "Multivista")}'>${project_guide_switch(es)}<div id='sheet'><canvas id='picture' width='${ROOM_SHEET_WIDTH}' height='${height}' aria-hidden='true'></canvas><div id='tiles'>"
     out.push("<p class='big preview'><span>${tr(es, "Preview", "Vista previa")} <b id='on-preview'></b></span></p><p class='big program'><span>${tr(es, "Program", "Programa")} <b id='on-program'></b></span></p>")
     for row in view.inputs { if row.tile != 0 { out.push(room_tile(es, row)) } }
     out.push("</div></div>")
@@ -257,6 +257,20 @@ const NAMED=[t('Longest gap between frames, last minute','Mayor pausa entre foto
 t('Pictures are in time','Las im\u00e1genes salen a tiempo'),t('Pictures are too slow by','Las im\u00e1genes tardan de m\u00e1s'),t('Probably enough to take out','Probablemente basta con quitar'),t('Helps most to take out, but is not enough','Lo que m\u00e1s ayuda quitar, aunque no basta'),t('Half the frame rate would fit','Con la mitad de fotogramas por segundo cabr\u00eda'),
 t('Answers that held the show','Respuestas que retuvieron el programa'),
 t('Longest hold for an answer','Retenci\u00f3n m\u00e1s larga por una respuesta'),
+t('Busiest reporting GPU','GPU con mayor carga medida'),
+t('Open hardware encoder jobs','Codificaciones por hardware abiertas'),
+t('Hardware jobs producing frames','Codificaciones por hardware con fotogramas nuevos'),
+t('Hardware jobs stopping','Codificaciones por hardware en cierre'),
+t('Hardware session limit','L\u00edmite de sesiones de hardware'),
+t('Show too late for the sound output','El programa lleg\u00f3 tarde a la salida de sonido'),
+t('Sound device got nothing from its player','El dispositivo de sonido no recibi\u00f3 nada de su reproductor'),
+t('Audio read speed (+ faster), input','Velocidad de lectura del audio (+ acelera), entrada'),
+t('Layers playing','Capas en reproducci\u00f3n'),
+t('Clean frames of 120','Fotogramas a tiempo de 120'),
+t('Layers sustained in rehearsal','Capas sostenidas en ensayo'),
+t('Rehearsal frame time p99','Tiempo por fotograma en ensayo p99'),
+t('Extra time per layer','Tiempo adicional por capa'),
+t('Estimated playable layers','Capas reproducibles estimadas'),
 t('Answers with an unknown outcome','Respuestas con resultado desconocido')],
 // Why a web page was started again, which follows the number.
 BECAUSE=()=>[t('Its own display failed, so its pictures are captured now.','Fall\u00f3 su pantalla propia, as\u00ed que ahora se capturan sus im\u00e1genes.'),

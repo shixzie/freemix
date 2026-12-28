@@ -1,0 +1,145 @@
+namespace freemix.tempo
+
+priv fn live_grid() -> freemix.clock.FrameCadence {
+    freemix.clock.FrameCadence.new(freemix.types.FrameRate { num: 50, den: 1 }, freemix.clock.ClockTime.from_nanos(0))
+}
+
+test "beat transport: a large show origin, taps per operator, phase and a stop without drift" {
+    let t = Transport.new(freemix.types.TempoSetup { milli_bpm: 90_000 })?
+    let frames = live_grid()
+    let origin = 92_305_130_007u64
+    t.sample(origin, frames, 0)?
+    t.control(.Tap, 1, 0)?
+    t.sample(origin + 20, frames, 400)?
+    t.control(.Tap, 2, 400)?
+    assert t.frame.now.milli_bpm == 90_000
+    t.sample(origin + 45, frames, 900)?
+    t.control(.Tap, 2, 900)?
+    assert t.frame.now.milli_bpm == 120_000 && t.frame.now.beat_phase == 0
+    t.control(.Start, 2, 900)?
+    t.sample(origin + 76, frames, 1_520)?
+    assert t.frame.position == 1_240_000 && t.frame.now.beat == 2 && t.frame.now.bar_phase == 310_000
+    t.control(.Stop, 2, 1_520)?
+    t.sample(origin + 5_076, frames, 101_520)?
+    assert !t.frame.running && t.frame.position == 1_240_000
+    t.control(.Continue, 2, 101_520)?
+    t.control(.Halve, 2, 101_520)?
+    assert t.frame.now.milli_bpm == 60_000
+    t.control(.Double, 2, 101_520)?
+    t.control(.Nudge { milli_bpm: 250 }, 2, 101_520)?
+    assert t.frame.now.milli_bpm == 120_250 && t.frame.position == 1_240_000
+    t.control(.Resync, 2, 101_520)?
+    assert t.frame.position == BEAT
+    t.control(.Position { sixteenths: 64 }, 2, 101_520)?
+    assert t.frame.now.phrase == 2 && t.frame.now.bar == 1 && t.frame.now.beat == 1
+    assert (try t.control(.Position { sixteenths: 16_384 }, 2, 101_520)).is_err() && t.frame.position == 16 * BEAT
+    assert t.setup.milli_bpm == 90_000
+}
+
+test "beat transport: receiving clock within a frame and losing it holds tempo and raises the alert" {
+    let frames = live_grid()
+    let t = Transport.new(freemix.types.TempoSetup { milli_bpm: 90_000, follow_midi: true })?
+    t.connected(true)
+    t.receive(.Start, 0)
+    for n in 0..=50u64 {
+        t.receive(.Clock, n * 20)
+        t.sample(n, frames, n * 20)?
+    }
+    let s = t.status()
+    assert s.locked && !s.lost && s.running && s.now.milli_bpm == 125_000
+    assert (try t.control(.Double, 1, 1000)).is_err()
+    t.sample(80, frames, 1600)?
+    assert t.frame.lost && !t.status().locked && t.frame.now.milli_bpm == 125_000
+    let held = t.frame.position
+    t.sample(104, frames, 2080)?
+    assert t.frame.position - held == BEAT
+    t.receive(.Stop, 2_100)
+    t.receive(.Position { sixteenths: 20 }, 2_100)
+    t.sample(105, frames, 2_100)?
+    assert !t.frame.running && t.frame.position == 5 * BEAT
+    t.receive(.Continue, 2_120)
+    t.sample(106, frames, 2_120)?
+    assert t.frame.running && t.frame.position == 5 * BEAT
+    t.connected(false)
+    t.sample(107, frames, 2_140)?
+    assert t.frame.lost && !t.status().midi_connected
+}
+
+test "beat transport: sending 24 pulses per beat between pictures and resuming at song position" {
+    let t = Transport.new(freemix.types.TempoSetup { milli_bpm: 125_000, send_midi: true })?
+    let s = MidiSender.new()
+    let frames = live_grid()
+    t.connected(true)
+    t.sample(0, frames, 0)?
+    assert s.due(t, 0) == [MidiPulse.Start, MidiPulse.Clock]
+    for n in 1..=48u64 {
+        assert s.due(t, n * 20 - 1).is_empty()
+        t.sample(n, frames, n * 20)?
+        assert s.due(t, n * 20) == [MidiPulse.Clock]
+    }
+    t.control(.Stop, 1, 960)?
+    assert s.due(t, 960) == [MidiPulse.Stop, MidiPulse.Position { sixteenths: 8 }]
+    t.control(.Position { sixteenths: 16 }, 1, 960)?
+    assert s.due(t, 960) == [MidiPulse.Position { sixteenths: 16 }]
+    t.control(.Continue, 1, 960)?
+    assert s.due(t, 960) == [MidiPulse.Position { sixteenths: 16 }, MidiPulse.Continue, MidiPulse.Clock]
+    assert s.end() == [MidiPulse.Stop] && s.end().is_empty()
+}
+
+test "beat transport: a replacement master and a full queue both retire the old lock" {
+    let t = Transport.new(freemix.types.TempoSetup { milli_bpm: 90_000, follow_midi: true })?
+    let frames = live_grid()
+    t.connected(true)
+    t.receive(.Start, 0)
+    for n in 0..=8u64 {
+        t.receive(.Clock, n * 20)
+        t.sample(n, frames, n * 20)?
+    }
+    assert t.ready() && t.frame.now.milli_bpm == 125_000
+    let epoch = t.frame.epoch
+    t.connected(false)
+    t.connected(true)
+    assert !t.ready()
+    t.receive(.Clock, 180)
+    t.sample(9, frames, 180)?
+    assert t.frame.lost && !t.ready() && t.frame.epoch > epoch && t.frame.now.milli_bpm == 125_000
+    t.receive(.Clock, 200)
+    t.sample(10, frames, 200)?
+    assert t.ready() && !t.frame.lost
+    for _ in 0..257 { t.receive(.Clock, 220) }
+    assert !t.ready()
+    t.sample(11, frames, 220)?
+    assert t.frame.lost && !t.ready()
+    t.receive(.Clock, 240)
+    t.sample(12, frames, 240)?
+    assert t.ready()
+    t.receive(.Stop, 245)
+    assert !t.ready()
+    t.sample(13, frames, 260)?
+    assert !t.frame.running
+}
+
+test "beat transport: song position restores the exact pulse on reconnect and never wraps" {
+    let t = Transport.new(freemix.types.TempoSetup { milli_bpm: 125_000, send_midi: true })?
+    let s = MidiSender.new()
+    let frames = live_grid()
+    t.connected(true)
+    t.sample(0, frames, 0)?
+    t.sample(11, frames, 220)?
+    // The first clock after Continue names pulse 6. The sixth names 11.
+    assert s.due(t, 220) == [MidiPulse.Position { sixteenths: 1 }, MidiPulse.Continue, MidiPulse.Clock,
+        MidiPulse.Clock, MidiPulse.Clock, MidiPulse.Clock, MidiPulse.Clock, MidiPulse.Clock]
+    assert s.due(t, 239).is_empty()
+    assert s.due(t, 240) == [MidiPulse.Clock]
+    t.connected(false)
+    assert s.due(t, 241) == [MidiPulse.Stop]
+    t.connected(true)
+    t.sample(13, frames, 260)?
+    assert t.frame.lost
+    assert s.due(t, 260) == [MidiPulse.Position { sixteenths: 2 }, MidiPulse.Continue, MidiPulse.Clock, MidiPulse.Clock]
+    t.sample(14, frames, 280)?
+    assert !t.frame.lost
+    assert s.end() == [MidiPulse.Stop]
+    t.sample(98_304, frames, 1_966_080)?
+    assert s.due(t, 1_966_080) == [MidiPulse.Continue, MidiPulse.Clock]
+}

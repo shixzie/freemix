@@ -323,7 +323,7 @@ priv fn audit_effect(kind: str) -> Option<AuditEffect> {
             | "script_started" | "script_fault" | "script_budget_exhausted" | "script_stopped" | "overlay_queue_changed"
             | "outcome" => .Some(.Live),
         "cue_list_set" | "media_configured" | "media_settings_changed" | "input_video_delay_changed" => .Some(.Edit),
-        "scene_layer_changed" | "scene_flatten_changed" => .Some(.Scenes),
+        "scene_layer_changed" | "scene_flatten_changed" | "scene_reference_changed" => .Some(.Scenes),
         // The last one of a title in a batch has a public payload, and an
         // added title comes with its input, which has the edit history.
         "title_fields_updated" | "title_added" => .Some(.Titles),
@@ -412,7 +412,7 @@ priv fn reducer_follows(payload: freemix.protocol.EventPayload) -> bool {
             | .ShortcutChanged { .. } | .DesiredSwitcher { .. } | .OverlayChanged { .. } | .InputAudioChanged { .. }
             | .RecordingChanged { .. } | .StreamChanged { .. } | .LiveLanChanged { .. } | .MultiviewChanged { .. }
             | .SecondaryMixChanged { .. } | .SecondaryMixLive { .. } | .StingerSlotsChanged { .. } | .PlaylistChanged { .. }
-            | .LogicalOutputChanged { .. } | .DisplayOutputChanged { .. } => true,
+            | .LogicalOutputChanged { .. } | .DisplayOutputChanged { .. } | .EditLockChanged { .. } => true,
         _ => false,
     }
 }

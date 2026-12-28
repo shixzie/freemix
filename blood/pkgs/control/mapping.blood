@@ -221,7 +221,7 @@ fn replay_operation_to_engine(
         }
         .Configure { .. } | .MarkIn | .MarkOut | .CaptureMarks { .. } | .CaptureLast { .. } | .CaptureRecorded { .. }
         | .RenameEvent { .. } | .DeleteEvent { .. } | .Cue { .. } | .Angle { .. }
-        | .Link { .. } | .PlaylistSet { .. } | .PlaylistFromList { .. }
+        | .Link { .. } | .PlaylistSet { .. } | .PlaylistFromList { .. } | .PlaylistFromBin { .. }
         | .PlaylistNext { .. } | .PlaylistPrev { .. } | .Return { .. } | .Library { .. } => {
             .Err(ControlRefusal.unsupported(
                 "operation",
@@ -486,6 +486,7 @@ pub fn command_payload_to_engine_plan(
         .Redo { expected_edit } => .Ok(ControlCommandPlan {
             commands: [freemix.engine.EngineCommand.Redo { expected_edit: .Some(expected_edit) }],
         }),
+        .SetEditLock { scope, locked } => edit_lock_plan(scope, locked),
         .Disc { .. } | .PageNavigate { .. } => .Err(ControlRefusal.unsupported(
             "operation",
             "paged_unsupported",
@@ -713,6 +714,7 @@ pub fn payload_required_action(
         .ConfigureMedia { .. } | .LiveLanSet { .. } | .MultiviewSet { .. } | .SetLogicalOutput { .. }
         | .ClearLogicalOutput { .. } | .SetDisplayOutput { .. } | .ClearDisplayOutput { .. }
         | .Undo { .. } | .Redo { .. } => freemix.auth.Action.EditProject,
+        .SetEditLock { .. } => .SetEditLock,
         .Playlist { operation: .Set { .. } | .Times { .. } } => .EditProject,
         .Playlist { .. } => freemix.auth.Action.PlaylistControl,
         .Replay { operation } => match operation {

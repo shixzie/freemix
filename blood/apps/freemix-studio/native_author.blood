@@ -209,7 +209,7 @@ priv fn author_cue_out(s: CaState) -> u64 { if s.flight is .Some(f) { f.order.to
 priv fn author_template_out(s: TplState) -> u64 { if s.flight is .Some(f) { f.token } else { 0 } }
 
 // Reading a list as a playlist changes nothing.
-priv fn author_list_out(s: LbState) -> u64 { if s.flight is .Some(f) && f.operation.act is .Edit { .. } { f.operation.token } else { 0 } }
+priv fn author_list_out(s: LbState) -> u64 { if s.flight is .Some(f) && lb_lost_kind(f.operation.act) != .Read { f.operation.token } else { 0 } }
 
 // ---- Hearing the workers -------------------------------------------------
 

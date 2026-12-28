@@ -123,6 +123,9 @@ pub struct ApiStatusView {
     pub frame: u64 = 0
     pub transition_elapsed_frames: u32 = 0
     pub transition_duration_frames: u32 = 0
+    /// Only configured slots. A running manual transition also blocks a Stinger.
+    @std.Json(omit_empty: true) pub stingers: Vec<freemix.protocol.StingerStatus> = []
+    @std.Json(omit_empty: true) pub main_mix_busy: Option<bool> = .None
     pub show_name: str
     pub desired_program: u64
     pub desired_preview: u64
@@ -180,6 +183,8 @@ pub struct ApiCutRequest {
 @derive(Eq, Show, std.Json)
 pub struct ApiTransitionRequest {
     pub idempotency_key: Option<str> = .None
+    /// Guards a single take of the existing Preview. Required for stinger_1..stinger_8.
+    @std.Json(omit_empty: true) pub expected_revision: Option<u64> = .None
     pub kind: str = "fade"
     pub duration_ms: Option<u32> = .None
     pub input: Option<u64> = .None
@@ -296,6 +301,8 @@ pub fn api_status_view(snapshot: freemix.protocol.SnapshotMessage) -> ApiStatusV
         frame: snapshot.frame,
         transition_elapsed_frames: snapshot.transition_elapsed_frames,
         transition_duration_frames: snapshot.transition_duration_frames,
+        stingers: snapshot.stingers.clone(),
+        main_mix_busy: if snapshot.stingers.is_empty() { .None } else { .Some(snapshot.main_mix_busy()) },
         show_name: snapshot.show_name.clone(),
         desired_program: snapshot.desired_program.value,
         desired_preview: snapshot.desired_preview.value,

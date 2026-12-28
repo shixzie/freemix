@@ -1,0 +1,190 @@
+namespace freemix.api
+
+// Each data mapping fills a title. The listener owns only the cadence of
+// Auto Next. Hold, resume, row navigation and all writes use the same live
+// feed desk as Studio, with its grants, revision and replacement checks.
+
+priv const VMIX_ROW_MS: u64 = 5_000
+
+@derive(Eq, Show)
+pub struct VmixRows {
+    priv source: str
+    priv order: freemix.protocol.FeedDeskOrder
+    priv previous: Option<u64> = .None
+}
+
+priv struct VmixMapping {
+    run: u64
+    row: freemix.protocol.FeedDeskMapping
+}
+
+priv fn vmix_data_editor(job: VmixJob) fails { ApiError } {
+    if job.caller.web || !job.caller.role.allows_edit() { fail vmix_denied("not authorized to change data rows") }
+}
+
+/// Prefer the exact mapping id. A source name alone must identify one
+/// title across all pages, even if the first page contained a match.
+priv fn vmix_mapping(job: VmixJob, name: str, input: Option<freemix.protocol.WireInputId> = .None)
+    -> VmixMapping needs { freemix.server.ProductionHost } fails { ApiError } {
+    let start: u32 = 0
+    let alias: Option<VmixMapping> = .None
+    let ambiguous = false
+    for _ in 0..VMIX_PAGES {
+        let .Some(page) = freemix.server.ProductionHost.feed_desk(job.caller,
+            freemix.protocol.FeedDeskRequest { request_id: VMIX_READ.clone(), ask: .Mappings { start } }) else { fail vmix_unavailable("there is no data source") }
+        let .Mappings { total, rows, .. } = page.reply else { fail vmix_unavailable("there is no data source") }
+        for row in rows {
+            if input == .Some(row.input) || name == row.id { return VmixMapping { run: page.run, row: row.clone() } }
+            if name == row.source {
+                ambiguous = alias.is_some()
+                alias = .Some(VmixMapping { run: page.run, row: row.clone() })
+            }
+        }
+        start += rows.len().to_u32()
+        if start >= total { break }
+        if rows.is_empty() { fail vmix_unavailable("the data source list is incomplete") }
+    }
+    if input.is_some() { fail vmix_unavailable("no data source fills this title") }
+    if ambiguous { fail vmix_bad("more than one title uses this source, choose its mapping id") }
+    let .Some(found) = alias else { fail vmix_bad("there is no data source named ${name}") }
+    move found
+}
+
+priv fn vmix_bind_row(found: VmixMapping, change: freemix.protocol.FeedDeskChange) -> freemix.protocol.FeedDeskOrder fails { ApiError } {
+    match found.row.bind_order(found.run, change) {
+        .Ok(order) => move order,
+        .Err(fault) => fail vmix_unavailable("data source ${fault.token()}"),
+    }
+}
+
+priv fn vmix_send_row(mut job: VmixJob, order: freemix.protocol.FeedDeskOrder) -> u64
+    needs { freemix.server.ProductionHost } fails { ApiError } {
+    let id = job.next_id()
+    let request = freemix.protocol.FeedDeskRequest { request_id: id.clone(), ask: .Change { order: order.clone() } }
+    let .Some(answer) = freemix.server.ProductionHost.feed_desk(job.caller, request) else { fail vmix_unavailable("there is no data source") }
+    match answer.reply {
+        .Taken { mapping, serial } if answer.run == order.run && mapping == order.mapping && serial == order.serial.saturating_add(1) => serial,
+        .Refused { fault } => fail vmix_unavailable("data source ${fault.token()}"),
+        _ => fail vmix_unavailable("the data source gave no matching answer"),
+    }
+}
+
+priv fn vmix_move_row(mut job: VmixJob, found: VmixMapping, step: VmixPage, value: str)
+    needs { freemix.server.ProductionHost } fails { ApiError } {
+    let change: freemix.protocol.FeedDeskChange = match step {
+        .Next => .Move { to: .Next },
+        .Previous => .Move { to: .Previous },
+        .Select => .Row { row: vmix_whole(value, 0, freemix.protocol.MAX_FEED_ROW)? },
+    }
+    let _ = vmix_send_row(mut job, vmix_bind_row(found, change)?)?
+}
+
+/// The prepared texts of a title are the rows of the source that fills it.
+priv fn vmix_title_row(mut job: VmixJob, step: VmixPage) needs { freemix.server.ProductionHost } fails { ApiError } {
+    vmix_data_editor(job)?
+    let input = job.input()?
+    let found = vmix_mapping(job, "", .Some(input))?
+    let value = if step is .Select { job.value()? } else { "" }
+    vmix_move_row(mut job, found, step, value)?
+}
+
+/// Source[,Table] with one trailing zero-based row for Select. A FreeMix
+/// mapping has only one table.
+priv fn vmix_data(mut job: VmixJob, mut presets: VmixPresets, act: VmixData)
+    needs { freemix.server.ProductionHost } fails { ApiError } {
+    vmix_data_editor(job)?
+    let parts = std.text.split(job.value()?, ",")
+    let fields = if act is .Row(.Select) { 2u64 } else { 1u64 }
+    if parts.len() < fields || parts.len() > fields + 1 || parts[0].is_empty() {
+        fail vmix_bad("Value needs a data source, optionally a table, and a row only for Select")
+    }
+    let found = vmix_mapping(job, parts[0])?
+    match act {
+        .Row(step) => vmix_move_row(mut job, found, step, parts[parts.len() - 1])?,
+        .Play(want) => vmix_data_play(mut job, mut presets, found, want)?,
+        .AutoNext(want) => vmix_auto_rows(job, mut presets, found, want)?,
+    }
+}
+
+priv fn vmix_row_index(presets: VmixPresets, found: VmixMapping) -> Option<u64> {
+    for i in 0..presets.timed.len() {
+        if presets.timed[i].task is .Rows(data) && data.order.mapping == found.row.id { return .Some(i) }
+    }
+    .None
+}
+
+/// A user pressing Play cannot acknowledge an edit conflict or overwrite
+/// a newer title. Those decisions belong to the full feed desk.
+priv fn vmix_data_play(mut job: VmixJob, mut presets: VmixPresets, found: VmixMapping, want: VmixWant)
+    needs { freemix.server.ProductionHost } fails { ApiError } {
+    let .Some(detail) = found.row.detail else { fail vmix_unavailable("the data source cannot be read") }
+    if detail.waiting { fail vmix_unavailable("the previous data order is still pending") }
+    if !(found.row.state is .Held | .Current) { fail vmix_unavailable("this source needs attention at the feed desk") }
+    let playing = found.row.state != .Held
+    if want.after(playing) == playing { return }
+    let change: freemix.protocol.FeedDeskChange = if playing { .Hold } else {
+        let .Some(title_revision) = detail.title_revision else { fail vmix_unavailable("the title cannot be read") }
+        if detail.mapped_revision != .Some(title_revision) { fail vmix_unavailable("the title changed while held, review it at the feed desk") }
+        .Resume { title_revision }
+    }
+    let order = vmix_bind_row(found, change)?
+    let serial = vmix_send_row(mut job, order)?
+    // Keep a timer through our own hold and resume, never through another
+    // operator's row change or a replacement feed.
+    let .Some(i) = vmix_row_index(presets, found) else { return }
+    let .Rows(data) = presets.timed[i].task else { return }
+    order.change = .Move { to: .Next }
+    if data.order != order || data.source != found.row.source { return }
+    let next = data.clone()
+    next.order.serial = serial
+    presets.timed[i].task = .Rows(move next)
+    presets.timed[i].next_ms = job.now_ms.saturating_add(VMIX_ROW_MS)
+}
+
+priv fn vmix_bound_next(job: VmixJob, found: VmixMapping) -> freemix.protocol.FeedDeskOrder fails { ApiError } {
+    if job.snapshot.edit_locks.project || job.snapshot.edit_locks.is_input_locked(found.row.input) {
+        fail vmix_unavailable("the data title is locked")
+    }
+    let order = vmix_bind_row(found, .Move { to: .Next })?
+    let .Some(detail) = found.row.detail else { fail vmix_unavailable("the data source cannot be read") }
+    if detail.row.is_none() || detail.title_revision.is_none() || detail.mapped_revision != detail.title_revision {
+        fail vmix_unavailable("review the title at the feed desk before enabling auto next")
+    }
+    if detail.last is .Some(last) && (last.serial != detail.serial || last.result != .Done) {
+        fail vmix_unavailable("the last data order did not complete")
+    }
+    move order
+}
+
+priv fn vmix_auto_rows(job: VmixJob, mut presets: VmixPresets, found: VmixMapping, want: VmixWant) fails { ApiError } {
+    if !presets.kept { fail vmix_unavailable("auto next needs the vMix listener") }
+    let at = vmix_row_index(presets, found)
+    if !want.after(at.is_some()) {
+        if at is .Some(i) { let _ = presets.timed.try_remove(i) }
+        return
+    }
+    if found.row.state != .Current { fail vmix_unavailable("start the data source before enabling auto next") }
+    let order = vmix_bound_next(job, found)?
+    if at is .Some(i) {
+        if presets.timed[i].task is .Rows(data) && data.order == order && data.source == found.row.source { return }
+        let _ = presets.timed.try_remove(i)
+    }
+    vmix_timed_room(presets)?
+    vmix_begin(mut presets, job, .Rows(VmixRows { source: found.row.source.clone(), order: move order }), VMIX_ROW_MS)
+}
+
+/// Advance once per dwell, never catch up in a burst. A replacement,
+/// manual navigation or a refusal stops this listener's timer.
+priv fn vmix_next_data(mut job: VmixJob, data: VmixRows) -> Option<VmixRows>
+    needs { freemix.server.ProductionHost } fails { ApiError } {
+    vmix_data_editor(job)?
+    let found = vmix_mapping(job, data.order.mapping)?
+    if data.source != found.row.source || vmix_bound_next(job, found)? != data.order { return .None }
+    if found.row.state == .Held { return .Some(data.clone()) }
+    let .Some(detail) = found.row.detail else { return .None }
+    if found.row.state != .Current || detail.row == data.previous { return .None }
+    let next = data.clone()
+    next.order.serial = vmix_send_row(mut job, data.order)?
+    next.previous = detail.row
+    .Some(move next)
+}

@@ -201,6 +201,7 @@ test "omt peer: received pictures, sound and tally follow the show and a lost li
             }
         }
         assert heard >= 8 && desk.feeds[0].state == "playing"
+        assert desk.feeds[0].pace.without == 0
         assert OmtBook.tallies()[0] == (id.value, false, false)
         // On air through the bus, then only through a cue.
         show.switcher.mixes[0].program = .Input(id)
@@ -214,16 +215,20 @@ test "omt peer: received pictures, sound and tally follow the show and a lost li
         OmtBook.health(OmtInputHealth { connected: false, generation: 1, fault: .Some("closed"), pictures: 12 })
         omt_receive_tick(mut desk, show, 1_600, mut frames, mut quiet)
         assert frames.is_empty() && desk.feeds[0].state == "recovering"
+        assert desk.feeds[0].pace.without == 3
         OmtBook.health(OmtInputHealth { connected: true, generation: 2, pictures: 9, unsupported: 9 })
         omt_receive_tick(mut desk, show, 1_600, mut frames, mut quiet)
         assert desk.feeds[0].clock is .None && desk.feeds[0].fault == .Some("unsupported_codec")
         let .Some(report) = describe_omt(desk) else { assert false; return }
         assert !std.json.encode(report).contains("10.0.0.4") && report.inputs[0].generation == 2
+        let live = new_media()
+        live.omt = move desk
+        assert input_looks(live) == [freemix.daemon_statistics.InputLook { input: id.value, without: 4 }]
         // Another source under the same ID was never approved.
         show.inputs[2].generation += 1
         OmtBook.picture(id.value, omt_sample(200))
-        omt_receive_tick(mut desk, show, 1_600, mut frames, mut quiet)
-        assert desk.feeds.is_empty() && frames.is_empty() && OmtBook.revoked() == [id.value]
+        omt_receive_tick(mut live.omt, show, 1_600, mut frames, mut quiet)
+        assert input_looks(live).is_empty() && live.omt.feeds.is_empty() && frames.is_empty() && OmtBook.revoked() == [id.value]
     } }
 }
 

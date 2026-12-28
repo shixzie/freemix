@@ -1,0 +1,32 @@
+namespace freemix_studio_main
+
+test "Studio padlocks: project unlock and full input IDs use the state last painted" {
+    let view = input_check_view()
+    let input = 5_000_000_000u64
+    let seen: Option<u64> = .Some(view.revision)
+    assert plan_padlock(view, input, IN_LOCK_INPUT, seen).is_err()
+    view.can_set_locks = true
+    let lock = plan_padlock(view, input, IN_LOCK_INPUT, seen)
+    assert lock == .Ok(.SetEditLock { scope: .Input(input_wire(input)), locked: true, revision: view.revision })
+    view.locked_inputs = [input]
+    view.project_locked = true
+    view.edit_refusal = .Some(freemix.ui.PROJECT_LOCKED_REASON.clone())
+    view.revision += 1
+    assert plan_padlock(view, input, IN_LOCK_INPUT, seen).is_err() && plan_padlock(view, input, IN_LOCK_PROJECT, seen).is_err()
+    assert plan_padlock(view, 0, IN_LOCK_PROJECT, .Some(view.revision)) == .Ok(.SetEditLock {
+        scope: .Project, locked: false, revision: view.revision })
+    assert plan_padlock(view, input, IN_LOCK_INPUT, .Some(view.revision)) == .Ok(.SetEditLock {
+        scope: .Input(input_wire(input)), locked: false, revision: view.revision })
+    for missing in [0u64, 77u64] { assert plan_padlock(view, missing, IN_LOCK_INPUT, .Some(view.revision)).is_err() }
+    for tag in [IN_LOCK_INPUT, IN_LOCK_PROJECT] {
+        assert plan_padlock(view, input, tag, .None).is_err()
+        for condition in 0..4 {
+            let copy = view.clone()
+            if condition == 0 { copy.online = false }
+            if condition == 1 { copy.busy = true }
+            if condition == 2 { copy.settling = true }
+            if condition == 3 { copy.can_set_locks = false }
+            assert plan_padlock(copy, input, tag, .Some(view.revision)).is_err()
+        }
+    }
+}

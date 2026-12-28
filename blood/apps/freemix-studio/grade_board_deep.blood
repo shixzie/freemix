@@ -16,6 +16,36 @@ priv const GB_WHEEL_FIELDS: [str; 16] = [
 
 priv const GB_HUE_NAMES: [str; 3] = ["Hue by hue / Tono por tono", "Sat. by hue / Sat. por tono", "Sat. by luma / Sat. por luma"]
 
+// The same four midtone channels can be shown in two units.
+priv fn gb_midtone_unit(field: GbField) -> Option<bool> {
+    match field { .Gamma(_) => .Some(true), .Wheel(n) if n / 4 == 1 => .Some(false), _ => .None }
+}
+
+priv fn gb_display_refusal(s: GbState, tag: i64) -> str {
+    if !s.deep { return "Show the wheels and curves first. / Muestra antes las ruedas y curvas." }
+    if tag == GB_GAMMA && s.bad.any({ row => gb_midtone_unit(row.0).is_some() }) {
+        return "Finish the midtone values before switching units. / Completa los medios tonos antes de cambiar de unidad."
+    }
+    ""
+}
+
+// Power is stored in millionths. Eight places for its reciprocal keep all
+// those values distinct, even near a power of ten.
+priv fn gb_reciprocal() -> i64 { freemix.color.DEPTH_UNIT.to_i64() * designer_power(8) }
+
+priv fn gb_gamma_text(power: i32) -> str {
+    if power <= 0 { return "" }
+    let unit = power.to_i64()
+    designer_decimal((gb_reciprocal() + unit / 2) / unit, 8)
+}
+
+priv fn gb_gamma_power(text: str) -> Option<i32> {
+    let value = designer_parse(text, 8)?
+    let unit = gb_reciprocal()
+    if value < unit / freemix.color.MAX_DEPTH_POWER.to_i64() || value > unit / freemix.color.MIN_DEPTH_POWER.to_i64() { return .None }
+    .Some(((unit + value / 2) / value).to_i32())
+}
+
 priv fn gb_wheel_get(w: freemix.color.GradeWheels, n: u8) -> i32 {
     let wheel = match n / 4 { 0 => w.lift, 1 => w.power, 2 => w.gain, _ => w.offset }
     match n % 4 { 0 => wheel.master, 1 => wheel.red, 2 => wheel.green, _ => wheel.blue }
@@ -42,6 +72,7 @@ priv fn gb_deep_text(field: GbField, v: freemix.protocol.GradeDeskValues) -> str
     let wheels = depth.wheels ?? freemix.color.GradeWheels.neutral()
     match field {
         .Wheel(n) => designer_decimal(gb_wheel_get(wheels, n).to_i64(), 6),
+        .Gamma(n) => gb_gamma_text(gb_wheel_get(wheels, n + 4)),
         .WheelSaturation => designer_decimal(wheels.saturation.to_i64(), 4),
         .Curve(n) => (gb_curve_get(depth.curves ?? freemix.color.GradeCurveSet {}, n) ?? freemix.color.GradeCurve.identity()).text(),
         .Hue(n) => if gb_hue_get(depth.hues ?? freemix.color.GradeHueCurves {}, n) is .Some(c) { c.text() } else { "" },
@@ -55,6 +86,10 @@ priv fn gb_deep_typed(field: GbField, text: str, now: freemix.protocol.GradeDesk
     let depth = now.depth ?? freemix.color.GradeDepth {}
     let wheels = depth.wheels ?? freemix.color.GradeWheels.neutral()
     match field {
+        .Gamma(n) => {
+            wheels = gb_wheel_set(wheels, n + 4, gb_gamma_power(text)?)
+            depth.wheels = .Some(wheels)
+        }
         .Wheel(_) | .WheelSaturation => {
             let value = designer_parse(text, if field is .WheelSaturation { 4 } else { 6 })?
             if value < -100_000_000 || value > 100_000_000 { return .None }
@@ -94,6 +129,7 @@ priv fn gb_deep_typed(field: GbField, text: str, now: freemix.protocol.GradeDesk
 
 priv fn gb_deep_need(field: GbField) -> str {
     match field {
+        .Gamma(_) => "Gamma is 0.1 to 10, up to eight decimals. / Gamma de 0,1 a 10 con hasta ocho decimales.",
         .Wheel(n) => match n / 4 {
             0 => "Lift is -1 to 1, and never above gain. / Los negros van de -1 a 1 y nunca por encima de la ganancia.",
             1 => "Power is 0.1 to 10. / La potencia va de 0.1 a 10.",
@@ -114,6 +150,7 @@ priv fn gb_deep_need(field: GbField) -> str {
 
 priv fn gb_deep_name(field: GbField) -> str {
     match field {
+        .Gamma(n) => gb_both("Gamma / Gamma", GB_CHANNEL_NAMES[n.to_u64()]),
         .Wheel(n) => GB_WHEEL_FIELDS[n.to_u64()].clone(),
         .WheelSaturation => "Saturation of the wheels, percent / Saturación de las ruedas, por ciento",
         .Curve(n) => gb_both("Curve, / Curva,", GB_CHANNEL_NAMES[n.to_u64()]),
@@ -129,6 +166,7 @@ priv fn gb_deep_name(field: GbField) -> str {
 
 priv fn gb_deep_help(field: GbField) -> str {
     match field {
+        .Gamma(_) => "0.1 to 10. One is neutral. Higher gamma brightens midtones. / De 0,1 a 10. Uno es neutro. Más gamma aclara los medios tonos.",
         .Wheel(n) => match n / 4 {
             0 => "-1 to 1, where 0 is neutral. Moves black and leaves white. / De -1 a 1; 0 es neutro. Mueve el negro y deja el blanco.",
             1 => "0.1 to 10, where 1 is neutral. Less brightens the middle. It is 1 divided by gamma. / De 0.1 a 10; 1 es neutro. Menos aclara los medios. Es 1 dividido entre gamma.",

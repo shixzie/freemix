@@ -16,24 +16,31 @@ priv fn presenter_shot_large(shot: Option<PresenterShot>) -> str { if shot is .S
 
 /// Asks for that slide's picture again, soon or at the usual pace.
 priv fn presenter_link_again(mut s: PresenterLink, page: u32, soon: bool, now_ms: u64) {
-    let .Some(slide) = s.slide else { return }
+    let .Some(slide) = s.view.slide else { return }
     let at: Option<u64> = .Some(if soon { now_ms.saturating_sub(PRESENTER_SHOT_MS - PRESENTER_POLL_MS) } else { now_ms })
-    if page == slide.current { s.now_at = at } else if page == slide.current + 1 { s.after_at = at }
+    if page == slide.current { s.now_at = at } else if presenter_after(slide) == .Some(page) { s.after_at = at }
 }
 
-/// Keeps a picture on its way if its slide is still one of the two.
+priv fn presenter_caption(slide: freemix.protocol.PagedSlide, page: u32) -> Option<str> {
+    if page == slide.current { return .Some(slide.title.clone()) }
+    if presenter_after(slide) == .Some(page) { return .Some(slide.next.clone()) }
+    .None
+}
+
+/// A page number alone can survive replacement of the slide in that slot.
 priv fn presenter_link_turned(mut s: PresenterLink, old: freemix.protocol.PagedSlide, slide: freemix.protocol.PagedSlide) {
     s.small = 0
-    let keep = if s.join is .Some(join) { old.count == slide.count && (join.page == slide.current || join.page == slide.current + 1) } else { false }
-    if !keep { s.join = .None }
+    let .Some(join) = s.join else { return }
+    let caption = presenter_caption(slide, join.page)
+    if old.count != slide.count || caption.is_none() || caption != presenter_caption(old, join.page) { s.join = .None }
 }
 
 /// A part. `first`: of a new look at `page`, not of the picture on its way.
 priv fn presenter_link_part(mut s: PresenterLink, page: u32, first: bool, part: freemix.protocol.PagedPicturePart, now_ms: u64) {
-    let .Some(slide) = s.slide else { return }
+    let .Some(slide) = s.view.slide else { return }
     if first {
         // The one on screen already.
-        let held = presenter_shot_large(if page == slide.current { presenter_shot_name(s.now) } else { presenter_shot_name(s.after) })
+        let held = presenter_shot_large(if page == slide.current { presenter_shot_name(s.view.now) } else { presenter_shot_name(s.view.after) })
         if held == part.digest { return }
         s.join = .Some(PresenterJoin { page, picture: freemix.protocol.PagedPictureAssembly.new() })
     }
@@ -58,8 +65,8 @@ priv fn presenter_shot_name(shot: Option<PresenterShot>) -> Option<PresenterShot
 }
 
 priv fn presenter_link_put(mut s: PresenterLink, move shot: PresenterShot) {
-    let .Some(slide) = s.slide else { return }
-    if shot.page == slide.current { s.now = .Some(move shot) } else if shot.page == slide.current + 1 { s.after = .Some(move shot) } else { return }
+    let .Some(slide) = s.view.slide else { return }
+    if shot.page == slide.current { s.view.now = .Some(move shot) } else if presenter_after(slide) == .Some(shot.page) { s.view.after = .Some(move shot) } else { return }
     s.changed = true
 }
 

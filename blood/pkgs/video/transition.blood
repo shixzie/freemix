@@ -332,78 +332,23 @@ pub fn TransitionGeometry.identity() -> TransitionGeometry {
     TransitionGeometry { sin: 0.0, cos: 1.0, scale: 1.0, second_scale: 1.0, offset_x: 0.0, depth: 0.0, camera: 0.0 }
 }
 
-fn trig_millidegrees(millidegrees: u64) -> (f64, f64) {
-    let m = millidegrees % 360_000
-    if m == 0 { return (0.0, 1.0) }
-    if m == 90_000 { return (1.0, 0.0) }
-    if m == 180_000 { return (0.0, -1.0) }
-    if m == 270_000 { return (-1.0, 0.0) }
-    let degrees = m.to_f64() / 1000.0
-    let radians = degrees * std.f64.PI / 180.0
-    std.f64.sin_cos(radians)
+/// Both renderers use this mapping before choosing their sampling precision.
+pub fn TransitionShape.frame_move(shape: TransitionShape) -> Option<freemix.types.FrameMove> {
+    match shape {
+        .Fly => .Some(.Fly)
+        .FlyRotate => .Some(.FlyRotate)
+        .Cube => .Some(.Cube)
+        .CubeZoom => .Some(.CubeZoom)
+        .CrossZoom => .Some(.CrossZoom)
+        _ => .None
+    }
 }
 
-fn ratio_f64(top: u64, bottom: u64) -> f64 {
-    top.to_f64() / bottom.to_f64()
-}
-
-/// Parameters of `shape` on a frame `width` wide at progress
-/// `numerator / denominator`. A zero denominator or numerator beyond it is
-/// treated as full progress.
 pub fn TransitionGeometry.new(shape: TransitionShape, width: u32, numerator: u32, denominator: u32) -> TransitionGeometry {
-    let n: u64 = if denominator == 0 || numerator > denominator { 1 } else { numerator.to_u64() }
-    let d: u64 = if denominator == 0 || numerator > denominator { 1 } else { denominator.to_u64() }
-    let wide = width.to_u64()
-    let width_f = width.to_f64()
-    let remaining = d - n
-    if shape == .Fly || shape == .FlyRotate {
-        let sin = 0.0f64
-        let cos = 1.0f64
-        if shape == .FlyRotate {
-            let (s, c) = trig_millidegrees(180_000 * remaining / d)
-            sin = s
-            cos = c
-        }
-        return TransitionGeometry {
-            sin,
-            cos,
-            scale: ratio_f64(d + n, 2 * d),
-            second_scale: 1.0,
-            offset_x: ratio_f64(wide * remaining, d),
-            depth: 0.0,
-            camera: 0.0,
-        }
-    }
-    if shape == .Cube || shape == .CubeZoom {
-        let (sin, cos) = trig_millidegrees(90_000 * n / d)
-        let extra = 0.0f64
-        if shape == .CubeZoom {
-            let two_n = 2 * n
-            let abs_diff = if two_n >= d { two_n - d } else { d - two_n }
-            extra = ratio_f64(wide * (d - abs_diff), d)
-        }
-        return TransitionGeometry {
-            sin,
-            cos,
-            scale: 1.0,
-            second_scale: 1.0,
-            offset_x: 0.0,
-            depth: width_f / 2.0 + extra,
-            camera: 2.0 * width_f,
-        }
-    }
-    if shape == .CrossZoom {
-        return TransitionGeometry {
-            sin: 0.0,
-            cos: 1.0,
-            scale: ratio_f64(d + 2 * n, d),
-            second_scale: ratio_f64(3 * d - 2 * n, d),
-            offset_x: 0.0,
-            depth: 0.0,
-            camera: 0.0,
-        }
-    }
-    TransitionGeometry.identity()
+    let .Some(kind) = shape.frame_move() else { return TransitionGeometry.identity() }
+    let g = freemix.types.FrameMotion.at(kind, width, numerator, denominator)
+    TransitionGeometry { sin: g.sin, cos: g.cos, scale: g.scale, second_scale: g.second_scale,
+        offset_x: g.offset_x, depth: g.depth, camera: g.camera }
 }
 
 @derive(Copy, Eq, Show, Hash)
@@ -469,43 +414,6 @@ fn copy_pixel(mut out: Vec<u8>, dst_at: u64, frame: FrameBuffer, src_at: u64) {
     out[dst_at + 1] = frame.pixels[src_at + 1]
     out[dst_at + 2] = frame.pixels[src_at + 2]
     out[dst_at + 3] = frame.pixels[src_at + 3]
-}
-
-@derive(Copy, Show)
-struct FlyFace {
-    center_x: f64,
-    center_z: f64,
-    axis_x: f64,
-    axis_z: f64,
-    normal_x: f64,
-    normal_z: f64,
-    facing: f64,
-    camera: f64,
-}
-
-fn FlyFace.new(center_x: f64, center_z: f64, axis_x: f64, axis_z: f64, normal_x: f64, normal_z: f64, camera: f64) -> FlyFace {
-    FlyFace {
-        center_x,
-        center_z,
-        axis_x,
-        axis_z,
-        normal_x,
-        normal_z,
-        facing: center_x * normal_x + (camera + center_z) * normal_z,
-        camera,
-    }
-}
-
-fn FlyFace.hit(face: FlyFace, screen_x: f64, screen_y: f64) -> Option<(f64, f64)> {
-    let denominator = screen_x * face.normal_x + face.camera * face.normal_z
-    if !(face.facing < 0.0) || !(denominator < 0.0) { return .None }
-    let along = face.facing / denominator
-    let world_x = along * screen_x
-    let world_z = along * face.camera - face.camera
-    .Some((
-        (world_x - face.center_x) * face.axis_x + (world_z - face.center_z) * face.axis_z,
-        along * screen_y,
-    ))
 }
 
 /// Renders `shape` from `from` (Program) toward `to` (Preview) at progress
@@ -719,57 +627,20 @@ pub fn render_transition(
     } else {
         // Cube / CubeZoom
         let geometry = TransitionGeometry.new(shape, width, numerator, denominator)
-        let half = width_u.to_f64() / 2.0
-        let front = FlyFace.new(
-            -half * geometry.sin,
-            geometry.depth - half * geometry.cos,
-            geometry.cos,
-            -geometry.sin,
-            -geometry.sin,
-            -geometry.cos,
-            geometry.camera,
-        )
-        let right = FlyFace.new(
-            half * geometry.cos,
-            geometry.depth - half * geometry.sin,
-            geometry.sin,
-            geometry.cos,
-            geometry.cos,
-            -geometry.sin,
-            geometry.camera,
-        )
-        let center_x = (width_u - 1).to_f64() / 2.0
-        let center_y = (height_u - 1).to_f64() / 2.0
-        let half_w = width_u.to_f64() / 2.0
-        let half_h = height_u.to_f64() / 2.0
+        let cube = freemix.types.CubeView.new(width_u, geometry.sin, geometry.cos, geometry.depth, geometry.camera)
+        let center = (height_u - 1).to_f64() / 2.0
         let y: u64 = 0
         while y < height_u {
-            let screen_y = y.to_f64() + 0.5 - half_h
+            let screen_y = y.to_f64() - center
             let x: u64 = 0
             while x < width_u {
-                let screen_x = x.to_f64() + 0.5 - half_w
-                let hf = FlyFace.hit(front, screen_x, screen_y)
-                let hr = FlyFace.hit(right, screen_x, screen_y)
-                let color = Rgba8.transparent()
-                match (hf, hr) {
-                    (.Some(f), .Some(r)) => {
-                        let (a, b) = f
-                        let (ra, rb) = r
-                        if a < half {
-                            color = sample_transition_bilinear(from, a + center_x, b + center_y, .Right)
-                        } else {
-                            color = sample_transition_bilinear(to, ra + center_x, rb + center_y, .Left)
-                        }
+                let color = match cube.column(x) {
+                    .Some(c) => {
+                        let v = c.depth * screen_y + center
+                        if c.incoming { sample_transition_bilinear(to, c.u, v, if c.joined { .Left } else { .None }) }
+                        else { sample_transition_bilinear(from, c.u, v, if c.joined { .Right } else { .None }) }
                     }
-                    (.Some(f), .None) => {
-                        let (a, b) = f
-                        color = sample_transition_bilinear(from, a + center_x, b + center_y, .None)
-                    }
-                    (.None, .Some(h)) => {
-                        let (a, b) = h
-                        color = sample_transition_bilinear(to, a + center_x, b + center_y, .None)
-                    }
-                    (.None, .None) => {}
+                    .None => Rgba8.transparent()
                 }
                 let at = y * stride + x * 4
                 out[at] = color.r

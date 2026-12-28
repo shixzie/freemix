@@ -26,14 +26,13 @@ test "hostile: garbage, endless, short, foreign, repeated and cut frames cost an
     for what in [HostileFrame.Garbage, .Endless, .Short, .Foreign, .Again, .Skipped, .CutByCrash, .CutByStall] {
         provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, BridgePipes(rig_ports(rate)) } {
             let b = rig_open(["16x8@50:bgra"], .Some("16x8@50:bgra"), rate)?
-            let format = freemix.model.default_video_format()
             pump_device_bridge(mut b, 0)
             pump_device_bridge(mut b, 1)
             assert rig_status(b, 0).state == "running" && rig_status(b, 1).state == "running"
             // The output is child 1, the input child 2.
             BridgeRig.tick(2)
             pump_device_bridge(mut b, 2)
-            assert pull_device_input(mut b, 42, format, 960).picture.is_some()
+            assert pull_device_input(mut b, 42, 960).picture.is_some()
             BridgeRig.inject(2, hostile_bytes(what, BridgeRig.record(2)))
             if what == .CutByCrash { BridgeRig.exit(2) }
             pump_device_bridge(mut b, 20)
@@ -44,7 +43,7 @@ test "hostile: garbage, endless, short, foreign, repeated and cut frames cost an
             let s = rig_status(b, 1)
             assert s.state == "waiting" && s.retries == 1
             assert s.fault == .Some(match what { .CutByCrash => "ended", .CutByStall => "stalled", _ => "protocol" })
-            let got = pull_device_input(mut b, 42, format, 960)
+            let got = pull_device_input(mut b, 42, 960)
             assert !got.live && got.picture.is_none()
             // The announced size was never made room for.
             assert b.lanes[1].host.is_none() && b.lanes[1].pictures.is_empty()

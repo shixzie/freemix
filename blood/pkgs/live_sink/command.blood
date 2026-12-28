@@ -44,6 +44,10 @@ priv fn muxer_name(c: SinkContainer) -> str {
 /// `delay_moov` keeps the edit list that hides AAC priming, which `empty_moov` would lose.
 priv const MOVFLAGS: str = "+frag_keyframe+delay_moov+default_base_moof"
 
+/// Keep direct editing recordings readable through completed clusters. This
+/// bounds muxer buffering in media time, not the time an OS flush takes.
+priv const EDIT_CLUSTER_MS: u64 = 250
+
 priv fn add_wav(mut args: Vec<str>, path: str, tracks: bool) {
     add(mut args, ["-map", "1:a:0"])
     if tracks { add_main_pair(mut args) }
@@ -64,6 +68,7 @@ priv fn add_target(mut args: Vec<str>, spec: SinkSpec) fails { SinkError } {
                 return
             }
             if container == .Mp4 { add(mut args, ["-movflags", MOVFLAGS]) }
+            if spec.encoder.codec().editing() { add(mut args, ["-cluster_time_limit", "${EDIT_CLUSTER_MS}", "-flush_packets", "1"]) }
             add(mut args, ["-f", muxer_name(container), "file:${path}"])
             if wav is .Some(w) { add_wav(mut args, w, spec.tracks.is_some()) }
         }
@@ -73,6 +78,14 @@ priv fn add_target(mut args: Vec<str>, spec: SinkSpec) fails { SinkError } {
                 "-reset_timestamps", "1",
             ])
             if container == .Mp4 { add(mut args, ["-segment_format_options", "movflags=${MOVFLAGS}"]) }
+            if spec.encoder.codec().editing() {
+                // Cut on complete pictures with their own samples. MPEG-2
+                // reports a decoder delay even here with no B pictures.
+                // Its leading negative DTS would move the first boundary.
+                if spec.encoder == .Mpeg2Yuv422 { add(mut args, ["-bsf:v", "setts=pts=PTS:dts=PTS"]) }
+                add(mut args, ["-bsf:a", "pcm_rechunk=r=${spec.fps_num}/${spec.fps_den}:p=0",
+                    "-segment_format_options", "cluster_time_limit=${EDIT_CLUSTER_MS}:flush_packets=1"])
+            }
             // Relative to the child's directory, so a `%` in `dir` is never a pattern.
             args.push(if container == .Mp4 { "seg-%05d.mp4" } else { "seg-%05d.mkv" })
             if wav { add_wav(mut args, "${dir}/audio.wav", spec.tracks.is_some()) }
@@ -163,7 +176,9 @@ priv fn sink_args(spec: SinkSpec, preset: Option<str>, node: u64 = 128) -> Vec<s
     add(mut args, ["-map", "0:v:0", "-map", "1:a:0"])
     if spec.tracks is .Some(tracks) { add_track_maps(mut args, tracks) }
     add_video(mut args, spec, rate)
-    if spec.tracks is .Some(tracks) { add_track_codecs(mut args, tracks, spec.audio_kbps) } else {
+    if spec.tracks is .Some(tracks) { add_track_codecs(mut args, tracks, spec.audio_kbps, spec.encoder.codec().editing()) }
+    else if spec.encoder.codec().editing() { add(mut args, ["-c:a", "pcm_s24le", "-ar", "48000", "-ac", "2"]) }
+    else {
         add(mut args, ["-c:a", "aac", "-b:a", "${spec.audio_kbps}k", "-ar", "48000", "-ac", "2"])
     }
     if spec.target is .File { .. } && spec.timecode is .Some(number) &&
@@ -179,8 +194,8 @@ priv fn add_video(mut args: Vec<str>, spec: SinkSpec, rate: str) {
     add_video_filter(mut args, spec)
     add(mut args, ["-r", rate.clone(), "-fps_mode", "cfr"])
     add_video_encoder(mut args, spec)
-    add_deep_tags(mut args, spec)
-    if spec.encoder == .Ffv1 { add(mut args, ["-g", "1"]); return }
+    add_output_tags(mut args, spec)
+    if spec.encoder.codec().intra() { add(mut args, ["-g", "1"]); return }
     add(mut args, [
         "-b:v", "${spec.video_kbps}k", "-maxrate:v", "${spec.video_kbps}k",
         "-bufsize:v", "${if spec.target is .Srt { .. } { srt_burst_kbits(spec) } else { spec.video_kbps * 2 }}k", "-g", "${gop}",

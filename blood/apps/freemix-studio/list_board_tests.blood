@@ -3,35 +3,8 @@ namespace freemix_studio_main
 // The Media Lists page without a session or a window. `lbt_*` are also used by
 // the tests of its session. No file of any kind is opened.
 
-priv fn lbt_row(item: u32, index: u32, title: str = "") -> freemix.protocol.ListEditRow {
-    let name: Option<str> = if title.is_empty() { Option.None } else { Option.Some(title.clone()) }
-    freemix.protocol.ListEditRow { item, index, order: index, label: if title.is_empty() { "${item}.mp4" } else { title.clone() }, title: name,
-        uri: .Some("asset://clips/${item}.mp4"), mark_in: 0, mark_out: .None,
-        length: .Some(freemix.protocol.MediaListItemLength { frames: 500, rate: freemix.types.FPS_25 }), played_ms: .Some(20_000) }
-}
-
-priv fn lbt_rows(items: Vec<u32>) -> Vec<freemix.protocol.ListEditRow> {
-    let out: Vec<freemix.protocol.ListEditRow> = []
-    for i in 0..items.len() { out.push(lbt_row(items[i], i.to_u32())) }
-    out
-}
-
-priv fn lbt_sheet(rows: Vec<freemix.protocol.ListEditRow>) -> freemix.protocol.ListEditSheet {
-    let count = rows.len().to_u32()
-    freemix.protocol.ListEditSheet {
-        input: 5, name: "Clips", total: count, matches: count, offset: 0, rows: rows.clone(), active: 1, cycle: 0,
-        options: freemix.protocol.MediaListOptionsSpec { auto_next: true, auto_first: false, loop_list: false, shuffle_seed: .None,
-            transition: freemix.protocol.MediaListTransitionSpec { kind: .Cut, duration_frames: 15 } },
-        playing: true, ended: false, ready: true, on_air: false, locked: false,
-        clock: .Some(freemix.protocol.ListEditClock { position_ms: 5_000, duration_ms: .Some(20_000) }), known_ms: rows.len() * 20_000, unknown: 0,
-    }
-}
-
 priv fn lbt_data(role: freemix.protocol.Role, sheet: freemix.protocol.ListEditSheet, revision: u64 = 5) -> LbData {
-    let view = freemix.ui.ListEditDesk { input: 5, revision: .Some(revision), sheet: .Some(sheet.clone()), rows: sheet.rows.clone() }
-    LbData { online: true, epoch: 1, role: .Some(role), server: .Some(td_server()), current: true, stamp: revision, focus: 5, view: .Some(view),
-        inputs: [(2u64, "Host"), (5u64, "Clips")].to_vec(),
-        lists: .Some([freemix.protocol.ListEditSummary { input: 5, name: "Clips", items: sheet.total, locked: false }].to_vec()) }
+    check_list_data(role, sheet, td_server(), revision)
 }
 
 /// An input that is not a list yet.
@@ -74,7 +47,7 @@ priv fn lbt_file(mut s: LbState, file: str) {
 
 priv fn lbt_tags() -> Vec<i64> {
     let out: Vec<i64> = []
-    for tag in LB_REFRESH..=LB_ITEM_PLAIN { out.push(tag) }
+    for tag in LB_REFRESH..=LB_NEXT_ITEM { out.push(tag) }
     for i in 0..LB_ROWS.to_i64() { out.push(LB_ROW + i) }
     out
 }
@@ -89,7 +62,7 @@ test "list board: every control has its own tag, words in both languages and one
         assert (guides.filter { g => tags[i] >= g.first && tags[i] < g.first + g.count }).len() == 1
     }
     for i in 0..guides.len() { for j in i + 1..guides.len() { assert guides[i].id != guides[j].id } }
-    for tag in LB_REFRESH..=LB_DISMISS {
+    for tag in LB_REFRESH..=LB_NEXT_ITEM {
         let (help, menu, title) = (lb_help(tag), lb_menu_title(tag), lb_button_title(LbState {}, tag))
         assert !help.en.is_empty() && help.en != help.es && !menu.en.is_empty() && menu.en != menu.es && !title.en.is_empty() && !title.es.is_empty()
     }
@@ -102,6 +75,9 @@ test "list board: every control has its own tag, words in both languages and one
 test "list board: only files of the show can be named, with a line for each and an optional title" {
     let .Ok(items) = lb_files("clips/a.mp4\r\n\n asset://b.mov | Second one \n") else { assert false; return }
     assert items.len() == 2 && items[0].uri == "asset://clips/a.mp4" && items[0].title.is_none() && items[1].uri == "asset://b.mov" && items[1].title == .Some("Second one")
+    assert lb_address("intro.PNG") == .Err(lb_reason("unsupported_type"))
+    assert lb_files("voice.wav\nassets/table.pdf\nend.mp4") is .Err(why) && why.en.starts_with("Line 2")
+    assert lb_files("asset://~/outside.mov").is_err()
     for bad in ["", "/Users/a.mp4", "~/a.mp4", "C:\\a.mp4", "https://x/a.mp4", "../a.mp4", "a//b.mp4", "clips/", "asset://", "a.mp4 | b | c", "a.mp4 | ${"x".repeat(129)}"] {
         let .Err(why) = lb_files(bad) else { assert false; return }
         assert !why.en.is_empty() && why.en != why.es && !why.en.contains("Users")
@@ -268,11 +244,102 @@ test "list board: moves name the whole order, stop at both ends and keep the ite
     lb_sync(mut s, moved, 1_100)
     assert s.item == 1 && s.page == 1 && !lb_enabled(s, moved, LB_LATER) && !lb_enabled(s, moved, LB_BELOW)
     // A search hides items here, but the order still names them all.
-    lb_type_search(mut s, "CLIPS/1.")
+    lb_search(mut s, "CLIPS/1.", .All)
     assert s.shown == [1] && s.page == 0 && lb_list_text(s).en.starts_with("Matches 1 to 1")
     assert lbt_sent(lbt_press(mut s, moved, LB_EARLIER)) == .Some(.Reorder { items: [2, 3, 4, 5, 6, 7, 8, 9, 1, 10] })
-    lb_type_search(mut s, "nothing here")
+    lb_search(mut s, "nothing here", .All)
     assert s.shown.is_empty() && lb_page_items(s).is_empty() && !lb_enabled(s, moved, LB_BELOW)
+}
+
+test "list board: filtering mixed files preserves selection, drafts and saved positions" {
+    let data = lbt_data(.Admin, lbt_mixed())
+    let s = lbt_state(data)
+    let before = lb_seen(s)
+    lb_search(mut s, "MUSIC  open", .Audio)
+    assert s.shown == [7] && s.item == 1 && !lb_enabled(s, data, LB_CUE)
+    assert lb_press(mut s, data, LB_ROW, before).is_none() && s.item == 1
+    let _ = lbt_press(mut s, data, LB_ROW)
+    assert s.item == 7 && lb_active(s) == 1
+    lbt_title(mut s, "New title")
+    lb_search(mut s, "open", .Video)
+    assert s.shown == [9] && s.item == 7 && lb_touched(s, .Title) && !lb_enabled(s, data, LB_CUE)
+    let _ = lbt_press(mut s, data, LB_DISCARD)
+    let _ = lbt_press(mut s, data, LB_ROW)
+    assert s.item == 9 && lbt_sent(lbt_press(mut s, data, LB_EARLIER)) == .Some(.Reorder { items: [1, 9, 7, 4] })
+}
+
+test "list board: filtering an on-air cue or pending removal requires a new visible choice" {
+    let sheet = lbt_mixed()
+    sheet.on_air = true
+    let data = lbt_data(.Admin, sheet)
+    let s = lbt_state(data)
+    let _ = lbt_press(mut s, data, LB_BELOW)
+    assert lbt_press(mut s, data, LB_CUE).is_none() && s.again == LB_CUE
+    lb_search(mut s, "private theme.wav", .Audio)
+    assert s.shown == [7] && s.again == 0
+    let _ = lbt_press(mut s, data, LB_MARK)
+    assert lbt_press(mut s, data, LB_REMOVE).is_none() && s.again == LB_REMOVE
+    lb_search(mut s, "", .Trimmed)
+    assert s.shown == [9] && s.again == 0 && !lb_enabled(s, data, LB_REMOVE)
+    let _ = lbt_press(mut s, data, LB_ROW)
+    assert !lb_enabled(s, data, LB_REMOVE) && s.marked == [7]
+    let _ = lbt_press(mut s, data, LB_UNMARK)
+    assert lb_enabled(s, data, LB_REMOVE) && lbt_press(mut s, data, LB_CUE).is_none()
+    assert lbt_sent(lbt_press(mut s, data, LB_CUE)) == .Some(.Select { item: 9 })
+}
+
+test "list board: filtering respects hidden addresses and never guesses a file type from a title" {
+    let sheet = lbt_mixed()
+    let s = lbt_state(lbt_data(.Admin, sheet))
+    lb_search(mut s, "private", .Audio)
+    assert s.shown == [7]
+    sheet.rows = sheet.rows.map { row => freemix.protocol.ListEditRow { label: row.title.clone() ?? "Item", uri: .None, ..row.clone() } }
+    lb_sync(mut s, lbt_data(.Operator, sheet, 6), 1_100)
+    assert s.search.is_empty() && s.filter == .All && !lb_filters(s.role).contains(.Audio) && !lb_filters(s.role).contains(.Video)
+    lb_search(mut s, "private", .All)
+    assert s.shown.is_empty()
+    lb_search(mut s, "opening", .All)
+    assert s.shown == [7, 9]
+    lb_search(mut s, "", .Transition)
+    assert s.shown == [9]
+    lb_search(mut s, "", .Unmeasured)
+    assert s.shown == [4]
+    for filter in lb_filters(.Some(.Admin)) { assert lb_filter_title(filter).en != lb_filter_title(filter).es }
+}
+
+test "list board: measured ends update the range and total without turning an implicit Out into a trim" {
+    let sheet = lbt_mixed()
+    let data = lbt_data(.Admin, sheet)
+    let s = lbt_state(data)
+    assert lb_playing_text(s, data).en.contains("0:50+")
+    assert lb_row_times(sheet.rows[2]).en == "0:10  ·  125–375 fr  ·  Wipe 12"
+    lb_search(mut s, "", .Unmeasured)
+    let _ = lbt_press(mut s, data, LB_ROW)
+    assert s.item == 4 && lb_end_text(s).en == "End ?"
+    lbt_marks(mut s, "12", "")
+    sheet.rows[3].length = .Some(freemix.protocol.MediaListItemLength { frames: 300, rate: freemix.types.FPS_30 })
+    sheet.rows[3].played_ms = .Some(10_000)
+    sheet.known_ms = 60_000
+    sheet.unknown = 0
+    let measured = lbt_data(.Admin, sheet, 6)
+    lb_sync(mut s, measured, 1_100)
+    assert s.shown.is_empty() && s.item == 4 && lb_end_text(s).es == "Fin 300" && lb_clash(s) == .Clear
+    assert lb_playing_text(s, measured).en.contains("whole list 1:00")
+    assert lbt_sent(lbt_press(mut s, measured, LB_SAVE_MARKS)) == .Some(.Trim { item: 4, mark_in: 12, mark_out: .None })
+    sheet.rows[3].mark_out = .Some(400)
+    assert lb_row_times(sheet.rows[3]).en.contains("0–300 fr")
+}
+
+test "list board: mixed audio and video insert together before a filtered item" {
+    let data = lbt_data(.Graphics, lbt_mixed())
+    let s = lbt_state(data)
+    lb_search(mut s, "", .Video)
+    let _ = lbt_press(mut s, data, LB_BELOW)
+    lb_type_files(mut s, "theme.aac | Theme\nasset://clips/intro.mov | Intro")
+    let .Some(.Insert { items, index }) = lbt_sent(lbt_press(mut s, data, LB_INSERT)) else { assert false; return }
+    assert s.item == 9 && index == .Some(2) && items.len() == 2
+    assert items[0].uri == "asset://theme.aac" && items[1].uri == "asset://clips/intro.mov" && items[1].title == .Some("Intro")
+    assert lb_answer(mut s, 1, .Stale) && s.files.contains("theme.aac")
 }
 
 test "list board: Remove asks twice, takes the marked items and never the last or the one on air" {
@@ -320,6 +387,54 @@ test "list board: cueing is for operators, asks twice on air and is never offere
     let a = lbt_state(air)
     assert lbt_press(mut a, air, LB_CUE).is_none() && lb_hint(a, air).en.starts_with("ON AIR")
     assert lbt_sent(lbt_press(mut a, air, LB_CUE)) == .Some(.Select { item: 1 })
+}
+
+test "list board: live transport follows active playback order independently of the filtered selection" {
+    let sheet = lbt_mixed()
+    sheet.rows[0].order = 3
+    sheet.rows[3].order = 0
+    sheet.options.shuffle_seed = .Some(42)
+    sheet.options.auto_first = true
+    let data = lbt_data(.Admin, sheet)
+    let s = lbt_state(data)
+    lb_search(mut s, "", .Audio)
+    let _ = lbt_press(mut s, data, LB_BELOW)
+    assert s.item == 7 && lb_active(s) == 1 && !lb_enabled(s, data, LB_NEXT_ITEM)
+    let .Some(previous) = lbt_press(mut s, data, LB_PREVIOUS_ITEM) else { assert false; return }
+    assert previous.act == .Playback { input: 5, from: 1, operation: .Previous }
+    assert author_list_out(s) == previous.token && lb_unsaved(s)
+    assert lb_answer(mut s, previous.token, .Unknown) && s.doubt.is_none() && !lb_unsaved(s)
+    sheet.options.loop_list = true
+    sheet.on_air = true
+    let live = lbt_data(.Admin, sheet, 6)
+    lb_sync(mut s, live, 1_100)
+    assert lbt_press(mut s, live, LB_NEXT_ITEM).is_none() && lb_hint(s, live).en.starts_with("ON AIR")
+    let .Some(next) = lbt_press(mut s, live, LB_NEXT_ITEM) else { assert false; return }
+    assert next.act == .Playback { input: 5, from: 1, operation: .Next }
+    assert lb_answer(mut s, next.token, .Accepted) && s.item == 7
+}
+
+test "list board: live transport checks playback rights and readiness and never retries a toggle" {
+    let sheet = lbt_sheet(lbt_rows([1, 2]))
+    for role in [freemix.protocol.Role.Graphics, .Operator, .Admin] {
+        let data = lbt_data(role, sheet)
+        let s = lbt_state(data)
+        assert lb_enabled(s, data, LB_PLAY_PAUSE) == (role != .Graphics) && !lb_enabled(s, data, LB_PREVIOUS_ITEM)
+    }
+    for playing in [true, false] {
+        sheet.playing = playing
+        let data = lbt_data(.Operator, sheet)
+        let s = lbt_state(data)
+        assert lb_button_title(s, LB_PLAY_PAUSE).en == (if playing { "Pause" } else { "Play" })
+        let .Some(action) = lbt_press(mut s, data, LB_PLAY_PAUSE) else { assert false; return }
+        assert action.act == .Playback { input: 5, from: 1, operation: if playing { .Pause } else { .Play } }
+        assert lb_answer(mut s, action.token, .Unknown) && !lb_enabled(s, data, LB_REPEAT)
+    }
+    sheet.ready = false
+    let idle = lbt_data(.Operator, sheet)
+    for tag in [LB_PREVIOUS_ITEM, LB_NEXT_ITEM, LB_PLAY_PAUSE] {
+        assert lb_off(lbt_state(idle), idle, tag) == lb_reason("media_list_unavailable")
+    }
 }
 
 test "list board: an edit in doubt repeats only with its first token, and Dismiss drops what was saved" {
@@ -391,8 +506,8 @@ test "list board: times are told when known, and every control that is off gives
     sheet.unknown = 1
     let data = lbt_data(.Admin, sheet)
     let s = lbt_state(data)
-    assert lb_playing_text(s, data).en == "Playing: 1. 1.mp4   ·   0:05/0:20   ·   whole list 0:20+"
-    assert lb_editor_text(s).en.contains("500 frames at 25 a second") && lb_row_times(rows[0]).en == "0:20" && lb_row_times(rows[1]).en == "--:--   ·   frames 5 to end"
+    assert lb_playing_text(s, data).en == "Playing   ·   0:05/0:20   ·   whole list 0:20+   ·   1. 1.mp4"
+    assert lb_editor_text(s).en.contains("500 frames at 25 a second") && lb_row_times(rows[0]).en == "0:20  ·  0–500 fr" && lb_row_times(rows[1]).en == "--:--  ·  5–end"
     let _ = lbt_press(mut s, data, LB_BELOW)
     assert lb_editor_text(s).en.contains("not measured")
     let locked = lbt_sheet(lbt_rows([1]))

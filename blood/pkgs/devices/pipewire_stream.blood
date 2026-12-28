@@ -445,6 +445,19 @@ pub fn PipewireStream.take(mut s: PipewireStream, port: u64) -> Vec<PipewireChun
     move blocks
 }
 
+/// Check before taking a picture for a grant restricted to one source.
+/// An unmapped mix may linger while the graph changes its format.
+pub fn PipewireStream.multiple_inputs(s: PipewireStream, port: u64) -> bool {
+    if s.mixes.len() < 2 { return false }
+    let seen = false
+    for m in s.mixes {
+        if m.port != port || m.io.size == 0 { continue }
+        if seen { return true }
+        seen = true
+    }
+    false
+}
+
 /// The newest picture of `port`, copied once into a buffer that is used again. False when there is
 /// none; then `into` is what it was.
 pub fn PipewireStream.take_picture(mut s: PipewireStream, port: u64, mut into: PipewireChunk) -> bool needs { PipewireSys } {

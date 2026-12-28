@@ -36,7 +36,7 @@ priv fn Wire.send(w: Wire, from: u64, count: u64) needs { FxSys } fails { Stuck 
 
 priv fn Wire.say(w: Wire, mut s: Scratch, head: freemix.effects.FxHead, body: str) needs { FxSys } fails { Stuck } {
     let bytes = std.bytes.of_str(body)
-    let count = std.num.min(bytes.len(), 2_000)
+    let count = std.num.min(bytes.len(), if head.kind == .Inventory { freemix.effects.MAX_INVENTORY } else { 2_000 })
     let all = freemix.effects.write_head(freemix.effects.FxHead { length: count, ..head })
     all.push_bytes(bytes[0..count])
     s.used = 0
@@ -44,41 +44,72 @@ priv fn Wire.say(w: Wire, mut s: Scratch, head: freemix.effects.FxHead, body: st
     s.used = 0
 }
 
+priv enum Renderer { Native { plug: Plug }, Isf { shader: Shader } }
+
 priv struct Room {
     gl: Gl
-    plug: Plug
-    from: Sheet
+    renderer: Renderer
+    sources: Vec<Sheet>
     to: Sheet
     flat: u64
     turned: u64
 }
 
-priv fn prepare(effect: freemix.effects.FxPlug, mut s: Scratch, size: u64, width: u64, height: u64) -> Room
-    needs { FxSys, freemix.dynlib.Loader } fails { Stuck } {
-    let gl = open_gl()?
-    let plug = open_plug(effect.path)?
-    gl.settle()
-    let from = gl.sheet(Sheet {}, width, height)?
+priv fn prepare(file: Pinned, images: [Pinned], effect: freemix.effects.FxPlug, mut s: Scratch, size: u64, width: u64, height: u64, role: Option<u64>) -> Room
+    needs { FxSys, freemix.dynlib.Loader, std.sys.Fs } fails { Stuck } {
+    let ffgl = file.path.ends_with(".so")
+    let gl = open_gl(ffgl)?
+    let sources: Vec<Sheet> = []
+    for _ in 0..(role ?? 0) { sources.push(gl.sheet(Sheet {}, width, height)?) }
     let to = gl.sheet(Sheet {}, width, height)?
-    plug.begin(width, height)?
-    for value in effect.values {
-        s.used = 0
-        plug.set(mut s, value)?
+    if !pinned_ok(file) { fail Stuck { what: "the approved effect changed" } }
+    let renderer: Renderer = if ffgl {
+        let plug = open_plug(file.handle, role)?
+        plug.begin(width, height)?
+        for value in effect.values {
+            s.used = 0
+            let native = plug.set(mut s, value)?
+            plug.parameters[value.index.to_u64()].initial = .Some(native)
+        }
+        .Native { plug }
+    } else {
+        let shader = build_shader(gl, mut s, shader_text(file)?, effect.values, to, role, images)?
+        .Isf { shader }
     }
-    Room { gl, plug, from, to, flat: memory(size)?, turned: memory(size)? }
+    Room { gl, renderer, sources, to, flat: memory(size)?, turned: memory(size)? }
 }
 
-priv fn Room.draw(r: Room, mut s: Scratch, mut pixels: Vec<u8>, raw: [u8]) needs { FxSys } fails { Stuck } {
-    let (width, height) = (r.from.width, r.from.height)
-    let moment = freemix.effects.FxMoment { seconds: std.f64.from_bits(std.bytes.load_u64_le(raw, 0)),
-        bpm: std.f32.from_bits(std.bytes.load_u32_le(raw, 8)), bar: std.f32.from_bits(std.bytes.load_u32_le(raw, 12)) }
+priv struct Animation {
+    time: ShaderTime = ShaderTime { seconds: 0.0 }
+    restore: Vec<freemix.effects.FxValue> = []
+    sizes: Vec<(u64, u64)> = []
+}
+
+priv fn Room.draw(r: Room, mut s: Scratch, mut pixels: Vec<u8>, controls: freemix.effects.FxControls, mut state: Animation,
+    desk: freemix.picture_ring.Desk, order: freemix.picture_ring.Order)
+    needs { FxSys, std.sys.Clock, freemix.picture_ring.Sealed } fails { Stuck } {
+    let (width, height) = (r.to.width, r.to.height)
+    let moment = controls.moment
     let bytes = pixels.len()
-    let _ = FxSys.fx_put(r.flat, pixels, bytes)
-    r.gl.turned(r.turned, r.flat, width, height)
     r.gl.settle()
-    r.gl.fill(r.from.texture, width, height, r.turned)
+    for i in 0..r.sources.len() {
+        desk.picture(order.pictures[i], mut pixels) catch { _ => fail Stuck { what: "cannot read input" } }
+        let _ = FxSys.fx_put(r.flat, pixels, bytes)
+        r.gl.turned(r.turned, r.flat, width, height)
+        r.gl.upload(r.sources[i], r.turned)
+    }
     s.used = 0
-    r.plug.draw(mut s, r.gl, r.from, r.to, moment)?
+    match r.renderer {
+        .Native { plug } => plug.draw(mut s, r.gl, r.sources, r.to, controls, mut state.restore)?
+        .Isf { shader } => {
+            state.time.elapsed = if state.time.index == 0 { 0.0 } else { moment.seconds - state.time.seconds }
+            state.time.seconds = moment.seconds
+            render_shader(r.gl, shader, r.sources, state.time, mut state.sizes, mut s, controls)?
+            state.time.index += 1
+        }
+    }
+    let draw_error = FxSys.gl_plain(r.gl.error)
+    if draw_error != 0 { fail Stuck { what: "OpenGL error ${draw_error} during drawing" } }
     r.gl.settle()
     FxSys.gl_two(r.gl.bind_frame, FRAME, r.to.frame)
     FxSys.gl_read(r.gl.read, 0, 0, width.to_i32(), height.to_i32(), RGBA, BYTES, r.turned)
@@ -101,51 +132,99 @@ priv fn Wire.head(w: Wire, s: Scratch) -> freemix.effects.FxHead needs { FxSys }
     head
 }
 
-priv fn draw_loop(width: u64, height: u64) needs { FxSys, freemix.dynlib.Loader, freemix.picture_ring.Sealed, freemix.confine.Kernel, std.sys.Fs } fails { Stuck } {
+priv fn restrict(want: freemix.confine.Confinement) -> freemix.confine.Report
+    needs { std.sys.Env, freemix.confine.Kernel, std.sys.Fs } fails { freemix.confine.Failure } {
+    if std.sys.Env.var("LIBGL_ALWAYS_SOFTWARE") == .Some("1") { return freemix.confine.confine_software_effect(want)? }
+    freemix.confine.confine(want)?
+}
+
+priv fn draw_loop(args: [str], width: u64, height: u64) needs { std.sys.Clock, std.sys.Env, FxSys, freemix.dynlib.Loader, freemix.picture_ring.Sealed, freemix.confine.Kernel, std.sys.Fs } fails { Stuck } {
     let size = freemix.picture_ring.aligned(width * height * 4)
-    let input = freemix.process.share_number(0)
-    let output = freemix.process.share_number(1)
-    let report = freemix.confine.confine(freemix.confine.Confinement { profile: .Effects, keep: [input, output] }) catch { why => fail Stuck { what: why.message } }
-    let wire = private_wire()?
+    let inputs = if args.len() == 3 { 1u64 } else { std.num.parse_u64(args[5]) ?? 3 }
+    if inputs > 2 { fail Stuck { what: "invalid input count" } }
+    let output = freemix.process.share_number(if inputs == 0 { 0 } else { 1 })
+    let want = freemix.confine.Confinement { profile: .Effects, keep: [output] }
+    let input: Option<i32> = .None
+    if inputs > 0 {
+        let fd = freemix.process.share_number(0)
+        want.keep.push(fd)
+        input = .Some(fd)
+    }
+    let initial = Wire { into: 0, out: 1 }
     let s = Scratch { at: memory(SCRATCH_BYTES)? }
+    let (file, images) = pin_effect(args, mut want) catch { why => {
+        initial.say(mut s, freemix.effects.FxHead { kind: .Refused }, why.what)?
+        fail why
+    } }
+    let report = restrict(want) catch { why => {
+        initial.say(mut s, freemix.effects.FxHead { kind: .Refused }, why.message)?
+        fail Stuck { what: why.message }
+    } }
+    let wire = private_wire()?
     wire.say(mut s, freemix.effects.FxHead { kind: .Hello }, report.line())?
     if !report.missing.is_empty() || !report.calls { fail Stuck { what: "incomplete effects confinement" } }
-    let desk = freemix.picture_ring.open_desk(.Some(input), output, (size, size)) catch { _ => fail Stuck { what: "no picture ring" } }
+    let desk = freemix.picture_ring.open_desk(input, output, (size * inputs, size)) catch { _ => fail Stuck { what: "no picture ring" } }
     defer desk.shut()
     let setup = wire.head(s)?
     if setup.kind != .Setup { fail Stuck { what: "expected setup" } }
     let .Some(chain) = freemix.effects.read_chain(wire.read(s, setup.length)?) else { fail Stuck { what: "invalid setup" } }
+    if chain[0].path != file.path {
+        wire.say(mut s, freemix.effects.FxHead { kind: .Refused }, "setup does not match the approved effect")?
+        fail Stuck { what: "setup does not match the approved effect" }
+    }
+    let inspecting = args[0] == "--inspect-approved"
     let room: Option<Room> = .None
     let graphics = "Blood channel swap"
     if chain[0].path != freemix.effects.TEST_EFFECT {
-        if !chain[0].path.starts_with("/") { fail Stuck { what: "expected absolute effect path" } }
         wire.say(mut s, freemix.effects.FxHead { kind: .Calling }, "")?
-        let real = prepare(chain[0], mut s, size, width, height) catch { why => {
+        let real = prepare(file, images, chain[0], mut s, size, width, height, if inspecting { .None } else { .Some(inputs) }) catch { why => {
             wire.say(mut s, freemix.effects.FxHead { kind: .Refused }, why.what)?
             fail why
         } }
         graphics = real.gl.words()
+        if real.renderer is .Native { plug } { graphics.push(" / ${plug.label()}") }
         room = .Some(move real)
+    }
+    defer { if room is .Some(real) && real.renderer is .Native { plug } { plug.shutdown() } }
+    if room is .Some(real) && (inspecting || real.renderer is .Isf { .. }) {
+        let .Some(entry) = inventory(file, real) else {
+            wire.say(mut s, freemix.effects.FxHead { kind: .Refused }, "unsupported or oversized inventory entry")?
+            return
+        }
+        wire.say(mut s, freemix.effects.FxHead { kind: .Inventory }, entry)?
+        if inspecting { return }
     }
     wire.say(mut s, freemix.effects.FxHead { kind: .Ready }, graphics)?
     pictures(wire, mut s, desk, room, width, height)?
 }
 
+priv fn read_picture(wire: Wire, s: Scratch, head: freemix.effects.FxHead, form: freemix.picture_ring.Form, inputs: u64)
+    -> (freemix.picture_ring.Order, freemix.effects.FxControls) needs { FxSys } fails { Stuck } {
+    if head.kind != .Picture || head.width != form.width.to_u64() || head.height != form.height.to_u64() || !freemix.effects.order_size(head.length) { fail Stuck { what: "invalid picture" } }
+    let order = freemix.picture_ring.decode_order(wire.read(s, freemix.picture_ring.ORDER_BYTES)?) catch { _ => fail Stuck { what: "invalid order" } }
+    if order.pictures.len() != inputs || (order.pictures.any { p => p.form != form }) || order.answer.form != form || order.tag.frame != head.number { fail Stuck { what: "wrong picture" } }
+    let raw = wire.read(s, head.length - freemix.picture_ring.ORDER_BYTES)?
+    let .Some(controls) = freemix.effects.read_controls(raw) else { fail Stuck { what: "invalid picture controls" } }
+    (order, controls)
+}
+
 priv fn pictures(wire: Wire, mut s: Scratch, desk: freemix.picture_ring.Desk, room: Option<Room>, width: u64, height: u64)
-    needs { FxSys, freemix.picture_ring.Sealed } fails { Stuck } {
+    needs { FxSys, freemix.picture_ring.Sealed, std.sys.Clock } fails { Stuck } {
+    let animation = Animation {}
     let form = freemix.picture_ring.tight(.Rgba8, width.to_u32(), height.to_u32())
-    let pixels: Vec<u8> = []
+    let pixels = Vec.zeroed_u8(width * height * 4)
+    let inputs = if room is .Some(real) { real.sources.len() } else { 1 }
     loop {
         let head = wire.head(s) catch { why => { if why.code == 0 { return }; fail why } }
-        if head.kind != .Picture || head.width != width || head.height != height || head.length != freemix.picture_ring.ORDER_BYTES + freemix.effects.MOMENT_BYTES { fail Stuck { what: "invalid picture" } }
-        let order = freemix.picture_ring.decode_order(wire.read(s, freemix.picture_ring.ORDER_BYTES)?) catch { _ => fail Stuck { what: "invalid order" } }
-        if order.pictures.len() != 1 || order.pictures[0].form != form || order.answer.form != form || order.tag.frame != head.number { fail Stuck { what: "wrong picture" } }
-        let raw = wire.read(s, freemix.effects.MOMENT_BYTES)?
-        desk.picture(order.pictures[0], mut pixels) catch { _ => fail Stuck { what: "cannot read input" } }
+        let (order, controls) = read_picture(wire, s, head, form, inputs)?
         if room is .Some(real) {
             wire.say(mut s, freemix.effects.FxHead { kind: .Calling }, "")?
-            real.draw(mut s, mut pixels, raw)?
+            real.draw(mut s, mut pixels, controls, mut animation, desk, order) catch { why => {
+                wire.say(mut s, freemix.effects.FxHead { kind: .Refused }, why.what)?
+                fail why
+            } }
         } else {
+            desk.picture(order.pictures[0], mut pixels) catch { _ => fail Stuck { what: "cannot read input" } }
             for i in 0..width * height {
                 let red = pixels[i * 4]
                 pixels[i * 4] = pixels[i * 4 + 2]
@@ -162,11 +241,22 @@ priv fn pictures(wire: Wire, mut s: Scratch, desk: freemix.picture_ring.Desk, ro
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("usage: freemix-fx-host --inspect-isf WIDTH HEIGHT < source.fs (Linux, 1..4096 per side)")
+    std.sys.Stdio.eprintln("       freemix-fx-host --scan ABSOLUTE-APPROVED-FOLDER [--image shader.fs picture.png]...")
+    std.sys.Stdio.eprintln("       Writes one JSON record per .so, .fs or .isf file. Images are direct PNG or JPEG leaves.")
     2
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
+    if std.os.linux() && args.len() >= 2 && args[0] == "--scan" {
+        provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.picture_ring.Sealed } {
+            provide { freemix.process.Processes.Posix } {
+                let exit = scan(args[1], args[2..]) catch { why => { std.sys.Stdio.eprintln(why.what); return 4 } }
+                if freemix.process.ProcessShutdown.finish() != 0 { return 4 }
+                return exit
+            }
+        }
+    }
     if std.os.linux() && args.len() == 1 && args[0] == "--prove-isf-gl" {
         provide { std.Unsafe } { provide { FxSys, freemix.dynlib.Loader, freemix.confine.Kernel } {
             prove_isf_gl() catch { why => {
@@ -176,7 +266,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
             return 0
         } }
     }
-    if !std.os.linux() || args.len() != 3 || (args[0] != "--draw" && args[0] != "--inspect-isf") { return usage() }
+    let external = args.len() >= 6 && args.len() <= 6 + freemix.effects.MAX_ISF_IMAGES * 2 && args.len() % 2 == 0
+    if !std.os.linux() || (args.len() != 3 && !external) { return usage() }
+    if args[0] != "--draw" && !(args.len() == 3 && args[0] == "--inspect-isf") && !(external && args[0] == "--inspect-approved") { return usage() }
     let width = std.num.parse_u64(args[1]) ?? 0
     let height = std.num.parse_u64(args[2]) ?? 0
     if width == 0 || height == 0 || width > freemix.effects.MAX_SIDE || height > freemix.effects.MAX_SIDE { return usage() }
@@ -189,7 +281,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             return 0
         }
         provide { std.Unsafe } { provide { FxSys, freemix.dynlib.Loader, freemix.picture_ring.Sealed } {
-            draw_loop(width, height) catch { why => return why.code }
+            draw_loop(args, width, height) catch { why => return why.code }
             0
         } }
     }

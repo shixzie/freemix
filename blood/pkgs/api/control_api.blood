@@ -98,6 +98,30 @@ pub service ControlApi {
     fn whoami(auth: Option<str>) -> ApiWhoAmI fails { ApiError }
 }
 
+priv fn api_transition_kind(kind: str) -> freemix.protocol.TransitionFavoriteEffect fails { ApiError } {
+    if freemix.protocol.TransitionFavoriteEffect.from_token(kind) is .Some(effect) { return effect }
+    if vmix_parse_transition_effect(kind) is .Some(effect) { return effect }
+    fail ApiError.BadRequest { detail: "unknown transition kind" }
+}
+
+priv fn stinger_payload(body: ApiTransitionRequest, snapshot: freemix.protocol.SnapshotMessage,
+    slot: freemix.protocol.WireStingerSlotId, duration_frames: u32) -> freemix.protocol.CommandPayload fails { ApiError } {
+    let .Some(revision) = body.expected_revision else {
+        fail ApiError.BadRequest { detail: "a Stinger requires expected_revision" }
+    }
+    // A retry after acceptance has an older revision and may now see a busy
+    // bus. Let the authority recover its receipt or refuse that stale command.
+    if revision == snapshot.revision {
+        if snapshot.main_mix_busy() { fail ApiError.Conflict { detail: "the main mix needs an idle Preview" } }
+        if freemix.protocol.ready_stinger(snapshot.stingers, slot, duration_frames).is_err() {
+            fail ApiError.Conflict { detail: "Stinger not ready or cut point beyond duration" }
+        }
+    } else if revision > snapshot.revision || body.idempotency_key.is_none() {
+        fail ApiError.Conflict { detail: "check Preview and the current Stinger slot" }
+    }
+    .Bank { operation: .Stinger { slot, duration_frames } }
+}
+
 pub layer ControlApiLive: ControlApi needs { freemix.ingress.Authority, TokenAuthenticator, std.sys.Random } {
     fn status(auth: Option<str>) -> ApiStatusView fails { ApiError } {
         let caller = require_caller(auth)?
@@ -146,9 +170,9 @@ pub layer ControlApiLive: ControlApi needs { freemix.ingress.Authority, TokenAut
     fn switch_transition(body: ApiTransitionRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {
         let caller = require_caller(auth)?
         let snapshot = authority_snapshot()?
-        let effect = match vmix_parse_transition_effect(body.kind) {
-            .Some(effect) => effect,
-            .None => fail ApiError.BadRequest { detail: "unknown transition kind" },
+        let effect = api_transition_kind(body.kind)?
+        if body.expected_revision.is_some() && body.input.is_some() {
+            fail ApiError.BadRequest { detail: "select Preview separately before a revision-guarded take" }
         }
         let duration_ms = match body.duration_ms {
             .Some(value) => value,
@@ -164,7 +188,7 @@ pub layer ControlApiLive: ControlApi needs { freemix.ingress.Authority, TokenAut
                     duration_frames,
                 },
             },
-            .Stinger { .. } => fail ApiError.BadRequest { detail: "stinger transitions are not supported" },
+            .Stinger(slot) => stinger_payload(body, snapshot, slot, duration_frames)?,
         }
         let payloads: Vec<freemix.protocol.CommandPayload> = []
         match body.input {
@@ -175,7 +199,7 @@ pub layer ControlApiLive: ControlApi needs { freemix.ingress.Authority, TokenAut
         }
         payloads.push(payload)
         let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
-        let acks = submit_api_payloads(caller, payloads, cmd_id, .None)?
+        let acks = submit_api_payloads(caller, payloads, cmd_id, body.expected_revision)?
         if acks.len() == 0 {
             fail ApiError.Internal { detail: "no command was submitted" }
         }

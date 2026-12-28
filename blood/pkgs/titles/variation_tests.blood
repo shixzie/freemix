@@ -304,6 +304,46 @@ test "variable fonts: damaged variation tables are refused or drawn, never a tra
     assert kept > 700
 }
 
+/// An in-memory face with a weight axis from 100 through 400 to 900.
+/// In its GPOS table the kern feature normally uses only the first pair.
+/// At normalized weights 0.5 through 1 (650–900) it uses both.
+priv fn varying_space_face() -> Vec<u8> {
+    let axis = words([1, 0, 16, 2, 1, 20, 0, 8])
+    put32(mut axis, layout_tag("wght"))
+    for weight in [100u64, 400, 900] { put32(mut axis, weight * 65_536) }
+    put16(mut axis, 0)
+    put16(mut axis, 256)
+    let pairs = lifted_space_pairs()
+    let normal = rules_of("latn", [pairs[0].clone(), ("zzzz", 2u64, 8u64, pairs[1].3.clone())]).1
+    // Version 1.1 adds an offset to FeatureVariations after the three lists.
+    let gpos = words([1, 1, 14, be16(normal, 6) + 4, be16(normal, 8) + 4])
+    put32(mut gpos, normal.len() + 4)
+    for i in 10..normal.len() { gpos.push(normal[i]) }
+    let variations = words([
+        1, 0, 0, 1, 0, 16, 0, 30,    // one record, then its conditions and substitution
+        1, 0, 6, 1, 0, 8_192, 16_384, // one inclusive range on axis 0
+        1, 0, 1, 0, 0, 12,            // feature 0 is replaced
+        0, 2, 0, 1,                   // lookups 0 and 1
+    ])
+    for byte in variations { gpos.push(byte) }
+    let blocks: Vec<Block> = Vec.filled(3, block(600, 0, 500, 500))
+    block_font(blocks, map_of([32u32, 97, 98]), [(layout_tag("fvar"), axis), (TAG_GPOS, gpos)].to_vec())
+}
+
+test "variable fonts: the GPOS axis threshold changes kerning across a space" {
+    let bytes = varying_space_face()
+    for weight in [400.0f64, 649.0, 650.0, 900.0, 999.0] {
+        let assets = varied_assets(bytes, [("wght", weight)])?
+        assert shaped_glyphs(assets, "a b") == [2u64, 1, 3].to_vec()
+        let ink = spots(assets, "a b")
+        if weight < 650.0 {
+            assert ink == [(20i64, 40i64), (620, 0), (1_150, 0), (1_750, 0)].to_vec()
+        } else {
+            assert ink == [(20i64, 40i64), (620, 0), (1_140, -25), (1_755, 0)].to_vec()
+        }
+    }
+}
+
 test "variable fonts: a hostile outline rule list stops at its work limit" {
     // Rules that all share one set of data, each naming every point.
     let font = varied_assets(hex_bytes(VARIABLE_FACE), [("wght", 900.0)])?.fonts[0].face.clone()

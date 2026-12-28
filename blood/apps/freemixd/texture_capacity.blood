@@ -1,0 +1,211 @@
+namespace freemixd_main
+
+@derive(Copy, Eq, Show)
+priv enum TextureCodec { Hap, Dxv }
+
+@derive(Copy, Eq, Show)
+priv struct TextureFormat {
+    codec: TextureCodec
+    canvas: freemix.live_source.Canvas
+}
+
+/// The same first picture track as movie transport. Frame-rate conversion
+/// could otherwise make a decoder look faster than it really is.
+priv fn texture_format(info: freemix.codec.MediaProbe, canvas: freemix.live_source.Canvas) -> Option<TextureFormat> {
+    for stream in info.streams {
+        if stream.kind != .Video || stream.attached_picture { continue }
+        if stream.width != .Some(canvas.width) || stream.height != .Some(canvas.height) || stream.frame_rate != .Some(canvas.rate) {
+            return .None
+        }
+        let codec: TextureCodec = match stream.codec_name {
+            .Some("hap") => .Hap
+            .Some("dxv") => .Dxv
+            _ => return .None
+        }
+        return .Some(TextureFormat { codec, canvas })
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+priv struct TextureReader {
+    input: freemix.types.InputId
+    owner: u64
+    handle: u64
+    generation: u64
+}
+
+@derive(Copy, Eq)
+priv struct TextureTarget {
+    input: freemix.types.InputId
+    generation: u64
+    scene: freemix.types.SceneId
+    preview: bool
+    output: u64
+    routes: u64
+}
+
+/// Reuse the source walk, completed full-size draw and ticker timing. Nothing
+/// here requests a frame, samples pixels or starts another reader.
+priv struct TextureRack {
+    format: Option<TextureFormat> = .None
+    readers: Vec<TextureReader> = []
+    seen: u64 = 0
+    failed: bool = false
+    target: Option<TextureTarget> = .None
+    visible: u64 = 0
+    meter: freemix.daemon_statistics.TextureMeter = freemix.daemon_statistics.TextureMeter.new()
+}
+
+priv fn texture_begin(mut r: TextureRack) {
+    r.seen = 0
+    r.failed = false
+    r.visible = 0
+}
+
+priv fn texture_delivered(feed: Feed, input: freemix.engine.ShowInput, paused: bool,
+    block: freemix.live_source.Block, status: freemix.live_source.SourceStatus) -> bool {
+    if input.playback is .Some(settings) && settings.is_growing() { return false }
+    !paused && !input.lifecycle.paused && !input.frozen && input.video_delay_frames == 0 &&
+        feed.video && !feed.paused && feed.speed == 10_000 && block.state == .Playing && block.image.is_some() &&
+        feed.status.dropped == status.dropped && feed.status.underruns == status.underruns &&
+        feed.status.lost == status.lost && feed.status.reconnects == status.reconnects
+}
+
+/// Only advancing readers can be a spare. A different reader, seek or
+/// reconnect invalidates both previous windows, even for a reused input id.
+priv fn texture_reader(mut r: TextureRack, feed: Feed, format: TextureFormat) {
+    if !feed.fresh_texture { return }
+    if r.seen == 0 && r.format != .Some(format) {
+        r.format = .Some(format)
+        r.meter = freemix.daemon_statistics.TextureMeter.new()
+    }
+    if r.seen >= freemix.model.MAX_RENDERED_LAYERS || r.format != .Some(format) { r.failed = true; return }
+    let row = TextureReader { input: feed.id, owner: feed.owner, handle: feed.handle, generation: feed.status.generation }
+    if r.seen == r.readers.len() { r.readers.push(row) }
+    else if row != r.readers[r.seen] {
+        r.readers[r.seen] = row
+        r.meter = freemix.daemon_statistics.TextureMeter.new()
+    }
+    r.seen += 1
+}
+
+priv fn texture_bus(route: PictureRoute, p: freemix.model.Project) -> Option<(bool, u64)> {
+    match route {
+        .Bus(.Program) => .Some((false, 0))
+        .Bus(.Preview) => .Some((true, 0))
+        .Output(id) => {
+            for row in p.logical_outputs {
+                if row.output != id { continue }
+                if row.source == .Program { return .Some((false, id.value)) }
+                if row.source == .Preview { return .Some((true, id.value)) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn texture_scene(show: freemix.engine.ShowState, preview: bool, output: u64, routes: u64) -> Option<TextureTarget> {
+    let .Some(mix) = show.switcher.mix(1) else { return .None }
+    if mix.transition.is_some() || mix.t_bar.is_some() || mix.fade_to_black != freemix.switcher.FadeToBlackController.default() { return .None }
+    if show.grading.program.is_some() || !show.grading.inputs.is_empty() || !show.grading.layers.is_empty() { return .None }
+    if (show.switcher.overlays.any { c => c.active || c.automatic.is_some() || c.preview.is_some() }) { return .None }
+    let source = if preview { mix.preview } else { .Some(mix.program) }
+    let .Some(.Input(id)) = source else { return .None }
+    let .Some(i) = show.input_index(id) else { return .None }
+    let row = show.inputs[i]
+    let .Scene { scene } = row.source else { return .None }
+    if row.saved_kind is .Some(.Alias { .. }) | .Some(.MixFeed(_)) { return .None }
+    if row.lifecycle.closed || row.lifecycle.paused || row.frozen || row.video_delay_frames != 0 { return .None }
+    if (show.scene_flatten.any { f => f.scene == scene && f.mode == .Precompose }) { return .None }
+    .Some(TextureTarget { input: id, generation: row.generation, scene, preview, output, routes })
+}
+
+priv fn texture_bit(r: TextureRack, layer: freemix.model.Layer, canvas: freemix.live_source.Canvas) -> u64 {
+    let .Input { id } = layer.source else { return 0 }
+    if layer.opacity == 0 || layer.modulation.is_some() || !layer.effects.is_empty() || layer.key.is_some() ||
+        layer.crop.is_some() || layer.mask.is_some() || layer.matte.is_some() { return 0 }
+    let full = freemix.model.LayerGeometry { width: canvas.width.to_u32(), height: canvas.height.to_u32() }
+    if layer.geometry != full { return 0 }
+    for i in 0..r.seen {
+        if r.readers[i].input == id { return 1u64 << i.to_u32() }
+    }
+    0
+}
+
+/// Every layer above the base must actually blend. No duplicate inputs,
+/// animations, camera references, nested scenes or off-canvas shortcuts.
+priv fn texture_mask(r: TextureRack, scene: freemix.model.Scene, canvas: freemix.live_source.Canvas) -> u64 {
+    if scene.reference.is_some() || !scene.animation.tracks.is_empty() || scene.layers.len() > freemix.model.MAX_SCENE_LAYERS { return 0 }
+    let bits = 0u64
+    let bottom = 0i32
+    let opaque = false
+    for layer in scene.layers {
+        if !layer.enabled { continue }
+        let bit = texture_bit(r, layer, canvas)
+        if bit == 0 || (bits & bit) != 0 { return 0 }
+        if bits == 0 || layer.z_order < bottom {
+            if opaque { return 0 }
+            bottom = layer.z_order
+            opaque = layer.opacity == 255
+        } else if layer.opacity == 255 { return 0 }
+        bits |= bit
+    }
+    bits
+}
+
+priv fn texture_draw(mut r: TextureRack, show: freemix.engine.ShowState, p: freemix.model.Project,
+    route: PictureRoute, routes: u64, picture: freemix.types.RawVideo) {
+    if r.seen == 0 || r.failed || r.visible != 0 { return }
+    let .Some(format) = r.format else { return }
+    let .Some((preview, output)) = texture_bus(route, p) else { return }
+    let .Some(target) = texture_scene(show, preview, output, routes) else { return }
+    let .Some(i) = show.scene_index(target.scene) else { return }
+    let canvas = format.canvas
+    if picture.format.dims.width != canvas.width || picture.format.dims.height != canvas.height ||
+        show.frame_rate != canvas.rate || picture.pts_ns != show.frame_rate.pts_ns(show.current_frame) {
+        r.failed = true
+        return
+    }
+    r.visible = texture_mask(r, show.scenes[i], canvas)
+    if r.visible != 0 && r.target != .Some(target) {
+        r.meter = freemix.daemon_statistics.TextureMeter.new()
+        r.target = .Some(target)
+    }
+}
+
+priv fn texture_finish(mut r: TextureRack, timing: FrameTiming, healthy: bool) {
+    if r.seen == 0 {
+        if r.format.is_some() { r = TextureRack {} }
+        return
+    }
+    let good = healthy && !r.failed && timing.frames == 1 && timing.skipped == 0
+    r.meter.sample(timing.began_ns, if good { timing.work_ns } else { 0 }, timing.budget_ns, r.visible, r.seen)
+    r.visible = 0
+}
+
+/// Once per statistics page. Each pair is optional and the desk keeps the
+/// group together. No asset names or reader identifiers leave the machine.
+priv fn texture_rows(r: TextureRack) -> Vec<freemix.protocol.StatisticsRow> {
+    let .Some(format) = r.format else { return [] }
+    let reading = r.meter.reading()
+    if reading.layers == 0 && reading.sustained == 0 { return [] }
+    let c = format.canvas
+    let codec = match format.codec { .Hap => "HAP", .Dxv => "DXV" }
+    let name = "${codec} ${c.width}x${c.height} ${c.rate.num}/${c.rate.den}"
+    let out: Vec<freemix.protocol.StatisticsRow> = []
+    if reading.layers > 0 && reading.layers != reading.sustained {
+        out.push(stat_row("texture.layers", "count", .Value(reading.layers), name))
+        out.push(stat_row("texture.frames", "count", .Value(reading.frames), name))
+    }
+    if reading.sustained > 0 {
+        out.push(stat_row("texture.sustained", "count", .Value(reading.sustained), name))
+        out.push(stat_row("texture.work_p99", "microseconds", .Value((reading.work_p99_ns + 999) / 1_000), name))
+    }
+    if reading.estimate > 0 {
+        out.push(stat_row("texture.marginal", "microseconds", .Value((reading.marginal_ns + 999) / 1_000), name))
+        out.push(stat_row("texture.estimate", "count", .Value(reading.estimate), name))
+    }
+    move out
+}

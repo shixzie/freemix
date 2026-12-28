@@ -5,8 +5,8 @@ namespace freemix.tempo
 // beat, time in nanoseconds of the show's clock. A position is always computed
 // from the last change, never summed up frame by frame, so it cannot drift.
 
-pub const MIN_MILLI_BPM: i64 = 20_000
-pub const MAX_MILLI_BPM: i64 = 300_000
+pub const MIN_MILLI_BPM: i64 = freemix.types.MIN_MILLI_BPM
+pub const MAX_MILLI_BPM: i64 = freemix.types.MAX_MILLI_BPM
 /// One beat, in the units of a position.
 pub const BEAT: i64 = 1_000_000
 /// Nanoseconds a beat, times thousandths of a beat a minute.
@@ -29,7 +29,7 @@ pub enum Error {
 pub struct Meter { pub beats: i64 = 4, pub bars: i64 = 4 }
 
 /// What an armed start waits for.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum Quantum { Beat, Bar, Phrase }
 
 /// What another clock says about the same instant.
@@ -42,19 +42,7 @@ pub struct Reference {
     pub jumped: bool = false
 }
 
-/// The place in the music, counted from one as musicians do.
 @derive(Copy, Eq, Show)
-pub struct BeatNow {
-    pub milli_bpm: i64
-    pub phrase: i64
-    pub bar: i64
-    pub beat: i64
-    /// Millionths of the beat, and of the bar, that have gone.
-    pub beat_phase: i64
-    pub bar_phase: i64
-}
-
-@derive(Copy)
 pub struct Clock {
     priv milli_bpm: i64
     priv rate: i64
@@ -161,11 +149,14 @@ pub fn Clock.follow(mut c: Clock, other: Reference) fails { Error } {
 /// The other clock is gone: its last tempo stays.
 pub fn Clock.hold(mut c: Clock, now_ns: u64) fails { Error } { c.set_tempo(c.milli_bpm, now_ns)? }
 
-pub fn Clock.now(c: Clock, now_ns: u64) -> BeatNow {
-    let at = c.position(now_ns)
+pub fn Clock.now(c: Clock, now_ns: u64) -> freemix.types.BeatNow {
+    beat_at(c, c.position(now_ns))
+}
+
+priv fn beat_at(c: Clock, at: i64) -> freemix.types.BeatNow {
     let bar = c.length(.Bar)
     let phrase = c.length(.Phrase)
-    BeatNow {
+    freemix.types.BeatNow {
         milli_bpm: c.milli_bpm,
         phrase: floor_div(at, phrase) + 1,
         bar: floor_div(floor_rem(at, phrase), bar) + 1,
@@ -225,6 +216,9 @@ pub fn Clock.arm(c: Clock, quantum: Quantum, earliest: u64, frames: freemix.cloc
     }
     Armed { quantum, target, jumps: c.jumps }
 }
+
+/// A live launch must be re-authorized after a transport jump.
+pub fn Clock.continuous(c: Clock, armed: Armed) -> bool { c.jumps == armed.jumps }
 
 /// The frame an armed start is due on as things stand, for a countdown.
 pub fn Clock.due_frame(c: Clock, armed: Armed, frames: freemix.clock.FrameCadence) -> Option<u64> {

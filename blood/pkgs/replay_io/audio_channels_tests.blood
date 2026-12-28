@@ -1,0 +1,77 @@
+namespace freemix.replay_io
+
+priv fn four_frame(mut s: ReplayStore, n: u64) needs { std.sys.Fs } fails { ReplayIoError } {
+    let info = ReplayFrameInfo {
+        camera: cam(1), at_ns: n.to_i64() * FRAME_NS, duration_ns: 100_000_000, width: 8, height: 8,
+        source_sequence: n + 1, source_frame: n
+    }
+    let image = Vec.filled(256, shade(1, n))
+    let sound: Vec<f32> = Vec.with_capacity(4 * 4800)
+    for i in 0..4800 {
+        let x = (n * 4800 + i).to_f64().to_f32()
+        sound.push(x)
+        sound.push(0.0 - x)
+        sound.push(50_000.0 + x)
+        sound.push(80_000.0 - x)
+    }
+    if n == 0 { assert (try s.capture(info, image.view_of(), [0.1f32, 0.2])) is .Err(.InvalidFrame { .. }) }
+    assert s.capture(info, image.view_of(), sound.view_of())? is .Stored { .. }
+}
+
+test "replay audio: four-channel samples stay aligned through segment boundaries, reverse, slow motion and reopen" {
+    provide { std.sys.MemFs } {
+        let c = split_config(20)?
+        c.audio_channels = 4
+        c.segment_bytes *= 2
+        let s = mount_replay(c)?.store
+        for n in 0..10 { four_frame(mut s, n)? }
+        assert s.status().segments == 3 && disk_bytes("/first")? + BLOCK == s.status().media_bytes
+        let whole = freemix.replay.TimelineRange { start_ns: 0, end_ns: 10 * FRAME_NS }
+        let normal = freemix.replay.REEL_SPEED_REAL_TIME
+        let out: Vec<f32> = []
+        s.audio_at(cam(1), whole, normal, false, 19_000, 1000, mut out, 4)?
+        assert out.len() == 4000
+        for i in 0..1000 {
+            let x = (19_000 + i).to_f64().to_f32()
+            assert out[4 * i] == x && out[4 * i + 1] == 0.0 - x
+            assert out[4 * i + 2] == 50_000.0 + x && out[4 * i + 3] == 80_000.0 - x
+        }
+        s.audio_at(cam(1), whole, normal, true, 100, 3, mut out, 4)?
+        assert out[0] == 47_899.0 && out[6] == 97_898.0 && out[11] == 32_103.0
+        s.audio_at(cam(1), whole, freemix.replay.ReelSpeed.new(1, 2)?, false, 101, 2, mut out, 4)?
+        assert out[2] == 50_050.5 && out[3] == 79_949.5 && out[6] == 50_051.0
+        // A new station width changes subsequent recordings, never the interpretation of existing files.
+        c.audio_channels = 2
+        let back = mount_replay(c)?
+        assert back.report.recovered_frames == 10 && back.report.unreadable.is_empty()
+        let again = back.store
+        assert shows(again, 1, 9)
+        again.audio_at(cam(1), whole, normal, false, 47_999, 2, mut out)?
+        assert out == [47_999.0f32, -47_999.0, 0.0, 0.0]
+        let _ = put(mut again, 1, 10)?
+        let longer = freemix.replay.TimelineRange { start_ns: 0, end_ns: 11 * FRAME_NS }
+        again.audio_at(cam(1), longer, normal, false, 47_999, 2, mut out, 4)?
+        assert out == [47_999.0f32, -47_999.0, 97_999.0, 32_001.0, 48_000.0, -48_000.0, 0.0, 0.0]
+        assert (try again.audio_at(cam(1), longer, normal, false, 0, 2, mut out, 3)) is .Err(.InvalidFrame { .. })
+    }
+}
+
+test "replay audio: damage to only the fourth channel invalidates the frame and recovery keeps its intact prefix" {
+    provide { std.sys.MemFs } {
+        let c = small_config("/r", 20)
+        c.audio_channels = 4
+        c.segment_bytes *= 2
+        let s = mount_replay(c)?.store
+        for n in 0..3 { four_frame(mut s, n)? }
+        let frame = BLOCK + 256 + 4800 * 16
+        write_blocks("/r/media/c1-s1.fmr", 2 * BLOCK + frame + 256 + 12, [[77u8]], false)?
+        let whole = freemix.replay.TimelineRange { start_ns: 0, end_ns: 3 * FRAME_NS }
+        let out: Vec<f32> = []
+        for channels in [2u64, 4] {
+            assert (try s.audio_at(cam(1), whole, freemix.replay.REEL_SPEED_REAL_TIME, false, 4800, 1, mut out, channels)) is .Err(.Corrupt { .. })
+        }
+        let back = mount_replay(c)?
+        assert back.report.recovered_frames == 1 && back.report.repaired == ["c1-s1.fmr"]
+        assert shows(back.store, 1, 0) && !shows(back.store, 1, 1)
+    }
+}

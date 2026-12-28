@@ -1,0 +1,209 @@
+namespace freemix.tempo
+
+// Every consumer sees this same reading, sampled at a frame boundary.
+// Frames count from origin, so a large Unix-based show frame never turns
+// into an absolute timestamp in the musical clock.
+@derive(Eq, Show)
+pub struct BeatFrame {
+    pub clock: Clock
+    pub now: freemix.types.BeatNow
+    pub position: i64 = 0
+    pub origin: u64 = 0
+    pub at_ns: u64 = 0
+    pub epoch: u64 = 0
+    pub running: bool = true
+    pub lost: bool = false
+}
+
+@derive(Copy, Eq)
+priv struct TimedPulse { pulse: MidiPulse, received_ms: u64 }
+
+@derive(Eq)
+pub struct Transport {
+    pub setup: freemix.types.TempoSetup
+    pub frame: BeatFrame
+    priv started: bool = false
+    priv taps: TapTempo = TapTempo {}
+    priv tapper: Option<u64> = .None
+    priv input: MidiFollower = MidiFollower {}
+    priv pulses: Vec<TimedPulse> = []
+    priv connected: bool = false
+    priv interrupted: bool = false
+    priv locked: bool = false
+    priv last_lock: Option<u64> = .None
+    priv last_ms: u64 = 0
+}
+
+pub fn Transport.new(setup: freemix.types.TempoSetup) -> Transport fails { Error } {
+    if !setup.is_valid() { fail Error.Tempo }
+    let clock = Clock.new(setup.milli_bpm, Meter { beats: setup.beats, bars: setup.bars }, 0)?
+    Transport { setup, frame: BeatFrame { clock, now: clock.now(0), running: !setup.follow_midi } }
+}
+
+/// Changing a local tempo preserves the music's place. Changing the
+/// master starts a new timeline and forgets the previous device's pulses.
+pub fn Transport.configure(mut t: Transport, setup: freemix.types.TempoSetup) fails { Error } {
+    if !setup.is_valid() { fail Error.Tempo }
+    if setup.follow_midi != t.setup.follow_midi {
+        let epoch = t.frame.epoch + 1
+        t = Transport.new(setup)?
+        t.frame.epoch = epoch
+        return
+    }
+    if t.setup.beats != setup.beats || t.setup.bars != setup.bars {
+        t.frame.clock.set_meter(Meter { beats: setup.beats, bars: setup.bars })?
+        t.frame.epoch += 1
+    }
+    if !setup.follow_midi || !t.locked { t.frame.clock.set_tempo(setup.milli_bpm, t.frame.at_ns)? }
+    t.setup = setup
+    t.taps = TapTempo.new()
+    refresh_beat(mut t.frame)
+}
+
+pub fn Transport.ready(t: Transport) -> bool {
+    if !t.started || !t.frame.running { return false }
+    if !t.setup.follow_midi { return true }
+    t.connected && t.locked && !(t.pulses.any { p => p.pulse != .Clock })
+}
+
+/// Convert a monotonic receipt between pictures to the show timeline.
+/// A timestamp before the sampled frame never rewinds its music.
+pub fn Transport.at_receipt(t: Transport, when_ms: u64) -> u64 {
+    t.frame.at_ns.saturating_add(when_ms.saturating_sub(t.last_ms).saturating_mul(1_000_000))
+}
+
+pub fn Transport.status(t: Transport) -> freemix.types.TempoStatus {
+    freemix.types.TempoStatus {
+        setup: t.setup, now: t.frame.now, position: t.frame.position, running: t.frame.running,
+        lost: t.frame.lost, locked: t.locked, missed_pulses: t.input.lost(), midi_connected: t.connected
+    }
+}
+
+priv fn refresh_beat(mut f: BeatFrame) {
+    if f.running { f.position = f.clock.position(f.at_ns) }
+    f.now = beat_at(f.clock, f.position)
+}
+
+/// Latch even a brief disconnect until the frame and its pending
+/// launches have seen it. A new device needs a new tempo estimate.
+priv fn interrupt_transport(mut t: Transport) {
+    t.interrupted = true
+    if !t.setup.follow_midi { return }
+    t.pulses.clear()
+    interrupt_midi(mut t.input)
+    t.locked = false
+    t.last_lock = .None
+}
+
+/// The next frame will take in the messages that arrived since the last.
+/// The queue is bounded even if a frame never comes.
+pub fn Transport.receive(mut t: Transport, pulse: MidiPulse, received_ms: u64) {
+    if !t.setup.follow_midi || !t.connected { return }
+    if t.pulses.len() >= 256 { interrupt_transport(mut t) }
+    t.pulses.push(TimedPulse { pulse, received_ms })
+}
+
+pub fn Transport.connected(mut t: Transport, here: bool) {
+    if t.connected == here { return }
+    t.connected = here
+    if !here { interrupt_transport(mut t) }
+}
+
+priv fn place_beat(mut f: BeatFrame, value: i64, at: u64, run: bool) fails { Error } {
+    f.clock.follow(Reference { at_ns: at, position: value, milli_bpm: f.clock.tempo(), jumped: true })?
+    f.position = value
+    f.running = run
+    f.epoch += 1
+}
+
+priv fn handle_pulse(mut t: Transport, pulse: MidiPulse, at: u64) fails { Error } {
+    let result = t.input.take(pulse, at)
+    match pulse {
+        .Start => place_beat(mut t.frame, 0, at, true)?,
+        .Stop => {
+            if t.frame.running { place_beat(mut t.frame, t.frame.clock.position(at), at, false)? }
+        }
+        .Continue => {
+            if !t.frame.running { place_beat(mut t.frame, t.frame.position, at, true)? }
+        }
+        .Position { sixteenths } => place_beat(mut t.frame, sixteenths.to_i64() * (BEAT / 4), at, t.frame.running)?,
+        .Clock => {
+            let .Some(reference) = result else { return }
+            if t.frame.running { t.frame.clock.follow(reference)? }
+            else { t.frame.clock.set_tempo(reference.milli_bpm, at)? }
+            t.last_lock = .Some(at)
+        }
+    }
+}
+
+priv fn follow_input(mut t: Transport, at_ns: u64, now_ms: u64) fails { Error } {
+    // Preserve the space between pulses within a video frame. Never move
+    // back before the previous frame, even on a host-clock adjustment.
+    let at = t.frame.at_ns
+    if t.interrupted {
+        t.frame.clock.hold(at)?
+        t.frame.epoch += 1
+    }
+    for row in t.pulses {
+        let lag = std.num.min<u64>(now_ms.saturating_sub(row.received_ms), 10_000)
+        at = std.num.max(at, at_ns.saturating_sub(lag * 1_000_000))
+        handle_pulse(mut t, row.pulse, at)?
+    }
+    t.pulses.clear()
+    let hot = t.connected && t.input.alive(at_ns) && t.last_lock is .Some(last) && at_ns.saturating_sub(last) < 500_000_000
+    if t.locked && !hot {
+        // A reservation may still be with the writer through the
+        // entire outage. Never revive it on the recovered timeline.
+        t.frame.clock.hold(at_ns)?
+        t.frame.epoch += 1
+    }
+    t.locked = hot && !t.interrupted
+    t.frame.lost = t.interrupted || (!hot && (!t.connected || at_ns >= 500_000_000))
+}
+
+pub fn Transport.sample(mut t: Transport, frame: u64, frames: freemix.clock.FrameCadence, now_ms: u64) fails { Error } {
+    if !t.started {
+        t.frame.origin = frame
+        t.started = true
+    }
+    if frame < t.frame.origin { fail Error.Time }
+    let at = frames.time_of_frame(frame - t.frame.origin) catch { _ => fail Error.Time }
+    if at.nanos < t.frame.at_ns || at.nanos > MAX_NS { fail Error.Time }
+    if t.setup.follow_midi { follow_input(mut t, at.nanos, now_ms)? }
+    else { t.frame.lost = t.setup.send_midi && (!t.connected || t.interrupted) }
+    t.interrupted = false
+    t.last_ms = now_ms
+    t.frame.at_ns = at.nanos
+    refresh_beat(mut t.frame)
+}
+
+/// Live performance gestures leave the durable setup untouched.
+pub fn Transport.control(mut t: Transport, action: freemix.types.BeatAction, principal: u64, received_ms: u64) fails { Error } {
+    if t.setup.follow_midi || !action.is_valid() { fail Error.Tempo }
+    let at = t.frame.at_ns
+    let bpm = t.frame.clock.tempo()
+    match action {
+        .Arm { .. } | .Cancel => fail Error.Tempo,
+        .Start => place_beat(mut t.frame, 0, at, true)?,
+        .Stop => if t.frame.running { place_beat(mut t.frame, t.frame.position, at, false)? },
+        .Continue => if !t.frame.running { place_beat(mut t.frame, t.frame.position, at, true)? },
+        .Position { sixteenths } => place_beat(mut t.frame, sixteenths.to_i64() * (BEAT / 4), at, t.frame.running)?,
+        .Halve => t.frame.clock.set_tempo(bpm / 2, at)?,
+        .Double => t.frame.clock.set_tempo(bpm * 2, at)?,
+        .Nudge { milli_bpm } => t.frame.clock.set_tempo(bpm + milli_bpm, at)?,
+        .Resync => {
+            if !t.frame.running { fail Error.Time }
+            t.frame.clock.beat_is_now(at)?
+            t.frame.epoch += 1
+        }
+        .Tap => {
+            if !t.frame.running || received_ms > std.u64.MAX / 1_000_000 { fail Error.Time }
+            if t.tapper != .Some(principal) {
+                t.taps = TapTempo.new()
+                t.tapper = .Some(principal)
+            }
+            if t.taps.tap(received_ms * 1_000_000) is .Some(tap) { t.frame.clock.tapped(tap, at)? }
+        }
+    }
+    refresh_beat(mut t.frame)
+}

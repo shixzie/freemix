@@ -114,6 +114,8 @@ pub enum BrowserOrder {
     Mute { muted: bool }
     Display { way: BrowserDisplay }
     Action { action: BrowserAction }
+    /// For this live input only. Never expands the interaction grant.
+    Controls { device: freemix.types.BrowserDevice, enabled: bool }
 }
 
 /// Never says what was typed or which address was opened.
@@ -127,6 +129,8 @@ pub fn BrowserOrder.token(order: BrowserOrder) -> str {
         .Navigate { .. } => "navigate", .Reload => "reload", .Back => "back", .Forward => "forward", .Move { .. } => "move",
         .Click { .. } => "click", .Scroll { .. } => "scroll", .Key { .. } => "key", .Text { .. } => "text", .Zoom { .. } => "zoom",
         .Mute { .. } => "mute", .Display { .. } => "display", .Action { action } => action.token(),
+        .Controls { device: .Keyboard, enabled } => if enabled { "keyboard_on" } else { "keyboard_off" },
+        .Controls { device: .Mouse, enabled } => if enabled { "mouse_on" } else { "mouse_off" },
     }
 }
 
@@ -172,12 +176,13 @@ pub enum BrowserFault {
     NoSound
     /// The page may be transparent, which a display of its own is not.
     NotOpaque
+    ControlsDisabled
 }
 
 pub fn BrowserFault.code(f: BrowserFault) -> RefusalCode {
     match f {
         .Invalid | .OutsidePage => .InvalidCommand,
-        .NotGranted | .NotRunning | .NotInteractive | .NoSound | .NotOpaque => .Unavailable,
+        .NotGranted | .NotRunning | .NotInteractive | .ControlsDisabled | .NoSound | .NotOpaque => .Unavailable,
         .Address => .PermissionDenied,
         .Stale | .NoHistory => .Conflict,
         .Busy => .ResourceExhausted,
@@ -190,6 +195,7 @@ pub fn BrowserFault.message(f: BrowserFault) -> str {
         .NotGranted => "this input has no browser page approved at launch",
         .Stale => "the page has changed; read its status again",
         .NotInteractive => "this page was approved without interaction",
+        .ControlsDisabled => "an operator has disabled this device on the page",
         .OutsidePage => "that point is outside the page",
         .NotRunning => "the page is not running",
         .Busy => "the page has not taken the earlier orders yet",
@@ -243,6 +249,9 @@ pub struct BrowserPageRow {
     pub starts_again: u64 = 0
     /// Why it last ended by a fault, such as `page_memory`. Kept after it plays again.
     pub last_fault: Option<str> = .None
+    /// Additional restrictions on a page approved for interaction.
+    pub keyboard_disabled: bool = false
+    pub mouse_disabled: bool = false
 }
 
 /// Whether a text can be the word of a page's fault.
@@ -311,7 +320,7 @@ pub fn BrowserOrder.validate(order: BrowserOrder) fails { WireError } {
         .Key { key, .. } => if !is_browser_key(key) { fail bad_browser("key") },
         .Text { text } => if !browser_typed_valid(text) { fail bad_browser("text") },
         .Zoom { percent } => if percent < MIN_BROWSER_ZOOM || percent > MAX_BROWSER_ZOOM { fail bad_browser("zoom") },
-        .Reload | .Back | .Forward | .Mute { .. } | .Display { .. } | .Action { .. } => (),
+        .Reload | .Back | .Forward | .Mute { .. } | .Display { .. } | .Action { .. } | .Controls { .. } => (),
     }
 }
 
@@ -320,6 +329,7 @@ pub fn BrowserControlRequest.validate(req: BrowserControlRequest) fails { WireEr
     validate_request_id(req.idempotency_key)?
     if req.control.run == 0 { fail bad_browser("run") }
     if req.control.input.value == 0 { fail bad_browser("input") }
+    if req.control.order is .Controls { .. } && (req.control.page ?? 0) == 0 { fail bad_browser("page") }
     req.control.order.validate()?
 }
 
@@ -335,6 +345,7 @@ pub fn BrowserPagesMessage.validate(m: BrowserPagesMessage) fails { WireError } 
         if row.last_fault is .Some(word) && !browser_fault_token(word) { fail bad_browser("last_fault") }
         if row.width > MAX_BROWSER_SIDE || row.height > MAX_BROWSER_SIDE { fail bad_browser("size") }
         if row.display == .Auto { fail bad_browser("display") }
+        if !row.interactive && (row.keyboard_disabled || row.mouse_disabled) { fail bad_browser("interactive") }
         for j in 0..i { if m.pages[j].input == row.input { fail bad_browser("input") } }
     }
     for row in m.recent {

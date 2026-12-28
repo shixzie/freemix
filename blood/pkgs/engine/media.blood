@@ -170,6 +170,11 @@ pub fn configured_playback(
     settings: freemix.model.MediaPlaybackSettings,
 ) -> freemix.playback.MediaPlayback fails { freemix.playback.MediaControlError } {
     let next = current.clone()
+    // A newly growing recording may not yet contain the chosen first cue.
+    // Only its reader can say which packets have finished arriving.
+    if settings.is_growing() && current.live_edge_offset() == 0 {
+        next.update_growing(current.available_frames(), false)?
+    }
     let rate = freemix.playback.PlaybackRate.from_basis_points(settings.speed_basis_points.to_u64())?
     if rate != next.rate { next.set_rate(rate)? }
     let last: Option<freemix.playback.FrameIndex> = if settings.trim_out is .Some(end) {
@@ -177,7 +182,7 @@ pub fn configured_playback(
     } else { .None }
     next.set_trim(freemix.playback.FrameIndex.new(settings.trim_in), last)?
     next.select_audio_track(if settings.audio_stream is .Some(_) { settings.audio_stream } else { default_audio_track(next) })?
-    if settings.start_frame >= next.playable_end().value {
+    if (!settings.is_growing() || next.is_complete()) && settings.start_frame >= next.playable_end().value {
         fail freemix.playback.MediaControlError.SeekOutOfRange {
             requested: settings.start_frame, start: settings.trim_in, end: next.playable_end().value,
         }
@@ -189,6 +194,26 @@ pub fn configured_playback(
     next
 }
 
+priv fn update_media_transport(mut slot: ShowMedia, settings: freemix.model.MediaPlaybackSettings, reopen: bool)
+    -> Result<(), freemix.command.Rejection> {
+    let next = try { configured_playback(slot.playback, settings)? } catch {
+        _ => return .Err(reject_invalid("settings", "settings_do_not_fit_source", "the source has no such frames or audio track"))
+    }
+    if reopen { return .Ok(()) }
+    if !slot.provider_clock {
+        slot.playback = move next
+        return .Ok(())
+    }
+    // Keep the transport on what the open decoder really plays.
+    if next.rate != slot.playback.rate && (try slot.playback.set_rate(next.rate)).is_err() {
+        return .Err(reject_invalid("settings", "rate_out_of_range", "playback rate is out of range"))
+    }
+    slot.playback.set_audio_policy(next.audio_policy)
+    slot.playback.set_end_trigger_lead(next.end_trigger_lead)
+    if slot.playback.end_action != .Loop && next.end_action != .Loop { slot.playback.set_end_action(next.end_action) }
+    .Ok(())
+}
+
 fn apply_media_settings(
     mut show: ShowState,
     input: freemix.types.InputId,
@@ -196,7 +221,7 @@ fn apply_media_settings(
     mut events: Vec<EngineEvent>,
 ) -> Result<(), freemix.command.Rejection> {
     let row = require_input_index(show, input)?
-    if show.inputs[row].playback is .None {
+    let .Some(old) = show.inputs[row].playback else {
         return .Err(reject_conflict("input", "not_media", "input ${input.value} is not a media file"))
     }
     if show.media_list_index(input) is .Some(_) {
@@ -209,34 +234,27 @@ fn apply_media_settings(
     if !valid || (settings.trim_out is .Some(end) && settings.start_frame >= end) {
         return .Err(reject_invalid("settings", "invalid_settings", "playback settings are out of range"))
     }
+    // Changing the growth policy replaces both the file watch and the
+    // reader. A paused or not-yet-ready input can have a probe in flight.
+    let reopen = old.live_edge_offset_frames != settings.live_edge_offset_frames ||
+        (settings.is_growing() && old.idle_completion_refreshes != settings.idle_completion_refreshes)
+    if reopen && input_on_air(show, input) {
+        return .Err(reject_conflict("input", "input_in_use", "take the file off air before changing how it follows a recording"))
+    }
     // Revoke readiness in the same draft as the edit. A command arriving
     // before the next tick must never fire an earlier generation. The
     // switcher rejects this atomically if even one shared slot is on air.
-    if show.inputs[row].playback is .Some(old) && stinger_settings(old) != stinger_settings(settings) {
+    if stinger_settings(old) != stinger_settings(settings) {
+        grid_media_change(mut show, input, settings)?
         revoke_stingers(mut show, input, mut events)?
     }
     if show.media_index(input) is .Some(i) {
-        let slot = show.media[i].clone()
-        let next = try { configured_playback(slot.playback, settings)? } catch {
-            _ => return .Err(reject_invalid("settings", "settings_do_not_fit_source", "the source has no such frames or audio track"))
-        }
-        if slot.provider_clock {
-            // Keep the transport on what the open decoder really plays.
-            let live = slot.playback.clone()
-            let applied = try {
-                if next.rate != live.rate { live.set_rate(next.rate)? }
-                true
-            } catch { _ => false }
-            if !applied {
-                return .Err(reject_invalid("settings", "rate_out_of_range", "playback rate is out of range"))
-            }
-            live.set_audio_policy(next.audio_policy)
-            live.set_end_trigger_lead(next.end_trigger_lead)
-            if live.end_action != .Loop && next.end_action != .Loop { live.set_end_action(next.end_action) }
-            show.media[i].playback = live
-        } else {
-            show.media[i].playback = next
-        }
+        update_media_transport(mut show.media[i], settings, reopen)?
+    }
+    if reopen {
+        drop_transport(mut show, input, mut events)
+        renew_input_reader(mut show, row)
+        show.inputs[row].frozen = false
     }
     show.inputs[row].playback = .Some(settings)
     events.push(EngineEvent.MediaSettingsChanged { input, settings })

@@ -163,6 +163,8 @@ pub enum ProductionClockEdit {
     Remove { clock: u64 }
     /// What the show's time of day goes by. `None` is the machine's clock.
     Timecode { setup: Option<freemix.model.HouseTimecode> }
+    Tempo { setup: Option<freemix.types.TempoSetup> }
+    Grid { grid: Option<freemix.types.ClipGrid> }
 }
 
 pub fn ShowState.saved_clock_index(show: ShowState, id: u64) -> Option<u64> {
@@ -252,7 +254,13 @@ pub fn production_clock_uses_input(show: ShowState, input: freemix.types.InputId
 
 /// What takes `edit` back. Call it before the edit.
 pub fn production_clock_inverse(show: ShowState, edit: ProductionClockEdit) -> Option<ProductionClockEdit> {
-    let id = match edit { .Put { clock, .. } => clock.id, .Remove { clock } => clock, .Timecode { .. } => return .Some(.Timecode { setup: show.house.setup.clone() }) }
+    let id = match edit {
+        .Put { clock, .. } => clock.id,
+        .Remove { clock } => clock,
+        .Timecode { .. } => return .Some(.Timecode { setup: show.house.setup.clone() }),
+        .Tempo { .. } => return .Some(.Tempo { setup: saved_tempo(show) }),
+        .Grid { .. } => return .Some(.Grid { grid: saved_clip_grid(show) }),
+    }
     let .Some(at) = show.saved_clock_index(id) else { return .Some(.Remove { clock: id }) }
     let old = show.clocks[at].saved.clone()?
     .Some(.Put { clock: old, setup: show.clocks[at].rule(), index: .Some(at), zone: show.clocks[at].zone.clone() })
@@ -280,6 +288,8 @@ pub fn edit_production_clock(mut show: ShowState, edit: ProductionClockEdit, mut
     if show.project_locked { return .Err(reject_project_locked()) }
     match edit {
         .Timecode { setup } => edit_house_timecode(mut show, setup, mut events)?,
+        .Tempo { setup } => edit_tempo(mut show, setup, mut events)?,
+        .Grid { grid } => edit_clip_grid(mut show, grid, mut events)?,
         .Remove { clock } => {
             let .Some(at) = show.saved_clock_index(clock) else {
                 return .Err(reject_not_found("clock", "unknown_clock", "the show has no such production clock"))

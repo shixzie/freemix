@@ -112,11 +112,25 @@ priv fn surface_word(text: str, field: str, most: u64, empty_ok: bool = false) f
     if (text.is_empty() && !empty_ok) || !printable(text, most) { fail bad_surfaces(field) }
 }
 
+/// Assigning even a single fixed project edit takes the station's
+/// administrator. Learning, listing and existing live roles are unchanged.
+pub fn SurfaceDeskAction.needs_admin(action: SurfaceDeskAction) -> bool {
+    match action {
+        .Device { role, .. } => role == "graphics",
+        .Bind { row, .. } => row.target.starts_with("visual."),
+        _ => false,
+    }
+}
+
 pub fn SurfaceDeskRow.validate(r: SurfaceDeskRow) fails { WireError } {
     surface_word(r.device, "device", 64)?
     surface_word(r.kind, "kind", 16)?
     surface_word(r.control, "control", 64)?
     surface_word(r.target, "target", MAX_SURFACE_DESK_TEXT)?
+    if r.target.starts_with("visual.") &&
+        (r.kind != "button" || freemix.types.visual_shortcut(r.target.split(".").view_of()).is_none()) {
+        fail bad_surfaces("target")
+    }
     surface_word(r.touch, "touch", 32, true)?
     surface_word(r.style, "style", 32, true)?
 }

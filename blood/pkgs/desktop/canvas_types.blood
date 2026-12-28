@@ -60,6 +60,9 @@ pub struct CanvasScene {
     pub width: u32
     pub height: u32
     pub layers: Vec<CanvasLayer> = []
+    /// Crops and masks use project pixels when the boxes are being
+    /// edited on a separate reference canvas.
+    pub source_size: Option<(u32, u32)> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -86,23 +89,27 @@ priv fn canvas_fits(x: u32, y: u32, w: u32, h: u32, limit_w: u32, limit_h: u32) 
     w > 0 && h > 0 && w <= limit_w && h <= limit_h && x <= limit_w - w && y <= limit_h - h
 }
 
+priv fn mask_pixels(scene: CanvasScene, layer: CanvasLayer) -> (u32, u32) {
+    if layer.crop is .Some(c) { return (c.width, c.height) }
+    scene.source_size ?? (scene.width, scene.height)
+}
+
 pub fn CanvasScene.check(scene: CanvasScene) fails { CanvasError } {
     if scene.scene == 0 || scene.width == 0 || scene.height == 0
         || scene.width > CANVAS_MAX_SIDE || scene.height > CANVAS_MAX_SIDE { fail CanvasError.InvalidScene }
     if scene.layers.len() > CANVAS_MAX_LAYERS { fail CanvasError.TooManyLayers }
+    let (w, h) = scene.source_size ?? (scene.width, scene.height)
+    if w == 0 || h == 0 || w > CANVAS_MAX_SIDE || h > CANVAS_MAX_SIDE { fail CanvasError.InvalidScene }
     for i in 0..scene.layers.len() {
         let layer = scene.layers[i]
         let id = layer.id
         if id == 0 || !layer.geometry.is_valid() { fail CanvasError.InvalidLayer(id) }
         for j in 0..i { if scene.layers[j].id == id { fail CanvasError.DuplicateLayer(id) } }
-        let source_w = scene.width
-        let source_h = scene.height
         if layer.crop is .Some(c) {
-            if !canvas_fits(c.x, c.y, c.width, c.height, source_w, source_h) { fail CanvasError.InvalidLayer(id) }
-            source_w = c.width
-            source_h = c.height
+            if !canvas_fits(c.x, c.y, c.width, c.height, w, h) { fail CanvasError.InvalidLayer(id) }
         }
         if layer.mask is .Some(m) {
+            let (source_w, source_h) = mask_pixels(scene, layer)
             if !canvas_fits(m.x, m.y, m.width, m.height, source_w, source_h) { fail CanvasError.InvalidLayer(id) }
         }
     }

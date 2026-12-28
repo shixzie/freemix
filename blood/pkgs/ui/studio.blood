@@ -8,6 +8,11 @@ pub struct UiInputEntry {
     pub input: freemix.types.InputId,
     pub name: str,
     pub movie: bool = false,
+    /// The revision when the current source was installed or last had to
+    /// be read again after a gap. A replacement can keep both ID and name.
+    pub source_revision: u64 = 0,
+    pub look: Option<freemix.protocol.WireInputLook> = .None,
+    pub shows: Option<freemix.protocol.WireInputId> = .None,
     pub frozen: bool = false,
     /// What the media side made of `frozen`.
     pub freeze: freemix.protocol.InputFreeze = .Live,
@@ -424,8 +429,7 @@ fn studio_apply_snapshot(
     next.playlist_pending = snapshot.playlist_follows
     next.playlist_status = freemix.protocol.PlaylistStatus {}
     next.playlist = PlaylistPanelState.new()
-    next.main_mix_busy = snapshot.transition_duration_frames > 0 || snapshot.realized_manual_transition is .Active { .. } ||
-        snapshot.desired_manual_transition is .Active { .. } || snapshot.realized_program == snapshot.realized_preview
+    next.main_mix_busy = snapshot.main_mix_busy()
     next.main_stinger = .None
     next.live_lan_status = .None
     next.stream_status = .None
@@ -437,8 +441,7 @@ fn studio_apply_snapshot(
     next.recordings = snapshot.recordings.map { row => UiRecordingView {
         slot: row.recorder.value, desired_active: row.desired_active,
     } }
-    next.inputs = snapshot.inputs.map { row => ui_input(row, freemix.protocol.input_freeze(
-        snapshot.frozen_inputs.contains(row.input), snapshot.freeze_states, row.input), snapshot_delay(snapshot, row.input)) }
+    next.inputs = snapshot_inputs(model, snapshot)
     next.input_categories = snapshot.input_categories.clone()
     next.top_input = snapshot.top_input
     next.import_refusals.clear()
@@ -452,12 +455,7 @@ fn studio_apply_snapshot(
     next.desired_fade_to_black = snapshot.desired_fade_to_black
     next.realized_fade_to_black = snapshot.realized_fade_to_black
     next.edit_history = snapshot.edit_history
-    next.edit_locks_project = snapshot.edit_locks.project
-    let locked_inputs: Vec<freemix.types.InputId> = Vec.with_capacity(snapshot.edit_locks.inputs.len())
-    for wire in snapshot.edit_locks.inputs {
-        locked_inputs.push(input_from_wire(wire))
-    }
-    next.edit_locks_inputs = locked_inputs
+    install_edit_locks(mut next, snapshot.edit_locks)
     let (tracker, reconciled) = if snapshot.playlist_follows { (model.tracker.clone(), Vec<str>.new()) }
         else { CommandTracker.reconcile_revision(model.tracker.clone(), snapshot.revision) }
     next.tracker = tracker
@@ -523,58 +521,70 @@ fn studio_mixer_set_soloed(model: StudioModel, input: freemix.types.InputId, sol
     }
 }
 
+priv fn install_edit_locks(mut model: StudioModel, locks: freemix.protocol.EditLockStatus) {
+    model.edit_locks_project = locks.project
+    model.edit_locks_inputs = locks.inputs.map { id => input_from_wire(id) }
+}
+
+priv fn next_studio_event(model: StudioModel, event: freemix.protocol.EventMessage) -> bool {
+    model.engine == .Some(event.cursor.engine.clone()) && event.cursor.revision > model.revision &&
+        event.cursor.revision - model.revision == 1
+}
+
+// The same payloads that carry history on the wire must be validated
+// against this session before changing the tracker or the visible model.
+priv fn studio_event_payload(model: StudioModel, event: freemix.protocol.EventMessage) -> Result<freemix.protocol.EventPayload, str> {
+    if event.payload.history().is_some() || event.payload is .CueChanged { .. } {
+        if !next_studio_event(model, event) || (try freemix.protocol.validate_event_message(event)).is_err() {
+            return .Err("Invalid editor update")
+        }
+    }
+    if event.payload is .EditLockChanged { edit_locks, .. } {
+        for id in edit_locks.inputs {
+            if !(model.inputs.any { row => row.input.value == id.value }) { return .Err("Unknown locked input") }
+        }
+    }
+    if event.payload is .MixerChanged { change: .Strip { state }, .. } {
+        if !(model.inputs.any { row => row.input.value == state.input.value }) { return .Err("Unknown mixer strip") }
+        return .Ok(.InputAudioChanged { input: state.input, gain_millidb: state.gain_millidb, muted: state.muted, soloed: state.soloed })
+    }
+    .Ok(event.payload.clone())
+}
+
 fn studio_apply_event(
     model: StudioModel,
     event: freemix.protocol.EventMessage,
     now_ms: u64,
 ) -> UiApplyResult {
+    let payload = match studio_event_payload(model, event) {
+        .Ok(value) => move value,
+        .Err(reason) => return UiApplyResult { model: model.clone(), reconciled: [], handled: false, notices: [reason] },
+    }
     let next = model.clone()
     let revision = event.cursor.revision
     let (tracker, reconciled) = CommandTracker.reconcile_revision(model.tracker.clone(), revision)
     next.tracker = tracker
     next.revision = revision
     let notices: Vec<str> = []
-    let payload = event.payload.clone()
-    if payload is .SceneLayoutChanged { .. } | .TitleChanged { .. } | .MixerChanged { .. } |
-        .MicAutomixChanged { .. } | .CueChanged { .. } | .AnimationChanged { .. } | .PluginDeskChanged { .. } |
-        .VirtualSetChanged { .. } | .SceneLifecycleChanged { .. } | .GradeChanged { .. } | .DspChanged { .. } | .AudioRoutesChanged { .. } |
-        .TriggerEditChanged { .. } | .DrawDeskChanged { .. } {
-        if model.engine != .Some(event.cursor.engine.clone()) || revision <= model.revision ||
-            revision - model.revision != 1 || (try freemix.protocol.validate_event_message(event)).is_err() {
-            return UiApplyResult { model: model.clone(), reconciled: [], handled: false, notices: ["Invalid editor update"] }
-        }
-        if payload is .MixerChanged { change: .Strip { state }, .. } {
-            if !(model.inputs.any { row => row.input.value == state.input.value }) {
-                return UiApplyResult { model: model.clone(), reconciled: [], handled: false, notices: ["Unknown mixer strip"] }
-            }
-            payload = .InputAudioChanged { input: state.input, gain_millidb: state.gain_millidb,
-                muted: state.muted, soloed: state.soloed }
-        }
-    }
     match payload {
         // The saved lists changed, so no row or armed cue shown here holds.
         .CueChanged { status: .None, .. } => { next.cues = CueListPanel.new() }
-        .InputLifecycleChanged { change, history } => {
-            if model.engine != .Some(event.cursor.engine.clone()) || revision <= model.revision ||
-                revision - model.revision != 1 || history != event.edit_history ||
-                (try freemix.protocol.validate_edit_history(history, revision)).is_err() ||
-                !install_catalogue(mut next, change) {
+        .EditLockChanged { edit_locks, .. } => install_edit_locks(mut next, edit_locks)
+        .InputLifecycleChanged { change, .. } => {
+            if !install_catalogue(mut next, change) {
                 return UiApplyResult { model: model.clone(), reconciled: [], handled: false, notices: ["Invalid input update"] }
             }
             if change is .Added { refused, .. } {
                 for item in refused { notices.push("Input ${item.index + 1}: ${item.issue.replace("_", " ")}") }
             }
         }
-        .ShortcutChanged { change, total, history } => {
-            if model.engine != .Some(event.cursor.engine.clone()) || revision <= model.revision ||
-                revision - model.revision != 1 || (try freemix.protocol.validate_edit_history(history, revision)).is_err() ||
-                (try change.apply(total, mut next.project_shortcuts, mut next.project_shortcut_count)).is_err() {
+        .ShortcutChanged { change, total, .. } => {
+            if (try change.apply(total, mut next.project_shortcuts, mut next.project_shortcut_count)).is_err() {
                 return UiApplyResult { model: model.clone(), reconciled: [], handled: false, notices: ["Invalid shortcut update"] }
             }
         }
         .PlaylistChanged { playlist, program, preview } => {
-            if model.playlist_pending || model.engine != .Some(event.cursor.engine.clone()) ||
-                revision <= model.revision || revision - model.revision != 1 ||
+            if model.playlist_pending || !next_studio_event(model, event) ||
                 !(model.inputs.any { i => i.input.value == program.value }) ||
                 !(model.inputs.any { i => i.input.value == preview.value }) || !install_playlist(mut next, playlist) {
                 return UiApplyResult { model: model.clone(), reconciled: [], handled: false, notices: ["Invalid playlist update"] }
@@ -653,7 +663,7 @@ fn studio_apply_event(
         .InputAdded { input, name } => {
             let domain = input_from_wire(input)
             let inputs = next.inputs.clone()
-            inputs.push(UiInputEntry { input: domain, name: name.clone() })
+            inputs.push(UiInputEntry { input: domain, name: name.clone(), source_revision: revision })
             next.top_input = std.num.max<u64>(next.top_input, domain.value)
             next.inputs = inputs
         }
@@ -1057,6 +1067,7 @@ pub enum StudioMsg {
     ConfigureLogicalOutput { slot: freemix.protocol.WireLogicalOutputSlot, config: Option<freemix.protocol.WireLogicalOutputConfig> }
     ConfigureDisplayOutput { slot: freemix.protocol.DisplayOutputSlot, config: Option<freemix.protocol.DisplayOutputConfig> }
     History(HistoryVerb)
+    SetEditLock { scope: freemix.protocol.EditLockScope, locked: bool }
 }
 
 fn studio_queue(
@@ -1958,6 +1969,7 @@ pub fn update(model: StudioModel, msg: StudioMsg) -> UiStep {
         .OutputGroup(command) => studio_queue_group(model, command),
         .Bank(operation) => queue_bank(model, operation),
         .Inputs(operation) => queue_input_edit(model, operation),
+        .SetEditLock { scope, locked } => queue_edit_lock(model, scope, locked),
         .Playlist(operation) => queue_playlist(model, operation),
         .Shortcut(operation) => queue_shortcut(model, operation),
         .ConfigureDisplayOutput { slot, config } => {
@@ -2032,6 +2044,23 @@ priv fn studio_routes_valid(model: StudioModel, slots: [freemix.protocol.WireLog
         }
     }
     true
+}
+
+// An engaged project lock must leave the authorized unlock action available.
+priv fn queue_edit_lock(model: StudioModel, scope: freemix.protocol.EditLockScope, locked: bool) -> UiStep {
+    let toggle = padlock_toggle(studio_gate(model), model.edit_locks_project)
+    if !toggle.enabled { return studio_step_refused(model, [toggle.reason]) }
+    let current = match scope {
+        .Project => toggle.locked,
+        .Input(input) => {
+            if input.value == 0 || !(model.inputs.any { row => row.input.value == input.value }) {
+                return studio_step_refused(model, ["Choose an existing input."])
+            }
+            model.edit_locks_inputs.contains(input_from_wire(input))
+        }
+    }
+    if current == locked { return studio_step_refused(model, ["The padlock is unchanged."]) }
+    studio_project_edit(model, .SetEditLock { scope, locked })
 }
 
 priv fn studio_project_edit(model: StudioModel, payload: freemix.protocol.CommandPayload) -> UiStep {

@@ -56,7 +56,7 @@ priv fn wire_name(mut r: std.bytes.Reader, longest: u64) -> Option<str> {
     if n == 0 || n.to_u64() > longest { return .None }
     let .Some(bytes) = r.take(n.to_u64()) else { return .None }
     let text: Result<str, std.Malformed> = try std.text.from_utf8_slice(bytes)
-    if text is .Ok(name) { .Some(name.clone()) } else { .None }
+    if text is .Ok(name) && !name.contains("\0") { .Some(name.clone()) } else { .None }
 }
 
 /// The body after the tag. None for anything `encode_audio_setup` cannot make.
@@ -74,6 +74,7 @@ priv fn decode_audio_setup(body: [u8]) -> Option<AudioPluginSetup> {
     if count.to_u64() > freemix.plugin_api.MAX_PLUGIN_PARAMETERS { return .None }
     for _ in 0..count.to_u64() {
         let .Some(name) = wire_name(mut r, freemix.plugin_api.MAX_PLUGIN_PARAMETER_NAME_BYTES) else { return .None }
+        if (setup.parameters.any { p => p.name == name }) { return .None }
         let .Some(bits) = r.u32_le() else { return .None }
         if !std.f32.is_finite(std.f32.from_bits(bits)) { return .None }
         setup.parameters.push(freemix.plugin_api.PluginParameter { name, bits })
@@ -104,12 +105,12 @@ pub fn parse_audio_latency(text: str) -> Option<u32> {
     let digits: str = text[8..].clone()
     if digits.len() > 6 { return .None }
     let parsed = std.num.parse_u64(digits) catch { _ => return .None }
-    if parsed > freemix.plugin_api.MAX_PLUGIN_LATENCY_FRAMES.to_u64() { return .None }
+    if parsed > freemix.plugin_api.MAX_PLUGIN_LATENCY_FRAMES.to_u64() || text != audio_latency_text(parsed.to_u32()) { return .None }
     .Some(parsed.to_u32())
 }
 
 /// What the in-tree child can run: the reference processors, without latency.
-priv fn child_audio_stage(setup: AudioPluginSetup) -> Option<freemix.plugin_api.ReferenceStage> {
+priv fn child_audio_stage(setup: AudioPluginSetup) -> Option<(freemix.plugin_api.ReferenceStage, u32)> {
     let id = freemix.plugin_api.PluginId.new(setup.plugin)
     let slot = freemix.plugin_api.PluginSlot.new(id)
     if !setup.state.is_empty() {
@@ -119,5 +120,9 @@ priv fn child_audio_stage(setup: AudioPluginSetup) -> Option<freemix.plugin_api.
     }
     slot.parameters = setup.parameters.clone()
     let processor = freemix.plugin_api.resolve_slot(slot) catch { _ => return .None }
-    .Some(freemix.plugin_api.ReferenceStage { plugin: id, processor, bypassed: false })
+    .Some((freemix.plugin_api.ReferenceStage { plugin: id, processor, bypassed: false }, 0u32))
+}
+
+priv fn child_audio_process(mut stage: freemix.plugin_api.ReferenceStage, mut samples: [f32]) {
+    freemix.plugin_api.process_samples(stage.processor, mut samples)
 }

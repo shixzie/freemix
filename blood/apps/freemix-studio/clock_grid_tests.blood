@@ -1,0 +1,110 @@
+namespace freemix_studio_main
+
+priv fn ckt_grid(role: freemix.protocol.Role, press: u64 = 0, closed: bool = false, armed: bool = false) -> ClockPageData {
+    let data = ckt_tempo(role)
+    let mix = freemix.types.ClipMix {}
+    let pads: Vec<freemix.types.ClipPad> = [
+        freemix.types.ClipPad { layer: 1, column: 2, input: 7, trigger: .Hold },
+        freemix.types.ClipPad { layer: 4, column: 2, input: 9 },
+    ]
+    let grid = freemix.types.ClipGrid { output: 4, pads, layers: [mix, mix, mix, mix].to_vec() }
+    let clips = freemix.types.ClipStatus { grid, position: 56 }
+    if press != 0 { clips.voices.push(freemix.types.ClipVoice { layer: 1, column: 2, input: 7, press, frame: 12 }) }
+    if closed { clips.issues.push(freemix.types.ClipIssue { input: 9, reason: .Closed }) }
+    let launches = freemix.types.BeatLaunches {}
+    if armed {
+        launches.armed = .Some(freemix.types.BeatNotice { quantum: .Bar, target: .Pad { column: 2, layer: .None },
+            state: .Armed, frame: 101, scheduled_frame: 130 })
+    }
+    if data.picture is .Some(p) { data.picture = .Some(ClockPagePicture { clip_grid: .Some(clips), launches: .Some(launches), ..p.clone() }) }
+    data
+}
+
+test "live grid: Studio lets editors bind and confirm removal and operators see unavailable pads" {
+    let data = ckt_grid(.Graphics)
+    let s = ckt_state(data)
+    assert ckt_press(mut s, data, CK_GRID).is_none() && s.sheet == .Grid
+    assert !clock_page_enabled(s, data, CK_GRID_FADER)
+    s.grid_text = "bind 4 8 10 trigger=hold"
+    assert clock_page_plan(s, data, CK_GRID_APPLY) is .Ok(.Grid { edit: .Bind { pad } }) && pad.layer == 4 && pad.column == 8 && pad.trigger == .Hold
+    s.grid_text = "clear"
+    assert ckt_press(mut s, data, CK_GRID_APPLY).is_none() && s.again == CK_GRID_APPLY
+    assert ckt_press(mut s, data, CK_GRID_APPLY) is .Some(job) && job.command == .Grid { edit: .Clear }
+    let closed = ckt_grid(.Operator, 0, true)
+    let op = ckt_state(closed)
+    assert ckt_press(mut op, closed, CK_GRID).is_none()
+    op.grid_text = "output 5"
+    assert !clock_page_enabled(op, closed, CK_GRID_APPLY)
+    assert grid_readout(op).en.contains("56/255") && grid_tip(op).es.contains("9")
+    assert !clock_page_enabled(op, closed, CK_GRID_COLUMN + 1)
+    assert grid_title(op, CK_PAD_ROWS[3] + 1).en == "! 4·9"
+    assert clock_page_enabled(op, closed, CK_PAD_ROWS[0] + 1)
+    op.grid_position = 137
+    assert ckt_press(mut op, closed, CK_GRID_FADER) is .Some(fade) && fade.command == .PlayGrid { action: .Crossfade { position: 137 } }
+}
+
+test "live grid: Studio checks press identity at the same revision and releases only the displayed Hold" {
+    let data = ckt_grid(.Operator, 63)
+    let s = ckt_state(data)
+    assert ckt_press(mut s, data, CK_GRID).is_none()
+    let tag = CK_PAD_ROWS[0] + 1
+    assert grid_title(s, tag).en == "▶ 1·7"
+    let seen = clock_page_seen(s)
+    let next = ckt_grid(.Operator, 64)
+    clock_page_sync(mut s, next, 1_100)
+    assert clock_page_press(mut s, next, tag, seen).is_none()
+    let .Some(job) = ckt_press(mut s, next, tag) else { assert false; return }
+    assert job.command == .PlayGrid { action: .Release { press: 64 } }
+    assert clock_page_answer(mut s, job.token, .Unknown)
+    let viewer = ckt_grid(.Viewer, 64)
+    clock_page_sync(mut s, viewer, 1_200)
+    assert !clock_page_enabled(s, viewer, CK_REPEAT)
+}
+
+test "live grid: Studio launches one column on the next bar and pressing the same armed column cancels it" {
+    let data = ckt_grid(.Operator)
+    let s = ckt_state(data)
+    let tag = CK_GRID_COLUMN + 1
+    assert !clock_page_enabled(s, data, tag)
+    assert ckt_press(mut s, data, CK_GRID).is_none()
+    assert clock_page_plan(s, data, tag) is .Ok(.PlayGrid { action: .Press { column: 2, layer: .None } })
+    s.grid_quantum = .Some(.Bar)
+    s.grid_text = "column 2"
+    assert grid_plan(s, CK_GRID_APPLY) == grid_plan(s, tag)
+    assert ckt_press(mut s, data, tag) is .Some(job) && job.command == .Beat { action: .Arm { quantum: .Bar, target: .Pad { column: 2, layer: .None } } }
+    let armed = ckt_grid(.Operator, 0, false, true)
+    let later = ckt_state(armed)
+    assert ckt_press(mut later, armed, CK_GRID).is_none()
+    assert !clock_page_enabled(later, armed, CK_PAD_ROWS[0] + 1)
+    assert !clock_page_enabled(later, armed, CK_GRID_FADER)
+    assert grid_title(later, tag).en.contains("◷")
+    assert ckt_press(mut later, armed, tag) is .Some(cancel) && cancel.command == .Beat { action: .Cancel }
+}
+
+test "live grid: the Studio session never rebases a pad on an unseen program change" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = ckl_open(.Operator)?
+        r.page.data.picture = ckt_grid(.Operator).picture
+        clock_page_sync(mut r.page.state, r.page.data, r.now)
+        td_inject(td_program(6, 5))?
+        clock_link_step(mut r.link, td_target()?, r.now + 1)
+        ckl_press(mut r, CK_GRID)
+        r.page.state.grid_text = "pad 1 2"
+        ckl_press(mut r, CK_GRID_APPLY)
+        assert ckl_serve(mut r, 6)?.is_empty()
+        assert r.page.state.flight.is_none() && r.page.state.doubt.is_none() && r.page.state.warn
+    }
+}
+
+test "live grid: Studio only scrubs a displayed press and describes the zero-based frame" {
+    let data = ckt_grid(.Operator, 63)
+    let s = ckt_state(data)
+    assert ckt_press(mut s, data, CK_GRID).is_none()
+    assert grid_tip(s).en.contains("scrub 1 63 12") && grid_tip(s).es.contains("jump 1 63 12")
+    s.grid_text = "scrub 1 62 10"
+    assert !clock_page_enabled(s, data, CK_GRID_APPLY)
+    s.grid_text = "scrub 1 63 10"
+    assert grid_plan(s, CK_GRID_APPLY) == .Ok(.PlayGrid { action: .Seek { layer: 1, press: 63, frame: 10, hold: true } })
+    s.grid_text = "jump 1 63 10"
+    assert grid_plan(s, CK_GRID_APPLY) == .Ok(.PlayGrid { action: .Seek { layer: 1, press: 63, frame: 10, hold: false } })
+}

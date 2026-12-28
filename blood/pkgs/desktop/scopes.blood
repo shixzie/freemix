@@ -14,8 +14,9 @@ priv const MONITOR_COLOR: freemix.types.ColorMetadata = freemix.types.ColorMetad
     range: .Full,
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 priv struct Inquiry { priv scope: u64 = 0, priv sample: bool = false, priv x: u64 = 0, priv y: u64 = 0,
+    priv inspect: Inspection = .Off,
     // The picture check and split, and the last answer the window kept.
     priv check: u64 = 0, priv compare: bool = false, priv split: u64 = 0, priv reference: u64 = 0, priv have: u64 = 0 }
 
@@ -48,6 +49,7 @@ priv struct Study {
 
 priv fn inquiry(look: Look, program: bool) -> Inquiry {
     Inquiry {
+        inspect: if program { .Off } else { look.inspect },
         scope: if scoped(look, program) { look.scope } else { 0 },
         sample: look.sampler && look.sample_program == program,
         x: look.sample_x, y: look.sample_y,
@@ -124,6 +126,7 @@ priv fn chart(pixels: [u8], w: u64, h: u64, scope: u64) -> CanvasImage fails { f
         1 => waveform_chart(pixels, w, h)?,
         2 => parade_chart(pixels, w, h)?,
         4 => histogram_chart(pixels, w, h)?,
+        5 => parade_chart(pixels, w, h, true)?,
         _ => vector_chart(pixels, w, h)?,
     }
 }
@@ -133,40 +136,44 @@ priv fn waveform_chart(pixels: [u8], w: u64, h: u64) -> CanvasImage fails { free
     let wave = freemix.color.luma_waveform_rgba(pixels, w, h, freemix.color.WaveformConfig {
         horizontal_bins: columns, level_bins: CHART_LEVELS, color: MONITOR_COLOR,
     })?
-    let bins = wave.bins()
     let out = chart_blank(columns, CHART_LEVELS)
     graticule(mut out)
-    for level in 0..CHART_LEVELS {
-        for x in 0..columns {
-            let v = trace(bins[level * columns + x], w * h / columns)
-            if v > 0 { glow(mut out, x, CHART_LEVELS - 1 - level, v * 3 / 4, v, v * 4 / 5) }
-        }
-    }
+    trace_wave(mut out, wave.bins(), columns, w * h / columns, 0, .None)
     out
 }
 
-priv fn parade_chart(pixels: [u8], w: u64, h: u64) -> CanvasImage fails { freemix.color.ScopeError } {
-    let columns = std.num.min(w, 128)
+// Luma and RGB use identical axes and brightness. A little of the other
+// two primaries keeps a blue trace readable on black.
+priv fn trace_wave(mut out: CanvasImage, bins: [u32], columns: u64, per: u64, left: u64,
+    channel: Option<freemix.color.RgbChannel>) {
+    for level in 0..CHART_LEVELS {
+        for x in 0..columns {
+            let v = trace(bins[level * columns + x], per)
+            if v == 0 { continue }
+            let (red, green, blue) = match channel {
+                .None => (v * 3 / 4, v, v * 4 / 5),
+                .Some(.Red) => (v, v / 4, v / 4),
+                .Some(.Green) => (v / 4, v, v / 4),
+                .Some(.Blue) => (v / 4, v / 4, v),
+            }
+            glow(mut out, left + x, CHART_LEVELS - 1 - level, red, green, blue)
+        }
+    }
+}
+
+// Superimposing the same three planes gives a spatially aligned RGB waveform.
+priv fn parade_chart(pixels: [u8], w: u64, h: u64, overlay: bool = false) -> CanvasImage fails { freemix.color.ScopeError } {
+    let columns = std.num.min(w, if overlay { 320 } else { 128 })
     let parade = freemix.color.rgb_parade_rgba(pixels, w, h, freemix.color.ParadeConfig {
         horizontal_bins: columns, level_bins: CHART_LEVELS, color: MONITOR_COLOR,
     })?
-    let out = chart_blank(columns * 3 + 8, CHART_LEVELS)
+    let out = chart_blank(if overlay { columns } else { columns * 3 + 8 }, CHART_LEVELS)
     graticule(mut out)
     let planes: [freemix.color.RgbChannel; 3] = [.Red, .Green, .Blue]
-    for plane in 0..3 {
-        let bins = parade.bins(planes[plane])
-        let left = plane * (columns + 4)
-        for level in 0..CHART_LEVELS {
-            for x in 0..columns {
-                let v = trace(bins[level * columns + x], w * h / columns)
-                // A little of the other two keeps blue readable on black.
-                let dim = v / 4
-                if v > 0 {
-                    glow(mut out, left + x, CHART_LEVELS - 1 - level, if plane == 0 { v } else { dim },
-                        if plane == 1 { v } else { dim }, if plane == 2 { v } else { dim })
-                }
-            }
-        }
+    let left = 0u64
+    for channel in planes {
+        trace_wave(mut out, parade.bins(channel), columns, w * h / columns, left, .Some(channel))
+        if !overlay { left += columns + 4 }
     }
     out
 }

@@ -1,6 +1,7 @@
 namespace freemixd_main
 
 // A test must explicitly opt into either of the asynchronous host services.
+priv bundle TestMediaDriver = { freemix.live_effects.Effects.Off, MediaDriver.Connected }
 priv bundle DetachedLiveDesks = {
     Vetting.Off,
     Admissions.Off, StingerPasses.Off, SurfaceBook.Off, ScriptDisk.Off, StatisticsDesk.Off, GuestStudio.Off, DiscFeeds.Off, TelestratorDesk.Off, SocialDesk.Off, RtmpInlets.Off, RtmpTape.Off, LutQueue.Off, DeckQueue.Off,

@@ -1,0 +1,48 @@
+namespace freemix.live_sink
+
+test "deep recording: ISO memory accounts for P010 queues and equal-size black buffers keep their layout" {
+    let lane = iso_lane(1)
+    lane.spec.deep = .Some(.Hlg)
+    // Eight queued, two recycled and the group's one loss slate.
+    let limit = 11u64 * 16 * 16 * 3
+    check_iso_lanes([lane.clone()], IsoLimits { picture_bytes: limit })?
+    assert iso_refused([lane.clone()], IsoLimits { picture_bytes: limit - 1 })
+    let black = IsoBlack {}
+    let eight = iso_lane(2)
+    eight.spec.height = 12
+    assert eight.spec.frame_bytes() == lane.spec.frame_bytes()
+    for _ in 0..2u64 {
+        iso_black(mut black, lane.spec)
+        assert black.data.len() == 16 * 16 * 3
+        for i in 0..black.data.len() / 2 {
+            assert black.data[2 * i] == 0
+            assert black.data[2 * i + 1] == (if i < 256 { 16u8 } else { 128u8 })
+        }
+        iso_black(mut black, eight.spec)
+        assert (black.data.all { byte => byte == 0 })
+    }
+}
+
+test "deep recording: a missing 10-bit ISO lane gets neutral black and the same audio clock" {
+    provide { IsoScript(0, 0) } {
+        let g = iso_rig()
+        g.rows[0].spec.deep = .Some(.Sdr)
+        g.rows[2].spec.deep = .Some(.Pq)
+        g.begin(0, iso_due(0))?
+        let ten = Vec.filled(16 * 16 * 3, 64u8)
+        assert g.offer(iso_cam(1), ten, .None, [], 0) == .Queued
+        // A full RGBA8 frame on a deep lane is a gap.
+        assert g.offer(iso_cam(3), Vec.filled(ISO_FRAME, 1u8), .None, [], 0) == .Gap
+        g.end_tick()
+        g.begin(1, iso_due(1))?
+        g.end_tick()
+        assert g.black.deep && g.black.data[1] == 16 && g.black.data[513] == 128
+        g.poll()
+        let lanes = g.status()
+        assert lanes[0].gaps == 1 && lanes[1].gaps == 2 && lanes[2].gaps == 2
+        for lane in lanes {
+            assert lane.ticks == 2
+            assert lane.sink is .Some(state) && state.accepted_samples == iso_due(0) + iso_due(1)
+        }
+    }
+}

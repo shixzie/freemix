@@ -16,9 +16,22 @@ def checksum(clip, frame):
     return (clip * 977 + frame * 2311 + 1234) & 0xfff
 
 
-def picture(clip, frame):
+def header_cells(clip, frame):
     value = clip << 24 | frame << 12 | checksum(clip, frame)
-    band = b"".join((b"\xeb" if value >> (31 - i) & 1 else b"\x10") * CELL for i in range(32))
+    return bytes(value >> (31 - i) & 1 for i in range(32))
+
+
+def read_header(cells):
+    if len(cells) != 32:
+        return None
+    value = int("".join("1" if c > 128 else "0" for c in cells), 2)
+    clip, frame = value >> 24, value >> 12 & 0xfff
+    whole = all(c < 70 or c > 185 for c in cells) and value & 0xfff == checksum(clip, frame)
+    return (clip, frame) if whole else None
+
+
+def picture(clip, frame):
+    band = b"".join((b"\xeb" if bit else b"\x10") * CELL for bit in header_cells(clip, frame))
     rows = [band] * 20
     body = [bytearray([64 + clip * 3]) * W for _ in range(H - 20)]
     for line, (text, size, top) in enumerate([("%02d" % clip, 12, 10), ("%03d" % frame, 10, 90)]):
@@ -63,16 +76,17 @@ def read_pictures(path):
     for at in range(0, len(raw) - size + 1, size):
         row = raw[at + 10 * W:at + 11 * W]
         cells = [sum(row[i * CELL + 3:i * CELL + 7]) / 4 for i in range(32)]
-        value = int("".join("1" if c > 128 else "0" for c in cells), 2)
-        clip, frame = value >> 24, value >> 12 & 0xfff
-        whole = all(c < 70 or c > 185 for c in cells) and value & 0xfff == checksum(clip, frame)
-        out.append((clip, frame) if whole else None)
+        out.append(read_header(cells))
     return out
 
 
-def read_beeps(path):
-    """The second in the recording at which each beep starts."""
-    raw = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"], capture_output=True).stdout
+def read_sound(path):
+    """48 kHz mono float samples from the recording's first audio track."""
+    return subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"], capture_output=True).stdout
+
+
+def beep_times(raw):
+    """The second from the first sample at which each beep starts."""
     out, quiet = [], 48000
     for i, (v,) in enumerate(struct.iter_unpack("<f", raw[:len(raw) // 4 * 4])):
         if abs(v) > 0.05:
@@ -81,4 +95,9 @@ def read_beeps(path):
             quiet = 0
         else:
             quiet += 1
-    return out, len(raw) / 4 / 48000
+    return out
+
+
+def read_beeps(path):
+    raw = read_sound(path)
+    return beep_times(raw), len(raw) / 4 / 48000

@@ -423,3 +423,24 @@ test "cue author desk: words, tags and keys are whole in both languages" {
     assert !ca_step_text(CaStep { kind: .TitleText, first: "secret", second: "2" }, [], .En).contains("secret")
     assert ca_step_text(ca_step_form(cat_take(7)), [(7, "Camera")], .En).contains("Camera")
 }
+
+test "visual cue: Studio preserves six places, a full scene ID and a zero index" {
+    let step: freemix.protocol.CueEditStep = .Visual { control: freemix.types.VisualParameter {
+        scene: 4_294_967_391, layer: 1, key: "red-blue", index: 0, millionths: 17,
+    } }
+    let form = ca_step_form(step)
+    assert form.first == "4294967391/1/red-blue/0" && form.second == "0.000017"
+    assert !ca_targeted(form.kind) && ca_firsted(form) && ca_seconded(form.kind)
+    assert ca_step_read(form) == .Ok(step)
+    form.second = "0,000017"
+    assert ca_step_read(form) == .Ok(step)
+    for number in ["", "-1", "1.1", "0.0000001", "9999999999999"] {
+        form.second = number.clone()
+        assert ca_step_read(form).is_err()
+    }
+    form.second = "1"
+    for target in ["3/1/tint", "1/0/tint/0", "1/2/tint/256", "1/1/a.b/1", "1/2/tint/1/2"] {
+        form.first = target.clone()
+        assert ca_step_read(form).is_err()
+    }
+}

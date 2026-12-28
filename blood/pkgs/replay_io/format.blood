@@ -1,11 +1,14 @@
 namespace freemix.replay_io
 
 // A segment file is a 64-byte head, then frames, then a 64-byte end mark. Each frame is a 64-byte
-// head, its RGBA8 pixels and its interleaved stereo f32le audio. Everything is little-endian and
+// head, its RGBA8 pixels or original VMX1 packet and interleaved f32le audio. Everything is little-endian and
 // covered by a CRC-32C, so a file explains itself and a torn tail is found without other records.
 
 priv const BLOCK: u64 = 64
 priv const FILE_MAGIC: u64 = 0x31_30_4c_50_52_58_4d_46
+// A reader that handles only stereo must leave a four-channel segment alone.
+priv const FOUR_CHANNEL_MAGIC: u64 = 0x34_30_4c_50_52_58_4d_46
+priv const VMX_MAGIC: u64 = 0x31_58_4d_56_52_58_4d_46
 priv const FRAME_MAGIC: u64 = 0x31_30_4d_41_52_46_4d_46
 priv const END_MAGIC: u64 = 0x31_30_44_4e_45_58_4d_46
 
@@ -16,9 +19,14 @@ priv struct FileHead {
     source_index: u64
     width: u64
     height: u64
+    channels: u64 = 2
+    origin: [u64; 2] = [0, 0]
 }
 
-priv fn pixels_of(h: FileHead) -> u64 { h.width * h.height * 4 }
+priv fn picture_bytes(h: FileHead, f: FrameHead) -> u64 {
+    if f.packet == 0 { h.width * h.height * 4 } else { f.packet }
+}
+priv fn sound_bytes(h: FileHead, samples: u64) -> u64 { samples * h.channels * 4 }
 
 @derive(Copy, Eq, Show)
 priv struct FrameHead {
@@ -30,6 +38,7 @@ priv struct FrameHead {
     samples: u64
     video_crc: u32
     audio_crc: u32
+    packet: u64 = 0
 }
 
 /// A frame's place in its file.
@@ -62,20 +71,34 @@ priv fn block_is(b: [u8], magic: u64) -> bool {
 
 priv fn encode_file_head(h: FileHead) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
-    for v in [FILE_MAGIC, h.camera, h.segment, h.source_index] { b.push_u64_le(v) }
+    let magic = if h.origin != RAW_SOURCE { VMX_MAGIC } else if h.channels == 4 { FOUR_CHANNEL_MAGIC } else { FILE_MAGIC }
+    for v in [magic, h.camera, h.segment, h.source_index] { b.push_u64_le(v) }
     b.push_u32_le(h.width.to_u32())
     b.push_u32_le(h.height.to_u32())
+    if magic == VMX_MAGIC {
+        b.push_u64_le(h.origin[0])
+        b.push_u64_le(h.origin[1])
+        b.push_u32_le(h.channels.to_u32())
+    }
     sealed(move b)
 }
 
 priv fn decode_file_head(b: [u8]) -> Option<FileHead> {
-    if !block_is(b, FILE_MAGIC) { return .None }
+    let origin: [u64; 2] = [0, 0]
+    let channels: u64 = if block_is(b, FILE_MAGIC) { 2 } else if block_is(b, FOUR_CHANNEL_MAGIC) { 4 }
+        else if block_is(b, VMX_MAGIC) {
+            origin = [std.bytes.load_u64_le(b, 40), std.bytes.load_u64_le(b, 48)]
+            if origin == RAW_SOURCE { return .None }
+            std.bytes.load_u32_le(b, 56).to_u64()
+        } else { return .None }
+    if channels != 2 && channels != 4 { return .None }
     let h = FileHead {
         camera: std.bytes.load_u64_le(b, 8), segment: std.bytes.load_u64_le(b, 16),
         source_index: std.bytes.load_u64_le(b, 24),
-        width: std.bytes.load_u32_le(b, 32).to_u64(), height: std.bytes.load_u32_le(b, 36).to_u64()
+        width: std.bytes.load_u32_le(b, 32).to_u64(), height: std.bytes.load_u32_le(b, 36).to_u64(), channels, origin
     }
     if h.camera == 0 || h.segment == 0 || h.width == 0 || h.height == 0 || h.width > 8192 || h.height > 8192 { return .None }
+    if origin != RAW_SOURCE && !freemix.network.omt_vmx_fits(h.width, h.height) { return .None }
     .Some(h)
 }
 
@@ -90,6 +113,7 @@ priv fn encode_frame_head(h: FrameHead) -> std.bytes.Bytes {
     b.push_u64_le(h.epoch)
     b.push_u32_le(h.video_crc)
     b.push_u32_le(h.audio_crc)
+    b.push_u32_le(h.packet.to_u32())
     sealed(move b)
 }
 
@@ -99,7 +123,8 @@ priv fn decode_frame_head(b: [u8]) -> Option<FrameHead> {
         at_ns: std.bytes.load_i64_le(b, 8), duration_ns: std.bytes.load_u32_le(b, 16).to_u64(),
         samples: std.bytes.load_u32_le(b, 20).to_u64(), sequence: std.bytes.load_u64_le(b, 24),
         frame: std.bytes.load_u64_le(b, 32), epoch: std.bytes.load_u64_le(b, 40),
-        video_crc: std.bytes.load_u32_le(b, 48), audio_crc: std.bytes.load_u32_le(b, 52)
+        video_crc: std.bytes.load_u32_le(b, 48), audio_crc: std.bytes.load_u32_le(b, 52),
+        packet: std.bytes.load_u32_le(b, 56).to_u64()
     }
     if h.samples > REPLAY_MAX_FRAME_SAMPLES || h.duration_ns == 0 { return .None }
     if h.at_ns > REPLAY_MAX_PTS_NS || h.at_ns < 0 - REPLAY_MAX_PTS_NS { return .None }
@@ -127,10 +152,12 @@ priv fn sample_at(at_ns: i64) -> i64 {
 }
 
 /// Where a frame's audio goes. It follows the previous frame's without a seam unless the two
-/// clocks have drifted 10 ms apart, which re-anchors it to the timestamp.
-priv fn place_audio(previous: Option<Entry>, at_ns: i64) -> i64 {
-    let timed = sample_at(at_ns)
+/// clocks have drifted 10 ms apart. A missing VMX packet always starts a
+/// new run, even at 240 fps where a whole picture takes less than 10 ms.
+priv fn place_audio(previous: Option<Entry>, frame: FrameHead) -> i64 {
+    let timed = sample_at(frame.at_ns)
     if previous is .Some(p) {
+        if frame.packet > 0 && (p.head.epoch != frame.epoch || !vmx_adjacent(p.head, frame.at_ns)) { return timed }
         let next = p.sample + p.head.samples.to_i64()
         if p.head.samples > 0 && next - timed <= 480 && timed - next <= 480 { return next }
     }

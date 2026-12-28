@@ -1,0 +1,20 @@
+namespace freemix.catalog
+
+test "catalogs: a fixed picker exports only its title and resolves the same short form the window displays" {
+    let menu = "fn build() { let rows = [fixed_choice(\"none\", \"Choose signal\"), fixed_choice(\"Aux A\", \"Return\"), fixed_choice(\"N\", \"New option\")] }"
+    let labels = "fn guide_short(english: str) -> str { match english { \"Choose signal\" => \"Elegir señal\", \"Return\" => \"Volver\", _ => \"\" } }"
+    let pairs = "fn messages() { let row = (\"Home\", \"Inicio\") }"
+    let all = scan_catalog("studio", [("menus.blood", menu), ("labels.blood", labels), ("pairs.blood", pairs)])
+    assert !all.any({ row => row.en == "none" || row.en == "Aux A" || row.en == "N" })
+    assert all.any({ row => row.place == "menus.blood:1" && row.en == "Choose signal" && row.es == "Elegir señal" })
+    assert all.any({ row => row.place == "menus.blood:1" && row.en == "Return" && row.es == "Volver" })
+    assert all.any({ row => row.en == "New option" && row.es.is_empty() })
+    assert all.any({ row => row.en == "Home" && row.es == "Inicio" })
+}
+
+test "catalogs: the label and help of a generic picker are not a translation pair" {
+    let source = "fn build() { picker<str>(root, \"Conflicts\", \"Which entry wins?\"); picker<Option<Id>>(root, \"Still source\", \"Program or input.\"); let pair = (\"Still source\", \"Fuente de la captura\") }"
+    let all = scan_catalog("studio", [("menus.blood", source)])
+    assert !all.any({ r => r.es == "Which entry wins?" || r.es == "Program or input." })
+    assert all.any({ r => r.en == "Still source" && r.es == "Fuente de la captura" })
+}

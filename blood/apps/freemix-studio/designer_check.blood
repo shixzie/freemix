@@ -1,0 +1,61 @@
+namespace freemix_studio_main
+
+// The snapshot command presses a private checkbox. Follow its absolute
+// edit through to the next layout and a lock from a second desk.
+priv fn check_designer(mut b: Board) -> bool needs { OutputKit, StudioWords, freemix.desktop.AppKit } {
+    let .Ok(p) = try build_designer_pane(b.win, author_root(b, .Designer), b.picks) else { return false }
+    let .Ok(s) = try new_designer_state(1) else { return false }
+    let view = input_check_view()
+    let server = freemix.protocol.ServerIdentity { engine_id: "check", project_id: "42", log_id: "local", state_epoch: 1 }
+    view.catalogue_server = .Some(server.clone())
+    let scene = freemix.protocol.WireSceneId { value: 7 }
+    let .Ok(layout) = try freemix.protocol.SceneLayout.pack(scene, 1920, 1080, .Auto, []) else { return false }
+    let data = DesignerData { view, total: .Some(1), scenes: [
+        freemix.protocol.SceneSummary { scene, name: "Main", layers: 0, inputs: [input_wire(1)] },
+    ], layout: .Some(freemix.protocol.SceneLayoutView { server: server.clone(), scene, revision: 9, layout: .Some(layout.clone()) }) }
+    let _ = designer_frame(mut p, mut s, data, 1)
+    if !p.drawn || !p.cost.text.contains("7.9 MiB") || !OutputKit.enabled(p.flatten) || OutputKit.state(p.flatten) != 0 { return false }
+    OutputKit.click(p.flatten, .None)
+    if take_input(mut b, data.view, 2).natives != [DS_FLATTEN] { return false }
+    designer_button(mut p, mut s, data, DS_FLATTEN, 2)
+    let .Some(.Submit { token, edit, expected_revision: 9 }) = designer_frame(mut p, mut s, data, 3) else { return false }
+    if edit.scene != scene || !(edit.operation is .Flatten { mode: .Precompose }) { return false }
+    let _ = designer_answer(mut s, .Accepted { token, revision: 10 })
+    layout.flatten = .Precompose
+    data.view.revision = 10
+    data.view.locked_inputs = [1]
+    data.layout = .Some(freemix.protocol.SceneLayoutView { server, scene, revision: 10, layout: .Some(layout) })
+    let _ = designer_frame(mut p, mut s, data, 4)
+    if OutputKit.state(p.flatten) != 1 || OutputKit.enabled(p.flatten) { return false }
+    check_designer_fit(mut b, mut p, mut s, mut data)
+}
+
+priv fn designer_fit_control(p: DesignerPane) -> Option<Ref> {
+    for row in p.buttons { if row.0 == DS_FIT_SCENE { return .Some(row.1) } }
+    .None
+}
+
+priv fn check_designer_fit(mut b: Board, mut p: DesignerPane, mut s: DesignerState, mut data: DesignerData)
+    -> bool needs { OutputKit, StudioWords, freemix.desktop.AppKit } {
+    let .Some(button) = designer_fit_control(p) else { return false }
+    if OutputKit.enabled(button) { return false }
+    data.view.locked_inputs = []
+    let _ = designer_frame(mut p, mut s, data, 5)
+    if !OutputKit.enabled(button) { return false }
+    OutputKit.click(button, .None)
+    if take_input(mut b, data.view, 6).natives != [DS_FIT_SCENE] { return false }
+    designer_button(mut p, mut s, data, DS_FIT_SCENE, 6)
+    let .Some(.Submit { token, edit, expected_revision: 10 }) = designer_frame(mut p, mut s, data, 7) else { return false }
+    let r = freemix.types.SceneReference { width: 1920, height: 1080, fit: .Fit }
+    if edit.scene.value != 7 || !(edit.operation is .Reference { reference: .Some(value) } && value == r) { return false }
+    let _ = designer_answer(mut s, .Accepted { token, revision: 11 })
+    let .Some(held) = data.layout.clone() else { return false }
+    let .Some(layout) = held.layout.clone() else { return false }
+    layout.reference = .Some(r)
+    held.layout = .Some(layout)
+    held.revision = 11
+    data.view.revision = 11
+    data.layout = .Some(held)
+    let _ = designer_frame(mut p, mut s, data, 8)
+    return !OutputKit.enabled(button) && p.reference.text.contains("1920×1080")
+}

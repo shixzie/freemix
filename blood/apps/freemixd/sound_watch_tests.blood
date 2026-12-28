@@ -39,7 +39,7 @@ test "sound watch: a new stage gets time, one that ends is no fault, and a proce
 }
 
 test "sound watch: the daemon counts its own stages, and raises and takes back the alert" {
-    provide { StatisticsDesk.Off } {
+    provide { StatisticsDesk.Off, MediaDriver.Generated } {
         let live = new_media()
         assert sound_stages(live) == sw_stages(0, 0, [])
         live.meters.frame = 30

@@ -102,6 +102,9 @@ test "layer designer: invalid edits name the field and change nothing" {
     let show = ld_show()
     let big: u32 = 4_294_967_295
     assert ld_issue(show, ld_edit(9, ld_at(1))) == "not_found layer unknown_layer"
+    let bad = freemix.types.SceneReference { width: 1080, height: 1920, fit: .OneToOne }
+    assert ld_issue(show, .SetSceneReference { scene: ld_scene(1), reference: .Some(bad) }) == "invalid_command reference invalid_scene_reference"
+    assert ld_issue(show, .SetSceneReference { scene: ld_scene(7), reference: .None }) == "not_found scene unknown_scene"
     assert ld_issue(show, .EditSceneLayer { edit: SceneLayerEdit { scene: ld_scene(7), layer: ld_id(1), change: ld_at(1) } })
         == "not_found scene unknown_scene"
     for geometry in [
@@ -190,6 +193,7 @@ test "layer designer: the project padlock and every Scene input showing the scen
     let locked = "conflict input input_locked"
     for cmd in [ld_edit(1, ld_at(9)), .Undo { expected_edit: .None }, .RemoveSceneLayer { scene: ld_scene(1), layer: ld_id(1) },
         .SetSceneFlatten { scene: ld_scene(1), mode: .Precompose },
+        .SetSceneReference { scene: ld_scene(1), reference: .Some(freemix.types.SceneReference { width: 1080, height: 1920, fit: .Fit }) },
         .Grade { target: .Layer { scene: ld_scene(1), layer: ld_id(1) }, edit: .ApplyPreset { preset: "warm" } },
         .Grade { target: .Program, edit: .SetLibrary { grade: library } }] { assert ld_issue(show, cmd) == locked }
     let other = EngineCommand.EditSceneLayer { edit: SceneLayerEdit { scene: ld_scene(2), layer: ld_id(1), change: ld_at(9) } }

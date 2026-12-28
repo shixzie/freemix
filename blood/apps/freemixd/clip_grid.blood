@@ -1,0 +1,83 @@
+namespace freemixd_main
+
+// A read-only view of a resident clip. A paged stinger has no random
+// access and can never stand in for the grid's first or reverse picture.
+priv fn grid_movie_ready(live: MediaState, row: freemix.engine.ShowInput, rate: freemix.types.FrameRate)
+    -> Result<u64, freemix.types.ClipReason> {
+    let .Media { asset_uri } = row.source else { return .Err(.Unavailable) }
+    let .Some(settings) = row.playback else { return .Err(.Unavailable) }
+    if !live.native || settings.is_growing() { return .Err(.Unavailable) }
+    for clip in live.stingers.loads {
+        if clip.input != row.id { continue }
+        if clip.rate != rate || clip.owner != row.generation || clip.uri != asset_uri || clip.settings != freemix.engine.stinger_settings(settings) {
+            return .Err(.Changed)
+        }
+        if clip.head > 0 {
+            if clip.grid_blocked is .Some(reason) { return .Err(reason) }
+            if clip.reader.is_some() || !clip.runs.is_empty() { return .Err(.Loading) }
+            return .Err(.Capacity)
+        }
+        if clip.report.fault == .Some("Capacity") { return .Err(.Capacity) }
+        if clip.report.state == "failed" { return .Err(.Unavailable) }
+        if clip.report.state == "ready" { return .Ok(clip.report.frames) }
+        return .Err(.Loading)
+    }
+    if live.stingers.loads.len() >= 8 { .Err(.Capacity) } else { .Err(.Loading) }
+}
+
+priv fn grid_source_ready(live: MediaState, show: freemix.engine.ShowState, row: freemix.engine.ShowInput)
+    -> Result<u64, freemix.types.ClipReason> {
+    if row.lifecycle.closed { return .Err(.Closed) }
+    if show.canvas.width > 4096 || show.canvas.height > 2160 { return .Err(.Capacity) }
+    if live.grid_fault == .Some(row.id.value) { return .Err(.Unavailable) }
+    if row.source is .Media { .. } { return grid_movie_ready(live, row, show.frame_rate) }
+    if freemix.live_video.grid_has_picture(show, live.frames, row) { .Ok(0) } else { .Err(.Unavailable) }
+}
+
+priv fn settle_grid(mut core: freemix.control.ControlCore, live: MediaState) {
+    core.engine.runtime_update { mut show => grid_availability(mut show, live) }
+}
+
+/// The host reuses its small roster. A closed or replaced provider loses
+/// readiness even when its numeric input and column have not changed.
+priv fn grid_availability(mut show: freemix.engine.ShowState, live: MediaState) {
+    let .Some(grid) = show.clip_grid.take() else { return }
+    grid.sources.clear()
+    for pad in grid.setup.pads {
+        if (grid.sources.any { s => s.input == pad.input }) { continue }
+        let .Some(i) = show.input_index(freemix.types.InputId { value: pad.input }) else { continue }
+        let row = show.inputs[i]
+        let source = freemix.engine.ClipSource { input: pad.input, generation: row.generation }
+        match grid_source_ready(live, show, row) {
+            .Ok(pictures) => source.pictures = pictures,
+            .Err(reason) => source.issue = .Some(reason),
+        }
+        grid.sources.push(source)
+    }
+    show.clip_grid = .Some(move grid)
+}
+
+priv fn retire_grid(mut live: MediaState, show: freemix.engine.ShowState) {
+    if live.grid_output is .Some(old) && !(show.clip_grid is .Some(grid) && old == grid.setup.output) {
+        clear_picture(mut live.frames, old)
+        live.grid_output = .None
+    }
+}
+
+priv fn publish_grid(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) {
+    live.grid_fault = .None
+    retire_grid(mut live, show)
+    let .Some(grid) = show.clip_grid else { return }
+    let output = grid.setup.output
+    let .Some(i) = show.input_index(freemix.types.InputId { value: output }) else { return }
+    if show.inputs[i].lifecycle.closed || show.inputs[i].lifecycle.paused { return }
+    // Replace the previous picture only after all requested layers succeeded.
+    let next = freemix.live_video.render_clip_grid(mut live.video, show, project, live.frames) catch {
+        error => {
+            if error is .InvalidFrame(id) { live.grid_fault = .Some(id) }
+            return
+        }
+    }
+    put_picture(mut live.frames, output, move next)
+    live.grid_output = .Some(output)
+}

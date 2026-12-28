@@ -408,7 +408,6 @@ pub fn snapshot_from_show(
 ) -> freemix.protocol.SnapshotMessage {
     let inputs: Vec<freemix.protocol.InputStatus> = Vec.new()
     let delays: Vec<freemix.protocol.WireInputVideoDelay> = Vec.new()
-    let locked: Vec<freemix.types.InputId> = Vec.new()
     let frozen_values: Vec<u64> = Vec.new()
     for input in show.inputs {
         inputs.push(public_input(show, input))
@@ -417,9 +416,6 @@ pub fn snapshot_from_show(
             input: snapshot_wire_input(input.id)
             frames
         })
-        if input.locked {
-            locked.push(input.id)
-        }
         if input.frozen {
             frozen_values.push(input.id.value)
         }
@@ -460,10 +456,7 @@ pub fn snapshot_from_show(
         realized_fade_to_black: fade
         streams: snapshot_streams(show)
         recordings: snapshot_recordings(show)
-        edit_locks: freemix.protocol.EditLockStatus {
-            project: show.project_locked
-            inputs: sorted_wire_ids_ascending(locked)
-        }
+        edit_locks: edit_locks_from_show(show)
         edit_history: edit_history_from_show(show, revision)
         input_video_delays: delays
         frame_rate: show.frame_rate

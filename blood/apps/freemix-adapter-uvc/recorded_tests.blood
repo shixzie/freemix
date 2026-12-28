@@ -50,8 +50,9 @@ priv fn rec_body(text: str, bytes: u64) -> Vec<u8> {
 priv struct RecState { at: u64 = 0, strayed: Option<u64> = .None }
 
 priv fn rec_answer(mut s: RecState, request: u64, asked: Vec<u8>) -> (i32, Vec<u8>) {
-    // The rest of the evening is quiet.
-    if s.at >= RECORDED.len() { return (11, asked.clone()) }
+    // After the recorded Linux exchanges, the simulated nonblocking
+    // reader has no frame ready. Signal this with the host's EAGAIN.
+    if s.at >= RECORDED.len() { return (std.os.EAGAIN, asked.clone()) }
     let (wanted, code, bytes, question, answer) = RECORDED[s.at]
     if wanted != request || asked != rec_body(question, bytes) {
         if s.strayed.is_none() { s.strayed = .Some(s.at) }

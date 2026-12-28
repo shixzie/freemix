@@ -1,0 +1,74 @@
+namespace freemixd_main
+
+/// Time in units common to the two clocks. A 24 Hz source on a 60 Hz
+/// show has five units per picture and two per tick. Its ordinary holds
+/// alternate between one and two ticks. Never borrow a whole extra frame
+/// from a burst of pictures, or round each interval to the nearest tick.
+@derive(Copy)
+priv struct PicturePace {
+    period: u64 = 0
+    tick: u64 = 0
+    spare: u64 = 0
+    without: u64 = 0
+}
+
+/// Count only after the first usable picture. A source faster than the
+/// show owes at most one picture per tick. A renegotiation starts a new
+/// cadence without losing the reader's total.
+priv fn got_picture(mut pace: PicturePace, show: freemix.types.FrameRate, source: freemix.types.FrameRate) {
+    let tick = show.den.saturating_mul(source.num)
+    let period = std.num.max(tick, show.num.saturating_mul(source.den))
+    if tick == 0 || source.den == 0 || show.num == 0 { return }
+    if pace.period != period || pace.tick != tick {
+        pace.period = period
+        pace.tick = tick
+        pace.spare = period - 1
+    } else {
+        pace.spare = std.num.min(period - 1, pace.spare.saturating_add(period - tick))
+    }
+}
+
+priv fn missed_picture(mut pace: PicturePace, hold: bool = false) {
+    if pace.tick == 0 { return }
+    if pace.spare >= pace.tick {
+        pace.spare -= pace.tick
+        return
+    }
+    if !hold { pace.without = pace.without.saturating_add(1) }
+    // Still overdue. On recovery the clocks may have a different phase.
+    pace.spare = pace.tick - 1
+}
+
+/// Observe selections before a hold, slate or video delay can mask the
+/// absence of fresh pixels. Waiting for sound and a still page are
+/// legitimate holds.
+priv fn picture_tick(mut pace: PicturePace, show: freemix.types.FrameRate,
+    picture: Option<freemix.types.RawVideo>, hold: bool = false, source: Option<freemix.types.FrameRate> = .None) {
+    if picture is .Some(frame) { got_picture(mut pace, show, source ?? frame.format.rate) }
+    else { missed_picture(mut pace, hold) }
+}
+
+priv fn picture_look(mut out: Vec<freemix.daemon_statistics.InputLook>, id: freemix.types.InputId,
+    pace: PicturePace, queue: PictureDelay, held: [freemix.types.RawVideo]) {
+    if pace.tick == 0 { return }
+    let row = freemix.daemon_statistics.InputLook { input: id.value, without: pace.without,
+        waiting: queue.pending.len() + held.len() }
+    for f in queue.pending { row.bytes += f.data.len() }
+    for f in held { row.bytes += f.data.len() }
+    out.push(move row)
+}
+
+/// Only picture queues and counts, never microphone underruns or names
+/// from the local machine, page, directory or capture node.
+priv fn live_picture_looks(live: MediaState, mut out: Vec<freemix.daemon_statistics.InputLook>) {
+    for c in live.cameras.tracks {
+        if c.helper is .Some(h) && h.video is .Some(v) { picture_look(mut out, c.id, c.pace, c.queue, v.pending) }
+        else { picture_look(mut out, c.id, c.pace, c.queue, []) }
+    }
+    for s in live.screens.tracks { picture_look(mut out, s.ticket.input, s.pace, s.queue, []) }
+    for b in live.browser.feeds { picture_look(mut out, b.id, b.pace, b.queue, []) }
+    for f in live.omt.feeds { picture_look(mut out, f.id, f.pace, f.queue, f.held) }
+    if live.relay is .Some(h) {
+        for b in h.binds { picture_look(mut out, b.id, b.pace, b.queue, b.pending) }
+    }
+}

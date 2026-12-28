@@ -43,10 +43,20 @@ priv fn protect(move response: http.Response, paired: bool, path: str = "") -> h
         .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'${script_policy(paired, path)}")
 }
 
-// Re-dispatch only fixed image targets through the inner bearer service. Never
-// inject the session's Authorization into arbitrary requests, API or vMix URLs.
+// The sole allowlist for both registration and bearer redispatch. No part of
+// a browser URL, including the query string, is forwarded to the daemon.
+priv const MONITORS: [(str, str); 4] = [
+    ("/monitor/program", "/api/monitor/program"), ("/monitor/preview", "/api/monitor/preview"),
+    ("/monitor/guides", "/api/monitor/guides"), ("/monitor/room-guides", "/api/monitor/guides?room=1")
+]
+
+priv fn monitor_target(path: str) -> Option<str> {
+    for (name, target) in MONITORS { if path == name { return .Some(target.clone()) } }
+    .None
+}
+
 priv fn monitor(path: str, token: str) -> http.Response needs { http.App } {
-    let target = if path == "/monitor/program" { "/api/monitor/program" } else { "/api/monitor/preview" }
+    let .Some(target) = monitor_target(path) else { return http.Response.status(404) }
     let res = http.call(.Get, target, "Authorization: Bearer ${token}\r\n")
     if res.status != 200 { return http.Response.status(res.status) }
     if !std.text.starts_with(res.content_type, "image/") { return http.Response.status(502) }
@@ -114,7 +124,7 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>,
         find_session(sessions, key, host)
     }
     // Answers for a page, not pages: they never carry a sign-in form.
-    let image = path == "/monitor/program" || path == "/monitor/preview" || path == TALLY_EVENTS || path == PREVIEW_STATE || path == PREVIEW_IMAGE || path == ROOM_STATE || path == ROOM_PICTURE || path == SLIDES_STATE || path == SLIDES_PICTURE || path == LISTEN_SOUND
+    let image = monitor_target(path).is_some() || path == TALLY_EVENTS || path == PREVIEW_STATE || path == PREVIEW_IMAGE || path == ROOM_STATE || path == ROOM_PICTURE || path == SLIDES_STATE || path == SLIDES_PICTURE || path == LISTEN_SOUND
     let wanted = page_for(field(query, "page"), deck)
     let current = if path != "/pair" { page_for(path, deck) } else if page(wanted, deck) { wanted } else { "/operator" }
     // A title page with a draft must never reload itself.
@@ -220,7 +230,7 @@ priv const ICON: str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 
 
 priv fn browser_path(path: str) -> bool {
     page(path, false) || path == ICON_PATH || path == "/" || path == "/login" || path == "/logout" || path == "/action"
-        || path == "/monitor/program" || path == "/monitor/preview"
+        || monitor_target(path).is_some()
 }
 
 /// The largest form of each path. More is refused by its header, unread.
@@ -231,9 +241,10 @@ priv fn form_limit(path: str) -> u64 {
 priv fn form_policy(path: str) -> http.RoutePolicy { http.RoutePolicy { max_body: .Some(form_limit(path)) } }
 
 priv fn browser_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    for path in ["/", "/operator", "/tally", "/status", "/inputs", "/whoami", "/monitor/program", "/monitor/preview", ICON_PATH] {
+    for path in ["/", "/operator", "/tally", "/status", "/inputs", "/whoami", ICON_PATH] {
         b.add(.Get, path, b.len().to_u32())?
     }
+    for (path, _) in MONITORS { b.add(.Get, path, b.len().to_u32())? }
     for path in ["/login", "/logout", "/action"] {
         b.add(.Post, path, b.len().to_u32(), form_policy(path))?
     }

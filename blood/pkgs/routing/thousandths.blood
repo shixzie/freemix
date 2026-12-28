@@ -1,0 +1,33 @@
+namespace freemix.routing
+
+/// Up to three decimals, in thousandths: dB, a weight, BPM or ms as microseconds.
+priv fn thousandths(text: str, field: str, low: i64, high: i64) -> i64 fails { Usage } {
+    let bad = problem("${field} must be ${low}..${high}, with up to three decimals")
+    let negative = text.starts_with("-")
+    let bare = if negative { text[1..].clone() } else { text.clone() }
+    let parts = bare.split(".")
+    if parts.len() > 2 || (parts.len() == 2 && (parts[1].is_empty() || parts[1].len() > 3)) { fail bad }
+    let whole = std.num.parse_u64(parts[0]) ?? 1_000_001
+    if whole > 1_000_000 { fail bad }
+    let value = whole.to_i64() * 1000
+    if parts.len() == 2 {
+        let rest = std.num.parse_u64(parts[1]) ?? 1_000
+        if rest >= 1_000 { fail bad }
+        for _ in parts[1].len()..3 { rest *= 10 }
+        value += rest.to_i64()
+    }
+    if negative { value = -value }
+    if value < low * 1000 || value > high * 1000 { fail bad }
+    value
+}
+
+pub fn thousandths_text(value: i64) -> str {
+    let size = std.i64.unsigned_abs(value)
+    let out = "${if value < 0 { "-" } else { "" }}${size / 1000}"
+    let rest = size % 1000
+    if rest == 0 { return out }
+    let digits = "${1000 + rest}"
+    let end = digits.len()
+    while std.text.byte(digits, end - 1) == '0' { end -= 1 }
+    "${out}.${digits[1..end]}"
+}

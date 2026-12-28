@@ -1,7 +1,7 @@
 namespace freemix.live_video
 
 // What color and test pattern layers cost once they are on air, counted in raster copies and heap bytes.
-// GPU residency needs a real device and is not covered here.
+// The native test below also counts device uploads.
 
 priv const GEN_W: u64 = 640
 priv const GEN_H: u64 = 360
@@ -36,7 +36,8 @@ priv fn gen_read(mut cache: Cache, mut show: freemix.engine.ShowState, project: 
     let input = freemix.switcher.input(id)
     let picture = provide { Raster.Cpu, Bands.Inline } { source_frame(mut cache, c, show, project, [], input, 0)? }
     let cost = (std.perf.buffer_copies() - copies, std.perf.heap_bytes() - bytes)
-    give_back(mut cache, c, show, input, move picture)
+    let pixels = scene_pixels(cache, c, show, project, [], show.scenes[0].id, show.scenes[0].layers[id - 1])
+    give_back(mut cache, c, pixels, move picture)
     cost
 }
 
@@ -74,7 +75,8 @@ test "generated sources: reused rasters draw the same scene as new ones on every
         let got = bars(mut cache, c, project, 2)?
         let want = freemix.sim.sim_render_video_sized(frame, project.settings.video.rate, GEN_W, GEN_H, 2) catch { _ => fail VideoError.InvalidCanvas }
         assert got == want
-        give_back(mut cache, c, show, freemix.switcher.input(2), move got)
+        let pixels = scene_pixels(cache, c, show, project, [], show.scenes[0].id, show.scenes[0].layers[1])
+        give_back(mut cache, c, pixels, move got)
     }
 }
 
@@ -90,9 +92,81 @@ test "generated sources: edits show at once, changed layers are not kept, and fe
     let c = begin(mut fresh, show, project, GEN_W, GEN_H)?
     let layer = show.scenes[0].layers[0].clone()
     let scene = freemix.types.SceneId { value: 1 }
-    assert gives_back(fresh, c, show, project, [], scene, layer)
+    assert scene_pixels(fresh, c, show, project, [], scene, layer) is .Solid(_)
     layer.key = .Some(.Luma(freemix.model.LumaLayerKey {}))
-    assert !gives_back(fresh, c, show, project, [], scene, layer)
+    assert scene_pixels(fresh, c, show, project, [], scene, layer) is .Frame
     show.inputs[0].lifecycle.paused = true
-    assert !gives_back(fresh, c, show, project, [], scene, show.scenes[0].layers[0])
+    assert scene_pixels(fresh, c, show, project, [], scene, show.scenes[0].layers[0]) is .Still { .. }
+}
+
+test "generated sources: a frozen pattern never replaces the live background in the raster pool" {
+    let (show, project) = gen_show()
+    let cache = Cache.new()
+    let original = gen_scene(mut cache, mut show, project, 8)?
+    show.inputs[1].frozen = true
+    cache.reconcile_holds(show, project, [])
+    for tick in [10u64, 40, 130] {
+        assert gen_scene(mut cache, mut show, project, tick)?.data == original.data
+    }
+    show.inputs[1].frozen = false
+    cache.reconcile_holds(show, project, [])
+    let live = gen_scene(mut cache, mut show, project, 131)?
+    assert live.data != original.data
+    assert live == gen_scene(mut Cache.new(), mut show, project, 131)?
+}
+
+test "generated sources: providers, bus feeds, aliases, holds and effects cannot masquerade as generators" {
+    let (show, project) = gen_show()
+    let cache = Cache.new()
+    let c = begin(mut cache, show, project, GEN_W, GEN_H)?
+    let layer = show.scenes[0].layers[1].clone()
+    let scene = show.scenes[0].id
+    let input = show.inputs[1].id
+    let source = noise_frame(2, GEN_W, GEN_H, true)
+    assert scene_pixels(cache, c, show, project, [], scene, layer) is .Bars { .. }
+    assert scene_pixels(cache, c, show, project, [source], scene, layer) is .Frame
+    cache.bind_providers([input].to_vec())
+    assert scene_pixels(cache, c, show, project, [], scene, layer) is .Frame
+    cache.bind_providers([])
+    show.inputs[1].saved_kind = .Some(.MixFeed(.Preview))
+    assert scene_pixels(cache, c, show, project, [], scene, layer) is .Frame
+    show.inputs[1].saved_kind = .Some(.Alias { target: show.inputs[0].id })
+    assert scene_pixels(cache, c, show, project, [], scene, layer) is .Frame
+    show.inputs[1].saved_kind = .None
+    show.inputs[1].frozen = true
+    assert scene_pixels(cache, c, show, project, [], scene, layer) is .Still { .. }
+    show.inputs[1].frozen = false
+    layer.effects.push(freemix.model.LayerEffect { name: "saturation", parameters: [0i32].to_vec() })
+    assert scene_pixels(cache, c, show, project, [], scene, layer) is .Frame
+}
+
+test "generated sources: Metal draws solids and moving bars without uploads and rechecks a still at each change" {
+    provide { freemix.metal.MetalSys, freemix.metal.MetalCompositor.Auto(true, freemix.metal.MetalConfig {}) } {
+        let gpu = std.os.target() is .MacOs
+        assert freemix.metal.has_device() == gpu
+        let (show, project) = gen_show()
+        let cache = Cache.new()
+        let bus = Bus.Scene(show.scenes[0].id)
+        for tick in [0u64, 1, 8, 211, 415, 9, 4_294_967_297] {
+            show.current_frame = tick
+            show.inputs[0].source = .Color { r: (tick % 256).to_u8(), g: 23, b: 123, a: 181 }
+            let cpu = render(mut Cache.new(), show, project, [], bus, GEN_W, GEN_H)?
+            assert render_local(mut cache, show, project, [], bus, GEN_W, GEN_H)? == cpu
+        }
+        assert freemix.metal.MetalCompositor.stats().composites == (if gpu { 7u64 } else { 0u64 })
+        assert freemix.metal.MetalCompositor.stats().uploads == 0
+        let images = [noise_frame(1, GEN_W, GEN_H, false)].to_vec()
+        images[0].frame.data[3] = 255
+        show.inputs[0].saved_kind = .Some(.Image { config: freemix.model.ImageInputConfig {} })
+        for tick in 0..12u64 {
+            show.current_frame = tick
+            // Replace a single byte without changing the input id, dimensions or timestamps.
+            if tick == 6 { images[0].frame.data[0] = 255 - images[0].frame.data[0] }
+            let cpu = render(mut Cache.new(), show, project, images, bus, GEN_W, GEN_H)?
+            assert render_local(mut cache, show, project, images, bus, GEN_W, GEN_H)? == cpu
+        }
+        let stats = freemix.metal.MetalCompositor.stats()
+        if gpu { assert stats.composites == 19 && stats.uploads == 2 && stats.upload_hits == 10 }
+        else { assert stats == freemix.metal.MetalStats {} }
+    }
 }

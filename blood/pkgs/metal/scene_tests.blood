@@ -29,7 +29,7 @@ test "GPU plans equal the CPU compositor for drawn placements" {
         provide { MetalSys, MetalCompositor.Live(MetalConfig { input_buffers: 2 }) } {
             let frames = [scene_picture(61, 37, 3), scene_picture(24, 50, 4), scene_picture(5, 3, 5)].to_vec()
             let t = Draws { x: 12_345 }
-            for _ in 0..60 {
+            for _ in 0..160 {
                 let layers: Vec<freemix.compositor.LayerSpec> = []
                 for _ in 0..t.uint_span(0, 5) {
                     let slot = t.uint_span(0, 2)
@@ -40,6 +40,8 @@ test "GPU plans equal the CPU compositor for drawn placements" {
                         scale_width: t.uint_span(1, 130), scale_height: t.uint_span(1, 90),
                         opacity_bp: t.uint_span(0, 10_000),
                         alpha_mode: if t.uint_span(0, 1) == 0 { .Straight } else { .Premultiplied },
+                        sampling: if t.uint_span(0, 1) == 0 { .Bilinear } else { .Nearest },
+                        blend_mode: match t.uint_span(0, 3) { 0 => .Normal, 1 => .Add, 2 => .Multiply, _ => .Screen },
                         rotation: match t.uint_span(0, 3) { 0 => .Deg0, 1 => .Deg90, 2 => .Deg180, _ => .Deg270 },
                     }
                     if t.uint_span(0, 1) == 0 { l.rotation_millidegrees = t.uint_span(0, 720_000).to_i64() - 360_000 }
@@ -58,7 +60,34 @@ test "GPU plans equal the CPU compositor for drawn placements" {
                 let plan = scene_plan(83, 59, layers)?
                 assert MetalCompositor.compose_plan(plan, frames)? == freemix.compositor.compose_cpu(plan, frames)?.data
             }
-            assert MetalCompositor.stats().composites == 60
+            assert MetalCompositor.stats().composites == 160
+        }
+    }
+}
+
+test "GPU bilinear taps match the CPU at crop edges, under masks and across every blend mode" {
+    provide { MetalSys, MetalCompositor.Auto(true, MetalConfig {}) } {
+        assert has_device() == (std.os.target() is .MacOs)
+        if has_device() {
+            let frames = [scene_picture(19, 13, 42), scene_picture(97, 67, 3)].to_vec()
+            // Transparent and opaque backdrop pixels as well as partial coverage.
+            for i in 0..(19u64 * 13) { frames[0].data[i * 4 + 3] = (i % 3 * 127 + i % 2).to_u8() }
+            for mode in [freemix.compositor.BlendMode.Normal, .Add, .Multiply, .Screen] {
+                for scale in [1u64, 13, 97, 262_143] {
+                    let layer = freemix.compositor.LayerSpec {
+                        source_slot: 1, scale_width: scale, scale_height: 27, sampling: .Bilinear, blend_mode: mode,
+                        translation_x: if scale > 97 { -132_951 } else { 0 },
+                        crop: .Some(freemix.compositor.CropRect.new(1, 4, 95, 1)),
+                        mask: .Some(freemix.compositor.RectMask { x: 5, y: 0, width: 43, height: 1 }),
+                        alpha_mode: .Straight, opacity_bp: 6_567,
+                    }
+                    let base = freemix.compositor.LayerSpec { scale_width: 19, scale_height: 13, alpha_mode: .Straight }
+                    let plan = scene_plan(101, 29, [base, layer])?
+                    plan.background = freemix.compositor.Rgba8.transparent()
+                    assert MetalCompositor.compose_plan(plan, frames)? == freemix.compositor.compose_cpu(plan, frames)?.data
+                }
+            }
+            assert MetalCompositor.stats().composites == 16
         }
     }
 }
@@ -68,15 +97,17 @@ test "plans the GPU cannot reproduce are refused before drawing" {
         provide { MetalSys, MetalCompositor.Live(MetalConfig {}) } {
             let frames = [scene_picture(8, 8, 1)].to_vec()
             let base = freemix.compositor.LayerSpec { scale_width: 8, scale_height: 8 }
-            let add = base
-            add.blend_mode = .Add
-            let smooth = base
-            smooth.sampling = .Bilinear
+            let wide = base
+            wide.scale_width = 262_144
+            let masked = base
+            masked.matte = .Some(freemix.compositor.GarbageMatte.new([
+                freemix.compositor.MattePoint.new(0, 0), freemix.compositor.MattePoint.new(1000, 0),
+                freemix.compositor.MattePoint.new(500, 1000)], false)?)
             let keyed = base
             keyed.key = .Some(.Luma(freemix.compositor.LumaKey.new(10, 5, false)))
             let lost = base
             lost.source_slot = 3
-            for l in [add, smooth, keyed, lost] {
+            for l in [wide, masked, keyed, lost] {
                 assert (try MetalCompositor.compose_plan(scene_plan(8, 8, [l])?, frames)) is .Err(.UnsupportedPlan { .. })
             }
             let short = frames.clone()

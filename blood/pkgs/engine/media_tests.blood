@@ -43,6 +43,35 @@ test "media settings: live fields apply, decoder fields wait for a reload and un
     let _ = refused(show, .MediaControl { input: input5(), operation: .Pause })
 }
 
+test "media settings: changing the recording watch retires only an off-air reader and undo starts a fresh one" {
+    let show = movie()
+    let input = input5()
+    let original = show.inputs[4].generation
+    let settings = freemix.model.MediaPlaybackSettings {
+        live_edge_offset_frames: .Some(8), idle_completion_refreshes: 6, trim_in: 102, start_frame: 120,
+    }
+    let edit = EngineCommand.SetMediaPlayback { input, settings }
+    let on_air = ok(ok(show, .SelectPreview { input }).show, .Cut).show
+    let blocked = refused(on_air, edit)
+    assert blocked.show == on_air && blocked.events.is_empty()
+    let bad = settings
+    bad.audio_stream = .Some(9)
+    let _ = refused(show, .SetMediaPlayback { input, settings: bad })
+    let growing = ok(show, edit).show
+    assert growing.media.is_empty() && growing.inputs[4].generation != original
+    assert growing.inputs[4].playback == .Some(settings)
+    let ticket = growing.inputs[4].generation
+    settings.speed_basis_points = 5_000
+    let speed = ok(growing, .SetMediaPlayback { input, settings }).show
+    assert speed.inputs[4].generation == ticket
+    settings.idle_completion_refreshes = 0
+    let wait = ok(speed, .SetMediaPlayback { input, settings }).show
+    assert wait.inputs[4].generation != ticket
+    let restored = ok(growing, .Undo { expected_edit: .None }).show
+    assert restored.inputs[4].playback == show.inputs[4].playback
+    assert restored.inputs[4].generation != original && restored.inputs[4].generation != ticket
+}
+
 test "Stinger readiness changes atomically with media settings and history, never with ordinary seeks" {
     let show = movie()
     let descriptor = freemix.switcher.StingerDescriptor {

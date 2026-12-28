@@ -1,0 +1,62 @@
+namespace freemix_adapter_syphon
+
+// Syphon's Metal surface is BGRA8Unorm. Share the packed CPU conversion
+// with PipeWire, including alpha-aware fitting and the matching-size path.
+// Never read unbounded dimensions or a GPU-private texture via getBytes.
+priv const BGRA8: u64 = 80
+priv const STORAGE_SHARED: u64 = 0
+
+priv fn surface_size(w: u64, h: u64) -> bool {
+    w >= 2 && h >= 2 && w <= 8192 && h <= 8192 && w * h <= 4096 * 2160
+}
+
+priv fn texture_region(w: u64, h: u64) -> Region { Region { x: 0, y: 0, z: 0, width: w, height: h, depth: 1 } }
+
+priv fn new_texture(device: Obj, w: u64, h: u64) -> Obj needs { SyphonSys } fails { freemix.adapter.AdapterEnd } {
+    if !(std.os.target() is .MacOs) { fail .Refused(.Driver) }
+    if !surface_size(w, h) { fail .Refused(.Mode) }
+    let .Some(d) = SyphonSys.descriptor(SyphonSys.descriptors(), BGRA8, w, h, false) else { fail .Refused(.Device) }
+    SyphonSys.set_storage(d, STORAGE_SHARED)
+    let .Some(tex) = SyphonSys.texture(device, d) else { fail .Refused(.Device) }
+    tex
+}
+
+priv fn read_texture(tex: Obj, width: u64, height: u64, opaque: bool) -> Vec<u8>
+    needs { SyphonSys } fails { freemix.adapter.AdapterEnd } {
+    if !(std.os.target() is .MacOs) { fail .Refused(.Driver) }
+    let (w, h) = (SyphonSys.width(tex), SyphonSys.height(tex))
+    if !surface_size(w, h) || !surface_size(width, height) { fail .Refused(.Mode) }
+    if SyphonSys.format(tex) != BGRA8 || SyphonSys.storage(tex) != STORAGE_SHARED { fail .Refused(.Pixel) }
+    let bytes = Vec.zeroed_u8(w * h * 4)
+    SyphonSys.download(tex, mut bytes, w * 4, texture_region(w, h), 0)
+    let .Some(frame) = freemix.video.fit_texture_rgba8(move bytes, w, h, width, height, true, opaque)
+        else { fail .Refused(.Mode) }
+    move frame
+}
+
+priv fn write_texture(tex: Obj, move bytes: Vec<u8>, opaque: bool) needs { SyphonSys } fails { freemix.adapter.AdapterEnd } {
+    if !(std.os.target() is .MacOs) { fail .Refused(.Driver) }
+    let (w, h) = (SyphonSys.width(tex), SyphonSys.height(tex))
+    if !surface_size(w, h) || bytes.len() != w * h * 4 { fail .Refused(.Mode) }
+    freemix.video.camera_pixels_inplace(mut bytes, true, opaque)
+    SyphonSys.upload(tex, texture_region(w, h), 0, bytes, w * 4)
+}
+
+/// Only the isolated adapter can wait for the GPU. Reuse one texture
+/// after its previous blit finishes. No queued work behind a stuck GPU.
+priv fn publish_texture(server: Obj, queue: Obj, texture: Obj) needs { SyphonSys, std.sys.Clock }
+    fails { freemix.adapter.AdapterEnd } {
+    if !(std.os.target() is .MacOs) { fail .Refused(.Driver) }
+    let .Some(cmd) = SyphonSys.commands(queue) else { fail .Refused(.Device) }
+    let rect = Rect { x: 0.0, y: 0.0, width: SyphonSys.width(texture).to_f64(), height: SyphonSys.height(texture).to_f64() }
+    SyphonSys.publish(server, texture, cmd, rect, false)
+    SyphonSys.commit(cmd)
+    let began = std.sys.Clock.now()
+    for _ in 0..250 {
+        let state = SyphonSys.status(cmd)
+        if state == 4 { return }
+        if state >= 5 || std.sys.Clock.now().saturating_sub(began) >= 250_000_000 { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    fail .Refused(.Device)
+}

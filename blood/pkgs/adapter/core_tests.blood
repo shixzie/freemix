@@ -156,3 +156,28 @@ test "adapter: a pipe that is never empty still carries one report behind the pi
         assert sent < 32 + 32 + 32 + 40 + 1920 * 8 + 28
     }
 }
+
+test "P010 bridge: a mixed-capability adapter emits native little-endian samples and rejects row padding" {
+    let c = act_config()
+    c.pixel = .P010
+    let port = act_caps(.Capture)
+    port.pixels.push(.P010)
+    let h = freemix.io.BridgeHost.new(7, .Capture, ACT_KEY, c)?
+    let a = AdapterCore {}
+    let _ = act_down(mut h, mut a, 1, 0)?
+    a.describe(port)?
+    let _ = act_up(mut h, mut a)?
+    assert h.caps is .Some(caps) && !caps.show_ready
+    let todo = act_down(mut h, mut a, 1, 0)?
+    assert todo.len() == 1 && todo[0] is .Open(request) && request == c
+    a.opened(0)?
+    let _ = act_up(mut h, mut a)?
+    let m = freemix.io.bridge_sim_frame(c, 13)?
+    m.picture = [0, 16, 64, 16, 128, 16, 192, 16, 0, 235, 192, 234, 128, 234, 64, 234, 0, 128, 64, 128, 128, 128, 192, 128]
+    assert a.capture(m.clone())?
+    let got = act_up(mut h, mut a)?
+    assert got.len() == 1 && got[0] == m && !h.config.ready
+    m.frame += 1
+    m.picture.push_bytes([0u8; 4])
+    assert (try a.capture(move m)) is .Err(.Refused(.Device))
+}

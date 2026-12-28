@@ -3,7 +3,7 @@ namespace freemix_screen_probe
 // Evidence, not product. It drives the daemon's own capture layer and prints
 // one JSON line for each target, change of state and picture.
 
-priv const USAGE: str = "usage: freemix-screen-probe targets | x11 (display N | key KEY | window SELECTOR) FRAMES LIMIT_MS OUT_DIR WxH (cursor|bare) [X,Y,W,H] | virtual COMPONENT SLOT SECONDS WxH FPS (sound|mute)"
+priv const USAGE: str = "usage: freemix-screen-probe targets | own-window | x11 (display N | key KEY | window SELECTOR) FRAMES LIMIT_MS OUT_DIR WxH (cursor|bare) [X,Y,W,H] | virtual COMPONENT SLOT SECONDS WxH FPS (sound|mute)"
 
 priv fn say(text: str) needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${text}\n"))
@@ -271,6 +271,9 @@ priv fn virtual_camera(args: Vec<str>) -> u8 needs { freemix.process.Processes, 
 
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
+    if args.len() == 1 && args[0] == "own-window" {
+        return provide { std.Unsafe, CardKit, freemix.devices.KitSys, freemix.devices.Displays } { run_own_window() }
+    }
     provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.FsSys } { provide { freemix.devices.Displays, std.sys.Env.Snapshot, freemix.process.Processes.Posix } {
         if args.len() == 1 && args[0] == "targets" { return targets() }
         if args.len() == 7 && args[0] == "virtual" { return virtual_camera(args[1..].to_vec()) }

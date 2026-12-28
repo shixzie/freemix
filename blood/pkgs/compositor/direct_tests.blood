@@ -44,6 +44,32 @@ test "direct layers equal the general path in any band" (seed: u64, mut t: std.T
     }
 }
 
+test "direct layers: large Fill crops allocate only the visible band and tilted overscan uses the general sampler" (seed: u64, mut t: std.Tape) {
+    let frames = [drawn_frame(mut t, 6, 8)].to_vec()
+    let crop = CropRect.new(1, 2, 4, 4)
+    for turn in [QuarterTurn.Deg0, .Deg90, .Deg180, .Deg270] {
+        let layer = LayerSpec { scale_width: 32_768, scale_height: 49_152, rotation: turn, crop: .Some(crop) }
+        let (w, h) = layer.transform().footprint()
+        let window = CropRect.new(w / 2 - 3, h / 2 - 1, 6, 2)
+        layer.translation_x = -window.x.to_i64()
+        layer.translation_y = -window.y.to_i64() + 1
+        let (cols, rows) = direct_tables(layer, frames[0], crop, window)
+        assert cols.len() == 6 && rows.len() == 2
+        for tilt in [0i64, 17_000] {
+            layer.rotation_millidegrees = tilt
+            assert direct_layer(layer, tilt != 0) == (tilt == 0)
+            let spec = SceneSpec.new(6, 4, Rgba8.new(1, 2, 3, 255))?
+            spec.push_layer(layer)
+            let (plan, _) = compile_scene(spec, .Program, .OperatorOnly)?
+            let expected = Vec.zeroed_u8(6 * 2 * 4)
+            let actual = Vec.zeroed_u8(6 * 2 * 4)
+            compose_band_with(plan, frames, mut expected, 1, 3, false)?
+            compose_band(plan, frames, mut actual, 1, 3)?
+            assert actual == expected
+        }
+    }
+}
+
 test "parallel rows equal one pass and report the same failures" {
     provide { std.tasks.PoolTasks } {
         let frame = freemix.types.RawVideo {

@@ -1,0 +1,29 @@
+namespace freemix_fx_host
+
+// GetRangeStruct contains a u32 parameter index and two floats. A plug-in
+// may implement the parameter without supporting the optional range call.
+priv fn integer_range(p: Plug, index: u64, scratch: Scratch) -> Option<freemix.effects.FfglRange>
+    needs { FxSys } fails { Stuck } {
+    let s = scratch
+    let ptr = s.words([index.to_u32(), 0, 0x3f80_0000])?
+    if FxSys.ff_main(p.main, 41, ptr, p.instance) & FAIL != 0 { return .None }
+    let out: [u8; 12] = [0u8; 12]
+    let _ = FxSys.fx_get(mut out, ptr, 12)
+    .Some(freemix.effects.FfglRange { low: std.f32.from_bits(std.bytes.load_u32_le(out, 4)), high: std.f32.from_bits(std.bytes.load_u32_le(out, 8)) })
+}
+
+priv fn options_for(p: Plug, index: u64, scratch: Scratch) -> Vec<freemix.effects.FfglChoice>
+    needs { FxSys } fails { Stuck } {
+    let count = FxSys.ff_main(p.main, 31, index, p.instance) & FAIL
+    if count == 0 || count > freemix.effects.MAX_CHOICES { fail Stuck { what: "invalid FFGL option count" } }
+    let choices: Vec<freemix.effects.FfglChoice> = []
+    for i in 0..count {
+        let s = scratch
+        let ptr = s.words([index.to_u32(), i.to_u32()])?
+        let label = FxSys.ff_main(p.main, 35, ptr, p.instance)
+        let name = if label == 0 || label == FAIL { "Choice ${i}" } else { printed(std.bytes.of_str(told(label, 64))) }
+        let value = std.f32.from_bits((FxSys.ff_main(p.main, 36, ptr, p.instance) & FAIL).to_u32())
+        choices.push(freemix.effects.FfglChoice { name, value })
+    }
+    choices
+}

@@ -633,7 +633,7 @@ pub fn validate_media_list_items(items: [MediaListItem]) -> () fails { ModelErro
             }
             j += 1
         }
-        if !validate_asset_uri(item.asset_uri, 1024) || !is_media_file_name(item.asset_uri) || is_image_file_name(item.asset_uri) {
+        if !validate_asset_uri(item.asset_uri, 1024) || !is_media_list_file_name(item.asset_uri) {
             fail ModelError.FormatMismatch { field: "media_lists.items" }
         }
         if item.title is .Some(title) {
@@ -764,6 +764,7 @@ pub enum CueAction {
     Overlay { channel: OverlayChannel, input: InputTarget = InputTarget.Fixed { input: freemix.types.InputId { value: 1 } } }
     AudioMute { input: InputTarget = InputTarget.Fixed { input: freemix.types.InputId { value: 1 } }, muted: bool = true }
     AudioGain { input: InputTarget = InputTarget.Fixed { input: freemix.types.InputId { value: 1 } }, gain_millidb: i64 = 0 }
+    Visual { control: freemix.types.VisualParameter }
     Wait { frames: u32 = 1 }
     Delay { millis: u32 = 0 }
     Script { script: u64 = 1 }
@@ -862,6 +863,7 @@ pub fn cue_action_is_valid(action: CueAction) -> bool {
         .Delay { millis } => millis <= 3_600_000,
         .Overlay { channel, .. } => channel >= 1 && channel <= MAX_OVERLAY_CHANNELS,
         .AudioGain { gain_millidb, .. } => gain_millidb >= -96_000 && gain_millidb <= 12_000,
+        .Visual { control: p } => p.is_valid(),
         .TitleText { text, .. } => text.len() <= MAX_CUE_TEXT_BYTES,
         .TitleNumber { update, .. } => match update {
             .Set { value } => value >= -999_999_999_999 && value <= 999_999_999_999,
@@ -2315,6 +2317,8 @@ pub struct DisplayOutputConfig {
     pub mode: DisplayModeRequest = DisplayModeRequest.Current
     pub scaling: freemix.types.OutputScaling = freemix.types.OutputScaling.Fit
     pub hdr: HdrRequest = HdrRequest.Off
+    @std.Json(omit_empty: true) pub projection: Option<freemix.types.DisplayProjection> = .None
+    @std.Json(omit_empty: true) pub show_guides: Option<bool> = .None
 }
 
 impl std.Default for DisplayOutputConfig {
@@ -2355,6 +2359,25 @@ pub fn edited_display_outputs(
     move next
 }
 
+priv fn validate_display_target(config: DisplayOutputConfig) fails { ModelError } {
+    if config.show_guides.is_some() && (!(config.display is .Id { .. }) ||
+        config.source is .Multiview { .. } || config.source is .Confidence { .. }) {
+        fail ModelError.OutOfRange { field: "display_outputs.show_guides" }
+    }
+    if config.projection is .Some(p) && (!(config.display is .Id { .. }) || !p.is_valid()) {
+        fail ModelError.OutOfRange { field: "display_outputs.projection" }
+    }
+    match config.display {
+        .Id { id } => validate_display_identifier(id)?,
+        .Name { name } => validate_display_identifier(name)?,
+        .IdOrName { id, name } => {
+            validate_display_identifier(id)?
+            validate_display_identifier(name)?
+        },
+        .Index { index } => if index > 63 { fail ModelError.OutOfRange { field: "display_outputs.display" } },
+    }
+}
+
 pub fn validate_display_outputs(
     entries: [DisplayOutputEntry],
     outputs: [freemix.types.OutputId],
@@ -2375,15 +2398,7 @@ pub fn validate_display_outputs(
             }
             j += 1
         }
-        match entry.config.display {
-            .Id { id } => validate_display_identifier(id)?,
-            .Name { name } => validate_display_identifier(name)?,
-            .IdOrName { id, name } => {
-                validate_display_identifier(id)?
-                validate_display_identifier(name)?
-            },
-            .Index { index } => if index > 63 { fail ModelError.OutOfRange { field: "display_outputs.display" } },
-        }
+        validate_display_target(entry.config)?
         match entry.config.mode {
             .Current => {},
             .Custom { width, height, refresh_millihertz } => {

@@ -490,7 +490,8 @@ priv fn gp_numbers(s: GbState, lang: freemix.ui.GuideLanguage) -> str {
     let a = head.before
     let b = head.after
     if a.samples == 0 || b.samples == 0 { return vs_say("Nothing visible to measure / Nada visible que medir", lang) }
-    "Y ${a.low}–${a.high} → ${b.low}–${b.high} · ${vs_say("clip / satura", lang)} ${designer_decimal(a.clipped.to_i64(), 1)} → ${designer_decimal(b.clipped.to_i64(), 1)} %"
+    let clip = vs_say("clip / satura", lang)
+    "Y ${a.low}–${a.high} → ${b.low}–${b.high} · ${clip} ${designer_decimal(a.clipped.to_i64(), 1)} → ${designer_decimal(b.clipped.to_i64(), 1)} %"
 }
 
 priv fn gp_meter_title(parade: bool) -> str { if parade { "Waveform / Onda" } else { "RGB view / Vista RGB" } }

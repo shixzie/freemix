@@ -1,0 +1,82 @@
+namespace freemix_plugin_host_main
+
+priv fn scan_test_bundle(dir: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/plugins/${dir}")?
+    std.sys.Fs.write_atomic("/plugins/${dir}/plugin.ini", std.bytes.of_str(text))?
+}
+
+priv fn scan_test_manifest(id: str) -> str {
+    "id=${id}\napi_major=${HOST_API_MAJOR}\napi_minor=${HOST_API_MINOR}\nstate_version=3\ncapability=audio.process\n"
+}
+
+priv fn scan_test_args(root: str) needs { std.sys.Env.TestControl, std.sys.Stdio.CaptureControl } {
+    cli_reset()
+    std.sys.Env.Test.push_arg("--scan")
+    std.sys.Env.Test.push_arg(root)
+}
+
+test "plugin scan: the host lists compatible bundles by id and only reports what they request" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs } {
+        scan_test_bundle("first", scan_test_manifest("test.z"))?
+        scan_test_bundle("second", "${scan_test_manifest("test.a")}name=Écho\ncapability=fs.read\n")?
+        std.sys.Fs.write_atomic("/plugins/loose.txt", std.bytes.of_str("private"))?
+        scan_test_args("/plugins")
+        assert run_program()? == EXIT_OK
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        let out = std.json.decode<PluginInventory>(text)?
+        assert out.api_major == HOST_API_MAJOR && out.api_minor == HOST_API_MINOR
+        assert out.plugins.len() == 2 && out.skipped.is_empty()
+        let row = out.plugins[0]
+        assert row.id == "test.a" && row.directory == "second" && row.name == "Écho" && row.state_version == 3
+        assert row.requested_capabilities == ["audio.process", "fs.read"].to_vec()
+        assert out.plugins[1].directory == "first" && !text.contains("private")
+        scan_test_args("/plugins/")
+        assert run_program()? == EXIT_OK && std.sys.Stdio.Capture.stdout_text()? == text
+    }
+}
+
+test "plugin scan: missing unreadable linked and conflicting declarations are reported without echoing rejected lines" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs } {
+        let accepted = scan_test_manifest("test.audio")
+        scan_test_bundle("z-copy", "${accepted}name=Ignored\n")?
+        scan_test_bundle("a-original", accepted)?
+        scan_test_bundle("ambiguous", "${accepted}id=other\n")?
+        scan_test_bundle("bad-api", "id=bad\napi_major=90\napi_minor=1\n")?
+        scan_test_bundle("broken", "private rejected text\n")?
+        std.sys.Fs.make_dir_all("/plugins/empty")?
+        std.sys.Fs.make_dir_all("/plugins/binary")?
+        std.sys.Fs.write_atomic("/plugins/binary/plugin.ini", [255u8, 254u8])?
+        std.sys.Fs.make_dir_all("/plugins/linked")?
+        std.sys.Fs.symlink("/plugins/a-original/plugin.ini", "/plugins/linked/plugin.ini")?
+        std.sys.Fs.symlink("/plugins/a-original", "/plugins/shortcut")?
+        scan_test_args("/plugins")
+        assert run_program()? == EXIT_PROTOCOL
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        let out = std.json.decode<PluginInventory>(text)?
+        assert out.plugins.len() == 1 && out.plugins[0].directory == "a-original"
+        assert !text.contains("Ignored") && !text.contains("private rejected text")
+        let reasons = out.skipped.map { item => item.reason.clone() }
+        assert reasons == ["duplicate_field", "incompatible_api", "unreadable_manifest", "invalid_manifest",
+            "missing_manifest", "symlink", "symlink", "duplicate_id"].to_vec()
+    }
+}
+
+test "plugin scan: an unavailable or invalid root fails without starting a worker or printing the path" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/plugins")?
+        std.sys.Fs.symlink("/plugins", "/private-link")?
+        for root in ["/private-missing", "/private-link", "/private/../plugins", "", "--mode"] {
+            scan_test_args(root)
+            let expected = if root == "/private-missing" || root == "/private-link" { EXIT_IO } else { EXIT_USAGE }
+            assert run_program()? == expected
+            assert std.sys.Stdio.Capture.stdout_text()? == "" && !std.sys.Stdio.Capture.stderr_text()?.contains("private")
+        }
+        scan_test_args("/plugins")
+        std.sys.Env.Test.push_arg("--allow-fs-read")
+        assert run_program()? == EXIT_USAGE
+        cli_reset()
+        std.sys.Env.Test.push_arg("--scan")
+        assert run_program()? == EXIT_USAGE
+    }
+}

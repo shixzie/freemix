@@ -1,0 +1,168 @@
+namespace freemix_screen_probe
+
+// IN-011. A 120x60 RGBA canvas, including the padding on the square view.
+// A crop in the blue part of the window must cover the entire canvas.
+@derive(Copy, Eq, Show)
+priv enum CardView { Green, Blue, Square, Crop }
+
+priv fn card_channel(view: CardView, x: u64) -> u64 {
+    match view {
+        .Green => if x < 40 { 1 } else { 0 },
+        .Blue => if x < 40 { 2 } else { 0 },
+        .Square => if x < 30 || x >= 90 { 3 } else if x < 70 { 2 } else { 0 },
+        .Crop => 2,
+    }
+}
+
+priv fn card_sample(data: [u8], at: u64, channel: u64) -> bool {
+    if channel == 3 { return data[at] == 0 && data[at + 1] == 0 && data[at + 2] == 0 && data[at + 3] == 0 }
+    if data[at + 3] < 250 || data[at + channel] < 240 { return false }
+    for i in 0..3 { if i != channel && data[at + i] > 15 { return false } }
+    true
+}
+
+priv fn card_matches(view: CardView, data: [u8]) -> bool {
+    if data.len() != 120 * 60 * 4 { return false }
+    // Inside the solids, away from the resampler's mixed edge pixels.
+    for y in [12u64, 30, 48] {
+        for x in [10u64, 35, 46, 62, 80, 102] {
+            if !card_sample(data, (y * 120 + x) * 4, card_channel(view, x)) { return false }
+        }
+    }
+    true
+}
+
+priv fn card_target(number: u64) -> freemix.devices.KitTarget needs { CardKit, freemix.live_source.KitFeeds, std.sys.Clock }
+    fails { freemix.live_source.SourceError } {
+    let deadline = std.sys.Clock.now() + 4_000_000_000
+    while std.sys.Clock.now() < deadline {
+        // Use the initial list operation so an OS refusal ends this
+        // diagnostic immediately. Only a successful list can be retried.
+        let list = freemix.live_source.KitFeeds.list()?
+        if !list.apps.is_empty() || !list.displays.is_empty() || list.windows.len() > 1 { fail freemix.live_source.SourceError.Denied }
+        if list.windows.len() == 1 && list.windows[0].id == number && list.windows[0].visible {
+            return .Window { window: list.windows[0].clone() }
+        }
+        // WindowServer can lag the first orderFront. Query at most four
+        // times a second while waiting for the window to become visible.
+        let again = std.sys.Clock.now() + 250_000_000
+        while std.sys.Clock.now() < again { card_turn() }
+    }
+    fail freemix.live_source.SourceError.Device(.Lost)
+}
+
+priv fn card_read(id: u64) -> freemix.live_source.ScreenBlock needs { CardKit, freemix.live_source.KitFeeds, std.sys.Stdio }
+    fails { freemix.live_source.SourceError } {
+    card_turn()
+    freemix.live_source.KitFeeds.poll()
+    let block = freemix.live_source.KitFeeds.read(id, 0)?
+    if block.audio.is_some() { fail freemix.live_source.SourceError.Denied }
+    if block.state is .Failed { error } {
+        // A generation is assigned only after the stream passed the
+        // process/window grant and the system was asked to start it.
+        std.sys.Stdio.eprintln(if block.generation == 0 { "own-window stage window grant" } else { "own-window stage stream delivery" })
+        fail error
+    }
+    move block
+}
+
+priv fn card_line(name: str, start: u64, status: freemix.live_source.ScreenStatus) needs { std.sys.Clock, std.sys.Stdio } {
+    let ms = std.sys.Clock.now().saturating_sub(start) / 1_000_000
+    say(std.json.encode(StateLine {
+        kind: name.clone(), ms, state: std.text.show(status.state), width: status.width, height: status.height,
+        generation: status.generation, reopens: status.reopens,
+    }))
+}
+
+priv fn card_frame(id: u64, view: CardView) -> u64 needs { CardKit, freemix.live_source.KitFeeds, std.sys.Clock, std.sys.Stdio }
+    fails { freemix.live_source.SourceError } {
+    let size = match view { .Green | .Blue => (192u64, 96u64), .Square => (96u64, 96u64), .Crop => (48u64, 24u64) }
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now().saturating_sub(start) < 6_000_000_000 {
+        let block = card_read(id)?
+        if block.state is .TargetGone { .. } { fail freemix.live_source.SourceError.Device(.Lost) }
+        let .Some(frame) = block.image else { continue }
+        let status = freemix.live_source.KitFeeds.status(id)?
+        if status.sound != .Off || block.state != .Live || status.generation != block.generation {
+            fail freemix.live_source.SourceError.InvalidRead
+        }
+        if (status.width, status.height) != size || !card_matches(view, frame.data) { continue }
+        card_line(std.text.show(view), start, status)
+        return status.generation
+    }
+    card_line("timeout", start, freemix.live_source.KitFeeds.status(id)?)
+    fail freemix.live_source.SourceError.Device(.TimedOut)
+}
+
+/// Require an actual end of the grant, followed by another survey interval
+/// without a picture or a restart. A hidden window does not count as gone.
+priv fn card_gone(id: u64, generation: u64) needs { CardKit, freemix.live_source.KitFeeds, std.sys.Clock, std.sys.Stdio }
+    fails { freemix.live_source.SourceError } {
+    let start = std.sys.Clock.now()
+    let ended = 0u64
+    while std.sys.Clock.now().saturating_sub(start) < 4_000_000_000 {
+        let block = card_read(id)?
+        if block.image.is_some() || block.generation != generation {
+            std.sys.Stdio.eprintln("own-window stage stale delivery after close")
+            fail freemix.live_source.SourceError.InvalidRead
+        }
+        if ended == 0 && block.state is .TargetGone { returns: false } { ended = std.sys.Clock.now() }
+        if ended == 0 { continue }
+        if block.state != (freemix.live_source.ScreenState.TargetGone { returns: false }) {
+            fail freemix.live_source.SourceError.InvalidRead
+        }
+        if std.sys.Clock.now().saturating_sub(ended) > 550_000_000 {
+            card_line("closed", start, freemix.live_source.KitFeeds.status(id)?)
+            return
+        }
+    }
+    card_line("close-timeout", start, freemix.live_source.KitFeeds.status(id)?)
+    fail freemix.live_source.SourceError.Device(.TimedOut)
+}
+
+priv fn card_open(spec: freemix.live_source.KitSpec) -> u64 needs { freemix.live_source.KitFeeds, std.sys.Stdio }
+    fails { freemix.live_source.SourceError } {
+    freemix.live_source.KitFeeds.open(spec) catch { error => {
+        std.sys.Stdio.eprintln("own-window stage feed open")
+        fail error
+    } }
+}
+
+priv fn card_exercise(mut card: Card) needs { CardKit, freemix.live_source.KitFeeds, std.sys.Clock, std.sys.Stdio }
+    fails { freemix.live_source.SourceError } {
+    let target = card_target(card.number) catch { error => {
+        std.sys.Stdio.eprintln("own-window stage current process survey")
+        fail error
+    } }
+    let spec = freemix.live_source.KitSpec {
+        target, cursor: false, sound: .Off, fps: 15,
+        canvas: freemix.live_source.Canvas { width: 120, height: 60, rate: freemix.types.FrameRate { num: 15, den: 1 } },
+    }
+    let id = card_open(spec)?
+    let original = card_frame(id, .Green)?
+    card_paint(card, false)
+    if card_frame(id, .Blue)? != original { fail freemix.live_source.SourceError.Replaced }
+    card_paint(card, true)
+    if card_frame(id, .Square)? <= original { fail freemix.live_source.SourceError.InvalidRead }
+    freemix.live_source.KitFeeds.close(id)?
+    spec.crop = .Some(freemix.devices.ScreenRegion { x: 8, y: 12, width: 48, height: 24 })
+    let crop = card_open(spec)?
+    let generation = card_frame(crop, .Crop)?
+    card_close(mut card)
+    card_gone(crop, generation)?
+    freemix.live_source.KitFeeds.close(crop)?
+}
+
+priv fn run_own_window() -> u8 needs { std.Unsafe, CardKit, freemix.devices.KitSys, freemix.devices.Displays, std.sys.Clock, std.sys.Stdio } {
+    if !(std.os.target() is .MacOs) { std.sys.Stdio.eprintln("own-window requires macOS 14.4 or newer"); return 2 }
+    if CardKit.main_thread() == 0 { std.sys.Stdio.eprintln("own-window requires the main thread"); return 2 }
+    let pool = CardKit.pool()
+    defer CardKit.drain(pool)
+    let .Some(card) = card_window() else { std.sys.Stdio.eprintln("could not create the test window"); return 1 }
+    let answer = provide { freemix.devices.ScreenKit.OwnWindow(card.number) } {
+        provide { freemix.live_source.KitFeeds.Live } { try card_exercise(mut card) }
+    }
+    card_close(mut card)
+    if answer is .Err(error) { std.sys.Stdio.eprintln("own-window failed (${std.text.show(error)})"); return 1 }
+    0
+}

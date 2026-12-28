@@ -149,6 +149,7 @@ priv fn guide_shell_menu() -> Vec<MenuRow> {
     let rows = [menu_row("Minimize", TAG_MINIMIZE, "m"), menu_row("Quit FreeMix Studio", TAG_QUIT, "q"), menu_row("Undo Show Edit", TAG_UNDO, "z"),
         menu_row("Redo Show Edit", TAG_REDO, "z", 0x120000), menu_row("Apply LiveLAN Settings", TAG_APPLY, "s"), menu_row("Revert LiveLAN Settings", TAG_REVERT, "r")].to_vec()
     for i in 0..2 { rows.push(menu_row("Start or Stop Recorder ${i + 1}", TAG_RECORD + i.to_i64(), "${i + 1}")) }
+    rows.push(menu_row("Capture PNG", TAG_STILL))
     rows
 }
 
@@ -358,6 +359,10 @@ priv fn guide_input_reason(view: freemix.studio_admin.OutputView, form: InputFor
     if tag == IN_PREVIOUS || tag == IN_NEXT { return GUIDE_LAST.clone() }
     if tag == IN_RELOAD || tag == IN_CLIP_KEEP { return GUIDE_SAVED.clone() }
     if tag == IN_CLIP_SAVE { return GUIDE_NOT_NOW.clone() }
+    if tag is IN_LOCK_INPUT | IN_LOCK_PROJECT {
+        let painted: Option<u64> = if current { .Some(view.revision) } else { .None }
+        return match plan_padlock(view, form.chosen, tag, painted) { .Err(why) => why, .Ok(_) => GUIDE_NOT_NOW.clone() }
+    }
     match plan_input(view, form, tag) { .Err(why) => why, .Ok(_) => if current { GUIDE_NOT_NOW.clone() } else { "The inputs just changed. Check them and try again." } }
 }
 

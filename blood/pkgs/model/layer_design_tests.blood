@@ -10,6 +10,19 @@ priv fn ld_project() -> Project {
 
 priv fn ld_add(source: SourceRef) -> SceneLayerChange { .Add { index: 0, layer: Layer { id: lid(5), source } } }
 
+test "responsive scenes: the saved reference is optional, exact and checked on load" {
+    let p = ld_project()
+    let before = p.validate().errors.len()
+    assert !std.json.encode(p.scenes[0]).contains("reference")
+    let r = freemix.types.SceneReference { width: 1920, height: 1080, fit: .Fit }
+    p.scenes[0].reference = .Some(r)
+    let text = std.json.encode(p.scenes[0])
+    assert text.contains(r#""reference":{"width":1920,"height":1080,"fit":"Fit"}"#)
+    assert std.json.decode<Scene>(text)? == p.scenes[0] && p.validate().errors.len() == before
+    p.scenes[0].reference = .Some(freemix.types.SceneReference { fit: .Stretch, ..r })
+    assert p.validate().errors.len() == before + 1
+}
+
 priv fn ld_refusal(project: Project, layer: u64, change: SceneLayerChange) -> Option<ModelError> {
     let draft = project.clone()
     let error: Option<ModelError> = try { draft.apply_scene_layer_change(sid(1), lid(layer), change)?; .None } catch { e => .Some(e) }

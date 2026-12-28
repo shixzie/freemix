@@ -248,7 +248,147 @@ dist/freemixd serve studio.freemix --sim --port 19090 --diagnostic-stop-after 10
 `freemix-cli` exit codes: 0 ok, 1 domain/I-O error, 2 usage. `freemix-cli demo` refuses an
 existing bundle; `status --json` is `@derive(std.Json)` machine-readable.
 
-For a finished local recording, see [offline MOV and WebM export](OFFLINE_EXPORT.md).
+## Local GPIO tally on Linux
+
+For active-high indicator lamps on a trusted workstation, use one
+`freemix-desktop gpio` process per bank. This optional adapter uses the
+[Linux GPIO character device v2](https://docs.kernel.org/userspace-api/gpio/chardev.html)
+on 64-bit little-endian Linux. No controller connection is made by
+default. The operator chooses a port, chip number, exact kernel label
+and 1 to 16 distinct output offsets. Use only lines already assigned
+to indicator lamps. The adapter has no interlock or acknowledgement
+from the lamps. Any local process can send to this loopback port.
+
+For example, replace the chip number, label and offsets below with
+those of the assigned bank. Use decimal offsets from the chip, in
+the same units as `gpioinfo`. Give each bank its own port.
+
+```sh
+freemix-desktop gpio 8911 1 lamps 17 2 11 3 7 15
+```
+
+Start the daemon with `--control-surface /ABSOLUTE/surface.json` in a
+protected folder outside the project. This sample uses the same six
+lines. One absolute OSC float, zero or one, controls each lamp.
+
+```json
+{
+  "version": 1,
+  "devices": [{"id":"pins","osc":"127.0.0.1:8911","refresh_ms":500}],
+  "lamps": [
+    {"device":"pins","output":"/gpio/17","shows":"on-air.1"},
+    {"device":"pins","output":"/gpio/2","shows":"preview.2"},
+    {"device":"pins","output":"/gpio/11","shows":"overlay.3"},
+    {"device":"pins","output":"/gpio/3","shows":"recording"},
+    {"device":"pins","output":"/gpio/7","shows":"streaming"},
+    {"device":"pins","output":"/gpio/15","shows":"audio.1"}
+  ]
+}
+```
+
+The daemon sends changes immediately. Local `osc` destinations may
+choose a `refresh_ms` between 500 and 5000. Use 500 here. The default
+5000 is too long for lamps. Silence for 1500 ms clears that line on
+the next poll. A backed-up queue is discarded until drained. The
+helper requests all lines together, initially low, after fresh feedback.
+It retries a missing chip at most twice per second while feedback is
+arriving. On a failed write or ordinary shutdown it tries to switch
+everything off and releases the bank. If a device is gone, the final
+level cannot be guaranteed. On reconnect, only fresh values apply.
+The daemon never waits on the device.
+
+## Recording for editing
+
+Choose either Program slot independently. This example starts two
+recordings at the show's frame size and rate. The folder must already
+exist and both file names must be unused.
+
+```sh
+dist/freemixd serve studio.freemix --native-media --port 19090 \
+  --record-program /recordings/program.mkv --record-codec ffv1-422 \
+  --record-program-2 /recordings/edit.mkv --record-codec-2 dnxhr-hq \
+  --record-on-start
+```
+
+For all-intra MPEG-2 use `mpeg2-422` in either slot. All three
+profiles use software encoding, limited-range BT.709 at 8-bit
+4:2:2 and 24-bit stereo PCM. Check CPU load and free space at your show
+size before using both slots. See [recording formats and recovery limits](apps/freemixd/VIDEO.md#recording-for-editing)
+and [offline MOV and WebM export](OFFLINE_EXPORT.md).
+
+## Direct OMT replay
+
+Use an existing network input and select it as a recording camera in
+Replay. The launch grants alone leave an unselected camera idle. For
+example, these options receive input 3 from a fixed OMT sender.
+
+```sh
+freemixd serve /shows/live.freemix --port 8151 --native-media \
+  --omt-input 3=192.0.2.10:6400 --allow-replay 3 --replay-vmx 3 \
+  --replay-dir /recordings/replay --replay-export-dir /recordings/exports
+```
+
+Use separate directories and create the export directory first. The
+example IP is a placeholder. Repeat the three input options for each
+direct camera. Other cameras can use ordinary replay in the same store.
+
+The receiver keeps the original full progressive VMX1 picture packet,
+including alpha or 10-bit data, and the sender's interleaved PCM values.
+Each picture requires one FPA1 block at the same 100 ns sender timestamp,
+48 kHz, with the floor or ceiling number of samples for that frame rate.
+Use stereo or select four channels with `--replay-audio-channels 4`.
+The receiver rejects previews, fields, unrecognized encodings, invalid
+samples and unmatched blocks. Unsuitable data leaves gaps. It never
+switches to a rendered recording. The OMT drop count includes discarded
+replay packets and blocks. Source packets must fit the replay segment
+and queue budgets. The existing deck and export renderer uses RGBA8.
+
+Each connection anchors its first accepted timestamp to the show clock.
+Subsequent timestamps must advance and stay within two seconds of that
+clock. Restart recording or reconnect after a sender clock reset.
+Restart with the same project, input, route and audio width. A changed
+route or recording format for a stored camera requires a separate store.
+A named route follows its approved discovery name and IP across port
+changes. The store holds an opaque source fingerprint. It grants no
+network access. VMX packets stay in the rolling replay files. Direct MP4
+recording still has its own codec restrictions.
+
+## DeckLink capture and playout
+
+Use an operator-supplied FFmpeg with DeckLink support. List the available
+connectors and progressive modes with
+`/opt/freemix/freemix-adapter-decklink --ffmpeg /opt/decklink/ffmpeg list`.
+For a 1080p30 show, the following launch options give output 1 the named
+connector. Replace `DEVICE` with its listed handle.
+
+```sh
+--native-media --device-adapter dl=/opt/freemix/freemix-adapter-decklink \
+  --device-ffmpeg dl=/opt/decklink/ffmpeg \
+  --device-output 1=dl/DEVICE/out,1920x1080@30:nv12:audio=2,program
+```
+
+`--device-ffmpeg` applies only to the matching adapter name. Without it,
+the daemon's DeckLink adapter looks for `ffmpeg` in `/usr/bin:/bin`.
+The daemon ignores the caller's search path. Give each executable as an
+absolute path to a trusted regular file in a trusted directory. Symlinks,
+set-ID files and group- or world-writable files are refused. Changing a
+file disables affected restarts until a fresh launch approves it.
+
+For a separate key, use distinct listed handles, for example
+`--device-output 2=dl/FILL/key:KEY,1920x1080@30:bgra:alpha=straight,graphic:5`.
+Both outputs must support the same mode. Use one handle consistently
+for each physical port. FFmpeg supplies no lock measurement or camera
+timecode over this raw video path. A reference-capable adapter can
+report lock. For `:ref=external`, a missing or expired reading yields
+`reference_unknown` after three seconds even when pictures continue.
+See the [hardware checks](CERTIFICATION.md) for the physical tests.
+
+## Live visuals
+
+The [live visuals guide](LIVE-VISUALS.md) covers beat launches, the
+four-layer clip grid, layer modulation, local effect and audio grants,
+display routing and lighting. The [test record](TEST-RUNS.md) gives
+the exact scope of the completed checks and open certification work.
 
 ## Agents: search, call, Code Mode and MCP
 
@@ -319,6 +459,26 @@ MCP client entry (the token comes from the client's environment, never from a to
     read. Only its owner can read that secret, so another user cannot make or change a saved program, but **anything
     that runs as the same user can.** Keeping it in the system's own store (Secret Service, macOS Keychain, Windows
     DPAPI) is a later step.
+- **Show scripts** run in the daemon. Save this text file on Studio’s Scripts page and use **Try script** to
+  see its effects on a copy of the show. If a transition blocks Preview, this script waits six frames and
+  retries once.
+
+  ```text
+  needs switch, wait
+  let ok = try preview 3
+  if not ok
+    wait 6
+    preview 3
+  end
+  ```
+
+  `true` means the draft accepted the command. Saving the part and completing playback happen separately.
+  A handled conflict or unavailable action returns `false` and still costs one action. You can use a different
+  ordinary command immediately. Wait at least one frame before repeating that command or using `try` again.
+  An ordinary refusal, a missing right or input, an invalid argument or an exhausted budget still stops
+  the run and drops this part’s changes. `scripts.try` lists the refusal in order and `scripts.log` counts it.
+  In WebAssembly, import `try_preview` with the same parameters and right as `preview` and an extra
+  `(result i32)`, which returns 1 for acceptance and 0 for a handled refusal.
 - **`mixer.meters`** listens to the show's meters for 50 to 3,000 ms and gives peak and RMS levels of each strip.
 - **MCP has two tools.** `execute` runs a program. Its description has the rules, one line per namespace and the
   signatures of a few methods, 12 KiB at most. `search` finds the other methods, inside a program too, and answers

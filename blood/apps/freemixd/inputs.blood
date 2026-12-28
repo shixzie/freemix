@@ -56,6 +56,9 @@ priv struct Feed {
     queue: PictureDelay = PictureDelay {}
     list: Option<ListReader> = .None
     movie: Option<MovieBinding> = .None
+    texture: Option<TextureFormat> = .None
+    fresh_texture: bool = false
+    device_sync: Option<freemix.live_source.DeviceSync> = .None
     ahead: MovieAheadState = MovieAheadState {}
     loops: u64 = 0
     sound: FeedSound = FeedSound {}
@@ -251,6 +254,7 @@ priv fn install_movie(
     let handle = open_feed(mut live, id, "media", spec, true)?
     let last = live.feeds.len() - 1
     live.feeds[last].movie = .Some(move bound)
+    if !settings.is_growing() { live.feeds[last].texture = texture_format(info, canvas) }
     live.feeds[last].status.settings = .Some(settings)
     if playback.position().value > settings.trim_in {
         let initial = source_ms(playback.position().value - settings.trim_in, playback.source_rate)?

@@ -1,0 +1,40 @@
+namespace freemix_adapter_syphon
+
+test "Syphon clock: a late frame never causes a catch-up burst" {
+    let clock = SampleClock { due: 10, seen: 10 }
+    assert next_sample(mut clock, 10, 20) == 0
+    assert clock.due == 30 && next_sample(mut clock, 97, 20) == 4
+    assert clock.due == 110 && clock.seen == 97
+    assert next_sample(mut clock, 110, 20) == 5
+    assert !surface_size(std.u64.MAX, 2) && !surface_size(8192, 8192) && surface_size(4096, 2160)
+}
+
+@target(os: "macos")
+test "Syphon Metal: private texture round trip preserves BGRA order, orientation, alpha and fitting" {
+    provide { SyphonSys } {
+        let pool = SyphonSys.pool()
+        defer SyphonSys.drain(pool)
+        let .Some(device) = SyphonSys.device() else { assert false; return }
+        defer SyphonSys.release(device)
+        let tex = new_texture(device, 37, 19)?
+        defer SyphonSys.release(tex)
+        let data: Vec<u8> = []
+        for y in 0..19u64 {
+            for x in 0..37u64 {
+                data.push_bytes([x.to_u8(), (y * 7).to_u8(), (255 - x).to_u8(), (x * y % 256).to_u8()])
+            }
+        }
+        assert (try write_texture(tex, [1, 2, 3], false)).is_err()
+        write_texture(tex, data.clone(), false)?
+        let raw = Vec.zeroed_u8(37 * 19 * 4)
+        SyphonSys.download(tex, mut raw, 37 * 4, texture_region(37, 19), 0)
+        for i in 0..37 * 19u64 {
+            let k = i * 4
+            assert raw[k] == data[k + 2] && raw[k + 1] == data[k + 1] && raw[k + 2] == data[k] && raw[k + 3] == data[k + 3]
+        }
+        assert read_texture(tex, 37, 19, false)? == data
+        assert read_texture(tex, 16, 16, false)? == freemix.video.fit_rgba8(data, 37, 19, 148, 16, 16, .Fit)?
+        let opaque = read_texture(tex, 18, 24, true)?
+        for i in 0..18 * 24u64 { assert opaque[i * 4 + 3] == 255 }
+    }
+}

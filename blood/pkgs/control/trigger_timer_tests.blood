@@ -1,0 +1,131 @@
+namespace freemix.control
+
+// A GO or script triggered by taking Camera 1 waits 35 frames, then takes
+// Camera 2. The other camera takes Camera 1 back. Both actions are slow
+// enough to stay below the rate limit even if they run forever.
+priv fn timed_keys(scripts: bool, fade: bool) -> freemix.model.Project fails { freemix.model.ModelError } {
+    let p = pc_new_project()?
+    for id in 1..=2u64 {
+        let target = 3 - id
+        let action: freemix.model.ShortcutAction = if scripts {
+            p.scripts.push(freemix.model.Script { id, name: "Run ${id}", source: "needs switch, wait\nwait 35\ncut ${target}\n" })
+            .Script { script: id }
+        } else {
+            let input = cw_fix(target)
+            let take: freemix.model.CueAction = if fade { .Fade { input, duration_frames: 5 } } else { .Take { input } }
+            p.cue_lists.push(freemix.model.CueList { id, name: "Show ${id}", cues: [
+                cw_cue(1, [.Wait { frames: 35 }, take]),
+            ] })
+            sq_go(id, .Some(1))
+        }
+        p.shortcuts.push(freemix.model.Shortcut { id, name: "Return ${id}", action: move action })
+    }
+    p
+}
+
+priv fn timed_start(scripts: bool, config: ControlConfig = ControlConfig.demo(), fade: bool = false) -> ControlCore
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, std.test.Asserts }
+    fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    let core = ControlCore.from_project(config, timed_keys(scripts, fade)?)?
+    if core.bundle_root.is_some() { let _ = save_control_project(mut core)? }
+    assert core.arm_input_triggers(freemix.model.InputTriggerConfig { rules: [
+        it_rule(1, 1, .TransitionIn, 1), it_rule(2, 2, .TransitionIn, 2),
+    ] }).is_ok()
+    assert control_submit_at(mut core, pc_caller(.Operator), pc_cmd("go", "go", .Cut), 1)? is .Accepted { .. }
+    move core
+}
+
+priv fn timed_cycle(scripts: bool, fade: bool = false)
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, std.test.Asserts }
+    fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    let core = timed_start(scripts, ControlConfig.demo(), fade)?
+    for frame in 1..=450u64 { let _ = tick_control_in_place(mut core, frame, frame * 33) }
+    let outcomes = core.input_triggers.reports()
+    assert outcomes.len() >= 2 && outcomes[0].outcome is .Fired { .. } && outcomes[1].outcome is .Fired { .. }
+    assert outcomes.len() == MAX_INPUT_TRIGGER_DEPTH + 2
+    assert outcomes[outcomes.len() - 1].outcome == .ChainLimit
+    assert core.input_triggers.pending_len() == 0 && core.show().script_runs.is_empty()
+    assert !(core.show().cues.any { cue => cue.state.pending.is_some() })
+    // A new operator action is its own chain, even on the same cue or script.
+    assert control_submit_at(mut core, pc_caller(.Operator), pc_cmd("again", "again", .Cut), 14_860)? is .Accepted { .. }
+    let _ = tick_control_in_place(mut core, 451, 14_883)
+    let next = core.input_triggers.reports()
+    assert next.len() == outcomes.len() + 1 && next[next.len() - 1].outcome is .Fired { .. }
+}
+
+test "trigger timer: a slow loop through two waiting cues ends at the chain limit" {
+    provide { CueClockTestHost } { timed_cycle(false)? }
+}
+
+test "trigger timer: a slow loop through two sleeping scripts ends at the chain limit" {
+    provide { CueClockTestHost } { timed_cycle(true)? }
+}
+
+test "trigger timer: a cue that wakes into a fade stays bounded through the delayed take" {
+    provide { CueClockTestHost } { timed_cycle(false, true)? }
+}
+
+test "trigger timer: an independent GO on the same frame or a new run of the same script starts fresh" {
+    provide { CueClockTestHost } {
+        for scripts in [false, true] {
+            let core = timed_start(scripts)?
+            let _ = tick_control_in_place(mut core, 1, 33)
+            assert core.input_triggers.reports().len() == 1
+            let caller = pc_caller(.Operator)
+            if scripts {
+                assert control_submit_at(mut core, caller, pc_cmd("stop", "stop", .StopScript { runs: [] }), 34)? is .Accepted { .. }
+            }
+            assert control_submit_at(mut core, caller, sc_fire("own", 2), 35)? is .Accepted { .. }
+            let _ = tick_control_in_place(mut core, 2, 66)
+            let due = if scripts { 37u64 } else { 36u64 }
+            let _ = tick_control_in_place(mut core, due, due * 33)
+            let reports = core.input_triggers.reports()
+            // An inherited hit would be held back until the next frame.
+            assert reports.len() == 2 && reports[1].frame == due && reports[1].outcome is .Fired { .. }
+        }
+    }
+}
+
+test "trigger timer: an earlier armed GO starts fresh while a tied wait keeps its chain" {
+    provide { CueClockTestHost } {
+        for due in [4u64, 36u64] {
+            let core = timed_start(false)?
+            let _ = tick_control_in_place(mut core, 1, 33)
+            assert cc_cue(mut core, 2, .Arm { cue: .Some(1), due_frame: due })?
+            let _ = tick_control_in_place(mut core, due, due * 33)
+            assert core.input_triggers.reports().len() == 1
+            if due == 36 {
+                assert core.input_triggers.pending_len() == 1 && core.input_triggers.pending[0].depth == 1
+            } else {
+                assert core.input_triggers.pending_len() == 0
+                let _ = tick_control_in_place(mut core, 39, 1_287)
+                let reports = core.input_triggers.reports()
+                assert reports.len() == 2 && reports[1].frame == 39 && reports[1].outcome is .Fired { .. }
+            }
+        }
+    }
+}
+
+test "trigger timer: a delayed journal append preserves the chain through both GO and wake" {
+    provide { CueClockTestHost, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+        let core = timed_start(false, jf_config())?
+        provide { freemix.persistence.ProjectPersistence.Behind } {
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            defer freemix.persistence.JournalLane.close()
+            let _ = tick_control_in_place(mut core, 1, 33)
+            assert core.revision() == 1
+            jf_disk(mut disk, 1)
+            let _ = tick_control_in_place(mut core, 5, 165)
+            assert core.revision() == 2 && core.input_triggers.reports().len() == 1
+            let .Some(wait) = core.show().cues[1].state.pending else { assert false; return }
+            let due = wait.due_frame
+            let _ = tick_control_in_place(mut core, due, due * 33)
+            assert core.revision() == 2
+            jf_disk(mut disk, 1)
+            let _ = tick_control_in_place(mut core, due + 1, (due + 1) * 33)
+            assert core.revision() == 3 && core.show().current_program() == .Some(it_in(1))
+            assert core.input_triggers.pending_len() == 1 && core.input_triggers.pending[0].depth == 1
+        }
+    }
+}

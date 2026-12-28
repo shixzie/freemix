@@ -49,7 +49,8 @@ pub fn check_admission_launch(launch: AdmissionLaunch, options: DaemonRuntimeOpt
     if options.native.is_none() || options.keys.admin.is_none() {
         fail admission_option_error("--admissions requires --native-media, --control-listen and an Admin token")
     }
-    for other in [options.data_feeds.clone(), options.social_file.clone(), options.alert_file.clone(), options.input_triggers.clone(), options.surface_file.clone(), options.relay_file.clone()] {
+    for other in [options.data_feeds.clone(), options.social_file.clone(), options.alert_file.clone(), options.input_triggers.clone(),
+        options.surface_file.clone(), options.lighting_file.clone(), options.relay_file.clone()] {
         if other == launch.file { fail admission_option_error("--admissions needs a separate file") }
     }
 }

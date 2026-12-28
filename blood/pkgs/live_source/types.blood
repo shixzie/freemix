@@ -208,10 +208,14 @@ pub struct SourceStatus {
     /// Decoder selected for the current run, including during startup.
     pub video_decoder: VideoDecoder = .Software
     pub hardware_failed: bool = false
+    /// A complete picture and its sound can be taken as soon as resumed.
+    pub ready: bool = false
     pub buffered_frames: u64
     /// Memory held for pictures, waiting or free for the next one.
     pub picture_bytes: u64 = 0
     pub buffered_samples: u64
+    /// The active clock of an audio-only capture, measured after a pull.
+    pub device_sync: Option<DeviceSync> = .None
     /// Ticks discarded because a live source was read too slowly.
     pub dropped: u64
     /// Pictures of a stream dropped after its first was shown, and the most between two that were shown.

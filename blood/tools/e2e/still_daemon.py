@@ -1,6 +1,6 @@
 """The cases of still_daemon.sh. Program shows a coloured movie, a mix of two pictures, and a picture of noise; the vMix function
 Snapshot takes stills of it. Each still must be, byte for byte, one picture of the FFV1 recording, and both must name their colours."""
-import copy, hashlib, json, os, random, struct, subprocess, sys, time, urllib.parse, urllib.request, zlib
+import copy, json, os, random, statistics, struct, subprocess, sys, time, urllib.parse, urllib.request, zlib
 
 sys.path.insert(0, "tools/e2e")
 import schedule_restart as show
@@ -9,34 +9,49 @@ from schedule_restart import check, note, ports
 WORK, BIN, FPS, W, H = os.environ["FM_WORK"], os.environ["FM_BIN"], 30, 640, 360
 MOVIE, NOISE = 50, 51
 STILLS = WORK + "/stills"
+PNG = b"\x89PNG\r\n\x1a\n"
 
 
 def png(path, pixels):
     part = lambda kind, body: struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
     rows = b"".join(b"\0" + pixels[y * W * 3:(y + 1) * W * 3] for y in range(H))
     with open(path, "wb") as f:
-        f.write(b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress(rows)) + part(b"IEND", b""))
+        f.write(PNG + part(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress(rows)) + part(b"IEND", b""))
 
 
 def chunks(path):
-    data, at, out = open(path, "rb").read(), 8, []
-    while at < len(data):
-        n = struct.unpack(">I", data[at:at + 4])[0]
-        kind, body = data[at + 4:at + 8], data[at + 8:at + 8 + n]
-        if struct.unpack(">I", data[at + 8 + n:at + 12 + n])[0] != zlib.crc32(kind + body):
+    """Metadata only after a complete write. Any byte, even in a length or CRC, can arrive later."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        return []
+    if not data.startswith(PNG):
+        return []
+    at, out = len(PNG), []
+    while at + 12 <= len(data):
+        n, kind = struct.unpack_from(">I4s", data, at)
+        end = at + 8 + n
+        if not kind.isalpha() or end + 4 > len(data) or struct.unpack_from(">I", data, end)[0] != zlib.crc32(data[at + 4:end]):
             return []
-        out.append((kind.decode(), body))
-        at += 12 + n
-    return out
+        if not out and (kind != b"IHDR" or n != 13 or struct.unpack_from(">IIB", data, at + 8) != (W, H, 8)):
+            return []
+        out.append((kind.decode("ascii"), b"" if kind == b"IDAT" else data[at + 8:end]))
+        at = end + 4
+        if kind == b"IEND":
+            return out if not n and at == len(data) and ("IDAT", b"") in out else []
+    return []
 
 
 def written(name):
     """Waits until the picture is whole."""
     path = STILLS + "/" + name + ".png"
-    end = time.time() + 10
-    while time.time() < end and not (os.path.exists(path) and chunks(path)[-1:] == [("IEND", b"")]):
-        time.sleep(0.02)
-    return path
+    end = time.monotonic() + 10
+    while time.monotonic() < end:
+        if chunks(path):
+            return path
+        time.sleep(0.005)
+    raise TimeoutError("no complete, CRC-valid PNG in 10 seconds: " + path)
 
 
 def build(noise):
@@ -71,6 +86,7 @@ class Daemon(show.Daemon):
         self.lossless = WORK + "/lossless.mkv"
         super().__init__("--record-program-2", self.lossless, "--record-codec-2", "ffv1", "--vmix-http-listen", "127.0.0.1:%d" % self.vmix, "--vmix-files", STILLS)
         self.taken = []
+        self.latency = {}
 
     def function(self, name, **parameters):
         q = urllib.request.Request("http://127.0.0.1:%d/api/?%s" % (self.vmix, urllib.parse.urlencode(dict(parameters, Function=name))), headers={"Authorization": "Bearer " + show.OPERATOR})
@@ -85,18 +101,54 @@ class Daemon(show.Daemon):
 
     def still(self, name, door="vmix"):
         """Takes it through one of the three doors and waits for the file."""
+        start = time.monotonic()
         if door == "vmix":
             self.function("Snapshot", Value=name)
         else:
             r = self.cli("still", name, "--json", token=show.OPERATOR) if door == "console" else self.agent("outputs.still", name=name)
+        receipt = time.monotonic()
+        if door != "vmix":
             check("%s takes %s" % (door, name), r.returncode == 0 and name + ".png" in r.stdout, r.stderr[-300:] or r.stdout.strip()[:200])
         self.taken.append((name, written(name)))
+        self.latency.setdefault(door, []).append(((receipt - start) * 1000, (time.monotonic() - start) * 1000))
+
+
+def frames(path):
+    """Stream the recording, one RGB picture at a time."""
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-map", "0:v:0", "-vf", "format=rgb24", "-fps_mode", "passthrough", "-f", "rawvideo", "-"]
+    size = W * H * 3
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as child:
+        while frame := child.stdout.read(size):
+            if len(frame) != size:
+                raise ValueError(f"short RGB picture in {path}")
+            yield frame
+        if child.wait():
+            raise RuntimeError(f"could not decode {path}")
 
 
 def rgb(path):
-    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-map", "0:v:0", "-vf", "format=rgb24", "-fps_mode", "passthrough", "-f", "rawvideo", "-"], capture_output=True, check=True)
-    n = W * H * 3
-    return [r.stdout[i:i + n] for i in range(0, len(r.stdout) - n + 1, n)]
+    single, = frames(path)
+    return single
+
+
+def compare(recording, taken, noise):
+    # Record just the first occurrence of each requested picture. Bytes as
+    # keys compare every channel even when two pictures have the same hash.
+    requested = [(name, rgb(path)) for name, path in taken]
+    where = dict.fromkeys(pixels for _, pixels in requested)
+    where[noise] = None
+    count = 0
+    for count, frame in enumerate(frames(recording), 1):
+        if frame in where and where[frame] is None:
+            where[frame] = count - 1
+    note("%d pictures recorded, %.1f MB" % (count, os.path.getsize(recording) / 1e6))
+    known = []
+    for name, pixels in requested:
+        i = where[pixels]
+        if check("%s is byte for byte a picture of the recording" % name, i is not None, "picture %s" % i):
+            known.append(i)
+    check("the stills are in the order they were taken", known == sorted(known) and len(set(known)) >= 12, known)
+    check("the picture of noise goes through the show unchanged", where[noise] is not None)
 
 
 def main():
@@ -113,7 +165,7 @@ def main():
     # An input that is not on air: Program goes on with the movie.
     one = d.cli("still", "card", "input:%d" % NOISE, token=show.OPERATOR)
     check("the console takes a still of one input", one.returncode == 0, one.stderr[-300:])
-    check("which is that input's picture, byte for byte", rgb(written("card"))[:1] == [noise])
+    check("which is that input's picture, byte for byte", rgb(written("card")) == noise)
     first = d.agent("outputs.still", key="same-key", name="once")
     written("once")
     again = d.agent("outputs.still", key="same-key", name="once")
@@ -132,10 +184,14 @@ def main():
     for i in range(3):
         d.still("noise%d" % i)
         time.sleep(0.2)
+    for door, samples in d.latency.items():
+        receipt, whole = zip(*samples)
+        note("%s, %d requests during simultaneous MP4 and FFV1 recording, median/max ms to receipt %.1f/%.1f, to observed complete PNG %.1f/%.1f (5 ms poll)" %
+             (door, len(samples), statistics.median(receipt), max(receipt), statistics.median(whole), max(whole)))
     before = open(STILLS + "/movie1.png", "rb").read()
     check("the same name again", d.cli("still", "movie1", token=show.OPERATOR).returncode == 0)
-    time.sleep(1)
-    check("does not write over the first one", open(STILLS + "/movie1.png", "rb").read() == before and os.path.exists(STILLS + "/movie1-2.png"), sorted(os.listdir(STILLS)))
+    duplicate = written("movie1-2")
+    check("does not write over the first one", open(STILLS + "/movie1.png", "rb").read() == before and rgb(duplicate) == noise, sorted(os.listdir(STILLS)))
     files = sorted(os.listdir(STILLS))
     for what, word, r in (("a viewer", "operator", d.cli("still", "no1", token=show.VIEWER)), ("a name with a folder", "plain file name", d.cli("still", "../no2", token=show.OPERATOR)),
                     ("an agent with a viewer's token", "operator", d.agent("outputs.still", token=show.VIEWER, name="no3")), ("an agent's name with a folder", "name", d.agent("outputs.still", name="../no4"))):
@@ -148,21 +204,7 @@ def main():
         print(open(d.log).read()[-2500:], sorted(os.listdir(WORK)))
         return
 
-    recorded = rgb(d.lossless)
-    where = {}
-    for i, frame in enumerate(recorded):
-        where.setdefault(hashlib.sha256(frame).digest(), i)
-    note("%d pictures recorded, %d of them different, %.1f MB" % (len(recorded), len(where), os.path.getsize(d.lossless) / 1e6))
-    at = []
-    for name, path in d.taken:
-        still = rgb(path)[0]
-        i = where.get(hashlib.sha256(still).digest())
-        near = "" if i is not None else "the nearest differs by %d of 255" % min(max(abs(a - b) for a, b in zip(still[::101], f[::101])) for f in recorded)
-        check("%s is byte for byte a picture of the recording" % name, i is not None, "picture %d" % i if i is not None else near)
-        at.append(i)
-    known = [i for i in at if i is not None]
-    check("the stills are in the order they were taken", known == sorted(known) and len(set(known)) >= 12, known)
-    check("the picture of noise goes through the show unchanged", hashlib.sha256(noise).digest() in where)
+    compare(d.lossless, d.taken, noise)
     want = {"cICP": bytes([1, 13, 0, 1]), "sRGB": b"\0", "gAMA": struct.pack(">I", 45455)}
     said = [dict(chunks(path)) for _, path in d.taken]
     check("every still names its colours: BT.709 primaries, the sRGB curve, RGB, whole range", all(c.get(k) == v for c in said for k, v in want.items()), {k: said[0].get(k) for k in want})
@@ -172,11 +214,12 @@ def main():
     check("and the recording names the same", probe == dict(codec_name="ffv1", pix_fmt="bgr0", color_range="pc", color_space="gbr", color_transfer="iec61966-2-1", color_primaries="bt709"), probe)
 
 
-try:
-    main()
-finally:
-    for d in show.DAEMONS:
-        if d.p.poll() is None:
-            d.p.kill()
-print("FAIL %d check(s): %s" % (len(show.FAILED), "; ".join(show.FAILED)) if show.FAILED else "PASS still_daemon")
-sys.exit(bool(show.FAILED))
+if __name__ == "__main__":
+    try:
+        main()
+    finally:
+        for d in show.DAEMONS:
+            if d.p.poll() is None:
+                d.p.kill()
+    print("FAIL %d check(s): %s" % (len(show.FAILED), "; ".join(show.FAILED)) if show.FAILED else "PASS still_daemon")
+    sys.exit(bool(show.FAILED))

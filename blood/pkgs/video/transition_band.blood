@@ -38,18 +38,16 @@ priv fn tap_floor(x: f64) -> i64 {
 }
 
 @inline @budget(max_heap_allocs: 0)
-priv fn Taps.set(mut t: Taps, k: u64, f: TapFrame, u: f64, v: f64, seam: TexelSeam) {
-    let raw_u = u * 256.0
-    let raw_v = v * 256.0
-    if !(raw_u >= -256.0 && raw_u < f.width.to_f64() * 256.0 && raw_v >= -256.0 && raw_v < f.height.to_f64() * 256.0) {
+priv fn Taps.set(mut t: Taps, k: u64, f: TapFrame, u: u32, v: u32, seam: TexelSeam) {
+    let ui = u.cast_signed().to_i64()
+    let vi = v.cast_signed().to_i64()
+    if ui < -256 || vi < -256 {
         t.a[k] = 0
         t.b[k] = 0
         t.c[k] = 0
         t.d[k] = 0
         return
     }
-    let ui = tap_floor(raw_u)
-    let vi = tap_floor(raw_v)
     let x = ui >> 8
     let y = vi >> 8
     t.fx[k] = (ui & 255).to_i32()
@@ -102,70 +100,92 @@ priv fn tap_over(s: simd<i32, 8>, d: simd<i32, 8>, rest: simd<i32, 8>) -> simd<i
 
 /// What one shape needs to know, the same for every row.
 pub struct GeometricPlan {
-    priv shape: TransitionShape
+    priv kind: Projection
+    priv width: u64
     priv g: TransitionGeometry
-    priv front: FlyFace
-    priv right: FlyFace
-    priv numerator: u32
-    priv denominator: u32
+    priv columns: Vec<ProjectionColumn>
 }
 
-/// None for the shapes that move whole pixels, and at both ends.
+/// None at either endpoint, outside the supported canvas, or when a
+/// transition can simply copy whole pixels.
 pub fn GeometricPlan.new(shape: TransitionShape, width: u32, numerator: u32, denominator: u32) -> Option<GeometricPlan> {
-    let slanted = shape is .Fly | .FlyRotate | .Cube | .CubeZoom | .CrossZoom
-    if !slanted || numerator == 0 || numerator >= denominator { return .None }
+    if width == 0 || width > 16_384 || numerator == 0 || numerator >= denominator { return .None }
+    let kind: Projection = match shape {
+        .Fly => .Fly
+        .FlyRotate => .FlyRotate
+        .CrossZoom => .CrossZoom { numerator, denominator }
+        .Cube | .CubeZoom => .Cube
+        _ => return .None
+    }
     let g = TransitionGeometry.new(shape, width, numerator, denominator)
-    let half = width.to_f64() / 2.0
-    .Some(GeometricPlan {
-        shape, g, numerator, denominator,
-        front: FlyFace.new(-half * g.sin, g.depth - half * g.cos, g.cos, -g.sin, -g.sin, -g.cos, g.camera),
-        right: FlyFace.new(half * g.cos, g.depth - half * g.sin, g.sin, g.cos, g.cos, -g.sin, g.camera),
-    })
+    .Some(GeometricPlan { kind, width: width.to_u64(), g, columns: projection_columns(kind, g, width.to_u64()) })
+}
+
+pub fn GeometricPlan.projection(p: GeometricPlan) -> Projection { p.kind }
+
+pub fn GeometricPlan.fits(p: GeometricPlan, width: u64, height: u64) -> bool {
+    p.width == width && height > 0 && height <= 16_384
+}
+
+/// The invariant part of the sample map, once per frame.
+pub fn GeometricPlan.project_header(p: GeometricPlan, height: u64, mut header: [u8]) {
+    if !p.fits(p.width, height) { return }
+    let (head, _) = p.kind.layout(p.width, height)
+    if header.len() == head { projection_start(p.kind, p.g, p.columns, p.width, height, mut header) }
+}
+
+/// Whole coordinate lines from `row` on, for a projection with a nonzero stride.
+pub fn GeometricPlan.project_band(p: GeometricPlan, height: u64, row: u64, mut out: [u8]) {
+    if !p.fits(p.width, height) || row >= height { return }
+    projection_rows(p.kind, p.g, p.columns, p.width, height, row, mut out)
 }
 
 /// Whole rows from `row` on. Both pictures are packed premultiplied RGBA8.
 @budget(max_heap_allocs: 0)
 pub fn GeometricPlan.band(p: GeometricPlan, from: [u8], to: [u8], width: u64, height: u64, row: u64, mut out: [u8]) {
+    if !p.fits(width, height) || row >= height || out.len() % (width * 4) != 0 ||
+        out.len() > (height - row) * width * 4 || from.len() != width * height * 4 || to.len() != from.len() { return }
     let f = TapFrame { data: from, width: width.to_i64(), height: height.to_i64() }
     let t = TapFrame { data: to, width: width.to_i64(), height: height.to_i64() }
     let one = no_taps()
     let two = no_taps()
     for k in 0..out.len() / (width * 4) {
+        let line = project_line(p.kind, p.g, row + k, height)
         let x: u64 = 0
         while x < width {
             let count = std.num.min(width - x, 8)
             let at = (k * width + x) * 4
-            let words = p.eight(f, t, x, row + k, count, mut one, mut two)
-            for n in 0..count { std.bytes.store_u32_le_slice(mut out, at + n * 4, words[n].cast_unsigned()) }
+            let words = p.eight(f, t, line, x, row + k, count, mut one, mut two)
+            if count == 8 { std.simd.i32x8.from_array(words).store(mut out, at) }
+            else { for n in 0..count { std.bytes.store_u32_le_slice(mut out, at + n * 4, words[n].cast_unsigned()) } }
             x += 8
         }
     }
 }
 
 @budget(max_heap_allocs: 0)
-priv fn GeometricPlan.eight(p: GeometricPlan, from: TapFrame, to: TapFrame, x: u64, y: u64, count: u64, mut one: Taps, mut two: Taps) -> [i32; 8] {
-    let half_w = from.width.to_f64() / 2.0
-    let center_x = (from.width - 1).to_f64() / 2.0
-    let center_y = (from.height - 1).to_f64() / 2.0
-    let screen_y = y.to_f64() + 0.5 - from.height.to_f64() / 2.0
-    let g = p.g
-    if p.shape == .CrossZoom {
+priv fn GeometricPlan.eight(p: GeometricPlan, from: TapFrame, to: TapFrame, line: ProjectionLine, x: u64, y: u64, count: u64, mut one: Taps, mut two: Taps) -> [i32; 8] {
+    let height = from.height.to_u64()
+    let width = from.width.to_u64()
+    if p.kind is .CrossZoom { numerator, denominator } {
         for n in 0..count {
-            let screen_x = (x + n).to_f64() + 0.5 - half_w
-            one.set(n, from, screen_x / g.scale + center_x, screen_y / g.scale + center_y, .None)
-            two.set(n, to, screen_x / g.second_scale + center_x, screen_y / g.second_scale + center_y, .None)
+            let col = p.columns[x + n]
+            one.set(n, from, col.u, line.v, .None)
+            two.set(n, to, col.second, line.second, .None)
         }
         let a = one.mixed()
         let b = two.mixed()
-        return TapMix { r: p.crossed(a.r, b.r), g: p.crossed(a.g, b.g), b: p.crossed(a.b, b.b), a: p.crossed(a.a, b.a) }.packed()
+        return TapMix {
+            r: crossed(numerator, denominator, a.r, b.r), g: crossed(numerator, denominator, a.g, b.g),
+            b: crossed(numerator, denominator, a.b, b.b), a: crossed(numerator, denominator, a.a, b.a),
+        }.packed()
     }
-    if p.shape == .Fly || p.shape == .FlyRotate {
+    if p.kind == .Fly || p.kind == .FlyRotate {
         let under = [0i32; 8]
         for n in 0..count {
-            let dx = (x + n).to_f64() + 0.5 - half_w - g.offset_x
-            let a = (g.cos * dx + g.sin * screen_y) / g.scale
-            let b = (g.cos * screen_y - g.sin * dx) / g.scale
-            one.set(n, to, a + center_x, b + center_y, .None)
+            let (u, v) = if p.kind == .Fly { (p.columns[x + n].u, line.v) }
+                else { rotate_point(p.g, line, x + n, width, height) }
+            one.set(n, to, u, v, .None)
             under[n] = tap_word(from, (x + n).to_i64(), y.to_i64(), .None)
         }
         let s = one.mixed()
@@ -178,15 +198,13 @@ priv fn GeometricPlan.eight(p: GeometricPlan, from: TapFrame, to: TapFrame, x: u
         }.packed()
     }
     for n in 0..count {
-        let screen_x = (x + n).to_f64() + 0.5 - half_w
-        match (p.front.hit(screen_x, screen_y), p.right.hit(screen_x, screen_y)) {
-            (.Some(f), .Some(r)) => {
-                if f.0 < half_w { one.set(n, from, f.0 + center_x, f.1 + center_y, .Right) } else { one.set(n, to, r.0 + center_x, r.1 + center_y, .Left) }
-            }
-            (.Some(f), .None) => one.set(n, from, f.0 + center_x, f.1 + center_y, .None)
-            (.None, .Some(r)) => one.set(n, to, r.0 + center_x, r.1 + center_y, .None)
-            // Outside of everything.
-            (.None, .None) => one.set(n, from, -9.0, -9.0, .None)
+        let col = p.columns[x + n]
+        let v = cube_y(col, line, height)
+        match col.second {
+            0 => one.set(n, from, col.u, v, .None)
+            1 => one.set(n, to, col.u, v, .None)
+            2 => one.set(n, from, col.u, v, .Right)
+            _ => one.set(n, to, col.u, v, .Left)
         }
     }
     one.mixed().packed()
@@ -195,15 +213,15 @@ priv fn GeometricPlan.eight(p: GeometricPlan, from: TapFrame, to: TapFrame, x: u
 /// `crossfade_channel`. In `f64` the quotient is off by less than a tenth of
 /// the step between two of them for any length a transition can have.
 @inline @overflow(wrap) @budget(max_heap_allocs: 0)
-priv fn GeometricPlan.crossed(p: GeometricPlan, a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> {
-    let d = p.denominator.to_i32()
-    if p.denominator > 1_000_000 {
+priv fn crossed(numerator: u32, denominator: u32, a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> {
+    let d = denominator.to_i32()
+    if denominator > 1_000_000 {
         let (x, y) = (a.to_array(), b.to_array())
         let out = [0i32; 8]
-        for n in 0..8u64 { out[n] = crossfade_channel(x[n].to_u8(), y[n].to_u8(), p.numerator, p.denominator).to_i32() }
+        for n in 0..8u64 { out[n] = crossfade_channel(x[n].to_u8(), y[n].to_u8(), numerator, denominator).to_i32() }
         return std.simd.i32x8.from_array(out)
     }
-    let v = (a * tap_all(d - p.numerator.to_i32()) + b * tap_all(p.numerator.to_i32()) + tap_all(d / 2)).to_array()
+    let v = (a * tap_all(d - numerator.to_i32()) + b * tap_all(numerator.to_i32()) + tap_all(d / 2)).to_array()
     let per = 1.0f64 / d.to_f64()
     let up = 0.1f64 / d.to_f64()
     let out = [0i32; 8]

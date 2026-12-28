@@ -158,7 +158,7 @@ priv fn hold_light(
     float_room(run, c)?
     if is_alias(row) { return float_alias(mut cache, mut run, c, show, project, sources, row, source, 0)? }
     if bus_feed(row) is .Some(feed) { return bus_light(run, cache.mixes.buses, c, feed)? }
-    if float_provided(sources, row.id)? is .Some(k) {
+    if provided_index(sources, row.id)? is .Some(k) {
         return float_decode(run, sources[k].frame, .None, c.width, c.height, false)?
     }
     let .Scene { scene } = row.source else { fail VideoError.ProviderRequired(row.id.value) }
@@ -170,7 +170,7 @@ priv fn hold_image(
     sources: [freemix.render.SourceFrame], row: freemix.engine.ShowInput, source: u64, light: bool,
 ) -> HeldImage needs { Bands } fails { VideoError } {
     if light && !is_alias(row) && kept_frame(sources, row.id, project.settings.video.dims) is .Some(k) {
-        if float_provided(sources, row.id)? is .Some(_) { return .Codes(sources[k].frame.clone()) }
+        if provided_index(sources, row.id)? is .Some(_) { return .Codes(sources[k].frame.clone()) }
     }
     if light {
         match (try hold_light(mut cache, show, project, sources, row, source)) {

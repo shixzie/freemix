@@ -44,3 +44,15 @@ priv fn studio_own(tag: str) -> freemix.catalog.CatalogSpeech {
 priv fn studio_speech(f: GuideFiles, language: freemix.ui.GuideLanguage = .En) -> freemix.catalog.CatalogSpeech {
     if f.at is .Some(at) { freemix.catalog.catalog_speech(f.files[at], "studio") } else { studio_own(if language == .Es { "es" } else { "en" }) }
 }
+
+/// Speak a row in one language. Translate the action and state separately
+/// so a name like "Preview / Program" can never be split or translated.
+priv fn spoken_row(action: freemix.ui.GuideText, name: str, state: str, chosen: bool, lang: freemix.ui.GuideLanguage) -> str needs { StudioWords } {
+    let text = "${StudioWords.say(action.pick(lang))} ${name}"
+    if !state.is_empty() { text.push(", ${StudioWords.say(state)}") }
+    if chosen {
+        text.push(", ")
+        text.push(StudioWords.say(vs_say("selected / elegido", lang)))
+    }
+    text
+}

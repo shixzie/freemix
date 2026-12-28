@@ -168,3 +168,31 @@ test "float motion: bad progress, other shapes and oversized work are refused by
         assert (try fl_draw(show, project, [], .Program, FloatOptions {})) is .Err(.UnsupportedTransition(.Stinger { .. }))
     }
 }
+
+test "GPU linear moves: on-air moves share CPU fallback, skip endpoints and leave turns on the row workers" {
+    let (show, project) = mv_show()
+    let sources = [mv_tiles(2, 8, false), mv_tiles(3, 5, false)]
+    let a = freemix.switcher.MixSource.Input(freemix.switcher.input(2))
+    let b = freemix.switcher.MixSource.Input(freemix.switcher.input(3))
+    for enabled in [false, true] {
+        provide { freemix.metal.MetalSys, freemix.metal.MetalCompositor.Auto(enabled, freemix.metal.MetalConfig {}),
+            Bands.Inline, Bands.Accelerated } {
+            let hits: u64 = 0
+            for kind in [freemix.switcher.TransitionKind.Fly, .CrossZoom, .FlyRotate, .Cube, .CubeZoom] {
+                let run = freemix.switcher.TransitionRun.for_mix(kind, a, b, 30)
+                for step in [0u32, 11, 27] {
+                    run.elapsed_frames = step
+                    show.switcher.mixes[0].transition = .Some(run)
+                    let cpu = render_light(mut Cache.new(), show, project, sources, .Program, W, H, FloatOptions {})?
+                    let out = render_light_on(mut Cache.new(), show, project, sources, .Program, W, H, FloatOptions {})?
+                    let gpu = enabled && std.os.target() is .MacOs && step > 0 && (kind == .Fly || kind == .CrossZoom)
+                    if gpu {
+                        hits += 1
+                        for i in 0..cpu.data.len() { assert (cpu.data[i] - out.data[i]).abs() <= 0.000001 }
+                    } else { assert cpu.data == out.data }
+                    assert freemix.metal.MetalCompositor.stats().light_scales == hits
+                }
+            }
+        }
+    }
+}

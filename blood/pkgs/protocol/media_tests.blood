@@ -55,3 +55,22 @@ test "media: transport and settings commands round-trip and refuse bad bounds" {
     ]
     for payload in bad { assert (try CommandMessage.validate(media_command(payload))).is_err() }
 }
+
+test "media: a growing file policy is explicit, bounded and tied to the expected revision" {
+    let input = WireInputId { value: 5 }
+    let patch = MediaSettingsPatch { growth: .Some(WireMediaGrowth.follow(8, 4)?) }
+    let cmd = media_command(.ConfigureMedia { input, patch })
+    assert (try cmd.validate()) is .Err(.InvalidField { field: "expected_revision", .. })
+    cmd.expected_revision = .Some(7)
+    let line = encode_client_line(.Command(cmd.clone()))?
+    assert line.contains(r#""growth":{"Growing":{"live_edge_offset_frames":8,"idle_completion_refreshes":4}}"#)
+    assert decode_client_line(line)? == .Command(cmd.clone())
+    for bad in ["0", "601"] {
+        assert (try decode_client_line(line.replace("frames\":8", "frames\":${bad}"))).is_err()
+    }
+    assert (try decode_client_line(line.replace("refreshes\":4", "refreshes\":100001"))).is_err()
+    for growth in [WireMediaGrowth.Fixed, WireMediaGrowth.follow(1, 0)?, WireMediaGrowth.follow(600, 100_000)?] {
+        cmd.payload = .ConfigureMedia { input, patch: MediaSettingsPatch { growth: .Some(growth) } }
+        assert decode_client_line(encode_client_line(.Command(cmd.clone()))?)? == .Command(cmd.clone())
+    }
+}

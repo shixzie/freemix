@@ -13,6 +13,7 @@ priv const USAGE: str = "usage: freemix-desktop nodes
        freemix-desktop x11 DISPLAY (root|WINDOW) WxH FPS (cursor|bare) X,Y,W,H
        freemix-desktop keys (x11 DISPLAY | portal) KEY[=MEANING]...
        freemix-desktop freemix-device-bridge VERSION
+       freemix-desktop gpio PORT CHIP_NUMBER EXACT_LABEL LINE...  (Linux, active-high indicator lamps, local OSC)
        freemix-desktop priority
        freemix-desktop --version"
 
@@ -186,6 +187,13 @@ pub fn main() -> u8 needs { std.sys.Host } {
     if args.is_empty() { std.sys.Stdio.eprintln(USAGE); return 2 }
     if args.len() == 1 && args[0] == "--version" {
         return freemix.install.tell_version("freemix-desktop", [("desktop-bridge", "${freemix.io.BRIDGE_VERSION}")])
+    }
+    if args[0] == "gpio" {
+        let .Some(receiver) = lamp_receiver(args[1..]) else { std.sys.Stdio.eprintln(USAGE); return 2 }
+        if !(std.os.target() is .Linux) { std.sys.Stdio.eprintln("gpio needs Linux GPIO v2"); return 7 }
+        return provide { freemix.devices.LinuxDeviceSys, std.os.Libc, freemix.devices.GpioLamps.Linux } {
+            lamp_run(mut receiver)
+        }
     }
     provide { freemix.devices.PipewireSys, std.os.Libc, std.sys.Unix.Live, std.sys.FsSys, std.tasks.PoolTasks } {
         let result: Result<(), Ending> = .Err(.Unsupported)

@@ -15,7 +15,14 @@ pub fn ReplaySession.order_deck(s: ReplaySession, core: freemix.control.ControlC
             let .Some(deck) = motion_deck(show, input.value) else { return .Refused }
             .MarkIn { deck }
         }
-        .ClearMarks => .ClearMarks
+        .ClearMarks => .ClearMarks,
+        .Sound { camera } => {
+            if caller.web || caller.principal_id == 0 || caller.session_id == 0 || deck_ids(show).is_empty() { return .Refused }
+            if camera is .Some(input) {
+                if !show.replay_settings.sources.contains(freemix.types.InputId { value: input.value }) { return .Refused }
+                .Sound { camera: .Some(freemix.replay.CameraId { value: input.value }) }
+            } else { .Sound { camera: .None } }
+        }
     }
     match (try ReplayDesk.submit(action)) {
         .Ok(ticket) => .Started(ticket)

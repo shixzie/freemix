@@ -1,6 +1,7 @@
 """Smoke test of pairing and the operator pages in a real Chromium."""
 import time
 from web_cdp import check, server, story, wait
+from web_guides import project_guides
 
 
 def run(browser, held):
@@ -26,6 +27,7 @@ def run(browser, held):
     check("a used code is refused in words", True)
     second.clean("used code", faults=True)
 
+    project_guides(page, probe)
     print("the primary action")
     before = probe.ask("state")
     check("Camera 1 is on Program", before["program"] == 1 and before["preview"] == 2)

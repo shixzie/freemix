@@ -1,0 +1,107 @@
+namespace freemixd_main
+
+/// This encoder takes every tick, but when the red channel is 1 it repeats
+/// the preceding picture instead. The camera and its status still advance.
+priv layer RepeatCamera: freemix.live_sink.Sinks needs { freemix.live_sink.Sinks } {
+    fn push(handle: freemix.live_sink.SinkHandle, rgba: [u8], master: [f32]) -> freemix.live_sink.PushOutcome
+        fails { freemix.live_sink.SinkError } {
+        if rgba[0] != 1 { return freemix.live_sink.Sinks.push(handle, rgba, master)? }
+        let answer = freemix.live_sink.Sinks.push(handle, iso_picture(16, 0).data, master)?
+        if answer == .Queued { .Repeated } else { answer }
+    }
+    ..
+}
+
+priv fn marked_port() -> Vec<freemix.io.BridgeCaps> {
+    [freemix.io.bridge_sim_port("SN-SECRET/in1", .Capture,
+        [freemix.io.BridgeMode { width: 16, height: 16, rate: freemix.types.FPS_30 }])]
+}
+
+test "camera timecode: delayed pixels supply the device report and only the picture taken by ISO supplies the file" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, BridgePipes(marked_port()),
+        IsoCalls(false, 100), IsoSpace(.Some(SPACE_FLOOR * 8)) } { provide { RepeatCamera } {
+        std.sys.Fs.make_dir_all("/iso")?
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[0].id
+        let grants = port_args([("--device-input", "${id.value}=sim/SN-SECRET/in1,16x16@30:rgba:timecode")])?
+        let desk = port_desk(grants, show, p)?
+        pump_device_ports(mut desk, 0)
+        let launch = IsoLaunch { grants: [IsoGrant { input: id.value, path: "/iso/wide.mp4" }] }
+        let iso = IsoDesk { plans: plan_iso(p, iso_config(p), launch, [], IsoReserved {})?, requested: true }
+        let session = SessionDesk {}
+        let log = freemix.record.SessionLog.begin("camera", 1000, 0, 0, 30, 1) ?? fail MediaError { message: "clock" }
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let blocks: Vec<freemix.live_audio.SourceBlock> = []
+        show.inputs[0].video_delay_frames = 2
+        for n in 0..8 {
+            show.current_frame = 1000 + n
+            if n != 5 { BridgeRig.tick(1) }
+            pump_device_ports(mut desk, n * 33)
+            device_ports_tick(mut desk, show, p, mut frames, mut blocks, 1600, n * 33)
+            feed_iso(mut iso, show, p, frames, blocks, 1600)
+            device_picture_marks(mut desk, mut frames)
+            note_iso(mut session, mut log, iso, show)
+            let row = describe_device_ports(desk)[0].clone()
+            assert !std.json.encode(row).contains("SECRET")
+            if n < 2 || n == 7 {
+                assert row.source_timecode.is_none() && !std.json.encode(row).contains("source_timecode")
+            } else {
+                assert port_red(frames, id) == (n - 2).to_i64() && frames[0].frame.capture_timecode.is_none()
+                let label = freemix.types.Timecode.from_frames(n - 2, freemix.types.FPS_30, false)?
+                assert row.source_timecode == .Some(freemix.record.SourceTimecode { label: label.format(), fps_num: 30, fps_den: 1 })
+            }
+        }
+        // The fake sink has no disk worker. Confirm these eight frames explicitly.
+        log.show(0)
+        log.found(0, [freemix.record.SessionPiece { path: "/iso/wide.mp4", frames: .Some(8) }], true, true)
+        let m = log.manifest("/iso", true)
+        freemix.record.check_session(m)?
+        let runs = m.files[0].source_timecodes
+        assert runs.len() == 2 && runs[0].start == 2 && runs[0].end == 3 && runs[0].timecode.label == "00:00:00:00"
+        assert runs[1].start == 4 && runs[1].end == 7 && runs[1].timecode.label == "00:00:00:02"
+        stop_iso(mut iso, 400)
+        assert !poll_iso(mut iso, 400) && close_device_ports(mut desk)
+    } }
+}
+
+test "camera timecode: the chosen queued picture wins and loss between show ticks flushes delayed metadata" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, BridgePipes(marked_port()) } {
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[0].id
+        let grants = port_args([("--device-input", "${id.value}=sim/SN-SECRET/in1,16x16@30:rgba:timecode")])?
+        let desk = port_desk(grants, show, p)?
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let audio: Vec<freemix.live_audio.SourceBlock> = []
+        pump_device_ports(mut desk, 0)
+        for n in 0..12 {
+            BridgeRig.tick(1)
+            pump_device_ports(mut desk, n + 1)
+        }
+        device_ports_tick(mut desk, show, p, mut frames, mut audio, 1600, 40)
+        device_picture_marks(mut desk, mut frames)
+        assert port_red(frames, id) == 11
+        let report = describe_device_ports(desk)[0].clone()
+        assert report.device.lost == 11
+        assert std.json.encode(report.source_timecode) == "{\"label\":\"00:00:00:11\",\"fps_num\":30,\"fps_den\":1}"
+        show.inputs[0].video_delay_frames = 2
+        show.current_frame += 1
+        BridgeRig.tick(1)
+        pump_device_ports(mut desk, 70)
+        device_ports_tick(mut desk, show, p, mut frames, mut audio, 1600, 70)
+        device_picture_marks(mut desk, mut frames)
+        assert desk.inputs[0].pending.len() == 1 && describe_device_ports(desk)[0].source_timecode.is_none()
+        BridgeRig.signal(1, false)
+        BridgeRig.tick(1)
+        pump_device_ports(mut desk, 80)
+        BridgeRig.signal(1, true)
+        BridgeRig.tick(1)
+        pump_device_ports(mut desk, 90)
+        show.current_frame += 2
+        device_ports_tick(mut desk, show, p, mut frames, mut audio, 1600, 100)
+        device_picture_marks(mut desk, mut frames)
+        assert port_red(frames, id) == 11 && describe_device_ports(desk)[0].source_timecode.is_none()
+        assert close_device_ports(mut desk)
+    }
+}

@@ -1,0 +1,80 @@
+namespace freemixd_main
+
+// Reuse the surface driver's single connection, with independent grants
+// for SMPTE labels and musical transport.
+priv fn midi_clock_send(d: MidiDriver, grant: Option<str>, bytes: [u8]) -> bool needs { MidiSystem } {
+    if bytes.is_empty() || bytes.len > MIDI_SEND_BYTES { return false }
+    let .Some(name) = grant else { return false }
+    for slot in d.slots {
+        if slot.name != name || slot.generation.is_none() { continue }
+        let .Some(destination) = slot.destination else { return false }
+        return MidiSystem.send(destination, bytes)
+    }
+    false
+}
+
+priv fn take_tempo_messages(mut d: MidiDriver, now: u64) -> (bool, bool, Vec<MidiEvent>) needs { MidiSystem } {
+    if d.tempo.is_none() { return (false, false, []) }
+    if !d.system && midi_system_on(mut d) { d.slots = midi_timecode_slots(d, []) }
+    midi_turn(mut d, now)
+    let failed = std.mem.replace(mut d.tempo_failed, false)
+    let overrun = std.mem.replace(mut d.tempo_overrun, false)
+    let previous = d.tempo_generation.take()
+    for slot in d.slots {
+        if !slot.tempo { continue }
+        let .Some(generation) = slot.generation else { continue }
+        d.tempo_generation = .Some(generation)
+        // One turn can both disconnect and reconnect a device. Report
+        // that edge first and keep its new messages until the next poll.
+        if previous is .Some(old) && old != generation { return (false, false, []) }
+        let output = slot.destination.is_some() && !failed
+        if overrun { return (false, output, []) }
+        let current = midi_slot_tag(slot, generation)
+        let pulses = std.mem.replace<Vec<MidiEvent>>(mut d.pulses, [])
+        pulses.retain { item => item is .Short { tag, .. } && tag == current }
+        return (slot.source.is_some(), output, move pulses)
+    }
+    d.pulses.clear()
+    (false, false, [])
+}
+
+priv fn tempo_pulse(event: MidiEvent) -> Option<freemix.tempo.MidiPulse> {
+    let .Short { count, first, second, third, .. } = event else { return .None }
+    if first == 0xF2 && count == 3 && second < 128 && third < 128 {
+        return .Some(.Position { sixteenths: second.to_u32() + 128 * third.to_u32() })
+    }
+    if count != 1 { return .None }
+    match freemix.automation.MidiRealTime.from_status(first) {
+        .Some(.TimingClock) => .Some(.Clock),
+        .Some(.Start) => .Some(.Start),
+        .Some(.Continue) => .Some(.Continue),
+        .Some(.Stop) => .Some(.Stop),
+        _ => .None,
+    }
+}
+
+priv fn tempo_bytes(pulse: freemix.tempo.MidiPulse) -> Vec<u8> {
+    let message: freemix.automation.MidiMessage = match pulse {
+        .Clock => .RealTime { kind: .TimingClock },
+        .Start => .RealTime { kind: .Start },
+        .Stop => .RealTime { kind: .Stop },
+        .Continue => .RealTime { kind: .Continue },
+        .Position { sixteenths } => .SongPosition { value: sixteenths.to_u16() },
+    }
+    // Stop the external transport if a position cannot be encoded.
+    message.encode() catch { _ => [freemix.automation.MidiRealTime.Stop.status()] }
+}
+
+priv fn tempo_midi_input(mut show: freemix.engine.ShowState, input: bool, output: bool, events: [MidiEvent], now_ms: u64) {
+    let .Some(t) = show.tempo.take() else { return }
+    t.connected(if t.setup.follow_midi { input } else { t.setup.send_midi && output })
+    if t.setup.follow_midi && input {
+        for row in events { if tempo_pulse(row) is .Some(pulse) { t.receive(pulse, now_ms) } }
+    }
+    show.tempo = .Some(move t)
+}
+
+priv fn tempo_midi_output(show: freemix.engine.ShowState, mut sender: freemix.tempo.MidiSender, active: bool, now_ms: u64) -> Vec<Vec<u8>> {
+    let due = if active && show.tempo is .Some(t) { sender.due(t, now_ms) } else { sender.end() }
+    due.map { p => tempo_bytes(p) }
+}

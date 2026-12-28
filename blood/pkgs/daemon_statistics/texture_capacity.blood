@@ -1,0 +1,110 @@
+namespace freemix.daemon_statistics
+
+// One bit per independent decoder. The caller keeps the numbering stable
+// across draws, resetting the meter on a source, route or format change.
+// Of exactly 120 frames the second slowest is the nearest-rank p99.
+pub const TEXTURE_WINDOW: u64 = 120
+priv const TEXTURE_AGE_NS: u64 = 30_000_000_000
+
+@derive(Copy, Eq, Show)
+pub struct TextureReading {
+    pub layers: u64 = 0
+    pub frames: u64 = 0
+    pub sustained: u64 = 0
+    pub work_p99_ns: u64 = 0
+    pub marginal_ns: u64 = 0
+    pub estimate: u64 = 0
+}
+
+@derive(Copy)
+priv struct TextureRun {
+    mask: u64 = 0
+    at_ns: u64 = 0
+    p99_ns: u64 = 0
+}
+
+pub struct TextureMeter {
+    readers: u64 = 0
+    budget_ns: u64 = 0
+    last_ns: Option<u64> = .None
+    active: TextureRun = TextureRun {}
+    frames: u64 = 0
+    peak_ns: u64 = 0
+    latest: TextureRun = TextureRun {}
+    previous: TextureRun = TextureRun {}
+}
+
+pub fn TextureMeter.new() -> TextureMeter { TextureMeter {} }
+
+priv fn layer_count(bits: u64) -> u64 {
+    let left = bits
+    let n = 0u64
+    while left != 0 {
+        left &= left - 1
+        n += 1
+    }
+    n
+}
+
+/// An idle draw (mask zero) breaks the run but keeps the rehearsal briefly
+/// available. Failed deliveries, catch-up and skipped wakes supply zero work.
+pub fn TextureMeter.sample(mut m: TextureMeter, now_ns: u64, work_ns: u64, budget_ns: u64, mask: u64, readers: u64) {
+    if readers == 0 || readers > 64 || (readers < 64 && (mask >> readers.to_u32()) != 0) || work_ns == 0 || work_ns > budget_ns {
+        m = TextureMeter {}
+        return
+    }
+    if readers != m.readers || budget_ns != m.budget_ns ||
+        (m.last_ns is .Some(t) && (now_ns <= t || now_ns - t > budget_ns.saturating_mul(2))) {
+        m = TextureMeter { readers, budget_ns }
+    }
+    m.last_ns = .Some(now_ns)
+    if m.active.mask != mask || m.frames == TEXTURE_WINDOW {
+        m.active = TextureRun { mask }
+        m.frames = 0
+        m.peak_ns = 0
+    }
+    if mask == 0 { return }
+    m.frames += 1
+    m.active.p99_ns = std.num.max(m.active.p99_ns, std.num.min(m.peak_ns, work_ns))
+    m.peak_ns = std.num.max(m.peak_ns, work_ns)
+    if m.frames < TEXTURE_WINDOW { return }
+    m.active.at_ns = now_ns
+    if m.latest.mask != mask { m.previous = m.latest }
+    m.latest = m.active
+}
+
+priv fn texture_ceil(n: u64, each: u64) -> u64 { 1 + (n - 1) / each }
+
+/// The spare reader must have kept up throughout both runs. Adding a layer
+/// has to fit even at the larger of the measured marginal and average cost,
+/// with a fifth of the frame left. Never extrapolate beyond the next layer.
+priv fn predict_layer(mut out: TextureReading, low: TextureRun, high: TextureRun, readers: u64, budget_ns: u64) {
+    if low.mask == 0 || (low.mask & high.mask) != low.mask || high.p99_ns <= low.p99_ns || readers <= out.sustained { return }
+    let added = out.sustained.saturating_sub(layer_count(low.mask))
+    if added == 0 { return }
+    let marginal = texture_ceil(high.p99_ns - low.p99_ns, added)
+    let step = std.num.max(marginal, texture_ceil(high.p99_ns, out.sustained))
+    if high.p99_ns.saturating_add(step) <= budget_ns - texture_ceil(budget_ns, 5) {
+        out.marginal_ns = marginal
+        out.estimate = out.sustained + 1
+    }
+}
+
+pub fn TextureMeter.reading(m: TextureMeter) -> TextureReading {
+    let out = TextureReading { layers: layer_count(m.active.mask), frames: m.frames }
+    let .Some(now) = m.last_ns else { return out }
+    if m.latest.mask == 0 || now - m.latest.at_ns > TEXTURE_AGE_NS { return out }
+    let high = m.latest
+    let low = m.previous
+    if now - low.at_ns > TEXTURE_AGE_NS { low = TextureRun {} }
+    if layer_count(low.mask) > layer_count(high.mask) {
+        high = low
+        low = m.latest
+    }
+    out.sustained = layer_count(high.mask)
+    out.work_p99_ns = high.p99_ns
+    if m.active.mask == 0 || m.active.mask == high.mask || m.active.mask == low.mask {
+        predict_layer(mut out, low, high, m.readers, m.budget_ns)
+    }
+    out
+}

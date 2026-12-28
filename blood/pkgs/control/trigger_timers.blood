@@ -1,0 +1,80 @@
+namespace freemix.control
+
+// A timer changes when a shortcut takes effect, not which chain caused it.
+// Keep the depth for just the running wait of a cue list and for each actual
+// script run. Neither an armed GO nor a later run of the same script inherits
+// it. These observations carry no rights and are never saved.
+priv struct TriggerTimers {
+    sending: u64 = 0
+    waits: Vec<(u64, u64)> = []
+    runs: Vec<(u64, u64)> = []
+}
+
+priv struct TriggerCause {
+    depth: u64 = 0
+    first_run: u64 = 0
+    controls: Option<freemix.engine.SpeakerControls> = .None
+}
+
+priv fn timer_depth(rows: [(u64, u64)], id: u64) -> u64 {
+    for row in rows { if row.0 == id { return row.1 } }
+    0
+}
+
+priv fn trigger_timer_depth(core: ControlCore, plan: ControlCommandPlan) -> u64 {
+    if plan.commands.is_empty() { return 0 }
+    match plan.commands[0] {
+        .RunScriptActions { run, .. } => timer_depth(core.trigger_timers.runs, run),
+        .CueControl { list, operation: .Advance, .. } => {
+            let show = freemix.engine.authority_show_view(core.engine)
+            let .Some(i) = show.cue_list_index(list) else { return 0 }
+            if !(show.cues[i].next_due() is .Some((_, .Wait))) { return 0 }
+            timer_depth(core.trigger_timers.waits, list)
+        },
+        _ => 0,
+    }
+}
+
+/// Read the old clock before committing. A slow append can land on a later
+/// frame, when the original shortcut is no longer on the call stack.
+priv fn trigger_cause(core: ControlCore, cmd: Submission, plan: ControlCommandPlan) -> TriggerCause {
+    if core.input_watch.is_off() { return TriggerCause {} }
+    let first_run = freemix.engine.authority_show_view(core.engine).next_run
+    if core.trigger_timers.sending > 0 { return TriggerCause { depth: core.trigger_timers.sending, first_run } }
+    if core.input_triggers.sent is .Some(sent) && sent.key == cmd.idempotency_key {
+        return TriggerCause { depth: sent.item.depth + 1, first_run }
+    }
+    let depth = trigger_timer_depth(core, plan)
+    if depth == 0 { return TriggerCause {} }
+    TriggerCause { depth, first_run, controls: .Some(trigger_speaker_controls(core)) }
+}
+
+priv fn keep_trigger_timers(mut timers: TriggerTimers, show: freemix.engine.ShowState, cause: TriggerCause,
+    events: [freemix.engine.EngineEvent]) {
+    for event in events {
+        if event is .ProjectReplaced { .. } { timers = TriggerTimers {}; return }
+        if event is .CueFired { list, .. } {
+            // A fresh GO replaces the old wait even at the very same frame.
+            timers.waits.retain { row => row.0 != list }
+            if cause.depth > 0 { timers.waits.push((list, cause.depth)) }
+        }
+    }
+    timers.waits.retain { row => show.cue_list_index(row.0) is .Some(i) && show.cues[i].state.pending.is_some() }
+    timers.runs.retain { row => show.script_run_index(row.0).is_some() }
+    if cause.depth > 0 {
+        for row in show.script_runs {
+            if row.run >= cause.first_run { timers.runs.push((row.run, cause.depth)) }
+        }
+    }
+}
+
+priv fn observe_trigger_commit(mut core: ControlCore, cause: TriggerCause, events: [freemix.engine.EngineEvent]) {
+    let show = freemix.engine.authority_show_view(core.engine)
+    keep_trigger_timers(mut core.trigger_timers, show, cause, events)
+    core.input_watch.observe(show, events, core.now_frame, cause.depth)
+    if cause.controls is .Some(before) && before != trigger_speaker_controls(core) {
+        let echo = core.input_triggers.echo
+        note_trigger_echo(mut echo, core, cause.depth, core.now_frame)
+        core.input_triggers.echo = echo
+    }
+}

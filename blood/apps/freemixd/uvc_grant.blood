@@ -1,0 +1,73 @@
+namespace freemixd_main
+
+// A second, separate permission for a camera already granted for capture.
+// No device enumeration, no adapter execution and no labels in errors.
+priv struct UvcPermit {
+    input: u64
+    node: u64
+    bus: str
+    card: Option<str>
+}
+
+priv fn uvc_refusal(message: str) -> freemix.daemon_arguments.ArgError {
+    freemix.daemon_arguments.ArgError { message: "--ptz-uvc ${message}" }
+}
+
+priv fn uvc_permission(grants: [freemix.ptz.PtzGrant], native: Option<freemix.daemon_arguments.DaemonConfig>)
+    fails { freemix.daemon_arguments.ArgError } {
+    for g in grants {
+        if !(g.endpoint is .Uvc(_)) { continue }
+        let .Some(c) = native else { fail uvc_refusal("requires --native-media") }
+        if !c.capture_inputs.contains(g.input) { fail uvc_refusal("also needs --allow-capture ${g.input}") }
+        if c.capture_inventory.is_some() || c.camera_helper.is_some() {
+            fail uvc_refusal("cannot be used with a diagnostic inventory or camera helper")
+        }
+    }
+}
+
+// Only lossless, non-ordinal bus names. The bridge replaces some
+// characters by underscores and numbers a second node on the same bus.
+priv fn uvc_bus(bus: str) -> bool {
+    if !bus.starts_with("usb-") || bus.len() <= 4 || bus.len() >= 32 { return false }
+    for b in std.bytes.of_str(bus) {
+        if b <= 32 || b > 126 || b == '/' || b == ',' || b == '=' || b == '#' || b == '@' || b == '_' { return false }
+    }
+    true
+}
+
+priv fn uvc_permit(p: freemix.model.Project, ports: freemix.devices.BridgeGrants, input: u64, node: u64)
+    -> UvcPermit fails { freemix.daemon_arguments.ArgError } {
+    let wrong = "needs a camera with a matching v4l2:BUS#CARD identity or UVC BUS/0 connector"
+    let .Some(row) = p.input(freemix.types.InputId { value: input }) else { fail uvc_refusal(wrong) }
+    let .Device { stable_key, .. } = row.kind else { fail uvc_refusal(wrong) }
+    let bus = ""
+    let card: Option<str> = .None
+    if !stable_key.is_empty() {
+        let .Some(key) = freemix.io.v4l2_key_parse(stable_key) else { fail uvc_refusal(wrong) }
+        if key.ordinal != 1 || key.card.len() >= 32 || freemix.io.v4l2_key_text_component(key.card) != key.card {
+            fail uvc_refusal(wrong)
+        }
+        bus = key.bus.clone()
+        card = .Some(key.card.clone())
+    }
+    for port in ports.grants {
+        if port.target != (.Input(input)) { continue }
+        if port.connector != "0" || (!bus.is_empty() && bus != port.device) { fail uvc_refusal(wrong) }
+        bus = port.device.clone()
+    }
+    if !uvc_bus(bus) { fail uvc_refusal(wrong) }
+    UvcPermit { input, node, bus, card }
+}
+
+priv fn uvc_permits(options: DaemonRuntimeOptions, p: freemix.model.Project, linux: bool)
+    -> Vec<UvcPermit> fails { freemix.daemon_arguments.ArgError } {
+    let out: Vec<UvcPermit> = []
+    for g in options.ptz {
+        let .Uvc(node) = g.endpoint else { continue }
+        if !linux { fail uvc_refusal("is available on Linux only") }
+        let permit = uvc_permit(p, options.device_ports, g.input, node)?
+        for old in out { if old.bus == permit.bus { fail uvc_refusal("requires a distinct USB bus identity per camera") } }
+        out.push(move permit)
+    }
+    move out
+}

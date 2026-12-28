@@ -1,0 +1,147 @@
+namespace freemix.live_video
+
+priv fn projected_pictures(width: u64, height: u64) -> (Vec<u8>, Vec<u8>) {
+    let from = noise_frame(7, width, height, false)
+    let to = noise_frame(8, width, height, false)
+    (move from.frame.data, move to.frame.data)
+}
+
+priv const TIMED_TRANSITIONS: [freemix.switcher.TransitionKind; 13] = [
+    .Fade, .AlphaFade, .Wipe, .VerticalWipe, .Slide, .VerticalSlide, .Zoom,
+    .Fly, .FlyRotate, .Cube, .CubeZoom, .CrossZoom, .Merge,
+]
+
+priv fn moving_inputs(width: u64, height: u64) -> (freemix.engine.ShowState, freemix.model.Project, Vec<freemix.render.SourceFrame>) {
+    let (show, project) = rig([])
+    project.settings.video.dims = freemix.types.VideoDimensions { width, height }
+    show.inputs[0].source = .Device { stable_key: "left" }
+    show.inputs[1].source = .Device { stable_key: "right" }
+    let sources = [noise_frame(1, width, height, true), noise_frame(2, width, height, true)].to_vec()
+    sources[0].frame.pts_ns = 42
+    sources[0].frame.keyframe = true
+    (move show, move project, move sources)
+}
+
+priv fn move_between(kind: freemix.switcher.TransitionKind, at: u32) -> freemix.switcher.TransitionRun {
+    let run = freemix.switcher.TransitionRun.for_mix(kind, .Input(freemix.switcher.input(1)), .Input(freemix.switcher.input(2)), 30)
+    run.elapsed_frames = at
+    run
+}
+
+test "projected transitions: Program matches for every timed choice with opaque or translucent inputs" {
+    provide { std.tasks.PoolTasks, freemix.metal.MetalSys, freemix.metal.MetalCompositor.Auto(true, freemix.metal.MetalConfig {}) } {
+        let (show, project, sources) = moving_inputs(83, 51)
+        let cpu = Cache.new()
+        let fast = Cache.new()
+        for alpha in [255u8, 127, 0] {
+            sources[0].frame.data[3] = alpha
+            for kind in TIMED_TRANSITIONS {
+                for at in [0u32, 1, 13, 15, 29, 30] {
+                    show.switcher.mixes[0].transition = .Some(move_between(kind, at))
+                    let expected = render(mut cpu, show, project, sources, .Program, 83, 51)?
+                    let got = render_fast(mut fast, show, project, sources, .Program, 83, 51)?
+                    assert got == expected
+                }
+            }
+        }
+        assert freemix.metal.has_device() == (std.os.target() is .MacOs)
+    }
+}
+
+test "projected transitions: 1080p Program timing for all thirteen timed choices" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio, std.tasks.PoolTasks, freemix.metal.MetalSys,
+        freemix.metal.MetalCompositor.Auto(true, freemix.metal.MetalConfig {}) } {
+        assert freemix.metal.has_device() == (std.os.target() is .MacOs)
+        if freemix.metal.has_device() {
+            let (show, project, sources) = moving_inputs(1920, 1080)
+            let cache = Cache.new()
+            for kind in TIMED_TRANSITIONS {
+                show.switcher.mixes[0].transition = .Some(move_between(kind, 13))
+                let warm = render_fast(mut cache, show, project, sources, .Program, 1920, 1080)?
+                assert render(mut Cache.new(), show, project, sources, .Program, 1920, 1080)? == warm
+                let before = freemix.metal.MetalCompositor.stats()
+                let total: u64 = 0
+                let peak: u64 = 0
+                for at in 0..30u32 {
+                    show.current_frame = at.to_u64()
+                    show.switcher.mixes[0].transition = .Some(move_between(kind, at))
+                    let start = std.time.Timer.start()
+                    let _ = render_fast(mut cache, show, project, sources, .Program, 1920, 1080)?
+                    let elapsed = start.elapsed_ns()
+                    total += elapsed
+                    peak = std.num.max(peak, elapsed)
+                }
+                let draws = freemix.metal.MetalCompositor.stats().composites - before.composites
+                std.sys.Stdio.eprintln("Program 1080p ${kind}, mean ${total / 30_000} us, peak ${peak / 1000} us, Metal draws ${draws}")
+            }
+        }
+    }
+}
+
+test "projected transitions: all five shapes, seams, subpixel edges and alpha match the CPU" {
+    provide { std.tasks.PoolTasks, freemix.metal.MetalSys, freemix.metal.MetalCompositor.Auto(true, freemix.metal.MetalConfig {}),
+        Raster.Pooled, Raster.Accelerated } {
+        let hardware = std.os.target() is .MacOs
+        assert freemix.metal.has_device() == hardware
+        for (width, height) in [(1u64, 1u64), (5u64, 9u64), (87u64, 47u64), (192u64, 108u64)] {
+            let (from, to) = projected_pictures(width, height)
+            let expected = Vec.zeroed_u8(width * height * 4)
+            let got = Vec.zeroed_u8(expected.len())
+            for shape in [freemix.video.TransitionShape.Fly, .FlyRotate, .Cube, .CubeZoom, .CrossZoom] {
+                for (n, d) in [(1u32, 3600u32), (1u32, 30u32), (11u32, 30u32), (15u32, 30u32), (29u32, 30u32), (6173u32, 10_000u32)] {
+                    let .Some(plan) = freemix.video.GeometricPlan.new(shape, width.to_u32(), n, d) else { fail VideoError.InvalidCanvas }
+                    plan.band(from, to, width, height, 0, mut expected)
+                    Raster.rows(mut got, width * 4, .Geometric { plan, from, to, width, height })
+                    assert got == expected
+                    opaque_transition(mut got)
+                    for i in 0..width * height { expected[i * 4 + 3] = 255 }
+                    assert got == expected
+                }
+            }
+        }
+        let before = freemix.metal.MetalCompositor.stats()
+        assert before.composites == (if hardware { 120u64 } else { 0u64 })
+        // A blend denominator outside the shader's range must take the CPU path.
+        let .Some(huge) = freemix.video.GeometricPlan.new(.CrossZoom, 5, 17_000_011, 60_000_003) else { fail VideoError.InvalidCanvas }
+        let (from, to) = projected_pictures(5, 4)
+        let got = Vec.zeroed_u8(80)
+        let expected = Vec.zeroed_u8(80)
+        huge.band(from, to, 5, 4, 0, mut expected)
+        Raster.rows(mut got, 20, .Geometric { plan: huge, from, to, width: 5, height: 4 })
+        assert got == expected && freemix.metal.MetalCompositor.stats() == before
+        freemix.metal.MetalCompositor.trim()
+        let after = freemix.metal.MetalCompositor.stats()
+        assert after.pooled_bytes == 0 && after.buffers_created == after.buffers_released
+    }
+}
+
+test "projected transitions: 1080p timing includes construction, transfers and readback" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio, std.tasks.PoolTasks, freemix.metal.MetalSys,
+        freemix.metal.MetalCompositor.Auto(true, freemix.metal.MetalConfig {}), Raster.Pooled, Raster.Accelerated } {
+        assert freemix.metal.has_device() == (std.os.target() is .MacOs)
+        if freemix.metal.has_device() {
+            let (from, to) = projected_pictures(1920, 1080)
+            let expected = Vec.zeroed_u8(from.len())
+            let got = Vec.zeroed_u8(from.len())
+            for shape in [freemix.video.TransitionShape.Fly, .FlyRotate, .Cube, .CubeZoom, .CrossZoom] {
+                let .Some(reference) = freemix.video.GeometricPlan.new(shape, 1920, 11, 30) else { fail VideoError.InvalidCanvas }
+                let work = PixelWork.Geometric { plan: reference, from, to, width: 1920, height: 1080 }
+                let t = std.time.Timer.start()
+                pool_rows(mut expected, 7680, work)
+                let cpu = t.elapsed_ns()
+                Raster.rows(mut got, 7680, work)
+                assert got == expected
+                let gpu: u64 = 0
+                t = std.time.Timer.start()
+                for n in 1..11u32 {
+                    let .Some(plan) = freemix.video.GeometricPlan.new(shape, 1920, n, 12) else { fail VideoError.InvalidCanvas }
+                    Raster.rows(mut got, 7680, .Geometric { plan, from, to, width: 1920, height: 1080 })
+                    gpu += freemix.metal.MetalCompositor.stats().last_gpu_ns
+                }
+                let wall = t.elapsed_ns()
+                std.sys.Stdio.eprintln("1080p ${shape}, pool ${cpu / 1000} us, Metal ${wall / 10_000} us including ${gpu / 10_000} us on GPU")
+            }
+            assert freemix.metal.MetalCompositor.stats().composites == 55
+        }
+    }
+}

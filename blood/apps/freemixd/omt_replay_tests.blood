@@ -1,0 +1,94 @@
+namespace freemixd_main
+
+priv fn vmx_options(id: u64) -> DaemonRuntimeOptions fails { freemix.daemon_arguments.ArgError } {
+    opt_serve(["serve", "show.freemix", "--native-media", "--port", "8151", "--replay-vmx", "${id}",
+        "--replay-dir", "/replay", "--replay-export-dir", "/exports", "--allow-replay", "${id}",
+        "--omt-input", "${id}=127.0.0.1:6444", "--omt-output", "program=127.0.0.1:6444"])?
+}
+
+test "vmx launch: requires both grants and a full-size camera, regardless of argument order" {
+    let p = iso_project()?
+    let id = p.inputs[2].id.value
+    let o = vmx_options(id)?
+    assert o.omt.inputs.len() == 1 && o.omt.inputs[0].replay_vmx
+    assert replay_vmx_sources(o, p)?.len() == 1
+    assert (try replay_vmx_sources(vmx_options(p.inputs[0].id.value)?, p)).is_err()
+    assert omt_args(["--replay-vmx", "3"]) is .Err(_)
+    assert omt_args(["--replay-vmx", "3", "--omt-input", "3=127.0.0.1:6444", "--omt-input-preview", "3"]) is .Err(_)
+    assert omt_args(["--omt-input", "3=127.0.0.1:6444", "--replay-vmx", "3", "--replay-vmx", "3"]) is .Err(_)
+    let error = opt_error(["serve", "show.freemix", "--native-media", "--port", "8151",
+        "--omt-input", "3=10.0.2.134:6444", "--replay-vmx", "3"])
+    assert error.contains("--allow-replay") && !error.contains("10.0.2.134")
+    provide { SimulatedOmt } {
+        assert (try prepare_omt(o.omt, freemix.engine.from_project(p)?, p, .Some(omt_native(p)))).is_err()
+        assert OmtBook.started() == 0
+    }
+}
+
+test "vmx launch: binds a route to its project and camera without persisting discovery ports or URL changes" {
+    let p = iso_project()?
+    let id = p.inputs[2].id.value
+    let o = vmx_options(id)?
+    let g = o.omt.inputs[0].clone()
+    let origin = omt_replay_origin(g, p)
+    g.port = .Some(6445)
+    assert omt_replay_origin(g, p) != origin
+    g.name = .Some("studio")
+    let named = omt_replay_origin(g, p)
+    g.port = .None
+    p.inputs[2].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: "rtsp://other.test/ignored" } }
+    assert omt_replay_origin(g, p) == named
+    p.id.value += 1
+    assert omt_replay_origin(g, p) != named
+    p.id.value -= 1
+    g.input += 1
+    assert omt_replay_origin(g, p) != named
+}
+
+test "vmx launch: in-memory OMT and the mounted replay session queue only the matched compressed pair" {
+    provide { std.sys.MemFs, CabledOmt, OmtWork.Off, OmtCameras.Off, freemix.persistence.ProjectPersistence.Disk,
+        freemix.auth.AuthGate.Memory } {
+        let p = iso_project()?
+        p.settings.video.rate = p.settings.frame_rate
+        let id = p.inputs[2].id
+        p.replay.sources = [id]
+        let o = vmx_options(id.value)?
+        let settings = freemix.live_replay.LiveReplayConfig {
+            store: freemix.replay_io.ReplayStoreConfig {
+                dir: "/replay", cameras: [replay_camera(id.value)], vmx: replay_vmx_sources(o, p)?,
+                max_bytes: 40_000_000, segment_bytes: 4_000_000, max_age_ns: 600_000_000_000,
+            },
+            recording: .Some([replay_camera(id.value)]), fps_num: 30, fps_den: 1, export_dir: "/exports",
+            export: freemix.replay_io.ReplayExportSettings { width: 64, height: 48 },
+        }
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), p)?
+        let session = freemix.live_replay.ReplaySession.attach(mut core, settings)?
+        let show = core.show()
+        let mixer = freemix.live_audio.LiveAudio.new(p, show)?
+        let cache = freemix.live_video.Cache.new()
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let blocks: Vec<freemix.live_audio.SourceBlock> = []
+        provide { freemix.live_replay.ReplayDesk.Live(settings.clone()), OmtPeers.Live("studio", false) } {
+            let desk = prepare_omt(o.omt, show, p, o.native)?
+            for n in 0..12 { OmtPeers.pump_once(n) }
+            assert OmtPeers.wanted(0) == (true, true)
+            session.frame(show, p, mut cache, mixer, mut frames, mut blocks, 1000)
+            omt_replay_tick(desk, mut session, show, true)
+            assert freemix.live_replay.ReplayDesk.health().queued_bytes == 0
+            let block = Vec.filled(3200, 0.125f32)
+            assert OmtPeers.play(0, block.view_of(), 0) && OmtPeers.show(0, omt_wide_picture(64))
+            for n in 12..42 { OmtPeers.pump_once(n) }
+            omt_receive_tick(mut desk, show, 1600, mut frames, mut blocks)
+            omt_replay_tick(desk, mut session, show, true)
+            let before = freemix.live_replay.ReplayDesk.health()
+            assert before.cameras[0].queued == 1 && before.queued_bytes > 12_800 && before.queued_bytes < 12_800 + 64 * 48 * 4
+            let stale = show.clone()
+            stale.inputs[2].generation += 1
+            omt_receive_tick(mut desk, stale, 1600, mut frames, mut blocks)
+            omt_replay_tick(desk, mut session, stale, true)
+            assert desk.feeds.is_empty() && freemix.live_replay.ReplayDesk.health().queued_bytes == before.queued_bytes
+            close_omt(mut desk)
+        }
+        assert OmtCables.open() == (0, 0)
+    }
+}

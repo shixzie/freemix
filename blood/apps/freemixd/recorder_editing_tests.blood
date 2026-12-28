@@ -1,0 +1,150 @@
+namespace freemixd_main
+
+test "editing recorder: independent slots report the real format, audio and space estimate in status and the session" {
+    let launch = opt_serve(iso_args(["--native-media", "--record-program=/takes/a.mkv", "--record-program-2=/takes/b.mkv",
+        "--record-codec=ffv1-422", "--record-codec-2=dnxhr-hq", "--record-segment-seconds=2", "--record-segment-seconds-2=3",
+        "--record-track=Host=master.l", "--record-track-codec=pcm"]))?
+    let .Some(config) = launch.native else { assert false; return }
+    let project = default_demo_project()?
+    project.settings.video.dims = freemix.types.VideoDimensions { width: 320, height: 180 }
+    project.settings.frame_rate = freemix.types.FPS_30
+    project.settings.video.rate = freemix.types.FPS_30
+    let show = freemix.engine.from_project(project)?
+    let live = new_media()
+    let desk = SessionDesk {}
+    let log = freemix.record.SessionLog.begin("edited", 0, 0, 0, 30, 1) ?? fail MediaError { message: "clock" }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/takes")?
+        for (n, codec, encoder) in [(1u64, "ffv1-422", "ffv1"), (2, "dnxhr-hq", "dnxhd")] {
+            prepare_recorder(mut live, mut show, project, config, n, "/takes", launch.recorder_formats, launch.record_tracks)?
+            let slot = live.destinations[n - 1]
+            let .Some(status) = slot.status.format else { assert false; return }
+            assert status.codec == codec && status.encoder == encoder && status.container == "mkv"
+            assert status.depth == .Some(8) && status.color == .Some("sdr") && status.video_kbps == 0 && status.audio_kbps == 2304
+            assert std.json.decode<RecorderFormatStatus>(std.json.encode(status))? == status
+            assert slot.segment_frames == (n + 1) * 30 && !std.json.encode(slot.status).contains("/takes")
+            assert recording_bps(slot) == 320 * 180 * 24 * 30 + 2_304_000 + (if n == 1 { 1_152_000 } else { 0 })
+            open_session_slot(mut desk, mut log, .Recorder { slot: n - 1, handle: n }, .Program { recorder: n }, slot.spec, "Program", 0)
+            log.note(n - 1, 0, false, false)
+        }
+    }
+    let manifest = log.manifest("/takes", false)
+    assert manifest.files.len() == 2
+    for i in 0..2 {
+        let file = manifest.files[i]
+        assert file.video is .Some(v) && v.codec == (if i == 0 { "ffv1" } else { "dnxhd" })
+        let .Some(audio) = file.audio else { assert false; return }
+        assert audio.len() == 2 - i && audio[0].channels == 2
+        for track in audio { assert track.codec == "pcm_s24le" && track.sample_rate == 48000 }
+    }
+}
+
+test "editing recorder: a mismatched profile cannot silently replace the requested codec, color, sound or bitrate" {
+    for name in ["ffv1-422", "dnxhr-hq", "mpeg2-422"] {
+        let option = "--record-codec=${name}"
+        for rate in ["--record-bitrate-kbps=6000", "--record-audio-bitrate-kbps=160"] {
+            assert opt_error(iso_args(["--native-media", "--record-program=a.mkv", option.clone(), rate.clone()])).contains("sets its own")
+        }
+        let (_, formats) = take_recorder_formats([option.clone()])?
+        let spec = freemix.live_sink.SinkSpec { target: file_target("/rec/a.mkv", false, 1)?,
+            width: 320, height: 180, fps_num: 30, fps_den: 1 }
+        assert (try apply_recorder_format(mut spec, 1, formats, true)) is .Err(e) && e.message.contains("software")
+        let color = freemix.types.BT709_LIMITED
+        color.transfer = .Hlg
+        assert (try apply_recorder_format(mut spec, 1, formats, false, color)) is .Err(e) && e.message.contains("BT.709")
+        spec.target = file_target("/rec/a.mp4", false, 1)?
+        assert (try apply_recorder_format(mut spec, 1, formats, false)) is .Err(e) && e.message.contains(".mkv")
+        spec.target = file_target("/rec/a.mkv", false, 1)?
+        spec.tracks = record_sink_tracks(rtd_requests(["--record-track", "Host=master.l"])?.first)
+        assert (try apply_recorder_format(mut spec, 1, formats, false)) is .Err(e) && e.message.contains("PCM")
+    }
+}
+
+test "editing recorder: MPEG-2 reports the actual profile and leaves other grants unchanged" {
+    let launch = opt_serve(iso_args(["--native-media", "--record-program-2=/takes/cut.mkv", "--record-codec-2=mpeg2-422"]))?
+    assert launch.recorder_formats.first.codec.is_none()
+    let slot = local_test_recorder(2, "/takes", false)?
+    slot.spec.target = file_target("/takes/cut.mkv", false, 2)?
+    slot.spec.width = 1280
+    slot.spec.height = 720
+    slot.spec.fps_num = 60000
+    slot.spec.fps_den = 1001
+    apply_recorder_format(mut slot.spec, 2, launch.recorder_formats, false)?
+    let .Some(status) = recorder_format_status(slot.spec) else { assert false; return }
+    assert status.codec == "mpeg2-422" && status.encoder == "mpeg2video" && status.container == "mkv"
+    assert status.video_kbps == 0 && status.audio_kbps == 2304 && status.depth == .Some(8)
+    assert recording_bps(slot) == (1280u64 * 720 * 24 * 60000 / 1001 / 1000 + 2304) * 1000
+    assert session_video(slot.spec).codec == "mpeg2video"
+    assert !iso_flag("--record-iso-codec", "mpeg2-422")
+    slot.spec.fps_num = 5994
+    slot.spec.fps_den = 100
+    assert (try apply_recorder_format(mut slot.spec, 2, launch.recorder_formats, false)) is .Err(e) && e.message.contains("60000/1001")
+}
+
+test "editing recorder: silent repeats belong to the file that accepted them before a rotation" {
+    provide { std.sys.MemFs, EbSinks(3, 2), StorageReadings([]) } {
+        std.sys.Fs.make_dir_all("/safe")?
+        let slots = [local_test_recorder(1, "/safe", false)?].to_vec()
+        slots[0].spec.target = file_target("/safe/edit.mkv", false, 1)?
+        slots[0].spec.encoder = .Ffv1Yuv422
+        let desk = SessionDesk { accepted: [0] }
+        let log = freemix.record.SessionLog.begin("rotate", 0, 0, 0, 30, 1) ?? { assert false; return }
+        eb_tick(mut slots[0], 0)
+        note_recorders(mut desk, mut log, slots.view_of(), 0)
+        desk.accepted[0] = slots[0].status.accepted
+        eb_tick(mut slots[0], 3)
+        note_recorders(mut desk, mut log, slots.view_of(), 3)
+        assert slots[0].made_up == 2 && slots[0].held_by == 1 && slots[0].handle is .Some(h) && h.id == 2
+        assert log.frames(0) == 3 && log.frames(1) == 1
+        // The second file receives a repeated picture with real sound.
+        desk.accepted[0] = slots[0].status.accepted
+        slots[0].status.accepted += 1
+        slots[0].made_up = 0
+        slots[0].repeated_now = true
+        note_recorders(mut desk, mut log, slots.view_of(), 4)
+        let manifest = log.manifest("/safe", false)
+        let held = freemix.record.SessionGap { kind: .SourceLost, start: 1, end: 3 }
+        assert manifest.files[0].gaps == [held, freemix.record.SessionGap { kind: .SoundLost, start: 1, end: 3 }]
+        assert manifest.files[1].start == .Some(3) && manifest.files[1].gaps ==
+            [freemix.record.SessionGap { kind: .SourceLost, start: 4, end: 5 }]
+    }
+}
+
+test "editing recorder: a session finalizes only the matching handle with the full reported frame count" {
+    provide { std.sys.MemFs, SessionFiles.Live } {
+        std.sys.Fs.make_dir_all("/safe")?
+        let live = new_media()
+        let slot = local_test_recorder(1, "/safe", false)?
+        let log = freemix.record.SessionLog.begin("close", 0, 0, 0, 30, 1) ?? { assert false; return }
+        slot.spec.encoder = .DnxhrHq
+        for i in 0..3 {
+            let path = "/safe/edit${i}.mkv"
+            std.sys.Fs.write_atomic(path, b"fixture")?
+            slot.spec.target = file_target(path, false, 1)?
+            open_session_slot(mut live.session, mut log, .Recorder { slot: 0, handle: i + 1 },
+                .Program { recorder: 1 }, slot.spec, "Program", i)
+            log.note(i, i, false, false)
+        }
+        // Files 2 and 3 report success, but 3 reported too few encoded pictures.
+        for id in [2u64, 3, 1] {
+            let report = freemix.live_sink.SinkStatus {
+                handle: freemix.live_sink.SinkHandle { id }, phase: if id == 1 { .Failed { reason: .DrainTimeout } } else { .Finished },
+                ended: true, accepted_frames: 1, accepted_samples: 1600, dropped_frames: 0, repaired_values: 0,
+                queued_frames: 0, queued_bytes: 0, encoded_frames: if id == 2 { 1 } else { 0 }, encoded_us: 0, output_bytes: 7,
+            }
+            note_disk(mut slot, report, 1)
+            report_segment_end(mut slot, report, 1, "", 100)
+        }
+        assert slot.status.finalized == 2
+        live.destinations.push(move slot)
+        live.session.log = .Some(move log)
+        close_session(mut live)
+        SessionFiles.close()
+        let .Some(write) = SessionFiles.next() else { assert false; return }
+        assert write.done && write.copies.len() == 1
+        let files = write.copies[0].1.files
+        assert files.len() == 3 && files[0].state == .Incomplete && files[0].frames.is_none()
+        assert files[1].state == .Complete && files[1].frames == .Some(1)
+        assert files[2].state == .Incomplete && files[2].frames.is_none()
+    }
+}

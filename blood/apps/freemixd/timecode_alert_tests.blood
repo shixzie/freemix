@@ -63,7 +63,7 @@ test "timecode alerts: the health desk fires for a lost source after five second
     r.show.current_frame = 1
     r.show.house.setup = .Some(td_setup(r.show)?)
     let place: u64 = 90_000
-    provide { StatisticsDesk.Off } {
+    provide { StatisticsDesk.Off, MediaDriver.Generated } {
         for t in 1..100u64 {
             // Pulled from second 10 to 20, and back three frames ahead.
             let on = t <= 10 || t > 20

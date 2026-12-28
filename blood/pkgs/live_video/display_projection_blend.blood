@@ -1,0 +1,97 @@
+namespace freemix.live_video
+
+// The rim of a mesh can bend. A fade follows the outside polyline only.
+// A shared interior cell edge must never introduce a dark line.
+priv struct ProjectionRim {
+    width: f32
+    edges: Vec<SliceEdge>
+}
+
+priv struct ProjectionFade {
+    rims: Vec<ProjectionRim> = []
+    curve: Vec<f32> = []
+    black: f32 = 0.0
+}
+
+priv fn projection_rim(mut fade: ProjectionFade, points: [freemix.types.ProjectionPoint],
+    width: u32, first: u64, step: u64, count: u64) {
+    if width == 0 { return }
+    let edges: Vec<SliceEdge> = []
+    for i in 1..count {
+        let a = points[first + (i - 1) * step]
+        let b = points[first + i * step]
+        edges.push(slice_edge((a.x, a.y), (b.x, b.y)))
+    }
+    fade.rims.push(ProjectionRim { width: width.to_f32(), edges })
+}
+
+priv const FADE_STEPS: u64 = 1_024
+
+priv fn projection_fade(s: freemix.types.ProjectionSlice) -> ProjectionFade {
+    let .Some(b) = s.blend else { return ProjectionFade {} }
+    let fade = ProjectionFade { black: b.black_milli.to_f32() / 1_000.0 }
+    let (w, h) = (s.columns.to_u64(), s.rows.to_u64())
+    projection_rim(mut fade, s.points, b.left, 0, w, h)
+    projection_rim(mut fade, s.points, b.right, w - 1, w, h)
+    projection_rim(mut fade, s.points, b.top, 0, 1, w)
+    projection_rim(mut fade, s.points, b.bottom, (h - 1) * w, 1, w)
+    if !fade.rims.is_empty() && (b.curve_milli != 1_000 || b.gamma_milli != 1_000) {
+        let exponent = b.curve_milli.to_f32() / 1_000.0
+        let power = 1_000.0 / b.gamma_milli.to_f32()
+        // Complementary projectors add to unity in linear light. The
+        // nonlinear transfer is sampled once per slice, outside the raster.
+        for i in 0..(FADE_STEPS + 1) {
+            let t = i.to_f32() / FADE_STEPS.to_f32()
+            let a = std.f32.pow(t, exponent)
+            let b = std.f32.pow(1.0 - t, exponent)
+            fade.curve.push(std.f32.pow(a / (a + b), power))
+        }
+    }
+    move fade
+}
+
+@inline(always)
+priv fn projection_distance2(edge: SliceEdge, x: f32, y: f32) -> f32 {
+    let dx = x - edge.ax
+    let dy = y - edge.ay
+    let t = (edge.ex * dx + edge.ey * dy) * edge.inv_len * edge.inv_len
+    let along = if t <= 0.0 { 0.0f32 } else if t >= 1.0 { 1.0f32 } else { t }
+    let a = dx - along * edge.ex
+    let b = dy - along * edge.ey
+    a * a + b * b
+}
+
+priv fn projection_keep(fade: ProjectionFade, x: f32, y: f32) -> f32 {
+    let keep = 1.0f32
+    for rim in fade.rims {
+        let limit = rim.width * rim.width
+        let dist = limit
+        for edge in rim.edges {
+            let d = projection_distance2(edge, x, y)
+            if d < dist { dist = d }
+        }
+        if dist >= limit { continue }
+        let t = std.f32.sqrt(dist) / rim.width
+        if fade.curve.is_empty() {
+            keep *= t
+        } else {
+            let index = (t * FADE_STEPS.to_f32() + 0.5).to_u64()
+            keep *= fade.curve[std.num.min(index, FADE_STEPS)]
+        }
+    }
+    keep
+}
+
+@inline(always)
+priv fn lift_black(c: u8, black: f32) -> u8 {
+    (c.to_f32() + (255.0 - c.to_f32()) * black + 0.5).to_u32().to_u8()
+}
+
+priv fn projection_color(fade: ProjectionFade, pixel: freemix.video.Rgba8, x: u32, y: u32) -> freemix.video.Rgba8 {
+    let a = if fade.rims.is_empty() { pixel.a } else {
+        let keep = projection_keep(fade, x.to_f32() + 0.5, y.to_f32() + 0.5)
+        (pixel.a.to_f32() * keep + 0.5).to_u32().to_u8()
+    }
+    if fade.black == 0.0 { return pixel.with_alpha(a) }
+    freemix.video.Rgba8.new(lift_black(pixel.r, fade.black), lift_black(pixel.g, fade.black), lift_black(pixel.b, fade.black), a)
+}

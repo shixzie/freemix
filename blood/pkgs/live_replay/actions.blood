@@ -153,7 +153,9 @@ priv fn remove_event(mut w: Worker, id: freemix.replay.EventId) -> ReplayDone ne
     }
     if freemix.replay.EventDatabase.event(w.store.state.events, id) is .None { refuse("unknown_event", "there is no event ${id.value}")? }
     forget_recall(mut w, id)
-    if (try w.store.remove_event(id)) is .Err(e) {
+    let removed = try w.store.remove_event(id)
+    refresh_bin_players(mut w)
+    if removed is .Err(e) {
         w.unsaved = true
         fail LiveReplayError.Unsaved { done: .Done, detail: "${e}" }
     }
@@ -308,6 +310,26 @@ priv fn set_recording(mut w: Worker, cameras: Vec<freemix.replay.CameraId>, rete
     .Done
 }
 
+/// Preserve each channel's gain and speed settings. Resolve the camera by
+/// identity again in the ordered worker queue, after any recording change.
+priv fn deck_source(mut w: Worker, camera: Option<freemix.replay.CameraId>) -> ReplayDone fails { LiveReplayError } {
+    let source: freemix.replay.ReplayAudioSource = if camera is .Some(id) {
+        if !w.recording.contains(id) { refuse("input_not_recorded", "camera ${id.value} is not recorded")? }
+        .Camera(id)
+    } else { .FollowAngle }
+    w.decks.a.audio.source = source
+    w.decks.b.audio.source = source
+    .Done
+}
+
+priv fn deck_audio_policy(mut w: Worker, deck: freemix.replay.ReplayChannelId, policy: freemix.replay.AudioPolicy)
+    -> ReplayDone fails { LiveReplayError } {
+    if policy.gain_milli_db > 24_000 || policy.gain_milli_db < -120_000 { refuse("invalid_value", "gain is out of range")? }
+    if policy.source is .Camera(id) && !knows_camera(w, id) { refuse("input_not_recorded", "camera ${id.value} is not recorded")? }
+    freemix.replay.ReplayDecks.set_audio_policy(mut w.decks, deck, policy)
+    .Done
+}
+
 priv fn apply_action(mut w: Worker, action: ReplayAction) -> ReplayDone
     needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks } fails { LiveReplayError } {
     match with_angles(w, action) {
@@ -406,12 +428,8 @@ priv fn apply_action(mut w: Worker, action: ReplayAction) -> ReplayDone
             }
             .Done
         }
-        .Audio { deck, policy } => {
-            if policy.gain_milli_db > 24_000 || policy.gain_milli_db < -120_000 { refuse("invalid_value", "gain is out of range")? }
-            if policy.source is .Camera(id) { if !knows_camera(w, id) { refuse("input_not_recorded", "camera ${id.value} is not recorded")? } }
-            freemix.replay.ReplayDecks.set_audio_policy(mut w.decks, deck, policy)
-            .Done
-        }
+        .Audio { deck, policy } => deck_audio_policy(mut w, deck, policy)?,
+        .Sound { camera } => deck_source(mut w, camera)?,
         .Link { on } => {
             freemix.replay.ReplayDecks.set_linked(mut w.decks, on)
             .Done
@@ -465,6 +483,7 @@ priv fn apply_action(mut w: Worker, action: ReplayAction) -> ReplayDone
         }
         .SetPlaylist { deck, items } => set_playlist(mut w, deck, items)?,
         .PlaylistFromList { deck, list } => playlist_from_list(mut w, deck, list)?,
+        .PlaylistFromBin { deck, bin } => playlist_from_bin(mut w, deck, bin)?,
         .StepPlaylist { deck, forward } => step_playlist(mut w, deck, forward)?,
         .SetReel { id, name, timeline } => {
             put_reel(mut w, .Some(id), name, timeline, .Put(.None))?

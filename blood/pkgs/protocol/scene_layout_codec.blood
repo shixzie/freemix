@@ -225,7 +225,7 @@ priv fn put_scene_layer(mut out: std.bytes.Bytes, layer: WireSceneLayer) {
     if layer.matte is .Some(m) { put_scene_matte(mut out, m) }
     out.push_byte(layer.effects.len().to_u8())
     for effect in layer.effects {
-        out.push_byte(scene_effect_kind(effect.name) ?? 255)
+        out.push_byte(freemix.types.layer_effect_kind(effect.name) ?? 255)
         for value in effect.parameters { put_scene_int(mut out, value) }
     }
 }
@@ -275,7 +275,7 @@ priv fn take_scene_layer(mut r: SceneReader) -> WireSceneLayer fails { WireError
     let count = take_scene_byte(mut r)?
     if count.to_u64() > MAX_SCENE_LAYER_EFFECTS { fail bad_scene("effects") }
     for _ in 0..count.to_u64() {
-        let .Some(shape) = scene_effect_shape(take_scene_byte(mut r)?) else { fail bad_scene("effects") }
+        let .Some(shape) = freemix.types.layer_effect_shape(take_scene_byte(mut r)?) else { fail bad_scene("effects") }
         let parameters: Vec<i32> = []
         for _ in 0..shape.1 { parameters.push(take_scene_int(mut r)?) }
         effects.push(WireLayerEffect { name: shape.0.clone(), parameters: move parameters })

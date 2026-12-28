@@ -38,6 +38,9 @@ priv layer FixtureScreens: freemix.live_source.ScreenFeeds, ScreenReels {
     fn read(id: u64, frames: u64) -> freemix.live_source.ScreenBlock {
         reel.with { mut r => freemix.live_source.ScreenBlock {
             state: r.state, image: r.image.take(), audio: if r.state == .Live { .Some(Vec.filled(frames * 2, 0.5f32)) } else { .None },
+            generation: 1, device_sync: .Some(freemix.live_source.DeviceSync {
+                kind: .Screen, primed: true, correction_ppm: 7, buffered_frames: 984, target_frames: 960, underruns: 0, overruns: 0,
+            }),
         } }
     }
     fn pause(id: u64, paused: bool) { reel.with { mut r => r.paused = paused } }
@@ -91,11 +94,16 @@ test "screen routing: registered pictures and application audio end at the origi
         assert live.frames.len() == 1 && live.frames[0].input == row.id.value && live.frames[0].frame.data[0] == 82
         let status = describe_media(live)
         assert status.inputs[0].kind == "screen" && status.inputs[0].sound_channels == 2
+        let clocks = sync_readings(live)
+        assert clocks.len() == 1 && clocks[0].sample.kind == .ScreenCapture && clocks[0].sample.input.value == row.id.value
+        assert clocks[0].sample.target_us == 20_000 && clocks[0].sample.buffer_us == 20_500
+        assert correction_rows(clocks)[0].correction_text() == .Some("+7 ppm")
         assert !std.json.encode(status).contains("Private window")
         show = with_input(show, .SetInputLifecycle { edit: .SetClosed { input: row.id, closed: true } })
         show = with_input(show, .Undo { expected_edit: .None })
         admit_edits(mut live, mut show, project)
         assert ScreenReels.closed() == 1 && live.screens.grants.is_empty() && live.screens.tracks.is_empty()
+        assert sync_readings(live).is_empty()
         assert live.frames.is_empty() && !live.roster.owners.contains(ticket) && live.inactive_inputs.len() == 1
         let (_, after, _) = gather_sources(mut live, show, project, 66)
         assert after.is_empty() && live.frames.is_empty() && ReaderLog.opened() == 0

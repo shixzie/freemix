@@ -1,0 +1,46 @@
+namespace freemixd_main
+
+test "native movie: one growing decoder end triggers a take without a playlist even across an immediate re-cue" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let p = test_list_project()?
+        p.media_lists.clear()
+        let input = p.inputs[0].id
+        let next = p.inputs[2].id
+        p.shortcuts = [freemix.model.Shortcut { id: 8, name: "Next",
+            action: .Actions { actions: [.Take { input: .Fixed { input: next } }] } }]
+        let cfg = control_config_for(daemon_options("movie.freemix")?, p).with_checkpoint_cadence(0, 0)
+        let core = freemix.control.ControlCore.from_project(cfg, p)?
+        let _ = freemix.control.save_control_project(mut core)?
+        let clock = freemix.playback.MediaPlayback.new(freemix.playback.MediaSourceConfig {
+            source_rate: p.settings.frame_rate, output_rate: p.settings.frame_rate,
+            available_frames: 4, complete: false, audio_tracks: [], selected_audio: .None,
+        })?
+        clock.play()
+        core.engine.runtime_update { mut show =>
+            show.media.push(freemix.engine.ShowMedia { input, playback: clock.clone(), provider_clock: true })
+        }
+        assert core.arm_input_triggers(freemix.model.InputTriggerConfig { rules: [gtd_rule(1, input.value, .Completed, 8)] }).is_ok()
+        let media = std.sync.Mutex.new(new_media())
+        defer { let _ = std.sync.Mutex.into_inner(move media) }
+        for frame in 1..=4 {
+            let _ = freemix.control.tick_control_in_place(mut core, frame, frame * 33)
+            assert commit_media_steps(mut core, media, [MediaStep.Delivered { input, cue: 0 }]) == 0
+        }
+        // A reader can run dry many times before a final measurement.
+        let eof = [MediaStep.Ended { input, cue: 0 }]
+        assert commit_media_steps(mut core, media, eof) == 0
+        let wait = freemix.control.tick_control(mut core, 5, 165)
+        assert wait.show.media[0].playback.state == .Waiting && core.revision() == 0
+        let sealed = [MediaStep.Measured { input, cue: 0, available: 4, complete: true }, .Ended { input, cue: 0 }]
+        assert commit_media_steps(mut core, media, sealed) == 0
+        assert core.show().media[0].playback.state == .Ended && core.revision() == 0
+        let id = freemix.protocol.WireInputId { value: input.value }
+        let restart = bun_command("again", "again", .Media { input: id, operation: .Restart })
+        assert freemix.control.control_submit_at(mut core, bun_operator(), restart, 170)? is .Accepted { .. }
+        assert commit_media_steps(mut core, media, eof) == 0
+        let tick = freemix.control.tick_control(mut core, 6, 198)
+        assert tick.show.current_program() == .Some(next) && tick.show.media[0].playback.state == .Playing
+        let _ = freemix.control.tick_control_in_place(mut core, 7, 231)
+        assert core.revision() == 2 && core.journal_sequence == 2
+    }
+}

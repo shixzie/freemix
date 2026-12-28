@@ -109,9 +109,11 @@ priv fn ScriptLog.close(mut log: ScriptLog, run: u64) {
 /// What an accepted part did.
 pub fn ScriptLog.part(mut log: ScriptLog, part: freemix.engine.ScriptPart) {
     for line in part.logs { log.note(part.run, part.script, part.frame, "said", line) }
-    let count = part.actions.len()
-    if count > 0 && !(part.next is .Fault { .. }) {
-        log.note(part.run, part.script, part.frame, "acted", if count == 1 { "1 action" } else { "${count} actions" })
+    let count = if part.next is .Fault { .. } { 0u64 } else { part.actions.len() }
+    if count > 0 || part.handled.is_some() {
+        let summary = if count == 1 { "1 action" } else { "${count} actions" }
+        if part.handled is .Some(row) { summary.push(", 1 handled refusal (${row.code.as_str()})") }
+        log.note(part.run, part.script, part.frame, "acted", summary)
     }
     match part.next {
         .Done => {

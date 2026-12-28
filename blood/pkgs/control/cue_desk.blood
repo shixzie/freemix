@@ -83,6 +83,7 @@ priv fn cue_step_action(step: freemix.model.CueAction) -> Result<Option<freemix.
         .Overlay { .. } => .Ok(.Some(.TakeOverlay)),
         .AudioMute { .. } => .Ok(.Some(.AudioMute)),
         .AudioGain { .. } => .Ok(.Some(.AudioGain)),
+        .Visual { .. } => .Ok(.Some(.EditProject)),
         .Cue { .. } => .Ok(.Some(.CueGo)),
         .Wait { .. } | .Delay { .. } => .Ok(.None),
         // The engine runs neither from a cue.

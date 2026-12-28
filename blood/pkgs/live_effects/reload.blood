@@ -1,0 +1,103 @@
+namespace freemix.live_effects
+
+// One spare process for the entire desk. Read file metadata only on the
+// worker and only between turns. Even a failed edit is tried just once.
+priv struct Survey { next_us: u64 = 0, index: u64 = 0 }
+priv struct Change { slot: freemix.effects.FxSlot, until_us: u64, retiring: bool = false }
+
+priv fn notify_edit(p: Port, move event: Edit) {
+    let _ = p.edits.try_recv()
+    let _ = p.edits.try_send(move event)
+}
+
+priv fn selection(c: Config) -> Option<freemix.effects.FxGrant> needs { std.sys.Fs } {
+    (try freemix.effects.grant_effect(c.folder, c.leaf, c.images)).ok()
+}
+
+priv fn check_edit(p: Port, mut a: Approval, now_us: u64) needs { std.sys.Fs } {
+    let selected = selection(a.config)
+    if selected == a.seen { return }
+    a.seen = selected.clone()
+    let .Some(fresh) = selected else {
+        notify_edit(p, .Refused { detail: "a selected shader or image is no longer available" })
+        return
+    }
+    if a.slot.matches(fresh) { return }
+    let next = a.slot.replacement(move fresh) catch { _ => {
+        notify_edit(p, .Refused { detail: "the edit needs a new approval" })
+        return
+    } }
+    a.change = .Some(Change { slot: move next, until_us: now_us + 30_000_000 })
+}
+
+priv fn poll_edits(mut s: Survey, ports: [Port], mut workers: Vec<Approval>, now_us: u64) needs { std.sys.Fs } {
+    if now_us < s.next_us { return }
+    s.next_us = now_us + 250_000
+    if (workers.any { a => a.change.is_some() || a.cleanup_failed }) { return }
+    for _ in 0..workers.len() {
+        let i = s.index
+        s.index = (i + 1) % workers.len()
+        if !workers[i].config.follow || workers[i].slot.state() != .On { continue }
+        check_edit(ports[i], mut workers[i], now_us)
+        if workers[i].change.is_some() { return }
+    }
+}
+
+// A late candidate misses this sample. It cannot hold up the live effect.
+priv fn preview_edit(mut a: Approval, request: Request, data: freemix.effects.FxControls, now_us: u64)
+    needs { freemix.picture_ring.Sealed } {
+    let .Some(owner) = a.change.take() else { return }
+    let c = owner
+    if !c.retiring && c.slot.state() == .Warming && c.slot.free() {
+        let _ = c.slot.offer(request.number, request.pixels, data, now_us, request.other)
+    }
+    a.change = .Some(move c)
+}
+
+priv fn close_change(mut a: Approval) -> bool needs { freemix.process.Processes, freemix.picture_ring.Sealed } {
+    let .Some(owner) = a.change.take() else { return true }
+    let c = owner
+    if !c.slot.close() { a.change = .Some(move c); return false }
+    if c.slot.report().cleanup.is_some() { a.cleanup_failed = true }
+    true
+}
+
+priv fn rejection(c: Change, now_us: u64) -> Option<str> {
+    if now_us >= c.until_us { return .Some("shader edit timed out") }
+    match c.slot.state() {
+        .Disabled | .Waiting => .Some(failure_message(c.slot.report().fault))
+        .Slow => .Some("shader edit missed the picture budget")
+        _ => .None
+    }
+}
+
+// Never exchange the two slots during a live picture. Recheck all marks
+// at that boundary since the operator may have saved again during warmup.
+priv fn install(p: Port, mut a: Approval, mut c: Change) needs { std.sys.Fs } {
+    if !a.slot.same_controls(c.slot) {
+        notify_edit(p, .Refused { detail: "shader input changes require fresh approval" })
+    } else if !(selection(a.config) is .Some(g) && c.slot.matches(g)) {
+        notify_edit(p, .Refused { detail: "the selected files changed again during warm-up" })
+    } else {
+        std.mem.swap(mut a.slot, mut c.slot)
+        notify_edit(p, .Applied)
+    }
+    c.retiring = true
+}
+
+priv fn refresh(p: Port, mut a: Approval, now_us: u64) -> bool
+    needs { std.sys.Fs, freemix.process.Processes, freemix.picture_ring.Sealed } {
+    if a.change is .Some(old) && old.retiring { return close_change(mut a) }
+    let .Some(owner) = a.change.take() else { return false }
+    let c = owner
+    let moved = c.slot.turn(now_us)
+    let _ = c.slot.take()
+    if rejection(c, now_us) is .Some(detail) {
+        notify_edit(p, .Refused { detail: move detail })
+        c.retiring = true
+    } else if c.slot.state() == .On && a.pending.is_none() && a.slot.free() {
+        install(p, mut a, mut c)
+    }
+    a.change = .Some(move c)
+    moved
+}

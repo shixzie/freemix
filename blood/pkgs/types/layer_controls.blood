@@ -1,0 +1,116 @@
+namespace freemix.types
+
+// The table order is the scene inventory's wire order. A named effect has
+// one range for all its parameters. Both levels must also stay in order.
+pub const LAYER_EFFECTS: [(str, u64, i32, i32); 7] = [
+    ("levels", 2, 0, 255), ("brightness_contrast", 2, -100, 100),
+    ("saturation", 1, -100, 100), ("sharpen", 1, 0, 1000),
+    ("flip", 2, 0, 1), ("deinterlace", 1, 0, 3), ("blur", 1, 0, 16),
+]
+pub const MAX_EFFECTS_PER_LAYER: u64 = 8
+pub const MAX_LAYER_MATTE_POINTS: u64 = 8
+
+pub fn layer_effect_kind(name: str) -> Option<u8> {
+    for i in 0..LAYER_EFFECTS.len() { if LAYER_EFFECTS[i].0 == name { return .Some(i.to_u8()) } }
+    .None
+}
+
+pub fn layer_effect_shape(kind: u8) -> Option<(str, u64, i32, i32)> {
+    if kind.to_u64() < LAYER_EFFECTS.len() { .Some(LAYER_EFFECTS[kind.to_u64()].clone()) } else { .None }
+}
+
+/// An ordinary layer parameter. Effect targets pin the kind as well as
+/// the slot so replacing an effect cannot redirect its old routes.
+@derive(Copy, Eq, Show)
+pub enum LayerControl {
+    Opacity, X, Y, Width, Height, Scale, Rotation, Tilt, AnchorX, AnchorY, ZOrder
+    CropX, CropY, CropWidth, CropHeight
+    MaskX, MaskY, MaskWidth, MaskHeight
+    MatteFeather, MatteX(u8), MatteY(u8)
+    KeyRed, KeyGreen, KeyBlue, KeySimilarity, KeySmoothness, KeySpill
+    KeyLow, KeyHigh, KeySoftness
+    ClipBlack, ClipWhite, Choke, EdgeSoftness, Despill, LightWrap, LightWrapWidth
+    Effect { slot: u8, kind: u8, parameter: u8 }
+    Grade(u8)
+}
+
+priv const LAYER_FIELDS: [(str, LayerControl); 36] = [
+    ("opacity", .Opacity), ("x", .X), ("y", .Y), ("width", .Width), ("height", .Height),
+    ("scale", .Scale), ("rotation", .Rotation), ("tilt", .Tilt), ("anchor_x", .AnchorX), ("anchor_y", .AnchorY),
+    ("z_order", .ZOrder), ("crop_x", .CropX), ("crop_y", .CropY), ("crop_width", .CropWidth), ("crop_height", .CropHeight),
+    ("mask_x", .MaskX), ("mask_y", .MaskY), ("mask_width", .MaskWidth), ("mask_height", .MaskHeight),
+    ("matte_feather", .MatteFeather), ("key_red", .KeyRed), ("key_green", .KeyGreen), ("key_blue", .KeyBlue),
+    ("key_similarity", .KeySimilarity), ("key_smoothness", .KeySmoothness), ("key_spill", .KeySpill),
+    ("key_low", .KeyLow), ("key_high", .KeyHigh), ("key_softness", .KeySoftness),
+    ("key_clip_black", .ClipBlack), ("key_clip_white", .ClipWhite), ("key_choke", .Choke),
+    ("key_edge_softness", .EdgeSoftness), ("key_despill", .Despill),
+    ("key_light_wrap", .LightWrap), ("key_light_wrap_width", .LightWrapWidth),
+]
+
+/// Only canonical decimal indices count. Aliases would defeat the per-target limit.
+priv fn control_index(word: str, limit: u64) -> Option<u8> {
+    let index = std.num.parse_u64(word) ?? limit
+    if index < limit && "${index}" == word { .Some(index.to_u8()) } else { .None }
+}
+
+pub fn LayerControl.parse(target: str) -> Option<LayerControl> {
+    for (name, field) in LAYER_FIELDS { if name == target { return .Some(field) } }
+    if grade_key_index(target) is .Some(i) { return .Some(.Grade(i.to_u8())) }
+    if !(target.starts_with("effect.") || target.starts_with("matte.")) { return .None }
+    let parts = target.split(".")
+    if parts.len() == 3 && parts[0] == "matte" {
+        let .Some(i) = control_index(parts[1], MAX_LAYER_MATTE_POINTS) else { return .None }
+        return match parts[2] { "x" => .Some(.MatteX(i)), "y" => .Some(.MatteY(i)), _ => .None }
+    }
+    if parts.len() != 4 || parts[0] != "effect" { return .None }
+    let .Some(slot) = control_index(parts[1], MAX_EFFECTS_PER_LAYER) else { return .None }
+    let .Some(kind) = layer_effect_kind(parts[2]) else { return .None }
+    let .Some(parameter) = control_index(parts[3], LAYER_EFFECTS[kind.to_u64()].1) else { return .None }
+    .Some(.Effect { slot, kind, parameter })
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeyControls { None, Chroma, Band }
+
+/// The model and the protocol provide the same inventory to validation and
+/// authoring. An unset crop means the full source, as for animated crops.
+pub struct LayerControls {
+    pub mask: bool = false
+    pub points: u64 = 0
+    pub key: KeyControls = KeyControls.None
+    pub despill: bool = false
+    pub effects: Vec<u8> = []
+}
+
+pub fn LayerControls.has(c: LayerControls, field: LayerControl) -> bool {
+    match field {
+        .MaskX | .MaskY | .MaskWidth | .MaskHeight => c.mask
+        .MatteFeather => c.points > 0
+        .MatteX(i) | .MatteY(i) => i.to_u64() < c.points
+        .KeyRed | .KeyGreen | .KeyBlue | .KeySimilarity | .KeySmoothness | .KeySpill => c.key == .Chroma
+        .KeyLow | .KeyHigh | .KeySoftness => c.key == .Band
+        .Despill => c.despill && c.key != .None
+        .ClipBlack | .ClipWhite | .Choke | .EdgeSoftness | .LightWrap | .LightWrapWidth => c.key != .None
+        .Effect { slot, kind, .. } => slot.to_u64() < c.effects.len() && c.effects[slot.to_u64()] == kind
+        _ => true
+    }
+}
+
+pub fn LayerControls.targets(c: LayerControls) -> Vec<(str, LayerControl)> {
+    let out: Vec<(str, LayerControl)> = []
+    for (name, field) in LAYER_FIELDS { if c.has(field) { out.push((name.clone(), field)) } }
+    for i in 0..std.num.min(c.points, MAX_LAYER_MATTE_POINTS) {
+        out.push(("matte.${i}.x", .MatteX(i.to_u8())))
+        out.push(("matte.${i}.y", .MatteY(i.to_u8())))
+    }
+    for i in 0..std.num.min(c.effects.len(), MAX_EFFECTS_PER_LAYER) {
+        let .Some(shape) = layer_effect_shape(c.effects[i]) else { continue }
+        for j in 0..shape.1 {
+            out.push(("effect.${i}.${shape.0}.${j}", .Effect { slot: i.to_u8(), kind: c.effects[i], parameter: j.to_u8() }))
+        }
+    }
+    // The layer's grade is stored separately. Like a keyframe, a route
+    // waits when the layer, LUT or corresponding curve has no such value.
+    for i in 0..GRADE_KEY_ALL { out.push((grade_key_name(i), .Grade(i.to_u8()))) }
+    out
+}

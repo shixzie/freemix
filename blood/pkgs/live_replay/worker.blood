@@ -99,7 +99,7 @@ priv fn mount_worker(c: LiveReplayConfig) -> Worker
         config: c.clone(), recording, store: mounted.store, mount: mounted.report, exporter
         edge: Edge { path, reserved_ns: start_ns, used_ns: start_ns }, host_ns, start_ns
         decks, marks: freemix.replay.ReplayMarks.new(), sequences, rates: c.store.cameras.map { id => CameraRate { id } }
-        voice_a: freemix.replay.PitchVoice.new(), voice_b: freemix.replay.PitchVoice.new()
+        voice_a: freemix.replay.PitchVoice.new(c.store.audio_channels), voice_b: freemix.replay.PitchVoice.new(c.store.audio_channels)
         rate: TickRate { num: c.fps_num, den: c.fps_den }, jobs: read_jobs("${c.store.dir}/jobs.json"), floor, decks_saved: empty
     }
     freemix.replay.ReplayState.settle_ids(mut w.store.state)
@@ -113,10 +113,23 @@ priv fn note_rates(mut w: Worker, f: ReplayInput) {
     for rate in mut w.rates { if rate.id == f.camera { note_rate(mut rate, f) } }
 }
 
+/// The camera grant is unique. A reset sequence starts a new span.
+priv fn note_sequence(mut w: Worker, f: ReplayInput) needs { ReplayFeed } fails { LiveReplayError } {
+    for i in 0..w.config.store.cameras.len() {
+        if w.config.store.cameras[i] != f.camera { continue }
+        if w.sequences[i] is .Some(last) && f.source_sequence <= last {
+            try { w.store.interrupt(f.camera, "source restarted")? } catch { error => fail LiveReplayError.Store { error } }
+            ReplayFeed.restarted(f.camera)
+        }
+        w.sequences[i] = .Some(f.source_sequence)
+        return
+    }
+}
+
 /// Records one frame and says what became of it.
 priv fn record_frame(mut w: Worker, f: ReplayInput) -> CaptureNote
     needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
-    if !w.recording.contains(f.camera) { return .Rejected }
+    if !w.recording.contains(f.camera) || f.channels != w.config.store.audio_channels { return .Rejected }
     let result = try {
         let at_ns = w.start_ns + (f.at_ns.to_i64() - w.host_ns.to_i64())
         // An old time is refused before it can count as a restart.
@@ -125,23 +138,13 @@ priv fn record_frame(mut w: Worker, f: ReplayInput) -> CaptureNote
         }
         // Heads and marks of a new segment included.
         if !frame_fits(mut w, frame_bytes(f) + 256) { return .Full }
-        for i in 0..w.config.store.cameras.len() {
-            if w.config.store.cameras[i] != f.camera { continue }
-            if w.sequences[i] is .Some(last) {
-                if f.source_sequence <= last {
-                    try { w.store.interrupt(f.camera, "source restarted")? } catch { error => fail LiveReplayError.Store { error } }
-                    ReplayFeed.restarted(f.camera)
-                }
-            }
-            w.sequences[i] = .Some(f.source_sequence)
-        }
+        note_sequence(mut w, f)?
         reserve_ahead(mut w, at_ns)
         reserve_edge(mut w.edge, at_ns)?
         let got = try {
-            w.store.capture(freemix.replay_io.ReplayFrameInfo {
-                camera: f.camera, at_ns, duration_ns: f.duration_ns, width: f.width, height: f.height
-                source_sequence: f.source_sequence, source_frame: f.source_frame
-            }, f.rgba.view_of(), f.audio.view_of())?
+            let info = replay_frame_info(f, at_ns)
+            if f.vmx is .Some(packet) { w.store.capture_vmx(info, packet)? }
+            else { w.store.capture(info, f.rgba.view_of(), f.audio.view_of())? }
         } catch { error => fail LiveReplayError.Store { error } }
         if got is .Stored { .. } { note_rates(mut w, f) }
         if got is .Full { w.full_ns = .Some(at_ns) }
@@ -160,7 +163,7 @@ priv fn record_frame(mut w: Worker, f: ReplayInput) -> CaptureNote
 }
 
 priv fn desk_position(c: freemix.replay.ReplayChannel, p: ReplayPlayer) -> DeckPosition {
-    if p.live { return DeckPosition { live: .Some(c.angle) } }
+    if p.live { return DeckPosition { live: .Some(c.angle), live_audio: sound_camera(c), live_gain: c.audio.gain_milli_db } }
     if cued(c) is .Some((event, _)) {
         return DeckPosition { event: .Some(event), playing: plays_on(c), ended: p.ended }
     }
@@ -187,7 +190,7 @@ priv fn play_deck(mut w: Worker, id: freemix.replay.ReplayChannelId, count: u64,
         return .None
     }
     let out = ReplayOutput {
-        event, position_ns: c.cursor_ns, picture: .None, audio: [], lost_samples: 0,
+        event, position_ns: c.cursor_ns, picture: .None, audio: [], channels: w.config.store.audio_channels, lost_samples: 0,
         moving: c.rate.permille != 0 && (c.transport == .Playing || c.transport == .Shuttle),
     }
     let heard = if id == .A { try deck_audio(w.store, c, clip, mut p, mut w.voice_a, count, mut out.audio) }
@@ -578,7 +581,7 @@ priv fn serve_quad(c: LiveReplayConfig)
     needs { ReplayFeed, QuadFeed, RecordingReader, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
     // A refused start still tells what was measured.
     if (try check_start_space(c)) is .Err(e) {
-        ReplayFeed.publish(ReplayView { free_bytes: freemix.live_sink.Volume.available(c.store.dir), storage_low: true })
+        ReplayFeed.publish(ReplayView { free_bytes: replay_space(c.store), storage_low: true })
         fail e
     }
     // Looks for the encoders now, which takes half a second, and not when an export begins beside a playing deck.
@@ -595,7 +598,10 @@ priv fn serve_quad(c: LiveReplayConfig)
         let rest = quad_turn(mut quad, mut w, spare)
         if music_turn(mut w) { rest = std.num.min<u64>(rest, 5_000_000) }
         if decode_turn(mut w, std.sys.Clock.now()) { rest = std.num.min<u64>(rest, 1_000_000) }
-        if rest > 0 { ReplayFeed.rest(std.num.min<u64>(rest, 50_000_000)) }
+        if rest > 0 {
+            freemix.live_sink.Sinks.collect()
+            ReplayFeed.rest(std.num.min<u64>(rest, 50_000_000))
+        }
     }
     stop_decoding(mut w)
     stop_music(mut w)
@@ -622,12 +628,12 @@ pub fn run_live_replay_quad()
     let c = ReplayFeed.config()
     let done = try {
         check_live_replay_config(c)?
-        let lock = match (try freemix.replay_io.lock_replay_dir(c.store.dir)) {
-            .Ok(fd) => fd,
+        let locks = match (try freemix.replay_io.lock_replay_store(c.store)) {
+            .Ok(held) => held,
             .Err(error) => fail LiveReplayError.Store { error },
         }
         let served = try serve_quad(c)
-        std.sys.Fs.close_quiet(move lock)
+        freemix.replay_io.ReplayLocks.release(move locks)
         served
     } catch { e => Result<(), LiveReplayError>.Err(e) }
     ReplayFeed.abandon()

@@ -12,6 +12,8 @@ test "adapter: the cards, names and modes that FFmpeg prints are read" {
     // Two cards of one name are told apart by their handles only.
     let twins = [Card { name: "a", words: "Mini" }, Card { name: "b", words: "Mini" }].to_vec()
     assert find_card(twins, "Mini").is_none() && find_card(twins, "b") == .Some(twins[1].clone())
+    let collision = [Card { name: "a 1", words: "A" }, Card { name: "a_1", words: "B" }].to_vec()
+    assert find_card(collision, "a_1").is_none()
     let modes = card_modes(DLT_TABLE)
     let codes: Vec<str> = []
     for m in modes { codes.push("${m.code} ${m.mode.width}x${m.mode.height} ${m.mode.rate.num}/${m.mode.rate.den}") }
@@ -20,6 +22,15 @@ test "adapter: the cards, names and modes that FFmpeg prints are read" {
     assert modes[0].mode.scan == .InterlacedBff && modes[1].mode.scan == .InterlacedTff && modes[3].mode.scan == .Progressive
     assert knows_decklink(" DE alsa            ALSA\n D  decklink        Blackmagic DeckLink input\n", false)
     assert !knows_decklink(" D  decklink        Blackmagic DeckLink input\n", true) && !knows_decklink(" DE video4linux2,v4l2 Video4Linux2\n", false)
+}
+
+test "adapter: a key and fill negotiate only modes supported on both connectors" {
+    let fill = card_modes(DLT_TABLE)
+    let key = card_modes("\tHp50\t\t1920x1080 at 50/1 fps (interlaced, upper field first)\n\t23ps\t\t1920x1080 at 24/1 fps\n\tpal \t\t720x576 at 25/1 fps (interlaced, lower field first)")
+    assert (try paired_modes(fill, key)) is .Err(.Refused(.Mode))
+    let common = card_modes("\tkey1\t\t1920x1080 at 50/1 fps\n\tkey2\t\t1280x720 at 50/1 fps")
+    let paired = paired_modes(fill, common)?
+    assert paired.len() == 1 && paired[0].code == "Hp50" && paired[0].mode == common[0].mode
 }
 
 test "adapter: a key leaves on a second connector, from the same frames and in the wire's own range" {

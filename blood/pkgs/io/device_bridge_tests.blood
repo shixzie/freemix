@@ -241,3 +241,31 @@ test "device bridge: a returned picture's memory carries the next one, whole and
         h.reader.recycle(Vec.filled(512, 0x11u8))
     }
 }
+
+test "P010 bridge: native 4:2:0 lengths survive the ready offer and a fragmented handshake" {
+    let c = bridge_config("16x8@30000/1001:p010:timecode")?
+    let wire = bridge_encode_config(c)?
+    assert wire.len() == 19 && wire[13] == 5 && bridge_decode_config(wire.clone())? == c
+    wire[13] = 6
+    assert (try bridge_decode_config(move wire)) is .Err(.Encoding)
+    for bad in ["15x8@30:p010", "16x9@30:p010", "16x8@30:p010:alpha=straight", "16x8@30:p010:alpha=premultiplied"] {
+        assert (try bridge_config(bad)) is .Err(.Config)
+    }
+    let port = bridge_sim_port("port", .Capture, [c.mode])
+    assert bridge_refused(.Capture, port, c)? == .Some(.Refused(.Pixel))
+    port.pixels.push(.P010)
+    port.show_ready = true
+    let h = BridgeHost.new(7, .Capture, "port", c)?
+    let s = BridgeSim { ports: [move port] }
+    assert bridge_settle(mut h, mut s, 3)?.is_empty() && h.phase == .Running
+    assert h.config == c && !h.config.ready && s.config == .Some(c) && bridge_record_bytes(c) == 384
+    let m = bridge_sim_frame(c, 1799)?
+    for i in 0..192u64 { m.picture[2 * i] = (i % 4 * 64).to_u8() }
+    assert s.peer.capture(m.clone())? == .Queued
+    let got = bridge_settle(mut h, mut s, 7)?
+    assert got.len() == 1 && got[0] == m
+    for bytes in [383u64, 385, 512] {
+        let wrong = BridgeMedia { frame: 1800, picture: Vec.zeroed_u8(bytes) }
+        assert (try bridge_encode_media(c, move wrong)) is .Err(.Size)
+    }
+}

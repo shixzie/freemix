@@ -1,0 +1,50 @@
+namespace freemix.modulation
+
+priv fn fx_scale(value: i64) -> f32 { value.to_f32() / WHOLE.to_f32() }
+
+/// Build textures only for a consuming effect. The analyzer already
+/// measured this block, so the waveform needs just the latest 1024
+/// stereo samples, at their original spacing, with the same gain.
+pub fn AnalysisFrame.fx_audio(frame: AnalysisFrame, samples: [f32]) -> Option<freemix.types.FxAudio> {
+    if frame.end <= frame.first || frame.end - frame.first > MAX_ANALYSIS_FRAMES { return .None }
+    let frames = frame.end - frame.first
+    if samples.len() != frames * 2 || frame.sound.bands.len() != 8 || frame.spectrum.len() != SPECTRUM_SIZE { return .None }
+    let bands: [f32; 8] = [0.0; 8]
+    for i in 0..8 { bands[i] = fx_scale(frame.sound.bands[i]) }
+    let spectrum: Vec<f32> = []
+    for v in frame.spectrum { spectrum.push(fx_scale(v)) }
+    let waveform: Vec<f32> = []
+    let start = if frames > FFT_SIZE { frames - FFT_SIZE } else { 0 }
+    let gain = fx_scale(frame.gain) * 0.5
+    for i in start..frames {
+        let value = (samples[2 * i] + samples[2 * i + 1]) * gain
+        if !std.f32.is_finite(value) { return .None }
+        waveform.push(if value < -1.0 { -1.0 } else if value > 1.0 { 1.0 } else { value })
+    }
+    .Some(freemix.types.FxAudio { level: fx_scale(frame.sound.level), envelope: fx_scale(frame.envelope),
+        onset: frame.onset.is_some(), bands, waveform: move waveform, spectrum: move spectrum })
+}
+
+test "analysis: effects use the current reading and the last 1024 samples at the same gain" {
+    let meter = Analyser.new(AnalysisGain { trim: 2_000_000 })?
+    let pcm: Vec<f32> = []
+    for i in 0..1601 {
+        let sample = if i == 577 { -1.0f32 } else { 0.25f32 }
+        pcm.push(sample)
+        pcm.push(sample)
+    }
+    meter.analyse(100, pcm)?
+    let .Some(fx) = meter.reading().fx_audio(pcm) else { assert false; return }
+    assert fx.valid() && fx.waveform.len() == 1024 && fx.spectrum.len() == 513
+    assert fx.waveform[0] == -1.0 && fx.waveform[1023] == 0.5
+    assert fx.level == fx_scale(meter.reading().sound.level) && fx.envelope == fx_scale(meter.reading().envelope)
+    assert fx.onset == meter.reading().onset.is_some()
+    for i in 0..8 { assert fx.bands[i] == fx_scale(meter.reading().sound.bands[i]) }
+    for i in 0..513 { assert fx.spectrum[i] == fx_scale(meter.reading().spectrum[i]) }
+    assert meter.reading().fx_audio(pcm[2..]) is .None
+    fx.spectrum[507] = -0.1
+    assert !fx.valid()
+    fx.spectrum[507] = 0.0
+    fx.waveform.push(0.0)
+    assert !fx.valid()
+}

@@ -57,7 +57,9 @@ priv fn agent_extra_specs(mut out: Vec<AgentSpec>) {
     let slot = agent_param("slot", .Choice(["primary", "secondary"]), "Which of the two full screen outputs.")
     out.push(agent_spec("outputs.setDisplay", "Shows a picture full screen on a display of the daemon's machine, in the mode it has. Read devices.displays first.", .Graphics, "edit", true, [
         slot.clone(), agent_param("display", .Text { bytes: 256 }, "id from devices.displays."),
-        agent_param("source", .Text { bytes: 32 }, "program, preview, output:ID, multiview:N or confidence:N."), agent_param("scaling", .Choice(["fit", "fill", "stretch", "one_to_one"]), "How the picture is fitted.")]))
+        agent_param("source", .Text { bytes: 32 }, "program, preview, output:ID, multiview:N or confidence:N."), agent_param("scaling", .Choice(["fit", "fill", "stretch", "one_to_one"]), "How the picture is fitted."),
+        agent_param("projection", .Object, "Output width and height in pixels, test_grid and slices. Each slice has columns, rows, row-major points {x,y}, turns (0..3), flip_x, flip_y, optional crop {x,y,width,height}, mask {points in thousandths,invert} and blend {left,top,right,bottom,curve_milli,gamma_milli,black_milli}. Omit to clear.", true),
+        agent_param("show_guides", .Flag, "Show project guides on this display only. Use with program, preview or output:ID. Omit to turn off.", true)]))
     out.push(agent_spec("outputs.clearDisplay", "Ends a full screen output.", .Graphics, "edit", true, [slot]))
     out.push(agent_spec("devices.displays", "Displays of the daemon's machine with their modes, and whether it can show pictures on them.", .Graphics, "inspect", false))
 
@@ -114,7 +116,17 @@ priv fn agent_display_config(args: std.json.Value) -> freemix.protocol.DisplayOu
         _ => .Output(freemix.protocol.WireOutputId { value: agent_output_source(text) ?? fail agent_bad("source") }),
     }
     let scaling: freemix.types.OutputScaling = match agent_text(args, "scaling")? { "fit" => .Fit, "fill" => .Fill, "stretch" => .Stretch, "one_to_one" => .OneToOne, _ => fail agent_bad("scaling") }
-    freemix.protocol.DisplayOutputConfig { display: .Id(agent_text(args, "display")?), source, mode: .Current, scaling, hdr: .Auto }
+    let config = freemix.protocol.DisplayOutputConfig { display: .Id(agent_text(args, "display")?), source, mode: .Current, scaling, hdr: .Auto }
+    if agent_has(args, "projection") {
+        let projection = gx_record<freemix.types.DisplayProjection>(args, "projection")?
+        if !projection.is_valid() { fail agent_bad("projection") }
+        config.projection = .Some(move projection)
+    }
+    if agent_has(args, "show_guides") {
+        if !source.can_show_guides() { fail agent_bad("show_guides") }
+        config.show_guides = .Some(agent_bool(args, "show_guides")?)
+    }
+    move config
 }
 
 priv fn agent_display_slot(args: std.json.Value) -> freemix.protocol.DisplayOutputSlot fails { AgentError } {

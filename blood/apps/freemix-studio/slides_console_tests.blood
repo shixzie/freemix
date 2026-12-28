@@ -32,7 +32,7 @@ test "presentation input: Studio turns a page once, then reads the notes of the 
         let wanted: freemix.protocol.CommandPayload = .PageNavigate { input: deck_wire(40), navigation: .Next }
         for m in td_sent()? {
             let .Command(c) = m else { continue }
-            if c.payload == wanted { turns += 1 }
+            if c.payload == wanted && c.expected_revision == .Some(5) { turns += 1 }
         }
         assert turns == 1 && s.phase == .Turning
         td_answer(.Accepted { id: "n-turn", revision: 5, scheduled_frame: .None })?

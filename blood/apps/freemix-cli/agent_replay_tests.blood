@@ -109,7 +109,7 @@ test "agent replay: methods ask for the least role and grant" {
         assert rt_refusal(s.path, "{}") != "unknown_method"
         for p in s.params { assert p.name != "show" && p.name != "revision" && p.name != "key" }
     }
-    assert seen.len() == 48
+    assert seen.len() == 50
 }
 
 test "agent replay: reads ask for one correlated status" {
@@ -311,6 +311,23 @@ test "replay bins: agent methods name events, bins and reels by ID and refuse ch
     let music = agent_replay_plan("reels.setMusic", rt_args("{\"reel\":\"3\",\"fingerprint\":\"77\",\"file\":\"/music/bed.wav\",\"in_ms\":250}"), "q1")?
     assert music is .Change(.Reel { operation: .Music { edit } }) && edit.fingerprint == 77 && edit.music is .Some(m) && m.level_percent == 80 && m.duck_percent == 25 && m.in_ms == .Some(250)
     assert agent_replay_plan("reels.removeMusic", rt_args("{\"reel\":\"3\",\"fingerprint\":\"77\"}"), "q1")? is .Change(.Reel { operation: .Music { edit } }) && edit.music is .None
+}
+
+test "replay bin playlists: agents can load and inspect a named playlist, set speed and build the reel" {
+    assert rt_operation("replay.loadBin", r#"{"deck":"7","bin":"5"}"#) == .Some(.PlaylistFromBin { input: rt_in(7), bin: 5 })
+    assert rt_operation("replay.setPlaylistSpeed", r#"{"event":"4","speed":75}"#) == .Some(.Library { change: .PlaylistSpeed { event: 4, speed: .ThreeQuarters } })
+    assert rt_refusal("replay.loadBin", r#"{"deck":"7","bin":"4294967296"}"#) == "invalid_argument"
+    assert rt_refusal("replay.setPlaylistSpeed", r#"{"event":"9","speed":76}"#) == "invalid_argument"
+    assert rt_refusal("replay.setPlaylistSpeed", r#"{"event":"9"}"#) == "invalid_argument"
+    assert rt_refusal("reels.build", r#"{"reel":"3","name":"Best","playlist_order":true}"#) == "invalid_argument"
+    let plan = agent_replay_plan("reels.build", rt_args(r#"{"reel":"3","name":"Best","bin":"5","playlist_order":true}"#), "q1")?
+    assert plan is .Change(.Reel { operation: .Build { build: b } }) && b.filter.bin == .Some(5) && b.playlist_order == .Some(true)
+    let s = rt_status(.Some("q1"))
+    s.events = [rt_event(9)]
+    s.events[0].playlist_speed = .Some(.Half)
+    s.players[0].playlist_bin = .Some(5)
+    assert rt_reply("replay.decks", "{}", .ReplayStatus(s.clone())).contains("\"playlist_bin\":\"5\"")
+    assert rt_reply("replay.events", "{}", .ReplayStatus(s)).contains("\"playlist_speed\":50")
 }
 
 test "replay bins: agents read marks and bins and get only the events that match" {

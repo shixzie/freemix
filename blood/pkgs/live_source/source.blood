@@ -12,6 +12,8 @@ priv enum Stage {
     Stopped
     /// The next run starts at this monotonic time.
     Waiting { until: u64 }
+    /// Completed URL ticks can play during the existing reconnect delay.
+    Draining { until: u64 }
     Probing
     /// Asking FFmpeg which deinterlacers it has, before the first interlaced clip.
     Listing
@@ -37,12 +39,14 @@ priv struct Source {
     stage: Stage = .Waiting { until: 0 }
     parked: bool = false
     child: Option<u64> = .None
+    next_loop: LoopCue = .Off
     /// A sound device is read by freemix-desktop, until that proves impossible here.
     direct: bool = true
     straight: bool = false
     heard: u64 = 0
     device_latency: Option<u64> = .None
     device_priority: Option<SoundPriority> = .None
+    device_clock: Option<DeviceClock> = .None
     /// What the child has yet to read on standard input. None once that is closed.
     script: Option<Vec<u8>> = .None
     generation: u64 = 1
@@ -229,6 +233,9 @@ priv fn flush(mut s: Source) {
     s.last = []
     s.sound = []
     s.carry = []
+    s.device_clock = .None
+    s.device_latency = .None
+    s.device_priority = .None
     s.marks = []
     s.clip_ends = []
     s.frames_out = 0
@@ -242,10 +249,16 @@ priv fn flush(mut s: Source) {
     renew(mut s.burst)
 }
 
+/// A child still exiting after a nonblocking abort is polled on later passes.
+priv fn retire_child(id: u64, mut dead: Vec<u64>) needs { freemix.process.Processes } {
+    if (try freemix.process.Processes.abort(id)).is_err() { dead.push(id) }
+}
+
 /// Kills the source's child. One the system will not end yet joins `dead` for `bury`.
 priv fn drop_child(mut s: Source, mut dead: Vec<u64>) needs { freemix.process.Processes } {
+    stop_loop(mut s, mut dead)
     if s.child is .Some(id) {
-        try { freemix.process.Processes.abort(id)? } catch { _ => dead.push(id) }
+        retire_child(id, mut dead)
     }
     s.child = .None
     s.script = .None
@@ -276,20 +289,24 @@ priv const DEVICE_BACK_MS: u64 = 1_000
 priv fn give_up(mut s: Source, mut dead: Vec<u64>, e: SourceError, now: u64) needs { freemix.process.Processes } {
     drop_child(mut s, mut dead)
     drop_watch(mut s, mut dead)
-    if e == .Replaced || e == .Truncated { flush(mut s) }
+    if e == .Replaced || e == .Truncated || sound_device(s.spec) { flush(mut s) }
     s.fault = .Some(e)
     s.last_error = .Some(e)
     s.stage = .Stopped
     if s.spec.input is .Url(_) && s.attempts < s.spec.retries && retryable(e) {
-        flush(mut s)
         let ms = s.spec.retry_delay_ms
         for _ in 0..std.num.min<u64>(s.attempts, 5) { ms = std.num.min<u64>(ms * 2, 300_000) }
         s.attempts += 1
         s.reconnects += 1
-        s.stage = .Waiting { until: now + ms * NS_PER_MS }
+        let until = now + ms * NS_PER_MS
+        if e == .Disconnected && !s.paused && ms > 0 && available(s, 1) {
+            s.stage = .Draining { until }
+        } else {
+            flush(mut s)
+            s.stage = .Waiting { until }
+        }
     } else if s.spec.input is .Device(d) && d.backend == .Pulse && retryable(e) {
         // An unplugged sound device may be back at any time. Only the one with this name is ever opened.
-        flush(mut s)
         s.direct = true
         s.attempts += 1
         s.reconnects += 1
@@ -453,7 +470,9 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
     else if s.spec.input is .Device(d) && d.backend == .Pulse && s.spec.audio_channels is .Discrete { .. } {
         s.child = .Some(spawn("/bin/sh", pulse_args(d, channels), false, true)?)
     } else {
-        s.child = .Some(spawn("ffmpeg", decode_args(s.spec, s.clip, span, video, audio, channels, look, s.listed, s.decoder)?, video, audio, script.is_some(), if video { picture_pipe(is_live(s), frame_bytes(s.spec)) } else { 0 })?)
+        let args = decode_args(s.spec, s.clip, span, video, audio, channels, look, s.listed, s.decoder)?
+        s.child = .Some(start_decoder(s, args, video, audio, script.is_some())?)
+        s.next_loop = plan_loop(s, video, move args)
     }
     s.script = if script is .Some(text) { .Some(std.bytes.of_str(text)) } else { .None }
     s.stage = .Running
@@ -462,6 +481,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
     s.unread_line = s.spec.input is .Url(_) && look.deep.is_some()
     s.video_on = video
     s.audio_on = audio
+    s.device_clock = device_clock(s.spec)
     s.video_done = !video
     s.audio_done = !audio
     s.filled = 0
@@ -482,6 +502,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
 
 /// Discards one tick from both streams, or notes what has yet to arrive, so they stay in step.
 priv fn drop_tick(mut s: Source) {
+    if s.device_clock.is_some() { reset_device_clock(mut s) }
     s.burst.opening.ran_over()
     if s.burst.begun && !s.paused { note_loss(mut s) } else { s.dropped += 1 }
     let samples: u64 = 480
@@ -721,6 +742,7 @@ priv fn pump_run(mut s: Source, child: u64, now: u64) -> bool
                 s.direct = false
                 release_child(child)?
                 s.child = .None
+                flush(mut s)
                 s.stage = .Waiting { until: now }
                 return true
             }
@@ -780,8 +802,11 @@ priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemi
         let watched = pump_watch(mut s, now)?
         match s.stage {
             .Stopped => return watched,
-            .Waiting { until } => {
+            .Waiting { until } | .Draining { until } => {
                 if now < until { return watched }
+                // Each connection has its own clock. Never let an old
+                // partial picture or sample meet the next sender's bytes.
+                if s.stage is .Draining { .. } { flush(mut s) }
                 begin(mut s, now)?
                 return true
             }
@@ -798,6 +823,7 @@ priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemi
         }
         let moved = if s.stage == .Probing { pump_probe(mut s, child, now)? }
             else if s.stage == .Listing { pump_filters(mut s, child, now)? } else { pump_run(mut s, child, now)? }
+        if moved && s.stage == .Running { prepare_loop(mut s, mut dead) }
         // Only a starved reader is a stall; a full buffer or a paused source is not.
         if moved || (s.stage == .Running && tick_ready(s)) { s.moved_at = now }
         else if now > s.moved_at + s.spec.stall_ms * NS_PER_MS { fail SourceError.Stalled }
@@ -864,29 +890,43 @@ priv fn take_sound(mut s: Source, n: u64) -> Vec<f32> {
     let have = std.num.min<u64>(n, held(s))
     let width = bus_width(s.spec)
     let out: Vec<f32> = Vec.with_capacity(n * width)
-    for i in 0..have * width {
-        let bits = std.bytes.load_u32_le(s.sound, i * 4)
-        out.push(if bits & 0x7f80_0000 == 0x7f80_0000 { 0.0 } else { std.f32.from_bits(bits) })
-    }
+    for i in 0..have * width { out.push(queued_sample(s.sound, i)) }
     while out.len() < n * width { out.push(0.0) }
     s.sound.consume(have * width * 4)
     s.samples_out += n
     out
 }
 
+priv fn put_sound(s: Source, mut block: Block, move samples: Vec<f32>) {
+    if s.spec.audio_channels is .Discrete { channels } {
+        block.embedded = .Some(EmbeddedSound { channels, samples: move samples, layout: block_layout(s, block.clip) })
+    } else { block.audio = .Some(move samples) }
+}
+
+priv fn check_pull_size(s: Source, n: u64) fails { SourceError } {
+    if !s.spec.audio { return }
+    if n == 0 || n > MAX_READ { fail SourceError.InvalidRead }
+    if !has_video(s) { return }
+    let tick = tick_start(s, s.frames_out + 1) - tick_start(s, s.frames_out)
+    if n > tick + 1 || n + 1 < tick { fail SourceError.InvalidRead }
+}
+
 priv fn read_tick(mut s: Source, n: u64) -> Block fails { SourceError } {
-    if s.spec.audio {
-        if n == 0 || n > MAX_READ { fail SourceError.InvalidRead }
-        if has_video(s) {
-            let tick = tick_start(s, s.frames_out + 1) - tick_start(s, s.frames_out)
-            if n > tick + 1 || n + 1 < tick { fail SourceError.InvalidRead }
-        }
-    }
+    check_pull_size(s, n)?
     let at = position(s)
     let block = Block { state: state_of(s), clip: at.clip, position_ms: at.base_ms, generation: s.generation }
     if s.paused {
         if !(s.stage == .Stopped && s.frames.len() == 0 && held(s) == 0) { block.state = .Paused }
         if ready_frames(s) > 0 { block.image = picture(s, s.frames[0].clone()) }
+        return block
+    }
+    if s.device_clock.take() is .Some(previous) {
+        let clock = previous
+        if device_pull(mut s, mut clock, n) is .Some(samples) {
+            block.state = .Playing
+            put_sound(s, mut block, move samples)
+        }
+        s.device_clock = .Some(clock)
         return block
     }
     // Once nothing more will come, a short remainder is played out with silence.
@@ -915,9 +955,7 @@ priv fn read_tick(mut s: Source, n: u64) -> Block fails { SourceError } {
     if s.spec.audio {
         block.padded = n - std.num.min<u64>(n, held(s))
         let samples = next_sound(mut s, n, cut)
-        if s.spec.audio_channels is .Discrete { channels } {
-            block.embedded = .Some(EmbeddedSound { channels, samples: move samples, layout: block_layout(s, at.clip) })
-        } else { block.audio = .Some(move samples) }
+        put_sound(s, mut block, move samples)
     }
     block
 }

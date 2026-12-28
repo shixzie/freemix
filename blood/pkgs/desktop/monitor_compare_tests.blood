@@ -31,9 +31,9 @@ test "monitor compare: histogram places brightness and joins the scope cycle" {
     assert drawn.rgba[(127 * 256 + 126) * 4 + 1] == 8 && drawn.rgba[126 * 4] == 6
     assert valid_png(study(flat(9, 16, 10, 200, 90).view_of(), true, Inquiry { scope: 4 }).chart.view_of())
     let look = Look {}
-    for kind in 1..5 { assert look_action(mut look, .ScopeNext) && look.scope == kind }
+    for kind in 1..SCOPE_NAMES.len() { assert look_action(mut look, .ScopeNext) && look.scope == kind }
     assert look_action(mut look, .ScopeNext) && look.scope == 0
-    assert look_action(mut look, .Scope(4)) && checked(look, .Scope(4)) && !look_action(mut look, .Scope(5))
+    assert look_action(mut look, .Scope(4)) && checked(look, .Scope(4)) && !look_action(mut look, .Scope(SCOPE_NAMES.len()))
 }
 
 test "monitor compare: the split shows the reference left and leaves the live side untouched" {
@@ -215,11 +215,17 @@ test "monitor compare: buttons are reachable, spoken and explained in two langua
             let r = item.rect
             if item.action == .Compare || item.action == .GrabChecked || item.action == .CheckNext {
                 found += 1
-                assert speak(item).contains("Preview") && item.hint.contains(" / ")
+                assert speak(item).contains("Preview") && !item.hint.is_empty() && !item.hint.contains(" / ")
+                assert item.hint == switcher_text(action_hint(item.action), false)
             }
             assert hit(tiles, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }) == item.action
         }
         assert found == 3
+    }
+    desk.spanish = true
+    let translated = layout(desk, box_at(0.0, 0.0, 800.0, 560.0))
+    for action in [Action.Compare, .GrabChecked, .CheckNext] {
+        assert translated.any { row => row.action == action && speak(row).contains("Previo") && row.hint == switcher_text(action_hint(action), true) }
     }
     let explained = 0u64
     for entry in entries() {
@@ -232,6 +238,8 @@ test "monitor compare: buttons are reachable, spoken and explained in two langua
     desk.look.check = 3
     desk.look.compare = true
     desk.held = "Program Camera 1"
+    assert check_text(desk).contains("referencia Program Camera 1, derecha: en directo")
+    desk.spanish = false
     assert check_text(desk).starts_with("CHECK PREVIEW   ·   left: reference Program Camera 1, right: live")
     assert monitor_label(desk.look, false) == "Preview monitor, reference on the left, Clipping check"
     assert monitor_label(desk.look, true) == "Program monitor"

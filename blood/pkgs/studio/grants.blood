@@ -24,7 +24,7 @@ priv fn grant_kind(option: str) -> Option<GrantKind> {
         "--video-encoder" => .Some(.Encoder),
         "--video-decoder" => .Some(.Decoder),
         "--record-program" | "--record-program-2" => .Some(.Movie),
-        "--record-fallback-dir" | "--web-state-dir" | "--diagnostic-display-inventory"
+        "--record-fallback-dir" | "--web-state-dir" | "--stills-dir" | "--diagnostic-display-inventory"
         | "--diagnostic-capture-inventory" | "--camera-helper" | "--control-surface" => .Some(.Path),
         "--record-output" | "--record-output-2" | "--allow-stream" | "--allow-capture" | "--allow-network-input" => .Some(.Id),
         "--live-lan-listen" => .Some(.Listen),
@@ -73,6 +73,9 @@ pub fn StudioDaemonGrants.take(mut grants: StudioDaemonGrants, args: Vec<str>, a
 }
 
 priv fn validate_grant_value(kind: GrantKind, option: str, value: str) fails { StudioGrantError } {
+    if option == "--stills-dir" && !freemix.protocol.valid_import_path(value) {
+        fail StudioGrantError { message: "--stills-dir requires an absolute folder outside the project" }
+    }
     if option == "--camera-helper" && (!value.starts_with("/") || value.ends_with("/")) {
         fail StudioGrantError { message: "--camera-helper requires an absolute file path" }
     }

@@ -179,13 +179,14 @@ priv layer Driver: http.Ticker
     }
 }
 
-/// The two pictures that the operator page shows.
-priv layer StillMonitors(png: Vec<u8>): http.App needs { http.App, freemix.api.TokenAuthenticator } {
+/// The operator page's static picture and its independent project layer.
+priv layer StillMonitors(png: Vec<u8>, guides: Vec<u8>): http.App needs { http.App, freemix.api.TokenAuthenticator } {
     fn handle(mut req: http.Request) -> http.Response {
         let path = std.bytes.to_str(req.path()) ?? ""
-        if path == "/api/monitor/program" || path == "/api/monitor/preview" {
+        if path == "/api/monitor/program" || path == "/api/monitor/preview" || path == "/api/monitor/guides" {
             if freemix.api.TokenAuthenticator.authenticate(req.bearer() ?? "") is .None { return http.Response.status(401) }
-            return http.Response.bytes(200, png.clone()).with_content_type("image/png")
+            return http.Response.bytes(200, if path == "/api/monitor/guides" { guides.clone() } else { png.clone() })
+                .with_content_type("image/png")
         }
         http.App.handle(mut req)
     }
@@ -218,8 +219,14 @@ priv fn serve(port: u16, state_dir: str, locale_dir: str) -> u8 needs { std.sys.
     if viewer.is_empty() || graphics.is_empty() || operator.is_empty() { return 1 }
     let core = demo_core() catch { _ => return 1 }
     let seed = freemix.web_access.open_web_access(.Some(state_dir.clone())) catch { _ => return 1 }
-    // One gray pixel.
-    let still = std.enc.base64_decode_vec(std.bytes.of_str("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNoAAAAggCBd81ytgAAAABJRU5ErkJggg=="), .Standard) catch { _ => [] }
+    let project = core.project_template
+    let still = freemix.live_video.monitor_png(mut freemix.live_video.Cache.new(), freemix.engine.authority_show_view(core.engine),
+        project, [], .Program) catch {
+        error => { std.sys.Stdio.eprintln("freemix-web-probe: Program monitor failed (${std.text.show(error)})"); return 1 }
+    }
+    let guides = freemix.live_video.monitor_guide_png(project.safe_area_guides, project.settings.video.dims) catch {
+        error => { std.sys.Stdio.eprintln("freemix-web-probe: project guides failed (${std.text.show(error)})"); return 1 }
+    }
     provide { WorkStudio, OrderQueue, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
         freemix.web_access.WebAccess.Live(seed), freemix.web_access.ClientAddress.Shared,
         freemix.catalog.Catalogs.Loaded(languages), ProbeReplay, freemix.ingress.Editors.Unavailable,
@@ -228,7 +235,7 @@ priv fn serve(port: u16, state_dir: str, locale_dir: str) -> u8 needs { std.sys.
         provide { ProbeShow(core), freemix.web_access.DeviceTokens } {
             provide { ProbeEditors, freemix.gateway.BrowserPreviews, freemix.gateway.TallySource.Snapshot,
                 freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
-                provide { StillMonitors(still), freemix.web_access.PairingApi } {
+                provide { StillMonitors(still, guides), freemix.web_access.PairingApi } {
                     provide { freemix.gateway.LocalizedBrowser, Driver, freemix.gateway.TallyTicker } {
                         provide { http.Exchange.FromApp, freemix.gateway.TallyPush, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
                             scope {

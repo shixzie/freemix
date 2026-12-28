@@ -28,16 +28,43 @@ pub struct SceneLayout {
     pub layers: Vec<freemix.model.Layer>
     /// The highest layer number the scene ever used.
     pub top_layer: u64 = 0
+    @std.Json(omit_empty: true) pub reference: Option<freemix.types.SceneReference> = .None
+}
+
+priv fn scene_flatten_mode(show: ShowState, scene: freemix.types.SceneId) -> freemix.model.SceneFlattenMode {
+    let mode: freemix.model.SceneFlattenMode = .Auto
+    for row in show.scene_flatten { if row.scene == scene { mode = row.mode } }
+    mode
 }
 
 pub fn ShowState.scene_layout(show: ShowState, scene: freemix.types.SceneId) -> Option<SceneLayout> {
     let .Some(i) = show.scene_index(scene) else { return .None }
-    let flatten: freemix.model.SceneFlattenMode = .Auto
-    for row in show.scene_flatten { if row.scene == scene { flatten = row.mode } }
     .Some(SceneLayout {
-        width: show.canvas.width, height: show.canvas.height, flatten,
+        width: show.canvas.width, height: show.canvas.height, flatten: scene_flatten_mode(show, scene),
+        reference: show.scenes[i].reference,
         layers: show.scenes[i].layers.clone(), top_layer: top_layer_number(show, scene),
     })
+}
+
+priv fn set_scene_flatten(mut show: ShowState, scene: freemix.types.SceneId,
+    mode: freemix.model.SceneFlattenMode) -> Result<(), freemix.command.Rejection> {
+    let _ = require_scene_index(show, scene)?
+    let found = false
+    for row in mut show.scene_flatten {
+        if row.scene == scene { row.mode = mode; found = true }
+    }
+    if !found { show.scene_flatten.push(freemix.model.SceneFlattenEntry { scene, mode }) }
+    .Ok(())
+}
+
+priv fn set_scene_reference(mut show: ShowState, scene: freemix.types.SceneId,
+    reference: Option<freemix.types.SceneReference>) -> Result<(), freemix.command.Rejection> {
+    let at = require_scene_index(show, scene)?
+    if reference is .Some(r) && !r.is_valid() {
+        return .Err(reject_invalid("reference", "invalid_scene_reference", "choose Fit or Fill and a valid canvas size"))
+    }
+    show.scenes[at].reference = reference
+    .Ok(())
 }
 
 priv fn require_scene_index(show: ShowState, scene: freemix.types.SceneId) -> Result<u64, freemix.command.Rejection> {
@@ -79,6 +106,8 @@ priv fn reject_layer_error(error: freemix.model.ModelError, layer: freemix.types
             reject_invalid(if adding { "spec" } else { "mask" }, "invalid_mask", "the mask must be nonempty and inside the cropped source"),
         .OutOfRange { field: "layers.key" } =>
             reject_invalid(if adding { "spec" } else { "key" }, "invalid_key", "the layer key is out of range"),
+        .OutOfRange { field: "layers.modulation" } =>
+            reject_invalid(if adding { "spec" } else { "modulation" }, "invalid_modulation", "the modulation target, source or range is invalid"),
         .OutOfRange { field: "layers.matte" } | .Invalid { field: "layers.matte", .. }
         | .TooFew { what: "layers.matte", .. } | .TooMany { what: "layers.matte", .. } =>
             reject_invalid(if adding { "spec" } else { "matte" }, "invalid_matte",
@@ -129,6 +158,7 @@ priv fn check_layer_reference(show: ShowState, scene: freemix.types.SceneId, sou
 priv fn check_layer_references(show: ShowState, scene: freemix.types.SceneId, layer: freemix.model.Layer,
     source_field: str, key_field: str) -> Result<(), freemix.command.Rejection> {
     check_layer_reference(show, scene, layer.source, source_field)?
+    if layer.modulation is .Some(p) { check_analysis_source(show, p)? }
     if layer.key is .Some(key) && key.key_input() is .Some(id) {
         check_layer_reference(show, scene, .Input { id }, key_field)?
     }
@@ -172,6 +202,10 @@ priv fn apply_layer_edit(mut show: ShowState, edit: SceneLayerEdit, restoring: b
             }
             true
         },
+        .Modulation { settings } => {
+            if settings is .Some(p) { check_analysis_source(show, p)? }
+            true
+        },
         .Appearance { .. } => true,
         .Remove => {
             if layer_graded(show, edit.scene, edit.layer) {
@@ -182,6 +216,7 @@ priv fn apply_layer_edit(mut show: ShowState, edit: SceneLayerEdit, restoring: b
         },
         _ => false,
     }
+    if edit.change is .Modulation { .. } | .Add { .. } { check_motion_limit(show, updated)? }
     show.scenes[at] = move updated
     if exposes { check_layer_air(show)? }
     announce_layer(show, edit.scene, edit.layer, .Some(edit.clone()), mut events)
@@ -210,6 +245,11 @@ priv fn replace_layer(mut show: ShowState, scene: freemix.types.SceneId, layer: 
         return .Err(reject_layer_error(.Locked { what: "too_many_enabled_layers" }, layer.id, false))
     }
     check_layer_references(show, scene, layer, "source", "key")?
+    if layer.modulation != show.scenes[at].layers[index].modulation {
+        let candidate = show.scenes[at].clone()
+        candidate.layers[index] = layer.clone()
+        check_motion_limit(show, candidate)?
+    }
     show.scenes[at].layers[index] = layer.clone()
     check_layer_air(show)?
     announce_layer(show, scene, layer.id, .None, mut events)
@@ -228,6 +268,7 @@ priv fn command_edits_scene(show: ShowState, command: EngineCommand, scene: free
         .EditSceneLayer { edit } => edit.scene == scene,
         .AddSceneLayer { scene: id, .. } | .UpdateSceneLayer { scene: id, .. }
         | .RemoveSceneLayer { scene: id, .. } | .SetSceneFlatten { scene: id, .. }
+        | .SetSceneReference { scene: id, .. }
         | .SetSceneAnimation { scene: id, .. } | .SetVirtualSet { scene: id, .. } => id == scene,
         .Grade { edit: .SetLibrary { grade }, .. } => show.grading.layers.any { row =>
             row.target.scene == scene && row.source == .Library { id: grade.id }
@@ -255,6 +296,7 @@ priv fn layer_edit_inverse(show: ShowState, edit: SceneLayerEdit) -> Option<Engi
             .Key { .. } => .Key { key: old.key },
             .Matte { .. } => .Matte { matte: old.matte.clone() },
             .Effects { .. } => .Effects { effects: old.effects.clone() },
+            .Modulation { .. } => .Modulation { settings: old.modulation.clone() },
             .Move { .. } => .Move { index: i },
             .Source { .. } => .Source { source: old.source },
             .Add { .. } | .Remove => .Add { index: i, layer: old },
@@ -274,6 +316,7 @@ priv fn gesture_property(change: freemix.model.SceneLayerChange) -> u8 {
         .Key { .. } => 6,
         .Effects { .. } => 7,
         .Matte { .. } => 8,
+        .Modulation { .. } => 9,
         .Move { .. } | .Add { .. } | .Remove | .Source { .. } => 0,
     }
 }

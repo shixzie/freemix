@@ -41,7 +41,7 @@ pub layer MidiWhen(mac: bool, place: freemix.raw_midi.RawPlace): MidiSystem need
     }
     fn connect(source: u32, tag: u64) -> bool {
         if mac { return MidiSystem.connect(source, tag) }
-        state.with { mut s => if s.on { s.ports.connect(source, tag) } else { false } }
+        state.with { mut s => if s.on { s.ports.connect(source, tag, tempo_tag(tag)) } else { false } }
     }
     fn disconnect(source: u32) {
         if mac { MidiSystem.disconnect(source); return }

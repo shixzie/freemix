@@ -40,6 +40,17 @@ priv fn no_way(what: str, code: i32) -> Failure { Failure { message: "cannot con
 pub fn confine(want: Confinement) -> Report
     needs { Kernel, std.sys.Fs } fails { Failure } {
     if want.profile is .Tool { fail Failure { message: "a tool is confined by become_confined" } }
+    if want.profile is .Effects { return take_away(Confinement { graphics: true, ..want.clone() }, "")? }
+    take_away(want, "")?
+}
+
+/// The same effects policy without graphics device access. No
+/// caller-supplied devices, writable locations or network in this mode.
+pub fn confine_software_effect(want: Confinement) -> Report
+    needs { Kernel, std.sys.Fs } fails { Failure } {
+    if !(want.profile is .Effects) || want.graphics || want.network || !want.devices.is_empty() || !want.written.is_empty() {
+        fail Failure { message: "invalid software effect rights" }
+    }
     take_away(want, "")?
 }
 
@@ -208,7 +219,7 @@ priv fn show_paths(rules: u64, want: Confinement, program: str, all: u64) needs 
     let read: u64 = 0xc
     show_some(rules, SYSTEM_SHOWN, read)?
     show_some(rules, PLAIN_DEVICES, 0x6)?
-    if want.profile is .Effects || want.graphics { show_some(rules, GRAPHICS_DEVICES, all & 0x800e)? }
+    if want.graphics { show_some(rules, GRAPHICS_DEVICES, all & 0x800e)? }
     if want.network { show_some(rules, NETWORK_SHOWN, read)? }
     // Reading and running, for one program and what the kernel loads it with.
     if want.profile is .Tool {

@@ -75,11 +75,39 @@ def delay(path, seconds):
     if max(means) - min(means) > 240: sys.exit('   the delay wanders by more than 5 ms')
     print('DELAY %d' % (sum(good) / len(good)))
 
+def loop_delay(sent, heard, told):
+    """Compare each click with the last player and recorder samples on its own trip."""
+    def sample(name, when):
+        for stamp, frames in reversed(told[name]):
+            if stamp > when: continue
+            if when - stamp > 2 or frames <= 0: break
+            return frames * 1000 / RATE
+        raise ValueError('missing or stale latency from ' + name)
+    def middle(values):
+        return sorted(values)[len(values) // 2]
+    trips, play, capture, reports, errors = [], [], [], [], []
+    # Exclude startup and drain. Do not pair a missing answer with a later click.
+    for start, end in zip(sent[5:], sent[6:]):
+        answers = [h for h in heard if start < h < end]
+        if len(answers) != 1: raise ValueError('missing or duplicate answer to a click')
+        finish = answers[0]
+        play.append(sample('play', start))
+        capture.append(sample('capture', finish))
+        trips.append((finish - start) * 1000)
+        reports.append(play[-1] + capture[-1])
+        errors.append(abs(trips[-1] - reports[-1]))
+    if not trips: raise ValueError('no clicks after startup')
+    measured, reported = middle(trips), middle(reports)
+    print('   %d clicks: measured %.1f ms (%.1f to %.1f); reported %.1f ms (play %.1f, capture %.1f); median paired error %.1f ms' %
+          (len(trips), measured, min(trips), max(trips), reported, middle(play), middle(capture), middle(errors)))
+    if abs(measured - reported) > 12 or middle(errors) > 12:
+        raise ValueError('the latency report is more than 12 ms off')
+
 def loop(helper, sink, n):
-    told = {}
+    told = {'capture': [], 'play': []}
     def listen(name, pipe):
         for line in pipe:
-            if line.startswith(b'latency '): told[name] = int(line[8:])
+            if line.startswith(b'latency '): told[name].append((time.monotonic(), int(line[8:])))
     r, w = os.pipe()
     # The helper writes to descriptor 3.
     cap = subprocess.Popen(['/bin/sh', '-c', 'exec "$@" 3>&%d' % w, 'sh', helper, 'capture', sink + '.monitor', str(n)], pass_fds=[w], stderr=subprocess.PIPE)
@@ -87,7 +115,7 @@ def loop(helper, sink, n):
     play = subprocess.Popen([helper, 'play', sink, str(n)], stdin=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
     import fcntl; fcntl.fcntl(play.stdin, 1031, 2048 * n * 4)
     for name, p in (('capture', cap), ('play', play)): threading.Thread(target=listen, args=(name, p.stderr), daemon=True).start()
-    heard, sent, stop = [], [], [False]
+    heard, sent = [], []
     def read():
         rest, last = b'', 0
         while True:
@@ -99,15 +127,16 @@ def loop(helper, sink, n):
     threading.Thread(target=read, daemon=True).start()
     quiet, loud = bytes(240 * n * 4), array.array('f', [0.5] * (240 * n)).tobytes()
     for block in range(200 * 12):
-        play.stdin.write(loud if block % 80 == 79 else quiet)
+        chunk = memoryview(loud if block % 80 == 79 else quiet)
+        while chunk:
+            written = play.stdin.write(chunk)
+            if not written: sys.exit('   player pipe stopped accepting sound')
+            chunk = chunk[written:]
         if block % 80 == 79: sent.append(time.monotonic())
-    said = dict(told)   # before the input runs dry
     time.sleep(0.5); play.stdin.close(); code = play.wait(5); cap.kill()
-    trips = [min(h - s for h in heard if h > s) * 1000 for s in sent[5:-1]]
-    trips.sort(); mid = trips[len(trips) // 2]; says = (said.get('play', 0) + said.get('capture', 0)) / 48
-    print('   %d clicks: measured %.1f ms (%.1f to %.1f); reported %.1f ms (play %.1f, capture %.1f)' % (len(trips), mid, trips[0], trips[-1], says, said.get('play', 0) / 48, said.get('capture', 0) / 48))
     if code != 0 or len(heard) < len(sent) - 1: sys.exit('   %d of %d clicks, exit %s' % (len(heard), len(sent), code))
-    if abs(mid - says) > 12: sys.exit('   the report is more than 12 ms off')
+    try: loop_delay(sent, heard, told)
+    except ValueError as exc: sys.exit('   ' + str(exc))
 
 def unbroken(path, n, c):
     # Channel `c` holds a tone of 1 kHz. Each sample follows from the two before it, so one lost or doubled block shows.
@@ -215,15 +244,16 @@ def changes(path, delay):
         if key != last or any(abs(float(row.split()[0]) - v) < 3 for v in near[:6]): print('  ', row.strip())
         last = key
 
-job, rest = sys.argv[1], sys.argv[2:]
-if job == 'tones': sys.stdout.buffer.write(second(int(rest[0]), lambda c, i: 0.1 * math.sin(2 * math.pi * (300 + 100 * c + int(rest[1])) * i / RATE)))
-elif job == 'clicks': sys.stdout.buffer.write(second(int(rest[0]), lambda c, i: (0.5 if i < 240 else 0.0) if c == 0 else 0.2 * math.sin(2 * math.pi * 1000 * i / RATE + 0.7)))
-elif job == 'levels': levels(rest[0], int(rest[1]), eval(rest[2]))
-elif job == 'delay': delay(rest[0], int(rest[1]))
-elif job == 'changes': changes(rest[0], rest[1])
-elif job == 'again': again(rest[0])
-elif job == 'unbroken': unbroken(rest[0], int(rest[1]), int(rest[2]))
-elif job == 'misses': misses(rest[0])
-elif job == 'blame': blame(*rest)
-elif job == 'stalls': stalls(float(rest[0]))
-elif job == 'loop': loop(rest[0], rest[1], int(rest[2]))
+if __name__ == '__main__':
+    job, rest = sys.argv[1], sys.argv[2:]
+    if job == 'tones': sys.stdout.buffer.write(second(int(rest[0]), lambda c, i: 0.1 * math.sin(2 * math.pi * (300 + 100 * c + int(rest[1])) * i / RATE)))
+    elif job == 'clicks': sys.stdout.buffer.write(second(int(rest[0]), lambda c, i: (0.5 if i < 240 else 0.0) if c == 0 else 0.2 * math.sin(2 * math.pi * 1000 * i / RATE + 0.7)))
+    elif job == 'levels': levels(rest[0], int(rest[1]), eval(rest[2]))
+    elif job == 'delay': delay(rest[0], int(rest[1]))
+    elif job == 'changes': changes(rest[0], rest[1])
+    elif job == 'again': again(rest[0])
+    elif job == 'unbroken': unbroken(rest[0], int(rest[1]), int(rest[2]))
+    elif job == 'misses': misses(rest[0])
+    elif job == 'blame': blame(*rest)
+    elif job == 'stalls': stalls(float(rest[0]))
+    elif job == 'loop': loop(rest[0], rest[1], int(rest[2]))

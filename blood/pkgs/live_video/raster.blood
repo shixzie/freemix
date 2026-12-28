@@ -12,6 +12,9 @@ pub service Raster {
         fails { freemix.compositor.TransitionError }
     /// Works on `out`, which holds whole lines of `line` bytes.
     fn rows(mut out: [u8], line: u64, work: PixelWork)
+    /// False leaves the original pixels intact for the shared row path.
+    fn effects(mut _data: [u8], _width: u64, _height: u64, _steps: [freemix.compositor.VideoEffect],
+        _key: Option<freemix.compositor.KeyPass>) -> bool { false }
     /// Whether every pixel of packed RGBA8 has full alpha.
     fn opaque(data: [u8], line: u64) -> bool
     /// Whether both hold the same bytes.
@@ -69,7 +72,19 @@ pub layer Raster.Accelerated: Raster needs { freemix.metal.MetalCompositor, Rast
         }
         Raster.transition(plan, from, to)?
     }
-    fn rows(mut out: [u8], line: u64, work: PixelWork) { Raster.rows(mut out, line, work) }
+    fn effects(mut data: [u8], width: u64, height: u64, steps: [freemix.compositor.VideoEffect],
+        key: Option<freemix.compositor.KeyPass>) -> bool {
+        if width > 16_384 || height > 16_384 { return false }
+        let size = freemix.metal.MetalSize { width: width.to_u32(), height: height.to_u32() }
+        if key is .Some(k) { return (try freemix.metal.MetalCompositor.key_effects(size, k, steps, mut data)).is_ok() }
+        (try freemix.metal.MetalCompositor.effects(size, steps, mut data)).is_ok()
+    }
+    fn rows(mut out: [u8], line: u64, work: PixelWork) {
+        if work is .Geometric { plan, from, to, width, height } {
+            if project_transition(plan, from[0..from.len()], to[0..to.len()], width, height, mut out) { return }
+        }
+        Raster.rows(mut out, line, work)
+    }
     fn opaque(data: [u8], line: u64) -> bool { Raster.opaque(data, line) }
     fn same(a: [u8], b: [u8], line: u64) -> bool { Raster.same(a, b, line) }
     fn set(plan: freemix.virtualset.FramePlan, pictures: [freemix.virtualset.SetSource]) -> freemix.virtualset.SetSurface
@@ -78,7 +93,27 @@ pub layer Raster.Accelerated: Raster needs { freemix.metal.MetalCompositor, Rast
     }
 }
 
-/// `render` with scenes and crossfades on the GPU and the rest of the scene
+/// Limit the additional map to 68 MiB for an up to 4096 x 2160 picture.
+/// The pool computes independent rows before the GPU samples either frame.
+priv fn project_transition(plan: freemix.video.GeometricPlan, from: [u8], to: [u8], width: u64, height: u64, mut out: [u8])
+    -> bool needs { freemix.metal.MetalCompositor, Raster } {
+    if !valid_size(width, height) || !plan.fits(width, height) { return false }
+    if !freemix.metal.has_device() { return false }
+    let kind = plan.projection()
+    if kind is .CrossZoom { denominator, .. } && denominator > freemix.metal.METAL_MAX_MIX_DENOMINATOR { return false }
+    let (head, line) = kind.layout(width, height)
+    let map = Vec.zeroed_u8(head + height * line)
+    if head > 0 { plan.project_header(height, mut map[0..head]) }
+    if line > 0 {
+        Raster.rows(mut map[head..head + height * line], line, .Project { plan, height })
+    }
+    let size = freemix.metal.MetalSize { width: width.to_u32(), height: height.to_u32() }
+    let rendered = try freemix.metal.MetalCompositor.project(size,
+        freemix.metal.MetalFrame { pixels: from }, freemix.metal.MetalFrame { pixels: to }, kind, map, mut out)
+    rendered is .Ok(_)
+}
+
+/// `render` with scenes, crossfades and geometric transitions on the GPU and the rest of the scene
 /// work shared over the task pool. Same arguments, same pixels, same errors.
 /// Provide `freemix.metal.MetalCompositor.Live` where a GPU opens, otherwise
 /// `freemix.metal.MetalCompositor.Unavailable`; one compositor serves every
@@ -87,7 +122,7 @@ pub fn render_fast(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
 ) -> freemix.types.RawVideo needs { freemix.metal.MetalCompositor, std.tasks.Tasks } fails { VideoError } {
-    provide { Raster.Pooled, Raster.Accelerated, Bands.Pooled } { render_on(mut cache, show, project, sources, bus, width, height)? }
+    provide { Raster.Pooled, Raster.Accelerated, Bands.Pooled, Bands.Accelerated } { render_on(mut cache, show, project, sources, bus, width, height)? }
 }
 
 /// The calling thread owns the display and socket loop. Do not give a worker
@@ -96,7 +131,7 @@ pub fn render_local(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
 ) -> freemix.types.RawVideo needs { freemix.metal.MetalCompositor } fails { VideoError } {
-    provide { Raster.Cpu, Bands.Inline } { render_banded(mut cache, show, project, sources, bus, width, height)? }
+    provide { Raster.Cpu, Bands.Inline, Bands.Accelerated } { render_banded(mut cache, show, project, sources, bus, width, height)? }
 }
 
 /// `render_local` with the rows wherever `Raster` and `Bands` put them.

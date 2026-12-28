@@ -68,6 +68,7 @@ priv fn commit_media_steps(
             }
         }
     }
+    core.observe_media_delivery()
     let failures = 0u64
     for step in steps {
         if step is .Advance { input, from } && !auto_advance(mut core, input, from) {

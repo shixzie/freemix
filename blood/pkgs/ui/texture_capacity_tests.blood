@@ -1,0 +1,17 @@
+namespace freemix.ui
+
+test "texture capacity: Statistics distinguishes the rehearsal, elapsed work and estimate in both languages" {
+    let row = freemix.protocol.StatisticsRow { metric: "texture.sustained", unit: "count", subject: "HAP 1920x1080 60/1", value: .Some(5) }
+    let measured = station_row_text(row)
+    assert measured.en == "Layers sustained in rehearsal HAP 1920x1080 60/1: 5"
+    assert measured.es == "Capas sostenidas en ensayo HAP 1920x1080 60/1: 5"
+    row.metric = "texture.estimate"
+    row.value = .Some(6)
+    let estimate = station_row_text(row)
+    assert estimate.en == "Estimated playable layers HAP 1920x1080 60/1: 6"
+    assert estimate.es == "Capas reproducibles estimadas HAP 1920x1080 60/1: 6"
+    row.metric = "texture.marginal"
+    row.unit = "microseconds"
+    row.value = .Some(1_500)
+    assert station_row_text(row).en == "Extra time per layer HAP 1920x1080 60/1: 1.5 ms"
+}

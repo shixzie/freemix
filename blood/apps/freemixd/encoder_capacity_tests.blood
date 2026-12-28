@@ -1,0 +1,48 @@
+namespace freemixd_main
+
+// An existing decoder, followed by a software encoder that starts just
+// after the sampler scanned the process list. Neither process is real.
+priv layer EncoderCountersScript: freemix.daemon_statistics.CounterFiles needs { WardBook } {
+    fn read(path: str, _most: u64) -> Option<str> {
+        let seconds = WardBook.now() / 1_000_000_000
+        match path {
+            "/proc/stat" => .Some("cpu ${seconds * 10} 0 0 ${seconds * 90} 0 0 0 0\n"),
+            "/proc/self/stat" => .Some("9 (freemixd) S 1 2 3 4 5 6 7 8 9 10 0 0 0"),
+            "/proc/20/stat" => .Some("20 (ffmpeg) S 9 2 3 4 5 6 7 8 9 10 ${seconds * 7} 0 0 0 20 0 1 0 5"),
+            "/proc/21/stat" => .Some("21 (ffmpeg) S 9 2 3 4 5 6 7 8 9 10 ${seconds * 23} 0 0 0 20 0 1 0 140"),
+            _ => .None,
+        }
+    }
+    fn names(dir: str, _most: u64) -> Option<Vec<str>> {
+        if dir != "/proc" { return .None }
+        if WardBook.now() < 2_000_000_000 { .Some(["20"].to_vec()) } else { .Some(["20", "21"].to_vec()) }
+    }
+    fn space(_dir: str) -> Option<freemix.daemon_statistics.VolumeSpace> { .None }
+}
+
+test "capacity: Statistics prices a running software output only after observing its own child twice" {
+    provide { std.sys.Host, std.os.Libc, SentAlertMemory(.Delivered), WardNotes } {
+        provide { SentSender, WardClock, EncoderCountersScript } { provide { StatisticsDesk.Live(AlertLaunch {}, 7, []) } {
+            for second in 1..=8 {
+                WardBook.nap(1_000_000_000)
+                let facts = ShowFacts { hardware: .Some(freemix.live_sink.HardwareJobs {}) }
+                if second >= 2 {
+                    let frames = 60 * (second - 1)
+                    facts.encoders.push(freemix.daemon_statistics.EncoderCounters { id: 1, recorder: false, generation: 1,
+                        accepted: frames, encoded: frames, dropped: 0, queued: 0, pixels: 1_920 * 1_080, hardware: false })
+                    facts.encoder_pids.push(if second == 8 { 22 } else { 21 })
+                }
+                StatisticsDesk.offer(move facts)
+                StatisticsDesk.measure()
+                let .Some(page) = StatisticsDesk.page() else { return assert false }
+                if second == 1 { assert page.extra.reason == "no_encoder"; continue }
+                if second > 2 { assert page.encoders[0].encoded_centi_fps == .Some(6_000) }
+                if second == 7 {
+                    assert page.extra.answer == "yes" && page.extra.reason == "fits" && page.extra.cost_permille == .Some(300)
+                } else {
+                    assert page.extra.answer == "unknown" && page.extra.reason == "not_measured" && page.extra.cost_permille.is_none()
+                }
+            }
+        } }
+    }
+}

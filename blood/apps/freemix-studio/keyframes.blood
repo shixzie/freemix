@@ -26,6 +26,9 @@ priv const KF_RETIME: i64 = 1218
 priv const KF_TIMES: i64 = 1219
 priv const KF_BACK: i64 = 1220
 priv const KF_AHEAD: i64 = 1221
+priv const KF_LIBRARY: i64 = 1222
+priv const KF_STORE: i64 = 1223
+priv const KF_ERASE: i64 = 1224
 priv const KF_LAST: i64 = 1249
 
 priv const KF_TIME_W: f64 = 490.0
@@ -91,6 +94,7 @@ priv enum KfDrag {
 
 priv struct KeyframesState {
     edit: freemix.animation.KeySession
+    library: KfLibraryState = KfLibraryState {}
     kind: freemix.animation.KeyKind = .Scene
     owner: u64 = 0
     asked: bool = false
@@ -114,6 +118,8 @@ priv struct KeyframesForm {
     value: str = ""
     points: str = ""
     preset: freemix.animation.AnimationPreset = .Fade
+    stored: Option<KfMotionId> = .None
+    name: str = ""
     leaving: bool = false
     duration: str = ""
     span: str = ""
@@ -610,6 +616,9 @@ priv fn keyframes_enabled(s: KeyframesState, tag: i64) -> bool {
         KF_PASTE => s.edit.can_paste() && s.target != 0
         KF_ADD => open && s.target != 0 && kf_offered(s, s.channel)
         KF_PRESET => open && s.target != 0
+        KF_LIBRARY => !s.edit.is_moving() && s.library.pending.is_none()
+        KF_STORE | KF_ERASE => open && s.library.shown && s.library.pending.is_none() && s.library.problem.is_none() &&
+            (if tag == KF_STORE { chosen && s.target != 0 } else { !s.library.book.entries.is_empty() })
         KF_SET => open && kf_segment(s).is_some()
         KF_RETIME => open && s.edit.doc.span() > 0
         KF_TIMES => open && s.kind == .Title
@@ -650,13 +659,8 @@ priv fn keyframes_press(mut s: KeyframesState, form: KeyframesForm, tag: i64) {
             else { let _ = s.edit.set_key(s.target, s.channel, freemix.animation.KeyPoint { time: s.head, value }) }
         }
         KF_SET => kf_set(mut s, form)
-        KF_PRESET => {
-            if kf_whole(form.duration) is .Some(duration) {
-                if s.edit.apply_preset(s.target, form.preset, if form.leaving { .Out } else { .In }, s.head, duration) && !s.edit.marks.is_empty() {
-                    s.channel = s.edit.marks[0].channel
-                }
-            } else { s.edit.note = "The preset length is a whole number above 0." }
-        }
+        KF_PRESET => kf_apply_preset(mut s, form)
+        KF_LIBRARY | KF_STORE | KF_ERASE => kf_library_press(mut s, form, tag)
         KF_RETIME => {
             if kf_whole(form.span) is .Some(span) { let _ = s.edit.retime(span) }
             else { s.edit.note = "The new length is a whole number above 0." }
@@ -708,6 +712,7 @@ priv fn keyframes_hint(s: KeyframesState, data: KeyframesData) -> str {
     if !s.edit.note.is_empty() { return s.edit.note.clone() }
     if !s.edit.lock.is_empty() { return s.edit.lock.clone() }
     if !keyframes_ready(s) { return "Loading the animation. / Cargando la animación." }
+    if s.library.shown { return kf_library_hint(s) }
     for t in s.edit.doc.tracks {
         for k in t.keys {
             if !t.channel.saves_curve(k.curve, s.kind) { return "Curves this file cannot name are saved as short straight lines. / Las curvas se guardan como líneas cortas." }

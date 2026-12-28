@@ -1,0 +1,148 @@
+namespace freemixd_main
+
+// Lend the same render to every destination, then give the lighting
+// worker its storage. No patch walks, copies or socket calls on the show.
+pub struct LightingImage {
+    at_ms: u64
+    picture: Option<freemix.types.RawVideo>
+}
+
+priv struct LightingTap {
+    route: Option<PictureRoute> = .None
+    interval_ms: u64 = 0
+    next_ms: u64 = 0
+    wanted: bool = false
+    latest: Option<LightingImage> = .None
+}
+
+priv fn lighting_due(mut tap: LightingTap, mut routes: Vec<PictureRoute>, now_ms: u64) {
+    let .Some(route) = tap.route else { return }
+    tap.wanted = now_ms >= tap.next_ms
+    if !tap.wanted { return }
+    tap.next_ms = now_ms.saturating_add(tap.interval_ms)
+    if !routes.contains(route) { routes.push(route) }
+}
+
+priv fn complete_route(mut live: MediaState, route: PictureRoute,
+    move result: Result<freemix.types.RawVideo, freemix.live_video.VideoError>, frame_no: u64, now_ms: u64)
+    needs { freemix.process.Processes } {
+    let picture: Option<freemix.types.RawVideo> = match move result {
+        .Ok(frame) => .Some(move frame), .Err(_) => .None,
+    }
+    if !live.virtual_cameras.lanes.is_empty() {
+        if live.meters.error.is_none() {
+            feed_virtual(mut live.virtual_cameras, route, picture, live.audio, frame_no, now_ms)
+        } else {
+            feed_virtual(mut live.virtual_cameras, route, picture, .None, frame_no, now_ms)
+        }
+    }
+    if live.lighting.wanted && live.lighting.route == .Some(route) {
+        live.lighting.latest = .Some(LightingImage { at_ms: now_ms, picture: move picture })
+        live.lighting.wanted = false
+    }
+}
+
+pub struct LightingPending {
+    order: freemix.automation.SurfaceOrder
+    revision: u64
+    at_ms: u64
+    serial: u64
+}
+
+// One bounded control sample and one replaceable picture. No competing
+// writer owns the show. Release at most one command per reactor turn.
+pub shareable service LightingQueue default LightingQueue.Off {
+    fn exchange(now_ms: u64, revision: u64, move image: Option<LightingImage>) -> Option<LightingPending>
+    fn answer(expected: u64, accepted: Option<u64>)
+    fn offer(move orders: Vec<freemix.automation.SurfaceOrder>, now_ms: u64)
+    fn take() -> Option<LightingImage>
+    fn closed() -> bool
+    fn close()
+}
+
+pub layer LightingQueue.Off: LightingQueue {
+    fn exchange(now_ms: u64, revision: u64, move _image: Option<LightingImage>) -> Option<LightingPending> { .None }
+    fn answer(expected: u64, accepted: Option<u64>) {}
+    fn offer(move _orders: Vec<freemix.automation.SurfaceOrder>, now_ms: u64) {}
+    fn take() -> Option<LightingImage> { .None }
+    fn closed() -> bool { true }
+    fn close() {}
+}
+
+priv struct LightingMailbox {
+    revision: Option<u64> = .None
+    heard: u64 = 0
+    serial: u64 = 0
+    closed: bool = false
+    image: Option<LightingImage> = .None
+    queued: u64 = 0
+    pending: Vec<freemix.automation.SurfaceOrder> = []
+}
+
+priv const LIGHTING_GESTURE_MS: u64 = 150
+
+pub layer LightingQueue.Live: LightingQueue {
+    let state: std.sync.Mutex<LightingMailbox> = std.sync.Mutex.new(LightingMailbox {})
+
+    fn exchange(now_ms: u64, revision: u64, move image: Option<LightingImage>) -> Option<LightingPending> {
+        state.with { mut s =>
+            if s.closed { return .None }
+            if s.revision != .Some(revision) || now_ms.saturating_sub(s.queued) > LIGHTING_GESTURE_MS { s.pending.clear() }
+            s.revision = .Some(revision)
+            s.heard = now_ms
+            if image.is_some() { s.image = move image }
+            if s.pending.is_empty() { return .None }
+            let order = s.pending.try_remove(0)?
+            s.serial += 1
+            s.revision = .None
+            .Some(LightingPending { order, revision, at_ms: s.queued, serial: s.serial })
+        }
+    }
+
+    // Advance through only this desk's own acknowledged changes. A failed,
+    // deferred or superseded command invalidates the rest of the sample.
+    fn answer(expected: u64, accepted: Option<u64>) {
+        state.with { mut s =>
+            if accepted == .Some(expected) || accepted == .Some(expected.saturating_add(1)) {
+                s.revision = accepted
+            } else { s.pending.clear() }
+        }
+    }
+
+    fn offer(move orders: Vec<freemix.automation.SurfaceOrder>, now_ms: u64) {
+        if orders.len() > freemix.automation.SURFACE_GAINS_PER_FRAME { return }
+        state.with { mut s =>
+            if s.closed || s.revision.is_none() || !s.pending.is_empty() || now_ms.saturating_sub(s.heard) > LIGHTING_GESTURE_MS { return }
+            s.queued = now_ms
+            s.pending = move orders
+        }
+    }
+
+    fn take() -> Option<LightingImage> { state.with { mut s => s.image.take() } }
+    fn closed() -> bool { state.with { s => s.closed } }
+    fn close() {
+        state.with { mut s =>
+            s.closed = true
+            s.pending.clear()
+            s.image = .None
+        }
+    }
+}
+
+// Use the existing local-surface principal and command path. A missed
+// revision invalidates the gesture instead of replaying it on a new show.
+priv layer LightingSurface(run: u64): ControlSurface
+    needs { ControlSurface, LightingQueue, DaemonMaintenance, freemix.ingress.Authority } {
+    fn open() -> u64 fails { SurfaceOpenError } { ControlSurface.open()? }
+    fn report() -> SurfaceReport { ControlSurface.report() }
+    fn close() { ControlSurface.close() }
+    fn poll_once(now_ms: u64) {
+        ControlSurface.poll_once(now_ms)
+        if run == 0 { return }
+        let pending = LightingQueue.exchange(now_ms, DaemonMaintenance.revision(), DaemonMaintenance.lighting_picture())
+        if pending is .Some(item) {
+            let reply = surface_submit(item.order, "lighting:${run}:${item.serial}", .Some(item.revision))
+            LightingQueue.answer(item.revision, reply.ok())
+        }
+    }
+}

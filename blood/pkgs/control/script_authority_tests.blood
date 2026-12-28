@@ -132,3 +132,111 @@ test "script authority: an edit followed by undo cannot bring back an old contin
         assert back.script_held.rows.is_empty() && back.project_template.script_resume.is_empty()
     }
 }
+
+test "script authority: a slow resume or discard leaves the ticket held without granting a run before the append" {
+    for discard in [false, true] {
+        provide { SlowDisk } {
+            let core = sr_core([])?
+            sp_start(mut core, 1, "wait 10\ncut 3\n", true)?
+            let _ = sp_tick(mut core, 1)
+            let back = open_control_project(core, SR_ROOT)?
+            let cmd = recovery_command(back, 1, "recover", discard)?
+            let start = back.now_frame
+            let revision = back.revision()
+            let before = back.script_held.clone()
+            let next = back.show().next_run
+            cmd.deadline_ms = .Some(back.now_ms)
+            let disk = freemix.persistence.JournalWriter.new()
+            let caller = pc_caller(.Operator)
+            freemix.persistence.ProjectPersistence.frame(0)
+            freemix.persistence.JournalLane.begin()
+            assert (try recovery_submit(mut back, caller, cmd)) is .Err(.Pending)
+            for frame in start + 1..=start + 12 {
+                let tick = sp_tick(mut back, frame)
+                assert tick.show.current_program() == .Some(tk_input(1)) && tick.show.script_runs.is_empty()
+                assert back.script_grants.rows.is_empty() && back.script_held == before && tick.show.next_run == next
+                assert (try recovery_submit(mut back, caller, cmd)) is .Err(.Pending)
+            }
+            assert disk.turn()
+            back.land_journal(0)
+            freemix.persistence.JournalLane.close()
+            freemix.persistence.JournalLane.end()
+            assert back.script_held.rows.is_empty() && back.show().current_frame == start + 12
+            assert back.show().next_run == next + 1 && back.revision() == revision + 1
+            assert recovery_submit(mut back, caller, cmd)? is .Accepted { .. } && back.revision() == revision + 1
+            if discard {
+                assert back.script_grants.rows.is_empty() && back.show().script_runs.is_empty()
+                assert sp_tick(mut back, start + 13).show.current_program() == .Some(tk_input(1))
+            } else {
+                assert back.script_grants.rows.len() == 1 && back.script_grants.rows[0].public_only
+                assert back.show().script_runs.len() == 1 && back.show().script_runs[0].due_frame == start + 10
+                assert sp_tick(mut back, start + 13).show.current_program() == .Some(tk_input(3))
+            }
+            assert open_control_project(back, SR_ROOT)?.script_held.rows.is_empty()
+        }
+    }
+}
+
+test "script authority: a late journal refusal leaves the original ticket and the next run number reusable" {
+    provide { SlowDisk } {
+        let core = sr_core([])?
+        sp_start(mut core, 1, "wait 10\ncut 3\n")?
+        let _ = sp_tick(mut core, 1)
+        let back = open_control_project(core, SR_ROOT)?
+        let cmd = recovery_command(back, 1, "again")?
+        let before = back.script_held.clone()
+        let next = back.show().next_run
+        let caller = pc_caller(.Operator)
+        freemix.persistence.ProjectPersistence.frame(0)
+        freemix.persistence.JournalLane.begin()
+        assert (try recovery_submit(mut back, caller, cmd)) is .Err(.Pending)
+        let _ = freemix.persistence.JournalLane.next()
+        freemix.persistence.JournalLane.done(freemix.persistence.JournalDone { kind: .Append,
+            result: .Err(.InvalidRecord { detail: "not written" }) })
+        let frame = back.now_frame + 1
+        let _ = sp_tick(mut back, frame)
+        freemix.persistence.JournalLane.close()
+        freemix.persistence.JournalLane.end()
+        assert (try recovery_submit(mut back, caller, cmd)) is .Err(.Unavailable { .. })
+        assert back.script_held == before && back.show().next_run == next
+        assert back.show().script_runs.is_empty() && back.script_grants.rows.is_empty()
+        assert recovery_submit(mut back, caller, cmd)? is .Accepted { .. }
+        assert back.script_held.rows.is_empty() && back.show().script_runs[0].run == next
+    }
+}
+
+test "script authority: a delayed module resume restores its saved memory only after the append" {
+    provide { SlowDisk } {
+        let core = sw_core(true)?
+        let source = sw_send(mut core, WASM_CUTTER)?
+        assert sw_do(mut core, .Admin, "set", sw_set(1, source))? == "accepted"
+        assert sw_do(mut core, .Admin, "run", .RunScript { script: 1 })? == "accepted"
+        let runs: Vec<u8> = []
+        let log: Vec<str> = []
+        for frame in 1..=8u64 {
+            let _ = sp_tick(mut core, frame)
+            sw_flush(mut core, mut runs, mut log)
+        }
+        let back = recover_control_core(sw_config(), SW_ROOT)?
+        back.open_script_files(runs, log)
+        let start = back.now_frame
+        let ticket = back.script_held.rows[0].ticket.clone()
+        let cmd = pc_cmd("go", "go", .ScriptRecovery { operation: .Resume { script: 1, ticket } })
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.ProjectPersistence.frame(0)
+        freemix.persistence.JournalLane.begin()
+        assert (try recovery_submit(mut back, pc_caller(.Operator), cmd)) is .Err(.Pending)
+        for frame in start + 1..=start + 8 {
+            let _ = sp_tick(mut back, frame)
+            assert back.script_modules.runs.is_empty() && sw_program(back) == 3
+        }
+        assert disk.turn()
+        back.land_journal(0)
+        freemix.persistence.JournalLane.close()
+        freemix.persistence.JournalLane.end()
+        assert back.script_held.rows.is_empty() && back.script_modules.runs.len() == 1
+        // The third cut selects the input it read before the restart.
+        let _ = sp_tick(mut back, start + 9)
+        assert sw_program(back) == 1 && back.script_modules.runs.len() == 1
+    }
+}

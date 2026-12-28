@@ -1,0 +1,170 @@
+namespace freemix_desktop
+
+// The controller already sends absolute OSC feedback. This local receiver
+// owns only its explicitly named lamps. No device work on the show thread.
+priv const LAMP_HOLD_MS: u64 = 1_500
+priv const LAMP_RETRY_MS: u64 = 500
+priv const LAMP_BATCH: u64 = 64
+
+priv struct LampReceiver {
+    port: u16
+    bank: freemix.devices.GpioBank
+    expires: Vec<u64>
+    wanted: u64 = 0
+    sent: u64 = 0
+    handle: Option<i32> = .None
+    retry_ms: u64 = 0
+    check_ms: u64 = 0
+}
+
+priv fn lamp_number(word: str) -> Option<u32> {
+    let value = std.num.parse_u64(word) ?? return .None
+    if value <= 65_535 && word == "${value}" { .Some(value.to_u32()) } else { .None }
+}
+
+priv fn lamp_receiver(args: [str]) -> Option<LampReceiver> {
+    if args.len() < 4 || args.len() > 3 + freemix.devices.GPIO_LAMPS { return .None }
+    let .Some(port) = lamp_number(args[0]) else { return .None }
+    if port < 1_024 { return .None }
+    let .Some(number) = lamp_number(args[1]) else { return .None }
+    let pins: Vec<u32> = []
+    for text in args[3..] {
+        let .Some(pin) = lamp_number(text) else { return .None }
+        pins.push(pin)
+    }
+    let .Some(bank) = freemix.devices.GpioBank.make(number, args[2], pins) else { return .None }
+    .Some(LampReceiver { port: port.to_u16(), bank: move bank, expires: Vec.filled(pins.len(), 0u64) })
+}
+
+/// A single /gpio/N float with a canonical line number and exactly 0 or 1.
+/// A message can neither select a chip nor grant another line.
+priv fn lamp_receive(mut r: LampReceiver, bytes: [u8], now_ms: u64) -> bool {
+    if bytes.len() != 16 && bytes.len() != 20 { return false }
+    let limits = freemix.automation.OscLimits { max_bundle_depth: 0, max_messages: 1, max_arguments: 1, max_string_bytes: 12 }
+    let .Ok(.Message(m)) = try freemix.automation.decode_osc_packet(bytes, limits) else { return false }
+    if m.args.len() != 1 || !m.address.starts_with("/gpio/") { return false }
+    let .Float(value) = m.args[0] else { return false }
+    if value != 0.0 && value != 1.0 { return false }
+    let .Some(line) = lamp_number(m.address[6..]) else { return false }
+    let pins = r.bank.lines()
+    for i in 0..pins.len() {
+        if pins[i] != line { continue }
+        r.expires[i] = now_ms.saturating_add(LAMP_HOLD_MS)
+        let bit = 1u64 << i
+        if value == 1.0 { r.wanted |= bit } else { r.wanted &= ~bit }
+        return true
+    }
+    false
+}
+
+priv fn lamp_forget(mut r: LampReceiver) {
+    for i in 0..r.expires.len() { r.expires[i] = 0 }
+    r.wanted = 0
+}
+
+priv fn lamp_close(mut r: LampReceiver) needs { freemix.devices.GpioLamps } {
+    if r.handle.take() is .Some(fd) {
+        // A failed write can leave the hardware in an unknown state.
+        let _ = freemix.devices.GpioLamps.set(r.bank, fd, 0)
+        freemix.devices.GpioLamps.release(fd)
+    }
+    r.sent = 0
+    lamp_forget(mut r)
+}
+
+/// At most one bank update per batch. A vanished chip is never replaced
+/// with a different label or a remembered value from an earlier grant.
+priv fn lamp_apply(mut r: LampReceiver, now_ms: u64) -> bool needs { freemix.devices.GpioLamps } {
+    let fresh = false
+    for i in 0..r.expires.len() {
+        if now_ms >= r.expires[i] { r.wanted &= ~(1u64 << i) } else { fresh = true }
+    }
+    if r.handle.is_none() {
+        if !fresh || now_ms < r.retry_ms { return true }
+        r.handle = freemix.devices.GpioLamps.claim(r.bank)
+        if r.handle.is_none() {
+            r.retry_ms = now_ms.saturating_add(LAMP_RETRY_MS)
+            lamp_forget(mut r)
+            return false
+        }
+        r.check_ms = now_ms.saturating_add(LAMP_RETRY_MS)
+    }
+    let .Some(fd) = r.handle else { return false }
+    if r.wanted == r.sent && (!fresh || now_ms < r.check_ms) { return true }
+    if !freemix.devices.GpioLamps.set(r.bank, fd, r.wanted) {
+        lamp_close(mut r)
+        r.retry_ms = now_ms.saturating_add(LAMP_RETRY_MS)
+        return false
+    }
+    r.sent = r.wanted
+    r.check_ms = now_ms.saturating_add(LAMP_RETRY_MS)
+    true
+}
+
+// Drain one bounded batch. When the queue is too deep to know a message
+// is current, leave the lamps dark until caught up and freshly refreshed.
+priv fn lamp_batch(mut r: LampReceiver, raw: i32, now_ms: u64, dropping: bool) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let bytes = std.bytes.Bytes.with_capacity(24)
+    for _ in 0..LAMP_BATCH {
+        bytes.clear()
+        let source = std.sys.Net.recv_from(fd, mut bytes, 24) catch {
+            e => { if e.kind == .WouldBlock { return false }; fail e }
+        }
+        if !dropping && source.addr.ip() == std.sys.SocketAddr.localhost(0).ip() {
+            let _ = lamp_receive(mut r, bytes.view_of(), now_ms)
+        }
+    }
+    lamp_forget(mut r)
+    true
+}
+
+// After sleep, delayed datagrams carry no reliable arrival time.
+// Invalidate affected deadlines before the next socket read.
+priv fn lamp_gap(mut r: LampReceiver, last: u64, now: u64) -> bool {
+    if now >= last && now - last < LAMP_HOLD_MS { return false }
+    lamp_forget(mut r)
+    r.retry_ms = 0
+    r.check_ms = 0
+    true
+}
+
+priv fn lamp_run(mut r: LampReceiver) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc, freemix.devices.GpioLamps } {
+    let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(r.port)) catch {
+        _ => { std.sys.Stdio.eprintln("gpio cannot bind its local OSC port"); return 1 }
+    }
+    if (try std.sys.Net.set_nonblocking(socket, true)).is_err() { std.sys.Net.close_quiet(move socket); return 1 }
+    let fd = std.os.into_raw(move socket)
+    defer std.sys.Net.close_quiet(std.os.from_raw(fd))
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]) catch { _ => return 1 }
+    defer { std.sys.Signals.close(move watcher) ?? () }
+    defer lamp_close(mut r)
+    let missing = false
+    let dropping = false
+    let last = std.sys.Clock.now() / 1_000_000
+    loop {
+        let signal = std.sys.Signals.try_recv(watcher) catch { _ => return 1 }
+        if signal.is_some() { return 0 }
+        let set = std.os.poll_batch(fd, std.os.POLLIN)
+        let count = std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(1), if r.wanted == 0 { 200 } else { 50 }) catch {
+            e => { if e.code == std.os.EINTR { continue }; return 1 }
+        }
+        let now = std.sys.Clock.now() / 1_000_000
+        let stale = lamp_gap(mut r, last, now)
+        last = now
+        if count > 0 {
+            if (set.items[0].revents & std.os.POLLIN) == 0 { return 1 }
+            dropping = lamp_batch(mut r, fd, now, stale || dropping) catch { _ => return 1 }
+        } else { dropping = false }
+        if !lamp_apply(mut r, now) {
+            if !missing { std.sys.Stdio.eprintln("gpio lamps unavailable, waiting for the same chip and fresh feedback") }
+            missing = true
+        } else if missing && r.handle.is_some() {
+            std.sys.Stdio.eprintln("gpio lamps reconnected")
+            missing = false
+        }
+        if dropping { std.sys.Clock.sleep(std.time.millis(10)) }
+    }
+}

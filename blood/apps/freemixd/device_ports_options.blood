@@ -8,10 +8,14 @@ namespace freemixd_main
 @derive(Copy, Eq, Show)
 priv enum DevicePortSource { Program, Output(u64), Graphic(u64) }
 
-priv const DEVICE_PORT_HELP: str = "  --device-adapter NAME=FILE     trust this absolute adapter executable (needs --native-media)\n  --device-input ID=NAME/DEVICE/CONNECTOR,SETTINGS\n                                capture this connector for one camera input, instead of its own\n                                camera; also needs --allow-capture ID\n  --device-output N=NAME/DEVICE/CONNECTOR,SETTINGS,SOURCE\n                                physical output 1 to 4. SOURCE is program, output:ID or\n                                graphic:ID, which sends that input with its key as alpha\n                                SETTINGS: WIDTHxHEIGHT@RATE:bgra|rgba|nv12, then any of :audio=N,\n                                :timecode, :ref=external and :alpha=straight|premultiplied\n                                An output's RATE must be the show's. Nothing is chosen by default.\n"
+priv const DEVICE_PORT_HELP: str = "  --device-adapter NAME=FILE     trust this absolute adapter executable (needs --native-media)\n  --device-ffmpeg NAME=FILE      trust an absolute FFmpeg for this adapter's --ffmpeg option\n                                DeckLink defaults to ffmpeg under /usr/bin:/bin. No fallback\n                                for a missing or changed override.\n  --device-input ID=NAME/DEVICE/CONNECTOR,SETTINGS\n                                capture this connector for one camera input, instead of its own\n                                camera; also needs --allow-capture ID\n  --device-output N=NAME/DEVICE/CONNECTOR,SETTINGS,SOURCE\n                                physical output 1 to 4. SOURCE is program, output:ID or\n                                graphic:ID, which sends that input with its key as alpha\n                                SETTINGS: WIDTHxHEIGHT@RATE:bgra|rgba|nv12, then any of :audio=N,\n                                :timecode, :ref=external and :alpha=straight|premultiplied\n                                Input only, if offered: p010, packed BT.709 limited, opaque.\n                                An output's RATE must be the show's. Nothing is chosen by default.\n                                DeckLink FILL/key:KEY needs distinct listed output handles\n                                with a common mode. It provides no camera timecode or lock.\n                                Linux freemix-desktop can use NAME/pipewire/NODE with rgba\n                                or rgba:alpha=straight for local named video without sound.\n"
+
+priv fn device_pixels(pixel: freemix.types.PixelFormat, output: bool) -> bool {
+    (pixel is .Bgra8 | .Rgba8 | .Nv12) || (!output && pixel == .P010)
+}
 
 priv fn is_device_port_option(name: str) -> bool {
-    name == "--device-adapter" || name == "--device-input" || name == "--device-output"
+    name == "--device-adapter" || name == "--device-ffmpeg" || name == "--device-input" || name == "--device-output"
 }
 
 priv fn port_source(text: str) -> Option<DevicePortSource> {
@@ -49,9 +53,10 @@ priv fn port_grant_reason(error: freemix.devices.BridgeGrantError) -> str {
 priv fn device_port_option(mut grants: freemix.devices.BridgeGrants, name: str, value: str)
     fails { freemix.daemon_arguments.ArgError } {
     let result = if name == "--device-adapter" { try grants.add_adapter(value) }
+        else if name == "--device-ffmpeg" { try grants.add_ffmpeg(value) }
         else { try grants.allow(name == "--device-output", value) }
     if result is .Err(error) { fail freemix.daemon_arguments.ArgError { message: "${name} ${port_grant_reason(error)}" } }
-    if name == "--device-adapter" { return }
+    if name == "--device-adapter" || name == "--device-ffmpeg" { return }
     let settings = grants.grants[grants.grants.len() - 1].settings.clone()
     if name == "--device-output" {
         let .Some((own, _)) = split_port_source(settings) else {
@@ -59,16 +64,19 @@ priv fn device_port_option(mut grants: freemix.devices.BridgeGrants, name: str, 
         }
         settings = move own
     }
-    if (try freemix.io.bridge_config(settings)).is_err() {
+    let .Ok(c) = try freemix.io.bridge_config(settings) else {
         fail freemix.daemon_arguments.ArgError { message: "${name} has invalid settings; see --help" }
+    }
+    if !device_pixels(c.pixel, name == "--device-output") {
+        fail freemix.daemon_arguments.ArgError { message: "${name} has an unsupported pixel format" }
     }
 }
 
 /// After the last option. `native` is whether --native-media was given.
 priv fn check_device_ports(grants: freemix.devices.BridgeGrants, native: bool) fails { freemix.daemon_arguments.ArgError } {
-    if grants.adapters.is_empty() && grants.grants.is_empty() { return }
+    if grants.is_empty() { return }
     if !native { fail freemix.daemon_arguments.ArgError { message: "device options require --native-media" } }
     grants.check() catch {
-        error => fail freemix.daemon_arguments.ArgError { message: "--device-input or --device-output ${port_grant_reason(error)}" }
+        error => fail freemix.daemon_arguments.ArgError { message: "each device option ${port_grant_reason(error)}" }
     }
 }

@@ -26,6 +26,7 @@ priv enum EditEventJson {
     DisplayOutputChanged { slots: Vec<DisplayRoute> }
     ScriptChanged { script: u64, script_name: str, source: str }
     ScriptRemoved { script: u64 }
+    EditLockChanged { edit_locks: EditLockStatus, history: EditHistoryStatus }
 }
 
 @derive(std.Json)
@@ -98,6 +99,7 @@ priv fn edit_payload(move value: EditEventJson) -> EventPayload {
         .DisplayOutputChanged { slots } => .DisplayOutputChanged { slots },
         .ScriptChanged { script, script_name, source } => .ScriptChanged { script, script_name, source },
         .ScriptRemoved { script } => .ScriptRemoved { script },
+        .EditLockChanged { edit_locks, history } => .EditLockChanged { edit_locks, history },
     }
 }
 
@@ -176,6 +178,7 @@ priv fn encode_event(move event: EventPayload, mut out: [u8], mut at: u64) {
             std.Json.to_json<LiveEventJson>(.PagedChanged { input, navigation, page, count }, mut out, mut at),
         .MediaChanged { input, operation, frame } => std.Json.to_json<LiveEventJson>(.MediaChanged { input, operation, frame }, mut out, mut at),
         .ScriptRunChanged { script, frame, run } => std.Json.to_json<LiveEventJson>(.ScriptRunChanged { script, frame, run }, mut out, mut at),
+        .EditLockChanged { edit_locks, history } => std.Json.to_json<EditEventJson>(.EditLockChanged { edit_locks, history }, mut out, mut at),
     }
 }
 

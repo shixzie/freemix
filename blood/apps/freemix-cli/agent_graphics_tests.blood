@@ -50,6 +50,8 @@ priv fn gxt_calls() -> Vec<(str, str)> {
         ("scenes.list", "{}"),
         ("scenes.layers", "{'scene':'9'}"),
         ("scenes.setFlatten", "{'scene':'9','mode':'precompose'}"),
+        ("scenes.setReference", "{'scene':'9','width':1920,'height':1080,'fit':'Fill'}"),
+        ("scenes.clearReference", "{'scene':'9'}"),
         ("scenes.setGeometry", "{'scene':'9','layer':'1',${GXT_GEOMETRY}}"),
         ("scenes.setAppearance", "{'scene':'9','layer':'1','enabled':true,'opacity':128}"),
         ("scenes.setCrop", "{'scene':'9','layer':'1','crop':{'x':0,'y':0,'width':10,'height':10}}"),
@@ -58,6 +60,7 @@ priv fn gxt_calls() -> Vec<(str, str)> {
         ("scenes.proposeKey", "{'scene':'9','layer':'1','sample':{'x':0,'y':0,'width':200,'height':1000}}"),
         ("scenes.setMatte", "{'scene':'9','layer':'1','matte':{'points':[{'x':0,'y':0},{'x':1000,'y':0},{'x':0,'y':1000}],'invert':false,'feather':2}}"),
         ("scenes.setEffects", "{'scene':'9','layer':'1','effects':[{'name':'blur','parameters':[4]}]}"),
+        ("scenes.setModulation", "{'scene':'9','layer':'1','modulation':{'routes':[{'target':'opacity','source':'Level','amount':-500000}]}}"),
         ("scenes.clearLayer", "{'scene':'9','layer':'1','property':'key'}"),
         ("scenes.setOrder", "{'scene':'9','layer':'1','zOrder':-3}"),
         ("scenes.moveLayer", "{'scene':'9','layer':'1','index':0}"),
@@ -306,11 +309,13 @@ test "agent graphics: a proposed key is checked against the question and can be 
 test "agent graphics: a large scene is read in pages and its key can be sent back" {
     let layers: Vec<freemix.protocol.WireSceneLayer> = []
     for i in 0..40 { layers.push(gxt_layer((i + 1).to_u32())) }
-    let layout = freemix.protocol.SceneLayout.pack(freemix.protocol.WireSceneId { value: 9 }, 1_920, 1_080, .Auto, layers)?
+    let layout = freemix.protocol.SceneLayout.pack(freemix.protocol.WireSceneId { value: 9 }, 1_920, 1_080, .Auto, layers,
+        .Some(freemix.types.SceneReference { width: 1080, height: 1920, fit: .Fit }))?
     let msg: freemix.protocol.ServerMessage = .SceneLayout(freemix.protocol.SceneLayoutMessage {
         request_id: "r1", server: gxt_server(), revision: 7, reply: .Layout { layout },
     })
     let first = gxt_json(gxt_reply("scenes.layers", "{'scene':'9'}", msg))
+    assert agent_text(first.get("reference")?, "fit")? == "Fit"
     let rows = first.get("layers")?
     assert rows.len() == 32 && agent_int(first, "next")? == 32 && agent_int(first, "total")? == 40
     let last = gxt_json(gxt_reply("scenes.layers", "{'scene':'9','offset':32,'at':'7'}", msg))

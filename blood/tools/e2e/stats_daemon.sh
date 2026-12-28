@@ -54,7 +54,9 @@ heard() { # EXPRESSION over `rows`, waiting up to 20 s
 run_daemon
 sleep 8
 cli stats
-check "the counters are this machine's, and none that is missing reads zero" "$OUT" '(lambda r: r["memory.total"]["value"] == int(open("/proc/meminfo").read().split()[1]) * 1024 and r["memory.resident"]["value"] > 1000000 and r["gpu.busy"].get("value") is None and r["gpu.busy"]["missing"] == "no_reader" and all((x.get("value") is None) != (x.get("missing") is None) for x in d["rows"]))({x["metric"]: x for x in d["rows"]})'
+check "the counters are this machine's, and none that is missing reads zero" "$OUT" '(lambda r: r["memory.total"]["value"] == int(open("/proc/meminfo").read().split()[1]) * 1024 and r["memory.resident"]["value"] > 1000000 and all((x.get("value") is None) != (x.get("missing") is None) for x in d["rows"]))({x["metric"]: x for x in d["rows"]})'
+check "GPU load is a measured percentage or unavailable" "$OUT" '(lambda g: g["unit"] == "permille" and (g.get("missing") in ("no_reader", "not_exposed", "garbled") if g.get("value") is None else g["value"] in range(0, 1001, 10)))(next(x for x in d["rows"] if x["metric"] == "gpu.busy"))'
+check "the idle sink table has no hardware encoder jobs and cannot infer a device limit" "$OUT" '(lambda r: all(r["encoder.hardware_" + name]["value"] == 0 for name in ("open", "active", "draining")) and r["encoder.hardware_limit"]["missing"] == "no_reader")({x["metric"]: x for x in d["rows"] if x["unit"] == "count"})'
 check "the show's frames are timed" "$OUT" '(lambda r: r["show.budget"]["value"] > 10000 and r["show.used"].get("value") is not None and r["show.gap_max"]["value"] >= r["show.budget"]["value"] / 2 and r["cpu.show_thread"].get("value") is not None)({x["metric"]: x for x in d["rows"]})'
 python3 -c 'import json,sys
 d=json.load(open(sys.argv[1])); print("one sample costs", d["cost_us"], "us; one more encode:", d["extra"]["answer"], d["extra"]["reason"])

@@ -35,6 +35,7 @@ pub enum VideoError {
 /// One cache per loaded show. Replace on project reload (title IDs and
 /// revision numbers are show-local). Ordinary provider frames are borrowed.
 pub struct Cache {
+    priv visuals: Vec<VisualSlot> = []
     /// Set once for the show. Rasters may be exchanged between consumers,
     /// but this choice and these counters stay with the live compositor.
     pub linear: LinearVideoStatus = LinearVideoStatus {}
@@ -274,7 +275,7 @@ priv fn ordinary_draw(
             let .Some(selected) = show.switcher.mix(number) else { fail VideoError.MissingBus }
             let program: Option<ProgramDraw> = .None
             if bus is .Program && !cache.linear.enabled && request is .Some(n) {
-                program = program_draw(show, selected, sources, n)
+                program = program_draw(cache.mixes.opacity, c, show, selected, sources, n)
             }
             let base = switched(mut cache, c, show, project, sources, selected, 0, program)?
             let out = keyed(mut cache, c, show, project, sources, selected, .None, move base, 0)?
@@ -384,7 +385,7 @@ priv fn bars(mut cache: Cache, c: Canvas, project: freemix.model.Project, id: u6
     for item in project.inputs {
         if item.id.value != id { continue }
         match item.kind {
-            .Simulated { video: .Solid { red, green, blue, alpha }, .. } => return solid(c, red, green, blue, alpha)
+            .Simulated { video: .Solid { red, green, blue, alpha }, .. } => return color_picture(mut cache, c, red, green, blue, alpha)
             .Simulated { .. } => {}
             _ => fail VideoError.ProviderRequired(id)
         }

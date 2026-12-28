@@ -1,0 +1,41 @@
+namespace freemix.protocol
+
+test "padlock wire: explicit project or input scope, absolute state and required revision" {
+    let input = CommandPayload.SetEditLock { scope: .Input(awt_input(5000000000)), locked: true }
+    let project = CommandPayload.SetEditLock { scope: .Project, locked: false }
+    assert std.json.encode(input) == "{\"SetEditLock\":{\"scope\":{\"Input\":{\"0\":5000000000}},\"locked\":true}}"
+    assert std.json.encode(project) == "{\"SetEditLock\":{\"scope\":\"Project\",\"locked\":false}}"
+    for payload in [input, project] {
+        assert payload.token() == "set_edit_lock" && payload.needs_revision()
+        let cmd = awt_message(payload)
+        let line = encode_client_line(.Command(cmd.clone()))?
+        assert decode_client_line(line)? == .Command(cmd.clone())
+        cmd.expected_revision = .None
+        assert (try cmd.validate()) is .Err(.InvalidField { field: "expected_revision", .. })
+        assert (try decode_client_line(line.replace("\"expected_revision\":4", "\"expected_revision\":null"))).is_err()
+    }
+    let bad = awt_message(.SetEditLock { scope: .Input(awt_input(0)), locked: true })
+    assert (try encode_client_line(.Command(bad.clone()))).is_err()
+    assert (try decode_client_line("${std.json.encode(WireMessage.Client(.Command(bad)))}\n")).is_err()
+    for raw in ["{\"locked\":true}", "{\"scope\":null,\"locked\":true}", "{\"scope\":\"Project\"}", "{\"scope\":\"All\",\"locked\":false}"] {
+        assert (try std.json.decode<CommandPayload>("{\"SetEditLock\":${raw}}")).is_err()
+    }
+}
+
+test "padlock wire: durable status is ordered bounded and shares the batch history" {
+    let history = bht_history(5)
+    let locks = EditLockStatus { project: true, inputs: [awt_input(2), awt_input(7)] }
+    let event = EventPayload.EditLockChanged { edit_locks: locks, history }
+    let raw = "{\"EditLockChanged\":{\"edit_locks\":{\"project\":true,\"inputs\":[2,7]},\"history\":{\"undo_depth\":2,\"next_undo\":5,\"redo_depth\":1,\"next_redo\":2}}}"
+    assert event.kind() == "edit_lock_changed" && std.json.encode(event) == raw && std.json.decode<EventPayload>(raw)? == event
+    let too_many: Vec<WireInputId> = []
+    for id in 1..=MAX_LIST_ITEMS + 1 { too_many.push(awt_input(id)) }
+    let bad: Vec<Vec<WireInputId>> = [[awt_input(0)], [awt_input(2), awt_input(2)], [awt_input(9), awt_input(4)], too_many]
+    for ids in bad {
+        let batch = bht_batch([.EditLockChanged {
+            edit_locks: EditLockStatus { project: false, inputs: ids.clone() }, history,
+        }], .Some(history))
+        assert (try batch.validate()).is_err()
+        assert (try decode_server_line("${std.json.encode(WireMessage.Server(.DurableEventBatch(batch.clone())))}\n")).is_err()
+    }
+}

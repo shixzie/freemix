@@ -1,0 +1,35 @@
+namespace freemix.desktop
+
+// Only built-in captions and help go through this boundary. An input name,
+// a message from the daemon, or a device label can contain a literal " / ".
+priv fn switcher_text(both: str, spanish: bool) -> str {
+    let .Ok(at) = (try std.text.rfind(both, " / ")) else {
+        return if spanish { switcher_caption(both) } else { both.clone() }
+    }
+    if spanish { both[at + 3..both.len()].clone() } else { both[0..at].clone() }
+}
+
+/// Shared names for menu groups, workspaces and device roles.
+priv fn switcher_caption(english: str) -> str {
+    match english {
+        "Preview" => "Previo", "Program" => "Programa", "Input" => "Entrada",
+        "PREVIEW" => "PREVIO", "PROGRAM" => "PROGRAMA", "OFFLINE" => "SIN CONEXIÓN", "PAUSED" => "EN PAUSA",
+        "Overlays" => "Superposiciones", "Output" => "Salida", "Guides" => "Guías",
+        "Scopes" => "Medidores", "Compare" => "Comparar", "Devices" => "Dispositivos",
+        "Window" => "Ventana", "Workspace" => "Espacio de trabajo",
+        "Scene Editor" => "Editor", "Mapping" => "Encuadre",
+        "Viewer" => "espectador", "Replay" => "repetición", "Graphics" => "gráficos", "Operator" => "operador",
+        _ => switcher_tool_word(english),
+    }
+}
+
+priv fn switcher_tool_word(english: str) -> str {
+    match english {
+        "Off" => "No", "Waveform" => "Onda", "Parade" => "Desfile", "Histogram" => "Histograma",
+        "Scope" => "Medidor", "Exposure" => "Exposición", "Clipping" => "Recorte", "Sampler" => "Muestra",
+        "Action" => "Acción", "Title" => "Título", "Center" => "Centro", "Fainter" => "Atenuar", "Stronger" => "Resaltar",
+        "Check PVW" => "Ver PVW", "Check PGM" => "Ver PGM", "Tap tempo" => "Marcar",
+        "Confirm" => "Confirmar", "Record" => "Grabar", "Stream" => "Emitir", "● LIVE" => "● AIRE",
+        _ => english.clone(),
+    }
+}

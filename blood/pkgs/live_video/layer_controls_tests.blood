@@ -1,0 +1,216 @@
+namespace freemix.live_video
+
+priv fn lc_publish(show: freemix.engine.ShowState, mut cache: Cache) needs { std.test.Asserts } {
+    let rack = ModulationRack.new()
+    rack.reconcile(show, 1, [])
+    assert rack.failures() == 0 && rack.active() > 0
+    rack.publish(show, mut cache)
+}
+
+/// Compare each renderer with its own static result, including all its rounding.
+priv fn lc_pixels(mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project)
+    -> (Vec<u8>, Vec<u8>) fails { VideoError } {
+    let scene: Bus = .Scene(SR_SCENE)
+    let a = render(mut cache, show, project, [], scene, 16, 8)?
+    let b = render_float(mut cache, show, project, [], scene, 16, 8, FloatOptions {})?
+    (move a.data, move b.data)
+}
+
+test "layer modulation: animated crop, relative mask, matte and anchor match hand placement on both renderers" {
+    let (show, project) = op_rig()
+    let base = show.scenes[0].layers[0].clone()
+    base.mask = .Some(freemix.model.RectMask { width: 48, height: 32 })
+    base.matte = .Some(freemix.model.LayerMatte.inset(0))
+    base.modulation = .Some(freemix.types.LayerModulation { routes: [
+        lm_wave("crop_x", 62_500), lm_wave("crop_width", -250_000), lm_wave("crop_height", -250_000),
+        lm_wave("mask_x", 250_000), lm_wave("mask_y", 250_000), lm_wave("mask_width", -500_000), lm_wave("mask_height", -750_000),
+        lm_wave("matte.0.x", 125_000), lm_wave("matte.1.y", 500_000), lm_wave("matte_feather", 31_250),
+        lm_wave("scale", 500_000), lm_wave("anchor_x", -500_000), lm_wave("anchor_y", 500_000),
+    ] })
+    show.scenes[0].layers[0] = base.clone()
+    show.scenes[0].animation.tracks = [track("crop_x", [(0, 4), (6, 10)])]
+    let cache = Cache.new()
+    lc_publish(show, mut cache)
+    let c = canvas_now(show, project, W, H)?
+    let .Some((got, _)) = frame_layer(cache.mixes.opacity, c, show, show.scenes[0], base, .Some(timeline_position(c)))? else { assert false; return }
+    let hand = box(0, -16, 96, 48)
+    hand.crop = .Some(freemix.model.CropRect { x: 8, width: 48, height: 24 })
+    hand.mask = .Some(freemix.model.RectMask { x: 12, y: 6, width: 24, height: 14 })
+    let matte = freemix.model.LayerMatte.inset(0)
+    matte.points[0].x = 125
+    matte.points[1].y = 500
+    matte.feather = 2
+    hand.matte = .Some(matte)
+    assert got.geometry == hand.geometry && got.crop == hand.crop && got.mask == hand.mask && got.matte == hand.matte
+    let manual = show.clone()
+    manual.scenes[0].layers[0] = hand
+    manual.scenes[0].animation.tracks.clear()
+    let plain = Cache.new()
+    assert lc_pixels(mut cache, show, project)? == lc_pixels(mut plain, manual, project)?
+    assert show.scenes[0].layers[0] == base
+}
+
+test "layer modulation: clips, thresholds, wrap and levels stay valid and duplicate routes round only once" {
+    let (show, project) = op_rig()
+    let base = show.scenes[0].layers[0].clone()
+    base.key = .Some(.Luma(freemix.model.LumaLayerKey { low: 20, high: 230,
+        refinement: freemix.model.KeyRefinement { despill: .Green { strength: 20 } } }))
+    base.effects = [freemix.model.LayerEffect { name: "levels", parameters: [20, 220] },
+        freemix.model.LayerEffect { name: "brightness_contrast", parameters: [0, 0] }]
+    base.modulation = .Some(freemix.types.LayerModulation { routes: [
+        lm_wave("key_low", 1_000_000), lm_wave("key_softness", -500_000), lm_wave("key_clip_black", 1_000_000),
+        lm_wave("key_clip_white", -1_000_000), lm_wave("key_choke", 1_000_000), lm_wave("key_edge_softness", 500_000),
+        lm_wave("key_despill", 200_000), lm_wave("key_light_wrap", 500_000), lm_wave("key_light_wrap_width", 250_000),
+        lm_wave("effect.0.levels.0", 1_000_000), lm_wave("effect.0.levels.1", -1_000_000),
+        lm_wave("effect.1.brightness_contrast.0", 1_500), lm_wave("effect.1.brightness_contrast.0", 1_500),
+    ] })
+    show.scenes[0].layers[0] = base.clone()
+    let cache = Cache.new()
+    lc_publish(show, mut cache)
+    let c = canvas_now(show, project, W, H)?
+    let .Some((got, _)) = frame_layer(cache.mixes.opacity, c, show, show.scenes[0], base, .None)? else { assert false; return }
+    let .Some(.Luma(key)) = got.key else { assert false; return }
+    let r = key.refinement
+    assert key.low == 229 && key.high == 230 && key.softness == 0
+    assert r.clip_black == 127 && r.clip_white == 128 && r.choke == 8 && r.edge_softness == 4
+    assert r.light_wrap == 128 && r.light_wrap_width == 2 && r.despill == .Green { strength: 71 }
+    assert got.effects[0].parameters == [127, 128] && got.effects[1].parameters == [1, 0]
+    freemix.model.check_scene_layer(got, 64, 32)?
+    assert show.scenes[0].layers[0] == base
+}
+
+test "layer modulation: library grade follows keyframes in both renderers and releases on a lock or stale frame" {
+    let rest = freemix.model.GradeValues { saturation_milli: 1_000 }
+    let (show, project) = gkl_show(rest)
+    show.grading.grades = [freemix.model.ProjectGrade { id: 9, name: "Night", grade: rest }]
+    show.grading.layers[0].source = .Library { id: 9 }
+    show.current_frame = 15
+    show.scenes[0].animation.tracks = [track("grade_exposure", [(0, -500), (30, 700)])]
+    show.scenes[0].layers[0].modulation = .Some(freemix.types.LayerModulation { routes: [
+        lm_wave("grade_exposure", 50_000), lm_wave("grade_saturation", -125_000),
+        lm_wave("grade_lut_mix", 1_000_000), lm_wave("grade_curve_master_2", -500_000),
+    ] })
+    let cache = Cache.new()
+    lc_publish(show, mut cache)
+    let plain = Cache.new()
+    let (hand, _) = gkl_show(freemix.model.GradeValues { exposure_millistops: 1_100, saturation_milli: 500 })
+    let got = lc_pixels(mut cache, show, project)?
+    assert got == lc_pixels(mut plain, hand, project)?
+    let keyed = lc_pixels(mut plain, show, project)?
+    assert got.0 != keyed.0 && got.1 != keyed.1
+    assert show.grading.grades[0].grade == rest && show.grading.layers[0].source == .Library { id: 9 }
+    show.project_locked = true
+    assert lc_pixels(mut cache, show, project)? == keyed
+    show.project_locked = false
+    show.current_frame += 1
+    assert lc_pixels(mut cache, show, project)? == lc_pixels(mut plain, show, project)?
+}
+
+test "layer modulation: grade preview samples the live mask and effect on both sides without changing the draft" {
+    let (show, project) = gkl_show(freemix.model.GradeValues {})
+    let target: freemix.engine.GradeTarget = .Layer { scene: SR_SCENE, layer: show.scenes[0].layers[0].id }
+    let draft = freemix.model.GradeValues { saturation_milli: 0 }
+    show.scenes[0].layers[0].enabled = false
+    show.scenes[0].layers[0].mask = .Some(freemix.model.RectMask { width: 64, height: 32 })
+    show.scenes[0].layers[0].effects = [freemix.model.LayerEffect { name: "brightness_contrast", parameters: [0, 0] }]
+    let manual = show.clone()
+    manual.scenes[0].layers[0].mask = .Some(freemix.model.RectMask { width: 32, height: 32 })
+    manual.scenes[0].layers[0].effects[0].parameters[0] = 50
+    manual.grading.layers[0].source = .Inline { values: freemix.model.GradeValues { exposure_millistops: 1_000 } }
+    show.scenes[0].layers[0].modulation = .Some(freemix.types.LayerModulation { routes: [
+        lm_wave("grade_exposure", 50_000), lm_wave("effect.0.brightness_contrast.0", 250_000), lm_wave("mask_width", -500_000),
+    ] })
+    let cache = Cache.new()
+    lc_publish(show, mut cache)
+    let got = snapshot_grade_preview(mut cache, show, project, [], prepare_grade_preview(show, target, draft)?, 64, 32)?
+    let plain = Cache.new()
+    let hand = snapshot_grade_preview(mut plain, manual, project, [], prepare_grade_preview(manual, target, draft)?, 64, 32)?
+    assert got.picture == hand.picture && got.before == hand.before && got.after == hand.after
+    assert got.keyed is .Some(v) && v.exposure_millistops == 1_000
+}
+
+priv fn lc_steps(target: str, amount: i64) -> freemix.types.Modulation {
+    freemix.types.Modulation { target: target.clone(), source: .Steps { values: [0, 1_000_000], each: .Free { millis: 100 }, glide: 0 }, amount }
+}
+
+/// A precomposed picture is kept on the second identical draw. At 30 fps
+/// there are three frames per step, so only the third should be a hit.
+priv fn lc_hold(mut show: freemix.engine.ShowState, project: freemix.model.Project) needs { std.test.Asserts } fails { VideoError } {
+    show.scene_flatten.push(freemix.model.SceneFlattenEntry { scene: SR_SCENE, mode: .Precompose })
+    let cache = Cache.new()
+    let rack = ModulationRack.new()
+    rack.reconcile(show, 1, [])
+    assert rack.failures() == 0 && rack.active() > 0
+    let first: Vec<u8> = []
+    for tick in 0..7u64 {
+        show.current_frame = tick
+        rack.publish(show, mut cache)
+        let before = cache.scenes.reused
+        let got = render(mut cache, show, project, [], .Scene(SR_SCENE), 16, 8)?
+        if tick == 0 { first = got.data.clone() }
+        assert (first == got.data) == (tick < 3 || tick == 6)
+        assert (cache.scenes.reused > before) == (tick % 3 == 2)
+    }
+}
+
+test "layer modulation: held scenes invalidate at the grade or effect step and reuse the intervening pictures" {
+    for grade in [true, false] {
+        let (show, project) = gkl_show(freemix.model.GradeValues {})
+        show.scenes[0].layers[0].effects = [freemix.model.LayerEffect { name: "brightness_contrast", parameters: [0, 0] }]
+        let route = if grade { lc_steps("grade_exposure", 50_000) } else { lc_steps("effect.0.brightness_contrast.0", 100_000) }
+        show.scenes[0].layers[0].modulation = .Some(freemix.types.LayerModulation { routes: [route] })
+        lc_hold(mut show, project)?
+    }
+}
+
+priv fn lc_stack() -> (freemix.engine.ShowState, freemix.model.Project) {
+    let (show, project) = op_rig()
+    let black = sr_layer(2, .Input { id: vid(1) }, 0, 0, 64, 32)
+    black.z_order = 0
+    show.scenes[0].layers.push(black)
+    (show, project)
+}
+
+test "layer modulation: stack ties retain scene order, a culled front layer stays invisible and both renderers agree" {
+    let (show, project) = lc_stack()
+    show.scenes[0].layers[0].z_order = std.i32.MIN
+    let cache = Cache.new()
+    let black = lc_pixels(mut cache, show, project)?
+    for (amount, hidden) in [(500_000i64, false), (1_000_000, false), (1_000_000, true)] {
+        let p = freemix.types.LayerModulation { routes: [lm_wave("z_order", amount)] }
+        if hidden { p.routes.push(lm_wave("crop_width", -1_000_000)) }
+        show.scenes[0].layers[0].modulation = .Some(move p)
+        lc_publish(show, mut cache)
+        let got = lc_pixels(mut cache, show, project)?
+        let front = amount > 500_000 && !hidden
+        assert (got.0 != black.0) == front && (got.1 != black.1) == front
+        assert show.scenes[0].layers[0].z_order == std.i32.MIN
+    }
+}
+
+test "layer modulation: order changes invalidate a held scene at the crossing" {
+    let (show, project) = lc_stack()
+    show.scenes[0].layers[0].modulation = .Some(freemix.types.LayerModulation { routes: [lc_steps("z_order", 1_000_000)] })
+    lc_hold(mut show, project)?
+}
+
+test "layer modulation: GPU device slots follow the same order and release on lock, stale tick and route removal" {
+    let (show, project, sources) = worker_rig()
+    let cache = Cache.new()
+    let .Some(mix) = show.switcher.mix(1) else { assert false; return }
+    show.scenes[0].layers[1].modulation = .Some(freemix.types.LayerModulation { routes: [lm_wave("z_order", 1_000_000)] })
+    lc_publish(show, mut cache)
+    for step in 0..4u64 {
+        show.project_locked = step == 1
+        if step == 2 { show.current_frame += 1 }
+        if step == 3 {
+            show.current_frame -= 1
+            show.scenes[0].layers[1].modulation = .None
+            let rack = ModulationRack.new()
+            rack.publish(show, mut cache)
+        }
+        let c = canvas_now(show, project, W, H)?
+        let .Some(p) = program_draw(cache.mixes.opacity, c, show, mix, sources, 8) else { assert false; return }
+        assert p.base == vid(if step == 0 { 3 } else { 2 }) && p.inset == vid(if step == 0 { 2 } else { 3 })
+    }
+}

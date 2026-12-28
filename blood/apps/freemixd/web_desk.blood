@@ -94,7 +94,7 @@ priv fn web_desk_read(mut core: freemix.control.ControlCore, media: std.sync.Mut
             // A page never has the zone files read again.
             if request.check_zones == .Some(true) { return .Denied }
             let show = freemix.engine.authority_show_view(core.engine)
-            return match freemix.control.clock_desk_response(request, show, core.revision(), show.utc_ms, core.zones_now()) {
+            return match freemix.control.clock_desk_response(request, show, core.revision(), show.utc_ms, core.zones_now(), core.beat_launches()) {
                 .Ok(page) => .Page(.ClockDesk(page)),
                 .Err(_) => .Missing,
             }

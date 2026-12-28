@@ -164,7 +164,7 @@ priv fn decoded_frame(s: ReplayStore, camera: freemix.replay.CameraId, at_ns: i6
 }
 
 /// Adds the sound of `[first, end)` to `out`, which is silent.
-priv fn decoded_samples(s: ReplayStore, camera: freemix.replay.CameraId, first: i64, end: i64, mut out: Vec<f32>)
+priv fn decoded_samples(s: ReplayStore, camera: freemix.replay.CameraId, first: i64, end: i64, channels: u64, mut out: Vec<f32>)
     fails { ReplayIoError } {
     for r in s.state.recordings {
         if freemix.replay.recorded_camera(r.input) != .Some(camera) { continue }
@@ -185,7 +185,7 @@ priv fn decoded_samples(s: ReplayStore, camera: freemix.replay.CameraId, first: 
             for n in std.num.max<i64>(begin, first)..std.num.min<i64>(stop, end) {
                 let source = (n - begin).to_u64() * 2
                 if source + 1 >= s.decoded.frames[i].audio.len() { break }
-                let target = (n - first).to_u64() * 2
+                let target = (n - first).to_u64() * channels
                 out[target] = s.decoded.frames[i].audio[source]
                 out[target + 1] = s.decoded.frames[i].audio[source + 1]
             }

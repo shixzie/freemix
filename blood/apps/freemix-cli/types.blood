@@ -22,8 +22,6 @@ pub const DEMO_SHOW_NAME: str = "FreeMix MVP Demo"
 pub const MIN_RENDER_WIDTH: u64 = 32
 pub const MIN_RENDER_HEIGHT: u64 = 8
 pub const MAX_RENDER_SIDE: u64 = 16_384
-pub const DEFAULT_PROGRAM_INPUT: u64 = 1
-pub const DEFAULT_PREVIEW_INPUT: u64 = 3
 
 /// Result of one CLI invocation: what `main` writes to stdout/stderr and
 /// the process exit code (0 success, 1 domain error, 2 usage error).
@@ -82,7 +80,7 @@ pub enum CliInvocation {
     Keymap { call: KeymapCli }
     Ceiling { call: CeilingCli }
     DelayEstimate { call: DelayEstimateCli }
-    New { path: str, name: str, newsroom: bool, font: Option<str>, font_bold: Option<str> }
+    New { path: str, name: str, newsroom: bool, font: Option<str>, font_bold: Option<str>, video: Option<freemix.types.VideoMode> = .None }
     Status { path: str, json: bool }
     Routing { path: str, action: freemix.routing.Action, json: bool, expected: Option<u64>, key: Option<str>,
         following: Vec<freemix.protocol.BankCommand> }

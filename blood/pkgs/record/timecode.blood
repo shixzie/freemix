@@ -24,8 +24,12 @@ pub fn timecode_drops(num: u64, den: u64) -> bool {
 /// Frames between a label and the same label a day later, or 0 for a rate without timecode.
 pub fn timecode_day(num: u64, den: u64) -> u64 {
     let .Some(rate) = tc_rate(num, den) else { return 0 }
+    label_day(rate, rate.is_drop_frame())
+}
+
+priv fn label_day(rate: freemix.types.FrameRate, drop: bool) -> u64 {
     let labels = rate.fps_nominal() * SECONDS_PER_DAY
-    if !rate.is_drop_frame() { return labels }
+    if !drop { return labels }
     // Two labels in each thirty are skipped in 1296 of the day's 1440 minutes.
     labels - rate.fps_nominal() / 15 * 1296
 }
@@ -42,10 +46,14 @@ pub fn timecode_text(number: u64, num: u64, den: u64) -> Option<str> {
 /// The frame number of a label, `.None` for one that this rate never shows.
 pub fn timecode_number(text: str, num: u64, den: u64) -> Option<u64> {
     let .Some(rate) = tc_rate(num, den) else { return .None }
+    label_number(text, rate, rate.is_drop_frame())
+}
+
+priv fn label_number(text: str, rate: freemix.types.FrameRate, drop: bool) -> Option<u64> {
     // Rates above 100 have three-digit frames.
     let b: [u8] = text
     if b.len() < 11 || b.len() > 12 || b[2] != ':' || b[5] != ':' { return .None }
-    if b[8] != (if rate.is_drop_frame() { ';' } else { ':' }) { return .None }
+    if b[8] != (if drop { ';' } else { ':' }) { return .None }
     let hours = parse_two_digits(b[0], b[1]) ?? return .None
     let minutes = parse_two_digits(b[3], b[4]) ?? return .None
     let seconds = parse_two_digits(b[6], b[7]) ?? return .None
@@ -55,7 +63,7 @@ pub fn timecode_number(text: str, num: u64, den: u64) -> Option<u64> {
         frames = frames * 10 + (c - '0').to_u64()
     }
     if frames > 239 || (b.len() == 12 && frames < 100) { return .None }
-    let label = freemix.types.Timecode { hours, minutes, seconds, frames: frames.to_u8(), drop_frame: rate.is_drop_frame() }
+    let label = freemix.types.Timecode { hours, minutes, seconds, frames: frames.to_u8(), drop_frame: drop }
     .Some(label.to_frames(rate) catch { _ => return .None })
 }
 

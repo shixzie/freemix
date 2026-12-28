@@ -90,6 +90,36 @@ pub struct StingerStatus {
     pub readiness: StingerReadiness
 }
 
+/// Why a Stinger cannot be used. No console may silently fire the fallback.
+@derive(Copy, Eq, Show)
+pub enum StingerProblem { Unconfigured, InvalidSlot, PreloadOff, Unready(StingerReadiness), Duration, CutPoint(u32) }
+
+/// A take requires one unambiguous, preloaded slot. Omit the duration when
+/// choosing a slot before setting the speed. Bus availability is separate.
+pub fn ready_stinger(slots: [StingerStatus], slot: WireStingerSlotId, frames: u32 = 3600)
+    -> Result<StingerStatus, StingerProblem> {
+    if !bank_duration(frames) { return .Err(.Duration) }
+    if WireStingerSlotId.new(slot.number).is_none() { return .Err(.InvalidSlot) }
+    let found: Option<StingerStatus> = .None
+    for row in slots {
+        if row.slot != slot { continue }
+        if found.is_some() || row.media_input.value == 0 { return .Err(.InvalidSlot) }
+        found = .Some(row)
+    }
+    let .Some(row) = found else { return .Err(.Unconfigured) }
+    if !row.preload { return .Err(.PreloadOff) }
+    if row.readiness != .Ready { return .Err(.Unready(row.readiness)) }
+    if row.cut_point_frames > frames { return .Err(.CutPoint(row.cut_point_frames)) }
+    .Ok(row)
+}
+
+/// Between samples both consoles must derive the same Main availability.
+/// A snapshot represents a missing Preview by repeating Program.
+pub fn SnapshotMessage.main_mix_busy(snapshot: SnapshotMessage) -> bool {
+    snapshot.transition_duration_frames > 0 || snapshot.realized_manual_transition != .Inactive ||
+        snapshot.desired_manual_transition != .Inactive || snapshot.realized_program == snapshot.realized_preview
+}
+
 /// One lossy, complete frame sample. A late sample from before an edit or
 /// from another engine must never put the old routes back on a console.
 @derive(Eq, Show, std.Json)

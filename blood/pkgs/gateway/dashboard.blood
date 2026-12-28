@@ -48,14 +48,19 @@ priv fn source(state: freemix.api.ApiStatusView, id: u64) -> str {
     "#${id}"
 }
 
+priv fn project_guide_switch(es: bool) -> str {
+    let label = tr(es, "Project guides", "Guías del proyecto")
+    "<input type='checkbox' id='project-guides' data-guide='monitors.guides' aria-label='${label}'> <label for='project-guides'>${label}</label>"
+}
+
 priv fn monitors(es: bool, state: freemix.api.ApiStatusView) -> str {
-    let out = "<div class='monitors'>"
+    let out = "${project_guide_switch(es)}<div class='monitors'>"
     for bus in ["preview", "program"] {
         let pgm = bus == "program"
         let id = if pgm { state.realized_program } else { state.realized_preview }
         let requested = if pgm { state.desired_program } else { state.desired_preview }
         let name = if pgm { tr(es, "Program", "Programa") } else { tr(es, "Preview", "Vista previa") }
-        out.push("<section class='${bus}'><h2>${name} · <bdi>${source(state, id)}</bdi></h2><img src='/monitor/${bus}' alt='${name} · ${source(state, id)}'>")
+        out.push("<section class='${bus}'><h2>${name} · <bdi>${source(state, id)}</bdi></h2><div class='monitor-frame'><img src='/monitor/${bus}' alt='${name} · ${source(state, id)}'></div>")
         if requested != id {
             out.push("<p>${tr(es, "Requested", "Solicitada")}: <bdi>${source(state, requested)}</bdi></p>")
         }

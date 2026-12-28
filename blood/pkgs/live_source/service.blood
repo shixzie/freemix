@@ -160,30 +160,38 @@ priv fn restart_source(mut s: Source, mut dead: Vec<u64>)
     if s.spec.growth is .Some(_) { forget_growth(mut s, mut dead) }
 }
 
+/// A mark can shorten a clip. It cannot lengthen the probed file.
+priv fn clip_duration(clip: Clip, known: Option<u64>) -> Option<u64> {
+    let end = clip.end_ms
+    if known is .Some(whole) { end = .Some(std.num.min<u64>(whole, end ?? whole)) }
+    let .Some(e) = end else { return .None }
+    .Some(if e > clip.start_ms { e - clip.start_ms } else { 0 })
+}
+
 priv fn status_of(s: Source) -> SourceStatus {
     let at = position(s)
     let duration: Option<u64> = .None
     let channels: Option<u64> = .None
     if s.spec.input is .Clips { clips, .. } {
-        let clip = clips[at.clip]
-        let end = clip.end_ms
+        let known: Option<u64> = .None
         if s.probes.lookup(at.clip) is .Some(found) {
             channels = found.channels
-            let known: Option<u64> = if s.spec.growth is .Some(_) { .Some(s.watch.edge_us / 1000) } else { found.duration_ms }
-            if known is .Some(whole) { end = .Some(std.num.min<u64>(whole, end ?? whole)) }
+            known = if s.spec.growth is .Some(_) { .Some(s.watch.edge_us / 1000) } else { found.duration_ms }
         }
-        if end is .Some(e) { duration = .Some(if e > clip.start_ms { e - clip.start_ms } else { 0 }) }
+        duration = clip_duration(clips[at.clip], known)
     }
     let state = state_of(s)
     let more = if has_video(s) { ready_frames(s) > 0 } else { held(s) > 0 }
+    let ready = tick_ready(s) || (s.stage == .Stopped && more)
     if s.paused && (more || s.stage != .Stopped) { state = .Paused }
-    else if tick_ready(s) || (s.stage == .Stopped && more) { state = .Playing }
+    else if ready { state = .Playing }
     SourceStatus {
         video_decoder: s.decoder, hardware_failed: s.hardware_failed,
         id: s.id, state, paused: s.paused, generation: s.generation, clip: at.clip, position_ms: at.base_ms,
-        duration_ms: duration, growth: growth_status(s), buffered_frames: s.frames.len(), picture_bytes: picture_bytes(s), buffered_samples: held(s), dropped: s.dropped, lost: s.burst.lost, lost_most: s.burst.most, giving: s.burst.give.debt,
+        duration_ms: duration, growth: growth_status(s), ready, buffered_frames: s.frames.len(), picture_bytes: picture_bytes(s), buffered_samples: held(s), dropped: s.dropped, lost: s.burst.lost, lost_most: s.burst.most, giving: s.burst.give.debt,
         underruns: s.underruns, reconnects: s.reconnects, last_error: s.last_error, message_bytes: s.messages,
-        channels, device_latency: s.device_latency, device_priority: s.device_priority, tls_unchecked: s.spec.input is .Url(url) && (tls_unchecked(url) || (s.listed && url.starts_with("https://")))
+        channels, device_latency: s.device_latency, device_priority: s.device_priority, device_sync: device_sync(s),
+        tls_unchecked: s.spec.input is .Url(url) && (tls_unchecked(url) || (s.listed && url.starts_with("https://")))
         parked: s.parked
     }
 }
@@ -234,6 +242,7 @@ pub layer Sources.Ffmpeg: Sources needs { freemix.process.Processes, std.sys.Clo
     }
 
     fn poll(budget_ms: u64) {
+        freemix.process.Processes.collect()
         let deadline = std.sys.Clock.now() + std.num.min<u64>(budget_ms, 1000) * NS_PER_MS
         loop {
             let now = std.sys.Clock.now()
@@ -274,7 +283,9 @@ pub layer Sources.Ffmpeg: Sources needs { freemix.process.Processes, std.sys.Clo
     fn pause(id: u64) fails { SourceError } {
         state.with { mut t =>
             let i = index_of(t, id)?
+            stop_loop(mut t.sources[i], mut t.dead)
             t.sources[i].paused = true
+            reset_device_clock(mut t.sources[i])
         }
     }
 
@@ -316,6 +327,7 @@ pub layer Sources.Ffmpeg: Sources needs { freemix.process.Processes, std.sys.Clo
         state.with { mut t =>
             let i = index_of(t, id)?
             if is_live(t.sources[i]) || (repeat && t.sources[i].spec.growth is .Some(_)) { fail SourceError.NotSupported }
+            if !repeat { stop_loop(mut t.sources[i], mut t.dead) }
             t.sources[i].repeat = repeat
         }
     }

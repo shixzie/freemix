@@ -62,24 +62,10 @@ priv fn list_edit_rows(slot: freemix.engine.ShowMediaList, lengths: [ListEditLen
     out
 }
 
-/// Whether every word is somewhere in what this session sees of the row.
-/// Letters match in either case, but only the ASCII ones.
-priv fn list_edit_matches(row: freemix.protocol.ListEditRow, words: [str]) -> bool {
-    let text = freemix.model.ascii_lowercase("${row.item} ${row.label} ${row.title ?? ""} ${row.uri ?? ""}")
-    for word in words { if !text.contains(word) { return false } }
-    true
-}
-
-priv fn list_edit_words(search: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for word in freemix.model.ascii_lowercase(search).split(" ") { if !word.is_empty() { out.push(word.clone()) } }
-    out
-}
-
 priv fn list_edit_sheet(show: freemix.engine.ShowState, slot: freemix.engine.ShowMediaList, row: freemix.engine.ShowInput,
     lengths: [ListEditLength], editor: bool, search: str, offset: u64) -> Option<freemix.protocol.ListEditSheet> {
     let all = list_edit_rows(slot, lengths, editor)
-    let words = list_edit_words(search)
+    let words = freemix.model.media_list_words(search)
     let sheet = freemix.protocol.ListEditSheet {
         input: slot.input.value, name: animation_label(row.name, "Input ${slot.input.value}", []),
         total: all.len().to_u32(), matches: 0, offset: offset.to_u32(), rows: [],
@@ -92,7 +78,7 @@ priv fn list_edit_sheet(show: freemix.engine.ShowState, slot: freemix.engine.Sho
     let full = false
     for item in all {
         if item.played_ms is .Some(ms) { sheet.known_ms = sheet.known_ms.saturating_add(ms) } else { sheet.unknown += 1 }
-        if !list_edit_matches(item, words) { continue }
+        if !freemix.model.media_list_matches(words, item.item, item.label, item.title, item.uri) { continue }
         let at = sheet.matches.to_u64()
         sheet.matches += 1
         if at < offset || full { continue }

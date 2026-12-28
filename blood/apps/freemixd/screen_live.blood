@@ -14,8 +14,11 @@ priv struct ScreenTrack {
     ticket: InputTicket
     handle: u64
     paused: bool
+    rate: Option<freemix.types.FrameRate>
+    pace: PicturePace = PicturePace {}
     queue: PictureDelay = PictureDelay {}
     status: FeedStatus
+    device_sync: Option<freemix.live_source.DeviceSync> = .None
 }
 
 priv struct ScreenLive {
@@ -95,6 +98,14 @@ priv fn screen_spec(config: freemix.model.ScreenCaptureConfig, target: freemix.d
         fps: config.fps.to_u64(), sound, paused }
 }
 
+/// X11 samples at the requested rate. ScreenCaptureKit and PipeWire
+/// may send only changes, so a still desktop can stay live indefinitely.
+priv fn screen_picture_rate(target: freemix.devices.ScreenTarget, fps: u64) -> Option<freemix.types.FrameRate> {
+    if target is .Display(d) && d.backend is .Pipewire | .Portal { return .None }
+    if (try screenkit_unpack(target)).is_ok() { return .None }
+    .Some(freemix.types.FrameRate { num: fps, den: 1 })
+}
+
 /// Opens the feed of a granted input. The configuration must be exactly the granted one.
 priv fn register_screen(mut host: ScreenLive, show: freemix.engine.ShowState, row: freemix.model.Input,
     ticket: InputTicket, canvas: freemix.live_source.Canvas)
@@ -110,7 +121,7 @@ priv fn register_screen(mut host: ScreenLive, show: freemix.engine.ShowState, ro
             freemix.live_source.SourceError.Device(e) => fail screen_refusal(id, e),
             e => fail input_error(id, std.text.show(e)),
         }
-        host.tracks.push(ScreenTrack { ticket, handle, paused,
+        host.tracks.push(ScreenTrack { ticket, handle, paused, rate: screen_picture_rate(g.target, config.fps.to_u64()),
             status: FeedStatus { input: id.value, kind: "screen", settings: .None } })
         return
     }
@@ -184,6 +195,7 @@ priv fn screen_tick(mut host: ScreenLive, show: freemix.engine.ShowState, sample
     for i in 0..host.tracks.len() {
         let id = host.tracks[i].ticket.input
         if (try screen_frame(mut host.tracks[i], show, samples, mut frames, mut audio)) is .Err(error) {
+            host.tracks[i].device_sync = .None
             host.tracks[i].status.state = "failed"
             host.tracks[i].status.fault = .Some(std.text.show(error))
             host.tracks[i].status.offline = .Some(.DeviceUnavailable)
@@ -191,6 +203,31 @@ priv fn screen_tick(mut host: ScreenLive, show: freemix.engine.ShowState, sample
             clear_picture(mut frames, id.value)
         }
     }
+}
+
+/// The pixels have already been fitted to the canvas, whose rate can
+/// differ from the capture request. Read errors and lost targets count
+/// once, even if they also cause a slate.
+priv fn read_screen_block(mut track: ScreenTrack, rate: freemix.types.FrameRate, samples: u64, wanted: bool)
+    -> freemix.live_source.ScreenBlock needs { freemix.live_source.ScreenFeeds } fails { freemix.live_source.SourceError } {
+    let block = try {
+        let b = freemix.live_source.ScreenFeeds.read(track.handle, samples)?
+        let now = freemix.live_source.ScreenFeeds.status(track.handle)?
+        note_screen(mut track.status, now)
+        track.device_sync = if !track.paused && b.state == .Live && now.state == .Live && b.generation == now.generation {
+            b.device_sync
+        } else { .None }
+        move b
+    } catch {
+        error => {
+            if wanted { missed_picture(mut track.pace) }
+            fail error
+        }
+    }
+    if wanted && block.state != .Paused {
+        picture_tick(mut track.pace, rate, block.image, track.rate.is_none() && block.state == .Live, track.rate)
+    }
+    move block
 }
 
 priv fn screen_frame(mut track: ScreenTrack, show: freemix.engine.ShowState, samples: u64,
@@ -203,15 +240,15 @@ priv fn screen_frame(mut track: ScreenTrack, show: freemix.engine.ShowState, sam
         freemix.live_source.ScreenFeeds.pause(track.handle, paused)?
         track.paused = paused
     }
-    let block = freemix.live_source.ScreenFeeds.read(track.handle, samples)?
-    note_screen(mut track.status, freemix.live_source.ScreenFeeds.status(track.handle)?)
+    let wanted = !paused && !freezes_slot(show, show.inputs[index])
+    let block = read_screen_block(mut track, show.frame_rate, samples, wanted)?
     if block.state is .Opening | .Hidden | .TargetGone { .. } | .Reopening { .. } | .Failed { .. } {
         track.queue.pending.clear()
         clear_picture(mut frames, id.value)
         return
     }
     if paused || block.state == .Paused { return }
-    if !freezes_slot(show, show.inputs[index]) && block.image.take() is .Some(picture) {
+    if wanted && block.image.take() is .Some(picture) {
         deliver_picture(mut track.queue, mut frames, show.inputs[index], move picture)?
     }
     if block.audio.take() is .Some(sound) {
@@ -223,11 +260,14 @@ priv fn screen_frame(mut track: ScreenTrack, show: freemix.engine.ShowState, sam
 /// its window closed. The caller has checked the operator's permission.
 priv fn regrant_screen(mut host: ScreenLive, row: freemix.model.Input, target: freemix.devices.ScreenTarget)
     needs { freemix.live_source.ScreenFeeds } fails { MediaError } {
+    let .ScreenCapture { config } = row.kind else { fail input_error(row.id, "expected screen capture") }
     for g in mut host.grants {
         if g.ticket.input != row.id || g.source != row.kind { continue }
-        for t in host.tracks {
+        for t in mut host.tracks {
             if t.ticket != g.ticket { continue }
             freemix.live_source.ScreenFeeds.grant(t.handle, target) catch { e => fail input_error(row.id, std.text.show(e)) }
+            t.rate = screen_picture_rate(target, config.fps.to_u64())
+            t.device_sync = .None
             g.target = target.clone()
             return
         }

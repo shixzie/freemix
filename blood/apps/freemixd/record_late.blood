@@ -37,24 +37,27 @@ priv fn cut_line(who: str, take: u64, failure: freemix.protocol.OutputFailure, g
 priv fn note_cut(mut d: Destination, st: freemix.live_sink.SinkStatus, take: u64, reason: freemix.live_sink.SinkFailure) {
     // Its writer still works on the rest, which is reported by itself.
     if reason == .DiskBehind {
-        d.unfinished = true
+        if take == d.take { d.unfinished = true }
+        else {
+            d.news.push("FREEMIXD_RECORDER_UNFINISHED\tv=1\tslot=${d.status.id}\ttake=${take}\tfile_synced_frames=${st.committed_frames}\tfile_unsynced_frames=${st.unsynced_frames}")
+        }
         return
     }
     let gone = st.cut_frames()
     let (failure, words) = unfinished_why(true, reason)
     d.status.cut += gone
-    if take == d.take {
+    if take == d.take && gone > 0 {
         d.status.missing += gone
         d.status.cut_by = .Some(failure)
     }
-    d.news.push(cut_line("RECORDER_CUT\tv=1\tslot=${d.status.id}", take, failure, gone, d.status.desired && !d.latched, words))
+    d.news.push(cut_line("RECORDER_CUT\tv=1\tslot=${d.status.id}", take, failure, gone, take == d.take && d.status.desired && !d.latched, words))
 }
 
 /// A file that was being finished has failed.
 priv fn segment_failed(mut d: Destination, st: freemix.live_sink.SinkStatus, take: u64, now_ms: u64) {
     if d.recorder && st.phase is .Failed { reason } { note_cut(mut d, st, take, reason) }
     // A late file never ends a recording that goes on in the next.
-    let ends = if d.recorder { !d.status.desired } else { d.take == take }
+    let ends = d.take == take && (!d.recorder || !d.status.desired)
     if !(d.spec.target is .Cmaf { .. }) && !d.latched && ends { not_finalized(mut d, st, now_ms) }
 }
 
@@ -131,14 +134,17 @@ priv fn fresh_take(mut d: Destination) {
     d.paused = false
     d.again = 0
     if !d.recorder { return }
+    d.status.dropped = 0
     d.status.repeated = 0
     d.status.silent = 0
     d.status.missing = 0
     d.status.cut_by = .None
+    d.status.recording = .None
     d.opened = false
     d.refused = .None
-    d.commits_before = d.completed_commits
-    d.completed_lost = 0
+    d.newest = .None
+    d.finished_disk = TakeDisk {}
+    d.take_disk = TakeDisk {}
     d.unfinished = false
     d.unfinished_told = false
     new_record_take(mut d)

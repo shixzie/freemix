@@ -1,0 +1,99 @@
+namespace freemix.effects
+
+/// The values sent to the shader, in the header's input order. One effect
+/// slot supplies one image. Scalar controls consume one index each, points
+/// two (x, y), colours four (r, g, b, a). Images consume none.
+@derive(Copy, Eq, Show)
+pub enum IsfUniform {
+    Image
+    Audio { fft: bool, maximum: Option<u64> }
+    Flag { value: bool, pulse: bool }
+    Long { value: i32 }
+    Float { value: f32 }
+    Point { x: f32, y: f32 }
+    Color { r: f32, g: f32, b: f32, a: f32 }
+}
+
+priv struct Controls { values: Map<u32, f32>, next: u32 = 0, images: u64 = 0, line: u64 = 1 }
+
+priv fn Controls.take(mut c: Controls) -> Option<f32> {
+    let value = (try c.values.get(c.next)).ok()
+    c.next += 1
+    value
+}
+
+priv fn Controls.scalar(mut c: Controls, range: IsfRange) -> f32 {
+    let .Some(value) = c.take() else {
+        if range.initial is .Some(v) { return v.to_f32() }
+        if range.low is .Some(low) && low > 0.0 { return low.to_f32() }
+        if range.high is .Some(high) && high < 0.0 { return high.to_f32() }
+        return 0.0
+    }
+    // The control desk sends a normalized position. Keep declared defaults
+    // in their native units and interpolate in f64 to avoid overflow.
+    let low = range.low ?? std.num.min(0.0, range.high ?? 0.0)
+    let high = range.high ?? std.num.max(1.0, low)
+    interpolate(value, low, high)
+}
+
+priv fn Controls.flag(mut c: Controls, initial: bool, pulse: bool) -> IsfUniform {
+    let value = c.take() ?? if initial { 1.0f32 } else { 0.0f32 }
+    .Flag { value: value >= 0.5, pulse }
+}
+
+priv fn Controls.integer(mut c: Controls, options: [i32], initial: Option<i32>) -> IsfUniform {
+    let value: i32 = initial ?? if options.is_empty() { 0 } else { options[0] }
+    if c.take() is .Some(v) {
+        if options.is_empty() { value = if v < 0.5 { 0 } else { 1 } }
+        else { value = options[choice_index(v, options.len())] }
+    }
+    .Long { value }
+}
+
+priv fn Controls.resolve(mut c: Controls, kind: IsfType) -> IsfUniform fails { IsfIssue } {
+    match kind {
+        .Image => {
+            c.images += 1
+            if c.images > 2 { fail issue(c.line, "this effect slot supports two images", .Unsupported) }
+            .Image
+        }
+        .Event => c.flag(false, true)
+        .Bool { initial } => c.flag(initial ?? false, false)
+        .Long { values, initial, .. } => c.integer(values, initial)
+        .Float { range } => .Float { value: c.scalar(range) }
+        .Point2D { x, y } => .Point { x: c.scalar(x), y: c.scalar(y) }
+        .Color { red, green, blue, alpha } => .Color { r: c.scalar(red), g: c.scalar(green), b: c.scalar(blue), a: c.scalar(alpha) }
+        .Audio { fft, maximum } => .Audio { fft, maximum }
+    }
+}
+
+priv fn default_uniform(input: IsfInput) -> IsfUniform fails { IsfIssue } {
+    let defaults = Controls { line: input.line, values: Map.new() }
+    defaults.resolve(input.kind)?
+}
+
+pub fn IsfPlan.uniforms(plan: IsfPlan, values: [FxValue]) -> Vec<IsfUniform> fails { IsfIssue } {
+    let empty: Vec<FxValue> = []
+    plan.edited_uniforms(values, empty)?
+}
+
+/// A frame may override the selected controls without changing the setup.
+pub fn IsfPlan.edited_uniforms(plan: IsfPlan, values: [FxValue], edits: [FxValue]) -> Vec<IsfUniform> fails { IsfIssue } {
+    let .Some(by_index) = control_values(values) else { fail issue(1, "invalid or duplicate control") }
+    if !edits.is_empty() && control_values(edits).is_none() { fail issue(1, "invalid or duplicate edit") }
+    for e in edits { by_index.insert(e.index, e.value) }
+    let controls = Controls { values: move by_index }
+    let out: Vec<IsfUniform> = []
+    for input in plan.inputs {
+        controls.line = input.line
+        let ix = controls.next
+        let value = controls.resolve(input.kind)?
+        if !edits.is_empty() && input.kind == .Event && !(edits.any { e => e.index == ix }) {
+            value = .Flag { value: false, pulse: true }
+        }
+        out.push(value)
+    }
+    for value in values { if value.index >= controls.next { fail issue(1, "unknown control index") } }
+    for value in edits { if value.index >= controls.next { fail issue(1, "unknown control index") } }
+    out
+}

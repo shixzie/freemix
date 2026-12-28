@@ -180,6 +180,8 @@ pub service Processes {
     /// Closes one port; closing stdin is the child's end of input. Repeating it is harmless.
     fn close(id: u64, port: ProcPort) fails { ProcError }
     fn poll_once(id: u64) -> ProcStatus fails { ProcError }
+    /// Nonblocking maintenance after the last child has gone.
+    fn collect() {}
     /// Sleeps until an open port or stderr is ready, for at most `timeout_ms`.
     /// `writes` includes input ports, which are ready whenever their pipe has room.
     fn wait(id: u64, writes: bool, timeout_ms: u64) -> ProcReady fails { ProcError }

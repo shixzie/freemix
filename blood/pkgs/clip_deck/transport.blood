@@ -1,10 +1,8 @@
 namespace freemix.clip_deck
 
+/// Freeze the tempo at the press, keeping the entire loop on that grid.
 @derive(Copy, Eq, Show)
-pub enum Trigger { Toggle, Hold, Retrigger, OneShot }
-
-@derive(Copy, Eq, Show)
-pub enum Cycle { Loop, PingPong }
+pub struct BeatFit { pub milli_bpm: u64, pub beats: u64 }
 
 /// Inclusive source marks. OneShot always plays one leg and then clears.
 @derive(Copy, Eq, Show)
@@ -14,8 +12,9 @@ pub struct Cue {
     pub source: freemix.types.FrameRate
     pub speed: freemix.playback.PlaybackRate
     pub direction: freemix.playback.SpeedDirection
-    pub cycle: Cycle
-    pub trigger: Trigger
+    pub cycle: freemix.types.ClipCycle
+    pub trigger: freemix.types.ClipTrigger
+    pub fit: Option<BeatFit> = .None
 }
 
 priv fn valid_clock(rate: freemix.types.FrameRate) -> bool {
@@ -34,20 +33,38 @@ pub struct Picture {
     pub frame: freemix.playback.FrameIndex
     pub direction: freemix.playback.SpeedDirection
     pub press: Press
+    pub held: bool = false
 }
 
+/// A live jump accepted between pictures first appears on the next
+/// show tick. Offline sampling can still seek at the current coordinate.
+@derive(Copy, Eq, Show)
+pub enum SeekMode { Immediate, NextFrame, Hold }
+
+@derive(Eq, Show)
 priv struct Voice {
     cue: Cue
     pad: Pad
     press: Press
     anchor: u64
     first: freemix.playback.FrameIndex
+    /// A seek follows the displayed leg without changing the trigger's
+    /// configured direction, which still identifies a Toggle binding.
+    leg: freemix.playback.SpeedDirection
+    seek: SeekMode = .Immediate
 }
 
 // Split before multiplying so even a full-width output gap can wrap exactly.
 // The validated clocks and speed bound n,d by 4e14, period by 2e9.
 // Only the remainder needs wide division, and its quotient is less than n.
 priv fn steps(cue: Cue, output: freemix.types.FrameRate, elapsed: u64, period: u64) -> u64 {
+    if cue.fit is .Some(fit) {
+        // The numerator is a multiple of period, so complete denominator
+        // blocks can be discarded when looping, even for a full-width gap.
+        let d = fit.beats * 60_000 * output.num
+        let time = if cue.trigger == .OneShot { elapsed } else { elapsed % d }
+        return freemix.playback.mul_div_floor(time, period * fit.milli_bpm * output.den, d)
+    }
     let n = cue.source.num * output.den * cue.speed.numerator
     let d = cue.source.den * output.num * cue.speed.denominator
     if cue.trigger == .OneShot { return freemix.playback.mul_div_floor(elapsed, n, d) }
@@ -65,9 +82,14 @@ priv fn picture(v: Voice, output: freemix.types.FrameRate, at: u64) -> Option<Pi
     let span = hi - lo
     let bounce = v.cue.trigger != .OneShot && v.cue.cycle == .PingPong && span > 0
     let period = if bounce { 2 * span } else { span + 1 }
-    let reverse = v.cue.direction == .Reverse
+    let reverse = v.leg == .Reverse
     let offset = if reverse { hi - v.first.value } else { v.first.value - lo }
-    let advance = steps(v.cue, output, at - v.anchor, period)
+    let elapsed = at - v.anchor
+    let advance = match v.seek {
+        .Immediate => steps(v.cue, output, elapsed, period),
+        .NextFrame => steps(v.cue, output, elapsed.saturating_sub(1), period),
+        .Hold => 0,
+    }
     if v.cue.trigger == .OneShot && advance > span - offset { return .None }
     let phase = (offset + advance) % period
     let distance = if bounce && phase > span { period - phase } else { phase }
@@ -75,7 +97,7 @@ priv fn picture(v: Voice, output: freemix.types.FrameRate, at: u64) -> Option<Pi
     // At either turnaround report the outgoing leg, including after a seek.
     let backwards = reverse != (bounce && phase >= span)
     .Some(Picture {
-        pad: v.pad, press: v.press, clip: v.cue.clip,
+        pad: v.pad, press: v.press, clip: v.cue.clip, held: v.seek == .Hold,
         frame: freemix.playback.FrameIndex.new(index),
         direction: if backwards { .Reverse } else { .Forward },
     })

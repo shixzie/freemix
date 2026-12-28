@@ -40,3 +40,21 @@ test "perf: slanted transitions by bands equal the reference byte for byte" {
     }
     assert GeometricPlan.new(.Wipe, 64, 3, 30).is_none()
 }
+
+test "perf: slanted transitions decline mismatched canvases and incomplete bands before writing" {
+    let .Some(plan) = GeometricPlan.new(.Cube, 4, 1, 3) else { fail VideoError.ZeroWidth }
+    assert !plan.fits(5, 4) && !plan.fits(4, 0) && plan.fits(4, 4)
+    let frame = band_picture(4, 4, 5)
+    let untouched = Vec.filled(64, 139u8)
+    let dest = untouched.clone()
+    plan.project_header(4, mut dest[0..31])
+    plan.project_band(4, 0, mut dest[0..15])
+    plan.project_band(4, 3, mut dest)
+    plan.band(frame, frame, 5, 4, 0, mut dest)
+    plan.band(frame[0..63], frame, 4, 4, 0, mut dest)
+    plan.band(frame, frame, 4, 4, 0, mut dest[0..63])
+    plan.band(frame, frame, 4, 4, 1, mut dest)
+    assert dest == untouched
+    plan.band(frame, frame, 4, 4, 0, mut dest)
+    assert dest != untouched
+}

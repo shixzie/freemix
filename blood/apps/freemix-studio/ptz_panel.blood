@@ -3,7 +3,7 @@ namespace freemix_studio_main
 // One gesture, one command. A drive has two independent ends: the window
 // sends Stop, and the daemon expires it even if the window disappears.
 @derive(Copy, Eq)
-priv enum CameraGesture { Mouse, Arrow(u16), Automatic }
+priv enum CameraGesture { Mouse, Arrow(u16), Joystick(u16), Automatic }
 
 @derive(Copy)
 priv struct CameraMotion { input: u64, gesture: CameraGesture, until: u64 }
@@ -84,12 +84,47 @@ priv fn camera_guard(mut s: DeckSession, focused: bool, pressed: bool, now: u64)
     }
 }
 
+priv fn camera_control(s: DeckSession) -> bool {
+    s.ptz.enabled && s.phase == .Live && !s.resync && s.role.allows_transition()
+}
+
+priv fn camera_current(s: DeckSession, now: u64) -> bool {
+    now >= s.ptz.read_at && now - s.ptz.read_at <= 750 && camera_deadline(s.ptz, now).is_some()
+}
+
+/// The same grant can acquire new motion epochs as moves end. A reused
+/// input number or a new daemon run is never the same grant.
+priv fn camera_same_grant(a: freemix.protocol.PtzTarget, b: freemix.protocol.PtzTarget) -> bool {
+    a.input == b.input && a.generation == b.generation && a.run == b.run
+}
+
+@derive(Copy)
+priv struct CameraMark {
+    target: freemix.protocol.PtzTarget
+    at: freemix.protocol.PtzDeskPosition
+}
+
+priv fn camera_mark(s: DeckSession, input: u64, now: u64) -> Option<CameraMark> {
+    if !camera_control(s) || !camera_current(s, now) || !s.ptz.fresh || s.sent.is_some() || s.ptz.motion.is_some() { return .None }
+    let .Some(page) = s.ptz.page else { return .None }
+    let .Some(c) = camera_row(s, input) else { return .None }
+    if page.closing || c.state != .Ready || c.held || !c.resting || c.settled != .Some(true) { return .None }
+    .Some(CameraMark { target: c.target(page.run), at: c.position? })
+}
+
+priv fn camera_return(saved: Option<CameraMark>, s: DeckSession, input: u64) -> Option<freemix.routing.PtzBoardAction> {
+    let .Some(mark) = saved else { return .None }
+    let .Some(page) = s.ptz.page else { return .None }
+    let .Some(c) = camera_row(s, input) else { return .None }
+    if !camera_same_grant(mark.target, c.target(page.run)) { return .None }
+    .Some(.Goto { input, pan: mark.at.pan, tilt: mark.at.tilt, zoom: mark.at.zoom })
+}
+
 priv fn camera_press(mut s: DeckSession, action: freemix.routing.PtzBoardAction, gesture: CameraGesture, now: u64)
     needs { freemix.client.ClientTransport } {
-    if !s.ptz.enabled || s.phase != .Live || s.resync || !s.role.allows_transition() { return }
+    if !camera_control(s) { return }
     if action is .Stop { input } { return camera_stop(mut s, input, now) }
-    if camera_deadline(s.ptz, now).is_none() { return }
-    if !s.ptz.fresh || s.sent.is_some() || s.ptz.motion.is_some() || now.saturating_sub(s.ptz.read_at) > 750 { return }
+    if !camera_current(s, now) || !s.ptz.fresh || s.sent.is_some() || s.ptz.motion.is_some() { return }
     let .Some(page) = s.ptz.page else { return }
     let cmd = match freemix.routing.bind_ptz_board(page, action) {
         .Ok(value) => value,

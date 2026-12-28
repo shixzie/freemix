@@ -6,7 +6,7 @@ namespace freemix_cli_main
 priv fn mt_plan(show: freemix.engine.ShowState, command: freemix.protocol.MicDeskCommand)
     -> Result<freemix.control.ControlCommandPlan, freemix.control.ControlRefusal> {
     match freemix.control.mic_desk_plan(command, show.mic_automix) {
-        .Ok(config) => .Ok(freemix.control.ControlCommandPlan { commands: [.SetMicAutomix { config }] }),
+        .Ok(config) => .Ok(freemix.control.ControlCommandPlan.one(.SetMicAutomix { config })),
         .Err(why) => .Err(why),
     }
 }

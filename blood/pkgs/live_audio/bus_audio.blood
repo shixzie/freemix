@@ -316,6 +316,7 @@ priv fn route_feed(mut b: BusAudio, feed: freemix.model.MixFeed, mut ch: Channel
         apply_ramp(mut block, gate)
         apply_ramp(mut scratch, gate)
         if g == 0 && audible {
+            save_signal(mut ch, scratch)
             ch.stereo = stereo_peaks(scratch)
             ch.meter = observe(ch.meter, scratch)
         }

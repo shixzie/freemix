@@ -256,6 +256,23 @@ pub struct FeedDeskMapping {
     pub detail: Option<FeedDeskDetail>
 }
 
+/// Binds a change to a mapping in a page just read. Send the result once.
+/// After a lost answer read the status again: if the serial has moved, the
+/// daemon took it.
+pub fn FeedDeskMapping.bind_order(row: FeedDeskMapping, run: u64, change: FeedDeskChange)
+    -> Result<FeedDeskOrder, FeedDeskFault> {
+    if row.state is .Detached { return .Err(.Detached) }
+    let .Some(d) = row.detail else { return .Err(.Denied) }
+    let .Some(generation) = d.generation else { return .Err(.NotReady) }
+    if run == 0 { return .Err(.NotReady) }
+    if d.waiting { return .Err(.Busy) }
+    if change is .Resume { title_revision } {
+        if !row.state.held() { return .Err(.NotHeld) }
+        if d.title_revision != .Some(title_revision) { return .Err(.TitleMoved) }
+    }
+    .Ok(FeedDeskOrder { run, mapping: row.id.clone(), input: row.input, generation, serial: d.serial, change: change.clone() })
+}
+
 /// Only for sessions that may change a mapping.
 @derive(Eq, Show, std.Json)
 pub struct FeedDeskSourceDetail {

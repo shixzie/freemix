@@ -82,7 +82,7 @@ test "queue: style and speed keys leave a queued transition alone" {
     let _ = next_command(mut desk, .Style)
     let _ = next_command(mut desk, .Speed)
     settle_preview(mut desk, 44, fixture(8))
-    assert follow_up(mut desk) == .Some(.Mix(0, 500))
+    assert follow_up(mut desk) == .Some(.Mix(Favorite { style: 0, ms: 500 }, 74))
     let _ = next_command(mut desk, .Style)
     let _ = next_command(mut desk, .Speed)
     assert desk.style == 1 && desk.speed == 1000

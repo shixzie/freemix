@@ -11,24 +11,19 @@ priv fn float_moving(
 ) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
     if den == 0 || num > den { fail VideoError.InvalidTime }
     float_room(run, c)?
-    let kind: freemix.compositor.FloatMove = match shape {
-        .Fly => .Fly
-        .FlyRotate => .FlyRotate
-        .Cube => .Cube
-        .CubeZoom => .CubeZoom
-        .CrossZoom => .CrossZoom
-        .Merge => {
-            let plan = freemix.compositor.TransitionPlan.compile(.Merge, num.to_u64(), den.to_u64()) catch { e => fail VideoError.Transition(e) }
-            return float_turned(plan, move from, move to)?
-        }
-        _ => fail float_unsupported("this transition shape in float")
+    if shape == .Merge {
+        let plan = freemix.compositor.TransitionPlan.compile(.Merge, num.to_u64(), den.to_u64()) catch { e => fail VideoError.Transition(e) }
+        return float_turned(plan, move from, move to)?
     }
-    let none: [f32; 0] = []
-    freemix.compositor.float_move_band(kind, from, to, num, den, mut none, 0) catch { e => fail float_failure(e) }
+    let .Some(kind) = shape.frame_move() else { fail float_unsupported("this transition shape in float") }
+    let plan = freemix.compositor.FloatMovePlan.compile(kind, from, to, num, den) catch { e => fail float_failure(e) }
+    if num == 0 { float_done(move to); return move from }
+    if num == den { float_done(move from); return move to }
     let out = float_blank(from.width, from.height)
-    let _ = Bands.rows(mut out.data, from.width, .Move { kind, from, to, num, den })
+    let ok = Bands.rows(mut out.data, from.width, .Move { plan, from, to })
     float_done(move from)
     float_done(move to)
+    if !ok { float_done(move out); fail float_unsupported("drawing a linear transition") }
     move out
 }
 

@@ -1,0 +1,88 @@
+namespace freemix.io
+
+// <linux/videodev2.h> VIDIOC_QUERYCTRL, VIDIOC_G_CTRL and VIDIOC_S_CTRL.
+// Only single, absolute camera-class controls. Never a relative or
+// continuous motor command that could outlive its owner.
+pub const V4L2_QUERYCTRL: u64 = 0xC044_5624
+pub const V4L2_G_CTRL: u64 = 0xC008_561B
+pub const V4L2_S_CTRL: u64 = 0xC008_561C
+
+@derive(Copy, Eq, Show)
+pub enum V4l2Control { Pan, Tilt, Zoom, Focus, AutoFocus }
+
+/// V4L2_CID_CAMERA_CLASS_BASE and offsets from <linux/v4l2-controls.h>.
+priv fn control_number(c: V4l2Control) -> u32 {
+    let offset: u32 = match c { .Pan => 8, .Tilt => 9, .Zoom => 13, .Focus => 10, .AutoFocus => 12 }
+    0x009a_0900 + offset
+}
+
+pub fn v4l2_query_control(c: V4l2Control) -> Vec<u8> {
+    let b = v4l2_body(V4L2_QUERYCTRL)
+    v4l2_put(mut b, 0, control_number(c))
+    move b
+}
+
+pub fn v4l2_control(c: V4l2Control, value: i32 = 0) -> Vec<u8> {
+    let b = v4l2_body(V4L2_G_CTRL)
+    v4l2_put(mut b, 0, control_number(c))
+    v4l2_put(mut b, 4, value.to_u32())
+    move b
+}
+
+pub fn v4l2_control_reply(c: V4l2Control, b: [u8]) -> Option<i32> {
+    if b.len() != 8 || v4l2_word(b, 0) != control_number(c) { return .None }
+    io_i32_le(b, 4)
+}
+
+/// Coordinates are exact whole steps from zero. Keep the driver step for
+/// the round trip to native units. An unaligned range has no such mapping.
+@derive(Copy, Eq, Show)
+pub struct V4l2Range {
+    pub control: V4l2Control
+    pub min: i32
+    pub max: i32
+    pub step: i32
+    pub inactive: bool
+}
+
+pub fn V4l2Range.read(r: V4l2Range, b: [u8]) -> Option<i32> {
+    let raw = v4l2_control_reply(r.control, b)?
+    if r.step <= 0 || raw % r.step != 0 { return .None }
+    let here = raw / r.step
+    if here < r.min || here > r.max { .None } else { .Some(here) }
+}
+
+/// Refuse cached setpoints. VOLATILE tells the framework to query the
+/// driver on every read. INACTIVE is allowed only on a manual focus
+/// control which will be read only in manual mode.
+pub fn v4l2_control_range(c: V4l2Control, b: [u8]) -> Option<V4l2Range> {
+    if b.len() != 68 || v4l2_word(b, 0) != control_number(c) { return .None }
+    let flags = v4l2_word(b, 56)
+    // Only VOLATILE, UPDATE, SLIDER and (manual focus only) INACTIVE.
+    let inactive = flags & 0x10 != 0
+    if flags & 0x80 == 0 || flags & 0xffff_ff47 != 0 || (inactive && c != .Focus) { return .None }
+    let low = io_i32_le(b, 40)?
+    let high = io_i32_le(b, 44)?
+    let step = io_i32_le(b, 48)?
+    if step <= 0 || low >= high || low % step != 0 || high % step != 0 { return .None }
+    if c == .AutoFocus {
+        if v4l2_word(b, 4) != 2 || low != 0 || high != 1 || step != 1 { return .None }
+    } else if v4l2_word(b, 4) != 1 { return .None }
+    .Some(V4l2Range { control: c, min: low / step, max: high / step, step, inactive })
+}
+
+/// Capture labels may be normalized for display. Identity checks for a
+/// control grant compare the kernel's actual bytes, including the terminator.
+priv fn exact_v4l2_text(body: [u8], at: u64, room: u64, value: str) -> bool {
+    if value.is_empty() || value.len() >= room || body[at + value.len()] != 0 { return false }
+    for n in 0..value.len() { if value.byte(n) != body[at + n] { return false } }
+    true
+}
+
+pub fn v4l2_uvc_identity(body: [u8]) -> Option<V4l2Identity> {
+    if body.len() != 104 || v4l2_word(body, 84) & V4L2_CAP_DEVICE_CAPS == 0 { return .None }
+    let id = v4l2_identity(body)
+    if !id.camera || !exact_v4l2_text(body, 0, 16, "uvcvideo") ||
+        !exact_v4l2_text(body, 16, 32, id.card) || !exact_v4l2_text(body, 48, 32, id.bus) { return .None }
+    .Some(move id)
+}

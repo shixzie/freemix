@@ -1,0 +1,120 @@
+namespace freemix.desktop
+
+// The Color tab can lend its left monitor to a single input. Never silently
+// return the source keys to live Preview when an input or connection vanishes.
+@derive(Copy, Eq, Show)
+priv enum Inspection { Off, Choose, Input(u64) }
+
+priv fn monitor_name(look: Look, program: bool, short: bool = false, spanish: bool = false) -> str {
+    if program { return if short { "PGM" } else { switcher_text("Program", spanish) } }
+    match look.inspect {
+        .Off => if short { "PVW" } else { switcher_text("Preview", spanish) },
+        .Choose => if short { "IN" } else { switcher_text("Input", spanish) },
+        .Input(id) => if short { "IN" } else if spanish { "Entrada ${id}" } else { "Input ${id}" },
+    }
+}
+
+priv fn monitor_detail(desk: Desk, program: bool) -> str {
+    if program || desk.look.inspect == .Off { return bus_name(desk, program) }
+    if desk.look.inspect is .Input(id) && desk.status is .Some(status) { return input_name(status, id) }
+    switcher_text("Choose below / Elige una entrada abajo", desk.spanish)
+}
+
+priv fn inspect_inputs(mut desk: Desk) {
+    if desk.graphics_open || desk.admin.open { return }
+    if desk.work.active == .Wall && desk.work.wall_locked { return }
+    if desk.pending.is_some() || desk.follow.is_some() {
+        let why = switcher_text("Wait for the pending command before changing monitors. / Espera a que termine la orden antes de cambiar de monitor.", desk.spanish)
+        mention(mut desk, .Warn, why)
+        return
+    }
+    if desk.work.active != .Color { let _ = workspace_action(mut desk, .Workspace(.Color)) }
+    cancel_confirmation(mut desk)
+    desk.work.assigning = false
+    desk.look.inspect = if desk.look.inspect == .Off { .Choose } else { .Off }
+}
+
+priv fn input_available(item: freemix.api.ApiInputView) -> bool {
+    item.id != 0 && !item.closed && !item.preparing && item.offline.is_none()
+}
+
+priv fn can_inspect(status: freemix.api.ApiStatusView, id: u64) -> bool {
+    status.inputs.any { item => item.id == id && input_available(item) }
+}
+
+priv fn update_monitors(mut desk: Desk, next: Option<freemix.api.ApiStatusView>) {
+    let same = false
+    let unchanged = false
+    if desk.online && desk.status is .Some(old) && next is .Some(status) && old.show_name == status.show_name &&
+        status.frame >= old.frame && status.revision >= old.revision {
+        same = true
+        unchanged = status.revision == old.revision
+    }
+    if !unchanged { invalidate_layer(mut desk.layer) }
+    let .Input(id) = desk.look.inspect else { return }
+    if same && next is .Some(status) {
+        if can_inspect(status, id) { return }
+    }
+    desk.look.inspect = .Choose
+    let why = switcher_text("Input ${id} unavailable. Choose an input to inspect. / Entrada ${id} no disponible. Elige una entrada para inspeccionar.", desk.spanish)
+    mention(mut desk, .Warn, why)
+}
+
+priv fn preview_dependent(action: Action) -> bool {
+    action is .Select(_) | .Cut | .Mix | .Overlay(_)
+}
+
+// A card or number key selects only the local monitor. Neither this choice
+// nor a disabled take may reach the pending command or the Preview queue.
+priv fn local_control(mut desk: Desk, action: Action, source: Option<u64>) -> bool {
+    if desk.work.active == .Wall && desk.work.wall_locked { return true }
+    if desk.look.inspect == .Off || !preview_dependent(action) { return false }
+    let spanish = desk.spanish
+    let .Select(slot) = action else {
+        mention(mut desk, .Warn, switcher_text("Return to Preview before switching. / Vuelve al previo antes de cambiar.", spanish))
+        return true
+    }
+    let id = source ?? (slot_input(desk, slot, desk.page) ?? 0)
+    if desk.online && desk.status is .Some(status) && can_inspect(status, id) {
+        desk.look.inspect = .Input(id)
+        desk.look.scope_program = false
+        desk.look.sample_program = false
+        desk.look.check_program = false
+        if desk.look.scope == 0 { desk.look.scope = 1 }
+    } else { mention(mut desk, .Warn, switcher_text("Choose an available input. / Elige una entrada disponible.", spanish)) }
+    true
+}
+
+priv fn source_heading(desk: Desk, rect: Rect) -> Tile {
+    let spanish = desk.spanish
+    let page = "${desk.page + 1} / ${last_page(desk) + 1}"
+    if desk.work.active != .Color {
+        let title = if spanish { "  Fuentes    ${page}     ·     1–8 al previo" } else { "  Sources    ${page}     ·     1–8 to preview" }
+        return studio_caption(rect, title, WHITE)
+    }
+    let active = desk.look.inspect != .Off
+    let text = if active { "Return to Preview   N     ·     1–8 inspect only / Volver al previo   N     ·     1–8 solo inspección" }
+        else { "Inspect inputs   N     ·     1–8 to preview / Inspeccionar   N     ·     1–8 al previo" }
+    let label = "${switcher_text(text, spanish)}     ·     ${page}"
+    let button = studio_tile(rect, .Inspect, label, if active { .Selected } else { .Button })
+    button.hint = switcher_text(action_hint(.Inspect), spanish)
+    button
+}
+
+priv fn input_card(mut card: Tile, inspect: Inspection, id: u64, spanish: bool) {
+    if inspect == .Off { return }
+    card.spoken = if spanish { "Inspeccionar ${card.spoken}, entrada ${id}" } else { "Inspect ${card.spoken}, input ${id}" }
+    if inspect == .Input(id) {
+        card.bg = 0x29476a
+        card.spoken.push(if spanish { ", seleccionada" } else { ", selected" })
+    }
+    card.hint = switcher_text("Inspect this input without changing Preview. / Inspecciona esta entrada sin cambiar el previo.", spanish)
+}
+
+priv fn protect_preview(mut tile: Tile, desk: Desk) {
+    if desk.look.inspect == .Off { return }
+    tile.action = .Idle
+    tile.ink = DIM
+    tile.spoken = if desk.spanish { "${tile.title}, no disponible durante la inspección" } else { "${tile.title}, unavailable during input inspection" }
+    tile.hint = switcher_text("Return to Preview before switching. / Vuelve al previo antes de cambiar.", desk.spanish)
+}

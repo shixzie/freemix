@@ -73,7 +73,7 @@ priv struct Table {
     next: u64
     children: Vec<Child>
     ending: Ending = Ending {}
-    /// Killed guards of forgotten children and sweepers, not reaped yet.
+    /// Killed guards of exited children and sweepers, not reaped yet.
     guards: Vec<i32> = []
 }
 
@@ -773,6 +773,7 @@ pub layer Processes.Posix: Processes, ProcessShutdown needs { std.os.Libc, std.s
     let state: std.sync.Mutex<Table> = std.sync.Mutex.new(Table { next: 1, children: [] })
     defer end_all(state)
 
+
     fn begin() { state.with { mut t => t.ending.begun = true } }
     fn seal() { state.with { mut t => seal_ending(mut t.ending) } }
     fn remaining() -> u64 {
@@ -836,8 +837,21 @@ pub layer Processes.Posix: Processes, ProcessShutdown needs { std.os.Libc, std.s
         if !posix() { fail ProcError.Unsupported }
         state.with { mut t =>
             let i = index_of(t, id)?
-            poll_child(mut t.children[i])
+            let status = poll_child(mut t.children[i])
+            // A decoder can have minutes of pictures left after it exits.
+            // Release its guard now, even while the caller drains the pipes.
+            // The next poll of any child also collects finished sweepers.
+            if exited(t.children[i]) && t.children[i].guard > 1 {
+                let guard = std.mem.replace(mut t.children[i].guard, -1)
+                drop_guard(mut t, guard)
+            }
+            if !t.guards.is_empty() { sweep(mut t) }
+            status
         }
+    }
+
+    fn collect() {
+        state.with { mut t => if !t.guards.is_empty() { sweep(mut t) } }
     }
 
     fn wait(id: u64, writes: bool, timeout_ms: u64) -> ProcReady fails { ProcError } {

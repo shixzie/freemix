@@ -1,0 +1,134 @@
+namespace freemix_adapter_syphon
+
+// Never search the working directory, system paths or the environment
+// for plug-ins. Only this adapter loads its private, operator-supplied
+// Syphon framework. The framework lives for the lifetime of the process.
+priv const UTF8: u64 = 4
+priv const MAX_SERVERS: u64 = 256
+
+@derive(Copy)
+priv struct Directory {
+    shared: Obj
+    uuid_key: Obj
+    name_key: Obj
+    server_class: Obj
+    client_class: Obj
+    mode: Obj
+}
+
+priv fn make_text(text: str) -> Obj needs { SyphonSys } fails { freemix.adapter.AdapterEnd } {
+    if !(std.os.target() is .MacOs) { fail .Refused(.Driver) }
+    let bytes = std.bytes.of_str(text)
+    let .Some(s) = SyphonSys.text(SyphonSys.alloc(SyphonSys.strings()), bytes, bytes.len(), UTF8) else { fail .Refused(.Driver) }
+    s
+}
+
+priv fn read_text(value: Option<Obj>, limit: u64) -> Option<str> needs { SyphonSys } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let .Some(s) = value else { return .None }
+    if !SyphonSys.instance(s, SyphonSys.strings()) { return .None }
+    let n = SyphonSys.byte_count(s, UTF8)
+    if n == 0 || n > limit { return .None }
+    let bytes = Vec.zeroed_u8(n + 1)
+    if !SyphonSys.read_text(s, mut bytes, n + 1, UTF8) { return .None }
+    for i in 0..n { if bytes[i] == 0 { return .None } }
+    try std.text.from_utf8_slice(bytes[0..n])
+}
+
+/// These two exported objects are NSString * constants, not C strings.
+priv fn framework_key(image: u64, name: std.ffi.CStr) -> Obj needs { SyphonSys } fails { freemix.adapter.AdapterEnd } {
+    if !(std.os.target() is .MacOs) { fail .Refused(.Driver) }
+    let p = SyphonSys.symbol(image, name)
+    if p == 0 { fail .Refused(.Driver) }
+    let out: [u64; 1] = [0u64]
+    let _ = SyphonSys.read_key(mut out, p, 8)
+    if out[0] == 0 { fail .Refused(.Driver) }
+    Obj { raw: out[0] }
+}
+
+priv fn open_directory() -> Directory needs { SyphonSys } fails { freemix.adapter.AdapterEnd } {
+    if !(std.os.target() is .MacOs) { fail .Refused(.Driver) }
+    if SyphonSys.main_thread() == 0 { fail .Refused(.Driver) }
+    let .Some(bundle) = SyphonSys.bundle(SyphonSys.bundles()) else { fail .Refused(.Driver) }
+    let .Some(base) = read_text(SyphonSys.frameworks(bundle), 4096) else { fail .Refused(.Driver) }
+    if !base.starts_with("/") { fail .Refused(.Driver) }
+    let image = provide { std.mem.Arena } {
+        match (try std.ffi.CStr.from_str("${base}/Syphon.framework/Syphon")) {
+            .Ok(path) => SyphonSys.load(path, 0x106), // RTLD_NOW | RTLD_LOCAL | RTLD_FIRST
+            .Err(_) => 0u64,
+        }
+    }
+    if image == 0 { fail .Refused(.Driver) }
+    let .Some(cls) = SyphonSys.get_class(c"SyphonServerDirectory") else { fail .Refused(.Driver) }
+    let .Some(server) = SyphonSys.get_class(c"SyphonMetalServer") else { fail .Refused(.Driver) }
+    let .Some(client) = SyphonSys.get_class(c"SyphonMetalClient") else { fail .Refused(.Driver) }
+    if !SyphonSys.supports(server, SyphonSys.selector(c"initWithName:device:options:")) ||
+        !SyphonSys.supports(server, SyphonSys.selector(c"publishFrameTexture:onCommandBuffer:imageRegion:flipped:")) ||
+        !SyphonSys.supports(client, SyphonSys.selector(c"initWithServerDescription:device:options:newFrameHandler:")) ||
+        !SyphonSys.supports(client, SyphonSys.selector(c"newFrameImage")) { fail .Refused(.Driver) }
+    let uuid_key = framework_key(image, c"SyphonServerDescriptionUUIDKey")?
+    let name_key = framework_key(image, c"SyphonServerDescriptionNameKey")?
+    let .Some(shared) = SyphonSys.directory(cls) else { fail .Refused(.Driver) }
+    Directory { shared, uuid_key, name_key, server_class: server, client_class: client, mode: make_text("kCFRunLoopDefaultMode")? }
+}
+
+/// Directory announcements arrive on the main run loop. Bound both
+/// the number of turns and their time, even during a burst of changes.
+priv fn poll_directory(d: Directory) needs { SyphonSys } {
+    if !(std.os.target() is .MacOs) { return }
+    for _ in 0..4 { if SyphonSys.pump(d.mode, 0.0, 1) != 4 { break } }
+}
+
+priv fn discover(d: Directory) needs { SyphonSys, std.sys.Clock } {
+    if !(std.os.target() is .MacOs) { return }
+    for _ in 0..25 {
+        let pool = SyphonSys.pool()
+        poll_directory(d)
+        SyphonSys.drain(pool)
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    poll_directory(d)
+}
+
+/// A name must resolve to exactly one server. Never silently bind a
+/// second publisher. A new identity requires a new bridge session.
+priv fn single_server(d: Directory, name: Obj) -> Option<Obj> needs { SyphonSys } fails { freemix.adapter.AdapterEnd } {
+    if !(std.os.target() is .MacOs) { fail .Refused(.Driver) }
+    let .Some(rows) = SyphonSys.matching(d.shared, name, .None) else { fail .Refused(.Driver) }
+    let count = SyphonSys.count(rows)
+    if count > 1 { fail .Refused(.Busy) }
+    if count == 0 { return .None }
+    let .Some(row) = SyphonSys.at(rows, 0) else { fail .Refused(.Missing) }
+    .Some(row)
+}
+
+priv fn server_uuid(d: Directory, row: Obj) -> str needs { SyphonSys } fails { freemix.adapter.AdapterEnd } {
+    if !(std.os.target() is .MacOs) { fail .Refused(.Driver) }
+    let .Some(id) = read_text(SyphonSys.get(row, d.uuid_key), 128) else { fail .Refused(.Identity) }
+    move id
+}
+
+priv fn known_server(d: Directory, name: Obj, expected: str) needs { SyphonSys } fails { freemix.adapter.AdapterEnd } {
+    let .Some(row) = single_server(d, name)? else { fail .Refused(.Missing) }
+    if server_uuid(d, row)? != expected { fail .Refused(.Identity) }
+}
+
+priv fn list_servers() needs { SyphonSys, std.sys.Clock, std.sys.Stdio } fails { freemix.adapter.AdapterEnd } {
+    if !(std.os.target() is .MacOs) { fail .Refused(.Driver) }
+    let d = open_directory()?
+    defer SyphonSys.release(d.mode)
+    discover(d)
+    let .Some(rows) = SyphonSys.servers(d.shared) else { fail .Refused(.Driver) }
+    let count = SyphonSys.count(rows)
+    if count > MAX_SERVERS { fail .Refused(.Busy) }
+    for i in 0..count {
+        let .Some(row) = SyphonSys.at(rows, i) else { continue }
+        let label = SyphonSys.get(row, d.name_key)
+        let .Some(name) = read_text(label, 64) else { continue }
+        let key = "syphon/${name}"
+        if freemix.io.TextureBridge.Syphon.name(key).is_none() { continue }
+        let .Some(text) = label else { continue }
+        let .Ok(id) = (try server_uuid(d, row)) else { continue }
+        if (try known_server(d, text, id)).is_ok() { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${key}\n")) }
+    }
+}

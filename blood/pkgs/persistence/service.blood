@@ -17,6 +17,10 @@ pub service ProjectPersistence default ProjectPersistence.Disk {
     fn save_project(root: str, project: freemix.model.Project) fails { PersistenceError }
     fn load_project(root: str) -> freemix.model.Project fails { PersistenceError }
     fn recover(root: str) -> RecoveredState fails { PersistenceError }
+    /// The running writer can flush an idle rename and re-read a doubtful
+    /// journal head off the show thread. True means `landed` will answer.
+    /// Without that writer the caller uses sync_manifest and recover.
+    fn defer_check(_root: str, _flush: bool, _candidate: Option<str>) -> bool { false }
     fn publish_idle(checkpoint: IdleCheckpoint) fails { PersistenceError }
     fn sync_manifest(root: str) fails { PersistenceError }
     fn append_accepted(root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64) -> JournalMutation fails { PersistenceError }

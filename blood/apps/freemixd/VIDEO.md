@@ -36,6 +36,104 @@ Check the actual encoder in the recorder's format status and the hardware flag
 in encoder statistics. A trial cannot guarantee capacity for a particular size,
 rate or number of concurrent sessions. Check the output before going live.
 
+## Capturing native 10-bit video
+
+A device bridge adapter can send native P010 when its connector lists the
+requested capture mode and pixel format. For example, an operator with a
+trusted adapter and an open camera input 1 could add these launch options.
+
+```sh
+--native-media --linear-video --allow-capture 1 \
+--device-adapter card=/absolute/path/to/adapter \
+--device-input 1=card/DEVICE/CONNECTOR,1920x1080@30000/1001:p010
+```
+
+Replace the path, device and connector with values from that adapter.
+The bundled adapters do not currently advertise P010. An unsupported
+connector reports `unsupported_pixel_format` if it lists the requested
+mode but lacks P010. Choose a format it offers to use that device.
+
+P010 is input only, progressive, opaque and limited-range BT.709. Both
+dimensions must be even. The adapter must send tightly packed little-endian
+16-bit words with each 10-bit sample in the upper bits. The luma plane
+comes first, followed by interleaved Cb and Cr at half resolution on both
+axes. Each row occupies twice the width in bytes, including chroma rows.
+
+Use `--linear-video` for a mix that keeps the extra precision. An ordinary
+8-bit mix converts to RGBA when it draws the source. The project output
+color settings do not change the incoming signal's interpretation. A
+matching 10-bit BT.709 ISO recording can use the camera samples directly.
+
+## Input recording depth
+
+ISO recordings and saved live delay clips default to 8 bits. To keep more
+of the original input, enable `--linear-video` and choose a depth for each
+kind of recording.
+
+| Option | Applies to |
+|---|---|
+| `--record-iso-depth 10` | Every camera or network input granted with `--record-iso ID=FILE.mp4` |
+| `--live-delay-clip-depth 10` | Clips saved from a granted history to `--live-delay-clips FILE.mp4` |
+
+Both take `8` or `10`. A 10-bit file carries limited-range 4:2:0 with
+BT.709 SDR or BT.2020 HLG or PQ according to the project. Matching P010
+pictures keep their codes up to the encoder. Other layouts pass through
+the same color conversion as the live mix. A source that delivered only
+8 bits still has only that precision.
+
+The history of an input used by a 10-bit ISO recorder or a 10-bit clip
+export must fit in memory at full depth. If startup refuses the request,
+reduce the history or increase `--live-delay-mib`. A missing ISO picture
+still counts as a gap and records as black on the same clock.
+
+## Recording for editing
+
+Each Program recorder can write an intra-frame Matroska file. Choose
+`--record-codec` for slot 1 or `--record-codec-2` for slot 2. Supply a
+`.mkv` path, keep the show size and select `software` or `auto`.
+
+| Codec | Picture | Main audio |
+|---|---|---|
+| `ffv1` | Lossless RGB | AAC |
+| `ffv1-422` | FFV1 level 3, lossless after RGB to 4:2:2 conversion | PCM |
+| `dnxhr-hq` | DNxHR HQ, lossy 4:2:2, at least 256×120 | PCM |
+| `mpeg2-422` | MPEG-2 4:2:2 profile, all I pictures at quantizer 2 | PCM |
+
+MPEG-2 accepts 24, 25, 30, 24000/1001 and 30000/1001 fps through 1920×1080.
+At 50, 60 or 60000/1001 fps the maximum is 1280×720. Use the exact
+fraction for a fractional rate. The recorder refuses other clocks.
+
+The 4:2:2 profiles require an 8-bit, limited-range BT.709 output.
+They write stereo PCM at 48 kHz and 24 bits. Extra tracks need
+`--record-track-codec pcm` or `--record-track-codec-2 pcm` alongside the
+track definitions. Omit video and audio bitrate options on these slots.
+FFmpeg must expose the selected pixel format and profile and the
+`pcm_s24le` encoder. Segmenting these formats also needs the FFmpeg
+`pcm_rechunk` bitstream filter. It groups samples by the exact show rate
+without padding the final packet. For MPEG-2 segments, `setts` assigns
+the independent pictures equal decode and display timestamps. This
+prevents an encoder delay from shifting the split by a frame. Startup
+refuses an unsupported combination.
+
+Every frame can start playback. Splitting with
+`--record-segment-seconds` or `--record-segment-seconds-2` closes one
+file and starts a fresh one. For the 4:2:2 profiles FreeMix asks
+FFmpeg to flush packets and limit Matroska clusters to 250 ms. Completed
+clusters may remain readable after an interruption. Data can still be
+in the encoder or in the filesystem cache. There is no 250 ms guarantee
+on data loss. The managed MP4 recorder provides disk sync tracking and
+volume failover. Direct MKV files have neither, even when the
+recorder reports that the file opened.
+
+Recorder format status uses zero for the target video bitrate on these
+intra-frame codecs. The remaining time estimate uses the uncompressed
+RGB rate plus audio. When both Program slots write to the same filesystem
+their estimates include both recordings. Other writers can reduce this
+time and actual space use depends on the picture. Studio
+distinguishes repeated pictures with live sound, silent repeats of
+skipped show ticks, missing ticks and unconfirmed frames from an
+interrupted file. Disk losses are reported separately.
+
 ## Decoding
 
 `--video-decoder` accepts `software`, `auto`, `cuda`, `qsv`, `vaapi`,

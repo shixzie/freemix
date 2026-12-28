@@ -31,7 +31,7 @@ priv fn run_peer_on(mut core: freemix.control.ControlCore, media: std.sync.Mutex
     let (before, generation) = started ?? (core.revision(), freemix.engine.authority_show_view(core.engine).input_generation)
     core.offer_clock_zones(call.zones)
     core.offer_lut_file(call.lut)
-    let submitted = try freemix.control.control_submit_at(mut core, caller, scoped, now)
+    let submitted = try freemix.control.control_submit_at(mut core, caller, scoped, now, call.beat)
     if submitted is .Err(.Pending) && core.in_flight(scoped.idempotency_key) { call.before = .Some((before, generation)) }
     core.offer_clock_zones([])
     core.offer_lut_file(.None)

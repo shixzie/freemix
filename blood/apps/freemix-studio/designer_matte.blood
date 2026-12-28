@@ -189,6 +189,14 @@ priv fn matte_refusal(c: MatteContext) -> str {
     ""
 }
 
+// A drag and a save must both still refer to this exact layer and matte.
+priv fn matte_draft_issue(d: MatteDraft, layer: MatteLayer) -> Option<str> {
+    if d.identity != layer.identity { return .Some("This layer was replaced. Select it again.") }
+    if d.conflict { return .Some("Another operator changed this matte. Reload theirs, or Keep mine and then Save.") }
+    if d.base != layer.saved { return .Some("This layer just changed. Check the matte and try again.") }
+    .None
+}
+
 /// The edit behind Save, or why it is off.
 priv fn matte_plan(m: MatteState, c: MatteContext) -> Result<MatteSave, str> {
     let why = matte_refusal(c)
@@ -196,10 +204,7 @@ priv fn matte_plan(m: MatteState, c: MatteContext) -> Result<MatteSave, str> {
     let .Some(l) = matte_layer(c, c.chosen) else { return .Err("This layer was removed.") }
     let .Some(i) = matte_draft_at(m, c.scene, c.chosen) else { return .Err("This matte is already saved.") }
     let d = m.drafts[i]
-    if d.identity != l.identity { return .Err("This layer was replaced. Select it again.") }
-    if d.conflict { return .Err("Another operator changed this matte. Reload theirs, or Keep mine and then Save.") }
-    // The draft has not met the newest settings yet.
-    if d.base != l.saved { return .Err("This layer just changed. Check the matte and try again.") }
+    if matte_draft_issue(d, l) is .Some(reason) { return .Err(reason) }
     let value = matte_read(d.mine)?
     if value == l.saved { return .Err("This matte is already saved.") }
     if c.waiting { return .Err("Waiting for the last change.") }

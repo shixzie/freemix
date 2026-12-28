@@ -1,11 +1,8 @@
 namespace freemix.clip_deck
 
-@derive(Copy, Eq, Show)
-pub enum Group { A, B }
-
 @derive(Copy)
 pub struct Layer {
-    pub group: Group
+    pub group: freemix.types.ClipGroup
     pub mode: freemix.video.BlendMode = .Normal
     pub opacity: u8 = 255
     pub solo: bool = false
@@ -19,6 +16,8 @@ pub struct AssetKey {
     pub clip: freemix.playback.ClipId
     pub frame: freemix.playback.FrameIndex
     pub at: freemix.playback.ScheduleCoordinate
+    /// A layer with its own look needs its own image of this source.
+    pub layer: Option<u64> = .None
 }
 
 pub struct Asset {
@@ -65,7 +64,7 @@ pub struct FramePlan {
     keys: [Option<AssetKey>; 4]
 }
 
-pub fn Deck.plan(deck: Deck, at: freemix.playback.ScheduleCoordinate, layers: [Layer; 4]) -> FramePlan fails { RenderError } {
+pub fn Deck.plan(deck: Deck, at: freemix.playback.ScheduleCoordinate, layers: [Layer; 4], distinct: bool = false) -> FramePlan fails { RenderError } {
     if at.value < deck.last { fail RenderError.StalePlan }
     let solo = false
     for i in 0..LAYERS {
@@ -76,7 +75,7 @@ pub fn Deck.plan(deck: Deck, at: freemix.playback.ScheduleCoordinate, layers: [L
         let layer = layers[i]
         if layer.bypass || layer.opacity == 0 || (solo && !layer.solo) { continue }
         if deck.sample(i, at) is .Some(p) {
-            keys[i] = .Some(AssetKey { at, clip: p.clip, frame: p.frame })
+            keys[i] = .Some(AssetKey { at, clip: p.clip, frame: p.frame, layer: if distinct { .Some(i) } else { .None } })
         }
     }
     FramePlan { at, layers, keys }

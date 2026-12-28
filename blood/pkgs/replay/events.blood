@@ -63,6 +63,8 @@ pub struct ReplayEvent {
     /// The angles that play after the preferred one.
     @std.Json(omit_empty: true) pub more_angles: Vec<CameraId> = [],
     @std.Json(omit_empty: true) pub angle_texts: Vec<AngleText> = [],
+    /// Playback in a named bin. The normal full speed needs no override.
+    @std.Json(omit_empty: true) pub playlist_percent: Option<u8> = .None,
 }
 
 /// An operator's note to one angle.
@@ -198,6 +200,7 @@ priv fn check_event(db: EventDatabase, event: ReplayEvent) -> () fails { ReplayE
     if event.timeline.start_ns >= event.timeline.end_ns { fail ReplayError.InvalidRange }
     validate_name_bytes(event.name)?
     if event.note.len() > MAX_NOTE_BYTES { fail ReplayError.NoteTooLong }
+    if event.playlist_percent is .Some(n) { validate_playlist_speed(n)? }
     if event.grade is .Some(g) { if g.rating > MAX_RATING { fail ReplayError.InvalidId { kind: 0, value: g.rating } } }
     if event.tags.len() > MAX_TAGS_PER_EVENT { fail ReplayError.TooManyTags }
     let tag_index: u64 = 0
@@ -210,35 +213,7 @@ priv fn check_event(db: EventDatabase, event: ReplayEvent) -> () fails { ReplayE
         }
         tag_index += 1
     }
-    if event.angles.len() > MAX_REPLAY_SOURCES {
-        fail ReplayError.TooManySources(event.angles.len())
-    }
-    let angle_index: u64 = 0
-    while angle_index < event.angles.len() {
-        let earlier: u64 = 0
-        while earlier < angle_index {
-            if event.angles[earlier] == event.angles[angle_index] {
-                fail ReplayError.DuplicateAngle(event.angles[angle_index])
-            }
-            earlier += 1
-        }
-        angle_index += 1
-    }
-    if !ReplayEvent.has_angle(event, event.preferred_angle) {
-        fail ReplayError.PreferredAngleUnavailable(event.preferred_angle)
-    }
-    for i in 0..event.more_angles.len() {
-        let angle = event.more_angles[i]
-        if !ReplayEvent.has_angle(event, angle) { fail ReplayError.PreferredAngleUnavailable(angle) }
-        if angle == event.preferred_angle { fail ReplayError.DuplicateAngle(angle) }
-        for j in 0..i { if event.more_angles[j] == angle { fail ReplayError.DuplicateAngle(angle) } }
-    }
-    for i in 0..event.angle_texts.len() {
-        let note = event.angle_texts[i]
-        if !ReplayEvent.has_angle(event, note.angle) { fail ReplayError.PreferredAngleUnavailable(note.angle) }
-        if note.text.is_empty() || note.text.len() > MAX_NOTE_BYTES { fail ReplayError.NoteTooLong }
-        for j in 0..i { if event.angle_texts[j].angle == note.angle { fail ReplayError.DuplicateAngle(note.angle) } }
-    }
+    check_event_angles(event)?
     let folder_index: u64 = 0
     while folder_index < event.folders.len() {
         let folder_id = event.folders[folder_index]
@@ -253,6 +228,32 @@ priv fn check_event(db: EventDatabase, event: ReplayEvent) -> () fails { ReplayE
             earlier += 1
         }
         folder_index += 1
+    }
+}
+
+priv fn check_event_angles(event: ReplayEvent) fails { ReplayError } {
+    if event.angles.len() > MAX_REPLAY_SOURCES { fail ReplayError.TooManySources(event.angles.len()) }
+    for i in 0..event.angles.len() {
+        for j in 0..i { if event.angles[j] == event.angles[i] { fail ReplayError.DuplicateAngle(event.angles[i]) } }
+    }
+    if !ReplayEvent.has_angle(event, event.preferred_angle) {
+        fail ReplayError.PreferredAngleUnavailable(event.preferred_angle)
+    }
+    for i in 0..event.more_angles.len() {
+        let angle = event.more_angles[i]
+        if !ReplayEvent.has_angle(event, angle) { fail ReplayError.PreferredAngleUnavailable(angle) }
+        if angle == event.preferred_angle { fail ReplayError.DuplicateAngle(angle) }
+        for j in 0..i { if event.more_angles[j] == angle { fail ReplayError.DuplicateAngle(angle) } }
+    }
+    check_angle_notes(event)?
+}
+
+priv fn check_angle_notes(event: ReplayEvent) fails { ReplayError } {
+    for i in 0..event.angle_texts.len() {
+        let note = event.angle_texts[i]
+        if !ReplayEvent.has_angle(event, note.angle) { fail ReplayError.PreferredAngleUnavailable(note.angle) }
+        if note.text.is_empty() || note.text.len() > MAX_NOTE_BYTES { fail ReplayError.NoteTooLong }
+        for j in 0..i { if event.angle_texts[j].angle == note.angle { fail ReplayError.DuplicateAngle(note.angle) } }
     }
 }
 
@@ -349,7 +350,12 @@ priv fn events_below(db: EventDatabase, id: EventId) -> u64 {
     low
 }
 
-priv fn find_event_index(db: EventDatabase, id: EventId) -> Option<u64> {
+priv fn validate_playlist_speed(n: u8) fails { ReplayError } {
+    if n == 0 || n > 100 || n % 25 != 0 { fail ReplayError.InvalidSpeed(n.to_i64() * 10) }
+}
+
+/// A borrowed position, valid only until the next library edit.
+pub fn find_event_index(db: EventDatabase, id: EventId) -> Option<u64> {
     let at = events_below(db, id)
     if at < db.events.len() && db.events[at].id == id { Option.Some(at) } else { Option.None }
 }

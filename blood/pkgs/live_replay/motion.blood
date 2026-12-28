@@ -73,9 +73,10 @@ priv fn motion_deck(show: freemix.engine.ShowState, input: u64) -> Option<freemi
 /// Moves the deck behind a Replay input. The caller keeps to one motion for
 /// each deck at a time, and must collect its result.
 pub fn ReplaySession.move_deck(s: ReplaySession, core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext,
-    input: u64, motion: ReplayMotion) -> ReplayMotionStart needs { ReplayDesk } {
+    input: u64, motion: ReplayMotion, expected: Option<freemix.replay.ReplayChannelId> = .None) -> ReplayMotionStart needs { ReplayDesk } {
     if s.server != core.server || !caller.role.allows_replay() { return .Refused }
     let .Some(deck) = motion_deck(freemix.engine.authority_show_view(core.engine), input) else { return .Refused }
+    if expected is .Some(old) && old != deck { return .Refused }
     let action: ReplayAction = match motion {
         .Turn { frames } => .Turn { deck, frames }
         .Shuttle { permille } => .Shuttle { deck, permille }

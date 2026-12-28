@@ -24,6 +24,7 @@ test "device bridge: grants refuse defaults, relative files and loose text" {
     let g = BridgeGrants {}
     for bad in ["", "sdi", "sdi=", "=/a", "sdi=helper", "s/i=/a", "any=/a", "s i=/a"] {
         assert (try g.add_adapter(bad)) is .Err(.Malformed)
+        assert (try g.add_ffmpeg(bad)) is .Err(.Malformed)
     }
     g.add_adapter("a=/a")?
     for bad in ["1=a/b/c", "1=a/b/c,", "a/b/c,x", "0=a/b/c,x", "01=a/b/c,x", "-1=a/b/c,x", "1=a/b,x", "1=a/b/c/d,x",
@@ -31,4 +32,44 @@ test "device bridge: grants refuse defaults, relative files and loose text" {
         assert (try g.allow(true, bad)) is .Err(.Malformed)
     }
     assert g.grants.is_empty()
+}
+
+test "device bridge: named FFmpeg overrides require a used adapter and allow one trusted file per name" {
+    let g = BridgeGrants {}
+    assert g.is_empty()
+    g.add_ffmpeg("video=/opt/DeckLink Tools/ffmpeg")?
+    assert !g.is_empty() && (try g.check()) is .Err(.UnknownAdapter)
+    g.add_adapter("audio=/opt/second")?
+    g.allow(false, "1=audio/SN/in1,mode")?
+    assert (try g.check()) is .Err(.UnknownAdapter)
+    g.add_adapter("video=/opt/first")?
+    assert (try g.check()) is .Err(.UnknownAdapter)
+    g.allow(true, "1=video/SN/out,mode")?
+    g.check()?
+    assert (try g.add_ffmpeg("video=/bad")) is .Err(.DuplicateAdapter)
+    g.add_ffmpeg("audio=/opt/DeckLink Tools/ffmpeg")?
+    g.check()?
+    assert g.ffmpeg_files.len() == 2 && g.ffmpeg_files[0].path == "/opt/DeckLink Tools/ffmpeg"
+}
+
+test "device bridge: a key and fill claim both named output connectors before launch" {
+    for conflict in ["A/out", "B/out", "A/key:C", "B/key:C", "C/key:A", "C/key:B", "B/key:A"] {
+        let pair: Vec<str> = ["1=dl/A/key:B,x", "2=dl/${conflict},x"]
+        for first in 0..2u64 {
+            let g = BridgeGrants {}
+            g.allow(true, pair[first])?
+            assert (try g.allow(true, pair[1 - first])) is .Err(.ConnectorInUse)
+            assert g.grants.len() == 1
+        }
+    }
+    let g = BridgeGrants {}
+    assert (try g.allow(true, "1=dl/A/key:A,x")) is .Err(.ConnectorInUse)
+    for bad in ["key:", "key:*", "key:auto"] {
+        assert (try g.allow(true, "1=dl/A/${bad},x")) is .Err(.Malformed)
+    }
+    g.allow(true, "1=dl/A/key:B,x")?
+    g.allow(true, "2=dl/C/key:D,x")?
+    g.allow(true, "3=other/A/out,x")?
+    g.allow(true, "4=dl/A/out2,x")?
+    g.allow(false, "1=dl/A/in,x")?
 }

@@ -73,10 +73,10 @@ pub fn scheduled_domains(command: EngineCommand) -> Vec<EngineDomain> {
         | .TitleAnimate { .. } | .TitlePlay { .. } | .TitlePause { .. } | .TitleSeek { .. }
         | .TitleSetSpeed { .. } | .TitleSetMode { .. } => [EngineDomain.Titles].to_vec(),
         .SetPlaylist { .. } | .SetPlaylistTimes { .. } | .PlaylistControl { .. } | .MediaConfigure { .. }
-        | .MediaControl { .. } | .SetMediaPlayback { .. } | .EditMediaList { .. } => [EngineDomain.Playback].to_vec(),
+        | .ControlGrid { .. } | .MediaControl { .. } | .SetMediaPlayback { .. } | .EditMediaList { .. } => [EngineDomain.Playback].to_vec(),
         .ReplayControl { .. } | .SetReplaySettings { .. } => [EngineDomain.Replay].to_vec(),
         .ReplayReturn { .. } => [EngineDomain.Switcher, EngineDomain.Replay].to_vec(),
-        .SetZoneRules { .. } | .EditProductionClock { .. } | .ControlClock { .. } => [EngineDomain.Titles, EngineDomain.Automation].to_vec(),
+        .SetZoneRules { .. } | .EditProductionClock { .. } | .ControlClock { .. } | .ControlBeat { .. } => [EngineDomain.Titles, EngineDomain.Automation].to_vec(),
         .SetInputTriggers { .. } | .SetDrawBoard { .. } => [EngineDomain.Automation].to_vec(),
         // Taking a title plays it in.
         .OverlayDesk { .. } | .OverlayQueue { .. } => [EngineDomain.Switcher, EngineDomain.Titles].to_vec(),
@@ -395,6 +395,7 @@ pub fn tick_show(
     let runtime_events: Vec<EngineRuntimeEvent> = []
     draft.current_frame = frame
     draft.action_budget_used = 0
+    if draft.tempo.is_some() { sample_beat(mut draft, frame, now_ms, mut diagnostics) }
 
     // 1. Switcher transitions, T-bar, FTB, overlays, stinger phases.
     match apply_switcher(mut draft, freemix.switcher.SwitcherCommand.Tick, mut events) {

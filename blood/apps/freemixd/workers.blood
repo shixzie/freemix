@@ -17,14 +17,15 @@ namespace freemixd_main
 
 @derive(Copy, Eq, Show)
 priv enum CrewLane {
-    Camera, Direct, Publisher, Progress, Scripts, Inputs, Images, Stingers, Titles, Rooms, Grades,
-    Luts, FirstTrial, SecondTrial, Decks, GuestPictures, Phones, Imports
+    Camera, Uvc(u64), Direct, Publisher, Progress, Scripts, Inputs, Images, Stingers, Titles, Rooms, Grades,
+    Luts, FirstTrial, SecondTrial, Decks, GuestPictures, Phones, Imports, Lighting, Visuals
 }
 
 priv struct CrewPlan {
     root: str
     native: bool = false
     cameras: bool = false
+    uvc: Vec<UvcPermit> = []
     guests: bool = false
     imports: bool = false
     direct: DirectJob
@@ -32,6 +33,8 @@ priv struct CrewPlan {
     decks: Vec<DeckLaunch> = []
     sockets: Option<freemix.sip.SipSockets> = .None
     phones: PhoneLaunch
+    lighting: LightingLaunch = LightingLaunch {}
+    visuals: Vec<freemix.live_effects.Approval> = []
     gateway: Gateway
 }
 
@@ -41,6 +44,7 @@ priv fn crew_lanes(plan: CrewPlan) -> Vec<CrewLane> {
         // Two, so that input which keeps its child busy holds up nobody else's.
         CrewLane.FirstTrial, CrewLane.SecondTrial].to_vec()
     if plan.cameras { lanes.push(.Camera) }
+    for i in 0..plan.uvc.len() { lanes.push(.Uvc(i)) }
     if !plan.direct.plans.is_empty() { lanes.push(.Direct) }
     if !plan.publisher.plans.is_empty() { lanes.push(.Publisher) }
     if plan.native {
@@ -51,13 +55,15 @@ priv fn crew_lanes(plan: CrewPlan) -> Vec<CrewLane> {
     if plan.guests { lanes.push(.GuestPictures) }
     if plan.sockets.is_some() { lanes.push(.Phones) }
     if plan.imports { lanes.push(.Imports) }
+    if plan.lighting.run != 0 { lanes.push(.Lighting) }
+    if !plan.visuals.is_empty() { lanes.push(.Visuals) }
     lanes
 }
 
 /// What the watch calls a worker that is gone while the show still runs.
 priv fn crew_watch(lane: CrewLane) -> DaemonWorker {
     match lane {
-        .Camera => .Camera,
+        .Camera | .Uvc(_) => .Camera,
         .Direct => .Direct,
         .Publisher => .Publisher,
         .Progress | .Scripts => .Progress,
@@ -66,6 +72,8 @@ priv fn crew_watch(lane: CrewLane) -> DaemonWorker {
         .Titles | .Rooms | .Grades => .Preview,
         .Luts | .FirstTrial | .SecondTrial | .Decks | .Imports => .Import,
         .GuestPictures | .Phones => .Guest,
+        .Lighting => .Lighting,
+        .Visuals => .Visuals,
     }
 }
 
@@ -73,7 +81,7 @@ priv fn crew_watch(lane: CrewLane) -> DaemonWorker {
 priv fn crew_problem(lane: CrewLane) -> (str, str) {
     match lane {
         // A drive may still be active.
-        .Camera => ("PTZ stop unconfirmed", "PTZ stop unconfirmed; check that all cameras stopped"),
+        .Camera | .Uvc(_) => ("PTZ stop unconfirmed", "PTZ stop unconfirmed; check that all cameras stopped"),
         .Direct => ("direct recording worker failed", "direct recording did not finish cleanly"),
         .Publisher => ("RTMP recording worker failed", "incoming RTMP recording did not finish cleanly"),
         .Imports => ("media import cleanup failed", "media import cleanup incomplete; check bundle assets"),
@@ -90,19 +98,25 @@ priv fn crew_problem(lane: CrewLane) -> (str, str) {
         .Decks => ("presentation worker failed", ""),
         .GuestPictures => ("guest picture worker failed", ""),
         .Phones => ("guest SIP worker failed", ""),
+        .Lighting => ("lighting worker failed", "check the lighting grant and fixture blackout"),
+        .Visuals => ("visual effects worker failed", "visual effects worker did not shut down cleanly"),
     }
 }
 
 /// One worker, from start to end. False when it left something undone.
 // lint-ignore unused_needs -- `Env.Snapshot` below needs `std.sys.Env`: the compiler refuses this function without it
 priv fn crew_lane(lane: CrewLane, plan: CrewPlan, guest_returns: freemix.guest_media.ReturnDesk, resting: std.sync.Atomic<bool>, hanging_up: std.sync.Atomic<bool>) -> bool
-    needs { WorkerWatch, Vetting, freemix.ptz.PtzDesk, DirectControl, RtmpTape, ProgressQueue, ScriptDisk, InputQueue, TimedImageQueue,
+    needs { WorkerWatch, Vetting, freemix.ptz.PtzDesk, DirectControl, RtmpTape, ProgressQueue, ScriptDisk, InputQueue, TimedImageQueue, LightingQueue, freemix.live_effects.Effects,
         StingerPasses, TitlePreviewQueue, RoomPictures, GradePreviewQueue, LutQueue, VetDesk, DeckQueue, GuestPictureQueue, ImportQueue,
         TlsRotation, PhoneGate, freemix.guest.GuestLobby, freemix.guest.MediaLinks, freemix.live_sink.VolumeSys, std.tasks.Tasks,
-        std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env } {
+        std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.devices.LinuxDeviceSys, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env } {
     defer WorkerWatch.left(crew_watch(lane))
     match lane {
         .Camera => { return ptz_worker_result(resting) },
+        .Uvc(i) => {
+            if !(std.os.target() is .Linux) { return false }
+            provide { freemix.devices.V4l2Door.Kernel } { uvc_worker(plan.uvc[i], resting) }
+        },
         .Direct => { return provide { std.sys.Env.Snapshot } { direct_host(plan.direct) } },
         .Publisher => { return provide { std.sys.Env.Snapshot } { rtmp_record_host(plan.publisher) } },
         .Imports => { return provide { freemix.live_sink.Volume.Posix } { import_worker(plan.root) } },
@@ -120,6 +134,8 @@ priv fn crew_lane(lane: CrewLane, plan: CrewPlan, guest_returns: freemix.guest_m
         .FirstTrial | .SecondTrial => vet_worker(plan.root),
         .Decks => provide { std.sys.Env.Snapshot, freemix.process.Processes.Posix, freemix.live_sink.Volume.Posix } { deck_worker(plan.root, plan.decks) },
         .GuestPictures => guest_picture_worker(),
+        .Lighting => { return lighting_worker(plan.lighting) },
+        .Visuals => { return freemix.live_effects.serve(plan.visuals.clone()) },
         .Phones => {
             if plan.sockets is .Some(sockets) {
                 provide { std.sys.Env.Snapshot } { phone_worker(sockets, plan.phones, plan.gateway, guest_returns, hanging_up) }
@@ -131,10 +147,10 @@ priv fn crew_lane(lane: CrewLane, plan: CrewPlan, guest_returns: freemix.guest_m
 
 /// Runs the lanes from `at` on, each on its own thread, until all have ended. Answers with those that failed.
 priv fn crew_from(lanes: [CrewLane], at: u64, plan: CrewPlan, guest_returns: freemix.guest_media.ReturnDesk, resting: std.sync.Atomic<bool>, hanging_up: std.sync.Atomic<bool>) -> Vec<CrewLane>
-    needs { WorkerWatch, Vetting, freemix.ptz.PtzDesk, DirectControl, RtmpTape, ProgressQueue, ScriptDisk, InputQueue, TimedImageQueue,
+    needs { WorkerWatch, Vetting, freemix.ptz.PtzDesk, DirectControl, RtmpTape, ProgressQueue, ScriptDisk, InputQueue, TimedImageQueue, LightingQueue, freemix.live_effects.Effects,
         StingerPasses, TitlePreviewQueue, RoomPictures, GradePreviewQueue, LutQueue, VetDesk, DeckQueue, GuestPictureQueue, ImportQueue,
         TlsRotation, PhoneGate, freemix.guest.GuestLobby, freemix.guest.MediaLinks, freemix.live_sink.VolumeSys, std.tasks.Tasks,
-        std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env } {
+        std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.devices.LinuxDeviceSys, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env } {
     if at >= lanes.len() { return [] }
     let lane = lanes[at]
     scope {
@@ -147,8 +163,10 @@ priv fn crew_from(lanes: [CrewLane], at: u64, plan: CrewPlan, guest_returns: fre
 
 /// Tells every worker that nothing more comes: each finishes what it has and ends.
 priv fn close_crew(resting: std.sync.Atomic<bool>, hanging_up: std.sync.Atomic<bool>, cameras: bool)
-    needs { OmtPeers, DaemonMaintenance, freemix.ptz.PtzDesk, DirectControl, RtmpTape, ProgressQueue, ScriptDisk, InputQueue, TimedImageQueue,
+    needs { OmtPeers, DaemonMaintenance, freemix.ptz.PtzDesk, DirectControl, RtmpTape, ProgressQueue, ScriptDisk, InputQueue, TimedImageQueue, LightingQueue, freemix.live_effects.Effects,
         StingerPasses, TitlePreviewQueue, RoomPictures, GradePreviewQueue, LutQueue, VetDesk, DeckQueue, GuestPictureQueue, ImportQueue, std.sys.Clock } {
+    LightingQueue.close()
+    freemix.live_effects.Effects.close()
     RtmpTape.close()
     DirectControl.close()
     if cameras {

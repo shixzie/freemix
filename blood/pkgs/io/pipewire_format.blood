@@ -36,11 +36,25 @@ pub fn pipewire_is_sound(format: [u8]) -> bool {
         pw_current_id(object.get(PW_FORMAT_AUDIO_FORMAT)) == .Some(PWF_F32P)
 }
 
+/// Prefer the bridge's own channel order. Never negotiate a padding
+/// byte in place of an alpha channel.
+priv fn pwf_texture_formats(opaque: bool) -> Vec<PipewirePodValue> {
+    let formats: Vec<PipewirePodValue> = [.Id { value: PW_VIDEO_RGBA }, .Id { value: PW_VIDEO_RGBA }, .Id { value: PW_VIDEO_BGRA }]
+    if opaque {
+        formats.push(.Id { value: PW_VIDEO_RGBX })
+        formats.push(.Id { value: PW_VIDEO_BGRX })
+    }
+    formats
+}
+
 /// Any size and rate, for a consumer. `fps` is what it would like.
-pub fn pipewire_picture_wish(width: u64, height: u64, fps: u64) -> Vec<u8> {
-    let formats: Vec<PipewirePodValue> = [.Id { value: PW_VIDEO_BGRX }]
-    for f in [PW_VIDEO_BGRX, PW_VIDEO_RGBX, PW_VIDEO_BGRA, PW_VIDEO_RGBA, PW_VIDEO_XRGB, PW_VIDEO_XBGR, PW_VIDEO_ARGB, PW_VIDEO_ABGR] {
-        formats.push(.Id { value: f })
+pub fn pipewire_picture_wish(width: u64, height: u64, fps: u64, texture: Option<BridgeAlpha> = .None) -> Vec<u8> {
+    let formats: Vec<PipewirePodValue> = if texture is .Some(alpha) { pwf_texture_formats(alpha == .Opaque) } else {
+        let kinds: Vec<PipewirePodValue> = [.Id { value: PW_VIDEO_BGRX }]
+        for f in [PW_VIDEO_BGRX, PW_VIDEO_RGBX, PW_VIDEO_BGRA, PW_VIDEO_RGBA, PW_VIDEO_XRGB, PW_VIDEO_XBGR, PW_VIDEO_ARGB, PW_VIDEO_ABGR] {
+            kinds.push(.Id { value: f })
+        }
+        kinds
     }
     pwf_object(PW_TYPE_OBJECT_FORMAT, PW_PARAM_ENUM_FORMAT, [
         pwf_id(PW_FORMAT_MEDIA_TYPE, PW_MEDIA_TYPE_VIDEO), pwf_id(PW_FORMAT_MEDIA_SUBTYPE, PW_MEDIA_SUBTYPE_RAW),
@@ -56,9 +70,12 @@ pub fn pipewire_picture_wish(width: u64, height: u64, fps: u64) -> Vec<u8> {
 }
 
 /// Exactly what a producer sends, in either order of colours.
-pub fn pipewire_picture_offer(width: u64, height: u64, num: u64, denom: u64) -> Vec<u8> {
-    let formats: Vec<PipewirePodValue> = [.Id { value: PW_VIDEO_RGBX }]
-    for f in [PW_VIDEO_RGBX, PW_VIDEO_RGBA, PW_VIDEO_BGRX, PW_VIDEO_BGRA] { formats.push(.Id { value: f }) }
+pub fn pipewire_picture_offer(width: u64, height: u64, num: u64, denom: u64, straight: bool = false) -> Vec<u8> {
+    let formats: Vec<PipewirePodValue> = if straight { pwf_texture_formats(false) } else {
+        let kinds: Vec<PipewirePodValue> = [.Id { value: PW_VIDEO_RGBX }]
+        for f in [PW_VIDEO_RGBX, PW_VIDEO_RGBA, PW_VIDEO_BGRX, PW_VIDEO_BGRA] { kinds.push(.Id { value: f }) }
+        kinds
+    }
     pwf_object(PW_TYPE_OBJECT_FORMAT, PW_PARAM_ENUM_FORMAT, [
         pwf_id(PW_FORMAT_MEDIA_TYPE, PW_MEDIA_TYPE_VIDEO), pwf_id(PW_FORMAT_MEDIA_SUBTYPE, PW_MEDIA_SUBTYPE_RAW),
         PipewireProperty { key: PW_FORMAT_VIDEO_FORMAT, value: .Choice { kind: .Enum, values: formats } },
@@ -144,16 +161,4 @@ pub fn pipewire_to_rgba(v: PipewireRawVideo, bytes: [u8], stride: u64, x: u64, y
         }
     }
     .Some(out)
-}
-
-/// Swaps red and blue when the consumer chose that order.
-pub fn pipewire_from_rgba(format: u64, mut pixels: Vec<u8>) {
-    if format != PW_VIDEO_BGRX && format != PW_VIDEO_BGRA { return }
-    let at = 0u64
-    while at + 4 <= pixels.len() {
-        let red = pixels[at]
-        pixels[at] = pixels[at + 2]
-        pixels[at + 2] = red
-        at += 4
-    }
 }

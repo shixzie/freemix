@@ -2,8 +2,19 @@ namespace freemix.compositor
 
 // `key_matte` and `apply_refined_matte` in one go, by rows. The same bytes.
 
+/// Only these two adjustments need a neighbouring sample.
+pub fn MatteRefinement.spatial(m: MatteRefinement) -> bool { m.choke != 0 || m.edge_softness > 0 }
+
 pub fn MatteRefinement.choke_steps(m: MatteRefinement, width: u64, height: u64) -> u64 {
     std.num.min((if m.choke < 0 { 0i64 - m.choke } else { m.choke }).to_u64(), std.num.max(width, height))
+}
+
+/// A key drawn from the picture itself, after cropping.
+@derive(Copy, Eq, Show)
+pub struct KeyPass {
+    pub key: KeySpec
+    pub refinement: MatteRefinement = MatteRefinement {}
+    pub mask: Option<RectMask> = .None
 }
 
 /// The clipped key alpha of every pixel. A key looks at one number of the
@@ -34,6 +45,12 @@ pub fn MatteTable.new(key: KeySpec, from_alpha: bool, refinement: MatteRefinemen
     out
 }
 
+/// The renderer can send this one small table to a different device.
+pub fn MatteTable.levels(t: MatteTable) -> [u8] { t.table }
+pub fn MatteTable.center(t: MatteTable) -> Option<(u32, u32)> {
+    if t.chroma { .Some((t.cb.to_u32(), t.cr.to_u32())) } else { .None }
+}
+
 /// `key_matte`, clipped, for the packed pixels of `data`.
 pub fn MatteTable.codes(t: MatteTable, data: [u8], mut out: [u8]) {
     let count = out.len()
@@ -46,6 +63,43 @@ pub fn MatteTable.codes(t: MatteTable, data: [u8], mut out: [u8]) {
     }
 }
 
+/// A rectangle changes only alpha. Classify each row once, and touch
+/// only the spans outside the kept rectangle (inside for an inverse).
+pub fn mask_band(mut data: [u8], width: u64, row: u64, m: RectMask) {
+    let left = std.num.min(width, m.x)
+    let right = std.num.min(width, m.x.saturating_add(m.width))
+    let bottom = m.y.saturating_add(m.height)
+    for y in 0..data.len() / (width * 4) {
+        let at = y * width
+        if row + y < m.y || row + y >= bottom {
+            if !m.invert { for x in 0..width { data[(at + x) * 4 + 3] = 0 } }
+        } else if m.invert {
+            for x in left..right { data[(at + x) * 4 + 3] = 0 }
+        } else {
+            for x in 0..left { data[(at + x) * 4 + 3] = 0 }
+            for x in right..width { data[(at + x) * 4 + 3] = 0 }
+        }
+    }
+}
+
+/// A key with no neighbourhood can cut while its pixels are still hot.
+/// An empty source means the picture keys itself. The same fixed scratch
+/// space serves a thumbnail or a wall, with no heap allocation.
+pub fn MatteTable.cut_local(t: MatteTable, mut data: [u8], source: [u8], width: u64, row: u64,
+    spill: Option<KeySpec>, mask: Option<RectMask>) {
+    let scratch = [0u8; 1024]
+    let at = 0u64
+    while at < data.len() {
+        let end = std.num.min(at + scratch.len() * 4, data.len())
+        let n = (end - at) / 4
+        if source.is_empty() { t.codes(data[at..end], mut scratch[0..n]) }
+        else { t.codes(source[at..end], mut scratch[0..n]) }
+        cut_band(mut data[at..end], scratch[0..n], width, row, spill, t.refinement.despill, .None)
+        at = end
+    }
+    if mask is .Some(m) { mask_band(mut data, width, row, m) }
+}
+
 /// Whole rows of the matte into the pixels of the same rows, from `row` on.
 pub fn cut_band(mut data: [u8], matte: [u8], width: u64, row: u64, spill: Option<KeySpec>, despill: Despill, mask: Option<RectMask>) {
     let whole = matte.len() / 8 * 8
@@ -55,9 +109,7 @@ pub fn cut_band(mut data: [u8], matte: [u8], width: u64, row: u64, spill: Option
         p.a = multiply_u8(p.a, matte[i])
         set_pixel_at(mut data, i * 4, p)
     }
-    if mask is .Some(m) {
-        for i in 0..matte.len() { if mask_factor(i % width, row + i / width, .Some(m)) == 0 { data[i * 4 + 3] = 0 } }
-    }
+    if mask is .Some(m) { mask_band(mut data, width, row, m) }
 }
 
 @overflow(wrap) @budget(max_heap_allocs: 0)
@@ -89,26 +141,39 @@ priv fn put_codes(at: simd<i32, 8>, table: [u8; 256], mut out: [u8], n: u64) {
     for i in 0..8u64 { out[n + i] = table[(k[i] & 255).to_u64()] }
 }
 
-/// The least, or the greatest, of each pixel and its two neighbours in the line.
-pub fn choke_across(src: [u8], width: u64, erode: bool, mut out: [u8]) {
+/// After a radius of k, each sample already covers 2k+1 neighbours.
+/// Three such intervals centred at -step, 0, +step meet without a gap
+/// for any step up to 2k+1. Stop exactly at the requested radius.
+pub fn choke_step(covered: u64, radius: u64) -> u64 {
+    std.num.min(covered.saturating_add(covered).saturating_add(1), radius.saturating_sub(covered))
+}
+
+/// The least or greatest at three horizontal positions, clamped at the edges.
+pub fn choke_across(src: [u8], width: u64, erode: bool, mut out: [u8], step: u64 = 1) {
+    let d = std.num.min(step, width - 1)
     for y in 0..out.len() / width {
         let row = src[y * width..(y + 1) * width]
-        let done = pick_three(row, 0, 1, 2, erode, mut out[y * width..(y + 1) * width], 1, width.saturating_sub(1))
-        out[y * width] = pick_one(row[0], row[std.num.min(1u64, width - 1)], erode)
+        let dest = y * width
+        for x in 0..d {
+            let v = pick_one(row[x], row[0], erode)
+            out[dest + x] = pick_one(v, row[std.num.min(x + d, width - 1)], erode)
+        }
+        let done = pick_three(row, 0, d, 2 * d, erode, mut out[dest..dest + width], d, width - d)
         for x in done..width {
-            let v = pick_one(row[x], row[if x > 0 { x - 1 } else { 0u64 }], erode)
-            out[y * width + x] = pick_one(v, row[std.num.min(x + 1, width - 1)], erode)
+            let v = pick_one(row[x], row[x - d], erode)
+            out[dest + x] = pick_one(v, row[std.num.min(x + d, width - 1)], erode)
         }
     }
 }
 
 /// And of the lines above and below, for whole rows from `row` on.
-pub fn choke_down(src: [u8], width: u64, height: u64, erode: bool, row: u64, mut band: [u8]) {
+pub fn choke_down(src: [u8], width: u64, height: u64, erode: bool, row: u64, mut band: [u8], step: u64 = 1) {
+    let d = std.num.min(step, height - 1)
     for k in 0..band.len() / width {
         let y = row + k
         let at = y * width
-        let up = (if y > 0 { y - 1 } else { 0u64 }) * width
-        let down = std.num.min(y + 1, height - 1) * width
+        let up = y.saturating_sub(d) * width
+        let down = std.num.min(y + d, height - 1) * width
         let done = pick_three(src, up, at, down, erode, mut band[k * width..(k + 1) * width], 0, width)
         for x in done..width { band[k * width + x] = pick_one(pick_one(src[up + x], src[at + x], erode), src[down + x], erode) }
     }
@@ -134,13 +199,41 @@ priv fn pick_three(src: [u8], a: u64, b: u64, c: u64, least: bool, mut out: [u8]
     i
 }
 
+// Wide windows and very narrow images cannot use the vector divider.
+// Sum columns first so each worker needs one line of scratch, even for
+// a window spanning every row of the picture. Round only at the end.
+priv fn soften_wide(src: [u8], width: u64, height: u64, radius: u64, row: u64, mut band: [u8]) {
+    let cols = Vec.filled(width, 0u64)
+    let top = row.saturating_sub(radius)
+    let end = top
+    for k in 0..band.len() / width {
+        let y = row + k
+        while end < std.num.min(y + radius + 1, height) {
+            for x in 0..width { cols[x] += src[end * width + x].to_u64() }
+            end += 1
+        }
+        while top < y.saturating_sub(radius) {
+            for x in 0..width { cols[x] -= src[top * width + x].to_u64() }
+            top += 1
+        }
+        let sum = 0u64
+        for x in 0..std.num.min(radius, width) { sum += cols[x] }
+        for x in 0..width {
+            if x + radius < width { sum += cols[x + radius] }
+            if x > radius { sum -= cols[x - radius - 1] }
+            let count = (end - top) * (std.num.min(x + radius + 1, width) - x.saturating_sub(radius))
+            band[k * width + x] = ((sum + count / 2) / count).to_u8()
+        }
+    }
+}
+
 /// `soften_matte` with running sums, for whole rows from `row` on.
-pub fn soften_band(src: [u8], width: u64, height: u64, radius: u64, row: u64, mut band: [u8]) {
+pub fn soften_band(src: [u8], width: u64, height: u64, reach: u64, row: u64, mut band: [u8]) {
+    if band.is_empty() { return }
+    let radius = std.num.min(reach, std.num.max(width, height))
     let most = std.num.min(2 * radius + 1, width) * std.num.min(2 * radius + 1, height)
-    if most > 2_000 || width < 8 {
-        // Beyond what `mean_columns` divides exactly.
-        let all = soften_matte(src, width, height, radius)
-        let _ = std.slice.copy_bytes(mut band, all[row * width..row * width + band.len()])
+    if most > 2_000 || width < 8 || radius > 32 {
+        soften_wide(src, width, height, radius, row, mut band)
         return
     }
     let share: Vec<i32> = Vec.filled(width, 0i32)
@@ -211,15 +304,21 @@ priv fn mean_columns(column: [i32], share: [i32], lines: i32, mut out: [u8]) {
     }
 }
 
-/// Spill suppression, despill and the matte, on whole groups of eight.
-@overflow(wrap) @budget(max_heap_allocs: 0)
-priv fn cut_pixels(mut data: [u8], matte: [u8], spill: Option<KeySpec>, despill: Despill) {
-    // Which channel the key's spill sits in: 3 is none.
+/// Dominant channel and strength for spill removal and the subsequent
+/// despill. Index 3 means leave all three colour channels alone.
+pub fn spill_channels(spill: Option<KeySpec>, despill: Despill) -> (u8, i32, u8, i32) {
     let (lead, much): (u8, i32) = match spill {
         .Some(.Chroma(k)) => (if k.spill == 0 { 3u8 } else if k.color.g >= k.color.r && k.color.g >= k.color.b { 1 } else if k.color.b >= k.color.r { 2 } else { 0 }, k.spill.to_i32())
         _ => (3u8, 0i32)
     }
     let (rest, strength): (u8, i32) = match despill { .Off => (3u8, 0i32), .Green(s) => (1u8, s.to_i32()), .Blue(s) => (2u8, s.to_i32()) }
+    (lead, much, rest, strength)
+}
+
+/// Spill suppression, despill and the matte, on whole groups of eight.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn cut_pixels(mut data: [u8], matte: [u8], spill: Option<KeySpec>, despill: Despill) {
+    let (lead, much, rest, strength) = spill_channels(spill, despill)
     let full = px_all(255)
     let n: u64 = 0
     while n < matte.len() {

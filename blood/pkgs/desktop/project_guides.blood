@@ -1,0 +1,75 @@
+namespace freemix.desktop
+
+// One transparent layer for both pictures. It never enters Feed, the sampler,
+// the scopes or the captured reference. Only the switch is saved with a view.
+@derive(Copy, Eq, Show)
+priv enum LayerPhase { Needed, Loading, Draining, Ready }
+
+priv struct GuideLayer {
+    priv phase: LayerPhase = .Needed
+    priv due: u64 = 0
+    priv png: Vec<u8> = []
+    priv painted: Spots = Spots { preview: no_box(), program: no_box() }
+}
+
+// The daemon can change the project without changing a static picture.
+// Keep an outstanding request in flight until it drains even after a restart.
+priv fn invalidate_layer(mut layer: GuideLayer) {
+    layer.phase = if layer.phase is .Loading | .Draining { .Draining } else { .Needed }
+}
+
+priv fn request_layer(mut desk: Desk, jobs: std.sync.Channel<Job>, now: u64) {
+    if !desk.online || !desk.look.project_guides || !checked(desk.look, .Guides) { return }
+    if desk.layer.phase != .Needed || now < desk.layer.due { return }
+    if jobs.try_send(.Guides).is_ok() {
+        desk.layer.phase = .Loading
+        desk.layer.due = now + 250 * MS
+    }
+}
+
+priv fn current_layer(mut desk: Desk, stamp: Option<MonitorStamp>, png: [u8], now: u64) -> bool {
+    if desk.layer.phase == .Draining { desk.layer.phase = .Needed; return false }
+    if desk.layer.phase != .Loading { return false }
+    desk.layer.phase = .Needed
+    if desk.online && desk.status is .Some(status) {
+        if stamp == .Some(MonitorStamp { revision: status.revision }) && valid_png(png) &&
+            dimension(png, 16) <= 320 && dimension(png, 20) <= 320 { return true }
+    }
+    desk.layer.due = now + 1_000 * MS
+    false
+}
+
+priv fn accept_layer(mut desk: Desk, canvas: Surface, stamp: Option<MonitorStamp>, move png: Vec<u8>, now: u64) needs { AppKit } {
+    if !current_layer(mut desk, stamp, png.view_of(), now) { return }
+    if desk.layer.png != png {
+        for view in canvas.guides {
+            if !install(view, png.view_of()) {
+                desk.layer.png = []
+                desk.layer.due = now + 1_000 * MS
+                return
+            }
+        }
+        desk.layer.png = move png
+    }
+    desk.layer.phase = .Ready
+}
+
+priv fn layer_box(desk: Desk, feed: Feed, program: bool, picture: Rect) -> Rect {
+    if desk.layer.phase != .Ready || !desk.look.project_guides || !guided(desk.look, program) || picture.w == 0.0 { return no_box() }
+    if feed.png.len() < 33 || desk.layer.png.len() < 33 { return no_box() }
+    for offset in [16u64, 20u64] {
+        if dimension(feed.png.view_of(), offset) != dimension(desk.layer.png.view_of(), offset) { return no_box() }
+    }
+    picture
+}
+
+priv fn paint_layer(mut desk: Desk, traffic: Traffic, canvas: Surface, pictures: Spots) needs { AppKit } {
+    let boxes = Spots {
+        preview: layer_box(desk, traffic.preview, false, pictures.preview),
+        program: layer_box(desk, traffic.program, true, pictures.program),
+    }
+    if boxes == desk.layer.painted { return }
+    AppKit.frame(canvas.guides[0], boxes.preview)
+    AppKit.frame(canvas.guides[1], boxes.program)
+    desk.layer.painted = boxes
+}

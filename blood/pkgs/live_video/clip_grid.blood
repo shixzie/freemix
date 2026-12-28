@@ -1,0 +1,122 @@
+namespace freemix.live_video
+
+// Read one immutable deck snapshot per output frame, before bus fanout.
+// The resulting video is an ordinary input picture for the rest of the mix.
+priv fn grid_mix(m: freemix.types.ClipMix) -> freemix.clip_deck.Layer {
+    let mode: freemix.video.BlendMode = match m.blend {
+        .Normal => .Normal, .Multiply => .Multiply, .Screen => .Screen, .Overlay => .Overlay,
+        .Add => .Add, .Darken => .Darken, .Lighten => .Lighten, .Difference => .Difference, .Exclusion => .Exclusion,
+    }
+    freemix.clip_deck.Layer { mode, group: m.group, solo: m.solo, bypass: m.bypass, opacity: m.opacity }
+}
+
+priv fn grid_look(c: Canvas, m: freemix.types.ClipMix, move image: freemix.types.RawVideo)
+    -> freemix.types.RawVideo needs { Raster } {
+    if m.brightness == 0 && m.contrast == 0 && m.saturation == 0 && m.blur == 0 { return move image }
+    let steps: Vec<freemix.compositor.VideoEffect> = []
+    if m.brightness != 0 || m.contrast != 0 {
+        steps.push(.BrightnessContrast { brightness: m.brightness.to_i64(), contrast: m.contrast.to_i64() })
+    }
+    if m.saturation != 0 { steps.push(.Saturation { amount: m.saturation.to_i64() }) }
+    if m.blur > 0 { steps.push(.Blur { radius: radius(c, m.blur.to_u64()) }) }
+    with_effects(move image, steps)
+}
+
+priv fn grid_movie(cache: Cache, c: Canvas, id: freemix.types.InputId, ordinal: u64)
+    -> freemix.types.RawVideo needs { Bands } fails { VideoError } {
+    for movie in cache.stingers {
+        if movie.input == id && movie.total == 0 && movie.order.is_empty() && ordinal < movie.frames.len() {
+            return clip_codes(c, movie.frames[ordinal])?
+        }
+    }
+    fail VideoError.ProviderRequired(id.value)
+}
+
+/// The host checks this before a column can launch. Use the same frame
+/// contract while drawing, including during loss of a running camera.
+pub fn grid_has_picture(show: freemix.engine.ShowState, sources: [freemix.render.SourceFrame], row: freemix.engine.ShowInput) -> bool {
+    if row.lifecycle.closed { return false }
+    if row.source is .Color { .. } || row.saved_kind is .Some(.Simulated { .. }) { return true }
+    if row.source is .Title && show.title_index(row.id).is_some() { return true }
+    (try provided_index(sources, row.id)) is .Ok(.Some(_))
+}
+
+priv fn grid_source(mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], key: freemix.clip_deck.AssetKey)
+    -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
+    let id = freemix.types.InputId { value: key.clip.value }
+    let .Some(i) = show.input_index(id) else { fail VideoError.MissingInput(id.value) }
+    let row = show.inputs[i]
+    if row.lifecycle.closed { fail VideoError.MissingInput(id.value) }
+    if row.source is .Media { .. } {
+        let image = grid_movie(cache, c, id, key.frame.value)?
+        return grade_source(mut cache, show, id, move image)?
+    }
+    if !grid_has_picture(show, sources, row) {
+        fail VideoError.ProviderRequired(id.value)
+    }
+    source_frame(mut cache, c, show, project, sources, id, 1)?
+}
+
+// When the fader exposes a single opaque layer the prepared raster is
+// already the result. Check every requested layer before handing it through,
+// so a broken source on the other side still keeps the last good output.
+priv fn grid_endpoint(grid: freemix.engine.LiveGrid, assets: [freemix.clip_deck.Asset]) -> Option<u64> {
+    let side: freemix.types.ClipGroup = match grid.position { 0 => .A, 255 => .B, _ => return .None }
+    let selected: Option<u64> = .None
+    for i in 0..assets.len() {
+        let layer = assets[i].key.layer?
+        let strip = grid.setup.layers[layer]
+        if strip.group != side { continue }
+        if selected.is_some() || strip.opacity != 255 { return .None }
+        selected = .Some(i)
+    }
+    let i = selected?
+    if all_opaque(assets[i].image.pixels) { selected } else { .None }
+}
+
+priv fn grid_pixels(c: Canvas, grid: freemix.engine.LiveGrid, plan: freemix.clip_deck.FramePlan,
+    move assets: Vec<freemix.clip_deck.Asset>) -> Vec<u8> fails { VideoError } {
+    if grid_endpoint(grid, assets) is .Some(i) && assets.try_remove(i) is .Some(single) {
+        return move single.image.pixels
+    }
+    let at = freemix.playback.ScheduleCoordinate.new(c.tick)
+    let out = plan.render(at, assets, c.width.to_u32(), c.height.to_u32(), grid.position.to_u32(), 255) catch {
+        _ => fail VideoError.InvalidFrame(grid.setup.output)
+    }
+    move out.pixels
+}
+
+priv fn grid_picture(mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], grid: freemix.engine.LiveGrid)
+    -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
+    let strips = grid.setup.layers
+    let layers = [grid_mix(strips[0]), grid_mix(strips[1]), grid_mix(strips[2]), grid_mix(strips[3])]
+    let at = freemix.playback.ScheduleCoordinate.new(c.tick)
+    let plan = grid.deck.plan(at, layers, true) catch { _ => fail VideoError.InvalidTime }
+    let assets: Vec<freemix.clip_deck.Asset> = []
+    for i in 0..freemix.types.GRID_LAYERS {
+        let .Some(key) = plan.request(i) else { continue }
+        let source = grid_source(mut cache, c, show, project, sources, key) catch {
+            _ => fail VideoError.InvalidFrame(key.clip.value)
+        }
+        let looked = grid_look(c, strips[i], move source)
+        if looked.data.len() != c.width * c.height * 4 { fail VideoError.InvalidFrame(key.clip.value) }
+        let image = freemix.video.FrameBuffer {
+            width: c.width.to_u32(), height: c.height.to_u32(), stride: c.width * 4, pixels: move looked.data
+        }
+        assets.push(freemix.clip_deck.Asset { key, image: move image })
+    }
+    if assets.is_empty() { return solid(c, 0, 0, 0, 0) }
+    let data = grid_pixels(c, grid, plan, move assets)?
+    generated_video(c.width, c.height, c.rate, c.tick, move data)?
+}
+
+pub fn render_clip_grid(mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame]) -> freemix.types.RawVideo fails { VideoError } {
+    let .Some(grid) = show.clip_grid else { fail VideoError.MissingBus }
+    let size = project.settings.video.dims
+    if size.width > 4096 || size.height > 2160 || grid.setup.layers.len() != 4 { fail VideoError.InvalidCanvas }
+    let c = begin(mut cache, show, project, size.width, size.height)?
+    provide { Raster.Cpu, Bands.Inline } { grid_picture(mut cache, c, show, project, sources, grid)? }
+}

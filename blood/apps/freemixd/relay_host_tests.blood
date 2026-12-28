@@ -410,12 +410,19 @@ test "relay host: a lost node shows the slate, and a new session starts with not
         assert relay_blue(r) == 0 && r.blocks.is_empty()
         let lost = relay_test_state(r)
         assert lost.state == "recovering" && lost.offline == .Some(.DeviceUnavailable) && lost.fault == .Some("node_offline")
+        let .Some(first) = r.host else { return assert false }
+        let misses = first.binds[0].pace.without
+        assert misses > 0
         for _ in 0..60 { relay_step(mut r) }
         assert r.starts == 2 && relay_blue(r) == 0 && r.blocks.is_empty()
+        assert r.host is .Some(back) && back.binds[0].pace.without == misses + 60
         relay_play(mut r, 12, 88, 0.5)
         assert relay_blue(r) == 88 && relay_test_state(r).generation == 2
         assert r.blocks.len() == 1 && std.f32.abs(r.blocks[0].samples[3198] - 0.5) < 0.001
-        close_relay(mut r.host)
+        let live = new_media()
+        live.relay = r.host.take()
+        assert input_looks(live)[0].without >= misses + 60
+        close_relay(mut live.relay)
     }
 }
 
@@ -424,11 +431,14 @@ test "relay host: pausing holds the picture, ends the capture and rejects what w
         let r = relay_rig(RELAY_SECRET)?
         for _ in 0..6 { relay_step(mut r) }
         relay_play(mut r, 12, 77, 0.25)
+        let .Some(active) = r.host else { return assert false }
+        let before = active.binds[0].pace.without
         r.show.inputs[0].lifecycle.paused = true
         relay_play(mut r, 1, 99, 0.25)
         assert relay_blue(r) == 77 && relay_test_state(r).state == "paused" && r.blocks.is_empty()
         for _ in 0..3 { relay_step(mut r) }
         assert r.stream == 0 && r.stops == 1 && relay_blue(r) == 77
+        assert r.host is .Some(h) && h.binds[0].pace.without == before
         r.show.inputs[0].lifecycle.paused = false
         for _ in 0..6 { relay_step(mut r) }
         assert r.starts == 2 && r.stream != 0 && relay_blue(r) != 99 && r.blocks.is_empty()
@@ -448,6 +458,7 @@ test "relay host: a replaced ID starts over, and another source or a closed row 
         assert relay_blue(r) == 999 && r.blocks.is_empty()
         for _ in 0..4 { relay_step(mut r) }
         assert r.starts == 2 && relay_blue(r) == 999
+        assert r.host is .Some(h) && h.binds[0].pace.tick == 0
         relay_play(mut r, 12, 55, 0.25)
         assert relay_blue(r) == 55
         r.show.inputs[0].generation += 1

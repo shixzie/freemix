@@ -49,6 +49,24 @@ pub fn WireMediaAudioPolicy.from_token(token: str) -> Option<WireMediaAudioPolic
     }
 }
 
+/// A growing reader stays behind the last complete packet. Zero idle
+/// refreshes keeps waiting for the next write, however long that takes.
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireMediaGrowth {
+    Fixed
+    Growing { live_edge_offset_frames: u32, idle_completion_refreshes: u32 }
+}
+
+pub fn WireMediaGrowth.follow(offset: u64, idle: u64) -> WireMediaGrowth fails { WireError } {
+    if offset < 1 || offset > 600 {
+        fail WireError.OutOfBounds { field: "live_edge_offset_frames", value: offset, maximum: 600 }
+    }
+    if idle > 100_000 {
+        fail WireError.OutOfBounds { field: "idle_completion_refreshes", value: idle, maximum: 100_000 }
+    }
+    .Growing { live_edge_offset_frames: offset.to_u32(), idle_completion_refreshes: idle.to_u32() }
+}
+
 /// A change to the saved playback settings. Absent fields keep their value, so
 /// clients never overwrite settings they have not seen.
 @derive(Copy, Eq, Show, std.Json)
@@ -66,6 +84,7 @@ pub struct MediaSettingsPatch {
     pub audio_stream: Option<u32> = .None
     /// Follow the default track of the file again.
     pub default_audio: bool = false
+    pub growth: Option<WireMediaGrowth> = .None
 }
 
 pub fn MediaSettingsPatch.validate(patch: MediaSettingsPatch) -> () fails { WireError } {
@@ -90,6 +109,9 @@ pub fn MediaSettingsPatch.validate(patch: MediaSettingsPatch) -> () fails { Wire
         if lead > 3_600 {
             fail WireError.OutOfBounds { field: "end_trigger_lead_frames", value: lead.to_u64(), maximum: 3_600 }
         }
+    }
+    if patch.growth is .Some(.Growing { live_edge_offset_frames, idle_completion_refreshes }) {
+        let _ = WireMediaGrowth.follow(live_edge_offset_frames.to_u64(), idle_completion_refreshes.to_u64())?
     }
 }
 

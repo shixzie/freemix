@@ -1,0 +1,79 @@
+namespace freemix.io
+
+test "texture sharing: names are local, exact and separate from FreeMix's own camera and screen nodes" {
+    assert TextureBridge.Pipewire.name("pipewire/Studio.A_2-1") == .Some("Studio.A_2-1")
+    for bad in ["", "pipewire", "pipewire/", "PipeWire/out", "pipewire/-input", "pipewire/../pick", "pipewire/first*", "pipewire/a b",
+        "pipewire/freemix-screen", "pipewire/freemix-texture-in", "pipewire/freemix-virtual-1", "pipewire/\n", "pipewire/画",
+        "pipewire/12345678901234567890123456789012345678901234567890123456789012345"] {
+        assert TextureBridge.Pipewire.name(bad).is_none()
+    }
+}
+
+test "texture sharing: both ends agree on straight alpha without sound and refuse hidden conversion" {
+    let key = "pipewire/Live.mix"
+    let config = bridge_config("320x180@30:rgba:alpha=straight")?
+    for direction in [BridgeDirection.Capture, BridgeDirection.Output] {
+        let caps = TextureBridge.Pipewire.caps(direction, key)
+        assert bridge_decode_caps(bridge_encode_caps(caps)?)? == caps
+        let h = BridgeHost.new(3, direction, key, config)?
+        let s = BridgeSim { ports: [caps.clone()] }
+        let _ = bridge_settle(mut h, mut s, 41)?
+        assert h.phase == .Running && h.config == config
+        assert h.caps == .Some(caps.clone())
+        assert bridge_unsupported(caps, bridge_config("320x180@30:rgba:audio=2")?) == .Some(.Channels)
+        assert bridge_unsupported(caps, bridge_config("320x180@30:nv12")?) == .Some(.Pixel)
+        assert bridge_unsupported(caps, bridge_config("320x180@30:rgba:timecode")?) == .Some(.Timecode)
+        assert bridge_unsupported(caps, bridge_config("320x180@30:rgba:ref=external")?) == .Some(.Reference)
+        assert bridge_unsupported(caps, bridge_config("320x180@30:rgba:alpha=premultiplied")?) == .Some(.Alpha)
+        assert bridge_unsupported(caps, bridge_config("382x240@30:rgba")?) == .Some(.Mode)
+    }
+}
+
+/// The server answers the enum with a Format. Select the preferred
+/// value of each choice as the peer would when it also supports it.
+priv fn texture_preferred(bytes: [u8]) -> Option<PipewireRawVideo> {
+    let .Ok(.Object { object }) = (try PipewirePodValue.decode(bytes)) else { return .None }
+    if object.id != PW_PARAM_ENUM_FORMAT { return .None }
+    object.id = PW_PARAM_FORMAT
+    let result = PipewirePodValue.Object { object: move object }
+    let .Ok(format) = (try result.encode()) else { return .None }
+    pipewire_picture_format(format)
+}
+
+test "texture sharing: neither side negotiates padding for an alpha byte" {
+    let expected: Vec<PipewirePodValue> = [.Id { value: PW_VIDEO_RGBA }, .Id { value: PW_VIDEO_RGBA }, .Id { value: PW_VIDEO_BGRA }]
+    for bytes in [pipewire_picture_wish(320, 180, 30, .Some(.Straight)), pipewire_picture_offer(320, 180, 30, 1, true)] {
+        let .Object { object } = PipewirePodValue.decode(bytes)? else { assert false; return }
+        assert object.get(PW_FORMAT_VIDEO_FORMAT) == .Some(.Choice { kind: .Enum, values: expected.clone() })
+        assert pipewire_picture_format(bytes).is_none()
+        let .Some(format) = texture_preferred(bytes) else { assert false; return }
+        assert format.format == PW_VIDEO_RGBA && format.width == 320 && format.height == 180
+    }
+    let .Some(legacy) = texture_preferred(pipewire_picture_offer(320, 180, 30, 1)) else { assert false; return }
+    assert legacy.format == PW_VIDEO_RGBX
+}
+
+test "texture sharing: Syphon has its own namespace and adapter while retaining the RGBA contract" {
+    let kind = TextureBridge.Syphon
+    let key = "syphon/Live_mix.1-2"
+    assert texture_bridge("syphon") == .Some(kind) && texture_bridge("Syphon").is_none()
+    assert kind.name(key) == .Some("Live_mix.1-2")
+    assert TextureBridge.Pipewire.name(key).is_none()
+    for wrong in ["pipewire/Live", "syphon/", "syphon/../first", "syphon/other/server", "syphon/bus*", "syphon/with space",
+        "syphon/12345678901234567890123456789012345678901234567890123456789012345"] {
+        assert kind.name(wrong).is_none()
+    }
+    let config = bridge_config("320x180@30:rgba:alpha=straight")?
+    for direction in [BridgeDirection.Capture, BridgeDirection.Output] {
+        let caps = kind.caps(direction, key)
+        assert caps.adapter != TextureBridge.Pipewire.adapter()
+        assert bridge_decode_caps(bridge_encode_caps(caps)?)? == caps
+        let h = BridgeHost.new(3, direction, key, config)?
+        let s = BridgeSim { ports: [caps.clone()] }
+        let _ = bridge_settle(mut h, mut s, 41)?
+        assert h.phase == .Running && h.config == config
+        assert bridge_unsupported(caps, bridge_config("320x180@30:rgba:alpha=premultiplied")?) == .Some(.Alpha)
+        assert bridge_unsupported(caps, bridge_config("320x180@30:rgba:audio=2")?) == .Some(.Channels)
+    }
+    assert kind.transport(false).is_none() && kind.transport(true) == .Some("syphon_metal")
+}

@@ -1,0 +1,103 @@
+namespace freemix.compositor
+
+// Motion only changes where a sample comes from. A row has at most
+// three contiguous pieces, in either byte codes or linear light.
+@derive(Copy)
+priv enum RowPlane { Outgoing, Incoming, Zoom }
+
+@derive(Copy)
+priv struct RowRun {
+    plane: RowPlane = .Outgoing
+    at: u64 = 0
+    count: u64 = 0
+}
+
+priv struct TransitionRows {
+    kind: TransitionKind
+    width: u64
+    height: u64
+    across: u64 = 0
+    down: u64 = 0
+    left: u64 = 0
+    right: u64 = 0
+    columns: Vec<u64> = []
+}
+
+/// Floor of size times a valid transition fraction. A caller can supply
+/// a ratio with a much larger denominator than the show's clock.
+priv fn transition_extent(size: u64, plan: TransitionPlan) -> u64 {
+    if size == 0 { return 0 }
+    let n = plan.numerator
+    let d = plan.denominator
+    if n <= 0xffff_ffff_ffff_ffffu64 / size { return size * n / d }
+    // Binary long division. A remainder is always below d even when d
+    // is the largest possible u64. Never form 2*r or r+n if it would wrap.
+    let bit = 1u64
+    while bit <= size / 2 { bit *= 2 }
+    let q = 0u64
+    let r = 0u64
+    while bit != 0 {
+        q *= 2
+        if r >= d - r { r -= d - r; q += 1 } else { r += r }
+        if size & bit != 0 {
+            if r >= d - n { r -= d - n; q += 1 } else { r += n }
+        }
+        bit /= 2
+    }
+    q
+}
+
+priv fn transition_rows(plan: TransitionPlan, width: u64, height: u64) -> TransitionRows {
+    let p = TransitionRows { kind: plan.kind, width, height }
+    if plan.kind == .Merge {
+        p.left = transition_extent(width / 2, plan)
+        p.right = transition_extent(width - width / 2, plan)
+    } else {
+        p.across = transition_extent(width, plan)
+        p.down = transition_extent(height, plan)
+        if plan.kind == .Zoom && p.down > 0 {
+            p.left = (width - p.across) / 2
+            p.columns = Vec.with_capacity<u64>(p.across)
+            for x in 0..p.across { p.columns.push(x * width / p.across * 4) }
+        }
+    }
+    move p
+}
+
+@inline(always)
+priv fn old_run(pixel: u64, size: u64) -> RowRun { RowRun { at: pixel * 4, count: size * 4 } }
+
+@inline(always)
+priv fn new_run(pixel: u64, size: u64) -> RowRun { RowRun { plane: .Incoming, at: pixel * 4, count: size * 4 } }
+
+/// Offsets and lengths count channels. The zoom run uses the shared
+/// column table relative to the first channel of the selected source row.
+@budget(max_heap_allocs: 0)
+priv fn row_runs(p: TransitionRows, y: u64) -> [RowRun; 3] {
+    let (w, h, x, dy) = (p.width, p.height, p.across, p.down)
+    let a = y * w
+    let empty = RowRun {}
+    let old = old_run(a, w)
+    match p.kind {
+        .Slide { direction } => match direction {
+            .LeftToRight => [old_run(a + x, w - x), new_run(a, x), empty],
+            .RightToLeft => [new_run(a + w - x, x), old_run(a, w - x), empty],
+            .TopToBottom => [if y + dy < h { old_run((y + dy) * w, w) } else { new_run((y + dy - h) * w, w) }, empty, empty],
+            .BottomToTop => [if y >= dy { old_run((y - dy) * w, w) } else { new_run((h - dy + y) * w, w) }, empty, empty],
+        },
+        .Wipe { direction, .. } => match direction {
+            .LeftToRight => [new_run(a, x), old_run(a + x, w - x), empty],
+            .RightToLeft => [old_run(a, w - x), new_run(a + w - x, x), empty],
+            .TopToBottom => [if y < dy { new_run(a, w) } else { old }, empty, empty],
+            .BottomToTop => [if y >= h - dy { new_run(a, w) } else { old }, empty, empty],
+        },
+        .Merge => [new_run(a + w / 2 - p.left, p.left), old_run(a + p.left, w - p.left - p.right), new_run(a + w / 2, p.right)],
+        .Zoom => {
+            let top = (h - dy) / 2
+            if x == 0 || y < top || y >= top + dy { return [old, empty, empty] }
+            let zoom = RowRun { plane: .Zoom, at: (y - top) * h / dy * w * 4, count: x * 4 }
+            [old_run(a, p.left), zoom, old_run(a + p.left + x, w - p.left - x)]
+        },
+        _ => [old, empty, empty],
+    }
+}

@@ -202,3 +202,22 @@ test "raw midi: ports read a FIFO without waiting, and notice when it ends" {
         ports.close()
     }
 }
+
+test "beat transport: Linux raw MIDI grants preserve interleaved pulses and queued pulse order" {
+    let input = rt_input()
+    input.tempo = true
+    let queue: Vec<RawEvent> = []
+    assert raw_feed(mut input, [0xFAu8, 0x90, 1, 0xF8, 2, 0xF2, 5, 0xF8, 1, 0xFC, 0xFB], mut queue) == 0
+    assert rt_shorts(queue.view_of()) == [
+        (0xFAu8, 0u8, 0u8), (0xF8u8, 0u8, 0u8), (0x90u8, 1u8, 2u8), (0xF8u8, 0u8, 0u8),
+        (0xF2u8, 5u8, 1u8), (0xFCu8, 0u8, 0u8), (0xFBu8, 0u8, 0u8)
+    ]
+    let box = RawOutbox {}
+    for byte in [0xFAu8, 0xF8, 0xF8, 0xFC] { assert box.put([byte]) }
+    assert box.replaced == 0
+    for byte in [0xFAu8, 0xF8, 0xF8, 0xFC] {
+        assert box.next() == [byte]
+        box.wrote(1)
+    }
+    assert box.is_empty()
+}

@@ -349,8 +349,8 @@ priv layer LdClips(room: u64, saves: bool): LiveClips, LdStore {
         state.with { mut s => s.begun += 1 }
         format.width == 2 && format.frames > 0
     }
-    fn frame(ticket: u64, picture: [u8], format: freemix.types.VideoFormat, sound: [f32], samples: u64) -> LiveClipAnswer {
-        let pixel: u64 = if picture.len() == 0 { 9999 } else { picture[0].to_u64() + picture[1].to_u64() * 256 }
+    fn frame(ticket: u64, picture: freemix.types.RawVideo, sound: [f32], samples: u64) -> LiveClipAnswer {
+        let pixel: u64 = if picture.data.is_empty() { 9999 } else { picture.data[0].to_u64() + picture.data[1].to_u64() * 256 }
         let n = sound.len()
         let row = LdTaken { ticket, pixel, first: if n > 0 { sound[0] } else { 0.0 }, last: if n > 0 { sound[n - 1] } else { 0.0 }, values: n, samples }
         state.with { mut s =>

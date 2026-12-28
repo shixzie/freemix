@@ -60,8 +60,8 @@ test "omt work: VMX outputs reach a receiver in 8 and 10 bits, with alpha, and a
             for i in 0..2 {
                 // What is on the wire, before it becomes a picture.
                 assert theirs.inputs[i].intake.video.len() == 1
-                let flags = theirs.inputs[i].intake.video[0].flags
-                assert theirs.inputs[i].intake.video[0].codec == .Vmx1 && flags.contains(OmtVideoFlags.alpha())
+                let flags = theirs.inputs[i].intake.video[0].frame.flags
+                assert theirs.inputs[i].intake.video[0].frame.codec == .Vmx1 && flags.contains(OmtVideoFlags.alpha())
                 assert flags.contains(OmtVideoFlags.high_bit_depth()) == (i == 1) && flags.contains(OmtVideoFlags.preview()) == preview
                 let .Some(back) = theirs.picture(i) else { assert false; return }
                 assert back.pts_ns == 5_000 && theirs.sound(i) is .Some(s) && s.samples == [0.5f32, -0.5]

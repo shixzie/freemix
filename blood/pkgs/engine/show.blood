@@ -347,19 +347,11 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
             playback: if model_input.kind is .Media { playback, .. } { .Some(playback) } else { .None }
         })
     }
-    let program = match project.main_mix {
-        .Some(mix) => if mix.desired_program != mix.desired_preview && project_has_input(project, mix.desired_program) && project_has_input(project, mix.desired_preview) {
-            mix.desired_program
-        } else {
-            ids[0]
-        },
-        .None => ids[0],
-    }
-    let preview = match project.main_mix {
-        .Some(mix) => if mix.desired_program != mix.desired_preview && project_has_input(project, mix.desired_program) && project_has_input(project, mix.desired_preview) {
-            mix.desired_preview
-        } else if ids[1] == program { ids[2 % ids.len()] } else { ids[1] },
-        .None => if ids[1] == program { ids[2 % ids.len()] } else { ids[1] },
+    // Input IDs are unique after project validation.
+    let (program, preview) = match project.main_mix {
+        .Some(mix) if mix.desired_program != mix.desired_preview && project_has_input(project, mix.desired_program) && project_has_input(project, mix.desired_preview) =>
+            (mix.desired_program, mix.desired_preview),
+        _ => (ids[0], ids[1]),
     }
     let switcher = try {
         freemix.switcher.SwitcherState.new(ids.clone(), program, preview)?
@@ -456,6 +448,8 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         replay_settings: project.replay.clone()
         clocks: restore_production_clocks(project.production_clocks, project.production_clock_setups, project.production_clock_zones, project.production_clock_runs)
         house: HouseClock { setup: project.house_timecode.clone() }
+        tempo: load_tempo(project.tempo) catch { _ => fail EngineLoadError.InvalidProject { errors: 1 } }
+        clip_grid: load_grid(project.clip_grid, project.settings.frame_rate) catch { _ => fail EngineLoadError.InvalidProject { errors: 1 } }
         recording_desired: project.recording_desired.clone()
         deferred_streams
         outputs

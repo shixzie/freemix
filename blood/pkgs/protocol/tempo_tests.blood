@@ -1,0 +1,41 @@
+namespace freemix.protocol
+
+test "beat transport: exact setup, gesture wire and refused out-of-range values" {
+    let setup = freemix.types.TempoSetup { milli_bpm: 128_125, beats: 3, bars: 8, send_midi: true }
+    let tempo = ClockDeskCommand.Tempo { setup: .Some(setup) }
+    assert tempo.token() == "production_clock_tempo"
+    assert std.json.encode(tempo) == r#"{"Tempo":{"setup":{"milli_bpm":128125,"beats":3,"bars":8,"follow_midi":false,"send_midi":true}}}"#
+    let beat = ClockDeskCommand.Beat { action: .Nudge { milli_bpm: -250 } }
+    assert beat.token() == "production_clock_beat"
+    assert std.json.encode(beat) == r#"{"Beat":{"action":{"Nudge":{"milli_bpm":-250}}}}"#
+    for good in [tempo, beat, ClockDeskCommand.Tempo { setup: .None }, ClockDeskCommand.Beat { action: .Tap }] {
+        good.validate()?
+        assert std.json.decode<ClockDeskCommand>(std.json.encode(good))? == good
+    }
+    for bad in [
+        freemix.types.TempoSetup { milli_bpm: 300_001 }, freemix.types.TempoSetup { milli_bpm: 19_999 }
+        freemix.types.TempoSetup { beats: 0, ..setup }, freemix.types.TempoSetup { bars: 65, ..setup }, freemix.types.TempoSetup { follow_midi: true, ..setup }
+    ] {
+        assert (try ClockDeskCommand.Tempo { setup: .Some(bad) }.validate()).is_err()
+    }
+    for action in [freemix.types.BeatAction.Nudge { milli_bpm: 0 }, freemix.types.BeatAction.Position { sixteenths: 16_384 }] {
+        assert (try ClockDeskCommand.Beat { action }.validate()).is_err()
+    }
+}
+
+test "beat transport: exact arm and launch wire requires a revision and refuses late or invalid results" {
+    let arm = ClockDeskCommand.Beat { action: .Arm { quantum: .Bar, target: .Cue { list: 7, cue: 3 } } }
+    assert std.json.encode(arm) == r#"{"Beat":{"action":{"Arm":{"quantum":"Bar","target":{"Cue":{"list":7,"cue":3}}}}}}"#
+    assert std.json.decode<ClockDeskCommand>(std.json.encode(arm))? == arm
+    assert CommandPayload.ProductionClock { operation: arm }.needs_revision()
+    assert CommandPayload.ProductionClock { operation: .Beat { action: .Cancel } }.needs_revision()
+    for target in [freemix.types.BeatTarget.Clip { input: 0 }, .Fade { duration_frames: 0 }, .Fade { duration_frames: 3601 }, .Cue { list: 0, cue: 1 }] {
+        assert (try ClockDeskCommand.Beat { action: .Arm { quantum: .Beat, target } }.validate()).is_err()
+    }
+    let row = freemix.types.BeatNotice { state: .Fired, frame: 145, scheduled_frame: 145, quantum: .Phrase, target: .Cut }
+    let log = freemix.types.BeatLaunches { last: .Some(row) }
+    assert log.is_valid()
+    assert std.json.encode(log) == r#"{"last":{"quantum":"Phrase","target":"Cut","scheduled_frame":145,"frame":145,"state":"Fired"}}"#
+    assert !freemix.types.BeatLaunches { armed: .Some(row) }.is_valid()
+    assert !freemix.types.BeatLaunches { last: .Some(freemix.types.BeatNotice { frame: 146, ..row }) }.is_valid()
+}

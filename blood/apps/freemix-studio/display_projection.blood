@@ -1,0 +1,78 @@
+namespace freemix_studio_main
+
+@derive(Copy, Eq)
+priv enum DisplayPicture { Direct, Mapped, Grid }
+
+priv fn projection_id(d: freemix.protocol.DisplaySelector) -> Option<str> {
+    match d {
+        .Id(id) | .IdOrName { id, .. } => .Some(id.clone())
+        _ => .None
+    }
+}
+
+// A calibration belongs to one panel. Even two devices with the same
+// friendly name cannot borrow each other's map or test pattern.
+priv fn display_picture(saved: Option<freemix.protocol.DisplayOutputConfig>,
+    screen: Option<freemix.protocol.DisplaySelector>) -> DisplayPicture {
+    if saved is .Some(c) && screen == .Some(c.display.clone()) && c.projection is .Some(map) {
+        return if map.test_grid { .Grid } else { .Mapped }
+    }
+    .Direct
+}
+
+priv fn display_guides(saved: Option<freemix.protocol.DisplayOutputConfig>,
+    screen: Option<freemix.protocol.DisplaySelector>) -> Option<bool> {
+    let .Some(config) = saved else { return .None }
+    if screen == .Some(config.display.clone()) { config.show_guides } else { .None }
+}
+
+priv fn display_picture_source(e: DisplayEditor) -> bool needs { OutputKit } {
+    selected(e.source) is .Some(source) && source.can_show_guides()
+}
+
+priv fn can_choose_display_guides(e: DisplayEditor) -> bool needs { OutputKit } {
+    display_picture_source(e) && (e.connected_mode.is_some() || selected(e.guides) == .Some(true))
+}
+
+priv fn projected_draft(move c: freemix.protocol.DisplayOutputConfig, choice: DisplayPicture,
+    saved: Option<freemix.protocol.DisplayOutputConfig>, connected: Option<freemix.protocol.DisplayMode>, guides: bool = false)
+    -> Option<freemix.protocol.DisplayOutputConfig> {
+    let previous = display_guides(saved, .Some(c.display.clone()))
+    if guides {
+        if !c.source.can_show_guides() || (connected.is_none() && previous != .Some(true)) { return .None }
+        c.show_guides = .Some(true)
+        c.display = .Id(projection_id(c.display)?)
+    } else if previous.is_some() && c.source.can_show_guides() { c.show_guides = .Some(false) }
+    if choice == .Direct { return .Some(move c) }
+    let id = projection_id(c.display)?
+    let map = if saved is .Some(old) && old.display == c.display && old.projection is .Some(p) {
+        p.clone()
+    } else {
+        let current = connected?
+        let mode = match c.mode { .Exact(m) => m, .Current => current }
+        freemix.types.DisplayProjection.full(mode.width, mode.height)
+    }
+    if choice == .Grid && !map.test_grid && connected.is_none() { return .None }
+    map.test_grid = choice == .Grid
+    c.display = .Id(id)
+    c.projection = .Some(move map)
+    if !c.is_valid() { return .None }
+    .Some(move c)
+}
+
+priv fn can_choose_projection(e: DisplayEditor) -> bool needs { OutputKit } {
+    if e.connected_mode.is_some() { return true }
+    if selected(e.projection) != .Some(.Direct) { return true }
+    display_picture(e.saved, e.for_screen) != .Direct
+}
+
+priv fn projection_detail(saved: Option<freemix.protocol.DisplayOutputConfig>,
+    screen: Option<freemix.protocol.DisplaySelector>, label: str, lang: freemix.ui.GuideLanguage) -> str {
+    let .Some(c) = saved else { return label.clone() }
+    if screen != .Some(c.display.clone()) { return label.clone() }
+    let .Some(p) = c.projection else { return label.clone() }
+    let status = if p.test_grid {
+        if lang == .Es { "Cuadrícula guardada" } else { "Grid saved" }
+    } else if lang == .Es { "Mapa guardado" } else { "Map saved" }
+    "${status} · ${p.width}×${p.height} · ${label}"
+}

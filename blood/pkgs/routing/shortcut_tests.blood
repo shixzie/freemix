@@ -35,3 +35,12 @@ test "shortcut control: listing shows bindings and needs, or an honest count" {
     assert shortcuts_text([row], 1) == "shortcut 3 name=\"Go\" on key=F9 osc=/freemix/user/go runs=take,title-text needs=selection\n"
     assert shortcuts_text([], 0) == "No shortcuts\n" && shortcuts_text([], 60).contains("60 shortcuts")
 }
+
+test "visual cue: shortcut grammar parses the exact control and rejects out-of-range and incomplete values" {
+    assert shortcut_step("visual:5:1:prism:7:500000")? ==
+        .Visual { control: freemix.types.VisualParameter { scene: 5, layer: 1, key: "prism", index: 7, millionths: 500_000 } }
+    for text in ["visual:1:1:prism:0", "visual:1:1:prism:256:1", "visual:1:1:prism:0:1000001",
+        "visual:0:1:prism:7:1", "visual:1:1:a/b:1:1"] {
+        assert (try shortcut_step(text)).is_err()
+    }
+}

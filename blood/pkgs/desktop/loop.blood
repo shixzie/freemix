@@ -7,13 +7,14 @@ priv struct Lanes {
     priv command: std.sync.Channel<Job>
     priv preview: std.sync.Channel<Job>
     priv program: std.sync.Channel<Job>
+    priv guides: std.sync.Channel<Job>
     priv audio: std.sync.Channel<Job>
     priv devices: std.sync.Channel<freemix.protocol.WebAccessAction>
     priv replies: std.sync.Channel<Reply>
 }
 
 @derive(Copy, Eq)
-priv struct Buses { priv preview: u64, priv program: u64 }
+priv struct Buses { priv preview: u64, priv program: u64, priv inspect: Inspection = .Off }
 
 // One monitor. `buses` records the tally its request was made under, so a picture
 // requested before a take is never shown under the new caption.
@@ -112,6 +113,12 @@ priv fn buses(desk: Desk) -> Buses {
     }
 }
 
+priv fn monitor_buses(desk: Desk, program: bool) -> Buses {
+    let target = buses(desk)
+    if !program { target.inspect = desk.look.inspect }
+    target
+}
+
 priv fn mixing(desk: Desk) -> bool {
     match desk.status {
         .Some(s) => s.transition_elapsed_frames < s.transition_duration_frames
@@ -121,10 +128,10 @@ priv fn mixing(desk: Desk) -> bool {
 }
 
 // Returns true when the panel caption must change.
-priv fn show_frame(mut feed: Feed, view: Obj, shown: bool, move png: Vec<u8>, desk: Desk, now: u64) -> bool
+priv fn show_frame(mut feed: Feed, view: Obj, shown: bool, move png: Vec<u8>, desk: Desk, now: u64, program: bool = false) -> bool
     needs { AppKit } {
     feed.busy = false
-    if !desk.online || feed.buses != buses(desk) {
+    if !desk.online || feed.buses != monitor_buses(desk, program) {
         feed.due = now
         return shown
     }
@@ -143,10 +150,12 @@ priv fn show_frame(mut feed: Feed, view: Obj, shown: bool, move png: Vec<u8>, de
     ok
 }
 
-priv fn expire(mut feed: Feed, view: Obj, shown: bool, desk: Desk, now: u64) -> bool needs { AppKit } {
-    if shown && (!desk.online || now >= feed.expires) {
+priv fn expire(mut feed: Feed, view: Obj, shown: bool, desk: Desk, now: u64, inspect: Inspection = .Off) -> bool needs { AppKit } {
+    if shown && (!desk.online || now >= feed.expires || feed.shown.inspect != inspect) {
         AppKit.image(view, .None)
         feed.png = []
+        feed.have = 0
+        feed.due = now
         return false
     }
     shown
@@ -161,7 +170,8 @@ priv fn renew(mut feed: Feed, now: u64) {
 
 priv fn ask(mut feed: Feed, jobs: std.sync.Channel<Job>, program: bool, desk: Desk, reference: Reference, now: u64) {
     if feed.busy || !desk.online || now < feed.due { return }
-    feed.buses = buses(desk)
+    feed.buses = monitor_buses(desk, program)
+    if feed.buses.inspect == .Choose { return }
     feed.began = now
     let ask = question(desk.look, program, reference)
     ask.have = feed.have
@@ -177,7 +187,9 @@ priv fn stamp_matches(feed: Feed, desk: Desk, program: bool, stamp: Option<Monit
     if !desk.online { return false }
     let .Some(s) = desk.status else { return false }
     let .Some(frame) = stamp else { return false }
-    if feed.buses != buses(desk) { return false }
+    if feed.buses != monitor_buses(desk, program) { return false }
+    if feed.buses.inspect is .Input(id) { return frame.input == .Some(id) && frame.revision == s.revision }
+    if feed.buses.inspect == .Choose { return false }
     let expected = if program { feed.buses.program } else { feed.buses.preview }
     // Newer data updates need not stall the monitors. A tick can swap
     // the inputs with no new revision, so check the actual tally too.
@@ -296,6 +308,18 @@ priv fn receive_status(mut desk: Desk, mut traffic: Traffic, move probe: Probe, 
     true
 }
 
+priv fn publish_monitor(mut desk: Desk, mut traffic: Traffic, canvas: Surface, program: bool,
+    move png: Vec<u8>, now: u64) -> bool needs { AppKit } {
+    let shown = if program { desk.program_image } else { desk.preview_image }
+    let on = if program { show_frame(mut traffic.program, canvas.program, shown, move png, desk, now, true) }
+        else { show_frame(mut traffic.preview, canvas.preview, shown, move png, desk, now) }
+    if program {
+        desk.program_image = on
+        if on { desk.frames += 1 }
+    } else { desk.preview_image = on }
+    shown != on
+}
+
 priv fn receive(mut desk: Desk, mut traffic: Traffic, canvas: Surface, lanes: Lanes, reference: Reference, now: u64) -> bool
     needs { AppKit } {
     let dirty = false
@@ -315,19 +339,13 @@ priv fn receive(mut desk: Desk, mut traffic: Traffic, canvas: Surface, lanes: La
                 let current = if program { monitor_current(mut traffic.program, desk, true, stamp, now) }
                     else { monitor_current(mut traffic.preview, desk, false, stamp, now) }
                 if !current { continue }
-                let kept = desk.online && png.len() > 0
-                    && (if program { traffic.program.buses } else { traffic.preview.buses }) == buses(desk)
-                if program {
-                    let on = show_frame(mut traffic.program, canvas.program, desk.program_image, move png, desk, now)
-                    if on != desk.program_image { dirty = true }
-                    if on { desk.frames += 1 }
-                    desk.program_image = on
-                } else {
-                    let on = show_frame(mut traffic.preview, canvas.preview, desk.preview_image, move png, desk, now)
-                    if on != desk.preview_image { dirty = true }
-                    desk.preview_image = on
-                }
+                let kept = png.len() > 0
+                if publish_monitor(mut desk, mut traffic, canvas, program, move png, now) { dirty = true }
                 if kept && adopt(mut desk, mut traffic, canvas, reference, program, move study) { dirty = true }
+            },
+            .Guides(stamp, png) => {
+                accept_layer(mut desk, canvas, stamp, move png, now)
+                dirty = true
             },
             .Audio(levels) => {
                 traffic.metering = false
@@ -394,6 +412,7 @@ priv fn schedule_requests(mut desk: Desk, mut traffic: Traffic, lanes: Lanes, re
     if !watching { return }
     ask(mut traffic.preview, lanes.preview, false, desk, reference, now)
     ask(mut traffic.program, lanes.program, true, desk, reference, now)
+    request_layer(mut desk, lanes.guides, now)
     if desk.online && !traffic.metering && now >= traffic.meter_at {
         if lanes.audio.try_send(.Audio) is .Ok(_) { traffic.metering = true }
     }
@@ -453,6 +472,7 @@ priv fn consume_graphics(mut desk: Desk, action: Action, was_open: bool, linked:
 
 priv fn consume_workspace(mut desk: Desk, mut reference: Reference, traffic: Traffic, action: Action, rows: u64, mut ticked: bool) -> bool
     needs { std.sys.Clock } {
+    if action == .Inspect { inspect_inputs(mut desk); return true }
     if action is .Scene(op) {
         if desk.work.active == .Editor { scene_action(mut desk, op) }
         return true
@@ -491,14 +511,14 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
     let canvas = surface(root, tiles, meter_bars(desk, area).len())
     let thumb_cache = ThumbCache {}
     let mode = ns("kCFRunLoopDefaultMode")
-    paint(root, canvas, [], tiles, desk.look)
+    paint(root, canvas, [], tiles, desk.look, Look {}, desk.spanish)
     paint_bars(canvas, meter_bars(desk, area))
     if !offscreen {
         AppKit.center(win)
         AppKit.show(win, .None)
         AppKit.activate(app, true)
     }
-    let menu = build_menu()
+    let menu = build_menu(desk.spanish)
     if !offscreen { AppKit.main_menu(app, menu.bar) }
     let traffic = Traffic { preview: Feed {}, program: Feed {} }
     let pictures = Spots { preview: no_box(), program: no_box() }
@@ -538,6 +558,7 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         for action in take_choices(menu) { actions.push(action) }
         let rows = panel_rows(area)
         let painted_page = desk.page
+        let inspection = desk.look.inspect
         let graphics_was_open = desk.graphics_open
         for action in actions {
             if consume_graphics(mut desk, action, graphics_was_open, linked, quit, mut changed) { continue }
@@ -561,7 +582,7 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
                     traffic.program.due = 0
                 },
                 other => {
-                    dispatch(mut desk, mut traffic, lanes, painted_command(mut desk, other, painted_page))
+                    dispatch(mut desk, mut traffic, lanes, painted_command(mut desk, other, painted_page, inspection))
                     changed = true
                 },
             }
@@ -585,7 +606,7 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
             dispatch(mut desk, mut traffic, lanes, follow_up(mut desk))
             changed = true
         }
-        let preview = expire(mut traffic.preview, canvas.preview, desk.preview_image, desk, now)
+        let preview = expire(mut traffic.preview, canvas.preview, desk.preview_image, desk, now, desk.look.inspect)
         let program = expire(mut traffic.program, canvas.program, desk.program_image, desk, now)
         if preview != desk.preview_image || program != desk.program_image { changed = true }
         desk.preview_image = preview
@@ -604,7 +625,7 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         if changed || current.w != area.w || current.h != area.h {
             area = current
             let next = layout(desk, area)
-            paint(root, canvas, tiles, next, desk.look, painted)
+            paint(root, canvas, tiles, next, desk.look, painted, desk.spanish)
             painted = desk.look
             tiles = move next
             paint_bars(canvas, meter_bars(desk, area))
@@ -617,13 +638,14 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
             preview: picture_box(monitor_box(desk.look, tiles[0].rect, false), traffic.preview.png, desk.preview_image),
             program: picture_box(monitor_box(desk.look, tiles[3].rect, true), traffic.program.png, desk.program_image),
         }
-        if boxes != pictures || desk.look != marked || !ticked {
+        paint_layer(mut desk, traffic, canvas, boxes)
+        if boxes != pictures || desk.look != marked || menu_needs_update(menu, desk, ticked) {
             pictures = boxes
             marked = desk.look
             let next_marks = look_marks(desk.look, pictures)
             paint_marks(canvas, marks, next_marks)
             marks = move next_marks
-            tick_menu(mut menu, desk.look, desk.work)
+            tick_menu(mut menu, desk)
             ticked = true
         }
         let over = if !traffic.veil.shown { no_box() } else if traffic.veil.program { pictures.program } else { pictures.preview }
@@ -643,7 +665,7 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
 }
 
 priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, picture: str,
-    devices: bool = false, storage: Option<str> = .None) -> Desk needs { AppKit, GraphicsLink, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { DesktopError } {
+    devices: bool = false, storage: Option<str> = .None, spanish: bool = false) -> Desk needs { AppKit, GraphicsLink, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { DesktopError } {
     if AppKit.main_thread() == 0 { fail DesktopError.MainThreadRequired }
     let pool = AppKit.pool()
     defer AppKit.drain(pool)
@@ -659,10 +681,11 @@ priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, p
         sources: source_lane(),
         status: std.sync.Channel.new<Job>(1), command: std.sync.Channel.new<Job>(1),
         preview: std.sync.Channel.new<Job>(1), program: std.sync.Channel.new<Job>(1),
+        guides: std.sync.Channel.new<Job>(1),
         audio: std.sync.Channel.new<Job>(1), devices: std.sync.Channel.new<freemix.protocol.WebAccessAction>(1),
         replies: std.sync.Channel.new<Reply>(8),
     }
-    let desk = Desk { admin: Admin { enabled: freemix.studio_admin.AdminLink.enabled(), open: devices } }
+    let desk = Desk { spanish, admin: Admin { enabled: freemix.studio_admin.AdminLink.enabled(), open: devices } }
     let file: Option<str> = if offscreen { .None } else { storage.clone() }
     restore_views(mut desk.work, file)
     let saved = true
@@ -675,6 +698,7 @@ priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, p
         let f = fork { admin_worker(lanes.devices, lanes.replies) }
         let g = fork { source_worker(endpoint, lanes.sources) }
         let h = fork { write_views(file, lanes.writer) }
+        let i = fork { worker(endpoint, lanes.guides, lanes.replies) }
         let done = drive(app, win, lanes, offscreen, trial, mut desk)
         if picture.len > 0 { saved = capture(win, picture) }
         if offscreen || AppKit.visible(win) || AppKit.minimized(win) { AppKit.close(win) }
@@ -682,6 +706,7 @@ priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, p
         lanes.command.close()
         lanes.preview.close()
         lanes.program.close()
+        lanes.guides.close()
         lanes.audio.close()
         lanes.devices.close()
         lanes.sources.jobs.close()
@@ -694,9 +719,10 @@ priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, p
         f.join_ok()
         g.join_ok()
         h.join_ok()
+        i.join_ok()
         done
     }
-    let Lanes { status, command, preview, program, audio, devices: device_jobs, replies, sources, writer } = move lanes
+    let Lanes { status, command, preview, program, guides, audio, devices: device_jobs, replies, sources, writer } = move lanes
     let stored = flush_views(mut desk.work, writer, file)
     release_writer(move writer)
     source_release(move sources)
@@ -704,6 +730,7 @@ priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, p
     std.sync.Channel.release(move command)
     std.sync.Channel.release(move preview)
     std.sync.Channel.release(move program)
+    std.sync.Channel.release(move guides)
     std.sync.Channel.release(move audio)
     std.sync.Channel.release(move device_jobs)
     std.sync.Channel.release(move replies)
@@ -715,10 +742,10 @@ priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, p
 
 /// Call on the process main thread, with a single-hop http.ClientFetch and PoolTasks.
 /// The caller owns transport policy, daemon lifetime and credentials.
-pub fn run(base: str, token: Option<str>, width: u64, height: u64, devices: bool = false, storage: Option<str> = .None)
+pub fn run(base: str, token: Option<str>, width: u64, height: u64, devices: bool = false, storage: Option<str> = .None, spanish: bool = false)
     needs { AppKit, GraphicsLink, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { DesktopError } {
     if std.os.target() is .MacOs {
-        let _ = session(Endpoint { base: base.clone(), token: token.clone() }, Size { w: width.to_f64(), h: height.to_f64() }, false, Trial {}, "", devices, storage)?
+        let _ = session(Endpoint { base: base.clone(), token: token.clone() }, Size { w: width.to_f64(), h: height.to_f64() }, false, Trial {}, "", devices, storage, spanish)?
     } else {
         fail DesktopError.Unsupported
     }
@@ -726,12 +753,12 @@ pub fn run(base: str, token: Option<str>, width: u64, height: u64, devices: bool
 
 /// Connect offscreen, write the operator window as a PNG and return. Sends no command.
 /// If the daemon does not go live in time, the offline window is still written.
-pub fn snapshot(base: str, token: Option<str>, path: str, width: u64, height: u64, devices: bool = false)
+pub fn snapshot(base: str, token: Option<str>, path: str, width: u64, height: u64, devices: bool = false, spanish: bool = false)
     needs { AppKit, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { DesktopError } {
     if std.os.target() is .MacOs {
         let size = Size { w: width.to_f64(), h: height.to_f64() }
         provide { GraphicsLink.Off } {
-            let _ = session(Endpoint { base: base.clone(), token: token.clone() }, size, true, Trial {}, path, devices)?
+            let _ = session(Endpoint { base: base.clone(), token: token.clone() }, size, true, Trial {}, path, devices, .None, spanish)?
         }
     } else {
         fail DesktopError.Unsupported

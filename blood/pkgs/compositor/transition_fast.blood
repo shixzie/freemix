@@ -37,66 +37,24 @@ pub fn execute_transition_fast(
 /// of `width` by `height`, and the plan is one that goes `by_rows`.
 pub fn transition_band(plan: TransitionPlan, from: [u8], to: [u8], width: u64, height: u64, row: u64, mut band: [u8]) {
     let line = width * 4
-    let (n, d) = (plan.numerator, plan.denominator)
-    // Which source pixel each column of a zoom shows; the same for every row.
-    let cols: Vec<u64> = []
-    if plan.kind is .Zoom { for x in 0..width * n / d { cols.push(x * width / (width * n / d) * 4) } }
-    for k in 0..band.len() / line {
-        let y = row + k
-        let at = y * line
-        transition_line(plan.kind, from, to, from[at..at + line], to[at..at + line], width, height, y, n, d, cols, mut band[k * line..(k + 1) * line])
+    if plan.kind is .Fade | .AlphaFade {
+        let start = row * line
+        let end = start + band.len()
+        mix_row(from[start..end], to[start..end], plan.numerator, plan.denominator, mut band)
+        return
     }
-}
-
-/// `left` bytes of one picture, then the rest of the other.
-@inline(always) @budget(max_heap_allocs: 0)
-priv fn put_two(first: [u8], second: [u8], mut out: [u8]) {
-    let split = first.len()
-    let end = out.len()
-    let _ = std.slice.copy_bytes(mut out[0..split], first)
-    let _ = std.slice.copy_bytes(mut out[split..end], second)
-}
-
-@budget(max_heap_allocs: 0)
-priv fn transition_line(
-    kind: TransitionKind, from: [u8], to: [u8], a: [u8], b: [u8], width: u64, height: u64, y: u64, n: u64, d: u64, cols: [u64], mut out: [u8],
-) {
-    let line = width * 4
-    let across = width * n / d * 4
-    let down = height * n / d
-    match kind {
-        .Fade | .AlphaFade => mix_row(a, b, n, d, mut out)
-        .Wipe { direction, .. } => match direction {
-            .LeftToRight => put_two(b[0..across], a[across..line], mut out)
-            .RightToLeft => put_two(a[0..line - across], b[line - across..line], mut out)
-            .TopToBottom => { let _ = std.slice.copy_bytes(mut out, if y < down { b } else { a }) }
-            .BottomToTop => { let _ = std.slice.copy_bytes(mut out, if y >= height - down { b } else { a }) }
-        }
-        .Slide { direction } => match direction {
-            .LeftToRight => put_two(a[across..line], b[0..across], mut out)
-            .RightToLeft => put_two(b[line - across..line], a[0..line - across], mut out)
-            .TopToBottom => {
-                let _ = std.slice.copy_bytes(mut out, if y + down < height { from[(y + down) * line..(y + down + 1) * line] } else { to[(y + down - height) * line..(y + down - height + 1) * line] })
+    let rows = transition_rows(plan, width, height)
+    let at = 0u64
+    for y in row..row + band.len() / line {
+        for piece in row_runs(rows, y) {
+            if piece.count == 0 { continue }
+            let end = at + piece.count
+            match piece.plane {
+                .Outgoing => { let _ = std.slice.copy_bytes(mut band[at..end], from[piece.at..piece.at + piece.count]) }
+                .Incoming => { let _ = std.slice.copy_bytes(mut band[at..end], to[piece.at..piece.at + piece.count]) }
+                .Zoom => pick_pixels(to[piece.at..piece.at + line], rows.columns, mut band[at..end])
             }
-            .BottomToTop => {
-                let _ = std.slice.copy_bytes(mut out, if y >= down { from[(y - down) * line..(y - down + 1) * line] } else { to[(height - down + y) * line..(height - down + y + 1) * line] })
-            }
-        }
-        .Merge => {
-            let half = width / 2
-            let left = half * n / d
-            let right = (width - half) * n / d
-            put_two(b[(half - left) * 4..half * 4], a[left * 4..line], mut out)
-            let _ = std.slice.copy_bytes(mut out[(width - right) * 4..line], b[half * 4..(half + right) * 4])
-        }
-        _ => {
-            let _ = std.slice.copy_bytes(mut out, a)
-            let zw = cols.len()
-            let top = (height - down) / 2
-            if zw == 0 || down == 0 || y < top || y >= top + down { return }
-            let sy = (y - top) * height / down * line
-            let left = (width - zw) / 2 * 4
-            pick_pixels(to[sy..sy + line], cols, mut out[left..left + zw * 4])
+            at = end
         }
     }
 }

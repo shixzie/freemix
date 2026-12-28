@@ -161,6 +161,7 @@ priv fn read_job(
     let order = freemix.video.float_byte_order(format.pixel)
     ReadJob {
         options: run.options, area: r, width, height, range, signal, curve: source_curve(run.options, format.color.transfer), order
+        columns: if order.is_some() && r.width != width { pick_columns(r, width, 0, width) } else { [] }
         table: if order is .Some(_) { signal.code_table(freemix.video.float_code_levels(range)) } else { [] }
         deep: if format.pixel is .P010 | .P210 {
             // Other siting is rare, and read the general way.
@@ -196,25 +197,19 @@ priv fn float_resized(
 priv fn float_to_signal(run: FloatRun, mut p: freemix.compositor.FloatPicture) needs { Bands } { let _ = Bands.rows(mut p.data, p.width, .ToSignal(run.signal)) }
 priv fn float_to_light(run: FloatRun, mut p: freemix.compositor.FloatPicture) needs { Bands } { let _ = Bands.rows(mut p.data, p.width, .ToLight(run.signal)) }
 
-priv fn float_provided(sources: [freemix.render.SourceFrame], id: freemix.types.InputId) -> Option<u64> fails { VideoError } {
-    let found: Option<u64> = .None
-    for i in 0..sources.len() {
-        if sources[i].input != id.value { continue }
-        if found is .Some(_) { fail VideoError.DuplicateFrame(id.value) }
-        found = .Some(i)
-        let d = sources[i].frame.format.dims
-        if !valid_size(d.width, d.height) || (try freemix.video.float_check(sources[i].frame)).is_err() {
-            fail VideoError.InvalidFrame(id.value)
-        }
-    }
-    found
-}
-
 priv fn float_graded(
     mut cache: Cache, run: FloatRun, show: freemix.engine.ShowState, scope: u8, owner: u64,
     source: freemix.model.GradeSource, move p: freemix.compositor.FloatPicture,
 ) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
-    let spec = freemix.render.GradeSpec.new(resolve_grade(show.grading, source)?, 0)
+    let grade = resolve_grade(show.grading, source)?
+    float_apply_grade(mut cache, run, show, scope, owner, grade, move p)?
+}
+
+priv fn float_apply_grade(
+    mut cache: Cache, run: FloatRun, show: freemix.engine.ShowState, scope: u8, owner: u64,
+    values: freemix.color.Grade, move p: freemix.compositor.FloatPicture,
+) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
+    let spec = freemix.render.GradeSpec.new(values, 0)
     if spec.is_identity() { return move p }
     if spec.grade.depth.is_some() {
         cache.luts.grade_working(show.grading, spec.grade, run.signal, mut p)?
@@ -239,13 +234,8 @@ priv fn float_layer_grade(
     mut cache: Cache, run: FloatRun, show: freemix.engine.ShowState, scene: freemix.types.SceneId, layer: freemix.types.LayerId,
     move p: freemix.compositor.FloatPicture, now: Option<Canvas> = .None,
 ) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
-    for item in show.grading.layers {
-        if item.target.scene == scene && item.target.layer == layer {
-            let source = if now is .Some(c) { keyed_layer_grade(c, show, scene, layer, item.source)? } else { item.source }
-            return float_graded(mut cache, run, show, 2, scene.value.wrapping_mul(0x9e37_79b9u64) ^ layer.value, source, move p)?
-        }
-    }
-    move p
+    let .Some(own) = asked_grade(cache.mixes.opacity, show, scene, layer, now)? else { return move p }
+    float_apply_grade(mut cache, run, show, 2, own.owner, own.grade, move p)?
 }
 
 priv fn float_alias(
@@ -254,7 +244,7 @@ priv fn float_alias(
 ) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
     let crop = alias_crop(c, row)?
     let id = show.inputs[source].id
-    if float_provided(sources, id)? is .Some(i) {
+    if provided_index(sources, id)? is .Some(i) {
         return float_decode(run, sources[i].frame, alias_region(c, crop, sources[i].frame.format.dims), c.width, c.height, false)?
     }
     let direct = c
@@ -324,7 +314,7 @@ priv fn float_source(
     let raw = if bus_feed(row) is .Some(feed) {
         if c.clip_local { local.frame = c.tick }
         bus_light(run, cache.mixes.buses, local, feed)?
-    } else if float_provided(sources, id)? is .Some(i) {
+    } else if provided_index(sources, id)? is .Some(i) {
         if !c.shared { return float_clip_graded(mut cache, run, c, show, id, sources[i].frame)? }
         float_decode(run, sources[i].frame, .None, c.width, c.height, false)?
     } else if cache.providers.contains(id) && !(row.source is .Title && show.title_index(id).is_some()) {
@@ -360,28 +350,9 @@ priv fn float_prepared(
     let first = LookPass { from_light: true, mask: mask_rect(area, layer), signal: run.signal }
     let matte: Vec<f32> = []
     if layer.key is .Some(key) {
-        try { key.validate()? } catch { _ => fail VideoError.InvalidLayer(layer.id.value) }
-        let r = key.refinement()
-        let choke = radius(c, (if r.choke < 0 { 0i32 - r.choke } else { r.choke }).to_u64()).to_i64()
-        let refinement = freemix.compositor.MatteRefinement {
-            clip_black: r.clip_black, clip_white: r.clip_white,
-            choke: if r.choke < 0 { 0i64 - choke } else { choke },
-            edge_softness: radius(c, r.edge_softness.to_u64()),
-            despill: match r.despill {
-                .Off => .Off
-                .Green { strength } => .Green(strength)
-                .Blue { strength } => .Blue(strength)
-            }
-        }
+        let (spec, refinement) = layer_key(c, key, layer.id)?
         first.refinement = refinement
-        // A matte that is choked or softened, or another input's, needs all its lines before it can be used.
-        let shaped = refinement.choke != 0 || refinement.edge_softness > 0
-        let spec: freemix.compositor.KeySpec = match key {
-            .Chroma(k) => .Chroma(freemix.compositor.ChromaKey.new(
-                freemix.compositor.Rgba8.new(k.red, k.green, k.blue, 255), k.similarity, k.smoothness, k.spill))
-            .Luma(k) => .Luma(freemix.compositor.LumaKey.new(k.low, k.softness, k.invert).with_high(k.high))
-            .Fill(k) => .Luma(freemix.compositor.LumaKey.new(k.low, k.softness, k.invert).with_high(k.high))
-        }
+        let shaped = refinement.spatial()
         if spec is .Chroma(_) { first.spill = .Some(spec) }
         if key is .Fill(k) {
             run.held += 1
@@ -392,8 +363,12 @@ priv fn float_prepared(
             let _ = Bands.samples(mut matte, w, .Matte { from: picture, key: spec, alpha: k.channel == .Alpha, clips: refinement, light: .Some(run.signal) })
             float_done(move picture)
         } else if shaped {
+            // Both the matte and the following effects need the straight
+            // signal. Keep it in the owned picture through both stages.
+            float_to_signal(run, mut p)
+            first.from_light = false
             matte = Bands.take(w * h)
-            let _ = Bands.samples(mut matte, w, .Matte { from: p, key: spec, alpha: false, clips: refinement, light: .Some(run.signal) })
+            let _ = Bands.samples(mut matte, w, .Matte { from: p, key: spec, alpha: false, clips: refinement, light: .None })
         } else { first.key = .Some(spec) }
         if shaped { matte = refined_plane(move matte, w, h, refinement) }
     }
@@ -416,6 +391,21 @@ priv fn float_paint(
     let _ = Bands.rows(mut out.data, c.width, .Paint { layer, from: p, gain, height: c.height })
 }
 
+/// A nearest sample from an untouched, canvas-sized input is the same
+/// before or after decoding. A picture-in-picture should need only its
+/// own pixels in light. Keep the usual graph and allocation checks.
+priv fn float_tile(
+    mut cache: Cache, run: FloatRun, c: Canvas, show: freemix.engine.ShowState,
+    sources: [freemix.render.SourceFrame], input: freemix.types.InputId, spec: freemix.compositor.LayerSpec, depth: u64,
+) -> Option<freemix.compositor.FloatPicture> needs { Bands } fails { VideoError } {
+    let (w, h) = (spec.scale_width, spec.scale_height)
+    if !plain_spec(spec) || !valid_size(w, h) || w * h >= c.width * c.height { return .None }
+    let .Some(i) = original_frame(c, show, sources, input)? else { return .None }
+    visit(mut cache, depth)?
+    float_room(run, c)?
+    .Some(float_decode(run, sources[i].frame, spec.crop, w, h, false)?)
+}
+
 /// `scene_frame` in light. Layers are painted as they are read, so a scene
 /// holds one canvas and one layer, not all of them.
 priv fn float_scene(
@@ -433,10 +423,9 @@ priv fn float_scene(
     let out: Option<freemix.compositor.FloatPicture> = .None
     let at: Option<freemix.animation.ClipPosition> =
         if show.scenes[index].animation.tracks.is_empty() { .None } else { .Some(timeline_position(c)) }
-    for n in draw_order(show.scenes[index].layers) {
+    for n in draw_order(cache.mixes.opacity, c, show, show.scenes[index]) {
         if !show.scenes[index].layers[n].enabled { continue }
-        let area = layer_area(c, show, show.scenes[index].layers[n])?
-        let .Some(layer) = frame_layer(cache.mixes.opacity, area, show, show.scenes[index], show.scenes[index].layers[n], at)? else { continue }
+        let .Some((layer, area)) = frame_layer(cache.mixes.opacity, c, show, show.scenes[index], show.scenes[index].layers[n], at)? else { continue }
         if title_light(mut cache, run, c, show, sources, id, layer)? is .Some(title) {
             let spec = layer_spec(c, 0, layer)
             let below = if out.take() is .Some(drawn) { move drawn } else {
@@ -451,17 +440,22 @@ priv fn float_scene(
             continue
         }
         run.held += 1
-        let p = match layer.source {
-            .Input { id: input } => float_source(mut cache, mut run, c, show, project, sources, input, depth + 1)?
-            .Scene { id: child } => float_scene(mut cache, mut run, c, show, project, sources, child, depth + 1)?
-        }
         let spec = layer_spec(c, 0, layer)
-        if layer.key is .None && layer.matte is .None && layer.effects.is_empty() {
+        let plain = layer.key.is_none() && layer.matte.is_none() && layer.effects.is_empty()
+        if plain {
             spec.crop = crop_rect(area, layer)?
             spec.mask = mask_rect(area, layer)
-        } else {
-            p = float_prepared(mut cache, mut run, c, show, project, sources, layer, move p, depth)?
         }
+        let p = match layer.source {
+            .Input { id: input } => {
+                if plain && float_tile(mut cache, run, c, show, sources, input, spec, depth + 1)? is .Some(tile) {
+                    spec.crop = .None
+                    move tile
+                } else { float_source(mut cache, mut run, c, show, project, sources, input, depth + 1)? }
+            }
+            .Scene { id: child } => float_scene(mut cache, mut run, c, show, project, sources, child, depth + 1)?
+        }
+        if !plain { p = float_prepared(mut cache, mut run, c, show, project, sources, layer, move p, depth)? }
         run.held -= 1
         p = float_layer_grade(mut cache, run, show, id, layer.id, move p, .Some(c))?
         let gain = layer.opacity.to_f32() / 255.0
@@ -478,15 +472,23 @@ priv fn float_scene(
         }
         if wraps && layer.key is .Some(key) {
             let r = key.refinement()
-            let placed = float_solid(run, c, 0, 0, 0, 0)?
-            float_paint(c, mut placed, spec, p, 1.0)?
+            // The source itself is the placed picture for an identity
+            // transform. Keep the old canvas immutable for all 25 taps.
+            let placed = if freemix.compositor.float_covers(spec, p, c.width, c.height) { move p } else {
+                let image = float_solid(run, c, 0, 0, 0, 0)?
+                float_paint(c, mut image, spec, p, 1.0)?
+                float_done(move p)
+                move image
+            }
             let reach = std.num.max(1u64, radius(c, r.light_wrap_width.to_u64()))
-            let wrapped = float_blank(c.width, c.height)
-            let _ = Bands.rows(mut wrapped.data, c.width, .Wrap { placed, background: below, amount: r.light_wrap.to_f32() / 255.0, reach })
-            float_paint(c, mut below, full_layer(c), wrapped, gain)?
-            float_done(move wrapped)
+            let composite = float_blank(c.width, c.height)
+            let _ = Bands.rows(mut composite.data, c.width, .Wrap { placed, background: below, amount: r.light_wrap.to_f32() / 255.0, reach, gain })
             float_done(move placed)
-        } else { float_paint(c, mut below, spec, p, gain)? }
+            float_done(move below)
+            out = .Some(move composite)
+            continue
+        }
+        float_paint(c, mut below, spec, p, gain)?
         float_done(move p)
         out = .Some(move below)
     }

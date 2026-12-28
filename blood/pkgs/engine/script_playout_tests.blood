@@ -86,6 +86,31 @@ test "script playout: stopped, unknown and ungranted runs do nothing, and runs s
     assert ok(show, .StopScript { runs: [] }).show.script_runs.is_empty()
 }
 
+test "script try: a rejected stinger restores Preview before the fallback and costs a frame action" {
+    // Taking the Stinger selects 3 before it discovers the missing slot.
+    let (show, grants) = sp_show(["let ok = try stinger 1, 12, 3\nif not ok and preview == 2\ncut\nend\n"])
+    assert plan_script_part(show, grants, 1, 11, MAX_SCRIPT_ACTIONS_PER_TICK - 1) == .Later
+    let part = sp_part(show, grants, 1, 12)
+    assert part.next == .Done && part.refused.is_none() && part.handled is .Some(row) && row.code == .Conflict && row.after == 0
+    assert part.actions == [.Take { input: .None, effect: .Cut, frames: 0 }]
+    assert show.current_preview() == .Some(input2()) && sp_commit(show, part).current_program() == .Some(input2())
+}
+
+test "script try: invalid or missing targets, budgets and plain refusals still drop the whole part" {
+    let sources = ["let ok = try cut 99", "let ok = try transition fade, 0, 4", "let ok = try stinger 0, 10, 4",
+        "let ok = try page_next 1", "stinger 1, 10, 4"]
+    for line in sources {
+        let (show, grants) = sp_show(["cut 3\n${line}\ncut 2\n"])
+        let part = sp_part(show, grants, 1, 11)
+        assert part.next == .Fault { detail: "script_failed:refused:2:1" }
+        assert part.actions.is_empty() && part.dropped.len() == 1 && part.handled.is_none() && part.refused.is_some()
+        assert sp_commit(show, part).current_program() == .Some(input1())
+    }
+    let (show, grants) = sp_show(["repeat 64\nmute 1\nend\nlet ok = try cut 2\n"])
+    let full = sp_part(show, grants, 1, 11)
+    assert full.actions.is_empty() && full.handled.is_none() && full.next == .Fault { detail: "script_failed:actions:4:1" }
+}
+
 test "script playout: clock values are nanoseconds" {
     let set = freemix.script.ScriptAction.Clock { name: "show", operation: .Set(90_000_000_000) }
     assert script_action_to_command(ShowState.demo(), set, 0) is .Ok(.ControlClock { operation: .Set { value_ms }, .. }) && value_ms == 90_000

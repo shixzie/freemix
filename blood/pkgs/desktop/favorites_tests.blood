@@ -1,0 +1,349 @@
+namespace freemix.desktop
+
+priv fn hit_center(tiles: Vec<Tile>, expected: Action) -> Action {
+    for item in tiles {
+        if item.action == expected {
+            let r = item.rect
+            return hit(tiles, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 })
+        }
+    }
+    .Idle
+}
+
+// Exercise the actual Switcher menu and NSTextField accessibility label, and
+// send native mouse events through the same hit test as a visible window.
+priv fn favorite_window_test() needs { AppKit } fails { DesktopError } {
+    let pool = AppKit.pool()
+    defer AppKit.drain(pool)
+    let win = make_window(Size { w: 800.0, h: 560.0 })?
+    defer AppKit.release(win)
+    defer AppKit.close(win)
+    let root = AppKit.content(win)
+    let desk = online(8)
+    desk.status = .Some(favorite_bank())
+    let menu = build_menu()
+    tick_menu(mut menu, desk)
+    let .Some(holder) = AppKit.item_at(menu.bar, 1) else { fail DesktopError.DiagnosticFailed }
+    let .Some(switcher) = AppKit.submenu_of(holder) else { fail DesktopError.DiagnosticFailed }
+    let index = 0i64
+    for entry in menu.entries {
+        if entry.menu != "Switcher" { continue }
+        if entry.action == .TransitionStyle(21) { AppKit.choose(switcher, index); break }
+        index += 1
+    }
+    let choices = take_choices(menu)
+    assert choices == [Action.TransitionStyle(21)].to_vec()
+    assert workspace_action(mut desk, choices[0])
+    let area = AppKit.bounds(root)
+    let tiles = layout(desk, area)
+    let canvas = surface(root, tiles, meter_bars(desk, area).len())
+    paint(root, canvas, [], tiles, desk.look)
+    let assign = Action.Favorite(.Assign(.Switcher, true))
+    let save = Action.Favorite(.Press { station: .Switcher, slot: 2, shown: DEFAULT_FAVORITES[2], store: true })
+    for action in [assign, save] {
+        let pressed = false
+        for item in tiles {
+            if item.action != action { continue }
+            let point = Point { x: item.rect.x + item.rect.w / 2.0, y: item.rect.y + item.rect.h / 2.0 }
+            let .Some(mouse) = AppKit.click(AppKit.event_class(), 1, point, 0, 0.0, AppKit.number(win), .None, 1, 1, 1.0)
+                else { fail DesktopError.DiagnosticFailed }
+            pressed = workspace_action(mut desk, event_action(win, mouse, tiles))
+        }
+        assert pressed
+        let next = layout(desk, area)
+        paint(root, canvas, tiles, next, desk.look)
+        tiles = move next
+    }
+    tick_menu(mut menu, desk)
+    assert menu.entries.any { entry => entry.title == "Select Favorite 3 · STINGER 8, 500 ms · Ready · input 44" }
+    let named = false
+    for i in 0..tiles.len() {
+        if tiles[i].action is .Favorite(.Press { slot: 2, store: false, .. }) {
+            let .Some(text) = AppKit.ax_label_of(canvas.cells[i].back) else { fail DesktopError.DiagnosticFailed }
+            named = AppKit.equal(text, ns("Favorite 3, STINGER 8, 500 ms, selected"))
+        }
+    }
+    assert named && desk.pending.is_none() && !AppKit.visible(win)
+    monitor_window_test(root, canvas, tiles)?
+}
+
+test "transition favorites: four visible buttons assign and select without taking Preview" {
+    for width in [800.0f64, 901.5, 1180.0, 1920.0] {
+        let area = box_at(0.0, 0.0, width, 560.0)
+        let desk = online(8)
+        let durations = [250u32, 500, 1000, 2000]
+        for i in 0..4 {
+            let style = 9 + i
+            assert workspace_action(mut desk, .TransitionStyle(style))
+            assert workspace_action(mut desk, .SetDuration(durations[i]))
+            let normal = layout(desk, area)
+            assert workspace_action(mut desk, hit_center(normal, .Favorite(.Assign(.Switcher, true))))
+            let editing = layout(desk, area)
+            assert editing.len() == normal.len()
+            let save = Action.Favorite(.Press { station: .Switcher, slot: i, shown: DEFAULT_FAVORITES[i], store: true })
+            assert workspace_action(mut desk, hit_center(editing, save))
+            assert !desk.work.assigning && desk.work.favorites[i] == Favorite { style, ms: durations[i] }
+        }
+        let tiles = layout(desk, area)
+        for i in 0..4 {
+            let value = desk.work.favorites[i]
+            let recall = Action.Favorite(.Press { station: .Switcher, slot: i, shown: value, store: false })
+            assert workspace_action(mut desk, hit_center(tiles, recall))
+            assert desk.style == 9 + i && desk.speed == durations[i]
+            assert tiles.any { item => item.action == recall && item.rect.w > 48.0 && item.rect.h == 28.0
+                && item.subtitle == "${durations[i]} ms" && speak(item).contains(style_label(9 + i)) && item.hint.contains("AUTO or F") && !item.hint.contains(" / ") }
+        }
+        assert desk.pending.is_none() && desk.follow.is_none() && desk.receipt.is_none()
+        assert next_command(mut desk, hit_center(tiles, .Mix)) == .Some(.Mix(Favorite { style: 12, ms: 2000 }, 73))
+    }
+}
+
+test "transition favorites: every menu style and tapped duration reaches AUTO on the existing HTTP route" {
+    let names = ["fade", "wipe", "slide", "zoom", "cube", "merge", "vertical_wipe", "vertical_slide",
+        "fly", "fly_rotate", "cube_zoom", "cross_zoom", "alpha_fade"]
+    let items = entries()
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        http.ClientStubCtrl.on_json(.Post, "/api/switch/transition", 200, ack(74))
+        let desk = online(8)
+        assert workspace_action(mut desk, .Workspace(.Vj))
+        assert workspace_action(mut desk, .TapTempo)
+        desk.now += 417 * MS
+        assert workspace_action(mut desk, .TapTempo) && workspace_action(mut desk, .UseBeat)
+        assert desk.speed == 417
+        assert STYLES.len() == names.len() + 9
+        for i in 0..names.len() {
+            let slot = i % 4
+            let save = Action.Favorite(.Menu { slot, store: true })
+            let recall = Action.Favorite(.Menu { slot, store: false })
+            let title = std.text.ascii_upper_str(names[i].replace("_", " "))
+            assert items.any { item => item.action == .TransitionStyle(i) && item.title.contains(title) }
+            assert items.any { item => item.action == save && action_hint(item.action).contains(" / ") }
+            assert items.any { item => item.action == recall && action_hint(item.action).contains(" / ") }
+            assert desk.style == i && workspace_action(mut desk, save)
+            assert next_command(mut desk, .Style).is_none() && desk.style == (i + 1) % names.len()
+            assert next_command(mut desk, .Speed).is_none() && desk.speed == 250
+            assert workspace_action(mut desk, recall) && http.ClientStubCtrl.requests().len() == i
+            let .Some(command) = next_command(mut desk, shortcut(3, 0, false)) else { assert false; return }
+            assert command == .Mix(Favorite { style: i, ms: 417 }, 73)
+            assert issue(test_endpoint(), command)? == .Some(74)
+            let requests = http.ClientStubCtrl.requests()
+            assert requests.len() == i + 1
+            assert requests[i].body == http.ClientBody.Json { data: std.json.encode(freemix.api.ApiTransitionRequest {
+                kind: names[i].clone(), duration_ms: .Some(417), expected_revision: .Some(73),
+            }) }
+            desk.pending = .None
+            let _ = next_command(mut desk, .Style)
+        }
+        assert desk.style == 0
+        assert work_tool(desk, 6, no_box()).action == .TapTempo && work_tool(desk, 7, no_box()).action == .UseBeat
+    }
+}
+
+test "transition favorites: a queued AUTO retains its selection, and stale clicks cannot overwrite a preset" {
+    let desk = online(8)
+    let assign = Action.Favorite(.Assign(.Switcher, true))
+    let save = Action.Favorite(.Press { station: .Switcher, slot: 0, shown: DEFAULT_FAVORITES[0], store: true })
+    let use = Action.Favorite(.Press { station: .Switcher, slot: 0, shown: DEFAULT_FAVORITES[0], store: false })
+    assert workspace_action(mut desk, .TransitionStyle(7))
+    assert workspace_action(mut desk, assign)
+    assert workspace_action(mut desk, .Workspace(.Vj))
+    assert workspace_action(mut desk, save) && workspace_action(mut desk, use)
+    assert desk.style == 7 && desk.work.favorites == DEFAULT_FAVORITES && !desk.work.assigning
+    assert workspace_action(mut desk, .Workspace(.Switcher))
+    assert workspace_action(mut desk, assign)
+    assert workspace_action(mut desk, .Favorite(.Assign(.Switcher, false)))
+    assert workspace_action(mut desk, save) && desk.work.favorites == DEFAULT_FAVORITES
+    assert workspace_action(mut desk, assign) && workspace_action(mut desk, save)
+    assert workspace_action(mut desk, .TransitionStyle(12)) && workspace_action(mut desk, use)
+    assert desk.style == 12 && desk.work.favorites[0].style == 7
+    assert workspace_action(mut desk, .SetDuration(1000)) && workspace_action(mut desk, .StoreView)
+    assert next_command(mut desk, .Select(3)) == .Some(.Preview(44))
+    assert next_command(mut desk, .Mix).is_none()
+    for action in [assign, save, use, .Favorite(.Menu { slot: 1, store: true }), .Favorite(.Menu { slot: 3, store: false }),
+        .DefaultView, .RecallView, .Workspace(.Vj), .Workspace(.Switcher)] {
+        assert workspace_action(mut desk, action) && desk.follow == .Some(.Mix)
+        assert desk.style == 12 && desk.speed == 1000
+    }
+    assert desk.work.favorites[1] == DEFAULT_FAVORITES[1] && desk.work.favorites[0].style == 7
+    settle_preview(mut desk, 44, fixture(8))
+    assert follow_up(mut desk) == .Some(.Mix(Favorite { style: 12, ms: 1000 }, 74))
+}
+
+test "transition favorites: saved tabs survive a restart and recall never changes an armed transition" {
+    provide { std.sys.MemFs } {
+        let desk = online(8)
+        let writer = view_writer()
+        defer release_writer(move writer)
+        restore_views(mut desk.work, .Some(WST_PATH))
+        for station in [Station.Switcher, .Vj, .Mapping, .Color] {
+            assert workspace_action(mut desk, .Workspace(station))
+            assert desk.work.favorites == DEFAULT_FAVORITES
+            for i in 0..4 {
+                assert workspace_action(mut desk, .TransitionStyle(station_index(station) + i + 4))
+                assert workspace_action(mut desk, .Favorite(.Menu { slot: i, store: true }))
+                let _ = next_command(mut desk, .Speed)
+            }
+            assert workspace_action(mut desk, .StoreView) && workspace_action(mut desk, .DefaultView)
+            assert desk.work.favorites == DEFAULT_FAVORITES
+        }
+        assert flush_views(mut desk.work, writer, .Some(WST_PATH))
+        let text = std.sys.Fs.read_text(WST_PATH)?
+        assert text.contains("\"favorites\":[{\"kind\":\"cube\",\"duration_ms\":500}") && !text.contains("assigning")
+        let fresh = online(8)
+        restore_views(mut fresh.work, .Some(WST_PATH))
+        for station in [Station.Switcher, .Vj, .Mapping, .Color] {
+            assert workspace_action(mut fresh, .Workspace(station)) && fresh.work.favorites == DEFAULT_FAVORITES
+            assert workspace_action(mut fresh, .RecallView)
+            assert fresh.style == 0 && fresh.speed == 500 && fresh.pending.is_none()
+            let durations = [500u32, 1000, 2000, 250]
+            for i in 0..4 {
+                assert fresh.work.favorites[i] == Favorite { style: station_index(station) + i + 4, ms: durations[i] }
+            }
+        }
+    }
+}
+
+test "transition favorites: malformed slot counts, styles and durations never overwrite a saved view" {
+    let good = wst_text()
+    let first = "{\"kind\":\"fade\",\"duration_ms\":500},"
+    let bad = [
+        good.replace(first, ""), good.replace(first, "${first}${first}"),
+        good.replace("\"fade\"", "\"cut\""), good.replace("\"wipe\"", "\"bogus\""),
+        good.replace("\"fade\"", "\"stinger_9\""), good.replace("\"wipe\"", "\"stinger_01\""),
+        good.replace("\"duration_ms\":500", "\"duration_ms\":249"),
+        good.replace("\"duration_ms\":250", "\"duration_ms\":2001"),
+        good.replace("\"duration_ms\":250", "\"duration_ms\":0"),
+        good.replace("\"kind\":\"zoom\"", "\"kind\":\"zoom\",\"extra\":true"),
+    ]
+    provide { std.sys.MemFs } {
+        for text in bad {
+            assert text != good
+            wst_put(text)?
+            assert workspaces_read(WST_PATH).is_err()
+            assert workspaces_save(WST_PATH, WorkspaceSave { station: .Color, preset: wst_preset(1) }).is_err()
+            assert std.sys.Fs.read_text(WST_PATH)? == text
+        }
+        wst_put(good)?
+        let preset = wst_preset(1)
+        preset.favorites[0].style = std.u64.MAX
+        assert workspaces_save(WST_PATH, WorkspaceSave { station: .Color, preset }).is_err()
+        assert std.sys.Fs.read_text(WST_PATH)? == good
+    }
+}
+
+priv fn favorite_bank() -> freemix.api.ApiStatusView {
+    let status = fixture(8)
+    status.main_mix_busy = .Some(false)
+    for i in 1..=8 {
+        status.stingers.push(freemix.protocol.StingerStatus {
+            slot: freemix.protocol.WireStingerSlotId { number: i.to_u8() },
+            media_input: freemix.protocol.WireInputId { value: 44 },
+            preload: true, readiness: .Ready, cut_point_frames: 15,
+            audio_policy: .Muted, missing_media_fallback: .Cut,
+        })
+    }
+    status
+}
+
+test "transition favorites: Cut and eight Stingers persist by slot and take with a guarded revision" {
+    let desk = online(8)
+    let status = favorite_bank()
+    desk.status = .Some(status.clone())
+    let save = Action.Favorite(.Menu { slot: 3, store: true })
+    let recall = Action.Favorite(.Menu { slot: 3, store: false })
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        http.ClientStubCtrl.on_json(.Post, "/api/switch/cut", 200, ack(74))
+        http.ClientStubCtrl.on_json(.Post, "/api/switch/transition", 200, ack(74))
+        for i in 0..=8 {
+            assert workspace_action(mut desk, .TransitionStyle(13 + i)) && workspace_action(mut desk, save)
+            assert workspace_action(mut desk, .StoreView)
+            let json = workspaces_encode(desk.work.saved)
+            let name = if i == 0 { "cut" } else { "stinger_${i}" }
+            assert json.contains("\"kind\":\"${name}\"") && !json.contains("media_input")
+            let .Ok(saved) = workspaces_decode(std.bytes.of_str(json).view_of()) else { assert false; return }
+            desk.work.saved = move saved
+            assert workspace_action(mut desk, .DefaultView) && workspace_action(mut desk, .TransitionStyle(0))
+            assert workspace_action(mut desk, .RecallView) && desk.style == 0 && desk.armed_stinger.is_none()
+            assert workspace_action(mut desk, recall) && http.ClientStubCtrl.requests().len() == i
+            assert desk.work.favorites[3] == current_favorite(desk)
+            let expected = if i == 0 { Command.Cut(73) } else { Command.Mix(Favorite { style: 13 + i, ms: 500 }, 73) }
+            let tiles = layout(desk, box_at(0.0, 0.0, 800.0, 560.0))
+            assert tiles.any { item => item.action == .Mix && speak(item).contains(style_label(desk.style)) }
+            assert next_command(mut desk, hit_center(tiles, .Mix)) == .Some(expected)
+            assert issue(test_endpoint(), expected)? == .Some(74)
+            let requests = http.ClientStubCtrl.requests()
+            let body = if i == 0 {
+                std.json.encode(freemix.api.ApiCutRequest { expected_revision: .Some(73) })
+            } else {
+                std.json.encode(freemix.api.ApiTransitionRequest { kind: name.clone(), duration_ms: .Some(500), expected_revision: .Some(73) })
+            }
+            assert requests.len() == i + 1 && requests[i].body == http.ClientBody.Json { data: body }
+            desk.pending = .None
+        }
+    }
+}
+
+test "transition favorites: skip unavailable Stingers and block missing, changed, short or busy takes" {
+    let desk = online(8)
+    let status = favorite_bank()
+    status.stingers[0].readiness = .Missing
+    status.stingers[1].preload = false
+    status.stingers[1].readiness = .NotRequested
+    desk.status = .Some(status.clone())
+    assert workspace_action(mut desk, .TransitionStyle(12))
+    assert next_command(mut desk, .Style).is_none() && desk.style == 16
+    assert transition_menu_title(desk, .TransitionStyle(14)) == .Some("Select STINGER 1 · Missing media")
+    assert transition_menu_title(desk, .TransitionStyle(15)) == .Some("Select STINGER 2 · Preload off")
+    assert transition_menu_title(desk, .TransitionStyle(16)) == .Some("Select STINGER 3 · Ready · input 44")
+    let save = Action.Favorite(.Menu { slot: 0, store: true })
+    let recall = Action.Favorite(.Menu { slot: 0, store: false })
+    assert workspace_action(mut desk, save)
+    let saved = desk.work.favorites[0]
+    assert workspace_action(mut desk, .SetDuration(250))
+    assert next_command(mut desk, .Mix).is_none() && desk.note.contains("frame 15")
+    assert workspace_action(mut desk, save) && desk.work.favorites[0] == saved
+    assert workspace_action(mut desk, recall) && desk.speed == 500
+    status.main_mix_busy = .Some(true)
+    accept(mut desk, Probe { status: .Some(status.clone()) }, 3, false)
+    assert next_command(mut desk, .Mix).is_none() && desk.note.contains("idle Preview")
+    status.main_mix_busy = .Some(false)
+    assert next_command(mut desk, .Select(3)) == .Some(.Preview(44))
+    assert next_command(mut desk, .Mix).is_none() && desk.follow == .Some(.Mix)
+    status.stingers[2].media_input.value = 45
+    settle_preview(mut desk, 44, status.clone())
+    assert follow_up(mut desk).is_none() && desk.note.contains("changed") && desk.armed_stinger.is_none()
+    assert workspace_action(mut desk, recall)
+    status.stingers = []
+    accept(mut desk, Probe { status: .Some(status.clone()) }, 7, false)
+    assert workspace_action(mut desk, recall) && next_command(mut desk, .Mix).is_none()
+    assert desk.note.contains("unavailable") && desk.pending.is_none()
+    assert transition_menu_title(desk, .TransitionStyle(16)) == .Some("Select STINGER 3 · Not set up")
+    accept(mut desk, Probe { status: .Some(favorite_bank()) }, 8, false)
+    assert next_command(mut desk, .Mix).is_none() && desk.armed_stinger.is_none()
+    assert workspace_action(mut desk, recall)
+    assert next_command(mut desk, .Mix) == .Some(.Mix(Favorite { style: 16, ms: 500 }, 73))
+}
+
+test "transition favorites: instant Cut leaves timed speed intact and respects role, wall and queue guards" {
+    let desk = online(8)
+    assert workspace_action(mut desk, .SetDuration(1000))
+    assert workspace_action(mut desk, .TransitionStyle(13))
+    assert workspace_action(mut desk, .Favorite(.Menu { slot: 2, store: true }))
+    assert desk.work.favorites[2].ms == 0 && desk.speed == 1000
+    let tiles = layout(desk, box_at(0.0, 0.0, 800.0, 560.0))
+    assert !(tiles.any { item => item.action == .Speed || item.action is .SetDuration(_) })
+    assert tiles.any { item => item.title == "CUT" && item.subtitle == "Instant" }
+    assert next_command(mut desk, .Speed).is_none() && desk.speed == 1000
+    desk.role = "viewer"
+    assert next_command(mut desk, .Mix).is_none()
+    desk.role = "operator"
+    assert workspace_action(mut desk, .Workspace(.Wall))
+    desk.work.wall_locked = true
+    assert next_command(mut desk, .Mix).is_none()
+    assert workspace_action(mut desk, .Workspace(.Switcher))
+    assert next_command(mut desk, .Select(3)) == .Some(.Preview(44))
+    assert next_command(mut desk, .Mix).is_none()
+    assert next_command(mut desk, .Style).is_none() && desk.style == 13
+    settle_preview(mut desk, 44, fixture(8))
+    assert follow_up(mut desk) == .Some(.Cut(74))
+}

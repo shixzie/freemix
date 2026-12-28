@@ -32,7 +32,7 @@ pub struct SinkTrack {
 pub struct SinkTracks {
     pub tracks: Vec<SinkTrack>
     pub codec: SinkTrackCodec = .Aac
-    /// The ordinary mix, which is always AAC.
+    /// The ordinary mix. The 4:2:2 editing profiles keep this as PCM too.
     pub main: str = "Program"
 }
 
@@ -46,6 +46,10 @@ pub fn SinkTracks.channels(t: SinkTracks) -> u64 {
 /// Interleaved channels of a sink's sound: two unless it has tracks.
 pub fn sink_audio_channels(tracks: Option<SinkTracks>) -> u64 {
     if tracks is .Some(t) { t.channels() } else { 2 }
+}
+
+pub fn SinkSpec.main_audio_kbps(spec: SinkSpec) -> u64 {
+    if spec.encoder.codec().editing() { SINK_AUDIO_RATE * 2 * 24 / 1000 } else { spec.audio_kbps }
 }
 
 /// Everything the container, a managed recording or the pipe could not honour.
@@ -119,9 +123,11 @@ priv fn add_track_maps(mut args: Vec<str>, t: SinkTracks) {
 
 /// Takes the place of the ordinary mix's audio options. Names are whole
 /// arguments, never part of a filter or a shell line.
-priv fn add_track_codecs(mut args: Vec<str>, t: SinkTracks, audio_kbps: u64) {
+priv fn add_track_codecs(mut args: Vec<str>, t: SinkTracks, audio_kbps: u64, pcm_main: bool = false) {
+    add(mut args, ["-ar", "48000", "-filter:a:0", track_filter(0, 2)])
+    if pcm_main { add(mut args, ["-c:a:0", "pcm_s24le"]) }
+    else { add(mut args, ["-c:a:0", "aac", "-b:a:0", "${audio_kbps}k"]) }
     add(mut args, [
-        "-ar", "48000", "-filter:a:0", track_filter(0, 2), "-c:a:0", "aac", "-b:a:0", "${audio_kbps}k",
         "-metadata:s:a:0", "title=${t.main}", "-metadata:s:a:0", "handler_name=${t.main}", "-disposition:a:0", "default",
     ])
     let first: u64 = 2

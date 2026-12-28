@@ -1,5 +1,59 @@
 namespace freemix.control
 
+test "display guides: saved selection stays with one exact display and no wall" {
+    let config = freemix.protocol.DisplayOutputConfig {
+        display: .Id("desk"), source: .Preview, mode: .Current, hdr: .Off, scaling: .Fit, show_guides: .Some(true),
+    }
+    let saved = display_config(config)
+    let raw = r#"{"display":{"Id":{"id":"desk"}},"source":"Preview","mode":"Current","scaling":"Fit","hdr":"Off","show_guides":true}"#
+    assert std.json.encode(saved) == raw
+    let slot = freemix.model.DisplayOutputSlot(1)
+    let entries = freemix.model.edited_display_outputs([], [], slot, .Some(saved.clone()))?
+    assert editor_display_bindings(entries)[0].config == config
+    saved.source = .Multiview { slot: 1 }
+    assert (try freemix.model.edited_display_outputs([], [], slot, .Some(saved.clone()))).is_err()
+    saved.source = .Program
+    saved.display = .Index { index: 1 }
+    assert (try freemix.model.edited_display_outputs([], [], slot, .Some(saved))).is_err()
+}
+
+test "projection: private mapping and grid survive a journal and checkpoint without moving Program" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "screen.freemix"
+        let cfg = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(cfg, pc_new_project()?)?
+        let before = core.snapshot()
+        let _ = save_control_project(mut core)?
+        let map = freemix.types.DisplayProjection.full(318, 240)
+        map.slices[0].blend = .Some(freemix.types.ProjectionBlend { left: 20, gamma_milli: 2_200 })
+        map.slices[0].points[2].x = 15
+        map.test_grid = true
+        let config = freemix.protocol.DisplayOutputConfig {
+            display: .Id("panel-7"), source: .Program, mode: .Current, hdr: .Off, scaling: .Fit, projection: .Some(map), show_guides: .Some(true),
+        }
+        let order = pc_cmd("project", "project", .SetDisplayOutput { slot: .Secondary, config: config.clone() })
+        order.expected_revision = .Some(0)
+        let editor = pc_caller(.Graphics)
+        assert refusal_of(control_submit_at(mut core, pc_caller(.Operator), order, 1)?) == "forbidden"
+        assert pc_accepted_revision(control_submit_at(mut core, editor, order, 2)?) == 1
+        let saved = [freemix.protocol.DisplayBinding { slot: .Secondary, config: config.clone() }].to_vec()
+        assert editor_display_bindings(core.project_template.display_outputs) == saved
+        let wire = freemix.protocol.encode_server_line(.Snapshot(core.snapshot()))?
+        assert !wire.contains("panel-7") && !wire.contains("test_grid") && !wire.contains("show_guides")
+        let stale = pc_cmd("stale", "stale", .SetDisplayOutput { slot: .Secondary, config: config.clone() })
+        stale.expected_revision = .Some(0)
+        assert control_submit_at(mut core, editor, stale, 3)? is .Rejected { .. }
+        let recovered = recover_control_core(cfg, root)?
+        assert recovered.snapshot().desired_program == before.desired_program
+        assert editor_display_bindings(recovered.project_template.display_outputs) == saved
+        let _ = save_control_project(mut core)?
+        assert editor_display_bindings(recover_control_core(cfg, root)?.project_template.display_outputs) == saved
+        let bad = display_config(config)
+        bad.display = .Name { name: "panel-7" }
+        assert (try freemix.model.edited_display_outputs([], [], freemix.model.DisplayOutputSlot(1), .Some(bad))).is_err()
+    }
+}
+
 test "display bindings stay private through authorization, history, durable events and recovery" {
     provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         let root = "outputs.freemix"

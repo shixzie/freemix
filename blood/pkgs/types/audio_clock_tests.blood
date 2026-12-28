@@ -1,0 +1,30 @@
+namespace freemix.types
+
+test "audio clock: fractional pulls track independent clocks in both directions without losing the reserve" {
+    let reserve = 48_000 * CAPTURE_RESERVE_MS / 1_000
+    for scale in [999_500u64, 1_000_000, 1_000_500] {
+        let drift = AudioDrift.new()
+        let phase = 0u64
+        let fill = reserve
+        let taken = 0u64
+        let supplied = 0u64
+        for tick in 1..=1200 {
+            let due = tick * 48_000 * 1_001 / 30_000
+            let arrived = due * scale / 1_000_000
+            let n = due - taken
+            fill += arrived - supplied
+            let before = drift.ppm
+            let step = drift.step(AUDIO_PHASE_ONE, fill, n + reserve)
+            assert drift.ppm <= before + AUDIO_SLEW_PPM && drift.ppm >= before - AUDIO_SLEW_PPM
+            phase += step * n
+            fill -= phase / AUDIO_PHASE_ONE
+            phase = phase % AUDIO_PHASE_ONE
+            assert fill >= reserve / 2 && fill <= reserve * 2
+            if scale == 1_000_000 { assert step == AUDIO_PHASE_ONE && fill == reserve }
+            supplied = arrived
+            taken = due
+        }
+        let expected = scale.to_i64() - 1_000_000
+        assert drift.ppm >= expected - 10 && drift.ppm <= expected + 10
+    }
+}

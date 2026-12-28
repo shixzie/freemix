@@ -1,0 +1,121 @@
+namespace freemix_desktop
+
+priv const LAMP_FILE: str = "{\"version\":1,\"devices\":[{\"id\":\"pins\",\"osc\":\"127.0.0.1:8911\",\"refresh_ms\":500}],\"lamps\":[{\"device\":\"pins\",\"output\":\"/gpio/17\",\"shows\":\"on-air.1\"},{\"device\":\"pins\",\"output\":\"/gpio/2\",\"shows\":\"preview.2\"},{\"device\":\"pins\",\"output\":\"/gpio/11\",\"shows\":\"overlay.3\"},{\"device\":\"pins\",\"output\":\"/gpio/3\",\"shows\":\"recording\"},{\"device\":\"pins\",\"output\":\"/gpio/7\",\"shows\":\"streaming\"},{\"device\":\"pins\",\"output\":\"/gpio/15\",\"shows\":\"audio.1\"}]}"
+
+priv struct LampTrace {
+    attempts: u64 = 0
+    releases: u64 = 0
+    writes: Vec<u64> = []
+    fail_claim: bool = false
+    fail_write: bool = false
+}
+priv service LampJournal {
+    fn snapshot() -> LampTrace
+    fn faults(claim: bool, write: bool)
+}
+
+priv layer LampPins: freemix.devices.GpioLamps, LampJournal {
+    let trace: std.sync.Mutex<LampTrace> = std.sync.Mutex.new(LampTrace {})
+    fn claim(bank: freemix.devices.GpioBank) -> Option<i32> {
+        trace.with { mut s => s.attempts += 1; if s.fail_claim { .None } else { .Some(13) } }
+    }
+    fn set(bank: freemix.devices.GpioBank, handle: i32, bits: u64) -> bool {
+        assert handle == 13 && bits < (1u64 << bank.lines().len())
+        trace.with { mut s => s.writes.push(bits); !s.fail_write }
+    }
+    fn release(handle: i32) {
+        assert handle == 13
+        trace.with { mut s => s.releases += 1 }
+    }
+    fn snapshot() -> LampTrace { trace.with { s => s.clone() } }
+    fn faults(claim: bool, write: bool) { trace.with { mut s => s.fail_claim = claim; s.fail_write = write } }
+}
+
+test "gpio lamps: show feedback writes one bank, without duplicate writes, and every line expires independently" {
+    let .Some(r) = lamp_receiver(["8911", "1", "lamps", "17", "2", "11", "3", "7", "15"]) else { return assert false }
+    let d = freemix.automation.SurfaceDesk.new(freemix.automation.parse_surface(LAMP_FILE)?)?
+    let one = freemix.types.InputId { value: 1 }
+    let view = freemix.automation.SurfaceView {
+        show: "local", revision: 1, frame: 1, on_air: [one].to_vec(),
+        preview: .Some(freemix.types.InputId { value: 2 }),
+        overlays: [freemix.types.InputId { value: 3 }].to_vec(), recording: true, streaming: true,
+        peaks: [freemix.automation.SurfacePeak { input: one, peak_dbfs: -10.0 }].to_vec(),
+    }
+    d.connection(0, .Some(1), 0)
+    let _ = d.orders(view, 0, false)
+    provide { LampPins } {
+        assert lamp_apply(mut r, 0) && LampJournal.snapshot().attempts == 0
+        let first = d.feedback(view, 0)
+        assert first.len() == 6
+        for msg in first { assert lamp_receive(mut r, msg.bytes.view_of(), 0) }
+        assert lamp_apply(mut r, 0) && r.sent == 63
+        assert lamp_apply(mut r, 200) && LampJournal.snapshot().writes.len() == 1
+        view.recording = false
+        let change = d.feedback(view, 300)
+        assert change.len() == 1 && lamp_receive(mut r, change[0].bytes.view_of(), 300)
+        assert lamp_apply(mut r, 300) && r.sent == 55
+        // Only preview keeps arriving. A silent source must go dark even
+        // when another one is healthy on the same bank.
+        assert lamp_receive(mut r, b"/gpio/2\x00,f\x00\x00\x3f\x80\x00\x00", 1000)
+        assert lamp_apply(mut r, 1500) && r.sent == 2
+        assert lamp_apply(mut r, 2500) && r.sent == 0
+        assert lamp_apply(mut r, 7000) && LampJournal.snapshot().writes == [63u64, 55, 2, 0].to_vec()
+        lamp_close(mut r)
+        let log = LampJournal.snapshot()
+        assert log.attempts == 1 && log.releases == 1
+    }
+}
+
+test "gpio lamps: a broken writer releases the lines and the next claim waits for fresh values" {
+    let .Some(r) = lamp_receiver(["8911", "1", "lamps", "2", "3"]) else { return assert false }
+    let on = b"/gpio/2\x00,f\x00\x00\x3f\x80\x00\x00"
+    provide { LampPins } {
+        LampJournal.faults(true, false)
+        assert lamp_receive(mut r, on, 0) && !lamp_apply(mut r, 0)
+        assert r.wanted == 0 && r.handle.is_none()
+        LampJournal.faults(false, false)
+        assert lamp_apply(mut r, 600) && LampJournal.snapshot().attempts == 1
+        assert lamp_receive(mut r, on, 605) && lamp_apply(mut r, 605) && r.sent == 1
+        LampJournal.faults(false, true)
+        assert !lamp_apply(mut r, 1105)
+        assert r.sent == 0 && r.wanted == 0 && r.handle.is_none()
+        assert LampJournal.snapshot().releases == 1
+        LampJournal.faults(false, false)
+        assert lamp_receive(mut r, b"/gpio/3\x00,f\x00\x00\x3f\x80\x00\x00", 1500) && lamp_apply(mut r, 1500)
+        assert r.handle.is_none()
+        assert lamp_apply(mut r, 1605) && r.sent == 2
+        lamp_close(mut r)
+        let log = LampJournal.snapshot()
+        assert log.attempts == 3 && log.releases == 2 && log.writes == [1u64, 1, 0, 2, 0].to_vec()
+    }
+}
+
+test "gpio lamps: only an explicit offset and an absolute boolean OSC float can renew a lamp" {
+    assert lamp_receiver(["8911", "0", "lamps"]).is_none()
+    assert lamp_receiver(["65536", "0", "lamps", "1"]).is_none()
+    assert lamp_receiver(["80", "0", "lamps", "1"]).is_none()
+    assert lamp_receiver(["8911", "/dev/gpiochip0", "lamps", "1"]).is_none()
+    assert lamp_receiver(["8911", "0", "lamps", "1", "1"]).is_none()
+    let .Some(r) = lamp_receiver(["8911", "0", "lamps", "2"]) else { return assert false }
+    assert !lamp_receive(mut r, b"/gpio/3\x00,f\x00\x00\x3f\x80\x00\x00", 20)
+    assert !lamp_receive(mut r, b"/gpio/02\x00\x00\x00\x00,f\x00\x00\x3f\x80\x00\x00", 20)
+    assert !lamp_receive(mut r, b"/gpio/2\x00,i\x00\x00\x00\x00\x00\x01", 20)
+    assert !lamp_receive(mut r, b"/gpio/2\x00,f\x00\x00\x3f\x00\x00\x00", 20)
+    assert !lamp_receive(mut r, b"/gpio/2\x00,f\x00\x00\x3f\x80\x00", 20)
+    assert !lamp_receive(mut r, b"/gpio/2\x00,f\x00\x00\x3f\x80\x00\x00\x00\x00\x00\x00", 20)
+    assert r.wanted == 0 && r.expires[0] == 0
+}
+
+test "gpio lamps: after a suspended reader the whole old batch is stale" {
+    let .Some(r) = lamp_receiver(["8911", "1", "lamps", "2"]) else { return assert false }
+    provide { LampPins } {
+        assert lamp_receive(mut r, b"/gpio/2\x00,f\x00\x00\x3f\x80\x00\x00", 10)
+        assert lamp_apply(mut r, 10) && r.sent == 1
+        assert !lamp_gap(mut r, 10, 210)
+        assert lamp_gap(mut r, 210, 1710) && r.wanted == 0 && r.expires[0] == 0
+        assert lamp_apply(mut r, 1710) && r.sent == 0
+        assert lamp_gap(mut r, 1710, 0)
+        assert LampJournal.snapshot().writes == [1u64, 0].to_vec()
+        lamp_close(mut r)
+    }
+}

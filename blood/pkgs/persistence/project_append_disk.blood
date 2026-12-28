@@ -1,0 +1,106 @@
+namespace freemix.persistence
+
+// Only referenced media crosses the bundle boundary. A content check is
+// required before reusing a name in assets/imports. StagedImports keeps
+// file identities and the open descriptors until the single journal edit.
+
+priv struct AppendFiles {
+    paths: Map<str, str>
+    grants: Vec<ImportGrant> = []
+    bytes: u64 = 0
+}
+
+priv fn append_file_plan(root: str, source: freemix.model.Project, target: HeldBundle, current: freemix.model.Project, maximum: u64)
+    -> AppendFiles needs { std.sys.Fs } fails { WorkflowFault } {
+    let paths: Map<str, str> = Map.new()
+    let plan = AppendFiles { paths }
+    let names: Map<str, bool> = Map.new()
+    for ref in media_references(source) {
+        // append_catalogue refuses dependent inputs before staging. The
+        // source's unreferenced grading library stays behind as well.
+        if ref.used is .Lut | .Sequence | .Folder | .Template { continue }
+        if plan.paths.contains(ref.uri) { continue }
+        match media_state(root, ref) {
+            .Missing => fail WorkflowFault.Append { detail: "input ${ref.input} has a missing source asset" },
+            .Linked => fail WorkflowFault.Linked,
+            .WrongKind => fail WorkflowFault.WrongKind { input: ref.input },
+            .Present => (),
+        }
+        let path = join_path(assets_root(root), ref.uri[ASSET_URI_PREFIX.len()..].clone())
+        let grant = grant_regular_import(path, std.u64.MAX, ref.used) catch { fault => fail WorkflowFault.Import { fault } }
+        // No component below the held bundle may have been redirected.
+        if grant.path != path { fail WorkflowFault.Changed }
+        let uri = grant.uri()
+        plan.paths.insert(ref.uri.clone(), uri.clone())
+        if names.contains(uri) { continue }
+        names.insert(uri, true)
+        if plan.grants.len() >= MAX_WORKFLOW_FILES { fail WorkflowFault.TooManyFiles { maximum: MAX_WORKFLOW_FILES } }
+        if grant.bytes() > maximum - plan.bytes {
+            fail WorkflowFault.TooLarge { bytes: plan.bytes.saturating_add(grant.bytes()), maximum }
+        }
+        plan.bytes += grant.bytes()
+        plan.grants.push(move grant)
+    }
+    // Publishing a missing target file would silently relink its existing
+    // users, even locked ones. Existing files must also pass copy_import's
+    // full content check before they can be reused.
+    for ref in media_references(current) {
+        if names.contains(freemix.model.ascii_lowercase(ref.uri)) && media_state(target.root, ref) != .Present {
+            fail WorkflowFault.Append { detail: "a copied file would relink input ${ref.input} in the current show; relink it first" }
+        }
+    }
+    move plan
+}
+
+priv fn stage_append_file(root: str, grant: ImportGrant, budget: ImportBudget, start: u64, proceed: |u64| -> bool from { proceed })
+    -> StagedImport needs { std.sys.Fs } fails { ImportFailure } {
+    copy_import(root, grant, budget, |bytes| proceed(start + bytes))?
+}
+
+priv fn stage_append(target: HeldBundle, source: HeldBundle, plan: AppendFiles,
+    mut batch: StagedImports, proceed: |u64| -> bool from { proceed })
+    -> (u64, u64) needs { std.sys.Fs } fails { WorkflowFailure } {
+    let copied = 0u64
+    let reused = 0u64
+    let seen = 0u64
+    for grant in plan.grants {
+        let budget = ImportBudget { available: plan.bytes - seen, reserve: 0 }
+        let staged = stage_append_file(target.root, grant, budget, seen, proceed) catch {
+            e => fail WorkflowFailure { fault: .Import { fault: e.fault }, clean: e.clean }
+        }
+        if staged.reused() { reused += 1 } else { copied += staged.bytes() }
+        seen += staged.bytes()
+        batch.add(move staged)
+    }
+    if !proceed(seen) { fail WorkflowFailure { fault: .Cancelled } }
+    if !held_intact(source) { fail WorkflowFailure { fault: .Changed } }
+    (copied, reused)
+}
+
+priv fn append_held_inputs(target: HeldBundle, source: HeldBundle, request: AppendRequest, proceed: |u64| -> bool from { proceed })
+    -> AppendedProject needs { std.sys.Fs } fails { WorkflowFailure } {
+    if !proceed(0) { fail WorkflowFailure { fault: .Cancelled } }
+    let head = recover_bundle(target.root, false) catch { error => fail WorkflowFailure { fault: .Project { error } } }
+    if request.expected_revision is .Some(revision) && revision != head.last_revision { fail WorkflowFailure { fault: .Changed } }
+    if head.project.locked { fail WorkflowFailure { fault: .ProjectLocked } }
+    let other = recover_bundle(source.root, false) catch { error => fail WorkflowFailure { fault: .Project { error } } }
+    let incoming = move other.project
+    if incoming.locked { fail WorkflowFailure { fault: .ProjectLocked } }
+    let plan = append_file_plan(source.root, incoming, target, head.project, request.max_bytes) catch { fault => fail WorkflowFailure { fault } }
+    replace_asset_uris(mut incoming, plan.paths)
+    let (next, renamed, private_settings) = append_catalogue(head.realized_project(), incoming) catch { fault => fail WorkflowFailure { fault } }
+    // Validate the exact splice and the manifest size before a long copy.
+    let delta = project_delta(head.project, next) catch { error => fail WorkflowFailure { fault: .Project { error } } }
+    let key = "append-${sha256_text("${head.head_sequence}/${delta.before}/${delta.after}")}"
+    let batch = StagedImports.empty()
+    let (bytes, reused) = match (try stage_append(target, source, plan, mut batch, proceed)) {
+        .Ok(stats) => stats,
+        .Err(failure) => {
+            let clean = StagedImports.discard(move batch)
+            fail WorkflowFailure { fault: failure.fault.clone(), clean: clean && failure.clean }
+        },
+    }
+    let revision = commit_staged_edit(target, head, key, "project-append", move delta, move batch)?
+    AppendedProject { root: target.root.clone(), revision, inputs: incoming.inputs.len(),
+        scenes: incoming.scenes.len(), renamed, private_settings, files: plan.grants.len() - reused, bytes, reused }
+}

@@ -78,7 +78,7 @@ priv fn iso_other_sinks(others: [Destination]) -> u64 {
 
 priv fn iso_other_bytes(others: [Destination]) -> u64 {
     let n = 0u64
-    for d in others { n += d.spec.width * d.spec.height * 4 * d.spec.queue_frames }
+    for d in others { n += d.spec.frame_bytes() * d.spec.queue_frames }
     n
 }
 
@@ -89,6 +89,24 @@ priv fn iso_queue(frame: u64, lanes: u64, used: u64) -> Option<u64> {
     let room = std.num.min<u64>(limit.picture_bytes, freemix.live_sink.SINK_MAX_QUEUE_BYTES.saturating_sub(used))
     let frames = (room / frame).saturating_sub(2) / lanes
     if frames < 4 { .None } else { .Some(std.num.min<u64>(frames - 2, 8)) }
+}
+
+priv fn iso_lane_spec(p: freemix.model.Project, config: freemix.daemon_arguments.DaemonConfig, launch: IsoLaunch,
+    grant: IsoGrant, reserved: IsoReserved, used: u64) -> freemix.live_sink.SinkSpec fails { MediaError } {
+    let spec = sink_spec(p, config, file_target(grant.path, launch.wav == .Some(true), 1)?,
+        (launch.kbps ?? 6000).to_u32(), 160)
+    limit_sink(mut spec, p, .Iso, grant.input)
+    if launch.codec is .Some(codec) { spec.encoder = freemix.live_sink.sink_encoder(codec, config.video_toolbox) }
+    if launch.depth == .Some(10) { input_depth(mut spec, p.settings.video.color, "ISO recording", launch.codec.is_none())? }
+    let .Some(queue) = iso_queue(spec.frame_bytes(), launch.grants.len(), used) else {
+        fail iso_error("encoder queue budget exceeded")
+    }
+    spec.queue_frames = queue
+    // Replay can begin reading the recording in short pieces.
+    spec.keyframe_s = 1
+    if reserved.now.is_some() { spec.now_ms = .Some(NOW_PIECE_MS) }
+    spec.recording = .Some(freemix.live_sink.RecordPlan { fallback: reserved.fallback.clone(), minimum_free: SPACE_FLOOR, now_dir: reserved.now.clone() })
+    move spec
 }
 
 /// Every rule that needs no filesystem. `launch` paths are already real and
@@ -103,9 +121,7 @@ priv fn plan_iso(
     if iso_other_sinks(others) + count > freemix.live_sink.SINK_MAX { fail iso_error("encoder capacity exhausted") }
     let dims = p.settings.video.dims
     if dims.width == 0 || dims.height == 0 { fail iso_error("invalid picture size") }
-    let .Some(queue) = iso_queue(dims.width * dims.height * 4, count, iso_other_bytes(others)) else {
-        fail iso_error("encoder queue budget exceeded")
-    }
+    let other_bytes = iso_other_bytes(others)
     let lanes: Vec<freemix.live_sink.IsoLane> = []
     let used: Vec<IsoPlace> = []
     for grant in launch.grants {
@@ -141,15 +157,7 @@ priv fn plan_iso(
             if iso_names_meet(place.stem, other.stem) { fail input_error(id, "two ISO filenames could collide") }
         }
         used.push(move place)
-        let spec = sink_spec(p, config, file_target(grant.path, launch.wav == .Some(true), 1)?,
-            (launch.kbps ?? 6000).to_u32(), 160)
-        limit_sink(mut spec, p, .Iso, grant.input)
-        spec.queue_frames = queue
-        // The file grows by one key frame's pictures at a time. Replay gets them sooner, in short pieces.
-        spec.keyframe_s = 1
-        if reserved.now.is_some() { spec.now_ms = .Some(NOW_PIECE_MS) }
-        if launch.codec is .Some(codec) { spec.encoder = freemix.live_sink.sink_encoder(codec, config.video_toolbox) }
-        spec.recording = .Some(freemix.live_sink.RecordPlan { fallback: reserved.fallback.clone(), minimum_free: SPACE_FLOOR, now_dir: reserved.now.clone() })
+        let spec = iso_lane_spec(p, config, launch, grant, reserved, other_bytes)?
         lanes.push(freemix.live_sink.IsoLane {
             camera: freemix.live_sink.IsoFeed { input: grant.input, generation: 0 }, spec: spec.clone(),
         })
@@ -183,6 +191,7 @@ priv fn iso_reserve(others: [Destination], config: freemix.daemon_arguments.Daem
     for dir in [config.replay_dir.clone(), config.replay_export_dir.clone()] {
         if dir is .Some(d) { r.closed.push(iso_real_dir(d, cwd)?) }
     }
+    for (_, dir) in config.replay_camera_dirs { r.closed.push(iso_real_dir(dir, cwd)?) }
     for d in others {
         match d.spec.target {
             .File { path, .. } => {

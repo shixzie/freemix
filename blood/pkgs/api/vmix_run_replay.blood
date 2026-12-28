@@ -181,6 +181,28 @@ priv fn vmix_replay_pick(job: VmixJob, status: freemix.protocol.ReplayStatusMess
     status.events[count - 1].id
 }
 
+/// An audio source belongs to both replay channels. Resolve the number
+/// once, then send its stable camera identity through one worker ticket.
+priv fn vmix_replay_sound(mut job: VmixJob, mut presets: VmixPresets) needs { freemix.server.ShowHost } fails { ApiError } {
+    if job.caller.web { fail vmix_denied("not authorized to change replay sound") }
+    let value = job.value()?
+    let status = vmix_replay_status()?
+    if status.players.is_empty() { fail vmix_unavailable("there is no replay channel") }
+    let camera: Option<freemix.protocol.WireInputId> = .None
+    if !vmix_eq_ignore_ascii_case(vmix_trim(value), "Follow") {
+        camera = .Some(vmix_replay_camera(status, vmix_whole(value, 1, freemix.protocol.MAX_REPLAY_RECORD_SOURCES)?)?)
+    }
+    job.deck_order(mut presets, .Sound { camera })?
+}
+
+priv fn vmix_future_mark(mut job: VmixJob, mut presets: VmixPresets) needs { freemix.server.ShowHost } fails { ApiError } {
+    let seconds = vmix_whole(job.value()?, 1, 600)?
+    for row in presets.timed { if row.task is .MarkOut { .. } { fail vmix_unavailable("a replay event is being marked already") } }
+    vmix_timed_room(presets)?
+    job.replay(.MarkIn)?
+    vmix_begin(mut presets, job, .MarkOut { mark: .None }, seconds * 1_000)
+}
+
 priv fn vmix_replay(mut job: VmixJob, act: VmixReplay, mut presets: VmixPresets)
     needs { freemix.ingress.Authority, freemix.server.ShowHost } fails { ApiError } {
     // What replay records belongs to the project, and its owner says so.
@@ -190,12 +212,8 @@ priv fn vmix_replay(mut job: VmixJob, act: VmixReplay, mut presets: VmixPresets)
     match act {
         .MarkIn => return job.replay(.MarkIn)?,
         .MarkCancel => return job.deck_order(mut presets, .ClearMarks)?,
-        .Future => {
-            let seconds = vmix_whole(job.value()?, 1, 600)?
-            for row in presets.timed { if row.task is .MarkOut { .. } { fail vmix_unavailable("a replay event is being marked already") } }
-            job.replay(.MarkIn)?
-            return vmix_begin(mut presets, job, .MarkOut { mark: .None }, seconds * 1_000)
-        }
+        .Future => return vmix_future_mark(mut job, mut presets)?,
+        .Sound => return vmix_replay_sound(mut job, mut presets)?,
         .Recording(want) => return vmix_replay_recording(mut job, mut presets, want)?,
         .MarkOut => {
             job.replay(.MarkOut)?

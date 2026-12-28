@@ -25,7 +25,7 @@ priv fn sample_request() -> freemix.protocol.MultiviewFrameRequest {
 }
 
 test "multiview: a click that waits for a slow disk is told so, is not called a failure and counts once" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+    provide { std.sys.MemFs, std.sys.Random.Live, PeerClock, freemix.persistence.JournalLane.Live } {
         let root = "wall.freemix"
         let ready = ensure_daemon_bundle(root)?
         let config = control_config_for(daemon_options(root)?, ready.project).with_checkpoint_cadence(0, 0)
@@ -36,7 +36,9 @@ test "multiview: a click that waits for a slow disk is told so, is not called a 
                 let disk = freemix.persistence.JournalWriter.new()
                 freemix.persistence.JournalLane.begin()
                 let click = freemix.protocol.MultiviewOperation.Preview { slot: 2, view: .Confidence, x: 2, y: 2, width: 160, height: 90 }
+                let before = std.sys.Clock.now()
                 let slow = request_wall(.Operator, "click", click)?
+                assert std.sys.Clock.now() == before
                 assert slow.revision == 1 && slow.response.selected is .None
                 assert slow.response.error is .Some(words) && words.contains("carried out as soon as it is saved")
                 assert disk.turn()
@@ -96,7 +98,7 @@ test "multiview: display and confidence share input providers but preserve view-
         defer std.test.TempDir.close_quiet(move tmp)
         let path = "${std.test.TempDir.path(tmp)}/inventory"
         std.sys.Fs.write_atomic(path, b"id=cg:44\tname=Left\tmode=128x72\nid=cg:45\tmode=128x72\n")?
-        provide { DiagnosticStage(path), freemix.presenter.Presenter.Live, freemix.process.Processes.Posix,
+        provide { DiagnosticStage(path), freemix.presenter.DirectPresenter, freemix.process.Processes.Posix,
             freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
             let options = opt_serve(["serve", "a.freemix", "--native-media", "--port", "8111",
                 "--diagnostic-display-inventory", path.clone()])?

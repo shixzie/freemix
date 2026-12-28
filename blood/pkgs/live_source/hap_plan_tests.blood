@@ -1,0 +1,113 @@
+namespace freemix.live_source
+
+priv const HAP_SOURCE_REPORT: str = r#"{"format":{"format_name":"matroska,webm"},"streams":[{"codec_type":"video","index":0,"codec_name":"vp9","codec_tag_string":"VP90","width":64,"height":48,"pix_fmt":"yuv420p","avg_frame_rate":"25/1","r_frame_rate":"25/1","nb_read_packets":"25","disposition":{"default":1,"attached_pic":0}}]}"#
+
+priv fn hap_movie_report() -> str {
+    HAP_SOURCE_REPORT.replace("matroska,webm", "mov").replace("vp9", "hap").replace("VP90", "Hap1").replace("yuv420p", "rgb0")
+}
+
+priv fn hap_read_report(text: str) -> HapTrack fails { HapFault } { hap_track(std.bytes.of_str(text).view_of())? }
+
+test "HAP import: alpha, Q and uncompressed texture size follow the selected picture track" {
+    let clip = hap_read_report(HAP_SOURCE_REPORT)?
+    let basic = hap_plan(clip, .Auto)?
+    assert basic.format == .Hap && basic.frames == 25
+    let variant = hap_plan(clip, .Q)?
+    assert variant.maximum_bytes == basic.maximum_bytes + 64 * 48 / 2 * 25
+    assert hap_args(variant, false)?.contains("hap_q")
+    clip.stream.pixel_format = .Some("rgba")
+    let alpha = hap_plan(clip, .Auto)?
+    assert alpha.format == .Alpha
+    assert hap_args(alpha, true)?.contains("hap_alpha")
+    assert (try hap_plan(clip, .Hap)).err() == .Some(.Alpha)
+    assert (try hap_plan(clip, .Q)).err() == .Some(.Alpha)
+    let tagged = HAP_SOURCE_REPORT.replace(r#""index":0"#, r#""index":0,"tags":{"ALPHA_MODE":"1"}"#)
+    let webm = hap_plan(hap_read_report(tagged)?, .Auto)?
+    let flags = hap_args(webm, false)?
+    assert webm.format == .Alpha && flags.contains("libvpx-vp9")
+}
+
+test "HAP import: copy only an exact texture profile with matching alpha and a full decode check" {
+    let clip = hap_read_report(hap_movie_report())?
+    for (tag, format) in [("Hap1", HapFormat.Hap), ("HapY", HapFormat.Q), ("Hap5", HapFormat.Alpha)] {
+        clip.tag = tag.clone()
+        clip.stream.pixel_format = .Some(if format == .Alpha { "rgba" } else { "rgb0" })
+        let plan = hap_plan(clip, .Auto)?
+        assert plan.copy_video && plan.format == format && hap_matches(plan, clip)
+        assert hap_plan(clip, format)? == plan
+        let args = hap_args(plan, true)?
+        assert args.contains("copy") && args.contains("null") && args.contains("-xerror")
+        assert !args.contains("-compressor") && !args.contains("-pix_fmt")
+        if format == .Alpha {
+            assert (try hap_plan(clip, .Q)).err() == .Some(.Alpha)
+        } else {
+            let other = hap_plan(clip, if format == .Q { .Hap } else { .Q })?
+            assert !other.copy_video && hap_args(other, true)?.contains("-compressor")
+        }
+        clip.stream.pixel_format = .Some(if format == .Alpha { "rgb0" } else { "rgba" })
+        assert (try hap_plan(clip, .Auto)).err() == .Some(.Unsupported)
+        assert !hap_matches(plan, clip)
+    }
+    clip.tag = "HapM"
+    assert (try hap_plan(clip, .Auto)).err() == .Some(.Unsupported)
+    clip.stream.codec_name = .Some("other")
+    assert (try hap_plan(clip, .Auto)).err() == .Some(.Unsupported)
+}
+
+test "HAP import: reject indeterminate timing, oversized encodes, HDR and invalid geometry before staging" {
+    assert (try hap_read_report("{}")).err() == .Some(.Probe)
+    assert (try hap_read_report(HAP_SOURCE_REPORT.replace(r#""25""#, r#""N/A""#))).err() == .Some(.Timing)
+    let clip = hap_read_report(HAP_SOURCE_REPORT)?
+    clip.stream.r_frame_rate = .Some("30/1")
+    assert (try hap_plan(clip, .Auto)).err() == .Some(.Timing)
+    clip.stream.r_frame_rate = .Some("25/1")
+    clip.frames = HAP_MAX_FRAMES + 1
+    assert (try hap_plan(clip, .Auto)).err() == .Some(.Capacity)
+    clip.frames = HAP_MAX_FRAMES
+    clip.stream.width = .Some(4096)
+    clip.stream.height = .Some(2160)
+    assert (try hap_plan(clip, .Alpha)).err() == .Some(.Capacity)
+    clip.frames = 1
+    clip.stream.width = .Some(1982)
+    assert (try hap_plan(clip, .Auto)).err() == .Some(.Unsupported)
+    clip.stream.width = .Some(1920)
+    clip.stream.color_transfer = .Some("smpte2084")
+    assert (try hap_plan(clip, .Auto)).err() == .Some(.Unsupported)
+}
+
+test "HAP import: reject a changed picture count, codec tag or audio track at verification" {
+    let clip = hap_read_report(HAP_SOURCE_REPORT)?
+    let plan = hap_plan(clip, .Auto)?
+    let encoded = hap_read_report(hap_movie_report())?
+    assert hap_matches(plan, encoded)
+    encoded.frames -= 1
+    assert !hap_matches(plan, encoded)
+    encoded.frames += 1
+    encoded.tag = "Hap5"
+    assert !hap_matches(plan, encoded)
+    encoded.tag = "Hap1"
+    clip.channels = 2
+    clip.sample_rate = 48000
+    let audio = hap_plan(clip, .Auto)?
+    assert !hap_matches(audio, encoded)
+    encoded.channels = 2
+    encoded.sample_rate = 48000
+    assert !hap_matches(audio, encoded)
+    encoded.pcm = true
+    assert hap_matches(audio, encoded)
+}
+
+test "HAP import: fragmented worker progress is bounded, monotone and exact" {
+    let report = HapCapture { progress: HapProgress { phase: .Encode, total: 25 } }
+    hap_capture(mut report, b"fra")?
+    assert report.progress.frames == 0
+    hap_capture(mut report, b"me=  5\r\nprogress=continue\n")?
+    assert report.progress.frames == 5 && !report.ended
+    hap_capture(mut report, b"frame=25\nprogress=end\n")?
+    assert report.progress.frames == 25 && report.ended
+    assert (try hap_progress_line(mut report, "frame=24")).err() == .Some(.Verification)
+    assert (try hap_progress_line(mut report, "frame=26")).err() == .Some(.Verification)
+    assert (try hap_progress_line(mut report, "frame=bad")).err() == .Some(.Encoder)
+    report.output.resize_u8(4096, 97)
+    assert (try hap_capture(mut report, b"x")).err() == .Some(.Capacity)
+}

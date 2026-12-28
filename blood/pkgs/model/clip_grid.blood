@@ -1,0 +1,24 @@
+namespace freemix.model
+
+/// A pad names a leaf picture. Aliases, scenes, returns and mix feeds can
+/// point back at the deck itself. A growing file has no immutable last frame.
+pub fn clip_source_kind(kind: InputKind) -> bool {
+    match kind {
+        .Media { playback, .. } => !playback.is_growing(),
+        .Color | .Simulated { .. } | .Image { .. } | .Device { .. } | .NetworkStream { .. }
+        | .ScreenCapture { .. } | .Browser { .. } | .Title { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn valid_clip_grid(project: Project, grid: freemix.types.ClipGrid) -> bool {
+    if !grid.is_valid() { return false }
+    let .Some(output) = project.input_position(freemix.types.InputId { value: grid.output }) else { return false }
+    if !(project.inputs[output].kind is .Color | .Simulated { video: .Solid { .. }, .. }) { return false }
+    for pad in grid.pads {
+        let id = freemix.types.InputId { value: pad.input }
+        let .Some(i) = project.input_position(id) else { return false }
+        if !clip_source_kind(project.inputs[i].kind) || (project.media_lists.any { item => item.input == id }) { return false }
+    }
+    true
+}

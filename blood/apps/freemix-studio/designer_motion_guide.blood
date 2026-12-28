@@ -1,0 +1,99 @@
+namespace freemix_studio_main
+
+priv fn guide_motion_slots() -> Vec<(str, str)> {
+    [("Route", "Ruta"), ("Parameter", "Parámetro"), ("Signal", "Señal"), ("Active", "Activa"), ("Delete route", "Borrar ruta"),
+        ("Amount %", "Intensidad %"), ("Offset %", "Sesgo %"), ("Minimum %", "Mínimo %"), ("Maximum %", "Máximo %"), ("Curve", "Curva"),
+        ("Rise ms", "Subida ms"), ("Fall ms", "Bajada ms"), ("Time base", "Base de tiempo"), ("Period", "Periodo"), ("Phase %", "Fase %"),
+        ("Signal settings", "Ajustes de señal"), ("Listen to", "Escuchar"), ("Trim %", "Ganancia %"), ("Auto gain", "Automática"),
+        ("Control", "Control"), ("Effect key", "Clave del efecto"), ("Send audio", "Enviar audio"), ("Remove effect", "Quitar efecto"),
+        ("Index", "Índice"), ("Base %", "Base %"), ("Use default", "Usar valor inicial")].to_vec()
+}
+
+priv fn guide_motion_short(english: str) -> str {
+    match english {
+        "Visual plug-in" => "Complemento visual", "New control" => "Nuevo control",
+        "Modulation" => "Modulación", "New route" => "Nueva ruta", "Choose signal" => "Elegir señal", "Opacity" => "Opacidad",
+        "Scale" => "Escala", "Rotation" => "Rotación", "Tilt" => "Inclinación", "Level" => "Nivel", "Peak follower" => "Seguir picos",
+        "Onset" => "Ataque", "Band" => "Banda", "Spectrum bin" => "Bin espectral", "Sine" => "Seno", "Triangle" => "Triángulo",
+        "Ramp up" => "Ascendente", "Ramp down" => "Descendente", "Pulse" => "Pulso", "Random" => "Al azar", "Steps" => "Pasos",
+        "Envelope" => "Envolvente", "Linear" => "Lineal", "Slow" => "Lenta", "Fast" => "Rápida", "Inverted" => "Invertida",
+        "Milliseconds" => "Milisegundos", "Beats" => "Pulsos", "Monitor" => "Monitor",
+        _ => guide_motion_control(english)
+    }
+}
+
+priv const MOTION_CURVES_ES: [str; 7] = ["Curva general %", "Curva roja %", "Curva verde %", "Curva azul %",
+    "Tono por tono °", "Saturación por tono %", "Saturación por luma %"]
+
+priv const MOTION_LABELS_ES: [(str, str); 23] = [
+    ("Matte X #", "Mate X #"), ("Matte Y #", "Mate Y #"), ("Matte feather", "Suavizado del mate"),
+    ("Key red", "Croma rojo"), ("Key green", "Croma verde"), ("Key blue", "Croma azul"),
+    ("Levels black #", "Negro de niveles #"), ("Levels white #", "Blanco de niveles #"), ("Brightness #", "Brillo #"),
+    ("Contrast #", "Contraste #"), ("Flip horizontal #", "Volteo horizontal #"), ("Flip vertical #", "Volteo vertical #"),
+    ("Sharpen #", "Nitidez #"), ("Blur #", "Desenfoque #"), ("Deinterlace #", "Desentrelazar #"), ("Saturation #", "Saturación #"),
+    ("Grade exposure", "Exposición"), ("Grade contrast %", "Contraste %"), ("Grade saturation %", "Saturación %"),
+    ("Grade temperature K", "Temperatura K"), ("Grade tint %", "Matiz %"), ("Wheel saturation %", "Saturación de rueda %"),
+    ("LUT mix %", "Mezcla LUT %"),
+]
+
+priv fn guide_motion_control(english: str) -> str {
+    for pair in MOTION_LABELS_ES { if pair.0 == english { return pair.1.clone() } }
+    if english.ends_with(", point #") {
+        for i in 0..KF_CURVE_TITLES.len() {
+            if english == "${KF_CURVE_TITLES[i]}, point #" { return "${MOTION_CURVES_ES[i]}, punto #" }
+        }
+    }
+    if english.ends_with(" %") {
+        for i in 0..GB_WHEEL_FIELDS.len() {
+            if english == KF_GRADE_TITLES[5 + i] && freemix.ui.guide_split(GB_WHEEL_FIELDS[i]) is .Some(label) { return "${label.es} %" }
+        }
+    }
+    match english {
+        "Width" | "Height" | "Stack order" | "Anchor X %" | "Anchor Y %" | "Crop X" | "Crop Y" | "Crop width" | "Crop height" |
+        "Mask X" | "Mask Y" | "Mask width" | "Mask height" | "Similarity" | "Smoothness" | "Spill" | "Low" | "High" |
+        "Softness" | "Clip black" | "Clip white" | "Choke" | "Edge soft" | "Despill" | "Light wrap" | "Wrap width" =>
+            guide_spanish(guide_slot_phrases(), english, 0) ?? english.clone(),
+        _ => guide_media_short(english),
+    }
+}
+
+priv fn guide_motion_phrases() -> Vec<(str, str)> {
+    let out = guide_motion_slots()
+    for pair in [
+        ("Approved effects run one frame late. A missed frame uses the plain picture.", "Los efectos aprobados tardan un fotograma. Si falta, se muestra la imagen original."),
+        ("Save or reload before switching controls.", "Guarda o recarga antes de cambiar de control."),
+        ("Choose a saved control first.", "Primero elige un control guardado."),
+        ("Use a control index from 0 to 255.", "Usa un índice de control de 0 a 255."),
+        ("Use a local effect key with letters, digits, hyphens or underscores.", "Usa una clave local con letras, números, guiones o guiones bajos."),
+        ("Each control index must be unique.", "Cada control debe tener un índice distinto."),
+        ("Remove routes to that control before deleting it.", "Quita las rutas de ese control antes de borrarlo."),
+        (MOTION_RANGE_ERROR.clone(), "Usa de −100 a 100 por ciento en intensidad y sesgo, y de 0 a 100 en los demás porcentajes."),
+        (MOTION_STALE.clone(), "Las rutas cambiaron. Recarga antes de elegir una ruta."),
+        (MOTION_TARGET_GONE.clone(), "Elige un control de esta capa o borra sus rutas antes de quitarlo."),
+        ("Choose a response curve.", "Elige una curva de respuesta."),
+        ("Choose an audio bus or input.", "Elige un bus o una entrada de audio."),
+        ("Use a period of 1 to 600000 milliseconds.", "Usa un periodo de 1 a 600000 milisegundos."),
+        ("Choose a period above zero and up to 256 beats.", "Elige un periodo mayor que cero y de hasta 256 pulsos."),
+        ("Use a whole number as the random seed.", "Usa un entero como semilla aleatoria."),
+        ("Choose a signal for this route.", "Elige una señal para esta ruta."),
+        ("Use 1 to 64 percentages separated by spaces.", "Usa de 1 a 64 porcentajes separados por espacios."),
+        ("Enter hold and release. Total with attack must be at most 100%.", "Indica sostén y caída. Junto con el ataque deben sumar como máximo 100%."),
+        ("Choose a band from 1 to 8.", "Elige una banda de 1 a 8."),
+        ("Choose a bin from 0 to 512.", "Elige un bin de 0 a 512."),
+        ("Minimum cannot exceed maximum.", "El mínimo no puede superar el máximo."),
+        ("Rise and fall take 0 to 10000 milliseconds.", "La subida y la bajada duran de 0 a 10000 milisegundos."),
+        ("Use a trim of 0 to 1600 percent.", "Usa una ganancia de 0 a 1600 por ciento."),
+        ("Use up to four routes for each supported parameter.", "Usa hasta cuatro rutas por parámetro admitido."),
+        ("Save or reload before choosing another route.", "Guarda o recarga antes de elegir otra ruta."),
+        ("Save to delete this route and leave the other routes unchanged.", "Guarda para borrar esta ruta sin cambiar las demás."),
+        ("Phase sets attack. Enter hold and release as two percentages.", "Fase fija el ataque. Indica sostén y caída con dos porcentajes."),
+        ("Enter step percentages separated by spaces. Phase sets glide.", "Separa los porcentajes con espacios. Fase fija la transición entre pasos."),
+        ("Enter a band from 1 (bass) to 8 (treble).", "Indica una banda de 1 (graves) a 8 (agudos)."),
+        ("Enter a spectrum bin from 0 to 512. Each bin spans 46.875 Hz.", "Indica un bin de 0 a 512. Cada bin abarca 46,875 Hz."),
+        ("Enter the pulse width as a percentage of the cycle.", "Indica el ancho del pulso como porcentaje del ciclo."),
+        ("The same seed produces the same sequence on every run.", "La misma semilla genera siempre la misma secuencia."),
+        ("All audio routes on this layer share its bus or input and gain.", "Las rutas de audio de esta capa comparten fuente y ganancia."),
+        ("The route adds to the base value. Mute it by clearing Active.", "La ruta se suma al valor base. Desmarca Activa para omitirla.")
+    ] { out.push(pair.clone()) }
+    out
+}

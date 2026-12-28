@@ -122,8 +122,9 @@ pub fn Statement.format_lines(statement: Statement, indent: u64, mut lines: Vec<
             let frames_text = frames.format()
             lines.push("${pad}wait ${frames_text}")
         }
-        .Action { verb, effect, arguments } => {
-            let line = "${pad}${verb.word()}"
+        .Action { verb, effect, arguments, answer } => {
+            let prefix = if answer is .Some(name) { "let ${name} = try " } else { "" }
+            let line = "${pad}${prefix}${verb.word()}"
             match effect {
                 .Some(found) => {
                     line.push(" ")

@@ -6,7 +6,7 @@ namespace freemix.plugins
 // root with safe single-component names are inspected; symbolic links are
 // rejected so a bundle cannot escape the root.
 
-pub const MANIFEST_FILE_NAME: str = "plugin.ini"
+pub const MANIFEST_FILE_NAME: str = freemix.plugin_api.MANIFEST_FILE
 pub const MAX_PLUGIN_DIRECTORY_NAME_BYTES: u64 = 128
 
 /// Hard limits assigned to one isolated plugin instance.
@@ -75,7 +75,7 @@ pub struct DiscoveryPolicy {
 
 pub fn DiscoveryPolicy.default_policy() -> DiscoveryPolicy {
     DiscoveryPolicy {
-        host_abi: freemix.plugin_api.ApiVersion.new(1, 0),
+        host_abi: freemix.plugin_api.ApiVersion.new(AUDIO_API_MAJOR, AUDIO_API_MINOR),
         maximum_budget: ResourceBudget.new(256 * 1024 * 1024, 10_000_000, 1_000),
     }
 }
@@ -126,8 +126,7 @@ pub fn validate_plugin_root(root: str) -> () fails { DirectoryNameError } {
     let bytes = std.bytes.of_str(root)
     for i in 0..bytes.len() {
         let b = bytes[i]
-        if b == 0 { fail DirectoryNameError.ControlByte { byte: 0 } }
-        if b < 31 { fail DirectoryNameError.ControlByte { byte: b.to_u32() } }
+        if b < 32 || b == 127 { fail DirectoryNameError.ControlByte { byte: b.to_u32() } }
     }
     for segment in root.split("/") {
         if segment == ".." { fail DirectoryNameError.DotSegment }
@@ -181,17 +180,7 @@ pub struct CandidateScan {
 /// Pure candidate pass: filters names and reports rejected symlinks and names.
 pub fn filter_directory_candidates(entries: Vec<DirectoryCandidate>) -> CandidateScan {
     let sorted = entries.clone()
-    let i: u64 = 1
-    while i < sorted.len() {
-        let key = sorted[i].clone()
-        let j: u64 = i
-        while j > 0 && std.text.cmp(sorted[j - 1].name, key.name) is .Greater {
-            sorted[j] = sorted[j - 1].clone()
-            j -= 1
-        }
-        sorted[j] = key
-        i += 1
-    }
+    sorted.sort_by { a, b => std.text.cmp(a.name, b.name) }
     let directories: Vec<str> = Vec.new()
     let diagnostics: Vec<PluginScanDiagnostic> = Vec.new()
     for entry in sorted {
@@ -307,26 +296,6 @@ priv fn path_segments(path: str) -> Vec<str> {
     out
 }
 
-priv fn issue_from_catalog(error: freemix.plugin_api.CatalogError) -> DiscoveryIssue {
-    .Catalog(error.clone())
-}
-
-fn append_catalog_skips(
-    diagnostics: Vec<PluginScanDiagnostic>,
-    catalog: freemix.plugin_api.PluginCatalog,
-) -> Vec<PluginScanDiagnostic> {
-    let out = diagnostics.clone()
-    let skips = catalog.skipped()
-    for i in 0..skips.len() {
-        let skipped = skips[i].clone()
-        out.push(PluginScanDiagnostic {
-            directory: skipped.directory.clone(),
-            reason: issue_from_catalog(skipped.reason.clone()),
-        })
-    }
-    out.clone()
-}
-
 /// Checks one parsed manifest against the discovery policy. API major/minor
 /// must match the host exactly, matching plugin_api's `validate` contract.
 pub fn validate_manifest_policy(
@@ -360,166 +329,70 @@ pub fn validate_budget_policy(
     }
 }
 
-/// Scans `<root>/*/plugin.ini` under the filesystem service. Only direct,
-/// non-symlink subdirectories with safe names are inspected. Malformed or
-/// denied bundles are reported as diagnostics; never traps on I/O or parse
-/// failures. `needs { std.sys.Fs }` so tests run under `provide { std.sys.MemFs }`.
-pub fn scan_plugin_root(
-    root: str,
-    policy: DiscoveryPolicy,
-) -> PluginScanReport needs { std.sys.Fs } {
-    let diagnostics: Vec<PluginScanDiagnostic> = Vec.new()
-    let root_valid = try { validate_plugin_root(root)?; true } catch { _ => false }
-    if !root_valid {
-        let reason = try {
-            validate_plugin_root(root)?
-            DirectoryNameError.Empty
-        } catch {
-            error => error
-        }
-        diagnostics.push(PluginScanDiagnostic {
-            directory: root.clone(),
-            reason: DiscoveryIssue.RootInvalid { reason },
-        })
-        return PluginScanReport {
-            catalog: freemix.plugin_api.PluginCatalog.empty(),
-            diagnostics,
-            scanned_directories: 0,
-        }
-    }
-
-    let failure_detail = "root could not be listed".clone()
-    let listed: Option<Vec<std.sys.DirEntry>> = try {
-        .Some(std.sys.Fs.list(root)?)
-    } catch {
-        _ => .None
-    }
-    if listed is .None {
-        diagnostics.push(PluginScanDiagnostic {
-            directory: root.clone(),
-            reason: DiscoveryIssue.RootUnavailable { detail: failure_detail.clone() },
-        })
-        return PluginScanReport {
-            catalog: freemix.plugin_api.PluginCatalog.empty(),
-            diagnostics,
-            scanned_directories: 0,
-        }
-    }
-    let entries = listed ?? Vec.new()
-
-    // Pure candidate filter on the directory listing.
-    let candidates: Vec<DirectoryCandidate> = Vec.new()
-    for entry in entries {
-        candidates.push(DirectoryCandidate {
-            name: entry.name.clone(),
-            is_dir: entry.kind is std.sys.FileKind.Dir,
-            is_file: entry.kind is std.sys.FileKind.File,
-            is_symlink: entry.kind is std.sys.FileKind.Symlink,
-            is_other: entry.kind is std.sys.FileKind.Other,
-        })
-    }
-    let candidate_scan = filter_directory_candidates(candidates)
-    for diagnostic in candidate_scan.diagnostics {
-        diagnostics.push(diagnostic.clone())
-    }
-
-    let manifest_entries: Vec<(str, str)> = Vec.new()
-    let scanned: u64 = 0
-    for directory in candidate_scan.directories {
-        let manifest_path = plugin_manifest_path(root, directory.clone())
-        let stat: Option<std.sys.Stat> = try {
-            .Some(std.sys.Fs.lstat(manifest_path.clone())?)
-        } catch {
-            _ => .None
-        }
-        if stat is .None {
-            diagnostics.push(PluginScanDiagnostic {
-                directory: directory.clone(),
-                reason: DiscoveryIssue.ManifestMissing,
-            })
-            continue
-        }
-        if stat is .Some(metadata) {
-            if metadata.kind is std.sys.FileKind.Symlink {
-                diagnostics.push(PluginScanDiagnostic {
-                    directory: directory.clone(),
-                    reason: DiscoveryIssue.ManifestSymlink,
-                })
-                continue
-            }
-            if !(metadata.kind is std.sys.FileKind.File) {
-                diagnostics.push(PluginScanDiagnostic {
-                    directory: directory.clone(),
-                    reason: DiscoveryIssue.ManifestNotFile,
-                })
-                continue
-            }
-            if metadata.len > freemix.plugin_api.MAX_MANIFEST_BYTES {
-                diagnostics.push(PluginScanDiagnostic {
-                    directory: directory.clone(),
-                    reason: DiscoveryIssue.ManifestTooLarge {
-                        size: metadata.len,
-                        maximum: freemix.plugin_api.MAX_MANIFEST_BYTES,
-                    },
-                })
-                continue
-            }
-        }
-        let text_detail = "manifest could not be read as text".clone()
-        let text: Option<str> = try {
-            .Some(std.sys.Fs.read_text(manifest_path.clone())?)
-        } catch {
-            _ => .None
-        }
-        if text is .None {
-            diagnostics.push(PluginScanDiagnostic {
-                directory: directory.clone(),
-                reason: DiscoveryIssue.ManifestUnavailable { detail: text_detail.clone() },
-            })
-            continue
-        }
-        scanned += 1
-        let manifest_text = text ?? ""
-        manifest_entries.push((directory.clone(), manifest_text.clone()))
-    }
-
-    // Validate parsed manifests against the host API policy before feeding the
-    // catalog; malformed manifests are left to plugin_api.scan_entries so their
-    // exact CatalogError diagnostics are preserved.
-    let accepted: Vec<(str, str)> = Vec.new()
-    for entry in manifest_entries {
-        let parsed: Option<freemix.plugin_api.PluginManifest> = try {
-            let plugin = freemix.plugin_api.parse_manifest(entry.1.clone())?
-            .Some(plugin.manifest.clone())
-        } catch {
-            _ => .None
-        }
-        match parsed {
-            .Some(manifest) => {
-                let rejected: Option<DiscoveryIssue> = try {
-                    validate_manifest_policy(manifest, policy)?
-                    .None
-                } catch {
-                    issue => .Some(issue)
-                }
-                match rejected {
-                    .Some(issue) => diagnostics.push(PluginScanDiagnostic {
-                        directory: entry.0.clone(),
-                        reason: issue,
-                    }),
-                    .None => accepted.push(entry.clone()),
-                }
-            }
-            .None => accepted.push(entry.clone()),
-        }
-    }
-
-    let catalog = freemix.plugin_api.scan_entries(accepted)
-    let all_diagnostics = append_catalog_skips(diagnostics.clone(), catalog.clone())
+priv fn scan_failure(root: str, reason: DiscoveryIssue) -> PluginScanReport {
     PluginScanReport {
-        catalog,
-        diagnostics: all_diagnostics,
-        scanned_directories: scanned,
+        catalog: freemix.plugin_api.PluginCatalog.empty(),
+        diagnostics: [PluginScanDiagnostic { directory: root.clone(), reason: reason.clone() }],
+        scanned_directories: 0,
     }
 }
 
+/// A candidate can change between listing, inspection and reading. Bound
+/// the read itself, refuse links and retain only a consistent observation.
+priv fn read_plugin_manifest(root: str, directory: str) -> str needs { std.sys.Fs } fails { DiscoveryIssue } {
+    let bundle = join_plugin_path(root, directory)
+    let unavailable = DiscoveryIssue.ManifestUnavailable { detail: "manifest could not be read as text" }
+    let folder = std.sys.Fs.lstat(bundle) catch { _ => fail unavailable }
+    if folder.kind != .Dir { fail DiscoveryIssue.SymlinkEscape }
+    let path = plugin_manifest_path(root, directory)
+    let before = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail DiscoveryIssue.ManifestMissing,
+        _ => fail unavailable,
+    }
+    if before.kind == .Symlink { fail DiscoveryIssue.ManifestSymlink }
+    if before.kind != .File { fail DiscoveryIssue.ManifestNotFile }
+    let maximum = freemix.plugin_api.MAX_MANIFEST_BYTES
+    if before.len > maximum { fail DiscoveryIssue.ManifestTooLarge { size: before.len, maximum } }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, maximum) catch { _ => fail unavailable }
+    if (try std.sys.Fs.lstat(bundle)) != .Ok(folder) || (try std.sys.Fs.lstat(path)) != .Ok(before) { fail unavailable }
+    std.text.from_utf8_slice(bytes.view_of()) catch { _ => fail unavailable }
+}
+
+/// Reads the manifests of direct child directories under the configured
+/// folder. Nothing in the folder is executed or treated as an approval.
+pub fn scan_plugin_root(root: str, policy: DiscoveryPolicy) -> PluginScanReport needs { std.sys.Fs } {
+    if (try validate_plugin_root(root)) is .Err(reason) { return scan_failure(root, .RootInvalid { reason }) }
+    let unavailable = DiscoveryIssue.RootUnavailable { detail: "root could not be listed" }
+    let .Ok(dir) = (try std.sys.Fs.lstat(root)) else { return scan_failure(root, unavailable) }
+    if dir.kind != .Dir { return scan_failure(root, unavailable) }
+    let .Ok(entries) = (try std.sys.Fs.list(root)) else { return scan_failure(root, unavailable) }
+    let candidates = entries.map { entry => DirectoryCandidate {
+        name: entry.name.clone(), is_dir: entry.kind == .Dir, is_file: entry.kind == .File,
+        is_symlink: entry.kind == .Symlink, is_other: entry.kind == .Other,
+    } }
+    let scan = filter_directory_candidates(candidates)
+    let report = PluginScanReport {
+        catalog: freemix.plugin_api.PluginCatalog.empty(), diagnostics: scan.diagnostics.clone(), scanned_directories: 0,
+    }
+    for directory in scan.directories {
+        let text = match try read_plugin_manifest(root, directory) {
+            .Ok(value) => value,
+            .Err(reason) => {
+                report.diagnostics.push(PluginScanDiagnostic { directory: directory.clone(), reason })
+                continue
+            },
+        }
+        report.scanned_directories += 1
+        let parsed = try freemix.plugin_api.parse_manifest(text)
+        if parsed is .Ok(plugin) && (try validate_manifest_policy(plugin.manifest, policy)) is .Err(reason) {
+            report.diagnostics.push(PluginScanDiagnostic { directory: directory.clone(), reason })
+            continue
+        }
+        report.catalog.consider(directory, parsed)
+    }
+    for skip in report.catalog.skipped() {
+        report.diagnostics.push(PluginScanDiagnostic { directory: skip.directory.clone(), reason: .Catalog(skip.reason.clone()) })
+    }
+    report.diagnostics.sort_by { a, b => std.text.cmp(a.directory, b.directory) }
+    move report
+}

@@ -21,7 +21,8 @@ pub struct StatisticsRow {
     /// Such as `memory.container_used`.
     pub metric: str
     /// permille, core_permille, bytes, bytes_per_second, bits_per_second,
-    /// seconds, microseconds, millidegrees, per_second, centipercent or count.
+    /// seconds, microseconds, millidegrees, per_second, centipercent, count,
+    /// ppm_faster or ppm_slower.
     pub unit: str
     /// Which thread, interface, volume or input number, where there are several.
     @std.Json(omit_empty: true) pub subject: str = ""
@@ -301,17 +302,71 @@ priv fn validate_picture(picture: Option<PictureFitRow>) fails { WireError } {
     if !statistics_token(c.remove, 16) || !printable(c.name, 64) { fail bad_statistics("picture") }
 }
 
+/// A rehearsal with too little evidence omits its pair of counters. A
+/// zero would falsely say the station could not play a single layer.
+priv fn validate_texture_row(row: StatisticsRow) fails { WireError } {
+    let upper = match row.metric {
+        "texture.layers" | "texture.sustained" | "texture.estimate" => 64u64,
+        "texture.frames" => 120u64,
+        "texture.work_p99" | "texture.marginal" => 0u64,
+        _ => return,
+    }
+    let unit = if upper == 0 { "microseconds" } else { "count" }
+    let n = row.value ?? 0
+    if row.unit != unit || row.subject.is_empty() || n == 0 || (upper != 0 && n > upper) { fail bad_statistics("rows") }
+}
+
+/// Statistics gauges are unsigned. The unit keeps the direction of the
+/// correction on the same row. Do not invent a zero for a stopped clock.
+pub fn SourceSyncSample.correction_row(s: SourceSyncSample) -> Option<StatisticsRow> {
+    let m = s.correction_mppm
+    if s.input.value == 0 || s.state != .Running || m % 1_000 != 0 || m < -MAX_SOURCE_SYNC_MPPM || m > MAX_SOURCE_SYNC_MPPM {
+        return .None
+    }
+    .Some(StatisticsRow {
+        metric: "sound.correction_ppm", subject: "${s.input.value}",
+        unit: if m < 0 { "ppm_slower" } else { "ppm_faster" },
+        value: .Some((abs_i64(m) / 1_000).to_u64()),
+    })
+}
+
+priv fn signed_correction(row: StatisticsRow) -> Option<i64> {
+    let n = row.value?
+    if n > MAX_SOURCE_SYNC_MPPM.to_u64() / 1_000 { return .None }
+    let input = std.num.parse_u64(row.subject) ?? 0
+    if input == 0 || row.subject != "${input}" { return .None }
+    match row.unit {
+        "ppm_faster" => .Some(n.to_i64()),
+        "ppm_slower" if n > 0 => .Some(-n.to_i64()),
+        _ => .None,
+    }
+}
+
+/// One reading for both operator surfaces. A positive sign means that
+/// the mixer consumes the source faster than its nominal rate.
+pub fn StatisticsRow.correction_text(row: StatisticsRow) -> Option<str> {
+    if row.metric != "sound.correction_ppm" { return .None }
+    let n = signed_correction(row)?
+    .Some(if n > 0 { "+${n} ppm" } else { "${n} ppm" })
+}
+
+priv fn validate_counter(row: StatisticsRow) fails { WireError } {
+    if !statistics_token(row.metric, 40) || !statistics_token(row.unit, 24) || !printable(row.subject, 32) { fail bad_statistics("rows") }
+    if row.value.is_some() == row.missing.is_some() { fail bad_statistics("missing") }
+    if row.missing is .Some(why) && !statistics_token(why, 24) { fail bad_statistics("missing") }
+    if row.metric is "encoder.hardware_open" | "encoder.hardware_active" | "encoder.hardware_draining" | "encoder.hardware_limit" {
+        if row.unit != "count" || !row.subject.is_empty() { fail bad_statistics("rows") }
+    }
+    if row.metric == "sound.correction_ppm" && signed_correction(row).is_none() { fail bad_statistics("rows") }
+    validate_texture_row(row)?
+}
+
 pub fn StatisticsMessage.validate(m: StatisticsMessage) fails { WireError } {
     validate_request_id(m.request_id)?
     match m.body {
         .Page(page) => {
             if page.rows.len() > MAX_STATISTICS_ROWS { fail bad_statistics("rows") }
-            for row in page.rows {
-                if !statistics_token(row.metric, 40) || !statistics_token(row.unit, 24) || !printable(row.subject, 32) { fail bad_statistics("rows") }
-                // Exactly one of the two.
-                if row.value.is_some() == row.missing.is_some() { fail bad_statistics("missing") }
-                if row.missing is .Some(why) && !statistics_token(why, 24) { fail bad_statistics("missing") }
-            }
+            for row in page.rows { validate_counter(row)? }
             if page.encoders.len() > MAX_STATISTICS_ENCODERS { fail bad_statistics("encoders") }
             for row in page.encoders { if !statistics_token(row.kind, 16) || !statistics_token(row.pace, 16) { fail bad_statistics("encoders") } }
             if !statistics_token(page.extra.answer, 16) || !statistics_token(page.extra.reason, 32) { fail bad_statistics("extra") }

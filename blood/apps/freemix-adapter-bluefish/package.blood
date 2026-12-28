@@ -6,6 +6,5 @@ Package {
     ffi: Ffi {}
     deps: [
         Dep { name: "freemix.adapter", allow_ffi: true }
-        Dep { name: "freemix.devices", allow_ffi: true }
     ]
 }

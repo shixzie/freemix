@@ -1,0 +1,87 @@
+namespace freemix_studio_main
+
+test "Studio still: supervised capture grants an explicit folder without enabling vMix" {
+    let options = t_options(["--project", "a.freemix", "--outputs", "--stills-dir", "/Shows/Photos"].to_vec())?
+    assert options.outputs && options.page == .Controls && options.grants.native_media
+    assert options.grants.args == ["--stills-dir", "/Shows/Photos"].to_vec()
+    assert help_text().contains("--stills-dir") && help_text().contains("confirms queuing")
+    assert (try t_options(["--control", "127.0.0.1:9100", "--outputs", "--stills-dir", "/Photos"].to_vec())).is_err()
+    assert (try t_options(["--project", "a.freemix", "--outputs", "--stills-dir", "relative"].to_vec())).is_err()
+    assert (try t_options(["--project", "a.freemix", "--outputs", "--stills-dir", "/a", "--stills-dir", "/b"].to_vec())).is_err()
+}
+
+test "Studio still: Program or an off-air input can be captured through a locked show and a running mix" {
+    let view = still_check_view()
+    let (menu, kept) = still_choices(view, .None, false)
+    assert menu[0].1 == "Program" && menu[0].0.is_none() && kept.is_none() && menu[1].1 != menu[2].1
+    let shot = freemix.studio_admin.StillShot { name: "Finish", server: view.catalogue_server.clone() }
+    assert freemix.studio_admin.still_issue(view, shot).is_none()
+    shot.source = menu[3].0
+    assert shot.source is .Some(source) && source.id == 5000000000 && source.since == view.inputs[2].source_revision
+    assert freemix.studio_admin.still_issue(view, shot).is_none()
+    shot.name = "../other"
+    assert freemix.studio_admin.still_issue(view, shot) == .Some(.Name)
+    shot.name = "Finish"
+    view.busy = true
+    assert freemix.studio_admin.still_issue(view, shot) == .Some(.Busy)
+    view.busy = false
+    view.can_take_mix = false
+    assert freemix.studio_admin.still_issue(view, shot) == .Some(.Role)
+    view.online = false
+    assert freemix.studio_admin.still_issue(view, shot) == .Some(.Offline)
+}
+
+test "Studio still: reordered and replaced inputs never retarget a pending choice" {
+    let view = still_check_view()
+    let (menu, _) = still_choices(view, .None, false)
+    view.inputs.reverse()
+    view.catalogue.reverse()
+    let (moved, kept) = still_choices(view, menu[3].0, true)
+    assert moved[1].0 == kept && kept == menu[3].0 && guide_label(moved[0].1, .Es) == "Programa"
+    let shot = freemix.studio_admin.StillShot { name: "Finish", server: view.catalogue_server.clone(), source: kept }
+    assert freemix.studio_admin.still_issue(view, shot).is_none()
+    let missing = Option.Some(freemix.studio_admin.InputIdentity {})
+    view.inputs[0].source_revision += 1
+    let (changed, pick) = still_choices(view, kept, true)
+    assert pick == missing && changed.any { row => row.0 == missing && guide_label(row.1, .Es) == "Elige una fuente" }
+    assert freemix.studio_admin.still_issue(view, shot) == .Some(.Changed)
+    shot.source = pick
+    assert freemix.studio_admin.still_issue(view, shot) == .Some(.Changed)
+    shot.source = changed[1].0
+    assert freemix.studio_admin.still_issue(view, shot).is_none()
+    let .Some(server) = view.catalogue_server.clone() else { assert false; return }
+    server.state_epoch += 1
+    view.catalogue_server = .Some(server)
+    let (_, restart) = still_choices(view, shot.source, false)
+    assert restart == missing
+    shot.source = .None
+    assert freemix.studio_admin.still_issue(view, shot) == .Some(.Changed)
+}
+
+test "Studio still: changing the source behind a virtual input requires choosing it again" {
+    let view = still_check_view()
+    view.catalogue[1].shows = .Some(view.catalogue[0].input)
+    let (items, _) = still_choices(view, .None, false)
+    let shot = freemix.studio_admin.StillShot { name: "Frame", server: view.catalogue_server.clone(), source: items[2].0 }
+    assert freemix.studio_admin.still_issue(view, shot).is_none()
+    view.inputs[0].source_revision += 1
+    assert freemix.studio_admin.still_issue(view, shot) == .Some(.Changed)
+    let (_, missing) = still_choices(view, shot.source, true)
+    assert missing is .Some(source) && source.id == 0
+}
+
+test "Studio still: bilingual feedback distinguishes queuing, refusal and a lost receipt" {
+    let notice = freemix.studio_admin.StillNotice { phase: .Queued, file: "Llegada ñ.png" }
+    let queued = still_feedback(.Some(notice.clone()), .None, .En)
+    assert queued.0 == "Queued · Program · Llegada ñ.png" && queued.1.contains("folder")
+    assert still_feedback(.Some(notice.clone()), .None, .Es).0 == "En cola · Programa · Llegada ñ.png"
+    assert still_feedback(.Some(notice.clone()), .Some(.Name), .En).0 == queued.0
+    notice.phase = .Refused(.Folder)
+    assert still_feedback(.Some(notice.clone()), .None, .Es).1.contains("--stills-dir")
+    notice.phase = .Unknown
+    assert still_feedback(.Some(notice.clone()), .None, .En).1.contains("before repeating")
+    assert still_feedback(.Some(notice), .None, .Es).1.contains("antes de repetir")
+    let .Some((entry, _)) = guide_tagged(guide_actions(), TAG_STILL) else { assert false; return }
+    assert entry.need == .Take && entry.what.en.contains("lossless") && entry.what.es.contains("sin pérdida")
+    assert guide_menu_title(freemix.ui.guide_locale(.Es), "Capture PNG", TAG_STILL) == "Capturar PNG"
+}

@@ -117,3 +117,14 @@ test "settings exchange: edits wait for each other, pass live commands and stop 
     assert gone.next(SettingsLink {}, 0).is_none() && gone.state == .Lost
     assert SettingsRun.new([], 5).state == .Done
 }
+
+test "visual cue: a settings file preserves the selection and exact absolute value" {
+    let token = "visual.9.17.rgb-a.0.1"
+    let step: freemix.protocol.WireCueAction = .Visual { control: freemix.types.VisualParameter {
+        scene: 9, layer: 17, key: "rgb-a", index: 0, millionths: 1,
+    } }
+    assert exchange_token(step) == .Some(token) && exchange_wire_step(token) == .Some(step)
+    for bad in ["visual.9.17.rgb-a.01.1", "visual.9.17.rgb-a.0.-1", "visual.9.17.rgb.a.0.1"] {
+        assert exchange_wire_step(bad).is_none()
+    }
+}

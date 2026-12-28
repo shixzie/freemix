@@ -1,0 +1,31 @@
+namespace freemix.protocol
+
+test "source correction: signed readings have one wire representation and reject an absent input, bad unit or range" {
+    let s = test_source_sync().sources[0]
+    let rows: Vec<StatisticsRow> = []
+    for ppm in [-12i64, 0, 12] {
+        s.input.value = rows.len() + 1
+        s.correction_mppm = ppm * 1_000
+        let .Some(row) = s.correction_row() else { assert false; return }
+        rows.push(move row)
+    }
+    let page = StatisticsPage { at_ms: 1, cost_us: 3, rows: move rows,
+        extra: ExtraEncodeRow { answer: "unknown", reason: "no_encoder" } }
+    let message = StatisticsMessage { server: test_server(), request_id: "clock", body: .Page(move page) }
+    let line = encode_server_line(.Statistics(message.clone()))?
+    assert line.contains(r#"{"metric":"sound.correction_ppm","unit":"ppm_slower","subject":"1","value":12,"missing":null}"#)
+    assert line.contains(r#"{"metric":"sound.correction_ppm","unit":"ppm_faster","subject":"2","value":0,"missing":null}"#)
+    assert line.contains(r#"{"metric":"sound.correction_ppm","unit":"ppm_faster","subject":"3","value":12,"missing":null}"#)
+    assert decode_server_line(line)? == .Statistics(message)
+    for bad in ["", "0", "01", "source", "18446744073709551616"] {
+        assert (try decode_server_line(line.replace(r#""subject":"1""#, "\"subject\":\"${bad}\""))).is_err()
+    }
+    assert (try decode_server_line(line.replace("ppm_slower", "ppm"))).is_err()
+    assert (try decode_server_line(line.replace("ppm_faster", "ppm_slower"))).is_err()
+    assert (try decode_server_line(line.replace(r#""value":12"#, r#""value":1000001"#))).is_err()
+    s.state = .Priming
+    assert s.correction_row().is_none()
+    s.state = .Running
+    s.correction_mppm = -500
+    assert s.correction_row().is_none()
+}

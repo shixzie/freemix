@@ -269,6 +269,19 @@ def replay(d, v):
 
     # Program shows deck A from here on.
     a = v.number("Replay A")
+    def sound_is(expected):
+        try:
+            with open(f"{d.dir}/store/decks.json") as book:
+                decks = json.load(book)["decks"]
+        except FileNotFoundError:
+            return False
+        return all(decks[name]["sound"] == expected for name in ("a", "b"))
+
+    v.refused("ReplaySetAudioSource", Value=3)
+    v.do("ReplaySetAudioSource", Value=2)
+    until("both decks take sound from camera 2", lambda: sound_is({"Camera": {"id": 102}}))
+    v.do("ReplaySetAudioSource", Value="Follow")
+    until("each deck follows its own camera", lambda: sound_is("Angle"))
     v.do("ReplayACamera1")
     v.do("ActiveInput", Input=a)
     v.do("ReplayPlayLastEvent", Channel="A")
@@ -492,6 +505,11 @@ def page(d, v):
             return (r > 180) == red and (b > 180) == blue
         until(what, seen, 40)
     colour("the page is red", True, False)
+    # This fixture has a private address grant and no interaction grant.
+    # A live device switch can never turn that into permission to type.
+    for device in ("Keyboard", "Mouse"):
+        for state in ("Disabled", "Enabled"):
+            v.refused("Browser" + device + state, Input=number)
     v.do("BrowserNavigate", Input=number, Value=d.page.replace("/red", "/blue"))
     colour("the next page is blue", False, True)
     v.do("BrowserBack", Input=number)
@@ -507,11 +525,42 @@ def page(d, v):
 def data(d, v):
     title = v.number("Score")
     texts = lambda: [t.text for t in v.input(title).iter("text")][:2]
+
+    def settled(wanted):
+        rows = d.graphics("data.mappings", {}, "--grant", "graphics-read")["mappings"]
+        row = next(r for r in rows if r["mapping"] == "score")
+        return row["state"] == wanted and not row["detail"]["waiting"]
+
     until("the first row", lambda: texts() == ["Ana", "3"], 20)
     for function, value, wanted in (("DataSourceNextRow", "scores", ["Bo", "5"]), ("DataSourceSelectRow", "scores,2", ["Cy", "8"]), ("DataSourcePreviousRow", "scores", ["Bo", "5"])):
         v.do(function, Value=value)
         until(function, lambda: texts() == wanted)
     passed("data source: next, select and previous row of a CSV file change the title")
+    until("ready for automatic movement", lambda: settled("current"))
+    v.do("DataSourceAutoNextOn", Value="scores")
+    v.do("DataSourcePause", Value="score,Table")
+    until("held", lambda: settled("held"))
+    with open(f"{WORK}/feeds/scores.csv", "w") as f:
+        f.write("home,score\nAna,3\nBo,6\nCy,8\n")
+    # One complete listener dwell and several source polls.
+    time.sleep(5.4)
+    check(texts() == ["Bo", "5"], "a paused title changed", texts())
+    v.do("DataSourcePlay", Value="scores")
+    until("the held row picks up its new score", lambda: texts() == ["Bo", "6"])
+    until("the next dwell advances exactly one row", lambda: texts() == ["Cy", "8"])
+    v.do("DataSourceAutoNextOff", Value="score")
+    until("ready after automatic movement", lambda: settled("current"))
+    v.do("DataSourcePlayPause", Value="scores")
+    until("held by toggle", lambda: settled("held"))
+    v.do("DataSourcePlayPause", Value="scores")
+    until("released by toggle", lambda: settled("current"))
+    v.do("DataSourceSelectRow", Value="scores,0")
+    until("back on the first row", lambda: texts() == ["Ana", "3"] and settled("current"))
+    v.do("DataSourceAutoNextOnOff", Value="score")
+    v.do("DataSourceAutoNextOnOff", Value="scores")
+    time.sleep(5.4)
+    check(texts() == ["Ana", "3"], "auto next kept running after cancellation", texts())
+    passed("data holds survive updated cells, resume and release the five-second automatic advance")
 
 
 def sound(d, v):

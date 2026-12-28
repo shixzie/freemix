@@ -137,6 +137,22 @@ test "replay marks and last-N ranges validate" {
     assert reversed
 }
 
+test "replay bin playlists: saved events carry only supported speeds" {
+    let db = EventDatabase.new()
+    let event = ev_event(1, 500_000_000, 1_500_000_000, ev_two_cameras(), 1)
+    assert !std.json.encode<ReplayEvent>(event).contains("playlist_percent")
+    for percent in [0u8, 1, 27, 125, 255] {
+        event.playlist_percent = .Some(percent)
+        assert (try EventDatabase.insert_event(mut db, event)) is .Err(.InvalidSpeed(_))
+        assert db.events.is_empty()
+    }
+    event.playlist_percent = .Some(75)
+    let text = std.json.encode<ReplayEvent>(event)
+    assert text.ends_with(",\"playlist_percent\":75}")
+    EventDatabase.insert_event(mut db, std.json.decode<ReplayEvent>(text)?)?
+    assert db.events[0] == event
+}
+
 test "capture event validates coverage frames and protects every angle" {
     let catalog = ev_catalog()?
     let timeline = ev_timeline()?

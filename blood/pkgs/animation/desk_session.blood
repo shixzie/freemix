@@ -499,6 +499,19 @@ pub fn KeySession.apply_preset(mut s: KeySession, target: u64, preset: Animation
     true
 }
 
+/// A local preset changes the draft in one undoable step. The ordinary
+/// save still checks the project and the server revision.
+pub fn KeySession.apply_motion(mut s: KeySession, target: u64, motion: KeyMotion, at: u32, duration: u32) -> bool {
+    if !s.ready() { return false }
+    let .Some(t) = s.target(target) else { return false }
+    let next = s.doc.clone()
+    match (try key_motion_apply(mut next, t, s.canvas, motion, at, duration)) {
+        .Ok(marks) => s.commit(next, marks)
+        .Err(e) => return s.failed(e)
+    }
+    true
+}
+
 pub fn KeySession.copy_keys(mut s: KeySession) -> bool {
     if !s.loaded || s.marks.is_empty() { return false }
     s.copies = s.doc.copy_marked(s.marks)

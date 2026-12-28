@@ -1,0 +1,45 @@
+namespace freemix_screen_probe
+
+// Synthetic pixels, no AppKit, permission or screen.
+priv fn own_test_picture(square: bool, channel: u64) -> Vec<u8> {
+    let out = Vec.zeroed_u8(120 * 60 * 4)
+    let x0 = if square { 30u64 } else { 0u64 }
+    for y in 0..60 {
+        for x in x0..120 - x0 {
+            let i = (y * 120 + x) * 4
+            if x - x0 < 40 { out[i + channel] = 255 } else { out[i] = 255 }
+            out[i + 3] = 255
+        }
+    }
+    move out
+}
+
+test "own window: probes distinguish the moving card, fitted square and true crop" {
+    let start = own_test_picture(false, 1)
+    let next = own_test_picture(false, 2)
+    let square = own_test_picture(true, 2)
+    assert card_matches(.Green, start) && !card_matches(.Blue, start)
+    assert card_matches(.Blue, next) && !card_matches(.Square, next)
+    assert card_matches(.Square, square) && !card_matches(.Blue, square)
+    assert !card_matches(.Crop, next) && !card_matches(.Crop, square)
+    let crop = Vec.zeroed_u8(120 * 60 * 4)
+    for i in 0..120 * 60u64 {
+        crop[4 * i + 2] = 255
+        crop[4 * i + 3] = 255
+    }
+    assert card_matches(.Crop, crop) && !card_matches(.Green, crop)
+    square[(30 * 120 + 10) * 4 + 3] = 255
+    assert !card_matches(.Square, square)
+    assert !card_matches(.Crop, crop[0..crop.len() - 1])
+}
+
+// The production probe shows a small, click-through window. Only do
+// this on an explicitly selected native run with an active desktop.
+@target(os: "macos")
+test "own window: live card follows its colours, resize, crop and close without another application" {
+    let asked = provide { std.sys.SystemEnv } { std.sys.Env.var("FM_TEST_OWN_WINDOW") == .Some("1") }
+    if !asked { return }
+    provide { std.Unsafe, std.sys.Clock.Live, std.sys.SystemStdio, CardKit, freemix.devices.KitSys, freemix.devices.Displays } {
+        assert run_own_window() == 0
+    }
+}

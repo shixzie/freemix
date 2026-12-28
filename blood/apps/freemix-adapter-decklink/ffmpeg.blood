@@ -56,12 +56,18 @@ pub fn cards(text: str) -> Vec<Card> {
 
 /// By FFmpeg's own name, which is the card's persistent handle, or by the words that people see if only one card has them.
 pub fn find_card(all: Vec<Card>, device: str) -> Option<Card> {
-    let named: Vec<Card> = []
-    for c in all {
-        if grant_name(c.name) == device { return .Some(c.clone()) }
-        if grant_name(c.words) == device { named.push(c.clone()) }
+    // Distinct handles can collapse to the same grant spelling.
+    for handle in [true, false] {
+        let match_at: Option<u64> = .None
+        for i in 0..all.len() {
+            let name = if handle { grant_name(all[i].name) } else { grant_name(all[i].words) }
+            if name != device { continue }
+            if match_at.is_some() { return .None }
+            match_at = .Some(i)
+        }
+        if match_at is .Some(i) { return .Some(all[i].clone()) }
     }
-    if named.len() == 1 { .Some(named[0].clone()) } else { .None }
+    .None
 }
 
 /// The table of `-list_formats 1`: `\tHp50\t\t1920x1080 at 50000/1000 fps (interlaced, upper field first)`.
@@ -88,6 +94,17 @@ pub fn card_modes(text: str) -> Vec<CardMode> {
     out
 }
 
+/// Modes are compared by dimensions, normalized clock and field order. The
+/// card's local mode code is not a portable identity.
+priv fn paired_modes(fill: [CardMode], key: [CardMode]) -> Vec<CardMode> fails { freemix.adapter.AdapterEnd } {
+    let common: Vec<CardMode> = []
+    for f in fill {
+        if (key.any { k => k.mode == f.mode }) { common.push(f.clone()) }
+    }
+    if common.is_empty() { fail .Refused(.Mode) }
+    common
+}
+
 /// What a connector's name asks for.
 @derive(Eq, Show)
 pub enum Connector {
@@ -101,7 +118,7 @@ pub enum Connector {
 pub fn connector(text: str, output: bool) -> Option<Connector> {
     if output {
         if text == "out" { return .Some(.Fill) }
-        if text.starts_with("key:") && text.len() > 4 { return .Some(.Keyed(text[4..].clone())) }
+        if freemix.devices.bridge_key_partner(text) is .Some(key) { return .Some(.Keyed(move key)) }
         return .None
     }
     if text == "in" { return .Some(.Input("")) }

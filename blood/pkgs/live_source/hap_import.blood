@@ -1,0 +1,141 @@
+namespace freemix.live_source
+
+// Offline only. Hold both files open until the decision. Never reopen
+// an output name for writing, including when the command is retried.
+priv struct HapNames {
+    source: str
+    quicktime: bool
+    original: std.sys.Stat
+    folder: str
+    parent: std.sys.FileId
+    target: str
+}
+
+priv fn hap_names(path: str) -> HapNames needs { std.sys.Fs } fails { HapFault } {
+    if !clean(path, 4080) || path.contains("://") { fail HapFault.Path }
+    let name = std.text.ascii_lower_str(path)
+    let quicktime = name.ends_with(".mp4") || name.ends_with(".mov")
+    if !quicktime && !name.ends_with(".mkv") && !name.ends_with(".webm") { fail HapFault.Path }
+    let original = std.sys.Fs.lstat(path) catch { _ => fail HapFault.Path }
+    if original.kind != .File || original.file_id().is_none() || original.len == 0 { fail HapFault.Path }
+    if original.len > HAP_MAX_BYTES { fail HapFault.Capacity }
+    let source = std.sys.Fs.resolve(path) catch { _ => fail HapFault.Path }
+    let folder = std.path.parent(source) catch { _ => fail HapFault.Path }
+    let info = std.sys.Fs.lstat(folder) catch { _ => fail HapFault.Path }
+    let .Some(parent) = info.file_id() else { fail HapFault.Path }
+    if info.kind != .Dir || !clean(source, 4080) { fail HapFault.Path }
+    HapNames { target: "${source}.hap.mov", source: move source, quicktime, original, folder: move folder, parent }
+}
+
+priv fn hap_intact(path: str, fd: std.os.Fd, expected: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_fd(fd)) == .Ok(expected) && (try std.sys.Fs.lstat(path)) == .Ok(expected)
+}
+
+priv fn hap_parent(names: HapNames) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.lstat(names.folder)) is .Ok(info) && info.kind == .Dir && info.file_id() == .Some(names.parent)
+}
+
+priv fn hap_absent(path: str) needs { std.sys.Fs } fails { HapFault } {
+    let _ = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        _ => fail HapFault.Storage,
+    }
+    fail HapFault.Collision
+}
+
+priv fn hap_remove(path: str, id: std.sys.FileId) -> bool needs { std.sys.Fs } {
+    let named = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return true,
+        _ => return false,
+    }
+    named.kind == .File && named.file_id() == .Some(id) && (try std.sys.Fs.remove(path)).is_ok()
+}
+
+// Separate open descriptions keep a seek in ffprobe out of the encoder.
+priv fn hap_inspect(path: str, expected: std.sys.Stat, quicktime: bool, progress: HapProgress, proceed: |HapProgress| -> bool from { proceed }) -> HapTrack
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes } fails { HapFault } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => fail HapFault.SourceChanged }
+    defer std.sys.Fs.close_quiet(move fd)
+    if !hap_intact(path, fd, expected) { fail HapFault.SourceChanged }
+    let report = hap_run(hap_probe_spec(fd, quicktime), progress, proceed)?
+    if !hap_intact(path, fd, expected) { fail HapFault.SourceChanged }
+    hap_track(report)?
+}
+
+priv fn hap_finish(names: HapNames, temporary: str, id: std.sys.FileId, bytes: u64) needs { std.sys.Fs } fails { HapFault } {
+    let published = std.sys.Fs.lstat(names.target) catch { _ => fail HapFault.Storage }
+    if published.file_id() != .Some(id) || published.len != bytes || !hap_parent(names) { fail HapFault.Storage }
+    if !hap_remove(temporary, id) { fail HapFault.Cleanup }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(names.folder)) catch { _ => fail HapFault.Storage }
+}
+
+priv fn hap_publish(names: HapNames, temporary: str, id: std.sys.FileId, bytes: u64) needs { std.sys.Fs } fails { HapFault } {
+    // Creating a hard link is one no-replace publication on this volume.
+    // An existing movie or symlink wins a race with the encoder.
+    std.sys.Fs.link_os(std.path.OsPath.from_str(temporary), std.path.OsPath.from_str(names.target)) catch {
+        std.sys.IoError { kind: .Exists, .. } => fail HapFault.Collision,
+        _ => fail HapFault.Storage,
+    }
+    hap_finish(names, temporary, id, bytes) catch {
+        error => {
+            if !hap_remove(names.target, id) { fail HapFault.Cleanup }
+            fail error
+        }
+    }
+}
+
+priv fn hap_convert(names: HapNames, source: std.os.Fd, temporary: str, output: std.os.Fd, id: std.sys.FileId,
+    plan: HapPlan, proceed: |HapProgress| -> bool from { proceed }) -> u64
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes } fails { HapFault } {
+    let progress = HapProgress { phase: .Encode, total: plan.frames, maximum_bytes: plan.maximum_bytes }
+    let _ = hap_run(hap_encoder(source, output, plan, names.quicktime)?, progress, proceed)?
+    std.sys.Fs.sync(output, .Stable) catch { _ => fail HapFault.Storage }
+    let written = std.sys.Fs.stat_fd(output) catch { _ => fail HapFault.Storage }
+    if written.len == 0 || written.len >= plan.maximum_bytes || written.file_id() != .Some(id) { fail HapFault.Verification }
+    progress.phase = .Verify
+    progress.frames = plan.frames
+    let result = hap_inspect(temporary, written, true, progress, proceed)?
+    if !hap_matches(plan, result) { fail HapFault.Verification }
+    progress.phase = .Publish
+    if !proceed(progress) { fail HapFault.Cancelled }
+    if !hap_intact(names.source, source, names.original) || !hap_parent(names) { fail HapFault.SourceChanged }
+    if !hap_intact(temporary, output, written) { fail HapFault.Verification }
+    hap_publish(names, temporary, id, written.len)?
+    written.len
+}
+
+priv fn hap_stage(names: HapNames, source: std.os.Fd, plan: HapPlan, proceed: |HapProgress| -> bool from { proceed }) -> u64
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes } fails { HapFault } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("hap")
+    let temporary = std.path.join(names.folder, ".freemix-hap-${pid}-${nonce}.part")
+    if !hap_parent(names) { fail HapFault.SourceChanged }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temporary), .ReadWriteCreateNew, 0o600) catch { _ => fail HapFault.Storage }
+    defer std.sys.Fs.close_quiet(move fd)
+    let empty = std.sys.Fs.stat_fd(fd) catch { _ => fail HapFault.Cleanup }
+    let .Some(id) = empty.file_id() else { fail HapFault.Cleanup }
+    hap_convert(names, source, temporary, fd, id, plan, proceed) catch {
+        error => {
+            if !hap_remove(temporary, id) { fail HapFault.Cleanup }
+            fail error
+        }
+    }
+}
+
+/// A sidecar beside a single regular local movie. The original is never
+/// edited. A plan performs only the probe and reports the upper size bound.
+/// Return false from proceed to cancel before publication.
+pub fn import_hap(path: str, wanted: HapFormat, plan_only: bool, budget: u64, proceed: |HapProgress| -> bool from { proceed })
+    -> HapImport needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes } fails { HapFault } {
+    let names = hap_names(path)?
+    if !plan_only { hap_absent(names.target)? }
+    let source = std.sys.Fs.open(names.source, .ReadNonBlockNoFollow) catch { _ => fail HapFault.Path }
+    defer std.sys.Fs.close_quiet(move source)
+    if !hap_intact(names.source, source, names.original) { fail HapFault.SourceChanged }
+    let track = hap_inspect(names.source, names.original, names.quicktime, HapProgress { phase: .Inspect }, proceed)?
+    let plan = hap_plan(track, wanted)?
+    let out = HapImport { path: names.target.clone(), format: plan.format, frames: plan.frames, maximum_bytes: plan.maximum_bytes }
+    if plan_only { return move out }
+    if plan.maximum_bytes > budget { fail HapFault.NoSpace { needed: plan.maximum_bytes } }
+    out.bytes = hap_stage(names, source, plan, proceed)?
+    move out
+}

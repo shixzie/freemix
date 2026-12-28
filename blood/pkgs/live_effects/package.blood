@@ -1,0 +1,12 @@
+/// One supervised graphics worker for the show. Only this service sees
+/// the helper's process table and sealed pictures.
+Package {
+    name: "freemix.live_effects"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.effects", allow_ffi: true }
+        Dep { name: "freemix.picture_ring", allow_ffi: true }
+        Dep { name: "freemix.process", allow_ffi: true }
+        Dep { name: "freemix.types" }
+    ]
+}

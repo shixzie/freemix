@@ -85,30 +85,10 @@ priv fn sync_faults(s: freemix.protocol.SourceSyncSample) -> u64 {
     s.resyncs.saturating_add(s.underruns).saturating_add(s.overruns)
 }
 
-priv fn sync_reading(status: FeedStatus, kind: freemix.protocol.SourceSyncKind, clock: freemix.audio.SourceSyncState) -> SyncReading {
-    let c = clock.config
-    let t = clock.telemetry()
-    let ppm = clock.correction_ppm()
-    let hz = std.num.max<u64>(c.input_rate_hz, 1)
-    let sample = freemix.protocol.SourceSyncSample {
-        input: freemix.protocol.WireInputId { value: status.input }, kind,
-        state: if clock.is_primed() { .Running } else { .Priming },
-        input_rate_hz: std.num.min<u64>(c.input_rate_hz, std.u32.MAX.to_u64()).to_u32(),
-        output_rate_hz: std.num.min<u64>(c.output_rate_hz, std.u32.MAX.to_u64()).to_u32(),
-        // The loop settles where its correction equals the source's drift. It
-        // has no other measure of it.
-        drift_mppm: ppm * 1_000, correction_mppm: ppm * 1_000,
-        buffer_us: clock.fill_frames() * 1_000_000 / hz, target_us: c.target_fill_frames * 1_000_000 / hz,
-        resyncs: t.resyncs, underruns: t.underruns, overruns: t.overruns,
-        picture_drops: status.dropped, picture_repeats: 0, restarts: status.generation.saturating_sub(1),
-    }
-    SyncReading { sample, generation: status.generation,
-        limited: c.drift_limit_ppm > 0 && (ppm >= c.drift_limit_ppm || ppm <= -c.drift_limit_ppm) }
-}
-
 /// Only sources that follow a clock of their own have a loop to report.
 priv fn sync_readings(live: MediaState) -> Vec<SyncReading> {
     let out: Vec<SyncReading> = []
+    capture_clocks(live, mut out)
     for camera in live.cameras.tracks {
         if camera.helper is .Some(source) && source.mic is .Some(mic) {
             out.push(sync_reading(camera.status, .Capture, mic.clock.left))
@@ -168,9 +148,10 @@ priv fn output_readings(outputs: [DestinationStatus], mut out: Vec<freemix.contr
 /// Rates cover exactly the time since the last measurement; the first one
 /// has none.
 priv fn measure_health(mut watch: DiagnosticWatch, outputs: [DestinationStatus], free_bytes: Option<u64>,
-    sync: [SyncReading], now_ms: u64, extra: Vec<freemix.control.HealthReading> = [], cpu: Option<u16> = .None) {
-    let sample = freemix.control.HealthSample { cpu_permille: cpu }
+    sync: [SyncReading], now_ms: u64, extra: Vec<freemix.control.HealthReading> = [], host: HostSignals = HostSignals {}, wall_ms: u64 = 0) {
+    let sample = freemix.control.HealthSample { cpu_permille: host.cpu_permille, gpu_permille: host.gpu_permille }
     output_readings(outputs, mut sample.readings)
+    for reading in host_readings(host, wall_ms) { add_reading(mut sample.readings, reading) }
     for reading in extra { add_reading(mut sample.readings, reading) }
     if free_bytes is .Some(free) { sample.readings.push(freemix.control.HealthReading { rule: .DiskLow, milli: milli_of(free) }) }
     if watch.sampled_ms is .Some(last) && now_ms > last {
@@ -287,6 +268,7 @@ priv fn show_readings(mut watch: DiagnosticWatch, status: MediaStatus, fenced: b
 priv fn host_readings(s: HostSignals, wall_ms: u64) -> Vec<freemix.control.HealthReading> {
     let out: Vec<freemix.control.HealthReading> = []
     if s.cpu_permille is .Some(n) { out.push(freemix.control.HealthReading { rule: .CpuSaturated, milli: n.to_i64() }) }
+    if s.gpu_permille is .Some(n) { out.push(freemix.control.HealthReading { rule: .GpuSaturated, milli: n.to_i64() }) }
     if s.memory_permille is .Some(n) { out.push(freemix.control.HealthReading { rule: .MemoryHigh, milli: std.num.min<u64>(n, 1_000).to_i64() }) }
     // A volume that is not filling has all the time there is.
     if s.filling_known { out.push(freemix.control.HealthReading { rule: .DiskFilling, milli: milli_of(s.full_in_seconds ?? 1_000_000_000) }) }
@@ -297,13 +279,7 @@ priv fn host_readings(s: HostSignals, wall_ms: u64) -> Vec<freemix.control.Healt
     out
 }
 
-priv fn hardware_encoder(name: str) -> bool {
-    for word in ["videotoolbox", "nvenc", "qsv", "vaapi", "amf"] { if name.contains(word) { return true } }
-    false
-}
-
-/// Every reader that owes the show a picture on each tick, with the ticks on which it had none. Cameras,
-/// screens, pages and OMT senders keep a time of their own and only count their sound, so they are not named.
+/// Each reader counts only ticks when a picture was due and it had none.
 priv fn input_looks(live: MediaState) -> Vec<freemix.daemon_statistics.InputLook> {
     let out: Vec<freemix.daemon_statistics.InputLook> = []
     // Readers outside `Sources` hold RGBA8 of the canvas: what waits and the one that arrives.
@@ -313,6 +289,7 @@ priv fn input_looks(live: MediaState) -> Vec<freemix.daemon_statistics.InputLook
     for f in live.publishers.feeds { if f.health.pictures > 0 { out.push(freemix.daemon_statistics.InputLook { input: f.plan.grant.input, without: f.health.underruns, waiting: f.health.buffered, bytes: (f.health.buffered + 1) * size, dropped: .Some(f.health.pace.lost), largest: .Some(f.health.pace.most), giving: .Some(f.health.pace.giving) }) } }
     for d in live.discs.slots { if d.health.pictures > 0 { out.push(freemix.daemon_statistics.InputLook { input: d.id.value, without: d.health.underruns, waiting: d.health.buffered, bytes: (d.health.buffered + 1) * size }) } }
     for i in live.images.inputs { out.push(freemix.daemon_statistics.InputLook { input: i.status.input, without: i.status.underruns, waiting: i.status.buffered, bytes: i.status.buffered * size }) }
+    live_picture_looks(live, mut out)
     out
 }
 
@@ -326,14 +303,15 @@ priv fn omt_claims(live: MediaState) -> u64 {
 priv fn encoder_counters(live: MediaState, d: DestinationStatus) -> freemix.daemon_statistics.EncoderCounters {
     let row = freemix.daemon_statistics.EncoderCounters { id: d.id, recorder: d.kind == "recorder", generation: d.generation,
         accepted: d.accepted, encoded: d.encoded, dropped: d.dropped + d.repeated, queued: d.queued, pixels: 0, hardware: false }
-    if d.format is .Some(f) {
-        row.pixels = f.width * f.height
-        row.hardware = hardware_encoder(f.encoder)
-    } else if !d.renditions.is_empty() {
+    if !d.renditions.is_empty() {
         for run in live.renditions.runs {
             if run.plan.target != d.id { continue }
-            for rung in run.plan.ladder.rungs { row.pixels += rung.width * rung.height }
-            row.hardware = row.pixels > 0 && hardware_encoder(selected_encoder_name(run.plan.ladder.spec(0)))
+            for i in 0..run.plan.ladder.rungs.len() {
+                let rung = run.plan.ladder.rungs[i]
+                if rung.parts() == .Sound { continue }
+                if row.pixels == 0 { row.hardware = run.plan.ladder.spec(i).uses_hardware() }
+                row.pixels += rung.width * rung.height
+            }
             break
         }
     } else {
@@ -341,7 +319,7 @@ priv fn encoder_counters(live: MediaState, d: DestinationStatus) -> freemix.daem
             if slot.status.kind != d.kind || slot.status.id != d.id { continue }
             let (width, height) = slot.spec.encoded_size()
             row.pixels = width * height
-            row.hardware = hardware_encoder(selected_encoder_name(slot.spec))
+            row.hardware = slot.spec.uses_hardware()
             break
         }
     }
@@ -370,16 +348,33 @@ priv fn show_facts(live: MediaState, status: MediaStatus) -> ShowFacts {
     }
     if live.guests is .Some(g) { out.returns = .Some(g.pictures.tallies.clone()) }
     out.scenes = live.video.scene_reuse()
+    out.texture = texture_rows(live.texture)
+    out.visuals = visual_rows(live.visuals)
+    if live.motion.active() > 0 || !live.motion.signals().is_empty() || live.motion.failures() > 0 {
+        out.motion = .Some(MotionFacts { routes: live.motion.active(), taps: live.motion.signals().len(),
+            reads: live.motion.analyses(), nanos: live.motion.elapsed(), faults: live.motion.failures() })
+    }
     out.pages = page_restarts(live.browser)
     out
+}
+
+/// Share the existing lock and the exact work sample used for show pacing.
+priv fn frame_peaks(mut live: MediaState, timing: Option<FrameTiming>) -> Option<(f32, f32)> {
+    let sound = live.native && live.meters.error.is_none()
+    if live.texture.format.is_some() && timing is .Some(t) {
+        let healthy = sound && live.shed.step == 0 && live.delays.rows.is_empty() &&
+            live.visuals.slots.is_empty() && live.motion.active() == 0
+        texture_finish(mut live.texture, t, healthy)
+    }
+    if sound { .Some((live.meters.program_peak_left, live.meters.program_peak_right)) } else { .None }
 }
 
 /// Every wake of the ticker, after its frames. The media lock is taken only
 /// when frames ran or a measurement is due, and never the core's.
 priv fn watch_health(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<DiagnosticWatch>, first: u64, last: u64, now_ms: u64,
-    fenced: bool = false, wall_ms: u64 = 0) needs { StatisticsDesk } {
+    fenced: bool = false, wall_ms: u64 = 0, timing: Option<FrameTiming> = .None) needs { StatisticsDesk, MediaDriver } {
     let peaks: Option<(f32, f32)> = if last >= first && last > 0 {
-        media.with { live => if live.native && live.meters.error.is_none() { .Some((live.meters.program_peak_left, live.meters.program_peak_right)) } else { .None } }
+        media.with { mut live => frame_peaks(mut live, timing) }
     } else { .None }
     let due = health.with { mut watch =>
         begin_health(mut watch, now_ms)
@@ -400,19 +395,26 @@ priv fn watch_health(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<D
         let paces = watch.inputs.paces()
         let restarts = note_helpers(mut watch, starts, helpers, now_ms)
         let extra = show_readings(mut watch, status, fenced, restarts, now_ms)
-        for reading in host_readings(host, wall_ms) { extra.push(reading) }
         // Without a source nothing is wrong, and what fired resolves.
         extra.push(freemix.control.HealthReading { rule: .TimecodeLost, milli: std.num.min<u64>(clock.free_ms, 86_400_000).to_i64() })
         extra.push(freemix.control.HealthReading { rule: .TimecodeJump, milli: std.num.min<u64>(clock.jump_milli, 1_000_000_000_000).to_i64() })
         extra.push(freemix.control.HealthReading { rule: .OmtAddressClaimed, milli: milli_of(claimed) })
         extra.push(freemix.control.HealthReading { rule: .SoundStopped, milli: if stopped { 1_000 } else { 0 } })
-        if freemix.daemon_statistics.worst_input_share(paces) is .Some(n) { extra.push(freemix.control.HealthReading { rule: .InputStutter, milli: n.to_i64() }) }
-        measure_health(mut watch, status.destinations, free, sync, now_ms, extra, host.cpu_permille)
+        // Retiring the last reader resolves its alert. An unmeasured
+        // interval on an existing reader still means unknown.
+        let worst: Option<u64> = if paces.is_empty() { .Some(0u64) } else { freemix.daemon_statistics.worst_input_share(paces) }
+        if worst is .Some(n) { extra.push(freemix.control.HealthReading { rule: .InputStutter, milli: n.to_i64() }) }
+        measure_health(mut watch, status.destinations, free, sync, now_ms, extra, host, wall_ms)
         let news = watch.desk.news(watch.announced)
         if !news.is_empty() { watch.announced = news[news.len() - 1].sequence }
         (news, paces)
     }
     facts.inputs = paces
+    facts.corrections = correction_rows(sync)
+    if MediaDriver.take_encoder_jobs() is .Some(jobs) {
+        facts.hardware = .Some(jobs.hardware)
+        facts.encoder_pids = jobs.processes.clone()
+    }
     if !news.is_empty() { StatisticsDesk.announce(news, wall_ms) }
     StatisticsDesk.offer(move facts)
 }

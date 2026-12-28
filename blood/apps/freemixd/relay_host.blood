@@ -27,6 +27,7 @@ priv struct RelayClock {
 
 priv struct RelayBind {
     id: freemix.types.InputId
+    pace: PicturePace = PicturePace {}
     /// As launched. Any edit of the source ends the binding until it is undone.
     kind: freemix.model.InputKind
     choice: freemix.capture_node.RelayChoice
@@ -359,6 +360,7 @@ priv fn retire_relays(mut host: Option<RelayHost>, show: freemix.engine.ShowStat
         let generation: Option<u64> = if row is .Some(k) { .Some(show.inputs[k].generation) } else { .None }
         if row.is_none() || (h.binds[i].owner.is_some() && h.binds[i].owner != generation) {
             relay_release(mut h, i, show.frame_rate)
+            h.binds[i].pace = PicturePace {}
             if h.binds[i].shown { clear_picture(mut frames, id.value) }
             h.binds[i].shown = false
             h.binds[i].status = FeedStatus { input: id.value, kind: "relay", state: if row.is_none() { "closed" } else { "buffering" } }
@@ -520,6 +522,7 @@ priv fn relay_publish(mut bind: RelayBind, show: freemix.engine.ShowState, row: 
         bind.queue.pending.clear()
         return
     }
+    picture_tick(mut bind.pace, show.frame_rate, picture, !bind.pending.is_empty())
     if move picture is .Some(frame) {
         if (try deliver_picture(mut bind.queue, mut frames, input, move frame)).is_err() {
             bind.status.state = "failed"
@@ -542,11 +545,13 @@ priv fn relay_frame(mut host: Option<RelayHost>, show: freemix.engine.ShowState,
         let generation: Option<u64> = if row is .Some(k) { .Some(show.inputs[k].generation) } else { .None }
         if h.binds[i].owner.is_some() && h.binds[i].owner != generation {
             relay_release(mut h, i, show.frame_rate)
+            h.binds[i].pace = PicturePace {}
             clear_picture(mut frames, id.value)
             h.binds[i].shown = false
         }
         let .Some(k) = row else {
             // Already released while paused: the last picture must go too.
+            h.binds[i].pace = PicturePace {}
             if h.binds[i].shown {
                 clear_picture(mut frames, id.value)
                 h.binds[i].shown = false

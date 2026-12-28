@@ -1,0 +1,224 @@
+namespace freemixd_main
+
+priv fn uv_ready(mut run: UvcRun, core: freemix.control.ControlCore, input: u64) -> UvcDevice
+    needs { std.test.Asserts, freemix.devices.V4l2Door, freemix.ptz.PtzDesk, std.sys.Clock, UvcLab, freemix.auth.AuthGate }
+    fails { freemix.ptz.UvcLoss, freemix.ptz.PtzOpenError } {
+    assert freemix.ptz.PtzDesk.open()? == 1
+    ptz_bind_show(core, 0)
+    let device = open_uvc(uv_test_permit(input))?
+    assert !uv_test_tick(mut run, device, 0)?
+    assert ph_look(core, 0) is .Some(c) && !c.resting && c.position.is_none()
+    assert uv_test_tick(mut run, device, 200)?
+    assert ph_look(core, 200) is .Some(c) && c.state == .Ready && c.resting && c.settled == .Some(true)
+    assert UvcLab.writes().is_empty()
+    device
+}
+
+test "UVC PTZ: a leased four-axis drive ends without a client and only observed positions settle" {
+    let core = ph_core()
+    let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+    provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+        let run = UvcRun {}
+        let device = uv_ready(mut run, core, input)?
+        defer freemix.devices.V4l2Door.close(device.fd)
+        let .Some(c) = ph_look(core, 200) else { assert false; return }
+        let drive = ph_call(.Drive { target: c.target(5), serial: 1, pan: 1000, tilt: -1000, zoom: 500, focus: 1000, hold_ms: 200 })
+        let op = ph_caller(.Operator)
+        assert ptz_control_show(core, ph_caller(.Viewer), drive, 210) is .Rejected { code: "forbidden", .. }
+        assert ptz_control_show(core, op, drive, 210) is .Accepted { .. }
+        assert ptz_control_show(core, op, drive, 211) is .Rejected { .. }
+        let other = ph_caller(.Operator)
+        other.session_id += 1
+        assert ptz_control_show(core, other, ph_drive(c.target(5), 2), 212) is .Rejected { .. }
+        assert !uv_test_tick(mut run, device, 215)?
+        let issued = UvcLab.writes()
+        assert issued == [(0x009a0908u32, 3600i32), (0x009a0909, -3600), (0x009a090d, 152), (0x009a090a, 67)].to_vec()
+        assert ph_look(core, 216) is .Some(m) && m.held && !m.resting && m.position.is_none()
+        // No release or heartbeat. The worker expires the lease itself,
+        // before any new step, even if the media thread never polled.
+        assert !uv_test_tick(mut run, device, 411)?
+        assert UvcLab.writes() == issued
+        assert uv_test_tick(mut run, device, 611)?
+        let .Some(end) = ph_look(core, 611) else { assert false; return }
+        assert end.epoch != c.epoch && !end.held && end.resting && end.settled == .Some(true)
+        assert end.position is .Some(p) && p.pan == 1 && p.tilt == -1 && p.zoom == .Some(152)
+        assert ptz_control_show(core, op, drive, 612) is .Rejected { .. }
+        freemix.ptz.PtzDesk.close(613)
+        assert PhWire.view() == (0, 0)
+    } }
+}
+
+test "UVC PTZ: a stop invalidates queued motion and cancels a finite step still in flight" {
+    let core = ph_core()
+    let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+    provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+        let run = UvcRun {}
+        let device = uv_ready(mut run, core, input)?
+        defer freemix.devices.V4l2Door.close(device.fd)
+        let op = ph_caller(.Operator)
+        let .Some(c) = ph_look(core, 200) else { assert false; return }
+        let stop = ph_call(.Stop { input: c.input })
+        stop.deadline_ms = .Some(0)
+        stop.expected_revision = .Some(5)
+        assert ptz_control_show(core, op, ph_drive(c.target(5), 1), 210) is .Accepted { .. }
+        assert ptz_control_show(core, op, stop, 211) is .Accepted { .. }
+        assert !uv_test_tick(mut run, device, 212)? && uv_test_tick(mut run, device, 412)?
+        assert UvcLab.writes().is_empty()
+        let .Some(again) = ph_look(core, 412) else { assert false; return }
+        UvcLab.fault(.Stuck)
+        assert ptz_control_show(core, op, ph_drive(again.target(5), 1), 413) is .Accepted { .. }
+        assert !uv_test_tick(mut run, device, 414)? && !uv_test_tick(mut run, device, 454)?
+        assert UvcLab.writes().len() == 1
+        assert ph_look(core, 455) is .Some(m) && m.position.is_none() && !m.resting
+        assert ptz_control_show(core, op, stop, 456) is .Accepted { .. }
+        assert !uv_test_tick(mut run, device, 457)?
+        assert UvcLab.writes() == [(0x009a0908u32, 3600i32), (0x009a0908, 0)].to_vec()
+        assert !uv_test_tick(mut run, device, 500)? && uv_test_tick(mut run, device, 700)?
+        assert ph_look(core, 700) is .Some(done) && done.position is .Some(place) && place.pan == 0
+        freemix.ptz.PtzDesk.close(701)
+    } }
+}
+
+test "UVC PTZ: a slow sensor cannot start an expired drive and a lost write is never repeated" {
+    let core = ph_core()
+    let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+    provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+        let run = UvcRun {}
+        let device = uv_ready(mut run, core, input)?
+        defer freemix.devices.V4l2Door.close(device.fd)
+        let op = ph_caller(.Operator)
+        let .Some(c) = ph_look(core, 201) else { assert false; return }
+        UvcLab.fault(.Late)
+        assert ptz_control_show(core, op, ph_drive(c.target(5), 1), 210) is .Accepted { .. }
+        assert !uv_test_tick(mut run, device, 211)?
+        UvcLab.fault(.None)
+        assert !uv_test_tick(mut run, device, 462)? && uv_test_tick(mut run, device, 662)?
+        assert UvcLab.writes().is_empty()
+        let .Some(again) = ph_look(core, 662) else { assert false; return }
+        UvcLab.fault(.Interrupted)
+        assert ptz_control_show(core, op, ph_drive(again.target(5), 1), 663) is .Accepted { .. }
+        assert (try uv_test_tick(mut run, device, 664)) is .Err(.Unknown)
+        freemix.ptz.PtzDesk.observed(input, 0, .Err(.Unknown), 665)
+        assert ph_look(core, 666) is .Some(lost) && lost.state == .Lost && lost.position.is_none() && !lost.resting && !lost.held
+        UvcLab.fault(.None)
+        assert uv_test_tick(mut run, device, 900)? && UvcLab.writes().len() == 1 && UvcLab.counts().0 == 1
+        assert ptz_control_show(core, op, ph_drive(again.target(5), 2), 901) is .Rejected { .. }
+        freemix.ptz.PtzDesk.close(902)
+    } }
+}
+
+test "UVC PTZ: small nudges survive coarse steps, fast renewals cannot accelerate or delay shutdown" {
+    let core = ph_core()
+    let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+    provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+        let run = UvcRun {}
+        let device = uv_ready(mut run, core, input)?
+        defer freemix.devices.V4l2Door.close(device.fd)
+        let .Some(c) = ph_look(core, 200) else { assert false; return }
+        let op = ph_caller(.Operator)
+        for i in 0..13u64 {
+            let now = 210 + i * 10
+            let d = ph_call(.Drive { target: c.target(5), serial: i + 1, pan: -500, tilt: 10, zoom: 0, focus: 0, hold_ms: 200 })
+            assert ptz_control_show(core, op, d, now) is .Accepted { .. }
+            assert !uv_test_tick(mut run, device, now)?
+        }
+        // Four turns, one half-speed axis and one 1% nudge.
+        let writes = UvcLab.writes()
+        assert writes == [(0x009a0908u32, -3600i32), (0x009a0909, 3600), (0x009a0908, -7200)].to_vec()
+        freemix.ptz.PtzDesk.halt(340)
+        assert !freemix.ptz.PtzDesk.settled()
+        assert !uv_test_tick(mut run, device, 341)? && uv_test_tick(mut run, device, 541)?
+        freemix.ptz.PtzDesk.halt(542)
+        assert freemix.ptz.PtzDesk.settled() && UvcLab.writes() == writes
+        assert ptz_control_show(core, op, ph_drive(c.target(5), 14), 543) is .Rejected { .. }
+        freemix.ptz.PtzDesk.close(544)
+    } }
+}
+
+test "UVC PTZ: Preview waits off air, cancels when live and never transfers across a rebind" {
+    let core = ph_core()
+    let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+    provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+        let run = UvcRun {}
+        let device = uv_ready(mut run, core, input)?
+        defer freemix.devices.V4l2Door.close(device.fd)
+        let .Some(c) = ph_look(core, 200) else { assert false; return }
+        let row = freemix.ptz.PtzInput { input, generation: c.generation }
+        let cue = freemix.ptz.CameraCue { input: 999, camera: input, on_air: true, place: freemix.ptz.CameraStand { pan: 3, tilt: 0 } }
+        freemix.ptz.PtzDesk.bind([row], .Some(999), .Some(cue), 210)
+        assert !uv_test_tick(mut run, device, 220)? && UvcLab.writes().is_empty()
+        cue.on_air = false
+        freemix.ptz.PtzDesk.bind([row], .Some(999), .Some(cue), 230)
+        assert !uv_test_tick(mut run, device, 231)?
+        assert UvcLab.writes() == [(0x009a0908u32, 3600i32)].to_vec()
+        cue.on_air = true
+        freemix.ptz.PtzDesk.bind([row], .Some(999), .Some(cue), 232)
+        assert !uv_test_tick(mut run, device, 233)? && uv_test_tick(mut run, device, 433)?
+        cue.on_air = false
+        freemix.ptz.PtzDesk.bind([row], .Some(999), .Some(cue), 434)
+        assert uv_test_tick(mut run, device, 543)? && UvcLab.writes().len() == 1
+        row.generation += 1
+        freemix.ptz.PtzDesk.bind([row], .None, .None, 550)
+        assert !uv_test_tick(mut run, device, 551)? && uv_test_tick(mut run, device, 751)?
+        let touches = UvcLab.counts()
+        assert ph_look(core, 752) is .Some(gone) && gone.state == .Replaced && gone.position.is_none()
+        assert uv_test_tick(mut run, device, 900)? && UvcLab.counts() == touches
+        assert ptz_control_show(core, ph_caller(.Operator), ph_drive(c.target(5), 1), 901) is .Rejected { .. }
+        freemix.ptz.PtzDesk.close(902)
+    } }
+}
+
+test "UVC PTZ: autofocus needs a mode readback, manual focus and out of travel targets are refused" {
+    let core = ph_core()
+    let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+    provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+        let run = UvcRun {}
+        let device = uv_ready(mut run, core, input)?
+        defer freemix.devices.V4l2Door.close(device.fd)
+        let .Some(c) = ph_look(core, 200) else { assert false; return }
+        let op = ph_caller(.Operator)
+        let target = c.target(5)
+        for cmd in [freemix.protocol.PtzCommand.Home { target }, .Recall { target, slot: 0 },
+                .Place { target, pan: 101, tilt: 0, zoom: .None }, .Place { target, pan: 0, tilt: 0, zoom: .Some(99) }] {
+            assert ptz_control_show(core, op, ph_call(cmd), 205) is .Rejected { .. }
+        }
+        assert ptz_control_show(core, op, ph_call(.Focus { target, auto: true }), 210) is .Accepted { .. }
+        assert !uv_test_tick(mut run, device, 211)? && !uv_test_tick(mut run, device, 251)?
+        assert ph_look(core, 252) is .Some(m) && m.position.is_none() && !m.resting
+        assert uv_test_tick(mut run, device, 451)?
+        let .Some(next) = ph_look(core, 451) else { assert false; return }
+        let focus = ph_call(.Drive { target: next.target(5), serial: 1, pan: 0, tilt: 0, zoom: 0, focus: 1000, hold_ms: 200 })
+        assert ptz_control_show(core, op, focus, 452) is .Rejected { .. }
+        assert UvcLab.writes() == [(0x009a090cu32, 1i32)].to_vec()
+        freemix.ptz.PtzDesk.close(453)
+    } }
+}
+
+test "UVC PTZ: a pan-only camera declines lens orders, unplug and watchdog loss never reopen a node" {
+    for unplug in [true, false] {
+        let core = ph_core()
+        let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+        provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+            UvcLab.fault(.MissingLens)
+            let run = UvcRun {}
+            let device = uv_ready(mut run, core, input)?
+            defer freemix.devices.V4l2Door.close(device.fd)
+            let .Some(c) = ph_look(core, 200) else { assert false; return }
+            let op = ph_caller(.Operator)
+            let target = c.target(5)
+            assert ptz_control_show(core, op, ph_call(.Focus { target, auto: false }), 210) is .Rejected { .. }
+            assert ptz_control_show(core, op, ph_call(.Place { target, pan: 0, tilt: 0, zoom: .Some(150) }), 211) is .Rejected { .. }
+            assert ptz_control_show(core, op, ph_drive(target, 1), 212) is .Accepted { .. }
+            if unplug {
+                UvcLab.fault(.Unplug)
+                assert (try uv_test_tick(mut run, device, 213)) is .Err(.Unknown)
+                freemix.ptz.PtzDesk.observed(input, 0, .Err(.Unknown), 213)
+            } else { freemix.ptz.PtzDesk.poll_once(701) }
+            UvcLab.fault(.None)
+            assert ph_look(core, 702) is .Some(lost) && lost.state == .Lost && lost.position.is_none() && lost.last == .Some("uvc_outcome_unknown")
+            assert uv_test_tick(mut run, device, 703)? && UvcLab.writes().is_empty() && UvcLab.counts().0 == 1
+            assert !freemix.ptz.PtzDesk.settled()
+            freemix.ptz.PtzDesk.close(704)
+        } }
+    }
+}

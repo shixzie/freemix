@@ -213,11 +213,13 @@ test "browser control: remote orders name the page just read, are sent once and 
 test "browser control: a page that was started again says how often and why, in words" {
     let row = bt_row(2)
     row.starts_again = 2
+    row.keyboard_disabled = true
+    row.mouse_disabled = true
     row.display = .Own
     row.display_reason = .Pinned
     row.last_fault = .Some("start_proxy_slow")
     let status = freemix.protocol.BrowserPagesMessage { request_id: "q", server: freemix.control.ControlConfig.default_server(), revision: 5, run: 77, pages: [row] }
-    assert browser_pages_text(status).contains(" sound display=own (pinned) restarts=2 last-fault=start_proxy_slow (The network test before the start took too long.)\n")
+    assert browser_pages_text(status).contains(" interactive keyboard-disabled mouse-disabled sound display=own (pinned) restarts=2 last-fault=start_proxy_slow (The network test before the start took too long.)\n")
 }
 
 test "browser control: agent methods declare roles, grants and closed values" {
@@ -249,6 +251,7 @@ test "browser control: agent orders are bound to what was read, applied once and
         let row = listed.get("pages")?.at(0)?
         assert agent_text(listed, "run")? == "77" && agent_text(row, "generation")? == "3" && agent_text(row, "page")? == "2"
         assert agent_text(row, "starts_again")? == "0" && row.get("last_fault")? == .Null
+        assert !agent_bool(row, "keyboard_disabled")? && !agent_bool(row, "mouse_disabled")?
         let guard = r#""project":"1","log":"log-1","revision":"5","input":"2""#
         let bound = "${guard},\"run\":\"77\",\"generation\":\"3\",\"page\":\"2\""
         let typing = "{${bound},\"retryKey\":\"t1\",\"text\":\"${BCT_TEXT}\"}"

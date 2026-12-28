@@ -1,0 +1,60 @@
+namespace freemix.control
+
+// A write can have reached disk despite an I/O error. Until the writer
+// checks the head, no command may write against it. A check can also be a
+// directory flush that must precede the first edit after an idle rename.
+priv enum JournalCheck {
+    Manifest
+    /// The first key was tried. Later keys may
+    /// have been tried if the writer lost its answer for an entire group.
+    Append { keys: Vec<str>, error: freemix.persistence.PersistenceError }
+}
+
+/// Outside a running writer, use the installed persistence service. Its
+/// result goes through the same authority check as a background read.
+priv fn check_now(root: str, flush: bool, candidate: Option<str>) -> freemix.persistence.JournalYield
+    needs { freemix.persistence.ProjectPersistence } fails { freemix.persistence.PersistenceError } {
+    if flush { freemix.persistence.ProjectPersistence.sync_manifest(root)? }
+    let .Some(doubtful) = candidate else { return .Finished }
+    let disk = freemix.persistence.ProjectPersistence.recover(root)?
+    let digest = freemix.persistence.project_digest(disk.project)?
+    if !flush && digest == doubtful { freemix.persistence.ProjectPersistence.sync_manifest(root)? }
+    .Checked { project: move disk.project, digest, revision: disk.last_revision, sequence: disk.head_sequence }
+}
+
+priv fn apply_check(mut core: ControlCore, move result: Result<freemix.persistence.JournalYield, freemix.persistence.PersistenceError>)
+    fails { freemix.ingress.AuthorityError } {
+    match move result {
+        .Err(why) => fail authority_error_from_persistence(why),
+        .Ok(.Checked { project, digest, revision, sequence }) => {
+            if revision != core.revision() || sequence != core.journal_sequence ||
+                (core.uncertain_checkpoint != .Some(digest.clone()) && digest != core.project_sha256) {
+                fail freemix.ingress.AuthorityError.Unavailable { detail: "journal changed during a failed write; reopen the project" }
+            }
+            core.project_template = move project
+            core.project_sha256 = move digest
+            core.uncertain_checkpoint = .None
+            core.uncertain_keys = []
+        },
+        .Ok(.Finished) if core.uncertain_checkpoint.is_none() => (),
+        .Ok(_) => fail freemix.ingress.AuthorityError.Unavailable { detail: "the journal's writer answered another job" },
+    }
+    core.pending_manifest_sync = false
+}
+
+priv fn land_check(mut core: ControlCore, move result: Result<freemix.persistence.JournalYield, freemix.persistence.PersistenceError>) {
+    let .Some(check) = core.checking.take() else { return }
+    let checked = try apply_check(mut core, move result)
+    let .Append { keys, error } = check else {
+        if checked is .Err(why) { core.check_failure = .Some(why.clone()) }
+        return
+    }
+    if checked.is_ok() {
+        // No record got there. Refuse just the attempted command. The
+        // host can submit the remaining commands in their original order.
+        keep_landing(mut core, keys[0], .Err(authority_error_from_persistence(error)))
+        return
+    }
+    core.uncertain_keys = keys.clone()
+    for key in keys { keep_landing(mut core, key, .Err(.OutcomeUnknown { detail: error.message() })) }
+}

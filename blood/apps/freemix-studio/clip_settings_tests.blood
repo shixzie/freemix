@@ -23,6 +23,26 @@ test "clip settings: only entered fields are sent, and zero is a value" {
     }
 }
 
+test "clip settings: a recording needs both values and an off-air file, and fixed clears both" {
+    let view = input_check_view()
+    let mark: Option<freemix.studio_admin.ClipMark> = .Some(clip_check_mark(1))
+    let draft = ClipDraft { file: .Growing, edge: "12", idle: "0", speed: "75" }
+    let .Ok(patch) = clip_plan(view, CT_MOVIE, ct_desk(1), mark, draft) else { return assert false }
+    assert patch.growth == .Some(.Growing { live_edge_offset_frames: 12, idle_completion_refreshes: 0 })
+    assert patch.speed_basis_points == .Some(7_500)
+    assert clip_summary(patch).en.contains("indefinitely") && clip_summary(patch).es.contains("sin límite")
+    view.program = CT_MOVIE
+    assert ct_why(clip_plan(view, CT_MOVIE, ct_desk(1), mark, draft)).contains("off Program")
+    draft.file = .Fixed
+    assert clip_patch(draft) is .Ok(fixed) && fixed.growth == .Some(.Fixed)
+    draft.file = .Keep
+    assert clip_patch(draft) is .Ok(kept) && kept.growth.is_none()
+    for bad in [("", "0"), ("0", "4"), ("601", "1"), ("9", ""), ("10", "-1"), ("5", "100001"), ("5", "4294967296")] {
+        let .Err(why) = clip_patch(ClipDraft { file: .Growing, edge: bad.0.clone(), idle: bad.1.clone() }) else { return assert false }
+        assert !why.en.is_empty() && !why.es.is_empty() && why.en != why.es
+    }
+}
+
 test "clip settings: speeds and frames are exact, and bad text is refused in both languages" {
     for row in [("25", 2_500u32), ("33.33", 3_333), ("33.3", 3_330), ("99,05 %", 9_905), ("400", 40_000)] { assert clip_speed(row.0) == .Some(row.1) }
     for text in ["", "24.99", "400.01", "1.234", "-50", "+50", "fast", "50.", ".5", "1.2.3", "99999999999"] { assert clip_speed(text).is_none() }

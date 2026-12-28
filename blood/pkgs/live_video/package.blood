@@ -5,6 +5,8 @@ Package {
     deps: [
         Dep { name: "freemix.clock" }
         Dep { name: "freemix.tempo" }
+        Dep { name: "freemix.clip_deck" }
+        Dep { name: "freemix.playback" }
         Dep { name: "freemix.modulation" }
         Dep { name: "freemix.types" }
         Dep { name: "freemix.engine" }
@@ -23,8 +25,6 @@ Package {
     ]
     // deep_io_tests records and reads real files.
     test_deps: [
-        Dep { name: "freemix.clip_deck" }
-        Dep { name: "freemix.playback" }
         Dep { name: "freemix.gpu_job", allow_ffi: true }
         Dep { name: "freemix.process", allow_ffi: true }
         Dep { name: "freemix.live_source", allow_ffi: true }

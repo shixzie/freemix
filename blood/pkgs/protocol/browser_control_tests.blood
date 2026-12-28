@@ -74,12 +74,16 @@ test "browser control: a status is bounded, has one row per input and holds no a
     let good = BrowserPagesMessage { request_id: "q", server, revision: 4, run: 9, pages: [row.clone()], recent: [entry.clone()] }
     let line = encode_server_line(.BrowserPages(good.clone()))?
     assert decode_server_line(line)? == .BrowserPages(good.clone())
-    assert line.contains("\"away\":false,\"display\":\"Capture\",\"display_reason\":\"Transparent\",\"display_pin\":\"Auto\",\"starts_again\":0,\"last_fault\":null}")
+    assert line.contains("\"away\":false,\"display\":\"Capture\",\"display_reason\":\"Transparent\",\"display_pin\":\"Auto\",\"starts_again\":0,\"last_fault\":null,\"keyboard_disabled\":false,\"mouse_disabled\":false}")
     let again = good.clone()
     again.pages[0].starts_again = 2
     again.pages[0].last_fault = .Some("page_memory")
+    again.pages[0].keyboard_disabled = true
     let told = encode_server_line(.BrowserPages(again.clone()))?
-    assert told.contains("\"starts_again\":2,\"last_fault\":\"page_memory\"}") && decode_server_line(told)? == .BrowserPages(again.clone())
+    assert told.contains("\"starts_again\":2,\"last_fault\":\"page_memory\",\"keyboard_disabled\":true,\"mouse_disabled\":false}") && decode_server_line(told)? == .BrowserPages(again.clone())
+    let fixed = again.clone()
+    fixed.pages[0].interactive = false
+    assert (try fixed.validate()).is_err()
     let seen = good.clone()
     seen.pages[0].display = .Auto
     assert (try seen.validate()).is_err()
@@ -98,7 +102,24 @@ test "browser control: a status is bounded, has one row per input and holds no a
     let long = good.clone()
     for _ in 0..MAX_BROWSER_LOG { long.recent.push(entry.clone()) }
     for bad in [twice, unlaunched, long] { assert (try bad.validate()).is_err() }
-    for fault in [BrowserFault.Invalid, .NotGranted, .Stale, .NotInteractive, .OutsidePage, .NotRunning, .Busy, .Address, .NoHistory, .NoSound, .NotOpaque] {
+    for fault in [BrowserFault.Invalid, .NotGranted, .Stale, .NotInteractive, .OutsidePage, .NotRunning, .Busy, .Address, .NoHistory, .NoSound, .NotOpaque, .ControlsDisabled] {
         assert !fault.message().is_empty() && fault.retryable() == (fault is .Busy | .NotRunning)
     }
+}
+
+test "browser control: exact per-device order requires the current live page" {
+    let order = BrowserOrder.Controls { device: .Keyboard, enabled: false }
+    let wire = r#"{"Controls":{"device":"Keyboard","enabled":false}}"#
+    assert std.json.encode(order) == wire && std.json.decode<BrowserOrder>(wire)? == order
+    let client = ClientMessage.BrowserControlRequest(bcw_request(order))
+    let line = encode_client_line(client)?
+    assert line.contains(wire) && decode_client_line(line)? == client
+    assert bcw_ok(.Controls { device: .Mouse, enabled: true })
+    for page in [Option<u64>.None, .Some(0)] {
+        let bad = bcw_request(order)
+        bad.control.page = page
+        assert (try encode_client_line(.BrowserControlRequest(bad))).is_err()
+    }
+    assert (try std.json.decode<BrowserOrder>(r#"{"Controls":{"device":"Other","enabled":false}}"#)).is_err()
+    assert (try std.json.decode<BrowserOrder>(r#"{"Controls":{"device":"Mouse","enabled":1}}"#)).is_err()
 }

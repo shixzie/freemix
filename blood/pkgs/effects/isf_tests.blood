@@ -72,11 +72,11 @@ test "ISF: diagnostics locate the actual input and field on original lines" {
 test "ISF: unsupported resources, types and dimension expressions are explicit" {
     assert isf_refusal(r#"{"ISFVSN":"1"}"#, .Unsupported, 1)
     assert isf_refusal(r#"{"ISFVSN":"2",
- "IMPORTED":{}}"#, .Unsupported, 2)
+ "IMPORTED":{"sky":{"PATH":"../sky.png"}}}"#, .Unsupported, 2)
     assert isf_refusal(r#"{"ISFVSN":"2","INPUTS":[{"NAME":"title",
  "TYPE":"text"}]}"#, .Unsupported, 2)
     assert isf_refusal(r#"{"ISFVSN":"2","PASSES":[{"TARGET":"preview",
- "WIDTH":"ceil($WIDTH/2)"},{}]}"#, .Unsupported, 2)
+ "WIDTH":"unsupported($WIDTH/2)"},{}]}"#, .Unsupported, 2)
 }
 
 test "ISF: dimensions, target budget and shared names are checked before planning" {
@@ -88,6 +88,32 @@ test "ISF: dimensions, target budget and shared names are checked before plannin
  "PASSES":[{"TARGET":"glow"},{}]}"#, .Invalid, 2)
     assert isf_refusal(r#"{"ISFVSN":"2","PASSES":[
  {},{}]}"#, .Invalid, 2)
+}
+
+test "ISF sizes: the scalar for this picture sets the pass extent before a draw" {
+    let text = isf_sample(r#"{"ISFVSN":"2","INPUTS":[{"NAME":"scale","TYPE":"float","MIN":0,"MAX":1,"DEFAULT":0.25}],
+ "PASSES":[{"TARGET":"small","WIDTH":"max(1, ceil($WIDTH * $scale))","HEIGHT":"floor(($HEIGHT - 1) / 3.0)",
+ "FLOAT":1,"PERSISTENT":0},{}]}"#)
+    let plan = parse_isf(text, 641, 360)?
+    assert plan.variable_sizes() && plan.passes[0].width == 161 && plan.passes[0].height == 119
+    assert plan.passes[0].floating && !plan.passes[0].persistent
+    for (scale, width) in [(0.0f32, 1u64), (1.0f32, 641u64), (0.5f32, 321u64)] {
+        let inputs = plan.uniforms([FxValue { index: 0, value: scale }])?
+        let sizes = plan.sizes(inputs)?
+        assert sizes[0] == (width, 119u64) && sizes[1] == (641u64, 360u64)
+    }
+}
+
+test "ISF sizes: an edit cannot overrun the target budget or divide by zero" {
+    let header = r#"{"ISFVSN":"2","INPUTS":[{"NAME":"k","TYPE":"float","DEFAULT":0.25}],
+ "PASSES":[{"TARGET":"large","WIDTH":"$WIDTH * $k","PERSISTENT":true,"FLOAT":true},{}]}"#
+    let plan = parse_isf(isf_sample(header), 3000, 3000)?
+    let hot = plan.uniforms([FxValue { index: 0, value: 1.0 }])?
+    assert (try plan.sizes(hot)) is .Err(IsfIssue { line: 2, problem: .Limit, .. })
+    let divide = parse_isf(isf_sample(std.text.replace(header, "$$WIDTH * $$k", "$$WIDTH / $$k")), 64, 32)?
+    let zero = plan.uniforms([FxValue { index: 0, value: 0.0 }])?
+    assert (try divide.sizes(zero)) is .Err(IsfIssue { line: 2, problem: .Invalid, .. })
+    assert isf_refusal(std.text.replace(header, "$$k", "$$missing"), .Invalid, 2)
 }
 
 test "ISF: an input bank and a pass chain fit exactly at their limits" {
@@ -111,4 +137,36 @@ test "ISF: CRLF and UTF-8 preserve byte offsets and one-based lines" {
     let plan = parse_isf(source, 1, 1)?
     assert plan.body_line == 5 && source[plan.body_offset..source.len()] == "void main() {}"
     assert isf_refusal("{\r\n\"ISFVSN\":\"2\",\r\n\"INPUTS\":[{\"TYPE\":\"color\"}]}", .Invalid, 3)
+}
+
+test "ISF controls: one image, typed defaults and sparse edits resolve in header order" {
+    let plan = parse_isf(isf_sample(r#"{"ISFVSN":"2","INPUTS":[
+ {"NAME":"src","TYPE":"image"},
+ {"NAME":"gain","TYPE":"float","MIN":0.25,"MAX":2},
+ {"NAME":"centre","TYPE":"point2D","DEFAULT":[0.25,0.5]},
+ {"NAME":"tint","TYPE":"color","DEFAULT":[0,0.25,0.5,1]},
+ {"NAME":"switcher","TYPE":"bool","DEFAULT":true},
+ {"NAME":"pulse","TYPE":"event"},
+ {"NAME":"mode","TYPE":"long","VALUES":[-1,1]}]}"#), 64, 32)?
+    let edits = [FxValue { index: 9, value: 1.0 }, FxValue { index: 2, value: 0.125 }, FxValue { index: 3, value: 0.75 }, FxValue { index: 8, value: 1.0 }]
+    let uniforms = plan.uniforms(edits)?
+    assert uniforms.len() == 7 && uniforms[0] == .Image && uniforms[1] == .Float { value: 0.25 }
+    assert uniforms[2] == .Point { x: 0.25, y: 0.125 } && uniforms[3] == .Color { r: 0.75, g: 0.25, b: 0.5, a: 1.0 }
+    assert uniforms[4] == .Flag { value: true, pulse: false } && uniforms[5] == .Flag { value: true, pulse: true }
+    assert uniforms[6] == .Long { value: 1 }
+    let live = plan.edited_uniforms(edits, [FxValue { index: 0, value: 0.5 }, FxValue { index: 9, value: 0.0 }])?
+    assert live[1] == .Float { value: 1.125 } && live[6] == .Long { value: -1 }
+    assert live[5] == .Flag { value: false, pulse: true }
+    assert plan.uniforms(edits)?[1] == .Float { value: 0.25 }
+    for bad in [FxValue { index: 0, value: 3.0 }, FxValue { index: 7, value: -0.5 }, FxValue { index: 9, value: 2.0 }, FxValue { index: 10, value: 0.0 }] {
+        assert (try plan.uniforms([bad])) is .Err(IsfIssue { problem: .Invalid, .. })
+    }
+}
+
+test "ISF controls: missing resources and truncated source cannot become a silent substitute" {
+    let src = isf_sample(r#"{"ISFVSN":"2","INPUTS":[{"NAME":"a","TYPE":"image"},{"NAME":"b","TYPE":"image"},{"NAME":"c","TYPE":"image"}]}"#)
+    let plan = parse_isf(src, 1, 1)?
+    let empty: Vec<FxValue> = []
+    assert (try plan.uniforms(empty)) is .Err(IsfIssue { problem: .Unsupported, .. })
+    assert (try parse_isf("${src}\0", 1, 1)) is .Err(IsfIssue { problem: .Invalid, .. })
 }

@@ -38,6 +38,7 @@ priv fn exchange_step(action: freemix.model.CueAction) -> Option<freemix.protoco
             }
             .Some(.Media { input: exchange_target(input), operation: run })
         }
+        .Visual { control: p } => .Some(.Visual { control: p.clone() }),
         .Script { script } => .Some(.RunScript { script }),
         _ => .None,
     }

@@ -12,6 +12,16 @@ pub enum CanvasDraw {
 @derive(Eq)
 pub struct CanvasImage { pub width: u32, pub height: u32, pub rgba: Vec<u8> }
 
+/// A matte under construction. Points are fractions of the selected layer's
+/// own picture. An empty polygon hides the transform handles.
+@derive(Eq, Show)
+pub struct CanvasPolygon {
+    pub layer: u32
+    pub points: Vec<CanvasPoint> = []
+    pub active: Option<u64> = .None
+    pub invert: bool = false
+}
+
 // The limits of the PNG gate in front of AppKit.
 priv const CANVAS_IMAGE_SIDE: u64 = 4_096
 priv const CANVAS_IMAGE_PIXELS: u64 = 9_000_000
@@ -65,7 +75,7 @@ priv fn canvas_square(mut out: Vec<CanvasDraw>, p: CanvasPoint, half: f64, color
 
 /// The overlay, back to front: letterbox shade, grid, safe areas, guides, layer
 /// outlines, the selection with its handles, held snap lines and the marquee.
-pub fn CanvasSession.draw(s: CanvasSession) -> Vec<CanvasDraw> {
+pub fn CanvasSession.draw(s: CanvasSession, polygon: Option<CanvasPolygon> = .None) -> Vec<CanvasDraw> {
     let out: Vec<CanvasDraw> = []
     let v = s.view
     let (vw, vh) = v.view_size()
@@ -124,7 +134,8 @@ pub fn CanvasSession.draw(s: CanvasSession) -> Vec<CanvasDraw> {
         let layer = s.scene.layers[i]
         if layer.mask is .Some(m) {
             // Mask pixels stretch with the cropped source they belong to.
-            let (sw, sh) = match layer.crop { .Some(c) => (c.width.to_f64(), c.height.to_f64()), .None => (cw, ch) }
+            let (w, h) = mask_pixels(s.scene, layer)
+            let (sw, sh) = (w.to_f64(), h.to_f64())
             let p = canvas_pose(g)
             let x0 = m.x.to_f64() / sw
             let y0 = m.y.to_f64() / sh
@@ -134,28 +145,7 @@ pub fn CanvasSession.draw(s: CanvasSession) -> Vec<CanvasDraw> {
                 v.to_view(canvas_at(p, x1, y1)), v.to_view(canvas_at(p, x0, y1))], 1.0, CANVAS_MASKED)
         }
     }
-    if canvas_handled(s) is .Some(found) {
-        let g = found.1
-        let stem = v.to_view(canvas_handle_at(g, scale, 0.5, 0.0, 0.0))
-        let knob = v.to_view(canvas_handle_at(g, scale, 0.5, 0.0, CANVAS_ROTATE_LIFT))
-        out.push(.Line { from: stem, to: knob, thickness: 1.0, color: CANVAS_SELECT })
-        out.push(.Disc { center: knob, radius: 5.0, color: CANVAS_DARK })
-        out.push(.Disc { center: knob, radius: 4.0, color: CANVAS_LIGHT })
-        for handle in CANVAS_HANDLES {
-            if !canvas_handle_fits(g, scale, handle) { continue }
-            let (fx, fy) = canvas_fraction(handle)
-            let p = v.to_view(canvas_handle_at(g, scale, fx, fy, 0.0))
-            canvas_square(mut out, p, 5.0, CANVAS_DARK)
-            canvas_square(mut out, p, 4.0, CANVAS_LIGHT)
-        }
-        let p = v.to_view(g.anchor())
-        for arm in [CanvasPoint { x: 7.0, y: 0.0 }, CanvasPoint { x: 0.0, y: 7.0 }] {
-            let from = CanvasPoint { x: p.x - arm.x, y: p.y - arm.y }
-            let to = CanvasPoint { x: p.x + arm.x, y: p.y + arm.y }
-            out.push(.Line { from, to, thickness: 3.0, color: CANVAS_DARK })
-            out.push(.Line { from, to, thickness: 1.0, color: CANVAS_LIGHT })
-        }
-    }
+    if polygon is .Some(p) { canvas_polygon(mut out, s, p) } else { canvas_handles(mut out, s) }
     for line in s.lines { canvas_rule(mut out, v, line, 1.0, CANVAS_HELD) }
     if s.gesture is .Some(g) && g.kind == .Marquee && g.moved {
         let p = v.to_view(g.from)
@@ -166,6 +156,55 @@ pub fn CanvasSession.draw(s: CanvasSession) -> Vec<CanvasDraw> {
         canvas_ring(mut out, [p, CanvasPoint { x: q.x, y: p.y }, q, CanvasPoint { x: p.x, y: q.y }], 1.0, CANVAS_SELECT)
     }
     out
+}
+
+priv fn canvas_handles(mut out: Vec<CanvasDraw>, s: CanvasSession) {
+    let .Some(found) = canvas_handled(s) else { return }
+    let v = s.view
+    let scale = v.scale()
+    let g = found.1
+    let stem = v.to_view(canvas_handle_at(g, scale, 0.5, 0.0, 0.0))
+    let knob = v.to_view(canvas_handle_at(g, scale, 0.5, 0.0, CANVAS_ROTATE_LIFT))
+    out.push(.Line { from: stem, to: knob, thickness: 1.0, color: CANVAS_SELECT })
+    out.push(.Disc { center: knob, radius: 5.0, color: CANVAS_DARK })
+    out.push(.Disc { center: knob, radius: 4.0, color: CANVAS_LIGHT })
+    for handle in CANVAS_HANDLES {
+        if !canvas_handle_fits(g, scale, handle) { continue }
+        let (fx, fy) = canvas_fraction(handle)
+        let p = v.to_view(canvas_handle_at(g, scale, fx, fy, 0.0))
+        canvas_square(mut out, p, 5.0, CANVAS_DARK)
+        canvas_square(mut out, p, 4.0, CANVAS_LIGHT)
+    }
+    let p = v.to_view(g.anchor())
+    for arm in [CanvasPoint { x: 7.0, y: 0.0 }, CanvasPoint { x: 0.0, y: 7.0 }] {
+        let from = CanvasPoint { x: p.x - arm.x, y: p.y - arm.y }
+        let to = CanvasPoint { x: p.x + arm.x, y: p.y + arm.y }
+        out.push(.Line { from, to, thickness: 3.0, color: CANVAS_DARK })
+        out.push(.Line { from, to, thickness: 1.0, color: CANVAS_LIGHT })
+    }
+}
+
+/// Handle centres in view points. Drawing and picking use the same positions.
+pub fn CanvasPolygon.vertices(p: CanvasPolygon, s: CanvasSession) -> Vec<CanvasPoint> {
+    let points: Vec<CanvasPoint> = []
+    if p.points.len() < 3 || p.points.len() > 8 || !s.selection.contains(p.layer) { return points }
+    for fraction in p.points {
+        let .Some(at) = s.layer_point(p.layer, fraction) else { return [] }
+        points.push(at)
+    }
+    points
+}
+
+priv fn canvas_polygon(mut out: Vec<CanvasDraw>, s: CanvasSession, p: CanvasPolygon) {
+    let points = p.vertices(s)
+    canvas_ring(mut out, points, 4.0, CANVAS_DARK)
+    canvas_ring(mut out, points, 2.0, if p.invert { CANVAS_HELD } else { CANVAS_MASKED })
+    for i in 0..points.len() {
+        let center = points[i]
+        if p.active == .Some(i) { out.push(.Disc { center, radius: 7.0, color: 0x4fd8ffff }) }
+        out.push(.Disc { center, radius: 5.0, color: CANVAS_DARK })
+        out.push(.Disc { center, radius: 3.5, color: if i == 0 { 0xffa33aff } else { CANVAS_LIGHT } })
+    }
 }
 
 priv fn canvas_outline(mut out: Vec<CanvasDraw>, v: CanvasViewport, g: CanvasGeometry, thickness: f64, color: u32) {
@@ -279,7 +318,7 @@ pub fn canvas_raster(shapes: [CanvasDraw], width: f64, height: f64, scale: f64) 
 
 /// The whole view, opaque: `picture` stretched over the canvas (black without
 /// one or if it is malformed), the letterbox around it, and the overlay.
-pub fn CanvasSession.render(s: CanvasSession, scale: f64, picture: Option<CanvasImage> = .None)
+pub fn CanvasSession.render(s: CanvasSession, scale: f64, picture: Option<CanvasImage> = .None, polygon: Option<CanvasPolygon> = .None)
     -> CanvasImage fails { CanvasError } {
     let (vw, vh) = s.view.view_size()
     let image = canvas_blank(vw, vh, scale)?
@@ -308,7 +347,7 @@ pub fn CanvasSession.render(s: CanvasSession, scale: f64, picture: Option<Canvas
             }
         }
     }
-    canvas_paint(mut image, s.draw().view_of(), scale)
+    canvas_paint(mut image, s.draw(polygon).view_of(), scale)
     image
 }
 

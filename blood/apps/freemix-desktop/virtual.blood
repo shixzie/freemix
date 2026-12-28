@@ -49,24 +49,11 @@ pub fn Reservoir.take(mut r: Reservoir, count: u64) -> (Vec<u8>, Vec<u8>) {
     (left, right)
 }
 
-/// The sizes and rates a show can have here. The bridge needs them named one by one.
-priv fn virtual_modes() -> Vec<freemix.io.BridgeMode> {
-    let sizes = [(1920u64, 1080u64), (1280u64, 720u64), (3840u64, 2160u64), (2560u64, 1440u64), (1080u64, 1920u64), (720u64, 1280u64),
-        (1600u64, 900u64), (1024u64, 576u64), (960u64, 540u64), (854u64, 480u64), (640u64, 360u64), (640u64, 480u64), (720u64, 576u64),
-        (1080u64, 1080u64), (320u64, 180u64), (320u64, 240u64)]
-    let rates = [(24u64, 1u64), (25u64, 1u64), (30u64, 1u64), (50u64, 1u64), (60u64, 1u64), (24000u64, 1001u64), (30000u64, 1001u64), (60000u64, 1001u64)]
-    let out: Vec<freemix.io.BridgeMode> = []
-    for i in 0..sizes.len() {
-        for j in 0..rates.len() {
-            out.push(freemix.io.BridgeMode { width: sizes[i].0, height: sizes[i].1,
-                rate: freemix.types.FrameRate { num: rates[j].0, den: rates[j].1 } })
-        }
-    }
-    out
-}
-
 priv struct Camera {
     slot: u64 = 0
+    texture: Option<str> = .None
+    receiving: bool = false
+    input: TextureInput = TextureInput {}
     config: Option<freemix.io.BridgeConfig> = .None
     streams: Vec<freemix.devices.PipewireStream> = []
     /// The consumer's order of colours, once one has connected.
@@ -77,15 +64,35 @@ priv struct Camera {
     microphone: u64 = freemix.io.PIPEWIRE_NONE
     ready: bool = false
     completed: Option<u64> = .None
+    reported: u64 = 0
+    told: Option<u64> = .None
     presented: u64 = 0
     dropped: u64 = 0
 }
 
 priv fn Camera.name(c: Camera) -> str { "freemix-virtual-${c.slot}" }
 
+priv fn describe_camera(mut c: Camera, direction: freemix.io.BridgeDirection, key: str) -> Option<freemix.io.BridgeCaps> {
+    let texture = freemix.io.TextureBridge.Pipewire.name(key)
+    if texture.is_some() {
+        c.texture = move texture
+        c.receiving = direction == .Capture
+        return .Some(freemix.io.TextureBridge.Pipewire.caps(direction, key))
+    }
+    if direction != .Output { return .None }
+    for slot in 1..freemix.io.VIRTUAL_DEVICES + 1 {
+        if freemix.io.virtual_key(slot) is .Some(known) && known == key {
+            c.slot = slot
+            return freemix.io.virtual_caps(slot, "FreeMix PipeWire 1", freemix.io.texture_video_modes(), true, true)
+        }
+    }
+    .None
+}
+
 priv fn Camera.open(mut c: Camera, config: freemix.io.BridgeConfig)
     needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock } fails { Ending } {
     c.config = .Some(config)
+    if c.texture.clone() is .Some(name) { open_texture(mut c, config, name)?; return }
     let m = config.mode
     let s = connect("Production")?
     let node = freemix.io.PipewireNodeSpec {
@@ -109,34 +116,52 @@ priv fn Camera.open(mut c: Camera, config: freemix.io.BridgeConfig)
 }
 
 priv fn Camera.close(mut c: Camera) needs { freemix.devices.PipewireSys } {
-    for i in 0..c.streams.len() { c.streams[i].close() }
+    for stream in mut c.streams { stream.close() }
     c.streams = []
     c.ready = false
 }
 
-priv fn Camera.media(mut c: Camera, move m: freemix.io.BridgeMedia) {
-    let sound: Vec<f32> = []
-    std.mem.swap(mut sound, mut m.sound)
-    c.sound.add(sound)
+priv fn camera_media(mut c: Camera, move m: freemix.io.BridgeMedia) {
+    if !m.sound.is_empty() { c.sound.add(m.sound) }
     c.completed = .Some(m.frame)
     // Sound of a frame whose picture did not fit through the pipe.
     if m.picture.is_empty() { return }
-    if c.newest.is_some() { c.dropped += 1 }
-    let picture: Vec<u8> = []
-    std.mem.swap(mut picture, mut m.picture)
-    // Without a consumer the camera still shows it: nobody looks.
-    if c.streams.len() == 0 || c.format.is_none() || c.streams[0].room(0).is_none() { c.presented += 1; return }
-    c.newest = .Some(move picture)
+    if c.newest.take().is_some() { c.dropped += 1 }
+    // A named publisher counts only actual deliveries to the graph.
+    if c.streams.len() == 0 || c.format.is_none() || c.streams[0].room(0).is_none() {
+        if c.texture.is_none() { c.presented += 1 } else { c.dropped += 1 }
+        return
+    }
+    c.newest = .Some(move m.picture)
 }
 
-priv fn Camera.cycle(mut c: Camera, i: u64, now: u64) needs { freemix.devices.PipewireSys, std.sys.Clock } fails { Ending } {
-    if i == 0 {
-        if c.newest.take() is .Some(picture) {
-            if c.format is .Some(f) {
-                freemix.io.pipewire_from_rgba(f.format, mut picture)
-                if c.streams[0].put(0, picture, f.width * 4) { c.presented += 1 } else { c.dropped += 1 }
-            }
+/// The packed camera and texture modes keep alpha (or padding) last.
+/// Swapping red and blue is its own inverse, in both bridge directions.
+priv fn camera_order(mut pixels: [u8], format: u64, opaque: bool) {
+    let (red, _, _) = freemix.io.pipewire_order(format)
+    freemix.video.camera_pixels_inplace(mut pixels, red == 2, opaque)
+}
+
+priv fn Camera.publish(mut c: Camera, now: u64) needs { freemix.devices.PipewireSys } {
+    let .Some(picture) = c.newest.take() else { return }
+    let .Some(f) = c.format else { return }
+    camera_order(mut picture, f.format, false)
+    if c.streams[0].put(0, picture, f.width * 4) {
+        c.presented += 1
+        c.input.seen = now
+    } else { c.dropped += 1 }
+}
+
+priv fn Camera.cycle(mut c: Camera, i: u64, now: u64) needs { freemix.devices.PipewireSys } fails { Ending } {
+    if c.receiving {
+        if c.streams[0].multiple_inputs(0) { fail Ending.Unsupported }
+        if c.streams[0].take_picture(0, mut c.input.picture) && c.format.is_some() {
+            if c.input.pacer.held { c.dropped += 1 }
+            c.input.pacer.held = true
+            c.input.seen = now
         }
+    } else if i == 0 {
+        c.publish(now)
     } else {
         let (count, rate) = c.streams[1].quantum()
         if rate != 0 && rate != 48_000 { fail Ending.Unsupported }
@@ -146,40 +171,63 @@ priv fn Camera.cycle(mut c: Camera, i: u64, now: u64) needs { freemix.devices.Pi
             let _ = c.streams[1].put(1, right, 4)
         }
     }
-    c.streams[i].finish(std.sys.Clock.now())
+}
+
+/// Discard any pending picture made for the old layout, in either direction.
+priv fn Camera.video_format(mut c: Camera, port: u64, format: Option<Vec<u8>>) fails { Ending } {
+    c.format = .None
+    if c.newest.take().is_some() || c.input.pacer.held { c.dropped += 1 }
+    c.input.pacer.held = false
+    c.input.began = std.num.max(c.input.began, c.input.seen)
+    c.input.seen = 0
+    let .Some(f) = format else {
+        c.streams[0].client.describe_port(port, .None, [])
+        return
+    }
+    let .Some(v) = freemix.io.pipewire_picture_format(f) else { fail Ending.Unsupported }
+    if c.texture.is_some() && c.config is .Some(config) && !texture_format(config, c.receiving, v) { fail Ending.Unsupported }
+    let bytes = v.width * v.height * 4
+    c.format = .Some(v)
+    if c.receiving {
+        c.streams[0].client.describe_port(port, format, freemix.io.pipewire_buffers(bytes, bytes, 0), freemix.io.pipewire_crop_wish())
+    } else {
+        c.streams[0].client.describe_port(port, format, freemix.io.pipewire_buffers(bytes, bytes, v.width * 4))
+    }
+}
+
+priv fn Camera.link(mut c: Camera, i: u64) {
+    if !c.links.made.is_empty() { return }
+    if c.receiving {
+        c.links.make(mut c.streams[0], false)
+    } else if i == 1 {
+        let name = "${c.name()}-microphone"
+        for g in c.streams[1].client.globals {
+            if g.is_node() && g.prop("node.name") == name { c.microphone = g.id }
+        }
+        if c.microphone != freemix.io.PIPEWIRE_NONE {
+            c.links.peer = c.microphone
+            c.links.make(mut c.streams[1], false)
+        }
+    }
 }
 
 priv fn Camera.event(mut c: Camera, i: u64, event: freemix.io.PipewireEvent) fails { Ending } {
-    if i == 1 && c.links.broken(event) { fail Ending.Gone }
+    if (i == 1 || c.receiving) && c.links.broken(event) { fail Ending.Gone }
+    if c.texture is .Some(name) {
+        if texture_watch(c.streams[0].client, event, name, c.receiving, c.links.peer)? { c.ready = true }
+    }
     match event {
-        .Format { port, format } if i == 0 => {
-            c.format = .None
-            c.newest = .None
-            if format is .Some(f) {
-                let .Some(v) = freemix.io.pipewire_picture_format(f) else { fail Ending.Unsupported }
-                let bytes = v.width * v.height * 4
-                c.format = .Some(v)
-                c.streams[0].client.describe_port(port, .Some(f.clone()), freemix.io.pipewire_buffers(bytes, bytes, v.width * 4))
-            } else { c.streams[0].client.describe_port(port, .None, []) }
-        },
+        .Format { port, format } if i == 0 => c.video_format(port, format)?,
         .Format { port, format } => if !sound_format(mut c.streams[i], port, format) { fail Ending.Unsupported },
         .Refused { .. } => fail Ending.Broken,
         .Deleted { object } if object == c.streams[i].client.node_proxy => fail Ending.Gone,
         .Vanished { id } if id == c.microphone => fail Ending.Gone,
-        .Bound { .. } | .Appeared(_) => if i == 1 {
-            let name = "${c.name()}-microphone"
-            for g in c.streams[1].client.globals {
-                if g.is_node() && g.prop("node.name") == name { c.microphone = g.id }
-            }
-            if c.microphone != freemix.io.PIPEWIRE_NONE {
-                c.links.peer = c.microphone
-                c.links.make(mut c.streams[1], false)
-            }
-        },
+        .Bound { .. } | .Appeared(_) => c.link(i),
         _ => (),
     }
-    if !c.ready && c.streams[0].client.node_id != freemix.io.PIPEWIRE_NONE &&
-        (c.streams.len() == 1 || c.links.made.len() > 0) { c.ready = true }
+    if !c.ready && c.streams[0].client.node_id != freemix.io.PIPEWIRE_NONE {
+        c.ready = (c.texture.is_none() && c.streams.len() == 1) || !c.links.made.is_empty()
+    }
 }
 
 priv fn refusal(e: Ending) -> freemix.io.BridgeRefusal {
@@ -224,41 +272,59 @@ priv fn write_bridge(mut peer: freemix.io.BridgePeer) needs { freemix.devices.Pi
     }
 }
 
+/// Always release the graph, including on a rejected mix or rate.
+priv fn Camera.service_stream(mut c: Camera, i: u64, rows: Vec<freemix.devices.PipewireWait>, at: u64)
+    needs { freemix.devices.PipewireSys, std.sys.Clock } fails { Ending } {
+    let signalled = c.streams[i].served(rows, at) catch { t => fail trouble(t) }
+    if signalled && c.streams[i].begin(std.sys.Clock.now()) {
+        let result = try c.cycle(i, std.sys.Clock.now())
+        c.streams[i].finish(std.sys.Clock.now())
+        if result is .Err(error) { fail error }
+    }
+    loop {
+        let .Some(event) = (c.streams[i].next() catch { t => fail trouble(t) }) else { break }
+        c.event(i, event)?
+        continue
+    }
+}
+
+/// At most one unsent status or picture, even behind a congested pipe.
+priv fn camera_report(mut c: Camera, mut peer: freemix.io.BridgePeer, now: u64) fails { Ending } {
+    if !peer.outbox.is_empty() || (now <= c.reported + REPORT_NS && c.completed == c.told) { return }
+    let signal = c.texture.is_none() || (c.input.seen != 0 && now.saturating_sub(c.input.seen) <= 1_000_000_000)
+    peer.report(freemix.io.BridgeStatus { signal, lock: .FreeRunning, completed: c.completed,
+        presented: c.presented, dropped: c.dropped }) catch { _ => fail Ending.Broken }
+    c.reported = now
+    c.told = c.completed
+}
+
 priv fn serve_bridge(mut peer: freemix.io.BridgePeer, mut c: Camera)
     needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock } fails { Ending } {
-    let opened = false
     let opening = 0u64
-    let reported = 0u64
-    let told: Option<u64> = .None
+    let rows: Vec<freemix.devices.PipewireWait> = []
+    let places: Vec<u64> = []
     loop {
-        let rows = [freemix.devices.PipewireWait { fd: 0 }, freemix.devices.PipewireWait { fd: 1, read: false, write: !peer.outbox.is_empty() }].to_vec()
-        let places: Vec<u64> = []
-        for i in 0..c.streams.len() { places.push(c.streams[i].watch(mut rows)) }
-        freemix.devices.pipewire_wait(mut rows, 100) catch { _ => fail Ending.Broken }
+        rows.clear()
+        places.clear()
+        rows.push(freemix.devices.PipewireWait { fd: 0 })
+        rows.push(freemix.devices.PipewireWait { fd: 1, read: false, write: !peer.outbox.is_empty() })
+        for stream in c.streams { places.push(stream.watch(mut rows)) }
+        let paced = c.receiving && peer.phase == .Running && peer.outbox.is_empty()
+        let wait = if paced { c.input.pacer.timeout_ms(std.sys.Clock.now()) } else { 100u64 }
+        freemix.devices.pipewire_wait(mut rows, wait) catch { _ => fail Ending.Broken }
         if rows[1].closed { return }
-        for i in 0..c.streams.len() {
-            let signalled = c.streams[i].served(rows, places[i]) catch { t => fail trouble(t) }
-            if signalled && c.streams[i].begin(std.sys.Clock.now()) { c.cycle(i, std.sys.Clock.now())? }
-            loop {
-                let .Some(event) = (c.streams[i].next() catch { t => fail trouble(t) }) else { break }
-                c.event(i, event)?
-                continue
-            }
-        }
+        for i in 0..c.streams.len() { c.service_stream(i, rows, places[i])? }
         let now = std.sys.Clock.now()
         if rows[0].readable || rows[0].closed { if read_bridge(mut peer, mut c, now)? { flush_bridge(mut peer); return } }
-        if peer.phase == .Opening && c.config.is_some() && !opened {
+        if peer.phase == .Opening && c.config.is_some() {
             if opening == 0 { opening = now }
             if c.ready {
                 peer.opened() catch { _ => fail Ending.Broken }
-                opened = true
             } else if now > opening + 5_000_000_000 { fail Ending.TimedOut }
         }
-        if peer.phase == .Running && (now > reported + REPORT_NS || (c.completed != told && peer.outbox.is_empty())) {
-            peer.report(freemix.io.BridgeStatus { signal: true, lock: .FreeRunning, completed: c.completed,
-                presented: c.presented, dropped: c.dropped }) catch { _ => fail Ending.Broken }
-            reported = now
-            told = c.completed
+        if peer.phase == .Running {
+            camera_report(mut c, mut peer, now)?
+            if c.receiving { send_texture(mut peer, mut c, now)? }
         }
         write_bridge(mut peer)?
         continue
@@ -277,16 +343,15 @@ priv fn read_bridge(mut peer: freemix.io.BridgePeer, mut c: Camera, now: u64) ->
         if n == 0 { return true }
         let .Some(record) = (peer.reader.advance(n) catch { _ => fail Ending.Broken }) else { continue }
         match (peer.receive(move record) catch { _ => fail Ending.Broken }) {
-            .Hello { key, .. } => {
-                for slot in 1..freemix.io.VIRTUAL_DEVICES + 1 { if freemix.io.virtual_key(slot) == .Some(key.clone()) { c.slot = slot } }
-                let .Some(caps) = freemix.io.virtual_caps(c.slot, "FreeMix PipeWire 1", virtual_modes(), true, true) else {
+            .Hello { direction, key } => {
+                let .Some(caps) = describe_camera(mut c, direction, key) else {
                     peer.refuse(.Identity)
                     return true
                 }
                 peer.describe(caps) catch { _ => fail Ending.Broken }
             },
             .Open(config) => c.open(config)?,
-            .Media(m) => c.media(move m),
+            .Media(m) => camera_media(mut c, move m),
             .Stop => {
                 c.close()
                 peer.stopped() catch { _ => fail Ending.Broken }

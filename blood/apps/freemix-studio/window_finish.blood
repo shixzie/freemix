@@ -102,7 +102,11 @@ priv fn request_close(mut b: Board, mut p: NativePanes, mut n: NativeState, fram
     }
     let pages = window_drafts(b, p, n)
     if closing_review(mut b.closing, pages, now) is .Some(unsaved) {
-        if unsaved == .Inputs && (clip_dirty(b.roster.clip) || b.roster.clip.sent.is_some()) { pick_value(b.roster.views, true) }
+        if unsaved == .Inputs {
+            if clip_dirty(b.roster.clip) || b.roster.clip.sent.is_some() { pick_value(b.roster.views, InputPanel.Clip) }
+            else if alias_dirty(b.roster.alias) is .Some(panel) { pick_value(b.roster.views, panel) }
+            else { pick_value(b.roster.views, InputPanel.Sources) }
+        }
         let until = now.saturating_add(CONFIRM_NS)
         media_extend(mut n, now, until)
         author_extend(mut n.author, now, until)
@@ -144,7 +148,7 @@ priv fn pending_native_changes(n: NativeState) -> bool {
 }
 
 priv fn pending_media_changes(n: NativeState) -> bool {
-    n.keys.state.edit.is_saving() || n.guests.desk.flight.is_some() || n.virtual.state.pending.is_some() ||
+    n.keys.state.edit.is_saving() || kf_writing(n.keys.state.library) || n.guests.desk.flight.is_some() || n.virtual.state.pending.is_some() ||
         n.virtual.state.flight.is_some() || n.plugins.state.flight.is_some() || devices_changing(n.devices) ||
         n.clocks.state.flight.is_some() || n.mics.state.flight.is_some() || n.scoreboard.state.flight.is_some()
 }

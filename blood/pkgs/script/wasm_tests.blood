@@ -203,7 +203,7 @@ test "wat: a script's module in the text format is held to the same rules, and a
 test "wat: the reference for authors names every host function once, with its right" {
     let text = wasm_script_reference()
     for call in WasmCall.all() {
-        let word = if call is .Script(wanted) { "${call.name()}[${wanted.capability().word()}]" } else { call.name() }
+        let word = if call.request() is .Some(wanted) { "${call.name()}[${wanted.capability().word()}]" } else { call.name() }
         std.r#test.assert_eq(word.clone(), text.split(" ").filter { w => w == word || w == "${word};" }.len(), 1u64)
     }
     assert text.contains("(INPUT, i64, TEXT): title_text[edit]") && text.contains("() (result i32): program_input[state] preview_input[state]")

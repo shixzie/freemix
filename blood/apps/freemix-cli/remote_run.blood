@@ -123,6 +123,7 @@ priv fn remote_role(action: RemoteAction) -> freemix.protocol.Role {
         .Page { .. } | .Still { .. } => .Operator,
         .VirtualDesk { action, .. } => action.role(),
         .Browser { action, .. } => action.role(),
+        .Surface { call: .Edit(action) } if action.needs_admin() => .Admin,
         .Surface { .. } => .Operator,
         .Source { call } => call.role(),
         .ListFile { call } => call.role(),
@@ -183,7 +184,7 @@ priv fn remote_other_role(action: RemoteAction) -> Option<freemix.protocol.Role>
 priv fn remote_session(call: RemoteInvocation) -> str needs {
     std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks,
 } fails { CliFailure } {
-    let role = remote_role(call.action)
+    let role = if call.shortcut_admin && call.action is .Routing(.Shortcut(.Invoke { .. })) { freemix.protocol.Role.Admin } else { remote_role(call.action) }
     let other = remote_other_role(call.action)
     // Only an Admin's list has the addresses.
     if call.action is .Source { call: .List } {

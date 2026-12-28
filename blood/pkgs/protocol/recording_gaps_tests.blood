@@ -1,0 +1,23 @@
+namespace freemix.protocol
+
+test "recording gaps: one take carries distinct losses and refuses inconsistent counters" {
+    let message = test_recorder_status()
+    let clean = encode_server_line(.RecorderStatus(message.clone()))?
+    assert !clean.contains("\"gaps\"")
+    message.samples[0].dropped_frames = 7
+    message.samples[0].gaps = .Some(RecordingGaps {
+        repeated: 5, silent: 2, missing: 4, cut_by: .Some(OutputFailure { code: .FfmpegExited, exit_status: .Some(137) }),
+    })
+    let line = encode_server_line(.RecorderStatus(message.clone()))?
+    assert line.contains(r#""dropped_frames":7,"gaps":{"repeated":5,"silent":2,"missing":4,"cut_by":{"code":"FfmpegExited","exit_status":137}}"#)
+    assert decode_server_line(line)? == .RecorderStatus(message.clone())
+    for (key, bad) in [
+        (r#""silent":2"#, r#""silent":6"#), (r#""repeated":5"#, r#""repeated":8"#),
+        (r#""missing":4"#, r#""missing":1"#), ("FfmpegExited", "DiskFull"),
+    ] {
+        assert (try decode_server_line(line.replace(key, bad))) is .Err(.InvalidField { .. })
+    }
+    message.samples[0].dropped_frames = 0
+    message.samples[0].gaps = .Some(RecordingGaps { repeated: 0, silent: 0, missing: 0 })
+    assert (try encode_server_line(.RecorderStatus(message))) is .Err(.InvalidField { .. })
+}

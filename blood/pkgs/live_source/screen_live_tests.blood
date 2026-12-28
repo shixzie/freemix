@@ -244,12 +244,16 @@ test "screen live: application sound mixes its own streams and stops with the wi
             assert ScreenFeeds.read(id, 960)?.audio.is_none()
             ScreenScript.send(tap, pcm[5..])
             ScreenFeeds.poll()
-            let .Some(sound) = ScreenFeeds.read(id, 960)?.audio else { assert false; return }
+            let taken = ScreenFeeds.read(id, 960)?
+            let .Some(sound) = taken.audio else { assert false; return }
             assert sound.len() == 1920 && sound[0] == 0.25 && sound[1919] == 0.25
+            let .Some(clock) = taken.device_sync else { assert false; return }
+            assert clock.kind == .Screen && clock.primed && clock.buffered_frames == TAP_LEAD
             assert ScreenFeeds.status(id)?.sound == .Live
             screen_process(40, 1, 9000)?
             later(600)
-            assert ScreenScript.live() == 0 && ScreenFeeds.read(id, 960)?.audio.is_none()
+            let stopped = ScreenFeeds.read(id, 960)?
+            assert ScreenScript.live() == 0 && stopped.audio.is_none() && stopped.device_sync.is_none()
         }
     }
 }

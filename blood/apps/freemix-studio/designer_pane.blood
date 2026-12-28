@@ -12,15 +12,26 @@ priv const DS_SCALE: f64 = 2.0
 
 priv enum DesignerControl { Field(Ref), Check(Ref), Menu(Picker<str>) }
 
+priv const EFFECT_HINT: str = "Left to right. For Levels enter black then white. For Brightness enter brightness then contrast. / De izquierda a derecha. En Niveles pon negro y blanco. En Brillo pon brillo y contraste."
+
+priv struct EffectMenu {
+    view: Ref
+    kind: str = ""
+    lang: freemix.ui.GuideLanguage = .En
+}
+
 // One inspector section. `views` includes captions and buttons, to hide together.
-priv struct DesignerSheet { section: DesignerSection, controls: Vec<DesignerControl>, views: Vec<Ref>, faces: Vec<Face> }
+priv struct DesignerSheet { section: DesignerSection, controls: Vec<DesignerControl>, modes: Vec<EffectMenu>, views: Vec<Ref>, faces: Vec<Face> }
 
 priv struct DesignerLine { button: Ref, name: TextLine, spoken: str = "" }
 
 priv struct DesignerPane {
     root: Ref
     canvas: freemix.desktop.CanvasView
+    outline: Option<freemix.desktop.CanvasPolygon> = .None
     summary: TextLine
+    cost: TextLine
+    reference: TextLine
     scenes: Picker<u64>
     flatten: Ref
     keys_title: str = ""
@@ -45,8 +56,9 @@ priv struct DesignerPane {
     lang: freemix.ui.GuideLanguage = .En
 }
 
-priv fn designer_sheet(root: Ref, picks: Ref, section: DesignerSection) -> DesignerSheet needs { OutputKit, StudioWords } {
+priv fn designer_sheet(root: Ref, picks: Ref, section: DesignerSection, effect_top: f64 = 420.0) -> DesignerSheet needs { OutputKit, StudioWords } {
     let controls: Vec<DesignerControl> = []
+    let modes: Vec<EffectMenu> = []
     let views: Vec<Ref> = []
     let faces: Vec<Face> = []
     let slots = designer_slots(section)
@@ -61,9 +73,15 @@ priv fn designer_sheet(root: Ref, picks: Ref, section: DesignerSection) -> Desig
         if section == .Effects {
             // Two effects to a line: a menu and its two values.
             x = 20.0 + (i / 3 % 2).to_f64() * 325.0 + (match i % 3 { 0 => 0.0, 1 => 172.0, _ => 240.0 })
-            top = 420.0 + (i / 6).to_f64() * 36.0
+            top = effect_top + (i / 6).to_f64() * 36.0
             w = if i % 3 == 0 { 168.0 } else { 62.0 }
             titled = false
+            if i % 3 == 1 {
+                let view = pop_up(root, "Effect ${i / 3 + 1} mode", spot(x - 3.0, top + 16.0, 136.0, 26.0))
+                OutputKit.hide(view, true)
+                modes.push(EffectMenu { view })
+                views.push(view)
+            }
         } else {
             column += slot.span
             if column >= 5 {
@@ -99,14 +117,15 @@ priv fn designer_sheet(root: Ref, picks: Ref, section: DesignerSection) -> Desig
             }
         }
     }
-    DesignerSheet { section, controls: move controls, views: move views, faces: move faces }
+    DesignerSheet { section, controls: move controls, modes: move modes, views: move views, faces: move faces }
 }
 
 /// Builds the page inside `root`, which must fill the content view of `win`.
 priv fn build_designer_pane(win: Ref, root: Ref, picks: Ref) -> DesignerPane
     needs { OutputKit, StudioWords, freemix.desktop.AppKit } fails { freemix.desktop.DesktopError } {
     let buttons: Vec<(i64, Ref)> = []
-    let summary = text_line(root, 20.0, 66.0, 640.0, true)
+    let summary = text_line(root, 20.0, 66.0, 296.0, true)
+    let cost = text_line(root, 318.0, 66.0, 342.0)
     let scenes = picker<u64>(root, "Scene", "Scene to design. / Escena que se diseña.", 16.0, 88.0, 246.0)
     let flatten = check_box(root, picks, "Precompose", spot(268.0, 90.0, 104.0, 22.0))
     OutputKit.set_tag(flatten, DS_FLATTEN)
@@ -137,6 +156,7 @@ priv fn build_designer_pane(win: Ref, root: Ref, picks: Ref) -> DesignerPane
     buttons.push((DS_KEEP, push_button(root, picks, "Keep mine", DS_KEEP, spot(356.0, 392.0, 104.0, 28.0))))
     let unsaved = text_line(root, 470.0, 397.0, 190.0)
     let sheets: Vec<DesignerSheet> = []
+    let reference = text_line(root, 20.0, 517.0, 640.0, true)
     for section in DESIGNER_SECTIONS {
         let sheet = designer_sheet(root, picks, section)
         if section == .Position {
@@ -146,6 +166,12 @@ priv fn build_designer_pane(win: Ref, root: Ref, picks: Ref) -> DesignerPane
             sheet.views.push(full)
             buttons.push((DS_CENTER, center))
             buttons.push((DS_FULL, full))
+            sheet.views.push(reference.view)
+            for item in [(DS_ABSOLUTE, "Absolute", 16.0), (DS_FIT_SCENE, "Fit scene", 176.0), (DS_FILL_SCENE, "Fill canvas", 336.0)] {
+                let button = push_button(root, picks, item.1, item.0, spot(item.2, 540.0, 156.0, 28.0))
+                sheet.views.push(button)
+                buttons.push((item.0, button))
+            }
         }
         if section == .Key {
             // The place after its last field.
@@ -168,6 +194,9 @@ priv fn build_designer_pane(win: Ref, root: Ref, picks: Ref) -> DesignerPane
             DS_APPLY => "Send these settings to the show. / Enviar al proyecto.", DS_RELOAD => "Discard what you typed here. / Descartar los cambios.",
             DS_KEEP => "Keep your settings over another operator's. / Conservar los tuyos.",
             DS_AUTO_KEY => "Read the green or blue backing and fill in a key. / Leer el fondo verde o azul y proponer una clave.",
+            DS_ABSOLUTE => "Use the saved positions at their exact pixel sizes. / Usar las posiciones guardadas en píxeles.",
+            DS_FIT_SCENE => "Fit this design as the canvas changes. / Conservar todo el diseño si cambia el tamaño del lienzo.",
+            DS_FILL_SCENE => "Fill the canvas even if the edges are cut. / Llenar el lienzo aunque se corten los bordes.",
             DS_CENTER => "Center this layer now. / Centrar ahora.", _ => "Fill the canvas, without rotation. / Llenar el lienzo.",
         }
         OutputKit.tip(row.1, words(help))
@@ -175,7 +204,7 @@ priv fn build_designer_pane(win: Ref, root: Ref, picks: Ref) -> DesignerPane
         if row.0 == DS_ZOOM_IN { OutputKit.speak(row.1, words("Zoom in")) }
         if row.0 == DS_ZOOM_FIT { OutputKit.speak(row.1, words("Zoom to fit")) }
     }
-    DesignerPane { root, canvas, summary, scenes, flatten, lines: move lines, detail, sections, sheets: move sheets, matte: move matte, unsaved, hint,
+    DesignerPane { root, canvas, summary, cost, reference, scenes, flatten, lines: move lines, detail, sections, sheets: move sheets, matte: move matte, unsaved, hint,
         buttons: move buttons }
 }
 
@@ -190,19 +219,31 @@ priv fn designer_sheet_at(section: DesignerSection) -> u64 {
 }
 
 priv fn read_designer(p: DesignerPane, section: DesignerSection) -> Vec<str> needs { OutputKit } {
+    read_inspector(p.sheets[designer_sheet_at(section)])
+}
+
+priv fn read_inspector(sheet: DesignerSheet) -> Vec<str> needs { OutputKit } {
     let out: Vec<str> = []
-    for control in p.sheets[designer_sheet_at(section)].controls {
+    for control in sheet.controls {
         out.push(match control {
             .Field(view) => exact_text(view),
             .Check(view) => designer_flag(OutputKit.state(view) == 1),
             .Menu(menu) => selected(menu) ?? "",
         })
     }
+    for i in 0..sheet.modes.len() {
+        let mode = sheet.modes[i]
+        // A different choice of effect will get its own defaults.
+        if !mode.kind.is_empty() && mode.kind == out[i * 3] { select_effect_mode(mut out, i * 3, OutputKit.chosen(mode.view)) }
+    }
     out
 }
 
 priv fn put_designer(p: DesignerPane, section: DesignerSection, values: [str]) needs { OutputKit } {
-    let sheet = p.sheets[designer_sheet_at(section)]
+    put_inspector(p.sheets[designer_sheet_at(section)], values)
+}
+
+priv fn put_inspector(sheet: DesignerSheet, values: [str]) needs { OutputKit } {
     for i in 0..sheet.controls.len() {
         match sheet.controls[i] {
             .Field(view) => put_field(view, values[i]),
@@ -210,15 +251,42 @@ priv fn put_designer(p: DesignerPane, section: DesignerSection, values: [str]) n
             .Menu(menu) => pick_value(menu, values[i]),
         }
     }
+    for i in 0..sheet.modes.len() {
+        let mode = sheet.modes[i]
+        if mode.kind == values[i * 3] && effect_mode(values, i * 3) is .Some(choice) { OutputKit.choose(mode.view, choice) }
+    }
+}
+
+/// Flip axes and deinterlacing methods replace the two number boxes. Keep
+/// the same numeric draft and save path for a scene layer or a virtual input.
+priv fn paint_effect_modes(mut sheet: DesignerSheet, values: [str], enabled: bool, lang: freemix.ui.GuideLanguage)
+    needs { OutputKit, StudioWords } {
+    for i in 0..sheet.modes.len() {
+        let at = i * 3
+        let choice = effect_mode(values, at)
+        let view = sheet.modes[i].view
+        OutputKit.hide(view, choice.is_none())
+        for offset in [1u64, 2] {
+            if sheet.controls[at + offset] is .Field(field) { OutputKit.hide(field, choice.is_some()) }
+        }
+        let .Some(chosen) = choice else { sheet.modes[i].kind = ""; continue }
+        if sheet.modes[i].kind != values[at] || sheet.modes[i].lang != lang {
+            OutputKit.clear_choices(view)
+            for title in effect_modes(values[at]) { OutputKit.add_choice(view, words(title.pick(lang))) }
+            sheet.modes[i].kind = values[at].clone()
+            sheet.modes[i].lang = lang
+        }
+        OutputKit.choose(view, chosen)
+        OutputKit.enable(view, enabled)
+    }
 }
 
 // Choosing another effect replaces values that belonged to the old one.
 priv fn designer_effect_defaults(old: [str], mut now: Vec<str>) {
     for i in 0..now.len() / 3 {
         if now[i * 3] == old[i * 3] { continue }
-        let shape = designer_effect_shape(now[i * 3])
-        now[i * 3 + 1] = shape.3.clone()
-        now[i * 3 + 2] = shape.4.clone()
+        let next = freemix.model.layer_effect_default_of(now[i * 3]) ?? freemix.model.LayerEffect {}
+        for k in 0..2 { now[i * 3 + 1 + k] = if k < next.parameters.len() { "${next.parameters[k]}" } else { "" } }
     }
 }
 
@@ -230,11 +298,13 @@ priv fn designer_collect(mut p: DesignerPane, mut s: DesignerState) needs { Outp
         let values = designer_retyped(designer_shown(s, section), p.painted, read)
         p.painted = move read
         if section == .Effects && p.layer != 0 && p.layer == designer_chosen(s) { designer_effect_defaults(designer_shown(s, section), mut values) }
+        if section == .Motion && p.layer != 0 && p.layer == designer_chosen(s) { motion_defaults(designer_shown(s, section), mut values) }
         designer_typed(mut s, section, p.layer, values)
     }
     let mattes = designer_matte_layers(s, s.lock)
     collect_matte(mut p.matte, mut s.mattes, mattes)
     if selected(p.sections) is .Some(at) && DESIGNER_SECTIONS[at] != s.section {
+        designer_let_go(mut s)
         s.section = DESIGNER_SECTIONS[at]
         s.confirm = 0
     }
@@ -251,9 +321,10 @@ priv fn paint_designer_fields(mut p: DesignerPane, s: DesignerState, data: Desig
     let at = designer_sheet_at(section)
     let values = designer_shown(s, section)
     for i in 0..p.sheets[at].controls.len() {
-        let items = designer_choices(s, data, section, i)
         if p.sheets[at].controls[i] is .Menu(menu) {
-            let next = Picker<str> { view: menu.view, values: menu.values.clone(), titles: menu.titles.clone() }
+            let items = designer_choices(s, data, section, i)
+            let next = Picker<str> { view: menu.view, values: menu.values.clone(), titles: menu.titles.clone(), lang: menu.lang }
+            if next.lang != p.lang { guide_relist(mut next, p.lang) }
             fill_picker(mut next, items)
             p.sheets[at].controls[i] = .Menu(move next)
         }
@@ -262,11 +333,16 @@ priv fn paint_designer_fields(mut p: DesignerPane, s: DesignerState, data: Desig
     let layered = designer_layered(section)
     p.layer = if layered { designer_chosen(s) } else { 0 }
     p.section = .Some(section)
-    p.painted = read_designer(p, section)
     let open = if section == .Snap { true } else { editable && (!layered || p.layer != 0) }
-    for i in 0..p.sheets[at].controls.len() {
-        let view = match p.sheets[at].controls[i] { .Field(v) => v, .Check(v) => v, .Menu(m) => m.view }
-        OutputKit.enable(view, open && designer_used(section, values, i))
+    enable_inspector(mut p.sheets[at], values, open, p.lang)
+    p.painted = read_designer(p, section)
+}
+
+priv fn enable_inspector(mut sheet: DesignerSheet, values: [str], open: bool, lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
+    if sheet.section == .Effects { paint_effect_modes(mut sheet, values, open, lang) }
+    for i in 0..sheet.controls.len() {
+        let view = match sheet.controls[i] { .Field(v) => v, .Check(v) => v, .Menu(m) => m.view }
+        OutputKit.enable(view, open && designer_used(sheet.section, values, i))
     }
 }
 
@@ -305,9 +381,29 @@ priv fn paint_designer_list(mut p: DesignerPane, s: DesignerState, data: Designe
     }
 }
 
+priv fn paint_designer_canvas(mut p: DesignerPane, mut s: DesignerState, data: DesignerData, picture: Option<freemix.desktop.CanvasImage>)
+    needs { OutputKit, StudioWords, freemix.desktop.AppKit } {
+    let context = designer_matte_context(s, data)
+    let outline = designer_matte_outline(s, context)
+    if matte_holding(s) { context.waiting = true }
+    paint_matte(mut p.matte, s.mattes, context, s.section == .Matte)
+    if !s.loaded || (!s.redraw && p.drawn && outline == p.outline) { return }
+    p.outline = move outline
+    s.redraw = false
+    p.drawn = (try p.canvas.show(s.canvas, DS_SCALE, picture, p.outline)).is_ok()
+    if !p.drawn {
+        // The view may still show the previous picture. Never edit against it.
+        p.focus = false
+        p.held = false
+        if s.canvas.is_dragging() || matte_holding(s) { let _ = designer_input(mut s, .Key(.Escape)) }
+        designer_say(mut s, "The canvas could not be drawn.")
+    }
+}
+
 priv fn paint_designer(mut p: DesignerPane, mut s: DesignerState, data: DesignerData, picture: Option<freemix.desktop.CanvasImage>)
     needs { OutputKit, StudioWords, freemix.desktop.AppKit } {
-    tool_line(mut p.summary, designer_header(s, data))
+    tool_line(mut p.summary, designer_header(s, data, p.lang))
+    tool_line(mut p.reference, designer_reference_text(s, p.lang))
     let titles: Vec<(u64, str)> = []
     for row in data.scenes { titles.push((row.scene.value, "${row.name}  (${row.scene.value})")) }
     // The open scene stays listed while its row is missing.
@@ -323,7 +419,7 @@ priv fn paint_designer(mut p: DesignerPane, mut s: DesignerState, data: Designer
     tool_line(mut p.detail, if s.loaded { s.canvas.describe() } else { s.lock })
     paint_designer_fields(mut p, s, data, editable)
     let matte = s.section == .Matte
-    paint_matte(mut p.matte, s.mattes, designer_matte_context(s, data), matte)
+    paint_designer_canvas(mut p, mut s, data, picture)
     let draft = designer_draft_at(s, s.section, designer_chosen(s))
     let clash = draft is .Some(i) && s.drafts[i].conflict
     let hidden = designer_layer(s) is .Some(layer) && !layer.enabled
@@ -333,7 +429,7 @@ priv fn paint_designer(mut p: DesignerPane, mut s: DesignerState, data: Designer
         if tag == DS_APPLY || tag == DS_RELOAD || tag == DS_KEEP { OutputKit.hide(row.1, matte) }
         let on = match tag {
             DS_ZOOM_OUT | DS_ZOOM_FIT | DS_ZOOM_IN | DS_KEYS => s.loaded,
-            DS_KEEP => editable && clash,
+            DS_KEEP => editable && clash && !routed_section(s.section),
             DS_AUTO_KEY => designer_can_ask_key(s, data),
             DS_RELOAD => if s.section == .Snap { s.snapping != designer_snap_values(s.snap) } else if s.section == .Add { s.adding != ["", ""].to_vec() }
                 else { draft.is_some() },
@@ -353,25 +449,20 @@ priv fn paint_designer(mut p: DesignerPane, mut s: DesignerState, data: Designer
         }
     }
     put(mut p.unsaved, designer_unsaved(s))
-    tool_line(mut p.hint, designer_hint(s, data))
-    if s.redraw || !p.drawn {
-        s.redraw = false
-        p.drawn = true
-        if s.loaded {
-            try { p.canvas.show(s.canvas, DS_SCALE, picture)? } catch { _ => designer_say(mut s, "The canvas could not be drawn.") }
-        }
-    }
+    tool_line(mut p.hint, vs_say(designer_hint(s, data), p.lang))
 }
 
 /// One pass of the page: takes what was typed, follows the server, repaints
 /// and returns the next request. `now` is in nanoseconds. `picture` is drawn
 /// behind the layers; set `state.redraw` when it changes.
 priv fn designer_frame(mut p: DesignerPane, mut s: DesignerState, data: DesignerData, now: u64,
-    picture: Option<freemix.desktop.CanvasImage> = .None) -> Option<DesignerOperation> needs { OutputKit, StudioWords, freemix.desktop.AppKit } {
+    storage: Option<SceneStorage> = .None, picture: Option<freemix.desktop.CanvasImage> = .None)
+    -> Option<DesignerOperation> needs { OutputKit, StudioWords, freemix.desktop.AppKit } {
     designer_collect(mut p, mut s)
     designer_sync(mut s, data, now)
     if !s.loaded { p.focus = false }
     let next = designer_next(mut s, data, now / 1_000_000)
+    tool_line(mut p.cost, designer_cost(s, data.view, storage, p.lang, now / 1_000_000))
     paint_designer(mut p, mut s, data, picture)
     next
 }
@@ -381,7 +472,7 @@ priv fn designer_frame(mut p: DesignerPane, mut s: DesignerState, data: Designer
 priv fn designer_button(mut p: DesignerPane, mut s: DesignerState, data: DesignerData, tag: i64, now: u64) needs { OutputKit } {
     designer_collect(mut p, mut s)
     if tag == DS_KEYS {
-        p.focus = s.loaded && !p.focus
+        p.focus = s.loaded && p.drawn && !p.focus
         // Start from a layer, so that the arrows have something to move.
         if p.focus && s.canvas.selected().is_empty() { let _ = designer_input(mut s, .Key(.SelectNext)) }
         return
@@ -393,6 +484,7 @@ priv fn designer_button(mut p: DesignerPane, mut s: DesignerState, data: Designe
     }
     if tag >= DS_ROW {
         if p.rows.get_cloned((tag - DS_ROW).to_u64()) is .Some(id) && s.canvas.select([id]) {
+            s.grip = .None
             s.confirm = 0
             s.redraw = true
             designer_say(mut s, "")
@@ -415,7 +507,7 @@ priv fn designer_event(mut p: DesignerPane, mut s: DesignerState, win: Ref, app:
             return false
         }
         .Down { .. } => {
-            if !s.loaded { return false }
+            if !s.loaded || !p.drawn { return false }
             designer_collect(mut p, mut s)
             p.focus = true
             p.held = true
@@ -426,7 +518,7 @@ priv fn designer_event(mut p: DesignerPane, mut s: DesignerState, win: Ref, app:
         .Drag { .. } | .Up { .. } => {
             if !p.held { return false }
             if input is .Up { .. } { p.held = false }
-            if s.canvas.is_dragging() { let _ = designer_input(mut s, input) }
+            if s.canvas.is_dragging() || matte_holding(s) { let _ = designer_input(mut s, input) }
         }
         .Key(key) => {
             designer_collect(mut p, mut s)

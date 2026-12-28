@@ -22,6 +22,9 @@ priv fn recorder_sample(d: DestinationStatus) -> freemix.protocol.RecorderStatus
         realized, elapsed_ms: if realized == .Recording { d.elapsed_ms } else { 0 },
         failure: if realized == .Failed { .Some(d.failure ?? freemix.protocol.OutputFailure.new(.Unknown)) } else { .None },
         free_bytes: d.free_bytes, remaining_seconds: d.remaining_seconds, dropped_frames: d.dropped + d.repeated, take: d.recording.clone(),
+        gaps: if d.repeated == 0 && d.missing == 0 { .None } else { .Some(freemix.protocol.RecordingGaps {
+            repeated: d.repeated, silent: d.silent, missing: d.missing, cut_by: if d.missing > 0 { d.cut_by } else { .None },
+        }) },
     }
 }
 

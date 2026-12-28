@@ -100,7 +100,7 @@ priv fn compose_band_with(
             .None => CropRect.new(0, 0, frame.format.dims.width, frame.format.dims.height),
         }
         let tilt = tilt_new(layer.transform(), layer.rotation_millidegrees)
-        if direct && direct_layer(layer) {
+        if direct && direct_layer(layer, tilt.is_some()) {
             compose_direct_band(plan, layer, frame, src_region, opacity, tilt, mut band, row_start, row_end)
             continue
         }

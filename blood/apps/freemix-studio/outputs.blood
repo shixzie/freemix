@@ -128,21 +128,82 @@ pub fn lan_source_text(view: freemix.studio_admin.OutputView, source: freemix.pr
     }
 }
 
-pub fn recorder_text(row: freemix.studio_admin.RecorderRow) -> str {
+priv fn recorder_issue(f: freemix.protocol.OutputFailure, lang: freemix.ui.GuideLanguage) -> str {
+    let why = match f.code {
+        .FellBehind => freemix.ui.guide_text("encoder fell behind", "el codificador se retrasó"),
+        .FfmpegExited => freemix.ui.guide_text("encoder stopped", "se detuvo el codificador"),
+        .DiskFull => freemix.ui.guide_text("disk full", "disco lleno"),
+        .WriteError => freemix.ui.guide_text("write error", "error de escritura"),
+        .FolderNotWritable => freemix.ui.guide_text("folder is read-only", "carpeta de solo lectura"),
+        _ => return f.token(),
+    }
+    let text = why.pick(lang)
+    if f.exit_status is .Some(code) { text.push(" (${code})") }
+    text
+}
+
+priv fn recorder_losses(sample: freemix.protocol.RecorderStatusSample, lang: freemix.ui.GuideLanguage) -> str {
+    let out = ""
+    if sample.take is .Some(disk) && disk.lost_frames > 0 {
+        out.push(", ")
+        out.push(freemix.ui.guide_count(disk.lost_frames, "slow disk lost {n} frame", "slow disk lost {n} frames",
+            "el disco lento perdió {n} fotograma", "el disco lento perdió {n} fotogramas").pick(lang))
+    }
+    let .Some(g) = sample.gaps else {
+        if sample.dropped_frames > 0 {
+            out.push(", ")
+            out.push(freemix.ui.guide_count(sample.dropped_frames, "{n} picture lost", "{n} pictures lost",
+                "{n} imagen perdida", "{n} imágenes perdidas").pick(lang))
+        }
+        return out
+    }
+    // Repeated and omitted input ticks share the pre-finalization counter.
+    // Only the balance can belong to a failed file.
+    let skipped = sample.dropped_frames.saturating_sub(g.repeated)
+    let unconfirmed = g.missing.saturating_sub(skipped)
+    if skipped > 0 {
+        out.push(", ")
+        out.push(freemix.ui.guide_count(skipped, "{n} tick skipped", "{n} ticks skipped",
+            "{n} ciclo omitido", "{n} ciclos omitidos").pick(lang))
+    }
+    if g.cut_by is .Some(f) && g.cut_by != sample.failure { out.push(", ${recorder_issue(f, lang)}") }
+    if unconfirmed > 0 {
+        out.push(", ")
+        out.push(freemix.ui.guide_count(unconfirmed, "{n} frame unconfirmed", "{n} frames unconfirmed",
+            "{n} fotograma sin confirmar", "{n} fotogramas sin confirmar").pick(lang))
+    }
+    if g.repeated > g.silent {
+        out.push(", ")
+        out.push(freemix.ui.guide_count(g.repeated - g.silent, "encoder repeated {n} picture", "encoder repeated {n} pictures",
+            "el codificador repitió {n} imagen", "el codificador repitió {n} imágenes").pick(lang))
+    }
+    if g.silent > 0 {
+        out.push(", ")
+        out.push(freemix.ui.guide_count(g.silent, "show skipped {n} tick (silent repeat)", "show skipped {n} ticks (silent repeats)",
+            "la producción omitió {n} ciclo (repetición sin sonido)", "la producción omitió {n} ciclos (repeticiones sin sonido)").pick(lang))
+    }
+    out
+}
+
+pub fn recorder_text(row: freemix.studio_admin.RecorderRow, lang: freemix.ui.GuideLanguage = .En) -> str {
     let .Some(sample) = row.sample else {
-        return if row.desired { "Requested, no status yet" } else { "Off" }
+        return if row.desired { freemix.ui.guide_text("Requested, no status yet", "Solicitada, aún sin estado").pick(lang) }
+            else { freemix.ui.guide_text("Off", "Apagada").pick(lang) }
     }
     let state = match sample.realized {
-        .Unavailable => "Unavailable",
-        .Off => if row.desired { "Starting" } else { "Off" },
-        .Starting => "Starting",
-        .Recording => "RECORDING ${time_text(sample.elapsed_ms / 1000)}",
-        .Failed => "FAILED",
+        .Unavailable => freemix.ui.guide_text("Unavailable", "No disponible").pick(lang),
+        .Off if !row.desired => freemix.ui.guide_text("Off", "Apagada").pick(lang),
+        .Off | .Starting => freemix.ui.guide_text("Starting", "Iniciando").pick(lang),
+        .Recording => "${freemix.ui.guide_text("RECORDING", "GRABANDO").pick(lang)} ${time_text(sample.elapsed_ms / 1000)}",
+        .Failed => freemix.ui.guide_text("FAILED", "ERROR").pick(lang),
     }
-    if sample.failure is .Some(failure) { state.push(" (${failure.token()})") }
-    if sample.dropped_frames > 0 { state.push(", DROPPING FRAMES: ${sample.dropped_frames} lost") }
-    if sample.free_bytes is .Some(free) { state.push(", ${bytes_text(free)} free") }
-    if sample.remaining_seconds is .Some(left) { state.push(", about ${time_text(left)} left") }
+    if sample.failure is .Some(failure) { state.push(" (${recorder_issue(failure, lang)})") }
+    state.push(recorder_losses(sample, lang))
+    if sample.free_bytes is .Some(free) { state.push(", ${bytes_text(free)} ${freemix.ui.guide_text("free", "libres").pick(lang)}") }
+    if sample.remaining_seconds is .Some(left) {
+        let t = time_text(left)
+        state.push(freemix.ui.guide_text(", about ${t} left", ", quedan unos ${t}").pick(lang))
+    }
     state
 }
 

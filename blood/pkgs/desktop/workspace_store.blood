@@ -20,13 +20,44 @@ priv struct WorkspaceFile { version: u64, views: Vec<WorkspaceRow> }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct WorkspaceRow { station: str, look: WorkspaceLook, order: Vec<u64>, wall: WorkspaceWall }
+priv struct WorkspaceRow {
+    station: str
+    look: WorkspaceLook
+    order: Vec<u64>
+    wall: WorkspaceWall
+    favorites: Option<Vec<WorkspaceFavorite>> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WorkspaceFavorite { kind: str, duration_ms: u32 }
+
+// Keep milliseconds, including nonstandard durations made by tapping a beat.
+// No index from disk is ever used to read a transition name or send a command.
+priv fn workspace_favorites(rows: Option<Vec<WorkspaceFavorite>>) -> Option<[Favorite; 4]> {
+    let out = DEFAULT_FAVORITES
+    let .Some(list) = rows else { return .Some(out) }
+    if list.len() != out.len() { return .None }
+    for i in 0..list.len() {
+        let ms = list[i].duration_ms
+        let kind = freemix.protocol.TransitionFavoriteEffect.from_token(list[i].kind)?
+        if kind == .Cut {
+            if ms != 0 { return .None }
+        } else if ms < 250 || ms > 2000 { return .None }
+        let style = 0u64
+        while style < STYLES.len() && STYLES[style] != kind { style += 1 }
+        if style == STYLES.len() { return .None }
+        out[i] = Favorite { style, ms }
+    }
+    .Some(out)
+}
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct WorkspaceLook {
     preview: bool
     program: bool
+    project_guides: bool = false
     action_safe: bool
     title_safe: bool
     center: bool
@@ -101,10 +132,17 @@ priv fn workspace_row(station: Station, preset: ViewPreset) -> WorkspaceRow {
         order.push(preset.order[i])
         positions.push(wall.positions[i].to_u64())
     }
+    let favorites: Vec<WorkspaceFavorite> = []
+    for item in preset.favorites {
+        let kind = if item.style < STYLES.len() { STYLES[item.style].token() } else { "" }
+        favorites.push(WorkspaceFavorite { kind, duration_ms: item.ms })
+    }
     WorkspaceRow {
         station: workspace_key(station)
+        favorites: .Some(favorites)
         look: WorkspaceLook {
-            preview: look.preview, program: look.program, action_safe: look.action_safe, title_safe: look.title_safe,
+            preview: look.preview, program: look.program, project_guides: look.project_guides,
+            action_safe: look.action_safe, title_safe: look.title_safe,
             center: look.center, crop: look.crop, strength: look.strength, scope: look.scope, scope_program: look.scope_program,
             sampler: look.sampler, sample_program: look.sample_program, sample_x: look.sample_x, sample_y: look.sample_y,
             check: look.check, check_program: look.check_program, split: look.split,
@@ -117,6 +155,7 @@ priv fn workspace_row(station: Station, preset: ViewPreset) -> WorkspaceRow {
 
 /// The view of a row, or why it cannot be used.
 priv fn workspace_preset(row: WorkspaceRow) -> Result<ViewPreset, str> {
+    let .Some(favorites) = workspace_favorites(row.favorites) else { return .Err("a transition favorite is invalid") }
     if !workspace_look_fits(row.look) { return .Err("a monitor setting is out of range") }
     if !workspace_places(row.order) { return .Err("a tool order does not hold each place once") }
     if !workspace_places(row.wall.positions) { return .Err("a multiview order does not hold each place once") }
@@ -128,14 +167,15 @@ priv fn workspace_preset(row: WorkspaceRow) -> Result<ViewPreset, str> {
         positions[i] = row.wall.positions[i].to_u8()
     }
     let look = Look {
-        preview: row.look.preview, program: row.look.program, action_safe: row.look.action_safe, title_safe: row.look.title_safe,
+        preview: row.look.preview, program: row.look.program, project_guides: row.look.project_guides,
+        action_safe: row.look.action_safe, title_safe: row.look.title_safe,
         center: row.look.center, crop: row.look.crop, strength: row.look.strength, scope: row.look.scope, scope_program: row.look.scope_program,
         sampler: row.look.sampler, sample_program: row.look.sample_program, sample_x: row.look.sample_x, sample_y: row.look.sample_y,
         check: row.look.check, compare: false, check_program: row.look.check_program, split: row.look.split,
         crop_x: row.look.crop_x, crop_y: row.look.crop_y, crop_size: row.look.crop_size,
     }
     let wall = WallPrefs { mode, last: row.wall.last, labels: row.wall.labels, meters: row.wall.meters, clock: row.wall.clock, positions }
-    .Ok(ViewPreset { wall, look, order })
+    .Ok(ViewPreset { wall, look, order, favorites })
 }
 
 priv fn workspaces_encode(saved: [Option<ViewPreset>; 6]) -> str {

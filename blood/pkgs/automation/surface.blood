@@ -11,6 +11,8 @@ namespace freemix.automation
 pub const SURFACE_READ_BYTES: u64 = 256
 pub const SURFACE_GAINS_PER_FRAME: u64 = 32
 pub const SURFACE_PRESSES_PER_SECOND: u64 = 20
+/// Do not fire a press from an old frame after the journal recovers.
+pub const SURFACE_PRESS_MS: u64 = 1_000
 priv const SURFACE_QUEUE: u64 = 1_024
 /// A fader counts as in use this long after it last moved.
 priv const SURFACE_RIDE_MS: u64 = 250
@@ -66,6 +68,7 @@ pub enum SurfaceCommand {
     Gain { target: SurfaceFader, gain_millidb: i32 }
     Mute { target: SurfaceFader, muted: bool }
     Shortcut { shortcut: u64 }
+    Visual { button: u64 }
     Replay(SurfaceReplayCommand)
 }
 
@@ -203,7 +206,8 @@ pub struct SurfaceDesk {
     priv air: Vec<(freemix.types.InputId, Option<bool>)>
     priv signs: Vec<(SurfaceReplaySign, Option<f64>)>
     priv decks: SurfaceDecks = SurfaceDecks {}
-    priv audio: Vec<SurfaceAudio> = []
+    priv audio: Vec<SurfaceAudio>
+    priv follows_tally: bool
     priv tally: Option<TallySnapshot> = .None
     priv show: Option<str> = .None
     priv presses: Vec<u64> = []
@@ -226,6 +230,8 @@ pub fn SurfaceDesk.new(layout: SurfaceLayout) -> SurfaceDesk fails { CoalesceErr
     let queue = ControlCoalescer.new(SURFACE_QUEUE)?
     let targets: Vec<SurfaceFader> = []
     let air: Vec<(freemix.types.InputId, Option<bool>)> = []
+    let follows_tally = false
+    let audio: Vec<SurfaceAudio> = []
     let signs: Vec<(SurfaceReplaySign, Option<f64>)> = []
     for i in 0..layout.faders.len() {
         let row = layout.faders[i]
@@ -243,13 +249,18 @@ pub fn SurfaceDesk.new(layout: SurfaceLayout) -> SurfaceDesk fails { CoalesceErr
             .Mute(target) | .Level(target) => if !targets.contains(target) { targets.push(target) }
             .OnAir(input) => if !air.any({ row => row.0 == input }) { air.push((input, .None)) }
             .Replay(sign) => if !signs.any({ row => row.0 == sign }) { signs.push((sign, .None)) }
-            .Tally(_) => {}
+            .Tally(rule) => {
+                follows_tally = true
+                if rule is .AudioActive(input) && !audio.any({ a => a.input == input }) {
+                    audio.push(SurfaceAudio { input, until_ms: 0 })
+                }
+            }
         }
     }
     let devices: Vec<SurfaceDeviceState> = []
     for i in 0..layout.devices.len() { devices.push(surface_reader(layout, i)) }
     SurfaceDesk {
-        layout: layout.clone(), devices, queue, router, air, signs,
+        layout: layout.clone(), devices, queue, router, air, signs, follows_tally, audio,
         faders: Vec.filled(layout.faders.len(), SurfaceFaderState {}), buttons: Vec.filled(layout.buttons.len(), SurfaceButtonState {}),
         shown: targets.map { _ => .None }, targets,
     }
@@ -286,7 +297,7 @@ pub fn SurfaceDesk.connection(mut d: SurfaceDesk, device: u64, generation: Optio
     surface_forget(mut d, device)
     d.devices[device] = surface_reader(d.layout, device)
     d.devices[device].generation = generation
-    d.devices[device].refresh_ms = now_ms.saturating_add(SURFACE_REFRESH_MS)
+    d.devices[device].refresh_ms = now_ms.saturating_add(d.layout.devices[device].refresh_ms)
     let name = "${device}"
     d.router.detach(name)
     if generation.is_some() { d.router.attach(name) }
@@ -400,15 +411,23 @@ priv fn surface_move(mut d: SurfaceDesk, i: u64, raw: u16, view: SurfaceView) {
     d.faders[i].pending = .Some(surface_gain(raw, top, row.low_millidb, row.high_millidb))
 }
 
+/// While the show is busy the same queue keeps the latest fader positions
+/// and each press and release of the buttons, with their own timestamps.
+pub fn SurfaceDesk.waiting(d: SurfaceDesk) -> bool {
+    d.queue.pending() > 0 || d.faders.any { row => row.pending.is_some() }
+}
+
 /// What the operator did since the last frame: at most one level for each
 /// fader, and a limited number of levels and presses. A level that finds no
 /// place keeps its newest value for the next frame. With `late` set, presses
 /// are discarded because they waited too long.
 pub fn SurfaceDesk.orders(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64, late: bool) -> Vec<SurfaceOrder> {
     let out: Vec<SurfaceOrder> = []
-    if d.show != .Some(view.show.clone()) {
+    if !(d.show is .Some(id) && id == view.show) {
         // What was moved for one show must not reach another.
         if d.show.is_some() {
+            d.tally = .None
+            for lamp in mut d.audio { lamp.until_ms = 0 }
             for i in 0..d.devices.len() { d.queue.discard_port("${i}") }
             for i in 0..d.faders.len() {
                 d.faders[i].pending = .None
@@ -432,12 +451,13 @@ pub fn SurfaceDesk.orders(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64, la
             let edge = pressed && !d.buttons[i].down
             d.buttons[i].down = pressed
             if !edge { continue }
-            if late || d.presses.len() >= SURFACE_PRESSES_PER_SECOND {
+            if late || now_ms.saturating_sub(item.last_at_ms) > SURFACE_PRESS_MS || d.presses.len() >= SURFACE_PRESSES_PER_SECOND {
                 d.stats.dropped += 1
                 continue
             }
             let operator = d.layout.devices[row.device].operator
             let command: SurfaceCommand = match row.action {
+                .Visual(_) => .Visual { button: i }
                 .Shortcut(shortcut) => .Shortcut { shortcut }
                 .Replay(action) => match surface_replay_press(mut d.decks, d.layout.devices[row.device].deck, action, view.replay, now_ms) {
                     .Order(command) => .Replay(command)
@@ -505,32 +525,32 @@ pub fn SurfaceDesk.answered(mut d: SurfaceDesk, order: SurfaceOrder, accepted: b
 
 // ----------------------------------------------------------------- feedback
 
-priv fn surface_hear(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64) -> Vec<freemix.types.InputId> {
-    for peak in view.peaks {
-        let at = d.audio.find_index({ row => row.input == peak.input })
-        let until_ms = now_ms.saturating_add(SURFACE_AUDIO_HOLD_MS)
-        match at {
-            .Some(i) => if peak.peak_dbfs >= SURFACE_AUDIO_OFF_DBFS { d.audio[i].until_ms = until_ms }
-            .None => if peak.peak_dbfs >= SURFACE_AUDIO_ON_DBFS { d.audio.push(SurfaceAudio { input: peak.input, until_ms }) }
+// A meter only needs a hold timer if a lamp actually follows it.
+// The saved list is already in binding order and contains no duplicates.
+priv fn surface_tally(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64) {
+    let changed = false
+    for lamp in mut d.audio {
+        let before = lamp.until_ms != 0
+        if lamp.until_ms <= now_ms { lamp.until_ms = 0 }
+        let threshold = if lamp.until_ms == 0 { SURFACE_AUDIO_ON_DBFS } else { SURFACE_AUDIO_OFF_DBFS }
+        if view.peaks.any({ peak => peak.input == lamp.input && peak.peak_dbfs >= threshold }) {
+            lamp.until_ms = now_ms.saturating_add(SURFACE_AUDIO_HOLD_MS)
         }
+        if before != (lamp.until_ms != 0) { changed = true }
     }
-    d.audio.retain { row => row.until_ms > now_ms }
-    let out: Vec<freemix.types.InputId> = []
-    for row in d.audio { out.push(row.input) }
-    // One order for the same inputs, so the lamps are not encoded again.
-    out.sort_by_key { id => id.value }
-    out
+    if !changed && d.tally is .Some(last) && last.program == view.program && last.preview == view.preview &&
+        last.overlays == view.overlays && last.recording == view.recording && last.streaming == view.streaming { return }
+    let tally = TallySnapshot {
+        program: view.program, preview: view.preview, overlays: view.overlays.clone(), audio_active: [],
+        recording: view.recording, streaming: view.streaming,
+    }
+    for lamp in d.audio { if lamp.until_ms != 0 { tally.audio_active.push(lamp.input) } }
+    d.router.observe_tally(tally) catch { _ => return }
+    d.tally = .Some(move tally)
 }
 
 priv fn surface_observe(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64) {
-    let tally = TallySnapshot {
-        program: view.program, preview: view.preview, overlays: view.overlays.clone(), audio_active: surface_hear(mut d, view, now_ms),
-        recording: view.recording, streaming: view.streaming,
-    }
-    if d.tally != .Some(tally.clone()) {
-        let _ = try d.router.observe_tally(tally)
-        d.tally = .Some(tally)
-    }
+    if d.follows_tally { surface_tally(mut d, view, now_ms) }
     for i in 0..d.air.len() {
         let on = view.on_air.contains(d.air[i].0)
         if d.air[i].1 == .Some(on) { continue }
@@ -603,12 +623,13 @@ priv fn surface_expect(mut d: SurfaceDesk, message: FeedbackMessage, view: Surfa
 pub fn SurfaceDesk.feedback(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64) -> Vec<SurfaceMessage> {
     surface_rest(mut d, view, now_ms)
     surface_observe(mut d, view, now_ms)
-    if d.router.pending() == 0 {
-        for i in 0..d.devices.len() {
-            if d.layout.devices[i].link.is_midi() || now_ms < d.devices[i].refresh_ms { continue }
-            d.devices[i].refresh_ms = now_ms.saturating_add(SURFACE_REFRESH_MS)
-            d.router.resync_device("${i}")
-        }
+    // Keepalives belong to one receiver. A moving fader on another
+    // device must never postpone a lamp's refresh. Resync only marks
+    // existing slots dirty, so changes and refresh still coalesce.
+    for i in 0..d.devices.len() {
+        if d.layout.devices[i].link.is_midi() || now_ms < d.devices[i].refresh_ms || d.devices[i].generation.is_none() { continue }
+        d.devices[i].refresh_ms = now_ms.saturating_add(d.layout.devices[i].refresh_ms)
+        d.router.resync_device("${i}")
     }
     let schedule = FeedbackSchedule {
         per_device_budget: 32, min_interval_ms: 0, per_device_bytes_per_second: SURFACE_BYTES_PER_SECOND, settle_after_release_ms: 0,

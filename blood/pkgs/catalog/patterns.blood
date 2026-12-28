@@ -1,0 +1,103 @@
+namespace freemix.catalog
+
+// A rule belongs to exactly one chain. Try its first two literal bytes,
+// otherwise its last two, otherwise leave it open. Byte keys work even
+// when the pair is only part of a UTF-8 character.
+priv const PATTERN_END: u64 = 65_536
+priv const PATTERN_OPEN: u64 = 2 * PATTERN_END
+
+priv struct CatalogRule {
+    source: Vec<CatalogPart>
+    forms: Vec<Vec<CatalogPart>>
+    plural: bool
+    weight: u64
+    spoken: bool
+    next: u64 = 0
+}
+
+priv struct CatalogPatterns {
+    rules: Vec<CatalogRule> = []
+    first: std.Map<u64, u64> = std.Map.new()
+}
+
+priv fn catalog_rule(move source: Vec<CatalogPart>, move forms: Vec<Vec<CatalogPart>>, plural: bool) -> CatalogRule {
+    let weight = catalog_weight(source.view_of())
+    let spoken = weight >= 2 && !scan_wordless(source.view_of())
+    CatalogRule { source, forms, plural, weight, spoken }
+}
+
+priv fn byte_pair(text: str, at: u64) -> u64 { text.byte(at).to_u64() * 256 + text.byte(at + 1).to_u64() }
+
+priv fn pattern_key(parts: [CatalogPart]) -> u64 {
+    if parts.len == 0 { return PATTERN_OPEN }
+    if !parts[0].slot && parts[0].text.len() >= 2 { return byte_pair(parts[0].text, 0) }
+    let last = parts.len - 1
+    if !parts[last].slot && parts[last].text.len() >= 2 {
+        return PATTERN_END + byte_pair(parts[last].text, parts[last].text.len() - 2)
+    }
+    PATTERN_OPEN
+}
+
+/// Build backwards so every chain follows the original file order. Its
+/// end is the length of the table, including for an absent key.
+priv fn index_patterns(mut p: CatalogPatterns) {
+    let end = p.rules.len()
+    for back in 0..end {
+        let i = end - 1 - back
+        let key = pattern_key(p.rules[i].source.view_of())
+        p.rules[i].next = p.first.get_cloned(key) ?? end
+        let _ = p.first.insert(key, i)
+    }
+}
+
+@derive(Copy)
+priv struct Candidates { prefix: u64, suffix: u64, open: u64 }
+
+priv fn candidates(p: CatalogPatterns, text: str) -> Candidates {
+    let end = p.rules.len()
+    let out = Candidates { prefix: end, suffix: end, open: p.first.get_cloned(PATTERN_OPEN) ?? end }
+    if text.len() >= 2 {
+        out.prefix = p.first.get_cloned(byte_pair(text, 0)) ?? end
+        out.suffix = p.first.get_cloned(PATTERN_END + byte_pair(text, text.len() - 2)) ?? end
+    }
+    out
+}
+
+/// Direct lookup uses file order. A window has always tried a prefix first,
+/// then all other rules in file order. A tie may depend on this order.
+priv fn next_candidate(p: CatalogPatterns, mut c: Candidates, speech: bool) -> Option<u64> {
+    let i = if speech && c.prefix < p.rules.len() { c.prefix }
+        else { std.num.min(c.prefix, std.num.min(c.suffix, c.open)) }
+    if i >= p.rules.len() { return .None }
+    let next = p.rules[i].next
+    if i == c.prefix { c.prefix = next } else if i == c.suffix { c.suffix = next } else { c.open = next }
+    .Some(i)
+}
+
+/// Choose with the original count before the window localizes slot values.
+priv fn catalog_form_at(rule: CatalogRule, tag: str, raw: [(str, str)]) -> u64 {
+    if !rule.plural || raw.len == 0 { return 0 }
+    let last = rule.forms.len() - 1
+    if catalog_count_of(raw[catalog_count_at(raw)].1) is .Some(n) { std.num.min(last, catalog_plural(tag, n)) } else { last }
+}
+
+priv fn catalog_dynamic(p: CatalogPatterns, en: str, tag: str, rtl: bool) -> Option<str> {
+    let cursor = candidates(p, en)
+    let best: u64 = 0
+    let found: Option<str> = .None
+    while next_candidate(p, mut cursor, false) is .Some(i) {
+        let weight = p.rules[i].weight
+        if weight < best || weight > en.len() { continue }
+        let .Some(values) = catalog_match(p.rules[i].source.view_of(), en) else { continue }
+        let form = catalog_form_at(p.rules[i], tag, values.view_of())
+        let text = catalog_fill(p.rules[i].forms[form].view_of(), values.view_of(), rtl)
+        // Two patterns that fit equally well and say different things stay ambiguous.
+        if weight == best && found is .Some(first) {
+            if first != text { return .None }
+            continue
+        }
+        best = weight
+        found = .Some(text)
+    }
+    found
+}

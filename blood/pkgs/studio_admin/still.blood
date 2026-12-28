@@ -1,0 +1,122 @@
+namespace freemix.studio_admin
+
+// A native still names one live source, never a monitor thumbnail or a
+// destination path. The daemon owns the output folder and collision policy.
+@derive(Eq, Show)
+pub struct StillShot {
+    pub name: str
+    pub server: Option<freemix.protocol.ServerIdentity>
+    pub source: Option<InputIdentity> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum StillIssue { Offline, Role, Busy, Name, Changed, Input, Folder, Limited, Unavailable, Refused }
+
+@derive(Copy, Eq, Show)
+pub enum StillPhase { Sending, Queued, Refused(StillIssue), Unknown }
+
+@derive(Eq, Show)
+pub struct StillNotice {
+    pub phase: StillPhase
+    pub file: str
+    pub input: Option<freemix.protocol.WireInputId> = .None
+}
+
+pub fn StillIssue.words(issue: StillIssue) -> freemix.ui.GuideText {
+    match issue {
+        .Offline => freemix.ui.guide_text("Connect to a show first.", "Conéctate primero a un proyecto."),
+        .Role => freemix.ui.guide_text("PNG capture needs an operator or admin.", "Se requiere un operador o administrador para capturar PNG."),
+        .Busy => freemix.ui.guide_text("Wait for the previous request.", "Espera la respuesta anterior."),
+        .Name => freemix.ui.guide_text("Use a plain name of 1 to 100 bytes.", "Usa un nombre simple de 1 a 100 bytes."),
+        .Changed => freemix.ui.guide_text("Source changed. Choose it again.", "La fuente cambió. Elígela de nuevo."),
+        .Input => freemix.ui.guide_text("Choose an available input.", "Elige una entrada disponible."),
+        .Folder => freemix.ui.guide_text("Start the daemon with --stills-dir.", "Inicia el servidor con --stills-dir."),
+        .Limited => freemix.ui.guide_text("Too many requests. Wait a moment.", "Demasiadas solicitudes. Espera un momento."),
+        .Unavailable => freemix.ui.guide_text("No picture or queue full. Check the source.", "Sin imagen o cola llena. Revisa la fuente."),
+        .Refused => freemix.ui.guide_text("The daemon refused the capture.", "El servidor rechazó la captura."),
+    }
+}
+
+// Program is a bus. A take in progress is a perfectly good picture. A
+// specific input must still refer to the source the operator selected.
+pub fn still_issue(view: OutputView, shot: StillShot) -> Option<StillIssue> {
+    if !view.online { return .Some(.Offline) }
+    if !view.can_take_mix { return .Some(.Role) }
+    if view.busy || view.settling { return .Some(.Busy) }
+    if shot.server.is_none() || shot.server != view.catalogue_server { return .Some(.Changed) }
+    if !freemix.protocol.valid_still_name(shot.name) { return .Some(.Name) }
+    let .Some(source) = shot.source else { return .None }
+    let .Some(i) = view.input_for(source) else { return .Some(.Changed) }
+    let state = view.catalogue[i].lifecycle
+    if state.closed || state.preparing || state.offline.is_some() { return .Some(.Input) }
+    .None
+}
+
+priv fn finish_still(mut s: OutputSession, phase: StillPhase) {
+    let .Some(notice) = s.still.take() else { return }
+    notice.phase = phase
+    s.still = .Some(move notice)
+}
+
+priv fn still_error(mut s: OutputSession, code: str) {
+    s.sent = .None
+    if code == "outcome_unknown" {
+        s.lost_changes = s.lost_changes.saturating_add(1)
+        finish_still(mut s, .Unknown)
+        say(mut s, .Bad, "PNG capture UNCONFIRMED. Check the folder before repeating.")
+        return
+    }
+    let issue: StillIssue = match code {
+        "unsupported" => StillIssue.Folder, "permission_denied" => .Role,
+        "resource_exhausted" => .Limited, "unavailable" => .Unavailable, _ => .Refused,
+    }
+    s.refused_changes = s.refused_changes.saturating_add(1)
+    finish_still(mut s, .Refused(issue))
+    say(mut s, .Warn, issue.words().en)
+}
+
+// A lost retry receipt arrives as a command refusal. A generic command ack
+// can never confirm a still or change the projected show's revision.
+priv fn session_receipt(mut s: OutputSession, result: freemix.protocol.CommandResult) {
+    if s.sent is .Some(sent) && sent.still {
+        if result is .Rejected { id, code, .. } && id == sent.id { still_error(mut s, code) }
+        return
+    }
+    receipt(mut s, result)
+}
+
+priv fn still_answer(mut s: OutputSession, answer: freemix.protocol.StillMessage) {
+    let .Some(sent) = s.sent else { return }
+    if !sent.still || sent.id != answer.request_id { return }
+    let .Some(notice) = s.still else { return }
+    if notice.file != answer.file { return }
+    s.sent = .None
+    finish_still(mut s, .Queued)
+    say(mut s, .Good, "PNG queued · ${answer.file}")
+}
+
+// A click describes this instant. Never hold it behind a drag or re-send it
+// after an uncertain write. A new deliberate click always gets a new key.
+priv fn send_still(mut s: OutputSession, shot: StillShot, now_ms: u64) -> bool needs { freemix.client.ClientTransport } {
+    let input: Option<freemix.protocol.WireInputId> = match shot.source {
+        .Some(source) => .Some(freemix.protocol.WireInputId { value: source.id }), .None => .None,
+    }
+    if still_issue(s.view(), shot) is .Some(issue) {
+        s.refused_changes = s.refused_changes.saturating_add(1)
+        // A second click cannot erase the first request's outstanding receipt.
+        if issue != .Busy && !(s.still is .Some(n) && n.phase == .Unknown) {
+            s.still = .Some(StillNotice { phase: .Refused(issue), file: "", input })
+        }
+        say(mut s, .Warn, issue.words().en)
+        return false
+    }
+    s.still_serial += 1
+    let id = "${s.nonce}-still-${s.still_serial}"
+    let message = freemix.protocol.ClientMessage.StillRequest(freemix.protocol.StillRequest {
+        request_id: id.clone(), retry_key: .Some(id.clone()), name: shot.name.clone(), input,
+    })
+    s.still = .Some(StillNotice { phase: .Sending, file: "${shot.name}.png", input })
+    if transmit(mut s, "PNG capture", id, message, now_ms) { return true }
+    if s.still is .Some(notice) && notice.phase == .Sending { still_error(mut s, "invalid") }
+    false
+}

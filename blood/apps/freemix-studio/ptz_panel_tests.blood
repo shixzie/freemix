@@ -30,6 +30,32 @@ test "PTZ window: explicit control connection and exclusive mode" {
     assert parse_args(["--ptz-window", "--control", "127.0.0.1:8123", "--lang", "ar", "--locale-dir", "locale"])? is .Run(ar) && ar.language_tag == .Some("ar")
 }
 
+test "PTZ window: a mark survives a stop but cannot target a replacement or another daemon run" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = camera_session(.Operator)?
+        let page = camera_fixture("stand")
+        page.cameras[0].position = .Some(freemix.protocol.PtzDeskPosition { pan: 103, tilt: -5, zoom: .Some(7) })
+        s.ptz.page = .Some(page.clone())
+        assert camera_mark(s, 2, 4).is_none()
+        page.cameras[0].settled = .Some(true)
+        s.ptz.page = .Some(page.clone())
+        let mark = camera_mark(s, 2, 4)
+        assert mark.is_some() && camera_mark(s, 2, 999).is_none()
+        page.cameras[0].epoch += 1
+        page.cameras[0].position = .None
+        s.ptz.page = .Some(page.clone())
+        assert camera_return(mark, s, 2) == .Some(.Goto { input: 2, pan: 103, tilt: -5, zoom: .Some(7) })
+        page.cameras[0].generation += 1
+        s.ptz.page = .Some(page.clone())
+        assert camera_return(mark, s, 2).is_none()
+        let restart = camera_fixture("restart")
+        restart.run = 12
+        s.ptz.page = .Some(move restart)
+        assert camera_return(mark, s, 2).is_none() && td_sent()?.is_empty()
+        s.close()
+    }
+}
+
 test "PTZ window: every mouse direction sends one bounded drive and a priority stop before a receipt" {
     provide { freemix.client.ClientTransport.Memory } {
         for i in 0..8 {

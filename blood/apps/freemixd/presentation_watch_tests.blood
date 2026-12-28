@@ -18,6 +18,43 @@ priv fn dw_slide(live: MediaState, core: freemix.control.ControlCore, page: Opti
     .None
 }
 
+test "presentation input: shuffled photos without thumbnails name the manual Next page and hide a replaced reel" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, TimedImageQueue.Live } {
+        let core = launch_core()?
+        let config = deck_settings(["asset://pics/Tide.png", "asset://pics/Port.png", "asset://pics/Dusk.png"])
+        config.random_order = true
+        config.seed = .Some(7)
+        config.thumbnails = .Some(false)
+        assert mount_presentation(mut core, 40, "Photos", config, false, 1)? == .Created
+        for name in ["Tide.png", "Port.png", "Dusk.png"] { put_timed(name, 23, 0)? }
+        let live = new_media()
+        live.images.root = "show"
+        let input = freemix.types.InputId { value: 40 }
+        let .Some(row) = core.project_template.input(input) else { return assert false }
+        let show = core.show()
+        let .Some(i) = show.input_index(input) else { return assert false }
+        register_timed_image(mut live.images, row, input_ticket(show.inputs[i]), TIMED_CANVAS)?
+        defer close_timed_images(mut live.images)
+        let order: Vec<u64> = []
+        assert turn_page(mut live.images, input, .First).is_some()
+        settle_timed(mut live.images, mut order)?
+        assert !live.images.inputs[0].reel.cache.is_empty() && dp_content(mut live, core, 0, 0)? == .Unavailable
+        let .Some(first) = dw_slide(live, core, .None) else { return assert false }
+        assert first.title == "Tide" && first.next == "Port" && first.notes.is_empty()
+        assert turn_page(mut live.images, input, .Next).is_some()
+        assert dw_slide(live, core, .None) is .Some(next) && next.title == first.next && next.next == "Dusk"
+        assert dw_slide(live, core, .Some(2)) is .Some(last) && last.next.is_empty()
+        let listing = freemix.protocol.SlideshowSlidesRequest { request_id: "list", input: dp_ask(0, 0).input, offset: 0, limit: 3 }
+        assert answer_slides(live, core, page_caller(.Operator), listing) is .Ok(rows) && rows.slides[1].caption == .Some(first.next)
+
+        // A replacement keeps the input number, but no read may return the old owner's pages.
+        assert mount_presentation(mut core, 40, "", deck_settings(["asset://pics/Moon.png"]), true, 2)? == .Replaced
+        assert dw_slide(live, core, .None).is_none()
+        assert answer_page_desk(mut live, core, page_caller(.Operator), dp_ask(0, 0)).is_err()
+        assert answer_slides(live, core, page_caller(.Operator), listing).is_err()
+    }
+}
+
 /// As the worker does it, when the file has come to rest.
 priv fn dw_stage(name: str) -> freemix.presentations.StagedPresentation
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes } fails { freemix.presentations.PlayoutError } {

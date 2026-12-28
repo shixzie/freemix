@@ -6,6 +6,7 @@ pub struct ReplaySession {
     server: freemix.protocol.ServerIdentity
     wiring: ReplayWiring
     minimum: u64
+    audio_channels: u64 = 2
     pending: Vec<PendingAction> = []
     sequence: u64 = 0
     requested: RecordingPlan
@@ -13,6 +14,7 @@ pub struct ReplaySession {
     retry_at: u64 = 0
     failed: bool = false
     media: ReplayMedia = ReplayMedia {}
+    vmx: Vec<VmxCamera> = []
 }
 
 priv struct PendingAction {
@@ -73,8 +75,9 @@ pub fn ReplaySession.attach(mut core: freemix.control.ControlCore, config: LiveR
         bad_live_config("the replay worker does not match the loaded project")?
     }
     let cameras = config.store.cameras.map { id => freemix.types.InputId { value: id.value } }
+    let vmx = vmx_cameras(show, config.store)?
     if !core.attach_replay(cameras.view_of()) { bad_live_config("invalid replay camera grants")? }
-    ReplaySession { server: core.server.clone(), wiring, minimum: config.minimum_free_bytes, requested: plan }
+    ReplaySession { server: core.server.clone(), wiring, minimum: config.minimum_free_bytes, audio_channels: config.store.audio_channels, requested: plan, vmx }
 }
 
 /// Apply the newest committed intent in the frame queue. Subsequent frames

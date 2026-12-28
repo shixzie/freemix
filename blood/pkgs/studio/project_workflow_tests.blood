@@ -81,12 +81,23 @@ priv layer LwDesk(broken_list: bool): ProjectDesk {
     fn run(task: LauncherTask) -> LauncherDone fails { LauncherFault } {
         match task {
             .Open { project } => .Checked { project: lw_project(project, 0) },
+            .AppendInputs { project, .. } => .Appended { project: lw_project(project, 0), counts: LauncherAppend {
+                inputs: 4, scenes: 1, renamed: 1, reused: 0, copy: LauncherCopy {} } },
             .Remember { project, name } => {
                 if broken_list { fail lw_fault("damaged list") }
                 .Recent { entries: [LauncherRecent { path: project.clone(), name: name.clone(), opened_at_unix_ms: 5, presence: .Available }].to_vec() }
             },
             _ => fail lw_fault("not scripted"),
         }
+    }
+}
+
+test "project workflow: append remembers the target and keeps the completion notice" {
+    provide { LwDesk(false) } {
+        let state = Launcher.new(true)
+        let _ = launcher_drive(mut state, .Ask { task: .AppendInputs { project: "/s/a.freemix", source: "/s/b.freemix" } })
+        assert state.phase == .Idle && state.recent.len() == 1 && state.recent[0].path == "/s/a.freemix"
+        assert state.notice is .Some(.Appended { counts }) && counts.inputs == 4
     }
 }
 

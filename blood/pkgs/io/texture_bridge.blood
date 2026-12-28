@@ -1,0 +1,60 @@
+namespace freemix.io
+
+// Same bridge, frame sizes, pacing and RGBA contract on both desktops.
+// The transport names describe the last hop between adapter and peer.
+@derive(Copy, Eq, Show)
+pub enum TextureBridge { Pipewire, Syphon }
+
+pub fn texture_bridge(device: str) -> Option<TextureBridge> {
+    match device { "pipewire" => .Some(.Pipewire), "syphon" => .Some(.Syphon), _ => .None }
+}
+
+pub fn TextureBridge.adapter(b: TextureBridge) -> str {
+    match b { .Pipewire => "FreeMix PipeWire shared memory", .Syphon => "FreeMix Syphon Metal" }
+}
+
+/// A Syphon server may be running without anyone consuming a texture.
+pub fn TextureBridge.transport(b: TextureBridge, signal: bool) -> Option<str> {
+    match b {
+        .Pipewire => .Some("pipewire_shm"),
+        .Syphon => if signal { .Some("syphon_metal") } else { .None },
+    }
+}
+
+/// Restrict the connector to a literal name. No patterns or automatic
+/// fallbacks. Leave FreeMix's virtual cameras to their own PipeWire grants.
+pub fn TextureBridge.name(b: TextureBridge, key: str) -> Option<str> {
+    let prefix = match b { .Pipewire => "pipewire/", .Syphon => "syphon/" }
+    if !key.starts_with(prefix) || key.len() <= prefix.len() || key.len() > prefix.len() + 64 { return .None }
+    let name = key[prefix.len()..]
+    if !std.text.is_ascii_alnum(name.byte(0)) { return .None }
+    if b == .Pipewire && (name.starts_with("freemix-virtual-") || name is "freemix-screen" | "freemix-texture-in") { return .None }
+    for ch in std.bytes.of_str(name) {
+        if !(std.text.is_ascii_alnum(ch) || ch is '_' | '.' | '-') { return .None }
+    }
+    .Some(name.clone())
+}
+
+/// The sizes and rates a show can have here. The bridge needs them named one by one.
+pub fn texture_video_modes() -> Vec<BridgeMode> {
+    let sizes = [(1920u64, 1080u64), (1280u64, 720u64), (3840u64, 2160u64), (2560u64, 1440u64), (1080u64, 1920u64), (720u64, 1280u64),
+        (1600u64, 900u64), (1024u64, 576u64), (960u64, 540u64), (854u64, 480u64), (640u64, 360u64), (640u64, 480u64), (720u64, 576u64),
+        (1080u64, 1080u64), (320u64, 180u64), (320u64, 240u64)]
+    let rates = [(24u64, 1u64), (25u64, 1u64), (30u64, 1u64), (50u64, 1u64), (60u64, 1u64), (24000u64, 1001u64), (30000u64, 1001u64), (60000u64, 1001u64)]
+    let out: Vec<BridgeMode> = []
+    for i in 0..sizes.len() {
+        for j in 0..rates.len() {
+            out.push(BridgeMode { width: sizes[i].0, height: sizes[i].1,
+                rate: freemix.types.FrameRate { num: rates[j].0, den: rates[j].1 } })
+        }
+    }
+    out
+}
+
+pub fn TextureBridge.caps(b: TextureBridge, direction: BridgeDirection, key: str) -> BridgeCaps {
+    BridgeCaps {
+        direction, key: key.clone(), adapter: b.adapter(), model: "Named video",
+        modes: texture_video_modes(), pixels: [.Rgba8], channels: [], alphas: [.Opaque, .Straight],
+        references: [.Internal], queue: BRIDGE_MAX_QUEUE,
+    }
+}

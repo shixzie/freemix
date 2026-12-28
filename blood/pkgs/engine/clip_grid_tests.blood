@@ -1,0 +1,44 @@
+namespace freemix.engine
+
+priv fn grid_movie_show() -> ShowState {
+    let show = movie()
+    let mix = freemix.types.ClipMix {}
+    let setup = freemix.types.ClipGrid { output: 4, layers: [mix, mix, mix, mix], pads: [
+        freemix.types.ClipPad { layer: 2, column: 8, input: 5, trigger: .Hold }
+    ] }
+    let next = ok(show, .EditProductionClock { edit: .Grid { grid: .Some(setup) } }).show
+    if next.clip_grid.take() is .Some(grid) {
+        grid.sources.push(ClipSource { input: 5, generation: next.inputs[4].generation, pictures: 100 })
+        next.clip_grid = .Some(move grid)
+    }
+    next
+}
+
+test "live grid: source and output stay bound across replacement, list conversion and changes of movie type" {
+    let show = grid_movie_show()
+    let input = input5()
+    assert le_issue(show, .Create { list: le_list() }) == "grid_reference"
+    for id in [input, input4()] {
+        let _ = refused(show, .Catalogue { edit: .Replace { input: id, source: .Generator {} } })
+        let _ = refused(show, .RemoveInput { input: id })
+    }
+    let settings = freemix.model.MediaPlaybackSettings { live_edge_offset_frames: .Some(4) }
+    let _ = refused(show, .SetMediaPlayback { input, settings })
+    let closed = ok(show, close_row(input)).show
+    assert clip_status(closed) is .Some(s) && s.issues == [freemix.types.ClipIssue { input: 5, reason: .Closed }].to_vec()
+    let _ = refused(closed, .ControlGrid { action: .Press { column: 8 } })
+}
+
+test "live grid: playing layers own their movie and trim edits revoke readiness before the next tick" {
+    let show = grid_movie_show()
+    let press = EngineCommand.ControlGrid { action: .Press { column: 8 } }
+    let playing = ok(show, press).show
+    let trim = EngineCommand.SetMediaPlayback { input: input5(), settings: freemix.model.MediaPlaybackSettings { trim_in: 10 } }
+    let _ = refused(playing, trim)
+    let _ = refused(playing, close_row(input5()))
+    let _ = refused(playing, close_row(input4()))
+    let stopped = ok(playing, .ControlGrid { action: .Stop {} }).show
+    let edited = ok(stopped, trim).show
+    assert clip_status(edited) is .Some(s) && s.issues == [freemix.types.ClipIssue { input: 5, reason: .Loading }].to_vec()
+    let _ = refused(edited, press)
+}

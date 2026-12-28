@@ -2,7 +2,7 @@ namespace freemix.desktop
 
 test "AppKit creates and resizes a real offscreen operator window" {
     if std.os.target_os() == 1u8 {
-        provide { AppKit } { diagnose()? }
+        provide { AppKit } { diagnose()?; favorite_window_test()? }
     }
 }
 
@@ -164,7 +164,7 @@ test "bank uses real input ids and disarms closed inputs repeats viewers and off
     desk.pending = .None
     let _ = next_command(mut desk, .Speed)
     let _ = next_command(mut desk, .Style)
-    assert next_command(mut desk, shortcut(3, 0, false)) == .Some(.Mix(1, 1000))
+    assert next_command(mut desk, shortcut(3, 0, false)) == .Some(.Mix(Favorite { style: 1, ms: 1000 }, 73))
     desk.pending = .None
     let _ = next_command(mut desk, .Next)
     assert next_command(mut desk, .Select(0)) == .Some(.Preview(49))
@@ -280,7 +280,7 @@ test "transport sends the ControlApi wire requests and classifies every outcome"
         http.ClientStubCtrl.on_get("/api/status", 401, "private response")
         assert issue(endpoint, .Preview(41))? == .Some(74)
         assert issue(endpoint, .Cut(73))? == .Some(75)
-        assert issue(endpoint, .Mix(1, 250))? == .Some(76)
+        assert issue(endpoint, .Mix(Favorite { style: 1, ms: 250 }, 75))? == .Some(76)
         assert issue(endpoint, .Overlay(1, .Some(42)))? == .Some(77)
         assert issue(endpoint, .Overlay(1, .None))? == .Some(77)
         let refused = perform(endpoint, .Record(true))
@@ -296,7 +296,9 @@ test "transport sends the ControlApi wire requests and classifies every outcome"
             assert req.timeout.total_ms == 1500
         }
         assert requests[1].body == http.ClientBody.Json { data: std.json.encode(freemix.api.ApiCutRequest { expected_revision: .Some(73) }) }
-        assert requests[2].body == http.ClientBody.Json { data: std.json.encode(freemix.api.ApiTransitionRequest { kind: "wipe", duration_ms: .Some(250) }) }
+        assert requests[2].body == http.ClientBody.Json { data: std.json.encode(freemix.api.ApiTransitionRequest {
+            kind: "wipe", duration_ms: .Some(250), expected_revision: .Some(75),
+        }) }
         assert requests[4].body == http.ClientBody.Json { data: std.json.encode(freemix.api.ApiOverlaySetRequest { channel: 1, active: false }) }
     }
 }

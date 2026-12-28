@@ -66,31 +66,28 @@ priv fn plan_module_part(show: ShowState, grant: ScriptGrant, row: ShowScriptRun
     let longest = freemix.script.script_limits(show.frame_rate).wait_frames
     let (out, recorded) = provide { ScriptDraftHost(show, part.frame, used, grant.public_only) } {
         let out = modules.loaded[at].part(state, grant.allowed, longest)
-        part.refused = ScriptDraftDesk.refused()
         (out, ScriptDraftDesk.recorded())
     }
-    if recorded.1 && used > 0 { return .Later }
+    if recorded.over_budget && used > 0 { return .Later }
+    finish_script_record(recorded, mut part, out.pause is .Failed { .. })
     part.logs = out.logs.clone()
     part.fuel = out.fuel
     part.memory = out.memory
     match out.pause {
         .Failed { kind, message } => {
             if kind is .Denied(needed) { part.denied = .Some(needed) }
-            part.dropped = recorded.0.clone()
             part.problem = message.clone()
             part.next = .Fault { detail: script_failure_detail(kind, start) }
             return .Part(part)
         },
-        .Done => part.actions = recorded.0.clone(),
+        .Done => (),
         .Wait { frames } => {
-            part.actions = recorded.0.clone()
             part.module = out.run.clone()
             part.next = script_module_wait(part.frame, frames, out.run)
         },
         .Slice => {
             part.module = out.run.clone()
-            if recorded.0.is_empty() { return .Computing(part) }
-            part.actions = recorded.0.clone()
+            if part.actions.is_empty() && part.handled.is_none() { return .Computing(part) }
             part.next = script_module_wait(part.frame, 1, out.run)
         },
     }

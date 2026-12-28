@@ -66,6 +66,7 @@ pub enum ShortcutStep {
     Overlay
     AudioMute
     AudioGain
+    Visual
     Script
     Cue
     Wait
@@ -75,7 +76,7 @@ pub fn ShortcutStep.token(step: ShortcutStep) -> str {
     match step {
         .Take => "take", .Cut => "cut", .Fade => "fade", .TitleOn => "title-on", .TitleOff => "title-off",
         .TitleText => "title-text", .TitleNumber => "title-number", .Media => "media", .Page => "page",
-        .Stream => "stream", .Overlay => "overlay", .AudioMute => "mute", .AudioGain => "gain",
+        .Stream => "stream", .Overlay => "overlay", .AudioMute => "mute", .AudioGain => "gain", .Visual => "visual",
         .Script => "script", .Cue => "cue", .Wait => "wait",
     }
 }
@@ -220,6 +221,7 @@ priv fn check_step(action: WireCueAction) fails { WireError } {
         .FadeToBlack { duration_frames, .. } => if duration_frames > 3_600 { fail bad_shortcut("duration_frames") },
         // A timed sequence is a cue or a script.
         .Wait { .. } | .Delay { .. } => fail bad_shortcut("wait"),
+        .Visual { control: p } => if !p.is_valid() { fail bad_shortcut("visual") },
         .RunScript { script } => if script == 0 { fail bad_shortcut("script") },
     }
 }

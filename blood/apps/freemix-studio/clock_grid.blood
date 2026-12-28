@@ -1,0 +1,226 @@
+namespace freemix_studio_main
+
+// The four rows occupy unused spans of the existing Clocks page range.
+priv const CK_PAD_ROWS: [i64; 4] = [1823, 1841, 1875, 1883]
+priv const CK_GRID_APPLY: i64 = 1849
+priv const CK_GRID_FADER: i64 = 1850
+priv const CK_GRID_COLUMN: i64 = 1891
+priv const CK_GRID: i64 = 1899
+
+@derive(Copy, Eq)
+priv enum ClockSheet { Timers, Tempo, Grid }
+
+@derive(Copy, Eq)
+priv struct GridCell { column: u64, layer: Option<u64> }
+
+@derive(Copy, Eq)
+priv struct GridSeen {
+    presses: [u64; 4] = [0, 0, 0, 0]
+    armed: Option<freemix.types.BeatTarget> = .None
+}
+
+priv fn grid_seen(s: ClockPageState) -> GridSeen {
+    let seen = GridSeen { armed: clock_armed(s) }
+    if s.picture is .Some(p) {
+        if p.clip_grid is .Some(status) {
+            for v in status.voices {
+                if v.layer > 0 && v.layer <= 4 { seen.presses[v.layer - 1] = v.press }
+            }
+        }
+    }
+    seen
+}
+
+priv fn grid_cell(tag: i64) -> Option<GridCell> {
+    if tag >= CK_GRID_COLUMN && tag < CK_GRID_COLUMN + 8 {
+        return .Some(GridCell { column: (tag - CK_GRID_COLUMN + 1).to_u64(), layer: .None })
+    }
+    for i in 0..4u64 {
+        let start = CK_PAD_ROWS[i]
+        if tag >= start && tag < start + 8 {
+            return .Some(GridCell { column: (tag - start + 1).to_u64(), layer: .Some(i + 1) })
+        }
+    }
+    .None
+}
+
+priv fn grid_tag(tag: i64) -> bool {
+    tag == CK_GRID_APPLY || tag == CK_GRID_FADER || grid_cell(tag).is_some()
+}
+
+priv fn cell_has(cell: GridCell, pad: freemix.types.ClipPad) -> bool {
+    pad.column == cell.column && (cell.layer.is_none() || cell.layer == .Some(pad.layer))
+}
+
+priv fn grid_apply(s: ClockPageState) -> Result<freemix.protocol.ClockDeskCommand, freemix.ui.GuideText> {
+    let words = std.text.split_whitespace(s.grid_text)
+    if (try freemix.routing.parse_clip_grid(words)) is .Ok(request) {
+        match request {
+            .Grid { edit } => if clock_page_edits(s.role) {
+                clock_not_armed(s)?
+                return .Ok(.Grid { edit })
+            },
+            .PlayGrid { action } => return grid_play(s, action),
+            _ => {},
+        }
+        return .Err(clock_page_reason("permission_denied"))
+    }
+    .Err(freemix.ui.guide_text("Try output 4, bind 1 3 7, mix 1 a screen or stop 1.", "Prueba output 4, bind 1 3 7, mix 1 a screen o stop 1."))
+}
+
+priv fn grid_release(status: freemix.types.ClipStatus, cell: GridCell) -> Option<u64> {
+    let layer = cell.layer?
+    let pad = status.grid.pad_index(layer, cell.column)?
+    if status.grid.pads[pad].trigger != .Hold { return .None }
+    for v in status.voices { if v.layer == layer && v.column == cell.column { return .Some(v.press) } }
+    .None
+}
+
+priv fn grid_check_cell(status: freemix.types.ClipStatus, cell: GridCell) -> Result<(), freemix.ui.GuideText> {
+    let found = false
+    for pad in status.grid.pads {
+        if !cell_has(cell, pad) { continue }
+        for issue in status.issues {
+            if issue.input == pad.input { return .Err(grid_issue(issue)) }
+        }
+        found = true
+    }
+    if !found { return .Err(freemix.ui.guide_text("Bind an input here first.", "Asigna primero una entrada.")) }
+    .Ok(())
+}
+
+priv fn grid_plan(s: ClockPageState, tag: i64) -> Result<freemix.protocol.ClockDeskCommand, freemix.ui.GuideText> {
+    if s.sheet != .Grid { return .Err(freemix.ui.guide_text("Open Clips first.", "Abre Clips primero.")) }
+    if tag == CK_GRID_APPLY { return grid_apply(s) }
+    if grid_cell(tag) is .Some(cell) { return grid_play(s, .Press { column: cell.column, layer: cell.layer }) }
+    grid_play(s, .Crossfade { position: s.grid_position })
+}
+
+// A typed pad uses the same Hold identity, timing and safety checks as
+// the corresponding button, including the pending launch interlock.
+priv fn grid_play(s: ClockPageState, action: freemix.types.ClipAction) -> Result<freemix.protocol.ClockDeskCommand, freemix.ui.GuideText> {
+    if !clock_page_runs(s.role) { return .Err(clock_page_reason("permission_denied")) }
+    let .Some(p) = s.picture else { return .Err(clock_page_reason("stale_revision")) }
+    let .Some(status) = p.clip_grid else {
+        return .Err(freemix.ui.guide_text("Choose a colour input as output first.", "Elige una entrada de color como salida."))
+    }
+    if action is .Seek { layer, press, .. } && !(status.voices.any { v => v.layer == layer && v.press == press }) {
+        return .Err(freemix.ui.guide_text("Use this layer’s current press ID.", "Usa el identificador de pulsación actual de esta capa."))
+    }
+    let .Press { column, layer } = action else {
+        clock_not_armed(s)?
+        return .Ok(.PlayGrid { action })
+    }
+    let cell = GridCell { column, layer }
+    let target = freemix.types.BeatTarget.Pad { column, layer }
+    if clock_armed(s) == .Some(target) { return .Ok(.Beat { action: .Cancel }) }
+    clock_not_armed(s)?
+    if grid_release(status, cell) is .Some(press) { return .Ok(.PlayGrid { action: .Release { press } }) }
+    grid_check_cell(status, cell)?
+    if s.grid_quantum is .Some(quantum) {
+        clock_armable(s)?
+        return .Ok(.Beat { action: .Arm { quantum, target } })
+    }
+    .Ok(.PlayGrid { action })
+}
+
+priv fn grid_issue(issue: freemix.types.ClipIssue) -> freemix.ui.GuideText {
+    let es = match issue.reason {
+        .Loading => "cargando", .Closed => "cerrada", .Unavailable => "sin señal", .Capacity => "sin espacio", .Changed => "cambió",
+    }
+    freemix.ui.guide_text("Input ${issue.input} · ${issue.reason}", "Entrada ${issue.input} · ${es}")
+}
+
+priv fn grid_readout(s: ClockPageState) -> freemix.ui.GuideText {
+    if s.picture is .Some(p) && p.clip_grid is .Some(status) {
+        let id = status.grid.output
+        let n = status.position
+        return freemix.ui.guide_text("Output ${id}   A  ${n}/255  B", "Salida ${id}   A  ${n}/255  B")
+    }
+    freemix.ui.guide_text("Choose a colour input for output", "Elige una salida de color")
+}
+
+// Typing a layer number shows its current press and zero-based frame.
+priv fn grid_seek_tip(text: str, voices: [freemix.types.ClipVoice]) -> freemix.ui.GuideText {
+    let words = std.text.split_whitespace(text)
+    let layer = if words.len() >= 2 { std.num.parse_u64(words[1]) ?? 0 } else { 0u64 }
+    let selected = voices[0]
+    for voice in voices { if voice.layer == layer { selected = voice; break } }
+    let example = "${selected.layer} ${selected.press} ${selected.frame}"
+    freemix.ui.guide_text("Movie frame   scrub ${example} to hold or jump ${example} to play.",
+        "Fotograma   scrub ${example} para pausar o jump ${example} para reproducir.")
+}
+
+priv fn grid_tip(s: ClockPageState) -> freemix.ui.GuideText {
+    if s.picture is .Some(p) && p.clip_grid is .Some(status) {
+        if !status.issues.is_empty() { return grid_issue(status.issues[0]) }
+        if !status.voices.is_empty() { return grid_seek_tip(s.grid_text, status.voices.view_of()) }
+        if !status.grid.pads.is_empty() {
+            return freemix.ui.guide_text("Press a lit Hold pad to release. Mix example   mix 2 b screen opacity=180",
+                "Vuelve a pulsar Hold para soltar. Ejemplo   mix 2 b screen opacity=180")
+        }
+    }
+    freemix.ui.guide_text("Enter output 4, then bind 1 2 7 to put input 7 on layer 1, column 2.",
+        "Usa output 4 y luego bind 1 2 7 para la entrada 7 en capa 1, columna 2.")
+}
+
+priv fn grid_caption(s: ClockPageState, cell: GridCell) -> str {
+    let armed = clock_armed(s) == .Some(.Pad { column: cell.column, layer: cell.layer })
+    let mark = if armed { "◷ " } else { "" }
+    let .Some(layer) = cell.layer else { return "${mark}▾ ${cell.column}" }
+    if s.picture is .Some(p) && p.clip_grid is .Some(status) && status.grid.pad_index(layer, cell.column) is .Some(i) {
+        let id = status.grid.pads[i].input
+        if (status.issues.any { issue => issue.input == id }) { mark = "! " }
+        else if !armed {
+            for v in status.voices {
+                if v.layer == layer && v.column == cell.column { mark = if v.held { "Ⅱ " } else { "▶ " } }
+            }
+        }
+        return "${mark}${layer}·${id}"
+    }
+    "${layer}·–"
+}
+
+priv fn grid_title(s: ClockPageState, tag: i64) -> freemix.ui.GuideText {
+    if tag == CK_GRID {
+        if s.sheet == .Grid { return freemix.ui.guide_text("Timers", "Relojes") }
+        return freemix.ui.guide_text("Clips", "Clips")
+    }
+    if tag == CK_GRID_APPLY { return freemix.ui.guide_text("Apply", "Aplicar") }
+    if tag == CK_GRID_FADER { return freemix.ui.guide_text("Crossfade", "Fundido") }
+    if grid_cell(tag) is .Some(cell) {
+        let title = grid_caption(s, cell)
+        return freemix.ui.guide_text(title, title)
+    }
+    freemix.ui.guide_text("", "")
+}
+
+priv fn grid_help(tag: i64) -> freemix.ui.GuideText {
+    if tag == CK_GRID { return freemix.ui.guide_text("Show the live clip grid.", "Ver la cuadrícula de clips.") }
+    if tag == CK_GRID_APPLY { return freemix.ui.guide_text("Send the typed grid command.", "Enviar el comando de la cuadrícula.") }
+    if tag == CK_GRID_FADER { return freemix.ui.guide_text("Fade from group A to group B.", "Fundir del grupo A al B.") }
+    if grid_cell(tag) is .Some(cell) {
+        if cell.layer is .Some(layer) {
+            return freemix.ui.guide_text("Layer ${layer}, column ${cell.column}. Press again to release Hold or cancel this launch.",
+                "Capa ${layer}, columna ${cell.column}. Vuelve a pulsar para soltar Hold o cancelar este lanzamiento.")
+        }
+        return freemix.ui.guide_text("Launch column ${cell.column} together.", "Lanzar a la vez la columna ${cell.column}.")
+    }
+    freemix.ui.guide_text("", "")
+}
+
+priv fn grid_guides(mut o: Vec<GuideEntry>) {
+    for row in [("clock.grid", CK_GRID), ("clock.apply", CK_GRID_APPLY), ("clock.crossfade", CK_GRID_FADER)] {
+        let title = grid_title(ClockPageState {}, row.1)
+        let help = grid_help(row.1)
+        guide_add(mut o, row.0, row.1, 1, if row.1 == CK_GRID_FADER { .Run } else { .Open }, title.en, title.es, help.en, help.es)
+    }
+    guide_add(mut o, "clock.column", CK_GRID_COLUMN, 8, .Run, "Column {n}", "Columna {n}",
+        "Launch all pads in this column.", "Lanza todos los clips de esta columna.")
+    for i in 0..4u64 {
+        let layer = i + 1
+        guide_add(mut o, "clock.layer.${layer}", CK_PAD_ROWS[i], 8, .Run, "Layer ${layer} pad {n}", "Capa ${layer} clip {n}",
+            "Launch this pad. Press again to release Hold or cancel a scheduled launch.",
+            "Lanza este clip. Vuelve a pulsar para soltar Hold o cancelar un lanzamiento programado.")
+    }
+}

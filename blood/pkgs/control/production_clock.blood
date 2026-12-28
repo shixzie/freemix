@@ -7,13 +7,15 @@ namespace freemix.control
 @derive(Eq, Show)
 pub enum ClockDeskPlan {
     Operate { name: str, operation: freemix.engine.ClockOperation }
+    Beat { action: freemix.types.BeatAction }
+    PlayGrid { action: freemix.types.ClipAction }
     Edit { edit: freemix.engine.ProductionClockEdit }
     Zones { clocks: Vec<freemix.model.ProductionClockZone>, starts: Vec<freemix.clock.ZoneRules> }
 }
 
 /// Clocks run with the show, so operating one takes the operator's permission.
 pub fn clock_desk_action(command: freemix.protocol.ClockDeskCommand) -> freemix.auth.Action {
-    match command { .Operate { .. } => .Transition, _ => .EditProject }
+    match command { .Operate { .. } | .Beat { .. } => .Transition, .PlayGrid { .. } => .MediaTransport, _ => .EditProject }
 }
 
 priv fn clock_refusal(code: freemix.protocol.RefusalCode, field: str, issue: str, message: str) -> ControlRefusal {
@@ -151,6 +153,13 @@ pub fn clock_desk_plan(command: freemix.protocol.ClockDeskCommand, show: freemix
         },
         .RefreshZones { zones } => refresh_zones_plan(zones, show, answers),
         .Timecode { source } => .Ok(.Edit { edit: house_timecode_edit(source, show, answers)? }),
+        .Tempo { setup } => .Ok(.Edit { edit: .Tempo { setup } }),
+        .Beat { action } => .Ok(.Beat { action }),
+        .Grid { edit } => match freemix.engine.clip_replacement(show, edit) {
+            .Ok(grid) => .Ok(.Edit { edit: .Grid { grid: move grid } }),
+            .Err(why) => .Err(clock_refusal(.InvalidCommand, "grid", "invalid_grid", why)),
+        },
+        .PlayGrid { action } => .Ok(.PlayGrid { action }),
     }
 }
 
@@ -178,19 +187,22 @@ pub fn clock_desk_rows(show: freemix.engine.ShowState, utc_ms: Option<i64>) -> V
 
 /// Answers one page. `utc_ms` is the host's Unix time, not the tick's.
 pub fn clock_desk_response(request: freemix.protocol.ClockDeskRequest, show: freemix.engine.ShowState, revision: u64, utc_ms: Option<i64>,
-    zones_now: Vec<freemix.clock.ZoneRules> = []) -> Result<freemix.protocol.ClockDeskResponse, ControlRefusal> {
+    zones_now: Vec<freemix.clock.ZoneRules> = [], launches: Option<freemix.types.BeatLaunches> = .None) -> Result<freemix.protocol.ClockDeskResponse, ControlRefusal> {
     if (try request.validate()).is_err() {
         return .Err(ControlRefusal.invalid("request", "invalid_production_clock", "the production clock request is invalid"))
     }
     let rows = clock_desk_rows(show, utc_ms)
+    let maximum = if show.clip_grid.is_some() { 32u64 } else { freemix.protocol.MAX_CLOCK_DESK_PAGE }
     let page: Vec<freemix.protocol.ClockDeskRow> = []
     for i in 0..rows.len() {
-        if i >= request.offset && page.len() < freemix.protocol.MAX_CLOCK_DESK_PAGE { page.push(rows[i].clone()) }
+        if i >= request.offset && page.len() < maximum { page.push(rows[i].clone()) }
     }
     .Ok(freemix.protocol.ClockDeskResponse {
         protocol: request.protocol, request_id: request.request_id.clone(), current_revision: revision,
         frame: show.current_frame, offset: request.offset, total: rows.len(), clocks: move page, zone_changes: zone_changes(show, zones_now),
         timecode: house_timecode_status(show),
+        tempo: freemix.engine.tempo_status(show), launches: launches.clone(),
+        clip_grid: freemix.engine.clip_status(show),
     })
 }
 

@@ -31,7 +31,7 @@ priv enum SceneFact {
     Clear(freemix.types.InputId)
     Solid(u8, u8, u8, u8)
     Title { scene: freemix.titles.TitleScene, moment: freemix.titles.TitleMoment, readings: str, assets: u64 }
-    /// The next of `SceneFacts.sources`.
+    /// Each appearance matters, even when two layers share their pixels.
     Picture(freemix.types.InputId)
 }
 
@@ -43,7 +43,7 @@ priv struct SceneFacts {
     luts: Vec<freemix.model.ProjectLut>
     tables: u64
     list: Vec<SceneFact> = []
-    /// Places in the frames of this draw.
+    /// Distinct provider pictures in first-use order for this draw.
     sources: Vec<u64> = []
 }
 
@@ -302,10 +302,10 @@ priv fn scene_facts(
     }
     let at: Option<freemix.animation.ClipPosition> =
         if show.scenes[index].animation.tracks.is_empty() { .None } else { .Some(timeline_position(c)) }
-    for n in draw_order(show.scenes[index].layers) {
+    for n in draw_order(cache.mixes.opacity, c, show, show.scenes[index]) {
         if !show.scenes[index].layers[n].enabled { continue }
-        let area = layer_area(c, show, show.scenes[index].layers[n])?
-        let .Some(layer) = frame_layer(cache.mixes.opacity, area, show, show.scenes[index], show.scenes[index].layers[n], at)? else { continue }
+        let .Some((layer, _)) = frame_layer(cache.mixes.opacity, c, show, show.scenes[index], show.scenes[index].layers[n], at)? else { continue }
+        if visual_for(cache, c, id, layer).is_some() { return false }
         let known = match layer.source {
             .Input { id: input } => input_facts(mut facts, cache, c, show, project, sources, input, depth + 1)?
             .Scene { id: child } => scene_facts(mut facts, cache, scene_ground(c), show, project, sources, child, depth + 1)?
@@ -314,7 +314,7 @@ priv fn scene_facts(
         if layer.key is .Some(key) && key.key_input() is .Some(input) {
             if !input_facts(mut facts, cache, c, show, project, sources, input, depth + 1)? { return false }
         }
-        if asked_grade(show, id, layer.id, .Some(c))? is .Some(own) { facts.list.push(.Grade { owner: own.owner, grade: own.grade.clone() }) }
+        if asked_grade(cache.mixes.opacity, show, id, layer.id, .Some(c))? is .Some(own) { facts.list.push(.Grade { owner: own.owner, grade: own.grade.clone() }) }
         facts.list.push(.Layer(move layer))
     }
     true
@@ -358,7 +358,9 @@ priv fn input_facts(
     }
     if provided_index(sources, id)? is .Some(i) {
         facts.list.push(.Picture(id))
-        facts.sources.push(i)
+        // The facts still name every occurrence in the scene. One copy
+        // and one comparison suffice for all aliases of this provider.
+        if !facts.sources.contains(i) { facts.sources.push(i) }
         return true
     }
     if cache.providers.contains(id) && !(row.source is .Title && show.title_index(id).is_some()) {

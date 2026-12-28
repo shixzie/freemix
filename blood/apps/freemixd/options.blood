@@ -44,7 +44,10 @@ pub struct DaemonRuntimeOptions {
     /// The optional UDP listener is always on 127.0.0.1.
     osc_listen: Option<u16> = .None
     surface_file: Option<str> = .None
+    lighting_file: Option<str> = .None
+    visual_file: Option<str> = .None
     timecode_midi: Option<str> = .None
+    tempo_midi: Option<str> = .None
     admissions: AdmissionLaunch = AdmissionLaunch {}
     pub advertise: bool = false
     pub sim_mode: bool
@@ -307,11 +310,13 @@ pub fn daemon_help_text() -> str {
     out.push(freemix.daemon_arguments.REJOIN_HELP)
     out.push(OSC_HELP)
     out.push(SURFACE_HELP)
+    out.push(LIGHTING_HELP)
     out.push(TIMECODE_MIDI_HELP)
+    out.push("  --tempo-midi NAME              MIDI clock port for 'clock tempo BPM midi=in|out'\n")
     out.push(ADMISSION_HELP)
     out.push(freemix.ptz.PTZ_HELP)
-    out.push("                                requires --native-media, a 32+ byte operator token and a\n")
-    out.push("                                trusted camera network (VISCA does not authenticate peers)\n")
+    out.push("                                Both require --native-media and a 32+ byte operator token.\n")
+    out.push("                                Use VISCA on a trusted camera network (no peer authentication).\n")
     out.push("  --allow-import FILE            grant one absolute media file to local Admin\n")
     out.push("                                input import/replace (repeat up to 64; requires --native-media)\n")
     out.push("  --data-feeds FILE              fill titles from the data sources in this absolute JSON file\n")
@@ -346,6 +351,7 @@ pub fn daemon_help_text() -> str {
     out.push(KEY_FILL_HELP)
     out.push(MIC_AUTOMIX_HELP)
     out.push(PLUGIN_HELP)
+    out.push(VISUAL_HELP)
     out.push(VIRTUAL_DEVICE_HELP)
     out.push(DEVICE_PORT_HELP)
     out.push(RELAY_HELP)
@@ -591,6 +597,10 @@ priv fn resolve_serve(
     }
 }
 
+priv fn native_option(option: str, given: bool, native: bool) fails { freemix.daemon_arguments.ArgError } {
+    if given && !native { fail freemix.daemon_arguments.ArgError { message: "${option} requires --native-media" } }
+}
+
 /// Resolves process arguments (without the program name) into help/version or
 /// a validated serve configuration. The tokens are those of the environment.
 priv fn resolve_options_with_tokens(
@@ -602,7 +612,10 @@ priv fn resolve_options_with_tokens(
     let (launch, vmix_files, vmix_folder) = take_vmix_files_option(launch)?
     let (controllers, osc) = take_osc_option(launch)?
     let (remaining, surface) = take_surface_option(controllers)?
+    let (remaining, lighting) = take_grant_file(remaining, "--lighting")?
+    let (remaining, visuals) = take_grant_file(remaining, "--visual-plugins")?
     let (remaining, timecode_midi) = take_timecode_midi_option(remaining)?
+    let (remaining, tempo_midi) = take_clock_midi_option(remaining, "--tempo-midi")?
     let (rest, mic) = take_mic_option(remaining)?
     let (extras, ptz) = freemix.ptz.take_ptz_options(rest) catch {
         error => fail freemix.daemon_arguments.ArgError { message: error.message.clone() }
@@ -647,19 +660,20 @@ priv fn resolve_options_with_tokens(
             check_rejoin_option(rejoin, options)?
             options.rejoin = rejoin
             options.surface_file = move surface
-            if timecode_midi.is_some() && options.native.is_none() {
-                fail freemix.daemon_arguments.ArgError { message: "--timecode-midi requires --native-media" }
-            }
+            options.lighting_file = checked_lighting_file(lighting, options.native.is_some())?
+            options.visual_file = checked_visual_file(visuals, options.native.is_some(), secrets.linear_video)?
+            native_option("--timecode-midi", timecode_midi.is_some(), options.native.is_some())?
             options.timecode_midi = move timecode_midi
+            native_option("--tempo-midi", tempo_midi.is_some(), options.native.is_some())?
+            options.tempo_midi = move tempo_midi
             options.mic_automix = move mic
-            if plugins.file.is_some() && options.native.is_none() {
-                fail freemix.daemon_arguments.ArgError { message: "--audio-plugins requires --native-media" }
-            }
+            native_option("--audio-plugins", plugins.file.is_some(), options.native.is_some())?
             options.plugins = move plugins
             if !ptz.is_empty() {
                 if options.native.is_none() || (secrets.operator ?? "").len() < 32 {
                     fail freemix.daemon_arguments.ArgError { message: "--ptz requires --native-media and an operator token of at least 32 bytes" }
                 }
+                uvc_permission(ptz.view_of(), options.native)?
                 options.ptz = move ptz
             }
             if !secrets.imports.is_empty() {
@@ -699,7 +713,7 @@ priv fn resolve_options_with_tokens(
                 options.social_file = move secrets.social_file
             }
             check_recorder_formats(formats, options.native)?
-            check_depth_options(formats, secrets.linear_video, options.native.is_some())?
+            check_depth_options(formats, secrets.linear_video, options.native.is_some(), secrets.iso.depth, secrets.delays.depth)?
             options.recorder_formats = formats
             check_record_track_options(record_tracks, options.native)?
             options.record_tracks = move record_tracks
@@ -774,6 +788,7 @@ priv fn resolve_options_with_tokens(
                         fail srt_refuse("--srt-output also requires --allow-stream for the same target")
                     }
                 }
+                check_omt_replay(omt, native)?
                 let ids = native.network_inputs.clone()
                 for number in move omt_input_ids(omt) {
                     if ids.contains(number) { fail omt_refuse("use just one network provider per input") }

@@ -138,8 +138,11 @@ priv fn listed(text: str, name: str) -> bool {
 /// Whether `name` is an output protocol: a line of its own after `Output:`.
 priv fn output_protocol(text: str, name: str) -> bool {
     let at = std.text.find(text, "Output:") ?? text.len()
-    let outputs = text[at..].clone()
-    for line in std.text.split(outputs, "\n") {
+    named_line(text[at..], name)
+}
+
+priv fn named_line(text: str, name: str) -> bool {
+    for line in std.text.split(text, "\n") {
         if std.text.trim(line) == name { return true }
     }
     false
@@ -165,7 +168,7 @@ priv fn probe_tools(config: SinkConfig, dir: str) -> SinkCaps
     let encoders = query(config.ffmpeg, ["-hide_banner", "-encoders"])?
     let muxers = query(config.ffmpeg, ["-hide_banner", "-muxers"])?
     let protocols = query(config.ffmpeg, ["-hide_banner", "-protocols"])?
-    // Only a resized output or extra audio tracks need these, so a failure here refuses no other.
+    // Only profiles that require particular filters depend on this listing.
     let filters = if (try query(config.ffmpeg, ["-hide_banner", "-filters"])) is .Ok(run) && run.ok { run.text } else { "" }
     if !version.ok || !encoders.ok || !muxers.ok || !protocols.ok {
         fail SinkError.Missing { what: "a working ffmpeg" }
@@ -175,6 +178,13 @@ priv fn probe_tools(config: SinkConfig, dir: str) -> SinkCaps
     let preset_target = !plain && preset_works(config.ffmpeg, dir, true)?
     let eol = std.text.find(version.text, "\n") ?? version.text.len()
     let hardware = trial_encoders(config, encoders.text)
+    let ffv1 = listed(encoders.text, "ffv1")
+    let pcm24 = listed(encoders.text, "pcm_s24le")
+    let segments = listed(muxers.text, "segment")
+    let bitstream = if pcm24 && segments && (try query(config.ffmpeg, ["-hide_banner", "-bsfs"])) is .Ok(run) && run.ok {
+        run.text
+    } else { "" }
+    let rgb_yuv = ["scale", "format", "setparams"].to_vec().all { name => listed(filters, name) }
     SinkCaps {
         version: version.text[0..eol].clone()
         x264: listed(encoders.text, "libx264")
@@ -182,21 +192,28 @@ priv fn probe_tools(config: SinkConfig, dir: str) -> SinkCaps
         aac: listed(encoders.text, "aac")
         files: listed(muxers.text, "mp4") && listed(muxers.text, "matroska") && listed(muxers.text, "wav") &&
             output_protocol(protocols.text, "file")
-        segments: listed(muxers.text, "segment")
+        segments
         hls: listed(muxers.text, "hls")
         rtmp: listed(muxers.text, "flv") && output_protocol(protocols.text, "rtmp")
         rtmps: listed(muxers.text, "flv") && output_protocol(protocols.text, "rtmps")
         srt: listed(muxers.text, "mpegts") && output_protocol(protocols.text, "srt")
         private_options: plain || preset_target
         preset_target
-        ffv1: listed(encoders.text, "ffv1")
+        ffv1
+        ffv1_422: ffv1 && encodes_format(config.ffmpeg, "ffv1", "yuv422p")
+        dnxhr_hq: listed(encoders.text, "dnxhd") && encodes_format(config.ffmpeg, "dnxhd", "yuv422p", "dnxhr_hq")
+        mpeg2_422: listed(encoders.text, "mpeg2video") && encodes_format(config.ffmpeg, "mpeg2video", "yuv422p")
+        pcm24
+        pcm_rechunk: named_line(bitstream, "pcm_rechunk")
+        setts: named_line(bitstream, "setts")
         x265: listed(encoders.text, "libx265")
         hevc_videotoolbox: hardware.contains(SinkHardware { acceleration: .VideoToolbox, codec: .Hevc, ten: false })
-        scaling: ["crop", "scale", "format", "pad", "setsar", "setparams"].to_vec().all { name => listed(filters, name) }
+        rgb_yuv
+        scaling: rgb_yuv && ["crop", "pad", "setsar"].to_vec().all { name => listed(filters, name) }
         audio_tracks: track_tools(filters, encoders.text)
         ac3: listed(encoders.text, "ac3")
-        x264_ten: listed(encoders.text, "libx264") && encodes_ten(config.ffmpeg, "libx264", "yuv420p10le")
-        x265_ten: listed(encoders.text, "libx265") && encodes_ten(config.ffmpeg, "libx265", "yuv420p10le")
+        x264_ten: listed(encoders.text, "libx264") && encodes_format(config.ffmpeg, "libx264", "yuv420p10le")
+        x265_ten: listed(encoders.text, "libx265") && encodes_format(config.ffmpeg, "libx265", "yuv420p10le")
         hevc_videotoolbox_ten: hardware.contains(SinkHardware { acceleration: .VideoToolbox, codec: .Hevc, ten: true })
         hardware
         tls: .Some(tls_checks_of(version.text, rtsp))
@@ -214,7 +231,14 @@ pub fn SinkCaps.require_spec(caps: SinkCaps, spec: SinkSpec) fails { SinkError }
 }
 
 priv fn check_caps(caps: SinkCaps, spec: SinkSpec, secrets: bool) -> SinkAcceleration fails { SinkError } {
-    require(caps.aac, "the aac encoder")?
+    if spec.encoder.codec().editing() {
+        require(caps.pcm24, "the pcm_s24le encoder")?
+        require(caps.rgb_yuv, "the filters that convert RGB to 4:2:2")?
+        if spec.target is .Segments { .. } {
+            require(caps.pcm_rechunk, "pcm_rechunk for frame-aligned 4:2:2 segments")?
+            if spec.encoder == .Mpeg2Yuv422 { require(caps.setts, "setts for all-intra MPEG-2 segments")? }
+        }
+    } else { require(caps.aac, "the aac encoder")? }
     let acceleration = caps.resolve_acceleration(spec)?
     if resized(spec) { require(caps.scaling, "the filters that resize a picture")? }
     if spec.tracks is .Some(tracks) {

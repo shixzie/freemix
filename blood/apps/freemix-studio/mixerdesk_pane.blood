@@ -242,15 +242,20 @@ priv fn paint_mixer_lines(mut p: MixerDeskPane, s: MixerDeskState, data: MixerDe
         }
         let chosen = t == s.chosen
         let title = "${if chosen { "▸ " } else { "" }}${if t is .Master { "M" } else if t is .Aux(aux) { mixer_letter(aux - 1) } else { "${s.page * MD_ROWS + i + 1}" }}"
-        let state = "${gain_text(gain)}${if muted { ", muted / silenciado" } else { "" }}${if solo { ", solo" } else { "" }}"
-        let key = "${title} ${f.0} ${state} ${unsaved}"
+        let lang = p.bank.lang
+        let level = gain_text(gain)
+        let key = "${title} ${f.0} ${level} ${muted} ${solo} ${unsaved} ${lang == .Es}"
         if p.lines[i].spoken == key { continue }
         p.lines[i].spoken = key
         OutputKit.title(p.lines[i].button, words(title))
-        OutputKit.speak(p.lines[i].button, words("Settings of / Ajustes de ${f.0}, ${state}${if chosen { ", selected / elegido" } else { "" }}${if unsaved { ", unsaved / sin guardar" } else { "" }}"))
-        OutputKit.speak(p.lines[i].slider, words("Fader ${f.0}, ${gain_text(gain)}"))
-        OutputKit.speak(p.lines[i].mute, words("Mute / Silenciar ${f.0}"))
-        if p.lines[i].solo is .Some(box) { OutputKit.speak(box, words("Solo ${f.0}")) }
+        let state = level.clone()
+        if muted { state.push(", "); state.push(vs_say("muted / silenciado", lang)) }
+        if solo { state.push(", solo") }
+        if unsaved { state.push(", "); state.push(vs_say("unsaved / sin guardar", lang)) }
+        OutputKit.speak(p.lines[i].button, given(spoken_row(freemix.ui.guide_text("Settings of", "Ajustes de"), f.0, state, chosen, lang)))
+        OutputKit.speak(p.lines[i].slider, given(spoken_row(freemix.ui.guide_text("Fader", "Nivel de"), f.0, level, false, lang)))
+        OutputKit.speak(p.lines[i].mute, given(spoken_row(freemix.ui.guide_text("Mute", "Silenciar"), f.0, "", false, lang)))
+        if p.lines[i].solo is .Some(box) { OutputKit.speak(box, given(spoken_row(freemix.ui.guide_text("Solo", "Escuchar solo"), f.0, "", false, lang))) }
     }
 }
 

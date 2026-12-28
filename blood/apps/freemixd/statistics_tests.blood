@@ -41,7 +41,7 @@ priv shareable service SentAlerts {
     fn all() -> Vec<str>
 }
 priv fn sx_sent() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
-priv layer SentAlerts.Memory(answer: freemix.observability.OutboxOutcome): SentAlerts {
+priv layer SentAlertMemory(answer: freemix.observability.OutboxOutcome): SentAlerts {
     let kept: std.sync.Mutex<Vec<str>> = sx_sent()
     fn note(url: str, headers: Vec<(str, str)>, body: str) -> freemix.observability.OutboxOutcome {
         let seconds = ""
@@ -70,8 +70,8 @@ priv fn sx_notice(sequence: u64, severity: freemix.protocol.HealthSeverity) -> f
 }
 
 test "alerts: the watch announces once, tells the webhook and pushes to sessions without waiting for either" {
-    provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent, SentAlerts.Memory(.Retry("unreachable")) } {
-        provide { SentSender } { provide { StatisticsDesk.Live(sx_launch(), 7, []) } {
+    provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent, SentAlertMemory(.Retry("unreachable")) } {
+        provide { SentSender } { provide { StatisticsDesk.Live(sx_launch(), 7, []), MediaDriver.Generated } {
             let live = new_media()
             live.disk.available = .Some(1_000)
             let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move live)
@@ -199,9 +199,51 @@ test "alerts: a signed message reaches a real HTTPS receiver, and a private addr
     }
 }
 
+test "statistics: hardware activity can be unknown, busy, stale or a measured zero" {
+    provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent, SentAlertMemory(.Delivered), WardNotes } {
+        provide { SentSender, WardClock } { provide { StatisticsDesk.Live(AlertLaunch {}, 7, []) } {
+            let jobs = freemix.live_sink.HardwareJobs { opened: 2, active: .None, draining: 1 }
+            let dest = freemix.daemon_statistics.EncoderCounters { id: 1, recorder: true, generation: 1, accepted: 30, encoded: 30,
+                dropped: 0, queued: 0, pixels: 1_920 * 1_080, hardware: true }
+            StatisticsDesk.offer(ShowFacts { hardware: .Some(jobs), encoders: [dest] })
+            StatisticsDesk.measure()
+            let .Some(first) = StatisticsDesk.page() else { return assert false }
+            assert first.rows.any { r => r.metric == "encoder.hardware_active" && r.missing == .Some("first_sample") }
+            assert first.extra.answer == "unknown" && first.extra.reason == "hardware_encoder"
+            jobs.active = .Some(1)
+            WardBook.nap(1_000_000_000)
+            dest.accepted += 30
+            dest.encoded += 30
+            StatisticsDesk.offer(ShowFacts { hardware: .Some(jobs), encoders: [dest] })
+            WardBook.nap(300_000_000)
+            StatisticsDesk.measure()
+            let .Some(busy) = StatisticsDesk.page() else { return assert false }
+            assert busy.encoders[0].hardware && busy.encoders[0].encoded_centi_fps == .Some(3_000)
+            assert busy.rows.any { r => r.metric == "encoder.hardware_open" && r.value == .Some(2) }
+            assert busy.rows.any { r => r.metric == "encoder.hardware_active" && r.value == .Some(1) }
+            assert busy.rows.any { r => r.metric == "encoder.hardware_draining" && r.value == .Some(1) }
+            assert busy.rows.any { r => r.metric == "encoder.hardware_limit" && r.value.is_none() }
+            WardBook.nap(400_000_000)
+            StatisticsDesk.measure()
+            let .Some(same) = StatisticsDesk.page() else { return assert false }
+            assert same.encoders[0].encoded_centi_fps.is_none() && same.encoders[0].pace == "measuring"
+            WardBook.nap(PAGE_FRESH_NS.to_i64() + 1)
+            StatisticsDesk.measure()
+            let .Some(stale) = StatisticsDesk.page() else { return assert false }
+            assert stale.rows.any { r => r.metric == "encoder.hardware_open" && r.value.is_none() }
+            assert stale.encoders.is_empty() && stale.extra.reason == "not_measured" && StatisticsDesk.signals().encoder_behind.is_none()
+            StatisticsDesk.offer(ShowFacts { hardware: .Some(freemix.live_sink.HardwareJobs {}) })
+            StatisticsDesk.measure()
+            let .Some(idle) = StatisticsDesk.page() else { return assert false }
+            assert idle.rows.any { r => r.metric == "encoder.hardware_open" && r.value == .Some(0) }
+            assert idle.extra.reason == "no_encoder" && StatisticsDesk.signals().encoder_behind == .Some(false)
+        } }
+    }
+}
+
 test "capacity: the worker's page carries this machine's counters and every missing one says why" {
     if std.os.target() is .Linux {
-        provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.SpaceSys, SentAlerts.Memory(.Delivered) } { provide { freemix.daemon_statistics.CounterFiles.Linux, SentSender } {
+        provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.SpaceSys, SentAlertMemory(.Delivered) } { provide { freemix.daemon_statistics.CounterFiles.Linux, SentSender } {
             provide { StatisticsDesk.Live(AlertLaunch {}, 7, []) } {
                 assert StatisticsDesk.page().is_none() && StatisticsDesk.signals() == HostSignals {}
                 let row = freemix.daemon_statistics.EncoderCounters { id: 1, recorder: true, generation: 1, accepted: 60, encoded: 60, dropped: 0, queued: 1, pixels: 100, hardware: false }
@@ -224,7 +266,8 @@ test "capacity: the worker's page carries this machine's counters and every miss
                 assert page.rows.any { r => r.metric == "sound.output_underruns" && r.subject == "patch" && r.value == .Some(2) }
                 assert page.rows.any { r => r.metric == "sound.device_gaps" && r.subject == "patch" && r.value == .Some(5) }
                 assert page.rows.any { r => r.metric == "sound.device_gaps" && r.subject == "headphones" && r.value.is_none() && r.missing == .Some("no_reader") }
-                assert (page.rows.any { r => r.metric == "gpu.busy" && r.missing == .Some("no_reader") })
+                let gpu = StatisticsDesk.signals().gpu_permille
+                assert page.rows.any { r => r.metric == "gpu.busy" && host_share(freemix.daemon_statistics.gauge_of(r.value)) == gpu }
                 assert StatisticsDesk.signals().encoder_behind == .Some(true) && StatisticsDesk.signals().memory_permille.is_some()
             }
         } }
@@ -236,7 +279,7 @@ priv fn sx_ask(id: str, action: freemix.protocol.StatisticsAction) -> freemix.pr
 }
 
 test "support bundle: a daemon's bundle holds its facts and none of the project's secrets" {
-    provide { std.sys.Host, std.os.Libc, freemix.auth.AuthGate.Memory, freemix.daemon_statistics.CounterFiles.Absent, SentAlerts.Memory(.Delivered) } {
+    provide { std.sys.Host, std.os.Libc, freemix.auth.AuthGate.Memory, freemix.daemon_statistics.CounterFiles.Absent, SentAlertMemory(.Delivered) } {
         provide { SentSender } { provide { StatisticsDesk.Live(sx_launch(), 7, ["/srv/people/ana"].to_vec()) } {
             let core = freemix.control.ControlCore.from_config(freemix.control.ControlConfig.demo())
             core.project_template.name = "Boda de Ana"
@@ -286,7 +329,7 @@ test "support bundle: a daemon's bundle holds its facts and none of the project'
 }
 
 test "alerts: an operator's edit applies at once, is saved to the station file and survives a restart" {
-    provide { std.sys.Host, std.os.Libc, freemix.auth.AuthGate.Memory, freemix.daemon_statistics.CounterFiles.Absent, SentAlerts.Memory(.Delivered) } {
+    provide { std.sys.Host, std.os.Libc, freemix.auth.AuthGate.Memory, freemix.daemon_statistics.CounterFiles.Absent, SentAlertMemory(.Delivered) } {
         let dir = std.os.temp_dir("/tmp", "fm_alerts")?
         let path = "${dir}/alerts.json"
         std.sys.Fs.write_atomic(path, "{\"version\":1}\n")?
@@ -310,7 +353,7 @@ test "alerts: an operator's edit applies at once, is saved to the station file a
 }
 
 test "daemon log: the show hands its lines over, and the worker writes them all in order before it ends" {
-    provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent, SentAlerts.Memory(.Delivered) } {
+    provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent, SentAlertMemory(.Delivered) } {
         provide { SentSender } { provide { StatisticsDesk.Live(AlertLaunch {}, 7, []) } { provide { std.sys.Stdio.Capture } {
             provide { StderrKept } { for n in 0..LOG_WAITING + 3 { std.sys.Stdio.eprintln("line ${n}") } }
             assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
@@ -342,13 +385,13 @@ test "statistics: inputs are named by number, and an overfull page keeps those t
         let pace = pacer.pace()
         let inputs: Vec<freemix.daemon_statistics.InputPace> = []
         for i in 1..201u64 { inputs.push(freemix.daemon_statistics.InputPace { input: i, without: i, share_permille: .Value(if i == 200 { 140 } else { 0 }) }) }
-        let rows = statistics_rows(host, pace, inputs)
+        let rows = statistics_rows(host, pace, ShowFacts { inputs })
         assert rows.len() + 8 <= freemix.protocol.MAX_STATISTICS_ROWS
         assert (rows.any { r => r.metric == "input.ticks_without_picture" && r.subject == "200" && r.value == .Some(200) && r.unit == "count" })
         assert (rows.any { r => r.metric == "input.ticks_without_picture_rate" && r.subject == "200" && r.value == .Some(140) && r.unit == "permille" })
         assert (rows.any { r => r.metric == "show.gap_max" && r.unit == "microseconds" && r.value == .Some(107_000) })
         assert (rows.any { r => r.subject == "1" }) && !(rows.any { r => r.subject == "199" })
-        let few = statistics_rows(host, pace, [])
+        let few = statistics_rows(host, pace)
         page_restart_rows([(3, 2, .Some("page_memory")), (4, 0, .None)], mut few)
         assert (few.any { r => r.metric == "input.page_starts_again" && r.subject == "3.page_memory" && r.value == .Some(2) })
         assert (few.any { r => r.metric == "input.page_starts_again" && r.subject == "4" && r.value == .Some(0) })
@@ -397,12 +440,25 @@ test "statistics: a page of 160 rows keeps the pair of each sound output and the
                 assert (rows.any { r => r.metric == "input.pictures_waiting" }) && (rows.any { r => r.metric == "network.received" })
             }
             for i in [1u64, 12, 400] { assert many.any { r => r.metric == "input.page_starts_again" && r.subject == "${i}" } }
+            // The clock inventory is bounded independently of the page.
+            // Even a full inventory leaves both sound outputs and faults.
+            let clocks: Vec<SyncReading> = []
+            for i in 1..70u64 {
+                clocks.push(clock_reading(FeedStatus { input: i, kind: "microphone" }, .Capture,
+                    ClockObservation { ppm: -12, primed: true, fill: 720, target: 720, overruns: 0, underruns: 0 }))
+            }
+            facts.corrections = correction_rows(clocks)
+            let full = desk_rows(host, pace, facts)
+            assert full.len() <= freemix.protocol.MAX_STATISTICS_ROWS
+            assert (full.filter { r => r.metric == "sound.correction_ppm" }).len() == freemix.protocol.MAX_SOURCE_SYNC_SAMPLES
+            assert (full.filter { r => r.metric == "sound.device_gaps" || r.metric == "sound.output_underruns" }).len() == 4
+            assert full.any { r => r.metric == "input.page_starts_again" && r.subject == "401.page_display" }
         }
     }
 }
 
 test "alerts: announcements outlive the daemon, the newest of all runs, and a damaged file costs nothing" {
-    provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent, SentAlerts.Memory(.Delivered) } {
+    provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent, SentAlertMemory(.Delivered) } {
         let tmp = std.test.TempDir.with_prefix("fmalerts")?
         defer std.test.TempDir.close_quiet(move tmp)
         let path = "${std.test.TempDir.path(tmp)}/alerts.json"
@@ -431,7 +487,7 @@ test "alerts: announcements outlive the daemon, the newest of all runs, and a da
 
 
 test "statistics: one sample keeps journal holds, a browser fault, sound availability and picture costs" {
-    provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent, SentAlerts.Memory(.Delivered) } {
+    provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent, SentAlertMemory(.Delivered) } {
         provide { SentSender } { provide { StatisticsDesk.Live(AlertLaunch {}, 7, []) } {
             StatisticsDesk.answered(12_345, true)
             StatisticsDesk.offer(ShowFacts { pages: [(3, 1, .Some("page_memory"))],
@@ -455,7 +511,7 @@ test "statistics: one sample keeps journal holds, a browser fault, sound availab
 }
 
 test "still: a native folder does not grant vMix writes and queued retries cannot switch inputs" {
-    provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent, SentAlerts.Memory(.Delivered) } {
+    provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent, SentAlertMemory(.Delivered) } {
         let plan = AlertLaunch { files: .Some("/rec"), stills_only: true }
         provide { SentSender } { provide { StatisticsDesk.Live(plan, 7, []) } {
             assert StatisticsDesk.takes_file(false).is_none()

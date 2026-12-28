@@ -1,0 +1,188 @@
+namespace freemix.engine
+
+/// The transport contains only addresses and times. Decoded frames stay
+/// with the video host, including when a command stages a draft show.
+@derive(Eq, Show)
+pub struct LiveGrid {
+    pub setup: freemix.types.ClipGrid
+    pub position: u8 = 0
+    pub deck: freemix.clip_deck.Deck
+    pub sources: Vec<ClipSource> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct ClipSource {
+    pub input: u64
+    pub generation: u64
+    /// A whole movie has one picture per ordinal. A live input reports zero.
+    pub pictures: u64 = 0
+    pub issue: Option<freemix.types.ClipReason> = .None
+}
+
+pub fn saved_clip_grid(show: ShowState) -> Option<freemix.types.ClipGrid> {
+    if show.clip_grid is .Some(g) { .Some(g.setup.clone()) } else { .None }
+}
+
+priv fn load_grid(setup: Option<freemix.types.ClipGrid>, rate: freemix.types.FrameRate)
+    -> Option<LiveGrid> fails { freemix.clip_deck.DeckError } {
+    let .Some(g) = setup else { return .None }
+    .Some(LiveGrid { setup: g.clone(), deck: freemix.clip_deck.Deck.new(rate)? })
+}
+
+pub fn LiveGrid.at(grid: LiveGrid, layer: u64, frame: u64) -> Option<freemix.types.ClipVoice> {
+    let p = grid.deck.sample(layer, freemix.playback.ScheduleCoordinate.new(frame))?
+    .Some(freemix.types.ClipVoice { layer: p.pad.layer + 1, column: p.pad.column + 1, input: p.clip.value, frame: p.frame.value, press: p.press.id(), held: p.held })
+}
+
+priv fn clip_ready(show: ShowState, grid: LiveGrid, input: u64) -> Result<u64, freemix.types.ClipReason> {
+    let .Some(i) = show.input_index(freemix.types.InputId { value: input }) else { return .Err(.Unavailable) }
+    let row = show.inputs[i]
+    if row.lifecycle.closed { return .Err(.Closed) }
+    for s in grid.sources {
+        if s.input != input { continue }
+        if row.generation != s.generation { return .Err(.Changed) }
+        if s.issue is .Some(why) { return .Err(why) }
+        if row.source is .Media { .. } && s.pictures == 0 { return .Err(.Loading) }
+        return .Ok(s.pictures)
+    }
+    .Err(.Loading)
+}
+
+pub fn clip_status(show: ShowState) -> Option<freemix.types.ClipStatus> {
+    let .Some(grid) = show.clip_grid else { return .None }
+    let status = freemix.types.ClipStatus { grid: grid.setup.clone(), position: grid.position }
+    for layer in 0..freemix.types.GRID_LAYERS {
+        if grid.at(layer, show.current_frame) is .Some(v) { status.voices.push(v) }
+    }
+    for pad in grid.setup.pads {
+        if (status.issues.any { row => row.input == pad.input }) { continue }
+        if clip_ready(show, grid, pad.input) is .Err(why) {
+            status.issues.push(freemix.types.ClipIssue { input: pad.input, reason: why })
+        }
+    }
+    .Some(move status)
+}
+
+/// Compute one saved replacement from an edit. A later undo gets the
+/// entire previous grid, including the original column order.
+pub fn clip_replacement(show: ShowState, edit: freemix.types.ClipEdit) -> Result<Option<freemix.types.ClipGrid>, str> {
+    if !edit.is_valid() { return .Err("invalid clip grid settings") }
+    if edit is .Clear { return .Ok(.None) }
+    if edit is .Output { output } && show.clip_grid.is_none() {
+        let a = freemix.types.ClipMix {}
+        let b = freemix.types.ClipMix { group: .B }
+        return .Ok(.Some(freemix.types.ClipGrid { output, layers: [a, a, b, b] }))
+    }
+    let .Some(grid) = saved_clip_grid(show) else { return .Err("choose the clip grid output first") }
+    match edit {
+        .Output { output } => grid.output = output,
+        .Bind { pad } => {
+            if grid.pad_index(pad.layer, pad.column) is .Some(i) { grid.pads[i] = pad }
+            else { grid.pads.push(pad) }
+        },
+        .Unbind { layer, column } => {
+            let .Some(i) = grid.pad_index(layer, column) else { return .Err("the pad is empty") }
+            let _ = grid.pads.try_remove(i)
+        },
+        .Mix { layer, settings } => grid.layers[layer - 1] = settings,
+        .Clear => return .Ok(.None),
+    }
+    .Ok(.Some(move grid))
+}
+
+priv fn grid_output(show: ShowState, output: u64) -> Result<(), freemix.command.Rejection> {
+    let id = freemix.types.InputId { value: output }
+    let i = require_input_index(show, id)?
+    if show.inputs[i].locked { return .Err(reject_input_locked(id)) }
+    if !(show.inputs[i].source is .Color { .. }) {
+        return .Err(reject_invalid("output", "grid_output", "choose a colour input for the clip grid output"))
+    }
+    .Ok(())
+}
+
+priv fn grid_references(show: ShowState, input: freemix.types.InputId) -> bool {
+    show.clip_grid is .Some(g) && (g.setup.output == input.value || g.setup.uses(input.value))
+}
+
+// An edit that changes the kind of a bound input would detach the grid
+// from its saved source. Keep this rule identical for replace, convert and
+// remove. A closed idle input may stay in the grid, visibly unavailable.
+priv fn grid_detached(show: ShowState, input: freemix.types.InputId) -> Result<(), freemix.command.Rejection> {
+    if grid_references(show, input) {
+        return .Err(reject_conflict("input", "grid_reference", "remove input ${input.value} from the clip grid first"))
+    }
+    .Ok(())
+}
+
+// All playing voices are live, even on the far side of the crossfader.
+priv fn grid_playing(show: ShowState, input: freemix.types.InputId) -> bool {
+    let .Some(grid) = show.clip_grid else { return false }
+    for i in 0..freemix.types.GRID_LAYERS {
+        if grid.at(i, show.current_frame) is .Some(v) && (input.value == grid.setup.output || v.input == input.value) { return true }
+    }
+    false
+}
+
+// Stinger settings are the identity of the predecoded movie. A second
+// command before the next provider pass must never launch the old frames.
+priv fn grid_media_change(mut show: ShowState, input: freemix.types.InputId, settings: freemix.model.MediaPlaybackSettings)
+    -> Result<(), freemix.command.Rejection> {
+    if settings.is_growing() { return grid_detached(show, input) }
+    if grid_playing(show, input) {
+        return .Err(reject_conflict("input", "playing_pad", "stop this clip before changing its media settings"))
+    }
+    if show.clip_grid.take() is .Some(grid) {
+        grid.sources.retain { s => s.input != input.value }
+        show.clip_grid = .Some(move grid)
+    }
+    .Ok(())
+}
+
+priv fn valid_grid_source(show: ShowState, i: u64) -> bool {
+    let row = show.inputs[i]
+    if show.media_list_index(row.id).is_some() || (row.playback is .Some(settings) && settings.is_growing()) { return false }
+    if row.saved_kind is .Some(kind) { freemix.model.clip_source_kind(kind) } else { !(row.source is .Scene { .. } | .Replay) }
+}
+
+priv fn check_grid(show: ShowState, grid: freemix.types.ClipGrid) -> Result<(), freemix.command.Rejection> {
+    if !grid.is_valid() { return .Err(reject_invalid("clip_grid", "invalid_grid", "check the four layers, pad addresses and output")) }
+    grid_output(show, grid.output)?
+    for p in grid.pads {
+        let id = freemix.types.InputId { value: p.input }
+        let i = require_input_index(show, id)?
+        if !valid_grid_source(show, i) {
+            return .Err(reject_invalid("input", "grid_source", "choose a still, fixed movie, generator or live video input for pad ${p.layer}/${p.column}"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn check_running_pads(show: ShowState, grid: LiveGrid, next: Option<freemix.types.ClipGrid>)
+    -> Result<(), freemix.command.Rejection> {
+    grid_output(show, grid.setup.output)?
+    for layer in 0..freemix.types.GRID_LAYERS {
+        let .Some(v) = grid.at(layer, show.current_frame) else { continue }
+        if next is .Some(g) && g.output == grid.setup.output &&
+            g.pad_index(v.layer, v.column) is .Some(i) && grid.setup.pad_index(v.layer, v.column) is .Some(j) &&
+            g.pads[i] == grid.setup.pads[j] { continue }
+        return .Err(reject_conflict("clip_grid", "playing_pad", "stop layer ${v.layer} before editing its active pad or output"))
+    }
+    .Ok(())
+}
+
+priv fn edit_clip_grid(mut show: ShowState, next: Option<freemix.types.ClipGrid>, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    if show.clip_grid is .Some(grid) { check_running_pads(show, grid, next)? }
+    if next is .Some(g) { check_grid(show, g)? }
+    if next is .Some(g) && show.clip_grid.take() is .Some(grid) {
+        grid.setup = g.clone()
+        show.clip_grid = .Some(move grid)
+    } else {
+        let .Ok(fresh) = (try load_grid(next, show.frame_rate)) else {
+            return .Err(reject_invalid("clip_grid", "grid_rate", "the clip grid needs a supported frame rate"))
+        }
+        show.clip_grid = move fresh
+    }
+    events.push(.ClockChanged { name: "clip_grid" })
+    .Ok(())
+}

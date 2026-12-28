@@ -1,0 +1,285 @@
+namespace freemix.persistence
+
+// Append adds another show's input catalogue and scene graph to an offline
+// project. Program, outputs, automation, shortcuts, credentials and live
+// state belong to the destination. Nothing here runs a source action.
+
+pub struct AppendRequest {
+    pub project: str
+    pub source: str
+    pub expected_revision: Option<u64> = .None
+    pub max_bytes: u64 = DEFAULT_WORKFLOW_BYTES
+}
+
+@derive(Eq, Show)
+pub struct AppendedProject {
+    pub root: str
+    pub revision: u64
+    pub inputs: u64
+    pub scenes: u64
+    pub renamed: u64
+    pub private_settings: u64
+    pub files: u64 = 0
+    pub bytes: u64 = 0
+    pub reused: u64 = 0
+}
+
+priv struct AppendIds {
+    inputs: Map<u64, u64>
+    scenes: Map<u64, u64>
+    categories: Map<u64, u64>
+}
+
+priv fn append_number(top: u64) -> u64 fails { WorkflowFault } {
+    if top == std.u64.MAX { fail WorkflowFault.Append { detail: "the project has exhausted its identifiers" } }
+    top + 1
+}
+
+/// Allocate the whole graph before visiting any edge, including references
+/// to a later input. Retired numbers are reserved across restarts too.
+priv fn append_numbers(mut target: freemix.model.Project, source: freemix.model.Project)
+    -> AppendIds fails { WorkflowFault } {
+    let input = 0u64
+    let scene = 0u64
+    let category = 0u64
+    for row in target.inputs { input = std.num.max(input, row.id.value) }
+    for row in target.scenes { scene = std.num.max(scene, row.id.value) }
+    for row in target.input_categories {
+        let number: u64 = row.id
+        category = std.num.max(category, number)
+    }
+    if target.id_marks is .Some(marks) {
+        scene = std.num.max(scene, marks.scene)
+        for span in marks.inputs { input = std.num.max(input, span.to) }
+        for item in marks.items { input = std.num.max(input, item.owner) }
+        for layer in marks.layers { scene = std.num.max(scene, layer.owner) }
+    }
+    let inputs: Map<u64, u64> = Map.new()
+    let scenes: Map<u64, u64> = Map.new()
+    let categories: Map<u64, u64> = Map.new()
+    for row in source.inputs {
+        input = append_number(input)?
+        inputs.insert(row.id.value, input)
+    }
+    for row in source.scenes {
+        scene = append_number(scene)?
+        scenes.insert(row.id.value, scene)
+    }
+    for row in source.input_categories {
+        let name = freemix.model.ascii_lowercase(row.name)
+        let original: u64 = row.id
+        for known in target.input_categories {
+            if freemix.model.ascii_lowercase(known.name) == name {
+                let id: u64 = known.id
+                categories.insert(original, id)
+                break
+            }
+        }
+        if categories.contains(original) { continue }
+        category = append_number(category)?
+        categories.insert(original, category)
+        let id = freemix.model.InputCategoryId.check(category) ?? fail WorkflowFault.Changed
+        target.input_categories.push(freemix.model.InputCategory { id, name: row.name.clone() })
+    }
+    AppendIds { inputs, scenes, categories }
+}
+
+priv fn AppendIds.input(ids: AppendIds, old: freemix.types.InputId) -> freemix.types.InputId fails { WorkflowFault } {
+    let number = ids.inputs.lookup(old.value) ?? fail WorkflowFault.Append { detail: "the source references an absent input" }
+    freemix.types.InputId { value: number }
+}
+
+priv fn AppendIds.scene(ids: AppendIds, old: freemix.types.SceneId) -> freemix.types.SceneId fails { WorkflowFault } {
+    let number = ids.scenes.lookup(old.value) ?? fail WorkflowFault.Append { detail: "the source references an absent scene" }
+    freemix.types.SceneId { value: number }
+}
+
+priv fn check_append_title(id: u64, title: freemix.model.TitleInput) fails { WorkflowFault } {
+    if title.design is .Some(design) {
+        if (design.elements.any { element => element.kind is .Clock { production: .Some(_), .. } }) {
+            fail WorkflowFault.Append { detail: "input ${id} uses a production clock; detach it before appending" }
+        }
+        for uri in design.assets() {
+            if is_live_asset(uri) { fail WorkflowFault.Append { detail: "input ${id} uses a temporary design image; save it in the bundle first" } }
+        }
+    } else if title.template_uri != RUNTIME_TITLE_URI {
+        fail WorkflowFault.Append { detail: "input ${id} uses an external title template; embed its design before appending" }
+    }
+    for field in title.fields {
+        if field.value is .Image { asset_uri } && (is_live_asset(asset_uri) || !asset_uri.starts_with(ASSET_URI_PREFIX)) {
+            fail WorkflowFault.Append { detail: "input ${id} uses a temporary title image; save it in the bundle first" }
+        }
+    }
+}
+
+priv fn append_kind(ids: AppendIds, input: freemix.model.Input) -> freemix.model.InputKind fails { WorkflowFault } {
+    match input.kind {
+        .Scene { scene_id, audio_source } => {
+            let audio: Option<freemix.types.InputId> = if audio_source is .Some(old) { .Some(ids.input(old)?) } else { .None }
+            .Scene { scene_id: ids.scene(scene_id)?, audio_source: audio }
+        },
+        .Alias { target, crop, effects, opacity, mask, place, camera } =>
+            .Alias { target: ids.input(target)?, crop, effects: effects.clone(), opacity, mask, place, camera },
+        .Device { .. } | .ScreenCapture { .. } | .SystemAudio { .. } | .MixFeed(_) | .Replay =>
+            fail WorkflowFault.Append { detail: "input ${input.id.value} depends on a local device, mix or replay; replace its source before appending" },
+        .Image { config } if config.sequence.is_some() => fail WorkflowFault.ImageSequence { input: input.id.value },
+        .Slideshow { config } if config.source is .Folder { .. } =>
+            fail WorkflowFault.Append { detail: "input ${input.id.value} uses a folder; choose an explicit list of slides before appending" },
+        .Title { title } => {
+            check_append_title(input.id.value, title)?
+            .Title { title: freemix.model.TitleInput { fed_revision: .None, ..title.clone() } }
+        },
+        .Color | .Media { .. } | .Image { .. } | .Document { .. } | .Slideshow { .. } | .Simulated { .. } |
+            .NetworkStream { .. } | .Browser { .. } => input.kind.clone(),
+    }
+}
+
+/// An input or layer keeps its look without becoming bound to a grade of
+/// the same number in the other show. A LUT needs its separate library.
+priv fn append_grade(grading: freemix.model.ProjectGrading, source: freemix.model.GradeSource)
+    -> freemix.model.GradeSource fails { WorkflowFault } {
+    let values = match source {
+        .Inline { values } => values,
+        .Library { id } => {
+            let .Some(row) = grading.grade(id) else { fail WorkflowFault.Append { detail: "the source grade is missing" } }
+            row.grade
+        },
+    }
+    if values.depth is .Some(depth) && depth.lut.is_some() {
+        fail WorkflowFault.Append { detail: "an input or layer uses a LUT; detach it before appending" }
+    }
+    .Inline { values }
+}
+
+priv fn append_scenes(mut next: freemix.model.Project, source: freemix.model.Project, ids: AppendIds)
+    -> u64 fails { WorkflowFault } {
+    let names: Vec<str> = next.scenes.map { row => row.name.clone() }
+    let renamed = 0u64
+    for original in source.scenes {
+        let scene = original.clone()
+        scene.id = ids.scene(original.id)?
+        scene.name = append_name(original.name, names.view_of(), scene.id.value)
+        if scene.name != original.name { renamed += 1 }
+        names.push(scene.name.clone())
+        // Layer numbers are local to this new scene. Animation tracks and
+        // virtual set layers can therefore retain all their local numbers.
+        for layer in mut scene.layers {
+            layer.source = match layer.source {
+                .Input { id } => .Input { id: ids.input(id)? },
+                .Scene { id } => .Scene { id: ids.scene(id)? },
+            }
+            if layer.key is .Some(.Fill(fill)) {
+                layer.key = .Some(.Fill(freemix.model.FillLayerKey { key_input: ids.input(fill.key_input)?, ..fill }))
+            }
+            if layer.analysis_strip() is .Some(strip) { layer.remap_strip(ids.input(strip)?) }
+            // Appending imports the scene graph only. A coincident number
+            // cannot silently redirect a meter to a different named bus.
+            if layer.analysis_bus() is .Some(bus) {
+                let name = source.analysis_bus_name(bus)
+                if name.is_none() || name != next.analysis_bus_name(bus) {
+                    fail WorkflowFault.Append { detail: "scene ${original.id.value} needs the same audio bus ${bus.value} in both projects" }
+                }
+            }
+        }
+        next.scenes.push(move scene)
+    }
+    for row in source.scene_flatten {
+        next.scene_flatten.push(freemix.model.SceneFlattenEntry { scene: ids.scene(row.scene)?, mode: row.mode })
+    }
+    for row in source.virtual_sets {
+        next.virtual_sets.push(freemix.model.VirtualSet { scene: ids.scene(row.scene)?, ..row.clone() })
+    }
+    for row in source.grading.layers {
+        let copy = row
+        copy.target.scene = ids.scene(row.target.scene)?
+        copy.source = append_grade(source.grading, row.source)?
+        next.grading.layers.push(copy)
+    }
+    renamed
+}
+
+priv fn append_name(name: str, names: [str], number: u64) -> str {
+    let chosen = freemix.model.unique_input_name(name, names)
+    if chosen.len() <= freemix.model.MAX_INPUT_NAME_BYTES { return chosen }
+    freemix.model.unique_input_name("Imported ${number}", names)
+}
+
+priv fn append_audio(mut next: freemix.model.Project, source: freemix.model.Project, ids: AppendIds)
+    fails { WorkflowFault } {
+    for strip in source.input_audio_strips {
+        if strip.group.is_some() || !strip.plugins.slots.is_empty() || (strip.state.sends.aux.any { send => send.enabled }) {
+            fail WorkflowFault.Append { detail: "input ${strip.input.value} uses a source audio group, plug-in or auxiliary send; detach it before appending" }
+        }
+        let copy = strip.clone()
+        copy.input = ids.input(strip.input)?
+        copy.state.soloed = false
+        // Without audio-follow-video in the destination even an off-air
+        // input can be heard immediately when the show starts.
+        if !next.automix.enabled || !next.automix.master_afv || !copy.state.follow_video { copy.state.muted = true }
+        next.input_audio_strips.push(move copy)
+    }
+    if source.mixer_state is .Some(mix) {
+        let ours = next.mixer_state.take() ?? freemix.model.MixerState {}
+        for row in mix.dsp { ours.dsp.push(freemix.model.MixerDspOverride { input: ids.input(row.input)?, ..row }) }
+        for row in mix.levels { ours.levels.push(freemix.model.MixerInputLevels { input: ids.input(row.input)?, ..row }) }
+        if !ours.is_empty() { next.mixer_state = .Some(move ours) }
+    }
+}
+
+priv fn append_rows(mut next: freemix.model.Project, source: freemix.model.Project, ids: AppendIds)
+    fails { WorkflowFault } {
+    for id in source.locked_inputs { next.locked_inputs.push(ids.input(id)?) }
+    for row in source.media_lists {
+        next.media_lists.push(freemix.model.MediaListEntry { input: ids.input(row.input)?, list: row.list.clone() })
+    }
+    for row in source.input_video_delays {
+        next.input_video_delays.push(freemix.model.InputVideoDelay { input: ids.input(row.input)?, frames: row.frames })
+    }
+    for row in source.grading.inputs {
+        next.grading.inputs.push(freemix.model.InputGradeAssignment { input: ids.input(row.input)?, source: append_grade(source.grading, row.source)? })
+    }
+    for row in source.input_lifecycle {
+        let lifecycle = row.lifecycle
+        if row.lifecycle.category is .Some(old) {
+            let number = ids.categories.lookup(old) ?? fail WorkflowFault.Append { detail: "the source input category is missing" }
+            lifecycle.category = .Some(number)
+        }
+        next.input_lifecycle.push(freemix.model.InputLifecycleEntry { input: ids.input(row.input)?, lifecycle })
+    }
+    for board in source.draw_boards {
+        if (board.buttons.any { b => b.action is .Shortcut { .. } }) {
+            fail WorkflowFault.Append { detail: "a drawing board button refers to a source shortcut; detach the shortcut before appending" }
+        }
+        next.draw_boards.push(freemix.model.DrawBoard { input: ids.input(board.input)?, ..board.clone() })
+    }
+}
+
+/// The two originals are immutable. The draft is checked before any files
+/// are staged. Only a single successful journal record publishes it.
+priv fn append_catalogue(target: freemix.model.Project, source: freemix.model.Project)
+    -> (freemix.model.Project, u64, u64) fails { WorkflowFault } {
+    if target.locked { fail WorkflowFault.ProjectLocked }
+    if source.inputs.is_empty() && source.scenes.is_empty() {
+        fail WorkflowFault.Append { detail: "the source has no inputs or scenes to append" }
+    }
+    if !source.scoreboards.is_empty() || !source.previews.is_empty() || !source.crawls.is_empty() {
+        fail WorkflowFault.Append { detail: "a title has a scoreboard, preview or crawl document; detach the document before appending" }
+    }
+    let private_settings = TemplateReport {}
+    let next = target.clone()
+    let ids = append_numbers(mut next, source)?
+    let names: Vec<str> = next.inputs.map { row => row.name.clone() }
+    let renamed = append_scenes(mut next, source, ids)?
+    for row in source.inputs {
+        let id = ids.input(row.id)?
+        let name = append_name(row.name, names.view_of(), id.value)
+        if name != row.name { renamed += 1 }
+        names.push(name.clone())
+        let kind = public_input(row.kind, id.value, mut private_settings) ?? append_kind(ids, row)?
+        next.inputs.push(freemix.model.Input { id, name, kind, required_capabilities: row.required_capabilities.clone() })
+    }
+    append_audio(mut next, source, ids)?
+    append_rows(mut next, source, ids)?
+    validate_persistable_project(next) catch { error => fail WorkflowFault.Project { error } }
+    (move next, renamed, private_settings.network_inputs + private_settings.browser_inputs)
+}

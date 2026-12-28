@@ -297,8 +297,11 @@ impl std.Default for ImageInputConfig {
 
 /// Whether a filename ends in a supported media extension.
 pub fn is_media_file_name(path: str) -> bool {
-    is_audio_file_name(path) || is_video_file_name(path) || is_image_file_name(path)
+    is_media_list_file_name(path) || is_image_file_name(path)
 }
+
+/// A media list plays audio and video. Stills use the image inputs.
+pub fn is_media_list_file_name(path: str) -> bool { is_audio_file_name(path) || is_video_file_name(path) }
 
 pub fn is_image_file_name(path: str) -> bool {
     has_extension_in(path, ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "svg"])
@@ -1002,7 +1005,10 @@ pub enum InputSourceSpec {
     Replay
     MixFeed { feed: MixFeed = MixFeed.Program }
     /// Shows another input of the show with a look of its own.
-    Alias { target: freemix.types.InputId = freemix.types.InputId { value: 1 } }
+    Alias {
+        target: freemix.types.InputId = freemix.types.InputId { value: 1 }
+        @std.Json(omit_empty: true) camera: Option<CameraPlace> = .None
+    }
 }
 
 impl std.Default for InputSourceSpec {
@@ -1064,6 +1070,9 @@ pub fn InputSourceSpec.validate(spec: InputSourceSpec) -> () fails { ModelError 
             }
         },
         .ScreenCapture { config } => { config.validate()? },
+        .Alias { camera: .Some(place), .. } => {
+            if !place.is_valid() { fail ModelError.OutOfRange { field: "source.camera" } }
+        }
         .Replay | .MixFeed { .. } | .Alias { .. } => {},
     }
 }

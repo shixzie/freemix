@@ -1,0 +1,136 @@
+namespace freemix_studio_main
+
+priv fn motion_select(mut s: DesignerState, section: DesignerSection, layer: u32, values: [str]) -> bool {
+    let held = designer_shown(s, section)
+    if held[0] == values[0] { return false }
+    if designer_draft_at(s, section, layer).is_some() {
+        designer_say(mut s, if section == .Visual { "Save or reload before switching controls." } else { "Save or reload before choosing another route." })
+    } else {
+        let row = std.num.parse_u64(values[0]) ?? 0
+        if section == .Visual { s.visual_row = row } else { s.motion_row = row }
+        designer_say(mut s, "")
+    }
+    true
+}
+
+priv fn motion_rebase(d: DesignerDraft, saved: Option<freemix.types.LayerModulation>) -> Option<DesignerDraft> {
+    if saved == d.routes { return .Some(d.clone()) }
+    if routed_change(d.section, d.routes, d.mine) == .Ok(saved.clone()) { return .None }
+    let held = d.clone()
+    held.conflict = true
+    .Some(move held)
+}
+
+priv fn motion_route_choices(s: DesignerState) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if designer_layer(s) is .Some(l) && l.modulation is .Some(p) {
+        for i in 0..p.routes.len() {
+            out.push(("${i}", "${i + 1} · ${p.routes[i].target}"))
+        }
+    }
+    if out.len() < freemix.types.MAX_MODULATIONS { out.push(("${out.len()}", "New route")) }
+    out
+}
+
+priv fn motion_audio_choices(held: str, inputs: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [fixed_choice("program", "Program"), fixed_choice("master", "Master"), fixed_choice("monitor", "Monitor")]
+    for pair in [fixed_choice("aux1", "Aux A"), fixed_choice("aux2", "Aux B"), fixed_choice("aux3", "Aux C"),
+        fixed_choice("aux4", "Aux D"), fixed_choice("aux5", "Aux E"), fixed_choice("aux6", "Aux F"), fixed_choice("aux7", "Aux G")] {
+        out.push(pair.clone())
+    }
+    for input in inputs { out.push((input.0.clone(), input.1.clone())) }
+    if !held.is_empty() && !(out.any { pair => pair.0 == held }) {
+        let label = if held.starts_with("bus") { "Bus ${held[3..]} (missing)" } else { "Input ${held} (missing)" }
+        out.push((held.clone(), label))
+    }
+    out
+}
+
+priv fn motion_choices(s: DesignerState, inputs: [(str, str)], at: u64) -> Vec<(str, str)> {
+    match at {
+        0 => motion_route_choices(s),
+        1 => motion_targets(s),
+        2 => [fixed_choice("none", "Choose signal"), fixed_choice("level", "Level"), fixed_choice("follower", "Peak follower"),
+            fixed_choice("onset", "Onset"),
+            fixed_choice("band", "Band"), fixed_choice("bin", "Spectrum bin"), fixed_choice("sine", "Sine"), fixed_choice("triangle", "Triangle"),
+            fixed_choice("rise", "Ramp up"), fixed_choice("fall", "Ramp down"), fixed_choice("square", "Pulse"), fixed_choice("random", "Random"),
+            fixed_choice("steps", "Steps"), fixed_choice("envelope", "Envelope")].to_vec(),
+        9 => [fixed_choice("straight", "Linear"), fixed_choice("slow", "Slow"), fixed_choice("fast", "Fast"),
+            fixed_choice("inverted", "Inverted")].to_vec(),
+        12 => [fixed_choice("ms", "Milliseconds"), fixed_choice("beats", "Beats")].to_vec(),
+        16 => motion_audio_choices(designer_shown(s, .Motion)[16], inputs),
+        _ => [],
+    }
+}
+
+priv fn motion_used(v: [str], at: u64) -> bool {
+    if at == 0 || at == 4 { return true }
+    if v[4] == "on" { return false }
+    let audio = v[2] is "level" | "band" | "bin" | "onset" | "follower"
+    if at >= 16 { return audio }
+    if at == 15 { return v[2] is "band" | "bin" | "steps" | "envelope" | "random" | "square" }
+    if at >= 12 { return !audio && v[2] != "none" }
+    true
+}
+
+// Switching a source never changes another route. A period means one
+// beat or one second initially. An explicit typed value wins.
+priv fn motion_defaults(before: [str], mut v: Vec<str>) {
+    if v.len() != 19 || before.len() != v.len() || before[0] != v[0] { return }
+    if v[12] != before[12] && v[13] == before[13] { v[13] = if v[12] == "beats" { "1" } else { "1000" } }
+    if v[2] == before[2] || v[15] != before[15] { return }
+    v[15] = match v[2] {
+        "band" | "random" => "1", "bin" => "20", "steps" => "0 100 25 75", "square" => "50",
+        "envelope" => "20 50", _ => ""
+    }
+    if v[14] == before[14] { v[14] = if v[2] == "envelope" { "10" } else { "0" } }
+}
+
+priv fn motion_help(v: [str]) -> str {
+    if v[4] == "on" { return "Save to delete this route and leave the other routes unchanged." }
+    match v[2] {
+        "envelope" => "Phase sets attack. Enter hold and release as two percentages.",
+        "steps" => "Enter step percentages separated by spaces. Phase sets glide.",
+        "band" => "Enter a band from 1 (bass) to 8 (treble).",
+        "bin" => "Enter a spectrum bin from 0 to 512. Each bin spans 46.875 Hz.",
+        "square" => "Enter the pulse width as a percentage of the cycle.",
+        "random" => "The same seed produces the same sequence on every run.",
+        "level" | "onset" | "follower" => "All audio routes on this layer share its bus or input and gain.",
+        _ => "The route adds to the base value. Mute it by clearing Active.",
+    }
+}
+
+priv fn motion_effect_name(kind: u8, parameter: u8) -> str {
+    let name = freemix.types.LAYER_EFFECTS[kind.to_u64()].0
+    match name {
+        "levels" => if parameter == 0 { "Levels black" } else { "Levels white" }
+        "brightness_contrast" => if parameter == 0 { "Brightness" } else { "Contrast" }
+        "flip" => if parameter == 0 { "Flip horizontal" } else { "Flip vertical" }
+        _ => designer_effect_label(name)
+    }
+}
+
+priv fn motion_target_title(name: str, field: freemix.types.LayerControl) -> str {
+    match field {
+        .Grade(n) => kf_channel_title(.Grade(n)),
+        .MatteX(i) => "Matte X ${i + 1}", .MatteY(i) => "Matte Y ${i + 1}",
+        .Effect { slot, kind, parameter } => "${motion_effect_name(kind, parameter)} ${slot + 1}",
+        .AnchorX => "Anchor X %", .AnchorY => "Anchor Y %", .ZOrder => "Stack order",
+        .CropX => "Crop X", .CropY => "Crop Y", .MaskX => "Mask X", .MaskY => "Mask Y",
+        .EdgeSoftness => "Edge soft", .LightWrapWidth => "Wrap width",
+        _ => {
+            let plain = if name.starts_with("key_") && !(field is .KeyRed | .KeyGreen | .KeyBlue) { name[4..].clone() } else { name.clone() }
+            "${std.text.ascii_upper_str(plain[0..1].clone())}${plain[1..].clone().replace("_", " ")}"
+        },
+    }
+}
+
+priv fn motion_targets(s: DesignerState) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(l) = designer_layer(s) else { return out }
+    for (name, field) in l.motion_controls().targets() { out.push((name.clone(), motion_target_title(name, field))) }
+    if l.modulation is .Some(p) && p.visual is .Some(fx) {
+        for v in fx.values { out.push((v.target(), "${fx.key} · ${v.target()}")) }
+    }
+    out
+}

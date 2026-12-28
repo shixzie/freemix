@@ -1,0 +1,133 @@
+namespace freemix.live_replay
+
+/// Twenty named choices, one with several windows of events.
+priv fn playlist_library(mut w: Worker) needs { ReplayDesk, ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks, freemix.live_sink.Volume, std.test.Asserts }
+    fails { LiveReplayError } {
+    feed(mut w, 0, 30)
+    let ids: Vec<u32> = []
+    let range = freemix.replay.TimelineRange { start_ns: 1_000_000_000, end_ns: 1_400_000_000 }
+    for i in 1..=40u64 {
+        let _ = save_event(mut w, "Goal ${i}", range, [])?
+        ids.push(i.to_u32())
+    }
+    for i in 1..=20u32 { assert tell(mut w, lib(.AddBin { name: "Team ${i}" })) == .Done(.Done) }
+    assert tell(mut w, lib(.Place { bin: 20, from: .None, events: ids, reels: [] })) == .Done(.Done)
+    assert tell(mut w, lib(.PlaylistSpeed { event: 17, speed: .Half })) == .Done(.Done)
+    assert tell(mut w, lib(.MainAngle { event: 17, angle: wid(2) })) == .Done(.Done)
+    assert tell(mut w, lib(.Retime { event: 17, range: freemix.protocol.ReplayFrames { in_frame: 11, out_frame: 13 } })) == .Done(.Done)
+}
+
+test "replay bin playlists: twenty named bins, two independent windows, automatic advance and a paused restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        let a = wid(11)
+        let b = wid(12)
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            playlist_library(mut w)?
+            assert refused(tell(mut w, .PlaylistFromBin { input: a, bin: 21 }))
+            assert tell(mut w, .PlaylistFromBin { input: a, bin: 20 }) == .Done(.Done)
+            assert tell(mut w, .PlaylistFromBin { input: b, bin: 20 }) == .Done(.Done)
+            let before = lib_status(mut w)?
+            assert before.bins.len() == 20 && before.events[16].playlist_speed == .Some(.Half)
+            assert before.players[0].playlist.len() == 16 && before.players[0].playlist_index.is_none()
+            // Previous with no cue starts at the last event.
+            assert tell(mut w, .PlaylistPrev { input: b }) == .Done(.Done)
+            for _ in 0..16 { assert tell(mut w, .PlaylistNext { input: a }) == .Done(.Done) }
+            assert tell(mut w, .Play { input: a, speed: .Full }) == .Done(.Done)
+            for n in 1..5 { play_decks(mut w, n * FRAME) }
+            let state = status_now(mut w)?
+            let p = state.players[0]
+            assert p.playlist_bin == .Some(20) && p.playlist.len() <= 16 && p.event == .Some(17)
+            assert p.angle == .Some(wid(2)) && p.speed == .Half && p.playing && p.frame == .Some(11)
+            assert state.players[1].event == .Some(40) && !state.players[1].playing
+            let saved = saved_decks(w)
+            assert saved.a.playlist_bin == .Some(20) && saved.a.playlist.is_empty()
+            stop_worker(mut w)?
+        }
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            let state = lib_status(mut w)?
+            assert state.players[0].event == .Some(17) && !state.players[0].playing && state.players[0].playlist_bin == .Some(20)
+            assert state.events[16].playlist_speed == .Some(.Half)
+            assert tell(mut w, .PlaylistNext { input: a }) == .Done(.Done)
+            assert tell(mut w, .PlaylistPrev { input: b }) == .Done(.Done)
+            let after = status_now(mut w)?
+            assert after.players[0].event == .Some(18) && after.players[1].event == .Some(39)
+        }
+    }
+}
+
+test "replay bin playlists: edits refresh the next cue and removing a bin cannot retarget a deck" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            with_events(mut w)?
+            let input = wid(11)
+            assert tell(mut w, lib(.AddBin { name: "Goals" })) == .Done(.Done)
+            assert tell(mut w, .PlaylistFromBin { input, bin: 1 }) == .Done(.Done)
+            assert refused(tell(mut w, .PlaylistNext { input }))
+            assert tell(mut w, lib(.Place { bin: 1, from: .None, events: [3, 1, 2], reels: [] })) == .Done(.Done)
+            assert tell(mut w, .PlaylistNext { input }) == .Done(.Done)
+            assert tell(mut w, lib(.PlaylistSpeed { event: 3, speed: .Quarter })) == .Done(.Done)
+            assert tell(mut w, lib(.Take { bin: 1, events: [2], reels: [] })) == .Done(.Done)
+            assert tell(mut w, .PlaylistNext { input }) == .Done(.Done)
+            assert w.player_a.permille == 250 && cued(w.decks.a) is .Some((id, _)) && id == ev(3)
+            assert tell(mut w, lib(.PlaylistSpeed { event: 3, speed: .Full })) == .Done(.Done)
+            assert w.player_a.playlist[1].permille == 1000 && w.player_a.permille == 250
+            assert tell_reel(mut w, "/t", .Undo) == .Done(.Done)
+            assert w.player_a.playlist[1].permille == 250
+            assert tell(mut w, lib(.DeleteBin { bin: 1 })) == .Done(.Done)
+            assert tell(mut w, lib(.AddBin { name: "Goals" })) == .Done(.Done)
+            assert w.player_a.playlist_bin.is_none() && w.player_a.playlist.is_empty()
+            assert refused(tell(mut w, .PlaylistPrev { input }))
+            assert tell(mut w, .PlaylistFromBin { input, bin: 2 }) == .Done(.Done)
+            assert tell(mut w, .PlaylistSet { input, entries: [] }) == .Done(.Done)
+            assert w.player_a.playlist_bin.is_none()
+        }
+    }
+}
+
+test "replay bin playlists: reels include the whole selection or refuse it before writing any clips" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            playlist_library(mut w)?
+            let build = freemix.protocol.ReelBuild {
+                reel: 5, name: "Goals", filter: freemix.protocol.ReplayEventFilter { bin: .Some(20) }, playlist_order: .Some(true)
+            }
+            assert tell_reel(mut w, "/t", .Build { build: build.clone() }) == .Done(.Reel(freemix.replay.ReelId { value: 5 }))
+            let made = reels_now("/t")?.reels[0].spec.clone()
+            assert made.clips.len() == 40 && made.clips[39].event == 40
+            assert made.clips[16].event == 17 && made.clips[16].angle == wid(2) && made.clips[16].speed_percent == 50
+            for _ in 40..=freemix.protocol.MAX_REEL_CLIPS { assert tell(mut w, lib(.Copy { event: 1, range: .None })) is .Done(.Event(_)) }
+            build.reel = 6
+            assert refused(tell_reel(mut w, "/t", .Build { build }))
+            let kept = reels_now("/t")?
+            assert kept.reels.len() == 1 && kept.reels[0].spec == made
+            assert tell(mut w, .PlaylistFromBin { input: wid(11), bin: 20 }) == .Done(.Done)
+            assert tell(mut w, .PlaylistPrev { input: wid(11) }) == .Done(.Done)
+            assert status_now(mut w)?.players[0].event == .Some(65)
+        }
+    }
+}
+
+test "replay bin playlists: ten thousand events in a sparse bin need only one deck window" {
+    let db = freemix.replay.EventDatabase.new()
+    let folder = freemix.replay.FolderId { value: 1 }
+    let range = freemix.replay.TimelineRange { start_ns: 1_000_000_000, end_ns: 2_000_000_000 }
+    for n in 1..=20_000u64 {
+        db.events.push(freemix.replay.ReplayEvent {
+            id: ev(n), name: "Goal", timeline: range, angles: [cam(1)], preferred_angle: cam(1), tags: [], note: ""
+            folders: if n % 2 == 0 { [folder] } else { [] }
+        })
+    }
+    let pivot = bin_anchor(db, folder, .Some(ev(18_000)))
+    let items = bin_window(db, folder, pivot)
+    assert items.len() == REPLAY_MAX_PLAYLIST && items[8].event == ev(18_000)
+    assert items[7].event == ev(17_998) && items[9].event == ev(18_002)
+    assert bin_window(db, folder, db.events.len())[15].event == ev(20_000)
+    assert bin_anchor(db, folder, .Some(ev(17_999))) == 0
+}

@@ -1,0 +1,34 @@
+namespace freemix_cli_main
+
+test "scene modulation: agent makes an absolute edit and can clear it without a base value" {
+    let .Some(.Scene { edit }) = gxt_change("scenes.setModulation", "{'scene':'9','layer':'1','modulation':{'routes':[{'target':'opacity','source':'Level','amount':-250000}]}}") else { assert false; return }
+    assert edit.operation is .Layer { change: .Modulation { settings: .Some(p) }, .. } && p.routes[0].amount == -250_000
+    assert gxt_refusal("scenes.setModulation", "{'scene':'9','layer':'1','modulation':{'routes':[{'target':'opacity','source':'Level','low':1000001}]}}") == "invalid_argument"
+    let .Some(.Scene { edit: off }) = gxt_change("scenes.clearLayer", "{'scene':'9','layer':'1','property':'modulation'}") else { assert false; return }
+    assert off.operation is .Layer { change: .Modulation { settings: .None }, .. }
+}
+
+test "visual layer: agent sets an explicit control and only modulates that index" {
+    let value = "{'scene':'9','layer':'1','modulation':{'routes':[{'target':'fx.7','source':'Level'}],'visual':{'key':'light','values':[{'index':7,'millionths':345678}]}}}"
+    let .Some(.Scene { edit }) = gxt_change("scenes.setModulation", value) else { assert false; return }
+    assert edit.operation is .Layer { change: .Modulation { settings: .Some(p) }, .. } && p.visual is .Some(fx) && fx.values[0].index == 7
+    assert gxt_refusal("scenes.setModulation", std.text.replace(value, "fx.7", "fx.8")) == "invalid_argument"
+    assert gxt_refusal("scenes.setModulation", std.text.replace(value, "light", "../light")) == "invalid_argument"
+}
+
+test "layer modulation: the agent keeps canonical grade and effect addresses and refuses ambiguous indices" {
+    let data = "{'scene':'9','layer':'1','modulation':{'routes':[{'target':'effect.0.levels.0','source':'Level'},{'target':'grade_lift_blue','source':'Onset'}]}}"
+    let .Some(.Scene { edit }) = gxt_change("scenes.setModulation", data) else { assert false; return }
+    assert edit.operation is .Layer { change: .Modulation { settings: .Some(p) }, .. } &&
+        p.routes[0].target == "effect.0.levels.0" && p.routes[1].target == "grade_lift_blue"
+    for bad in ["effect.00.levels.0", "effect.0.levels.2", "matte.8.y", "grade_lift_black"] {
+        assert gxt_refusal("scenes.setModulation", std.text.replace(data, "effect.0.levels.0", bad)) == "invalid_argument"
+    }
+}
+
+test "scene modulation: agent distinguishes project bus IDs from auxiliary sends" {
+    let data = "{'scene':'9','layer':'1','modulation':{'routes':[{'target':'opacity','source':'Level'}],'audio':{'tap':{'Bus':{'bus':11}}}}}"
+    let .Some(.Scene { edit }) = gxt_change("scenes.setModulation", data) else { assert false; return }
+    assert edit.operation is .Layer { change: .Modulation { settings: .Some(p) }, .. } && p.bus() is .Some(id) && id.value == 11
+    assert gxt_refusal("scenes.setModulation", std.text.replace(data, "11", "0")) == "invalid_argument"
+}

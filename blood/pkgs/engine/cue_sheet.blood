@@ -299,6 +299,41 @@ priv fn cue_free_channel(show: ShowState) -> Result<u8, freemix.command.Rejectio
     .Ok(channel)
 }
 
+/// Resolve as each step runs. Earlier steps may have changed another
+/// control on this same layer, including inside a nested cue.
+pub fn visual_control_command(show: ShowState, p: freemix.types.VisualParameter)
+    -> Result<EngineCommand, freemix.command.Rejection> {
+    if !p.is_valid() {
+        return .Err(reject_invalid("visual", "invalid_visual_parameter", "invalid visual control or value"))
+    }
+    let scene = freemix.types.SceneId { value: p.scene }
+    let layer = freemix.types.LayerId { value: p.layer }
+    let row = require_scene_index(show, scene)?
+    let .Some(at) = show.scenes[row].layer_index(layer) else { return .Err(reject_unknown_layer(layer)) }
+    if show.scenes[row].layers[at].modulation is .Some(settings) && settings.visual is .Some(fx) && fx.key == p.key {
+        for i in 0..fx.values.len() {
+            if fx.values[i].index == p.index {
+                let edited = settings.clone()
+                let effect = fx.clone()
+                effect.values[i] = p.value()
+                edited.visual = .Some(move effect)
+                return .Ok(.EditSceneLayer { edit: SceneLayerEdit { scene, layer,
+                    change: .Modulation { settings: .Some(move edited) } } })
+            }
+        }
+    }
+    .Err(reject_conflict("visual", "visual_changed", "the layer no longer has that effect and control"))
+}
+
+/// A visual edit is the only saved-layer change in a cue. GO and fire
+/// carry no inverse of their own, so keep the ordinary layer history.
+priv fn apply_cue_step(mut show: ShowState, command: EngineCommand, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    let record = command is .EditSceneLayer { .. }
+    let _ = reduce_command(mut show, command, mut events, record)?
+    .Ok(())
+}
+
 /// Maps one saved action to its engine command, or refuses it.
 priv fn cue_saved_command(show: ShowState, action: freemix.model.CueAction, targets: Option<freemix.model.TargetBindings>,
     frame: u64, public_only: bool) -> Result<EngineCommand, freemix.command.Rejection> {
@@ -342,6 +377,7 @@ priv fn cue_saved_command(show: ShowState, action: freemix.model.CueAction, targ
         .Overlay { channel, input } => .Ok(.TakeOverlay { channel: channel.to_u8(), source: cue_bound(input, targets)? }),
         .AudioMute { input, muted } => .Ok(.SetStripMute { input: cue_bound(input, targets)?, muted }),
         .AudioGain { input, gain_millidb } => .Ok(.SetStripGain { input: cue_bound(input, targets)?, gain_millidb }),
+        .Visual { control: p } => visual_control_command(show, p),
         .Cue { list, cue } => .Ok(.CueControl { list, operation: .Go { cue: .Some(cue) }, frame, public_only }),
         .Page { .. } | .Script { .. } | .Wait { .. } | .Delay { .. } =>
             .Err(reject_unavailable("action", "action_unsupported", "this cue action has no engine command")),
@@ -395,7 +431,7 @@ priv fn cue_run_action(mut run: CueRun, list: u64, fired: freemix.automation.Fir
             return .Err(reject_conflict("cue", "conflicting_takes", "one frame can take Program only once"))
         }
     }
-    let _ = reduce_command(mut run.show, command.clone(), mut run.events, false)?
+    apply_cue_step(mut run.show, command.clone(), mut run.events)?
     run.commands.push(command)
     .Ok(())
 }
@@ -453,7 +489,7 @@ priv fn plan_cue_advance(run: CueRun, index: u64) -> Result<CuePlan, freemix.com
     let original = run.show.clone()
     let before = run.used
     let row = original.cues[index].clone()
-    let .Some(due) = freemix.automation.CueStack.due(row.state) else { return .Err(cue_stack_refusal(.NothingDue { frame: run.frame })) }
+    let .Some(due) = row.next_due() else { return .Err(cue_stack_refusal(.NothingDue { frame: run.frame })) }
     if due.0 > run.frame { return .Err(cue_stack_refusal(.NothingDue { frame: run.frame })) }
     let armed = due.1 == .Armed
     // The timer that is due brings its own restriction, not the list's other one.
@@ -612,13 +648,19 @@ priv fn cue_fresh_row(row: ShowCueList, rate: freemix.types.FrameRate) -> ShowCu
     ShowCueList { list: row.list, state: stack.initial_state(), stack, saved: .Some(saved) }
 }
 
+/// A list can have both a waiting cue and a separately armed GO. Use the
+/// stack's exact ordering for scheduling, dispatch and trigger ancestry.
+pub fn ShowCueList.next_due(row: ShowCueList) -> Option<(u64, freemix.automation.CueDue)> {
+    if row.unavailable.is_some() { return .None }
+    freemix.automation.CueStack.due(row.state)
+}
+
 /// Lists with a step due by `frame`, earliest first and each once. A second
 /// timer of the same list waits for the next frame.
 pub fn due_cue_lists(show: ShowState, frame: u64) -> Vec<u64> {
     let found: Vec<(u64, u64)> = []
     for row in show.cues {
-        if row.unavailable.is_some() { continue }
-        let .Some(due) = freemix.automation.CueStack.due(row.state) else { continue }
+        let .Some(due) = row.next_due() else { continue }
         if due.0 > frame { continue }
         found.push((due.0, row.list))
         let at = found.len() - 1
@@ -636,8 +678,7 @@ pub fn due_cue_lists(show: ShowState, frame: u64) -> Vec<u64> {
 pub fn next_cue_frame(show: ShowState) -> Option<u64> {
     let next: Option<u64> = .None
     for row in show.cues {
-        if row.unavailable.is_some() { continue }
-        let .Some(due) = freemix.automation.CueStack.due(row.state) else { continue }
+        let .Some(due) = row.next_due() else { continue }
         next = .Some(if next is .Some(n) { std.num.min(n, due.0) } else { due.0 })
     }
     next

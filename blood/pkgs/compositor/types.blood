@@ -501,6 +501,17 @@ pub enum GuideRouting { OperatorOnly, Explicit }
 @derive(Copy, Eq, Show)
 pub struct PictureKey { pub high: u64, pub low: u64 }
 
+/// How a device may avoid uploading this layer's packed RGBA8 frame.
+/// A generator describes the exact unprocessed pixels, before crop and
+/// transform. A still identifies only a candidate: compare the bytes first.
+@derive(Copy, Eq, Show)
+pub enum LayerPixels {
+    Frame
+    Still { input: u64 }
+    Solid(Rgba8)
+    Bars { frame: u64, input: u64, marker_x: u32, marker_y: u32 }
+}
+
 /// One source layer. The hot parameters are laid out as flat columns so the
 /// derived structure-of-arrays form (`LayerSpec.SoA`) stays compact.
 @derive(Copy, Eq, Show, std.SoA)
@@ -533,6 +544,7 @@ pub struct LayerSpec {
     pub scene_index: u64 = 0
     /// What the layer's frame shows, if that is known. It changes no pixel.
     pub content: Option<PictureKey> = .None
+    pub pixels: LayerPixels = .Frame
 }
 
 pub fn LayerSpec.source(slot: u64, z: i64, transform: Transform2D) -> LayerSpec {

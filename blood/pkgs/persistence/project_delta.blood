@@ -100,6 +100,14 @@ pub fn append_project(
 ) -> JournalMutation needs { std.sys.Fs } fails { PersistenceError } {
     require_bundle_root(root)?
     let change = project_delta(previous, next)?
+    append_prepared_delta(root, base_revision, key, command_id, payload, target_frame, previous, move change, outputs)?
+}
+
+/// A long offline copy can validate and prepare its exact delta before it
+/// starts. Its caller holds the writer lock and rechecks the base at commit.
+priv fn append_prepared_delta(root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64,
+    previous: freemix.model.Project, move change: ProjectDelta, outputs: Vec<str>)
+    -> JournalMutation needs { std.sys.Fs } fails { PersistenceError } {
     let scan = scan_journal(root)?
     if scan.head_sequence == 0 && !path_exists(manifest_path(root))? {
         save_project_bundle(root, previous)?
@@ -108,7 +116,7 @@ pub fn append_project(
         fail PersistenceError.InvalidRecord { detail: "journal sequence or revision exhausted" }
     }
     let mutation = accepted_mutation(scan.head_sequence + 1, base_revision, key, command_id, payload, target_frame)
-    mutation.project_delta = .Some(change)
+    mutation.project_delta = .Some(move change)
     if !outputs.is_empty() && mutation.receipt.take() is .Some(receipt) {
         receipt.outputs = outputs.clone()
         mutation.receipt = .Some(move receipt)

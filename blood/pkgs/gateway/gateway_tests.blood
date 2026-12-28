@@ -33,14 +33,40 @@ priv fn authenticate(server: http.TestServer, token: str) -> http.TestRes needs 
 priv layer MonitorFixture: http.App needs { http.App, freemix.api.TokenAuthenticator } {
     fn handle(mut req: http.Request) -> http.Response {
         let path = std.bytes.to_str(req.path()) ?? ""
-        if path == "/api/monitor/program" || path == "/api/monitor/preview" {
+        if path == "/api/monitor/program" || path == "/api/monitor/preview" || path == "/api/monitor/guides" {
             let token = req.bearer() ?? ""
             if freemix.api.TokenAuthenticator.authenticate(token) is .None { return http.Response.status(401) }
+            if path == "/api/monitor/guides" {
+                let query = std.bytes.to_str(req.query()) ?? ""
+                return http.Response.ok("layer-${query}").with_content_type("image/png")
+            }
             return http.Response.ok("frame-${path}").with_content_type("image/png")
         }
         http.App.handle(mut req)
     }
     ..
+}
+
+test "gateway: project guide controls stay local and authenticated image targets cannot be redirected" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(bindings()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
+        provide { MonitorFixture } { provide { Browser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            for path in ["/monitor/guides", "/monitor/room-guides"] { assert server.get(path).status == 401 }
+            let viewer = extract(authenticate(server, "read-only"), COOKIE)
+            let before = freemix.ingress.Authority.snapshot()?
+            for path in ["/operator", "/status"] {
+                let html = server.call(get("${path}?lang=es", viewer)).body_text()?
+                assert html.contains("aria-label='Guías del proyecto'") && html.contains("Las salidas no cambian.")
+                assert std.text.count(html, "class='monitor-frame'") == 2 && !html.contains("value='cut'")
+            }
+            assert !server.call(get("/tally", viewer)).body_text()?.contains("id='project-guides'")
+            assert server.call(get("/monitor/guides?room=1&input=2", viewer)).body_text()? == "layer-"
+            assert server.call(get("/monitor/room-guides?room=0", viewer)).body_text()? == "layer-room=1"
+            assert server.call(get("/api/monitor/guides", viewer)).status == 401
+            assert freemix.ingress.Authority.snapshot()? == before
+        } } }
+    }
 }
 
 priv fn bindings() -> Vec<freemix.api.TokenBinding> {

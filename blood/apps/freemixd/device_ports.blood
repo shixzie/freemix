@@ -26,6 +26,8 @@ priv struct DeviceInputPort {
     status: FeedStatus
     /// Due by show tick, since a device can be slower than the show.
     pending: Vec<DelayedPicture> = []
+    flushes: u64 = 0
+    delivered: Option<freemix.record.CaptureMark> = .None
     /// Memory of the last picture that was replaced, on its way back to the reader.
     freed: Vec<u8> = []
     delay: u64 = 0
@@ -65,6 +67,7 @@ pub struct DevicePortReport {
     pub gaps: u64 = 0
     /// Ticks the connector could not take because they did not fit its grant.
     pub refused: u64 = 0
+    @std.Json(omit_empty: true) pub source_timecode: Option<freemix.record.SourceTimecode> = .None
 }
 
 priv fn device_input_port(p: freemix.model.Project, show: freemix.engine.ShowState,
@@ -85,10 +88,10 @@ priv fn device_input_port(p: freemix.model.Project, show: freemix.engine.ShowSta
 }
 
 priv fn device_output_port(p: freemix.model.Project, show: freemix.engine.ShowState,
-    config: freemix.daemon_arguments.DaemonConfig, id: u64, source: DevicePortSource, c: freemix.io.BridgeConfig)
+    config: freemix.daemon_arguments.DaemonConfig, id: u64, source: DevicePortSource, c: freemix.io.BridgeConfig, texture: bool)
     -> DeviceOutputPort fails { MediaError } {
     let port = DeviceOutputPort { id, source }
-    if (source is .Graphic(_)) != (c.alpha != .Opaque) {
+    if !(texture && c.alpha == .Straight) && (source is .Graphic(_)) != (c.alpha != .Opaque) {
         fail bridge_error(true, id, "graphic:ID and an alpha setting need each other")
     }
     match source {
@@ -113,22 +116,17 @@ priv fn device_output_port(p: freemix.model.Project, show: freemix.engine.ShowSt
 priv fn plan_device_ports(grants: freemix.devices.BridgeGrants, show: freemix.engine.ShowState, p: freemix.model.Project,
     config: freemix.daemon_arguments.DaemonConfig) -> (DevicePorts, freemix.devices.BridgeGrants) fails { MediaError } {
     let desk = DevicePorts {}
-    let plain = freemix.devices.BridgeGrants { adapters: grants.adapters.clone() }
-    for g in grants.grants {
-        let settings = g.settings.clone()
+    let plain = grants.clone()
+    for g in mut plain.grants {
         match g.target {
             .Input(n) => desk.inputs.push(device_input_port(p, show, config, n)?),
             .Output(n) => {
                 let .Some((own, source)) = split_port_source(g.settings) else { fail bridge_error(true, n, "invalid settings") }
                 let c = freemix.io.bridge_config(own) catch { _ => fail bridge_error(true, n, "invalid settings") }
-                desk.outputs.push(device_output_port(p, show, config, n, source, c)?)
-                settings = move own
+                desk.outputs.push(device_output_port(p, show, config, n, source, c, freemix.io.texture_bridge(g.device).is_some())?)
+                g.settings = move own
             },
         }
-        plain.grants.push(freemix.devices.BridgeGrant {
-            target: g.target, adapter: g.adapter.clone(), device: g.device.clone(), connector: g.connector.clone(),
-            settings: move settings,
-        })
     }
     (move desk, move plain)
 }
@@ -137,7 +135,7 @@ priv fn plan_device_ports(grants: freemix.devices.BridgeGrants, show: freemix.en
 priv fn prepare_device_ports(grants: freemix.devices.BridgeGrants, show: freemix.engine.ShowState, p: freemix.model.Project,
     config: freemix.daemon_arguments.DaemonConfig, mut frames: Vec<freemix.render.SourceFrame>)
     -> DevicePorts needs { std.sys.Fs } fails { MediaError } {
-    if grants.grants.is_empty() && grants.adapters.is_empty() { return DevicePorts {} }
+    if grants.is_empty() { return DevicePorts {} }
     let (desk, plain) = plan_device_ports(grants, show, p, config)?
     desk.bridge = open_device_bridge(plain, show.frame_rate)?
     for port in desk.inputs { put_picture(mut frames, port.ticket.input.value, camera_pixel(p.settings.video, 0x000000FF)) }
@@ -252,6 +250,10 @@ priv fn port_deliver(mut port: DeviceInputPort, mut frames: Vec<freemix.render.S
 priv fn port_health(mut port: DeviceInputPort, b: DeviceBridge, live: bool) {
     let .Some(i) = lane_index(b, false, port.ticket.input.value) else { return }
     let l = b.lanes[i]
+    if port.flushes != l.flushes {
+        port.pending.clear()
+        port.flushes = l.flushes
+    }
     let report = port.status.capture.take() ?? CaptureReport { signal: "starting" }
     if port.live && !live { report.losses += 1 }
     if !port.live && live && report.frames > 0 { report.recoveries += 1 }
@@ -273,6 +275,31 @@ priv fn port_health(mut port: DeviceInputPort, b: DeviceBridge, live: bool) {
     port.status.capture = .Some(move report)
 }
 
+/// Consume the capture label after both kinds of delay, before any picture
+/// can be held or reused as a drawing on a later tick. The clear is deliberate
+/// even on ticks with no new picture.
+priv fn device_picture_marks(mut desk: DevicePorts, mut frames: Vec<freemix.render.SourceFrame>) {
+    for port in mut desk.inputs {
+        port.delivered = .None
+        if port.gone { continue }
+        for slot in mut frames {
+            if slot.input != port.ticket.input.value { continue }
+            port.delivered = freemix.record.capture_mark(slot.frame)
+            slot.frame.capture_timecode = .None
+        }
+    }
+}
+
+priv fn device_label(desk: DevicePorts, status: DeviceBridgeStatus) -> Option<freemix.record.SourceTimecode> {
+    if !status.signal { return .None }
+    let .Some(i) = lane_index(desk.bridge, false, status.id) else { return .None }
+    for port in desk.inputs {
+        if port.ticket.input.value != status.id || port.gone || port.flushes != desk.bridge.lanes[i].flushes { continue }
+        if port.delivered is .Some(mark) { return mark.source_timecode() }
+    }
+    .None
+}
+
 /// Reads every granted device once and adds its picture and sound to the
 /// tick's. Aliases read both like any other source's. Call it once per media
 /// tick, before blocks the mixer would refuse are dropped.
@@ -286,7 +313,7 @@ priv fn device_ports_tick(mut desk: DevicePorts, show: freemix.engine.ShowState,
         let .Some(i) = show.input_index(id) else { continue }
         // A held input keeps its device open. What arrives is thrown away, so
         // a resume starts with the present.
-        let got = pull_device_input(mut desk.bridge, id.value, p.settings.video, samples)
+        let got = pull_device_input(mut desk.bridge, id.value, samples)
         port_health(mut port, desk.bridge, got.live)
         if !freemix.live_video.acquisition_needed(show, id) {
             port.pending.clear()
@@ -333,9 +360,8 @@ priv fn port_black(c: freemix.io.BridgeConfig, p: freemix.model.Project, tick: u
     f.dims = freemix.types.VideoDimensions { width: c.mode.width, height: c.mode.height }
     f.pixel = .Rgba8
     f.rate = c.mode.rate
-    let data: Vec<u8> = Vec.filled(c.mode.width * c.mode.height * 4, 0u8)
-    let i = 3u64
-    while i < data.len() { data[i] = 255; i += 4 }
+    // Zero is also the missing key. An opaque lane sets alpha when it packs its own bytes.
+    let data: Vec<u8> = Vec.zeroed_u8(c.mode.width * c.mode.height * 4)
     PortPicture { fill: freemix.types.RawVideo {
         data: move data, format: f, pts_ns: c.mode.rate.pts_ns(tick), duration_ns: c.mode.rate.frame_ns(),
     } }
@@ -411,14 +437,15 @@ priv fn begin_port_tick(mut desk: DevicePorts, show: freemix.engine.ShowState) -
 }
 
 /// The show's own route whose picture this connector can take as it is: the
-/// canvas size, opaque, and running now. A graphic, a key or another size
+/// canvas size and running now. A graphic, a separate key or another size
 /// needs a drawing of its own.
 priv fn port_route(desk: DevicePorts, i: u64, p: freemix.model.Project) -> Option<PictureRoute> {
     let port = desk.outputs[i]
     let .Some(k) = lane_index(desk.bridge, true, port.id) else { return .None }
     let c = desk.bridge.lanes[k].config
     let d = p.settings.video.dims
-    if port.gone || desk.bridge.lanes[k].stage != .Running || c.alpha != .Opaque ||
+    if port.gone || desk.bridge.lanes[k].stage != .Running ||
+        (c.alpha != .Opaque && !(desk.bridge.lanes[k].texture.is_some() && c.alpha == .Straight)) ||
         c.mode.width != d.width || c.mode.height != d.height { return .None }
     match port.source {
         .Program => .Some(.Bus(.Program)),
@@ -434,12 +461,13 @@ priv fn offer_shared_ports(mut desk: DevicePorts, route: PictureRoute,
     show: freemix.engine.ShowState, p: freemix.model.Project, now_ms: u64) {
     let tick = show.current_frame
     let black: Option<PortPicture> = .None
-    let sound: Option<Vec<f32>> = .None
+    let master: Vec<f32> = []
+    let mixed = false
     for i in 0..desk.outputs.len() {
         if port_route(desk, i, p) != .Some(route) { continue }
         let id = desk.outputs[i].id
         let .Some(c) = device_output_config(desk.bridge, id) else { continue }
-        let master = sound.take() ?? port_sound(mixer, desk.outputs[i].source)
+        if !mixed && c.channels > 0 { master = port_sound(mixer, desk.outputs[i].source); mixed = true }
         // From here on the show's own rasters serve this connector.
         desk.outputs[i].rasters = .None
         let offer: DeviceOffer = match drawn {
@@ -460,7 +488,6 @@ priv fn offer_shared_ports(mut desk: DevicePorts, route: PictureRoute,
             .Queued => if drawn.is_err() { desk.outputs[i].gaps += 1 },
             _ => (),
         }
-        sound = .Some(move master)
     }
 }
 
@@ -489,7 +516,8 @@ priv fn draw_device_ports(mut desk: DevicePorts, mut video: freemix.live_video.C
         let source = desk.outputs[i].source
         let picture = port_draw(mut desk.outputs[i], mut video, show, p, mut frames, c)
         let fault = desk.outputs[i].fault.clone()
-        let master = port_sound(mixer, source)
+        let master: Vec<f32> = []
+        let mixed = false
         for j in i..count {
             if sent[j] || desk.outputs[j].source != source { continue }
             let id = desk.outputs[j].id
@@ -497,7 +525,8 @@ priv fn draw_device_ports(mut desk: DevicePorts, mut video: freemix.live_video.C
             if other.mode != c.mode || other.alpha != c.alpha { continue }
             sent[j] = true
             desk.outputs[j].fault = fault.clone()
-            match port_offer(mut desk.bridge, id, tick, picture, c.alpha != .Opaque, master, now_ms) {
+            if !mixed && other.channels > 0 { master = port_sound(mixer, source); mixed = true }
+            match port_offer(mut desk.bridge, id, tick, picture, source is .Graphic(_), master, now_ms) {
                 .Refused => desk.outputs[j].refused += 1,
                 .Queued => if fault.is_some() { desk.outputs[j].gaps += 1 },
                 _ => (),
@@ -557,7 +586,7 @@ priv fn describe_device_ports(desk: DevicePorts) -> Vec<DevicePortReport> {
             }
         } else if (desk.inputs.any { port => port.gone && port.ticket.input.value == status.id }) {
             row.source_fault = .Some("input_ended")
-        }
+        } else { row.source_timecode = device_label(desk, status) }
         out.push(move row)
     }
     out

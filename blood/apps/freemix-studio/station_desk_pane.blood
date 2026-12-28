@@ -47,6 +47,7 @@ priv fn build_station_pane(root: Ref, picks: Ref) -> StationPane needs { OutputK
     for i in 0..freemix.ui.STATION_ROWS { rows.push(text_line(root, 20.0, 294.0 + i.to_f64() * 19.0, 640.0)) }
     plugin_desk_button(mut b, root, picks, ST_EARLIER, 15.0, 488.0, 190.0)
     plugin_desk_button(mut b, root, picks, ST_LATER, 205.0, 488.0, 170.0)
+    plugin_desk_button(mut b, root, picks, ST_NOTIFY, 384.0, 488.0, 280.0)
     let path = input_field(root, "/path/support.zip", "New zip file for the support bundle. / Archivo zip nuevo para el paquete de soporte.", 20.0, 530.0, 420.0)
     plugin_desk_button(mut b, root, picks, ST_BUNDLE, 446.0, 527.0, 218.0)
     plugin_desk_button(mut b, root, picks, ST_ADDRESSES, 446.0, 556.0, 218.0)
@@ -108,9 +109,10 @@ priv fn paint_station(mut p: StationPane, m: StationMount) needs { OutputKit, St
     tool_line(mut p.bundle, bundle.pick(p.lang))
     for i in 0..p.buttons.len() {
         let tag = p.buttons[i].tag
-        let free = if station_act(tag) is .Some(act) { freemix.ui.station_off(m.state, m.data, act).en.is_empty() } else { true }
+        let free = if tag == ST_NOTIFY { station_notice_blocked(m).en.is_empty() }
+            else if station_act(tag) is .Some(act) { freemix.ui.station_off(m.state, m.data, act).en.is_empty() } else { true }
         OutputKit.enable(p.buttons[i].view, free)
-        let (title, help) = station_words(tag)
+        let (title, help) = if tag == ST_NOTIFY { station_notice_words(m.notices) } else { station_words(tag) }
         let said = "${title.pick(p.lang)}. ${help.pick(p.lang)}"
         if p.buttons[i].said == said { continue }
         p.buttons[i].said = said.clone()
@@ -121,10 +123,11 @@ priv fn paint_station(mut p: StationPane, m: StationMount) needs { OutputKit, St
     tool_line(mut p.note, m.state.note.pick(p.lang))
 }
 
-priv fn station_turn(mut p: StationPane, mut m: StationMount, shown: bool, now_ms: u64,
+priv fn station_turn(mut p: StationPane, mut m: StationMount, read: StationRead, now_ms: u64,
     jobs: std.sync.Channel<StationJob>, frames: std.sync.Channel<StationFrame>) needs { OutputKit, StudioWords } {
+    let shown = read == .Full
     if shown && p.named.is_some() { station_collect(p, mut m.state) }
-    station_mount_pull(mut m, shown, now_ms, jobs, frames)
+    station_mount_pull(mut m, read, now_ms, jobs, frames)
     if shown { paint_station(mut p, m) }
 }
 

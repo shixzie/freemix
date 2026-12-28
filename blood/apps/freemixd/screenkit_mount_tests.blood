@@ -162,6 +162,8 @@ test "screenkit routing: startup binds one window and the show ends with its own
             assert starts.len() == 1 && starts[0].sound && !starts[0].cursor
             assert starts[0].target is .Window { window } && window.id == 7
             assert frames.len() == 1 && frames[0].frame.data[0] == 82 && screen_statuses(host)[0].state == "playing"
+            for _ in 0..6 { screen_tick(mut host, show, 800, mut frames, mut audio) }
+            assert host.tracks[0].pace.without == 0
 
             // The same window ID under a later process.
             desk.windows[0].app.started = 9000
@@ -173,6 +175,7 @@ test "screenkit routing: startup binds one window and the show ends with its own
             }
             let status = screen_statuses(host)[0].clone()
             assert frames.is_empty() && status.state == "failed" && status.fault == .Some("target_gone")
+            assert host.tracks[0].pace.without > 0
             assert MacDesks.starts().len() == 1 && MacDesks.stops() == 1
 
             let .Some(next) = screenkit_pack(.Window { window: desk.windows[0].clone() }) else { assert false; return }

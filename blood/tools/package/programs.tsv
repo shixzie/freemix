@@ -11,6 +11,7 @@ freemix-verify	freemix_verify.main	yes	yes
 freemix-studio	freemix_studio_main.main	-	yes
 freemix-surface-streamdeck	freemix_surface_streamdeck.main	yes	-
 freemix-adapter-uvc	freemix_adapter_uvc.main	yes	-
+freemix-adapter-syphon	freemix_adapter_syphon.main	-	yes
 freemix-adapter-decklink	freemix_adapter_decklink.main	yes	-
 freemix-adapter-aja	freemix_adapter_aja.main	-	-
 freemix-adapter-bluefish	freemix_adapter_bluefish.main	-	-

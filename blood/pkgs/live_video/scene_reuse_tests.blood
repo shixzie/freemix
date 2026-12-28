@@ -180,22 +180,22 @@ test "precompose: a camera that moves costs no copies" {
 
 test "precompose: sizes and buses share the budget, and marks that go take their pictures along" {
     let r = sr_rig()?
-    let one = W * H * 4
+    let one = freemix.types.PixelFormat.Rgba8.frame_bytes(r.project.settings.video.dims)
     for _ in 0..3 {
         let _ = sr_next(mut r)?
         r.show.current_frame -= 1
         let _ = sr_next(mut r, .Scene(SR_SCENE), 32, 16)?
     }
     let s = sr_status(r)
-    // The alias and its camera are one source each time it is read.
-    assert s.kept == 2 && s.bytes == one * 7 + one / 4 && s.limit_bytes == 134_217_728 && s.refused == 0
-    r.show.scene_flatten.clear()
-    let _ = sr_next(mut r)?
-    assert sr_status(r).bytes == 0
+    // Per size the camera and alias share a copy, and the key has its own.
+    assert s.kept == 2 && s.bytes == one * 5 + one / 4 && s.limit_bytes == 134_217_728 && s.refused == 0
+    r.show = vs_step(r.show, .SetSceneFlatten { scene: SR_SCENE, mode: .Auto })
+    assert !sr_next(mut r, .Input(vid(2)))?
+    assert sr_status(r).kept == 0 && sr_status(r).bytes == 0 && r.cache.standing_scenes(r.show.current_frame).is_empty()
 
     // Too little room: drawn every time, and tried rarely.
     let r = sr_rig()?
-    r.cache.scenes.limit = one * 3
+    r.cache.scenes.limit = one * 3 - 1
     for _ in 0..100 { assert !sr_next(mut r)? }
     let s = sr_status(r)
     assert s.kept == 0 && s.bytes == 0 && s.refused == 2 && s.drawn == 100
@@ -208,6 +208,30 @@ test "precompose: sizes and buses share the budget, and marks that go take their
     assert sr_status(r).kept == 0
     r.cache.scenes.limit = 0
     for _ in 0..5 { assert !sr_next(mut r)? }
+}
+
+test "precompose: one copy per provider survives a reordered feed and releases on undo and redo" {
+    let r = sr_rig()?
+    let one = freemix.types.PixelFormat.Rgba8.frame_bytes(r.project.settings.video.dims)
+    r.cache.scenes.limit = one * 3
+    assert sr_settle(mut r)? == 2 && sr_status(r).bytes == one * 3 && sr_status(r).refused == 0
+    r.sources.reverse()
+    assert sr_next(mut r)?
+    // A changed byte deep in the camera or the key must still cause a redraw.
+    for camera in 0..r.sources.len() {
+        let index = r.sources[camera].frame.data.len() - 1
+        r.sources[camera].frame.data[index] = r.sources[camera].frame.data[index] ^ 128
+        assert !sr_next(mut r)? && sr_status(r).bytes == 0
+        assert sr_settle(mut r)? < 3 && sr_status(r).bytes == one * 3
+    }
+    r.show = vs_step(r.show, .SetSceneFlatten { scene: SR_SCENE, mode: .Auto })
+    assert !sr_next(mut r)? && sr_status(r).bytes == 0
+    r.sources.reverse()
+    sr_change(mut r, 0, 77)?
+    r.show = vs_step(r.show, .Undo { expected_edit: .None })
+    assert sr_settle(mut r)? == 2 && sr_status(r).bytes == one * 3
+    r.show = vs_step(r.show, .Redo { expected_edit: .None })
+    assert !sr_next(mut r)? && sr_status(r).bytes == 0 && sr_status(r).kept == 0
 }
 
 test "precompose: a virtual set stands still with its camera" {

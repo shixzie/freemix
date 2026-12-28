@@ -296,7 +296,7 @@ priv fn deck_replay(verb: str, words: Vec<str>, options: DeckOptions) -> RemoteA
         "prev" => .PlaylistPrev { input: deck_input(words, 0, "Replay input ID")? },
         "playlist" => {
             let input = deck_input(words, 0, "Replay input ID")?
-            match require_arg(words, 1, "playlist set, clear or list")? {
+            match require_arg(words, 1, "playlist set, clear, list or bin")? {
                 "clear" => {
                     count = 2
                     .PlaylistSet { input, entries: [] }
@@ -304,6 +304,10 @@ priv fn deck_replay(verb: str, words: Vec<str>, options: DeckOptions) -> RemoteA
                 "list" => {
                     count = 3
                     .PlaylistFromList { input, list: deck_u32(words, 2, "event list ID")? }
+                }
+                "bin" => {
+                    count = 3
+                    .PlaylistFromBin { input, bin: deck_u32(words, 2, "bin ID")? }
                 }
                 "set" => {
                     count = words.len()
@@ -314,7 +318,7 @@ priv fn deck_replay(verb: str, words: Vec<str>, options: DeckOptions) -> RemoteA
                     }
                     .PlaylistSet { input, entries }
                 }
-                _ => fail remote_usage("playlist needs set, clear or list"),
+                _ => fail remote_usage("playlist needs set, clear, list or bin"),
             }
         }
         "link" => {
@@ -500,7 +504,8 @@ priv fn remote_deck_help() -> str {
     out.push("  R replay bin place <BIN> [events=ID,...] [reels=ID,...] [from=BIN] | take <BIN> [events=ID,...] [reels=ID,...]\n")
     out.push("  R replay cue <INPUT> <EVENT> [--angle INPUT] | angle <INPUT> <ANGLE>\n")
     out.push("  R replay play <INPUT> [--speed 25|50|75|100] | pause <INPUT> | step <INPUT> <FRAMES>\n")
-    out.push("  R replay playlist <INPUT> set <EVENT[:ANGLE][@SPEED]>... | clear | list <LIST>\n")
+    out.push("  R replay playlist <INPUT> set <EVENT[:ANGLE][@SPEED]>... | clear | list <LIST> | bin <BIN>\n")
+    out.push("  R replay playlist-speed <EVENT> <25|50|75|100>    speed in named bins\n")
     out.push("  R replay next <INPUT> | prev <INPUT>\n")
     out.push("  R replay link <INPUT> <OTHER> | unlink <INPUT>\n")
     out.push("  R replay live <INPUT> on|off      Show live video, or go back to the cued event.\n")
@@ -509,6 +514,7 @@ priv fn remote_deck_help() -> str {
     out.push("  R reel create <NAME> <CLIP>... | replace <REEL> <NAME> <CLIP>... | delete <REEL>\n")
     out.push("  R reel clip <REEL> <id:N|at:N> move <TO> | remove | set <CLIP>\n")
     out.push("  R reel build <NAME> [FILTER...] [play=INPUT] [speed=25|50|75|100] [dissolve=F]\n")
+    out.push("  R reel build <NAME> bin=<BIN> playlist    preserve event order, main angles and speeds\n")
     out.push("  R reel music <REEL> off | </music/FILE> [level=0-100] [duck=0-100] [in-ms=N] [out-ms=N] [fade-in-ms=N] [fade-out-ms=N] [repeat]\n")
     out.push("  R reel undo | redo                Take back the last change of reels, tags, marks, bins or event names, or a deletion.\n")
     out.push("  R reel export <REEL> </exports/FILE.mp4|.mkv> [--job N] [--wait [--seconds N]]\n")

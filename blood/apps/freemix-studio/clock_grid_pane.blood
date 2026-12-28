@@ -1,0 +1,88 @@
+namespace freemix_studio_main
+
+priv struct GridPane {
+    summary: TextLine
+    quantum: Picker<Option<freemix.types.BeatQuantum>>
+    fader: Ref
+    buttons: Vec<ClockPageButton>
+    entry: Ref
+    shown: str = ""
+    tip: TextLine
+    last: TextLine
+    visible: Option<bool> = .None
+    lang: Option<freemix.ui.GuideLanguage> = .None
+}
+
+priv fn build_clock_grid(root: Ref, picks: Ref) -> GridPane needs { OutputKit, StudioWords } {
+    let b: Vec<ClockPageButton> = []
+    let summary = text_line(root, 20.0, 96.0, 286.0, true)
+    let quantum = picker<Option<freemix.types.BeatQuantum>>(root, "", "", 310.0, 92.0, 130.0)
+    let fader = OutputKit.slider(OutputKit.slider_class(), 0.0, 0.0, 255.0, picks, select_name("addObject:"))
+    OutputKit.set_tag(fader, CK_GRID_FADER)
+    OutputKit.frame(fader, spot(450.0, 94.0, 210.0, 23.0))
+    // One final position per drag, through the same receipt as a pad.
+    OutputKit.continuous(fader, false)
+    OutputKit.add(root, fader)
+    for i in 0..8i64 { clock_page_button(mut b, root, picks, CK_GRID_COLUMN + i, 15.0 + i.to_f64() * 81.0, 120.0, 81.0) }
+    for j in 0..4u64 {
+        for i in 0..8i64 {
+            clock_page_button(mut b, root, picks, CK_PAD_ROWS[j] + i, 15.0 + i.to_f64() * 81.0, 148.0 + j.to_f64() * 29.0, 81.0)
+        }
+    }
+    let entry = input_field(root, "", "bind 1 2 7 trigger=hold", 20.0, 270.0, 532.0)
+    clock_page_button(mut b, root, picks, CK_GRID_APPLY, 558.0, 267.0, 106.0)
+    let tip = text_line(root, 20.0, 300.0, 640.0)
+    let last = text_line(root, 20.0, 323.0, 640.0)
+    GridPane { summary, quantum, fader, buttons: move b, entry, tip, last }
+}
+
+priv fn collect_grid(mut p: GridPane, mut s: ClockPageState) needs { OutputKit } {
+    if p.visible != .Some(true) || s.sheet != .Grid { return }
+    if clock_entry_change(p.entry, mut p.shown) is .Some(value) {
+        s.grid_text = move value
+        clock_page_calm(mut s)
+    }
+    if selected(p.quantum) is .Some(quantum) { s.grid_quantum = quantum }
+}
+
+priv fn grid_language(mut p: GridPane, lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
+    if p.lang == .Some(lang) { return }
+    p.lang = .Some(lang)
+    let choices: Vec<(Option<freemix.types.BeatQuantum>, str)> = [
+        (.None, freemix.ui.guide_text("Now", "Ahora").pick(lang)),
+        (.Some(.Beat), freemix.ui.guide_text("Beat", "Pulso").pick(lang)),
+        (.Some(.Bar), freemix.ui.guide_text("Bar", "Compás").pick(lang)),
+        (.Some(.Phrase), freemix.ui.guide_text("Phrase", "Frase").pick(lang)),
+    ]
+    fill_picker(mut p.quantum, choices)
+    let timing = freemix.ui.guide_text("When to launch pads and columns", "Cuándo lanzar clips y columnas").pick(lang)
+    OutputKit.tip(p.quantum.view, words(timing))
+    OutputKit.speak(p.quantum.view, words(timing))
+    OutputKit.speak(p.fader, words(grid_title(ClockPageState {}, CK_GRID_FADER).pick(lang)))
+    OutputKit.tip(p.fader, words(grid_help(CK_GRID_FADER).pick(lang)))
+    OutputKit.speak(p.entry, words(freemix.ui.guide_text("Grid command", "Comando de la cuadrícula").pick(lang)))
+    OutputKit.tip(p.entry, words(std.text.join([freemix.routing.CLIP_GRID_USAGE, freemix.routing.CLIP_MIX_USAGE, freemix.routing.CLIP_PLAY_USAGE], "\n")))
+}
+
+priv fn paint_clock_grid(mut p: GridPane, s: ClockPageState, data: ClockPageData, lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
+    let visible = s.sheet == .Grid
+    if p.visible != .Some(visible) {
+        p.visible = .Some(visible)
+        for view in [p.summary.view, p.quantum.view, p.fader, p.entry, p.tip.view, p.last.view] { OutputKit.hide(view, !visible) }
+        for b in p.buttons { OutputKit.hide(b.view, !visible) }
+    }
+    if !visible { return }
+    grid_language(mut p, lang)
+    if selected(p.quantum) != .Some(s.grid_quantum) { pick_value(p.quantum, s.grid_quantum) }
+    put(mut p.summary, grid_readout(s).pick(lang))
+    put(mut p.tip, grid_tip(s).pick(lang))
+    put(mut p.last, clock_launch_readout(s).pick(lang))
+    put_field(p.entry, s.grid_text)
+    p.shown = exact_text(p.entry)
+    OutputKit.enable(p.entry, clock_page_edits(s.role) || clock_page_runs(s.role))
+    let n: i64 = 0
+    if s.picture is .Some(pic) && pic.clip_grid is .Some(status) { n = status.position.to_i64() }
+    if OutputKit.integer(p.fader) != n { OutputKit.set_integer(p.fader, n) }
+    OutputKit.enable(p.fader, clock_page_enabled(s, data, CK_GRID_FADER))
+    paint_clock_buttons(mut p.buttons, lang, s, data)
+}

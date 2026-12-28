@@ -9,6 +9,14 @@ pub struct MonitorFrame {
     pub png: Vec<u8>
 }
 
+/// Only the data needed for an operator overlay. Rendering happens after
+/// releasing the authority lock, without reading a camera or the media cache.
+pub struct MonitorGuides {
+    pub revision: u64
+    pub canvas: freemix.types.VideoDimensions
+    pub selection: freemix.model.SafeAreaGuideSelection
+}
+
 @derive(Copy, Show, std.Json)
 pub struct InputMeter {
     pub input: u64
@@ -40,7 +48,11 @@ pub struct AudioStatus {
 }
 
 pub struct MediaState {
+    grid_output: Option<u64> = .None
+    grid_fault: Option<u64> = .None
     video: freemix.live_video.Cache
+    motion: freemix.live_video.ModulationRack = freemix.live_video.ModulationRack.new()
+    visuals: VisualRack = VisualRack {}
     /// What the parts of the show cost to draw; looked at once a second.
     costs: Vec<freemix.daemon_statistics.PictureCost> = []
     /// When the first outputs were served.
@@ -95,6 +107,8 @@ pub struct MediaState {
     browser: BrowserDesk = BrowserDesk {}
     delays: LiveDelayDesk = LiveDelayDesk {}
     timecode: TimecodeDesk = TimecodeDesk {}
+    tempo_sender: freemix.tempo.MidiSender = freemix.tempo.MidiSender.new()
+    beat_movie: Option<freemix.engine.MovieAhead> = .None
     delay_movie: Option<freemix.live_sink.SinkSpec> = .None
     ptz_granted: bool = false
     destinations: Vec<Destination> = []
@@ -107,6 +121,8 @@ pub struct MediaState {
     saved_displays: Vec<freemix.model.DisplayOutputEntry> = []
     signals: Vec<freemix.protocol.DisplaySignalStatus> = []
     displays: Vec<ScreenStatus> = []
+    lighting: LightingTap = LightingTap {}
+    texture: TextureRack = TextureRack {}
     delivery: Delivery = Delivery {}
     disk: DiskWatch = DiskWatch {}
     iso: IsoDesk = IsoDesk {}
@@ -132,9 +148,12 @@ priv fn new_media() -> MediaState {
 // generation of the project without retaining a second project tree.
 priv fn update_media(
     media: std.sync.Mutex<MediaState>, show: freemix.engine.ShowState, project: freemix.model.Project,
-    now_ms: u64,
+    now_ms: u64, revision: u64 = 0, beat_movie: Option<freemix.engine.MovieAhead> = .None,
 ) -> Vec<MediaStep> needs { MediaDriver } {
     media.with { mut live =>
+        live.beat_movie = beat_movie
+        reconcile_visuals(mut live.visuals, show, revision)
+        live.motion.reconcile(show, revision, live.visuals.active)
         live.video.reconcile_holds(show, project, live.frames)
         MediaDriver.advance(mut live, show, project, now_ms)
     }
@@ -227,6 +246,7 @@ priv fn render_audio(
         },
         error => fail error,
     }
+    observe_motion(mut live.motion, mixer, show.current_frame, report.first_sample)
     timecode_stamp(live.timecode, mut mixer)
     let status = live.meters
     status.frames = report.frames
@@ -280,6 +300,18 @@ priv fn advance_media(mut live: MediaState, show: freemix.engine.ShowState, proj
             samples_processed: live.meters.samples_processed, error: .Some(std.text.show(error)),
         }
     }
+    // An audio error invalidates this tick's meters. Free modulation and
+    // the transport keep following the frame clock.
+    live.motion.publish(show, mut live.video)
+    if show.clip_grid.is_some() || live.grid_output.is_some() { publish_grid(mut live, show, project) }
+}
+
+priv fn observe_motion(mut motion: freemix.live_video.ModulationRack, mixer: freemix.live_audio.LiveAudio, tick: u64, first: u64) {
+    for i in 0..motion.signals().len() {
+        let selection = motion.signals()[i]
+        if mixer.signal(selection.tap) is .Some(samples) { motion.observe(i, tick, first, samples) }
+        else { motion.observe(i, tick, first, []) }
+    }
 }
 
 priv fn monitor_image(bus: freemix.live_video.Bus) -> http.Response needs { DaemonMaintenance } {
@@ -296,12 +328,26 @@ priv fn monitor_image(bus: freemix.live_video.Bus) -> http.Response needs { Daem
     }
 }
 
-/// Browser sessions redispatch only the two monitor images through this
+priv const GUIDES_PATH: str = "/api/monitor/guides"
+priv const MONITOR_PATHS: [str; 7] = ["/api/monitor/program", "/api/monitor/preview", "/api/audio/meters",
+    "/api/media/status", ROOM_PATH, INTERCOM_PATH, GUIDES_PATH]
+
+priv fn guide_image(room: bool) -> http.Response needs { DaemonMaintenance } {
+    let guides = DaemonMaintenance.monitor_guides()
+    let cell: Option<freemix.types.VideoDimensions> = if room {
+        .Some(freemix.types.VideoDimensions { width: freemix.gateway.ROOM_SHEET_WIDTH / 2, height: freemix.gateway.ROOM_BIG_HEIGHT })
+    } else { .None }
+    let .Ok(png) = (try freemix.live_video.monitor_guide_png(guides.selection, guides.canvas, cell))
+        else { return http.Response.text(503, "Monitor guides unavailable") }
+    http.Response.bytes(200, move png).with_content_type("image/png").with_header("X-FreeMix-Revision", "${guides.revision}")
+}
+
+/// Browser sessions redispatch only fixed monitor targets through this
 /// bearer boundary. Studio accesses them and the meters directly.
 priv layer MonitorRoutes: http.App needs { http.App, DaemonMaintenance, freemix.api.TokenAuthenticator, RoomPictures, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
-        for path in ["/api/monitor/program", "/api/monitor/preview", "/api/audio/meters", "/api/media/status", ROOM_PATH, INTERCOM_PATH] {
+        for path in MONITOR_PATHS {
             b.add(.Get, path, b.len().to_u32())?
         }
         b.add(.Get, ROOM_DESK_PATH, b.len().to_u32())?
@@ -311,10 +357,7 @@ priv layer MonitorRoutes: http.App needs { http.App, DaemonMaintenance, freemix.
     fn handle(mut req: http.Request) -> http.Response {
         let path = std.bytes.to_str(req.path()) ?? ""
         if path == ROOM_DESK_PATH { return room_desk_answer(mut req) }
-        if path != "/api/monitor/program" && path != "/api/monitor/preview" && path != "/api/audio/meters" &&
-            path != "/api/media/status" && path != ROOM_PATH && path != INTERCOM_PATH {
-            return http.App.handle(mut req)
-        }
+        if !MONITOR_PATHS.any({ candidate => candidate == path }) { return http.App.handle(mut req) }
         if req.method() != .Get && req.method() != .Head { return http.Response.wrong_method("GET, HEAD") }
         let .Some(token) = req.bearer() else { return http.Response.status(401) }
         let .Some(caller) = freemix.api.TokenAuthenticator.authenticate(token) else { return http.Response.status(401) }
@@ -330,6 +373,7 @@ priv layer MonitorRoutes: http.App needs { http.App, DaemonMaintenance, freemix.
             },
             _ if path == INTERCOM_PATH => intercom_page(std.bytes.to_str(req.query()) ?? ""),
             _ if path == ROOM_PATH => room_image(std.bytes.to_str(req.query()) ?? ""),
+            _ if path == GUIDES_PATH => guide_image((std.bytes.to_str(req.query()) ?? "") == "room=1"),
             "/api/media/status" => {
                 let status = DaemonMaintenance.media_status()
                 // Headphones are a private listener even for a web mixer.

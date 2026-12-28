@@ -1,0 +1,53 @@
+namespace freemix.live_video
+
+// Map the two edges, so neighbours still meet when a scaled layer lands
+// between pixels. Negative positions are legal in both coordinate spaces.
+priv fn placed_span(start: i32, size: u32, source: u32, origin: i64, target: u64) -> (i64, i64) {
+    let first = freemix.animation.round_half_up(start.to_i64() * target.to_i64(), source.to_i64())
+    let last = freemix.animation.round_half_up((start.to_i64() + size.to_i64()) * target.to_i64(), source.to_i64())
+    (origin + first, last - first)
+}
+
+/// Reuse the display viewport after animation, about the posed footprint.
+/// All renderers, including the precompose key, receive this same box.
+priv fn place_on_canvas(mut g: freemix.model.LayerGeometry, r: freemix.types.SceneReference,
+    canvas: freemix.types.VideoDimensions) -> bool fails { VideoError } {
+    // Bounds on both design sizes also bound the largest animated layer
+    // (16,384 pixels at 10x) before its visible position narrows to i32.
+    if !r.is_valid() || canvas.width > freemix.model.MAX_VIDEO_WIDTH || canvas.height > freemix.model.MAX_VIDEO_HEIGHT {
+        fail VideoError.InvalidCanvas
+    }
+    if canvas.width == r.width.to_u64() && canvas.height == r.height.to_u64() { return true }
+    let .Some(v) = freemix.video.output_scaling_viewport(r.fit, r.width.to_u64(), r.height.to_u64(),
+        canvas.width, canvas.height) else { fail VideoError.InvalidCanvas }
+    let side = g.rotation.quarter_turns() % 2 == 1
+    let (x, width) = placed_span(g.translation_x, if side { g.height } else { g.width }, r.width, v.x, v.width)
+    let (y, height) = placed_span(g.translation_y, if side { g.width } else { g.height }, r.height, v.y, v.height)
+    if width == 0 || height == 0 { return false }
+    // Even a tilted footprint cannot reach beyond half the sum of its
+    // sides from its centre. Cull distant layers before narrowing positions.
+    let reach = width + height
+    let cx = 2 * x + width
+    let cy = 2 * y + height
+    if cx < -reach || cy < -reach || cx > 2 * canvas.width.to_i64() + reach || cy > 2 * canvas.height.to_i64() + reach {
+        return false
+    }
+    g.translation_x = x.to_i32()
+    g.translation_y = y.to_i32()
+    g.width = (if side { height } else { width }).to_u32()
+    g.height = (if side { width } else { height }).to_u32()
+    true
+}
+
+// A second scale to a very different output aspect can magnify Fill again.
+// Bound the doubled centres, the whole footprint and the output before
+// multiplying any of them by a Q30 sine or cosine.
+priv fn safe_canvas_tilt(c: Canvas, layer: freemix.model.Layer) -> bool {
+    if layer.geometry.tilt_millidegrees == 0 { return true }
+    let t = layer_spec(c, 0, layer).transform()
+    let (w, h) = t.footprint()
+    let x = std.i64.abs(2 * t.translation_x + w.to_i64())
+    let y = std.i64.abs(2 * t.translation_y + h.to_i64())
+    let reach = x + y + (w + h + 2 * (c.width + c.height) + 4).to_i64()
+    reach <= std.i64.MAX / freemix.compositor.TRIG_ONE
+}

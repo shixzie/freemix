@@ -1,0 +1,147 @@
+namespace freemix.devices
+
+@derive(Copy, Eq, Show)
+pub enum NotificationStatus { Off, Asking, Ready, Sending, Denied, Unsupported, Failed }
+
+/// One in-flight operation. Only ask in direct response to an operator request.
+/// Ready after sending means the OS accepted the request. The OS decides how
+/// to present the alert, including while the application is in the foreground.
+pub service Notifications default Notifications.Off {
+    fn ask() -> NotificationStatus
+    fn poll() -> NotificationStatus
+    fn post(title: str, detail: str) -> NotificationStatus
+}
+
+pub layer Notifications.Off: Notifications {
+    fn ask() -> NotificationStatus { .Unsupported }
+    fn poll() -> NotificationStatus { .Unsupported }
+    fn post(_title: str, _detail: str) -> NotificationStatus { .Unsupported }
+}
+
+@derive(Copy)
+priv struct NotifyHost {
+    memory: u64 = 0
+    phase: NotificationStatus = .Off
+}
+
+priv fn notify_bundle(path: str, identifier: str) -> bool {
+    path.ends_with(".app") && !identifier.is_empty()
+}
+
+priv fn notify_answer(phase: NotificationStatus, answer: i64) -> NotificationStatus {
+    if answer == 0 || !(phase is .Asking | .Sending) { return phase }
+    if answer == 1 { return .Ready }
+    if phase == .Asking && answer == 2 { return .Denied }
+    .Failed
+}
+
+/// The fifth word is the atomic answer, never an address into a window, layer
+/// or stack frame. A late callback, even after closing Studio, is harmless.
+@target(os: "macos")
+@c_fn("freemix_kit_on_authorization")
+@overflow(wrap)
+pub fn kit_on_authorization(block: std.ffi.MutPtr<u64>, granted: u8, error: u64) {
+    if block.is_null() { return }
+    provide { std.Unsafe, KitSys } {
+        let at: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(block.read_at(4))
+        let answer: i64 = if error != 0 { -1 } else if granted == 0 { 2 } else { 1 }
+        let _ = KitSys.kit_swap(0, answer, at)
+    }
+}
+
+// Two process-lifetime global blocks, each 5 words, a 3-word descriptor and
+// 2 words of NUL-terminated signature. They share a single atomic answer.
+priv const NOTICE_DONE: u64 = 10
+priv const NOTICE_ANSWER: u64 = 20
+
+priv fn notify_block(memory: u64, word: u64, call: u64, types: str) needs { std.Unsafe, KitSys } {
+    kit_types(memory, word + 8, types)
+    let shape = kit_shape(memory, word + 5, word + 8)
+    kit_block(memory, word, call, shape, kit_words(memory).add(NOTICE_ANSWER).raw())
+}
+
+priv fn notify_prepare(mut h: NotifyHost) -> bool needs { std.Unsafe, KitSys, ProducerSys } {
+    if !(std.os.target() is .MacOs) { return false }
+    if h.memory != 0 { return true }
+    // currentNotificationCenter requires an application bundle. Refuse a
+    // command-line executable before even opening the framework.
+    let .Some(bundle) = ProducerSys.pa_bundle(KitObj { raw: KitSys.kit_class(c"NSBundle") }) else { return false }
+    if !notify_bundle(kit_text(KitSys.notification_path(bundle)), kit_text(KitSys.bundle(bundle))) { return false }
+    if KitSys.kit_open(c"/System/Library/Frameworks/UserNotifications.framework/UserNotifications", 2) == 0 { return false }
+    if KitSys.kit_class(c"UNUserNotificationCenter") == 0 || KitSys.kit_class(c"UNMutableNotificationContent") == 0 ||
+        KitSys.kit_class(c"UNNotificationRequest") == 0 || KitSys.kit_symbol(KIT_LOADED, c"_NSConcreteGlobalBlock") == 0 { return false }
+    let memory = KitSys.kit_memory(NOTICE_ANSWER + 1, 8)
+    if memory.is_null() { return false }
+    h.memory = memory.raw()
+    notify_block(h.memory, 0, KitSys.kit_authorization_fn().raw(), "v24@?0B8@16")
+    notify_block(h.memory, NOTICE_DONE, KitSys.kit_done_fn().raw(), "v16@?0@8")
+    true
+}
+
+priv fn notify_poll(mut h: NotifyHost) -> NotificationStatus needs { std.Unsafe, KitSys } {
+    if h.phase is .Asking | .Sending { h.phase = notify_answer(h.phase, kit_load(h.memory, NOTICE_ANSWER)) }
+    h.phase
+}
+
+priv fn notify_center() -> Option<KitObj> needs { KitSys } {
+    if !(std.os.target() is .MacOs) { return .None }
+    KitSys.notification_center(KitObj { raw: KitSys.kit_class(c"UNUserNotificationCenter") })
+}
+
+priv fn notify_ask(mut h: NotifyHost) -> NotificationStatus needs { std.Unsafe, KitSys, ProducerSys } {
+    if !(std.os.target() is .MacOs) { return .Unsupported }
+    if KitSys.kit_main_thread() == 0 { return .Failed }
+    // Never overwrite an answer still owned by an outstanding request.
+    if notify_poll(mut h) is .Asking | .Sending { return h.phase }
+    let pool = KitSys.kit_pool()
+    defer KitSys.kit_pool_end(pool)
+    if !notify_prepare(mut h) { return .Unsupported }
+    let .Some(center) = notify_center() else { return .Failed }
+    h.phase = .Asking
+    kit_store(h.memory, NOTICE_ANSWER, 0)
+    // UNAuthorizationOptionAlert only. No sound, badge or critical alerts.
+    KitSys.notification_ask(center, 4, KitObj { raw: h.memory })
+    h.phase
+}
+
+priv fn notify_request(title: str, detail: str) -> Option<KitObj> needs { KitSys, ProducerSys } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let content = KitSys.init(KitSys.alloc(KitObj { raw: KitSys.kit_class(c"UNMutableNotificationContent") }))
+    if content.raw == 0 { return .None }
+    defer KitSys.kit_release(content.raw)
+    let head = pa_make(title)
+    if head == 0 { return .None }
+    defer KitSys.kit_drop(head)
+    let body = pa_make(detail)
+    if body == 0 { return .None }
+    defer KitSys.kit_drop(body)
+    // A single replaceable local request. A nil trigger delivers immediately.
+    let key = pa_make("freemix.health")
+    if key == 0 { return .None }
+    defer KitSys.kit_drop(key)
+    KitSys.notification_title(content, KitObj { raw: head })
+    KitSys.notification_body(content, KitObj { raw: body })
+    let cls = KitObj { raw: KitSys.kit_class(c"UNNotificationRequest") }
+    KitSys.notification_request(cls, KitObj { raw: key }, content, 0)
+}
+
+priv fn notify_post(mut h: NotifyHost, title: str, detail: str) -> NotificationStatus needs { std.Unsafe, KitSys, ProducerSys } {
+    if !(std.os.target() is .MacOs) { return .Unsupported }
+    if KitSys.kit_main_thread() == 0 || h.phase != .Ready { return .Failed }
+    let pool = KitSys.kit_pool()
+    defer KitSys.kit_pool_end(pool)
+    let .Some(center) = notify_center() else { return .Failed }
+    let .Some(request) = notify_request(title, detail) else { return .Failed }
+    h.phase = .Sending
+    kit_store(h.memory, NOTICE_ANSWER, 0)
+    KitSys.notification_add(center, request, KitObj { raw: kit_words(h.memory).add(NOTICE_DONE).raw() })
+    h.phase
+}
+
+/// Supply once on the UI thread. Constructing this layer requests nothing.
+pub layer Notifications.Mac: Notifications needs { std.Unsafe, KitSys, ProducerSys } {
+    let state: std.sync.Mutex<NotifyHost> = std.sync.Mutex.new(NotifyHost {})
+    fn ask() -> NotificationStatus { state.with { mut h => notify_ask(mut h) } }
+    fn poll() -> NotificationStatus { state.with { mut h => notify_poll(mut h) } }
+    fn post(title: str, detail: str) -> NotificationStatus { state.with { mut h => notify_post(mut h, title, detail) } }
+}

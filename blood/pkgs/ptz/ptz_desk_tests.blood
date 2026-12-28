@@ -2,7 +2,7 @@ namespace freemix.ptz
 
 test "ptz control: a grant is one numeric host and one input" {
     let grant = parse_ptz_grant("3=192.0.2.7:52381,presets=16")?
-    assert grant.input == 3 && grant.presets == 16 && grant.endpoint.text() == "192.0.2.7:52381"
+    assert grant.input == 3 && grant.presets == 16 && grant.endpoint is .Visca(addr) && addr.text() == "192.0.2.7:52381"
     assert parse_ptz_grant("3=192.0.2.7:52381")?.presets == 0
     for bad in ["", "3", "0=192.0.2.7:1", "03=192.0.2.7:1", "=192.0.2.7:1", "3=camera.local:52381", "3=192.0.2.7", "3=192.0.2.7:0", "3=0.0.0.0:1",
         "3=224.0.0.1:1", "3=255.255.255.255:1", "3=[::1]:1", "3=192.0.2.07:1", "3=192.0.2.7:052381", "3=192.0.2.7:1,presets=0",
@@ -157,7 +157,7 @@ priv const PD_VIEWER: freemix.ingress.CallerContext = freemix.ingress.CallerCont
 priv fn pd_at(last: u8) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, last]), 52_381) }
 
 priv fn pd_config() -> PtzConfig {
-    PtzConfig { run: 5, grants: [PtzGrant { input: 3, endpoint: pd_at(7), presets: 2 }, PtzGrant { input: 4, endpoint: pd_at(8), presets: 0 }].to_vec() }
+    PtzConfig { run: 5, grants: [PtzGrant { input: 3, endpoint: .Visca(pd_at(7)), presets: 2 }, PtzGrant { input: 4, endpoint: .Visca(pd_at(8)), presets: 0 }].to_vec() }
 }
 
 priv fn pd_look(caller: freemix.ingress.CallerContext) -> freemix.protocol.PtzDeskStatus needs { PtzDesk } {
@@ -182,7 +182,7 @@ priv const PD_SHOW: [PtzInput; 3] = [PtzInput { input: 1, generation: 1 }, PtzIn
 priv fn pd_turns(roster: [PtzInput], from: u64, to: u64) needs { PtzDesk } {
     let now = from
     while now <= to {
-        PtzDesk.bind(roster, now)
+        PtzDesk.bind(roster, .None, .None, now)
         PtzDesk.poll_once(now)
         now += 10
     }
@@ -350,7 +350,7 @@ test "ptz control: shutdown stops every camera and closes every socket" {
                 assert PdWire.said().len() == before + 6
             }
             let twice = pd_config()
-            twice.grants[1].endpoint = pd_at(7)
+            twice.grants[1].endpoint = .Visca(pd_at(7))
             provide { PtzDesk.Live(twice) } { assert (try PtzDesk.open()) == .Err(.Grants) }
             provide { PtzDesk.Off } {
                 assert PtzDesk.open()? == 0 && PtzDesk.settled() && pd_look(PD_OP).cameras.is_empty()
@@ -368,12 +368,48 @@ priv fn pd_places() -> Vec<(i32, i32)> needs { PdWire } {
 }
 
 priv fn pd_follow(cue: Option<CameraCue>, from: u64, to: u64) needs { PtzDesk } {
+    let preview: Option<u64> = if cue is .Some(c) { .Some(c.input) } else { .None }
     let now = from
     while now <= to {
-        PtzDesk.bind(PD_SHOW, now)
-        PtzDesk.follow(cue, now)
+        PtzDesk.bind(PD_SHOW, preview, cue, now)
         PtzDesk.poll_once(now)
         now += 10
+    }
+}
+
+test "ptz control: editing Preview, replacing a waiting alias and pressing Stop never start a deferred move" {
+    provide { PdWire.Memory } {
+        provide { PdNet } {
+            provide { PtzDesk.Live(pd_config()) } {
+                PdWire.plug(pd_at(7))
+                PdWire.plug(pd_at(8))
+                let _ = PtzDesk.open()?
+                let shot = CameraCue { input: 10, generation: 7, camera: 3, place: CameraStand { pan: 42, tilt: 3 }, on_air: false }
+                let wait = CameraCue { on_air: true, ..shot }
+                pd_follow(.None, 0, 600)
+                // The alias was already selected when its first place was saved.
+                PtzDesk.bind(PD_SHOW, .Some(shot.input), .None, 610)
+                pd_follow(.Some(shot), 620, 900)
+                let now: u64 = 910
+                for changed in [CameraCue { generation: 8, ..shot }, CameraCue { camera: 4, ..shot },
+                    CameraCue { place: CameraStand { pan: 43, tilt: -3 }, ..shot }] {
+                    pd_follow(.None, now, now)
+                    pd_follow(.Some(wait), now + 10, now + 50)
+                    pd_follow(.Some(changed), now + 60, now + 500)
+                    pd_follow(.Some(shot), now + 510, now + 600)
+                    now += 610
+                }
+                pd_follow(.None, now, now)
+                pd_follow(.Some(wait), now + 10, now + 50)
+                assert pd_ask(PD_OP, .Stop { input: freemix.protocol.WireInputId { value: shot.camera } }, now + 60) == "ok"
+                pd_follow(.Some(shot), now + 70, now + 700)
+                assert pd_places().is_empty()
+                // Leaving and selecting again is a new cue.
+                pd_follow(.None, now + 710, now + 710)
+                pd_follow(.Some(shot), now + 720, now + 1_500)
+                assert pd_places() == [(42i32, 3i32)].to_vec()
+            }
+        }
     }
 }
 

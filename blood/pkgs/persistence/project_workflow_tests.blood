@@ -38,6 +38,16 @@ test "project workflow: a starter show is valid and names are checked" {
     }
 }
 
+test "project workflow: a custom starter canvas survives save and templating at the exact picture rate" {
+    let mode = freemix.model.parse_starter_video("1080x1920@60000/1001")
+    let project = starter_project("Portrait", mode)?
+    let reopened = decode_project_document(encode_project_document(project)?)?
+    let (template, _) = template_project(reopened)
+    assert template.settings == project.settings && reopened.settings == project.settings
+    assert template.settings.video.dims == freemix.types.VideoDimensions { width: 1080, height: 1920 }
+    assert template.settings.frame_rate == freemix.types.FPS_5994
+}
+
 test "project workflow: a template keeps the show but no credential, address or run state" {
     let p = pw_show()
     p.inputs.push(pw_input(6, .NetworkStream { config: freemix.model.NetworkStreamConfig {

@@ -4,20 +4,25 @@ namespace freemix.live_video
 // read where the source left them: a 1080p picture is 8 MB, and to copy it and
 // look through it again costs more than most of what is drawn with it.
 
-/// Where the picture of `id` lies in `sources`, when `source_frame` would
-/// return nothing but a copy of it.
-priv fn untouched(c: Canvas, show: freemix.engine.ShowState, sources: [freemix.render.SourceFrame], id: freemix.types.InputId)
+/// A directly provided picture with no hold, rerouting or input grade.
+/// Both renderers can select samples from it before converting them.
+priv fn original_frame(c: Canvas, show: freemix.engine.ShowState, sources: [freemix.render.SourceFrame], id: freemix.types.InputId)
     -> Option<u64> fails { VideoError } {
     if c.clip_local || c.shared { return .None }
-    let .Some(index) = show.input_index(id) else { return .None }
-    let row = show.inputs[index]
-    if row.lifecycle.closed || row.lifecycle.paused || is_alias(row) || bus_feed(row).is_some() { return .None }
+    let .Some(index) = direct_input(show, id) else { return .None }
+    if show.inputs[index].frozen { return .None }
     if show.grading.inputs.any({ g => g.input == id }) { return .None }
     let .Some(i) = provided_index(sources, id)? else { return .None }
     let f = sources[i].frame
-    if f.format.pixel != .Rgba8 || f.format.dims.width != c.width || f.format.dims.height != c.height ||
-        f.data.len() != c.width * c.height * 4 { return .None }
+    if f.format.dims.width != c.width || f.format.dims.height != c.height { return .None }
     .Some(i)
+}
+
+/// Where `source_frame` would return nothing but an RGBA8 copy.
+priv fn untouched(c: Canvas, show: freemix.engine.ShowState, sources: [freemix.render.SourceFrame], id: freemix.types.InputId)
+    -> Option<u64> fails { VideoError } {
+    let .Some(i) = original_frame(c, show, sources, id)? else { return .None }
+    if sources[i].frame.format.pixel == .Rgba8 { .Some(i) } else { .None }
 }
 
 /// `bus_source` of such an input: copied and laid over black in one go, line
@@ -28,13 +33,12 @@ priv fn bus_copy(c: Canvas, f: freemix.types.RawVideo) -> freemix.types.RawVideo
     freemix.types.RawVideo { data, format: f.format, pts_ns: f.pts_ns, duration_ns: f.duration_ns, keyframe: f.keyframe }
 }
 
-/// A transition between two such inputs without a copy of either. None when
-/// one of them is something else, or lets black through.
+/// Both sources are already opaque canvases. Borrowing them saves two
+/// full-frame copies while keeping the recursion budget of bus_source.
 priv fn borrowed_transition(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, sources: [freemix.render.SourceFrame],
-    from: freemix.switcher.MixSource, to: freemix.switcher.MixSource, plan: freemix.compositor.TransitionPlan, depth: u64,
+    from: freemix.switcher.MixSource, to: freemix.switcher.MixSource, work: TransitionDraw, depth: u64,
 ) -> Option<freemix.types.RawVideo> needs { Raster } fails { VideoError } {
-    if !plan.by_rows() { return .None }
     let .Input(a) = from else { return .None }
     let .Input(b) = to else { return .None }
     let .Some(i) = untouched(c, show, sources, a)? else { return .None }
@@ -42,7 +46,7 @@ priv fn borrowed_transition(
     if !Raster.opaque(sources[i].frame.data, c.width * 4) || !Raster.opaque(sources[k].frame.data, c.width * 4) { return .None }
     visit(mut cache, depth)?
     visit(mut cache, depth)?
-    .Some(try { Raster.transition(plan, sources[i].frame, sources[k].frame)? } catch { e => fail VideoError.Transition(e) })
+    .Some(draw_transition(c, work, sources[i].frame, sources[k].frame)?)
 }
 
 @budget(max_heap_allocs: 0)

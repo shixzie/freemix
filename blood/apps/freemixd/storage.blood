@@ -91,19 +91,50 @@ priv fn can_switch_volume(slot: Destination) -> bool needs { freemix.live_sink.V
 }
 
 priv fn recording_bps(slot: Destination) -> u64 {
-    // Nobody knows what a lossless picture will take, but not more than its raw bytes.
+    // Use the raw RGB rate for intra-frame formats with no bitrate target.
+    // It is a planning estimate, not a bound on compressed size.
     let s = slot.spec
-    let video = if s.encoder == .Ffv1 { s.width * s.height * 24 / 1000 * s.fps_num / s.fps_den } else { s.video_kbps }
-    let kbps = video + s.audio_kbps
+    let video = if s.encoder.codec().intra() { s.width * s.height * 24 * s.fps_num / s.fps_den / 1000 } else { s.video_kbps }
+    let kbps = video + s.main_audio_kbps()
     if slot.spec.target is .File { wav: .Some(_), .. } { kbps += 2304 }
     if slot.spec.tracks is .Some(tracks) { kbps += tracks.kbps(slot.spec.audio_kbps) }
     kbps * 1000
 }
 
+/// Different folder names can share a filesystem. Do not infer identity
+/// from coincidentally equal free space.
+priv fn same_recording_volume(a: Destination, b: Destination) -> bool needs { std.sys.Fs } {
+    let .Some(first) = storage_directory(a) else { return false }
+    let .Some(second) = storage_directory(b) else { return false }
+    if first == second { return true }
+    let .Ok(x) = (try std.sys.Fs.stat(first)) else { return false }
+    let .Ok(y) = (try std.sys.Fs.stat(second)) else { return false }
+    x.kind == .Dir && y.kind == .Dir && x.file_id().is_some() && y.file_id().is_some() && x.dev == y.dev
+}
+
+/// There are two Program slots. Revisit their rates on the same cadence
+/// as the free-space sample and when the active directory changes.
+priv fn share_recording_space(mut slots: Vec<Destination>) needs { std.sys.Fs } {
+    let active: Vec<u64> = []
+    for i in 0..slots.len() {
+        if !slots[i].recorder { continue }
+        slots[i].other_recorder_bps = 0
+        if slots[i].status.desired && !slots[i].latched { active.push(i) }
+    }
+    if active.len() != 2 { return }
+    let (a, b) = (active[0], active[1])
+    if !same_recording_volume(slots[a], slots[b]) { return }
+    let (first, second) = (recording_bps(slots[a]), recording_bps(slots[b]))
+    slots[a].other_recorder_bps = second
+    slots[b].other_recorder_bps = first
+}
+
+priv fn volume_bps(slot: Destination) -> u64 { recording_bps(slot) + slot.other_recorder_bps }
+
 priv fn set_free(mut slot: Destination, available: u64) {
     slot.status.free_bytes = .Some(available)
     if !slot.recorder { return }
-    let estimate = freemix.record.estimate_recording_space(available, recording_bps(slot),
+    let estimate = freemix.record.estimate_recording_space(available, volume_bps(slot),
         freemix.record.SpaceThresholds { reserve_bytes: SPACE_FLOOR })
     slot.status.remaining_seconds = match estimate.remaining_ns {
         .Some(ns) => .Some(ns / 1_000_000_000),
@@ -152,7 +183,7 @@ priv fn report_remaining(mut slot: Destination, thresholds: [u64], free: u64) ne
     let root: u64 = if slot.status.backup { 1 } else { 0 }
     let line = "FREEMIXD_RECORDER_REMAINING\tv=1\tslot=${slot.status.id}\tsession=program\tstate=${state}"
     line.push("\tthreshold_s=${remaining_token(next)}\tprevious_threshold_s=${remaining_token(previous)}")
-    line.push("\tremaining_s=${seconds}\tactive_root=${root}\tfree_bytes=${free}\tbitrate_bps=${recording_bps(slot)}")
+    line.push("\tremaining_s=${seconds}\tactive_root=${root}\tfree_bytes=${free}\tbitrate_bps=${volume_bps(slot)}")
     std.sys.Stdio.eprintln(line)
 }
 
@@ -162,6 +193,7 @@ priv fn preflight_storage(mut slot: Destination) needs { freemix.live_sink.Volum
     if (available ?? 0) < SPACE_FLOOR && other_volume(slot) is .Some(other) {
         if freemix.live_sink.Volume.available(other) is .Some(free) && free >= SPACE_FLOOR {
             slot.status.backup = !slot.status.backup
+            slot.other_recorder_bps = 0
             set_free(mut slot, free)
             return
         }
@@ -221,6 +253,9 @@ priv fn report_unfinished(mut slot: Destination) needs { std.sys.Stdio } {
 priv fn monitor_storage(mut live: MediaState, now_ms: u64)
     needs { freemix.live_sink.Volume, freemix.live_sink.Sinks, std.sys.Stdio, std.sys.Fs } {
     let due = now_ms >= live.disk.next_ms
+    if due || (live.destinations.any { d => d.recorder && d.observed_backup != d.status.backup }) {
+        share_recording_space(mut live.destinations)
+    }
     report_iso_cuts(mut live.iso)
     let minimum: Option<u64> = .None
     for slot in mut live.destinations {

@@ -8,7 +8,7 @@ priv fn rt_caller(s: DtState) -> freemix.ingress.CallerContext { freemix.ingress
 priv fn rt_plan(s: DtState, operation: freemix.protocol.AudioRouteCommand, expected: Option<u64>)
     -> Result<freemix.control.ControlCommandPlan, freemix.control.ControlRefusal> {
     match freemix.control.audio_route_plan(operation, s.show, rt_caller(s), s.revision, expected) {
-        .Ok(command) => .Ok(freemix.control.ControlCommandPlan { commands: [command] }),
+        .Ok(command) => .Ok(freemix.control.ControlCommandPlan.one(command)),
         .Err(why) => .Err(why),
     }
 }

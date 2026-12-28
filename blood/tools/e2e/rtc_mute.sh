@@ -7,7 +7,6 @@ for name in freemixd freemix-cli; do [ -x "$FM_BIN/$name" ] || { echo "FAIL $nam
 web_install chromium chromium
 web_install pulseaudio pulseaudio
 web_install parec pulseaudio-utils
-trap 'pkill -KILL -x pulseaudio 2>/dev/null || true; pkill -KILL -f "$FM_BIN/freemixd" 2>/dev/null || true; pkill -KILL -f "$FM_WORK/.*\.profile" 2>/dev/null || true' EXIT
 web_install certutil libnss3-tools
 web_install ffmpeg ffmpeg
 export PYTHONPATH=tools/e2e
@@ -16,8 +15,7 @@ n=1
 while [ "$n" -le "${FM_RTC_RUNS:-3}" ]; do
     export FM_WORK="$root/mute-$n"
     mkdir -p "$FM_WORK"
-    timeout 200 python3 -B tools/e2e/rtc_mute.py >"$FM_WORK/out" 2>&1 && code=0 || code=$?
-    pkill -KILL -x pulseaudio 2>/dev/null || true
+    web_story 200 python3 -B tools/e2e/rtc_mute.py >"$FM_WORK/out" 2>&1 && code=0 || code=$?
     cut -c1-500 "$FM_WORK/out"
     [ "$code" -eq 0 ] || { echo "FAIL rtc_mute run $n"; exit 1; }
     rm -rf "$FM_WORK"

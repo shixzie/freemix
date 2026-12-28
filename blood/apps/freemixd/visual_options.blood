@@ -1,0 +1,150 @@
+namespace freemixd_main
+
+priv const VISUAL_HELP: str = "  --visual-plugins FILE          Approved layer effects, sources and mixers for 8-bit --native-media.\n                                Use a private absolute JSON file outside the project on Linux.\n                                One frame of delay, including plain frames after a miss.\n"
+
+priv fn checked_visual_file(path: Option<str>, native: bool, linear: bool) -> Option<str> fails { freemix.daemon_arguments.ArgError } {
+    native_option("--visual-plugins", path.is_some(), native)?
+    if path is .Some(file) && (!valid_data_feeds_path(file) || linear) {
+        fail osc_arg_error("--visual-plugins needs an absolute file outside projects and an 8-bit pipeline")
+    }
+    path.clone()
+}
+
+/// All path-bearing fields belong to this launch only.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct VisualFile {
+    version: u64
+    program: str
+    slots: Vec<VisualEntry>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct VisualEntry {
+    key: str
+    folder: str
+    leaf: str
+    scene: u64
+    layer: u64
+    input: u64
+    inputs: u64 = 1
+    point: freemix.live_video.VisualPoint = .Layer
+    other: Option<u64> = .None
+    audio: Option<freemix.types.AnalysisTap> = .None
+    software: bool = false
+    images: Vec<str> = []
+    follow: bool = false
+    budget_us: Option<u64> = .None
+}
+
+priv struct VisualLaunch {
+    rack: VisualRack = VisualRack {}
+    approvals: Vec<freemix.live_effects.Approval> = []
+}
+
+priv fn visual_error(detail: str) -> MediaError { MediaError { message: "--visual-plugins: ${detail}" } }
+
+priv fn visual_pin(show: freemix.engine.ShowState, input: u64) -> VisualInput fails { MediaError } {
+    let id = freemix.types.InputId { value: input }
+    let .Some(i) = show.input_index(id) else { fail visual_error("unknown input") }
+    VisualInput { id, owner: show.inputs[i].generation }
+}
+
+priv fn select_visual(show: freemix.engine.ShowState, e: VisualEntry, dims: freemix.types.VideoDimensions) -> VisualBinding fails { MediaError } {
+    if !freemix.types.valid_visual_key(e.key) || e.inputs > 2 || (e.inputs == 2) != e.other.is_some() {
+        fail visual_error("invalid selection or input count")
+    }
+    let target = freemix.model.SceneLayerRef { scene: freemix.types.SceneId { value: e.scene }, layer: freemix.types.LayerId { value: e.layer } }
+    let source = visual_pin(show, e.input)?
+    match e.point {
+        .Layer => ()
+        .Input => {
+            if e.inputs != 0 || !generator_target(show, source.id) { fail visual_error("a generator needs its own color input") }
+        }
+        .Transition { mix, progress } => {
+            if e.inputs != 2 || e.other == .Some(e.input) || progress >= freemix.types.MAX_VISUAL_VALUES ||
+                !freemix.switcher.mix_configured(show.switcher, mix) {
+                fail visual_error("a fade needs a mix, a progress control and two different inputs")
+            }
+        }
+    }
+    let .Some(i) = show.scene_index(target.scene) else { fail visual_error("unknown scene") }
+    if !(show.scenes[i].layers.any { l => l.id == target.layer && l.source == .Input { id: source.id } }) {
+        fail visual_error("the layer does not show the approved input")
+    }
+    let pick = VisualBinding { key: e.key.clone(), inputs: e.inputs, source, tap: e.audio,
+        link: freemix.live_video.VisualLink { target: target, width: dims.width, height: dims.height, input: source.id, point: e.point, other: e.other, generation: 0 } }
+    if e.other is .Some(other) { pick.other = .Some(visual_pin(show, other)?) }
+    if e.audio is .Some(tap) {
+        let settings = freemix.types.AnalysisSettings { tap }
+        if !settings.is_valid() { fail visual_error("invalid audio selection") }
+        if tap is .Strip { input } { pick.strip = .Some(visual_pin(show, input)?) }
+        if tap is .Bus { bus } && show.bus_index(freemix.types.BusId { value: bus }).is_none() {
+            fail visual_error("unknown audio bus")
+        }
+    }
+    pick
+}
+
+priv fn visual_config(e: VisualEntry, program: str, dims: freemix.types.VideoDimensions, rate: freemix.types.FrameRate)
+    -> freemix.live_effects.Config fails { MediaError } {
+    if rate.num == 0 || rate.den == 0 || rate.den > 1_000_000 { fail visual_error("invalid frame rate") }
+    let period = 1_000_000 * rate.den / rate.num
+    let budget = e.budget_us ?? (period * 9 / 10)
+    if budget == 0 || budget > period { fail visual_error("picture budget must fit one frame") }
+    freemix.live_effects.Config { program: program.clone(), layer: e.layer, folder: e.folder.clone(), leaf: e.leaf.clone(),
+        inputs: e.inputs, width: dims.width, height: dims.height, budget_us: budget, software: e.software,
+        images: e.images.clone(), follow: e.follow }
+}
+
+priv fn visual_path(path: str, bundle: str) -> bool needs { std.sys.Fs } {
+    if !path.starts_with("/") || !valid_data_feeds_path(path) { return false }
+    try { !inside_project(std.sys.Fs.resolve(path)?, std.sys.Fs.resolve(bundle)?)? } catch { _ => false }
+}
+
+priv fn load_visuals(options: DaemonRuntimeOptions, project: freemix.model.Project, show: freemix.engine.ShowState)
+    -> VisualLaunch needs { std.sys.Fs, std.sys.Stdio } fails { MediaError } {
+    let launch = VisualLaunch {}
+    let .Some(path) = options.visual_file else { return launch }
+    let text = read_plugin_grant("--visual-plugins", path, options.bundle)?
+    let file = std.json.decode<VisualFile>(text) catch { _ => fail visual_error("invalid JSON or unknown field") }
+    if file.version != 1 || file.slots.is_empty() || file.slots.len() > freemix.types.MAX_VISUAL_SLOTS {
+        fail visual_error("expected version 1 with one to four slots")
+    }
+    if !file.program.ends_with("/freemix-fx-host") { fail visual_error("expected the freemix-fx-host program") }
+    let targets: Vec<freemix.live_video.VisualLink> = []
+    let dims = project.settings.video.dims
+    for e in file.slots {
+        let binding = select_visual(show, e, dims)?
+        if targets.any({ t => visual_conflict(t, binding.link) }) { fail visual_error("duplicate layer, generator or fade") }
+        targets.push(binding.link)
+        let config = visual_config(e, file.program, dims, show.frame_rate)?
+        // A missing local binary must not take down an otherwise playable project.
+        if visual_path(file.program, options.bundle) && visual_path(e.folder, options.bundle) {
+            if (try freemix.live_effects.approve(move config)) is .Ok(approval) {
+                launch.approvals.push(move approval)
+                launch.rack.slots.push(move binding)
+                continue
+            }
+        }
+        std.sys.Stdio.eprintln("freemixd: visual ${e.key} unavailable, using plain picture")
+    }
+    launch
+}
+
+priv fn generator_target(show: freemix.engine.ShowState, input: freemix.types.InputId) -> bool {
+    if show.clip_grid is .Some(g) && g.setup.output == input.value { return false }
+    let .Some(i) = show.input_index(input) else { return false }
+    show.inputs[i].source is .Color { .. }
+}
+
+priv fn visual_conflict(a: freemix.live_video.VisualLink, b: freemix.live_video.VisualLink) -> bool {
+    if a.target == b.target { return true }
+    if a.input != b.input { return false }
+    if a.point == .Input && b.point == .Input { return true }
+    if a.point is .Transition { mix, .. } && b.point is .Transition { mix: second, .. } {
+        return mix == second && a.other == b.other
+    }
+    false
+}

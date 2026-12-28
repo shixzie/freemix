@@ -25,7 +25,7 @@ priv fn sf_apply(mut view: SurfaceView, orders: [SurfaceOrder]) {
             match order.command {
                 .Gain { target, gain_millidb } => if row.target == target { row.gain_millidb = gain_millidb }
                 .Mute { target, muted } => if row.target == target { row.muted = muted }
-                .Shortcut { .. } | .Replay(_) => {}
+                .Shortcut { .. } | .Visual { .. } | .Replay(_) => {}
             }
         }
     }
@@ -210,6 +210,23 @@ test "control surface: presses fire on the edge, are limited, and ignore a lamp'
     assert d.orders(view, 9_000, true).is_empty()
 }
 
+test "control surface: old presses expire separately from fresh presses and merged fader positions" {
+    let d = sf_desk()?
+    let view = sf_view(1)
+    let _ = sf_ready(mut d, view)
+    assert !d.waiting()
+    d.receive(0, 1, b"\xB0\x40\x7F\xB0\x40\x00", 1_000)
+    d.receive(0, 1, sf_bend(8_000).view_of(), 1_001)
+    d.receive(0, 1, b"\xB0\x40\x7F\xB0\x40\x00", 2_100)
+    d.receive(0, 1, sf_bend(12_000).view_of(), 2_101)
+    assert d.waiting()
+    let orders = d.orders(view, 2_125, false)
+    assert orders.len() == 2 && d.stats().dropped == 1 && !d.waiting()
+    assert orders[0].command == .Gain { target: .Master, gain_millidb: surface_gain(12_000, 16_383, -60_000, 12_000) }
+    assert orders[1].command == .Shortcut { shortcut: 5 }
+    assert d.orders(view, 2_150, false).is_empty()
+}
+
 test "control surface: a new connection or show drops old input and sends everything again" {
     let d = sf_desk()?
     let view = sf_view(1)
@@ -256,4 +273,73 @@ test "control surface: lamps follow the realized show and OSC state is repeated"
     assert d.feedback(view, 5_000).len() == 3 && d.feedback(view, 5_033).is_empty()
     d.unsent(1)
     assert d.feedback(view, 5_066).len() == 3
+}
+
+test "visual cue: one edge from a graphics device selects one fixed value and unplug discards pending presses" {
+    let file = r#"{"version":1,"devices":[{"id":"v","midi":"Visuals","role":"graphics"}],"buttons":[{"device":"v","control":"note.1.60","action":"visual.9.2.wash.0.500000"}]}"#
+    let layout = parse_surface(file)?
+    let p = freemix.types.VisualParameter { scene: 9, layer: 2, key: "wash", index: 0, millionths: 500_000 }
+    assert layout.visual_press(0, 0) == .Some(p) && layout.visual_press(1, 0).is_none() && layout.visual_press(0, 1).is_none()
+    assert !layout.devices[0].may_mix() && !layout.devices[0].may_replay() && !layout.devices[0].operator
+    for role in ["audio", "operator", "replay"] {
+        assert sf_problem(file.replace("graphics", role)) == .Some(.Button { row: 1, problem: .Permission })
+    }
+    for target in ["shortcut.3", "mute.master", "replay.play-pause", "visual.9.2.wash.256.1", "visual.9.2.wash.0.-1"] {
+        assert sf_problem(file.replace("visual.9.2.wash.0.500000", target)).is_some()
+    }
+    let d = SurfaceDesk.new(layout)?
+    let view = sf_view(1)
+    d.connection(0, .Some(1), 0)
+    d.receive(0, 1, b"\x90\x3C\x7F\x90\x3C\x7F", 1_000)
+    assert d.orders(view, 1_000, false) == [SurfaceOrder { device: 0, operator: false, command: .Visual { button: 0 } }].to_vec()
+    d.receive(0, 1, b"\x80\x3C\x00\x90\x3C\x7F", 1_010)
+    d.connection(0, .None, 1_011)
+    d.connection(0, .Some(2), 1_012)
+    assert d.orders(view, 1_020, false).is_empty()
+}
+
+test "control surface: a local lamp keepalive does not wait for another device or duplicate a simultaneous change" {
+    let endpoint = "\"osc\":\"127.0.0.1:9001\""
+    let desk = SurfaceDesk.new(parse_surface(SF_FILE.replace(endpoint, "${endpoint},\"refresh_ms\":500"))?)?
+    let view = sf_view(0)
+    let _ = sf_ready(mut desk, view)
+    assert desk.feedback(view, 499).is_empty()
+    view.recording = true
+    view.levels[0].gain_millidb = -11_000
+    let sent = desk.feedback(view, 500)
+    let wall = 0u64
+    let changed = 0u64
+    for message in sent {
+        if message.device == 0 { continue }
+        wall += 1
+        let .Message(osc) = decode_osc_packet(message.bytes.view_of(), OscLimits.standard())? else { assert false; return }
+        if osc.address == "/rec" && osc.args == [OscArg.Float(1.0)].to_vec() { changed += 1 }
+    }
+    assert wall == 3 && changed == 1 && sent.len() > wall
+    assert desk.feedback(view, 501).is_empty()
+    assert desk.feedback(view, 1000).len() == 3
+    for ms in ["0", "499", "5001"] {
+        assert sf_edit(endpoint, "${endpoint},\"refresh_ms\":${ms}") == .Some(.Device { row: 2, problem: .Refresh })
+    }
+    assert sf_edit("\"midi\":\"Desk\"", "\"midi\":\"Desk\",\"refresh_ms\":500") == .Some(.Device { row: 1, problem: .Refresh })
+}
+
+test "control surface: a new show cannot inherit an audio hold and an expired hold needs a fresh attack" {
+    let d = sf_desk()?
+    let view = sf_view(0)
+    let _ = sf_ready(mut d, view)
+    view.peaks = [SurfacePeak { input: sf_input(1), peak_dbfs: -37.0 }].to_vec()
+    assert d.feedback(view, 10).len() == 1
+    view.peaks[0].peak_dbfs = -52.0
+    assert d.feedback(view, 311).len() == 1
+    assert d.feedback(view, 312).is_empty()
+    view.peaks[0].peak_dbfs = -35.0
+    assert d.feedback(view, 313).len() == 1
+    view.show = "another"
+    view.peaks.clear()
+    let _ = d.orders(view, 314, false)
+    let sent = d.feedback(view, 314)
+    assert sent.len() == 1
+    let .Message(osc) = decode_osc_packet(sent[0].bytes, OscLimits.standard())? else { assert false; return }
+    assert osc.address == "/audio/1" && osc.args == [OscArg.Float(0.0)].to_vec()
 }

@@ -32,23 +32,29 @@ priv struct InputPage {
     group_name: Ref
     kind: Picker<str>
     source: Ref
+    origin: Picker<freemix.studio_admin.InputIdentity>
+    feed: TextLine
     new_name: Ref
     new_id: Ref
     files: Ref
     images: ImagePanel
-    // What the lower half shows: the clip panel, or categories and sources.
     lower: Ref
-    views: Picker<bool>
+    views: Picker<InputPanel>
     clip: ClipPanel
+    alias: AliasPanel
     // In tag order from IN_FIRST to IN_IMPORT.
     buttons: Vec<Ref>
     freeze: Ref
+    lock_input: Ref
+    lock_project: Ref
+    lock_revision: Option<u64> = .None
     delay: Ref
     set_delay: Ref
     feedback: TextLine
     hint: TextLine
     shown: Vec<u64> = []
     seen: Option<u64> = .None
+    server: Option<freemix.protocol.ServerIdentity> = .None
     loaded: u64 = 0
     base: InputDraft = InputDraft {}
     // The saved delay as text; the field keeps what the operator typed over it.
@@ -79,7 +85,9 @@ priv fn input_field(root: Ref, name: str, help: str, x: f64, top: f64, w: f64, h
 priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit, StudioWords } {
     let faces: Vec<Face> = []
     let made: Vec<(i64, Ref)> = []
-    let summary = text_line(root, 20.0, 66.0, 640.0, true)
+    let summary = text_line(root, 20.0, 66.0, 330.0, true)
+    let lock_input = push_button(root, picks, "Lock input", IN_LOCK_INPUT, spot(354.0, 60.0, 152.0, 26.0))
+    let lock_project = push_button(root, picks, "Lock project", IN_LOCK_PROJECT, spot(506.0, 60.0, 158.0, 26.0))
     let filter = picker<InputFilter>(root, "Show category", "Show only one category. / Mostrar solo una categoría.", 16.0, 88.0, 185.0)
     let selection = picker<u64>(root, "Selected input", "Input to edit. / Entrada que se edita.", 203.0, 88.0, 275.0)
     made.push((IN_PREVIOUS, push_button(root, picks, "Previous", IN_PREVIOUS, spot(479.0, 87.0, 95.0, 28.0))))
@@ -115,12 +123,18 @@ priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit, 
     made.push((IN_GROUP_REMOVE, push_button(lower, picks, "Remove", IN_GROUP_REMOVE, spot(564.0, 382.0, 100.0, 28.0))))
     heading(lower, mut faces, 420.0, "Add, duplicate or replace a source")
     let kind = picker<str>(lower, "Source type", "Type of the new source. / Tipo de fuente.", 16.0, 441.0, 176.0)
-    fill_picker(mut kind, [("bars", "Color bars"), ("solid", "Solid color"), ("media", "Movie or audio"), ("image", "Still image"),
-        ("device", "Capture device"), ("system-audio", "System audio"), ("network", "Network stream"), ("admission", "Admitted source"), ("replay", "Replay deck"),
-        ("sequence", "Image sequence"), ("slideshow", "Slideshow: folder"), ("slides", "Slideshow: images"),
-        ("program-feed", "Program feed"), ("preview-feed", "Preview feed"), ("scene", "Scene"), ("virtual", "Virtual input / Entrada virtual")].to_vec())
+    fill_picker(mut kind, [fixed_choice("bars", "Color bars"), fixed_choice("solid", "Solid color"),
+        fixed_choice("media", "Movie or audio"), fixed_choice("image", "Still image"),
+        fixed_choice("device", "Capture device"), fixed_choice("system-audio", "System audio"),
+        fixed_choice("network", "Network stream"), fixed_choice("admission", "Admitted source"), fixed_choice("replay", "Replay deck"),
+        fixed_choice("sequence", "Image sequence"), fixed_choice("slideshow", "Slideshow: folder"), fixed_choice("slides", "Slideshow: images"),
+        fixed_choice("program-feed", "Program feed"), fixed_choice("preview-feed", "Preview feed"), fixed_choice("scene", "Scene"),
+        fixed_choice("virtual", "Virtual input")].to_vec())
     let source = input_field(lower, "Source value", "File, folder, device key, stream address, color or tone. / Archivo, carpeta, dispositivo, dirección, color o tono.",
         198.0, 443.0, 461.0)
+    let origin = picker<freemix.studio_admin.InputIdentity>(lower, "Virtual source", "Reuse this input. / Reutilizar esta entrada.", 195.0, 441.0, 467.0)
+    let feed = text_line(lower, 198.0, 445.0, 461.0)
+    OutputKit.hide(origin.view, true)
     let new_name = input_field(lower, "New input name", "Required to add. Optional for a duplicate. / Obligatorio al añadir.", 20.0, 474.0, 208.0)
     face_at(lower, mut faces, 236.0, 476.0, 22.0, "ID")
     let new_id = input_field(lower, "New input ID", "Capture and network permissions use this ID. / Los permisos usan este ID.", 258.0, 474.0, 88.0)
@@ -134,8 +148,9 @@ priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit, 
     let clip_root = lower_page(root, 358.0)
     let clip = build_clip_panel(clip_root, picks, mut faces)
     OutputKit.hide(clip_root, true)
-    // Added after both, so that neither covers it.
-    let views = picker<bool>(root, "Lower half of the page", "Show categories and sources, or the clip settings of a movie. / Ver categorías y fuentes, o los ajustes de clip.", 442.0, 354.0, 221.0)
+    let alias = build_alias_panel(root, picks, mut faces)
+    // Added last so no panel covers it.
+    let views = picker<InputPanel>(root, "Lower half of the page", "Sources, clips, virtual picture or effects. / Fuentes, clips, imagen virtual o efectos.", 442.0, 354.0, 221.0)
     label_clip(mut clip, mut views, .En)
     let feedback = text_line(root, 20.0, 567.0, 640.0)
     let hint = text_line(root, 20.0, 590.0, 640.0)
@@ -153,7 +168,7 @@ priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit, 
     OutputKit.speak(replace, words("Replace source of selected input"))
     OutputKit.speak(buttons[(IN_GROUP_REMOVE - IN_FIRST).to_u64()], words("Remove category"))
     InputPage { faces, root, summary, filter, selection, lines, detail, name, category, color, group, group_name, kind, source,
-        new_name, new_id, files, images, lower, views, clip, buttons, freeze, delay, set_delay, feedback, hint }
+        origin, feed, new_name, new_id, files, images, lower, views, clip, alias, buttons, freeze, lock_input, lock_project, delay, set_delay, feedback, hint }
 }
 
 // Text too long for the buffer becomes a line break, which no setting accepts.
@@ -203,9 +218,11 @@ priv fn read_source(p: InputPage) -> str needs { OutputKit } {
 
 priv fn read_input_form(p: InputPage) -> InputForm needs { OutputKit } {
     let files = files_text(p.files)
+    let kind = selected(p.kind) ?? "bars"
     InputForm {
         chosen: p.loaded, filter: selected(p.filter) ?? .All, draft: read_details(p), delay: exact_text(p.delay), conflict: p.conflict,
-        kind: selected(p.kind) ?? "bars", source: read_source(p), images: read_images(p.images), source_stale: p.source_stale,
+        source: if source_uses_text(kind) { read_source(p) } else { "" }, origin: selected(p.origin) ?? freemix.studio_admin.InputIdentity {},
+        kind, images: read_images(p.images), source_stale: p.source_stale,
         new_name: exact_text(p.new_name), new_id: exact_text(p.new_id).trim().clone(), files,
         group: p.group_loaded, group_name: exact_text(p.group_name), group_conflict: p.group_conflict,
     }
@@ -214,7 +231,13 @@ priv fn read_input_form(p: InputPage) -> InputForm needs { OutputKit } {
 priv fn details_dirty(p: InputPage) -> bool needs { OutputKit } { read_details(p) != p.base }
 
 /// Anything unsaved that belongs to the selected input.
-priv fn input_dirty(p: InputPage) -> bool needs { OutputKit } { details_dirty(p) || clip_dirty(p.clip) || p.clip.sent.is_some() }
+priv fn input_dirty(p: InputPage) -> bool needs { OutputKit } {
+    details_dirty(p) || clip_dirty(p.clip) || p.clip.sent.is_some() || alias_dirty(p.alias).is_some()
+}
+
+priv fn catalogue_current(p: InputPage, view: freemix.studio_admin.OutputView) -> bool {
+    p.seen == .Some(view.catalogue_revision) && p.server == view.catalogue_server
+}
 
 priv fn explain(mut p: InputPage, why: str) {
     p.local = why.clone()
@@ -233,6 +256,7 @@ priv fn load_input(mut p: InputPage, view: freemix.studio_admin.OutputView, id: 
     put_details(p, p.base)
     put_field(p.delay, p.delay_base)
     reset_clip(mut p.clip)
+    load_alias(mut p.alias, alias_base(view, p.loaded))
 }
 
 priv fn load_group(mut p: InputPage, view: freemix.studio_admin.OutputView, id: u64) needs { OutputKit } {
@@ -270,6 +294,16 @@ priv fn list_inputs(mut p: InputPage, view: freemix.studio_admin.OutputView) nee
     fill_picker(mut p.selection, items)
 }
 
+// Retain a locator that belongs to another kind or was typed after Send.
+priv fn finish_source(p: InputPage, sent: InputSent) -> bool needs { OutputKit } {
+    let form = sent.form
+    // The locator leaves the window once it is saved.
+    if sent.operation is .Create { .. } | .Replace { .. } && source_uses_text(form.kind) && read_source(p) == form.source { put_field(p.source, "") }
+    let created_alias = sent.operation is .Create { source: .Virtual { .. }, .. }
+    if created_alias && selected(p.origin) == .Some(form.origin) { pick_value(p.origin, freemix.studio_admin.InputIdentity {}) }
+    created_alias
+}
+
 // What to select or clear once this window's own command is in the catalogue.
 priv fn finish_input(mut p: InputPage, view: freemix.studio_admin.OutputView, sent: InputSent) needs { OutputKit, StudioWords } {
     let after = 0u64
@@ -294,22 +328,26 @@ priv fn finish_input(mut p: InputPage, view: freemix.studio_admin.OutputView, se
         .Categories { categories } => if form.group == 0 && !categories.is_empty() { load_group(mut p, view, categories[categories.len() - 1].id) },
         _ => (),
     }
-    // The locator leaves the window once it is saved.
-    if sent.operation is .Create { .. } | .Replace { .. } && read_source(p) == form.source { put_field(p.source, "") }
+    let created_alias = finish_source(p, sent)
     if after != 0 && !input_dirty(p) {
         if !filtered_inputs(view, selected(p.filter) ?? .All).contains(after) { pick_value(p.filter, InputFilter.All) }
         list_inputs(mut p, view)
         load_input(mut p, view, after)
+        if created_alias { pick_value(p.views, InputPanel.Picture) }
     }
 }
 
 priv fn sync_catalogue(mut p: InputPage, view: freemix.studio_admin.OutputView) needs { OutputKit, StudioWords } {
     // An early event is not judged until its receipt says whose it is.
     if p.sent.is_some() && view.busy { return }
+    let changed_show = p.server != view.catalogue_server
+    if changed_show { p.sent = .None; pick_value(p.origin, freemix.studio_admin.InputIdentity {}) }
     let ours = p.sent is .Some(sent) && view.catalogue_revision == sent.revision + 1 && view.accepted_revision == view.catalogue_revision
     let mine = read_details(p)
     let group_name = exact_text(p.group_name)
     list_groups(mut p, view)
+    fill_picker(mut p.origin, alias_choices(view))
+    sync_alias(mut p.alias, view, p.loaded)
     if catalogue_row(view, p.loaded) is .Some(row) {
         let saved = saved_details(row)
         let (draft, conflict) = merge_details(view, p.base, mine, saved)
@@ -328,6 +366,7 @@ priv fn sync_catalogue(mut p: InputPage, view: freemix.studio_admin.OutputView) 
     } else if p.group_loaded != 0 { load_group(mut p, view, 0) }
     p.confirm = 0
     p.seen = .Some(view.catalogue_revision)
+    p.server = view.catalogue_server.clone()
     if ours {
         if p.sent.take() is .Some(sent) { finish_input(mut p, view, sent) }
     } else if !read_source(p).is_empty() { p.source_stale = true }
@@ -337,15 +376,17 @@ priv fn sync_inputs(mut p: InputPage, view: freemix.studio_admin.OutputView) nee
     if !view.online { p.confirm = 0; return }
     if p.seen.is_none() {
         list_groups(mut p, view)
-        let colors: Vec<(str, str)> = [("none", "No color")]
+        fill_picker(mut p.origin, alias_choices(view))
+        let colors: Vec<(str, str)> = [fixed_choice("none", "No color")]
         for token in ["red", "orange", "yellow", "green", "teal", "blue", "purple", "pink"] { colors.push((token.clone(), color_title(token))) }
         fill_picker(mut p.color, colors)
         list_inputs(mut p, view)
         load_input(mut p, view, selected(p.selection) ?? 0)
         p.seen = .Some(view.catalogue_revision)
-    } else if p.seen != .Some(view.catalogue_revision) {
+        p.server = view.catalogue_server.clone()
+    } else if !catalogue_current(p, view) {
         sync_catalogue(mut p, view)
-        if p.seen != .Some(view.catalogue_revision) { return }
+        if !catalogue_current(p, view) { return }
     }
     if read_source(p).is_empty() { p.source_stale = false }
     let next = "${free_input_ids(view, 1)[0]}"
@@ -376,7 +417,7 @@ priv fn sync_inputs(mut p: InputPage, view: freemix.studio_admin.OutputView) nee
     if p.loaded != 0 && input_dirty(p) {
         if known {
             pick_value(p.selection, p.loaded)
-            explain(mut p, "Save or reload the changes to this input and its clip before selecting another.")
+            explain(mut p, "Save or reload this input's settings before selecting another. / Guarda o recarga los ajustes antes de elegir otra entrada.")
         } else { p.conflict = true }
         return
     }
@@ -441,23 +482,55 @@ priv fn paint_roster(mut p: InputPage, view: freemix.studio_admin.OutputView) ne
     }
 }
 
+// An edit after the first press withdraws it.
+priv fn input_confirmation(mut p: InputPage, view: freemix.studio_admin.OutputView, form: InputForm, panel: InputPanel,
+    alias: AliasReview, now: u64, current: bool, edit: bool) {
+    if now >= p.confirm || !current || !edit || view.busy { p.confirm = 0; return }
+    let .Some(first) = p.confirm_for else { p.confirm = 0; return }
+    let valid = match first {
+        .Replace { .. } => panel == .Sources && plan_input(view, form, IN_REPLACE) == .Ok(first.clone()),
+        .Look { .. } => alias_panel(panel) && alias.save == .Ok(first.clone()),
+        .Remove { .. } => plan_input(view, form, IN_REMOVE) == .Ok(first.clone()),
+        _ => false,
+    }
+    if !valid { p.confirm = 0 }
+}
+
+priv fn paint_input_source(mut p: InputPage, form: InputForm, edit: bool) needs { OutputKit, StudioWords } {
+    for item in [p.group.view, p.group_name, p.kind.view, p.new_name, p.new_id, p.files] { OutputKit.enable(item, edit) }
+    paint_images(p.images, form, edit)
+    OutputKit.hide(p.files, is_image_kind(form.kind))
+    OutputKit.hide(p.buttons[(IN_IMPORT - IN_FIRST).to_u64()], is_image_kind(form.kind))
+    OutputKit.hide(p.source, !source_uses_text(form.kind))
+    OutputKit.enable(p.source, edit && source_uses_text(form.kind))
+    OutputKit.hide(p.origin.view, form.kind != "virtual")
+    OutputKit.enable(p.origin.view, edit && form.kind == "virtual")
+    OutputKit.hide(p.feed.view, form.kind == "virtual" || source_uses_text(form.kind))
+    let message = match form.kind {
+        "program-feed" => "Previous Program frame / Fotograma anterior de Programa",
+        "preview-feed" => "Previous Preview frame / Fotograma anterior de Previo",
+        _ => "A Replay deck needs no value.",
+    }
+    tool_line(mut p.feed, vs_say(message, p.lang))
+}
+
 priv fn paint_inputs(mut p: InputPage, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit, StudioWords } {
     sync_inputs(mut p, view)
     if p.local_until == 0 { p.local_until = now.saturating_add(CONFIRM_NS) }
     else if now >= p.local_until { p.local = "" }
     paint_roster(mut p, view)
     let form = read_input_form(p)
-    let current = p.seen == .Some(view.catalogue_revision)
+    let current = catalogue_current(p, view)
     let edit = view.online && view.edit_refusal.is_none()
     let row = catalogue_row(view, p.loaded)
     let dirty = form.draft != p.base
-    if now >= p.confirm || !current || !edit { p.confirm = 0 }
-    // An edit after the first press withdraws it.
-    if p.confirm > 0 && p.confirm_for is .Some(.Replace { .. }) {
-        let .Some(first) = p.confirm_for else { return }
-        if plan_input(view, form, IN_REPLACE) != .Ok(first.clone()) { p.confirm = 0 }
-    }
+    let panel = selected(p.views) ?? .Sources
+    let draft = if p.alias.base.is_some() || alias_panel(panel) { read_alias(p.alias) } else { AliasDraft {} }
+    let alias = review_alias(view, p.loaded, p.alias.base, draft)
+    input_confirmation(mut p, view, form, panel, alias, now, current, edit)
     let replacing = p.confirm > 0 && p.confirm_for is .Some(.Replace { .. })
+    let removing = p.confirm > 0 && p.confirm_for is .Some(.Remove { .. })
+    let saving = p.confirm > 0 && p.confirm_for is .Some(.Look { .. })
     if row is .Some(input) {
         let kind = if input.movie { "   ·   Movie" } else { "" }
         tool_line(mut p.detail, "Input ${p.loaded}${kind}   ·   ${input_state_text(view, input, p.lang)}")
@@ -468,20 +541,17 @@ priv fn paint_inputs(mut p: InputPage, view: freemix.studio_admin.OutputView, no
     OutputKit.title(p.freeze, words(guide_label(if frozen { "Unfreeze" } else { "Freeze" }, p.lang)))
     OutputKit.enable(p.freeze, current && plan_input(view, form, IN_FREEZE).is_ok())
     OutputKit.enable(p.set_delay, current && plan_input(view, form, IN_DELAY).is_ok())
-    OutputKit.title(p.buttons[(IN_REMOVE - IN_FIRST).to_u64()], words(guide_label(if p.confirm > 0 && !replacing { "Confirm" } else { "Remove" }, p.lang)))
+    paint_padlocks(mut p, view, current)
+    OutputKit.title(p.buttons[(IN_REMOVE - IN_FIRST).to_u64()], words(guide_label(if removing { "Confirm" } else { "Remove" }, p.lang)))
     OutputKit.title(p.buttons[(IN_REPLACE - IN_FIRST).to_u64()], words(guide_label(if replacing { "Confirm" } else { "Replace" }, p.lang)))
     OutputKit.title(p.buttons[(IN_GROUP_SAVE - IN_FIRST).to_u64()], words(guide_label(if form.group == 0 { "Add category" } else { "Rename" }, p.lang)))
     let locked = view.locked_inputs.contains(p.loaded)
     for item in [p.name, p.category.view, p.color.view, p.delay] { OutputKit.enable(item, edit && !locked && row.is_some()) }
-    for item in [p.group.view, p.group_name, p.kind.view, p.new_name, p.new_id, p.files] { OutputKit.enable(item, edit) }
-    paint_images(p.images, form, edit)
-    OutputKit.hide(p.files, is_image_kind(form.kind))
-    OutputKit.hide(p.buttons[(IN_IMPORT - IN_FIRST).to_u64()], is_image_kind(form.kind))
-    OutputKit.enable(p.source, edit && form.kind != "replay")
+    paint_input_source(mut p, form, edit)
     if p.clip.lang != p.lang { label_clip(mut p.clip, mut p.views, p.lang) }
-    let clips = selected(p.views) ?? false
-    OutputKit.hide(p.lower, clips)
-    OutputKit.hide(p.clip.root, !clips)
+    OutputKit.hide(p.lower, panel != .Sources)
+    OutputKit.hide(p.clip.root, panel != .Clip)
+    paint_alias(mut p.alias, view, p.loaded, panel, draft, alias, current, saving, p.lang)
     paint_clip(mut p.clip, view, p.loaded, now)
     for item in [p.filter.view, p.selection.view] { OutputKit.enable(item, view.online) }
     for tag in IN_RENAME.to_u64()..=IN_IMPORT.to_u64() {
@@ -489,12 +559,12 @@ priv fn paint_inputs(mut p: InputPage, view: freemix.studio_admin.OutputView, no
         if action == IN_RELOAD { continue }
         OutputKit.enable(p.buttons[(action - IN_FIRST).to_u64()], current && plan_input(view, form, action).is_ok())
     }
-    let changed = dirty || clip_dirty(p.clip) || p.conflict || p.source_stale || p.group_conflict || form.group_name != p.group_base
+    let changed = dirty || clip_dirty(p.clip) || alias.changed || p.conflict || p.source_stale || p.group_conflict || form.group_name != p.group_base
     OutputKit.enable(p.buttons[(IN_RELOAD - IN_FIRST).to_u64()], view.online && !view.busy && p.clip.sent.is_none() && changed)
     let place = neighbor_inputs(view, form.filter, p.loaded)
     OutputKit.enable(p.buttons[0], view.online && place.0.is_some())
     OutputKit.enable(p.buttons[1], view.online && place.1.is_some())
-    tool_line(mut p.hint, input_hint(p, view, form, dirty))
+    tool_line(mut p.hint, vs_say(input_hint(p, view, form, dirty, alias), p.lang))
 }
 
 priv fn neighbor_inputs(view: freemix.studio_admin.OutputView, filter: InputFilter, chosen: u64) -> (Option<u64>, Option<u64>) {
@@ -508,7 +578,17 @@ priv fn neighbor_inputs(view: freemix.studio_admin.OutputView, filter: InputFilt
     (.None, .None)
 }
 
-priv fn input_hint(p: InputPage, view: freemix.studio_admin.OutputView, form: InputForm, dirty: bool) -> str needs { OutputKit } {
+priv fn input_source_hint(view: freemix.studio_admin.OutputView, form: InputForm, group_name: str) -> str {
+    if form.group_conflict { return "This category changed. Reload before editing it." }
+    if form.group_name != group_name && plan_input(view, form, IN_GROUP_SAVE) is .Err(why) { return why }
+    if !form.files.is_empty() && !is_image_kind(form.kind) && plan_input(view, form, IN_IMPORT) is .Err(why) { return why }
+    if form.source_stale && source_uses_text(form.kind) && plan_input(view, form, IN_REPLACE) is .Err(why) { return why }
+    if image_hint(view, form) is .Some(text) { return text }
+    if (!form.source.is_empty() || !form.new_name.is_empty()) && plan_input(view, form, IN_ADD) is .Err(why) { return why }
+    source_help(form.kind)
+}
+
+priv fn input_hint(p: InputPage, view: freemix.studio_admin.OutputView, form: InputForm, dirty: bool, alias: AliasReview) -> str needs { OutputKit } {
     if !view.online { return "Waiting for the daemon." }
     // An operator cannot edit, but can freeze: say first why that failed.
     let refused = freeze_refusal_text(input_freeze_state(view, p.loaded))
@@ -518,20 +598,47 @@ priv fn input_hint(p: InputPage, view: freemix.studio_admin.OutputView, form: In
     if p.confirm > 0 { return confirm_hint(p.confirm_for) }
     if p.conflict { return "Another operator changed or removed this input. Reload to see its saved settings." }
     if !p.local.is_empty() { return p.local.clone() }
+    let panel = selected(p.views) ?? .Sources
+    if alias_panel(panel) { return alias_hint(alias, panel) }
     if dirty {
         if form.draft.name != p.base.name && plan_input(view, form, IN_RENAME) is .Err(why) { return why }
         return "Rename, Set category and Set color each save one change. Reload discards them."
     }
     if form.delay != p.delay_base && plan_input(view, form, IN_DELAY) is .Err(why) { return why }
     if refused is .Some(why) { return why.pick(p.lang) }
-    if selected(p.views) == .Some(true) { return clip_hint(p.clip, view, p.loaded) }
-    if form.group_conflict { return "This category changed. Reload before editing it." }
-    if form.group_name != p.group_base && plan_input(view, form, IN_GROUP_SAVE) is .Err(why) { return why }
-    if !form.files.is_empty() && !is_image_kind(form.kind) && plan_input(view, form, IN_IMPORT) is .Err(why) { return why }
-    if form.source_stale && plan_input(view, form, IN_REPLACE) is .Err(why) { return why }
-    if image_hint(view, form) is .Some(text) { return text }
-    if (!form.source.is_empty() || !form.new_name.is_empty()) && plan_input(view, form, IN_ADD) is .Err(why) { return why }
-    source_help(form.kind)
+    if panel == .Clip { return clip_hint(p.clip, view, p.loaded) }
+    input_source_hint(view, form, p.group_base)
+}
+
+priv fn alias_button(mut p: InputPage, view: freemix.studio_admin.OutputView, tag: i64)
+    -> Option<Result<freemix.protocol.InputCommand, str>> needs { OutputKit } {
+    let panel = selected(p.views) ?? .Sources
+    if !alias_panel(panel) || input_edit_refusal(view).is_some() { return .None }
+    if tag == IN_VIRTUAL {
+        if catalogue_row(view, p.loaded) is .Some(row) {
+            pick_value(p.kind, "virtual")
+            pick_value(p.origin, view.input_identity(row))
+            pick_value(p.views, InputPanel.Sources)
+        }
+        return .None
+    }
+    if tag == IN_LOOK_CLEAR {
+        if alias_block(view, p.loaded, p.alias.base).is_none() { reset_alias(mut p.alias, panel) }
+        return .None
+    }
+    .Some(alias_plan(view, p.loaded, p.alias.base, read_alias(p.alias)))
+}
+
+// Selection is applied by the next sync, which protects unsaved changes.
+priv fn navigate_inputs(p: InputPage, view: freemix.studio_admin.OutputView, tag: i64) -> bool needs { OutputKit } {
+    if tag >= IN_ROW && tag < IN_ROW + IN_ROWS.to_i64() {
+        if p.shown.get_cloned((tag - IN_ROW).to_u64()) is .Some(id) { pick_value(p.selection, id) }
+        return true
+    }
+    if tag != IN_PREVIOUS && tag != IN_NEXT { return false }
+    let (before, after) = neighbor_inputs(view, selected(p.filter) ?? .All, p.loaded)
+    if (if tag == IN_PREVIOUS { before } else { after }) is .Some(id) { pick_value(p.selection, id) }
+    true
 }
 
 priv fn input_button(mut p: InputPage, view: freemix.studio_admin.OutputView, tag: i64, now: u64)
@@ -540,23 +647,13 @@ priv fn input_button(mut p: InputPage, view: freemix.studio_admin.OutputView, ta
     let until = p.confirm
     let armed = p.confirm_for.take()
     p.confirm = 0
-    // Selection is applied by the next sync, which protects unsaved changes.
-    if tag >= IN_ROW && tag != IN_FREEZE && tag != IN_DELAY {
-        if p.shown.get_cloned((tag - IN_ROW).to_u64()) is .Some(id) { pick_value(p.selection, id) }
-        return .None
-    }
-    if tag == IN_CLIP_SAVE || tag == IN_CLIP_KEEP {
-        if p.seen == .Some(view.catalogue_revision) && (selected(p.selection) ?? 0) == p.loaded { clip_press(mut p.clip, view, p.loaded, tag, now) }
-        return .None
-    }
-    let form = read_input_form(p)
-    if tag == IN_PREVIOUS || tag == IN_NEXT {
-        let (before, after) = neighbor_inputs(view, form.filter, p.loaded)
-        if (if tag == IN_PREVIOUS { before } else { after }) is .Some(id) { pick_value(p.selection, id) }
+    if navigate_inputs(p, view, tag) { return .None }
+    if tag is IN_CLIP_SAVE | IN_CLIP_KEEP {
+        if catalogue_current(p, view) && (selected(p.selection) ?? 0) == p.loaded { clip_press(mut p.clip, view, p.loaded, tag, now) }
         return .None
     }
     // The newest catalogue or selection is not on screen yet.
-    if p.seen != .Some(view.catalogue_revision) { return .None }
+    if !catalogue_current(p, view) { return .None }
     if tag == IN_RELOAD {
         if !view.online || view.busy || p.clip.sent.is_some() { return .None }
         load_input(mut p, view, selected(p.selection) ?? 0)
@@ -564,14 +661,20 @@ priv fn input_button(mut p: InputPage, view: freemix.studio_admin.OutputView, ta
         return .None
     }
     if (selected(p.selection) ?? 0) != p.loaded || (selected(p.group) ?? 0) != p.group_loaded { return .None }
-    match plan_input(view, form, tag) {
+    if tag is IN_LOCK_INPUT | IN_LOCK_PROJECT { return press_padlock(mut p, view, tag) }
+    let form = read_input_form(p)
+    let plan = match tag {
+        IN_VIRTUAL | IN_LOOK_SAVE | IN_LOOK_CLEAR => alias_button(mut p, view, tag)?,
+        _ => plan_input(view, form, tag),
+    }
+    match plan {
         // A menu item stays enabled, so it explains itself.
         .Err(why) => {
             explain(mut p, why)
             .None
         }
         .Ok(operation) => {
-            if (tag == IN_REMOVE || tag == IN_REPLACE) && !press_confirms(until, armed, operation, now) {
+            if (tag == IN_REMOVE || tag == IN_REPLACE || tag == IN_LOOK_SAVE) && !press_confirms(until, armed, operation, now) {
                 p.confirm_for = .Some(operation.clone())
                 p.confirm = now.saturating_add(CONFIRM_NS)
                 return .None

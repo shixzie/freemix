@@ -1,0 +1,29 @@
+namespace freemix.playback
+
+test "camera timecode: a live delay retains only its selected device picture's label across holds and missing frames" {
+    let ring = LiveDelayRing.new(ld_spec(8, 0, freemix.types.FPS_30, 2))?
+    ring.set_delay(1)?
+    let shot = ld_picture(42)
+    let tag = freemix.types.Timecode.from_frames(1800, freemix.types.FPS_2997, true)?
+    shot.format.rate = freemix.types.FPS_2997
+    shot.capture_timecode = .Some(tag)
+    assert ring.step(LiveDelayInput { picture: .Some(move shot) }, [], 1600).picture is .Black
+    let shown = ld_picture(99)
+    assert ring.step(LiveDelayInput {}, [], 1600).picture is .New
+    assert ring.copy_picture(mut shown) && shown.data[0] == 42 && shown.capture_timecode == .Some(tag)
+    assert shown.format.rate == freemix.types.FPS_2997
+    ring.forget_picture()
+    assert ring.step(LiveDelayInput { picture: .Some(ld_picture(33)) }, [], 1600).picture is .New
+    assert ring.copy_picture(mut shown) && shown.data[0] == 42 && shown.capture_timecode.is_none()
+    assert ring.step(LiveDelayInput {}, [], 1600).picture is .New
+    assert ring.copy_picture(mut shown) && shown.data[0] == 33 && shown.capture_timecode.is_none()
+    let generation = ring.generation()
+    ring.seek(generation, 0)?
+    let _ = ring.step(LiveDelayInput {}, [], 1600)
+    assert ring.copy_picture(mut shown) && shown.data[0] == 42 && shown.capture_timecode == .Some(tag)
+    ring.freeze()?
+    ring.forget_picture()
+    let _ = ring.step(LiveDelayInput {}, [], 1600)
+    assert ring.copy_picture(mut shown) && shown.data[0] == 42 && shown.capture_timecode.is_none()
+    assert ld_sound_books(ring)
+}

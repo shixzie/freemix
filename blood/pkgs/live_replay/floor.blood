@@ -34,16 +34,27 @@ priv fn above(free: Option<u64>, minimum: u64, need: u64) -> bool {
     x >= minimum.saturating_add(need)
 }
 
+/// The reported reserve must hold on every disk. Treating the bytes since
+/// the last measurement as spent on each also covers several directories
+/// on one physical device. An unmeasurable disk cannot accept a frame.
+priv fn replay_space(c: freemix.replay_io.ReplayStoreConfig) -> Option<u64> needs { freemix.live_sink.Volume } {
+    let free = freemix.live_sink.Volume.available(c.dir)?
+    for row in c.camera_dirs {
+        free = std.num.min<u64>(free, freemix.live_sink.Volume.available(row.dir)?)
+    }
+    .Some(free)
+}
+
 priv fn check_start_space(c: LiveReplayConfig) -> Floor needs { freemix.live_sink.Volume } fails { LiveReplayError } {
     if c.minimum_free_bytes == 0 { return Floor {} }
-    let free = freemix.live_sink.Volume.available(c.store.dir)
+    let free = replay_space(c.store)
     if !above(free, c.minimum_free_bytes, 0) { refuse("storage_full", "replay storage is low: ${space_text(free, c.minimum_free_bytes)}")? }
     Floor { free }
 }
 
 priv fn measure_store(mut w: Worker) needs { ReplayFeed, freemix.live_sink.Volume } {
     let minimum = w.config.minimum_free_bytes
-    w.floor.free = freemix.live_sink.Volume.available(w.config.store.dir)
+    w.floor.free = replay_space(w.config.store)
     w.floor.spent = 0
     let low = !above(w.floor.free, minimum, w.floor.frame)
     if low && !w.floor.low { ReplayFeed.fault("replay storage is low: ${space_text(w.floor.free, minimum)}") }

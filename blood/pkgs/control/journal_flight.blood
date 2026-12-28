@@ -11,6 +11,8 @@ pub struct JournalFlight {
     priv now_ms: u64
     priv draft: PlanDraft
     priv sender: Option<PlanSender> = .None
+    /// A resumed run stays held and has no grant until its record lands.
+    priv release: Option<ScriptRelease> = .None
 }
 
 /// Whose rights the scripts have that an accepted command started.
@@ -47,13 +49,15 @@ pub fn journal_budget_ns(rate: freemix.types.FrameRate) -> i64 {
 
 /// No change of the project can be appended now.
 pub fn ControlCore.journal_busy(core: ControlCore) -> bool {
-    core.flight.is_some() || core.deciding.is_some() || core.publishing.is_some() || core.ahead is .Some(ahead) && !ahead.inside
+    core.flight.is_some() || core.deciding.is_some() || core.publishing.is_some() || core.checking.is_some() ||
+        core.ahead is .Some(ahead) && !ahead.inside
 }
 
 /// Whether the append under way is the one of this command.
 pub fn ControlCore.in_flight(core: ControlCore, key: str) -> bool {
     core.flight is .Some(flight) && flight.cmd.idempotency_key == key ||
         core.followers.any { row => row.cmd.idempotency_key == key } ||
+        core.checking is .Some(.Append { keys, .. }) && keys.contains(key) ||
         core.ahead is .Some(ahead) && ahead.flights.any { row => row.cmd.idempotency_key == key }
 }
 
@@ -140,20 +144,14 @@ priv fn flight_of(mut core: ControlCore, key: str, sender: PlanSender) {
     core.flight = .Some(move owned)
 }
 
-/// Whether someone who gets only one answer may still hold the show for the disk.
-pub fn ControlCore.may_hold(core: ControlCore) -> bool { !core.hold_spent }
-
-/// Nobody else holds the show before the journal's writer has finished something.
-pub fn ControlCore.spend_hold(mut core: ControlCore) { core.hold_spent = true }
-
 /// Takes over what the journal's writer has finished, waiting for the first of it for at most `wait_ns`; to the end if that is `MAX`.
 pub fn ControlCore.land_journal(mut core: ControlCore, wait_ns: i64) needs { freemix.persistence.ProjectPersistence } {
     let wait = wait_ns
     while freemix.persistence.ProjectPersistence.landed(wait) is .Some(done) {
         if wait != std.i64.MAX { wait = 0 }
-        core.hold_spent = false
         match done.kind {
             .Append => land_append(mut core, done.result),
+            .Check => land_check(mut core, move done.result),
             .Checkpoint => checkpoint_ended(mut core, if done.result is .Err(why) { .Some(why.message()) } else { .None }),
             .Publish => if core.publishing.take() is .Some(stage) {
                 let good = done.result.is_ok()
@@ -185,7 +183,7 @@ priv fn land_append(mut core: ControlCore, result: Result<freemix.persistence.Jo
     }
     for i in 0..run.records.len() {
         let answer = land_flight(mut core, root, flights[i], run.records[i], i + 1 == run.records.len())
-        core.keep_landing(flights[i].cmd.idempotency_key, .Ok(answer))
+        keep_landing(mut core, flights[i].cmd.idempotency_key, .Ok(answer))
     }
     let .Some(error) = run.failure else { return }
     if run.records.len() >= flights.len() { return }
@@ -195,12 +193,13 @@ priv fn land_append(mut core: ControlCore, result: Result<freemix.persistence.Jo
     let tried: Vec<str> = [left[0].clone()]
     let doubted = if result is .Ok(.Ran(_)) { tried.clone() } else { move left }
     let told = append_failure(mut core, root, doubted, error)
+    if told is .Pending { return }
     if !(told is .OutcomeUnknown { .. }) { doubted = move tried }
-    for key in doubted { core.keep_landing(key, .Err(told.clone())) }
+    for key in doubted { keep_landing(mut core, key, .Err(told.clone())) }
     // The journal never saw the others: whoever sent them finds them free and sends them again.
 }
 
-priv fn ControlCore.keep_landing(mut core: ControlCore, key: str, move result: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>) {
+priv fn keep_landing(mut core: ControlCore, key: str, move result: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>) {
     if core.landings.len() >= KEPT_LANDINGS { let _ = core.landings.try_remove(0) }
     core.landings.push(JournalLanding { key: key.clone(), result: move result })
 }
@@ -209,6 +208,7 @@ priv fn ControlCore.keep_landing(mut core: ControlCore, key: str, move result: R
 priv fn land_flight(mut core: ControlCore, root: str, flight: JournalFlight, record: freemix.persistence.JournalMutation, last: bool)
     -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence } {
     let now = core.now_ms
+    if flight.release is .Some(release) { land_script_release(mut core, release) }
     // The show went on while the disk was busy. Make the same command again on the show as it is, for the frame
     // it was sent at. The disk has it, so a refusal now cannot undo it: then the first draft stands.
     let again = draft_plan(mut core, flight.cmd, flight.plan, flight.now_ms)

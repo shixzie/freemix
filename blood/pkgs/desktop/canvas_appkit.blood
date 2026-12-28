@@ -40,18 +40,18 @@ pub fn CanvasView.place(mut v: CanvasView, x: f64, y: f64, width: f64, height: f
 
 /// Draws the session. `scale` is the window's pixels per point. A view too
 /// large for one image at that scale is drawn at one pixel per point.
-pub fn CanvasView.show(v: CanvasView, s: CanvasSession, scale: f64, picture: Option<CanvasImage> = .None)
+pub fn CanvasView.show(v: CanvasView, s: CanvasSession, scale: f64, picture: Option<CanvasImage> = .None, polygon: Option<CanvasPolygon> = .None)
     needs { AppKit } fails { DesktopError } {
     if AppKit.main_thread() == 0 { fail DesktopError.MainThreadRequired }
-    let png = try { canvas_picture(s, scale, picture)? } catch { _ => fail DesktopError.WindowUnavailable }
+    let png = try { canvas_picture(s, scale, picture, polygon)? } catch { _ => fail DesktopError.WindowUnavailable }
     let pool = AppKit.pool()
     defer AppKit.drain(pool)
     if !install(v.view, png.view_of()) { fail DesktopError.WindowUnavailable }
     AppKit.ax_label(v.view, ns(s.describe()))
 }
 
-priv fn canvas_picture(s: CanvasSession, scale: f64, picture: Option<CanvasImage>) -> Vec<u8> fails { CanvasError } {
-    let image = try { s.render(scale, picture)? } catch { _ => s.render(1.0, picture)? }
+priv fn canvas_picture(s: CanvasSession, scale: f64, picture: Option<CanvasImage>, polygon: Option<CanvasPolygon>) -> Vec<u8> fails { CanvasError } {
+    let image = try { s.render(scale, picture, polygon)? } catch { _ => s.render(1.0, picture, polygon)? }
     image.to_png()?
 }
 

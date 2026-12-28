@@ -73,13 +73,46 @@ priv fn screen_route(p: freemix.model.Project, source: freemix.io.DisplayOutputS
 priv fn display_slots(p: freemix.model.Project) -> freemix.presenter.DisplaySlots fails { MediaError } {
     let slots = freemix.presenter.DisplaySlots {}
     for row in p.display_outputs {
+        if row.slot < 1 || row.slot > 2 { fail MediaError { message: "invalid display slot" } }
         let i = row.slot - 1
         if slots.entries[i].is_some() { fail MediaError { message: "duplicate display slot" } }
         let c = from_saved_display(row.config)?
         let _ = screen_route(p, c.source)?
         slots.entries[i] = .Some(move c)
+        slots.projections[i] = row.config.projection.clone()
+        slots.guides[i] = row.config.show_guides == .Some(true)
     }
     move slots
+}
+
+/// The presenter grants guides per attached display. Both windows may
+/// share the marked copy, but no encoder or transport ever borrows it.
+priv fn present_displays(windows: [(freemix.presenter.Route, PictureRoute)], route: PictureRoute,
+    result: Result<freemix.types.RawVideo, freemix.live_video.VideoError>, selection: freemix.model.SafeAreaGuideSelection)
+    needs { freemix.presenter.Presenter } {
+    let marked: Option<freemix.types.RawVideo> = .None
+    for (window, selected) in windows {
+        if selected != route { continue }
+        let .Ok(frame) = result else {
+            freemix.presenter.Presenter.blank(window.output, window.source)
+            continue
+        }
+        if window.show_guides {
+            if marked.is_none() { marked = freemix.live_video.guided_display(selection, frame) }
+            if marked is .Some(picture) {
+                let _ = try freemix.presenter.Presenter.present(window.output, window.source, picture)
+                continue
+            }
+        }
+        let _ = try freemix.presenter.Presenter.present(window.output, window.source, frame)
+    }
+}
+
+priv fn display_projection_worker() needs { freemix.presenter.ProjectionQueue } {
+    while freemix.presenter.ProjectionQueue.next() is .Some(job) {
+        let image = (try freemix.live_video.project_display(move job.frame, job.map)).ok()
+        freemix.presenter.ProjectionQueue.finish(job.output, move image)
+    }
 }
 
 /// Saved slots alone never open a window. A command-line output list wins

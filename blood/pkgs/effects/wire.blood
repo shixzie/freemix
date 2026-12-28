@@ -13,7 +13,7 @@ pub const TEST_EFFECT: str = "test:swap-red-blue"
 pub const HEAD_BYTES: u64 = 32
 pub const MAX_SIDE: u64 = 4_096
 pub const MAX_CHAIN: u64 = 1
-pub const MAX_VALUES: u64 = 256
+pub const MAX_VALUES: u64 = freemix.types.MAX_VISUAL_VALUES
 priv const MAX_WORDS: u64 = 4_096
 /// Time, tempo and place in the bar, after the ring order of a picture for the helper.
 pub const MOMENT_BYTES: u64 = 16
@@ -32,9 +32,11 @@ pub enum FxKind {
     Calling
     /// Helper: it gives up; the body says why.
     Refused
+    /// Discovery or ISF reload comparison, once before rendering begins.
+    Inventory
 }
 
-priv const KINDS: [FxKind; 6] = [FxKind.Hello, FxKind.Setup, FxKind.Ready, FxKind.Picture, FxKind.Calling, FxKind.Refused]
+priv const KINDS: [FxKind; 7] = [FxKind.Hello, FxKind.Setup, FxKind.Ready, FxKind.Picture, FxKind.Calling, FxKind.Refused, FxKind.Inventory]
 
 @derive(Copy, Eq, Show)
 pub struct FxHead { pub kind: FxKind, pub number: u64 = 0, pub width: u64 = 0, pub height: u64 = 0, pub length: u64 = 0 }
@@ -64,9 +66,10 @@ pub fn read_head(bytes: [u8]) -> Option<FxHead> {
     let fits = match head.kind {
         .Picture => {
             if head.width == 0 || head.height == 0 || head.width > MAX_SIDE || head.height > MAX_SIDE { return .None }
-            head.length == freemix.picture_ring.ANSWER_BYTES || head.length == freemix.picture_ring.ORDER_BYTES + MOMENT_BYTES
+            head.length == freemix.picture_ring.ANSWER_BYTES || order_size(head.length)
         }
         .Calling => head.length == 0 && head.width < MAX_CHAIN
+        .Inventory => head.length > 0 && head.length <= MAX_INVENTORY
         .Setup => head.length <= MAX_CHAIN * (MAX_WORDS + 8 + MAX_VALUES * 8) + 4
         _ => head.length <= MAX_WORDS
     }
@@ -79,17 +82,47 @@ pub struct FxValue { pub index: u32, pub value: f32 }
 @derive(Eq, Show)
 pub struct FxPlug { pub path: str, pub values: Vec<FxValue> = [] }
 
+pub fn FxPlug.valid(plug: FxPlug) -> bool {
+    !plug.path.is_empty() && plug.path.len() <= MAX_WORDS && !plug.path.contains("\0") && control_values(plug.values).is_some()
+}
+
+priv fn control_values(values: [FxValue]) -> Option<Map<u32, f32>> {
+    if values.len() > MAX_VALUES { return .None }
+    let seen: Map<u32, f32> = Map.new()
+    for v in values {
+        if !(v.value >= 0.0 && v.value <= 1.0) || v.index.to_u64() >= MAX_VALUES || seen.contains(v.index) { return .None }
+        seen.insert(v.index, v.value)
+    }
+    .Some(move seen)
+}
+
+priv fn write_values(mut out: Vec<u8>, values: [FxValue]) {
+    out.push_u32_le(values.len().to_u32())
+    for v in values {
+        out.push_u32_le(v.index)
+        out.push_u32_le(std.f32.to_bits(v.value))
+    }
+}
+
+priv fn read_values(bytes: [u8], mut at: u64) -> Option<Vec<FxValue>> {
+    let many = word(bytes, mut at)?
+    if many > MAX_VALUES { return .None }
+    let values: Vec<FxValue> = []
+    for _ in 0..many {
+        let index = word(bytes, mut at)?
+        let bits = word(bytes, mut at)?
+        values.push(FxValue { index: index.to_u32(), value: std.f32.from_bits(bits.to_u32()) })
+    }
+    .Some(move values)
+}
+
 pub fn write_chain(chain: [FxPlug]) -> Vec<u8> {
     let out: Vec<u8> = []
     out.push_u32_le(chain.len().to_u32())
     for plug in chain {
         out.push_u32_le(plug.path.len().to_u32())
         out.push_bytes(std.bytes.of_str(plug.path))
-        out.push_u32_le(plug.values.len().to_u32())
-        for v in plug.values {
-            out.push_u32_le(v.index)
-            out.push_u32_le(std.f32.to_bits(v.value))
-        }
+        write_values(mut out, plug.values)
     }
     out
 }
@@ -104,15 +137,10 @@ pub fn read_chain(bytes: [u8]) -> Option<Vec<FxPlug>> {
         if long == 0 || long > MAX_WORDS || bytes.len() - at < long { return .None }
         let .Ok(path) = (try std.text.from_utf8(bytes[at..at + long].to_vec())) else { return .None }
         at += long
-        let many = word(bytes, mut at)?
-        if many > MAX_VALUES { return .None }
-        let values: Vec<FxValue> = []
-        for _ in 0..many {
-            let index = word(bytes, mut at)?
-            let bits = word(bytes, mut at)?
-            values.push(FxValue { index: index.to_u32(), value: std.f32.from_bits(bits.to_u32()) })
-        }
-        chain.push(FxPlug { path, values })
+        let values = read_values(bytes, mut at)?
+        let plug = FxPlug { path, values }
+        if !plug.valid() { return .None }
+        chain.push(move plug)
     }
     if at == bytes.len() { .Some(chain) } else { .None }
 }
@@ -127,6 +155,10 @@ priv fn word(bytes: [u8], mut at: u64) -> Option<u64> {
 /// What a plug-in may know of the show besides the picture.
 @derive(Copy, Eq, Show)
 pub struct FxMoment { pub seconds: f64 = 0.0, pub bpm: f32 = 120.0, pub bar: f32 = 0.0 }
+
+pub fn FxMoment.valid(t: FxMoment) -> bool {
+    t.seconds.to_f32().is_finite() && t.bpm.is_finite() && t.bar.is_finite()
+}
 
 pub fn write_moment(moment: FxMoment) -> Vec<u8> {
     let out: Vec<u8> = []

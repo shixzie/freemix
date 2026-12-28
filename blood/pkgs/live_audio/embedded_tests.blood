@@ -320,6 +320,23 @@ test "embedded live: replay records the strip's own patched channels" {
     assert (try a.source_samples(show, iid(30), [device(1, [0.5, 0.5])])) is .Err(.Source { .. })
 }
 
+test "replay audio: four channels reach the recorder independently of the strip patch and silence on freeze" {
+    let show = desk()
+    let a = LiveAudio.new_patched(freemix.model.Project {}, show, three_pairs())?
+    let blocks = [sixteen()].to_vec()
+    let taken = a.source_samples(show, iid(1), blocks, 4)?
+    assert taken.len() == 16
+    for i in 0..16 { assert taken[i] == level(i % 4) }
+    show.inputs[row_of(show, 1)].frozen = true
+    assert a.source_samples(show, iid(1), blocks, 4)? == zeros(16)
+    assert (try a.source_samples(show, iid(1), blocks, 3)) is .Err(.Source { .. })
+    let plain = LiveAudio.new(freemix.model.Project {}, show)?
+    show.inputs[row_of(show, 1)].frozen = false
+    let pair = [device(1, [0.125, 0.25])].to_vec()
+    let padded = plain.source_samples(show, iid(1), pair, 4)?
+    assert padded.len() == 16 && padded[0] == 0.125 && padded[1] == 0.25 && padded[2] == 0.0 && padded[3] == 0.0
+}
+
 test "embedded live: patching a full block allocates nothing" {
     let gains = [1.0f32; 32]
     let block = Vec.filled(16 * 16, 0.0625f32)

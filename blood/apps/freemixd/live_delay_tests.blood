@@ -82,7 +82,7 @@ test "live delay: the lanes share one memory limit and only readers may have one
     p.settings.video.dims = freemix.types.VideoDimensions { width: 1920, height: 1080 }
     let two = LiveDelayLaunch { grants: [LiveDelayGrant { input: p.inputs[0].id.value, window: 60, hold: 3 },
         LiveDelayGrant { input: p.inputs[1].id.value, window: 60 }] }
-    let desk = prepare_live_delays(p, two, 5)?
+    let desk = prepare_live_delays(p, two, 5, false, [])?
     assert desk.rows.len() == 2 && live_delay_owns(desk, p.inputs[1].id) && !live_delay_owns(desk, p.inputs[2].id)
     let server = freemix.protocol.ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }
     let s = live_delay_status(desk, server, 0, "s")
@@ -91,21 +91,21 @@ test "live delay: the lanes share one memory limit and only readers may have one
     assert s.lanes[0].window_ms == 2000 && s.lanes[0].state == .Waiting
     // The first lane fits by itself; the second is told what is left for it.
     two.mib = .Some(600)
-    let .Err(e) = (try prepare_live_delays(p, two, 5)) else { assert false; return }
+    let .Err(e) = (try prepare_live_delays(p, two, 5, false, [])) else { assert false; return }
     assert e.message.contains("MiB are left") && e.message.contains("frames would fit")
     two.grants = [LiveDelayGrant { input: p.inputs[0].id.value, window: 40_000 }]
-    assert (try prepare_live_delays(p, two, 5)).is_err()
+    assert (try prepare_live_delays(p, two, 5, false, [])).is_err()
     p.inputs[0].kind = .Color
-    assert (try prepare_live_delays(p, ldd_launch(p, 10, 0), 5)).is_err()
-    assert (try prepare_live_delays(p, LiveDelayLaunch { grants: [LiveDelayGrant { input: 9999, window: 9 }] }, 5)).is_err()
-    assert prepare_live_delays(p, LiveDelayLaunch {}, 5)?.rows.is_empty()
+    assert (try prepare_live_delays(p, ldd_launch(p, 10, 0), 5, false, [])).is_err()
+    assert (try prepare_live_delays(p, LiveDelayLaunch { grants: [LiveDelayGrant { input: 9999, window: 9 }] }, 5, false, [])).is_err()
+    assert prepare_live_delays(p, LiveDelayLaunch {}, 5, false, [])?.rows.is_empty()
 }
 
 test "live delay: the project's delay moves picture and sound together and leaves other inputs alone" {
     let p = iso_project()?
     let id = p.inputs[0].id
     let show = freemix.engine.from_project(p)?
-    let desk = prepare_live_delays(p, ldd_launch(p, 10, 0), 5)?
+    let desk = prepare_live_delays(p, ldd_launch(p, 10, 0), 5, false, [])?
     let frames: Vec<freemix.render.SourceFrame> = []
     // Nothing is shown or counted before the source has started.
     assert ldd_go(mut desk, mut frames, mut show, p, .None) == (.None, .None)
@@ -137,7 +137,7 @@ test "live delay: pausing, freezing, losing and replacing the source on air" {
     let p = iso_project()?
     let id = p.inputs[0].id
     let show = freemix.engine.from_project(p)?
-    let desk = prepare_live_delays(p, ldd_launch(p, 10, 0), 5)?
+    let desk = prepare_live_delays(p, ldd_launch(p, 10, 0), 5, false, [])?
     let frames: Vec<freemix.render.SourceFrame> = []
     show = with_input(show, .SetInputVideoDelay { input: id, frames: 2 })
     for n in 0..6 { let _ = ldd_tick(mut desk, mut frames, mut show, p, .Some(n)) }
@@ -188,7 +188,7 @@ test "live delay: a six-channel movie is delayed where its reader delivers it" {
         let id = show.inputs[0].id
         p.inputs[0].kind = .Media { asset_uri: "asset://6.mkv", playback: freemix.model.MediaPlaybackSettings {} }
         show.inputs[0].source = .Media { asset_uri: "asset://6.mkv" }
-        live.delays = prepare_live_delays(p, LiveDelayLaunch { grants: [LiveDelayGrant { input: id.value, window: 6 }] }, 5)?
+        live.delays = prepare_live_delays(p, LiveDelayLaunch { grants: [LiveDelayGrant { input: id.value, window: 6 }] }, 5, false, [])?
         bind_delay_sources(mut live.delays, show)?
         show = with_input(show, .SetInputVideoDelay { input: id, frames: 3 })
         for tick in 0..9 {
@@ -227,7 +227,7 @@ test "live delay: orders freeze, rewind and loop the source they name, and no ot
         let p = iso_project()?
         let id = p.inputs[0].id
         let show = freemix.engine.from_project(p)?
-        let desk = prepare_live_delays(p, ldd_launch(p, 10, 4), 5)?
+        let desk = prepare_live_delays(p, ldd_launch(p, 10, 4), 5, false, [])?
         let frames: Vec<freemix.render.SourceFrame> = []
         assert apply_live_delay(mut desk, ldd_order(desk, .Freeze)) == .Some(.Empty)
         for n in 0..8 { let _ = ldd_tick(mut desk, mut frames, mut show, p, .Some(n)) }
@@ -284,7 +284,7 @@ test "live delay: a clip is saved past existing names while the source is replac
         let show = freemix.engine.from_project(p)?
         let launch = ldd_launch(p, 10, 6)
         launch.clips = .Some("/clips/save.mp4")
-        let desk = prepare_live_delays(p, launch, 5)?
+        let desk = prepare_live_delays(p, launch, 5, false, [])?
         let frames: Vec<freemix.render.SourceFrame> = []
         provide { LiveClipMovies(live_clip_spec(p, iso_config(p), launch)?) } {
             for n in 0..10 { let _ = ldd_tick(mut desk, mut frames, mut show, p, .Some(n)) }
@@ -324,7 +324,7 @@ test "live delay: an encoder that is full or gone never drops a frame in silence
         let show = freemix.engine.from_project(p)?
         let launch = ldd_launch(p, 10, 6)
         launch.clips = .Some("/clips/save.mp4")
-        let desk = prepare_live_delays(p, launch, 5)?
+        let desk = prepare_live_delays(p, launch, 5, false, [])?
         let frames: Vec<freemix.render.SourceFrame> = []
         provide { LiveClipMovies(live_clip_spec(p, iso_config(p), launch)?) } {
             for n in 0..10 { let _ = ldd_tick(mut desk, mut frames, mut show, p, .Some(n)) }
@@ -348,8 +348,8 @@ test "live delay: an encoder that is full or gone never drops a frame in silence
 test "deep: a linear show delays all the bits of its sources, or says that memory keeps it at 8" {
     let p = iso_project()?
     let launch = ldd_launch(p, 4, 0)
-    assert !prepare_live_delays(p, launch, 9)?.rows[0].ring.spec().deep
-    let desk = prepare_live_delays(p, launch, 9, true)?
+    assert !prepare_live_delays(p, launch, 9, false, [])?.rows[0].ring.spec().deep
+    let desk = prepare_live_delays(p, launch, 9, true, [])?
     assert desk.rows[0].ring.spec().deep && !desk.shallow
     let show = freemix.engine.from_project(p)?
     show.inputs[0].video_delay_frames = 1
@@ -371,6 +371,6 @@ test "deep: a linear show delays all the bits of its sources, or says that memor
     let d = p.settings.video.dims
     launch.grants[0].window = 200
     launch.mib = .Some(d.width * d.height * 4 * 210 / 1_048_576 + 220 * 1601 * 64 / 1_048_576 + 2)
-    let small = prepare_live_delays(p, launch, 9, true)?
+    let small = prepare_live_delays(p, launch, 9, true, [])?
     assert small.shallow && !small.rows[0].ring.spec().deep
 }

@@ -105,6 +105,8 @@ priv layer OmtCabled: freemix.network.OmtLink needs { OmtCables } {
     fn close(id: u64) { OmtCables.close(id) }
 }
 
+priv bundle CabledOmt = { OmtCables.Memory, OmtCabled }
+
 test "omt peer: the live layer carries Program back into an input with sound and tally" {
     provide { OmtCables.Memory, OmtWork.Off, OmtCameras.Off, freemix.metal.MetalCompositor.Unavailable } {
         provide { OmtCabled, PictureRenderer.Local } {

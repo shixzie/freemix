@@ -3,8 +3,8 @@ namespace freemix_studio_main
 // The explanations of the Keyframes, Guests and Replay Angles pages: what each
 // control is, why it is off, and its Spanish label.
 
-priv const GUIDE_KEYFRAME_FIELDS: [str; 14] = ["anim.choice", "anim.target", "anim.property", "anim.curve", "anim.preset", "anim.direction", "anim.time",
-    "anim.value", "anim.points", "anim.length", "anim.span", "anim.in", "anim.out", "anim.stagger"]
+priv const GUIDE_KEYFRAME_FIELDS: [str; 15] = ["anim.choice", "anim.target", "anim.property", "anim.curve", "anim.preset", "anim.direction", "anim.time",
+    "anim.value", "anim.points", "anim.length", "anim.span", "anim.in", "anim.out", "anim.stagger", "anim.local_name"]
 priv const GUIDE_GUEST_FIELDS: [str; 9] = ["guest.picture", "guest.sound", "guest.label", "guest.place", "guest.lifetime", "guest.language", "guest.site",
     "guest.to", "guest.draft"]
 
@@ -29,7 +29,10 @@ priv fn guide_keyframe_entries(mut o: Vec<GuideEntry>) {
     guide_add(mut o, "anim.track", KF_TRACK, 1, .Open, "Choose track keys", "Elegir las claves de la pista", "Chooses every key of this property.", "Elige todas las claves de esta propiedad.")
     guide_add(mut o, "anim.every", KF_EVERY, 1, .Open, "Choose all keys", "Elegir todas las claves", "Chooses every key of this animation.", "Elige todas las claves de esta animación.")
     guide_add(mut o, "anim.set", KF_SET, 1, .Edit, "Set key", "Fijar clave", "Gives the chosen key the typed time, value and curve.", "Da a la clave elegida el tiempo, el valor y la curva escritos.")
-    guide_add(mut o, "anim.apply", KF_PRESET, 1, .Edit, "Apply preset", "Aplicar animación preparada", "Writes the keys of the preset from the playhead.", "Escribe las claves de la animación preparada desde el cursor.")
+    guide_add(mut o, "anim.apply", KF_PRESET, 1, .Edit, "Apply preset", "Aplicar animación preparada", "Writes keys from the playhead. A saved title preset sets the reverse exit time of the entire title.", "Escribe claves desde el cursor. Una animación guardada fija el tiempo de salida inversa de todo el título.")
+    guide_add(mut o, "anim.library", KF_LIBRARY, 1, .Open, "Local preset library", "Biblioteca de animaciones", "Shows or hides the controls. Reopen to refresh the list.", "Muestra u oculta los controles. Vuelve a abrir para actualizar la lista.")
+    guide_add(mut o, "anim.store", KF_STORE, 1, .Edit, "Save local preset", "Guardar animación local", "Choose In or Out and select keys from one layer at two times. Titles include the reverse exit time.", "Elige entrada o salida y claves de una capa en dos momentos. Los títulos incluyen la duración de la salida inversa.")
+    guide_add(mut o, "anim.erase", KF_ERASE, 1, .Edit, "Delete local preset", "Eliminar animación local", "Choose a saved preset and type its exact name. Existing animations stay as they are.", "Elige una animación guardada y escribe su nombre exacto. Las animaciones del proyecto se conservan.")
     guide_add(mut o, "anim.retime", KF_RETIME, 1, .Edit, "Retime keys", "Cambiar la duración de las claves", "Scales the time between keys in proportion.", "Escala el tiempo entre claves en proporción.")
     guide_add(mut o, "anim.times", KF_TIMES, 1, .Edit, "Set title times", "Fijar los tiempos del título", "Changes the entrance, exit and delay without moving keys.", "Cambia la entrada, la salida y el retraso sin mover claves.")
     guide_add(mut o, "anim.back", KF_BACK, 1, .Open, "Playhead back", "Retroceder el cursor", "Moves the playhead one step back. Nothing on air changes.", "Retrocede un paso el cursor. Nada cambia al aire.")
@@ -110,7 +113,7 @@ priv fn guide_media_fields(mut o: Vec<GuideEntry>) {
     guide_field(mut o, "anim.target", .Open, "Layer or element", "Capa o elemento", "What the keys below move.", "Lo que mueven las claves de abajo.")
     guide_field(mut o, "anim.property", .Open, "Property", "Propiedad", "The property to animate. A dot marks those with keys.", "La propiedad que se anima. Un punto marca las que tienen claves.")
     guide_field(mut o, "anim.curve", .Edit, "Curve", "Curva", "How the value gets to the next key.", "Cómo llega el valor a la clave siguiente.")
-    guide_field(mut o, "anim.preset", .Edit, "Preset", "Animación preparada", "A ready-made entrance or exit.", "Una entrada o salida ya hecha.")
+    guide_field(mut o, "anim.preset", .Edit, "Preset", "Animación preparada", "Choose the direction first. A star marks presets saved here.", "Elige primero la dirección. Una estrella indica las animaciones guardadas aquí.")
     guide_field(mut o, "anim.direction", .Edit, "Preset direction", "Sentido de la animación", "In arrives at rest. Out leaves it.", "La entrada llega al reposo. La salida lo deja.")
     guide_field(mut o, "anim.time", .Edit, "Key time", "Momento de la clave", "Frames for a scene, milliseconds for a title. Set applies it.", "Fotogramas en una escena, milisegundos en un título. Aplicar lo fija.")
     guide_field(mut o, "anim.value", .Edit, "Key value", "Valor de la clave", "In the unit of its property. Set applies it.", "En la unidad de su propiedad. Aplicar lo fija.")
@@ -120,6 +123,7 @@ priv fn guide_media_fields(mut o: Vec<GuideEntry>) {
     guide_field(mut o, "anim.in", .Edit, "Title entrance, milliseconds", "Entrada del título, milisegundos", "How long the title takes to arrive.", "Lo que tarda el título en llegar.")
     guide_field(mut o, "anim.out", .Edit, "Title exit, milliseconds", "Salida del título, milisegundos", "The entrance plays backwards in this time.", "La entrada se reproduce al revés en este tiempo.")
     guide_field(mut o, "anim.stagger", .Edit, "Delay between elements, milliseconds", "Retraso entre elementos, milisegundos", "Each element starts this much later.", "Cada elemento empieza este tiempo después.")
+    guide_field(mut o, "anim.local_name", .Edit, "Motion preset name", "Nombre de la animación local", "Unique for this direction. A name can be up to 64 bytes.", "Único para esta dirección. El nombre puede tener hasta 64 bytes.")
     guide_field(mut o, "guest.picture", .Host, "Picture the guest sees", "Imagen que ve el invitado", "Apply return sends it.", "Aplicar retorno la envía.")
     guide_field(mut o, "guest.sound", .Host, "Sound the guest hears", "Sonido que oye el invitado", "The guest's own voice is left out.", "Sin la propia voz del invitado.")
     guide_field(mut o, "guest.label", .HostAdmin, "Who the invitation is for", "Para quién es la invitación", "Only for your list. The guest does not see it.", "Solo para tu lista. El invitado no lo ve.")
@@ -168,6 +172,17 @@ priv fn guide_keyframes_reason(s: KeyframesState, data: KeyframesData, tag: i64,
         KF_RETIME => return "Add keys at two times first. / Añade antes claves en dos momentos.",
         KF_TIMES => return "Only titles have these times. / Solo los títulos tienen estos tiempos.",
         _ => {}
+    }
+    return guide_animation_field(s, tag, id)
+}
+
+priv fn guide_animation_field(s: KeyframesState, tag: i64, id: str) -> str {
+    if s.library.pending.is_some() { return "Waiting for local presets. / Esperando las animaciones locales." }
+    if tag == KF_STORE || tag == KF_ERASE || id == "anim.local_name" {
+        if !s.library.shown { return "Open the local library. / Abre la biblioteca local." }
+        if s.library.problem is .Some(e) { return kf_store_problem(e) }
+        if tag == KF_ERASE { return "There are no saved presets. / No hay animaciones guardadas." }
+        return "Choose keys from one layer. / Elige claves de una capa."
     }
     if id == "anim.direction" { return "A title leaves by playing its entrance backwards. / Un título sale repitiendo la entrada al revés." }
     if id == "anim.points" && kf_segment(s).is_some() { return "Choose the Custom curve first. / Elige antes la curva Custom." }
@@ -286,6 +301,7 @@ priv fn guide_media_short(english: str) -> str {
         // Keyframes
         "Undo" => "Deshac.", "Redo" => "Rehac.", "Add key" => "Añadir", "Paste" => "Pegar", "Track" => "Pista", "Apply preset" => "Aplicar modelo", "All keys" => "Todas",
         "Retime" => "Escalar", "Set times" => "Fijar tiempos", "In" => "Entrada", "Out" => "Salida",
+        "Library" => "Biblioteca", "Save preset" => "Guardar modelo", "Delete preset" => "Eliminar modelo",
         "Slide, left" => "Desde izquierda", "Slide, right" => "Desde derecha", "Slide, top" => "Desde arriba", "Slide, bottom" => "Desde abajo", "Pop" => "Salto", "Drop" => "Caída",
         // Guests
         "Admit" => "Admitir", "Decline" => "Rechazar", "Mic: on" => "Micro: sí", "Mic: off" => "Micro: no", "Camera: on" => "Cámara: sí", "Camera: off" => "Cámara: no",
@@ -316,7 +332,7 @@ priv fn guide_media_short(english: str) -> str {
 priv fn guide_media_buttons() -> Vec<(i64, i64, str)> {
     [(KF_SAVE, 1i64, "Save"), (KF_RELOAD, 1, "Reload"), (KF_KEEP, 1, "Keep mine"), (KF_UNDO, 1, "Undo"), (KF_REDO, 1, "Redo"), (KF_ADD, 1, "Add key"), (KF_REMOVE, 1, "Remove"),
         (KF_COPY, 1, "Copy"), (KF_PASTE, 1, "Paste"), (KF_TRACK, 1, "Track"), (KF_EVERY, 1, "All keys"), (KF_SET, 1, "Set"), (KF_PRESET, 1, "Apply preset"), (KF_RETIME, 1, "Retime"),
-        (KF_TIMES, 1, "Set times"),
+        (KF_TIMES, 1, "Set times"), (KF_LIBRARY, 1, "Library"), (KF_STORE, 1, "Save preset"), (KF_ERASE, 1, "Delete preset"),
         (QV_DECK_A, 1, "Replay A"), (QV_DECK_B, 1, "Replay B"), (QV_FOLLOW, 1, "Follow"), (QV_LIVE, 1, "Live"), (QV_RECORDED, 1, "Recorded"), (QV_DETAIL, 1, "Detail"),
         (QV_APPLY, 1, "Show angles"), (QV_AUTO, 1, "Automatic"), (QV_REVERT, 1, "Revert"), (QV_MORE, 1, "Cameras"), (QV_RETRY, 1, "Try again"),
         (DP_PAIR, 1, "New Viewer"), (DP_PAIR + 1, 1, "New Audio"), (DP_PAIR + 2, 1, "New Replay"), (DP_PAIR + 3, 1, "New Graphics"), (DP_PAIR + 4, 1, "New Operator"),
@@ -340,7 +356,7 @@ priv fn guide_bind_media(mut g: GuideDesk, l: GuideLists, p: MediaPanes) needs {
     let page: Option<WindowPage> = .Some(.Keyframes)
     let k = p.keys
     guide_pair(mut g, l, page, GUIDE_KEYFRAME_FIELDS, [k.choices.view, k.targets.view, k.channels.view, k.curves.view, k.presets.view, k.phases.view, k.time.view,
-        k.value.view, k.points.view, k.duration.view, k.span.view, k.length.view, k.leave.view, k.stagger.view])
+        k.value.view, k.points.view, k.duration.view, k.span.view, k.length.view, k.leave.view, k.stagger.view, k.name.view])
     for row in k.buttons { guide_bind(mut g, l, page, [row.1]) }
 
     page = .Some(.Guests)

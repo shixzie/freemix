@@ -1,0 +1,86 @@
+namespace freemix.live_source
+
+priv fn looping_file(path: str) -> Source needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, b"original")?
+    let original = std.sys.Fs.lstat(path)?
+    let clip = Clip { path: path.clone(), original: .Some(original) }
+    let spec = SourceSpec { input: .Clips { clips: [clip], repeat: true }, video: .Some(SMALL) }
+    let s = Source { id: 1, spec, repeat: true, paused: false, probes: Map.new(), video_done: false }
+    s.probes.insert(0, Streams { video: true, duration_ms: .Some(20_000) })
+    s
+}
+
+test "file loop: one prepared decoder is adopted without guessing a boundary or changing its command" {
+    provide { Host, ScriptedPipes } {
+        let dir = std.test.TempDir.with_prefix("fm-loop")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let s = looping_file(std.path.join(std.test.TempDir.path(dir), "2.mkv"))?
+        let dead: Vec<u64> = []
+        begin(mut s, 0)?
+        assert s.child == .Some(1) && s.next_loop is .At { frame: 487, .. }
+        s.frames_out = 486
+        prepare_loop(mut s, mut dead)
+        assert ScriptLog.launched().len() == 1
+        s.frames_out += 1
+        for _ in 0..3 { prepare_loop(mut s, mut dead) }
+        let calls = ScriptLog.launched()
+        assert calls.len() == 2 && calls[0].args == calls[1].args
+        assert s.child == .Some(1) && s.next_loop is .Open { id: 2, .. } && s.clip_ends.is_empty()
+        // The header said 500. The file itself gives us 497.
+        s.frames_out = 496
+        s.frames.push([1])
+        s.child = .None
+        advance(mut s, 1)?
+        assert s.clip_ends == [497u64]
+        begin(mut s, 2)?
+        assert s.child == .Some(2) && ScriptLog.launched().len() == 2
+        assert s.run_frames == 497 && s.next_loop is .At { frame: 984, .. }
+    }
+}
+
+test "file loop: replacement before preparation or adoption is never taken on trust" {
+    provide { Host, ScriptedPipes } {
+        let dir = std.test.TempDir.with_prefix("fm-loop")?
+        defer std.test.TempDir.close_quiet(move dir)
+        for early in [true, false] {
+            let path = std.path.join(std.test.TempDir.path(dir), "clip-${early}.mkv")
+            let s = looping_file(path)?
+            let dead: Vec<u64> = []
+            begin(mut s, 0)?
+            s.frames_out = 490
+            if early { std.sys.Fs.write(path, b"other")? }
+            prepare_loop(mut s, mut dead)
+            assert (s.next_loop is .Open { .. }) == !early
+            if !early { std.sys.Fs.write(path, b"other")? }
+            s.child = .None
+            advance(mut s, 1)?
+            let _ = pump(mut s, mut dead, 2)
+            assert s.stage == .Stopped && s.fault == .Some(.Replaced)
+            assert s.next_loop is .Off && s.child.is_none() && dead.is_empty()
+        }
+    }
+}
+
+test "file loop: a seek, an early duration estimate and single play do not keep a spare decoder" {
+    provide { Host, ScriptedPipes } {
+        let dir = std.test.TempDir.with_prefix("fm-loop")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let s = looping_file(std.path.join(std.test.TempDir.path(dir), "movie.mkv"))?
+        let dead: Vec<u64> = []
+        begin(mut s, 0)?
+        s.frames_out = 487
+        prepare_loop(mut s, mut dead)
+        assert s.next_loop is .Open { .. }
+        s.frames_out = 514
+        prepare_loop(mut s, mut dead)
+        assert s.next_loop is .Off
+        move_to(mut s, mut dead, 0, 100)
+        begin(mut s, 1)?
+        assert s.next_loop is .Off
+        move_to(mut s, mut dead, 0, 0)
+        s.repeat = false
+        begin(mut s, 2)?
+        assert s.next_loop is .Off
+        assert clip_duration(Clip { path: "", start_ms: 300, end_ms: .Some(1200) }, .Some(1000)) == .Some(700)
+    }
+}

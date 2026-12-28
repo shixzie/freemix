@@ -121,7 +121,7 @@ test "only a fresh Escape press stops" {
 test "the native presenter starts, polls and stops whatever displays are awake" {
     if std.os.target() is .MacOs {
         provide { PresenterSys, freemix.devices.Displays } {
-            provide { Stage.Mac(false) } { provide { Presenter.Live } {
+            provide { Stage.Mac(false) } { provide { DirectPresenter } {
                 let awake = Presenter.inventory()?.len() > 0
                 Presenter.start([program_on(0)])?
                 let _ = Presenter.poll(0)

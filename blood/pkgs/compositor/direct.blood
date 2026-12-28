@@ -4,7 +4,10 @@ namespace freemix.compositor
 // sampling and source-over without a per-pixel key, matte, mask or border.
 // Pixels equal the general path in compositor.blood exactly.
 
-priv fn direct_layer(layer: LayerSpec) -> bool {
+priv fn direct_layer(layer: LayerSpec, tilted: bool) -> bool {
+    // A tilted band can sample either complete axis. Avoid unbounded tables
+    // for such overscan by using the general per-pixel sampler.
+    if tilted && (layer.scale_width > MAX_SCENE_WIDTH || layer.scale_height > MAX_SCENE_HEIGHT) { return false }
     layer.sampling == .Nearest && layer.blend_mode == .Normal && layer.key is .None && layer.matte is .None
         && layer.mask is .None && layer.inset_border_width == 0
 }
@@ -12,34 +15,26 @@ priv fn direct_layer(layer: LayerSpec) -> bool {
 @inline(always)
 priv fn times(a: u32, b: u32) -> u32 { (a * b + 127) / 255 }
 
-/// Source byte offset contributed by each footprint column and row. A side
-/// turn makes footprint rows run along source columns.
-priv fn direct_tables(layer: LayerSpec, frame: freemix.types.RawVideo, source: CropRect) -> (Vec<u64>, Vec<u64>) {
-    let stride = frame.format.dims.width * 4
-    let across: Vec<u64> = Vec.with_capacity<u64>(layer.scale_width)
-    for i in 0..layer.scale_width {
-        across.push((source.x + std.num.min(i * source.width / layer.scale_width, source.width - 1)) * 4)
+/// Map only the visible indices. A quarter turn can reverse either axis.
+priv fn direct_axis(first: u64, count: u64, reverse: bool, extent: u64, origin: u64, size: u64, stride: u64) -> Vec<u64> {
+    let start = if reverse { extent - first - count } else { first }
+    let offsets: Vec<u64> = Vec.with_capacity<u64>(count)
+    for i in start..start + count {
+        offsets.push((origin + i * size / extent) * stride)
     }
-    let down: Vec<u64> = Vec.with_capacity<u64>(layer.scale_height)
-    for i in 0..layer.scale_height {
-        down.push((source.y + std.num.min(i * source.height / layer.scale_height, source.height - 1)) * stride)
-    }
-    match layer.rotation {
-        .Deg0 => (across, down)
-        .Deg90 => {
-            down.reverse()
-            (down, across)
-        }
-        .Deg180 => {
-            across.reverse()
-            down.reverse()
-            (across, down)
-        }
-        .Deg270 => {
-            across.reverse()
-            (down, across)
-        }
-    }
+    if reverse { offsets.reverse() }
+    move offsets
+}
+
+/// Visible footprint columns and rows. A side turn makes footprint rows
+/// run along source columns. Even a Fill far outside the canvas stays cheap.
+priv fn direct_tables(layer: LayerSpec, frame: freemix.types.RawVideo, source: CropRect, visible: CropRect) -> (Vec<u64>, Vec<u64>) {
+    let side = layer.rotation is .Deg90 | .Deg270
+    let (x, y, w, h) = if side { (visible.y, visible.x, visible.height, visible.width) }
+        else { (visible.x, visible.y, visible.width, visible.height) }
+    let across = direct_axis(x, w, layer.rotation is .Deg180 | .Deg270, layer.scale_width, source.x, source.width, 4)
+    let down = direct_axis(y, h, layer.rotation is .Deg90 | .Deg180, layer.scale_height, source.y, source.height, frame.format.dims.width * 4)
+    if side { (down, across) } else { (across, down) }
 }
 
 @inline(always)
@@ -72,7 +67,10 @@ priv fn compose_direct_band(
     let y0 = std.num.max(top, row_start.to_i64())
     let y1 = std.num.min(bottom, row_end.to_i64())
     if x0 >= x1 || y0 >= y1 { return }
-    let (cols, rows) = direct_tables(layer, frame, source)
+    let visible = if tilt.is_some() { CropRect.new(0, 0, fw, fh) } else {
+        CropRect.new((x0 - left).to_u64(), (y0 - top).to_u64(), (x1 - x0).to_u64(), (y1 - y0).to_u64())
+    }
+    let (cols, rows) = direct_tables(layer, frame, source, visible)
     let straight = layer.alpha_mode == .Straight
     let data = frame.data.view_of()
     let fade = opacity.to_u32()
@@ -82,8 +80,7 @@ priv fn compose_direct_band(
         if tilt is .Some(t) {
             tilted_line(mut band[at..end], data, cols, rows, t, x0, y.to_i64(), straight, fade)
         } else {
-            let from = (x0 - left).to_u64()
-            level_line_fast(mut band[at..end], data, cols[from..from + (x1 - x0).to_u64()], rows[(y.to_i64() - top).to_u64()], straight, fade)
+            level_line_fast(mut band[at..end], data, cols, rows[(y.to_i64() - y0).to_u64()], straight, fade)
         }
     }
 }

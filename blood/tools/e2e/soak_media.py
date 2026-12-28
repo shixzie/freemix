@@ -1,11 +1,26 @@
 """Pictures that carry their own number and sound that says when it belongs, and the reading of both.
 A band at the top holds 40 cells: 8 bits of source, 16 of frame, 16 of check. Every 30th frame is flashed
 and a 40 ms burst starts with it. Titles and stingers may cover the rest of the picture, not the band."""
-import array, os, subprocess, threading
+import array, math, os, subprocess, threading
 
 W, H, CELL, FPS, RATE = 320, 180, 8, 30, 48000
 LENGTH = 7680            # frames of a clip: 256 s, a whole number of AAC blocks, so a loop loses no sound
 TABLE = bytes(48 if v < 80 else 49 if v > 176 else 120 for v in range(256))
+REPLAY_RETENTION = 300
+REPLAY_INTERVAL = 200
+REPLAY_MARK = 6
+
+
+def replay_mib(width, height, seconds, pace):
+    """Size the two camera stores from replay_io/format.blood, including pinned events."""
+    # Each segment has two 64-byte blocks besides the frame headers. Allow
+    # even a one-picture segment after a dropout, plus stereo f32 audio.
+    per_second = (width * height * 4 + 3 * 64) * FPS + RATE * 2 * 4
+    # Keep both edges of an event (two-second segments) and one second
+    # for the operator's round trip. Events may outlive the rolling window.
+    captures = math.ceil(seconds / (REPLAY_INTERVAL * pace))
+    retained = REPLAY_RETENTION + 4 + captures * (REPLAY_MARK + 4 + 1)
+    return max(4096, (2 * per_second * retained + (1 << 20) - 1) >> 20)
 
 
 def checksum(source, frame):

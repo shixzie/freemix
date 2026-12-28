@@ -147,7 +147,7 @@ priv fn source_summary(source: freemix.protocol.WireInputSource) -> str {
         .Replay => "Replay deck / repetición",
         .ProgramFeed => "Program, previous frame / Programa, fotograma anterior",
         .PreviewFeed => "Preview, previous frame / Previo, fotograma anterior",
-        .Virtual { input } => "virtual input of ${input.value} / entrada virtual de ${input.value}",
+        .Virtual { input, .. } => "virtual input of ${input.value} / entrada virtual de ${input.value}",
         .Scene { scene } => "scene ${scene.value} / escena ${scene.value}",
         .Admitted { admission } => "admitted source ${admission} / fuente admitida ${admission}",
     }
@@ -159,8 +159,12 @@ priv fn press_confirms(until: u64, armed: Option<freemix.protocol.InputCommand>,
 }
 
 priv fn confirm_hint(armed: Option<freemix.protocol.InputCommand>) -> str {
+    if armed is .Some(.Look { input, .. }) {
+        return "Confirm picture and effects on input ${input.value}. This can change Program. / Confirma imagen y efectos en la entrada ${input.value}. Puede cambiar Programa."
+    }
     if armed is .Some(.Replace { input, source }) {
-        return "Press Confirm: input ${input.value} loses its present source and settings. New: ${source_summary(source)}. Undo Show Edit restores it. / Confirme para reemplazar."
+        let summary = source_summary(source)
+        return "Confirm replacing input ${input.value} and its settings with ${vs_say(summary, .En)}. Undo Show Edit restores it. / Confirma sustituir la entrada ${input.value} y sus ajustes por ${vs_say(summary, .Es)}. Deshacer restaura la entrada."
     }
     "Press Confirm to remove this input from the show. Undo Show Edit restores it."
 }
@@ -171,5 +175,6 @@ priv fn image_hint(view: freemix.studio_admin.OutputView, form: InputForm) -> Op
     let source = match form_source(form) { .Ok(source) => source, .Err(why) => return .Some(why) }
     // Say why only when neither button can use the source.
     if plan_input(view, form, IN_REPLACE).is_err() && plan_input(view, form, IN_ADD).is_err() { return .None }
-    .Some("Ready: ${source_summary(source)}")
+    let summary = source_summary(source)
+    .Some("Ready: ${vs_say(summary, .En)} / Listo: ${vs_say(summary, .Es)}")
 }

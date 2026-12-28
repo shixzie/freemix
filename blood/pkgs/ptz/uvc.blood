@@ -1,0 +1,154 @@
+namespace freemix.ptz
+
+// An opt-in local camera shares the desk's authority, input binding,
+// owner and clock. The device worker owns its descriptor and never calls
+// the driver while holding the desk. It sees one demand, never a backlog.
+@derive(Copy, Eq, Show)
+pub enum UvcMotion {
+    Stop
+    Idle
+    Drive { pan: i32, tilt: i32, zoom: i32, focus: i32 }
+    Place(CameraStand)
+    Focus(bool)
+}
+
+@derive(Copy, Eq, Show)
+pub struct UvcOrder {
+    pub ticket: u64 = 1
+    pub motion: UvcMotion = .Stop
+}
+
+@derive(Copy, Eq, Show)
+pub enum UvcLoss { Identity, Controls, Unavailable, Unknown }
+
+/// The live readings are in whole driver steps, relative to zero for
+/// pan and tilt. A setpoint or a cached control is never an observation.
+@derive(Copy, Eq, Show)
+pub struct UvcReading {
+    pub at: CameraStand
+    pub pan: AxisLimits
+    pub tilt: AxisLimits
+    pub zoom: Option<AxisLimits> = .None
+    pub focus: bool = false
+    pub auto: Option<bool> = .None
+    pub stable: bool = false
+}
+
+@derive(Copy)
+priv struct UvcChannel {
+    order: UvcOrder = UvcOrder {}
+    cue: Option<CameraCue> = .None
+    seen: Option<UvcReading> = .None
+    observed: Option<u64> = .None
+    start_by: Option<u64> = .None
+    loss: Option<UvcLoss> = .None
+}
+
+// No motion may start after waiting for a stalled worker. A running
+// command is still bounded by its own lease, even without another call.
+priv const UVC_WATCH_MS: u64 = 500
+
+priv fn uvc_want(mut camera: PtzCamera, motion: UvcMotion, now: u64, deadline: Option<u64> = .None) {
+    let u = camera.local
+    if u.loss.is_some() { return }
+    if motion == .Stop && u.order.motion == .Stop { return }
+    u.order = UvcOrder { ticket: u.order.ticket.saturating_add(1), motion }
+    u.cue = .None
+    u.start_by = if motion == .Stop { .None } else {
+        .Some(std.num.min(now.saturating_add(freemix.protocol.PTZ_MIN_HOLD_MS), deadline ?? std.u64.MAX))
+    }
+    camera.local = u
+}
+
+priv fn uvc_lost(mut camera: PtzCamera, loss: UvcLoss) {
+    if camera.local.loss.is_some() { return }
+    ptz_release(mut camera)
+    camera.local = UvcChannel { loss: .Some(loss) }
+}
+
+priv fn uvc_watch(mut camera: PtzCamera, now: u64) {
+    if !camera.live && uvc_resting(camera) { return }
+    let u = camera.local
+    if u.observed is .Some(at) && now.saturating_sub(at) > UVC_WATCH_MS {
+        uvc_lost(mut camera, .Unknown)
+    } else if u.start_by is .Some(by) && now > by { ptz_halt(mut camera, now) }
+}
+
+priv fn uvc_place_valid(seen: UvcReading, place: CameraStand) -> bool {
+    if seen.pan.clamp(place.pan) != place.pan || seen.tilt.clamp(place.tilt) != place.tilt { return false }
+    if place.zoom is .Some(z) { return seen.zoom is .Some(range) && range.clamp(z) == z }
+    true
+}
+
+priv fn uvc_ready(c: PtzCamera) -> bool {
+    c.local.loss.is_none() && c.local.seen.is_some() && c.local.order.motion != .Stop
+}
+
+priv fn uvc_resting(c: PtzCamera) -> bool {
+    c.local.order.motion == .Idle && c.local.seen is .Some(reading) && reading.stable
+}
+
+/// Called only after the ordinary authorization and target tests.
+/// A second speed from this holder may replace a speed in the same lease.
+priv fn uvc_order_allowed(c: PtzCamera, cmd: freemix.protocol.PtzCommand) -> Option<freemix.protocol.PtzFault> {
+    let .Some(s) = c.local.seen else { return .Some(.Offline) }
+    let driving = c.local.order.motion is .Drive { .. }
+    if !uvc_resting(c) && !(driving && cmd is .Drive { .. }) { return .Some(.Busy) }
+    match cmd {
+        .Drive { zoom, focus, .. } => {
+            if zoom != 0 && s.zoom.is_none() { return .Some(.Invalid) }
+            if focus != 0 && (!s.focus || s.auto == .Some(true)) { return .Some(.Invalid) }
+        }
+        .Place { pan, tilt, zoom, .. } => if !uvc_place_valid(s, CameraStand { pan, tilt, zoom }) { return .Some(.Invalid) }
+        .Focus { .. } => if s.auto.is_none() { return .Some(.Invalid) }
+        .Home { .. } => return .Some(.Invalid)
+        .Recall { .. } => return .Some(.Slot)
+        _ => ()
+    }
+    .None
+}
+
+/// The worker checks this immediately before each write, also after a
+/// slow read. Stop, replacement and lease expiry all invalidate the ticket.
+priv fn uvc_request(mut desk: PtzDeskState, input: u64, now: u64) -> Option<UvcOrder> {
+    let i = ptz_find(desk, input)?
+    if !(desk.cameras[i].grant.endpoint is .Uvc(_)) || desk.cameras[i].generation.is_none() { return .None }
+    ptz_step(mut desk.cameras[i], now)
+    if desk.cameras[i].local.loss.is_some() { return .None }
+    if !desk.cameras[i].live && uvc_resting(desk.cameras[i]) { return .None }
+    .Some(desk.cameras[i].local.order)
+}
+
+priv fn uvc_observed(
+    mut desk: PtzDeskState, input: u64, ticket: u64, result: Result<UvcReading, UvcLoss>, now: u64,
+) {
+    let .Some(i) = ptz_find(desk, input) else { return }
+    if !(desk.cameras[i].grant.endpoint is .Uvc(_)) { return }
+    if result is .Err(fault) { uvc_lost(mut desk.cameras[i], fault); return }
+    if uvc_request(mut desk, input, now) is .Some(current) && current.ticket == ticket && result is .Ok(sample) {
+        desk.cameras[i].local.seen = .Some(sample)
+        desk.cameras[i].local.observed = .Some(now)
+        desk.cameras[i].local.start_by = .None
+        if sample.stable && !(current.motion is .Drive { .. }) {
+            desk.cameras[i].local.order.motion = .Idle
+            desk.cameras[i].local.cue = .None
+            desk.cameras[i].holder = .None
+            desk.cameras[i].until_ms = .None
+        }
+    }
+}
+
+priv fn uvc_status(u: UvcChannel, mut row: freemix.protocol.PtzDeskCamera) {
+    if u.loss is .Some(why) {
+        row.last = .Some(match why {
+            .Identity => "uvc_identity"
+            .Controls => "uvc_controls"
+            .Unavailable => "uvc_unavailable"
+            .Unknown => "uvc_outcome_unknown"
+        })
+    }
+    if row.state == .Ready && row.resting && u.seen is .Some(s) {
+        row.position = .Some(freemix.protocol.PtzDeskPosition { pan: s.at.pan, tilt: s.at.tilt, zoom: s.at.zoom })
+        row.settled = .Some(true)
+    }
+}

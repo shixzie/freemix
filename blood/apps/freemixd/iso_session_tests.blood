@@ -112,7 +112,7 @@ test "iso timecode: cameras and Program that start on different frames line up i
             live.iso = IsoDesk { plans: ses_plans(p, ses_launch(p, "${dir}/iso")) }
             let show = freemix.engine.authority_show(core.engine)
             let before = freemix.engine.step(show, .Cut).show.switcher.mix(1).map { move m => m.program }
-            provide { std.sys.Stdio.Capture, freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}), InputQueue.Off, TimedImageQueue.Off, SessionFiles.Now, MediaDriver.Connected } {
+            provide { std.sys.Stdio.Capture, freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}), InputQueue.Off, TimedImageQueue.Off, SessionFiles.Now, TestMediaDriver } {
                 for i in 0..60 {
                     if i == 7 || i == 30 { live.iso.requested = true }
                     if i == 40 { show = freemix.engine.step(show, .Cut).show }

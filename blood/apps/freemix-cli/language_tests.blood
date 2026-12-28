@@ -44,6 +44,8 @@ test "catalogs: both lists have the same values in both languages" {
 test "catalogs: errors in Spanish keep the words of the operator" {
     provide { freemix.catalog.Catalogs.BuiltIn, std.sys.MemFs } {
         let wrong = cli_run_in("es", ["stop"])
+        assert cli_run_in("es", ["new", "a.freemix", "--video", "1080x1920"]).stderr.contains("ANCHOxALTO@NUM/DEN")
+        assert cli_run_in("es", ["new", "a.freemix", "--newsroom", "--video", "1080x1920@60/1"]).stderr.contains("diseño fijo")
         assert wrong.exit_code == 2 && wrong.stderr == "error: orden desconocida `stop`\nejecuta `freemix-cli help` para ver el uso"
         assert cli_run_in("en", ["stop"]).stderr == "error: unknown command `stop`\nrun `freemix-cli help` for usage"
         assert cli_translate("error: the show has no input 4; nothing was changed", "es") == "error: el proyecto no tiene la entrada 4; no se cambió nada"

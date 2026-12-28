@@ -65,6 +65,9 @@ priv struct Channel {
     swap: Option<StripSwap> = .None
     meter: freemix.audio.MeterState
     stereo: StereoPeaks = StereoPeaks {}
+    /// Post-fader meter block, allocated only on a selected analysis strip.
+    signal: Vec<f32> = []
+    captured: bool = false
     /// Fader, pan and balance at the end of the last block it was heard in.
     level: Option<Level> = .None
     /// Where the last block left the mute and the aux sends.
@@ -139,6 +142,9 @@ pub struct LiveAudio {
     position: u64
     length: u64
     channels: Vec<Channel>
+    analysis: Vec<freemix.types.AnalysisSettings> = []
+    bus_signals: Vec<BusSignal> = []
+    quiet_signal: Vec<f32> = []
     patches: Vec<ChannelPatch>
     mixes: Vec<Mix>
     destinations: Vec<Destination>

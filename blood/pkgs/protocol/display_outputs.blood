@@ -84,7 +84,14 @@ priv fn display_source_valid(source: DisplayOutputSource) -> bool {
     }
 }
 
+/// A wall fits its own guides to individual cells.
+pub fn DisplayOutputSource.can_show_guides(source: DisplayOutputSource) -> bool {
+    source == .Program || source == .Preview || source is .Output(_)
+}
+
 pub fn DisplayOutputConfig.is_valid(c: DisplayOutputConfig) -> bool {
+    if c.show_guides.is_some() && (!(c.display is .Id(_)) || !c.source.can_show_guides()) { return false }
+    if c.projection is .Some(p) && (!(c.display is .Id(_)) || !p.is_valid()) { return false }
     c.display.is_valid() && display_source_valid(c.source) && !(c.mode is .Exact(m) && !m.is_valid())
 }
 

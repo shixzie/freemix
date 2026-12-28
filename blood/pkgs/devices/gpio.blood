@@ -1,0 +1,85 @@
+namespace freemix.devices
+
+// Output-only indicator lamps. Linux GPIO character device v2, 64-bit
+// little endian (include/uapi/linux/gpio.h). A bank belongs to its line
+// descriptor. The helper never exports a pin or accepts a device path.
+pub const GPIO_LAMPS: u64 = 16
+priv const GPIO_INFO: u64 = 0x8044_b401
+priv const GPIO_LINES: u64 = 0xc250_b407
+priv const GPIO_SET: u64 = 0xc010_b40f
+
+/// A single atomic request. Bit i is offset[i], not GPIO i.
+pub struct GpioBank {
+    priv number: u32
+    priv label: str
+    priv offsets: Vec<u32>
+    priv mask: u64
+}
+
+pub fn GpioBank.make(number: u32, label: str, offsets: [u32]) -> Option<GpioBank> {
+    if number > 65_535 || label.is_empty() || label.len() >= 32 || offsets.is_empty() || offsets.len() > GPIO_LAMPS {
+        return .None
+    }
+    for b in std.bytes.of_str(label) { if b < 32 || b == 127 { return .None } }
+    for i in 0..offsets.len() {
+        if offsets[i] > 65_535 { return .None }
+        for j in 0..i { if offsets[j] == offsets[i] { return .None } }
+    }
+    .Some(GpioBank { number, label: label.clone(), offsets: offsets.to_vec(), mask: (1u64 << offsets.len()) - 1 })
+}
+
+pub fn GpioBank.lines(bank: GpioBank) -> [u32] { bank.offsets }
+
+priv fn gpio_matches(bank: GpioBank, reply: [u8]) -> bool {
+    if reply.len() != 68 || reply[32 + bank.label.len()] != 0 || reply[32..32 + bank.label.len()] != std.bytes.of_str(bank.label) { return false }
+    let count = std.bytes.load_u32_le(reply, 64)
+    for offset in bank.offsets { if offset >= count { return false } }
+    true
+}
+
+/// 64 offsets, consumer, config, count and reserved fields, then the
+/// kernel's descriptor. Set every line inactive at acquisition.
+priv fn gpio_request(bank: GpioBank) -> Vec<u8> {
+    let buf = Vec.zeroed_u8(592)
+    for i in 0..bank.offsets.len() { std.bytes.store_u32_le_slice(mut buf, i * 4, bank.offsets[i]) }
+    let owner = b"FreeMix tally"
+    for i in 0..owner.len() { buf[256 + i] = owner[i] }
+    std.bytes.store_u64_le_slice(mut buf, 288, 8) // GPIO_V2_LINE_FLAG_OUTPUT
+    std.bytes.store_u32_le_slice(mut buf, 296, 1) // one config attribute
+    std.bytes.store_u32_le_slice(mut buf, 320, 2) // OUTPUT_VALUES, all zero
+    std.bytes.store_u64_le_slice(mut buf, 336, bank.mask)
+    std.bytes.store_u32_le_slice(mut buf, 560, bank.offsets.len().to_u32())
+    move buf
+}
+
+pub service GpioLamps {
+    fn claim(bank: GpioBank) -> Option<i32>
+    fn set(bank: GpioBank, handle: i32, bits: u64) -> bool
+    fn release(handle: i32)
+}
+
+pub layer GpioLamps.Linux: GpioLamps needs { LinuxDeviceSys } {
+    fn claim(bank: GpioBank) -> Option<i32> {
+        if !(std.os.target() is .Linux) { return .None }
+        // O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
+        let chip = linux_device_open("/dev/gpiochip${bank.number}", 0x000a_0800) catch { _ => return .None }
+        defer { let _ = LinuxDeviceSys.vls_close(chip) }
+        let info: [u8; 68] = [0u8; 68]
+        linux_device_request(chip, GPIO_INFO, mut info) catch { _ => return .None }
+        if !gpio_matches(bank, info) { return .None }
+        let request = gpio_request(bank)
+        linux_device_request(chip, GPIO_LINES, mut request) catch { _ => return .None }
+        let handle = std.bytes.load_u32_le(request, 588).cast_signed()
+        if handle < 0 { .None } else { .Some(handle) }
+    }
+    fn set(bank: GpioBank, handle: i32, bits: u64) -> bool {
+        if !(std.os.target() is .Linux) || handle < 0 || (bits & bank.mask) != bits { return false }
+        let values: [u8; 16] = [0u8; 16]
+        std.bytes.store_u64_le_slice(mut values, 0, bits)
+        std.bytes.store_u64_le_slice(mut values, 8, bank.mask)
+        (try linux_device_request(handle, GPIO_SET, mut values)).is_ok()
+    }
+    fn release(handle: i32) {
+        if std.os.target() is .Linux && handle >= 0 { let _ = LinuxDeviceSys.vls_close(handle) }
+    }
+}

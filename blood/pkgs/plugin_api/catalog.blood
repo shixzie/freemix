@@ -18,6 +18,8 @@ pub const MAX_NAME_BYTES: u64 = 128
 pub struct InstalledPlugin {
     pub manifest: PluginManifest,
     pub name: str,
+    /// Leaf that provided this manifest. Empty for a standalone parse.
+    pub directory: str = ""
 }
 
 pub fn InstalledPlugin.id(plugin: InstalledPlugin) -> PluginId {
@@ -128,9 +130,16 @@ priv fn parse_u32_field(field: str, value: str) -> u32 fails { CatalogError } {
     }
 }
 
+priv fn add_requested(mut capabilities: Vec<CapabilityId>, value: str) fails { CatalogError } {
+    if capabilities.len() >= MAX_CATALOG_CAPABILITIES { fail CatalogError.TooManyCapabilities }
+    if !catalog_identifier_valid(value) { fail CatalogError.InvalidField("capability".clone()) }
+    capabilities.push(CapabilityId.new(value))
+}
+
 /// Parses one `plugin.ini` manifest: `key=value` lines, `#` comments, defaults
 /// of id for name and 0 for versions, up to 32 capability lines.
 pub fn parse_manifest(text: str) -> InstalledPlugin fails { CatalogError } {
+    if text.len() > MAX_MANIFEST_BYTES { fail CatalogError.TooLarge }
     let id: Option<str> = .None
     let name: Option<str> = .None
     let api_major: Option<u16> = .None
@@ -140,9 +149,7 @@ pub fn parse_manifest(text: str) -> InstalledPlugin fails { CatalogError } {
     for raw_line in text.lines() {
         let line = raw_line.trim()
         if line.is_empty() || line.starts_with("#") { continue }
-        let eq = find_byte(line, 61)
-        if eq is .None { fail CatalogError.Syntax(line.clone()) }
-        let eq_at = eq ?? 0
+        let .Some(eq_at) = find_byte(line, 61) else { fail CatalogError.Syntax(line.clone()) }
         let key = line[0..eq_at].trim()
         let value = line[eq_at + 1..line.len()].trim()
         if key == "id" {
@@ -161,119 +168,51 @@ pub fn parse_manifest(text: str) -> InstalledPlugin fails { CatalogError } {
             if state_version is .Some(_) { fail CatalogError.DuplicateField("state_version".clone()) }
             state_version = .Some(parse_u32_field("state_version", value)?)
         } else if key == "capability" {
-            if capabilities.len() >= MAX_CATALOG_CAPABILITIES { fail CatalogError.TooManyCapabilities }
-            if !catalog_identifier_valid(value) {
-                fail CatalogError.InvalidField("capability".clone())
-            }
-            capabilities.push(CapabilityId.new(value))
+            add_requested(mut capabilities, value)?
         } else {
             fail CatalogError.InvalidField(key.clone())
         }
     }
-    if id is .None { fail CatalogError.MissingField("id".clone()) }
-    let id_value = id ?? ""
+    let .Some(id_value) = id else { fail CatalogError.MissingField("id".clone()) }
     if !catalog_identifier_valid(id_value) { fail CatalogError.InvalidField("id".clone()) }
-    let name_value = match name {
-        .Some(value) => value.clone(),
-        .None => id_value.clone(),
-    }
+    let name_value = name ?? id_value.clone()
     if name_value.is_empty() || name_value.len() > MAX_NAME_BYTES {
         fail CatalogError.InvalidField("name".clone())
     }
     let manifest = PluginManifest.new(
         PluginId.new(id_value),
-        ApiVersion.new(match api_major { .Some(v) => v, .None => 0 }, match api_minor { .Some(v) => v, .None => 0 }),
-        StateVersion.new(match state_version { .Some(v) => v, .None => 0 }),
+        ApiVersion.new(api_major ?? 0, api_minor ?? 0),
+        StateVersion.new(state_version ?? 0),
     )
     manifest.requested_capabilities = capabilities
     InstalledPlugin { manifest, name: name_value }
 }
 
-@derive(Eq, Show)
-priv struct CatalogEntry {
-    directory: str,
-    text: str,
-}
-
-priv fn sort_catalog_entries(mut entries: Vec<CatalogEntry>) {
-    let i: u64 = 1
-    while i < entries.len() {
-        let key = entries[i].clone()
-        let j: u64 = i
-        while j > 0 && std.text.cmp(entries[j - 1].directory, key.directory) is .Greater {
-            entries[j] = entries[j - 1].clone()
-            j -= 1
+/// Consumes one parsed candidate in directory order. The first compatible
+/// declaration of an id wins. Keep its directory even after sorting by id.
+pub fn PluginCatalog.consider(mut catalog: PluginCatalog, directory: str, candidate: Result<InstalledPlugin, CatalogError>) {
+    let reason: CatalogError = if catalog.plugins.len() >= MAX_INSTALLED_PLUGINS {
+        .TooManyPlugins
+    } else if candidate is .Err(error) {
+        error.clone()
+    } else {
+        let .Ok(plugin) = candidate else { return }
+        if !(catalog.plugins.any { row => row.manifest.id == plugin.manifest.id }) {
+            catalog.plugins.push(InstalledPlugin { directory: directory.clone(), ..plugin.clone() })
+            catalog.plugins.sort_by { a, b => std.text.cmp(a.manifest.id.text, b.manifest.id.text) }
+            return
         }
-        entries[j] = key
-        i += 1
+        .DuplicateId(plugin.manifest.id.text.clone())
     }
-}
-
-priv fn insert_installed_sorted(mut plugins: Vec<InstalledPlugin>, plugin: InstalledPlugin) {
-    let at: u64 = 0
-    while at < plugins.len() {
-        if std.text.cmp(plugins[at].manifest.id.text, plugin.manifest.id.text) is .Greater { break }
-        at += 1
-    }
-    plugins.push(plugin.clone())
-    let j = plugins.len() - 1
-    while j > at {
-        plugins[j] = plugins[j - 1].clone()
-        j -= 1
-    }
-    plugins[at] = plugin.clone()
+    catalog.skipped.push(SkippedPlugin { directory: directory.clone(), reason })
 }
 
 /// Scans an in-memory list of `(directory, manifest_text)` entries. Malformed
 /// manifests are skipped and reported, never failing the whole scan.
 pub fn scan_entries(entries: Vec<(str, str)>) -> PluginCatalog {
-    let mapped: Vec<CatalogEntry> = Vec.new()
-    for entry in entries {
-        mapped.push(CatalogEntry { directory: entry.0.clone(), text: entry.1.clone() })
-    }
-    sort_catalog_entries(mut mapped)
-    let plugins: Vec<InstalledPlugin> = Vec.new()
-    let skipped: Vec<SkippedPlugin> = Vec.new()
-    for entry in mapped {
-        if plugins.len() >= MAX_INSTALLED_PLUGINS {
-            skipped.push(SkippedPlugin {
-                directory: entry.directory.clone(),
-                reason: .TooManyPlugins,
-            })
-            continue
-        }
-        if entry.text.len() > MAX_MANIFEST_BYTES {
-            skipped.push(SkippedPlugin {
-                directory: entry.directory.clone(),
-                reason: .TooLarge,
-            })
-            continue
-        }
-        let parsed: Option<InstalledPlugin> = try {
-            .Some(parse_manifest(entry.text)?)
-        } catch {
-            e => {
-                skipped.push(SkippedPlugin { directory: entry.directory.clone(), reason: e })
-                .None
-            }
-        }
-        match parsed {
-            .None => {}
-            .Some(plugin) => {
-                let duplicate = false
-                for existing in plugins {
-                    if existing.manifest.id == plugin.manifest.id { duplicate = true }
-                }
-                if duplicate {
-                    skipped.push(SkippedPlugin {
-                        directory: entry.directory.clone(),
-                        reason: .DuplicateId(plugin.manifest.id.text.clone()),
-                    })
-                } else {
-                    insert_installed_sorted(mut plugins, plugin)
-                }
-            }
-        }
-    }
-    PluginCatalog { plugins, skipped, error: .None }
+    let sorted = entries.clone()
+    sorted.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    let catalog = PluginCatalog.empty()
+    for entry in sorted { catalog.consider(entry.0, try parse_manifest(entry.1)) }
+    move catalog
 }

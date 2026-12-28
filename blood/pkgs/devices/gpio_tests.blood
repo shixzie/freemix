@@ -1,0 +1,41 @@
+namespace freemix.devices
+
+test "gpio lamps: an exact chip label and the whole offset list must match" {
+    assert GpioBank.make(0, "", [1]).is_none()
+    assert GpioBank.make(65_536, "abc", [1]).is_none()
+    assert GpioBank.make(0, "bad\nname", [1]).is_none()
+    assert GpioBank.make(0, "01234567890123456789012345678901", [1]).is_none()
+    assert GpioBank.make(0, "abc", []).is_none()
+    assert GpioBank.make(0, "abc", [3, 4, 3]).is_none()
+    assert GpioBank.make(0, "abc", [65_536]).is_none()
+    let lines: Vec<u32> = []
+    for i in 0..GPIO_LAMPS { lines.push(i.to_u32()) }
+    assert GpioBank.make(0, "abc", lines).is_some()
+    lines.push(17)
+    assert GpioBank.make(0, "abc", lines).is_none()
+    let .Some(bank) = GpioBank.make(2, "abc", [22, 0, 7]) else { return assert false }
+    let info = Vec.zeroed_u8(68)
+    for i in 0..3 { info[i + 32] = b"abc"[i] }
+    std.bytes.store_u32_le_slice(mut info, 64, 22)
+    assert !gpio_matches(bank, info)
+    std.bytes.store_u32_le_slice(mut info, 64, 23)
+    assert gpio_matches(bank, info)
+    assert !gpio_matches(bank, info[0..67])
+    info[35] = 100
+    assert !gpio_matches(bank, info)
+    info[35] = 0
+    info[34] = 100
+    assert !gpio_matches(bank, info)
+}
+
+test "gpio lamps: the v2 request takes only these lines, in order, initially low" {
+    let .Some(bank) = GpioBank.make(2, "abc", [42, 1, 99]) else { return assert false }
+    let req = gpio_request(bank)
+    assert req.len() == 592 && std.bytes.load_u32_le(req, 560) == 3
+    assert std.bytes.load_u32_le(req, 0) == 42 && std.bytes.load_u32_le(req, 4) == 1 && std.bytes.load_u32_le(req, 8) == 99
+    assert std.bytes.load_u64_le(req, 288) == 8 && std.bytes.load_u32_le(req, 296) == 1
+    assert std.bytes.load_u32_le(req, 320) == 2 && std.bytes.load_u64_le(req, 328) == 0
+    assert std.bytes.load_u64_le(req, 336) == 7
+    for b in req[344..560] { assert b == 0 }
+    for b in req[564..] { assert b == 0 }
+}

@@ -140,14 +140,21 @@ priv fn isf_text(j: IsfIndex, id: u64, limit: u64 = 256) -> str fails { IsfIssue
 
 priv fn isf_flag(j: IsfIndex, id: u64) -> bool fails { IsfIssue } {
     let n = j.nodes[id]
+    if (n.key == "PERSISTENT" || n.key == "FLOAT") && (n.raw == "0" || n.raw == "1") { return n.raw == "1" }
     std.json.decode<bool>(n.raw) catch { _ => fail issue(n.line, "expected boolean for ${n.key}") }
 }
 
 priv fn isf_identifier(j: IsfIndex, id: u64, mut names: Map<str, bool>) -> str fails { IsfIssue } {
     let name = isf_text(j, id, 64)?
     let line = j.nodes[id].line
+    check_isf_name(name, line, mut names)?
+    name
+}
+
+priv fn check_isf_name(name: str, line: u64, mut names: Map<str, bool>) fails { IsfIssue } {
     if name.is_empty() || name.starts_with("gl_") || name.contains("__") { fail issue(line, "invalid shader name") }
-    for reserved in ["TIME", "TIMEDELTA", "DATE", "FRAMEINDEX", "PASSINDEX", "RENDERSIZE", "isf_FragNormCoord", "main"] {
+    for reserved in ["TIME", "TIMEDELTA", "DATE", "FRAMEINDEX", "PASSINDEX", "RENDERSIZE", "isf_FragNormCoord", "main",
+        "freemix_Level", "freemix_Envelope", "freemix_Bands", "freemix_Onset", "freemix_FragColor"] {
         if name == reserved { fail issue(line, "reserved name ${name}") }
     }
     let b = std.bytes.of_str(name)
@@ -157,12 +164,12 @@ priv fn isf_identifier(j: IsfIndex, id: u64, mut names: Map<str, bool>) -> str f
     }
     if names.contains(name) { fail issue(line, "duplicate name ${name}") }
     names.insert(name.clone(), true)
-    name
 }
 
 @derive(std.Json)
 pub struct IsfPlan {
     pub inputs: Vec<IsfInput>
+    pub imports: Vec<IsfImport>
     pub passes: Vec<IsfPass>
     pub target_bytes: u64
     /// Offset immediately after the closing comment, and its one-based line in the original source.
@@ -172,6 +179,7 @@ pub struct IsfPlan {
 
 pub fn parse_isf(source: str, width: u64, height: u64) -> IsfPlan fails { IsfIssue } {
     if source.len() > ISF_SOURCE_BYTES { fail issue(1, "ISF source exceeds 1 MiB", .Limit) }
+    if source.contains("\0") { fail issue(1, "NUL in ISF source") }
     if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE { fail issue(1, "invalid output dimensions", .Limit) }
     let all = std.bytes.of_str(source)
     let b = all[0..std.num.min(all.len(), ISF_HEADER_BYTES)]
@@ -191,7 +199,7 @@ pub fn parse_isf(source: str, width: u64, height: u64) -> IsfPlan fails { IsfIss
     j.space(header)
     if j.at != end { fail issue(j.line, "extra text after header object") }
     if source[end + 2..source.len()].trim().is_empty() { fail issue(j.line, "missing shader body") }
-    isf_fields(j, root, ["ISFVSN", "DESCRIPTION", "CREDIT", "CATEGORIES", "INPUTS", "PASSES"])?
+    isf_fields(j, root, ["ISFVSN", "DESCRIPTION", "CREDIT", "CATEGORIES", "INPUTS", "PASSES", "IMPORTED"])?
     let version = isf_required(j, root, "ISFVSN")?
     let v = isf_text(j, version)?
     if v != "2" && v != "2.0" { fail issue(j.nodes[version].line, "expected ISF 2", .Unsupported) }
@@ -202,6 +210,7 @@ pub fn parse_isf(source: str, width: u64, height: u64) -> IsfPlan fails { IsfIss
     if isf_member(j, root, "INPUTS") is .Some(id) {
         for input in isf_array(j, id, 64)? { inputs.push(isf_input(j, input, mut names)?) }
     }
-    let (passes, target_bytes) = isf_passes(j, root, width, height, mut names)?
-    IsfPlan { inputs, passes, target_bytes, body_offset: end + 2, body_line: j.line }
+    let imports = isf_imports(j, root, mut names)?
+    let (passes, target_bytes) = isf_passes(j, root, width, height, inputs, mut names)?
+    IsfPlan { inputs, imports, passes, target_bytes, body_offset: end + 2, body_line: j.line }
 }

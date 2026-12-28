@@ -1,0 +1,44 @@
+namespace freemix.live_video
+
+// 4:2:2 with one 10-bit luma step per column, through the borrowed-frame
+// writer shared by ISO lanes and saved delay clips. Neutral chroma can be
+// downsampled without changing its value.
+priv fn dr_ramp(color: freemix.types.ColorMetadata) -> freemix.types.RawVideo {
+    let data: Vec<u8> = []
+    for _ in 0..4u64 {
+        for x in 0..878u64 { dp_push(mut data, 64 + std.num.min<u64>(876, x).to_u32()) }
+    }
+    for _ in 0..3512u64 { dp_push(mut data, 512) }
+    let source = fl_frame(1, .P210, 878, 4, color, move data)
+    source.frame.capture_timecode = .Some(freemix.types.Timecode { hours: 1, minutes: 2, seconds: 3, frames: 7, drop_frame: false })
+    source.frame.keyframe = false
+    move source.frame
+}
+
+test "deep recording: an 877-step ramp reaches the 4:2:0 writer with its transfer and label" {
+    for color in [DEEP_SDR, DEEP_HLG, DEEP_PQ] {
+        let source = dr_ramp(color)
+        let out = encoder_frame(source, 878, 4, .Some(color))?
+        assert out.format.pixel == .P010 && out.format.color == color && out.data.len() == 878 * 4 * 3
+        assert out.pts_ns == source.pts_ns && out.duration_ns == source.duration_ns && !out.keyframe
+        assert out.capture_timecode == source.capture_timecode && out.format.rate == source.format.rate
+        let distinct = 0u64
+        let seen: [bool; 1024] = [false; 1024]
+        for x in 0..877u64 {
+            let code = ds_code(out.data, .P010, x)
+            assert std.i64.abs(code - 64 - x.to_i64()) <= 1
+            if !seen[code.to_u64()] { distinct += 1; seen[code.to_u64()] = true }
+        }
+        assert distinct >= 860
+        for i in 3512u64..out.data.len() / 2 { assert std.i64.abs(ds_code(out.data, .P010, i) - 512) <= 1 }
+        let eight = encoder_frame(source, 878, 4, .None)?
+        assert eight.format.pixel == .Rgba8 && eight.capture_timecode == source.capture_timecode && eight.data.len() == 878 * 4 * 4
+    }
+}
+
+test "deep recording: another raster or a truncated provider never becomes a plausible frame" {
+    let bad = dr_ramp(DEEP_PQ)
+    assert (try encoder_frame(bad, 876, 4, .Some(DEEP_PQ))) is .Err(.InvalidCanvas)
+    let _ = bad.data.try_pop()
+    assert (try encoder_frame(bad, 878, 4, .Some(DEEP_PQ))).is_err()
+}

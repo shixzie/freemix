@@ -1,0 +1,120 @@
+namespace freemix_studio_main
+
+// Program is the bus. Other choices share the virtual input picker's full
+// identity. A vanished input must never silently fall back to Program.
+priv fn still_choices(view: freemix.studio_admin.OutputView, old: Option<freemix.studio_admin.InputIdentity>, same_server: bool)
+    -> (Vec<(Option<freemix.studio_admin.InputIdentity>, str)>, Option<freemix.studio_admin.InputIdentity>) {
+    let items: Vec<(Option<freemix.studio_admin.InputIdentity>, str)> = [(.None, "Program")]
+    for (source, name) in alias_choices(view) {
+        if source.id != 0 { items.push((.Some(source), name.clone())) }
+    }
+    if old is .Some(source) && (!same_server || view.input_for(source).is_none()) {
+        let missing = Option.Some(freemix.studio_admin.InputIdentity {})
+        items.push((missing, "Choose a source"))
+        return (items, missing)
+    }
+    (items, old)
+}
+
+priv struct StillPanel {
+    source: Picker<Option<freemix.studio_admin.InputIdentity>>
+    name: Ref
+    button: Ref
+    result: TextLine
+    detail: TextLine
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    seen: Option<u64> = .None
+}
+
+priv fn build_still(root: Ref, picks: Ref, mut faces: Vec<Face>) -> StillPanel needs { OutputKit, StudioWords } {
+    let label = text_line(root, 454.0, 124.0, 206.0, true)
+    put(mut label, "Still capture")
+    faces.push(Face { view: label.view, text: guide_label_text("Still capture") })
+    let source = picker<Option<freemix.studio_admin.InputIdentity>>(root, "Still source", "Program or an input.", 450.0, 150.0, 215.0)
+    let name = route_field(root, "PNG name", "Enter a file name without a folder or extension.", 454.0, 184.0, 168.0)
+    put_field(name, "FreeMix")
+    caption_at(root, 626.0, 186.0, 37.0, ".png")
+    let button = push_button(root, picks, "Capture PNG", TAG_STILL, spot(450.0, 212.0, 215.0, 28.0))
+    let result = text_line(root, 367.0, 265.0, 296.0, true)
+    let detail = text_line(root, 367.0, 284.0, 296.0)
+    OutputKit.selectable(result.view, true)
+    StillPanel { source, name, button, result, detail }
+}
+
+priv fn still_source(panel: StillPanel) -> Option<freemix.studio_admin.InputIdentity> needs { OutputKit } {
+    if panel.seen.is_none() { return .None }
+    selected(panel.source) ?? .Some(freemix.studio_admin.InputIdentity {})
+}
+
+priv fn read_still(panel: StillPanel, view: freemix.studio_admin.OutputView)
+    -> Result<freemix.studio_admin.StillShot, freemix.studio_admin.StillIssue> needs { OutputKit } {
+    let shot = freemix.studio_admin.StillShot {
+        source: still_source(panel),
+        server: panel.server.clone(), name: exact_text(panel.name),
+    }
+    if freemix.studio_admin.still_issue(view, shot) is .Some(issue) { return .Err(issue) }
+    .Ok(shot)
+}
+
+// The daemon acknowledges the queue before writing the PNG. Preserve the
+// receipt even when a new name or source needs attention.
+priv fn queued_still(file: str, issue: Option<freemix.studio_admin.StillIssue>, lang: freemix.ui.GuideLanguage) -> (str, str) {
+    let detail = if issue is .Some(why) { why.words().pick(lang) }
+        else if lang == .Es { "Verifica el PNG en la carpeta del servidor." } else { "Check the daemon folder for the PNG." }
+    (if lang == .Es { "En cola · ${file}" } else { "Queued · ${file}" }, detail)
+}
+
+priv fn still_feedback(notice: Option<freemix.studio_admin.StillNotice>, issue: Option<freemix.studio_admin.StillIssue>,
+    lang: freemix.ui.GuideLanguage) -> (str, str) {
+    let es = lang == .Es
+    let folder = if es { "Carpeta del servidor · --stills-dir" } else { "Daemon folder · --stills-dir" }
+    if notice is .Some(n) {
+        let source = match n.input { .Some(i) => "#${i.value}", .None => guide_label("Program", lang) }
+        let file = "${source} · ${n.file}"
+        match n.phase {
+            .Sending => return (if es { "Enviando ${file}" } else { "Sending ${file}" }, folder),
+            .Unknown => return (if es { "Sin confirmar · ${file}" } else { "Unconfirmed · ${file}" },
+                if es { "Revisa la carpeta antes de repetir." } else { "Check the folder before repeating." }),
+            .Refused(why) => return (if es { "Captura rechazada" } else { "Capture refused" }, (issue ?? why).words().pick(lang)),
+            .Queued => return queued_still(file, issue, lang),
+        }
+    }
+    let title = if es { "PNG sin pérdida de 8 bits" } else { "Lossless 8-bit PNG" }
+    if issue is .Some(why) { return (title, why.words().pick(lang)) }
+    (title, folder)
+}
+
+// The receipt includes an operator-supplied name. Expose its full unmodified
+// text to VoiceOver and the tooltip even when the visible name is clipped.
+priv fn still_line(mut line: TextLine, text: str) needs { OutputKit } {
+    if line.text == text { return }
+    line.text = text.clone()
+    OutputKit.set_text(line.view, given(text))
+    OutputKit.tip(line.view, given(text))
+    OutputKit.speak(line.view, given(text))
+}
+
+priv fn paint_still(mut panel: StillPanel, view: freemix.studio_admin.OutputView, lang: freemix.ui.GuideLanguage)
+    needs { OutputKit, StudioWords } {
+    if view.online && (panel.seen != .Some(view.catalogue_revision) || panel.server != view.catalogue_server) {
+        let (items, keep) = still_choices(view, still_source(panel), panel.server == view.catalogue_server)
+        fill_picker(mut panel.source, items)
+        pick_value(panel.source, keep)
+        panel.server = view.catalogue_server.clone()
+        panel.seen = .Some(view.catalogue_revision)
+    }
+    let issue: Option<freemix.studio_admin.StillIssue> = match read_still(panel, view) {
+        .Err(why) => .Some(why), .Ok(_) => .None,
+    }
+    OutputKit.enable(panel.source.view, view.online)
+    OutputKit.enable(panel.button, issue.is_none())
+    let (result, detail) = still_feedback(view.still, issue, lang)
+    still_line(mut panel.result, result)
+    still_line(mut panel.detail, detail)
+}
+
+priv fn press_still(mut b: Board, view: freemix.studio_admin.OutputView, mut out: BoardInput) needs { OutputKit } {
+    b.armed = 0
+    if !out.actions.is_empty() { return }
+    if read_still(b.still, view) is .Ok(shot) { out.actions.push(.Still(shot.clone())) }
+}

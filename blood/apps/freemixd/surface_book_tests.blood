@@ -15,6 +15,52 @@ priv fn sb_plug(name: str) needs { MidiSim } {
     MidiSim.plug([MidiEndpoint { id: 1, name: name.clone(), input: true }, MidiEndpoint { id: 2, name: name.clone(), input: false }])
 }
 
+test "surface profiles: the same station keeps separate bindings and stale edits out of another show" {
+    provide { std.sys.MemFs, std.sys.Net.Live } {
+        std.sys.Fs.make_dir_all("/etc/fm")?
+        let first = daemon_options("/a/show.freemix")?
+        let second = daemon_options("/b/show.freemix")?
+        std.sys.Fs.make_dir_all(first.bundle)?
+        std.sys.Fs.make_dir_all(second.bundle)?
+        let template = "/etc/fm/desk-{show}.json"
+        first.surface_file = .Some(template.clone())
+        second.surface_file = .Some(template.clone())
+        resolve_surface_file(mut first)?
+        resolve_surface_file(mut second)?
+        let .Some(one) = first.surface_file.clone() else { assert false; return }
+        let .Some(two) = second.surface_file.clone() else { assert false; return }
+        assert one != two && one.starts_with("/etc/fm/desk-") && !one.contains("{show}")
+        found_surface_file(one, first.bundle)?
+        found_surface_file(two, second.bundle)?
+        let own: Vec<u16> = []
+        let version = provide { SurfaceBook.Live(.Some(one.clone())) } {
+            let _ = load_surface(one, first.bundle, own)?
+            let empty = sb_ask(.List { from: 0 }, 1)?
+            let _ = sb_ask(.Device { version: empty.version.clone(), id: "desk", midi: "X-Touch", role: "audio" }, 2)?
+            assert SurfaceBook.store()
+            empty.version.clone()
+        }
+        provide { SurfaceBook.Live(.Some(two.clone())) } {
+            assert load_surface(two, second.bundle, own)?.layout.devices.is_empty()
+            let stale = freemix.protocol.SurfaceDeskAction.Device { version, id: "desk", midi: "X-Touch", role: "operator" }
+            assert (try sb_ask(stale, 3)) is .Err(why) && why.code == "surface_changed"
+            assert !SurfaceBook.store()
+        }
+        first.surface_file = .Some(template.clone())
+        resolve_surface_file(mut first)?
+        assert first.surface_file == .Some(one.clone())
+        provide { SurfaceBook.Off } { assert load_surface(one, first.bundle, own)?.layout.devices.len() == 1 }
+        first.surface_file = .Some(SB_PATH)
+        resolve_surface_file(mut first)?
+        assert first.surface_file == .Some(SB_PATH)
+        first.surface_file = .Some("/etc/{show}/desk.json")
+        assert (try resolve_surface_file(mut first)).is_err()
+        first.surface_file = .Some(template)
+        first.import_files = [one.clone()]
+        assert (try resolve_surface_file(mut first)).is_err()
+    }
+}
+
 test "surface profiles: a first controller is learned and bound in a running daemon, which keeps it in its file" {
     let core = su_core()
     provide { SuWire, MidiSystem.Sim, std.sys.Clock.Test, std.sys.MemFs, std.sys.Net.Live, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
@@ -32,7 +78,7 @@ test "surface profiles: a first controller is learned and bound in a running dae
                 std.sys.Clock.Test.advance(std.time.millis(500))
                 su_turn(1)
                 let first = sb_ask(.List { from: 0 }, 34)?
-                assert first.ports == .Some(["X-Touch"]) && first.profiles.len() == 9 && first.devices.is_empty() && first.file == "saved"
+                assert first.ports == .Some(["X-Touch"]) && first.profiles.len() == freemix.automation.SURFACE_PROFILES.len() && first.devices.is_empty() && first.file == "saved"
                 // Moving a control tells what it is, and moves nothing.
                 let before = SuStage.view().revision
                 assert sb_ask(.Learn { midi: "X-Touch" }, 35)?.learning == .Some("X-Touch")
@@ -85,6 +131,41 @@ test "surface profiles: a first controller is learned and bound in a running dae
                 assert SurfaceBook.store() && sb_ask(.List { from: 0 }, 2_002)?.file == "conflict" && sb_file() == "{\"version\":1,\"devices\":[]}"
                 ControlSurface.close()
             } }
+        }
+    }
+}
+
+test "surface profiles: the daemon connects two CDJ input ports and reloads their separate replay deck assignments" {
+    let core = su_core()
+    provide { SuWire, MidiSystem.Sim, std.sys.Clock.Test, std.sys.MemFs, std.sys.Net.Live, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        std.sys.Fs.make_dir_all("/etc/fm")?
+        std.sys.Fs.make_dir_all("/shows/a.freemix")?
+        found_surface_file(SB_PATH, "/shows/a.freemix")?
+        let none: Vec<u16> = []
+        provide { SurfaceBook.Live(.Some(SB_PATH)) } {
+            let config = SurfaceConfig { layout: .Some(load_surface(SB_PATH, "/shows/a.freemix", none)?), run: 9 }
+            provide { OscNet, SuAuthority(core), SurfaceMidi.Live } { provide { ControlSurface.Live(config) } {
+                assert ControlSurface.open()? == 0
+                MidiSim.plug([MidiEndpoint { id: 9, name: "CDJ-3000X", input: true }, MidiEndpoint { id: 6, name: "CDJ-3000", input: true }])
+                let first = sb_ask(.List { from: 0 }, 1)?
+                assert first.profiles.contains("cdj-3000-a") && first.profiles.contains("cdj-3000-b")
+                let left = sb_ask(.Profile { version: first.version.clone(), profile: "cdj-3000-a", id: "left", midi: "CDJ-3000", operator: false, skip: 0 }, 2)?
+                let _ = sb_ask(.Profile { version: left.version.clone(), profile: "cdj-3000-b", id: "right", midi: "CDJ-3000X", operator: false, skip: 0 }, 3)?
+                for frame in [1u64, 20, 40, 60] {
+                    std.sys.Clock.Test.advance(std.time.millis(500))
+                    su_turn(frame)
+                }
+                let page = sb_ask(.List { from: 0 }, 2_000)?
+                assert page.devices.len() == 2 && page.devices[0].connected && page.devices[1].connected
+                assert page.devices[0].role == "replay" && page.devices[1].role == "replay" && MidiSim.sent().is_empty()
+                assert SurfaceBook.store()
+                ControlSurface.close()
+            } }
+        }
+        provide { SurfaceBook.Off } {
+            let saved = load_surface(SB_PATH, "/shows/a.freemix", none)?
+            assert saved.layout.devices[0].deck == .A && saved.layout.devices[1].deck == .B
+            assert saved.wheels.len() == 6 && saved.layout.buttons.len() == 24
         }
     }
 }

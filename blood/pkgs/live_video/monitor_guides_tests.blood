@@ -1,5 +1,39 @@
 namespace freemix.live_video
 
+test "operator guides: a transparent monitor layer matches the multiview raster and never colours a margin" {
+    let project = mv_project(mv_plain([.Program, .Preview, mv_input(2), .Mix(1)]))
+    project.settings.video.dims = dims(1080, 1920)
+    project.safe_area_guides = freemix.model.SafeAreaGuideSelection {
+        action: true, title: true, center_16_9: true, center_4_3: true, outputs: true,
+        custom: [freemix.model.CustomGuide { x: 9999, y: 9999, width: 1, height: 1 }]
+    }
+    let canvas = project.settings.video.dims
+    let png = monitor_guide_png(project.safe_area_guides, canvas, .Some(dims(320, 180)))?
+    let cell = image.decode(png, image.Caps.default())?
+    let show = test_show()
+    let wall = render_multiview(mut Cache.new(), show, project, [], 1, .Multiview, 640, 360, .None, .None)?
+    let yellow = (255u8, 255u8, 0u8)
+    // A 101 by 180 picture with 109 pixels of padding on its left.
+    assert cell.w == 320 && cell.h == 180 && cell.pixels[4 * (179 * 320 + 209) + 3] == 255
+    for y in 0..180u64 {
+        for x in 0..320u64 {
+            let at = 4 * (y * 320 + x)
+            let marked = cell.pixels[at + 3] == 255
+            assert marked == (mv_pixel(wall, x, y) == yellow)
+            if marked {
+                assert x >= 109 && x < 210
+                assert (cell.pixels[at], cell.pixels[at + 1], cell.pixels[at + 2]) == yellow
+            }
+        }
+    }
+    let normal = image.decode(monitor_guide_png(project.safe_area_guides, canvas)?, image.Caps.default())?
+    assert normal.w == 180 && normal.h == 320 && normal.pixels[normal.pixels.len() - 1] == 255
+    let none = freemix.model.SafeAreaGuideSelection { title: false, outputs: true }
+    let blank = image.decode(monitor_guide_png(none, canvas)?, image.Caps.default())?
+    assert !blank.pixels.any { byte => byte != 0 }
+    assert (try monitor_guide_png(none, canvas, .Some(dims(321, 180)))) is .Err(.InvalidCanvas)
+}
+
 test "operator guides: saved SMPTE, cuts and custom outlines follow fitted bus pictures only" {
     let project = mv_project(mv_plain([.Program, .Preview, mv_input(2), .Mix(1)]))
     let saved = freemix.model.SafeAreaGuideSelection {
@@ -47,6 +81,23 @@ test "operator guides: portrait bars, default title, independent action and reje
     project.safe_area_guides.custom.push(freemix.model.CustomGuide { x: 9999, width: 2 })
     let bad = render_multiview(mut cache, show, project, [], 1, .Multiview, 240, 320, .None, .None)?
     assert bad.failures.is_empty() && mv_pixel(bad, 18, 80) != yellow
+}
+
+test "display guides: a custom outline belongs only to the marked copy of the source" {
+    let (show, project) = out_rig([(.Program, .All)])
+    let selection = freemix.model.SafeAreaGuideSelection {
+        title: false, custom: [freemix.model.CustomGuide { x: 0, y: 0, width: 1, height: 1 }],
+    }
+    let frame = out(show, project, 1)?
+    let original = frame.clone()
+    let .Some(marked) = guided_display(selection, frame) else { assert false; return }
+    assert frame == original && marked.pts_ns == frame.pts_ns && marked.format == frame.format
+    assert marked.data[0..4].to_vec() == [255u8, 255, 0, 255].to_vec()
+    assert marked.data[4..marked.data.len()].to_vec() == frame.data[4..frame.data.len()].to_vec()
+    selection.custom.clear()
+    assert guided_display(selection, frame).is_none()
+    frame.data.clear()
+    assert guided_display(project.safe_area_guides, frame).is_none()
 }
 
 test "operator guides: outputs bit never paints a bus, preview source or logical output" {

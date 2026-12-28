@@ -3,6 +3,8 @@ Package {
     deps: [
         Dep { name: "freemix.types" }
         Dep { name: "freemix.clock" }
+        Dep { name: "freemix.tempo" }
+        Dep { name: "freemix.clip_deck" }
         Dep { name: "freemix.command" }
         Dep { name: "freemix.switcher" }
         Dep { name: "freemix.model" }

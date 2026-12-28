@@ -1,8 +1,22 @@
 namespace freemixd_main
 
-pub const SURFACE_HELP: str = "  --control-surface FILE         use the MIDI devices, OSC addresses and tally displays named in\n                                this file (an absolute path outside every project). A missing file is\n                                made; Studio and 'freemix-cli remote ... surface' fill it.\n                                On Linux a ShuttlePRO also needs read access to its /dev/hidraw node,\n                                and a Stream Deck read and write access\n"
+pub const SURFACE_HELP: str = "  --control-surface FILE         MIDI, OSC and tally settings in a protected folder outside projects.\n                                Use an absolute path. A literal file shares bindings across shows.\n                                For separate bindings use e.g. /etc/fm/desk-{show}.json. {show} is\n                                the SHA-256 of the resolved project path. Moving a show starts fresh.\n                                A missing file is created. Set up devices in Studio or via 'surface'.\n                                On Linux a ShuttlePRO also needs read access to its /dev/hidraw node,\n                                and a Stream Deck read and write access\n"
 
-priv const SURFACE_OPTION: str = "--control-surface"
+
+/// Bind a station's local controls to the bundle it opened. A Save As can
+/// keep the same project ID. A name from the project cannot choose a file.
+priv fn resolve_surface_file(mut options: DaemonRuntimeOptions) needs { std.sys.Fs } fails { freemix.daemon_arguments.ArgError } {
+    let .Some(path) = options.surface_file else { return }
+    if !path.contains("{show}") { return }
+    if (std.path.parent(path) ?? "").contains("{show}") {
+        fail osc_arg_error("--control-surface accepts {show} only in the file name")
+    }
+    let root = feed_project_root(options.bundle) catch { _ => fail osc_arg_error(SurfaceFileError.Project.message()) }
+    options.surface_file = .Some(std.text.replace(path, "{show}", freemix.persistence.sha256_text(root)))
+    // The selected file must still be private after expanding its name.
+    check_launch_files(options)?
+    check_admission_launch(options.admissions, options)?
+}
 
 /// No message repeats a path, device name or port.
 @derive(Copy, Eq, Show)
@@ -34,26 +48,30 @@ pub fn SurfaceFileError.message(e: SurfaceFileError) -> str {
 
 /// Takes `--control-surface` out of `args` and returns the rest with its path.
 pub fn take_surface_option(args: Vec<str>) -> (Vec<str>, Option<str>) fails { freemix.daemon_arguments.ArgError } {
+    take_grant_file(args, "--control-surface")?
+}
+
+priv fn take_grant_file(args: Vec<str>, option: str) -> (Vec<str>, Option<str>) fails { freemix.daemon_arguments.ArgError } {
     let rest: Vec<str> = []
     let path: Option<str> = .None
     let at: u64 = 0
     while at < args.len() {
         let raw = args[at].clone()
         at += 1
-        let joined = raw.starts_with("${SURFACE_OPTION}=")
-        if raw != SURFACE_OPTION && !joined {
+        let joined = raw.starts_with("${option}=")
+        if raw != option && !joined {
             rest.push(raw)
             continue
         }
-        if path.is_some() { fail osc_arg_error("duplicate option `--control-surface`") }
+        if path.is_some() { fail osc_arg_error("duplicate option `${option}`") }
         let value: str = ""
         if joined {
-            value = raw[SURFACE_OPTION.len() + 1..].clone()
+            value = raw[option.len() + 1..].clone()
         } else if at < args.len() && !args[at].starts_with("--") {
             value = args[at].clone()
             at += 1
         }
-        if value.is_empty() { fail osc_arg_error("missing value for --control-surface") }
+        if value.is_empty() { fail osc_arg_error("missing value for ${option}") }
         path = .Some(value)
     }
     (rest, path)
@@ -108,7 +126,7 @@ pub fn load_surface(path: str, bundle: str, own: [u16]) -> freemix.automation.Su
             check_surface_ports(plan.layout, own)?
             let machine: Option<Vec<std.sys.Ipv4Addr>> = try std.sys.Net.local_addrs()
             check_surface_addresses(plan, own, machine)?
-            SurfaceBook.begin(text, own)
+            SurfaceBook.begin(document, text, own)
             plan
         }
     }

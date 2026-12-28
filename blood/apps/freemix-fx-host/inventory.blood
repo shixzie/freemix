@@ -1,0 +1,106 @@
+namespace freemix_fx_host
+
+// The scanner never loads a plug-in or creates a GL context. Every file
+// gets a new supervised process. Unknown leaves are ignored, denied ones
+// still get a row. Returned metadata cannot name a file for the next run.
+priv const MAX_SCAN: u64 = 128
+priv const SCAN_US: u64 = 60_000_000
+priv const EACH_US: u64 = 5_000_000
+
+@derive(std.Json)
+priv struct Entry { file: str, loaded: bool = false, detail: str = "", info: Option<freemix.effects.FxInfo> = .None }
+
+priv fn inventory(file: Pinned, room: Room) -> Option<str> {
+    let info = match room.renderer {
+        .Native { plug } => plug.info()
+        .Isf { shader } => {
+            let role = match shader.images { 0 => "source", 1 => "effect", _ => "mixer" }
+            freemix.effects.FxInfo { format: "ISF", name: std.path.file_name(file.path) ?? "", id: "", version: "2", role,
+                uniforms: shader.plan.inputs.clone() }
+        }
+    }
+    let text = std.json.encode(info)
+    if text.len() > freemix.effects.MAX_INVENTORY || !info.valid() { return .None }
+    .Some(move text)
+}
+
+priv fn scan_names(folder: str) -> Vec<str> needs { std.sys.Fs } fails { Stuck } {
+    let unavailable = Stuck { what: "select one absolute, readable effects folder" }
+    if !folder.starts_with("/") || folder.contains("\0") || (try std.sys.Fs.resolve(folder)) != .Ok(folder.clone()) { fail unavailable }
+    let names: Vec<str> = []
+    let entries = std.sys.Fs.list(folder) catch { _ => fail unavailable }
+    for e in entries {
+        if !e.name.ends_with(".fs") && !e.name.ends_with(".isf") && !e.name.ends_with(".so") { continue }
+        if names.len() == MAX_SCAN { fail Stuck { what: "choose a folder with at most ${MAX_SCAN} effects" } }
+        names.push(e.name.clone())
+    }
+    names.sort()
+    names
+}
+
+priv fn scan_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000 }
+
+// Never grant an entire folder of resources. Reject a mistake in an image
+// assignment before inspecting any file, including native code.
+priv fn scan_images(names: [str], options: [str]) -> Vec<Vec<str>> fails { Stuck } {
+    let bad = Stuck { what: "assign each image with --image shader.fs picture.png" }
+    if options.len() % 3 != 0 || options.len() > names.len() * freemix.effects.MAX_ISF_IMAGES * 3 { fail bad }
+    let images: Vec<Vec<str>> = []
+    for _ in names { images.push([]) }
+    for j in 0..options.len() / 3 {
+        let shader = options[j * 3 + 1]
+        let image = options[j * 3 + 2]
+        if options[j * 3] != "--image" || shader.ends_with(".so") || !freemix.effects.image_leaf(image) { fail bad }
+        let .Some(i) = names.find_index { n => n == shader } else { fail bad }
+        if images[i].len() == freemix.effects.MAX_ISF_IMAGES || (images[i].any { old => old == image }) { fail bad }
+        images[i].push(image.clone())
+    }
+    images
+}
+
+priv fn inspect_one(program: str, folder: str, leaf: str, images: Vec<str>, until: u64) -> Entry
+    needs { std.sys.Fs, std.sys.Clock, freemix.process.Processes, freemix.picture_ring.Sealed } fails { Stuck } {
+    let row = Entry { file: leaf.clone(), detail: "inspection timed out" }
+    if scan_now() >= until { row.detail = "scan time limit"; return row }
+    let selected = freemix.effects.grant_effect(folder, leaf, images) catch { _ => { row.detail = "a selected file is unavailable or not a direct regular file"; return row } }
+    let slot = freemix.effects.FxSlot.inspector(program, move selected) catch { _ => fail Stuck { what: "cannot start the inspection helper" } }
+    let deadline = std.num.min(until, scan_now() + EACH_US)
+    while scan_now() < deadline {
+        let moved = slot.turn(scan_now())
+        if slot.inspected() is .Some(info) { row.loaded = true; row.detail = ""; row.info = .Some(move info); break }
+        if slot.report().fault is .Some(fault) { row.detail = std.text.show(fault); break }
+        if !moved { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    let end = scan_now() + 2_000_000
+    while !slot.close() {
+        if scan_now() >= end { fail Stuck { what: "inspection helper did not stop" } }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    if slot.report().cleanup.is_some() { fail Stuck { what: "inspection helper cleanup failed" } }
+    row
+}
+
+priv fn scan(folder: str, options: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, freemix.process.Processes, freemix.picture_ring.Sealed } fails { Stuck } {
+    let program = std.sys.Fs.resolve("/proc/self/exe") catch { _ => fail Stuck { what: "cannot identify this effects helper" } }
+    let names = scan_names(folder)?
+    let images = scan_images(names, options)?
+    let end = scan_now() + SCAN_US
+    let exit: u8 = 0
+    for i in 0..names.len() {
+        let row = inspect_one(program, folder, names[i], images[i], end)?
+        if !row.loaded { exit = 3 }
+        std.sys.Stdio.write_out("${std.json.encode(row)}\n") catch { _ => fail Stuck { what: "cannot write the effects inventory" } }
+    }
+    exit
+}
+
+test "fx inventory: image permissions name exactly one shader and one leaf" {
+    let files = ["a.fs", "b.so", "c.isf"]
+    let images = scan_images(files, ["--image", "c.isf", "card.png", "--image", "a.fs", "sky.jpg"])?
+    assert images[0].len() == 1 && images[0][0] == "sky.jpg"
+    assert images[1].is_empty() && images[2].len() == 1 && images[2][0] == "card.png"
+    for bad in ["b.so", "absent.fs"] { assert (try scan_images(files, ["--image", bad.clone(), "sky.png"])).is_err() }
+    assert (try scan_images(files, ["--image", "a.fs", "../logo.png"])).is_err()
+    assert (try scan_images(files, ["--image", "a.fs", "logo.png", "--image", "a.fs", "logo.png"])).is_err()
+}

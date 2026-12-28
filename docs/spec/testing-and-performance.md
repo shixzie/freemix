@@ -207,8 +207,11 @@ The daemon shall measure, at low cost:
 - network queue, loss, retransmission and round trip;
 - time from command to acceptance and to effect.
 
-Frame times, alerts and machine counters exist on Linux. GPU counters do not. FFmpeg
-does not give the round trip of an SRT link.
+On Linux, frame times, alerts and machine counters include the busiest
+reporting DRM card when its load sensor is available. The daemon reports
+its own hardware encoder jobs separately from device capacity. Missing
+readings remain unavailable. FFmpeg does not give the round trip of an
+SRT link.
 
 ## 11. Release gates
 

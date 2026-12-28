@@ -1,0 +1,159 @@
+namespace freemix.effects
+
+// Compile each short dimension formula once. Fold fixed sizes at load and
+// keep only those that depend on live scalar inputs. No scripting engine,
+// file lookups or unbounded calls run as part of planning a picture.
+@derive(Copy, Eq, Show, std.Json)
+priv enum SizeOp {
+    Constant { value: f64 }
+    Input { index: u64, initial: f64 }
+    Add, Subtract, Multiply, Divide, Minimum, Maximum
+    Floor, Ceil, Round, Magnitude, Negate
+}
+
+priv struct Formula {
+    line: u64, width: u64, height: u64, at: u64 = 0
+    ops: Vec<SizeOp> = []
+}
+
+priv fn scalar_input(v: IsfUniform, line: u64) -> f64 fails { IsfIssue } {
+    match v {
+        .Flag { value, .. } => if value { 1.0 } else { 0.0 }
+        .Float { value } => value.to_f64()
+        .Long { value } => value.to_f64()
+        _ => fail issue(line, "a pass dimension needs a scalar input", .Unsupported)
+    }
+}
+
+priv fn Formula.variable(mut f: Formula, name: str, inputs: [IsfInput]) fails { IsfIssue } {
+    if name == "WIDTH" { f.ops.push(.Constant { value: f.width.to_f64() }); return }
+    if name == "HEIGHT" { f.ops.push(.Constant { value: f.height.to_f64() }); return }
+    let .Some(i) = inputs.find_index { input => input.name == name } else { fail issue(f.line, "unknown dimension input ${name}") }
+    let initial = scalar_input(default_uniform(inputs[i])?, f.line)?
+    f.ops.push(.Input { index: i, initial })
+}
+
+priv fn Formula.eat(mut f: Formula, b: [u8], c: u8) -> bool {
+    while f.at < b.len() && (b[f.at] == ' ' || b[f.at] == '\t') { f.at += 1 }
+    if f.at >= b.len() || b[f.at] != c { return false }
+    f.at += 1
+    true
+}
+
+priv fn Formula.call(mut f: Formula, name: str, b: [u8], inputs: [IsfInput], depth: u64) fails { IsfIssue } {
+    let fn_id: SizeOp = match name {
+        "floor" => .Floor
+        "ceil" => .Ceil
+        "round" => .Round
+        "abs" => .Magnitude
+        "max" => .Maximum
+        "min" => .Minimum
+        _ => fail issue(f.line, "unsupported dimension function ${name}", .Unsupported)
+    }
+    f.expression(b, inputs, depth + 1, false)?
+    if fn_id == .Maximum || fn_id == .Minimum {
+        if !f.eat(b, ',') { fail issue(f.line, "expected two arguments for ${name}") }
+        f.expression(b, inputs, depth + 1, false)?
+    }
+    if !f.eat(b, ')') { fail issue(f.line, "expected end of ${name}") }
+    f.ops.push(fn_id)
+}
+
+priv fn size_character(c: u8) -> bool {
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '.'
+}
+
+priv fn Formula.atom(mut f: Formula, b: [u8], inputs: [IsfInput], depth: u64) fails { IsfIssue } {
+    if depth > 12 { fail issue(f.line, "pass dimension is too deeply nested", .Limit) }
+    if f.eat(b, '-') { f.atom(b, inputs, depth + 1)?; f.ops.push(.Negate); return }
+    if f.eat(b, '(') {
+        f.expression(b, inputs, depth + 1, false)?
+        if !f.eat(b, ')') { fail issue(f.line, "unclosed dimension expression") }
+        return
+    }
+    let variable = f.eat(b, '$')
+    let start = f.at
+    while f.at < b.len() && size_character(b[f.at]) { f.at += 1 }
+    if start == f.at { fail issue(f.line, "expected dimension value") }
+    let word = std.text.from_utf8_lossy(b[start..f.at])
+    if variable { f.variable(word, inputs)?; return }
+    if f.eat(b, '(') { f.call(word, b, inputs, depth)?; return }
+    let number = std.num.parse_f64(word) catch { _ => fail issue(f.line, "unsupported dimension value", .Unsupported) }
+    if !number.is_finite() { fail issue(f.line, "nonfinite dimension") }
+    f.ops.push(.Constant { value: number })
+}
+
+priv fn Formula.expression(mut f: Formula, b: [u8], inputs: [IsfInput], depth: u64, product: bool) fails { IsfIssue } {
+    if product { f.atom(b, inputs, depth)? } else { f.expression(b, inputs, depth, true)? }
+    loop {
+        let op: SizeOp = if product {
+            if f.eat(b, '*') { .Multiply } else if f.eat(b, '/') { .Divide } else { return }
+        } else {
+            if f.eat(b, '+') { .Add } else if f.eat(b, '-') { .Subtract } else { return }
+        }
+        if product { f.atom(b, inputs, depth)? } else { f.expression(b, inputs, depth, true)? }
+        f.ops.push(op)
+    }
+}
+
+priv fn calculate(op: SizeOp, x: f64, y: f64, line: u64) -> f64 fails { IsfIssue } {
+    match op {
+        .Add => x + y
+        .Subtract => x - y
+        .Multiply => x * y
+        .Divide => { if y == 0.0 { fail issue(line, "zero dimension divisor") }; x / y }
+        .Minimum => std.num.min(x, y)
+        .Maximum => std.num.max(x, y)
+        .Floor => x.floor()
+        .Ceil => x.ceil()
+        .Round => x.round()
+        .Magnitude => x.abs()
+        .Negate => -x
+        _ => fail issue(line, "invalid dimension operation")
+    }
+}
+
+priv fn extent(ops: [SizeOp], fallback: u64, line: u64, values: [IsfUniform]) -> u64 fails { IsfIssue } {
+    if ops.is_empty() { return fallback }
+    if ops.len() > 64 { fail issue(line, "dimension too long", .Limit) }
+    let stack: [f64; 64] = [0.0; 64]
+    let n = 0u64
+    for op in ops {
+        let value = match op {
+            .Constant { value } => value
+            .Input { index, initial } => {
+                if !values.is_empty() && index >= values.len() { fail issue(line, "unknown dimension input") }
+                if values.is_empty() { initial } else { scalar_input(values[index], line)? }
+            }
+            _ => {
+                let unary = op == .Floor || op == .Ceil || op == .Round || op == .Magnitude || op == .Negate
+                let arity = if unary { 1u64 } else { 2 }
+                if n < arity { fail issue(line, "missing dimension argument") }
+                n -= arity
+                calculate(op, stack[n], if unary { 0.0 } else { stack[n + 1] }, line)?
+            }
+        }
+        if !value.is_finite() { fail issue(line, "nonfinite dimension result") }
+        stack[n] = value
+        n += 1
+    }
+    if n != 1 { fail issue(line, "unexpected dimension argument") }
+    let pixels = stack[0].floor()
+    if pixels < 1.0 || pixels > MAX_SIDE.to_f64() { fail issue(line, "dimension outside 1..4096", .Limit) }
+    pixels.to_u64()
+}
+
+priv fn isf_axis(j: IsfIndex, pass_id: u64, key: str, width: u64, height: u64, inputs: [IsfInput]) -> (u64, Vec<SizeOp>) fails { IsfIssue } {
+    let fallback = if key == "WIDTH" { width } else { height }
+    let .Some(id) = isf_member(j, pass_id, key) else { return (fallback, []) }
+    let n = j.nodes[id]
+    let text = if n.raw.starts_with("\"") { isf_text(j, id, 64)? } else { n.raw.clone() }
+    if text.len() > 64 { fail issue(n.line, "dimension too long", .Limit) }
+    let f = Formula { line: n.line, width, height }
+    f.expression(std.bytes.of_str(text), inputs, 0, false)?
+    if f.at != text.len() { fail issue(n.line, "unsupported dimension expression", .Unsupported) }
+    let empty: Vec<IsfUniform> = []
+    let size = extent(f.ops, fallback, n.line, empty)?
+    if !(f.ops.any { op => op is .Input { .. } }) { return (size, []) }
+    (size, move f.ops)
+}

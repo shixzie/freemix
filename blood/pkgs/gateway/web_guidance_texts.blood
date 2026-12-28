@@ -48,6 +48,7 @@ priv fn guide_session_texts(mut o: Vec<freemix.catalog.PageGuide>) {
 }
 
 priv fn guide_switch_texts(mut o: Vec<freemix.catalog.PageGuide>) {
+    web_guide(mut o, "monitors.guides", "Shows the project's safe areas and guide outlines on Preview and Program here only. Outputs stay unchanged.", "Muestra las áreas seguras y las guías del proyecto en vista previa y programa solo aquí. Las salidas no cambian.")
     web_guide(mut o, "op.cut", "Takes Preview to Program at once. Shortcut: C.", "Pasa la vista previa a Programa al instante. Atajo: C.")
     web_guide(mut o, "op.fade", "Fades from Program to Preview over the time beside it. Shortcut: F.", "Funde de Programa a la vista previa en el tiempo indicado al lado. Atajo: F.")
     web_guide(mut o, "op.black", "Fades Program to black over the time beside it. You are asked once more first. Shortcut: B.", "Funde Programa a negro en el tiempo indicado al lado. Antes se te pregunta otra vez. Atajo: B.")

@@ -1,0 +1,85 @@
+namespace freemix_cli_main
+
+priv const HAP_IMPORT_USAGE: str = "import-hap INPUT [--format auto|hap|alpha|q] [--plan]"
+priv const HAP_IMPORT_HELP: str = "Write INPUT.hap.mov beside an MP4, MOV, MKV or WebM. Auto keeps alpha. Use --plan to check the size first. Press Ctrl+C to cancel."
+priv const HAP_IMPORT_FLOOR: u64 = 64 * 1024 * 1024
+
+@derive(Copy, Eq)
+priv struct HapOptions {
+    kind: freemix.live_source.HapFormat = .Auto
+    plan: bool = false
+}
+
+priv fn hap_options(args: [str]) -> Option<HapOptions> {
+    if args.len() < 2 || !movie_path(args[1]) { return .None }
+    let options = HapOptions {}
+    let set = false
+    let i = 2u64
+    while i < args.len() {
+        match args[i] {
+            "--plan" if !options.plan => options.plan = true,
+            "--format" if !set && i + 1 < args.len() => {
+                i += 1
+                set = true
+                options.kind = match args[i] {
+                    "auto" => .Auto, "hap" => .Hap, "alpha" => .Alpha, "q" => .Q, _ => return .None,
+                }
+            },
+            _ => return .None,
+        }
+        i += 1
+    }
+    .Some(options)
+}
+
+priv fn hap_reason(error: freemix.live_source.HapFault) -> str {
+    match error {
+        .Path => "Choose a regular MP4, MOV, MKV or WebM file.",
+        .Collision => "The HAP destination exists. Move it or choose another source.",
+        .SourceChanged => "The source changed during import.",
+        .Probe => "Cannot inspect this movie.",
+        .Unsupported => "Choose one progressive SDR video track with square pixels, sides divisible by four and at most one audio track.",
+        .Timing => "The movie needs a constant frame rate between 1 and 240 fps.",
+        .Alpha => "This source has alpha. Use auto or alpha to preserve it.",
+        .Capacity => "HAP import allows up to 3600 pictures at 4096 by 2160 and 2 GiB per file.",
+        .NoSpace { needed } => "HAP import needs ${needed} free bytes plus a 64 MiB reserve.",
+        .Tool => "Cannot run ffprobe or ffmpeg.",
+        .Encoder => "Encoding failed. Check the movie and that ffmpeg includes the HAP encoder.",
+        .Timeout => "HAP import timed out.",
+        .Cancelled => "HAP import cancelled.",
+        .Verification => "The encoded movie failed verification.",
+        .Storage => "The output volume could not save this movie safely.",
+        .Cleanup => "Check the import directory for a partial file.",
+    }
+}
+
+priv fn hap_progress(watcher: std.sys.SignalWatcher, mut last: Option<freemix.live_source.HapProgress>, row: freemix.live_source.HapProgress) -> bool
+    needs { std.sys.Signals, std.sys.Stdio } {
+    if !((try std.sys.Signals.try_recv(watcher)) is .Ok(.None)) { return false }
+    if last != .Some(row) {
+        last = .Some(row)
+        std.sys.Stdio.eprintln("hap phase=${row.phase} frame=${row.frames} total=${row.total} max_bytes=${row.maximum_bytes}")
+    }
+    true
+}
+
+priv fn run_hap_import(args: [str]) -> CliOutcome
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Stdio, freemix.live_sink.Volume, freemix.process.Processes } {
+    if args.len() == 2 && (args[1] == "-h" || args[1] == "--help") {
+        return CliOutcome.success("freemix-cli ${HAP_IMPORT_USAGE}\n${HAP_IMPORT_HELP}\n")
+    }
+    let .Some(options) = hap_options(args) else { return CliOutcome.failure(2, "usage: freemix-cli ${HAP_IMPORT_USAGE}") }
+    let folder = freemix.persistence.path_parent(args[1])
+    let free = freemix.live_sink.Volume.available(if folder.is_empty() { "." } else { folder }) ?? 0
+    let budget = free.saturating_sub(HAP_IMPORT_FLOOR)
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]) catch {
+        _ => return CliOutcome.failure(1, "signals are unavailable")
+    }
+    defer { std.sys.Signals.close(move watcher) ?? () }
+    let last: Option<freemix.live_source.HapProgress> = .None
+    let out = freemix.live_source.import_hap(args[1], options.kind, options.plan, budget,
+        |row| hap_progress(watcher, mut last, row)) catch {
+        error => return CliOutcome.failure(if error == .Cancelled { 130u8 } else { 1u8 }, hap_reason(error))
+    }
+    CliOutcome.success("path=${out.path}\nformat=${out.format}\nframes=${out.frames}\nmax_bytes=${out.maximum_bytes}\navailable_bytes=${budget}\nbytes=${out.bytes}\n")
+}

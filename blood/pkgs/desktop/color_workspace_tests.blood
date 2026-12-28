@@ -39,7 +39,8 @@ test "color inspector: fixed slots, only on Color, every visible target reachabl
                 if !tiles[i].title.is_empty() { assert r.h >= tiles[i].size + 5.0 }
                 if tiles[i].action == .Idle { continue }
                 assert hit(tiles, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }) == tiles[i].action
-                assert tiles[i].hint.contains(" / ")
+                let help = color_hint(tiles[i].action)
+                assert help.contains(" / ") && tiles[i].hint == switcher_text(help, desk.spanish)
             }
         }
     }
@@ -66,7 +67,7 @@ test "color inspector: controls appear only while they can act, and never send a
     for action in [Action.Compare, .GrabChecked, .DropReference, .SampleMove(100, 0), .SplitAt(5_000), .SplitMove(200)] {
         assert !idle.contains(action)
     }
-    for kind in 0..5 { assert idle.contains(.Scope(kind)) }
+    for kind in 0..SCOPE_NAMES.len() { assert idle.contains(.Scope(kind)) }
     let traffic = pictures_on()
     let reference = Reference {}
     desk.preview_image = true

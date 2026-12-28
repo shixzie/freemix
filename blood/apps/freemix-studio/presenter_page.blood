@@ -34,6 +34,9 @@ priv struct PresenterData {
     /// Whether every input was asked.
     searched: bool = false
     input: u64 = 0
+    /// The read that first reported this page of this deck. Repeated polls
+    /// and larger pictures leave it alone.
+    stamp: u64 = 0
     slide: Option<freemix.protocol.PagedSlide> = .None
     /// Why there is no slide of `input`.
     fault: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
@@ -51,7 +54,7 @@ priv enum PresenterOutcome {
     Unknown
 }
 
-priv struct PresenterOrder { token: u64, input: u64, navigation: freemix.protocol.PagedNavigation }
+priv struct PresenterOrder { token: u64, input: u64, stamp: u64, navigation: freemix.protocol.PagedNavigation }
 
 priv struct PresenterState {
     input: u64 = 0
@@ -71,9 +74,17 @@ priv struct PresenterState {
 
 // ---- What is there -------------------------------------------------------
 
+priv fn presenter_operator(role: Option<freemix.protocol.Role>) -> bool { role is .Some(r) && r.allows_transition() }
+
+/// The server turns in list order and holds on the final slide.
+priv fn presenter_after(slide: freemix.protocol.PagedSlide) -> Option<u32> {
+    let next = freemix.protocol.PagedNavigation.Next.target(slide.current, slide.count)
+    if next == slide.current { .None } else { .Some(next) }
+}
+
 /// The slide of the chosen deck, not of the one before.
 priv fn presenter_slide(s: PresenterState, d: PresenterData) -> Option<freemix.protocol.PagedSlide> {
-    if !d.online || s.input == 0 || d.input != s.input { return .None }
+    if !d.online || !presenter_operator(d.role) || s.input == 0 || d.input != s.input { return .None }
     d.slide.clone()
 }
 
@@ -123,7 +134,7 @@ priv fn presenter_go(s: PresenterState, count: u32) -> Option<u32> {
 priv fn presenter_blocked(s: PresenterState, d: PresenterData) -> freemix.ui.GuideText {
     if !d.problem.en.is_empty() { return d.problem.clone() }
     if !d.online { return freemix.ui.guide_text("Not connected to the server yet.", "Todavía sin conexión con el servidor.") }
-    if d.role != .Some(.Admin) && d.role != .Some(.Operator) { return freemix.ui.guide_text("Slides and notes need an operator key.", "Las diapositivas y notas requieren una clave de operador.") }
+    if !presenter_operator(d.role) { return freemix.ui.guide_text("Slides and notes need an operator key.", "Las diapositivas y notas requieren una clave de operador.") }
     if d.decks.is_empty() {
         return if d.searched { freemix.ui.guide_text("This show has no slideshow or presentation.", "Este proyecto no tiene ninguna presentación.") }
             else { freemix.ui.guide_text("Looking for presentations.", "Buscando presentaciones.") }
@@ -148,7 +159,7 @@ priv fn presenter_off(s: PresenterState, d: PresenterData, tag: i64) -> freemix.
     }
     if !why.en.is_empty() { return why }
     if (tag == SV_BACK || tag == SV_TOP) && slide.current == 0 { return freemix.ui.guide_text("This is the first slide.", "Esta es la primera diapositiva.") }
-    if (tag == SV_NEXT || tag == SV_END) && slide.current + 1 >= slide.count { return freemix.ui.guide_text("This is the last slide.", "Esta es la última diapositiva.") }
+    if (tag == SV_NEXT || tag == SV_END) && presenter_after(slide).is_none() { return freemix.ui.guide_text("This is the last slide.", "Esta es la última diapositiva.") }
     if tag == SV_GO {
         let .Some(page) = presenter_go(s, slide.count) else { return freemix.ui.guide_text("Type a slide from 1 to ${slide.count}.", "Escribe una diapositiva de 1 a ${slide.count}.") }
         if page == slide.current { return freemix.ui.guide_text("This slide is on air already.", "Esta diapositiva ya está al aire.") }
@@ -189,7 +200,7 @@ priv fn presenter_press(mut s: PresenterState, d: PresenterData, tag: i64, now_m
     s.token += 1
     s.out = .Some(s.token)
     s.note = freemix.ui.guide_text("", "")
-    .Some(PresenterOrder { token: s.token, input: s.input, navigation })
+    .Some(PresenterOrder { token: s.token, input: s.input, stamp: d.stamp, navigation })
 }
 
 priv fn presenter_answer(mut s: PresenterState, token: u64, outcome: PresenterOutcome) {
@@ -212,6 +223,7 @@ priv fn presenter_refusal(code: str) -> freemix.ui.GuideText {
         "unavailable" => freemix.ui.guide_text("The slides are not ready yet.", "Las diapositivas aún no están listas."),
         "resource_exhausted" => freemix.ui.guide_text("Too many requests. Wait a moment.", "Demasiadas solicitudes. Espera un momento."),
         "invalid_command" => freemix.ui.guide_text("This input has no such slide any more.", "Esta entrada ya no tiene esa diapositiva."),
+        "revision_conflict" => freemix.ui.guide_text("The show or slide changed. Check the current slide before turning.", "El proyecto o la diapositiva cambió. Comprueba la diapositiva actual antes de pasar."),
         _ => freemix.ui.guide_text("The server did not turn the page.", "El servidor no pasó la página."),
     }
 }
@@ -232,8 +244,8 @@ priv fn presenter_line(s: PresenterState, d: PresenterData) -> freemix.ui.GuideT
 
 priv fn presenter_next(s: PresenterState, d: PresenterData) -> freemix.ui.GuideText {
     let .Some(slide) = presenter_slide(s, d) else { return freemix.ui.guide_text("", "") }
-    if slide.current + 1 >= slide.count { return freemix.ui.guide_text("Next: the end", "Siguiente: el final") }
-    if slide.next.is_empty() { return freemix.ui.guide_text("Next: slide ${slide.current + 2}", "Siguiente: diapositiva ${slide.current + 2}") }
+    let .Some(next) = presenter_after(slide) else { return freemix.ui.guide_text("Next: the end", "Siguiente: el final") }
+    if slide.next.is_empty() { return freemix.ui.guide_text("Next: slide ${next + 1}", "Siguiente: diapositiva ${next + 1}") }
     let title = slides_plain(slide.next)
     freemix.ui.guide_text("Next: ${title}", "Siguiente: ${title}")
 }

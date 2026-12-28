@@ -1,0 +1,143 @@
+namespace freemix_studio_main
+
+priv fn mt_view(s: DesignerState, x: f64, y: f64) -> freemix.desktop.CanvasPoint {
+    s.canvas.layer_point(3, freemix.desktop.CanvasPoint { x, y }) ?? freemix.desktop.CanvasPoint { x: std.f64.NAN, y: std.f64.NAN }
+}
+
+priv fn mt_fields(s: DesignerState) -> MatteForm { matte_shown(s.mattes, designer_matte_layers(s, s.lock), 3) }
+
+test "designer matte: drag on a turned crop edits the local draft until Save, arrows refine the selected point" {
+    let layer = dz_layer(3)
+    layer.crop = .Some(freemix.protocol.WireLayerCrop { x: 40, y: 100, width: 450, height: 300 })
+    layer.geometry.anchor_x = 1_600
+    layer.geometry.anchor_y = 2_700
+    layer.geometry.tilt_millidegrees = -23_200
+    layer.geometry.quarter_turns = 1
+    let data = dz_data([layer], 9)?
+    let s = mt_drafted(data)?
+    s.canvas.zoom(1.8, mt_view(s, 0.1, 0.1))
+    s.canvas.pan(20.0, -8.0)
+    let original = s.canvas.geometry(3)
+    let c = designer_matte_context(s, data)
+    let form = mt_fields(s)
+    form.invert = true
+    form.feather = "17"
+    matte_typed(mut s.mattes, c, c.scene, 3, form)
+    let mods = freemix.desktop.CanvasModifiers {}
+    // Grab just beside the centre. Keep that offset through the whole drag.
+    let from = mt_view(s, 0.11, 0.12)
+    let to = mt_view(s, 0.21, 0.32)
+    assert designer_input(mut s, .Down { at: from, modifiers: mods })
+    assert matte_holding(s) && !s.canvas.is_dragging()
+    assert designer_input(mut s, .Drag { at: to, modifiers: mods })
+    assert mt_fields(s).points[0] == ("20", "30")
+    designer_press(mut s, data, DS_APPLY, 1)
+    assert s.pending.is_empty() && designer_next(mut s, data, 1).is_none()
+    // A frame while the button is down must preserve the held point.
+    designer_sync(mut s, data, 2)
+    assert matte_holding(s)
+    assert designer_input(mut s, .Up { at: to, modifiers: mods })
+    assert !matte_holding(s)
+    assert designer_input(mut s, .Key(.Nudge { dx: 1, dy: -10, repeated: false }))
+    let now = mt_fields(s)
+    assert now.points[0] == ("20.1", "29") && now.invert && now.feather == "17"
+    assert s.canvas.geometry(3) == original && designer_settled(s)
+    assert designer_matte_outline(s, c) is .Some(outline) && outline.active == .Some(0) && outline.invert
+    assert designer_next(mut s, data, 3).is_none()
+    designer_press(mut s, data, DS_APPLY, 4)
+    let sent = dz_drain(mut s, mut data)?
+    assert sent.len() == 1 && sent[0].token() == "scene_layer_matte_set"
+    let value = matte_from_wire(s.layers[0].matte)
+    assert value.points[0] == (201u16, 290u16) && value.invert && value.feather == 17
+    assert s.mattes.drafts.is_empty() && s.grip.is_none() && s.canvas.geometry(3) == original
+}
+
+test "designer matte: insert on the closing edge, cancel, clamp and remove through the same fields" {
+    let data = dz_data([dz_layer(3)], 9)?
+    let s = mt_drafted(data)?
+    let shift = freemix.desktop.CanvasModifiers { shift: true }
+    let option = freemix.desktop.CanvasModifiers { option: true }
+    let start = mt_fields(s)
+    let edge = mt_view(s, 0.1, 0.4)
+    assert designer_input(mut s, .Down { at: edge, modifiers: shift })
+    assert mt_fields(s).points.len() == 5 && mt_fields(s).points[4] == ("10", "40")
+    let outside = freemix.desktop.CanvasPoint { x: -900.0, y: 700.0 }
+    assert designer_input(mut s, .Drag { at: outside, modifiers: shift })
+    assert mt_fields(s).points[4] == ("0", "100")
+    assert designer_input(mut s, .Key(.Escape))
+    assert !matte_holding(s) && mt_fields(s) == start
+    assert designer_input(mut s, .Down { at: edge, modifiers: shift })
+    assert designer_input(mut s, .Up { at: edge, modifiers: shift })
+    assert mt_fields(s).points.len() == 5
+    assert designer_input(mut s, .Down { at: edge, modifiers: option })
+    assert mt_fields(s) == start
+    let first = mt_view(s, 0.1, 0.1)
+    let second = mt_view(s, 0.9, 0.1)
+    assert designer_input(mut s, .Down { at: first, modifiers: option })
+    assert designer_input(mut s, .Down { at: second, modifiers: option })
+    assert mt_fields(s).points.len() == 3 && mt_fields(s).points[0] == ("90", "10")
+    assert designer_next(mut s, data, 2).is_none()
+}
+
+test "designer matte: a lost release, lock, changed geometry or switch of project stops the gesture" {
+    let data = dz_data([dz_layer(3)], 9)?
+    let s = mt_drafted(data)?
+    let from = mt_view(s, 0.1, 0.1)
+    let to = mt_view(s, 0.2, 0.3)
+    let mods = freemix.desktop.CanvasModifiers {}
+    let start = mt_fields(s)
+    let down = freemix.desktop.CanvasInput.Down { at: from, modifiers: mods }
+    let drag = freemix.desktop.CanvasInput.Drag { at: to, modifiers: mods }
+    assert designer_input(mut s, down) && designer_input(mut s, drag)
+    designer_let_go(mut s)
+    assert s.grip.is_none() && mt_fields(s).points[0] == ("20", "30")
+    assert designer_input(mut s, .Up { at: from, modifiers: mods })
+    assert mt_fields(s).points[0] == ("20", "30")
+    designer_press(mut s, data, MT_RECTANGLE, 1)
+    assert designer_input(mut s, down) && matte_holding(s)
+    let locked = data.clone()
+    locked.view.locked_inputs = [4]
+    designer_sync(mut s, locked, 2)
+    assert s.grip.is_none() && designer_input(mut s, down) && designer_input(mut s, drag)
+    assert s.grip.is_none() && mt_fields(s) == start
+    designer_sync(mut s, data, 3)
+    assert designer_input(mut s, down) && matte_holding(s)
+    let changed = dz_layer(3)
+    changed.geometry.x += 1
+    designer_sync(mut s, dz_data([changed], 10)?, 4)
+    assert s.grip.is_none() && designer_input(mut s, drag) && mt_fields(s) == start
+    assert designer_input(mut s, down) && matte_holding(s)
+    let other = dz_server(1)
+    other.project_id = "98"
+    designer_sync(mut s, mt_served(data, other), 5)
+    assert designer_input(mut s, drag) && s.grip.is_none() && s.mattes.drafts.is_empty()
+    assert designer_settled(s)
+}
+
+test "designer matte: a rival matte blocks point edits until conflict resolution" {
+    let data = dz_data([dz_layer(3)], 9)?
+    let s = mt_drafted(data)?
+    let at = mt_view(s, 0.1, 0.1)
+    let modifiers = freemix.desktop.CanvasModifiers {}
+    let down = freemix.desktop.CanvasInput.Down { at, modifiers }
+    assert designer_input(mut s, down) && matte_holding(s)
+    let layer = dz_layer(3)
+    layer.matte = matte_to_wire(MatteValue { points: [(0, 0), (1_000, 1_000), (1_000, 0)] })
+    let changed = dz_data([layer], 10)?
+    designer_sync(mut s, changed, 1)
+    assert s.grip.is_none() && s.mattes.drafts[0].conflict
+    assert designer_input(mut s, down) && s.grip.is_none()
+    designer_press(mut s, changed, DS_APPLY, 2)
+    assert s.pending.is_empty()
+    designer_press(mut s, changed, MT_KEEP, 3)
+    assert designer_input(mut s, down) && matte_holding(s)
+    assert designer_input(mut s, .Key(.Escape)) && !matte_holding(s)
+    designer_press(mut s, changed, MT_RELOAD, 4)
+    let saved = mt_fields(s)
+    let origin = mt_view(s, 0.0, 0.0)
+    assert designer_input(mut s, .Down { at: origin, modifiers })
+    assert designer_input(mut s, .Drag { at, modifiers })
+    assert !s.mattes.drafts.is_empty()
+    assert designer_input(mut s, .Key(.Escape))
+    assert mt_fields(s) == saved && s.mattes.drafts.is_empty()
+}

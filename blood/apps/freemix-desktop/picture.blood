@@ -75,14 +75,17 @@ pub struct Pacer {
     held: bool = false
 }
 
+/// A late source gets one turn, never a burst of catch-up frames.
+pub fn Pacer.take_due(mut p: Pacer, step: u64, now: u64) -> bool {
+    if !p.held || now < p.due { return false }
+    p.held = false
+    p.due = if now.saturating_sub(p.due) > step { now + step / 2 } else { p.due + step }
+    p.sent = now
+    true
+}
+
 pub fn Pacer.turn(mut p: Pacer, job: PictureJob, now: u64) -> Turn {
-    if p.held && now >= p.due {
-        p.held = false
-        let step = 1_000_000_000 / job.fps
-        p.due = if now > p.due + step { now + step / 2 } else { p.due + step }
-        p.sent = now
-        return .Send
-    }
+    if p.take_due(1_000_000_000 / job.fps, now) { return .Send }
     if p.sent == 0 || now <= p.sent + PICTURE_REPEAT_NS { return .Wait }
     p.sent = now
     .Repeat
@@ -93,16 +96,17 @@ pub fn Pacer.timeout_ms(p: Pacer, now: u64) -> u64 {
     p.due.saturating_sub(now) / 1_000_000 + 1
 }
 
-priv fn picture_node(job: PictureJob, target: str, managed: bool) -> freemix.io.PipewireNodeSpec {
-    let props: Vec<(str, str)> = [("node.name", "freemix-screen"), ("node.description", "FreeMix screen input"), ("media.type", "Video"),
-        ("media.category", "Capture"), ("media.role", "Screen"), ("media.class", "Stream/Input/Video"),
+priv fn picture_node(job: PictureJob, target: str, managed: bool, texture: Option<freemix.io.BridgeAlpha> = .None) -> freemix.io.PipewireNodeSpec {
+    let props: Vec<(str, str)> = [("node.name", if texture.is_some() { "freemix-texture-in" } else { "freemix-screen" }),
+        ("node.description", if texture.is_some() { "FreeMix named video input" } else { "FreeMix screen input" }), ("media.type", "Video"),
+        ("media.category", "Capture"), ("media.role", if texture.is_some() { "Production" } else { "Screen" }), ("media.class", "Stream/Input/Video"),
         ("node.autoconnect", if managed { "true" } else { "false" })]
     if managed {
         props.push(("target.object", target.clone()))
         props.push(("node.dont-reconnect", "true"))
     }
     freemix.io.PipewireNodeSpec { output: false, props, ports: [freemix.io.PipewirePortSpec {
-        name: "input", offers: [freemix.io.pipewire_picture_wish(job.width, job.height, job.fps)],
+        name: "input", offers: [freemix.io.pipewire_picture_wish(job.width, job.height, job.fps, texture)],
     }] }
 }
 

@@ -1,0 +1,21 @@
+namespace freemix_fx_probe
+
+test "fx worker: a mismatched desk closes and joins without accepting pictures" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.live_effects.WorkerSys } {
+        provide { freemix.live_effects.Effects.Live(2) } {
+            assert freemix.live_effects.Effects.state(0) == .Starting
+            assert freemix.live_effects.Effects.state(2) == .Closed
+            assert !freemix.live_effects.Effects.free(1)
+            assert !freemix.live_effects.Effects.submit(0, freemix.live_effects.Request { number: 1, seconds: 0.0, pixels: [] })
+            let approvals: Vec<freemix.live_effects.Approval> = []
+            let clean = scope {
+                let task = fork { freemix.live_effects.serve(approvals.clone()) }
+                std.tasks.Task.join_ok(move task)
+            }
+            assert !clean && freemix.live_effects.Effects.state(1) == .Closed
+            freemix.live_effects.Effects.close()
+            assert freemix.live_effects.Effects.take(0).is_none()
+            assert freemix.live_effects.Effects.edit(0).is_none()
+        }
+    }
+}

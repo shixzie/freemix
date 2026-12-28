@@ -1,0 +1,71 @@
+namespace freemix_studio_main
+
+priv fn studio_projection_config() -> freemix.protocol.DisplayOutputConfig {
+    freemix.protocol.DisplayOutputConfig {
+        display: .IdOrName { id: "a", name: "Panel" }, source: .Program, mode: .Current, scaling: .Fit, hdr: .Auto,
+    }
+}
+
+test "display guides: Studio pins the connected panel and never arms a fallback or a wall" {
+    let mode = freemix.protocol.DisplayMode { width: 1280, height: 720, refresh_millihertz: 60_000 }
+    let base = studio_projection_config()
+    assert projected_draft(base.clone(), .Direct, .None, .None, true).is_none()
+    let .Some(saved) = projected_draft(base.clone(), .Direct, .None, .Some(mode), true) else {
+        assert false
+        return
+    }
+    assert saved.show_guides == .Some(true) && saved.display == .Id("a") && saved.projection.is_none()
+    assert display_guides(.Some(saved.clone()), .Some(.Id("b"))).is_none()
+    assert projected_draft(saved.clone(), .Direct, .Some(saved.clone()), .None, false) is .Some(off)
+        && off.show_guides == .Some(false)
+    base.source = .Confidence(1)
+    assert projected_draft(base.clone(), .Direct, .None, .Some(mode), true).is_none()
+    base.display = .Name("Panel")
+    base.source = .Preview
+    assert projected_draft(base, .Direct, .None, .Some(mode), true).is_none()
+}
+
+test "projection: the Studio display editor pins an exact ID and keeps a calibrated map through grid changes" {
+    let mode = freemix.protocol.DisplayMode { width: 1440, height: 900, refresh_millihertz: 60_000 }
+    let base = studio_projection_config()
+    let .Some(saved) = projected_draft(base.clone(), .Grid, .None, .Some(mode)) else {
+        assert false
+        return
+    }
+    assert saved.display == .Id("a") && saved.projection is .Some(grid) && grid.test_grid && grid.width == 1440
+    let map = freemix.types.DisplayProjection.full(720, 313)
+    map.slices[0].turns = 1
+    map.slices[0].points[1].x = 610
+    map.test_grid = true
+    saved.projection = .Some(map.clone())
+    let next = studio_projection_config()
+    next.display = .Id("a")
+    next.source = .Preview
+    let screen = Option.Some(next.display.clone())
+    assert display_picture(.Some(saved.clone()), screen) == .Grid
+    assert projection_detail(.Some(saved.clone()), screen, "Panel", .Es).starts_with("Cuadrícula guardada · 720×313")
+    let off = projected_draft(next.clone(), .Mapped, .Some(saved.clone()), .None)
+    map.test_grid = false
+    assert off is .Some(row) && row.source == .Preview && row.projection == .Some(map.clone())
+    assert projected_draft(next.clone(), .Grid, off, .None).is_none()
+    assert projected_draft(next.clone(), .Direct, .Some(saved), .Some(mode)) == .Some(next)
+}
+
+test "projection: a replacement with the same name cannot inherit a grid or its calibration" {
+    let mode = freemix.protocol.DisplayMode { width: 1440, height: 900, refresh_millihertz: 60_000 }
+    let old = studio_projection_config()
+    old.display = .Id("retired")
+    let grid = freemix.types.DisplayProjection.full(16, 9)
+    grid.test_grid = true
+    old.projection = .Some(grid)
+    let replacement = studio_projection_config()
+    assert display_picture(.Some(old.clone()), .Some(replacement.display.clone())) == .Direct
+    assert projected_draft(replacement.clone(), .Grid, .Some(old.clone()), .None).is_none()
+    let mapped = projected_draft(replacement.clone(), .Mapped, .Some(old.clone()), .Some(mode))
+    assert mapped is .Some(row) && row.display == .Id("a") && row.projection == .Some(freemix.types.DisplayProjection.full(1440, 900))
+    replacement.display = .Name("Panel")
+    assert projected_draft(replacement.clone(), .Mapped, .None, .Some(mode)).is_none()
+    replacement.display = .Id("b")
+    replacement.mode = .Exact(freemix.protocol.DisplayMode { width: 9_000, ..mode })
+    assert projected_draft(replacement, .Grid, .None, .Some(mode)).is_none()
+}

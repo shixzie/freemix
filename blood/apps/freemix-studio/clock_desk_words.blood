@@ -127,6 +127,10 @@ priv fn clock_page_command_text(command: freemix.protocol.ClockDeskCommand) -> f
         .Replace { definition, .. } => freemix.ui.guide_text("Save ${definition.name}", "Guardar ${definition.name}"),
         .RefreshZones { zones } => freemix.ui.guide_text("Update ${zones.len()} time zones", "Actualizar ${zones.len()} zonas horarias"),
         .Timecode { .. } => freemix.ui.guide_text("Change the timecode source", "Cambiar la fuente de código de tiempo"),
+        .Tempo { .. } => freemix.ui.guide_text("Set show tempo", "Cambiar el tempo"),
+        .Beat { .. } => freemix.ui.guide_text("Operate tempo", "Controlar el tempo"),
+        .Grid { .. } => freemix.ui.guide_text("Edit clip grid", "Editar cuadrícula de clips"),
+        .PlayGrid { .. } => freemix.ui.guide_text("Play clip grid", "Lanzar clips"),
         .Remove { clock, .. } => freemix.ui.guide_text("Remove clock ${clock}", "Quitar el reloj ${clock}"),
         .Operate { clock, operation, .. } => {
             let what = match operation {
@@ -159,7 +163,9 @@ priv fn clock_page_doubt_text(s: ClockPageState, data: ClockPageData, doubt: Clo
 priv fn clock_page_hint(s: ClockPageState, data: ClockPageData) -> freemix.ui.GuideText {
     if !s.leave.en.is_empty() { return s.leave.clone() }
     match s.again {
+        CK_GRID_APPLY => return freemix.ui.guide_text("Press again to change the grid output or remove pads.", "Pulsa otra vez para cambiar la salida de la cuadrícula o quitar clips."),
         0 => {}
+        CK_NO_TEMPO => return freemix.ui.guide_text("Press again to turn off tempo.", "Pulsa otra vez para apagar el tempo."),
         CK_REMOVE => return freemix.ui.guide_text("Press again to remove this clock.", "Pulsa otra vez para quitar este reloj."),
         CK_RESET => return freemix.ui.guide_text("The timer is running. Press again to reset it.", "El temporizador está en marcha. Pulsa otra vez para reiniciarlo."),
         _ => return freemix.ui.guide_text("This returns the timer to its start. Press again to save.", "Esto devuelve el temporizador al inicio. Pulsa otra vez para guardar."),
@@ -189,12 +195,14 @@ priv fn clock_page_hint(s: ClockPageState, data: ClockPageData) -> freemix.ui.Gu
 
 // ---- Controls ------------------------------------------------------------
 
-priv const CK_BUTTONS: [i64; 22] = [CK_REFRESH, CK_START, CK_PAUSE, CK_RESET, CK_SET, CK_ADD, CK_TAKE, CK_MINUTE_LESS, CK_TEN_LESS, CK_TEN_MORE,
-    CK_MINUTE_MORE, CK_BACK, CK_NEXT, CK_NEW, CK_SAVE, CK_DISCARD, CK_KEEP, CK_REMOVE, CK_OVERRUN, CK_REPEAT, CK_DISMISS, CK_ZONES]
+priv const CK_BUTTONS: [i64; 39] = [CK_GRID, CK_GRID_APPLY, CK_GRID_FADER, CK_REFRESH, CK_START, CK_PAUSE, CK_RESET, CK_SET, CK_ADD, CK_TAKE, CK_MINUTE_LESS, CK_TEN_LESS, CK_TEN_MORE,
+    CK_MINUTE_MORE, CK_BACK, CK_NEXT, CK_NEW, CK_SAVE, CK_DISCARD, CK_KEEP, CK_REMOVE, CK_OVERRUN, CK_REPEAT, CK_DISMISS, CK_ZONES, CK_BEATS, CK_TEMPO, CK_NO_TEMPO,
+    CK_TAP, CK_SLOWER, CK_FASTER, CK_HALVE, CK_DOUBLE, CK_RESYNC, CK_PLAY, CK_HOLD, CK_RESUME, CK_ARM_BEAT, CK_CANCEL_BEAT]
 
 /// The title of a button now.
 priv fn clock_page_title(s: ClockPageState, tag: i64) -> freemix.ui.GuideText {
     if tag != 0 && s.again == tag { return freemix.ui.guide_text("Press again", "Otra vez") }
+    if tag == CK_GRID || grid_tag(tag) { return grid_title(s, tag) }
     match tag {
         CK_REFRESH => freemix.ui.guide_text("Refresh", "Leer"),
         CK_START => freemix.ui.guide_text("Start", "Iniciar"),
@@ -218,12 +226,13 @@ priv fn clock_page_title(s: ClockPageState, tag: i64) -> freemix.ui.GuideText {
         CK_REPEAT => freemix.ui.guide_text("Repeat exactly", "Repetir igual"),
         CK_DISMISS => freemix.ui.guide_text("Dismiss", "Olvidar"),
         CK_ZONES => freemix.ui.guide_text("Update zones", "Actualizar zonas"),
-        _ => freemix.ui.guide_text("", ""),
+        _ => clock_beat_title(s, tag),
     }
 }
 
 /// What a control does, for its tooltip and VoiceOver.
 priv fn clock_page_help(tag: i64) -> freemix.ui.GuideText {
+    if tag == CK_GRID || grid_tag(tag) { return grid_help(tag) }
     match tag {
         CK_REFRESH => freemix.ui.guide_text("Read the clocks again.", "Volver a leer los relojes."),
         CK_START => freemix.ui.guide_text("Run the chosen timer at once.", "Poner en marcha al instante el temporizador elegido."),
@@ -247,7 +256,7 @@ priv fn clock_page_help(tag: i64) -> freemix.ui.GuideText {
         CK_REPEAT => freemix.ui.guide_text("Send the same change with its first key. It is done at most once.", "Enviar el mismo cambio con su primera clave. Se hace una vez como máximo."),
         CK_DISMISS => freemix.ui.guide_text("You have looked. Nothing is sent.", "Ya lo has revisado. No se envía nada."),
         CK_ZONES => freemix.ui.guide_text("Save the server's present time zone rules. Clocks and timed playlist starts can move. One undo brings the old rules back.", "Guardar las reglas horarias actuales del servidor. Los relojes y los inicios programados pueden moverse. Un solo deshacer recupera las antiguas."),
-        _ => freemix.ui.guide_text("", ""),
+        _ => clock_beat_help(tag),
     }
 }
 
@@ -266,18 +275,23 @@ priv fn clock_page_menu(language: freemix.ui.GuideLanguage) -> Vec<MenuRow> {
 /// For the window's Help. The need is only what to say: the page itself
 /// decides what is on.
 priv fn clock_page_guides(mut o: Vec<GuideEntry>) {
+    grid_guides(mut o)
     for row in [("clock.refresh", CK_REFRESH), ("clock.start", CK_START), ("clock.pause", CK_PAUSE), ("clock.reset", CK_RESET), ("clock.set", CK_SET), ("clock.add", CK_ADD),
         ("clock.take", CK_TAKE), ("clock.minute.less", CK_MINUTE_LESS), ("clock.ten.less", CK_TEN_LESS), ("clock.ten.more", CK_TEN_MORE), ("clock.minute.more", CK_MINUTE_MORE),
         ("clock.back", CK_BACK), ("clock.next", CK_NEXT), ("clock.new", CK_NEW), ("clock.save", CK_SAVE), ("clock.discard", CK_DISCARD), ("clock.keep", CK_KEEP),
-        ("clock.remove", CK_REMOVE), ("clock.overrun", CK_OVERRUN), ("clock.repeat", CK_REPEAT), ("clock.dismiss", CK_DISMISS), ("clock.zones", CK_ZONES)] {
+        ("clock.remove", CK_REMOVE), ("clock.overrun", CK_OVERRUN), ("clock.repeat", CK_REPEAT), ("clock.dismiss", CK_DISMISS), ("clock.zones", CK_ZONES),
+        ("clock.beats", CK_BEATS), ("clock.tempo", CK_TEMPO), ("clock.no_tempo", CK_NO_TEMPO), ("clock.tap", CK_TAP),
+        ("clock.slower", CK_SLOWER), ("clock.faster", CK_FASTER), ("clock.halve", CK_HALVE), ("clock.double", CK_DOUBLE),
+        ("clock.resync", CK_RESYNC), ("clock.play", CK_PLAY), ("clock.hold", CK_HOLD), ("clock.resume", CK_RESUME),
+        ("clock.arm", CK_ARM_BEAT), ("clock.cancel", CK_CANCEL_BEAT)] {
         let title = match row.1 {
             CK_BACK => freemix.ui.guide_text("Previous clocks", "Relojes anteriores"),
             CK_NEXT => freemix.ui.guide_text("Next clocks", "Relojes siguientes"),
             _ => clock_page_title(ClockPageState {}, row.1),
         }
         let help = clock_page_help(row.1)
-        let need: GuideNeed = if clock_page_operates(row.1) { .Run }
-            else if row.1 == CK_NEW || row.1 == CK_SAVE || row.1 == CK_KEEP || row.1 == CK_REMOVE || row.1 == CK_OVERRUN || row.1 == CK_ZONES { .Edit } else { .Open }
+        let need: GuideNeed = if clock_page_operates(row.1) || (row.1 >= CK_TAP && row.1 <= CK_CANCEL_BEAT) { .Run }
+            else if row.1 == CK_NEW || row.1 == CK_SAVE || row.1 == CK_KEEP || row.1 == CK_REMOVE || row.1 == CK_OVERRUN || row.1 == CK_ZONES || row.1 == CK_TEMPO || row.1 == CK_NO_TEMPO { .Edit } else { .Open }
         guide_add(mut o, row.0, row.1, 1, need, title.en, title.es, help.en, help.es)
     }
     guide_add(mut o, "clock.row", CK_ROW, CK_ROWS.to_i64(), .Open, "Clock {n}", "Reloj {n}", "Chooses this clock.", "Elige este reloj.")

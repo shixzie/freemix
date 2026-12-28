@@ -141,3 +141,15 @@ test "shortcut control: the authority checks nested rights, publishes the fire a
         assert control_submit_at(mut core, admin, fire, 3)? == receipt && core.revision() == 1
     }
 }
+
+test "visual cue: direct and nested buttons require edit rights, including controls after a wait" {
+    let p = freemix.types.VisualParameter { scene: 1, layer: 3, key: "raster", index: 2, millionths: 0 }
+    let action: freemix.model.CueAction = .Visual { control: p.clone() }
+    let show = cw_show([[cw_cue(1, [.Wait { frames: 3 }, action.clone()])]])
+    sq_add(mut show, sq_steps([action.clone()]))
+    sq_add(mut show, sq_go(1))
+    for id in [1u64, 2] { assert sq_needs(show, id) == [.Transition, .EditProject] }
+    assert cue_edit_saved_step(cue_edit_wire_step(action)) == .Ok(action)
+    assert shortcut_saved_step(.Visual { control: p.clone() }) == .Ok(action)
+    assert shortcut_public_step(action) == .Visual
+}

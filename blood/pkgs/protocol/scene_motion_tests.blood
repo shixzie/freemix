@@ -1,0 +1,101 @@
+namespace freemix.protocol
+
+test "scene modulation: exact edit, stable layer order, missing targets and ambiguous duplicates" {
+    let route = freemix.types.Modulation { target: "opacity", source: .Level, amount: -500_000 }
+    let settings = freemix.types.LayerModulation { routes: [route] }
+    let change: WireLayerChange = .Modulation { settings: .Some(settings.clone()) }
+    let exact = r#"{"Modulation":{"settings":{"routes":[{"target":"opacity","source":"Level","amount":-500000,"offset":0,"curve":"Straight","rise_ms":0,"fall_ms":0,"on":true,"low":0,"high":1000000}]}}}"#
+    assert std.json.encode(change) == exact
+    assert std.json.decode<WireLayerChange>(exact)? == change
+    let edit = sl_edit(1, change)
+    edit.validate()?
+    let layers = [sl_layer(7), sl_layer(1)]
+    let unbound = sl_pack(layers)?
+    assert !std.json.encode(unbound).contains("modulation")
+    layers[1].modulation = .Some(settings.clone())
+    let packed = sl_pack(layers)?
+    assert unbound.packed == packed.packed
+    assert std.json.decode<SceneLayout>(std.json.encode(packed))?.layers()? == layers.to_vec()
+    let row = packed.modulations[0].clone()
+    packed.modulations.push(row.clone())
+    assert (try packed.validate()).is_err()
+    packed.modulations = [SceneModulation { layer: WireSceneLayerId { value: 77 }, ..row }]
+    assert (try packed.validate()).is_err()
+    settings.routes[0].source = .Band { index: 8 }
+    assert sl_field(sl_edit(1, .Modulation { settings: .Some(settings.clone()) })) == "modulation"
+    settings.routes[0].source = .Bin { index: 512 }
+    settings.routes[0].target = "opacity + 1"
+    assert sl_field(sl_edit(1, .Modulation { settings: .Some(settings) })) == "modulation"
+}
+
+test "layer modulation: packed inventory checks the actual matte, effect and key even for muted routes" {
+    let layer = sl_layer(1)
+    layer.effects = [WireLayerEffect { name: "levels", parameters: [10, 240] }]
+    layer.matte = .Some(sl_matte(4))
+    layer.key = .Some(.Luma { low: 10, high: 255, softness: 0, invert: false, refinement: WireKeyRefinement.identity() })
+    let p = freemix.types.LayerModulation { routes: [] }
+    for target in ["crop_width", "anchor_x", "key_low", "key_edge_softness", "effect.0.levels.1", "matte.3.y", "grade_gain_blue"] {
+        p.routes.push(freemix.types.Modulation { target: target.clone(), source: .Level, on: false })
+    }
+    layer.modulation = .Some(p.clone())
+    let packed = sl_pack([layer.clone()])?
+    assert std.json.decode<SceneLayout>(std.json.encode(packed))?.layers()? == [layer.clone()].to_vec()
+    for bad in ["mask_y", "key_spill", "key_despill", "matte.4.x", "effect.0.flip.1", "effect.1.levels.1"] {
+        let stale = packed.clone()
+        stale.modulations[0].settings.routes[0].target = bad.clone()
+        assert (try stale.validate()).is_err()
+    }
+}
+
+test "scene modulation: the largest packed design still leaves space for a simple binding" {
+    let layers: Vec<WireSceneLayer> = []
+    for i in 0..192u32 { layers.push(sl_worst(i)) }
+    let route = freemix.types.Modulation { target: "scale", source: .Follower, amount: 100_000 }
+    let p = freemix.types.LayerModulation { routes: [route] }
+    layers[0].modulation = .Some(p.clone())
+    let layout = SceneLayout.pack(sl_scene(), 8192, 8192, .Precompose, layers)?
+    assert layout.layers()? == layers
+    assert std.json.encode(layout).len() <= 60 * 1024
+    for i in 1..10 { layers[i].modulation = .Some(p.clone()) }
+    assert (try SceneLayout.pack(sl_scene(), 8192, 8192, .Precompose, layers)).is_err()
+}
+
+test "scene modulation: visual controls carry normalized values, no paths or duplicate indices" {
+    let p = freemix.types.LayerModulation { routes: [], visual: .Some(freemix.types.VisualEffect {
+        key: "prism-1", sound: true, values: [freemix.types.VisualValue { index: 255, millionths: 750_000 }] }) }
+    let wire: WireLayerChange = .Modulation { settings: .Some(p.clone()) }
+    let exact = r#"{"Modulation":{"settings":{"routes":[],"visual":{"key":"prism-1","on":true,"sound":true,"values":[{"index":255,"millionths":750000}]}}}}"#
+    assert std.json.encode(wire) == exact
+    assert std.json.decode<WireLayerChange>(exact)? == wire
+    sl_edit(1, wire).validate()?
+    assert p.signal() == .Some(freemix.types.AnalysisSettings {})
+    p.routes.push(freemix.types.Modulation { target: "fx.255", source: .Level, amount: -500_000 })
+    assert p.is_valid()
+    p.routes[0].target = "fx.0255"
+    assert !p.is_valid()
+    p.routes.clear()
+    assert freemix.types.valid_visual_key("123456789012345678901234567890")
+    for key in ["", "../prism", "/plugin", "fx.name", "bad key", "1234567890123456789012345678901"] {
+        p.visual = .Some(freemix.types.VisualEffect { key: key.clone() })
+        assert sl_field(sl_edit(1, .Modulation { settings: .Some(p.clone()) })) == "modulation"
+    }
+    let zero = freemix.types.VisualValue { index: 0, millionths: 0 }
+    p.visual = .Some(freemix.types.VisualEffect { key: "x", values: [zero, zero] })
+    assert !p.is_valid()
+    for bad in [freemix.types.VisualValue { index: 256, ..zero }, freemix.types.VisualValue { millionths: -1, ..zero },
+        freemix.types.VisualValue { millionths: 1_000_001, ..zero }] {
+        p.visual = .Some(freemix.types.VisualEffect { key: "x", values: [bad] })
+        assert !p.is_valid()
+    }
+}
+
+test "scene modulation: project bus selection has its own exact wire tag and a nonzero ID" {
+    let settings = freemix.types.AnalysisSettings { tap: .Bus { bus: 4_294_967_339 } }
+    let exact = r#"{"tap":{"Bus":{"bus":4294967339}},"trim":1000000,"follow":false}"#
+    assert std.json.encode(settings) == exact
+    assert std.json.decode<freemix.types.AnalysisSettings>(exact)? == settings
+    let p = freemix.types.LayerModulation { routes: [freemix.types.Modulation { target: "x", source: .Level }], audio: .Some(settings) }
+    sl_edit(1, .Modulation { settings: .Some(p.clone()) }).validate()?
+    p.audio = .Some(freemix.types.AnalysisSettings { tap: .Bus { bus: 0 } })
+    assert sl_field(sl_edit(1, .Modulation { settings: .Some(p) })) == "modulation"
+}

@@ -13,7 +13,7 @@ priv service CatchUpReader {
 }
 
 /// A reader of six pictures, as many as a file's holds by default. Its file always has more to give.
-priv layer CatchUpReader.Six: CatchUpReader {
+priv layer SixPictureReader: CatchUpReader {
     let state: std.sync.Mutex<CatchUpCount> = std.sync.Mutex.new(CatchUpCount {})
     fn refill() { state.with { mut r => r.held = 6 } }
     fn take() {
@@ -44,7 +44,7 @@ priv layer CatchUpDriver: MediaDriver needs { CatchUpReader } {
 
 test "daemon: a turn of eight late frames finds a picture for each, though a reader holds six" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
-        DetachedWorkers, freemix.live_replay.ReplayDesk.Off, CatchUpReader.Six } {
+        DetachedWorkers, freemix.live_replay.ReplayDesk.Off, SixPictureReader } {
         let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), default_demo_project()?)?
         provide { CatchUpDriver } {
             provide { DaemonControlLayer(core, new_media()), ProgressQueue.Live, DaemonTicker(timeline.Timebase.new(25, 1)?, 5_000, 0, 0) } {

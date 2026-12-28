@@ -35,6 +35,7 @@ priv fn bht_carriers(history: EditHistoryStatus) -> Vec<EventPayload> {
         .GradeChanged { change: GradeDeskChange { target: .Program }, history },
         .DspChanged { change: DspDeskChange { input }, history },
         .TriggerEditChanged { change: TriggerEditChange { input: 4 }, history },
+        .EditLockChanged { edit_locks: EditLockStatus { project: false, inputs: [input] }, history },
     ]
 }
 
@@ -45,7 +46,7 @@ priv fn bht_inconsistent(batch: DurableEventBatch) -> bool {
 test "batch history: every event with an edit status must agree with the batch" {
     let history = bht_history(5)
     let carriers = bht_carriers(history)
-    assert carriers.len() == 13
+    assert carriers.len() == 14
     for payload in carriers {
         assert payload.history() == .Some(history)
         let batch = bht_batch([payload.clone()], .Some(history))

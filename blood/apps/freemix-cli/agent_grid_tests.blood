@@ -1,0 +1,35 @@
+namespace freemix_cli_main
+
+test "live grid: agent edits, immediate play and armed launches cannot borrow one another's grants" {
+    for (path, grant) in [("clocks.editGrid", "edit"), ("clocks.playGrid", "media"), ("clocks.armGrid", "media")] {
+        assert apt_specs().any({ s => s.path == path && s.grant == grant && s.bind == .Show })
+    }
+    let pad = freemix.types.ClipPad { layer: 1, column: 2, input: 7, trigger: .Hold }
+    assert apt_change("clocks.editGrid", agent_example_fields("clocks.editGrid")) == .Some(.ProductionClock { operation: .Grid { edit: .Bind { pad } } })
+    assert apt_change("clocks.playGrid", agent_example_fields("clocks.playGrid")) == .Some(.ProductionClock { operation: .PlayGrid { action: .Press { column: 2, layer: .Some(1) } } })
+    assert apt_change("clocks.armGrid", agent_example_fields("clocks.armGrid")) == .Some(.ProductionClock { operation: .Beat { action: .Arm { quantum: .Bar, target: .Pad { column: 2 } } } })
+    assert apt_change("clocks.armGrid", r#"{"quantum":"beat","column":8,"layer":4}"#) ==
+        .Some(.ProductionClock { operation: .Beat { action: .Arm { quantum: .Beat, target: .Pad { column: 8, layer: .Some(4) } } } })
+    assert apt_change("clocks.editGrid", r#"{"edit":"pad 1 2"}"#).is_none()
+    assert apt_change("clocks.playGrid", r#"{"action":"clear"}"#).is_none()
+    assert apt_change("clocks.playGrid", r#"{"action":"scrub 4 3 5"}"#) ==
+        .Some(.ProductionClock { operation: .PlayGrid { action: .Seek { layer: 4, press: 3, frame: 5, hold: true } } })
+    assert apt_change("clocks.editGrid", r#"{"edit":"jump 4 3 5"}"#).is_none()
+    assert apt_change("clocks.armGrid", r#"{"quantum":"beat","column":0}"#).is_none()
+    assert apt_change("clocks.armGrid", r#"{"quantum":"phrase","column":1,"layer":5}"#).is_none()
+    assert apt_change("clocks.beat", r#"{"action":"arm beat pad 1 2"}"#).is_none()
+}
+
+test "live grid: agent clock pages preserve large input and press IDs as strings" {
+    let .ClockDesk(page) = apt_clocks(0, 1) else { assert false; return }
+    let mix = freemix.types.ClipMix {}
+    let grid = freemix.types.ClipGrid { output: 4, layers: [mix, mix, mix, mix], pads: [
+        freemix.types.ClipPad { layer: 1, column: 2, input: APT_BIG, trigger: .Hold },
+    ] }
+    page.clip_grid = .Some(freemix.types.ClipStatus { grid, position: 7, voices: [
+        freemix.types.ClipVoice { layer: 1, column: 2, input: APT_BIG, press: APT_BIG, frame: 84, held: true },
+    ], issues: [freemix.types.ClipIssue { input: APT_BIG, reason: .Unavailable }] })
+    let report = apt_read("clocks.list", "{}", .ClockDesk(page))
+    assert report.contains("\"clip_grid\"") && report.contains("\"input\":\"${APT_BIG}\"") && report.contains("\"press\":\"${APT_BIG}\"")
+    assert report.contains("\"output\":\"4\"") && report.contains("Unavailable") && report.contains("\"held\":true")
+}

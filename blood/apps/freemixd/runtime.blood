@@ -40,10 +40,12 @@ pub service DaemonMaintenance {
     fn plan_files(files: [ImportFile], caller: freemix.ingress.CallerContext,
         request: freemix.protocol.CommandMessage, now: u64) -> Result<ImportRequest, freemix.protocol.CommandResult>
     fn commit_files(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, fingerprint: str)
-        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError }
+        -> Option<freemix.protocol.CommandResult>
     /// The answer to a LUT import that needs no file.
     fn lut_early(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> Option<freemix.protocol.CommandResult>
-    fn commit_lut(move done: LutTables) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError }
+    fn commit_lut(move done: LutTables) -> Option<freemix.protocol.CommandResult>
+    fn pending_import() -> Option<freemix.ingress.CallerContext>
+    fn import_reply(last: bool) -> Option<freemix.protocol.CommandResult>
     /// What of a client's message a child should read before this process does.
     fn input_trial(caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage) -> Option<freemix.control.InputTrial>
     fn offer_input_fault(fault: Option<freemix.control.InputFault>)
@@ -58,6 +60,8 @@ pub service DaemonMaintenance {
     fn tick(frame: u64, now_ms: u64) -> DaemonTickSummary
     fn sample_utc(utc_ms: i64)
     fn monitor(bus: freemix.live_video.Bus) -> MonitorFrame fails { freemix.live_video.VideoError }
+    fn lighting_picture() -> Option<LightingImage>
+    fn monitor_guides() -> MonitorGuides
     /// The picture of the web control room, not yet encoded.
     fn room_sheet(now_ms: u64) -> RoomSheet
     /// Cameras and statistics for it, or the recall of a camera's preset.
@@ -82,7 +86,7 @@ pub service DaemonMaintenance {
     fn availability_sample() -> Option<freemix.protocol.ServerMessage>
     fn service_media(draining: bool) -> bool
     /// Every wake, after the frames `first..=last` it ran; (0, 0) for none.
-    fn observe_health(first: u64, last: u64, now_ms: u64)
+    fn observe_health(first: u64, last: u64, now_ms: u64, timing: Option<FrameTiming>)
     /// The alerts, when sessions should hear of them.
     fn health_sample(now_ms: u64) -> Option<freemix.protocol.ServerMessage>
 }
@@ -132,12 +136,27 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     let sampling: std.sync.Mutex<ProgressCadence> = progress_cadence(core)
     let health: std.sync.Mutex<DiagnosticWatch> = std.sync.Mutex.new(new_diagnostics())
 
+    fn visual_button(p: freemix.types.VisualParameter, revision: u64) -> Option<freemix.protocol.SceneEdit> {
+        state.with { core => surface_visual_edit(core, p, revision) }
+    }
     fn read_surface(targets: [freemix.automation.SurfaceFader]) -> freemix.automation.SurfaceView {
         state.with { core => surface_view(core, media, targets) }
     }
 
     fn timecode_line(here: bool, events: [MidiEvent], now_ms: u64) -> Vec<Vec<u8>> {
         media.with { mut live => timecode_midi_turn(mut live.timecode, here, events, now_ms) }
+    }
+
+    fn tempo_input(input: bool, output: bool, events: [MidiEvent], now_ms: u64) {
+        state.with { mut core =>
+            core.engine.runtime_update { mut show => tempo_midi_input(mut show, input, output, events, now_ms) }
+        }
+    }
+
+    fn tempo_output(active: bool, now_ms: u64) -> Vec<Vec<u8>> {
+        state.with { core => media.with { mut live =>
+            tempo_midi_output(freemix.engine.authority_show_view(core.engine), mut live.tempo_sender, active, now_ms)
+        } }
     }
 
     fn input_names(inputs: [freemix.types.InputId]) -> Vec<Option<str>> { state.with { core => surface_names(core, inputs) } }
@@ -187,9 +206,19 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         state.with { mut core => replay_submit(media, mut core, caller, cmd, now_ms) is .Pending | .Answer(.Accepted { .. }) }
     }
 
-    fn move_deck(caller: freemix.ingress.CallerContext, input: u64, motion: freemix.live_replay.ReplayMotion)
+    fn take_program(caller: freemix.ingress.CallerContext, id: str, input: freemix.types.InputId, expected: u64)
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        // Never bypass a command that arrived after the surface read the show.
+        if orders_wait(media, actions) { fail freemix.ingress.AuthorityError.Busy }
+        desk.with { d =>
+            if !d.waiting.is_empty() { fail freemix.ingress.AuthorityError.Busy }
+            state.with { mut core => freemix.control.surface_replay_take(mut core, caller, id, input, expected)? }
+        }
+    }
+
+    fn move_deck(show: str, motion: freemix.automation.SurfaceDeckMotion)
         -> freemix.live_replay.ReplayMotionStart {
-        state.with { core => surface_move_deck(core, media, caller, input, motion) }
+        state.with { core => surface_move_deck(core, media, show, motion) }
     }
 
     fn motion_result(ticket: u64) -> freemix.live_replay.ReplayMotionResult { freemix.live_replay.motion_result(ticket) }
@@ -203,12 +232,12 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         caller: freemix.ingress.CallerContext,
         cmd: freemix.protocol.CommandMessage,
     ) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
-        submit_peer(state, media, desk, caller, cmd, .None)?
+        submit_peer(state, media, desk, caller, cmd)?
     }
     fn linger(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
-        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } { linger_peer(state, media, desk, caller, cmd, .None, false)? }
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } { linger_peer(state, media, desk, caller, cmd)? }
     fn show_linger(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
-        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } { linger_peer(state, media, desk, caller, cmd, .None, false)? }
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } { linger_peer(state, media, desk, caller, cmd)? }
     fn waiting() -> Option<freemix.ingress.ShowMark> { mark_peers(state, desk, orders_wait(media, actions)) }
     fn show_waiting() -> Option<freemix.ingress.ShowMark> { mark_peers(state, desk, orders_wait(media, actions)) }
     fn settled(mark: freemix.ingress.ShowMark, hold: bool) -> bool {
@@ -250,7 +279,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         freemix.control.control_events_page(state, after_revision, max_batches)
     }
     fn show_submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
-        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } { submit_peer(state, media, desk, caller, cmd, .None)? }
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } { submit_peer(state, media, desk, caller, cmd)? }
     fn show_events(after_revision: u64, max_batches: u64) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
         freemix.control.control_events_page(state, after_revision, max_batches)
     }
@@ -465,8 +494,8 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn web_desk(caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage, now_ms: u64) -> freemix.ingress.WebDeskAnswer {
         if message is .Command(command) {
             if !freemix.protocol.web_page_allows(message, caller.role) { return .Denied }
-            let sent = try submit_peer(state, media, desk, web_desk_caller(caller), command, .None)
-            if sent is .Err(.Pending) { sent = try linger_peer(state, media, desk, web_desk_caller(caller), command, .None, false) }
+            let sent = try submit_peer(state, media, desk, web_desk_caller(caller), command)
+            if sent is .Err(.Pending) { sent = try linger_peer(state, media, desk, web_desk_caller(caller), command) }
             return match sent {
                 .Ok(result) => .Result(result),
                 .Err(_) => .Missing,
@@ -511,7 +540,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         }
         state.with { core =>
             let show = freemix.engine.authority_show_view(core.engine)
-            match freemix.control.clock_desk_response(request, show, core.revision(), show.utc_ms, core.zones_now()) {
+            match freemix.control.clock_desk_response(request, show, core.revision(), show.utc_ms, core.zones_now(), core.beat_launches()) {
                 .Ok(page) => Option.Some(page),
                 .Err(_) => Option.None,
             }
@@ -619,26 +648,36 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     }
 
     fn commit_files(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, fingerprint: str)
-        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
-        let sent = try submit_peer(state, media, desk, caller, cmd, .Some(fingerprint.clone()))
-        // The copied files stay or go with the answer.
-        if sent is .Err(.Pending) { sent = try linger_peer(state, media, desk, caller, cmd, .Some(fingerprint.clone()), true) }
-        sent?
+        -> Option<freemix.protocol.CommandResult> {
+        submit_import(state, media, desk, caller, cmd, .Some(fingerprint.clone()), .None, .None)
     }
 
     fn lut_early(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> Option<freemix.protocol.CommandResult> {
         state.with { core => freemix.control.lut_import_early(core, caller, cmd) }
     }
 
-    fn commit_lut(move done: LutTables) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
-        let sent = try submit_peer(state, media, desk, done.caller, done.command, .None, .Some(done.answer.clone()))
-        if sent is .Err(.Pending) { sent = try linger_peer(state, media, desk, done.caller, done.command, .None, true) }
-        let result = sent?
-        // The tables are here already, so the first picture has them.
-        if result is .Accepted { .. } && done.answer.result is .Ok(found) {
-            media.with { mut live => { let _ = live.video.luts.install("${found.0}.cube", move done.table) } }
+    fn commit_lut(move done: LutTables) -> Option<freemix.protocol.CommandResult> {
+        let table: Option<LutLoaded> = if done.answer.result is .Ok(found) {
+            .Some(LutLoaded { file: "${found.0}.cube", table: move done.table })
+        } else { .None }
+        submit_import(state, media, desk, done.caller, done.command, .None, .Some(done.answer.clone()), move table)
+    }
+
+    fn pending_import() -> Option<freemix.ingress.CallerContext> {
+        desk.with { d => if d.importing is .Some(pending) { .Some(pending.caller) } else { .None } }
+    }
+
+    fn import_reply(last: bool) -> Option<freemix.protocol.CommandResult> {
+        while last && (desk.with { d => d.importing is .Some(pending) && pending.reply.is_none() }) {
+            turn_peers(state, media, desk, std.i64.MAX)
         }
-        result
+        desk.with { mut d =>
+            if d.importing is .Some(pending) && pending.reply.is_some() {
+                let .Some(done) = d.importing.take() else { return .None }
+                return done.reply
+            }
+            .None
+        }
     }
 
     fn input_trial(caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage) -> Option<freemix.control.InputTrial> {
@@ -678,6 +717,13 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         state.with { mut core =>
             follow_admissions(media, mut core, now_ms)
             update_inputs(media, mut core)
+            if freemix.engine.authority_show_view(core.engine).clip_grid.is_some() {
+                media.with { live => settle_grid(mut core, live) }
+            }
+            if core.beat_movie() is .Some(movie) {
+                let ready = media.with { live => MediaDriver.beat_ready(live, movie) }
+                core.beat_movie_ready(movie, ready)
+            }
             let result = freemix.control.tick_control_in_place(mut core, frame, now_ms)
             if (media.with { live => live.ptz_granted }) { ptz_bind_show(core, now_ms) }
             let failures = held_feeds.with { mut held =>
@@ -688,7 +734,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
             observe_clock_sources(media, mut core)
             failures += media.with { mut live => follow_decks(mut live, mut core, now_ms) }
             failures += media.with { mut live => follow_luts(mut live, freemix.engine.authority_show_view(core.engine)) }
-            let delivered = update_media(media, freemix.engine.authority_show_view(core.engine), core.project_template, now_ms)
+            let delivered = update_media(media, freemix.engine.authority_show_view(core.engine), core.project_template, now_ms, core.revision(), core.beat_movie())
             observe_timecode(media, mut core)
             media.with { live => observe_trigger_people(mut core, live) }
             failures += commit_media_steps(mut core, media, delivered.view_of())
@@ -705,6 +751,13 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn monitor(bus: freemix.live_video.Bus) -> MonitorFrame fails { freemix.live_video.VideoError } {
         state.with { core => read_monitor(media, core, bus)? }
+    }
+
+    fn lighting_picture() -> Option<LightingImage> { media.with { mut live => live.lighting.latest.take() } }
+
+    fn monitor_guides() -> MonitorGuides {
+        state.with { core => MonitorGuides { revision: core.revision(), canvas: core.project_template.settings.video.dims,
+            selection: core.project_template.safe_area_guides.clone() } }
     }
 
     fn page_view(input: u64) -> Option<PageView> { read_page_view(media, input) }
@@ -818,10 +871,10 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         media.with { mut live => MediaDriver.service_io(mut live, draining) }
     }
 
-    fn observe_health(first: u64, last: u64, now_ms: u64) {
+    fn observe_health(first: u64, last: u64, now_ms: u64, timing: Option<FrameTiming>) {
         let fenced = state.with { core => core.append_uncertain() }
         let wall = StatisticsDesk.wall_ms()
-        watch_health(media, health, first, last, now_ms, fenced, wall)
+        watch_health(media, health, first, last, now_ms, fenced, wall, timing)
     }
 
     fn health_sample(now_ms: u64) -> Option<freemix.protocol.ServerMessage> {
@@ -1042,6 +1095,7 @@ pub layer DaemonTicker(
             let (first, last) = cursor.advance(timebase, elapsed)
             (first, last, cursor.skipped - before)
         }
+        let timing: Option<FrameTiming> = .None
         if first != 0 {
             let utc_ms = std.sys.Clock.wall().ns / 1_000_000
             for frame in first..=last {
@@ -1054,10 +1108,12 @@ pub layer DaemonTicker(
             }
             if DaemonMaintenance.progress() is .Some(work) { ProgressQueue.offer(work) }
             if DaemonMaintenance.script_files(false) is .Some(work) { ScriptDisk.offer(move work) }
-            StatisticsDesk.frames(FrameTiming { began_ns: began, io_ns: taken - began, work_ns: std.sys.Clock.now() - began, frames: last - first + 1, skipped: missed,
-                budget_ns: timebase.frame_to_ns(1) })
+            let elapsed_work = FrameTiming { began_ns: began, io_ns: taken - began, work_ns: std.sys.Clock.now() - began, frames: last - first + 1, skipped: missed,
+                budget_ns: timebase.frame_to_ns(1) }
+            StatisticsDesk.frames(elapsed_work)
+            timing = .Some(elapsed_work)
         }
-        DaemonMaintenance.observe_health(first, last, now_ms)
+        DaemonMaintenance.observe_health(first, last, now_ms, timing)
         // Otherwise a queue moves on by one command each time this thread wakes.
         let next = started_ms.saturating_add(timebase.frame_to_ns((cadence.with { cursor => cursor.last_frame }) + 1) / 1_000_000)
         let room = next.saturating_sub(std.sys.Clock.now() / 1_000_000 + JOURNAL_IDLE_GAP_MS)

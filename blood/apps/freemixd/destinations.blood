@@ -16,7 +16,7 @@ pub struct DestinationStatus {
     pub queued: u64 = 0
     pub accepted: u64 = 0
     pub encoded: u64 = 0
-    /// Ticks that are missing from the output, sound included.
+    /// Ticks that are missing from the output, sound included. Of the current take for a recorder.
     pub dropped: u64 = 0
     /// Of `accepted`: ticks a recorder's failed files were given and do not have.
     pub cut: u64 = 0
@@ -78,6 +78,7 @@ priv struct Destination {
     spec: freemix.live_sink.SinkSpec
     route: PictureRoute
     recorder: bool
+    catching_up: bool = false
     segment_frames: u64 = 0
     segment_count: u64 = 0
     alternate: Option<freemix.live_sink.SinkTarget> = .None
@@ -89,7 +90,7 @@ priv struct Destination {
     handle: Option<freemix.live_sink.SinkHandle> = .None
     finishing: Vec<(freemix.live_sink.SinkHandle, u64)> = []
     take: u64 = 0
-    /// Observed stream start edges, including a Stop and Start between frames.
+    /// Observed start edges, including a Stop and Start between frames.
     starts: u64 = 0
     /// Observed `output_retries` of the show.
     retries_seen: u64 = 0
@@ -108,12 +109,11 @@ priv struct Destination {
     /// The files of the newest encoder are there, or why they never were.
     opened: bool = false
     refused: Option<str> = .None
-    /// `completed_commits` when the take began.
-    commits_before: u64 = 0
-    unsynced: u64 = 0
-    lost: u64 = 0
-    /// Of the take's finished files.
-    completed_lost: u64 = 0
+    /// Only the newest file speaks for its volume and open state.
+    newest: Option<freemix.live_sink.SinkHandle> = .None
+    /// This take's files only. Earlier takes may still be closing.
+    take_disk: TakeDisk = TakeDisk {}
+    finished_disk: TakeDisk = TakeDisk {}
     /// What sessions have been told of the start.
     told_take: u64 = 0
     told_open: bool = false
@@ -127,6 +127,8 @@ priv struct Destination {
     again: u64 = 0
     news: Vec<str> = []
     observed_backup: bool = false
+    /// Estimated write rate of the other Program slot on this volume.
+    other_recorder_bps: u64 = 0
     started_ms: Option<u64> = .None
     on_air_from_ms: Option<u64> = .None
     sampled_ms: u64 = 0
@@ -138,6 +140,11 @@ priv struct Destination {
     /// Frames the show skipped before this tick, and how many of them the output now repeats.
     missed: u64 = 0
     made_up: u64 = 0
+    /// Held pictures can land in the preceding file if this tick starts the next.
+    held_by: u64 = 0
+    repeated_now: bool = false
+    /// Files that ended between updates of the session manifest.
+    closed_files: Vec<SessionFileEnd> = []
     /// The session timecode of this tick, for a recording that begins in it.
     timecode: Option<u64> = .None
     /// Present exactly when `spec.tracks` is. Opened once, at launch.
@@ -288,7 +295,7 @@ priv fn prepare_recorder(
         },
         spec, route, recorder: true, segment_frames: frames, tracks: move desk,
         // One that runs from the launch on is in its first take, like one that is started.
-        take: if active { 1 } else { 0 },
+        take: if active { 1 } else { 0 }, starts: show.switcher.recording_starts(id),
     })
 }
 

@@ -85,7 +85,7 @@ priv layer PhNet: std.sys.Net needs { PhWire } {
 priv fn ph_core() -> freemix.control.ControlCore { freemix.control.ControlCore.demo(freemix.control.ControlConfig.demo()) }
 
 priv fn ph_grants(input: u64) -> Vec<freemix.ptz.PtzGrant> {
-    [freemix.ptz.PtzGrant { input, endpoint: ph_at(), presets: 0 }].to_vec()
+    [freemix.ptz.PtzGrant { input, endpoint: .Visca(ph_at()), presets: 0 }].to_vec()
 }
 
 priv fn ph_caller(role: freemix.protocol.Role) -> freemix.ingress.CallerContext {
@@ -272,7 +272,7 @@ test "ptz host: a virtual input in Preview names its camera, and every way that 
     // One without a place moves nothing.
     assert ptz_cue(show) is .None
     show.inputs[1].saved_kind = .Some(.Alias { target: camera, camera: .Some(place) })
-    let off: freemix.ptz.CameraCue = freemix.ptz.CameraCue { input: shot.value, camera: camera.value, on_air: false,
+    let off: freemix.ptz.CameraCue = freemix.ptz.CameraCue { input: shot.value, generation: show.inputs[1].generation, camera: camera.value, on_air: false,
         place: freemix.ptz.CameraStand { pan: 5, tilt: -6, zoom: .Some(7) } }
     let on = freemix.ptz.CameraCue { on_air: true, ..off }
     assert ptz_cue(show) == .Some(off)

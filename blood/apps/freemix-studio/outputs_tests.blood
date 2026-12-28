@@ -97,6 +97,30 @@ test "outputs: health text is explicit about missing, failed and offline state" 
         "Stream 3 \"Church\": Off, or not allowed"] { assert text.contains(part) }
 }
 
+test "recording gaps: Studio separates disk losses, delayed encoding, skipped ticks and the last file error" {
+    let sample = freemix.protocol.RecorderStatusSample {
+        recorder: freemix.protocol.WireRecorderSlot { value: 2 }, realized: .Recording, elapsed_ms: 41_000,
+        failure: .None, free_bytes: .None, remaining_seconds: .None, dropped_frames: 10,
+        gaps: .Some(freemix.protocol.RecordingGaps {
+            repeated: 9, silent: 1, missing: 7,
+            cut_by: .Some(freemix.protocol.OutputFailure { code: .FfmpegExited, exit_status: .Some(137) }),
+        }),
+        take: .Some(freemix.protocol.RecordingTake { number: 4, opened: true, lost_frames: 2 }),
+    }
+    let row = freemix.studio_admin.RecorderRow { slot: 2, desired: true, sample: .Some(sample.clone()) }
+    let en = recorder_text(row)
+    for part in ["RECORDING", "slow disk lost 2 frames", "1 tick skipped", "encoder stopped (137)", "6 frames unconfirmed",
+        "encoder repeated 8 pictures", "show skipped 1 tick (silent repeat)"] { assert en.contains(part) }
+    let es = recorder_text(row, .Es)
+    for part in ["GRABANDO", "disco lento", "1 ciclo omitido", "se detuvo el codificador", "6 fotogramas sin confirmar",
+        "repitió 8 imágenes", "1 ciclo (repetición sin sonido)"] { assert es.contains(part) }
+    sample.take = .None
+    sample.gaps = .Some(freemix.protocol.RecordingGaps { repeated: 0, silent: 0, missing: 10 })
+    row.sample = .Some(move sample)
+    let text = recorder_text(row)
+    assert text.contains("10 ticks skipped") && !text.contains("disk") && !text.contains("encoder")
+}
+
 test "outputs: commands without a control credential explain what is missing" {
     provide { std.sys.Host, std.tasks.PoolTasks, freemix.client.ClientTransport.Memory, SecretInput.Off } {
         let result = run_output_command(.List, .None)

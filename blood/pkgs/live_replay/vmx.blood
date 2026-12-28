@@ -1,0 +1,95 @@
+namespace freemix.live_replay
+
+// Only an approved network row can supply packets. Keep the grant after a
+// row disappears so another input with the same ID cannot fall back to RGBA.
+priv struct VmxCamera {
+    camera: freemix.replay.CameraId
+    owner: u64
+    active_ns: Option<u64> = .None
+    clock: Option<VmxClock> = .None
+    sequence: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv struct VmxClock {
+    generation: u64
+    first_ns: u64
+    first_tick: u64
+    latest: u64
+}
+
+priv fn vmx_cameras(show: freemix.engine.ShowState, c: freemix.replay_io.ReplayStoreConfig)
+    -> Vec<VmxCamera> fails { LiveReplayError } {
+    let out: Vec<VmxCamera> = []
+    for source in c.vmx {
+        let input = freemix.types.InputId { value: source.camera.value }
+        if show.input_index(input) is .Some(i) && show.inputs[i].source is .Network { .. } {
+            out.push(VmxCamera { camera: source.camera, owner: show.inputs[i].generation })
+        } else { bad_live_config("VMX replay requires a network camera")? }
+    }
+    move out
+}
+
+priv fn update_vmx(mut s: ReplaySession, show: freemix.engine.ShowState, ready: bool, at_ns: u64) {
+    for v in mut s.vmx {
+        let id = freemix.types.InputId { value: v.camera.value }
+        if ready && s.requested.cameras.contains(v.camera) && show.input_index(id) is .Some(i) &&
+            show.inputs[i].generation == v.owner && freemix.live_video.acquisition_needed(show, id) {
+            v.active_ns = .Some(at_ns)
+        } else {
+            v.active_ns = .None
+            v.clock = .None
+        }
+    }
+}
+
+priv fn mirror_needs(d: DeckPosition, camera: freemix.replay.CameraId) -> bool {
+    d.live == .Some(camera) || d.live_audio == .Some(camera)
+}
+
+/// The receiver discards pending data when this returns zero.
+pub fn ReplaySession.vmx_channels(s: ReplaySession, input: u64) -> u64 {
+    for v in s.vmx { if v.camera.value == input && v.active_ns.is_some() { return s.audio_channels } }
+    0
+}
+
+// Anchor on the first confirmed pair. Retain every 100 ns sender delta,
+// including gaps. Never let a discontinuous clock move the entire store's
+// live edge far ahead. Reconnect or restart recording to obtain a new anchor.
+priv fn vmx_time(mut v: VmxCamera, generation: u64, tick: u64) -> Option<u64> {
+    let .Some(now) = v.active_ns else { return .None }
+    if v.clock is .Some(old) && generation < old.generation { return .None }
+    if v.clock is .Some(c) && c.generation == generation {
+        if tick <= c.latest { return .None }
+        let at = c.first_ns.saturating_add((tick - c.first_tick).saturating_mul(100))
+        if at.saturating_sub(now) > 2_000_000_000 || now.saturating_sub(at) > 2_000_000_000 { return .None }
+        v.clock = .Some(VmxClock { generation, first_ns: c.first_ns, first_tick: c.first_tick, latest: tick })
+        return .Some(at)
+    }
+    v.sequence = 0
+    v.clock = .Some(VmxClock { generation, first_ns: now, first_tick: tick, latest: tick })
+    .Some(now)
+}
+
+/// After frame(), on the same show tick. The worker also checks the selected
+/// camera, its expected encoding, the packet dimensions and both byte limits.
+pub fn ReplaySession.offer_vmx(mut s: ReplaySession, input: u64, move packet: freemix.network.OmtReplayFrame)
+    -> ReplayOffer needs { ReplayDesk } {
+    for v in mut s.vmx {
+        if v.camera.value != input { continue }
+        if packet.channels() != s.audio_channels { return .BadShape }
+        let .Some(at_ns) = vmx_time(mut v, packet.generation(), packet.tick()) else {
+            s.media.unavailable = s.media.unavailable.saturating_add(1)
+            return .NotRunning
+        }
+        let frame = ReplayInput {
+            camera: v.camera, at_ns, duration_ns: packet.duration_ns(), width: packet.width(), height: packet.height(),
+            source_sequence: v.sequence, source_frame: packet.tick(), channels: packet.channels(),
+            rgba: [], audio: [], vmx: .Some(move packet),
+        }
+        let outcome = ReplayDesk.offer(move frame)
+        if outcome == .Queued { v.sequence += 1 }
+        return outcome
+    }
+    .UnknownCamera
+}

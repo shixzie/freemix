@@ -1,0 +1,50 @@
+namespace freemixd_main
+
+test "UVC PTZ: operator, capture, project, platform and bridge identity must all agree" {
+    let words = opt_strings(["serve", "demo.freemix", "--port", "8123", "--ptz-uvc=1=/dev/video7"])
+    assert opt_error(words).contains("--native-media")
+    words.push("--native-media")
+    assert opt_error(words).contains("operator token")
+    words.push("--token")
+    words.push("private-A-very-long-operator-secret")
+    assert opt_error(words).contains("--allow-capture")
+    words.push("--allow-capture=1")
+    let options = opt_serve(words)?
+    assert options.ptz.len() == 1 && !describe_runtime_options(options).contains("/dev/video7")
+    let p = iso_project()?
+    assert (try uvc_permits(options, p, true)).is_err()
+    p.inputs[0].kind = .Device { stable_key: "v4l2:usb-22#Test camera", capture: freemix.model.CaptureConfig {} }
+    assert (try uvc_permits(options, p, false)).is_err()
+    let local = uvc_permits(options, p, true)?
+    assert local.len() == 1 && local[0].bus == "usb-22" && local[0].card == .Some("Test camera")
+    for key in ["usb-22/1", "usb-23/0", "usb-22@2/0", "pipewire/Camera"] {
+        options.device_ports = port_args([("--device-input", "1=sim/${key},16x8@30:nv12")])?
+        assert (try uvc_permits(options, p, true)).is_err()
+    }
+    options.device_ports = port_args([("--device-input", "1=sim/usb-22/0,16x8@30:nv12")])?
+    assert uvc_permits(options, p, true)?[0].card == .Some("Test camera")
+    p.inputs[0].kind = .Device { stable_key: "", capture: freemix.model.CaptureConfig {} }
+    assert uvc_permits(options, p, true)?[0].card.is_none()
+    p.inputs[1].kind = .Device { stable_key: "v4l2:usb-22#Second camera", capture: freemix.model.CaptureConfig {} }
+    options.ptz.push(freemix.ptz.PtzGrant { input: 2, endpoint: .Uvc(8), presets: 0 })
+    assert (try uvc_permits(options, p, true)).is_err()
+    words.push("--diagnostic-capture-inventory=/fixture")
+    assert !opt_error(words).is_empty()
+}
+
+test "UVC PTZ: a denied, relabelled, redirected or cached device never gets a motor write" {
+    provide { UvcMemory } {
+        let permit = uv_test_permit(1)
+        UvcLab.fault(.Denied)
+        assert (try open_uvc(permit)) is .Err(.Unavailable)
+        for bad in [UvcFault.Sibling, .Bus, .Label, .Input] {
+            UvcLab.fault(bad)
+            assert (try open_uvc(permit)) is .Err(.Identity)
+        }
+        for bad in [UvcFault.Cached, .BadId] {
+            UvcLab.fault(bad)
+            assert (try open_uvc(permit)) is .Err(.Controls)
+        }
+        assert UvcLab.counts().0 == 6 && UvcLab.counts().1 == 6 && UvcLab.writes().is_empty()
+    }
+}

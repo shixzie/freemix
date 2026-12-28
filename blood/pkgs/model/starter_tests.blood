@@ -1,0 +1,35 @@
+namespace freemix.model
+
+test "starter video: portrait and square shows keep one exact clock across the project and four sources" {
+    let before = Project.starter("Default")?
+    assert before.settings == default_settings()
+    assert before.inputs[0].kind is .Simulated { video_format, .. } && video_format == SimulatedVideoFormat {}
+    for (text, width, height, rate) in [
+        ("1080x1920@60/1", 1080u64, 1920u64, freemix.types.FPS_60),
+        ("1080x1920@60000/1001", 1080, 1920, freemix.types.FPS_5994),
+        (" 731x731@50/2 ", 731, 731, freemix.types.FPS_25),
+    ] {
+        let video = parse_starter_video(text)
+        let size = freemix.types.VideoDimensions { width, height }
+        assert video == .Some(freemix.types.VideoMode { dims: size, rate })
+        let p = Project.starter("New", video)?
+        assert p.settings.frame_rate == rate && p.settings.video.rate == rate && p.settings.video.dims == size
+        assert p.settings.audio == before.settings.audio && p.settings.video.color == before.settings.video.color
+        assert p.main_mix == before.main_mix && p.outputs == before.outputs && p.inputs.len() == 4
+        for input in p.inputs {
+            let .Simulated { video_format, .. } = input.kind else { assert false; return }
+            assert video_format.width == width && video_format.height == height && video_format.frame_rate == rate
+        }
+        assert validate_project(p).is_valid()
+    }
+}
+
+test "starter video: malformed dimensions and out of range exact rates never become a default" {
+    for text in ["", "1080x1920", "1080x1920@60", "1280x720@59.94", "720x720@0/1", "1x1@1/0", "1x1@1/2", "1x1@241/1",
+        "1x1@100002/100001", "0x1080@30/1", "8193x1@25/1", "1x8193@25/1", "100x100x2@30/1", "10x20@1/1/1", "10x20@1/1@1/1",
+        "18446744073709551616x1920@30/1"] {
+        assert parse_starter_video(text).is_none()
+    }
+    let invalid = freemix.types.VideoMode { dims: freemix.types.VideoDimensions { width: 0, height: 7 }, rate: freemix.types.FPS_60 }
+    assert (try Project.starter("Invalid", .Some(invalid))).is_err()
+}

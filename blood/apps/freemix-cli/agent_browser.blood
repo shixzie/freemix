@@ -128,6 +128,8 @@ priv struct AgentBrowserRow {
     display_reason: str
     starts_again: str
     last_fault: Option<str>
+    keyboard_disabled: bool
+    mouse_disabled: bool
 }
 
 @derive(std.Json)
@@ -143,7 +145,7 @@ priv fn agent_browser_reply(id: str, server: freemix.protocol.ServerIdentity, ms
         rows.push(AgentBrowserRow {
             input: "${p.input.value}", generation: "${p.generation}", page: "${p.page}", state: p.state.token(), load_failed: p.load_failed,
             interactive: p.interactive, sound: p.audio, muted: p.muted, zoom: p.zoom, width: p.width, height: p.height,
-            back: p.back, forward: p.forward, away: p.away,
+            back: p.back, forward: p.forward, away: p.away, keyboard_disabled: p.keyboard_disabled, mouse_disabled: p.mouse_disabled,
             display: p.display.token(), display_reason: p.display_reason.token(), starts_again: "${p.starts_again}", last_fault: p.last_fault.clone(),
         })
     }

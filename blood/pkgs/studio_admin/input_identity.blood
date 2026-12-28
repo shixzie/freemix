@@ -1,0 +1,38 @@
+namespace freemix.studio_admin
+
+/// A named picture within one catalogue server. Reordering and renaming are
+/// harmless. Replacing a virtual input or its underlying source invalidates it.
+@derive(Copy, Eq, Show)
+pub struct InputIdentity {
+    pub id: u64 = 0
+    pub since: u64 = 0
+    pub shows: u64 = 0
+    pub shows_since: u64 = 0
+}
+
+priv fn source_since(rows: [OutputChoice], id: u64, index: u64 = std.u64.MAX) -> Option<u64> {
+    if index < rows.len() && rows[index].id == id { return .Some(rows[index].source_revision) }
+    for item in rows { if item.id == id { return .Some(item.source_revision) } }
+    .None
+}
+
+/// The optional index is only a hint into the parallel input list.
+pub fn OutputView.input_identity(view: OutputView, row: freemix.protocol.InputStatus, index: u64 = std.u64.MAX)
+    -> InputIdentity {
+    let id = row.input.value
+    let .Some(since) = source_since(view.inputs, id, index) else { return InputIdentity {} }
+    let .Some(shows) = row.shows else { return InputIdentity { id, since } }
+    let .Some(shows_since) = source_since(view.inputs, shows.value) else { return InputIdentity {} }
+    InputIdentity { id, since, shows: shows.value, shows_since }
+}
+
+/// Find the current row only if it still refers to the same picture.
+pub fn OutputView.input_for(view: OutputView, source: InputIdentity) -> Option<u64> {
+    if source.id == 0 { return .None }
+    if source.shows != 0 && !(view.catalogue.any { row => row.input.value == source.shows }) { return .None }
+    for i in 0..view.catalogue.len() {
+        let row = view.catalogue[i]
+        if row.input.value == source.id && view.input_identity(row, i) == source { return .Some(i) }
+    }
+    .None
+}

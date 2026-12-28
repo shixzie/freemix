@@ -51,7 +51,7 @@ priv fn gct_ready(tag: i64) -> GbState {
         }
         GB_FOLLOW | GB_LOAD | GB_REMOVE => gb_press(mut s, GB_GRADE_ROW + 1, 1),
         GB_SCENE => { let _ = gb_type(mut s, .Scene, "7") }
-        GB_HUES => gb_press(mut s, GB_DEEP, 1),
+        GB_HUES | GB_GAMMA => gb_press(mut s, GB_DEEP, 1),
         GB_DEEP_CLEAR | GB_CDL_SAVE => { let _ = gb_type(mut s, .Wheel(12), "0.1") }
         GB_LUT_USE | GB_LUT_REMOVE => gb_press(mut s, GB_LUT_ROW, 1),
         GB_LUT_NONE => {
@@ -89,7 +89,7 @@ priv fn gct_target(s: GbState) -> str { if s.editor is .Some(e) { std.json.encod
 
 /// What a person sees of the page.
 priv fn gct_seen(s: GbState) -> str {
-    "${std.json.encode(s.values)} ${s.drafted} ${s.scene} ${s.grade} ${s.name} ${s.number} ${s.rows_page} ${s.grades_page} ${s.luts_page} ${s.fill} ${s.deep} ${s.hues} ${s.cdl != .Idle} ${s.lut} ${s.lut_name} ${s.note} ${gct_target(s)} ${s.look.open} ${s.look.side} ${s.look.split} ${s.look.parade} ${s.look.again}"
+    "${std.json.encode(s.values)} ${s.drafted} ${s.scene} ${s.grade} ${s.name} ${s.number} ${s.rows_page} ${s.grades_page} ${s.luts_page} ${s.fill} ${s.deep} ${s.hues} ${s.gamma} ${s.cdl != .Idle} ${s.lut} ${s.lut_name} ${s.note} ${gct_target(s)} ${s.look.open} ${s.look.side} ${s.look.split} ${s.look.parade} ${s.look.again}"
 }
 
 test "grade page: every control works in its state, and sends its one command or none" {
@@ -125,7 +125,7 @@ test "grade page: every control works in its state, and sends its one command or
             sent += count
         }
     }
-    assert tried == 77 && sent == 17
+    assert tried == 78 && sent == 17
 }
 
 test "grade page: a refusal stands on the page in both languages, and the draft stays" {

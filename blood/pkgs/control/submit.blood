@@ -269,7 +269,10 @@ pub fn tick_control_in_place(
     freemix.persistence.ProjectPersistence.frame(journal_budget_ns(core.project_template.settings.frame_rate))
     // Before the show moves on, so that a command which waited for the disk is in this frame's picture.
     core.land_journal(0)
-    let tick = core.tick_in_place(frame, now_ms)
+    let old = core.now_frame
+    let tick = advance_frame(mut core, frame, now_ms)
+    if core.armed_beat.is_some() { tick_beat(mut core, mut tick, old) }
+    observe_frame(mut core, tick)
     commit_playlist_boundary(mut core, mut tick)
     let has_cues = !core.journal_busy() && !freemix.engine.authority_show_view(core.engine).cues.is_empty()
     if has_cues || !core.cue_retries.lists.is_empty() || core.cue_retries.journal.is_some() {
@@ -351,7 +354,9 @@ pub fn control_submit_at(
     caller: freemix.ingress.CallerContext,
     cmd: freemix.protocol.CommandMessage,
     now_ms: u64,
+    beat: Option<BeatArrival> = .None,
 ) -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.ingress.AuthorityError } {
+    core.observe_beat_grant(caller)
     // (a) Wire validation.
     if wire_refusal(core, cmd) is .Some(refused) { return refused }
 
@@ -392,19 +397,12 @@ pub fn control_submit_at(
     // A saved action cannot lend its editor's rights to whoever fires it.
     // Check after receipt lookup: repeating a successful Confirm must still
     // work when there are no more held timers.
-    if cmd.payload is .Cue { operation } {
-        let access = match cue_desk_access(freemix.engine.authority_show_view(core.engine), operation) {
-            .Ok(value) => value,
-            .Err(refusal) => return refused_result(cmd.id, refusal, core.revision()),
-        }
-        for action in access.actions {
-            if action == .CueGo { continue }
-            if authorize_action(caller, action) is .Err(refusal) {
-                refusal.field = "cue"
-                refusal.message = "caller role is not authorized for an action of this cue"
-                return refused_result(cmd.id, refusal, core.revision())
-            }
-        }
+    if cmd.payload is .Cue { operation } && authorize_cue_steps(freemix.engine.authority_show_view(core.engine), caller, operation) is .Err(refusal) {
+        return refused_result(cmd.id, refusal, core.revision())
+    }
+    if cmd.payload is .ProductionClock { operation: .Beat { action: .Arm { target, .. } } } &&
+        beat_authorize(freemix.engine.authority_show_view(core.engine), caller, target) is .Err(refusal) {
+        return refused_result(cmd.id, refusal, core.revision())
     }
     // Before the text or its module is read here.
     if cmd.payload is .SetScript { .. } && input_refusal(core, cmd.idempotency_key) is .Some(refusal) {
@@ -447,7 +445,7 @@ pub fn control_submit_at(
     // is visible. The daemon clock submits its boundaries during that tick.
     let frame = if cmd.payload is .Playlist { .. } { core.now_frame.saturating_add(1) } else { core.now_frame }
     if input_refusal(core, cmd.idempotency_key) is .Some(refusal) { return refused_result(cmd.id, refusal, core.revision()) }
-    let plan = match peer_plan(core, caller, cmd, frame) {
+    let plan = match peer_plan(core, caller, cmd, frame, now_ms, beat) {
         .Ok(value) => value
         .Err(refusal) => return refused_result(cmd.id.clone(), refusal, core.revision()),
     }
@@ -459,8 +457,15 @@ pub fn control_submit_at(
         id: cmd.id.clone(), idempotency_key: cmd.idempotency_key.clone(),
         expected_revision: cmd.expected_revision, deadline_ms: cmd.deadline_ms, origin: .Peer(cmd.payload.clone()), actor: submission_actor(caller, cmd),
     }
+    submit_sender_plan(mut core, caller, intent, plan, now_ms)?
+}
+
+/// The sender's grants follow the actual commit, including an append that
+/// finishes on another frame.
+priv fn submit_sender_plan(mut core: ControlCore, caller: freemix.ingress.CallerContext, intent: Submission, plan: ControlCommandPlan, now_ms: u64)
+    -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.ingress.AuthorityError } {
     let sent = try submit_plan(mut core, intent, plan, now_ms)
-    flight_of(mut core, cmd.idempotency_key, plan_sender(caller))
+    flight_of(mut core, intent.idempotency_key, plan_sender(caller))
     let answer = sent?
     if answer is .Accepted { .. } { grant_to_sender(mut core, plan_sender(caller)) }
     move answer
@@ -479,12 +484,9 @@ priv fn resume_script(mut core: ControlCore, caller: freemix.ingress.CallerConte
         { mut c, remaining, plan =>
             // The pending project must already exclude the released row.
             c.script_held = remaining.clone()
-            // It has a run in the show that must not stay there if this fails, so it waits for the disk.
             let sent = try submit_plan(mut c, intent, plan, now_ms)
-            if sent is .Err(.Pending) {
-                c.land_journal(std.i64.MAX)
-                sent = try submit_plan(mut c, intent, plan, now_ms)
-            }
+            // Capture the tentative run before run_script_resume takes it back.
+            if sent is .Err(.Pending) { stage_script_release(mut c) }
             sent
         })
     core.script_held = out.held
@@ -506,7 +508,7 @@ priv fn grant_to_sender(mut core: ControlCore, sender: PlanSender) needs { freem
 /// Desk edits name a whole version of the document. Resolve them against
 /// the same show to which the authority will apply their single undo step.
 priv fn peer_plan(core: ControlCore, caller: freemix.ingress.CallerContext,
-    cmd: freemix.protocol.CommandMessage, frame: u64) -> Result<ControlCommandPlan, ControlRefusal> {
+    cmd: freemix.protocol.CommandMessage, frame: u64, now_ms: u64, beat: Option<BeatArrival>) -> Result<ControlCommandPlan, ControlRefusal> {
     let show = freemix.engine.authority_show_view(core.engine)
     match cmd.payload {
         .Animation { change } => {
@@ -517,7 +519,10 @@ priv fn peer_plan(core: ControlCore, caller: freemix.ingress.CallerContext,
             .Ok(ControlCommandPlan { commands: [move command] })
         },
         .VirtualSet { operation } => virtual_desk_plan(show, caller, core.revision(), cmd.expected_revision, operation),
-        .ProductionClock { operation } => clock_desk_commands(operation, show, core.clock_zones),
+        .ProductionClock { operation: .Beat { action } } if action is .Arm { .. } | .Cancel =>
+            beat_plan(core, caller, action, beat ?? core.beat_arrival(action, .Some(now_ms))),
+        .ProductionClock { operation } =>
+            clock_desk_commands(operation, show, core.clock_zones, caller.principal_id, beat.map { move a => a.received_ms } ?? now_ms),
         .Playlist { operation: .Times { starts } } =>
             .Ok(ControlCommandPlan { commands: [playlist_times_edit(starts, show, core.clock_zones)?] }),
         .SceneLifecycle { request } => {
@@ -583,6 +588,7 @@ priv fn peer_plan(core: ControlCore, caller: freemix.ingress.CallerContext,
 // same preparation, resource guards, durable append and publication as peers.
 priv enum Origin {
     Peer(freemix.protocol.CommandPayload)
+    SurfaceTake(u64)
     PlaylistClock(freemix.engine.PlaylistOperation)
     CueClock { list: u64, frame: u64 }
     ScriptClock(str)
@@ -685,7 +691,11 @@ priv fn append_failure(mut core: ControlCore, root: str, keys: Vec<str>, error: 
     // The whole record can be there: a plain refusal would invite a new key, and then the
     // edit is made twice after the next start.
     // Reading the disk again settles it when no record got there.
-    if core.append_uncertain() && (try confirm_checkpoint(mut core, root)).is_err() {
+    if core.append_uncertain() && (try confirm_checkpoint(mut core, root)) is .Err(why) {
+        if why is .Pending {
+            core.checking = .Some(.Append { keys: keys.clone(), error: error.clone() })
+            return .Pending
+        }
         core.uncertain_keys = keys.clone()
         return .OutcomeUnknown { detail: error.message() }
     }
@@ -835,6 +845,7 @@ priv fn plan_audit(origin: Origin, draft_show: freemix.engine.ShowState, target_
         .Peer(.LiveLanSet { .. }) => std.json.encode(public_live_lan(draft_show.live_lan)),
         .Peer(.SetDisplayOutput { .. }) => std.json.encode(public_display_routes(draft_show)),
         .Peer(payload) => std.json.encode(payload),
+        .SurfaceTake(input) => "{\"operation\":\"replay_take\",\"input\":${input}}",
         .PlaylistClock(operation) => "{\"playlist_clock\":${std.json.encode(operation)},\"frame\":${target_frame}}",
         .CueClock { list, frame } => "{\"cue_clock\":${list},\"frame\":${frame}}",
         .ScriptClock(summary) => summary.clone(),
@@ -851,6 +862,7 @@ priv fn publish_plan(mut core: ControlCore, cmd: Submission, plan: ControlComman
     }
     let new_revision = acceptance.revision.value
     let scheduled_frame = scheduled_frame_of_outcomes(acceptance.result)
+    let cause = trigger_cause(core, cmd, plan)
     // Commit staged draft in memory.
     let committed = try {
         freemix.engine.commit(mut core.engine, move draft.prepared)?
@@ -866,10 +878,11 @@ priv fn publish_plan(mut core: ControlCore, cmd: Submission, plan: ControlComman
             )
         }
     }
+    if core.armed_beat.is_some() || plan.launch.is_some() { publish_beat(mut core, plan) }
     observe_program(mut core)
     if !core.input_watch.is_off() {
         let payloads = committed.events.map { e => e.payload.clone() }
-        core.input_watch.observe(freemix.engine.authority_show_view(core.engine), payloads, core.now_frame)
+        observe_trigger_commit(mut core, cause, payloads)
     }
     check_trigger_grants(mut core)
     core.script_held.prune(freemix.engine.authority_show_view(core.engine))

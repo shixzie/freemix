@@ -1,0 +1,23 @@
+namespace freemix_cli_main
+
+test "HAP import: the CLI accepts the four profiles and a dry run in either order" {
+    assert hap_options(["import-hap", "clip one.MP4"]) == .Some(HapOptions {})
+    assert hap_options(["import-hap", "clip.mov", "--format", "auto", "--plan"]) == .Some(HapOptions { plan: true })
+    assert hap_options(["import-hap", "clip.webm", "--plan", "--format", "alpha"]) == .Some(HapOptions { plan: true, kind: .Alpha })
+    assert hap_options(["import-hap", "clip.mkv", "--format", "hap"]) == .Some(HapOptions { kind: .Hap })
+    assert hap_options(["import-hap", "clip.mov", "--format", "q"]) == .Some(HapOptions { kind: .Q })
+}
+
+test "HAP import: the CLI refuses ambiguous or remote inputs and conflicting flags" {
+    assert hap_options(["import-hap"]).is_none()
+    assert hap_options(["import-hap", "https://host/movie.mp4"]).is_none()
+    assert hap_options(["import-hap", "clip.mov", "--plan", "--plan"]).is_none()
+    assert hap_options(["import-hap", "clip.mov", "--format", "q", "--format", "hap"]).is_none()
+    assert hap_options(["import-hap", "clip.mov", "--format", "bad"]).is_none()
+    assert hap_options(["import-hap", "clip.mov", "--format"]).is_none()
+    assert hap_options(["import-hap", "clip.mov", "output.mov"]).is_none()
+    provide { freemix.catalog.Catalogs.BuiltIn } {
+        assert cli_translate(hap_reason(.NoSpace { needed: 12345 }), "es").contains("12345 bytes libres")
+        assert cli_translate(HAP_IMPORT_HELP, "es").contains("Pulsa Ctrl+C")
+    }
+}

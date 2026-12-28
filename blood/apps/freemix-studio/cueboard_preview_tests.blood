@@ -14,11 +14,14 @@ test "go preview: the Cue page asks about the cue on standby and says what GO wo
         more: false, fault: .None, before: at.clone(), now: at.clone(), after: freemix.protocol.CueGoPicture { program: .Some(cbp_input(2)), ..at.clone() }, standby: .None }
     s.preview = .Some(p.clone())
     let text = cue_board_preview(s, view)
-    assert text.starts_with("GO: take ") && text.contains(" / GO: corte a ") && text.contains("Program ") && !text.contains("Preview ")
+    assert text.starts_with("GO: take ") && !text.contains(" / GO: ") && text.contains("Program ") && !text.contains("Preview ")
+    let es = cue_board_preview(s, view, .Es)
+    assert es.starts_with("GO: corte a ") && es.contains("Programa ") && !es.contains("Previo ") && !es.contains("GO: take")
     p.steps = []
     p.refused = .Some("unbound")
     s.preview = .Some(p.clone())
     assert cue_board_preview(s, view).starts_with("GO would be refused: ")
+    assert cue_board_preview(s, view, .Es).starts_with("GO se rechazaría: ")
     // An answer about another cue is not shown.
     p.cue = .Some(99)
     s.preview = .Some(p)

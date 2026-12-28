@@ -1,0 +1,163 @@
+namespace freemix.live_sink
+
+priv const EDIT_ENCODERS: [SinkEncoder; 3] = [.Ffv1Yuv422, .DnxhrHq, .Mpeg2Yuv422]
+
+priv fn edit_mkv(encoder: SinkEncoder, path: str = "/rec/cut.mkv") -> SinkSpec {
+    SinkSpec {
+        target: .File { path: path.clone(), container: .Mkv, wav: .None },
+        width: 320, height: 180, fps_num: 30, fps_den: 1, encoder, keyframe_s: 1,
+    }
+}
+
+test "editing recorder: 4:2:2 profiles share a direct RGB conversion and uncompressed sound" {
+    for encoder in EDIT_ENCODERS {
+        let spec = edit_mkv(encoder)
+        check_sink_spec(spec)?
+        let args = sink_args(spec, .None)?
+        assert spec.main_audio_kbps() == 2304
+        for (key, value) in [
+            ("-pixel_format", "rgb0"), ("-pix_fmt", "+yuv422p"), ("-g", "1"), ("-colorspace", "bt709"),
+            ("-color_range", "tv"), ("-color_trc", "bt709"), ("-color_primaries", "bt709"),
+            ("-c:a", "pcm_s24le"), ("-ar", "48000"), ("-ac", "2"), ("-f", "matroska"),
+            ("-cluster_time_limit", "250"), ("-flush_packets", "1"),
+        ] { assert has_pair(args, key, value) }
+        assert pic_after(args, "-vf") == "scale=out_color_matrix=bt709:out_range=tv,format=yuv422p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+        assert !args.contains("-b:v") && !args.contains("-b:a") && !args.contains("aac")
+        if encoder == .Ffv1Yuv422 {
+            assert has_pair(args, "-c:v", "ffv1") && has_pair(args, "-level", "3") && has_pair(args, "-slicecrc", "1")
+        } else if encoder == .DnxhrHq {
+            assert has_pair(args, "-c:v", "dnxhd") && has_pair(args, "-profile:v", "dnxhr_hq")
+        } else {
+            assert has_pair(args, "-c:v", "mpeg2video") && has_pair(args, "-profile:v", "0")
+            assert has_pair(args, "-q:v", "2") && has_pair(args, "-bf", "0")
+        }
+        // A late encoder never changes the selected profile.
+        spec.quick = true
+        assert sink_args(spec, .None)? == args
+        spec.tracks = .Some(rt_tracks(.Pcm24, [1, 2]))
+        check_sink_spec(spec)?
+        let tracks = sink_args(spec, .None)?
+        for i in 0..3 { assert has_pair(tracks, "-c:a:${i}", "pcm_s24le") }
+        spec.target = .Segments { dir: "/rec/parts", container: .Mkv, seconds: 1, wav: true }
+        check_sink_spec(spec)?
+        let parts = sink_args(spec, .None)?
+        assert has_pair(parts, "-segment_format_options", "cluster_time_limit=250:flush_packets=1")
+        assert has_pair(parts, "-bsf:a", "pcm_rechunk=r=30/1:p=0")
+        assert has_pair(parts, "-bsf:v", "setts=pts=PTS:dts=PTS") == (encoder == .Mpeg2Yuv422)
+        assert !args.contains("-bsf:v") && !args.contains("-bsf:a")
+    }
+}
+
+test "editing recorder: incompatible formats and missing tools cannot fall back to another profile" {
+    for encoder in EDIT_ENCODERS {
+        let spec = edit_mkv(encoder)
+        let caps = pic_caps()
+        caps.ffv1 = true
+        caps.rgb_yuv = true
+        caps.pcm24 = true
+        assert (try caps.require_spec(spec)) is .Err(.Missing { .. })
+        caps.ffv1_422 = true
+        caps.dnxhr_hq = true
+        caps.mpeg2_422 = true
+        caps.aac = false
+        caps.require_spec(spec)?
+        caps.hardware.push(SinkHardware { acceleration: .Nvenc, codec: encoder.codec(), ten: false })
+        spec.acceleration = .Auto
+        assert caps.resolve_acceleration(spec)? == .Software
+        caps.rgb_yuv = false
+        assert (try caps.require_spec(spec)) is .Err(.Missing { what: "the filters that convert RGB to 4:2:2" })
+        caps.rgb_yuv = true
+        caps.pcm24 = false
+        assert (try caps.require_spec(spec)) is .Err(.Missing { what: "the pcm_s24le encoder" })
+        spec.acceleration = .Nvenc
+        assert refused(spec)
+        let small = edit_mkv(encoder)
+        small.picture = .Some(SinkPicture { width: 160, height: 90 })
+        assert refused(small)
+        let deep = edit_mkv(encoder)
+        deep.deep = .Some(.Sdr)
+        assert refused(deep)
+        let tracks = edit_mkv(encoder)
+        tracks.tracks = .Some(rt_tracks(.Aac, [2]))
+        assert refused(tracks)
+        let other = edit_mkv(encoder)
+        other.target = rt_file(.Mp4)
+        assert refused(other)
+        other.target = rtmp_to("rtmp://host/live", "key")
+        assert refused(other)
+    }
+    let spec = edit_mkv(.DnxhrHq)
+    spec.width = 128
+    assert refused(spec)
+}
+
+test "editing recorder: similar pixel formats and profile names cannot reserve a file" {
+    let encoders = " V....D ffv1 x\n V....D dnxhd x\n V....D mpeg2video x\n A....D pcm_s24le x\n"
+    let filters = " .. scale V->V x\n .. format V->V x\n .. setparams V->V x\n"
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, Volume.Unavailable, PicTools(encoders, filters) } {
+        std.sys.Fs.make_dir_all("/rec")?
+        provide { RecordDesk.Off, Sinks.Live(SinkConfig { secret_dir: .Some("/rec") }) } {
+            let caps = Sinks.probe()?
+            assert caps.pcm24 && caps.rgb_yuv && !caps.scaling && caps.ffv1 && !caps.ffv1_422 && !caps.dnxhr_hq && !caps.mpeg2_422
+            for encoder in EDIT_ENCODERS {
+                assert (try Sinks.open(edit_mkv(encoder))) is .Err(.Missing { what }) && what.contains(encoder.codec().token())
+                assert !std.sys.Fs.exists("/rec/cut.mkv")?
+            }
+        }
+    }
+}
+
+test "editing recorder: MPEG-2 refuses an incompatible size or clock before rounding any timestamps" {
+    let spec = edit_mkv(.Mpeg2Yuv422)
+    spec.width = 1280
+    spec.height = 720
+    for (num, den) in [(24000u64, 1001u64), (24, 1), (25, 1), (30000, 1001), (30, 1), (50, 1), (60000, 1001), (60, 1), (120000, 2002)] {
+        spec.fps_num = num
+        spec.fps_den = den
+        check_sink_spec(spec)?
+    }
+    spec.width = 1282
+    assert refused(spec)
+    spec.width = 1280
+    spec.height = 722
+    assert refused(spec)
+    spec.width = 1920
+    spec.height = 1080
+    spec.fps_num = 30000
+    spec.fps_den = 1001
+    check_sink_spec(spec)?
+    spec.width = 1922
+    assert refused(spec)
+    spec.width = 1920
+    spec.height = 1082
+    assert refused(spec)
+    spec.height = 1080
+    for (num, den) in [(2997u64, 100u64), (23, 1), (48, 1), (50, 1), (60, 1), (30, 0), (std.u64.MAX, 1)] {
+        spec.fps_num = num
+        spec.fps_den = den
+        assert refused(spec)
+    }
+}
+
+test "editing recorder: rotating files need exact packet alignment tools, a single file does not" {
+    let caps = pic_caps()
+    caps.rgb_yuv = true
+    caps.pcm24 = true
+    caps.mpeg2_422 = true
+    caps.dnxhr_hq = true
+    let spec = edit_mkv(.Mpeg2Yuv422)
+    caps.require_spec(spec)?
+    spec.target = .Segments { dir: "/parts", container: .Mkv, seconds: 1, wav: false }
+    assert (try caps.require_spec(spec)) is .Err(.Missing { what }) && what.contains("pcm_rechunk")
+    caps.pcm_rechunk = true
+    assert (try caps.require_spec(spec)) is .Err(.Missing { what }) && what.contains("setts")
+    caps.setts = true
+    caps.require_spec(spec)?
+    spec.fps_num = 30000
+    spec.fps_den = 1001
+    assert has_pair(sink_args(spec, .None)?, "-bsf:a", "pcm_rechunk=r=30000/1001:p=0")
+    caps.setts = false
+    spec.encoder = .DnxhrHq
+    caps.require_spec(spec)?
+    assert !named_line("etsetts\nsetts_v2\n", "setts")
+}

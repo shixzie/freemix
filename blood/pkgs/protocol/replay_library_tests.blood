@@ -2,6 +2,32 @@ namespace freemix.protocol
 
 priv fn lw(line: str) -> Vec<str> { std.text.split_whitespace(line) }
 
+test "replay bin playlists: exact wire commands and invalid selectors or speeds" {
+    let input = WireInputId { value: 7 }
+    let use_bin = ReplayOperation.PlaylistFromBin { input, bin: 3 }
+    let change = ReplayLibraryChange.PlaylistSpeed { event: 42, speed: .Half }
+    let speed = ReplayOperation.Library { change: change.clone() }
+    assert use_bin.is_valid() && use_bin.token() == "replay_playlist_from_bin"
+    assert speed.is_valid() && speed.token() == "replay_playlist_speed"
+    assert std.json.encode<ReplayOperation>(use_bin) == "{\"PlaylistFromBin\":{\"input\":7,\"bin\":3}}"
+    assert std.json.encode<ReplayOperation>(speed) == "{\"Library\":{\"change\":{\"PlaylistSpeed\":{\"event\":42,\"speed\":\"Half\"}}}}"
+    assert !ReplayOperation.PlaylistFromBin { input, bin: 0 }.is_valid()
+    assert !ReplayOperation.PlaylistFromBin { input: WireInputId { value: 0 }, bin: 3 }.is_valid()
+    assert !ReplayLibraryChange.PlaylistSpeed { event: 0, speed: .Half }.is_valid()
+    assert replay_library_words(lw("playlist-speed 42 50")) == .Some(.Ok(change))
+    for bad in ["playlist-speed", "playlist-speed 1 60", "playlist-speed 1 281", "playlist-speed 0 25", "playlist-speed 4 100 x"] {
+        assert replay_library_words(lw(bad)) is .Some(.Err(_))
+    }
+}
+
+test "replay bin playlists: a reel can request bin order and each event's settings without contradictory overrides" {
+    let .Ok(b) = reel_build_words(lw("Goals bin=3 playlist")) else { assert false; return }
+    assert std.json.encode<ReelBuild>(b) == "{\"reel\":1,\"name\":\"Goals\",\"filter\":{\"bin\":3},\"speed_percent\":100,\"dissolve_frames\":0,\"playlist_order\":true}"
+    for words in ["Goals playlist", "Goals bin=3 speed=50 playlist", "Goals playlist play=2 bin=3"] {
+        assert reel_build_words(lw(words)).is_err()
+    }
+}
+
 test "replay bins: the words of a change mean the same everywhere, and unclear ones are refused" {
     assert replay_library_words(lw("tag 1,3 +goal -home")) == .Some(.Ok(.Tag { events: [1, 3], add: ["goal"], remove: ["home"] }))
     assert replay_library_words(lw("mark 2 rating=4 colour=green keeper=on")) == .Some(.Ok(.Mark {
@@ -33,10 +59,12 @@ test "replay bins: filters, builds and music are read from words" {
 test "replay bins: messages without the new fields keep their bytes, and new changes cross the wire whole" {
     let e = ReplayEventStatus { id: 1, name: "Goal", in_frame: 1, out_frame: 2, angles: [WireInputId { value: 1 }], complete: true }
     let text = std.json.encode<ReplayEventStatus>(e)
-    for word in ["tags", "rating", "colour", "keeper", "bins", "loose", "main_angle", "more_angles", "angle_texts"] { assert !text.contains(word) }
+    for word in ["tags", "rating", "colour", "keeper", "bins", "loose", "main_angle", "more_angles", "angle_texts", "playlist_speed"] { assert !text.contains(word) }
     let m = std.json.encode<ReelMusic>(ReelMusic { path: "/music/a.wav", level_percent: 50, duck_percent: 50 })
     for word in ["id", "in_ms", "out_ms", "fade", "repeat"] { assert !m.contains(word) }
     let ops: Vec<CommandPayload> = [
+        .Replay { operation: .PlaylistFromBin { input: WireInputId { value: 7 }, bin: 3 } }
+        .Replay { operation: .Library { change: .PlaylistSpeed { event: 42, speed: .Half } } }
         .Replay { operation: .Library { change: .Tag { events: [1], add: ["goal"], remove: [] } } }
         .Replay { operation: .Library { change: .Place { bin: 1, from: .Some(2), events: [1], reels: [3] } } }
         .Replay { operation: .Library { change: .Angles { event: 1, angles: [WireInputId { value: 2 }, WireInputId { value: 1 }] } } }

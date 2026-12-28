@@ -29,7 +29,7 @@ priv fn vp_as(caller: freemix.ingress.CallerContext, query: str, id: str, mut pr
 
 /// `also` is the other role of a listener that has two.
 priv fn vp_also(caller: freemix.ingress.CallerContext, also: Option<freemix.ingress.CallerContext>, query: str, id: str,
-    mut presets: freemix.api.VmixPresets) -> Option<str> needs { freemix.api.VmixHost } {
+    mut presets: freemix.api.VmixPresets, now_ms: u64 = 1_000) -> Option<str> needs { freemix.api.VmixHost } {
     let translated = freemix.api.parse_http_query(query) catch { why => return .Some("${why}") }
     let call = match translated {
         .Call(call) => call,
@@ -39,7 +39,7 @@ priv fn vp_also(caller: freemix.ingress.CallerContext, also: Option<freemix.ingr
     let snapshot = freemix.ingress.Authority.snapshot() catch { _ => return .Some("no authority") }
     let desks = freemix.api.VmixDesks {}
     let state = freemix.api.vmix_state(caller, snapshot, mut desks, freemix.api.VmixLive {}, presets, true)
-    match (try freemix.api.vmix_execute(caller, snapshot, state, call, id, 1_000, mut presets)) {
+    match (try freemix.api.vmix_execute(caller, snapshot, state, call, id, now_ms, mut presets)) {
         .Ok(_) => .None,
         .Err(why) => .Some(why.message()),
     }
@@ -57,6 +57,7 @@ priv fn vp_opposite(op: freemix.api.VmixOp) -> Option<freemix.api.VmixOp> {
         .OverlayAllOff => .Some(.Overlay(2, .In)), .PlayList(.Stop) | .PlayList(.Next) => .Some(.PlayList(.Start)),
         .PlayList(.Previous) => .Some(.PlayList(.Next)), .Countdown(.Stop) | .Countdown(.Suspend) => .Some(.Countdown(.Start)),
         .Script(.Stop) | .Script(.StopAll) => .Some(.Script(.Start)), .GradeReset => .Some(.Grade(.Saturation)),
+        .Data(.Play(.On)) => .Some(.Data(.Play(.Off))), .Data(.AutoNext(.Off)) => .Some(.Data(.AutoNext(.On))),
         .Mark(.Reset) | .Mark(.ResetIn) => .Some(.Mark(.In)), .Mark(.ResetOut) => .Some(.Mark(.Out)), .Mark(_) => .Some(.Position),
         .Page(.Previous) => .Some(.Page(.Next)), .Undo => .Some(.RenameInput), .Pause => .Some(.Play), .Restart => .Some(.Position),
         .Replay(.Live(.On)) | .Replay(.Speed) | .Replay(.SpeedChange) | .SlowMotion => .Some(.Replay(.Live(.Off))),
@@ -118,12 +119,12 @@ priv fn vp_sample(op: freemix.api.VmixOp) -> str {
         .LayerPlace(_, .Crop) => "Input=7&Value=0.1,0.2,0.9,0.8", .LayerPlace(_, _) => "Input=7&Value=0.5",
         .Grade(_) => "Input=2&Value=0.5", .GradeReset => "Input=2",
         .Script(.StopAll) => "", .Script(_) => "Value=Startup",
-        .DataRow(.Select) => "Value=scores,Sheet1,3", .DataRow(_) => "Value=scores,Sheet1",
+        .Data(.Row(.Select)) => "Value=scores,Sheet1,3", .Data(_) => "Value=scores,Sheet1",
         .Browser(.Navigate) => "Input=8&Value=https://example.test/", .Browser(_) => "Input=8",
         .PtzRecall => "Input=1&Value=2", .PtzDrive(_, _, _, _) | .PtzFocus(_) | .PtzStop => "Input=1",
         .Replay(.CaptureLast) => "Value=10", .Replay(.Event(.Number, _)) => "Value=1", .Replay(.Event(.Ids, _)) => "Value=2,1",
         .Replay(.EventCamera(_, _, 0)) => "Value=2", .Replay(.CameraText(_, _)) => "Value=2,Wide", .Replay(.Retime(_, false)) => "Value=5",
-        .Replay(.MarkRecorded) => "Value=5",
+        .Replay(.MarkRecorded) => "Value=5", .Replay(.Sound) => "Value=3",
         .Replay(.Speed) => "Value=0.5", .Replay(.SpeedChange) => "Value=-0.25", .Replay(.Step) => "Value=5",
         .Replay(.Name(_)) | .Replay(.Append(_)) => "Value=Goal", .Replay(.MainCamera(_)) => "Value=1", .Replay(.Pick(.Scroll)) => "Value=-1",
         .VolumeFade(.None) => "Input=1&Value=50,1000", .VolumeFade(.Some(_)) => "Value=50,1000", .FullscreenSource(_) => "Value=Preview",
@@ -226,7 +227,7 @@ test "vmix compat: every mapped replay and PTZ function changes the show or give
     provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } {
         let (tried, failures) = vp_failures([.Replay, .Ptz])
         provide { std.os.Libc } { for line in failures { std.os.print(line)? } }
-        assert failures.len() == 0 && tried == 175
+        assert failures.len() == 0 && tried == 176
     } }
 }
 
@@ -234,7 +235,7 @@ test "vmix compat: every mapped input, title and list function changes the show 
     provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } {
         let (tried, failures) = vp_failures([.General, .Title, .Input, .PlayList, .Scripting, .DataSources, .Browser, .Preset, .Ndi, .Omt])
         provide { std.os.Libc } { for line in failures { std.os.print(line)? } }
-        assert failures.len() == 0 && tried == 304
+        assert failures.len() == 0 && tried == 314
     } }
 }
 
@@ -455,4 +456,42 @@ test "vmix compat: a layer takes one input after the other, and inputs and rules
         assert looks.len() == 4 && looks[0] == looks[2] && looks[1] == looks[3] && looks[0] != looks[1]
         assert looks[0].starts_with("0:3 of ") && looks[1].starts_with("0:2 of ")
     } } } }
+}
+
+test "vmix compat: browser switches use the operator desk and never accept a web identity" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { ProbeEditors, ProbeProduction } {
+        let presets = freemix.api.VmixPresets.new()
+        let web = freemix.ingress.CallerContext { web: true, ..vp_caller(3, .Operator) }
+        for caller in [web, vp_caller(2, .Graphics), vp_caller(4, .Viewer)] {
+            assert vp_as(caller, "Function=BrowserKeyboardEnabled&Input=8", "denied", mut presets).is_some()
+            assert vp_as(caller, "Function=BrowserMouseDisabled&Input=8", "denied", mut presets).is_some()
+        }
+        assert vp_as(vp_caller(3, .Operator), "Function=BrowserMouseEnabled&Input=1", "not-page", mut presets).is_some()
+        assert Gear.orders().is_empty()
+        assert vp_asked("BrowserKeyboardDisabled&Input=8", mut presets) == "browser_keyboard_off"
+        assert vp_asked("BrowserMouseDisabled&Input=8", mut presets) == "browser_mouse_off"
+        assert vp_asked("BrowserKeyboardEnabled&Input=8", mut presets) == "browser_keyboard_on"
+        assert vp_asked("BrowserMouseEnabled&Input=8", mut presets) == "browser_mouse_on"
+    } } }
+}
+
+test "vmix compat: replay sound selects a camera by number and both decks share one ticket" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { ProbeEditors, ProbeProduction } {
+        let presets = freemix.api.VmixPresets.new()
+        let web = freemix.ingress.CallerContext { web: true, ..vp_caller(3, .Operator) }
+        for caller in [web, vp_caller(2, .Graphics), vp_caller(4, .Viewer)] {
+            assert vp_as(caller, "Function=ReplaySetAudioSource&Value=3", "denied", mut presets).is_some()
+        }
+        for value in ["0", "9", "-1", "1.5", "missing", ""] {
+            assert vp_as(vp_caller(3, .Operator), "Function=ReplaySetAudioSource&Value=${value}", "bad", mut presets).is_some()
+        }
+        assert Gear.orders().is_empty() && presets.tickets.is_empty()
+        let fixed = freemix.server.ReplayDeckOrder.Sound { camera: .Some(vp_wire(3)) }
+        assert vp_asked("ReplaySetAudioSource&Value=3", mut presets) == "${fixed}"
+        assert presets.tickets.len() == 1
+        freemix.api.vmix_tick(mut presets, 1_050)
+        assert presets.tickets.is_empty()
+        let follow = freemix.server.ReplayDeckOrder.Sound { camera: .None }
+        assert vp_asked("ReplaySetAudioSource&Value=Follow", mut presets) == "${follow}"
+    } } }
 }

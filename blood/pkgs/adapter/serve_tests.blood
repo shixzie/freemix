@@ -1,0 +1,94 @@
+namespace freemix.adapter
+
+test "adapter pipes: EOF, zero writes and errors always finish or yield" {
+    assert pipe_count(.Ok(7))? == .Some(7)
+    assert (try pipe_count(.Ok(0))) is .Err(.Done)
+    for code in [std.os.EINTR, std.os.EAGAIN] { assert pipe_count(.Err(std.os.Errno { code }))?.is_none() }
+    for code in [std.os.EPIPE, std.os.ECONNRESET] { assert (try pipe_count(.Err(std.os.Errno { code }))) is .Err(.Done) }
+    assert (try pipe_count(.Err(std.os.Errno { code: std.os.EBADF }))) is .Err(.Refused(.Device))
+    let final_read = std.os.POLLIN | std.os.POLLHUP
+    pipe_events(final_read, 0, final_read)?
+    assert (try pipe_events(std.os.POLLHUP, 0, 0)) is .Err(.Done)
+    assert (try pipe_events(0, std.os.POLLOUT | std.os.POLLHUP, 0)) is .Err(.Done)
+    assert (try pipe_events(0, std.os.POLLERR, 0)) is .Err(.Done)
+    assert (try pipe_events(0, 0, std.os.POLLHUP)) is .Err(.Refused(.Device))
+    assert (try pipe_events(std.os.POLLIN | std.os.POLLERR, 0, 0)) is .Err(.Refused(.Device))
+    assert (try pipe_events(0, 32, 0)) is .Err(.Refused(.Device))
+}
+
+// Real local pipes only. No subprocess, inherited descriptor, camera,
+// signal handler or process-wide file descriptor redirection is involved.
+priv fn adapter_pair() -> std.sys.PipePair needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let pair = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe(mut pair)?
+    pair
+}
+
+test "adapter pipes: a short greeting finishes through hangup and an empty read returns to the caller" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.sys.ProcSys } {
+        let pair = adapter_pair()?
+        defer std.sys.close_raw(pair.read)
+        let a = AdapterCore {}
+        {
+            defer std.sys.close_raw(pair.write)
+            assert !adapter_pipes(-1, pair.write) && !adapter_pipes(pair.read, -1)
+            assert adapter_pipes(pair.read, pair.write)
+            for fd in [pair.read, pair.write] {
+                assert std.os.Libc.fcntl(fd, std.os.F_GETFL, 0)? & std.os.O_NONBLOCK != 0
+            }
+            assert pipe_tasks(mut a, pair.read, 0)?.is_empty()
+            let host = freemix.io.BridgeHost.new(3, .Capture, ACT_KEY, act_config())?
+            let first = host.outbox.next()[0..3].to_vec()
+            assert std.os.Libc.write(pair.write, first)? == 3
+            host.outbox.sent(3)
+            assert pipe_tasks(mut a, pair.read, 1)?.is_empty() && a.peer.reader.filled == 3
+            while !host.outbox.is_empty() {
+                let n = std.os.Libc.write(pair.write, host.outbox.next())?
+                assert n > 0
+                host.outbox.sent(n.to_u64())
+            }
+        }
+        wait_pipes(pair.read, -1, false, -1, 5)?
+        let tasks = pipe_tasks(mut a, pair.read, 2)?
+        assert tasks.len() == 1 && tasks[0] is .Look { direction: .Capture, key } && key == ACT_KEY
+        assert (try pipe_tasks(mut a, pair.read, 3)) is .Err(.Done)
+    }
+}
+
+test "adapter pipes: a full pipe yields promptly, drains for a bounded interval and preserves pending bytes" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live } {
+        let pair = adapter_pair()?
+        defer std.sys.close_raw(pair.read)
+        defer std.sys.close_raw(pair.write)
+        assert adapter_pipes(pair.read, pair.write)
+        let block: [u8; 4096] = [57u8; 4096]
+        let bytes = 0u64
+        for _ in 0..1024 {
+            let .Some(n) = pipe_count(try std.os.Libc.write(pair.write, block))? else { break }
+            bytes += n
+        }
+        assert bytes > 0 && bytes < 4_194_304
+        let a = AdapterCore {}
+        a.peer.refuse(.Driver)
+        let first = a.peer.outbox.next().to_vec()
+        flush_pipe(mut a, pair.write)?
+        assert a.peer.outbox.next() == first.view_of()
+        let since = std.sys.Clock.now()
+        drain_pipe(mut a, pair.write)
+        let elapsed = std.sys.Clock.now().saturating_sub(since)
+        assert elapsed >= 100_000_000 && elapsed < 2_000_000_000
+        assert a.peer.outbox.next() == first.view_of()
+        while bytes > 0 {
+            let n = std.os.Libc.read(pair.read, mut block)?
+            assert n > 0 && n.to_u64() <= bytes
+            bytes -= n.to_u64()
+        }
+        wait_pipes(-1, pair.write, true, -1, 5)?
+        flush_pipe(mut a, pair.write)?
+        assert a.peer.outbox.is_empty()
+        let n = std.os.Libc.read(pair.read, mut block)?
+        assert n.to_u64() > first.len() && block[0..first.len()] == first.view_of()
+    }
+}

@@ -1,0 +1,31 @@
+namespace freemix.devices
+
+/// MT-safe calls on descriptors and memory that the caller owns.
+@target(os: "linux")
+pub shareable extern service LinuxDeviceSys {
+    priv fn vls_open(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "open";
+    priv fn vls_ask(fd: i32, request: u64, @ptr mut body: [u8]) -> i32 fails { std.os.Errno } = "ioctl";
+    priv fn vls_map(hint: u64, bytes: u64, access: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap";
+    priv fn vls_unmap(at: u64, bytes: u64) -> i32 = "munmap";
+    priv fn vls_copy(@ptr mut out: [u8], from: u64, count: u64) -> u64 = "memcpy";
+    priv fn vls_close(fd: i32) -> i32 = "close";
+}
+
+// The only Linux character-device operations shared by V4L2 and GPIO.
+// Each driver owns its own request number, buffer layout and size.
+priv fn linux_device_open(path: str, flags: i32) -> i32 needs { LinuxDeviceSys } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { _ => fail std.os.Errno { code: 22 } }
+        LinuxDeviceSys.vls_open(name, flags)?
+    }
+}
+
+priv fn linux_device_request(fd: i32, request: u64, mut body: [u8]) needs { LinuxDeviceSys } fails { std.os.Errno } {
+    for _ in 0..100 {
+        match (try LinuxDeviceSys.vls_ask(fd, request, mut body)) {
+            .Ok(_) => return,
+            .Err(std.os.Errno { code }) => if code != std.os.EINTR { fail std.os.Errno { code } },
+        }
+    }
+    fail std.os.Errno { code: std.os.EINTR }
+}

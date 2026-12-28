@@ -62,8 +62,13 @@ test "presenter page: a turn goes before the parts, and the next slide's picture
         pvt_pass(mut r)?
         assert (td_sent()?.any { m => m is .PagedPageRequest(_) }) && r.link.ask.is_some()
         assert pvt_press(mut r, SV_NEXT)
+        // The only question that can interrupt a turn is its own Current
+        // check. It goes before the next part of the picture.
+        let previous = r.asked.len()
+        pvt_serve(mut r, 1)?
+        assert r.asked.len() == previous + 1 && r.asked[previous].slide == .Some(.Current)
         let sent = td_sent()?
-        assert sent.len() == 1 && sent[0] is .Command(_)
+        assert sent.len() == 1 && sent[0] is .Command(c) && c.expected_revision == .Some(5)
         // Nothing is asked until the turn is answered.
         for _ in 0..10u64 { pvt_pass(mut r, 20)? }
         assert td_sent()?.is_empty()
@@ -87,6 +92,16 @@ test "presenter page: a turn goes before the parts, and the next slide's picture
         pvt_serve(mut r, 8)?
         assert r.link.join.is_none() && r.page.data.now is .Some(end) && end.page == 2 && end.digest.is_empty()
     }
+}
+
+test "presenter page: replacing a named slide discards the parts collected at its old index" {
+    let link = new_presenter_link("replace")
+    link.join = .Some(PresenterJoin { page: 1, picture: freemix.protocol.PagedPictureAssembly.new() })
+    let old = freemix.protocol.PagedSlide { current: 0, count: 3, title: "A", notes: "", next: "B" }
+    let changed = old.clone()
+    changed.next = "C"
+    presenter_link_turned(mut link, old, changed)
+    assert link.join.is_none()
 }
 
 test "presenter page: parts of two versions and unsound pictures are never shown" {
@@ -121,7 +136,7 @@ test "presenter page: parts leave half of a session's questions for turns" {
         let r = pvt_open(.Operator)?
         r.large = [pvl_png(1), pvl_png(2)]
         pvt_serve(mut r, 6)?
-        r.link.now = .None
+        r.link.view.now = .None
         r.link.now_at = .None
         let before = r.asked.len()
         let from = r.now

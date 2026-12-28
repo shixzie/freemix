@@ -82,3 +82,21 @@ test "cue authoring: only native editors get definitions, in pages that advance"
     let ask = CueEditRequest { request_id: "q1", list: 0 }
     assert (try ask.validate()).is_err()
 }
+
+test "visual cue: wire and shortcut recall one bounded value by scene, layer and key" {
+    let p = freemix.types.VisualParameter { scene: 4_294_967_399, layer: 9, key: "gradient-A", index: 255, millionths: 500_000 }
+    let exact = r#"{"Visual":{"control":{"scene":4294967399,"layer":9,"key":"gradient-A","index":255,"millionths":500000}}}"#
+    let recall: CueEditStep = .Visual { control: p.clone() }
+    let button: WireCueAction = .Visual { control: p.clone() }
+    assert std.json.encode(recall) == exact && std.json.decode<CueEditStep>(exact)? == recall
+    assert std.json.encode(button) == exact && std.json.decode<WireCueAction>(exact)? == button
+    assert cew_adds(recall) && recall.target().is_none()
+    check_step(button)?
+    assert ShortcutStep.Visual.token() == "visual"
+    for bad in [freemix.types.VisualParameter { scene: 0, ..p.clone() }, freemix.types.VisualParameter { layer: 0, ..p.clone() },
+        freemix.types.VisualParameter { layer: 4_294_967_296, ..p.clone() }, freemix.types.VisualParameter { key: "a/b", ..p.clone() },
+        freemix.types.VisualParameter { index: 256, ..p.clone() }, freemix.types.VisualParameter { millionths: -1, ..p.clone() },
+        freemix.types.VisualParameter { millionths: 1_000_001, ..p.clone() }] {
+        assert !cew_adds(.Visual { control: bad.clone() }) && (try check_step(.Visual { control: bad.clone() })).is_err()
+    }
+}

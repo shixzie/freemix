@@ -1,0 +1,116 @@
+namespace freemix.live_video
+
+priv fn projection_pixels(w: u64, h: u64) -> freemix.types.RawVideo {
+    let frame = noise_frame(1, w, h, true)
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4
+            frame.frame.data[i] = (1 + x).to_u8()
+            frame.frame.data[i + 1] = (1 + y).to_u8()
+            frame.frame.data[i + 2] = 0
+        }
+    }
+    frame.frame.pts_ns = 1_234
+    move frame.frame
+}
+
+test "projection: four corners agree with the independent trapezoid inverse within one pixel" {
+    let map = freemix.types.DisplayProjection.full(12, 8)
+    map.slices[0].points[2].x = 3
+    map.slices[0].points[3].x = 9
+    let shown = project_display(projection_pixels(9, 9), map)?
+    assert shown.format.dims == freemix.types.VideoDimensions { width: 12, height: 8 }
+    assert shown.pts_ns == 1_234 && shown.duration_ns == 1
+    for y in 0..8 {
+        for x in 0..12 {
+            let (px, py) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
+            let i = (y * 12 + x) * 4
+            // Half-width bottom at y = 8. At height py the left side is
+            // 3py/8 and the available width is 12 - 6py/8.
+            let u = (px - 0.375 * py) / (12.0 - 0.75 * py)
+            let v = py / (16.0 - py)
+            let (r, g) = (shown.data[i].to_u64(), shown.data[i + 1].to_u64())
+            assert shown.data[i + 3] == 255
+            if u < 0.0 || u > 1.0 {
+                assert r == 0 && g == 0
+            } else {
+                let (a, b) = ((u * 9.0).to_u64(), (v * 9.0).to_u64())
+                assert r > 0 && g > 0 && r >= a && r <= a + 2 && g >= b && g <= b + 2
+            }
+        }
+    }
+}
+
+test "projection: a bent mesh paints a shared subpixel edge once without an interior fade" {
+    let map = freemix.types.DisplayProjection.full(12, 6)
+    let points = map.slices[0].points.clone()
+    map.slices[0].columns = 3
+    map.slices[0].points = [
+        points[0], freemix.types.ProjectionPoint { x: 9, y: 0 }, points[1],
+        points[2], freemix.types.ProjectionPoint { x: 3, y: 6 }, points[3],
+    ]
+    map.slices[0].blend = .Some(freemix.types.ProjectionBlend { left: 1 })
+    let frame = projection_pixels(5, 3)
+    for i in 0..15 {
+        frame.data[i * 4] = 255
+        frame.data[i * 4 + 3] = 128
+    }
+    let shown = project_display(move frame, map)?
+    for i in 0..72 {
+        let expected = if i % 12 == 0 { 64u8 } else { 128u8 }
+        assert shown.data[i * 4] == expected && shown.data[i * 4 + 3] == 255
+    }
+}
+
+test "projection: crop flip mask and turn follow the source and an overlay keeps the holes" {
+    let map = freemix.types.DisplayProjection.full(2, 3)
+    let layer = map.slices[0].clone()
+    layer.crop = .Some(freemix.types.ProjectionCrop { x: 1, y: 0, width: 3, height: 2 })
+    layer.turns = 1
+    layer.flip_x = true
+    layer.mask = .Some(freemix.types.ProjectionMask { points: [
+        freemix.types.ProjectionPoint { x: 0, y: 0 }, freemix.types.ProjectionPoint { x: 500, y: 0 },
+        freemix.types.ProjectionPoint { x: 500, y: 1_000 }, freemix.types.ProjectionPoint { x: 0, y: 1_000 },
+    ] })
+    map.slices.push(layer)
+    let out = project_display(projection_pixels(4, 2), map)?
+    // The rotated overlay reaches only the bottom row. The unrotated
+    // background is still visible above it.
+    assert out.data[0] == 2 && out.data[4] == 4
+    assert out.data[16] == 2 && out.data[17] == 2 && out.data[20] == 2 && out.data[21] == 1
+}
+
+test "projection: complementary curves gamma and black level act only in the requested display" {
+    let source = projection_pixels(8, 3)
+    for i in 0..24 { source.data[i * 4] = 255 }
+    let map = freemix.types.DisplayProjection.full(8, 3)
+    assert project_display(source.clone(), map)? == source
+    map.slices[0].blend = .Some(freemix.types.ProjectionBlend { left: 8, curve_milli: 2_000 })
+    let left = project_display(source.clone(), map)?
+    map.slices[0].blend = .Some(freemix.types.ProjectionBlend { right: 8, curve_milli: 2_000 })
+    let right = project_display(source.clone(), map)?
+    assert left.data[0] < 4 && left.data[4] > left.data[0]
+    for i in 0..8 {
+        let total = left.data[i * 4].to_u64() + right.data[i * 4].to_u64()
+        assert total >= 254 && total <= 256
+    }
+    map.slices[0].blend = .Some(freemix.types.ProjectionBlend { left: 8, gamma_milli: 2_000, black_milli: 200 })
+    let lifted = project_display(source.clone(), map)?
+    assert lifted.data[0] == 64 && lifted.data[30] >= 48 && lifted.data[30] <= 50
+    assert source.data[0] == 255 && source.data[30] == 0
+}
+
+test "projection: the test grid never replaces the owned Program source and bad frames fail closed" {
+    let frame = projection_pixels(13, 9)
+    let map = freemix.types.DisplayProjection.full(13, 9)
+    map.test_grid = true
+    let grid = project_display(frame.clone(), map)?
+    assert grid.data[0] == 255 && grid.data[1] == 255 && frame.data[0] == 1
+    map.test_grid = false
+    assert project_display(frame.clone(), map)? == frame
+    map.slices[0].crop = .Some(freemix.types.ProjectionCrop { x: 1, y: 0, width: 13, height: 9 })
+    assert map.is_valid() && (try project_display(frame.clone(), map)).is_err()
+    map.slices[0].crop = .None
+    frame.data.push(1)
+    assert (try project_display(move frame, map)).is_err()
+}

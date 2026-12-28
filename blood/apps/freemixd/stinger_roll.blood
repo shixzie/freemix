@@ -247,17 +247,24 @@ priv fn roll_stingers(mut pool: StingerPool, mut video: freemix.live_video.Cache
     }
 }
 
-/// Gives back everything a clip holds. Its passes are cancelled on the next frame, or when the worker ends.
+/// Passes are cancelled on the next frame, or when the worker ends.
+priv fn retire_passes(mut clip: StingerLoad, mut roll: StingerRoll) {
+    while clip.passes.try_pop() is .Some(pass) {
+        roll.dead.push(pass.ticket)
+        roll.bytes -= pass.reserved
+        roll.count -= 1
+    }
+    clip.runs = []
+    clip.head = 0
+    clip.lost = .None
+    clip.report.rolling = 0
+}
+
 priv fn empty_clip(mut pool: StingerPool, mut video: freemix.live_video.Cache, index: u64) needs { freemix.live_source.Sources } {
     let input = pool.loads[index].input
-    while pool.loads[index].passes.try_pop() is .Some(pass) {
-        pool.roll.dead.push(pass.ticket)
-        pool.roll.bytes -= pass.reserved
-        pool.roll.count -= 1
-    }
-    pool.loads[index].runs = []
-    pool.loads[index].head = 0
-    pool.loads[index].lost = .None
+    close_clip_reader(mut pool.loads[index])
+    pool.loads[index].frames = []
+    retire_passes(mut pool.loads[index], mut pool.roll)
     video.drop_stinger(input)
     for i in 0..pool.tracks.len() {
         if pool.tracks[i].input == input { let _ = pool.tracks.try_remove(i); break }

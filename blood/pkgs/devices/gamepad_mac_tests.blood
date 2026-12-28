@@ -1,0 +1,20 @@
+namespace freemix.devices
+
+test "gamepad: no selection opens on startup or by default" {
+    provide { Gamepad.Off } {
+        assert !Gamepad.select_one() && Gamepad.sample().is_none()
+        Gamepad.clear()
+    }
+    provide { std.Unsafe } { provide { KitSys } { provide { Gamepad.Mac } {
+        // No selected device means neither a framework nor a controller call.
+        assert Gamepad.sample().is_none()
+        if !(std.os.target() is .MacOs) { assert !Gamepad.select_one() }
+        Gamepad.clear()
+    } } }
+}
+
+test "gamepad: four axes must belong to one valid physical sample" {
+    assert GamepadSample { left_x: -1.0, left_y: 1.0, right_x: 0.25, right_y: -0.25, shoulder: true }.valid()
+    assert !GamepadSample { left_x: -1.01 }.valid() && !GamepadSample { right_y: 1.01 }.valid()
+    assert !GamepadSample { right_x: std.f64.from_bits(0x7ff8_0000_0000_0000) }.valid()
+}

@@ -1,0 +1,85 @@
+namespace freemix_fx_probe
+
+priv const ROLES: [Pattern; 4] = [Pattern.Generator, .Mixer, .Shader, .Transition]
+
+priv fn worker_config(program: str, root: str, i: u64) -> freemix.live_effects.Config {
+    let names = ["source.so", "mixer.so", "history.fs", "transition.fs"]
+    let counts = [0u64, 2, 1, 2]
+    freemix.live_effects.Config { program: program.clone(), folder: root.clone(), leaf: names[i].clone(),
+        layer: i + 1, width: 64, height: 32, inputs: counts[i], budget_us: 500_000, software: true,
+        values: [freemix.live_effects.Value { index: 0, value: 0.25 }] }
+}
+
+priv fn feed(mut meter: freemix.modulation.Analyser, i: u64, frame: u64, pattern: Pattern, control: Option<f32> = .None) -> bool needs { freemix.live_effects.Effects } {
+    let .Some(c) = test_controls(mut meter, frame, pattern) else { return false }
+    let q = freemix.live_effects.Request { number: frame, generation: 30 + frame / 8, seconds: c.moment.seconds, pixels: [], audio: c.audio.take() }
+    if pattern != .Generator { q.pixels = ramp(frame, .Plain) }
+    if pattern == .Mixer || pattern == .Transition { q.other = ramp(frame + 40, .Plain) }
+    for v in c.values { q.values.push(freemix.live_effects.Value { index: v.index, value: v.value }) }
+    if control is .Some(v) { q.values.push(freemix.live_effects.Value { index: 0, value: v }) }
+    if !freemix.live_effects.Effects.submit(i, move q) { return false }
+    !freemix.live_effects.Effects.free(i) && !freemix.live_effects.Effects.submit(i,
+        freemix.live_effects.Request { number: frame + 1, seconds: 0.0, pixels: [] })
+}
+
+priv fn live_pixels(r: freemix.live_effects.Reply, i: u64, expected: u64) -> bool needs { std.sys.Stdio } {
+    if !r.detail.is_empty() { std.sys.Stdio.eprintln("slot ${i} refused: ${r.detail}"); return false }
+    if r.number != expected || r.generation != 30 + expected / 8 { return false }
+    if r.pixels is .Some(image) {
+        return expected > freemix.effects.WARM_PICTURES && r.state == .On && image == ramp(expected, ROLES[i])
+    }
+    expected < 12
+}
+
+priv fn exercise_desk() -> bool needs { freemix.live_effects.Effects, std.sys.Clock, std.sys.Stdio } {
+    let deadline = now_us() + 15_000_000
+    let frames: [u64; 4] = [0; 4]
+    let meters: Vec<freemix.modulation.Analyser> = []
+    for _ in 0..ROLES.len() {
+        let .Ok(meter) = (try freemix.modulation.Analyser.new(freemix.modulation.AnalysisGain {})) else { return false }
+        meters.push(move meter)
+    }
+    while now_us() < deadline {
+        let done = true
+        for i in 0..ROLES.len() {
+            if frames[i] == 12 { continue }
+            done = false
+            if freemix.live_effects.Effects.take(i) is .Some(reply) {
+                frames[i] += 1
+                if !live_pixels(reply, i, frames[i]) {
+                    std.sys.Stdio.eprintln("live mismatch, slot ${i} picture ${frames[i]} state ${std.text.show(reply.state)}")
+                    return false
+                }
+            }
+            if freemix.live_effects.Effects.state(i) == .Disabled { std.sys.Stdio.eprintln("slot ${i} disabled"); return false }
+            if frames[i] < 12 && freemix.live_effects.Effects.free(i) && !feed(mut meters[i], i, frames[i] + 1, ROLES[i]) { return false }
+        }
+        if done { return true }
+        std.sys.Clock.sleep(std.time.nanos(200_000))
+    }
+    false
+}
+
+priv fn live_proof(program: str, root: str) -> u8 needs { freemix.live_effects.Effects, std.sys.Host, std.tasks.Tasks } {
+    let approvals: Vec<freemix.live_effects.Approval> = []
+    for i in 0..ROLES.len() {
+        let checked = freemix.live_effects.approve(worker_config(program, root, i)) catch { why => {
+            std.sys.Stdio.eprintln(why.detail)
+            return 2
+        } }
+        approvals.push(move checked)
+    }
+    if !run_worker(approvals, false) { return 1 }
+    std.sys.Stdio.eprintln("PASS effect worker: four slots, FFGL source and mixer, ISF effect and transition, 48 tagged replies and clean shutdown")
+    0
+}
+
+priv fn run_worker(approvals: Vec<freemix.live_effects.Approval>, faults: bool)
+    -> bool needs { freemix.live_effects.Effects, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let worker = fork { freemix.live_effects.serve(approvals.clone()) }
+        let good = if faults { exercise_faults() } else { exercise_desk() }
+        freemix.live_effects.Effects.close()
+        std.tasks.Task.join_ok(move worker) && good
+    }
+}

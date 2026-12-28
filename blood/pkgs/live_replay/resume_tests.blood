@@ -189,6 +189,33 @@ test "an action is only done once the decks are saved" {
     }
 }
 
+test "replay roots: the least free camera disk sets the storage floor and recording resumes after space returns" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks } { provide { FileVolume } {
+        let c = test_config("/t")
+        c.store.camera_dirs = [freemix.replay_io.ReplayCameraDir { camera: cam(2), dir: "/camera/out" }]
+        c.minimum_free_bytes = 1_000_000
+        std.sys.Fs.make_dir_all("/camera/out")?
+        std.sys.Fs.make_dir_all("/t/out")?
+        std.sys.Fs.write_atomic("/free", b"5000000")?
+        provide { ReplayDesk.Live(c.clone()) } {
+            assert (try mount_worker(c)) is .Err(.Refused { .. })
+            std.sys.Fs.write_atomic("/free-out", b"999999")?
+            assert (try serve(c)) is .Err(.Refused { .. })
+            assert ReplayDesk.health().view.free_bytes == .Some(999_999)
+            std.sys.Fs.write_atomic("/free-out", b"1000001")?
+            let w = mount_worker(c)?
+            assert record_frame(mut w, picture(1, 0, 0)) == .Full && w.floor.low
+            std.sys.Fs.write_atomic("/free-out", b"9000000")?
+            assert record_frame(mut w, picture(2, 1, FRAME)) == .Stored
+            assert !w.floor.low && w.floor.free == .Some(5_000_000)
+            assert std.sys.Fs.exists("/camera/out/media/c2-s1.fmr")?
+            std.sys.Fs.remove("/free-out")?
+            measure_store(mut w)
+            assert w.floor.low && w.floor.free.is_none() && w.store.status().stored_frames == 1
+        }
+    } }
+}
+
 test "the storage floor refuses starts, frames, events and exports, and deletes nothing" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks } { provide { FileVolume } {
         let c = test_config("/t")

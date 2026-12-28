@@ -56,9 +56,11 @@ fn VmixJob.settle(mut job: VmixJob, result: freemix.protocol.CommandResult) fail
 
 fn VmixJob.command(mut job: VmixJob, payload: freemix.protocol.CommandPayload) -> freemix.protocol.CommandMessage {
     let id = job.next_id()
+    // The position belongs to the camera behind the alias as it was read.
+    let position = payload is .Inputs { operation: .Look { look, .. } } && look.camera.is_some()
     freemix.protocol.CommandMessage {
         protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id,
-        expected_revision: if payload.needs_revision() { .Some(job.revision) } else { .None },
+        expected_revision: if position || payload.needs_revision() { .Some(job.revision) } else { .None },
         deadline_ms: .None, payload: payload.clone(),
     }
 }
@@ -212,7 +214,7 @@ pub fn vmix_execute(caller: freemix.ingress.CallerContext, snapshot: freemix.pro
     let job = VmixJob { caller: freemix.ingress.CallerContext { via: .Some(.Vmix), ..caller }, snapshot: snapshot.clone(), state: state.clone(), call: call.clone(), id: id.clone(), now_ms, revision: snapshot.revision }
     if call.also is .Some(other) { job.call.also = .Some(freemix.ingress.CallerContext { via: .Some(.Vmix), ..other }) }
     // Those desks time their work with the clock of the vMix listeners.
-    if !presets.kept && call.op is .MultiCorder(_) | .Browser(_) | .PtzDrive(_, _, _, _) | .PtzFocus(_) | .PtzRecall | .PtzStop | .PtzHome | .Replay(_)
+    if !presets.kept && call.op is .MultiCorder(_) | .Browser(_) | .PtzDrive(_, _, _, _) | .PtzFocus(_) | .PtzRecall | .PtzStop | .PtzHome | .PtzVirtual(.Go) | .Replay(_)
         | .SlowMotion | .SaveDelay | .VolumeFade(_) | .LayerSwap(_) | .DelayRecord(_) | .Fullscreen(_) {
         fail vmix_unavailable("this function needs the vMix listener")
     }
@@ -338,7 +340,7 @@ pub fn vmix_execute(caller: freemix.ingress.CallerContext, snapshot: freemix.pro
             job.send(.Grade { operation: freemix.protocol.GradeDeskCommand { operation: .Clear { target: .Input { input: input.value } } } })?
         }
         .Script(act) => vmix_script(mut job, act)?,
-        .DataRow(step) => vmix_data_row(mut job, step)?,
+        .Data(act) => vmix_data(mut job, mut presets, act)?,
         .Browser(act) => vmix_browser(mut job, act)?,
         .PtzDrive(pan, tilt, zoom, focus) => vmix_ptz_drive(mut job, [pan, tilt, zoom, focus])?,
         .PtzFocus(_) | .PtzRecall | .PtzStop | .PtzHome => vmix_ptz(mut job)?,

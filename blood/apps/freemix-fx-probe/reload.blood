@@ -1,0 +1,109 @@
+namespace freemix_fx_probe
+
+// A known 2x2 PNG. Increasing values in reading order detect either flip.
+// The second shader samples green instead of red; the second PNG shifts both.
+priv const FILTER: str = r#"/*{"ISFVSN":"2","IMPORTED":{"tilePhoto":{"PATH":"./patch.png"}},"INPUTS":[{"NAME":"gain","TYPE":"float","MIN":0,"MAX":4,"DEFAULT":1}]}*/
+void main() {
+    vec2 xy = floor(isf_FragNormCoord * IMG_SIZE(tilePhoto)) + vec2(0.5);
+    float v = IMG_PIXEL(tilePhoto, xy).r;
+    gl_FragColor = vec4(v * gain, v, v, 1.0);
+}
+"#
+
+priv fn write_patch(path: str, base: u8) -> bool needs { std.sys.Fs } {
+    let bytes: Vec<u8> = []
+    for i in 0..4u64 {
+        let v = base + i.to_u8()
+        bytes.push_bytes([v, v + 4, 0, 255])
+    }
+    let png = image.png_encode(image.Image { w: 2, h: 2, pixels: move bytes }) catch { _ => return false }
+    (try std.sys.Fs.write_atomic(path, png)).is_ok()
+}
+
+priv fn picture_is(pixels: [u8], base: u8, scale: u8) -> bool {
+    if pixels.len() != 64 * 32 * 4 { return false }
+    for i in 0..2048u64 {
+        let v = base + ((i % 64) / 32 + i / 1024 * 2).to_u8()
+        let at = i * 4
+        if pixels[at] != v * scale || pixels[at + 1] != v || pixels[at + 2] != v || pixels[at + 3] != 255 { return false }
+    }
+    true
+}
+
+priv struct Samples { frame: u64 = 0, longest: u64 = 0 }
+
+priv fn sample(mut s: Samples, old: u8, next: u8) -> bool needs { freemix.live_effects.Effects, std.sys.Clock, std.sys.Stdio } {
+    if !await_free(0) { std.sys.Stdio.eprintln("reload slot is ${std.text.show(freemix.live_effects.Effects.state(0))}"); return false }
+    s.frame += 1
+    let q = freemix.live_effects.Request { number: s.frame, pixels: [], seconds: s.frame.to_f64() / 60.0 }
+    let scale = if s.frame % 2 == 0 { 1u8 } else { 2u8 }
+    if scale == 2 { q.values.push(freemix.live_effects.Value { index: 0, value: 0.5 }) }
+    if !freemix.live_effects.Effects.submit(0, move q) { return false }
+    let .Some(reply) = answer(0) else { return false }
+    if reply.number != s.frame || !reply.detail.is_empty() { std.sys.Stdio.eprintln("reload failed: ${reply.detail}"); return false }
+    let .Some(pixels) = reply.pixels else { return s.frame <= freemix.effects.WARM_PICTURES }
+    s.longest = std.num.max(s.longest, reply.elapsed_us)
+    if picture_is(pixels, old, scale) || picture_is(pixels, next, scale) { return true }
+    std.sys.Stdio.eprintln("unexpected imported pixels at ${s.frame}, scale ${scale}, wanted ${old} or ${next}, got ${pixels[0]}, ${pixels[1]}")
+    false
+}
+
+priv fn witness(mut s: Samples, old: u8, next: u8, diagnostic: str = "") -> bool
+    needs { freemix.live_effects.Effects, std.sys.Clock, std.sys.Stdio } {
+    let limit = now_us() + 4_000_000
+    while now_us() < limit {
+        if !sample(mut s, old, next) { return false }
+        match freemix.live_effects.Effects.edit(0) {
+            .Some(.Applied) => return old != next && sample(mut s, next, next)
+            .Some(.Unavailable { detail }) => { std.sys.Stdio.eprintln(detail); return false }
+            .Some(.Refused { detail }) => {
+                std.sys.Stdio.eprintln("reload refusal: ${detail}")
+                return old == next && detail.contains(diagnostic) && sample(mut s, old, old)
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(2))
+        }
+    }
+    std.sys.Stdio.eprintln("shader edit timed out")
+    false
+}
+
+priv fn exercise_reload(shader: str, png: str) -> bool needs { freemix.live_effects.Effects, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError } {
+    let s = Samples {}
+    for _ in 0..9u64 { if !sample(mut s, 8, 8) { return false } }
+    for i in 1..freemix.live_effects.MAX_SLOTS { if freemix.live_effects.Effects.state(i) != .Closed { return false } }
+    std.sys.Fs.write_atomic(shader, std.bytes.of_str(std.text.replace(FILTER, "void main() {", "void main() { missingInk();")))?
+    if !witness(mut s, 8, 8, "0:2") { return false }
+    std.sys.Fs.write_atomic(shader, std.bytes.of_str(std.text.replace(FILTER, "patch.png", "other.png")))?
+    if !witness(mut s, 8, 8, "requires approval") { return false }
+    std.sys.Fs.write_atomic(shader, std.bytes.of_str(std.text.replace(FILTER, "gain", "exposure")))?
+    if !witness(mut s, 8, 8, "fresh approval") { return false }
+    std.sys.Fs.write_atomic(shader, std.bytes.of_str(std.text.replace(FILTER, "xy).r", "xy).g")))?
+    if !witness(mut s, 8, 12) { return false }
+    std.sys.Fs.write_atomic(png, std.bytes.of_str("not a PNG"))?
+    if !witness(mut s, 12, 12, "invalid or oversized image") { return false }
+    if !write_patch(png, 16) || !witness(mut s, 12, 20) { return false }
+    std.sys.Stdio.eprintln("ISF reload: ${s.frame} pictures, longest live reply ${s.longest} us")
+    s.longest <= 500_000
+}
+
+priv fn reload_proof(program: str) -> u8 needs { freemix.live_effects.Effects, std.sys.Host, std.tasks.Tasks } {
+    let scratch = std.test.TempDir.with_prefix("freemix-reload") catch { _ => return 2 }
+    defer std.test.TempDir.close_quiet(move scratch)
+    let root = std.sys.Fs.resolve(std.test.TempDir.path(scratch)) catch { _ => return 2 }
+    let png = std.path.join(root, "patch.png")
+    let shader = std.path.join(root, "local.fs")
+    if !write_patch(png, 8) || (try std.sys.Fs.write_atomic(shader, std.bytes.of_str(FILTER))).is_err() { return 2 }
+    let config = freemix.live_effects.Config { program: program.clone(), folder: root.clone(), leaf: "local.fs", images: ["patch.png"],
+        layer: 1, width: 64, height: 32, inputs: 0, budget_us: 500_000, software: true, follow: true }
+    let approved = freemix.live_effects.approve(move config) catch { why => { std.sys.Stdio.eprintln(why.detail); return 2 } }
+    let passed = scope {
+        let task = fork { freemix.live_effects.serve([approved.clone()]) }
+        let good = exercise_reload(shader, png) catch { _ => { std.sys.Stdio.eprintln("failed to save reload fixture"); false } }
+        freemix.live_effects.Effects.close()
+        std.tasks.Task.join_ok(move task) && good
+    }
+    if !passed { return 1 }
+    std.sys.Stdio.eprintln("PASS imported image, normalized controls, two live replacements, line error and unapproved or corrupt images kept the old pixels")
+    0
+}

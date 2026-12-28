@@ -169,7 +169,7 @@ priv fn media_pass(mut p: MediaPanes, mut n: NativeState, page: WindowPage, view
     score_desk_turn(mut p.scoreboard, mut n.scoreboard, view, seen && page == .Scoreboard, now_ms, w.score_jobs, w.score_frames)
     let page_names: Vec<(u64, str)> = if seen && page == .Browser { media_names(view) } else { [] }
     browser_desk_turn(mut p.browser, mut n.browser, seen && page == .Browser, page_names, now_ms, w.browser_jobs, w.browser_frames, w.browser_asks, w.browser_shots)
-    station_turn(mut p.station, mut n.station, seen && page == .Statistics, now_ms, w.station_jobs, w.station_frames)
+    station_turn(mut p.station, mut n.station, station_read(page, seen, view.online), now_ms, w.station_jobs, w.station_frames)
     let feed_names: Vec<(u64, str)> = if seen && page == .Feeds { media_names(view) } else { [] }
     feed_desk_turn(mut p.feeds, mut n.feeds, seen && page == .Feeds, feed_names, now_ms, w.feed_jobs, w.feed_frames)
     relay_pane_turn(mut p.nodes, mut n.nodes, seen && page == .Nodes, now_ms, w.node_jobs, w.node_frames)

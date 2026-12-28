@@ -187,6 +187,10 @@ pub fn station_choose(mut s: StationState, rule: freemix.protocol.HealthAlertRul
     s.note = station_none()
 }
 
+priv fn station_counter_count(data: StationData) -> u64 {
+    if data.page is .Some(page) { page.rows.len() + page.encoders.len() } else { 0 }
+}
+
 /// Follows the session. Call once per pass, after collecting the fields and
 /// before any press.
 pub fn station_sync(mut s: StationState, data: StationData, now_ms: u64) {
@@ -197,8 +201,7 @@ pub fn station_sync(mut s: StationState, data: StationData, now_ms: u64) {
     if s.flight is .Some(flight) && now_ms.saturating_sub(flight.at_ms) >= STATION_WAIT_MS { station_unsure(mut s) }
     // What is being typed stays until it is saved, reset or left.
     if station_rule(s, data) is .Some(row) && s.filled != .Some(row) && !station_edited(s) { station_fill(mut s, row) }
-    let count: u64 = if data.page is .Some(page) { page.rows.len() } else { 0 }
-    if s.first >= count { s.first = 0 }
+    if s.first >= station_counter_count(data) { s.first = 0 }
 }
 
 priv fn station_unsure(mut s: StationState) {
@@ -290,8 +293,7 @@ priv fn station_plan(s: StationState, data: StationData, act: StationAct) -> Res
 /// Why a control is off, or "".
 pub fn station_off(s: StationState, data: StationData, act: StationAct) -> GuideText {
     if act is .Earlier | .Later {
-        let count: u64 = if data.page is .Some(page) { page.rows.len() } else { 0 }
-        let more = if act == .Earlier { s.first > 0 } else { s.first + STATION_ROWS < count }
+        let more = if act == .Earlier { s.first > 0 } else { s.first + STATION_ROWS < station_counter_count(data) }
         return if more { station_none() } else { guide_text("There are no more counters this way.", "No hay más contadores en este sentido.") }
     }
     match station_plan(s, data, act) { .Ok(_) => station_none(), .Err(why) => why }
@@ -415,7 +417,11 @@ priv fn station_metric_name(metric: str) -> GuideText {
         "files.limit" => guide_text("Open files allowed", "Archivos permitidos"),
         "thermal.hottest" => guide_text("Hottest sensor", "Sensor más caliente"),
         "thermal.clock" => guide_text("Processor speed", "Velocidad del procesador"),
-        "gpu.busy" => guide_text("Graphics processor", "Procesador gráfico"),
+        "gpu.busy" => guide_text("Busiest reporting GPU", "GPU con mayor carga medida"),
+        "encoder.hardware_open" => guide_text("Open hardware encoder jobs", "Codificaciones por hardware abiertas"),
+        "encoder.hardware_active" => guide_text("Hardware jobs producing frames", "Codificaciones por hardware con fotogramas nuevos"),
+        "encoder.hardware_draining" => guide_text("Hardware jobs stopping", "Codificaciones por hardware en cierre"),
+        "encoder.hardware_limit" => guide_text("Hardware session limit", "Límite de sesiones de hardware"),
         "show.budget" => guide_text("Time for one frame", "Tiempo por fotograma"),
         "show.work_p50" => guide_text("Frame work, usual", "Trabajo por fotograma, normal"),
         "show.work_p95" => guide_text("Frame work, 95 of 100", "Trabajo por fotograma, 95 de 100"),
@@ -445,6 +451,7 @@ priv fn station_metric_name(metric: str) -> GuideText {
         "input.page_starts_again" => guide_text("Web page started again after a fault, input", "Página web reiniciada tras un fallo, entrada"),
         "sound.output_underruns" => guide_text("Show too late for the sound output", "El programa llegó tarde a la salida de sonido"),
         "sound.device_gaps" => guide_text("Sound device got nothing from its player", "El dispositivo de sonido no recibió nada de su reproductor"),
+        "sound.correction_ppm" => guide_text("Audio read speed (+ faster), input", "Velocidad de lectura del audio (+ acelera), entrada"),
         "timecode.running_free" => guide_text("Running on without timecode for", "Funcionando sin código de tiempo desde hace"),
         "timecode.jumps" => guide_text("Timecode jumps", "Saltos del código de tiempo"),
         "input.pictures_waiting" => guide_text("Frames waiting, input", "Fotogramas en espera, entrada"),
@@ -458,6 +465,18 @@ priv fn station_metric_name(metric: str) -> GuideText {
         "disk.written" => guide_text("Disk writing", "Escritura de disco"),
         "disk.busy" => guide_text("Disk busy", "Disco ocupado"),
         "disk.full_in" => guide_text("Disk full in", "Disco lleno en"),
+        _ => texture_metric_name(metric),
+    }
+}
+
+priv fn texture_metric_name(metric: str) -> GuideText {
+    match metric {
+        "texture.layers" => guide_text("Layers playing", "Capas en reproducción"),
+        "texture.frames" => guide_text("Clean frames of 120", "Fotogramas a tiempo de 120"),
+        "texture.sustained" => guide_text("Layers sustained in rehearsal", "Capas sostenidas en ensayo"),
+        "texture.work_p99" => guide_text("Rehearsal frame time p99", "Tiempo por fotograma en ensayo p99"),
+        "texture.marginal" => guide_text("Extra time per layer", "Tiempo adicional por capa"),
+        "texture.estimate" => guide_text("Estimated playable layers", "Capas reproducibles estimadas"),
         // A newer server can measure more.
         _ => guide_text(metric, metric),
     }
@@ -469,7 +488,7 @@ priv fn station_tenths(n: u64, each: u64) -> str {
     "${whole}.${(n % each) * 10 / each}"
 }
 
-priv fn station_bytes(n: u64) -> str {
+pub fn station_bytes(n: u64) -> str {
     if n >= 1_073_741_824 { "${station_tenths(n, 1_073_741_824)} GiB" } else if n >= 1_048_576 { "${station_tenths(n, 1_048_576)} MiB" } else { "${station_tenths(n, 1_024)} KiB" }
 }
 
@@ -508,7 +527,8 @@ pub fn station_row_text(row: freemix.protocol.StatisticsRow) -> GuideText {
 
 /// The name of the counter, which a page may have in more languages, and what follows it.
 pub fn station_row_parts(row: freemix.protocol.StatisticsRow) -> (GuideText, GuideText) {
-    let value = if row.value is .Some(n) { station_value(n, row.unit) } else { station_missing(row.missing ?? "") }
+    let value = if row.correction_text() is .Some(text) { guide_text(text, text) }
+        else if row.value is .Some(n) { station_value(n, row.unit) } else { station_missing(row.missing ?? "") }
     // A web page's row can name its last fault: "3.page_memory".
     if row.metric == "input.page_starts_again" && (try std.text.find_from(row.subject, ".", 0)) is .Ok(dot) {
         let why = browser_fault_words(row.subject[dot + 1..row.subject.len()].clone())
@@ -519,11 +539,36 @@ pub fn station_row_parts(row: freemix.protocol.StatisticsRow) -> (GuideText, Gui
     (station_metric_name(row.metric), guide_text("${of}: ${value.en}", "${of}: ${value.es}"))
 }
 
+/// Job counts are machine-level counters. These separate lines show the
+/// destination's measured output, including a ladder as one stream.
+priv fn station_encoder(e: freemix.protocol.EncoderRow) -> GuideText {
+    let what = if e.kind == "recorder" { guide_text("Recorder", "Grabador") } else { guide_text("Stream", "Emisión") }
+    let mode = if e.hardware { "hardware" } else { "software" }
+    let title = guide_text("${what.en} ${e.id} · ${mode}", "${what.es} ${e.id} · ${mode}")
+    let .Some(rate) = e.encoded_centi_fps else {
+        return guide_text("${title.en} · measuring · ${e.queued} queued", "${title.es} · midiendo · ${e.queued} en cola")
+    }
+    let pace = match e.pace {
+        "keeping" => guide_text("on time", "a tiempo"),
+        "slipping" => guide_text("queue growing", "cola en aumento"),
+        "behind" => guide_text("behind", "con retraso"),
+        "idle" => guide_text("no new input", "sin entrada nueva"),
+        _ => station_missing("first_sample"),
+    }
+    let fraction = "${100 + rate % 100}"
+    let fps = "${rate / 100}.${fraction[1..3]} fps"
+    guide_text("${title.en} · ${fps} · ${pace.en} · ${e.queued} queued · ${e.dropped} dropped",
+        "${title.es} · ${fps} · ${pace.es} · ${e.queued} en cola · ${e.dropped} perdidos")
+}
+
 /// The counters on screen, STATION_ROWS at most.
 pub fn station_rows(s: StationState, data: StationData) -> Vec<GuideText> {
     let out: Vec<GuideText> = []
     if data.page is .Some(page) {
-        for i in s.first..std.num.min(s.first + STATION_ROWS, page.rows.len()) { out.push(station_row_text(page.rows[i])) }
+        for i in s.first..std.num.min(s.first + STATION_ROWS, station_counter_count(data)) {
+            if i < page.encoders.len() { out.push(station_encoder(page.encoders[i])) }
+            else { out.push(station_row_text(page.rows[i - page.encoders.len()])) }
+        }
     }
     out
 }

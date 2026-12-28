@@ -33,11 +33,6 @@ pub fn ShowState.provider_running(show: ShowState, input: freemix.types.InputId)
     false
 }
 
-priv fn layer_names_input(layer: freemix.model.Layer, input: freemix.types.InputId) -> bool {
-    if layer.source is .Input { id } && id == input { return true }
-    layer.key is .Some(key) && key.key_input() == .Some(input)
-}
-
 priv fn shortcut_names_input(shortcut: freemix.model.Shortcut, input: freemix.types.InputId) -> bool {
     let .Actions { actions } = shortcut.action else { return false }
     actions.any { action => action.input() == .Some(input) }
@@ -46,8 +41,9 @@ priv fn shortcut_names_input(shortcut: freemix.model.Shortcut, input: freemix.ty
 /// Removal must also preserve disabled layers and inactive shortcuts. Closing
 /// is less restrictive: it only checks enabled paths to a protected bus.
 priv fn input_referenced(show: ShowState, input: freemix.types.InputId) -> bool {
+    if grid_references(show, input) { return true }
     for scene in show.scenes {
-        for layer in scene.layers { if layer_names_input(layer, input) { return true } }
+        for layer in scene.layers { if layer.uses_input(input) { return true } }
     }
     for row in show.inputs {
         match row.saved_kind {
@@ -125,7 +121,7 @@ priv fn check_route_open(show: ShowState, source: freemix.switcher.OutputSource)
 
 priv fn input_on_air(show: ShowState, input: freemix.types.InputId) -> bool {
     if direct_air_source(show, input) || show.replay_settings.sources.contains(input) ||
-        show.playlist.followed_movie() == .Some(input) { return true }
+        show.playlist.followed_movie() == .Some(input) || grid_playing(show, input) { return true }
     for row in show.inputs {
         if !(row.source is .Scene { .. }) && !(row.saved_kind is .Some(.Alias { .. }) | .Some(.MixFeed(.Preview))) { continue }
         if direct_air_source(show, row.id) && active_sources(show, row.id).contains(.Input { id: input }) { return true }
@@ -167,6 +163,16 @@ priv fn drop_transport(mut show: ShowState, input: freemix.types.InputId, mut ev
     }
 }
 
+/// Disown work for an earlier acquisition while keeping the same source
+/// and its places in the operator's queues.
+priv fn renew_input_reader(mut show: ShowState, row: u64) {
+    let old = show.inputs[row].generation
+    show.input_generation = show.input_generation.wrapping_add(1)
+    show.inputs[row].generation = show.input_generation
+    keep_queued_input(mut show, show.inputs[row].id, old)
+    show.inputs[row].held_at = if show.inputs[row].lifecycle.paused { show.current_frame } else { 0 }
+}
+
 priv fn change_closed(mut show: ShowState, input: freemix.types.InputId, closed: bool, paused: bool,
     mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
     let index = require_input_index(show, input)?
@@ -182,14 +188,10 @@ priv fn change_closed(mut show: ShowState, input: freemix.types.InputId, closed:
     // An assigned Stinger blocks closing above. A slot loaded with a closed
     // link has no clip yet, and a reopen acquires its source again.
     else { revoke_stingers(mut show, input, mut events)? }
-    let old = show.inputs[index].generation
-    show.input_generation = show.input_generation.wrapping_add(1)
-    show.inputs[index].generation = show.input_generation
-    keep_queued_input(mut show, input, old)
     show.inputs[index].lifecycle = next
+    renew_input_reader(mut show, index)
     // Reopening starts a new acquisition without a latched picture.
     show.inputs[index].frozen = false
-    show.inputs[index].held_at = if paused { show.current_frame } else { 0 }
     events.push(.InputLifecycleChanged { input, paused, closed })
     .Ok(())
 }

@@ -8,8 +8,6 @@ namespace freemixd_main
 
 /// Its own principal, beside 1 to 6 of the daemon's other callers.
 pub const SURFACE_PRINCIPAL_ID: u64 = 7
-/// After a pause this long, a press that waited is too old to act on.
-priv const SURFACE_STALL_MS: u64 = 1_000
 
 @derive(Copy, Eq, Show)
 pub enum SurfaceOpenError { Run, Layout, Midi, Socket }
@@ -54,6 +52,7 @@ pub layer SurfaceMidi.Off: SurfaceMidi {
 /// The show at one revision, read under the authority lock by the layer that
 /// owns it: `surface_view(core, media, targets)`.
 pub service SurfaceShow {
+    fn visual_button(p: freemix.types.VisualParameter, revision: u64) -> Option<freemix.protocol.SceneEdit>
     fn read_surface(targets: [freemix.automation.SurfaceFader]) -> freemix.automation.SurfaceView
     /// In the order asked, and nothing for an input that is gone.
     fn input_names(inputs: [freemix.types.InputId]) -> Vec<Option<str>>
@@ -96,14 +95,12 @@ priv struct SurfaceState {
     parts: Option<SurfaceParts> = .None
     targets: Vec<freemix.automation.SurfaceFader> = []
     sockets: SurfaceSockets = SurfaceSockets {}
-    moving: Vec<SurfaceMoving> = []
+    links: Vec<SurfaceDeckLink> = []
     report: SurfaceReport = SurfaceReport {}
     frame: Option<u64> = .None
     told_ms: Option<u64> = .None
     polled_ms: Option<u64> = .None
     late: bool = false
-    /// What waited for the project's disk when the first of the present input came, and when that was.
-    behind: Option<(freemix.ingress.ShowMark, u64)> = .None
     next_request: u64 = 0
 }
 
@@ -142,6 +139,7 @@ priv fn surface_open(mut s: SurfaceState, plan: freemix.automation.SurfacePlan)
     let huis: Vec<Option<freemix.automation.HuiLink>> = []
     for device in layout.devices { huis.push(if device.hui { .Some(freemix.automation.HuiLink.new()) } else { .None }) }
     s.report.devices = layout.devices.len()
+    if !plan.wheels.is_empty() && s.links.is_empty() { s.links = [SurfaceDeckLink {}, SurfaceDeckLink {}] }
     s.parts = .Some(SurfaceParts {
         desk, knobs, wheels: freemix.automation.SurfaceWheels.new(plan), tallies: freemix.automation.SurfaceTallies.new(plan), screens, huis, replay: plan.uses_replay(),
     })
@@ -149,7 +147,7 @@ priv fn surface_open(mut s: SurfaceState, plan: freemix.automation.SurfacePlan)
 
 priv fn surface_payload(command: freemix.automation.SurfaceCommand) -> Option<freemix.protocol.CommandPayload> {
     let payload: freemix.protocol.CommandPayload = match command {
-        .Replay(_) => return .None
+        .Replay(_) | .Visual { .. } => return .None
         .Shortcut { shortcut } => .Shortcut { operation: .Invoke { shortcut, selected: .None } }
         .Gain { target, gain_millidb } => .Mixer { operation: match target {
             .Strip(input) => .Strip { input: freemix.protocol.WireInputId { value: input.value }, change: .Gain { gain_millidb } }
@@ -173,24 +171,38 @@ priv fn surface_payload(command: freemix.automation.SurfaceCommand) -> Option<fr
 @derive(Copy, Eq, Show)
 priv enum SurfaceMiss { Refused, Unknown }
 
+priv fn surface_result(answer: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>) -> Result<u64, SurfaceMiss> {
+    match answer {
+        .Ok(.Accepted { revision, .. }) => .Ok(revision)
+        .Err(.Pending) | .Err(.OutcomeUnknown { .. }) | .Ok(.Rejected { code: "outcome_unknown", .. }) => .Err(.Unknown)
+        _ => .Err(.Refused)
+    }
+}
+
 /// Returns the new revision when the authority accepted the order. It checks
 /// the role again, for a shortcut against every action in it.
 priv fn surface_submit(order: freemix.automation.SurfaceOrder, id: str, expected: Option<u64>) -> Result<u64, SurfaceMiss>
     needs { freemix.ingress.Authority } {
     let .Some(payload) = surface_payload(order.command) else { return .Err(.Refused) }
-    let command = freemix.protocol.CommandMessage {
-        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id.clone(),
-        expected_revision: expected, deadline_ms: .None, payload,
-    }
+    let command = surface_deck_command(id, expected, payload)
     let caller = freemix.ingress.CallerContext {
         principal_id: SURFACE_PRINCIPAL_ID, session_id: SURFACE_PRINCIPAL_ID, role: if order.operator { .Operator } else { .Audio },
         via: .Some(.Surface),
     }
-    match (try freemix.ingress.submit_now(caller, command)) {
-        .Ok(.Accepted { revision, .. }) => .Ok(revision)
-        .Err(.OutcomeUnknown { .. }) => .Err(.Unknown)
-        _ => .Err(.Refused)
+    surface_result(try freemix.ingress.submit_now(caller, command))
+}
+
+/// The button index originates in the parsed local file. Neither the
+/// incoming MIDI bytes nor a shortcut can choose an edit or its caller.
+priv fn surface_visual(layout: freemix.automation.SurfaceLayout, device: u64, button: u64, id: str, revision: u64)
+    -> Result<u64, SurfaceMiss> needs { SurfaceShow, freemix.ingress.Authority } {
+    let .Some(p) = layout.visual_press(device, button) else { return .Err(.Refused) }
+    let .Some(edit) = SurfaceShow.visual_button(p, revision) else { return .Err(.Refused) }
+    let command = surface_deck_command(id, .Some(revision), .Scene { edit })
+    let caller = freemix.ingress.CallerContext {
+        principal_id: SURFACE_PRINCIPAL_ID, session_id: SURFACE_PRINCIPAL_ID, role: .Graphics, via: .Some(.Surface),
     }
+    surface_result(try freemix.ingress.submit_now(caller, command))
 }
 
 priv fn surface_send(sockets: SurfaceSockets, device: freemix.automation.SurfaceDevice, message: freemix.automation.SurfaceMessage) -> bool
@@ -234,7 +246,7 @@ priv fn surface_send_all(mut parts: SurfaceParts) {
 
 priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now_ms: u64)
     needs { std.sys.Net, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, freemix.ingress.Authority } {
-    if s.polled_ms is .Some(last) && now_ms.saturating_sub(last) > SURFACE_STALL_MS { s.late = true }
+    if s.polled_ms is .Some(last) && now_ms.saturating_sub(last) > freemix.automation.SURFACE_PRESS_MS { s.late = true }
     s.polled_ms = .Some(now_ms)
     let waiting = false
     let connected: u64 = 0
@@ -264,14 +276,16 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
     s.report.connected = connected
     surface_tell(mut s, there, now_ms)
 
-    let held = surface_held(mut s, waiting, now_ms)
     let view = SurfaceShow.read_surface(s.targets)
     // The reactor turns several times in a frame. Input waits and merges.
     if s.frame == .Some(view.frame) { return }
     s.frame = .Some(view.frame)
+    // Wait for the actual show. A second command may have replaced the
+    // first while the desk was waiting. Each press expires independently.
+    let held = (parts.desk.waiting() || parts.knobs.waiting()) && freemix.ingress.Authority.waiting().is_some()
     let replay: Option<freemix.automation.SurfaceReplayView> = .None
     if parts.replay {
-        surface_settle(mut s.moving, mut parts.wheels)
+        surface_settle(mut s.links, mut parts.wheels)
         replay = SurfaceReplay.read_replay(parts.desk.wants_events())
         view = surface_with_replay(view, replay)
     }
@@ -282,19 +296,16 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
     for order in if held { [] } else { parts.desk.orders(view, now_ms, s.late) } {
         s.next_request += 1
         if order.command is .Gain { .. } { room = room.saturating_sub(1) }
-        if order.command is .Replay(command) {
-            let (taken, after) = surface_press_replay(order, command, "surface:${run}:${s.next_request}", expected, now_ms)
-            if taken { s.report.accepted += 1 }
-            if after != expected { changed = true }
-            expected = after
-            parts.desk.answered(order, taken)
-            continue
+        let id = "surface:${run}:${s.next_request}"
+        let result = match order.command {
+            .Replay(command) => surface_press_replay(order, command, id, expected, now_ms)
+            .Shortcut { .. } => surface_submit(order, id, .Some(expected))
+            .Visual { button } => surface_visual(parts.desk.layout, order.device, button, id, expected)
+            _ => surface_submit(order, id, .None)
         }
-        let bound: Option<u64> = if order.command is .Shortcut { .. } { .Some(expected) } else { .None }
-        let result = surface_submit(order, "surface:${run}:${s.next_request}", bound)
         if result is .Ok(revision) {
             s.report.accepted += 1
-            changed = true
+            if revision != expected { changed = true }
             // Only this desk's own commands may move the revision a press is
             // bound to. After anyone else's, the authority refuses it.
             if revision == expected + 1 { expected = revision }
@@ -304,7 +315,7 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
     if parts.replay {
         // A selection made in this frame already counts for the wheels.
         parts.wheels.follow(parts.desk.selected())
-        s.report.motions += surface_turn_decks(mut s.moving, mut parts.wheels, view, now_ms, s.late)
+        s.report.motions += surface_turn_decks(mut s.links, mut parts.wheels, view, now_ms, s.late)
     }
     // A turn starts from the level after this frame's faders, and counts only
     // if nobody has changed the show since that level was read.
@@ -345,20 +356,6 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
     s.report.turns = parts.knobs.stats()
 }
 
-/// Whether the present input must still wait for commands that were taken before it. Presses that have waited too long are
-/// dropped, as after any other pause.
-priv fn surface_held(mut s: SurfaceState, heard: bool, now_ms: u64) -> bool needs { freemix.ingress.Authority } {
-    if heard && s.behind is .None {
-        if freemix.ingress.Authority.waiting() is .Some(now) { s.behind = .Some((now, now_ms)) }
-    }
-    let .Some((mark, since)) = s.behind else { return false }
-    let past = freemix.ingress.Authority.settled(mark, false)
-    if !past && now_ms.saturating_sub(since) <= SURFACE_STALL_MS { return true }
-    if !past { s.late = true }
-    s.behind = .None
-    false
-}
-
 /// Tells whoever sets up the surfaces what is plugged in, twice a second.
 priv fn surface_tell(mut s: SurfaceState, there: Vec<bool>, now_ms: u64) needs { SurfaceMidi, SurfaceBook } {
     if !SurfaceBook.asked(now_ms) { return }
@@ -397,7 +394,8 @@ priv fn surface_reopen(mut s: SurfaceState, plan: freemix.automation.SurfacePlan
     SurfaceMidi.close()
     surface_close(mut s.sockets)
     s.sockets = SurfaceSockets {}
-    s.moving = []
+    for link in mut s.links { link.retiring = link.pending.is_some() || link.held.is_some() }
+    s.report.devices = 0
     s.report.connected = 0
     s.told_ms = .None
     if (try surface_open(mut s, plan)).is_err() { SurfaceBook.tell(.None, [], false) }
@@ -435,6 +433,7 @@ pub layer ControlSurface.Live(config: SurfaceConfig): ControlSurface
     fn poll_once(now_ms: u64) {
         state.with { mut s =>
             if config.run != 0 && SurfaceBook.next_plan(now_ms) is .Some(plan) { surface_reopen(mut s, plan) }
+            surface_retire(mut s.links, now_ms)
             if s.parts.take() is .Some(parts) {
                 surface_poll(mut s, mut parts, config.run, now_ms)
                 s.parts = .Some(move parts)

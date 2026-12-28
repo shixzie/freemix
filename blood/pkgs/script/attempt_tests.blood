@@ -1,0 +1,93 @@
+namespace freemix.script
+
+test "script try: every verb keeps its spelling, arguments, capability and ordinary effect" {
+    provide { ScriptHost.Memory } {
+        for verb in Verb.all() {
+            let call = Call.Act(verb)
+            let line = sk_example(call)
+            let plain = must_parse(line)
+            let guarded = must_parse("let ok = try ${line}")
+            assert guarded.format() == "let ok = try ${plain.format()}"
+            assert must_parse(guarded.format()).calls() == plain.calls()
+            assert guarded.capabilities() == plain.capabilities()
+            assert sk_fail("needs none\nif false\nlet ok = try ${line}end").0 == .Undeclared(call.capability())
+            ScriptHostControl.reset()
+            let denied = run(guarded, Limits.default(), CapabilitySet.none())
+            assert mt_failure(denied).kind == .Denied(call.capability()) && ScriptHostControl.actions().is_empty()
+            assert run(plain, Limits.default()).failure.is_none() && run(guarded, Limits.default()).failure.is_none()
+            let actions = ScriptHostControl.actions()
+            assert actions.len() == 2 && actions[0] == actions[1]
+        }
+    }
+    assert sk_fail("needs switch\nlet ok = try cut program").0 == .Undeclared(.State)
+    assert sk_fail("let ok = try wait 1").0 == .Syntax
+    assert sk_fail("if try cut 2\nend").0 == .Syntax
+}
+
+test "script try: refusal, fallback and a single delayed retry keep the answer and the spent budget" {
+    let source = "let try = 2\nlet ok = try preview try\nif not ok\npreview 3\nwait 4\nend\nif not ok\nlet ok = try preview try\nend\nif ok\ncut\nend"
+    let program = must_parse(source)
+    provide { ScriptHost.Memory } {
+        ScriptHostControl.refuse_next("busy")
+        let first = mt_expect_ok(source, Limits.default())
+        let .Some(waiting) = first.suspension else { assert false; return }
+        assert first.actions == 2 && waiting.frames == 4
+        let last = resume(program, waiting.state, Limits.default())
+        assert last.failure.is_none() && last.actions == 4 && last.suspension.is_none()
+        assert ScriptHostControl.actions() == [.Preview(.Number(2)), .Preview(.Number(3)), .Preview(.Number(2)), .Take { effect: .Cut, frames: 0, input: .None }]
+        ScriptHostControl.reset()
+        let taken = mt_expect_ok(source, Limits.default())
+        assert taken.actions == 2 && taken.suspension.is_none()
+    }
+}
+
+test "script try: no busy retry, ignored action budget, malformed argument or implicit recovery" {
+    provide { ScriptHost.Memory } {
+        for next in ["preview 2", "let again = try preview 2", "let other = try cut 3"] {
+            ScriptHostControl.reset()
+            ScriptHostControl.refuse_next("busy")
+            let failure = mt_failure(mt_report("let ok = try preview 2\n${next}", Limits.default()))
+            assert failure.kind == .Runtime && failure.message.starts_with("wait before retrying") && ScriptHostControl.actions().len() == 1
+        }
+        let limits = Limits.default()
+        limits.actions = 1
+        ScriptHostControl.refuse_next("busy")
+        assert mt_failure(mt_report("let ok = try preview 2\npreview 3", limits)).kind == .Budget(.Actions)
+        ScriptHostControl.reset()
+        ScriptHostControl.refuse_next("busy")
+        assert mt_failure(mt_report("let ok = try cut false", limits)).kind == .Runtime && ScriptHostControl.actions().is_empty()
+        assert mt_failure(mt_report("cut 2\npreview 2", limits)).kind == .Refused && ScriptHostControl.actions().len() == 1
+    }
+}
+
+test "wasm try: the same rights, result, wait and retry as text, including refusal of a busy loop" {
+    let wat = r#"(module
+      (import "freemix_v1" "try_preview" (func $attempt (param i32 i32) (result i32)))
+      (import "freemix_v1" "wait" (func $wait (param i64)))
+      (import "freemix_v1" "preview" (func $plain (param i32 i32)))
+      (func (export "run")
+        i32.const 2 i32.const 0 call $attempt i32.eqz if
+          i64.const 3 call $wait
+          i32.const 2 i32.const 0 call $plain
+        end))"#
+    let .Ok(script) = load_wasm_script(load_wat_script(wat)?) else { assert false; return }
+    assert script.manifest.ends_with("needs wait, switch\nstop\nwait 1\npreview 1\n")
+    let .Ok(only) = load_wasm_script(wm_module([.Try(.Preview)], [])) else { assert false; return }
+    assert only.manifest.ends_with("needs switch\nstop\npreview 1\n")
+    let bad = r#"(module (import "freemix_v1" "try_cut" (func (param i32 i32))) (func (export "run")))"#
+    assert (try load_wat_script(bad)) is .Err(why) && why.what.contains("(result i32)")
+    provide { ScriptHost.Memory } {
+        assert wm_run(script, .None, CapabilitySet.none()).pause is .Failed { kind: .Denied(.Switch), .. }
+        assert ScriptHostControl.actions().is_empty()
+        ScriptHostControl.refuse_next("busy")
+        let first = wm_run(script)
+        assert first.pause == .Wait { frames: 3 } && wm_run(script, first.run).pause == .Done
+        assert ScriptHostControl.actions() == [.Preview(.Number(2)), .Preview(.Number(2))]
+        ScriptHostControl.reset()
+        assert wm_run(script).pause == .Done && ScriptHostControl.actions().len() == 1
+        let .Ok(busy) = load_wasm_script(load_wat_script(wat.replace("i64.const 3 call $$wait", ""))?) else { assert false; return }
+        ScriptHostControl.reset()
+        ScriptHostControl.refuse_next("busy")
+        assert wm_run(busy).pause is .Failed { kind: .Runtime, .. } && ScriptHostControl.actions().len() == 1
+    }
+}

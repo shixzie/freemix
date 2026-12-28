@@ -81,6 +81,37 @@ priv fn slice_index(t: f32, size: u32) -> u32 {
     (t * size.to_f32()).to_u32()
 }
 
+// Both the diagnostic and the live display crop at the source, after
+// undoing the clockwise turn and horizontal or vertical reflection.
+@inline(always)
+priv fn slice_sample(crop: freemix.video.CropRect, turns: u32, flip_x: bool, flip_y: bool,
+    u: f32, v: f32) -> (u32, u32) {
+    let (a, b) = match turns {
+        0 => (u, v)
+        1 => (v, 1.0 - u)
+        2 => (1.0 - u, 1.0 - v)
+        _ => (1.0 - v, u)
+    }
+    (crop.x + slice_index(if flip_x { 1.0 - a } else { a }, crop.width),
+        crop.y + slice_index(if flip_y { 1.0 - b } else { b }, crop.height))
+}
+
+priv fn slice_homography(c: [(u32, u32); 4], w: u32, h: u32)
+    -> freemix.virtualset.QuadHomography fails { VideoError } {
+    let points = freemix.virtualset.NormalizedCorners.new(
+        slice_point(c[0], w, h), slice_point(c[1], w, h),
+        slice_point(c[2], w, h), slice_point(c[3], w, h),
+    )
+    let plane = freemix.virtualset.NormalizedPlane.new(points)
+    let a0 = points.top_left
+    let a1 = points.top_right
+    let a2 = points.bottom_right
+    if !plane.is_valid() || (a1.x - a0.x) * (a2.y - a0.y) <= (a1.y - a0.y) * (a2.x - a0.x) {
+        fail VideoError.InvalidCanvas
+    }
+    plane.homography()
+}
+
 priv fn slice_matte(pixel: freemix.video.Rgba8, edges: [SliceEdge; 4], x: u64, y: u64, feather: f32) -> freemix.video.Rgba8 {
     let keep = slice_feather_keep(edges, x.to_f32() + 0.5, y.to_f32() + 0.5, feather)
     let alpha = (pixel.a.to_f32() * keep + 0.5).to_u32()
@@ -129,18 +160,7 @@ pub fn OutputSlice.render(s: OutputSlice, src: freemix.video.FrameBuffer, w: u32
         fail VideoError.InvalidCanvas
     }
     let c = s.corners
-    let points = freemix.virtualset.NormalizedCorners.new(
-        slice_point(c[0], w, h), slice_point(c[1], w, h),
-        slice_point(c[2], w, h), slice_point(c[3], w, h),
-    )
-    let plane = freemix.virtualset.NormalizedPlane.new(points)
-    let a0 = points.top_left
-    let a1 = points.top_right
-    let a2 = points.bottom_right
-    if !plane.is_valid() || (a1.x - a0.x) * (a2.y - a0.y) <= (a1.y - a0.y) * (a2.x - a0.x) {
-        fail VideoError.InvalidCanvas
-    }
-    let map = plane.homography()
+    let map = slice_homography(c, w, h)?
     let edges = [slice_edge(c[0], c[1]), slice_edge(c[1], c[2]), slice_edge(c[2], c[3]), slice_edge(c[3], c[0])]
     let feather = s.edge_feather.to_f32()
     let out = freemix.video.FrameBuffer.packed(w, h) catch { _ => fail VideoError.InvalidCanvas }
@@ -151,14 +171,7 @@ pub fn OutputSlice.render(s: OutputSlice, src: freemix.video.FrameBuffer, w: u32
             )
             let .Some(uv) = map.unmap_uv(p) else { continue }
             let (u, v) = uv
-            let (a, b) = match s.turns {
-                0 => (u, v)
-                1 => (v, 1.0 - u)
-                2 => (1.0 - u, 1.0 - v)
-                _ => (1.0 - v, u)
-            }
-            let sx = s.crop.x + slice_index(if s.flip_x { 1.0 - a } else { a }, s.crop.width)
-            let sy = s.crop.y + slice_index(if s.flip_y { 1.0 - b } else { b }, s.crop.height)
+            let (sx, sy) = slice_sample(s.crop, s.turns, s.flip_x, s.flip_y, u, v)
             if !slice_mask_keeps(s.mask, sx, sy, src.width, src.height) { continue }
             let .Some(pixel) = src.pixel(sx, sy) else { fail VideoError.InvalidCanvas }
             let shown = if s.edge_feather == 0 { pixel } else { slice_matte(pixel, edges, x, y, feather) }

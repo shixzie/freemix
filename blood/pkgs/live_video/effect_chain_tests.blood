@@ -1,0 +1,33 @@
+namespace freemix.live_video
+
+priv fn effect_chain(mode: u64) -> Vec<freemix.compositor.VideoEffect> {
+    [
+        .BrightnessContrast { brightness: -13, contrast: 26 },
+        .Deinterlace { mode },
+        .Levels { black: 10, white: 240 },
+        .BrightnessContrast { brightness: 5, contrast: 10 },
+        .Saturation { amount: 12 },
+        .Sharpen { amount: 250 },
+        .Flip { horizontal: true, vertical: mode == 3 },
+        .Blur { radius: 0 },
+        .Blur { radius: 3 },
+        .Saturation { amount: -95 },
+        .Levels { black: 8, white: 163 },
+    ]
+}
+
+test "layer effects: a shared scratch frame and grouped colours keep each byte including alpha" {
+    let dice = LpDice { seed: 623_159 }
+    for mode in 0..4u64 {
+        let steps = effect_chain(mode)
+        for (w, h) in [(1u64, 1u64), (9, 3), (31, 22), (259, 71)] {
+            let source = lp_picture(mut dice, w, h, false)
+            let expected = source.clone()
+            for step in steps {
+                expected.data = freemix.compositor.apply_video_effect(expected.data, w, h, step)
+            }
+            provide { Raster.Cpu } { assert with_effects(source.clone(), steps) == expected }
+            provide { std.tasks.PoolTasks, Raster.Pooled } { assert with_effects(move source, steps) == expected }
+        }
+    }
+}

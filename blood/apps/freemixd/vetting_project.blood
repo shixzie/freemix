@@ -43,6 +43,8 @@ priv fn stand_in_options(options: DaemonRuntimeOptions, root: str) -> DaemonRunt
         c.network_inputs = []
         c.stream_targets = []
         c.replay_inputs = []
+        c.replay_camera_dirs = []
+        c.replay_audio_channels = .None
         c.replay_dir = .None
         c.replay_export_dir = .None
         c.replay_music_dir = .None

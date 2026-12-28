@@ -67,8 +67,7 @@ priv struct KitFeed {
     proof: Option<u64> = .None
     proven: bool = false
     fresh: Option<Vec<u8>> = .None
-    held: Vec<f32> = []
-    primed: bool = false
+    audio: ScreenAudio = ScreenAudio {}
     sound: ScreenSoundState
     attempts: u64 = 0
     generation: u64 = 0
@@ -101,8 +100,7 @@ priv fn stop_kit(mut f: KitFeed) needs { freemix.devices.ScreenKit } {
     f.proof = .None
     f.proven = false
     f.fresh = .None
-    f.held = []
-    f.primed = false
+    f.audio = ScreenAudio {}
     f.sound = kit_sound_start(f.spec)
 }
 
@@ -290,26 +288,15 @@ priv fn take_kit(mut t: KitTable, at: u64, now: u64) needs { freemix.devices.Scr
         return
     }
     if t.feeds[at].spec.sound == .Off || !t.feeds[at].proven { return }
-    if got.bad_sound {
+    if got.bad_sound || got.pcm.len() % 2 != 0 {
         t.feeds[at].sound = .Failed
-        t.feeds[at].held = []
+        t.feeds[at].audio = ScreenAudio {}
         return
     }
-    for x in got.pcm { t.feeds[at].held.push(x) }
-    let n = t.feeds[at].held.len()
-    // Old sound goes first, so a stalled reader does not add delay.
-    if n > TAP_LIMIT * 2 { t.feeds[at].held = t.feeds[at].held[n - TAP_LEAD * 2..].to_vec() }
-}
-
-priv fn kit_pcm(mut f: KitFeed, n: u64) -> Option<Vec<f32>> {
-    if !f.primed && f.held.len() < (n + TAP_LEAD) * 2 { return .None }
-    f.primed = f.held.len() >= n * 2
-    let out = Vec.filled(n * 2, 0.0f32)
-    let count = std.num.min<u64>(n * 2, f.held.len())
-    for i in 0..count { out[i] = f.held[i] }
-    f.held = f.held[count..].to_vec()
-    f.sound = .Live
-    .Some(out)
+    if t.feeds[at].audio.held.is_empty() || got.pcm.len() > TAP_LIMIT * 2 {
+        t.feeds[at].audio.held = std.mem.take(mut got.pcm)
+    } else { for x in got.pcm { t.feeds[at].audio.held.push(x) } }
+    bound_screen_audio(mut t.feeds[at].audio)
 }
 
 priv fn read_kit(mut f: KitFeed, n: u64) -> ScreenBlock fails { SourceError } {
@@ -330,7 +317,10 @@ priv fn read_kit(mut f: KitFeed, n: u64) -> ScreenBlock fails { SourceError } {
         })
     }
     f.frames_out += 1
-    if f.spec.sound != .Off && f.sound != .Failed { block.audio = kit_pcm(mut f, n) }
+    if f.spec.sound != .Off && f.sound != .Failed {
+        screen_audio(mut f.audio, n, mut block)
+        f.sound = if block.audio.is_some() { .Live } else { .Opening }
+    }
     block
 }
 

@@ -78,12 +78,12 @@ priv fn midi_is_place(bytes: [u8], at: u64) -> bool {
     true
 }
 
-/// Finds the next whole channel or timecode message of a packet at or after `at`: where it
-/// starts and its size. Clock and other system messages are passed over.
+/// Finds the next whole channel, timecode or granted tempo message of a
+/// packet at or after `at`, returning its start and size.
 /// System exclusive data fills its packet, so it ends the search, as does
 /// anything malformed. Allocates nothing: the system's MIDI thread runs this.
 @overflow(wrap)
-priv fn midi_next(bytes: [u8], at: u64) -> Option<(u64, u64)> {
+priv fn midi_next(bytes: [u8], at: u64, tempo: bool = false) -> Option<(u64, u64)> {
     let i = at
     while i < bytes.len {
         let status = bytes[i]
@@ -92,7 +92,7 @@ priv fn midi_next(bytes: [u8], at: u64) -> Option<(u64, u64)> {
         let size = midi_size(status)
         if size > bytes.len - i { return .None }
         for j in 1..size { if bytes[i + j] >= 0x80 { return .None } }
-        if status < 0xF0 || status == 0xF1 { return .Some((i, size)) }
+        if status < 0xF0 || status == 0xF1 || (tempo && freemix.automation.midi_beat_status(status)) { return .Some((i, size)) }
         i += size
     }
     .None
@@ -132,7 +132,8 @@ priv fn midi_event(record: [u8]) -> Option<MidiEvent> {
     if record[0] == MIDI_KIND_CHANGED { return .Some(.Changed { object: (value & 0xFFFF_FFFF).to_u32() }) }
     if record[0] == MIDI_KIND_PLACE { return .Some(.Place { tag: value, hours: record[2], minutes: record[3], seconds: record[4], frames: record[5] }) }
     let count = record[1].to_u64()
-    if record[0] != MIDI_KIND_SHORT || count < 2 || count > 3 { return .None }
+    if record[0] != MIDI_KIND_SHORT || count == 0 || count > 3 { return .None }
+    if count == 1 && (!freemix.automation.midi_beat_status(record[2]) || record[2] == 0xF2) { return .None }
     .Some(.Short { tag: value, count, first: record[2], second: record[3], third: record[4] })
 }
 
@@ -161,6 +162,7 @@ priv struct MidiSlot {
     objects: Vec<u32> = []
     generation: Option<u64> = .None
     waiting: Vec<u8> = []
+    tempo: bool = false
 }
 
 priv struct MidiDriver {
@@ -173,11 +175,22 @@ priv struct MidiDriver {
     /// The device with timecode, what it sent, and whether the system is open for it or a surface.
     timecode: Option<str> = .None
     heard: Vec<MidiEvent> = []
+    tempo: Option<str> = .None
+    pulses: Vec<MidiEvent> = []
+    tempo_failed: bool = false
+    tempo_generation: Option<u64> = .None
+    tempo_overrun: bool = false
     system: bool = false
 }
 
 /// The slot in the low byte, so input names both its device and its connection.
 priv fn midi_tag(slot: u64, generation: u64) -> u64 { (generation << 8) | (slot & 0xFF) }
+
+/// The generation already identifies the unique connection. Use the low
+/// byte for the transport grant, even if the device is also a surface.
+priv fn midi_slot_tag(s: MidiSlot, generation: u64) -> u64 { midi_tag(if s.tempo { MIDI_TEMPO_SLOT } else { s.slot }, generation) }
+
+priv fn tempo_tag(tag: u64) -> bool { (tag & 0xFF) == MIDI_TEMPO_SLOT }
 
 priv fn midi_end(mut s: MidiSlot) needs { MidiSystem } {
     if s.generation.is_some() && s.source is .Some(source) { MidiSystem.disconnect(source) }
@@ -224,7 +237,7 @@ priv fn midi_scan(mut d: MidiDriver) needs { MidiSystem } {
         midi_end(mut d.slots[i])
         if source.is_none() && destination.is_none() { continue }
         d.last += 1
-        if source is .Some(id) && !MidiSystem.connect(id, midi_tag(d.slots[i].slot, d.last)) { continue }
+        if source is .Some(id) && !MidiSystem.connect(id, midi_slot_tag(d.slots[i], d.last)) { continue }
         d.slots[i].source = source
         d.slots[i].destination = destination
         d.slots[i].objects = objects
@@ -239,13 +252,13 @@ priv fn midi_accept(mut d: MidiDriver, event: MidiEvent) needs { MidiSystem } {
         }
         .Short { tag, count, first, second, third } => for i in 0..d.slots.len() {
             let .Some(generation) = d.slots[i].generation else { continue }
-            if midi_tag(d.slots[i].slot, generation) != tag { continue }
+            if midi_slot_tag(d.slots[i], generation) != tag { continue }
             if first >= 0xF0 {
                 midi_timecode_heard(mut d, i, event)
                 continue
             }
             // Nobody reads what else the timecode device sends.
-            if d.slots[i].slot == MIDI_TIMECODE_SLOT { continue }
+            if d.slots[i].slot >= MIDI_TEMPO_SLOT { continue }
             if d.slots[i].waiting.len() + count > MIDI_WAITING_BYTES {
                 midi_end(mut d.slots[i])
                 continue
@@ -256,7 +269,7 @@ priv fn midi_accept(mut d: MidiDriver, event: MidiEvent) needs { MidiSystem } {
         }
         .Place { tag, .. } => for i in 0..d.slots.len() {
             let .Some(generation) = d.slots[i].generation else { continue }
-            if midi_tag(d.slots[i].slot, generation) == tag { midi_timecode_heard(mut d, i, event) }
+            if midi_slot_tag(d.slots[i], generation) == tag { midi_timecode_heard(mut d, i, event) }
         }
     }
 }
@@ -304,7 +317,10 @@ pub layer SurfaceMidi.Live: SurfaceMidi, TimecodeMidi needs { MidiSystem, std.sy
             for (slot, name) in ports { slots.push(MidiSlot { slot, name: name.clone() }) }
             // Generations go on, so nothing from before a close can match.
             slots = midi_timecode_slots(d, move slots)
-            d = MidiDriver { slots, open: true, last: d.last, lost: d.lost, timecode: d.timecode.clone(), heard: d.heard.clone(), system: true }
+            d.slots = move slots
+            d.open = true
+            d.scanned_ns = .None
+            d.pulses.clear()
             true
         }
     }
@@ -367,7 +383,7 @@ pub layer SurfaceMidi.Live: SurfaceMidi, TimecodeMidi needs { MidiSystem, std.sy
                 d.open = false
                 d.slots = midi_timecode_slots(d, [])
                 d.scanned_ns = .None
-                if d.timecode.is_none() {
+                if d.timecode.is_none() && d.tempo.is_none() {
                     MidiSystem.close()
                     d.system = false
                     d.lost = 0
@@ -377,6 +393,8 @@ pub layer SurfaceMidi.Live: SurfaceMidi, TimecodeMidi needs { MidiSystem, std.sy
     }
 
     fn timecode_grant(name: str) { state.with { mut d => d.timecode = .Some(name.clone()) } }
+
+    fn tempo_grant(name: str) { state.with { mut d => d.tempo = .Some(name.clone()) } }
 
     fn timecode_take() -> Option<(bool, Vec<MidiEvent>)> {
         let now = std.sys.Clock.now()
@@ -390,20 +408,30 @@ pub layer SurfaceMidi.Live: SurfaceMidi, TimecodeMidi needs { MidiSystem, std.sy
     }
 
     fn timecode_send(bytes: [u8]) -> bool {
-        if bytes.is_empty() || bytes.len > MIDI_SEND_BYTES { return false }
-        state.with { d =>
-            for s in d.slots {
-                if d.timecode != Option.Some(s.name.clone()) || s.generation.is_none() { continue }
-                let .Some(destination) = s.destination else { return false }
-                return MidiSystem.send(destination, bytes)
-            }
-            false
+        state.with { d => midi_clock_send(d, d.timecode, bytes) }
+    }
+
+    fn tempo_take() -> (bool, bool, Vec<MidiEvent>) {
+        let now = std.sys.Clock.now()
+        state.with { mut d => take_tempo_messages(mut d, now) }
+    }
+
+    fn tempo_send(bytes: [u8]) -> bool {
+        state.with { mut d =>
+            let sent = midi_clock_send(d, d.tempo, bytes)
+            if !sent { d.tempo_failed = true }
+            sent
         }
     }
 
     fn timecode_end() {
         state.with { mut d =>
             d.timecode = .None
+            d.tempo = .None
+            d.tempo_generation = .None
+            d.tempo_overrun = false
+            d.tempo_failed = false
+            d.pulses.clear()
             if d.system && !d.open {
                 for i in 0..d.slots.len() { midi_end(mut d.slots[i]) }
                 MidiSystem.close()

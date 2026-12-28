@@ -1,0 +1,146 @@
+namespace freemixd_main
+
+/// Collect at most one reply. The picture cache checks generation, tick
+/// and byte length again against the plain picture it actually retained.
+priv fn visual_result(mut b: VisualBinding, slot: u64, tick: u64) -> Option<freemix.live_video.VisualPicture>
+    needs { freemix.live_effects.Effects } {
+    b.state = freemix.live_effects.Effects.state(slot)
+    if b.rearm && b.cue.is_some() {
+        b.rearm = false
+        if b.state == .Disabled { freemix.live_effects.Effects.release(slot) }
+    }
+    if freemix.live_effects.Effects.edit(slot) is .Some(edit) {
+        match edit {
+            .Applied => { b.reloads = b.reloads.saturating_add(1); b.notice = .None },
+            .Refused { detail } => {
+                b.refused = b.refused.saturating_add(1)
+                b.notice = .Some(detail.clone())
+            },
+            .Unavailable { detail } => b.notice = .Some(detail.clone()),
+        }
+    }
+    let .Some(done) = freemix.live_effects.Effects.take(slot) else { return .None }
+    b.elapsed = done.elapsed_us
+    if done.generation == b.link.generation && !done.detail.is_empty() { b.notice = .Some(move done.detail) }
+    if tick == 0 || done.number != tick - 1 || done.generation != b.link.generation || b.cue.is_none() {
+        b.stale = b.stale.saturating_add(1)
+        return .None
+    }
+    let .Some(data) = done.pixels else { return .None }
+    .Some(freemix.live_video.VisualPicture { number: done.number, generation: done.generation, pixels: move data })
+}
+
+/// A source owns its color input only while enabled. A miss returns that
+/// input to its plain color instead of holding the helper's old picture.
+priv fn publish_generator(mut b: VisualBinding, mut frames: Vec<freemix.render.SourceFrame>, show: freemix.engine.ShowState,
+    move reply: Option<freemix.live_video.VisualPicture>) {
+    b.running = false
+    let id = b.source.id
+    if b.cue.is_some() && b.source.current(show) && show.input_index(id) is .Some(i) {
+        if show.inputs[i].lifecycle.paused { return }
+        b.running = true
+        if reply is .Some(p) && (try freemix.live_video.generated_video(b.link.width, b.link.height,
+            show.frame_rate, show.current_frame, move p.pixels)) is .Ok(frame) {
+            put_picture(mut frames, id.value, move frame)
+            b.published = true
+            b.frames = b.frames.saturating_add(1)
+            return
+        }
+        b.plain = b.plain.saturating_add(1)
+    }
+    if b.published { clear_picture(mut frames, id.value); b.published = false }
+}
+
+priv fn visual_begin(mut rack: VisualRack, mut video: freemix.live_video.Cache, mut frames: Vec<freemix.render.SourceFrame>,
+    show: freemix.engine.ShowState) needs { freemix.live_effects.Effects } {
+    let tick = show.current_frame
+    if rack.last_begin == .Some(tick) { return }
+    rack.last_begin = .Some(tick)
+    for i in 0..rack.slots.len() {
+        let reply = visual_result(mut rack.slots[i], i, tick)
+        if rack.slots[i].link.point == .Input {
+            publish_generator(mut rack.slots[i], mut frames, show, move reply)
+            continue
+        }
+        let link: Option<freemix.live_video.VisualLink> = if rack.slots[i].cue.is_some() { .Some(rack.slots[i].link) } else { .None }
+        video.visual_frame(i, tick, link, move reply)
+    }
+}
+
+priv fn visual_controls(move values: Vec<freemix.types.VisualValue>) -> Vec<freemix.live_effects.Value> {
+    let out: Vec<freemix.live_effects.Value> = []
+    for v in values {
+        out.push(freemix.live_effects.Value { index: v.index.to_u32(), value: v.millionths.to_f32() / 1_000_000.0 })
+    }
+    out
+}
+
+priv fn set_visual_progress(mut values: Vec<freemix.live_effects.Value>, index: u64, progress: u64) {
+    let at = index.to_u32()
+    let level = progress.to_f32() / 1_000_000.0
+    for v in mut values { if v.index == at { v.value = level; return } }
+    values.push(freemix.live_effects.Value { index: at, value: level })
+}
+
+priv fn offer_visual(b: VisualBinding, slot: u64, show: freemix.engine.ShowState, project: freemix.model.Project,
+    mut video: freemix.live_video.Cache, mut frames: Vec<freemix.render.SourceFrame>, motion: freemix.live_video.ModulationRack)
+    -> bool needs { freemix.live_effects.Effects, PictureRenderer } {
+    let .Some(cue) = b.cue else { return false }
+    let tick = show.current_frame
+    let seconds = tick.to_f64() * show.frame_rate.den.to_f64() / show.frame_rate.num.to_f64()
+    let request = freemix.live_effects.Request { number: tick, generation: b.link.generation, seconds, pixels: [] }
+    if cue.audio is .Some(a) {
+        request.audio = motion.visual_sound(a, tick)
+        if request.audio.is_none() { return false }
+    }
+    if show.tempo is .Some(t) {
+        request.bpm = t.frame.now.milli_bpm.to_f32() / 1_000.0
+        request.bar = t.frame.now.bar_phase.to_f32() / 1_000_000.0
+    }
+    request.values = visual_controls(motion.visual_values(b.link.target, cue.values))
+    if b.link.point is .Transition { progress, .. } {
+        let .Some(pair) = video.take_visual_pair(slot, tick) else { return false }
+        set_visual_progress(mut request.values, progress, pair.progress)
+        request.pixels = move pair.left
+        request.other = move pair.right
+    } else {
+        if b.other is .Some(second) {
+            let .Ok(frame) = (try PictureRenderer.draw(mut video, show, project, mut frames, .Input(second.id),
+                b.link.width, b.link.height)) else { return false }
+            request.other = move frame.data
+        }
+        if b.inputs != 0 { request.pixels = video.visual_input(slot, tick).to_vec() }
+    }
+    freemix.live_effects.Effects.submit(slot, move request)
+}
+
+/// A mixer's second draw can discover a layer in an earlier slot. Each
+/// slot gets one turn at most, even for a cycle of mixer inputs.
+priv fn next_visual(video: freemix.live_video.Cache, tick: u64, visited: [bool], slots: [VisualBinding]) -> Option<u64> {
+    for i in 0..slots.len() {
+        if !visited[i] && (slots[i].running || !video.visual_input(i, tick).is_empty()) { return .Some(i) }
+    }
+    .None
+}
+
+/// One submission per rendered layer, shared by every Program consumer.
+/// A busy worker receives nothing. The next tick still has its dated dry
+/// picture, including on a refused send, crash or late wake-up.
+priv fn visual_finish(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project)
+    needs { freemix.live_effects.Effects, PictureRenderer } {
+    let tick = show.current_frame
+    if live.visuals.last_finish == .Some(tick) { return }
+    live.visuals.last_finish = .Some(tick)
+    let visited: [bool; 4] = [false; 4]
+    while next_visual(live.video, tick, visited, live.visuals.slots) is .Some(i) {
+        visited[i] = true
+        if !live.visuals.slots[i].running {
+            if live.video.visual_processed(i) { live.visuals.slots[i].frames = live.visuals.slots[i].frames.saturating_add(1) }
+            else { live.visuals.slots[i].plain = live.visuals.slots[i].plain.saturating_add(1) }
+        }
+        if !freemix.live_effects.Effects.free(i) { continue }
+        if offer_visual(live.visuals.slots[i], i, show, project, mut live.video, mut live.frames, live.motion) {
+            live.visuals.slots[i].sent = live.visuals.slots[i].sent.saturating_add(1)
+        }
+    }
+}

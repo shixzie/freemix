@@ -20,6 +20,19 @@ priv fn dmx_bounds(universe: u64, count: u64, art: bool) fails { DmxError } {
     if count == 0 || count > 512 || (art && count % 2 != 0) { fail DmxError.Slots }
 }
 
+/// The host's unicast grant also bounds how many slots it may transmit.
+@derive(Copy, Eq, Show, std.Json)
+pub enum LightingProtocol { ArtNet, Sacn }
+
+pub fn LightingProtocol.accepts(p: LightingProtocol, universe: u64, count: u64 = 512) -> bool {
+    (try dmx_bounds(universe, count, p == .ArtNet)).is_ok()
+}
+
+/// Art-Net reserves sequence zero for a sender without ordering.
+pub fn LightingProtocol.next_sequence(p: LightingProtocol, previous: u8) -> u8 {
+    if previous < 255 { previous + 1 } else if p == .ArtNet { 1 } else { 0 }
+}
+
 priv fn dmx_matches(bytes: [u8], expected: [u8]) -> bool {
     if bytes.len != expected.len { return false }
     for i in 0..bytes.len { if bytes[i] != expected[i] { return false } }

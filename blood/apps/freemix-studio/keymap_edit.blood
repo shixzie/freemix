@@ -497,6 +497,7 @@ priv fn step_text(s: KeymapSource, step: freemix.protocol.WireCueAction) -> str 
         .Media { operation, .. } => match operation {
             .Play => "Play ${target}", .Pause => "Pause ${target}", .Restart => "Restart ${target}", .Seek { frame } => "Seek ${target} to ${frame}",
         },
+        .Visual { control: p } => "Visual ${p.scene}/${p.layer}/${p.key}/${p.index} = ${designer_decimal(p.millionths, 6)}",
         .RunScript { script } => "Script ${script}",
         _ => "Other step",
     }

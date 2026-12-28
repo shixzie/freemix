@@ -1,0 +1,149 @@
+namespace freemix.live_source
+
+// Only descriptors for already opened files reach the worker. The encoder
+// may truncate its private output but never opens the intended final name.
+priv fn hap_fd(place: u64) -> str { "file:/dev/fd/${freemix.process.share_number(place)}" }
+
+/// Guarded offline input shared by the MOV/WebM exporter and HAP importer.
+/// Select one demuxer up front and never follow external MOV data references.
+pub fn fixed_movie_options(quicktime: bool) -> Vec<str> {
+    let args: Vec<str> = ["-v", "error", "-max_alloc", "134217728", "-threads", "2", "-max_pixels", "8847360",
+        "-protocol_whitelist", "file", "-probesize", "8388608", "-analyzeduration", "5000000", "-max_streams", "16"]
+    if quicktime { args.append_cloned(["-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0"]) }
+    else { args.append_cloned(["-f", "matroska"]) }
+    args
+}
+
+priv fn hap_probe_spec(file: std.os.Fd, quicktime: bool) -> freemix.process.ProcSpec needs { std.sys.Env } {
+    let args = fixed_movie_options(quicktime)
+    args.append_cloned(["-i", hap_fd(0), "-count_packets", "-show_streams", "-show_format", "-of", "json"])
+    freemix.process.ProcSpec {
+        program: "ffprobe", stdout: true, stderr_limit: 8192, env: .Some(child_env()),
+        args: move args,
+        share: [freemix.process.SharedFd { name: "movie", fd: file.borrow().raw_fd() }],
+    }
+}
+
+priv fn hap_args(plan: HapPlan, quicktime: bool) -> Vec<str> fails { HapFault } {
+    let fmt = match plan.format { .Hap => "hap", .Alpha => "hap_alpha", .Q => "hap_q", .Auto => fail HapFault.Unsupported }
+    let args: Vec<str> = [
+        "-nostdin", "-hide_banner", "-xerror", "-y",
+        "-nostats", "-stats_period", "0.25", "-progress", "pipe:1",
+        "-filter_threads", "1", "-noautorotate",
+    ]
+    args.append_cloned(fixed_movie_options(quicktime))
+    alpha_input(mut args, plan.alpha, .Software) catch { _ => fail HapFault.Unsupported }
+    // Upper-case V omits attached cover pictures. Rate conversion or a
+    // silent truncation would change the pad's exact frame addresses.
+    args.append_cloned(["-i", hap_fd(0), "-map", "0:V:0", "-map", "0:a:0?", "-map_metadata", "-1", "-map_chapters", "-1",
+        "-fps_mode", "passthrough"])
+    if plan.copy_video { args.append_cloned(["-c:v", "copy"]) }
+    else { args.append_cloned(["-c:v", "hap", "-pix_fmt", "rgba", "-format", fmt, "-compressor", "none", "-threads:v", "2"]) }
+    args.append_cloned(["-c:a", "pcm_s24le", "-frames:v", "${plan.frames+1}", "-fs", "${plan.maximum_bytes}", "-f", "mov", hap_fd(1)])
+    if plan.copy_video {
+        // Counting intact packet headers alone would also accept damaged
+        // textures. Decode every picture under -xerror in the same worker.
+        args.append_cloned(["-map", "0:V:0", "-fps_mode", "passthrough", "-threads:v", "1",
+            "-frames:v", "${plan.frames+1}", "-f", "null", "-"])
+    }
+    move args
+}
+
+priv fn hap_encoder(source: std.os.Fd, output: std.os.Fd, plan: HapPlan, quicktime: bool) -> freemix.process.ProcSpec
+    needs { std.sys.Env } fails { HapFault } {
+    freemix.process.ProcSpec {
+        program: "ffmpeg", stdout: true, stderr_limit: 8192, args: hap_args(plan, quicktime)?, env: .Some(child_env()),
+        share: [
+            freemix.process.SharedFd { name: "source", fd: source.borrow().raw_fd() },
+            freemix.process.SharedFd { name: "partial", fd: output.borrow().raw_fd() },
+        ],
+    }
+}
+
+priv struct HapCapture {
+    output: Vec<u8> = []
+    progress: HapProgress
+    ended: bool = false
+    closed: bool = false
+}
+
+priv fn hap_progress_line(mut c: HapCapture, line: str) fails { HapFault } {
+    if line == "progress=end" { c.ended = true }
+    if !line.starts_with("frame=") { return }
+    let n = std.num.parse_u64(line[6..].trim()) catch { _ => fail HapFault.Encoder }
+    if n < c.progress.frames || n > c.progress.total { fail HapFault.Verification }
+    c.progress.frames = n
+}
+
+priv fn hap_capture(mut c: HapCapture, bytes: [u8]) fails { HapFault } {
+    if c.progress.phase != .Encode {
+        if c.output.len() + bytes.len() > 1_048_576 { fail HapFault.Capacity }
+        c.output.push_bytes(bytes)
+        return
+    }
+    for b in bytes {
+        if b == '\n' {
+            let row = std.text.from_utf8_lossy(c.output)
+            hap_progress_line(mut c, row.trim())?
+            c.output.clear()
+        } else {
+            if c.output.len() >= 4096 { fail HapFault.Capacity }
+            c.output.push(b)
+        }
+    }
+}
+
+priv fn hap_read(id: u64, mut c: HapCapture) -> bool needs { freemix.process.Processes } fails { HapFault } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let got = freemix.process.Processes.read(id, .Stdout, mut buf) catch { _ => fail HapFault.Tool }
+    match got {
+        .Closed => c.closed = true,
+        .Moved { bytes } => {
+            hap_capture(mut c, buf[0..bytes])?
+            return true
+        },
+        .Blocked => {},
+    }
+    false
+}
+
+priv fn hap_collect(id: u64, progress: HapProgress, proceed: |HapProgress| -> bool from { proceed }) -> Vec<u8>
+    needs { freemix.process.Processes, std.sys.Clock } fails { HapFault } {
+    let c = HapCapture { progress }
+    let encode = progress.phase == .Encode
+    let budget = if encode { 600_000_000_000u64 } else { 30_000_000_000u64 }
+    let deadline = std.sys.Clock.now().saturating_add(budget)
+    while true {
+        if !proceed(c.progress) { fail HapFault.Cancelled }
+        if std.sys.Clock.now() >= deadline { fail HapFault.Timeout }
+        let status = freemix.process.Processes.poll_once(id) catch { _ => fail HapFault.Tool }
+        if !c.closed && hap_read(id, mut c)? { continue }
+        if status.phase is .Exited { exit } && c.closed {
+            if !(exit is .Code { code: 0 }) || status.stderr_bytes > 0 {
+                if encode { fail HapFault.Encoder }
+                fail HapFault.Probe
+            }
+            break
+        }
+        let _ = freemix.process.Processes.wait(id, false, 40) catch { _ => fail HapFault.Tool }
+    }
+    if encode && (!c.ended || c.progress.frames != c.progress.total) { fail HapFault.Verification }
+    move c.output
+}
+
+priv fn hap_run(spec: freemix.process.ProcSpec, progress: HapProgress, proceed: |HapProgress| -> bool from { proceed }) -> Vec<u8>
+    needs { freemix.process.Processes, std.sys.Clock } fails { HapFault } {
+    if !proceed(progress) { fail HapFault.Cancelled }
+    let id = freemix.process.Processes.start(spec) catch { _ => fail HapFault.Tool }
+    let result = try hap_collect(id, progress, proceed)
+    match result {
+        .Ok(report) => {
+            freemix.process.Processes.release(id) catch { _ => fail HapFault.Tool }
+            move report
+        },
+        .Err(error) => {
+            freemix.process.Processes.abort(id) catch { _ => fail HapFault.Cleanup }
+            fail error
+        },
+    }
+}

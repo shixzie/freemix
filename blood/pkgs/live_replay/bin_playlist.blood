@@ -1,0 +1,76 @@
+namespace freemix.live_replay
+
+// The bin membership on each event is the list. Only its neighbourhood
+// around the cued event is materialised, on a cue or a library edit.
+// No work is needed on ordinary video or audio ticks.
+
+priv fn bin_item(e: freemix.replay.ReplayEvent) -> ReplayPlaylistItem {
+    ReplayPlaylistItem { event: e.id, angle: .Some(e.preferred_angle), permille: (e.playlist_percent ?? 100).to_i64() * 10 }
+}
+
+/// A cue outside the bin does not lead into it at the end of the event.
+priv fn bin_anchor(db: freemix.replay.EventDatabase, bin: freemix.replay.FolderId, event: Option<freemix.replay.EventId>) -> u64 {
+    let .Some(id) = event else { return 0 }
+    let .Some(i) = freemix.replay.find_event_index(db, id) else { return 0 }
+    if db.events[i].folders.contains(bin) { i } else { 0 }
+}
+
+priv fn bin_window(db: freemix.replay.EventDatabase, bin: freemix.replay.FolderId, pivot: u64) -> Vec<ReplayPlaylistItem> {
+    let items: Vec<ReplayPlaylistItem> = []
+    let prior = if pivot == db.events.len() { REPLAY_MAX_PLAYLIST } else { REPLAY_MAX_PLAYLIST / 2 }
+    let i = pivot
+    while i > 0 && items.len() < prior {
+        i -= 1
+        if db.events[i].folders.contains(bin) { items.push(bin_item(db.events[i])) }
+    }
+    items.reverse()
+    i = pivot
+    while i < db.events.len() && items.len() < REPLAY_MAX_PLAYLIST {
+        if db.events[i].folders.contains(bin) { items.push(bin_item(db.events[i])) }
+        i += 1
+    }
+    move items
+}
+
+/// Discard deleted bins, including when their old deck file survives a crash.
+/// A new bin with the same name always has a different ID.
+priv fn refresh_bin(db: freemix.replay.EventDatabase, mut p: ReplayPlayer, event: Option<freemix.replay.EventId>, tail: bool = false) {
+    let .Some(id) = p.playlist_bin else { return }
+    let bin = freemix.replay.FolderId { value: id.to_u64() }
+    p.playlist_index = .None
+    if freemix.replay.EventDatabase.folder(db, bin).is_none() {
+        p.playlist_bin = .None
+        p.playlist.clear()
+        return
+    }
+    let pivot = if tail { db.events.len() } else { bin_anchor(db, bin, event) }
+    p.playlist = bin_window(db, bin, pivot)
+    if event is .Some(current) { p.playlist_index = index_of(p.playlist, current) }
+}
+
+priv fn player_event(c: freemix.replay.ReplayChannel, p: ReplayPlayer) -> Option<freemix.replay.EventId> {
+    if cued(c) is .Some((id, _)) { return .Some(id) }
+    if p.recall is .Some(held) { return .Some(held.event) }
+    .None
+}
+
+priv fn refresh_bin_players(mut w: Worker) {
+    if w.player_a.playlist_bin.is_some() {
+        let at = player_event(w.decks.a, w.player_a)
+        refresh_bin(w.store.state.events, mut w.player_a, at)
+    }
+    if w.player_b.playlist_bin.is_some() {
+        let at = player_event(w.decks.b, w.player_b)
+        refresh_bin(w.store.state.events, mut w.player_b, at)
+    }
+}
+
+priv fn playlist_from_bin(mut w: Worker, deck: freemix.replay.ReplayChannelId, bin: u32) -> ReplayDone fails { LiveReplayError } {
+    let _ = need_bin(w.store.state, bin)?
+    let p = deck_player(w, deck)
+    p.playlist_bin = .Some(bin)
+    let at = player_event(freemix.replay.ReplayDecks.channel(w.decks, deck), p)
+    refresh_bin(w.store.state.events, mut p, at)
+    set_player(mut w, deck, move p)
+    .Done
+}

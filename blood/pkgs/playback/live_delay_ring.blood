@@ -15,6 +15,8 @@ priv struct LiveCell {
     frame: u64 = 0
     /// None is black: the source had lost its picture.
     picture: Option<u64> = .None
+    /// This cell received its own picture, even when neighbouring cells refer to it too.
+    fresh: bool = false
     /// First sample, counted without gaps since the source began.
     start: u64 = 0
     count: u64 = 0
@@ -52,6 +54,8 @@ pub struct LiveDelayRing {
     at: u64 = 0
     /// The picture the caller has already copied. Always the one on air, or None.
     given: Option<u64> = .None
+    /// A held or repeated picture never supplies a fresh timecode.
+    arrived: bool = false
     /// The sample after the last one played, while the sound is unbroken.
     heard: Option<u64> = .None
     loop_cells: Vec<u64> = []
@@ -306,6 +310,7 @@ priv fn copy_clip_sound(r: LiveDelayRing, mut into: Vec<f32>) {
 
 /// Copies the picture on air, reusing the buffer of `into`. False if it is black.
 pub fn LiveDelayRing.copy_picture(r: LiveDelayRing, mut into: freemix.types.RawVideo) -> bool {
+    into.capture_timecode = .None
     let .Some(cell) = r.shown else { return false }
     let .Some(p) = r.cells[cell].picture else { return false }
     let .Some(image) = r.pictures[p].image else { return false }
@@ -315,6 +320,7 @@ pub fn LiveDelayRing.copy_picture(r: LiveDelayRing, mut into: freemix.types.RawV
     into.pts_ns = image.pts_ns
     into.duration_ns = image.duration_ns
     into.keyframe = image.keyframe
+    into.capture_timecode = if r.arrived { image.capture_timecode } else { .None }
     true
 }
 
@@ -381,6 +387,7 @@ priv fn record_live(mut r: LiveDelayRing, move input: LiveDelayInput, sound: [f3
         r.counts.refused += 1
         fresh = .None
     }
+    let arrived = fresh.is_some()
     if fresh.take() is .Some(image) {
         picture = .Some(store_picture(mut r, move image))
     } else if !input.lost {
@@ -406,6 +413,7 @@ priv fn record_live(mut r: LiveDelayRing, move input: LiveDelayInput, sound: [f3
     r.cells[cell].refs = 1
     r.cells[cell].frame = r.edge
     r.cells[cell].picture = picture
+    r.cells[cell].fresh = arrived
     r.cells[cell].start = r.samples
     r.cells[cell].count = frames
     r.cells[cell].channels = channels
@@ -486,6 +494,7 @@ pub fn LiveDelayRing.step(mut r: LiveDelayRing, move input: LiveDelayInput, soun
     }
     let had = r.shown.is_some()
     let before = r.at
+    r.arrived = false
     let want = choose_live(mut r)
     let cell: Option<u64> = .None
     if want is .Some(frame) { cell = live_cell(r, frame) }
@@ -509,6 +518,7 @@ pub fn LiveDelayRing.step(mut r: LiveDelayRing, move input: LiveDelayInput, soun
         put_on_air(mut r, c)
         out.frame = .Some(frame)
         out.picture = give_picture(mut r, false)
+        r.arrived = r.cells[c].fresh && (!had || frame != before)
         return move out
     }
     r.heard = .None

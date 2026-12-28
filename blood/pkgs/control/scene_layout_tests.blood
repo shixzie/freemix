@@ -74,10 +74,13 @@ test "layer wire: every edit reaches the engine and comes back exactly, with und
         sw_edit(1, .Move { index: 1 }),
         sw_edit(4_294_967_295, .Add { index: 1, layer: added }),
         freemix.protocol.SceneEdit { scene: freemix.protocol.WireSceneId { value: 1 }, operation: .Flatten { mode: .Precompose } },
+        freemix.protocol.SceneEdit { scene: freemix.protocol.WireSceneId { value: 1 }, operation: .Reference {
+            reference: .Some(freemix.types.SceneReference { width: 1080, height: 1920, fit: .Fit }) } },
         sw_edit(2, .Remove),
         sw_edit(1, .Mask { mask: .None }),
         sw_edit(1, .Crop { crop: .None }),
         sw_edit(1, .Key { key: .None }),
+        freemix.protocol.SceneEdit { scene: freemix.protocol.WireSceneId { value: 1 }, operation: .Reference { reference: .None } },
     ]
     let show = sw_show()
     let scene = freemix.types.SceneId { value: 1 }

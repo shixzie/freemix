@@ -59,6 +59,12 @@ pub fn ControlRefusal.unsupported(field: str, issue: str, message: str) -> Contr
 @derive(Eq, Show)
 pub struct ControlCommandPlan {
     pub commands: Vec<freemix.engine.EngineCommand>
+    priv launch: Option<BeatReservation> = .None
+}
+
+/// A plan for one ordinary command. Only the live authority can reserve a launch.
+pub fn ControlCommandPlan.one(move command: freemix.engine.EngineCommand) -> ControlCommandPlan {
+    ControlCommandPlan { commands: [move command] }
 }
 
 /// Single-writer authority configuration. `project_template` supplies model
@@ -157,6 +163,8 @@ pub struct ControlCore {
     priv lut_file: Option<LutFileAnswer> = .None
     /// Why the host will not have the next command's contents read here.
     priv input_fault: Option<InputFault> = .None
+    priv armed_beat: Option<BeatReservation> = .None
+    priv last_beat: Option<freemix.types.BeatNotice> = .None
     priv playlist_retry: Option<PlaylistRetry> = .None
     priv cue_retries: CueClockRetries = CueClockRetries {}
     /// Grants never survive a restart. Held runs require a fresh decision.
@@ -173,6 +181,7 @@ pub struct ControlCore {
     /// Armed by this launch, outside of the editable project and history.
     priv input_watch: freemix.engine.InputTriggerWatch = freemix.engine.InputTriggerWatch.off()
     priv input_triggers: InputTriggers = InputTriggers.off()
+    priv trigger_timers: TriggerTimers = TriggerTimers {}
     priv trigger_grants: TriggerGrants = TriggerGrants {}
     pub runtime: freemix.engine.EngineRuntime
     pub server: freemix.protocol.ServerIdentity
@@ -185,6 +194,9 @@ pub struct ControlCore {
     /// The retry keys of the commands whose records may be on the disk.
     priv uncertain_keys: Vec<str> = []
     priv pending_manifest_sync: bool = false
+    /// The writer is reconciling a failed append, save or idle publication.
+    priv checking: Option<JournalCheck> = .None
+    priv check_failure: Option<freemix.ingress.AuthorityError> = .None
     /// The one append that the journal's writer is still at. See journal_flight.blood.
     priv flight: Option<JournalFlight> = .None
     /// Those that the writer got together with `flight`, in the order in which they come after it.
@@ -199,8 +211,6 @@ pub struct ControlCore {
     priv lost_decisions: Vec<str> = []
     priv decision_waits: bool = false
     priv published: Option<bool> = .None
-    /// Somebody has held the show for as long as anyone may, and the writer has finished nothing since.
-    priv hold_spent: bool = false
     /// The appends of the writer that have ended, for `ShowMark`.
     priv appends: u64 = 0
     /// How flights ended, for those who ask again by their key. The newest few.

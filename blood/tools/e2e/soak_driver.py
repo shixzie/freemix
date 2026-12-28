@@ -5,7 +5,7 @@ Leaves in the directory: samples.jsonl, events.jsonl, received.jsonl, the record
 import glob, json, os, random, re, secrets, shutil, signal, socket, subprocess, sys, threading, time, urllib.error, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from soak_media import FPS, LENGTH, codes, make_clip
+from soak_media import FPS, LENGTH, REPLAY_INTERVAL, REPLAY_MARK, REPLAY_RETENTION, codes, make_clip, replay_mib
 from url_lib import FF, Sender, server
 
 BIN, WORK, SECONDS = sys.argv[1], sys.argv[2], int(sys.argv[3])
@@ -18,8 +18,7 @@ RESTARTS = int(os.environ.get("SOAK_RESTARTS", "0"))
 FLOOR = float(os.environ.get("SOAK_DISK_FLOOR_GIB", "15"))
 # In a short run the rarer things happen more often, so that each happens at all.
 PACE = min(1.0, max(0.3, SECONDS / 3600))
-# Replay keeps plain pictures of two cameras: the last five minutes, and for good some 32 s around every captured event.
-REPLAY_MIB = max(4096, int(WIDE * HIGH * 1.5 * FPS * 2 * (330 + (SECONDS / 200 / PACE + 2) * 32)) >> 20)
+REPLAY_MIB = replay_mib(WIDE, HIGH, SECONDS, PACE)
 SHOW, HOME = WORK + "/show.freemix", WORK + "/home"
 ADMIN, OPERATOR, VIEWER, HLS = (secrets.token_hex(32) for _ in range(4))
 LOGIN = {"version": 1, "address": "rtsp://127.0.0.1:8554", "user": "camera", "password": "Pl@y+0nly"}
@@ -120,7 +119,7 @@ def build():
                         "options": {"auto_next": True, "auto_first": False, "loop_list": True, "shuffle_seed": None, "transition": {"kind": "Cut", "duration_frames": 15}}, "active": 1, "cycle": 0}}]
     p["automix"].update(enabled=True, master_afv=True)
     p["main_mix"] = {"desired_program": {"value": 10}, "desired_preview": {"value": 11}}
-    p["replay"].update(sources=[{"value": 12}, {"value": 13}], retention_seconds=300)
+    p["replay"].update(sources=[{"value": 12}, {"value": 13}], retention_seconds=REPLAY_RETENTION)
 
     def target(number, name, protocol, endpoint, **more):
         return dict({"id": number, "name": name, "protocol": protocol, "endpoint": endpoint, "backup_endpoint": None, "key": None, "output": {"value": 1}, "startup": "ReconcileDesiredState",
@@ -375,7 +374,7 @@ class Operator:
     def replay(self):
         if act("replay", "replay.markIn") is None:
             return
-        time.sleep(6)
+        time.sleep(REPLAY_MARK)
         act("replay", "replay.markOut")
         time.sleep(1.5)
         if act("replay", "replay.captureMarks", name="Moment") is None:
@@ -421,7 +420,7 @@ class Operator:
     def play(self, until):
         plain = [(self.cut, 5 if FADES else 38), (self.fade, 80 if FADES else 18), (self.stinger, 0 if FADES else 8), (self.overlay, 12), (self.text, 8), (self.ride, 8), (self.mute, 3), (self.next_item, 5)]
         now = time.time()
-        rare = {self.replay: (now + 60 * PACE, 200 * PACE), self.playlist: (now + 150 * PACE, 420 * PACE), self.rest: (now + 100 * PACE, 540 * PACE)}
+        rare = {self.replay: (now + 60 * PACE, REPLAY_INTERVAL * PACE), self.playlist: (now + 150 * PACE, 420 * PACE), self.rest: (now + 100 * PACE, 540 * PACE)}
         while time.time() < until and not stopping.is_set():
             for what, (due, every) in list(rare.items()):
                 if time.time() >= due and until - time.time() > 45:
@@ -658,6 +657,7 @@ def main():
     global PROJECT, began_show
     build()
     state = {"began": began, "seconds": SECONDS, "seed": SEED, "size": "%dx%d" % (WIDE, HIGH), "pace": PACE, "show_kind": "fades" if FADES else "mixed", "build": os.environ.get("SOAK_LABEL") or os.environ.get("SOAK_BUILD", "freemixd")}
+    state["replay_limit_mib"] = REPLAY_MIB
     mtx = server(WORK, MTX)
     log = open(WORK + "/senders.log", "a")
     play = FF + ["-re", "-stream_loop", "-1"]

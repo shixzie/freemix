@@ -15,9 +15,12 @@ priv fn dz_layer(id: u32) -> freemix.protocol.WireSceneLayer {
     }
 }
 
-priv fn dz_data(layers: Vec<freemix.protocol.WireSceneLayer>, revision: u64) -> DesignerData fails { freemix.protocol.WireError } {
-    let layout = freemix.protocol.SceneLayout.pack(dz_scene(7), 1920, 1080, .Auto, layers)?
+priv fn dz_data(layers: Vec<freemix.protocol.WireSceneLayer>, revision: u64, mode: freemix.protocol.WireSceneFlatten = .Auto,
+    reference: Option<freemix.types.SceneReference> = .None)
+    -> DesignerData fails { freemix.protocol.WireError } {
+    let layout = freemix.protocol.SceneLayout.pack(dz_scene(7), 1920, 1080, mode, layers, reference)?
     let view = input_check_view()
+    view.catalogue_server = .Some(dz_server(1))
     view.revision = revision
     DesignerData {
         view, total: .Some(2), scenes: [freemix.protocol.SceneSummary { scene: dz_scene(7), name: "Two up", layers: layers.len().to_u32(), inputs: [input_wire(4)] },
@@ -41,11 +44,19 @@ priv fn dz_open(data: DesignerData) -> DesignerState fails { freemix.desktop.Can
 priv fn dz_apply(mut data: DesignerData, edit: freemix.protocol.SceneEdit) fails { freemix.protocol.WireError } {
     let layers = dz_layers(data)
     if edit.operation is .Layer { layer, change, .. } { designer_land(mut layers, layer.value, change) }
-    let held = dz_data(layers, data.view.revision + 1)?
+    let mode: freemix.protocol.WireSceneFlatten = .Auto
+    let reference: Option<freemix.types.SceneReference> = .None
+    if data.layout is .Some(old) && old.layout is .Some(layout) {
+        mode = layout.flatten
+        reference = layout.reference
+    }
+    if edit.operation is .Flatten { mode: flat } { mode = flat }
+    if edit.operation is .Reference { reference: r } { reference = r }
+    let held = dz_data(layers, data.view.revision + 1, mode, reference)?
     let change = freemix.protocol.SceneLayoutChange { scene: edit.scene, layer: edit.layer(), edit: .Some(edit.clone()),
         layout: match held.layout { .Some(v) => v.layout.clone(), .None => .None } }
     // The real wire check: the layout must show exactly this edit.
-    if edit.operation is .Layer { .. } { change.validate()? }
+    change.validate()?
     data.view.revision += 1
     data.layout = held.layout.clone()
 }
@@ -106,7 +117,7 @@ test "studio designer: every section reads back as the layer it came from" (seed
         }
         l.effects = [freemix.protocol.WireLayerEffect { name: "levels", parameters: [t.int_span(0, 99).to_i32(), 200] },
             freemix.protocol.WireLayerEffect { name: "blur", parameters: [16] }].to_vec()
-        for section in [DesignerSection.Position, .Look, .Crop, .Key, .Effects] {
+        for section in [DesignerSection.Position, .Look, .Crop, .Key, .Effects, .Motion] {
             let values = designer_values(section, l, 1920, 1080)
             assert values.len() == designer_slots(section).len()
             assert designer_changes(section, values, l, 1920, 1080) == .Ok([])
@@ -503,7 +514,7 @@ test "studio designer: every section is listed once with its own title" {
         // Only the matte keeps its controls elsewhere.
         assert designer_slots(section).is_empty() == (section == .Matte)
     }
-    assert titles.len() == 8 && designer_layered(.Matte)
+    assert titles.len() == 10 && titles.contains("Visual plug-in") && titles.contains("Modulation") && designer_layered(.Motion) && designer_layered(.Matte)
 }
 
 test "studio designer: auto key fills a draft for the layer that asked, and Save sends it" {

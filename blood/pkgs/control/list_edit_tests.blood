@@ -85,6 +85,8 @@ test "list edit: only editors see addresses, not even through a search" {
     assert found.matches == 1 && found.total == 3 && found.rows[0].item == 9 && found.rows[0].index == 2
     show.media_lists[0].list.items[0].title = .Some("/Users/secret/one.mp4")
     assert !std.json.encode(lc_sheet(show, [], .Operator, "")?).contains("secret")
+    assert lc_sheet(show, [], .Operator, "secret")?.matches == 0
+    assert lc_sheet(show, [], .Graphics, "SeCrEt  ONE.mp4")?.matches == 1
     assert lc_ask(show, [], .Viewer, "", 0, .None).is_err()
 }
 
@@ -103,6 +105,29 @@ test "list edit: times run from mark to mark, by file, and totals say what is un
     assert lc_sheet(show, lengths, .Graphics, "closing")?.known_ms == 12_000
     show.media_lists[0].list.items[1].asset_uri = "asset://media/new.mp4"
     assert lc_sheet(show, lengths, .Graphics, "")?.rows[1].played_ms.is_none()
+}
+
+test "list edit: a queued manual Next cannot skip the audio item reached by Auto Next" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let project = media_project()?
+        project.media_lists[0].list.options.auto_next = true
+        project.media_lists[0].list.items[1].asset_uri = "asset://media/theme.wav"
+        project.media_lists[0].list.items.push(freemix.model.MediaListItem { id: 3, asset_uri: "asset://media/end.mov" })
+        let core = ControlCore.from_project(pc_config("mixed-list.freemix"), project)?
+        let _ = save_control_project(mut core)?
+        register_players(mut core)?
+        let caller = pc_caller(.Operator)
+        let queued = pc_cmd("manual", "manual", .Media { input: pc_id(2), operation: .Next })
+        queued.expected_revision = .Some(core.revision())
+        let boundary = pc_cmd("auto", "auto", .Media { input: pc_id(2), operation: .Advance { from: 1 } })
+        assert pc_accepted_revision(control_submit_at(mut core, caller, boundary, 1)?) == 1
+        assert control_submit_at(mut core, caller, queued, 2)? is .Rejected { reason: .Some(.RevisionConflict), .. }
+        assert core.show().media_lists[0].list.active == 2 && core.revision() == 1
+        let fresh = pc_cmd("fresh", "fresh", queued.payload)
+        fresh.expected_revision = .Some(core.revision())
+        assert pc_accepted_revision(control_submit_at(mut core, caller, fresh, 3)?) == 2
+        assert core.show().media_lists[0].list.active == 3
+    }
 }
 
 test "list edit: pages of one revision join up, and a newer show starts over" {

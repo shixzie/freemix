@@ -130,6 +130,17 @@ priv fn ScriptTrial.note(mut trial: ScriptTrial, event: ScriptTrialEvent) {
     else if trial.end.is_none() { trial.end = .Some(.Cut { limit: "rows" }) }
 }
 
+/// A handled refusal has no effect on the batch. Keep its place in the trace
+/// even when a later fault drops the actions on either side.
+priv fn ScriptTrial.commands(mut trial: ScriptTrial, actions: [freemix.script.ScriptAction], verdict: ScriptVerdict, handled: Option<ScriptHandled>) {
+    for i in 0..=actions.len() {
+        if handled is .Some(row) && row.after == i {
+            trial.note(.Command { action: row.action.clone(), verdict: .Refused { code: row.code.as_str(), message: "the script handled this refusal" } })
+        }
+        if i < actions.len() { trial.note(.Command { action: actions[i].clone(), verdict: verdict.clone() }) }
+    }
+}
+
 priv fn ScriptTrial.part(mut trial: ScriptTrial, modules: ScriptModules, frame: u64) {
     let part = match plan_script_part(trial.show, trial.grants, trial.run, frame, 0, modules, .Some(trial.runs.clone())) {
         .Part(part) => part,
@@ -146,7 +157,7 @@ priv fn ScriptTrial.part(mut trial: ScriptTrial, modules: ScriptModules, frame: 
     }
     trial.keep(part)
     if part.next is .Fault { detail } {
-        for action in part.dropped { trial.note(.Command { action: action.clone(), verdict: .Dropped }) }
+        trial.commands(part.dropped, .Dropped, part.handled)
         for text in part.logs { trial.note(.Said { text: text.clone() }) }
         let message = part.problem.clone()
         if part.refused is .Some(why) {
@@ -160,9 +171,8 @@ priv fn ScriptTrial.part(mut trial: ScriptTrial, modules: ScriptModules, frame: 
     settle_script_run(mut trial.show, part)
     let events: Vec<EngineEvent> = []
     let taken = reduce_command(mut trial.show, .RunScriptActions { run: trial.run, actions: part.actions.clone(), frame }, mut events, false)
-    for action in part.actions {
-        trial.note(.Command { action: action.clone(), verdict: if taken is .Err(why) { .Refused { code: "refused", message: why.message.clone() } } else { .Accepted } })
-    }
+    let verdict: ScriptVerdict = if taken is .Err(why) { .Refused { code: "refused", message: why.message.clone() } } else { .Accepted }
+    trial.commands(part.actions, verdict, part.handled)
     for text in part.logs { trial.note(.Said { text: text.clone() }) }
     if taken is .Err(why) {
         trial.end = .Some(.Failed { detail: "script_failed:refused:1:1", message: why.message.clone() })

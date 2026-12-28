@@ -1,0 +1,44 @@
+namespace freemix_studio_main
+
+// The offscreen Outputs check presses real buttons without opening a socket or
+// granting a folder. Repeated names and a wide ID catch index-based selection.
+priv fn still_check_view() -> freemix.studio_admin.OutputView {
+    let view = mix_check_view()
+    view.catalogue_server = .Some(freemix.protocol.ServerIdentity {
+        engine_id: "studio", state_epoch: 1, project_id: "7", log_id: "run",
+    })
+    view.catalogue = view.inputs.map { row => input_check_row(row.id, row.name) }
+    view.edit_refusal = .Some("locked")
+    view.main_mix_busy = true
+    view
+}
+
+priv fn check_still_controls(mut b: Board) -> bool needs { OutputKit, StudioWords } {
+    let view = still_check_view()
+    paint_board(mut b, view, 8)
+    if !OutputKit.enabled(b.still.button) || OutputKit.chosen(b.still.source.view) != 0 { return false }
+    OutputKit.click(b.still.button, .None)
+    let program = take_input(mut b, view, 9)
+    if program.actions.len() != 1 { return false }
+    let .Still(first) = program.actions[0] else { return false }
+    if first.source.is_some() || first.name != "FreeMix" { return false }
+    put_field(b.still.name, "../escape")
+    paint_board(mut b, view, 10)
+    if OutputKit.enabled(b.still.button) { return false }
+    put_field(b.still.name, "Llegada ñ")
+    OutputKit.choose(b.still.source.view, 3)
+    paint_board(mut b, view, 11)
+    OutputKit.click(b.still.button, .None)
+    let input = take_input(mut b, view, 12)
+    if input.actions.len() != 1 { return false }
+    let .Still(next) = input.actions[0] else { return false }
+    let .Some(source) = next.source else { return false }
+    if source.id != 5000000000 || next.name != "Llegada ñ" { return false }
+    view.still = .Some(freemix.studio_admin.StillNotice { phase: .Queued, file: "Llegada ñ.png", input: .Some(input_wire(source.id)) })
+    paint_board(mut b, view, 13)
+    if !b.still.result.text.contains("Llegada ñ.png") { return false }
+    view.inputs[2].source_revision += 1
+    view.catalogue_revision += 1
+    paint_board(mut b, view, 14)
+    !OutputKit.enabled(b.still.button) && OutputKit.chosen(b.still.source.view) != 0
+}

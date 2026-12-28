@@ -103,6 +103,26 @@ test "surface profiles: Studio adds a controller, learns a fader and binds it wi
     }
 }
 
+test "surface profiles: a new CDJ port cannot inherit operator access or grant replay while Studio shows mixer only" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = spt_open(.Operator)?
+        r.status.devices = [freemix.protocol.SurfaceDeskDevice { id: "desk", midi: "X-Touch", role: "operator", connected: true }]
+        r.status.profiles.push("cdj-3000-b")
+        r.status.ports = .Some(["X-Touch", "CDJ-3000X"])
+        r.status.version = "v2"
+        let _ = spt_serve(mut r)?
+        r.page.state.role = "operator"
+        surface_page_choose(mut r.page.state, r.page.data, "CDJ-3000X")
+        assert r.page.state.role == "audio"
+        r.page.state.profile = "cdj-3000-b"
+        assert !spt_press(mut r, SP_PROFILE) && r.page.state.note.en.contains("Replay only") && r.page.state.note.es.contains("Solo repetición")
+        r.page.state.role = "replay"
+        assert spt_press(mut r, SP_PROFILE)
+        let sent = spt_serve(mut r)?
+        assert sent.len() == 1 && sent[0].action == .Profile { version: "v2", profile: "cdj-3000-b", id: "surface-1", midi: "CDJ-3000X", operator: false, skip: 0 }
+    }
+}
+
 test "surface profiles: Studio reads every row, asks twice before bindings go and never sends an edit again" {
     provide { freemix.client.ClientTransport.Memory } {
         let r = spt_open(.Operator)?

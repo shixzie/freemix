@@ -226,10 +226,11 @@ def screen(held):
 def firefox(held):
     """Another engine: Firefox against Chromium, on one Program."""
     (eyes, mouth), _ = devices()
-    # Firefox leaves the loopback device out of ICE, so this studio listens on the machine's address.
+    # Prefer the machine address. In an offline container the test-only
+    # Firefox profile and Chromium flag explicitly permit loopback ICE.
     here = subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()
     print("  info addresses: %s" % here, flush=True)
-    studio = Studio("firefox", [5, 6], [], rtc=next(a for a in here if "." in a and not a.startswith("127.")))
+    studio = Studio("firefox", [5, 6], [], rtc=next((a for a in here if "." in a and not a.startswith("127.")), "127.0.0.1"))
     held.append(studio.stop)
     studio.cli("guest", "open", role="ADMIN")
     fox = FirefoxGuests(studio.ca)

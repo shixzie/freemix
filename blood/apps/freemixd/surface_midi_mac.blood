@@ -86,7 +86,7 @@ pub fn midi_receive(list: std.ffi.MutPtr<u8>, queue: std.ffi.MutPtr<u64>, tag: u
                     for i in 0..size { copy[i] = list.read_at(at + 10 + i) }
                     let packet = copy[0..size]
                     let next: u64 = 0
-                    while midi_next(packet, next) is .Some((start, count)) {
+                    while midi_next(packet, next, tempo_tag(tag)) is .Some((start, count)) {
                         midi_put(queue, midi_short_record(packet, start, count, tag))
                         next = start + count
                     }

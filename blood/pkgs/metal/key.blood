@@ -1,0 +1,120 @@
+namespace freemix.metal
+
+// A local key finishes in one pass. For a neighbourhood the idle RGBA
+// buffer holds two 16-bit planes. An entire horizontal window fits in a
+// halfword (257 * 255). The second axis uses 32 bits and rounds once.
+// The last pass updates the anonymous input in place. Subsequent effects
+// use the same pair of buffers and the same command buffer.
+priv const KEY_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+static uint key_alpha(uint4 v, constant uint *p) {
+    uint code;
+    if (p[6]) {
+        int3 c = int3(v.rgb);
+        int cb = min(255, (32896 - 29*c.r - 99*c.g + 128*c.b) >> 8);
+        int cr = min(255, (32896 + 128*c.r - 116*c.g - 12*c.b) >> 8);
+        code = max(abs(cb-int(p[7])), abs(cr-int(p[8])));
+    } else {
+        code = (54*v.r + 183*v.g + 19*v.b + 128) >> 8;
+    }
+    return (p[18 + code/4] >> (8*(code%4))) & 255;
+}
+static uint times255(uint x, uint y) { return (x*y + 127)/255; }
+static uchar4 cut(uint4 v, uint a, uint x, uint y, constant uint *p) {
+    uint lead = p[9], rest = p[11];
+    if (lead < 3) {
+        uint other = max(v[(lead+1)%3], v[(lead+2)%3]);
+        uint t = times255(p[10], 255-a);
+        v[lead] = (v[lead]*(255-t) + other*t + 127)/255;
+    }
+    if (rest < 3) {
+        uint mean = (v[(rest+1)%3] + v[(rest+2)%3] + 1)/2;
+        if (v[rest] > mean) v[rest] -= times255(v[rest]-mean, p[12]);
+    }
+    if (p[13]) {
+        bool inside = x >= p[14] && x < p[15] && y >= p[16] && y < p[17];
+        if (inside == (p[13] == 2)) a = 0;
+    }
+    v.a = times255(v.a, a);
+    return uchar4(v);
+}
+kernel void layer_key(device uchar4 *pixels [[buffer(0)]], device ushort *m [[buffer(1)]],
+                      constant uint *p [[buffer(2)]], uint id [[thread_position_in_grid]]) {
+    uint w = p[0], h = p[1], n = w*h, phase = p[2];
+    if (id >= n) return;
+    uint x = id%w, y = id/w;
+    if (phase <= 1) {
+        uint4 v = uint4(pixels[id]);
+        uint a = key_alpha(v, p);
+        if (phase == 0) pixels[id] = cut(v, a, x, y, p);
+        else m[id] = ushort(a);
+        return;
+    }
+    bool across = (phase & 1) == 0;
+    bool box = phase >= 4;
+    uint radius = box ? p[5] : p[3];
+    uint pos = across ? x : y, length = across ? w : h;
+    uint low = pos - min(pos, radius), high = min(pos+radius+1, length);
+    uint stride = across ? 1 : w;
+    uint offset = (across ? 0 : n) + id - (pos-low)*stride;
+    uint result = (!box && p[4]) ? 255 : 0;
+    for (uint i = low; i < high; ++i, offset += stride) {
+        uint v = m[offset];
+        result = box ? result + v : p[4] ? min(result, v) : max(result, v);
+    }
+    if (across) { m[n+id] = ushort(result); return; }
+    if (!box && p[5]) { m[id] = ushort(result); return; }
+    if (box) {
+        uint taps = (high-low) * (min(x+radius+1,w) - (x-min(x,radius)));
+        result = (result + taps/2)/taps;
+    }
+    pixels[id] = cut(uint4(pixels[id]), result, x, y, p);
+}
+"""
+
+/// Passes 2/3 shrink or expand the matte. Passes 4/5 take the mean.
+/// Both skip completely when their radius is zero.
+priv fn encode_key(commands: Obj, pipe: Obj, group: u64, size: MetalSize, pixels: Obj, scratch: Obj, key: freemix.compositor.KeyPass)
+    needs { MetalSys } fails { MetalError } {
+    if !(std.os.target() is .MacOs) { fail MetalError.Unsupported }
+    let ref = key.refinement
+    let table = freemix.compositor.MatteTable.new(key.key, false, ref)
+    let p = [0u32; 82]
+    p[0] = size.width
+    p[1] = size.height
+    p[3] = ref.choke_steps(size.width.to_u64(), size.height.to_u64()).to_u32()
+    p[4] = if ref.choke > 0 { 1u32 } else { 0u32 }
+    p[5] = ref.edge_softness.to_u32()
+    if table.center() is .Some(pair) { p[6] = 1; p[7] = pair.0; p[8] = pair.1 }
+    let (lead, much, rest, strength) = freemix.compositor.spill_channels(.Some(key.key), ref.despill)
+    p[9] = lead.to_u32()
+    p[10] = much.to_u32()
+    p[11] = rest.to_u32()
+    p[12] = strength.to_u32()
+    if key.mask is .Some(m) {
+        let w = size.width.to_u64()
+        let h = size.height.to_u64()
+        p[13] = if m.invert { 2u32 } else { 1u32 }
+        p[14] = std.num.min(w, m.x).to_u32()
+        p[15] = std.num.min(w, m.x.saturating_add(m.width)).to_u32()
+        p[16] = std.num.min(h, m.y).to_u32()
+        p[17] = std.num.min(h, m.y.saturating_add(m.height)).to_u32()
+    }
+    for i in 0..64u64 { p[18 + i] = std.bytes.load_u32_le(table.levels(), i * 4) }
+    let groups = (size.width.to_u64() * size.height.to_u64() + group - 1) / group
+    let simple = p[3] == 0 && p[5] == 0
+    for phase in 0..6u64 {
+        if (phase == 0) != simple { continue }
+        if phase == 2 || phase == 3 { if p[3] == 0 { continue } }
+        if phase >= 4 && p[5] == 0 { continue }
+        p[2] = phase.to_u32()
+        let .Some(enc) = MetalSys.encoder(commands) else { fail MetalError.CreationFailed { object: "key encoder" } }
+        MetalSys.set_pipeline(enc, pipe)
+        MetalSys.set_buffer(enc, pixels, 0, 0)
+        MetalSys.set_buffer(enc, scratch, 0, 1)
+        MetalSys.set_bytes(enc, p, p.len() * 4, 2)
+        MetalSys.dispatch(enc, move Extent { width: groups, height: 1, depth: 1 }, move Extent { width: group, height: 1, depth: 1 })
+        MetalSys.end_encoding(enc)
+    }
+}

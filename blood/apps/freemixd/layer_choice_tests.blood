@@ -86,7 +86,7 @@ test "layer choice: a presenter turned off is unsupported and a file of screens 
         std.sys.Fs.write_atomic("screens", b"id=left\tmode=64x32@60\n")?
         std.sys.Fs.write_atomic("below", b"id=a\tmode=64x32@60\nid=b\tmode=64x32@60\n")?
         provide { DiagnosticStage("below") } {
-            provide { ChosenStage(.None), freemix.presenter.Presenter.Live } {
+            provide { ChosenStage(.None), freemix.presenter.DirectPresenter } {
                 assert freemix.presenter.Presenter.inventory()?.len() == 2
                 assert DisplayProbe.sample(0).is_none()
                 // One made from a file never reaches the stage below.

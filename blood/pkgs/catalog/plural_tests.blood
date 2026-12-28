@@ -10,7 +10,7 @@ test "catalogs: a counting message uses all six Arabic forms and both of Spanish
     assert bad == []
     let .Some(c) = loaded else { return }
     let cases: [(u64, str); 12] = [(0, "zero"), (1, "one"), (2, "two"), (3, "few"), (10, "few"), (11, "many"), (99, "many"), (100, "other"), (102, "other"), (103, "few"), (111, "many"), (200, "other")]
-    let speech = catalog_speech(Catalog { rules: [], ..c.clone() }, "web")
+    let speech = catalog_speech(Catalog { tag: c.tag.clone(), rtl: c.rtl }, "web")
     assert speech.say("3 inputs") == "3 inputs"
     provide { Catalogs.Loaded([c.clone()].to_vec()) } {
         for row in cases {

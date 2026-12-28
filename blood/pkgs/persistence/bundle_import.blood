@@ -75,7 +75,6 @@ pub linear struct StagedImport {
 
 pub fn ImportGrant.uri(grant: ImportGrant) -> str { asset_uri(grant.key) }
 pub fn ImportGrant.bytes(grant: ImportGrant) -> u64 { grant.stat.len }
-pub fn StagedImport.uri(staged: StagedImport) -> str { asset_uri(staged.key) }
 pub fn StagedImport.bytes(staged: StagedImport) -> u64 { staged.stat.len }
 /// Identical content was already in place, so discarding leaves it alone.
 pub fn StagedImport.reused(staged: StagedImport) -> bool { !staged.created }
@@ -83,16 +82,27 @@ pub fn StagedImport.reused(staged: StagedImport) -> bool { !staged.created }
 /// Opens the file to prove it is readable, but reads none of its content.
 /// Links above the file are resolved once, here; a final link is refused.
 pub fn grant_import(path: str, maximum: u64) -> ImportGrant needs { std.sys.Fs } fails { ImportFault } {
+    grant_regular_import(path, maximum, .Media)?
+}
+
+/// Only the offline bundle copier can grant a PDF or font already named
+/// by a checked project. The public host grant stays limited to media.
+priv fn grant_regular_import(path: str, maximum: u64, usage: MediaUse) -> ImportGrant needs { std.sys.Fs } fails { ImportFault } {
     if !is_import_path(path) { fail ImportFault.InvalidSource }
     let folder = std.sys.Fs.resolve(path_parent(path)) catch { _ => fail ImportFault.SourceUnavailable }
     let leaf = path_leaf(path)
     let resolved = join_path(folder, leaf)
     let first = std.sys.Fs.lstat(resolved) catch { _ => fail ImportFault.SourceUnavailable }
     if first.kind != .File || first.file_id().is_none() { fail ImportFault.InvalidSource }
-    if !freemix.model.is_media_file_name(leaf) { fail ImportFault.UnsupportedType }
+    let extension = freemix.model.ascii_lowercase(freemix.model.extension_of(leaf))
+    let allowed = match usage {
+        .Document => extension == "pdf",
+        .Font => extension == "ttf" || extension == "otf",
+        _ => freemix.model.is_media_file_name(leaf),
+    }
+    if !allowed { fail ImportFault.UnsupportedType }
     if first.len == 0 { fail ImportFault.Empty }
     if first.len > maximum { fail ImportFault.TooLarge { bytes: first.len, maximum } }
-    let extension = freemix.model.ascii_lowercase(freemix.model.extension_of(leaf))
     let grant = ImportGrant { path: move resolved, key: import_key(first, extension), stat: move first }
     let fd = open_granted(grant)?
     std.sys.Fs.close_quiet(move fd)

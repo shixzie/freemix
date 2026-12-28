@@ -84,7 +84,13 @@ test "plugin live: setup and blocks round trip and refuse damaged bytes" {
     assert decode_host_request(block) is .AudioBlock { samples_bits } && samples_bits.len() == 2
     assert decode_host_request(block.view_of()[0..5].to_vec()) is .Malformed { .. }
     assert parse_audio_latency(audio_latency_text(480)) == .Some(480u32)
-    for bad in ["", "latency ", "latency -1", "latency 60001", "480"] { assert parse_audio_latency(bad).is_none() }
+    for bad in ["", "latency ", "latency -1", "latency +1", "latency 01", "latency 60001", "480"] { assert parse_audio_latency(bad).is_none() }
+    let answer = encode_child_reply(HOST_MSG_AUDIO_SETUP, false, "latency 1")
+    answer[2] = 2
+    assert decode_child_signal(answer) is .Malformed { .. }
+    let duplicate = setup.clone()
+    duplicate.parameters.push(setup.parameters[0].clone())
+    assert decode_host_request(encode_audio_setup(duplicate)) is .Malformed { .. }
 }
 
 test "plugin live: crashes back off, then quarantine until released" {

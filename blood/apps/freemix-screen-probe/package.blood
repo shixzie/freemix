@@ -3,7 +3,20 @@ Package {
     name: "freemix-screen-probe"
     src: "."
     entry: "freemix_screen_probe.main"
-    ffi: Ffi {}
+    ffi: Ffi {
+        // Only the opt-in, local own-window diagnostic uses AppKit.
+        symbols: [
+            "pthread_main_np", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "objc_release",
+            "NSApplication", "NSWindow", "NSBox", "NSColor", "NSRunLoop", "NSDate",
+            "alloc", "sharedApplication", "setActivationPolicy:", "finishLaunching",
+            "initWithContentRect:styleMask:backing:defer:", "setReleasedWhenClosed:", "setHasShadow:",
+            "setIgnoresMouseEvents:", "setBackgroundColor:", "contentView", "windowNumber",
+            "orderFront:", "display", "setContentSize:", "close", "initWithFrame:", "setBoxType:",
+            "setTitlePosition:", "setBorderWidth:", "setFillColor:", "addSubview:",
+            "colorWithSRGBRed:green:blue:alpha:", "currentRunLoop", "dateWithTimeIntervalSinceNow:", "runUntilDate:",
+        ]
+        macos: Link { frameworks: ["AppKit", "Foundation"] }
+    }
     deps: [
         Dep { name: "freemix.types" }
         Dep { name: "freemix.io" }

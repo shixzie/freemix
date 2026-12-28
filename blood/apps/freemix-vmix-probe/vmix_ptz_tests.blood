@@ -1,0 +1,54 @@
+namespace freemix_vmix_probe
+
+test "vmix PTZ positions: one edit creates the virtual input and a single undo removes it" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { ProbeEditors, ProbeProduction } {
+        vp_prepare()?
+        let editor = vp_caller(2, .Graphics)
+        let operator = vp_caller(3, .Operator)
+        let presets = freemix.api.VmixPresets.new()
+        let before = freemix.ingress.Authority.snapshot()?
+        let add = "Function=PTZCreateVirtualInput&Input=1"
+        assert vp_as(operator, add, "denied", mut presets).is_some()
+        assert vp_as(editor, "Function=PTZCreateVirtualInput&Input=2", "absent", mut presets).is_some()
+        assert vp_as(editor, add, "add", mut presets).is_none()
+        let after = freemix.ingress.Authority.snapshot()?
+        assert after.revision == before.revision + 1 && after.inputs.len() == before.inputs.len() + 1
+        let row = after.inputs[before.inputs.len()]
+        assert row.shows == .Some(vp_wire(1))
+        assert row.look is .Some(look) && look.camera == .Some(.At { pan: 7, tilt: 8, zoom: .Some(9) })
+        let go = "Function=PTZMoveToVirtualInputPosition&Input=${after.inputs.len()}"
+        assert vp_as(editor, go, "read-only", mut presets).is_some()
+        let passing = freemix.api.VmixPresets.passing()
+        assert vp_as(operator, go, "no-listener", mut passing).is_some() && Gear.camera_order().is_none()
+        assert vp_as(operator, go, "go", mut presets).is_none()
+        let .Some(order) = Gear.camera_order() else { return assert false }
+        let target = freemix.protocol.PtzTarget { input: vp_wire(1), run: 1, generation: 1, epoch: 1 }
+        assert order.command == .Place { target, pan: 7, tilt: 8, zoom: .Some(9) } && order.expected_revision == .Some(after.revision)
+        assert Gear.orders() == ["ptz_place"].to_vec()
+        assert vp_call("Function=Undo", "undo", mut presets).is_none()
+        assert freemix.ingress.Authority.snapshot()?.inputs == before.inputs
+    } } }
+}
+
+test "vmix PTZ positions: a stale selection cannot recall an edited alias and Stop still goes through" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { ProbeEditors, ProbeProduction } {
+        vp_prepare()?
+        let operator = vp_caller(3, .Operator)
+        let presets = freemix.api.VmixPresets.new()
+        let before = freemix.ingress.Authority.snapshot()?
+        let desks = freemix.api.VmixDesks {}
+        let state = freemix.api.vmix_state(operator, before, mut desks, freemix.api.VmixLive {}, presets, true)
+        let .Call(go) = freemix.api.parse_http_query("Function=PTZMoveToVirtualInputPosition&Input=10")? else { return assert false }
+        assert vp_as(vp_caller(2, .Graphics), "Function=PTZUpdateVirtualInput&Input=10", "keep", mut presets).is_none()
+        let after = freemix.ingress.Authority.snapshot()?
+        let .Some(old) = before.inputs[9].look else { return assert false }
+        let .Some(kept) = after.inputs[9].look else { return assert false }
+        assert kept.effects == old.effects && kept.camera != old.camera && kept.camera == .Some(.At { pan: 7, tilt: 8, zoom: .Some(9) })
+        assert (try freemix.api.vmix_execute(operator, before, state, go, "late", 1_010, mut presets)).is_err()
+        assert Gear.camera_order().is_none()
+        let .Call(stop) = freemix.api.parse_http_query("Function=PTZFocusStop&Input=1")? else { return assert false }
+        freemix.api.vmix_execute(operator, before, state, stop, "stop", 1_020, mut presets)?
+        let .Some(sent) = Gear.camera_order() else { return assert false }
+        assert sent.command == .Stop { input: vp_wire(1) } && sent.expected_revision.is_none() && sent.deadline_ms.is_none()
+    } } }
+}

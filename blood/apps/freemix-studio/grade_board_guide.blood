@@ -27,6 +27,9 @@ priv fn grade_board_entries(mut o: Vec<GuideEntry>) {
     guide_add(mut o, "grade.deep", GB_DEEP, 1, .Open, "Wheels, curves and LUT", "Ruedas, curvas y LUT", "Shows those parts of the draft in place of the lists.", "Muestra esas partes del borrador en lugar de las listas.")
     guide_add(mut o, "grade.deep.clear", GB_DEEP_CLEAR, 1, .Open, "Clear wheels, curves and LUT", "Vaciar ruedas, curvas y LUT", "Takes them out of the draft and keeps the other values.", "Las quita del borrador y conserva los demás valores.")
     guide_add(mut o, "grade.hues", GB_HUES, 1, .Open, "Curves by hue or channel", "Curvas por tono o por canal", "Shows the curves by hue in place of the curves by channel, or back.", "Muestra las curvas por tono en lugar de las curvas por canal, o al revés.")
+    guide_add(mut o, "grade.gamma", GB_GAMMA, 1, .Open, "Gamma or power", "Gamma o potencia",
+        "Switches the midtone wheel between gamma and its reciprocal, power. The draft stays the same.",
+        "Alterna la rueda de medios tonos entre gamma y su inversa, la potencia. El borrador se conserva.")
     guide_add(mut o, "grade.cdl.open", GB_CDL_OPEN, 1, .Open, "Open CDL file", "Abrir archivo CDL", "Puts the wheels of a .cc, .ccc or .cdl file in the draft. Apply sends it.", "Pone en el borrador las ruedas de un archivo .cc, .ccc o .cdl. Aplicar las envía.")
     guide_add(mut o, "grade.cdl.save", GB_CDL_SAVE, 1, .Open, "Save CDL file", "Guardar archivo CDL", "Saves the wheels of the draft as an ASC CDL on this Mac.", "Guarda en este Mac las ruedas del borrador como ASC CDL.")
     guide_add(mut o, "grade.lut.none", GB_LUT_NONE, 1, .Open, "Draft without LUT", "Borrador sin LUT", "Takes the LUT out of the draft.", "Quita la LUT del borrador.")
@@ -60,7 +63,7 @@ priv fn grade_board_field_id(field: GbField) -> str {
     match field {
         .Exposure => "grade.exposure", .Contrast => "grade.contrast", .Saturation => "grade.saturation", .Temperature => "grade.temperature", .Tint => "grade.tint",
         .Name => "grade.name", .Scene => "grade.scene",
-        .Wheel(n) => "grade.wheel.${n}", .WheelSaturation => "grade.wheel.saturation", .Curve(n) => "grade.curve.${n}", .Hue(n) => "grade.hue.${n}",
+        .Wheel(n) => "grade.wheel.${n}", .Gamma(n) => "grade.gamma.${n}", .WheelSaturation => "grade.wheel.saturation", .Curve(n) => "grade.curve.${n}", .Hue(n) => "grade.hue.${n}",
         .LutMix => "grade.lut.mix", .LutAsset => "grade.lut.asset", .LutName => "grade.lut.name",
     }
 }

@@ -9,6 +9,70 @@ priv layer NoReturnWrites: freemix.persistence.ProjectPersistence needs { freemi
     ..
 }
 
+priv fn surface_operator() -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: 7, session_id: 7, role: .Operator, via: .Some(.Surface) }
+}
+
+test "replay surface: a take rejects stale or unauthorized presses and a failed append leaves both buses alone" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let project = pc_new_project()?
+        project.inputs[2].kind = .Replay
+        let deck = project.inputs[2].id
+        let core = ControlCore.from_project(jf_config(), project)?
+        let _ = save_control_project(mut core)?
+        let who = surface_operator()
+        assert surface_replay_take(mut core, who, "no-grant", deck, 0)? is .Rejected { .. }
+        assert core.attach_replay([project.inputs[0].id])
+        assert surface_replay_take(mut core, pc_caller(.Operator), "remote", deck, 0)? is .Rejected { code: "forbidden", .. }
+        let replay = freemix.ingress.CallerContext { role: .Replay, ..who }
+        assert surface_replay_take(mut core, replay, "deck-only", deck, 0)? is .Rejected { code: "forbidden", .. }
+        assert surface_replay_take(mut core, who, "wrong-input", project.inputs[1].id, 0)? is .Rejected { .. }
+        assert surface_replay_take(mut core, who, "stale", deck, 9)? is .Rejected { .. }
+        provide { NoReturnWrites } {
+            assert (try surface_replay_take(mut core, who, "take", deck, 0)).is_err()
+        }
+        assert core.revision() == 0 && core.journal_sequence == 0
+        assert core.snapshot().desired_program == pc_id(1) && core.snapshot().desired_preview == pc_id(2)
+        let home = jf_after_crash(jf_config())?
+        assert home.revision() == 0 && home.snapshot().desired_program == pc_id(1) && home.snapshot().desired_preview == pc_id(2)
+    }
+}
+
+test "replay surface: a slow take moves Program and Preview in a single revision and retries recover its receipt" {
+    provide { SlowDisk } {
+        let project = pc_new_project()?
+        project.inputs[2].kind = .Replay
+        let deck = project.inputs[2].id
+        let core = ControlCore.from_project(jf_config(), project)?
+        let _ = save_control_project(mut core)?
+        assert core.attach_replay([project.inputs[0].id])
+        let who = surface_operator()
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        for frame in 1..7 {
+            assert (try surface_replay_take(mut core, who, "take", deck, 0)) is .Err(.Pending)
+            let tick = tick_control(mut core, frame, frame * 33)
+            assert core.revision() == 0 && tick.show.current_program() == .Some(project.inputs[0].id)
+            assert tick.show.current_preview() == .Some(project.inputs[1].id)
+        }
+        assert disk.turn()
+        let back = jf_after_crash(jf_config())?
+        assert core.revision() == 0 && back.revision() == 1 && back.journal_sequence == 1
+        assert back.snapshot().desired_program == pc_id(3) && back.snapshot().desired_preview == pc_id(1)
+        core.land_journal(0)
+        assert core.revision() == 1 && core.batches.len() == 1 && core.journal_sequence == 1
+        assert core.show().current_program() == .Some(deck) && core.last_live_program() == .Some(project.inputs[0].id)
+        for _ in 0..2 {
+            assert surface_replay_take(mut core, who, "take", deck, 0)? is .Accepted { id: "take", revision: 1, .. }
+        }
+        assert surface_replay_take(mut back, who, "take", deck, 0)? is .Accepted { revision: 1, .. }
+        assert surface_replay_take(mut core, who, "take", project.inputs[1].id, 0)? is .Rejected { code: "conflict", .. }
+        freemix.persistence.JournalLane.close()
+        assert core.revision() == 1 && !disk.turn()
+        freemix.persistence.JournalLane.end()
+    }
+}
+
 test "recorded replay grants apply to camera edits, undo and ID reuse without being saved" {
     provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         let root = "grants.freemix"

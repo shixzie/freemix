@@ -10,10 +10,19 @@ pub layer ProjectDisk(recent: Option<str>, max_bytes: u64, stop: std.sync.Channe
     fn run(task: freemix.studio.LauncherTask) -> freemix.studio.LauncherDone fails { freemix.studio.LauncherFault } {
         project_trusted(task)?
         match task {
-            .New { destination, name } => project_create(destination, .Some(name.clone()), .Starter, max_bytes, stop)?,
+            .New { destination, name, video } => project_create(destination, .Some(name.clone()), .Starter { video }, max_bytes, stop)?,
             .NewFromTemplate { template, destination, name } => project_create(destination, name, .Template { source: template.clone() }, max_bytes, stop)?,
             .SaveAs { project, destination, name } => project_create(destination, name, .Copy { source: project.clone() }, max_bytes, stop)?,
             .SaveTemplate { project, destination, name } => project_create(destination, name, .Template { source: project.clone() }, max_bytes, stop)?,
+            .AppendInputs { project, source, expected_revision } => {
+                let request = freemix.persistence.AppendRequest { project: project.clone(), source: source.clone(), expected_revision, max_bytes }
+                let done = freemix.persistence.append_project_inputs(request, |_bytes| !stop.is_closed()) catch {
+                    e => fail project_fault(e.fault, e.clean)
+                }
+                let counts = freemix.studio.LauncherAppend { inputs: done.inputs, scenes: done.scenes, renamed: done.renamed,
+                    reused: done.reused, copy: freemix.studio.LauncherCopy { files: done.files, bytes: done.bytes, private_settings: done.private_settings } }
+                .Appended { project: project_after(done.root, "the inputs were appended")?, counts }
+            },
             .Open { project } => .Checked { project: project_checked(project)? },
             .RelinkFile { project, from, file } => project_relink(project, from, .File { path: file.clone() }, max_bytes, stop)?,
             .RelinkAsset { project, from, to } => project_relink(project, from, .Asset { uri: to.clone() }, max_bytes, stop)?,
@@ -31,12 +40,11 @@ pub layer ProjectDisk(recent: Option<str>, max_bytes: u64, stop: std.sync.Channe
 
 /// A project that this task reads is read by a child first.
 priv fn project_trusted(task: freemix.studio.LauncherTask) needs { std.sys.Fs, freemix.vetting.FileTrial } fails { freemix.studio.LauncherFault } {
-    let foreign: Option<str> = match task {
-        .NewFromTemplate { template, .. } => .Some(template.clone()),
-        .SaveAs { project, .. } | .SaveTemplate { project, .. } | .Open { project } | .RelinkFile { project, .. } | .RelinkAsset { project, .. } => .Some(project.clone()),
-        _ => .None,
-    }
-    let .Some(root) = foreign else { return }
+    if task is .AppendInputs { source, .. } { project_trusted_path(source)? }
+    if task.source() is .Some(root) { project_trusted_path(root)? }
+}
+
+priv fn project_trusted_path(root: str) needs { std.sys.Fs, freemix.vetting.FileTrial } fails { freemix.studio.LauncherFault } {
     let .Some(fault) = freemix.vetting.refuse_project(root) else { return }
     fail freemix.studio.LauncherFault { kind: if fault.passes_later() { .Failed } else { .Refused }, message: fault.message(), clean: true }
 }

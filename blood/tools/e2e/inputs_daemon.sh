@@ -1,5 +1,5 @@
 #!/bin/sh
-# Three inputs on the real daemon, read back from the recording of Program: a movie that is frozen and goes on (SW-016), the
+# Three inputs on the real daemon, read back from the recording of Program: a frozen movie and sound on release (SW-016), the
 # Program feed on Program itself (IN-024), and a slideshow: order, how long each slide stays, and a new list while it is on
 # air (IN-009).
 . tools/e2e/lib.sh

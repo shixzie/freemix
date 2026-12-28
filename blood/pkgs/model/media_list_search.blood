@@ -1,0 +1,12 @@
+namespace freemix.model
+
+// Studio filters the complete list locally. Paged queries on the server
+// must find the same items, using only the fields visible to that role.
+pub fn media_list_words(search: str) -> Vec<str> { ascii_lowercase(search).split_whitespace() }
+
+pub fn media_list_matches(words: [str], item: u32, label: str, title: Option<str>, uri: Option<str>) -> bool {
+    if words.is_empty() { return true }
+    let text = ascii_lowercase("${item} ${label} ${title ?? ""} ${uri ?? ""}")
+    for word in words { if !text.contains(word) { return false } }
+    true
+}

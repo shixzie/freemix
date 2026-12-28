@@ -4,9 +4,11 @@ Package {
     src: "."
     entry: "freemix_fx_host.main"
     ffi: Ffi {
-        symbols: ["@indirect", "calloc", "memcpy", "memmove", "strnlen", "read", "write", "dup", "dup2", "open"]
+        symbols: ["@indirect", "calloc", "free", "memcpy", "memmove", "strnlen", "read", "write", "dup", "dup2", "open"]
     }
     deps: [
+        Dep { name: "image", source: .Blood, allow_ffi: true }
+        Dep { name: "freemix.types" }
         Dep { name: "freemix.picture_ring", allow_ffi: true }
         Dep { name: "freemix.confine", allow_ffi: true }
         Dep { name: "freemix.dynlib", allow_ffi: true }

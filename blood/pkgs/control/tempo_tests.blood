@@ -1,0 +1,263 @@
+namespace freemix.control
+
+test "beat transport: setup is edit-locked and durable, gestures need an operator and frames never journal" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "tempo.freemix"
+        let config = pc_config(root).with_checkpoint_cadence(0, 0)
+        let project = pc_new_project()?
+        project.settings.frame_rate = freemix.types.FPS_50
+        project.settings.video.rate = project.settings.frame_rate
+        let core = ControlCore.from_project(config, project)?
+        let _ = save_control_project(mut core)?
+        assert !std.json.encode(core.project_template).contains("\"tempo\"") && clock_page(core)?.tempo.is_none()
+        let setup = freemix.types.TempoSetup { milli_bpm: 120_000, beats: 3, bars: 2 }
+        let editor = pc_caller(.Graphics)
+        let live = pc_caller(.Operator)
+        let set = clock_order("set", .Tempo { setup: .Some(setup) })?
+        assert recovery_submit(mut core, live, set)? is .Rejected { reason: .Some(.PermissionDenied), .. }
+        let _ = aat_commit(mut core, pc_caller(.Admin), "lock", .SetEditLock { scope: .Project, locked: true })?
+        assert recovery_submit(mut core, editor, set)? is .Rejected { .. }
+        let _ = aat_commit(mut core, pc_caller(.Admin), "unlock", .SetEditLock { scope: .Project, locked: false })?
+        assert recovery_submit(mut core, editor, clock_order("set2", .Tempo { setup: .Some(setup) })?)? is .Accepted { .. }
+        assert core.project_template.tempo == .Some(setup)
+        let status = clock_page(core)?.tempo ?? fail std.NotFound {}
+        assert status.setup == setup && status.now.milli_bpm == 120_000
+        let back = recover_control_core(config, root)?
+        assert clock_page(back)?.tempo is .Some(kept) && kept.setup == setup
+        let _ = core.tick_in_place(1000, 0)
+        let before = core.journal_sequence
+        for i in 1..=150u64 { let _ = tick_control_in_place(mut core, 1000 + i, 20 * i) }
+        assert core.journal_sequence == before
+        let played = clock_page(core)?.tempo ?? fail std.NotFound {}
+        assert played.position == 6_000_000 && played.now.phrase == 2 && played.now.beat_phase == 0
+        let halve = clock_order("halve", .Beat { action: .Halve })?
+        assert recovery_submit(mut core, pc_caller(.Viewer), halve)? is .Rejected { reason: .Some(.PermissionDenied), .. }
+        assert recovery_submit(mut core, live, halve)? is .Accepted { .. }
+        assert clock_page(core)?.tempo is .Some(after) && after.now.milli_bpm == 60_000 && after.setup == setup
+        assert core.project_template.tempo == .Some(setup)
+    }
+}
+
+priv fn bt_core() -> ControlCore needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate }
+    fails { freemix.model.ModelError, freemix.ingress.AuthorityError, freemix.playback.MediaControlError } {
+    let project = media_project()?
+    project.settings.frame_rate = freemix.types.FPS_30
+    project.settings.video.rate = project.settings.frame_rate
+    project.tempo = .Some(freemix.types.TempoSetup { milli_bpm: 120_000, beats: 3, bars: 2 })
+    project.cue_lists = [freemix.model.CueList { id: 4, name: "Break", cues: [
+        cw_cue(9, [.Take { input: cw_fix(4) }]), cw_cue(10, [.Wait { frames: 5 }, .Cut]),
+    ] }]
+    let core = ControlCore.from_project(cc_config(), project)?
+    let _ = save_control_project(mut core)?
+    register_players(mut core)?
+    let _ = tick_control_in_place(mut core, 1000, 0)
+    move core
+}
+
+priv fn bt_order(key: str, revision: u64, action: freemix.types.BeatAction) -> freemix.protocol.CommandMessage
+    fails { freemix.protocol.WireError } {
+    aat_cmd(key, .Some(revision), .ProductionClock { operation: .Beat { action } })?
+}
+
+priv fn bt_advance(mut core: ControlCore, end: u64) needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let start = core.now_frame + 1
+    for frame in start..=end { let _ = tick_control_in_place(mut core, frame, (frame - 1000) * 100 / 3) }
+}
+
+test "beat transport: durable arm is idempotent and the cut only reaches the exact boundary once, never after recovery" {
+    provide { CueClockTestHost } {
+        let core = bt_core()?
+        let launch = bt_order("take", 0, .Arm { quantum: .Beat, target: .Cut })?
+        let live = pc_caller(.Operator)
+        assert recovery_submit(mut core, pc_caller(.Viewer), launch)? is .Rejected { reason: .Some(.PermissionDenied), .. }
+        provide { NoReturnWrites } { assert (try recovery_submit(mut core, live, launch)).is_err() }
+        assert core.beat_launches().is_none()
+        let answer = recovery_submit(mut core, live, launch)?
+        assert answer is .Accepted { scheduled_frame: .Some(1015), .. }
+        assert clock_page(core)?.launches is .Some(log) && log.armed is .Some(job) && job.scheduled_frame == 1015
+        let duplicate = bt_order("take2", 1, .Arm { quantum: .Beat, target: .Cut })?
+        assert recovery_submit(mut core, live, duplicate)? is .Rejected { .. }
+        let back = cc_recover()?
+        assert back.beat_launches().is_none()
+        assert recovery_submit(mut back, live, launch)? is .Accepted { revision: 1, .. }
+        let _ = tick_control_in_place(mut back, 1000, 0)
+        bt_advance(mut back, 1020)
+        assert cc_program(back.show()) == 1 && back.beat_launches().is_none()
+        bt_advance(mut core, 1014)
+        assert cc_program(core.show()) == 1
+        bt_advance(mut core, 1015)
+        assert cc_program(core.show()) == 2 && core.revision() == 1 && core.journal_sequence == 1
+        assert clock_page(core)?.launches is .Some(done) && done.armed.is_none() && done.last is .Some(row) && row.state == .Fired && row.frame == 1015
+        assert recovery_submit(mut core, live, launch)? == answer
+        bt_advance(mut core, 1045)
+        assert cc_program(core.show()) == 2 && core.armed_beat.is_none()
+    }
+}
+
+test "beat transport: bar cue, phrase fade and media restart use the existing live reducers" {
+    provide { CueClockTestHost } {
+        let core = bt_core()?
+        let live = pc_caller(.Operator)
+        let forbidden = bt_order("late", 0, .Arm { quantum: .Beat, target: .Cue { list: 4, cue: 10 } })?
+        assert recovery_submit(mut core, live, forbidden)? is .Rejected { .. }
+        let clip = bt_order("clip", 0, .Arm { quantum: .Beat, target: .Clip { input: 1 } })?
+        assert recovery_submit(mut core, live, clip)? is .Accepted { scheduled_frame: .Some(1015), .. }
+        bt_advance(mut core, 1014)
+        assert core.show().media[0].cue_generation == 0
+        let .Some(movie) = core.beat_movie() else { assert false; return }
+        core.beat_movie_ready(movie, true)
+        bt_advance(mut core, 1015)
+        assert core.show().media[0].cue_generation == 1
+        let cue = bt_order("cue", 1, .Arm { quantum: .Bar, target: .Cue { list: 4, cue: 9 } })?
+        assert recovery_submit(mut core, live, cue)? is .Accepted { scheduled_frame: .Some(1045), .. }
+        bt_advance(mut core, 1044)
+        assert cc_program(core.show()) == 1
+        let tick = tick_control_in_place(mut core, 1045, 1500)
+        assert tick.events.contains(.CueFired { list: 4, cue: 9 }) && cc_program(core.show()) == 4
+        let fade = bt_order("fade", 2, .Arm { quantum: .Phrase, target: .Fade { duration_frames: 12 } })?
+        assert recovery_submit(mut core, live, fade)? is .Accepted { scheduled_frame: .Some(1090), .. }
+        bt_advance(mut core, 1089)
+        assert core.show().main_settled()
+        bt_advance(mut core, 1090)
+        assert !core.show().main_settled() && core.last_beat is .Some(row) && row.frame == 1090 && row.state == .Fired
+    }
+}
+
+test "beat transport: stale or late movie readiness never permits a restart" {
+    provide { CueClockTestHost } {
+        let core = bt_core()?
+        let clip = bt_order("clip", 0, .Arm { quantum: .Beat, target: .Clip { input: 1 } })?
+        assert recovery_submit(mut core, pc_caller(.Operator), clip)? is .Accepted { scheduled_frame: .Some(1015), .. }
+        bt_advance(mut core, 1013)
+        let .Some(movie) = core.beat_movie() else { assert false; return }
+        core.beat_movie_ready(movie, true)
+        bt_advance(mut core, 1015)
+        assert core.beat_movie().is_none() && core.last_beat is .Some(last) && last.state == .Missed
+        core.beat_movie_ready(movie, true)
+        bt_advance(mut core, 1045)
+        assert core.show().media[0].cue_generation == 0
+    }
+}
+
+test "beat transport: cancel, stop, permission loss, an unrelated commit and a missed frame leave no latent take" {
+    provide { CueClockTestHost } {
+        let core = bt_core()?
+        let live = pc_caller(.Operator)
+        for (i, result) in [(0u64, freemix.types.BeatResult.Cancelled), (1, .Changed), (2, .Revoked), (3, .Missed), (4, .Stopped)] {
+            let launch = bt_order("arm${i}", core.revision(), .Arm { quantum: .Beat, target: .Cut })?
+            assert recovery_submit(mut core, live, launch)? is .Accepted { .. }
+            let revision = core.revision()
+            match result {
+                .Cancelled => assert recovery_submit(mut core, live, bt_order("cancel", revision, .Cancel)?)? is .Accepted { .. },
+                .Changed => assert recovery_submit(mut core, live, pc_cmd("p", "p", .SelectPreview { input: pc_id(4) }))? is .Accepted { .. },
+                .Revoked => assert recovery_submit(mut core, pc_caller(.Viewer), bt_order("cancel2", revision, .Cancel)?)? is .Rejected { .. },
+                .Stopped => assert recovery_submit(mut core, live, bt_order("stop", revision, .Stop)?)? is .Accepted { .. },
+                _ => { let _ = tick_control_in_place(mut core, 1016, 534) }
+            }
+            assert core.armed_beat.is_none() && core.last_beat is .Some(last) && last.state == result
+        }
+        bt_advance(mut core, 1050)
+        assert cc_program(core.show()) == 1
+    }
+}
+
+test "beat transport: live rate changes move the deadline and keep the same next beat" {
+    for (action, due) in [(freemix.types.BeatAction.Halve, 1025u64), (.Double, 1010), (.Nudge { milli_bpm: 10_000 }, 1014)] {
+        provide { CueClockTestHost } {
+            let core = bt_core()?
+            let live = pc_caller(.Operator)
+            let launch = bt_order("arm", 0, .Arm { quantum: .Beat, target: .Cut })?
+            assert recovery_submit(mut core, live, launch)? is .Accepted { scheduled_frame: .Some(1015), .. }
+            bt_advance(mut core, 1005)
+            assert recovery_submit(mut core, live, bt_order("rate", 1, action)?)? is .Accepted { .. }
+            bt_advance(mut core, due - 1)
+            assert cc_program(core.show()) == 1 && core.armed_beat is .Some(job) && job.notice.scheduled_frame == due
+            bt_advance(mut core, due)
+            assert cc_program(core.show()) == 2 && core.last_beat is .Some(done) && done.state == .Fired && done.frame == due
+            bt_advance(mut core, 1040)
+            assert cc_program(core.show()) == 2 && core.revision() == 2
+        }
+    }
+}
+
+test "beat transport: an arm loses its live grant even before the writer returns its receipt" {
+    provide { SlowDisk } {
+        let core = bt_core()?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        let launch = bt_order("waiting", 0, .Arm { quantum: .Beat, target: .Cut })?
+        let live = pc_caller(.Operator)
+        assert (try recovery_submit(mut core, live, launch)) is .Err(.Pending)
+        assert core.beat_launches().is_none()
+        // The same principal has lost the grant. The writer owns the
+        // receipt already, so even this retry has to wait for it.
+        assert (try recovery_submit(mut core, pc_caller(.Viewer), launch)) is .Err(.Pending)
+        bt_advance(mut core, 1004)
+        jf_disk(mut disk, 1)
+        bt_advance(mut core, 1005)
+        assert core.armed_beat.is_none() && core.last_beat is .Some(done) && done.state == .Revoked
+        assert recovery_submit(mut core, live, launch)? is .Accepted { scheduled_frame: .Some(1015), revision: 1, .. }
+        bt_advance(mut core, 1030)
+        assert cc_program(core.show()) == 1 && core.revision() == 1
+        freemix.persistence.JournalLane.close()
+    }
+}
+
+test "beat transport: taps use the actual receipt interval between pictures" {
+    provide { CueClockTestHost } {
+        let core = bt_core()?
+        let live = pc_caller(.Operator)
+        let first = bt_order("first", 0, .Tap)?
+        let second = bt_order("second", 1, .Tap)?
+        assert control_submit_at(mut core, live, first, 7)? is .Accepted { .. }
+        bt_advance(mut core, 1014)
+        // Both commands can be delayed by other work. Keep the interval
+        // from their original arrivals, not the frames or the disk.
+        let stamp = core.beat_arrival(.Tap, .Some(494))
+        bt_advance(mut core, 1016)
+        assert control_submit_at(mut core, live, second, 550, .Some(stamp))? is .Accepted { .. }
+        assert clock_page(core)?.tempo is .Some(reading) && reading.now.milli_bpm == 123_203
+    }
+}
+
+test "beat transport: a beat already heard between pictures is never armed retroactively" {
+    for (received, expected) in [(480u64, 1015u64), (495, 1030)] {
+        provide { CueClockTestHost } {
+            let core = bt_core()?
+            let live = pc_caller(.Operator)
+            let change = bt_order("faster", 0, .Nudge { milli_bpm: 2_000 })?
+            assert recovery_submit(mut core, live, change)? is .Accepted { .. }
+            bt_advance(mut core, 1014)
+            // The beat at 491.8 ms rounds up to picture 15 at 500 ms.
+            let arm = bt_order("launch", 1, .Arm { quantum: .Beat, target: .Cut })?
+            let answer = control_submit_at(mut core, live, arm, received)?
+            assert answer is .Accepted { scheduled_frame: .Some(frame), .. } && frame == expected
+            bt_advance(mut core, expected - 1)
+            assert cc_program(core.show()) == 1
+            bt_advance(mut core, expected)
+            assert cc_program(core.show()) == 2
+        }
+    }
+}
+
+test "beat transport: a queue can keep the original arm but cannot roll it into a later beat" {
+    for (until_frame, revoked) in [(1004u64, false), (1015, false), (1016, false), (1004, true)] {
+        provide { CueClockTestHost } {
+            let core = bt_core()?
+            let live = pc_caller(.Operator)
+            let action = freemix.types.BeatAction.Arm { quantum: .Beat, target: .Cut }
+            let order = bt_order("queued", 0, action)?
+            let stamp = core.beat_arrival(action, .Some(1))
+            if revoked { stamp = stamp.recheck(core, pc_caller(.Viewer)) }
+            bt_advance(mut core, until_frame)
+            let now = core.now_ms
+            let answer = control_submit_at(mut core, live, order, now, .Some(stamp))?
+            if revoked { assert answer is .Rejected { reason: .Some(.PermissionDenied), .. } }
+            else if until_frame >= 1015 { assert answer is .Rejected { reason: .Some(.Conflict), .. } }
+            else { assert answer is .Accepted { scheduled_frame: .Some(1015), .. } }
+            bt_advance(mut core, 1030)
+            let expected = if until_frame < 1015 && !revoked { 2u64 } else { 1u64 }
+            assert cc_program(core.show()) == expected && core.armed_beat.is_none()
+        }
+    }
+}

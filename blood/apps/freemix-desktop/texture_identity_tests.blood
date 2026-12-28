@@ -1,0 +1,64 @@
+namespace freemix_desktop
+
+test "texture sharing: a publisher waits for its own name in either order of global and bound" {
+    let owner = freemix.io.PIPEWIRE_NONE
+    let node = texture_source(42, "Live.1")
+    let c = freemix.io.PipewireClient.open([])
+    let bound = freemix.io.PipewireEvent.Bound { id: 42 }
+    let appears = freemix.io.PipewireEvent.Appeared(node.clone())
+    // The registry entry arrives first. We cannot yet tell whose it is.
+    c.globals.push(node.clone())
+    assert !texture_watch(c, appears, "Live.1", false, owner)?
+    c.node_id = 42
+    assert texture_watch(c, bound, "Live.1", false, owner)?
+    // Bound arrives first. Never signal Opened on that alone.
+    c.globals.clear()
+    assert !texture_watch(c, bound, "Live.1", false, owner)?
+    c.globals.push(move node)
+    assert texture_watch(c, appears, "Live.1", false, owner)?
+    let other = texture_source(91, "Live.1")
+    assert (try texture_watch(c, .Appeared(other.clone()), "Live.1", false, owner)) == .Err(.Unsupported)
+    c.globals.push(move other)
+    assert (try texture_watch(c, bound, "Live.1", false, owner)) == .Err(.Unsupported)
+    assert (try texture_watch(c, .Vanished { id: 42 }, "Live.1", false, owner)) == .Err(.Gone)
+}
+
+test "texture sharing: an existing global cannot be renamed or repurposed in either direction" {
+    let c = freemix.io.PipewireClient.open([])
+    for receiving in [false, true] {
+        c.node_id = if receiving { 60 } else { 17 }
+        let owner = if receiving { 17u64 } else { freemix.io.PIPEWIRE_NONE }
+        let changed = texture_source(17, "Live.2")
+        assert (try texture_watch(c, .Appeared(changed), "Live.1", receiving, owner)) == .Err(.Unsupported)
+        let wrong = texture_source(17, "Live.1")
+        wrong.props[2] = ("media.class", "Audio/Source")
+        assert (try texture_watch(c, .Appeared(wrong), "Live.1", receiving, owner)) == .Err(.Unsupported)
+        assert (try texture_watch(c, .Appeared(texture_source(18, "Live.1")), "Live.1", receiving, owner)) == .Err(.Unsupported)
+        assert !texture_watch(c, .Appeared(texture_source(18, "live.1")), "Live.1", receiving, owner)?
+        let virtual = texture_source(17, "Live.1")
+        virtual.props[2] = ("media.class", "Video/Source/Virtual")
+        let result = try texture_watch(c, .Appeared(virtual), "Live.1", receiving, owner)
+        let expected: Result<bool, Ending> = if receiving { .Ok(false) } else { .Err(.Unsupported) }
+        assert result == expected
+    }
+}
+
+priv fn texture_wire(input: u64, output: u64) -> freemix.io.PipewireGlobal {
+    freemix.io.PipewireGlobal { id: 36, kind: "PipeWire:Interface:Link",
+        props: [("link.input.node", "${input}"), ("link.output.node", "${output}"), ("link.input.port", "13"), ("link.output.port", "14")] }
+}
+
+test "texture sharing: only a link from the resolved input is accepted before or after bound" {
+    let c = freemix.io.PipewireClient.open([])
+    let bad = texture_wire(42, 70)
+    c.globals.push(bad.clone())
+    c.node_id = 42
+    assert (try texture_watch(c, .Bound { id: 42 }, "Live.1", true, 17)) == .Err(.Unsupported)
+    c.globals.clear()
+    c.globals.push(texture_wire(45, 70))
+    c.globals.push(texture_wire(42, 17))
+    assert !texture_watch(c, .Bound { id: 42 }, "Live.1", true, 17)?
+    assert !texture_watch(c, .Appeared(texture_wire(42, 17)), "Live.1", true, 17)?
+    assert !texture_watch(c, .Appeared(texture_wire(45, 70)), "Live.1", true, 17)?
+    assert (try texture_watch(c, .Appeared(bad), "Live.1", true, 17)) == .Err(.Unsupported)
+}

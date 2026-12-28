@@ -1,0 +1,169 @@
+namespace freemix.live_source
+
+// One video track, at most one sound track. The new MOV carries the
+// source's cadence and dimensions. No crops or frame-rate conversion.
+pub const HAP_MAX_FRAMES: u64 = 3600
+pub const HAP_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024
+
+@derive(Copy, Eq, Show)
+pub enum HapFormat { Auto, Hap, Alpha, Q }
+
+@derive(Copy, Eq, Show)
+pub enum HapPhase { Inspect, Encode, Verify, Publish }
+
+@derive(Copy, Eq, Show)
+pub struct HapProgress {
+    pub phase: HapPhase
+    pub frames: u64 = 0
+    pub total: u64 = 0
+    pub maximum_bytes: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum HapFault {
+    Path
+    Collision
+    SourceChanged
+    Probe
+    Unsupported
+    Timing
+    Alpha
+    Capacity
+    NoSpace { needed: u64 }
+    Tool
+    Encoder
+    Timeout
+    Cancelled
+    Verification
+    Storage
+    Cleanup
+}
+
+@derive(Eq, Show)
+pub struct HapImport {
+    pub path: str
+    pub format: HapFormat
+    pub frames: u64
+    pub maximum_bytes: u64
+    pub bytes: u64 = 0
+}
+
+priv struct HapTrack {
+    stream: freemix.codec.ProbeStream
+    frames: u64
+    tag: str
+    alpha: WebmAlpha
+    channels: u64 = 0
+    sample_rate: u64 = 0
+    pcm: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv struct HapPlan {
+    width: u64, height: u64, rate: freemix.types.FrameRate
+    format: HapFormat, alpha: WebmAlpha, frames: u64, channels: u64, sample_rate: u64
+    copy_video: bool
+    maximum_bytes: u64
+}
+
+priv fn hap_text(obj: std.json.Value, key: str) -> str {
+    if obj.get_view(key) is .Some(v) && v.as_str() is .Some(text) { return text }
+    ""
+}
+
+priv fn hap_webm_alpha(video: std.json.Value) -> WebmAlpha {
+    let .Some(tags) = video.get_view("tags") else { return .None }
+    if hap_text(tags, "alpha_mode") != "1" && hap_text(tags, "ALPHA_MODE") != "1" { return .None }
+    match hap_text(video, "codec_name") {
+        "vp8" => .Vp8, "vp9" => .Vp9, _ => .None,
+    }
+}
+
+// Only ffprobe's packet count and codec tag are extra. The ordinary
+// decoder's bounded probe parser checks the stream metadata.
+priv fn hap_track(bytes: [u8]) -> HapTrack fails { HapFault } {
+    let doc = std.json.Value.parse(std.text.from_utf8_lossy(bytes)) catch { _ => fail HapFault.Probe }
+    let report = freemix.codec.parse_probe_value(doc, 32) catch { _ => fail HapFault.Probe }
+    let streams = doc.get("streams") catch { _ => fail HapFault.Probe }
+    let found: Option<HapTrack> = .None
+    let channels = 0u64
+    let sample_rate = 0u64
+    let pcm = false
+    for i in 0..report.streams.len() {
+        let stream = report.streams[i]
+        if stream.kind == .Audio {
+            if channels != 0 { fail HapFault.Unsupported }
+            pcm = stream.codec_name == .Some("pcm_s24le")
+            channels = stream.channels ?? 0
+            sample_rate = stream.sample_rate ?? 0
+            if channels == 0 || channels > 8 || sample_rate < 8000 || sample_rate > 192000 { fail HapFault.Unsupported }
+        }
+        if stream.kind != .Video || stream.attached_picture { continue }
+        if found.is_some() { fail HapFault.Unsupported }
+        let row = streams.at(i) catch { _ => fail HapFault.Probe }
+        let frames = std.num.parse_u64(hap_text(row, "nb_read_packets")) catch { _ => fail HapFault.Timing }
+        found = .Some(HapTrack { stream: stream.clone(), frames, tag: hap_text(row, "codec_tag_string"), alpha: hap_webm_alpha(row) })
+    }
+    let .Some(track) = found else { fail HapFault.Unsupported }
+    track.pcm = pcm
+    track.channels = channels
+    track.sample_rate = sample_rate
+    move track
+}
+
+priv fn hap_rate(t: HapTrack) -> freemix.types.FrameRate fails { HapFault } {
+    let .Some(rate) = t.stream.frame_rate else { fail HapFault.Timing }
+    if rate.num > 100_000_000 || rate.den > 1_000_000 || rate.fps() < 1.0 || rate.fps() > 240.0 { fail HapFault.Timing }
+    if t.stream.r_frame_rate is .Some(text) && freemix.codec.parse_frame_rate(text) is .Some(nominal) && nominal != rate {
+        fail HapFault.Timing
+    }
+    if t.frames == 0 || t.frames > HAP_MAX_FRAMES { fail HapFault.Capacity }
+    rate
+}
+
+// FFmpeg's decoder name covers several incompatible HAP profiles. Require
+// both the profile tag and the decoded alpha channel to agree.
+priv fn hap_profile(t: HapTrack) -> Option<HapFormat> {
+    if t.stream.codec_name != .Some("hap") { return .None }
+    let .Some(pixel) = t.stream.pixel_format else { return .None }
+    let kind: HapFormat = match t.tag {
+        "Hap1" => .Hap, "Hap5" => .Alpha, "HapY" => .Q, _ => return .None,
+    }
+    if (kind == .Alpha) != freemix.codec.source_has_alpha(pixel) { return .None }
+    .Some(kind)
+}
+
+priv fn hap_kind(wanted: HapFormat, alpha: bool, native: Option<HapFormat>) -> HapFormat fails { HapFault } {
+    if wanted == .Auto { return native ?? (if alpha { .Alpha } else { .Hap }) }
+    if alpha && wanted != .Alpha { fail HapFault.Alpha }
+    wanted
+}
+
+priv fn hap_plan(t: HapTrack, wanted: HapFormat) -> HapPlan fails { HapFault } {
+    let stream = t.stream.clone()
+    let native = hap_profile(t)
+    if stream.codec_name == .Some("hap") && native.is_none() { fail HapFault.Unsupported }
+    // The fourth byte of these opaque texture decodes is padding. Validate
+    // the RGB channels under the same rules as other 8-bit sources.
+    if native.is_some() && stream.pixel_format == .Some("rgb0") { stream.pixel_format = .Some("rgb24") }
+    if stream.sample_aspect_ratio.is_none() || stream.sample_aspect_ratio == .Some("0:1") { stream.sample_aspect_ratio = .Some("1:1") }
+    let video = freemix.codec.validate_video_stream(freemix.codec.DEFAULT_LIMITS, stream) catch { _ => fail HapFault.Unsupported }
+    if video.width % 4 != 0 || video.height % 4 != 0 || video.height > 2160 { fail HapFault.Unsupported }
+    let rate = hap_rate(t)?
+    let format = hap_kind(wanted, t.alpha != .None || freemix.codec.source_has_alpha(video.pixel_format), native)?
+    // Fixed-size uncompressed texture blocks, a second of audio headroom
+    // for packet tails and space for sample tables and MOV headers.
+    let texture = video.width * video.height / if format == .Hap { 2u64 } else { 1u64 }
+    let audio = (t.frames * rate.den / rate.num + 2) * t.channels * t.sample_rate * 3
+    let maximum_bytes = t.frames * (texture + 1024) + audio + 1024 * 1024
+    if maximum_bytes > HAP_MAX_BYTES { fail HapFault.Capacity }
+    HapPlan { width: video.width, height: video.height, rate, format, alpha: t.alpha, frames: t.frames, channels: t.channels,
+        sample_rate: t.sample_rate, copy_video: native == .Some(format), maximum_bytes }
+}
+
+priv fn hap_matches(plan: HapPlan, result: HapTrack) -> bool {
+    hap_profile(result) == .Some(plan.format) && result.frames == plan.frames &&
+        result.stream.width == .Some(plan.width) && result.stream.height == .Some(plan.height) &&
+        (try hap_rate(result)) == .Ok(plan.rate) && result.channels == plan.channels &&
+        result.sample_rate == plan.sample_rate && (result.channels == 0 || result.pcm)
+}

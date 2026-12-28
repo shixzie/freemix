@@ -411,10 +411,10 @@ pub fn ControlCoalescer.offer(mut c: ControlCoalescer, port: str, event: Control
 
 /// Ends the tick and returns pending events in first-arrival order.
 pub fn ControlCoalescer.drain(mut c: ControlCoalescer) -> Vec<CoalescedControlEvent> {
-    c.mergeable = Map.new()
     c.telemetry.ticks += 1
-    let out = c.pending.clone()
-    c.pending = []
+    if c.pending.is_empty() { return [] }
+    c.mergeable = Map.new()
+    let out = std.mem.replace(mut c.pending, [])
     c.keys = []
     c.telemetry.drained += out.len()
     out

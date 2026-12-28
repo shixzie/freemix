@@ -91,6 +91,23 @@ test "device sound: a graph at another rate changes the count and not the tone o
     }
 }
 
+test "device sound: latency samples whole pipe frames once a second, including a frame split across reads" {
+    let meter = Meter {}
+    assert latency_due(mut meter, 0)
+    assert !latency_due(mut meter, 999_999_999)
+    assert latency_due(mut meter, 1_000_000_000)
+    assert !latency_due(mut meter, 1_000_000_001)
+    let p = Player { channels: 16 }
+    let fit = Fitter {}
+    p.add(Vec.filled(64 * 7 + 3, 0u8), mut fit)
+    assert p.frames() == 7
+    // The player holds seven frames of the graph, the pipe always 48 kHz.
+    assert playback_delay(p, 60, 2, 432, 44_100) == 480
+    assert playback_delay(p, 61, 2, 432, 44_100) == 481
+    assert playback_delay(p, 64 * 72 + 61, 2, 432, 44_100) == 553
+    assert playback_delay(p, 64 * 72, 3, 950, 96_000) == 552
+}
+
 priv fn gap_player(frames: u64) -> Player {
     let p = Player { channels: 1 }
     let fit = Fitter {}

@@ -3,11 +3,11 @@ namespace freemixd_main
 // Launch approvals for OMT. Only the command line can open a connection or a
 // listener: a project may hold an OMT-bound input or output, never its address.
 
-// Why no direct recording of OMT: MP4 has no entry for VMX, and the only free
+// Why no direct MP4 recording of OMT: MP4 has no entry for VMX, and the free
 // player of it, FFmpeg's `vmix` decoder, plays the stream from an AVI but
 // refuses interlaced pictures and drops transparency and the last two of 10
 // bits. tools/e2e/omt_container.sh measures that.
-pub const OMT_HELP: str = "  --omt-input ID=IP:PORT         receive one approved OMT source into a network input\n                                (repeat up to 8; needs --native-media; the project's own URL is not used).\n                                --record-iso ID=FILE records it, encoded anew: --record-direct\n                                does not store OMT's own compressed pictures\n  --omt-input ID=NAME@IP         the same, with the port taken from --omt-discovery\n  --omt-input-preview ID         ask that source for its small preview pictures\n  --omt-input-quality ID=low|medium|high\n  --omt-input-ptz ID=PORT        control that source's camera through its OMT connection: passes\n                                VISCA over IP on from 127.0.0.1:PORT, as for --ptz ID=127.0.0.1:PORT\n  --omt-output ID=IP:PORT        publish a project output, or `program`, on this address\n                                (repeat up to 24); ID may also be input-ID, guest-ID for a guest's\n                                return feed, or master or bus-A to bus-G for sound alone\n  --omt-guests IP:PORT           publish every input of --guest-voice, so that each guest is a source\n                                by itself: the first on this port, the others on those after it\n  --omt-output-name ID=NAME      its source name (default: Output ID)\n  --omt-output-mode ID=MODE      vmx (default), vmx-alpha with transparency, or vmx10, vmx10-alpha\n                                in 10 bits: compressed, which other OMT software needs. Without\n                                compression, which few receivers take: opaque or alpha in 8 bits,\n                                p216 or pa16 in 16. audio sends only sound\n  --omt-allow-peer IP            a machine that may receive; required unless listening on loopback\n  --omt-discovery IP:PORT        list and announce sources on this OMT discovery server\n  --omt-advertise                also announce outputs on the local network by DNS-SD\n"
+pub const OMT_HELP: str = "  --omt-input ID=IP:PORT         receive one approved OMT source into a network input\n                                (repeat up to 8; needs --native-media; the project's own URL is not used).\n                                --record-iso ID=FILE records it, encoded anew: --record-direct\n                                does not store OMT's own compressed pictures\n  --replay-vmx ID               keep full progressive VMX1 packets and matching 48 kHz FPA1\n                                directly in replay for this --omt-input and --allow-replay ID.\n                                Requires a matching timestamp per audio block and picture.\n                                Keep the assigned route on restart. No preview or RGBA fallback.\n  --omt-input ID=NAME@IP         the same, with the port taken from --omt-discovery\n  --omt-input-preview ID         ask that source for its small preview pictures\n  --omt-input-quality ID=low|medium|high\n  --omt-input-ptz ID=PORT        control that source's camera through its OMT connection: passes\n                                VISCA over IP on from 127.0.0.1:PORT, as for --ptz ID=127.0.0.1:PORT\n  --omt-output ID=IP:PORT        publish a project output, or `program`, on this address\n                                (repeat up to 24); ID may also be input-ID, guest-ID for a guest's\n                                return feed, or master or bus-A to bus-G for sound alone\n  --omt-guests IP:PORT           publish every input of --guest-voice, so that each guest is a source\n                                by itself: the first on this port, the others on those after it\n  --omt-output-name ID=NAME      its source name (default: Output ID)\n  --omt-output-mode ID=MODE      vmx (default), vmx-alpha with transparency, or vmx10, vmx10-alpha\n                                in 10 bits: compressed, which other OMT software needs. Without\n                                compression, which few receivers take: opaque or alpha in 8 bits,\n                                p216 or pa16 in 16. audio sends only sound\n  --omt-allow-peer IP            a machine that may receive; required unless listening on loopback\n  --omt-discovery IP:PORT        list and announce sources on this OMT discovery server\n  --omt-advertise                also announce outputs on the local network by DNS-SD\n"
 
 pub const OMT_MAX_ROUTES: u64 = 8
 pub const OMT_MAX_SOURCES: u64 = 24
@@ -28,6 +28,7 @@ pub struct OmtInputGrant {
     pub port: Option<u16>
     pub name: Option<str> = .None
     pub preview: bool = false
+    pub replay_vmx: bool = false
     pub quality: OmtQualityChoice = .Default
     /// The UDP port on this machine that its camera answers on.
     pub ptz: Option<u16> = .None
@@ -42,7 +43,7 @@ pub struct OmtOutputGrant {
     pub mode: OmtOutputMode = .Vmx
 }
 
-/// Nothing here may be persisted, advertised or repeated in an error.
+/// No addresses or names here may be persisted, advertised or repeated in an error.
 @derive(Eq)
 pub struct OmtLaunch {
     pub inputs: Vec<OmtInputGrant> = []
@@ -55,6 +56,7 @@ pub struct OmtLaunch {
 priv struct OmtWords {
     launch: OmtLaunch = OmtLaunch {}
     previews: Vec<u64> = []
+    replays: Vec<u64> = []
     qualities: Vec<(u64, OmtQualityChoice)> = []
     names: Vec<(u64, str)> = []
     modes: Vec<(u64, OmtOutputMode)> = []
@@ -67,7 +69,7 @@ priv fn omt_refuse(message: str) -> freemix.daemon_arguments.ArgError {
 
 priv fn is_omt_option(name: str) -> bool {
     match name {
-        "--omt-input" | "--omt-input-preview" | "--omt-input-quality" | "--omt-input-ptz" | "--omt-output" | "--omt-output-name"
+        "--replay-vmx" | "--omt-input" | "--omt-input-preview" | "--omt-input-quality" | "--omt-input-ptz" | "--omt-output" | "--omt-output-name"
             | "--omt-output-mode" | "--omt-guests" | "--omt-allow-peer" | "--omt-discovery" | "--omt-advertise" => true,
         _ => false,
     }
@@ -148,6 +150,7 @@ priv fn omt_word(mut w: OmtWords, name: str, value: str) fails { freemix.daemon_
             w.launch.inputs.push(move grant)
         }
         "--omt-input-preview" => w.previews.push(omt_number(name, value)?),
+        "--replay-vmx" => w.replays.push(omt_number(name, value)?),
         "--omt-input-quality" => {
             let (id, level) = omt_pair(name, value)?
             let quality: OmtQualityChoice = match level {
@@ -214,6 +217,7 @@ priv fn omt_settle(move words: OmtWords) -> OmtLaunch fails { freemix.daemon_arg
         for g in mut w.launch.inputs { if g.input == id { g.preview = true; known = true } }
         if !known { fail omt_refuse("--omt-input-preview has no matching --omt-input") }
     }
+    bind_omt_replay(mut w.launch, w.replays)?
     for (id, quality) in w.qualities {
         let known = false
         for g in mut w.launch.inputs { if g.input == id { g.quality = quality; known = true } }
@@ -317,6 +321,7 @@ pub fn check_omt_launch(l: OmtLaunch, native: Option<freemix.daemon_arguments.Da
     fails { MediaError } {
     if l.is_empty() { return }
     let .Some(config) = native else { fail MediaError { message: "OMT requires --native-media" } }
+    check_omt_replay(l, config) catch { e => fail MediaError { message: e.message.clone() } }
     for g in l.inputs {
         let id = freemix.types.InputId { value: g.input }
         let .Some(row) = p.input(id) else { fail input_error(id, "unknown OMT grant") }

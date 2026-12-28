@@ -48,6 +48,7 @@ priv service SuStage {
     fn tick(frame: u64)
     fn output(kind: str, state: str)
     fn view() -> freemix.automation.SurfaceView
+    fn visual() -> Option<freemix.types.LayerModulation>
     /// The mixer's Program sound for this frame, with `samples` on input 1 and nothing else.
     fn hear(samples: [f32]) -> Vec<f32>
     fn block_frames() -> u64
@@ -101,6 +102,9 @@ priv layer SuAuthority(core: freemix.control.ControlCore): freemix.ingress.Autho
     fn events_page(after_revision: u64, max_batches: u64) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
         freemix.control.control_events_page(state, after_revision, max_batches)
     }
+    fn visual_button(p: freemix.types.VisualParameter, revision: u64) -> Option<freemix.protocol.SceneEdit> {
+        state.with { core => surface_visual_edit(core, p, revision) }
+    }
     fn read_surface(targets: [freemix.automation.SurfaceFader]) -> freemix.automation.SurfaceView {
         state.with { core => surface_view(core, media, targets) }
     }
@@ -108,7 +112,11 @@ priv layer SuAuthority(core: freemix.control.ControlCore): freemix.ingress.Autho
     // A daemon without a replay worker.
     fn read_replay(events: bool) -> Option<freemix.automation.SurfaceReplayView> { .None }
     fn press_replay(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64) -> bool { false }
-    fn move_deck(caller: freemix.ingress.CallerContext, input: u64, motion: freemix.live_replay.ReplayMotion)
+    fn take_program(caller: freemix.ingress.CallerContext, id: str, input: freemix.types.InputId, expected: u64)
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        fail freemix.ingress.AuthorityError.Unavailable { detail: "no replay desk" }
+    }
+    fn move_deck(show: str, motion: freemix.automation.SurfaceDeckMotion)
         -> freemix.live_replay.ReplayMotionStart { .Refused }
     fn motion_result(ticket: u64) -> freemix.live_replay.ReplayMotionResult { .Refused }
     fn tick(frame: u64) { state.with { mut core => { let _ = freemix.control.tick_control(mut core, frame, frame * 33) } } }
@@ -119,6 +127,9 @@ priv layer SuAuthority(core: freemix.control.ControlCore): freemix.ingress.Autho
                 spec: freemix.live_sink.SinkSpec { target: .File { path: "/unused.mp4", container: .Mp4, wav: .None }, width: 16, height: 16, fps_num: 30, fps_den: 1 },
                 route: .Bus(.Program), recorder: kind == "recorder" })
         }
+    }
+    fn visual() -> Option<freemix.types.LayerModulation> {
+        state.with { core => freemix.engine.authority_show_view(core.engine).scenes[0].layers[0].modulation.clone() }
     }
     fn view() -> freemix.automation.SurfaceView {
         state.with { core => surface_view(core, media, [freemix.automation.SurfaceFader.Master, .Strip(freemix.types.InputId { value: 1 }), .Aux(1), .Bus(freemix.types.BusId { value: 999 })]) }
@@ -382,6 +393,34 @@ test "surface midi: a ride through the driver moves the mixer and its motor" {
                 assert MidiSim.sent() == [(2u32, [0xE1u8, 0, 0].to_vec())].to_vec()
                 ControlSurface.close()
                 assert !MidiSim.is_open()
+            }
+        }
+    }
+}
+
+test "visual cue: a MIDI press uses the current revision and the regular edit authority" {
+    let file = r#"{"version":1,"devices":[{"id":"desk","midi":"Desk","role":"graphics"}],"buttons":[{"device":"desk","control":"note.1.60","action":"visual.1.1.wash.0.750000"},{"device":"desk","control":"note.1.61","action":"visual.1.1.old.0.500000"}]}"#
+    let config = SurfaceConfig { layout: .Some(freemix.automation.parse_surface_plan(file)?), run: 13 }
+    let show = visual_test_show()
+    visual_test_edit(mut show, true, true, 0, .Master)
+    let settings = freemix.control.ControlConfig.demo()
+    let core = freemix.control.ControlCore.new(show, settings.project_template.clone(), settings)
+    let p = freemix.types.VisualParameter { scene: 1, layer: 1, key: "wash", index: 0, millionths: 750_000 }
+    assert surface_visual_edit(core, p, core.revision() + 1).is_none()
+    visual_test_edit(mut show, true, true, 750_000, .Master)
+    provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { OscNet, SuAuthority(core) } {
+            provide { SurfaceBook.Off, ControlSurface.Live(config) } {
+                let _ = ControlSurface.open()?
+                su_turn(1)
+                let before = SuStage.view().revision
+                SuMidi.play(b"\x90\x3C\x7F\x90\x3C\x7F")
+                su_turn(2)
+                assert SuStage.view().revision == before + 1 && SuStage.visual() == show.scenes[0].layers[0].modulation
+                SuMidi.play(b"\x90\x3D\x7F")
+                su_turn(3)
+                assert ControlSurface.report().input.refused == 1 && SuStage.view().revision == before + 1
+                ControlSurface.close()
             }
         }
     }

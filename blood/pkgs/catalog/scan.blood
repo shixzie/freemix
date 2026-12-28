@@ -11,10 +11,11 @@ namespace freemix.catalog
 //   (id, "English", "Español")   in Studio, with or without the first part
 //   let en = "English"        and right after it the same with `es`, also for
 //                             `en.push(...)`
+//   fixed_choice("value", "English") in Studio, only the title
 //   (tag, "English")          in a function of Studio that ends in _menus,
 //                             _buttons or _titles
-//   words("English")          and the like in Studio, see SCAN_WINDOW; without
-//                             Spanish unless another form has it
+//   words("English")          and the like in Studio, see SCAN_WINDOW and
+//                             the dictionaries studio_spanish and guide_short
 //   f(n, "{n} input", "{n} inputs", "{n} entrada", "{n} entradas")
 //                             where f names its parameters one/many/uno/varios
 //   t('English','Español')    in the script of a page
@@ -441,6 +442,92 @@ priv fn scan_words(text: str) -> bool {
 /// Where a scan stops being about words: no message has fewer.
 priv fn scan_wordless(parts: [CatalogPart]) -> bool { !(parts.any { p => !p.slot && scan_letters(catalog_escape(p.text)) }) }
 
+/// A window call can contain a complete bilingual call or even another
+/// window call. Mark the exact string tokens, not the text: an unrelated
+/// English label must not disappear because it is Spanish somewhere else.
+@derive(Copy, Eq)
+priv enum WindowText { Other, Plain, Short, Paired }
+
+priv struct WindowLabels {
+    uses: Vec<WindowText> = []
+    labels: Vec<(str, str, WindowText)> = []
+    plain: std.Map<str, str> = std.Map.new()
+    short: std.Map<str, str> = std.Map.new()
+}
+
+priv fn WindowLabels.pair(mut w: WindowLabels, first: u64, second: u64) {
+    if w.uses.is_empty() { return }
+    w.uses[first] = .Paired
+    w.uses[second] = .Paired
+}
+
+priv fn WindowLabels.note(mut w: WindowLabels, at: u64, short: bool) {
+    if w.uses[at] == .Paired || w.uses[at] == .Short { return }
+    w.uses[at] = if short { .Short } else { .Plain }
+}
+
+priv fn WindowLabels.keep(mut w: WindowLabels, t: [Token], path: str) {
+    for i in 0..w.uses.len() {
+        if w.uses[i] is .Plain | .Short { w.labels.push((t[i].text.clone(), "${path}:${t[i].line}", w.uses[i])) }
+    }
+}
+
+/// A caption may have its own short translation and a different spoken
+/// name. Consult only the two dictionaries the window uses, after all
+/// files have been read. Missing labels still get an untranslated entry.
+priv fn WindowLabels.finish(w: WindowLabels, mut out: Vec<CatalogMessage>) {
+    for (raw, place, kind) in w.labels {
+        let names: Vec<(str, str)> = []
+        let .Some(pattern) = scan_pattern(raw, mut names) else { continue }
+        for part in pattern.split(SCAN_JOIN) {
+            let en = part.trim()
+            let es = w.plain.get_cloned(en) ?? ""
+            if kind == .Short && w.short.get_cloned(en) is .Some(caption) { es = caption.clone() }
+            scan_push(mut out, "studio", en, es, place)
+        }
+    }
+}
+
+priv fn scan_call(mut out: Vec<CatalogMessage>, mut window: WindowLabels, surface: str, t: [Token], i: u64,
+    functions: [ScanFunction], place: str) {
+    let name = scan_last_name(t[i].text)
+    if surface == "studio" && name == "fixed_choice" {
+        let args = scan_arguments(t, i + 1)
+        if args.len() == 2 && args[1].1 == args[1].0 + 1 && t[args[1].0].kind == .Text {
+            window.note(args[1].0, true)
+        }
+        return
+    }
+    if surface == "studio" && SCAN_WINDOW.any({ n => n == name }) {
+        let short = name is "guide_label" | "push_button" | "check_box" | "heading" | "caption"
+        for at in scan_shown(t, i + 1) { window.note(at, short) }
+    }
+    for known in functions {
+        if scan_last_name(known.name) != name { continue }
+        let rows = scan_arguments(t, i + 1)
+        for n in known.pairs {
+            if n + 1 >= rows.len() || rows[n].1 - rows[n].0 != 1 || rows[n + 1].1 - rows[n + 1].0 != 1 { continue }
+            let (a, b) = (rows[n].0, rows[n + 1].0)
+            if t[a].kind == .Text && t[b].kind == .Text {
+                window.pair(a, b)
+                scan_add(mut out, surface, t[a].text, t[b].text, place)
+            }
+        }
+        for n in known.counts {
+            let texts: Vec<str> = []
+            for k in n..n + 4 { if k < rows.len() && rows[k].1 - rows[k].0 == 1 && t[rows[k].0].kind == .Text { texts.push(t[rows[k].0].text.clone()) } }
+            // Values beside the count have one name in all four texts.
+            if texts.len() != 4 { continue }
+            window.pair(rows[n].0, rows[n + 2].0)
+            window.pair(rows[n + 1].0, rows[n + 3].0)
+            let names: Vec<(str, str)> = []
+            for k in 0..texts.len() { texts[k] = scan_pattern(texts[k], mut names) ?? "" }
+            if !(texts.any { x => x.is_empty() }) { out.push(CatalogMessage { surface: surface.clone(), en: texts[0].clone(), es: texts[2].clone(), place: place.clone(), many: texts[1].clone(), varios: texts[3].clone() }) }
+        }
+        break
+    }
+}
+
 /// The messages of one surface. `files` are paths and their contents.
 pub fn scan_catalog(surface: str, files: [(str, str)]) -> Vec<CatalogMessage> {
     let out: Vec<CatalogMessage> = []
@@ -451,18 +538,26 @@ pub fn scan_catalog(surface: str, files: [(str, str)]) -> Vec<CatalogMessage> {
         scan_functions(tokens.view_of(), mut functions)
         sources.push(move tokens)
     }
+    let window = WindowLabels {}
     for f in 0..files.len {
         let t = sources[f].view_of()
+        if surface == "studio" { window.uses = Vec.filled(t.len, WindowText.Other) }
         let table = false
         let arms = false
         let labels = false
+        let dictionary = false
+        let captions = false
+        let buttons = false
         for i in 0..t.len {
             let place = "${files[f].0}:${t[i].line}"
             if t[i].kind == .Word {
                 if t[i].text == "fn" && i + 2 < t.len {
                     let name = t[i + 1].text.clone()
-                    table = name.ends_with("_phrases") || name.ends_with("_words") || name.ends_with("_texts")
-                    labels = surface == "studio" && (name.ends_with("_menus") || name.ends_with("_buttons") || name.ends_with("_titles"))
+                    dictionary = surface == "studio" && name == "studio_spanish"
+                    captions = surface == "studio" && name.starts_with("guide_") && name.ends_with("_short")
+                    buttons = name.ends_with("_buttons")
+                    table = dictionary || name.ends_with("_phrases") || name.ends_with("_words") || name.ends_with("_texts")
+                    labels = surface == "studio" && (name.ends_with("_menus") || buttons || name.ends_with("_titles"))
                     arms = scan_is(t, i + 2, "(") && i + 5 < t.len && t[i + 3].text == "english" && t[i + 5].text == "str" && scan_is(t, i + 6, ")")
                     continue
                 }
@@ -471,54 +566,46 @@ pub fn scan_catalog(surface: str, files: [(str, str)]) -> Vec<CatalogMessage> {
                 }
                 if scan_spanish(t[i].text) && scan_is(t, i + 1, "{") && i + 7 < t.len && t[i + 2].kind == .Text
                     && scan_is(t, i + 3, "}") && t[i + 4].text == "else" && scan_is(t, i + 5, "{") && t[i + 6].kind == .Text && scan_is(t, i + 7, "}") {
+                    window.pair(i + 6, i + 2)
                     scan_add(mut out, surface, t[i + 6].text, t[i + 2].text, place)
                     continue
                 }
                 if !scan_is(t, i + 1, "(") || (i > 0 && t[i - 1].text == "fn") { continue }
-                let name = scan_last_name(t[i].text)
-                if surface == "studio" && SCAN_WINDOW.any({ n => n == name }) { for at in scan_shown(t, i + 1) { scan_add(mut out, surface, t[at].text, "", place) } }
-                for known in functions {
-                    if scan_last_name(known.name) != name { continue }
-                    let rows = scan_arguments(t, i + 1)
-                    for n in known.pairs {
-                        if n + 1 >= rows.len() || rows[n].1 - rows[n].0 != 1 || rows[n + 1].1 - rows[n + 1].0 != 1 { continue }
-                        let (a, b) = (rows[n].0, rows[n + 1].0)
-                        if t[a].kind == .Text && t[b].kind == .Text { scan_add(mut out, surface, t[a].text, t[b].text, place) }
-                    }
-                    for n in known.counts {
-                        let texts: Vec<str> = []
-                        for k in n..n + 4 { if k < rows.len() && rows[k].1 - rows[k].0 == 1 && t[rows[k].0].kind == .Text { texts.push(t[rows[k].0].text.clone()) } }
-                        // Values beside the count have one name in all four texts.
-                        let names: Vec<(str, str)> = []
-                        for k in 0..texts.len() { texts[k] = scan_pattern(texts[k], mut names) ?? "" }
-                        if texts.len() == 4 && !(texts.any { x => x.is_empty() }) { out.push(CatalogMessage { surface: surface.clone(), en: texts[0].clone(), es: texts[2].clone(), place: place.clone(), many: texts[1].clone(), varios: texts[3].clone() }) }
-                    }
-                    break
-                }
+                scan_call(mut out, mut window, surface, t, i, functions.view_of(), place)
                 continue
             }
             if t[i].kind == .Raw && surface != "cli" && surface != "studio" {
                 for row in catalog_script_texts(t[i].text) { scan_push(mut out, surface, catalog_escape(row.0), catalog_escape(row.1), place) }
                 continue
             }
-            if surface == "studio" && scan_is(t, i, "(") && (i == 0 || t[i - 1].kind != .Word) {
-                for row in scan_tuple(t, i) { scan_add(mut out, surface, t[row.0].text, t[row.1].text, place) }
+            // A call may have type arguments. In picker<T>(root, label, tip)
+            // the adjacent texts are two English strings, never a translation.
+            if surface == "studio" && scan_is(t, i, "(") && (i == 0 || (t[i - 1].kind != .Word && !scan_is(t, i - 1, ">"))) {
+                for row in scan_tuple(t, i) {
+                    window.pair(row.0, row.1)
+                    scan_add(mut out, surface, t[row.0].text, t[row.1].text, place)
+                }
             }
             if t[i].kind != .Text { continue }
-            if labels && !t[i].text.contains(" / ") && scan_words(t[i].text) && !scan_is(t, i - 1, "=") && !scan_is(t, i + 1, "=") { scan_add(mut out, surface, t[i].text, "", place) }
+            if labels && !t[i].text.contains(" / ") && scan_words(t[i].text) && !scan_is(t, i - 1, "=") && !scan_is(t, i + 1, "=") { window.note(i, buttons) }
             if table && i > 0 && scan_is(t, i - 1, "(") && scan_is(t, i + 1, ",") && i + 3 < t.len && t[i + 2].kind == .Text && scan_is(t, i + 3, ")")
                 && (i < 2 || t[i - 2].kind != .Word) {
+                window.pair(i, i + 2)
+                if dictionary { let _ = window.plain.insert(t[i].text.clone(), t[i + 2].text.clone()) }
                 scan_add(mut out, surface, t[i].text, t[i + 2].text, place)
             } else if arms && scan_is(t, i + 1, "=>") && i + 2 < t.len && t[i + 2].kind == .Text {
                 let from = i
-                scan_add(mut out, surface, t[i].text, t[i + 2].text, place)
-                while from > 1 && scan_is(t, from - 1, "|") && t[from - 2].kind == .Text {
-                    from -= 2
+                loop {
+                    if captions { let _ = window.short.insert(t[from].text.clone(), t[i + 2].text.clone()) }
                     scan_add(mut out, surface, t[from].text, t[i + 2].text, place)
+                    if from < 2 || !scan_is(t, from - 1, "|") || t[from - 2].kind != .Text { break }
+                    from -= 2
                 }
             } else if surface == "studio" && scan_split(t[i].text) is .Some(both) { scan_add(mut out, surface, both.0, both.1, place) }
         }
+        window.keep(t, files[f].0)
     }
+    window.finish(mut out)
     out
 }
 

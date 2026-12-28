@@ -42,6 +42,17 @@ priv fn camera_status_title(s: DeckSession, c: freemix.protocol.PtzDeskCamera) -
     out
 }
 
+priv fn stick_title(stick: CameraStick, driving: bool) -> str {
+    if stick.interrupted { return "Joystick off. Check the camera and controller, then enable again." }
+    if stick.target.is_none() { return "Choose a camera and speed, then enable one connected dual-stick controller." }
+    if driving { return "Moving. Center the sticks or release the shoulder button to stop." }
+    match stick.phase {
+        .Center => "Center both sticks and release the left shoulder button.",
+        .Ready => "Hold the left shoulder button with both sticks centered.",
+        .Armed => "Move a stick for up to 300 ms. Center it or release to stop.",
+    }
+}
+
 priv fn camera_words() -> Vec<(str, str)> {
     [
         ("FreeMix Studio • PTZ cameras", "FreeMix Studio • Cámaras PTZ"),
@@ -60,6 +71,15 @@ priv fn camera_words() -> Vec<(str, str)> {
         ("Recall preset", "Ir a preajuste"),
         ("Return to mark", "Volver a la marca"),
         ("Remember here", "Marcar posición"),
+        ("Enable joystick", "Activar mando"),
+        ("Disable joystick", "Desactivar mando"),
+        ("Left stick pans and tilts. Right stick up zooms in, right focuses farther away.", "Palanca izquierda para girar e inclinar. Derecha arriba acerca, a la derecha enfoca lejos."),
+        ("Joystick off. Check the camera and controller, then enable again.", "Mando desactivado. Comprueba la cámara y el mando y vuelve a activarlo."),
+        ("Choose a camera and speed, then enable one connected dual-stick controller.", "Elige cámara y velocidad. Conecta un solo mando con dos palancas y actívalo."),
+        ("Moving. Center the sticks or release the shoulder button to stop.", "En movimiento. Centra las palancas o suelta el botón superior para parar."),
+        ("Center both sticks and release the left shoulder button.", "Centra ambas palancas y suelta el botón superior izquierdo."),
+        ("Hold the left shoulder button with both sticks centered.", "Con ambas palancas centradas, mantén pulsado el botón superior izquierdo."),
+        ("Move a stick for up to 300 ms. Center it or release to stop.", "Mueve una palanca hasta 300 ms. Céntrala o suelta el botón para parar."),
         ("Camera", "Cámara"),
         ("Camera preset", "Preajuste de cámara"),
         ("Speed", "Velocidad"),

@@ -1,0 +1,198 @@
+namespace freemix_studio_main
+
+// One scripted controller and the authenticated in-memory camera session.
+priv service StickFixture {
+    fn available(found: bool)
+    fn latest(value: Option<freemix.devices.GamepadSample>)
+    fn selected() -> bool
+    fn attempts() -> u64
+}
+
+@derive(Copy)
+priv struct StickScript {
+    found: bool = true
+    selected: bool = false
+    attempts: u64 = 0
+    value: Option<freemix.devices.GamepadSample> = .None
+}
+
+priv layer SimulatedStick: freemix.devices.Gamepad, StickFixture {
+    let script: std.sync.Mutex<StickScript> = std.sync.Mutex.new(StickScript {})
+    fn available(found: bool) { script.with { mut p => p.found = found } }
+    fn latest(value: Option<freemix.devices.GamepadSample>) { script.with { mut p => p.value = value } }
+    fn selected() -> bool { script.with { p => p.selected } }
+    fn attempts() -> u64 { script.with { p => p.attempts } }
+    fn select_one() -> bool {
+        script.with { mut p =>
+            p.attempts += 1
+            p.selected = p.found
+            p.selected
+        }
+    }
+    fn sample() -> Option<freemix.devices.GamepadSample> { script.with { p => if p.selected { p.value } else { .None } } }
+    fn clear() { script.with { mut p => p.selected = false } }
+}
+
+priv fn stick_sample(held: bool, x: f64 = 0.0) -> freemix.devices.GamepadSample {
+    freemix.devices.GamepadSample { shoulder: held, left_x: x }
+}
+
+priv fn stick_value(mut stick: CameraStick, mut s: DeckSession, now: u64, value: freemix.devices.GamepadSample)
+    needs { StickFixture, freemix.devices.Gamepad, freemix.client.ClientTransport } {
+    StickFixture.latest(.Some(value))
+    stick_turn(mut stick, mut s, 2, 500, true, false, now)
+}
+
+priv fn stick_start(mut s: DeckSession) -> CameraStick
+    needs { StickFixture, freemix.devices.Gamepad, freemix.client.ClientTransport } {
+    let stick = CameraStick {}
+    stick_turn(mut stick, mut s, 2, 500, true, true, 4)
+    stick_value(mut stick, mut s, 14, stick_sample(false, 0.05))
+    stick_value(mut stick, mut s, 24, stick_sample(true))
+    stick
+}
+
+test "PTZ joystick: focus, role, a fresh camera and explicit selection precede any controller access" {
+    provide { SimulatedStick, freemix.client.ClientTransport.Memory } {
+        let stick = CameraStick {}
+        let s = camera_session(.Viewer)?
+        stick_turn(mut stick, mut s, 2, 500, true, true, 4)
+        s.close()
+        s = camera_session(.Operator)?
+        stick_turn(mut stick, mut s, 2, 500, true, false, 5)
+        stick_turn(mut stick, mut s, 2, 500, false, true, 6)
+        stick_turn(mut stick, mut s, 3, 500, true, true, 7)
+        stick_turn(mut stick, mut s, 2, 500, true, true, 800)
+        assert StickFixture.attempts() == 0 && stick.target.is_none() && td_sent()?.is_empty()
+        StickFixture.available(false)
+        stick_turn(mut stick, mut s, 2, 500, true, true, 8)
+        StickFixture.available(true)
+        stick_turn(mut stick, mut s, 2, 500, true, false, 9)
+        assert StickFixture.attempts() == 1 && !StickFixture.selected() && stick.interrupted
+        s.close()
+    }
+}
+
+test "PTZ joystick: connecting held, drifting, pressing off center and holding through expiry never move the camera again" {
+    provide { SimulatedStick, freemix.client.ClientTransport.Memory } {
+        let s = camera_session(.Operator)?
+        let stick = CameraStick {}
+        stick_turn(mut stick, mut s, 2, 500, true, true, 4)
+        stick_value(mut stick, mut s, 14, stick_sample(true, 1.0))
+        stick_value(mut stick, mut s, 24, stick_sample(true))
+        stick_value(mut stick, mut s, 34, stick_sample(true, 1.0))
+        stick_value(mut stick, mut s, 44, stick_sample(false, -0.1))
+        assert stick.phase == .Ready
+        stick_value(mut stick, mut s, 54, stick_sample(true, 1.0))
+        stick_value(mut stick, mut s, 64, stick_sample(true, 1.0))
+        assert td_sent()?.is_empty() && stick.phase == .Center
+        stick_value(mut stick, mut s, 74, stick_sample(false))
+        stick_value(mut stick, mut s, 84, stick_sample(true, 0.15))
+        stick_value(mut stick, mut s, 94, stick_sample(true, 1.0))
+        for now in [194u64, 294u64, 394u64] {
+            camera_guard(mut s, true, false, now)
+            stick_value(mut stick, mut s, now, stick_sample(true, 1.0))
+        }
+        let lines = td_sent()?
+        assert lines.len() == 2 && lines[0] is .PtzControlRequest(a) && a.command is .Drive { hold_ms: 300, .. }
+        assert lines[1] is .PtzControlRequest(b) && b.command == .Stop { input: deck_wire(2) }
+        assert stick.phase == .Center && s.ptz.motion.is_none()
+        s.close()
+    }
+}
+
+test "PTZ joystick: all four signed axes use the speed menu, current target and normal deadline" {
+    provide { SimulatedStick, freemix.client.ClientTransport.Memory } {
+        let s = camera_session(.Operator)?
+        let stick = stick_start(mut s)
+        assert stick.phase == .Armed
+        let sample = freemix.devices.GamepadSample { left_x: 1.0, left_y: -1.0, right_x: -0.6, right_y: 0.6, shoulder: true }
+        stick_value(mut stick, mut s, 34, sample)
+        stick_value(mut stick, mut s, 44, sample)
+        stick_value(mut stick, mut s, 54, stick_sample(false))
+        let lines = td_sent()?
+        assert lines.len() == 2
+        let .PtzControlRequest(drive) = lines[0] else { return assert false }
+        let target = camera_fixture("test").cameras[0].target(11)
+        assert drive.expected_revision == .Some(5) && drive.deadline_ms == .Some(9_181)
+        assert drive.command == .Drive { target, serial: 5, pan: 500, tilt: -500, zoom: 126, focus: -126, hold_ms: 300 }
+        assert lines[1] is .PtzControlRequest(stop) && stop.deadline_ms.is_none() && stop.command == .Stop { input: deck_wire(2) }
+        assert stick_speeds(sample, 10_000)[0] == freemix.protocol.PTZ_FULL_SPEED
+        s.close()
+    }
+}
+
+test "PTZ joystick: Escape disarms before motion and losing a controller never cancels an arrow gesture" {
+    provide { SimulatedStick, freemix.client.ClientTransport.Memory } {
+        let s = camera_session(.Operator)?
+        let stick = stick_start(mut s)
+        stick_cancel(mut stick, mut s, 2, 30)
+        stick_value(mut stick, mut s, 40, stick_sample(true, 1.0))
+        assert stick.target.is_none() && !StickFixture.selected()
+        let sent = td_sent()?
+        assert sent.len() == 1 && sent[0] is .PtzControlRequest(stop) && stop.command == .Stop { input: deck_wire(2) }
+        s.close()
+        s = camera_session(.Operator)?
+        stick = stick_start(mut s)
+        camera_press(mut s, camera_nudge(2, 0, 100), .Arrow(123), 31)
+        StickFixture.latest(.None)
+        stick_turn(mut stick, mut s, 2, 500, true, false, 41)
+        assert s.ptz.motion is .Some(m) && m.gesture == .Arrow(123) && td_sent()?.len() == 1
+        assert stick.target.is_none() && !StickFixture.selected()
+        s.close()
+        assert td_sent()?.len() == 1
+    }
+}
+
+test "PTZ joystick: a stop requires a fresh center and shoulder press, and a new run disables the controller" {
+    provide { SimulatedStick, freemix.client.ClientTransport.Memory } {
+        let s = camera_session(.Operator)?
+        let stick = stick_start(mut s)
+        let page = camera_fixture("stop")
+        page.cameras[0].epoch += 1
+        s.ptz.page = .Some(page.clone())
+        stick_value(mut stick, mut s, 34, stick_sample(true, 1.0))
+        stick_value(mut stick, mut s, 44, stick_sample(true))
+        stick_value(mut stick, mut s, 54, stick_sample(true, 1.0))
+        assert stick.phase == .Center && StickFixture.selected() && td_sent()?.is_empty()
+        stick_value(mut stick, mut s, 64, stick_sample(false))
+        stick_value(mut stick, mut s, 74, stick_sample(true))
+        assert stick.phase == .Armed
+        page.run += 1
+        s.ptz.page = .Some(move page)
+        stick_value(mut stick, mut s, 84, stick_sample(true, 1.0))
+        assert stick.interrupted && !StickFixture.selected() && td_sent()?.is_empty()
+        s.close()
+    }
+}
+
+test "PTZ joystick: release, reversal, disconnect, loss of focus, stall or retarget stops the original grant" {
+    provide { SimulatedStick, freemix.client.ClientTransport.Memory } {
+        for cause in 0..10 {
+            let s = camera_session(.Operator)?
+            let stick = stick_start(mut s)
+            stick_value(mut stick, mut s, 34, stick_sample(true, 0.9))
+            assert s.ptz.motion.is_some()
+            match cause {
+                0 => StickFixture.latest(.Some(stick_sample(true))),
+                1 => StickFixture.latest(.Some(stick_sample(true, -0.9))),
+                2 => StickFixture.latest(.None),
+                3 => StickFixture.latest(.Some(stick_sample(true, 1.1))),
+                4 => {
+                    let page = camera_fixture("new")
+                    page.cameras[0].generation += 1
+                    s.ptz.page = .Some(move page)
+                }
+                5 => s.ptz.beat = .None,
+                _ => (),
+            }
+            stick_turn(mut stick, mut s, if cause == 6 { 3 } else { 2 }, 500, cause != 7, cause == 8, if cause == 9 { 185 } else { 44 })
+            assert s.ptz.motion.is_none()
+            if cause >= 2 { assert !StickFixture.selected() && stick.target.is_none() }
+            let sent = td_sent()?
+            assert sent.len() == 2 && sent[1] is .PtzControlRequest(stop) && stop.command == .Stop { input: deck_wire(2) }
+            stick_off(mut stick, mut s, 200)
+            s.close()
+        }
+    }
+}

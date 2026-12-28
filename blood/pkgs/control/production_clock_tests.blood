@@ -10,6 +10,8 @@ priv fn pj_run(mut show: freemix.engine.ShowState, command: freemix.protocol.Clo
     let done = match clock_desk_plan(command, show) {
         .Err(why) => return why.issue.clone(),
         .Ok(.Operate { name, operation }) => freemix.engine.apply_production_clock(mut show, name, operation, mut events),
+        .Ok(.Beat { action }) => freemix.engine.control_beat(mut show, action, 1, 0, mut events),
+        .Ok(.PlayGrid { action }) => freemix.engine.control_grid(mut show, action, mut events),
         .Ok(.Edit { edit }) => freemix.engine.edit_production_clock(mut show, edit, mut events),
         .Ok(.Zones { .. }) => return "zones",
     }

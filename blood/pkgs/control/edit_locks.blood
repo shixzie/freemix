@@ -1,0 +1,17 @@
+namespace freemix.control
+
+priv fn edit_lock_plan(scope: freemix.protocol.EditLockScope, locked: bool) -> Result<ControlCommandPlan, ControlRefusal> {
+    let target: freemix.engine.EditLockScope = match scope {
+        .Project => .Project,
+        .Input(id) => .Input(wire_input(id)?),
+    }
+    .Ok(ControlCommandPlan { commands: [freemix.engine.EngineCommand.SetEditLock { scope: target, locked }] })
+}
+
+// A reconnecting desk receives exactly the summary in a new snapshot, even
+// after inputs have been reordered or a project and an input are both locked.
+priv fn edit_locks_from_show(show: freemix.engine.ShowState) -> freemix.protocol.EditLockStatus {
+    let locked: Vec<freemix.types.InputId> = []
+    for input in show.inputs { if input.locked { locked.push(input.id) } }
+    freemix.protocol.EditLockStatus { project: show.project_locked, inputs: sorted_wire_ids_ascending(locked) }
+}

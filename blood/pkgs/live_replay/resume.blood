@@ -27,6 +27,8 @@ priv struct SavedDeck {
     permille: i64
     playlist: Vec<ReplayPlaylistItem>
     playlist_index: Option<u64>
+    /// The playlist itself is already in the library. Rebuild its window from the cue.
+    @std.Json(omit_empty: true) playlist_bin: Option<u32> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -60,7 +62,9 @@ priv fn saved_deck(c: freemix.replay.ReplayChannel, p: ReplayPlayer) -> SavedDec
         resample: c.audio.variable_speed == .Resample
         pitch: if c.audio.variable_speed == .PitchCorrect { .Some(true) } else { .None }
         gain_milli_db: c.audio.gain_milli_db, cue, recall: p.recall
-        live: p.live, permille: p.permille, playlist: p.playlist.clone(), playlist_index: p.playlist_index
+        live: p.live, permille: p.permille, playlist_bin: p.playlist_bin
+        playlist: if p.playlist_bin.is_some() { [] } else { p.playlist.clone() }
+        playlist_index: if p.playlist_bin.is_some() { .None } else { p.playlist_index }
     }
 }
 
@@ -92,6 +96,11 @@ priv fn good_deck(d: SavedDeck) -> bool {
     if d.sound is .Camera { id } { if id == 0 { return false } }
     if !good_place(d.cue) || !good_place(d.recall) || !is_replay_speed(d.permille) { return false }
     if d.live && d.cue is .Some(_) { return false }
+    good_saved_playlist(d)
+}
+
+priv fn good_saved_playlist(d: SavedDeck) -> bool {
+    if d.playlist_bin is .Some(bin) { return bin > 0 && d.playlist.is_empty() && d.playlist_index.is_none() }
     if d.playlist.len() > REPLAY_MAX_PLAYLIST { return false }
     for x in d.playlist {
         if !good_event(x.event) || !is_replay_speed(x.permille) { return false }
@@ -199,7 +208,12 @@ priv fn resume_deck(mut w: Worker, deck: freemix.replay.ReplayChannelId, d: Save
         freemix.replay.ReplayChannel.pause(mut c)
     }
     // `ended` starts over, because it can make Program return by itself.
-    let p = ReplayPlayer { permille: d.permille, live: d.live, recall: place_now(w, d.recall, mut lost) }
+    let p = ReplayPlayer { permille: d.permille, live: d.live, recall: place_now(w, d.recall, mut lost), playlist_bin: d.playlist_bin }
+    if d.playlist_bin.is_some() {
+        let at = player_event(c, p)
+        refresh_bin(w.store.state.events, mut p, at)
+        if p.playlist_bin.is_none() { lost += 1 }
+    }
     for i in 0..d.playlist.len() {
         let x = d.playlist[i]
         if freemix.replay.EventDatabase.event(w.store.state.events, x.event) is .None {

@@ -112,8 +112,8 @@ test "analysis: maximum block drives modulation with all four windows including 
     let tone = isolated_tone(4500.0, 1024, 1.0)
     for i in 0..tone.len() { pcm[i] = tone[i] }
     a.analyse(0, pcm)?
-    let bank = Modulator.new([Modulation { target: "x", source: .Level },
-        Modulation { target: "y", source: .Band { index: 5 } }])?
+    let bank = Modulator.new([freemix.types.Modulation { target: "x", source: .Level },
+        freemix.types.Modulation { target: "y", source: .Band { index: 5 } }])?
     let clock = freemix.tempo.Clock.new(120_000, freemix.tempo.Meter {}, 0)?
     bank.sample(clock, 0, a.reading().sound)
     assert bank.added == [353_553i64, 353_553].to_vec()

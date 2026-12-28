@@ -36,13 +36,10 @@ priv fn band_samples(work: SampleWork, line: u64, row: u64, mut band: [f32]) -> 
     match work {
         .Matte { from, key, alpha, clips, light } => {
             let stride = from.width * 4
-            let scratch: Vec<f32> = if light is .Some(_) { Vec.filled(stride, 0.0f32) } else { [] }
             for n in 0..band.len() / line {
                 let own = from.data[(row + n) * stride..(row + n + 1) * stride]
-                if light is .Some(signal) {
-                    for i in 0..stride { scratch[i] = own[i] }
-                    signal.encode_row(mut scratch)
-                    freemix.compositor.float_matte_line(scratch, key, alpha, clips, mut band[n * line..(n + 1) * line])
+                if light is .Some(signal) && !alpha {
+                    signal_matte(own, signal, key, clips, mut band[n * line..(n + 1) * line])
                 } else { freemix.compositor.float_matte_line(own, key, alpha, clips, mut band[n * line..(n + 1) * line]) }
             }
         }
@@ -55,17 +52,33 @@ priv fn band_samples(work: SampleWork, line: u64, row: u64, mut band: [f32]) -> 
     true
 }
 
+/// Convert the other picture's colour without touching it. The block is
+/// a multiple of the signal and key vector widths, so tails never move.
+@budget(max_heap_allocs: 0)
+priv fn signal_matte(
+    row: [f32], signal: freemix.color.FloatSignal, key: freemix.compositor.KeySpec,
+    clips: freemix.compositor.MatteRefinement, mut out: [f32],
+) {
+    let tmp: [f32; 256] = [0.0f32; 256]
+    let x = 0u64
+    while x < out.len() {
+        let n = std.num.min(out.len() - x, tmp.len() / 4)
+        for i in 0..n * 4 { tmp[i] = row[x * 4 + i] }
+        signal.encode_row(mut tmp[0..n * 4])
+        freemix.compositor.float_matte_line(tmp[0..n * 4], key, false, clips, mut out[x..x + n])
+        x += n
+    }
+}
+
 /// `matte` and `cover` hold a sample a pixel, or nothing at all.
 priv fn look_rows(look: LookPass, matte: Vec<f32>, cover: Vec<f32>, width: u64, row: u64, mut band: [f32]) {
     let stride = width * 4
-    let own: Vec<f32> = if look.key is .Some(_) { Vec.filled(width, 0.0f32) } else { [] }
     for n in 0..band.len() / stride {
         let y = row + n
         let (from, to) = (n * stride, (n + 1) * stride)
         if look.from_light { look.signal.encode_row(mut band[from..to]) }
         if look.key is .Some(key) {
-            freemix.compositor.float_matte_line(band[from..to], key, false, look.refinement, mut own)
-            freemix.compositor.apply_float_matte_line(mut band[from..to], own, look.spill, look.refinement, look.mask, y)
+            freemix.compositor.apply_float_key_line(mut band[from..to], key, look.refinement, look.mask, y)
         } else if !matte.is_empty() {
             freemix.compositor.apply_float_matte_line(mut band[from..to], matte[y * width..(y + 1) * width], look.spill, look.refinement, look.mask, y)
         } else if look.mask is .Some(_) { freemix.compositor.float_mask_line(look.mask, y, mut band[from..to]) }

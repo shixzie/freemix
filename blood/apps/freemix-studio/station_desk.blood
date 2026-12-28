@@ -17,6 +17,7 @@ priv const ST_BUNDLE: i64 = 3507
 priv const ST_ADDRESSES: i64 = 3508
 priv const ST_EARLIER: i64 = 3509
 priv const ST_LATER: i64 = 3510
+priv const ST_NOTIFY: i64 = 3511
 priv const ST_LAST: i64 = 3599
 
 priv const STATION_JOB_ROOM: u64 = 8
@@ -26,7 +27,7 @@ priv const STATION_COMMAND_MS: u64 = 8_000
 priv const STATION_POLL_MS: u64 = 500
 priv const STATION_FETCH_MS: u64 = 60_000
 
-/// None: Refresh, the address switch, or no control of this page.
+/// None: a local switch, Refresh, or no control of this page.
 priv fn station_act(tag: i64) -> Option<freemix.ui.StationAct> {
     .Some(match tag {
         ST_SAVE => .Save, ST_TOGGLE => .Toggle, ST_RESET => .Reset, ST_ACK => .Acknowledge, ST_TEST => .Test, ST_BUNDLE => .Bundle,
@@ -49,19 +50,21 @@ priv fn station_words(tag: i64) -> (freemix.ui.GuideText, freemix.ui.GuideText) 
         ST_ADDRESSES => (freemix.ui.guide_text("Keep network addresses", "Conservar direcciones de red"), freemix.ui.guide_text("Leaves IP addresses in the next bundle. They are removed otherwise.", "Deja las direcciones IP en el próximo paquete. Si no, se quitan.")),
         ST_EARLIER => (freemix.ui.guide_text("Earlier counters", "Contadores anteriores"), freemix.ui.guide_text("Shows the counters before these.", "Muestra los contadores anteriores.")),
         ST_LATER => (freemix.ui.guide_text("More counters", "Más contadores"), freemix.ui.guide_text("Shows the counters after these.", "Muestra los contadores siguientes.")),
+        ST_NOTIFY => (freemix.ui.guide_text("Mac notifications", "Avisos del Mac"),
+            freemix.ui.guide_text("Show or hide new alerts until Studio closes. macOS may ask permission. Only the rule and severity appear.", "Muestra u oculta alertas nuevas hasta que cierres Studio. macOS puede pedir permiso. Solo aparecen la regla y la gravedad.")),
         _ => (freemix.ui.guide_text("Refresh statistics", "Leer estadísticas"), freemix.ui.guide_text("Reads the counters and alerts again.", "Vuelve a leer los contadores y las alertas.")),
     }
 }
 
-priv const STATION_IDS: [(str, i64); 10] = [("station.refresh", ST_REFRESH), ("station.save", ST_SAVE), ("station.toggle", ST_TOGGLE), ("station.reset", ST_RESET),
+priv const STATION_IDS: [(str, i64); 11] = [("station.refresh", ST_REFRESH), ("station.save", ST_SAVE), ("station.toggle", ST_TOGGLE), ("station.reset", ST_RESET),
     ("station.seen", ST_ACK), ("station.test", ST_TEST), ("station.bundle", ST_BUNDLE), ("station.addresses", ST_ADDRESSES),
-    ("station.earlier", ST_EARLIER), ("station.later", ST_LATER)]
+    ("station.earlier", ST_EARLIER), ("station.later", ST_LATER), ("station.notifications", ST_NOTIFY)]
 priv const GUIDE_STATION_FIELDS: [str; 6] = ["station.alert", "station.trigger", "station.clear", "station.hold", "station.severity", "station.path"]
 
 priv fn station_guides(mut o: Vec<GuideEntry>) {
     for row in STATION_IDS {
         let (title, help) = station_words(row.1)
-        let need: GuideNeed = if row.1 is ST_REFRESH | ST_ADDRESSES | ST_EARLIER | ST_LATER { .Open } else { .Take }
+        let need: GuideNeed = if row.1 is ST_REFRESH | ST_ADDRESSES | ST_EARLIER | ST_LATER | ST_NOTIFY { .Open } else { .Take }
         guide_add(mut o, row.0, row.1, 1, need, title.en, title.es, help.en, help.es)
     }
 }
@@ -82,14 +85,18 @@ priv fn station_menu() -> Vec<MenuRow> {
 
 /// Why a control of the page is off, for the window's Help.
 priv fn guide_station_reason(m: StationMount, tag: i64) -> str {
+    if tag == ST_NOTIFY { return guide_joined(station_notice_blocked(m)) }
     guide_joined(if station_act(tag) is .Some(act) { freemix.ui.station_off(m.state, m.data, act) } else { freemix.ui.station_blocked(m.state, m.data) })
 }
 
 // ---- The session ---------------------------------------------------------
 
+// The Designer alone needs only counters. Local notifications need only alerts.
+@derive(Copy, Eq, Show)
+priv enum StationRead { Hidden, Scenes, Alerts, Full }
+
 priv enum StationJob {
-    /// Whether the page is on screen.
-    Show { visible: bool }
+    Show(StationRead)
     Refresh
     /// `epoch` is that of the picture the operation was made on.
     Send { epoch: u64, operation: freemix.ui.StationOperation }
@@ -97,7 +104,12 @@ priv enum StationJob {
 
 priv struct StationAnswer { token: u64, outcome: freemix.ui.StationOutcome }
 
-priv struct StationFrame { data: freemix.ui.StationData, answers: Vec<StationAnswer> = [] }
+priv struct StationFrame {
+    data: freemix.ui.StationData
+    alert_at: u64 = 0
+    answers: Vec<StationAnswer> = []
+    scenes: Option<SceneStorage> = .None
+}
 
 priv struct StationSent { token: u64, id: str, until_ms: u64 }
 
@@ -118,7 +130,7 @@ priv struct StationLink {
     epoch: u64 = 1
     role: Option<freemix.protocol.Role> = .None
     problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
-    wanted: bool = false
+    wanted: StationRead = .Hidden
     hidden_at: u64 = 0
     stopped: bool = false
     attempts: u64 = 0
@@ -128,7 +140,10 @@ priv struct StationLink {
     server: Option<freemix.protocol.ServerIdentity> = .None
     serial: u64 = 0
     page: Option<freemix.protocol.StatisticsPage> = .None
+    scenes: Option<SceneStorage> = .None
     alerts: Option<freemix.protocol.AlertPage> = .None
+    alert_at: u64 = 0
+    health_sequence: u64 = 0
     bundle: freemix.ui.StationBundle = .Idle
     fetch: Option<StationFetch> = .None
     ask: Option<(str, u64)> = .None
@@ -172,7 +187,10 @@ priv fn station_link_offline(mut s: StationLink, en: str, es: str, now_ms: u64, 
     s.role = .None
     s.server = .None
     s.page = .None
+    s.scenes = .None
     s.alerts = .None
+    s.alert_at = 0
+    s.health_sequence = 0
     s.ask = .None
     s.sent = .None
     s.answers = []
@@ -213,7 +231,7 @@ priv fn station_request(id: str, action: freemix.protocol.StatisticsAction) -> O
 /// Advances the session without waiting. Call it every few milliseconds.
 priv fn station_link_step(mut s: StationLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport, std.sys.Fs } {
     if s.phase == .Idle {
-        if !s.wanted || s.stopped || now_ms < s.retry_at { return }
+        if s.wanted == .Hidden || s.stopped || now_ms < s.retry_at { return }
         station_link_greet(mut s, target, now_ms)
     }
     for _ in 0..PLUGIN_LINK_LINES {
@@ -240,7 +258,13 @@ priv fn station_link_step(mut s: StationLink, target: DeckTarget, now_ms: u64) n
     if s.sent is .Some(sent) && now_ms >= sent.until_ms { station_link_settle(mut s, .Unknown) }
     station_link_fetch(mut s, now_ms)
     if s.phase != .Live || s.sent.is_some() || s.fetch.is_some() { return }
-    if !s.wanted {
+    station_link_poll(mut s, now_ms)
+}
+
+/// Idle links stop polling. A notification listener receives health pushes,
+/// with one read on reconnect or after a gap to recover dropped messages.
+priv fn station_link_poll(mut s: StationLink, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.wanted == .Hidden {
         if now_ms.saturating_sub(s.hidden_at) >= PLUGIN_LINK_HIDDEN_MS {
             station_link_offline(mut s, "", "", now_ms)
             s.attempts = 0
@@ -250,11 +274,13 @@ priv fn station_link_step(mut s: StationLink, target: DeckTarget, now_ms: u64) n
     }
     if s.ask is .Some(ask) && now_ms.saturating_sub(ask.1) < PLUGIN_LINK_ASK_MS { return }
     if now_ms < s.poll_at { return }
+    if s.wanted == .Alerts && s.alerts.is_some() && now_ms.saturating_sub(s.alert_at) < ST_NOTICE_GAP_MS { return }
     s.serial += 1
     let id = "${s.nonce}-station-read-${s.serial}"
-    let .Some(line) = station_request(id, if s.serial % 2 == 1 { .Alerts } else { .Read }) else { return }
+    let alerts = s.wanted == .Alerts || (s.wanted == .Full && s.serial % 2 == 1)
+    let .Some(line) = station_request(id, if alerts { .Alerts } else { .Read }) else { return }
     s.ask = .Some((id, now_ms))
-    s.poll_at = now_ms.saturating_add(STATION_POLL_MS)
+    s.poll_at = now_ms.saturating_add(if s.wanted == .Full { STATION_POLL_MS } else { 2 * STATION_POLL_MS })
     if !station_link_write(s, line) { station_link_lost(mut s, now_ms) }
 }
 
@@ -400,9 +426,7 @@ priv fn station_link_accept(mut s: StationLink, line: str, now_ms: u64) needs { 
                 if s.server != .Some(answer.server.clone()) || (try answer.validate()).is_err() { return }
                 station_link_statistics(mut s, answer, now_ms)
             }
-            .HealthStatus(status) => {
-                if s.sent is .Some(sent) && status.request_id == .Some(sent.id.clone()) { station_link_settle(mut s, .Done) }
-            }
+            .HealthStatus(status) => station_link_health(mut s, status, now_ms),
             .Error(error) => {
                 if s.phase == .Greeting {
                     return station_link_offline(mut s, "The server refused the statistics session.", "El servidor rechazó la sesión de estadísticas.", now_ms, true)
@@ -412,6 +436,26 @@ priv fn station_link_accept(mut s: StationLink, line: str, now_ms: u64) needs { 
             _ => (),
         },
     }
+}
+
+/// Receive only this session's broadcasts or its outstanding acknowledgement.
+/// A late broadcast must never undo a newer view of an acknowledged alert.
+priv fn station_link_health(mut s: StationLink, status: freemix.protocol.HealthStatusMessage, now_ms: u64) {
+    if status.request_id.is_none() && !(s.wanted is .Full | .Alerts) { return }
+    if s.phase != .Live || s.server != .Some(status.server.clone()) || (try status.validate()).is_err() { return }
+    if status.request_id is .Some(id) {
+        if !(s.sent is .Some(sent) && sent.id == id) { return }
+        station_link_settle(mut s, .Done)
+    }
+    if status.sequence <= s.health_sequence { return }
+    s.health_sequence = status.sequence
+    let .Some(page) = s.alerts.take() else { return }
+    if status.health.uptime_ms >= page.health.uptime_ms {
+        page.health = status.health.clone()
+        s.alert_at = now_ms
+        s.changed = true
+    }
+    s.alerts = .Some(move page)
 }
 
 priv fn station_link_statistics(mut s: StationLink, answer: freemix.protocol.StatisticsMessage, now_ms: u64) needs { std.sys.Fs } {
@@ -426,8 +470,22 @@ priv fn station_link_statistics(mut s: StationLink, answer: freemix.protocol.Sta
     if !read && !change { return }
     if read { s.ask = .None }
     match answer.body {
-        .Page(page) => s.page = .Some(page.clone()),
-        .Alerts(page) => s.alerts = .Some(page.clone()),
+        .Page(page) => {
+            // Reading the very same server sample again cannot make it fresh.
+            if !(s.page is .Some(old) && old.at_ms == page.at_ms) {
+                s.scenes = scene_storage(page, answer.server, now_ms)
+            }
+            s.page = .Some(page.clone())
+        }
+        .Alerts(page) => {
+            let next = page.clone()
+            if s.alerts is .Some(old) && old.health.uptime_ms > next.health.uptime_ms {
+                next.health = old.health.clone()
+            } else {
+                s.alert_at = now_ms
+            }
+            s.alerts = .Some(move next)
+        }
         .Support(_) => return,
     }
     s.problem = freemix.ui.guide_text("", "")
@@ -503,10 +561,10 @@ priv fn station_link_send(mut s: StationLink, epoch: u64, operation: freemix.ui.
 priv fn station_link_job(mut s: StationLink, job: StationJob, now_ms: u64) needs { freemix.client.ClientTransport, std.sys.Fs } {
     let retry = false
     match job {
-        .Show { visible } => {
-            if s.wanted && !visible { s.hidden_at = now_ms }
-            s.wanted = visible
-            retry = visible
+        .Show(wanted) => {
+            if s.wanted != .Hidden && wanted == .Hidden { s.hidden_at = now_ms }
+            s.wanted = wanted
+            retry = wanted != .Hidden
         }
         .Refresh => {
             retry = true
@@ -527,7 +585,7 @@ priv fn station_link_frame(s: StationLink) -> StationFrame {
     let answers: Vec<StationAnswer> = []
     for a in s.answers { answers.push(StationAnswer { token: a.token, outcome: a.outcome.clone() }) }
     StationFrame { data: freemix.ui.StationData { online: s.phase == .Live, epoch: s.epoch, role: s.role, problem: s.problem.clone(),
-        page: s.page.clone(), alerts: s.alerts.clone(), bundle: s.bundle.clone() }, answers }
+        page: s.page.clone(), alerts: s.alerts.clone(), bundle: s.bundle.clone() }, answers, scenes: s.scenes.clone(), alert_at: s.alert_at }
 }
 
 /// Owns the session until `jobs` is closed. Nothing that still waits then is
@@ -571,7 +629,11 @@ priv fn station_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<St
 priv struct StationMount {
     state: freemix.ui.StationState = freemix.ui.StationState {}
     data: freemix.ui.StationData = freemix.ui.StationData {}
-    told: bool = false
+    told: StationRead = .Hidden
+    scenes: Option<SceneStorage> = .None
+    alert_at: u64 = 0
+    offscreen: bool = false
+    notices: StationNotices = StationNotices {}
 }
 
 priv fn station_mount_take(mut m: StationMount, move frame: StationFrame) {
@@ -579,19 +641,22 @@ priv fn station_mount_take(mut m: StationMount, move frame: StationFrame) {
     if frame.data.epoch == m.data.epoch || m.data.epoch == 0 {
         for answer in frame.answers { let _ = freemix.ui.station_answer(mut m.state, answer.token, answer.outcome) }
     }
+    m.scenes = frame.scenes.clone()
+    m.alert_at = frame.alert_at
     m.data = frame.data.clone()
 }
 
 /// Call once per pass, also while another page is shown and before any press.
-priv fn station_mount_pull(mut m: StationMount, visible: bool, now_ms: u64, jobs: std.sync.Channel<StationJob>, frames: std.sync.Channel<StationFrame>) {
+priv fn station_mount_pull(mut m: StationMount, read: StationRead, now_ms: u64, jobs: std.sync.Channel<StationJob>, frames: std.sync.Channel<StationFrame>) {
     while frames.try_recv() is .Ok(frame) { station_mount_take(mut m, move frame) }
     freemix.ui.station_sync(mut m.state, m.data, now_ms)
     // The bundle goes on while another page is open.
-    let wanted = visible || m.data.bundle == .Gathering
-    if wanted != m.told && jobs.try_send(.Show { visible: wanted }) is .Ok(_) { m.told = wanted }
+    let wanted = station_wanted(m, read)
+    if wanted != m.told && jobs.try_send(.Show(wanted)) is .Ok(_) { m.told = wanted }
 }
 
 priv fn station_mount_press(mut m: StationMount, tag: i64, now_ms: u64, jobs: std.sync.Channel<StationJob>) {
+    if tag == ST_NOTIFY { return station_notice_toggle(mut m) }
     if tag == ST_REFRESH {
         let _ = jobs.try_send(.Refresh)
         return
@@ -611,6 +676,7 @@ priv fn station_mount_end(mut m: StationMount, frames: std.sync.Channel<StationF
     while frames.try_recv() is .Ok(frame) { station_mount_take(mut m, move frame) }
     m.state = freemix.ui.StationState {}
     m.data = freemix.ui.StationData {}
+    m.notices = StationNotices {}
 }
 
 priv fn station_mount_reported(m: StationMount) -> bool { !m.data.problem.en.is_empty() || (m.data.online && m.data.page.is_some() && m.data.alerts.is_some()) }

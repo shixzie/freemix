@@ -56,6 +56,36 @@ priv fn pitch_test_power(sound: Vec<f32>, from: u64, count: u64) -> f64 {
     all / count.to_f64()
 }
 
+test "replay pitch: both channel pairs use a common offset and fade through a speed change" {
+    let v = PitchVoice.new(4)
+    let part: Vec<f32> = []
+    for rate in [1000u64, 500, 2000] {
+        v.start(rate, 1000, 48_000, 0)
+        for _ in 0..3 {
+            let r = v.request()
+            let sound: Vec<f32> = []
+            for n in r.first..r.first + r.count {
+                let x = pitch_test_sample(.Tone { hz: 440.0, level: 0.5 }, n).to_f32()
+                sound.push(x)
+                sound.push(0.0)
+                sound.push(0.0 - x)
+                sound.push(x / 2.0)
+            }
+            v.feed(sound.view_of())
+        }
+        assert v.ready() == 3 * PITCH_HOP && v.channels() == 4
+        v.take(2 * PITCH_HOP + 1, mut part)
+        assert v.ready() == PITCH_HOP - 1 && part.len() == 4 * (2 * PITCH_HOP + 1)
+        let loud = false
+        for i in 0..part.len() / 4 {
+            let x = part[4 * i]
+            if x > 0.4 { loud = true }
+            assert part[4 * i + 1] == 0.0 && part[4 * i + 2] == 0.0 - x && part[4 * i + 3] == x / 2.0
+        }
+        assert loud
+    }
+}
+
 test "replay pitch: tones keep their frequency and level at every replay speed" {
     let length: u64 = 480_000
     for permille in [250u64, 500, 750, 1000, 1500, 2000] {

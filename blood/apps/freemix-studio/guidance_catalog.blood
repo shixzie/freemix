@@ -37,6 +37,9 @@ priv fn guide_window_entries(mut o: Vec<GuideEntry>) {
     guide_add(mut o, "redo", TAG_REDO, 1, .Edit, "Redo show edit", "Rehacer edición", "Makes the edit that was last undone again.", "Repite la última edición deshecha.")
     guide_add(mut o, "quit", TAG_QUIT, 1, .Open, "Quit FreeMix Studio", "Salir de FreeMix Studio", "Closes this window.", "Cierra esta ventana.")
     guide_add(mut o, "minimize", TAG_MINIMIZE, 1, .Open, "Minimize", "Minimizar", "Puts this window in the Dock.", "Guarda esta ventana en el Dock.")
+    guide_add(mut o, "still.capture", TAG_STILL, 1, .Take, "Capture PNG", "Capturar PNG",
+        "Queues a lossless 8-bit PNG in the daemon’s --stills-dir folder. Check the folder to confirm the write. Duplicate names get a number.",
+        "Pone en cola un PNG de 8 bits sin pérdida en la carpeta --stills-dir del servidor. Comprueba allí que se guardó. Los nombres repetidos llevan un número.")
     guide_add(mut o, "record", TAG_RECORD, 2, .Run, "Recorder {n}", "Grabador {n}", "Starts recording. To stop, press twice.", "Empieza a grabar. Para detener, pulsa dos veces.")
     guide_add(mut o, "stream", TAG_STREAM, STREAM_ROWS.to_i64(), .Run, "Stream {n}", "Emisión {n}", "Starts the stream. To stop, press twice.", "Inicia la emisión. Para detener, pulsa dos veces.")
     guide_add(mut o, "streams.start", TAG_GROUP_START, 1, .Run, "Start all streams", "Iniciar todas las emisiones", "Starts every stream with one command. Recorders are not touched.", "Inicia todas las emisiones con una orden. No toca los grabadores.")
@@ -107,6 +110,21 @@ priv fn guide_input_entries(mut o: Vec<GuideEntry>) {
     guide_add(mut o, "input.delay", IN_DELAY, 1, .Edit, "Set input delay", "Fijar retardo de entrada",
         "Shows and plays this input that many frames late. The daemon must keep that much history.",
         "Muestra y reproduce esta entrada con ese retardo. El servidor debe guardar tanto historial.")
+    guide_add(mut o, "input.lock", IN_LOCK_INPUT, 1, .Edit, "Lock or unlock input", "Bloquear o desbloquear entrada",
+        "Protects this input from edits. Live switching continues. Press again to unlock.",
+        "Protege esta entrada de cambios. La conmutación en directo continúa. Pulsa de nuevo para desbloquear.")
+    guide_add(mut o, "input.project.lock", IN_LOCK_PROJECT, 1, .Edit, "Lock or unlock project", "Bloquear o desbloquear proyecto",
+        "Protects project settings and prevents undo and redo. Input locks stay in place when you unlock.",
+        "Protege los ajustes e impide deshacer y rehacer. Los bloqueos de las entradas se conservan al desbloquear.")
+    guide_add(mut o, "input.alias.make", IN_VIRTUAL, 1, .Edit, "Make a virtual input", "Crear una entrada virtual",
+        "Selects this source in the add form. Enter a name, then press Add input.",
+        "Elige esta fuente en el formulario. Escribe un nombre y pulsa Añadir entrada.")
+    guide_add(mut o, "input.alias.clear", IN_LOOK_CLEAR, 1, .Edit, "Reset this panel", "Restablecer este panel",
+        "Clears the picture settings or effects in this panel. Save both applies the changes.",
+        "Borra los ajustes de imagen o efectos de este panel. Guardar ambos aplica los cambios.")
+    guide_add(mut o, "input.alias.save", IN_LOOK_SAVE, 1, .Edit, "Save picture and effects", "Guardar imagen y efectos",
+        "Press twice to save both panels on the virtual input. This can change Program.",
+        "Pulsa dos veces para guardar ambos paneles en la entrada virtual. Puede cambiar Programa.")
     guide_add(mut o, "input.close", IN_CLOSE, 1, .Edit, "Close or reopen input", "Cerrar o reabrir entrada", "Releases the source but keeps the input, or opens it again.", "Libera la fuente sin quitar la entrada, o la abre de nuevo.")
     guide_add(mut o, "input.up", IN_UP, 1, .Edit, "Move input up", "Subir entrada", "Moves this input one place up for everyone.", "Sube esta entrada un puesto para todos.")
     guide_add(mut o, "input.down", IN_DOWN, 1, .Edit, "Move input down", "Bajar entrada", "Moves this input one place down for everyone.", "Baja esta entrada un puesto para todos.")
@@ -141,11 +159,13 @@ priv fn guide_keymap_entries(mut o: Vec<GuideEntry>) {
 }
 
 priv fn guide_designer_entries(mut o: Vec<GuideEntry>) {
-    guide_add(mut o, "layer.flatten", DS_FLATTEN, 1, .Edit, "Precompose", "Precomponer", "Keeps the picture while nothing in the scene changes. Takes memory.", "Guarda la imagen mientras nada cambie en la escena. Ocupa memoria.")
+    guide_add(mut o, "layer.flatten", DS_FLATTEN, 1, .Edit, "Precompose", "Precomponer", "Reuses unchanged 8-bit pixels. Linear light always redraws. Total includes all saved sizes and source copies.", "Reutiliza los píxeles de 8 bits sin cambios. La luz lineal siempre se recalcula. El total incluye todos los tamaños y copias de las fuentes.")
     guide_add(mut o, "canvas.out", DS_ZOOM_OUT, 1, .Open, "Zoom out", "Alejar", "Shows more around the scene. Nothing on air changes.", "Muestra más alrededor de la escena. Nada cambia al aire.")
     guide_add(mut o, "canvas.fit", DS_ZOOM_FIT, 1, .Open, "Zoom to fit", "Ajustar a la vista", "Shows the whole scene.", "Muestra toda la escena.")
     guide_add(mut o, "canvas.in", DS_ZOOM_IN, 1, .Open, "Zoom in", "Acercar", "Shows the scene larger. Nothing on air changes.", "Amplía la escena. Nada cambia al aire.")
-    guide_add(mut o, "canvas.keys", DS_KEYS, 1, .Open, "Canvas keys", "Teclas del lienzo", "Arrows move layers, with Shift by 10. Tab selects, Escape leaves.", "Las flechas mueven capas, con Mayúsculas de 10 en 10. Tab elige y Escape sale.")
+    guide_add(mut o, "canvas.keys", DS_KEYS, 1, .Open, "Canvas keys", "Teclas del lienzo",
+        "Arrows move a layer by 1 px or a selected matte point by 0.1%. Shift multiplies by 10. Escape cancels a drag.",
+        "Las flechas mueven la capa 1 px o el punto elegido 0,1 %. Mayús multiplica por 10. Escape cancela el arrastre.")
     guide_add(mut o, "layer.forward", DS_FORWARD, 1, .Edit, "Bring layer forward", "Traer capa adelante", "Passes the next layer in front.", "Pasa delante de la capa siguiente.")
     guide_add(mut o, "layer.backward", DS_BACKWARD, 1, .Edit, "Send layer backward", "Enviar capa atrás", "Passes the next layer behind.", "Pasa detrás de la capa anterior.")
     guide_add(mut o, "layer.show", DS_SHOW, 1, .Edit, "Hide or show layer", "Ocultar o mostrar capa", "Changes the scene at once, also on air.", "Cambia la escena al instante, también al aire.")
@@ -157,15 +177,22 @@ priv fn guide_designer_entries(mut o: Vec<GuideEntry>) {
     guide_add(mut o, "layer.center", DS_CENTER, 1, .Edit, "Center layer", "Centrar capa", "Moves this layer to the middle at once.", "Lleva esta capa al centro al instante.")
     guide_add(mut o, "layer.full", DS_FULL, 1, .Edit, "Full frame", "Cuadro completo", "Fills the canvas and removes rotation.", "Llena el lienzo y quita la rotación.")
     guide_add(mut o, "layer.autokey", DS_AUTO_KEY, 1, .Open, "Auto key", "Clave automática", "Reads the green or blue backing and fills in a key. Check it, then save.", "Lee el fondo verde o azul y propone una clave. Revísala y luego guarda.")
+    guide_add(mut o, "canvas.reference.absolute", DS_ABSOLUTE, 1, .Edit, "Absolute", "Absoluto", "Use the original layer positions and sizes directly in project pixels.", "Usa directamente las posiciones y los tamaños originales en píxeles del proyecto.")
+    guide_add(mut o, "canvas.reference.fit", DS_FIT_SCENE, 1, .Edit, "Fit scene", "Ajustar escena", "Save this design size and keep it centered and fully visible when the canvas changes.", "Guarda el tamaño del diseño y mantenlo centrado y visible al cambiar el lienzo.")
+    guide_add(mut o, "canvas.reference.fill", DS_FILL_SCENE, 1, .Edit, "Fill canvas", "Llenar lienzo", "Save this design size and cover the canvas. The edges may be cropped.", "Guarda el tamaño del diseño y cubre el lienzo. Se pueden cortar los bordes.")
     guide_add(mut o, "layer.row", DS_ROW, DS_ROWS.to_i64(), .Open, "Layer line {n}", "Línea de capa {n}", "Selects this layer.", "Selecciona esta capa.")
     guide_add(mut o, "matte.save", MT_SAVE, 1, .Edit, "Save matte", "Guardar máscara", "Sends this matte to the show.", "Envía esta máscara al proyecto.")
     guide_add(mut o, "matte.reload", MT_RELOAD, 1, .Open, "Reload matte", "Recargar máscara", "Drops what you changed here.", "Descarta lo que cambiaste aquí.")
     guide_add(mut o, "matte.keep", MT_KEEP, 1, .Edit, "Keep my matte", "Conservar mi máscara", "Keeps your matte over another operator's. Then save.", "Conserva tu máscara frente a la de otro operador. Luego guarda.")
-    guide_add(mut o, "matte.rectangle", MT_RECTANGLE, 1, .Edit, "Rectangle", "Rectángulo", "Replaces the points with a rectangle. Save applies it.", "Sustituye los puntos por un rectángulo. Guardar lo aplica.")
+    guide_add(mut o, "matte.rectangle", MT_RECTANGLE, 1, .Edit, "Rectangle", "Rectángulo",
+        "Starts a new rectangle. Drag its points on the layer or type percentages. Save applies it.",
+        "Crea un rectángulo. Arrastra sus puntos en la capa o escribe porcentajes. Guardar lo aplica.")
     guide_add(mut o, "matte.clear", MT_CLEAR, 1, .Edit, "Clear matte", "Quitar máscara", "Takes the matte away. Save applies it.", "Quita la máscara. Guardar lo aplica.")
     guide_add(mut o, "matte.invert", MT_INVERT, 1, .Edit, "Keep outside", "Conservar el exterior", "Removes the inside of the matte instead.", "Elimina el interior de la máscara.")
-    guide_add(mut o, "matte.add", MT_ADD, MATTE_MAX.to_i64(), .Edit, "Add a point after point {n}", "Añadir un punto tras el {n}", "Adds a point halfway to the next one.", "Añade un punto a medio camino del siguiente.")
-    guide_add(mut o, "matte.drop", MT_DROP, MATTE_MAX.to_i64(), .Edit, "Remove point {n}", "Quitar el punto {n}", "Removes this point from the matte.", "Quita este punto de la máscara.")
+    guide_add(mut o, "matte.add", MT_ADD, MATTE_MAX.to_i64(), .Edit, "Add a point after point {n}", "Añadir un punto tras el {n}",
+        "Adds a midpoint. Shift-click an edge to choose the position.", "Añade un punto medio. Mayús-clic en el borde elige la posición.")
+    guide_add(mut o, "matte.drop", MT_DROP, MATTE_MAX.to_i64(), .Edit, "Remove point {n}", "Quitar el punto {n}",
+        "Removes this point. You can also Option-click it on the layer.", "Quita el punto. También puedes hacer Opción-clic en él sobre la capa.")
 }
 
 priv fn guide_title_entries(mut o: Vec<GuideEntry>) {

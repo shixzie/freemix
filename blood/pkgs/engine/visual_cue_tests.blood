@@ -1,0 +1,50 @@
+namespace freemix.engine
+
+priv fn vc_show() -> ShowState {
+    let show = ld_show()
+    let settings = motion_test_set(.Master)
+    settings.visual = .Some(freemix.types.VisualEffect { key: "lights", on: false, values: [
+        freemix.types.VisualValue { index: 7, millionths: 1 }, freemix.types.VisualValue { index: 3, millionths: 2 },
+    ] })
+    show.scenes[0].layers[0].modulation = .Some(settings)
+    show
+}
+
+priv fn vc_set(index: u64, value: i64, key: str = "lights") -> freemix.model.CueAction {
+    .Visual { control: freemix.types.VisualParameter { scene: 1, layer: 1, key: key.clone(), index, millionths: value } }
+}
+
+priv fn vc_actions() -> Vec<freemix.model.CueAction> { [vc_set(3, 310_000), vc_set(7, 710_000)] }
+
+test "visual cue: GO and a shortcut compose in order, keep the route and switch, and undo by control" {
+    let show = vc_show()
+    let list = cs_list(1, [cs_cue(1, vc_actions())])
+    assert std.json.decode<freemix.model.CueList>(std.json.encode(list))? == list
+    show.cues = restore_cue_sheets(show, [list], [])
+    let go = cs_go(show)?
+    let button = cv_key(show, .Actions { actions: vc_actions() }, false)
+    assert button.accepted() && go.commands.len() == 2 && go.show.scenes == button.show.scenes
+    let expected = motion_test_set(.Master)
+    expected.visual = .Some(freemix.types.VisualEffect { key: "lights", on: false, values: [
+        freemix.types.VisualValue { index: 7, millionths: 710_000 }, freemix.types.VisualValue { index: 3, millionths: 310_000 },
+    ] })
+    assert go.show.scenes[0].layers[0].modulation == .Some(expected)
+    let first = ld_undo(go.show)
+    assert first.scenes != show.scenes && ld_undo(first).scenes == show.scenes
+    assert ld_redo(first).scenes == go.show.scenes && ld_undo(button.show).scenes == first.scenes
+}
+
+test "visual cue: replaced selection, missing control and a locked scene roll back the whole press" {
+    let show = vc_show()
+    for action in [vc_set(7, 1, "replacement"), vc_set(8, 1)] {
+        let shortcut: freemix.model.ShortcutAction = .Actions { actions: [vc_set(3, 900_000), action.clone()] }
+        let refused = cv_key(show, shortcut, false)
+        assert !refused.accepted() && refused.events.is_empty() && refused.show == cs_shortcut(show, shortcut)
+    }
+    show.cues = restore_cue_sheets(show, [cs_list(1, [cs_cue(1, vc_actions())])], [])
+    show.inputs[1].locked = true
+    assert cs_issue(plan_cue(show, 1, .Go { cue: .None }, 10)) == "input_locked"
+    show.inputs[1].locked = false
+    show.scenes[0].layers[0].modulation = .None
+    assert cs_issue(plan_cue(show, 1, .Go { cue: .None }, 10)) == "visual_changed"
+}

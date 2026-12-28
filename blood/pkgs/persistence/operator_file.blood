@@ -13,7 +13,7 @@ pub fn is_operator_file(path: str) -> bool {
 /// Whether `file`, which `path` led to, is still that place and `opened`
 /// stands under `name` beside it. Checked through the open file, so that a
 /// folder or link exchanged after the first look is noticed.
-priv fn still_operator_place(path: str, file: str, name: str, opened: std.os.Fd) -> bool needs { std.sys.Fs } {
+pub fn still_operator_place(path: str, file: str, name: str, opened: std.os.Fd) -> bool needs { std.sys.Fs } {
     let .Ok(again) = (try operator_file_path(path)) else { return false }
     let .Ok(own) = (try std.sys.Fs.stat_fd(opened)) else { return false }
     let .Ok(named) = (try std.sys.Fs.lstat(name)) else { return false }

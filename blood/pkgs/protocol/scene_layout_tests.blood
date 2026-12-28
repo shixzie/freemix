@@ -57,6 +57,36 @@ priv fn sl_field(edit: SceneEdit) -> str {
     match (try edit.validate()) { .Err(.InvalidField { field, .. }) => field.clone(), .Err(_) => "other", .Ok(_) => "" }
 }
 
+test "responsive scenes: reference wire, revision, refused sizes and layout agreement" {
+    let r = freemix.types.SceneReference { width: 1080, height: 1920, fit: .Fill }
+    let edit = SceneEdit { scene: sl_scene(), operation: .Reference { reference: .Some(r) } }
+    let exact = r#"{"scene":7,"operation":{"Reference":{"reference":{"width":1080,"height":1920,"fit":"Fill"}}}}"#
+    assert std.json.encode(edit) == exact && std.json.decode<SceneEdit>(exact)? == edit
+    assert edit.token() == "scene_reference_set" && edit.layer().is_none()
+    let payload = CommandPayload.Scene { edit: edit.clone() }
+    let line = encode_client_line(.Command(awt_message(payload)))?
+    assert line.contains(exact) && decode_client_line(line)? == .Command(awt_message(payload))
+    assert (try media_command(payload).validate()) is .Err(.InvalidField { field: "expected_revision", .. })
+    assert (try decode_client_line(line.replace("\"width\":1080", "\"width\":0"))).is_err()
+    let old = sl_pack([sl_layer(1)])?
+    assert !std.json.encode(old).contains("reference")
+    let layout = SceneLayout.pack(sl_scene(), 1920, 1080, .Auto, [sl_layer(1)], .Some(r))?
+    assert layout.packed == old.packed && std.json.decode<SceneLayout>(std.json.encode(layout))? == layout
+    let change = SceneLayoutChange { scene: sl_scene(), layer: .None, edit: .Some(edit.clone()), layout: .Some(layout) }
+    change.validate()?
+    change.layout = .Some(old)
+    assert (try change.validate()).is_err()
+    for bad in [freemix.types.SceneReference { width: 0, ..r }, freemix.types.SceneReference { height: 8193, ..r },
+        freemix.types.SceneReference { fit: .Stretch, ..r }, freemix.types.SceneReference { fit: .OneToOne, ..r }] {
+        edit.operation = .Reference { reference: .Some(bad) }
+        assert sl_field(edit) == "reference"
+        assert (try SceneLayout.pack(sl_scene(), 1920, 1080, .Auto, [], .Some(bad))).is_err()
+    }
+    edit.operation = .Reference { reference: .None }
+    edit.validate()?
+    assert CommandPayload.Scene { edit }.needs_revision()
+}
+
 test "layer wire: every layer field survives packing and JSON" {
     let refinement = WireKeyRefinement { clip_black: 3, choke: -8, despill: .Green { strength: 9 }, light_wrap: 1,
         light_wrap_width: 2, ..WireKeyRefinement.identity() }

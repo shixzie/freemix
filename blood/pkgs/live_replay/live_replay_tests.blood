@@ -262,7 +262,7 @@ test "marks, decks and protected reels" {
             // Nobody takes for a while: the sound is bounded and the loss is counted.
             for n in 6..13 { play_decks(mut w, n * FRAME) }
             let .Some(late) = ReplayDesk.take(.A) else { assert false; return }
-            assert late.audio.len() == HELD_AUDIO && late.lost_samples == 2 * 4800
+            assert late.audio.len() == HELD_SAMPLES * 2 && late.lost_samples == 2 * 4800
 
             assert did(mut w, .Seek { deck: .A, offset_ns: 4 * FRAME })
             assert did(mut w, .Angle { deck: .A, camera: cam(2) })

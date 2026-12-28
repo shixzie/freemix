@@ -1,0 +1,148 @@
+namespace freemix_studio_main
+
+priv const MOTION_TARGET_GONE: str = "Choose a control on this layer or delete its routes before removing it."
+
+/// Every intermediate edit must still be a valid layer. A muted route also
+/// owns its target so it cannot silently wake up on an unrelated effect.
+priv fn motion_targets_survive(l: freemix.protocol.WireSceneLayer, changes: [freemix.protocol.WireLayerChange]) -> bool {
+    if !(changes.any { c => c is .Modulation { .. } | .Mask { .. } | .Matte { .. } | .Key { .. } | .Effects { .. } }) { return true }
+    let next: Vec<freemix.protocol.WireSceneLayer> = [l.clone()]
+    for change in changes {
+        designer_land(mut next, l.id.value, change)
+        if next[0].modulation is .Some(p) && !p.is_valid(.Some(next[0].motion_controls())) { return false }
+    }
+    true
+}
+
+priv const MOTION_RANGE_ERROR: str = "Use −100 to 100 percent for amount and offset, 0 to 100 for other percentages."
+priv const MOTION_STALE: str = "The routes changed. Reload before choosing a route."
+
+priv fn motion_percent(value: str, signed: bool = false) -> Result<i64, str> {
+    let amount = designer_parse(value, 4) ?? 1_000_001
+    if amount > 1_000_000 || amount < (if signed { -1_000_000 } else { 0 }) { return .Err(MOTION_RANGE_ERROR.clone()) }
+    .Ok(amount)
+}
+
+priv fn motion_curve(text: str) -> Result<freemix.types.ModCurve, str> {
+    match text {
+        "straight" => .Ok(.Straight), "slow" => .Ok(.Slow), "fast" => .Ok(.Fast), "inverted" => .Ok(.Inverted),
+        _ => .Err("Choose a response curve.")
+    }
+}
+
+priv fn motion_tap(text: str) -> Result<freemix.types.AnalysisTap, str> {
+    match text {
+        "program" => return .Ok(.Program), "master" => return .Ok(.Master), "monitor" => return .Ok(.Monitor),
+        _ => ()
+    }
+    if text.starts_with("bus") {
+        let bus = std.num.parse_u64(text[3..].clone()) ?? 0
+        if bus > 0 { return .Ok(.Bus { bus }) }
+    }
+    if text.starts_with("aux") {
+        let bus = std.num.parse_u64(text[3..].clone()) ?? 0
+        if bus >= 1 && bus <= 7 { return .Ok(.Aux { bus }) }
+    }
+    let input = std.num.parse_u64(text) ?? 0
+    if input == 0 { return .Err("Choose an audio bus or input.") }
+    .Ok(.Strip { input })
+}
+
+priv fn motion_length(unit: str, value: str) -> Result<freemix.types.ModCycle, str> {
+    if unit == "ms" {
+        let millis = designer_whole(value, 1, 600_000, "Use a period of 1 to 600000 milliseconds.")?
+        return .Ok(.Free { millis })
+    }
+    let length = designer_parse(value, 6) ?? 0
+    if unit != "beats" || length <= 0 || length > 256_000_000 { return .Err("Choose a period above zero and up to 256 beats.") }
+    .Ok(.Beats { length })
+}
+
+priv fn motion_shape(name: str, detail: str) -> Result<freemix.types.ModShape, str> {
+    match name {
+        "sine" => .Ok(.Sine), "triangle" => .Ok(.Triangle), "rise" => .Ok(.Rise), "fall" => .Ok(.Fall),
+        "square" => .Ok(.Square { duty: motion_percent(detail)? }),
+        "random" => {
+            let parsed: Option<u64> = try std.num.parse_u64(detail)
+            let .Some(seed) = parsed else { return .Err("Use a whole number as the random seed.") }
+            .Ok(.Random { seed })
+        }
+        _ => .Err("Choose a signal for this route.")
+    }
+}
+
+priv fn motion_sequence(steps: bool, period: freemix.types.ModCycle, phase: i64, detail: str) -> Result<freemix.types.ModSource, str> {
+    let values: Vec<i64> = []
+    for word in std.text.split_whitespace(detail) {
+        if values.len() >= freemix.types.MAX_MOD_STEPS { return .Err("Use 1 to 64 percentages separated by spaces.") }
+        values.push(motion_percent(word)?)
+    }
+    if steps {
+        if values.is_empty() { return .Err("Use 1 to 64 percentages separated by spaces.") }
+        return .Ok(.Steps { values: move values, each: period, glide: phase })
+    }
+    if values.len() != 2 || phase + values[0] + values[1] > 1_000_000 { return .Err("Enter hold and release. Total with attack must be at most 100%.") }
+    .Ok(.Envelope { cycle: period, attack: phase, hold: values[0], release: values[1] })
+}
+
+priv fn motion_source(v: [str]) -> Result<freemix.types.ModSource, str> {
+    match v[2] {
+        "level" => return .Ok(.Level), "follower" => return .Ok(.Follower), "onset" => return .Ok(.Onset),
+        "band" => return .Ok(.Band { index: designer_whole(v[15], 1, 8, "Choose a band from 1 to 8.")?.to_u64() - 1 }),
+        "bin" => return .Ok(.Bin { index: designer_whole(v[15], 0, 512, "Choose a bin from 0 to 512.")?.to_u64() }),
+        "none" => return .Err("Choose a signal for this route."),
+        _ => ()
+    }
+    let cycle = motion_length(v[12], v[13])?
+    let phase = motion_percent(v[14])?
+    if v[2] is "steps" | "envelope" { return motion_sequence(v[2] == "steps", cycle, phase, v[15]) }
+    .Ok(.Wave { shape: motion_shape(v[2], v[15])?, cycle, phase })
+}
+
+priv fn motion_route(v: [str]) -> Result<freemix.types.Modulation, str> {
+    let low = motion_percent(v[7])?
+    let high = motion_percent(v[8])?
+    if low > high { return .Err("Minimum cannot exceed maximum.") }
+    let why = "Rise and fall take 0 to 10000 milliseconds."
+    .Ok(freemix.types.Modulation { target: v[1].clone(), source: motion_source(v)?, on: v[3] == "on",
+        amount: motion_percent(v[5], true)?, offset: motion_percent(v[6], true)?, low, high, curve: motion_curve(v[9])?,
+        rise_ms: designer_whole(v[10], 0, 10_000, why)?, fall_ms: designer_whole(v[11], 0, 10_000, why)? })
+}
+
+priv fn motion_change(old: Option<freemix.types.LayerModulation>, v: [str]) -> Result<Option<freemix.types.LayerModulation>, str> {
+    let row = std.num.parse_u64(v[0]) ?? freemix.types.MAX_MODULATIONS
+    if row >= freemix.types.MAX_MODULATIONS { return .Err(MOTION_STALE.clone()) }
+    let settings = old.clone() ?? freemix.types.LayerModulation { routes: [] }
+    if row > settings.routes.len() { return .Err(MOTION_STALE.clone()) }
+    if v[4] == "on" {
+        if settings.routes.try_remove(row) is .None { return .Err(MOTION_STALE.clone()) }
+        if settings.routes.is_empty() && settings.visual.is_none() { return .Ok(.None) }
+    } else {
+        let m = motion_route(v)?
+        if row == settings.routes.len() { settings.routes.push(move m) } else { settings.routes[row] = move m }
+        motion_audio_edit(mut settings, v[16], v[17], v[18])?
+    }
+    if !settings.is_valid() { return .Err("Use up to four routes for each supported parameter.") }
+    .Ok(.Some(move settings))
+}
+
+priv fn routed_section(section: DesignerSection) -> bool { section is .Motion | .Visual }
+
+priv fn routed_change(section: DesignerSection, old: Option<freemix.types.LayerModulation>, v: [str])
+    -> Result<Option<freemix.types.LayerModulation>, str> {
+    let row = std.num.parse_u64(v[0]) ?? 0
+    if section == .Visual {
+        if v == visual_values(old, row).view_of() { return .Ok(old.clone()) }
+        return visual_change(old, v)
+    }
+    if v == motion_values(old, row).view_of() { return .Ok(old.clone()) }
+    motion_change(old, v)
+}
+
+priv fn motion_audio_edit(mut p: freemix.types.LayerModulation, tap: str, gain: str, follow: str) -> Result<(), str> {
+    let trim = designer_parse(gain, 4) ?? -1
+    if trim < 0 || trim > 16_000_000 { return .Err("Use a trim of 0 to 1600 percent.") }
+    let a = freemix.types.AnalysisSettings { tap: motion_tap(tap)?, trim, follow: follow == "on" }
+    if a != (p.audio ?? freemix.types.AnalysisSettings {}) { p.audio = .Some(a) }
+    .Ok(())
+}

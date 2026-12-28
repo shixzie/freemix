@@ -1,8 +1,10 @@
 """See adapter_daemon.sh. Usage: adapter_daemon.py BIN WORK PORT"""
-import array, json, math, os, secrets, shutil, signal, struct, subprocess, sys, threading, time, urllib.error, urllib.request, zlib
+import array, json, math, os, secrets, shlex, signal, subprocess, sys, threading, time, urllib.error, urllib.request
+
+from decklink_fixture import HEIGHT as H, WIDTH as W, png, standin
 
 BIN, WORK, PORT = sys.argv[1], sys.argv[2], int(sys.argv[3])
-W, H, FPS = 320, 180, 30
+FPS = 30
 RED, BLUE, GREEN, BLACK = (200, 30, 40), (30, 40, 200), (16, 160, 48), (0, 0, 0)
 BUNDLE, CARDS, LOG = WORK + "/show.freemix", WORK + "/cards", WORK + "/daemon.log"
 OPERATOR, VIEWER = secrets.token_hex(32), secrets.token_hex(32)
@@ -146,12 +148,6 @@ class Camera(threading.Thread):
 
 
 # ---- the show ----------------------------------------------------------------
-def png(path, at):
-    chunk = lambda k, d: struct.pack(">I", len(d)) + k + d + struct.pack(">I", zlib.crc32(k + d))
-    rows = b"".join(b"\0" + b"".join(bytes(at(x, y)) for x in range(W)) for y in range(H))
-    open(path, "wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
-
-
 def make_show():
     subprocess.run([BIN + "/freemix-cli", "new", BUNDLE], check=True, stdout=subprocess.DEVNULL)
     os.makedirs(BUNDLE + "/assets", exist_ok=True)
@@ -168,14 +164,14 @@ def make_show():
 
 
 def make_adapters():
-    os.makedirs(CARDS); os.makedirs(WORK + "/adapters")
-    shutil.copy("tools/e2e/decklink_standin.py", CARDS + "/ffmpeg"); os.chmod(CARDS + "/ffmpeg", 0o755)
+    os.makedirs(WORK + "/adapters")
     table = {"in-a": {"words": "Stand-in 1", "in": True, "color": "0x%02x%02x%02x" % GREEN}}
-    for n in ("pgm", "fill-a", "key-a", "mon", "fill-b", "key-b"): table[n] = {"words": "Stand-in " + n, "in": False, "color": "black"}
-    json.dump(table, open(CARDS + "/cards.json", "w"))
-    for name, line in (("uvc", "'%s/freemix-adapter-uvc' --source-test '%s/cam.fifo'" % (BIN, WORK)), ("decklink", "'%s/freemix-adapter-decklink' --ffmpeg '%s/ffmpeg'" % (BIN, CARDS))):
-        path = "%s/adapters/%s" % (WORK, name)
-        open(path, "w").write('#!/bin/sh\nexec %s "$@"\n' % line); os.chmod(path, 0o755)
+    standin(CARDS, ("pgm", "fill-a", "key-a", "mon", "fill-b", "key-b"), table)
+    path = WORK + "/adapters/uvc"
+    command = [BIN + "/freemix-adapter-uvc", "--source-test", WORK + "/cam.fifo"]
+    with open(path, "w") as wrapper:
+        wrapper.write('#!/bin/sh\nexec ' + shlex.join(command) + ' "$@"\n')
+    os.chmod(path, 0o755)
 
 
 def serve(*more, camera=True):
@@ -202,12 +198,20 @@ need(any("in-a/in,320x180@30:" in m for m in modes) and not any("interlaced" in 
 ok("the list offers each connector with its whole-picture modes, ready to be granted")
 
 S = "%dx%d@%d" % (W, H, FPS)
-GRANTS = ["--allow-capture", "1", "--allow-capture", "2", "--device-adapter", "uvc=%s/adapters/uvc" % WORK, "--device-adapter", "dl=%s/adapters/decklink" % WORK,
+GRANTS = ["--allow-capture", "1", "--allow-capture", "2", "--device-adapter", "uvc=%s/adapters/uvc" % WORK,
+          "--device-ffmpeg", "dl=%s/ffmpeg" % CARDS, "--device-adapter", "dl=%s/freemix-adapter-decklink" % BIN,
           "--device-input", "1=uvc/TESTCAM/0,%s:bgra" % S, "--device-input", "2=dl/in-a/sdi,%s:nv12:audio=2" % S,
           "--device-output", "1=dl/pgm/out,%s:nv12:audio=2,program" % S, "--device-output", "2=dl/fill-a/key:key-a,%s:bgra:alpha=straight,graphic:3" % S,
           "--device-output", "3=dl/mon/out,%s:rgba:audio=2,program" % S, "--device-output", "4=dl/fill-b/key:key-b,%s:rgba:alpha=premultiplied,graphic:3" % S]
+key_limit = CARDS + "/key-a.no-test-mode"
+open(key_limit, "w").close()
 serve(*GRANTS)
+wait("the key partner lacks this mode", 20, lambda: port("output", 2)["fault"] == "unsupported_mode")
+need(not any(os.path.exists(CARDS + "/" + name + ".nut") for name in ("fill-a", "key-a")), "partial key/fill playout")
+os.remove(key_limit)
 wait("both inputs and four outputs run", 40, lambda: len(ports()) == 6 and all(d["device"]["state"] == "running" for d in ports().values()))
+need(port("output", 2)["retries"] >= 1 and port("output", 2)["reference"] == "unknown", "unexpected paired retry or lock")
+ok("a missing key mode refuses both outputs of the pair before playout and recovers without claiming lock")
 wait("the camera is on Program", 20, lambda: near(program(), RED))
 camera.color = BLUE
 wait("the camera's next colour is on Program", 20, lambda: near(program(), BLUE))
@@ -284,7 +288,7 @@ wait("its picture returns", 20, lambda: near(program(), GREEN))
 ok("an FFmpeg that dies takes only its own connector away, and that comes back")
 
 text = http("GET", "/api/media/status")[1].decode()
-need(not any(w in text + open(LOG, errors="replace").read() for w in ("TESTCAM", "in-a", "fill-a", WORK + "/adapters", OPERATOR, VIEWER)), "a device's identity, a path or a token is in the status or the log")
+need(not any(w in text + open(LOG, errors="replace").read() for w in ("TESTCAM", "in-a", "fill-a", WORK + "/adapters", CARDS + "/ffmpeg", OPERATOR, VIEWER)), "a device's identity, a path or a token is in the status or the log")
 child.send_signal(signal.SIGTERM)
 try: code = child.wait(30)
 except subprocess.TimeoutExpired: fail("SIGTERM did not end the daemon")

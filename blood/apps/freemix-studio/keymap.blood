@@ -317,7 +317,7 @@ priv fn step_title(step: freemix.protocol.ShortcutStep) -> str {
     match step {
         .Take => "Take", .Cut => "Cut", .Fade => "Fade", .TitleOn => "Title on", .TitleOff => "Title off", .TitleText => "Title text",
         .TitleNumber => "Title number", .Media => "Media", .Page => "Page", .Stream => "Stream", .Overlay => "Overlay",
-        .AudioMute => "Mute", .AudioGain => "Gain", .Script => "Script", .Cue => "Cue", .Wait => "Wait",
+        .AudioMute => "Mute", .AudioGain => "Gain", .Visual => "Visual control", .Script => "Script", .Cue => "Cue", .Wait => "Wait",
     }
 }
 

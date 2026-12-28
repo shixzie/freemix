@@ -1,0 +1,62 @@
+namespace freemix_studio_main
+
+// Statistics and Designer share the same connection. The latter needs
+// one read of the counters per second and does not manage the station.
+priv fn station_read(page: WindowPage, seen: bool, online: bool) -> StationRead {
+    if !seen { return .Hidden }
+    match page {
+        .Statistics => .Full,
+        .Designer if online => .Scenes,
+        _ => .Hidden,
+    }
+}
+
+priv struct SceneStorage {
+    server: freemix.protocol.ServerIdentity
+    received_ms: u64
+    used: u64
+    limit: u64
+}
+
+// Both counters describe the same sample of the whole renderer. Absent,
+// partial or ambiguous rows never stand in for an observed zero.
+priv fn scene_storage(page: freemix.protocol.StatisticsPage, server: freemix.protocol.ServerIdentity, now_ms: u64) -> Option<SceneStorage> {
+    let used: Option<u64> = .None
+    let limit: Option<u64> = .None
+    for row in page.rows {
+        if row.metric != "scenes.kept_bytes" && row.metric != "scenes.kept_limit" { continue }
+        if !row.subject.is_empty() || row.unit != "bytes" || row.value.is_none() { return .None }
+        if row.metric == "scenes.kept_bytes" {
+            if used.is_some() { return .None }
+            used = row.value
+        } else {
+            if limit.is_some() { return .None }
+            limit = row.value
+        }
+    }
+    let .Some(bytes) = used else { return .None }
+    let .Some(cap) = limit else { return .None }
+    if bytes > cap { return .None }
+    .Some(SceneStorage { server: server.clone(), received_ms: now_ms, used: bytes, limit: cap })
+}
+
+// The cost of one canvas-sized RGBA8 picture is known before the first
+// draw. Source frames and other sizes depend on what is actually on air.
+priv fn designer_cost(s: DesignerState, view: freemix.studio_admin.OutputView, storage: Option<SceneStorage>,
+    lang: freemix.ui.GuideLanguage, now_ms: u64) -> str {
+    if !view.online || !s.loaded || s.stale || s.server != view.catalogue_server { return "" }
+    let .Some(layout) = s.layout else { return "" }
+    let size = freemix.types.VideoDimensions { width: layout.width.to_u64(), height: layout.height.to_u64() }
+    let bytes = freemix.types.PixelFormat.Rgba8.frame_bytes(size)
+    let frame = freemix.ui.station_bytes(bytes)
+    let cost = if lang == .Es { "8 bits ${frame} + fuentes" } else { "8-bit ${frame} + sources" }
+    if storage is .Some(sample) && s.server == .Some(sample.server) && now_ms >= sample.received_ms &&
+        now_ms - sample.received_ms <= 6 * STATION_POLL_MS {
+        let cap = freemix.ui.station_bytes(sample.limit)
+        if bytes > sample.limit {
+            return if lang == .Es { "8 bits ${frame} · Supera el límite de ${cap}" } else { "8-bit ${frame} · Over the ${cap} limit" }
+        }
+        return "${cost}  ·  Total ${freemix.ui.station_bytes(sample.used)} / ${cap}"
+    }
+    "${cost}  ·  Total —"
+}

@@ -78,6 +78,17 @@ test "grants: camera helper execution is explicit and cannot accompany synthetic
     assert (try t_grants(a)).is_err()
 }
 
+test "grants: still capture gets only an explicit absolute folder and leaves vMix disabled" {
+    let launch = studio_daemon_argv("show.freemix", 9, 10, t_grants(["--stills-dir", "/Shows/Photos"].to_vec())?)
+    assert launch.contains("--native-media") && !launch.contains("--vmix-files")
+    assert launch[8..].to_vec() == ["--stills-dir", "/Shows/Photos"].to_vec()
+    assert !studio_daemon_argv("show.freemix", 9, 10, StudioDaemonGrants {}).contains("--stills-dir")
+    for value in ["", "stills", "/", "/a/../b", "/tmp//stills", "--native-media"] {
+        assert (try t_grants(["--stills-dir", value.clone()].to_vec())).is_err()
+    }
+    assert (try t_grants(["--stills-dir", "/a", "--stills-dir", "/b"].to_vec())).is_err()
+}
+
 test "grants: video options reach the supervised daemon and select native media" {
     let args = ["--video-encoder", "nvenc", "--video-decoder", "cuda"].to_vec()
     let launch = studio_daemon_argv("show.freemix", 9, 10, t_grants(args)?)

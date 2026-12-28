@@ -1,0 +1,57 @@
+namespace freemix.desktop
+
+test "catalogs: the switcher language changes menu text without remapping a shortcut or action" {
+    let english = entries()
+    let spanish = entries(true)
+    assert spanish.len() == english.len()
+    for i in 0..english.len() {
+        let en = english[i]
+        let es = spanish[i]
+        assert en.key == es.key && en.flags == es.flags && en.action == es.action
+        assert !en.title.contains(" / ") && !es.title.contains(" / ")
+        assert !switcher_text(action_hint(es.action), true).contains(" / ")
+    }
+    assert spanish.any { row => row.menu == "Guías" && row.title == "Usar guías del proyecto" && row.action == .ProjectGuides }
+    assert english.any { row => row.menu == "Guides" && row.title == "Use Project Guides" && row.action == .ProjectGuides }
+    assert spanish.any { row => row.title == "Asignar transición actual al favorito 4" && row.action == .Favorite(.Menu { slot: 3, store: true }) }
+}
+
+test "catalogs: switcher favorites and crop help use one language and the same hit areas" {
+    let area = box_at(0.0, 0.0, 800.0, 560.0)
+    let desk = online(8)
+    let english = layout(desk, area)
+    desk.spanish = true
+    let spanish = layout(desk, area)
+    assert english.len() == spanish.len()
+    for i in 0..english.len() {
+        assert english[i].rect == spanish[i].rect && english[i].action == spanish[i].action
+    }
+    assert spanish.any { row => row.title == "Asignar" && speak(row).starts_with("Asignar ") && row.hint.contains("Guardar vista") }
+    let first = favorite_tile(desk, 0, area)
+    assert speak(first).starts_with("Favorito 1, ") && speak(first).ends_with("elegido") && !first.hint.contains(" / ")
+    assert first.hint.contains("AUTO o F") && desk.pending.is_none()
+    assert workspace_action(mut desk, .Workspace(.Mapping)) && workspace_action(mut desk, .CropAdjust)
+    let up = work_tool(desk, 2, area)
+    assert up.title == "Arriba" && speak(up) == "Subir recorte" && up.hint.contains("Solo cambian las guías del monitor")
+    assert work_tool(desk, 5, area).action == .Idle && speak(work_tool(desk, 5, area)).ends_with("no disponible")
+}
+
+test "catalogs: inspecting a source in Spanish preserves its name, scope and Preview safeguards" {
+    let desk = color_desk()
+    let status = fixture(8)
+    let name = "Preview / Program"
+    status.inputs[3].name = name.clone()
+    desk.status = .Some(status)
+    desk.spanish = true
+    let area = box_at(0.0, 0.0, 800.0, 560.0)
+    inspect_inputs(mut desk)
+    assert next_command(mut desk, .Select(3)).is_none() && desk.look.inspect == .Input(44)
+    let spanish = layout(desk, area)
+    assert spanish[2].subtitle == name && speak(spanish[2]).contains(name)
+    assert spanish.any { row => row.action == .Select(3) && speak(row).contains(name) && speak(row).contains("seleccionada") && row.hint.contains("sin cambiar el previo") }
+    assert live_menu_title(desk, .SampleBus(false)) == .Some("Muestrear Entrada 44")
+    assert monitor_label(desk.look, false, true).starts_with("Monitor de Entrada 44")
+    assert hit_center(spanish, .Mix) == .Idle && hit_center(spanish, .Cut) == .Idle
+    assert next_command(mut desk, .Mix).is_none() && desk.note.contains("Vuelve al previo")
+    assert desk.pending.is_none() && desk.follow.is_none()
+}

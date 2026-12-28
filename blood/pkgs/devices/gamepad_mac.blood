@@ -1,0 +1,115 @@
+namespace freemix.devices
+
+/// Read atomically from one already-connected extended game controller.
+@derive(Copy, Eq, Show)
+pub struct GamepadSample {
+    pub left_x: f64 = 0.0
+    pub left_y: f64 = 0.0
+    pub right_x: f64 = 0.0
+    pub right_y: f64 = 0.0
+    pub shoulder: bool = false
+}
+
+pub fn GamepadSample.valid(sample: GamepadSample) -> bool {
+    for axis in [sample.left_x, sample.left_y, sample.right_x, sample.right_y] {
+        if !std.f64.is_finite(axis) || axis < -1.0 || axis > 1.0 { return false }
+    }
+    true
+}
+
+/// Opt-in read-only input. Any loss of identity, malformed sample, or
+/// ambiguity ends the selection. Picking a controller again is explicit.
+pub service Gamepad default Gamepad.Off {
+    fn select_one() -> bool
+    fn sample() -> Option<GamepadSample>
+    fn clear()
+}
+
+pub layer Gamepad.Off: Gamepad {
+    fn select_one() -> bool { false }
+    fn sample() -> Option<GamepadSample> { .None }
+    fn clear() {}
+}
+
+@derive(Copy)
+priv struct PadHost {
+    cls: u64 = 0
+    selected: u64 = 0
+}
+
+priv fn pad_clear(mut h: PadHost) needs { KitSys } {
+    if !(std.os.target() is .MacOs) { return }
+    if h.selected != 0 { KitSys.kit_release(h.selected); h.selected = 0 }
+}
+
+priv fn pad_one(h: PadHost) -> Option<KitObj> needs { KitSys } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let .Some(list) = KitSys.gc_controllers(KitObj { raw: h.cls }) else { return .None }
+    if KitSys.count(list) != 1 { return .None }
+    let pad = KitSys.object(list, 0)
+    if pad.raw == 0 || KitSys.gc_virtual(pad) { return .None }
+    .Some(pad)
+}
+
+priv fn pad_select(mut h: PadHost) -> bool needs { KitSys } {
+    if !(std.os.target() is .MacOs) { return false }
+    if KitSys.kit_main_thread() == 0 { return false }
+    pad_clear(mut h)
+    let pool = KitSys.kit_pool()
+    defer KitSys.kit_pool_end(pool)
+    if h.cls == 0 {
+        if KitSys.kit_open(c"/System/Library/Frameworks/GameController.framework/GameController", 2) == 0 { return false }
+        let cls = KitSys.kit_class(c"GCController")
+        if cls == 0 || !KitSys.kit_answers(cls, KitSys.kit_selector(c"capture")) ||
+            !KitSys.kit_answers(cls, KitSys.kit_selector(c"isSnapshot")) { return false }
+        h.cls = cls
+    }
+    let .Some(pad) = pad_one(h) else { return false }
+    if KitSys.gc_profile(pad).is_none() { return false }
+    // A replacement cannot reuse the retained object's address.
+    h.selected = KitSys.kit_retain(pad.raw)
+    h.selected != 0
+}
+
+priv fn pad_read(h: PadHost) -> Option<GamepadSample> needs { KitSys } {
+    if !(std.os.target() is .MacOs) { return .None }
+    if h.selected == 0 || KitSys.kit_main_thread() == 0 { return .None }
+    let pool = KitSys.kit_pool()
+    defer KitSys.kit_pool_end(pool)
+    let .Some(pad) = pad_one(h) else { return .None }
+    if pad.raw != h.selected { return .None }
+    let .Some(snapshot) = KitSys.gc_snapshot(pad) else { return .None }
+    let .Some(profile) = KitSys.gc_profile(snapshot) else { return .None }
+    let left = KitSys.gc_left(profile)
+    let right = KitSys.gc_right(profile)
+    let grip = KitSys.gc_shoulder(profile)
+    if left.raw == 0 || right.raw == 0 || grip.raw == 0 { return .None }
+    let axes = [KitSys.gc_x(left), KitSys.gc_y(left), KitSys.gc_x(right), KitSys.gc_y(right)]
+    for axis in axes { if axis.raw == 0 { return .None } }
+    let value = GamepadSample {
+        left_x: KitSys.gc_value(axes[0]).to_f64(), left_y: KitSys.gc_value(axes[1]).to_f64(),
+        right_x: KitSys.gc_value(axes[2]).to_f64(), right_y: KitSys.gc_value(axes[3]).to_f64(),
+        shoulder: KitSys.gc_pressed(grip),
+    }
+    if value.valid() { .Some(value) } else { .None }
+}
+
+priv fn pad_close(state: std.sync.Mutex<PadHost>) needs { KitSys } {
+    state.with { mut h => pad_clear(mut h) }
+}
+
+/// Only select after an explicit local press. There are no callbacks,
+/// discovery, background event collection or changes to controller settings.
+pub layer Gamepad.Mac: Gamepad needs { KitSys } {
+    let state: std.sync.Mutex<PadHost> = std.sync.Mutex.new(PadHost {})
+    defer pad_close(state)
+    fn select_one() -> bool { state.with { mut h => pad_select(mut h) } }
+    fn sample() -> Option<GamepadSample> {
+        state.with { mut h =>
+            let value = pad_read(h)
+            if value.is_none() { pad_clear(mut h) }
+            value
+        }
+    }
+    fn clear() { pad_close(state) }
+}

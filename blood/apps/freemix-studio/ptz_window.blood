@@ -1,6 +1,7 @@
 namespace freemix_studio_main
 
-priv const CAMERA_HEIGHT: f64 = 318.0
+priv const CAMERA_HEIGHT: f64 = 364.0
+priv const CAMERA_JOYSTICK: i64 = 15
 priv const CAMERA_KEYS: [str; 14] = ["Pan left", "Pan right", "Tilt up", "Tilt down", "Zoom out", "Zoom in", "Focus near", "Focus far",
     "Stop camera", "Camera home", "Auto focus", "Manual focus", "Recall preset", "Return to mark"]
 
@@ -15,7 +16,11 @@ priv struct CameraWindow {
     note: TextLine
     mark: TextLine
     remember: Ref
-    saved: Option<freemix.routing.PtzBoardAction> = .None
+    joystick: Ref
+    stick: CameraStick = CameraStick {}
+    stick_label: TextLine
+    stick_on: bool = false
+    saved: Option<CameraMark> = .None
     selected: u64 = 0
 }
 
@@ -64,11 +69,16 @@ priv fn build_camera_window() -> CameraWindow needs { OutputKit, StudioWords } f
     menu_fill(mut speeds, [100, 250, 500, 1000], ["Speed 10%", "Speed 25%", "Speed 50%", "Speed 100%"])
     let help = text_line(root, 18.0, 68.0, 590.0, false, CAMERA_HEIGHT)
     put(mut help, "Arrow keys or mouse: up to 300 ms per press. Release to stop. Esc stops any move.")
+    let joystick = push_button(root, picks, "Enable joystick", CAMERA_JOYSTICK, camera_box(15))
+    OutputKit.enable(joystick, false)
+    let sticks = text_line(root, 18.0, 268.0, 590.0, false, CAMERA_HEIGHT)
+    put(mut sticks, "Left stick pans and tilts. Right stick up zooms in, right focuses farther away.")
     CameraWindow { win, picks, buttons, speeds, inputs: camera_menu(root, "Camera", 14.0, 196.0),
         slots: camera_menu(root, "Camera preset", 414.0, 196.0),
         status: text_line(root, 18.0, 46.0, 590.0, true, CAMERA_HEIGHT),
-        note: text_line(root, 18.0, 278.0, 590.0, false, CAMERA_HEIGHT),
+        note: text_line(root, 18.0, 324.0, 590.0, false, CAMERA_HEIGHT),
         mark: text_line(root, 18.0, 244.0, 590.0, false, CAMERA_HEIGHT),
+        joystick, stick_label: text_line(root, 18.0, 292.0, 590.0, false, CAMERA_HEIGHT),
         remember: push_button(root, picks, "Remember here", 14, camera_box(14)) }
 }
 
@@ -91,7 +101,21 @@ priv fn camera_slots(mut menu: IdMenu, presets: u16) needs { OutputKit, StudioWo
     menu_fill(mut menu, slots, titles)
 }
 
-priv fn camera_paint(mut b: CameraWindow, s: DeckSession) needs { OutputKit, StudioWords } {
+priv fn camera_stick_paint(mut b: CameraWindow, s: DeckSession, ready: bool, focused: bool) needs { OutputKit, StudioWords } {
+    let active = b.stick.target.is_some()
+    OutputKit.enable(b.joystick, focused && (active || ready))
+    if active != b.stick_on {
+        b.stick_on = active
+        OutputKit.title(b.joystick, words(if active { "Disable joystick" } else { "Enable joystick" }))
+    }
+    let driving = s.ptz.motion is .Some(m) && m.gesture is .Joystick(_)
+    put(mut b.stick_label, stick_title(b.stick, driving))
+    let free = s.ptz.motion.is_none() && !active
+    OutputKit.enable(b.inputs.view, free)
+    OutputKit.enable(b.speeds.view, free)
+}
+
+priv fn camera_paint(mut b: CameraWindow, s: DeckSession, focused: bool) needs { OutputKit, StudioWords } {
     let ids: Vec<u64> = []
     let names: Vec<str> = []
     let status = if s.denied { "Camera session refused" } else { "Connecting to camera desk" }
@@ -103,12 +127,12 @@ priv fn camera_paint(mut b: CameraWindow, s: DeckSession) needs { OutputKit, Stu
             names.push("PTZ input ${c.input.value}")
         }
         status = if ids.is_empty() { "No cameras granted at launch" } else { "Waiting for camera" }
-        ready = s.ptz.fresh && !page.closing && s.role.allows_transition() && s.sent.is_none() && s.ptz.motion.is_none() && s.ptz.beat.is_some()
+        ready = s.ptz.fresh && !page.closing && camera_control(s) && s.sent.is_none() && s.ptz.motion.is_none() && s.ptz.beat.is_some()
     }
     menu_fill(mut b.inputs, ids, names)
     let input = menu_id(b.inputs)
+    if camera_return(b.saved, s, input).is_none() { b.saved = .None }
     if input != b.selected {
-        b.saved = .None
         b.selected = input
         OutputKit.clear_choices(b.slots.view)
         b.slots.ids = []
@@ -130,29 +154,26 @@ priv fn camera_paint(mut b: CameraWindow, s: DeckSession) needs { OutputKit, Stu
         OutputKit.enable(b.buttons[i], allow)
     }
     OutputKit.enable(b.remember, ready && settled)
-    OutputKit.enable(b.inputs.view, s.ptz.motion.is_none())
     OutputKit.enable(b.slots.view, ready && !b.slots.ids.is_empty())
-    OutputKit.enable(b.speeds.view, s.ptz.motion.is_none())
+    camera_stick_paint(mut b, s, ready, focused)
     put(mut b.status, status)
     put(mut b.note, s.view.note)
-    let mark = if b.saved is .Some(.Goto { pan, tilt, .. }) { "Camera mark: pan ${pan}, tilt ${tilt}." }
+    let mark = if b.saved is .Some(m) { "Camera mark: pan ${m.at.pan}, tilt ${m.at.tilt}." }
         else { "Remember a settled position for this selection. Camera presets stay unchanged." }
     put(mut b.mark, mark)
 }
 
 priv fn camera_button(mut b: CameraWindow, mut s: DeckSession, i: u64, gesture: CameraGesture, now: u64)
-    needs { OutputKit, freemix.client.ClientTransport } {
+    needs { OutputKit, freemix.client.ClientTransport, freemix.devices.Gamepad } {
     let input = b.selected
+    if i == 8 { return stick_cancel(mut b.stick, mut s, input, now) }
     if input == 0 || input != menu_id(b.inputs) { return }
     if i == 14 {
-        if OutputKit.enabled(b.remember) && camera_row(s, input) is .Some(c) && c.position is .Some(p) {
-            b.saved = .Some(.Goto { input, pan: p.pan, tilt: p.tilt, zoom: p.zoom })
-        }
+        if OutputKit.enabled(b.remember) && camera_mark(s, input, now) is .Some(mark) { b.saved = .Some(mark) }
         return
     }
     if i >= b.buttons.len() || !OutputKit.enabled(b.buttons[i]) { return }
     let action: freemix.routing.PtzBoardAction = match i {
-        8 => .Stop { input },
         9 => .Home { input },
         10 | 11 => .Focus { input, auto: i == 10 },
         12 => {
@@ -160,7 +181,7 @@ priv fn camera_button(mut b: CameraWindow, mut s: DeckSession, i: u64, gesture: 
             if slot == 0 { return }
             .Recall { input, slot: (slot - 1).to_u16() }
         },
-        13 => match b.saved { .Some(a) => a, .None => return },
+        13 => match camera_return(b.saved, s, input) { .Some(a) => a, .None => return },
         _ => camera_nudge(input, i, menu_id(b.speeds)),
     }
     camera_press(mut s, action, gesture, now)
@@ -174,7 +195,7 @@ priv fn camera_backlog(last: u64, now: u64, queued: bool, draining: bool) -> boo
 }
 
 priv fn camera_event(mut b: CameraWindow, mut s: DeckSession, event: Ref, now: u64, draining: bool) -> bool
-    needs { OutputKit, KeyKit, freemix.client.ClientTransport } {
+    needs { OutputKit, KeyKit, freemix.client.ClientTransport, freemix.devices.Gamepad } {
     let kind = OutputKit.kind(event)
     if kind == 2 && s.ptz.motion is .Some(m) && m.gesture == .Mouse {
         camera_stop(mut s, m.input, now)
@@ -195,7 +216,7 @@ priv fn camera_event(mut b: CameraWindow, mut s: DeckSession, event: Ref, now: u
         return false
     }
     if code == 53 {
-        camera_stop(mut s, b.selected, now)
+        stick_cancel(mut b.stick, mut s, b.selected, now)
         return true
     }
     if KeyKit.flags(event) & 0x1e0000 != 0 { return false }
@@ -204,8 +225,25 @@ priv fn camera_event(mut b: CameraWindow, mut s: DeckSession, event: Ref, now: u
     true
 }
 
+priv fn camera_focused(app: Ref, win: Ref) -> bool needs { OutputKit, KeyKit } {
+    OutputKit.active(app) && KeyKit.is_key(win) && OutputKit.visible(win) && !OutputKit.minimized(win)
+}
+
+priv fn camera_pick(mut b: CameraWindow, mut s: DeckSession, focused: bool, draining: bool, now: u64) -> i64
+    needs { OutputKit, KeyKit, freemix.client.ClientTransport, freemix.devices.Gamepad } {
+    if OutputKit.count(b.picks) == 0 { return -1 }
+    let tag = OutputKit.tag(OutputKit.object(b.picks, 0))
+    OutputKit.remove_all(b.picks)
+    // Keep the time from before AppKit tracked the button. A tracking delay
+    // cannot give a queued action a new deadline.
+    if tag != 99 && tag != CAMERA_JOYSTICK && focused && KeyKit.is_key(b.win) && tag >= 0 && (!draining || tag == 8) {
+        camera_button(mut b, mut s, tag.to_u64(), .Mouse, now)
+    }
+    tag
+}
+
 priv fn run_ptz_window(target: DeckTarget)
-    needs { OutputKit, KeyKit, StudioWords, std.sys.Clock, freemix.client.ClientTransport } fails { OutputsError } {
+    needs { OutputKit, KeyKit, StudioWords, std.sys.Clock, freemix.client.ClientTransport, freemix.devices.Gamepad } fails { OutputsError } {
     if !(std.os.target() is .MacOs) { fail OutputsError.Unsupported }
     if OutputKit.main_thread() == 0 { fail OutputsError.MainThreadRequired }
     let pool = OutputKit.pool()
@@ -232,22 +270,18 @@ priv fn run_ptz_window(target: DeckTarget)
         let now = std.sys.Clock.now() / 1_000_000
         draining = camera_backlog(last, now, e.is_some(), draining)
         last = now
-        let focused = OutputKit.active(app) && KeyKit.is_key(b.win) && OutputKit.visible(b.win) && !OutputKit.minimized(b.win)
+        let focused = camera_focused(app, b.win)
         camera_guard(mut s, focused, OutputKit.pressed(OutputKit.event_class()) & 1 != 0, now)
         if e is .Some(event) {
             if !focused || !camera_event(mut b, mut s, event, now, draining) { OutputKit.send(app, event) }
         }
         if !OutputKit.visible(b.win) && !OutputKit.minimized(b.win) && !OutputKit.hidden(app) { return }
-        if OutputKit.count(b.picks) > 0 {
-            let tag = OutputKit.tag(OutputKit.object(b.picks, 0))
-            OutputKit.remove_all(b.picks)
-            if tag == 99 { return }
-            // Keep the time from before AppKit tracked the button, so a long
-            // tracking delay cannot give a queued action a new deadline.
-            if focused && KeyKit.is_key(b.win) && tag >= 0 && (!draining || tag == 8) { camera_button(mut b, mut s, tag.to_u64(), .Mouse, now) }
-        }
+        let tag = camera_pick(mut b, mut s, focused, draining, now)
+        if tag == 99 { return }
         s.step(target, std.sys.Clock.now() / 1_000_000)
-        camera_paint(mut b, s)
+        let active = focused && !draining && camera_focused(app, b.win)
+        stick_turn(mut b.stick, mut s, b.selected, menu_id(b.speeds), active && b.selected == menu_id(b.inputs), tag == CAMERA_JOYSTICK, std.sys.Clock.now() / 1_000_000)
+        camera_paint(mut b, s, active)
         OutputKit.update(app)
     }
 }

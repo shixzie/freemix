@@ -43,6 +43,10 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     run_doctor(args.view_of())
                 } else if !args.is_empty() && args[0] == "export" {
                     provide { freemix.process.Processes.Posix } { run_movie_export(args.view_of()) }
+                } else if !args.is_empty() && args[0] == "import-hap" {
+                    provide { freemix.live_sink.VolumeSys } {
+                        provide { freemix.process.Processes.Posix, freemix.live_sink.Volume.Posix } { run_hap_import(args.view_of()) }
+                    }
                 } else if !args.is_empty() && args[0] == "support-bundle" {
                     provide { std.tasks.PoolTasks } { run_support(args) }
                 } else if !args.is_empty() && args[0] == "stream-services" {

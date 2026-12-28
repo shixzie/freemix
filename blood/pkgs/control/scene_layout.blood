@@ -88,6 +88,7 @@ priv fn saved_scene_layer(l: freemix.protocol.WireSceneLayer) -> freemix.model.L
         geometry: saved_scene_geometry(l.geometry), crop: saved_scene_crop(l.crop), mask: saved_scene_mask(l.mask), key: saved_scene_key(l.key),
         matte: saved_scene_matte(l.matte),
         effects: saved_scene_effects(l.effects),
+        modulation: l.modulation.clone(),
     }
 }
 
@@ -101,6 +102,7 @@ pub fn scene_plan(edit: freemix.protocol.SceneEdit) -> Result<ControlCommandPlan
     let scene = saved_scene_id(edit.scene)
     let command: freemix.engine.EngineCommand = match edit.operation {
         .Flatten { mode } => .SetSceneFlatten { scene, mode: match mode { .Auto => .Auto, .Precompose => .Precompose } },
+        .Reference { reference } => .SetSceneReference { scene, reference },
         .Layer { layer, change, continues, gesture } => {
             let change: freemix.model.SceneLayerChange = match change {
                 .Geometry { geometry } => .Geometry { geometry: saved_scene_geometry(geometry) },
@@ -114,6 +116,7 @@ pub fn scene_plan(edit: freemix.protocol.SceneEdit) -> Result<ControlCommandPlan
                 .Key { key } => .Key { key: saved_scene_key(key) },
                 .Matte { matte } => .Matte { matte: saved_scene_matte(matte) },
                 .Effects { effects } => .Effects { effects: saved_scene_effects(effects) },
+                .Modulation { settings } => .Modulation { settings: settings.clone() },
                 .Source { source } => .Source { source: saved_scene_source(source) },
             }
             .EditSceneLayer { edit: freemix.engine.SceneLayerEdit { scene, layer: saved_scene_layer_id(layer), change, continues, gesture } }
@@ -215,6 +218,7 @@ priv fn public_scene_layer(l: freemix.model.Layer) -> Option<freemix.protocol.Wi
         source: public_scene_source(l.source),
         geometry, crop: public_scene_crop(l.crop), mask: public_scene_mask(l.mask), key: public_scene_key(l.key),
         matte: move matte, effects: public_scene_effects(l.effects),
+        modulation: l.modulation.clone(),
     })
 }
 
@@ -231,7 +235,7 @@ pub fn scene_layout_from_engine(scene: freemix.types.SceneId, layout: freemix.en
     for layer in layout.layers { layers.push(public_scene_layer(layer)?) }
     try {
         let out = freemix.protocol.SceneLayout.pack(public_scene_id(scene), layout.width.to_u32(), layout.height.to_u32(),
-            public_scene_flatten(layout.flatten), layers)?
+            public_scene_flatten(layout.flatten), layers, layout.reference)?
         out.top_layer = std.num.min<u64>(layout.top_layer, std.u32.MAX.to_u64()).to_u32()
         .Some(out)
     } catch { _ => .None }
@@ -259,6 +263,7 @@ pub fn scene_edit_from_engine(edit: freemix.engine.SceneLayerEdit) -> Option<fre
         .Matte { matte: .Some(m) } => .Matte { matte: .Some(public_scene_matte(m)?) },
         .Matte { matte: .None } => .Matte { matte: .None },
         .Effects { effects } => .Effects { effects: public_scene_effects(effects) },
+        .Modulation { settings } => .Modulation { settings: settings.clone() },
         .Source { source } => .Source { source: public_scene_source(source) },
     }
     let out = freemix.protocol.SceneEdit { scene: public_scene_id(edit.scene),
@@ -267,7 +272,7 @@ pub fn scene_edit_from_engine(edit: freemix.engine.SceneLayerEdit) -> Option<fre
     .Some(move out)
 }
 
-/// The public record of a layer or flatten event; `None` for other events.
+/// The public record of a layer or scene setting event. Other events return `None`.
 /// `show` is the show right after the commit. Anything the wire cannot carry
 /// is left out, which tells clients to query the scene.
 pub fn scene_change_from_event(show: freemix.engine.ShowState, event: freemix.engine.EngineEvent)
@@ -282,11 +287,14 @@ pub fn scene_change_from_event(show: freemix.engine.ShowState, event: freemix.en
                 scene: public_scene_id(scene), layer: public_scene_layer_id(layer), edit: move named, layout: move public,
             })
         },
-        .SceneFlattenChanged { scene } => {
+        .SceneFlattenChanged { scene } | .SceneReferenceChanged { scene } => {
             let public = scene_layout_from_show(show, scene)
             let named: Option<freemix.protocol.SceneEdit> = .None
             if public is .Some(layout) {
-                named = .Some(freemix.protocol.SceneEdit { scene: layout.scene, operation: .Flatten { mode: layout.flatten } })
+                let operation: freemix.protocol.SceneOperation = if event is .SceneReferenceChanged { .. } {
+                    .Reference { reference: layout.reference }
+                } else { .Flatten { mode: layout.flatten } }
+                named = .Some(freemix.protocol.SceneEdit { scene: layout.scene, operation })
             }
             .Some(freemix.protocol.SceneLayoutChange { scene: public_scene_id(scene), layer: .None, edit: move named, layout: move public })
         },
@@ -334,7 +342,10 @@ pub fn scene_changes_from_events(show: freemix.engine.ShowState, events: Vec<fre
         let .Some(change) = out[at].clone() else { continue }
         let last = !settled.contains(change.scene)
         if last { settled.push(change.scene) }
-        let size = if change.layout is .Some(layout) { layout.packed.len() + SCENE_LAYOUT_FIELDS } else { 0 }
+        let size = if change.layout is .Some(layout) {
+            if layout.modulations.is_empty() && layout.reference.is_none() { layout.packed.len() + SCENE_LAYOUT_FIELDS }
+            else { std.json.encode(std.json.encode(layout)).len() }
+        } else { 0 }
         if last && size <= room { room -= size } else {
             change.layout = .None
             out[at] = .Some(change)

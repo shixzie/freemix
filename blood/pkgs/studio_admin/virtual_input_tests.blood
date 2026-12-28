@@ -1,0 +1,37 @@
+namespace freemix.studio_admin
+
+test "virtual input: the Inputs desk reads the full look and sends a guarded patch without changing the original" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = start(.Graphics)?
+        let .Snapshot(data) = picture(5, freemix.protocol.LiveLanEntry {}) else { assert false; return }
+        let wide = es_input(1)
+        let alias = es_input(2)
+        alias.shows = .Some(wide.input)
+        alias.look = .Some(freemix.protocol.WireInputLook { opacity: .Some(255), effects: .Some([]) })
+        data.inputs = [wide.clone(), alias.clone()]
+        inject(.Snapshot(data))?
+        s.step(target()?, 3)
+        let first = s.view()
+        assert first.catalogue_server == .Some(identity()) && first.catalogue[1] == alias
+        let effects = [freemix.protocol.WireLayerEffect { name: "flip", parameters: [1, 0] }].to_vec()
+        let op = freemix.protocol.InputCommand.Look { input: alias.input, look: freemix.protocol.WireInputLook { effects: .Some(effects.clone()) } }
+        assert !s.act(.Inputs { operation: op.clone(), revision: 4 }, 4)
+        assert s.act(.Inputs { operation: op.clone(), revision: 5 }, 5)
+        let cmd = last_command()?
+        assert cmd.payload == .Inputs { operation: op } && cmd.expected_revision == .Some(5)
+        answer(.Accepted { id: cmd.id, revision: 6, scheduled_frame: .None })?
+        s.step(target()?, 6)
+        assert !s.settled() && s.view().catalogue[1] == alias
+        alias.look = .Some(freemix.protocol.WireInputLook { opacity: .Some(255), effects: .Some(effects) })
+        let change = freemix.protocol.InputChange.Updated { row: freemix.protocol.InputUpdate { row: alias.clone() }, replaced: false }
+        inject(batch(6, .InputLifecycleChanged { change, history: es_history(1) }))?
+        s.step(target()?, 7)
+        assert s.settled() && s.view().catalogue_revision == 6
+        assert s.view().catalogue[1] == alias && s.view().catalogue[0] == wide
+        let replaced = freemix.protocol.InputChange.Updated { row: freemix.protocol.InputUpdate { row: wide }, replaced: true }
+        inject(batch(7, .InputLifecycleChanged { change: replaced, history: es_history(2) }))?
+        s.step(target()?, 8)
+        assert s.view().inputs[0].source_revision == 7 && s.view().inputs[1].source_revision == 5
+        assert s.view().catalogue[1] == alias
+    }
+}

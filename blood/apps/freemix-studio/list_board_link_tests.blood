@@ -17,7 +17,7 @@ priv struct LbltRig {
 }
 
 /// What was sent besides reads.
-priv struct LbltSent { orders: Vec<LbWireCommand> = [], texts: Vec<str> = [] }
+priv struct LbltSent { orders: Vec<freemix.protocol.CommandMessage> = [], texts: Vec<str> = [] }
 
 // One pass of both sides, with frames and jobs handed over directly.
 priv fn lblt_pass(mut r: LbltRig) needs { freemix.client.ClientTransport } fails { freemix.studio_admin.AdminError } {
@@ -38,9 +38,9 @@ priv fn lblt_pass(mut r: LbltRig) needs { freemix.client.ClientTransport } fails
 }
 
 priv fn lblt_answer(r: LbltRig, id: str, reply: freemix.protocol.ListEditReply) needs { freemix.client.ClientTransport }
-    fails { freemix.client.ClientTransportError } {
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
     let msg = freemix.protocol.ListEditMessage { request_id: id.clone(), server: td_server(), revision: r.revision, reply: reply.clone() }
-    freemix.client.ClientTransport.inject_inbound("${std.json.encode<LbWireIn>(.Server(.ListEdit(msg)))}\n")?
+    td_inject(.ListEdit(msg))?
 }
 
 // One page as the daemon makes it.
@@ -61,14 +61,13 @@ priv fn lblt_items(mut r: LbltRig, request: freemix.protocol.ListEditRequest, se
 
 // Answers every read from what the server holds, and returns the rest.
 priv fn lblt_serve(mut r: LbltRig, passes: u64 = 8) -> LbltSent needs { freemix.client.ClientTransport }
-    fails { freemix.studio_admin.AdminError, freemix.client.ClientTransportError } {
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
     let out = LbltSent {}
     for _ in 0..passes {
         lblt_pass(mut r)?
         while freemix.client.ClientTransport.outbound_take() is .Some(line) {
-            let .Ok(read) = (try std.json.decode<LbWireOut>(line.trim())) else { continue }
-            let .Client(ask) = read
-            match ask {
+            if line.starts_with("Bearer ") { continue }
+            match freemix.protocol.decode_client_line(line)? {
                 .Command(order) => out.orders.push(order.clone()),
                 .ListEditRequest(request) => match request.part {
                     .Lists => lblt_answer(r, request.request_id, .Lists { offset: 0, total: 1,
@@ -79,6 +78,7 @@ priv fn lblt_serve(mut r: LbltRig, passes: u64 = 8) -> LbltSent needs { freemix.
                     }
                     .M3u { .. } => out.texts.push(request.request_id.clone()),
                 },
+                _ => (),
             }
         }
     }
@@ -92,14 +92,15 @@ priv fn lblt_new(items: Vec<u32>) -> LbltRig needs { freemix.client.ClientTransp
     r
 }
 
+priv fn lblt_hide_files(mut r: LbltRig) {
+    r.sheet.rows = r.sheet.rows.map { row => freemix.protocol.ListEditRow { label: "Item ${row.item}", uri: .None, ..row.clone() } }
+}
+
 priv fn lblt_open(role: freemix.protocol.Role, page: u64 = 100) -> LbltRig needs { freemix.client.ClientTransport }
     fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
     let r = lblt_new([1, 2, 3])
     r.page = page
-    if !freemix.protocol.list_edit_allows(role, false) {
-        // The daemon tells only editors what the files are.
-        r.sheet.rows = r.sheet.rows.map { row => freemix.protocol.ListEditRow { label: "Item ${row.item}", uri: .None, ..row.clone() } }
-    }
+    if !freemix.protocol.list_edit_allows(role, false) { lblt_hide_files(mut r) }
     lblt_pass(mut r)?
     td_hello(role)?
     let sent = lblt_serve(mut r)?
@@ -132,24 +133,17 @@ priv fn lblt_event(revision: u64, kind: str) -> freemix.protocol.ServerMessage {
 test "list board: the page's lines have the envelope of the shared protocol" {
     let command = freemix.protocol.ListEditCommand { input: 5, operation: .Remove { items: [2] } }
     let .Some(mine) = lb_wire_edit("a", "k", 5, command) else { assert false; return }
-    let shared = freemix.protocol.encode_client_line(.Command(freemix.protocol.CommandMessage {
-        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: "a", idempotency_key: "k", expected_revision: .Some(5), deadline_ms: .None,
-        payload: .Undo { expected_edit: 7 },
-    }))?
-    let mark = "\"payload\":"
-    let at = std.text.find(shared, mark)? + mark.len()
-    assert mine.starts_with("${shared[0..at]}") && "${mine[at..mine.len()]}".starts_with("{\"ListEdit\":{\"operation\":{") && mine.ends_with("\n")
+    assert awst_command(mine)? == awst_order("a", "k", 5, .ListEdit { operation: command.clone() })
     let request = freemix.protocol.ListEditRequest { request_id: "r", part: .M3u { input: 5 } }
     let .Some(ask) = lb_wire_ask(request) else { assert false; return }
-    assert ask.starts_with("{\"Client\":{\"0\":{\"ListEditRequest\":{\"0\":{\"request_id\":\"r\"")
+    assert freemix.protocol.decode_client_line(ask)? == .ListEditRequest(request.clone())
     // Nothing that is not valid leaves or enters.
     assert lb_wire_ask(freemix.protocol.ListEditRequest { request_id: "", ..request }).is_none()
     assert lb_wire_edit("a", "k", 5, freemix.protocol.ListEditCommand { input: 0, operation: .Remove { items: [2] } }).is_none()
     let msg = freemix.protocol.ListEditMessage { request_id: "r", server: td_server(), revision: 5, reply: .Items { sheet: lbt_sheet(lbt_rows([1, 2])) } }
-    let line = "${std.json.encode<LbWireIn>(.Server(.ListEdit(msg.clone())))}\n"
-    assert lb_wire_answer(line) == .Some(msg.clone()) && lb_wire_answer(line.trim()).is_none() && lb_wire_answer(shared).is_none() && lb_wire_answer("").is_none()
-    msg.reply = .M3u { input: 0, text: "x" }
-    assert lb_wire_answer("${std.json.encode<LbWireIn>(.Server(.ListEdit(msg)))}\n").is_none()
+    let line = awst_line(.ListEdit(msg.clone()))?
+    assert lb_wire_answer(line) == .Some(msg.clone()) && lb_wire_answer(line.trim()).is_none() && lb_wire_answer(mine).is_none() && lb_wire_answer("").is_none()
+    assert lb_wire_answer(line.replace("\"request_id\":\"r\"", "\"request_id\":\"\"")).is_none()
 }
 
 test "list board: the session reads every page of the list, follows its clock without the rows and leaves when hidden" {
@@ -163,7 +157,7 @@ test "list board: the session reads every page of the list, follows its clock wi
         r.sheet.active = 2
         r.now += LBL_POLL_MS
         let _ = lblt_serve(mut r)?
-        assert r.reads == 2 && r.port.data.current && lb_playing_text(r.port.state, r.port.data).en.starts_with("Playing: 2. Item 2   ·   0:09/0:20")
+        assert r.reads == 2 && r.port.data.current && lb_playing_text(r.port.state, r.port.data).en == "Playing   ·   0:09/0:20   ·   whole list 1:00   ·   2. Item 2"
         // A file was measured: the rows are read again, and nothing stops.
         r.sheet.known_ms = 70_000
         r.now += LBL_POLL_MS
@@ -186,6 +180,28 @@ test "list board: the session reads every page of the list, follows its clock wi
     }
 }
 
+test "list board: a probe replaces a provisional reader length even when the total stays the same" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = lblt_open(.Admin)?
+        r.sheet.rows[0].length = .None
+        list_board_link_job(mut r.link, .Refresh, r.now)
+        let _ = lblt_serve(mut r)?
+        assert lb_end_text(r.port.state).en == "End ?" && r.reads == 2
+        r.now += LBL_POLL_MS
+        let _ = lblt_serve(mut r)?
+        assert r.reads == 3
+        r.sheet.rows[0].length = .Some(freemix.protocol.MediaListItemLength { frames: 500, rate: freemix.types.FPS_25 })
+        r.now += LBL_POLL_MS
+        let _ = lblt_serve(mut r)?
+        assert r.reads == 3
+        r.now += LBL_MEASURE_MS
+        r.link.heard_at = r.now
+        let _ = lblt_serve(mut r)?
+        assert r.reads == 5 && r.port.data.current && lb_end_text(r.port.state).en == "End 500"
+        assert lb_playing_text(r.port.state, r.port.data).en.contains("whole list 1:00")
+    }
+}
+
 test "list board: an edit goes out once with the newest revision and is read back" {
     provide { freemix.client.ClientTransport.Memory } {
         let r = lblt_open(.Graphics)?
@@ -199,7 +215,7 @@ test "list board: an edit goes out once with the newest revision and is read bac
         let sent = lblt_serve(mut r)?
         assert sent.orders.len() == 1
         let order = sent.orders[0]
-        let .ListEdit { operation } = order.payload
+        let .ListEdit { operation } = order.payload else { assert false; return }
         assert order.idempotency_key == "run1-list-1" && order.id == order.idempotency_key && order.expected_revision == .Some(6)
         assert operation == freemix.protocol.ListEditCommand { input: 5, operation: .Rename { item: 1, title: .Some("Opening") } }
         r.revision = 7
@@ -227,6 +243,72 @@ test "list board: a change between the picture and the press sends nothing and k
         kst_reject(sent.orders[0].id, "invalid_argument", "local-secret detail")?
         let _ = lblt_serve(mut r)?
         assert lb_touched(r.port.state, .Title) && lb_hint(r.port.state, r.port.data).en == "Not done: The server refused this."
+    }
+}
+
+test "list board: a queued cue cannot cross a take onto Program" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = lblt_open(.Operator)?
+        lblt_press(mut r, LB_BELOW)
+        let .Some(operation) = lbt_press(mut r.port.state, r.port.data, LB_CUE) else { assert false; return }
+        td_inject(td_program(6, 5))?
+        r.revision = 6
+        r.sheet.on_air = true
+        list_board_link_step(mut r.link, td_target()?, r.now + 1)
+        assert !lbl_current(r.link) && !lbl_for_view(r.link, operation)
+        list_board_link_job(mut r.link, .Send { epoch: r.port.data.epoch, operation: operation.clone() }, r.now + 1)
+        assert lblt_serve(mut r)?.orders.is_empty() && r.port.data.current && !lbl_for_view(r.link, operation)
+        assert r.reads == 1 && lb_on_air(r.port.state) && r.port.state.item == 2 && r.port.state.flight.is_none()
+        lblt_press(mut r, LB_CUE)
+        assert lblt_serve(mut r, 2)?.orders.is_empty() && r.port.state.again == LB_CUE
+        lblt_press(mut r, LB_CUE)
+        let sent = lblt_serve(mut r, 2)?
+        assert sent.orders.len() == 1 && sent.orders[0].expected_revision == .Some(6)
+        assert sent.orders[0].payload is .ListEdit { operation: command } && command.input == 5 && command.operation == .Select { item: 2 }
+    }
+}
+
+test "list board: a queued edit belongs to one input and one active item, independent of the playhead" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = lblt_open(.Admin)?
+        lbt_title(mut r.port.state, "Opening")
+        let .Some(operation) = lbt_press(mut r.port.state, r.port.data, LB_SAVE_TITLE) else { assert false; return }
+        r.sheet.clock = .Some(freemix.protocol.ListEditClock { position_ms: 6_000, duration_ms: .Some(20_000) })
+        r.now += LBL_POLL_MS
+        let _ = lblt_serve(mut r)?
+        assert lbl_for_view(r.link, operation)
+        r.sheet.active = 2
+        r.now += LBL_POLL_MS
+        let _ = lblt_serve(mut r)?
+        assert !lbl_for_view(r.link, operation)
+        let other = LbOperation { act: .Export { input: 2 }, stamp: r.link.stamp, ..operation.clone() }
+        assert !lbl_for_view(r.link, other)
+        list_board_link_job(mut r.link, .Send { epoch: r.port.data.epoch, operation }, r.now + 1)
+        assert lblt_serve(mut r)?.orders.is_empty() && lb_touched(r.port.state, .Title) && r.port.state.warn
+    }
+}
+
+test "list board: live transport rejects a queued Next after Auto Next, then sends one fresh step" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = lblt_open(.Operator)?
+        let .Some(operation) = lbt_press(mut r.port.state, r.port.data, LB_NEXT_ITEM) else { assert false; return }
+        r.sheet.active = 2
+        r.revision = 6
+        td_inject(lblt_event(6, "media_list_item_changed"))?
+        assert lblt_serve(mut r)?.orders.is_empty() && lb_active(r.port.state) == 2
+        assert !lbl_for_view(r.link, LbOperation { stamp: r.link.stamp, ..operation.clone() })
+        list_board_link_job(mut r.link, .Send { epoch: r.port.data.epoch, operation }, r.now + 1)
+        assert lblt_serve(mut r)?.orders.is_empty() && r.port.state.warn && r.port.state.flight.is_none()
+        lblt_press(mut r, LB_NEXT_ITEM)
+        let sent = lblt_serve(mut r, 2)?
+        assert sent.orders.len() == 1 && sent.orders[0].payload == .Media { input: input_wire(5), operation: .Next }
+        assert sent.orders[0].expected_revision == .Some(6)
+        td_answer(.Accepted { id: sent.orders[0].id.clone(), revision: 7, scheduled_frame: .None })?
+        r.sheet.active = 3
+        r.revision = 7
+        td_inject(lblt_event(7, "media_list_item_changed"))?
+        assert lblt_serve(mut r)?.orders.is_empty() && r.port.state.flight.is_none() && lb_active(r.port.state) == 3
+        assert !lb_enabled(r.port.state, r.port.data, LB_NEXT_ITEM)
     }
 }
 
@@ -300,6 +382,30 @@ test "list board: a reading that is ahead waits for its events, and an unknown e
         td_hello(.Graphics)?
         let _ = lblt_serve(mut r)?
         assert r.port.data.current && r.port.data.epoch == 1 && lb_count(r.port.state) == 2
+    }
+}
+
+test "list board: an editor reconnecting as an operator loses every address before the next page" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = lblt_open(.Graphics)?
+        lb_search(mut r.port.state, "clips/1.mp4", .Video)
+        lb_type_files(mut r.port.state, "private.wav")
+        assert r.port.state.shown == [1]
+        td_inject(lblt_event(7, "unknown"))?
+        lblt_pass(mut r)?
+        r.now += KS_RESYNC_MS
+        lblt_pass(mut r)?
+        assert r.link.phase == .Greeting
+        td_hello(.Operator)?
+        lblt_pass(mut r)?
+        assert r.port.data.role == .Some(.Operator) && r.port.data.epoch == 2 && !r.port.data.current
+        assert r.port.data.view.is_none() && r.port.state.view.is_none() && r.port.state.files.is_empty()
+        assert r.port.state.search.is_empty() && r.port.state.filter == .All
+        lblt_hide_files(mut r)
+        let _ = lblt_serve(mut r)?
+        assert r.port.data.current && lb_count(r.port.state) == 3
+        lb_search(mut r.port.state, "clips", .All)
+        assert r.port.state.shown.is_empty()
     }
 }
 

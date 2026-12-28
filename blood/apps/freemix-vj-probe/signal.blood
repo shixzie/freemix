@@ -38,7 +38,7 @@ priv struct Run {
 }
 
 priv fn start_signal(marker: freemix.live_video.ProgramMarker, target: freemix.model.SceneLayerRef) -> Run fails { ProbeError } {
-    let modulation = freemix.modulation.Modulation { target: "opacity", source: .Band { index: 5 }, fall_ms: 1000 }
+    let modulation = freemix.types.Modulation { target: "opacity", source: .Band { index: 5 }, fall_ms: 1000 }
     let bank = freemix.live_video.OpacityBank.new()
     let binding = freemix.live_video.OpacityBinding { id: 1, target, modulation: modulation.clone() }
     if !marker.bind(mut bank, binding) { fail ProbeError { why: "could not bind the marker" } }

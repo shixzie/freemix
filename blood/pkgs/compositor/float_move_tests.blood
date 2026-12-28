@@ -1,6 +1,6 @@
 namespace freemix.compositor
 
-priv const MOVES: [FloatMove; 5] = [.Fly, .FlyRotate, .Cube, .CubeZoom, .CrossZoom]
+priv const MOVES: [freemix.types.FrameMove; 5] = [.Fly, .FlyRotate, .Cube, .CubeZoom, .CrossZoom]
 
 // Red counts columns and green counts rows, both times `gain`.
 priv fn mv_ramp(w: u64, h: u64, gain: f32) -> FloatPicture {
@@ -46,7 +46,7 @@ test "float motion: a half-turned cube mirrors itself with no gap at the edge" {
     let from = mv_ramp(12, 5, 1.0)
     let to = from.clone()
     for y in 0..5 { for x in 0..12 { to.data[(y * 12 + x) * 4] = (11 - x).to_f32() } }
-    for kind in [FloatMove.Cube, FloatMove.CubeZoom] {
+    for kind in [freemix.types.FrameMove.Cube, freemix.types.FrameMove.CubeZoom] {
         let out = float_move(kind, from, to, 1, 2)?
         for y in 0..5 {
             for x in 0..12 {
@@ -117,4 +117,52 @@ test "float motion: bad progress, sizes and bands are refused before drawing" {
     let short = a.clone()
     short.data.truncate(20)
     assert (try float_move(.Cube, a, short, 1, 2)) is .Err(.Layout { .. })
+}
+
+// Reference evaluated independently at every texel. It does not use the
+// axis table or the camera planner.
+priv fn mv_scalar_point(a: FloatPicture, b: FloatPicture, fly: bool, x: u64, y: u64, n: u64, d: u64) -> simd<f32, 4> {
+    let cx = (a.width - 1).to_f64() / 2.0
+    let cy = (a.height - 1).to_f64() / 2.0
+    let sx = x.to_f64() - cx
+    let sy = y.to_f64() - cy
+    if fly {
+        let scale = (d + n).to_f64() / (2 * d).to_f64()
+        let dx = sx - (a.width * (d - n)).to_f64() / d.to_f64()
+        let over = move_sample(b, dx / scale + cx, sy / scale + cy, .None)
+        return over + std.simd.f32x4.load_slice(a.data, (y * a.width + x) * 4) * std.simd.f32x4.splat(1.0 - over.lane(3))
+    }
+    let first = (d + 2 * n).to_f64() / d.to_f64()
+    let second = (3 * d - 2 * n).to_f64() / d.to_f64()
+    mix_float(move_sample(a, sx / first + cx, sy / first + cy, .None),
+        move_sample(b, sx / second + cx, sy / second + cy, .None), (n.to_f64() / d.to_f64()).to_f32())
+}
+
+test "float motion: shared axis maps match the independent per-pixel equations and refuse stale canvases" {
+    let w = 19u64
+    let h = 11u64
+    let a = mv_ramp(w, h, 0.4)
+    let b = mv_ramp(w, h, -0.2)
+    for i in 0..w * h { b.data[4 * i + 3] = (i % 7).to_f32() / 6.0 }
+    let wrong = mv_ramp(h, w, 0.0)
+    for kind in [freemix.types.FrameMove.Fly, freemix.types.FrameMove.CrossZoom] {
+        let fly = kind == .Fly
+        for n in [1u32, 3, 6, 10] {
+            let plan = FloatMovePlan.compile(kind, a, b, n, 11)?
+            let .Some(taps) = plan.scale_taps(w, h) else { assert false; return }
+            assert taps.len() == (w + h) * (if fly { 2 } else { 4 })
+            assert plan.scale_taps(h, w).is_none()
+            let result = Vec.filled(w * h * 4, 99.0f32)
+            assert (try plan.band(a, wrong, mut result, 0)).is_err()
+            for v in result { assert v == 99.0 }
+            let reference = result.clone()
+            for y in 0..h {
+                plan.band(a, b, mut result[y * w * 4..(y + 1) * w * 4], y)?
+                for x in 0..w {
+                    mv_scalar_point(a, b, fly, x, y, n.to_u64(), 11).store_slice(mut reference, (y * w + x) * 4)
+                }
+            }
+            assert result == reference
+        }
+    }
 }

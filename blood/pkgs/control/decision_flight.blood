@@ -47,7 +47,13 @@ priv fn write_decision(
         core.decision_waits = true
         return .Waiting
     }
-    if (try confirm_checkpoint(mut core, root)).is_err() { return .Lost }
+    if (try confirm_checkpoint(mut core, root)) is .Err(why) {
+        if why is .Pending {
+            core.decision_waits = true
+            return .Waiting
+        }
+        return .Lost
+    }
     let .Ok(mark) = (try journal_position(core)) else { return .Lost }
     // Moved timer anchors stay out of the journal, where an older daemon would
     // refuse them. The next progress mark, within a second, has them again.

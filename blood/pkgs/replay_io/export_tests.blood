@@ -178,7 +178,7 @@ test "a two-camera reel exports to a real MP4 and only then frees its media" {
             // A frame damaged on disk fails the job instead of being exported.
             s.submit_export(job(3), "${dir}/bad.mkv", reel()?)?
             let .Some(p) = place_at(s, cam(1), tick(20)) else { return }
-            write_blocks(media_path(s.config, media_name(s.media[p.media])), s.media[p.media].entries[p.entry].offset + 70, [[1u8]], false)?
+            write_blocks(media_path(s, s.media[p.media]), s.media[p.media].entries[p.entry].offset + 70, [[1u8]], false)?
             assert run(mut e, mut s)? is .Failed { .. }
             let names: Vec<str> = []
             for f in std.sys.Fs.list(dir)? { names.push(f.name.clone()) }

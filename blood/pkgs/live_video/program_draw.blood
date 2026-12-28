@@ -52,7 +52,7 @@ priv fn plain_program(show: freemix.engine.ShowState, mix: freemix.switcher.MixS
     true
 }
 
-priv fn program_draw(show: freemix.engine.ShowState, mix: freemix.switcher.MixState,
+priv fn program_draw(frame: OpacityFrame, c: Canvas, show: freemix.engine.ShowState, mix: freemix.switcher.MixState,
     sources: [freemix.render.SourceFrame], request: u64) -> Option<ProgramDraw> {
     if !plain_program(show, mix) { return .None }
     let .Input(input) = mix.program else { return .None }
@@ -63,7 +63,7 @@ priv fn program_draw(show: freemix.engine.ShowState, mix: freemix.switcher.MixSt
         if show.scenes[n].id == scene { return .None }
     }
     if show.scenes[s].background.alpha != 255 || show.scenes[s].layers.len() != 2 { return .None }
-    let order = draw_order(show.scenes[s].layers)
+    let order = draw_order(frame, c, show, show.scenes[s])
     let .Some(base) = device_layer(show, show.scenes[s].layers[order[0]]) else { return .None }
     let .Some(inset) = device_layer(show, show.scenes[s].layers[order[1]]) else { return .None }
     if base == inset || show.scenes[s].layers[0].id == show.scenes[s].layers[1].id { return .None }

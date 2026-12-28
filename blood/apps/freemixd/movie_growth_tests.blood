@@ -1,0 +1,77 @@
+namespace freemixd_main
+
+priv fn first_recorded_picture(handle: u64)
+    needs { freemix.live_source.Sources, std.sys.Clock, std.sys.Stdio, std.test.Asserts }
+    fails { freemix.live_source.SourceError } {
+    // An idle poll returns immediately between growth measurements.
+    let until = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < until {
+        freemix.live_source.Sources.poll(10)
+        let block = freemix.live_source.Sources.read(handle, 1_600)?
+        if block.state is .Failed { error } { fail error }
+        if block.state == .Playing {
+            assert block.position_ms == 0
+            assert block.image.is_some()
+            return
+        }
+        if block.state == .Paused || block.state == .Ended { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    std.sys.Stdio.eprintln(std.text.show(freemix.live_source.Sources.status(handle)?))
+    fail freemix.live_source.SourceError.Stalled
+}
+
+test "native movie: a growth edit supersedes an old probe and only an explicit reopen adopts an equal-size replacement" {
+    provide { NativeTestHost, std.sys.SystemStdio, InputQueue.Live, TimedImageQueue.Off } {
+        provide { freemix.process.Processes.Posix, freemix.live_source.FileBirths.Unknown, freemix.live_sink.RecordDesk.Off } {
+            provide { freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+                if (try freemix.live_sink.Sinks.probe()).is_err() {
+                    assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+                    return
+                }
+                let tmp = std.test.TempDir.with_prefix("fm-film")?
+                defer std.test.TempDir.close_quiet(move tmp)
+                let p = default_demo_project()?
+                p.settings.video.dims = freemix.types.VideoDimensions { width: 96, height: 64 }
+                let live = test_roster(p)?
+                live.roster.root = std.test.TempDir.path(tmp).clone()
+                std.sys.Fs.make_dir_all("${live.roster.root}/assets")?
+                let path = "${live.roster.root}/assets/take.mkv"
+                assert list_movie(path, "blue", 540)?
+                let input = freemix.types.InputId { value: 20 }
+                let show = with_input(freemix.engine.from_project(p)?, .Catalogue { edit: .Import { items: [
+                    freemix.engine.ImportItem { input, uri: "asset://take.mkv" },
+                ] } })
+                admit_edits(mut live, mut show, p)
+                let stale = complete_preparation(pending_request()?)
+                assert stale.result.is_ok()
+                let settings = freemix.model.MediaPlaybackSettings { live_edge_offset_frames: .Some(2), idle_completion_refreshes: 8 }
+                show = with_input(show, .SetMediaPlayback { input, settings })
+                admit_edits(mut live, mut show, p)
+                assert !InputQueue.current(stale.ticket) && InputQueue.finish(move stale)
+                admit_edits(mut live, mut show, p)
+                assert show.media.is_empty() && live.feeds.is_empty()
+                assert InputQueue.finish(complete_preparation(pending_request()?))
+                admit_edits(mut live, mut show, p)
+                assert show.media[0].playback.live_edge_offset() == 2 && live.feeds[0].status.settings == .Some(settings)
+                let handle = live.feeds[0].handle
+                first_recorded_picture(handle)?
+                let before = std.sys.Fs.lstat(path)?
+                std.sys.Fs.write_atomic(path, std.sys.Fs.read(path)?)?
+                let after = std.sys.Fs.lstat(path)?
+                assert after.len == before.len && after.file_id() != before.file_id()
+                assert (try freemix.live_source.Sources.seek(handle, 0, 0)) is .Err(.Replaced)
+                show = with_input(show, .SetInputLifecycle { edit: .SetClosed { input, closed: true } })
+                show = with_input(show, .SetInputLifecycle { edit: .SetClosed { input, closed: false } })
+                admit_edits(mut live, mut show, p)
+                assert freemix.live_source.Sources.list().is_empty()
+                assert InputQueue.finish(complete_preparation(pending_request()?))
+                admit_edits(mut live, mut show, p)
+                assert live.feeds.len() == 1 && live.feeds[0].id == input && live.feeds[0].status.settings == .Some(settings)
+                assert live.feeds[0].movie is .Some(m) && m.original is .Some(original) && original.file_id() == after.file_id()
+                first_recorded_picture(live.feeds[0].handle)?
+                close_feed(mut live.feeds[0])
+            }
+        }
+    }
+}

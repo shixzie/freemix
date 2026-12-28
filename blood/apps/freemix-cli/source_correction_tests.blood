@@ -1,0 +1,13 @@
+namespace freemix_cli_main
+
+test "source correction: stats explains signed sample consumption without leaking the directional wire unit" {
+    let page = freemix.protocol.StatisticsPage { at_ms: 123, cost_us: 4, extra: freemix.protocol.ExtraEncodeRow { answer: "unknown", reason: "no_encoder" },
+        rows: [freemix.protocol.StatisticsRow { metric: "sound.correction_ppm", subject: "7", unit: "ppm_slower", value: .Some(15) },
+            freemix.protocol.StatisticsRow { metric: "sound.correction_ppm", subject: "9", unit: "ppm_faster", value: .Some(55) }] }
+    let text = statistics_text(page)
+    assert text.contains("sound.correction_ppm[7] -15 ppm  positive means source samples are read faster")
+    assert text.contains("sound.correction_ppm[9] +55 ppm") && !text.contains("ppm_faster")
+    provide { freemix.catalog.Catalogs.BuiltIn } {
+        assert cli_translate(text, "es").contains("sound.correction_ppm[7] -15 ppm  un valor positivo indica que las muestras de origen se leen más rápido")
+    }
+}

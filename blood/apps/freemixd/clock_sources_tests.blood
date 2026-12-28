@@ -111,7 +111,7 @@ test "deck clocks: a real deck, recorder and ISO take drive the daemon's clocks 
                 config.capture_inputs = [77]
                 live.iso = IsoDesk { plans: plan_iso(cameras, config, IsoLaunch { grants: [IsoGrant { input: 77, path: "${dir}/iso/wide.mp4" }] }, [], IsoReserved {})?, run: 77 }
                 for plan in mut live.iso.plans { plan.source.kind = bars.clone() }
-                provide { DetachedWorkers, InputQueue.Off, TimedImageQueue.Off, SessionFiles.Now, MediaDriver.Connected, DaemonControlLayer(core, move live) } {
+                provide { DetachedWorkers, InputQueue.Off, TimedImageQueue.Off, SessionFiles.Now, TestMediaDriver, DaemonControlLayer(core, move live) } {
                     let end = scope {
                         let worker = fork { provide { std.sys.Env.Snapshot } { disk_worker()? } }
                         assert replay_ready()

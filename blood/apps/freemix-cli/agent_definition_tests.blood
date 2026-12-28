@@ -157,6 +157,7 @@ priv fn adt_steps() -> Vec<freemix.protocol.CueEditStep> {
         .Media { input, operation: .Play }, .Stream { target: 4, on: false },
         .Overlay { channel: freemix.protocol.WireOverlayChannelId { number: 8 }, input }, .AudioMute { input, muted: false },
         .AudioGain { input, gain_millidb: -6_000 }, .Delay { millis: 0 }, .Cue { list: 2, cue: ADT_BIG },
+        .Visual { control: freemix.types.VisualParameter { scene: ADT_BIG, layer: 7, key: "tint", index: 0, millionths: 0 } },
     ]
 }
 
@@ -188,6 +189,9 @@ test "agent definition: cue steps refuse what their kind does not take" {
         "{'kind':'title_number','input':'1','field':'1','set':'1','add':'1'}", "{'kind':'title_number','input':'1','field':'1','set':'1.5'}",
         "{'kind':'media','input':'1','action':'play','frame':'3'}", "{'kind':'media','input':'1','action':'seek'}",
         "{'kind':'media','input':'1','action':'load'}", "{'kind':'overlay','input':'1','channel':9}", "{'kind':'wait','frames':0}",
+        "{'kind':'visual','scene':'1','layer':'2','key':'tint','index':0}",
+        "{'kind':'visual','scene':'1','layer':'2','key':'tint','index':256,'millionths':0}",
+        "{'kind':'visual','scene':'1','layer':'2','key':'tint','index':0,'millionths':0,'input':'1'}",
         "{'kind':'cue','list':'1'}", "{'kind':'cut','extra':1}", "{'kind':'run'}", "'cut'",
     ] {
         assert adt_refusal("cuesheets.addCue", "{'list':'1','cue':'2','name':'Go','autoFollow':false,'steps':[${step}]}") == "invalid_argument"

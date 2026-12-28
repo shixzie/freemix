@@ -170,7 +170,11 @@ pub fn OmtHub.picture(mut h: OmtHub, id: u64) -> Option<freemix.types.RawVideo> 
             return row.ready.try_remove(0)
         }
         while row.intake.take_video() is .Some(frame) {
-            if omt_to_picture(frame) is .Some(picture) { return .Some(move picture) }
+            if omt_to_picture(frame) is .Some(picture) {
+                vmx_queue_accept(mut row.intake.vmx, picture)
+                return .Some(move picture)
+            }
+            vmx_queue_refuse_current(mut row.intake.vmx)
             row.unsupported += 1
         }
     }

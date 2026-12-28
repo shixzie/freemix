@@ -137,13 +137,15 @@ priv fn paint_title_desk_list(mut p: TitleDeskPane, s: TitleDeskState, data: Tit
         let id = row.input.value
         let unsaved = title_desk_unsaved(s, id)
         let chosen = id == s.title
-        let state = "${title_desk_air_text(data, id)}${if row.ready { "" } else { ", not loaded" }}${if unsaved { ", unsaved" } else { "" }}"
+        let state = title_desk_air_text(data, id, p.lang)
+        if !row.ready { state.push(", "); state.push(vs_say("not loaded / sin cargar", p.lang)) }
+        if unsaved { state.push(", "); state.push(vs_say("unsaved / sin guardar", p.lang)) }
         let title = "${if chosen { "▸ " } else { "" }}${s.titles_page * TK_ROWS + i + 1}"
-        let spoken = "Open / Abrir ${row.name}, ${state}${if chosen { ", selected / elegido" } else { "" }}"
-        if p.lines[i].spoken != "${title} ${spoken}" {
-            p.lines[i].spoken = "${title} ${spoken}"
+        let key = "${title} ${row.name} ${state} ${p.lang == .Es}"
+        if p.lines[i].spoken != key {
+            p.lines[i].spoken = key
             OutputKit.title(p.lines[i].button, words(title))
-            OutputKit.speak(p.lines[i].button, words(spoken))
+            OutputKit.speak(p.lines[i].button, given(spoken_row(freemix.ui.guide_text("Open", "Abrir"), row.name, state, chosen, p.lang)))
         }
         tool_line(mut p.lines[i].name, "${if unsaved { "• " } else { "" }}${row.name}")
         put(mut p.lines[i].state, state)

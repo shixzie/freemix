@@ -45,12 +45,16 @@ priv fn surface_add(mut out: Vec<freemix.types.InputId>, source: freemix.switche
     if source is .Input(id) && !out.contains(id) { out.push(id) }
 }
 
+priv fn surface_show_id(core: freemix.control.ControlCore) -> str {
+    let server = core.server
+    "${server.engine_id}/${server.project_id}/${server.state_epoch}/${server.log_id}"
+}
+
 pub fn surface_view(core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>,
     targets: [freemix.automation.SurfaceFader]) -> freemix.automation.SurfaceView {
     let show = freemix.engine.authority_show_view(core.engine)
-    let server = core.server
     let view = freemix.automation.SurfaceView {
-        show: "${server.engine_id}/${server.project_id}/${server.state_epoch}/${server.log_id}",
+        show: surface_show_id(core),
         revision: core.revision(), frame: show.current_frame,
         program: show.current_program(), preview: show.current_preview(), clock: freemix.engine.house_display(show),
     }
@@ -97,4 +101,14 @@ pub fn surface_names(core: freemix.control.ControlCore, inputs: [freemix.types.I
     let out: Vec<Option<str>> = []
     for id in inputs { out.push(match show.input_index(id) { .Some(i) => .Some(show.inputs[i].name.clone()), .None => .None }) }
     out
+}
+
+/// Expand the exact same edit as a cue under the authority's read lock.
+/// Submission carries this revision too, in case another edit wins the race.
+priv fn surface_visual_edit(core: freemix.control.ControlCore, p: freemix.types.VisualParameter, revision: u64)
+    -> Option<freemix.protocol.SceneEdit> {
+    if core.revision() != revision { return .None }
+    let show = freemix.engine.authority_show_view(core.engine)
+    let .Ok(.EditSceneLayer { edit }) = freemix.engine.visual_control_command(show, p) else { return .None }
+    freemix.control.scene_edit_from_engine(edit)
 }

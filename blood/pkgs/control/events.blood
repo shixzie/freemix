@@ -108,6 +108,7 @@ pub fn engine_event_to_payload(
         | .SceneLifecycleChanged { .. }
         | .SceneLayerChanged { .. }
         | .SceneFlattenChanged { .. }
+        | .SceneReferenceChanged { .. }
         | .VirtualSetChanged { .. }
         | .SceneAnimationChanged { .. }
         | .TitleAnimationChanged { .. }
@@ -271,6 +272,9 @@ pub fn engine_event_to_payload_in(
             frame: show.current_frame
         }),
         .LiveLanChanged => .Some(.LiveLanChanged { config: public_live_lan(show.live_lan) }),
+        .LockChanged { .. } => .Some(.EditLockChanged {
+            edit_locks: edit_locks_from_show(show), history: edit_history_from_show(show, revision),
+        }),
         .ShortcutSet { shortcut } => .Some(shortcut_event(show, match show.shortcut_index(shortcut) {
             .Some(i) => .Set { row: public_shortcut(show, show.shortcuts[i]) },
             .None => .Removed { shortcut },
@@ -334,6 +338,7 @@ pub fn engine_event_type_token(event: freemix.engine.EngineEvent) -> str {
         .SceneLifecycleChanged { .. } => "scene_lifecycle_changed",
         .SceneLayerChanged { .. } => "scene_layer_changed".clone(),
         .SceneFlattenChanged { .. } => "scene_flatten_changed".clone(),
+        .SceneReferenceChanged { .. } => "scene_reference_changed",
         .VirtualSetChanged { .. } => "virtual_set_changed".clone(),
         .SceneAnimationChanged { .. } | .TitleAnimationChanged { .. } => "animation_changed".clone(),
         .GradeChanged { .. } => "grade_changed".clone(),

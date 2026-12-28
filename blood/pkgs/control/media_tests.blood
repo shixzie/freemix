@@ -34,6 +34,41 @@ priv fn refusal_of(result: freemix.protocol.CommandResult) -> str {
     match result { .Rejected { code, .. } => code.clone(), .Accepted { .. } => "accepted" }
 }
 
+test "media: changing how a recording grows is guarded, journaled, reversible and preserves other settings" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "growth.freemix"
+        let cfg = pc_config(root).with_checkpoint_cadence(0, 0)
+        let project = pc_new_project()?
+        let saved = freemix.model.MediaPlaybackSettings { trim_in: 12, start_frame: 20, speed_basis_points: 5_000 }
+        project.inputs[2].kind = .Media { asset_uri: "asset://recording.ts", playback: saved }
+        let core = ControlCore.from_project(cfg, project)?
+        let _ = save_control_project(mut core)?
+        let input = pc_id(3)
+        let admin = pc_caller(.Admin)
+        let patch = freemix.protocol.MediaSettingsPatch { growth: .Some(freemix.protocol.WireMediaGrowth.follow(12, 6)?) }
+        let grow = pc_cmd("grow", "grow", .ConfigureMedia { input, patch })
+        grow.expected_revision = .Some(0)
+        assert pc_accepted_revision(control_submit_at(mut core, admin, grow, 1)?) == 1
+        let changed = saved
+        changed.live_edge_offset_frames = .Some(12)
+        changed.idle_completion_refreshes = 6
+        assert core.show().inputs[2].playback == .Some(changed)
+        let back = recover_control_core(cfg, root)?
+        assert back.show().inputs[2].playback == .Some(changed)
+        let fixed = pc_cmd("fixed", "fixed", .ConfigureMedia { input, patch: freemix.protocol.MediaSettingsPatch { growth: .Some(.Fixed) } })
+        fixed.expected_revision = .Some(0)
+        assert control_submit_at(mut back, admin, fixed, 2)? is .Rejected { .. }
+        fixed.id = "now"
+        fixed.idempotency_key = "now"
+        fixed.expected_revision = .Some(1)
+        assert pc_accepted_revision(control_submit_at(mut back, admin, fixed, 3)?) == 2
+        assert back.show().inputs[2].playback == .Some(saved)
+        let edit = edit_history_from_show(back.show(), back.revision()).next_undo ?? 0
+        assert control_submit_at(mut back, admin, pc_cmd("undo", "undo", .Undo { expected_edit: edit }), 4)? is .Accepted { .. }
+        assert recover_control_core(cfg, root)?.show().inputs[2].playback == .Some(changed)
+    }
+}
+
 test "media: transport receipts replay once, roles are separate and settings survive recovery" {
     provide { std.sys.MemFs } {
         provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {

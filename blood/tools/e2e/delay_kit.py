@@ -7,12 +7,14 @@ WORK, BIN, FPS = os.environ["FM_WORK"], os.environ["FM_BIN"], 30
 OTHER = 51
 
 
-def coded(clip, frames, *out):
-    """Pictures 0..frames of a clip with their beeps, through FFmpeg."""
+def coded(clip, frames, *out, sound=None):
+    """Pictures 0..frames with their usual beeps or the caller's 48 kHz stereo s16le track."""
     pcm = WORK + "/sound%d.pcm" % clip
-    second = b"".join(struct.pack("<hh", *[(16000 if int(i / 48000 * 2000) % 2 else -16000) if 12000 <= i < 13920 else 0] * 2) for i in range(48000))
+    if sound is None:
+        second = b"".join(struct.pack("<hh", *[(16000 if int(i / 48000 * 2000) % 2 else -16000) if 12000 <= i < 13920 else 0] * 2) for i in range(48000))
+        sound = second * (frames // FPS)
     with open(pcm, "wb") as f:
-        f.write(second * (frames // FPS))
+        f.write(sound)
     p = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-color_range", "tv", "-s", "%dx%d" % (W, H), "-r", str(FPS), "-i", "-", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", pcm,
                           "-c:v", "libx264", "-preset", "veryfast", "-crf", "12", "-g", "15", "-bf", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", *out], stdin=subprocess.PIPE)
     for n in range(frames):

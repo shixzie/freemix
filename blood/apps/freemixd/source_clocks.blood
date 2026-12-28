@@ -1,0 +1,97 @@
+namespace freemixd_main
+
+priv fn clear_feed_clock(mut feed: Feed) {
+    feed.device_sync = .None
+    feed.status.device_latency_frames = .None
+    feed.status.priority = .None
+}
+
+/// What the queue itself knows. A device helper hands us 48 kHz sound
+/// even when the device graph runs at another nominal rate.
+priv struct ClockObservation {
+    input_hz: u64 = freemix.live_source.RATE
+    output_hz: u64 = freemix.live_source.RATE
+    limit: i64 = freemix.types.AUDIO_DRIFT_PPM
+    ppm: i64
+    primed: bool
+    fill: u64
+    target: u64
+    underruns: u64
+    overruns: u64
+    resyncs: u64 = 0
+    pictures_dropped: u64 = 0
+}
+
+priv fn clock_reading(status: FeedStatus, kind: freemix.protocol.SourceSyncKind, c: ClockObservation) -> SyncReading {
+    let hz = std.num.max<u64>(c.input_hz, 1)
+    let sample = freemix.protocol.SourceSyncSample {
+        input: freemix.protocol.WireInputId { value: status.input }, kind,
+        state: if c.primed { .Running } else { .Priming },
+        input_rate_hz: c.input_hz.to_u32(), output_rate_hz: c.output_hz.to_u32(),
+        // The loop estimates drift by its settled correction. This is
+        // not an independent measurement of the hardware oscillator.
+        drift_mppm: c.ppm * 1_000, correction_mppm: c.ppm * 1_000,
+        buffer_us: c.fill * 1_000_000 / hz, target_us: c.target * 1_000_000 / hz,
+        resyncs: c.resyncs, underruns: c.underruns, overruns: c.overruns,
+        picture_drops: c.pictures_dropped, picture_repeats: 0, restarts: status.generation.saturating_sub(1),
+    }
+    SyncReading { sample, generation: status.generation, limited: c.limit > 0 && (c.ppm >= c.limit || c.ppm <= -c.limit) }
+}
+
+priv fn sync_reading(status: FeedStatus, kind: freemix.protocol.SourceSyncKind, clock: freemix.audio.SourceSyncState) -> SyncReading {
+    let c = clock.config
+    let t = clock.telemetry()
+    clock_reading(status, kind, ClockObservation {
+        input_hz: c.input_rate_hz, output_hz: c.output_rate_hz, limit: c.drift_limit_ppm,
+        ppm: clock.correction_ppm(), primed: clock.is_primed(), fill: clock.fill_frames(), target: c.target_fill_frames,
+        resyncs: t.resyncs, underruns: t.underruns, overruns: t.overruns, pictures_dropped: status.dropped,
+    })
+}
+
+/// Embedded channels advance together. A signal loss clears the lanes,
+/// even if the reader reconnects between show ticks.
+priv fn bridge_clock(port: DeviceInputPort, b: DeviceBridge) -> Option<SyncReading> {
+    if port.gone || !port.live || port.status.state != "playing" { return .None }
+    let i = lane_index(b, false, port.ticket.input.value)?
+    let lane = b.lanes[i]
+    if lane.stage != .Running || port.flushes != lane.flushes || lane.sound.is_empty() { return .None }
+    let r = sync_reading(port.status, .Capture, lane.sound[0])
+    r.generation = lane.flushes
+    r.sample.restarts = lane.retries
+    .Some(r)
+}
+
+priv fn capture_clock(status: FeedStatus, c: freemix.live_source.DeviceSync) -> SyncReading {
+    let kind: freemix.protocol.SourceSyncKind = match c.kind {
+        .SystemAudio => .SystemAudio, .Screen => .ScreenCapture, _ => .Capture,
+    }
+    let reading = clock_reading(status, kind, ClockObservation {
+        ppm: c.correction_ppm, primed: c.primed, fill: c.buffered_frames, target: c.target_frames,
+        underruns: c.underruns, overruns: c.overruns, pictures_dropped: if c.kind == .Screen { status.dropped } else { 0 },
+    })
+    reading.sample.restarts = status.reconnects
+    reading
+}
+
+priv fn capture_clocks(live: MediaState, mut out: Vec<SyncReading>) {
+    for feed in live.feeds {
+        if feed.device_sync is .Some(c) { out.push(capture_clock(feed.status, c)) }
+    }
+    for screen in live.screens.tracks {
+        if screen.device_sync is .Some(c) { out.push(capture_clock(screen.status, c)) }
+    }
+    for port in live.device_ports.inputs {
+        if bridge_clock(port, live.device_ports.bridge) is .Some(r) { out.push(r) }
+    }
+}
+
+/// The health desk and statistics page share a measurement. Keep the
+/// correction out of the page until the clock actually consumes sound.
+priv fn correction_rows(sync: [SyncReading]) -> Vec<freemix.protocol.StatisticsRow> {
+    let rows: Vec<freemix.protocol.StatisticsRow> = []
+    for r in sync {
+        if rows.len() >= freemix.protocol.MAX_SOURCE_SYNC_SAMPLES { break }
+        if r.sample.correction_row() is .Some(row) { rows.push(move row) }
+    }
+    rows
+}

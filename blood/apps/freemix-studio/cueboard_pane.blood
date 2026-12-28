@@ -122,14 +122,15 @@ priv fn paint_cue_board_rows(mut p: CueBoardPane, s: CueBoardState) needs { Outp
             tool_line(mut p.lines[i].steps, "")
             continue
         }
-        let mark = if s.open is .Some(open) { cue_board_mark(open.status, row) } else { "" }
+        let mark = if s.open is .Some(open) { cue_board_mark(open.status, row, p.lang) } else { "" }
         let chosen = row.id == s.cue
         let title = "${if chosen { "▸ " } else { "" }}${s.page * CB_ROWS + i + 1}"
-        let spoken = "Choose / Elegir ${row.id} ${row.name}, ${mark}${if chosen { ", chosen / elegido" } else { "" }}"
-        if p.lines[i].spoken != "${title} ${spoken}" {
-            p.lines[i].spoken = "${title} ${spoken}"
+        let name = "${row.id} ${row.name}"
+        let key = "${title} ${name} ${mark} ${p.lang == .Es}"
+        if p.lines[i].spoken != key {
+            p.lines[i].spoken = key
             OutputKit.title(p.lines[i].button, words(title))
-            OutputKit.speak(p.lines[i].button, words(spoken))
+            OutputKit.speak(p.lines[i].button, given(spoken_row(freemix.ui.guide_text("Choose", "Elegir"), name, mark, chosen, p.lang)))
         }
         tool_line(mut p.lines[i].mark, mark)
         tool_line(mut p.lines[i].name, "${row.id}   ${row.name}")
@@ -166,7 +167,7 @@ priv fn paint_cue_board(mut p: CueBoardPane, s: CueBoardState, view: freemix.stu
     tool_line(mut p.targets, cue_board_bindings(s, view))
     put_field(p.wait, s.wait)
     p.wait_shown = exact_text(p.wait)
-    tool_line(mut p.preview, cue_board_preview(s, view))
+    tool_line(mut p.preview, cue_board_preview(s, view, p.lang))
     for row in p.buttons {
         if row.0 == CB_HOLD { OutputKit.hide(row.1, held) } else if row.0 == CB_CONFIRM { OutputKit.hide(row.1, !held) }
         OutputKit.enable(row.1, match row.0 {

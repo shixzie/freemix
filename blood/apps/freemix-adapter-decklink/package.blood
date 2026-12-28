@@ -8,7 +8,7 @@ Package {
     deps: [
         Dep { name: "freemix.types" }
         Dep { name: "freemix.io" }
-        Dep { name: "freemix.adapter" }
+        Dep { name: "freemix.adapter", allow_ffi: true }
         Dep { name: "freemix.process", allow_ffi: true }
         Dep { name: "freemix.devices", allow_ffi: true }
     ]

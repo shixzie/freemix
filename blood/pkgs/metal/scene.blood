@@ -1,8 +1,8 @@
 namespace freemix.metal
 
 // A whole compositor plan in one GPU submission. The kernel repeats the
-// integer arithmetic of freemix.compositor.compose_band for nearest-sampled,
-// source-over layers, so its pixels are identical. Plans outside that subset
+// integer arithmetic of freemix.compositor.compose_band for both sampling
+// methods and all four blend modes. Plans outside that subset
 // are refused as `UnsupportedPlan`, never approximated.
 
 priv const SCENE_MSL: str = """
@@ -15,8 +15,42 @@ struct Layer {
     uint masked, invert, mx, my, mw, mh;
     uint border, opacity, straight, tilted;
     int sine, cosine, dcx, dcy;
+    uint generator, low, high, idLow, idHigh, markerX, markerY;
+    uint smoothScale, blendMode;
 };
 static uint4 scale(uint4 c, uint by) { return (c * by + 127u) / 255u; }
+
+// Match sim_render_video_sized in the uncropped source's coordinates.
+static uint4 source_pixel(device const uchar4 *src, constant Layer &p, uint x, uint y) {
+    if (p.generator == 0u) return uint4(src[y * p.stride + x]);
+    if (p.generator == 1u) return uint4(as_type<uchar4>(p.low));
+    if (y < 2u && x < 32u) {
+        uint lo = y == 0u ? p.low : p.idLow, hi = y == 0u ? p.high : p.idHigh;
+        return uint4(((lo >> x) & 1u) ? 255u : 8u, ((hi >> x) & 1u) ? 255u : 8u, 0u, 255u);
+    }
+    if (x - p.markerX < 6u && y - p.markerY < 4u) return uint4(255u);
+    uint bar = x * 8u / p.stride;
+    return uint4((bar & 2u) ? 0u : 191u, (bar & 4u) ? 0u : 191u, (bar & 1u) ? 0u : 191u, 255u);
+}
+
+// A mask and straight-alpha conversion apply to each source tap independently.
+static uint4 prepared(device const uchar4 *src, constant Layer &p, uint lx, uint ly) {
+    if (p.masked != 0u) {
+        bool inside = lx >= p.mx && ly >= p.my && lx < p.mx + p.mw && ly < p.my + p.mh;
+        if (inside == (p.invert != 0u)) return uint4(0u);
+    }
+    uint4 c = source_pixel(src, p, p.cx + lx, p.cy + ly);
+    if (p.straight != 0u) c.rgb = (c.rgb * c.a + 127u) / 255u;
+    return c;
+}
+
+// Pixel-centred Q8 coordinate. Divide the integral part first so neither
+// (2*x+1)*crop*128 nor a 64-bit division is needed in the shader.
+static uint coordinate(uint x, uint crop, uint extent) {
+    uint n = x * crop;
+    uint raw = (n / extent) * 256u + ((n % extent) * 256u + crop * 128u) / extent;
+    return min(max(raw, 128u) - 128u, (crop - 1u) * 256u);
+}
 
 static uint4 tap(device const uchar4 *src, constant Layer &p, int px, int py) {
     if (px < 0 || py < 0 || px >= int(p.fw) || py >= int(p.fh)) return uint4(0u);
@@ -26,15 +60,32 @@ static uint4 tap(device const uchar4 *src, constant Layer &p, int px, int py) {
     if (p.turn == 1u) s = uint2(y, p.sh - 1u - x);
     else if (p.turn == 2u) s = uint2(p.sw - 1u - x, p.sh - 1u - y);
     else if (p.turn == 3u) s = uint2(p.sw - 1u - y, x);
-    uint lx = min(s.x * p.cw / p.sw, p.cw - 1u);
-    uint ly = min(s.y * p.ch / p.sh, p.ch - 1u);
-    if (p.masked != 0u) {
-        bool inside = lx >= p.mx && ly >= p.my && lx < p.mx + p.mw && ly < p.my + p.mh;
-        if (inside == (p.invert != 0u)) return uint4(0u);
+    if (p.smoothScale == 0u || (p.cw == p.sw && p.ch == p.sh)) {
+        return prepared(src, p, s.x * p.cw / p.sw, s.y * p.ch / p.sh);
     }
-    uint4 c = uint4(src[(p.cy + ly) * p.stride + p.cx + lx]);
-    if (p.straight != 0u) c.rgb = (c.rgb * c.a + 127u) / 255u;
-    return c;
+    uint qx = coordinate(s.x, p.cw, p.sw), qy = coordinate(s.y, p.ch, p.sh);
+    uint lx = qx >> 8, ly = qy >> 8, fx = qx & 255u, fy = qy & 255u;
+    uint rx = min(lx + 1u, p.cw - 1u), ry = min(ly + 1u, p.ch - 1u);
+    uint4 top = prepared(src, p, lx, ly) * (256u - fx) + prepared(src, p, rx, ly) * fx;
+    uint4 low = prepared(src, p, lx, ry) * (256u - fx) + prepared(src, p, rx, ry) * fx;
+    return (top * (256u - fy) + low * fy + 32768u) >> 16;
+}
+
+static uint3 straight_rgb(uint4 p) {
+    return min((p.rgb * 255u + p.a / 2u) / p.a, 255u);
+}
+
+static uint4 composite(uint4 c, uint4 d, uint mode) {
+    if (mode == 0u) return min(c + scale(d, 255u - c.a), 255u);
+    if (mode == 1u) return min(c + d, 255u);
+    if (d.a == 0u) return c;
+    uint3 s = straight_rgb(c), b = straight_rgb(d);
+    uint3 mix = mode == 2u ? (s * b + 127u) / 255u
+                           : 255u - ((255u - s) * (255u - b) + 127u) / 255u;
+    uint product = (c.a * d.a + 127u) / 255u;
+    uint4 under = scale(d, 255u - c.a);
+    uint3 rgb = scale(c, 255u - d.a).rgb + under.rgb + (mix * product + 127u) / 255u;
+    return min(uint4(rgb, c.a + under.a), 255u);
 }
 
 kernel void scene_fill(device uint *out [[buffer(1)]], constant uint2 &p [[buffer(2)]],
@@ -66,12 +117,13 @@ kernel void scene_layer(device const uchar4 *src [[buffer(0)]], device uchar4 *o
     if (p.opacity < 255u) c = scale(c, p.opacity);
     if (c.a == 0u) return;
     uint i = uint(y) * p.canvas + uint(x);
-    out[i] = uchar4(min(c + scale(uint4(out[i]), 255u - c.a), 255u));
+    out[i] = uchar4(composite(c, uint4(out[i]), p.blendMode));
 }
 """
 
 /// Farthest a layer may sit or reach, in pixels. Keeps shader arithmetic in range.
 priv const SCENE_REACH: u64 = 4_194_304
+priv const GENERATOR_WORD: u64 = 29
 
 /// One draw: the frame it reads, the output window it touches and its shader constants.
 @derive(Copy)
@@ -80,7 +132,22 @@ priv struct SceneDraw {
     width: u32
     height: u32
     content: Option<freemix.compositor.PictureKey> = .None
-    params: [u32; 29]
+    still: Option<u64> = .None
+    params: [u32; 38]
+}
+
+/// Source type followed by its constants. A procedural draw needs no input buffer.
+priv fn generator(pixels: freemix.compositor.LayerPixels) -> [u32; 7] {
+    match pixels {
+        .Solid(c) => [1, packed_rgba(c), 0, 0, 0, 0, 0]
+        .Bars { frame, input, marker_x, marker_y } => [2, (frame & 0xffff_ffff).to_u32(), (frame >> 32).to_u32(),
+            (input & 0xffff_ffff).to_u32(), (input >> 32).to_u32(), marker_x, marker_y]
+        _ => [0u32; 7]
+    }
+}
+
+priv fn packed_rgba(c: freemix.compositor.Rgba8) -> u32 {
+    c.r.to_u32() | (c.g.to_u32() << 8) | (c.b.to_u32() << 16) | (c.a.to_u32() << 24)
 }
 
 /// Two's complement bits of a value already known to fit `i32`.
@@ -90,14 +157,30 @@ priv fn far(v: i64) -> bool { v > SCENE_REACH.to_i64() || v < 0 - SCENE_REACH.to
 
 priv fn refuse(detail: str) -> MetalError { MetalError.UnsupportedPlan { detail: detail.clone() } }
 
+priv fn blend_word(mode: freemix.compositor.BlendMode) -> u32 {
+    match mode {
+        .Normal => 0
+        .Add => 1
+        .Multiply => 2
+        .Screen => 3
+    }
+}
+
+/// Prepare a rectangular mask in cropped source coordinates.
+priv fn mask_words(mask: Option<freemix.compositor.RectMask>) -> (u32, u32, u32, u32, u32, u32) fails { MetalError } {
+    let .Some(m) = mask else { return (0, 0, 0, 0, 0, 0) }
+    if m.x > SCENE_REACH || m.y > SCENE_REACH || m.width > SCENE_REACH || m.height > SCENE_REACH {
+        fail refuse("mask size")
+    }
+    (1, if m.invert { 1u32 } else { 0u32 }, m.x.to_u32(), m.y.to_u32(), m.width.to_u32(), m.height.to_u32())
+}
+
 /// Checks everything the shader assumes, and drops layers that cannot show.
 priv fn scene_draws(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo]) -> Vec<SceneDraw> fails { MetalError } {
     if !plan.safe_areas.is_empty() || plan.center_cross.enabled { fail refuse("operator guides") }
     let draws: Vec<SceneDraw> = []
     for layer in plan.layers {
         if layer.source_slot >= frames.len() { fail refuse("a layer has no frame") }
-        if layer.blend_mode != .Normal { fail refuse("blend mode") }
-        if layer.sampling != .Nearest { fail refuse("bilinear sampling") }
         if layer.key is .Some(_) || layer.matte is .Some(_) { fail refuse("unapplied key or matte") }
         let format = frames[layer.source_slot].format
         if format.pixel != .Rgba8 { fail refuse("frame is not RGBA8") }
@@ -116,12 +199,7 @@ priv fn scene_draws(plan: freemix.compositor.RenderPlan, frames: [freemix.types.
         }
         if far(layer.translation_x) || far(layer.translation_y) { fail refuse("layer position") }
         if layer.inset_border_width > SCENE_REACH { fail refuse("border width") }
-        let (masked, invert, mx, my, mw, mh) = if layer.mask is .Some(m) {
-            if m.x > SCENE_REACH || m.y > SCENE_REACH || m.width > SCENE_REACH || m.height > SCENE_REACH {
-                fail refuse("mask size")
-            }
-            (1u32, if m.invert { 1u32 } else { 0u32 }, m.x.to_u32(), m.y.to_u32(), m.width.to_u32(), m.height.to_u32())
-        } else { (0u32, 0u32, 0u32, 0u32, 0u32, 0u32) }
+        let (masked, invert, mx, my, mw, mh) = mask_words(layer.mask)?
         let (fw, fh) = layer.transform().footprint()
         let x0 = layer.translation_x
         let y0 = layer.translation_y
@@ -146,8 +224,10 @@ priv fn scene_draws(plan: freemix.compositor.RenderPlan, frames: [freemix.types.
             .Deg180 => 2
             .Deg270 => 3
         }
+        let gen = generator(layer.pixels)
         draws.push(SceneDraw {
             slot: layer.source_slot, content: layer.content, width: (x1 - x0).to_u32(), height: (y1 - y0).to_u32(),
+            still: if layer.pixels is .Still { input } { .Some(input) } else { .None },
             params: [
                 bits(x0), bits(y0), plan.width.to_u32(),
                 bits(layer.translation_x), bits(layer.translation_y), fw.to_u32(), fh.to_u32(), w.to_u32(), h.to_u32(), turn,
@@ -156,6 +236,8 @@ priv fn scene_draws(plan: freemix.compositor.RenderPlan, frames: [freemix.types.
                 layer.inset_border_width.to_u32(), opacity.to_u32(),
                 if layer.alpha_mode == .Straight { 1u32 } else { 0u32 }, tilted,
                 sine, cosine, dcx, dcy,
+                gen[0], gen[1], gen[2], gen[3], gen[4], gen[5], gen[6],
+                if layer.sampling == .Bilinear { 1u32 } else { 0u32 }, blend_word(layer.blend_mode),
             ]
         })
     }
@@ -178,6 +260,34 @@ priv fn plan_locked(state: std.sync.Mutex<Engine>, plan: freemix.compositor.Rend
     out
 }
 
+/// Keep every distinct input buffer until the last draw in this batch.
+/// Different slots can share the same image, while two generations of a
+/// single still may both need to be resident.
+priv fn place_batch(mut e: Engine, draws: [SceneDraw], frames: [freemix.types.RawVideo], first: u64)
+    -> (u64, Vec<(u64, u64)>) needs { MetalSys } fails { MetalError } {
+    let placed: Vec<(u64, u64)> = []
+    let pinned: Vec<u64> = []
+    let end = first
+    while end < draws.len() {
+        let d = draws[end]
+        if d.params[GENERATOR_WORD] == 0 && !placed.any({ pair => pair.0 == d.slot }) {
+            if pinned.len() == e.capacity { break }
+            let f = frames[d.slot]
+            let need = f.data.len()
+            if need > e.limit { fail MetalError.FrameTooLarge { bytes: need, limit: e.limit } }
+            let dims = MetalSize { width: f.format.dims.width.to_u32(), height: f.format.dims.height.to_u32() }
+            let key: Option<MetalFrameKey> = if d.content is .Some(k) {
+                .Some(MetalFrameKey { source: k.high, generation: k.low })
+            } else { .None }
+            let i = resident(mut e, dims, need, MetalFrame { pixels: f.data, key }, pinned, d.still)?
+            if !held_by_batch(pinned, i) { pinned.push(i) }
+            placed.push((d.slot, i))
+        }
+        end += 1
+    }
+    (end, move placed)
+}
+
 priv fn scene_render(
     mut e: Engine, size: MetalSize, bytes: u64, bg: freemix.compositor.Rgba8, draws: [SceneDraw], frames: [freemix.types.RawVideo],
 ) -> Slot needs { MetalSys } fails { MetalError } {
@@ -187,33 +297,13 @@ priv fn scene_render(
     defer MetalSys.drain(pool)
     let target = take_output(mut e, size, bytes)?
     errdefer keep_output(mut e, target)
-    let color = bg.r.to_u32() + bg.g.to_u32() * 256 + bg.b.to_u32() * 65_536 + bg.a.to_u32() * 16_777_216
+    let color = packed_rgba(bg)
     e.stats.last_gpu_ns = 0
     // Each batch reads at most as many frames as the pool can hold at once.
     let next: u64 = 0
     let first = true
     while first || next < draws.len() {
-        // (frame, input buffer) pairs this batch has placed.
-        let placed: Vec<(u64, u64)> = []
-        let pinned: Vec<u64> = []
-        let end = next
-        while end < draws.len() {
-            let slot = draws[end].slot
-            let known = false
-            for p in placed { if p.0 == slot { known = true } }
-            if !known {
-                if pinned.len() == e.capacity { break }
-                let f = frames[slot]
-                let need = f.data.len()
-                if need > e.limit { fail MetalError.FrameTooLarge { bytes: need, limit: e.limit } }
-                let dims = MetalSize { width: f.format.dims.width.to_u32(), height: f.format.dims.height.to_u32() }
-                let key: Option<MetalFrameKey> = if draws[end].content is .Some(k) { .Some(MetalFrameKey { source: k.high, generation: k.low }) } else { .None }
-                let i = resident(mut e, dims, need, MetalFrame { pixels: f.data, key }, pinned)?
-                pinned.push(i)
-                placed.push((slot, i))
-            }
-            end += 1
-        }
+        let (end, placed) = place_batch(mut e, draws, frames, next)?
         let .Some(commands) = MetalSys.commands(e.queue) else { fail MetalError.CreationFailed { object: "command buffer" } }
         // A serial encoder: each draw sees the pixels of the one before it.
         let .Some(encoder) = MetalSys.encoder(commands) else { fail MetalError.CreationFailed { object: "compute encoder" } }
@@ -227,10 +317,15 @@ priv fn scene_render(
         MetalSys.set_pipeline(encoder, e.layer)
         for n in next..end {
             let d = draws[n]
-            for p in placed {
-                if p.0 == d.slot { MetalSys.set_buffer(encoder, e.inputs[p.1].buffer, 0, 0) }
+            if d.params[GENERATOR_WORD] != 0 {
+                // Bind a valid, unused buffer even when every layer is generated.
+                MetalSys.set_bytes(encoder, [0u32], 4, 0)
+            } else {
+                for p in placed {
+                    if p.0 == d.slot { MetalSys.set_buffer(encoder, e.inputs[p.1].buffer, 0, 0) }
+                }
             }
-            MetalSys.set_bytes(encoder, d.params, 116, 2)
+            MetalSys.set_bytes(encoder, d.params, d.params.len() * 4, 2)
             MetalSys.set_bytes(encoder, [d.width, d.height], 8, 3)
             MetalSys.dispatch(encoder,
                 move Extent { width: (d.width.to_u64() + e.group - 1) / e.group, height: d.height.to_u64(), depth: 1 },

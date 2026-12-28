@@ -1,0 +1,27 @@
+namespace freemix.video
+
+test "texture sharing: the packed adapter path fits once and preserves straight and forced alpha" {
+    for (width, height, w, h) in [(37u64, 19u64, 37u64, 19u64), (37, 19, 17, 11), (5, 7, 42, 17), (8, 6, 4, 3)] {
+        let input: Vec<u8> = []
+        for i in 0..width * height {
+            input.push_bytes([(i % 251).to_u8(), (i % 131).to_u8(), (255 - i % 256).to_u8(), ((i * 13) % 256).to_u8()])
+        }
+        for opaque in [false, true] {
+            for swap in [false, true] {
+                let .Some(out) = fit_texture_rgba8(input.clone(), width, height, w, h, swap, opaque) else { assert false; return }
+                let rgba = input.clone()
+                camera_pixels_inplace(mut rgba, swap, opaque)
+                if width == w && height == h {
+                    assert out == rgba
+                } else {
+                    let expected = fit_rgba8(rgba, width.to_u32(), height.to_u32(), width * 4, w.to_u32(), h.to_u32(), .Fit)?
+                    if opaque { for i in 0..w * h { expected[i * 4 + 3] = 255 } }
+                    assert out == expected
+                }
+            }
+        }
+    }
+    assert fit_texture_rgba8([], 16, 8, 16, 8, true, false).is_none()
+    assert fit_texture_rgba8([], std.u64.MAX, 8, 16, 8, true, false).is_none()
+    assert fit_texture_rgba8(Vec.zeroed_u8(16), 2, 2, 8192, 8192, true, false).is_none()
+}

@@ -72,12 +72,14 @@ priv fn plan_renditions(
     move plans
 }
 
-/// Raw picture memory promised to the outputs prepared before the ladders.
-priv fn rendition_used_bytes(live: MediaState) -> u64 {
+/// Raw picture memory already promised before a clip sink or ladder opens.
+priv fn encoder_queue_bytes(live: MediaState) -> u64 {
     let used = iso_other_bytes(live.destinations)
-    for lane in live.iso.plans { used += lane.spec.width * lane.spec.height * 4 * lane.spec.queue_frames }
-    if live.key_fill.plan is .Some(pair) { used += pair.fill.width * pair.fill.height * 8 * pair.fill.queue_frames }
-    if live.delay_movie is .Some(movie) { used += movie.width * movie.height * 4 * movie.queue_frames }
+    for lane in live.iso.plans { used += lane.spec.frame_bytes() * lane.spec.queue_frames }
+    if live.key_fill.plan is .Some(pair) {
+        used += pair.fill.frame_bytes() * pair.fill.queue_frames + pair.key.frame_bytes() * pair.key.queue_frames
+    }
+    if live.delay_movie is .Some(movie) { used += movie.frame_bytes() * movie.queue_frames }
     used
 }
 
@@ -127,7 +129,7 @@ priv fn prepare_renditions(
         _ => fail MediaError { message: "renditions: an output directory is missing" }
     }
     let reserved = reserved_outputs(live, move places)
-    let plans = plan_renditions(p, config, launch, dirs, encoder_count(live), rendition_used_bytes(live), move reserved)?
+    let plans = plan_renditions(p, config, launch, dirs, encoder_count(live), encoder_queue_bytes(live), move reserved)?
     let caps = freemix.live_sink.Sinks.probe() catch {
         error => fail MediaError { message: "renditions: ${iso_sink_token(error)}" }
     }

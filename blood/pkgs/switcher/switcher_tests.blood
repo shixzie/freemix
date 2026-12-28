@@ -899,6 +899,21 @@ test "logical outputs validate structure, sources, duplicate ids, and cycles" {
     assert clean(ok_mv.state)
 }
 
+test "recorder starts: only accepted transitions to running count, even between two pictures" {
+    let state = SwitcherState.initial()
+    let start = SwitcherCommand.SetRecorderRunning { slot: 2, running: true }
+    let refused = step(state, start)
+    assert !refused.accepted() && refused.state.recording_starts(2) == 0
+    let armed = step(state, .ArmRecorder { slot: 2, armed: true }).state
+    let running = step(armed, start).state
+    let repeated = step(running, start).state
+    assert repeated == running && repeated.recording_starts(2) == 1 && repeated.recording_starts(1) == 0
+    let stopped = step(repeated, .SetRecorderRunning { slot: 2, running: false }).state
+    let restarted = step(stopped, start).state
+    assert restarted.recorders == running.recorders && restarted.recording_starts(2) == 2
+    assert restarted.recording_starts(0) == 0 && restarted.recording_starts(3) == 0
+}
+
 test "streams and recorders arm and run independently of switcher takes" {
     let state = SwitcherState.initial()
     assert refused_with(step(state, SwitcherCommand.ArmRecorder { slot: 0, armed: true }), Refusal.InvalidRecorderSlot { slot: 0 })

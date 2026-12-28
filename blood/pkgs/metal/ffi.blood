@@ -27,6 +27,10 @@ pub shareable extern service MetalSys {
     priv fn release(obj: Obj) = "objc_release";
     priv fn copy_in(dst: Addr, @ptr src: [u8], count: u64) -> Addr = "memcpy";
     priv fn copy_out(@ptr mut dst: [u8], src: Addr, count: u64) -> Addr = "memcpy";
+    priv fn map_in(dst: Addr, @ptr src: [u32], count: u64) -> Addr = "memcpy";
+    priv fn light_in(dst: Addr, @ptr src: [f32], count: u64) -> Addr = "memcpy";
+    priv fn light_out(@ptr mut dst: [f32], src: Addr, count: u64) -> Addr = "memcpy";
+    priv fn compare(@ptr src: [u8], stored: Addr, count: u64) -> i32 = "memcmp";
 
     @objc_class("NSString")
     priv fn string_class() -> Obj;

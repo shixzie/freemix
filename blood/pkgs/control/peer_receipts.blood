@@ -22,14 +22,18 @@ pub fn project_receipt_gone(core: ControlCore, caller: freemix.ingress.CallerCon
 
 /// The answer to a change that is not to be judged: the receipt of its key, or that nobody knows. `cmd` has its scoped key.
 priv fn project_answered(core: ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> Option<freemix.protocol.CommandResult> {
-    if freemix.engine.authority_receipt(core.engine, freemix.command.IdempotencyKey.new(cmd.idempotency_key.clone())) is .Some(receipt) {
+    project_answered_key(core, caller, cmd.id, cmd.idempotency_key)
+}
+
+priv fn project_answered_key(core: ControlCore, caller: freemix.ingress.CallerContext, id: str, key: str) -> Option<freemix.protocol.CommandResult> {
+    if freemix.engine.authority_receipt(core.engine, freemix.command.IdempotencyKey.new(key.clone())) is .Some(receipt) {
         return .Some(command_result_from_receipt(receipt))
     }
     // A lost writer acknowledgement can outlive the one-shot landing. Do not judge a repeat by a stale deadline or revision.
-    if !(caller.repeats is .No) && core.uncertain_keys.contains(cmd.idempotency_key) {
-        return .Some(simple_rejected(cmd.id, "outcome_unknown", "outcome unknown: the journal may have the change", core.revision(), true, .None))
+    if !(caller.repeats is .No) && core.uncertain_keys.contains(key) {
+        return .Some(simple_rejected(id, "outcome_unknown", "outcome unknown: the journal may have the change", core.revision(), true, .None))
     }
-    project_receipt_gone(core, caller, cmd.id)
+    project_receipt_gone(core, caller, id)
 }
 
 /// A late network retry may ask about a command whose acknowledgement was

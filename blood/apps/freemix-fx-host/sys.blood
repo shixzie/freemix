@@ -4,6 +4,7 @@ namespace freemix_fx_host
 /// Every pointer is a 64-bit word. FFGL's `FFMixed` is a union of a 32-bit number and a pointer: one word too.
 pub extern service FxSys {
     priv fn fx_memory(count: u64, size: u64) -> u64 = "calloc";
+    priv fn fx_free(at: u64) = "free";
     priv fn fx_put(to: u64, @ptr from: [u8], count: u64) -> u64 = "memcpy";
     priv fn fx_get(@ptr mut out: [u8], from: u64, count: u64) -> u64 = "memmove";
     priv fn fx_length(at: u64, most: u64) -> u64 = "strnlen";
@@ -28,6 +29,7 @@ pub extern service FxSys {
     @indirect priv fn gl_one(code: u64, name: u32);
     @indirect priv fn gl_is(code: u64, name: u32) -> u32;
     @indirect priv fn gl_image(code: u64, target: u32, level: i32, inside: i32, width: i32, height: i32, border: i32, format: u32, kind: u32, pixels: u64);
+    @indirect priv fn gl_update(code: u64, target: u32, level: i32, x: i32, y: i32, width: i32, height: i32, format: u32, kind: u32, pixels: u64);
     @indirect priv fn gl_set(code: u64, target: u32, name: u32, value: i32);
     @indirect priv fn gl_store(code: u64, name: u32, value: i32);
     @indirect priv fn gl_attach(code: u64, target: u32, place: u32, kind: u32, texture: u32, level: i32);
@@ -44,6 +46,9 @@ pub extern service FxSys {
     @indirect priv fn gl_log(code: u64, object: u32, room: i32, length: u64, text: u64);
     @indirect priv fn gl_location(code: u64, program: u32, name: u64) -> i32;
     @indirect priv fn gl_float(code: u64, location: i32, value: f32);
+    @indirect priv fn gl_int(code: u64, location: i32, value: i32);
+    @indirect priv fn gl_pair(code: u64, location: i32, x: f32, y: f32);
+    @indirect priv fn gl_four(code: u64, location: i32, r: f32, g: f32, b: f32, a: f32);
     @indirect priv fn gl_arrays(code: u64, mode: u32, first: i32, count: i32);
 
     /// `FFMixed plugMain(FFUInt32, FFMixed, FFInstanceID)`.

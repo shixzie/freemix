@@ -76,10 +76,21 @@ priv fn guide_pair(mut g: GuideDesk, lists: GuideLists, page: Option<WindowPage>
     for i in 0..ids.len() { guide_put(mut g, page, views[i], guide_entry(lists.fields, ids[i])) }
 }
 
+priv fn guide_effect_modes(mut g: GuideDesk, page: Option<WindowPage>, sheet: DesignerSheet, id: str) {
+    for i in 0..sheet.modes.len() {
+        let name = freemix.ui.guide_text("Effect ${i + 1} mode", "Modo del efecto ${i + 1}")
+        let what = freemix.ui.guide_text("Select the flip axes or the deinterlacing method.", "Elige los ejes de volteo o el método de desentrelazado.")
+        let entry = GuideEntry { id: id.clone(), first: 0, count: 0, need: .Edit, name, what }
+        guide_put(mut g, page, sheet.modes[i].view, .Some(entry))
+    }
+}
+
 priv fn guide_bind_board(mut g: GuideDesk, l: GuideLists, b: Board) needs { OutputKit } {
     let page: Option<WindowPage> = .Some(.Controls)
     guide_pair(mut g, l, page, GUIDE_LAN_FIELDS, [b.enable, b.source, b.viewers, b.pin, b.clear])
     guide_bind(mut g, l, page, [b.apply, b.revert])
+    guide_pair(mut g, l, page, GUIDE_STILL_FIELDS, [b.still.source.view, b.still.name])
+    guide_bind(mut g, l, page, [b.still.button])
     for row in b.recorders { guide_bind(mut g, l, page, [row.button]) }
     for row in b.streams { guide_bind(mut g, l, page, [row.button]) }
 
@@ -88,7 +99,7 @@ priv fn guide_bind_board(mut g: GuideDesk, l: GuideLists, b: Board) needs { Outp
     guide_pair(mut g, l, page, GUIDE_ROUTE_FIELDS, [r.slot, r.destination.view, r.source.view, r.cells, r.audio.view, r.overlays.view, r.channels])
     guide_bind(mut g, l, page, [r.edit.save, r.edit.reload, r.edit.clear])
     let s = b.panel.screens
-    guide_pair(mut g, l, page, GUIDE_SCREEN_FIELDS, [s.slot, s.screen.view, s.source.view, s.mode.view, s.scaling.view, s.hdr.view])
+    guide_pair(mut g, l, page, GUIDE_SCREEN_FIELDS, [s.slot, s.screen.view, s.source.view, s.guides.view, s.mode.view, s.scaling.view, s.hdr.view, s.projection.view])
     guide_bind(mut g, l, page, [s.edit.save, s.edit.reload, s.edit.clear])
 
     page = .Some(.Mixes)
@@ -113,14 +124,27 @@ priv fn guide_bind_board(mut g: GuideDesk, l: GuideLists, b: Board) needs { Outp
     page = .Some(.Inputs)
     let i = b.roster
     guide_pair(mut g, l, page, GUIDE_INPUT_FIELDS, [i.filter.view, i.selection.view, i.name, i.category.view, i.color.view, i.group.view, i.group_name, i.kind.view,
-        i.source, i.new_name, i.new_id, i.files, i.delay])
+        i.source, i.new_name, i.new_id, i.files, i.delay, i.origin.view])
     guide_bind(mut g, l, page, i.buttons)
-    guide_bind(mut g, l, page, [i.freeze, i.set_delay])
+    guide_bind(mut g, l, page, [i.freeze, i.set_delay, i.lock_input, i.lock_project])
     for row in i.lines { guide_bind(mut g, l, page, [row.button]) }
     let clip = i.clip
     guide_pair(mut g, l, page, GUIDE_CLIP_FIELDS, [i.views.view, clip.trim_in, clip.out.view, clip.out_frame, clip.start, clip.end.view,
         clip.lead, clip.speed, clip.sound.view, clip.track.view, clip.stream])
     guide_bind(mut g, l, page, [clip.save, clip.keep])
+    let alias = i.alias
+    guide_bind(mut g, l, page, [alias.make, alias.reset, alias.save])
+    let fields = alias_field_entries()
+    for j in 0..fields.len() {
+        let view = if j < alias.fields.len() { alias.fields[j] } else { alias.invert }
+        guide_put(mut g, page, view, .Some(fields[j].clone()))
+    }
+    let effects = designer_slots(.Effects)
+    for j in 0..alias.sheet.controls.len() {
+        let view = match alias.sheet.controls[j] { .Field(v) => v, .Check(v) => v, .Menu(menu) => menu.view }
+        guide_put(mut g, page, view, .Some(guide_slot("input.alias.effect", .Edit, effects[j].name, effects[j].help)))
+    }
+    guide_effect_modes(mut g, page, alias.sheet, "input.alias.effect")
     let k = i.images
     guide_pair(mut g, l, page, GUIDE_IMAGE_FIELDS, [k.fit.view, k.rate, k.gaps.view, k.end.view, k.hold, k.transition.view, k.over, k.order.view, k.seed,
         k.repeat.view, k.motion.view])
@@ -150,6 +174,7 @@ priv fn guide_bind_natives(mut g: GuideDesk, l: GuideLists, p: NativePanes) need
             let view = match sheet.controls[i] { .Field(v) => v, .Check(v) => v, .Menu(menu) => menu.view }
             guide_put(mut g, page, view, .Some(guide_slot("layer.setting", need, slots[i].name, slots[i].help)))
         }
+        guide_effect_modes(mut g, page, sheet, "layer.setting")
     }
     for i in 0..d.matte.rows.len() {
         let row = d.matte.rows[i]
@@ -218,20 +243,57 @@ priv fn guide_edit_reason(gate: str, edit: EditButtons) -> str {
     if !gate.is_empty() { gate.clone() } else if edit.hint.text.is_empty() { GUIDE_NOT_NOW.clone() } else { edit.hint.text.clone() }
 }
 
+priv fn guide_alias_reason(p: InputPage, view: freemix.studio_admin.OutputView, tag: i64, other: str) -> str needs { OutputKit } {
+    if view.busy { return "Waiting for the last command." }
+    if tag == IN_VIRTUAL { return "Choose an input. If it was removed, reload." }
+    let alias = p.alias
+    if alias_block(view, p.loaded, alias.base) is .Some(why) { return why }
+    if tag == IN_LOOK_SAVE && alias_plan(view, p.loaded, alias.base, read_alias(alias)) is .Err(why) { return why }
+    other.clone()
+}
+
+priv fn guide_roster_reason(p: InputPage, view: freemix.studio_admin.OutputView, c: GuideControl, gate: str, other: str)
+    -> str needs { OutputKit } {
+    if c.entry.id.starts_with("clip.") {
+        let panel = p.clip
+        if panel.sent.is_some() { return "Waiting for the last command." }
+        if c.tag == IN_CLIP_KEEP { return GUIDE_SAVED.clone() }
+        if !gate.is_empty() { return gate.clone() }
+        if clip_block(view, p.loaded, panel.desk) is .Some(why) { return "${why.en} / ${why.es}" }
+        if c.tag == IN_CLIP_SAVE && clip_plan(view, p.loaded, panel.desk, panel.mark, read_clip(panel)) is .Err(why) {
+            return "${why.en} / ${why.es}"
+        }
+        return other.clone()
+    }
+    if c.entry.id.starts_with("input.alias.") {
+        if !gate.is_empty() { return gate.clone() }
+        return guide_alias_reason(p, view, c.tag, other)
+    }
+    if c.tag != 0 { return guide_input_reason(view, read_input_form(p), c.tag, catalogue_current(p, view)) }
+    if gate.is_empty() && view.locked_inputs.contains(p.loaded) { "This input is locked." } else { other.clone() }
+}
+
+priv fn guide_controls_reason(b: Board, view: freemix.studio_admin.OutputView, c: GuideControl, gate: str, other: str)
+    -> str needs { OutputKit } {
+    if c.tag == TAG_REVERT { return GUIDE_SAVED.clone() }
+    if !gate.is_empty() { return gate.clone() }
+    if c.tag == TAG_STILL && read_still(b.still, view) is .Err(why) {
+        let words = why.words()
+        return "${words.en} / ${words.es}"
+    }
+    if c.tag == TAG_APPLY {
+        let problem = draft_problem(read_draft(b))
+        return if problem.is_empty() { GUIDE_SAVED.clone() } else { problem }
+    }
+    if c.entry.id == "lan.clear" { return "There is no PIN to remove." }
+    if c.tag != 0 { "The show has no recorder or stream here." } else { other.clone() }
+}
+
 priv fn guide_board_reason(b: Board, view: freemix.studio_admin.OutputView, page: WindowPage, c: GuideControl) -> str needs { OutputKit } {
     let gate = guide_gate(c.entry.need, view, .None)
     let other = if gate.is_empty() { "Another setting on this page turns this off." } else { gate.clone() }
     match page {
-        .Controls => {
-            if c.tag == TAG_REVERT { return GUIDE_SAVED.clone() }
-            if !gate.is_empty() { return gate }
-            if c.tag == TAG_APPLY {
-                let problem = draft_problem(read_draft(b))
-                return if problem.is_empty() { GUIDE_SAVED.clone() } else { problem }
-            }
-            if c.entry.id == "lan.clear" { return "There is no PIN to remove." }
-            if c.tag != 0 { "The show has no recorder or stream here." } else { other }
-        }
+        .Controls => guide_controls_reason(b, view, c, gate, other)
         .Routing => {
             if c.tag >= SAVE_ROUTE && c.tag <= LOAD_ROUTE { return guide_edit_reason(gate, b.panel.routes.edit) }
             if c.tag >= SAVE_SCREEN && c.tag <= LOAD_SCREEN { return guide_edit_reason(gate, b.panel.screens.edit) }
@@ -257,21 +319,7 @@ priv fn guide_board_reason(b: Board, view: freemix.studio_admin.OutputView, page
             if c.tag == 0 && c.entry.need == .Take { return if playlist_idle(view.playlist) { other } else { "The playlist is already running." } }
             guide_playlist_reason(view, c.tag, s, p.hint.text)
         }
-        .Inputs => {
-            if c.entry.id.starts_with("clip.") {
-                let panel = b.roster.clip
-                if panel.sent.is_some() { return "Waiting for the last command." }
-                if c.tag == IN_CLIP_KEEP { return GUIDE_SAVED.clone() }
-                if !gate.is_empty() { return gate }
-                if clip_block(view, b.roster.loaded, panel.desk) is .Some(why) { return "${why.en} / ${why.es}" }
-                if c.tag == IN_CLIP_SAVE && clip_plan(view, b.roster.loaded, panel.desk, panel.mark, read_clip(panel)) is .Err(why) {
-                    return "${why.en} / ${why.es}"
-                }
-                return other
-            }
-            if c.tag != 0 { return guide_input_reason(view, read_input_form(b.roster), c.tag, b.roster.seen == .Some(view.catalogue_revision)) }
-            if gate.is_empty() && view.locked_inputs.contains(b.roster.loaded) { "This input is locked." } else { other }
-        }
+        .Inputs => guide_roster_reason(b.roster, view, c, gate, other),
         _ => other,
     }
 }
@@ -375,16 +423,34 @@ priv fn guide_label_board(mut b: Board, l: freemix.ui.GuideLanguage) needs { Out
     guide_refill(b.mixes.mode, ["Preview and Program", "Output only"], l)
     guide_refill(b.stingers.slot, guide_count("Slot", 1, 8), l)
     guide_refill(b.sheet.when, ["Start now", "After frames", "At frame"], l)
+    guide_relist(mut b.panel.routes.source, l)
+    guide_relist(mut b.panel.routes.audio, l)
     guide_relist(mut b.panel.routes.overlays, l)
     guide_relist(mut b.panel.screens.scaling, l)
     guide_relist(mut b.panel.screens.hdr, l)
+    guide_relist(mut b.panel.screens.projection, l)
+    guide_relist(mut b.panel.screens.guides, l)
     guide_relist(mut b.mixes.style, l)
+    guide_relist(mut b.mixes.source, l)
+    guide_relist(mut b.mixes.key, l)
+    guide_relist(mut b.mixes.first, l)
+    guide_relist(mut b.mixes.second, l)
     guide_relist(mut b.stingers.sound, l)
     guide_relist(mut b.stingers.fallback, l)
+    guide_relist(mut b.still.source, l)
     guide_relist(mut b.sheet.mode, l)
     guide_relist(mut b.sheet.effect, l)
     guide_relist(mut b.sheet.start_busy, l)
     guide_relist(mut b.roster.kind, l)
+    guide_relist(mut b.roster.color, l)
+    guide_relist(mut b.roster.origin, l)
+    for i in 0..b.roster.alias.sheet.controls.len() {
+        if b.roster.alias.sheet.controls[i] is .Menu(menu) {
+            let translated = menu.clone()
+            guide_relist(mut translated, l)
+            b.roster.alias.sheet.controls[i] = .Menu(move translated)
+        }
+    }
     guide_relist(mut b.roster.images.fit, l)
     guide_relist(mut b.roster.images.gaps, l)
     guide_relist(mut b.roster.images.end, l)
@@ -416,6 +482,7 @@ priv fn guide_label_natives(mut p: NativePanes, l: freemix.ui.GuideLanguage, but
     let sections = DESIGNER_SECTIONS.to_vec().map { section => guide_section_title(section, l) }
     // Already in this language.
     guide_refill(p.designer.sections.view, sections, .En)
+    guide_relist(mut p.keymap.target, l)
     guide_relist(mut p.keymap.kind, l)
     guide_relist(mut p.keymap.cue_kind, l)
     guide_relist(mut p.titles.filter, l)

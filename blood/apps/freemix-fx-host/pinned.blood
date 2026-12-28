@@ -1,0 +1,52 @@
+namespace freemix_fx_host
+
+// A worker keeps one exact inode, even if a directory entry is exchanged
+// between the operator's choice, confinement and loading. O_PATH opens no
+// content. Reading or executing plug-in code waits for the parent's Setup.
+priv struct Pinned { path: str, handle: str, mark: str }
+
+priv fn pinned_ok(file: Pinned) -> bool needs { std.sys.Fs } {
+    // Follow only our own /proc descriptor. Fs.stat sees the proc link
+    // itself. The user's leaf was opened with O_NOFOLLOW.
+    let .Ok(st) = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file.handle))) else { return false }
+    freemix.effects.effect_mark(st) == .Some(file.mark.clone())
+}
+
+priv fn pin_effect(args: [str], mut want: freemix.confine.Confinement) -> (Pinned, Vec<Pinned>)
+    needs { FxSys, std.sys.Fs } fails { Stuck } {
+    let images: Vec<Pinned> = []
+    if args.len() == 3 { return (Pinned { path: freemix.effects.TEST_EFFECT, handle: "", mark: "" }, images) }
+    let file = pin_selected(args[3], args[4], mut want)?
+    let folder = std.path.parent(file.path) ?? ""
+    for i in 0..(args.len() - 6) / 2 {
+        let path = args[6 + 2 * i]
+        if file.path.ends_with(".so") || (std.path.parent(path) ?? "") != folder || !freemix.effects.image_leaf(std.path.file_name(path) ?? "") {
+            fail Stuck { what: "an ISF image must be alongside the selected shader" }
+        }
+        images.push(pin_selected(path, args[7 + 2 * i], mut want)?)
+    }
+    (file, images)
+}
+
+priv fn pin_selected(path: str, mark: str, mut want: freemix.confine.Confinement) -> Pinned
+    needs { FxSys, std.sys.Fs } fails { Stuck } {
+    if !path.starts_with("/") || path.contains("\0") || path.len() > 4096 { fail Stuck { what: "invalid selected path" } }
+    let s = Scratch { at: memory(SCRATCH_BYTES)? }
+    defer FxSys.fx_free(s.at)
+    // Linux O_PATH | O_NOFOLLOW.
+    let fd = FxSys.fx_file(s.text(path)?, 0x0022_0000)
+    if fd < 3 { fail Stuck { what: "cannot open the approved effect" } }
+    let file = Pinned { path: path.clone(), handle: "/proc/self/fd/${fd}", mark: mark.clone() }
+    if !pinned_ok(file) { fail Stuck { what: "the selected file no longer matches its approval" } }
+    let real = std.sys.Fs.resolve(file.handle) catch { _ => fail Stuck { what: "cannot resolve the pinned file" } }
+    if real != path { fail Stuck { what: "the effect path changed" } }
+    want.keep.push(fd)
+    want.shown.push(file.handle.clone())
+    file
+}
+
+priv fn shader_text(file: Pinned) -> str needs { std.sys.Fs } fails { Stuck } {
+    let bytes = std.sys.Fs.read_regular_bounded(file.handle, freemix.effects.ISF_SOURCE_BYTES) catch { _ => fail Stuck { what: "cannot read the approved ISF file" } }
+    if !pinned_ok(file) { fail Stuck { what: "the approved effect changed" } }
+    bytes.to_str() catch { _ => fail Stuck { what: "ISF source is not UTF-8" } }
+}

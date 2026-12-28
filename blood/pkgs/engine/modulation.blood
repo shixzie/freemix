@@ -1,0 +1,17 @@
+namespace freemix.engine
+
+priv fn check_analysis_source(show: ShowState, p: freemix.types.LayerModulation) -> Result<(), freemix.command.Rejection> {
+    if p.bus() is .Some(id) { let _ = require_bus_index(show, id)? }
+    if p.strip() is .Some(id) && !show.has_input(id) {
+        return .Err(reject_not_found("layer", "unknown_input", "the audio analysis strip is not part of this show")
+            .with_reason(.UnknownId { kind: .Input, id: freemix.command.WideId.from_u64(id.value) }))
+    }
+    .Ok(())
+}
+
+priv fn check_motion_limit(show: ShowState, candidate: freemix.model.Scene) -> Result<(), freemix.command.Rejection> {
+    if (try freemix.model.motion_with(show.scenes, candidate)).is_err() {
+        return .Err(reject_conflict("layer", "too_many_modulations", "a show allows 64 modulations and four distinct audio analyses"))
+    }
+    .Ok(())
+}

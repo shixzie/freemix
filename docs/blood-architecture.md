@@ -10,7 +10,7 @@ What each feature has proven, and what it lacks, is in the
 | Language | Blood `0.0.23`, a pre-alpha compiler. This is the only place in this document that names the version |
 | Wire protocol | 2.201 |
 | Project and preset schema | 119 |
-| Built and tested on | Linux x64 only |
+| Platform evidence | Linux x64 programs and targeted macOS arm64 checks. See the [test record](../blood/TEST-RUNS.md) |
 
 ---
 
@@ -22,11 +22,11 @@ FreeMix is written in Blood. The two capture helpers for macOS are Swift
 The protocol and the schema accept exactly their current version. Another version is
 refused and never converted.
 
-- `blood/pkgs/` holds 107 libraries, and `_deps`, which anchors the locked dependencies.
-- `blood/apps/` holds 40 programs. `blood/tools/package/programs.tsv` marks 13 of them for a
+- `blood/pkgs/` holds 108 libraries and `_deps`, which anchors the locked dependencies.
+- `blood/apps/` holds 41 programs. `blood/tools/package/programs.tsv` marks 14 of them for a
   Linux or macOS release. The others are probes, test programs, and adapters and helpers
   that are not shipped yet.
-- `freemix-verify deps` reads the manifests of all 148.
+- `freemix-verify deps` reads all 150 program and library manifests, including `_deps`.
 
 Platform evidence:
 
@@ -98,9 +98,31 @@ connected refuses by name; it does not pretend.
 
 ### 2.4 Hot paths
 
-Pixel and audio kernels use vector types and are marked `@budget(max_heap_allocs: 0)`, so
-the compiler refuses an allocation there. The marks are on kernels, not on the whole path
-of a picture.
+An operation can move earlier in a frame only if it gives the same samples.
+For example, a nearest-neighbour tile can select its input pixels before
+decoding. A blur needs its neighbours first. A paused input still needs
+its held picture. The [byte](../blood/pkgs/live_video/layer_parts.blood)
+and [linear](../blood/pkgs/live_video/float.blood) paths share input
+eligibility and the calculation of source columns.
+
+A point key reads only the pixel under it. Spatial keys build a coverage
+plane before applying spill and masks. The two renderers share the
+[project settings](../blood/pkgs/live_video/scene.blood) and
+[channel selection](../blood/pkgs/compositor/keying_fast.blood).
+An eight-pixel erosion needs radii 1, 3 and 4 in succession. At each
+step the three overlapping or touching windows cover exactly the
+requested interval. The [reference tests](../blood/pkgs/compositor/pixels_fast_tests.blood)
+check clipped edges, split bands and windows wider than the picture.
+
+Sound channels sharing a device also share a [read clock](../blood/pkgs/types/audio_clock.blood).
+Queue error changes the rate gradually. On a discontinuity the old
+phase and rate correction expire together. A burst larger than the
+buffer retains the newest samples within the target delay.
+
+Many pixel and audio kernels use vector types and
+`@budget(max_heap_allocs: 0)`. The compiler enforces the allocation
+limit inside each marked kernel. Frame and queue storage have separate
+bounds.
 
 ### 2.5 Threads
 
@@ -131,6 +153,7 @@ reach a device or a window is refused. Two rules follow in `freemixd`:
 | `freemix-plugin-host`, `freemix-dsp-host` | Plugins, outside the daemon |
 | `freemix-surface-streamdeck` | Holds one Stream Deck |
 | `freemix-adapter-uvc` | One V4L2 capture device |
+| `freemix-adapter-syphon` | A single named Metal texture peer on macOS. Requires a separately supplied Syphon framework. The device bridge still carries packed CPU pixels. |
 | `freemix-adapter-decklink` | DeckLink through FFmpeg. Tried with a stand-in only |
 | `freemix-adapter-aja`, `freemix-adapter-bluefish` | Places for adapters. They refuse, and no package holds them |
 | `freemix-verify` | Checks the ledger, the dependencies and the translations |
@@ -165,7 +188,7 @@ supported library versions, process fallback and crash implications.
 ### 3.3 Pictures
 
 - The default path is 8-bit RGBA. `--linear-video` asks for linear light in floating point.
-  Both are drawn on the CPU.
+  Each path has a CPU renderer. Both consume the same project geometry.
 - On a Mac, `freemixd` can select `freemix.metal` with native media. The compositor
   passed native tests on an Apple M5. A full Mac show still needs verification.
 - `freemix-gpu-probe` compares the Vulkan compositor against CPU output. The separate
@@ -186,6 +209,19 @@ supported library versions, process fallback and crash implications.
   the launch names a project and grants. A program cannot resume after a restart.
 - **vMix clients** can use the vMix HTTP and TCP doors. The TCP door listens on the
   machine itself only and asks for no token.
+  A graphics or admin identity can pause and resume a data mapping, or use
+  Auto Next on the persistent listener. FreeMix advances one row every five
+  seconds, following the mapping's end-of-table policy. A pause suspends the
+  timer. A manual row change, replaced source, lock or rejected write stops
+  it. Use the mapping ID when several titles share one source.
+  A non-web operator or admin can disable and restore the keyboard or mouse
+  for a live browser input approved for interaction at launch. Reloading a
+  page preserves these restrictions. Starting the daemon anew clears them.
+  `ReplaySetAudioSource` takes a camera number from the current one-based
+  replay source list. FreeMix also accepts `Follow` to restore the sound of
+  each channel's own angle. One replay desk order changes both channels
+  while preserving their gain and speed settings. The replay deck file
+  retains this choice.
 
 ---
 
@@ -323,8 +359,9 @@ has not been proven on GitHub. One run of `fmci` was green, in 18:56; the target
 minutes. `.github/workflows/tools.yml` needs no secret: it runs the tests of the CI tools
 and fails if a Rust file comes back.
 
-**Progress.** [The ledger](../blood/roadmap.toml) covers 106 original requirements and 11 VJ
-requirements: 89 `exercised`, 18 `adapter` and 10 `blocked`.
+**Progress.** [The ledger](../blood/roadmap.toml) covers 106 original requirements
+and 11 live visual extensions. The [generated matrix](../blood/coverage.md)
+gives current counts for each level of evidence.
 From `blood/`, run `freemix-verify climb .. > dist/climb.html` to compare
 evidence across revisions. `exercised` means a test or script ran the code. Check each
 row's remaining gap before making a release claim.
@@ -345,10 +382,10 @@ direction has since been corrected.
 
 - 4:2:0 pictures are sited at the centre and carry no label. Colour is about half a pixel
   off in H.264 streams and files.
-- Some callers still wait on the show thread for a journal result. With two seconds
-  of disk stalls every five seconds, the gap between pictures reached 315 ms and
-  64 to 77 of 160 vMix functions were refused per run. One outcome was unknown.
-  See OR-003 in the [coverage matrix](../blood/coverage.md).
+- A stalled journal previously left a 315 ms gap between pictures. Two later
+  [slow-disk runs](../blood/TEST-RUNS.md#live-behavior) had no late or skipped
+  frames. Confirm control latency and the fallback after a writer exits on a
+  production system. See OR-003 and RC-012 in the [coverage matrix](../blood/coverage.md).
 - Every local command that opens a project takes 17.5 ms where it took 3.4 ms, with four
   inputs. `status` on an unchanged project is fast again.
 - The smallest show falls behind when other work loads the machine.

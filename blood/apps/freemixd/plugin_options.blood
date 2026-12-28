@@ -62,19 +62,22 @@ pub fn take_plugin_options(args: Vec<str>) -> (Vec<str>, PluginLaunch) fails { f
 }
 
 /// Only the owner may read or replace the file, and it is not a link.
-priv fn read_plugin_file(path: str, project: str) -> PluginFile needs { std.sys.Fs } fails { MediaError } {
-    let good = try {
-        let before = std.sys.Fs.lstat(path)?
-        let real = std.sys.Fs.resolve(path)?
-        before.kind == .File && before.mode & 0o077 == 0 && before.len > 0 && before.len <= PLUGIN_FILE_BYTES &&
-            std.sys.Fs.stat(parent_folder(real))?.mode & 0o022 == 0 && !inside_project(real, std.sys.Fs.resolve(project)?)?
-    } catch { _ => false }
-    if !good { fail MediaError { message: "--audio-plugins needs a private regular file (mode 0600) outside the project" } }
+priv fn read_plugin_grant(option: str, path: str, project: str) -> str needs { std.sys.Fs } fails { MediaError } {
     let text = try {
         let before = std.sys.Fs.lstat(path)?
-        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, PLUGIN_FILE_BYTES)?
-        if std.sys.Fs.lstat(path)? != before { "" } else { bytes.to_str()? }
+        let real = std.sys.Fs.resolve(path)?
+        if before.kind == .File && before.mode & 0o077 == 0 && before.len > 0 && before.len <= PLUGIN_FILE_BYTES &&
+            std.sys.Fs.stat(parent_folder(real))?.mode & 0o022 == 0 && !inside_project(real, std.sys.Fs.resolve(project)?)? {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, PLUGIN_FILE_BYTES)?
+            if std.sys.Fs.lstat(path)? != before { "" } else { bytes.to_str()? }
+        } else { "" }
     } catch { _ => "" }
+    if text.is_empty() { fail MediaError { message: "${option} needs a private regular file (mode 0600) outside the project" } }
+    text
+}
+
+priv fn read_plugin_file(path: str, project: str) -> PluginFile needs { std.sys.Fs } fails { MediaError } {
+    let text = read_plugin_grant("--audio-plugins", path, project)?
     let file = std.json.decode<PluginFile>(text) catch { _ => fail MediaError { message: "the audio plugin file is not valid" } }
     if file.version != 1 { fail MediaError { message: "the audio plugin file has an unsupported version" } }
     file

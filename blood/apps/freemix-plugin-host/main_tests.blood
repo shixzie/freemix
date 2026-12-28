@@ -7,7 +7,7 @@ priv fn cli_reset() needs { std.sys.Env.TestControl, std.sys.Stdio.CaptureContro
 }
 
 test "main prints help and version and reports argument errors" {
-    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs } {
         cli_reset()
         std.sys.Env.Test.push_arg("--help")
         assert run_program()? == EXIT_OK
@@ -46,7 +46,7 @@ test "main prints help and version and reports argument errors" {
 }
 
 test "main runs deterministic demo and once smoke modes" {
-    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs } {
         cli_reset()
         std.sys.Env.Test.push_arg("--demo")
         assert run_program()? == EXIT_OK
@@ -77,7 +77,7 @@ test "main runs deterministic demo and once smoke modes" {
 }
 
 test "main streams framed stdin replies and exits cleanly on EOF" {
-    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs } {
         cli_reset()
         std.sys.Env.Test.push_arg("--mode")
         std.sys.Env.Test.push_arg("wasm")
@@ -118,7 +118,7 @@ test "main streams framed stdin replies and exits cleanly on EOF" {
 }
 
 test "main reports malformed frames and continues past malformed request payloads" {
-    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs } {
         cli_reset()
         std.sys.Env.Test.push_arg("--mode")
         std.sys.Env.Test.push_arg("wasm")
@@ -164,7 +164,7 @@ test "main reports malformed frames and continues past malformed request payload
 }
 
 test "main shutdown halts before trailing frames and exits zero" {
-    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs } {
         cli_reset()
         std.sys.Env.Test.push_arg("--mode")
         std.sys.Env.Test.push_arg("wasm")

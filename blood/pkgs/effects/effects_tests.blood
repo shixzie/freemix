@@ -15,3 +15,49 @@ test "effects: constructing a slot leaves it unstarted and unable to accept a pi
     let s = FxSlot.new("/opt/freemix-fx-host", FxPlug { path: TEST_EFFECT }, 2, 64, 32, 20000)?
     assert !s.free() && s.report().starts == 0
 }
+
+test "effects: an operator grant covers exactly one direct regular file and not its replacement" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/allowed")?
+        std.sys.Fs.write_atomic("/allowed/f.fs", b"first")?
+        std.sys.Fs.symlink("/allowed/f.fs", "/allowed/link.fs")?
+        std.sys.Fs.symlink("/allowed", "/alias")?
+        for name in ["../allowed/f.fs", "/allowed/f.fs", "missing.fs", "link.fs", "f.fs\0.so"] {
+            assert (try grant_effect("/allowed", name)) is .Err(.Refused { .. })
+        }
+        assert (try grant_effect("/alias", "f.fs")) is .Err(.Refused { .. })
+        let selected = grant_effect("/allowed", "f.fs")?
+        let plug = FxPlug { path: selected.path() }
+        assert (try FxSlot.new("/host", plug.clone(), 1, 32, 8, 1000)) is .Err(.Launch)
+        assert (try FxSlot.new("/host", FxPlug { path: "/allowed/g.fs" }, 1, 32, 8, 1000, .Some(selected.clone()))) is .Err(.Launch)
+        std.sys.Fs.write_atomic("/allowed/f.fs", b"other")?
+        assert effect_mark(std.sys.Fs.lstat("/allowed/f.fs")?) != .Some(selected.mark.clone())
+        assert FxSlot.new("/host", move plug, 1, 32, 8, 1000, .Some(move selected))?.report().starts == 0
+    }
+}
+
+test "effects: ambiguous controls and nonfinite moments fail before reaching OpenGL" {
+    let value = FxValue { index: 1, value: 0.5 }
+    let nan = std.f32.from_bits(0x7fc0_0000)
+    for bad in [value, FxValue { index: 2, value: nan }, FxValue { index: 256, value: 0.25 }] {
+        let chain: Vec<FxPlug> = [FxPlug { path: "/fx/a.so", values: [value, bad] }]
+        assert read_chain(write_chain(chain)).is_none()
+    }
+    assert !FxMoment { bar: nan }.valid()
+    assert !FxMoment { seconds: 1.0e200 }.valid()
+}
+
+test "effects: sound and parameter changes stay on the same picture and damaged audio is refused" {
+    let signal = freemix.types.FxAudio { level: 0.75, envelope: 0.125, onset: true,
+        waveform: [-1.0, 0.0, 1.0], bands: [0.125; 8], spectrum: [0.0, 0.5] }
+    assert sound_column(signal, true, 0, 1) == 0.5
+    assert sound_column(signal, false, 0, 3) == 0.0 && sound_column(signal, false, 1, 3) == 0.5
+    assert sound_column(signal, false, 2, 3) == 1.0 && sound_column(signal, true, 3, 4) == 0.5
+    let frame = FxControls { moment: FxMoment { seconds: 1.5 }, audio: .Some(signal), values: [FxValue { index: 0, value: 0.75 }] }
+    let bytes = write_controls(frame)
+    assert read_controls(bytes) == .Some(frame)
+    for n in [0u64, 15, 19, 22, 32, 52, bytes.len() - 4, bytes.len() - 1] { assert read_controls(bytes[0..n]).is_none() }
+    bytes[28] = 255
+    assert read_controls(bytes).is_none()
+    assert !order_size(ORDER_LIMIT + 4)
+}

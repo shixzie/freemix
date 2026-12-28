@@ -42,7 +42,7 @@ priv fn micros(s: str) -> Option<i64> {
 
 priv fn drop_watch(mut s: Source, mut dead: Vec<u64>) needs { freemix.process.Processes } {
     if s.watch.child is .Some(id) {
-        try { freemix.process.Processes.abort(id)? } catch { _ => dead.push(id) }
+        retire_child(id, mut dead)
     }
     s.watch.child = .None
 }

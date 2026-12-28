@@ -1,0 +1,53 @@
+namespace freemix.metal
+
+@target(os: "macos")
+test "GPU linear moves: the same sparse axes cover odd edges, transparency and extended light on both renderers" {
+    provide { MetalSys, MetalCompositor.Live(MetalConfig { input_buffers: 2 }) } {
+        let a = wrap_fixture(37, 19, 12)
+        let b = wrap_fixture(37, 19, 73)
+        let out = Vec.filled(a.data.len(), 123.0f32)
+        let expected = out.clone()
+        // Largest map first. One coordinate buffer suffices throughout.
+        for kind in [freemix.types.FrameMove.CrossZoom, freemix.types.FrameMove.Fly] {
+            for n in [1u32, 3, 8, 9, 15, 16] {
+                let plan = freemix.compositor.FloatMovePlan.compile(kind, a, b, n, 17)?
+                plan.band(a, b, mut expected, 0)?
+                MetalCompositor.scale_light(plan, a, b, mut out)?
+                for i in 0..out.len() {
+                    let limit = if i % 4 == 3 { 0.0000003f32 } else { 0.000004f32 }
+                    assert (out[i] - expected[i]).abs() <= limit
+                }
+            }
+        }
+        let stats = MetalCompositor.stats()
+        assert stats.light_scales == 12 && stats.composites == 12 && stats.uploads == 24 && stats.upload_hits == 0
+        assert stats.buffers_created == 4
+        assert stats.pooled_bytes == a.data.len() * 12 + (a.width + a.height) * 16
+        MetalCompositor.trim()
+        assert MetalCompositor.stats().pooled_bytes == 0
+    }
+}
+
+test "GPU linear moves: refusal on another canvas, a cut or a turn leaves all output untouched" {
+    let a = wrap_fixture(7, 5, 4)
+    let b = wrap_fixture(7, 5, 9)
+    let swapped = wrap_fixture(5, 7, 1)
+    let plan = freemix.compositor.FloatMovePlan.compile(.Fly, a, b, 1, 2)?
+    let out = Vec.filled(a.data.len(), -12.25f32)
+    let before = out.clone()
+    provide { MetalCompositor.Unavailable } {
+        assert (try MetalCompositor.scale_light(plan, a, b, mut out)) is .Err(.NoDevice)
+    }
+    if std.os.target() is .MacOs {
+        provide { MetalSys, MetalCompositor.Auto(true, MetalConfig {}) } {
+            assert (try MetalCompositor.scale_light(plan, swapped, swapped, mut out)) is .Err(.UnsupportedPlan { .. })
+            assert (try MetalCompositor.scale_light(plan, a, b, mut out[0..4])) is .Err(.FrameLayout { .. })
+            for n in [0u32, 1, 2] {
+                let other = freemix.compositor.FloatMovePlan.compile(.Cube, a, b, n, 2)?
+                assert (try MetalCompositor.scale_light(other, a, b, mut out)) is .Err(.UnsupportedPlan { .. })
+            }
+            assert MetalCompositor.stats().pooled_bytes == 0 && MetalCompositor.stats().uploads == 0
+        }
+    }
+    assert before == out
+}

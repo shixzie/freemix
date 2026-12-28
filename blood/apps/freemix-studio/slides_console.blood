@@ -55,6 +55,10 @@ priv fn slides_input(c: SlidesCommand) -> freemix.protocol.WireInputId {
     deck_wire(match c { .Show { input, .. } => input, .Turn { input, .. } => input, _ => 0 })
 }
 
+priv fn slides_turn_line(id: str, revision: u64, input: u64, navigation: freemix.protocol.PagedNavigation) -> Option<str> {
+    author_order(id, id, revision, .PageNavigate { input: deck_wire(input), navigation })
+}
+
 priv fn slides_fail(mut s: SlidesSession, why: str) { if s.done is .None { s.done = .Some(.Err(why.clone())) } }
 
 priv fn slides_send(mut s: SlidesSession, line: str) needs { freemix.client.ClientTransport } {
@@ -64,7 +68,7 @@ priv fn slides_send(mut s: SlidesSession, line: str) needs { freemix.client.Clie
 }
 
 priv fn slides_say(mut s: SlidesSession, message: freemix.protocol.ClientMessage) needs { freemix.client.ClientTransport } {
-    let line = freemix.protocol.encode_client_line(message) catch { _ => return slides_fail(mut s, "this request cannot be sent") }
+    let .Some(line) = author_line(message) else { return slides_fail(mut s, "this request cannot be sent") }
     slides_send(mut s, line)
 }
 
@@ -85,6 +89,17 @@ priv fn slides_read(mut s: SlidesSession) needs { freemix.client.ClientTransport
     }))
 }
 
+priv fn slides_opened(mut s: SlidesSession, snapshot: freemix.protocol.SnapshotMessage) needs { freemix.client.ClientTransport } {
+    if s.phase != .Greeting { return }
+    if !(s.server is .Some(server) && server.engine_identity() == snapshot.engine) { return slides_fail(mut s, "the control session changed") }
+    let .Turn { input, navigation } = s.command else { return slides_read(mut s) }
+    let .Some(line) = slides_turn_line("${s.nonce}-turn", snapshot.revision, input, navigation) else {
+        return slides_fail(mut s, "this request cannot be sent")
+    }
+    s.phase = .Turning
+    slides_send(mut s, line)
+}
+
 priv fn slides_accept(mut s: SlidesSession, line: str, now_ms: u64) needs { freemix.client.ClientTransport } {
     let frame = freemix.client.decode_inbound_line(line) catch { _ => return slides_fail(mut s, "the daemon sent an invalid record") }
     if frame is .CommandResult(result) {
@@ -100,16 +115,7 @@ priv fn slides_accept(mut s: SlidesSession, line: str, now_ms: u64) needs { free
             if response.outcome is .Rejected { .. } { return slides_fail(mut s, "the daemon rejected this Studio version") }
             s.server = .Some(response.server.clone())
         }
-        .Snapshot(_) => {
-            if s.phase != .Greeting || s.server.is_none() { return }
-            if s.command is .Turn { navigation, .. } {
-                s.phase = .Turning
-                slides_say(mut s, .Command(freemix.protocol.CommandMessage {
-                    protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: "${s.nonce}-turn", idempotency_key: "${s.nonce}-turn"
-                    expected_revision: .None, deadline_ms: .None, payload: .PageNavigate { input: slides_input(s.command), navigation }
-                }))
-            } else { slides_read(mut s) }
-        }
+        .Snapshot(snapshot) => slides_opened(mut s, snapshot),
         .Heartbeat(beat) => slides_say(mut s, .HeartbeatAcknowledgement(freemix.protocol.HeartbeatAcknowledgementMessage {
             server: beat.server.clone(), heartbeat_sequence: beat.sequence, received_at_ms: now_ms,
         }))

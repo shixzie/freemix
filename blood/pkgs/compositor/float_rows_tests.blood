@@ -68,6 +68,11 @@ test "deep: a keyed line has the bits of the whole-picture key, for every kind o
                     let got = p.data.clone()
                     for y in 0..RH { apply_float_matte_line(mut got[y * RW * 4..(y + 1) * RW * 4], matte[y * RW..(y + 1) * RW], .Some(key), r, m, y) }
                     assert row_off(got, want) == 0.0
+                    if !alpha && !r.spatial() {
+                        let direct = p.data.clone()
+                        for y in 0..RH { apply_float_key_line(mut direct[y * RW * 4..(y + 1) * RW * 4], key, r, m, y) }
+                        assert direct == got
+                    }
                 }
             }
         }
@@ -133,5 +138,28 @@ test "deep: garbage mattes and light wrap by rows have the bits of the whole pic
         let got: Vec<f32> = Vec.filled(RW * RH * 4, 0.0f32)
         for (at, n) in row_cuts(got.len(), RW * 4) { float_light_wrap_band(placed, behind, 0.8, reach, at, mut got[at * RW * 4..(at + n) * RW * 4]) }
         assert row_off(got, want.data) == 0.0
+    }
+}
+
+
+test "deep: one light wrap pass matches a separate foreground and over at shared edges" {
+    let placed = row_picture(7)
+    let background = row_picture(3)
+    let layer = LayerSpec { scale_width: RW, scale_height: RH, alpha_mode: .Premultiplied }
+    for i in 0..RW * RH {
+        if i % 5 == 0 { placed.data[i * 4 + 3] = 0.0 }
+        if i % 7 == 0 { background.data[i * 4 + 3] = 0.0 }
+    }
+    for reach in [0u64, 1, 7, 100] {
+        let wrapped = float_light_wrap(placed, background, 0.67, reach)?
+        for gain in [0.0f32, 0.23, 1.0] {
+            let expected = background.clone()
+            paint_float_layer(mut expected.data, RW, RH, 0, layer, wrapped, gain)?
+            let out: Vec<f32> = Vec.filled(RW * RH * 4, 42.0f32)
+            for (at, n) in row_cuts(out.len(), RW * 4) {
+                float_light_wrap_band(placed, background, 0.67, reach, at, mut out[at * RW * 4..(at + n) * RW * 4], .Some(gain))
+            }
+            assert out == expected.data
+        }
     }
 }

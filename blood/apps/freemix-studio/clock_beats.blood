@@ -1,0 +1,174 @@
+namespace freemix_studio_main
+
+// Uses the clocks session, its revision and its exact retry key.
+priv const CK_BEATS: i64 = 1861
+priv const CK_TEMPO: i64 = 1862
+priv const CK_NO_TEMPO: i64 = 1863
+priv const CK_TAP: i64 = 1864
+priv const CK_SLOWER: i64 = 1865
+priv const CK_FASTER: i64 = 1866
+priv const CK_HALVE: i64 = 1867
+priv const CK_DOUBLE: i64 = 1868
+priv const CK_RESYNC: i64 = 1869
+priv const CK_PLAY: i64 = 1870
+priv const CK_HOLD: i64 = 1871
+priv const CK_RESUME: i64 = 1872
+priv const CK_ARM_BEAT: i64 = 1873
+priv const CK_CANCEL_BEAT: i64 = 1874
+
+priv fn clock_beat_tag(tag: i64) -> bool { tag >= CK_TEMPO && tag <= CK_CANCEL_BEAT }
+
+priv fn clock_read_setup(status: Option<freemix.types.TempoStatus>) -> Option<freemix.types.TempoSetup> {
+    if status is .Some(current) { .Some(current.setup) } else { .None }
+}
+
+priv fn clock_tempo_setup(s: ClockPageState) -> Option<freemix.types.TempoSetup> {
+    if s.picture is .Some(picture) { clock_read_setup(picture.tempo) } else { .None }
+}
+
+priv fn clock_setup_text(setup: Option<freemix.types.TempoSetup>) -> str {
+    let t = setup ?? freemix.types.TempoSetup { milli_bpm: 120_000 }
+    let source = if t.follow_midi { "in" } else if t.send_midi { "out" } else { "off" }
+    "${freemix.routing.thousandths_text(t.milli_bpm)} beats=${t.beats} bars=${t.bars} midi=${source}"
+}
+
+priv fn clock_set_tempo(s: ClockPageState, tag: i64) -> Result<freemix.protocol.ClockDeskCommand, freemix.ui.GuideText> {
+    if !clock_page_edits(s.role) { return .Err(clock_page_reason("permission_denied")) }
+    if tag == CK_NO_TEMPO {
+        if clock_tempo_setup(s).is_none() { return .Err(freemix.ui.guide_text("Tempo is off.", "El tempo está apagado.")) }
+        return .Ok(.Tempo { setup: .None })
+    }
+    let words = std.text.split_whitespace("clock tempo ${s.tempo_text}")
+    if (try freemix.routing.parse_production_clock(words)) is .Ok(.Tempo { setup }) && setup.is_some() {
+        return .Ok(.Tempo { setup })
+    }
+    .Err(freemix.ui.guide_text("Enter 20–300 BPM, then beats=4 bars=4 midi=off, in or out.", "Escribe 20–300 BPM y luego beats=4 bars=4 midi=off, in u out."))
+}
+
+priv fn clock_beat_plan(s: ClockPageState, tag: i64) -> Result<freemix.protocol.ClockDeskCommand, freemix.ui.GuideText> {
+    if s.sheet != .Tempo { return .Err(freemix.ui.guide_text("Open Tempo.", "Abre Tempo.")) }
+    if tag == CK_TEMPO || tag == CK_NO_TEMPO { return clock_set_tempo(s, tag) }
+    if !clock_page_runs(s.role) { return .Err(clock_page_reason("permission_denied")) }
+    if tag == CK_ARM_BEAT || tag == CK_CANCEL_BEAT { return clock_launch_plan(s, tag) }
+    let .Some(t) = clock_tempo_setup(s) else { return .Err(freemix.ui.guide_text("Set a tempo first.", "Fija el tempo antes.")) }
+    if t.follow_midi { return .Err(freemix.ui.guide_text("External MIDI controls the tempo.", "El MIDI externo controla el tempo.")) }
+    let action: freemix.types.BeatAction = match tag {
+        CK_TAP => .Tap, CK_HALVE => .Halve, CK_DOUBLE => .Double, CK_RESYNC => .Resync,
+        CK_SLOWER => .Nudge { milli_bpm: -100 }, CK_FASTER => .Nudge { milli_bpm: 100 },
+        CK_PLAY => .Start, CK_HOLD => .Stop, CK_RESUME => .Continue,
+        _ => return .Err(freemix.ui.guide_text("Unknown control.", "Control desconocido.")),
+    }
+    .Ok(.Beat { action })
+}
+
+priv fn clock_beat_title(s: ClockPageState, tag: i64) -> freemix.ui.GuideText {
+    match tag {
+        CK_BEATS => if s.sheet == .Tempo { freemix.ui.guide_text("Timers", "Relojes") } else { freemix.ui.guide_text("Tempo", "Tempo") },
+        CK_TEMPO => freemix.ui.guide_text("Save tempo", "Guardar tempo"),
+        CK_NO_TEMPO => freemix.ui.guide_text("Off", "Apagar"),
+        CK_TAP => freemix.ui.guide_text("Tap", "Marcar"),
+        CK_SLOWER => freemix.ui.guide_text("−0.1", "−0,1"),
+        CK_FASTER => freemix.ui.guide_text("+0.1", "+0,1"),
+        CK_HALVE => freemix.ui.guide_text("Half", "Mitad"),
+        CK_DOUBLE => freemix.ui.guide_text("Double", "Doble"),
+        CK_RESYNC => freemix.ui.guide_text("Resync", "Alinear"),
+        CK_PLAY => freemix.ui.guide_text("Restart", "Reiniciar"),
+        CK_HOLD => freemix.ui.guide_text("Stop", "Parar"),
+        CK_RESUME => freemix.ui.guide_text("Continue", "Continuar"),
+        CK_ARM_BEAT => freemix.ui.guide_text("Arm", "Preparar"),
+        CK_CANCEL_BEAT => freemix.ui.guide_text("Cancel", "Cancelar"),
+        _ => freemix.ui.guide_text("", ""),
+    }
+}
+
+priv fn clock_beat_help(tag: i64) -> freemix.ui.GuideText {
+    match tag {
+        CK_BEATS => freemix.ui.guide_text("Switch between timers and show tempo.", "Alternar entre relojes y tempo del proyecto."),
+        CK_TEMPO => freemix.ui.guide_text("Save BPM, meter and MIDI direction with this show.", "Guardar BPM, compás y dirección MIDI en este proyecto."),
+        CK_NO_TEMPO => freemix.ui.guide_text("Press twice to remove the show tempo.", "Pulsa dos veces para quitar el tempo del proyecto."),
+        CK_TAP => freemix.ui.guide_text("Tap in time to set the live tempo.", "Pulsa al ritmo para marcar el tempo en vivo."),
+        CK_SLOWER => freemix.ui.guide_text("Slow down by one tenth of a BPM.", "Reducir el tempo una décima de BPM."),
+        CK_FASTER => freemix.ui.guide_text("Speed up by one tenth of a BPM.", "Aumentar el tempo una décima de BPM."),
+        CK_HALVE => freemix.ui.guide_text("Halve the live tempo.", "Reducir el tempo en vivo a la mitad."),
+        CK_DOUBLE => freemix.ui.guide_text("Double the live tempo.", "Duplicar el tempo en vivo."),
+        CK_RESYNC => freemix.ui.guide_text("Put the nearest beat here.", "Alinear el pulso más cercano con este instante."),
+        CK_PLAY => freemix.ui.guide_text("Run from the first beat.", "Iniciar desde el primer pulso."),
+        CK_HOLD => freemix.ui.guide_text("Hold at this beat.", "Parar en este pulso."),
+        CK_RESUME => freemix.ui.guide_text("Resume from the held beat.", "Continuar desde el pulso detenido."),
+        CK_ARM_BEAT => freemix.ui.guide_text("Arm a cut, fade, cue or clip for the next beat, bar or phrase.", "Preparar un corte, fundido, orden o clip para el próximo pulso, compás o frase."),
+        CK_CANCEL_BEAT => freemix.ui.guide_text("Disarm the pending launch.", "Cancelar el lanzamiento pendiente."),
+        _ => freemix.ui.guide_text("", ""),
+    }
+}
+
+priv fn clock_beat_readout(s: ClockPageState) -> freemix.ui.GuideText {
+    if s.picture is .Some(picture) && picture.tempo is .Some(t) {
+        let n = t.now
+        let bpm = freemix.routing.thousandths_text(n.milli_bpm)
+        let phase = n.beat_phase / 10_000
+        let mode = if t.running { freemix.ui.guide_text("playing", "en marcha") } else { freemix.ui.guide_text("stopped", "parado") }
+        return freemix.ui.guide_text("${bpm} BPM · ${mode.en} · phrase ${n.phrase}, bar ${n.bar}, beat ${n.beat} · ${phase}%",
+            "${bpm} BPM · ${mode.es} · frase ${n.phrase}, compás ${n.bar}, pulso ${n.beat} · ${phase}%")
+    }
+    freemix.ui.guide_text("Tempo off", "Tempo apagado")
+}
+
+priv fn clock_beat_source(s: ClockPageState) -> freemix.ui.GuideText {
+    if s.picture is .Some(picture) && picture.tempo is .Some(t) {
+        if t.lost { return freemix.ui.guide_text("MIDI unavailable. Holding tempo.", "MIDI no disponible. Se mantiene el tempo.") }
+        if t.locked { return freemix.ui.guide_text("Following MIDI clock.", "Siguiendo el reloj MIDI.") }
+        if t.setup.follow_midi { return freemix.ui.guide_text("Waiting for MIDI clock.", "Esperando el reloj MIDI.") }
+        if t.setup.send_midi { return freemix.ui.guide_text("Sending MIDI clock.", "Enviando el reloj MIDI.") }
+    }
+    freemix.ui.guide_text("The show saves the settings below. Live adjustments last for this session.", "Se guardan estos ajustes. Los cambios en vivo duran esta sesión.")
+}
+
+priv fn clock_armed(s: ClockPageState) -> Option<freemix.types.BeatTarget> {
+    if s.picture is .Some(p) && p.launches is .Some(log) && log.armed is .Some(row) { return .Some(row.target) }
+    .None
+}
+
+priv fn clock_not_armed(s: ClockPageState) -> Result<(), freemix.ui.GuideText> {
+    if clock_armed(s).is_some() { return .Err(freemix.ui.guide_text("Cancel the pending launch first.", "Cancela antes el lanzamiento pendiente.")) }
+    .Ok(())
+}
+
+priv fn clock_armable(s: ClockPageState) -> Result<(), freemix.ui.GuideText> {
+    clock_not_armed(s)?
+    if !(s.picture is .Some(p) && p.tempo is .Some(t) && t.running && (!t.setup.follow_midi || t.locked)) {
+        return .Err(freemix.ui.guide_text("Start the beat clock first.", "Inicia primero el reloj del tempo."))
+    }
+    .Ok(())
+}
+
+priv fn clock_launch_plan(s: ClockPageState, tag: i64) -> Result<freemix.protocol.ClockDeskCommand, freemix.ui.GuideText> {
+    if tag == CK_CANCEL_BEAT {
+        if clock_armed(s).is_none() { return .Err(freemix.ui.guide_text("No pending launch.", "No hay lanzamiento pendiente.")) }
+        return .Ok(.Beat { action: .Cancel })
+    }
+    clock_armable(s)?
+    let words = std.text.split_whitespace("clock beat arm ${s.launch_text}")
+    if (try freemix.routing.parse_production_clock(words)) is .Ok(.Beat { action }) { return .Ok(.Beat { action }) }
+    .Err(freemix.ui.guide_text("Enter beat, bar or phrase, then cut, fade FRAMES, cue LIST ID, clip INPUT, pad L C or column C.", "Escribe beat, bar o phrase y luego cut, fade CUADROS, cue LISTA ID, clip ENTRADA, pad L C o column C."))
+}
+
+priv fn clock_launch_readout(s: ClockPageState) -> freemix.ui.GuideText {
+    if s.picture is .Some(p) && p.launches is .Some(log) {
+        if log.armed is .Some(r) {
+            let name = freemix.routing.beat_target_text(r.target)
+            return freemix.ui.guide_text("Armed ${name} · frame ${r.scheduled_frame}", "Preparado ${name} · cuadro ${r.scheduled_frame}")
+        }
+        if log.last is .Some(r) {
+            let name = freemix.routing.beat_target_text(r.target)
+            return freemix.ui.guide_text("Last ${name} · ${r.state} · frame ${r.frame}", "Último ${name} · ${clock_launch_result(r.state)} · cuadro ${r.frame}")
+        }
+    }
+    freemix.ui.guide_text("Examples    beat cut    bar fade 15    bar clip 4    phrase cue 2 3", "Ejemplos    beat cut    bar fade 15    bar clip 4    phrase cue 2 3")
+}
+
+priv fn clock_launch_result(state: freemix.types.BeatResult) -> str {
+    match state {
+        .Armed => "Preparado", .Fired => "Lanzado", .Cancelled => "Cancelado", .Missed => "Fuera de tiempo",
+        .Changed => "Cambió el proyecto", .Stopped => "Parado", .SourceLost => "Sin señal", .Refused => "Rechazado", .Revoked => "Sin permiso",
+    }
+}

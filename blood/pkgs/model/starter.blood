@@ -1,0 +1,46 @@
+namespace freemix.model
+
+pub const STARTER_VIDEO_USAGE: str = "--video needs WIDTHxHEIGHT@NUM/DEN, for example 1080x1920@60000/1001"
+
+/// One spelling for the Studio picker and both command lines. Keep 60000/1001 distinct from 60/1.
+pub fn parse_starter_video(text: str) -> Option<freemix.types.VideoMode> {
+    let parts = text.trim().split("@")
+    if parts.len() != 2 { return .None }
+    let size = parts[0].split("x")
+    let fps = parts[1].split("/")
+    if size.len() != 2 || fps.len() != 2 { return .None }
+    let width = std.num.parse_u64(size[0]) ?? return .None
+    let height = std.num.parse_u64(size[1]) ?? return .None
+    let num = std.num.parse_u64(fps[0]) ?? return .None
+    let den = std.num.parse_u64(fps[1]) ?? return .None
+    let dims = freemix.types.VideoDimensions { width, height }
+    let rate = freemix.types.FrameRate.make(num, den) catch { _ => return .None }
+    if !valid_canvas_size(dims) || !valid_project_rate(rate) { return .None }
+    .Some(freemix.types.VideoMode { dims, rate })
+}
+
+/// Build a starter only. Templates and copies retain their own clocks and sources.
+pub fn Project.starter(name: str, video: Option<freemix.types.VideoMode> = .None) -> Project fails { ModelError } {
+    let p = Project.new(freemix.types.ProjectId { value: 1 }, name)?
+    let video_format = SimulatedVideoFormat {}
+    if video is .Some(mode) {
+        if !valid_canvas_size(mode.dims) || !valid_project_rate(mode.rate) { fail ModelError.OutOfRange { field: "settings.video" } }
+        p.settings.video.dims = mode.dims
+        p.settings.video.rate = mode.rate
+        p.settings.frame_rate = mode.rate
+        video_format.width = mode.dims.width
+        video_format.height = mode.dims.height
+        video_format.frame_rate = mode.rate
+    }
+    for n in 1..=4 {
+        p.add_input(Input {
+            id: freemix.types.InputId { value: n }, name: "Input ${n}",
+            kind: .Simulated { video: .Bars, audio: .Silence, video_format },
+        })?
+    }
+    p.main_mix = .Some(MainMix {
+        desired_program: freemix.types.InputId { value: 1 }, desired_preview: freemix.types.InputId { value: 3 },
+    })
+    p.add_starter_outputs()
+    move p
+}

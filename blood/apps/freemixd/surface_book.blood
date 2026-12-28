@@ -25,6 +25,10 @@ priv enum SurfaceBookFile { Saved, Writing, Failed, Conflict }
 
 priv struct SurfaceBookState {
     document: freemix.automation.SurfaceDocument
+    /// Two blank layouts can belong to different shows. A pending Studio
+    /// edit must not apply to the other one even if their rows are equal.
+    scope: str
+    version: str
     /// The file as this daemon last read or wrote it.
     stored: str
     file: SurfaceBookFile = .Saved
@@ -46,7 +50,7 @@ priv struct SurfaceBookState {
 pub shareable service SurfaceBook default SurfaceBook.Off {
     fn enabled() -> bool
     /// The text that the daemon started with, and the ports it listens on.
-    fn begin(text: str, own: [u16])
+    fn begin(document: freemix.automation.SurfaceDocument, text: str, own: [u16])
     fn ask(action: freemix.protocol.SurfaceDeskAction, show: SurfaceBookShow, now_ms: u64) -> Result<freemix.protocol.SurfaceDeskMessage, SurfaceBookRefusal>
 
     // For the surfaces, every poll.
@@ -72,7 +76,7 @@ priv fn surface_book_absent() -> SurfaceBookRefusal {
 
 pub layer SurfaceBook.Off: SurfaceBook {
     fn enabled() -> bool { false }
-    fn begin(text: str, own: [u16]) {}
+    fn begin(document: freemix.automation.SurfaceDocument, text: str, own: [u16]) {}
     fn ask(action: freemix.protocol.SurfaceDeskAction, show: SurfaceBookShow, now_ms: u64) -> Result<freemix.protocol.SurfaceDeskMessage, SurfaceBookRefusal> {
         .Err(surface_book_absent())
     }
@@ -87,11 +91,14 @@ pub layer SurfaceBook.Off: SurfaceBook {
     fn closed() -> bool { true }
 }
 
-priv fn surface_book_state() -> std.sync.Mutex<SurfaceBookState> {
-    std.sync.Mutex.new(SurfaceBookState { document: freemix.automation.SurfaceDocument.empty(), stored: "", learner: freemix.automation.SurfaceLearner.new() })
+priv fn surface_book_state(path: Option<str>) -> std.sync.Mutex<SurfaceBookState> {
+    let scope = path.clone() ?? ""
+    let document = freemix.automation.SurfaceDocument.empty()
+    let version = surface_book_version(scope, document.text())
+    std.sync.Mutex.new(SurfaceBookState { document, scope, version, stored: "", learner: freemix.automation.SurfaceLearner.new() })
 }
 
-priv fn surface_book_version(d: freemix.automation.SurfaceDocument) -> str { freemix.persistence.sha256_text(d.text())[0..12].clone() }
+priv fn surface_book_version(scope: str, text: str) -> str { freemix.persistence.sha256_text("${scope}\n${text}")[0..12].clone() }
 
 priv fn book_refusal(why: freemix.automation.SurfacePlanError) -> SurfaceBookRefusal { SurfaceBookRefusal { code: "invalid_surface", message: why.message() } }
 
@@ -111,10 +118,10 @@ priv fn surface_book_edit(mut s: SurfaceBookState, action: freemix.protocol.Surf
         .Bind { version, .. } | .Unbind { version, .. } | .Device { version, .. } | .Remove { version, .. } | .Profile { version, .. } | .Brightness { version, .. } => version.clone()
         .List { .. } | .Learn { .. } | .LearnEnd | .Refresh => return
     }
-    if version != surface_book_version(s.document) {
+    if version != s.version {
         fail SurfaceBookRefusal { code: "surface_changed", message: "the control surface file changed first; read it again", retry: true }
     }
-    let next = freemix.automation.SurfaceDocument.read(s.document.text()) catch { why => fail book_refusal(why) }
+    let next = s.document.clone()
     match action {
         .Bind { row, .. } => {
             let kind = book_kind(row.kind)?
@@ -139,7 +146,9 @@ priv fn surface_book_edit(mut s: SurfaceBookState, action: freemix.protocol.Surf
     }
     let plan = next.plan() catch { why => fail book_refusal(why) }
     check_surface_ports(plan.layout, s.own.view_of()) catch { why => fail SurfaceBookRefusal { code: "invalid_surface", message: why.message() } }
-    if next.text() == s.document.text() { return }
+    let text = next.text()
+    if text == s.document.text() { return }
+    s.version = surface_book_version(s.scope, text)
     s.document = move next
     s.due = true
     if s.file != .Conflict { s.file = .Writing }
@@ -168,7 +177,7 @@ priv fn surface_book_rest(mut s: SurfaceBookState) {
 priv fn surface_book_page(s: SurfaceBookState, from: u32) -> freemix.protocol.SurfaceDeskMessage {
     let out = freemix.protocol.SurfaceDeskMessage {
         server: freemix.protocol.ServerIdentity { engine_id: "", project_id: "", state_epoch: 0, log_id: "" }, request_id: "",
-        version: surface_book_version(s.document), file: match s.file { .Saved => "saved", .Writing => "writing", .Failed => "failed", .Conflict => "conflict" },
+        version: s.version.clone(), file: match s.file { .Saved => "saved", .Writing => "writing", .Failed => "failed", .Conflict => "conflict" },
         running: s.running, from, ports: s.ports.clone(), learning: s.learning.clone(),
     }
     let devices = s.document.devices()
@@ -196,17 +205,16 @@ priv fn surface_book_page(s: SurfaceBookState, from: u32) -> freemix.protocol.Su
 
 /// `path` is the file of `--control-surface`. Without one every question is refused.
 pub layer SurfaceBook.Live(path: Option<str>): SurfaceBook needs { std.sys.Fs } {
-    let state: std.sync.Mutex<SurfaceBookState> = surface_book_state()
+    let state: std.sync.Mutex<SurfaceBookState> = surface_book_state(path)
 
     fn enabled() -> bool { path.is_some() }
 
-    fn begin(text: str, own: [u16]) {
+    fn begin(document: freemix.automation.SurfaceDocument, text: str, own: [u16]) {
         state.with { mut s =>
-            if (try freemix.automation.SurfaceDocument.read(text)) is .Ok(document) {
-                s.document = move document
-                s.stored = text.clone()
-                s.own = own.to_vec()
-            }
+            s.version = surface_book_version(s.scope, document.text())
+            s.document = document.clone()
+            s.stored = text.clone()
+            s.own = own.to_vec()
         }
     }
 
@@ -317,7 +325,7 @@ priv fn serve_surfaces(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 
     freemix.live_source.KitFeeds, MidiSystem, TlsRotation, WorkerWatch,
     OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, DataFeeds, std.sys.TlsRoots, std.sys.Dns,
-    std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.live_sink.VolumeSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
+    std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.live_effects.Effects, freemix.live_sink.VolumeSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
     std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
     freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter, DisplayProbe,

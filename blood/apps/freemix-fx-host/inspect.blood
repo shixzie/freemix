@@ -17,7 +17,7 @@ priv fn inspection_source() -> str needs { std.sys.Stdio } fails { Stuck } {
 
 // Offline metadata only. No library loader, graphics, shared descriptors or file paths.
 priv fn inspect_isf(width: u64, height: u64) needs { std.sys.Stdio, std.sys.Fs, freemix.confine.Kernel } fails { Stuck } {
-    let report = freemix.confine.confine(freemix.confine.Confinement { profile: .Effects, cpu_seconds: 5 }) catch { why =>
+    let report = freemix.confine.confine_software_effect(freemix.confine.Confinement { profile: .Effects, cpu_seconds: 5 }) catch { why =>
         fail Stuck { what: why.message, code: 1 }
     }
     if !report.missing.is_empty() || !report.calls { fail Stuck { what: "ISF: incomplete effects confinement", code: 1 } }

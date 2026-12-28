@@ -15,6 +15,8 @@ pub fn validate_project(project: Project) -> ValidationReport {
     validate_inputs_report(project, mut errors)
     validate_audio_report(project, mut errors)
     validate_lifecycle_report(project, mut errors)
+    validate_station_report(project, mut errors)
+    validate_clock_report(project, mut errors)
     validate_content_report(project, mut errors)
     validate_references_report(project, mut errors)
     validate_cycles_report(project, mut errors)
@@ -31,23 +33,28 @@ priv fn validate_project_name_report(project: Project, mut errors: Vec<Validatio
     }
 }
 
+priv fn valid_project_rate(rate: freemix.types.FrameRate) -> bool {
+    if rate.num == 0 || rate.den == 0 || rate.den > 100_000 { return false }
+    let fps = rate.fps()
+    fps >= MIN_FRAME_RATE_FPS.to_f64() && fps <= MAX_FRAME_RATE_FPS.to_f64()
+}
+
+priv fn valid_canvas_size(size: freemix.types.VideoDimensions) -> bool {
+    size.width > 0 && size.height > 0 && size.width <= MAX_VIDEO_WIDTH && size.height <= MAX_VIDEO_HEIGHT
+}
+
 priv fn validate_settings_report(project: Project, mut errors: Vec<ValidationError>) {
     let settings = project.settings
     let frame_rate = settings.frame_rate
-    if frame_rate.num == 0 || frame_rate.den == 0 || frame_rate.den > 100_000 {
+    if !valid_project_rate(frame_rate) {
         errors.push(ValidationError { entity: Option.None, field: "settings.frame_rate", kind: ValidationErrorKind.OutOfRange })
-    } else {
-        let fps = frame_rate.fps()
-        if fps < MIN_FRAME_RATE_FPS.to_f64() || fps > MAX_FRAME_RATE_FPS.to_f64() {
-            errors.push(ValidationError { entity: Option.None, field: "settings.frame_rate", kind: ValidationErrorKind.OutOfRange })
-        }
     }
     if settings.video.rate != frame_rate {
         errors.push(ValidationError { entity: Option.None, field: "settings.video.frame_rate", kind: ValidationErrorKind.FormatMismatch })
     }
     let width = settings.video.dims.width
     let height = settings.video.dims.height
-    if width == 0 || height == 0 || width > MAX_VIDEO_WIDTH || height > MAX_VIDEO_HEIGHT {
+    if !valid_canvas_size(settings.video.dims) {
         errors.push(ValidationError { entity: Option.None, field: "settings.video.dimensions", kind: ValidationErrorKind.OutOfRange })
     }
     if pixel_format_subsampled(settings.video.pixel) && (width % 2 != 0 || height % 2 != 0) {
@@ -590,6 +597,9 @@ priv fn validate_lifecycle_report(project: Project, mut errors: Vec<ValidationEr
             }
         }
     }
+}
+
+priv fn validate_station_report(project: Project, mut errors: Vec<ValidationError>) {
     for token in project.screen_capture_restore_tokens {
         let entity = Option.Some(EntityRef.input(token.input))
         match input_at(project, token.input) {
@@ -622,6 +632,9 @@ priv fn validate_lifecycle_report(project: Project, mut errors: Vec<ValidationEr
     if project.scope_monitor.cadence_frames < 1 || project.scope_monitor.cadence_frames > 3_600 {
         errors.push(ValidationError { entity: Option.None, field: "scope_monitor.cadence_frames", kind: ValidationErrorKind.OutOfRange })
     }
+}
+
+priv fn validate_clock_report(project: Project, mut errors: Vec<ValidationError>) {
     try { validate_production_clock_setups(project.production_clocks, project.production_clock_setups, project.input_ids())? }
     catch { e => errors.push(map_model_error(Option.None, e, "production_clocks")) }
     try { validate_production_clock_zones(project.production_clocks, project.production_clock_zones)? }
@@ -631,6 +644,12 @@ priv fn validate_lifecycle_report(project: Project, mut errors: Vec<ValidationEr
     try { validate_output_ceilings(project.output_ceilings)? } catch { e => errors.push(map_model_error(Option.None, e, "output_ceilings")) }
     if project.house_timecode is .Some(row) {
         try { validate_house_timecode(row, project.input_ids())? } catch { e => errors.push(map_model_error(Option.None, e, "house_timecode")) }
+    }
+    if project.tempo is .Some(t) && !t.is_valid() {
+        errors.push(ValidationError { entity: .None, field: "tempo", kind: .OutOfRange })
+    }
+    if project.clip_grid is .Some(grid) && !valid_clip_grid(project, grid) {
+        errors.push(ValidationError { entity: .None, field: "clip_grid", kind: .OutOfRange })
     }
 }
 
@@ -799,6 +818,47 @@ priv fn validate_documents(project: Project, documents: [TitleDocument], section
     }
 }
 
+priv fn validate_scenes_report(project: Project, mut errors: Vec<ValidationError>) {
+    // Scenes.
+    for scene in project.scenes {
+        let entity = Option.Some(EntityRef.scene(scene.id))
+        if scene.name.trim().is_empty() {
+            errors.push(ValidationError { entity, field: "name", kind: ValidationErrorKind.Empty })
+        }
+        if !scene.background.is_premultiplied() {
+            errors.push(ValidationError { entity, field: "background", kind: ValidationErrorKind.OutOfRange })
+        }
+        if scene.reference is .Some(r) && !r.is_valid() {
+            errors.push(ValidationError { entity, field: "reference", kind: ValidationErrorKind.OutOfRange })
+        }
+        if scene.layers.len() > MAX_SCENE_LAYERS {
+            errors.push(ValidationError { entity, field: "layers", kind: ValidationErrorKind.OutOfRange })
+        }
+        let l = 0
+        while l < scene.layers.len() {
+            let layer = scene.layers[l]
+            let j = 0
+            while j < l {
+                if scene.layers[j].id == layer.id {
+                    errors.push(ValidationError { entity, field: "layers.id", kind: ValidationErrorKind.DuplicateId })
+                }
+                j += 1
+            }
+            validate_layer_report(project, scene.id, layer, entity, mut errors)
+            l += 1
+        }
+        try { scene.check_animation()? } catch { e => errors.push(map_model_error(entity, e, "animation")) }
+        try { check_scene_motion(project, scene, [])? } catch { e => errors.push(map_model_error(entity, e, "layers.modulation")) }
+    }
+    for entry in project.scene_flatten {
+        if !has_scene(project, entry.scene) {
+            errors.push(ValidationError { entity: Option.None, field: "scene_flatten", kind: ValidationErrorKind.MissingReference { target: EntityRef.Scene { id: entry.scene.value } } })
+        }
+    }
+    try { let _ = modulation_cost(project.scenes)? } catch { e => errors.push(map_model_error(Option.None, e, "layers.modulation")) }
+    try { validate_virtual_sets(project.virtual_sets, project.scenes)? } catch { e => errors.push(map_model_error(Option.None, e, "virtual_sets")) }
+}
+
 priv fn validate_references_report(project: Project, mut errors: Vec<ValidationError>) {
     if project.main_mix is .Some(mix) {
         let entity = Option.Some(EntityRef.MainMix)
@@ -828,39 +888,7 @@ priv fn validate_references_report(project: Project, mut errors: Vec<ValidationE
         }
         s += 1
     }
-    // Scenes.
-    for scene in project.scenes {
-        let entity = Option.Some(EntityRef.scene(scene.id))
-        if scene.name.trim().is_empty() {
-            errors.push(ValidationError { entity, field: "name", kind: ValidationErrorKind.Empty })
-        }
-        if !scene.background.is_premultiplied() {
-            errors.push(ValidationError { entity, field: "background", kind: ValidationErrorKind.OutOfRange })
-        }
-        if scene.layers.len() > MAX_SCENE_LAYERS {
-            errors.push(ValidationError { entity, field: "layers", kind: ValidationErrorKind.OutOfRange })
-        }
-        let l = 0
-        while l < scene.layers.len() {
-            let layer = scene.layers[l]
-            let j = 0
-            while j < l {
-                if scene.layers[j].id == layer.id {
-                    errors.push(ValidationError { entity, field: "layers.id", kind: ValidationErrorKind.DuplicateId })
-                }
-                j += 1
-            }
-            validate_layer_report(project, scene.id, layer, entity, mut errors)
-            l += 1
-        }
-        try { scene.check_animation()? } catch { e => errors.push(map_model_error(entity, e, "animation")) }
-    }
-    for entry in project.scene_flatten {
-        if !has_scene(project, entry.scene) {
-            errors.push(ValidationError { entity: Option.None, field: "scene_flatten", kind: ValidationErrorKind.MissingReference { target: EntityRef.Scene { id: entry.scene.value } } })
-        }
-    }
-    try { validate_virtual_sets(project.virtual_sets, project.scenes)? } catch { e => errors.push(map_model_error(Option.None, e, "virtual_sets")) }
+    validate_scenes_report(project, mut errors)
     // Buses.
     for bus in project.audio_buses {
         let entity = Option.Some(EntityRef.bus(bus.id))
@@ -930,19 +958,7 @@ priv fn validate_references_report(project: Project, mut errors: Vec<ValidationE
     }
 }
 
-priv fn validate_layer_report(
-    project: Project,
-    scene_id: freemix.types.SceneId,
-    layer: Layer,
-    entity: Option<EntityRef>,
-    mut errors: Vec<ValidationError>,
-) {
-    if layer.name.trim().is_empty() {
-        errors.push(ValidationError { entity, field: "layers.name", kind: ValidationErrorKind.Empty })
-    }
-    if !layer.geometry.is_storable() {
-        errors.push(ValidationError { entity, field: "layers.geometry", kind: ValidationErrorKind.OutOfRange })
-    }
+priv fn validate_layer_rectangles(project: Project, layer: Layer, entity: Option<EntityRef>, mut errors: Vec<ValidationError>) {
     let dims_w = project.settings.video.dims.width.to_u32()
     let dims_h = project.settings.video.dims.height.to_u32()
     let crop_w = dims_w
@@ -959,6 +975,22 @@ priv fn validate_layer_report(
             errors.push(ValidationError { entity, field: "layers.mask", kind: ValidationErrorKind.OutOfRange })
         }
     }
+}
+
+priv fn validate_layer_report(
+    project: Project,
+    scene_id: freemix.types.SceneId,
+    layer: Layer,
+    entity: Option<EntityRef>,
+    mut errors: Vec<ValidationError>,
+) {
+    if layer.name.trim().is_empty() {
+        errors.push(ValidationError { entity, field: "layers.name", kind: ValidationErrorKind.Empty })
+    }
+    if !layer.geometry.is_storable() {
+        errors.push(ValidationError { entity, field: "layers.geometry", kind: ValidationErrorKind.OutOfRange })
+    }
+    validate_layer_rectangles(project, layer, entity, mut errors)
     if layer.key is .Some(key) {
         try { key.validate()? } catch { _ => errors.push(ValidationError { entity, field: "layers.key", kind: ValidationErrorKind.OutOfRange }) }
         if key.key_input() is .Some(key_input) {

@@ -47,6 +47,8 @@ pub enum WorkflowFault {
     WrongKind { input: u64 }
     /// Numbered pictures need their whole folder, not one file.
     ImageSequence { input: u64 }
+    /// An input or reference cannot be transferred to a different show.
+    Append { detail: str }
     Import { fault: ImportFault }
     Project { error: PersistenceError }
 }
@@ -73,6 +75,7 @@ pub fn WorkflowFault.message(fault: WorkflowFault) -> str {
         .NotReferenced => "the project does not use this asset",
         .WrongKind { input } => "the replacement cannot be used by input ${input}",
         .ImageSequence { input } => "input ${input} plays numbered pictures; relink their folder instead of one file",
+        .Append { detail } => detail.clone(),
         .Import { fault } => "the media file was not imported: ${std.text.show(fault)}",
         .Project { error } => error.message(),
     }
@@ -93,22 +96,11 @@ pub fn check_workflow_name(name: str) fails { WorkflowFault } {
 }
 
 /// The show that `freemix-cli new` makes: four simulated inputs and outputs.
-pub fn starter_project(name: str) -> freemix.model.Project fails { WorkflowFault } {
+pub fn starter_project(name: str, video: Option<freemix.types.VideoMode> = .None) -> freemix.model.Project fails { WorkflowFault } {
     check_workflow_name(name)?
-    let made: Result<freemix.model.Project, freemix.model.ModelError> = try {
-        let project = freemix.model.Project.new(freemix.types.ProjectId { value: 1 }, name)?
-        for n in 1..=4 {
-            project.add_input(freemix.model.Input {
-                id: freemix.types.InputId { value: n }, name: "Input ${n}", kind: .Simulated { video: .Bars, audio: .Silence, video_format: freemix.model.SimulatedVideoFormat {} },
-            })?
-        }
-        project
+    let project = freemix.model.Project.starter(name, video) catch {
+        e => fail WorkflowFault.Project { error: .InvalidProject { issues: 1, detail: std.text.show(e) } }
     }
-    let project = match made { .Ok(p) => p, .Err(_) => fail WorkflowFault.InvalidName }
-    project.main_mix = .Some(freemix.model.MainMix {
-        desired_program: freemix.types.InputId { value: 1 }, desired_preview: freemix.types.InputId { value: 3 },
-    })
-    project.add_starter_outputs()
     validate_persistable_project(project) catch { error => fail WorkflowFault.Project { error } }
     move project
 }
@@ -124,6 +116,26 @@ pub struct TemplateReport {
 }
 
 pub fn TemplateReport.is_empty(report: TemplateReport) -> bool { report == TemplateReport {} }
+
+/// Template creation and append share one rule for addresses and secrets.
+/// Use the destination identifier for a placeholder, even when ids change.
+priv fn public_input(kind: freemix.model.InputKind, id: u64, mut report: TemplateReport) -> Option<freemix.model.InputKind> {
+    match kind {
+        .NetworkStream { config } => {
+            let scheme = freemix.model.url_scheme(config.url)
+            report.network_inputs += 1
+            .Some(.NetworkStream { config: freemix.model.NetworkStreamConfig {
+                url: "${scheme}://input-${id}.invalid/live", mode: .Caller,
+                stream_id: .None, stream_key: .None, passphrase: .None, credential: .None, ..config.clone()
+            } })
+        },
+        .Browser { browser } if browser.url != "about:blank" => {
+            report.browser_inputs += 1
+            .Some(.Browser { browser: freemix.model.BrowserInput { url: "about:blank", ..browser.clone() } })
+        },
+        _ => .None,
+    }
+}
 
 /// The project without credentials, addresses, host paths and run state. A
 /// stream key can hide in any part of an address, so whole addresses go. The
@@ -142,24 +154,8 @@ pub fn template_project(project: freemix.model.Project) -> (freemix.model.Projec
         }
         report.streams += 1
     }
-    for i in 0..next.inputs.len() {
-        // Read from the original, so that the copy can be written.
-        match project.inputs[i].kind {
-            .NetworkStream { config } => {
-                let scheme = freemix.model.url_scheme(config.url)
-                next.inputs[i].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig {
-                    url: "${scheme}://input-${project.inputs[i].id.value}.invalid/live", mode: .Caller,
-                    stream_id: .None, stream_key: .None, passphrase: .None, credential: .None, ..config.clone()
-                } }
-                report.network_inputs += 1
-            },
-            .Browser { browser } => {
-                if browser.url == "about:blank" { continue }
-                next.inputs[i].kind = .Browser { browser: freemix.model.BrowserInput { url: "about:blank", ..browser.clone() } }
-                report.browser_inputs += 1
-            },
-            _ => (),
-        }
+    for row in mut next.inputs {
+        if public_input(row.kind, row.id.value, mut report) is .Some(clean) { row.kind = move clean }
     }
     report.live_lan_pin = next.live_lan.pin.is_some()
     next.live_lan.pin = .None
@@ -194,7 +190,7 @@ pub fn template_project(project: freemix.model.Project) -> (freemix.model.Projec
 // ---- Media -----------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
-pub enum MediaUse { Media, Picture, Sequence, Folder, Document, Template, Lut }
+pub enum MediaUse { Media, Picture, Sequence, Folder, Document, Template, Font, Lut }
 
 @derive(Eq, Show)
 pub struct MediaReference {
@@ -204,44 +200,93 @@ pub struct MediaReference {
     pub input: u64 = 0
 }
 
+/// Discovery and relocation visit exactly the same assets. With no
+/// replacement map, keep a list of the original uses, including duplicates.
+priv struct MediaWalk {
+    paths: Map<str, str> = Map.new()
+    references: Vec<MediaReference> = []
+}
+
+priv fn MediaWalk.asset(mut walk: MediaWalk, input: u64, used: MediaUse, uri: str) -> Option<str> {
+    if !walk.paths.is_empty() { return walk.paths.lookup(uri) }
+    walk.references.push(MediaReference { uri: uri.clone(), used, input })
+    .None
+}
+
+priv fn MediaWalk.slides(mut walk: MediaWalk, input: u64, config: freemix.model.SlideshowConfig)
+    -> Option<freemix.model.InputKind> {
+    match config.source {
+        .Folder { folder } => {
+            let end = if folder.ends_with("/") { folder.len() - 1 } else { folder.len() }
+            let _ = walk.asset(input, .Folder, folder[0..end].clone())
+            .None
+        },
+        .List { items } => {
+            let list = items.clone()
+            for item in mut list {
+                if walk.asset(input, .Picture, item.asset_uri) is .Some(to) { item.asset_uri = to }
+            }
+            .Some(.Slideshow { config: freemix.model.SlideshowConfig { source: .List { items: list }, ..config.clone() } })
+        },
+    }
+}
+
+priv fn MediaWalk.field(mut walk: MediaWalk, input: u64, value: freemix.model.TitleFieldValue)
+    -> Option<freemix.model.TitleFieldValue> {
+    let .Image { asset_uri } = value else { return .None }
+    if !asset_uri.starts_with(ASSET_URI_PREFIX) || is_live_asset(asset_uri) { return .None }
+    .Some(.Image { asset_uri: walk.asset(input, .Picture, asset_uri)? })
+}
+
+priv fn MediaWalk.title(mut walk: MediaWalk, input: u64, title: freemix.model.TitleInput)
+    -> Option<freemix.model.InputKind> {
+    let copy = title.clone()
+    if copy.design.take() is .Some(taken) {
+        let design = move taken
+        for field in mut design.fields {
+            if walk.field(input, field.value) is .Some(value) { field.value = move value }
+        }
+        for font in mut design.fonts {
+            if walk.asset(input, .Font, font.asset_uri) is .Some(to) { font.asset_uri = to }
+        }
+        copy.design = .Some(move design)
+    } else if title.template_uri != RUNTIME_TITLE_URI {
+        if walk.asset(input, .Template, title.template_uri) is .Some(to) { copy.template_uri = to }
+    }
+    for field in mut copy.fields {
+        if walk.field(input, field.value) is .Some(value) { field.value = move value }
+    }
+    .Some(.Title { title: copy })
+}
+
+priv fn MediaWalk.input(mut walk: MediaWalk, input: u64, kind: freemix.model.InputKind)
+    -> Option<freemix.model.InputKind> {
+    match kind {
+        .Media { asset_uri, playback } => .Some(.Media { asset_uri: walk.asset(input, .Media, asset_uri)?, playback }),
+        .Image { config } => {
+            let used: MediaUse = if config.sequence.is_some() { .Sequence } else { .Picture }
+            let to = walk.asset(input, used, config.asset_uri)?
+            .Some(.Image { config: freemix.model.ImageInputConfig { asset_uri: to, ..config.clone() } })
+        },
+        .Document { document } => {
+            let to = walk.asset(input, .Document, document.asset_uri)?
+            .Some(.Document { document: freemix.model.DocumentInput { asset_uri: to, page: document.page } })
+        },
+        .Slideshow { config } => walk.slides(input, config),
+        .Title { title } => walk.title(input, title),
+        _ => .None,
+    }
+}
+
 /// Every file or folder below assets/ that the project names.
 pub fn media_references(project: freemix.model.Project) -> Vec<MediaReference> {
-    let out: Vec<MediaReference> = []
-    for row in project.inputs {
-        let input = row.id.value
-        match row.kind {
-            .Media { asset_uri, .. } => out.push(MediaReference { uri: asset_uri.clone(), used: .Media, input }),
-            .Image { config } => out.push(MediaReference {
-                uri: config.asset_uri.clone(), used: if config.sequence.is_some() { .Sequence } else { .Picture }, input,
-            }),
-            .Document { document } => out.push(MediaReference { uri: document.asset_uri.clone(), used: .Document, input }),
-            .Slideshow { config } => match config.source {
-                .Folder { folder } => {
-                    let end = if folder.ends_with("/") { folder.len() - 1 } else { folder.len() }
-                    out.push(MediaReference { uri: folder[0..end].clone(), used: .Folder, input })
-                },
-                .List { items } => for item in items { out.push(MediaReference { uri: item.asset_uri.clone(), used: .Picture, input }) },
-            },
-            .Title { title } => {
-                if title.template_uri != RUNTIME_TITLE_URI {
-                    out.push(MediaReference { uri: title.template_uri.clone(), used: .Template, input })
-                }
-                for field in title.fields {
-                    if field.value is .Image { asset_uri } && asset_uri.starts_with(ASSET_URI_PREFIX) && !is_live_asset(asset_uri) {
-                        out.push(MediaReference { uri: asset_uri.clone(), used: .Picture, input })
-                    }
-                }
-            },
-            _ => (),
-        }
-    }
+    let walk = MediaWalk {}
+    for row in project.inputs { let _ = walk.input(row.id.value, row.kind) }
     for entry in project.media_lists {
-        for item in entry.list.items {
-            out.push(MediaReference { uri: item.asset_uri.clone(), used: .Media, input: entry.input.value })
-        }
+        for item in entry.list.items { let _ = walk.asset(entry.input.value, .Media, item.asset_uri) }
     }
-    for lut in project.grading.luts { out.push(MediaReference { uri: asset_uri("${LUTS_DIRECTORY}/${lut.file()}"), used: .Lut }) }
-    move out
+    for lut in project.grading.luts { let _ = walk.asset(0, .Lut, asset_uri("${LUTS_DIRECTORY}/${lut.file()}")) }
+    move walk.references
 }
 
 priv fn same_extension(a: str, b: str) -> bool {
@@ -260,7 +305,7 @@ priv fn check_relink(project: freemix.model.Project, from: str, to: str) -> u64 
             // A movie input may not become a still, or the reverse.
             .Media => freemix.model.is_media_file_name(to) && freemix.model.is_image_file_name(to) == freemix.model.is_image_file_name(from),
             .Picture => freemix.model.is_image_file_name(to),
-            .Document | .Template => same_extension(from, to),
+            .Document | .Template | .Font => same_extension(from, to),
             .Sequence => fail WorkflowFault.ImageSequence { input },
             // Folders and LUTs are not single replaceable files.
             .Folder | .Lut => false,
@@ -277,50 +322,26 @@ priv fn check_relink(project: freemix.model.Project, from: str, to: str) -> u64 
 pub fn relink_project(project: freemix.model.Project, from: str, to: str) -> (freemix.model.Project, u64) fails { WorkflowFault } {
     let count = check_relink(project, from, to)?
     let next = project.clone()
-    for i in 0..next.inputs.len() {
-        let kind = next.inputs[i].kind.clone()
-        match next.inputs[i].kind {
-            .Media { asset_uri, playback } => {
-                if asset_uri == from { kind = .Media { asset_uri: to.clone(), playback: playback.clone() } }
-            },
-            .Image { config } => {
-                if config.asset_uri == from {
-                    kind = .Image { config: freemix.model.ImageInputConfig { asset_uri: to.clone(), ..config.clone() } }
-                }
-            },
-            .Document { document } => {
-                if document.asset_uri == from {
-                    kind = .Document { document: freemix.model.DocumentInput { asset_uri: to.clone(), page: document.page } }
-                }
-            },
-            .Slideshow { config } => {
-                if config.source is .List { items } {
-                    let list = items.clone()
-                    for k in 0..list.len() { if list[k].asset_uri == from { list[k].asset_uri = to.clone() } }
-                    kind = .Slideshow { config: freemix.model.SlideshowConfig { source: .List { items: list }, ..config.clone() } }
-                }
-            },
-            .Title { title } => {
-                let copy = title.clone()
-                if copy.template_uri == from { copy.template_uri = to.clone() }
-                for k in 0..copy.fields.len() {
-                    if title.fields[k].value is .Image { asset_uri } && asset_uri == from {
-                        copy.fields[k].value = .Image { asset_uri: to.clone() }
-                    }
-                }
-                kind = .Title { title: copy }
-            },
-            _ => (),
-        }
-        next.inputs[i].kind = kind
-    }
-    for i in 0..next.media_lists.len() {
-        for k in 0..next.media_lists[i].list.items.len() {
-            if next.media_lists[i].list.items[k].asset_uri == from { next.media_lists[i].list.items[k].asset_uri = to.clone() }
-        }
-    }
+    let paths: Map<str, str> = Map.new()
+    paths.insert(from.clone(), to.clone())
+    replace_asset_uris(mut next, paths)
     validate_persistable_project(next) catch { error => fail WorkflowFault.Project { error } }
     (next, count)
+}
+
+/// Resolve each occurrence from the original path exactly once. Appending
+/// may map A to B and B to C, and must keep A and B distinct.
+priv fn replace_asset_uris(mut next: freemix.model.Project, paths: Map<str, str>) {
+    if paths.is_empty() { return }
+    let walk = MediaWalk { paths: paths.clone() }
+    for row in mut next.inputs {
+        if walk.input(row.id.value, row.kind) is .Some(kind) { row.kind = move kind }
+    }
+    for row in mut next.media_lists {
+        for item in mut row.list.items {
+            if walk.asset(row.input.value, .Media, item.asset_uri) is .Some(to) { item.asset_uri = to }
+        }
+    }
 }
 
 // ---- Copy ------------------------------------------------------------------

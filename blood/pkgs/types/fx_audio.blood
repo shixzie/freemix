@@ -1,0 +1,24 @@
+namespace freemix.types
+
+/// Audio textures and uniform values for one picture. The waveform is
+/// signed mono, the bands run low to high and the spectrum starts with DC.
+@derive(Eq, Show)
+pub struct FxAudio {
+    pub level: f32
+    pub envelope: f32
+    pub onset: bool
+    pub bands: [f32; 8]
+    pub waveform: Vec<f32>
+    pub spectrum: Vec<f32>
+}
+
+priv fn fx_unit(value: f32) -> bool { value >= 0.0 && value <= 1.0 }
+
+pub fn FxAudio.valid(a: FxAudio) -> bool {
+    if a.waveform.is_empty() || a.waveform.len() > 1024 || a.spectrum.is_empty() || a.spectrum.len() > 1024 { return false }
+    if !fx_unit(a.level) || !fx_unit(a.envelope) { return false }
+    for v in a.bands { if !fx_unit(v) { return false } }
+    for v in a.spectrum { if !fx_unit(v) { return false } }
+    for v in a.waveform { if !(v >= -1.0 && v <= 1.0) { return false } }
+    true
+}

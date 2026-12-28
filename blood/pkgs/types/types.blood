@@ -218,6 +218,13 @@ pub struct VideoDimensions { pub width: u64, pub height: u64 }
 
 pub fn VideoDimensions.pixels(d: VideoDimensions) -> u64 { d.width * d.height }
 
+/// A canvas and its exact picture rate. The project owns pixel and colour settings.
+@derive(Copy, Eq, Show)
+pub struct VideoMode {
+    pub dims: VideoDimensions
+    pub rate: FrameRate
+}
+
 @derive(Copy, Eq, Show, std.Json)
 pub enum AlphaMode { Straight, Premultiplied }
 
@@ -310,6 +317,8 @@ pub struct RawVideo {
     pub pts_ns: i64,
     pub duration_ns: u64,
     pub keyframe: bool = true,
+    /// Optional SMPTE label of this acquired picture at format.rate. Never synthesized for a hold or mix.
+    pub capture_timecode: Option<Timecode> = .None,
 }
 
 @derive(Eq, Show)
@@ -325,6 +334,28 @@ pub enum FadeToBlackCurve { Linear, EaseInOut, Smoothstep }
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum OutputScaling { Fit, Fill, Stretch, OneToOne }
+
+/// Optional authoring canvas for layer placement. Source crops and masks
+/// stay in the coordinate system of the source.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SceneReference {
+    pub width: u32
+    pub height: u32
+    pub fit: OutputScaling
+}
+
+pub const MAX_LAYER_ID: u64 = 4_294_967_295
+pub const MAX_SCENE_SIDE: u32 = 8_192
+
+pub fn SceneReference.is_valid(r: SceneReference) -> bool {
+    r.width > 0 && r.width <= MAX_SCENE_SIDE && r.height > 0 && r.height <= MAX_SCENE_SIDE &&
+        (r.fit is .Fit | .Fill)
+}
+
+/// The common pixel units of the designer, keyframes and live offsets.
+pub fn scene_design_size(reference: Option<SceneReference>, width: u32, height: u32) -> (u32, u32) {
+    match reference { .Some(r) => (r.width, r.height), .None => (width, height) }
+}
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum SceneFlattenMode { PreserveLayers, FlattenComposite, ActiveOnly }

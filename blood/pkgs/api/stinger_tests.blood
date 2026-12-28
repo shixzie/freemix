@@ -1,0 +1,145 @@
+namespace freemix.api
+
+priv fn http_stinger(n: u8) -> freemix.protocol.StingerStatus {
+    freemix.protocol.StingerStatus {
+        slot: freemix.protocol.WireStingerSlotId { number: n }, media_input: api_id(3),
+        preload: true, cut_point_frames: 15, readiness: .Ready,
+        audio_policy: .MixWithProgram, missing_media_fallback: .Cut,
+    }
+}
+
+priv fn transition_status(request: ApiTransitionRequest, auth: Option<str> = .Some("Bearer test-token")) -> u16
+    needs { http.Call } {
+    let client = ControlApi.Http.Client { base: "http://local" }
+    try {
+        let _ = client.switch_transition(request, auth)?
+        200u16
+    } catch { error => client_status(error) }
+}
+
+test "ControlApi transition: guarded AUTO takes only the displayed Preview and never retries a stale take" {
+    let caller = test_caller()
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", caller) } {
+        provide { http.Call.Loopback } {
+            let take = ApiTransitionRequest { kind: "vertical_slide", duration_ms: .Some(417), expected_revision: .Some(22) }
+            AuthorityProbe.set_snapshot(api_snapshot(22))
+            assert transition_status(take) == 200
+            let sent = AuthorityProbe.commands()
+            assert sent.len() == 1 && sent[0].expected_revision == .Some(22)
+            assert sent[0].payload == .Transition { kind: .VerticalSlide, duration_frames: 13 }
+            AuthorityProbe.set_snapshot(api_snapshot(23))
+            AuthorityProbe.set_reject(.Some("revision_conflict"))
+            assert transition_status(take) == 409
+            let after = AuthorityProbe.commands()
+            assert after.len() == 2 && after[1].expected_revision == .Some(22)
+        }
+    }
+}
+
+test "ControlApi Stinger: all eight slots round trip and take current Preview at the snapshot revision" {
+    let caller = test_caller()
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", caller) } {
+        provide { http.Call.Loopback } {
+            let client = ControlApi.Http.Client { base: "http://local" }
+            let auth = Option<str>.Some("Bearer test-token")
+            let empty = std.json.encode(client.status(auth)?)
+            assert !empty.contains("stingers") && !empty.contains("main_mix_busy")
+            assert !std.json.encode(ApiTransitionRequest {}).contains("expected_revision")
+            let show = api_snapshot_at(54, 30_000, 1_001)
+            for n in 1..=8 { show.stingers.push(http_stinger(n.to_u8())) }
+            AuthorityProbe.set_snapshot(show)
+            let status = client.status(auth)?
+            assert status.stingers == show.stingers && status.main_mix_busy == .Some(false)
+            for n in 1..=8 {
+                let ack = client.switch_transition(ApiTransitionRequest {
+                    kind: "stinger_${n}", duration_ms: .Some(500), expected_revision: .Some(status.revision),
+                }, auth)?
+                let sent = AuthorityProbe.commands()
+                assert ack.accepted && sent.len() == n && sent[n - 1].id == ack.id
+                assert sent[n - 1].expected_revision == .Some(54)
+                assert sent[n - 1].payload == .Bank { operation: .Stinger { slot: show.stingers[n - 1].slot, duration_frames: 15 } }
+            }
+        }
+    }
+}
+
+test "ControlApi Stinger: unavailable or unguarded takes cannot select Preview or trigger a fallback" {
+    let caller = test_caller()
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", caller) } {
+        provide { http.Call.Loopback } {
+            let take = ApiTransitionRequest { kind: "stinger_4", expected_revision: .Some(7) }
+            assert transition_status(take, .None) == 401 && transition_status(take) == 409
+            for kind in ["stinger_0", "stinger_9", "stinger_04", "stinger4", "stinger_-1"] {
+                assert transition_status(ApiTransitionRequest { kind: kind.clone(), expected_revision: .Some(7) }) == 400
+            }
+            let show = api_snapshot(7)
+            show.stingers = [http_stinger(4)]
+            AuthorityProbe.set_snapshot(show)
+            assert transition_status(ApiTransitionRequest { kind: "stinger_4" }) == 400
+            assert transition_status(ApiTransitionRequest { kind: "stinger_4", input: .Some(1), expected_revision: .Some(7) }) == 400
+            assert transition_status(ApiTransitionRequest { kind: "fade", input: .Some(1), expected_revision: .Some(7) }) == 400
+            assert transition_status(ApiTransitionRequest { kind: "stinger_4", duration_ms: .Some(250), expected_revision: .Some(7) }) == 409
+            assert transition_status(ApiTransitionRequest { kind: "stinger_4", expected_revision: .Some(6) }) == 409
+            assert transition_status(ApiTransitionRequest { kind: "stinger_4", expected_revision: .Some(8), idempotency_key: .Some("future") }) == 409
+            show.transition_duration_frames = 15
+            AuthorityProbe.set_snapshot(show)
+            assert api_status_view(show).main_mix_busy == .Some(true) && transition_status(take) == 409
+            show.transition_duration_frames = 0
+            show.realized_preview = show.realized_program
+            AuthorityProbe.set_snapshot(show)
+            assert transition_status(take) == 409
+            show.realized_preview = api_id(2)
+            let hand = freemix.protocol.ManualTransitionStatus.Active { state: freemix.protocol.ManualTransitionState {
+                kind: .Wipe, from: api_id(1), to: api_id(2),
+                interval_start: freemix.protocol.ManualTransitionPosition.start(),
+                position: freemix.protocol.ManualTransitionPosition.start(),
+            } }
+            show.desired_manual_transition = hand
+            AuthorityProbe.set_snapshot(show)
+            assert api_status_view(show).main_mix_busy == .Some(true) && transition_status(take) == 409
+            show.desired_manual_transition = .Inactive
+            show.realized_manual_transition = hand
+            AuthorityProbe.set_snapshot(show)
+            assert api_status_view(show).main_mix_busy == .Some(true) && transition_status(take) == 409
+            show.realized_manual_transition = .Inactive
+            show.stingers = [http_stinger(4), http_stinger(4)]
+            AuthorityProbe.set_snapshot(show)
+            assert transition_status(take) == 409
+            show.stingers = [http_stinger(4)]
+            show.stingers[0].media_input.value = 0
+            AuthorityProbe.set_snapshot(show)
+            assert transition_status(take) == 409
+            show.stingers[0].media_input = api_id(3)
+            show.stingers[0].preload = false
+            show.stingers[0].readiness = .NotRequested
+            AuthorityProbe.set_snapshot(show)
+            assert transition_status(take) == 409
+            show.stingers[0].preload = true
+            show.stingers[0].readiness = .Missing
+            AuthorityProbe.set_snapshot(show)
+            assert transition_status(take) == 409 && AuthorityProbe.commands().is_empty()
+        }
+    }
+}
+
+test "ControlApi Stinger: retries keep the original key and revision for authority receipt lookup" {
+    let caller = test_caller()
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", caller) } {
+        provide { http.Call.Loopback } {
+            let take = ApiTransitionRequest { kind: "stinger_1", expected_revision: .Some(7), idempotency_key: .Some("take") }
+            let show = api_snapshot(7)
+            show.stingers = [http_stinger(1)]
+            AuthorityProbe.set_snapshot(show)
+            assert transition_status(take) == 200
+            show.revision = 8
+            show.transition_duration_frames = 15
+            AuthorityProbe.set_snapshot(show)
+            assert transition_status(take) == 200
+            let sent = AuthorityProbe.commands()
+            assert sent.len() == 2 && sent[0] == sent[1] && sent[1].expected_revision == .Some(7)
+            assert sent[1].idempotency_key == "retry-42-4-take"
+            AuthorityProbe.set_reject(.Some("revision_conflict"))
+            assert transition_status(take) == 409 && AuthorityProbe.commands().len() == 3
+        }
+    }
+}

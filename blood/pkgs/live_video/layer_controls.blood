@@ -1,0 +1,128 @@
+namespace freemix.live_video
+
+// All consumers see the same sparse sums in millionths of the native range.
+// A layer without assignments takes the ordinary animation path.
+priv fn adjustment(changes: [LayerAdjustment], field: freemix.types.LayerControl) -> i64 {
+    for item in changes { if item.field == field { return item.amount } }
+    0
+}
+
+priv fn varied(value: i64, amount: i64, low: i64, high: i64) -> i64 {
+    clamped(value + shifted(amount, high - low), low, high)
+}
+
+priv fn byte_control(changes: [LayerAdjustment], field: freemix.types.LayerControl, base: u8, limit: u8 = 255) -> u8 {
+    varied(base.to_i64(), adjustment(changes, field), 0, limit.to_i64()).to_u8()
+}
+
+/// Keep unaddressed endpoints fixed. If both endpoints cross, meet at the
+/// closest adjacent pair to their centre. The order of routes has no effect.
+priv fn shifted_pair(low: u8, high: u8, a: i64, b: i64) -> (u8, u8) {
+    let lo = varied(low.to_i64(), a, 0, 255)
+    let hi = varied(high.to_i64(), b, 0, 255)
+    if lo < hi { return (lo.to_u8(), hi.to_u8()) }
+    if a == 0 && low < 255 { return (low, low + 1) }
+    if b == 0 && high > 0 { return (high - 1, high) }
+    let mid = std.num.min((lo + hi) / 2, 254i64).to_u8()
+    (mid, mid + 1)
+}
+
+priv fn shifted_edges(base: freemix.model.KeyRefinement, changes: [LayerAdjustment]) -> freemix.model.KeyRefinement {
+    let r = base
+    let clip = shifted_pair(base.clip_black, base.clip_white, adjustment(changes, .ClipBlack), adjustment(changes, .ClipWhite))
+    r.clip_black = clip.0
+    r.clip_white = clip.1
+    let limit = freemix.model.MAX_KEY_CHOKE.to_i64()
+    r.choke = varied(base.choke.to_i64(), adjustment(changes, .Choke), -limit, limit).to_i32()
+    r.edge_softness = byte_control(changes, .EdgeSoftness, base.edge_softness, freemix.model.MAX_KEY_EDGE_SOFTNESS)
+    r.despill = match base.despill {
+        .Green { strength } => .Green { strength: byte_control(changes, .Despill, strength) }
+        .Blue { strength } => .Blue { strength: byte_control(changes, .Despill, strength) }
+        .Off => .Off
+    }
+    r.light_wrap = byte_control(changes, .LightWrap, base.light_wrap)
+    // The strength and width switch off together. A rising strength from
+    // an off base starts with a one-pixel rim unless a width is assigned.
+    let width = adjustment(changes, .LightWrapWidth)
+    let start = if width == 0 && base.light_wrap_width == 0 { 1i64 } else { base.light_wrap_width.to_i64() }
+    r.light_wrap_width = varied(start, width, 0, freemix.model.MAX_KEY_LIGHT_WRAP_WIDTH.to_i64()).to_u8()
+    if r.light_wrap == 0 || r.light_wrap_width == 0 { r.light_wrap = 0; r.light_wrap_width = 0 }
+    r
+}
+
+priv fn shifted_key(base: freemix.model.LayerKey, changes: [LayerAdjustment]) -> freemix.model.LayerKey {
+    let refinement = shifted_edges(base.refinement(), changes)
+    let low = adjustment(changes, .KeyLow)
+    let high = adjustment(changes, .KeyHigh)
+    match base {
+        .Chroma(k) => .Chroma(freemix.model.ChromaLayerKey {
+            red: byte_control(changes, .KeyRed, k.red), green: byte_control(changes, .KeyGreen, k.green),
+            blue: byte_control(changes, .KeyBlue, k.blue), similarity: byte_control(changes, .KeySimilarity, k.similarity),
+            smoothness: byte_control(changes, .KeySmoothness, k.smoothness), spill: byte_control(changes, .KeySpill, k.spill), refinement,
+        }),
+        .Luma(k) => {
+            let band = shifted_pair(k.low, k.high, low, high)
+            .Luma(freemix.model.LumaLayerKey { low: band.0, high: band.1, softness: byte_control(changes, .KeySoftness, k.softness), refinement, ..k })
+        },
+        .Fill(k) => {
+            let band = shifted_pair(k.low, k.high, low, high)
+            .Fill(freemix.model.FillLayerKey { low: band.0, high: band.1, softness: byte_control(changes, .KeySoftness, k.softness), refinement, ..k })
+        },
+    }
+}
+
+priv fn shift_matte(mut layer: freemix.model.Layer, changes: [LayerAdjustment]) {
+    let .Some(base) = layer.matte else { return }
+    let moved = base.clone()
+    let limit = freemix.model.LAYER_MATTE_UNIT.to_i64()
+    for i in 0..moved.points.len() {
+        let p = moved.points[i]
+        moved.points[i].x = varied(p.x.to_i64(), adjustment(changes, .MatteX(i.to_u8())), 0, limit).to_u32()
+        moved.points[i].y = varied(p.y.to_i64(), adjustment(changes, .MatteY(i.to_u8())), 0, limit).to_u32()
+    }
+    moved.feather = byte_control(changes, .MatteFeather, base.feather, freemix.model.MAX_LAYER_MATTE_FEATHER)
+    // A collapsed polygon must never expose the unmasked source.
+    if (try moved.validate()).is_ok() { layer.matte = .Some(move moved) }
+}
+
+priv fn shift_effect(mut layer: freemix.model.Layer, changes: [LayerAdjustment], item: LayerAdjustment) {
+    let .Effect { slot, kind, parameter } = item.field else { return }
+    let i = slot.to_u64()
+    let j = parameter.to_u64()
+    let shape = freemix.types.LAYER_EFFECTS[kind.to_u64()]
+    if i >= layer.effects.len() || layer.effects[i].name != shape.0 || layer.effects[i].parameters.len() != shape.1 { return }
+    let value = layer.effects[i].parameters[j]
+    if shape.0 != "levels" {
+        layer.effects[i].parameters[j] = varied(value.to_i64(), item.amount, shape.2.to_i64(), shape.3.to_i64()).to_i32()
+        return
+    }
+    // A levels pair is evaluated together once, even if white comes first.
+    let a = adjustment(changes, .Effect { slot, kind, parameter: 0 })
+    if parameter == 1 && a != 0 { return }
+    let b = adjustment(changes, .Effect { slot, kind, parameter: 1 })
+    let pair = shifted_pair(layer.effects[i].parameters[0].to_u8(), layer.effects[i].parameters[1].to_u8(), a, b)
+    layer.effects[i].parameters[0] = pair.0.to_i32()
+    layer.effects[i].parameters[1] = pair.1.to_i32()
+}
+
+/// Return whether the crop or mask also needs work in source coordinates.
+priv fn pose_controls(mut layer: freemix.model.Layer, changes: [LayerAdjustment]) -> bool {
+    let crop = false
+    let matte = false
+    let key = false
+    let anchor = layer.geometry.anchor
+    for item in changes {
+        match item.field {
+            .AnchorX => layer.geometry.anchor.x = varied(anchor.x.to_i64(), item.amount, 0, 10_000).to_u32(),
+            .AnchorY => layer.geometry.anchor.y = varied(anchor.y.to_i64(), item.amount, 0, 10_000).to_u32(),
+            .Effect { .. } => shift_effect(mut layer, changes, item),
+            .MatteX(_) | .MatteY(_) | .MatteFeather => matte = true,
+            .CropX | .CropY | .CropWidth | .CropHeight | .MaskX | .MaskY | .MaskWidth | .MaskHeight => crop = true,
+            .Grade(_) => (),
+            _ => key = true,
+        }
+    }
+    if key && layer.key is .Some(k) { layer.key = .Some(shifted_key(k, changes)) }
+    if matte { shift_matte(mut layer, changes) }
+    crop
+}

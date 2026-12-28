@@ -1,0 +1,109 @@
+namespace freemix.live_video
+
+priv fn cg_step(mut show: freemix.engine.ShowState, action: freemix.types.ClipAction) {
+    let events: Vec<freemix.engine.EngineEvent> = []
+    assert freemix.engine.control_grid(mut show, action, mut events).is_ok()
+}
+
+priv fn cg_bind(mut show: freemix.engine.ShowState, input: u64) fails { freemix.clip_deck.DeckError } {
+    let a = freemix.types.ClipMix {}
+    let b = freemix.types.ClipMix { group: .B }
+    let setup = freemix.types.ClipGrid { output: 4, layers: [a, a, b, b], pads: [
+        freemix.types.ClipPad { layer: 1, column: 1, input, cycle: .PingPong },
+        freemix.types.ClipPad { layer: 3, column: 1, input: 2 },
+    ] }
+    let deck = freemix.clip_deck.Deck.new(show.frame_rate)?
+    show.clip_grid = .Some(freemix.engine.LiveGrid { setup, deck, sources: [
+        freemix.engine.ClipSource { input, generation: 0, pictures: 3 }, freemix.engine.ClipSource { input: 2, generation: 0 },
+    ] })
+    cg_step(mut show, .Press { column: 1 })
+}
+
+test "live grid: the prepared movie wins over its ordinary cursor at exact ordinals through both bounce legs" {
+    let (show, project) = camera_show()
+    show.current_frame = 200
+    show.inputs[0].source = .Media { asset_uri: "asset://movie" }
+    cg_bind(mut show, 1)?
+    let cache = Cache.new()
+    let sources = [camera(1, 77)]
+    assert (try render_clip_grid(mut cache, show, project, sources)).is_err()
+    let frames: Vec<freemix.types.RawVideo> = []
+    for code in [35u8, 55, 85] { let picture = camera(1, code); frames.push(move picture.frame) }
+    assert cache.install_stinger(vid(1), move frames)
+    for code in [35u8, 55, 85, 55, 35] {
+        let picture = render_clip_grid(mut cache, show, project, sources)?
+        assert picture.data[2] == code && picture.pts_ns == show.frame_rate.pts_ns(show.current_frame)
+        assert render_clip_grid(mut cache, show, project, sources)?.data == picture.data
+        show.current_frame += 1
+    }
+    cg_step(mut show, .Crossfade { position: 255 })
+    assert render_clip_grid(mut cache, show, project, sources)?.data[0] == 200
+}
+
+test "live grid: a camera and generator share the fader and independent looks on one input stay distinct" {
+    let (show, project) = camera_show()
+    cg_bind(mut show, 20)?
+    let cache = Cache.new()
+    let sources = [camera(20, 100)]
+    let left = render_clip_grid(mut cache, show, project, sources)?
+    assert left.data[0] == 0 && left.data[2] == 100
+    cg_step(mut show, .Crossfade { position: 128 })
+    let middle = render_clip_grid(mut cache, show, project, sources)?
+    assert middle.data[0] == 100 && middle.data[2] == 70
+    cg_step(mut show, .Stop {})
+    let .Some(g) = show.clip_grid.take() else { assert false; return }
+    g.setup.pads[1].input = 20
+    g.setup.layers[2].saturation = -100
+    show.clip_grid = .Some(move g)
+    cg_step(mut show, .Press { column: 1 })
+    cg_step(mut show, .Crossfade { position: 255 })
+    let right = render_clip_grid(mut cache, show, project, sources)?
+    assert right.data[0] == right.data[1] && right.data[1] == right.data[2]
+}
+
+test "live grid: endpoint handoff respects hidden provider failures, input alpha, layer opacity and the show clock" {
+    let (show, project) = camera_show()
+    show.current_frame = 128
+    cg_bind(mut show, 20)?
+    let cache = Cache.new()
+    let shot = camera(20, 173)
+    let image = render_clip_grid(mut cache, show, project, [shot.clone()])?
+    assert image.data == shot.frame.data && image.pts_ns == show.frame_rate.pts_ns(128)
+    shot.frame.data[3] = 0
+    let alpha = render_clip_grid(mut cache, show, project, [shot.clone()])?
+    assert alpha.data[3] == 0 && alpha.data[2] == 0 && alpha.data[6] == 173
+    let .Some(g) = show.clip_grid.take() else { assert false; return }
+    g.setup.layers[0].opacity = 128
+    show.clip_grid = .Some(move g)
+    assert render_clip_grid(mut cache, show, project, [shot])?.data[7] == 128
+    cg_step(mut show, .Crossfade { position: 255 })
+    assert (try render_clip_grid(mut cache, show, project, [])) is .Err(.InvalidFrame(20))
+}
+
+test "live grid: held and jumped cached movie frames keep alpha and the current reverse leg in the rendered picture" {
+    let (show, project) = camera_show()
+    show.current_frame = 200
+    show.inputs[0].source = .Media { asset_uri: "asset://movie" }
+    cg_bind(mut show, 1)?
+    let cache = Cache.new()
+    let frames: Vec<freemix.types.RawVideo> = []
+    for code in [35u8, 55, 85] { let picture = camera(1, code); frames.push(move picture.frame) }
+    frames[1].data[3] = 0
+    frames[1].data[7] = 128
+    assert cache.install_stinger(vid(1), move frames)
+    // The pad bounces 0, 1, 2, 1, 0. At the upper bound it heads back.
+    show.current_frame = 202
+    cg_step(mut show, .Seek { layer: 1, press: 1, frame: 1, hold: true })
+    for t in [203u64, 204, 901] {
+        show.current_frame = t
+        let picture = render_clip_grid(mut cache, show, project, [])?
+        assert picture.data[3] == 0 && picture.data[7] == 128 && picture.data[10] == 55
+        assert picture.pts_ns == show.frame_rate.pts_ns(t)
+    }
+    cg_step(mut show, .Seek { layer: 1, press: 1, frame: 2, hold: false })
+    for code in [85u8, 55, 35, 55] {
+        show.current_frame += 1
+        let picture = render_clip_grid(mut cache, show, project, [])?
+        assert picture.data[10] == code && picture.data[7] == (if code == 55 { 128u8 } else { 255u8 })
+    }
+}

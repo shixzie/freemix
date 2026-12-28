@@ -1,0 +1,137 @@
+namespace freemix.live_source
+
+// The helper fits the device graph to nominal 48 kHz. Its clock and the
+// show's are still independent. Correct that small difference directly
+// on the interleaved input queue, sharing a single phase across channels.
+priv const RESERVE: u64 = RATE * freemix.types.CAPTURE_RESERVE_MS / 1_000
+priv const ONE: u64 = freemix.types.AUDIO_PHASE_ONE
+
+@derive(Copy, Eq, Show)
+pub struct DeviceSync {
+    pub kind: freemix.devices.Kind
+    pub primed: bool
+    pub correction_ppm: i64
+    pub buffered_frames: u64
+    pub target_frames: u64 = RESERVE
+    pub underruns: u64
+    pub overruns: u64
+}
+
+@derive(Copy)
+priv struct DeviceClock {
+    drift: freemix.types.AudioDrift = freemix.types.AudioDrift.new()
+    phase: u64 = 0
+    primed: bool = false
+    underruns: u64 = 0
+    overruns: u64 = 0
+}
+
+priv fn sound_device(spec: SourceSpec) -> bool {
+    spec.audio && spec.video.is_none() && spec.input is .Device(_)
+}
+
+priv fn device_clock(spec: SourceSpec) -> Option<DeviceClock> {
+    if sound_device(spec) { .Some(DeviceClock {}) } else { .None }
+}
+
+priv fn device_sync(s: Source) -> Option<DeviceSync> {
+    let c = s.device_clock?
+    if s.paused || s.stage != .Running { return .None }
+    let .Device(device) = s.spec.input else { return .None }
+    .Some(clock_sample(c, device.kind, held(s), RESERVE))
+}
+
+priv fn clock_sample(c: DeviceClock, kind: freemix.devices.Kind, fill: u64, reserve: u64) -> DeviceSync {
+    DeviceSync {
+        kind, primed: c.primed, correction_ppm: c.drift.ppm, buffered_frames: fill,
+        target_frames: reserve, underruns: c.underruns, overruns: c.overruns,
+    }
+}
+
+priv fn break_clock(mut c: DeviceClock, paused: bool) {
+    if c.primed && !paused { c.overruns += 1 }
+    c = DeviceClock { underruns: c.underruns, overruns: c.overruns }
+}
+
+/// An intentional pause is not an overrun. Count a stretch of discarded
+/// audio just once and never interpolate between different timelines.
+priv fn reset_device_clock(mut s: Source) {
+    let .Some(c) = s.device_clock.take() else { return }
+    break_clock(mut c, s.paused)
+    s.device_clock = .Some(c)
+}
+
+priv fn discard_sound(mut s: Source, frames: u64) {
+    s.sound.consume(frames * stride(s.spec))
+    s.samples_out += frames
+}
+
+/// One pull shared by byte queues and native floating-point queues.
+/// Phase includes any whole frames to skip on startup or resume.
+@derive(Copy)
+priv struct ClockPull {
+    phase: u64 = 0
+    step: u64 = ONE
+    taken: u64
+    short: bool = false
+}
+
+priv fn capture_pull(mut c: DeviceClock, n: u64, fill: u64, reserve: u64) -> Option<ClockPull> {
+    let target = n + reserve
+    let phase = c.phase
+    let waiting = fill
+    if !c.primed {
+        if fill < target { return .None }
+        // Start live, even after a long pause. No backlog to play through
+        // and no initial speed correction for an arbitrary first packet.
+        phase = (fill - target) * ONE
+        waiting = target
+        c.primed = true
+    }
+    let step = c.drift.step(ONE, waiting, target)
+    let direct = step == ONE && c.phase == 0
+    let needed = if direct { n } else { (c.phase + (n - 1) * step) / ONE + 2 }
+    if waiting < needed {
+        c = DeviceClock { underruns: c.underruns + 1, overruns: c.overruns }
+        return .Some(ClockPull { taken: fill, short: true })
+    }
+    let end = phase + step * n
+    c.phase = end % ONE
+    .Some(ClockPull { phase, step, taken: end / ONE })
+}
+
+@inline(always)
+priv fn clock_point(p: ClockPull, frame: u64, width: u64) -> (u64, f32) {
+    let phase = p.phase + frame * p.step
+    (phase / ONE * width, (phase % ONE).to_f32() / ONE.to_f32())
+}
+
+@inline(always)
+priv fn clock_blend(a: f32, b: f32, fraction: f32) -> f32 { a * (1.0 - fraction) + b * fraction }
+
+priv fn device_pull(mut s: Source, mut c: DeviceClock, n: u64) -> Option<Vec<f32>> {
+    let p = capture_pull(mut c, n, held(s), RESERVE)?
+    if p.short {
+        // This reader delivers whole ticks. Don't replay the short prefix
+        // across a gap. Keep any split input frame aligned with its tail.
+        discard_sound(mut s, p.taken)
+        s.underruns += 1
+        return .None
+    }
+    if p.step == ONE && p.phase % ONE == 0 {
+        if p.phase > 0 { discard_sound(mut s, p.phase / ONE) }
+        return .Some(take_sound(mut s, n))
+    }
+    let width = bus_width(s.spec)
+    let out: Vec<f32> = Vec.with_capacity(n * width)
+    for frame in 0..n {
+        let (at, frac) = clock_point(p, frame, width)
+        for i in at..at + width {
+            let a = queued_sample(s.sound, i)
+            let b = queued_sample(s.sound, i + width)
+            out.push(clock_blend(a, b, frac))
+        }
+    }
+    discard_sound(mut s, p.taken)
+    .Some(move out)
+}

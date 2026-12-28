@@ -1,0 +1,58 @@
+namespace freemixd_main
+
+// HTTP has one reply. A slow append can outlive the frame that took a press.
+// While the page is waiting, keep running the very same media clock, without
+// dispatching another page or taking a second copy of the press. The writer
+// gets only the time the normal ticker would give it between pictures.
+priv const PAGE_REPLY_MS: u64 = 100
+
+priv fn page_caught_up(mark: freemix.ingress.ShowMark) -> bool
+    needs { freemix.ingress.Authority, http.Ticker, std.sys.Clock, PageDoor } {
+    let now = std.sys.Clock.now() / 1_000_000
+    let end = now.saturating_add(PAGE_REPLY_MS)
+    while now < end && !PageDoor.stopping() && !PageDoor.left() {
+        let next = std.num.min(end, now.saturating_add(DEFAULT_TICK_MS))
+        door_tick(now)
+        if freemix.ingress.Authority.settled(mark, false) { return true }
+        if PageDoor.stopping() { return false }
+        let pause = next.saturating_sub(std.sys.Clock.now() / 1_000_000)
+        if pause > 0 { std.sys.Clock.sleep(std.time.millis(pause.to_i64())) }
+        now = std.sys.Clock.now() / 1_000_000
+    }
+    false
+}
+
+/// Only around the pages. The control socket, MIDI and OSC keep their own
+/// nonblocking paths. In particular, no ticker can re-enter a web handler.
+priv layer PageAuthority: freemix.ingress.Authority needs { freemix.ingress.Authority, http.Ticker, std.sys.Clock, PageDoor } {
+    fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        freemix.ingress.Authority.submit(caller, cmd)?
+    }
+    fn linger(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        if freemix.ingress.Authority.waiting() is .Some(mark) {
+            // Only the append and its answer matter here. A recorder can
+            // still be starting when the caller gets its acknowledgement.
+            let _ = page_caught_up(freemix.ingress.ShowMark { orders: false, ..mark })
+        }
+        // One poll even on timeout: it owns the scoped reply and the
+        // statistics for a command whose outcome is still unknown.
+        freemix.ingress.Authority.linger(caller, cmd)?
+    }
+    fn waiting() -> Option<freemix.ingress.ShowMark> { freemix.ingress.Authority.waiting() }
+    fn settled(mark: freemix.ingress.ShowMark, hold: bool) -> bool {
+        freemix.ingress.Authority.settled(mark, hold) || (hold && page_caught_up(mark))
+    }
+    fn handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest)
+        -> freemix.ingress.HandshakeReply fails { freemix.ingress.AuthorityError } {
+        freemix.ingress.Authority.handshake(caller, req)?
+    }
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } {
+        freemix.ingress.Authority.snapshot()?
+    }
+    fn events_page(after_revision: u64, max_batches: u64)
+        -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
+        freemix.ingress.Authority.events_page(after_revision, max_batches)?
+    }
+}

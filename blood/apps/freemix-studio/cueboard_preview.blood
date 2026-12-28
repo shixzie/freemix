@@ -16,7 +16,7 @@ priv fn cue_board_step_words(step: freemix.protocol.ShortcutStep) -> (str, str) 
         .Take => ("take", "corte a"), .Cut => ("cut", "corte"), .Fade => ("fade", "fundido a"), .TitleOn => ("title on", "título"),
         .TitleOff => ("title off", "quitar título"), .TitleText => ("title text", "texto"), .TitleNumber => ("title number", "número"),
         .Media => ("media", "medio"), .Page => ("page", "página"), .Stream => ("stream", "emisión"), .Overlay => ("overlay", "superposición"),
-        .AudioMute => ("mute", "silencio"), .AudioGain => ("gain", "volumen"), .Script => ("script", "script"), .Cue => ("cue", "cue"), .Wait => ("wait", "espera"),
+        .AudioMute => ("mute", "silencio"), .AudioGain => ("gain", "volumen"), .Visual => ("visual control", "control visual"), .Script => ("script", "script"), .Cue => ("cue", "cue"), .Wait => ("wait", "espera"),
     }
 }
 
@@ -30,33 +30,35 @@ priv fn cue_board_change(view: freemix.studio_admin.OutputView, bus: str, before
 }
 
 /// "" while nothing is known about the cue that is on standby now.
-priv fn cue_board_preview(s: CueBoardState, view: freemix.studio_admin.OutputView) -> str {
+priv fn cue_board_preview(s: CueBoardState, view: freemix.studio_admin.OutputView, lang: freemix.ui.GuideLanguage = .En) -> str {
     let (.Some(p), .Some(wish)) = (s.preview.clone(), cue_board_wish(s)) else { return "" }
     if p.list != s.list || p.cue != wish.cue { return "" }
     if p.refused is .Some(issue) {
-        let why = freemix.routing.cue_board_words(issue)
-        return "GO would be refused: ${why.0} / GO se rechazaría: ${why.1}"
+        let reason = freemix.routing.cue_board_words(issue)
+        let why = if lang == .Es { reason.1.clone() } else { reason.0.clone() }
+        return freemix.ui.guide_text("GO would be refused: ${why}", "GO se rechazaría: ${why}").pick(lang)
     }
-    let (en, es): (Vec<str>, Vec<str>) = ([], [])
+    let steps: Vec<str> = []
     for i in 0..std.num.min(p.steps.len(), 4) {
         let step = p.steps[i]
         let words = cue_board_step_words(step.does)
         let target = if step.input is .Some(input) { " ${cue_board_input_name(view, input.value)}" } else { "" }
         let after = if step.in_frames == 0 { "" } else { " +${cue_board_clock(step.in_frames, view.show_rate)}" }
-        en.push("${words.0}${target}${after}")
-        es.push("${words.1}${target}${after}")
+        let action = if lang == .Es { words.1.clone() } else { words.0.clone() }
+        steps.push("${action}${target}${after}")
     }
-    if p.more || p.steps.len() > 4 {
-        en.push("…")
-        es.push("…")
+    if p.more || p.steps.len() > 4 { steps.push("…") }
+    if steps.is_empty() { steps.push(vs_say("no steps / sin pasos", lang)) }
+    let line = "GO: ${std.text.join(steps, ", ")}"
+    for text in [cue_board_change(view, vs_say("Program / Programa", lang), p.before.program, p.after.program),
+        cue_board_change(view, vs_say("Preview / Previo", lang), p.before.preview, p.after.preview)] {
+        if !text.is_empty() { line.push("   ·   ${text}") }
     }
-    let steps = if en.is_empty() { ("no steps", "sin pasos") } else { (std.text.join(en, ", "), std.text.join(es, ", ")) }
-    let bus: Vec<str> = []
-    for text in [cue_board_change(view, "Program", p.before.program, p.after.program), cue_board_change(view, "Preview", p.before.preview, p.after.preview)] {
-        if !text.is_empty() { bus.push(text.clone()) }
+    if p.fault is .Some(f) {
+        let reason = freemix.routing.cue_board_words(f.issue)
+        let why = if lang == .Es { reason.1.clone() } else { reason.0.clone() }
+        line.push("   ·   ")
+        line.push(freemix.ui.guide_text("THEN FAILS: ${why}", "DESPUÉS FALLA: ${why}").pick(lang))
     }
-    let end = if bus.is_empty() { "" } else { "   ·   ${std.text.join(bus, "   ·   ")}" }
-    let fault = if p.fault is .Some(f) { freemix.routing.cue_board_words(f.issue) } else { ("", "") }
-    let bad = if p.fault.is_some() { ("   ·   THEN FAILS: ${fault.0}", "   ·   DESPUÉS FALLA: ${fault.1}") } else { ("", "") }
-    "GO: ${steps.0}${end}${bad.0} / GO: ${steps.1}${end}${bad.1}"
+    line
 }

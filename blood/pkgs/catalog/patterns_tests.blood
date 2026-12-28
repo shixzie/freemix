@@ -1,0 +1,127 @@
+namespace freemix.catalog
+
+// Reproduce the old scan, keeping only rules that actually match. Windows
+// used to put every matching two-byte prefix in front of the open list.
+priv fn scan_matches(p: CatalogPatterns, text: str, window: bool) -> Vec<u64> {
+    let prefix: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for i in 0..p.rules.len() {
+        let parts = p.rules[i].source.view_of()
+        if window && (catalog_weight(parts) < 2 || scan_wordless(parts)) { continue }
+        if catalog_match(parts, text).is_none() { continue }
+        if window && parts.len > 0 && !parts[0].slot && parts[0].text.len() >= 2 { prefix.push(i) }
+        else { rest.push(i) }
+    }
+    for i in rest { prefix.push(i) }
+    prefix
+}
+
+priv fn indexed_matches(p: CatalogPatterns, text: str, window: bool) -> Vec<u64> {
+    let cursor = candidates(p, text)
+    let out: Vec<u64> = []
+    while next_candidate(p, mut cursor, window) is .Some(i) {
+        if window && !p.rules[i].spoken { continue }
+        if p.rules[i].weight <= text.len() && catalog_match(p.rules[i].source.view_of(), text).is_some() { out.push(i) }
+    }
+    out
+}
+
+test "catalogs: indexed matches agree in order with a full scan across short and open patterns" {
+    let body = ""
+    for pattern in ["{name}xy", "{x} with {y}", "AB{name}", "{x} with {x}", "AB{name}xy", "A{x}xy", "{x}{y}", "{x}",
+        "{x}!", "X{x}", "{x}:-", "{x}字", "字{x}", "字{x}字", "AB{{{name}}}", "{x}{{}}", "🚦{x}", "{x}🚦"] {
+        body.push(message("studio", pattern, pattern))
+    }
+    let c = german(body)
+    for text in ["", "X", "X!", "Axy", "ABxy", "ABcatxy", "AB{cat}", "AB{}", "AB with AB", "AB with xy",
+        "AB with AB with AB", "AB:-", "字AB字", "字", "字字", "🚦AB🚦", "🚦xy", "AB🚦", "A🚦xy"] {
+        for window in [false, true] {
+            assert indexed_matches(c.surfaces[0].patterns, text, window) == scan_matches(c.surfaces[0].patterns, text, window)
+        }
+    }
+}
+
+test "catalogs: indexed ambiguity keeps direct file order and the window's more specific match" {
+    let last = message("studio", "{name}xy", "Ende {name}")
+    let first = message("studio", "AB{name}", "Anfang {name}")
+    let both = message("studio", "AB{name}xy", "Tier {name}")
+    let tied = german("${last}${first}${both}")
+    let specific = german("${last}${both}${first}")
+    assert tied.find("studio", "ABcatxy", "").is_none()
+    assert specific.find("studio", "ABcatxy", "") == .Some("Tier cat")
+    let s = catalog_speech(tied, "studio")
+    assert s.say("ABcatxy") == "Tier cat"
+    let unresolved = catalog_speech(german("${last}${first}"), "studio")
+    assert unresolved.say("ABcatxy") == "ABcatxy"
+}
+
+test "catalogs: indexed plural ties use the first form but display the selected form" {
+    let last = message("studio", "{name} in 2", "{name}")
+    let first = "msgctxt \"${catalog_id("studio", "X in {n}")}\"\nmsgid \"X in {n}\"\nmsgid_plural \"Y in {n}\"\nmsgstr[0] \"X\"\nmsgstr[1] \"Y {n}\"\n"
+    let c = german("${last}${first}")
+    assert c.find("studio", "X in 2", "").is_none()
+    let s = catalog_speech(c, "studio")
+    assert s.say("X in 2") == "Y 2"
+    assert s.say("X in 1") == "X"
+    assert s.say("X in none") == "X in none"
+}
+
+priv fn variant_message(en: str, es: str, text: str) -> str {
+    message("studio", en, text).replace(catalog_id("studio", en), catalog_id("studio", en, es))
+}
+
+test "catalogs: indexed literals keep the first wording and prefer exact Spanish context before a default" {
+    let body = variant_message("Key", "Tecla", "Taste")
+    body.push(message("studio", "Key", "Schlüssel"))
+    body.push(variant_message("Key", "Croma", "Farbe"))
+    body.push(message("studio", "Clear", "Löschen"))
+    body.push(variant_message("Clear", "Vaciar", "Leeren"))
+    body.push(variant_message("Use {{key}}", "Usa {{tecla}}", "Nimm {{Taste}}"))
+    body.push(message("studio", "Use {name}", "Mit {name}"))
+    body.push(message("web", "Key", "Code"))
+    let c = german(body)
+    assert c.find("studio", "Key", "Tecla") == .Some("Taste")
+    assert c.find("studio", "Key", "Croma") == .Some("Farbe")
+    assert c.find("studio", "Key", "") == .Some("Schlüssel")
+    assert c.find("studio", "Clear", "Vaciar") == .Some("Leeren")
+    assert c.find("studio", "Clear", "Other") == .Some("Löschen")
+    assert c.find("studio", "Use {key}", "Usa {tecla}") == .Some("Nimm {Taste}")
+    assert c.find("studio", "Use {key}", "") == .Some("Mit {key}")
+    assert c.find("web", "Key", "Tecla") == .Some("Code")
+    let s = catalog_speech(c, "studio")
+    assert s.say("Key") == "Taste" && s.say("Clear") == "Löschen"
+    assert s.say("Use {key}") == "Nimm {Taste}"
+    assert s.known.len() == 0
+    assert s.say("Use Key") == "Mit Key" && s.known.len() == 1
+    assert catalog_said([move c], "de-AT", "studio", "Key", "Tecla") == "Taste"
+}
+
+test "catalogs: indexed candidates skip unrelated prefixes and suffixes without building a request list" {
+    let body = ""
+    for i in 100..200 {
+        body.push(message("studio", "${i} starts {x}", "${i} zuerst {x}"))
+        body.push(message("studio", "{x} ends ${i}", "{x} zuletzt ${i}"))
+    }
+    for pattern in ["Go {x}", "{x} to {y}", "{x} ok"] { body.push(message("studio", pattern, pattern)) }
+    let c = german(body)
+    assert c.count == 203
+    for window in [true, false] {
+        let cursor = candidates(c.surfaces[0].patterns, "Go to ok")
+        let n: u64 = 0
+        while next_candidate(c.surfaces[0].patterns, mut cursor, window) is .Some(_) { n += 1 }
+        assert n == 3
+    }
+}
+
+test "catalogs: indexed speech reuses slot values and skips the cache when only units need localization" {
+    let numbers = catalog_numbers("de")
+    assert numbers.say("1%") == "1\u{A0}%"
+    assert numbers.say("1.%") == "1.%"
+    for text in ["Peak -6.5 dB", "12.5%", "No units", "Cam2.5", "01:02:03.5 s"] {
+        assert numbers.say(text) == display_locale("de").restyle_units(text)
+    }
+    assert numbers.known.len() == 0
+    let s = speech_of([("Ready", "Bereit"), ("{name} reports {state} at {level} dB", "{name} meldet {state} bei {level} dB")])
+    for _ in 0..2 { assert s.say("Ready reports Ready at -6.5 dB") == "Ready meldet Bereit bei -6,5 dB" }
+    assert s.known.len() == 1
+}

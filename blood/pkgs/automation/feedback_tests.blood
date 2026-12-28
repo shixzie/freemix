@@ -332,3 +332,47 @@ test "feedback validation conflicts and errors" {
     } catch { FeedbackError.InvalidTarget => true, _ => false }
     assert bad_osc
 }
+
+test "feedback pacing: a constantly moving first bank cannot starve another lamp on the same device" {
+    for bytes in [false, true] {
+        let r = FeedbackRouter.new()
+        let tally = TallySnapshot.empty()
+        let schedule = FeedbackSchedule.standard()
+        if bytes { schedule.per_device_bytes_per_second = 3 } else { schedule.per_device_budget = 1 }
+        for i in 0..4u64 {
+            r.add(fb_binding("lamp${i}", "local", .Activator(.Recording),
+                .MidiCc { channel: fb_ch(0), controller: i.to_u8(), on_value: 127, off_value: 0 }))?
+        }
+        r.attach("local")
+        for turn in 0..8u64 {
+            tally.recording = turn % 2 == 0
+            r.observe_tally(tally)?
+            r.resync_device("local")
+            let tick = r.drain_tick(turn * 1000, schedule)
+            assert tick.messages.len() == 1 && tick.messages[0].binding == "lamp${turn % 4}"
+            if bytes {
+                assert tick.deferred_bytes == 3
+                let held = r.drain_tick(turn * 1000 + 1, schedule)
+                assert held.messages.is_empty() && held.deferred_bytes == 3
+            } else { assert tick.deferred_budget == 3 }
+        }
+        let _ = r.remove("lamp3")
+        let _ = r.remove("lamp2")
+        let _ = r.remove("lamp1")
+        r.resync_device("local")
+        assert r.drain_tick(8000, schedule).messages[0].binding == "lamp0"
+    }
+}
+
+test "feedback levels: observed and acknowledged positions agree when a finite interval exceeds one float" {
+    let r = FeedbackRouter.new()
+    r.add(fb_binding("f", "dev", .Level { key: "value", minimum: -1.5e308, maximum: 1.5e308 },
+        .MidiCc { channel: fb_ch(0), controller: 1, on_value: 127, off_value: 0 }))?
+    r.attach("dev")
+    let _ = r.observe_level("value", 0.0)?
+    let mid = r.drain(1)
+    assert mid.len() == 1 && fb_midi_is(mid[0].payload, b"\xB0\x01\x40")
+    r.acknowledge_level("f", 7.5e307)?
+    let _ = r.observe_level("value", 7.5e307)?
+    assert r.pending() == 0
+}

@@ -747,6 +747,12 @@ priv fn desk_preset_curve(e: Easing) -> KeyCurve {
     }
 }
 
+// A preset replaces only the chosen channel and time interval.
+priv fn key_outside(d: KeyDoc, target: u64, channel: KeyChannel, at: u32, duration: u32) -> Vec<KeyPoint> {
+    let .Some(i) = d.track_index(target, channel) else { return [] }
+    [k for k in d.tracks[i].keys if k.time < at || k.time > at + duration]
+}
+
 /// Writes an entrance or exit from `at` over `duration`, in place of the keys
 /// its properties had in that time. Returns the new keys.
 pub fn KeyDoc.preset(mut d: KeyDoc, t: KeyTarget, canvas: (u32, u32), preset: AnimationPreset, phase: Phase, at: u32, duration: u32) -> Vec<KeyMark>
@@ -783,8 +789,7 @@ pub fn KeyDoc.preset(mut d: KeyDoc, t: KeyTarget, canvas: (u32, u32), preset: An
         }
         for channel in channels {
             let rest = t.rest(d.kind, channel, canvas)
-            let old = d.track_of(t.id, channel) ?? KeyTrack { target: t.id, channel, keys: [] }
-            let keys = [k for k in old.keys if k.time < at || k.time > at + duration]
+            let keys = key_outside(d, t.id, channel, at, duration)
             for k in made.1 {
                 let .Scalar(v) = k.value else { continue }
                 let value = match channel {

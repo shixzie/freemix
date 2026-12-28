@@ -1,0 +1,37 @@
+namespace freemix.devices
+
+test "screenkit own window: a number alone cannot grant another process, display, application, cursor or sound" {
+    let spec = KitStart {
+        target: .Window { window: kit_slide(123, "Diagnostic") }, area: ScreenRegion { x: 0, y: 0, width: 160, height: 90 },
+        whole: true, width: 160, height: 90, canvas_width: 160, canvas_height: 90, fps: 15, cursor: false, sound: false,
+    }
+    let .Some(g) = kit_own_grant(7, 40, 123, spec) else { assert false; return }
+    assert kit_own_matches(g, 7, 40, 123)
+    assert !kit_own_matches(g, 8, 40, 123) && !kit_own_matches(g, 7, 41, 123)
+    assert !kit_own_matches(g, 7, 40, 124) && !kit_own_matches(g, 7, 40, 0)
+    assert kit_own_grant(7, 40, 122, spec).is_none()
+    assert kit_own_grant(7, 41, 123, spec).is_none() && kit_own_grant(8, 40, 123, spec).is_none()
+    assert kit_own_grant(0, 40, 123, spec).is_none() && kit_own_grant(7, -1, 123, spec).is_none()
+    spec.cursor = true
+    assert kit_own_grant(7, 40, 123, spec).is_none()
+    spec.cursor = false
+    spec.sound = true
+    assert kit_own_grant(7, 40, 123, spec).is_none()
+    spec.sound = false
+    spec.target = .Window { window: kit_slide(0, "No owner") }
+    assert kit_own_grant(7, 40, 123, spec).is_none()
+    spec.target = .Display { key: "cg:1:2:3" }
+    assert kit_own_grant(7, 40, 123, spec).is_none()
+    spec.target = .App { app: kit_deck(123), display: "cg:1:2:3" }
+    assert kit_own_grant(7, 40, 123, spec).is_none()
+}
+
+test "screenkit own window: a null grant never requests inventory or capture" {
+    provide { std.Unsafe } { provide { KitSys, Displays } { provide { ScreenKit.OwnWindow(0) } {
+        let why = if std.os.macos() { DeviceError.InvalidSelection } else { DeviceError.Unsupported }
+        assert (try ScreenKit.ready()) == .Err(why)
+        assert (try ScreenKit.refresh()) == .Err(why)
+        let empty: Result<Option<KitInventory>, DeviceError> = if std.os.macos() { .Ok(.None) } else { .Err(why) }
+        assert (try ScreenKit.inventory()) == empty
+    } } }
+}

@@ -64,7 +64,17 @@ test "lighting pixels count repeated samples against the same budget" {
     let rect = CropRect.new(0, 0, 2048, 2048)
     let a = light_at(1, .Rgb, rect)
     let b = light_at(4, .Grb, rect)
-    validate_lighting(2048, 2048, [a, b])?
+    assert lighting_patch_samples(2048, 2048, [a, b])? == MAX_LIGHTING_SAMPLES
     let extra = light_at(7, .Rgb, CropRect.new(0, 0, 1, 1))
-    assert (try validate_lighting(2048, 2048, [a, b, extra])) is .Err(.SampleLimit)
+    assert (try lighting_patch_samples(2048, 2048, [a, b, extra])) is .Err(.SampleLimit)
+}
+
+test "lighting pixels require the whole fixture to fit the granted output span" {
+    let rect = CropRect.new(0, 0, 5, 4)
+    let pixel = light_at(5, .Rgbw, rect)
+    assert lighting_patch_samples(5, 4, [pixel], 8)? == 20
+    for slots in [0u64, 1, 7, 513] {
+        assert (try lighting_patch_samples(5, 4, [pixel], slots)) is .Err(.InvalidSlot)
+    }
+    assert std.json.decode<LightingPixel>(std.json.encode(pixel))? == pixel
 }

@@ -1,0 +1,5 @@
+namespace freemix.types
+
+/// A live page may suspend a class of interactions allowed at launch.
+@derive(Copy, Eq, Show, std.Json)
+pub enum BrowserDevice { Keyboard, Mouse }

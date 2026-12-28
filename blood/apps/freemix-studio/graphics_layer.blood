@@ -70,7 +70,7 @@ priv layer GraphicsPortLive(jobs: std.sync.Channel<OverlayBoardJob>, frames: std
 /// is the operator's control session of the same daemon as `opts.url`; `file`
 /// keeps the workspaces. Call on the main thread. The worker has ended when
 /// this returns, also after an error.
-priv fn run_graphics_window(opts: StudioCliOptions, target: DeckTarget, file: Option<str>) -> Result<(), freemix.desktop.DesktopError>
+priv fn run_graphics_window(opts: StudioCliOptions, target: DeckTarget, file: Option<str>, spanish: bool) -> Result<(), freemix.desktop.DesktopError>
     needs { freemix.desktop.AppKit, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     if !(std.os.target() is .MacOs) { return .Err(.Unsupported) }
     let nonce = std.Uuid.v4() catch { _ => return .Err(.WindowUnavailable) }
@@ -79,7 +79,7 @@ priv fn run_graphics_window(opts: StudioCliOptions, target: DeckTarget, file: Op
     let result = scope {
         let work = fork { author_overlay_worker(target, nonce.text(), jobs, frames) }
         let ended = provide { GraphicsPortLive(jobs, frames) } {
-            try freemix.desktop.run(opts.url, opts.token, opts.width, opts.height, opts.devices, file)
+            try freemix.desktop.run(opts.url, opts.token, opts.width, opts.height, opts.devices, file, spanish)
         }
         // This is what ends the worker, so it comes before the join.
         jobs.close()

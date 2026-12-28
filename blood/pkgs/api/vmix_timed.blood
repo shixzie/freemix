@@ -11,7 +11,7 @@ priv const VMIX_FADE_STEP_MS: u64 = 40
 priv const VMIX_MOVE_STEP_MS: u64 = 33
 priv const VMIX_MAX_TIMED: u64 = 32
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum VmixTask {
     /// Levels are vMix volumes in millionths of a percent. `last` is the gain
     /// that the previous step set, by which another hand on the fader is seen.
@@ -21,6 +21,8 @@ pub enum VmixTask {
     StopDelay { input: freemix.protocol.WireInputId }
     /// Ends an event. `mark` is where it began, once the desk says so.
     MarkOut { mark: Option<u64> }
+    /// The original mapping and the next serial this listener may write.
+    Rows(VmixRows)
 }
 
 /// A layer on its way to the place of the other one.
@@ -32,7 +34,7 @@ pub struct VmixMoving {
     pub crop: Option<freemix.protocol.WireLayerCrop>
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct VmixTimed {
     pub task: VmixTask
     pub caller: freemix.ingress.CallerContext
@@ -51,13 +53,13 @@ pub struct VmixDelayMark {
 }
 
 /// How often the first step may come depends on the task.
-priv fn vmix_begin(mut presets: VmixPresets, job: VmixJob, task: VmixTask, lasts_ms: u64) {
-    let next_ms = if task is .Fade { .. } | .Layers { .. } { job.now_ms } else if task is .MarkOut { .. } { job.now_ms + 500 } else { job.now_ms + lasts_ms }
-    presets.timed.push(VmixTimed { task, caller: job.caller, begun_ms: job.now_ms, lasts_ms, next_ms })
+priv fn vmix_begin(mut presets: VmixPresets, job: VmixJob, move task: VmixTask, lasts_ms: u64) {
+    let next_ms = if task is .Fade { .. } | .Layers { .. } { job.now_ms } else if task is .MarkOut { .. } { job.now_ms.saturating_add(500) } else { job.now_ms.saturating_add(lasts_ms) }
+    presets.timed.push(VmixTimed { task: move task, caller: job.caller, begun_ms: job.now_ms, lasts_ms, next_ms })
 }
 
 priv fn vmix_timed_room(presets: VmixPresets) fails { ApiError } {
-    if presets.timed.len() >= VMIX_MAX_TIMED { fail vmix_unavailable("too many fades and moves are running") }
+    if presets.timed.len() >= VMIX_MAX_TIMED { fail vmix_unavailable("too many timed functions are running") }
 }
 
 /// Goes on with what is due. A step that is refused ends its task: the client
@@ -70,10 +72,10 @@ pub fn vmix_tick(mut presets: VmixPresets, now_ms: u64) needs { VmixHost } {
     let .Ok(snapshot) = (try freemix.ingress.Authority.snapshot()) else { return }
     let rows = std.mem.take(mut presets.timed)
     let number: u64 = 0
-    for row in rows {
+    for row in move rows {
         number += 1
         if now_ms < row.next_ms {
-            presets.timed.push(row)
+            presets.timed.push(move row)
             continue
         }
         let id = "vmix-timed-${now_ms}-${number}-${snapshot.revision}"
@@ -81,7 +83,7 @@ pub fn vmix_tick(mut presets: VmixPresets, now_ms: u64) needs { VmixHost } {
             call: VmixCall { function: "", op: .Undo, parameters: [] }, id, now_ms, revision: snapshot.revision }
         // An earlier step of this call has moved the show on.
         if number > 1 { if (try freemix.ingress.Authority.snapshot()) is .Ok(fresh) { job.revision = fresh.revision } }
-        if (try vmix_step(mut job, mut presets, row)) is .Ok(.Some(next)) { presets.timed.push(next) }
+        if (try vmix_step(mut job, mut presets, row)) is .Ok(.Some(next)) { presets.timed.push(move next) }
     }
 }
 
@@ -89,8 +91,14 @@ pub fn vmix_tick(mut presets: VmixPresets, now_ms: u64) needs { VmixHost } {
 priv fn vmix_step(mut job: VmixJob, mut presets: VmixPresets, row: VmixTimed) -> Option<VmixTimed> needs { VmixHost } fails { ApiError } {
     let gone = std.num.min(job.now_ms.saturating_sub(row.begun_ms), row.lasts_ms)
     let done = gone == row.lasts_ms
-    let next = row
+    let next = row.clone()
     match row.task {
+        .Rows(data) => {
+            let .Some(more) = vmix_next_data(mut job, data)? else { return .None }
+            next.task = .Rows(move more)
+            next.next_ms = job.now_ms.saturating_add(row.lasts_ms)
+            return .Some(move next)
+        }
         .Fade { input, bus, from, to, last } => {
             // Whoever moves the fader meanwhile has it.
             if last is .Some(ours) && vmix_fader(job, input, bus)? != ours { return .None }
@@ -129,7 +137,7 @@ priv fn vmix_step(mut job: VmixJob, mut presets: VmixPresets, row: VmixTimed) ->
             next.next_ms = std.num.min(job.now_ms + 500, row.begun_ms + row.lasts_ms)
         }
     }
-    if done { .None } else { .Some(next) }
+    if done { .None } else { .Some(move next) }
 }
 
 // ---- Volumes --------------------------------------------------------------------------

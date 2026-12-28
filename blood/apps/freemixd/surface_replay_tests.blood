@@ -27,6 +27,68 @@ priv fn sr_deck_a() -> freemix.automation.SurfaceDeckView needs { SurfaceReplay 
 
 priv fn sr_press(note: u8) needs { SuMidi } { SuMidi.play([0x90u8, note, 127, 0x90, note, 0]) }
 
+/// The recorded deck is cued. The MIDI reader, desk, authority and writer
+/// are real, with the disk stepped only when the test allows it to run.
+priv layer SrCued(input: u64): SurfaceReplay needs { SurfaceReplay } {
+    fn read_replay(events: bool) -> Option<freemix.automation.SurfaceReplayView> {
+        .Some(freemix.automation.SurfaceReplayView { a: .Some(freemix.automation.SurfaceDeckView { input, event: .Some(1) }) })
+    }
+    ..
+}
+
+test "replay surface: a fresh MIDI take survives a stalled disk without cutting to the next Preview" {
+    provide { SuWire, SuCables, std.sys.MemFs, std.sys.Random.Live, PeerClock, freemix.persistence.JournalLane.Live } {
+        let p = default_demo_project()?
+        p.inputs[2].kind = .Replay
+        let cfg = control_config_for(daemon_options("surface-take.freemix")?, p).with_checkpoint_cadence(0, 0)
+        let surface = SurfaceConfig { layout: .Some(freemix.automation.parse_surface_plan(SR_FILE)?), run: 9 }
+        provide { OscNet, freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.ControlCore.from_project(cfg, p)?
+            let _ = freemix.control.save_control_project(mut core)?
+            assert core.attach_replay([p.inputs[0].id])
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+                provide { SrCued(p.inputs[2].id.value), ControlSurface.Live(surface) } {
+                    let disk = freemix.persistence.JournalWriter.new()
+                    assert ControlSurface.open()? == 1
+                    let _ = DaemonMaintenance.tick(1, 33)
+                    ControlSurface.poll_once(33)
+                    let before = SurfaceShow.read_surface([])
+                    freemix.persistence.JournalLane.begin()
+                    assert (try freemix.ingress.Authority.submit(pdt_admin(), pdt_name("first"))) is .Err(.Pending)
+                    // The first press expires. The second is still fresh.
+                    for frame in [10u64, 24, 38, 44] {
+                        if frame == 10 || frame == 44 { sr_press(5) }
+                        let _ = DaemonMaintenance.tick(frame, frame * 33)
+                        ControlSurface.poll_once(frame * 33)
+                    }
+                    assert disk.turn()
+                    let _ = DaemonMaintenance.journal_turn(false)
+                    let _ = DaemonMaintenance.tick(45, 1_485)
+                    ControlSurface.poll_once(1_485)
+                    let waiting = SurfaceShow.read_surface([])
+                    assert waiting.revision == 1 && waiting.program == before.program && waiting.preview == before.preview
+                    assert ControlSurface.report().input.dropped == 1 && ControlSurface.report().input.refused == 0
+                    assert freemix.ingress.Authority.waiting().is_some()
+                    let select = bun_command("next", "next", .SelectPreview { input: freemix.protocol.WireInputId { value: p.inputs[3].id.value } })
+                    assert (try freemix.ingress.Authority.submit(pdt_admin(), select)) is .Err(.Pending)
+                    assert disk.turn()
+                    let _ = DaemonMaintenance.journal_turn(false)
+                    let on_air = SurfaceShow.read_surface([])
+                    assert on_air.revision == 2 && on_air.program == .Some(p.inputs[2].id) && on_air.preview == before.program
+                    assert disk.turn()
+                    let _ = DaemonMaintenance.journal_turn(false)
+                    let after = SurfaceShow.read_surface([])
+                    assert after.revision == 3 && after.program == on_air.program && after.preview == .Some(p.inputs[3].id)
+                    assert freemix.ingress.Authority.waiting().is_none()
+                    freemix.persistence.JournalLane.close()
+                    freemix.persistence.JournalLane.end()
+                    ControlSurface.close()
+                }
+            }
+        }
+    }
+}
+
 test "replay surface: a wheel jogs and shuttles the real deck without touching the project journal" {
     provide { NativeTestHost, std.tasks.PoolTasks, std.sys.Stdio.Capture, SuCables,
         freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
@@ -55,7 +117,7 @@ test "replay surface: a wheel jogs and shuttles the real deck without touching t
                 freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}) } {
                 let live = prepare_media(mut core, options)?
                 live.replay = .Some(move session)
-                provide { DetachedWorkers, InputQueue.Off, TimedImageQueue.Off, SessionFiles.Now, MediaDriver.Connected, DaemonControlLayer(core, move live) } {
+                provide { DetachedWorkers, InputQueue.Off, TimedImageQueue.Off, SessionFiles.Now, TestMediaDriver, DaemonControlLayer(core, move live) } {
                     provide { ControlSurface.Live(surface) } {
                         assert ControlSurface.open()? == 1
                         let trouble = scope {
@@ -136,6 +198,8 @@ priv fn sr_ride(journal: str, deck: freemix.types.InputId) -> str
         if ran { break }
     }
     if !ran { return "no shuttle" }
+    let stop = freemix.automation.SurfaceDeckMotion { device: 0, deck: .A, input: deck.value, operator: true, motion: .Shuttle { permille: 0 } }
+    if SurfaceReplay.move_deck("another show", stop) != .Refused { return "a stale release crossed shows" }
     SuMidi.play(b"\xB0\x0B\x40")
     for _ in 0..20 { sr_step(mut r) }
     let rest = sr_deck_a()

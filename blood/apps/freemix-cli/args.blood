@@ -33,11 +33,13 @@ priv fn parse_frames(text: str) -> u32 fails { CliUsageError } {
     value.to_u32()
 }
 
-/// The file after a font option. Another option in its place is a missing
-/// value; a file with such a name can be written as `./--name`.
-priv fn new_font_file(args: Vec<str>, at: u64, before: Option<str>) -> str fails { CliUsageError } {
+priv const NEWSROOM_VIDEO: str = "--newsroom has a fixed layout and cannot use --video"
+
+/// Another option in place of a value is a missing value. A file with
+/// such a name can be written as `./--name`.
+priv fn new_option(args: Vec<str>, at: u64, repeated: bool) -> str fails { CliUsageError } {
     let option = args[at].clone()
-    if before.is_some() { fail CliUsageError { message: "${option} is repeated" } }
+    if repeated { fail CliUsageError { message: "${option} is repeated" } }
     if at + 1 >= args.len() || args[at + 1].trim().is_empty() || args[at + 1].starts_with("--") {
         fail CliUsageError { message: "missing value for ${option}" }
     }
@@ -48,6 +50,7 @@ priv fn parse_new(args: Vec<str>) -> CliInvocation fails { CliUsageError } {
     let path = require_arg(args, 1u64, "project path")?
     let name = DEFAULT_SHOW_NAME
     let newsroom = false
+    let video: Option<freemix.types.VideoMode> = .None
     let font: Option<str> = .None
     let font_bold: Option<str> = .None
     let at = 2u64
@@ -66,11 +69,16 @@ priv fn parse_new(args: Vec<str>) -> CliInvocation fails { CliUsageError } {
             if newsroom { fail CliUsageError { message: "unexpected argument `${option}`" } }
             newsroom = true
             at += 1
+        } else if option == "--video" {
+            let value = new_option(args, at, video.is_some())?
+            video = freemix.model.parse_starter_video(value)
+            if video.is_none() { fail CliUsageError { message: freemix.model.STARTER_VIDEO_USAGE } }
+            at += 2
         } else if option == "--font" {
-            font = .Some(new_font_file(args, at, font)?)
+            font = .Some(new_option(args, at, font.is_some())?)
             at += 2
         } else if option == "--font-bold" {
-            font_bold = .Some(new_font_file(args, at, font_bold)?)
+            font_bold = .Some(new_option(args, at, font_bold.is_some())?)
             at += 2
         } else {
             fail CliUsageError { message: "unknown option `${option}`" }
@@ -78,7 +86,8 @@ priv fn parse_new(args: Vec<str>) -> CliInvocation fails { CliUsageError } {
     }
     if font_bold.is_some() && font.is_none() { fail CliUsageError { message: "--font-bold needs --font" } }
     if font.is_some() && !newsroom { fail CliUsageError { message: "--font needs --newsroom" } }
-    CliInvocation.New { path, name, newsroom, font, font_bold }
+    if newsroom && video.is_some() { fail CliUsageError { message: NEWSROOM_VIDEO } }
+    CliInvocation.New { path, name, newsroom, font, font_bold, video }
 }
 
 priv fn parse_status(args: Vec<str>) -> CliInvocation fails { CliUsageError } {
@@ -231,6 +240,7 @@ pub fn help_text() -> str {
     out.push("FreeMix deterministic CLI (pure Blood)\n\n")
     out.push("Usage:\n")
     out.push("  freemix-cli new <show.freemix> [--name <name>]\n")
+    out.push("  freemix-cli new <show.freemix> --video WIDTHxHEIGHT@NUM/DEN [--name <name>]\n")
     out.push("  freemix-cli new <show.freemix> --newsroom [--name <name>] [--font FILE [--font-bold FILE]]\n")
     out.push("  freemix-cli status <show.freemix> [--json]\n")
     out.push("  freemix-cli preview <show.freemix> <input-id|input-name>\n")
@@ -282,6 +292,7 @@ pub fn help_text() -> str {
     out.push("  Without --lang it is taken from LC_ALL, LC_MESSAGES or LANG. JSON and agent answers are always the same.\n\n")
     out.push("Examples:\n")
     out.push("  freemix-cli new studio.freemix --name \"Studio Show\"\n")
+    out.push("  freemix-cli new portrait.freemix --video 1080x1920@60000/1001\n")
     out.push("  freemix-cli preview studio.freemix 2\n")
     out.push("  freemix-cli cut studio.freemix\n")
     out.push("  freemix-cli fade studio.freemix 30\n")
@@ -289,6 +300,7 @@ pub fn help_text() -> str {
     out.push("  freemix-cli demo demo.freemix program.ppm\n")
     out.push(install_help())
     out.push("  freemix-cli ${MOVIE_EXPORT_USAGE}\n")
+    out.push("  freemix-cli ${HAP_IMPORT_USAGE}\n")
     out.push(support_help())
     out.push(stream_services_help())
     out.push(AGENT_HELP)

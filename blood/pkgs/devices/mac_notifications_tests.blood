@@ -1,0 +1,25 @@
+namespace freemix.devices
+
+test "mac notifications: only a bundle can ask and only an outstanding request can transition" {
+    assert !notify_bundle("/usr/bin/freemix-studio", "org.example.studio")
+    assert !notify_bundle("/Applications/Studio.app", "")
+    assert notify_bundle("/Applications/Studio.app", "org.example.studio")
+    assert notify_answer(.Off, 1) == .Off && notify_answer(.Denied, 1) == .Denied
+    assert notify_answer(.Asking, 0) == .Asking && notify_answer(.Asking, 1) == .Ready
+    assert notify_answer(.Asking, 2) == .Denied && notify_answer(.Asking, -1) == .Failed
+    assert notify_answer(.Sending, 2) == .Failed && notify_answer(.Sending, 1) == .Ready
+    assert notify_answer(.Sending, 0) == .Sending && notify_answer(.Sending, -9) == .Failed
+}
+
+test "mac notifications: inert by default and the native layer polls idle without contacting the OS" {
+    provide { Notifications.Off } {
+        assert Notifications.ask() == .Unsupported && Notifications.poll() == .Unsupported
+        assert Notifications.post("test", "test") == .Unsupported
+    }
+    provide { std.Unsafe } { provide { KitSys, ProducerSys } { provide { Notifications.Mac } {
+        assert Notifications.poll() == .Off
+        if !(std.os.target() is .MacOs) {
+            assert Notifications.ask() == .Unsupported && Notifications.post("test", "test") == .Unsupported
+        }
+    } } }
+}

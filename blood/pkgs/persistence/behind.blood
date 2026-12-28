@@ -18,6 +18,7 @@ pub enum JournalJob {
     Save { root: str, project: freemix.model.Project }
     Recover { root: str }
     SyncManifest { root: str }
+    Check { root: str, flush: bool, candidate: Option<str> }
 }
 
 pub enum JournalYield {
@@ -25,11 +26,12 @@ pub enum JournalYield {
     Ran(ProjectRun)
     Compacted(CompactionReport)
     Recovered(RecoveredState)
+    Checked { project: freemix.model.Project, digest: str, revision: u64, sequence: u64 }
     Finished
 }
 
 @derive(Copy, Eq, Show)
-pub enum JournalKind { Append, Checkpoint, Publish, Other }
+pub enum JournalKind { Append, Checkpoint, Publish, Check, Other }
 
 pub struct JournalDone {
     pub kind: JournalKind
@@ -116,6 +118,7 @@ priv fn job_kind(job: JournalJob) -> JournalKind {
         .Project { .. } | .Projects { .. } | .Outcome { .. } => .Append,
         .Checkpoint { .. } => .Checkpoint,
         .Publish { .. } => .Publish,
+        .Check { .. } => .Check,
         .Save { .. } | .Recover { .. } | .SyncManifest { .. } => .Other,
     }
 }
@@ -145,6 +148,18 @@ priv fn do_job(mut memory: WriterMemory, job: JournalJob) -> JournalYield needs 
         .SyncManifest { root } => {
             sync_manifest_directory(root)?
             .Finished
+        },
+        .Check { root, flush, candidate } => {
+            if flush { sync_manifest_directory(root)? }
+            let .Some(doubtful) = candidate else { return .Finished }
+            let disk = recover_next(mut memory, root)?
+            // recover_next has just encoded this exact head. Reuse its
+            // digest instead of serializing the whole show a second time.
+            let digest = if memory.last is .Some(last) { last.digest.clone() } else { project_digest(disk.project)? }
+            // A failed rename may have reached the directory without
+            // being durable. Never confirm that base before the flush.
+            if !flush && digest == doubtful { sync_manifest_directory(root)? }
+            .Checked { project: move disk.project, digest, revision: disk.last_revision, sequence: disk.head_sequence }
         },
     }
 }
@@ -186,16 +201,22 @@ priv fn next_answer(mut desk: LaneDesk, wait_ns: i64) -> Option<JournalDone> nee
     }
 }
 
+/// One ordered list of outstanding jobs, including background checks.
+priv fn dispatch_job(mut desk: LaneDesk, move job: JournalJob) -> Option<JournalJob> needs { JournalLane } {
+    let kind = job_kind(job)
+    if JournalLane.give(move job) is .Some(back) { return .Some(move back) }
+    desk.memory = WriterMemory {}
+    desk.given.push(kind)
+    .None
+}
+
 /// Gives the job to the writer and waits for it: to the end if `patient`, else for what is left of the frame's time.
 priv fn turn(mut desk: LaneDesk, move job: JournalJob, patient: bool) -> JournalYield
     needs { JournalLane, std.sys.Fs, std.sys.Clock } fails { PersistenceError } {
-    let kind = job_kind(job)
-    if JournalLane.give(move job) is .Some(back) {
+    if dispatch_job(mut desk, move job) is .Some(back) {
         while next_answer(mut desk, std.i64.MAX) is .Some(item) { desk.early.push(move item) }
         return do_job(mut desk.memory, back)?
     }
-    desk.memory = WriterMemory {}
-    desk.given.push(kind)
     loop {
         let from = std.sys.Clock.now()
         let found = next_answer(mut desk, if patient { std.i64.MAX } else { desk.budget_ns - desk.spent_ns })
@@ -245,6 +266,11 @@ pub layer ProjectPersistence.Behind: ProjectPersistence needs { JournalLane, std
         let found = lane.with { mut desk => turn(mut desk, .Recover { root: root.clone() }, true)? }
         let .Recovered(state) = found else { fail PersistenceError.InvalidRecord { detail: "the journal's writer answered another job" } }
         state.clone()
+    }
+    fn defer_check(root: str, flush: bool, candidate: Option<str>) -> bool {
+        lane.with { mut desk =>
+            dispatch_job(mut desk, .Check { root: root.clone(), flush, candidate: candidate.clone() }).is_none()
+        }
     }
     fn publish_idle(checkpoint: IdleCheckpoint) fails { PersistenceError } {
         lane.with { mut desk => { let _ = turn(mut desk, .Publish { stage: checkpoint.clone() }, false)? } }

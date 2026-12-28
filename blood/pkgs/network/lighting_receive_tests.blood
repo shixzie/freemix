@@ -1,0 +1,83 @@
+namespace freemix.network
+
+priv fn received_art(seq: u8, coarse: u8, fine: u8) -> LightingPacket {
+    .Art(ArtDmx { physical: 1, sequence: seq, levels: DmxLevels { universe: 1, slots: [coarse, fine] } })
+}
+
+priv fn received_sacn(cid: u8, seq: u8, priority: u8, value: u8) -> LightingPacket {
+    let p = lighting_sample()
+    p.cid[0] = cid
+    p.sequence = seq
+    p.priority = priority
+    p.levels = DmxLevels { universe: 1, slots: [value] }
+    .Sacn(p)
+}
+
+test "vj lighting: unicast protocol and universe reject duplicate slots and invalid grants" {
+    assert LightingProtocol.ArtNet.accepts(32_768, 512) && !LightingProtocol.ArtNet.accepts(32_769)
+    assert !LightingProtocol.ArtNet.accepts(1, 3) && LightingProtocol.Sacn.accepts(63_999, 3)
+    assert LightingProtocol.ArtNet.next_sequence(255) == 1 && LightingProtocol.Sacn.next_sequence(255) == 0
+    for channel in [LightingChannel {}, LightingChannel { coarse: .Some(0) }, LightingChannel { coarse: .Some(1), learn: true },
+        LightingChannel { learn: true, fine: .Some(513) }, LightingChannel { coarse: .Some(1), fine: .Some(1) }] {
+        assert (try LightingReceiver.new(.ArtNet, 1, [channel])).is_err()
+    }
+    let fixed = LightingChannel { coarse: .Some(1) }
+    assert (try LightingReceiver.new(.Sacn, 1, [fixed, fixed])).is_err()
+    assert (try LightingReceiver.new(.ArtNet, 1, [fixed, LightingChannel { learn: true }])).is_err()
+    assert (try LightingReceiver.new(.ArtNet, 0, [fixed])).is_err()
+    let bytes = lighting_sample().encode()?
+    assert (try LightingProtocol.ArtNet.parse(bytes.view_of())).is_err()
+    assert LightingProtocol.Sacn.parse(bytes.view_of())?.universe() == 0x1234
+}
+
+test "vj lighting: one action per control turn and a fresh baseline after ArtDmx loss" {
+    let r = LightingReceiver.new(.ArtNet, 1, [LightingChannel { coarse: .Some(1) }])?
+    assert r.offer(received_art(254, 0, 0), 1) && r.poll(1).is_empty()
+    assert r.offer(received_art(255, 50, 0), 2) && r.offer(received_art(1, 99, 0), 3)
+    assert !r.offer(received_art(1, 101, 0), 4) && !r.offer(received_art(255, 102, 0), 5)
+    assert !r.offer(received_sacn(1, 1, 200, 255), 6)
+    assert r.poll(50) == [LightingEvent.Change { index: 0, previous: 0, value: 99, top: 255 }].to_vec()
+    assert r.poll(100).is_empty()
+    assert r.offer(received_art(1, 255, 0), 2_503) && r.poll(2_503).is_empty()
+    assert !r.offer(received_art(2, 0, 0), 2_502)
+    assert r.offer(received_art(2, 0, 0), 2_504)
+    assert r.poll(2_505) == [LightingEvent.Change { index: 0, previous: 255, value: 0, top: 255 }].to_vec()
+}
+
+test "vj lighting: blackout passes only a fresh complete low channel" {
+    let r = LightingReceiver.new(.ArtNet, 1, [LightingChannel { coarse: .Some(1), fine: .Some(2) }])?
+    assert !r.released(0)
+    assert r.offer(received_art(1, 127, 255), 0) && r.poll(0).is_empty()
+    assert r.released(0) && !r.released(1)
+    assert r.offer(received_art(2, 128, 0), 1) && r.poll(1).len() == 1 && !r.released(0)
+    assert r.offer(received_art(3, 0, 0), 2) && r.poll(2).len() == 1 && r.released(0)
+    assert r.poll(2 + DMX_SOURCE_LOSS_MS).is_empty() && !r.released(0)
+}
+
+test "vj lighting: sACN priority handoff and return cannot manufacture button edges" {
+    let r = LightingReceiver.new(.Sacn, 1, [LightingChannel { coarse: .Some(1) }])?
+    assert r.offer(received_sacn(1, 1, 100, 0), 1) && r.poll(1).is_empty()
+    assert r.offer(received_sacn(2, 1, 110, 255), 2) && r.poll(2).is_empty()
+    assert r.offer(received_sacn(2, 2, 110, 0), 3)
+    assert r.poll(4) == [LightingEvent.Change { index: 0, previous: 255, value: 0, top: 255 }].to_vec()
+    assert r.offer(received_sacn(1, 2, 100, 255), 2_000)
+    assert !r.offer(received_sacn(2, 2, 110, 255), 2_501)
+    assert r.poll(2_502).is_empty() && r.poll(2_503).is_empty()
+    assert r.offer(received_sacn(1, 3, 100, 127), 2_504)
+    assert r.poll(2_505) == [LightingEvent.Change { index: 0, previous: 255, value: 127, top: 255 }].to_vec()
+}
+
+test "vj lighting: a learn gesture consumes the coarse and fine turns without firing the bound action" {
+    let r = LightingReceiver.new(.ArtNet, 1, [LightingChannel { learn: true, fine: .Some(2) }])?
+    assert r.offer(received_art(1, 0, 0), 1) && r.poll(1).is_empty()
+    assert r.offer(received_art(2, 255, 0), 2) && r.poll(2).is_empty()
+    assert r.offer(received_art(3, 255, 1), 3)
+    assert r.poll(3) == [LightingEvent.Learned { index: 0, coarse: 1 }].to_vec()
+    assert r.offer(received_art(4, 128, 31), 4)
+    assert r.poll(4) == [LightingEvent.Change { index: 0, previous: 65_281, value: 32_799, top: 65_535 }].to_vec()
+    let bad = LightingReceiver.new(.ArtNet, 1, [LightingChannel { learn: true }])?
+    assert bad.offer(received_art(1, 0, 0), 1) && bad.poll(1).is_empty()
+    assert bad.offer(received_art(2, 1, 2), 2)
+    assert bad.poll(2) == [LightingEvent.Ambiguous { index: 0 }].to_vec()
+    assert bad.offer(received_art(3, 2, 2), 3) && bad.poll(3).is_empty()
+}

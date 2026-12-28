@@ -22,10 +22,13 @@ priv struct Script {
     out: Vec<u8> = []
     sound: Vec<u8> = []
     reads: u64 = 0
+    running: bool = false
+    aborted: bool = false
 }
 
 priv service ScriptLog {
     fn launched() -> Vec<freemix.process.ProcSpec>
+    fn aborted(id: u64) -> bool
 }
 
 /// The number in a clip called "file:<channels>.<extension>".
@@ -43,6 +46,7 @@ priv fn clip_channels(args: Vec<str>) -> u64 {
 /// 2x2 pictures.
 priv fn script(spec: freemix.process.ProcSpec) -> Script {
     let result = Script { spec: spec.clone() }
+    if spec.args.contains(hap_fd(0)) { return hap_script(spec) }
     let channels = clip_channels(spec.args)
     let video = spec.args.any { a => a.ends_with(".mkv") }
     if spec.program == "ffprobe" {
@@ -66,6 +70,7 @@ priv fn script(spec: freemix.process.ProcSpec) -> Script {
 priv layer ScriptedPipes: freemix.process.Processes, ScriptLog {
     let children: std.sync.Mutex<Vec<Script>> = std.sync.Mutex.new([])
     fn launched() -> Vec<freemix.process.ProcSpec> { children.with { list => list.map { c => c.spec.clone() } } }
+    fn aborted(id: u64) -> bool { children.with { list => list[id - 1].aborted } }
     fn start(spec: freemix.process.ProcSpec) -> u64 {
         let child = script(spec)
         children.with { mut list =>
@@ -95,13 +100,15 @@ priv layer ScriptedPipes: freemix.process.Processes, ScriptLog {
         if bytes.is_empty() { .Closed } else { .Moved { bytes: bytes.len() } }
     }
     fn poll_once(id: u64) -> freemix.process.ProcStatus {
-        freemix.process.ProcStatus { id, pid: 1, phase: .Exited { exit: .Code { code: 0 } },
+        let active = children.with { list => list[id - 1].running && !list[id - 1].out.is_empty() }
+        let phase = if active { freemix.process.ProcPhase.Running } else { freemix.process.ProcPhase.Exited { exit: .Code { code: 0 } } }
+        freemix.process.ProcStatus { id, pid: 1, phase,
             stdin_open: false, stdout_open: true, extra_open: true, stderr_bytes: 0 }
     }
     fn close(id: u64, port: freemix.process.ProcPort) {}
     fn stop(id: u64, policy: freemix.process.StopPolicy) {}
     fn release(id: u64) {}
-    fn abort(id: u64) {}
+    fn abort(id: u64) { children.with { mut list => list[id - 1].aborted = true } }
     fn wait(id: u64, writes: bool, timeout_ms: u64) -> freemix.process.ProcReady { freemix.process.ProcReady {} }
     fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer { .Closed }
     fn stderr(id: u64) -> freemix.process.StderrTail { freemix.process.StderrTail { bytes: [], dropped: 0 } }

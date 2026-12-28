@@ -73,12 +73,8 @@ priv fn CueClockRetries.set_list(mut retries: CueClockRetries, list: u64, wait: 
 
 priv fn cue_clock_due(show: freemix.engine.ShowState, list: u64) -> Option<u64> {
     let .Some(at) = show.cue_list_index(list) else { return .None }
-    let row = show.cues[at]
-    if row.unavailable.is_some() { return .None }
-    let due: Option<u64> = .None
-    if row.state.pending is .Some(p) { due = .Some(p.due_frame) }
-    if row.state.armed is .Some(a) { due = .Some(std.num.min(a.due_frame, due ?? a.due_frame)) }
-    due
+    let .Some((frame, _)) = show.cues[at].next_due() else { return .None }
+    .Some(frame)
 }
 
 priv fn cue_over_budget(fields: Vec<freemix.protocol.FieldIssue>) -> bool {

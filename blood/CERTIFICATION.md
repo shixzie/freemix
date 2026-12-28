@@ -8,6 +8,8 @@ Contents: 0 How to work. Sittings 1 to 12. Index of all 106 rows. Contradictions
 
 Sittings: [1 Mac](#sitting-1-a-mac-with-studio), [2 Phones and Safari](#sitting-2-real-phones-and-safari), [3 Capture hardware](#sitting-3-capture-hardware), [4 Control surfaces](#sitting-4-control-surfaces), [5 Sound](#sitting-5-real-sound-devices-and-headsets), [6 Displays](#sitting-6-displays-monitors-hdr-projectors), [7 Network](#sitting-7-a-real-network), [8 Third parties](#sitting-8-third-party-products-and-accounts), [9 Languages](#sitting-9-languages), [10 Windows](#sitting-10-windows), [11 Security](#sitting-11-security-review), [12 Storage and soaks](#sitting-12-storage-power-loss-and-long-soaks).
 
+[Live visual extensions](#live-visual-extensions) have a separate checklist for VJ-001 through VJ-011.
+
 ## 0. How to work
 
 ### 0.1 Words used for evidence
@@ -91,7 +93,13 @@ Start it in the root of the repository; in `blood/` the last option is `--locale
 
 Do not write a person's name, an address or an account into the evidence.
 
-### 0.6 Known faults that would spoil a judgement
+### 0.6 Engineering runs
+
+The [working-tree test record](TEST-RUNS.md) gives the environment,
+measurements, reproductions and open failures for the current development
+pass. Use it to plan a sitting. It does not sign off a device or a release.
+
+### 0.7 Known faults that would spoil a judgement
 
 - **Replay at 100 % repeated and skipped pictures** in `828aee5d`. The ledger now records 108 exact plays at 50, 100 and 200 % (`replay_speed.sh`, three passes on an optimised daemon). Judge replay motion with an optimised build only.
 - **An RTMPS or HTTPS input given by IP address, through an FFmpeg built with OpenSSL,** is not checked against its certificate. Use names.
@@ -164,8 +172,8 @@ This opens the Outputs window. Each page is in the menu **Outputs**. Its own com
 4. *Keyboard.* Turn on full keyboard access. Tab goes through all controls in reading order. The focus is always visible. No control traps it.
 5. *VoiceOver.* Every button and field has a name, a value and, when it is off, the reason, in the language of Studio.
 6. *Hover.* Every control says what it does, its key, and why it is off.
-7. *Spanish.* Choose Español in Help, repeat 2, 5 and 6. At the last count 148 of 7,325 texts of Studio had no Spanish; write down each English text you still see.
-8. *Right to left.* Studio's own windows are not in `ar.po`, so its texts stay English. Start with `--lang ar --locale-dir blood/locale` and check only that the page is mirrored or stays usable. **Do not claim an Arabic Studio.**
+7. *Spanish.* Choose Español in Help, repeat 2, 5 and 6. All 8,211 Studio entries in the 27 December export have Spanish text. Record any English that still appears, including in tooltips and disabled controls.
+8. *Right to left.* Start with `--lang ar --locale-dir blood/locale`. The Arabic draft covers 6,573 of 8,211 Studio entries. Check layout, reading order, untranslated English fallbacks, and mixed-direction names and measurements. Record omissions for review.
 9. *Loss.* Stop the daemon with Control-C while the page is open. The page must say that it is not connected, and must not show old values as live. Start the daemon again; the page returns.
 
 A picture of each page without a window is made with the option and `-snapshot`, for example `freemix-studio --control 127.0.0.1:8871 --grades-snapshot grades.png`. That is a help for comparing. It does not replace looking at the window.
@@ -222,7 +230,7 @@ Other windows:
 | Project picker | `freemix-studio --projects`, or double-click the app | New, open, open recent, a project whose media is missing, relink. (RC-012) |
 | Switcher | `freemix-studio --window --url http://127.0.0.1:8870` | Program and Preview monitors move. 1-8 preview, Space cuts, F fades, T style, D speed, B black, Shift+1-8 overlays, Shift+R record, Shift+S twice streams, Command-D devices. |
 | Multiview | `freemix-studio --multiview --control 127.0.0.1:8871` | Click an input for Preview; edit both grids; clocks and tally. |
-| Replay | `freemix-studio --replay --control 127.0.0.1:8871` | Marks, both players, playlists, reels, exports. See 0.6. |
+| Replay | `freemix-studio --replay --control 127.0.0.1:8871` | Marks, both players, playlists, reels, exports. See 0.7. |
 | Display and clip settings, producer panel | they open from the pages and windows above | Same checks. Which control opens each: not found in the notes; write it down. |
 | Supervised show | `freemix-studio --project "$PWD/show.freemix" --outputs` | Force-quit Studio. The show goes on. Start the same command: Studio takes control again. |
 
@@ -372,12 +380,36 @@ Rows: IN-008, IN-020, SW-009, GX-002, GX-011 (Metal output).
 
 **Already proven.** On 26 December 2026, Apple M5, macOS 27.3 arm64, Blood 0.0.23, all ten `pkgs/metal` tests passed natively. They include GPU/CPU pixel comparisons, scene placement, upload reuse and memory release. One 60-frame 1080p test averaged 1,342 µs per frame including two uploads and readback (529 µs GPU time). This measures the compositor alone. The full show and Linux comparison below remain open.
 
+On 27 December (UTC), the working tree based on `b8d67bc14` passed 11 native Metal tests on the same M5. The CPU and GPU agreed byte for byte on 160 generated scene plans and another 16 bilinear cases covering masks, crop edges and all four blend modes. The 60-frame test averaged 1,196 µs including transfers and 379 µs on the GPU.
+
+A separate M5 run on 27 December compared the linear RGBA32F light wrap and over operation with CPU rows at 31×17. Six reaches and three gains covered bright and negative light, transparency and border clamps. Absolute differences were at most 0.000006 for RGB and 0.0000002 for alpha. The test asserted those bounds. Three pooled buffers served 18 composites, and trimming released them. Disabled, invalid and truncated requests left host output untouched. This small-frame check gives no 2160p timing verdict.
+
+For 8-bit layers, 60 key and effects plans agreed byte for byte with
+the CPU on M5. Three shapes including a single row and column, four
+keys and five combinations of clipping, edge refinement, despill and
+effects reused two buffers. A separate test took a 512×512 crop through
+a spatial key and two effects with one upload. Disabling Metal produced
+the same bytes. Where a polygon must cut between key and effects, the
+renderer kept that order. Check sustained 1080p30 output with moving
+hair, glass and shadows on the actual camera in sitting 3.4.
+
+The shared recording conversion also kept at least 860 of 877 levels
+in synthetic SDR, PQ and HLG P210 ramps. Require the same limit on
+decoded ISO and saved delay files using `deep_islands.sh` with the
+[10-bit options](apps/freemixd/VIDEO.md). The ramp at the encoder input
+does not measure compression or the speed of live recording.
+
+The same M5 passed twelve linear Fly and CrossZoom comparisons at 37×19. CPU and Metal use the same horizontal and vertical sample indices and interpolation weights. The tests require absolute differences of at most 0.000004 in RGB and 0.0000003 in alpha, including transparency and light above white. Four pooled buffers were sufficient. A separate live-renderer check required agreement within 0.000001, verified fallback without Metal and kept turns on CPU rows. These are correctness checks at small sizes.
+
+The live renderer's `generated sources:` tests compared seven changing frames of colour and bars and twelve frames of a still against the CPU. The Metal counters recorded zero source uploads for the generators and two for the still, one on first use and one after a one-byte edit. The check uses the renderer's own upload counter. A full show with recording and an Instruments trace are still outstanding.
+
 From `blood/`, with a private store, run:
 
 ```sh
 DB=$(mktemp -d)
 blood check --db "$DB/store" pkgs/metal pkgs/desktop
 blood test --db "$DB/store" pkgs/metal --engine native --show-output
+blood test --db "$DB/store" pkgs/live_video --engine native -k 'generated sources:' -k 'fast renders' -k 'GPU linear moves:'
 blood test --db "$DB/store" pkgs/desktop --engine native -k AppKit
 ```
 
@@ -461,7 +493,13 @@ BT.709 MOV files.
 
 Rows: IN-001, IN-011, IN-012 (Mac as a node), AU-011.
 
-**Already proven.** Stand-in: scripted helpers in the daemon tests (`capture: helper permission, split reads, audio, signal loss, retry and shutdown follow the granted IDs`). Linux screens with real servers: `x11_capture.sh`, `pipewire_portal.sh` with a scripted portal, `portal_gnome.sh` and `portal_wlroots.sh` with real desktops, both passed on 24 December. The Mac code is only type-checked.
+**Already proven.** Stand-in: scripted helpers in the daemon tests (`capture: helper permission, split reads, audio, signal loss, retry and shutdown follow the granted IDs`). Linux screens with real servers: `x11_capture.sh`, `pipewire_portal.sh` with a scripted portal, `portal_gnome.sh` and `portal_wlroots.sh` with real desktops, both passed on 24 December. On the M5 a native ScreenCaptureKit probe followed a single window owned by its own process, with sound and cursor off. The Mac camera, other applications, desktop and audio checks remain open.
+
+**Single-window check.** On an active macOS 14.4 or newer desktop, run `freemix-screen-probe own-window`. This shows a small test card. Require Green and Blue at 192×96 on one generation, a fitted square at 96×96 on a newer generation and a 48×24 crop from a fresh stream. Closing the card must yield no further image or restart, then `TargetGone { returns: false }` for at least another 550 ms. Hidden is insufficient. The check must not request desktop permission. To test directly from `blood/`, run the following in a private store and require all five state lines.
+
+```sh
+FM_TEST_OWN_WINDOW=1 blood test --db "$DB/store" --engine native --timeout 38 --show-output apps/freemix-screen-probe -k 'own window: live card'
+```
 
 **Need.** A USB camera, its microphone, a second window with moving content. A fresh account for the first question.
 
@@ -510,7 +548,7 @@ Do sittings 4 and 5 on the Mac as well. What differs:
 
 Row: IN-013.
 
-**Already proven.** With Chromium on Linux: `browser_input.sh`, a click on Program in a median of 169 to 182 ms, a killed page back in 1.4 s. The WebKit helper is only type-checked. `capture_node_smoke.sh` proves that it refuses to start elsewhere.
+**Already proven.** With Chromium on Linux: `browser_input.sh`, a click on Program in a median of 169 to 182 ms, a killed page back in 1.4 s. On 27 December the Mac WebKit engine drew a 128×64 in-memory page with transparent margins. A click changed red to green. A CSS change and 150% zoom produced a larger blue rectangle with transparent margins. This runs the native view, callbacks, input and snapshots with an empty host list. The daemon, proxy and real page checks below remain open. `capture_node_smoke.sh` covers refusal elsewhere.
 
 **Need.** macOS 14 or later, one page of your own with transparency, a video and a text field, and one public page.
 
@@ -532,19 +570,50 @@ Row: IN-013.
 6. Open a public page for one hour.
 7. Watch DNS on the Mac, for example with `sudo tcpdump -n port 53`, while the page tries to load from a host that was never granted. Slot `f-apps` reports a fault in `1b3e4365`: the helper looked up names that were never granted. The fix must be in the build.
 
-**Pass.** Transparent parts are transparent on Program; clicks and typing arrive; no ungranted name is looked up; the page comes back by itself. The helper plays no sound and reaches no private network: that is stated, not a fault. **Script.** None on a Mac.
+**Pass.** Transparent parts are transparent on Program; clicks and typing arrive; no ungranted name is looked up; the page comes back by itself. The helper plays no sound and reaches no private network: that is stated, not a fault. **Offline check.** From `blood/`, run `blood test --db "$DB/store" --engine native --show-output apps/freemix-capture-node -k 'webkit card:'` on the Mac. Require the line `WebKit card ok`.
 
-## 1.8 VideoToolbox, notifications, support
+## 1.8 Recording, VideoToolbox, notifications and support
 
-Rows: OR-001 (hardware encoder), RC-015.
+Rows: OR-001, OR-002, RC-015.
+
+**Two independent editing recorders.** The [example](README.md#recording-for-editing)
+uses FFV1 and DNxHR HQ. Repeat with MPEG-2 4:2:2 in each slot. Verify
+the pair on separate volumes and again on a
+shared volume. Set different overlays, audio maps and sizes. Check reported
+free time before and after starting the second slot. Rotate the files with
+continuous counter pictures and a click at each second. Stop and restart
+one slot between two pictures. The other slot must stay continuous. Compare
+the per-file counts to the decoded files. Match each counted gap to its
+slot and take in Studio. Check the four-hour and power-loss trials in
+sitting 12. Require limited BT.709, 4:2:2, PCM24 and the requested
+profile in both players.
+
+On M5 the three profiles passed rotation at 320×180 and 30 fps. Each
+file started with a keyframe at timestamp zero and a click at sample
+4,800. MPEG-2 also passed at 30000/1001 with 48,048 and 9,609 samples
+per channel in the first and second files. A separate FFV1 and DNxHR HQ
+experiment cut 18-frame files before and during the last cluster. The
+first 17 pictures retained their pixels and timestamps. Actual power
+loss and sustained storage pressure remain open.
+
+**Hardware and operator checks**
 
 1. Start with `--videotoolbox`, record ten minutes, play the file, run `ffprobe` on it. Watch the CPU load against a run without it.
 2. Start five streams and two recorders with it. Write down at which number an encoder is refused and what the daemon says.
-3. **macOS notifications do not exist yet** (no code was found). An alert is seen only on the page, in `$R alerts`, on the web page and through the webhook. This part of RC-015 is engineering work.
+3. Open the packaged Studio app on a Mac. Launch and reconnect must never prompt for notifications. On page 34 choose **Enable Mac notifications**. Check refusal and cancellation first. After a grant, start a new alert, then repeat with page 34 closed and Studio still running. Confirm that the OS shows the right language and severity. Reconnecting, acknowledging, resolving or silencing a firing must not replay it. During a burst check for at most one new notice every three seconds. Disable notices and check the next firing still appears in Studio.
 4. Raise an alert with `$R alerts test`; read it on page 34; acknowledge it; restart; the changed rule is still there if `--alerts FILE` was given.
 5. Help, Save Support Bundle. Search the file for your tokens and passwords. None may be found.
 
-**Pass.** As written. RC-015 also asks for GPU counters and the encoder inventory; no reader for them exists. **Script.** `stats_daemon.sh` proves rules, webhook and bundle on Linux.
+**Pass.** Compare each available counter with the operating system over
+the same time interval. On Linux `gpu.busy` reports the busiest DRM card
+exposing `gpu_busy_percent`. Check the hardware job count with two encoders,
+during segment overlap and while stopping. Jobs still waiting on a disk
+after their encoder exited must leave the count. A missing sensor and an
+unknown device-wide session limit must stay unavailable. macOS hardware
+readings still need independent evidence.
+
+**Script.** `stats_daemon.sh` covers the Linux rules, webhook and bundle.
+Its GPU and hardware job expectations need a run with the current daemon.
 
 ## 1.9 Signing, notarising, installing
 
@@ -586,7 +655,7 @@ On an M5 Mac, `package.py app` populated a fixture with the real AV worker and s
 
 Row: RC-005. Run `sh tools/e2e/hui_reference.sh` in `blood/`. It needs a Mac, Swift 6 and the network. It builds swift-midi-controlsurfaces and compares both transcripts of `surface_hui_tests.blood`.
 
-**Pass.** It prints `PASS what the surface sends` and `PASS what the surface shows`. **Already proven.** FreeMix's own tests against the same transcripts; no note says that this script has passed. It does not replace a real HUI desk (sitting 4).
+**Pass.** It prints `PASS what the surface sends` and `PASS what the surface shows`. On 27 December 2026 (UTC), both checks passed on the M5 with macOS 27.3 arm64 and Swift 6.4, using the pinned reference packages and the transcripts at `b8d67bc14`. The reference produced all 13 actions and read the expected feedback, including faders, meters, display and transport. A physical HUI desk remains to be tested in sitting 4.
 
 ---
 
@@ -853,6 +922,15 @@ Rows: IN-001, IN-002, IN-025, IN-026.
 
 **Already proven.** `uvc_kernel.sh`: the adapter with a real Linux kernel's drivers in an emulated machine, `vivid` and `uvcvideo` with a USB camera made of software. `adapter_daemon.sh`: the real daemon with the adapter and pictures from a pipe. Both passed on 24 December. No physical camera.
 
+**10-bit capture (SW-009).** The [P010 option](apps/freemixd/VIDEO.md#capturing-native-10-bit-video)
+needs a connector that lists the exact format and mode. No bundled
+adapter offers it. With a suitable source, feed a limited-range neutral
+ramp plus separate Cb and Cr steps. Compare the source words with the
+linear input and a 10-bit ISO. Test the same input on the 8-bit path.
+Remove the cable, change the advertised format, then reconnect. An old
+picture must clear on loss. A new 8-bit offer must be refused for the
+P010 grant. Record bit depth, pitch, retained levels and color error.
+
 **Steps**
 
 1. `freemix-adapter-uvc list`. The adapter gives pictures without sound: every picture leaves it with an empty sound block. Admit the camera's microphone by itself with `$R source admit mic sound KEY`.
@@ -882,8 +960,8 @@ Rows: IN-002, OR-008, SW-012, GX-009.
 **Steps**
 
 1. `freemix-adapter-decklink --ffmpeg /ABSOLUTE/ffmpeg list`.
-2. `--device-adapter` takes only a file, and without `--ffmpeg` the adapter starts the program `ffmpeg`. Put the FFmpeg with DeckLink first in the daemon's `PATH`. This path to the adapter is not proven; write down whether it worked.
-3. Input: `--device-adapter dl=/ABSOLUTE/freemix-adapter-decklink --allow-capture 2 --device-input 2=dl/DEVICE/CONNECTOR,1920x1080@30:nv12:audio=2`. Add `:timecode` when the source sends it.
+2. Give the daemon `--device-adapter dl=/ABSOLUTE/freemix-adapter-decklink --device-ffmpeg dl=/ABSOLUTE/ffmpeg`. The FFmpeg must be a regular executable file, without symlinks, set-ID bits or group or world write access. It applies only to `dl`. Without an override the adapter has a fixed `PATH=/usr/bin:/bin`. Confirm both sides of a key and fill pair support the selected mode and reserve both connector names before launch.
+3. Input: `--device-adapter dl=/ABSOLUTE/freemix-adapter-decklink --allow-capture 2 --device-input 2=dl/DEVICE/CONNECTOR,1920x1080@30:nv12:audio=2`. Use `:timecode` only on an adapter that exposes camera labels. The current raw FFmpeg DeckLink route cannot recover them from the picture.
 4. Outputs, four at once:
 
    ```sh
@@ -893,12 +971,20 @@ Rows: IN-002, OR-008, SW-012, GX-009.
    ```
 
 5. Send a moving counter with a beep each second. Record all connectors on one external recorder. Compare picture, sound and offset between connectors over one hour.
-6. Feed the reference signal. Add `:ref=external`. Compare the output with the reference on a waveform monitor. Remove the reference for a minute.
+6. Feed the reference signal. For an adapter reporting external lock add `:ref=external`. Compare the output with the reference on a waveform monitor. Remove the reference for a minute. `reference_unlocked` requires an actual unlocked reading. If status stops while pictures continue, expect `reference_unknown` after three seconds. An adapter with no external reference capability must decline the request before playout.
 7. Key and fill: connect outputs 2 to the downstream keyer. Fade a soft-edged graphic in and out, then move it fast. Look for one frame between key and fill, dark or bright edges. Repeat with `alpha=premultiplied` and the keyer set to match.
 8. Interlaced source: a horizontal pan with and without deinterlacing. Look at the field order.
 9. Pull each SDI cable; restart the source; kill the adapter process.
+10. Run SW-012 separately on four independent connectors. From `blood/`, with four recorder channels on the same clock, start the following playout. On `READY` record at least one hour of 1080p30 with stereo 48 kHz PCM. Preserve timestamps and unity gain. Pass the files to the judge in connector order.
 
-**Pass.** Each connector shows its own source with its own sound. Key and fill are never apart by a frame. A lost cable costs only its own connector. Unsupported features are refused by name. **Script.** `adapter_daemon.sh`, stand-in.
+    ```sh
+    sh tools/e2e/output_routes.sh --hour --decklink-ffmpeg /absolute/ffmpeg CARD1 CARD2 CARD3 CARD4
+    python3 tools/e2e/output_routes.py --hour A.mov B.mov C.mov D.mov
+    ```
+
+    Check Program with its overlay, clean Preview, a four-cell wall and a wall containing that wall. Every tile's counter must agree on every picture, including clean feeds. A repeated or missing number fails even if overload protection reduced Preview or MultiView refresh. Check the pulse timing and the independent audio routes in the same recordings. Keep the report with all four files. Both commands accept `--quick` in place of `--hour` for a short rehearsal.
+
+**Pass.** Each connector shows its own source with its own sound. Key and fill are never apart by a frame. A lost cable costs only its own connector. Unsupported features are refused by name. **Script.** `adapter_daemon.sh` and `output_routes.sh` without arguments use stand-ins. Only step 10 exercises the recording judge against physical outputs.
 
 ## 3.3 AJA and Bluefish444
 
@@ -1040,6 +1126,19 @@ Row: IN-028.
 
 **Already proven.** Stand-in: a model of a VISCA camera on UDP (`web_room_camera.sh`, `vmix_desks.sh`). The Studio PTZ window has separate in-memory session tests. AppKit event delivery and physical camera timing still need measurement.
 
+**USB control on Linux.** Grant capture and PTZ separately. For example,
+`--native-media --allow-capture 1 --ptz-uvc 1=/dev/video2` requires
+input 1 to match the UVC bus and camera identity (`v4l2:BUS#CARD` or
+bridge `BUS/0`). Use the actual node for the rig. Confirm that another
+node, a different bus and a missing capture grant are refused. Check
+reported absolute ranges, steps and readback for each supported axis.
+Measure travel after Stop even if the application reports completion.
+With the camera safely off air, remove the device during a bounded move.
+A replacement on that node must receive no queued motion. Restart the
+grant deliberately after checking its identity. Check unsupported axes
+and hardware preset requests for refusal. Use the network rig below
+for numbered presets.
+
 **Steps**
 
 1. On an isolated test rig, use an off-air input and a clear travel area. Start the native daemon with an explicit grant such as `--ptz 1=192.0.2.50:52381,presets=8` (substitute the rig address) and local control. Have a separate way to stop the camera if the network fails.
@@ -1047,7 +1146,8 @@ Row: IN-028.
 3. On macOS, open `freemix-studio --control 127.0.0.1:PORT --ptz-window` with the operator token. Wait for the first server heartbeat. Check all eight mouse directions at different speeds and the four arrow keys. A held press requests one nudge of at most 300 ms. Release early, switch applications, and close the window during separate moves. Check that each sends Stop. Try manual and auto focus, Camera home, a granted preset, and Remember here followed by Return to mark after moving. A viewer can read status only. Check preset recall separately on `/room`.
 4. Press Stop camera during recall and test Esc separately. Measure from the stop request to physical rest, including when the motion receipt is delayed. Delay a nudge past its deadline and check that the daemon refuses it. Check that a lost answer never replays a move.
 5. Disconnect the test network during motion and record any continued travel. Restore the link and verify a stop before another drive. Test daemon shutdown during motion separately.
-6. Preview two virtual inputs whose aliases specify different camera positions. Check one move per selection, deferred while that camera is on air. A position saved on an alias and a temporary window mark are distinct from a numbered preset stored by the camera.
+6. With one compatible Mac controller connected, enable it explicitly on a fresh, resting off-air camera. Centre both sticks and hold the left shoulder before moving. Use the left stick for pan and tilt and the right for zoom and manual focus. Check that holding through a deadline, a missed heartbeat, disconnection, focus loss or reassignment cannot repeat a move. Release and centre before the next drive. Stop and Escape must disarm the controller. Repeat after a camera restart and check that a temporary mark from the old run cannot move it.
+7. Preview two virtual inputs whose aliases specify different camera positions. Check one move per selection, deferred while that camera is on air. A position saved on an alias and a temporary window mark are distinct from a numbered preset stored by the camera.
 
 **Pass.** On the connected rig, the camera must rest within 200 ms of the stop request, even during a 300 ms nudge. An accepted request alone does not confirm rest. Check preset accuracy within 0.5 degrees on 10 of 10 recalls. The camera stops when the daemon starts and ends. After an unknown outcome the CLI exits with 3. Record lost-link behavior separately. **Script.** The two above, stand-in.
 
@@ -1082,9 +1182,21 @@ Rows: SW-001, SW-004, OR-014, AU-009, RC-005, RC-006, OR-015 (timecode), GX-003 
 6. Ride a fader fast with a steady 1 kHz tone. Record Program. There must be no steps to hear.
 7. T-bar: pull half, back, through, and let go in the middle. Then black: `$R status` and Program agree. During it look at an output that shall stay clean (SW-004).
 8. Press Cut on the surface, in Studio and in the CLI during one fade (SW-001).
-9. Replay: jog and shuttle on two decks with two controllers at once (OR-014). See 0.6 before you judge motion.
+9. Replay: jog and shuttle on two decks with two controllers at once (OR-014). See 0.7 before you judge motion.
 10. Pull the cable; put it back; into another port; start the daemon without the device.
 11. Two shows on one desk with one file: write down what happens. The notes say that they share the file.
+
+**Two replay players.** Use separate MIDI inputs, each on channel 1.
+Assign `cdj-3000-a` to the first and `cdj-3000-b` to the second. Use
+the exact port names and different device IDs. The assignments cover
+CDJ-3000 and CDJ-3000X input messages. Compare a click on each selector
+with one recorded frame. Check both platters at centre and either end,
+Track Search, Play, Cue, Memory, Loop In and Out and Hot Cues A to D
+(25, 50, 75 and 100 percent). Unplug one while shuttling, then remove
+that assignment during a second shuttle. Verify the other wheel keeps
+control of its own deck. Repeat with the first deck playing normally.
+Reload the file and check both names and deck assignments. These
+profiles do not send lamp or display data to the players.
 
 **Steps for tally and network**
 
@@ -1094,7 +1206,9 @@ Rows: SW-001, SW-004, OR-014, AU-009, RC-005, RC-006, OR-015 (timecode), GX-003 
 15. `send_to` a multicast address with `"group": true`. It was only type-checked.
 16. MIDI timecode: `--timecode-midi NAME`, then `$R clock timecode midi=in zone=Europe/Madrid`. Pull the cable for two seconds, then for ten.
 
-**Pass.** Every control of a profile does what the profile says, and comes back after a reconnect without a jump of a level. The display reads the packets without a fault. There is no GPIO adapter: that part of RC-006 is engineering work. **Script.** As listed, all without devices.
+**Pass.** Every control of a profile does what the profile says, and comes back after a reconnect without a jump of a level. The display reads the packets without a fault. The RC-006 lamp target is 100 ms after a change and 2 s to recover. Existing automated checks use stand-ins.
+
+**Linux indicator lamps.** Use the [local example](README.md#local-gpio-tally-on-linux) on a dedicated bank. Confirm the exact chip label and every assigned line. Verify that a wrong label and a busy bank leave every lamp untouched. Film twenty cuts with the display and all six lights in frame. Remove one binding while the rest keep refreshing and time its extinction. Stop the daemon and check all lights go dark. Reconnect the same bank five times, including once after changing the show during the outage. Score the first correct indication after each reconnect. Save kernel, chip and line details with the recording. The Mac tests use a simulated bank. Linux and physical lamp results are still due.
 
 ---
 
@@ -1127,7 +1241,7 @@ Rows: IN-005, AU-002, AU-003, AU-004, AU-010, IN-023 (sound).
 1. Send a tone of another pitch into each input. `$R patch map INPUT CHANNELS ROUTE`. Record. Measure each track with FFmpeg.
 2. `$R patch output show`, `$R patch output route program:left 1`, `$R patch output route aux1:left 3`. Listen on each connector; nothing on the others.
 3. Unplug the interface for a minute. Nothing may come out of another device. It returns on the same channels.
-4. Drift: run four hours with the second interface on its own clock. Record a click every minute that reaches both. Measure the distance of the clicks at the start and at the end. Read the correction in `$R stats`.
+4. Drift: run four hours with the second interface on its own clock. Record a click every minute that reaches both. Measure the distance of the clicks at the start and at the end. Read `sound.correction_ppm` per source in `$R stats`. Positive means FreeMix consumes source samples faster, negative means slower. Reverse the relative rates and check the sign against an independent measurement. Force a short supply and an oversized burst, then reconnect. Check that the previous correction clears before playback settles. Record capture latency separately and investigate the earlier 3 ms shortfall.
 5. Different sources on two secondary mixes, heard on two buses.
 6. Loudness: play the EBU reference signals. Compare the recorder's report with the meter.
 
@@ -1197,7 +1311,7 @@ Rows: OR-011, SW-004, SW-012.
 8. During an interrupted fade to black, look at the output that shall stay clean.
 9. HDR: `--linear-video` and an HDR clip, `hdr=auto`. Measure the ramp with the probe.
 
-**Pass.** Each display finds its own picture again after a loss. No picture of the desktop on air. HDR state is told truly; `Unknown` is an answer, "on" without HDR is a fault. **Script.** None with displays.
+**Pass.** Each display finds its own picture again after a loss. No picture of the desktop on air. HDR state is told truly; `Unknown` is an answer, "on" without HDR is a fault. **Script.** None with displays. Use 3.2 step 10 for the separate four-route test. That recording cannot establish display recovery or HDR.
 
 ## 6.2 Multiview walls and touch
 
@@ -1273,7 +1387,7 @@ Rows: IN-015, IN-017, IN-018, IN-019, OR-009, OR-005 (path).
 
 **Already proven.** `url_impair.sh`: return within 5.1 s, 7.8 s for a stalled SRT listener, sound within 20 ms, with a proxy instead of a kernel. `srt_daemon.sh` with srt-live-transmit, MediaMTX and FFmpeg. `omt_daemon.sh` and `omt_rates.sh` with libomtnet over loopback; at most 6 of 1,913 pictures missed in an optimised build.
 
-**Known not to be met.** SRT rendezvous needs an FFmpeg with a change that no release has (`srt_rendezvous.sh` shows why). A link that loses packets is not usable for a capture node: at 80 ms round trip and 1 % loss 0.6 pictures a second arrive.
+**Known not to be met.** The default launcher refuses SRT rendezvous. The explicit `--srt-rendezvous-ffmpeg` option requires a separately qualified FFmpeg. Record both peers' versions, first run `srt_rendezvous.sh` with that binary and require real pictures and audio in both directions before scoring recovery. The local Mac FFmpeg reported no SRT protocol. A link that loses packets is not usable for a capture node: at 80 ms round trip and 1 % loss 0.6 pictures a second arrive.
 
 **Steps**
 
@@ -1328,6 +1442,20 @@ Row: RC-009.
 
 Rows: IN-018, IN-019, OR-009. Send from vMix and OBS to FreeMix and back, as in 7.3 step 4. Check alpha, 10 bits (`--omt-output-mode 1=vmx10`), tally, sound, 1080i, four outputs at once, restart of each side. **Already proven.** Only with libomtnet and libvmx. **Pass.** As in 7.3; no wrong colour at the edges of alpha. **Script.** `omt_daemon.sh` against the reference.
 
+**Direct replay storage (IN-019, OR-016).** Run `replay_vmx.sh` with
+a built daemon and CLI. Repeat [the replay setup](README.md#direct-omt-replay)
+with a separate sender. Save the original full progressive VMX1
+packets and the matched PCM samples at the sender. Compare every
+accepted payload byte and each sample per channel in the recovered
+store. Include alpha, 10-bit colour, a fractional frame rate and four
+channels. Check fields, preview frames and missing sound leave holes.
+Disconnect while a picture is in flight, reconnect at the same sender
+timestamp and verify no old frame is paired with the new sound.
+Reopen after an interrupted write. Verify the last whole pair survives
+and no partial pair appears. Score display and export separately.
+Both use an 8-bit rendering path. The independent sender and built
+daemon trials remain open.
+
 ## 8.3 Streaming services
 
 Rows: OR-005, OR-006, OR-007.
@@ -1343,6 +1471,7 @@ Rows: OR-005, OR-006, OR-007.
 5. Two hours to each service. Look at the health page of the service.
 6. A ladder to one service: `--stream-rendition ID=1280x720:3000:128`.
 7. Read the log and the process list. No key may be there.
+8. Hold one encoder open after requesting stop, first with a stalled publisher and then with its final pipe held by a helper after exit. Measure request to completion and save the stated outcome. The original deadline must hold, no vanished process may receive a signal, and the other four streams and the local recording must keep advancing.
 
 **Pass.** One failing service never touches the others or the recording. FreeMix's state and the service's agree. **Script.** `tls_daemon.sh`, `srt_daemon.sh`.
 
@@ -1390,6 +1519,8 @@ Rows: OR-004, OR-013, OR-016, GX-008.
 4. Compare its timeline with `test.mp4`: first and last picture of each clip, the dissolve, the slow clip, the markers.
 5. Save real drawings from Illustrator, Inkscape and Photoshop: text, gradients, groups, a mask. `freemix-cli svg-import show.freemix a.svg --layers objects`, `freemix-cli psd-import show.freemix a.psd --text editable`. Compare with the picture that the program exports.
 
+6. For OR-004 use a source that supplies both burned-in counters and measured camera timecode. Record for four hours. Introduce a jump, a missing label, a hold, a delay and a file split. For each recorded picture compare the burned-in label with `files[].source_timecodes` in the session manifest. A run covers session offsets from `start` up to but excluding `end` at the supplied camera rate. Unknown offsets must have no label. Check the repaired manifest too. The common session timecode and edit list must stay aligned through every change.
+
 **Pass.** Every cut on the same picture. FreeMix lists what it left out of a drawing, and nothing is missing without a warning. **Script.** As above; `svg_reference.sh` compares with librsvg.
 
 ## 8.7 DVD
@@ -1408,7 +1539,14 @@ Row: RC-016. Also RC-018 (every control explains itself in every shipped languag
 
 **Time-independent preparation.** Print the word list of the trade that you want to use (Program, Preview, cue, take, overlay, bus, tally). Decide each once. Then judge every page against the list.
 
-**Already proven.** `catalogs_smoke.sh` and `cli_languages_smoke.sh`: files are whole, programs do not see the translation. `catalogs_layout.sh`, `catalogs_layout_daemon.sh` and `web_engines.sh`: nothing is cut off, right to left, in Chromium, Firefox and WebKitGTK; for the last script no result was found. **They judge boxes and not words.** `blood/locale/ar.po` says of itself: "MACHINE-DRAFTED, NOT REVIEWED". It holds 1,168 texts of the CLI, 970 of the web pages, 118 of the guest page, 109 of the drawing page and 34 of Studio. No person has reviewed the Spanish either.
+**Automated evidence.** Earlier runs of `catalogs_smoke.sh`,
+`cli_languages_smoke.sh`, `catalogs_layout.sh` and
+`catalogs_layout_daemon.sh` checked catalogue loading, output for programs
+and right-to-left layout. On 27 December the verifier exported 10,718
+messages and found Spanish text for all of them. The Arabic draft had
+all 1,256 CLI, 1,023 web, 118 guest and 110 drawing entries, plus 6,573
+Studio entries. Both languages still need a human review. Repeat the
+layout checks with the current files on all three browser engines.
 
 ## 9.1 What both reviewers check, on every surface
 
@@ -1444,7 +1582,7 @@ Row: RC-016. Also RC-018 (every control explains itself in every shipped languag
 | Drawing | `/draw` | yes | yes | Each tool, clear, no permission. |
 | Social | `/social` | yes | yes | Approve, hide, a platform that fails. |
 | Viewer | the LiveLAN address | yes | yes | Wrong PIN, full, ended. |
-| Studio, 40 pages and windows | table in 1.1, `--lang es` | yes | **no** | Step 7 of 1.1; 148 of 7,325 texts were still English at the last count. |
+| Studio, 40 pages and windows | table in 1.1, `--lang es` | yes | partial | Repeat step 7 of 1.1 with the external catalogue loaded and unloaded. |
 | Help of a control | hover, Help menu, `?` list on pages | yes | web only | Every control that is off. |
 
 For each line write: surface, language, the English text, the present text, the better text, why.
@@ -1542,7 +1680,7 @@ Rows: IN-009, IN-010, IN-020, IN-021, IN-022, IN-023, SW-002, SW-003, SW-009, SW
 
 **Already proven.** One table on 8 of 32 virtual cores, before the later speed-ups: at 1080p30 base, delay, recorders and sockets passed; mixes, transitions, sequences, vertical, stingers, replay and LiveLAN failed; layers, virtual set and effects could not be measured. A crossfade was later cut to 6.6 ms a picture at 1080p30 and still went over 16.7 ms at 1080p60. In 10 bits 1080p30 ran 60 s without a skipped picture; 1080p60 held with 0 of 3,753 skipped "without room to spare".
 
-**Steps.** Run the three scripts on the named machine with `PERF_SECONDS=600`. For IN-009 use a folder with 1,000 photos of full size on the USB disk and on the share. For OR-012 use eight cameras and separate disks; one store root is all that exists today, and it is limited by `--replay-max-mib`.
+**Steps.** Run the three scripts on the named machine with `PERF_SECONDS=600`. For IN-009 use a folder with 1,000 photos of full size on the USB disk and on the share. For OR-012 select eight cameras. Assign one directory per camera on independent disks with `--replay-camera-dir ID=DIR`. Keep the main replay directory and export directory separate. Measure occupancy and verify the `--replay-max-mib` limit. Repeat with every camera sharing one physical disk and identify which disk sets the limit. The synthetic `replay_roots.sh` runs used separate directories on one filesystem.
 
 **Pass.** Every row PASS, no skipped picture. **Until then this is mostly engineering work and not certification.**
 
@@ -1550,12 +1688,12 @@ Rows: IN-009, IN-010, IN-020, IN-021, IN-022, IN-023, SW-002, SW-003, SW-009, SW
 
 Rows: AU-004, AU-006, IN-003, IN-016, IN-026, OR-001, OR-015, and Profile A.
 
-**Already proven.** `soak_show.sh` runs for 600 s by default. 30 minutes of random edits with flat memory (`admit_sources.sh` with `ADMIT_SOAK_S`). Ten minutes of 1080p60 OMT. The result of a two-hour run was not found.
+**Previous results.** A 600-second 720p30 mixed run passed all 16 checks, including both recordings and loopback HLS, SRT and RTMP. See the [test record](TEST-RUNS.md) for the build, duration and limits. Earlier results include 30 minutes of random edits with flat memory (`admit_sources.sh` with `ADMIT_SOAK_S`) and ten minutes of 1080p60 OMT.
 
 **Steps**
 
-1. `SOAK_SECONDS=7200 SOAK_DIR=/ABSOLUTE/soak SOAK_DETACH=1 sh tools/e2e/soak_show.sh`, then `SOAK_DIR=/ABSOLUTE/soak sh tools/e2e/soak_poll.sh`. It wants 8 cores and 140 GiB for two hours, and stops below 15 GiB free.
-2. The same with `SOAK_RESTARTS=4`.
+1. `SOAK_SECONDS=7200 SOAK_DIR=/ABSOLUTE/soak SOAK_DETACH=1 sh tools/e2e/soak_show.sh`, then `SOAK_DIR=/ABSOLUTE/soak sh tools/e2e/soak_poll.sh`. Use a new, empty directory and at least eight cores. At 720p allow 110 GiB for ten minutes or 180 GiB for two hours, including a 15 GiB free-space floor. Retained events can pin media outside the replay window.
+2. Repeat with `SOAK_RESTARTS=4` in a different empty directory.
 3. Profile A for four hours with real sources: eight 1080p60 sources, four with sound; two scenes of four layers; two multiviews; one recording; one encode to two destinations; four ISO recordings.
 4. The 24-hour show and the 72-hour run of the spec, section 7.
 5. A clip that grows for four hours is played while it grows (IN-003).
@@ -1569,6 +1707,49 @@ Rows: AU-004, AU-006, IN-003, IN-016, IN-026, OR-001, OR-015, and Profile A.
 
 **Script.** `soak_show.sh`, `admit_sources.sh`, `schedule_restart.sh`. None for 24 or 72 hours with devices.
 
+
+---
+
+# Live visual extensions
+
+These are the eleven [extension criteria](extension.md), tracked separately
+from the 106 product rows. Use the [operator guide](LIVE-VISUALS.md) for
+show setup. Check each result against [the run record](TEST-RUNS.md).
+A checklist entry does not imply a pass. Record the build, hardware,
+display mode, rational show rate, helper versions, selection keys and
+independent measurements. Keep the original media and the job logs.
+
+Run each script from `blood/` with a fresh private work directory and
+matching programs from [the manifest](tools/e2e/MANIFEST.tsv). For
+example, on an equipped Linux host with the built binaries in `dist/`,
+the long clock test can be run directly outside the short test timeout.
+
+```sh
+export FM_BIN="$PWD/dist"
+export FM_WORK="$(mktemp -d)"
+BEAT_PROOF_SECONDS=3600 BEAT_FPS=30000/1001 sh tools/e2e/beat_launch.sh
+```
+
+## Helpers, controls and the clock
+
+| Row | Exercise | Evidence needed for acceptance |
+|---|---|---|
+| VJ-001 | Run `effects_helper.sh` and `visual_plugins.sh`. In a second show use third-party FFGL 2.x plug-ins of all three roles. Reopen on a station missing a selection. Repeat with a delayed, exiting and over-budget test worker. | Compare scan results and every parameter with the plug-in's inventory. Save edits from the page, surface, agent and automation. Show the recording, one-frame layer timing, plain pictures from the missed ticks, counters, backoff, disabled key and explicit recovery while a sibling continues. |
+| VJ-002 | Use the same helpers with ISF 2 files of known reference output. Change one shader while live, then introduce an error and correct it. | Compare typed defaults and ranges, time and date, audio, images and every pass against an independent renderer. Include float, sized and persistent buffers. Save line diagnostics, the last good picture and frame timings across reload. |
+| VJ-003 | Run the hour test. Drive a physical MIDI link with another clock. Exercise tap, transport, position, nudge, halve, double, resync, jitter, disconnect and return in both directions. | Compare recorded cuts, fades, cues and clips with independently calculated nearest beat, bar and phrase frames over the whole hour. Save MIDI timestamps, the loss alert, held tempo and resumed phase. |
+| VJ-004 | Run `modulation_daemon.sh` and `visual_plugins.sh`. Exercise each numeric target with waves, steps, envelopes and audio. Change a base value, stack routes, mute, remove and reopen. | Show the predicted value and recorded picture for each frame, including range limits, response, smoothing and return to the base. Save the displayed cost, bounded route count and unchanged journal revision during playback. |
+| VJ-006 | Send identified test tones, impulses and silence independently to strips, Master, Program, Monitor, auxiliaries and project buses. Include a processed bus with no output. Observe a shader and FFGL worker at once. | Compare the waveform, envelope, eight bands, spectrum, gain and onsets with the captured stereo signal. An impulse must register within two frames. Pictures must agree with sound within two frames. Verify silence and repeat while sharing a tap under load. |
+
+## Deck, outputs and peers
+
+| Row | Exercise | Evidence needed for acceptance |
+|---|---|---|
+| VJ-005 | Run `clip_grid.sh`, `vj_clips.sh` and `vj_prepare.sh`. Fill four rows and eight columns with movies, stills, live pictures and generators. Test each trigger, loop, speed, beat length, blend, effect, group, solo and bypass. | Match the first recorded frame to the armed tick for single and column launches. Demonstrate both crossfader endpoints and midpoint. Remove a clip and retain the previous picture with an identified error. Verify saved choices after reopening. |
+| VJ-007 | Start with `daemon_modes.sh`. Use two overlapping projectors and an independent camera fixed to the screen. Calibrate the camera before measuring. Save and reopen the show. | Measure corner and mesh geometry within one display pixel. Keep the measured overlap ramps, gamma, masks, black floor, rotation and flip. Compare the clean recording and stream with the mapped output, including a selected test grid and display loss. |
+| VJ-008 | Start with `lighting.sh`. Use an isolated test installation with a second Art-Net 4 and sACN implementation. Learn an 8-bit and a paired 16-bit control. Select interfaces and universes explicitly. | Capture values, sequence, priority, takeover and loss timing. Compare pixel maps against sampled Program values and measure the send bound. Check Program timing during the manifest's invalid-packet and overload cases. |
+| VJ-009 | Run `vj_hap.sh`, `clip_grid.sh` and `texture_capacity.sh`. For the measured trial use `sh tools/e2e/texture_capacity.sh --1080p60` with six independent readers. Import a fresh copy next to a numbered source, cancel another import, then try HAP, Alpha, Q and DXV media from an independent writer. | Save progress, unchanged originals, alpha and decoded frame IDs through loop, reverse, hold and jumps. A jump must reach the exact picture in at most two show frames. Record distinct 120-frame trials at four and five layers. Require a prediction of six before starting the sixth, then confirm six at 1080p60 from the recording and reader clocks. The default 384×216 test can report an unknown estimate. |
+| VJ-010 | Run `pipewire_texture.sh` on Linux with GStreamer and an isolated PipeWire session. Require the exact frames, the expected `pipewire_shm` transport, transparent resize margins, a new serial on replacement and unchanged late and skipped counts after killing each peer. Repeat on real desktops with independent PipeWire, [Syphon](LIVE-VISUALS.md#syphon-on-macos) and Spout peers. On the Mac, check that `syphon_metal` appears only with a live peer. Verify orientation, alpha and the loss of signal after disconnect. Resize, rename and restart the peer. | Verify discovery, alpha, dimensions, reconnection, no missed Program frames and the actual buffer transport. Record each platform separately. A virtual camera alone does not demonstrate this row. |
+| VJ-011 | Once an authorized Link integration is available, start with it off. Join and leave an independent session, adjust tempo and phase from each side, toggle transport following and interrupt the network. | Measure phase error against the independent peer for one hour, bounded by 10 ms. Save the held tempo across loss and proof that a fresh show stays out of the session by default. |
 
 ---
 
@@ -1603,13 +1784,13 @@ Where a limit names something that is still engineering work, the row cannot pas
 |---|---|---|---|---|
 | IN-001 | Local camera/capture inputs at SD, HD, UHD; common progressive and int | exercised | 1.5, 3.1 | P: 10 of 10 replugs return within 10 s with the same input ID; S: sound within 20 ms |
 | IN-002 | Vendor capture adapters through the FreeMix capture SDK: Blackmagic, A | adapter | 3.1, 3.2, 3.3; AJA and Bluefish444 adapters are engineering work | P: 5 of 5 pulled cables are reported within 2 s and come back within 10 s; every unsupported feature refused by name |
-| IN-003 | Video files and growing files | exercised | 12.3 (growing files); end triggers are engineering work | S: position exact to the frame, in 20 of 20 seeks; no skipped picture while the file grows for 4 h |
+| IN-003 | Video files and growing files | exercised | 12.3 growing files, 1.1 end triggers and re-cue | S: position exact to the frame, in 20 of 20 seeks; no skipped picture while the file grows for 4 h |
 | IN-004 | Common containers/codecs: MP4, MOV, MKV, MXF, MPEG-TS, AVI and license | exercised | needs no sitting: engineering work left (raw AAC start, other colour spaces and metadata) | S: size, rate, colour, rotation, channels and interlace of every golden file as `ffprobe` tells them, 0 differences |
 | IN-005 | Audio files and multichannel audio-only devices | exercised | 5.1, 1.6 | S: every channel where the map says, 0 mixed; C: gap 0 samples in `audio_patch.sh`; P: drift below 1 ms over 2 h |
-| IN-006 | Media List input | exercised | 1.1 page 28; lengths and search in Studio are engineering work | P: lengths within one frame; 50 automatic changes in order, none black |
+| IN-006 | Media List input | exercised | 1.1 page 28 including measured lengths, filtered selection and transport | P: lengths within one frame; 50 automatic changes in order, none black |
 | IN-007 | DVD/menu input where platform and licensing allow | exercised | 8.7 | P: 3 discs of 3, every menu button reached; judge Operator for subtitles and aspect |
 | IN-008 | Still image and solid color/bars | exercised | 1.4 | S: 0 uploads for each frame of a still; P: PSNR to the Linux picture 45 dB or more |
-| IN-009 | Photo/slideshow input | exercised | 12.2; thumbnails are engineering work | P: 1,000 photos, 0 skipped pictures, 0 missing without a name |
+| IN-009 | Photo/slideshow input | exercised | 12.2 including thumbnails, unreadable files and a change during a queued turn | P: 1,000 photos, 0 skipped pictures, 0 missing without a name |
 | IN-010 | Image sequence and stinger input | exercised | 12.2 | S: same pictures in 3 of 3 runs; 0 skipped |
 | IN-011 | Local display/window/application capture with optional audio | exercised | 1.5; Windows capture and 4K speed are engineering work | S: crop and cursor right, 10 of 10 changes of size survived; P: 0 repeated pictures for more than 100 ms while the target moves |
 | IN-012 | Remote desktop capture agent | exercised | 7.2, 1.5, 11; Windows agent is engineering work | S: sound within 20 ms; P: delay below 250 ms on a cable, reported delay within 50 ms of the film, back within 10 s; judge Security |
@@ -1617,38 +1798,38 @@ Where a limit names something that is still engineering work, the row cannot pas
 | IN-014 | Presentation input | exercised | 1.1 page 38, 2.2 | P: turn on Program within 500 ms; judge Operator compares 20 slides with the original |
 | IN-015 | IP stream input | exercised | 7.3 | P: back within 10 s after 10 of 10 cuts; delay after 2 h within 100 ms of the delay at the start |
 | IN-016 | RTMP input | exercised | 8.4, 12.3; RTMPS ingest is engineering work | P: back within 10 s; S: sound within 20 ms after 8 h; every wrong key refused |
-| IN-017 | SRT caller/listener/rendezvous | adapter | 7.3; rendezvous is engineering work | P: 0 damaged pictures at 2 % loss with 4 round trips of latency; back within 10 s |
+| IN-017 | SRT caller/listener/rendezvous | adapter | 7.3 with an explicitly qualified rendezvous encoder and receiver | P: 0 damaged pictures at 2 % loss with 4 round trips of latency; back within 10 s |
 | IN-018 | Open media transport (OMT) send/receive and discovery | exercised | 7.3, 8.2 | P: found within 10 s; tally within 200 ms; other senders 0 skipped pictures when one is lost |
-| IN-019 | OMT send/receive | exercised | 7.3, 8.2; recording without re-encoding is engineering work | S: 0 changed bytes when recorded without encoding (engineering work); else as IN-018 |
+| IN-019 | OMT send/receive | exercised | 7.3, 8.2 | S: 0 changed bytes for supported direct replay packets; else as IN-018 |
 | IN-020 | Scene/layer input | exercised | 3.4, 1.4, 12.2 | S: background and ten layers at 1080p60, 0 skipped pictures in 10 min |
 | IN-021 | Virtual set | exercised | 3.4, 12.2 | 0 skipped pictures in 10 min; judge Graphics for edges, shadow and movement |
 | IN-022 | Video delay | exercised | 3.4, 12.2 | S: sound within 20 ms; the delay exact to the frame, 10 of 10 |
 | IN-023 | Secondary Mix input | exercised | 5.1, 12.2 | S: 15 mixes at once, 0 skipped pictures in 10 min |
-| IN-024 | Program/preview-as-input | exercised | needs no sitting: engineering work left (creation through the catalogue, proof in the daemon) | S: a loop is refused or one frame late, never more; 10 of 10 |
+| IN-024 | Program/preview-as-input | exercised | 3.1 create a Program input and take it, then check feedback in the recording | S: a loop is refused or one frame late, never more; 10 of 10 |
 | IN-025 | Virtual inputs/aliases | exercised | 3.1 | S: 0 effects of a change in one alias on the other, for each of the five properties |
 | IN-026 | Input lifecycle | exercised | 1.1 page 39, 3.1, 12.3 | S: each of the 11 actions done and undone once on air; 0 pictures of another source |
 | IN-027 | Per-input triggers | exercised | 1.1 page 24 | S: each of the 12 triggers fires exactly once, within 1 frame of its moment |
-| IN-028 | PTZ cameras | adapter | 3.5; Studio mouse and arrow nudges and Preview positions have simulated coverage. Joystick, UVC PTZ and camera preset slots as inputs remain open. Native and physical checks pending. | P: stops within 200 ms of the stop request; preset within 0.5 degrees in 10 of 10; `unknown` after a lost answer |
+| IN-028 | PTZ cameras | adapter | 3.5; Studio includes mouse, arrow and Mac controller nudges and Preview positions. Verify the native controller, physical recall and stops. UVC PTZ remains open. | P: stops within 200 ms of the stop request; preset within 0.5 degrees in 10 of 10; `unknown` after a lost answer |
 | IN-029 | Open meeting guests | adapter | 2.4, 7.1 | S: each way of joining, 5 of 5; P: back within 15 s after a change of network |
 | IN-030 | Archived-format inputs | exercised | needs no sitting: engineering work left (SWF and FLV are only reported) | S: 0 silent losses: every part left out is in the report |
 | SW-001 | Main preview/program switcher | exercised | 1.3, 4 | S: every cut on one frame, 100 of 100; four surfaces show the same state within 200 ms |
-| SW-002 | Transition family | exercised | 12.2; favourites are engineering work | S: length exact to the frame; 0 skipped pictures at 1080p60; judge Operator for the look |
+| SW-002 | Transition family | exercised | 1.1 recall four favourites per tab, then 12.2 | S: length exact to the frame; 0 skipped pictures at 1080p60; judge Operator for the look |
 | SW-003 | Stingers | exercised | 12.2 | S: cut point exact to the frame in 20 of 20; 0 skipped with eight armed |
 | SW-004 | Fade to black and T-bar | exercised | 4, 6.1 | S: full back and forth on the bar ends at exactly 0 and 1; P: no step above 2 % of its way |
 | SW-005 | Eight overlay channels | exercised | 1.1 page 25 | S: 8 channels at once, 0 skipped; each output holds only its own, 0 errors |
 | SW-006 | Layer designer | exercised | 1.1 page 8 | S: number and picture agree within 1 pixel; judge Operator for the mouse and the trackpad |
-| SW-007 | Video effects | exercised | 3.4; controls in Studio are engineering work | S: every control changes the picture as its number says, C: within 2 of 255 of FFmpeg's; judge Colour |
-| SW-008 | Keying | adapter | 3.4; estimate and polygon matte controls are engineering work | 0 skipped pictures at 1080p30; judge Graphics for hair, glass and shadow |
-| SW-009 | 4:4:4 32-bit-class processing parity; canonical float FreeMix pipeline | adapter | 6.3, 1.4, 12.2; 8-bit paths are engineering work | S: 0 unintended changes; P: within 1 of 255 (8 bits) and 2 of 1,023 (10 bits) on bars and ramps; Metal to CPU PSNR 45 dB or more |
-| SW-010 | Color monitoring | exercised | 6.3; full-raster analysis is engineering work | P: within 2 % of a calibrated scope on bars at 100 % and 75 %; judge Colour |
-| SW-011 | Two independent multiviews | exercised | 6.2; meter choice is engineering work | S: 2 walls with their own order; P: tally on the wall within 100 ms; labels read at 3 m by judge Operator |
+| SW-007 | Video effects | exercised | 1.1 layer and alias controls, 3.4 interlaced camera | S: every control changes the picture as its number says, C: within 2 of 255 of FFmpeg's; judge Colour |
+| SW-008 | Keying | exercised | 1.1 key estimate and polygon controls, 3.4 real material | 0 skipped pictures at 1080p30; judge Graphics for hair, glass and shadow |
+| SW-009 | 4:4:4 32-bit-class processing parity; canonical float FreeMix pipeline | adapter | 6.3, 1.4, 12.2 including ISO and delay clips. Verify input precision before scoring the output | S: 0 unintended changes; P: within 1 of 255 (8 bits) and 2 of 1,023 (10 bits) on bars and ramps; Metal to CPU PSNR 45 dB or more |
+| SW-010 | Color monitoring | exercised | 6.3 check monitor resolution against a calibrated scope | P: within 2 % of a calibrated scope on bars at 100 % and 75 %; judge Colour |
+| SW-011 | Two independent multiviews | exercised | 6.2 with different per-cell meter choices on each wall | S: 2 walls with their own order; P: tally on the wall within 100 ms; labels read at 3 m by judge Operator |
 | SW-012 | Four independent logical outputs and clean feeds | exercised | 3.2, 6.1 | S: 4 outputs for 1 h, 0 pictures of another source |
 | SW-013 | Production clocks | exercised | 1.1 page 18 | P: within 1 frame of a reference clock after 24 h, and over a change to summer time |
-| SW-014 | Safe areas and aspect guides | adapter | needs no sitting: engineering work left (custom guides, guides on multiview and browser monitors, routing) | S: 0 guides on Program or a recording; the guides within 1 pixel of SMPTE ST 2046-1 |
-| SW-015 | Vertical and arbitrary canvas production | exercised | 12.2; responsive scenes are engineering work | S: 1080x1920 at 60 pictures, 0 skipped in 10 min; judge Operator for the crop |
-| SW-016 | Snapshot and freeze/live-pause | adapter | needs no sitting: engineering work left (lossless snapshot command, proof of resumed sound) | S: the still equals the picture on air, 0 bytes of difference; sound within 20 ms after the end of a freeze |
-| SW-017 | Undo/redo and padlock | exercised | needs no sitting: engineering work left (test of all edits over a reconnection) | S: 100 random edits undone to the same project, 0 differences; 0 edits of a locked input |
-| SW-018 | Flatten layers | model | needs no sitting: engineering work left (no renderer reads the mark; report of memory and quality cost) | S: the flattened picture within 1 of 255 of the layers; its cost shown |
+| SW-014 | Safe areas and aspect guides | adapter | 1.1 Studio and browser monitors, 6.2 walls, check output isolation | S: 0 guides on Program or a recording; the guides within 1 pixel of SMPTE ST 2046-1 |
+| SW-015 | Vertical and arbitrary canvas production | exercised | 12.2 including a responsive scene in Fit and Fill | S: 1080x1920 at 60 pictures, 0 skipped in 10 min; judge Operator for the crop |
+| SW-016 | Snapshot and freeze/live-pause | exercised | 1.1 compare a Program still with FFV1, 3.1 check freeze and sound on release | S: the still equals the picture on air, 0 bytes of difference; sound within 20 ms after the end of a freeze |
+| SW-017 | Undo/redo and padlock | exercised | 1.1 edits, undo and padlocks with a second operator reconnecting | S: 100 random edits undone to the same project, 0 differences; 0 edits of a locked input |
+| SW-018 | Flatten layers | exercised | 1.1 compare both scene modes and displayed cost, 12.2 under load | S: the flattened picture within 1 of 255 of the layers; its cost shown |
 | SW-019 | Color grading suite | exercised | 1.2 | C: within the limits of `grade_daemon.sh`; judge Colour for wheels, curves and the split view |
 | GX-001 | Text/image/shape title templates | exercised | 1.1 pages 9 and 29 | S: 0 texts cut off in 20 titles with long names; judge Graphics |
 | GX-002 | Animated title designer | exercised | 1.1 page 29, 1.4 | S: every key on its frame; 0 skipped pictures; judge Graphics for easing |
@@ -1657,10 +1838,10 @@ Where a limit names something that is still engineering work, the row cannot pas
 | GX-005 | Data-to-title mapping | exercised | 1.1 page 31 | S: 0 wrong cells in 100 steps; the preview equals the air |
 | GX-006 | Browser title/editor control | exercised | 2.2 | S: of two editors at once exactly one wins, 20 of 20; P: on air within 500 ms |
 | GX-007 | Telestrator | exercised | 2.3 | P: a stroke on Program within 150 ms (median) and 300 ms (worst); 0 lost strokes; ten buttons work |
-| GX-008 | Import pipeline | exercised | 8.6; filters, patterns and text are engineering work | S: 0 parts missing without a warning in 10 drawings; judge Graphics compares |
+| GX-008 | Import pipeline | exercised | 8.6 including editable text, masks, filters and repeating patterns | S: 0 parts missing without a warning in 10 drawings; judge Graphics compares |
 | GX-009 | Key/fill graphics output | exercised | 3.2 | S: key and fill never apart by a frame in 1 h, on a downstream keyer |
 | GX-010 | Social moderation companion | exercised | 8.5, 7.1 | S: 0 messages on air without approval; each platform for 1 h; back by itself |
-| GX-011 | Keyframe animation editor | exercised | 1.1 page 12, 1.4; own presets are engineering work | S: scrubbed and played picture are the same at 20 of 20 places; judge Graphics |
+| GX-011 | Keyframe animation editor | exercised | 1.1 page 12, 1.4 including user presets and named exits | S: scrubbed and played picture are the same at 20 of 20 places; judge Graphics |
 | AU-001 | Per-input mixer strip | exercised | 5.2, 5.3, 1.1 page 10, 1.6 | P: gain within 0.1 dB; solo never on Program: below -90 dBFS there; judge Sound |
 | AU-002 | Master plus seven auxiliary buses | exercised | 5.1 | S: 8 buses at once; crosstalk below -90 dBFS; mix-minus the same |
 | AU-003 | Multichannel audio | exercised | 5.1 | S: each of 8 channels alone in its place, others below -90 dBFS |
@@ -1672,10 +1853,10 @@ Where a limit names something that is still engineering work, the row cannot pas
 | AU-009 | Fader/controller feedback | exercised | 4 | P: feedback within 100 ms; no step above 1 dB while a fader moves |
 | AU-010 | Recording audio flexibility | exercised | 5.1 | S: every track holds its own bus, 0 mixed; lengths equal to the sample |
 | AU-011 | Application/system audio capture and virtual audio device | exercised | 5.4, 1.5, 1.6; signed drivers are engineering work | P: 0 gaps in 30 min; heard within 100 ms |
-| OR-001 | Program recording | exercised | 1.8, 12.3; editing formats are engineering work | S: 4 h without a skipped picture; file whole in two players; stop within 5 s |
+| OR-001 | Program recording | exercised | 1.8, 12.3 including all three editing profiles | S: 4 h without a skipped picture; file whole in two players; stop within 5 s |
 | OR-002 | Two independent program recorders | exercised | 12.1, 12.2 | S: two recorders for 4 h; one failing leaves the other with 0 skipped |
 | OR-003 | Fault-tolerant recording | exercised | 12.1 | P: at most 2 s lost at the end of each file in 20 of 20 power cuts; 0 acknowledged edits lost |
-| OR-004 | MultiCorder/ISO | exercised | 8.6; source timecode is engineering work | S: all files start on the same frame, 0 drift after 4 h |
+| OR-004 | MultiCorder/ISO | exercised | 8.6, including separate camera labels | S: all files start on the same frame, 0 drift after 4 h |
 | OR-005 | Streaming destinations | exercised | 8.3, 7.3 | P: back within 10 s after 10 of 10 cuts; backup address in use within 10 s; 8 h on each service |
 | OR-006 | Five simultaneous destinations and independent control | exercised | 8.3, 1.1 page 1 | S: 5 destinations; stop and start of each touches 0 frames of the others |
 | OR-007 | Multi-bitrate/ABR | exercised | 2.5, 8.3; a low-latency ladder and DASH are engineering work | S: 0 errors of Apple's validator; rendition changes without a stop, 10 of 10 |
@@ -1683,29 +1864,29 @@ Where a limit names something that is still engineering work, the row cannot pas
 | OR-009 | OMT/SRT outputs | exercised | 7.3, 8.2 | S: 4 outputs for 2 h, 0 skipped; alpha within 1 of 255 |
 | OR-010 | Four virtual camera outputs and virtual audio | exercised | 5.4, 1.6; signed drivers are engineering work | S: 4 cameras at once in two other programs; 0 gaps in 30 min |
 | OR-011 | Two fullscreen/display outputs | exercised | 6.1 | S: right picture on the right display after 10 of 10 replugs; P: within 5 s; 0 desktop pictures on air |
-| OR-012 | Instant replay, up to eight cameras | adapter | 12.2; storage roots, rates and four channels are engineering work | S: 8 cameras for 2 h, 0 lost pictures; angles within 1 frame; at 100 % 0 skipped or repeated |
-| OR-013 | Replay playlists/highlights | adapter | 8.6; unlimited lists are engineering work | S: every edit on the same picture in the editing program, 0 off; 0 skipped while exporting |
+| OR-012 | Instant replay, up to eight cameras | adapter | 12.2 independent storage, eight cameras, four channels and sustained high rates | S: 8 cameras for 2 h, 0 lost pictures; angles within 1 frame; at 100 % 0 skipped or repeated |
+| OR-013 | Replay playlists/highlights | adapter | 8.6 compare the full bin order and event speeds with an editing system | S: every edit on the same picture in the editing program, 0 off; 0 skipped while exporting |
 | OR-014 | Replay multiview/quad view and controllers | exercised | 4, 1.1 page 14 | S: 4 angles within 1 frame of each other; judge Operator with a jog wheel |
 | OR-015 | Playlist automation | exercised | 12.3, 4 | C: joined at most 0.20 s late; 200 of 200 items in 24 h in order |
-| OR-016 | Direct network-source recording | adapter | 8.6; OMT without re-encoding is engineering work | S: 0 changed bytes between the source's and the recorded packets |
+| OR-016 | Direct network-source recording | adapter | 8.2, 8.6 | S: 0 changed bytes between the source's and the recorded packets |
 | OR-017 | LiveLAN | exercised | 2.5, 7.4, 12.2; a protected transport is engineering work | S: delay 10 s, P: at most 15 s; reported bandwidth within 10 %; Program 0 skipped with full seats |
 | RC-001 | Up to eight encrypted browser guests | adapter | 2.4, 7.1, 11; simulcast and a guest camera above 12 pictures a second are engineering work | S: 8 guests for 2 h; P: delay below 400 ms one way; back within 15 s; judge Security |
 | RC-002 | Guest audio/return/talkback | exercised | 2.4, 5.3 | S: own voice below -60 dBFS in the return; judge Sound for echo |
 | RC-003 | Guest manager and chat | exercised | 2.4; kept chat history is engineering work | S: 0 messages to the wrong person in 100; device state true, 10 of 10 |
 | RC-004 | Keyboard and mouse shortcuts | exercised | 1.3 | S: 100 of 100 presses act once; 0 while typing in a field |
 | RC-005 | MIDI, OSC, HID/controller and jog-shuttle input | exercised | 4, 1.10, 1.1 page 32 | S: every control of each profile; back within 5 s; 0 jumps of a level |
-| RC-006 | Activators/tally feedback | exercised | 4, 7.4; GPIO is engineering work | P: light within 100 ms; right again within 2 s after a cable is pulled |
+| RC-006 | Activators/tally feedback | exercised | 4, 7.4 including Linux lamp timing and reconnect | P: light within 100 ms; right again within 2 s after a cable is pulled |
 | RC-007 | Web controller | exercised | 2.2, 11 | P: each action seen on the page within 500 ms; judges Operator and Security |
 | RC-008 | HTTP/WebSocket API | exercised | 12.2 (scene `sockets`); otherwise engineering work (independent clients) | S: two clients by other authors, 0 lost events in 1 h, repeated keys act once |
 | RC-009 | vMix API compatibility adapter | adapter | 8.1; 113 functions are refused | S: 100 % of the mapped functions act or refuse with a reason; judge Operator, who knows vMix |
 | RC-010 | Macros and scripts | adapter | 1.1 page 35 | S: 0 steps out of order in 100 runs; stop within 1 s |
 | RC-011 | Sandboxed scripting | exercised | 11 | judge Security; C: 0 failed checks in `wasm_spec.sh` |
-| RC-012 | Project presets and bundles | exercised | 1.1 project picker; append is engineering work | S: a bundle opens on another machine with 0 missing files; judge Operator for the picker |
+| RC-012 | Project presets and bundles | exercised | 1.1 project picker, append and relink on a second machine | S: a bundle opens on another machine with 0 missing files; judge Operator for the picker |
 | RC-013 | Import/export settings | exercised | 1.1 page 21 | S: 0 secrets in the file; the preview names every change |
 | RC-014 | Tally and web monitor | exercised | 2.1, 7.4 | P: tally within 200 ms (median) and 1 s (worst); 0 wrong lights in 1 h |
-| RC-015 | Statistics and alerts | adapter | 1.8, 1.1 page 34; GPU counters and macOS notifications are engineering work | P: an alert within 5 s; 0 secrets in the bundle; numbers within 5 % of the system's own |
+| RC-015 | Statistics and alerts | adapter | 1.8, 1.1 page 34; compare the Linux DRM and hardware-job counters with the OS and verify macOS notifications | P: an alert within 5 s; 0 secrets in the bundle; numbers within 5 % of the system's own |
 | RC-016 | Localized UI | exercised | 9, 1.1 | judges Language Spanish and Language Arabic: 0 open faults of meaning; 0 cut texts |
-| RC-017 | Per-input programmable GO | exercised | 1.1 pages 11 and 27; otherwise engineering work (previewable GO buttons) | S: the preview equals what then happens, 20 of 20 |
+| RC-017 | Per-input programmable GO | exercised | 1.1 pages 11 and 27 including the GO preview and a held cue | S: the preview equals what then happens, 20 of 20 |
 | RC-018 | Discoverable operator UI | adapter | 1.1, 2.2, 9 | S: 100 % of the controls have an explanation in each language; judges Screen reader and Operator |
 
 ---
@@ -1750,7 +1931,7 @@ builds of the tree of 17:16Z. "Runs" are those inside one call of the script.
 | `data_mysql.sh` | pass: MariaDB, MySQL 8.0 and 8.4 | 1 |
 | `web_engines.sh` | pass in WebKitGTK 2.54.5, `web_guidance_more` among them (67 checks) | 1; `web_guidance_more` 3 |
 | `package_linux.sh`, `install_smoke.sh` | pass | see "The release" below |
-| `hui_reference.sh` | **cannot run on a sandbox**: it builds a Swift 6 package for macOS. Sitting 1.10 | - |
+| `hui_reference.sh` | Both directions passed on macOS arm64 with Swift 6.4 on 27 December 2026 UTC. See 1.10. | 1 |
 
 ## The release
 

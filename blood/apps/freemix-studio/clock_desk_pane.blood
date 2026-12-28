@@ -23,6 +23,15 @@ priv struct ClockPagePane {
     named: Option<freemix.ui.GuideLanguage> = .None
     summary: TextLine
     lines: Vec<ClockPageLine>
+    tempo: TextLine
+    source: TextLine
+    syntax: TextLine
+    setup: Ref
+    setup_shown: str = ""
+    launch: Ref
+    launch_shown: str = ""
+    pending: TextLine
+    grid: GridPane
     pages: TextLine
     live: TextLine
     editor: TextLine
@@ -67,6 +76,19 @@ priv fn build_clock_page_pane(root: Ref, picks: Ref) -> ClockPagePane needs { Ou
         let run = push_button(root, picks, "", CK_ROW_RUN + i.to_i64(), spot(560.0, top - 4.0, 104.0, 26.0))
         lines.push(ClockPageLine { pick, run, name, value, text })
     }
+    let tempo = text_line(root, 20.0, 97.0, 640.0, true)
+    let source = text_line(root, 20.0, 121.0, 640.0)
+    let syntax = text_line(root, 20.0, 148.0, 640.0)
+    let setup = input_field(root, "", "", 20.0, 170.0, 407.0)
+    clock_page_button(mut b, root, picks, CK_TEMPO, 432.0, 167.0, 130.0)
+    clock_page_button(mut b, root, picks, CK_NO_TEMPO, 564.0, 167.0, 100.0)
+    for i in 0..6 { clock_page_button(mut b, root, picks, CK_TAP + i.to_i64(), 15.0 + i.to_f64() * 108.0, 202.0, 108.0) }
+    for i in 0..3 { clock_page_button(mut b, root, picks, CK_PLAY + i.to_i64(), 15.0 + i.to_f64() * 145.0, 236.0, 145.0) }
+    let pending = text_line(root, 20.0, 272.0, 640.0)
+    let launch = input_field(root, "", "bar fade 15", 20.0, 299.0, 407.0)
+    clock_page_button(mut b, root, picks, CK_ARM_BEAT, 432.0, 296.0, 130.0)
+    clock_page_button(mut b, root, picks, CK_CANCEL_BEAT, 564.0, 296.0, 100.0)
+    let grid = build_clock_grid(root, picks)
     let pages = text_line(root, 20.0, 354.0, 220.0)
     clock_page_button(mut b, root, picks, CK_BACK, 244.0, 348.0, 44.0)
     clock_page_button(mut b, root, picks, CK_NEXT, 286.0, 348.0, 44.0)
@@ -86,6 +108,8 @@ priv fn build_clock_page_pane(root: Ref, picks: Ref) -> ClockPagePane needs { Ou
     clock_page_button(mut b, root, picks, CK_ADD, 294.0, 436.0, 96.0)
     clock_page_button(mut b, root, picks, CK_TAKE, 388.0, 436.0, 96.0)
 
+    clock_page_button(mut b, root, picks, CK_BEATS, 492.0, 436.0, 85.0)
+    clock_page_button(mut b, root, picks, CK_GRID, 578.0, 436.0, 86.0)
     let editor = text_line(root, 20.0, 472.0, 640.0, true)
     clock_page_entry(mut entries, root, .Name, 20.0, 496.0, 60.0, 200.0)
     let kind = picker<ClockFormKind>(root, "", "", 292.0, 494.0, 196.0)
@@ -106,7 +130,7 @@ priv fn build_clock_page_pane(root: Ref, picks: Ref) -> ClockPagePane needs { Ou
     clock_page_button(mut b, root, picks, CK_REPEAT, 433.0, 554.0, 130.0)
     clock_page_button(mut b, root, picks, CK_DISMISS, 561.0, 554.0, 103.0)
     let hint = text_line(root, 20.0, 592.0, 640.0)
-    ClockPagePane { root, summary, lines: move lines, pages, live, editor, entries: move entries, kind, format, input, overrun, buttons: move b, hint }
+    ClockPagePane { root, grid, summary, tempo, source, syntax, setup, pending, launch, lines: move lines, pages, live, editor, entries: move entries, kind, format, input, overrun, buttons: move b, hint }
 }
 
 /// Follows the window's language. The next paint rewrites every text.
@@ -142,10 +166,22 @@ priv fn clock_page_entered(form: ClockForm, field: ClockPageField, text: str) ->
     next
 }
 
+priv fn clock_entry_change(view: Ref, mut shown: str) -> Option<str> needs { OutputKit } {
+    let text = exact_text(view)
+    if text == shown || text == "\n" { return .None }
+    shown = text.clone()
+    .Some(move text)
+}
+
 // Takes what the operator changed since the last pass, for the clock it was
 // typed for.
 priv fn clock_page_collect(mut p: ClockPagePane, mut s: ClockPageState) needs { OutputKit } {
     if p.named.is_none() { return }
+    collect_grid(mut p.grid, mut s)
+    if s.sheet == .Tempo {
+        if clock_entry_change(p.setup, mut p.setup_shown) is .Some(value) { s.tempo_text = move value }
+        if clock_entry_change(p.launch, mut p.launch_shown) is .Some(value) { s.launch_text = move value }
+    }
     let form = clock_page_form(s)
     for i in 0..p.entries.len() {
         let text = exact_text(p.entries[i].view)
@@ -191,6 +227,10 @@ priv fn clock_page_caption(field: ClockPageField) -> freemix.ui.GuideText {
 priv fn paint_clock_names(mut p: ClockPagePane) needs { OutputKit, StudioWords } {
     if p.named == .Some(p.lang) { return }
     p.named = .Some(p.lang)
+    OutputKit.speak(p.setup, words(freemix.ui.guide_text("Show tempo, beats, bars, MIDI", "Tempo, pulsos, compases y MIDI").pick(p.lang)))
+    OutputKit.tip(p.setup, words(freemix.routing.TEMPO_USAGE))
+    OutputKit.speak(p.launch, words(freemix.ui.guide_text("Launch on beat, bar or phrase", "Lanzamiento en pulso, compás o frase").pick(p.lang)))
+    OutputKit.tip(p.launch, words(freemix.routing.ARM_BEAT_USAGE))
     for entry in p.entries { paint_clock_field(entry.view, entry.field, p.lang) }
     paint_clock_field(p.kind.view, .Kind, p.lang)
     paint_clock_field(p.format.view, .Format, p.lang)
@@ -200,7 +240,7 @@ priv fn paint_clock_names(mut p: ClockPagePane) needs { OutputKit, StudioWords }
 priv fn paint_clock_lines(mut p: ClockPagePane, s: ClockPageState, data: ClockPageData) needs { OutputKit, StudioWords } {
     let rows = clock_page_shown(s)
     for i in 0..p.lines.len() {
-        let gone = i >= rows.len()
+        let gone = s.sheet != .Timers || i >= rows.len()
         OutputKit.hide(p.lines[i].pick, gone)
         OutputKit.hide(p.lines[i].run, gone || !clock_page_timer(rows[i]))
         if gone {
@@ -303,28 +343,53 @@ priv fn paint_clock_form(mut p: ClockPagePane, s: ClockPageState, data: ClockPag
     }
 }
 
+priv fn paint_clock_tempo(mut p: ClockPagePane, s: ClockPageState) needs { OutputKit, StudioWords } {
+    for view in [p.setup, p.launch, p.pending.view, p.tempo.view, p.source.view, p.syntax.view] { OutputKit.hide(view, s.sheet != .Tempo) }
+    if s.sheet != .Tempo { return }
+    put(mut p.tempo, clock_beat_readout(s).pick(p.lang))
+    put(mut p.source, clock_beat_source(s).pick(p.lang))
+    put(mut p.syntax, "20–300 BPM    beats=1–16    bars=1–64    midi=in | out | off")
+    put_field(p.setup, s.tempo_text)
+    p.setup_shown = exact_text(p.setup)
+    OutputKit.enable(p.setup, clock_page_edits(s.role))
+    put(mut p.pending, clock_launch_readout(s).pick(p.lang))
+    put_field(p.launch, s.launch_text)
+    p.launch_shown = exact_text(p.launch)
+    OutputKit.enable(p.launch, clock_page_runs(s.role))
+}
+
+priv fn paint_clock_buttons(mut buttons: Vec<ClockPageButton>, lang: freemix.ui.GuideLanguage, s: ClockPageState, data: ClockPageData) needs { OutputKit, StudioWords } {
+    for i in 0..buttons.len() {
+        let tag = buttons[i].tag
+        if clock_beat_tag(tag) {
+            OutputKit.hide(buttons[i].view, s.sheet != .Tempo)
+            if s.sheet != .Tempo { continue }
+        }
+        OutputKit.enable(buttons[i].view, clock_page_enabled(s, data, tag))
+        if tag == CK_ZONES { OutputKit.hide(buttons[i].view, !(s.picture is .Some(held) && !held.zones.is_empty())) }
+        if tag == CK_REPEAT || tag == CK_DISMISS { OutputKit.hide(buttons[i].view, s.doubt.is_none()) }
+        let title = clock_page_title(s, tag).pick(lang)
+        let help = clock_page_help(tag).pick(lang)
+        let said = "${title}. ${help}"
+        if buttons[i].said == said { continue }
+        buttons[i].said = said.clone()
+        OutputKit.title(buttons[i].view, words(title))
+        OutputKit.tip(buttons[i].view, words(help))
+        // Signs alone say nothing when read aloud.
+        OutputKit.speak(buttons[i].view, words(if tag == CK_BACK || tag == CK_NEXT || clock_page_step(tag) != 0 { help } else { said }))
+    }
+}
+
 priv fn paint_clock_page(mut p: ClockPagePane, s: ClockPageState, data: ClockPageData, names: [(u64, str)]) needs { OutputKit, StudioWords } {
     paint_clock_names(mut p)
     tool_line(mut p.summary, clock_page_header(s, data).pick(p.lang))
     paint_clock_lines(mut p, s, data)
+    paint_clock_tempo(mut p, s)
+    paint_clock_grid(mut p.grid, s, data, p.lang)
     put(mut p.pages, clock_page_pages_text(s).pick(p.lang))
     put(mut p.live, clock_page_live_text(s).pick(p.lang))
     paint_clock_form(mut p, s, data, names)
-    for i in 0..p.buttons.len() {
-        let tag = p.buttons[i].tag
-        OutputKit.enable(p.buttons[i].view, clock_page_enabled(s, data, tag))
-        if tag == CK_ZONES { OutputKit.hide(p.buttons[i].view, !(s.picture is .Some(held) && !held.zones.is_empty())) }
-        if tag == CK_REPEAT || tag == CK_DISMISS { OutputKit.hide(p.buttons[i].view, s.doubt.is_none()) }
-        let title = clock_page_title(s, tag).pick(p.lang)
-        let help = clock_page_help(tag).pick(p.lang)
-        let said = "${title}. ${help}"
-        if p.buttons[i].said == said { continue }
-        p.buttons[i].said = said.clone()
-        OutputKit.title(p.buttons[i].view, words(title))
-        OutputKit.tip(p.buttons[i].view, words(help))
-        // Signs alone say nothing when read aloud.
-        OutputKit.speak(p.buttons[i].view, words(if tag == CK_BACK || tag == CK_NEXT || clock_page_step(tag) != 0 { help } else { said }))
-    }
+    paint_clock_buttons(mut p.buttons, p.lang, s, data)
     tool_line(mut p.hint, clock_page_hint(s, data).pick(p.lang))
     p.seen = clock_page_seen(s)
 }
@@ -348,6 +413,7 @@ priv fn clock_page_pressed(mut p: ClockPagePane, mut m: ClockMount, tag: i64, no
         let _ = jobs.try_send(.Refresh)
         return
     }
+    if tag == CK_GRID_FADER { m.state.grid_position = std.num.clamp(OutputKit.integer(p.grid.fader), 0, 255).to_u8() }
     let next = clock_page_press(mut m.state, m.data, tag, p.seen)
     clock_mount_send(mut m, next, jobs)
 }

@@ -28,7 +28,7 @@ impl std.Show for SinkSecret {
 }
 
 @derive(Copy, Eq, Show)
-pub enum SinkEncoder { X264, VideoToolbox, X265, HevcVideoToolbox, Ffv1 }
+pub enum SinkEncoder { X264, VideoToolbox, X265, HevcVideoToolbox, Ffv1, Ffv1Yuv422, DnxhrHq, Mpeg2Yuv422 }
 
 /// Mp4 is fragmented, so either container stays playable up to its last fragment or cluster after a crash.
 @derive(Copy, Eq, Show)
@@ -234,6 +234,9 @@ pub struct SinkStatus {
     pub repaired_values: u64
     pub queued_frames: u64
     pub queued_bytes: u64
+    /// More than a picture waiting on an encoder still making progress.
+    /// A scheduling hint only. The queue and all deadlines remain exact.
+    pub catching_up: bool = false
     /// What FFmpeg last reported, about twice a second.
     pub encoded_frames: u64
     pub encoded_us: u64
@@ -306,7 +309,15 @@ pub struct SinkCaps {
     pub preset_target: bool = false
     pub x265: bool = false
     pub ffv1: bool = false
+    pub ffv1_422: bool = false
+    pub dnxhr_hq: bool = false
+    pub mpeg2_422: bool = false
+    pub pcm24: bool = false
+    pub pcm_rechunk: bool = false
+    pub setts: bool = false
     pub hevc_videotoolbox: bool = false
+    /// Filters for explicit RGB to YUV conversion at the show size.
+    pub rgb_yuv: bool = false
     /// The filters that encode another size than the one given.
     pub scaling: bool = false
     /// The filter and encoder that extra audio tracks use.
@@ -338,6 +349,10 @@ pub struct SinkConfig {
 pub service Sinks {
     /// Asks FFmpeg what it supports, once; later calls answer from memory.
     fn probe() -> SinkCaps fails { SinkError }
+    /// Collect the last probe or encoder's helpers without starting another.
+    fn collect() {}
+    /// Once per statistics interval. No probes or process calls.
+    fn take_encoder_jobs() -> Option<EncoderJobs> { .None }
     fn open(spec: SinkSpec) -> SinkHandle fails { SinkError }
     /// Queues one tightly packed RGBA8 frame (alpha is ignored), or P010 for a `deep` spec, with its interleaved stereo block
     /// at 48 kHz. On rational rates block lengths alternate; from any starting phase their sum
@@ -352,7 +367,7 @@ pub service Sinks {
     fn limited(handle: SinkHandle, mut into: Vec<f32>) -> bool
     /// The true-peak ceilings of all sinks with a `ceiling_for`. Those that run glide to theirs.
     fn set_ceilings(rows: [SinkCeiling])
-    /// Moves queued data for every sink until it is gone or `budget_us` has passed, and advances
+    /// Moves queued data for every sink until empty, blocked or out of `budget_us`, and advances
     /// stops, stalls and exits. A budget of 0 makes one nonblocking pass, which moves about one
     /// pipeful (64 KiB, 1 MiB on Linux); a 1080p frame is 8 MB, so give large frames a few milliseconds.
     /// A managed recorder can exceed this budget while committing one fragment to disk.
@@ -450,6 +465,9 @@ pub fn check_sink_spec(spec: SinkSpec) fails { SinkError } {
     between(spec.width, 16, 8192, "width")?
     between(spec.height, 16, 8192, "height")?
     if spec.width % 2 != 0 || spec.height % 2 != 0 { bad("width and height must be even")? }
+    between(spec.fps_num, 1, 1_000_000, "fps_num")?
+    between(spec.fps_den, 1, 1_000_000, "fps_den")?
+    if spec.fps_num < spec.fps_den || spec.fps_num > spec.fps_den * 240 { bad("frame rate must be 1 to 240")? }
     check_picture(spec)?
     check_deep(spec)?
     check_acceleration(spec)?
@@ -458,14 +476,11 @@ pub fn check_sink_spec(spec: SinkSpec) fails { SinkError } {
         bad("low latency needs an HLS target of its own with H.264 in 8 bits and one stereo track")?
     }
     if spec.tracks is .Some(tracks) { check_sink_tracks(tracks, spec.target, spec.recording)? }
-    between(spec.fps_num, 1, 1_000_000, "fps_num")?
-    between(spec.fps_den, 1, 1_000_000, "fps_den")?
-    if spec.fps_num < spec.fps_den || spec.fps_num > spec.fps_den * 240 { bad("frame rate must be 1 to 240")? }
     between(spec.video_kbps, 50, 200_000, "video_kbps")?
     between(spec.audio_kbps, 32, 320, "audio_kbps")?
     between(spec.keyframe_s, 1, 10, "keyframe_s")?
     between(spec.queue_frames, 1, 240, "queue_frames")?
-    if spec.queue_frames * spec.width * spec.height * 4 > SINK_MAX_QUEUE_BYTES { bad("queue is too large")? }
+    if spec.queue_frames * spec.frame_bytes() > SINK_MAX_QUEUE_BYTES { bad("queue is too large")? }
     between(spec.stall_ms, 100, 600_000, "stall_ms")?
     between(spec.drain_ms, 100, 600_000, "drain_ms")?
     match spec.target {

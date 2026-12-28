@@ -1,0 +1,62 @@
+namespace freemix.metal
+
+priv fn wrap_fixture(w: u64, h: u64, seed: u64) -> freemix.compositor.FloatPicture {
+    let data = Vec.filled(w * h * 4, 0.0f32)
+    for i in 0..w * h {
+        let v = (i * 31 + seed * 13) % 83
+        let a = if i < w * 2 { 1.0f32 } else { (v % 11).to_f32() / 10.0 }
+        data[i * 4] = v.to_f32() / 9.0 * a
+        data[i * 4 + 1] = (v % 13).to_f32() / 12.0 * a
+        data[i * 4 + 2] = (8.0 - v.to_f32() / 5.0) * a
+        data[i * 4 + 3] = a
+    }
+    freemix.compositor.FloatPicture { width: w, height: h, data }
+}
+
+test "GPU float wrap: direct over preserves bright and negative light, alpha and odd edges" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { MetalSys, MetalCompositor.Live(MetalConfig { input_buffers: 2 }) } {
+        let a = wrap_fixture(31, 17, 5)
+        let b = wrap_fixture(31, 17, 11)
+        let out = Vec.filled(a.data.len(), 42.0f32)
+        let expected = out.clone()
+        for reach in [0u64, 1, 4, 9, 50, 99_999] {
+            for gain in [0.0f32, 0.325, 1.0] {
+                MetalCompositor.wrap_over(a, b, 0.83, reach, gain, mut out)?
+                freemix.compositor.float_light_wrap_band(a, b, 0.83, reach, 0, mut expected, .Some(gain))
+                for i in 0..expected.len() {
+                    let tolerance = if i % 4 == 3 { 0.0000002f32 } else { 0.000006f32 }
+                    assert (out[i] - expected[i]).abs() <= tolerance
+                }
+            }
+        }
+        assert out[0] > 1.0 && out[2] < 0.0
+        let stats = MetalCompositor.stats()
+        assert stats.light_wraps == 18 && stats.composites == 18 && stats.uploads == 36 && stats.upload_hits == 0
+        assert stats.buffers_created == 3 && stats.pooled_bytes == a.data.len() * 12
+        MetalCompositor.trim()
+        assert MetalCompositor.stats().pooled_bytes == 0
+    }
+}
+
+test "GPU float wrap: a disabled device, bad strength or layout cannot touch output or retain buffers" {
+    let a = wrap_fixture(7, 5, 3)
+    let b = wrap_fixture(7, 5, 9)
+    let out = Vec.filled(a.data.len(), 42.0f32)
+    let before = out.clone()
+    provide { MetalCompositor.Unavailable } {
+        assert (try MetalCompositor.wrap_over(a, b, 0.0, 1, 1.0, mut out)) is .Err(.NoDevice)
+    }
+    if std.os.target() is .MacOs {
+        provide { MetalSys, MetalCompositor.Auto(true, MetalConfig {}) } {
+            assert (try MetalCompositor.wrap_over(a, b, std.f32.from_bits(0x7fc0_0000), 1, 1.0, mut out)) is .Err(.UnsupportedPlan { .. })
+            assert (try MetalCompositor.wrap_over(a, b, 0.5, 2, 1.0, mut out[0..3])) is .Err(.FrameLayout { .. })
+            let wrong = wrap_fixture(5, 7, 4)
+            assert (try MetalCompositor.wrap_over(a, wrong, 0.5, 2, 1.0, mut out)) is .Err(.UnsupportedPlan { .. })
+            b.data.truncate(1)
+            assert (try MetalCompositor.wrap_over(a, b, 0.5, 2, 1.0, mut out)) is .Err(.FrameLayout { .. })
+            assert MetalCompositor.stats().pooled_bytes == 0 && MetalCompositor.stats().uploads == 0
+        }
+    }
+    assert out == before
+}

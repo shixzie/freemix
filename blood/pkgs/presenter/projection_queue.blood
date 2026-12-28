@@ -1,0 +1,98 @@
+namespace freemix.presenter
+
+// The main thread owns the windows. The worker owns only these copies.
+// One outstanding job per display, including a result awaiting a poll.
+pub struct ProjectionJob {
+    pub output: u64
+    pub map: freemix.types.DisplayProjection
+    pub frame: freemix.types.RawVideo
+}
+
+pub struct ProjectionResult {
+    pub image: Option<freemix.types.RawVideo>
+}
+
+pub shareable service ProjectionQueue default ProjectionQueue.Off {
+    fn enabled() -> bool
+    fn offer(output: u64, map: freemix.types.DisplayProjection, frame: freemix.types.RawVideo) fails { PresenterError }
+    fn invalidate(output: u64)
+    fn take(output: u64) -> Option<ProjectionResult>
+    fn next() -> Option<ProjectionJob>
+    fn finish(output: u64, move image: Option<freemix.types.RawVideo>)
+    fn close()
+}
+
+pub layer ProjectionQueue.Off: ProjectionQueue {
+    fn enabled() -> bool { false }
+    fn offer(output: u64, map: freemix.types.DisplayProjection, frame: freemix.types.RawVideo) fails { PresenterError } {
+        fail PresenterError.Unsupported
+    }
+    fn invalidate(output: u64) {}
+    fn take(output: u64) -> Option<ProjectionResult> { .None }
+    fn next() -> Option<ProjectionJob> { .None }
+    fn finish(output: u64, move _image: Option<freemix.types.RawVideo>) {}
+    fn close() {}
+}
+
+@derive(Copy)
+priv enum ProjectionPhase { Idle, Waiting, Discard }
+
+priv struct ProjectionLane {
+    phase: ProjectionPhase = .Idle
+    ready: Option<ProjectionResult> = .None
+}
+
+priv fn projection_jobs() -> std.sync.Channel<ProjectionJob> { std.sync.Channel.new<ProjectionJob>(2) }
+priv fn projection_lanes() -> Vec<ProjectionLane> { [ProjectionLane {}, ProjectionLane {}] }
+priv fn release_projection_jobs(move jobs: std.sync.Channel<ProjectionJob>) { std.sync.Channel.release(move jobs) }
+
+pub layer ProjectionQueue.Live: ProjectionQueue {
+    let jobs: std.sync.Channel<ProjectionJob> = projection_jobs()
+    let lanes: std.sync.Mutex<Vec<ProjectionLane>> = std.sync.Mutex.new(projection_lanes())
+    defer release_projection_jobs(move jobs)
+
+    fn enabled() -> bool { true }
+
+    fn offer(output: u64, map: freemix.types.DisplayProjection, frame: freemix.types.RawVideo) fails { PresenterError } {
+        if output >= 2 { fail PresenterError.UnknownOutput }
+        let free = lanes.with { mut state =>
+            let idle = state[output].phase is .Idle && state[output].ready.is_none()
+            if idle { state[output].phase = .Waiting }
+            idle
+        }
+        if !free { return }
+        let job = ProjectionJob { output, map: map.clone(), frame: frame.clone() }
+        if jobs.try_send(move job).is_err() {
+            lanes.with { mut state => state[output].phase = .Idle }
+            fail PresenterError.Unsupported
+        }
+    }
+
+    // Keep the old lane occupied until its worker returns. A late finish
+    // cannot satisfy a request for a new panel, source, map or grid.
+    fn invalidate(output: u64) {
+        lanes.with { mut state =>
+            if output < state.len() {
+                state[output].ready = .None
+                if state[output].phase is .Waiting { state[output].phase = .Discard }
+            }
+        }
+    }
+
+    fn take(output: u64) -> Option<ProjectionResult> {
+        lanes.with { mut state => if output < state.len() { state[output].ready.take() } else { .None } }
+    }
+
+    fn next() -> Option<ProjectionJob> { (try jobs.recv()).ok() }
+
+    fn finish(output: u64, move image: Option<freemix.types.RawVideo>) {
+        lanes.with { mut state =>
+            if output < state.len() {
+                if state[output].phase is .Waiting { state[output].ready = .Some(ProjectionResult { image: move image }) }
+                state[output].phase = .Idle
+            }
+        }
+    }
+
+    fn close() { std.sync.Channel.close(jobs) }
+}

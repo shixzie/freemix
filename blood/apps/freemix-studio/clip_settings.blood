@@ -13,6 +13,9 @@ priv enum ClipOut { Keep, End, At }
 @derive(Copy, Eq, Show)
 priv enum ClipTrack { Keep, Default, At }
 
+@derive(Copy, Eq, Show)
+priv enum ClipFile { Keep, Fixed, Growing }
+
 /// The controls as they stand. A frame or stream typed beside another choice
 /// is read as empty.
 @derive(Eq, Show)
@@ -27,6 +30,9 @@ priv struct ClipDraft {
     sound: Option<freemix.protocol.WireMediaAudioPolicy> = .None
     track: ClipTrack = ClipTrack.Keep
     stream: str = ""
+    file: ClipFile = ClipFile.Keep
+    edge: str = ""
+    idle: str = ""
 }
 
 priv fn clip_say(en: str, es: str) -> freemix.ui.GuideText { freemix.ui.guide_text(en, es) }
@@ -62,9 +68,27 @@ priv fn clip_frame(text: str, en: str, es: str) -> Result<Option<u64>, freemix.u
     .Err(clip_say("${en}: enter a whole frame number from 0.", "${es}: escribe un número de fotograma entero desde 0."))
 }
 
+priv fn clip_growth(d: ClipDraft) -> Result<Option<freemix.protocol.WireMediaGrowth>, freemix.ui.GuideText> {
+    match d.file {
+        .Keep => .Ok(.None),
+        .Fixed => .Ok(.Some(.Fixed)),
+        .Growing => {
+            let edge = clip_number(d.edge) ?? std.u64.MAX
+            let idle = clip_number(d.idle) ?? std.u64.MAX
+            match (try freemix.protocol.WireMediaGrowth.follow(edge, idle)) {
+                .Ok(policy) => .Ok(.Some(policy)),
+                .Err(.OutOfBounds { field: "live_edge_offset_frames", .. }) =>
+                    .Err(clip_say("Set the delay to 1–600 source frames.", "Ajusta el retardo a 1–600 fotogramas de origen.")),
+                .Err(_) => .Err(clip_say("Enter 0–100000 idle checks. 0 waits for new frames indefinitely.",
+                    "Escribe de 0 a 100000 comprobaciones sin cambios. 0 espera sin límite.")),
+            }
+        },
+    }
+}
+
 /// Only the entered fields. An empty patch means there is nothing to save.
 priv fn clip_patch(d: ClipDraft) -> Result<freemix.protocol.MediaSettingsPatch, freemix.ui.GuideText> {
-    let patch = freemix.protocol.MediaSettingsPatch { end_action: d.end, audio_policy: d.sound }
+    let patch = freemix.protocol.MediaSettingsPatch { end_action: d.end, audio_policy: d.sound, growth: clip_growth(d)? }
     patch.trim_in = clip_frame(d.trim_in, "Trim in", "Entrada")?
     match d.out {
         .Keep => (),
@@ -113,6 +137,16 @@ priv fn clip_percent(speed: u32) -> str {
     if part == 0 { "${speed / 100}%" } else { "${speed / 100}.${part / 10}${part % 10}%" }
 }
 
+priv fn clip_growth_summary(growth: freemix.protocol.WireMediaGrowth) -> freemix.ui.GuideText {
+    match growth {
+        .Fixed => clip_say("fixed file", "archivo completo"),
+        .Growing { live_edge_offset_frames: edge, idle_completion_refreshes: n } => {
+            if n == 0 { return clip_say("follow ${edge} frames behind, wait indefinitely", "seguir con ${edge} fotogramas de retardo, esperar sin límite") }
+            clip_say("follow ${edge} frames behind, end after ${n} idle checks", "retardo de ${edge} fotogramas, fin tras ${n} comprobaciones sin cambios")
+        },
+    }
+}
+
 /// What a save changes, in words. Everything else keeps its unseen value.
 priv fn clip_summary(p: freemix.protocol.MediaSettingsPatch) -> freemix.ui.GuideText {
     let en: Vec<str> = []
@@ -133,6 +167,11 @@ priv fn clip_summary(p: freemix.protocol.MediaSettingsPatch) -> freemix.ui.Guide
     }
     if p.audio_stream is .Some(n) { en.push("audio stream ${n}"); es.push("pista de audio ${n}") }
     if p.default_audio { en.push("the file's own audio track"); es.push("pista de audio del archivo") }
+    if p.growth is .Some(policy) {
+        let text = clip_growth_summary(policy)
+        en.push(text.en.clone())
+        es.push(text.es.clone())
+    }
     clip_say(std.text.join(en, ", "), std.text.join(es, ", "))
 }
 
@@ -163,6 +202,10 @@ priv fn clip_plan(view: freemix.studio_admin.OutputView, input: u64, desk: Optio
             "Los ajustes actuales no se pueden mostrar. Escribe solo lo que quieras cambiar."))
     }
     let patch = clip_patch(draft)?
+    if patch.growth.is_some() && input == view.program {
+        return .Err(clip_say("Take this file off Program before changing its recording mode.",
+            "Quita este archivo de Programa antes de cambiar su modo de grabación."))
+    }
     if clip_stale(desk, mark) {
         return .Err(clip_say("The project was edited since you began. Keep draft to use it anyway, or Reload to drop it.",
             "El proyecto cambió desde que empezaste. Conserva el borrador para usarlo, o recarga para descartarlo."))

@@ -194,26 +194,18 @@ priv fn sources_link_step(mut s: SourcesLink, target: DeckTarget, now_ms: u64) n
     sources_link_write(mut s, line, now_ms)
 }
 
-/// The version of what is on the page. A change of an older list is refused.
-priv fn sources_versioned(action: freemix.protocol.AdmissionAction, version: str) -> freemix.protocol.AdmissionAction {
-    let v = version.clone()
-    match action {
-        .Admit { name, source, .. } => .Admit { version: v, name: name.clone(), source: source.clone() }
-        .Revoke { admission, .. } => .Revoke { version: v, admission }
-        .Check { admission, .. } => .Check { version: v, admission }
-        .List { .. } | .Files { .. } => action.clone()
-    }
-}
-
 priv fn sources_link_send(mut s: SourcesLink, epoch: u64, order: SourcesPageOrder, now_ms: u64) needs { freemix.client.ClientTransport } {
     let token = order.token
     // Made for a connection that broke, or sent already.
     if epoch != s.epoch || token <= s.last_token { return }
     s.last_token = token
-    if s.session.phase != .Live || s.sent.is_some() { return sources_link_report(mut s, token, .Unsent) }
+    if s.session.phase != .Live || s.sent.is_some() || !s.current || s.role != .Some(.Admin) { return sources_link_report(mut s, token, .Unsent) }
     let .Some(status) = s.status else { return sources_link_report(mut s, token, .Unsent) }
+    if !sources_same_order(order, status) {
+        return sources_link_report(mut s, token, .Refused { why: "the admissions changed first; read them again" })
+    }
     let id = "${s.nonce}-sources-${token}"
-    let action = sources_versioned(order.action, status.version)
+    let action = order.action.clone()
     let made = action is .Admit { .. }
     let .Some(line) = author_line(.AdmissionRequest(freemix.protocol.AdmissionRequest { request_id: id.clone(), action })) else { return sources_link_report(mut s, token, .Unsent) }
     s.sent = .Some(SourcesSent { token, id, until_ms: now_ms.saturating_add(SOURCES_COMMAND_MS), made })

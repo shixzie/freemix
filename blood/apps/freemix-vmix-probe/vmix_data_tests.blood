@@ -1,0 +1,108 @@
+namespace freemix_vmix_probe
+
+priv fn vp_data(fn_name: str, mut presets: freemix.api.VmixPresets, now_ms: u64 = 1_000)
+    -> Option<str> needs { freemix.api.VmixHost } {
+    vp_also(vp_caller(2, .Graphics), .None, "Function=DataSource${fn_name}&Value=sheet,Table", "row-${fn_name}-${now_ms}", mut presets, now_ms)
+}
+
+priv fn vp_row() -> Option<u64> needs { Gear } {
+    if Gear.feed().detail is .Some(detail) { detail.row } else { .None }
+}
+
+test "vmix data: one auto timer follows a manual pause and release without a burst" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { ProbeEditors, ProbeProduction } {
+        let presets = freemix.api.VmixPresets.new()
+        assert vp_data("AutoNextOn", mut presets).is_none()
+        assert vp_data("AutoNextOn", mut presets, 1_100).is_none() && presets.timed.len() == 1
+        freemix.api.vmix_tick(mut presets, 5_999)
+        assert vp_row() == .Some(0)
+        freemix.api.vmix_tick(mut presets, 6_000)
+        assert vp_row() == .Some(1) && Gear.orders().len() == 1
+        freemix.api.vmix_tick(mut presets, 26_000)
+        assert vp_row() == .Some(2) && Gear.orders().len() == 2
+        assert vp_data("Pause", mut presets, 26_100).is_none() && Gear.feed().state == .Held
+        assert vp_data("Pause", mut presets, 26_200).is_none() && Gear.orders().len() == 3
+        freemix.api.vmix_tick(mut presets, 35_000)
+        assert Gear.orders().len() == 3 && presets.timed.len() == 1
+        assert vp_data("PlayPause", mut presets, 35_100).is_none() && Gear.feed().state == .Current
+        freemix.api.vmix_tick(mut presets, 40_099)
+        assert vp_row() == .Some(2)
+        freemix.api.vmix_tick(mut presets, 40_100)
+        assert vp_row() == .Some(3)
+        assert vp_data("AutoNextOnOff", mut presets, 40_200).is_none() && presets.timed.is_empty()
+        freemix.api.vmix_tick(mut presets, 80_000)
+        assert vp_row() == .Some(3)
+        assert vp_data("AutoNextOnOff", mut presets, 81_000).is_none() && presets.timed.len() == 1
+        assert vp_data("AutoNextOff", mut presets, 81_100).is_none() && presets.timed.is_empty()
+    } } }
+}
+
+test "vmix data: a changed mapping, generation, serial or title ends the listener timer" {
+    for kind in 0..5 {
+        provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { ProbeEditors, ProbeProduction } {
+            let presets = freemix.api.VmixPresets.new()
+            assert vp_data("AutoNextOn", mut presets).is_none()
+            let row = Gear.feed()
+            let .Some(detail) = row.detail.take() else { assert false; return }
+            match kind {
+                0 => row.source = "other",
+                1 => detail.generation = .Some(2),
+                2 => detail.serial += 1,
+                3 => detail.title_revision = .Some(8),
+                _ => row.state = .Conflict,
+            }
+            row.detail = .Some(move detail)
+            Gear.set_feed(row)
+            freemix.api.vmix_tick(mut presets, 6_000)
+            assert presets.timed.is_empty() && Gear.orders().is_empty()
+        } } }
+    }
+}
+
+test "vmix data: no timer on a passing address, no hidden title overwrite or elevated access" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { ProbeEditors, ProbeProduction } {
+        let passing = freemix.api.VmixPresets.passing()
+        assert vp_data("AutoNextOn", mut passing).is_some() && passing.timed.is_empty()
+        let presets = freemix.api.VmixPresets.new()
+        let graphics = vp_caller(2, .Graphics)
+        let web = freemix.ingress.CallerContext { web: true, ..graphics }
+        for caller in [web, vp_caller(3, .Operator), vp_caller(4, .Viewer)] {
+            assert vp_as(caller, "Function=DataSourcePause&Value=scores", "freeze", mut presets).is_some()
+            assert vp_as(caller, "Function=DataSourceAutoNextOn&Value=scores", "advance", mut presets).is_some()
+        }
+        for value in ["", "sheet,tab,extra", "missing"] {
+            assert vp_as(graphics, "Function=DataSourceAutoNextOn&Value=${value}", "bad", mut presets).is_some()
+        }
+        assert Gear.orders().is_empty() && presets.timed.is_empty()
+        assert vp_data("PlayPause", mut presets).is_none() && Gear.feed().state == .Held
+        let row = Gear.feed()
+        let .Some(detail) = row.detail.take() else { assert false; return }
+        detail.title_revision = .Some(8)
+        row.detail = .Some(move detail)
+        Gear.set_feed(row)
+        assert vp_data("Play", mut presets).is_some() && Gear.orders().len() == 1 && Gear.feed().state == .Held
+    } } }
+}
+
+test "vmix data: pending orders and locked titles cannot start a timer" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { ProbeEditors, ProbeProduction } {
+        let presets = freemix.api.VmixPresets.new()
+        let caller = vp_caller(2, .Graphics)
+        for project in [true, false] {
+            let snapshot = freemix.ingress.Authority.snapshot()?
+            if project { snapshot.edit_locks.project = true } else { snapshot.edit_locks.inputs = [vp_wire(TITLE)] }
+            let desks = freemix.api.VmixDesks {}
+            let state = freemix.api.vmix_state(caller, snapshot, mut desks, freemix.api.VmixLive {}, presets, true)
+            let .Call(call) = freemix.api.parse_http_query("Function=DataSourceAutoNextOn&Value=scores")? else { assert false; return }
+            assert (try freemix.api.vmix_execute(caller, snapshot, state, call, "locked", 1_000, mut presets)).is_err()
+        }
+        let row = Gear.feed()
+        let .Some(detail) = row.detail.take() else { assert false; return }
+        detail.waiting = true
+        row.detail = .Some(move detail)
+        Gear.set_feed(row)
+        assert vp_data("AutoNextOn", mut presets).is_some()
+        assert vp_data("Pause", mut presets).is_some()
+        assert presets.timed.is_empty() && Gear.orders().is_empty()
+    } } }
+}

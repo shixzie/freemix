@@ -82,6 +82,8 @@ pub enum ReplayLibraryChange {
     /// Puts events and reels in a bin, and takes them out of `from` if there is one.
     Place { bin: u32, from: Option<u32>, events: Vec<u32>, reels: Vec<u64> }
     Take { bin: u32, events: Vec<u32>, reels: Vec<u64> }
+    /// A bin uses this speed when it cues the event. Full clears the override.
+    PlaylistSpeed { event: u32, speed: ReplaySpeed }
 }
 
 /// Show frames, the end exclusive, counted as those of an event are.
@@ -151,6 +153,7 @@ pub fn ReplayLibraryChange.is_valid(c: ReplayLibraryChange) -> bool {
         .Place { bin, from, events, reels } => bin != 0 && from != .Some(0) && from != .Some(bin) &&
             library_events(events, 0) && library_reels(reels) && events.len() + reels.len() > 0,
         .Take { bin, events, reels } => bin != 0 && library_events(events, 0) && library_reels(reels) && events.len() + reels.len() > 0,
+        .PlaylistSpeed { event, .. } => event != 0,
     }
 }
 
@@ -168,6 +171,7 @@ pub fn ReplayLibraryChange.token(c: ReplayLibraryChange) -> str {
         .DeleteBin { .. } => "replay_bin_delete"
         .Place { .. } => "replay_bin_place"
         .Take { .. } => "replay_bin_take"
+        .PlaylistSpeed { .. } => "replay_playlist_speed"
     }
 }
 
@@ -232,10 +236,13 @@ pub struct ReelBuild {
     @std.Json(omit_empty: true) pub angle: Option<WireInputId> = .None
     pub speed_percent: u8 = 100
     pub dissolve_frames: u32 = 0
+    /// A bin in playlist order uses each event's main angle and playlist speed.
+    @std.Json(omit_empty: true) pub playlist_order: Option<bool> = .None
 }
 
 pub fn ReelBuild.is_valid(b: ReelBuild) -> bool {
     if b.angle is .Some(a) { if a.value == 0 { return false } }
+    if b.playlist_order == .Some(true) && (b.filter.bin.is_none() || b.angle.is_some() || b.speed_percent != 100) { return false }
     b.reel != 0 && reel_name_is_valid(b.name) && b.filter.is_valid() && b.dissolve_frames <= MAX_REEL_DISSOLVE_FRAMES &&
         ReplaySpeed.from_percent(b.speed_percent) is .Some(_)
 }
