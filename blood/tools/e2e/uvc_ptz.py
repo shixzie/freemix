@@ -132,11 +132,11 @@ def place(text):
 
 
 def rest(seconds, text):
-    """Waits until the daemon calls the camera at rest and tells its place."""
+    """Waits until the daemon says that nothing moves the camera any more, and tells its place."""
     end = time.monotonic() + seconds
     while True:
         now = line()
-        if " ready resting" in now and place(now): return place(now)
+        if (" ready resting" in now or " ready settled" in now) and place(now): return place(now)
         if " lost" in now or time.monotonic() > end: fail("%s: %s" % (text, now))
         time.sleep(0.05)
 
@@ -164,6 +164,10 @@ for kind in ("cached", "live"):
     need(true[0] >= STEP - 60 and true[1] >= STEP - 60, "one axis of the diagonal did not move")
     need(close(true, [x * STEP for x in at], STEP), "the motors are elsewhere")
     ok("%s: a diagonal moves both axes" % kind)
+    # Only the camera whose readings follow its motors may be called at rest.
+    said = line()
+    need((" ready resting" if kind == "live" else " ready settled") in said, said)
+    ok("%s: the daemon says %s" % (kind, "that it rests" if kind == "live" else "only that every order was sent"))
 
     ptz("goto", 1, 6, -4)
     at = rest(20, "a place is reached"); true = truth()
@@ -175,6 +179,13 @@ for kind in ("cached", "live"):
     first = truth(); time.sleep(0.6); second = truth()
     need(first == second and first[0] < 60 * STEP, "after the stop the motors went from %r to %r" % (first, second))
     ok("%s: a confirmed stop is a stop of the motors" % kind)
+
+    # Half the speed that the daemon assumes of a camera that repeats its orders.
+    tune(speed=18000); ptz("goto", 1, -6, 2)
+    at = rest(30, "a slow motor"); true = truth(); tune()
+    print("    slow motors: the daemon says %r, they stand at %r" % (at, true))
+    need(at == (-6, 2) and close(true, (-6 * STEP, 2 * STEP), STEP / 2), "the daemon did not wait for slow motors")
+    ok("%s: nothing is called finished while a slow motor travels" % kind)
 
     # Five readings and the input check take longer than one turn of 40 ms. A cached reading never reaches the camera.
     tune(answer_ms=15); ptz("nudge", 1, -1000, 0); time.sleep(0.8); tune()
