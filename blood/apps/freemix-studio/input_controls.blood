@@ -127,23 +127,6 @@ priv fn merge_details(view: freemix.studio_admin.OutputView, base: InputDraft, m
     (InputDraft { name, category, color }, a || b || c)
 }
 
-priv fn offline_text(reason: str) -> freemix.ui.GuideText {
-    match reason {
-        "source_missing" => freemix.ui.guide_text("source missing", "falta la fuente"),
-        "source_changed" => freemix.ui.guide_text("source changed", "la fuente ha cambiado"),
-        "unsupported" => freemix.ui.guide_text("unsupported format", "formato no admitido"),
-        "decode_failed" => freemix.ui.guide_text("cannot decode", "no se puede decodificar"),
-        "tool_unavailable" => freemix.ui.guide_text("media tool missing", "falta la herramienta multimedia"),
-        "device_unavailable" => freemix.ui.guide_text("device unavailable", "dispositivo no disponible"),
-        "network_unavailable" => freemix.ui.guide_text("network unavailable", "red no disponible"),
-        "login_refused" => freemix.ui.guide_text("the server refuses the login", "el servidor rechaza las credenciales"),
-        "certificate_untrusted" => freemix.ui.guide_text("the server's certificate is not trusted", "el certificado del servidor no es de confianza"),
-        "needs_native_media" => freemix.ui.guide_text("title file not read; start the server with --native-media",
-            "archivo de rótulo sin leer; inicie el servidor con --native-media"),
-        _ => freemix.ui.guide_text("source unavailable", "fuente no disponible"),
-    }
-}
-
 priv fn input_state_text(view: freemix.studio_admin.OutputView, row: freemix.protocol.InputStatus,
     lang: freemix.ui.GuideLanguage = .En) -> str {
     if !view.online { return freemix.ui.guide_text("Unknown while offline", "Desconocido sin conexión").pick(lang) }
@@ -154,7 +137,7 @@ priv fn input_state_text(view: freemix.studio_admin.OutputView, row: freemix.pro
     if row.shows is .Some(source) { parts.push(freemix.ui.guide_text("Virtual from ${source.value}", "Virtual de ${source.value}").pick(lang)) }
     if s.closed { parts.push(freemix.ui.guide_text("Closed", "Cerrada").pick(lang)) }
     else if s.offline is .Some(reason) {
-        parts.push("${freemix.ui.guide_text("OFFLINE", "SIN CONEXIÓN").pick(lang)}: ${offline_text(reason).pick(lang)}")
+        parts.push("${freemix.ui.guide_text("OFFLINE", "SIN CONEXIÓN").pick(lang)}: ${freemix.ui.input_offline_text(reason).pick(lang)}")
     } else if s.preparing { parts.push(freemix.ui.guide_text("Preparing", "Preparando").pick(lang)) }
     else if s.without_sound == .Some(true) { parts.push(freemix.ui.guide_text("LIVE WITHOUT ITS SOUND", "EN VIVO SIN SU SONIDO").pick(lang)) }
     if s.paused { parts.push(freemix.ui.guide_text("Paused", "En pausa").pick(lang)) }

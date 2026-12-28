@@ -5495,6 +5495,13 @@ implementation). Each part adds its sentence here when it lands.
   (advanced between samples and still accepting work) and
   `encoder.hardware_draining` (stopping), with `encoder.hardware_limit`
   unavailable when the device session limit cannot be measured.
+- A Stinger row of a snapshot or a status sample can have `clip`, only while a
+  preloaded slot is not ready: `Loading` with `frames` read so far and `of`,
+  about how many the file has (0 if that is not known), or `Refused` with
+  `fault`: `Capacity`, `TooLarge`, `NotFound`, `Denied`, `Unsupported`,
+  `Empty`, `Damaged`, `Changed`, `Failed`, or `Offline` with the `reason` of
+  the input's availability. `readiness` stays `Missing` meanwhile, because the
+  fallback for missing media applies. Durable events never carry `clip`.
 - On a running local `pipewire/NAME` video bridge the optional daemon
   report field `device_ports[].device.transport` is `pipewire_shm` for a
   negotiated PipeWire shared memory connection. A `syphon/NAME` bridge

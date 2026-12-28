@@ -143,7 +143,7 @@ pub fn room_reasons() -> Vec<(str, str)> {
     out
 }
 
-priv const ROOM_REASONS: [(str, str, str); 30] = [
+priv const ROOM_REASONS: [(str, str, str); 33] = [
     ("this session lacks the select_preview permission", "Your role may not choose Preview.", "Tu rol no puede elegir la vista previa."),
     ("this session lacks the transition permission", "Your role may not switch the show or run outputs.", "Tu rol no puede conmutar la producción ni manejar las salidas."),
     ("this session lacks the control_audio permission", "Your role may not change the sound.", "Tu rol no puede cambiar el sonido."),
@@ -158,6 +158,9 @@ priv const ROOM_REASONS: [(str, str, str); 30] = [
     ("Configure this Stinger slot first.", "This Stinger slot is empty.", "Este espacio de stinger está vacío."),
     ("Enable preload and save this slot before firing.", "This Stinger is not set to load ahead.", "Este stinger no está configurado para precargarse."),
     ("Wait for this Stinger slot to be ready.", "This Stinger is still loading, or its file is missing.", "Este stinger aún se está cargando o falta su archivo."),
+    ("This Stinger is still loading.", "This Stinger is still loading.", "Este stinger aún se está cargando."),
+    ("There is no memory free for this Stinger.", "There is no memory free for this Stinger.", "No hay memoria libre para este stinger."),
+    ("This Stinger's clip could not be loaded.", "This Stinger’s clip could not be loaded.", "No se pudo cargar el clip de este stinger."),
     ("The Stinger cut point exceeds this duration.", "The duration is shorter than this Stinger’s cut point.", "La duración es menor que el punto de corte de este stinger."),
     ("Main needs an idle Preview bus for this Stinger.", "Put another input on Preview first, and let transitions end.", "Pon antes otra entrada en vista previa y deja que terminen las transiciones."),
     ("Choose a duration of 1 to 3600 frames.", "Choose a duration up to 10 seconds.", "Elige una duración de hasta 10 segundos."),
@@ -194,7 +197,37 @@ pub struct RoomInput {
 pub struct RoomOverlay { pub slot: u64, pub source: u64, pub on: bool }
 
 @derive(Eq, Show, std.Json)
-pub struct RoomStinger { pub slot: u64, pub input: u64, pub ready: bool }
+pub struct RoomStinger {
+    pub slot: u64
+    pub input: u64
+    pub ready: bool
+    /// "ready", "loading", "memory", "offline", "failed" or "off".
+    pub state: str
+    /// The token of the reason, for "offline" and "failed". Empty if nobody knows it.
+    pub fault: str
+    /// How far a clip that loads is, if that is known.
+    pub percent: Option<u8>
+}
+
+pub fn room_stinger(row: freemix.protocol.StingerStatus) -> RoomStinger {
+    let percent: Option<u8> = .None
+    let fault = ""
+    let state = match row.stage() {
+        .Ready => "ready",
+        .Loading { percent: so_far } => {
+            percent = so_far
+            "loading"
+        }
+        .Refused { fault: .Capacity } => "memory",
+        .Refused { fault: refused } => {
+            fault = refused.token()
+            if refused is .Offline { .. } { "offline" } else { "failed" }
+        }
+        .Missing => "failed",
+        .NotRequested => "off",
+    }
+    RoomStinger { slot: row.slot.number.to_u64(), input: row.media_input.value, ready: row.preload && row.readiness == .Ready, state, fault, percent }
+}
 
 @derive(Eq, Show, std.Json)
 pub struct RoomMix {
@@ -325,7 +358,7 @@ pub fn room_view(model: freemix.ui.StudioModel, snapshot: freemix.protocol.Snaps
         black, dark: std.num.min(model.realized_fade_to_black.position.numerator.to_u64() * 1_000 / freemix.protocol.FadeToBlackPosition.black().numerator.to_u64(), 1_000),
         inputs, mixes, outputs,
         overlays: snapshot.overlays.map { o => RoomOverlay { slot: o.channel.number.to_u64(), source: if o.source is .Some(s) { s.value } else { 0 }, on: o.active } },
-        stingers: model.stingers.map { s => RoomStinger { slot: s.slot.number.to_u64(), input: s.media_input.value, ready: s.preload && s.readiness == .Ready } },
+        stingers: model.stingers.map { s => room_stinger(s) },
         playlist: RoomList {
             state: match status.state { .Stopped => "stopped", .Armed { .. } => "armed", .Playing { .. } => "playing", .Paused { .. } => "paused", .Finished { .. } => "finished" },
             more: status.entries.len() > entries.len(), entries,

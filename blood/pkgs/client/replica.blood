@@ -539,7 +539,7 @@ priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.Snaps
             }
         }
         .SecondaryMixLive { states } | .StingerSlotsChanged { states, .. } => {
-            if payload is .StingerSlotsChanged { stingers, .. } { snapshot.stingers = stingers.clone() }
+            if payload is .StingerSlotsChanged { stingers, .. } { snapshot.stingers = freemix.protocol.stingers_after_edit(stingers, snapshot.stingers) }
             snapshot.secondary_mix_states = states.clone()
             if (try snapshot.validate_banks()).is_err() {
                 fail ClientError.InvalidEvent { reason: "invalid live bank graph" }
