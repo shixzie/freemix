@@ -85,8 +85,8 @@ def main():
     bundle, clip = ROOT + "/show.freemix", ROOT + "/program.mkv"
     new_show(bundle)
     d = Daemon(P, bundle, "--record-program", clip, "--record-on-start")
-    # Time enough for the change to arrive before its first key.
-    first = frame_of(d) + 5 * RATE
+    # Two runs of freemix-cli must end before the first key, on a busy machine too.
+    first = frame_of(d) + 15 * RATE
     sent = {str(MARK): [[first, 0, 0], [first + LENGTH, 4 * LENGTH, 0]],
             str(EASED): [[first + START, FROM, CUBIC_IN_OUT], [first + END, TO[EASED], 0]],
             str(BACK): [[first + START, FROM, BACK_OUT], [first + END, TO[BACK], 0]]}
