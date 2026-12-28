@@ -146,9 +146,7 @@ def clocks(bundle):
     time.sleep(2)
     d = Daemon(bundle)
     c = d.clocks()
-    # Still where it was started from: the daemon answered before its first frame and did not know the time.
-    early = "; EXPECTED until the branch tell-time is in: tell_time() is never called" if c["Up"][0] == held[0] else ""
-    check("a running timer goes on through kill -9, with the time the daemon was away", c["Up"][1] == "Running" and near(c["Up"][0], held[0] + c["Up"][3] - again, 0.2), "%s, expected %.3f%s" % (c["Up"][:3], held[0] + c["Up"][3] - again, early))
+    check("a running timer goes on through kill -9, with the time the daemon was away", c["Up"][1] == "Running" and near(c["Up"][0], held[0] + c["Up"][3] - again, 0.2), "%s, expected %.3f" % (c["Up"][:3], held[0] + c["Up"][3] - again))
     check("an expired one stays at zero", c["Down"][0] == 0 and c["Down"][1] == "Expired", c["Down"][:3])
     d.must("clock", "reset", number["Up"])
     check("reset puts it back", d.clocks()["Up"][:2] == (0, "Idle"), d.clocks()["Up"][:3])
