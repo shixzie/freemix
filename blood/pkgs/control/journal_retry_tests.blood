@@ -207,3 +207,67 @@ test "journal flight: a trigger whose record landed and was then refused by the 
         }
     }
 }
+
+test "journal flight: a second outage is reported again and starts with quick retries" {
+    provide { SoundDisk } {
+        let core = jf_trigger_core()?
+        provide { freemix.persistence.ProjectPersistence.Behind } {
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            let told: u64 = 0
+            for frame in 1..=260 {
+                told += tick_control(mut core, frame, frame * 33).diagnostics.len()
+                if core.journal_busy() { let _ = jf_fail(true) }
+            }
+            assert told == 1 && jf_outcomes(core) == [InputTriggerOutcome.Expired].to_vec() && !core.journal_busy()
+            // The disk is well: input 1 comes back to Program, and then input 2 does.
+            assert jf_send(mut core, "away", .Cut) is .Err(.Pending)
+            jf_serve(core, mut disk)
+            let _ = tick_control(mut core, 261, 261 * 33)
+            assert jf_send(mut core, "back", .Cut) is .Err(.Pending)
+            jf_serve(core, mut disk)
+            // It fails again for the trigger that this sets off.
+            let asked: Vec<u64> = []
+            for frame in 262..=300 {
+                told += tick_control(mut core, frame, frame * 33).diagnostics.len()
+                if core.journal_busy() && jf_fail(true) { asked.push(frame) }
+            }
+            assert core.revision() == 3 && told == 2
+            assert asked == [262, 265, 268, 271, 274]
+            freemix.persistence.JournalLane.close()
+        }
+    }
+}
+
+test "journal flight: the retries of a script are counted from the frame on which the failure landed" {
+    provide { SoundDisk } {
+        let core = ControlCore.from_project(jf_config(), pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        sp_start(mut core, 1, "cut 3\n")?
+        let base = core.revision()
+        provide { freemix.persistence.ProjectPersistence.Behind } {
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            let asked: Vec<u64> = []
+            let since: Option<u64> = .None
+            for frame in 1..=320 {
+                let _ = sp_tick(mut core, frame)
+                if !core.append_under_way() {
+                    // The check after a failure takes no time.
+                    if core.journal_busy() { let _ = jf_fail(true) }
+                } else if since is .Some(from) {
+                    // The disk thinks for 30 frames, which is longer than the longest wait.
+                    if frame >= from + 30 {
+                        let _ = jf_fail(true)
+                        since = .None
+                    }
+                } else {
+                    asked.push(frame)
+                    since = .Some(frame)
+                }
+            }
+            assert asked == [1, 34, 67, 100, 133, 190, 247, 304] && core.revision() == base
+            freemix.persistence.JournalLane.close()
+        }
+    }
+}

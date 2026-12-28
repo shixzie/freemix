@@ -83,7 +83,7 @@ pub struct InputTriggers {
     priv pending: Vec<InputTriggerPending>
     priv reports: Vec<InputTriggerReport>
     priv next_seq: u64
-    /// Attempts in a row that the disk failed. The operator is told of the first.
+    /// Attempts in a row that the disk failed. The first is reported. Zero again as soon as no action waits.
     priv journal_failures: u64
     priv journal_next: u64
     priv echo: TriggerEcho = TriggerEcho {}
@@ -334,12 +334,20 @@ priv fn input_trigger_command(item: InputTriggerPending, frame: u64, revision: u
 /// accepted. After a failed append nothing overtakes the unsaved action.
 pub fn run_input_triggers(mut core: ControlCore, mut triggers: InputTriggers, mut tick: freemix.engine.FrameTick,
     submit: (mut ControlCore, freemix.protocol.CommandMessage) -> InputTriggerReply) {
-    if triggers.pending.is_empty() { return }
+    if triggers.pending.is_empty() {
+        triggers.journal_failures = 0
+        return
+    }
     let frame = core.now_frame
     let tried: u64 = 0
     while tried < MAX_INPUT_TRIGGER_FIRES_PER_FRAME {
         // An earlier action may have closed the input of a later one.
         input_trigger_prune(mut triggers, freemix.engine.authority_show_view(core.engine), frame)
+        if triggers.pending.is_empty() {
+            // What the disk failed is given up. The next failure is a new one.
+            triggers.journal_failures = 0
+            return
+        }
         if triggers.journal_failures > 0 && frame < triggers.journal_next { return }
         let .Some(at) = triggers.next_due(frame) else { return }
         tried += 1
