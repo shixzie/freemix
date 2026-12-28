@@ -163,6 +163,10 @@ test "V4L2 list: a camera that is back without a /dev/video0 is found, and only 
     assert camera_spots(list, "v4l2:usb-0000:00:14.0-1#Capture: Capture") == ["/dev/video1", "/dev/video2"].to_vec()
     assert camera_spots(list, "v4l2:platform:isp#Board") == ["/dev/video9"].to_vec()
     for key in ["v4l2:usb-0000:00:14.0-2#Capture: Capture", "pulse:mic", ""] { assert camera_spots(list, key).is_empty() }
+    // The number of the unit is no part of the key that a project saves.
+    let report = "Driver Info:\n\tCard type        : Cam\n\tBus info         : usb-1\n\tDevice Caps      : 0x1\n\t\tVideo Capture\nMedia Driver Info:\n\tDriver name      : uvcvideo\n\tSerial           :${" 7F2A"}\n\tBus info         : usb-1\n"
+    assert camera_node("/dev/video1", report)? is .Some(d) && d.key == "v4l2:usb-1#Cam" && d.serial == "7F2A"
+    assert camera_node("/dev/video1", std.text.replace(report, " 7F2A", ""))? is .Some(d) && d.serial == ""
 }
 
 test "PulseAudio inventory excludes defaults and separates sink monitors" {

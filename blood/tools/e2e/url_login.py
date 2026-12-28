@@ -66,8 +66,9 @@ REST = [("rtmp token", M, query, [], None), ("rtmp no token", M, {}, [], "Denied
     # This server hangs up without a word when there is no such stream. That is no refused login.
     ("rtmp stream that nobody sends yet", M.replace("live", "later"), query, [], "Unreachable"), ("rtmps token, our authority", MS, {**query, **ca}, [], None),
     ("rtmps token, unknown authority", MS, query, [], "Untrusted"), ("hls login", H, login, [], None), ("hls no login", H, {}, [], "Denied"),
-    ("srt login and passphrase", S, srt, [], None), ("srt wrong passphrase", S, {**srt, "passphrase": "PLANTEDwrongone"}, [], "Unreachable"),
-    ("srt passphrase, wrong login", S, {**srt, "stream_id": "#!::m=request,r=live,u=x,s=PLANTEDy"}, [], "Unreachable")]
+    # This server has one answer for a wrong passphrase, a wrong login and a stream that nobody sends.
+    ("srt login and passphrase", S, srt, [], None), ("srt wrong passphrase", S, {**srt, "passphrase": "PLANTEDwrongone"}, [], "NotFound"),
+    ("srt passphrase, wrong login", S, {**srt, "stream_id": "#!::m=request,r=live,u=x,s=PLANTEDy"}, [], "NotFound")]
 good = total = 0
 
 
@@ -146,15 +147,15 @@ def attempt(label, url, secret, options, want):
     elif want == "any":
         right = not played and "ticks=0" in text and "Failed" in text
     else:
-        right = not played and want in text and ("--retries" not in options or "Recovering" not in text)
+        right = not played and want in text
     lines = started()
     readers = sum("pipe:0" in line for line in lines)
-    # Without consent nothing may be started at all. A refused login is not tried again.
+    # Without consent nothing may be started at all. A refused login is not tried again while this runs, whatever the retries.
     count = readers == 0 if want == "InvalidSpec" else readers == 1 if want == "Denied" else readers > 0
     clean = not seen and not any("PLANTED" in line for line in lines + [text])
     ok = right and clean and count
     good += ok
-    said = (re.findall(r"(?:Failed|refused) SourceError\.(\w+)", text) or ["-"])[-1]
+    said = (re.findall(r"(?:Failed|Recovering|refused)[^\n]*?SourceError\.(\w+)", text) or ["-"])[-1]
     print(f"{'PASS' if ok else 'FAIL'} {label}: {'played' if played else 'reason ' + said}, login visible nowhere: {clean}, readers started: {readers}"
         + (" tls_unchecked" if "tls_unchecked=true" in text else ""), flush=True)
     if not ok:

@@ -93,6 +93,7 @@ pub fn camera_node(path: str, report: str) -> Option<Device> fails { DeviceError
     if !node_path(path) { fail DeviceError.InvalidSelection }
     let card = ""
     let bus = ""
+    let serial = ""
     let capture = false
     let in_caps = false
     for raw in report.split("\n") {
@@ -102,6 +103,7 @@ pub fn camera_node(path: str, report: str) -> Option<Device> fails { DeviceError
             let split = std.text.find(line, ":") ?? line.len()
             if line.starts_with("Card type") { card = line[split + 1..].trim() }
             if line.starts_with("Bus info") { bus = line[split + 1..].trim() }
+            if line.starts_with("Serial") { serial = line[split + 1..].trim() }
         } else if in_caps && (line == "Video Capture" || line == "Video Capture Multiplanar") {
             capture = true
         }
@@ -110,7 +112,7 @@ pub fn camera_node(path: str, report: str) -> Option<Device> fails { DeviceError
     if !valid_text(card) || !valid_text(bus) || bus.contains("#") { fail DeviceError.MalformedInventory }
     .Some(Device {
         backend: .V4l2, kind: .Camera, key: "v4l2:${bus}#${card}", label: card,
-        source: path.clone(), modes: parse_modes(report)?
+        source: path.clone(), modes: parse_modes(report)?, serial
     })
 }
 

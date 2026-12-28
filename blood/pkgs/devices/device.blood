@@ -53,6 +53,8 @@ pub struct Device {
     pub modes: Vec<VideoMode> = []
     pub width: u64 = 0
     pub height: u64 = 0
+    /// What tells this unit from another of its make, where it says so; else empty. Not part of the key.
+    pub serial: str = ""
     priv source: str
 }
 
