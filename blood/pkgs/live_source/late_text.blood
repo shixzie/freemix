@@ -206,7 +206,7 @@ priv fn feed_late(mut s: Source, child: u64, now: u64) -> bool needs { freemix.p
             s.late = .Some(move late)
             return false
         }
-        let .Some(text) = told_filters(mut s, late.filters, late.tags ?? freemix.video.DeepTags {}) else {
+        let .Some(text) = told_filters(mut s, late.filters, late.tags.clone() ?? freemix.video.DeepTags {}) else {
             s.late = .Some(move late)
             return false
         }

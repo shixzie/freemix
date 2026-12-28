@@ -130,7 +130,7 @@ priv fn hdr_source(s: HdrSignal) -> str {
 /// another's place, also those of their own `haldclutsrc`; whoever allowed for that would have wrong colours once it
 /// is mended.
 priv fn hdr_filters(s: HdrSignal, table: str) -> str {
-    let pixel = if s.alpha { "rgba64le" } else { HDR_PIXEL }
+    let pixel = if s.alpha { "rgba64le" } else { HDR_PIXEL.clone() }
     let form = graph_word("pixel_format=${HDR_PIXEL}:video_size=${HDR_SIDE}x${HDR_SIDE}", 2)
     "format=${pixel}[hv];movie=filename=${graph_word(table, 2)}:format_name=rawvideo:format_opts=${form},format=${pixel}[ht];[hv][ht]haldclut=clut=first:interp=tetrahedral,"
 }
