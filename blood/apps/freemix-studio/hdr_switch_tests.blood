@@ -75,15 +75,15 @@ test "hdr switch: a first press on air arms the button and says what stops and f
 /// Points that a text takes in the bold 13 of the detail line. Nothing can be measured without a Mac, so this is an
 /// estimate: every letter counts as one of the wider ones of its kind.
 priv fn hdr_line_points(text: str) -> f64 {
-    let em = 0.0
+    let em = 0.0f64
     for c in text.chars() {
         // Vowel marks stand over their letter.
         if c >= 0x64B && c <= 0x652 { continue }
-        em += if c == 'I' || c == ' ' || c == ',' || c == ':' || c == '\'' { 0.28 }
-            else if c == 'i' || c == 'l' || c == 'r' || c == 't' || c == 'f' { 0.39 }
-            else if c >= 'A' && c <= 'Z' { 0.75 } else { 0.56 }
+        em += if c == 'I' || c == ' ' || c == ',' || c == ':' || c == '\'' { 0.28f64 }
+            else if c == 'i' || c == 'l' || c == 'r' || c == 't' || c == 'f' { 0.39f64 }
+            else if c >= 'A' && c <= 'Z' { 0.75f64 } else { 0.56f64 }
     }
-    em * 13.0
+    em * 13.0f64
 }
 
 test "hdr switch: beside the button the line says on air and what becomes of the HDR, whole, in three languages" {
