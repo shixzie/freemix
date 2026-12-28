@@ -9,8 +9,12 @@ namespace freemix.engine
 //
 // Another item, a restart and a new pass all give the list a new cue, which is
 // a new starting point. A mark that the old item had not reached is not made
-// up for, also when the item gives way early to a transition. An item without
-// a known length has no marks before its end.
+// up for, with one exception: an item that gives way by itself has ended, so
+// its marks before the end fire then, once. This is where a mark fires that
+// lies inside the transition to the next item, or in a part that the file
+// claims and does not have. An action `Next` on the same list comes too late
+// there, and skips the item that has just begun. An item without a known
+// length has no marks before its end.
 
 /// A reader reports from the first frame of an item. A first report further in
 /// than this comes from one that was lost before anyone looked.
@@ -27,7 +31,7 @@ priv fn trigger_list_frames(ms: u64, rate: freemix.types.FrameRate) -> u64 {
 priv fn trigger_list_clip(slot: ShowMediaList, rate: freemix.types.FrameRate) -> TriggerClip {
     let out = TriggerClip {
         input: slot.input, cue: slot.cue_generation, active: slot.playing && !slot.ended, ended: slot.ended,
-        loops: 0, elapsed: 0, length: 0, complete: false, list: true, placed: false,
+        loops: 0, elapsed: 0, length: 0, complete: false, list: true, placed: false, gave_way: slot.gave_way,
     }
     let .Some(at) = slot.timing else { return out }
     if !slot.provider || at.cue != slot.cue_generation || at.item != slot.list.active || at.cycle != slot.list.cycle { return out }
@@ -37,6 +41,13 @@ priv fn trigger_list_clip(slot: ShowMediaList, rate: freemix.types.FrameRate) ->
         out.length = trigger_list_frames(whole, rate)
         out.complete = true
     }
+    out
+}
+
+/// An item as it was when the list went on without it.
+priv fn trigger_list_over(before: TriggerClip) -> TriggerClip {
+    let out = before
+    out.over = true
     out
 }
 

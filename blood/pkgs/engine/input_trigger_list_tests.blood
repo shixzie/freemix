@@ -87,7 +87,7 @@ test "input trigger list: back to the start arms the marks again, and one item i
     let watch = tli_watch(show, tli_marks())
     assert tli_play(mut watch, mut show, 0, 5, .Some(333)) == [(1, 3)]
     tli_do(mut watch, mut show, .Restart)
-    assert tli_play(mut watch, mut show, 0, 5, .Some(333)) == [(1, 3)]
+    assert tli_play(mut watch, mut show, 0, 10, .Some(333)) == [(1, 3), (2, 8)]
     show.media_lists[0].list.items = [le_item(7, "b")]
     show.media_lists[0].list.options.auto_next = true
     show.media_lists[0].list.options.loop_list = true
@@ -135,11 +135,56 @@ test "input trigger list: armed while the reader is lost, a mark that was passed
 test "input trigger list: the last item ends where its file does, and not where the file claims" {
     let show = tli_show()
     let watch = tli_watch(show, [.PlaybackTime { frames: 10 }, .PlaybackTime { frames: 50 }, .PlaybackRemaining { frames: 20 }, .Completed])
-    // It states a hundred frames and has ten.
+    // It states a hundred frames and has ten. What it had left is over, and the time from the start never came.
     assert tli_play(mut watch, mut show, 0, 9, .Some(3_333)).is_empty()
     let (cue, item, cycle) = (show.media_lists[0].cue_generation, show.media_lists[0].list.active, show.media_lists[0].list.cycle)
     observe_list_timing(mut show.media_lists[0], .Some(MediaListTiming { cue, item, cycle, position_ms: 333, duration_ms: .Some(3_333) }))
     show.media_lists[0].ended = true
     watch.observe_media(show, 10)
-    assert tli_hits(mut watch, 10) == [(1, 10), (4, 10)]
+    assert tli_hits(mut watch, 10) == [(1, 10), (3, 10), (4, 10)]
+}
+
+/// The list goes on by itself. Returns the rules that fire at that.
+priv fn tli_leave(mut watch: InputTriggerWatch, mut show: ShowState) -> Vec<u64> {
+    let events: Vec<EngineEvent> = []
+    let from = show.media_lists[0].list.active
+    assert apply_media_control(mut show, input5(), .Advance { from }, mut events).is_ok()
+    watch.observe(show, events, show.current_frame)
+    tli_hits(mut watch, 0).map { hit => hit.0 }
+}
+
+test "input trigger list: a mark inside the transition fires once, when the item gives way by itself" {
+    let show = tli_show()
+    show.media_lists[0].list.options.auto_next = true
+    show.media_lists[0].list.options.loop_list = true
+    // An item of a hundred frames goes 15 frames before its end.
+    let watch = tli_watch(show, [.PlaybackRemaining { frames: 30 }, .PlaybackRemaining { frames: 10 }, .PlaybackTime { frames: 95 }, .PlaybackRemaining { frames: 15 }])
+    for _ in 0..4 {
+        assert tli_play(mut watch, mut show, 0, 85, .Some(3_333)) == [(1, 70), (4, 85)]
+        assert tli_leave(mut watch, mut show) == [2]
+        assert tli_play(mut watch, mut show, 0, 20, .Some(3_333)).is_empty()
+        tli_do(mut watch, mut show, .Restart)
+    }
+    // An operator who leaves the item at the same place drops the mark.
+    assert tli_play(mut watch, mut show, 0, 85, .Some(3_333)) == [(1, 70), (4, 85)]
+    tli_do(mut watch, mut show, .Next)
+}
+
+test "input trigger list: an item that gives way fires nothing that it had passed, never had or could not know" {
+    let show = tli_show()
+    show.media_lists[0].list.options.auto_next = true
+    show.media_lists[0].list.options.loop_list = true
+    let watch = tli_watch(show, tli_marks())
+    // Late, on a slow disk: the mark came in its own time.
+    assert tli_play(mut watch, mut show, 0, 9, .Some(333)) == [(1, 3), (2, 8)]
+    assert tli_leave(mut watch, mut show).is_empty()
+    // No known length.
+    assert tli_play(mut watch, mut show, 0, 9) == [(1, 3)]
+    assert tli_leave(mut watch, mut show).is_empty()
+    // Two frames long, so it never had more than two left.
+    assert tli_play(mut watch, mut show, 0, 1, .Some(66)).is_empty()
+    assert tli_leave(mut watch, mut show).is_empty()
+    // It claims a hundred frames and ends after five.
+    assert tli_play(mut watch, mut show, 0, 5, .Some(3_333)) == [(1, 3)]
+    assert tli_leave(mut watch, mut show) == [2]
 }

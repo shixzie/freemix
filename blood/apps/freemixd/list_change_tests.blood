@@ -25,7 +25,7 @@ priv layer ListEndReader(length: u64): freemix.live_source.Sources needs { freem
     ..
 }
 
-/// Input 1 is a list of the items 4, 7 and 9. Shortcut 8 takes the third input, 9 is Next on the list.
+/// Input 1 is a list of the items 4, 7 and 9. Shortcuts 8 and 10 take the third and fourth input, 9 is Next on the list.
 priv fn lct_project(kind: freemix.model.MediaListTransitionKind) -> freemix.model.Project fails { BootError } {
     let p = test_list_project()?
     p.settings.frame_rate = freemix.types.FPS_30
@@ -36,6 +36,7 @@ priv fn lct_project(kind: freemix.model.MediaListTransitionKind) -> freemix.mode
     p.shortcuts = [
         freemix.model.Shortcut { id: 8, name: "Third", action: .Actions { actions: [.Take { input: .Fixed { input: p.inputs[2].id } }] } },
         freemix.model.Shortcut { id: 9, name: "Next", action: .Actions { actions: [.Media { input: .Fixed { input: p.inputs[0].id }, operation: .Next }] } },
+        freemix.model.Shortcut { id: 10, name: "Fourth", action: .Actions { actions: [.Take { input: .Fixed { input: p.inputs[3].id } }] } },
     ]
     p
 }
@@ -132,4 +133,24 @@ test "list change: a rule's Next that waits for the disk beside the list's own c
             freemix.persistence.JournalLane.close()
         } }
     }
+}
+
+test "list change: the reader's own hand-over fires a mark inside the fade, and one before it keeps its frame" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, CountedReader } { provide { ListEndReader(45) } {
+        let p = lct_project(.Fade)?
+        let list = p.inputs[0].id.value
+        let core = lct_core(p, [gtd_rule(1, list, .PlaybackRemaining { frames: 30 }, 8), gtd_rule(2, list, .PlaybackRemaining { frames: 10 }, 10)])?
+        let media = std.sync.Mutex.new(lct_media(core, p)?)
+        defer { let _ = std.sync.Mutex.into_inner(move media) }
+        for frame in 1..=15 { assert lct_frame(mut core, media, frame) == 0 }
+        assert core.revision() == 0
+        // A rule acts on the frame after its mark.
+        assert lct_frame(mut core, media, 16) == 0 && core.show().current_program() == .Some(p.inputs[2].id)
+        for frame in 17..=29 { assert lct_frame(mut core, media, frame) == 0 }
+        assert core.revision() == 1 && lct_item(core) == 4
+        // 15 frames before the end.
+        assert lct_frame(mut core, media, 30) == 0 && core.revision() == 2 && lct_item(core) == 7
+        let _ = freemix.control.tick_control_in_place(mut core, 31, 1_033)
+        assert core.revision() == 3 && core.show().current_program() == .Some(p.inputs[3].id)
+    } }
 }

@@ -488,8 +488,11 @@ priv fn tbl_accept(mut s: TbLink, line: str, now_ms: u64) needs { freemix.client
                 s.problem = tb_fine()
                 // Another show, or the same one opened again, has revisions and
                 // rules of its own.
+                // An event that is not known here can have changed a list.
+                s.list.desk = .None
                 if s.known.is_some() && s.known != s.server {
                     s.epoch += 1
+                    s.list = TblList {}
                     s.overview = .None
                     s.view = .None
                 }
@@ -690,7 +693,7 @@ priv fn trigger_board_link_frame(s: TbLink) -> TbFrame {
     TbFrame {
         data: TbData { online: live, epoch: s.epoch, role: if s.phase == .Greeting && !live { .None } else { s.role }, problem: s.problem.clone(),
             current: s.phase == .Live && !s.resync && !s.stale, stamp: s.stamp, server: s.server.clone(), inputs: s.inputs.clone(), shortcuts,
-            unnamed: s.entries.is_empty() && s.entry_count != 0, overview: s.overview.clone(), view, gone: s.gone, endless: tbl_endless(s) },
+            unnamed: s.entries.is_empty() && s.entry_count != 0, overview: s.overview.clone(), view, gone: s.gone, endless: tbl_endless(s), blends: tbl_blends(s) },
         answers: s.answers.clone(),
     }
 }

@@ -81,7 +81,10 @@ fn apply_list_control(
             slot.list.active = next.item
             slot.list.cycle = next.cycle
             slot.ended = false
-            if automatic { slot.playing = next.playing }
+            if automatic {
+                slot.playing = next.playing
+                slot.gave_way = .Some(slot.cue_generation)
+            }
             slot.cue_generation = slot.cue_generation.wrapping_add(1)
             events.push(EngineEvent.MediaListItemChanged { input: slot.input, item: slot.list.active })
             if automatic && !next.playing {

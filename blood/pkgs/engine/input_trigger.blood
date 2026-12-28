@@ -54,6 +54,10 @@ priv struct TriggerClip {
     list: bool = false
     /// False while the reader of a list has not said where it is.
     placed: bool = true
+    /// The cue whose item gave way by itself, for a list.
+    gave_way: Option<u64> = .None
+    /// It ended or gave way, so what was left of it will not come.
+    over: bool = false
 }
 
 @derive(Eq)
@@ -217,7 +221,7 @@ priv fn trigger_reached(mark: u64, before: TriggerClip, after: TriggerClip, wrap
 
 priv fn trigger_clip_matches(event: freemix.model.InputTriggerEvent, before: TriggerClip, after: TriggerClip, completed: bool) -> bool {
     let wrapped = after.loops != before.loops
-    // The reader of a list says how far it came. A length that its file only claims was not played.
+    // The reader of a list says how far it came, and a time from the start that it did not reach was not played.
     let over = completed && !after.list
     match event {
         .Completed => completed,
@@ -225,7 +229,7 @@ priv fn trigger_clip_matches(event: freemix.model.InputTriggerEvent, before: Tri
         .PlaybackRemaining { frames } => {
             // A clip no longer than this never had more than that left.
             let left = frames.to_u64()
-            before.complete && left < before.length && trigger_reached(before.length - left, before, after, wrapped, over)
+            before.complete && left < before.length && trigger_reached(before.length - left, before, after, wrapped, completed || after.over)
         },
         _ => false,
     }
@@ -412,7 +416,13 @@ pub fn InputTriggerWatch.observe_media(mut watch: InputTriggerWatch, show: ShowS
     for i in 0..now.len() {
         let after = now[i]
         let .Some(before) = earlier_clip(watch.clips, i, after.input) else { continue }
-        if before.cue != after.cue || before.list != after.list { continue }
+        if before.list != after.list { continue }
+        if before.cue != after.cue {
+            if after.list && before.active && after.gave_way == .Some(before.cue) {
+                watch.report(show, frame, .Clip { before, after: trigger_list_over(before), completed: false })
+            }
+            continue
+        }
         if after.list {
             let (was, seen) = trigger_list_step(before, after)
             before = was

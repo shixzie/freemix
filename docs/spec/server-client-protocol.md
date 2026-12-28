@@ -3712,6 +3712,13 @@ schema 77).
   and the list keeps its length; an item shorter than its transition steps
   on its first played frame after the first. The last item of a list that
   does not loop still plays to its end.
+- An input trigger's playback time and time remaining count within the
+  active item of a list, in program frames from its in mark. A time
+  remaining that the item has not reached when the list goes on by itself
+  fires then, once: it lies inside the transition, or the file is shorter
+  than it states. An operator's step drops it. An item of unknown length
+  has no time remaining. A trigger whose action is Next on the same list
+  acts after such a step and skips the item that has just begun.
 - The native daemon composites the outgoing and incoming decoders on the
   CPU into the list input's picture and mixes their sound with the
   transition's gains; the next item's file is opened ahead (prefetched) so

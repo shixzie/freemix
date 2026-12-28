@@ -70,6 +70,8 @@ priv struct TbData {
     gone: bool = false
     /// Items of a media list whose length is not known.
     endless: u32 = 0
+    /// For each other item, how many frames before its end the list goes on.
+    blends: Vec<u32> = []
 }
 
 @derive(Eq)

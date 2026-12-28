@@ -62,7 +62,13 @@ test "trigger board: a time before the end says in how many items of a list it c
         tblt_pass(mut r)?
         let again = tllt_asked()
         assert again.len() == 1 && again[0].request_id != asked[0].request_id
+        assert again[0].part is .Items { search, .. } && search == LBL_NO_ROWS
         tllt_reply(again[0].request_id, tllt_sheet(0))?
+        // The sums differ, so the rows are read once more.
+        tblt_pass(mut r)?
+        let rows = tllt_asked()
+        assert r.port.data.endless == 2 && rows.len() == 1 && rows[0].part is .Items { search, .. } && search.is_empty()
+        tllt_reply(rows[0].request_id, tllt_sheet(0))?
         tblt_pass(mut r)?
         assert r.port.data.endless == 0 && tb_arming_text(r.port.state, r.port.data) == tb_arm_text(r.port.state)
         // Another input starts without a count.
@@ -113,4 +119,67 @@ test "trigger board: what holds a rule back is said before the items it skips" {
     data.endless = 1
     s = tbt_state(data)
     assert tb_arming_text(s, data) == tb_arm_text(s) && !tb_run_text(data, off.rows[1]).en.contains("skips")
+}
+
+/// Items 1 to 4 of a list that fades for 15 frames. Item 3 comes in with a cut, and item 4 has no known length.
+priv fn tllt_fading(loop_list: bool) -> freemix.protocol.ListEditSheet {
+    let rows = lbt_rows([1, 2, 3, 4])
+    rows[2].transition = .Some(freemix.protocol.MediaListTransitionSpec { kind: .Cut, duration_frames: 15 })
+    rows[3].played_ms = .None
+    let sheet = lbt_sheet(rows)
+    sheet.input = 2
+    sheet.unknown = 1
+    sheet.options.loop_list = loop_list
+    sheet.options.transition = freemix.protocol.MediaListTransitionSpec { kind: .Fade, duration_frames: 15 }
+    sheet
+}
+
+test "trigger board: a rule inside the transition says in how many items it fires early" {
+    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+        let r = tblt_new(tllt_rules())
+        tblt_pass(mut r)?
+        td_hello(.Operator)?
+        let _ = tblt_serve(mut r)?
+        // In two pages. Operators see no addresses.
+        let sheet = tllt_fading(false)
+        for row in mut sheet.rows { row.uri = .None }
+        let first = sheet.clone()
+        first.rows = [sheet.rows[0].clone(), sheet.rows[1].clone()]
+        tllt_reply(r.link.list.id, .Items { sheet: first })?
+        tblt_pass(mut r)?
+        assert r.port.data.blends.is_empty()
+        let asked = tllt_asked()
+        assert asked.len() == 1 && asked[0].offset == 2 && asked[0].at == .Some(5)
+        let last = sheet.clone()
+        last.offset = 2
+        last.rows = [sheet.rows[2].clone(), sheet.rows[3].clone()]
+        tllt_reply(asked[0].request_id, .Items { sheet: last })?
+        tblt_pass(mut r)?
+        // Item 1 goes into a fade, 2 into a cut, 3 into a fade, and nothing follows 4.
+        assert r.port.data.blends == [15, 0, 15] && r.port.data.endless == 1
+        let line = tb_run_text(r.port.data, r.sheet.rows[1])
+        assert line.en.ends_with("skips 1 item   ·   early in 2 items") && line.es.ends_with("antes en 2 elementos")
+        assert !tb_run_text(r.port.data, r.sheet.rows[0]).en.contains("early")
+    }
+}
+
+test "trigger board: a rule at the start of the transition or before it is not early, and a list without Auto Next has none" {
+    let sheet = tllt_fading(true)
+    sheet.rows[3].played_ms = .Some(20_000)
+    let desk = freemix.ui.ListEditDesk { input: 2, revision: .Some(5), sheet: .Some(sheet.clone()), rows: sheet.rows.clone() }
+    assert tbl_list_blends(desk) == [15, 0, 15, 15]
+    let rules = tllt_rules()
+    let data = tbt_data(.Admin, tbt_sheet(rules, true))
+    data.blends = tbl_list_blends(desk)
+    let s = tbt_state(data)
+    assert tb_arming_text(s, data).en == "2 ARMED. Rule 2 fires early in 3 items, when the transition to the next one starts."
+    for (frames, early) in [(14u32, 3u64), (15, 0), (30, 0)] {
+        rules[1].event = .PlaybackRemaining { frames }
+        assert tb_early(data, tbt_sheet(rules).rows[1]) == early
+    }
+    sheet.options.auto_next = false
+    desk.sheet = .Some(sheet.clone())
+    assert tbl_list_blends(desk).is_empty()
+    data.blends = []
+    assert tb_arming_text(s, data) == tb_arm_text(s)
 }

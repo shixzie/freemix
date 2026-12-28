@@ -346,6 +346,8 @@ pub struct ShowMediaList {
     pub ended: bool = false
     /// Increments when the reader must start at the active item.
     pub cue_generation: u64 = 0
+    /// The cue whose item gave way by itself to a later one. Never saved.
+    pub gave_way: Option<u64> = .None
     /// Last observed place, local to this reader. Never saved with the list.
     pub timing: Option<MediaListTiming> = .None
 }
