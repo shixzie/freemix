@@ -206,7 +206,7 @@ a line says otherwise.
 | Logins of cameras in arguments, status, project, journal, bundle | `url_secret_daemon.sh` | 21 s | pass |
 | Three false servers against each FFmpeg and TLS library | `tls_verify_matrix.sh` | 130 s | pass |
 | Sealed capture nodes over the network address | `relay_seal.sh` | 29 s | pass; 67 pictures whole, no key in a log |
-| A flood of handshakes while a paired node reconnects | `relay_crowd.sh` | 54 s and 90 s | **fails**: 28 of 30 reconnections within 0.6 s, two not within 25 s; section 8 |
+| A flood of handshakes while a paired node reconnects | `relay_crowd.sh` | 54 s and 90 s | failed then: 28 of 30 reconnections within 0.6 s, two not within 25 s. On 28 December, on a busy arm64 machine: 132 of 132 connections live within 1.4 s, against 97 of 104 with the node as it was; section 8 |
 | Readers of outside data with damaged input | tests named `hostile:`, most of them in 63 files `*hostile_tests.blood` | 138 s, 204 tests with those of other files | about 1.4 million cases with fixed seeds, by the numbers in the test names |
 | Macros in slides | `macro_safeguards.sh` | 110 s | 3 of 3: each safeguard stops the macro by itself |
 | The slide converter's wall on a Mac | `SEATBELT_RULES` around a small program, macOS 27.3, by `g3-stats` | once | TCP, UDP, listening and name lookups denied |
@@ -229,7 +229,7 @@ State on 24 December, 18:50Z. "Commit" is what the message of `195882b6` names a
 | A guest's offer can aim small UDP probes at addresses of the guest's choice, every 400 ms for 15 s | commit | **closed** in the tree since about 18:30Z, by `g2-rtc`: `pkgs/guest_media/guest_probe_hostile_tests.blood`. Not in the builds that section 7 attacked |
 | A playlist or redirect of a web stream can point at inner addresses, cloud metadata among them | `g3-stats` | **closed** in the tree since 18:22Z: `apps/freemixd/stream_gate.blood` judges each connection. RTSP redirects do not pass it, and a playlist can still make FFmpeg send a bare `CONNECT` line to an inner address |
 | FFmpeg decodes strangers' media as the daemon's account | this document | **open**, no owner |
-| A paired capture node can connect during a flood and never be asked for its camera again; 2 of 30 reconnections | `relay_crowd.sh`, this document | **open**; reported to slot `g2-social` |
+| A paired capture node can connect during a flood and never be asked for its camera again; 2 of 30 reconnections | `relay_crowd.sh`, this document | **closed** in the tree since 28 December. The flood only made it likelier: a node that found its cameras between its hello and the studio's welcome never told the studio. It does now, so the node's program must be the new one. The studio now also repeats a question for a source that stays without an answer: `pkgs/capture_node/relay_again_tests.blood` |
 | Grants of an agent are not checked by the daemon | this document | **open by design**; say so to whoever gives out keys |
 | LiveLAN and OMT are readable by anybody on their network | `g3-stats` | open by design |
 | The slide converter has the network where the system forbids namespaces, as Ubuntu 24.04 does by default | `g3-stats`, seen on Ubuntu 24.04.5 | open; LibreOffice's own settings remain, and `doctor` says so |
