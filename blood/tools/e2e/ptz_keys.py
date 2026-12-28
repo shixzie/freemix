@@ -4,7 +4,7 @@ Usage: ptz_keys.py keys|surface|x11 BIN WORK PORT CONTROL
 The camera is a model with motors: it speaks VISCA over UDP and notes what arrives and when. It judges by the motors, not by
 what the daemon says. No real camera takes part.
 """
-import json, os, secrets, signal, socket, subprocess, sys, threading, time, tty, urllib.error, urllib.request
+import ctypes, json, os, secrets, signal, socket, subprocess, sys, threading, time, traceback, tty, urllib.error, urllib.request
 
 LEASE, RENEW = 0.5, 0.15
 
@@ -91,6 +91,7 @@ BUNDLE, LOG, KEYS, FILE = WORK + "/show.freemix", WORK + "/daemon.log", WORK + "
 TOKENS = {role: secrets.token_hex(32) for role in ("operator", "viewer", "admin")}
 BASE = dict({k: v for k, v in os.environ.items() if not k.startswith("FREEMIX")}, HOME=WORK, XDG_STATE_HOME=WORK + "/state")
 children = []
+LIBC = ctypes.CDLL(None)
 
 
 def stop():
@@ -106,6 +107,19 @@ def fail(text):
     if os.path.exists(LOG): print("--- %s\n%s" % (LOG, "".join(open(LOG, errors="replace").readlines()[-20:])), file=sys.stderr)
     print("--- the camera heard\n" + "\n".join("%.3f %s %r" % (t - START, w, v) for t, w, v in camera.log[-20:]), file=sys.stderr)
     stop(); sys.stderr.flush(); os._exit(1)
+
+
+def tie(parent=os.getpid(), number=signal.SIGKILL):
+    """Ends this process when its parent ends, also if that happened a moment ago."""
+    LIBC.prctl(1, number)      # PR_SET_PDEATHSIG
+    if os.getppid() != parent: os._exit(1)
+
+
+def guard():
+    """Nothing may leave a daemon behind: not an exception, not a signal, and not even a kill of this script."""
+    tie(os.getppid(), signal.SIGTERM)
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(number, lambda n, _: fail("ended by signal %d" % n))
+    sys.excepthook = lambda *broken: (traceback.print_exception(*broken), fail("the script itself broke"))
 
 
 def need(what, text):
@@ -134,7 +148,7 @@ def remote(*words, **more): return cli("remote", CONTROL, *words, **more)
 
 
 def pressing(*words, role="operator"):
-    c = subprocess.Popen([BIN + "/freemix-cli", "keymap", KEYS, "press", "--control", CONTROL, *words], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=dict(BASE, FREEMIX_CONTROL_TOKEN=TOKENS[role]))
+    c = subprocess.Popen([BIN + "/freemix-cli", "keymap", KEYS, "press", "--control", CONTROL, *words], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=tie, env=dict(BASE, FREEMIX_CONTROL_TOKEN=TOKENS[role]))
     children.append(c)
     return c
 
@@ -152,7 +166,7 @@ def ready(): return " ready resting" in remote("ptz", "status").stdout
 def serve(*more):
     env = dict(BASE, FREEMIX_OPERATOR_TOKEN=TOKENS["operator"], FREEMIX_VIEWER_TOKEN=TOKENS["viewer"], FREEMIX_ADMIN_TOKEN=TOKENS["admin"])
     d = subprocess.Popen([BIN + "/freemixd", "serve", BUNDLE, "--port", str(PORT), "--control-listen", CONTROL, "--native-media", "--ptz", "2=127.0.0.1:%d,presets=4" % camera.port, *more],
-                         stdin=subprocess.DEVNULL, stdout=open(LOG, "ab"), stderr=subprocess.STDOUT, env=env)
+                         stdin=subprocess.DEVNULL, stdout=open(LOG, "ab"), stderr=subprocess.STDOUT, env=env, preexec_fn=tie)
     children.append(d)
 
     def up():
@@ -204,7 +218,7 @@ def keys():
     runs = camera.runs(t)
     need(len(runs) == 1 and runs[0][1] and runs[0][1] - runs[0][0] <= 0.45, "a key without a release: %r" % runs)
     ended(pressing("F9", "hold=300"), 0, "a key of the virtual input")
-    need(camera.runs(t)[-1][2][0][0] > 0, "the virtual input's camera did not move")
+    need(camera.runs(t) and camera.runs(t)[-1][2][0][0] > 0, "the virtual input's camera did not move")
     ok("a press without a release ends by itself, and a virtual input moves its camera")
 
     # Killed like a console that lost its power: nobody releases the key.
@@ -262,28 +276,43 @@ def keys():
 
 def surface():
     """A controller on a pseudo-terminal, which ptz_surface.sh has put where the kernel shows MIDI devices."""
-    node, card = "/dev/snd/midiC7D0", "/proc/asound/card7"
-    rows = [("note.1.1", "camera.left.500.2"), ("cc.1.2", "camera.up.500.2"), ("note.1.3", "camera.recall.3.2"), ("note.1.4", "camera.stop.2"), ("note.1.5", "camera.right.1000.2")]
+    rows = [("note.1.1", "camera.left.500.2"), ("cc.1.2", "camera.up.500.2"), ("note.1.3", "camera.recall.3.2"), ("note.1.4", "camera.stop.2"), ("note.1.5", "camera.right.1000.2"), ("note.1.6", "camera.go.50")]
     with open(FILE, "w") as f:
-        json.dump({"version": 1, "devices": [{"id": "desk", "midi": "FM Desk", "role": "operator"}], "buttons": [{"device": "desk", "control": c, "action": a} for c, a in rows]}, f)
+        json.dump({"version": 1, "devices": [{"id": "desk", "midi": "FM Desk", "role": "operator"}, {"id": "pad", "midi": "FM Pad", "role": "graphics"}],
+                   "buttons": [{"device": "desk", "control": c, "action": a} for c, a in rows] + [{"device": "pad", "control": "note.1.1", "action": "camera.store.50"}]}, f)
 
-    def plug():
+    def where(number): return "/dev/snd/midiC%dD0" % number, "/proc/asound/card%d" % number
+
+    def plug(number, name):
+        node, card = where(number)
         master, slave = os.openpty(); tty.setraw(slave)
         if os.path.lexists(node): os.remove(node)
         os.symlink(os.ttyname(slave), node)
         os.makedirs(card, exist_ok=True)
-        with open(card + "/midi0", "w") as f: f.write("FM Desk\n\nOutput 0\n  Tx bytes     : 0\nInput 0\n  Rx bytes     : 0\n")
+        with open(card + "/midi0", "w") as f: f.write(name + "\n\nOutput 0\n  Tx bytes     : 0\nInput 0\n  Rx bytes     : 0\n")
         time.sleep(3)
         os.close(slave)
         return master
 
     def play(*data): os.write(desk, bytes(data))
 
-    desk = plug()
+    desk, pad = plug(7, "FM Desk"), plug(8, "FM Pad")
     daemon = serve("--control-surface", FILE)
+    remote("input", "add", 50, "Shot", "virtual:2", role="admin")
     wait("the daemon takes the controller", 15, lambda: (play(0x90, 3, 100, 0x80, 3, 0), time.sleep(0.3), camera.since(START, "recall"))[2])
     wait("ready", 10, ready)
     ok("a button recalls a preset")
+
+    t = time.monotonic(); play(0x90, 6, 100, 0x80, 6, 0); time.sleep(0.5)
+    need(not camera.since(t), "a position that nobody kept moved the camera: %r" % camera.since(t))
+    os.write(pad, bytes((0x90, 1, 100, 0x80, 1, 0))); time.sleep(2)
+    play(0x90, 1, 100); time.sleep(0.6); play(0x80, 1, 0)
+    wait("the camera is elsewhere and stands", 3, lambda: camera.since(t, "drive") and not camera.moving())
+    wait("ready", 10, ready)
+    play(0x90, 6, 100, 0x80, 6, 0)
+    wait("a button goes to the position that another button kept", 5, lambda: [x[2] for x in camera.since(t, "place")] == [(700, 150)])
+    wait("ready", 10, ready)
+    ok("a graphics button keeps a position in a virtual input, and an operator's button returns to it")
 
     delays = []
     for _ in range(10):
@@ -308,6 +337,15 @@ def surface():
     remote("ptz", "stop", 2); t = time.monotonic(); time.sleep(1)
     need(not camera.runs(t), "a held button moved it again after another's stop")
     play(0x80, 1, 0); play(0x90, 1, 100); wait("a new press moves it", 3, camera.moving)
+    # The file changes under a held button, whose release then belongs to no press.
+    edited = time.monotonic(); remote("surface", "bind", "desk", "button", "note.1.9", "camera.home.2")
+    wait("another file stops it", 3, lambda: not camera.moving())
+    print("    from the edit to the camera, with the command: %.2f s" % (camera.log[-1][0] - edited))
+    t = time.monotonic(); time.sleep(1); need(not camera.runs(t), "a button held under the old file moves it again")
+    wait("a press under the new file moves it", 15, lambda: (play(0x80, 1, 0, 0x90, 1, 100), time.sleep(0.5), camera.moving())[2])
+    ok("an edited file stops what a button held, and its buttons work again")
+
+    node, card = where(7)
     gone = time.monotonic(); os.close(desk); os.remove(card + "/midi0"); os.remove(node)
     wait("an unplugged controller stops it", 3, lambda: not camera.moving())
     print("    unplugged, and the motor stopped %.2f s later" % (camera.log[-1][0] - gone))
@@ -323,7 +361,7 @@ def x11():
     heard = WORK + "/listen.log"
 
     def listen():
-        c = subprocess.Popen([BIN + "/freemix-cli", "keymap", KEYS, "listen", "--control", CONTROL], stdout=open(heard, "wb"), stderr=subprocess.STDOUT, env=dict(BASE, FREEMIX_CONTROL_TOKEN=TOKENS["operator"], PATH=BIN + ":" + BASE["PATH"]))
+        c = subprocess.Popen([BIN + "/freemix-cli", "keymap", KEYS, "listen", "--control", CONTROL], stdout=open(heard, "wb"), stderr=subprocess.STDOUT, preexec_fn=tie, env=dict(BASE, FREEMIX_CONTROL_TOKEN=TOKENS["operator"], PATH=BIN + ":" + BASE["PATH"]))
         children.append(c)
         wait("the keys are taken: " + open(heard).read(), 15, lambda: "\nready\n" in "\n" + open(heard).read())
         time.sleep(1)
@@ -370,6 +408,7 @@ def x11():
     halt(daemon)
 
 
+guard()
 subprocess.run([BIN + "/freemix-cli", "new", BUNDLE], check=True, stdout=subprocess.DEVNULL, env=BASE)
 {"keys": keys, "surface": surface, "x11": x11}[MODE]()
 print("PASS ptz_%s" % MODE, flush=True)

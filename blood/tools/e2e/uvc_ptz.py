@@ -1,13 +1,14 @@
 """See uvc_ptz.sh. Usage: uvc_ptz.py BIN WORK PORT CONTROL"""
-import fcntl, glob, json, os, re, secrets, signal, struct, subprocess, sys, time, urllib.error, urllib.request
+import ctypes, fcntl, glob, json, os, re, secrets, signal, struct, subprocess, sys, time, traceback, urllib.error, urllib.request
 
 BIN, WORK, PORT, CONTROL = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
 HERE = os.path.dirname(os.path.abspath(__file__))
 BUNDLE, LOG, USB = WORK + "/show.freemix", WORK + "/daemon.log", WORK + "/usb"
-TOKEN = secrets.token_hex(32)
+TOKEN, ADMIN = secrets.token_hex(32), secrets.token_hex(32)
 STEP = 3600   # one degree in the camera's seconds of arc, and one unit of the daemon
 CONTROLS = {"pan": 0x9A0908, "tilt": 0x9A0909, "zoom": 0x9A090D, "focus": 0x9A090A, "autofocus": 0x9A090C}
 children = []
+LIBC = ctypes.CDLL(None)
 # Tokens and notes of these runs stay in the scratch directory.
 HOME = dict(HOME=WORK, XDG_STATE_HOME=WORK + "/state")
 
@@ -17,7 +18,7 @@ def stop():
         if c.poll() is None:
             c.terminate()
             try: c.wait(15)
-            except subprocess.TimeoutExpired: c.kill()
+            except subprocess.TimeoutExpired: c.kill(); c.wait()
 
 
 def fail(text):
@@ -28,6 +29,19 @@ def fail(text):
 
 
 def ok(text): print("PASS " + text, flush=True)
+
+
+def tie(parent=os.getpid(), number=signal.SIGKILL):
+    """Ends this process when its parent ends, also if that happened a moment ago."""
+    LIBC.prctl(1, number)      # PR_SET_PDEATHSIG
+    if os.getppid() != parent: os._exit(1)
+
+
+def guard():
+    """Nothing may leave a daemon behind: not an exception, not a signal, and not even a kill of this script."""
+    tie(os.getppid(), signal.SIGTERM)
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(number, lambda n, _: fail("ended by signal %d" % n))
+    sys.excepthook = lambda *broken: (traceback.print_exception(*broken), fail("the script itself broke"))
 
 
 def need(what, text):
@@ -99,7 +113,7 @@ def http(path):
 
 def serve(node):
     d = subprocess.Popen([BIN + "/freemixd", "serve", BUNDLE, "--port", str(PORT), "--control-listen", CONTROL, "--native-media", "--allow-capture", "1", "--ptz-uvc", "1=" + node],
-                         stdout=open(LOG, "ab"), stderr=subprocess.STDOUT, env=dict(os.environ, FREEMIX_OPERATOR_TOKEN=TOKEN, **HOME, LD_PRELOAD=WORK + "/bus.so"))
+                         stdout=open(LOG, "ab"), stderr=subprocess.STDOUT, env=dict(os.environ, FREEMIX_OPERATOR_TOKEN=TOKEN, FREEMIX_ADMIN_TOKEN=ADMIN, **HOME, LD_PRELOAD=WORK + "/bus.so"), preexec_fn=tie)
     children.append(d)
     end = time.monotonic() + 90
     while http("/api/status") != 200:
@@ -141,9 +155,17 @@ def rest(seconds, text):
         time.sleep(0.05)
 
 
+def key(*words, token=None, code=0):
+    """Presses keys of this console's file in one call."""
+    r = subprocess.run([BIN + "/freemix-cli", "keymap", WORK + "/keymap.json", "press", "--control", CONTROL, *words], capture_output=True, text=True, timeout=60, env=dict(os.environ, FREEMIX_CONTROL_TOKEN=token or TOKEN, **HOME))
+    need((r.returncode != 0) == bool(code), "keys %s: %d %s%s" % (" ".join(words), r.returncode, r.stdout, r.stderr))
+    return r.stdout + r.stderr
+
+
 def close(got, wanted, room): return all(abs(a - b) <= room for a, b in zip(got, wanted))
 
 
+guard()
 subprocess.run([BIN + "/freemix-cli", "new", BUNDLE], check=True, stdout=subprocess.DEVNULL, env=dict(os.environ, **HOME))
 whole = json.load(open(BUNDLE + "/project.json")); show = whole["project"]
 show["inputs"][0]["kind"] = {"Device": {"stable_key": "v4l2:usb-vhci-hcd.0-1#Software Camera", "capture": {"width": 320, "height": 180, "frame_rate": {"num": 15, "den": 1}}}}
@@ -181,14 +203,30 @@ for kind in ("cached", "live"):
     ok("%s: a confirmed stop is a stop of the motors" % kind)
 
     # A key of a console, held for longer than a push lasts by itself.
-    subprocess.run([BIN + "/freemix-cli", "keymap", WORK + "/keymap.json", "set", "F1", "camera left 1000 1"], check=True, stdout=subprocess.DEVNULL, env=dict(os.environ, **HOME))
+    for name, does in (("F1", "camera left 1000 1"), ("F2", "camera home 1"), ("F3", "camera recall 1 1"), ("F5", "camera store 50"), ("F6", "camera go 50")):
+        subprocess.run([BIN + "/freemix-cli", "keymap", WORK + "/keymap.json", "set", name, does], check=True, stdout=subprocess.DEVNULL, env=dict(os.environ, **HOME))
     rest(30, "before the key"); before = truth(); n = len(orders())
-    r = subprocess.run([BIN + "/freemix-cli", "keymap", WORK + "/keymap.json", "press", "F1", "hold=1200", "--control", CONTROL], capture_output=True, text=True, timeout=60, env=dict(os.environ, FREEMIX_CONTROL_TOKEN=TOKEN, **HOME))
-    need(r.returncode == 0, "a held key: %d %s%s" % (r.returncode, r.stdout, r.stderr))
+    key("F1", "hold=1200")
     first = truth(); time.sleep(0.6); second = truth()
     print("    a key held for 1.2 s: the motors went from %r to %r in %d orders" % (before, first, len(orders()) - n))
     need(first[0] < before[0] - 5 * STEP and first == second, "after the key went up the motors went from %r to %r" % (first, second))
     ok("%s: a held key moves the camera past its lease, and its release stops the motors" % kind)
+
+    rest(30, "before the refusals"); n = len(orders())
+    for name, words in (("F2", "no home position"), ("F3", "no presets")):
+        said = key(name, code=1); need(words in said, "%s: %s" % (name, said))
+    need(len(orders()) == n, "a refused key moved the camera: %r" % orders()[n:])
+    if kind == "cached":
+        r = subprocess.run([BIN + "/freemix-cli", "remote", CONTROL, "input", "add", "50", "Shot", "virtual:1"], capture_output=True, text=True, timeout=60, env=dict(os.environ, FREEMIX_CONTROL_TOKEN=ADMIN, **HOME))
+        need(r.returncode == 0, "a virtual input: " + r.stdout + r.stderr)
+    ptz("goto", 1, 20, 0); rest(30, "the place to keep"); key("F5", token=ADMIN)
+    ptz("goto", 1, -20, 0); rest(30, "far from it"); before = truth()
+    # Both keys in one call: on its way to the kept place, the camera is taken over by a held arrow.
+    key("F6", "F1", "hold=1500"); first = truth(); time.sleep(0.6); second = truth()
+    print("    an arrow during the way to a kept place: the motors went from %r to %r" % (before, first))
+    need(first[0] < before[0] and first == second, "the arrow did not take over: %r %r %r" % (before, first, second))
+    key("F6"); at = rest(30, "the kept place"); need(close(at, (20, 0), 1), "the kept place is (20, 0) and not %r" % (at,))
+    ok("%s: a held key takes the camera over from this console's own way, and a kept place is reached" % kind)
 
     # Half the speed that the daemon assumes of a camera that repeats its orders.
     tune(speed=18000); ptz("goto", 1, -6, 2)
