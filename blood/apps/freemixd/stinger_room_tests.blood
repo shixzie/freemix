@@ -324,11 +324,17 @@ priv service RoomInputs {
     fn held() -> u64
     /// Counts one more call of `open`, refused or not. The answer is how many there were before.
     fn asked(more: u64) -> u64
+    /// Reader `id` sets `bytes` aside until it is closed.
+    fn queue(id: u64, bytes: u64)
+    fn unqueue(id: u64)
+    /// What all open readers have set aside, those of the test's own inputs included.
+    fn queued() -> u64
 }
 
 priv layer HeldInputs: RoomInputs {
     let bytes_held: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
     let asks: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    let queues: std.sync.Mutex<Vec<(u64, u64)>> = std.sync.Mutex.new([])
     fn hold(bytes: u64) { bytes_held.with { mut held => held = bytes } }
     fn held() -> u64 { bytes_held.with { held => held } }
     fn asked(more: u64) -> u64 {
@@ -338,29 +344,35 @@ priv layer HeldInputs: RoomInputs {
             before
         }
     }
+    fn queue(id: u64, bytes: u64) { queues.with { mut q => q.push((id, bytes)) } }
+    fn unqueue(id: u64) { queues.with { mut q => q.retain { row => row.0 != id } } }
+    fn queued() -> u64 {
+        queues.with { q =>
+            let sum = 0u64
+            for (_, bytes) in q { sum += bytes }
+            sum
+        }
+    }
 }
 
-@derive(Copy)
-priv struct SharedUse { clips: u64 = 0, reader: u64 = 0 }
-
-/// The second limit as the real service has it: clips, the inputs' queues and the queue of the clips' own reader.
+/// The second limit as the real service has it: the clips, the queues of all open readers, and what the test holds.
 priv layer SharedLimit: freemix.live_source.Sources needs { freemix.live_source.Sources, RoomInputs } {
-    let used: std.sync.Mutex<SharedUse> = std.sync.Mutex.new(SharedUse {})
+    let clips: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
     fn open(spec: freemix.live_source.SourceSpec) -> u64 fails { freemix.live_source.SourceError } {
-        let queue = freemix.live_source.reader_bytes(spec)
-        let sum = RoomInputs.held() + used.with { u => u.clips + queue }
+        let bytes = freemix.live_source.reader_bytes(spec)
+        let sum = RoomInputs.held() + RoomInputs.queued() + clips.with { c => c } + bytes
         if sum > freemix.live_source.MAX_VIDEO_BYTES { fail freemix.live_source.SourceError.Capacity }
-        used.with { mut u => u.reader = queue }
-        freemix.live_source.Sources.open(spec)?
+        let id = freemix.live_source.Sources.open(spec)?
+        RoomInputs.queue(id, bytes)
+        id
     }
     fn close(id: u64) fails { freemix.live_source.SourceError } {
-        used.with { mut u => u.reader = 0 }
+        RoomInputs.unqueue(id)
         freemix.live_source.Sources.close(id)?
     }
     fn reserve_stinger_bytes(bytes: u64) fails { freemix.live_source.SourceError } {
-        let sum = RoomInputs.held() + used.with { u => u.reader + bytes }
-        if sum > freemix.live_source.MAX_VIDEO_BYTES { fail freemix.live_source.SourceError.Capacity }
-        used.with { mut u => u.clips = bytes }
+        if RoomInputs.held() + RoomInputs.queued() + bytes > freemix.live_source.MAX_VIDEO_BYTES { fail freemix.live_source.SourceError.Capacity }
+        clips.with { mut c => c = bytes }
         freemix.live_source.Sources.reserve_stinger_bytes(bytes)?
     }
     ..
@@ -373,6 +385,9 @@ test "stinger room: clips refused beside the inputs' readers load once an input 
         let pads = [0u64, 1, 2]
         room_pads(mut r.show, pads)
         let opened = ReelBench.opened()
+        // The three inputs have readers of their own, which stay open.
+        let own = RoomInputs.queued()
+        assert own > 3 * SMALL_CLIP
         // Not even a reader fits.
         RoomInputs.hold(freemix.live_source.MAX_VIDEO_BYTES)
         room_ticks(mut r, 20)
@@ -380,12 +395,12 @@ test "stinger room: clips refused beside the inputs' readers load once an input 
         assert ReelBench.opened() == opened && r.live.stingers.bytes == 0
         // Now a reader does, with two clips and a half.
         let .Some(spec) = r.live.stingers.loads[0].spec else { assert false; return }
-        RoomInputs.hold(freemix.live_source.MAX_VIDEO_BYTES - freemix.live_source.reader_bytes(spec) - 2 * SMALL_CLIP - SMALL_CLIP / 2)
+        RoomInputs.hold(freemix.live_source.MAX_VIDEO_BYTES - own - freemix.live_source.reader_bytes(spec) - 2 * SMALL_CLIP - SMALL_CLIP / 2)
         room_ticks(mut r, 20)
         assert room_all_but(r, pads, .Some(2))
         let settled = ReelBench.opened()
         room_ticks(mut r, 30)
-        assert ReelBench.opened() == settled && r.live.stingers.bytes == 2 * SMALL_CLIP
+        assert ReelBench.opened() == settled && r.live.stingers.bytes == 2 * SMALL_CLIP && RoomInputs.queued() == own
         RoomInputs.hold(0)
         room_ticks(mut r, 10)
         assert room_all_but(r, pads, .None) && ReelBench.opened() == settled + 1
