@@ -1,0 +1,26 @@
+namespace freemix.studio_admin
+
+test "keymap: a refusal is kept when a later key goes well, and an unknown outcome is not called a refusal" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = ks_start(.Operator)?
+        assert s.last_warning() == "" && s.act(ks_ask("vmix Nonsense")?, 10)
+        let .Some(bad) = kv_sent() else { assert false; return }
+        answer(.Rejected { id: bad.request_id.clone(), code: "invalid_argument", message: "Nonsense: unknown", fields: [], current_revision: 5, retryable: false, reason: .None })?
+        s.step(target()?, 20)
+        assert s.view().note == "vMix function: refused, Nonsense: unknown" && s.last_warning() == s.view().note
+        say(mut s, .Good, "vMix function: accepted at revision 6")
+        assert s.view().note.ends_with("accepted at revision 6") && s.last_warning() == "vMix function: refused, Nonsense: unknown"
+    }
+}
+
+test "keymap: a key whose outcome nobody knows is said to be unconfirmed" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = ks_start(.Operator)?
+        assert s.act(ks_ask("vmix Cut")?, 10)
+        let .Some(cut) = kv_sent() else { assert false; return }
+        answer(.Rejected { id: cut.request_id.clone(), code: "outcome_unknown", message: "Cut: outcome unknown: the disk is slow", fields: [], current_revision: 5, retryable: false, reason: .None })?
+        s.step(target()?, 20)
+        assert s.last_warning() == "vMix function UNCONFIRMED: Cut: outcome unknown: the disk is slow. Check the state before repeating it."
+        assert s.change_progress().refused == 1
+    }
+}
