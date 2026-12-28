@@ -119,6 +119,7 @@ deep_daemon.sh	freemixd,freemix-cli	-	80	SW-009	color	check	quiet
 fade_daemon.sh	freemixd,freemix-cli	-	20	SW-004	switcher	check	-
 surface_parity.sh	freemixd,freemix-cli	-	900	SW-001	switcher	check	-
 overlay_outputs.sh	freemixd,freemix-cli	-	900	SW-005,SW-012	switcher	check	-
+overlay_turn.sh	freemixd,freemix-cli	-	900	SW-005	switcher	check	-
 multiview_walls.sh	freemixd,freemix-cli	-	900	SW-011	switcher	check	quiet
 wall_load.sh	freemixd,freemix-cli	-	600	SW-011	performance	check	quiet
 vertical_daemon.sh	freemixd,freemix-cli	-	60	SW-015	switcher	check	-
