@@ -1,11 +1,13 @@
 namespace freemix.io
 
-// <linux/videodev2.h> VIDIOC_QUERYCTRL, VIDIOC_G_CTRL and VIDIOC_S_CTRL.
-// Only single, absolute camera-class controls. Never a relative or
-// continuous motor command that could outlive its owner.
+// <linux/videodev2.h> VIDIOC_QUERYCTRL, VIDIOC_G_CTRL, VIDIOC_S_CTRL and
+// VIDIOC_S_EXT_CTRLS. Only absolute camera-class controls, one at a time
+// or pan with tilt. Never a relative or continuous motor command that
+// could outlive its owner.
 pub const V4L2_QUERYCTRL: u64 = 0xC044_5624
 pub const V4L2_G_CTRL: u64 = 0xC008_561B
 pub const V4L2_S_CTRL: u64 = 0xC008_561C
+pub const V4L2_S_EXT_CTRLS: u64 = 0xC020_5648
 
 @derive(Copy, Eq, Show)
 pub enum V4l2Control { Pan, Tilt, Zoom, Focus, AutoFocus }
@@ -32,6 +34,26 @@ pub fn v4l2_control(c: V4l2Control, value: i32 = 0) -> Vec<u8> {
 pub fn v4l2_control_reply(c: V4l2Control, b: [u8]) -> Option<i32> {
     if b.len() != 8 || v4l2_word(b, 0) != control_number(c) { return .None }
     io_i32_le(b, 4)
+}
+
+/// Pan and tilt in one VIDIOC_S_EXT_CTRLS: a v4l2_ext_controls of 32 bytes
+/// and right behind it two rows of v4l2_ext_control, 20 packed bytes each.
+/// The address of the rows, at 24, is for whoever makes the call.
+pub fn v4l2_control_pair(pan: i32, tilt: i32) -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(72, 0u8)
+    v4l2_put(mut b, 4, 2)
+    v4l2_put(mut b, 32, control_number(.Pan))
+    v4l2_put(mut b, 44, pan.to_u32())
+    v4l2_put(mut b, 52, control_number(.Tilt))
+    v4l2_put(mut b, 64, tilt.to_u32())
+    move b
+}
+
+/// The pan and the tilt that the driver took.
+pub fn v4l2_pair_reply(b: [u8]) -> Option<(i32, i32)> {
+    if b.len() != 72 || v4l2_word(b, 4) != 2 { return .None }
+    if v4l2_word(b, 32) != control_number(.Pan) || v4l2_word(b, 52) != control_number(.Tilt) { return .None }
+    .Some((io_i32_le(b, 44)?, io_i32_le(b, 64)?))
 }
 
 /// Coordinates are whole steps from zero. Keep the driver step for the

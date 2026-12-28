@@ -8,6 +8,8 @@ pub shareable extern service LinuxDeviceSys {
     priv fn vls_map(hint: u64, bytes: u64, access: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap";
     priv fn vls_unmap(at: u64, bytes: u64) -> i32 = "munmap";
     priv fn vls_copy(@ptr mut out: [u8], from: u64, count: u64) -> u64 = "memcpy";
+    /// With no bytes to set it only tells where `body` lies.
+    priv fn vls_here(@ptr mut body: [u8], value: i32, count: u64) -> u64 = "memset";
     priv fn vls_close(fd: i32) -> i32 = "close";
 }
 
@@ -28,4 +30,16 @@ priv fn linux_device_request(fd: i32, request: u64, mut body: [u8]) needs { Linu
         }
     }
     fail std.os.Errno { code: std.os.EINTR }
+}
+
+/// A v4l2_ext_controls of 32 bytes with its rows right behind it. The
+/// address of the rows, at 24, is in the body only during the call. Asked
+/// once, also when a signal interrupts it.
+priv fn linux_device_rows(fd: i32, request: u64, mut body: [u8]) needs { LinuxDeviceSys } fails { std.os.Errno } {
+    if body.len() <= 32 { fail std.os.Errno { code: 22 } }
+    let at = LinuxDeviceSys.vls_here(mut body, 0, 0)
+    std.bytes.store_u64_le_slice(mut body, 24, at + 32)
+    let got = try LinuxDeviceSys.vls_ask(fd, request, mut body)
+    std.bytes.store_u64_le_slice(mut body, 24, 0)
+    if got is .Err(e) { fail e }
 }

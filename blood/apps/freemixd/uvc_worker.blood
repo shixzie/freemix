@@ -31,7 +31,9 @@ priv struct UvcRun {
     since: u64 = 0
     // Where the camera was sent when it came to rest one step beside it.
     asked: Option<UvcSample> = .None
-    // Of two axes the one that had to wait goes first next time.
+    // This camera or its driver refused pan and tilt in one order.
+    apart: bool = false
+    // Then of two axes the one that had to wait goes first next time.
     tilt_first: bool = false
     // Distance already advanced by rounding up the first small nudge.
     advance: [i32; 4] = [0; 4]
@@ -101,19 +103,26 @@ priv fn uvc_goal(mut run: UvcRun, device: UvcDevice, here: UvcSample, motion: fr
     goal
 }
 
-/// Writes one step and keeps account of it. `was` is the step last sent.
-priv fn uvc_step(
-    mut run: UvcRun, device: UvcDevice, order: freemix.ptz.UvcOrder, axis: freemix.io.V4l2Range, was: i32, step: i32, raw: i32, now: u64,
-) -> UvcWrite needs { freemix.devices.V4l2Door, freemix.ptz.PtzDesk, std.sys.Clock } fails { freemix.ptz.UvcLoss } {
-    let at = ptz_now()
-    let done = uvc_write(device, order, axis, step, now.saturating_add(UVC_STEP_MS))?
-    if done != .Done { return done }
+/// Keeps account of a step that was written in a call begun at `at`.
+priv fn uvc_stepped(
+    mut run: UvcRun, device: UvcDevice, order: freemix.ptz.UvcOrder, axis: freemix.io.V4l2Range, was: i32, step: i32, raw: i32, now: u64, at: u64,
+) needs { freemix.devices.V4l2Door, std.sys.Clock } fails { freemix.ptz.UvcLoss } {
     let i = uvc_slot(axis)
     uvc_ordered(mut run.paces[i], axis, raw, step, uvc_apart(was, step), now, ptz_now())
     // A stop asks for the place just read, so an answer proves nothing.
     if run.paces[i].kind == .Unknown && order.motion != .Stop && uvc_read(device.fd, axis)? is .Some(seen) {
         uvc_judge(mut run.paces[i], axis, seen.1, ptz_now().saturating_sub(at))
     }
+}
+
+/// Writes one step. `was` is the step last sent.
+priv fn uvc_step(
+    mut run: UvcRun, device: UvcDevice, order: freemix.ptz.UvcOrder, axis: freemix.io.V4l2Range, was: i32, step: i32, raw: i32, now: u64,
+) -> UvcWrite needs { freemix.devices.V4l2Door, freemix.ptz.PtzDesk, std.sys.Clock } fails { freemix.ptz.UvcLoss } {
+    let at = ptz_now()
+    let done = uvc_write(device, order, axis, step, now.saturating_add(UVC_STEP_MS))?
+    if done != .Done { return done }
+    uvc_stepped(mut run, device, order, axis, was, step, raw, now, at)?
     .Done
 }
 
@@ -130,14 +139,34 @@ priv fn uvc_aim(
     done
 }
 
-/// Pan and tilt are one control of a USB camera. For the axis that is not
+/// Both axes in one order, or none of them.
+priv fn uvc_send_pair(
+    mut run: UvcRun, device: UvcDevice, order: freemix.ptz.UvcOrder, mut sent: UvcSample, goal: UvcSample, raw: UvcSample, now: u64,
+) -> UvcWrite needs { freemix.devices.V4l2Door, freemix.ptz.PtzDesk, std.sys.Clock } fails { freemix.ptz.UvcLoss } {
+    let at = ptz_now()
+    let done = uvc_write_pair(device, order, goal.at.pan, goal.at.tilt, now.saturating_add(UVC_STEP_MS))?
+    if done != .Done { return done }
+    uvc_stepped(mut run, device, order, device.pan, sent.at.pan, goal.at.pan, raw.at.pan, now, at)?
+    uvc_stepped(mut run, device, order, device.tilt, sent.at.tilt, goal.at.tilt, raw.at.tilt, now, at)?
+    sent.at.pan = goal.at.pan
+    sent.at.tilt = goal.at.tilt
+    .Done
+}
+
+/// Pan and tilt are one control of a USB camera. For an axis that is not
 /// written the kernel sends what it holds, and of a camera that reports
-/// its own changes that is the place it is passing: the second write would
-/// end the first move. There the second axis waits for the next step.
+/// its own changes that is the place it is passing: a second write would
+/// end the first move. So both go in one order. For a camera that refuses
+/// that, the second axis waits for the next step.
 priv fn uvc_send_head(
     mut run: UvcRun, device: UvcDevice, order: freemix.ptz.UvcOrder, mut sent: UvcSample, goal: UvcSample, raw: UvcSample, now: u64,
 ) -> UvcWrite needs { freemix.devices.V4l2Door, freemix.ptz.PtzDesk, std.sys.Clock } fails { freemix.ptz.UvcLoss } {
     let (pan, tilt) = (sent.at.pan != goal.at.pan, sent.at.tilt != goal.at.tilt)
+    if pan && tilt && !run.apart {
+        let done = uvc_send_pair(mut run, device, order, mut sent, goal, raw, now)?
+        if done != .Refused { return done }
+        run.apart = true
+    }
     if pan && tilt && order.motion != .Stop {
         let first = run.tilt_first
         let done = uvc_aim(mut run, device, order, first, mut sent, goal, raw, now)?

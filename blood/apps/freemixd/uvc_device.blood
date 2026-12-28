@@ -26,9 +26,9 @@ priv struct UvcSample {
 priv struct UvcLook { here: UvcSample, raw: UvcSample }
 
 /// All but `Done` wrote nothing: another order has come, the reading is
-/// too old by now, or the camera is not ready.
+/// too old by now, the camera is not ready, or it takes no such order.
 @derive(Copy, Eq)
-priv enum UvcWrite { Done, Replaced, Late, Busy }
+priv enum UvcWrite { Done, Replaced, Late, Busy, Refused }
 
 priv fn uvc_check_input(fd: i32) needs { freemix.devices.V4l2Door } fails { freemix.ptz.UvcLoss } {
     let active = freemix.io.v4l2_body(freemix.io.V4L2_G_INPUT)
@@ -141,5 +141,29 @@ priv fn uvc_write(device: UvcDevice, order: freemix.ptz.UvcOrder, axis: freemix.
         fail .Unknown
     }
     if freemix.io.v4l2_control_reply(axis.control, body) != .Some(step * axis.step) { fail .Unknown }
+    .Done
+}
+
+/// EINVAL, ENOTTY, EPIPE and ERANGE: the driver has no such call, or the
+/// camera stalled the request, with or without a reason. Nothing was done.
+/// After any other fault nobody knows what the motors do.
+priv fn uvc_refused(code: i32) -> bool { code == 22 || code == 25 || code == 32 || code == 34 }
+
+/// Pan and tilt as the one order that they are on the wire. Checked like
+/// `uvc_write`.
+priv fn uvc_write_pair(device: UvcDevice, order: freemix.ptz.UvcOrder, pan: i32, tilt: i32, before: u64)
+    -> UvcWrite needs { freemix.devices.V4l2Door, freemix.ptz.PtzDesk, std.sys.Clock } fails { freemix.ptz.UvcLoss } {
+    if pan < device.pan.min || pan > device.pan.max || tilt < device.tilt.min || tilt > device.tilt.max { fail .Controls }
+    let (to_pan, to_tilt) = (pan * device.pan.step, tilt * device.tilt.step)
+    let body = freemix.io.v4l2_control_pair(to_pan, to_tilt)
+    let now = ptz_now()
+    if freemix.ptz.PtzDesk.uvc(device.input, now) != .Some(order) { return .Replaced }
+    if now >= before { return .Late }
+    if (try freemix.devices.V4l2Door.ask(device.fd, freemix.io.V4L2_S_EXT_CTRLS, mut body)) is .Err(e) {
+        if e.code == UVC_NOT_READY { return .Busy }
+        if uvc_refused(e.code) { return .Refused }
+        fail .Unknown
+    }
+    if freemix.io.v4l2_pair_reply(body) != .Some((to_pan, to_tilt)) { fail .Unknown }
     .Done
 }

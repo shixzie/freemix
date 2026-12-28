@@ -20,6 +20,9 @@ priv struct UvcFixture {
     truth: [i32; 2] = [0, 0]
     speed: i32 = 0
     since: u64 = 0
+    // Orders for pan and tilt together, and the errno that refuses them.
+    pairs: u64 = 0
+    refuse: i32 = 0
 }
 
 priv fn uvc_mock_run(mut s: UvcFixture) {
@@ -101,6 +104,29 @@ priv fn uvc_mock_control(mut s: UvcFixture, request: u64, mut b: [u8]) -> i32 {
     0
 }
 
+/// VIDIOC_S_EXT_CTRLS with pan and tilt, against the layout of the kernel's
+/// own header. Both motors get their places from one order.
+priv fn uvc_mock_pair(mut s: UvcFixture, b: [u8]) -> i32 {
+    s.pairs += 1
+    if s.refuse != 0 { return s.refuse }
+    if b.len() != 72 { return 22 }
+    let word: [u32; 18] = [0; 18]
+    for n in 0..18u64 { word[n] = std.bytes.load_u32_le(b, n * 4) }
+    let (pan, tilt) = (word[11].cast_signed(), word[16].cast_signed())
+    word[11] = 0
+    word[16] = 0
+    if word != [0, 2, 0, 0, 0, 0, 0, 0, 0x009a0908, 0, 0, 0, 0, 0x009a0909, 0, 0, 0, 0] { return 22 }
+    if s.fault == .NotReady { return 16 }
+    s.writes.push((0x009a0908, pan))
+    s.writes.push((0x009a0909, tilt))
+    if s.fault == .Interrupted { return 4 }
+    if s.fault == .Cached || s.fault == .Live || s.fault == .Travels { s.goals = [pan, tilt] }
+    if s.fault == .Live || s.fault == .Travels || s.fault == .Stuck { return 0 }
+    s.values[0] = pan
+    s.values[1] = tilt
+    0
+}
+
 priv fn uvc_mock_reply(mut s: UvcFixture, request: u64, mut b: [u8]) -> i32 {
     s.asked += 1
     uvc_mock_run(mut s)
@@ -117,6 +143,7 @@ priv fn uvc_mock_reply(mut s: UvcFixture, request: u64, mut b: [u8]) -> i32 {
         if s.fault == .Input { b[0] = 1 }
         return 0
     }
+    if request == 0xc0205648 { return uvc_mock_pair(mut s, b) }
     uvc_mock_control(mut s, request, mut b)
 }
 
@@ -132,6 +159,12 @@ priv service UvcLab {
     fn motor(kind: UvcFault, speed: i32)
     /// Where the pan motor truly is, and how far it still has to go.
     fn truth() -> (i32, i32)
+    /// The same of the tilt motor.
+    fn tilt() -> (i32, i32)
+    /// Every order for pan and tilt together ends with this errno.
+    fn refuse(code: i32)
+    /// How often both were asked for together.
+    fn pairs() -> u64
 }
 
 priv layer UvcMemory: freemix.devices.V4l2Door, UvcLab, std.sys.Clock {
@@ -151,6 +184,9 @@ priv layer UvcMemory: freemix.devices.V4l2Door, UvcLab, std.sys.Clock {
     fn counts() -> (u64, u64, u64) { state.with { s => (s.opened, s.closed, s.asked) } }
     fn motor(kind: UvcFault, speed: i32) { state.with { mut s => s.fault = kind; s.speed = speed; s.since = s.now } }
     fn truth() -> (i32, i32) { state.with { mut s => uvc_mock_run(mut s); (s.truth[0], s.goals[0] - s.truth[0]) } }
+    fn tilt() -> (i32, i32) { state.with { mut s => uvc_mock_run(mut s); (s.truth[1], s.goals[1] - s.truth[1]) } }
+    fn refuse(code: i32) { state.with { mut s => s.refuse = code } }
+    fn pairs() -> u64 { state.with { s => s.pairs } }
     fn now() -> u64 { state.with { s => s.now * 1_000_000 } }
     fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
     fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }

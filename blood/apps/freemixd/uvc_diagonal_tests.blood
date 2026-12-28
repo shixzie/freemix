@@ -2,8 +2,15 @@ namespace freemixd_main
 
 // Seen with the kernel's uvcvideo and a software camera that reports its
 // own changes (tools/e2e/uvc_ptz.sh): writing tilt sends the pan that the
-// motor is just passing, which ends the pan.
-test "UVC PTZ: on a camera that reports its travel a diagonal moves both axes in turn" {
+// motor is just passing, which ends the pan. One order for both does not.
+priv const UV_PAN: u32 = 0x009a0908
+priv const UV_TILT: u32 = 0x009a0909
+
+priv fn uv_diagonal(target: freemix.protocol.PtzTarget, hold_ms: u64) -> freemix.protocol.PtzCommand {
+    .Drive { target, serial: 1, pan: 1000, tilt: -1000, zoom: 0, focus: 0, hold_ms }
+}
+
+test "UVC PTZ: a diagonal is one order for both axes" {
     let core = ph_core()
     let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
     provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
@@ -12,12 +19,125 @@ test "UVC PTZ: on a camera that reports its travel a diagonal moves both axes in
         defer freemix.devices.V4l2Door.close(device.fd)
         let .Some(c) = ph_look(core, 200) else { assert false; return }
         UvcLab.fault(.Travels)
-        assert uv_order(core, 210, .Drive { target: c.target(5), serial: 1, pan: 1000, tilt: -1000, zoom: 0, focus: 0, hold_ms: 1000 })
-        for n in 0..4u64 { assert !uv_test_tick(mut run, device, 211 + n * 105)? }
-        assert UvcLab.writes() == [(0x009a0908u32, 3600i32), (0x009a0909, -3600), (0x009a0908, 7200), (0x009a0909, -7200)].to_vec()
-        assert uv_order(core, 530, .Stop { input: c.input })
-        assert !uv_test_tick(mut run, device, 571)? && uv_test_tick(mut run, device, 771)?
-        assert ph_look(core, 772) is .Some(end) && end.settled == .Some(true) && end.position is .Some(p) && p.pan == 2 && p.tilt == -2
-        freemix.ptz.PtzDesk.close(773)
+        assert uv_order(core, 210, uv_diagonal(c.target(5), 1000))
+        for n in 0..2u64 { assert !uv_test_tick(mut run, device, 211 + n * 105)? }
+        assert UvcLab.writes() == [(UV_PAN, 3600i32), (UV_TILT, -3600), (UV_PAN, 7200), (UV_TILT, -7200)].to_vec() && UvcLab.pairs() == 2
+        assert uv_order(core, 320, .Stop { input: c.input })
+        assert !uv_test_tick(mut run, device, 361)? && uv_test_tick(mut run, device, 621)?
+        assert ph_look(core, 622) is .Some(end) && end.settled == .Some(true) && end.position is .Some(p) && p.pan == 2 && p.tilt == -2
+        assert UvcLab.pairs() == 2
+        freemix.ptz.PtzDesk.close(623)
+    } }
+}
+
+test "UVC PTZ: a camera that refuses pan and tilt together is asked once, and then its axes move in turn" {
+    for code in [22i32, 25, 32, 34] {
+        let core = ph_core()
+        let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+        provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+            let run = UvcRun {}
+            let device = uv_ready(mut run, core, input)?
+            defer freemix.devices.V4l2Door.close(device.fd)
+            let .Some(c) = ph_look(core, 200) else { assert false; return }
+            UvcLab.fault(.Travels)
+            UvcLab.refuse(code)
+            assert uv_order(core, 210, uv_diagonal(c.target(5), 1000))
+            for n in 0..4u64 { assert !uv_test_tick(mut run, device, 211 + n * 105)? }
+            assert UvcLab.writes() == [(UV_PAN, 3600i32), (UV_TILT, -3600), (UV_PAN, 7200), (UV_TILT, -7200)].to_vec()
+            assert uv_order(core, 530, .Stop { input: c.input })
+            assert !uv_test_tick(mut run, device, 571)? && uv_test_tick(mut run, device, 771)?
+            assert ph_look(core, 772) is .Some(end) && end.settled == .Some(true) && end.position is .Some(p) && p.pan == 2 && p.tilt == -2
+            assert UvcLab.pairs() == 1
+            freemix.ptz.PtzDesk.close(773)
+        } }
+    }
+}
+
+test "UVC PTZ: a diagonal whose outcome is unknown is never repeated, together or apart" {
+    for code in [4i32, 5, 19, 71, 110] {
+        let core = ph_core()
+        let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+        provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+            let run = UvcRun {}
+            let device = uv_ready(mut run, core, input)?
+            defer freemix.devices.V4l2Door.close(device.fd)
+            let .Some(c) = ph_look(core, 200) else { assert false; return }
+            UvcLab.refuse(code)
+            assert uv_order(core, 210, uv_diagonal(c.target(5), 1000))
+            assert (try uv_test_tick(mut run, device, 211)) is .Err(.Unknown)
+            assert UvcLab.pairs() == 1 && UvcLab.writes().is_empty()
+            freemix.ptz.PtzDesk.close(212)
+        } }
+    }
+}
+
+test "UVC PTZ: a diagonal that comes too late or too early is written once by a later turn, and not after its lease" {
+    for (fault, asked) in [(UvcFault.NotReady, 1u64), (.Slow, 0)] {
+        let core = ph_core()
+        let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+        provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+            let run = UvcRun {}
+            let device = uv_ready(mut run, core, input)?
+            defer freemix.devices.V4l2Door.close(device.fd)
+            let .Some(c) = ph_look(core, 200) else { assert false; return }
+            UvcLab.fault(fault)
+            assert uv_order(core, 210, uv_diagonal(c.target(5), 1000))
+            assert !uv_test_tick(mut run, device, 211)? && UvcLab.writes().is_empty() && UvcLab.pairs() == asked
+            UvcLab.fault(.None)
+            assert !uv_test_tick(mut run, device, 311)?
+            assert UvcLab.writes() == [(UV_PAN, 3600i32), (UV_TILT, -3600)].to_vec() && UvcLab.pairs() == asked + 1
+            freemix.ptz.PtzDesk.close(312)
+        } }
+    }
+    let core = ph_core()
+    let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+    provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+        let run = UvcRun {}
+        let device = uv_ready(mut run, core, input)?
+        defer freemix.devices.V4l2Door.close(device.fd)
+        let .Some(c) = ph_look(core, 200) else { assert false; return }
+        UvcLab.fault(.Late)
+        assert uv_order(core, 210, uv_diagonal(c.target(5), 200))
+        assert !uv_test_tick(mut run, device, 211)? && UvcLab.pairs() == 0 && UvcLab.writes().is_empty()
+        freemix.ptz.PtzDesk.close(462)
+    } }
+}
+
+// 2.5 degrees a second: the first degree lasts longer than the push.
+test "UVC PTZ: a short diagonal push moves both axes of a camera with slow motors" {
+    for kind in [UvcFault.Live, .Cached] {
+        let core = ph_core()
+        let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+        provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+            let run = UvcRun {}
+            let device = uv_ready(mut run, core, input)?
+            defer freemix.devices.V4l2Door.close(device.fd)
+            let .Some(c) = ph_look(core, 200) else { assert false; return }
+            UvcLab.motor(kind, 9)
+            assert uv_order(core, 210, uv_diagonal(c.target(5), 300))
+            assert uv_run(mut run, device, 210, 3000)?
+            let (pan, tilt) = (UvcLab.truth(), UvcLab.tilt())
+            assert pan.1 == 0 && tilt.1 == 0 && pan.0 >= 3600 && tilt.0 == -pan.0
+            freemix.ptz.PtzDesk.close(3001)
+        } }
+    }
+}
+
+test "UVC PTZ: a stop calls both axes of a diagonal back in one order" {
+    let core = ph_core()
+    let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+    provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+        let run = UvcRun {}
+        let device = uv_ready(mut run, core, input)?
+        defer freemix.devices.V4l2Door.close(device.fd)
+        let .Some(c) = ph_look(core, 200) else { assert false; return }
+        UvcLab.motor(.Live, 9)
+        assert uv_order(core, 210, uv_diagonal(c.target(5), 1000))
+        assert !uv_test_tick(mut run, device, 211)?
+        assert uv_order(core, 300, .Stop { input: c.input })
+        assert uv_run(mut run, device, 301, 2000)?
+        assert UvcLab.writes() == [(UV_PAN, 3600i32), (UV_TILT, -3600), (UV_PAN, 0), (UV_TILT, 0)].to_vec() && UvcLab.pairs() == 2
+        assert UvcLab.truth() == (0, 0) && UvcLab.tilt() == (0, 0)
+        freemix.ptz.PtzDesk.close(2001)
     } }
 }

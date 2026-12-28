@@ -1,0 +1,19 @@
+namespace freemix.devices
+
+test "UVC PTZ: the rows of a call lie at the address that the kernel gets, and no address stays behind" {
+    if !std.os.linux() { return }
+    provide { LinuxDeviceSys } {
+        let body = freemix.io.v4l2_control_pair(3600, -3600)
+        let rows: Vec<u8> = Vec.filled(40, 0u8)
+        let at = LinuxDeviceSys.vls_here(mut body, 0, 0)
+        let _ = LinuxDeviceSys.vls_copy(mut rows, at + 32, 40)
+        assert body == freemix.io.v4l2_control_pair(3600, -3600) && rows == body[32..72].to_vec()
+        // Not a camera: the call ends with ENOTTY.
+        let fd = linux_device_open("/dev/null", 0x0008_0802)?
+        assert (try linux_device_rows(fd, freemix.io.V4L2_S_EXT_CTRLS, mut body)) is .Err(e) && e.code == 25
+        assert body == freemix.io.v4l2_control_pair(3600, -3600)
+        let short: Vec<u8> = Vec.filled(32, 0u8)
+        assert (try linux_device_rows(fd, freemix.io.V4L2_S_EXT_CTRLS, mut short)) is .Err(e) && e.code == 22
+        let _ = LinuxDeviceSys.vls_close(fd)
+    }
+}

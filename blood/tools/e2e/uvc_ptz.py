@@ -64,7 +64,7 @@ def plug(kind):
     before = set(nodes())
     os.makedirs(USB, exist_ok=True)
     for name in ("a.yuyv", "b.jpg"): open(USB + "/" + name, "wb").write(bytes(320 * 180 * 2))
-    for name in ("orders", "motor.json", "motors"):
+    for name in ("orders", "refused", "motor.json", "motors"):
         if os.path.exists(USB + "/" + name): os.unlink(USB + "/" + name)
     c = subprocess.Popen(["/usr/bin/python3", "-I", HERE + "/uvc_usbip.py", USB, kind], stdout=open(WORK + "/usb.log", "ab"), stderr=subprocess.STDOUT)
     children.append(c)
@@ -90,7 +90,7 @@ def truth():
     return tuple(json.load(open(USB + "/motors"))["0d"])
 
 
-def orders(): return [json.loads(x) for x in open(USB + "/orders")] if os.path.exists(USB + "/orders") else []
+def orders(name="orders"): return [json.loads(x) for x in open(USB + "/" + name)] if os.path.exists(USB + "/" + name) else []
 
 
 def flags(node):
@@ -187,6 +187,15 @@ for kind in ("cached", "live"):
     need(close(true, [x * STEP for x in at], STEP), "the motors are elsewhere")
     ok("%s: a diagonal moves both axes" % kind)
 
+    # 2.5 degrees a second: the push ends before the motors have made its first degree. Judged by the order, not by the time.
+    tune(speed=9000); n = len(orders()); before = truth(); ptz("nudge", 1, -1000, -1000)
+    rest(20, "a diagonal of slow motors ends"); true = truth(); tune()
+    first = (orders()[n:] or [{"to": [None, None]}])[0]["to"]
+    print("    the same with slow motors, back: the motors went from %r to %r, the first order was %r" % (before, true, first))
+    need(first == [at[0] * STEP - STEP, at[1] * STEP - STEP], "the first order of the diagonal has one axis only: %r" % orders()[n:])
+    need(true[0] < before[0] and true[1] < before[1], "one axis of slow motors did not move: %r %r" % (before, true))
+    ok("%s: a short diagonal moves both axes of slow motors, with one order" % kind)
+
     ptz("goto", 1, 6, -4)
     at = rest(20, "a place is reached"); true = truth()
     need(at == (6, -4) and close(true, (6 * STEP, -4 * STEP), STEP / 2), "goto 6 -4: %r, motors at %r" % (at, true))
@@ -251,6 +260,14 @@ for kind in ("cached", "live"):
     need(len(orders()) == n, "it is sent there again and again")
     tune()
     ok("%s: motors that rest between two steps have arrived" % kind)
+
+    # A camera that stalls every order for two axes. It is asked once, and then each axis by itself.
+    tune(apart=True); ptz("goto", 1, 7, 8)
+    at = rest(30, "one axis after the other"); true = truth(); tune()
+    print("    a camera that takes one axis at a time: %d refused, the daemon says %r, the motors stand at %r" % (len(orders("refused")), at, true))
+    need(at == (7, 8) and close(true, (7 * STEP, 8 * STEP), STEP / 2), "goto 7 8, one axis at a time")
+    need(len(orders("refused")) == 1, "it was asked again: %r" % orders("refused"))
+    ok("%s: a camera that refuses pan and tilt together is asked once, and reaches its place" % kind)
 
     # The place was reached and nothing moves any more.
     halt(daemon, 0)

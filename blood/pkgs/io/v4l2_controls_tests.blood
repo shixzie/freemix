@@ -26,3 +26,19 @@ test "UVC PTZ: control IDs, native signed steps and independent reads" {
     v4l2_put(mut info, 48, 0)
     assert v4l2_control_range(.Pan, info).is_none()
 }
+
+// <linux/videodev2.h>: which, count, error_idx, request_fd, two reserved
+// words and the address; then id, size, a reserved word and 8 bytes of value.
+test "UVC PTZ: pan and tilt in one call have the kernel's layout, and only that is an answer" {
+    assert V4L2_S_EXT_CTRLS == 0xC020_5648
+    let pair = v4l2_control_pair(3600, -3600)
+    let want: Vec<u8> = Vec.filled(72, 0u8)
+    for (at, byte) in [(4u64, 2u8), (32, 8), (33, 9), (34, 154), (44, 16), (45, 14), (52, 9), (53, 9), (54, 154), (64, 240), (65, 241), (66, 255), (67, 255)] { want[at] = byte }
+    assert pair == want && v4l2_pair_reply(pair) == .Some((3600, -3600))
+    assert v4l2_pair_reply(pair[0..71]).is_none() && v4l2_pair_reply([]).is_none()
+    for at in [4u64, 32, 52] {
+        let other = pair.clone()
+        other[at] += 1
+        assert v4l2_pair_reply(other).is_none()
+    }
+}
