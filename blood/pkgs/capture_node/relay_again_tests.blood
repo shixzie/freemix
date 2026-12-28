@@ -300,3 +300,91 @@ test "capture relay: a list too long for one message is refused at once and the 
         assert n.status().phase == .Live && n.status().connections == 1 && d.listings().len() == 1
     } }
 }
+
+/// Lets the camera's question run out once, and returns the time after.
+priv fn again_run_out(mut d: RelayDesk, mut h: AgainHand, mut asked: Vec<AgainOpen>, mut closed: Vec<u64>) -> u64
+    needs { RelayLink, RelayGate, std.test.Asserts } fails { RelayLinkError, RelayFault } {
+    let now: u64 = 0
+    while now < 20_000 && closed.is_empty() {
+        d.pump(now * 1_000_000)
+        again_turn(mut h, now, mut asked, mut closed)?
+        now += 10
+    }
+    now
+}
+
+test "capture relay: a late answer with compressed pictures does no harm either" {
+    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
+        let d = relay_test_desk()?
+        let h = again_hand()?
+        d.choose(4, relay_test_choice("desk", "screen:1"))?
+        d.choose(5, relay_test_choice("desk", "camera:2"))?
+        let asked: Vec<AgainOpen> = []
+        let closed: Vec<u64> = []
+        let now = again_run_out(mut d, mut h, mut asked, mut closed)?
+        assert asked.len() == 1 && closed == [asked[0].stream].to_vec()
+        let stream = asked[0].stream
+        relay_test_say(h.conn, .Opened { stream, sound: true, coding: .Vmx })?
+        // Compressed, so shorter than the 1,024 bytes of a raw picture.
+        for n in 0..2u64 {
+            let late = relay_encode_header(RelayHeader { kind: .Picture, length: 100 + n, stream, sequence: n, pts_ns: n + 1 })
+            late.push_bytes(Vec.filled(100 + n, 7u8).view_of())
+            let _ = RelayLink.send(h.conn, late.view_of())?
+        }
+        d.pump(now * 1_000_000)
+        assert d.peers.len() == 1 && d.peers[0].closing == [stream].to_vec()
+        assert d.report(4) is .Some(r) && r.live && r.opens == 1
+        assert d.report(5) is .Some(r) && !r.live && r.pictures == 0
+
+        // Never more than a raw picture, late or not.
+        let long = relay_encode_header(RelayHeader { kind: .Picture, length: 1_025, stream, sequence: 2, pts_ns: 9 })
+        let _ = RelayLink.send(h.conn, long.view_of())?
+        d.pump((now + 10) * 1_000_000)
+        assert d.peers.is_empty() && d.last_fault() == .Some(.Protocol)
+    } }
+}
+
+test "capture relay: a question left open does not hide that the node was turned away or is gone" {
+    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
+        let d = relay_test_desk()?
+        let h = again_hand()?
+        d.choose(5, relay_test_choice("desk", "camera:2"))?
+        let asked: Vec<AgainOpen> = []
+        let closed: Vec<u64> = []
+        let now = again_run_out(mut d, mut h, mut asked, mut closed)?
+        assert d.report(5) is .Some(r) && r.refused == .Some(.Link) && r.node == .Loopback
+        RelayTestWire.allow(false)
+        now += 1_000
+        d.pump(now * 1_000_000)
+        assert d.peers.is_empty() && d.report(5) is .Some(r) && r.node == .Denied && r.refused.is_none()
+    } }
+}
+
+test "capture relay: a node that cannot say that a source ended connects again, so no dead input stays live" {
+    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
+        let d = relay_test_desk()?
+        let n = relay_test_node("desk")?
+        d.choose(4, relay_test_choice("desk", "screen:1"))?
+        let now = relay_test_run(mut n, mut d, 0, 20)
+        let first = relay_test_stream(mut n)
+        assert first != 0 && d.report(4) is .Some(r) && r.live && r.opens == 1
+        let _ = d.take_events()
+        RelayTestWire.tune(1_048_576, 0)
+        let .Some(lane) = n.lane.take() else { assert false; return }
+        let more = true
+        while more { more = (try relay_put_control(mut lane, std.json.encode(RelayToStudio.Speaker { on: false }))).is_ok() }
+        n.lane = .Some(move lane)
+        n.end(first)
+        RelayTestWire.tune(1_048_576, 67_108_864)
+        now = relay_test_run(mut n, mut d, now, 5)
+        let events = n.take_events()
+        assert events.contains(RelayNodeEvent.Stop { stream: first, source: 1, reason: .Source })
+        assert events.contains(RelayNodeEvent.Lost { fault: .Stalled })
+        assert d.report(4) is .Some(r) && !r.live
+        assert d.take_events() == [RelayDeskEvent.Down { input: 4, reason: .Link }]
+        // It comes back once, and the source is asked for anew.
+        let _ = relay_test_run(mut n, mut d, now, 100)
+        assert n.status().phase == .Live && n.status().connections == 2
+        assert relay_test_stream(mut n) > first && d.report(4) is .Some(r) && r.live && r.opens == 2
+    } }
+}

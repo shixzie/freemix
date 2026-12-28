@@ -391,6 +391,16 @@ priv fn relay_drop(mut d: RelayDesk, peer: u64, fault: RelayFault) needs { Relay
     for i in 0..d.wants.len() {
         if d.wants[i].stream != 0 && d.wants[i].conn == p.lane.conn { relay_down(mut d, i, .Link) }
     }
+    // What this connection left without an answer says nothing about the next
+    // one, and must not hide why the node is gone.
+    if p.member is .Some(m) {
+        for w in mut d.wants {
+            if w.unanswered == 0 || w.choice.node_id != m.grant.node_id { continue }
+            w.unanswered = 0
+            w.retry_ns = 0
+            if w.report.refused == .Some(.Link) { w.report.refused = .None }
+        }
+    }
 }
 
 priv fn relay_accept(mut d: RelayDesk, now_ns: u64) needs { RelayLink } {
@@ -473,13 +483,6 @@ priv fn relay_hello(
     let session = SessionToken { session: d.next_session, generation: relay_generation(mut d, node_id) }
     d.next_session += 1
     d.peers[p].member = .Some(RelayMember { grant: g.clone(), name: name.clone(), offers: offers.clone() })
-    // What an earlier connection left without an answer says nothing about this one.
-    for w in mut d.wants {
-        if w.unanswered > 0 && w.choice.node_id == node_id {
-            w.unanswered = 0
-            w.retry_ns = 0
-        }
-    }
     let engine = d.config.engine.clone()
     relay_say_node(mut d, p, .Welcome { session, engine })
 }
@@ -491,7 +494,11 @@ priv fn relay_want_of(d: RelayDesk, conn: u64, stream: u64) -> Option<u64> {
 
 priv fn relay_opened(mut d: RelayDesk, conn: u64, stream: u64, sound: bool, coding: RelayCoding) fails { RelayFault } {
     let .Some(p) = relay_peer(d, conn) else { return }
-    if d.peers[p].closing.contains(stream) { return }
+    if d.peers[p].closing.contains(stream) {
+        // Too late. Its pictures are dropped, and may be shorter than raw ones.
+        if coding == .Vmx { for l in mut d.peers[p].lane.inbox.limits { if l.stream == stream { l.coded = true } } }
+        return
+    }
     let .Some(i) = relay_want_of(d, conn, stream) else { fail RelayFault.Protocol }
     if d.wants[i].report.live || (sound && d.wants[i].sound.is_none()) { fail RelayFault.Protocol }
     if !sound {
