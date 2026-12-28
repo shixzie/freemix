@@ -277,7 +277,7 @@ test "recording gaps: an agent reads what is skipped, unconfirmed and repeated a
     assert sample.is_valid()
     let row = agent_output_data(s, RemoteReports { live_lan: .None, recorders: [sample], streams: [], seen: true })?.get("recorders")?.at(0)?
     for (field, value) in [("skipped", "10"), ("unconfirmed", "40"), ("cutBy", "fell_behind"), ("repeated", "3"), ("silent", "1")] {
-        assert row.get(field) is .Ok(found) && found.as_str() == .Some(value)
+        assert agent_text(row, field)? == value
         assert agent_answer_fields("outputs.get").contains("${field}:")
     }
 }
