@@ -1,0 +1,11 @@
+namespace freemix.confine
+
+/// The version of the kernel's Landlock, which keeps files closed to a helper. Zero where the kernel has none; a fault
+/// where something forbids the question itself, as the call filter of a container can. Linux only.
+pub fn landlock_version() -> u64 needs { Kernel } fails { Failure } {
+    match (try linux_try((444, 444), 0, 0, 1, 0)) {
+        .Ok(n) => n.to_u64()
+        // ENOSYS and EOPNOTSUPP: not built, or switched off.
+        .Err(std.os.Errno { code }) => if code == 38 || code == 95 { 0 } else { fail no_way("Landlock", code) }
+    }
+}

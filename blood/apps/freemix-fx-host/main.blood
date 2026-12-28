@@ -248,6 +248,7 @@ priv fn usage() -> u8 needs { std.sys.Stdio } {
 
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
+    if args.len() == 1 && args[0] == "--version" { return freemix.install.tell_version("freemix-fx-host", []) }
     if std.os.linux() && args.len() >= 2 && args[0] == "--scan" {
         provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.picture_ring.Sealed } {
             provide { freemix.process.Processes.Posix } {
@@ -258,8 +259,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
         }
     }
     if std.os.linux() && args.len() == 1 && args[0] == "--libraries" {
-        provide { std.Unsafe } { provide { freemix.dynlib.Loader } {
-            std.sys.Stdio.write_out(library_lines([freemix.effects.FX_EGL, freemix.effects.FX_GLEW].to_vec())) catch { _ => return 4 }
+        provide { std.Unsafe } { provide { freemix.dynlib.Loader, freemix.confine.Kernel } {
+            let lines = library_lines([freemix.effects.FX_EGL, freemix.effects.FX_GLEW].to_vec())
+            std.sys.Stdio.write_out("${lines}${landlock_line()}") catch { _ => return 4 }
             return 0
         } }
     }

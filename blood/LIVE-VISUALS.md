@@ -106,7 +106,9 @@ a file. The [helper test](tools/e2e/effects_helper.sh) shows the scan
 arguments and an image grant. The scan tries each file in a separate
 time-limited process. Every effect needs the system's `libEGL.so.1`, and
 FFGL plug-ins also `libGLEW.so.2.2`; [INSTALL.md](tools/package/INSTALL.md)
-names their packages.
+names their packages, and where effects must lie for the system service.
+The program is `/opt/freemix/bin/freemix-fx-host` in an installation from
+the archive.
 
 Use a private directory outside the project. The grant below binds one
 file to scene 45, layer 1 showing input 52. Replace the example paths and
@@ -115,7 +117,7 @@ IDs. The optional software flag requests software rendering.
 ```json
 {
   "version": 1,
-  "program": "/opt/freemix/bin/freemix-fx-host",
+  "program": "/usr/bin/freemix-fx-host",
   "slots": [
     {
       "key": "wash",

@@ -84,7 +84,7 @@ class Libraries(unittest.TestCase):
         self.assertIn("libvulkan.so.1", found)
         for name, program in NOT_OPENED.items():
             self.assertEqual({p.split("/")[1] for p in found.pop(name)}, {program})
-        listed = [row[0] for row in package.rows("libraries.tsv", 4)]
+        listed = [row[0] for row in package.rows("libraries.tsv", 5)]
         self.assertEqual(len(listed), len(set(listed)))
         self.assertEqual({n: found[n] for n in found if n not in listed}, {}, "add a row to tools/package/libraries.tsv")
         self.assertEqual([n for n in listed if n not in found], [], "tools/package/libraries.tsv names what nothing opens")
@@ -93,7 +93,7 @@ class Libraries(unittest.TestCase):
         packages, files = openers(package.ROOT)
         self.assertEqual(packages, PACKAGES, "look where the names come from, then add it here")
         self.assertEqual(files, set(OPENERS), "look where the names come from, then add it here with them")
-        listed = {row[0] for row in package.rows("libraries.tsv", 4)}
+        listed = {row[0] for row in package.rows("libraries.tsv", 5)}
         self.assertEqual(set().union(*OPENERS.values()), listed)
 
     def test_an_unlisted_opener_is_found_however_it_writes_the_name(self):
@@ -121,14 +121,41 @@ class Libraries(unittest.TestCase):
                 Path(tmp, path).write_text(text, encoding="utf-8")
             self.assertEqual(sorted(opened(tmp)), ["libafter.so", "libnew.so.3", "libplain.so"])
 
-    def test_the_packages_suggest_what_has_them(self):
+    def test_the_packages_name_what_has_them(self):
         for kind, glew, egl in (("deb", "libglew2.2", "libegl1"), ("rpm", "libGLEW", "mesa-libEGL")):
-            names = package.suggested(kind).split(", ")
-            self.assertEqual(names[:2], ["libreoffice-impress", "pipewire"])
+            recommended, suggested = (package.wanted(kind, level).split(", ") for level in ("Recommends", "Suggests"))
+            self.assertEqual(recommended[:2], ["chromium", "poppler-utils"])
+            self.assertEqual(suggested[:2], ["libreoffice-impress", "pipewire"])
+            names = recommended + suggested
             self.assertEqual(len(names), len(set(names)))
-            self.assertIn(glew, names)
-            self.assertIn(egl, names)
+            self.assertIn(glew, recommended)
+            self.assertIn(egl, recommended)
             self.assertNotIn("-", names)
+
+    def test_a_library_of_a_shipped_program_is_recommended(self):
+        """A program that joins or leaves the release changes what its libraries need to be."""
+        shipped = package.programs("linux")
+        seen = 0
+        for name, deb, rpm, level, what in package.rows("libraries.tsv", 5):
+            program = what.split(":")[0].split(",")[0].split(" ")[0]
+            self.assertEqual(deb == "-", rpm == "-", name)
+            if deb == "-":
+                self.assertEqual(level, "-", name)
+                continue
+            self.assertIn(program, {row[0] for row in package.rows("programs.tsv", 4)}, name)
+            self.assertEqual(level, "Recommends" if program in shipped else "Suggests", name)
+            seen += 1
+        self.assertGreater(seen, 1)
+
+    def test_every_group_of_the_service_is_made_or_always_there(self):
+        """systemd does not start a unit with a group that the system lacks. Debian and Fedora always have audio and video."""
+        unit = Path(package.HERE, "systemd/system.service").read_text(encoding="utf-8")
+        groups = re.search(r"(?m)^SupplementaryGroups=(.*)$", unit)[1].split()
+        self.assertIn("render", groups)
+        for group in set(groups) - {"audio", "video"}:
+            for path in ("debian/postinst", "rpm/pre", "INSTALL.md"):
+                text = Path(package.HERE, path).read_text(encoding="utf-8")
+                self.assertIn("getent group %s >/dev/null || groupadd --system %s" % (group, group), text, path)
 
     def test_the_lists_reach_both_packages(self):
         """The texts that dpkg-deb and rpmbuild get, without either program."""
@@ -158,7 +185,8 @@ class Libraries(unittest.TestCase):
                 with patch.object(package, "newest_glibc", return_value="2.36"), patch.object(package.subprocess, "run", run), \
                         patch.object(package.shutil, "which", return_value="/usr/bin/there"), self.assertRaises(Built):
                     getattr(package, kind)(tree, os.path.join(tmp, "out." + kind))
-                self.assertIn("\nSuggests: %s\n" % package.suggested(kind), seen[kind])
+                for level in ("Recommends", "Suggests"):
+                    self.assertIn("\n%s: %s\n" % (level, package.wanted(kind, level)), seen[kind])
                 self.assertIn("2.36", seen[kind])
 
 

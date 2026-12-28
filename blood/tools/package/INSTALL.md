@@ -36,10 +36,21 @@ stream needs. Install `ffmpeg` from RPM Fusion (`dnf swap ffmpeg-free ffmpeg
 --allowerasing`). Ubuntu's Chromium is a snap, which FreeMix cannot use for web pages;
 install the `.deb` file of Google Chrome from google.com/chrome. The snap can stay.
 
-No package holds `freemix-fx-host`, the helper for visual effects, so far. Built from the
-sources, it needs `libegl1` (Fedora: `mesa-libEGL`), and for FFGL plug-ins also `libglew2.2`
-(Fedora: `libGLEW`), which the package only suggests. ISF shaders do without the second.
-Debian forky and Ubuntu 26.10 have only `libglew2.3`, with which FFGL plug-ins do not work yet.
+Visual effects need `libegl1` (Fedora: `mesa-libEGL`), and FFGL plug-ins also `libglew2.2`
+(Fedora: `libGLEW`); the package recommends both, so `apt` and `dnf` install them with it.
+ISF shaders do without the second. Debian forky and Ubuntu 26.10 have only `libglew2.3`, with
+which FFGL plug-ins do not work yet. Effects also need Linux 5.13 or newer with Landlock,
+because their helper runs only confined. Everything else works without any of this.
+
+The system service sees nothing below `/home`, `/root`, `/run/user` and your `/tmp`. Put effects
+and the file for `--visual-plugins` where the user `freemix` can read them, such as
+`/var/lib/freemix/effects`; that file must belong to `freemix`, with mode 0600. The helper is
+`/usr/bin/freemix-fx-host`, or `/opt/freemix/bin/freemix-fx-host` from the archive.
+
+The service has the groups `video`, `audio` and `render`, the last for the graphics card. The
+package makes `render` where the system lacks it, and leaves it when it is removed. Without
+access to the card, effects are drawn on the processor. A drop-in with `SupplementaryGroups=`
+and then `SupplementaryGroups=video audio` takes the card away again.
 
 ## Archive
 
@@ -49,6 +60,7 @@ Unpack `freemix-linux.tar.xz` anywhere. Without a service, start it with
 
     tar -xf freemix-linux.tar.xz -C /opt
     useradd --system --user-group --home-dir /var/lib/freemix --no-create-home --shell /usr/sbin/nologin freemix
+    getent group render >/dev/null || groupadd --system render
     systemctl enable --now /opt/freemix/lib/systemd/system/freemix.service
 
 For an upgrade, move the old folder away, unpack the new one, delete the old one, run

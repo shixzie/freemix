@@ -24,9 +24,9 @@ leave() {
 }
 trap leave EXIT
 
-# boot_box FOLDER
+# boot_box FOLDER. BOX_OPTIONS: more options for systemd-nspawn, without spaces inside one.
 boot_box() {
-    SYSTEMD_NSPAWN_UNIFIED_HIERARCHY=1 systemd-nspawn -q --register=no --keep-unit --private-network -D "$1" --boot >"$FM_WORK/boot" 2>&1 &
+    SYSTEMD_NSPAWN_UNIFIED_HIERARCHY=1 systemd-nspawn -q --register=no --keep-unit --private-network ${BOX_OPTIONS:-} -D "$1" --boot >"$FM_WORK/boot" 2>&1 &
     BOX=$!
     n=0
     while :; do

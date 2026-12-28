@@ -1,12 +1,13 @@
 # The system's libraries that programs open by name while they run. No linker and no packaging tool sees them.
 # tools/ci/test_package_libraries.py compares the names with the sources: a new one needs its row here.
-# deb, rpm: the package that has it, which our package suggests; -: no package of ours names it, for the reason given.
-# Suggested only, because no release has freemix-fx-host. Once programs.tsv ships it, its two belong to Recommends.
-# library	deb	rpm	for
-libEGL.so.1	libegl1	mesa-libEGL	freemix-fx-host: every visual effect
-libGLEW.so.2.2	libglew2.2	libGLEW	freemix-fx-host: FFGL plug-ins; ISF shaders do without it
-libc.so.6	-	-	every program; the package depends on it with its version
-libvulkan.so.1	-	-	freemix-gpu, which no release has
-libvulkan.so	-	-	freemix-gpu, which no release has
-libavcodec.so.61	-	-	freemixd on x86-64: FFmpeg 7's own library in place of the ffmpeg program, used where it is there
-libavutil.so.59	-	-	comes with libavcodec.so.61
+# deb, rpm: the package that has it; -: no package of ours names it, for the reason given.
+# level: what our package says of it. Recommends, which apt and dnf install with it, for a library that a program of the
+# release opens; Suggests for one of a program that programs.tsv does not ship. The test compares the two lists.
+# library	deb	rpm	level	for
+libEGL.so.1	libegl1	mesa-libEGL	Recommends	freemix-fx-host: every visual effect
+libGLEW.so.2.2	libglew2.2	libGLEW	Recommends	freemix-fx-host: FFGL plug-ins; ISF shaders do without it
+libc.so.6	-	-	-	every program; the package depends on it with its version
+libvulkan.so.1	-	-	-	freemix-gpu, which no release has
+libvulkan.so	-	-	-	freemix-gpu, which no release has
+libavcodec.so.61	-	-	-	freemixd on x86-64: FFmpeg 7's own library in place of the ffmpeg program, used where it is there
+libavutil.so.59	-	-	-	comes with libavcodec.so.61

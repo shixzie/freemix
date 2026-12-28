@@ -190,11 +190,8 @@ priv fn confine_limits(want: Confinement) -> bool needs { Kernel } {
 
 /// Landlock: from here on only the named files open. Gives its version, zero where the kernel has none.
 priv fn confine_files(want: Confinement, program: str) -> u64 needs { Kernel } fails { Failure } {
-    let version: u64 = match (try linux_try((444, 444), 0, 0, 1, 0)) {
-        .Ok(n) => n.to_u64()
-        // ENOSYS and EOPNOTSUPP: not built, or switched off.
-        .Err(std.os.Errno { code }) => if code == 38 || code == 95 { return 0 } else { fail no_way("Landlock", code) }
-    }
+    let version = landlock_version()?
+    if version == 0 { return 0 }
     // Rights by version: 13 at first, then linking elsewhere, truncating, and controlling devices.
     let all: u64 = 0x1fff | (if version >= 2 { 0x2000 } else { 0 }) | (if version >= 3 { 0x4000 } else { 0 }) | (if version >= 5 { 0x8000 } else { 0 })
     let bytes = std.bytes.Bytes.with_capacity(24)

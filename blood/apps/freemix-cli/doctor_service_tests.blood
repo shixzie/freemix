@@ -1,0 +1,53 @@
+namespace freemix_cli_main
+
+test "install: a kernel that cannot confine visual effects is named, and is no missing library" {
+    let good = "libEGL.so.1 ok\nlibGLEW.so.2.2 ok\n"
+    let .Some(fine) = doctor_effect_confinement(said(0, "${good}landlock ok\n")) else { assert false; return }
+    let .Some(lacks) = doctor_effect_confinement(said(0, "${good}landlock missing\n")) else { assert false; return }
+    assert fine.word == "ok" && lacks.word == "missing" && lacks.state == .Warning && lacks.fix.contains("5.13")
+    assert doctor_effect_confinement(said(0, good)).is_none() && doctor_effect_confinement(said(2, "")).is_none()
+    // The libraries are all there in each of these answers.
+    for line in ["landlock ok\n", "landlock missing\n", ""] {
+        let rows = doctor_effect_libraries(said(0, "${good}${line}"))
+        assert rows.len() == 1 && rows[0].word == "ok" && rows[0].text.ends_with(": libEGL.so.1, libGLEW.so.2.2")
+    }
+    provide { freemix.catalog.Catalogs.BuiltIn } {
+        for row in [fine, lacks] {
+            assert cli_translate(row.text, "es") != row.text
+            assert row.fix.is_empty() || cli_translate(row.fix, "es") != row.fix
+        }
+    }
+}
+
+test "install: a group that the service names and the system lacks is found, in Spanish too" {
+    if !std.os.linux() { return }
+    let unit = "[Service]\nUser=freemix\nSupplementaryGroups=video audio render\n"
+    for lacking in [false, true] {
+        let render: i64 = if lacking { 2 } else { 0 }
+        provide { std.sys.MemFs, freemix.catalog.Catalogs.BuiltIn, StandIns([("getent group video", 0, "video:x:44:\n", ""), ("getent group audio", 0, "audio:x:29:\n", ""), ("getent group render", render, "", "")]) } {
+            let rows: Vec<DoctorRow> = []
+            // An installation without the unit has nothing to say.
+            doctor_groups("/p", mut rows)
+            assert rows.is_empty()
+            std.sys.Fs.make_dir_all("/p/lib/systemd/system")?
+            std.sys.Fs.write("/p/lib/systemd/system/freemix.service", std.bytes.of_str(unit).view_of())?
+            doctor_groups("/p", mut rows)
+            assert rows.len() == 1 && rows[0].id == "service.groups"
+            if lacking { assert rows[0].word == "missing" && rows[0].state == .Warning && rows[0].fix.ends_with("groupadd --system render") }
+            else { assert rows[0].word == "ok" && rows[0].text.ends_with(": video, audio, render") }
+            assert cli_translate(rows[0].text, "es") != rows[0].text
+            assert rows[0].fix.is_empty() || cli_translate(rows[0].fix, "es") != rows[0].fix
+        }
+    }
+}
+
+test "install: a system without getent is not said to lack a group" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, StandIns([]) } {
+        std.sys.Fs.make_dir_all("/p/lib/systemd/system")?
+        std.sys.Fs.write("/p/lib/systemd/system/freemix.service", b"SupplementaryGroups=video\n")?
+        let rows: Vec<DoctorRow> = []
+        doctor_groups("/p", mut rows)
+        assert rows.is_empty()
+    }
+}

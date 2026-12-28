@@ -1,0 +1,13 @@
+namespace freemix.confine
+
+test "confine: the kernel's answer about Landlock is the one that it gives in its list of security modules" {
+    if !std.os.linux() { return }
+    provide { std.sys.SystemFs, Kernel } {
+        // Not every system shows the list.
+        let list: Option<str> = try std.sys.Fs.read_text("/sys/kernel/security/lsm")
+        let .Some(names) = list else { return }
+        // A container may forbid the question, and then there is no answer to compare.
+        let answer: Option<u64> = try landlock_version()
+        if answer is .Some(version) { assert (version > 0) == names.trim().split(",").contains("landlock") }
+    }
+}

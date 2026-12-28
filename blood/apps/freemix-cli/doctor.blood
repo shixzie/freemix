@@ -66,7 +66,7 @@ priv fn doctor_run(program: str, args: [str]) -> Option<str> needs { std.sys.Pro
 }
 
 /// The helpers and what each is for. The daemon comes first: the others are compared with it.
-priv const DOCTOR_PROGRAMS: [str; 7] = ["freemixd", "freemix-desktop", "freemix-browser", "freemix-plugin-host", "freemix-dsp-host", "freemix-capture-node", "freemix-verify"]
+priv const DOCTOR_PROGRAMS: [str; 8] = ["freemixd", "freemix-desktop", "freemix-browser", "freemix-plugin-host", "freemix-dsp-host", "freemix-capture-node", "freemix-verify", "freemix-fx-host"]
 
 priv fn doctor_program(name: str, path: str, there: bool, whole: bool, daemon: Option<freemix.install.VersionAnswer>, answer: Option<str>) -> DoctorRow {
     let id = "program.${name}"
@@ -91,8 +91,8 @@ priv fn doctor_program(name: str, path: str, there: bool, whole: bool, daemon: O
 priv fn doctor_programs(own: str, whole: bool, mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Process } {
     let daemon: Option<freemix.install.VersionAnswer> = .None
     for name in DOCTOR_PROGRAMS {
-        // Linux has its own desktop and browser helpers; on macOS the capture node is both.
-        if std.os.target() is .MacOs && (name == "freemix-desktop" || name == "freemix-browser") { continue }
+        // Linux has its own desktop and browser helpers; on macOS the capture node is both, and there are no visual effects.
+        if std.os.target() is .MacOs && (name == "freemix-desktop" || name == "freemix-browser" || name == "freemix-fx-host") { continue }
         let path = freemix.install.beside(own, name)
         let there = std.sys.Fs.exists(path) ?? false
         let answer: Option<str> = if there { doctor_run(path, ["--version"]) } else { .None }
@@ -248,6 +248,7 @@ priv fn doctor_look(call: DoctorCli) -> Vec<DoctorRow> needs { freemix.vetting.F
     else { out.push(DoctorRow { id: "files", state: .Warning, word: "builds", text: "this is a folder of builds and no installation: it has no list of files", fix: "For trials nothing needs doing. For a show, install a release." }) }
     doctor_programs(own, manifest.is_some(), mut out)
     doctor_system(own, mut out)
+    if manifest.is_some() { doctor_groups(freemix.install.dir_of(own) ?? "", mut out) }
     doctor_media(mut out)
     doctor_web(mut out)
     doctor_slides(mut out)

@@ -7,7 +7,7 @@ priv fn doctor_effect_libraries(said: DoctorSaid) -> Vec<DoctorRow> {
     let fine = ""
     for line in said.out.split("\n") {
         let words = line.split(" ")
-        if words.len() != 2 { continue }
+        if words.len() != 2 || words[0] == "landlock" { continue }
         let name = words[0].clone()
         if words[1] == "ok" { fine.push(if fine.is_empty() { name } else { ", ${name}" }) }
         else if words[1] == "missing" && name.contains("GLEW") {
@@ -25,10 +25,49 @@ priv fn doctor_effect_libraries(said: DoctorSaid) -> Vec<DoctorRow> {
     [doctor_fine(id, "the system has the libraries for visual effects: ${fine}")]
 }
 
-/// Only where the helper lies beside this program: a release has none so far.
+/// Whether the helper could be confined here. An older helper does not say it, and then there is no row.
+priv fn doctor_effect_confinement(said: DoctorSaid) -> Option<DoctorRow> {
+    let id = "effects.confinement"
+    for line in said.out.split("\n") {
+        if line == "landlock ok" { return .Some(doctor_fine(id, "the kernel can confine visual effects")) }
+        if line == "landlock missing" {
+            return .Some(DoctorRow { id, state: .Warning, word: "missing", text: "the kernel's Landlock cannot be used here; there are no visual effects, because their helper runs only confined",
+                fix: "Use Linux 5.13 or newer with Landlock switched on. A container must allow it as well." })
+        }
+    }
+    .None
+}
+
+/// The groups that the installed service asks for. systemd does not start a unit that names one which the system lacks.
+priv fn doctor_groups(prefix: str, mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Process } {
+    if !std.os.linux() { return }
+    let unit: Option<str> = try std.sys.Fs.read_text("${prefix}/lib/systemd/system/freemix.service")
+    let .Some(text) = unit else { return }
+    let id = "service.groups"
+    let key = "SupplementaryGroups="
+    let there = ""
+    let lacks = false
+    for line in text.split("\n") {
+        if !line.starts_with(key) { continue }
+        for name in line[key.len()..].split(" ") {
+            if name.is_empty() { continue }
+            let said = doctor_try("getent", ["group", name])
+            // 2 is "no such name". Without getent nobody knows, and a guess would only alarm.
+            if said.code == .Some(2) {
+                lacks = true
+                out.push(DoctorRow { id: id.clone(), state: .Warning, word: "missing", text: "this system has no group ${name}, so systemd does not start the service freemix", fix: "Run as root: groupadd --system ${name}" })
+            } else if said.code == .Some(0) { there.push(if there.is_empty() { name.clone() } else { ", ${name}" }) }
+        }
+    }
+    if !lacks && !there.is_empty() { out.push(doctor_fine(id, "the system has the groups of the service: ${there}")) }
+}
+
+/// Only where the helper lies beside this program. That it is missing says the row of the program.
 priv fn doctor_effects(own: str, mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Process } {
     let helper = freemix.install.beside(own, "freemix-fx-host")
     if !std.os.linux() || !(std.sys.Fs.exists(helper) ?? false) { return }
     // freemixd starts it without the variables of its own environment, LD_LIBRARY_PATH among them.
-    for row in doctor_effect_libraries(doctor_try(helper, ["--libraries"], .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"].to_vec()))) { out.push(row.clone()) }
+    let said = doctor_try(helper, ["--libraries"], .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"].to_vec()))
+    for row in doctor_effect_libraries(said) { out.push(row.clone()) }
+    if doctor_effect_confinement(said) is .Some(row) { out.push(row.clone()) }
 }

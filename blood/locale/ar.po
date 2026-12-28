@@ -8553,6 +8553,30 @@ msgctxt "cli.4e6074982346"
 msgid "the system has the libraries for visual effects: {a}"
 msgstr "توجد في النظام مكتبات المؤثرات البصرية: {a}"
 
+msgctxt "cli.8992d565f603"
+msgid "the kernel can confine visual effects"
+msgstr "تستطيع نواة النظام عزل المؤثرات البصرية"
+
+msgctxt "cli.d3f4587c5f59"
+msgid "the kernel's Landlock cannot be used here; there are no visual effects, because their helper runs only confined"
+msgstr "لا يمكن استخدام Landlock في نواة هذا النظام؛ لا توجد مؤثرات بصرية، لأن برنامجها المساعد لا يعمل إلا معزولًا"
+
+msgctxt "cli.ea078b6be0c2"
+msgid "Use Linux 5.13 or newer with Landlock switched on. A container must allow it as well."
+msgstr "استخدم Linux 5.13 أو أحدث مع تفعيل Landlock. ويجب أن تسمح به الحاوية أيضًا."
+
+msgctxt "cli.ac811002734d"
+msgid "this system has no group {a}, so systemd does not start the service freemix"
+msgstr "لا توجد المجموعة {a} في هذا النظام، لذلك لا يشغّل systemd الخدمة freemix"
+
+msgctxt "cli.ac4cb5a08d6e"
+msgid "Run as root: groupadd --system {a}"
+msgstr "شغّل بصفة root:‏ groupadd --system {a}"
+
+msgctxt "cli.14d9f5288d1d"
+msgid "the system has the groups of the service: {a}"
+msgstr "توجد في النظام مجموعات الخدمة: {a}"
+
 msgctxt "cli.78f9191b9d8c"
 msgid "fc-list does not run; the fonts for web pages and presentations are unknown"
 msgstr "لا يعمل fc-list؛ خطوط صفحات الويب والعروض التقديمية غير معروفة"
