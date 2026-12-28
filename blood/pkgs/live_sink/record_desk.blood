@@ -208,7 +208,10 @@ priv fn board_next(mut b: RecordBoard) -> Option<RecordTurn> {
     .None
 }
 
-priv fn board_back(mut b: RecordBoard, move turn: RecordTurn) {
+/// Answers the tasks that nobody will do any more. They and the turn's own hold up to hundreds of megabytes, and giving
+/// those back to the system takes milliseconds, so the caller does that without the lock: the show asks for it.
+priv fn board_back(mut b: RecordBoard, mut turn: RecordTurn) -> std.VecDeque<RecordTask> {
+    let stale: std.VecDeque<RecordTask> = std.VecDeque.new()
     let id = turn.id
     let (frames, bytes) = task_size(turn.task)
     let opened = turn.task is .Open { .. }
@@ -227,13 +230,14 @@ priv fn board_back(mut b: RecordBoard, move turn: RecordTurn) {
         }
         if turn.view.ended {
             b.posts[i].outputs = turn.outputs.clone()
-            b.posts[i].tasks.clear()
+            stale = std.mem.replace(mut b.posts[i].tasks, std.VecDeque.new())
             if b.posts[i].left { let _ = b.posts.try_remove(i) }
         } else {
             b.posts[i].writer = turn.writer.take()
         }
-        return
+        break
     }
+    stale
 }
 
 pub layer RecordDesk.Live: RecordDesk {
@@ -316,7 +320,9 @@ pub layer RecordDesk.Live: RecordDesk {
     }
 
     fn back(move turn: RecordTurn) {
-        board.with { mut b => board_back(mut b, move turn) }
+        let mine = move turn
+        let stale = board.with { mut b => board_back(mut b, mut mine) }
+        let _ = stale.len()
         // What waited for this disk can go on, and this worker may be busy elsewhere by then.
         let _ = bell.try_send(1)
     }

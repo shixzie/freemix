@@ -1,9 +1,10 @@
-"""record_movie.sh 1080 [CODEC FPS [SECONDS]]: one recording for editing in 1920x1080, beside the same show without a recorder.
+"""record_movie.sh 1080|720 [CODEC FPS [SECONDS]]: one recording for editing in that height, beside the same show without a recorder.
 
 What it proves: the way from the encoder to the disk is wide enough. Without an argument the codec is dnxhr-hqx at 60 pictures a
 second: 55 MB/s, as much as ProRes HQ, for a quarter of its processor time. So a file with a repeated picture or a cut points at the
-pipe and not at the encoder. ProRes HQ can be asked for by name; prores_ks needs about a fifth of a second of processor time for each
-of these pictures, and the script then says how much it had.
+pipe and not at the encoder. ProRes HQ can be asked for by name. prores_ks needs about 0.18 s of processor time for a picture of
+1080 lines and 0.08 s for one of 720, so choose a rate that the machine can carry beside the show: with 1080 lines at 30 a second it
+needs six processors for itself. The script says how much it had.
 It also prints what the recorder costs the show: the daemon's own count of late and skipped frames, with and without it.
 Its verdict needs a quiet machine."""
 import glob, json, os, re, signal, subprocess, sys, time
@@ -14,7 +15,8 @@ from delay_kit import coded, movie_bundle
 from schedule_media import read_pictures
 from schedule_restart import ADMIN, BIN, OPERATOR, VIEWER, WORK, check, note, ports
 
-MOVIE, FRAMES, SIZE = 50, 2700, (1920, 1080)
+MOVIE, FRAMES = 50, 2700
+SIZES = {"1080": (1920, 1080), "720": (1280, 720)}
 CODECS = {"prores-lt": "prores_ks", "prores": "prores_ks", "prores-hq": "prores_ks", "dnxhr-hqx": "dnxhd", "dnxhr-hq": "dnxhd"}
 
 
@@ -119,21 +121,32 @@ def run(bundle, codec, fps, seconds):
         d.end()
 
 
-def steady(pictures, holds):
-    """Movie pictures whose number does not come `holds` times, without the first and the last."""
+def steady(pictures, holds, step=1):
+    """What is wrong with a file in which each `step`th picture of the movie should come `holds` times: pictures that come more or less
+    often, without the first and the last, and jumps from one to another."""
     runs = []
     for p in pictures:
         if runs and runs[-1][0] == p:
             runs[-1][1] += 1
         else:
             runs.append([p, 1])
-    return [r for r in runs[1:-1] if r[0] is None or r[1] != holds] + [(a[0], b[0]) for a, b in zip(runs, runs[1:]) if a[0] and b[0] and b[0][1] != a[0][1] + 1]
+    return [r for r in runs[1:-1] if r[0] is None or r[1] != holds] + [(a[0], b[0]) for a, b in zip(runs, runs[1:]) if a[0] and b[0] and b[0][1] != a[0][1] + step]
 
 
-def case(codec, fps, seconds):
+def kept(folder, name):
+    """How many pictures the session of the daemon says this file has."""
+    for path in glob.glob(folder + "/freemix-session*.json"):
+        with open(path) as f:
+            for row in json.load(f)["files"]:
+                if os.path.basename(row["file"]) == name:
+                    return row.get("frames")
+    return None
+
+
+def case(size, codec, fps, seconds):
     movie = WORK + "/movie.mp4"
     coded(MOVIE, FRAMES, movie)
-    bundle = movie_bundle("wide", {"Media": {"asset_uri": "asset://movie.mp4"}}, movie, MOVIE, SIZE)
+    bundle = movie_bundle("wide", {"Media": {"asset_uri": "asset://movie.mp4"}}, movie, MOVIE, SIZES[size])
     with open(bundle + "/project.json") as f:
         whole = json.load(f)
     rate = {"num": fps, "den": 1}
@@ -159,23 +172,26 @@ def case(codec, fps, seconds):
     if not check("one file", len(got["files"]) == 1, got["files"]):
         return
     path = got["files"][0]
-    pictures, size = read_pictures(path), os.path.getsize(path)
-    note("%d pictures, %.0f MB, %.1f MB for each second of the show" % (len(pictures), size / 1e6, size / 1e6 / max(1, len(pictures)) * fps))
+    pictures, big = read_pictures(path), os.path.getsize(path)
+    note("%d pictures, %.0f MB, %.1f MB for each second of the show" % (len(pictures), big / 1e6, big / 1e6 / max(1, len(pictures)) * fps))
+    told = kept(WORK, os.path.basename(path))
+    check("the daemon counts as many pictures as the file has", told == len(pictures), (told, len(pictures)))
     if not check("it has the pictures of the whole time", len(pictures) >= seconds * fps, (len(pictures), seconds * fps)):
         return
-    # Each picture of the movie, which has 30 a second, is shown for this many frames of the show.
-    odd = steady(pictures, fps // 30)
+    # The movie has 30 pictures a second: at 60 each is shown twice, at 15 every second one once.
+    odd = steady(pictures, max(1, fps // 30), max(1, 30 // fps))
     # A frame that the show skipped is in the file as a repeat of the one before it, and no fault of the recorder.
     check("no picture is repeated or left out but for what the show skipped", len(odd) <= 2 * got["skipped"], (len(odd), got["skipped"], odd[:6]))
 
 
-codec, fps, seconds = (sys.argv[1:] + ["dnxhr-hqx", "60", "10"][len(sys.argv) - 1:])[:3]
-if codec not in CODECS or fps not in ("30", "60"):
-    sys.exit("usage: record_movie.sh 1080 [%s 30|60 [SECONDS]]" % "|".join(CODECS))
+size, codec, fps, seconds = (sys.argv[1:] + ["1080", "dnxhr-hqx", "60", "10"][len(sys.argv) - 1:])[:4]
+# The movie is 90 s long and starts 5 s before the measurement.
+if size not in SIZES or codec not in CODECS or fps not in ("15", "30", "60") or not 1 <= int(seconds) <= 70:
+    sys.exit("usage: record_movie.sh 1080|720 [%s 15|30|60 [SECONDS]], at most 70 s" % "|".join(CODECS))
 try:
-    case(codec, int(fps), int(seconds))
+    case(size, codec, int(fps), int(seconds))
 finally:
     for d in show.DAEMONS:
         d.end()
-print("FAIL %d check(s): %s" % (len(show.FAILED), "; ".join(show.FAILED)) if show.FAILED else "PASS record_movie 1080")
+print("FAIL %d check(s): %s" % (len(show.FAILED), "; ".join(show.FAILED)) if show.FAILED else "PASS record_movie %s %s %s" % (size, codec, fps))
 sys.exit(1 if show.FAILED else 0)

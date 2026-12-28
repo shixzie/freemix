@@ -149,4 +149,5 @@ pub fn record_reader() needs { RecordDesk, std.os.Libc, std.sys.Clock } {
         }
     }
     for p in open { std.sys.close_raw(p.fd) }
+    while RecordDesk.inlet() is .Some(p) { std.sys.close_raw(p.fd) }
 }
