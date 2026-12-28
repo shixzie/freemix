@@ -243,9 +243,12 @@ test "lighting desks: stats name the live desk and the packets of strangers by n
     }
     provide { LightingQueue.Live } {
         LightingQueue.report(lighting_rows(plan.ports))
-        assert LightingQueue.rows().len() == 12
-        let facts = ShowFacts { lighting: LightingQueue.rows() }
-        assert facts.lighting[1].metric == "lighting.takeovers"
+        // The second look finds no new report, and the last one stays.
+        let media = std.sync.Mutex.new(new_media())
+        for _ in 0..2 { keep_lighting_rows(media) }
+        assert LightingQueue.rows().is_none()
+        let kept = media.with { live => show_facts(live, describe_media(live)).lighting }
+        assert kept.len() == 12 && kept[1].metric == "lighting.takeovers"
     }
 }
 
