@@ -266,7 +266,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             return 0
         } }
     }
-    let external = args.len() >= 6 && args.len() <= 6 + freemix.effects.MAX_ISF_IMAGES * 2 && args.len() % 2 == 0
+    let external = args.len() >= 6 && args.len() <= 6 + (freemix.effects.MAX_ISF_IMAGES + 1) * 2 && args.len() % 2 == 0
     if !std.os.linux() || (args.len() != 3 && !external) { return usage() }
     if args[0] != "--draw" && !(args.len() == 3 && args[0] == "--inspect-isf") && !(external && args[0] == "--inspect-approved") { return usage() }
     let width = std.num.parse_u64(args[1]) ?? 0

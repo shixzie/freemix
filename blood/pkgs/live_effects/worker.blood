@@ -38,7 +38,7 @@ priv fn turn(p: Port, mut a: Approval) -> bool needs { std.sys.Clock, std.sys.Fs
         a.slot.release()
         if a.slot.state() != .Disabled { p.retry.store(false, .Release) }
     }
-    report_state(p, a.slot)
+    report_state(p, mut a)
     if a.slot.take() is .Some((picture, show)) {
         let pixels: Option<Vec<u8>> = .None
         if show && a.pending is .Some(t) && t.number == picture.number { pixels = .Some(move picture.pixels) }
@@ -79,7 +79,7 @@ priv fn assign(ports: [Port], count: u64) -> bool {
 }
 
 priv fn supervise(all: [Port], move workers: Vec<Approval>) -> bool
-    needs { std.sys.Clock, std.sys.Fs, freemix.process.Processes, freemix.picture_ring.Sealed } {
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, freemix.process.Processes, freemix.picture_ring.Sealed } {
     defer { for i in 0..all.len() { close_port(all[i]) } }
     if !assign(all, workers.len()) { return false }
     let ports = all[0..workers.len()]
@@ -88,6 +88,10 @@ priv fn supervise(all: [Port], move workers: Vec<Approval>) -> bool
     while !std.sync.Channel.is_closed(ports[0].jobs) {
         let worked = false
         for i in 0..ports.len() { worked = turn(ports[i], mut workers[i]) || worked }
+        for i in 0..workers.len() {
+            let lines = std.mem.take(mut workers[i].log)
+            for line in lines { std.sys.Stdio.eprintln("freemixd: ${line}") }
+        }
         if !worked {
             if watching { poll_edits(mut survey, ports, mut workers, std.sys.Clock.now() / 1000) }
             std.sys.Clock.sleep(std.time.nanos(200_000))
