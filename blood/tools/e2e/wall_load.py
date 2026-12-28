@@ -8,6 +8,7 @@ from switcher_kit import KEYS, STARTED, WORK, Daemon, Session, check, must, new_
 FPS, SECONDS, INPUTS = 30, int(os.environ.get("WALL_SECONDS", "60")), range(1, 9)
 BUDGET = 1000 / FPS
 SIZES = {1: (640, 360), 2: (320, 180)}          # what Studio asks for: a wall by itself, and a small one
+TALLY = 0.2                                     # Studio's gap, two frames and the way there: 180 ms at worst. The 100 ms of SW-011 stay a target
 GAP, VIEWERS, RATE = 0.1, 18, 12                # Studio's PICTURE_GAP_MS; as many viewers, and pictures a second for each, as the daemon admits
 
 
@@ -154,28 +155,36 @@ def load(name, bundle, panels, viewers):
     return got
 
 
+def keeps_up(plain):
+    return ("without a panel this machine keeps up", plain["skipped"] == 0 and plain["p99"] < BUDGET, "99 of 100 ticks below %.1f of %.1f ms, %d left out" % (plain["p99"], BUDGET, plain["skipped"]))
+
+
 def judge(plain, panels, viewers, seconds):
     """[(what must hold, whether it does, the numbers)]"""
     came = [x for x in panels["lags"] if x is not None]
     return [
-        ("without a panel the show keeps up, so that the rest can be judged", plain["skipped"] == 0 and plain["p99"] < BUDGET, "99 of 100 ticks below %.1f ms, %d left out" % (plain["p99"], plain["skipped"])),
+        keeps_up(plain),
         ("two panels get their pictures", panels["pictures"] >= 2 * 5 * seconds, "%d in %d s" % (panels["pictures"], seconds)),
         ("with two panels 99 of 100 ticks stay within the frame", panels["p99"] < BUDGET, "%.1f of %.1f ms; without them %.1f" % (panels["p99"], BUDGET, plain["p99"])),
         ("and no tick is left out that is not left out without them", panels["skipped"] <= plain["skipped"], "%d, and %d" % (panels["skipped"], plain["skipped"])),
         ("viewers who ask for a new size each time are served", viewers["pictures"] >= 10 * seconds, "%d pictures for %d requests" % (viewers["pictures"], viewers["asked"])),
         ("and they cost the show no tick either", viewers["skipped"] <= plain["skipped"], "%d, and %d" % (viewers["skipped"], plain["skipped"])),
         ("each cut comes to the tally of the panel", len(came) == len(panels["lags"]) > 0, "%d of %d" % (len(came), len(panels["lags"]))),
+        ("and within %d ms" % (1000 * TALLY), max(came, default=0) <= TALLY, "the longest took %.0f ms" % (1000 * max(came, default=0))),
     ]
 
 
 def main():
     bundle = show()
-    plain, panels, viewers = load("no panel", bundle, (), 0), load("two panels", bundle, (1, 2), 0), load("18 viewers", bundle, (), VIEWERS)
+    plain = load("no panel", bundle, (), 0)
+    _, good, detail = keeps_up(plain)
+    must("THIS MACHINE IS TOO SLOW FOR THE SHOW EVEN WITHOUT A PANEL, so this run says nothing about walls and ends here", good, detail)
+    panels, viewers = load("two panels", bundle, (1, 2), 0), load("18 viewers", bundle, (), VIEWERS)
     for name, good, detail in judge(plain, panels, viewers, SECONDS):
         check(name, good, detail)
     came = sorted(1000 * x for x in panels["lags"] if x is not None)
     if came:
-        # Not a check: Studio asks every 100 ms, so 100 ms from every cut to the tally cannot be had by drawing faster.
+        # 100 ms are no check: Studio asks every 100 ms, so drawing faster cannot give them to every cut.
         note("MEASURED from the order of a cut to the picture with its tally: median %.0f ms, longest %.0f, %d of %d within 100 ms" % (statistics.median(came), came[-1], sum(x <= 100 for x in came), len(came)))
     note("MEASURED beside the show without a panel, the usual tick: %+.1f ms with two panels, %+.1f with %d viewers" % (panels["p50"] - plain["p50"], viewers["p50"] - plain["p50"], VIEWERS))
 
@@ -186,7 +195,7 @@ def self_test():
     good = [base, base | {"p99": 28.0, "pictures": 1100, "lags": [0.08] * 20}, base | {"pictures": 3000, "asked": 12960}]
     faults = lambda rows: [k for k, (_, fine, _) in enumerate(judge(*rows, 60)) if not fine]
     must("self-test: a good run is accepted", faults(good) == [], faults(good))
-    for k, load, change in ((0, 0, {"p99": 40.0}), (1, 1, {"pictures": 0}), (2, 1, {"p99": 34.0}), (3, 1, {"skipped": 1}), (4, 2, {"pictures": 0}), (5, 2, {"skipped": 9}), (6, 1, {"lags": [0.08, None]}), (6, 1, {"lags": []})):
+    for k, load, change in ((0, 0, {"p99": 40.0}), (1, 1, {"pictures": 0}), (2, 1, {"p99": 34.0}), (3, 1, {"skipped": 1}), (4, 2, {"pictures": 0}), (5, 2, {"skipped": 9}), (6, 1, {"lags": [0.08, None]}), (6, 1, {"lags": []}), (7, 1, {"lags": [0.08, 0.21]})):
         rows = [row | change if i == load else row for i, row in enumerate(good)]
         must("self-test: fault %s in load %d is found" % (change, load), faults(rows) == [k], faults(rows))
     # A wall of one colour, whose sixth cell is red: QOI by hand, runs of a colour and one row of red at a time.
