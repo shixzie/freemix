@@ -99,7 +99,7 @@ test "url transports: an HTTPS stream plays from an authority we trust and from 
         let dir = std.test.TempDir.with_prefix("fmtls")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = std.test.TempDir.path(dir)
-        if !can_reach("https") || !make_stream(std.path.join(root, "whole.ts"), 3)? || !make_identity(root)? { return }
+        if !ffmpeg_speaks("https", false) || !make_stream(std.path.join(root, "whole.ts"), 3)? || !make_identity(root)? { return }
         let port = free_port()?
         let server = background("openssl", ["s_server", "-accept", "127.0.0.1:${port}", "-cert", "s.pem", "-key", "s.key", "-WWW", "-quiet"], root)?
         std.sys.Clock.sleep(std.time.millis(300))
@@ -122,7 +122,7 @@ test "url transports: SRT plays as caller and as listener with a passphrase, and
         let dir = std.test.TempDir.with_prefix("fmsrt")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = std.test.TempDir.path(dir)
-        if !can_reach("srt") || !make_stream(std.path.join(root, "whole.ts"), 20)? { return }
+        if !ffmpeg_speaks("srt", true) || !make_stream(std.path.join(root, "whole.ts"), 20)? { return }
         for ours in ["caller", "listener", "wrong"] {
             let port = free_port()?
             let theirs = if ours == "listener" { "caller" } else { "listener" }
@@ -155,19 +155,36 @@ priv fn every_process() -> str needs { std.sys.Fs } {
     out
 }
 
-/// Answers one HTTP request only if its head contains `want`. Returns what it said.
-priv fn serve_locked(fd: std.os.Fd, dir: str, want: str) -> bool needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+/// Answers one HTTP request only if its head contains `want`, with the head of a stream of `length` bytes. Returns what it
+/// said. The stream itself is `send_due`'s.
+priv fn serve_locked(raw: i32, length: u64, want: str) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Net.set_nonblocking(fd, false)?
     let held = std.bytes.Bytes.new()
     let .Some(head) = url_request(fd, mut held) else { return false }
     if !head.contains(want) {
         std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))?
         return false
     }
-    let body = std.sys.Fs.read(std.path.join(dir, "whole.ts"))?
-    std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"))?
-    // The reader may have seen enough.
-    let _ = try std.sys.Net.send(fd, body)
+    std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${length}\r\nConnection: close\r\n\r\n"))?
     true
+}
+
+/// Sends what a camera would have sent by now of a stream of `seconds`, which began two seconds ago. Never its end: a
+/// reader that hears of an end was cut off. Answers how much has gone.
+priv fn send_due(raw: i32, body: [u8], sent: u64, seconds: u64, ms: u64) -> u64 needs { std.sys.Net } {
+    let due = std.num.min(body.len() * (2_000 + ms) / (seconds * 1_000), body.len() * 19 / 20)
+    if due <= sent { return sent }
+    let fd = std.os.from_raw(raw)
+    // The reader may have gone, which its own status tells.
+    let _ = try std.sys.Net.send(fd, body[sent..due])
+    let _ = std.os.into_raw(move fd)
+    due
+}
+
+priv fn hang_up(raw: i32) needs { std.sys.Net } {
+    if raw >= 0 { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
 }
 
 test "url secrets: HTTP basic, bearer and query token logins open a real stream, and no process on the machine shows them" {
@@ -175,7 +192,8 @@ test "url secrets: HTTP basic, bearer and query token logins open a real stream,
         let dir = std.test.TempDir.with_prefix("fmauth")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = std.test.TempDir.path(dir)
-        if !make_stream(std.path.join(root, "whole.ts"), 2)? { return }
+        if !make_stream(std.path.join(root, "whole.ts"), 60)? { return }
+        let body = std.sys.Fs.read(std.path.join(root, "whole.ts"))?
         let bearer = "PLANTED-b34r3r".clone()
         let cases: Vec<(Option<Access>, str)> = [
             (.Some(Access { user: .Some("cam"), password: .Some("PLANTED p@ss") }), "Authorization: Basic Y2FtOlBMQU5URUQgcEBzcw==")
@@ -192,17 +210,26 @@ test "url secrets: HTTP basic, bearer and query token logins open a real stream,
             let opened = false
             let seen = false
             let ticks: u64 = 0
+            // The connection that has the stream, and how much of it has gone since when.
+            let (line, sent, began) = (-1i32, 0u64, 0u64)
             let until = std.sys.Clock.now() + 60_000 * NS_PER_MS
             while ticks < 5 && std.sys.Clock.now() < until {
-                if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(fd) {
-                    defer { std.sys.Net.close_quiet(move fd) }
+                let caller: i32 = try { std.os.into_raw(std.sys.Net.accept_nonblocking(listener)?) } catch { _ => -1 }
+                if caller >= 0 {
                     // FFmpeg is up and waits for this answer.
                     let table = every_process()
                     if table.contains("pipe:0") { seen = true }
                     assert !table.contains("PLANTED")
-                    std.sys.Net.set_nonblocking(fd, false)?
-                    if serve_locked(fd, root, want)? { opened = true }
+                    hang_up(line)
+                    line = -1
+                    if serve_locked(caller, body.len(), want)? {
+                        opened = true
+                        line = caller
+                        sent = 0
+                        began = std.sys.Clock.now()
+                    } else { hang_up(caller) }
                 }
+                if line >= 0 { sent = send_due(line, body, sent, 60, (std.sys.Clock.now() - began) / NS_PER_MS) }
                 Sources.poll(5)
                 let b = Sources.read(id, 1920)?
                 if b.state == .Playing { ticks += 1 }
@@ -213,6 +240,7 @@ test "url secrets: HTTP basic, bearer and query token logins open a real stream,
             if access is .Some(_) { assert "${ticks} ${opened} ${status.last_error} ${want}" == "5 true Option.None ${want}" } else { assert ticks == 0 && status.state == .Failed { error: .Denied } }
             assert seen || !(std.os.target() is .Linux)
             Sources.close(id)?
+            hang_up(line)
         }
     } } }
 }

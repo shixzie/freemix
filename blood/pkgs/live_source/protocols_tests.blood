@@ -1,0 +1,33 @@
+namespace freemix.live_source
+
+// Whether the FFmpeg of a test was built with a protocol. Many are not: SRT and TLS need libraries of their own. Without
+// this a test could not tell such an FFmpeg from a fault of ours.
+
+/// Whether `ffmpeg -protocols` names it under "Input:" or "Output:". One may be there without the other.
+priv fn protocol_listed(list: str, protocol: str, heading: str) -> bool {
+    let here = false
+    for line in list.split("\n") {
+        let word = line.trim()
+        if word == "Input:" || word == "Output:" { here = word == heading } else if here && word == protocol { return true }
+    }
+    false
+}
+
+/// Whether the FFmpeg that runs here reads this protocol and, if the test sends with it too, writes it. If not, one line
+/// says so, and the test ends there: it passes, or fails where FFmpeg is required. Without any FFmpeg the test itself says so.
+priv fn ffmpeg_speaks(protocol: str, sends: bool) -> bool needs { freemix.process.Processes, std.sys.Env, std.os.Libc, std.test.Asserts } {
+    let list = output_of(["-hide_banner", "-protocols"])
+    if list.is_empty() || protocol_listed(list, protocol, "Input:") && (!sends || protocol_listed(list, protocol, "Output:")) { return true }
+    let said = "SKIPPED without protocol ${protocol}"
+    let _ = try std.os.print("${said}\n")
+    std.test.assert_msg(std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None, said)
+    false
+}
+
+test "protocols: a name counts only in the column where it stands, and only whole" {
+    let list = "Supported file protocols:\nInput:\n  async\n  http\n  srtp\nOutput:\n  srt\n  http\n"
+    assert protocol_listed(list, "http", "Input:") && protocol_listed(list, "http", "Output:")
+    assert protocol_listed(list, "async", "Input:") && !protocol_listed(list, "async", "Output:")
+    assert protocol_listed(list, "srt", "Output:") && !protocol_listed(list, "srt", "Input:")
+    assert !protocol_listed(list, "https", "Input:") && !protocol_listed("", "http", "Input:")
+}

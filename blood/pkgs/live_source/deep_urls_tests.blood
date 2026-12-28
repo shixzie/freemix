@@ -86,7 +86,7 @@ priv fn check_ramp(codec: str, pixel: str, height: u64, least: u64, transfer: fr
     needs { freemix.process.Processes, Sources, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.test.Asserts }
     fails { freemix.process.ProcError, SourceError, std.sys.IoError } {
     let again = height != 576 || pixel == "yuv422p10le"
-    if !again && !can_reach("srt") { return }
+    let srt = !again && ffmpeg_speaks("srt", true)
     let dir = std.test.TempDir.with_prefix("fmten")?
     defer std.test.TempDir.close_quiet(move dir)
     let root = std.test.TempDir.path(dir)
@@ -109,7 +109,7 @@ priv fn check_ramp(codec: str, pixel: str, height: u64, least: u64, transfer: fr
     }
     for way in ["srt", "hls", "rtmp"] {
         // These senders go when their first caller goes.
-        if again && way != "hls" { continue }
+        if again && way != "hls" || way == "srt" && !srt { continue }
         let port = free_port()?
         let canvas = Canvas { width: 1024, height: 576, rate: freemix.types.FPS_25, deep: true }
         let url = if way == "srt" { "srt://127.0.0.1:${port}" } else if way == "hls" { "http://127.0.0.1:${port}/a.m3u8" } else { "rtmp://127.0.0.1:${port}/live/a" }
