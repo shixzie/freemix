@@ -18,8 +18,6 @@ namespace freemixd_main
 priv const PHONE_CALLS: u64 = 8
 priv const PHONE_ASK_MS: u64 = 1_000
 priv const PHONE_SOUND_MS: u64 = 30
-/// Sound that was said before a mute is still on its way for this long, as over WebRTC.
-priv const PHONE_LATE_MS: u64 = 250
 priv const PHONE_RING_MS: u64 = 1_800_000
 priv const PHONE_RECEIPTS: u64 = 128
 /// Attempts, 20 ms apart, to put a caller on the input before the wish is given up.
