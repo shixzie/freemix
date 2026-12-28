@@ -42,23 +42,6 @@ priv fn distance(a: u64, b: u64) -> u64 {
     if a > b { a - b } else { b - a }
 }
 
-// Prefer exact geometry, then nearest rate. Ties preserve driver preference.
-priv fn closest(modes: Vec<VideoMode>, target: VideoMode) -> Option<VideoMode> {
-    let best: Option<VideoMode> = .None
-    let score = 100000000u64
-    for mode in modes {
-        if mode.width == 0 || mode.width > 8192 || mode.height == 0 || mode.height > 8192 ||
-            mode.fps == 0 || mode.fps > 240 { continue }
-        let geometry = distance(mode.width, target.width) + distance(mode.height, target.height)
-        let cost = geometry * 256 + distance(mode.fps, target.fps)
-        if cost < score {
-            best = .Some(mode)
-            score = cost
-        }
-    }
-    best
-}
-
 priv fn pair(mut args: Vec<str>, key: str, value: str) {
     args.push(key.clone())
     args.push(value.clone())
@@ -136,6 +119,7 @@ priv fn input(mut args: Vec<str>, device: Device, format: Format) -> Option<Vide
             pair(mut args, "-f", "v4l2")
             native_mode = closest(device.modes, mode)
             if native_mode is .Some(m) {
+                if camera_input_format(m.pixels) is .Some(name) { pair(mut args, "-input_format", name) }
                 pair(mut args, "-video_size", "${m.width}x${m.height}")
                 pair(mut args, "-framerate", "${m.fps}")
             }

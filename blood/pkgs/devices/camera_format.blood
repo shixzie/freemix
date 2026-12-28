@@ -1,0 +1,92 @@
+namespace freemix.devices
+
+/// How the pictures of a mode are packed on their way from the camera.
+@derive(Copy, Eq, Show)
+pub enum CameraPixels {
+    /// Not known, or nothing that this reader can ask for by name.
+    Other
+    Yuyv
+    Uyvy
+    Nv12
+    Yuv420
+    Rgb24
+    Bgr24
+    Bgr0
+    Mjpeg
+    H264
+}
+
+/// From the line of `v4l2-ctl --list-formats-ext` that opens a format, as in `[1]: 'MJPG' (Motion-JPEG, compressed)`.
+priv fn camera_pixels(line: str) -> CameraPixels {
+    let parts = line.split("'")
+    if parts.len() < 3 { return .Other }
+    match parts[1] {
+        "YUYV" => .Yuyv,
+        "UYVY" => .Uyvy,
+        "NV12" => .Nv12,
+        "YU12" => .Yuv420,
+        "RGB3" => .Rgb24,
+        "BGR3" => .Bgr24,
+        "BGR4" => .Bgr0,
+        "MJPG" | "JPEG" => .Mjpeg,
+        "H264" => .H264,
+        _ => .Other,
+    }
+}
+
+/// The word for FFmpeg's `-input_format`. None leaves the choice to FFmpeg, which takes the first that opens and tries
+/// the raw ones first, however slow they are.
+priv fn camera_input_format(pixels: CameraPixels) -> Option<str> {
+    match pixels {
+        .Other => .None,
+        .Yuyv => .Some("yuyv422"),
+        .Uyvy => .Some("uyvy422"),
+        .Nv12 => .Some("nv12"),
+        .Yuv420 => .Some("yuv420p"),
+        .Rgb24 => .Some("rgb24"),
+        .Bgr24 => .Some("bgr24"),
+        .Bgr0 => .Some("bgr0"),
+        .Mjpeg => .Some("mjpeg"),
+        .H264 => .Some("h264"),
+    }
+}
+
+/// Between modes of one size and rate the lowest wins: raw pictures with the most colour in the fewest bytes, then
+/// those that lost something and cost a decoder.
+priv fn camera_rank(pixels: CameraPixels) -> u64 {
+    match pixels {
+        .Yuyv => 0,
+        .Uyvy => 1,
+        .Nv12 => 2,
+        .Yuv420 => 3,
+        .Rgb24 => 4,
+        .Bgr24 => 5,
+        .Bgr0 => 6,
+        .Mjpeg => 7,
+        .H264 => 8,
+        .Other => 9,
+    }
+}
+
+priv fn camera_mode_usable(m: VideoMode) -> bool {
+    m.width > 0 && m.width <= 8192 && m.height > 0 && m.height <= 8192 && m.fps > 0 && m.fps <= 240
+}
+
+/// The nearest size, then the nearest rate (of two as near the higher), then the best format. A wished format that the
+/// camera has comes before all three, and one that it does not have changes nothing.
+priv fn closest(modes: Vec<VideoMode>, target: VideoMode) -> Option<VideoMode> {
+    let wished = target.pixels != .Other && modes.any { m => camera_mode_usable(m) && m.pixels == target.pixels }
+    let best: Option<VideoMode> = .None
+    let score = 0u64
+    for mode in modes {
+        if !camera_mode_usable(mode) || wished && mode.pixels != target.pixels { continue }
+        let geometry = distance(mode.width, target.width) + distance(mode.height, target.height)
+        let slower: u64 = if mode.fps < target.fps { 1 } else { 0 }
+        let cost = ((geometry * 1024 + distance(mode.fps, target.fps)) * 2 + slower) * 16 + camera_rank(mode.pixels)
+        if best.is_none() || cost < score {
+            best = .Some(mode)
+            score = cost
+        }
+    }
+    best
+}

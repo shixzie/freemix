@@ -1,0 +1,24 @@
+namespace freemixd_main
+
+test "input preparation: a camera opens in the format that reaches the project's rate, or in the one that is saved" {
+    let report = "Card type : Desk Camera\nBus info : usb-22\nDevice Caps : 0x1\n  Video Capture\n[0]: 'YUYV' (YUYV 4:2:2)\nSize: Discrete 1920x1080\nInterval: Discrete 0.200s (5.000 fps)\n[1]: 'MJPG' (Motion-JPEG, compressed)\nSize: Discrete 1920x1080\nInterval: Discrete 0.033s (30.000 fps)\n[2]: 'NV12' (Y/UV 4:2:0)\nSize: Discrete 1920x1080\nInterval: Discrete 0.100s (10.000 fps)\n"
+    let .Some(device) = freemix.devices.camera_node("/dev/video0", report)? else { assert false; return }
+    assert camera_wish(.Nv12) == .Nv12 && camera_wish(.I420) == .Yuv420 && camera_wish(.Bgra8) == .Bgr0 && camera_wish(.Rgba8) == .Other
+    for (pixel_format, wanted, fps) in [(freemix.types.PixelFormat.Rgba8, "mjpeg", "30"), (.Nv12, "nv12", "10"), (.I420, "mjpeg", "30")] {
+        // A reader of its own for each, or the ones before would go on in it.
+        provide { ReelHost } { provide { freemix.live_source.Sources.Ffmpeg } {
+            let p = reel_project()?
+            p.inputs[0].kind = .Device { stable_key: device.key.clone(), capture: freemix.model.CaptureConfig { frame_rate: freemix.types.FPS_30, pixel_format } }
+            let show = freemix.engine.from_project(p)?
+            let live = test_roster(p)?
+            live.roster.grants.push(BoundGrant { input: p.inputs[0].id, source: p.inputs[0].kind.clone() })
+            let _ = install_prepared(mut live, show, p, input_ticket(show.inputs[0]), .Capture { device: device.clone(), mic: .None })?
+            freemix.live_source.Sources.poll(0)
+            let started = ReelLog.launched()
+            assert started.len() == 1
+            let args = "".clone()
+            for a in started[0].args { args.push("${a} ") }
+            assert args.contains("-input_format ${wanted} -video_size 1920x1080 -framerate ${fps} -i /dev/video0")
+        } }
+    }
+}

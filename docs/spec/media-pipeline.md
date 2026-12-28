@@ -111,6 +111,13 @@ and where a server takes one reader only, the pictures stay combed until the
 next connection, which has the deinterlacer: close and open the input to have it
 at once. A progressive stream has no deinterlacer and none of its delay.
 
+A camera on Linux opens in one of the modes it lists: the nearest size to the
+saved one, then the nearest rate, then the best pixel format, raw before Motion
+JPEG before H.264. So a webcam that reaches 1080p30 only in Motion JPEG is
+opened in that, and not in raw pictures at 5 a second. A saved format that the
+camera has (`Nv12`, `I420`, `Bgra8`) comes before size and rate; `Rgba8`, the
+default, chooses none.
+
 ## 5. Audio pipeline
 
 Per source:

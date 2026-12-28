@@ -1,0 +1,79 @@
+namespace freemix.devices
+
+/// As `v4l2-ctl --all --list-formats-ext` prints it for a webcam that is fast in Motion JPEG only.
+priv fn webcam(formats: str) -> Device fails { DeviceError } {
+    let head = "Driver Info:\n\tDriver name      : uvcvideo\n\tCard type        : Webcam\n\tBus info         : usb-1\n\tDevice Caps      : 0x04200001\n\t\tVideo Capture\n\t\tStreaming\nFormat Video Capture:\n\tWidth/Height      : 1920/1080\n\tPixel Format      : 'YUYV' (YUYV 4:2:2)\nioctl: VIDIOC_ENUM_FMT\n\tType: Video Capture\n\n"
+    let .Some(d) = camera_node("/dev/video0", "${head}${formats}")? else { fail DeviceError.Lost }
+    move d
+}
+
+priv fn webcam_format(index: u64, name: str, modes: [(str, str)]) -> str {
+    let out = "\t[${index}]: ${name}\n"
+    for m in modes { out.push("\t\tSize: Discrete ${m.0}\n\t\t\tInterval: Discrete 0.033s (${m.1} fps)\n") }
+    out
+}
+
+priv fn webcam_args(d: Device, width: u64, height: u64, fps: u64, pixels: CameraPixels = .Other) -> str fails { DeviceError } {
+    let out = "".clone()
+    for a in continuous(d, .Video { mode: VideoMode { width, height, fps, pixels }, frames: 1 })? { out.push(if out.is_empty() { a.clone() } else { " ${a}" }) }
+    out
+}
+
+test "camera format: a webcam opens in the format that reaches the rate" {
+    let raw = webcam_format(0, "'YUYV' (YUYV 4:2:2)", [("1920x1080", "5.000"), ("640x480", "30.000")])
+    let jpeg = webcam_format(1, "'MJPG' (Motion-JPEG, compressed)", [("1920x1080", "30.000"), ("640x480", "30.000")])
+    // The order of the listing does not decide.
+    for text in ["${raw}${jpeg}", "${jpeg}${raw}"] {
+        let d = webcam(text)?
+        assert d.modes.len() == 4
+        assert webcam_args(d, 1920, 1080, 30)? == "-f v4l2 -input_format mjpeg -video_size 1920x1080 -framerate 30 -i /dev/video0"
+        // Raw pictures cost no decoder and lost nothing, so they win where they are as fast.
+        assert webcam_args(d, 640, 480, 30)? == "-f v4l2 -input_format yuyv422 -video_size 640x480 -framerate 30 -i /dev/video0"
+        // The size comes before the rate.
+        assert webcam_args(d, 1920, 1080, 5)? == "-f v4l2 -input_format yuyv422 -video_size 1920x1080 -framerate 5 -i /dev/video0"
+    }
+}
+
+test "camera format: each packing has FFmpeg's name, and the best of equal modes is taken" {
+    let names = [("NV12", "nv12"), ("UYVY", "uyvy422"), ("YU12", "yuv420p"), ("RGB3", "rgb24"), ("BGR3", "bgr24"), ("BGR4", "bgr0"), ("MJPG", "mjpeg"), ("JPEG", "mjpeg"), ("H264", "h264")]
+    for (code, name) in names {
+        assert webcam_args(webcam(webcam_format(0, "'${code}' (x)", [("1280x720", "50.000")]))?, 1280, 720, 50)?.contains("-input_format ${name} ")
+    }
+    let all = "".clone()
+    for code in ["H264", "GREY", "MJPG", "BGR3", "NV12", "UYVY"] { all.push(webcam_format(0, "'${code}' (x)", [("1280x720", "50.000")])) }
+    assert webcam_args(webcam(all)?, 1280, 720, 50)?.contains("-input_format uyvy422 ")
+    // Of two rates as near the higher one is taken, whatever its format.
+    let slow = webcam_format(0, "'YUYV' (x)", [("1280x720", "25.000")])
+    let fast = webcam_format(1, "'H264' (x)", [("1280x720", "35.000")])
+    assert webcam_args(webcam("${slow}${fast}")?, 1280, 720, 30)?.contains("-input_format h264 -video_size 1280x720 -framerate 35 ")
+}
+
+test "camera format: a format that FFmpeg has no word for is not asked for, and neither is one without a name" {
+    for formats in [webcam_format(0, "'GREY' (8-bit Greyscale)", [("1280x720", "50.000")]), "\tSize: Discrete 1280x720\n\tInterval: Discrete 0.020s (50.000 fps)\n"] {
+        assert webcam_args(webcam(formats)?, 1280, 720, 50)? == "-f v4l2 -video_size 1280x720 -framerate 50 -i /dev/video0"
+    }
+    // A camera that lists nothing is opened as it is.
+    assert webcam_args(webcam("")?, 1280, 720, 50, .Nv12)? == "-f v4l2 -i /dev/video0"
+}
+
+test "camera format: a saved format is kept where the camera has it, before size and rate" {
+    let raw = webcam_format(0, "'YUYV' (x)", [("1920x1080", "60.000")])
+    let planar = webcam_format(1, "'NV12' (x)", [("1920x1080", "30.000"), ("1280x720", "60.000")])
+    let d = webcam("${raw}${planar}")?
+    assert webcam_args(d, 1920, 1080, 60)?.contains("-input_format yuyv422 -video_size 1920x1080 -framerate 60 ")
+    assert webcam_args(d, 1920, 1080, 60, .Nv12)?.contains("-input_format nv12 -video_size 1920x1080 -framerate 30 ")
+    // One that it does not have leaves the best of the others.
+    assert webcam_args(d, 1920, 1080, 60, .Yuv420)?.contains("-input_format yuyv422 -video_size 1920x1080 -framerate 60 ")
+}
+
+test "camera format: a camera with several hundred modes keeps them all" {
+    let text = "".clone()
+    for (n, code) in [(0u64, "YUYV"), (1, "NV12"), (2, "MJPG"), (3, "H264")] {
+        text.push("\t[${n}]: '${code}' (x)\n")
+        for size in 1..21u64 {
+            text.push("\t\tSize: Discrete ${size * 64}x${size * 48}\n")
+            for fps in 1..6u64 { text.push("\t\t\tInterval: Discrete 0.1s (${fps * 5}.000 fps)\n") }
+        }
+    }
+    assert webcam(text)?.modes.len() == 400
+}

@@ -82,6 +82,16 @@ priv fn open_capture(
     if audio { live.feeds[live.feeds.len() - 1].sound.device = .Some(move spec) }
 }
 
+/// What the format saved with a camera asks of it. `Rgba8` is what a project holds when nobody chose one.
+priv fn camera_wish(saved: freemix.types.PixelFormat) -> freemix.devices.CameraPixels {
+    match saved {
+        .Nv12 => .Nv12,
+        .I420 => .Yuv420,
+        .Bgra8 => .Bgr0,
+        _ => .Other,
+    }
+}
+
 priv fn grant_index(roster: InputRoster, row: freemix.model.Input) -> Option<u64> {
     for i in 0..roster.grants.len() {
         let grant = roster.grants[i]
@@ -235,7 +245,8 @@ priv fn install_prepared(mut live: MediaState, show: freemix.engine.ShowState, p
                     if device.kind != .Camera || device.key != stable_key || mic.is_some() != capture.audio_device.is_some() {
                         fail input_error(id, "unexpected capture devices")
                     }
-                    let mode = freemix.devices.VideoMode { width: capture.width, height: capture.height, fps: capture.frame_rate.fps_nominal() }
+                    let mode = freemix.devices.VideoMode { width: capture.width, height: capture.height, fps: capture.frame_rate.fps_nominal(),
+                        pixels: camera_wish(capture.pixel_format) }
                     open_capture(mut live, id, device, canvas, .Some(mode), paused, capture.loss_slate, .Stereo, capture.scan)?
                     if mic is .Some(m) {
                         if m.kind != .Microphone || capture.audio_device != .Some(m.key.clone()) {
