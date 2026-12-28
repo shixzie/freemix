@@ -20,3 +20,28 @@ test "url relay: an rtsp input is opened at the relay, with its login, path and 
         assert (try check_spec(SourceSpec { input: .Url(url.clone()), audio: true, web_proxy: .Some(way.clone()) })) is .Err(.InvalidSpec)
     }
 }
+
+test "url relay: rtsps goes through the web proxy by its environment, as FFmpeg has no option for it" {
+    let way = "http://f:k3y@127.0.0.1:4000"
+    let spec = SourceSpec { input: .Url("rtsps://cam.example/a"), video: .Some(SMALL), audio: true, web_proxy: .Some(way.clone()) }
+    check_spec(spec)?
+    let script = url_script(spec) ?? ""
+    assert script.contains("\nfile 'rtsps://cam.example/a'\n") && script.contains("tcp,tls,httpproxy") && !script.contains("k3y")
+    for a in decode_args(spec, 0, Span { at_us: 0 }, true, true)? { assert !a.contains("k3y") }
+    assert proxy_env(spec) == ["http_proxy=${way}"].to_vec()
+    for url in ["https://cam/a.ts", "http://cam/a.ts"] { assert proxy_env(SourceSpec { input: .Url(url.clone()), audio: true, web_proxy: .Some(way.clone()) }).is_empty() }
+    assert proxy_env(SourceSpec { input: .Url("rtsps://cam/a"), audio: true }).is_empty()
+}
+
+test "url relay: what the environment of a decoder has besides the usual reaches it" {
+    provide { Host } { provide { freemix.process.Processes.Posix } {
+        let child = spawn("/bin/sh", ["-c", "test \"$$http_proxy$$no_proxy\" = http://f:k3y@127.0.0.1:1"], false, false, false, 0, ["http_proxy=http://f:k3y@127.0.0.1:1"].to_vec())?
+        let ended: Option<freemix.process.ProcExit> = .None
+        for _ in 0..5_000 {
+            if check_child(child)?.phase is .Exited { exit } { ended = .Some(exit); break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        assert ended is .Some(.Code { code: 0 })
+        release_child(child)?
+    } }
+}

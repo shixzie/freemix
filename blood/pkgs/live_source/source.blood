@@ -337,10 +337,12 @@ pub fn picture_pipe(live: bool, picture: u64) -> u64 {
     if live { std.num.max<u64>(65_536, std.num.min<u64>(picture / 4, PICTURE_PIPE)) } else { PICTURE_PIPE }
 }
 
-priv fn spawn(program: str, args: Vec<str>, stdout: bool, extra: bool, stdin: bool = false, pipe: u64 = 0) -> u64
+priv fn spawn(program: str, args: Vec<str>, stdout: bool, extra: bool, stdin: bool = false, pipe: u64 = 0, more: Vec<str> = []) -> u64
     needs { freemix.process.Processes, std.sys.Env } fails { SourceError } {
+    let env = child_env()
+    for line in more { env.push(line.clone()) }
     let spec = freemix.process.ProcSpec {
-        program: program.clone(), args: args.clone(), env: .Some(child_env()), stdin, stdout,
+        program: program.clone(), args: args.clone(), env: .Some(env), stdin, stdout,
         stdout_bytes: pipe, extra: if extra { .FromChild } else { .Off }
     }
     try { freemix.process.Processes.start(spec)? } catch {

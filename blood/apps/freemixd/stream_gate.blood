@@ -7,10 +7,12 @@ namespace freemixd_main
 // server that the input names, any public address, and what the operator
 // allowed with `--allow-stream-host`. A name is judged by what it resolves
 // to, and exactly that address is dialled. `rtsp` goes the same way, see
-// stream_gate_rtsp.blood.
+// stream_gate_rtsp.blood. `rtsps` uses the proxy like https: once FFmpeg has
+// begun with TLS it opens every further address of a redirect with it too,
+// even an `rtsp:` one, and asks for media over that connection only.
 //
 // The proxy listens on this computer only. Its password is drawn at each start
-// and goes to FFmpeg's standard input with the address, never to an argument.
+// and goes to FFmpeg's standard input or environment, never to an argument.
 
 pub const STREAM_HOST_HELP: str = "  --allow-stream-host HOST:PORT  another server on a private network that a web stream's playlist or redirect\n                                may name (repeat up to 32). Public servers and the input's own need no permission\n"
 
@@ -114,12 +116,22 @@ pub fn StreamGate.way(g: StreamGate, url: str) -> Option<str> {
         let place = if gate_place(rest[..rtsp_host_end(rest)].clone(), RTSP_PORT) is .Some((host, port)) { "${host}:${port}" } else { "" }
         return .Some("rtsp://127.0.0.1:${g.port}/${g.secret}${std.enc.hex_str(std.bytes.of_str(place).view_of())}")
     }
-    let (rest, usual): (str, u16) = if url.starts_with("http://") { (url[7..].clone(), 80) } else if url.starts_with("https://") { (url[8..].clone(), 443) } else { return .None }
+    let (rest, usual): (str, u16) = if url.starts_with("http://") { (url[7..].clone(), 80) } else if url.starts_with("https://") { (url[8..].clone(), 443) } else if url.starts_with("rtsps://") { (url[8..].clone(), 322) } else { return .None }
     let slash: Option<u64> = (try std.text.find(rest, "/")).ok()
     // A server the gate cannot read is refused there, never opened around it.
     let place = if gate_place(rest[..slash ?? rest.len()].clone(), usual) is .Some((host, port)) { "${host}:${port}" } else { "" }
-    let own = std.enc.hex_str(std.bytes.of_str(place).view_of())
-    .Some("http://freemix:${g.secret}${own}@127.0.0.1:${g.port}")
+    .Some("http://f:${gate_ticket(g.secret, place)}@127.0.0.1:${g.port}")
+}
+
+/// What stands for the password and for the input's own server in the proxy's address: 128 bits of the password, and a
+/// sum of the server's name that nobody can make without it.
+///
+/// It is short because FFmpeg writes `httpproxy://LOGIN@127.0.0.1:PORT/HOST:PORT` into 200 bytes for TLS and cuts off
+/// the rest. So `HOST:PORT` may have 120 letters.
+priv fn gate_ticket(secret: str, own: str) -> str {
+    if secret.len() != 64 { return "" }
+    let sum = freemix.persistence.sha256_text("${secret}\n${own}")
+    "${secret[..32]}${sum[..16]}"
 }
 
 @derive(Eq)
@@ -138,18 +150,19 @@ priv fn gate_ask(text: str, secret: str) -> GateAsk {
     let lines = std.text.split(text[..end].clone(), "\r\n")
     let words = std.text.split(lines[0], " ")
     if words.len() != 3 { return .No(400) }
-    let own: Option<str> = .None
+    let ticket: Option<str> = .None
     let head = ""
     for i in 1..lines.len() {
         let low = std.text.ascii_lower_str(lines[i])
-        if low.starts_with("proxy-authorization:") { own = gate_proof(lines[i][20..].clone(), secret); continue }
+        if low.starts_with("proxy-authorization:") { ticket = gate_proof(lines[i][20..].clone(), secret); continue }
         if low.starts_with("proxy-") || low.starts_with("connection:") { continue }
         head.push(lines[i])
         head.push("\r\n")
     }
-    let .Some(own) = own else { return .No(407) }
+    let .Some(ticket) = ticket else { return .No(407) }
     if words[0] == "CONNECT" {
         let .Some((host, port)) = gate_place(words[1], 0) else { return .No(400) }
+        let own = gate_named("${host}:${port}", secret, ticket)
         return .Go { host, port, own, head: "" }
     }
     if words[0] != "GET" || !words[1].starts_with("http://") { return .No(405) }
@@ -158,26 +171,34 @@ priv fn gate_ask(text: str, secret: str) -> GateAsk {
     let cut = slash ?? rest.len()
     let .Some((host, port)) = gate_place(rest[..cut].clone(), 80) else { return .No(400) }
     let path = if cut == rest.len() { "/" } else { rest[cut..].clone() }
+    let own = gate_named("${host}:${port}", secret, ticket)
     .Go { host, port, own, head: "GET ${path} HTTP/1.1\r\n${head}Connection: close\r\n\r\n" }
 }
 
-/// The input's own server, if the password is right.
+/// `place` if the ticket was made for it, so that it is the input's own server, else nothing.
+priv fn gate_named(place: str, secret: str, ticket: str) -> str { if ticket == gate_ticket(secret, place) { place.clone() } else { "" } }
+
+/// The ticket of the proxy's address, if the password in it is right.
 priv fn gate_proof(value: str, secret: str) -> Option<str> {
     let text = std.text.trim(value)
     if !text.starts_with("Basic ") || secret.len() != 64 { return .None }
     let plain = std.enc.base64_decode_vec(std.bytes.of_str(text[6..]).view_of(), .Standard) catch { _ => return .None }
     let said = std.text.from_utf8_slice(plain.view_of()) catch { _ => return .None }
-    let user = "freemix:"
-    if !said.starts_with(user) { return .None }
-    gate_own(said[user.len()..].clone(), secret)
+    if said.len() != 50 || !said.starts_with("f:") || !gate_same(said[2..].clone(), secret, 32) { return .None }
+    .Some(said[2..].clone())
+}
+
+/// Whether the first letters are the same, in a time that does not tell how many are.
+priv fn gate_same(said: str, secret: str, letters: u64) -> bool {
+    if said.len() < letters || secret.len() < letters { return false }
+    let off: u8 = 0
+    for i in 0..letters { off |= std.text.byte(said, i) ^ std.text.byte(secret, i) }
+    off == 0
 }
 
 /// The server that is named behind the password.
 priv fn gate_own(said: str, secret: str) -> Option<str> {
-    if secret.len() != 64 || said.len() < 64 || !said.is_char_boundary(64) { return .None }
-    let off: u8 = 0
-    for i in 0..64 { off |= std.text.byte(said, i) ^ std.text.byte(secret, i) }
-    if off != 0 { return .None }
+    if secret.len() != 64 || !gate_same(said, secret, 64) { return .None }
     let raw: Option<Vec<u8>> = (try std.enc.hex_decode_vec(said[64..])).ok()
     let .Some(own) = raw else { return .None }
     let place: Option<str> = (try std.text.from_utf8(own)).ok()
@@ -219,6 +240,7 @@ priv fn gate_near(ip: std.sys.IpAddr) -> bool {
 
 priv fn gate_near_v4(a: u8, b: u8) -> bool { a == 0 || a == 127 || (a == 169 && b == 254) }
 
+/// `own` is the input's own server; empty when an http stream asks for another.
 priv struct GateJob { id: u64, host: str, port: u16, own: str }
 /// `raw` is a socket, or -1 for a refusal and -2 for a server that did not answer.
 /// `at` is its address if that is an IPv4 one.

@@ -5,7 +5,7 @@ priv const GATE_KEY: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123
 priv fn gate_ip(text: str) -> std.sys.IpAddr fails { std.Malformed } { std.sys.IpAddr.parse(text)? }
 
 priv fn gate_login(own: str, key: str = GATE_KEY) -> str {
-    let plain = "freemix:${key}${std.enc.hex_str(std.bytes.of_str(own).view_of())}"
+    let plain = "f:${gate_ticket(key, own)}"
     "Proxy-Authorization: Basic ${std.enc.base64_str(std.bytes.of_str(plain).view_of(), .Standard)}\r\n"
 }
 
@@ -51,16 +51,29 @@ test "hostile: the server of a stream never sees the gate's password, and gets o
     let asked = gate_ask("GET http://CAM.example:8080/a?b=c HTTP/1.1\r\nHost: cam.example:8080\r\nAuthorization: Bearer t\r\nConnection: keep-alive\r\n${gate_login(own)}\r\n", GATE_KEY)
     assert asked == .Go { host: "cam.example", port: 8080, own: own.clone(), head: "GET /a?b=c HTTP/1.1\r\nHost: cam.example:8080\r\nAuthorization: Bearer t\r\nConnection: close\r\n\r\n" }
     let tunnel = gate_ask("CONNECT [2001:db8::1]:443 HTTP/1.1\r\n${gate_login(own)}\r\n", GATE_KEY)
-    assert tunnel == .Go { host: "[2001:db8::1]", port: 443, own: own.clone(), head: "" }
+    assert tunnel == .Go { host: "[2001:db8::1]", port: 443, own: "", head: "" }
+    // A name is only good with the sum that belongs to it, and the password must be whole.
+    let plain = "f:${GATE_KEY[..32]}${std.text.repeat("0", 16)}"
+    let forged = gate_ask("CONNECT ${own} HTTP/1.1\r\nProxy-Authorization: Basic ${std.enc.base64_str(std.bytes.of_str(plain).view_of(), .Standard)}\r\n\r\n", GATE_KEY)
+    assert forged == .Go { host: "cam.example", port: 8080, own: "", head: "" }
+    let good = gate_ticket(GATE_KEY, own)
+    for cut in ["f:${GATE_KEY[..32]}", "f:${GATE_KEY[..31]}0${good[32..]}", "f:"] {
+        assert gate_ask("CONNECT ${own} HTTP/1.1\r\nProxy-Authorization: Basic ${std.enc.base64_str(std.bytes.of_str(cut).view_of(), .Standard)}\r\n\r\n", GATE_KEY) == .No(407)
+    }
 }
 
 test "hostile: every http address of an input goes through the gate" {
     let gate = StreamGate { raw: 3, port: 4000, secret: GATE_KEY.clone() }
-    for (url, own) in [("http://cam/a.m3u8", "cam:80"), ("https://Cam.example", "cam.example:443"), ("http://[::1]:81/x", "[::1]:81"), ("http://c%61m/a", "")] {
+    for (url, own) in [("http://cam/a.m3u8", "cam:80"), ("https://Cam.example", "cam.example:443"), ("http://[::1]:81/x", "[::1]:81"), ("http://c%61m/a", ""), ("rtsps://Cam/a", "cam:322"), ("rtsps://cam:8322", "cam:8322")] {
         let way = gate.way(url) ?? "none"
-        assert way == "http://freemix:${GATE_KEY}${std.enc.hex_str(std.bytes.of_str(own).view_of())}@127.0.0.1:4000"
+        assert way == "http://f:${gate_ticket(GATE_KEY, own)}@127.0.0.1:4000"
     }
-    assert gate.way("rtsps://cam/1").is_none() && gate.way("rtmp://cam/1").is_none()
+    assert gate.way("rtmp://cam/1").is_none()
+    // FFmpeg has 200 bytes for this with the zero behind it, and the port of the gate may be longer.
+    let host = std.text.repeat("a", 116)
+    let way = gate.way("https://${host}/x") ?? ""
+    let whole = "httpproxy://${way[7..]}/${host}:443"
+    assert way.starts_with("http://f:") && whole.len() + 1 < 200
     // An unreadable server is named to the gate, which refuses it.
     assert gate_ask("GET http://c%61m/a HTTP/1.1\r\n${gate_login("")}\r\n", GATE_KEY) == .No(400)
 }

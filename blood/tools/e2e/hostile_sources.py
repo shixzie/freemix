@@ -5,7 +5,7 @@ usage: hostile_sources.py        (FM_BIN, FM_WORK)
 The stream's own server is 127.0.0.1. A second server on 127.0.0.2 stands for a service of this computer or
 its network that no operator named: whatever reaches it was sent there by the stream.
 """
-import http.client, http.server, json, os, secrets, signal, socket, subprocess, sys, threading, time
+import http.client, http.server, json, os, secrets, signal, socket, ssl, subprocess, sys, threading, time
 
 BIN, WORK = os.environ["FM_BIN"], os.environ["FM_WORK"]
 bad, asked, reached = [], [], []
@@ -136,8 +136,10 @@ RATE = len(FILM) / 60
 
 class Rtsp:
     """A camera. `moves` maps a path to the address of a redirect; every other path plays the film over the connection, or by UDP when it is asked to.
-    `lie` is the first line and the text of an answer that names 127.0.0.2 for FFmpeg's packets."""
-    def __init__(self, where, login=None):
+    `lie` is the first line and the text of an answer that names 127.0.0.2 for FFmpeg's packets.
+    With `tls` it speaks TLS alone and shows a certificate that nobody vouches for."""
+    def __init__(self, where, login=None, tls=None):
+        self.tls, self.scheme, self.calls = tls, "rtsps" if tls else "rtsp", 0
         self.asked, self.moves, self.login, self.lie, self.flood, self.told = [], {}, login, None, False, []
         self.door = socket.create_server((where, 0)); self.port = self.door.getsockname()[1]
         threading.Thread(target=self.run, daemon=True).start()
@@ -148,7 +150,9 @@ class Rtsp:
             threading.Thread(target=self.serve, args=(link, far[0]), daemon=True).start()
 
     def serve(self, link, far):
+        self.calls += 1
         try:
+            if self.tls: link = self.tls.wrap_socket(link, server_side=True)
             with link, link.makefile("rb") as lines: self.talk(link, lines, far)
         except (OSError, ValueError, IndexError): pass
 
@@ -168,7 +172,7 @@ class Rtsp:
             if self.login and self.login not in head.get("authorization", ""): say("401 Unauthorized", 'WWW-Authenticate: Digest realm="cam", nonce="0123456789"'); continue
             if verb == "OPTIONS": say("200 OK", "Public: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN")
             elif verb == "DESCRIBE":
-                base = "rtsp://%s:%d%s/" % (self.door.getsockname()[0], self.port, path)
+                base = self.scheme + "://%s:%d%s/" % (self.door.getsockname()[0], self.port, path)
                 say("200 OK", "Content-Base: " + base, "Content-Type: application/sdp", body="v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=x\r\nt=0 0\r\nm=video 0 RTP/AVP 33\r\na=control:%strack\r\n" % base)
             elif verb == "SETUP":
                 ask, first = head["transport"], "200 OK"
@@ -206,7 +210,7 @@ class Rtsp:
 
 
 camera, inside = Rtsp("127.0.0.1"), Rtsp("127.0.0.2")
-at = lambda server, path: "rtsp://%s:%d%s" % (server.door.getsockname()[0], server.port, path)
+at = lambda server, path: server.scheme + "://%s:%d%s" % (server.door.getsockname()[0], server.port, path)
 state, log = play("rtsp", 25, "playing", url=at(camera, "/cam"))
 check("an RTSP camera plays, over the connection it was asked on", state == "playing" and [x for x in camera.asked if x[0] == "PLAY"], (state, camera.asked[-5:], log[-500:]))
 state, log = play("rtsp-udp", 25, "playing", url=at(camera, "/cam"), extra={"transport": "RtspUdp"})
@@ -245,5 +249,24 @@ check("the login reaches the camera as Digest, and stands in no log", state == "
 seen = len(inside.asked)
 state, log = play("rtsp-away", 9, url=at(locked, "/away"), extra={"credential": "cam"}, more=("--network-secret", "cam=" + WORK + "/login", "--allow-stream-host", "127.0.0.2:%d" % inside.port))
 check("a server behind an RTSP redirect gets no login", len(inside.asked) > seen and not any(x[2] for x in inside.asked[seen:]), (state, inside.asked[seen:][:3]))
+
+# ---- RTSP in TLS. FFmpeg follows the redirect, and the gate judges where to. Some FFmpegs are built without TLS.
+if " tls\n" in subprocess.run(["ffmpeg", "-v", "error", "-protocols"], capture_output=True, text=True).stdout.replace("\r", ""):
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", WORK + "/key.pem", "-out", WORK + "/cert.pem", "-days", "2", "-subj", "/CN=cam"], check=True, capture_output=True)
+    own = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); own.load_cert_chain(WORK + "/cert.pem", WORK + "/key.pem"); own.maximum_version = ssl.TLSVersion.TLSv1_2
+    sealed, deep = Rtsp("127.0.0.1", tls=own), Rtsp("127.0.0.2", tls=own)
+    sealed.moves = {"/deep": at(deep, "/x"), "/inner": at(inside, "/x"), "/on": at(sealed, "/cam")}
+    state, log = play("rtsps", 25, "playing", url=at(sealed, "/cam"))
+    check("an RTSP camera in TLS plays with its own certificate", state == "playing", (state, sealed.asked[-5:], log[-500:]))
+    # FFmpeg has 200 bytes for the gate's address, the login in it and this name together.
+    state, log = play("rtsps-long", 25, "playing", url="rtsps://[0000:0000:0000:0000:0000:ffff:7f00:0001]:%d/cam" % sealed.port)
+    check("a server in TLS with a long name plays", state == "playing", (state, sealed.asked[-5:], log[-500:]))
+    state, log = play("rtsps-on", 25, "playing", url=at(sealed, "/on"))
+    check("a redirect in TLS on the camera itself plays", state == "playing", (state, sealed.asked[-5:], log[-500:]))
+    for path, server in (("/deep", deep), ("/inner", inside)):
+        before, seen = len(sealed.asked), server.calls
+        state, log = play("rtsps" + path[1:], 9, url=at(sealed, path))
+        check("a redirect in TLS to %s of another address is refused and named" % server.scheme, len(sealed.asked) > before and server.calls == seen and "kept from 127.0.0.2:%d" % server.port in log, (state, server.calls - seen, log[-500:]))
+else: print("NOTE this FFmpeg has no TLS: five rows about rtsps were not tried")
 if bad: sys.exit("FAIL " + ", ".join(bad))
 print("PASS hostile sources")

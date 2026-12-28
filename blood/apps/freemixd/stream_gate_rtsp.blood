@@ -18,7 +18,8 @@ namespace freemixd_main
 //
 // What a server may keep waiting is limited: see `RTSP_OUT_BYTES`.
 //
-// `rtsps` does not come here. Its TLS ends at the server, and the gate cannot read what is inside.
+// `rtsps` does not come here. Its TLS ends at the server, and the gate cannot read what is inside: it goes through the
+// proxy, which judges each server that it leads to.
 
 priv const RTSP_PORT: u16 = 554
 /// As many redirects as FFmpeg follows.

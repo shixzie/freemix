@@ -27,15 +27,15 @@ priv fn protocols(url: str, web_proxy: Option<str> = .None) -> Option<str> {
     let at = std.text.find(url, "://") ?? 0
     if at == 0 || url.len() <= at + 3 || url.byte(at + 3) == '/' { return .None }
     let scheme: str = url[..at].clone()
+    // TLS goes through a proxy only with `httpproxy`. A playlist can then name that itself and have FFmpeg
+    // send a bare CONNECT line past the proxy; it learns no answer.
+    let through = if web_proxy.is_some() { ",httpproxy" } else { "" }
     if scheme == "rtsp" { return .Some("rtsp,rtp,udp,tcp") }
-    if scheme == "rtsps" { return .Some("rtsps,rtsp,rtp,srtp,udp,tcp,tls") }
+    if scheme == "rtsps" { return .Some("rtsps,rtsp,rtp,srtp,udp,tcp,tls${through}") }
     if scheme == "rtmp" { return .Some("rtmp,tcp") }
     if scheme == "rtmps" { return .Some("rtmps,rtmp,tls,tcp") }
     if scheme == "srt" { return .Some("srt") }
     if scheme == "udp" { return .Some("udp") }
-    // TLS goes through a proxy only with `httpproxy`. A playlist can then name that itself and have FFmpeg
-    // send a bare CONNECT line past the proxy; it learns no answer.
-    let through = if web_proxy.is_some() { ",httpproxy" } else { "" }
     if scheme == "http" { return .Some("http,https,tls,tcp,crypto${through}") }
     if scheme == "https" { return .Some("https,tls,tcp,crypto${through}") }
     .None
