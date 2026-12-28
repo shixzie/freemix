@@ -24,7 +24,8 @@ pub enum InputTriggerEvent {
     OverlayOut
     /// A clip or media list played to its end. A loop does not complete.
     Completed
-    /// Source frames since the trim in point, and left before the end.
+    /// Source frames since the trim in point, and left before the end. On a
+    /// media list both count in the active item, in frames of the show.
     PlaybackTime { frames: u32 }
     PlaybackRemaining { frames: u32 }
     /// A timer that counts down completes at zero. One that counts up does so

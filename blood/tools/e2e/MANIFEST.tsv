@@ -157,6 +157,7 @@ automix_daemon.sh	freemixd,freemix-cli	-	900	AU-007	audio	check	quiet
 clock_stream.sh	freemixd,freemix-cli	-	900	SW-013	switcher	check	-
 list_files.sh	freemixd,freemix-cli	-	30	IN-006	playback	check	-
 list_daemon.sh	freemixd,freemix-cli	-	900	IN-006	playback	check	quiet
+list_triggers.sh	freemixd,freemix-cli	-	900	IN-006,IN-027	playback	check	-
 slides_daemon.sh	freemixd,freemix-cli	-	900	IN-009	playback	check	quiet
 delay_daemon.sh	freemixd,freemix-cli	-	900	IN-022	playback	check	quiet
 delay_load.sh	freemixd,freemix-cli	-	900	IN-022	performance	bench	quiet

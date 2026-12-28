@@ -1,0 +1,106 @@
+namespace freemix.control
+
+// Time rules of a media list on the real authority. The list is input 2 with
+// the items 1 and 2. Rule 1 takes input 3 on the third frame of an item, rule
+// 2 takes input 4 two frames before its end.
+
+priv fn itl_core() -> ControlCore needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate }
+    fails { freemix.model.ModelError, freemix.ingress.AuthorityError, freemix.playback.MediaControlError } {
+    let project = media_project()?
+    project.settings.frame_rate = freemix.types.FPS_30
+    project.settings.video.rate = project.settings.frame_rate
+    project.media_lists[0].list.options.auto_next = true
+    project.media_lists[0].list.options.loop_list = true
+    project.shortcuts = [
+        freemix.model.Shortcut { id: 1, name: "Third", action: .Actions { actions: [.Take { input: cw_fix(3) }] } },
+        freemix.model.Shortcut { id: 2, name: "Fourth", action: .Actions { actions: [.Take { input: cw_fix(4) }] } },
+    ]
+    let core = ControlCore.from_project(cc_config(), project)?
+    let _ = save_control_project(mut core)?
+    register_players(mut core)?
+    let _ = tick_control_in_place(mut core, 1000, 0)
+    assert core.arm_input_triggers(freemix.model.InputTriggerConfig { rules: [
+        it_rule(1, 2, .PlaybackTime { frames: 3 }, 1), it_rule(2, 2, .PlaybackRemaining { frames: 2 }, 2),
+    ] }).is_ok()
+    move core
+}
+
+/// Frames with the reader at each place from `first` to `last`. As in the daemon it reports after the tick, so what a
+/// report fires is on Program with the next frame.
+priv fn itl_play(mut core: ControlCore, first: u64, last: u64, duration_ms: Option<u64>)
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    for at in first..=last {
+        let frame = core.now_frame + 1
+        let _ = tick_control_in_place(mut core, frame, (frame - 1000) * 100 / 3)
+        core.engine.runtime_update { mut show =>
+            let (cue, item, cycle) = (show.media_lists[0].cue_generation, show.media_lists[0].list.active, show.media_lists[0].list.cycle)
+            freemix.engine.observe_list_timing(mut show.media_lists[0], .Some(freemix.engine.MediaListTiming {
+                cue, item, cycle, position_ms: at * 100 / 3, duration_ms,
+            }))
+        }
+        core.observe_media_delivery()
+    }
+}
+
+priv fn itl_do(mut core: ControlCore, key: str, operation: freemix.protocol.MediaOperation) -> bool
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let caller = freemix.ingress.CallerContext { principal_id: 5, session_id: 5, role: .Operator, via: .Some(.Playout) }
+    let now = core.now_ms
+    let cmd = pc_cmd(key, caller.scoped_key(key), .Media { input: pc_id(2), operation })
+    let answer = try control_submit_at(mut core, caller, cmd, now)
+    answer is .Ok(.Accepted { .. })
+}
+
+/// The rules that acted, in order. A refused one counts as 0.
+priv fn itl_fired(core: ControlCore) -> Vec<u64> {
+    core.input_triggers.reports().map { row => if row.outcome is .Fired { .. } { row.rule } else { 0u64 } }
+}
+
+test "trigger authority list: a time in the item takes Program in every item, after a restart and in a new pass" {
+    provide { CueClockTestHost } {
+        let core = itl_core()?
+        itl_play(mut core, 1, 3, .Some(333))
+        assert itl_fired(core).is_empty() && cc_program(core.show()) == 1
+        itl_play(mut core, 4, 8, .Some(333))
+        assert itl_fired(core) == [1] && cc_program(core.show()) == 3
+        itl_play(mut core, 9, 9, .Some(333))
+        assert itl_fired(core) == [1, 2] && cc_program(core.show()) == 4
+        // The next item counts from its own start.
+        assert itl_do(mut core, "next", .Next) && core.show().media_lists[0].list.active == 2
+        itl_play(mut core, 1, 3, .Some(333))
+        assert itl_fired(core) == [1, 2] && cc_program(core.show()) == 4
+        itl_play(mut core, 4, 9, .Some(333))
+        assert itl_fired(core) == [1, 2, 1, 2]
+        assert itl_do(mut core, "again", .Restart)
+        itl_play(mut core, 1, 9, .Some(333))
+        assert itl_fired(core) == [1, 2, 1, 2, 1, 2]
+        // What the daemon sends at the end of an item. The list begins its second pass.
+        assert itl_do(mut core, "advance", .Advance { from: 2 })
+        assert core.show().media_lists[0].list.active == 1 && core.show().media_lists[0].list.cycle == 1
+        itl_play(mut core, 1, 4, .Some(333))
+        assert itl_fired(core) == [1, 2, 1, 2, 1, 2, 1] && cc_program(core.show()) == 3
+    }
+}
+
+test "trigger authority list: an item without a known length fires from its start only" {
+    provide { CueClockTestHost } {
+        let core = itl_core()?
+        itl_play(mut core, 1, 9, .Some(333))
+        assert itl_fired(core) == [1, 2] && cc_program(core.show()) == 4
+        assert itl_do(mut core, "next", .Next)
+        itl_play(mut core, 1, 40, .None)
+        assert itl_fired(core) == [1, 2, 1] && cc_program(core.show()) == 3
+    }
+}
+
+test "trigger authority list: leaving an item early drops the times it had not reached" {
+    provide { CueClockTestHost } {
+        let core = itl_core()?
+        itl_play(mut core, 1, 7, .Some(333))
+        assert itl_fired(core) == [1] && cc_program(core.show()) == 3
+        assert itl_do(mut core, "next", .Next)
+        itl_play(mut core, 1, 2, .Some(333))
+        // Rule 2 would have come next, and rule 1 is not due yet.
+        assert itl_fired(core) == [1] && cc_program(core.show()) == 3
+    }
+}

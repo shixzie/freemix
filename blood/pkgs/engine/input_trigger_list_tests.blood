@@ -1,0 +1,145 @@
+namespace freemix.engine
+
+// Time marks on a media list. The reader's reports are given by hand, as the
+// daemon stores them: one place each frame, in whole milliseconds.
+
+/// Input 5 is a list of the items 4, 7 and 9, and 7 plays.
+priv fn tli_show(rate: freemix.types.FrameRate = freemix.types.FPS_30) -> ShowState {
+    let show = le_show()
+    show.frame_rate = rate
+    show.shortcuts.push(freemix.model.Shortcut { id: 1, name: "Key", action: .Actions { actions: [.Cut] } })
+    show
+}
+
+priv fn tli_watch(show: ShowState, events: Vec<freemix.model.InputTriggerEvent>) -> InputTriggerWatch {
+    let rules: Vec<freemix.model.InputTriggerRule> = []
+    for event in events { rules.push(tee_rule(rules.len() + 1, 5, event)) }
+    match InputTriggerWatch.launch(freemix.model.InputTriggerConfig { rules }, show) {
+        .Ok(watch) => move watch,
+        .Err(_) => { assert false; InputTriggerWatch.off() },
+    }
+}
+
+/// Third frame of the item, and two frames before its end.
+priv fn tli_marks() -> Vec<freemix.model.InputTriggerEvent> { [.PlaybackTime { frames: 3 }, .PlaybackRemaining { frames: 2 }] }
+
+priv fn tli_hits(mut watch: InputTriggerWatch, at: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for signal in watch.drain() { if signal is .Hit { rule, .. } { out.push((rule, at)) } }
+    out
+}
+
+/// The reader reports every place from `first` to `last`. Returns the rules that fired, each with its place.
+priv fn tli_play(mut watch: InputTriggerWatch, mut show: ShowState, first: u64, last: u64, duration_ms: Option<u64> = .None) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let rate = show.frame_rate
+    for at in first..=last {
+        let (cue, item, cycle) = (show.media_lists[0].cue_generation, show.media_lists[0].list.active, show.media_lists[0].list.cycle)
+        let position_ms = at * 1_000 * rate.den / rate.num
+        observe_list_timing(mut show.media_lists[0], .Some(MediaListTiming { cue, item, cycle, position_ms, duration_ms }))
+        watch.observe_media(show, at)
+        for hit in tli_hits(mut watch, at) { out.push(hit) }
+    }
+    out
+}
+
+/// A transport command, which must fire nothing by itself.
+priv fn tli_do(mut watch: InputTriggerWatch, mut show: ShowState, operation: MediaTransportOperation) {
+    let events: Vec<EngineEvent> = []
+    assert apply_media_control(mut show, input5(), operation, mut events).is_ok()
+    watch.observe(show, events, show.current_frame)
+    assert watch.drain().is_empty()
+}
+
+test "input trigger list: marks count within the item, in frames of the show, and come again in the next one" {
+    let show = tli_show()
+    let watch = tli_watch(show, tli_marks())
+    // Ten frames are 333 whole milliseconds.
+    assert tli_play(mut watch, mut show, 0, 10, .Some(333)) == [(1, 3), (2, 8)]
+    tli_do(mut watch, mut show, .Next)
+    assert show.media_lists[0].list.active == 9
+    assert tli_play(mut watch, mut show, 0, 7, .Some(200)) == [(1, 3), (2, 4)]
+}
+
+test "input trigger list: a rounded millisecond is never a frame early or late" {
+    for rate in [freemix.types.FrameRate { num: 30_000, den: 1_001 }, freemix.types.FrameRate { num: 60_000, den: 1_001 }, freemix.types.FPS_50] {
+        let show = tli_show(rate)
+        let watch = tli_watch(show, [.PlaybackTime { frames: 1 }, .PlaybackTime { frames: 1_000 }, .PlaybackTime { frames: 3_001 }])
+        assert tli_play(mut watch, mut show, 0, 3_100) == [(1, 1), (2, 1_000), (3, 3_001)]
+    }
+}
+
+test "input trigger list: a change of item skips the marks that the old item had not reached" {
+    let show = tli_show()
+    let watch = tli_watch(show, tli_marks())
+    assert tli_play(mut watch, mut show, 0, 2, .Some(333)).is_empty()
+    tli_do(mut watch, mut show, .Next)
+    // The new item starts at its own beginning, whatever the old one still had to come.
+    assert tli_play(mut watch, mut show, 0, 2, .Some(333)).is_empty()
+    assert tli_play(mut watch, mut show, 3, 7, .Some(333)) == [(1, 3)]
+    // Out again one frame before the second mark.
+    tli_do(mut watch, mut show, .Previous)
+    assert tli_play(mut watch, mut show, 0, 10, .Some(333)) == [(1, 3), (2, 8)]
+}
+
+test "input trigger list: back to the start arms the marks again, and one item in a loop fires each time round" {
+    let show = tli_show()
+    let watch = tli_watch(show, tli_marks())
+    assert tli_play(mut watch, mut show, 0, 5, .Some(333)) == [(1, 3)]
+    tli_do(mut watch, mut show, .Restart)
+    assert tli_play(mut watch, mut show, 0, 5, .Some(333)) == [(1, 3)]
+    show.media_lists[0].list.items = [le_item(7, "b")]
+    show.media_lists[0].list.options.auto_next = true
+    show.media_lists[0].list.options.loop_list = true
+    for _ in 0..3 {
+        tli_do(mut watch, mut show, .Advance { from: 7 })
+        assert show.media_lists[0].list.active == 7
+        assert tli_play(mut watch, mut show, 0, 10, .Some(333)) == [(1, 3), (2, 8)]
+    }
+}
+
+test "input trigger list: without a length there is no mark before the end until the reader knows it" {
+    let show = tli_show()
+    let watch = tli_watch(show, tli_marks())
+    assert tli_play(mut watch, mut show, 0, 40) == [(1, 3)]
+    // Known in time, though the reader started without it.
+    tli_do(mut watch, mut show, .Next)
+    assert tli_play(mut watch, mut show, 0, 7) == [(1, 3)]
+    assert tli_play(mut watch, mut show, 8, 10, .Some(333)) == [(2, 8)]
+    // Known too late: the place is passed.
+    tli_do(mut watch, mut show, .Previous)
+    assert tli_play(mut watch, mut show, 0, 8) == [(1, 3)]
+    assert tli_play(mut watch, mut show, 9, 10, .Some(333)).is_empty()
+}
+
+test "input trigger list: a reader that is lost and comes back does not repeat a mark" {
+    let show = tli_show()
+    let watch = tli_watch(show, tli_marks())
+    assert tli_play(mut watch, mut show, 0, 5, .Some(333)) == [(1, 3)]
+    for at in 5..=6u64 {
+        observe_list_timing(mut show.media_lists[0], .None)
+        watch.observe_media(show, at)
+        assert watch.drain().is_empty()
+    }
+    assert tli_play(mut watch, mut show, 6, 10, .Some(333)) == [(2, 8)]
+}
+
+test "input trigger list: armed while the reader is lost, a mark that was passed by then stays quiet" {
+    let show = tli_show()
+    let watch = tli_watch(show, [.PlaybackTime { frames: 60 }, .PlaybackTime { frames: 105 }])
+    observe_list_timing(mut show.media_lists[0], .None)
+    watch.observe_media(show, 0)
+    assert tli_play(mut watch, mut show, 100, 110) == [(2, 105)]
+}
+
+test "input trigger list: the last item ends where its file does, and not where the file claims" {
+    let show = tli_show()
+    let watch = tli_watch(show, [.PlaybackTime { frames: 10 }, .PlaybackTime { frames: 50 }, .PlaybackRemaining { frames: 20 }, .Completed])
+    // It states a hundred frames and has ten.
+    assert tli_play(mut watch, mut show, 0, 9, .Some(3_333)).is_empty()
+    let (cue, item, cycle) = (show.media_lists[0].cue_generation, show.media_lists[0].list.active, show.media_lists[0].list.cycle)
+    observe_list_timing(mut show.media_lists[0], .Some(MediaListTiming { cue, item, cycle, position_ms: 333, duration_ms: .Some(3_333) }))
+    show.media_lists[0].ended = true
+    watch.observe_media(show, 10)
+    assert tli_hits(mut watch, 10) == [(1, 10), (4, 10)]
+}

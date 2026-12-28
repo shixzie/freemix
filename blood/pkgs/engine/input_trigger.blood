@@ -50,6 +50,10 @@ priv struct TriggerClip {
     length: u64
     /// A moving edge is not an end. A settled trim-out can be one.
     complete: bool
+    /// The clip is the active item of a media list. See `input_trigger_list`.
+    list: bool = false
+    /// False while the reader of a list has not said where it is.
+    placed: bool = true
 }
 
 @derive(Eq)
@@ -174,12 +178,7 @@ priv fn trigger_clips(show: ShowState) -> Vec<TriggerClip> {
             length: end.saturating_sub(p.trim_in), complete: p.end_is_final(),
         })
     }
-    for slot in show.media_lists {
-        out.push(TriggerClip {
-            input: slot.input, cue: slot.cue_generation, active: slot.playing && !slot.ended, ended: slot.ended,
-            loops: 0, elapsed: 0, length: 0, complete: false,
-        })
-    }
+    for slot in show.media_lists { out.push(trigger_list_clip(slot, show.frame_rate)) }
     out
 }
 
@@ -218,13 +217,15 @@ priv fn trigger_reached(mark: u64, before: TriggerClip, after: TriggerClip, wrap
 
 priv fn trigger_clip_matches(event: freemix.model.InputTriggerEvent, before: TriggerClip, after: TriggerClip, completed: bool) -> bool {
     let wrapped = after.loops != before.loops
+    // The reader of a list says how far it came. A length that its file only claims was not played.
+    let over = completed && !after.list
     match event {
         .Completed => completed,
-        .PlaybackTime { frames } => trigger_reached(frames.to_u64(), before, after, wrapped, completed),
+        .PlaybackTime { frames } => trigger_reached(frames.to_u64(), before, after, wrapped, over),
         .PlaybackRemaining { frames } => {
             // A clip no longer than this never had more than that left.
             let left = frames.to_u64()
-            before.complete && left < before.length && trigger_reached(before.length - left, before, after, wrapped, completed)
+            before.complete && left < before.length && trigger_reached(before.length - left, before, after, wrapped, over)
         },
         _ => false,
     }
@@ -411,7 +412,14 @@ pub fn InputTriggerWatch.observe_media(mut watch: InputTriggerWatch, show: ShowS
     for i in 0..now.len() {
         let after = now[i]
         let .Some(before) = earlier_clip(watch.clips, i, after.input) else { continue }
-        if before.cue != after.cue || !before.active { continue }
+        if before.cue != after.cue || before.list != after.list { continue }
+        if after.list {
+            let (was, seen) = trigger_list_step(before, after)
+            before = was
+            after = seen
+            now[i] = seen
+        }
+        if !before.active { continue }
         if after.ended || after.elapsed > before.elapsed || after.loops != before.loops {
             watch.report(show, frame, .Clip { before, after, completed: after.ended })
         }
