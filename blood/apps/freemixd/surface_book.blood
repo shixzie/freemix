@@ -323,6 +323,7 @@ priv fn tell_unsafe_disk(folder: str, naming: bool) -> bool needs { std.sys.Fs, 
 /// Runs the show with the book of its control surface file, if it has one.
 priv fn serve_surfaces(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs { freemix.av.Video, freemix.av.Opus, freemix.live_sink.RecordDesk, Vetting, SocialDesk, Admissions,
     freemix.live_source.KitFeeds, MidiSystem, TlsRotation, WorkerWatch,
+    freemix.live_replay.CameraLanes,
     OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, DataFeeds, std.sys.TlsRoots, std.sys.Dns,
     std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.devices.LinuxDeviceSys, freemix.live_effects.Effects, freemix.live_sink.VolumeSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,

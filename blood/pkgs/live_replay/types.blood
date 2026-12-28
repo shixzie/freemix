@@ -59,6 +59,8 @@ pub struct ReplayInput {
     pub channels: u64 = 2
     /// The sender's clock left the show's and stayed away. The desk refuses the picture and tells of the first.
     pub clock_jumped: bool = false
+    /// Bytes of `rgba` that the worker has lent to a camera's own folder, see `ReplayFeed.lend`.
+    priv lent: u64 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -197,6 +199,18 @@ pub struct ReplayPlayer {
     pub ended: bool = false
 }
 
+/// Why a camera's own folder takes no pictures now.
+@derive(Copy, Eq, Show)
+pub enum CameraStop {
+    /// Gone, or another disk is there.
+    Gone
+    /// A call to it has not come back.
+    Hangs
+    /// Its file system is below the reserve, or has no room.
+    Full
+    Fails
+}
+
 @derive(Copy, Eq, Show)
 pub struct ReplaySourceInfo {
     pub camera: freemix.replay.CameraId
@@ -205,6 +219,8 @@ pub struct ReplaySourceInfo {
     pub first_ns: Option<i64> = .None
     /// Time of the newest frame.
     pub last_ns: Option<i64> = .None
+    /// Nothing while its pictures are stored, and when the reason is not its own folder.
+    pub stopped: Option<CameraStop> = .None
 }
 
 @derive(Copy, Eq, Show)

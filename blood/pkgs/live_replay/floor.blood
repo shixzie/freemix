@@ -55,11 +55,17 @@ priv fn check_start_space(c: LiveReplayConfig) -> Floor needs { freemix.live_sin
     Floor { free }
 }
 
-priv fn measure_store(mut w: Worker) needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
-    let minimum = w.config.minimum_free_bytes
+priv fn lost_cameras(w: Worker) -> Vec<freemix.replay.CameraId> needs { std.sys.Fs } {
     let lost: Vec<freemix.replay.CameraId> = []
     for row in w.config.store.camera_dirs { if w.store.camera_disk_lost(row.camera) { lost.push(row.camera) } }
-    w.floor.free = replay_space(w.config.store, lost)
+    move lost
+}
+
+priv fn measure_store(mut w: Worker) needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
+    let minimum = w.config.minimum_free_bytes
+    w.floor.free = replay_space(w.config.store, lost_cameras(w))
+    // A disk may have gone, or begun to hang, after it was looked at. That is no fault of the others.
+    if w.floor.free.is_none() && !w.config.store.camera_dirs.is_empty() { w.floor.free = replay_space(w.config.store, lost_cameras(w)) }
     w.floor.spent = 0
     let low = !above(w.floor.free, minimum, w.floor.frame)
     if low && !w.floor.low { ReplayFeed.fault("replay storage is low: ${space_text(w.floor.free, minimum)}") }

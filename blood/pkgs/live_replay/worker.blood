@@ -22,8 +22,8 @@ priv struct Worker {
     owed_b: u64 = 0
     led_a: bool = false
     led_b: bool = false
-    /// Cameras whose own disk refuses their pictures, which was told.
-    failing: Vec<freemix.replay.CameraId> = []
+    /// Cameras whose own disk does not take their pictures, which was told.
+    stops: Vec<(freemix.replay.CameraId, CameraStop)> = []
     /// Something that is kept is not safe on such a disk.
     at_risk: bool = false
     /// Size of the last picture that a deck read.
@@ -130,20 +130,68 @@ priv fn note_sequence(mut w: Worker, f: ReplayInput) needs { ReplayFeed } fails 
     }
 }
 
+priv fn stop_of(w: Worker, camera: freemix.replay.CameraId) -> Option<CameraStop> {
+    for (id, why) in w.stops { if id == camera { return .Some(why) } }
+    .None
+}
+
+/// Notes why a camera is not recorded. True if that is news.
+priv fn note_stop(mut w: Worker, camera: freemix.replay.CameraId, why: CameraStop) -> bool {
+    if stop_of(w, camera) == .Some(why) { return false }
+    w.stops.retain { s => s.0 != camera }
+    w.stops.push((camera, why))
+    true
+}
+
+/// A picture is on the camera's disk again.
+priv fn end_stop(mut w: Worker, camera: freemix.replay.CameraId) needs { ReplayFeed } {
+    if stop_of(w, camera).is_none() { return }
+    w.stops.retain { s => s.0 != camera }
+    ReplayFeed.tell("input ${camera.input()} is recorded for replay again")
+}
+
 /// A camera's own disk that fails is told once, until it takes a picture again. With every picture it would hide
 /// all other faults.
 priv fn tell_frame_fault(mut w: Worker, camera: freemix.replay.CameraId, e: LiveReplayError) needs { ReplayFeed, std.sys.Fs } {
     if !(e is .Store { .. }) || e is .Store { error: .InvalidFrame { .. } } || !w.store.has_own_disk(camera) { return ReplayFeed.fault("${e}") }
-    if w.failing.contains(camera) { return }
-    w.failing.push(camera)
-    let why = if w.store.camera_disk_lost(camera) {
-        "its replay disk is gone or was exchanged. Connect that disk and restart the daemon, which does not start replay without it"
-    } else { "its replay disk fails (${e}). Every new picture is tried" }
+    let stop = disk_stop(w, camera, e)
+    if !note_stop(mut w, camera, stop) { return }
+    let why = match stop {
+        .Gone => "its replay disk is gone or was exchanged. Connect that disk and restart the daemon, which does not start replay without it",
+        .Hangs => "its replay disk does not answer. It is recorded again as soon as the disk does",
+        .Full => "its replay disk has no room (${e}). Every new picture is tried",
+        .Fails => "its replay disk fails (${e}). Every new picture is tried",
+    }
     ReplayFeed.fault("input ${camera.input()} is not recorded for replay: ${why}. The other inputs are not affected")
+}
+
+priv fn disk_stop(w: Worker, camera: freemix.replay.CameraId, e: LiveReplayError) -> CameraStop needs { std.sys.Fs } {
+    if e is .Store { error } {
+        if error.is_late() { return .Hangs }
+        if error.is_full() { return .Full }
+    }
+    match w.store.camera_folder(camera) {
+        .Hangs => .Hangs,
+        .Gone => .Gone,
+        .Here => .Fails,
+    }
 }
 
 /// Records one frame and says what became of it.
 priv fn record_frame(mut w: Worker, f: ReplayInput) -> CaptureNote
+    needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
+    match ReplayFeed.lent_picture() {
+        .Some(p) => {
+            let note = std.sync.Shared.with(p) { pixels => record_pixels(mut w, f, pixels.view_of()) }
+            std.sync.Shared.release(move p)
+            ReplayFeed.lend([])
+            note
+        }
+        .None => record_pixels(mut w, f, f.rgba.view_of()),
+    }
+}
+
+priv fn record_pixels(mut w: Worker, f: ReplayInput, rgba: [u8]) -> CaptureNote
     needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
     if !w.recording.contains(f.camera) || f.channels != w.config.store.audio_channels { return .Rejected }
     let result = try {
@@ -161,11 +209,11 @@ priv fn record_frame(mut w: Worker, f: ReplayInput) -> CaptureNote
         let got = try {
             let info = replay_frame_info(f, at_ns)
             if f.vmx is .Some(packet) { w.store.capture_vmx(info, packet)? }
-            else { w.store.capture(info, f.rgba.view_of(), f.audio.view_of())? }
+            else { w.store.capture(info, rgba, f.audio.view_of())? }
         } catch { error => fail LiveReplayError.Store { error } }
         if got is .Stored { .. } {
             note_rates(mut w, f)
-            if w.failing.contains(f.camera) { w.failing = w.failing.filter { c => c != f.camera } }
+            end_stop(mut w, f.camera)
         }
         if got is .Full { w.full_ns = .Some(at_ns) }
         Result<CaptureNote, LiveReplayError>.Ok(if got is .Full { .Full } else { .Stored })
@@ -360,7 +408,7 @@ priv fn check_closing(mut w: Worker) {
 priv fn source_infos(w: Worker) -> Vec<ReplaySourceInfo> {
     let out: Vec<ReplaySourceInfo> = []
     for camera in w.config.store.cameras {
-        let info = ReplaySourceInfo { camera }
+        let info = ReplaySourceInfo { camera, stopped: stop_of(w, camera) }
         for s in w.store.state.catalog.segments {
             if s.camera_id != camera { continue }
             info.segments += 1
@@ -521,7 +569,8 @@ priv fn take_turn(mut w: Worker) -> u64
             follow_disk(mut w, now)
         }
         let .Some(item) = ReplayFeed.next() else { break }
-        take_item(mut w, item, now)
+        let ready = lend_picture(w, move item)
+        take_item(mut w, ready, now)
         taken += 1
     }
     let now = std.sys.Clock.now()
@@ -574,7 +623,8 @@ priv fn stop_worker(mut w: Worker)
     let until = std.sys.Clock.now() + w.config.drain_ms * 1_000_000
     while std.sys.Clock.now() < until {
         let .Some(item) = ReplayFeed.next() else { break }
-        take_item(mut w, item, std.sys.Clock.now())
+        let ready = lend_picture(w, move item)
+        take_item(mut w, ready, std.sys.Clock.now())
     }
     ReplayFeed.abandon()
     for c in std.mem.take(mut w.captures) { ReplayFeed.finish(c.ticket, .Failed(.NotRunning)) }

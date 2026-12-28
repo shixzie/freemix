@@ -167,6 +167,25 @@ priv fn lost_folders(s: ReplayStore) -> Vec<u64> needs { std.sys.Fs } {
 
 pub fn ReplayStore.has_own_disk(s: ReplayStore, camera: freemix.replay.CameraId) -> bool { root_index(s.roots, camera.value) > 0 }
 
+/// How a camera's own folder answers when it is looked at.
+@derive(Copy, Eq, Show)
+pub enum CameraFolder {
+    Here
+    /// Gone, exchanged, or no folder any more.
+    Gone
+    /// The look did not come back in time.
+    Hangs
+}
+
+pub fn ReplayStore.camera_folder(s: ReplayStore, camera: freemix.replay.CameraId) -> CameraFolder needs { std.sys.Fs } {
+    let folder = root_index(s.roots, camera.value)
+    if folder == 0 { return .Here }
+    match (try verify_folder(s, folder)) {
+        .Ok(_) => .Here,
+        .Err(e) => if e.is_late() { .Hangs } else { .Gone },
+    }
+}
+
 /// The camera has a disk of its own, and that is gone or was exchanged.
 pub fn ReplayStore.camera_disk_lost(s: ReplayStore, camera: freemix.replay.CameraId) -> bool needs { std.sys.Fs } {
     let folder = root_index(s.roots, camera.value)

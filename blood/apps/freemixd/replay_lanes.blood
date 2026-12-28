@@ -1,0 +1,72 @@
+namespace freemixd_main
+
+// Two threads for each `--replay-camera-dir`, which make all calls on that folder. They are outside of everything that
+// holds the project: a call that never comes back keeps its thread, and must not keep the project from closing.
+
+/// So long the daemon waits at its end for a replay disk that hangs.
+priv const LANE_PATIENCE_MS: u64 = 5_000
+
+priv fn serve_beside_lanes(options: DaemonRuntimeOptions) -> u8 needs {
+    std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Poll,
+    std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots,
+    std.tasks.Tasks, freemix.av.Opus, freemix.av.Video, freemix.daemon_statistics.SpaceSys, freemix.devices.Displays,
+    freemix.devices.LinuxDeviceSys, freemix.discovery.Discovery, freemix.discovery.Responder,
+    freemix.live_effects.Effects, freemix.live_sink.RecordDesk, freemix.live_sink.Sinks, freemix.live_sink.Volume,
+    freemix.live_sink.VolumeSys, freemix.live_source.KitFeeds, freemix.live_source.ScreenFeeds,
+    freemix.live_source.Sources, freemix.presenter.Presenter, freemix.process.ProcessShutdown,
+    freemix.process.Processes, freemix.process.SpawnDirSys, freemix.web_access.WebAccess, DisplayProbe,
+    KeyFillPictures, MidiSystem, PictureRenderer, TlsRotation, Vetting, WorkerWatch,
+} {
+    let inputs = lane_inputs(options)
+    provide { freemix.live_replay.CameraLanes.Live(inputs.len()) } {
+        scope {
+            let threads = fork { hold_lanes(inputs.len() * freemix.live_replay.LANES_OF_A_FOLDER) }
+            let status = serve_media(options)
+            freemix.live_replay.CameraLanes.close()
+            leave_hanging_lanes(inputs, status)
+            if !(std.tasks.Task.join(move threads) is .Ok(true)) {
+                std.sys.Stdio.eprintln("freemixd: a replay disk worker failed")
+                status = 1
+            }
+            status
+        }
+    }
+}
+
+/// The inputs with a replay folder of their own, in the order of their lanes.
+priv fn lane_inputs(options: DaemonRuntimeOptions) -> Vec<u64> {
+    let .Some(c) = options.native else { return [] }
+    c.replay_camera_dirs.map { row => row.0 }
+}
+
+/// So many threads, each in a scope of its own. False if one of them failed.
+priv fn hold_lanes(threads: u64) -> bool needs { freemix.live_replay.CameraLanes, freemix.live_sink.VolumeSys, std.tasks.Tasks, std.sys.Fs } {
+    if threads == 0 { return true }
+    scope {
+        let one = fork { provide { freemix.live_sink.Volume.Posix } { freemix.live_replay.run_camera_lane() } }
+        let rest = hold_lanes(threads - 1)
+        std.tasks.Task.join(move one).is_ok() && rest
+    }
+}
+
+/// The show is over and its project is closed. Whatever else a call on a disk that hangs would do, nobody waits for it:
+/// after a while the process ends with the thread that made it.
+priv fn leave_hanging_lanes(inputs: Vec<u64>, status: u8)
+    needs { freemix.live_replay.CameraLanes, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let end = std.sys.Clock.now() + LANE_PATIENCE_MS * 1_000_000
+    while !freemix.live_replay.CameraLanes.hanging().is_empty() {
+        if std.sys.Clock.now() < end {
+            std.sys.Clock.sleep(std.time.millis(10))
+            continue
+        }
+        return give_up_lanes(inputs, freemix.live_replay.CameraLanes.hanging(), status)
+    }
+}
+
+priv fn give_up_lanes(inputs: Vec<u64>, folders: Vec<u64>, status: u8) needs { std.sys.Stdio, std.sys.Process } {
+    for folder in folders {
+        let input = inputs.get_cloned(folder) ?? 0
+        std.sys.Stdio.eprintln("freemixd: replay: the --replay-camera-dir of input ${input} does not answer. The project is closed, and the daemon ends without waiting for that disk")
+    }
+    std.sys.Process.exit(status)
+}

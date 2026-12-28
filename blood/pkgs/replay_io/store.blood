@@ -15,6 +15,8 @@ priv struct Media {
     marked: bool
     /// Its first mark is on the way.
     due: bool = false
+    /// A failed write could not be taken back. What it left behind the last frame has to go before an end mark comes.
+    torn: bool = false
 }
 
 priv struct Undeleted {
@@ -113,6 +115,10 @@ priv fn cut_file(path: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoErr
 
 /// Appends the end mark, or replaces it when there is one.
 priv fn write_mark(path: str, mut m: Media) -> bool needs { std.sys.Fs } {
+    if m.torn {
+        if (try cut_file(path, m.bytes)).is_err() { return false }
+        m.torn = false
+    }
     let at = if m.marked { m.bytes - BLOCK } else { m.bytes }
     let mark = encode_end_mark(EndMark { end_ns: m.end_ns, frames: m.entries.len() })
     if (try write_blocks(path, at, [std.bytes.Bytes.into_vec(move mark)], !m.marked)) is .Err(_) {
@@ -370,7 +376,7 @@ priv fn capture_media(mut s: ReplayStore, info: ReplayFrameInfo, rgba: [u8], aud
         if (try write_frame(path, offset, head, rgba, sound.view_of(), .None, mut opened)) is .Err(e) {
             s.lost += 1
             if opened {
-                let _ = try cut_file(path, offset)
+                if (try cut_file(path, offset)).is_err() { s.media[i].torn = true }
                 finish_segment(mut s, i, frame_end(media_last(s.media[i]).head))?
             }
             fail io_error("write frame", e)

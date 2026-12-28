@@ -139,6 +139,16 @@ pub struct ReplayStoreStatus {
     pub unsynced_segments: u64
 }
 
+/// The call did not come back in time.
+pub fn ReplayIoError.is_late(e: ReplayIoError) -> bool { e is .Io { kind, .. } && kind == .TimedOut }
+
+/// The file system, or this user's part of it, has no room.
+pub fn ReplayIoError.is_full(e: ReplayIoError) -> bool {
+    let .Io { kind: .Other { code }, .. } = e else { return false }
+    // ENOSPC, and EDQUOT of Linux and macOS.
+    code == 28 || code == (if std.os.target() is .MacOs { 69 } else { 122 })
+}
+
 priv fn io_error(operation: str, e: std.sys.IoError) -> ReplayIoError {
     ReplayIoError.Io { operation: operation.clone(), path: e.path.clone(), kind: e.kind }
 }

@@ -54,6 +54,8 @@ pub shareable service ReplayFeed {
     /// True for the first worker only.
     fn claim() -> bool
     fn enter(phase: ReplayPhase)
+    /// The store is open and pictures come.
+    fn running() -> bool
     fn stopping() -> bool
     fn rest(timeout_ns: u64)
     fn next() -> Option<Item>
@@ -63,6 +65,14 @@ pub shareable service ReplayFeed {
     fn captured(camera: freemix.replay.CameraId, note: CaptureNote)
     fn restarted(camera: freemix.replay.CameraId)
     fn fault(detail: str)
+    /// For the host's log, and no fault.
+    fn tell(detail: str)
+    /// The pixels of the picture that is recorded now, or none. The worker and a lane of the camera's folder read
+    /// them at the same time, so that they need no copy, and they last until both are done.
+    fn lend(move pixels: Vec<u8>)
+    fn lent_picture() -> Option<std.sync.Shared<Vec<u8>>>
+    /// For the one write of the picture itself, which has this length.
+    fn lent(len: u64) -> Option<std.sync.Shared<Vec<u8>>>
     fn publish(move view: ReplayView)
     fn publish_library(move news: LibraryNews)
     fn present(state: DeckState, move a: Option<ReplayOutput>, move b: Option<ReplayOutput>)
@@ -113,12 +123,16 @@ priv struct Inbox {
 
 priv const MAX_TOLD_FAULTS: u64 = 16
 
+priv fn tell_host(mut b: Inbox, detail: str) {
+    if b.told.len() < MAX_TOLD_FAULTS { b.told.push(detail.clone()) } else { b.untold += 1 }
+}
+
 priv fn note_fault(mut b: Inbox, detail: str) {
     b.faults += 1
     let again = b.last_fault == detail
     b.last_fault = detail.clone()
     if again { return }
-    if b.told.len() < MAX_TOLD_FAULTS { b.told.push(detail.clone()) } else { b.untold += 1 }
+    tell_host(mut b, detail)
 }
 
 priv struct Answered { ticket: u64, answer: ReplayAnswer }
@@ -245,7 +259,35 @@ priv const HELD_SAMPLES: u64 = freemix.replay_io.REPLAY_AUDIO_RATE / 2
 
 priv fn frame_bytes(f: ReplayInput) -> u64 {
     if f.vmx is .Some(packet) { return packet.wire().len() + packet.audio().len() * 4 }
-    f.rgba.len() + f.audio.len() * 4
+    f.rgba.len() + f.lent + f.audio.len() * 4
+}
+
+/// The pixels of a picture for a camera's own folder are lent, see `ReplayFeed.lend`.
+priv fn lend_picture(w: Worker, move item: Item) -> Item needs { ReplayFeed } {
+    match move item {
+        .Frame(f) => {
+            if f.vmx.is_none() && f.rgba.len() >= LENT_LEAST && w.store.has_own_disk(f.camera) {
+                f.lent = f.rgba.len()
+                ReplayFeed.lend(std.mem.take(mut f.rgba))
+            }
+            Item.Frame(move f)
+        }
+        .Action(r) => Item.Action(move r),
+    }
+}
+
+priv fn no_picture() -> std.sync.Mutex<Option<std.sync.Shared<Vec<u8>>>> { std.sync.Mutex.new<Option<std.sync.Shared<Vec<u8>>>>(.None) }
+
+priv fn forget_picture(move picture: std.sync.Mutex<Option<std.sync.Shared<Vec<u8>>>>) { drop_picture(std.sync.Mutex.into_inner(move picture)) }
+
+priv fn share_picture(picture: Option<std.sync.Shared<Vec<u8>>>) -> Option<std.sync.Shared<Vec<u8>>> {
+    if picture is .Some(p) { return .Some(std.sync.Shared.share(p)) }
+    .None
+}
+
+priv fn take_picture(mut picture: Option<std.sync.Shared<Vec<u8>>>, len: u64) -> Option<std.sync.Shared<Vec<u8>>> {
+    let fits = if picture is .Some(p) { std.sync.Shared.with(p) { x => x.len() } == len } else { false }
+    if fits { picture.take() } else { .None }
 }
 
 priv fn replay_frame_info(f: ReplayInput, at_ns: i64) -> freemix.replay_io.ReplayFrameInfo {
@@ -346,6 +388,8 @@ pub layer ReplayDesk.Live(move settings: LiveReplayConfig): ReplayDesk, ReplayFe
     let wake: std.sync.Channel<u64> = new_wake()
     let disk: std.sync.Mutex<DiskQueue> = new_disk_queue()
     let disk_wake: std.sync.Channel<u64> = new_wake()
+    let picture: std.sync.Mutex<Option<std.sync.Shared<Vec<u8>>>> = no_picture()
+    defer forget_picture(move picture)
     defer release_wake(move wake)
     defer release_wake(move disk_wake)
 
@@ -431,6 +475,8 @@ pub layer ReplayDesk.Live(move settings: LiveReplayConfig): ReplayDesk, ReplayFe
 
     fn enter(phase: ReplayPhase) { inbox.with { mut b => { b.phase = phase } } }
 
+    fn running() -> bool { inbox.with { b => b.phase == .Running } }
+
     fn stopping() -> bool { inbox.with { b => !b.open } }
 
     fn rest(timeout_ns: u64) { let _ = wake.recv_timeout(timeout_ns) }
@@ -477,6 +523,17 @@ pub layer ReplayDesk.Live(move settings: LiveReplayConfig): ReplayDesk, ReplayFe
     fn fault(detail: str) {
         inbox.with { mut b => note_fault(mut b, detail) }
     }
+
+    fn tell(detail: str) { inbox.with { mut b => tell_host(mut b, detail) } }
+
+    fn lend(move pixels: Vec<u8>) {
+        let next: Option<std.sync.Shared<Vec<u8>>> = if pixels.is_empty() { .None } else { .Some(std.sync.Shared.new(move pixels)) }
+        drop_picture(picture.with { mut p => std.mem.replace(mut p, move next) })
+    }
+
+    fn lent_picture() -> Option<std.sync.Shared<Vec<u8>>> { picture.with { mut p => share_picture(p) } }
+
+    fn lent(len: u64) -> Option<std.sync.Shared<Vec<u8>>> { picture.with { mut p => take_picture(mut p, len) } }
 
     fn publish(move view: ReplayView) { reports.with { mut r => { r.view = move view } } }
 
