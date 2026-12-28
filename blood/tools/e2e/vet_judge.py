@@ -115,7 +115,16 @@ def opening():
         with open(note, "w") as f: f.write("%s-%s" % (MARK, word))
         before = tree(show)
         for turn in range(3 if word == "trap" else 1):
-            d = Daemon(show)
+            began = time.monotonic()
+            try: d = Daemon(show)
+            except RuntimeError as e:
+                # The child gets 20 s of processor time and 30 s on the clock. On a full machine the clock runs out first, which
+                # says nothing about the project: then there is no stand-in, and the daemon ends.
+                check(word == "slow" and "the project was not opened: the checker did not get enough processor time" in str(e), "opening/%s: %s" % (word, e))
+                check(tree(show) == before, "opening/%s: the project is as it was" % word)
+                print("   the machine was too busy for the check of 20 s, and the daemon said so")
+                times.setdefault(word, []).append(time.monotonic() - began)
+                continue
             s = runs(d, "opening/" + word)
             times.setdefault(word, []).append(d.ready)
             check(s["show_name"] == "NOT OPENED: show.freemix", "opening/%s: the desks are told: %s" % (word, s["show_name"]))
@@ -612,7 +621,10 @@ def commands():
     run[0] = False
     looker.join()
     busy = [a for a in answers if a[1] == "checker_busy"]
-    slow = [a for a in answers if a[1] == "checker_too_slow"]
+    # Whichever limit came first: 5 s of processor time, or 10 s on the clock.
+    slow = [a for a in answers if a[1] in ("checker_too_slow", "checker_starved")]
+    check(all(a[3] == (a[1] == "checker_starved") for a in slow), "only one that was starved is worth another try: %s" % slow)
+    print("   used up their processor time: %d; did not get it: %d" % (sum(a[1] == "checker_too_slow" for a in slow), sum(a[1] == "checker_starved" for a in slow)))
     check(len(busy) == 12 and len(slow) == 8 and all(a[3] for a in busy), "eight are tried and twelve told to come again: %s" % [a[1] for a in answers])
     check(0 < most[0] <= 2 and counts(d)["most_at_once"] <= 2, "never more than two children: %d seen" % most[0])
     check(now() == base, "none of them changed the show")
@@ -626,12 +638,19 @@ def commands():
     until = time.monotonic() + 5
     while not child and time.monotonic() < until: child = subprocess.run("pgrep -P %d -f try-input" % d.child.pid, shell=True, capture_output=True, text=True).stdout.split()[:1]
     check(bool(child), "a child was there to freeze")
+    # As the kernel tells it. The child asks for it before it reads anything.
+    def nice(pid):
+        try:
+            with open("/proc/%s/stat" % pid) as f: return int(f.read().rsplit(")", 1)[1].split()[16])
+        except (OSError, IndexError): return None
+    while child and nice(child[0]) != 19 and time.monotonic() < until: time.sleep(0.005)
+    check(bool(child) and nice(child[0]) == 19 and nice(d.child.pid) == nice(os.getpid()), "the checker steps back behind the show: nice %s, the daemon %s" % (nice(child[0]) if child else None, nice(d.child.pid)))
     began = time.monotonic()
     if child: os.kill(int(child[0]), signal.SIGSTOP)
     answer = c.end(name, 60)
     took = time.monotonic() - began
     median, worst, held = watch.stop("a frozen checker")
-    check(answer[1] == "checker_too_slow" and now() == base, "a frozen checker: refused at its deadline: %s" % (answer,))
+    check(answer[1] == "checker_starved" and answer[3] and now() == base, "a frozen checker: refused at its deadline, and the file is not blamed: %s" % (answer,))
     print("   refused after %.1f s; answers of the show's loop: median %.1f ms, worst %.1f ms; longest time without a new frame %.0f ms" % (took, median, worst, held))
 
     print("== fifty checks against an idle show")

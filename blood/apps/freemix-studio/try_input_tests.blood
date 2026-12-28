@@ -17,7 +17,7 @@ test "foreign files: the launcher refuses a project that the checker failed on, 
         let tasks: Vec<freemix.studio.LauncherTask> = [freemix.studio.LauncherTask.Open { project: "/s/a.freemix" }, .SaveAs { project: "/s/a.freemix", destination: "/s/b.freemix", name: .None },
             .NewFromTemplate { template: "/s/a.freemix", destination: "/s/b.freemix", name: .None }].to_vec()
         for task in tasks {
-            for fault in [freemix.vetting.VetFault.Crashed, .NoChecker] {
+            for fault in [freemix.vetting.VetFault.Crashed, .Starved, .NoChecker] {
                 provide { TrialBad(fault) } {
                     match (try project_trusted(task)) {
                         .Err(why) => assert why.message == fault.message() && why.clean && (why.kind == .Refused) == (fault == .Crashed)
@@ -57,5 +57,5 @@ test "foreign files: every word has a reader, and the refusal is in both languag
         }
         assert trial_unit("").is_empty()
     }
-    for fault in [freemix.vetting.VetFault.Crashed, .TooSlow, .Busy, .NoChecker] { assert trial_words(fault).split(" / ").len() == 2 }
+    for fault in [freemix.vetting.VetFault.Crashed, .TooSlow, .Starved, .Busy, .NoChecker] { assert trial_words(fault).split(" / ").len() == 2 }
 }

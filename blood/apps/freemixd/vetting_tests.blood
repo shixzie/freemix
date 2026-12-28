@@ -56,10 +56,19 @@ test "vetting: a child past its deadline is ended, and is tried again the next t
         let program = vt_checker(place)?
         provide { Vetting.Live(freemix.vetting.VetLaunch { program, deadline_ms: .Some(300) }) } {
         let before = std.sys.Clock.now()
-        assert vt_check("slow") == .Some(.TooSlow) && vt_check("slow") == .Some(.TooSlow)
+        // It slept, so it has used next to no processor time: the machine is blamed, not the file.
+        assert vt_check("slow") == .Some(.Starved) && vt_check("slow") == .Some(.Starved)
         assert std.sys.Clock.now() - before < 5_000_000_000 && Vetting.counts().tried == 2
     }
     }
+}
+
+test "vetting: every kind has more time on the clock than on the processor, so a slow file is told from a busy machine" {
+    for kind in VET_KINDS {
+        let whole = kind == .Project || kind == .Checkpoint || kind == .Font
+        assert freemix.vetting.vet_processor_seconds(whole, kind == .Feed) * 1000 < vet_deadline_ms(kind)
+    }
+    assert freemix.vetting.VetFault.Starved.passes_later() && freemix.vetting.VetFault.Starved.code() == "checker_starved" && !freemix.vetting.VetFault.TooSlow.passes_later()
 }
 
 test "vetting: without a checker nothing is trusted, and nothing is remembered" {
@@ -194,7 +203,7 @@ test "vetting: a project that fails the checker is left alone, and a stand-in ru
             assert (try choose_project(options)).is_err()
         }
         // Trouble of the checker's own is no verdict on the project.
-        provide { VtJudge(["Trapping Show"], .NoChecker) } { assert (try choose_project(options)).is_err() }
+        for fault in [freemix.vetting.VetFault.NoChecker, .Starved] { provide { VtJudge(["Trapping Show"], fault) } { assert (try choose_project(options)).is_err() } }
         provide { VtJudge([], .Crashed) } { assert choose_project(options)?.bundle == "show.freemix" }
     }
 }

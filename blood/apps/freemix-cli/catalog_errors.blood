@@ -1427,6 +1427,8 @@ priv fn cli_error_phrases() -> Vec<(str, str)> {
             "este archivo hizo fallar el comprobador; no se cargó"),
         ("this file took the checker too long; it was not loaded",
             "el comprobador tardó demasiado con este archivo; no se cargó"),
+        ("the checker did not get enough processor time, so the file was not loaded; try again",
+            "el comprobador no tuvo suficiente tiempo de procesador, así que el archivo no se cargó; inténtalo otra vez"),
         ("too many files are being checked; try again shortly",
             "se están comprobando demasiados archivos; repite en un momento"),
         ("the checker could not be started; the file was not loaded",

@@ -14,8 +14,11 @@ pub const VET_SELFTEST: str = "FREEMIX_VET_SELFTEST"
 pub enum VetFault {
     /// The child ended in any other way than by itself with status 0.
     Crashed
-    /// It ran out of processor time or was still busy at the deadline.
+    /// It used up its processor time.
     TooSlow
+    /// It was still at work at the deadline and had not used up its processor time, which is always less than the deadline.
+    /// So other work kept it from the processor, and that says nothing about the file.
+    Starved
     /// Too many others wait. Nothing was tried.
     Busy
     /// The child could not be started or fed. Nothing was tried.
@@ -28,6 +31,7 @@ pub fn VetFault.message(fault: VetFault) -> str {
     match fault {
         .Crashed => "this file made the checker fail; it was not loaded",
         .TooSlow => "this file took the checker too long; it was not loaded",
+        .Starved => "the checker did not get enough processor time, so the file was not loaded; try again",
         .Busy => "too many files are being checked; try again shortly",
         .NoChecker => "the checker could not be started; the file was not loaded",
         .Unreadable => "the project could not be read; it was not loaded",
@@ -36,13 +40,13 @@ pub fn VetFault.message(fault: VetFault) -> str {
 
 pub fn VetFault.code(fault: VetFault) -> str {
     match fault {
-        .Crashed => "checker_failed", .TooSlow => "checker_too_slow", .Busy => "checker_busy", .NoChecker => "checker_missing",
+        .Crashed => "checker_failed", .TooSlow => "checker_too_slow", .Starved => "checker_starved", .Busy => "checker_busy", .NoChecker => "checker_missing",
         .Unreadable => "project_unreadable",
     }
 }
 
 /// Whether the same bytes may pass another time.
-pub fn VetFault.passes_later(fault: VetFault) -> bool { fault is .Busy | .NoChecker | .Unreadable }
+pub fn VetFault.passes_later(fault: VetFault) -> bool { fault is .Starved | .Busy | .NoChecker | .Unreadable }
 
 /// What a child did with its input. `walked` counts what the format is made of, such as slides, so that a whole file can
 /// be told from one that was given up early.
@@ -125,7 +129,7 @@ pub fn vet_child(launch: VetLaunch, word: str, bytes: [u8], limit_ms: u64) -> Re
         }
         let status = freemix.process.Processes.poll_once(id) catch { _ => return vet_stop(id, .NoChecker) }
         if status.phase is .Exited { exit } { return vet_ended(id, exit, bytes.len()) }
-        if std.sys.Clock.now() >= end { return vet_stop(id, .TooSlow) }
+        if std.sys.Clock.now() >= end { return vet_stop(id, .Starved) }
         // Its standard error closes when it ends, which wakes this at once; the short sleep covers the
         // moment between that and the status.
         let ready = freemix.process.Processes.wait(id, open, 50) catch { _ => freemix.process.ProcReady {} }

@@ -5,6 +5,15 @@ CLI, PROBE, WORK, MARK = os.environ["FM_BIN"] + "/freemix-cli", os.environ["FM_B
 # The notes of a run belong to it alone, whatever the caller has set.
 os.environ["XDG_STATE_HOME"] = WORK + "/.local/state"
 CRASHED, SLOW = "this file made the checker fail; it was not loaded", "this file took the checker too long; it was not loaded"
+# On a full machine the deadline comes before the child has used up its processor time. Then the file is not to blame.
+STARVED = "the checker did not get enough processor time, so the file was not loaded; try again"
+
+
+def told(says, text):
+    """Whether a refusal says it, in the words of the command line or with the capital letter of Studio."""
+    return any(one in text or one[0].upper() + one[1:] in text for one in ((says, STARVED) if says == SLOW else (says,)))
+
+
 faults = []
 
 
@@ -174,18 +183,18 @@ def crashes(samples):
                 kept = before == (tree(target), tree(path) if os.path.isdir(path) else open(path, "rb").read())
                 # A language that cannot be used is left out, with a warning; the command itself goes on.
                 wanted = (0,) if word == "catalogue" else (1, 2)
-                check(code in wanted and says in err, "%s %s, %s: status %d, %r" % (word, end, call[1:3], code, (out + err)[-300:]))
+                check(code in wanted and told(says, err), "%s %s, %s: status %d, %r" % (word, end, call[1:3], code, (out + err)[-300:]))
                 check(kept, "%s %s, %s: something changed" % (word, end, call[1:3]))
                 if call is calls[0]: print("   cli    %-10s %s: status %d after %.2f s: %s" % (word, end, code, took, err.strip().split("\n")[-1 if word != "catalogue" else 0][:110]))
             plain = run(calls[0])
-            check(says not in plain[2] and plain[0] >= 0, "%s: without the variable it is an ordinary file: %s" % (word, plain[2][-200:]))
+            check(not told(says, plain[2]) and plain[0] >= 0, "%s: without the variable it is an ordinary file: %s" % (word, plain[2][-200:]))
     for word in STUDIO_WORDS:
         for end, says in (("trap", CRASHED), ("slow", SLOW)):
             path = {"project": WORK + "/foreign-%s.freemix" % end, "catalogue": WORK + "/words-" + end}.get(word) or write("studio-%s.%s" % (end, word), marked(word, samples[word][0], end))
             before = tree(path) if os.path.isdir(path) else open(path, "rb").read()
             code, out, err = run([PROBE, "opens", word, path], marked=True)
             text = out + err
-            check(code == 0 and "opened" not in out and (says in text or says[0].upper() + says[1:] in text), "studio %s %s: status %d, %r" % (word, end, code, text[-300:]))
+            check(code == 0 and "opened" not in out and told(says, text), "studio %s %s: status %d, %r" % (word, end, code, text[-300:]))
             check(before == (tree(path) if os.path.isdir(path) else open(path, "rb").read()), "studio %s %s: something changed" % (word, end))
             print("   studio %-10s %s: %s" % (word, end, (err if word == "catalogue" else out).strip().split("\n")[0][:110]))
         if word in ("project", "catalogue", "keys", "settings", "surface"): continue

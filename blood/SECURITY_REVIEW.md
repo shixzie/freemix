@@ -157,7 +157,9 @@ The last column counts what the test names state. The seeds are fixed: a run rep
 These are read first in a child, `freemixd try-input` (`apps/freemixd/vetting*.blood`): projects, title edits and
 templates, M3U playlists, LUTs, PDF, PPTX, ODP, fonts, pictures, Wasm modules, scripts, language files, and the
 workbooks, databases, XML, HTML and RSS of feeds. The child has an empty environment, no core file, 5 s of processor time
-(20 s for a project), 3 GiB of memory (6 GiB) and cannot open a file or socket. If it dies, the file is refused. If it
+(20 s for a project, 2 s for a feed), 3 GiB of memory (6 GiB) and cannot open a file or socket. It runs at nice 19, so that a
+show goes first. If it dies or uses up its time, the file is refused. If the deadline on the clock comes first (10 s; 30 s; 3 s),
+the machine was too busy: the file is not loaded, and the refusal says so and may be tried again (`checker_starved`). If it
 lives, **the daemon parses the same bytes again in its own process.** Questions for the reviewer: is there a way in that
 skips the child, and can the two readings differ?
 
