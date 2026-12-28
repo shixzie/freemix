@@ -223,7 +223,7 @@ pub fn apply_engine_command(
     payload: str,
     retry: Option<str> = .None,
     fingerprint: Option<str> = .None,
-) -> CliSession needs { std.sys.Fs } fails { CliFailure } {
+) -> CliSession needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     let base_revision = session.revision
     if session.head_sequence == 0xffffffffffffffffu64 || base_revision == 0xffffffffffffffffu64 {
         fail CliFailure.domain("journal sequence or revision exhausted")
@@ -386,6 +386,7 @@ pub fn apply_engine_command(
                     } catch {
                         e => fail CliFailure.domain("revision ${new_revision} committed in the journal; manifest save failed: ${e.message()}")
                     }
+                    freemix.vetting.vet_wrote(path)
                     try {
                         let _ = freemix.engine.commit(mut authority, prepared)?
                     } catch {
@@ -419,6 +420,7 @@ pub fn apply_engine_command(
                     } catch {
                         e => fail CliFailure.domain(freemix.persistence.PersistenceError.message(e))
                     }
+                    freemix.vetting.vet_wrote(path)
                     prepared.abort()
                     fail CliFailure.domain("${code}: ${message}")
                 }

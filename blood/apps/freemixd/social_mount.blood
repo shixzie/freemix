@@ -31,7 +31,7 @@ priv fn serve_social(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 ne
         }
     }
     provide { SocialDesk.Live(launch) } { provide { SocialDeskWhen(on) } {
-        let stored: Vec<str> = if on { resume_social(options.bundle, launch) } else { [] }
+        let stored: Option<Vec<str>> = if on { resume_social(options.bundle, launch) } else { .None }
         if on { SocialDesk.open((wall / 1_000_000).to_u64(), social_ms()) }
         scope {
             let poll_a = fork { watch_social(launch, 0) }
@@ -95,7 +95,7 @@ priv fn social_table(rows: [freemix.social.DeskRow]) -> freemix.data.DataTable {
 }
 
 /// Ends last: it saves once more after the desk has closed.
-priv fn keep_social(root: str, stored: Vec<str>, on: bool) needs { WorkerWatch, SocialDesk, DataFeeds, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn keep_social(root: str, stored: Option<Vec<str>>, on: bool) needs { WorkerWatch, SocialDesk, DataFeeds, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if !on { return }
     defer WorkerWatch.left(.Social)
     social_store_lane(root, stored)
