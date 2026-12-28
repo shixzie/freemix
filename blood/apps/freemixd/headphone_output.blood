@@ -97,6 +97,9 @@ priv struct HeadphoneOutput {
     /// too, so that the delay stays when one is set on air.
     ceiling: Option<i64> = .None
     limiter: freemix.true_peak.OutputPairs
+    /// Left and right of the last block as the device gets it, after the limiter and the cut. Empty while nothing
+    /// is played, and always for numbered channels.
+    heard: Vec<freemix.protocol.AudioMeterChannel> = []
     /// The PulseAudio sink. None is CoreAudio.
     sink: Option<str> = .None
     /// To the left and right of the sink, not to numbered channels.
@@ -233,12 +236,14 @@ priv fn limit_output(mut o: HeadphoneOutput, millidb: Option<i64>) {
 /// that cannot be played now is dropped, so a recovered device starts live.
 priv fn push_headphones(mut o: HeadphoneOutput, block: [f32]) {
     let n = block.len() / o.channels
+    o.heard.clear()
     if o.stage != .Playing || block.len() % o.channels != 0 || n == 0 || n > OUTPUT_MOST { return }
     o.given += 1
     o.limiter.process(block, mut o.blocks)
     for c in 0..o.channels {
         // Without a ceiling the limiter lets everything pass.
         for f in 0..n { o.blocks[c][f] = ear_sample(o.blocks[c][f]) }
+        if o.stereo { o.heard.push(meter_plane(o.blocks[c][0..n])) }
         let _ = o.queues[c].push_block(o.blocks[c][0..n])
     }
 }

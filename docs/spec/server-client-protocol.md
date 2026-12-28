@@ -5655,6 +5655,12 @@ implementation). Each part adds its sentence here when it lands.
   without a row for them cuts what is over full scale, as before. The sound to
   both devices is 73 samples later than in 2.200, with a ceiling or without, and
   `in_flight_frames` of the media status counts them.
+- `monitor` of `audio_meters` is the sound that the headphones play: after their
+  ceiling or, without one, after the cut at full scale. A mix 6 dB over full
+  scale under a ceiling of -1 dBTP reads about -1 dB. Master and the inputs are
+  metered before every ceiling, because each recording and stream has its own.
+  While the headphones do not play, and without them, `monitor` is the level of
+  the bus, which can exceed unity.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

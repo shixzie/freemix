@@ -12,8 +12,8 @@ priv fn hct_output(channels: u64, ceiling: Option<i64>) -> HeadphoneOutput needs
     move o
 }
 
-/// 1 kHz, so 48 samples are one wave; `turn` moves the peaks between the samples.
-priv fn hct_tone(i: u64, level: f64, turn: f64 = 0.0) -> f32 { (level * std.f64.sin(std.f64.TAU * i.to_f64() / 48.0 + turn)).to_f32() }
+/// One wave in `wave` samples, 1 kHz unless told; `turn` moves the peaks between the samples.
+priv fn hct_tone(i: u64, level: f64, turn: f64 = 0.0, wave: f64 = 48.0) -> f32 { (level * std.f64.sin(std.f64.TAU * i.to_f64() / wave + turn)).to_f32() }
 
 /// Pushes `x` in blocks of 1920 frames. Each channel as the queues got it.
 priv fn hct_push(mut o: HeadphoneOutput, x: [f32]) -> Vec<Vec<f32>> {
@@ -74,6 +74,24 @@ test "headphone output: a sine of +6 dBFS keeps its shape under a ceiling and is
         }
         let cut = hct_output(2, .None)?
         assert hct_flat(hct_push(mut cut, x)[0]) > 8
+    }
+}
+
+test "headphone output: a peak between the samples is held, though no sample is over the ceiling" {
+    provide { std.sys.MemFs } {
+        // 12 kHz. Each sample is 3 dB under the peak beside it, which is 1.2 dB over full scale.
+        let x: Vec<f32> = []
+        for i in 0..9_600u64 {
+            let v = hct_tone(i, 1.15, std.f64.PI / 4.0, 4.0)
+            assert std.f32.abs(v) < 0.8913
+            x.push(v)
+            x.push(v)
+        }
+        let o = hct_output(2, .Some(-1_000))?
+        for side in hct_push(mut o, x) {
+            let peak = hct_peak_db(side[1_000..])
+            assert peak <= -0.9 && peak > -1.3
+        }
     }
 }
 
@@ -180,40 +198,58 @@ test "headphone output: after an unplug and a return nothing of the old sound is
     }
 }
 
-test "headphone output: a loud mix reaches the limiter uncut, and the show's ceiling counts at once" {
+/// One tick of the daemon with a tone of +6 dBFS on the first input. The left side as the device gets it.
+priv fn hct_tick(mut live: MediaState, mut show: freemix.engine.ShowState, project: freemix.model.Project) -> Vec<f32>
+    needs { freemix.process.Processes } {
+    show.current_frame += 1
+    sync_headphones(mut live, project, show.frame_rate)
+    follow_monitor(mut live, show)
+    let samples: Vec<f32> = []
+    for i in 0..1600u64 { for _ in 0..2u64 { samples.push(hct_tone((show.current_frame - 1) * 1600 + i, 1.995, 0.7)) } }
+    advance_media(mut live, show, project, [freemix.live_audio.SourceBlock { input: show.inputs[0].id, samples: move samples }])
+    if live.headphone_output is .Some(out) { out.blocks[0][0..1600].to_vec() } else { [] }
+}
+
+/// The left peak of the Monitor meter in this tick, and what is said of the device.
+priv fn hct_meter(live: MediaState, show: freemix.engine.ShowState) -> (u32, freemix.protocol.AudioMonitorOutputState) {
+    let .Some(m) = audio_sample(meter_server(), show, live) else { assert false; return (0, .Off) }
+    let .Some(monitor) = m.monitor else { assert false; return (0, .Off) }
+    assert monitor.solo && monitor.channels.len() == 2 && m.master[0].peak_millionths < 210_000
+    (monitor.channels[0].peak_millionths, monitor.output)
+}
+
+test "headphone output: a loud cue reaches the limiter uncut, and Monitor shows what is played" {
     provide { std.sys.MemFs, std.sys.Env.Empty, SpeakerPipes } {
         let project = default_demo_project()?
         let show = freemix.engine.from_project(project)?
+        // Master has the input 20 dB lower. The cue is heard before that fader.
+        show.inputs[0].strip.gain_millidb = -20_000
+        show.monitor = freemix.engine.MonitorDesk { cues: [freemix.engine.MonitorCue { input: show.inputs[0].id, generation: show.inputs[0].generation }] }
+        show.output_ceilings = [freemix.model.OutputCeiling { kind: .Headphones, millidb: .Some(-3_000) }].to_vec()
         let live = new_media()
         let o = speaker_output()?
-        let _ = speaker_playing(mut o, 0)
+        let id = speaker_playing(mut o, 0)
         install_headphones(mut live, project, HeadphoneGrant { device: .Some(HEADSET) }, move o)?
-        show.output_ceilings = [freemix.model.OutputCeiling { kind: .Headphones, millidb: .Some(-3_000) }].to_vec()
-        let input = show.inputs[0].id
         let heard: Vec<f32> = []
-        let at = 0u64
-        let uncut: f32 = 0.0
-        for i in 1..=60u64 {
-            show.current_frame = i
-            sync_headphones(mut live, project, show.frame_rate)
-            follow_monitor(mut live, show)
-            // A cue is heard before the fader, whatever the show has on air.
-            if i == 1 { live.listeners[0].cue(show, input)? }
-            let samples: Vec<f32> = []
-            for _ in 0..1600u64 {
-                samples.push(hct_tone(at, 1.995, 0.7))
-                samples.push(hct_tone(at, 1.995, 0.7))
-                at += 1
-            }
-            advance_media(mut live, show, project, [freemix.live_audio.SourceBlock { input, samples: move samples }])
-            assert live.meters.error.is_none() && live.listeners[0].block().len() == 3200
-            if i <= 40 { continue }
-            uncut = std.num.max<f32>(uncut, freemix.live_audio.stereo_peaks(live.listeners[0].block()).left)
-            let .Some(out) = live.headphone_output else { return assert false }
-            assert out.ceiling == .Some(-3_000)
-            for v in out.blocks[0][0..1600] { heard.push(v) }
+        for i in 0..60u64 {
+            let left = hct_tick(mut live, mut show, project)
+            if i < 40 { continue }
+            assert live.listeners[0].cueing() && freemix.live_audio.stereo_peaks(live.listeners[0].block()).left > 1.9
+            for v in left { heard.push(v) }
+            let (peak, output) = hct_meter(live, show)
+            assert output == .Playing && peak < 708_000 && peak > 680_000
         }
-        assert uncut > 1.9 && hct_peak_db(heard) <= -2.9 && hct_peak_db(heard) > -3.3 && hct_flat(heard) <= 2
+        assert hct_peak_db(heard) <= -2.9 && hct_peak_db(heard) > -3.3 && hct_flat(heard) <= 2
+        // Without a ceiling the device cuts at full scale, and the meter shows just that.
+        show.output_ceilings = []
+        for _ in 0..40 { let _ = hct_tick(mut live, mut show, project) }
+        assert hct_meter(live, show) == (1_000_000, .Playing)
+        // A device that is gone plays nothing: the meter goes on with the bus, and says so.
+        SpeakerRoom.end(id)
+        service_headphones(mut live, 1005)
+        let _ = hct_tick(mut live, mut show, project)
+        let (bus, state) = hct_meter(live, show)
+        assert bus > 1_900_000 && state == .Failed
         assert close_headphones(mut live)
     }
 }
