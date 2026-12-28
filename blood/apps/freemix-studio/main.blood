@@ -141,51 +141,62 @@ priv fn run_supervised(opts: StudioCliOptions, project: str) -> u8
     let plan = match move opened {
         .Ok(.Some(plan)) => plan,
         .Ok(.None) => return 1u8,
-        .Err(error) => return refuse(error.message),
+        .Err(error) => {
+            let code = refuse(error.message)
+            tell_launch_failed(opts, error.message)
+            return code
+        }
     }
     let (code, failed) = run_planned(opts, plan)
-    // Whoever started a window from Finder never sees standard error.
-    if failed is .Some(why) && rejoin_asker(opts, std.sys.Stdio.is_tty(0)) == .Alert { launch_failed_alert(why, guidance_start(opts.language).language) }
+    if failed is .Some(why) { tell_launch_failed(opts, why) }
     code
 }
 
-/// The exit code, and why no daemon became ready if none did.
+/// Whoever started a window from Finder never sees standard error.
+priv fn tell_launch_failed(opts: StudioCliOptions, why: str) needs { std.sys.Host, OutputKit, StudioWords, RejoinAlertKit } {
+    if rejoin_asker(opts, std.sys.Stdio.is_tty(0)) == .Alert { launch_failed_alert(why, guidance_start(opts.language).language) }
+}
+
+/// The exit code, and why neither window nor prompt opened if none did.
 priv fn run_planned(opts: StudioCliOptions, plan: LaunchPlan) -> (u8, Option<str>)
     needs { freemix.vetting.FileTrial, DaemonDoor, std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, std.os.Libc, OutputKit, StudioWords, ProjectPanelKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks, freemix.process.Processes } {
-    let control = plan.target() catch { error => return (refuse(error.message), .None) }
-    let deck = plan.deck() catch { error => return (refuse(error.message), .None) }
+    let control = plan.target() catch { error => return (refuse(error.message), .Some(error.message.clone())) }
+    let deck = plan.deck() catch { error => return (refuse(error.message), .Some(error.message.clone())) }
     // Only a supervised launch pairs the HTTP monitor and control socket.
     // Use the operator key even when the devices panel also has admin access.
     let graphics: Option<DeckTarget> = if opts.window && opts.snapshot.is_none() {
-        .Some(DeckTarget.open("127.0.0.1:${plan.control_port}", plan.operator_key()) catch { error => return (refuse(error.message), .None) })
+        .Some(DeckTarget.open("127.0.0.1:${plan.control_port}", plan.operator_key()) catch { error => return (refuse(error.message), .Some(error.message.clone())) })
     } else { .None }
     // Before `scope` starts a thread: see `hold_launch_signals`.
     let held = hold_launch_signals() catch {
         _ => {
             std.sys.Stdio.eprintln("freemix-studio: signals are unavailable")
-            return (1u8, .None)
+            return (1u8, .Some("signals are unavailable"))
         }
     }
     defer { std.sys.Signals.close(move held) ?? () }
     let stop = std.sync.Channel.new<bool>(1)
     let reports = std.sync.Channel.new<LaunchReport>(4)
+    let stage = std.sync.Mutex.new(LaunchStage.Waiting)
+    defer { let _ = std.sync.Mutex.into_inner(move stage) }
     let ended = scope {
         let child = fork {
             let outcome = supervise_launch(plan, stop, reports)
             // The window or prompt may be waiting for input. The daemon has stopped.
-            // Before the first readiness there is neither, and the report still has to be read.
-            if !stop.is_closed() && !(outcome is .NeverReady | .Unsupervised) { std.sys.Process.exit(1) }
+            // Without one the main thread still has to tell why.
+            let opened = stage.with { mut s => stage_over(mut s) }
+            if opened && !stop.is_closed() { std.sys.Process.exit(1) }
             outcome
         }
         let first = reports.recv() catch { _ => LaunchReport.Failed("supervision ended") }
         let result = 1u8
-        if first is .Ready {
+        let failed = stage.with { mut s => stage_first(mut s, first) }
+        if first is .Ready && failed.is_none() {
             let session = opts.clone()
             session.url = "http://127.0.0.1:${plan.http_port}"
             session.token = .Some(plan.operator_key())
             result = run_modes(session, .Some(control.clone()), .Some(control), .Some(deck), graphics)
         }
-        let failed: Option<str> = if first is .Failed(why) { .Some(why.clone()) } else { .None }
         stop.close()
         let code = match std.tasks.Task.join(move child) {
             .Ok(outcome) => outcome.exit_code(result),

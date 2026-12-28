@@ -203,6 +203,8 @@ priv fn joined_ending(last: Option<(str, str)>, instance: str) -> LaunchOutcome 
     .Unclean { exit: .Unknown }
 }
 
+priv const JOINED_SILENT: str = "the running freemixd was joined, but its control address does not answer; the show was left running"
+
 /// Watches a joined daemon as `supervise_child` watches its own. If it dies,
 /// the project is free again and the ordinary supervision starts another with
 /// the same addresses and keys, so open windows reconnect.
@@ -226,7 +228,7 @@ priv fn supervise_joined(plan: LaunchPlan, instance: str, stop: std.sync.Channel
             LaunchHost.say("freemixd ended")
             if !join_wait(plan.bundle) {
                 LaunchHost.say("the project is still held, so no other daemon was started")
-                if !announced { let _ = reports.try_send(.Failed("the daemon ended while Studio joined it")) }
+                if !announced { let _ = reports.try_send(.Failed("the running freemixd ended while Studio joined it, but its project is still held, so no other was started")) }
                 return .Stranded
             }
             return supervise_child(plan, stop, reports)
@@ -240,7 +242,8 @@ priv fn supervise_joined(plan: LaunchPlan, instance: str, stop: std.sync.Channel
             // The show runs on. Only this Studio gives up.
             LaunchHost.end_probe()
             DaemonDoor.leave()
-            let _ = reports.try_send(.Failed("the daemon was joined but its control address does not answer; the show was left running"))
+            LaunchHost.say(JOINED_SILENT)
+            let _ = reports.try_send(.Failed(JOINED_SILENT))
             return .Stranded
         }
     }

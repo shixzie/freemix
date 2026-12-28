@@ -3,8 +3,22 @@ namespace freemix_studio_main
 // The whole supervision loop against a scripted child. Time passes only in
 // `rest`; there is no process, file, socket or signal.
 
+/// What the children write: one line about a shutdown, or the lines of a real `freemixd` that ends in this way.
+@derive(Copy)
+priv enum SstWords { Shutdown, Usage, Opened, FirstRefuses }
+
+priv fn sst_words(words: SstWords, id: u64) -> str {
+    match words {
+        .Shutdown => "media shutdown failed for ${SST_ADMIN}\n",
+        .Usage => "freemixd: unknown option `--rejoin`\nrun `freemixd help` for usage\n",
+        .Opened => "freemixd: loaded existing bundle `/s/a.freemix` (schema 119)\n",
+        .FirstRefuses => if id == 1 { "freemixd: bundle error: the disk is full\n" } else { "" },
+    }
+}
+
 @derive(Copy)
 priv struct SstScript {
+    words: SstWords = .Shutdown
     /// How a child ends after it was asked to stop. None: it never does.
     on_stop: Option<freemix.process.ProcExit> = .Some(.Code { code: 0 })
     /// The first `crashes` children end by themselves, with `crash`.
@@ -133,7 +147,7 @@ priv layer SstWorld(script: SstScript, door: std.sync.Channel<bool>): LaunchHost
     fn stderr(id: u64) -> freemix.process.StderrTail fails { freemix.process.ProcError } {
         let gone = world.with { w => w.children[id - 1].gone }
         if gone { fail freemix.process.ProcError.UnknownChild { id } }
-        sst_tail("media shutdown failed for ${SST_ADMIN}\n", 0)
+        sst_tail(sst_words(script.words, id), 0)
     }
     fn write(_id: u64, _port: freemix.process.ProcPort, _bytes: [u8]) -> freemix.process.Transfer
         fails { freemix.process.ProcError } { fail freemix.process.ProcError.WrongPort }
@@ -260,7 +274,7 @@ test "supervisor stop: after the restart limit the window's exit code is not kep
     assert r.outcome == .GaveUp && r.outcome.exit_code(0) == 1 && r.seen.alive() == 0 && r.seen.stops == 0
     assert r.reports == [LaunchReport.Ready].to_vec()
     let never = sst_run(SstScript { crashes: 1_000, ready: false })
-    assert never.outcome == .NeverReady && never.seen.alive() == 0
+    assert never.outcome == .GaveUp && never.seen.alive() == 0
     assert never.reports.len() == 1 && never.reports[0] is .Failed(_)
 }
 

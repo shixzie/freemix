@@ -1,17 +1,74 @@
 namespace freemix_studio_main
 
-test "launch failed: the report of a daemon that never became ready holds its last words, without keys" {
-    let never = sst_run(SstScript { crashes: 1_000, ready: false })
-    assert never.outcome == .NeverReady && never.outcome.exit_code(0) == 1 && never.reports.len() == 1
-    let .Failed(why) = never.reports[0] else { return assert false }
-    assert why.ends_with("\nmedia shutdown failed for [key]") && !why.contains(SST_ADMIN)
-    assert launch_failed_text(why) == "media shutdown failed for [key]"
+/// What the operator reads when the first report of this run came, with the supervision over already.
+priv fn lft_alert(run: SstRun) -> str {
+    let stage = LaunchStage.Waiting
+    assert !stage_over(mut stage) && run.reports.len() == 1
+    match stage_first(mut stage, run.reports[0]) { .Some(why) => launch_failed_text(why), .None => "" }
 }
 
-test "launch failed: the alert gives the daemon's reason, or what the supervision knows" {
+test "launch failed: a wrong argument is told with the daemon's error, not with its hint about usage" {
+    let run = sst_run(SstScript { crashes: 1_000, crash: .Code { code: 2 }, ready: false, words: .Usage })
+    assert run.outcome == .GaveUp && run.outcome.exit_code(0) == 1
+    std.test.assert_eq("alert", lft_alert(run), "freemixd ended (exit code 2).\n\nThe last that it wrote:\nunknown option `--rejoin`")
+}
+
+test "launch failed: a crash is told as one, and what the daemon wrote before is not given as the reason" {
+    let run = sst_run(SstScript { crashes: 1_000, crash: .Signal { number: 11 }, ready: false, words: .Opened })
+    std.test.assert_eq("alert", lft_alert(run), "freemixd ended (signal 11).\n\nThe last that it wrote:\nloaded existing bundle `/s/a.freemix` (schema 119)")
+}
+
+test "launch failed: a daemon that never answers is told as that, without the words of an earlier start" {
+    let hung = sst_run(SstScript { ready: false, words: .FirstRefuses, crashes: 1 })
+    assert hung.outcome == .GaveUp && hung.seen.children.len() == 4 && hung.seen.told("the disk is full") == 1
+    std.test.assert_eq("alert", lft_alert(hung), "freemixd was not ready after 10 seconds and was ended.")
+    let wrote = sst_run(SstScript { ready: false, words: .Opened })
+    assert lft_alert(wrote).starts_with("freemixd was not ready after 10 seconds and was ended.\n\nThe last that it wrote:\nloaded existing")
+}
+
+test "launch failed: the alert holds no key" {
+    let run = sst_run(SstScript { crashes: 1_000, ready: false })
+    let text = lft_alert(run)
+    assert text.ends_with("\nmedia shutdown failed for [key]") && !text.contains(SST_ADMIN)
+}
+
+test "launch failed: a daemon that cannot be ended is told too, although the outcome has another name" {
+    let run = sst_run(SstScript { ready: false, tough: 1_000 })
+    assert run.outcome == .Stranded
+    assert lft_alert(run) == "the last freemixd has not ended, so no other was started."
+    for (script, words) in [(RjsScript { finds: [.Open], deaf: true, close_at: 1_000_000 }, "the show was left running."),
+        (RjsScript { finds: [.Open], deaf: true, close_at: 1_000_000, dies_after: 12, frees_after: 1_000_000 }, "so no other was started.")] {
+        let (end, seen, reports) = rjs_run(script)
+        assert end is .Ran(.Stranded) && reports.len() == 1 && seen.starts == 0
+        let stage = LaunchStage.Waiting
+        assert !stage_over(mut stage)
+        let .Some(why) = stage_first(mut stage, reports[0]) else { return assert false }
+        assert launch_failed_text(why).ends_with(words) && !(seen.said.is_empty())
+    }
+}
+
+test "launch failed: the supervision ends the program only when a window or prompt is open" {
+    let open = LaunchStage.Waiting
+    assert stage_first(mut open, .Ready) is .None && stage_over(mut open) && !stage_over(mut open)
+    // It was ready and ended before the main thread looked: nothing may open.
+    let late = LaunchStage.Waiting
+    assert !stage_over(mut late) && stage_first(mut late, .Ready) is .Some(_)
+    let failed = LaunchStage.Waiting
+    assert stage_first(mut failed, .Failed("why")) == .Some("why") && !stage_over(mut failed)
+    // The operator ended the launch and needs no explanation.
+    let signal = LaunchStage.Waiting
+    assert stage_first(mut signal, .Interrupted) is .None && !stage_over(mut signal)
+}
+
+test "launch failed: the daemon's last words are its error, or a few bounded lines" {
     let range = "native media requires progressive RGBA8 up to 4096x2160 at 12..240 fps"
-    let words = "freemixd: loaded existing bundle `a.freemix` (schema 119)\nfreemixd: media error: ${range}\n\n"
-    assert launch_reason(words) == "freemixd: media error: ${range}" && launch_reason("") == ""
-    assert launch_failed_text("freemixd restart limit reached\n${launch_reason(words)}") == "media error: ${range}"
-    assert launch_failed_text("signals are unavailable") == "signals are unavailable"
+    let start = "FREEMIXD_WEB_MDNS\tv=1\tstate=unavailable\nfreemixd: loaded existing bundle `a.freemix` (schema 119)\n"
+    assert launch_last_words("${start}freemixd: media error: ${range}\n\n") == "media error: ${range}"
+    // An error of two lines stays whole.
+    assert launch_last_words("${start}freemixd: presentation: no\nfreemixd: recover the journal\n") == "presentation: no\nrecover the journal"
+    // Words without the daemon's name are kept: a panic, or the system's loader.
+    assert launch_last_words("${start}panic: index out of range\n") == "panic: index out of range"
+    assert launch_last_words("a\nb\nc\nd\ne") == "c\nd\ne" && launch_last_words("") == "" && launch_last_words("\n \n") == ""
+    assert launch_last_words("x".repeat(1_000)).len() == LAUNCH_LAST_WIDTH + 3
+    assert launch_failed_text("signals are unavailable") == "signals are unavailable."
 }

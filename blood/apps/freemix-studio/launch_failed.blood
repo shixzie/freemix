@@ -1,16 +1,82 @@
 namespace freemix_studio_main
 
-// A window that could not open because its daemon did not start. Standard error has the daemon's whole words; a
-// window started from Finder has no terminal, so there an alert gives the reason.
+// A launch that fails before a window or prompt opens. Standard error has the daemon's whole words; a window
+// started from Finder has no terminal, so there an alert tells what happened.
+
+// ---- Who tells -------------------------------------------------------------
+
+/// How far a launch is. The supervision runs beside the main thread, so one place decides who ends the program: with
+/// a window or prompt open the supervision does, for that waits for input; without one the main thread tells why.
+priv enum LaunchStage { Waiting, Open, Over }
+
+/// The supervision has ended. True if a window or prompt is open.
+priv fn stage_over(mut stage: LaunchStage) -> bool {
+    let open = stage is .Open
+    stage = .Over
+    open
+}
+
+/// The first report came. Why nothing opens, or None: the window opens, or a signal ended the launch.
+priv fn stage_first(mut stage: LaunchStage, first: LaunchReport) -> Option<str> {
+    match first {
+        .Interrupted => .None,
+        .Failed(why) => .Some(why.clone()),
+        .Ready => {
+            if stage is .Over { return .Some("freemixd became ready, but ended before anything could open") }
+            stage = .Open
+            .None
+        }
+    }
+}
+
+// ---- What is told ----------------------------------------------------------
+
+/// How many of the daemon's lines are told, and how much of each.
+priv const LAUNCH_LAST_LINES: u64 = 3
+priv const LAUNCH_LAST_WIDTH: u64 = 400
+
+priv fn launch_silent(gone: bool) -> str {
+    let what = "freemixd was not ready after ${freemix.studio.STUDIO_STARTUP_TIMEOUT_MS / 1_000} seconds"
+    if gone { "${what} and was ended" } else { "${what} and has not ended yet" }
+}
+
+/// What `freemixd` writes when a start goes well. It explains no failure.
+priv fn launch_notice(line: str) -> bool {
+    for start in ["loaded existing bundle `", "created default bundle `", "serving HTTP", "control TCP ", "status HTTP ", "vMix HTTP ", "vMix TCP ", "OSC UDP "] {
+        if line.starts_with(start) { return true }
+    }
+    false
+}
+
+/// The end of what one daemon wrote. `freemixd` writes why it refuses to start as its last line, or before a hint
+/// about its usage. Its records for programs are left out. If it ended without a refusal, as after a crash, the last
+/// lines are only what came before.
+priv fn launch_last_words(words: str) -> str {
+    let lines: Vec<str> = []
+    for raw in words.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("run `freemixd help`") || line.starts_with("FREEMIXD_") { continue }
+        lines.push(if line.starts_with("freemixd: ") { line["freemixd: ".len()..].clone() } else { line.clone() })
+    }
+    let least = lines.len().saturating_sub(LAUNCH_LAST_LINES)
+    let from = lines.len()
+    while from > least && !launch_notice(lines[from - 1]) { from -= 1 }
+    if from == lines.len() { from = least }
+    let out = ""
+    for line in lines[from..] {
+        if !out.is_empty() { out.push("\n") }
+        out.push(if line.len() > LAUNCH_LAST_WIDTH { "${line[0..LAUNCH_LAST_WIDTH]}..." } else { line.clone() })
+    }
+    out
+}
 
 priv fn launch_failed_title() -> freemix.ui.GuideText { freemix.ui.guide_text("The show did not start", "El programa no se inició") }
 
-/// `why` is a report of the supervision: what happened, then the daemon's own last line, which is English.
+/// `why` is a report of the supervision, in English: what happened, then the words of the daemon that this start ran.
+/// They are given as its words, for they need not be the reason.
 priv fn launch_failed_text(why: str) -> str {
-    let lines = why.split("\n")
-    if lines.len() < 2 { return why.clone() }
-    let last = lines[lines.len() - 1].trim()
-    if last.starts_with("freemixd: ") { last["freemixd: ".len()..].clone() } else { last.clone() }
+    let .Ok(end) = (try std.text.find(why, "\n")) else { return "${why}." }
+    "${why[0..end]}.\n\nThe last that it wrote:\n${why[end + 1..]}"
 }
 
 /// Main thread only. Does nothing elsewhere than on a Mac.
