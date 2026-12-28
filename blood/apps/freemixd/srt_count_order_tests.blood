@@ -19,7 +19,7 @@ priv fn srt_outputs(args: Vec<str>) -> Vec<Vec<str>> {
     out
 }
 
-test "srt feed: FFmpeg wakes only the first receiver of a stream, so its decoder is wired before the copy that counts it" needs { std.test.Asserts } {
+test "srt feed: FFmpeg wakes only the first receiver of a stream, so its decoder is wired before the copy that counts it" {
     // The fault is FFmpeg's (`unchoke_for_stream`, `fftools/ffmpeg_sched.c`, 8.1 to 9.1 and the master of December 2026): of
     // all receivers of an input's stream it looks at `streams[i].dst` alone. Were the copy that one, as it was until FFmpeg 8,
     // the decoder's filters could sleep for ever: a stream with 5 % of its packets lost stopped FFmpeg 9.1 for good, its process
@@ -32,7 +32,7 @@ test "srt feed: FFmpeg wakes only the first receiver of a stream, so its decoder
     }
 }
 
-test "srt feed: an FFmpeg before 8.0, or of unknown version, keeps the counting copy in front, where `-progress` counts it" needs { std.test.Asserts } {
+test "srt feed: an FFmpeg before 8.0, or of unknown version, keeps the counting copy in front, where `-progress` counts it" {
     for old in [0u64, 61] {
         for (media, stream) in [("av", "0:V:0"), ("video", "0:V:0"), ("audio", "0:a:0")] {
             let args = srt_words(media, "2", old)?
@@ -42,7 +42,7 @@ test "srt feed: an FFmpeg before 8.0, or of unknown version, keeps the counting 
     }
 }
 
-test "srt feed: only the counting differs between the two forms" needs { std.test.Asserts } {
+test "srt feed: only the counting differs between the two forms" {
     for channels in ["2", "6"] {
         let old = srt_outputs(srt_words("av", channels, 61)?)
         let new = srt_outputs(srt_words("av", channels, 62)?)
