@@ -10249,6 +10249,14 @@ msgctxt "studio.9cd696d1d58c"
 msgid "Waiting for camera"
 msgstr "في انتظار الكاميرا"
 
+msgctxt "studio.466e9bc62b73"
+msgid "The chosen camera is gone. Choose a camera."
+msgstr "الكاميرا المختارة لم تعد موجودة. اختر كاميرا."
+
+msgctxt "studio.de74f59ba4b2"
+msgid "The server restarted. Choose the camera again."
+msgstr "أعيد تشغيل الخادم. اختر الكاميرا مرة أخرى."
+
 msgctxt "studio.ac677e44a757"
 msgid "Input closed"
 msgstr "المدخل مغلق"
@@ -12072,6 +12080,38 @@ msgstr "النتيجة مجهولة: {what}. ربما تم التنفيذ. "
 msgctxt "studio.4bf209f3a3a9"
 msgid "A clock is not saved. Close again to lose it."
 msgstr "هناك ساعة غير محفوظة. أغلق مرة أخرى للتخلي عنها."
+
+msgctxt "studio.5e8aea8d0df6"
+msgid "A clock and the typed tempo are not saved. Close again to lose them."
+msgstr "هناك ساعة وإيقاع مكتوب غير محفوظين. أغلق مرة أخرى للتخلي عنهما."
+
+msgctxt "studio.b339af10a2bd"
+msgid "The typed tempo is not saved. Close again to lose it."
+msgstr "الإيقاع المكتوب غير محفوظ. أغلق مرة أخرى للتخلي عنه."
+
+msgctxt "studio.20f6fdd470c4"
+msgid "Your tempo is kept. Save tempo sends it."
+msgstr "بقي إيقاعك كما كتبته. يرسله زر حفظ الإيقاع."
+
+msgctxt "studio.2c16c006bdad"
+msgid "The show tempo changed since you typed. Keep yours or discard it."
+msgstr "تغيّر إيقاع العرض بعد إدخالك. احتفظ بإيقاعك أو تجاهله."
+
+msgctxt "studio.0301fa5747f8"
+msgid "the show tempo is off now"
+msgstr "إيقاع العرض متوقف الآن"
+
+msgctxt "studio.091c7c715124"
+msgid "saved now: {now}"
+msgstr "المحفوظ الآن: {now}"
+
+msgctxt "studio.58cc2be3eede"
+msgid "This is another show now, so the typed tempo was dropped."
+msgstr "هذا عرض آخر الآن، لذلك أُزيل الإيقاع المكتوب."
+
+msgctxt "studio.22c22f7ec8eb"
+msgid "Your role may not edit clocks now, so the typed tempo was dropped."
+msgstr "لا يسمح دورك الآن بتعديل الساعات، لذلك أُزيل الإيقاع المكتوب."
 
 msgctxt "studio.4174394a1c99"
 msgid "Close again to leave without knowing."
@@ -14873,13 +14913,13 @@ msgctxt "studio.f1c68d7fbff3"
 msgid "Choose an audio bus or input."
 msgstr "اختر ناقل صوت أو مدخلًا."
 
-msgctxt "studio.f8aa3752e1e2"
-msgid "Use a period of 1 to 600000 milliseconds."
-msgstr "استخدم دورة من 1 إلى 600000 ملّي ثانية."
+msgctxt "studio.7b1439be4247"
+msgid "Use a period of {low} to {high} milliseconds."
+msgstr "استخدم دورة من {low} إلى {high} ملّي ثانية."
 
-msgctxt "studio.ee83151ced3d"
-msgid "Choose a period above zero and up to 256 beats."
-msgstr "اختر دورة أكبر من صفر ولا تتجاوز 256 نبضة."
+msgctxt "studio.1397e6e9357f"
+msgid "Use a period of {low} to {high} beats."
+msgstr "استخدم دورة من {low} إلى {high} نبضة."
 
 msgctxt "studio.555532749834"
 msgid "Use a whole number as the random seed."

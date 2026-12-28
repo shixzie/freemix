@@ -1,0 +1,19 @@
+namespace freemix.types
+
+test "modulation: the published limits of a cycle are the ones a saved route is judged by" {
+    let rows: [(ModCycle, bool); 8] = [(.Free { millis: MIN_CYCLE_MS - 1 }, false), (.Free { millis: MIN_CYCLE_MS }, true),
+        (.Free { millis: MAX_CYCLE_MS }, true), (.Free { millis: MAX_CYCLE_MS + 1 }, false),
+        (.Beats { length: MIN_CYCLE_BEATS - 1 }, false), (.Beats { length: MIN_CYCLE_BEATS }, true),
+        (.Beats { length: MAX_CYCLE_BEATS }, true), (.Beats { length: MAX_CYCLE_BEATS + 1 }, false)]
+    for (cycle, good) in rows {
+        assert cycle.is_valid() == good
+        let wave = Modulation { target: "opacity", source: .Wave { shape: .Sine, cycle, phase: 0 } }
+        let steps = Modulation { target: "opacity", source: .Steps { values: [MOD_UNIT], each: cycle, glide: 0 } }
+        let envelope = Modulation { target: "opacity", source: .Envelope { cycle, attack: 0, hold: 0, release: 0 } }
+        for m in [wave, steps, envelope] {
+            if good { assert m.invalid_field().is_none() } else { assert m.invalid_field() == .Some("cycle") }
+        }
+    }
+    // Ten milliseconds and a hundredth of a beat.
+    assert MIN_CYCLE_MS == 10 && MIN_CYCLE_BEATS * 100 == MOD_UNIT
+}
