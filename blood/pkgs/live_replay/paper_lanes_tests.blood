@@ -333,8 +333,8 @@ test "paper lanes: a file that was read is closed, also when there is no time le
                 put_file("/two/a", [1, 2, 3])?
                 assert OpenFiles.count() == 0
                 ReplayFeed.decks_late_from(.Some(0))
-                // The time runs out after 13 calls, so in turn at each call of a read.
-                PaperTime.slow(2, 30_000_000)
+                // The time is used up exactly by 10 calls, so in turn before, within and right after a read.
+                PaperTime.slow(2, 40_000_000)
                 let refused: u64 = 0
                 for calls in 0..16 {
                     for _ in 0..calls { let _ = look_at("/two") }

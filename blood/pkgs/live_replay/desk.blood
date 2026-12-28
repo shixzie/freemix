@@ -378,12 +378,18 @@ priv fn queue_calm(b: Inbox, c: LiveReplayConfig, aside: Vec<freemix.replay.Came
 /// A picture that has waited so long for the worker shows that this is behind.
 priv const PICTURE_WAITS_NS: u64 = 100_000_000
 
+/// When a picture came to the show. The time of one from a sender with a clock of its own may be long before that.
+priv fn came_ns(f: ReplayInput) -> u64 {
+    if f.vmx is .Some(packet) { return packet.arrived_ns() ?? f.at_ns }
+    f.at_ns
+}
+
 priv fn queue_behind_from(b: Inbox, aside: Vec<freemix.replay.CameraId>) -> Option<u64> {
     let from = b.decks_late_ns
     for i in 0..b.queues.len() {
         if aside.contains(b.cameras[i].camera) { continue }
         if b.queues[i].frames.front() is .Some(q) {
-            let at = q.frame.at_ns + PICTURE_WAITS_NS
+            let at = came_ns(q.frame) + PICTURE_WAITS_NS
             from = .Some(std.num.min<u64>(from ?? at, at))
         }
     }
