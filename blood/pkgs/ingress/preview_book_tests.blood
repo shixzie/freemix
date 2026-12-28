@@ -74,7 +74,7 @@ test "previews: the start and the end of a T-bar are for the picture on Preview,
     let now = preview_book(pb_input(1), pb_input(3), [pb_mix(2, 5, .Some(6))])
     for (number, moved) in [(one, true), (two, false)] {
         for operation in [freemix.protocol.BankCommand.SecondaryMixStartTBar { number, kind: .Wipe }, .SecondaryMixCommitTBar { number }] {
-            let take = freemix.protocol.CommandPayload.Bank { operation }
+            let take = freemix.protocol.CommandPayload.Bank { operation: operation.clone() }
             assert takes_preview(take) && seen.aim(take).is_some() && (seen.aim(take) != now.aim(take)) == moved
         }
         let position = freemix.protocol.ManualTransitionPosition { basis_points: 5_000 }
