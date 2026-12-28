@@ -246,8 +246,10 @@ QR/audio-loop measurement fixtures validate true glass-to-glass latency.
   after about eight seconds if the daemon joins long before its next key frame, because
   FFmpeg looks at the stream first (8.0 s in one measurement). An SRT caller input that has
   given nothing for `timeout_ms` (0 is ten seconds) is connected anew. Until its first media
-  it gets three seconds more, the longest that it may be calling, because FFmpeg does not
-  say when it reached the sender; the daemon does not count from the connection itself. So
+  it gets three seconds more in every attempt, the longest that it may be calling, because
+  FFmpeg does not say when it reached the sender; the daemon does not count from the
+  connection itself. A rendezvous gets the same three seconds, though it may call for up to
+  thirty: if the other side comes late, its attempt is still dropped and made again. So
   for a sender with key frames more than five seconds apart leave it at 0 or set 10,000 or
   more.
 - **Pictures** are 8-bit RGBA by default. `--linear-video` asks for the linear float
