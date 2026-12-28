@@ -5,4 +5,5 @@
 need ffmpeg python3
 need_binary freemixd
 need_binary freemix-cli
+python3 -B tools/e2e/surface_parity.py --self-test
 python3 -B tools/e2e/surface_parity.py

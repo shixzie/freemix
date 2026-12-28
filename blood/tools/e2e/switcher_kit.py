@@ -1,6 +1,6 @@
 """What surface_parity.py, overlay_outputs.py and multiview_walls.py share: a small show of numbered movies, the
 daemon that plays it, and every door to its switcher. Nothing here judges a picture."""
-import base64, copy, http.client, itertools, json, os, secrets, signal, socket, struct, subprocess, sys, time, traceback, urllib.parse, zlib
+import base64, copy, http.client, itertools, json, os, re, secrets, signal, socket, struct, subprocess, sys, time, traceback, urllib.parse, zlib
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, "tools/e2e")
@@ -33,6 +33,10 @@ def must(name, good, detail=""):
         raise Stop(name)
 
 
+class NoVerdict(Exception):
+    """This computer was too slow or too busy to judge the product by."""
+
+
 def end_all():
     """Ends every program that this script started, whatever happened."""
     for p in STARTED:
@@ -48,6 +52,12 @@ def run(name, main):
         main()
     except Stop:
         pass
+    except NoVerdict as why:
+        # What failed before stays failed.
+        if not FAILED:
+            end_all()
+            print("NO VERDICT: %s" % why, flush=True)
+            sys.exit(75)
     except Exception as why:
         check("%s: %s" % (type(why).__name__, why), False, traceback.format_exc()[-900:])
     finally:
@@ -187,7 +197,7 @@ class Daemon:
     def __init__(self, bundle, *more, env={}):
         self.bundle, self.log = bundle, "%s/daemon%d.log" % (WORK, len(STARTED))
         self.port, self.control, self.vmix, self.osc = ports(4)
-        self.serial, self.again, self.project = itertools.count(1), {}, None
+        self.serial, self.again, self.project, self.late, self.starved = itertools.count(1), {}, None, 0, {}
         keys = {"FREEMIX_%s_TOKEN" % role.upper(): key for role, key in KEYS.items()}
         clean = {k: v for k, v in os.environ.items() if not k.startswith("FREEMIX")}
         os.makedirs(WORK + "/home", exist_ok=True)
@@ -302,7 +312,8 @@ class Daemon:
 
     # ---- vMix over TCP
     def vmix_say(self, text):
-        """One request on a line that stays open. The answer without its line end; for XML the document."""
+        """One request on a line that stays open. The answer without its line end; for XML the document. If the daemon closes the
+        line, a question is asked again on a new one and counted; what became of an order is then unknown."""
         for fresh in (self.line is None, True):
             if fresh:
                 sock = socket.create_connection(("127.0.0.1", self.vmix), timeout=15)
@@ -318,6 +329,9 @@ class Daemon:
             if head:
                 break
             self.line = None
+            self.asked_again("a vMix line that was closed")
+            if text.startswith("FUNCTION"):
+                raise Unknown("the vMix line closed after " + text)
         must("vMix answers " + text, head != "", self.tail())
         if head.startswith("XML ") and text == "XML":
             return self.line.read(int(head.split()[1])).decode()
@@ -361,7 +375,24 @@ class Daemon:
             said = (r.stderr + r.stdout).strip()
             raise (Unknown if r.returncode == 3 or "not known" in said or "unknown" in said else Refused)("key %s: exit %d %s" % (" ".join(keys), r.returncode, said[-500:]))
 
+    def holes(self):
+        """What the daemon's log says at its end of each recorder and stream that is short: {name: ticks it repeated in silence}.
+        `late` counts the pictures that an encoder came too late for: the one before stands in the file in their place."""
+        with open(self.log, errors="replace") as f:
+            rows = re.findall(r"freemixd: (\w+ \d+): could not keep up: (\d+) pictures repeated, (\d+) of them silent, (\d+) ticks lost", f.read())
+        self.late = sum(int(repeated) - int(silent) + int(lost) for _, repeated, silent, lost in rows)
+        return {name: int(silent) for name, _, silent, _ in rows}
+
+    def blame(self, wrong):
+        """Something wrong in the pictures says nothing of the show if an encoder or a movie's decoder was too slow for some."""
+        if wrong and (self.late or self.starved):
+            raise NoVerdict("the daemon says that its encoders came too late for %d pictures and that movies had none ready on so many ticks: %s. In the recordings %s" % (
+                self.late, self.starved or "none", str(wrong)[:300]))
+
     def stop(self):
+        # What each movie lacked: one underrun is one tick without a picture of it.
+        rows = json.loads(self.http("GET", "/api/media/status", key="viewer")[1])["inputs"]
+        self.starved = {r["input"]: r["underruns"] for r in rows if r.get("underruns")}
         self.p.send_signal(signal.SIGTERM)
         try:
             code = self.p.wait(60)

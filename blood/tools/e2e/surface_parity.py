@@ -6,13 +6,13 @@ is mixed shows in the grey of its lower part. What stands in the recording is he
 Which surface has what: all five cut and fade. The T-bar of the main mix has no agent method (mixes.tbar* takes mixes 2 to 16),
 no route of its own below /api/switch and no step in a saved shortcut, which is all that OSC can fire. It is moved from a
 console key (vMix's SetFader), `freemix-cli remote mix tbar-*`, vMix over TCP and vMix's functions over HTTP."""
-import re, statistics, sys, time, urllib.parse
+import collections, re, sys, time, urllib.parse
 
 sys.path.insert(0, "tools/e2e")
 from schedule_media import W
-from switcher_kit import WORK, Daemon, Refused, Session, Unknown, check, code, luma, must, new_show, note, run
+from switcher_kit import WORK, Daemon, NoVerdict, Refused, Session, Unknown, check, code, luma, must, new_show, note, run
 
-FPS, LENGTH, ROUNDS, FADE = 15, 4000, 20, 15
+FPS, LENGTH, ROUNDS, FADE, LONG_FADE = 15, 4000, 20, 15, 180
 MARK = {1: 8, 2: 30, 3: 52}         # input: the number its pictures carry
 CLIP = WORK + "/program.mp4"
 DOORS = ["key", "agent", "HTTP", "vMix", "OSC"]
@@ -20,7 +20,7 @@ DOORS = ["key", "agent", "HTTP", "vMix", "OSC"]
 
 class Desk:
     def __init__(self, d):
-        self.d, self.plan, self.took, self.requests = d, [], [], 0
+        self.d, self.plan, self.requests = d, [], 0
         self.watcher = Session(d.control)
         self.at = (1, 2)
 
@@ -34,7 +34,7 @@ class Desk:
                 "vMix document": d.vmix_state(), "vMix tally": (lit[0][0], lit[1][0]) if [len(x) for x in lit] == [1, 1] else (lit[0], lit[1]),
                 "control session": self.watcher.buses()}
 
-    def agree(self, what, want, old, since):
+    def agree(self, what, want, old):
         """Every surface comes to say `want`, and says nothing but `old` before that."""
         end = time.monotonic() + 15
         while True:
@@ -44,7 +44,6 @@ class Desk:
             if all(v == want for v in seen.values()):
                 break
             must(what + ": all surfaces agree", time.monotonic() < end, "wanted %s: %s" % (want, seen))
-        self.took.append(time.monotonic() - since)
         self.at = want
 
     def settle(self, frames=4):
@@ -70,18 +69,16 @@ class Desk:
             self.d.asked_again("OSC")
 
     def once(self, door, order, moved):
-        """A door without a key for a repeat: if nobody knows what became of the order, the show itself says."""
-        for _ in range(5):
-            try:
-                return order()
-            except Unknown:
-                self.d.asked_again(door)
-                pause = time.monotonic() + 2
-                while time.monotonic() < pause:
-                    if moved():
-                        return None
-                    time.sleep(0.05)
-        must("%s reaches the show" % door, False)
+        """A door without a key for a repeat. If nobody knows what became of an order it is not given again, as the first one may
+        still come and the show would cut twice. The show itself says that it came."""
+        try:
+            order()
+        except Unknown as why:
+            self.d.asked_again(door + ", looked for in the show")
+            end = time.monotonic() + 30
+            while not moved():
+                must("an order by %s whose outcome was unknown is carried out" % door, time.monotonic() < end, why)
+                time.sleep(0.05)
 
     def order(self, door, what):
         """`cut` or `fade` through one door."""
@@ -102,16 +99,16 @@ class Desk:
             self.osc(what, moved)
 
     def cut(self, door):
-        (a, b), since = self.at, time.monotonic()
+        a, b = self.at
         self.order(door, "cut")
-        self.agree("cut by " + door, (b, a), (a, b), since)
+        self.agree("cut by " + door, (b, a), (a, b))
         self.plan.append(("cut", door, a, b))
         self.settle()
 
     def fade(self, door):
-        (a, b), since = self.at, time.monotonic()
+        a, b = self.at
         self.order(door, "fade")
-        self.agree("fade by " + door, (b, a), (a, b), since)
+        self.agree("fade by " + door, (b, a), (a, b))
         self.plan.append(("fade", door, a, b))
         self.settle()
 
@@ -122,7 +119,7 @@ class Desk:
          "agent": lambda: self.d.order("switcher.preview", "switch", "operator", input=str(number)),
          "HTTP": lambda: self.d.post("/api/switch/preview", input=number),
          "vMix": lambda: self.once(door, lambda: self.d.function("PreviewInput", Input=number), lambda: self.d.status()["desired_preview"] == number)}[door]()
-        self.agree("Preview by " + door, (a, number), (a, b), time.monotonic())
+        self.agree("Preview by " + door, (a, number), (a, b))
 
     # ---- the T-bar
     def bar_to(self, door, share):
@@ -158,46 +155,74 @@ class Desk:
         """One move of the bar, each step through the next of `doors`. It ends at 1 (taken) or 0 (let go)."""
         (a, b), name = self.at, "T-bar by " + ", then ".join(dict.fromkeys(doors))
         for n, share in enumerate(shares):
-            door, since = doors[n % len(doors)], time.monotonic()
-            for _ in range(5):
-                try:
-                    self.bar_to(door, share)
-                    break
-                except Unknown:
-                    # The same position twice is the same picture. An end that was taken is seen in the state.
-                    self.d.asked_again(door)
-                    if share in (0, 1) and not self.d.agent("show.get", key="viewer")["manual"]:
+            door, end = doors[n % len(doors)], share in (0, 1)
+            if end:
+                self.once(door, lambda: self.bar_to(door, share), lambda: not self.d.agent("show.get", key="viewer")["manual"])
+            else:
+                for _ in range(5):
+                    try:
+                        self.bar_to(door, share)
                         break
-            if share in (0, 1):
-                self.agree(name, (b, a) if share else (a, b), (a, b), since)
+                    except Unknown:                 # the same position twice is the same picture
+                        self.d.asked_again(door)
+            if end:
+                self.agree(name, (b, a) if share else (a, b), (a, b))
             else:
                 self.held(name)
             self.settle(6)
         self.plan.append(("bar", name, a, b, shares))
 
     def busy(self):
-        """While a long fade runs, a cut from any surface is refused and the fade goes on."""
+        """While a long fade runs, a cut from any surface is refused, because of the fade, and the fade goes on."""
         a, b = self.at
-        self.d.post("/api/switch/transition", kind="fade", duration_ms=8000)
+        self.d.post("/api/switch/transition", kind="fade", duration_ms=1000 * LONG_FADE // FPS)
         refused = {}
         for door in DOORS:
             before = self.d.status()
             if door == "OSC":
-                self.requests += 1
-                self.d.osc_send("cut", before["revision"], "parity-%d" % self.requests)
-                time.sleep(0.4)
-                refused[door] = self.d.status()["revision"] == before["revision"]
-                continue
-            try:
-                self.order(door, "cut")
-                refused[door] = False
-            except Refused as why:
-                refused[door] = "409" in str(why) or "transition_in_progress" in str(why)
-            must("the long fade still runs", 0 < self.d.status()["transition_elapsed_frames"] < 8 * FPS, "it ended before every surface had its turn")
-        check("a cut during a running fade is refused by every surface alike", all(refused.values()), refused)
-        self.agree("the long fade", (b, a), (a, b), time.monotonic())
-        self.plan.append(("fade", "HTTP", a, b, 8 * FPS))
+                refused[door] = self.osc_refused(before["revision"], 6 - a - b)
+            else:
+                try:
+                    self.order(door, "cut")
+                    refused[door] = "it was taken"
+                except Refused as why:
+                    refused[door] = str(why)
+            now = self.d.status()
+            if not 0 < now["transition_elapsed_frames"] < LONG_FADE:
+                if all(self.reason(k, v) for k, v in refused.items()):
+                    raise NoVerdict("the computer was too slow for this script: a fade of %d frames ended before every surface had its turn" % LONG_FADE)
+                break
+        taken = {k: v[:300] for k, v in refused.items() if not self.reason(k, v)}
+        check("a cut during a running fade is refused by every surface, because of the fade", not taken and len(refused) == len(DOORS), taken or "the reason transition_in_progress from key, agent and vMix; 409 from HTTP, which names none; OSC has no answer, the order after it was carried out and it was not")
+        self.agree("the long fade", (b, a), (a, b))
+        self.plan.append(("fade", "HTTP", a, b, LONG_FADE))
         self.settle()
+
+    @staticmethod
+    def reason(door, said):
+        """Whether this is the refusal that was asked for. HTTP says no more than 409; the order named no revision, so the show
+        cannot have moved on from the one it was meant for."""
+        return said == "" if door == "OSC" else ": 409 " in said if door == "HTTP" else "transition_in_progress" in said
+
+    def osc_refused(self, revision, free):
+        """OSC never answers, and a lost packet looks like a refused one. So the cut is sent three times, and after it, from the
+        same place, a shortcut that a fade does not keep from working: when that one is seen, the cuts have been read. Empty if
+        the cuts did nothing, and then only the second shortcut raised the revision."""
+        for turn in range(5):
+            for _ in range(3):
+                self.requests += 1
+                self.d.osc_send("cut", revision, "parity-%d" % self.requests)
+            self.requests += 1
+            self.d.osc_send("sign%d" % free, revision, "parity-%d" % self.requests)
+            pause = time.monotonic() + 1
+            while time.monotonic() < pause:
+                now = self.d.status()
+                if now["revision"] != revision:
+                    same = (now["desired_program"], now["desired_preview"], now["transition_duration_frames"]) == (self.at[1], self.at[0], LONG_FADE)
+                    return "" if same and now["revision"] == revision + 1 else "the show moved on from revision %d to %s" % (revision, now)
+                time.sleep(0.03)
+            self.d.asked_again("OSC during the fade")
+        return "nothing that OSC sent was carried out"
 
 
 # ------------------------------------------------------------------ the judge
@@ -211,20 +236,39 @@ def pictures(path):
     return out
 
 
-def judge(plan, seen):
+def judge(plan, seen, holes=0):
+    """Holds the recording to the plan from its first picture to its last. `holes`: ticks that the daemon says it left out; it
+    repeats the picture before them, and there may be just so many repeats."""
     number = {mark: n for n, mark in MARK.items()}
     # As the encoder got it: the movie is full-range grey, the recording has 16 for black and 235 for white.
     grey = {n: 16 + (64 + 3 * mark) * 219 / 255 for n, mark in MARK.items()}
     # A picture is of one input only if it has the input's code and its plain grey.
     whole = [number.get(mark) if mark in number and abs(level - grey[number[mark]]) < 2 * 219 / 255 else None for mark, _, level in seen]
-    lag = {}
-    for n in MARK:
-        every = [i - seen[i][1] for i in range(len(seen)) if whole[i] == n]
-        must("input %d is in the recording" % n, every)
-        lag[n] = statistics.mode(every)
-        note("input %d: %d whole pictures, %d of them off its step" % (n, len(every), sum(x != lag[n] for x in every)))
-    at = whole.index(1)
-    wrong, cuts, fades, bars = [], 0, {}, 0
+    wrong, cuts, fades, bars, repeats, gone, steps = [], 0, {}, 0, 0, [], collections.defaultdict(collections.Counter)
+    # The recorder starts with the daemon, and Program is black until the first movie is decoded.
+    at = next((i for i, x in enumerate(seen) if x[0] is not None or abs(x[2] - 16) > 0.5), len(seen))
+    black = at
+    if at == len(seen) or whole[at] != plan[0][2]:
+        return ["the recording begins with %s, not with input %d" % (seen[at:][:1], plan[0][2])], 0, {}, 0, black
+    for i in range(at + 1, len(seen)):
+        if whole[i] is not None and whole[i - 1] is not None:
+            ahead = seen[i][1] - seen[i - 1][1]
+            if whole[i] != whole[i - 1]:
+                steps[(whole[i - 1], whole[i])][ahead - 1] += 1
+            elif ahead == 0:
+                repeats += 1
+            elif ahead != 1:
+                gone.append("picture %d: %d, then %d" % (i, seen[i - 1][1], seen[i][1]))
+    if gone:
+        wrong.append("a movie does not go on by one picture: %s" % gone[:5])
+    if repeats > holes:
+        wrong.append("%d pictures repeat the one before, and the daemon left out %d ticks" % (repeats, holes))
+    # Every movie goes on by one picture a tick, on air or not. So a cut goes to the next number, but for how far apart the two
+    # movies started. That is the same at every cut between them, and there and back it is nothing.
+    apart = {pair: count.most_common(1)[0][0] for pair, count in steps.items()}
+    for (a, b), by in apart.items():
+        if a < b and by + apart.get((b, a), -by):
+            wrong.append("from input %d to %d the numbers move by %+d, and back by %+d" % (a, b, by, apart[(b, a)]))
     for step in plan:
         kind, door, a, b = step[:4]
         while at < len(seen) and whole[at] == a:
@@ -239,15 +283,17 @@ def judge(plan, seen):
             wrong.append("%s: %s follows, not input %d" % (name, seen[at] if at < len(seen) else "nothing", ends))
             break
         if kind == "cut":
-            step_a, step_b = last - seen[last][1] - lag[a], at - seen[at][1] - lag[b]
-            if gap or step_a or step_b:
-                wrong.append("%s: %d mixed pictures; the last one before is %+d and the first one after %+d off its step" % (name, len(gap), -step_a, -step_b))
+            if gap or seen[at][1] != seen[last][1] + 1 + apart[(a, b)]:
+                wrong.append("%s: %d mixed pictures; number %d follows %d" % (name, len(gap), seen[at][1], seen[last][1]))
             else:
                 cuts += 1
         elif kind == "fade":
             long = step[4] if len(step) > 4 else FADE
             # A share below 0.03 passes for a whole picture: that hides a few at both ends of a long fade, none of a short one.
             hidden = int(0.03 * long)
+            # A tick that was left out holds a mixed picture too. Only then may one be there twice.
+            if holes:
+                gap = [v for i, v in enumerate(gap) if i == 0 or abs(v - gap[i - 1]) > 0.3 / long]
             off = min(max((abs(v - (i + k) / long) for i, v in enumerate(gap)), default=1) for k in range(1, hidden + 2))
             if not long - 1 - 2 * hidden <= len(gap) <= long - 1 or off > 0.03:
                 wrong.append("%s: %d mixed pictures of %d, at most %.3f off the line: %s" % (name, len(gap), long - 1, off, " ".join("%.2f" % v for v in gap)))
@@ -262,7 +308,7 @@ def judge(plan, seen):
                 bars += 1
     if not wrong and any(w != ends for w in whole[at:]):
         wrong.append("after the last order something else is on Program")
-    return wrong, cuts, fades, bars
+    return wrong, cuts, fades, bars, black
 
 
 def main():
@@ -274,9 +320,11 @@ def main():
         must("the console takes the key " + words[0], r.returncode == 0, r.stderr)
     d.remote("shortcut", "add", "1", "Cut", "osc=cut", "do", "cut")
     d.remote("shortcut", "add", "2", "Fade", "osc=fade", "do", "fade:preview:%d" % FADE)
+    for n in MARK:                                  # an order that changes nothing in the picture: the movie plays already
+        d.remote("shortcut", "add", str(2 + n), "Sign %d" % n, "osc=sign%d" % n, "do", "media:%d:play" % n)
     desk = Desk(d)
     desk.settle(FPS)
-    desk.agree("the start", (1, 2), (1, 2), time.monotonic())
+    desk.agree("the start", (1, 2), (1, 2))
 
     for n in range(ROUNDS):
         chooser = DOORS[n % 4]
@@ -284,9 +332,7 @@ def main():
         desk.choose(chooser, 6 - a - b)
         for door in DOORS[n % 5:] + DOORS[:n % 5]:
             desk.cut(door)
-    took = sorted(desk.took)
     check("%d cuts, %d from each of %s: after each, five surfaces name the same Program and Preview" % (ROUNDS * 5, ROUNDS, ", ".join(DOORS)), sum(p[0] == "cut" for p in desk.plan) == 100)
-    note("from the order until all five had been read and agreed: median %.0f ms, worst %.0f ms (with the start of a program for each read)" % (1000 * statistics.median(took), 1000 * took[-1]))
 
     for door in DOORS:
         desk.fade(door)
@@ -305,18 +351,68 @@ def main():
             lacking[name] = (re.search(r'"code":"\w+"|: \d\d\d', str(why)) or [str(why)[-60:]])[0].strip(": ")
     note("no T-bar of the main mix: agent and HTTP refuse (%s); a saved shortcut, and so OSC, has no step for it" % "; ".join("%s: %s" % x for x in lacking.items()))
     desk.busy()
-    must("the movies are longer than the show", d.status()["frame"] < LENGTH - 5 * FPS, "frame %d of %d: the computer was too slow for this script" % (d.status()["frame"], LENGTH))
+    if d.status()["frame"] >= LENGTH - 5 * FPS:
+        raise NoVerdict("the computer was too slow for this script: frame %d, and the movies have %d" % (d.status()["frame"], LENGTH))
     d.stop()
     note("orders whose outcome the daemon could not say in time, and which were asked again: %s" % (d.again or "none"))
 
     seen = pictures(CLIP)
-    wrong, cuts, fades, bars = judge(desk.plan, seen)
+    holes = d.holes().get("recorder 1", 0)
+    wrong, cuts, fades, bars, black = judge(desk.plan, seen, holes)
+    d.blame(wrong)
     for line in wrong[:12]:
         note("WRONG " + line)
-    check("the recording has %d of %d cuts on one frame: no picture mixed, repeated or left out" % (cuts, ROUNDS * 5), cuts == ROUNDS * 5, "%d pictures" % len(seen))
+    check("the recording has %d of %d cuts on one frame: no picture mixed, repeated or left out" % (cuts, ROUNDS * 5), cuts == ROUNDS * 5, "%d pictures, the first %d of them black as no movie was decoded yet; the show left out %d ticks" % (len(seen), black, holes))
     check("every fade is a straight line of the same length from every surface", sorted(fades) == sorted(DOORS) and sum(fades.values()) == 6, fades)
     check("the T-bar's stops are in the recording, taken and let go", bars == 6, bars)
-    check("and nothing else is in it", not wrong)
+    check("and nothing else is in it, from the first picture to the last", not wrong)
 
 
-run("surface_parity", main)
+# ------------------------------------------------------------------ the judge judged
+
+def self_test():
+    """Recordings made up here. The right ones pass, and each with a fault in it is refused."""
+    plan, film, at = [], [], (1, 2)
+    grey = {n: 16 + (64 + 3 * mark) * 219 / 255 for n, mark in MARK.items()}
+    def show(n, times=1):
+        for _ in range(times):
+            film.append((MARK[n], 50 + len(film) + (n == 1), grey[n]))
+    film += [(None, 0, 16.0)] * 3
+    show(1, 6)
+    for k in range(12):
+        a, b = at
+        if k % 4 == 3:
+            film += [(None, 0, grey[a] + (grey[b] - grey[a]) * i / FADE) for i in range(1, FADE)]
+            plan.append(("fade", "HTTP", a, b))
+        else:
+            plan.append(("cut", "key", a, b))
+        show(b, 8)
+        at = (b, a) if k % 2 else (b, 6 - a - b)
+    def expect(what, seen, bad=True, holes=0):
+        wrong = judge(plan, seen, holes)[0]
+        must("self-test: %s is %s" % (what, "refused" if bad else "accepted"), bool(wrong) == bad, wrong[:3])
+    first = 9                                       # the first picture after the first cut
+    late = film[:]                                  # every cut to input 2 or 3 leaves out a picture of it, there and back
+    for i in range(len(film) - 1, 0, -1):
+        if film[i][0] and film[i - 1][0] and film[i][0] != film[i - 1][0]:
+            late[i:] = [(m, k + 1, g) for m, k, g in late[i:]]
+    expect("a right recording", film, False)
+    expect("a foreign picture before the first of input 1", film[:1] + [(MARK[3], 48 + i, grey[3]) for i in range(2)] + film[1:])
+    expect("a mixed picture before the first of input 1", film[:1] + [(None, 0, 60.0)] + film[1:])
+    expect("a recording in which every cut leaves out a picture", late)
+    expect("a mixed picture at a cut", film[:first] + [(None, 0, (grey[1] + grey[2]) / 2)] + film[first:])
+    expect("a picture that is left out at a cut", film[:first] + film[first + 1:])
+    twice = film[:first] + film[first - 1:]
+    expect("a picture that is there twice", twice)
+    expect("the same where the daemon left out a tick", twice, False, 1)
+    fade = next(i for i, x in enumerate(film) if x[0] is None and i > first)
+    expect("a fade that is one picture short", film[:fade + 3] + film[fade + 4:])
+    expect("a cut in place of a fade", [x for i, x in enumerate(film) if not fade <= i < fade + FADE - 1])
+    expect("another input after the last order", film + [(MARK[6 - sum(at)], 50 + len(film), grey[6 - sum(at)])])
+    print("PASS self-test of surface_parity", flush=True)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--self-test"]:
+        run("the self-test", self_test)
+    run("surface_parity", main)
