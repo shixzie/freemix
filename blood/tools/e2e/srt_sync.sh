@@ -3,7 +3,8 @@
 # two key frames, where the sound comes long before the first picture; and one encoder calls the daemon's own listener. The
 # recording of Program is judged as in rtmp_reconnect.sh: numbered pictures, and a tone that changes on each second.
 #   SRT_JOINS=4              times that the daemon joins the running stream
-#   SRT_GOP=120              pictures from one key frame to the next, 4 s as with an encoder left to itself
+#   SRT_GOP=120              pictures from one key frame to the next, 4 s as with an encoder left to itself; 300 lets the daemon
+#                            wait for a key frame longer than its sound waits for pictures
 #   RTMP_BREAK=sound         sends the sound 200 ms early: the run must then fail
 # Needs freemixd and freemix-cli in $FM_BIN, ffmpeg with libx264 and SRT, srt-live-transmit and python3. Root only to install srt-tools where it is missing.
 # The times are those of a machine that is not busy with other work: run it in the quiet slot.

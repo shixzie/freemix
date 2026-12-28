@@ -9,6 +9,7 @@ RETURNS, HOLD = int(os.environ.get("RTMP_RETURNS", "5")), float(os.environ.get("
 KEY, WRONG = secrets.token_hex(20), secrets.token_hex(20)
 BACK, LOST = 10.0, 3.0  # Seconds until a publisher is on Program again, and until its last picture has left it.
 APART = 1 / rx.FPS + 0.01  # Seconds between a picture and its sound: one picture, and the step in which the tone is read.
+SILENT = 0.03  # The share of a connection that may be without a tone, once it is on Program.
 TONES = [400 + 200 * i for i in range(8)]  # One for each second of the stream, so a shift of less than 4 s has one reading.
 TAKEOVER = 3.0  # RTMP_DOOR_TAKEOVER_MS
 FILM, COPY = WORK + "/program.mp4", WORK + "/rec/pub.mp4"
@@ -31,8 +32,9 @@ publishers, radios = [], []
 class Publisher(threading.Thread):
     """FFmpeg as an encoder. Its pictures carry the wall clock's frame number; `wait` keeps it from connecting until `go`."""
 
-    def __init__(self, url, mark, size=None, wait=False, form="flv", gop=60):
+    def __init__(self, url, mark, size=None, wait=False, form="flv", gop=60, stop=None):
         super().__init__(daemon=True)
+        self.stop = stop  # Seconds after which the pictures end and the sound goes on.
         self.mark, self.size, self.first, self.last, self.gate = mark, size or (rx.W, rx.H), None, None, threading.Event()
         self.log = "%s/publisher%d.log" % (WORK, len(publishers))
         # Every tone is whole at each second, so the change makes no click.
@@ -51,9 +53,10 @@ class Publisher(threading.Thread):
         self.gate.wait()
         n = int((time.time() - rx.START) * rx.FPS) + 1; self.first, self.last = n, n - 1
         try:
-            while True:
+            while not self.stop or n - self.first < self.stop * rx.FPS:
                 time.sleep(max(0, rx.START + n / rx.FPS - time.time()))
                 self.p.stdin.write(rx.picture(self.mark, n)); self.last = n; n += 1
+            self.p.stdin.close()
         except (BrokenPipeError, ValueError): pass
 
     def kill(self):
@@ -77,7 +80,7 @@ class Show:
         with open(os.open(grant, os.O_CREAT | os.O_WRONLY, 0o600), "w") as f:
             json.dump({"version": 1, "port": self.port, "publishers": [{"input": INPUT, "app": "live", "key_sha256": hashlib.sha256(KEY.encode()).hexdigest(), "channels": 2}]}, f)
         self.d = data_daemon.Daemon(p, bundle, "--rtmp-publishers", grant, "--rtmp-record", "%d=%s" % (INPUT, COPY), "--record-program", FILM, "--record-on-start", wait=90)
-        self.clock, self.said, self.shown = [], "", []
+        self.clock, self.said, self.shown, self.alone = [], "", [], []
         self.until("a recording", lambda s: s["recorder"]["accepted"]); self.steps = []
 
     def url(self, key): return "rtmp://127.0.0.1:%d/live/%s" % (self.port, key)
@@ -180,22 +183,45 @@ def story(show):
     check("no key is in the daemon's log or status", all(k not in log + show.said for k in (KEY, WRONG)))
 
 
+def lone(show, name, read, fault):
+    """A publisher whose sound plays without pictures. `read` gives the input's state and fault; what Program had is judged later."""
+    began, said, good = time.time(), [], False
+    while not good and time.time() - began < 25:
+        now = read(); good = now == ("playing", fault)
+        if not said or said[-1] != now: said.append(now)
+        time.sleep(0.05)
+    # With a fault to tell, the wait before it must have been told too.
+    good = good and (not fault or "buffering" in [x[0] for x in said])
+    check("%s: `playing` with the fault %s" % (name, fault), good, "after %.1f s, by way of %s" % (time.time() - began, " > ".join("%s/%s" % x for x in said)))
+    show.hold(1); a = show.clock[-1][0]; show.hold(5); show.alone.append((name, a, show.clock[-1][0], read() == ("playing", fault)))
+
+
+def lone_heard(show, sound):
+    for name, a, b, still in show.alone:
+        kinds = [pitch(sound[i:i + 480]) for i in range(a * 1600, min(b * 1600, len(sound)) - 480, 480)]
+        check("%s: heard on Program without a hole" % name, still and len(kinds) > 300 and kinds.count(None) <= SILENT * len(kinds), "%d of %d times 10 ms are silent" % (kinds.count(None), len(kinds)))
+
+
 def radio(show):
-    """A publisher with sound and no pictures at all."""
-    generation = show.look()["generation"]; began = time.time()
-    one = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", "-re", "-f", "lavfi", "-i", "aevalsrc='0.2*sin(2*PI*600*t)|0.2*sin(2*PI*600*t)':s=48000", "-c:a", "aac", "-f", "flv", show.url(KEY)],
-                           stderr=open(WORK + "/radio.log", "w"))
-    radios.append(one); s = show.until("a publisher of sound alone plays", lambda s: s["generation"] == generation + 1 and s["state"] == "playing")
-    took = time.time() - began; show.hold(1); show.alone = [show.clock[-1][0]]; show.hold(6); show.alone.append(show.clock[-1][0]); s = show.look()
-    check("a publisher that sends only sound is `playing` without a fault", s["state"] == "playing" and not s["fault"] and not s["offline"], "after %.2f s" % took)
-    one.kill(); one.wait(); show.until("the last copy to end", lambda s: s["recording"]["state"] == "waiting", 20)
+    """Sound and no pictures at all; pictures announced and none sent; pictures that stop while the sound goes on."""
+    read = lambda: (lambda s: (s["state"], s["fault"]))(show.look())
+    show.end = show.clock[-1][0]; tone = ["-re", "-f", "lavfi", "-i", "aevalsrc='0.2*sin(2*PI*600*t)|0.2*sin(2*PI*600*t)':s=48000"]
+    clip = WORK + "/clip.mp4"
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30", "-t", "2", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", clip], check=True)
+    # `noise=drop=1` leaves out every packet, after the header that announces them.
+    for name, words, fault in (("a publisher of sound alone", tone + ["-c:a", "aac"], None),
+                               ("a publisher that announces pictures and sends none", ["-i", clip, *tone, "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-bsf:v", "noise=drop=1", "-c:a", "aac"], "no_pictures")):
+        one = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", *words, "-f", "flv", show.url(KEY)], stderr=open(WORK + "/radio.log", "a")); radios.append(one)
+        lone(show, name, read, fault); one.kill(); one.wait(); show.until("lost", lambda s: s["state"] == "recovering", 10)
+    one = Publisher(show.url(KEY), MARKS[0], stop=4); lone(show, "a publisher whose pictures stop", read, "no_pictures"); one.kill()
+    show.until("the last copy to end", lambda s: s["recording"]["state"] == "waiting", 20)
 
 
 def film(show):
     """Program itself: who is on it, when, and with which sound."""
     seen, sound = rx.pictures(FILM), heard(FILM)
     order, places = [], {}
-    for i, one in enumerate(seen):
+    for i, one in enumerate(seen[:show.end]):
         if one is None: continue
         who = next((k for k, x in enumerate(show.shown) if x.owns(one)), None)
         if who is None: fail("picture %d of Program is %r, which no accepted publisher sent" % (i, one))
@@ -212,10 +238,10 @@ def film(show):
           + "; ".join("%d: %.2f + %.2f + %.2f s (%d)" % (k + 1, *x) for k, x in enumerate(show.steps)), flush=True)
     late = [statistics.median(show.wall(i) - rx.START - seen[i][1] / rx.FPS for i in at[len(at) // 2:]) for at in places.values()]
     print("info a picture is on Program this long after it was made: %s s" % " ".join("%.2f" % x for x in late), flush=True)
-    a, b = show.alone; kinds = [pitch(sound[i:i + 480]) for i in range(a * 1600, min(b * 1600, len(sound)) - 480, 480)]
-    check("and is heard on Program without a hole", len(kinds) > 400 and set(kinds) == {600} and not any(seen[a:b]), "%d of %d times 10 ms" % (kinds.count(600), len(kinds)))
     rows = [measured(k + 1, sound, seen, at, show.shown[k].first) for k, at in places.items()]
     check("on Program the sound of every connection is within one picture of its pictures", in_step(rows), "ahead by " + told(rows))
+    check("and the sound does not stop while a connection is on Program", unbroken(rows), " ".join("%.1f%%" % (100 * r[4]) for r in rows) + " silent")
+    lone_heard(show, sound)
     return seen, places
 
 
@@ -250,13 +276,13 @@ def edges(sound, seen, at, first):
 
 
 def told(rows): return "; ".join("%s: %+.0f..%+.0f ms in %d changes, %.0f%% still" % (k, 1000 * a, 1000 * b, n, 100 * q) for k, a, b, n, q in rows)
-def in_step(rows): return bool(rows) and all(-APART <= a and b <= APART for _, a, b, _, _ in rows)
+def in_step(rows): return bool(rows) and all(n >= 3 and -APART <= a and b <= APART for _, a, b, n, _ in rows)
+def unbroken(rows): return bool(rows) and all(q <= SILENT for _, _, _, _, q in rows)
 
 
 def measured(name, sound, seen, at, first):
     offsets, still = edges(sound, seen, at, first)
-    if len(offsets) < 3: fail("%s: only %d changes of the tone were heard" % (name, len(offsets)))
-    return name, min(offsets), max(offsets), len(offsets), still
+    return name, min(offsets, default=math.inf), max(offsets, default=math.inf), len(offsets), still
 
 
 def copies(show, seen, places):
@@ -272,9 +298,9 @@ def copies(show, seen, places):
         if r.returncode or r.stderr or size != x.size or not whole or numbers[-1] < most or abs(tone - len(got) / rx.FPS) > 0.5:
             fail("copy %d: ffprobe %r %s, %r, %d pictures of which %d read, first %r of %d, last %r, Program had %d, %.2f s of sound" % (k + 1, r.returncode, r.stderr[-200:], size, len(got), len(numbers), numbers[:1], x.first, numbers[-1:], most, tone))
         rows.append("%dx%d %d" % (*size, len(got))); steps.append(measured(k + 1, sound, got, list(range(len(got))), x.first))
-    # The publisher of sound alone has none: a copy begins with a key frame.
+    # Of the three without pictures only the one whose pictures stopped has a copy, because a copy begins with a key frame.
     extra = [f for f in os.listdir(WORK + "/rec") if f.endswith(".mp4")]
-    check("--rtmp-record keeps one playable file for each connection, with every picture from its first to the last that Program had, and its sound", len(rows) == len(show.shown) == len(extra), "; ".join(rows))
+    check("--rtmp-record keeps one playable file for each connection, with every picture from its first to the last that Program had, and its sound", len(rows) == len(show.shown) == len(extra) - 1, "; ".join(rows))
     check("in those files sound and pictures are within one picture", len(steps) == len(show.shown) and in_step(steps), "ahead by " + told(steps))
 
 

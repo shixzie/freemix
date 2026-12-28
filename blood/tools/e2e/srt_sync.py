@@ -26,7 +26,7 @@ class Show:
         with open(bundle + "/project.json", "w") as f: json.dump(whole, f)
         self.d = data_daemon.Daemon(rr.p, bundle, "--srt-input", "%d=caller:127.0.0.1:%d" % (CALLS, self.call), "--srt-input", "%d=listener:127.0.0.1:%d" % (LISTENS, self.door),
                                     "--record-program", FILM, "--record-on-start", wait=90)
-        self.clock, self.spans = [], []
+        self.clock, self.spans, self.alone, self.before = [], [], [], 0
         self.until("a recording", lambda m: self.accepted(m))
 
     @staticmethod
@@ -48,7 +48,18 @@ class Show:
         end = time.time() + seconds
         while time.time() < end: self.look(); time.sleep(0.25)
 
-    def playing(self, number): self.until("input %d plays" % number, lambda m: next(r for r in m["inputs"] if r["input"] == number)["state"] == "playing")
+    @staticmethod
+    def row(m, number): return next(r for r in m["inputs"] if r["input"] == number)
+
+    @staticmethod
+    def pictures(m, number): return next(r for r in m["srt"]["inputs"] if r["input"] == number)["pictures"]
+
+    def mark(self, number): self.before = self.pictures(self.look(), number)
+
+    def playing(self, number):
+        """Since `mark` it has had pictures too: on a daemon that plays sound without them the state alone says little."""
+        m = self.until("input %d plays" % number, lambda m: self.row(m, number)["state"] == "playing" and self.pictures(m, number) > self.before + 15, 45)
+        print("info input %d has pictures; %d connections were lost so far" % (number, next(r for r in m["srt"]["inputs"] if r["input"] == number)["retries"]), flush=True)
 
     def on_air(self, name, number, sender):
         """Input `number` plays: it is on Program for a while, and which pictures that are is noted."""
@@ -63,14 +74,18 @@ class Show:
 def story(show):
     stream = rr.Publisher("udp://127.0.0.1:%d?pkt_size=1316" % show.feed, CALLS, form="mpegts", gop=GOP); time.sleep(2)
     for k in range(JOINS):
+        show.mark(CALLS)
         relay = subprocess.Popen(["srt-live-transmit", "-q", "udp://127.0.0.1:%d" % show.feed, "srt://127.0.0.1:%d?mode=listener&transtype=live&passphrase=%s" % (show.call, WORD)],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         relays.append(relay); show.playing(CALLS); show.on_air("joined %d" % (k + 1), CALLS, stream)
-        relay.kill(); relay.wait(); show.until("lost", lambda m: next(r for r in m["inputs"] if r["input"] == CALLS)["state"] != "playing")
+        relay.kill(); relay.wait(); show.until("lost", lambda m: show.row(m, CALLS)["state"] == "recovering")
         # Where between two key frames the next one joins is left to chance; this keeps two from joining at the same place.
         time.sleep(0.9 * (k + 1))
-    encoder = rr.Publisher("srt://127.0.0.1:%d?mode=caller&transtype=live&passphrase=%s" % (show.door, WORD), LISTENS, form="mpegts", gop=60)
+    show.mark(LISTENS); encoder = rr.Publisher("srt://127.0.0.1:%d?mode=caller&transtype=live&passphrase=%s" % (show.door, WORD), LISTENS, form="mpegts", gop=60)
     show.playing(LISTENS); show.on_air("called by an encoder", LISTENS, encoder); show.hold(0.5)
+    encoder.kill(); show.until("lost", lambda m: show.row(m, LISTENS)["state"] != "playing")
+    encoder = rr.Publisher("srt://127.0.0.1:%d?mode=caller&transtype=live&passphrase=%s" % (show.door, WORD), LISTENS, form="mpegts", gop=60, stop=4)
+    rr.lone(show, "a sender whose pictures stop", lambda: (lambda r: (r["state"], r.get("fault")))(show.row(show.look(), LISTENS)), "no_pictures"); encoder.kill()
 
 
 def film(show):
@@ -78,11 +93,14 @@ def film(show):
     for name, sender, begin, end in show.spans:
         at = [i for i in range(begin, min(end, len(seen))) if seen[i]]
         wrong = [seen[i] for i in at if not sender.owns(seen[i])]
-        if wrong or len(at) < HOLD * rx.FPS * 0.8: rr.fail("%s: %d of %d pictures of Program can be read, %d are not the sender's, such as %r" % (name, len(at), end - begin, len(wrong), wrong[:1]))
+        rr.check("%s: Program has the sender's pictures" % name, not wrong and len(at) >= HOLD * rx.FPS * 0.8, "%d of %d can be read, %d are not the sender's" % (len(at), end - begin, len(wrong)))
+        if not at: continue
         rows.append(rr.measured(name, sound, seen, at, sender.first))
         late.append(statistics.median(show.wall(i) - rx.START - seen[i][1] / rx.FPS for i in at))
     print("info a picture is on Program this long after it was made: %s s" % " ".join("%.2f" % x for x in late), flush=True)
     rr.check("on Program the sound of every SRT connection is within one picture of its pictures", len(rows) == JOINS + 1 and rr.in_step(rows), "ahead by " + rr.told(rows))
+    rr.check("and the sound does not stop while one is on Program", rr.unbroken(rows), " ".join("%.1f%%" % (100 * r[4]) for r in rows) + " silent")
+    rr.lone_heard(show, sound)
 
 
 def main():

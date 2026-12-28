@@ -1,7 +1,8 @@
 #!/bin/sh
 # A real RTMP publisher (FFmpeg) that is killed and comes back, against the daemon's own listener (IN-016). Its input is on
 # Program all the time, and the recording of Program is judged: every picture carries the number of the moment it was made
-# and the mark of its connection, and the tone changes on each whole second of the stream.
+# and the mark of its connection, and the tone changes on each whole second of the stream. Last come three publishers whose
+# sound has no pictures: none at all, announced and never sent, and pictures that stop.
 #   RTMP_RETURNS=5           times that the publisher is killed and started again
 #   RTMP_HOLD_S=7            seconds that each connection stays; more for a long session
 #   RTMP_BREAK=sound         sends the sound 200 ms early: the run must then fail
