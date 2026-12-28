@@ -41,6 +41,8 @@ priv struct StingerLoad {
     frame_bytes: u64 = 0
     /// Pictures of the whole clip as its file claims, or 0. See stinger_stage.blood.
     length: u64 = 0
+    /// Bytes that a read to the end has shown it to take, else 0.
+    measured: u64 = 0
     /// How the clip was opened, for its later passes.
     spec: Option<freemix.live_source.SourceSpec> = .None
     /// Pictures in memory of a clip that is not kept whole, else 0. See stinger_roll.blood.
@@ -258,7 +260,8 @@ priv fn reconcile_stingers(mut live: MediaState, show: freemix.engine.ShowState)
             .Ok(id) => {
                 live.stingers.loads[i].reader = .Some(id)
                 live.stingers.loads[i].report.state = "loading"
-                // Only now that the file is there.
+                // Only now that the file is there, and only for a clip that can stay.
+                if clip_places(live) > freemix.live_video.STINGER_PLACES && !stinger_hopeful(live, show, i) { live.stingers.loads[i].counting = true }
                 make_places(mut live, show)
             }
             .Err(error) => {
@@ -334,6 +337,7 @@ priv fn load_blocks(mut clip: StingerLoad, mut bytes: u64, id: u64) -> bool
             .Ended => {
                 if clip.counting {
                     let whole = clip.needs
+                    clip.measured = whole
                     wait_for_room(mut clip, whole)
                     fail freemix.live_source.SourceError.Capacity
                 }
@@ -391,6 +395,7 @@ priv fn pump_stingers(mut pool: StingerPool, mut video: freemix.live_video.Cache
                 return
             }
         }
+        if result is .Ok(true) { clip.measured = clip.report.bytes }
         pool.bytes -= clip.report.bytes
         let _ = try freemix.live_source.Sources.reserve_stinger_bytes(pool.bytes)
         // The clips of image sequences can take the last place while this one is read.

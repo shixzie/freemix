@@ -18,6 +18,8 @@ priv struct StingImageLoad {
     /// A slice is queued or running.
     out: bool = false
     reserved: u64 = 0
+    /// Its files were listed before this frame, so `make_places` has seen that it wants a place.
+    placed: bool = false
     /// As in `StingerLoad`.
     needs: u64 = 0
     shared: u64 = 0
@@ -166,6 +168,7 @@ priv fn sting_image_clip(id: u64, load: StingImageLoad, canvas: freemix.live_sou
 priv fn reconcile_sting_images(mut images: StingImages, mut pool: StingerPool, mut video: freemix.live_video.Cache,
     timed: TimedImages, show: freemix.engine.ShowState)
     needs { TimedImageQueue, freemix.live_source.Sources } {
+    for load in mut images.loads { load.placed = load.reserved > 0 }
     let i = 0u64
     while i < images.loads.len() {
         let keep = stinger_uses(show, images.loads[i].ticket.input) && sting_image_current(images.loads[i], show)
@@ -203,6 +206,15 @@ priv fn reconcile_sting_images(mut images: StingImages, mut pool: StingerPool, m
         }
         return
     }
+}
+
+/// Whether a listed clip must wait for the next frame, because all places are taken and `make_places` has not seen it yet.
+/// Without that a short one could be finished first, find no place and be read again.
+priv fn sting_image_waits(images: StingImages, pool: StingerPool) -> bool {
+    let places = 0u64
+    for clip in pool.loads { if clip.report.state != "failed" { places += 1 } }
+    for load in images.loads { if load.report.state != "failed" { places += 1 } }
+    places > freemix.live_video.STINGER_PLACES && (images.loads.any { load => load.clip.is_some() && load.reserved > 0 && !load.placed })
 }
 
 /// The next slice of work, if none is out. Offer it only to a queue with room.
@@ -307,7 +319,7 @@ priv fn service_sting_images(mut clips: StingImages, mut stingers: StingerPool, 
             finish_sting_image(mut clips, mut stingers, delivery.input, installed, video.stinger_count() >= freemix.live_video.STINGER_PLACES)
         }
     }
-    if !TimedImageQueue.room() { return }
+    if !TimedImageQueue.room() || sting_image_waits(clips, stingers) { return }
     let .Some(clip) = next_sting_slice(mut clips) else { return }
     let ticket = clip.ticket()
     let request = TimedImageRequest { root: images.root.clone(), job: clip.placeholder(), clip: .Some(move clip) }

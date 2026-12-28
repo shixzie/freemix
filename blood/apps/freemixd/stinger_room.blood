@@ -25,11 +25,13 @@ priv fn clip_places(live: MediaState) -> u64 {
     count
 }
 
-/// Of these, without the movies whose file is not open yet.
+/// Of these, those that a pad may lose its clip to: without movies that are not open yet or are only counted, and without
+/// image sequences whose files are not listed yet.
 priv fn clips_loaded(live: MediaState) -> u64 {
-    let queued = 0u64
-    for clip in live.stingers.loads { if clip.report.state == "queued" { queued += 1 } }
-    clip_places(live) - queued
+    let early = 0u64
+    for clip in live.stingers.loads { if clip.report.state == "queued" || clip.counting { early += 1 } }
+    for load in live.sting_images.loads { if load.report.state != "failed" && load.reserved == 0 { early += 1 } }
+    clip_places(live) - early
 }
 
 priv fn refused_for_room(clip: StingerLoad) -> bool { clip.needs > 0 && clip.report.state == "failed" }
@@ -81,6 +83,8 @@ priv fn next_pad_clip(live: MediaState, show: freemix.engine.ShowState) -> Optio
 /// Reads a clip again from its beginning. It holds nothing at this point.
 priv fn queue_clip(mut clip: StingerLoad, mut generation: u64, whole: bool) {
     generation = generation.wrapping_add(1)
+    // What was measured was the whole clip or its head.
+    if clip.whole != whole { clip.measured = 0 }
     clip.whole = whole
     clip.needs = 0
     clip.shared = 0
@@ -183,8 +187,33 @@ priv fn place_free(live: MediaState, show: freemix.engine.ShowState) -> bool {
     live.video.stinger_count() < freemix.live_video.STINGER_PLACES || spare_place(live, show, true).is_some()
 }
 
+/// Bytes that a movie will hold once it is loaded: measured when it was read before, else from the length its file claims.
+/// 0 if nothing is known. A deep picture is twice as large, which the first read finds out.
+priv fn clip_wants(clip: StingerLoad) -> u64 needs { StingerPasses } {
+    if clip.measured > 0 { return clip.measured }
+    let .Some(spec) = clip.spec else { return 0 }
+    let .Some(canvas) = spec.video else { return 0 }
+    if clip.length == 0 || clip.rate.num == 0 { return 0 }
+    if clip.length > 3600 { return std.u64.MAX }
+    let one = canvas.width * canvas.height * 4
+    let kept = if clip.whole || !StingerPasses.working() { clip.length } else { std.num.min(clip.length, stinger_head_places(one, clip.rate)) }
+    // Two channels of f32 for each sample.
+    kept * one + clip.length * 48_000 * clip.rate.den / clip.rate.num * 8
+}
+
+/// Whether the Stinger whose file has just opened can be kept if all idle pads give way. If not, no pad loses its clip to
+/// it: it is only read to learn how many bytes it takes, as one that finds no room on the way is.
+priv fn stinger_hopeful(live: MediaState, show: freemix.engine.ShowState, index: u64) -> bool needs { freemix.live_source.Sources, StingerPasses } {
+    let wants = clip_wants(live.stingers.loads[index])
+    if wants == 0 { return true }
+    let held = live.stingers.bytes
+    let spare = 0u64
+    for clip in live.stingers.loads { spare += grid_spare(live.stingers, clip, show) }
+    wants <= stinger_room(held - spare) && second_limit_takes(held, held - spare, wants)
+}
+
 /// Takes the places of pads for Stingers. A movie whose file is not open yet takes none that is in use: it may never load.
-/// An image sequence takes its place at once.
+/// Nor does an image sequence before its files are listed. It waits for this function then (`sting_image_waits`).
 priv fn make_places(mut live: MediaState, show: freemix.engine.ShowState) needs { freemix.live_source.Sources } {
     while clip_places(live) > freemix.live_video.STINGER_PLACES {
         let spare = spare_place(live, show, false)
