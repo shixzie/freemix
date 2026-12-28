@@ -60,7 +60,7 @@ priv fn rp_desk(spec: SinkSpec, script: str, arg: str, sounds: u64, cut_at: u64)
     }
 }
 
-priv bundle RpRig = { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Clock.Live, std.sys.SystemFs, VolumeSys, std.tasks.PoolTasks }
+priv bundle RpRig = { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, VolumeSys, std.tasks.PoolTasks }
 
 test "recorder pipe: the reader takes a movie of megabytes to a picture while its owner does nothing" {
     provide { RpRig } {
@@ -156,11 +156,11 @@ test "recorder pipe: a killed ProRes encoder leaves the same with the reader and
         let done = scope {
             let reader = fork { record_reader() }
             let worker = fork { provide { Volume.Posix } { record_worker() } }
-            let checked = try check_killed(fault_mov(.Prores, root), root)
+            let checked: Option<()> = try check_killed(fault_mov(.Prores, root), root)
             RecordDesk.close()
             let _ = std.tasks.Task.join(move reader)
             let _ = std.tasks.Task.join(move worker)
-            checked.is_ok()
+            checked.is_some()
         }
         assert done
     } } } }

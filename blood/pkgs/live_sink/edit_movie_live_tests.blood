@@ -195,8 +195,8 @@ test "editing movie: eight neighbouring luma codes of a 10-bit mix are eight cod
             for n in 0..8 {
                 // P010: the code in the high ten bits, then as much chroma as half the luma.
                 let frame = std.bytes.Bytes.with_capacity(spec.frame_bytes())
-                for _ in 0..320 * 180 { frame.push_u16_le(((500 + n) * 64).to_u16()) }
-                for _ in 0..320 * 90 { frame.push_u16_le(512 * 64) }
+                for _ in 0u64..320 * 180 { frame.push_u16_le(((500 + n) * 64).to_u16()) }
+                for _ in 0u64..320 * 90 { frame.push_u16_le(512 * 64) }
                 assert Sinks.push(h, frame.view_of(), sound)? == .Queued
             }
             Sinks.stop(h)?

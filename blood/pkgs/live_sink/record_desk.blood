@@ -336,13 +336,29 @@ pub layer RecordDesk.Live: RecordDesk {
     fn hold(id: u64, sound: [f32]) -> bool {
         board.with { mut b =>
             let ok = true
-            for p in mut b.posts { if p.id == id && !p.view.ended { ok = hold_sound(mut p.pcm, mut p.held, sound) } }
+            for p in mut b.posts {
+                if p.id != id || p.view.ended { continue }
+                let pcm = std.mem.replace(mut p.pcm, std.VecDeque.new())
+                let held = p.held
+                ok = hold_sound(mut pcm, mut held, sound)
+                p.pcm = move pcm
+                p.held = held
+            }
             ok
         }
     }
 
     fn extend(id: u64, sound: [f32]) {
-        board.with { mut b => { for p in mut b.posts { if p.id == id { extend_sound(mut p.pcm, mut p.held, sound) } } } }
+        board.with { mut b =>
+            for p in mut b.posts {
+                if p.id != id { continue }
+                let pcm = std.mem.replace(mut p.pcm, std.VecDeque.new())
+                let held = p.held
+                extend_sound(mut pcm, mut held, sound)
+                p.pcm = move pcm
+                p.held = held
+            }
+        }
     }
 
     fn sounds(id: u64, count: u64) -> Vec<Vec<u8>> {
