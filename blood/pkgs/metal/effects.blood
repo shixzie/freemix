@@ -9,15 +9,32 @@ static int3 rounded(int3 n, int d) {
     int3 q = (int3(abs(n)) + d/2) / d;
     return select(-q, q, n >= 0);
 }
-static int4 field_pixel(device const uchar4 *src, uint w, uint h, uint x, uint y, uint mode, int threshold) {
+// Whether the fields show different moments around a group of pixels: `is_combed` of the
+// CPU, with its constants packed into `rule` by `comb_rule`.
+static bool combed(device const uchar4 *src, uint w, uint h, uint x, uint y, uint rule) {
+    if (h < 5) return true;
+    int least = int(rule & 255u), across = int((rule >> 8) & 15u), within = int((rule >> 12) & 15u), middle = int((rule >> 16) & 255u);
+    uint group = rule >> 24, count = min(group, w);
+    uint left = min(x - x % group, w - count), top = min(max(y, 2u) - 2, h - 5);
+    int4 sum = int4(0);
+    for (uint i = top*w + left; i < top*w + left + count; i++) {
+        int4 a = int4(src[i]), b = int4(src[i+w]), c = int4(src[i+2*w]), d = int4(src[i+3*w]), e = int4(src[i+4*w]);
+        sum += across * int4(abs(a-b) + abs(b-c) + abs(c-d) + abs(d-e));
+        sum -= within * int4(abs(a-c) + abs(c-e)) + middle * int4(abs(b-d));
+    }
+    return sum.r + sum.g + sum.b + sum.a > least * int(count);
+}
+static int4 field_pixel(device const uchar4 *src, uint w, uint h, uint x, uint y, uint mode, uint rule) {
     uint a = y & ~1u, b = min(a + 1, h - 1);
     int4 even = int4(src[a*w+x]), odd = int4(src[b*w+x]);
     if (mode == 1) return even;
     if (mode == 2) return odd;
     if (mode == 3) {
-        uint up = max(y, 2u) - 2, down = min(y+2, h-1);
-        int4 field = (int4(src[up*w+x]) + int4(src[down*w+x]) + 1) >> 1;
-        if (any(int4(abs(int4(src[y*w+x]) - field)) >= threshold)) return field;
+        if (y == a) return even;
+        int4 next = int4(src[(y+1 < h ? y+1 : a)*w+x]);
+        // `comb_pixel`: what lies between both lines stays.
+        if (!any(odd > max(even, next)) && !any(odd < min(even, next))) return odd;
+        return combed(src, w, h, x, y, rule) ? (even + next + 1) >> 1 : odd;
     }
     return (even + odd + 1) >> 1;
 }
@@ -47,7 +64,7 @@ kernel void layer_effects(device const uchar4 *src [[buffer(0)]], device uchar4 
             break;
         }
         case 5: flip_x ^= (a != 0); flip_y ^= (b != 0); break;
-        case 6: v = field_pixel(src, w, h, x, y, uint(a), b); break;
+        case 6: v = field_pixel(src, w, h, x, y, uint(a), uint(b)); break;
         }
         v = clamp(v, 0, 255);
     }
@@ -57,6 +74,12 @@ kernel void layer_effects(device const uchar4 *src [[buffer(0)]], device uchar4 
 }
 """
 
+priv fn comb_rule() -> u32 {
+    freemix.compositor.COMB_FLOOR.to_u32() | (freemix.compositor.COMB_ACROSS.to_u32() << 8)
+        | (freemix.compositor.COMB_WITHIN.to_u32() << 12) | (freemix.compositor.COMB_MIDDLE.to_u32() << 16)
+        | (freemix.compositor.COMB_GROUP.to_u32() << 24)
+}
+
 priv fn effect_code(step: freemix.compositor.VideoEffect) -> [u32; 3] fails { MetalError } {
     match step {
         .Levels { black, white } if white > black => [1u32, black.to_u32(), (white - black).to_u32()]
@@ -65,7 +88,7 @@ priv fn effect_code(step: freemix.compositor.VideoEffect) -> [u32; 3] fails { Me
         .Saturation { amount } if amount >= -100 && amount <= 100 => [3u32, (100 + amount).to_u32(), 0u32]
         .Sharpen { amount } if amount >= 0 && amount <= 1000 => [4u32, amount.to_u32(), 0u32]
         .Flip { horizontal, vertical } => [5u32, if horizontal { 1u32 } else { 0u32 }, if vertical { 1u32 } else { 0u32 }]
-        .Deinterlace { mode } if mode <= 3 => [6u32, mode.to_u32(), freemix.compositor.DEINTERLACE_MOTION_THRESHOLD.to_u32()]
+        .Deinterlace { mode } if mode <= 3 => [6u32, mode.to_u32(), comb_rule()]
         _ => fail MetalError.UnsupportedPlan { detail: "blur or invalid layer effect" }
     }
 }

@@ -170,6 +170,32 @@ priv fn effect_channel(v: f32, luma: f32, effect: VideoEffect) -> f32 {
     }
 }
 
+/// `is_combed` on a straight signal. The sums are kept in eight lanes, two
+/// pixels each, so that the vectors of float_rows.blood get the same bits.
+@budget(max_heap_allocs: 0)
+priv fn is_float_combed(signal: [f32], width: u64, height: u64, x: u64, y: u64) -> bool {
+    let .Some((left, count, top)) = comb_window(width, height, x, y) else { return true }
+    let line = width * 4
+    let sum: [f32; 8] = [0.0f32; 8]
+    for n in 0..count * 4 {
+        let i = top * line + left * 4 + n
+        let (a, b, c, d, e) = (signal[i], signal[i + line], signal[i + 2 * line], signal[i + 3 * line], signal[i + 4 * line])
+        let across = (a - b).abs() + (b - c).abs() + (c - d).abs() + (d - e).abs()
+        let within = ((a - c).abs() + (c - e).abs()) * COMB_WITHIN.to_f32() + (b - d).abs() * COMB_MIDDLE.to_f32()
+        sum[n % 8] = sum[n % 8] + (across * COMB_ACROSS.to_f32() - within)
+    }
+    comb_over(sum, count)
+}
+
+/// The end of `is_float_combed`. Half a code more than in 8 bits, where the
+/// sums are whole numbers: rounding cannot turn a tie there.
+@inline(always)
+priv fn comb_over(sum: [f32; 8], count: u64) -> bool {
+    let all: f32 = 0.0
+    for v in sum { all += v }
+    all * 255.0 > (COMB_FLOOR * count.to_i64()).to_f32() + 0.5
+}
+
 /// `apply_video_effect` on a straight signal. Results are not clipped, so a
 /// later effect can bring back what an earlier one pushed out of range.
 pub fn apply_float_effect(signal: [f32], width: u64, height: u64, effect: VideoEffect) -> Vec<f32> fails { FloatError } {
@@ -213,22 +239,22 @@ pub fn apply_float_effect(signal: [f32], width: u64, height: u64, effect: VideoE
                     let even = y - y % 2
                     let odd = std.num.min(even + 1, last)
                     let own = if mode == 1 { even } else if mode == 2 { odd } else { y }
-                    let other = if mode == 1 || mode == 2 { own } else if y == even { odd } else { even }
-                    let first = (own * width + x) * 4
-                    let second = (other * width + x) * 4
-                    if mode == 3 {
-                        let up = ((if y >= 2 { y - 2 } else { 0u64 }) * width + x) * 4
-                        let down = (std.num.min(y + 2, last) * width + x) * 4
-                        let moving = false
+                    let other = if mode != 0 { own } else if y == even { odd } else { even }
+                    if mode == 3 && y % 2 == 1 && is_float_combed(signal, width, height, x - x % COMB_GROUP, y) {
+                        let below = if y < last { y + 1 } else { even }
+                        // `comb_pixel`: what lies between both lines stays.
+                        let out_of = false
                         for k in 0..4 {
-                            let field = (signal[up + k] + signal[down + k]) / 2.0
-                            if (signal[i + k] - field).abs() * 255.0 >= DEINTERLACE_MOTION_THRESHOLD.to_f32() { moving = true }
+                            let (v, a, b) = (signal[i + k], signal[(even * width + x) * 4 + k], signal[(below * width + x) * 4 + k])
+                            if (v > a && v > b) || (v < a && v < b) { out_of = true }
                         }
-                        if moving {
-                            first = up
-                            second = down
+                        if out_of {
+                            own = even
+                            other = below
                         }
                     }
+                    let first = (own * width + x) * 4
+                    let second = (other * width + x) * 4
                     for k in 0..4 { out[i + k] = (signal[first + k] + signal[second + k]) / 2.0 }
                 }
                 _ => {

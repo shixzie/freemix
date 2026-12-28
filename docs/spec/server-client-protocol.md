@@ -4459,6 +4459,14 @@ Protocol 2.117 adds a deinterlace layer effect (schema 89).
   keeps the top field and 2 the bottom field (each line shows the even or
   odd line of its pair); a last unpaired line stays. The native
   compositor matches the CPU reference as closely as the other effects.
+- The parameter now goes to `3`, the adaptive mode, which is also what
+  vMix's Deinterlace switch selects. It keeps the top field on its lines.
+  A line of the bottom field stays where both fields fit together. Where
+  they are combed, its pixels that stick out from the lines above and
+  below become the mean of those two. Combs are found for groups of eight
+  pixels from the five lines around them, by comparing the differences
+  between the fields with those inside each field. It sees one picture
+  only, so a still pattern of alternating single lines counts as combed.
 - Durability (schema 89): a layer effect may be `deinterlace`; schema 88
   projects are refused.
 - Studio's EFFECTS inspector offers Deinterlace with a Fields choice
