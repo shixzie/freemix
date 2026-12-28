@@ -1,7 +1,7 @@
 """What tablets with the Clocks page cost the show thread of the real freemixd: none, one and twenty.
 
 Each asks for the page every 0.5 s over a connection of its own, as its script does; half are operators, half
-administrators, and the clock runs. The time is the kernel's count for the show thread, so the machine's load is not in it.
+graphics, and the clock runs. Those of one role share a sign-in, as only the builds matter here. The time is the kernel's count for the show thread, so the machine's load is not in it.
 usage: FM_BIN=... FM_WORK=... web_clocks_cost.py [PAGE]
 """
 import http.client, json, re, sys, threading, time, urllib.parse
@@ -28,20 +28,27 @@ class Show(web_daemon.Daemon):
         return int(open("/proc/%d/task/%d/schedstat" % (self.child.pid, self.child.pid)).read().split()[0])
 
 
+def sign_in(show, role):
+    """The cookie of a new session. Graphics has no token: that role is a paired device."""
+    link, home = show.connect(), "http://127.0.0.1:%d" % show.port
+    link.request("GET", "/operator")
+    first = link.getresponse()
+    word = re.search(r"name='csrf' value='([0-9a-f]+)'", first.read().decode()).group(1)
+    proof = {"token": show.keys[role]} if role in show.keys else {"code": show.ask("pair " + role)["code"], "name": "cost"}
+    form = urllib.parse.urlencode(dict(proof, csrf=word, page=PAGE))
+    link.request("POST", "/login", form, {"Cookie": first.getheader("Set-Cookie").split(";")[0], "Origin": home, "Content-Type": "application/x-www-form-urlencoded"})
+    got = link.getresponse()
+    got.read()
+    link.close()
+    if got.status != 303: raise Failed("the sign-in as %s answered %d" % (role, got.status))
+    return next(v for k, v in got.getheaders() if k.lower() == "set-cookie" and v.startswith("__Host-freemix=")).split(";")[0]
+
+
 class Tablet(threading.Thread):
-    def __init__(self, show, role):
+    def __init__(self, show, jar):
         super().__init__(daemon=True)
         self.link, self.ending, self.asked, self.slowest, self.bad, self.size = show.connect(), False, 0, 0.0, None, 0
-        home = "http://127.0.0.1:%d" % show.port
-        self.link.request("GET", "/operator")
-        first = self.link.getresponse()
-        word = re.search(r"name='csrf' value='([0-9a-f]+)'", first.read().decode()).group(1)
-        form = urllib.parse.urlencode({"csrf": word, "page": PAGE, "token": show.keys[role]})
-        self.link.request("POST", "/login", form, {"Cookie": first.getheader("Set-Cookie").split(";")[0], "Origin": home, "Content-Type": "application/x-www-form-urlencoded"})
-        got = self.link.getresponse()
-        got.read()
-        if got.status != 303: raise Failed("the sign-in answered %d" % got.status)
-        self.jar = next(v for k, v in got.getheaders() if k.lower() == "set-cookie" and v.startswith("__Host-freemix=")).split(";")[0]
+        self.jar = jar
 
     def run(self):
         try:
@@ -59,7 +66,7 @@ class Tablet(threading.Thread):
 
 def look(show, count):
     """Processor time of the show thread in ms a second, the requests answered and the late frames, with `count` tablets."""
-    crowd = [Tablet(show, ("operator", "admin")[i % 2]) for i in range(count)]
+    crowd = [Tablet(show, jars[i % 2]) for i in range(count)]
     for one in crowd:
         one.start()
         time.sleep(0.5 / count)
@@ -79,6 +86,7 @@ def look(show, count):
 
 show = Show("cost", tls=False)
 try:
+    jars = [sign_in(show, role) for role in ("operator", "graphics")]
     time.sleep(3)
     idle, _ = look(show, 0)
     one, few = look(show, 1)

@@ -1,4 +1,5 @@
-"""The Clocks page as an operator on a tablet and an administrator use it. Every step is checked at the show itself."""
+"""The Clocks page as an operator on a tablet and a graphics desk use it. An administrator's key does not sign in to a browser,
+so no page here does both. Every step is checked at the show itself."""
 import json, os, re, time
 import web_axe, web_daemon
 from web_cdp import check, story, wait
@@ -43,7 +44,7 @@ def run(browser, held):
         page.run("(window.__same=document.querySelector('#desk'),1)")
         return page
 
-    tablet, desk = enter("operator", 834, 1112, True), enter("admin", 1280, 900, False)
+    tablet, desk = enter("operator", 834, 1112, True), enter("graphics", 1280, 900, False)
     text = lambda page, css: page.run("(document.querySelector(%s)||{innerText:''}).innerText" % json.dumps(css))
     said = lambda page: page.run("document.getElementById('say').textContent")
     button = lambda op, on="": "[data-op=%s]%s" % (op, "[data-on='%s']" % on if on else "")
@@ -67,9 +68,10 @@ def run(browser, held):
     check("the other page sees it run", True, "%.2f s" % took)
     first = shown(desk)
     wait("its time moves", 5, lambda: shown(desk) != first)
-    wait("Start is off on both", 5, lambda: "running already" in off(tablet, button("clock-start")) and "running already" in off(desk, button("clock-start")))
-    press(desk, button("clock-pause"))
-    wait("the administrator's pause reaches the tablet", 10, lambda: state(tablet) == "Paused")
+    wait("Start says that it runs already", 5, lambda: "running already" in off(tablet, button("clock-start")))
+    check("graphics reads why the clock is not theirs", "only an operator" in off(desk, button("clock-pause")), off(desk, button("clock-pause")))
+    press(tablet, button("clock-pause"))
+    wait("the pause reaches the other page", 10, lambda: state(desk) == "Paused" and show.clock()["state"].lower() == "paused")
     held_at = show.clock()["value_ms"]
     press(tablet, button("clock-adjust", "60000"))
     wait("a minute more", 10, lambda: show.clock()["value_ms"] != held_at)
@@ -95,7 +97,7 @@ def run(browser, held):
     press(tablet, button("clock-reset"))
     wait("the clock is back at its start", 10, lambda: show.clock()["value_ms"] == 600000 and state(desk) == "At its start")
 
-    # Scores: an administrator's; an operator sees them and why they are not theirs.
+    # Scores: for graphics; an operator sees them and why they are not theirs.
     check("an operator reads why the score is off", "only graphics or an administrator" in off(tablet, button("score-home", "1")), off(tablet, button("score-home", "1")))
     press(desk, button("score-home", "2"))
     _, took = wait("the tablet sees the score", 10, lambda: board(tablet) == "2-0 Q1")
@@ -116,7 +118,7 @@ def run(browser, held):
     wait("both pages agree", 5, lambda: board(desk) == board(tablet) == "3-2 Q2")
 
     # In Arabic the page runs from right to left. A sign still stands before its number, and every refusal is in Arabic.
-    arabic = enter("admin", 1280, 900, False, "ar")
+    arabic = enter("graphics", 1280, 900, False, "ar")
     signs = """(bare=>[...document.querySelectorAll('[data-op=clock-adjust],[data-op=score-home]')].map(b=>{if(bare)b.removeAttribute('dir');
         const at=i=>{const r=document.createRange();r.setStart(b.firstChild,i);r.setEnd(b.firstChild,i+1);return r.getBoundingClientRect().left};return [b.textContent,at(0)<at(1)]}))"""
     drawn = arabic.run(signs + "(false)")
@@ -150,7 +152,7 @@ def run(browser, held):
 
     if browser.version.startswith("Chrome"):
         tool = web_axe.axe()
-        for page, name in ((desk, "administrator"), (tablet, "operator")):
+        for page, name in ((desk, "graphics desk"), (tablet, "operator")):
             page.run("document.querySelectorAll('#desk details').forEach(d=>d.open=true);1")
             page.run(tool + ";1")
             bad = page.run(web_axe.LOOK)["bad"]
@@ -166,7 +168,7 @@ def run(browser, held):
     sent = phone.run("""(async()=>{const d=document.getElementById('desk'),r=document.querySelector("[data-clock='7']");const a=await fetch('/desk/do',{method:'POST',body:new URLSearchParams({
         page:'/clocks',csrf:d.dataset.key,op:'clock-start',clock:'7',print:r.dataset.print,once:'c'.repeat(32)})});return (await a.json()).ok})()""")
     check("a viewer cannot start it", sent is False and show.clock()["state"].lower() == "idle" and show.revision() == before, sent)
-    for page, name in ((tablet, "operator"), (desk, "administrator"), (phone, "viewer")):
+    for page, name in ((tablet, "operator"), (desk, "graphics desk"), (phone, "viewer")):
         wide = page.run("[document.documentElement.scrollWidth,innerWidth]")
         check("the %s's page fits and never reloaded" % name, wide[0] <= wide[1] and page.run("window.__same===document.querySelector('#desk')"), wide)
         page.clean(name)
