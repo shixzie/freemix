@@ -10,7 +10,7 @@ test "hdr stream: white of an HDR stream comes out as a linear show has it, over
         for (name, curve, luma) in [("pq", "smpte2084", 143u64), ("hlg", "arib-std-b67", 180)] {
             let look = "nullsrc=s=640x360:r=25,trim=end_frame=200,format=yuv420p,geq=lum=${luma}:cb=128:cr=128,setparams=range=tv:color_primaries=bt2020:color_trc=${curve}:colorspace=bt2020nc"
             let whole = std.path.join(root, "${name}.ts")
-            let made = run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", look, "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-g", "25", whole])? &&
+            let made = run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", look, "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-g", "25", whole.clone()])? &&
                 run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-i", whole, "-c", "copy", "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod",
                     "-hls_segment_filename", std.path.join(root, "${name}-%d.ts"), std.path.join(root, "${name}.m3u8")])?
             if !made {

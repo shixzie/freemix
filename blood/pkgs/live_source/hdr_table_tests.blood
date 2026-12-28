@@ -2,7 +2,7 @@ namespace freemix.live_source
 
 // Whether a table is the one that was made and checked, on a real disk.
 
-priv fn kept_table(folder: str, data: [u8], signal: HdrSignal, open: bool = false) -> HdrTable needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn kept_table(folder: str, data: Vec<u8>, signal: HdrSignal, open: bool = false) -> HdrTable needs { std.sys.Fs } fails { std.sys.IoError } {
     let t = HdrTable { curve: signal.curve, primaries: signal.primaries, folder: folder.clone(), stage: .Ready }
     if open { std.sys.Fs.create_dir_mode(folder, 0o755)? } else { std.sys.Fs.create_dir_mode(folder, 0o700)? }
     t.home = .Some(std.sys.Fs.lstat(folder)?)
@@ -28,7 +28,7 @@ test "hdr table: a file that is not the checked one is not used, whoever changed
             bad[at + 1] = if bad[at + 1] < 128 { bad[at + 1] + 2 } else { bad[at + 1] - 2 }
             assert kept_table("${root}/bad${n}", bad, HLG_WIDE)?.stamp.is_none()
         }
-        assert kept_table("${root}/short", good[0..HDR_BYTES - 6], HLG_WIDE)?.stamp.is_none()
+        assert kept_table("${root}/short", good[0..HDR_BYTES - 6].to_vec(), HLG_WIDE)?.stamp.is_none()
         assert kept_table("${root}/pq", good, HdrSignal { curve: .Pq, primaries: .Rec2020 })?.stamp.is_none()
         assert kept_table("${root}/p3", good, HdrSignal { curve: .Hlg, primaries: .DisplayP3 })?.stamp.is_none()
         std.sys.Fs.symlink("${root}/a/table.rgb", "${root}/link.rgb")?
