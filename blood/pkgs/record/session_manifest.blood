@@ -167,6 +167,10 @@ pub struct SessionManifest {
     @std.Json(omit_empty: true) pub copies: Vec<SessionCopy> = []
     /// Set when the session has more recordings than a manifest lists. It is incomplete then, whatever `state` says.
     @std.Json(omit_empty: true) pub unlisted: Option<SessionUnlisted> = .None
+    /// Sound devices that ran dry, in the order of the frames.
+    @std.Json(omit_empty: true) pub dry: Vec<SessionDrySpell> = []
+    /// Set when there were more. Every one before this offset is listed.
+    @std.Json(omit_empty: true) pub dry_known_to: Option<u64> = .None
 }
 
 /// What was recorded in the session and is not in its manifest. The files themselves are whole.
@@ -307,6 +311,7 @@ pub fn check_session(m: SessionManifest) fails { SessionManifestError } {
             }
         }
     }
+    check_dry(m)?
     for i in 1..m.switches.len() { if m.switches[i].at < m.switches[i - 1].at { wrong("switches are out of order")? } }
 }
 
