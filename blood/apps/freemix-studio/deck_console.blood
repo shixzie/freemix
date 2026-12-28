@@ -300,6 +300,12 @@ priv fn read_deck_playlist(words: Vec<str>, input: freemix.protocol.WireInputId)
     .Some(.PlaylistSet { input, entries })
 }
 
+priv fn reel_sound_command(words: Vec<str>, id: u64) -> Option<DeckCommand> {
+    if id == 0 || words.len() != 4 { return .None }
+    let .Some(sound) = freemix.protocol.reel_sound_word(words[3]) else { return .None }
+    .Some(.Sound { reel: id, sound })
+}
+
 priv fn parse_reel_line(line: str, words: Vec<str>) -> DeckCommand {
     let count = words.len()
     if count == 1 { return .Reels }
@@ -343,11 +349,7 @@ priv fn parse_reel_line(line: str, words: Vec<str>) -> DeckCommand {
             for i in 3..count { rest.push(words[i].clone()) }
             match freemix.protocol.reel_music_words(rest) { .Ok(music) => .Music { reel: id, music: music.clone() }, .Err(how) => .Usage(how) }
         }
-        "sound" => {
-            if id == 0 || count != 4 { return usage }
-            let .Some(sound) = freemix.protocol.reel_sound_word(words[3]) else { return usage }
-            .Sound { reel: id, sound }
-        }
+        "sound" => reel_sound_command(words, id) ?? usage,
         "undo" => if count == 2 { .DoReel(.Undo) } else { usage },
         "redo" => if count == 2 { .DoReel(.Redo) } else { usage },
         "delete" => {

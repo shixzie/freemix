@@ -636,6 +636,19 @@ priv fn reel_output_frames(
     }
 }
 
+/// Whether a clip of the reel is heard, and the camera whose sound it has instead of its own.
+priv fn spec_sound(reel: ReelTimeline, spec: ReelClipSpec, event: ReplayEvent) -> (bool, Option<CameraId>) fails { ReelError } {
+    let audible = spec.program_audio && reel.sound != .Some(.Off)
+    let sound_angle: Option<CameraId> = .None
+    if audible && reel.sound is .Some(.Input { input }) {
+        let .Some(camera) = ReplayEvent.camera_of(event, input) else {
+            fail ReelError.SoundNotInEvent { event: spec.event_id, input }
+        }
+        if camera != spec.angle { sound_angle = .Some(camera) }
+    }
+    (audible, sound_angle)
+}
+
 /// Compiles clips against current captured events into exact output frames.
 pub fn ReelTimeline.compile(
     reel: ReelTimeline,
@@ -671,14 +684,7 @@ pub fn ReelTimeline.compile(
             fail ReelError.ReelTooLong { maximum: MAX_REEL_FRAMES }
         }
         let transition = ReelClipTransition.frames(spec.transition_in)
-        let audible = spec.program_audio && reel.sound != .Some(.Off)
-        let sound_angle: Option<CameraId> = .None
-        if audible && reel.sound is .Some(.Input { input }) {
-            let .Some(camera) = ReplayEvent.camera_of(event, input) else {
-                fail ReelError.SoundNotInEvent { event: spec.event_id, input }
-            }
-            if camera != spec.angle { sound_angle = .Some(camera) }
-        }
+        let (audible, sound_angle) = spec_sound(reel, spec, event)?
         let output_start = if compiled.len() == 0 {
             match spec.transition_in {
                 ReelClipTransition.Cut => {},
