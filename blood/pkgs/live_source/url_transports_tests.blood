@@ -22,9 +22,10 @@ priv fn collect(id: u64, ticks: u64, ms: u64) -> Got needs { Sources, std.sys.Cl
 }
 
 /// True, or false when a tool is missing and the machine does not have to have it.
-priv fn make_stream(path: str, seconds: u64) -> bool needs { freemix.process.Processes, std.sys.Env, std.test.Asserts } fails { freemix.process.ProcError } {
+/// Pictures and a tone as MPEG-TS. A playlist of it needs `aac`: FFmpeg 7.1 does not open one whose sound is MP2.
+priv fn make_stream(path: str, seconds: u64, sound: str = "mp2") -> bool needs { freemix.process.Processes, std.sys.Env, std.test.Asserts } fails { freemix.process.ProcError } {
     let made = run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=25:duration=${seconds}",
-        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=${seconds}", "-c:v", "mpeg2video", "-g", "5", "-c:a", "mp2", path.clone()])?
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=${seconds}", "-c:v", "mpeg2video", "-g", "5", "-c:a", sound.clone(), path.clone()])?
     assert made || std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
     made
 }
@@ -45,7 +46,7 @@ test "url transports: a playlist of three qualities downloads only the first" {
         defer std.test.TempDir.close_quiet(move dir)
         let root = std.test.TempDir.path(dir)
         let whole = std.path.join(root, "whole.ts")
-        if !make_stream(whole, 12)? { return }
+        if !make_stream(whole, 12, "aac")? { return }
         let master = "#EXTM3U\n".clone()
         for q in ["one", "two", "three"] {
             assert run("ffmpeg", ["-nostdin", "-v", "error", "-i", whole.clone(), "-c", "copy", "-f", "hls", "-hls_time", "1",
@@ -254,7 +255,7 @@ test "url transports: a playlist whose address does not say so plays, with and w
         defer std.test.TempDir.close_quiet(move dir)
         let root = std.test.TempDir.path(dir)
         let whole = std.path.join(root, "whole.ts")
-        if !make_stream(whole, 6)? { return }
+        if !make_stream(whole, 6, "aac")? { return }
         assert run("ffmpeg", ["-nostdin", "-v", "error", "-i", whole.clone(), "-c", "copy", "-f", "hls", "-hls_time", "1",
             "-hls_playlist_type", "vod", "-hls_segment_filename", std.path.join(root, "live%d.ts"), std.path.join(root, "live")])?
         // The last one is no stream at all.

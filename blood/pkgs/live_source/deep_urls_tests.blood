@@ -102,7 +102,7 @@ priv fn check_ramp(codec: str, pixel: str, height: u64, least: u64, transfer: fr
     if codec == "libx265" { how.append_cloned(["-x265-params", "pools=none:frame-threads=1:log-level=error"]) }
     how.append_cloned(["-f", "mpegts", few.clone()])
     let made = run("ffmpeg", how)? && run("ffmpeg", ["-nostdin", "-v", "error", "-stream_loop", "-1", "-i", few.clone(), "-f", "lavfi", "-i", "sine=sample_rate=48000",
-        "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "mp2", "-t", "12", "-f", "mpegts", file.clone()])?
+        "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-t", "12", "-f", "mpegts", file.clone()])?
     if !made {
         assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
         return

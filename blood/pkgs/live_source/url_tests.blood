@@ -101,7 +101,7 @@ test "url secrecy: real HLS and RTSP streams play from the script" {
         let root = std.test.TempDir.path(dir)
         let whole = std.path.join(root, "whole.ts")
         if !run("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=25:duration=3",
-            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3", "-c:v", "mpeg2video", "-g", "5", "-c:a", "mp2", whole.clone()])? {
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3", "-c:v", "mpeg2video", "-g", "5", "-c:a", "aac", whole.clone()])? {
             assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
             return
         }

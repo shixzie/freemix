@@ -210,17 +210,30 @@ test "url transports: a stream sent in bursts of a second plays without gaps onc
     } } }
 }
 
+/// Waits until a server that was only just started takes connections. On a busy machine that is seconds.
+priv fn server_up(port: u16) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 30_000 * NS_PER_MS
+    while std.sys.Clock.now() < until {
+        if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) {
+            std.sys.Net.close_quiet(move fd)
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
 test "url transports: a playlist waits for its reader, so nothing of it is lost" {
     provide { Host, std.sys.Net.Live } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
         let dir = std.test.TempDir.with_prefix("fmpace")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = std.test.TempDir.path(dir)
-        if !make_stream(std.path.join(root, "whole.ts"), 6)? { return }
+        if !make_stream(std.path.join(root, "whole.ts"), 6, "aac")? { return }
         assert run("ffmpeg", ["-nostdin", "-v", "error", "-i", std.path.join(root, "whole.ts"), "-c", "copy", "-f", "hls", "-hls_time", "2",
             "-hls_playlist_type", "vod", "-hls_segment_filename", std.path.join(root, "a-%d.ts"), std.path.join(root, "a.m3u8")])?
         let port = free_port()?
         let server = background("python3", ["-m", "http.server", "${port}", "--bind", "127.0.0.1"], root) catch { _ => return }
-        std.sys.Clock.sleep(std.time.millis(700))
+        assert server_up(port)
         let id = Sources.open(SourceSpec { input: .Url("http://127.0.0.1:${port}/a.m3u8"), video: .Some(SMALL), audio: true, retries: 0 })?
         assert drain(id, 1920, 1)?.ticks == 1
         let got = pace(id, 120)?
