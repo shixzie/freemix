@@ -102,6 +102,10 @@ pub struct ApiInputView {
     pub preparing: bool = false
     /// Frames that it is shown and heard late.
     pub delay_frames: u32 = 0
+    /// Only of a virtual input, and then whole.
+    @std.Json(omit_empty: true) pub look: Option<freemix.protocol.WireInputLook> = .None
+    /// Only of a virtual input: the input whose source it shows in the end.
+    @std.Json(omit_empty: true) pub shows: Option<u64> = .None
 }
 
 /// One overlay channel in API answers.
@@ -237,6 +241,8 @@ pub fn api_input_view(status: freemix.protocol.InputStatus) -> ApiInputView {
         closed: status.lifecycle.closed,
         offline: status.lifecycle.offline.clone(),
         preparing: status.lifecycle.preparing,
+        look: status.look.clone(),
+        shows: if status.shows is .Some(input) { .Some(input.value) } else { .None },
     }
 }
 

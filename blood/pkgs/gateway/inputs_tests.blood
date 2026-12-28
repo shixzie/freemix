@@ -97,3 +97,159 @@ test "web inputs: a new number follows the highest ever used, also from a server
         assert (try input_command("op=input-add&source=black&name=New", state)) is .Err(.Unavailable { .. })
     }
 }
+
+/// The card of one input.
+priv fn card_of(html: str, id: u64) -> str {
+    let parts = html.split(" id='input-${id}'>")
+    if parts.len() != 2 { return "" }
+    parts[1].split("<section ")[0].clone()
+}
+
+/// The fields of a form as a browser sends them, values as they stand.
+priv fn look_sent(card: str) -> str {
+    let part = card.split("name='crop-x'")
+    if part.len() != 2 { return "" }
+    let body = "crop-x=${part[1].split(" value='")[1].split("'")[0]}"
+    for tag in part[1].split("</form>")[0].split("<") {
+        let .Some(name) = tag_value(tag, "name") else { continue }
+        if tag.starts_with("input ") && tag_value(tag, "type") == .Some("checkbox") {
+            if tag.contains(" checked") { body.push("&${name}=yes") }
+        } else if tag.starts_with("input ") { body.push("&${name}=${tag_value(tag, "value") ?? ""}") } else if tag.starts_with("select ") {
+            let rows = part[1].split(" name='${name}'")[1].split("</select>")[0].split(" selected")
+            let value = if rows.len() == 2 { rows[0].split(" value='")[rows[0].split(" value='").len() - 1].split("'")[0].clone() } else { "" }
+            body.push("&${name}=${value}")
+        }
+    }
+    body
+}
+
+test "web inputs: a virtual input is made from any input and its look is edited, kept and undone without touching the source" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
+        provide { Browser } {
+            provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                let editor = extract(authenticate(server, "editor"), COOKIE)
+                let first = page_text(server, "/inputs?lang=en", editor)
+                let key = csrf_value(server.call(get("/inputs", editor)))
+                let before = freemix.ingress.Authority.snapshot()?
+                let of = before.inputs[0].input.value
+                // Offered once, for a new input; nothing here has a look yet.
+                assert std.text.count(first, "value='input-${of}'") == 1 && first.contains("Virtual input of #${of} · ") && !first.contains("value='input-look'")
+                assert page_text(server, "/inputs?lang=es", editor).contains("Entrada virtual de #${of} · ")
+                assert act(server, editor, key, "revision=0&op=input-add&source=input-${of}&name=Close-up").status == 303
+                let made = freemix.ingress.Authority.snapshot()?
+                let row = made.inputs[before.inputs.len()].clone()
+                let id = row.input.value
+                assert row.name == "Close-up" && row.shows == .Some(wire(of)) && row.look.is_some()
+
+                let card = card_of(page_text(server, "/inputs?lang=en", editor), id)
+                assert card.contains("Virtual input with the source of <bdi>#${of} · ") && card.contains("value='input-look'") && !card_of(page_text(server, "/inputs?lang=en", editor), of).contains("input-look")
+                // What the page shows, sent back, changes nothing.
+                assert look_sent(card).contains("&opacity=255&effect-1=&effect-1-1=&effect-1-2=")
+                assert act(server, editor, key, "revision=1&op=input-look&input=${id}&${look_sent(card)}").status == 303
+                assert freemix.ingress.Authority.snapshot()?.inputs[before.inputs.len()].look == row.look
+
+                let now = freemix.ingress.Authority.snapshot()?.revision
+                let body = "crop-x=10&crop-y=20&crop-width=640&crop-height=360&place-x=-5&place-y=0&place-width=960&place-height=540&mask-x=0&mask-y=1&mask-width=320&mask-height=180&mask-invert=yes&opacity=128&effect-1=flip&effect-1-1=1&effect-1-2=0&effect-2=&effect-2-1=9&effect-2-2=&effect-3=blur&effect-3-1=4&effect-3-2=7"
+                assert act(server, editor, key, "revision=${now}&op=input-look&input=${id}&${body}").status == 303
+                let want = freemix.protocol.WireInputLook {
+                    crop: .Some(freemix.protocol.WireLayerCrop { x: 10, y: 20, width: 640, height: 360 }),
+                    place: .Some(freemix.protocol.WirePicturePlace { x: -5, y: 0, width: 960, height: 540 }),
+                    mask: .Some(freemix.protocol.WireLayerMask { x: 0, y: 1, width: 320, height: 180, invert: true }), opacity: .Some(128),
+                    effects: .Some([freemix.protocol.WireLayerEffect { name: "flip", parameters: [1, 0] }, freemix.protocol.WireLayerEffect { name: "blur", parameters: [4] }]),
+                }
+                let edited = freemix.ingress.Authority.snapshot()?
+                assert edited.inputs[before.inputs.len()].look == .Some(want.clone()) && edited.inputs[0] == before.inputs[0]
+
+                // The page has it, in both languages, and every control explains itself.
+                for lang in ["en", "es"] {
+                    let html = page_text(server, "/inputs?lang=${lang}", editor)
+                    let _ = wg_check("virtual input ${lang}", html)
+                    assert look_sent(card_of(html, id)) == "crop-x=10&crop-y=20&crop-width=640&crop-height=360&place-x=-5&place-y=0&place-width=960&place-height=540&mask-x=0&mask-y=1&mask-width=320&mask-height=180&mask-invert=yes&opacity=128&effect-1=flip&effect-1-1=1&effect-1-2=0&effect-2=blur&effect-2-1=4&effect-2-2=&effect-3=&effect-3-1=&effect-3-2="
+                    assert html.contains(if lang == "es" { ">Guardar aspecto</button>" } else { ">Save look</button>" })
+                }
+
+                // Studio set where the camera stands. An edit here leaves that, and what the form does not name, alone.
+                let at: freemix.protocol.WireCameraPlace = .At { pan: 5, tilt: -6, zoom: .None }
+                assert at_desk(.Look { input: wire(id), look: freemix.protocol.WireInputLook { camera: .Some(at) } }, "camera") == "done"
+                assert act(server, editor, key, "revision=${edited.revision + 1}&op=input-look&input=${id}&opacity=0").status == 303
+                assert freemix.ingress.Authority.snapshot()?.inputs[before.inputs.len()].look == .Some(freemix.protocol.WireInputLook { opacity: .Some(0), camera: .Some(at), ..want.clone() })
+                assert act(server, editor, key, "revision=${edited.revision + 2}&op=undo").status == 303
+                assert freemix.ingress.Authority.snapshot()?.inputs[before.inputs.len()].look == .Some(freemix.protocol.WireInputLook { camera: .Some(at), ..want.clone() })
+                // Empty fields take a rectangle away.
+                assert act(server, editor, key, "revision=${edited.revision + 3}&op=input-look&input=${id}&crop-x=&crop-y=&crop-width=&crop-height=").status == 303
+                let last = freemix.ingress.Authority.snapshot()?.inputs[before.inputs.len()].look
+                assert last is .Some(look) && look.crop == .Some(freemix.protocol.WireLayerCrop { x: 0, y: 0, width: 0, height: 0 }) && look.place == want.place
+            }
+        }
+    }
+}
+
+test "web inputs: a look or a virtual input that cannot be is refused, and so is anyone who may not edit" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
+        provide { Browser } {
+            provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                let editor = extract(authenticate(server, "editor"), COOKIE)
+                let key = csrf_value(server.call(get("/inputs", editor)))
+                let of = freemix.ingress.Authority.snapshot()?.inputs[1].input.value
+                assert act(server, editor, key, "revision=0&op=input-add&source=input-${of}&name=Small").status == 303
+                let before = freemix.ingress.Authority.snapshot()?
+                let id = before.inputs[before.inputs.len() - 1].input.value
+                let look = "revision=1&op=input-look&input=${id}"
+                // Not a form of this page.
+                for bad in ["", "&opacity=", "&opacity=256", "&opacity=-1", "&opacity=x", "&crop-x=1", "&crop-x=1&crop-y=&crop-width=9&crop-height=9", "&crop-x=-1&crop-y=0&crop-width=9&crop-height=9",
+                    "&crop-x=0&crop-y=0&crop-width=0&crop-height=9", "&place-x=0&place-y=0&place-width=65537&place-height=9", "&place-x=-65537&place-y=0&place-width=9&place-height=9",
+                    "&mask-x=0&mask-y=0&mask-width=1.5&mask-height=9", "&mask-invert=yes", "&effect-1=melt&effect-1-1=1", "&effect-1=blur&effect-1-1=", "&effect-1=flip&effect-1-1=1", "&effect-1=blur&effect-1-1=1001",
+                    "&effect-9=blur&effect-9-1=1"] {
+                    let status = act(server, editor, key, "${look}${bad}").status
+                    if status != 400 { assert "${bad}: ${status}" == "" }
+                }
+                // The show itself says no: out of the picture, out of range, no look of its own, no such input.
+                for bad in ["${look}&crop-x=0&crop-y=0&crop-width=60000&crop-height=9", "${look}&crop-x=0&crop-y=0&crop-width=9&crop-height=9&mask-x=5&mask-y=0&mask-width=5&mask-height=9",
+                    "${look}&effect-1=blur&effect-1-1=17", "${look}&effect-1=levels&effect-1-1=9&effect-1-2=9", "revision=1&op=input-look&input=${of}&opacity=5", "revision=1&op=input-look&input=99&opacity=5",
+                    "revision=1&op=input-add&source=input-99&name=a", "revision=1&op=input-replace&source=input-${of}&input=${before.inputs[2].input.value}"] {
+                    let status = act(server, editor, key, bad).status
+                    if status == 303 || status == 400 { assert "${bad}: ${status}" == "" }
+                }
+                assert act(server, editor, key, "revision=1&op=input-add&source=input-0&name=a").status == 400 && act(server, editor, key, "revision=1&op=input-add&source=input-x&name=a").status == 400
+                assert act(server, editor, key, "revision=0&op=input-look&input=${id}&opacity=5").status == 409
+                // An operator sees neither, and is refused.
+                let jar = extract(authenticate(server, "secret%2Bkey"), COOKIE)
+                let html = page_text(server, "/inputs", jar)
+                assert html.contains("Small") && !html.contains("input-look") && !html.contains("value='input-${of}'")
+                let other = csrf_value(server.call(get("/inputs", jar)))
+                assert act(server, jar, other, "revision=1&op=input-look&input=${id}&opacity=5").status == 403
+                assert act(server, jar, other, "revision=1&op=input-add&source=input-${of}&name=a").status == 403
+                assert freemix.ingress.Authority.snapshot()?.inputs == before.inputs
+            }
+        }
+    }
+}
+
+test "web inputs: a padlock on a virtual input takes its look off the page and says why" {
+    let show = freemix.engine.ShowState.demo()
+    let made = freemix.engine.step(show, .Catalogue { edit: .Create { input: freemix.types.InputId { value: 40 }, name: "Held", source: .Alias { target: show.inputs[0].id } } })
+    assert made.rejection.is_none()
+    let held = made.show
+    for row in mut held.inputs { if row.id.value == 40 { row.locked = true } }
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        freemix.ingress.Authority.ControlLive(freemix.control.ControlConfig.demo().with_initial_show(held)),
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
+        provide { Browser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let editor = extract(authenticate(server, "editor"), COOKIE)
+            let html = page_text(server, "/inputs?lang=en", editor)
+            assert wg_off(html, "Look") == "Not available: ${wg_reason("why.input")}." && !card_of(html, 40).contains("value='input-look'")
+            let revision = freemix.ingress.Authority.snapshot()?.revision
+            assert act(server, editor, csrf_value(server.call(get("/inputs", editor))), "revision=${revision}&op=input-look&input=40&opacity=5").status != 303
+        } }
+    }
+}
+
+priv fn wg_reason(key: str) -> str {
+    for row in web_guides() { if row.key == key { return row.en.clone() } }
+    ""
+}

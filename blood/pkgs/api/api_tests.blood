@@ -324,6 +324,21 @@ test "api status: the highest input number ever used stands last in the exact te
     for bad in ["-1", "\"41\"", "null"] { assert (try std.json.decode<ApiStatusView>(text.replace("\"top_input\":41", "\"top_input\":${bad}"))).is_err() }
 }
 
+test "api status: only a virtual input has a look and a source, last in the exact text" {
+    let status = api_input_status(1, "Camera 1", "Camera", "red")
+    let plain = std.json.encode(api_input_view(status))
+    assert plain.ends_with(",\"delay_frames\":0}") && !plain.contains("look") && !plain.contains("shows")
+    status.shows = .Some(api_id(7))
+    status.look = .Some(freemix.protocol.WireInputLook { opacity: .Some(9), place: .Some(freemix.protocol.WirePicturePlace { x: -5, y: 0, width: 8, height: 9 }) })
+    let text = std.json.encode(api_input_view(status))
+    assert text == plain.replace(",\"delay_frames\":0}", ",\"delay_frames\":0,\"look\":{\"place\":{\"x\":-5,\"y\":0,\"width\":8,\"height\":9},\"opacity\":9},\"shows\":7}")
+    assert std.json.decode<ApiInputView>(text)? == api_input_view(status)
+    // The answer of an older server.
+    let old = std.json.decode<ApiInputView>(plain)?
+    assert old.look.is_none() && old.shows.is_none()
+    assert (try std.json.decode<ApiInputView>(text.replace("\"opacity\":9", "\"opacity\":256"))).is_err()
+}
+
 test "ControlApi auth failures return 401" {
     let caller = test_caller()
     provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", caller) } {

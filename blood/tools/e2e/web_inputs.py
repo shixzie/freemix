@@ -29,13 +29,22 @@ def run(browser, held):
         page.press("%s button[value=%s]" % (where, op))
 
     offered = lambda: page.run("[...document.querySelectorAll('#input-new option')].filter(o=>!o.disabled).map(o=>o.textContent).join('|')")
-    check("bars, black and the feeds are offered, and no address or path", offered() == "Color bars|Black|Program feed|Preview feed", offered())
+    own = "|".join(["Color bars", "Black", "Program feed", "Preview feed"] + ["Virtual input of #%d · %s" % row[:2] for row in first])
+    check("bars, black, the feeds and every input are offered, and no address or path", offered() == own, offered())
+    page.press("#input-new input[name=name]")
+    page.type("Mistake")
+    page.key("Enter")
+    after("the mistaken input", lambda r: r[-1][1] == "Mistake")
+    gone = rows()[-1][0]
+    send("section.row", "undo")
+    after("the undo", lambda r: len(r) == len(first))
     page.press("#input-new input[name=name]")
     page.type("Test card")
     page.key("Enter")
     after("the new input", lambda r: len(r) == len(first) + 1)
     new = rows()[-1][0]
     check("Enter adds it at the end, with its name", rows()[-1][1:] == ("Test card", False), str(rows()[-1]))
+    check("the number of the undone input is not used again", new > gone, "%d after %d" % (new, gone))
 
     send("#input-%d" % new, "up")
     after("its new place", lambda r: r[-2][0] == new)
@@ -62,6 +71,30 @@ def run(browser, held):
     after("it is open", lambda r: not r[-1][2])
     check("it closes and opens again", True)
     air = show.status()["realized_program"]
+
+    # A second input of the one on air, with a look of its own.
+    page.run("(()=>{const s=document.querySelector('#input-new select');s.value='input-%d';return 1})()" % air)
+    page.press("#input-new input[name=name]")
+    page.type("Close-up")
+    page.key("Enter")
+    after("the virtual input", lambda r: r[-1][1] == "Close-up")
+    close = rows()[-1][0]
+    seen = lambda n: [i for i in show.status()["inputs"] if i["id"] == n][0]
+    source = seen(air)
+    check("the virtual input shows the chosen one", seen(close).get("shows") == air, seen(close).get("shows"))
+    fields = {"crop-x": 10, "crop-y": 20, "crop-width": 640, "crop-height": 360, "place-x": -5, "place-y": 0, "place-width": 960, "place-height": 540,
+              "opacity": 128, "effect-1": "flip", "effect-1-1": 1, "effect-1-2": 0}
+    page.run("(()=>{for(const [n,v] of Object.entries(%s))document.querySelector('#input-%d [name=\"'+n+'\"]').value=v;return 1})()" % (json.dumps(fields), close))
+    send("#input-%d" % close, "input-look")
+    wait("the new look", 10, lambda: seen(close)["look"]["opacity"] == 128)
+    look = seen(close)["look"]
+    check("its crop, place, opacity and effect are saved", look["crop"] == {"x": 10, "y": 20, "width": 640, "height": 360} and look["place"] == {"x": -5, "y": 0, "width": 960, "height": 540}
+          and look["effects"] == [{"name": "flip", "parameters": [1, 0]}] and look["mask"]["width"] == 0, json.dumps(look))
+    check("the input it was made from is as it was", seen(air) == source)
+    page.open(show.url + "/inputs?lang=en")
+    kept = page.run("(()=>{const o={};for(const n of %s)o[n]=document.querySelector('#input-%d [name=\"'+n+'\"]').value;return o})()" % (json.dumps(list(fields)), close))
+    check("the page shows the saved look", kept == {n: str(v) for n, v in fields.items()}, kept)
+    check("only the virtual input has a look", page.run("document.querySelectorAll('button[value=input-look]').length") == 1)
     off = page.run("[...document.querySelectorAll('#input-%d [aria-disabled=true]')].map(b=>b.textContent+': '+b.title).join('|')" % air)
     check("the input on air cannot be closed, and the page says why", "Close input" in off and "this input is on air" in off, off)
 
@@ -73,7 +106,7 @@ def run(browser, held):
     check("the page fits", wide[0] <= wide[1], wide)
     page.clean("graphics")
     other.clean("operator")
-    return "%d inputs, %d steps at the show" % (len(rows()), 6)
+    return "%d inputs, %d steps at the show" % (len(rows()), 9)
 
 
 web_cdp.server = station
