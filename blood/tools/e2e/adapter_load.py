@@ -14,6 +14,19 @@ def fail(text):
     os._exit(1)
 
 
+def lacks(text):
+    """This machine cannot run the rest. What failed before that stays a failure."""
+    for line in bad: print("FAIL " + line)
+    print("NEEDS " + text, flush=True)
+    if daemon and daemon.poll() is None: daemon.kill()
+    os._exit(1 if bad else 77)
+
+
+def kernel(name):
+    try: return open("/proc/sys/fs/" + name).read().strip()
+    except OSError: return "unknown"
+
+
 def status():
     r = urllib.request.Request("http://127.0.0.1:%d/api/media/status" % PORT, headers={"Authorization": "Bearer " + OPERATOR})
     with urllib.request.urlopen(r, timeout=20) as a: whole = json.loads(a.read())
@@ -40,7 +53,13 @@ class Camera(threading.Thread):
         os.mkfifo(path); self.start()
 
     def run(self):
-        fd = os.open(self.path, os.O_WRONLY); fcntl.fcntl(fd, 1031, 1 << 20); at = time.monotonic()
+        fd = os.open(self.path, os.O_WRONLY)
+        try: fcntl.fcntl(fd, 1031, 1 << 20)
+        except PermissionError:
+            # A smaller pipe would measure how often the adapter is woken and not what it can do.
+            lacks("a pipe of 1 MiB for each camera: this account's pipes hold more than /proc/sys/fs/pipe-user-pages-soft (%s pages) allows, or /proc/sys/fs/pipe-max-size (%s bytes) is lower" % (
+                kernel("pipe-user-pages-soft"), kernel("pipe-max-size")))
+        at = time.monotonic()
         try:
             while self.go:
                 left = memoryview(self.body)
