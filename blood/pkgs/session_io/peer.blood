@@ -23,6 +23,8 @@ priv struct Peer {
     events_end: u64 = 0
     /// The function that this vMix client waits for.
     parked: Option<ParkedFunction> = .None
+    /// What the functions of this vMix client have left on the mixes, for its lines that came while one of them waited.
+    own: Option<freemix.ingress.PreviewBook> = .None
     /// `rx` holds what came while the client waited.
     unread: bool = false
     closing: bool
@@ -86,6 +88,9 @@ priv fn from_browser(line: str) -> bool {
     std.text.contains(line, " HTTP/") && ["GET ", "POST ", "HEAD ", "PUT ", "PATCH ", "DELETE ", "OPTIONS ", "CONNECT ", "PRI "]
         .any { verb => line.starts_with(verb) }
 }
+
+/// Whether lines of it are here that nobody has looked at.
+fn Peer.has_lines(peer: Peer) -> bool { peer.unread || peer.next_line < peer.pending.len() }
 
 priv fn split_lines(mut peer: Peer) -> bool {
     let .Ok(lines) = (try peer.rx.extract_lines()) else {

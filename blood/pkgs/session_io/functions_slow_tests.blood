@@ -93,7 +93,7 @@ test "keymap: a key whose time is over is told that nobody knows, what was not s
                 send_text(console, ask_functions("k1", ["Cut", "PreviewInput Input=4"].to_vec())?)?
                 assert result_of(console, 2)?.is_none() && result_of(console, 1 + KEY_ANSWER_MS)?.is_none() && PtDisk.unknown() == 0
                 let told = result_of(console, 2 + KEY_ANSWER_MS)?
-                assert told is .Some(.Rejected { id: "k1", code: "outcome_unknown", message, .. }) && message.starts_with("Cut: outcome unknown") && message.ends_with("not sent: 1")
+                assert told is .Some(.Rejected { id: "k1", code: "outcome_unknown", message, .. }) && message.starts_with("Cut: outcome unknown") && message.ends_with("; functions of this key: 0 carried out, 1 with unknown outcome, 1 not sent")
                 // It is carried out after all, as the answer said it might. The one behind it is not.
                 let before = pt_show()?
                 assert PtDisk.unknown() == 1 && PtDisk.waits() == 1 && PtDisk.land(1) == 0 && pt_show()? == (before.1, before.0)
@@ -144,8 +144,38 @@ test "keymap: a key whose functions went well so far is told how many of them we
                 assert PtDisk.land(1) == 1 && result_of(console, 3)?.is_none() && result_of(console, 1 + KEY_ANSWER_MS)?.is_none()
                 let before = pt_show()?
                 let told = result_of(console, 2 + KEY_ANSWER_MS)?
-                assert told is .Some(.Rejected { id: "k1", code: "rejected", message, .. }) && message.starts_with("Cut: journal_busy") && message.ends_with("functions of this key that were not sent: 2")
+                assert told is .Some(.Rejected { id: "k1", code: "rejected", message, .. }) && message.starts_with("Cut: journal_busy") && message.ends_with("; functions of this key: 1 carried out, 0 with unknown outcome, 2 not sent")
                 assert PtDisk.land(9) == 0 && result_of(console, 3 + KEY_ANSWER_MS)?.is_none() && PtDisk.waits() == 0 && pt_show()? == before
+            }
+        }
+    }
+}
+
+test "keymap: a function whose answer is seen only when the time is over is told as carried out, never as not sent" {
+    provide { std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles } {
+        provide { PtShow } {
+            provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(Config { ports: Ports { control: .Some(0) } }) } {
+                let _ = freemix.server.SessionServer.mark_ready()?
+                let ports = SessionIo.open()?
+                defer SessionIo.close()
+                let console = std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.control ?? 0), .None)?
+                defer std.sys.Net.close_quiet(move console)
+                fs_greet(console)?
+                PtDisk.slow(true)
+                send_text(console, ask_functions("k1", ["Cut"].to_vec())?)?
+                assert result_of(console, 2)?.is_none() && PtDisk.land(1) == 0 && pt_show()? == (2u64, 1u64)
+                assert result_of(console, 2 + KEY_ANSWER_MS)? is .Some(.Accepted { id: "k1", .. })
+                // With one behind it that has no time left.
+                let next = 10 + KEY_ANSWER_MS
+                send_text(console, ask_functions("k2", ["Cut", "PreviewInput Input=4"].to_vec())?)?
+                assert result_of(console, next)?.is_none() && PtDisk.land(1) == 0 && pt_show()? == (1u64, 2u64)
+                assert result_of(console, next + KEY_ANSWER_MS)? is .Some(.Rejected { id: "k2", code: "rejected", message, .. }) && message.starts_with("PreviewInput: ") && message.ends_with("; functions of this key: 1 carried out, 0 with unknown outcome, 1 not sent")
+                assert PtDisk.waits() == 0 && pt_show()? == (1u64, 2u64)
+                // A refusal that is seen then keeps its reason.
+                let last = 20 + 2 * KEY_ANSWER_MS
+                send_text(console, ask_functions("k3", ["SetInputName Input=1&Value=Wide"].to_vec())?)?
+                assert result_of(console, last)?.is_none() && PtDisk.land(1) == 0
+                assert result_of(console, last + KEY_ANSWER_MS)? is .Some(.Rejected { id: "k3", message: why, .. }) && why.starts_with("SetInputName: ") && !why.contains("journal_busy") && !why.contains("not sent")
             }
         }
     }

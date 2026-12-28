@@ -8,7 +8,7 @@ pub const PREVIEW_CHANGED_CODE: str = "preview_changed"
 pub const PREVIEW_CHANGED_WORDS: str = "Preview changed while this take waited for the project's disk; nothing was put on air, look and take again"
 
 /// What stands on the mixes, as whoever pressed something knows it, with the changes that they made themselves since.
-/// A mix that is not in it is not known, and a take on it is not checked.
+/// A take on a Preview that is not known is not checked.
 @derive(Eq, Show)
 pub struct PreviewBook {
     priv rows: Vec<PreviewRow> = []
@@ -19,6 +19,14 @@ priv struct PreviewRow {
     mix: u8
     program: Option<freemix.protocol.WireSecondaryMixSource>
     preview: Option<freemix.protocol.WireSecondaryMixSource>
+    /// Whether the two are known. They are not after an undo, for example.
+    program_known: bool = true
+    preview_known: bool = true
+    /// Read from the show after the owner's change, by `fill`: good for the owner's next take, and never passed on.
+    program_read: bool = false
+    preview_read: bool = false
+    /// Changed by the owner of the book, and not only seen.
+    own: bool = false
 }
 
 pub fn preview_book(program: freemix.protocol.WireInputId, preview: freemix.protocol.WireInputId, mixes: [freemix.protocol.WireSecondaryMixState]) -> PreviewBook {
@@ -27,48 +35,113 @@ pub fn preview_book(program: freemix.protocol.WireInputId, preview: freemix.prot
     PreviewBook { rows: move rows }
 }
 
-/// Nothing is known.
-pub fn unknown_previews() -> PreviewBook { PreviewBook {} }
-
 pub fn snapshot_previews(show: freemix.protocol.SnapshotMessage) -> PreviewBook {
     preview_book(show.desired_program, show.desired_preview, show.secondary_mix_states)
 }
 
-/// Takes the mixes that are not known from `other`.
+/// Takes what is not known from `other`.
 pub fn PreviewBook.fill(mut book: PreviewBook, other: PreviewBook) {
     for row in other.rows {
-        if !(book.rows.any { known => known.mix == row.mix }) { book.rows.push(row) }
+        let found = false
+        for mine in mut book.rows {
+            if mine.mix != row.mix { continue }
+            found = true
+            if !mine.program_known {
+                mine.program = row.program
+                mine.program_known = true
+                mine.program_read = true
+            }
+            if !mine.preview_known {
+                mine.preview = row.preview
+                mine.preview_known = true
+                mine.preview_read = true
+            }
+        }
+        if !found { book.rows.push(row) }
+    }
+}
+
+/// Takes what the owner of `earlier` has changed. With `keep` it counts as a change of this book too, and is passed on with it.
+pub fn PreviewBook.take_over(mut book: PreviewBook, earlier: PreviewBook, keep: bool = false) {
+    for row in earlier.rows {
+        if !row.own { continue }
+        let taken = PreviewRow { mix: row.mix, program: row.program, preview: row.preview, program_known: row.program_known && !row.program_read,
+            preview_known: row.preview_known && !row.preview_read, own: keep }
+        book.rows.retain { mine => mine.mix != row.mix }
+        book.rows.push(taken)
     }
 }
 
 /// The caller's own choice for the Preview of a mix.
 pub fn PreviewBook.put(mut book: PreviewBook, mix: u8, source: freemix.protocol.WireSecondaryMixSource) {
-    for row in mut book.rows { if row.mix == mix { row.preview = .Some(source) } }
+    for row in mut book.rows {
+        if row.mix != mix { continue }
+        row.preview = .Some(source)
+        row.preview_known = true
+        row.preview_read = false
+        row.own = true
+    }
 }
 
 fn PreviewBook.swap(mut book: PreviewBook, mix: u8) {
     for row in mut book.rows {
         if row.mix != mix { continue }
-        let on_air = row.program
+        let (program, known, read) = (row.program, row.program_known, row.program_read)
         row.program = row.preview
-        row.preview = on_air
+        row.program_known = row.preview_known
+        row.program_read = row.preview_read
+        row.preview = program
+        row.preview_known = known
+        row.preview_read = read
+        row.own = true
     }
 }
 
-/// What the caller's own command leaves, once it is accepted.
+/// The caller changed the mix, or something that they began will. 0: any mix.
+pub fn PreviewBook.lose(mut book: PreviewBook, mix: u8) {
+    for row in mut book.rows {
+        if mix != 0 && row.mix != mix { continue }
+        row.program_known = false
+        row.preview_known = false
+        row.own = true
+    }
+}
+
+/// What the caller's own command leaves, once it is accepted. Only what can change a mix is named here.
 pub fn PreviewBook.follow(mut book: PreviewBook, payload: freemix.protocol.CommandPayload) {
     match payload {
         .SelectPreview { input } => book.put(1, .Input(input)),
         // The show names the destination of a transition as its Program from the start.
         .Cut | .Fade { .. } | .Transition { .. } => book.swap(1),
-        .Bank { operation: .SecondaryMixSelectPreview { number, source } } => book.put(number.number, source),
-        .Bank { operation: .SecondaryMixCut { number } } => book.swap(number.number),
-        .Bank { operation: .SetMixOverlay { .. } | .SecondaryMixFadeToBlack { .. } | .ConfigureStinger { .. } | .RemoveStinger { .. } } => {},
-        .SetFadeToBlack { .. } | .SetOverlay { .. } | .OverlayDesk { .. } | .RenameInput { .. } | .ReorderInputs { .. } | .Mixer { .. }
-            | .MicAutomix { .. } | .Title { .. } | .Scene { .. } | .Grade { .. } | .Dsp { .. } | .AudioRoute { .. } | .MultiviewSet { .. }
-            | .Media { .. } | .PageNavigate { .. } => {},
-        // These can change a Preview, now or a little later.
-        _ => book.rows = [],
+        .Bank { operation } => book.follow_bank(operation),
+        .Playlist { operation: .Set { .. } | .Times { .. } } => {},
+        // What these set going takes inputs by itself, now or later.
+        .Playlist { .. } | .Undo { .. } | .Redo { .. } | .RunScript { .. } | .ScriptRecovery { .. } => book.lose(0),
+        .Shortcut { operation: .Invoke { .. } } => book.lose(0),
+        .Cue { operation: .Go { .. } | .Arm { .. } | .Confirm { .. } } => book.lose(0),
+        .ProductionClock { operation: .Beat { .. } } => book.lose(0),
+        .Replay { operation: .Play { .. } | .Return { .. } } => book.lose(0),
+        _ => {},
+    }
+}
+
+fn PreviewBook.follow_bank(mut book: PreviewBook, operation: freemix.protocol.BankCommand) {
+    match operation {
+        .SecondaryMixSelectPreview { number, source } => book.put(number.number, source),
+        .SecondaryMixCut { number } => book.swap(number.number),
+        .SetSecondaryMix { number, .. } => book.lose(number.number),
+        .ClearSecondaryMix { number } => book.lose(number.number),
+        .SecondaryMixCutTo { number, .. } => book.lose(number.number),
+        // On these mixes Preview changes when the transition ends.
+        .SecondaryMixTransition { number, .. } => book.lose(number.number),
+        .SecondaryMixTransitionTo { number, .. } => book.lose(number.number),
+        .SecondaryMixStartTBar { number, .. } => book.lose(number.number),
+        .SecondaryMixSetTBarPosition { number, .. } => book.lose(number.number),
+        .SecondaryMixCommitTBar { number } => book.lose(number.number),
+        .SecondaryMixCancelTBar { number } => book.lose(number.number),
+        .MixStinger { targets, .. } => for target in targets { book.lose(target.number) },
+        .Stinger { .. } => book.lose(1),
+        _ => {},
     }
 }
 
@@ -96,7 +169,7 @@ pub fn PreviewBook.aim(book: PreviewBook, payload: freemix.protocol.CommandPaylo
     for mix in mixes {
         let known = false
         for row in book.rows {
-            if row.mix != mix { continue }
+            if row.mix != mix || !row.preview_known { continue }
             known = true
             match row.preview {
                 .Some(.Input(id)) => text.push("${mix}i${id.value} "),

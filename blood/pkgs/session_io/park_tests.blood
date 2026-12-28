@@ -332,7 +332,7 @@ test "hostile: only so many functions wait at once, and the next one is refused 
         let state = desk_state(mut desk, caller(.Operator), snapshot)
         let .Ok(.Call(call)) = (try freemix.api.vmix_translate_function("Cut", "")) else { assert false; return }
         let sequence: u64 = 0
-        let start = start_function(caller(.Operator), .None, ShowSeen { snapshot: move snapshot, state: move state }, call, 11, mut desk, mut sequence, 0)
+        let start = start_function(.Connection, caller(.Operator), .None, ShowSeen { snapshot: move snapshot, state: move state }, call, 11, mut desk, mut sequence, 0)
         assert start is .Done(.Err(why), _) && why.starts_with("journal_busy")
     }
 }

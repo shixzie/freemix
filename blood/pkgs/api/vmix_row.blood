@@ -35,21 +35,24 @@ pub struct VmixRow {
     now_ms: u64
     /// What its caller finds on the mixes once all is accepted.
     left: Option<freemix.ingress.PreviewBook>
+    /// See `VmixOp.begins_takes`.
+    stirs: bool
 }
 
 fn VmixJob.into_row(job: VmixJob, end: Option<ApiError>) -> VmixRow {
     VmixRow { caller: job.sender ?? job.caller, commands: job.row.clone(), aims: job.aims.clone(), after: job.after.clone(), end: end.clone(),
-        revision: job.revision, now_ms: job.now_ms, left: job.call.aimed.clone() }
+        revision: job.revision, now_ms: job.now_ms, left: job.call.aimed.clone(), stirs: job.call.op.begins_takes() }
 }
 
 /// Whether a command of the function was accepted, so that it must not be carried out a second time.
 pub fn VmixRow.touched(row: VmixRow) -> bool { row.done > 0 }
 
-/// What the function has left on the mixes, for a call with `aimed`. `before`: what it began with.
+/// What the function has left on the mixes. `before`: what it began with.
 pub fn VmixRow.previews(row: VmixRow, before: freemix.ingress.PreviewBook) -> freemix.ingress.PreviewBook {
     if row.done == row.commands.len() && row.left is .Some(all) { return all.clone() }
     let book = before.clone()
     for i in 0..row.done { book.follow(row.commands[i].payload) }
+    if row.stirs { book.lose(0) }
     book
 }
 

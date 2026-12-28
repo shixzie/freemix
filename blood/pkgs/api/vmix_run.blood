@@ -265,8 +265,11 @@ pub fn vmix_start(caller: freemix.ingress.CallerContext, snapshot: freemix.proto
         job.call.aimed = .Some(move book)
     }
     let ended = try vmix_carry_out(mut job, snapshot, state, call, mut presets)
-    // What these set going can change a Preview later.
-    if job.call.aimed.is_some() && call.op is .Script(_) | .KeyPress | .Go | .Replay(_) { job.call.aimed = .Some(freemix.ingress.unknown_previews()) }
+    if job.call.aimed is .Some(known) && call.op.begins_takes() {
+        let book = known.clone()
+        book.lose(0)
+        job.call.aimed = .Some(move book)
+    }
     // Before the first command nothing of the call was done by the authority.
     if ended is .Err(why) && job.row.is_empty() { fail why.clone() }
     job.into_row(if ended is .Err(why) { .Some(why.clone()) } else { .None })

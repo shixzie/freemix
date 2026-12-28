@@ -12,6 +12,8 @@ priv struct VmixDesk {
     keyed: bool = false
     /// Functions that wait for the disk, and what they hold.
     parked: u64 = 0
+    /// Counts functions as they come.
+    came: u64 = 0
     parked_bytes: u64 = 0
     /// Functions whose commands were sent and whose client asks no more. What is left to do after them is still done.
     unheard: Vec<ParkedFunction> = []
@@ -77,18 +79,34 @@ priv fn vmix_input(
     }
     let state = desk.state(caller, also, snapshot, line.starts_with("XML"))
     let .Ok(reply) = (try peer.vmix.handle_line(line, state)) else { return false }
+    let own = peer.own.take()
     match reply {
         .Respond { payload, close } => {
             peer.closing = close
+            // Only for the lines that are here already.
+            if peer.has_lines() { peer.own = move own }
             queue(mut peer, payload, now)
         }
-        .Dispatch(call) => match start_function(caller, also, ShowSeen { snapshot: move snapshot, state: move state }, call, line.len(), mut desk, mut sequence, now) {
-            .Done(outcome, _) => answer_function(mut peer, outcome, now),
-            .Parked(function) => {
-                peer.parked = .Some(function)
-                true
+        .Dispatch(call) => {
+            let asked = call.clone()
+            if own is .Some(earlier) {
+                let book = freemix.ingress.snapshot_previews(snapshot)
+                book.take_over(earlier, true)
+                asked.aimed = .Some(move book)
             }
-        },
+            let start = start_function(.Connection, caller, also, ShowSeen { snapshot: move snapshot, state: move state }, asked, line.len(),
+                mut desk, mut sequence, now)
+            match move start {
+                .Done(outcome, left) => {
+                    if asked.aimed.is_some() && peer.has_lines() { peer.own = if left.is_some() { left.clone() } else { asked.aimed.clone() } }
+                    answer_function(mut peer, outcome, now)
+                }
+                .Parked(function) => {
+                    peer.parked = .Some(move function)
+                    true
+                }
+            }
+        }
     }
 }
 
@@ -198,7 +216,7 @@ priv fn http_reply(kind: Kind, config: Config, head: str, mut desk: VmixDesk, mu
     let decision = freemix.api.route_vmix_http_head(head)
     let state = desk.state(caller, .None, snapshot, decision is .XmlState)
     if decision is .Execute(call) {
-        return .Started(start_function(caller, .None, ShowSeen { snapshot: move snapshot, state: move state }, call, head.len(), mut desk, mut sequence, now))
+        return .Started(start_function(.Token(caller), caller, .None, ShowSeen { snapshot: move snapshot, state: move state }, call, head.len(), mut desk, mut sequence, now))
     }
     .Reply(freemix.api.render_vmix_http_decision(decision, state, .None))
 }

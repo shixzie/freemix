@@ -22,12 +22,16 @@ priv struct KeyPress {
     since: u64
     /// So many of the functions have begun.
     begun: u64 = 0
+    /// So many of them were carried out, may still be, or were not sent.
+    went: u64 = 0
+    open: u64 = 0
+    unsent: u64 = 0
     /// The code and the sentence of what went wrong.
     failed: Option<(str, str)> = .None
     /// The function that waits now.
     parked: Option<ParkedFunction> = .None
-    /// What stands on the mixes for whoever pressed the key: as at the press, with what its own functions, and the
-    /// presses of this session before it, have changed since. A take is only for that Preview.
+    /// What stands on the mixes for whoever pressed the key: as at the press, with what its own functions, and
+    /// those of the presses of this session before it, have changed since. A take is only for that Preview.
     seen: Option<freemix.ingress.PreviewBook> = .None
     /// The session has its answer, or has gone.
     done: bool = false
@@ -43,6 +47,7 @@ priv fn session_functions(session: u64, id: str, functions: Vec<str>, mut desk: 
     let .Some(caller) = info.caller else { return }
     desk.keyed = true
     let press = KeyPress { session, id: id.clone(), caller, functions: functions.clone(), since: now }
+    if (try freemix.ingress.Authority.snapshot()) is .Ok(show) { press.seen = .Some(freemix.ingress.snapshot_previews(show)) }
     if desk.presses.any({ row => row.session == session }) {
         if desk.parked >= PARK_PLACES || desk.parked_bytes + press.bytes() > PARK_BYTES {
             press.fail_with("rejected", function_why(function_name(functions[0]), busy_text()))
@@ -87,7 +92,7 @@ fn KeyPress.go_on(mut press: KeyPress, mut desk: VmixDesk, mut sequence: u64, no
             break
         }
         press.begun += 1
-        match key_function(press.caller, text, mut press.seen, mut desk, mut sequence, now, press.since) {
+        match key_function(press.session, press.caller, text, mut press.seen, mut desk, mut sequence, now, press.since) {
             .Ok(.Done(outcome, left)) => {
                 if left.is_some() { press.seen = left.clone() }
                 press.ended(text, outcome)
@@ -117,7 +122,7 @@ fn KeyPress.turn(mut press: KeyPress, mut desk: VmixDesk, mut sequence: u64, now
     let told = parked.turn(.None, mut desk, mut sequence, now)
     if told is .Some(outcome) {
         if parked.left.is_some() { press.seen = parked.left.clone() }
-        if parked.row.is_none() && now.saturating_sub(press.since) >= KEY_ANSWER_MS {
+        if !parked.begun && now.saturating_sub(press.since) >= KEY_ANSWER_MS {
             // It never got its turn, so it counts with those that were not sent.
             press.begun -= 1
         } else {
@@ -135,8 +140,12 @@ fn KeyPress.turn(mut press: KeyPress, mut desk: VmixDesk, mut sequence: u64, now
 }
 
 fn KeyPress.ended(mut press: KeyPress, text: str, outcome: Result<(), str>) {
-    let .Err(why) = outcome else { return }
+    let .Err(why) = outcome else {
+        press.went += 1
+        return
+    }
     let unknown = why.starts_with("outcome unknown") || why.starts_with(UNKNOWN_CODE)
+    if unknown { press.open += 1 }
     press.fail_with(if unknown { UNKNOWN_CODE } else { "rejected" }, function_why(function_name(text), why))
 }
 
@@ -148,12 +157,27 @@ fn KeyPress.fail_with(mut press: KeyPress, code: str, why: str) {
 
 /// The time is over: `next` and those after it are not begun, and the answer says so.
 fn KeyPress.leave_rest(mut press: KeyPress, next: str) {
-    let left = press.functions.len() - press.begun
-    let first: (str, str) = match press.failed {
-        .Some(before) => (before.0.clone(), before.1.clone()),
-        .None => ("rejected", function_why(function_name(next), busy_text())),
+    press.unsent = press.functions.len() - press.begun
+    if press.failed.is_none() { press.failed = .Some(("rejected", function_why(function_name(next), busy_text()))) }
+}
+
+/// Whoever reads the answer must not press again for what is on air already.
+fn KeyPress.told(press: KeyPress, why: str) -> str {
+    if press.open == 0 && press.unsent == 0 { return why.clone() }
+    "${why}; functions of this key: ${press.went} carried out, ${press.open} with unknown outcome, ${press.unsent} not sent"
+}
+
+/// An earlier press of the session, or one of its functions that nobody waited for any more, has left this on the mixes.
+fn KeyPress.learn(mut press: KeyPress, earlier: freemix.ingress.PreviewBook) {
+    if press.seen is .Some(known) {
+        let book = known.clone()
+        book.take_over(earlier)
+        press.seen = .Some(move book)
     }
-    press.failed = .Some((first.0.clone(), "${first.1}; functions of this key that were not sent: ${left}"))
+    let .Some(taken) = press.parked.take() else { return }
+    let parked = move taken
+    parked.learn(earlier)
+    press.parked = .Some(move parked)
 }
 
 fn KeyPress.answer(press: KeyPress, now: u64) needs { freemix.server.SessionServer, freemix.api.VmixHost } {
@@ -163,18 +187,17 @@ fn KeyPress.answer(press: KeyPress, now: u64) needs { freemix.server.SessionServ
     }
     let result = match press.failed {
         .None => freemix.protocol.CommandResult.Accepted { id: press.id.clone(), revision, scheduled_frame: .None },
-        .Some(why) => freemix.server.rejected_command_result(press.id, why.0, why.1, revision, false, .None),
+        .Some(why) => freemix.server.rejected_command_result(press.id, why.0, press.told(why.1), revision, false, .None),
     }
     let _ = freemix.server.SessionServer.enqueue_command_result(press.session, result, now)
 }
 
-/// The next press of the same session goes on with what this one has left on the mixes.
+/// The later presses of the same session are for the Preview that they saw, with what this one has changed.
 priv fn hand_over(mut presses: Vec<KeyPress>, from: u64) {
+    let session = presses[from].session
+    let .Some(left) = presses[from].seen.clone() else { return }
     for i in from + 1..presses.len() {
-        if presses[i].session != presses[from].session || presses[i].done { continue }
-        let left = presses[from].seen.clone()
-        presses[i].seen = move left
-        return
+        if presses[i].session == session && !presses[i].done { presses[i].learn(left) }
     }
 }
 
@@ -198,7 +221,7 @@ priv fn function_name(text: str) -> str {
 }
 
 /// Begins one function on the show as it is now. Else the code and the sentence of the refusal.
-priv fn key_function(caller: freemix.ingress.CallerContext, text: str, mut seen: Option<freemix.ingress.PreviewBook>, mut desk: VmixDesk, mut sequence: u64, now: u64, since: u64)
+priv fn key_function(session: u64, caller: freemix.ingress.CallerContext, text: str, mut seen: Option<freemix.ingress.PreviewBook>, mut desk: VmixDesk, mut sequence: u64, now: u64, since: u64)
     -> Result<FunctionStart, (str, str)> needs { freemix.api.VmixHost } {
     let name = function_name(text)
     let query = if name.len() < text.len() { text[name.len() + 1..text.len()].clone() } else { "" }
@@ -211,7 +234,7 @@ priv fn key_function(caller: freemix.ingress.CallerContext, text: str, mut seen:
     if seen.is_none() { seen = .Some(freemix.ingress.snapshot_previews(snapshot)) }
     call.aimed = seen.clone()
     let state = desk_state(mut desk, caller, snapshot)
-    .Ok(start_function(caller, .None, ShowSeen { snapshot: move snapshot, state: move state }, call, text.len(), mut desk, mut sequence, now, .Some(since)))
+    .Ok(start_function(.Session(session), caller, .None, ShowSeen { snapshot: move snapshot, state: move state }, call, text.len(), mut desk, mut sequence, now, .Some(since)))
 }
 
 /// `why` can repeat a value of the key, so it is cut, at a whole character.

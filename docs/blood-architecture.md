@@ -286,13 +286,18 @@ that the outcome is unknown. A vMix function that was sent goes on to its end al
 its client has gone. At most 64 commands wait, and vMix and OSC senders can take 48 of
 these places. The vMix functions of one press of a console key go one after the other
 and get one answer, within 4 seconds, because Studio and `freemix-cli keymap press` wait
-5 seconds. The next such press of that session waits behind it. Other commands of the
-session do not: Studio and the command line send one thing at a time. A take that
-waited, whoever pressed it, goes on air only if Preview is still the one of its press,
-with the sender's own changes; otherwise it is refused with `preview_changed`. A take
-that did not wait takes what is there. When the daemon stops, waiting vMix clients are
-told what is known by then; what they had sent is still saved. A checkpoint rewrites
-`project.json` and shortens the journal, by default after 30 changes or 10 seconds.
+5 seconds. If some of them were not sent, or have an unknown outcome, the answer counts
+these and those that were carried out. The next such press of that session waits behind
+it. Other commands of the session do not: Studio and the command line send one thing at
+a time. A take that waited, whoever pressed it, goes on air only if Preview is still the
+one of its press, with the sender's own changes; otherwise it is refused with
+`preview_changed`. Calls of one sender that wait together are one row: a take is for the
+Preview that the earlier ones choose. One sender is one console session, one vMix TCP
+connection, or one bearer token of the vMix HTTP address. A take that did not wait takes
+what is there, and the takes inside a shortcut, a cue or a script are not compared. When
+the daemon stops, waiting vMix clients are told what is known by then; what they had
+sent is still saved. A checkpoint rewrites `project.json` and shortens the journal, by
+default after 30 changes or 10 seconds.
 
 `ServerMessage` has no variant for the result of a command. The result travels in an
 envelope of its own, `{"kind":"command_result","result":...}`.
