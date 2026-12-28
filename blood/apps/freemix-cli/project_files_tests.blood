@@ -202,13 +202,15 @@ test "project command: the list of recent projects is a file outside the shows" 
     }
 }
 
+/// A show as the list of recent projects has it.
+priv fn pf_entry(path: str) -> str { "{\"path\":\"${path}\",\"name\":\"A\",\"opened_at_unix_ms\":1}" }
+
 test "project command: forget finds a show under the name in the list, also when a folder above it became a link" {
     provide { freemix.vetting.FileTrial.Off, std.sys.MemFs, std.sys.Clock.Live } {
         pf_shows()?
         // Written down when `/old` was a folder. Now it is a link to where the shows are.
         std.sys.Fs.symlink("/s", "/old")?
-        let row = |name: str| "{\"path\":\"${name}\",\"name\":\"A\",\"opened_at_unix_ms\":1}"
-        std.sys.Fs.write_atomic(PF_LIST, "{\"contract\":\"freemix.recent-projects\",\"entries\":[${row("/old/guest.freemix")},${row(PF_SHOW)}]}")?
+        std.sys.Fs.write_atomic(PF_LIST, "{\"contract\":\"freemix.recent-projects\",\"entries\":[${pf_entry("/old/guest.freemix")},${pf_entry(PF_SHOW)}]}")?
         let left = pf_say("project recent ${PF_LIST} forget /old/guest.freemix/")
         assert left.exit_code == 0 && !left.stdout.contains("guest.freemix") && left.stdout.contains("project=\"${PF_SHOW}\"")
         // The other way round: the list has the real place, and the operator uses the link.
