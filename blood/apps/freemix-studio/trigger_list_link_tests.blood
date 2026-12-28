@@ -183,3 +183,31 @@ test "trigger board: a rule at the start of the transition or before it is not e
     data.blends = []
     assert tb_arming_text(s, data) == tb_arm_text(s)
 }
+
+test "trigger board: a rule with a media step is told that the list goes first" {
+    let sheet = tllt_fading(true)
+    sheet.rows[3].played_ms = .Some(20_000)
+    let desk = freemix.ui.ListEditDesk { input: 2, revision: .Some(5), sheet: .Some(sheet.clone()), rows: sheet.rows.clone() }
+    let rules = tllt_rules()
+    let data = tbt_data(.Admin, tbt_sheet(rules, true))
+    data.blends = tbl_list_blends(desk)
+    data.shortcuts[0].media = true
+    let line = tb_arming_text(tbt_state(data), data)
+    assert line.en == "2 ARMED. Rule 2: the list goes on first in 3 items, so a Next of this list is left out."
+    assert line.es == "2 ARMADAS. Regla 2: la lista pasa antes en 3 elementos y se omite un Siguiente de ella."
+    // On the frame of the hand-over the list is first as well. An item that is followed by a cut is not counted.
+    for (frames, count) in [(15u32, 3u64), (16, 0)] {
+        rules[1].event = .PlaybackRemaining { frames }
+        assert tb_early(data, tbt_sheet(rules).rows[1]) == count
+    }
+}
+
+test "trigger board: a shortcut's media step is known from the show" {
+    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+        let r = tblt_new(tllt_rules())
+        r.link.entries = [freemix.protocol.ShortcutEntry { id: 3, name: "On", run: .Actions { steps: [.Take, .Media] } },
+            freemix.protocol.ShortcutEntry { id: 4, name: "Take", run: .Actions { steps: [.Take] } },
+            freemix.protocol.ShortcutEntry { id: 5, name: "Script", run: .Script { script: 1 } }]
+        assert (trigger_board_link_frame(r.link).data.shortcuts.map { row => row.media }) == [true, false, false]
+    }
+}

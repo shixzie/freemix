@@ -3717,8 +3717,13 @@ schema 77).
   remaining that the item has not reached when the list goes on by itself
   fires then, once: it lies inside the transition, or the file is shorter
   than it states. An operator's step drops it. An item of unknown length
-  has no time remaining. A trigger whose action is Next on the same list
-  acts after such a step and skips the item that has just begun.
+  has no time remaining. What a trigger does belongs to the item it fired
+  for: once the list has left that item, by itself or by a command, a Next,
+  Previous or Restart of the same list in the trigger's shortcut, or in a
+  cue it starts at once, is left out, and the other steps are done. So "10
+  frames before the end: Next" plays every item once. A shortcut with
+  nothing else in it is not fired then and makes no revision. A script and
+  the steps of a cue after a wait act as they are written.
 - The native daemon composites the outgoing and incoming decoders on the
   CPU into the list input's picture and mixes their sound with the
   transition's gains; the next item's file is opened ahead (prefetched) so

@@ -125,9 +125,16 @@ priv fn tbl_list_take(mut s: TbLink, msg: freemix.protocol.ListEditMessage, now_
 priv fn tb_early(data: TbData, row: freemix.protocol.TriggerEditRow) -> u64 {
     if row.state is .Disabled { return 0 }
     let .PlaybackRemaining { frames } = row.rule.event else { return 0 }
+    // A Next on the very frame on which the list goes on comes after it.
+    let first = if tb_moves_media(data, row) { frames } else { frames + 1 }
     let count: u64 = 0
-    for blend in data.blends { if frames < blend { count += 1 } }
+    for blend in data.blends { if first <= blend { count += 1 } }
     count
+}
+
+/// Whether the rule's shortcut may move this list. The list then goes first, and the server leaves that step out.
+priv fn tb_moves_media(data: TbData, row: freemix.protocol.TriggerEditRow) -> bool {
+    data.shortcuts.any { shortcut => shortcut.id == row.rule.shortcut && shortcut.media }
 }
 
 /// Beside a rule, which has little room. `tb_arming_text` says why.
@@ -158,7 +165,7 @@ priv fn tb_arming_text(s: TbState, data: TbData) -> freemix.ui.GuideText {
     if why.en.is_empty() {
         for row in tb_rows(s) {
             let count = tb_early(data, row)
-            if why.en.is_empty() && count != 0 { why = tb_early_text(row.rule.rule, count) }
+            if why.en.is_empty() && count != 0 { why = if tb_moves_media(data, row) { tb_list_first_text(row.rule.rule, count) } else { tb_early_text(row.rule.rule, count) } }
         }
     }
     if why.en.is_empty() { return text }
@@ -173,4 +180,11 @@ priv fn tb_never_text(rule: u64, count: u64) -> freemix.ui.GuideText {
 priv fn tb_early_text(rule: u64, count: u64) -> freemix.ui.GuideText {
     freemix.ui.guide_count(count, "Rule ${rule} fires early in {n} item, when the transition to the next one starts.", "Rule ${rule} fires early in {n} items, when the transition to the next one starts.",
         "La regla ${rule} actúa antes en {n} elemento, al empezar la transición al siguiente.", "La regla ${rule} actúa antes en {n} elementos, al empezar la transición al siguiente.")
+}
+
+priv fn tb_list_first_text(rule: u64, count: u64) -> freemix.ui.GuideText {
+    freemix.ui.guide_count(count, "Rule ${rule}: the list goes on first in {n} item, so a Next of this list is left out.",
+        "Rule ${rule}: the list goes on first in {n} items, so a Next of this list is left out.",
+        "Regla ${rule}: la lista pasa antes en {n} elemento y se omite un Siguiente de ella.",
+        "Regla ${rule}: la lista pasa antes en {n} elementos y se omite un Siguiente de ella.")
 }

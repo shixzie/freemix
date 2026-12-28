@@ -39,7 +39,8 @@ pub enum InputTriggerOutcome {
     /// Refused for good, with the authority's code.
     Refused { code: str }
     /// The input was closed, replaced or removed, left the air, or the
-    /// project changed.
+    /// project changed. Or the rule would only have moved a media list on
+    /// from an item that the list has left.
     Cancelled
     Cooldown
     ChainLimit
@@ -67,6 +68,8 @@ priv struct InputTriggerPending {
     next_frame: u64
     depth: u64
     refusals: u64
+    /// The item of a media list that it was fired for.
+    cue: Option<u64> = .None
 }
 
 @derive(Eq, Show)
@@ -194,7 +197,7 @@ pub fn InputTriggers.cancel(mut triggers: InputTriggers, rule: Option<u64>, fram
 }
 
 priv fn InputTriggers.accept(mut triggers: InputTriggers, at: u64, input: freemix.types.InputId, generation: u64, hit: u64,
-    now: u64, from: u64) -> Option<InputTriggerOutcome> {
+    now: u64, from: u64, cue: Option<u64> = .None) -> Option<InputTriggerOutcome> {
     if triggers.rows[at].stopped { return .None }
     let rule = triggers.rows[at].rule.clone()
     let depth = if rule.event.is_speech() { std.num.max(from, trigger_echo_depth(triggers.echo, hit)) } else { from }
@@ -218,7 +221,7 @@ priv fn InputTriggers.accept(mut triggers: InputTriggers, at: u64, input: freemi
     let seq = triggers.next_seq
     triggers.next_seq += 1
     triggers.pending.push(InputTriggerPending {
-        seq, rule: rule.id, shortcut: rule.shortcut, input, generation, due_frame: due, next_frame: due, depth, refusals: 0,
+        seq, rule: rule.id, shortcut: rule.shortcut, input, generation, due_frame: due, next_frame: due, depth, refusals: 0, cue,
     })
     .None
 }
@@ -228,9 +231,9 @@ priv fn InputTriggers.take_signals(mut triggers: InputTriggers, signals: Vec<fre
         match signal {
             .Reset => { let _ = triggers.cancel(.None, now) },
             .Ended { rule } => { let _ = triggers.cancel(.Some(rule), now) },
-            .Hit { rule, input, generation, frame, depth: cause } => for at in 0..triggers.rows.len() {
+            .Hit { rule, input, generation, frame, depth: cause, cue } => for at in 0..triggers.rows.len() {
                 if triggers.rows[at].rule.id != rule { continue }
-                if triggers.accept(at, input, generation, frame, now, std.num.max(depth, cause)) is .Some(outcome) { triggers.note(rule, now, outcome) }
+                if triggers.accept(at, input, generation, frame, now, std.num.max(depth, cause), cue) is .Some(outcome) { triggers.note(rule, now, outcome) }
                 break
             },
         }
@@ -304,13 +307,21 @@ pub fn run_input_triggers(mut core: ControlCore, mut triggers: InputTriggers, mu
         let .Some(at) = triggers.next_due(frame) else { return }
         tried += 1
         let item = triggers.pending[at]
+        let place: Option<(freemix.types.InputId, u64)> = if item.cue is .Some(cue) { .Some((item.input, cue)) } else { .None }
+        if freemix.engine.shortcut_left_to_list(freemix.engine.authority_show_view(core.engine), item.shortcut, place) {
+            let _ = triggers.pending.try_remove(at)
+            triggers.note(item.rule, frame, .Cancelled)
+            continue
+        }
         let revision = core.revision()
         let armed = !core.trigger_grants.rows.is_empty()
         let controls = trigger_speaker_controls(core)
         let command = input_trigger_command(item, frame, revision)
+        core.trigger_timers.item = place
         core.trigger_timers.sending = item.depth + 1
         let reply = submit(mut core, command)
         core.trigger_timers.sending = 0
+        core.trigger_timers.item = .None
         let signals = reply.signals.clone()
         match reply.result {
             .Ok(.Accepted { revision: saved, .. }) => {

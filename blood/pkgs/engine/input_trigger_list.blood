@@ -12,9 +12,14 @@ namespace freemix.engine
 // up for, with one exception: an item that gives way by itself has ended, so
 // its marks before the end fire then, once. This is where a mark fires that
 // lies inside the transition to the next item, or in a part that the file
-// claims and does not have. An action `Next` on the same list comes too late
-// there, and skips the item that has just begun. An item without a known
-// length has no marks before its end.
+// claims and does not have. An item without a known length has no marks before
+// its end.
+//
+// What a rule does belongs to the item that it fired for. When the list has
+// left that item, by itself or by a command, a Next, Previous or Restart of the
+// same list comes too late: it would skip or repeat the item that has just
+// begun. So it is left out, and the rule's other steps are done. A script and
+// what a cue does after a wait are not followed: they act as they are written.
 
 /// A reader reports from the first frame of an item. A first report further in
 /// than this comes from one that was lost before anyone looked.
@@ -49,6 +54,23 @@ priv fn trigger_list_over(before: TriggerClip) -> TriggerClip {
     let out = before
     out.over = true
     out
+}
+
+/// The list, if it has left the item with this cue.
+priv fn list_left(show: ShowState, item: Option<(freemix.types.InputId, u64)>) -> Option<freemix.types.InputId> {
+    let .Some(at) = item else { return .None }
+    let .Some(i) = show.media_list_index(at.0) else { return .None }
+    if show.media_lists[i].cue_generation == at.1 { .None } else { .Some(at.0) }
+}
+
+/// Whether nothing is left to do of a shortcut that a rule fired for this item.
+pub fn shortcut_left_to_list(show: ShowState, shortcut: u64, item: Option<(freemix.types.InputId, u64)>) -> bool {
+    let .Some(list) = list_left(show, item) else { return false }
+    let .Some(i) = show.shortcut_index(shortcut) else { return false }
+    let .Actions { actions } = show.shortcuts[i].action else { return false }
+    if !show.shortcuts[i].enabled || actions.is_empty() { return false }
+    actions.all { action => action is .Media { input, operation } && (input is .Selected || input.fixed() == .Some(list)) &&
+        operation is .Next | .Previous | .Restart }
 }
 
 /// The same item before and after a frame. A reader that recovers says nothing

@@ -808,7 +808,10 @@ pub enum EngineCommand {
     SetInputTriggers { edit: InputTriggerEdit }
     /// All settings of one drawing input.
     SetDrawBoard { board: freemix.model.DrawBoard }
-    FireShortcut { shortcut: u64, frame: u64, selected: Option<freemix.types.InputId> = .None, public_only: bool = false }
+    /// `list_item` is the item that a trigger rule fired for: the media list and its cue then. Once the list has left
+    /// it, a step that would move that list again is left out.
+    FireShortcut { shortcut: u64, frame: u64, selected: Option<freemix.types.InputId> = .None, public_only: bool = false,
+        list_item: Option<(freemix.types.InputId, u64)> = .None }
     /// Saved cue lists. `SetCueList` is for lists that only live in memory.
     EditCues { edit: CueListEdit }
     SetScript { script: u64, name: str, source: str }
@@ -1048,6 +1051,8 @@ pub struct ShowState {
     pub project_locked: bool
     pub history: ShowHistory
     pub current_frame: u64
+    /// While a shortcut fires that comes too late to move this list. See `input_trigger_list`.
+    pub list_moved: Option<freemix.types.InputId> = .None
     pub next_run: u64
     pub next_title_id: u64
     pub next_grade_id: u64

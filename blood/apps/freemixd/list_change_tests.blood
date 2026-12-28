@@ -154,3 +154,25 @@ test "list change: the reader's own hand-over fires a mark inside the fade, and 
         assert core.revision() == 3 && core.show().current_program() == .Some(p.inputs[3].id)
     } }
 }
+
+test "list change: a Next on the frame of the hand-over that the disk holds does not skip the next item" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, freemix.persistence.JournalLane.Live, freemix.auth.AuthGate.Memory } {
+        provide { freemix.persistence.ProjectPersistence.Behind, CountedReader } { provide { ListEndReader(45) } {
+            let p = lct_project(.Fade)?
+            let core = lct_core(p, [gtd_rule(1, p.inputs[0].id.value, .PlaybackRemaining { frames: 15 }, 9)])?
+            let media = std.sync.Mutex.new(lct_media(core, p)?)
+            defer { let _ = std.sync.Mutex.into_inner(move media) }
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            for frame in 1..=32 { assert lct_frame(mut core, media, frame) == 0 }
+            // The list's own change has been with the disk since frame 30, and the rule waits behind it.
+            assert core.append_under_way() && core.revision() == 0 && lct_item(core) == 4
+            assert disk.turn()
+            for frame in 33..=60 {
+                assert lct_frame(mut core, media, frame) == 0
+                assert core.revision() == 1 && lct_item(core) == 7 && !core.append_under_way()
+            }
+            freemix.persistence.JournalLane.close()
+        } }
+    }
+}

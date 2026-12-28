@@ -19,8 +19,8 @@ pub const MAX_INPUT_TRIGGER_SIGNALS: u64 = 256
 
 @derive(Copy, Eq, Show)
 pub enum InputTriggerSignal {
-    /// `generation` is the opening of the input that caused it.
-    Hit { rule: u64, input: freemix.types.InputId, generation: u64, frame: u64, depth: u64 }
+    /// `generation` is the opening of the input that caused it, and `cue` the item of a media list.
+    Hit { rule: u64, input: freemix.types.InputId, generation: u64, frame: u64, depth: u64, cue: Option<u64> = .None }
     /// The state that a `while_active` rule waits on has ended.
     Ended { rule: u64 }
     /// The project was replaced. Nothing that is still waiting belongs to it.
@@ -262,14 +262,15 @@ priv fn InputTriggerWatch.report(mut watch: InputTriggerWatch, show: ShowState, 
             if over { watch.push(.Ended { rule: rule.id }) }
         }
         if !trigger_matches(show, rule, fact) || !trigger_gate_open(show, rule) { continue }
-        watch.hit(show, frame, rule)
+        watch.hit(show, frame, rule, if fact is .Clip { before, .. } && before.list { .Some(before.cue) } else { .None })
     }
 }
 
-priv fn InputTriggerWatch.hit(mut watch: InputTriggerWatch, show: ShowState, frame: u64, rule: freemix.model.InputTriggerRule) {
+priv fn InputTriggerWatch.hit(mut watch: InputTriggerWatch, show: ShowState, frame: u64, rule: freemix.model.InputTriggerRule,
+    cue: Option<u64> = .None) {
     let .Some(row) = show.input_index(rule.input) else { return }
     if show.inputs[row].lifecycle.closed { return }
-    watch.push(.Hit { rule: rule.id, input: rule.input, generation: show.inputs[row].generation, frame, depth: watch.depth })
+    watch.push(.Hit { rule: rule.id, input: rule.input, generation: show.inputs[row].generation, frame, depth: watch.depth, cue })
 }
 
 /// Reports every place that an input reached or left since `settle`.

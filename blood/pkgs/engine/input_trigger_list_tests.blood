@@ -188,3 +188,60 @@ test "input trigger list: an item that gives way fires nothing that it had passe
     assert tli_play(mut watch, mut show, 0, 5, .Some(3_333)) == [(1, 3)]
     assert tli_leave(mut watch, mut show) == [2]
 }
+
+/// Shortcut 2 with these steps, on a list that has just left the item of the returned cue.
+priv fn tli_late(actions: Vec<freemix.model.CueAction>) -> (ShowState, u64) {
+    let show = tli_show()
+    show.shortcuts.push(freemix.model.Shortcut { id: 2, name: "Late", action: .Actions { actions: actions.clone() } })
+    let cue = show.media_lists[0].cue_generation
+    let events: Vec<EngineEvent> = []
+    assert apply_media_control(mut show, input5(), .Next, mut events).is_ok()
+    (show, cue)
+}
+
+test "input trigger list: once the list has left the item, a rule's step cannot move it again and its other steps are done" {
+    let list: freemix.model.InputTarget = .Fixed { input: input5() }
+    let mute: freemix.model.CueAction = .AudioMute { input: .Fixed { input: freemix.switcher.input(3) }, muted: true }
+    let moves: Vec<freemix.model.CueMediaOperation> = [.Next, .Previous, .Restart]
+    for operation in moves {
+        let (show, cue) = tli_late([.Media { input: list, operation }, mute.clone()])
+        let left = step(show, .FireShortcut { shortcut: 2, frame: 1, list_item: .Some((input5(), cue)) })
+        assert left.accepted() && left.show.media_lists == show.media_lists && left.show.inputs[2].strip.muted
+        assert left.show.list_moved.is_none()
+        // For the item that plays now, for another input, and from an operator it moves the list.
+        for item in [Option<(freemix.types.InputId, u64)>.Some((input5(), cue + 1)), .Some((freemix.switcher.input(3), cue)), .None] {
+            let ran = step(show, .FireShortcut { shortcut: 2, frame: 1, list_item: item })
+            assert ran.accepted() && ran.show.media_lists[0].cue_generation == cue + 2
+        }
+    }
+    // To pause is not to move.
+    let (show, cue) = tli_late([.Media { input: list, operation: .Pause }])
+    let ran = step(show, .FireShortcut { shortcut: 2, frame: 1, list_item: .Some((input5(), cue)) })
+    assert ran.accepted() && !ran.show.media_lists[0].playing
+}
+
+test "input trigger list: a cue that a late rule starts leaves the list alone too" {
+    let (show, cue) = tli_late([.Cue { list: 1, cue: 1 }])
+    let steps: Vec<freemix.model.CueAction> = [.Media { input: .Fixed { input: input5() }, operation: .Next },
+        .AudioMute { input: .Fixed { input: freemix.switcher.input(3) }, muted: true }]
+    show.cues = restore_cue_sheets(show, [cs_list(1, [cs_cue(1, steps)])], [])
+    let late = step(show, .FireShortcut { shortcut: 2, frame: 1, list_item: .Some((input5(), cue)) })
+    assert late.accepted() && late.show.media_lists == show.media_lists && late.show.inputs[2].strip.muted
+    let own = step(show, .FireShortcut { shortcut: 2, frame: 1, list_item: .Some((input5(), cue + 1)) })
+    assert own.accepted() && own.show.media_lists[0].cue_generation == cue + 2
+}
+
+test "input trigger list: a late shortcut that only moves the list is not worth sending" {
+    let list: freemix.model.InputTarget = .Fixed { input: input5() }
+    let (show, cue) = tli_late([.Media { input: list, operation: .Next }])
+    let late: Option<(freemix.types.InputId, u64)> = .Some((input5(), cue))
+    assert shortcut_left_to_list(show, 2, late) && !shortcut_left_to_list(show, 1, late) && !shortcut_left_to_list(show, 9, late)
+    assert !shortcut_left_to_list(show, 2, .None) && !shortcut_left_to_list(show, 2, .Some((input5(), cue + 1)))
+    // The selected input of a rule is its own.
+    show.shortcuts[1].action = .Actions { actions: [.Media { input: .Selected, operation: .Previous }] }
+    assert shortcut_left_to_list(show, 2, late)
+    show.shortcuts[1].action = .Actions { actions: [.Media { input: list, operation: .Next }, .Cut] }
+    assert !shortcut_left_to_list(show, 2, late)
+    show.shortcuts[1].action = .Actions { actions: [.Media { input: .Fixed { input: freemix.switcher.input(3) }, operation: .Next }] }
+    assert !shortcut_left_to_list(show, 2, late)
+}

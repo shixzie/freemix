@@ -458,7 +458,7 @@ pub fn control_submit_at(
         id: cmd.id.clone(), idempotency_key: cmd.idempotency_key.clone(),
         expected_revision: cmd.expected_revision, deadline_ms: cmd.deadline_ms, origin: .Peer(cmd.payload.clone()), actor: submission_actor(caller, cmd),
     }
-    submit_sender_plan(mut core, caller, intent, plan, now_ms)?
+    submit_sender_plan(mut core, caller, intent, trigger_item_plan(core, plan), now_ms)?
 }
 
 /// The sender's grants follow the actual commit, including an append that

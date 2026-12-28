@@ -133,18 +133,93 @@ test "trigger authority list: with a fade of 15 frames, 30 before the end keeps 
     }
 }
 
-test "trigger authority list: a Next that acts at the hand-over leaves the item that has just begun" {
+/// The list has five items of a hundred frames. The one rule waits for `frames` before the end and has these steps.
+priv fn itl_five(kind: freemix.model.MediaListTransitionKind, frames: u32, steps: Vec<freemix.model.CueAction>, delay: u32 = 0) -> ControlCore
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate }
+    fails { freemix.model.ModelError, freemix.ingress.AuthorityError, freemix.playback.MediaControlError } {
+    let project = media_project()?
+    project.settings.frame_rate = freemix.types.FPS_30
+    project.settings.video.rate = project.settings.frame_rate
+    for id in 3..=5u32 {
+        project.media_lists[0].list.items.push(freemix.model.MediaListItem { id, asset_uri: "asset://media/${id}.mp4" })
+    }
+    project.media_lists[0].list.options.auto_next = true
+    project.media_lists[0].list.options.loop_list = true
+    project.media_lists[0].list.options.transition = freemix.model.MediaListTransition { kind, duration_frames: 15 }
+    project.shortcuts = [freemix.model.Shortcut { id: 1, name: "Rule", action: .Actions { actions: steps.clone() } }]
+    let core = ControlCore.from_project(cc_config(), project)?
+    let _ = save_control_project(mut core)?
+    register_players(mut core)?
+    let _ = tick_control_in_place(mut core, 1000, 0)
+    assert core.arm_input_triggers(freemix.model.InputTriggerConfig { rules: [it_rule(1, 2, .PlaybackRemaining { frames }, 1, delay)] }).is_ok()
+    move core
+}
+
+priv fn itl_next() -> freemix.model.CueAction { .Media { input: cw_fix(2), operation: .Next } }
+
+priv fn itl_item(core: ControlCore) -> u32 { core.show().media_lists[0].list.active }
+
+/// The list goes on by itself, as the daemon asks for it.
+priv fn itl_leave(mut core: ControlCore, key: str) -> bool needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let from = itl_item(core)
+    itl_do(mut core, key, .Advance { from })
+}
+
+test "trigger authority list: Next inside the fade leaves every item of a loop in its place, twice round" {
     provide { CueClockTestHost } {
-        let core = itl_core()?
-        assert core.arm_input_triggers(freemix.model.InputTriggerConfig { rules: [it_rule(1, 2, .PlaybackRemaining { frames: 10 }, 3)] }).is_ok()
-        itl_play(mut core, 1, 85, .Some(3_333))
-        assert itl_do(mut core, "leave", .Advance { from: 1 }) && core.show().media_lists[0].list.active == 2
-        // The list has gone on already, so this is one more. Item 1 follows, in the next pass.
+        let core = itl_five(.Fade, 10, [itl_next()])?
+        let base = core.revision()
+        let seen: Vec<u32> = []
         itl_play(mut core, 1, 1, .Some(3_333))
-        assert itl_fired(core) == [1]
-        assert core.show().media_lists[0].list.active == 1 && core.show().media_lists[0].list.cycle == 1
-        // One is all: an item that a command left fires nothing.
-        itl_play(mut core, 1, 20, .Some(3_333))
-        assert itl_fired(core) == [1] && core.show().media_lists[0].list.active == 1
+        for turn in 1..=11u64 {
+            let item = itl_item(core)
+            seen.push(item)
+            itl_play(mut core, 2, 85, .Some(3_333))
+            assert itl_item(core) == item && itl_leave(mut core, "leave-${turn}")
+            itl_play(mut core, 1, 1, .Some(3_333))
+            // Only the list's own step is in the journal.
+            assert core.revision() == base + turn && core.input_triggers.pending_len() == 0
+        }
+        assert seen == [1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1] && core.show().media_lists[0].list.cycle == 2
+        let outcomes = core.input_triggers.reports().map { row => row.outcome.clone() }
+        assert outcomes.len() == 11 && outcomes.all { outcome => outcome == .Cancelled }
+    }
+}
+
+test "trigger authority list: with a cut Next comes at its own frame" {
+    provide { CueClockTestHost } {
+        let core = itl_five(.Cut, 10, [itl_next()])?
+        itl_play(mut core, 1, 1, .Some(3_333))
+        for item in [1u32, 2, 3, 4, 5, 1] {
+            itl_play(mut core, 2, 90, .Some(3_333))
+            assert itl_item(core) == item
+            itl_play(mut core, 1, 1, .Some(3_333))
+            assert itl_item(core) == (if item == 5 { 1u32 } else { item + 1 })
+        }
+        assert itl_fired(core) == [1, 1, 1, 1, 1, 1]
+    }
+}
+
+test "trigger authority list: at the hand-over a mute beside Next is done once and Next is not" {
+    provide { CueClockTestHost } {
+        let core = itl_five(.Fade, 10, [itl_next(), .AudioMute { input: cw_fix(3), muted: true }])?
+        let base = core.revision()
+        itl_play(mut core, 1, 85, .Some(3_333))
+        assert itl_leave(mut core, "leave") && !core.show().inputs[2].strip.muted
+        itl_play(mut core, 1, 1, .Some(3_333))
+        assert core.show().inputs[2].strip.muted && itl_item(core) == 2 && itl_fired(core) == [1] && core.revision() == base + 2
+        itl_play(mut core, 2, 85, .Some(3_333))
+        assert itl_item(core) == 2 && itl_fired(core) == [1] && core.revision() == base + 2
+    }
+}
+
+test "trigger authority list: a Next that is due after the list went on belongs to the item that ended" {
+    provide { CueClockTestHost } {
+        // The mark is at 80, the action is due at 90 and the list goes at 85.
+        let core = itl_five(.Fade, 20, [itl_next()], 10)?
+        itl_play(mut core, 1, 85, .Some(3_333))
+        assert core.input_triggers.pending_len() == 1 && itl_leave(mut core, "leave")
+        itl_play(mut core, 1, 40, .Some(3_333))
+        assert itl_item(core) == 2 && core.input_triggers.pending_len() == 0 && itl_fired(core) == [0]
     }
 }

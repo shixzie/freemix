@@ -49,6 +49,8 @@ fn apply_list_control(
     mut events: Vec<EngineEvent>,
 ) -> Result<(), freemix.command.Rejection> {
     let slot = show.media_lists[index].clone()
+    // The list has done this step itself.
+    if show.list_moved == .Some(slot.input) && operation is .Next | .Previous | .Restart { return .Ok(()) }
     if !slot.provider {
         return .Err(reject_unavailable("input", "media_list_unavailable", "no running player controls this media list"))
     }

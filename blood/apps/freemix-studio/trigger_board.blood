@@ -45,7 +45,9 @@ priv const TB_WAIT_MS: u64 = 12_000
 @derive(Eq)
 /// `own` is true for one that acts on the selected input, which for a rule is
 /// the input the rule belongs to.
-priv struct TbShortcut { id: u64, name: str, enabled: bool, own: bool = false }
+/// `media` is true for one with a step for a movie or a list. Which one, and
+/// what it does there, the server does not say.
+priv struct TbShortcut { id: u64, name: str, enabled: bool, own: bool = false, media: bool = false }
 
 /// What the page knows of its session.
 priv struct TbData {
