@@ -1,5 +1,6 @@
 """Two desks, multicast, polls and a flood, from a sender that shares no code with the daemon, and a desk that is the
 Python package `sacn`. Loopback only."""
+import importlib.metadata
 import multiprocessing
 import os
 import random
@@ -16,6 +17,19 @@ from lighting import CID, LOCAL, art, endpoint, levels, local_socket, missed, pr
 MAIN, BACKUP, STRANGER = "127.0.0.2", "127.0.0.3", "127.0.0.9"
 GATE, OPEN, SHUT = 0, 0, 255
 FLOOD, SECONDS, HERTZ, BOUND = 2000, 10, 40, 0.25
+PACKAGE = "1.11.0"
+
+
+def somebody_elses():
+    """The package `sacn` in the release we know, or None and what is there instead."""
+    try:
+        found = importlib.metadata.version("sacn")
+        if found == PACKAGE:
+            import sacn as package
+            return package, found
+    except ImportError:
+        return None, "none"
+    return None, found
 
 
 def flood(target, seconds, sent):
@@ -39,11 +53,12 @@ class Desk:
         self.address, self.cid, self.universe, self.target = address, bytes([cid]) * 16, universe, target
         self.sequence, self.priority, self.ports = 0, 100, set()
 
-    def send(self, slots, options=0, sync=0, to=None):
+    def send(self, slots, options=0, sync=0, to=None, start=0):
         self.sequence = (self.sequence + 1) % 256
         raw = bytearray(sacn(self.universe, self.sequence, bytes(slots), self.cid, self.priority, b"Test console"))
         raw[109:111] = struct.pack(">H", sync)
         raw[112] = options
+        raw[125] = start
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.bind((self.address, 0))
             self.ports.add(s.getsockname()[1])
@@ -57,6 +72,7 @@ def decibel(value):
 
 
 def run():
+    package, found = somebody_elses()
     root, work = (Path(os.environ[key]) for key in ("FM_BIN", "FM_WORK"))
     cli, bundle, log = root / "freemix-cli", work / "show.freemix", work / "daemon.log"
     (work / "home").mkdir(mode=0o700)
@@ -197,40 +213,47 @@ def run():
             assert joined == ["lo"], joined
             print("PASS a synchronized stream is used at once, and multicast is heard from granted desks, on the granted interface only")
 
-            # Somebody else's sender, at the backup desk's address. Before each packet of levels it sends one with
-            # start code DD, here with zero for every channel: "do not use my levels".
-            sys.path.append(str(work / "sacn"))
-            import sacn as package
             steady = (main, [OPEN, 70, 10, 0])
             still = shown()
-            ends = log.read_text().count("(stream ended)")
-            foreign = package.sACNsender(bind_address=BACKUP, bind_port=0, source_name="Another desk", cid=(7,) * 16,
-                                         universeDiscovery=False)
-            foreign.manual_flush = True
-            foreign.start()
-            try:
-                foreign.activate_output(universe)
-                out = foreign[universe]
-                out.multicast, out.priority = True, 150
-                out.per_address_priority = (0,) * 512
-                out.dmx_data = (OPEN, 20, 20, 255)
-                foreign.manual_flush = False
-                standing(2, steady)
-                assert "(priority 150 over 100)" in log.read_text() and shown() == still, (still, shown())
-                out.dmx_data = (OPEN, 80, 20, 255)
-                hold(0.5, steady)
-                assert shown() == (decibel(80), still[1], still[2]), (still, shown())
-                foreign.deactivate_output(universe)
-                until = time.monotonic() + 2
-                while log.read_text().count("(stream ended)") == ends:
-                    assert time.monotonic() < until, "the package's end of its stream is not heard"
-                    hold(0.1, steady)
-                standing(1, steady)
-            finally:
-                foreign.stop()
-            assert len(changes) == count, changes[count:]
+            for _ in range(10):
+                main.send([SHUT, 200, 200, 255], start=0xDD)
+                hold(0.05, steady)
+            hold(0.4, steady)
+            assert shown() == still and len(changes) == count, (still, shown(), changes[count:])
             assert log.read_text().count("priorities for single channels") == 1
-            print("PASS the package sacn 1.11.0 takes over by multicast, moves one control and ends; its priorities for single channels are ignored and told once")
+            print("PASS priorities for single channels between the levels change nothing and are told once")
+
+            if package:
+                # At the backup desk's address. Before each packet of levels it sends one with start code DD, here with
+                # zero for every channel: "do not use my levels".
+                ends = log.read_text().count("(stream ended)")
+                foreign = package.sACNsender(bind_address=BACKUP, bind_port=0, source_name="Another desk", cid=(7,) * 16,
+                                             universeDiscovery=False)
+                foreign.manual_flush = True
+                foreign.start()
+                try:
+                    foreign.activate_output(universe)
+                    out = foreign[universe]
+                    out.multicast, out.priority = True, 150
+                    out.per_address_priority = (0,) * 512
+                    out.dmx_data = (OPEN, 20, 20, 255)
+                    foreign.manual_flush = False
+                    standing(2, steady)
+                    assert "(priority 150 over 100)" in log.read_text() and shown() == still, (still, shown())
+                    out.dmx_data = (OPEN, 80, 20, 255)
+                    hold(0.5, steady)
+                    assert shown() == (decibel(80), still[1], still[2]), (still, shown())
+                    foreign.deactivate_output(universe)
+                    until = time.monotonic() + 2
+                    while log.read_text().count("(stream ended)") == ends:
+                        assert time.monotonic() < until, "the package's end of its stream is not heard"
+                        hold(0.1, steady)
+                    standing(1, steady)
+                finally:
+                    foreign.stop()
+                assert len(changes) == count, changes[count:]
+                assert log.read_text().count("priorities for single channels") == 1
+                print("PASS the package sacn %s takes over by multicast, moves one control and ends, and its priorities for single channels are ignored" % PACKAGE)
 
             ask = b"Art-Net\0\0\x20\0\x0e\0\0"
             for address in (MAIN, BACKUP, STRANGER):
@@ -311,6 +334,11 @@ def run():
         finally:
             stop(daemon)
         assert daemon.returncode == 0, daemon.returncode
+    if not package:
+        print("NEEDS python package sacn %s for one part, found %s; all other parts passed. In a new folder DIR: python3 -m venv DIR && "
+              "DIR/bin/pip install --no-deps --only-binary :all: --require-hashes -r tools/e2e/lighting_requirements.txt, "
+              "then FM_SACN_PYTHON=DIR/bin/python3" % (PACKAGE, found))
+        return 77
     return 0
 
 
