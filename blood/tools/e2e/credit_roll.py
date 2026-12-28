@@ -71,6 +71,12 @@ def credits(d, roll):
     need(content["roll"] == roll and content["right"] is False, "the design is read back as %r" % content)
 
 
+def switch(d, name, what, **body):
+    d.serial += 1
+    code, said = d.http("POST", "/api/switch/" + what, dict(body, idempotency_key="roll-%d-%d" % (d.port, d.serial)))
+    need(code == 200, "%s: %s is refused: %d %r" % (name, what, code, said[:200]))
+
+
 def take(d): d.agent("titles.take", {"title": str(TITLE), "titleRevision": d.title(TITLE)["titleRevision"], "channel": 1}, "switch")
 
 
@@ -88,11 +94,9 @@ def hears(d, want, what, limit=20):
 
 
 def previews(d, name, limit=20):
-    """Puts the title on Preview, off air. The roll stands there with its first ink at the top of its box and the box full.
+    """Puts the title on Preview, off air. The roll stands there with its first line at the top of its box and the box full.
     Program has nothing of it: the recording shows that."""
-    d.serial += 1
-    code, said = d.http("POST", "/api/switch/preview", {"input": TITLE, "idempotency_key": "roll-%d-%d" % (d.port, d.serial)})
-    need(code == 200, "%s: Preview does not take the title: %d %r" % (name, code, said[:200]))
+    switch(d, name, "preview", input=TITLE)
     seen, end = [], time.monotonic() + limit
     while time.monotonic() < end and len(seen) < 5:
         code, body = d.http("GET", "/api/monitor/preview")
@@ -146,20 +150,24 @@ def shape(seen, first):
     return max(set(whole), key=whole.count)
 
 
-def case(name, rate, roll):
+def case(name, rate, roll, cut=False):
+    """`cut` takes the title from Preview to Program and back, where the full box of Preview would flash; otherwise it goes on
+    an overlay."""
+    on = (lambda: switch(d, name, "cut")) if cut else (lambda: take(d))
+    off = on if cut else (lambda: d.agent("titles.takeOff", {"title": str(TITLE)}, "switch"))
     path = "%s/%s.mkv" % (ROOT, name)
     d = Daemon(P, new_show(name, rate), "--record-program", path, "--record-on-start")
     credits(d, roll)
     hears(d, [], "%s: off air" % name)
     previews(d, name)
-    take(d)
+    on()
     time.sleep(4)
     if roll == "once":
         hears(d, [TITLE], "%s: after its end" % name)
-        take_off = lambda: d.agent("titles.takeOff", {"title": str(TITLE)}, "switch")
-        take_off()                              # refused, and so the end of this run, if the overlay were off by itself
+        off()                                   # an overlay that were off by itself would refuse it and end this run
         hears(d, [], "%s: taken off" % name)
-        take(d)                                 # it runs again from its start
+        if cut: previews(d, name)               # it stands there again
+        on()                                    # it runs again from its start
         time.sleep(0.5)
         need(ended(d, 0.7) in ([], None), "%s: the second run is called ended while it runs" % name)
         time.sleep(3.5)
@@ -210,5 +218,5 @@ if __name__ == "__main__":
     os.makedirs(ROOT + "/home")
     case("once-5994", (60000, 1001), "once")
     case("once-2997", (30000, 1001), "once")
-    case("once-25", (25, 1), "once")
+    case("once-25", (25, 1), "once", cut=True)
     case("again-5994", (60000, 1001), "repeat")

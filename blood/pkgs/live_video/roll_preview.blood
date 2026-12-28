@@ -4,9 +4,12 @@ namespace freemix.live_video
 // (`TitleScene.stand_rolls`). The bus being drawn decides, never the state of
 // the roll: a command that comes late must not flash a box full of credits on
 // Program.
+// Nor does an input that carries Preview get them: its picture is a frame old
+// and may go to Program in the next (`capture_bus`, `capture_light`).
 
-/// The canvas for what Preview itself shows: its source and the overlays that
-/// are in Preview only.
+/// The canvas for what a monitor, a tile or an output of Preview shows: its
+/// source and the overlays that are in Preview only. Everybody else who draws
+/// that bus keeps the plain canvas.
 priv fn preview_canvas(c: Canvas) -> Canvas {
     let own = c
     own.preview = true

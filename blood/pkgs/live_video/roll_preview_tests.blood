@@ -198,3 +198,25 @@ test "roll preview: the picture of a draft shows the first full box with the dra
         assert !rp_ink(cache.draw_title_preview(empty)?.picture)
     }
 }
+
+test "roll preview: an input that carries Preview never has the full box, and cut to Program it begins with an empty one" {
+    for (light, keyed) in [(false, false), (true, false), (false, true), (true, true)] {
+        let show = rp_show()?
+        add_alias(mut show, 31, .MixFeed(.Preview))
+        if keyed {
+            show.switcher.mixes[0].preview = .Some(RP_BLACK)
+            show.switcher.overlays[1].preview = .Some(vid(3))
+        }
+        let cache = rp_cache(light)
+        for n in 0..36u64 {
+            if n == 6 { show.switcher.mixes[0].program = .Input(vid(31)) }
+            rp_tick(mut show)
+            cache.reconcile_holds(show, rp_project(), [])
+            advance_mixes(mut cache, show, rp_project(), [])
+            // The input shows each picture one frame later.
+            let inked = n > 7 && n < 24
+            assert rp_ink(rp_draw(mut cache, show, .Input(vid(31)))?) == inked && rp_ink(rp_draw(mut cache, show, .Program)?) == inked
+            if n < 6 { assert rp_ink(rp_draw(mut cache, show, .Preview)?) }
+        }
+    }
+}

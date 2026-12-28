@@ -42,11 +42,19 @@ priv fn add_bank(mut out: Vec<freemix.types.InputId>, show: ShowState, mix: free
     for key in mix.keys { if key is .Some(layer) && layer.opacity > 0 { add_shown(mut out, layer.source) } }
 }
 
+/// If `input` carries Preview, what the overlays have in Preview only:
+/// `active_sources` knows just the bus.
+priv fn add_previewed(mut out: Vec<freemix.types.InputId>, show: ShowState, input: freemix.types.InputId) {
+    let .Some(i) = show.input_index(input) else { return }
+    if !(show.inputs[i].saved_kind is .Some(.MixFeed(.Preview))) { return }
+    for ch in show.switcher.overlays { if ch.preview is .Some(id) { add_shown(mut out, .Input(id)) } }
+}
+
 /// The title inputs that a Program shows in this frame: on the bus of a bank,
 /// on an overlay, or routed to an output by themselves, also inside a scene or
 /// under another input's name. Every bank has a Program of its own, as for the
 /// rule that a source on air cannot be closed. Preview and multiviews do not
-/// count.
+/// count, but an input that carries Preview brings all that Preview shows.
 pub fn titles_on_program(show: ShowState) -> Vec<freemix.types.InputId> {
     let direct: Vec<freemix.types.InputId> = []
     for mix in show.switcher.mixes { add_bank(mut direct, show, mix) }
@@ -57,10 +65,14 @@ pub fn titles_on_program(show: ShowState) -> Vec<freemix.types.InputId> {
         if slot is .Some(config) && config.source is .Input(id) { add_shown(mut direct, .Input(id)) }
     }
     let out: Vec<freemix.types.InputId> = []
-    for id in direct {
-        for source in active_sources(show, id) {
-            if source is .Input { id: found } && show.title_index(found).is_some() && !out.contains(found) { out.push(found) }
+    let at: u64 = 0
+    while at < direct.len() {
+        for source in active_sources(show, direct[at]) {
+            let .Input { id: found } = source else { continue }
+            if show.title_index(found).is_some() && !out.contains(found) { out.push(found) }
+            add_previewed(mut direct, show, found)
         }
+        at += 1
     }
     move out
 }

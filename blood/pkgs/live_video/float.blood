@@ -676,7 +676,7 @@ priv fn float_preview(
     sources: [freemix.render.SourceFrame], mix: freemix.switcher.MixState,
 ) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
     let .Some(source) = mix.preview else { fail VideoError.MissingBus }
-    let base = float_bus_source(mut cache, mut run, preview_canvas(c), show, project, sources, source, 0)?
+    let base = float_bus_source(mut cache, mut run, c, show, project, sources, source, 0)?
     float_previewed(mut cache, mut run, c, show, project, sources, .None, move base)?
 }
 
@@ -691,7 +691,7 @@ priv fn float_previewed(
         let .Some(id) = show.switcher.overlays[n].preview else { continue }
         let layer = overlay_layer(c, show.switcher.overlays[n])
         layer.alpha_mode = .Premultiplied
-        let p = float_source(mut cache, mut run, preview_canvas(c), show, project, sources, id, 0)?
+        let p = float_source(mut cache, mut run, c, show, project, sources, id, 0)?
         float_paint(c, mut base, layer, p, 1.0)?
         float_done(move p)
     }
@@ -723,7 +723,7 @@ priv fn float_bus(
             move p
         }
         .Input(id) => float_bus_source(mut cache, mut run, c, show, project, sources, .Input(id), 0)?
-        .Preview => float_preview(mut cache, mut run, c, show, project, sources, mix)?
+        .Preview => float_preview(mut cache, mut run, preview_canvas(c), show, project, sources, mix)?
         .Program | .Mix(_) => {
             let number = if bus is .Mix(n) { n } else { 1u8 }
             let .Some(selected) = show.switcher.mix(number) else { fail VideoError.MissingBus }
@@ -914,7 +914,7 @@ priv fn float_feed(
     }
     let on_air = if bus is .Preview { without_previewed(show, channels) } else { channels.clone() }
     out = float_keyed(mut cache, mut run, c, show, project, sources, mix, .Some(move on_air), move out)?
-    if bus is .Preview { out = float_previewed(mut cache, mut run, c, show, project, sources, .Some(move channels), move out)? }
+    if bus is .Preview { out = float_previewed(mut cache, mut run, preview_canvas(c), show, project, sources, .Some(move channels), move out)? }
     out = float_program_look(mut cache, run, show, move out, black, true)?
     float_written(c, options, move out)?
 }

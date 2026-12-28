@@ -274,7 +274,7 @@ priv fn ordinary_draw(
             move out
         }
         .Input(id) => bus_source(mut cache, c, show, project, sources, .Input(id), 0)?
-        .Preview => preview_picture(mut cache, c, show, project, sources, mix)?
+        .Preview => preview_picture(mut cache, preview_canvas(c), show, project, sources, mix)?
         .Program | .Mix(_) => {
             let number = if bus is .Mix(n) { n } else { 1u8 }
             let .Some(selected) = show.switcher.mix(number) else { fail VideoError.MissingBus }

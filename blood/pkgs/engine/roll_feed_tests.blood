@@ -1,0 +1,19 @@
+namespace freemix.engine
+
+test "roll clock: an input that carries Preview takes to air what Preview shows, also on an overlay in Preview only" {
+    for keyed in [false, true] {
+        let show = rck_show()
+        show.inputs[2].saved_kind = .Some(.MixFeed(.Preview))
+        // Otherwise Preview holds the scene with the title.
+        if keyed {
+            show.switcher.mixes[0].preview = .Some(.Input(input1()))
+            show.switcher.overlays[1].preview = .Some(input4())
+        }
+        rck_waits(mut show)
+        show.switcher.mixes[0].program = .Input(input3())
+        rck_starts(mut show)
+        show.switcher.mixes[0].program = .Input(input1())
+        ttm_run(mut show, 1)
+        rck_waits(mut show)
+    }
+}

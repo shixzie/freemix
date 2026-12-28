@@ -9,7 +9,7 @@ test "credit roll: standing still it is the picture that it passes when its box 
     let rows = roll_rows(passed.video)
     assert rows[0] < ROLL_Y + ROLL_LINE && rows[rows.len() - 1] >= ROLL_Y + ROLL_LINE
     // Neither its speed nor its start nor the time of the title moves it.
-    let cases: Vec<(u32, u64)> = [(100, 0), (0, 0), (977, 0), (100, 5_000)]
+    let cases: Vec<(u32, u64)> = [(100, 0), (1, 0), (977, 0), (100, 5_000)]
     for direction in [TickerDirection.UpOnce, .Up] {
         for f in cases {
             let still = roll_title("HHH HHH\nHH", RollFixture { direction, speed: f.0, start_ms: f.1 }, roll_style())?
@@ -23,7 +23,33 @@ test "credit roll: standing still it is the picture that it passes when its box 
     }
 }
 
-test "credit roll: standing still its first ink is on the highest row of its box, however far that hangs out of its line" {
+test "credit roll: standing still the first line is at the top of the box, also when it is blank" {
+    for row in [("HH", 0u64), ("\nHH", ROLL_LINE), ("\n\nHH", 2 * ROLL_LINE)] {
+        let still = roll_title(row.0, RollFixture { direction: .UpOnce }, roll_style())?
+        let parts = TitleParts {}
+        still.stand_rolls(0, mut parts)
+        let frame = render_scene_with(still, TitleAssets.empty(), RenderOptions { time_ms: 0, phase: .Hold, parts })?
+        assert roll_rows(frame.video)[0] == ROLL_Y + row.1
+    }
+    // Three blank lines are higher than the box.
+    let blank = roll_title("\n\n\nHH", RollFixture { direction: .UpOnce }, roll_style())?
+    let parts = TitleParts {}
+    blank.stand_rolls(0, mut parts)
+    let frame = render_scene_with(blank, TitleAssets.empty(), RenderOptions { time_ms: 0, phase: .Hold, parts })?
+    assert roll_rows(frame.video).is_empty() && !frame.rolls_over
+}
+
+test "credit roll: standing still a right-to-left text is the picture that it passes too" {
+    let assets = snapshot_faces()?
+    let still = roll_title("لا A\nا ل", RollFixture { direction: .UpOnce }, TextStyle.new("Arabic", 14, COLOR_WHITE))?
+    let passed = render_scene_with(still, assets, RenderOptions.hold(400))?
+    let parts = TitleParts {}
+    still.stand_rolls(0, mut parts)
+    let frame = render_scene_with(still, assets, RenderOptions { time_ms: 0, phase: .Hold, parts })?
+    assert !roll_rows(frame.video).is_empty() && frame.video.data == passed.video.data
+}
+
+test "credit roll: standing still what hangs out of the first line is on the highest row of the box" {
     let assets = ink_faces()?
     for c in ink_cases() {
         let still = ink_title(c, .UpOnce)?

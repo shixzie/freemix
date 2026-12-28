@@ -330,13 +330,13 @@ priv fn without_previewed(show: freemix.engine.ShowState, chosen: [bool]) -> Vec
 }
 
 /// Main's Preview picture: its source, and over it what the overlay channels
-/// show in Preview only.
+/// show in Preview only. `c` says whether credit rolls stand in it.
 priv fn preview_picture(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], mix: freemix.switcher.MixState,
 ) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     let .Some(source) = mix.preview else { fail VideoError.MissingBus }
-    let base = bus_source(mut cache, preview_canvas(c), show, project, sources, source, 0)?
+    let base = bus_source(mut cache, c, show, project, sources, source, 0)?
     previewed(mut cache, c, show, project, sources, .None, move base)?
 }
 
@@ -348,7 +348,7 @@ priv fn previewed(
     for n in 0..show.switcher.overlays.len() {
         if only is .Some(chosen) && (n >= chosen.len() || !chosen[n]) { continue }
         let .Some(id) = show.switcher.overlays[n].preview else { continue }
-        let frame = source_frame(mut cache, preview_canvas(c), show, project, sources, id, 0)?
+        let frame = source_frame(mut cache, c, show, project, sources, id, 0)?
         Raster.rows(mut base.data, c.width * 4, .Overlay { from: frame.data, c, layer: overlay_layer(c, show.switcher.overlays[n]), alpha: 255 })
     }
     move base

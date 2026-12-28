@@ -1,12 +1,15 @@
 namespace freemix.titles
 
 // A credit roll as Preview shows it. Its start is an empty box, which tells an
-// operator nothing. So it stands where its box is full for the first time: a
+// operator nothing. So it stands where its first line has come to the top: a
 // place on the way it takes on Program, not a layout of its own.
 
 /// Stops every roll, also one that repeats, where it has come as far as its box
-/// is high: its first ink is at the top edge. `time_ms` and `parts` are the
-/// moment that is drawn. All else in the title, crawls too, stays at that moment.
+/// is high: the top of its first line is at the top edge, or the top of what
+/// reaches out of that line. The letters of most faces begin a little lower, and
+/// blank first lines are shown: when they fill the box, it is empty.
+/// `time_ms` and `parts` are the moment that is drawn. All else in the title,
+/// crawls too, stays at that moment.
 pub fn TitleScene.stand_rolls(mut scene: TitleScene, time_ms: u64, mut parts: TitleParts) {
     if !scene.has_rolls() { return }
     let now = parts.roll ?? RollTime { time_ms, part: parts.scene }

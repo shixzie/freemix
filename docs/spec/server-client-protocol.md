@@ -5486,15 +5486,19 @@ implementation). Each part adds its sentence here when it lands.
   point. Off and on again starts it from the top. A roll on bank 2 may be
   over before bank 2 is cut to Main. `at_ms` counts from that start. A title
   in the clip of a Stinger goes by the clip's time.
-- Preview shows a roll, one that repeats too, standing still at its first
-  full box: the place at which its first ink has reached the upper edge. So
-  does every picture of Preview, such as its tile on a multiview or an output
-  of it, for a title on its bus, inside a scene there, or on an overlay that
-  is in Preview only. `TitlePreviewPicture` shows the same place for a draft.
+- Preview shows a roll, one that repeats too, standing still where the top of
+  its first line has reached the upper edge of the box. Most letters begin a
+  little lower, and blank first lines are shown as they are: when they fill
+  the box, Preview shows it empty. The same holds for every picture of
+  Preview, such as its tile on a multiview or an output of it, for a title on
+  its bus, inside a scene there, or on an overlay that is in Preview only.
+  `TitlePreviewPicture` shows the same place for a draft.
   On Program the roll still begins with the empty box. A title that is on a
   Program at the same time runs in Preview too. A crawl moves there as before.
-  The picture of an input by itself and a paused title keep the empty box. An
-  input that carries Preview shows what Preview shows, also on Program.
+  The picture of an input by itself and a paused title keep the empty box, and
+  so does the title in an input that carries Preview: that picture may go to
+  Program in the next frame. On Program such an input starts the rolls of all
+  that Preview shows, one frame late like all it carries.
 - A new `speed` of a roll on Program counts from the place it has reached. A
   roll moves by whole pixels of the title. It is clean when the title is as
   large as the show and is shown at full size; any other size is scaled
