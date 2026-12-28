@@ -74,6 +74,7 @@ priv fn refusal(why: str) -> str {
         let words = told_words(why[at + 2..why.len()])
         return if words.is_empty() { "ISF line ${n}: unsupported shader or control" } else { "ISF line ${n}: ${words}" }
     }
+    if freemix.effects.faulty_library(why) is .Some(name) { return "The system library ${name} cannot be loaded; install ${freemix.effects.library_package(name)}" }
     if why.contains("approval") || why.contains("approved") { return "The approved effect or helper changed" }
     if why.contains("OpenGL") { return "Required OpenGL features are unavailable" }
     if why.contains("FFGL") { return "FFGL refused the selected role, parameter or picture" }
