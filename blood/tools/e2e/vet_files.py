@@ -84,6 +84,9 @@ def make_samples():
     for args in (["starter", "take", "apply"], ["export", WORK + "/desk.fmsettings"]):
         code, out, err = run([CLI, "settings", base] + args)
         assert code == 0, out + err
+    recent = WORK + "/recent-sample.json"
+    code, out, err = run([CLI, "project", "recent", recent, "add", base])
+    assert code == 0, out + err
     read = lambda p: open(p, "rb").read()
     inputs = len(json.load(open(base + "/project.json")).get("project", json.load(open(base + "/project.json")))["inputs"])
     words = read("locale/ar.po")
@@ -92,13 +95,13 @@ def make_samples():
         "inputs": (("name,source\n" + "".join("Truck %d,admission:%d\n" % (i, i + 1) for i in range(40))).encode(), 40),
         "playlist": (("#EXTM3U\n" + "/m/clip.mp4\n" * 200).encode(), len("#EXTM3U\n" + "/m/clip.mp4\n" * 200)), "keys": (read(keys), 3), "shortcuts": (vmix(20), 20),
         "settings": (read(WORK + "/desk.fmsettings"), 1), "catalogue": (words, words.count(b"\nmsgctxt ")), "cdl": (cdl(50), 50),
-        "surface": (json.dumps(SURFACE).encode(), 1),
+        "surface": (json.dumps(SURFACE).encode(), 1), "recent": (read(recent), 1),
     }
 
 
 # A file of each kind, how much is in it, and which program reads it.
 SURFACE = {"version": 1, "devices": [{"id": "desk", "midi": "Desk"}], "faders": [{"device": "desk", "control": "bend.1", "target": "strip.1"}]}
-CLI_WORDS = ("project", "svg", "psd", "archived", "inputs", "playlist", "keys", "shortcuts", "settings", "catalogue")
+CLI_WORDS = ("project", "svg", "psd", "archived", "inputs", "playlist", "keys", "shortcuts", "settings", "catalogue", "recent")
 STUDIO_WORDS = ("project", "svg", "cdl", "surface", "keys", "settings", "catalogue")
 
 
@@ -126,13 +129,21 @@ def marked(word, data, end):
     return data + b"\n" + tag
 
 
+def project_calls(path, other):
+    """Every `project` command that reads the project at `path`; `other` is a good one. None may make a file."""
+    c, new, uri = [CLI, "project"], WORK + "/must-not-be.freemix", "asset://clip.mov"
+    return [c + ["check", path], c + ["copy", path, new], c + ["template", path, new], c + ["relink", path, "--from", uri, "--file", WORK + "/clip.mov"],
+        c + ["relink", path, "--from", uri, "--asset", uri], c + ["append", path, other], c + ["append", other, path], c + ["recent", WORK + "/must-not-be.json", "add", path]]
+
+
 def cli_calls(word, path, target):
     c = [CLI]
     return {
-        "project": [c + ["status", path], c + ["cut", path], c + ["stream-services", path], c + ["render", path, WORK + "/p.ppm"], c + ["settings", path, "export", WORK + "/x.fmsettings"]],
+        "project": [c + ["status", path], c + ["cut", path], c + ["stream-services", path], c + ["render", path, WORK + "/p.ppm"], c + ["settings", path, "export", WORK + "/x.fmsettings"]] + project_calls(path, target),
         "svg": [c + ["svg-import", target, path]], "psd": [c + ["psd-import", target, path]], "archived": [c + ["archived-import", target, path], c + ["archived-report", path]],
         "inputs": [c + ["remote", "127.0.0.1:9", "input", "batch", path]], "playlist": [c + ["remote", "127.0.0.1:9", "list", "import", "1", path]],
         "keys": [c + ["keymap", path, "list"]], "shortcuts": [c + ["keymap", WORK + "/own-keys.json", "import-vmix", path]], "settings": [c + ["settings", target, "import", path]],
+        "recent": [c + ["project", "recent", path], c + ["project", "recent", path, "add", target], c + ["project", "recent", path, "prune"], c + ["project", "recent", path, "forget", target]],
     }[word]
 
 
@@ -153,7 +164,7 @@ def crashes(samples):
                 json.dump(body, open(path + "/project.json", "w"))
                 calls = cli_calls(word, path, target)
             else:
-                path = write("foreign-%s.%s" % (end, {"archived": "xaml", "settings": "fmsettings", "inputs": "csv", "playlist": "m3u", "keys": "json", "shortcuts": "xml"}.get(word, word)), marked(word, samples[word][0], end))
+                path = write("foreign-%s.%s" % (end, {"archived": "xaml", "settings": "fmsettings", "inputs": "csv", "playlist": "m3u", "keys": "json", "shortcuts": "xml", "recent": "json"}.get(word, word)), marked(word, samples[word][0], end))
                 calls = cli_calls(word, path, target)
             for call in calls if end == "trap" else calls[:1]:
                 before = (tree(target), tree(path) if os.path.isdir(path) else open(path, "rb").read())
@@ -199,6 +210,8 @@ def hidden():
     def long(folder):
         with open(folder + "/a", "wb") as f: f.truncate(161 << 20)
 
+    good = show("hidden-good")
+    write("clip.mov", b"a clip")
     for name, beside in (("300 files", many), ("a file that cannot be read", closed), ("a file of 161 MiB", long), ("a folder that cannot be listed", lambda folder: os.chmod(folder, 0o300))):
         path = show("beside-" + beside.__name__.strip("<>"))
         check(run([CLI, "cut", path])[0] == 0, "a project with a journal")
@@ -206,6 +219,12 @@ def hidden():
         beside(path + "/journal")
         code, _, err = run([CLI, "status", path], marked=True)
         check(code == 1 and CRASHED in err, "%s: the child gets the journal all the same: %d %s" % (name, code, err[-200:]))
+        # The same for each command that reads a project, on either side.
+        before = tree(good)
+        for call in project_calls(path, good):
+            code, out, err = run(call, marked=True)
+            check(code == 1 and CRASHED in err and not out, "%s: %s: the child gets the journal all the same: %d %s" % (name, " ".join(call[1:3]), code, (out + err)[-200:]))
+        check(before == tree(good), "%s: the good project is as it was" % name)
         if beside is many:
             code, out, err = run([PROBE, "project", "append", show("gets-inputs"), path], marked=True)
             check(code == 1 and CRASHED in out + err, "%s: nor are its inputs appended to another project: %d %s" % (name, code, (out + err)[-200:]))
@@ -238,6 +257,35 @@ def hidden():
     os.rename(WORK + "/away", moved + "/journal")
     code, _, err = run([CLI, "status", moved], marked=True)
     check(code == 1 and CRASHED in err, "with the journal back a child reads it: %d %s" % (code, err[-200:]))
+    linked()
+
+
+def linked():
+    """What `project` finds behind a link it refuses, and what it only copies it does not look into."""
+    good = show("linked-good")
+    for name in ("journal", "journal/journal.log"):
+        path = show("linked-" + name.replace("/", "-"))
+        check(run([CLI, "cut", path])[0] == 0, "a project with a journal")
+        with open(path + "/journal/journal.log", "ab") as f: f.write(MARK.encode() + b"-trap")
+        away = WORK + "/" + name.replace("/", "-") + "-away"
+        os.rename(path + "/" + name, away)
+        os.symlink(away, path + "/" + name)
+        before = tree(good)
+        for call in project_calls(path, good):
+            code, out, err = run(call, marked=True)
+            check(code == 1 and not out, "a link in place of %s: %s: %d %s" % (name, " ".join(call[1:3]), code, (out + err)[-200:]))
+        check(before == tree(good), "a link in place of %s: the good project is as it was" % name)
+    # The name of a module in large letters: no child gets it, because no command loads it.
+    path, digest = show("large-letters"), "AB" * 32
+    os.makedirs(path + "/assets/AB")
+    trap = MARK.encode() + b"-trap"
+    with open(path + "/assets/AB/" + digest, "wb") as f: f.write(trap)
+    code, out, err = run([CLI, "project", "check", path], marked=True)
+    check(code == 0, "a module under large letters stops nobody who does not load it: %d %s" % (code, err[-200:]))
+    code, out, err = run([CLI, "project", "copy", path, WORK + "/large-copy.freemix"], marked=True)
+    check(code == 0 and open(WORK + "/large-copy.freemix/assets/AB/" + digest, "rb").read() == trap, "and is copied byte for byte: %d %s" % (code, err[-200:]))
+    for left in ("must-not-be.freemix", "must-not-be.json"):
+        check(not os.path.lexists(WORK + "/" + left), "a refused command made %s" % left)
 
 
 def notes():

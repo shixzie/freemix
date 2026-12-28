@@ -7981,6 +7981,330 @@ msgctxt "cli.50b8dba16784"
 msgid "output-ceiling needs an output and its limit"
 msgstr "يحتاج output-ceiling إلى مخرج وحدّه"
 
+msgctxt "cli.e85094ac7d01"
+msgid "project works on closed projects only. check names the media files that are missing, changes nothing and exits with 0 also then."
+msgstr "يعمل project على المشاريع المغلقة فقط. يذكر check ملفات الوسائط المفقودة ولا يغيّر شيئًا، وينتهي بالرمز 0 حتى عندئذ."
+
+msgctxt "cli.d0122fc17076"
+msgid "copy keeps credentials. template leaves out credentials, addresses and run state, and also starts a new show from a template."
+msgstr "يحتفظ copy ببيانات الدخول. يستبعد template بيانات الدخول والعناوين وحالة التشغيل، ويبدأ أيضًا عرضًا جديدًا من قالب."
+
+msgctxt "cli.2c86b489d78f"
+msgid "relink replaces every use of one asset by a copy of FILE, or by an asset that the project has already."
+msgstr "يستبدل relink كل استخدام لأصل واحد بنسخة من FILE، أو بأصل موجود في المشروع من قبل."
+
+msgctxt "cli.74daa3c2fcf3"
+msgid "append adds the inputs, scenes and media of the second project to the first. Enter their network and browser addresses again."
+msgstr "يضيف append مدخلات المشروع الثاني ومشاهده ووسائطه إلى الأول. أدخل عناوين الشبكة والمتصفح الخاصة بها من جديد."
+
+msgctxt "cli.b0e95e88573e"
+msgid "recent keeps a list in the file that you name. prune drops projects that are gone, also those on a disk that is not mounted."
+msgstr "يحفظ recent قائمة في الملف الذي تسميه. يحذف prune المشاريع التي لم تعد موجودة، ومنها ما يقع على قرص غير موصول."
+
+msgctxt "cli.916dea7ea662"
+msgid "--max-mib is the largest copy, 65536 without it. Ctrl+C ends a copy and removes what it made."
+msgstr "‏--max-mib هو أكبر حجم للنسخة، و65536 من دونه. ينهي Ctrl+C النسخ ويحذف ما أنشأه."
+
+msgctxt "cli.ad4008ec4b6d"
+msgid "The last write was interrupted. The next start drops it."
+msgstr "انقطعت آخر كتابة. سيتجاهلها التشغيل التالي."
+
+msgctxt "cli.93daf43ad789"
+msgid "Unknown entries in the project folder that were not copied: {a}"
+msgstr "عناصر غير معروفة في مجلد المشروع لم تُنسخ: {a}"
+
+msgctxt "cli.9851f6c783d2"
+msgid "Stream, network and browser settings that were left out: {a}"
+msgstr "إعدادات البث والشبكة والمتصفح المستبعدة: {a}"
+
+msgctxt "cli.0caf73527f38"
+msgid "Stream, network and browser settings in the copy, which may hold credentials: {a}"
+msgstr "إعدادات البث والشبكة والمتصفح في النسخة، وقد تحتوي على بيانات دخول: {a}"
+
+msgctxt "cli.09631c011b63"
+msgid "Network and browser addresses to enter again: {a}"
+msgstr "عناوين الشبكة والمتصفح التي يجب إدخالها من جديد: {a}"
+
+msgctxt "cli.b9aaacc81e6f"
+msgid "The list has no projects."
+msgstr "لا توجد مشاريع في القائمة."
+
+msgctxt "cli.c49291f2d314"
+msgid "the file of the list is missing"
+msgstr "ينقص ملف القائمة"
+
+msgctxt "cli.b3bc47b0d0ed"
+msgid "after the list comes add, forget or prune"
+msgstr "يأتي بعد القائمة add أو forget أو prune"
+
+msgctxt "cli.49f584839a84"
+msgid "project needs check, copy, template, relink, append or recent"
+msgstr "يحتاج project إلى check أو copy أو template أو relink أو append أو recent"
+
+msgctxt "cli.5c9fd0095733"
+msgid "--max-mib takes a number from 1 to 16777216"
+msgstr "يقبل ‎--max-mib رقمًا من 1 إلى 16777216"
+
+msgctxt "cli.a683479fdea0"
+msgid "project relink needs --from asset://FILE"
+msgstr "يحتاج project relink إلى ‎--from asset://FILE"
+
+msgctxt "cli.2991e8c29d28"
+msgid "project relink needs either --file or --asset"
+msgstr "يحتاج project relink إلى ‎--file أو ‎--asset، أحدهما فقط"
+
+msgctxt "cli.b0d3f5a19ea5"
+msgid "{a} does not belong to project {b}"
+msgstr "لا ينتمي {a} إلى project {b}"
+
+msgctxt "cli.96cd16e08dc8"
+msgid "a path here cannot have a backslash: {a}"
+msgstr "لا يمكن أن يحتوي المسار هنا على شرطة مائلة عكسية: {a}"
+
+msgctxt "cli.1ed465534586"
+msgid "the folder that holds `{a}` cannot be used"
+msgstr "لا يمكن استخدام المجلد الذي يحتوي على `{a}`"
+
+msgctxt "cli.348018bcc5cf"
+msgid "the list must lie outside project folders"
+msgstr "يجب أن تكون القائمة خارج مجلدات المشاريع"
+
+msgctxt "cli.4065f8a8f0d9"
+msgid "the project has no asset `{a}`; nothing was changed"
+msgstr "لا يحتوي المشروع على الأصل `{a}`؛ لم يتغير شيء"
+
+msgctxt "cli.8287f47378e3"
+msgid "the project is not at revision {a}, or a file changed during the operation; nothing was changed"
+msgstr "المشروع ليس عند المراجعة {a}، أو تغيّر ملف أثناء العملية؛ لم يتغير شيء"
+
+msgctxt "cli.b705857b6a6b"
+msgid "the list has no project `{a}`; nothing was changed"
+msgstr "لا تحتوي القائمة على المشروع `{a}`؛ لم يتغير شيء"
+
+msgctxt "cli.6dbb5e2339d5"
+msgid "Ctrl+C cannot be watched for; nothing was changed"
+msgstr "تتعذر مراقبة Ctrl+C؛ لم يتغير شيء"
+
+msgctxt "cli.81cba2a7a943"
+msgid "{why}; files of the failed operation may remain"
+msgstr "{why}؛ قد تبقى ملفات من العملية الفاشلة"
+
+msgctxt "cli.47a7037379cf"
+msgid "the media file must be an ordinary file, not a folder or a link"
+msgstr "يجب أن يكون ملف الوسائط ملفًا عاديًا، لا مجلدًا ولا رابطًا"
+
+msgctxt "cli.a2ba024a3c7b"
+msgid "this kind of file cannot be media of a project"
+msgstr "لا يمكن لهذا النوع من الملفات أن يكون وسائط لمشروع"
+
+msgctxt "cli.cec0afaa1b25"
+msgid "the media file is empty"
+msgstr "ملف الوسائط فارغ"
+
+msgctxt "cli.fafc324aee81"
+msgid "the copy needs {a} bytes, but only {b} are allowed"
+msgstr "تحتاج النسخة إلى {a} بايت، والمسموح {b} فقط"
+
+msgctxt "cli.2fb7e41387c5"
+msgid "the media file cannot be read"
+msgstr "لا يمكن قراءة ملف الوسائط"
+
+msgctxt "cli.f898a543b399"
+msgid "a file changed during the operation; try again"
+msgstr "تغيّر ملف أثناء العملية؛ حاول مرة أخرى"
+
+msgctxt "cli.faaf0644b803"
+msgid "the assets folder of the project is missing, or a link stands in its place"
+msgstr "مجلد أصول المشروع مفقود، أو يوجد رابط مكانه"
+
+msgctxt "cli.10e56bae14d1"
+msgid "another file has the name of the copy in the project; it was left alone"
+msgstr "يحمل ملف آخر في المشروع اسم النسخة؛ لم يُمس"
+
+msgctxt "cli.8d2aa3fddab0"
+msgid "the project is open in another program"
+msgstr "المشروع مفتوح في برنامج آخر"
+
+msgctxt "cli.7fd0357697d2"
+msgid "the disk refused a read or write; check its space and permissions"
+msgstr "رفض القرص القراءة أو الكتابة؛ تحقق من مساحته وأذوناته"
+
+msgctxt "cli.c76ed291e9a4"
+msgid "a project is named NAME.freemix, and no path here has control characters"
+msgstr "يُسمى المشروع NAME.freemix، ولا يحتوي أي مسار هنا على أحرف تحكم"
+
+msgctxt "cli.20d10a94cb05"
+msgid "the replacement must be asset://FILE, and a LUT cannot be relinked"
+msgstr "يجب أن يكون البديل asset://FILE، ولا يمكن إعادة ربط LUT"
+
+msgctxt "cli.713f94f12669"
+msgid "the project name must have 1 to {a} bytes and no control characters"
+msgstr "يجب أن يتكون اسم المشروع من 1 إلى {a} بايت ومن دون أحرف تحكم"
+
+msgctxt "cli.6b9fa32a83d1"
+msgid "the project or the destination folder does not exist"
+msgstr "المشروع أو مجلد الوجهة غير موجود"
+
+msgctxt "cli.38a68f97e9bf"
+msgid "this is not a .freemix project"
+msgstr "هذا ليس مشروع .freemix"
+
+msgctxt "cli.f1e2b4dad95a"
+msgid "the project contains a symbolic link, which is not followed"
+msgstr "يحتوي المشروع على رابط رمزي، ولا يُتَّبع"
+
+msgctxt "cli.006fd8149512"
+msgid "the project contains an entry that cannot be copied"
+msgstr "يحتوي المشروع على عنصر لا يمكن نسخه"
+
+msgctxt "cli.6aa886579f8a"
+msgid "the destination already exists and was not changed"
+msgstr "الوجهة موجودة من قبل ولم تتغير"
+
+msgctxt "cli.4559bae50b4f"
+msgid "the destination is inside another project"
+msgstr "الوجهة داخل مشروع آخر"
+
+msgctxt "cli.7024e6045ede"
+msgid "the project has more than {a} files and folders"
+msgstr "يحتوي المشروع على أكثر من {a} من الملفات والمجلدات"
+
+msgctxt "cli.cb21b5f01cd0"
+msgid "the project has folders more than {a} levels deep"
+msgstr "يحتوي المشروع على مجلدات أعمق من {a} مستويات"
+
+msgctxt "cli.2761fb355523"
+msgid "the project is locked against edits"
+msgstr "المشروع مقفل ضد التعديل"
+
+msgctxt "cli.a6447b614763"
+msgid "input {a} is locked against edits"
+msgstr "المدخل {a} مقفل ضد التعديل"
+
+msgctxt "cli.ca5c93684f40"
+msgid "the project does not use this asset"
+msgstr "لا يستخدم المشروع هذا الأصل"
+
+msgctxt "cli.bf2c52203dfc"
+msgid "the replacement cannot be used by input {a}"
+msgstr "لا يستطيع المدخل {a} استخدام البديل"
+
+msgctxt "cli.b3072b0e84fe"
+msgid "input {a} plays numbered pictures; relink their folder instead of one file"
+msgstr "يشغّل المدخل {a} صورًا مرقمة؛ أعد ربط مجلدها بدلًا من ملف واحد"
+
+msgctxt "cli.288fc3b92e90"
+msgid "choose two separate project bundles"
+msgstr "اختر مجلدي مشروعين منفصلين"
+
+msgctxt "cli.8c440814ff98"
+msgid "choose two different projects"
+msgstr "اختر مشروعين مختلفين"
+
+msgctxt "cli.61c5ede8a2ea"
+msgid "a copied file would relink input {a} in the current show; relink it first"
+msgstr "سيعيد ملف منسوخ ربط المدخل {a} في العرض الحالي؛ أعد ربطه أولًا"
+
+msgctxt "cli.58aeecc4589a"
+msgid "a drawing board button refers to a source shortcut; detach the shortcut before appending"
+msgstr "يشير زر في لوحة الرسم إلى اختصار في المصدر؛ افصل الاختصار قبل الإضافة"
+
+msgctxt "cli.d3b1c3a7b105"
+msgid "a title has a scoreboard, preview or crawl document; detach the document before appending"
+msgstr "لدى عنوان مستند لوحة نتائج أو معاينة أو شريط متحرك؛ افصل المستند قبل الإضافة"
+
+msgctxt "cli.8b82e45ef55d"
+msgid "an input or layer uses a LUT; detach it before appending"
+msgstr "يستخدم مدخل أو طبقة LUT؛ افصله قبل الإضافة"
+
+msgctxt "cli.46d5ccfc7846"
+msgid "input {a} uses a production clock; detach it before appending"
+msgstr "يستخدم المدخل {a} ساعة إنتاج؛ افصلها قبل الإضافة"
+
+msgctxt "cli.53e154ab73a5"
+msgid "input {a} uses a temporary design image; save it in the bundle first"
+msgstr "يستخدم المدخل {a} صورة تصميم مؤقتة؛ احفظها أولًا في المشروع"
+
+msgctxt "cli.2462af7b370d"
+msgid "input {a} uses a temporary title image; save it in the bundle first"
+msgstr "يستخدم المدخل {a} صورة عنوان مؤقتة؛ احفظها أولًا في المشروع"
+
+msgctxt "cli.3d4c1f575f05"
+msgid "input {a} uses an external title template; embed its design before appending"
+msgstr "يستخدم المدخل {a} قالب عنوان خارجيًا؛ ضمّن تصميمه قبل الإضافة"
+
+msgctxt "cli.4219b431c236"
+msgid "input {a} depends on a local device, mix or replay; replace its source before appending"
+msgstr "يعتمد المدخل {a} على جهاز محلي أو مزيج أو إعادة؛ استبدل مصدره قبل الإضافة"
+
+msgctxt "cli.0a1d15752f43"
+msgid "input {a} uses a folder; choose an explicit list of slides before appending"
+msgstr "يستخدم المدخل {a} مجلدًا؛ اختر قائمة شرائح صريحة قبل الإضافة"
+
+msgctxt "cli.6e3c2f8d7552"
+msgid "input {a} has a missing source asset"
+msgstr "ينقص المدخل {a} أصل في المصدر"
+
+msgctxt "cli.0836da2e96fc"
+msgid "input {a} uses a source audio group, plug-in or auxiliary send; detach it before appending"
+msgstr "يستخدم المدخل {a} مجموعة صوت أو إضافة أو إرسالًا مساعدًا من المصدر؛ افصله قبل الإضافة"
+
+msgctxt "cli.5686d2de448f"
+msgid "scene {a} needs the same audio bus {b} in both projects"
+msgstr "يحتاج المشهد {a} إلى ناقل الصوت نفسه {b} في المشروعين"
+
+msgctxt "cli.12f8683f4bd0"
+msgid "the project has exhausted its identifiers"
+msgstr "استنفد المشروع معرّفاته"
+
+msgctxt "cli.d230f001ab21"
+msgid "the source grade is missing"
+msgstr "تصحيح ألوان المصدر مفقود"
+
+msgctxt "cli.993382ffc7fa"
+msgid "the source has no inputs or scenes to append"
+msgstr "لا توجد في المصدر مدخلات أو مشاهد لإضافتها"
+
+msgctxt "cli.91171e666487"
+msgid "the source input category is missing"
+msgstr "فئة مدخل المصدر مفقودة"
+
+msgctxt "cli.74474e28b465"
+msgid "the source references an absent input"
+msgstr "يشير المصدر إلى مدخل غير موجود"
+
+msgctxt "cli.1b041a964eef"
+msgid "the source references an absent scene"
+msgstr "يشير المصدر إلى مشهد غير موجود"
+
+msgctxt "cli.6ba147738edb"
+msgid "malformed manifest: {a}"
+msgstr "بيان المشروع غير سليم: {a}"
+
+msgctxt "cli.23c37a45e926"
+msgid "project schema {a} is unsupported; expected {b}"
+msgstr "مخطط المشروع {a} غير مدعوم؛ المتوقع {b}"
+
+msgctxt "cli.d662dd0a7528"
+msgid "journal is corrupt at line {a}: {b}"
+msgstr "اليومية تالفة عند السطر {a}: {b}"
+
+msgctxt "cli.aafd17c7b0a8"
+msgid "I/O failed at `{a}`: {b}"
+msgstr "فشلت القراءة أو الكتابة في `{a}`: {b}"
+
+msgctxt "cli.05a6ef7fe13c"
+msgid "invalid recent-projects document: {a}"
+msgstr "قائمة المشاريع الحديثة غير صالحة: {a}"
+
+msgctxt "cli.6b8eba5e553a"
+msgid "recent-projects contract `{a}` is not `{b}`"
+msgstr "صيغة قائمة المشاريع الحديثة `{a}` ليست `{b}`"
+
+msgctxt "cli.e3e03797f7c1"
+msgid "recent project `{a}` is listed twice"
+msgstr "المشروع الحديث `{a}` مذكور مرتين"
+
 msgctxt "cli.f18d4fddb12f"
 msgid "script try ID tells what a script would do if it were started now. It runs on a copy: nothing goes on air or is saved."
 msgstr "يبيّن script try ID ما كان النص البرمجي سيفعله لو بدأ الآن. يعمل على نسخة: لا شيء يخرج على الهواء ولا يُحفظ."

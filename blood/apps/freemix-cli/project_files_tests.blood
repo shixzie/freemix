@@ -1,0 +1,321 @@
+namespace freemix_cli_main
+
+// `project` in memory. Whatever the disk, the locks and Ctrl+C add is in `tools/e2e/project_append.py` and `vet_files.py`.
+
+priv const PF_SHOW: str = "/s/show.freemix"
+priv const PF_GUEST: str = "/s/guest.freemix"
+priv const PF_NEW: str = "/s/new.freemix"
+priv const PF_LIST: str = "/u/recent.json"
+/// The checker below fails on every file with this word in it.
+priv const PF_MARK: str = "pf-bad-word"
+
+/// What `run_project` does, without a signal to wait for.
+priv fn pf_try(args: [str], proceed: bool) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs, std.sys.Clock } fails { CliFailure } {
+    let call = project_call(args)?
+    let work = project_ready(call.work)?
+    project_do(work, call.max_mib * PROJECT_MIB, call.json, |_bytes| proceed)?
+}
+
+priv fn pf_run(args: [str], proceed: bool = true) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs, std.sys.Clock } {
+    pf_try(args, proceed) catch { e => CliOutcome.failure(e.code, "error: ${e.message}") }
+}
+
+/// One line of words without blanks in them.
+priv fn pf_say(line: str) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs, std.sys.Clock } {
+    let words = line.split(" ")
+    pf_run(words.view_of())
+}
+
+priv fn pf_wrong(line: str) -> str {
+    let words = line.split(" ")
+    match (try parse_project(words.view_of())) { .Ok(_) => "", .Err(e) => e.message.clone() }
+}
+
+/// Two shows. The first two inputs of the guest play one file that it has, the third shows a page, and the show streams to an
+/// address of its own.
+priv fn pf_shows() needs { std.sys.Fs } fails { freemix.persistence.WorkflowFault, freemix.persistence.PersistenceError, std.sys.IoError } {
+    freemix.persistence.save_project_bundle(PF_SHOW, freemix.persistence.starter_project("On air")?)?
+    let guest = freemix.persistence.starter_project("Guest show")?
+    for i in 0..2 { guest.inputs[i].kind = .Media { asset_uri: "asset://clips/item.mov", playback: freemix.model.MediaPlaybackSettings {} } }
+    guest.inputs[2].kind = .Browser { browser: freemix.model.BrowserInput { url: "https://private.invalid/page" } }
+    freemix.persistence.save_project_bundle(PF_GUEST, guest)?
+    std.sys.Fs.make_dir_all("${PF_GUEST}/assets/clips")?
+    std.sys.Fs.write_atomic("${PF_GUEST}/assets/clips/item.mov", b"movie")?
+    std.sys.Fs.make_dir_all("/m")?
+    std.sys.Fs.write_atomic("/m/other.mov", b"another movie")?
+    std.sys.Fs.make_dir_all("/u")?
+}
+
+test "project command: every operation takes its own paths and options, each once" {
+    let copy = parse_project(["project", "copy", "a.freemix", "b.freemix", "--name", "Late show", "--max-mib", "5", "--json"])?
+    assert copy == ProjectCli { work: .Create { source: "a.freemix", to: "b.freemix", name: .Some("Late show"), template: false }, max_mib: 5, json: true }
+    let template = parse_project(["project", "template", "a.freemix", "b.freemix"])?
+    assert template == ProjectCli { work: .Create { source: "a.freemix", to: "b.freemix", name: .None, template: true } }
+    let file = parse_project(["project", "relink", "a.freemix", "--file", "x y.mov", "--from", "asset://a.mov"])?
+    assert file.work == .Relink { path: "a.freemix", from: "asset://a.mov", file: .Some("x y.mov"), asset: "" }
+    let append = parse_project(["project", "append", "a.freemix", "b.freemix", "--expect", "7"])?
+    assert append.work == .Append { path: "a.freemix", source: "b.freemix", expected: .Some(7) }
+    let forget = parse_project(["project", "recent", "l.json", "forget", "a.freemix"])?
+    assert forget.work == .Recent { list: "l.json", change: .Forget { path: "a.freemix" } }
+    assert parse_project(["project", "recent", "l.json"])?.work == .Recent { list: "l.json", change: .Show }
+    for line in ["project", "project erase a.freemix --hard"] { assert pf_wrong(line).contains("project needs check, copy") }
+    assert pf_wrong("project check") == "missing project path" && pf_wrong("project copy a.freemix") == "missing project path"
+    assert pf_wrong("project check a.freemix b.freemix") == "unexpected argument `b.freemix`"
+    assert pf_wrong("project check a.freemix --name A") == "--name does not belong to project check"
+    assert pf_wrong("project check a.freemix --max-mib 5") == "--max-mib does not belong to project check"
+    assert pf_wrong("project copy a.freemix b.freemix --expect 5") == "--expect does not belong to project copy"
+    assert pf_wrong("project copy a.freemix b.freemix --name A --name B") == "--name is repeated"
+    assert pf_wrong("project copy a.freemix b.freemix --name --json") == "missing value for --name"
+    assert pf_wrong("project copy a.freemix b.freemix --force") == "unknown option `--force`"
+    for bad in ["0", "16777217", "x"] { assert pf_wrong("project append a.freemix b.freemix --max-mib ${bad}").contains("from 1 to 16777216") }
+    assert pf_wrong("project append a.freemix b.freemix --expect x").contains("invalid revision `x`")
+    assert pf_wrong("project relink a.freemix --file b.mov").contains("--from")
+    assert pf_wrong("project relink a.freemix --from asset://a.mov").contains("either --file or --asset")
+    assert pf_wrong("project relink a.freemix --from asset://a.mov --file b.mov --asset asset://b.mov").contains("either --file or --asset")
+    assert pf_wrong("project recent").contains("file of the list") && pf_wrong("project recent l.json drop").contains("add, forget or prune")
+    assert pf_wrong("project recent l.json add") == "missing project path" && pf_wrong("project recent l.json prune a.freemix").contains("unexpected")
+}
+
+test "project command: Tab offers its operations and options" {
+    let help = help_text()
+    assert complete_words(help, ["project", ""]) == ["append", "check", "copy", "recent", "relink", "template"].to_vec()
+    assert complete_words(help, ["project", "recent", "l.json", ""]) == ["add", "forget", "prune"].to_vec()
+    assert complete_words(help, ["project", "append", "a.freemix", "b.freemix", "--"]) == ["--expect", "--json", "--max-mib"].to_vec()
+    assert complete_words(help, ["project", "relink", "a.freemix", "--"]) == ["--asset", "--file", "--from", "--json", "--max-mib"].to_vec()
+}
+
+test "project command: check names missing media, and writes nothing into the show" {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs, std.sys.Clock.Live } {
+        pf_shows()?
+        assert pf_say("project check ${PF_GUEST}/").stdout == "project=\"${PF_GUEST}\" name=\"Guest show\" inputs=4 revision=0 missing=0\n"
+        std.sys.Fs.remove("${PF_GUEST}/assets/clips/item.mov")?
+        let before = std.sys.Fs.read("${PF_GUEST}/project.json")?
+        let seen = pf_say("project check ${PF_GUEST}")
+        assert seen.exit_code == 0 && seen.stdout.contains(" missing=2\nmedia=\"asset://clips/item.mov\" input=1 state=missing\nmedia=")
+        let row = std.json.decode<ProjectCheckAnswer>(pf_say("project check ${PF_GUEST} --json").stdout.trim())?
+        assert row.project == PF_GUEST && row.missing.len() == 2 && row.missing[1] == ProjectMediaRow { asset: "asset://clips/item.mov", input: 2, state: "missing" }
+        assert std.sys.Fs.read("${PF_GUEST}/project.json")? == before && !std.sys.Fs.exists("${PF_GUEST}/journal")?
+        for (path, why) in [("/s/none.freemix", "does not exist"), ("/none/a.freemix", "does not exist"), ("/s", "must be a .freemix folder")] {
+            let no = pf_say("project check ${path}")
+            assert no.exit_code == 1 && no.stdout.is_empty() && no.stderr.contains(why)
+        }
+    }
+}
+
+test "project command: a copy keeps addresses, a template has none, and neither replaces anything" {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs, std.sys.Clock.Live } {
+        pf_shows()?
+        let source = std.sys.Fs.read("${PF_GUEST}/project.json")?
+        let made = pf_run(["project", "copy", PF_GUEST, PF_NEW, "--name", "Late show"])
+        assert made.stdout.starts_with("project=\"${PF_NEW}\" name=\"Late show\" files=1 bytes=5\n") && made.stdout.contains("may hold credentials: 1\n")
+        assert std.sys.Fs.read("${PF_NEW}/assets/clips/item.mov")? == b"movie".to_vec()
+        assert std.sys.Fs.read_text("${PF_NEW}/project.json")?.contains("private.invalid")
+        let kept = std.sys.Fs.read("${PF_NEW}/project.json")?
+        let again = pf_say("project template ${PF_GUEST} ${PF_NEW}")
+        assert again.exit_code == 1 && again.stderr == "error: the destination already exists and was not changed"
+        assert std.sys.Fs.read("${PF_NEW}/project.json")? == kept
+        let row = std.json.decode<ProjectCreateAnswer>(pf_say("project template ${PF_GUEST} /s/plain.freemix --json").stdout.trim())?
+        assert row == ProjectCreateAnswer { project: "/s/plain.freemix", name: "Guest show", files: 1, bytes: 5, left_out: 0, private_settings: 1 }
+        assert !std.sys.Fs.read_text("/s/plain.freemix/project.json")?.contains("private.invalid")
+        assert std.sys.Fs.read("${PF_GUEST}/project.json")? == source
+        // Cancelled: nothing is left, and the exit status is that of Ctrl+C.
+        let ended = pf_run(["project", "copy", PF_GUEST, "/s/ended.freemix"], false)
+        assert ended.exit_code == 130 && ended.stderr == "error: cancelled" && !std.sys.Fs.exists("/s/ended.freemix")?
+        assert pf_say("project copy ${PF_GUEST} ${PF_NEW}/inner.freemix").stderr.contains("inside another project")
+        assert pf_run(["project", "copy", PF_GUEST, "/s/x.freemix", "--name", "a\nb"]).stderr.contains("the project name must have")
+    }
+}
+
+test "project command: relink takes a new file or an asset of the show, and says in words why not" {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs, std.sys.Clock.Live } {
+        pf_shows()?
+        let done = pf_say("project relink ${PF_GUEST} --from asset://clips/item.mov --file /m/other.mov --json")
+        let row = std.json.decode<ProjectRelinkAnswer>(done.stdout.trim())?
+        assert row.replaced == 2 && row.revision == 1 && row.asset.starts_with("asset://imports/") && row.asset.ends_with(".mov")
+        assert std.sys.Fs.read("${PF_GUEST}/assets/${row.asset[8..]}")? == b"another movie".to_vec()
+        assert pf_say("project check ${PF_GUEST}").stdout.contains("revision=1 missing=0")
+        let back = pf_say("project relink ${PF_GUEST} --from ${row.asset} --asset asset://clips/item.mov")
+        assert back.stdout == "project=\"${PF_GUEST}\" revision=2 asset=\"asset://clips/item.mov\" replaced=2\n"
+        std.sys.Fs.write_atomic("/m/empty.mov", b"")?
+        std.sys.Fs.write_atomic("/m/notes.txt", b"notes")?
+        for (words, why) in [("--from asset://none.mov --file /m/other.mov", "the project does not use this asset"),
+            ("--from asset://clips/item.mov --asset asset://none.mov", "the project has no asset `asset://none.mov`"),
+            ("--from asset://clips/item.mov --asset /etc/passwd", "the replacement must be asset://FILE"),
+            ("--from asset://clips/item.mov --file /m/empty.mov", "the media file is empty"), ("--from asset://clips/item.mov --file /m", "must be an ordinary file"),
+            ("--from asset://clips/item.mov --file /m/none.mov", "the media file cannot be read"), ("--from asset://clips/item.mov --file /m/notes.txt", "this kind of file")] {
+            let no = pf_say("project relink ${PF_GUEST} ${words}")
+            if no.exit_code != 1 || !no.stderr.contains(why) { std.test.assert_eq("relink ${words}", no.stderr, why) }
+        }
+        assert pf_say("project check ${PF_GUEST}").stdout.contains("revision=2 missing=0")
+    }
+}
+
+test "project command: append adds the second show to the first, once for each revision that was expected" {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs, std.sys.Clock.Live } {
+        pf_shows()?
+        let source = std.sys.Fs.read("${PF_GUEST}/project.json")?
+        let done = pf_say("project append ${PF_SHOW} ${PF_GUEST} --expect 0")
+        assert done.stdout.starts_with("project=\"${PF_SHOW}\" revision=1 inputs=4 scenes=1 renamed=") && done.stdout.contains(" files=1 bytes=5 reused=0\n")
+        assert done.stdout.ends_with("Network and browser addresses to enter again: 1\n") && !done.stdout.contains("private.invalid")
+        let late = pf_say("project append ${PF_SHOW} ${PF_GUEST} --expect 0")
+        assert late.exit_code == 1 && late.stderr.contains("the project is not at revision 0")
+        let again = std.json.decode<ProjectAppendAnswer>(pf_say("project append ${PF_SHOW} ${PF_GUEST} --json").stdout.trim())?
+        assert again.revision == 2 && again.files == 0 && again.reused == 1
+        assert pf_say("project check ${PF_SHOW}").stdout.contains(" inputs=12 revision=2 missing=0")
+        assert pf_say("project append ${PF_SHOW} ${PF_SHOW}").stderr == "error: choose two separate project bundles"
+        assert std.sys.Fs.read("${PF_GUEST}/project.json")? == source
+    }
+}
+
+test "project command: the list of recent projects is a file outside the shows" {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs, std.sys.Clock.Live } {
+        pf_shows()?
+        assert pf_say("project recent ${PF_LIST}").stdout == "The list has no projects.\n" && !std.sys.Fs.exists(PF_LIST)?
+        assert pf_say("project recent ${PF_LIST} add ${PF_SHOW}").exit_code == 0
+        let two = pf_say("project recent ${PF_LIST} add ${PF_GUEST}/")
+        assert two.stdout == "project=\"${PF_GUEST}\" name=\"Guest show\" state=available\nproject=\"${PF_SHOW}\" name=\"On air\" state=available\n"
+        std.sys.Fs.remove_tree(PF_GUEST)?
+        let rows = std.json.decode<ProjectRecentAnswer>(pf_say("project recent ${PF_LIST} --json").stdout.trim())?
+        assert rows.list == PF_LIST && rows.projects.len() == 2 && rows.projects[0].state == "missing" && rows.projects[0].opened_at_unix_ms > 0
+        assert pf_say("project recent ${PF_LIST} prune").stdout == "project=\"${PF_SHOW}\" name=\"On air\" state=available\n"
+        let kept = std.sys.Fs.read(PF_LIST)?
+        assert pf_say("project recent ${PF_LIST} forget ${PF_GUEST}").stderr.contains("the list has no project")
+        assert pf_say("project recent ${PF_LIST} add ${PF_GUEST}").exit_code == 1
+        assert pf_say("project recent ${PF_SHOW}/recent.json").stderr.contains("outside project folders")
+        assert std.sys.Fs.read(PF_LIST)? == kept
+        assert pf_say("project recent ${PF_LIST} forget ${PF_SHOW}").stdout == "The list has no projects.\n"
+        // A damaged list is named, not replaced by an empty one.
+        std.sys.Fs.write_atomic(PF_LIST, b"{}")?
+        assert pf_say("project recent ${PF_LIST} add ${PF_SHOW}").exit_code == 1 && std.sys.Fs.read(PF_LIST)? == b"{}".to_vec()
+    }
+}
+
+priv fn pf_has(bytes: [u8], word: str) -> bool {
+    let wanted = std.bytes.of_str(word).view_of().to_vec()
+    let at = 0u64
+    while at + wanted.len() <= bytes.len() {
+        if bytes[at..at + wanted.len()] == wanted.view_of() { return true }
+        at += 1
+    }
+    false
+}
+
+/// A checker whose child fails on a file with the word in it, as a real one does on a file that its reader cannot stand.
+layer ProjectTrialMarked: freemix.vetting.FileTrial {
+    fn refuse(word: str, bytes: [u8]) -> Option<freemix.vetting.VetFault> {
+        if pf_has(bytes, PF_MARK) { .Some(.Crashed) } else { .None }
+    }
+    fn inspect(word: str, bytes: [u8]) -> Result<freemix.vetting.VetReport, freemix.vetting.VetFault> { .Err(.NoChecker) }
+    fn noted(word: str, place: str, mark: freemix.vetting.VetMark) -> bool { false }
+    fn note(word: str, place: str, mark: freemix.vetting.VetMark) {}
+    fn clock() -> u64 { 0 }
+    fn open(row: freemix.vetting.VetOpen) {}
+    fn opened() -> Vec<freemix.vetting.VetOpen> { [] }
+}
+
+/// Every operation that reads `bad`, with a good show where it takes a second one.
+priv fn pf_readers(bad: str) -> Vec<str> {
+    [
+        "project check ${bad}", "project copy ${bad} ${PF_NEW}", "project template ${bad} ${PF_NEW}",
+        "project relink ${bad} --from asset://clips/item.mov --file /m/other.mov", "project relink ${bad} --from asset://clips/item.mov --asset asset://clips/item.mov",
+        "project append ${bad} ${PF_SHOW}", "project append ${PF_SHOW} ${bad}", "project recent ${PF_LIST} add ${bad}",
+    ].to_vec()
+}
+
+test "project command: no operation reads a show that its checker failed on, on either side" {
+    provide { ProjectTrialMarked, std.sys.MemFs, std.sys.Clock.Live } {
+        pf_shows()?
+        // In the journal, not in the manifest: a checker that gets only the manifest would find nothing.
+        std.sys.Fs.make_dir_all("${PF_GUEST}/journal")?
+        std.sys.Fs.write_atomic("${PF_GUEST}/journal/journal.log", "${PF_MARK}\n")?
+        let show = std.sys.Fs.read("${PF_SHOW}/project.json")?
+        for line in pf_readers(PF_GUEST) {
+            let no = pf_say(line)
+            if no.exit_code != 1 || !no.stdout.is_empty() || !no.stderr.contains("made the checker fail") { std.test.assert_eq(line, no.stderr, "refused") }
+        }
+        assert !std.sys.Fs.exists(PF_NEW)? && !std.sys.Fs.exists(PF_LIST)? && !std.sys.Fs.exists("${PF_GUEST}/.writer.lock")?
+        assert std.sys.Fs.read("${PF_SHOW}/project.json")? == show && !std.sys.Fs.exists("${PF_SHOW}/journal")?
+        // Without the word the same calls reach the show, so it was the checker that stopped them.
+        std.sys.Fs.remove_tree("${PF_GUEST}/journal")?
+        assert pf_say("project check ${PF_GUEST}").exit_code == 0
+        // The list has a checker too.
+        std.sys.Fs.write_atomic(PF_LIST, "{\"${PF_MARK}\":1}")?
+        for line in ["project recent ${PF_LIST}", "project recent ${PF_LIST} prune", "project recent ${PF_LIST} add ${PF_SHOW}", "project recent ${PF_LIST} forget ${PF_SHOW}"] {
+            assert pf_say(line).stderr.contains("made the checker fail")
+        }
+    }
+}
+
+test "project command: a journal behind a link is refused, and files that nobody reads are copied as they are" {
+    provide { ProjectTrialMarked, std.sys.MemFs, std.sys.Clock.Live } {
+        pf_shows()?
+        // As a script module whose name is in large letters: the checker does not get it, and no operation looks into it.
+        let name = std.text.repeat("AB", 32)
+        std.sys.Fs.make_dir_all("${PF_GUEST}/assets/AB")?
+        std.sys.Fs.write_atomic("${PF_GUEST}/assets/AB/${name}", PF_MARK)?
+        assert pf_say("project check ${PF_GUEST}").exit_code == 0
+        assert pf_say("project copy ${PF_GUEST} ${PF_NEW}").exit_code == 0
+        assert std.sys.Fs.read_text("${PF_NEW}/assets/AB/${name}")? == PF_MARK
+        std.sys.Fs.remove_tree(PF_NEW)?
+        std.sys.Fs.make_dir_all("/m/journal")?
+        std.sys.Fs.symlink("/m/journal", "${PF_GUEST}/journal")?
+        for line in pf_readers(PF_GUEST) {
+            let no = pf_say(line)
+            if no.exit_code != 1 || !no.stderr.contains("symbolic link") { std.test.assert_eq(line, no.stderr, "refused") }
+        }
+        assert !std.sys.Fs.exists(PF_NEW)? && !std.sys.Fs.exists(PF_LIST)?
+    }
+}
+
+test "project command: every refusal of the offline operations has Spanish, and names keep to their quotes" {
+    let faults: Vec<freemix.persistence.WorkflowFault> = [.InvalidPath, .InvalidName, .NotFound, .NotABundle, .Linked, .UnsupportedEntry, .DestinationExists,
+        .DestinationInBundle, .Busy, .Changed, .TooManyFiles { maximum: 7 }, .TooDeep { maximum: 7 }, .TooLarge { bytes: 9, maximum: 7 }, .Cancelled, .Storage,
+        .ProjectLocked, .InputLocked { input: 7 }, .NotReferenced, .WrongKind { input: 0 }, .WrongKind { input: 7 }, .ImageSequence { input: 7 },
+        .Import { fault: .InvalidSource }, .Import { fault: .UnsupportedType }, .Import { fault: .Empty }, .Import { fault: .TooLarge { bytes: 9, maximum: 7 } },
+        .Import { fault: .SourceUnavailable }, .Import { fault: .SourceChanged }, .Import { fault: .InsufficientSpace { needed: 9, available: 7 } },
+        .Import { fault: .UnsafeBundle }, .Import { fault: .Collision }, .Import { fault: .Busy }, .Import { fault: .Cancelled }, .Import { fault: .Storage },
+        .Import { fault: .PublishFailed }, .Import { fault: .DestinationChanged }]
+    provide { freemix.catalog.Catalogs.BuiltIn } {
+        for fault in faults {
+            for clean in [true, false] {
+                let said = "error: ${project_failure(fault, clean).message}"
+                if cli_translate(said, "es") == said { std.test.assert_eq("no Spanish", said, "") }
+            }
+        }
+        let left = project_failure(.Storage, false).message
+        assert cli_translate("error: ${left}", "es") == "error: el disco rechazó una lectura o escritura; comprueba su espacio y sus permisos; pueden quedar archivos de la operación fallida"
+    }
+    let listed: Vec<str> = []
+    for list in [cli_error_phrases(), cli_help_phrases(), cli_install_phrases(), cli_export_phrases()] { for row in list { listed.push(row.0.clone()) } }
+    for row in cli_project_phrases() {
+        if listed.contains(row.0) || row.1.is_empty() || !freemix.catalog.catalog_same_slots(row.0, row.1) { std.test.assert_eq("listed twice, or other values", row.0, "") }
+        listed.push(row.0.clone())
+    }
+    assert project_quoted("a\"b\u{1b}[2J") == "\"a\\\"b?[2J\""
+}
+
+/// A detail is a sentence of its own, in another package: it must be in the list as well.
+test "project command: every reason why an append is refused has Spanish" {
+    provide { LanguageDisk } {
+        let dir = ""
+        for root in [".", "..", "../..", "../../..", "blood"] { if std.sys.Fs.exists("${root}/pkgs/catalog") ?? false { dir = "${root}/pkgs/persistence"; break } }
+        let count: u64 = 0
+        for name in ["project_append.blood", "project_append_disk.blood", "project_workflow_disk.blood"] {
+            for found in freemix.catalog.scan_calls(std.sys.Fs.read_text("${dir}/${name}")?, ["WorkflowFault.Append", "Append"]) {
+                let words = freemix.catalog.catalog_parts(found.0) ?? []
+                let values: Vec<(str, str)> = []
+                for part in words { if part.slot { values.push((part.text.clone(), "7")) } }
+                let said = "error: ${freemix.catalog.catalog_fill(words.view_of(), values.view_of(), false)}"
+                count += 1
+                if cli_translate(said, "es") == said { std.test.assert_eq("${name}:${found.1} without Spanish", said, "") }
+            }
+        }
+        assert count >= 18
+    }
+}
+
+test "foreign files: the list of recent projects has a reader that counts them" {
+    let good = "{\"contract\":\"freemix.recent-projects\",\"entries\":[{\"path\":\"/a.freemix\",\"name\":\"A\",\"opened_at_unix_ms\":1}]}"
+    assert trial_unit(TRIAL_RECENT) == "projects" && trial_read(TRIAL_RECENT, std.bytes.of_str(good).view_of()) == .Some(1)
+    for bad in ["", "{}", "[]", good[0..40].clone()] { assert trial_read(TRIAL_RECENT, std.bytes.of_str(bad).view_of()) == .None }
+}

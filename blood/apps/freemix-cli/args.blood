@@ -276,6 +276,7 @@ pub fn help_text() -> str {
     out.push(virtual_set_help())
     out.push(settings_help())
     out.push(keymap_help())
+    out.push(project_help())
     out.push("  freemix-cli help\n\n")
     out.push("Commands:\n")
     out.push("  new      Create a fresh .freemix bundle with a four-input simulated show.\n")
