@@ -31,26 +31,32 @@ priv fn input_issue(feeds: [FeedStatus], id: u64) -> Option<freemix.protocol.Inp
     .None
 }
 
+/// A roll that ends keeps the samples coming, so that one which starts again
+/// is heard of too.
+priv fn has_ending_roll(show: freemix.engine.ShowState) -> bool { show.titles.any { t => t.runtime.scene.rolls_once() } }
+
+priv fn read_ended_rolls(show: freemix.engine.ShowState, media: std.sync.Mutex<MediaState>) -> Vec<freemix.protocol.WireInputId> {
+    let out: Vec<freemix.protocol.WireInputId> = []
+    let over = media.with { live => live.video.ended_rolls(show) }
+    for input in over { out.push(freemix.protocol.WireInputId { value: input.value }) }
+    out
+}
+
 priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>)
     -> Option<freemix.protocol.ServerMessage> {
     let show = freemix.engine.authority_show_view(core.engine)
     let status = media.with { live => describe_media(live) }
     let freezes = read_freezes(core, media)
-    let ended_rolls: Vec<freemix.protocol.WireInputId> = []
-    let over = media.with { live => live.video.ended_rolls(show) }
-    for input in over { ended_rolls.push(freemix.protocol.WireInputId { value: input.value }) }
-    // A roll that may end keeps the samples coming, so that one which starts again is heard of too.
-    let rolls = show.titles.any { t => t.runtime.scene.rolls_once() }
     // Without native media there are no sources to lose, only freezes and titles whose file nobody reads.
-    if !status.native && freezes.is_empty() && status.inputs.is_empty() && !rolls { return .None }
+    if !status.native && freezes.is_empty() && status.inputs.is_empty() && !has_ending_roll(show) { return .None }
     let issues: Vec<freemix.protocol.InputIssue> = []
     for row in show.inputs {
         if row.lifecycle.closed { continue }
         if input_issue(status.inputs, row.id.value) is .Some(issue) { issues.push(issue) }
     }
     .Some(.InputAvailability(freemix.protocol.InputAvailabilityMessage {
+        ended_rolls: read_ended_rolls(show, media),
         server: core.server.clone(), revision: core.revision(), frame: show.current_frame, issues: move issues, freezes: move freezes,
-        ended_rolls: move ended_rolls,
     }))
 }
 

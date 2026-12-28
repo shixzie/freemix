@@ -286,20 +286,24 @@ pub struct InputAvailabilityMessage {
     pub revision: u64
     pub frame: u64
     pub issues: Vec<InputIssue>
-    /// Every frozen input that the media side has tried to hold.
-    pub freezes: Vec<InputFreezeStatus> = []
     /// Titles on air whose credit rolls have run through. Their overlays stay
     /// on, empty, until somebody takes them off.
     @std.Json(omit_empty: true) pub ended_rolls: Vec<WireInputId> = []
+    /// Every frozen input that the media side has tried to hold.
+    pub freezes: Vec<InputFreezeStatus> = []
+}
+
+priv fn check_ended_rolls(rolls: [WireInputId]) fails { WireError } {
+    if rolls.len() > MAX_LIST_ITEMS { fail catalogue_error("input_availability") }
+    for i in 0..rolls.len() {
+        if rolls[i].value == 0 || rolls[0..i].contains(rolls[i]) { fail catalogue_error("input_availability") }
+    }
 }
 
 pub fn InputAvailabilityMessage.validate(msg: InputAvailabilityMessage) fails { WireError } {
+    check_ended_rolls(msg.ended_rolls)?
     if msg.issues.len() > MAX_LIST_ITEMS { fail catalogue_error("input_availability") }
     validate_freezes(msg.freezes)?
-    if msg.ended_rolls.len() > MAX_LIST_ITEMS { fail catalogue_error("input_availability") }
-    for i in 0..msg.ended_rolls.len() {
-        if msg.ended_rolls[i].value == 0 || msg.ended_rolls[0..i].contains(msg.ended_rolls[i]) { fail catalogue_error("input_availability") }
-    }
     for i in 0..msg.issues.len() {
         if msg.issues[i].input.value == 0 { fail catalogue_error("input_availability") }
         for j in 0..i {
