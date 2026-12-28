@@ -7,8 +7,21 @@ namespace freemix.live_replay
 /// Frames recorded before free space is measured again, at most.
 priv const MEASURE_BYTES: u64 = 67_108_864
 priv const MEASURE_NS: u64 = 1_000_000_000
-/// Free space an interrupted export wants on top, so that it does not start and stop forever.
+/// Free space that an interrupted export, or a camera whose disk was full, wants on top, so that neither starts and stops
+/// forever.
 priv const RESUME_MARGIN: u64 = 268_435_456
+/// A camera whose disk refused a picture for want of room, although it measures enough, is tried again after this much
+/// time of its pictures. A quota does not show in the free space.
+priv const FULL_RETRY_NS: u64 = 10_000_000_000
+
+/// A file system that holds folders of cameras and neither the library nor the default folder.
+@derive(Copy, Eq, Show)
+priv struct DiskRoom {
+    volume: u64
+    /// Below the reserve, or not measured. Its cameras stop, and no others.
+    low: bool = false
+    unknown: bool = false
+}
 
 priv struct Floor {
     /// Measured for the store, less what was recorded since.
@@ -21,6 +34,9 @@ priv struct Floor {
     exports_low: bool = false
     /// What the export volume needs before an interrupted export starts over.
     resume: u64 = 0
+    rooms: Vec<DiskRoom> = []
+    /// Cameras whose disk refused a picture for want of room, and the time from which they are tried again.
+    refused: Vec<(freemix.replay.CameraId, u64)> = []
 }
 
 priv fn space_text(free: Option<u64>, minimum: u64) -> str {
@@ -34,17 +50,10 @@ priv fn above(free: Option<u64>, minimum: u64, need: u64) -> bool {
     x >= minimum.saturating_add(need)
 }
 
-/// The reported reserve must hold on every disk. Treating the bytes since
-/// the last measurement as spent on each also covers several directories
-/// on one physical device. An unmeasurable disk cannot accept a frame, but
-/// the disks of the cameras in `lost` are gone and nothing is written there.
-priv fn replay_space(c: freemix.replay_io.ReplayStoreConfig, lost: Vec<freemix.replay.CameraId> = []) -> Option<u64>
-    needs { freemix.live_sink.Volume } {
+/// To start, the reserve must hold on every disk.
+priv fn replay_space(c: freemix.replay_io.ReplayStoreConfig) -> Option<u64> needs { freemix.live_sink.Volume } {
     let free = freemix.live_sink.Volume.available(c.dir)?
-    for row in c.camera_dirs {
-        if lost.contains(row.camera) { continue }
-        free = std.num.min<u64>(free, freemix.live_sink.Volume.available(row.dir)?)
-    }
+    for row in c.camera_dirs { free = std.num.min<u64>(free, freemix.live_sink.Volume.available(row.dir)?) }
     .Some(free)
 }
 
@@ -61,15 +70,89 @@ priv fn lost_cameras(w: Worker) -> Vec<freemix.replay.CameraId> needs { std.sys.
     move lost
 }
 
+/// Free space of one file system: the least that its folders tell. Nothing if one of them cannot be measured. The disks
+/// of the cameras in `lost` are gone or hang, and nothing is written there.
+priv fn volume_space(w: Worker, volume: u64, lost: Vec<freemix.replay.CameraId>) -> Option<u64> needs { freemix.live_sink.Volume } {
+    let free: Option<u64> = .None
+    if volume == w.store.main_volume() { free = .Some(freemix.live_sink.Volume.available(w.config.store.dir)?) }
+    for row in w.config.store.camera_dirs {
+        if lost.contains(row.camera) || w.store.volume_of(row.camera) != volume { continue }
+        let here = freemix.live_sink.Volume.available(row.dir)?
+        free = .Some(std.num.min<u64>(free ?? here, here))
+    }
+    free
+}
+
+/// A disk may have gone, or begun to hang, after it was looked at. So one that cannot be measured is looked at again.
+priv fn volume_again(w: Worker, volume: u64, mut lost: Vec<freemix.replay.CameraId>) -> Option<u64>
+    needs { std.sys.Fs, freemix.live_sink.Volume } {
+    let free = volume_space(w, volume, lost)
+    if free.is_some() || w.config.store.camera_dirs.is_empty() { return free }
+    lost = lost_cameras(w)
+    volume_space(w, volume, lost)
+}
+
+/// The file systems of cameras' folders, each once, without that of the library.
+priv fn camera_volumes(w: Worker) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for row in w.config.store.camera_dirs {
+        let volume = w.store.volume_of(row.camera)
+        if volume != w.store.main_volume() && !out.contains(volume) { out.push(volume) }
+    }
+    move out
+}
+
+/// Measures each file system. That of the library stops all cameras when it is low, another one only those that have
+/// their folder there. The bytes since the last measurement count as spent on each. What is reported is the least of all
+/// that take pictures.
 priv fn measure_store(mut w: Worker) needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
     let minimum = w.config.minimum_free_bytes
-    w.floor.free = replay_space(w.config.store, lost_cameras(w))
-    // A disk may have gone, or begun to hang, after it was looked at. That is no fault of the others.
-    if w.floor.free.is_none() && !w.config.store.camera_dirs.is_empty() { w.floor.free = replay_space(w.config.store, lost_cameras(w)) }
-    w.floor.spent = 0
-    let low = !above(w.floor.free, minimum, w.floor.frame)
-    if low && !w.floor.low { ReplayFeed.fault("replay storage is low: ${space_text(w.floor.free, minimum)}") }
+    let lost = lost_cameras(w)
+    let free = volume_again(w, w.store.main_volume(), mut lost)
+    let low = !above(free, minimum, w.floor.frame)
+    if low && !w.floor.low { ReplayFeed.fault("replay storage is low: ${space_text(free, minimum)}") }
     w.floor.low = low
+    let rooms: Vec<DiskRoom> = []
+    for volume in camera_volumes(w) {
+        let here = volume_again(w, volume, mut lost)
+        // Its cameras are gone or hang, which is told as that.
+        if !(w.config.store.camera_dirs.any { row => w.store.volume_of(row.camera) == volume && !lost.contains(row.camera) }) { continue }
+        let margin = if low_room(w.floor, volume).is_some() { RESUME_MARGIN } else { 0 }
+        let fits = above(here, minimum, w.floor.frame + margin)
+        rooms.push(DiskRoom { volume, low: !fits, unknown: here.is_none() })
+        if fits { free = lesser(free, here) }
+    }
+    w.floor.rooms = rooms
+    w.floor.free = free
+    w.floor.spent = 0
+}
+
+/// Nothing if one of them is unknown.
+priv fn lesser(a: Option<u64>, b: Option<u64>) -> Option<u64> { .Some(std.num.min<u64>(a?, b?)) }
+
+priv fn low_room(f: Floor, volume: u64) -> Option<DiskRoom> {
+    for r in f.rooms { if r.volume == volume && r.low { return .Some(r) } }
+    .None
+}
+
+/// False if the camera's own disk has no room for its pictures, which is told once.
+priv fn disk_fits(mut w: Worker, camera: freemix.replay.CameraId, at_ns: u64) -> bool needs { ReplayFeed } {
+    if (w.floor.refused.any { r => r.0 == camera && at_ns < r.1 }) { return false }
+    let .Some(room) = low_room(w.floor, w.store.volume_of(camera)) else { return true }
+    if room.unknown {
+        tell_stop(mut w, camera, .Fails, "the free space of its replay disk cannot be measured. It is recorded again once that works")
+    } else {
+        let minimum = w.config.minimum_free_bytes
+        tell_stop(mut w, camera, .Full, "its replay disk is full: ${minimum} bytes must stay free there. It is recorded again when there are ${RESUME_MARGIN} more")
+    }
+    false
+}
+
+/// The disk refused a picture for want of room. With every picture it would do that again.
+priv fn note_refused(mut w: Worker, camera: freemix.replay.CameraId, at_ns: u64) {
+    if stop_of(w, camera) != .Some(.Full) { return }
+    w.floor.refused.retain { r => r.0 != camera }
+    w.floor.refused.push((camera, at_ns.saturating_add(FULL_RETRY_NS)))
 }
 
 /// Keeps the reported space current while nothing is recorded.

@@ -186,6 +186,11 @@ pub fn ReplayStore.camera_folder(s: ReplayStore, camera: freemix.replay.CameraId
     }
 }
 
+/// The file system that holds a camera's media, and that of the library and all cameras without a folder of their own.
+/// Folders on the same one fill up together.
+pub fn ReplayStore.volume_of(s: ReplayStore, camera: freemix.replay.CameraId) -> u64 { s.roots[root_index(s.roots, camera.value)].identity.dev }
+pub fn ReplayStore.main_volume(s: ReplayStore) -> u64 { s.roots[0].identity.dev }
+
 /// The camera has a disk of its own, and that is gone or was exchanged.
 pub fn ReplayStore.camera_disk_lost(s: ReplayStore, camera: freemix.replay.CameraId) -> bool needs { std.sys.Fs } {
     let folder = root_index(s.roots, camera.value)

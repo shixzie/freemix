@@ -15,8 +15,10 @@ import replay_roots as roots
 
 BASE, CAMERAS, FPS = roots.BASE, roots.CAMERAS, roots.FPS
 MOUNT = Path(os.environ["MNT"])
-HUNG, GONE = 102, 103
-UNTOUCHED = [c for c in CAMERAS if c not in (HUNG, GONE)]
+HUNG, GONE, FULL = 102, 103, 104
+HOMES = {c: BASE for c in CAMERAS} | {HUNG: MOUNT, FULL: Path(os.environ["MNT_FULL"])}
+UNTOUCHED = [c for c in CAMERAS if c not in (HUNG, GONE, FULL)]
+MIB = 1 << 20
 # Enough for the whole run: what is judged at the end must not have been given up for new pictures.
 roots.MIB = 1024
 
@@ -32,7 +34,8 @@ def freeze(on):
 class Station(roots.Station):
     def __init__(self):
         super().__init__(CAMERAS)
-        self.args = [a.replace(f"{HUNG}={BASE}/camera {HUNG}", f"{HUNG}={MOUNT}/camera {HUNG}") for a in self.args]
+        moved = {f"{c}={BASE}/camera {c}": f"{c}={HOMES[c]}/camera {c}" for c in CAMERAS}
+        self.args = [moved.get(a, a) for a in self.args]
 
     def launch(self):
         self.log = str(BASE / f"daemon{len(list(BASE.glob('daemon*.log')))}.log")
@@ -119,6 +122,26 @@ def swap(daemon):
     say(f"a directory that a file took the place of was named, and input {GONE} is recorded again since it is back")
 
 
+def fill(daemon):
+    home, others = HOMES[FULL], [c for c in CAMERAS if c != FULL]
+    room = os.statvfs(home)
+    ballast = home / "ballast"
+    with ballast.open("wb") as f:
+        os.posix_fallocate(f.fileno(), 0, room.f_bavail * room.f_frsize - 400 * MIB)
+    daemon.until("the full disk is named", lambda rows: stopped(rows) == {FULL: "disk_full"}, 5)
+    grows(daemon, others, 5)
+    # More than the reserve of 512 MiB, but not by the 256 MiB that keep it from starting and stopping.
+    os.truncate(ballast, ballast.stat().st_size - 200 * MIB)
+    time.sleep(3)
+    assert stopped(daemon.rows()) == {FULL: "disk_full"}, daemon.rows()
+    ballast.unlink()
+    daemon.until("the disk has room again", lambda rows: not stopped(rows), 5)
+    grows(daemon, CAMERAS, 5)
+    told = [x for x in daemon.lines() if f"input {FULL} " in x]
+    assert len(told) == 2 and "disk is full" in told[0] and "recorded for replay again" in told[1], told
+    say(f"a full disk was named, the seven others went on, and input {FULL} is recorded again since there is room to spare")
+
+
 def stop_frozen(daemon):
     freeze(True)
     daemon.until("the frozen disk is named again", lambda rows: stopped(rows) == {HUNG: "disk_hangs"}, 5)
@@ -143,9 +166,8 @@ def stop_frozen(daemon):
 
 def frames(camera):
     """The ticks of a camera's pictures in all of its segments."""
-    root = MOUNT if camera == HUNG else BASE
     ticks = []
-    for path in sorted((root / f"camera {camera}" / "media").glob("*.fmr")):
+    for path in sorted((HOMES[camera] / f"camera {camera}" / "media").glob("*.fmr")):
         with path.open("rb") as f:
             header = f.read(64)
             assert header[:8] == b"FMXRPL01", (path, header[:8])
@@ -192,6 +214,7 @@ def main():
         time.sleep(3)
         event = hang(daemon)
         swap(daemon)
+        fill(daemon)
         last = min(daemon.rows()[c]["last_frame"] for c in UNTOUCHED)
         skipped = daemon.skipped() - before
         stop_frozen(daemon)

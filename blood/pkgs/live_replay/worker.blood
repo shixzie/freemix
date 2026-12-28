@@ -155,13 +155,17 @@ priv fn end_stop(mut w: Worker, camera: freemix.replay.CameraId) needs { ReplayF
 priv fn tell_frame_fault(mut w: Worker, camera: freemix.replay.CameraId, e: LiveReplayError) needs { ReplayFeed, std.sys.Fs } {
     if !(e is .Store { .. }) || e is .Store { error: .InvalidFrame { .. } } || !w.store.has_own_disk(camera) { return ReplayFeed.fault("${e}") }
     let stop = disk_stop(w, camera, e)
-    if !note_stop(mut w, camera, stop) { return }
     let why = match stop {
         .Gone => "its replay disk is gone or was exchanged. Connect that disk and restart the daemon, which does not start replay without it",
         .Hangs => "its replay disk does not answer. It is recorded again as soon as the disk does",
-        .Full => "its replay disk has no room (${e}). Every new picture is tried",
+        .Full => "its replay disk has no room (${e}). It is tried again every ten seconds",
         .Fails => "its replay disk fails (${e}). Every new picture is tried",
     }
+    tell_stop(mut w, camera, stop, why)
+}
+
+priv fn tell_stop(mut w: Worker, camera: freemix.replay.CameraId, stop: CameraStop, why: str) needs { ReplayFeed } {
+    if !note_stop(mut w, camera, stop) { return }
     ReplayFeed.fault("input ${camera.input()} is not recorded for replay: ${why}. The other inputs are not affected")
 }
 
@@ -203,7 +207,7 @@ priv fn record_pixels(mut w: Worker, f: ReplayInput, rgba: [u8]) -> CaptureNote
         // Also when there is no room for the picture, or the next one that fits would seem to go on from the last.
         note_sequence(mut w, f)?
         // Heads and marks of a new segment included.
-        if !frame_fits(mut w, frame_bytes(f) + 256) { return .Full }
+        if !frame_fits(mut w, frame_bytes(f) + 256) || !disk_fits(mut w, f.camera, f.at_ns) { return .Full }
         reserve_ahead(mut w, at_ns)
         reserve_edge(mut w.edge, at_ns)?
         let got = try {
@@ -222,6 +226,7 @@ priv fn record_pixels(mut w: Worker, f: ReplayInput, rgba: [u8]) -> CaptureNote
         .Ok(note) => note,
         .Err(e) => {
             tell_frame_fault(mut w, f.camera, e)
+            note_refused(mut w, f.camera, f.at_ns)
             match e {
                 .Refused { .. } | .Store { error: .InvalidFrame { .. } } => .Rejected,
                 _ => .Failed,
