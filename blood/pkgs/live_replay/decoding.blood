@@ -301,8 +301,9 @@ priv fn stop_decoding(mut w: Worker) needs { RecordingReader } {
     for lane in std.mem.take(mut w.decoding.lanes) { if lane.source is .Some(id) { RecordingReader.close(id) } }
 }
 
-/// Asks for what a deck's next tick shows and plays. True while some of it is not decoded.
-priv fn deck_waits(mut w: Worker, c: freemix.replay.ReplayChannel, p: Player, count: u64) -> bool {
+/// Asks for what a deck's next tick shows and plays. True while some of it is not decoded. `owed`: ticks of its lead
+/// that the deck does not have at the moment.
+priv fn deck_waits(mut w: Worker, c: freemix.replay.ReplayChannel, p: Player, count: u64, owed: u64) -> bool {
     let .Some((_, clip)) = cued(c) else { return false }
     if w.store.state.recordings.is_empty() { return false }
     let rate = c.rate.permille
@@ -321,7 +322,7 @@ priv fn deck_waits(mut w: Worker, c: freemix.replay.ReplayChannel, p: Player, co
     let low = clip.start_ns
     let high = clip.end_ns
     if c.audio.variable_speed != .PitchCorrect {
-        // The last tick may read on behind the event. Without that frame all of it would be silent.
+        // The last tick may read on behind the event.
         let (first, last) = tick_samples(p, c, camera, count)
         low = std.num.min<i64>(low, sample_ns(first))
         high = std.num.max<i64>(high, sample_ns(last) + 1)
@@ -330,7 +331,10 @@ priv fn deck_waits(mut w: Worker, c: freemix.replay.ReplayChannel, p: Player, co
     let to = std.num.min<i64>(c.cursor_ns + margin + if reverse { 0 } else { span }, high)
     if w.store.undecoded(camera, from, to) is .Some(at_ns) {
         w.decoding.wants.push(freemix.replay_io.DecodeWant { camera, at_ns, reverse })
-        waits = true
+        // Behind the event lie a few samples that nobody would miss. The deck waits for them only as long as the show
+        // has ticks of the deck's lead, so that nobody sees it.
+        let inside = w.store.undecoded(camera, std.num.max<i64>(from, clip.start_ns), std.num.min<i64>(to, clip.end_ns)).is_some()
+        if inside || owed < lead_ticks(w) { waits = true }
     }
     waits
 }

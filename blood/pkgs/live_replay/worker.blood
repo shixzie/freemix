@@ -275,8 +275,8 @@ priv fn tick_decks(mut w: Worker, t: u64, picture: bool, run_a: bool, run_b: boo
     let elapsed = tick_ns(w.rate, t) - tick_ns(w.rate, t - 1)
     let count = tick_sample(w.rate, t) - tick_sample(w.rate, t - 1)
     // A deck whose recording is not decoded that far stands still, and a linked one with it.
-    let hold_a = run_a && deck_waits(mut w, w.decks.a, w.a, count)
-    let hold_b = run_b && deck_waits(mut w, w.decks.b, w.b, count)
+    let hold_a = run_a && deck_waits(mut w, w.decks.a, w.a, count, w.owed_a)
+    let hold_b = run_b && deck_waits(mut w, w.decks.b, w.b, count, w.owed_b)
     if w.decks.linked && (hold_a || hold_b) {
         hold_a = true
         hold_b = true

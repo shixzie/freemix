@@ -101,6 +101,17 @@ priv fn tick_samples(p: Player, c: freemix.replay.ReplayChannel, camera: freemix
     (first + near, first + far)
 }
 
+/// How many samples of a deck's next tick need nothing from outside the clip.
+priv fn samples_inside(p: Player, c: freemix.replay.ReplayChannel, clip: freemix.replay.TimelineRange, camera: freemix.replay.CameraId, count: u64) -> u64 {
+    let n = count
+    while n > 0 {
+        let (first, last) = tick_samples(p, c, camera, n)
+        if first >= freemix.replay_io.sample_at(clip.start_ns) && last < freemix.replay_io.sample_at(clip.end_ns) { return n }
+        n -= 1
+    }
+    0
+}
+
 /// The last moment at which a frame can begin and still have this sample: `sample_at` goes to the nearest.
 priv fn sample_ns(sample: i64) -> i64 { freemix.replay.floor_div_i64(sample * 62_500 + 31_249, 3) }
 
@@ -165,6 +176,14 @@ priv fn deck_audio(
     p.skip += count
     let got = if voice.is_playing() { try voice_audio(s, from, mut voice, count, mut out) } else {
         try s.audio_at(from.camera, from.range, deck_speed(p.permille), from.reverse, skip, count, mut out, voice.channels())
+    }
+    if got.is_err() && !voice.is_playing() {
+        // What lies behind the clip may never come. Only the samples that need it are silent then.
+        let inside = samples_inside(before, c, clip, from.camera, count)
+        if inside > 0 && inside < count {
+            got = try s.audio_at(from.camera, from.range, deck_speed(p.permille), from.reverse, skip, inside, mut out, voice.channels())
+            while out.len() < count * voice.channels() { out.push(0.0) }
+        }
     }
     if got is .Err(e) {
         silence(count, voice.channels(), mut out)
