@@ -226,8 +226,8 @@ priv fn decode_options(mut args: Vec<str>, spec: SourceSpec, video: bool, hardwa
 }
 
 /// FFmpeg options for one run. `video` and `audio` say which streams this run decodes, and
-/// `channels` how many of a discrete source's channels.
-priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio: bool, channels: u64 = 2, look: Picture = Picture {}, listed: bool = false, decoder: VideoDecoder = .Software) -> Vec<str> fails { SourceError } {
+/// `channels` how many of a discrete source's channels. `table` is the file that converts HDR.
+priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio: bool, channels: u64 = 2, look: Picture = Picture {}, listed: bool = false, decoder: VideoDecoder = .Software, table: str = "") -> Vec<str> fails { SourceError } {
     // SRT says why it refused a caller only as a warning.
     let level = if spec.input is .Url(url) && url.starts_with("srt://") && !spec.srt_listener { "warning" } else { "error" }
     let described = spec.input is .Url(_) && video && look.deep.is_some()
@@ -271,7 +271,7 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
             "hwdownload,format=p210le,format=yuv422p10le,"
         } else { "hwdownload,format=nv12,format=yuv420p," }
         let stream = seated_stream(spec.input)
-        pair(mut args, "-vf", "${download}${listen_for_fields(spec, look)}${label}${deinterlace_filter(look)}${lead}${square_filter(look)}${turn_filter(look.turn)}${clock}${beat}fps=${c.rate.num}/${c.rate.den}:start_time=0,${fit_filter(look, c, stream)}${layout_filter(look, size)}")
+        pair(mut args, "-vf", "${download}${listen_for_fields(spec, look)}${label}${deinterlace_filter(look)}${lead}${square_filter(look)}${turn_filter(look.turn)}${clock}${beat}fps=${c.rate.num}/${c.rate.den}:start_time=0,${fit_filter(look, c, stream)}${layout_filter(look, size, table)}")
         pair(mut args, "-fps_mode", "passthrough")
         // The last source frame may outlast the trim, which `-t` does not cut.
         if span.frames is .Some(n) { pair(mut args, "-frames:v", "${n}") }
@@ -379,6 +379,7 @@ priv struct Streams {
     rgba: Option<freemix.types.ColorMetadata> = .None
     /// Of a picture that does not name its own. See `missing_matrix`.
     matrix: Option<freemix.types.MatrixCoefficients> = .None
+    hdr: Option<HdrSignal> = .None
     /// The smallest format that holds it, for a picture without bars.
     tight: Option<freemix.types.PixelFormat> = .None
     /// As stored, before any turn.
@@ -518,6 +519,7 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
                 let judged = sized_tags(tags, width)
                 out.deep = freemix.video.DeepSignal.of(judged)
                 out.matrix = missing_matrix(judged)
+                out.hdr = hdr_signal(judged)
                 out.rgba = clip_rgba(tags)
                 out.tight = freemix.video.deep_tight(tags.pixel)
                 out.siting = clip_siting(tags.pixel, location)

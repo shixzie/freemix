@@ -1,0 +1,163 @@
+namespace freemix.live_source
+
+// HDR in a show that works in 8 bits. FFmpeg makes R'G'B' of a PQ or HLG picture and leaves its curve and its
+// primaries as they are, so it looks grey and pale on a BT.709 show. A linear show converts it (`source_curve` in
+// `freemix.live_video`), and here the same is done with the same numbers, so that one clip looks the same in both.
+//
+// The work is FFmpeg's, in the process that decodes: a table of the whole conversion, 64 steps along red, green and
+// blue, is looked up for each pixel before the picture is cut to 8 bits. `hdr_table.blood` has it made.
+//
+// Only what calls itself PQ or HLG is converted. If that cannot be done the picture is shown as it is, and the
+// operator is told why.
+
+/// What becomes of HDR pictures in a show that works in 8 bits.
+@derive(Copy, Eq, Show)
+pub enum HdrView {
+    /// Converted to BT.709.
+    Mapped
+    /// Shown as they are, because this FFmpeg lacks a filter.
+    FilterMissing
+    /// Shown as they are, because the table could not be made or written.
+    TableFailed
+    /// Shown as they are, because their colours are coded in a way that is not converted, such as ICtCp.
+    Unsupported
+}
+
+@derive(Copy, Eq, Show)
+priv struct HdrSignal {
+    /// PQ or HLG.
+    curve: freemix.types.TransferFunction
+    primaries: freemix.types.ColorPrimaries
+    alpha: bool = false
+    /// Its matrix is one that FFmpeg and this conversion know.
+    known: bool = true
+}
+
+/// The table has `HDR_LEVEL` squared steps along each colour, in a square picture whose side is `HDR_LEVEL` to the
+/// third, red first and blue last.
+priv const HDR_LEVEL: u64 = 8
+priv const HDR_SIDE: u64 = 512
+priv const HDR_PIXEL: str = "rgb48le"
+priv const HDR_BYTES: u64 = 1_572_864
+/// Cd/m2 of the brightest picture that keeps all its detail, and of the show's white. As in a linear show.
+priv const HDR_PEAK: f64 = 1000.0
+priv const SDR_WHITE: f64 = 100.0
+
+/// None for a picture whose tags say neither PQ nor HLG.
+priv fn hdr_signal(tags: freemix.video.DeepTags) -> Option<HdrSignal> {
+    let curve: freemix.types.TransferFunction = match tags.transfer {
+        "smpte2084" => .Pq,
+        "arib-std-b67" => .Hlg,
+        _ => return .None,
+    }
+    let alpha = ["yuva", "ayuv", "gbrap", "rgba", "bgra", "argb", "abgr", "ya"].any { s => tags.pixel.starts_with(s) }
+    let out = HdrSignal { curve, primaries: .Rec2020, alpha }
+    // The rules are those of a linear show, which has them for more than 8 bits only.
+    let ten = freemix.video.DeepTags {
+        pixel: if is_ycbcr(tags.pixel) || tags.pixel.starts_with("ya") { "yuv420p10le" } else { "gbrp10le" }
+        space: if tags.space == "unspecified" { "unknown" } else { tags.space.clone() }
+        transfer: tags.transfer.clone(), primaries: if tags.primaries == "unspecified" { "unknown" } else { tags.primaries.clone() }, height: tags.height
+    }
+    if freemix.video.DeepSignal.of(ten) is .Some(signal) { out.primaries = signal.color.primaries } else { out.known = false }
+    .Some(out)
+}
+
+/// `off` when this FFmpeg has been found to lack a filter.
+priv fn hdr_view(signal: Option<HdrSignal>, off: bool) -> Option<HdrView> {
+    let .Some(s) = signal else { return .None }
+    .Some(if !s.known { HdrView.Unsupported } else if off { .FilterMissing } else { .Mapped })
+}
+
+/// Seven places after the point, without an exponent.
+priv fn plain_number(v: f64) -> str { "(${(v * 10_000_000.0).round().to_i64()}/10000000)" }
+
+/// Light of one colour in units of the show's white, from the signal `v`. PQ gives it as it is to be shown; HLG gives
+/// the light of the scene, from 0 to 1, and `hdr_formula` does the rest.
+priv fn hdr_light(curve: freemix.types.TransferFunction, v: str) -> str {
+    if curve == .Pq {
+        let p = "pow(${v},32/2523)"
+        return "${(10_000.0 / SDR_WHITE).to_i64()}*pow(max(${p}-3424/4096,0)/(2413/128-2392/128*${p}),16384/2610)"
+    }
+    "if(lte(${v},.5),${v}*${v}/3,(exp((${v}-.55991073)/.17883277)+.28466892)/12)"
+}
+
+/// One colour of one place of the table, from 0 to 1, as an expression of FFmpeg's `geq`. The picture it reads has the
+/// light of each step in its first line. `row` is that of the matrix from BT.2020 to BT.709. Registers: 0 to 2 the
+/// colours, 3 their luminance, 4 a factor, 5 to 8 scratch.
+priv fn hdr_formula(s: HdrSignal, row: [f64; 3]) -> str {
+    let steps = HDR_LEVEL * HDR_LEVEL
+    let out = "st(5,X+Y*${HDR_SIDE});st(6,floor(ld(5)/${steps}));"
+    out.push("st(0,r(mod(ld(5),${steps}),0));st(1,r(mod(ld(6),${steps}),0));st(2,r(floor(ld(6)/${steps}),0));")
+    // To BT.2020, where the luminance is taken.
+    if s.primaries != .Rec2020 {
+        let m = freemix.color.float_primaries_matrix(s.primaries, .Rec2020).m
+        for i in 0..3 { out.push("st(${6 + i},${plain_number(m[i * 3])}*ld(0)+${plain_number(m[i * 3 + 1])}*ld(1)+${plain_number(m[i * 3 + 2])}*ld(2));") }
+        for i in 0..3 { out.push("st(${i},max(ld(${6 + i}),0));") }
+    }
+    out.push("st(3,.2627*ld(0)+.6780*ld(1)+.0593*ld(2));")
+    let peak = HDR_PEAK / SDR_WHITE
+    if s.curve == .Pq {
+        // Extended Reinhard on the luminance: the peak becomes white and hue stays.
+        out.push("st(4,(1+ld(3)/${(peak * peak).to_i64()})/(1+ld(3)));")
+        for i in 0..3 { out.push("st(${i},ld(${i})*ld(4));") }
+    } else {
+        // The display of a 1000 cd/m2 studio, then a soft shoulder over a tenth of white.
+        out.push("st(4,if(gt(ld(3),0),${peak.to_i64()}*pow(ld(3),.2),0));")
+        let knee = plain_number(1.0 / peak)
+        for i in 0..3 { out.push("st(${i},ld(${i})*ld(4));st(${i},if(lte(ld(${i}),${knee}),ld(${i}),${knee}+(1-${knee})*(1-exp((${knee}-ld(${i}))/(1-${knee})))));") }
+    }
+    out.push("st(5,clip(${plain_number(row[0])}*ld(0)+${plain_number(row[1])}*ld(1)+${plain_number(row[2])}*ld(2),0,1));")
+    out.push("if(lt(ld(5),.018),4.5*ld(5),1.099*pow(ld(5),.45)-.099)")
+    out
+}
+
+/// FFmpeg's source of the table: one picture of `HDR_PIXEL`. The curve is worked out once for each step and not once
+/// for each place, which is a third of the time.
+priv fn hdr_source(s: HdrSignal) -> str {
+    let steps = HDR_LEVEL * HDR_LEVEL
+    let m = freemix.color.float_primaries_matrix(.Rec2020, .Rec709).m
+    let r = hdr_formula(s, [m[0], m[1], m[2]])
+    let g = hdr_formula(s, [m[3], m[4], m[5]])
+    let b = hdr_formula(s, [m[6], m[7], m[8]])
+    let light = "if(eq(Y,0)*lt(X,${steps}),${hdr_light(s.curve, "X/${steps - 1}")},0)"
+    "nullsrc=s=${HDR_SIDE}x${HDR_SIDE}:r=1,format=gbrpf32le,geq=i=n:r='${light}':g=0:b=0,geq=i=n:r='${r}':g='${g}':b='${b}',format=${HDR_PIXEL}"
+}
+
+/// The filters that convert, between those that give the picture its size and the one that makes RGBA8 of it. `table`
+/// is the file that `hdr_source` was written to.
+///
+/// Picture and table are packed. In planar formats FFmpeg 7.1 and 9.1 put red, green and blue of the table in one
+/// another's place, also those of their own `haldclutsrc`; whoever allowed for that would have wrong colours once it
+/// is mended.
+priv fn hdr_filters(s: HdrSignal, table: str) -> str {
+    let pixel = if s.alpha { "rgba64le" } else { HDR_PIXEL }
+    let form = graph_word("pixel_format=${HDR_PIXEL}:video_size=${HDR_SIDE}x${HDR_SIDE}", 2)
+    "format=${pixel}[hv];movie=filename=${graph_word(table, 2)}:format_name=rawvideo:format_opts=${form},format=${pixel}[ht];[hv][ht]haldclut=clut=first:interp=tetrahedral,"
+}
+
+/// What stands where the picture is made RGBA8. Without a `table` nothing is converted.
+priv fn rgba_filters(signal: Option<HdrSignal>, table: str) -> str {
+    if signal is .Some(s) && !table.is_empty() { "${hdr_filters(s, table)}${RGBA_STEP}" } else { RGBA_STEP.clone() }
+}
+
+priv const RGBA_STEP: str = "format=rgba,"
+
+/// The filters of a stream that turned out to be HDR, from those of one that is not.
+priv fn with_hdr(filters: str, signal: Option<HdrSignal>, table: str) -> str {
+    let at = std.text.find(filters, RGBA_STEP) ?? { return filters.clone() }
+    "${filters[..at]}${rgba_filters(signal, table)}${filters[at + RGBA_STEP.len()..]}"
+}
+
+/// Whether FFmpeg ended because it lacks a filter that the conversion needs.
+priv fn lacks_hdr_filter(log: str) -> bool {
+    log.split("\n").any { line => line.starts_with("[") && ["nullsrc", "geq", "movie", "haldclut"].any { name => line.trim().ends_with("] No such filter: '${name}'") } }
+}
+
+/// True when this FFmpeg cannot convert the pictures of `child`. Nothing has come of the run then, and the next one,
+/// like all later ones, shows them as they are.
+priv fn hdr_failed(mut s: Source, child: u64) -> bool needs { freemix.process.Processes } fails { SourceError } {
+    if s.stage != .Running || s.hdr != .Some(.Mapped) || s.hdr_off || frames_in(s) != s.run_frames { return false }
+    if !(check_child(child)?.phase is .Exited { .. }) { return false }
+    s.hdr_off = lacks_hdr_filter(last_said(child)?)
+    s.hdr_off
+}

@@ -1,10 +1,10 @@
 namespace freemix.live_source
 
-// The colour matrix of a network stream that names none (see `missing_matrix`) in an ordinary show. A clip is probed
-// before it plays, but a stream can be asked only once. FFmpeg says what a stream is as soon as it has opened it, and
-// reads the text of an option such as `-/filter:v FILE` only after that. So the filters of an address do not stand in
-// the command: they go through a pipe, and are written when FFmpeg has described the stream. That takes no second
-// connection, and no time besides that of the next pass.
+// The colour matrix of a network stream that names none (see `missing_matrix`) in an ordinary show, and the conversion
+// of one that is HDR (see `hdr_filters`). A clip is probed before it plays, but a stream can be asked only once. FFmpeg
+// says what a stream is as soon as it has opened it, and reads the text of an option such as `-/filter:v FILE` only
+// after that. So the filters of an address do not stand in the command: they go through a pipe, and are written when
+// FFmpeg has described the stream. That takes no second connection, and no time besides that of the next pass.
 //
 // Whatever goes wrong here costs the right colour and nothing else. If the description does not come, the filters are
 // written without it. An FFmpeg before 7.0 does not know the option and says so before it opens anything; it then
@@ -22,6 +22,8 @@ priv struct LateText {
     heard: u64 = 0
     /// FFmpeg has begun to describe the input.
     begun: bool = false
+    /// What the stream was described as, while the table for its HDR is made.
+    tags: Option<freemix.video.DeepTags> = .None
     /// Bytes still to be written; empty until the filters are known.
     rest: Vec<u8> = []
 }
@@ -97,7 +99,7 @@ priv fn shown_colour(words: str) -> (str, str, str) {
 
 /// The same for a playlist, whose pictures come through a filter of FFmpeg's. That names nothing but their size, so
 /// `url_script` has `showinfo` describe the first one before. Its lines are those that `described_signal` reads.
-priv fn shown_label(log: str) -> Option<str> {
+priv fn shown_tags(log: str) -> Option<freemix.video.DeepTags> {
     let tags = freemix.video.DeepTags {}
     let width: u64 = 0
     for line in log.split("\n") {
@@ -115,32 +117,47 @@ priv fn shown_label(log: str) -> Option<str> {
         tags.transfer = shown_word(line, "color_trc:")
         // The line may not have come whole.
         if tags.transfer.is_empty() { return .None }
-        return .Some(matrix_label(missing_matrix(sized_tags(tags, width))))
+        return .Some(sized_tags(tags, width))
     }
     .None
 }
 
-/// What stands before the filters of a stream, from FFmpeg's description of it:
+/// What a stream says of its colours, from FFmpeg's description of it:
 /// `  Stream #0:0[0x100]: Video: h264 (High) (..), yuv420p(tv, bt709, progressive), 1280x720 [SAR 1:1 DAR 16:9], ..`
-/// Empty for a stream that needs nothing, None while there is no whole line about a picture.
-priv fn stream_label(log: str) -> Option<str> {
+/// Tags without a pixel format for one that nothing can be said of, None while there is no whole line about a picture.
+priv fn stream_tags(log: str) -> Option<freemix.video.DeepTags> {
     let lines = std.text.split(log, "\n")
     if lines.is_empty() { return .None }
     for line in lines[..lines.len() - 1] {
         if !line.trim().starts_with("Stream #0:") || line.contains("(attached pic)") { continue }
         let at = std.text.find(line, ": Video: ") ?? { continue }
         let parts = open_parts(line[at + 9..])
-        if parts[0].starts_with("wrapped_avframe") { return .Some(shown_label(log) ?? "") }
-        if parts.len() < 3 { return .Some("".clone()) }
+        if parts[0].starts_with("wrapped_avframe") { return .Some(shown_tags(log) ?? freemix.video.DeepTags {}) }
+        if parts.len() < 3 { return .Some(freemix.video.DeepTags {}) }
         let open = std.text.find(parts[1], "(") ?? parts[1].len()
         let pixel = parts[1][..open].clone()
         let (space, primaries, transfer) = if open + 1 < parts[1].len() { shown_colour(parts[1][open + 1..parts[1].len() - 1]) } else { shown_colour("") }
         let size = std.text.split(std.text.split(parts[2], " ")[0], "x")
-        if size.len() != 2 { return .Some("".clone()) }
+        if size.len() != 2 { return .Some(freemix.video.DeepTags {}) }
         let tags = freemix.video.DeepTags { pixel, space, primaries, transfer, height: std.num.parse_u64(size[1]) ?? 0 }
-        return .Some(matrix_label(missing_matrix(sized_tags(tags, std.num.parse_u64(size[0]) ?? 0))))
+        return .Some(sized_tags(tags, std.num.parse_u64(size[0]) ?? 0))
     }
     .None
+}
+
+/// The filters of a stream with these tags, from those that serve one without any. None while the table for its HDR is
+/// made.
+priv fn told_filters(mut s: Source, filters: str, tags: freemix.video.DeepTags) -> Option<str> {
+    let signal = hdr_signal(tags)
+    let view = hdr_view(signal, s.hdr_off)
+    let table = "".clone()
+    if view == .Some(.Mapped) && signal is .Some(hdr) {
+        let .Some(path) = ask_table(mut s, hdr) else { return .None }
+        if path.is_empty() { view = .Some(.TableFailed) }
+        table = path
+    }
+    s.hdr = view
+    .Some("${matrix_label(missing_matrix(tags))}${with_hdr(filters, signal, table)}")
 }
 
 /// Whether this run gets its filters late. A deep run describes its own first picture, see `learn_signal`.
@@ -174,21 +191,26 @@ priv fn feed_late(mut s: Source, child: u64, now: u64) -> bool needs { freemix.p
     let .Some(taken) = std.mem.take(mut s.late) else { return false }
     let late = taken
     if late.rest.is_empty() {
-        let label: Option<str> = .None
-        if status.stderr_bytes != late.heard {
+        if late.tags.is_none() && status.stderr_bytes != late.heard {
             late.heard = status.stderr_bytes
             let log = last_said(child)?
-            label = stream_label(log)
+            late.tags = stream_tags(log)
+            // That is a sign of life, and what follows may take a second.
+            if late.tags.is_some() { s.moved_at = now }
             if !late.begun && log.contains("Input #0,") {
                 late.begun = true
                 late.until = std.num.min<u64>(late.until, now + LATE_LINE_NS)
             }
         }
-        if label.is_none() && now < late.until {
+        if late.tags.is_none() && now < late.until {
             s.late = .Some(move late)
             return false
         }
-        late.rest = std.bytes.of_str("${label ?? ""}${late.filters}")
+        let .Some(text) = told_filters(mut s, late.filters, late.tags ?? freemix.video.DeepTags {}) else {
+            s.late = .Some(move late)
+            return false
+        }
+        late.rest = std.bytes.of_str(text)
     }
     let sent = try { freemix.process.Processes.write(child, .Note, late.rest)? } catch { _ => fail SourceError.Process }
     match sent {

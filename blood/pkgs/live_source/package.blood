@@ -10,5 +10,6 @@ Package {
         Dep { name: "freemix.codec" }
         Dep { name: "freemix.model" }
         Dep { name: "freemix.video" }
+        Dep { name: "freemix.color" }
     ]
 }

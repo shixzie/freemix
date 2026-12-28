@@ -110,6 +110,8 @@ priv struct Picture {
     rgba: Option<freemix.types.ColorMetadata> = .None
     /// What FFmpeg is to make RGBA8 with, if the file does not say.
     matrix: Option<freemix.types.MatrixCoefficients> = .None
+    /// Converted to BT.709 on the way to RGBA8.
+    hdr: Option<HdrSignal> = .None
     /// Of the stored picture.
     siting: Siting = Siting {}
     /// FFmpeg makes RGBA of it by its quick way.
@@ -124,9 +126,9 @@ priv struct Picture {
 /// the bars convert full range to limited, with an error of 3 codes in 10 bits. `deep_label` therefore
 /// calls every Y'CbCr source limited, which moves no code, and the reader applies the real range.
 /// Y'CbCr is never made RGB here, because that would cut off everything above white and below black.
-priv fn layout_filter(p: Picture, size: str) -> str {
+priv fn layout_filter(p: Picture, size: str, table: str = "") -> str {
     let bars = "pad=${size}:(ow-iw)/2:(oh-ih)/2:color=black@0"
-    let .Some(deep) = p.deep else { return "format=rgba,${bars}" }
+    let .Some(deep) = p.deep else { return "${rgba_filters(p.hdr, table)}${bars}" }
     // Bars are only there when a file changes its size halfway: `fills` saw none.
     if deep.tight == .Some(.P010) { return "format=yuv420p10le,pad=${size}:(ow-iw)/2:(oh-ih)/2:color=black,format=p010le" }
     if deep.tight == .Some(.P210) { return "format=yuv422p10le,pad=${size}:(ow-iw)/2:(oh-ih)/2:color=black,format=p210le" }
@@ -145,13 +147,15 @@ priv fn doubled(c: Canvas, file: Option<freemix.types.FrameRate>) -> bool {
     c.rate.num * r.den * 100 >= r.num * c.rate.den * 199
 }
 
-priv fn picture_of(found: Streams, c: Canvas, tool: Deinterlacer) -> Picture {
+/// `flat` when HDR cannot be converted.
+priv fn picture_of(found: Streams, c: Canvas, tool: Deinterlacer, flat: bool = false) -> Picture {
     // FFmpeg's own turn would come first and spoil the fields.
     let fields: Fields = if found.turn == .Auto && found.turned { .Whole } else { found.fields }
     // Nor is it known where such a turn leaves the chroma.
     let siting = if found.turn == .Auto && found.turned { Siting {} } else { found.siting }
     let deep: Option<freemix.video.DeepSignal> = if c.deep { deep_of(found, c) } else { .None }
-    Picture { siting, quick: found.quick && deep.is_none() && unscaled(found, c), stretched: deep.is_none() && !square(found), download: found.download, alpha: found.alpha, turn: found.turn, fields, deinterlacer: tool, both: doubled(c, found.frame_rate),
+    let hdr: Option<HdrSignal> = if !c.deep && hdr_view(found.hdr, flat) == .Some(.Mapped) { found.hdr } else { .None }
+    Picture { siting, hdr, quick: found.quick && deep.is_none() && hdr.is_none() && unscaled(found, c), stretched: deep.is_none() && !square(found), download: found.download, alpha: found.alpha, turn: found.turn, fields, deinterlacer: tool, both: doubled(c, found.frame_rate),
         deep, matrix: if deep.is_none() { found.matrix } else { .None },
         rgba: if c.deep { found.rgba } else { .None } }
 }

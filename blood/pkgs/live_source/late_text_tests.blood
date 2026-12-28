@@ -4,6 +4,12 @@ namespace freemix.live_source
 priv const SMALL_LINE: str = "Input #0, concat, from 'pipe:0':\n  Duration: N/A, start: 0.000000, bitrate: N/A\n  Stream #0:0: Video: mpeg2video (Main), yuv420p(tv, progressive), 64x64 [SAR 1:1 DAR 1:1], 25 fps, 25 tbr, 90k tbn"
 priv const HD_LINE: str = "Input #0, concat, from 'pipe:0':\n  Duration: N/A, start: 1.400000, bitrate: N/A\n  Stream #0:0: Video: h264 (High), yuv420p(progressive), 1280x720 [SAR 1:1 DAR 16:9], 25 fps, 25 tbr, 90k tbn, Start-Time 1.400s"
 
+/// What stands before the filters of a stream that FFmpeg described with these words.
+priv fn stream_label(log: str) -> Option<str> {
+    let .Some(tags) = stream_tags(log) else { return .None }
+    .Some(matrix_label(missing_matrix(tags)))
+}
+
 priv fn described(pixel: str, size: str) -> str { "  Stream #0:0[0x100]: Video: h264 (High) ([27][0][0][0] / 0x001B), ${pixel}, ${size} [SAR 1:1 DAR 16:9], 25 fps, 25 tbr, 90k tbn\n" }
 
 test "late text: FFmpeg's line about a stream says whether its matrix has to be named" {

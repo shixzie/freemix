@@ -244,6 +244,8 @@ pub struct SourceStatus {
     pub tls_unchecked: bool = false
     /// Probed, unchanged and ready to start. See `SourceSpec.parked`.
     pub parked: bool = false
+    /// Set for HDR pictures in a show that works in 8 bits. None too while a stream has not been described.
+    pub hdr: Option<HdrView> = .None
 }
 
 /// Media ingestion through FFmpeg children. Clips advance only as they are read, so neither

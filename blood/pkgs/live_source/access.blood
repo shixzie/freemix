@@ -166,7 +166,7 @@ priv fn graph_word(value: str, levels: u64) -> str {
 ///
 /// A playlist of several qualities needs the `movie` filter: it opens the chosen streams alone, where
 /// `concat` would download every quality. `listed` says that the address is one whatever its name. FFmpeg does not say
-/// what is in such a stream, so with `described` its first picture is, see `shown_label`.
+/// what is in such a stream, so with `described` its first picture is, see `shown_tags`.
 priv fn url_script(spec: SourceSpec, listed: bool = false, described: bool = false) -> Option<str> {
     let .Url(url) = spec.input else { return .None }
     let .Some(allowed) = protocols(url, spec.web_proxy) else { return .None }
