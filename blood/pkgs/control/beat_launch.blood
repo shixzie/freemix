@@ -254,7 +254,7 @@ pub fn ControlCore.observe_beat_grant(mut core: ControlCore, caller: freemix.ing
 priv fn realize_beat(mut core: ControlCore, mut tick: freemix.engine.FrameTick, job: BeatReservation) -> freemix.types.BeatResult
     needs { freemix.auth.AuthGate } {
     // A list that is next is no reason to miss the beat: the launch does not write now.
-    if core.journal_at_work() || core.append_uncertain() || (job.movie.is_some() && !job.ready) { return .Missed }
+    if journal_at_work(core) || core.append_uncertain() || (job.movie.is_some() && !job.ready) { return .Missed }
     let show = freemix.engine.authority_show_view(core.engine)
     if show.current_program() != job.program || show.current_preview() != job.preview { return .Changed }
     if beat_authorize(show, job.owner, job.notice.target).is_err() { return .Revoked }

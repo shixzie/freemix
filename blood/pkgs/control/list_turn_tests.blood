@@ -59,7 +59,7 @@ test "list turn: in the frame of its turn the journal is busy for everything but
     assert !core.journal_busy() && !core.ask_list_turn(ltu_list(1))
     core.end_list_asks()
     core.note_commands(CommandQueue { ended: 2, taken: 2 })
-    assert core.journal_busy() && !core.journal_at_work()
+    assert core.journal_busy() && !journal_at_work(core)
     assert core.ask_list_turn(ltu_list(1)) && !core.journal_busy()
     core.end_list_asks()
     // Its write did not start, and in the next frame it does not ask: the journal is kept for that one frame only.

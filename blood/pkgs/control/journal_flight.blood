@@ -48,9 +48,9 @@ pub fn journal_budget_ns(rate: freemix.types.FrameRate) -> i64 {
 }
 
 /// No change of the project can be appended now, or only that of a list whose turn it is.
-pub fn ControlCore.journal_busy(core: ControlCore) -> bool { core.list_next || core.journal_at_work() }
+pub fn ControlCore.journal_busy(core: ControlCore) -> bool { core.list_next || journal_at_work(core) }
 
-priv fn ControlCore.journal_at_work(core: ControlCore) -> bool {
+priv fn journal_at_work(core: ControlCore) -> bool {
     core.flight.is_some() || core.deciding.is_some() || core.publishing.is_some() || core.checking.is_some() ||
         core.ahead is .Some(ahead) && !ahead.inside
 }
