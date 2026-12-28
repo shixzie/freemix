@@ -4125,9 +4125,73 @@ msgctxt "web.8e113a1671a1"
 msgid "Puts Preview on air with the chosen transition and duration. Shortcut: A."
 msgstr "يضع المعاينة على الهواء بالانتقال والمدة المختارين. الاختصار: A."
 
-msgctxt "web.ec75785068b2"
-msgid "The transition that Auto uses."
-msgstr "الانتقال الذي يستخدمه الزر التلقائي."
+msgctxt "web.118f9721936e"
+msgid "The transition that Auto and Start T-bar use."
+msgstr "الانتقال الذي يستخدمه الزر التلقائي وبدء ذراع T-bar."
+
+msgctxt "web.6063d665f711"
+msgid "Starts the chosen transition from Program to Preview, for you to move by hand with the slider beside it."
+msgstr "يبدأ الانتقال المختار من البرنامج إلى المعاينة، لتحركه يدويًا بشريط التمرير المجاور."
+
+msgctxt "web.fb483644f7af"
+msgid "Mixes Program with the picture that comes, at once and on air. Letting go ends nothing."
+msgstr "يمزج البرنامج بالصورة القادمة فورًا وعلى الهواء. إفلاته لا ينهي شيئًا."
+
+msgctxt "web.d0c597771985"
+msgid "Ends this T-bar with the new picture on air, whoever began it."
+msgstr "ينهي ذراع T-bar هذا والصورة الجديدة على الهواء، أيًا كان من بدأه."
+
+msgctxt "web.2210039b0f7f"
+msgid "Ends this T-bar and goes back to the picture from before it, whoever began it."
+msgstr "ينهي ذراع T-bar هذا ويعود إلى الصورة التي سبقته، أيًا كان من بدأه."
+
+msgctxt "web.1a19e35550c7"
+msgid "T-bar"
+msgstr "ذراع T-bar"
+
+msgctxt "web.742afd36a988"
+msgid "Start T-bar"
+msgstr "بدء ذراع T-bar"
+
+msgctxt "web.ac1383f23369"
+msgid "Another T-bar is held there now. Look and try again."
+msgstr "ذراع T-bar آخر قيد الحركة هناك الآن. انظر ثم حاول مجددًا."
+
+msgctxt "web.a6553594436a"
+msgid "No T-bar is held there any more."
+msgstr "لم يعد هناك ذراع T-bar قيد الحركة."
+
+msgctxt "web.f472b2fb7ffd"
+msgid "a control surface"
+msgstr "سطح تحكم"
+
+msgctxt "web.9755bb7a8313"
+msgid "a web page"
+msgstr "صفحة ويب"
+
+msgctxt "web.647936ec3e40"
+msgid "an agent"
+msgstr "وكيل"
+
+msgctxt "web.1036e924804b"
+msgid "Studio or the command line"
+msgstr "Studio أو سطر الأوامر"
+
+msgctxt "web.4c2c786ef30b"
+msgid "a vMix client"
+msgstr "عميل vMix"
+
+msgctxt "web.125307ff8777"
+msgid "an automation"
+msgstr "أتمتة"
+
+msgctxt "web.c761bca73142"
+msgid "Held by"
+msgstr "بيد"
+
+msgctxt "web.a6c7a84baa67"
+msgid "Finish"
+msgstr "إنهاء"
 
 msgctxt "web.69901d9dcf63"
 msgid "How long a transition takes, in thousandths of a second."

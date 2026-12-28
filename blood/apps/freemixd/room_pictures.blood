@@ -251,9 +251,14 @@ pub struct RoomDeskCamera {
     pub recalling: Option<u64>
 }
 
+/// Who moved a T-bar last that is held.
+@derive(std.Json)
+pub struct RoomDeskBar { pub mix: u64, pub by: str }
+
 @derive(std.Json)
 pub struct RoomDeskPage {
     pub cameras: Vec<RoomDeskCamera> = []
+    pub bars: Vec<RoomDeskBar> = []
     pub rows: Vec<freemix.protocol.StatisticsRow> = []
     /// Whether the pictures are in time. It names parts of the show and nothing of the machine.
     pub picture: Option<freemix.protocol.PictureFitRow> = .None
@@ -269,6 +274,20 @@ priv fn room_figures(rows: Vec<freemix.protocol.StatisticsRow>) -> Vec<freemix.p
     out
 }
 
+/// A kind of sender, and never which one. Empty if this run of the daemon does not know it.
+priv fn room_hand(hand: freemix.control.BarHand) -> str {
+    match hand.actor {
+        .Some(.Automation(.Surface)) => "surface",
+        .Some(.Automation(.Vmix)) => "vmix",
+        .Some(.Automation(.Osc)) => "osc",
+        .Some(.Automation(_)) => "automation",
+        _ if hand.web => "page",
+        .Some(.Agent) => "agent",
+        .Some(.Person) => "person",
+        .None => "",
+    }
+}
+
 priv fn room_desk_page(core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext, recall: Option<freemix.protocol.PtzCommand>, now_ms: u64) -> RoomDeskPage
     needs { freemix.auth.AuthGate, freemix.ptz.PtzDesk, StatisticsDesk } {
     let page = RoomDeskPage {}
@@ -278,6 +297,7 @@ priv fn room_desk_page(core: freemix.control.ControlCore, caller: freemix.ingres
         else if ptz_control_show(core, caller, request, now_ms) is .Rejected { code, .. } { page.refused = code.clone() }
         return page
     }
+    for hand in core.bar_hands() { page.bars.push(RoomDeskBar { mix: hand.mix.to_u64(), by: room_hand(hand) }) }
     if ptz_read_show(core, caller, freemix.protocol.PtzDeskRequest { request_id: "web-ptz" }, now_ms) is .Ok(status) {
         for c in status.cameras {
             page.cameras.push(RoomDeskCamera { input: c.input.value, state: c.state.token(), run: status.run, generation: c.generation, epoch: c.epoch,

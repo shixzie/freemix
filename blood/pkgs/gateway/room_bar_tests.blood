@@ -1,0 +1,88 @@
+namespace freemix.gateway
+
+// The T-bar in the control room, against the real control core and engine.
+
+priv fn rb_program() -> u64 needs { MixerProbe } {
+    if MixerProbe.show().switcher.mix(1) is .Some(main) && main.program is .Input(id) { id.value } else { 0 }
+}
+
+test "web room: a T-bar mixes on air under the hand, ends only when somebody says so, and everybody sees whose it is" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "switch"), COOKIE)
+            let html = page_text(server, "/room", jar)
+            let key = rm_key(html)
+            assert std.text.count(html, "data-op='bar-start'") == 1 && std.text.count(html, "data-bar='1'") == 1
+            let .Some(before) = rm_state(server, jar) else { assert false; return }
+            let (program, preview) = (before.view.program, before.view.preview)
+            assert before.view.bars.is_empty() && before.view.bar == 0 && rb_program() == program
+
+            // A viewer is told why not, and nothing is sent.
+            let looking = extract(authenticate(server, "watch"), COOKIE)
+            let (_, no) = rm_do(server, looking, rm_key(page_text(server, "/room", looking)), 1, "op=bar-start&slot=1&kind=wipe")
+            assert !no.ok && no.why.starts_with("Your role may not switch the show or run outputs.|") && MixerProbe.sent().is_empty()
+
+            let (_, begun) = rm_do(server, jar, key, 2, "op=bar-start&slot=1&kind=wipe")
+            let .Some(state) = begun.state.clone() else { assert false; return }
+            assert begun.ok && state.view.bars == [freemix.webui.RoomBar { mix: 1, kind: "wipe", to: preview, at: 0 }].to_vec()
+            assert state.hands == [RoomHand { mix: 1, by: "surface" }].to_vec() && state.view.why[state.view.cut].starts_with("Someone is moving the T-bar.|")
+            let held = "slot=1&kind=wipe&to=${preview}"
+            for (n, at) in [(3u64, 5_000u64), (4, 10_000), (5, 0)] {
+                let (_, moved) = rm_do(server, jar, key, n, "op=bar-move&${held}&at=${at}")
+                // Neither end does anything by itself.
+                assert moved.ok && moved.state is .Some(now) && now.view.bars.len() == 1 && now.view.bars[0].at == at && rb_program() == program
+            }
+            let (_, cut) = rm_do(server, jar, key, 6, "op=cut")
+            assert !cut.ok && rb_program() == program
+            // The viewer sees it, and why its buttons are off.
+            assert rm_state(server, looking) is .Some(theirs) && theirs.view.bars.len() == 1 && theirs.view.bars[0].off != 0 && state.view.bars[0].off == 0
+            let (_, back) = rm_do(server, jar, key, 7, "op=bar-cancel&${held}")
+            assert back.ok && back.state is .Some(rest) && rest.view.bars.is_empty() && rest.view.program == program && rest.view.preview == preview
+
+            let sent = MixerProbe.sent().len()
+            let (_, gone) = rm_do(server, jar, key, 8, "op=bar-move&${held}&at=100")
+            assert !gone.ok && gone.why.starts_with("No T-bar is held there any more.|") && MixerProbe.sent().len() == sent
+            for bad in ["op=bar-move&${held}&at=10001", "op=bar-move&${held}", "op=bar-start&slot=1", "op=bar-start&slot=1&kind=nope", "op=bar-commit"] {
+                assert rm_do(server, jar, key, 9, bad).0 == 400
+            }
+            assert MixerProbe.sent().len() == sent && MixerProbe.all_web()
+        } } }
+    }
+}
+
+test "web room: a press on a T-bar that somebody has replaced meanwhile moves and takes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "switch"), COOKIE)
+            let key = rm_key(page_text(server, "/room", jar))
+            let other = extract(authenticate(server, "boss"), COOKIE)
+            let pass = rm_key(page_text(server, "/room", other))
+            let .Some(before) = rm_state(server, jar) else { assert false; return }
+            let (program, preview) = (before.view.program, before.view.preview)
+            let mine = "slot=1&kind=wipe&to=${preview}"
+            assert rm_do(server, jar, key, 1, "op=bar-start&slot=1&kind=wipe").1.ok
+            // The other operator ends it and begins one of their own, first with another effect and then with another picture.
+            assert rm_do(server, other, pass, 2, "op=bar-cancel&${mine}").1.ok
+            assert rm_do(server, other, pass, 3, "op=bar-start&slot=1&kind=slide").1.ok
+            let sent = MixerProbe.sent().len()
+            for (n, op) in [(4u64, "bar-move&at=9000"), (5, "bar-commit"), (6, "bar-cancel")] {
+                let (_, no) = rm_do(server, jar, key, n, "op=${op}&${mine}")
+                assert !no.ok && no.why.starts_with("Another T-bar is held there now.") && MixerProbe.sent().len() == sent
+            }
+            let next = before.view.inputs[4].id
+            assert next != preview && next != program
+            assert rm_do(server, other, pass, 7, "op=bar-cancel&slot=1&kind=slide&to=${preview}").1.ok
+            assert rm_do(server, other, pass, 8, "op=preview&input=${next}").1.ok && rm_do(server, other, pass, 9, "op=bar-start&slot=1&kind=wipe").1.ok
+            assert !rm_do(server, jar, key, 10, "op=bar-commit&${mine}").1.ok && rb_program() == program
+            // Whoever looks at it may end it, also when somebody else began it.
+            let (_, done) = rm_do(server, jar, key, 11, "op=bar-commit&slot=1&kind=wipe&to=${next}")
+            assert done.ok && done.state is .Some(after) && after.view.program == next && after.view.preview == program && after.view.bars.is_empty() && rb_program() == next
+        } } }
+    }
+}

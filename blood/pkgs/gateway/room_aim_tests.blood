@@ -42,3 +42,31 @@ test "web room: a cut that was held for the disk goes on air only with the Previ
         } } }
     }
 }
+
+test "web room: a T-bar whose start was held for the disk is not begun with a Preview that nobody has looked at" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.web_access.WebAccess.Off,
+        freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { RmSlow } { provide { freemix.api.ControlApiLive } { provide { freemix.api.ControlApi.Http.App } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "boss"), COOKIE)
+            let key = rm_key(page_text(server, "/room", jar))
+            let other = extract(authenticate(server, "switch"), COOKIE)
+            let pass = rm_key(page_text(server, "/room", other))
+            let .Some(before) = rm_state(server, jar) else { assert false; return }
+            let tile = before.view.inputs[3].id
+            assert before.view.preview != tile && before.view.program != tile
+            RmDisk.slow(true)
+            assert rm_do(server, other, pass, 1, "op=preview&input=${tile}").1.wait
+            assert rm_do(server, jar, key, 2, "op=bar-start&slot=1&kind=wipe").1.wait && RmDisk.held() == 1
+            RmDisk.land()
+            assert rm_do(server, jar, key, 2, "op=bar-start&slot=1&kind=wipe&held=1").1.wait
+            RmDisk.land()
+            let (_, told) = rm_do(server, jar, key, 2, "op=bar-start&slot=1&kind=wipe&held=1")
+            assert !told.ok && !told.wait && told.why == room_moved().why
+            assert told.state is .Some(after) && after.view.preview == tile && after.view.bars.is_empty()
+        } } }
+        } } }
+    }
+}

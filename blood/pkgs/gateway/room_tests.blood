@@ -9,7 +9,7 @@ priv layer RoomShots: http.App needs { http.App } {
             if req.bearer() != .Some("switch") { return http.Response.status(401) }
             let camera = "{\"input\":2,\"state\":\"ready\",\"run\":7,\"generation\":1,\"epoch\":5,\"presets\":3,\"recalling\":null}"
             let refused = if req.method() == .Post && (std.bytes.to_str(req.query()) ?? "") != "input=2&slot=1&run=7&generation=1&epoch=5" { "conflict" } else { "" }
-            return http.Response.ok("{\"cameras\":[${camera}],\"rows\":[{\"metric\":\"cpu.system\",\"unit\":\"permille\",\"value\":125}],\"picture\":{\"fits\":false,\"over_us\":12340,\"heaviest_scene\":2,\"heaviest_us\":9000,\"change\":{\"remove\":\"effect\",\"name\":\"blur\",\"scene\":2,\"layer\":3,\"saves_us\":15000,\"enough\":true},\"half_rate_fits\":true},\"refused\":\"${refused}\"}").with_content_type("application/json")
+            return http.Response.ok("{\"cameras\":[${camera}],\"bars\":[{\"mix\":1,\"by\":\"surface\"}],\"rows\":[{\"metric\":\"cpu.system\",\"unit\":\"permille\",\"value\":125}],\"picture\":{\"fits\":false,\"over_us\":12340,\"heaviest_scene\":2,\"heaviest_us\":9000,\"change\":{\"remove\":\"effect\",\"name\":\"blur\",\"scene\":2,\"layer\":3,\"saves_us\":15000,\"enough\":true},\"half_rate_fits\":true},\"refused\":\"${refused}\"}").with_content_type("application/json")
         }
         if (std.bytes.to_str(req.path()) ?? "") != "/api/monitor/room" { return http.App.handle(mut req) }
         if req.bearer() is .None { return http.Response.status(401) }

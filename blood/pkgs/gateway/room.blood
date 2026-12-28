@@ -93,6 +93,8 @@ priv struct RoomState {
     free: Option<u64>
     cues: Vec<RoomCueList>
     cameras: Vec<RoomCamera>
+    /// Who moved the T-bars that are held, as far as the server knows.
+    hands: Vec<RoomHand> = []
     /// The statistics page's lines, "en|es|en|es": the name, then the rest.
     stats: Vec<str>
 }
@@ -112,6 +114,10 @@ priv struct RoomCueList {
     fault: bool
 }
 
+/// "surface", "page", "agent", "person", "vmix", "osc" or "automation".
+@derive(Eq, Show, std.Json)
+priv struct RoomHand { mix: u64, by: str }
+
 /// The parts of the daemon's crew report that the page shows.
 @derive(Eq, Show, std.Json)
 priv struct RoomCamera {
@@ -126,9 +132,11 @@ priv struct RoomCamera {
 }
 
 @derive(std.Json)
-priv struct RoomCrew { cameras: Vec<RoomCamera> = [], rows: Vec<freemix.protocol.StatisticsRow> = [], picture: Option<freemix.protocol.PictureFitRow> = .None, refused: str = "" }
+priv struct RoomCrew { cameras: Vec<RoomCamera> = [], bars: Vec<RoomHand> = [], rows: Vec<freemix.protocol.StatisticsRow> = [], picture: Option<freemix.protocol.PictureFitRow> = .None, refused: str = "" }
 
 priv struct RoomCrewKept { role: str, made_ms: u64, cameras: Vec<RoomCamera>, stats: Vec<str> }
+
+priv struct RoomHandsKept { made_ms: u64 = 0, held: Vec<u64> = [], rows: Vec<RoomHand> = [] }
 
 /// Cue lists on the page, and cues of each.
 priv const ROOM_LISTS: u64 = 4
@@ -149,6 +157,7 @@ priv struct RoomDesk {
     free: Option<u64> = .None
     outs_ms: Option<u64> = .None
     crew: Vec<RoomCrewKept> = []
+    hands: RoomHandsKept = RoomHandsKept {}
     presses: Vec<RoomPressed> = []
 }
 
@@ -378,6 +387,21 @@ priv fn room_crew(room: std.sync.Mutex<RoomDesk>, role: str, token: str, now: u6
     (cameras, stats)
 }
 
+/// Who moved the T-bars of the mixes `held`, asked once a second while there are any, and again when others are held.
+priv fn room_hands(room: std.sync.Mutex<RoomDesk>, token: str, now: u64, held: Vec<u64>) -> Vec<RoomHand> needs { http.App } {
+    if held.is_empty() { return [] }
+    let kept: Option<Vec<RoomHand>> = room.with { desk =>
+        if desk.hands.held == held && room_within(now, desk.hands.made_ms, ROOM_OUTPUT_MS) { .Some(desk.hands.rows.clone()) } else { .None }
+    }
+    if kept is .Some(rows) { return rows }
+    let res = http.call(.Get, ROOM_DESK_ADDRESS, "Authorization: Bearer ${token}\r\n")
+    let crew = RoomCrew {}
+    if res.status == 200 { crew = std.json.decode<RoomCrew>(std.bytes.to_str(res.body.as_bytes()) ?? "") catch { _ => RoomCrew {} } }
+    let rows = crew.bars.clone()
+    room.with { mut desk => desk.hands = RoomHandsKept { made_ms: now, held: held.clone(), rows: rows.clone() } }
+    rows
+}
+
 /// `fresh` never answers from what another page was told.
 priv fn room_state(room: std.sync.Mutex<RoomDesk>, caller: freemix.ingress.CallerContext, token: str, fresh: bool, aux: u64) -> Option<RoomState>
     needs { http.App, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock } {
@@ -412,6 +436,7 @@ priv fn room_state(room: std.sync.Mutex<RoomDesk>, caller: freemix.ingress.Calle
     let (cameras, stats) = room_crew(room, role, token, now)
     let state = RoomState { at: now, shape: "", view: freemix.webui.room_view(model, snapshot, lit, cued), sound: room_sound(caller, token, aux), outs, free, cues: room_cues(caller), cameras, stats }
     state.shape = room_shape(state, role)
+    state.hands = room_hands(room, token, now, state.view.bars.map { bar => bar.mix })
     room.with { mut desk =>
         desk.kept.retain { k => (k.role != role || k.aux != aux) && room_within(now, k.made_ms, ROOM_OUTPUT_MS) }
         desk.kept.push(RoomKept { role: role.clone(), aux, made_ms: now, state: state.clone() })
@@ -648,6 +673,7 @@ priv fn room_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemi
         let press = freemix.webui.RoomPress {
             op, slot: std.num.parse_u64(field(form, "slot")) ?? 0, input: std.num.parse_u64(field(form, "input")) ?? 0,
             ms: std.num.parse_u64(field(form, "ms")) ?? 0, kind: field(form, "kind"),
+            at: std.num.parse_u64(field(form, "at")) ?? 10_001, to: std.num.parse_u64(field(form, "to")) ?? 0,
         }
         match freemix.webui.room_answer(model, press) {
             .Send(command) => payload = .Some(command),
@@ -713,8 +739,12 @@ priv fn guide_room_texts(mut o: Vec<freemix.catalog.PageGuide>) {
     web_guide(mut o, "room.preview", "Puts this input on Preview. Shortcut: 1 to 9, by its place in the multiview.", "Pone esta entrada en vista previa. Atajo: del 1 al 9, según su lugar en el multivista.")
     web_guide(mut o, "room.cut", "Puts the picture of Preview on air at once. Shortcut: C.", "Saca al aire de inmediato la imagen de vista previa. Atajo: C.")
     web_guide(mut o, "room.auto", "Puts Preview on air with the chosen transition and duration. Shortcut: A.", "Saca al aire la vista previa con la transición y la duración elegidas. Atajo: A.")
-    web_guide(mut o, "room.kind", "The transition that Auto uses.", "La transición que usa Automática.")
+    web_guide(mut o, "room.kind", "The transition that Auto and Start T-bar use.", "La transición que usan Automática e Iniciar palanca.")
     web_guide(mut o, "room.ms", "How long a transition takes, in thousandths of a second.", "Cuánto dura una transición, en milésimas de segundo.")
+    web_guide(mut o, "room.bar-start", "Starts the chosen transition from Program to Preview, for you to move by hand with the slider beside it.", "Inicia la transición elegida de Programa a la vista previa, para que la muevas a mano con el control deslizante de al lado.")
+    web_guide(mut o, "room.bar", "Mixes Program with the picture that comes, at once and on air. Letting go ends nothing.", "Mezcla Programa con la imagen que entra, de inmediato y al aire. Soltarlo no termina nada.")
+    web_guide(mut o, "room.bar-commit", "Ends this T-bar with the new picture on air, whoever began it.", "Termina esta palanca con la imagen nueva al aire, la haya iniciado quien sea.")
+    web_guide(mut o, "room.bar-cancel", "Ends this T-bar and goes back to the picture from before it, whoever began it.", "Termina esta palanca y vuelve a la imagen anterior, la haya iniciado quien sea.")
     web_guide(mut o, "room.share", "Lets this microphone share its group's gain, or play at its own fader.", "Hace que este micrófono comparta la ganancia de su grupo o suene según su propio fader.")
     web_guide(mut o, "room.black", "Fades the program to black. Press it twice. Shortcut: B.", "Funde el programa a negro. Púlsalo dos veces. Atajo: B.")
     web_guide(mut o, "room.restore", "Brings the program back from black.", "Recupera el programa desde el negro.")

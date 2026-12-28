@@ -333,6 +333,14 @@ freemix-cli remote 127.0.0.1:PORT mix tbar-cancel 1
 An agent does the same with `mixes.tbarFinish` and `mixes.tbarCancel`.
 Studio's Mixes window shows only the T-bars of mixes 2 to 16.
 
+The web page `/room` shows every held T-bar with its effect, its place
+and who moved it last: a control surface, a web page, an agent, Studio
+or the command line. The daemon forgets who it was when it restarts. An
+operator can press Finish or Cancel there, whoever began the transition.
+Start T-bar on that page begins one on Program with the transition
+chosen beside Auto; the slider then mixes on air. Letting go of the
+slider ends nothing, not even at its end: press Finish or Cancel.
+
 The daemon sends lamp changes immediately. Local `osc` destinations may
 choose a `refresh_ms` between 500 and 5000. Use 500 here. The default
 5000 is too long for lamps. Silence for 1500 ms clears that line on

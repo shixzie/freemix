@@ -287,3 +287,4 @@ vj_prepare.sh	freemix-vj-probe	-	120	VJ-005	performance	check	-
 vj_hap.sh	freemix-vj-probe,freemix-cli	-	120	VJ-005,VJ-009	performance	check	-
 texture_capacity.sh	freemixd,freemix-cli	-	135	VJ-009	performance	check	quiet
 gpu_probe.sh	freemix-gpu-probe	libvulkan1,mesa-vulkan-drivers,vulkan-tools,glslang-tools,spirv-tools,vulkan-validationlayers	60	-	performance	check	vulkan
+web_room_bar.sh	freemixd,freemix-cli,freemix-web-probe	chromium	150	SW-004,RC-007	web	check	chromium

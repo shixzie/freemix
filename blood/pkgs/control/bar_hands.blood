@@ -1,0 +1,37 @@
+namespace freemix.control
+
+/// Who began or moved a T-bar last, while it is held. Only this run of the daemon knows it, and only for what was
+/// committed through it.
+@derive(Copy, Eq, Show)
+pub struct BarHand {
+    pub mix: u8
+    pub actor: Option<freemix.protocol.Actor>
+    /// It came from a page in a browser.
+    pub web: bool = false
+}
+
+priv fn held_bars(core: ControlCore) -> Vec<(u8, freemix.switcher.TBarState)> {
+    let out: Vec<(u8, freemix.switcher.TBarState)> = []
+    for mix in freemix.engine.authority_show_view(core.engine).switcher.mixes { if mix.t_bar is .Some(bar) { out.push((mix.number, bar)) } }
+    out
+}
+
+/// The same T-bar at the same place. Where its last picture began says nothing.
+priv fn bar_rests(a: freemix.switcher.TBarState, b: freemix.switcher.TBarState) -> bool {
+    a.kind == b.kind && a.from == b.from && a.to == b.to && a.position == b.position
+}
+
+/// Compares the T-bars with those before a commit, whatever command it was: also a shortcut, a script or an undo moves one.
+priv fn note_bars(mut core: ControlCore, before: Vec<(u8, freemix.switcher.TBarState)>, cmd: Submission) {
+    let now = held_bars(core)
+    core.bar_hands.retain { hand => now.any { row => row.0 == hand.mix } }
+    for (mix, bar) in now {
+        let rests = before.any { row => row.0 == mix && bar_rests(row.1, bar) }
+        if rests { continue }
+        core.bar_hands.retain { hand => hand.mix != mix }
+        core.bar_hands.push(BarHand { mix, actor: cmd.actor, web: cmd.web })
+    }
+}
+
+/// One for each T-bar that is held and whose last movement this daemon saw.
+pub fn ControlCore.bar_hands(core: ControlCore) -> Vec<BarHand> { core.bar_hands.clone() }

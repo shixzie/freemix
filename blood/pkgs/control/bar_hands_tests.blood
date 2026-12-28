@@ -1,0 +1,31 @@
+namespace freemix.control
+
+priv fn bh_at(basis_points: u16) -> freemix.protocol.CommandPayload {
+    let number = freemix.protocol.WireMixNumber { number: 1 }
+    .Bank { operation: .SecondaryMixSetTBarPosition { number, position: freemix.protocol.ManualTransitionPosition { basis_points } } }
+}
+
+test "t-bar: whoever moved a held one last is known by kind, until it is gone, and other commands change nothing" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        let number = freemix.protocol.WireMixNumber { number: 1 }
+        let person = acr_caller(.Person)
+        let agent = acr_caller(.Agent)
+        let page = freemix.ingress.CallerContext { web: true, ..person }
+        let surface = freemix.ingress.CallerContext { via: .Some(.Surface), ..person }
+        assert core.bar_hands().is_empty()
+        assert sc_issue(recovery_submit(mut core, person, pc_cmd("a", "a", .Bank { operation: .SecondaryMixStartTBar { number, kind: .Fade } }))?) == "accepted"
+        assert core.bar_hands() == [BarHand { mix: 1, actor: .Some(.Person) }].to_vec()
+        // Neither another command nor the same place again takes it out of their hands.
+        assert sc_issue(recovery_submit(mut core, agent, pc_cmd("b", "b", .SetFadeToBlack { active: true, duration_frames: 1 }))?) == "accepted"
+        assert sc_issue(recovery_submit(mut core, agent, pc_cmd("c", "c", bh_at(0)))?) == "accepted"
+        assert core.bar_hands() == [BarHand { mix: 1, actor: .Some(.Person) }].to_vec()
+        for (id, caller, place, hand) in [("d", agent, 1_000u16, BarHand { mix: 1, actor: .Some(.Agent) }), ("e", page, 2_000, BarHand { mix: 1, actor: .Some(.Person), web: true }),
+            ("f", surface, 3_000, BarHand { mix: 1, actor: .Some(.Automation(.Surface)) })] {
+            assert sc_issue(recovery_submit(mut core, caller, pc_cmd(id, id, bh_at(place)))?) == "accepted"
+            assert core.bar_hands() == [hand].to_vec()
+        }
+        assert sc_issue(recovery_submit(mut core, person, pc_cmd("g", "g", .Bank { operation: .SecondaryMixCancelTBar { number } }))?) == "accepted"
+        assert core.bar_hands().is_empty()
+    }
+}

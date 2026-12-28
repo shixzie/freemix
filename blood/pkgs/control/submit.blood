@@ -456,7 +456,7 @@ pub fn control_submit_at(
     }
     let intent = Submission {
         id: cmd.id.clone(), idempotency_key: cmd.idempotency_key.clone(),
-        expected_revision: cmd.expected_revision, deadline_ms: cmd.deadline_ms, origin: .Peer(cmd.payload.clone()), actor: submission_actor(caller, cmd),
+        expected_revision: cmd.expected_revision, deadline_ms: cmd.deadline_ms, origin: .Peer(cmd.payload.clone()), actor: submission_actor(caller, cmd), web: caller.web,
     }
     submit_sender_plan(mut core, caller, intent, plan, now_ms)?
 }
@@ -479,7 +479,7 @@ priv fn resume_script(mut core: ControlCore, caller: freemix.ingress.CallerConte
     let held = std.mem.replace(mut core.script_held, freemix.engine.ScriptHeld {})
     let intent = Submission {
         id: cmd.id.clone(), idempotency_key: cmd.idempotency_key.clone(),
-        expected_revision: cmd.expected_revision, deadline_ms: cmd.deadline_ms, origin: .Peer(cmd.payload.clone()), actor: submission_actor(caller, cmd),
+        expected_revision: cmd.expected_revision, deadline_ms: cmd.deadline_ms, origin: .Peer(cmd.payload.clone()), actor: submission_actor(caller, cmd), web: caller.web,
     }
     let out = run_script_resume(mut core, held, caller, cmd.id, script_recovery_request(operation),
         { mut c, remaining, plan =>
@@ -608,6 +608,7 @@ priv struct Submission {
     deadline_ms: Option<u64> = .None
     origin: Origin
     actor: Option<freemix.protocol.Actor> = .None
+    web: bool = false
 }
 
 /// None unless the key has this caller's own scope. A key of another form
@@ -864,6 +865,7 @@ priv fn publish_plan(mut core: ControlCore, cmd: Submission, plan: ControlComman
     let new_revision = acceptance.revision.value
     let scheduled_frame = scheduled_frame_of_outcomes(acceptance.result)
     let cause = trigger_cause(core, cmd, plan)
+    let bars = held_bars(core)
     // Commit staged draft in memory.
     let committed = try {
         freemix.engine.commit(mut core.engine, move draft.prepared)?
@@ -881,6 +883,7 @@ priv fn publish_plan(mut core: ControlCore, cmd: Submission, plan: ControlComman
     }
     if core.armed_beat.is_some() || plan.launch.is_some() { publish_beat(mut core, plan) }
     observe_program(mut core)
+    note_bars(mut core, bars, cmd)
     if !core.input_watch.is_off() {
         let payloads = committed.events.map { e => e.payload.clone() }
         observe_trigger_commit(mut core, cause, payloads)
