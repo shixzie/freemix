@@ -167,6 +167,12 @@ priv fn clock_link_greet(mut s: ClockLink, target: DeckTarget, now_ms: u64) need
     if !clock_link_write(s, "Bearer ${target.token}\n") || !clock_link_write(s, hello) { clock_link_lost(mut s, now_ms) }
 }
 
+/// Nobody knows the outcome of a command that has had no answer in its time.
+priv fn clock_link_expire(mut s: ClockLink, now_ms: u64) {
+    let late = if s.sent is .Some(sent) { now_ms >= sent.until_ms } else { false }
+    if late { clock_link_settle(mut s, .Unknown) }
+}
+
 /// Advances the session without waiting for answers. Call it every few
 /// milliseconds.
 priv fn clock_link_step(mut s: ClockLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
@@ -196,11 +202,9 @@ priv fn clock_link_step(mut s: ClockLink, target: DeckTarget, now_ms: u64) needs
         return clock_link_offline(mut s, "The server stopped responding.", "El servidor no responde.", now_ms)
     }
     if s.phase != .Live { return }
-    let late = if s.sent is .Some(sent) { now_ms >= sent.until_ms } else { false }
-    if late { clock_link_settle(mut s, .Unknown) }
-    if s.held.is_some() { clock_arm_step(mut s, now_ms) }
-    if s.phase != .Live { return }
-    if s.sent.is_some() { return }
+    clock_link_expire(mut s, now_ms)
+    clock_arm_step(mut s, now_ms)
+    if s.phase != .Live || s.sent.is_some() { return }
     if !s.wanted && now_ms.saturating_sub(s.hidden_at) >= CLOCK_LINK_HIDDEN_MS {
         clock_link_offline(mut s, "", "", now_ms)
         s.attempts = 0
