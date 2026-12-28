@@ -39,6 +39,7 @@ install the `.deb` file of Google Chrome from google.com/chrome. The snap can st
 No package holds `freemix-fx-host`, the helper for visual effects, so far. Built from the
 sources, it needs `libegl1` (Fedora: `mesa-libEGL`), and for FFGL plug-ins also `libglew2.2`
 (Fedora: `libGLEW`), which the package only suggests. ISF shaders do without the second.
+Debian forky and Ubuntu 26.10 have only `libglew2.3`, with which FFGL plug-ins do not work yet.
 
 ## Archive
 

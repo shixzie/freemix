@@ -8529,9 +8529,9 @@ msgctxt "cli.c2e7251dc6bb"
 msgid "the system library {a} cannot be loaded; FFGL plug-ins cannot be visual effects, ISF shaders can"
 msgstr "تعذّر تحميل مكتبة النظام {a}؛ لا يمكن استخدام إضافات FFGL مؤثراتٍ بصرية، أما تظليلات ISF فيمكن"
 
-msgctxt "cli.a4d95609d333"
-msgid "Install the system's package libglew2.2, on Fedora libGLEW."
-msgstr "ثبّت الحزمة libglew2.2 من حزم النظام، وفي Fedora الحزمة libGLEW."
+msgctxt "cli.710e5a52d7af"
+msgid "Install the system's package libglew2.2, on Fedora libGLEW. Debian forky and Ubuntu 26.10 have only libglew2.3, with which FFGL plug-ins do not work yet."
+msgstr "ثبّت الحزمة libglew2.2 من حزم النظام، وفي Fedora الحزمة libGLEW. لا يوجد في Debian forky وUbuntu 26.10 سوى libglew2.3، ولا تعمل معها إضافات FFGL بعد."
 
 msgctxt "cli.1466575bdb9d"
 msgid "the system library {a} cannot be loaded; there are no visual effects"

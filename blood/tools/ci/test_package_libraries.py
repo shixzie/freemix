@@ -1,4 +1,5 @@
 """Compare the libraries that programs open by name with the lists of the packages."""
+import functools
 import importlib.util
 import os
 from pathlib import Path
@@ -16,25 +17,63 @@ spec.loader.exec_module(package)
 
 # A name of Linux as a text of its own. Paths, macOS names and `.so` alone are something else.
 NAME = re.compile(r'"(lib[A-Za-z0-9_+.-]*\.so(?:\.[0-9]+)*)"')
-# It asks for a library that no machine has.
-FAKES = {"libvulkan-that-is-not-there.so.1": "freemix-gpu-probe"}
+# Names that open nothing: one that no machine has, and one that only tells the user what is missing.
+NOT_OPENED = {"libvulkan-that-is-not-there.so.1": "freemix-gpu-probe", "libpipewire-0.3.so.0": "io"}
+# Who can open a library while it runs, whatever way its name is written: the packages with the right to do it, and the
+# files that call the system or `freemix.dynlib`, with the names of Linux that they open. Whoever adds one here looks
+# where its names come from, and gives each a row in tools/package/libraries.tsv.
+PACKAGES = {"pkgs/av", "pkgs/devices", "pkgs/dynlib", "pkgs/gpu_worker", "pkgs/vulkan",
+            "apps/freemix-adapter-syphon", "apps/freemix-capture-node", "apps/freemix-fx-host", "apps/freemix-gpu-probe"}
+OPENERS = {
+    "pkgs/av/ffi.blood": {"libavcodec.so.61", "libavutil.so.59"},
+    "pkgs/dynlib/library.blood": set(),  # what its callers name
+    "pkgs/vulkan/device.blood": {"libvulkan.so.1", "libvulkan.so"},
+    "apps/freemix-fx-host/sys.blood": {"libEGL.so.1", "libGLEW.so.2.2", "libc.so.6"},  # and approved plug-ins by their path
+    "pkgs/devices/screenkit_mac.blood": set(),  # macOS frameworks, like the next two
+    "apps/freemix-adapter-syphon/sys.blood": set(),
+    "apps/freemix-capture-node/webkit_sys.blood": set(),
+}
+CALL = re.compile(r'"dlm?open"|\bdynlib\.load\(')
+RIGHT = re.compile(r'"dlm?open"|"freemix\.dynlib"')
+PARTS = ("pkgs", "apps", "vendor")
 
 
-def opened(root):
-    """Every such name in the code of pkgs/ and apps/, without comments and tests, with the files that have it."""
-    found = {}
-    for part in ("pkgs", "apps"):
+@functools.lru_cache(maxsize=1)
+def code(root):
+    """The path of every source file and its lines, without comments and tests."""
+    out = []
+    for part in PARTS:
         for path in sorted(Path(root, part).rglob("*.blood")):
             if path.name.endswith("_tests.blood"):
                 continue
-            tested = False
+            lines, tested = [], False
             for line in path.read_text(encoding="utf-8").splitlines():
                 tested = line != "}" if tested else line.startswith("test ")
-                if tested or line.lstrip().startswith("//"):
-                    continue
-                for name in NAME.findall(line.split(" // ")[0]):
-                    found.setdefault(name, []).append(str(path.relative_to(root)))
+                if not tested and not line.lstrip().startswith("//"):
+                    lines.append(line.split(" // ")[0])
+            out.append((str(path.relative_to(root)), "\n".join(lines)))
+    return out
+
+
+def opened(root):
+    """Every name of a library, with the files that have it."""
+    found = {}
+    for path, text in code(root):
+        for name in NAME.findall(text):
+            found.setdefault(name, []).append(path)
     return found
+
+
+def openers(root):
+    """The packages that may open a library, and the files that do."""
+    packages, files = set(), set()
+    for path, text in code(root):
+        if path.endswith("/package.blood"):
+            if RIGHT.search(text):
+                packages.add(str(Path(path).parent))
+        elif CALL.search(text):
+            files.add(path)
+    return packages, files
 
 
 class Libraries(unittest.TestCase):
@@ -42,13 +81,34 @@ class Libraries(unittest.TestCase):
         found = opened(package.ROOT)
         # An empty walk must not pass.
         self.assertIn("libGLEW.so.2.2", found)
-        self.assertIn("libpipewire-0.3.so.0", found)
-        for name, program in FAKES.items():
+        self.assertIn("libvulkan.so.1", found)
+        for name, program in NOT_OPENED.items():
             self.assertEqual({p.split("/")[1] for p in found.pop(name)}, {program})
         listed = [row[0] for row in package.rows("libraries.tsv", 4)]
         self.assertEqual(len(listed), len(set(listed)))
         self.assertEqual({n: found[n] for n in found if n not in listed}, {}, "add a row to tools/package/libraries.tsv")
         self.assertEqual([n for n in listed if n not in found], [], "tools/package/libraries.tsv names what nothing opens")
+
+    def test_who_opens_libraries_is_known(self):
+        packages, files = openers(package.ROOT)
+        self.assertEqual(packages, PACKAGES, "look where the names come from, then add it here")
+        self.assertEqual(files, set(OPENERS), "look where the names come from, then add it here with them")
+        listed = {row[0] for row in package.rows("libraries.tsv", 4)}
+        self.assertEqual(set().union(*OPENERS.values()), listed)
+
+    def test_an_unlisted_opener_is_found_however_it_writes_the_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for path, text in {
+                "pkgs/a/package.blood": 'Package {\n ffi: Ffi { symbols: ["dlopen"] }\n}\n',
+                "pkgs/a/a.blood": 'extern service S {\n fn o(n: u64) -> u64 = "dlopen";\n}\nlet x = S.o(at("nvEncodeAPI.so.1\\0"))\n',
+                "vendor/v/package.blood": 'Package {\n deps: [Dep { name: "freemix.dynlib" }]\n}\n',
+                "vendor/v/src/v.blood": 'let x = freemix.dynlib.load("/usr/lib/libx-${v}.so.1")?\n',
+                "apps/b/package.blood": "Package {\n}\n",
+                "apps/b/b.blood": '// "dlopen"\nlet x = files.load("a")\n',
+            }.items():
+                Path(tmp, path).parent.mkdir(parents=True, exist_ok=True)
+                Path(tmp, path).write_text(text, encoding="utf-8")
+            self.assertEqual(openers(tmp), ({"pkgs/a", "vendor/v"}, {"pkgs/a/a.blood", "vendor/v/src/v.blood"}))
 
     def test_a_new_name_is_found(self):
         with tempfile.TemporaryDirectory() as tmp:

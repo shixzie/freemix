@@ -11,6 +11,10 @@ pub const FX_GLEW: str = "libGLEW.so.2.2"
 /// What the helper says when one does not open.
 pub fn library_fault(name: str, reason: str) -> str { "cannot load ${name}: ${reason}" }
 
+/// What to install for one of them. Debian forky and Ubuntu 26.10 have GLEW 2.3 alone, which does not help: a plug-in and
+/// the helper have to share one GLEW.
+pub fn library_package(name: str) -> str { if name == FX_GLEW { "libglew2.2, on Fedora libGLEW" } else { "libegl1, on Fedora mesa-libEGL" } }
+
 /// The library that `why` is about, if it is one of these. The name is ours and no text of the helper's.
 pub fn faulty_library(why: str) -> Option<str> {
     for name in [FX_EGL, FX_GLEW] { if why.starts_with("cannot load ${name}: ") { return .Some(name.clone()) } }

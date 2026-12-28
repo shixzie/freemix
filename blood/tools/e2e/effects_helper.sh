@@ -53,6 +53,11 @@ printf '%s\n' "$output"
 test "$result" = 0
 printf '%s\n' "$output" | grep -Fxq 'PASS ISF GL: 3 x 8x4 RGBA8, line 8 diagnostic, original program retained'
 
+if printf '%s\n' "$libraries" | grep -Fxq 'libGLEW.so.2.2 missing'; then
+    echo "NEEDS libglew2.2 (Fedora: libGLEW), for the FFGL plug-ins of the rest"
+    exit 77
+fi
+
 # No installed plug-ins or SDK. The fixture uses just FFGL's public ABI.
 selected=$(mktemp -d "$FM_WORK/effects.XXXXXXXX")
 selected=$(cd "$selected" && pwd -P)

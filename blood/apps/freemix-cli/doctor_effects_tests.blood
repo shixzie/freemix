@@ -5,7 +5,7 @@ test "install: a library that visual effects lack is named with the package that
     assert whole.len() == 1 && whole[0].word == "ok" && whole[0].text.ends_with(": libEGL.so.1, libGLEW.so.2.2")
     let glew = doctor_effect_libraries(said(0, "libEGL.so.1 ok\nlibGLEW.so.2.2 missing\n"))
     assert glew.len() == 1 && glew[0].word == "missing" && glew[0].state == .Warning
-    assert glew[0].text.contains("libGLEW.so.2.2") && glew[0].text.contains("ISF shaders can") && glew[0].fix.contains("libglew2.2")
+    assert glew[0].text.contains("libGLEW.so.2.2") && glew[0].text.contains("ISF shaders can") && glew[0].fix.contains("libglew2.2") && glew[0].fix.contains("only libglew2.3")
     let both = doctor_effect_libraries(said(0, "libEGL.so.1 missing\nlibGLEW.so.2.2 missing\n"))
     assert both.len() == 2 && both[0].fix.contains("libegl1") && both[1].fix.contains("libglew2.2")
     // A helper from before this question prints its usage and ends with 2.

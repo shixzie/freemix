@@ -1,10 +1,11 @@
 namespace freemix.live_effects
 
 test "live effects: a missing library of the system is named, and only one of those that the helper needs" {
-    for name in [freemix.effects.FX_EGL, freemix.effects.FX_GLEW] {
+    let cases: Vec<(str, str)> = [(freemix.effects.FX_EGL, "libegl1, on Fedora mesa-libEGL"), (freemix.effects.FX_GLEW, "libglew2.2, on Fedora libGLEW")]
+    for (name, package) in cases {
         // The system's reason may hold paths and the word OpenGL. None of it goes on.
         let why = freemix.effects.library_fault(name, "NotOpened { reason: /usr/lib/x: no OpenGL approved FFGL }")
-        assert refusal(why) == "The system library ${name} cannot be loaded; freemix-cli doctor says what to install"
+        assert refusal(why) == "The system library ${name} cannot be loaded; install ${package}"
     }
     // The old sentence stays where it is true.
     assert refusal("no OpenGL 4.1: eglCreateContext") == "Required OpenGL features are unavailable"

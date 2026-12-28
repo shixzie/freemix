@@ -104,7 +104,9 @@ The current helper uses Linux OpenGL and 8-bit native media. Use an
 operator-selected folder and inspect it with the FX probe before granting
 a file. The [helper test](tools/e2e/effects_helper.sh) shows the scan
 arguments and an image grant. The scan tries each file in a separate
-time-limited process.
+time-limited process. Every effect needs the system's `libEGL.so.1`, and
+FFGL plug-ins also `libGLEW.so.2.2`; [INSTALL.md](tools/package/INSTALL.md)
+names their packages.
 
 Use a private directory outside the project. The grant below binds one
 file to scene 45, layer 1 showing input 52. Replace the example paths and

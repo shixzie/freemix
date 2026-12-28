@@ -12,7 +12,7 @@ priv fn doctor_effect_libraries(said: DoctorSaid) -> Vec<DoctorRow> {
         if words[1] == "ok" { fine.push(if fine.is_empty() { name } else { ", ${name}" }) }
         else if words[1] == "missing" && name.contains("GLEW") {
             rows.push(DoctorRow { id: id.clone(), state: .Warning, word: "missing", text: "the system library ${name} cannot be loaded; FFGL plug-ins cannot be visual effects, ISF shaders can",
-                fix: "Install the system's package libglew2.2, on Fedora libGLEW." })
+                fix: "Install the system's package libglew2.2, on Fedora libGLEW. Debian forky and Ubuntu 26.10 have only libglew2.3, with which FFGL plug-ins do not work yet." })
         } else if words[1] == "missing" {
             rows.push(DoctorRow { id: id.clone(), state: .Warning, word: "missing", text: "the system library ${name} cannot be loaded; there are no visual effects",
                 fix: "Install the system's package libegl1, on Fedora mesa-libEGL." })
