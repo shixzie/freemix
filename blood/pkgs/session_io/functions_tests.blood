@@ -70,7 +70,7 @@ priv layer WaitingShow: freemix.ingress.Authority needs { freemix.ingress.Author
     ..
 }
 
-test "keymap: a function is refused as a whole while commands before it wait for the disk" {
+test "keymap: a function that never gets its turn is refused as a whole when its time is over" {
     let config = Config { ports: Ports { control: .Some(0) } }
     provide { std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
         freemix.server.SessionServer.Memory, freemix.server.NoMediaHost } {
@@ -85,7 +85,8 @@ test "keymap: a function is refused as a whole while commands before it wait for
                 assert collect(operator, 1, 2)?.len() == 2
                 let before = freemix.ingress.Authority.snapshot()?.revision
                 send_text(operator, ask_functions("k1", ["Cut"].to_vec())?)?
-                assert result_of(operator, 2)? is .Some(.Rejected { message, .. }) && message.contains("journal_busy")
+                assert result_of(operator, 2)?.is_none()
+                assert result_of(operator, 2 + PARK_MS)? is .Some(.Rejected { code: "rejected", message, .. }) && message.contains("journal_busy")
                 assert freemix.ingress.Authority.snapshot()?.revision == before
             }
         }

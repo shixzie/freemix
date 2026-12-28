@@ -67,12 +67,12 @@ priv enum FunctionStart {
 
 priv fn busy_text() -> str { freemix.api.api_error_from_authority(.Busy).message() }
 
-/// `seen` is the show that the client's line was read with, good for as long as nothing waits.
+/// `seen` is the show that the client's line was read with, good for as long as nothing waits. Its patience began at `since`.
 priv fn start_function(caller: freemix.ingress.CallerContext, also: Option<freemix.ingress.CallerContext>, move seen: ShowSeen,
-    call: freemix.api.VmixCall, bytes: u64, mut desk: VmixDesk, mut sequence: u64, now: u64) -> FunctionStart needs { freemix.api.VmixHost } {
+    call: freemix.api.VmixCall, bytes: u64, mut desk: VmixDesk, mut sequence: u64, now: u64, since: u64) -> FunctionStart needs { freemix.api.VmixHost } {
     // Whoever has a place got here first, and this one would wait as well.
     if call.op.reads_show() && (desk.parked >= PARK_PLACES || desk.parked_bytes + bytes > PARK_BYTES) { return .Done(.Err(busy_text())) }
-    let parked = ParkedFunction { caller, also, call: call.clone(), since: now, bytes, mark: freemix.ingress.Authority.waiting() }
+    let parked = ParkedFunction { caller, also, call: call.clone(), since, bytes, mark: freemix.ingress.Authority.waiting() }
     if call.op.reads_show() && desk.parked > 0 {
         // Those that wait go on first, also if the disk has just finished: they may still have something to do here.
         if parked.mark is .None { parked.mark = .Some(freemix.ingress.ShowMark { commands: 0, appends: 0 }) }
@@ -198,7 +198,7 @@ fn ParkedFunction.words(parked: ParkedFunction, error: freemix.api.ApiError) -> 
 
 /// Goes on with those that wait: first with those that have sent their commands, then with the one that has waited
 /// longest. A function that was not begun is not begun any more when its client has hung up, and its place is free.
-priv fn turn_parked(mut s: LoopState, now: u64) needs { std.sys.Net, freemix.api.VmixHost } {
+priv fn turn_parked(mut s: LoopState, now: u64) needs { std.sys.Net, freemix.server.SessionServer, freemix.api.VmixHost } {
     s.vmix.parked = 0
     s.vmix.parked_bytes = 0
     let sent = turn_unheard(mut s.vmix, mut s.sequence, now)
@@ -215,9 +215,26 @@ priv fn turn_parked(mut s: LoopState, now: u64) needs { std.sys.Net, freemix.api
         }
         order.push((phase, since, i))
     }
+    // The presses of console keys come behind the connections in `order`.
+    let peers = s.peers.len()
+    let presses = std.mem.replace(mut s.vmix.presses, [])
+    for i in 0..presses.len() {
+        if press_wanted(presses[i]) {
+            order.push((if presses[i].sent() { 0u64 } else { 1u64 }, presses[i].since, peers + i))
+            continue
+        }
+        if presses[i].parked.take() is .Some(function) { leave_function(mut s.vmix, move function) }
+        presses[i].done = true
+    }
     // Those that came together keep the order of their connections.
     order.sort_by_key { row => row }
     for (_, _, i) in order {
+        if i >= peers {
+            if press_before(presses, i - peers) {
+                presses[i - peers].keep_place(mut s.vmix)
+            } else if presses[i - peers].turn(mut s.vmix, mut s.sequence, now, sent) { sent = true }
+            continue
+        }
         let .Some(taken) = s.peers[i].parked.take() else { continue }
         let parked = move taken
         // What an older one has just sent belongs to the show that this one looks at.
@@ -235,10 +252,14 @@ priv fn turn_parked(mut s: LoopState, now: u64) needs { std.sys.Net, freemix.api
             }
         }
     }
+    presses.retain { press => !press.done }
+    s.vmix.presses = move presses
 }
 
-/// The daemon ends. Everybody who still waits is told what is known by now, and nothing begins any more.
+/// The daemon ends. Every vMix client who still waits is told what is known by now, and nothing begins any more. A console
+/// loses its session and says itself that the press is not confirmed.
 priv fn end_parked(mut s: LoopState) needs { std.sys.Net, freemix.api.VmixHost } {
+    s.vmix.presses = []
     for i in 0..s.peers.len() {
         let .Some(function) = s.peers[i].parked.take() else { continue }
         let left = move function

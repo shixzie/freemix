@@ -6,45 +6,184 @@ namespace freemix.session_io
 /// Longest answer about one function, before the name of it.
 priv const FUNCTION_WHY_BYTES: u64 = 240
 
-/// Runs what `SessionServer` admitted for this session and answers it.
+/// A press of a key. Its functions go one after the other, each on what the one before it left, and the session has one
+/// answer to all of them. On a slow disk the press waits here like a vMix client (park.blood), while its session is read
+/// on: its heartbeats must not stop, and its next press waits behind this one.
+priv struct KeyPress {
+    session: u64
+    id: str
+    caller: freemix.ingress.CallerContext
+    functions: Vec<str>
+    /// The bound of `PARK_MS` is for the whole press.
+    since: u64
+    /// So many of the functions have begun.
+    begun: u64 = 0
+    /// The code and the sentence of what went wrong.
+    failed: Option<(str, str)> = .None
+    /// The function that waits now.
+    parked: Option<ParkedFunction> = .None
+    /// The session has its answer, or has gone.
+    done: bool = false
+}
+
+/// The session is told that this may still be carried out.
+priv const UNKNOWN_CODE: str = "outcome_unknown"
+
+/// Runs what `SessionServer` admitted for this session. The answer comes when it is known.
 priv fn session_functions(session: u64, id: str, functions: Vec<str>, mut desk: VmixDesk, mut sequence: u64, now: u64)
     needs { freemix.server.SessionServer, freemix.api.VmixHost } {
     let .Some(info) = freemix.server.SessionServer.session_info(session) else { return }
     let .Some(caller) = info.caller else { return }
     desk.keyed = true
-    let failed: Option<(str, str)> = .None
-    for text in functions {
-        match run_function(caller, text, mut desk, mut sequence, now) {
-            .Ok(_) => {}
-            .Err(why) => if failed is .None { failed = .Some(why) }
+    let press = KeyPress { session, id: id.clone(), caller, functions: functions.clone(), since: now }
+    if desk.presses.any({ row => row.session == session }) {
+        if desk.parked >= PARK_PLACES || desk.parked_bytes + press.bytes() > PARK_BYTES {
+            press.fail_with("rejected", function_why(function_name(functions[0]), busy_text()))
+            press.answer(now)
+            return
         }
+        press.keep_place(mut desk)
+        desk.presses.push(move press)
+        return
     }
-    let revision = match (try freemix.ingress.Authority.snapshot()) { .Ok(s) => s.revision, .Err(_) => info.current_revision }
-    let result = match failed {
-        .None => freemix.protocol.CommandResult.Accepted { id: id.clone(), revision, scheduled_frame: .None },
-        .Some(why) => freemix.server.rejected_command_result(id, why.0, why.1, revision, false, .None),
-    }
-    let _ = freemix.server.SessionServer.enqueue_command_result(session, result, now)
+    press.go_on(mut desk, mut sequence, now)
+    if !press.done { desk.presses.push(move press) }
 }
 
-/// The code and the sentence of a refusal.
-priv fn run_function(caller: freemix.ingress.CallerContext, text: str, mut desk: VmixDesk, mut sequence: u64, now: u64) -> Result<(), (str, str)>
-    needs { freemix.api.VmixHost } {
+fn KeyPress.bytes(press: KeyPress) -> u64 {
+    let sum: u64 = 0
+    for text in press.functions { sum += text.len() }
+    sum
+}
+
+/// For a press that waits behind another one of its session.
+fn KeyPress.keep_place(press: KeyPress, mut desk: VmixDesk) {
+    desk.parked += 1
+    desk.parked_bytes += press.bytes()
+}
+
+/// Whether the function that waits has sent its commands.
+fn KeyPress.sent(press: KeyPress) -> bool {
+    match press.parked {
+        .Some(function) => function.row.is_some(),
+        .None => false,
+    }
+}
+
+/// Begins the functions that are left, as far as they go now, and answers when none is.
+fn KeyPress.go_on(mut press: KeyPress, mut desk: VmixDesk, mut sequence: u64, now: u64)
+    needs { freemix.server.SessionServer, freemix.api.VmixHost } {
+    while press.begun < press.functions.len() {
+        let text = press.functions[press.begun].clone()
+        if now.saturating_sub(press.since) >= PARK_MS {
+            press.leave_rest(text)
+            break
+        }
+        press.begun += 1
+        match key_function(press.caller, text, mut desk, mut sequence, now, press.since) {
+            .Ok(.Done(outcome)) => press.ended(text, outcome),
+            .Ok(.Parked(function)) => {
+                press.parked = .Some(function)
+                return
+            }
+            .Err(why) => press.fail_with(why.0, why.1),
+        }
+    }
+    press.answer(now)
+    press.done = true
+}
+
+/// Goes on with a press that waits. `fresh`: another one has just sent something, which belongs to the show that this one
+/// looks at. Answers whether this one has.
+fn KeyPress.turn(mut press: KeyPress, mut desk: VmixDesk, mut sequence: u64, now: u64, fresh: bool) -> bool
+    needs { freemix.server.SessionServer, freemix.api.VmixHost } {
+    let .Some(taken) = press.parked.take() else {
+        press.go_on(mut desk, mut sequence, now)
+        return press.sent()
+    }
+    let parked = move taken
+    if fresh && parked.row.is_none() { parked.mark = freemix.ingress.Authority.waiting() }
+    let (begins, role) = (parked.row.is_none(), parked.second)
+    let told = parked.turn(.None, mut desk, mut sequence, now)
+    if told is .Some(outcome) {
+        let text = press.functions[press.begun - 1].clone()
+        press.ended(text, outcome)
+        leave_function(mut desk, move parked)
+        press.go_on(mut desk, mut sequence, now)
+        return press.sent()
+    }
+    let sent = parked.row.is_some() && (begins || parked.second != role)
+    take_place(mut desk, parked)
+    press.parked = .Some(move parked)
+    sent
+}
+
+fn KeyPress.ended(mut press: KeyPress, text: str, outcome: Result<(), str>) {
+    let .Err(why) = outcome else { return }
+    let unknown = why.starts_with("outcome unknown") || why.starts_with(UNKNOWN_CODE)
+    press.fail_with(if unknown { UNKNOWN_CODE } else { "rejected" }, function_why(function_name(text), why))
+}
+
+/// The first failure is told, unless a later function may still be carried out: that one matters more.
+fn KeyPress.fail_with(mut press: KeyPress, code: str, why: str) {
+    if press.failed is .Some(first) && (first.0 == UNKNOWN_CODE || code != UNKNOWN_CODE) { return }
+    press.failed = .Some((code.clone(), why.clone()))
+}
+
+/// The time is over: `next` and those after it are not begun, and the answer says so.
+fn KeyPress.leave_rest(mut press: KeyPress, next: str) {
+    let left = press.functions.len() - press.begun
+    let said: (str, str) = match press.failed {
+        .Some(first) => (first.0.clone(), "${first.1}; functions after it that were not sent: ${left}"),
+        .None => ("rejected", function_why(function_name(next), busy_text())),
+    }
+    press.failed = .Some(said)
+}
+
+fn KeyPress.answer(press: KeyPress, now: u64) needs { freemix.server.SessionServer, freemix.api.VmixHost } {
+    let revision = match (try freemix.ingress.Authority.snapshot()) {
+        .Ok(show) => show.revision,
+        .Err(_) => match freemix.server.SessionServer.session_info(press.session) { .Some(info) => info.current_revision, .None => 0u64 },
+    }
+    let result = match press.failed {
+        .None => freemix.protocol.CommandResult.Accepted { id: press.id.clone(), revision, scheduled_frame: .None },
+        .Some(why) => freemix.server.rejected_command_result(press.id, why.0, why.1, revision, false, .None),
+    }
+    let _ = freemix.server.SessionServer.enqueue_command_result(press.session, result, now)
+}
+
+/// Whether an earlier press of the same session is not answered yet.
+priv fn press_before(presses: [KeyPress], at: u64) -> bool {
+    for i in 0..at { if !presses[i].done && presses[i].session == presses[at].session { return true } }
+    false
+}
+
+/// Whether anybody is there for the answer.
+priv fn press_wanted(press: KeyPress) -> bool needs { freemix.server.SessionServer } {
+    match freemix.server.SessionServer.session_info(press.session) {
+        .Some(info) => info.caller.is_some() && info.state.accepts_commands(),
+        .None => false,
+    }
+}
+
+priv fn function_name(text: str) -> str {
     let at = std.text.find(text, " ") ?? text.len()
-    let name = text[0..at].clone()
-    let query = if at < text.len() { text[at + 1..text.len()].clone() } else { "" }
+    text[0..at].clone()
+}
+
+/// Begins one function on the show as it is now. Else the code and the sentence of the refusal.
+priv fn key_function(caller: freemix.ingress.CallerContext, text: str, mut desk: VmixDesk, mut sequence: u64, now: u64, since: u64)
+    -> Result<FunctionStart, (str, str)> needs { freemix.api.VmixHost } {
+    let name = function_name(text)
+    let query = if name.len() < text.len() { text[name.len() + 1..text.len()].clone() } else { "" }
     let call = match (try freemix.api.vmix_translate_function(name, query)) {
         .Ok(.Call(call)) => call.clone(),
         .Ok(.Unsupported(report)) => return .Err(("unsupported", function_why(name, report.reason))),
         .Err(_) => return .Err(("invalid_argument", function_why(name, "FreeMix does not know this function, or its parameters are damaged"))),
     }
-    // Each sees what the one before it did.
     let .Ok(snapshot) = (try freemix.ingress.Authority.snapshot()) else { return .Err(("unavailable", function_why(name, "the show cannot be read"))) }
     let state = desk_state(mut desk, caller, snapshot)
-    match execute_function(caller, snapshot, state, call, mut desk, mut sequence, now) {
-        .Ok(_) => .Ok(()),
-        .Err(why) => .Err(("rejected", function_why(name, why))),
-    }
+    .Ok(start_function(caller, .None, ShowSeen { snapshot: move snapshot, state: move state }, call, text.len(), mut desk, mut sequence, now, since))
 }
 
 /// `why` can repeat a value of the key, so it is cut, at a whole character.
