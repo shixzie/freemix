@@ -160,6 +160,12 @@ reach a device or a window is refused. Two rules follow in `freemixd`:
 
 A Linux package holds 11 of these and a macOS app 7; `programs.tsv` has the list.
 
+Linux on x86-64 and on arm64 differ in a few numbers of the kernel: some flags of `open`, the
+numbers of the system calls, `struct stat` and the size of a memory page. The code selects
+them by the processor that it runs on (`std.os.o_nofollow`, `std.os.host_cpu`), or reads a
+source that has no such difference. The packages are built for x86-64 only; Linux arm64 is
+still untested as a release target.
+
 ### 3.2 Processes of a show
 
 `freemixd` starts other programs and talks to them through pipes: FFmpeg and ffprobe to
