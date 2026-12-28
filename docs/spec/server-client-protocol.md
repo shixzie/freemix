@@ -5607,7 +5607,11 @@ implementation). Each part adds its sentence here when it lands.
   `silent` and `disk_lost` of the takes before this one.
   Program format tokens `ffv1-422`, `dnxhr-hq` and
   `mpeg2-422` request 8-bit 4:2:2 video and 24-bit PCM in Matroska. The
-  MPEG-2 profile uses independent progressive pictures.
+  MPEG-2 profile uses independent progressive pictures. `prores-lt`,
+  `prores`, `prores-hq` and `dnxhr-hqx` request 10-bit 4:2:2 and 24-bit PCM
+  in QuickTime MOV (`container` is `mov`), which `dnxhr-hq` also accepts.
+  Optional `mix_depth` is the depth of the mix when it is below the `depth`
+  of the file.
 - A `graphics` MIDI surface button uses the fixed target
   `visual.SCENE.LAYER.KEY.INDEX.MILLIONTHS`. Only a native Admin session
   may assign that device role or bind such a target through SurfaceDesk.

@@ -198,9 +198,9 @@ priv fn output_path(path: str, cwd: str) -> str fails { MediaError } {
 }
 
 priv fn file_target(path: str, wav: bool, n: u64) -> freemix.live_sink.SinkTarget fails { MediaError } {
-    let container: freemix.live_sink.SinkContainer = if path.ends_with(".mkv") { .Mkv }
-        else if path.ends_with(".mp4") { .Mp4 }
-        else { fail MediaError { message: "recording path must end in .mp4 or .mkv" } }
+    let .Some(container) = freemix.live_sink.sink_container(path) else {
+        fail MediaError { message: "recording path must end in .mp4, .mkv or .mov" }
+    }
     let stem = path[0..path.len() - 4].clone()
     let ext = path[path.len() - 4..].clone()
     if n > 1 {
@@ -272,7 +272,7 @@ priv fn prepare_recorder(
     let spec = sink_spec(p, config, target, video ?? 6000, audio ?? 160)
     // Whole fragments survive a crash, and each begins with a keyframe.
     spec.keyframe_s = (config.record_keyframe_seconds ?? freemix.daemon_arguments.RECORD_KEYFRAME_SECONDS).to_u64()
-    if target is .File { container: .Mp4, .. } {
+    if target is .File { container, .. } && container.managed() {
         spec.recording = .Some(freemix.live_sink.RecordPlan {
             fallback: recording_fallback(config, cwd), minimum_free: SPACE_FLOOR,
         })

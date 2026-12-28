@@ -358,7 +358,8 @@ dist/freemixd serve studio.freemix --native-media --port 19090 \
 
 For all-intra MPEG-2 use `mpeg2-422` in either slot. All three
 profiles use software encoding, limited-range BT.709 at 8-bit
-4:2:2 and 24-bit stereo PCM. Check CPU load and free space at your show
+4:2:2 and 24-bit stereo PCM. For ProRes or 10-bit DNxHR name a `.mov`
+file and choose `prores-lt`, `prores`, `prores-hq` or `dnxhr-hqx`. Check CPU load and free space at your show
 size before using both slots. See [recording formats and recovery limits](apps/freemixd/VIDEO.md#recording-for-editing)
 and [offline MOV and WebM export](OFFLINE_EXPORT.md).
 

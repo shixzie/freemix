@@ -33,6 +33,12 @@ priv fn cut_line(who: str, take: u64, failure: freemix.protocol.OutputFailure, g
     "FREEMIXD_${who}\ttake=${take}\treason=${failure.token()}\tmissing_frames=${gone}\tgoes_on=${goes_on}\twords=${words}"
 }
 
+/// The recording goes on with a small pipe, but a busy machine then makes its encoder wait more often.
+priv fn note_pipe(mut d: Destination, st: freemix.live_sink.SinkStatus) {
+    if st.pipe_bytes == 0 || st.pipe_bytes >= st.pipe_wanted { return }
+    d.news.push("FREEMIXD_RECORDER_PIPE\tv=1\tslot=${d.status.id}\tbytes=${st.pipe_bytes}\twanted=${st.pipe_wanted}\twords=the system allows the encoder only a small pipe; see fs.pipe-max-size and fs.pipe-user-pages-soft")
+}
+
 /// Counts what a file that failed was given and does not have, and says it once.
 priv fn note_cut(mut d: Destination, st: freemix.live_sink.SinkStatus, take: u64, reason: freemix.live_sink.SinkFailure) {
     // Its writer still works on the rest, which is reported by itself.

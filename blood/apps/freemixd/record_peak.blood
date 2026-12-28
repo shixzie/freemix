@@ -67,7 +67,7 @@ priv fn reap_written(mut d: Destination, handle: freemix.live_sink.SinkHandle, f
 /// `outputs` are the paths of the finished file, or none if it failed.
 priv fn settle_peak_file(mut d: Destination, handle: freemix.live_sink.SinkHandle, outputs: [str]) {
     let picture = ""
-    for path in outputs { if path.ends_with(".mp4") || path.ends_with(".mkv") { picture = path.clone() } }
+    for path in outputs { if freemix.live_sink.sink_container(path).is_some() { picture = path.clone() } }
     for file in mut d.written { if file.handle == handle { file.path = picture.clone() } }
     if picture.is_empty() { d.written.retain { file => file.handle != handle } }
 }
