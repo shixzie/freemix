@@ -8,6 +8,14 @@ pub struct RenderOptions {
     /// Playback restarts the animation at Off while scene time keeps advancing.
     /// Single-time callers sample the animation at time_ms as before.
     pub phase_elapsed_ms: Option<u64> = .None
+    /// What the two times above leave over of a millisecond.
+    pub parts: TitleParts = TitleParts {}
+}
+
+/// Where the animation has the element at `index` of `scene.elements`.
+fn RenderOptions.pose(o: RenderOptions, scene: TitleScene, index: u64) -> ElementPose {
+    let part = if o.phase_elapsed_ms.is_some() { o.parts.phase } else { o.parts.scene }
+    sample_pose(scene.animation, scene.elements[index].id, index, o.phase_elapsed_ms ?? o.time_ms, o.phase, part)
 }
 
 pub fn RenderOptions.at(time_ms: u64, phase: AnimationPhase) -> RenderOptions {
@@ -428,10 +436,10 @@ fn PlacedGlyph.key(g: PlacedGlyph) -> u64 { g.face * 0x200000 + g.glyph }
 
 // A crawl clips horizontally. Measure its cycle at the painted size,
 // including any reduction to fit the height.
-priv fn ticker_origin(ticker: Option<(TickerSpec, u64)>, clip: DrawRect, shaped: ShapedText, pixels: [GlyphPixels]) -> Option<i64> {
-    let .Some((spec, time_ms)) = ticker else { return .None }
+priv fn ticker_origin(ticker: Option<(TickerSpec, u64, MsPart)>, clip: DrawRect, shaped: ShapedText, pixels: [GlyphPixels]) -> Option<i64> {
+    let .Some((spec, time_ms, part)) = ticker else { return .None }
     let width = std.num.min(shaped_width(shaped, pixels), 4_294_967_295).to_u32()
-    .Some(evaluate_ticker_position(spec, time_ms, clip.width, width))
+    .Some(evaluate_ticker_position(spec, time_ms, clip.width, width, part))
 }
 
 fn draw_text_in_rect(
@@ -446,7 +454,7 @@ fn draw_text_in_rect(
     style: TextStyle,
     color: Color,
     opacity: f64,
-    ticker: Option<(TickerSpec, u64)>,
+    ticker: Option<(TickerSpec, u64, MsPart)>,
 ) -> u64 {
     if clip.width == 0 || clip.height == 0 { return 0 }
     if style.background is .Some(background) {
@@ -839,7 +847,7 @@ fn render_element(
             }
             let _ = draw_text_in_rect(
                 mut pixels, canvas_w, canvas_h, assets, mut notes, element.id, rect, text, style, base_color, opacity,
-                .Some((spec, options.time_ms)),
+                .Some((spec, options.time_ms, options.parts.scene)),
             )
             return
         }

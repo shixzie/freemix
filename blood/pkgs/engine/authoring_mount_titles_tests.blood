@@ -53,7 +53,7 @@ test "authoring title: an edit on the air keeps the playhead, and undo and redo 
     for command in [amt_type(1, "Ana"), amt_type(2, "Chair"), EngineCommand.TitleTake { input: input6(), channel: 1 }] {
         show = ok(show, command).show
     }
-    show.titles[0].runtime.advance(100)
+    show.titles[0].runtime.advance_frames(100, TITLE_TEST_MS)
     let first = saved_title_design(show, input6())
     let time = tde_title(show).runtime.playback.scene_time_ms
     let out = ok(show, amt_put(amt_next()?))
