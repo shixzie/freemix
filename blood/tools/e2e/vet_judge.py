@@ -29,6 +29,25 @@ def tree(folder):
     return {k: v for k, v in out.items() if k != ".writer.lock"}
 
 
+def saved(show):
+    """The files of a running show that change only with an edit or a script. Beside them the daemon writes the position of the
+    show into journal/journal_progress once a second, through a file with a name of its own."""
+    lasting = ("journal.log", "script_runs", "script_log.1.jsonl", "script_log.jsonl")
+    out = {}
+    for at, _, names in os.walk(show):
+        for name in names:
+            path = os.path.relpath(os.path.join(at, name), show)
+            if path == ".writer.lock" or (path.startswith("journal/") and name not in lasting): continue
+            try:
+                with open(os.path.join(at, name), "rb") as f: out[path] = hashlib.sha256(f.read()).hexdigest()
+            # Some other file's copy that was just put in place.
+            except FileNotFoundError: pass
+    return out
+
+
+def differ(a, b): return sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
+
+
 class Daemon:
     def __init__(self, bundle, mark=MARK, media=True, more=(), env_more={}):
         self.log = bundle + ".log"
@@ -483,7 +502,7 @@ def commands():
     accepted("a new title", c.ask(create(41, "First"), now()))
     accepted("a title edit", c.ask(edit(41, rename("Second")), now()))
     text = "%s-trap" % MARK
-    base, before, was = now(), tree(show), counts(d)
+    base, before, was = now(), saved(show), counts(d)
     key = "again-" + secrets.token_hex(4)
     refused("a title edit", c.ask(edit(41, rename(text)), base, key))
     refused("the same edit under the same key", c.ask(edit(41, rename(text)), base, key))
@@ -495,7 +514,8 @@ def commands():
     piece = {"sha256": hashlib.sha256(sent).hexdigest(), "bytes": len(sent)}
     c.request("TitleDesignRequest", {"query": {"input": 41, "part": "Overview", "offset": 0}, "piece": dict(piece, offset=0, data=base64.b64encode(sent).decode())})
     refused("a title edit in pieces", c.ask({"TitleDesign": {"operation": {"EditSent": dict(piece, input=41)}}}, base))
-    check(now() == base and tree(show) == before, "refused title edits leave the show, its journal and its files as they were")
+    after = saved(show)
+    check(now() == base and after == before, "refused title edits leave the show, its journal and its files as they were: revision %s then %s, changed %s" % (base, now(), differ(before, after)))
 
     options = {"auto_next": True, "auto_first": False, "loop_list": False, "shuffle_seed": None, "transition": {"kind": "Cut", "duration_frames": 1}}
     accepted("an input", c.ask({"Inputs": {"operation": {"Create": {"input": 40, "name": "Clips", "source": {"Media": {"uri": "asset://first.mp4"}}}}}}, now()))
@@ -514,29 +534,31 @@ def commands():
     check(answer[0] == "no" and SAID in answer[2] and now() == base, "a LUT: refused with the message: %s" % (answer,))
     accepted("a LUT", c.ask(lut("Good", "good.cube"), base))
 
-    before = tree(show)
+    before = saved(show)
     answer = json.dumps(send_module(c, module(text)))
-    check(SAID in answer and tree(show) == before, "a module: refused with the message, and no file is left: %s" % answer[:300])
+    after = saved(show)
+    check(SAID in answer and after == before, "a module: refused with the message, and no file is left: %s %s" % (differ(before, after), answer[:300]))
     answer = json.dumps(send_module(c, module("fine")))
     check('"problem": null' in answer and '"source": "' in answer, "a module: taken: %s" % answer[:300])
 
     script = lambda n, source: {"SetScript": {"script": n, "spec": {"name": "S%d" % n, "source": source}, "position": None}}
     refused("a script", c.ask(script(7, "# %s\ncut\n" % text), now()))
     accepted("a script", c.ask(script(7, "cut\n"), now()))
-    # A module that came in as an ordinary file and is first read when a script names it.
-    for name, good in (("fresh", True), (text, False)):
+    # A module that somebody puts into the folder while the show runs. No child had it when the show was opened, so the daemon
+    # does not read it. It has to be sent, or the show opened again: see below.
+    beside, script_of = {}, lambda digest, data: "# freemix-wasm 1 sha256=%s bytes=%d\nneeds none\nstop\n" % (digest, len(data))
+    for name in ("fresh", text):
         data = module(name)
         digest = hashlib.sha256(data).hexdigest()
         place = show + "/assets/" + digest[:2]
         os.makedirs(place, exist_ok=True)
         with open(place + "/" + digest, "wb") as f: f.write(data)
-        source = "# freemix-wasm 1 sha256=%s bytes=%d\nneeds none\nstop\n" % (digest, len(data))
-        answer = c.ask(script(8, source), now())
-        if good: accepted("a script with a harmless module on the disk", answer)
-        else:
-            refused("a script with a trapping module on the disk", answer)
-            # The word traps the reader of any file that is packed at a start. A real start reads only modules that a script names.
-            os.remove(place + "/" + digest)
+        beside[name] = (place + "/" + digest, script_of(digest, data))
+        answer = c.ask(script(8, beside[name][1]), now())
+        check(answer[0] == "no" and answer[1] == "not_found" and "send the module first" in answer[2], "a module put beside a running show is not read: %s" % (answer,))
+        check(d.child.poll() is None and SAID not in str(answer), "a module put beside a running show: nobody tried it, and the daemon runs")
+    # The word traps the reader of any file that is packed at a start.
+    os.remove(beside[text][0])
 
     # Files that a worker reads: only the input that uses one goes without it.
     for name, mark in (("good", ""), ("bad", text)):
@@ -616,6 +638,7 @@ def commands():
     d = Daemon(show)
     check(d.status()["revision"] >= revision and "NOT OPENED" not in d.said(), "the show opens again")
     c = Control(d)
+    accepted("a script with a module that a child had when the show was opened", c.ask(script(8, beside["fresh"][1]), now()))
     # A crash of the checker is no outcome that could be unknown: the same key asks again.
     refused("the first edit after a new start", c.ask(edit(41, rename(text)), d.status()["revision"], key))
     c = Control(d)
