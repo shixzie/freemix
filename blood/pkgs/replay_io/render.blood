@@ -92,6 +92,7 @@ priv fn render_audio(
         }
         let skip = start - freemix.replay.CompiledReel.frame_start_sample(reel, clip.output_start, REPLAY_AUDIO_RATE)
         s.audio_at(camera, clip.source, clip.speed, clip.reverse, skip, count, mut part)?
+        clip_edges(reel, layer.plan.clip_index, policy).shape(skip, mut part, 2)
         let level = (fade * layer.plan.weight.numerator.to_f64() / layer.plan.weight.denominator.to_f64()).to_f32()
         for n in 0..out.len() { out[n] = out[n] + part[n] * level }
     }

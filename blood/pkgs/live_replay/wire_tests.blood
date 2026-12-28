@@ -170,8 +170,11 @@ test "clients drive linked decks, live angles and playlists" {
             assert moved.playlist_index == .Some(2) && moved.playing && moved.frame == .Some(20) && moved.angle == .Some(wid(2))
             assert ReplayDesk.take(.A) is .Some(_)
             for n in 9..14 { play_decks(mut w, n * FRAME) }
-            // The sound of the second entry follows the first without a hole.
-            if ReplayDesk.take(.A) is .Some(o) { assert o.audio[0] == 0.25 && o.audio[9600 * 3] == 0.25 } else { assert false }
+            // The sound of the second entry follows the first without a hole, comes up in 20 ms and goes down at the end.
+            if ReplayDesk.take(.A) is .Some(o) {
+                assert o.audio[0] < 0.0001 && o.audio[2 * 960] == 0.25 && o.audio[9600 * 3] == 0.25
+                assert o.audio[9600 * 4 - 2 * 960 - 2] == 0.25 && o.audio[9600 * 4 - 2] < 0.0001
+            } else { assert false }
             let done = status_now(mut w)?.players[0].clone()
             assert !done.playing && done.frame == .Some(23) && w.player_a.ended
             assert refused(tell(mut w, .PlaylistNext { input: a })) && tell(mut w, .PlaylistPrev { input: a }) == .Done(.Done)

@@ -194,7 +194,8 @@ priv fn desk_state(w: Worker) -> DeckState {
     DeckState { a: desk_position(w.decks.a, w.player_a), b: desk_position(w.decks.b, w.player_b) }
 }
 
-priv fn play_deck(mut w: Worker, id: freemix.replay.ReplayChannelId, count: u64, picture: bool)
+/// `ends`: the deck stands still after this tick, or goes on with another event.
+priv fn play_deck(mut w: Worker, id: freemix.replay.ReplayChannelId, count: u64, picture: bool, ends: bool)
     -> Option<ReplayOutput> needs { ReplayFeed, std.sys.Fs } {
     let c = freemix.replay.ReplayDecks.channel(w.decks, id)
     let p = if id == .A { w.a } else { w.b }
@@ -213,8 +214,8 @@ priv fn play_deck(mut w: Worker, id: freemix.replay.ReplayChannelId, count: u64,
         event, position_ns: c.cursor_ns, picture: .None, audio: [], channels: w.config.store.audio_channels, lost_samples: 0,
         moving: c.rate.permille != 0 && (c.transport == .Playing || c.transport == .Shuttle),
     }
-    let heard = if id == .A { try deck_audio(w.store, c, clip, mut p, mut w.voice_a, count, mut out.audio) }
-        else { try deck_audio(w.store, c, clip, mut p, mut w.voice_b, count, mut out.audio) }
+    let heard = if id == .A { try deck_audio(w.store, c, clip, mut p, mut w.voice_a, count, mut out.audio, ends) }
+        else { try deck_audio(w.store, c, clip, mut p, mut w.voice_b, count, mut out.audio, ends) }
     if heard is .Err(e) { ReplayFeed.fault("deck audio: ${e}") }
     if picture {
         // Reading the same picture again, or the same broken one, would only load the disk.
@@ -282,19 +283,27 @@ priv fn tick_decks(mut w: Worker, t: u64, picture: bool, run_a: bool, run_b: boo
     }
     let go_a = run_a && !hold_a
     let go_b = run_b && !hold_b
-    let a: Option<ReplayOutput> = if go_a { play_deck(mut w, .A, count, picture) } else { .None }
-    let b: Option<ReplayOutput> = if go_b { play_deck(mut w, .B, count, picture) } else { .None }
     let live = w.store.live_edge_ns() ?? w.start_ns
     let a_plays = plays_on(w.decks.a)
     let b_plays = plays_on(w.decks.b)
     // Linked decks move together.
-    if go_a { freemix.replay.ReplayDecks.advance(mut w.decks, .A, elapsed, live) }
-    if !w.decks.linked && go_b { freemix.replay.ReplayDecks.advance(mut w.decks, .B, elapsed, live) }
+    let next = w.decks
+    if go_a { freemix.replay.ReplayDecks.advance(mut next, .A, elapsed, live) }
+    if !w.decks.linked && go_b { freemix.replay.ReplayDecks.advance(mut next, .B, elapsed, live) }
+    let ended_a = a_plays && next.a.transport == .Paused
+    let ended_b = b_plays && next.b.transport == .Paused
+    // The next entry of a playlist takes a pitch-corrected voice over.
+    let (then_a, then_b) = next_entries(w, ended_a, ended_b)
+    let ends_a = moves(w.decks.a) && !moves(next.a) && !(then_a.is_some() && next.a.audio.variable_speed == .PitchCorrect)
+    let ends_b = moves(w.decks.b) && !moves(next.b) && !(then_b.is_some() && next.b.audio.variable_speed == .PitchCorrect)
+    let a: Option<ReplayOutput> = if go_a { play_deck(mut w, .A, count, picture, ends_a) } else { .None }
+    let b: Option<ReplayOutput> = if go_b { play_deck(mut w, .B, count, picture, ends_b) } else { .None }
+    w.decks = next
     if (a_plays || w.decks.a.transport == .Shuttle) && go_a { reach_frame(w.store.timeline, mut w.decks.a) }
     if (b_plays || w.decks.b.transport == .Shuttle) && go_b { reach_frame(w.store.timeline, mut w.decks.b) }
     w.a.expect_ns = w.decks.a.cursor_ns
     w.b.expect_ns = w.decks.b.cursor_ns
-    settle_ends(mut w, a_plays && w.decks.a.transport == .Paused, b_plays && w.decks.b.transport == .Paused)
+    settle_ends(mut w, ended_a, ended_b)
     ReplayFeed.present(desk_state(w), move a, move b)
     (hold_a, hold_b)
 }
