@@ -60,7 +60,7 @@ priv fn load_social_store(root: str, base: freemix.social.ModerationDesk) -> Opt
         .None => {}
         .Some(.Crashed) => fail social_store_aside(folder)
         // A busy or slow machine, or no checker: that says nothing about the file.
-        .Some(fault) => fail SocialStoreError.Unjudged { why: fault.message() }
+        .Some(fault) => fail SocialStoreError.Unjudged { why: SocialUnread.Check(fault) }
     }
     let text = std.bytes.to_str(bytes.view_of()) ?? ""
     let archive = freemix.social.SocialArchive.from_document(text, base) catch { _ => fail social_store_aside(folder) }
@@ -85,29 +85,42 @@ priv enum SocialStoreError {
     /// It is bad, and has the name `name` now.
     SetAside { name: str }
     /// It is still in its place.
-    Unjudged { why: str }
+    Unjudged { why: SocialUnread }
 }
 
 /// Why `read_private` refused the file. The first three stay as they are until somebody does something about them.
-priv fn social_store_unread(path: str) -> str needs { std.sys.Fs } {
-    let .Ok(st) = (try std.sys.Fs.lstat(path)) else { return "the file could not be read" }
-    if st.kind != .File { return "it is a folder, a link or another thing that is no file" }
-    if st.mode & 0o077 != 0 { return "others on this computer may open the file; it needs mode 600" }
-    if st.len > SOCIAL_STORE_DESK_BYTES { return "the file is longer than ${SOCIAL_STORE_DESK_BYTES / 1_048_576} MiB" }
-    "the file could not be read"
+priv fn social_store_unread(path: str) -> SocialUnread needs { std.sys.Fs } {
+    let .Ok(st) = (try std.sys.Fs.lstat(path)) else { return SocialUnread.Unreadable }
+    if st.kind != .File { return SocialUnread.NoFile }
+    if st.mode & 0o077 != 0 { return SocialUnread.Shared }
+    if st.len > SOCIAL_STORE_DESK_BYTES { return SocialUnread.TooLong }
+    SocialUnread.Unreadable
+}
+
+/// The name of the damaged desk number `turn`, from 1.
+priv fn social_store_bad_name(turn: u64) -> str { if turn == 1 { SOCIAL_STORE_BAD_DESK.clone() } else { "${SOCIAL_STORE_BAD_DESK}-${turn}" } }
+
+/// A damaged desk that an earlier start set aside and nobody has repaired or moved away since.
+priv fn social_store_left(root: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(social_store_folder(root)) else { return .None }
+    for turn in 1..SOCIAL_STORE_BAD_DESKS + 1 {
+        let name = social_store_bad_name(turn)
+        if (entries.any { entry => entry.name == name }) { return .Some(name) }
+    }
+    .None
 }
 
 /// Never over an earlier one: that may be the only copy of what was in it.
 priv fn social_store_aside(folder: str) -> SocialStoreError needs { std.sys.Fs } {
     let from = freemix.persistence.join_path(folder, SOCIAL_STORE_DESK)
     for turn in 1..SOCIAL_STORE_BAD_DESKS + 1 {
-        let name = if turn == 1 { SOCIAL_STORE_BAD_DESK.clone() } else { "${SOCIAL_STORE_BAD_DESK}-${turn}" }
+        let name = social_store_bad_name(turn)
         let to = freemix.persistence.join_path(folder, name)
         if (try std.sys.Fs.exists(to)) != .Ok(false) { continue }
         if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))).is_ok() { return .SetAside { name } }
         break
     }
-    .Unjudged { why: "they are damaged and could not be set aside" }
+    .Unjudged { why: .Stuck }
 }
 
 /// Pictures first, then the desk that names them, then the files that no
@@ -177,15 +190,25 @@ priv fn social_store_lane(root: str, had: Option<Vec<str>>) needs { SocialDesk, 
 /// `None` if the last run is still there unread: a save would write over it.
 priv fn resume_social(root: str, launch: SocialLaunch) -> Option<Vec<str>> needs { Vetting, SocialDesk, std.sys.Fs, std.sys.Stdio } {
     let keys: Vec<str> = []
+    // Looked for first: a desk that is set aside now is told below.
+    let left = social_store_left(root)
+    if left is .Some(name) {
+        SocialDesk.not_loaded(.SetAside { name: name.clone() })
+        std.sys.Stdio.eprintln("freemixd: social: nobody on the older list of blocked people in ${SOCIAL_STORE_FOLDER}/${name} is blocked; repair that damaged file and name it ${SOCIAL_STORE_DESK}, or move it away, while FreeMix is stopped")
+    }
     match (try load_social_store(root, launch.desk)) {
         .Ok(.None) => {}
         .Ok(.Some(kept)) => {
             for (key, _) in kept.pictures { keys.push(key.clone()) }
             SocialDesk.resume(kept)
         }
-        .Err(.SetAside { name }) => std.sys.Stdio.eprintln("freemixd: social: the saved messages are damaged and were set aside as ${SOCIAL_STORE_FOLDER}/${name}; the show runs without them and without the list of blocked people")
+        .Err(.SetAside { name }) => {
+            SocialDesk.not_loaded(.SetAside { name: name.clone() })
+            std.sys.Stdio.eprintln("freemixd: social: the saved messages are damaged and were set aside as ${SOCIAL_STORE_FOLDER}/${name}; the show runs without them and without the list of blocked people")
+        }
         .Err(.Unjudged { why }) => {
-            std.sys.Stdio.eprintln("freemixd: social: the saved messages and the list of blocked people were not loaded: ${why}. ${SOCIAL_STORE_FOLDER}/${SOCIAL_STORE_DESK} is unchanged. The show runs without them and saves no messages; the next start tries again, or move that file away to start a new list")
+            SocialDesk.not_loaded(why)
+            std.sys.Stdio.eprintln("freemixd: social: the saved messages and the list of blocked people were not loaded: ${why.message()}. ${SOCIAL_STORE_FOLDER}/${SOCIAL_STORE_DESK} is unchanged. The show runs without them and saves no messages; the next start tries again, or move that file away to start a new list")
             return .None
         }
     }

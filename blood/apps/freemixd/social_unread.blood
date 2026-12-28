@@ -1,0 +1,118 @@
+namespace freemixd_main
+
+// What the desk tells when the last run's messages and its list of blocked authors were not loaded. Nobody on that list is
+// blocked then, and an empty list must not look like one.
+
+/// Why `desk.private` was not loaded.
+@derive(Eq, Show)
+pub enum SocialUnread {
+    /// The checker gave no verdict.
+    Check(freemix.vetting.VetFault)
+    NoFile
+    /// Others may open it.
+    Shared
+    TooLong
+    Unreadable
+    /// It is damaged and still has its name.
+    Stuck
+    /// It is damaged and has the name `name` now.
+    SetAside { name: str }
+}
+
+/// For the API and the log. People get `social_unread_words`.
+pub fn SocialUnread.message(why: SocialUnread) -> str {
+    match why {
+        .Check(fault) => fault.message(),
+        .NoFile => "it is a folder, a link or another thing that is no file",
+        .Shared => "others on this computer may open the file; it needs mode 600",
+        .TooLong => "the file is longer than ${SOCIAL_STORE_DESK_BYTES / 1_048_576} MiB",
+        .Unreadable => "the file could not be read",
+        .Stuck => "they are damaged and could not be set aside",
+        .SetAside { .. } => "they are damaged and were set aside",
+    }
+}
+
+pub fn SocialUnread.code(why: SocialUnread) -> str {
+    match why {
+        .Check(fault) => fault.code(),
+        .NoFile => "not_a_file",
+        .Shared => "open_to_others",
+        .TooLong => "too_long",
+        .Unreadable => "unreadable",
+        .Stuck => "damaged",
+        .SetAside { .. } => "set_aside",
+    }
+}
+
+/// `blocked` of the same answer holds only authors who were blocked since.
+@derive(std.Json)
+pub struct SocialNotLoaded {
+    code: str
+    reason: str
+    /// Where the unread messages and the unread list are, in the project.
+    file: str
+    /// Whether messages and blocks of this run are kept, in a new list.
+    saving: bool
+    /// The title may still show a message of the last run that this desk does not know. `clear` empties it.
+    title_unknown: bool
+}
+
+priv fn social_not_loaded(m: SocialState) -> Option<SocialNotLoaded> {
+    let .Some(why) = m.unread else { return .None }
+    let leaf: str = if why is .SetAside { name } { name.clone() } else { SOCIAL_STORE_DESK.clone() }
+    .Some(SocialNotLoaded { code: why.code(), reason: why.message(), file: "${SOCIAL_STORE_FOLDER}/${leaf}", saving: why is .SetAside { .. }, title_unknown: m.title.unknown })
+}
+
+/// The reason, for people. The codes are those of `SocialUnread.code`.
+priv fn social_unread_words(code: str) -> str {
+    let mib = SOCIAL_STORE_DESK_BYTES / 1_048_576
+    match code {
+        "checker_too_slow" => social_tr("The check of the file took too long.", "La comprobación del archivo tardó demasiado."),
+        "checker_starved" => social_tr("The computer was too busy to check the file.", "El equipo estaba demasiado ocupado para comprobar el archivo."),
+        "checker_busy" => social_tr("Too many other files were being checked.", "Se estaban comprobando demasiados archivos."),
+        "checker_missing" => social_tr("The check of the file could not be started.", "No se pudo iniciar la comprobación del archivo."),
+        "not_a_file" => social_tr("It is a folder, a link or another thing that is no file.", "Es una carpeta, un enlace u otra cosa que no es un archivo."),
+        "open_to_others" => social_tr("Others on this computer may open the file. It needs mode 600.", "Otras personas de este equipo pueden abrir el archivo. Necesita el modo 600."),
+        "too_long" => social_tr("The file is longer than ${mib} MiB.", "El archivo ocupa más de ${mib} MiB."),
+        "damaged" => social_tr("The file is damaged and could not be set aside.", "El archivo está dañado y no se pudo apartar."),
+        "set_aside" => social_tr("The file is damaged and was set aside.", "El archivo está dañado y se apartó."),
+        _ => social_tr("The file could not be read.", "No se pudo leer el archivo."),
+    }
+}
+
+/// At the top of the page, for everyone who may approve.
+priv fn social_unread_notice(view: SocialView) -> str {
+    let .Some(lost) = view.not_loaded else { return "" }
+    let out: str = "<p role='alert'><strong>${social_tr("The saved messages and the list of blocked authors were not loaded.", "No se cargaron los mensajes guardados ni la lista de autores bloqueados.")}</strong> ${social_unread_words(lost.code)} <bdi>${social_esc(lost.file)}</bdi></p>"
+    out.push("<p>${social_tr("Nobody on that list is blocked. Look at the author before you approve a message.", "Nadie de esa lista está bloqueado. Fíjate en el autor antes de aprobar un mensaje.")}</p>")
+    if lost.saving {
+        out.push("<p>${social_tr("Messages and authors you block now are saved in a new list. This warning stays until the damaged file is repaired or moved away and FreeMix is started again.", "Los mensajes y los autores que bloquees ahora se guardan en una lista nueva. Este aviso sigue hasta que el archivo dañado se repare o se mueva a otro sitio y FreeMix se inicie de nuevo.")}</p>")
+    } else {
+        out.push("<p>${social_tr("No messages are saved, and authors you block now are forgotten at the next start. Start FreeMix again to load the list. If that does not help, repair the file, or move it away to start a new list.", "No se guarda ningún mensaje, y los autores que bloquees ahora se olvidan en el próximo inicio. Inicia FreeMix de nuevo para cargar la lista. Si no sirve, repara el archivo o muévelo a otro sitio para empezar una lista nueva.")}</p>")
+    }
+    if lost.title_unknown && view.produce {
+        out.push("<p>${social_tr("The title may still show a message from before the start. “Take message off air” empties it.", "El título puede mostrar todavía un mensaje de antes del inicio. «Quitar mensaje del aire» lo vacía.")}</p>")
+    }
+    out
+}
+
+/// Beside each message, for its author may be on the list.
+priv fn social_unread_note(row: SocialRow) -> str {
+    if !row.author_unchecked { return "" }
+    "<p><strong>${social_tr("The saved list of blocked authors is not loaded. This author may be on it.", "La lista guardada de autores bloqueados no está cargada. Este autor puede estar en ella.")}</strong></p>"
+}
+
+/// The heading of the blocked authors and what stands before them.
+priv fn social_blocked_head(view: SocialView) -> str {
+    let count = view.blocked.len()
+    let out: str = ""
+    if view.not_loaded.is_some() {
+        out = "<h2>${social_tr("Blocked authors: the saved list is not loaded", "Autores bloqueados: la lista guardada no está cargada")}</h2><p>${social_tr("Nobody on the saved list is blocked.", "Nadie de la lista guardada está bloqueado.")}</p>"
+        if count > 0 { out.push("<p>${social_tr("Blocked since then:", "Bloqueados desde entonces:")}</p>") }
+    } else {
+        out = "<h2>${social_tr("Blocked authors (${view.blocked.len()})", "Autores bloqueados (${view.blocked.len()})")}</h2>"
+        if count == 0 { out.push("<p>${social_tr("No authors are blocked.", "No hay autores bloqueados.")}</p>") }
+    }
+    if count > 0 { out.push("<p>${social_tr("After you unblock an author, only their new messages appear.", "Al desbloquear a un autor, solo aparecen sus mensajes nuevos.")}</p>") }
+    out
+}

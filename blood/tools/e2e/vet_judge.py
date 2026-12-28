@@ -54,9 +54,9 @@ class Daemon:
         open(self.log, "w").close()
         self.http, control = free_port(), free_port()
         self.control = "127.0.0.1:%d" % control
-        self.admin, self.viewer = secrets.token_hex(32), secrets.token_hex(32)
+        self.admin, self.viewer, self.operator = (secrets.token_hex(32) for _ in range(3))
         env = {k: v for k, v in os.environ.items() if not k.startswith("FREEMIX")}
-        env.update(HOME=WORK, FREEMIX_OPERATOR_TOKEN=secrets.token_hex(32), FREEMIX_VIEWER_TOKEN=self.viewer, FREEMIX_ADMIN_TOKEN=self.admin)
+        env.update(HOME=WORK, FREEMIX_OPERATOR_TOKEN=self.operator, FREEMIX_VIEWER_TOKEN=self.viewer, FREEMIX_ADMIN_TOKEN=self.admin)
         if mark: env["FREEMIX_VET_SELFTEST"] = mark
         env.update(env_more)
         began = time.monotonic()
@@ -69,9 +69,9 @@ class Daemon:
             time.sleep(0.005)
         self.ready = time.monotonic() - began
 
-    def get(self, path):
+    def get(self, path, token=None):
         link = http.client.HTTPConnection("127.0.0.1", self.http, timeout=10)
-        link.request("GET", path, headers={"Authorization": "Bearer " + self.viewer})
+        link.request("GET", path, headers={"Authorization": "Bearer " + (token or self.viewer)})
         answer = link.getresponse()
         return json.loads(answer.read()) if answer.status == 200 else None
 
@@ -761,6 +761,10 @@ def starting():
     said = [l for l in d.said().splitlines() if "language file" in l and "it.po" in l]
     check(len(said) == 1 and "the checker" in said[0], "language files: the slow one is left out: %s" % said)
     check("the saved messages and the list of blocked people were not loaded: " in d.said(), "saved messages: the log tells: %s" % d.said()[-400:])
+    lost = (d.get("/v1/social/desk", d.operator) or {}).get("not_loaded") or {}
+    # A machine with no time to spare may have ended the check first.
+    check(lost.get("code") in ("checker_too_slow", "checker_starved") and lost.get("saving") is False and lost.get("file") == "assets/social/desk.private",
+          "saved messages: the desk's API tells that the list of blocked authors is not loaded: %s" % lost)
     said = [l for l in d.said().splitlines() if "language file" in l and SAID in l]
     check(len(said) == 1 and "fr.po" in said[0], "language files: only the bad one is left out: %s" % said)
     d.end()

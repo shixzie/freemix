@@ -1,0 +1,31 @@
+namespace freemixd_main
+
+test "social list: every reason has a code of its own and words of its own in both languages" {
+    let rows: Vec<SocialUnread> = [.Check(.TooSlow), .Check(.Starved), .Check(.Busy), .Check(.NoChecker), .NoFile, .Shared, .TooLong, .Unreadable, .Stuck, .SetAside { name: "desk.damaged-2" }]
+    let codes: Vec<str> = []
+    let texts: Vec<str> = []
+    for why in rows {
+        let (en, es) = (freemix.catalog.catalog_unmark(social_unread_words(why.code()), false), freemix.catalog.catalog_unmark(social_unread_words(why.code()), true))
+        assert !codes.contains(why.code()) && !texts.contains(en) && !texts.contains(es) && en != es && !why.message().is_empty()
+        codes.push(why.code())
+        texts.push(en.clone())
+        texts.push(es.clone())
+    }
+}
+
+test "guidance web: the moderation page explains itself while the list of blocked authors is unread" {
+    for saving in [true, false] { for produce in [true, false] {
+        let waiting = pg_message("1", false, false, false)
+        waiting.author_unchecked = true
+        let view = SocialView {
+            sources: [], title: "attached", offset: 0, waiting: 1, pending: [waiting], approved: [], blocked: [], moderate: true, produce,
+            not_loaded: .Some(SocialNotLoaded { code: "damaged", reason: "x", file: "assets/social/<b>", saving, title_unknown: true })
+        }
+        for spanish in [false, true] {
+            let page = freemix.catalog.catalog_unmark(social_shell(social_page(view, "k", false), false), spanish)
+            assert freemix.catalog.page_unguided(page) == [] && !page.contains("<b>") && page.contains("role='alert'")
+            // Only those who can clear the title are told to.
+            assert page.contains(if spanish { "«Quitar mensaje del aire» lo vacía." } else { "“Take message off air” empties it." }) == produce
+        }
+    } }
+}
