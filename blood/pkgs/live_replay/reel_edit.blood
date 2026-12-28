@@ -51,6 +51,24 @@ priv fn visible_rows(t: freemix.replay.ReelTimeline, rate: TickRate) -> Vec<Opti
     move out
 }
 
+/// Whether the clips of one event and angle had their own sound on, for those of them now that the edit left unsaid.
+/// Refuses where they differ, or where one of them came to be and it is unclear which.
+priv fn shot_sound(old: freemix.replay.ReelTimeline, event: freemix.replay.EventId, before: Vec<u64>, after: Vec<u64>, said: Vec<bool>)
+    -> bool fails { LiveReplayError } {
+    let sound = old.clips[before[0]].program_audio
+    let unsaid = after.any { a => !(said.get_cloned(a) ?? false) }
+    for b in before {
+        if unsaid && old.clips[b].program_audio != sound {
+            refuse("needs_editor", "clips of event ${event.value} have different sound settings; ${NAME_THE_CLIPS}")?
+        }
+    }
+    // An unsaid clip has its sound on so far.
+    if unsaid && !sound && after.len() > before.len() {
+        refuse("needs_editor", "it is unclear which clip of event ${event.value} has its sound off; ${NAME_THE_CLIPS}")?
+    }
+    sound
+}
+
 /// Carries over what a status does not show, which is fades and trims finer than a frame, and what the edit
 /// does not speak of: where the reel's sound comes from, and whether a clip's own sound plays unless `said`
 /// has it. Refuses where it cannot tell which clip a setting belongs to.
@@ -93,17 +111,7 @@ priv fn keep_unseen(old: freemix.replay.ReelTimeline, edited: freemix.replay.Ree
             }
             continue
         }
-        let sound = old.clips[before[0]].program_audio
-        let unsaid = after.any { a => !(said.get_cloned(a) ?? false) }
-        for b in before {
-            if unsaid && old.clips[b].program_audio != sound {
-                refuse("needs_editor", "clips of event ${clip.event_id.value} have different sound settings; ${NAME_THE_CLIPS}")?
-            }
-        }
-        // An unsaid clip has its sound on so far.
-        if unsaid && !sound && after.len() > before.len() {
-            refuse("needs_editor", "it is unclear which clip of event ${clip.event_id.value} has its sound off; ${NAME_THE_CLIPS}")?
-        }
+        let sound = shot_sound(old, clip.event_id, before, after, said)?
         let single = before.len() == 1 && after.len() == 1
         for a in after {
             if !(said.get_cloned(a) ?? false) { next.clips[a].program_audio = sound }
