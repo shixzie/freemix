@@ -7,7 +7,7 @@ from url_lib import server
 
 LAUNCHES = int(os.environ.get("SPEED_LAUNCHES", "12"))
 STORED = (101, 102)  # The worker that plays has these to store at the same time, as in a show.
-SIZE = (1280, 720)
+SIZE = tuple(map(int, os.environ.get("SPEED_SIZE", "1280x720").split("x")))  # A smaller one only tries the script on a slow build.
 DECK, CAM = 120, 101
 MARK, MARK_WITHIN = b'FMXEND01', 2  # First bytes of a segment's end mark (pkgs/replay_io/format.blood), and the bound in seconds.
 HOLD = os.environ.get("SPEED_HOLD") == "1"  # To see that the last play's checks can fail: it is held for a second.
