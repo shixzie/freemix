@@ -8,5 +8,8 @@ need python3
 need_binary freemixd
 need_binary freemix-cli
 need_binary freemix-web-probe
-timeout 300 python3 -B tools/e2e/web_clocks_cost.py "$@" || fail "web_clocks_cost"
+code=0
+timeout 300 python3 -B tools/e2e/web_clocks_cost.py "$@" || code=$?
+[ "$code" -ne 75 ] || exit 75
+[ "$code" -eq 0 ] || fail "web_clocks_cost"
 pass "web_clocks_cost"

@@ -9,6 +9,7 @@ if [ "${1:-}" != inside ]; then
         set -- $pair
         command -v "$1" >/dev/null || { apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$2"; } >"$FM_WORK/apt.log" 2>&1 || omt_fail "installing $2"
     done
+    python3 -B tools/e2e/chromium_start.py --place || exit 77
     omt_tools
     omt_build
     exec unshare -n -m -u sh "$0" inside

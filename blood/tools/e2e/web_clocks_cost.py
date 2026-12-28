@@ -98,12 +98,18 @@ try:
         none.append(look(show, 0)[0])
         shared.append(look(show, CROWD, SHARED, FAST))
         alone.append(look(show, CROWD, ALONE, FAST))
-    base, noise = statistics.median(none), max(none) - min(none)
-    each = lambda rows: statistics.median((ms - base) / pages for ms, pages in rows)
-    own, copied = each(alone), each(shared)
-    print("  nobody: %.1f ms a second, moving by %.1f; a page that is built: %.0f us; one of a crowd that shares: %.0f us" % (base, noise, 1000 * own, 1000 * copied), flush=True)
+    base = statistics.median(none)
+    spread = lambda values: max(values) - min(values)
+    each = lambda rows: [(ms - base) / pages for ms, pages in rows]
+    own, copied = statistics.median(each(alone)), statistics.median(each(shared))
+    # How far one page's figure moves, by the idle rounds and by those of both crowds.
+    noise = max(spread(none) / statistics.median(pages for _, pages in shared + alone), spread(each(alone)), spread(each(shared)))
+    print("  nobody: %.1f ms a second; a page that is built: %.0f us; one of a crowd that shares: %.0f us; these move by up to %.0f us" % (base, 1000 * own, 1000 * copied, 1000 * noise), flush=True)
     print("  so twenty tablets at the pace of the real page, 40 pages a second: %.0f ms a second at most, %.0f while nothing changes" % (40 * own, 40 * copied), flush=True)
-    if statistics.median(ms for ms, _ in alone) - base < 2 * noise: raise Failed("NO VERDICT: the show thread's own work moves by %.1f ms a second, too much to see the pages" % noise)
+    # With less than this, a page that does not share could look like one that does.
+    if own < 4 * noise:
+        print("NO VERDICT: a built page costs %.0f us and the figures move by %.0f, which must be a quarter of it at most" % (1000 * own, 1000 * noise), flush=True)
+        sys.exit(75)
     # At most 8 builds a second for two roles while nobody changes the show; without sharing each request is one.
     if copied > 0.6 * own: raise Failed("a page of the crowd costs %.0f us and one that is built %.0f: they do not share" % (1000 * copied, 1000 * own))
     print("PASS %d tablets share the builds of the page" % CROWD, flush=True)

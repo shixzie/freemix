@@ -18,6 +18,7 @@ stop() {
 trap stop EXIT
 trap 'exit 1' INT TERM
 for tool in chromium python3 ffmpeg; do command -v "$tool" >/dev/null || { echo "FAIL $tool is missing"; exit 1; }; done
+python3 -B tools/e2e/chromium_start.py --place || exit 77
 [ -x "$FM_BIN/freemix-rtc-probe" ] || { echo "FAIL freemix-rtc-probe is not built"; exit 1; }
 chromium --version
 

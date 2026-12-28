@@ -8,6 +8,7 @@
 need_x86 "swftools and swfmill come as Debian's last amd64 packages"
 need_binary freemix-svg-probe
 need python3 ffmpeg chromium curl dpkg-deb sha256sum
+python3 -B tools/e2e/chromium_start.py --place || exit 77
 dejavu=/usr/share/fonts/truetype/dejavu
 { apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends fonts-dejavu-core libgif7 libfreetype6 \
     libjpeg62-turbo libmp3lame0 libxslt1.1 libxml2 libpng16-16t64; } >"$FM_WORK/apt.log" 2>&1 || fail "libraries could not be installed: $(tail -1 "$FM_WORK/apt.log")"

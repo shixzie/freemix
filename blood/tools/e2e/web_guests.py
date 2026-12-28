@@ -161,7 +161,11 @@ def run(browser, held):
     wait("Ana reads it", 10, lambda: heard(ana) == [markup])
     wait("the page shows it", 10, lambda: "on in ten" in text("#chat"))
     check("as text, for Ana alone", markup in text("#chat") and not page.run("window.__bad||document.querySelectorAll('#chat img').length") and not heard(bo), text("#chat"))
-    wait("the field is empty again", 5, lambda: page.run("document.querySelector('%s input').value" % say) == "")
+    # The journal has to be on the disk first. The page asks for ten seconds, and says so if it hears nothing.
+    try:
+        wait("the field is empty again", 12, lambda: page.run("document.querySelector('%s input').value" % say) == "")
+    except web_cdp.Failed as why:
+        raise web_cdp.Failed("%s; the page says %r" % (why, page.run("document.getElementById('say').textContent")))
     write("everyone", "Stand by")
     wait("both read it", 10, lambda: heard(ana)[-1:] == ["Stand by"] and heard(bo) == ["Stand by"])
     bo.act({"Say": {"to": {"Guest": {"guest": 1}}, "body": "Ready <b>now</b>"}})
@@ -170,7 +174,7 @@ def run(browser, held):
     lines = 0
     while lines < 9:
         write("everyone", "line %d" % lines)
-        wait("an answer to line %d" % lines, 10, lambda: page.run("%s===''||document.getElementById('say').textContent.startsWith('Too many')" % field))
+        wait("an answer to line %d" % lines, 12, lambda: page.run("%s===''||document.getElementById('say').textContent.startsWith('Too many')" % field))
         if page.run(field):
             break
         lines += 1
