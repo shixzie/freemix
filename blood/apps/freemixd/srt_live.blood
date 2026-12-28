@@ -411,7 +411,7 @@ priv fn srt_step(mut r: SrtReader, id: u64, now_ms: u64) -> Option<freemix.netwo
         }
     }
     if r.life.is_connected() { r.stats.sample(now_ms) }
-    if !r.life.is_listening() && now_ms.saturating_sub(r.moved_ms) > r.plan.stall_ms { return .Some(.Stalled) }
+    if !r.life.is_listening() && now_ms.saturating_sub(r.moved_ms) > r.plan.stall_ms + r.life.calling_ms() { return .Some(.Stalled) }
     .None
 }
 
