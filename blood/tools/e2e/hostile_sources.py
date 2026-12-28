@@ -322,20 +322,23 @@ twice.lie = None
 
 
 def one_track(sound, late=0):
-    """A camera that sends H.264 and this sound in one track of MPEG-TS, always at the same rate. The sound begins `late` seconds after the picture."""
+    """A camera that sends H.264 and this sound in one track of MPEG-TS, always at the same rate. The sound begins `late` seconds after the picture.
+    The stream is kept as SOUND-LATE.ts, to compare a recording with it."""
     film = subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25", "-itsoffset", str(late), "-f", "lavfi", "-i", "sine=r=48000", "-t", "60", "-c:v", "libx264", "-preset", "ultrafast", "-g", "25",
                            "-pix_fmt", "yuv420p", "-b:v", "1M", "-maxrate", "1M", "-bufsize", "500k", "-c:a", sound, "-muxrate", "1600k", "-f", "mpegts", "pipe:1"], check=True, capture_output=True).stdout
+    with open(WORK + "/%s-%d.ts" % (sound, late), "wb") as f: f.write(film)
     return Rtsp("127.0.0.1", packets=[(i * 1316 / len(film) * 60, 0, rtp(33, i, i * 1316 / len(film) * 60 * 90000, film[i * 1316:(i + 1) * 1316])) for i in range((len(film) + 1315) // 1316)])
 
 
-# The second one is silent for two seconds, and its sound must stay that far behind the picture.
+# The second one is silent for two seconds. In the file the sound must be as far from the picture as in the camera's own stream,
+# by the times of the first packets: a copy moves neither, and 0.02 s is less than one packet of sound (0.0213) or one picture.
 for name, late, pictures in (("direct-ts", 0, 50), ("silent-start", 2, 125)):
     state, d, kept, log = copied(name, 40, lambda d: d.get("pictures", 0) >= pictures, source=one_track("aac", late))
-    _, heard, behind = packets_of(WORK + "/" + name + ".mp4")
+    (_, heard, behind), due = packets_of(WORK + "/" + name + ".mp4"), packets_of(WORK + "/aac-%d.ts" % late)[2]
     files = sorted(f for f in os.listdir(WORK) if f.startswith(name) and f.endswith(".mp4"))
     # A second has 47 packets of sound.
     check("a camera that sends MPEG-TS with AAC is recorded directly, in one file with its sound in step" + (", also when the sound begins later" if late else ""),
-          kept >= pictures and heard >= 60 and len(files) == 1 and behind is not None and abs(behind - late) < 0.1, (state, d, kept, heard, behind, files, log[-400:]))
+          kept >= pictures and heard >= 60 and len(files) == 1 and behind is not None and abs(behind - due) < 0.02, (state, d, kept, heard, behind, due, files, log[-400:]))
 state, d, kept, log = copied("direct-mp2", 40, lambda d: d.get("state") == "failed", source=one_track("mp2"))
 check("sound that MP4 does not take is named as the reason, and not tried again", d.get("state") == "failed" and d.get("reason") == "codec", (state, d, kept, log[-400:]))
 
