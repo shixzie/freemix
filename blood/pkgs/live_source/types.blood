@@ -213,6 +213,8 @@ pub struct SourceStatus {
     /// Decoder selected for the current run, including during startup.
     pub video_decoder: VideoDecoder = .Software
     pub hardware_failed: bool = false
+    /// Set for HDR pictures in a show that works in 8 bits. None too while a stream has not been described.
+    pub hdr: Option<HdrView> = .None
     /// A complete picture and its sound can be taken as soon as resumed.
     pub ready: bool = false
     pub buffered_frames: u64
@@ -244,8 +246,6 @@ pub struct SourceStatus {
     pub tls_unchecked: bool = false
     /// Probed, unchanged and ready to start. See `SourceSpec.parked`.
     pub parked: bool = false
-    /// Set for HDR pictures in a show that works in 8 bits. None too while a stream has not been described.
-    pub hdr: Option<HdrView> = .None
 }
 
 /// Media ingestion through FFmpeg children. Clips advance only as they are read, so neither
