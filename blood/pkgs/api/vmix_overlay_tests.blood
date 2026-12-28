@@ -1,0 +1,61 @@
+namespace freemix.api
+
+// What the overlay functions of vMix send for channels that have a transition. pkgs/control plays it.
+
+priv fn vot_show(kind: freemix.protocol.OverlayTransitionKind) -> freemix.protocol.SnapshotMessage {
+    let show = api_snapshot(7)
+    show.overlays = freemix.protocol.OverlayStatus.empty_channels()
+    for at in [1u64, 4u64] {
+        show.overlays[at].source = .Some(api_id(3))
+        show.overlays[at].active = true
+        show.overlays[at].transition = kind
+        show.overlays[at].duration_frames = 12
+    }
+    show
+}
+
+priv fn vot_set(number: u8, input: Option<u64>) -> freemix.protocol.CommandPayload {
+    let source: Option<freemix.protocol.WireInputId> = if input is .Some(id) { .Some(api_id(id)) } else { .None }
+    .SetOverlay { channel: freemix.protocol.WireOverlayChannelId { number }, source, active: input.is_some(), duration_frames: 1 }
+}
+
+priv fn vot_cut(number: u8) -> freemix.protocol.CommandPayload {
+    .OverlayDesk { operation: freemix.protocol.OverlayDeskCommand { channel: freemix.protocol.WireOverlayChannelId { number }, operation: .Off { cut: true } } }
+}
+
+priv fn vot_sent() -> Vec<freemix.protocol.CommandPayload> needs { AuthorityProbe } {
+    let out: Vec<freemix.protocol.CommandPayload> = []
+    for command in AuthorityProbe.commands() { out.push(command.payload.clone()) }
+    AuthorityProbe.clear()
+    out
+}
+
+test "vmix overlay: In and Out leave the transition to the channel, Off and AllOff cut" {
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
+        AuthorityProbe.set_snapshot(vot_show(.Fade))
+        let auth = "Authorization: Bearer test-token"
+        assert response_body(http.call(http.Method.Get, "/api?Function=OverlayInput3In&Input=Logo", auth)) == "OK"
+        assert vot_sent() == [vot_set(3, .Some(3))]
+        assert response_body(http.call(http.Method.Get, "/api?Function=OverlayInput2Out", auth)) == "OK"
+        assert vot_sent() == [vot_set(2, .None)]
+        assert response_body(http.call(http.Method.Get, "/api?Function=OverlayInput2Off", auth)) == "OK"
+        assert vot_sent() == [vot_cut(2)]
+        assert response_body(http.call(http.Method.Get, "/api?Function=OverlayInputAllOff", auth)) == "OK"
+        assert vot_sent() == [vot_cut(2), vot_cut(5)]
+        // It may be going off just now, so In is sent although the input is shown.
+        assert response_body(http.call(http.Method.Get, "/api?Function=OverlayInput2In&Input=Logo", auth)) == "OK"
+        assert vot_sent() == [vot_set(2, .Some(3))]
+        AuthorityProbe.set_snapshot(vot_show(.Cut))
+        assert response_body(http.call(http.Method.Get, "/api?Function=OverlayInput2In&Input=Logo", auth)) == "OK"
+        assert vot_sent().is_empty()
+    }
+}
+
+test "vmix overlay: AllOff from a browser, which may not use the overlay desk, ends every transition with a second off" {
+    let browser = freemix.ingress.CallerContext { web: true, ..test_caller() }
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", browser) } {
+        AuthorityProbe.set_snapshot(vot_show(.Fade))
+        assert response_body(http.call(http.Method.Get, "/api?Function=OverlayInputAllOff", "Authorization: Bearer test-token")) == "OK"
+        assert vot_sent() == [vot_set(2, .None), vot_set(2, .None), vot_set(5, .None), vot_set(5, .None)]
+    }
+}

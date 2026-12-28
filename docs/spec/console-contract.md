@@ -268,6 +268,9 @@ Unless a section says otherwise: no question is asked before an action, the gate
 - **Permission:** `transition` for take, update, off, next and the queue. In the tree,
   the transition, position, border and choice of outputs need `edit_project`.
 - **Commands:** `SetOverlay` and `OverlayDesk`. There are eight channels.
+- **Rules:** on and off with `SetOverlay` play the transition that the channel is set up
+  with, as take and off of `OverlayDesk` do; a length of more than one frame sets the
+  channel to a fade of that length first. Off again while it goes off ends that at once.
 - **Controls:** take, update, off (with or without a transition), next; add, move and
   remove in the queue; transition and length; position; border; outputs.
 - **Shows:** wanted and confirmed state for each channel. Confirmed means the state of

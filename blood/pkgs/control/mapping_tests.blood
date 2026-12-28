@@ -24,6 +24,12 @@ priv fn mt_plan(payload: freemix.protocol.CommandPayload) -> Result<ControlComma
     command_payload_to_engine_plan(payload, freemix.engine.ShowState.demo(), 7)
 }
 
+/// The desk's take, with the channel's transition.
+priv fn mt_taken(channel: u8, input: u64) -> freemix.engine.EngineCommand {
+    .OverlayDesk { edit: freemix.engine.OverlayDeskEdit { channel, change: .Take {
+        source: freemix.engine.OverlayDeskSource { input: freemix.types.InputId { value: input }, generation: 0 }, cut: false } } }
+}
+
 test "mapping: input catalogue commands" {
     match mt_plan(freemix.protocol.CommandPayload.ReorderInputs {
         inputs: [mt_id(4), mt_id(3), mt_id(2), mt_id(1)].to_vec()
@@ -217,10 +223,7 @@ test "mapping: switching fade transition overlay fade-to-black and recorders" {
         active: true
         duration_frames: 1
     }) {
-        .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.TakeOverlay {
-            channel: 2
-            source: freemix.types.InputId { value: 3 }
-        },
+        .Ok(plan) => assert plan.commands[0] == mt_taken(2, 3),
         .Err(_) => assert false,
     }
     match mt_plan(freemix.protocol.CommandPayload.SetOverlay {
@@ -236,10 +239,7 @@ test "mapping: switching fade transition overlay fade-to-black and recorders" {
                 transition: .Fade
                 duration_frames: 10
             }
-            assert plan.commands[1] == freemix.engine.EngineCommand.TakeOverlay {
-                channel: 2
-                source: freemix.types.InputId { value: 3 }
-            }
+            assert plan.commands[1] == mt_taken(2, 3)
         }
         .Err(_) => assert false,
     }
@@ -316,10 +316,7 @@ test "mapping: switching fade transition overlay fade-to-black and recorders" {
         active: true
         duration_frames: 5
     }, freemix.engine.ShowState.demo(), 7) {
-        .Ok(command) => match command {
-            .TakeOverlay { channel, source } => assert channel == 1 && source.value == 2,
-            _ => assert false,
-        }
+        .Ok(command) => assert command == mt_taken(1, 2),
         .Err(_) => assert false,
     }
 }

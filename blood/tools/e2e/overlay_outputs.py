@@ -24,6 +24,7 @@ FPS, LENGTH, LONG = 15, 3000, 6                 # an overlay's transition takes 
 MOVIES = {1: (8, 400), 2: (14, 700), 3: (20, 1100), 4: (32, 1700), 5: (26, 2600)}
 GREY = {mark: 64 + 3 * mark for mark, _ in MOVIES.values()}
 CHANNELS = range(1, 9)
+DOOR = {2: "vMix", 3: "HTTP", 5: "HTTP", 6: "vMix"}   # who takes these channels and puts them off; the others an agent
 EFFECT = {1: "cut", 2: "fade", 3: "vertical_wipe", 4: "slide", 5: "zoom", 6: "wipe", 7: "fade", 8: "merge"}
 FIRST = {n: 20 + n for n in range(1, 7)} | {7: 11, 8: 4}
 QUEUED = {n: 30 + n for n in range(1, 7)} | {7: 12, 8: 38}
@@ -139,12 +140,22 @@ class Show:
         return 0 if EFFECT[n] == "cut" else LONG
 
     def take(self, n):
-        # Not vMix's OverlayInputNIn: that one cuts, whatever transition the channel is set up with.
-        self.d.order("overlayDesk.take", "switch", channel=n, input=str(FIRST[n]), generation=self.generation[str(FIRST[n])])
+        # Whoever asks, the channel plays the transition that it is set up with.
+        if DOOR.get(n) == "vMix":
+            self.d.function("OverlayInput%dIn" % n, Input="Card %d" % FIRST[n])
+        elif DOOR.get(n) == "HTTP":
+            self.d.post("/api/overlays", channel=n, source=FIRST[n], active=True)
+        else:
+            self.d.order("overlayDesk.take", "switch", channel=n, input=str(FIRST[n]), generation=self.generation[str(FIRST[n])])
         self.main[n - 1] = "a"
 
     def off(self, n):
-        self.d.order("overlayDesk.off", "switch", channel=n)
+        if DOOR.get(n) == "vMix":
+            self.d.function("OverlayInput%dOut" % n)
+        elif DOOR.get(n) == "HTTP":
+            self.d.post("/api/overlays", channel=n, active=False)
+        else:
+            self.d.order("overlayDesk.off", "switch", channel=n)
         self.main[n - 1] = "-"
 
     def play(self, titles):
@@ -518,6 +529,7 @@ def main():
         must("two recorders and two streams run", time.monotonic() < end, d.http("GET", "/api/media/status", key="viewer")[1])
         time.sleep(0.2)
     note("live: %s" % live())
+    note("taken and put off through vMix: channels %s; through HTTP: %s" % tuple(", ".join(str(n) for n in DOOR if DOOR[n] == door) for door in ("vMix", "HTTP")))
     show.play(titles)
     if drawn(d) >= LENGTH - 8 * FPS:
         raise NoVerdict("the computer was too slow for this script: the movies ended before the show, after %d pictures" % drawn(d))
