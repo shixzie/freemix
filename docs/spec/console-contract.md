@@ -317,6 +317,9 @@ console (`freemix-keymap`, version 1).
   Preview, Shift with `1` to `9` takes, Space cuts, Enter fades and `B` fades to black.
 - vMix shortcut templates can be imported, with a reason for each shortcut left out.
 - Conflicts are shown before saving. `freemix-cli keymap` edits the same file.
+- A key can move a PTZ camera while it is held (`camera left 300 2`), stop it, send it
+  to its middle or to a preset, and keep a position in a virtual input (`camera store`,
+  `camera go`). See 4.3.
 - System-wide keys work on Linux with X11 and GNOME 48. On macOS they are only
   type-checked.
 
@@ -337,8 +340,27 @@ The daemon reads controllers, so they work without Studio.
 `/freemix/cue/...`, `/freemix/page/...`), MIDI and HID inside Studio. No program uses
 them. Reading controllers in Studio itself is therefore *not evidenced*.
 
+A button can do what a camera key does, with the input's id: `camera.left.300.2`,
+`camera.recall.3.2`, `camera.stop.2`.
+
 A controller goes through the same gates as a key, and shall never be able to do more
 than a session of its role.
+
+### 4.3 Camera keys and buttons
+
+They use the PTZ desk of the daemon (`PtzControlRequest`) and add nothing to the wire.
+
+- Motion, presets and stop need the Operator role, as on the PTZ page. `store` is an edit
+  of the show and needs what edits need; on a controller, a device with the Graphics role.
+- A move is a lease of 500 ms, renewed every 150 ms with the epoch of the press. The
+  release sends a stop at once. Two held keys add up to a diagonal.
+- If anyone stops the camera, or another operator holds it, the key has no effect until
+  it is released and pressed again.
+- A release that never comes ends the move: at once when the session closes or the
+  controller is unplugged, after 400 ms when Studio or `keymap listen` no longer says
+  that the key is held, and after 60 s in every case.
+- What has no release, such as a notch of the wheel, moves the camera for 300 ms.
+- There is no focus key.
 
 ## 5. Languages
 

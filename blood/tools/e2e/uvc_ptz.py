@@ -180,6 +180,16 @@ for kind in ("cached", "live"):
     need(first == second and first[0] < 60 * STEP, "after the stop the motors went from %r to %r" % (first, second))
     ok("%s: a confirmed stop is a stop of the motors" % kind)
 
+    # A key of a console, held for longer than a push lasts by itself.
+    subprocess.run([BIN + "/freemix-cli", "keymap", WORK + "/keymap.json", "set", "F1", "camera left 1000 1"], check=True, stdout=subprocess.DEVNULL, env=dict(os.environ, **HOME))
+    rest(30, "before the key"); before = truth(); n = len(orders())
+    r = subprocess.run([BIN + "/freemix-cli", "keymap", WORK + "/keymap.json", "press", "F1", "hold=1200", "--control", CONTROL], capture_output=True, text=True, timeout=60, env=dict(os.environ, FREEMIX_CONTROL_TOKEN=TOKEN, **HOME))
+    need(r.returncode == 0, "a held key: %d %s%s" % (r.returncode, r.stdout, r.stderr))
+    first = truth(); time.sleep(0.6); second = truth()
+    print("    a key held for 1.2 s: the motors went from %r to %r in %d orders" % (before, first, len(orders()) - n))
+    need(first[0] < before[0] - 5 * STEP and first == second, "after the key went up the motors went from %r to %r" % (first, second))
+    ok("%s: a held key moves the camera past its lease, and its release stops the motors" % kind)
+
     # Half the speed that the daemon assumes of a camera that repeats its orders.
     tune(speed=18000); ptz("goto", 1, -6, 2)
     at = rest(30, "a slow motor"); true = truth(); tune()
