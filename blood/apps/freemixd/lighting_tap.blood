@@ -63,6 +63,13 @@ priv fn note_arrival(state: std.sync.Mutex<freemix.control.ControlCore>, caller:
     LightingQueue.arrived(key, done)
 }
 
+/// A command that the queue for the disk had no room for was never taken. Its number would push out that of one that waits.
+priv fn forget_busy(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage,
+    sent: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>) needs { LightingQueue } {
+    if !(sent is .Err(.Busy)) || faders_touched(cmd.payload) is .Nothing || from_lighting(caller, cmd) { return }
+    LightingQueue.forget(caller.scoped_key(cmd.idempotency_key))
+}
+
 /// When the picture after one taken at `now_ms` is due. Each time counts from the one before it and not from the frame
 /// that served it, or every interval would grow to whole frames. After a pause it starts anew: nothing is made up for.
 priv fn lighting_next(due_ms: u64, now_ms: u64, interval_ms: u64) -> u64 {
@@ -134,6 +141,8 @@ pub shareable service LightingQueue default LightingQueue.Off {
     /// A command that may set faders came in. Levels and commands are counted together, in the order they reach the
     /// daemon. `done`: the show has answered it before.
     fn arrived(key: str, done: bool)
+    /// It was not taken after all.
+    fn forget(key: str)
     /// The show has accepted these. Whatever was sent after a level counts more than it, and what was sent before it less,
     /// however late the disk lets it through.
     fn landed(rows: [LightingLanding])
@@ -157,6 +166,7 @@ pub layer LightingQueue.Off: LightingQueue {
     fn looks(revision: u64) -> Option<LightingLook> { .None }
     fn seen(revision: u64, asked: [freemix.automation.SurfaceFader], levels: [freemix.automation.SurfaceLevel], held: bool) {}
     fn arrived(key: str, done: bool) {}
+    fn forget(key: str) {}
     fn landed(rows: [LightingLanding]) {}
     fn answer(expected: u64, accepted: Option<u64>) {}
     fn refuse(why: str) {}
@@ -351,6 +361,8 @@ pub layer LightingQueue.Live: LightingQueue {
         }
     }
 
+    fn forget(key: str) { state.with { mut s => s.arrivals.retain { row => row.done || row.key != key } } }
+
     fn landed(rows: [LightingLanding]) {
         state.with { mut s =>
             for row in rows {
@@ -539,7 +551,8 @@ priv layer LightingSurface(run: u64): ControlSurface
         if LightingQueue.looks(revision) is .Some(look) { waiting = look.faders.clone() }
         let landed = DaemonMaintenance.lighting_landings(move waiting)
         if !landed.is_empty() { LightingQueue.landed(landed) }
-        // The show is read only when a level came or somebody changed something.
+        // The show is read when a level came or somebody changed something, and on every turn while a command that may
+        // set the same faders waits for the disk.
         if LightingQueue.looks(revision) is .Some(look) {
             held = DaemonMaintenance.holds_faders(look.faders)
             if look.news { LightingQueue.seen(revision, look.faders, SurfaceShow.read_surface(look.faders).levels, held) }

@@ -237,7 +237,9 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         cmd: freemix.protocol.CommandMessage,
     ) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
         note_arrival(state, caller, cmd)
-        submit_peer(state, media, desk, caller, cmd)?
+        let sent = try submit_peer(state, media, desk, caller, cmd)
+        forget_busy(caller, cmd, sent)
+        sent?
     }
     fn linger(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
         -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } { linger_peer(state, media, desk, caller, cmd)? }
@@ -286,7 +288,9 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn show_submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
         -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
         note_arrival(state, caller, cmd)
-        submit_peer(state, media, desk, caller, cmd)?
+        let sent = try submit_peer(state, media, desk, caller, cmd)
+        forget_busy(caller, cmd, sent)
+        sent?
     }
     fn show_events(after_revision: u64, max_batches: u64) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
         freemix.control.control_events_page(state, after_revision, max_batches)
@@ -504,6 +508,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
             if !freemix.protocol.web_page_allows(message, caller.role) { return .Denied }
             note_arrival(state, web_desk_caller(caller), command)
             let sent = try submit_peer(state, media, desk, web_desk_caller(caller), command)
+            forget_busy(web_desk_caller(caller), command, sent)
             if sent is .Err(.Pending) { sent = try linger_peer(state, media, desk, web_desk_caller(caller), command) }
             return match sent {
                 .Ok(result) => .Result(result),
