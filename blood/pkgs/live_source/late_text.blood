@@ -148,6 +148,18 @@ priv fn is_late(s: Source, video: bool, look: Picture) -> bool {
     s.spec.input is .Url(_) && video && look.deep.is_none() && !s.early_text
 }
 
+/// Whether FFmpeg itself says that it cannot take its filters from the pipe. How soon it ended says nothing: a server
+/// may refuse a caller at once, and an address may hold any words. An FFmpeg that does not know the option says so
+/// before it opens an input.
+priv fn cannot_be_told(log: str) -> bool {
+    for line in log.split("\n") {
+        if line.starts_with("Input #0,") { return false }
+        if line.starts_with("Unrecognized option '${LATE_OPTION[1..]}'") { return true }
+        if line.contains("] Error reading the value for option ") && line.trim().ends_with(" from file: ${late_file()}") { return true }
+    }
+    false
+}
+
 /// Writes the filters once the stream has been described, and closes the pipe: FFmpeg reads to its end. True when this
 /// FFmpeg cannot read them from there. It has opened nothing then, or nothing that was shown, and is started once more
 /// with the filters in its command.
@@ -156,8 +168,7 @@ priv fn feed_late(mut s: Source, child: u64, now: u64) -> bool needs { freemix.p
     let status = check_child(child)?
     if status.phase is .Exited { exit } {
         if exit == (freemix.process.ProcExit.Code { code: 0 }) { return false }
-        let log = last_said(child)?
-        s.early_text = log.contains(LATE_OPTION[1..]) || log.contains(late_file())
+        s.early_text = cannot_be_told(last_said(child)?)
         return s.early_text
     }
     let .Some(taken) = std.mem.take(mut s.late) else { return false }
