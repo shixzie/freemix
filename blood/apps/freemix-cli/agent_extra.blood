@@ -53,7 +53,7 @@ priv fn agent_extra_specs(mut out: Vec<AgentSpec>) {
 
     out.push(agent_spec("outputs.setLiveLan", "Offers a picture to browsers in the local network, or stops doing so. The PIN stays as it is and only an operator can set it.", .Operator, "stream", true, [
         agent_param("enabled", .Flag, "Whether it is offered."), agent_param("source", .Text { bytes: 32 }, "program, or output:ID of a project output."),
-        agent_param("maxViewers", .Int { low: 1, high: 255 }, "Most viewers at once.")]))
+        agent_param("maxViewers", .Int { low: 1, high: freemix.protocol.MAX_LIVE_LAN_VIEWERS.to_i64() }, "Most viewers at once.")]))
     let slot = agent_param("slot", .Choice(["primary", "secondary"]), "Which of the two full screen outputs.")
     out.push(agent_spec("outputs.setDisplay", "Shows a picture full screen on a display of the daemon's machine, in the mode it has. Read devices.displays first.", .Graphics, "edit", true, [
         slot.clone(), agent_param("display", .Text { bytes: 256 }, "id from devices.displays."),

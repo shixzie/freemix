@@ -5450,6 +5450,15 @@ implementation). Each part adds its sentence here when it lands.
 - A virtual input may include `WireInputSource.Virtual.camera` with
   `WireCameraPlace.At` on creation to save its position in one edit with an
   expected revision, without moving the camera or writing a hardware preset.
+- `LiveLanStatus.load` is present only while LiveLAN is live. `sent_kbps` is
+  measured over the last `window_ms`: media bytes given to all viewers'
+  connections, without HTTP and TCP headers. `planned_seat_kbps` and
+  `planned_full_kbps` are calculated from the rates of LiveLAN's encoder, for
+  one viewer and for `max_viewers`. `turned_away` counts the addresses that
+  found every place taken since LiveLAN was switched on, each once and at most
+  256. `viewers` has at most 32 rows of `number` (nonzero, never used twice
+  while the daemon runs), `sent_kbps`, `skipped` (segments the viewer jumped
+  over) and `quiet_ms`. No address, cookie or PIN is in any of them.
 - `BrowserOrder.Controls { device, enabled }` names a live page by run, input,
   source generation and nonzero page number. An operator or administrator
   outside the web interface may disable or restore `Keyboard` or `Mouse` only

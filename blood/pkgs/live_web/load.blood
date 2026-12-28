@@ -1,0 +1,112 @@
+namespace freemix.live_web
+
+/// Seconds that a rate is averaged over. A segment lasts one, so one second alone would show none or two of them.
+priv const LOAD_SLOTS: u64 = 10
+/// In a full house a viewer that has finished no whole segment for this long gives its place to the next who asks.
+priv const TRICKLE_MS: u64 = 30_000
+/// Addresses remembered as turned away. The count stops here.
+priv const MAX_TURNED_AWAY: u64 = 256
+
+/// What went to all viewers in each of the last `LOAD_SLOTS` samples, and how long each sample took.
+priv struct Window {
+    slot: u64
+    spans: [u64; 10]
+    bytes: [u64; 10]
+}
+
+priv fn window_new() -> Window { Window { slot: 0, spans: [0u64; 10], bytes: [0u64; 10] } }
+
+/// Where a whole segment stands in the stream, from its name.
+priv fn segment_number(leaf: str) -> Option<u64> {
+    if !leaf.starts_with("seg-") || !leaf.ends_with(".m4s") || leaf.len() <= 8 { return .None }
+    try std.num.parse_u64(leaf[4..leaf.len() - 4])
+}
+
+/// Notes which file the viewer asked for and returns the viewer's number. Segments it jumped over were never seen.
+priv fn viewers_asked(mut v: Viewers, token: Option<str>, leaf: str, whole: bool) -> u64 {
+    let .Some(named) = token else { return 0 }
+    let .Some(i) = viewers_find(v, named) else { return 0 }
+    if whole && segment_number(leaf) is .Some(n) {
+        if v.sessions[i].segment is .Some(last) {
+            if n > last + 1 { v.sessions[i].skipped += n - last - 1 }
+            if n > last { v.sessions[i].segment = .Some(n) }
+        } else {
+            v.sessions[i].segment = .Some(n)
+        }
+    }
+    v.sessions[i].number
+}
+
+/// Hands what a connection has sent since the last time to its viewer, who is still there while bytes move.
+priv fn viewers_credit(mut v: Viewers, mut c: Conn) {
+    if c.counted == 0 && !c.whole { return }
+    for i in 0..v.sessions.len() {
+        if v.sessions[i].number != c.viewer { continue }
+        v.sessions[i].pending += c.counted
+        v.sessions[i].seen = std.num.max<u64>(v.sessions[i].seen, c.progress)
+        if c.whole { v.sessions[i].finished = c.progress }
+    }
+    c.counted = 0
+    c.whole = false
+}
+
+/// Closes one sample of `elapsed` milliseconds in which all viewers together got `bytes`.
+priv fn viewers_sample(mut v: Viewers, bytes: u64, elapsed: u64) {
+    let slot = v.window.slot
+    v.window.spans[slot] = elapsed
+    v.window.bytes[slot] = bytes
+    for i in 0..v.sessions.len() {
+        v.sessions[i].sent[slot] = v.sessions[i].pending
+        v.sessions[i].pending = 0
+    }
+    v.window.slot = (slot + 1) % LOAD_SLOTS
+}
+
+/// What the samples say. Bytes over milliseconds are kilobits a second.
+priv fn viewers_load(v: Viewers, now: u64) -> LiveWebLoad {
+    let span: u64 = 0
+    let all: u64 = 0
+    for i in 0..LOAD_SLOTS {
+        span += v.window.spans[i]
+        all += v.window.bytes[i]
+    }
+    let rows: Vec<LiveWebViewer> = []
+    for s in v.sessions {
+        if !s.counts(now) { continue }
+        let sent: u64 = 0
+        for i in 0..LOAD_SLOTS { sent += s.sent[i] }
+        let watched = now.saturating_sub(s.began ?? now)
+        let over = std.num.max<u64>(std.num.min<u64>(span, watched), 1000)
+        rows.push(LiveWebViewer {
+            number: s.number, sent_kbps: sent * 8 / over, skipped: s.skipped, quiet_ms: now.saturating_sub(s.seen),
+        })
+    }
+    LiveWebLoad {
+        window_ms: span, sent_kbps: all * 8 / std.num.max<u64>(span, 1000), turned_away: v.turned.len(), viewers: rows,
+    }
+}
+
+/// Remembers an address that found the house full. Its page asks again every few seconds and still counts once.
+priv fn viewers_turn_away(mut v: Viewers, address: std.sys.IpAddr) {
+    if v.turned.len() >= MAX_TURNED_AWAY { return }
+    for known in v.turned { if known == address { return } }
+    v.turned.push(address)
+}
+
+/// How long this viewer has not finished a whole segment.
+priv fn Session.idle_for(s: Session, now: u64) -> u64 {
+    now.saturating_sub(std.num.max<u64>(s.finished, s.began ?? now))
+}
+
+/// The viewer that has gone longest without a whole segment, if that is `TRICKLE_MS` or more.
+priv fn viewers_trickling(v: Viewers, now: u64) -> Option<u64> {
+    let best: Option<(u64, u64)> = .None
+    for i in 0..v.sessions.len() {
+        if !v.sessions[i].counts(now) { continue }
+        let idle = v.sessions[i].idle_for(now)
+        if idle < TRICKLE_MS { continue }
+        let longer = match best { .Some((_, most)) => idle > most, .None => true }
+        if longer { best = .Some((i, idle)) }
+    }
+    match best { .Some((i, _)) => .Some(i), .None => .None }
+}

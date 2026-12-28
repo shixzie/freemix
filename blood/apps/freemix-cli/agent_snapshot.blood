@@ -316,7 +316,48 @@ priv struct AgentRenditionView {
 }
 
 @derive(std.Json)
-priv struct AgentOutputView { recorders: Vec<AgentRecorderView>, streams: Vec<AgentStreamView> }
+priv struct AgentOutputView { recorders: Vec<AgentRecorderView>, streams: Vec<AgentStreamView>, liveLan: AgentLanView }
+
+@derive(std.Json)
+priv struct AgentLanView {
+    requested: bool
+    maxViewers: u8
+    state: Option<str> = .None
+    viewers: Option<u8> = .None
+    load: Option<AgentLanLoad> = .None
+}
+
+/// Measured over `windowMs`, except `planned...`: calculated from the encoder's rates.
+@derive(std.Json)
+priv struct AgentLanLoad {
+    windowMs: u32
+    sentKbps: u32
+    plannedSeatKbps: u32
+    plannedFullKbps: u32
+    turnedAway: u32
+    viewers: Vec<AgentLanViewer>
+}
+
+@derive(std.Json)
+priv struct AgentLanViewer { number: u32, sentKbps: u32, skipped: u32, quietMs: u32 }
+
+priv fn agent_lan(s: freemix.protocol.LiveLanEntry, report: Option<freemix.protocol.LiveLanStatus>) -> AgentLanView {
+    let r = AgentLanView { requested: s.enabled, maxViewers: s.max_viewers }
+    if report is .Some(now) {
+        r.state = .Some(now.state.token())
+        r.viewers = .Some(now.viewers)
+        if now.load is .Some(load) {
+            r.load = .Some(AgentLanLoad {
+                windowMs: load.window_ms, sentKbps: load.sent_kbps, plannedSeatKbps: load.planned_seat_kbps,
+                plannedFullKbps: load.planned_full_kbps, turnedAway: load.turned_away,
+                viewers: load.viewers.map { row => AgentLanViewer {
+                    number: row.number, sentKbps: row.sent_kbps, skipped: row.skipped, quietMs: row.quiet_ms,
+                } },
+            })
+        }
+    }
+    r
+}
 
 priv fn agent_recorder(mut r: AgentRecorderView, sample: freemix.protocol.RecorderStatusSample) {
     r.state = .Some(sample.realized.token())
@@ -367,5 +408,5 @@ priv fn agent_output_data(s: freemix.protocol.SnapshotMessage, reports: RemoteRe
         }
         streams.push(r)
     }
-    agent_value(AgentOutputView { recorders, streams })?
+    agent_value(AgentOutputView { recorders, streams, liveLan: agent_lan(s.live_lan, reports.live_lan) })?
 }

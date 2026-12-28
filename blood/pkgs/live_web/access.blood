@@ -32,6 +32,18 @@ priv struct Session {
     watching: bool
     /// The stream whose media it was served.
     stream: Option<u64>
+    /// What the operator knows this viewer by. Never used twice.
+    number: u64
+    /// When it first got media.
+    began: Option<u64> = .None
+    /// When it last had a whole segment.
+    finished: u64 = 0
+    /// The newest segment it asked for, and how many it jumped over.
+    segment: Option<u64> = .None
+    skipped: u64 = 0
+    /// Bytes since the last sample, and in each of the samples of `Window`.
+    pending: u64 = 0
+    sent: [u64; 10]
 }
 
 @derive(Copy)
@@ -51,10 +63,18 @@ priv struct Viewers {
     stream: u64
     sessions: Vec<Session>
     failures: Vec<Failures>
+    /// The number of the last viewer.
+    last_number: u64
+    /// Who found the house full since LiveLAN was switched on.
+    turned: Vec<std.sys.IpAddr>
+    window: Window
 }
 
 priv fn viewers_new() -> Viewers {
-    Viewers { access: .None, media: .None, published: .None, stream: 0, sessions: [], failures: [] }
+    Viewers {
+        access: .None, media: .None, published: .None, stream: 0, sessions: [], failures: [],
+        last_number: 0, turned: [], window: window_new(),
+    }
 }
 
 priv fn digits(s: str) -> bool {
@@ -82,7 +102,9 @@ priv fn viewers_set_access(mut v: Viewers, access: Option<LiveLanAccess>) -> boo
     if !keep {
         v.sessions.clear()
         v.failures.clear()
+        v.window = window_new()
     }
+    if v.access is .None { v.turned.clear() }
     if access is .None { v.media = .None }
     v.access = access.clone()
     !keep
@@ -107,9 +129,11 @@ priv fn viewers_count(v: Viewers, now: u64) -> u64 {
     n
 }
 
-/// When every seat is taken: the viewer who gives one up to `address`. It belongs to the address with
-/// the most seats, which must have at least two more, so that nobody is displaced in turn.
+/// When every seat is taken: the viewer who gives one up to `address`. First one that only trickles. Else
+/// it belongs to the address with the most seats, which must have at least two more, so that nobody is
+/// displaced in turn.
 priv fn viewers_displaced(v: Viewers, address: std.sys.IpAddr, now: u64) -> Option<u64> {
+    if viewers_trickling(v, now) is .Some(i) { return .Some(i) }
     let mine: u64 = 0
     for s in v.sessions { if s.counts(now) && s.address == address { mine += 1 } }
     let best: Option<(u64, u64)> = .None
@@ -229,7 +253,10 @@ priv fn viewers_join(
             return .Ok(token.clone())
         }
     }
-    if viewers_count(v, now) >= access.max_viewers && viewers_displaced(v, address, now) is .None { return .Err(.Full) }
+    if viewers_count(v, now) >= access.max_viewers && viewers_displaced(v, address, now) is .None {
+        viewers_turn_away(mut v, address)
+        return .Err(.Full)
+    }
     if v.sessions.len() >= MAX_SESSIONS {
         // At most 32 sessions are watching, so one that is not always exists.
         let oldest: Option<u64> = .None
@@ -241,7 +268,10 @@ priv fn viewers_join(
         let .Some(i) = oldest else { return .Err(.Full) }
         let _ = v.sessions.try_remove(i)
     }
-    v.sessions.push(Session { token: fresh.clone(), address, seen: now, watching: false, stream: .None })
+    v.last_number += 1
+    v.sessions.push(Session {
+        token: fresh.clone(), address, seen: now, watching: false, stream: .None, number: v.last_number, sent: [0u64; 10],
+    })
     .Ok(fresh.clone())
 }
 
@@ -263,12 +293,17 @@ priv fn viewers_admit(mut v: Viewers, token: Option<str>, now: u64) -> Result<Ro
         return .Err(.Off)
     }
     if !v.sessions[i].counts(now) && viewers_count(v, now) >= access.max_viewers {
-        let .Some(leaving) = viewers_displaced(v, v.sessions[i].address, now) else { return .Err(.Full) }
+        let address = v.sessions[i].address
+        let .Some(leaving) = viewers_displaced(v, address, now) else {
+            viewers_turn_away(mut v, address)
+            return .Err(.Full)
+        }
         // Its next request finds every seat taken.
         v.sessions[leaving].watching = false
     }
     v.sessions[i].seen = now
     v.sessions[i].watching = true
+    if v.sessions[i].began is .None { v.sessions[i].began = .Some(now) }
     v.sessions[i].stream = .Some(v.stream)
     .Ok(root)
 }

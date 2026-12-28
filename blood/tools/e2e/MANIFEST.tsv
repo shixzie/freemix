@@ -200,6 +200,7 @@ deep_islands.sh	freemixd,freemix-cli	-	900	-	color	check	quiet
 doctor_tools.sh	freemixd,freemix-cli,freemix-desktop	chromium,libreoffice-impress,poppler-utils,pipewire,wireplumber,fontconfig,dbus	900	-	agents	check	chromium
 group_daemon.sh	freemixd,freemix-cli	libnss3-tools	900	AU-001	audio	check	-
 hls_low_latency.sh	freemixd,freemix-cli	chromium	900	-	outputs	check	quiet,chromium
+live_lan.sh	freemixd,freemix-cli	-	900	OR-017	outputs	check	-
 hls_player.sh	freemixd,freemix-cli	chromium	900	-	outputs	check	chromium
 hostile_tokens.sh	freemixd,freemix-cli	-	900	-	hostile	check	-
 inputs_daemon.sh	freemixd,freemix-cli	-	900	SW-016,IN-024,IN-009	playback	check	-

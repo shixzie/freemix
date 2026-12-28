@@ -337,6 +337,7 @@ pub fn validate_server_message(message: ServerMessage) -> () fails { WireError }
                     maximum: MAX_LIVE_LAN_VIEWERS.to_u64(),
                 }
             }
+            if status.load is .Some(load) { load.validate()? }
         },
         .PtzDesk(msg) => msg.validate()?,
         .PtzPresetsResponse(response) => {
