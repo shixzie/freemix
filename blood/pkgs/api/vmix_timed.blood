@@ -63,18 +63,23 @@ priv fn vmix_timed_room(presets: VmixPresets) fails { ApiError } {
 }
 
 /// Goes on with what is due. A step that is refused ends its task: the client
-/// has its answer already, and the document shows how far it came.
+/// has its answer already, and the document shows how far it came. While other
+/// changes wait for the disk no step is made; the next one makes up for it.
 pub fn vmix_tick(mut presets: VmixPresets, now_ms: u64) needs { VmixHost } {
     if !presets.tickets.is_empty() {
         presets.tickets.retain({ ticket => freemix.server.ShowHost.deck_result(ticket) == .Pending })
     }
     if !(presets.timed.any { row => now_ms >= row.next_ms }) { return }
+    // Orders for the recorders can take longer, and do not touch the show.
+    if freemix.ingress.Authority.waiting() is .Some(mark) &&
+        !freemix.ingress.Authority.settled(freemix.ingress.ShowMark { orders: false, ..mark }, false) { return }
     let .Ok(snapshot) = (try freemix.ingress.Authority.snapshot()) else { return }
     let rows = std.mem.take(mut presets.timed)
     let number: u64 = 0
+    let behind = false
     for row in move rows {
         number += 1
-        if now_ms < row.next_ms {
+        if now_ms < row.next_ms || behind {
             presets.timed.push(move row)
             continue
         }
@@ -83,7 +88,15 @@ pub fn vmix_tick(mut presets: VmixPresets, now_ms: u64) needs { VmixHost } {
             call: VmixCall { function: "", op: .Undo, parameters: [] }, id, now_ms, revision: snapshot.revision }
         // An earlier step of this call has moved the show on.
         if number > 1 { if (try freemix.ingress.Authority.snapshot()) is .Ok(fresh) { job.revision = fresh.revision } }
-        if (try vmix_step(mut job, mut presets, row)) is .Ok(.Some(next)) { presets.timed.push(move next) }
+        let .Ok(next) = (try vmix_step(mut job, mut presets, row)) else { continue }
+        // A step that waits for the disk counts as made: the next one looks at the show after it.
+        let sent = job.into_row(.None)
+        match sent.go_on(mut presets) {
+            .Some(.Err(_)) => continue,
+            .Some(.Ok(_)) => {},
+            .None => behind = true,
+        }
+        if next is .Some(more) { presets.timed.push(move more) }
     }
 }
 

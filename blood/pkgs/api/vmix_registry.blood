@@ -226,6 +226,9 @@ pub fn VmixOp.reads_show(op: VmixOp) -> bool {
         | .PtzDrive(_, _, _, _) | .PtzFocus(_) | .PtzRecall | .PtzStop | .PtzHome)
 }
 
+/// Whether it sets something going that takes inputs by itself, now or later.
+pub fn VmixOp.begins_takes(op: VmixOp) -> bool { op is .Script(_) | .KeyPress | .Go | .Replay(.Event(_, _)) }
+
 /// Why FreeMix has nothing that the function could act on. The listing groups by it.
 @derive(Copy, Eq, Show)
 pub enum VmixAbsence {

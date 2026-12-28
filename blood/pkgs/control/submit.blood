@@ -378,6 +378,7 @@ pub fn control_submit_at(
 
     // (c) Idempotent replay BEFORE deadline/revision checks.
     if project_answered(core, caller, cmd) is .Some(answer) { return answer }
+    if aim_refusal(core, caller, cmd) is .Some(refused) { return refused }
 
     // (d) Explicit deadline refusal before doing any work.
     if cmd.deadline_exceeded(now_ms) {
