@@ -187,6 +187,20 @@ The packaged system service narrows all of them together: `NoNewPrivileges`, no 
 `SystemCallFilter`, and FFmpeg still reads `/var/lib/freemix`, **where the access tokens are**. The service of a desktop
 user has much less of this. A decoder fault in FFmpeg is therefore the shortest way from a guest's video to an Admin token.
 
+### 6.1 What `freemix-cli doctor` starts
+
+An administrator may run `doctor` as root, so it starts nothing that a stranger can name. It STARTS only:
+
+- FreeMix's own programs in the folder of the running `freemix-cli` (`freemixd`, `freemix-desktop` and the others of `DOCTOR_PROGRAMS`);
+- Chromium at one of the seven places of `CHROMIUM_PLACES` (`pkgs/browser/chromium_launch.blood`): `/usr/lib/chromium/chromium`,
+  `/usr/lib64/chromium-browser/chromium-browser`, `/usr/lib/chromium-browser/chromium-browser`, `/opt/google/chrome/chrome`,
+  `/usr/bin/chromium`, `/usr/bin/chromium-browser`, `/usr/bin/google-chrome-stable`, in a folder of its own and with a clean environment;
+- `ffmpeg`, `ffprobe`, `fc-list`, `unshare` (which starts `/bin/sh`) and LibreOffice where the caller's own `PATH` finds them, as for every
+  command that the caller types. Whoever has a folder in it that strangers can write runs their programs anyway.
+
+A browser that a running `freemixd` names with `--browser-engine` is REPORTED with its path, and started only if it is one of
+the seven. Its file is not opened. Any local account may call a process `freemixd` and give it any command line.
+
 ## 7. What was attacked, for how long, and the result
 
 Everything in this table ran on 24 December on the shared tree of 18:10Z, development builds, Debian 13 on kernel 7.0, unless

@@ -29,3 +29,48 @@ test "install: a Chromium that is only a snap is told as one, also when a runnin
         for row in rows { assert cli_translate(row.text, "es") != row.text && cli_translate(row.fix, "es") != row.fix }
     }
 }
+
+priv service Started { fn started() -> Vec<str> }
+
+/// Writes down every program that is started. Each says that it is a Chromium that works.
+priv layer WatchedPrograms: std.sys.Process, Started {
+    let asked: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn started() -> Vec<str> { asked.with { a => a.clone() } }
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let name = cmd.program.clone()
+        asked.with { mut a => a.push(name) }
+        std.sys.Output { status: .Code { code: 0 }, stdout: "Chromium 143.0.7499.109\n<p>${DOCTOR_PAGE}</p>", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/usr/bin/freemix-cli" }
+    fn pid() -> u32 { 7 }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { let _ = code }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { let _ = pid; let _ = sig; fail std.os.Errno { code: std.os.ESRCH } }
+}
+
+test "install: a browser that only a process names is told and never started, for anybody can name one" {
+    if !std.os.linux() { return }
+    provide { freemix.catalog.Catalogs.BuiltIn, std.sys.MemFs, std.sys.Env.Test, WatchedPrograms } {
+        for dir in ["/tmp", "/opt/google/chrome", "/proc/42"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.make_dir_all(std.sys.temp_dir())?
+        std.sys.Fs.write_atomic("/tmp/other", b"planted")?
+        std.sys.Fs.write_atomic("/opt/google/chrome/chrome", b"ELF")?
+        std.sys.Fs.write_atomic("/proc/42/comm", b"freemixd\n")?
+        std.sys.Fs.write_atomic("/proc/42/cmdline", b"freemixd\0--browser-engine\0/tmp/other\0")?
+        let rows: Vec<DoctorRow> = []
+        doctor_web(mut rows)
+        assert Started.started().is_empty()
+        assert rows.len() == 1 && rows[0].word == "untried" && rows[0].state == .Warning && rows[0].text.contains("/tmp/other")
+        assert cli_translate(rows[0].text, "es") != rows[0].text && cli_translate(rows[0].fix, "es") != rows[0].fix
+        // One that is not there is told without the marks that would move the words on a screen.
+        std.sys.Fs.write_atomic("/proc/42/cmdline", b"freemixd\0--browser-engine=/tmp/\x1b[2Jnone\0")?
+        let none: Vec<DoctorRow> = []
+        doctor_web(mut none)
+        assert Started.started().is_empty() && none.len() == 1 && none[0].word == "silent" && !none[0].text.contains("\u{1b}")
+        // In one of the known places it is tried as before.
+        std.sys.Fs.write_atomic("/proc/42/cmdline", b"freemixd\0--browser-engine\0/opt/google/chrome/chrome\0")?
+        let known: Vec<DoctorRow> = []
+        doctor_web(mut known)
+        assert known.len() == 1 && known[0].word == "ok" && Started.started().len() == 2 && Started.started().all { name => name == "/opt/google/chrome/chrome" }
+    }
+}

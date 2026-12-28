@@ -215,7 +215,21 @@ priv fn doctor_web(mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Process,
     for named in doctor_engines() { doctor_engine(named, mut out) }
 }
 
+/// A program that only a process or a setting names is told, and never started: anybody may have put it there, and `doctor`
+/// may be run by root. SECURITY_REVIEW.md lists what is started.
+priv fn doctor_untried(id: str, path: str) -> DoctorRow {
+    DoctorRow { id: id.clone(), state: .Warning, word: "untried", text: "not tried, because it is not in one of the system's own folders: ${remote_clean(path)}", fix: "If you know this program, start it by hand with --version to see whether it runs." }
+}
+
 priv fn doctor_engine(named: Option<str>, mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let known = named.is_none()
+    if named is .Some(path) { for place in freemix.browser.CHROMIUM_PLACES { if place == path { known = true } } }
+    if named is .Some(path) && !known {
+        if freemix.browser.snap_link(path) { out.push(doctor_snap(true)) }
+        else if freemix.browser.chromium_there(path) { out.push(doctor_untried("web.chromium", path)) }
+        else { out.push(doctor_browser(remote_clean(path), DoctorSaid { there: false, code: .None, out: "", err: "" }, DoctorSaid { there: false, code: .None, out: "", err: "" })) }
+        return
+    }
     let found = freemix.browser.find_chromium(named)
     if found is .Snap(_) {
         out.push(doctor_snap(named.is_some()))

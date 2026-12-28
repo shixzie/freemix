@@ -17,10 +17,11 @@ pub enum ChromiumFound {
     Nothing
 }
 
-priv fn chromium_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok() }
+pub fn chromium_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok() }
 
-/// Follows links, because every command of a snap is one to snap itself.
-priv fn snap_command(path: str) -> bool needs { std.sys.Fs } {
+/// Whether this is the command of a snap, by its name and its links alone: every such command is a link to snap itself.
+/// Nothing is opened, so it may be asked of a path that a stranger named.
+pub fn snap_link(path: str) -> bool needs { std.sys.Fs } {
     let at = path.clone()
     for _ in 0..8 {
         if at.starts_with("/snap/bin/") || at.starts_with("/var/lib/snapd/snap/bin/") { return true }
@@ -30,6 +31,14 @@ priv fn snap_command(path: str) -> bool needs { std.sys.Fs } {
         if !to.starts_with("/") { break }
         at = to.clone()
     }
+    false
+}
+
+priv fn snap_command(path: str) -> bool needs { std.sys.Fs } {
+    if snap_link(path) { return true }
+    // A pipe or a device would keep whoever reads it.
+    let .Ok(st) = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) else { return false }
+    if st.kind != .File { return false }
     let fd = std.sys.Fs.open(path, .Read) catch { _ => return false }
     let head = std.bytes.Bytes.with_capacity(4_096)
     while head.len() < 4_096 {

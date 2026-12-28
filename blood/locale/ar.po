@@ -9581,6 +9581,14 @@ msgctxt "cli.1b41720fd952"
 msgid "Install the .deb file of Google Chrome, from google.com/chrome, as INSTALL.md describes under Package, and start freemixd without --browser-engine. The snap can stay."
 msgstr "ثبّت ملف .deb الخاص بـ Google Chrome من google.com/chrome، كما يشرح INSTALL.md تحت Package، وشغّل freemixd بدون --browser-engine. ويمكن أن تبقى نسخة snap."
 
+msgctxt "cli.2036b91692be"
+msgid "not tried, because it is not in one of the system's own folders: {a}"
+msgstr "لم يُجرَّب، لأنه ليس في أحد مجلدات النظام نفسه: {a}"
+
+msgctxt "cli.74cfbb3072ce"
+msgid "If you know this program, start it by hand with --version to see whether it runs."
+msgstr "إن كنت تعرف هذا البرنامج، فشغّله يدويًا مع --version لترى هل يعمل."
+
 msgctxt "cli.3949d8fbfbc6"
 msgid "this Chromium is a snap, which cannot run as FreeMix starts it; web pages cannot be inputs"
 msgstr "نسخة Chromium هذه snap، ولا يمكن أن تعمل بالطريقة التي يشغّلها بها FreeMix؛ لا يمكن أن تكون صفحات الويب مداخل"
