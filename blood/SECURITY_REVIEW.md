@@ -161,6 +161,22 @@ workbooks, databases, XML, HTML and RSS of feeds. The child has an empty environ
 lives, **the daemon parses the same bytes again in its own process.** Questions for the reviewer: is there a way in that
 skips the child, and can the two readings differ?
 
+**What of a project the child gets** (`pkgs/vetting/pack.blood`), the same for all three programs. By name, each up to the
+length that its own reader takes: `project.json`; in `journal/` the files `journal.log`, `journal_progress`,
+`journal_timers`, `script_runs`, `script_log.1.jsonl` and `script_log.jsonl`; and every file of a digest's name under
+`assets/` that starts like a Wasm module and has at most 256 KiB. Nothing else in the folder has an influence.
+
+- **Left out alone:** a named file that is missing, closed to us, a link or too long. The rest is tried. Its reader refuses
+  that file as well.
+- **Refused whole, without a child:** a project whose `assets/` or a folder in it cannot be listed, or whose files are more
+  than 256 MiB together.
+- **Not tried:** a project without a readable `project.json`. Every reader stops there, before it has read anything.
+- **Not the child's business:** media, which FFmpeg reads later; the LUT files of `luts/`, each of which has a child of its
+  own; and autosaves, in which the daemon only looks for the names of files that it could delete, without parsing them.
+
+With `--recover-to-checkpoint` the daemon's child takes the steps of that option, which reads on after a bad line of the
+journal. "Append inputs" of Studio's launcher has both projects tried, the one that gives and the one that gets.
+
 The command line and Studio do the same with projects and the other files they open (`pkgs/vetting`, `try_input.blood`
 in both programs). They keep good verdicts as notes in `~/.local/state/freemix/checked`, a folder of mode 700, so that the
 next start needs no child (`pkgs/vetting/memory.blood`). A note counts for one program file and for the SHA-256 of the
@@ -238,6 +254,7 @@ State on 24 December, 18:50Z. "Commit" is what the message of `195882b6` names a
 | Web routes hold bodies of 1 MiB before sign-in | commit | **mostly closed**: 4,096 bytes; forms of `/titles/action` and `/titles/preview` up to 98,304 |
 | A guest's offer can aim small UDP probes at addresses of the guest's choice, every 400 ms for 15 s | commit | **closed** in the tree since about 18:30Z, by `g2-rtc`: `pkgs/guest_media/guest_probe_hostile_tests.blood`. Not in the builds that section 7 attacked |
 | A playlist or redirect of a web stream can point at inner addresses, cloud metadata among them | `g3-stats` | **closed** in the tree since 18:22Z: `apps/freemixd/stream_gate.blood` judges each connection. RTSP redirects do not pass it, and a playlist can still make FFmpeg send a bare `CONNECT` line to an inner address |
+| A project could hide its journal, manifest or modules from the child that tries them first; see below | `project-open`, 28 December, by reading; repeated with the real `freemix-cli` | **closed** in the tree. In the daemon since `e5e315a80`, in the command line and Studio since `4ed56e06a`, both of 24 December |
 | FFmpeg decodes strangers' media as the daemon's account | this document | **open**, no owner |
 | A paired capture node can connect during a flood and never be asked for its camera again; 2 of 30 reconnections | `relay_crowd.sh`, this document | **open**; reported to slot `g2-social` |
 | Grants of an agent are not checked by the daemon | this document | **open by design**; say so to whoever gives out keys |
@@ -246,6 +263,20 @@ State on 24 December, 18:50Z. "Commit" is what the message of `195882b6` names a
 | `--vmix-files DIR`: any local process may create files there without limit | `g3-stats` | open, read in the source |
 | One router's colleagues share five wrong tokens a minute | `g3-stats` | open by design |
 | Tokens as arguments are visible in `ps` | `g3-stats` | open by design, with a warning |
+
+**A project that hid its files from the child.** The attacker needed a project folder that somebody opens, nothing more.
+Beside a journal that breaks its reader it held one of these: 300 other files in `journal/`, because only the first 255
+were packed, in the order of their names; one file there that cannot be read, or one of more than 160 MiB, because either
+ended the packing; or a `journal/` that can be entered but not listed. The child then got no journal, or was not started
+at all, and the program read the journal itself. With a `journal.log` that cannot be read, the same went for
+`project.json`; with 300 modules, for the module that a script names. The daemon also read `script_runs` and the script log
+without any child. What was lost is the child's protection: a fault of a reader ended the program, and the limits of time and
+memory did not hold. No such fault of a reader is known. `--recover-to-checkpoint` read the lines after a bad one, which the
+child had not reached. The rule of section 5.2 replaces all this. `vet_files.sh` has a case
+for each of the four and for the manifest, and the daemon and Studio have a test each with 300 files.
+
+Still open: the program reads the files again after the verdict, so whoever can change the folder at that moment is read
+without a child; the number of autosaves that the daemon searches at the start has no limit; and the names in `pack.blood` must be kept in step with the readers by hand.
 
 ## 9. Never reviewed or tried
 

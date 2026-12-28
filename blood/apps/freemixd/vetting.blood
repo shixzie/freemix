@@ -9,6 +9,8 @@ namespace freemixd_main
 pub enum VetKind {
     /// Files of a project, as `vet_pack` puts them together: the whole recovery and every title's first frame.
     Project
+    /// The same files for `--recover-to-checkpoint`, which reads on after a bad line of the journal, where recovery stops.
+    Checkpoint
     /// A title edit with the design it changes: see `freemix.control.try_title_edit`. The result is drawn.
     Edit
     /// A title template file.
@@ -33,12 +35,12 @@ pub enum VetKind {
     SelftestTrap
 }
 
-pub const VET_KINDS: [VetKind; 15] = [.Project, .Edit, .Template, .Playlist, .Lut, .Pdf, .Pptx, .Odp, .Font, .Picture,
+pub const VET_KINDS: [VetKind; 16] = [.Project, .Checkpoint, .Edit, .Template, .Playlist, .Lut, .Pdf, .Pptx, .Odp, .Font, .Picture,
     .Module, .Script, .Catalogue, .Feed, .SelftestTrap]
 
 priv fn vet_word(kind: VetKind) -> str {
     match kind {
-        .Project => "project", .Edit => "edit", .Template => "template", .Playlist => "playlist", .Lut => "lut",
+        .Project => "project", .Checkpoint => "checkpoint", .Edit => "edit", .Template => "template", .Playlist => "playlist", .Lut => "lut",
         .Pdf => "pdf", .Pptx => "pptx", .Odp => "odp", .Font => "font", .Picture => "picture", .Module => "module",
         .Script => "script", .Catalogue => "catalogue", .Feed => "feed", .SelftestTrap => "selftest-trap",
     }
@@ -207,5 +209,5 @@ priv fn vet_log(kind: VetKind, fault: freemix.vetting.VetFault) -> str {
 /// How long a child may take, apart from its limit of processor time. A project is read whole.
 priv fn vet_deadline_ms(kind: VetKind) -> u64 {
     // One push must not hold up the other feeds for long.
-    match kind { .Project | .Font => 30_000, .Feed => 3_000, _ => 10_000 }
+    match kind { .Project | .Checkpoint | .Font => 30_000, .Feed => 3_000, _ => 10_000 }
 }

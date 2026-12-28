@@ -80,8 +80,8 @@ pub fn refuse_project(root: str) -> Option<VetFault> needs { FileTrial, std.sys.
         FileTrial.open(VetOpen { place: root.clone() })
         return .None
     }
-    // What cannot be read whole is refused by the reader, with its own words.
-    let .Ok(.Some(pack)) = (try vet_pack_seen(root)) else { return .None }
+    // Without a manifest that can be read the reader stops at once, with its own words.
+    let .Some(pack) = vet_pack_seen(root) catch { _ => return .Some(.Crashed) } else { return .None }
     let .Some(before) = seen else { return FileTrial.refuse(VET_PROJECT, pack.bytes.view_of()) }
     // The bytes are in hand now, so they are asked for, not the files.
     let mark = before.with_bytes(pack)

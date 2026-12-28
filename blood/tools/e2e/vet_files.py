@@ -254,13 +254,37 @@ def notes():
     log = path + "/journal/journal.log"
     with open(log, "ab") as f: f.write(b"{")
     check(run(cut, marked=True)[0] != 0, "one byte from elsewhere in between, and a child read it again")
-    # What lies beside the journal cannot keep the journal from the child.
-    path = show("beside")
+    # What lies beside the journal cannot keep the journal from the child, which would then find nothing wrong.
+    def many(folder):
+        for i in range(300): open(folder + "/a%d" % i, "w").close()
+
+    def closed(folder):
+        open(folder + "/a", "w").close()
+        os.chmod(folder + "/a", 0)
+
+    def long(folder):
+        with open(folder + "/a", "wb") as f: f.truncate(161 << 20)
+
+    for name, beside in (("300 files", many), ("a file that cannot be read", closed), ("a file of 161 MiB", long), ("a folder that cannot be listed", lambda folder: os.chmod(folder, 0o300))):
+        path = show("beside-" + beside.__name__.strip("<>"))
+        check(run([CLI, "cut", path])[0] == 0, "a project with a journal")
+        with open(path + "/journal/journal.log", "ab") as f: f.write(MARK.encode() + b"-trap")
+        beside(path + "/journal")
+        code, _, err = run([CLI, "status", path], marked=True)
+        check(code == 1 and CRASHED in err, "%s: the child gets the journal all the same: %d %s" % (name, code, err[-200:]))
+        if beside is many:
+            code, out, err = run([PROBE, "project", "append", show("gets-inputs"), path], marked=True)
+            check(code == 1 and CRASHED in out + err, "%s: nor are its inputs appended to another project: %d %s" % (name, code, (out + err)[-200:]))
+        os.chmod(path + "/journal", 0o700)
+    # The other way round: the reader comes to the closed journal only after it has read the manifest.
+    path = show("closed-journal")
     check(run([CLI, "cut", path])[0] == 0, "a project with a journal")
-    with open(path + "/journal/journal.log", "ab") as f: f.write(MARK.encode() + b"-trap")
-    for i in range(300): open(path + "/journal/a%d" % i, "w").close()
-    os.chmod(path + "/journal/a7", 0)
-    check(run([CLI, "status", path], marked=True)[0] != 0 and CRASHED in run([CLI, "status", path], marked=True)[2], "the child gets the journal, whatever lies beside it")
+    body = json.load(open(path + "/project.json"))
+    body.get("project", body)["name"] = MARK + "-trap"
+    json.dump(body, open(path + "/project.json", "w"))
+    os.chmod(path + "/journal/journal.log", 0)
+    code, _, err = run([CLI, "status", path], marked=True)
+    check(code == 1 and CRASHED in err, "a journal that cannot be read: the child gets the manifest all the same: %d %s" % (code, err[-200:]))
 
 
 def bench():

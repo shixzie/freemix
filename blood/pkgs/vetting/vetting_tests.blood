@@ -38,23 +38,45 @@ test "vetting limits: a refused one stops the child, but for address space on ma
     assert !vet_must_hold(5, false)
 }
 
-test "vetting pack: files beside the journal cannot keep it from the child" {
+test "vetting pack: what lies beside the files of a project cannot keep them from the child" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/s/a.freemix/journal")?
-        std.sys.Fs.write_atomic("/s/a.freemix/project.json", "{}")?
-        std.sys.Fs.write_atomic("/s/a.freemix/journal/journal.log", "the-journal")?
+        std.sys.Fs.write_atomic("/s/a.freemix/project.json", "the-manifest")?
+        // Before the journal, also for a disk that lists by age.
         for i in 0..300u64 { std.sys.Fs.write_atomic("/s/a.freemix/journal/a${i}", "x")? }
-        let .Some(many) = vet_pack("/s/a.freemix")? else { assert false; return }
-        assert vet_contains(many.view_of(), "the-journal")
-        // One that cannot be opened, and a folder that does not say what is in it.
-        for shut in ["/s/a.freemix/journal/a7", "/s/a.freemix/journal"] {
+        for name in ["journal.log", "journal_progress", "journal_timers", "script_runs", "script_log.1.jsonl", "script_log.jsonl"] {
+            std.sys.Fs.write_atomic("/s/a.freemix/journal/${name}", "the-${name}.")?
+        }
+        // "": nothing is shut.
+        for shut in ["", "/s/a.freemix/journal/a7", "/s/a.freemix/journal"] {
             provide { VtShut(shut) } {
-                let .Ok(.Some(pack)) = (try vet_pack("/s/a.freemix")) else { assert false; return }
-                assert vet_contains(pack.view_of(), "the-journal")
+                let .Some(pack) = vet_pack("/s/a.freemix")? else { assert false; return }
+                for name in ["manifest", "journal.log.", "journal_progress.", "journal_timers.", "script_runs.", "script_log.1.jsonl.", "script_log.jsonl."] {
+                    assert vet_contains(pack.view_of(), "the-${name}")
+                }
             }
         }
-        // The reader refuses these itself, so there is nothing to try.
-        provide { VtShut("/s/a.freemix/journal/journal.log") } { assert (try vet_pack("/s/a.freemix")).is_err() }
+        // The reader refuses this one too, but only after the manifest: so the manifest is tried all the same.
+        provide { VtShut("/s/a.freemix/journal/journal.log") } {
+            let .Some(pack) = vet_pack("/s/a.freemix")? else { assert false; return }
+            assert vet_contains(pack.view_of(), "the-manifest") && !vet_contains(pack.view_of(), "the-journal.log.")
+        }
+        provide { VtShut("/s/a.freemix/project.json") } { assert vet_pack("/s/a.freemix")? is .None }
+    }
+}
+
+test "vetting pack: every module goes in, and modules that cannot be listed refuse the project" {
+    provide { std.sys.MemFs, FileTrial.Off } {
+        std.sys.Fs.make_dir_all("/s/a.freemix/assets/ab")?
+        std.sys.Fs.write_atomic("/s/a.freemix/project.json", "{}")?
+        let rest = "0000000000000000000000000000000000000000000000000000000000"
+        for i in 1000..1300u64 { std.sys.Fs.write_atomic("/s/a.freemix/assets/ab/ab${rest}${i}", "\u{0}asm module ${i}.")? }
+        let .Some(pack) = vet_pack("/s/a.freemix")? else { assert false; return }
+        for i in 1000..1300u64 { assert vet_contains(pack.view_of(), "module ${i}.") }
+        assert refuse_project("/s/a.freemix") == .None
+        for shut in ["/s/a.freemix/assets", "/s/a.freemix/assets/ab"] {
+            provide { VtShut(shut) } { assert (try vet_pack("/s/a.freemix")).is_err() && refuse_project("/s/a.freemix") == .Some(.Crashed) }
+        }
     }
 }
 

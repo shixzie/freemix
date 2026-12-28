@@ -31,6 +31,24 @@ test "foreign files: the launcher refuses a project that the checker failed on, 
     }
 }
 
+/// A checker that fails on whatever has `bad` in it.
+layer TrialWord(bad: str): freemix.vetting.FileTrial needs { freemix.vetting.FileTrial } {
+    fn refuse(word: str, bytes: [u8]) -> Option<freemix.vetting.VetFault> { if freemix.vetting.vet_contains(bytes, bad) { .Some(.Crashed) } else { .None } }
+    ..
+}
+
+test "foreign files: 300 files beside the journal do not hide it from the checker" {
+    provide { std.sys.MemFs, freemix.vetting.FileTrial.Off } { provide { TrialWord("Trapping Journal") } {
+        freemix.persistence.save_project_bundle("/s/a.freemix", freemix.model.Project { name: "A" })?
+        let task = freemix.studio.LauncherTask.Open { project: "/s/a.freemix" }
+        assert (try project_trusted(task)).is_ok()
+        std.sys.Fs.make_dir_all("/s/a.freemix/journal")?
+        for i in 0..300u64 { std.sys.Fs.write_atomic("/s/a.freemix/journal/a${i}", "x")? }
+        std.sys.Fs.write_atomic("/s/a.freemix/journal/journal.log", "Trapping Journal")?
+        assert (try project_trusted(task)) is .Err(why) && why.kind == .Refused
+    } }
+}
+
 test "foreign files: every word has a reader, and the refusal is in both languages" {
     provide { std.sys.MemFs } {
         for word in ["project", "svg", "cdl", "surface", "keys", "settings", "catalogue"] {

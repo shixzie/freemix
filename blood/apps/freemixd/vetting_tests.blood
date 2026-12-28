@@ -198,6 +198,33 @@ test "vetting: a project that fails the checker is left alone, and a stand-in ru
     }
 }
 
+test "vetting: 300 files beside the journal do not hide it from the checker" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let _ = ensure_daemon_bundle("show.freemix")?
+        std.sys.Fs.make_dir_all("show.freemix/journal")?
+        for i in 0..300u64 { std.sys.Fs.write_atomic("show.freemix/journal/a${i}", "x")? }
+        std.sys.Fs.write_atomic("show.freemix/journal/journal.log", "Trapping Journal")?
+        provide { VtJudge(["Trapping Journal"], .Crashed) } { assert choose_project(daemon_options("show.freemix")?)?.bundle == "show.standby.freemix" }
+    }
+}
+
+test "vetting: discarding the journal is tried as such, for it reads what recovery does not reach" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let _ = ensure_daemon_bundle("show.freemix")?
+        std.sys.Fs.make_dir_all("show.freemix/journal")?
+        std.sys.Fs.write_atomic("show.freemix/journal/journal.log", "not a record\nnor this\n")?
+        let .Some(pack) = freemix.vetting.vet_pack("show.freemix")? else { assert false; return }
+        assert try_input(.Project, pack.view_of()) == freemix.vetting.VetWork.refused("records")
+        assert try_input(.Checkpoint, pack.view_of()) != freemix.vetting.VetWork.refused("records")
+        let discarding = daemon_options("show.freemix")?
+        discarding.recover_to_checkpoint = true
+        provide { VtBad(.Checkpoint, .Crashed) } {
+            assert choose_project(daemon_options("show.freemix")?)?.bundle == "show.freemix"
+            assert choose_project(discarding)?.bundle == "show.standby.freemix"
+        }
+    }
+}
+
 // ---- Where the daemon reads ---------------------------------------------------
 
 /// Fails everything of one kind.

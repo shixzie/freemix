@@ -12,7 +12,7 @@ pub const VET_SELFTEST: str = "FREEMIX_VET_SELFTEST"
 /// Why the daemon must not read the bytes itself.
 @derive(Copy, Eq, Show)
 pub enum VetFault {
-    /// The child ended in any other way than by itself with status 0.
+    /// The child ended in any other way than by itself with status 0. Also a project that cannot be handed to it whole.
     Crashed
     /// It ran out of processor time or was still busy at the deadline.
     TooSlow

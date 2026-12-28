@@ -5,10 +5,10 @@ namespace freemixd_main
 // says so. The project itself stays as it was, not even locked, so it can be repaired meanwhile.
 
 priv const VET_STAND_INS: u64 = 3
-/// Why this project must not be opened. An unreadable one is left to the opening itself, whose message is better.
-priv fn vet_bundle(root: str) -> Option<freemix.vetting.VetFault> needs { Vetting, std.sys.Fs } {
-    let .Ok(.Some(pack)) = (try freemix.vetting.vet_pack(root)) else { return .None }
-    Vetting.check(.Project, pack.view_of())
+/// Why this project must not be opened. One without a readable manifest is left to the opening itself, whose message is better.
+priv fn vet_bundle(root: str, kind: VetKind = .Project) -> Option<freemix.vetting.VetFault> needs { Vetting, std.sys.Fs } {
+    let .Some(pack) = freemix.vetting.vet_pack(root) catch { _ => return .Some(.Crashed) } else { return .None }
+    Vetting.check(kind, pack.view_of())
 }
 
 /// `show.freemix` stands in as `show.standby.freemix`, then `show.standby-2.freemix`.
@@ -97,7 +97,7 @@ priv fn choose_project(options: DaemonRuntimeOptions) -> DaemonRuntimeOptions
     // Held while it is read, or this could be a project in the middle of someone's save. A lock that is
     // taken is reported where it is needed for good.
     let .Ok(lock) = (try freemix.persistence.lock_project_writer(root)) else { return options.clone() }
-    let found = vet_bundle(root)
+    let found = vet_bundle(root, if options.recover_to_checkpoint { .Checkpoint } else { .Project })
     std.sys.Fs.close_quiet(move lock)
     let .Some(fault) = found else { return options.clone() }
     if fault.passes_later() { fail BootError.Persistence { detail: "the project was not opened: ${fault.message()}" } }
