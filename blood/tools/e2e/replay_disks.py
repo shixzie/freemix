@@ -1,5 +1,6 @@
 """The cases of replay_disks.sh, which mounts the image of input 102 and cleans up. The show and the reader of the
 segments are those of replay_roots.py."""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -163,7 +164,13 @@ def stop_frozen(daemon):
     ended = time.monotonic() - began
     assert closed is not None, "the project was not closed before the daemon gave up on the disk"
     time.sleep(0.5)
-    # The kernel keeps the thread, and with it what is left of the process, until the thaw.
+    # The kernel keeps the thread, and with it what is left of the process and its open files, until the thaw. The next daemon
+    # may still have the state of the web devices, which is not on that disk.
+    assert daemon.p.poll() is None, "the disk did not hang any more"
+    locks = list(Path(os.environ.get("XDG_STATE_HOME") or BASE / "home").rglob("web-devices.lock"))
+    assert len(locks) == 1, locks
+    with locks[0].open("rb+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     freeze(False)
     code = daemon.p.wait(20)
     # The show ended in order and its project is closed. What is missing on that disk is said in the log.
