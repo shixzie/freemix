@@ -51,6 +51,54 @@ test "srt silent: a stream without sound is called once more for its pictures, p
     } }
 }
 
+test "srt silent: a listener asks for sound again when the caller without it stays away, and hears the next one" {
+    for late in [false, true] {
+        provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard, SrtFeeds.Live } {
+            let p = srt_project(.Listener)?
+            let id = p.inputs[2].id.value
+            let l = srt_args(["--srt-input", "${id}=listener:10.0.0.4:9000"])?
+            SrtFeeds.start(plan_srt_inputs(l, .Some(srt_native(p)), p)?, 0)?
+            for n in 0u64..100 { SrtFeeds.pump_once(n) }
+            SrtStage.end(1, SRT_MUTE)
+            for n in 100u64..200 { SrtFeeds.pump_once(n) }
+            assert SrtStage.count() == 2 && !srt_asks_sound(2)
+            // Nobody calls. For half a minute the next caller is taken for the same one.
+            let now = 29_000u64
+            SrtFeeds.pump_once(now)
+            assert SrtStage.count() == 2 && !SrtStage.child(2).gone
+            if late {
+                SrtFeeds.pump_once(31_000)
+                SrtFeeds.pump_once(31_050)
+                // The port is free only when the one before has ended.
+                assert SrtStage.count() == 2
+                SrtStage.end(2, "")
+                for n in 0u64..100 { SrtFeeds.pump_once(31_100 + n) }
+                now = 31_200
+                assert SrtStage.count() == 3 && SrtStage.child(2).gone && srt_asks_sound(3)
+            }
+            // No loss, and nothing that the operator would see.
+            let waiting = SrtFeeds.health(id, now)
+            assert waiting.retries == 0 && waiting.fault.is_none() && waiting.state == "listening" && !waiting.silent
+            // Somebody calls and plays for longer than the limit. Nothing ends the connection.
+            let child = SrtStage.count()
+            let (heard, shown) = (0u64, 0u64)
+            for n in 0u64..1_200 {
+                now += 33
+                SrtStage.give(child, srt_pixels((n % 200).to_u8()), if late { srt_tone(1_600, 0.5) } else { [] })
+                SrtFeeds.pump_once(now)
+                if SrtFeeds.take(id, 1_600) is .Some(tick) {
+                    if tick.picture.is_some() { shown += 1 }
+                    if tick.sound is .Some(s) && (s.any { x => x != 0.0 }) { heard += 1 }
+                }
+            }
+            let playing = SrtFeeds.health(id, now)
+            assert "${late} ${SrtStage.count()} ${playing.silent} ${playing.retries}" == "${late} ${child} ${!late} 0"
+            assert shown > 1_000 && (heard > 1_000) == late && (heard == 0) == !late
+            SrtFeeds.revoke(id)
+        } }
+    }
+}
+
 test "srt silent: missing pictures stay a fault, and an approval for sound alone is not muted" {
     let p = srt_project(.Caller)?
     let id = p.inputs[2].id.value

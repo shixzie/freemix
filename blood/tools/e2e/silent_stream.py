@@ -5,7 +5,7 @@ from url_lib import *
 BIN, WORK = sys.argv[1], sys.argv[2]
 OPERATOR = secrets.token_hex(32)
 RTSP, FILES, LATER, CALL = 11, 12, 13, 14
-NOTE = "the stream has no sound; it plays with silence"
+NOTE = "the stream has no sound; its pictures are opened alone"
 show, log = f"{WORK}/show.freemix", f"{WORK}/daemon.log"
 failed = []
 

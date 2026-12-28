@@ -5,7 +5,7 @@ namespace freemix.live_source
 // alone. FFmpeg fixes what it reads when it opens an address: sound that begins later is heard from the next connection
 // on, because every new one asks for it first.
 
-priv const NO_SOUND: str = "the stream has no sound; it plays with silence"
+priv const NO_SOUND: str = "the stream has no sound; its pictures are opened alone"
 
 /// Whether a playlist names a list of its own, often the one with its sound, that did not come or cannot be read. FFmpeg
 /// only warns, and opens the rest as if the stream had no more.

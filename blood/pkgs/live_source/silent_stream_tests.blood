@@ -6,7 +6,7 @@ priv const MUTE: str = "Stream map '' matches no streams.\nTo ignore this, add a
 priv const BLIND: str = "Stream map '' matches no streams.\nTo ignore this, add a trailing '?' to the map.\nFailed to set value '0:V:0' for option 'map': Invalid argument\nError parsing options for output file pipe:1.\nError opening output files: Invalid argument\n"
 priv const MUTE_LIST: str = "[Parsed_movie_0 @ 0x1] Stream specifier \"a:0\" did not match any stream\n[AVFilterGraph @ 0x2] Error processing filtergraph: Invalid argument\n[in#0 @ 0x3] Error opening input: Invalid argument\nError opening input file .\nError opening input files: Invalid argument\n"
 priv const BLIND_LIST: str = "[Parsed_movie_0 @ 0x1] Stream specifier \"v:0\" did not match any stream\n[AVFilterGraph @ 0x2] Error processing filtergraph: Invalid argument\n[in#0 @ 0x3] Error opening input: Invalid argument\nError opening input file .\nError opening input files: Invalid argument\n"
-priv const SAYS_SO: str = "the stream has no sound; it plays with silence"
+priv const SAYS_SO: str = "the stream has no sound; its pictures are opened alone"
 
 priv fn heard_spec(url: str, retries: u64 = 0) -> SourceSpec {
     let spec = url_spec(url, retries)
