@@ -2226,48 +2226,6 @@ pub struct WireLayerEffect {
     pub parameters: Vec<i32>,
 }
 
-@derive(Copy, Eq, Hash, Show, std.Json)
-pub enum SafeAreaGuide {
-    Action
-    Title
-    Ratio43
-    Ratio169
-    Ratio916
-    Outputs
-    CustomRect { x: u16, y: u16, width: u16, height: u16 }
-}
-
-pub fn SafeAreaGuide.token(guide: SafeAreaGuide) -> str {
-    match guide {
-        .Action => "action",
-        .Title => "title",
-        .Ratio43 => "4:3",
-        .Ratio169 => "16:9",
-        .Ratio916 => "9:16",
-        .Outputs => "outputs",
-        .CustomRect { .. } => "rect",
-    }
-}
-
-@derive(Eq, Show, std.Json)
-pub struct WireSafeAreaGuides {
-    pub guides: Vec<SafeAreaGuide>,
-}
-
-pub fn WireSafeAreaGuides.is_valid(selection: WireSafeAreaGuides) -> bool {
-    let rects: u64 = 0
-    let seen_ratios: u64 = 0
-    for guide in selection.guides {
-        if guide is .CustomRect { .. } {
-            rects += 1
-        }
-        if guide is .Ratio43 | .Ratio169 | .Ratio916 {
-            seen_ratios += 1
-        }
-    }
-    rects <= 8 && seen_ratios <= 3
-}
-
 pub const MAX_PTZ_PRESETS: u64 = 256
 
 @derive(Eq, Show, std.Json)

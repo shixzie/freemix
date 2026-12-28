@@ -1,0 +1,53 @@
+namespace freemix.protocol
+
+priv fn pgt_box(x: u32, y: u32, width: u32, height: u32) -> ProjectGuideBox { ProjectGuideBox { x, y, width, height } }
+
+test "project guides: the exact text of the command, the event and the snapshot" {
+    let guides = ProjectGuides { action: true, center_9_16: true, custom: [pgt_box(2_500, 2_005, 5_000, 6_050)] }
+    let text = "{\"action\":true,\"title\":false,\"center_4_3\":false,\"center_16_9\":false,\"center_9_16\":true,\"custom\":[{\"x\":2500,\"y\":2005,\"width\":5000,\"height\":6050}]}"
+    assert std.json.encode(guides) == text
+    let payload = CommandPayload.SetProjectGuides { guides: guides.clone() }
+    assert std.json.encode(payload) == "{\"SetProjectGuides\":{\"guides\":${text}}}"
+    assert std.json.decode<CommandPayload>(std.json.encode(payload))? == payload && payload.token() == "set_project_guides"
+    let request = ClientMessage.Command(media_command(payload))
+    assert decode_client_line(encode_client_line(request)?)? == request
+
+    let event = EventPayload.ProjectGuidesChanged { guides: guides.clone() }
+    assert std.json.encode(event) == "{\"ProjectGuidesChanged\":{\"guides\":${text}}}"
+    assert std.json.decode<EventPayload>(std.json.encode(event))? == event && event.kind() == "project_guides_changed"
+
+    let snapshot = test_snapshot()
+    snapshot.project_guides = guides.clone()
+    let line = encode_server_line(.Snapshot(snapshot.clone()))?
+    assert line.contains("\"project_guides\":${text}") && decode_server_line(line)? == .Snapshot(snapshot.clone())
+    snapshot.project_guides.custom.push(guides.custom[0])
+    assert (try snapshot.validate()).is_err()
+}
+
+test "project guides: a box must have a size and stay inside the picture, and eight different ones are the most" {
+    for row in [pgt_box(0, 0, 10_000, 10_000), pgt_box(9_999, 9_999, 1, 1), pgt_box(0, 9_999, 10_000, 1)] {
+        assert row.is_valid()
+        media_command(.SetProjectGuides { guides: ProjectGuides { custom: [row] } }).validate()?
+    }
+    for row in [pgt_box(0, 0, 0, 1), pgt_box(0, 0, 1, 0), pgt_box(1, 0, 10_000, 1), pgt_box(0, 1, 1, 10_000), pgt_box(10_000, 0, 1, 1),
+        pgt_box(4_294_967_295, 0, 1, 1), pgt_box(1, 1, 4_294_967_295, 1)] {
+        assert !row.is_valid()
+        assert (try media_command(.SetProjectGuides { guides: ProjectGuides { custom: [row] } }).validate()).is_err()
+    }
+    let full = ProjectGuides {}
+    for i in 0u32..8 { full.custom.push(pgt_box(i, 0, 50, 50)) }
+    full.validate()?
+    let twice = full.clone()
+    twice.custom[7] = twice.custom[0]
+    full.custom.push(pgt_box(8, 0, 50, 50))
+    assert (try twice.validate()).is_err() && (try full.validate()).is_err()
+}
+
+test "project guides: the words name every guide, with boxes in percent" {
+    let none = ProjectGuides {}
+    assert none.words().is_empty() && none.line() == "none"
+    let all = ProjectGuides { action: true, title: true, center_4_3: true, center_16_9: true, center_9_16: true,
+        custom: [pgt_box(2_500, 2_050, 5_000, 6_005), pgt_box(0, 9_999, 10_000, 1)] }
+    assert all.line() == "action title 4:3 16:9 9:16 box:25,20.5,50,60.05 box:0,99.99,100,0.01"
+    assert all.words().len() == 7
+}

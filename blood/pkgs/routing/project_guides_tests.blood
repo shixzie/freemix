@@ -1,0 +1,32 @@
+namespace freemix.routing
+
+priv fn pgr_box(x: u32, y: u32, width: u32, height: u32) -> freemix.protocol.ProjectGuideBox { freemix.protocol.ProjectGuideBox { x, y, width, height } }
+
+test "project guides: the words make the command, and the shown words make it again" {
+    let all = freemix.protocol.ProjectGuides { action: true, title: true, center_4_3: true, center_16_9: true, center_9_16: true,
+        custom: [pgr_box(2_500, 2_050, 5_000, 6_005), pgr_box(0, 9_999, 10_000, 1), pgr_box(0, 0, 10_000, 10_000)] }
+    let action = parse(std.text.split_whitespace("guides set 9:16 box:25,20.5,50,60.05 title action box:0,99.99,100,0.01 4:3 16:9 box:0,0,100.00,100.0"))?
+    assert action.payload() == .Some(.SetProjectGuides { guides: all.clone() }) && action.role() == .Graphics
+    assert read_guides(all.words())? == all
+    let none = parse(["guides", "set", "none"])?
+    assert none.payload() == .Some(.SetProjectGuides { guides: freemix.protocol.ProjectGuides {} })
+    let list = parse(["guides", "list"])?
+    assert list == .Guides && list.payload().is_none() && list.role() == .Viewer
+}
+
+test "project guides: unknown words, bad boxes and repetitions are refused in words" {
+    for (line, why) in [("guides", "guides list"), ("guides set", "guides list"), ("guides list 1", "guides list"), ("guides clear now", "guides list"),
+        ("guides set titles", "a guide is action"), ("guides set none title", "a guide is action"), ("guides set title title", "named once"),
+        ("guides set box:1,1,5,5 box:1.0,1,5,5", "named once"), ("guides set box:1,1,5", "inside the picture"), ("guides set box:1,1,5,5,5", "inside the picture"),
+        ("guides set box:0,0,0,5", "inside the picture"), ("guides set box:50,0,50.01,5", "inside the picture"), ("guides set box:0,0,-5,5", "inside the picture"),
+        ("guides set box:0,0,.5,5", "inside the picture"), ("guides set box:0,0,5.,5", "inside the picture"), ("guides set box:0,0,5.555,5", "inside the picture"),
+        ("guides set box:0,0,1000,5", "inside the picture"), ("guides set box:0,0,1.5.5,5", "inside the picture"), ("guides set box:0,0,+5,5", "inside the picture")] {
+        let .Err(error) = try parse(std.text.split_whitespace(line)) else { assert false; return }
+        assert error.message.contains(why)
+    }
+    let words: Vec<str> = []
+    for i in 1..=9 { words.push("box:0,0,${i},1") }
+    assert (try read_guides(words)).is_err()
+    let _ = words.pop()
+    assert read_guides(words)?.custom.len() == freemix.protocol.MAX_GUIDE_BOXES
+}

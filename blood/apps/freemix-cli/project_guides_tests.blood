@@ -1,0 +1,50 @@
+namespace freemix_cli_main
+
+test "local project guides: a selection is set, listed and kept in the project, and bad words change nothing" {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
+        let path = "marks.freemix"
+        assert run_cli(["new", path.clone()]).exit_code == 0
+        assert run_cli(["project-guides-list", path.clone()]).stdout.contains("guides title\n")
+        assert run_cli(["project-guides-set", path.clone(), "9:16", "box:25,20,50,60.5", "--expect", "0"]).stdout.contains("revision=1")
+        // Another edit takes nothing away.
+        assert run_cli(["preview", path.clone(), "4"]).exit_code == 0
+        let saved = load_session(path)?
+        let want = freemix.model.SafeAreaGuideSelection { title: false, center_9_16: true,
+            custom: [freemix.model.CustomGuide { x: 2_500, y: 2_000, width: 5_000, height: 6_050 }] }
+        assert saved.revision == 2 && saved.project.safe_area_guides == want
+        let list = std.json.decode<GuidesList>(run_cli(["project-guides-list", path.clone(), "--json"]).stdout)?
+        assert list.revision == 2 && list.project_guides.line() == "9:16 box:25,20,50,60.5"
+        for words in [["project-guides-set", path.clone(), "titles"].to_vec(), ["project-guides-set", path.clone()].to_vec(),
+            ["project-guides-set", path.clone(), "box:0,0,101,5"].to_vec(), ["project-guides-set", path.clone(), "title", "--expect", "1"].to_vec()] {
+            assert run_cli(words).exit_code != 0
+        }
+        assert load_session(path)?.revision == 2
+        assert run_cli(["project-guides-set", path.clone(), "none"]).exit_code == 0
+        assert load_session(path)?.project.safe_area_guides.is_empty()
+    }
+}
+
+test "remote project guides: the list is public and a change needs an editor" {
+    assert remote_role(remote_parsed("127.0.0.1:9 guides list --json")?.action) == .Viewer
+    let q = remote_parsed("127.0.0.1:9 guides set title 4:3 --expect-revision 5")?
+    assert remote_role(q.action) == .Graphics && q.expect_revision == .Some(5)
+    assert remote_refused("127.0.0.1:9 guides set 5:4") && remote_refused("127.0.0.1:9 guides list --expect-revision 3")
+}
+
+test "agent guides: a selection is set and read in the same words, and an empty one draws none" {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
+        assert run_cli(["new", "told.freemix"]).exit_code == 0
+        assert run_cli(["project-guides-set", "told.freemix", "action", "box:0,0,10,10"]).exit_code == 0
+        let session = load_session("told.freemix")?
+        let s = freemix.control.snapshot_from_show(session.show, session.revision, freemix.control.ControlConfig.demo().server.engine_identity())
+        assert agent_routes(s).guides == ["action", "box:0,0,10,10"]
+        assert agent_extra_owns("outputs.setGuides")
+        let .Change(.SetProjectGuides { guides }) = agent_extra_plan("outputs.setGuides", adt_args("{'guides':['action','box:0,0,10,10']}"), "q")? else { assert false; return }
+        assert guides == s.project_guides
+        let .Change(.SetProjectGuides { guides: empty }) = agent_extra_plan("outputs.setGuides", adt_args("{'guides':[]}"), "q")? else { assert false; return }
+        assert empty == freemix.protocol.ProjectGuides {}
+        for args in ["{}", "{'guides':'title'}", "{'guides':['titles']}", "{'guides':['title','title']}", "{'guides':[1]}", "{'guides':['box:0,0,0,1']}"] {
+            assert aet_sent("outputs.setGuides", args).starts_with("invalid_argument")
+        }
+    }
+}

@@ -36,6 +36,7 @@ pub enum OutputAction {
     Display { slot: freemix.protocol.DisplayOutputSlot, config: Option<freemix.protocol.DisplayOutputConfig>, revision: u64 }
     Route { slot: freemix.protocol.WireLogicalOutputSlot, config: Option<freemix.protocol.WireLogicalOutputConfig>, revision: u64 }
     FadeSetting { operation: freemix.protocol.FadeToBlackSettingsCommand, revision: u64 }
+    ProjectGuides { guides: freemix.protocol.ProjectGuides, revision: u64 }
     Bank { operation: freemix.protocol.BankCommand, revision: u64 }
     Inputs { operation: freemix.protocol.InputCommand, revision: u64 }
     SetEditLock { scope: freemix.protocol.EditLockScope, locked: bool, revision: u64 }
@@ -185,6 +186,7 @@ pub struct OutputView {
     pub can_preview_mix: bool = false
     pub routes: Vec<freemix.protocol.WireLogicalOutputConfig> = []
     pub fade_settings: freemix.protocol.FadeToBlackSettings = freemix.protocol.FadeToBlackSettings {}
+    pub project_guides: freemix.protocol.ProjectGuides = freemix.protocol.ProjectGuides {}
     pub displays: Vec<freemix.protocol.DisplayRoute> = []
     pub signals: Vec<freemix.protocol.DisplaySignalStatus> = []
     pub can_inspect: bool = false
@@ -325,7 +327,7 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
         live_lan: m.live_lan.clone(), live_lan_status: m.live_lan_status.clone(),
         outputs: m.outputs.map { row => OutputChoice { id: row.output.value, name: row.name.clone() } },
         audio_buses: m.audio_buses.map { row => OutputChoice { id: row.id.value, name: row.name.clone() } },
-        mix_numbers: m.mix_numbers.clone(), routes: m.logical_outputs.clone(), fade_settings: m.fade_settings.clone(),
+        mix_numbers: m.mix_numbers.clone(), routes: m.logical_outputs.clone(), fade_settings: m.fade_settings.clone(), project_guides: m.project_guides.clone(),
         secondary_mixes: m.secondary_mixes.clone(), secondary_mix_states: m.secondary_mix_states.clone(),
         stingers: m.stingers.clone(), mix_frame: m.mix_frame,
         show_rate: m.show_rate, playlist: m.playlist_status.clone(),
@@ -791,6 +793,7 @@ priv fn label_of(action: OutputAction) -> str {
         .Display { slot, config, .. } => if config is .Some(_) { "Save display ${slot.number()}" } else { "Clear display ${slot.number()}" },
         .Route { slot, config, .. } => if config is .Some(_) { "Save route ${slot.number}" } else { "Clear route ${slot.number}" },
         .FadeSetting { .. } => "Fade to Black setting",
+        .ProjectGuides { .. } => "Project guides",
         .Bank { operation, .. } => operation.token().replace("_", " "),
         .Inputs { operation, .. } => operation.token().replace("_", " "),
         .SetEditLock { scope, locked, .. } => match scope {
@@ -871,7 +874,7 @@ priv fn send_action(mut s: OutputSession, action: OutputAction, tag: Option<Edit
     if action is .Grid { slot, definition, base } { return send_grid(mut s, label, slot, definition, base, now_ms) }
     if action is .Point { target, x, y, grid } { return send_point(mut s, label, target, x, y, grid, now_ms) }
     let base_revision: Option<u64> = match action {
-        .Display { revision, .. } | .Route { revision, .. } | .FadeSetting { revision, .. } | .Bank { revision, .. } |
+        .Display { revision, .. } | .Route { revision, .. } | .FadeSetting { revision, .. } | .ProjectGuides { revision, .. } | .Bank { revision, .. } |
         .Playlist { revision, .. } | .Inputs { revision, .. } | .Shortcut { revision, .. } | .SetEditLock { revision, .. } => .Some(revision),
         _ => .None,
     }
@@ -954,6 +957,10 @@ priv fn send_action(mut s: OutputSession, action: OutputAction, tag: Option<Edit
         .FadeSetting { operation, .. } => {
             guarded = true
             .ConfigureFadeToBlack(operation.clone())
+        }
+        .ProjectGuides { guides, .. } => {
+            guarded = true
+            .ConfigureProjectGuides(guides.clone())
         }
         .Bank { operation, .. } => {
             guarded = true

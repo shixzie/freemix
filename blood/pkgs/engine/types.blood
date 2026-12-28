@@ -622,6 +622,8 @@ pub enum EngineCommand {
     SetFadeToBlackOutput { output: freemix.types.OutputId, affected: bool }
     /// The output's own length. `None` follows the length of each fade.
     SetFadeToBlackOutputDuration { output: freemix.types.OutputId, duration_frames: Option<u32> }
+    /// All the guides of the project at once. See `project_guides.blood`.
+    SetProjectGuides { guides: freemix.model.SafeAreaGuideSelection }
     TakeOverlay { channel: u8, source: freemix.types.InputId }
     UpdateOverlay { channel: u8, source: freemix.types.InputId }
     OverlayOff { channel: u8 }
@@ -915,6 +917,7 @@ pub enum EngineEvent {
     SceneReferenceChanged { scene: freemix.types.SceneId }
     /// Which outputs Fade to Black fades, or how long one takes. A new curve is a switcher event.
     FadeToBlackSettingsChanged
+    ProjectGuidesChanged
 }
 
 /// Accepted command summary stored in durable receipts.
@@ -1049,6 +1052,8 @@ pub struct ShowState {
     pub live_lan: freemix.model.LiveLanConfig = freemix.model.default_live_lan()
     pub multiviews: Vec<freemix.model.MultiviewSlot> = []
     pub display_outputs: Vec<freemix.model.DisplayOutputEntry> = []
+    /// What the project draws for its operators. Never part of a clean picture.
+    pub safe_area_guides: freemix.model.SafeAreaGuideSelection = freemix.model.default_safe_area_guides()
     pub project_locked: bool
     pub history: ShowHistory
     pub current_frame: u64

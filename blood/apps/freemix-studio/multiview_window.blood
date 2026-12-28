@@ -64,6 +64,7 @@ priv struct WallBoard {
     priv undo: Ref
     priv redo: Ref
     priv note: TextLine
+    priv guides: GuidePanel
     priv tone: freemix.studio_admin.OutputTone = .Quiet
     // The slot and grid the editor was loaded from. Slot 0 means not loaded.
     priv slot: u8 = 0
@@ -152,6 +153,7 @@ priv fn build_wall(lang: freemix.ui.GuideLanguage) -> WallBoard needs { OutputKi
     let _ = wall_text(root, 680.0, 96.0, 320.0, wall_say(lang, "Confidence", "Confianza"), true)
     let panes = [picture_pane(root, wall_say(lang, "Live multiview picture", "Imagen en directo del multiview"), GRID_SPOT),
         picture_pane(root, wall_say(lang, "Live confidence picture", "Imagen en directo de confianza"), CONF_SPOT)].to_vec()
+    let guides = build_guide_panel(root, picks, lang)
     let _ = wall_text(root, 20.0, 470.0, 145.0, wall_say(lang, "Saved grid", "Cuadrícula guardada"), true)
     let _ = wall_text(root, 170.0, 470.0, 495.0, wall_say(lang, "Check a cell to show its audio meters. ⌥⌘1–9 switches cells 1–9.",
         "Marca una celda para ver sus medidores de audio. ⌥⌘1–9: celdas 1–9."))
@@ -209,7 +211,7 @@ priv fn build_wall(lang: freemix.ui.GuideLanguage) -> WallBoard needs { OutputKi
     let redo = push_button(root, picks, guide_label("Redo Show Edit", lang), TAG_REDO, spot(842.0, 664.0, 160.0, 28.0, WALL_H))
     let note = wall_text(root, 20.0, 698.0, 980.0)
     WallBoard { win, picks, header, link, slots, tip, panes, name, columns, rows, cells, boxes, box_names, confidence, display, labels, tally, clocks,
-        meters, meters_all, meters_none, hint, save, revert, keep, wipe, undo, redo, note, lang, desk: wall_meter_desk(new_grid(1)) }
+        meters, meters_all, meters_none, hint, save, revert, keep, wipe, undo, redo, note, guides, lang, desk: wall_meter_desk(new_grid(1)) }
 }
 
 priv fn build_wall_menus(picks: Ref, lang: freemix.ui.GuideLanguage) -> Ref needs { OutputKit, StudioWords } {
@@ -578,6 +580,7 @@ priv fn paint_wall(mut b: WallBoard, view: freemix.studio_admin.OutputView, now:
     for control in [b.name, b.columns, b.rows, b.confidence, b.labels, b.tally, b.clocks] { OutputKit.enable(control, editable) }
     OutputKit.enable(b.display, editable && draft.confidence != .None)
     paint_meters(mut b, view, draft, loaded, editable)
+    paint_guides(mut b.guides, view, lang)
     put(mut b.hint, if loaded && view.online { wall_hint(b, view, draft, saved) } else { "" })
     OutputKit.enable(b.save, editable && changed && !conflict && ready && !waiting)
     OutputKit.enable(b.revert, loaded && view.online && (conflict || draft != (b.base.clone() ?? new_grid(slot))))
@@ -693,6 +696,8 @@ priv fn take_wall(mut b: WallBoard, view: freemix.studio_admin.OutputView, now: 
         if tag == TAG_MINIMIZE { OutputKit.minimize(b.win, .None) }
         if !view.online || b.slot != slot { continue }
         if tag == TAG_LOAD { load_grid(mut b, view, slot) }
+        if tag == WALL_GUIDES_LOAD { load_guides(mut b.guides, view.project_guides) }
+        if tag == WALL_GUIDES_SET && guides_action(b.guides, view) is .Some(action) { out.actions.push(action) }
         if tag == TAG_UNDO && view.undo_refusal is .None { out.actions.push(.Undo) }
         if tag == TAG_REDO && view.redo_refusal is .None { out.actions.push(.Redo) }
         if tag > TAG_CELL && tag <= TAG_CELL + 16 {
@@ -854,6 +859,7 @@ priv fn check_wall() -> bool needs { OutputKit, StudioWords } fails { OutputsErr
     locked.edit_refusal = .Some("read-only")
     paint_wall(mut b, locked, 9)
     if OutputKit.enabled(b.save) || OutputKit.enabled(b.wipe) || OutputKit.enabled(b.name) || OutputKit.enabled(b.boxes[0]) { return false }
+    if !check_guide_panel(mut b, view, 9) { return false }
     // An old picture is removed and cannot be clicked.
     paint_wall(mut b, view, 3 + STALE_NS)
     b.panes[0].at == 0 && wall_click(b, press) is .None

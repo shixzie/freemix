@@ -123,7 +123,8 @@ pub fn reduce_command(
         } else if (command is .SetMicAutomix { .. } | .SetInputPlugins { .. } | .SetSceneAnimation { .. } |
             .SetTitleAnimation { .. } | .SetVirtualSet { .. } | .EditCues { .. } | .EditMediaList { .. } | .StripDsp { .. } | .BusDsp { .. } | .Intercom { .. } | .Monitor { .. } | .SetAudioPatch { .. } | .SetOutputCeilings { .. } |
             .SetInputTriggers { .. } | .SetDrawBoard { .. } | .PutTitleDesign { .. } | .OverlayDesk { .. } |
-            .SetFadeToBlackCurve { .. } | .SetFadeToBlackOutput { .. } | .SetFadeToBlackOutputDuration { .. }) && events.len() == old_events {
+            .SetFadeToBlackCurve { .. } | .SetFadeToBlackOutput { .. } | .SetFadeToBlackOutputDuration { .. } |
+            .SetProjectGuides { .. }) && events.len() == old_events {
             // It said what was already so: keep the redo entries.
         } else {
             let _ = record_edit(mut show, command.clone(), inverse)
@@ -461,6 +462,7 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.live_lan = source.live_lan.clone()
     target.multiviews = source.multiviews.clone()
     target.display_outputs = source.display_outputs.clone()
+    target.safe_area_guides = source.safe_area_guides.clone()
     target.project_locked = source.project_locked
     target.history = source.history.clone()
     target.current_frame = source.current_frame
@@ -632,6 +634,10 @@ fn apply_command_body(
         }
         .SetFadeToBlackOutputDuration { output, duration_frames } => {
             apply_fade_output_duration(mut show, output, duration_frames, mut events)?
+            .Ok(.None)
+        }
+        .SetProjectGuides { guides } => {
+            apply_project_guides(mut show, guides, mut events)?
             .Ok(.None)
         }
         .SetFadeToBlackCurve { curve } => {

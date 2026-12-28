@@ -751,6 +751,7 @@ pub struct SnapshotMessage {
     pub shortcut_count: u16 = 0,
     pub receipts: ReceiptMark = ReceiptMark {},
     pub fade_to_black_settings: FadeToBlackSettings = FadeToBlackSettings {},
+    pub project_guides: ProjectGuides = ProjectGuides {},
 }
 
 pub fn SnapshotMessage.validate(msg: SnapshotMessage) -> () fails { WireError } {
@@ -762,6 +763,7 @@ pub fn SnapshotMessage.validate(msg: SnapshotMessage) -> () fails { WireError } 
     msg.validate_banks()?
     msg.validate_displays()?
     msg.validate_fade_settings()?
+    msg.project_guides.validate()?
     if msg.transition_elapsed_frames > msg.transition_duration_frames {
         fail WireError.InvalidField { field: "transition_elapsed_frames", value: "past end" }
     }
@@ -1157,6 +1159,8 @@ pub enum CommandPayload {
     Redo { expected_edit: u64 }
     SetEditLock { scope: EditLockScope, locked: bool }
     FadeToBlackSettings { operation: FadeToBlackSettingsCommand }
+    /// All the guides at once.
+    SetProjectGuides { guides: ProjectGuides }
 }
 
 pub fn CommandPayload.token(payload: CommandPayload) -> str {
@@ -1222,6 +1226,7 @@ pub fn CommandPayload.token(payload: CommandPayload) -> str {
         .Redo { .. } => "redo",
         .SetEditLock { .. } => "set_edit_lock",
         .FadeToBlackSettings { operation } => operation.token(),
+        .SetProjectGuides { .. } => "set_project_guides",
     }
 }
 
@@ -1332,6 +1337,7 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
             fail WireError.InvalidField { field: "slot", value: "${slot.number}" }
         },
         .FadeToBlackSettings { operation } => operation.validate()?,
+        .SetProjectGuides { guides } => guides.validate()?,
         .MultiviewSet { slot, definition } => {
             if slot < 1 || slot > 2 || (definition is .Some(d) && !d.is_valid()) {
                 fail WireError.InvalidField { field: "multiview", value: "invalid slot or definition" }
@@ -1506,6 +1512,7 @@ pub enum EventPayload {
     EditLockChanged { edit_locks: EditLockStatus, history: EditHistoryStatus }
     /// All of them, as in a snapshot.
     FadeToBlackSettingsChanged { settings: FadeToBlackSettings }
+    ProjectGuidesChanged { guides: ProjectGuides }
 }
 
 pub fn EventPayload.kind(payload: EventPayload) -> str {
@@ -1554,6 +1561,7 @@ pub fn EventPayload.kind(payload: EventPayload) -> str {
         .ScriptRunChanged { .. } => "script_run_changed",
         .EditLockChanged { .. } => "edit_lock_changed",
         .FadeToBlackSettingsChanged { .. } => "fade_to_black_settings_changed",
+        .ProjectGuidesChanged { .. } => "project_guides_changed",
     }
 }
 
@@ -1666,6 +1674,12 @@ pub fn DurableEventBatch.validate(batch: DurableEventBatch) -> () fails { WireEr
                 fail bad_fade_settings("event")
             }
             settings.validate()?
+        }
+        if kind == "project_guides_changed" {
+            let .Ok(.ProjectGuidesChanged { guides }) = (try std.json.decode<EventPayload>(batch.events[i].payload)) else {
+                fail bad_guides("event")
+            }
+            guides.validate()?
         }
     }
 }

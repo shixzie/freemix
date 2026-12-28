@@ -60,6 +60,7 @@ priv fn agent_example_fields(path: str) -> str {
         "outputs.setFade" => r#"{"fades":false}"#,
         "outputs.setFadeLength" => r#"{"frames":45}"#,
         "outputs.setFadeCurve" => r#"{"curve":"ease"}"#,
+        "outputs.setGuides" => r#"{"guides":["title","9:16","box:25,20,50,60.5"]}"#,
         "outputs.setLiveLan" => r#"{"source":"program","maxViewers":8}"#,
         "outputs.setDisplay" => r#"{"display":"display-1","source":"program"}"#,
         "access.revoke" => r#"{"device":"0123456789abcdef"}"#,

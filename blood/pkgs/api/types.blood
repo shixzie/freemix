@@ -145,6 +145,8 @@ pub struct ApiStatusView {
     pub inputs: Vec<ApiInputView>
     pub input_categories: Vec<freemix.protocol.InputCategoryStatus> = []
     pub overlays: Vec<ApiOverlayView>
+    /// The selection that `/api/monitor/guides` draws.
+    pub project_guides: freemix.protocol.ProjectGuides = freemix.protocol.ProjectGuides {}
     /// Present, and true, only while the program that controls the daemon has
     /// gone and the show runs on without it.
     @std.Json(omit_empty: true) pub controller_lost: Option<bool> = .None
@@ -322,6 +324,7 @@ pub fn api_status_view(snapshot: freemix.protocol.SnapshotMessage) -> ApiStatusV
         inputs,
         input_categories: snapshot.input_categories.clone(),
         overlays: snapshot_overlay_views(snapshot),
+        project_guides: snapshot.project_guides.clone(),
     }
 }
 

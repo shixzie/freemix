@@ -304,6 +304,19 @@ Unless a section says otherwise: no question is asked before an action, the gate
 - **Evidence:** `freemix.ui#shortcut control: Studio names conflicts before sending and
   keeps its own keys first`.
 
+### 3.14 Project guides
+
+- **Permission:** `edit_project`.
+- **Command:** `SetProjectGuides { guides }`: action safe, title safe, the centres of 4:3,
+  16:9 and 9:16, and up to 8 boxes in percent of the picture. It is in the Multiview
+  window, below the pictures that show the guides.
+- **Shows:** the guides of the show until the operator changes a control, then whether the
+  change is set, or that another session changed them.
+- **Refuses:** a selection that is already so, a box that is empty, outside the picture or
+  there twice, a ninth box, and any change under the project's padlock.
+- **Evidence:** `freemix.ui#studio: project guides need an editor and an unlocked project,
+  and follow the event`.
+
 ## 4. Keys, MIDI, HID and OSC
 
 ### 4.1 Keys of the console

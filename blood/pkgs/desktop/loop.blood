@@ -350,8 +350,8 @@ priv fn receive(mut desk: Desk, mut traffic: Traffic, canvas: Surface, lanes: La
                 if publish_monitor(mut desk, mut traffic, canvas, program, move png, now) { dirty = true }
                 if kept && adopt(mut desk, mut traffic, canvas, reference, program, move study) { dirty = true }
             },
-            .Guides(stamp, png) => {
-                accept_layer(mut desk, canvas, stamp, move png, now)
+            .Guides { stamp, guides, png } => {
+                accept_layer(mut desk, canvas, stamp, move png, now, guides)
                 dirty = true
             },
             .Audio(levels) => {

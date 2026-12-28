@@ -48,6 +48,8 @@ priv fn guide_window_phrases() -> Vec<(str, str)> {
         ("Save applies to all users of this output", "Guardar afecta a todo lo que usa esta salida"),
         ("Used by another grid. Clear disabled.", "La usa otra cuadrícula. No se puede quitar."), ("Matches saved route", "Igual que la ruta guardada"),
         ("This Fade to Black setting is unchanged.", "Este ajuste del fundido a negro no cambia."),
+        ("These guides are already set.", "Estas guías ya están aplicadas."),
+        ("A guide box is empty, outside the picture or there twice.", "Un recuadro de guía está vacío, fuera de la imagen o repetido."),
         ("Linear curve", "Curva lineal"), ("Ease curve", "Curva suave"), ("Smooth curve", "Curva muy suave"),
         ("Output {n} is left out, picture and sound. {why}.", "Salida {n}: no participa, ni imagen ni sonido. {why}."),
         ("Sound only: no Program picture. {why}", "Solo sonido: no muestra Programa. {why}"),

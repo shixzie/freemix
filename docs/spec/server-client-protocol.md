@@ -5661,6 +5661,18 @@ implementation). Each part adds its sentence here when it lands.
   sound gets there within that frame, without a step. The sound of every other
   output fades with Program. Its picture does so while it shows Program or, in a
   grid, in the Program cells; mix 2 and up fade the picture in their own length.
+- `SetProjectGuides { guides }` (`set_project_guides`) replaces the safe-area
+  guides that the project draws for its operators, and `ProjectGuidesChanged
+  { guides }` (`project_guides_changed`) and `project_guides` in every snapshot
+  tell them whole: `action`, `title`, `center_4_3`, `center_16_9`, `center_9_16`
+  and `custom`, up to 8 different boxes of `x`, `y`, `width` and `height` in
+  hundredths of a percent, inside the picture. It is a project edit with undo
+  that needs `edit_project`. Operator pictures and displays with `show_guides`
+  follow; clean outputs and recordings never carry guides. `GET /api/status`
+  has the same `project_guides`, and the layer of `GET /api/monitor/guides`
+  names what it draws in `X-FreeMix-Guides`: `action`, `title`, `4:3`, `16:9`,
+  `9:16` and `box:X,Y,WIDTH,HEIGHT` in percent with a space between, or `none`.
+  A client marks the layer as current only while the two agree.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

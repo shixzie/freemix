@@ -44,6 +44,7 @@ priv fn agent_synonyms(word: str) -> Vec<str> {
         "iso" | "isolated" => ["iso."],
         "meter" | "meters" | "levels" | "vu" | "peak" | "silent" => ["mixer.meters"],
         "aux" | "bus" => ["mixes.", "aux"],
+        "guides" | "guide" | "safe-area" | "title-safe" | "action-safe" => ["outputs.setguides", "outputs.routes"],
         "countdown" | "timer" | "stopwatch" | "clock" => ["clocks."],
         "whiteboard" | "annotate" | "draw" | "drawing" | "arrow" => ["telestrator."],
         "highlight" | "highlights" | "reel" => ["reels."],

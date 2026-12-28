@@ -1,5 +1,5 @@
 #!/bin/sh
-# SW-015. The quick check exercises both rates. For the ten-minute measurement
+# SW-014, SW-015. The quick check exercises both rates and edits the guides live. For the ten-minute measurement
 # run directly with FM_VERTICAL_CERT=1 and FM_VERTICAL_RATE=60/1 or 60000/1001.
 . tools/e2e/lib.sh
 need python3 ffmpeg ffprobe
