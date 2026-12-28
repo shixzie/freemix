@@ -187,7 +187,10 @@ priv fn confine_limits(want: Confinement) -> bool needs { Kernel } {
         // The hard limit of processor time kills. A second above it, the soft one says what happened.
         let pair: [u64; 2] = [row.1, if row.0 == 0 { row.1 + 1 } else { row.1 }]
         // macOS refuses a limit of the address space.
-        if Kernel.cfs_limit(row.0, mut pair) != 0 && (linux || row.0 != 5) { good = false }
+        if Kernel.cfs_limit(row.0, mut pair) == 0 || (!linux && row.0 == 5) { continue }
+        // Whoever started us may have forbidden dumps for good, as sudo does and `LimitCORE=0`. Then 1 is more than we may have.
+        let none: [u64; 2] = [0, 0]
+        if row.0 != 4 || Kernel.cfs_limit(4, mut none) != 0 { good = false }
     }
     good
 }
