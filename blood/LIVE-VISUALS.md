@@ -142,9 +142,11 @@ waits, of the same effect or of another: it is compiled within seconds
 too, and the one that waited is started again later. While an edit waits
 its slot has the `show.visual_notice` "shader edit waits for airtime".
 If several edited effects wait, one whose edit has to be started again
-must first be drawn for two seconds without a pause, and then compiles.
-Each further time that this ends without the edit being applied, it must
-be drawn twice as long. So transitions used in turn all get their edits.
+must first be drawn for two seconds, and then compiles. Short fades add
+up while the effect whose edit is ready is not drawn itself. Each further
+time that this ends without the edit being applied, it must be drawn
+twice as long. So transitions used in turn all get their edits, and so
+does one with short fades beside an edited effect that nobody uses.
 
 Use 1–30 ASCII letters, digits, hyphens or underscores for the key.
 In the Visual plug-in section set the key, enable it, and choose the

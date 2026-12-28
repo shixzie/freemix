@@ -20,7 +20,7 @@ priv fn finish(p: Port, mut a: Approval, now_us: u64, move pixels: Option<Vec<u8
 
 priv fn send_picture(p: Port, mut a: Approval, now_us: u64, move request: Request) needs { freemix.picture_ring.Sealed } {
     a.pending = .Some(Ticket { number: request.number, generation: request.generation, started_us: now_us })
-    if !drawn_lately(a.drawn_us, now_us) { a.drawn_from_us = now_us }
+    if a.drawn_us is .Some(last) && drawn_lately(a.drawn_us, now_us) { a.aired_us += now_us.saturating_sub(last) }
     a.drawn_us = .Some(now_us)
     let data = freemix.effects.FxControls {
         moment: freemix.effects.FxMoment { seconds: request.seconds, bpm: request.bpm, bar: request.bar },

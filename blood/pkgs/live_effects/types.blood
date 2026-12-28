@@ -38,9 +38,9 @@ pub struct Approval {
     priv again: bool = false
     /// When the show last sent a picture. An effect gets one only while it is drawn.
     priv drawn_us: Option<u64> = .None
-    /// The first picture of those that came without a pause up to `drawn_us`.
-    priv drawn_from_us: u64 = 0
-    /// How long it must be drawn to take the spare process from another edit that waits.
+    /// For how long it was drawn, in all its fades together, while an edit of another effect waited.
+    priv aired_us: u64 = 0
+    /// How much of that it needs to take the spare process from another edit that waits.
     priv stay_us: u64 = STAY_US
     priv change: Option<Change> = .None
     priv cleanup_failed: bool = false

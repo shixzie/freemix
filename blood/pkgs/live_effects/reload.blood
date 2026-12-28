@@ -25,9 +25,10 @@ priv struct Change {
 
 /// An effect without a picture for this long is not being drawn.
 priv const REST_US: u64 = 1_000_000
-/// A candidate that waits gives the spare process to an earlier edit whose effect has been drawn for this long without a
-/// pause. Each time that happens the same effect must be drawn twice as long for the next time. So two transitions in
-/// turn cannot take the process from each other at every fade, whatever the fades and the compiler take.
+/// A candidate that waits gives the spare process to an earlier edit whose effect has been drawn for this long since the
+/// candidate's own effect was. Short fades add up, or an effect that nobody uses would keep the process for good. Each
+/// time that happens the same effect must be drawn twice as long for the next time. So two transitions in turn cannot
+/// take the process from each other at every fade, whatever the fades and the compiler take.
 priv const STAY_US: u64 = 2_000_000
 
 priv fn drawn_lately(at: Option<u64>, now_us: u64) -> bool {
@@ -78,7 +79,10 @@ priv fn poll_edits(mut s: Survey, ports: [Port], mut workers: Vec<Approval>, now
     if (workers.any { a => a.cleanup_failed }) { return }
     for i in 0..workers.len() {
         if workers[i].change.is_none() { continue }
-        if !(workers[i].change is .Some(c) && c.waiting && !c.retiring) { return }
+        if !(workers[i].change is .Some(c) && c.waiting && !c.retiring) {
+            forget_air(mut workers)
+            return
+        }
         if saved_since(workers, i) {
             shelve(mut workers[i])
         } else if staying(workers, now_us) is .Some(next) {
@@ -97,7 +101,10 @@ priv fn poll_edits(mut s: Survey, ports: [Port], mut workers: Vec<Approval>, now
             if !followed(workers[i]) || (rank == 0 && !drawn_lately(workers[i].drawn_us, now_us)) { continue }
             if rank == 1 && !untried(workers[i]) { continue }
             check_edit(ports[i], mut workers[i], now_us)
-            if workers[i].change.is_some() { return }
+            if workers[i].change.is_some() {
+                forget_air(mut workers)
+                return
+            }
         }
     }
 }
@@ -122,9 +129,11 @@ priv fn staying(workers: [Approval], now_us: u64) -> Option<u64> {
 }
 
 priv fn stays(a: Approval, now_us: u64) -> bool {
-    if !a.again || !followed(a) || !drawn_lately(a.drawn_us, now_us) { return false }
-    if a.drawn_us is .Some(last) { last.saturating_sub(a.drawn_from_us) >= a.stay_us } else { false }
+    a.again && followed(a) && drawn_lately(a.drawn_us, now_us) && a.aired_us >= a.stay_us
 }
+
+/// The time on the air counts from the moment when a candidate begins to wait.
+priv fn forget_air(mut workers: Vec<Approval>) { for i in 0..workers.len() { workers[i].aired_us = 0 } }
 
 /// Ends the candidate without a word to the operator. The edit is tried again.
 priv fn shelve(mut a: Approval) {

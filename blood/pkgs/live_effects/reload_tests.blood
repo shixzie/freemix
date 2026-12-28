@@ -396,3 +396,30 @@ test "shader edits: two transitions used in turn, with fades that end just as an
         assert drain(mut workers)
     } } }
 }
+
+test "shader edits: a transition with short fades gets its edit although the one that waits belongs to an effect that nobody uses" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.picture_ring.Sealed } { provide { RtFiles } { provide { RtHelpers } {
+        let workers = rt_workers(["wash.fs", "wipe.fs"])?
+        let ports = ports_for(2)
+        defer drop_ports(move ports)
+        let survey = Survey {}
+        rt_run(ports, mut workers, mut survey, 1_000, [0, 1])
+        rt_save("wash.fs", "second")?
+        rt_run(ports, mut workers, mut survey, 2_000, [])
+        rt_save("wipe.fs", "second")?
+        rt_run(ports, mut workers, mut survey, 2_000, [])
+        assert edit_result(ports[0]) == .Some(.Waiting) && edit_result(ports[1]) == .Some(.Waiting)
+        // One second is the usual fade. None of them is long enough alone.
+        for _ in 0..5u64 {
+            rt_run(ports, mut workers, mut survey, 35_000, [])
+            rt_run(ports, mut workers, mut survey, 1_000, [0])
+        }
+        rt_run(ports, mut workers, mut survey, 2_000, [])
+        assert edit_result(ports[0]) == .Some(.Applied) && rt_current(workers[0])
+        // The other one was started again after it and waits as before.
+        assert edit_result(ports[1]) == .Some(.Waiting) && !rt_current(workers[1])
+        assert RtScript.starts() == 6 && RtScript.running() == 3
+        assert drain(mut workers)
+    } } }
+}
