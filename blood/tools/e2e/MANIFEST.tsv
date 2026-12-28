@@ -4,7 +4,7 @@
 # seconds: the median where TIMES.tsv has one; 900 for a script nobody has timed. The limit is three times as much.
 # features: the ids in roadmap.toml whose behaviour the script shows. It is evidence for a part, never acceptance.
 # kind: check judges the product, bench prints timings, survey tells what a machine or another program does.
-#library lib.sh data_lib.sh deep_speed_lib.sh mem_lib.sh omt_lib.sh pipewire_lib.sh relay_run.sh url_server.sh vmix_lib.sh web_lib.sh forky_root.sh portal_lib.sh soak_poll.sh wasm_tools.sh box_lib.sh otio.sh tls_lab.sh uvc_guest.sh mtc_tools.sh stream_receivers_install.sh
+#library lib.sh data_lib.sh deep_speed_lib.sh mem_lib.sh omt_lib.sh pipewire_lib.sh relay_run.sh url_server.sh vmix_lib.sh web_lib.sh forky_root.sh portal_lib.sh soak_poll.sh wasm_tools.sh box_lib.sh browser_lib.sh otio.sh tls_lab.sh uvc_guest.sh mtc_tools.sh stream_receivers_install.sh
 #mac hui_reference.sh mac_sitting.sh browser_mac.sh
 # needs: what the machine must offer: quiet (nothing beside it, its numbers judge), kernel (modules or block devices), desktop (a
 #   graphical session), cores32 (32 cores; with fewer the script may say "NO VERDICT: why" and end with 75, which is no pass),
@@ -21,6 +21,7 @@ ws_control.sh	freemixd	-	30	RC-008	daemon	check	-
 mcp_smoke.sh	freemixd,freemix-cli	-	30	RC-008	agents	check	-
 mcp_conformance.sh	freemixd,freemix-cli	-	50	RC-008	agents	check	-
 studio_rejoin.sh	freemixd,freemix-cli,freemix-rejoin-probe	-	110	-	daemon	check	-
+studio_stop.sh	freemixd,freemix-cli,freemix-rejoin-probe	-	900	-	daemon	check	-
 daemon_stop.sh	freemixd,freemix-capture-node,freemix-dsp-host,freemix-plugin-host	-	510	OR-001,AU-006	daemon	check	-
 daemon_crash.sh	freemixd,freemix-cli	strace	700	-	persistence	check	-
 daemon_crash_errors.sh	freemixd,freemix-cli	strace	690	-	persistence	check	-
@@ -108,6 +109,7 @@ browser_memory.sh	freemixd,freemix-cli,freemix-browser	chromium	90	IN-013	browse
 browser_hostile.sh	freemixd,freemix-cli,freemix-browser	chromium,dbus,pipewire,wireplumber,pulseaudio-utils	870	IN-013	browser	check	quiet,chromium
 browser_sound.sh	freemixd,freemix-cli,freemix-browser	chromium,dbus,pipewire,wireplumber,pulseaudio-utils	620	IN-013	browser	check	quiet,chromium
 browser_stuck.sh	freemixd,freemix-cli,freemix-browser	chromium	770	IN-013	browser	check	quiet,chromium
+browser_pages.sh	freemixd,freemix-cli,freemix-browser	chromium	900	IN-013	browser	bench	quiet,chromium
 catalogs_layout.sh	freemix-verify,freemix-web-probe	chromium	30	RC-016	languages	check	chromium
 catalogs_layout_daemon.sh	freemixd,freemix-cli,freemix-verify,freemix-web-probe	chromium	30	RC-016	languages	check	chromium
 deep_daemon.sh	freemixd	-	80	SW-009	color	check	quiet
@@ -147,6 +149,7 @@ camera_intercom.sh	freemixd,freemix-cli	clang,dotnet,libomtnet,libvmx,iproute2,a
 intercom_daemon.sh	freemixd,freemix-cli	chromium,libnss3-tools	170	AU-008	guests	check	chromium
 monitor_daemon.sh	freemixd,freemix-cli	dbus,pipewire,pipewire-pulse,wireplumber,pulseaudio-utils	60	AU-008	audio	check	-
 list_files.sh	freemixd,freemix-cli	-	30	IN-006	playback	check	-
+list_daemon.sh	freemixd,freemix-cli	-	900	IN-006	playback	check	-
 ltc_tools.sh	-	gcc,libsndfile1-dev,ltc-tools-source	30	-	timecode	survey	-
 ltc_files.sh	freemix-ltc-probe	-	40	-	timecode	check	-
 ltc_daemon.sh	freemixd,freemix-cli	-	130	-	timecode	check	-
@@ -173,6 +176,7 @@ bus_rack_daemon.sh	freemixd,freemix-cli	dbus,pipewire,pipewire-pulse,wireplumber
 ceiling_daemon.sh	freemixd,freemix-cli	-	900	AU-005	audio	check	-
 ceiling_live.sh	freemixd,freemix-cli	-	900	AU-005	audio	check	-
 clock_daemon.sh	freemixd,freemix-cli	-	900	OR-015,SW-013	schedule	check	-
+clock_stream.sh	freemixd,freemix-cli	-	900	SW-013	schedule	check	-
 commit_cost.sh	freemix-journal-probe	-	900	-	persistence	bench	quiet
 daemon_power.sh	freemixd,freemix-cli	e2fsprogs	900	-	persistence	check	kernel
 daemon_start.sh	freemixd,freemix-cli	-	900	-	daemon	check	quiet
@@ -185,6 +189,9 @@ hls_low_latency.sh	freemixd,freemix-cli	chromium	900	-	outputs	check	quiet,chrom
 hls_player.sh	freemixd,freemix-cli	chromium	900	-	outputs	check	chromium
 hostile_tokens.sh	freemixd,freemix-cli	-	900	-	hostile	check	-
 inputs_daemon.sh	freemixd,freemix-cli	-	900	SW-016,IN-024,IN-009	playback	check	-
+slides_daemon.sh	freemixd,freemix-cli	-	900	IN-009	playback	check	-
+delay_daemon.sh	freemixd,freemix-cli	-	900	IN-022	playback	check	-
+delay_load.sh	freemixd,freemix-cli	-	900	IN-022	playback	check	quiet
 cycle_daemon.sh	freemixd,freemix-cli	-	20	IN-024	switcher	check	-
 keymap_vmix.sh	freemixd,freemix-cli	-	900	-	surfaces	check	-
 keys_gnome.sh	freemixd,freemix-cli,freemix-desktop	gnome-shell,xdg-desktop-portal-gnome	900	RC-004	surfaces	check	desktop
@@ -229,6 +236,7 @@ stream_failover.sh	freemixd,freemix-cli	mediamtx,nginx,srt-tools	900	-	outputs	c
 stream_receivers.sh	freemixd,freemix-cli	mediamtx,nginx,srt-tools	900	-	outputs	check	-
 still_daemon.sh	freemixd,freemix-cli	-	20	SW-016	outputs	check	-
 strip_dsp_daemon.sh	freemixd,freemix-cli	-	900	AU-005	audio	check	-
+automix_daemon.sh	freemixd,freemix-cli	-	900	AU-007	audio	check	-
 talk_delay.sh	freemixd,freemix-cli,freemix-capture-node	chromium,pipewire,baresip	900	AU-008	audio	check	quiet,chromium
 telestrator_show.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	-	web	check	chromium
 tls_daemon.sh	freemixd,freemix-cli	mediamtx	900	-	network-inputs	check	-
