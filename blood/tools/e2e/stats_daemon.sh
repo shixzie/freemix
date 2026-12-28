@@ -108,6 +108,13 @@ heard() { # EXPRESSION over `rows`, waiting up to 20 s
         tries=$((tries + 1)); [ "$tries" -lt 100 ] || return 1; sleep 0.2
     done
 }
+alerts_say() { # EXPRESSION over `d`, what `alerts` answers, waiting up to 20 s. The check after it judges the last answer.
+    tries=0
+    cli alerts
+    until python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if eval(sys.argv[2]) else 1)' "$OUT" "$1" || [ "$tries" -ge 100 ]; do
+        tries=$((tries + 1)); sleep 0.2; cli alerts
+    done
+}
 
 run_daemon
 sleep 8
@@ -152,16 +159,12 @@ if [ -n "$TRUSTED" ]; then
     heard 'all(r["signed"] and r["fresh"] for r in rows)' || fail "every message is signed and fresh"
     pass "a firing rule reaches the receiver, signed and fresh"
 else
-    # Up to 20 s: a connection alone may take 5.
-    tries=0
-    cli alerts
-    until [ "$(field "$OUT" 'd["webhook"].get("last_error")')" = tls ] || [ "$tries" -ge 100 ]; do
-        tries=$((tries + 1)); sleep 0.2; cli alerts
-    done
+    # A connection alone may take 5 s.
+    alerts_say 'd["webhook"].get("last_error") == "tls"'
     [ ! -s "$HEARD" ] || fail "a receiver that nobody trusts was told something"
     check "a receiver that nobody trusts is tried, refused and told nothing" "$OUT" 'd["webhook"]["last_error"] == "tls" and d["webhook"]["delivered"] == 0'
 fi
-cli alerts
+alerts_say 'any(a["rule"] == "MemoryHigh" for a in d["health"]["alerts"]) and d["webhook"]["delivered"] >= '"$DELIVERED"
 check "the alert is active and the edit is kept" "$OUT" 'd["saved"] is True and any(a["rule"] == "MemoryHigh" for a in d["health"]["alerts"]) and d["webhook"]["delivered"] >= '"$DELIVERED"
 
 before=$(ps -o rss= -p "$DAEMON")
