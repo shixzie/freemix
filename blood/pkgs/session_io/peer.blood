@@ -115,7 +115,7 @@ priv fn session_line(id: u64, line: str, mut desk: VmixDesk, mut sequence: u64, 
     needs { freemix.server.SessionServer, freemix.api.VmixHost } {
     let report = freemix.server.SessionServer.submit_client_line(id, line, now)
     if report.outcome is .VmixFunctions { request_id, functions } {
-        session_functions(id, request_id.clone(), functions.clone(), mut desk, mut sequence, now)
+        session_functions(id, request_id, functions, mut desk, mut sequence, now)
     }
     !(report.state is .Closed || report.state is .Draining)
 }
