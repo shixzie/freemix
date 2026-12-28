@@ -54,17 +54,16 @@ test "journal flight: a trigger that first waits for a check of the disk fires o
             }
             assert jf_outcomes(core) == [InputTriggerOutcome.Fired { revision: 2 }].to_vec()
             assert core.revision() == 2 && core.show().current_program() == .Some(it_in(3)) && core.input_triggers.pending_len() == 0
-            assert jf_send(mut core, "ready", .SelectPreview { input: pc_id(2) }) is .Err(.Pending)
-            jf_serve(core, mut disk)
-            let _ = tick_control(mut core, 6, 198)
+            // The rule's take left input 2 on Preview, so a cut is enough to set it off again.
+            assert core.show().current_preview() == .Some(it_in(2))
             assert jf_send(mut core, "again", .Cut) is .Err(.Pending)
             jf_serve(core, mut disk)
-            for frame in 7..=12 {
+            for frame in 6..=12 {
                 let _ = tick_control(mut core, frame, frame * 33)
                 jf_serve(core, mut disk)
             }
-            assert jf_outcomes(core) == [InputTriggerOutcome.Fired { revision: 2 }, InputTriggerOutcome.Fired { revision: 5 }].to_vec()
-            assert core.revision() == 5 && jf_after_crash(jf_config())?.revision() == 5
+            assert jf_outcomes(core) == [InputTriggerOutcome.Fired { revision: 2 }, InputTriggerOutcome.Fired { revision: 4 }].to_vec()
+            assert core.revision() == 4 && jf_after_crash(jf_config())?.revision() == 4
             freemix.persistence.JournalLane.close()
         }
     }
