@@ -61,6 +61,8 @@ TRANSPORTS = {
     "srt-listener": ("udp", 21900, "srt://127.0.0.1:PORT?mode=caller&passphrase=impaired-path&transtype=live", "srt://127.0.0.1:21900", ["--listen"], ""),
     "http-ts": ("tcp", 21910, "http://127.0.0.1:21910/live.ts", "http://127.0.0.1:PORT/live.ts", [], None),
     "udp-ts": ("udp", 21920, "udp://127.0.0.1:PORT?pkt_size=1316", "udp://127.0.0.1:21920", [], None),
+    "rtp-ts": ("udp", 21930, "rtp://127.0.0.1:PORT?pkt_size=1316", "rtp://127.0.0.1:21930", [], None),
+    "tcp-ts": ("tcp", 21940, "tcp://127.0.0.1:21940?listen=1", "tcp://127.0.0.1:PORT", [], None),
 }
 
 
@@ -175,7 +177,7 @@ def transport(name, index, results):
     if out is None:
         args = to_server(name)
     else:
-        args = play + ["-f", "mpegts"] + (["-listen", "1"] if name == "http-ts" else []) + [out.replace("PORT", str(port))]
+        args = play + ["-f", "rtp_mpegts" if name == "rtp-ts" else "mpegts"] + (["-listen", "1"] if name == "http-ts" else []) + [out.replace("PORT", str(port))]
     base, good = None, True
     for case in CASES:
         # Every case starts with a fresh sender, so none runs out of film.

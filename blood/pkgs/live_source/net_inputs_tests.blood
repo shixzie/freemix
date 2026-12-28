@@ -1,0 +1,103 @@
+namespace freemix.live_source
+
+test "net inputs: RTP and TCP take a host and a port, and nothing of the address is on the command line" {
+    assert protocols("rtp://239.1.2.3:5004") == .Some("rtp,udp") && protocols("tcp://h:9000") == .Some("tcp") && protocols("tcp://[::1]:9000") == .Some("tcp")
+    // The last one is an OMT sender in a project. This reader would take it for a plain stream.
+    for bad in ["rtp://h", "tcp://h", "rtp://h:0", "tcp://h:65536", "tcp://h:x", "tcp://:9", "tcp://h:9/", "rtp://h:9/a", "tcp://h:9?listen=1", "tcp://u:p@h:9", "tcp://10.0.0.2:6400/omt"] {
+        assert protocols(bad) is .None
+    }
+    for (url, allowed) in [("rtp://media.example:9000", "rtp,udp"), ("tcp://media.example:9000", "tcp")] {
+        let (args, script) = url_run(url)?
+        for a in args { for part in ["media.example", "9000", "://"] { assert !a.contains(part) } }
+        assert script.starts_with("ffconcat version 1.0\nfile '${url}'\n") && script.contains("\noption protocol_whitelist '${allowed}'\n")
+        // Neither has a login, and only an SRT input listens.
+        assert !access_fits(url, Access { user: .Some("a"), password: .Some("b") }) && !access_fits(url, Access { query: .Some("listen=1") })
+        assert (try check_spec(SourceSpec { input: .Url(url.clone()), audio: true, srt_listener: true })) is .Err(.InvalidSpec)
+    }
+}
+
+test "net inputs: an RTP stream may get a second connection on air, and a TCP server may not" {
+    for (url, joins) in [("rtp://h:1", true), ("udp://h:1", true), ("srt://h:1", true), ("tcp://h:1", false), ("rtsp://h/a", false), ("http://h/a.ts", false)] {
+        assert joins_now(url_spec(url)) == joins
+    }
+    // An RTP packet can say by its number alone that it is Motion JPEG, whose chroma is centred.
+    assert seated_stream(.Url("tcp://h:1")) && !seated_stream(.Url("rtp://h:1"))
+}
+
+test "net inputs: a port that is taken, a payload without its description and a silent TCP server each have a reason" {
+    let bound = "[udp @ 0x3] bind failed: Address already in use\n"
+    let cases: Vec<(str, str, u8, SourceError)> = [
+        // The same fault as FFmpeg 9.1 and 7.1 end with it.
+        ("rtp://h:1", last_words(bound, "Inappropriate ioctl for device"), 231, .Busy)
+        ("udp://h:1", last_words(bound, "Input/output error"), 251, .Busy)
+        ("rtp://h:1", last_words("[rtp @ 0x3] Unable to receive RTP payload type 96 without an SDP file describing it", "Invalid data found when processing input"), 183, .UnsupportedMedia)
+        ("tcp://h:1", last_words("", "Invalid data found when processing input"), 183, .Unreachable)
+        ("tcp://h:1", last_words("[tcp @ 0x3] Connection to tcp://h:1 failed: Connection refused", "Connection refused"), 145, .Unreachable)
+    ]
+    provide { Told } { provide { Sources.Ffmpeg } {
+        for (url, log, code, error) in cases {
+            let id = Sources.open(url_spec(url))?
+            wide_later(1)
+            assert "${url} ${told(id, log, code)?}" == "${url} ${SourceState.Recovering { attempt: 1, error }}"
+            wide_later(100)
+            assert ScreenScript.live() == 1
+            Sources.close(id)?
+        }
+    } }
+}
+
+test "net inputs: MPEG-TS over RTP and over TCP plays, says why it stopped, and plays again when the sender is back" {
+    provide { Host, std.sys.Net.Live } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmnetin")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        if !make_stream(std.path.join(root, "whole.ts"), 30)? { return }
+        for kind in ["rtp", "tcp"] {
+            let port = free_port()?
+            let url = "${kind}://127.0.0.1:${port}"
+            let send: Vec<str> = if kind == "rtp" { ["-f", "rtp_mpegts", url.clone()] } else { ["-f", "mpegts", "${url}?listen=1"] }
+            let args: Vec<str> = ["-nostdin", "-v", "error", "-re", "-i", "whole.ts", "-map", "0", "-c", "copy"]
+            for a in send { args.push(a.clone()) }
+            // Nobody sends yet.
+            let id = Sources.open(SourceSpec { input: .Url(url.clone()), video: .Some(SMALL), audio: true, retries: 1000, stall_ms: 4_000 })?
+            for _ in 0..40 { Sources.poll(5) }
+            let first = background("ffmpeg", args, root)?
+            let got = collect(id, 25, 30_000)?
+            assert "${kind} ${got.ticks} ${got.images}" == "${kind} 25 25" && got.loud > 15
+            freemix.process.Processes.abort(first)?
+            // UDP says nothing of a sender that is gone, and a TCP connection does.
+            let until = std.sys.Clock.now() + 12_000 * NS_PER_MS
+            let why: Option<SourceError> = .None
+            while why is .None && std.sys.Clock.now() < until {
+                Sources.poll(5)
+                let _ = Sources.read(id, 1920)?
+                if Sources.status(id)?.state is .Recovering { error, .. } { why = .Some(error) }
+            }
+            if kind == "rtp" { assert why == .Some(.Stalled) } else { assert why == .Some(.Disconnected) || why == .Some(.Unreachable) }
+            let before = Sources.status(id)?.generation
+            let second = background("ffmpeg", args, root)?
+            let more = collect(id, 25, 30_000)?
+            assert "${kind} ${more.ticks} ${more.images}" == "${kind} 25 25" && more.loud > 15 && Sources.status(id)?.generation > before
+            Sources.close(id)?
+            freemix.process.Processes.abort(second)?
+        }
+    } } }
+}
+
+test "net inputs: RTP with a bare codec fails as unsupported, because only a description could say what it is" {
+    provide { Host, std.sys.Net.Live } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmbare")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        // Says whether there is an FFmpeg at all.
+        if !make_stream(std.path.join(root, "whole.ts"), 1)? { return }
+        let port = free_port()?
+        let sender = background("ffmpeg", ["-nostdin", "-v", "error", "-re", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=25", "-c:v", "mpeg4", "-g", "10",
+            "-f", "rtp", "rtp://127.0.0.1:${port}"], root)?
+        let id = Sources.open(SourceSpec { input: .Url("rtp://127.0.0.1:${port}"), video: .Some(SMALL), retries: 0, stall_ms: 20_000 })?
+        let got = collect(id, 1, 25_000)?
+        assert got.ticks == 0 && got.state == .Failed { error: .UnsupportedMedia }
+        Sources.close(id)?
+        freemix.process.Processes.abort(sender)?
+    } } }
+}

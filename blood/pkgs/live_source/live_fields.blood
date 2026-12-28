@@ -34,10 +34,10 @@ priv enum Relief {
 }
 
 /// Whether each connection to this address gets what is sent at that moment, so that a second one goes on where the
-/// first one is. UDP is sent whether anybody listens or not, and SRT is opened in its live mode. A playlist, a file or a
-/// recording begins at its beginning, and nothing that FFmpeg prints here tells one from a live stream: over HTTP, RTSP and
-/// RTMP both look the same.
-priv fn joins_now(spec: SourceSpec) -> bool { spec.input is .Url(url) && (url.starts_with("udp://") || url.starts_with("srt://")) }
+/// first one is. UDP and RTP are sent whether anybody listens or not, and SRT is opened in its live mode. A playlist, a
+/// file or a recording begins at its beginning, and nothing that FFmpeg prints here tells one from a live stream: over
+/// HTTP, RTSP, RTMP and plain TCP, where a server learns of each caller, both look the same.
+priv fn joins_now(spec: SourceSpec) -> bool { spec.input is .Url(url) && ["udp://", "rtp://", "srt://"].any { s => url.starts_with(s) } }
 
 /// The filters in front of a run that has yet to find out.
 priv fn listen_for_fields(spec: SourceSpec, look: Picture) -> str {

@@ -76,6 +76,8 @@ priv fn judge_url(log: str, code: u8, url: str) -> Verdict {
     if rtmp && rtmp_login(log) { return Verdict { error: .Denied, sure: false } }
     // The server was reached and refused the application or the stream.
     if told { return Verdict { error: .NotFound } }
+    // No sender can write into this one. What FFmpeg makes of it in the end is another error in each version.
+    if (url.starts_with("udp://") || url.starts_with("rtp://")) && log.contains("bind failed: Address already in use") { return Verdict { error: .Busy } }
     // A playlist behind a name that does not say so.
     if log.contains("not on whitelist") { return Verdict { error: .UnsupportedMedia } }
     let found = classify(if why.is_empty() { log } else { why }, code)
@@ -84,8 +86,8 @@ priv fn judge_url(log: str, code: u8, url: str) -> Verdict {
     Verdict { sure, error: match found {
         // Of a number that is this computer's, or a firewall that lets nothing out.
         .Denied | .Untrusted | .MissingStream => .Unreachable,
-        // All that FFmpeg says when an RTSP server hangs up before it answers.
-        .UnsupportedMedia => if url.starts_with("rtsp") { .Unreachable } else { found },
+        // All that FFmpeg says when an RTSP or a TCP server hangs up before it sends anything.
+        .UnsupportedMedia => if url.starts_with("rtsp") || url.starts_with("tcp://") { .Unreachable } else { found },
         .Decoder { .. } => if mentions(if why.is_empty() { log } else { why }, ["End of file", "Input/output error", "Network is down", "Broken pipe",
             "Software caused connection abort"]) { .Unreachable } else { found },
         _ => found,

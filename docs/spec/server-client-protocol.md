@@ -1386,7 +1386,10 @@ Protocol 2.46 adds network stream inputs (IN-015).
   the last picture, `black` shows black; audio fades to silence either
   way). The URL is at most 512 bytes of printable ASCII with a host, and its
   scheme is `rtsp`, `rtp`, `udp`, `tcp`, `http`, or `https` (a `.m3u8`
-  path is HLS). Both sides validate every field; the engine also refuses a
+  path is HLS). `rtp` and `tcp` carry an MPEG transport stream and are written
+  as `rtp://HOST:PORT` and `tcp://HOST:PORT`. FreeMix calls a TCP server and
+  never waits for a TCP caller. RTP that carries a bare codec, such as H.264,
+  needs a session description that FreeMix does not take: it is `unsupported`. Both sides validate every field; the engine also refuses a
   transport hint on a non-RTSP URL.
 - `add_input` takes `kind=network_stream` with the configuration fields and
   the full URL. `payload=input_stream_set` with `input`, an optional `url`,
