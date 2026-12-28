@@ -1,5 +1,5 @@
 """The case of replay_recorded.sh."""
-import os, sys, time
+import json, os, sys, time
 
 sys.path.insert(0, "tools/e2e")
 import replay_export as rx
@@ -11,6 +11,21 @@ HOLD = os.environ.get("RECORDED_HOLD") == "1"
 if "RECORDED_SIZE" in os.environ:
     speed.SIZE = tuple(map(int, os.environ["RECORDED_SIZE"].split("x")))
 SOUND_APART_MS = 100  # Between the first new picture and the first sound of a play.
+
+
+class Daemon(speed.Daemon):
+    """The cameras' own sound stays off Program, so that only the deck is heard there. Their files keep it."""
+
+    def launch(self):
+        path = self.bundle + "/project.json"
+        with open(path) as f:
+            whole = json.load(f)
+        for strip in whole["project"]["input_audio_strips"]:
+            if strip["input"]["value"] in rx.CAMS:
+                strip["state"]["muted"] = True
+        with open(path, "w") as f:
+            json.dump(whole, f)
+        super().launch()
 
 
 def play(d):
@@ -83,7 +98,7 @@ def main():
     cams, d = [rx.Camera(c) for c in rx.CAMS], None
     try:
         time.sleep(3)
-        d = speed.Daemon("recorded")
+        d = Daemon("recorded")
         # An input shows its first picture for a while and then catches up. That is not what is judged here.
         time.sleep(18)
         played = play(d)
