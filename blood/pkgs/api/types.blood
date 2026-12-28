@@ -107,6 +107,10 @@ pub struct ApiInputView {
     pub silent: bool = false
     /// Frames that it is shown and heard late.
     pub delay_frames: u32 = 0
+    /// Only of a virtual input, and then whole.
+    @std.Json(omit_empty: true) pub look: Option<freemix.protocol.WireInputLook> = .None
+    /// Only of a virtual input: the input whose source it shows in the end.
+    @std.Json(omit_empty: true) pub shows: Option<u64> = .None
 }
 
 /// One overlay channel in API answers.
@@ -153,6 +157,8 @@ pub struct ApiStatusView {
     /// Present, and true, only while the program that controls the daemon has
     /// gone and the show runs on without it.
     @std.Json(omit_empty: true) pub controller_lost: Option<bool> = .None
+    /// The highest input number the show ever used. A removed input's number is refused.
+    pub top_input: u64 = 0
 }
 
 /// Input list served by `/api/inputs`.
@@ -242,6 +248,8 @@ pub fn api_input_view(status: freemix.protocol.InputStatus) -> ApiInputView {
         offline: status.lifecycle.offline.clone(),
         preparing: status.lifecycle.preparing,
         silent: status.lifecycle.silent,
+        look: status.look.clone(),
+        shows: if status.shows is .Some(input) { .Some(input.value) } else { .None },
     }
 }
 
@@ -329,6 +337,7 @@ pub fn api_status_view(snapshot: freemix.protocol.SnapshotMessage) -> ApiStatusV
         inputs,
         input_categories: snapshot.input_categories.clone(),
         overlays: snapshot_overlay_views(snapshot),
+        top_input: snapshot.top_input,
     }
 }
 

@@ -193,6 +193,7 @@ priv fn inputs(ctx: Context, state: freemix.api.ApiStatusView, start: str, opera
         }
         if ctx.path == "/inputs" {
             out.push("<p>${named(item.category)} · ${named(item.color_label)}</p>")
+            if item.shows is .Some(id) { out.push("<p>${tr(es, "Virtual input with the source of", "Entrada virtual con la fuente de")} <bdi>${source(state, id)}</bdi></p>") }
             if edit {
                 out.push(begin)
                 let stay = order_off(state, position)
