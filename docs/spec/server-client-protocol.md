@@ -5468,6 +5468,18 @@ implementation). Each part adds its sentence here when it lands.
   the picture can be worse than without any deinterlacing; use no
   deinterlacer there. A faint still level line can flicker a little under
   noise of two codes or more.
+- `WireDesignKind.Ticker` may carry `roll` with `once`, left out for a crawl;
+  `right` must then be false. The text wraps at the width of the element's
+  box, enters at its lower edge at `at_ms` and moves up at `speed`. With
+  `once` false it comes again after its own height, that of the box and
+  `gap`. With `once` true it leaves the box empty and the overlay stays on.
+  A roll shows one field, so at most 4,096 characters. `fit_min`,
+  `max_lines` and the vertical alignment do not apply to it.
+- `InputAvailabilityMessage.ended_rolls`, left out when empty, names the
+  titles on air whose rolls with `once` have all gone through. The empty
+  overlay stays on until somebody or a cue takes it off; no cue is told.
+- A title text over 4,096 characters is refused with the issue
+  `text_too_long` and a message that names the limit. Nothing is cut.
 - A virtual input may include `WireInputSource.Virtual.camera` with
   `WireCameraPlace.At` on creation to save its position in one edit with an
   expected revision, without moving the camera or writing a hardware preset.

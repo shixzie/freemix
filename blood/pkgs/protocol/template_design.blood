@@ -72,6 +72,13 @@ pub enum WireDesignShape { Rectangle, Ellipse }
 @derive(Copy, Eq, Show, std.Json)
 pub enum WireDesignClockFormat { MinutesSeconds, MinutesSecondsTenths, MinutesSecondsCompact }
 
+/// Shows the ticker's one field, so at most `MAX_TITLE_FIELD_CHARS` characters.
+@derive(Copy, Eq, Show, std.Json)
+pub struct WireDesignRoll {
+    /// Runs through one time and leaves the box empty, instead of repeating.
+    pub once: bool = false
+}
+
 @derive(Eq, Show, std.Json)
 pub enum WireDesignKind {
     /// The value of `field`, or else `runs`.
@@ -80,7 +87,15 @@ pub enum WireDesignKind {
     Shape { shape: WireDesignShape, fill: WireDesignColor, stroke: WireDesignColor, stroke_width: u32, radius: u32 }
     /// Title time, or the named production clock.
     Clock { production: Option<str>, down: bool, start_ms: u64, at_ms: u64, format: WireDesignClockFormat }
-    Ticker { field: u64, right: bool, speed: u32, gap: u32, at_ms: u64 }
+    Ticker {
+        field: u64
+        right: bool
+        speed: u32
+        gap: u32
+        at_ms: u64
+        /// A credit roll: upward, wrapped at the box. `right` is then false.
+        @std.Json(omit_empty: true) roll: Option<WireDesignRoll> = .None
+    }
     /// A still SVG drawing, scaled into the element's box.
     Drawing { svg: str }
 }
@@ -188,7 +203,8 @@ priv fn WireDesignElement.check(element: WireDesignElement) fails { WireError } 
             check_design_count("runs", runs.len(), MAX_DESIGN_RUNS)?
             if field == .Some(0) { fail bad_design("elements") }
         },
-        .Image { field, .. } | .Ticker { field, .. } => if field == 0 { fail bad_design("elements") },
+        .Image { field, .. } => if field == 0 { fail bad_design("elements") },
+        .Ticker { field, right, roll, .. } => if field == 0 || (right && roll.is_some()) { fail bad_design("elements") },
         .Clock { production: .Some(name), .. } => if !valid_label(name, MAX_DESIGN_NAME_BYTES) { fail bad_design("elements") },
         .Drawing { svg } => check_design_drawing(svg)?,
         .Clock { .. } | .Shape { .. } => {},

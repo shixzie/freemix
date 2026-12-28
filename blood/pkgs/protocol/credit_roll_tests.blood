@@ -1,0 +1,49 @@
+namespace freemix.protocol
+
+priv fn crp_ticker(right: bool, roll: Option<WireDesignRoll>) -> WireDesignElement {
+    WireDesignElement { kind: .Ticker { field: 1, right, speed: 90, gap: 7, at_ms: 3, roll }, ..tdp_element(1) }
+}
+
+priv fn crp_text(chars: u64, last: str) -> str fails { std.bytes.Malformed } {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..chars { out.push_byte('a') }
+    out.push_str(last)
+    out.to_str()?
+}
+
+test "credit roll: a ticker of before keeps its bytes on the wire, and a roll adds one member" {
+    let old = "{\"Ticker\":{\"field\":1,\"right\":false,\"speed\":90,\"gap\":7,\"at_ms\":3}}"
+    let kind = std.json.decode<WireDesignKind>(old)?
+    assert kind == crp_ticker(false, .None).kind && std.json.encode(kind) == old
+    let up = std.json.encode(crp_ticker(false, .Some(WireDesignRoll {})).kind)
+    assert up == "{\"Ticker\":{\"field\":1,\"right\":false,\"speed\":90,\"gap\":7,\"at_ms\":3,\"roll\":{\"once\":false}}}"
+    assert tdp_ok([.PutElement { element: crp_ticker(false, .Some(WireDesignRoll { once: true })) }])
+    assert !tdp_ok([.PutElement { element: crp_ticker(true, .Some(WireDesignRoll { once: true })) }])
+}
+
+test "title text: one of 4,097 characters is refused with the limit in the sentence" {
+    assert TITLE_TEXT_LIMIT.contains("${MAX_TITLE_FIELD_CHARS} characters")
+    for (chars, last, long) in [(4_096u64, "", false), (4_095, "é", false), (4_096, "é", true), (20_000, "", true)] {
+        let edit = TitleCommand.Fields { input: tdp_input(), base_revision: 1, require: .OffAir,
+            fields: [WireTitleField { field: WireTitleFieldId { value: 1 }, value: .Text { text: crp_text(chars, last)? } }] }
+        let done = try edit.validate()
+        assert done.is_err() == long
+        if done is .Err(why) { assert why.text_too_long() && why.to_structured().message.contains("4096 characters") }
+    }
+    let empty: Vec<WireTitleField> = []
+    let none = try TitleCommand.Fields { input: tdp_input(), base_revision: 1, require: .OffAir, fields: empty }.validate()
+    let .Err(other) = none else { assert false; return }
+    assert !other.text_too_long()
+}
+
+test "credit roll: the ended rolls travel with the state of the inputs and are left out when there are none" {
+    let sample = InputAvailabilityMessage { server: test_server(), revision: 9, frame: 100, issues: [] }
+    assert !std.json.encode(sample).contains("ended_rolls")
+    sample.ended_rolls = [id1()]
+    assert decode_server_line(encode_server_line(.InputAvailability(sample.clone()))?)? == .InputAvailability(sample.clone())
+    let wrong: Vec<Vec<WireInputId>> = [[id1(), id1()], [WireInputId { value: 0 }]]
+    for bad in wrong {
+        sample.ended_rolls = bad.clone()
+        assert (try encode_server_line(.InputAvailability(sample.clone()))).is_err()
+    }
+}

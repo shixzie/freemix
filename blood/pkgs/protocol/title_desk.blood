@@ -62,6 +62,13 @@ pub fn TitleCommand.edits_project(cmd: TitleCommand) -> bool {
 /// Going on or off air is a transition.
 pub fn TitleCommand.transitions(cmd: TitleCommand) -> bool { !(cmd is .Fields { .. }) }
 
+/// Said of a longer text wherever it is refused. The number is
+/// `MAX_TITLE_FIELD_CHARS`.
+pub const TITLE_TEXT_LIMIT: str = "a title text holds at most 4096 characters; this one is longer and nothing was changed"
+
+/// Whether the refusal is about a title text over the limit.
+pub fn WireError.text_too_long(e: WireError) -> bool { e is .InvalidField { value, .. } && value == TITLE_TEXT_LIMIT }
+
 /// Never repeats the offending value, which may be private.
 priv fn bad_title(field: str) -> WireError {
     .InvalidField { field: field.clone(), value: "invalid title" }
@@ -83,11 +90,11 @@ pub fn valid_title_asset(uri: str) -> bool {
 priv fn check_title_value(value: WireTitleValue, withheld: bool) -> u64 fails { WireError } {
     match value {
         .Text { text } => {
-            // Bytes first: they bound the count below.
-            if text.len() > MAX_TITLE_FIELD_BYTES { fail bad_title("fields") }
-            let chars: u64 = 0
-            for _ in text.chars() { chars += 1 }
-            if chars > MAX_TITLE_FIELD_CHARS { fail bad_title("fields") }
+            // Bytes first: they bound the count below. A character has at most four.
+            let chars: u64 = if text.len() > 4 * MAX_TITLE_FIELD_CHARS { text.len() } else { 0 }
+            if chars == 0 { for _ in text.chars() { chars += 1 } }
+            if chars > MAX_TITLE_FIELD_CHARS { fail WireError.InvalidField { field: "fields", value: TITLE_TEXT_LIMIT } }
+            check_title_size("fields", text.len(), MAX_TITLE_FIELD_BYTES)?
             text.len()
         },
         .Image { asset: .Some(uri) } => {

@@ -36,8 +36,13 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
     let show = freemix.engine.authority_show_view(core.engine)
     let status = media.with { live => describe_media(live) }
     let freezes = read_freezes(core, media)
+    let ended_rolls: Vec<freemix.protocol.WireInputId> = []
+    let over = media.with { live => live.video.ended_rolls(show) }
+    for input in over { ended_rolls.push(freemix.protocol.WireInputId { value: input.value }) }
+    // A roll that may end keeps the samples coming, so that one which starts again is heard of too.
+    let rolls = show.titles.any { t => t.runtime.scene.rolls_once() }
     // Without native media there are no sources to lose, only freezes and titles whose file nobody reads.
-    if !status.native && freezes.is_empty() && status.inputs.is_empty() { return .None }
+    if !status.native && freezes.is_empty() && status.inputs.is_empty() && !rolls { return .None }
     let issues: Vec<freemix.protocol.InputIssue> = []
     for row in show.inputs {
         if row.lifecycle.closed { continue }
@@ -45,6 +50,7 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
     }
     .Some(.InputAvailability(freemix.protocol.InputAvailabilityMessage {
         server: core.server.clone(), revision: core.revision(), frame: show.current_frame, issues: move issues, freezes: move freezes,
+        ended_rolls: move ended_rolls,
     }))
 }
 

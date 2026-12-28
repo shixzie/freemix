@@ -181,8 +181,8 @@ priv fn vmix_title_part(mut job: VmixJob) needs { freemix.ingress.Authority, fre
     let next = row.clone()
     match job.call.op {
         .TitleVisible(_, want) => next.visible = want.after(row.visible),
-        .TickerSpeed => if row.kind is .Ticker { field, right, gap, at_ms, .. } {
-            next.kind = .Ticker { field, right, speed: vmix_whole(job.value()?, 0, 1_000)?.to_u32(), gap, at_ms }
+        .TickerSpeed => if row.kind is .Ticker { field, right, gap, at_ms, roll, .. } {
+            next.kind = .Ticker { field, right, speed: vmix_whole(job.value()?, 0, 1_000)?.to_u32(), gap, at_ms, roll }
         },
         _ => {
             let (red, green, blue, alpha) = vmix_color(job.value()?)?

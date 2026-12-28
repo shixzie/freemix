@@ -205,6 +205,8 @@ priv fn title_desk_air_text(data: TitleDeskData, input: u64, lang: freemix.ui.Gu
     let parts: Vec<str> = []
     if data.view.program == input { parts.push(vs_say("PROGRAM / PROGRAMA", lang)) }
     for n in title_desk_channels(data, input) { parts.push(freemix.ui.guide_text("ON AIR ${n}", "AL AIRE ${n}").pick(lang)) }
+    // The box is empty by now, and the overlay stays on until it is taken off.
+    if !parts.is_empty() && data.view.ended_rolls.contains(input) { parts.push(vs_say("ROLL HAS ENDED / CRÉDITOS TERMINADOS", lang)) }
     if parts.is_empty() { vs_say("Off air / Fuera del aire", lang) } else { std.text.join(parts, ", ") }
 }
 
@@ -613,6 +615,7 @@ priv fn title_desk_reason(issue: str) -> str {
         "title_not_ready" => "The title's template is not loaded. / La plantilla no está cargada.",
         "unknown_field" => "A field was removed from the template. / Un campo ya no existe.",
         "type_mismatch" => "A field now has another type. Reload it. / Un campo cambió de tipo.",
+        "text_too_long" => "A text holds at most 4096 characters. Nothing was changed. / Un texto admite 4096 caracteres como máximo. No se cambió nada.",
         "content_too_large" => "The title would hold too much text. Shorten it. / El título tiene demasiado texto.",
         "title_not_saveable" => "The show cannot save these fields. / El proyecto no puede guardar estos campos.",
         "revision_exhausted" => "This title cannot be edited any more. / Este título ya no se puede editar.",

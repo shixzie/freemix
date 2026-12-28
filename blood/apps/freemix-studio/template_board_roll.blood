@@ -1,0 +1,37 @@
+namespace freemix_studio_main
+
+// The credit roll of a ticker on the Templates page, and what a speed means at
+// the rate of the show.
+
+priv fn tpl_way_words(right: bool, roll: Option<freemix.protocol.WireDesignRoll>) -> str {
+    if roll is .Some(r) { return if r.once { "Up, one time / Hacia arriba, una vez" } else { "Up, again and again / Hacia arriba, sin fin" } }
+    if right { "To the right / A la derecha" } else { "To the left / A la izquierda" }
+}
+
+/// Left, right, up again and again, up one time, and left again.
+priv fn tpl_next_way(right: bool, roll: Option<freemix.protocol.WireDesignRoll>) -> (bool, Option<freemix.protocol.WireDesignRoll>) {
+    if roll is .Some(r) { return (false, if r.once { .None } else { .Some(freemix.protocol.WireDesignRoll { once: true }) }) }
+    if right { (false, .Some(freemix.protocol.WireDesignRoll { once: false })) } else { (true, .None) }
+}
+
+/// The two steps of a speed that is no whole number of pixels a frame, and the
+/// nearest speed that is. `None` when the steps are even, or uneven less than
+/// once in a hundred frames, as 120 pixels a second are at 59.94.
+priv fn tpl_uneven_steps(speed: u32, rate: freemix.types.FrameRate) -> Option<(u64, u64, u64)> {
+    if rate.num == 0 || rate.den == 0 { return .None }
+    let way = speed.to_u64() * rate.den
+    let step = way / rate.num
+    let rest = way % rate.num
+    if rest * 100 < rate.num || (rate.num - rest) * 100 < rate.num { return .None }
+    let whole = std.num.max(if rest * 2 >= rate.num { step + 1 } else { step }, 1u64)
+    .Some((step, step + 1, (whole * rate.num + rate.den / 2) / rate.den))
+}
+
+/// Said while an uneven ticker is chosen; empty otherwise.
+priv fn tpl_step_hint(s: TplState, data: TplData) -> str {
+    let .Some(rate) = data.rate else { return "" }
+    let .Some(.Element(e)) = s.mine else { return "" }
+    let .Ticker { speed, .. } = e.kind else { return "" }
+    let .Some((low, high, even)) = tpl_uneven_steps(speed, rate) else { return "" }
+    "This speed moves in steps of ${low} and ${high} pixels; ${even} px/s would be even. / Esta velocidad avanza a pasos de ${low} y ${high} píxeles; ${even} px/s sería uniforme."
+}

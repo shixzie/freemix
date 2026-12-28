@@ -72,12 +72,12 @@ priv fn tpl_slot_help(slot: TplSlot) -> str {
         .ClockStart => "The first value, 0 to 360000 seconds. / El primer valor, de 0 a 360000 segundos.",
         .ClockAt | .TickerAt => "When it starts in the title, 0 to 360000 seconds. / Cuándo empieza en el título, de 0 a 360000 segundos.",
         .ClockFormat => "How the time is written. / Cómo se escribe el tiempo.",
-        .Toward => "Which way the text runs. / Hacia dónde corre el texto.",
+        .Toward => "Left, right, or upward as a credit roll that wraps at the box. / A la izquierda, a la derecha o hacia arriba como créditos con líneas ajustadas a la caja.",
         .Speed => "1 to 100000 pixels a second. / De 1 a 100000 píxeles por segundo.",
         .Gap => "Between two rounds, 0 to 4096 pixels. / Entre dos vueltas, de 0 a 4096 píxeles.",
         .Exposed => "Whether browsers may see and edit it too. / Si los navegadores también pueden verlo y editarlo.",
         .Kind => "Text, number, colour or picture. Fixed while an element shows it. / Texto, número, color o imagen. Fijo mientras un elemento lo muestre.",
-        .Value => "The value of a new title. The Titles page edits the live one. / El valor de un título nuevo. La página Títulos edita el actual.",
+        .Value => "The value of a new title, a text of at most 4096 characters. The Titles page edits the live one. / El valor de un título nuevo, un texto de 4096 caracteres como máximo. La página Títulos edita el actual.",
         .Parent => "The group that this one moves, hides and fades with. / El grupo con el que este se mueve, se oculta y se funde.",
         .Font => "Which font file the settings beside it change. / Qué archivo de fuente cambian los ajustes de al lado.",
         .FontFamily => "The family that this file brings. Empty removes it. / La familia que aporta este archivo. Vacío lo quita.",
@@ -130,8 +130,12 @@ priv fn template_board_hint(s: TplState, data: TplData, lang: freemix.ui.GuideLa
     if !why.is_empty() && s.flight.is_none() { return vs_say(why, lang) }
     if tpl_drafted(s) {
         let stop = tpl_apply_refusal(s)
+        let steps = tpl_step_hint(s, data)
+        if stop.is_empty() && !steps.is_empty() { return vs_say(steps, lang) }
         return vs_say(if stop.is_empty() { "Apply sends your changes together. / Aplicar envía tus cambios juntos." } else { stop }, lang)
     }
+    let steps = tpl_step_hint(s, data)
+    if !steps.is_empty() { return vs_say(steps, lang) }
     vs_say("Changes show at once wherever this title is on air. The canvas shows places and colours, not letters. / Los cambios se ven al momento donde el título esté al aire. El lienzo muestra lugares y colores, no letras.", lang)
 }
 
