@@ -97,7 +97,7 @@ priv fn load_guides(mut p: GuidePanel, saved: freemix.protocol.ProjectGuides) ne
 priv fn paint_guides(mut p: GuidePanel, view: freemix.studio_admin.OutputView, lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
     let saved = view.project_guides.clone()
     if view.online {
-        let mine: Option<freemix.protocol.ProjectGuides> = if guides_draft(p) is .Ok(guides) { .Some(guides) } else { .None }
+        let mine: Option<freemix.protocol.ProjectGuides> = if guides_draft(p) is .Ok(guides) { .Some(guides.clone()) } else { .None }
         if guides_reload(p.base, mine, saved) { load_guides(mut p, saved) }
     }
     let draft = guides_draft(p)
