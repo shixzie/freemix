@@ -306,7 +306,8 @@ priv fn release_feed_wake(move ch: std.sync.Channel<u8>) { std.sync.Channel.rele
 priv fn release_feed_jobs(move ch: std.sync.Channel<freemix.data.ProviderJob>) { std.sync.Channel.release(move ch) }
 
 /// Decides one mapping from what the show has now. Once sealed, a different
-/// generation or design detaches it for the rest of the run.
+/// generation or design detaches it for the rest of the run. An element that is
+/// gone does not: the row is written without it, and the desk says `missing`.
 priv fn bind_slot(link: FeedLink, state: FeedSlotState, target: Option<FeedTarget>) -> (FeedSlotState, Option<u64>) {
     let .Some(found) = target else { return (.Detached, .None) }
     if found.binding.template_uri != link.template_uri { return (.Detached, .None) }
@@ -316,7 +317,6 @@ priv fn bind_slot(link: FeedLink, state: FeedSlotState, target: Option<FeedTarge
     for (field, kind) in link.fields {
         if !(design.fields.any { have => have.0 == field && have.1 == kind }) { return (.Detached, .None) }
     }
-    for element in link.elements { if !design.elements.contains(element.id) { return (.Detached, .None) } }
     (.Attached { generation }, .Some(design.revision))
 }
 

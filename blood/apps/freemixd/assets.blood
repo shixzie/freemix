@@ -174,8 +174,8 @@ priv fn open_title_file(
         fail input_error(id, "saved title fields do not match the design")
     }
     runtime.scene.fields = move fields
-    if !freemix.engine.restore_title_hidden(mut runtime.scene, spec) {
-        fail input_error(id, "saved hidden elements do not match the design")
+    if !freemix.engine.restore_file_hidden(mut runtime.scene, spec) {
+        fail input_error(id, "the saved list of hidden elements is not valid")
     }
     let title = freemix.engine.ShowTitle { input: id, runtime, template_id: document.template.id.value, on_air_channel: .None }
     // Before any picture is decoded, and before the title starts to play.

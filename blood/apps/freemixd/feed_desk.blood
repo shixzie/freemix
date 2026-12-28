@@ -30,6 +30,8 @@ priv fn feed_state(token: str) -> freemix.protocol.FeedDeskState {
     }
 }
 
+priv fn feed_has_element(title: freemix.engine.ShowTitle, id: u64) -> bool { title.runtime.scene.elements.any { e => e.id.value == id } }
+
 priv fn feed_desk_mapping(row: FeedDeskRow, provider: Option<freemix.data.ProviderSummary>, show: freemix.engine.ShowState, full: bool)
     -> freemix.protocol.FeedDeskMapping {
     let summary: Option<freemix.data.ProviderLinkSummary> = .None
@@ -58,10 +60,18 @@ priv fn feed_desk_mapping(row: FeedDeskRow, provider: Option<freemix.data.Provid
         if summary is .Some(s) {
             mapped = .Some(s.title_revision)
             for p in s.problems {
-                // A field has a number here. What an element does is in the preview.
+                // What a row does to an element is in the preview.
                 if feed_element_id(p.field).is_some() { continue }
                 if problems.len() >= freemix.protocol.MAX_FEED_PROBLEMS { more += 1 }
                 else { problems.push(freemix.protocol.FeedDeskProblem { field: std.num.parse_u64(p.field) ?? 0, status: p.status.clone() }) }
+            }
+        }
+        // The row is written without them. One that undo brings back follows the newest row.
+        if generation.is_some() && show.title_index(row.binding.input) is .Some(i) {
+            for e in row.elements {
+                if feed_has_element(show.titles[i], e.id) { continue }
+                if problems.len() >= freemix.protocol.MAX_FEED_PROBLEMS { more += 1 }
+                else { problems.push(freemix.protocol.FeedDeskProblem { field: 0, status: "missing", element: .Some(e.id) }) }
             }
         }
         let done = if row.last is .Some(last) { last.serial == row.serial } else { row.serial == 0 }
@@ -144,7 +154,8 @@ priv fn feed_desk_preview(show: freemix.engine.ShowState, view: FeedDeskView, ma
             for e in show.titles[i].runtime.scene.elements { if e.id.value == element { row.name = feed_short(e.name, 64) } }
             row.hidden = (show.titles[i].runtime.scene.hidden.any { id => id.value == element })
         }
-        for update in preview.updates { if update.field_id == report.field { row.hides = feed_hides(mapped, element, update.value) } }
+        if title is .Some(i) && !feed_has_element(show.titles[i], element) { row.status = "missing" }
+        else { for update in preview.updates { if update.field_id == report.field { row.hides = feed_hides(mapped, element, update.value) } } }
         bytes += std.json.encode(row).len() + 1
         out.elements.push(row)
     }

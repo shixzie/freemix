@@ -290,7 +290,7 @@ priv fn agent_clock_reply(args: std.json.Value, msg: freemix.protocol.ClockDeskR
 // ---------------------------------- feeds ----------------------------------
 
 @derive(std.Json)
-priv struct AgentFeedProblem { field: str, status: str }
+priv struct AgentFeedProblem { field: str, status: str, @std.Json(omit_empty: true) element: Option<str> = .None }
 
 @derive(std.Json)
 priv struct AgentFeedDetail {
@@ -375,7 +375,7 @@ priv fn agent_feed_mapping(row: freemix.protocol.FeedDeskMapping) -> AgentFeedMa
     let detail: Option<AgentFeedDetail> = .None
     if row.detail is .Some(d) {
         let problems: Vec<AgentFeedProblem> = []
-        for p in d.problems { problems.push(AgentFeedProblem { field: "${p.field}", status: p.status.clone() }) }
+        for p in d.problems { problems.push(AgentFeedProblem { field: "${p.field}", status: p.status.clone(), element: agent_decimal(p.element) }) }
         let last_result: Option<str> = .None
         if d.last is .Some(last) { last_result = .Some(last.result.token()) }
         detail = .Some(AgentFeedDetail {

@@ -27,3 +27,13 @@ test "data feeds: a design read by an agent names the mapping that hides an elem
     let .Some(.TitleDesign { operation: .Edit { edits, .. } }) = adt_change("designs.putElement", "{'title':'3','definition':${second}}") else { return assert false }
     assert edits == [freemix.protocol.WireDesignEdit.PutElement { element: rows[1].clone() }].to_vec()
 }
+
+test "data feeds: an agent reads which mapped elements the title has lost" {
+    let row = apt_mapping()
+    let .Some(old) = row.detail.clone() else { return assert false }
+    let detail = old.clone()
+    detail.problems.push(freemix.protocol.FeedDeskProblem { field: 0, status: "missing", element: .Some(5) })
+    row.detail = .Some(detail)
+    let got = apt_read("data.mappings", "{}", apt_feeds(.Mappings { start: 0, total: 1, rows: [row] }))
+    assert got.contains("\"problems\":[{\"field\":\"2\",\"status\":\"coercion\"},{\"field\":\"0\",\"status\":\"missing\",\"element\":\"5\"}]")
+}

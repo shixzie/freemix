@@ -20,18 +20,16 @@ priv fn hidden_ids(live: [freemix.titles.ElementId]) -> Vec<u64> {
     out
 }
 
+priv fn scene_has(scene: freemix.titles.TitleScene, id: u64) -> bool { scene.elements.any { e => e.id.value == id } }
+
 /// The elements hidden after `change`, in ascending order. It changes nothing.
+/// One that the title does not have is left out, so that its fields still follow the row.
 priv fn feed_hidden_after(show: ShowState, input: freemix.types.InputId, change: FeedHidden) -> Result<Vec<u64>, freemix.command.Rejection> {
     let index = title_index_required(show, input)?
     if show.input_by_id(input) is .Some(row) && row.locked { return .Err(reject_input_locked(input)) }
     let scene = show.titles[index].runtime.scene.clone()
-    for list in [change.hide.clone(), change.show.clone()] {
-        for id in list {
-            if !(scene.elements.any { e => e.id.value == id }) { return .Err(reject_invalid("hidden", "unknown_element", "the title has no element ${id}")) }
-        }
-    }
     let out = hidden_ids(scene.hidden).filter { id => !change.show.contains(id) && !change.hide.contains(id) }
-    for id in change.hide { if !out.contains(id) { out.push(id) } }
+    for id in change.hide { if !out.contains(id) && scene_has(scene, id) { out.push(id) } }
     out.sort()
     if out.len() > freemix.model.MAX_TITLE_HIDDEN { return .Err(reject_invalid("hidden", "too_many_elements", "a feed would hide too many elements")) }
     if !out.is_empty() && change.by.len() > freemix.model.MAX_TITLE_HIDDEN_BY_BYTES { return .Err(reject_invalid("hidden", "bad_mapping", "the name of the mapping is too long")) }
@@ -41,7 +39,7 @@ priv fn feed_hidden_after(show: ShowState, input: freemix.types.InputId, change:
 /// Hides `next` in the live title and in the project. `written`: the fields of
 /// the same row were just written, which made a new revision. Frames drawn
 /// before are told apart by that number, so without fields it moves on here.
-priv fn put_title_hidden(mut show: ShowState, input: freemix.types.InputId, next: Vec<u64>, by: str, written: bool, mut events: Vec<EngineEvent>)
+priv fn put_title_hidden(mut show: ShowState, input: freemix.types.InputId, next: Vec<u64>, change: FeedHidden, written: bool, mut events: Vec<EngineEvent>)
     -> Result<(), freemix.command.Rejection> {
     let index = title_index_required(show, input)?
     let row = require_input_index(show, input)?
@@ -55,10 +53,16 @@ priv fn put_title_hidden(mut show: ShowState, input: freemix.types.InputId, next
             events.push(.TitleFieldsUpdated { input, revision: last + 1 })
         }
     }
+    // Each row names every element of its mapping.
+    if !change.by.is_empty() {
+        let scene = show.titles[index].runtime.scene.clone()
+        show.titles[index].absent = FeedHidden { by: change.by.clone()
+            hide: change.hide.filter { id => !scene_has(scene, id) }, show: change.show.filter { id => !scene_has(scene, id) } }
+    }
     let .Some(.Title { title: saved }) = show.inputs[row].saved_kind.clone() else { return .Ok(()) }
     saved.field_revision = show.titles[index].runtime.revision()
     saved.hidden = next.clone()
-    if next.is_empty() { saved.hidden_by = .None } else if !by.is_empty() { saved.hidden_by = .Some(by.clone()) }
+    if next.is_empty() { saved.hidden_by = .None } else if !change.by.is_empty() { saved.hidden_by = .Some(change.by.clone()) }
     show.inputs[row].saved_kind = .Some(.Title { title: saved })
     .Ok(())
 }
@@ -67,21 +71,43 @@ priv fn put_title_hidden(mut show: ShowState, input: freemix.types.InputId, next
 /// and nothing changed, when an element is not in the design.
 pub fn restore_title_hidden(mut scene: freemix.titles.TitleScene, saved: freemix.model.TitleInput) -> bool {
     if (try freemix.model.validate_title_hidden(saved)).is_err() { return false }
-    for id in saved.hidden { if !(scene.elements.any { e => e.id.value == id }) { return false } }
+    for id in saved.hidden { if !scene_has(scene, id) { return false } }
     scene.hidden = saved.hidden.map { id => freemix.titles.ElementId.new(id) }
     true
 }
 
+/// As [[restore_title_hidden]] for a title from a template file. The file may have lost
+/// an element since, and the title must still open: that one is passed over.
+pub fn restore_file_hidden(mut scene: freemix.titles.TitleScene, saved: freemix.model.TitleInput) -> bool {
+    if (try freemix.model.validate_title_hidden(saved)).is_err() { return false }
+    let left: Vec<freemix.titles.ElementId> = []
+    for id in saved.hidden { if scene_has(scene, id) { left.push(freemix.titles.ElementId.new(id)) } }
+    scene.hidden = left
+    true
+}
+
 /// What stays hidden under a new design: what was, as far as it still exists,
-/// and with `back` what undo brings back with its element.
-priv fn carried_hidden(before: freemix.titles.TitleScene, next: freemix.titles.TitleScene, back: [u64]) -> Vec<u64> {
-    let out = hidden_ids(before.hidden).filter { id => next.elements.any { e => e.id.value == id } }
-    for id in back {
-        let gone = !(before.elements.any { e => e.id.value == id })
-        if gone && !out.contains(id) && (next.elements.any { e => e.id.value == id }) { out.push(id) }
-    }
+/// and with `back` what undo brings back with its element. An element that the
+/// feed spoke of while it was gone follows the newest row instead.
+priv fn carried_hidden(before: ShowTitle, next: freemix.titles.TitleScene, back: [u64]) -> Vec<u64> {
+    let old = before.runtime.scene.clone()
+    let out = hidden_ids(old.hidden).filter { id => scene_has(next, id) }
+    let coming = before.absent.hide.clone()
+    for id in back { if !before.absent.show.contains(id) { coming.push(id) } }
+    for id in coming { if !scene_has(old, id) && !out.contains(id) && scene_has(next, id) { out.push(id) } }
     out.sort()
     // More than a feed may hide can only come from the way back.
     out.truncate(freemix.model.MAX_TITLE_HIDDEN)
+    out
+}
+
+/// What the feed last said about elements that `next` does not have, also of
+/// those that go with it. `by`: the mapping that hides them now.
+priv fn kept_absent(before: ShowTitle, next: freemix.titles.TitleScene, by: Option<str>) -> FeedHidden {
+    let out = FeedHidden { by: before.absent.by.clone()
+        hide: before.absent.hide.filter { id => !scene_has(next, id) }, show: before.absent.show.filter { id => !scene_has(next, id) } }
+    for id in hidden_ids(before.runtime.scene.hidden) { if !scene_has(next, id) && !out.hide.contains(id) { out.hide.push(id) } }
+    if out.hide.is_empty() && out.show.is_empty() { return FeedHidden {} }
+    if out.by.is_empty() { out.by = by.clone() ?? "" }
     out
 }

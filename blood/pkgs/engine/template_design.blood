@@ -368,13 +368,16 @@ pub fn apply_title_design(mut show: ShowState, input: freemix.types.InputId, cur
         return .Err(reject_invalid("design", "content_too_large", "the title would hold too much text"))
     }
     scene.fields = fields
-    base.hidden = carried_hidden(before.runtime.scene, scene, veiled)
+    base.hidden = carried_hidden(before, scene, veiled)
+    let absent = kept_absent(before, scene, base.hidden_by)
+    if base.hidden_by.is_none() && !absent.by.is_empty() { base.hidden_by = .Some(absent.by.clone()) }
     if base.hidden.is_empty() { base.hidden_by = .None }
     scene.hidden = base.hidden.map { id => freemix.titles.ElementId.new(id) }
     let next = before.clone()
     next.runtime.scene = scene
     next.template_id = template.id.value
     next.template_animation = .None
+    next.absent = absent
     base.animation = carried_animation(motion, record)
     if !restore_title_animation(mut next, base) { return .Err(reject_design()) }
     let .Ok(saved) = (try save_title(base, next)) else { return .Err(reject_design()) }

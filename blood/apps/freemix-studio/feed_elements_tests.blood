@@ -29,3 +29,33 @@ test "data feeds: Studio's preview says what the row does to elements, and what 
     let one = feed_page_preview_lines(s, d, 1)
     assert one.len() == 1
 }
+
+test "data feeds: Studio says that the source has no such column, or the title no such element" {
+    let s = FeedPageState { mapping: "main" }
+    let p = fpt_preview("main", .None)
+    p.elements = [freemix.protocol.FeedDeskElement { element: 3, name: "Name", status: "mapped", hides: .Some(false), hidden: false },
+        freemix.protocol.FeedDeskElement { element: 4, name: "Badge", status: "fallback", hides: .Some(true), hidden: false },
+        freemix.protocol.FeedDeskElement { element: 5, name: "", status: "missing", hidden: false }]
+    let d = FeedPageData { online: true, preview: .Some(p) }
+    let lines = feed_page_preview_lines(s, d, 12)
+    assert lines.map { t => t.en.clone() } == ["Home: “3”, now “2”", "Badge: will be hidden · PROBLEM, the source has no such column",
+        "5: PROBLEM, the title has no such element", "Name: stays shown"].to_vec()
+    assert lines[1].es == "Badge: se ocultará · PROBLEMA, la fuente no tiene esa columna" && lines[2].es == "5: PROBLEMA, el título no tiene ese elemento"
+    // With little room the problem comes first.
+    assert feed_page_preview_lines(s, d, 4)[1].en.starts_with("Badge: will be hidden · PROBLEM")
+}
+
+test "data feeds: Studio counts the elements that the title has lost beside the fields" {
+    let row = fpt_mapping("main", .Current, 0, .None, 4)
+    let .Some(old) = row.detail.clone() else { return assert false }
+    let detail = old.clone()
+    detail.problems = [freemix.protocol.FeedDeskProblem { field: 0, status: "missing", element: .Some(5) }]
+    row.detail = .Some(detail.clone())
+    let s = FeedPageState { mapping: "main" }
+    let one = feed_page_place(s, FeedPageData { online: true, mappings: [row.clone()] })
+    std.test.assert_eq("English", one.en, "Source scores, row 1, 1 element that the title does not have")
+    std.test.assert_eq("Spanish", one.es, "Fuente scores, fila 1, 1 elemento que el título no tiene")
+    detail.problems.push(freemix.protocol.FeedDeskProblem { field: 2, status: "coercion" })
+    row.detail = .Some(detail)
+    assert feed_page_place(s, FeedPageData { online: true, mappings: [row] }).en.ends_with(", 1 element that the title does not have, 1 field with a problem")
+}

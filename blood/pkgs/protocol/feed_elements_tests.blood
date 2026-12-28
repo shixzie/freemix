@@ -41,3 +41,17 @@ test "title author: a page tells which of its elements a feed hides, and one wit
         .Elements { offset: 0, rows: [tdp_element(1)], hidden: [1] }, .Elements { offset: 0, rows: [tdp_element(1)], hidden_by: .Some("scores") }]
     for reply in bad { assert (try tdp_message(4, reply).validate()).is_err() }
 }
+
+test "data feeds: a problem of a mapping names an element that the title has lost, and one of a field keeps its bytes" {
+    assert std.json.encode(FeedDeskProblem { field: 2, status: "coercion" }) == "{\"field\":2,\"status\":\"coercion\"}"
+    let gone = FeedDeskProblem { field: 0, status: "missing", element: .Some(5) }
+    assert std.json.encode(gone) == "{\"field\":0,\"status\":\"missing\",\"element\":5}" && std.json.decode<FeedDeskProblem>(std.json.encode(gone))? == gone
+    let row = fdp_row("lower")
+    let .Some(detail) = row.detail.clone() else { return assert false }
+    for (field, element, fine) in [(0u64, 5u64, true), (0, 0, false), (2, 5, false)] {
+        let next = detail.clone()
+        next.problems = [FeedDeskProblem { field, status: "missing", element: .Some(element) }]
+        row.detail = .Some(next)
+        assert (try row.validate()).is_ok() == fine
+    }
+}

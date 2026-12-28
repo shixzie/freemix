@@ -284,6 +284,9 @@ priv fn add_feed_mapping(mut m: FeedMail, launch: FeedLaunch, bind: freemix.prot
     let (state, revision) = bind_slot(link, .Waiting, .Some(found.clone()))
     if state is .Sealed { .. } { return .Err(.NotReady) }
     let .Some(base) = revision else { return .Err(.BadMapping) }
+    // Whoever makes a mapping names elements that are there. Later one may go.
+    let .Some(design) = found.design.clone() else { return .Err(.NotReady) }
+    for element in link.elements { if !design.elements.contains(element.id) { return .Err(.BadMapping) } }
     let at = free ?? m.table.len()
     if at == m.table.len() {
         // Dropped numbers that are not free yet do not add up without end.

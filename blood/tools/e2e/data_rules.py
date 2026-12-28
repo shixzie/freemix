@@ -80,6 +80,22 @@ def judge(places):
     passed("on Program: there, gone and back look like the titles made by hand (mean difference at most %.2f of 255; any other moment differs by at least %.2f)" % (worst, nearest))
 
 
+def lost(d):
+    """A design edit takes the hidden element away. The words follow the rows without it, and undo brings it back as the newest row says."""
+    d.agent("designs.removeElement", {"title": str(FED), "element": str(ELEMENT)}, "edit")
+    step = d.agent("show.get", {})["nextUndo"]
+    put("Puma,7,2026-12-28T23:30:00Z,yes"); d.shows(FED, ("7,00", "29.12.2026 00:30"))
+    want = "current", [{"field": "0", "status": "missing", "element": str(ELEMENT)}]
+    end = time.monotonic() + 10
+    while (seen := ((row := d.rows()["lower"])["state"], row["detail"]["problems"])) != want:
+        if time.monotonic() > end: d.bad("the mapping says %r, not %r" % (seen, want))
+        time.sleep(0.2)
+    d.agent("history.undo", {"edit": step}, "history")
+    hidden(d, None, 2)
+    put(MOMENTS[1][1]); d.shows(FED, MOMENTS[1][2]); hidden(d, "lower")
+    passed("a row is written without an element that the title has lost, the mapping names it, and undo brings it back as the newest row says")
+
+
 def show():
     bundle = WORK + "/show.freemix"
     data_daemon.new_show(bundle)
@@ -116,6 +132,7 @@ def show():
         d.cut(twin); places.append(shot(d))
     passed("a row writes %s and %s, and takes an element off the title and puts it back; the design stays as it is" % MOMENTS[0][2])
     put(MOMENTS[1][1]); d.shows(FED, MOMENTS[1][2]); hidden(d, "lower")
+    lost(d)
     d.stop(); judge(places)
 
     # ---- who shows it again

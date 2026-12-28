@@ -5654,7 +5654,11 @@ implementation). Each part adds its sentence here when it lands.
   `on`) and `off_word`. A cell is off when it is empty, `false`, 0, an empty
   list or `off_word`. An element that the title does not have answers
   `bad_mapping`. `FeedDeskPreview.elements` says for each what the row would do
-  (`hides`, absent when it leaves it) and how the title is now (`hidden`).
+  (`hides`, absent when it leaves it) and how the title is now (`hidden`). Its
+  `status` is `fallback` when the source has no such column, and `missing` when
+  the title has lost the element. The row is then written without the element, and
+  the mapping's `problems` have one with the `field` 0, the `status` `missing` and
+  the optional member `element`. If undo brings it back, it follows the newest row.
   `TitleDesignReply.Elements` ends with `hidden`, the elements of the page that a
   feed hides now, and `hidden_by`, the name of its mapping; `visible` stays what
   the design says. All of these are left out when empty.

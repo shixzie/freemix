@@ -16493,6 +16493,14 @@ msgctxt "studio.72307b1e6c2a"
 msgid "{name}: stays shown"
 msgstr "{name}: يبقى ظاهرًا"
 
+msgctxt "studio.870228b16270"
+msgid " · PROBLEM, the source has no such column"
+msgstr " · مشكلة، لا يحتوي المصدر على هذا العمود"
+
+msgctxt "studio.691e185c3197"
+msgid "{name}: PROBLEM, the title has no such element"
+msgstr "{name}: مشكلة، لا يحتوي العنوان على هذا العنصر"
+
 msgctxt "studio.1c7b4392c961"
 msgid "its column is not in the source"
 msgstr "عموده غير موجود في المصدر"

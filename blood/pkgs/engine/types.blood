@@ -321,6 +321,8 @@ pub struct ShowTitle {
     pub on_air_channel: Option<u8>
     /// Set while the input plays its own animation: what the template has.
     pub template_animation: Option<freemix.titles.TitleAnimation> = .None
+    /// What the newest row of a feed says about elements that the title does not have now. Not saved.
+    pub absent: FeedHidden = FeedHidden {}
 }
 
 /// One media input's pure transport state (freemix.playback.MediaPlayback).

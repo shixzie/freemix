@@ -209,9 +209,56 @@ test "data feeds: the launch file refuses elements that no title can have, and a
     let launch = fe_launch()?
     assert launch.links[0].elements == [FeedElement { id: 4, empty: true }, FeedElement { id: 5, empty: false }].to_vec()
     assert feed_key_column(launch.links[0], .Some("name")) == .Some("name") && feed_key_column(launch.links[0], .Some("live")).is_none()
-    // A title without the element ends the mapping at once.
-    provide { DataFeeds.Live(launch) } {
-        DataFeeds.bind(feed_targets(DataFeeds.wanted(), feed_show(4, 9)))
-        assert DataFeeds.report().mappings[0].state == "detached" && DataFeeds.hides().is_empty()
+}
+
+test "data feeds: a row goes on without an element that the title has lost, and the desk says that it is missing" {
+    let held = HeldFeeds {}
+    let launch = fe_launch()?
+    launch.run = 993
+    provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+        let desk = FeedDesk {}
+        // Element 5 is already gone at the start.
+        let show = fe_show()
+        show.titles[0].runtime.scene.elements = show.titles[0].runtime.scene.elements.filter { e => e.id.value != 5 }
+        let core = fd_core(show)
+        DataFeeds.open_pushes(0)
+        DataFeeds.bind(feed_targets(DataFeeds.wanted(), core.show()))
+        assert DataFeeds.report().mappings[0].state == "attached"
+        let gone = freemix.protocol.FeedDeskProblem { field: 0, status: "missing", element: .Some(5) }
+        assert fd_row(core.show())?.1.problems == [gone.clone()].to_vec()
+        fe_push(mut desk, launch, "Ana,3,0,yes", 1_000)
+        assert tick_feeds(mut core, mut held, 1_150) == 0
+        assert fe_hidden(core) == ([4], "lower") && fe_name(core) == "Ana"
+        // The other one goes too, and the words still follow.
+        core.engine.runtime_update { mut now =>
+            now.titles[0].runtime.scene.elements = now.titles[0].runtime.scene.elements.filter { e => e.id.value != 4 }
+            now.titles[0].runtime.scene.hidden = []
+        }
+        fe_push(mut desk, launch, "Bo,3,0,yes", 2_000)
+        assert tick_feeds(mut core, mut held, 2_150) == 0
+        assert fe_hidden(core) == ([], "") && fe_name(core) == "Bo"
+        feed_turn_at(mut desk, launch, 2_300)
+        let (state, detail) = fd_row(core.show())?
+        assert state == .Current && detail.more_problems == 0
+        assert detail.problems == [freemix.protocol.FeedDeskProblem { element: .Some(4), ..gone.clone() }, gone.clone()].to_vec()
+        let ask = freemix.protocol.FeedDeskAsk.Preview { mapping: "lower", row: .None }
+        let _ = fd_ask(core.show(), fd_caller(.Graphics), ask)
+        feed_turn_at(mut desk, launch, 2_400)
+        let .Some(msg) = fd_ask(core.show(), fd_caller(.Graphics), ask) else { return assert false }
+        msg.validate()?
+        let .Preview { preview } = msg.reply else { return assert false }
+        assert preview.writes && preview.elements == [freemix.protocol.FeedDeskElement { element: 4, name: "", status: "missing", hidden: false },
+            freemix.protocol.FeedDeskElement { element: 5, name: "", status: "missing", hidden: false }].to_vec()
+    }
+}
+
+test "data feeds: a title opens when its template file has lost an element that a feed hid" {
+    provide { Vetting.Off, std.sys.MemFs } {
+        anl_store(anl_template(2))?
+        let spec = anl_spec(.None)?
+        spec.hidden = [2, 77]
+        spec.hidden_by = .Some("lower")
+        let title = anl_load(freemix.types.InputId { value: 3 }, spec)?
+        assert title.runtime.scene.hidden == [freemix.titles.ElementId.new(2)].to_vec() && title.runtime.scene.fields.revision == 3
     }
 }

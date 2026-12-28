@@ -418,11 +418,16 @@ A title of the file may also have `elements`. Each hides one element of the desi
 ```
 
 - A cell is off when it is empty, `false`, 0, an empty list, or `off_word`. A column that the source does not have is
-  empty. `hide_when` `off` (the default) hides the element while the cell is off, `on` while it is not.
-- `element` is the number in the design. If the title does not have it when the daemon starts, the mapping ends
-  (`detached`). If a design edit removes it later, the title refuses the next row and the mapping is on hold.
+  empty, and names are exact (`Live` is not `live`): the preview of the row then says that the source has no such column.
+  `hide_when` `off` (the default) hides the element while the cell is off, `on` while it is not.
+- `element` is the number in the design. If the title does not have it, at the start or after a design edit, the row is
+  written without it and the mapping lists the element as `missing`. When undo brings it back, it follows the newest
+  row at once. `data.map` still refuses an element that the title does not have.
 - The design does not change: an element that a feed hides still works as a mask, and Studio's Templates page and
-  `designs.elements` name the mapping that hides it. An operator cannot show it there; it is no undo step either.
+  `designs.elements` name the mapping that hides it. It is no undo step.
+- Nobody can show a hidden element by hand, also not while the mapping is on hold or its source fails. Ways out: choose
+  another row, remove the mapping if an agent added it, restart without the rule, or duplicate the title, because the
+  copy shows everything. For a title from a template file only the preview of the mapping's row tells that it is hidden.
 - Holding the mapping, a source that fails and a restart keep the last state. Without the rule, the mapping or the
   data feed file the daemon shows the element again.
 
