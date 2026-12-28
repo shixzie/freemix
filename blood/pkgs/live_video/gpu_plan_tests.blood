@@ -92,6 +92,36 @@ test "GPU worker plan is reachable from Program with two device pictures" {
     }
 }
 
+// Fails every draw whose plan is the helper's for an inset at x = 40, whatever the pictures are.
+priv layer Raster.ProbeEdge: Raster needs { Raster } {
+    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo], program: Option<ProgramDraw>) -> freemix.types.RawVideo
+        fails { freemix.compositor.CompositorError } {
+        if plan == edge_plan() { fail freemix.compositor.CompositorError.ConflictingKeys { layer: 2 } }
+        Raster.compose(plan, frames, program)?
+    }
+    ..
+}
+
+/// The inset is 32 wide and the canvas 64, so 8 of its columns lie outside.
+priv fn edge_plan() -> freemix.compositor.RenderPlan {
+    let canvas = freemix.gpu_job.Canvas { width: 64, height: 32 }
+    canvas.plan(freemix.gpu_job.Overlay { x: 40, y: 3, opacity: 10000, smooth: false })
+}
+
+test "GPU worker plan: an inset over the edge of the canvas stays on the CPU" {
+    let (show, project, sources) = worker_rig()
+    show.scenes[0].layers[0].geometry.translation_x = 40
+    let whole = [sources[0].frame.clone(), sources[1].frame.clone()]
+    let cpu = freemix.compositor.compose_cpu(edge_plan(), whole)?
+    provide { Raster.Cpu, Bands.Inline, Raster.ProbeEdge } {
+        // The probe does see the helper's plan when it comes.
+        assert (try Raster.compose(edge_plan(), whole, .None)) is .Err(.ConflictingKeys { layer: 2 })
+        let cache = Cache.new()
+        let program = render_on(mut cache, show, project, sources, .Program, W, H)?
+        assert program.data == cpu.data
+    }
+}
+
 // Fail only marked draws. An unexpected mark must also fail the negative cases.
 priv layer Raster.ObserveProgram: Raster needs { Raster } {
     fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo], program: Option<ProgramDraw>) -> freemix.types.RawVideo
