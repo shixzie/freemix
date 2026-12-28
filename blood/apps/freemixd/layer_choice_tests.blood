@@ -117,3 +117,36 @@ test "layer choice: without a wanted device Metal refuses like Unavailable" {
         }
     }
 }
+
+test "display: only a Linux daemon that was told to use the displays asks an X11 server for them" {
+    let base = ["serve", "a.freemix", "--native-media", "--port", "8111"]
+    for (extra, want) in [
+        (Vec<str>.new(), false),
+        (["--display-output", "display=index:0,source=program"].to_vec(), true),
+        (["--display-presenter"].to_vec(), true),
+        (["--display-presenter-if-available"].to_vec(), true),
+        (["--fullscreen-program"].to_vec(), true),
+        (["--diagnostic-display-inventory", "screens"].to_vec(), false),
+        (["--diagnostic-display-inventory", "screens", "--display-output", "display=id:a,source=program"].to_vec(), false),
+    ] {
+        let words = base.to_vec()
+        words.append_cloned(extra)
+        assert x11_wanted(opt_serve(words)?) == (want && std.os.linux())
+    }
+}
+
+test "display: a stage below the chosen one serves a daemon without an X11 server, and a file of screens comes first" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("below", b"id=a\tmode=64x32@60\n")?
+        std.sys.Fs.write_atomic("screens", b"id=left\tmode=64x32@60\nid=right\tmode=64x32@60\n")?
+        provide { DiagnosticStage("below"), freemix.presenter.X11Desk.Off } {
+            provide { freemix.presenter.Stage.X11(false) } {
+                provide { ChosenStage(.None) } { assert freemix.presenter.Stage.displays()?.len() == 1 }
+            }
+            provide { freemix.presenter.Stage.X11(true) } {
+                provide { ChosenStage(.None) } { assert (try freemix.presenter.Stage.displays()) is .Err(.InventoryFailed) }
+                provide { ChosenStage(.Some("screens")) } { assert freemix.presenter.Stage.displays()?.len() == 2 }
+            }
+        }
+    }
+}

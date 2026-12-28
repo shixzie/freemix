@@ -37,7 +37,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     match command {
         .Help => write_stdout(daemon_help_text()),
         .Version => write_stdout(daemon_version_text()),
-        .Serve { options } => provide { freemix.daemon_statistics.SpaceSys, freemix.live_effects.WorkerSys, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.devices.LinuxDeviceSys, std.sys.FsSys, std.tasks.PoolTasks,
+        .Serve { options } => provide { freemix.daemon_statistics.SpaceSys, freemix.live_effects.WorkerSys, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.devices.LinuxDeviceSys, freemix.devices.PipewireSys, std.sys.FsSys, std.tasks.PoolTasks,
             freemix.metal.MetalSys, freemix.devices.Displays, freemix.live_sink.VolumeSys, StopSys } {
             let visual_limit = if options.visual_file.is_some() { freemix.live_effects.MAX_SLOTS } else { 0 }
             provide { freemix.live_effects.Effects.Live(visual_limit), SignalForce, std.sys.Env.Snapshot, freemix.process.Processes.Posix, freemix.live_sink.Volume.Posix, freemix.live_sink.RecordDesk.Live, freemix.live_source.FileBirths.System } {
@@ -80,7 +80,7 @@ priv fn run_with_signals(options: DaemonRuntimeOptions) -> u8 needs { freemix.av
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown,
     std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.devices.LinuxDeviceSys, freemix.live_effects.Effects, freemix.live_sink.VolumeSys, freemix.daemon_statistics.SpaceSys, freemix.live_sink.Volume,
     std.sys.Host, std.sys.FsSys, freemix.metal.MetalSys, freemix.devices.Displays, freemix.live_source.Sources,
-    freemix.live_sink.Sinks, freemix.discovery.Discovery, freemix.discovery.Responder, freemix.presenter.Stage,
+    freemix.live_sink.Sinks, freemix.discovery.Discovery, freemix.discovery.Responder, freemix.presenter.Stage, freemix.devices.PipewireSys,
 } {
     let early = std.sys.Signals.open(held_signals()) catch {
         _ => {
@@ -99,7 +99,7 @@ priv fn run_with_renderer(options: DaemonRuntimeOptions) -> u8 needs { freemix.a
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown,
     std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.devices.LinuxDeviceSys, freemix.live_effects.Effects, freemix.live_sink.VolumeSys, freemix.daemon_statistics.SpaceSys, freemix.live_sink.Volume,
     std.sys.Host, std.sys.FsSys, freemix.metal.MetalSys, freemix.devices.Displays, freemix.live_source.Sources,
-    freemix.live_sink.Sinks, freemix.discovery.Discovery, freemix.discovery.Responder, freemix.presenter.Stage,
+    freemix.live_sink.Sinks, freemix.discovery.Discovery, freemix.discovery.Responder, freemix.presenter.Stage, freemix.devices.PipewireSys,
 } {
     if browser_warning(options.browser) is .Some(words) { std.sys.Stdio.eprintln("freemixd: ${words}") }
     let wanted = !options.sim_mode && std.os.target() is .MacOs
@@ -120,11 +120,42 @@ priv fn run_with_devices(options: DaemonRuntimeOptions) -> u8 needs { freemix.av
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown,
     std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.devices.LinuxDeviceSys, freemix.live_effects.Effects, freemix.live_sink.VolumeSys, freemix.daemon_statistics.SpaceSys, freemix.live_sink.Volume,
     std.sys.Host, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources,
+    freemix.live_sink.Sinks, freemix.discovery.Discovery, freemix.discovery.Responder, PictureRenderer, KeyFillPictures, freemix.presenter.Stage, freemix.devices.PipewireSys,
+} {
+    let seat = freemix.presenter.X11Seat { path: "", display: 0, screen: 0, authority: "" }
+    let trouble: Option<freemix.presenter.X11Trouble> = .None
+    let x11 = x11_wanted(options)
+    if x11 { seat = freemix.presenter.x11_seat() catch { why => { trouble = .Some(why); x11 = false; seat } } }
+    provide { freemix.presenter.X11Desk.Live(x11) } { provide { freemix.presenter.Stage.X11(x11) } {
+        scope {
+            let worker = fork { if x11 { freemix.presenter.x11_stage_worker(seat) } }
+            if x11 && (try freemix.presenter.x11_ready()) is .Err(why) { trouble = .Some(why) }
+            if trouble is .Some(why) {
+                std.sys.Stdio.eprintln("freemixd: no display output: ${why.message()}")
+                freemix.presenter.X11Desk.finish()
+            }
+            let code = run_with_displays(options, x11 && trouble.is_none())
+            freemix.presenter.X11Desk.finish()
+            if std.tasks.Task.join(move worker).is_err() && code == 0 { 1u8 } else { code }
+        }
+    } }
+}
+
+/// Only a daemon that was told to use the displays asks an X11 server for them.
+priv fn x11_wanted(options: DaemonRuntimeOptions) -> bool {
+    std.os.target() is .Linux && options.native is .Some(c) && c.fullscreen_program && c.display_inventory.is_none()
+}
+
+priv fn run_with_displays(options: DaemonRuntimeOptions, x11: bool) -> u8 needs { freemix.av.Video, freemix.av.Opus, freemix.live_sink.RecordDesk,
+    freemix.live_source.KitFeeds, MidiSystem,
+    std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown,
+    std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.devices.LinuxDeviceSys, freemix.live_effects.Effects, freemix.live_sink.VolumeSys, freemix.daemon_statistics.SpaceSys, freemix.live_sink.Volume,
+    std.sys.Host, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources,
     freemix.live_sink.Sinks, freemix.discovery.Discovery, freemix.discovery.Responder, PictureRenderer, KeyFillPictures, freemix.presenter.Stage,
 } {
     let path: Option<str> = .None
     if options.native is .Some(c) && c.display_inventory is .Some(file) { path = .Some(file.clone()) }
-    let shown = path.is_some() || std.os.target() is .MacOs
+    let shown = path.is_some() || std.os.target() is .MacOs || x11
     let mapped = shown && options.native is .Some(c) && (c.fullscreen_program || c.display_inventory.is_some()) && c.display_outputs.is_empty()
     if !mapped {
         return provide { ChosenStage(path), freemix.presenter.DirectPresenter } {

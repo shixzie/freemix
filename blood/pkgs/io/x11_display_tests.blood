@@ -1,0 +1,381 @@
+namespace freemix.io
+
+// The server's half of each conversation is written out here byte by byte.
+// Against a real server: pkgs/presenter/x11_server_tests.blood.
+
+priv const XDT_RANDR: u8 = 140
+priv const XDT_SHARED: u8 = 130
+priv const XDT_SAVER: u8 = 144
+
+priv struct XdtMonitor { atom: u32, output: u32, x: i64, y: i64, width: u64, height: u64 }
+
+priv fn xdt_monitors(rows: [XdtMonitor], count: u64) -> Vec<u8> {
+    let data: Vec<u8> = []
+    for m in rows {
+        data.push_u32_le(m.atom)
+        data.push_bytes([0, 1])
+        data.push_u16_le(if m.output == 0 { 0 } else { 1 })
+        data.push_u32_le(x11_signed(m.x) | x11_signed(m.y) << 16)
+        data.push_u32_le(m.width.to_u32() | m.height.to_u32() << 16)
+        for word in [600u32, 340] { data.push_u32_le(word) }
+        if m.output != 0 { data.push_u32_le(m.output) }
+    }
+    let _ = count
+    data
+}
+
+/// Two modes: 1920x1080 at 59.94 Hz as 0x51, and 1280x720 at 50 Hz interlaced as 0x52.
+priv fn xdt_modes() -> Vec<u8> {
+    let data: Vec<u8> = []
+    // One CRTC and one output come first.
+    for word in [0x40u32, 0x61, 0x51, 1080u32 << 16 | 1920, 148_351_648, 0, 2200, 0, 1125, 0] { data.push_u32_le(word) }
+    for word in [0x52u32, 720u32 << 16 | 1280, 37_125_000, 0, 1980, 0, 750, 0x10] { data.push_u32_le(word) }
+    data
+}
+
+priv fn xdt_edid(serial: u32, model: str, text: str) -> Vec<u8> {
+    let b = Vec.zeroed_u8(128)
+    for i in 1..7u64 { b[i] = 255 }
+    // DEL, product 41114.
+    b[8] = 0x10
+    b[9] = 0xac
+    b.put_u16_le(10, 41_114)
+    b.put_u32_le(12, serial)
+    for (at, kind, words) in [(72u64, 0xfcu8, model), (90, 0xff, text)] {
+        b[at + 3] = kind
+        for i in 0..words.len() { b[at + 5 + i] = words.byte(i) }
+        b[at + 5 + words.len()] = 10
+    }
+    let sum = 0u64
+    for v in b { sum += v.to_u64() }
+    b[127] = ((256 - sum % 256) % 256).to_u8()
+    b
+}
+
+/// A client that has everything answered but the monitors: request 16 asks for them, 17 for the modes.
+priv fn xdt_started(randr: bool, shared: bool) -> X11Display fails { X11Fault } {
+    let c = x11_display(0, .None)
+    c.inbox.push_bytes(x11t_setup())
+    for (sequence, major, present) in [(8u16, XDT_RANDR, randr), (9, XDT_SHARED, shared), (10, XDT_SAVER, true)] {
+        c.inbox.push_bytes(x11t_reply(0, sequence, [if present { 89u32 << 16 | major.to_u32() << 8 | 1 } else { 0 }], []))
+    }
+    c.inbox.push_bytes(x11t_reply(0, 11, [77], []))
+    c.advance()?
+    let next = 12u16
+    if randr { c.inbox.push_bytes(x11t_reply(0, next, [1, 6], [])); next += 1 }
+    if shared { c.inbox.push_bytes(x11t_reply(1, next, [2u32 << 16 | 1], [])); next += 1 }
+    c.inbox.push_bytes(x11t_reply(0, next, [1u32 << 16 | 1], []))
+    c.advance()?
+    move c
+}
+
+/// Names, modes and identities of two monitors: the answers to requests 18 to 25.
+priv fn xdt_answers(mut c: X11Display, first: [u8], second: [u8]) fails { X11Fault } {
+    for (sequence, name) in [(18u16, "DP-1"), (21, "HDMI-1,x")] {
+        let text = std.bytes.of_str(name).to_vec()
+        while text.len() % 4 != 0 { text.push(0) }
+        c.inbox.push_bytes(x11t_reply(0, sequence, [name.len().to_u32()], text))
+        c.inbox.push_bytes(x11t_reply(0, sequence + 1, [9, 0x40], []))
+        let edid = if sequence == 18 { first } else { second }
+        if edid.is_empty() { c.inbox.push_bytes(x11t_reply(0, sequence + 2, [], [])) }
+        else { c.inbox.push_bytes(x11t_reply(8, sequence + 2, [19, 0, edid.len().to_u32()], edid)) }
+    }
+    c.advance()?
+    // The CRTC of each: the first runs 0x51, the second 0x52.
+    c.inbox.push_bytes(x11t_reply(0, 24, [9, 0, 0, 0x51], []))
+    c.inbox.push_bytes(x11t_reply(0, 25, [9, 0, 0, 0x52], []))
+    c.advance()?
+}
+
+priv fn xdt_pair() -> [XdtMonitor; 2] {
+    [XdtMonitor { atom: 300, output: 0x61, x: 0, y: 0, width: 1920, height: 1080 },
+        XdtMonitor { atom: 301, output: 0x62, x: -1280, y: 40, width: 1280, height: 720 }]
+}
+
+/// Ready, with both monitors and nothing left to send.
+priv fn xdt_ready(shared: bool) -> X11Display fails { X11Fault } {
+    let c = xdt_started(true, shared)?
+    // Without shared memory there is one question less.
+    c.inbox.push_bytes(x11t_reply(0, c.sequence - 1, [5, 2, 2], xdt_monitors(xdt_pair(), 2)))
+    c.inbox.push_bytes(x11t_reply(0, c.sequence, [5, 9, 1u32 << 16 | 1, 2], xdt_modes()))
+    c.advance()?
+    while !c.asked.is_empty() { c.inbox.push_bytes(x11t_error(15, c.asked[0].0)); c.advance()? }
+    c.outbox.clear()
+    c.fresh = false
+    move c
+}
+
+priv fn xdt_words(b: [u8], at: u64, count: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..count { out.push(std.bytes.load_u32_le(b, at + i * 4)) }
+    out
+}
+
+/// Opcode, detail and length of each request.
+priv fn xdt_requests(b: [u8]) -> Vec<(u8, u8, u64)> {
+    let out: Vec<(u8, u8, u64)> = []
+    let at = 0u64
+    while at + 4 <= b.len() {
+        let size = std.bytes.load_u16_le(b, at + 2).to_u64() * 4
+        out.push((b[at], b[at + 1], size))
+        at += size
+    }
+    assert at == b.len()
+    out
+}
+
+test "x11 display: two monitors are listed with their place, refresh and an identity that outlives the socket" {
+    let c = xdt_started(true, true)?
+    let asked = xdt_requests(c.outbox[12..])
+    // Context, bitmap, its context, its zero, the empty cursor, two frees, and the four questions.
+    assert asked[0..11].to_vec() == [(55u8, 0u8, 20u64), (53, 1, 16), (55, 0, 20), (70, 0, 20), (93, 0, 32), (60, 0, 8), (54, 0, 8),
+        (98, 0, 16), (98, 0, 16), (98, 0, 24), (16, 0, 12)].to_vec()
+    // The versions, then: tell me of changes, the active monitors, the modes.
+    assert asked[11..].to_vec() == [(XDT_RANDR, 0u8, 12u64), (XDT_SHARED, 0, 4), (XDT_SAVER, 0, 8), (XDT_RANDR, 4, 12), (XDT_RANDR, 42, 12), (XDT_RANDR, 25, 8)].to_vec()
+    assert c.stage == .Starting && c.displays.is_empty()
+    c.outbox.clear()
+    c.inbox.push_bytes(x11t_reply(0, 16, [5, 2, 2], xdt_monitors(xdt_pair(), 2)))
+    c.inbox.push_bytes(x11t_reply(0, 17, [5, 9, 1u32 << 16 | 1, 2], xdt_modes()))
+    c.advance()?
+    // Name, output and EDID of each. The answers are about the configuration of time 9.
+    assert xdt_requests(c.outbox) == [(17u8, 0u8, 8u64), (XDT_RANDR, 9, 12), (XDT_RANDR, 15, 28), (17, 0, 8), (XDT_RANDR, 9, 12), (XDT_RANDR, 15, 28)].to_vec()
+    assert xdt_words(c.outbox, 12, 2) == [0x61u32, 9].to_vec() && xdt_words(c.outbox, 24, 6) == [0x61u32, 77, 0, 0, 64, 0].to_vec()
+    xdt_answers(mut c, xdt_edid(4711, "DELL U2720Q", ""), xdt_edid(0, "DELL U2720Q", ""))?
+    assert c.stage == .Ready && c.fresh && c.displays.len() == 2
+    let (one, two) = (c.displays[0].clone(), c.displays[1].clone())
+    assert one.id.value == "edid:DEL-41114-4711" && one.name == "DELL U2720Q (DP-1)" && one.x == 0 && one.hdr == .Unknown
+    assert one.current_mode == DisplayMode.new(1920, 1080, 59_940) && one.modes.len() == 1
+    // No number: it is known by its socket too. A comma would end a field of the command line.
+    assert two.id.value == "edid:DEL-41114-0@HDMI-1_x" && two.x == -1280 && two.y == 40
+    assert two.current_mode == DisplayMode.new(1280, 720, 50_000)
+    assert parse_display_selector("id:${two.id.value}")? == .Id { id: two.id }
+}
+
+test "x11 display: equal monitors never share an identity, and one without an EDID is its socket" {
+    for (first, second, want) in [
+        (xdt_edid(7, "A", ""), xdt_edid(7, "A", ""), ["edid:DEL-41114-7@DP-1", "edid:DEL-41114-7@HDMI-1_x"].to_vec()),
+        (xdt_edid(1, "A", "SN 12"), xdt_edid(1, "A", "SN 13"), ["edid:DEL-41114-1-SN 12", "edid:DEL-41114-1-SN 13"].to_vec()),
+        (Vec<u8>.new(), xdt_edid(0x0101_0101, "A", "0000"), ["x11:DP-1", "edid:DEL-41114-16843009-0000@HDMI-1_x"].to_vec()),
+    ] {
+        let c = xdt_started(true, true)?
+        c.inbox.push_bytes(x11t_reply(0, 16, [5, 2, 2], xdt_monitors(xdt_pair(), 2)))
+        c.inbox.push_bytes(x11t_reply(0, 17, [5, 9, 1u32 << 16 | 1, 2], xdt_modes()))
+        c.advance()?
+        xdt_answers(mut c, first, second)?
+        assert (c.displays.map { d => d.id.value.clone() }) == want
+    }
+    // One wrong bit is not an identity.
+    let good = xdt_edid(4711, "DELL", "")
+    assert x11_identity(good) is .Some(d) && d.unique && d.model == "DELL"
+    for at in 0..128u64 {
+        let bad = good.clone()
+        bad[at] = bad[at] ^ 4
+        assert x11_identity(bad).is_none() && x11_identity(good[0..at]).is_none()
+    }
+}
+
+test "x11 display: without RandR the screen is one display, and an old MIT-SHM is not used" {
+    let c = xdt_started(false, false)?
+    assert c.stage == .Ready && c.displays.len() == 1 && c.displays[0].id.value == "x11:screen"
+    assert c.displays[0].current_mode == DisplayMode.new(800, 600, 0) && !c.shares()
+    c.outbox.clear()
+    c.check()
+    assert xdt_requests(c.outbox) == [(43u8, 0u8, 4u64)].to_vec() && c.waiting()
+}
+
+test "x11 display: a window is black, unmanaged, without pointer and keys, and the monitors stay on while one is open" {
+    let c = xdt_ready(true)?
+    c.place(1, X11Rect { x: -1280, y: 40, width: 1280, height: 720 })?
+    assert xdt_requests(c.outbox) == [(1u8, 0u8, 56u64), (18, 0, 48), (18, 0, 44), (8, 0, 8), (XDT_SAVER, 5, 8)].to_vec()
+    let id = std.bytes.load_u32_le(c.outbox, 4)
+    assert id == 0x20_0005
+    // x and y, both signed; the sides; override-redirect; visibility; no key or button goes on to the desktop; the cursor.
+    assert xdt_words(c.outbox, 8, 12) == [0x50fu32, 40u32 << 16 | (65_536 - 1280), 720u32 << 16 | 1280, 1u32 << 16, 0, 0x5a0a,
+        0, 0, 1, 0x1_0000, 0x204f, 0x20_0004].to_vec()
+    assert std.text.from_utf8_lossy(c.outbox[56 + 24..56 + 48]) == "FreeMix Display Output 2"
+    c.outbox.clear()
+    c.place(1, X11Rect { x: -1280, y: 40, width: 1280, height: 720 })?
+    assert c.outbox.is_empty()
+    c.place(1, X11Rect { x: 0, y: 0, width: 1920, height: 1080 })?
+    assert xdt_requests(c.outbox) == [(12u8, 0u8, 32u64)].to_vec() && xdt_words(c.outbox, 4, 7) == [id, 0x4f, 0, 0, 1920, 1080, 0].to_vec()
+    // Something covers it: it is raised, but not over the other output's own window.
+    let event: Vec<u8> = Vec.filled(32, 0u8)
+    event[0] = 15
+    event.put_u32_le(4, id)
+    event[8] = 2
+    c.inbox.push_bytes(event)
+    c.advance()?
+    assert c.covered(1) && !c.covered(0)
+    c.place(0, X11Rect { x: 1900, y: 0, width: 1920, height: 1080 })?
+    assert !c.covered(1)
+    c.remove(0)
+    c.outbox.clear()
+    c.raise(1)
+    c.clear(1)
+    c.remove(1)
+    c.remove(1)
+    assert xdt_requests(c.outbox) == [(12u8, 0u8, 16u64), (61, 0, 16), (4, 0, 8), (XDT_SAVER, 5, 8)].to_vec()
+    assert std.bytes.load_u32_le(c.outbox, 44) == 0 && c.window(1).is_none()
+}
+
+test "x11 display: without shared memory a picture goes out in rows that fit the requests, and is confirmed" {
+    let c = xdt_ready(false)?
+    c.place(0, X11Rect { x: 0, y: 0, width: 1920, height: 1080 })?
+    let id = std.bytes.load_u32_le(c.outbox, 4)
+    c.outbox.clear()
+    let picture: Vec<u8> = Vec.zeroed_u8(1920 * 1080 * 4)
+    for y in 0..1080u64 { picture.put_u32_le(y * 7680, y.to_u32()) }
+    c.draw(0, move picture)
+    let rows = 0u64
+    let requests = 0u64
+    while c.busy(0) && c.asked.is_empty() {
+        c.fill()?
+        let size = std.bytes.load_u16_le(c.outbox, 2).to_u64() * 4
+        assert c.outbox[0] == 72 && c.outbox[1] == 2 && size <= 262_140 && std.bytes.load_u32_le(c.outbox, 4) == id
+        let count = std.bytes.load_u16_le(c.outbox, 14).to_u64()
+        assert std.bytes.load_u16_le(c.outbox, 12) == 1920 && std.bytes.load_u32_le(c.outbox, 16) == rows.to_u32() << 16
+        assert std.bytes.load_u32_le(c.outbox, 20) == 24u32 << 8 && size == 24 + count * 7680
+        for i in 0..count { assert std.bytes.load_u32_le(c.outbox, 24 + i * 7680) == (rows + i).to_u32() }
+        rows += count
+        requests += 1
+        c.outbox.consume(size)
+        // Behind the last rows the question that confirms them.
+        assert xdt_requests(c.outbox) == (if rows == 1080 { [(43u8, 0u8, 4u64)].to_vec() } else { [].to_vec() })
+        c.outbox.clear()
+    }
+    assert rows == 1080 && requests == 32 && c.busy(0) && c.drawn[0] == 0
+    c.inbox.push_bytes(x11t_reply(0, c.sequence, [], []))
+    c.advance()?
+    assert !c.busy(0) && c.drawn[0] == 1 && c.reclaim(0).len() == 1920 * 1080 * 4
+    // Black, or a window that moved, ends a picture in the middle.
+    c.draw(0, Vec.zeroed_u8(1920 * 1080 * 4))
+    c.fill()?
+    c.clear(0)
+    c.outbox.clear()
+    c.fill()?
+    assert c.outbox.is_empty() && !c.busy(0)
+}
+
+test "x11 display: shared memory is offered once, used when the server has it, and given up when it refuses" {
+    let c = xdt_ready(true)?
+    c.place(0, X11Rect { x: 0, y: 0, width: 1920, height: 1080 })?
+    c.outbox.clear()
+    c.share(0, 55)?
+    assert c.fds == [55i32].to_vec() && c.busy(0) && !c.attached(0)
+    assert xdt_requests(c.outbox) == [(XDT_SHARED, 6u8, 12u64), (43, 0, 4)].to_vec() && std.bytes.load_u32_le(c.outbox, 8) == 1
+    let segment = std.bytes.load_u32_le(c.outbox, 4)
+    c.outbox.clear()
+    c.inbox.push_bytes(x11t_reply(0, c.sequence, [], []))
+    c.advance()?
+    assert c.attached(0) && !c.busy(0)
+    c.draw_shared(0)
+    assert xdt_requests(c.outbox) == [(XDT_SHARED, 3u8, 40u64), (43, 0, 4)].to_vec()
+    let side = 1080u32 << 16 | 1920
+    assert xdt_words(c.outbox, 12, 7) == [side, 0, side, 0, 0x218, segment, 0].to_vec() && c.busy(0)
+    c.inbox.push_bytes(x11t_reply(0, c.sequence, [], []))
+    c.advance()?
+    // Another size needs other memory.
+    c.outbox.clear()
+    c.place(0, X11Rect { x: 0, y: 0, width: 1280, height: 720 })?
+    assert !c.attached(0) && xdt_requests(c.outbox) == [(XDT_SHARED, 2u8, 8u64), (43, 0, 4), (12, 0, 32)].to_vec()
+    c.inbox.push_bytes(x11t_reply(0, c.sequence - 1, [], []))
+    c.advance()?
+    assert c.asked.is_empty()
+    c.share(0, 56)?
+    c.inbox.push_bytes(x11t_error(10, c.sequence - 1))
+    c.inbox.push_bytes(x11t_reply(0, c.sequence, [], []))
+    c.advance()?
+    assert !c.shares() && !c.attached(0) && !c.busy(0)
+}
+
+test "x11 display: a change of the monitors is read again, also when it comes in the middle of reading" {
+    let c = xdt_ready(true)?
+    let event: Vec<u8> = Vec.filled(32, 0u8)
+    event[0] = 90
+    c.inbox.push_bytes(event)
+    c.inbox.push_bytes(event)
+    c.advance()?
+    assert xdt_requests(c.outbox) == [(XDT_RANDR, 42u8, 12u64), (XDT_RANDR, 25, 8)].to_vec() && !c.fresh
+    let rows = xdt_pair()
+    c.inbox.push_bytes(x11t_reply(0, c.sequence - 1, [5, 1, 1], xdt_monitors(rows[1..2], 1)))
+    c.inbox.push_bytes(x11t_reply(0, c.sequence, [5, 9, 1u32 << 16 | 1, 2], xdt_modes()))
+    c.advance()?
+    while c.asked[0].1 != .Monitors { c.inbox.push_bytes(x11t_error(15, c.asked[0].0)); c.advance()? }
+    // The second word asked again.
+    assert c.fresh && c.displays.len() == 1 && c.displays[0].x == -1280 && c.asked.len() == 2
+    c.inbox.push_bytes(x11t_reply(0, c.sequence - 1, [6, 0, 0], []))
+    c.inbox.push_bytes(x11t_reply(0, c.sequence, [6, 9, 1u32 << 16 | 1, 2], xdt_modes()))
+    c.advance()?
+    assert c.displays.is_empty() && c.asked.is_empty()
+    // The regular question finds a change that no event told.
+    c.check()
+    c.inbox.push_bytes(x11t_reply(0, c.sequence, [7, 0, 0], []))
+    c.advance()?
+    assert c.asked.is_empty()
+    c.check()
+    c.inbox.push_bytes(x11t_reply(0, c.sequence, [8, 1, 1], xdt_monitors(rows[0..1], 1)))
+    c.advance()?
+    assert c.asked.len() == 2
+}
+
+test "x11 display: refusals and hostile answers end the connection by kind" {
+    let refused = x11_display(0, .None)
+    refused.inbox.push_bytes([0u8, 0, 11, 0, 0, 0, 0, 0])
+    assert (try refused.advance()) is .Err(.Refused)
+    // More monitors than the reply holds, and more outputs than one of them holds.
+    for (count, outputs) in [(3u32, 1u16), (0xffff_ffff, 1), (2, 9_000)] {
+        let c = xdt_started(true, true)?
+        let data = xdt_monitors(xdt_pair(), 2)
+        data.put_u16_le(6, outputs)
+        c.inbox.push_bytes(x11t_reply(0, 16, [5, count, 2], data))
+        assert (try c.advance()) is .Err(.Malformed)
+    }
+    let long = xdt_started(true, true)?
+    let huge = x11t_reply(0, 16, [], [])
+    huge.put_u32_le(4, 0x3fff_ffff)
+    long.inbox.push_bytes(huge)
+    assert (try long.advance()) is .Err(.Oversized)
+    // An error about a window, an answer to nothing, and one out of turn.
+    let c = xdt_ready(true)?
+    c.place(0, X11Rect { x: 0, y: 0, width: 10, height: 10 })?
+    c.inbox.push_bytes(x11t_error(11, c.sequence))
+    assert (try c.advance()) is .Err(.Unsupported)
+    let idle = xdt_ready(true)?
+    idle.inbox.push_bytes(x11t_reply(0, 3, [], []))
+    assert (try idle.advance()) is .Err(.Malformed)
+    let turn = xdt_started(true, true)?
+    turn.inbox.push_bytes(x11t_reply(0, 17, [5, 9, 0, 0], []))
+    assert (try turn.advance()) is .Err(.Malformed)
+}
+
+test "hostile: 6000 damaged servers of a display output end the connection or list valid displays" {
+    let m = HzMeter { state: 0x5eed_0c0d }
+    let whole: Vec<u8> = []
+    whole.push_bytes(x11t_reply(0, 16, [5, 2, 2], xdt_monitors(xdt_pair(), 2)))
+    whole.push_bytes(x11t_reply(0, 17, [5, 9, 1u32 << 16 | 1, 2], xdt_modes()))
+    let edid = xdt_edid(4711, "DELL U2720Q", "X")
+    for sequence in [18u16, 21] {
+        whole.push_bytes(x11t_reply(0, sequence, [4], [('D'), 'P', '-', '1']))
+        whole.push_bytes(x11t_reply(0, sequence + 1, [9, 0x40], []))
+        whole.push_bytes(x11t_reply(8, sequence + 2, [19, 0, 128], edid))
+    }
+    for sequence in [24u16, 25] { whole.push_bytes(x11t_reply(0, sequence, [9, 0, 0, 0x51], [])) }
+    for _ in 0..6_000u64 {
+        let bytes = hz_bend(mut m, whole.view_of(), 0)
+        let c = xdt_started(true, true)?
+        hz_begin(mut m)
+        let ok = try {
+            let at: u64 = 0
+            while at < bytes.len() {
+                let end = std.num.min<u64>(bytes.len(), at + 61)
+                c.inbox.push_bytes(bytes[at..end])
+                c.advance()?
+                at = end
+            }
+            true
+        } catch { _ => false }
+        for d in c.displays { assert d.current_mode.is_valid() && (try validate_display_text(d.id.value)).is_ok() && (try validate_display_text(d.name)).is_ok() }
+        hz_end(mut m, ok, 1024 * 1024)
+    }
+    hz_done(m, 200, 6_000)
+}

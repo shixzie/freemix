@@ -1,0 +1,257 @@
+namespace freemix.presenter
+
+// Display output on Linux: a window on each chosen monitor of an X11 server.
+//
+// The show thread calls `Stage`, and a server may stop reading at any time. So
+// the stage only writes on a board, and `x11_stage_worker` alone talks to the
+// server. The board holds one waiting picture for each output: a new one takes
+// the place of one that was not sent.
+//
+// The stage gets each picture finished, after projection and guides, as the one
+// for macOS does.
+
+/// Why there is no display output on this system.
+@derive(Copy, Eq, Show)
+pub enum X11Trouble {
+    NoDisplay
+    NotLocal
+    NoServer
+    Refused
+    Unsupported
+    NoAnswer
+    Broken
+}
+
+pub fn X11Trouble.message(t: X11Trouble) -> str {
+    match t {
+        .NoDisplay => "DISPLAY is not set; the daemon needs DISPLAY and XAUTHORITY of the desktop session",
+        .NotLocal => "DISPLAY does not name a local X11 server such as :0",
+        .NoServer => "no X11 server answers at DISPLAY",
+        .Refused => "the X11 server does not admit this user; XAUTHORITY must name the authority file of the desktop session",
+        .Unsupported => "the X11 server has no desktop of 24-bit colour, or it refused a window",
+        .NoAnswer => "the X11 server does not answer",
+        .Broken => "the X11 server answered with something that makes no sense",
+    }
+}
+
+/// Which server, and where its cookie is. Taken from the environment once, on the main thread.
+@derive(Eq, Show)
+pub struct X11Seat {
+    pub path: str
+    pub display: u64
+    pub screen: u64
+    pub authority: str
+}
+
+pub fn x11_seat() -> X11Seat needs { std.sys.Env } fails { X11Trouble } {
+    let .Some(name) = std.sys.Env.var_non_empty("DISPLAY") else { fail X11Trouble.NoDisplay }
+    let .Some(place) = freemix.devices.x11_place(name) else { fail X11Trouble.NotLocal }
+    X11Seat { path: place.path.clone(), display: place.display, screen: place.screen, authority: freemix.devices.x11_authority() }
+}
+
+priv struct X11Picture {
+    frame: freemix.types.RawVideo
+    scaling: freemix.types.OutputScaling
+}
+
+priv struct X11Lane {
+    target: Option<freemix.io.DisplayId> = .None
+    blank: bool = false
+    next: Option<X11Picture> = .None
+    /// The memory of a picture that is done with.
+    spare: Vec<u8> = []
+    /// Pictures in a row that a newer one replaced before the worker took them.
+    skipped: u64 = 0
+}
+
+/// What the worker has to do now.
+pub struct X11Orders {
+    targets: [Option<freemix.io.DisplayId>; 2] = [.None, .None]
+    blanks: [bool; 2] = [false, false]
+    pictures: [Option<X11Picture>; 2] = [.None, .None]
+}
+
+/// How the worker's connection stands.
+@derive(Eq, Show)
+pub enum X11Link {
+    Opening
+    Up(Vec<freemix.io.DisplayInfo>)
+    Down(X11Trouble)
+}
+
+priv struct X11Board {
+    link: X11Link = .Opening
+    lanes: [X11Lane; 2] = [X11Lane {}, X11Lane {}]
+    finished: bool = false
+}
+
+/// About a second of pictures that never left: the output is reported as faulty until one does.
+priv const X11_SKIPPED: u64 = 30
+
+pub shareable service X11Desk default X11Desk.Off {
+    fn link() -> X11Link
+    /// The display an output fills. False if it is not there now.
+    fn aim(output: u64, display: freemix.io.DisplayId) -> bool
+    fn release(output: u64)
+    fn offer(output: u64, frame: freemix.types.RawVideo, scaling: freemix.types.OutputScaling) fails { PresenterError }
+    fn blank(output: u64)
+    /// For the worker. A picture is handed out only for an output whose last one is done.
+    fn orders(free: [bool; 2]) -> X11Orders
+    /// Gives the memory of a picture back.
+    fn done(output: u64, move bytes: Vec<u8>)
+    fn report(link: X11Link)
+    /// Readable once there is something to do.
+    fn bell() -> i32
+    fn finish()
+    fn finished() -> bool
+}
+
+pub layer X11Desk.Off: X11Desk {
+    fn link() -> X11Link { .Down(.NoDisplay) }
+    fn aim(output: u64, display: freemix.io.DisplayId) -> bool { false }
+    fn release(output: u64) {}
+    fn offer(output: u64, frame: freemix.types.RawVideo, scaling: freemix.types.OutputScaling) fails { PresenterError } {
+        fail PresenterError.Unsupported
+    }
+    fn blank(output: u64) {}
+    fn orders(free: [bool; 2]) -> X11Orders { X11Orders {} }
+    fn done(output: u64, move _bytes: Vec<u8>) {}
+    fn report(link: X11Link) {}
+    fn bell() -> i32 { -1 }
+    fn finish() {}
+    fn finished() -> bool { true }
+}
+
+priv fn x11_bell() -> i32 needs { freemix.devices.PipewireSys } { freemix.devices.pipewire_bell() catch { _ => -1 } }
+
+/// Off, it opens nothing and answers as `X11Desk.Off` does.
+pub layer X11Desk.Live(on: bool): X11Desk needs { freemix.devices.PipewireSys } {
+    let board: std.sync.Mutex<X11Board> = std.sync.Mutex.new(X11Board { finished: !on })
+    let ringer: i32 = if on { x11_bell() } else { -1 }
+    defer freemix.devices.pipewire_close(ringer)
+
+    fn link() -> X11Link { board.with { mut b => b.link.clone() } }
+    fn aim(output: u64, display: freemix.io.DisplayId) -> bool {
+        let known = board.with { mut b => board_aim(mut b, output, display) }
+        if known { freemix.devices.pipewire_signal(ringer) }
+        known
+    }
+    fn release(output: u64) {
+        board.with { mut b => { if output < 2 { b.lanes[output].target = .None; board_drop(mut b, output) } } }
+        freemix.devices.pipewire_signal(ringer)
+    }
+    fn offer(output: u64, frame: freemix.types.RawVideo, scaling: freemix.types.OutputScaling) fails { PresenterError } {
+        // The copy is made outside the lock, into memory that an earlier picture had.
+        let spare: Option<Vec<u8>> = board.with { mut b => board_spare(mut b, output) }
+        let .Some(old) = spare else { fail PresenterError.NotAttached }
+        let bytes = move old
+        bytes.clear()
+        bytes.push_bytes(frame.data)
+        let copy = freemix.types.RawVideo { data: move bytes, format: frame.format, pts_ns: frame.pts_ns,
+            duration_ns: frame.duration_ns, keyframe: frame.keyframe }
+        let late = board.with { mut b => board_offer(mut b, output, X11Picture { frame: move copy, scaling }) }
+        freemix.devices.pipewire_signal(ringer)
+        if late { fail PresenterError.ImageFailed }
+    }
+    fn blank(output: u64) {
+        board.with { mut b => { if output < 2 { b.lanes[output].blank = true; board_drop(mut b, output) } } }
+        freemix.devices.pipewire_signal(ringer)
+    }
+    fn orders(free: [bool; 2]) -> X11Orders { board.with { mut b => board_orders(mut b, free) } }
+    fn done(output: u64, move bytes: Vec<u8>) { board.with { mut b => { b.lanes[output].spare = move bytes } } }
+    fn report(link: X11Link) { board.with { mut b => { b.link = link.clone() } } }
+    fn bell() -> i32 { ringer }
+    fn finish() {
+        board.with { mut b => { b.finished = true } }
+        freemix.devices.pipewire_signal(ringer)
+    }
+    fn finished() -> bool { board.with { mut b => b.finished } }
+}
+
+priv fn board_drop(mut b: X11Board, output: u64) {
+    b.lanes[output].next = .None
+    b.lanes[output].skipped = 0
+}
+
+priv fn board_aim(mut b: X11Board, output: u64, display: freemix.io.DisplayId) -> bool {
+    if output >= 2 { return false }
+    let known = if b.link is .Up(displays) { displays.any { d => d.id == display } } else { false }
+    if !known { return false }
+    if b.lanes[output].target != .Some(display.clone()) {
+        // A picture for the old display must not light the new one, also not in a window that only moves.
+        b.lanes[output].target = .Some(display.clone())
+        b.lanes[output].blank = true
+        board_drop(mut b, output)
+    }
+    true
+}
+
+priv fn board_spare(mut b: X11Board, output: u64) -> Option<Vec<u8>> {
+    if output >= 2 || b.lanes[output].target.is_none() { return .None }
+    .Some(std.mem.take(mut b.lanes[output].spare))
+}
+
+priv fn board_offer(mut b: X11Board, output: u64, move picture: X11Picture) -> bool {
+    match b.lanes[output].next.take() {
+        .Some(old) => {
+            b.lanes[output].skipped += 1
+            b.lanes[output].spare = move old.frame.data
+        },
+        .None => (),
+    }
+    b.lanes[output].next = .Some(move picture)
+    b.lanes[output].skipped >= X11_SKIPPED
+}
+
+priv fn board_orders(mut b: X11Board, free: [bool; 2]) -> X11Orders {
+    let out = X11Orders {}
+    for i in 0..2 {
+        out.targets[i] = b.lanes[i].target.clone()
+        out.blanks[i] = b.lanes[i].blank
+        b.lanes[i].blank = false
+        if free[i] && b.lanes[i].next.is_some() {
+            out.pictures[i] = b.lanes[i].next.take()
+            b.lanes[i].skipped = 0
+        }
+    }
+    move out
+}
+
+/// Waits for the worker's first connection, before the show. The stage works from then on, also when the server goes
+/// and comes back.
+pub fn x11_ready() needs { X11Desk, std.sys.Clock } fails { X11Trouble } {
+    let since = std.sys.Clock.now()
+    loop {
+        match X11Desk.link() {
+            .Up(_) => return,
+            .Down(why) => fail why,
+            .Opening => if std.sys.Clock.now() > since + 2 * X11_ANSWER_NS { fail X11Trouble.NoAnswer },
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+        continue
+    }
+}
+
+/// The stage on an X11 server while `on`, else the one it wraps. A key press over an output does nothing: the windows
+/// take no key, so `pump` never asks the host to stop.
+pub layer Stage.X11(on: bool): Stage needs { Stage, X11Desk } {
+    fn begin() fails { PresenterError } { if !on { Stage.begin()? } }
+    fn displays() -> Vec<freemix.io.DisplayInfo> fails { PresenterError } {
+        if !on { return Stage.displays()? }
+        match X11Desk.link() {
+            .Up(displays) => displays.clone(),
+            _ => fail PresenterError.InventoryFailed,
+        }
+    }
+    fn attach(output: u64, display: freemix.io.ActiveDisplay) fails { PresenterError } {
+        if !on { Stage.attach(output, display)?; return }
+        if !X11Desk.aim(output, display.id) { fail PresenterError.WindowFailed }
+    }
+    fn detach(output: u64) { if on { X11Desk.release(output) } else { Stage.detach(output) } }
+    fn paint(output: u64, frame: freemix.types.RawVideo, scaling: freemix.types.OutputScaling) fails { PresenterError } {
+        if on { X11Desk.offer(output, frame, scaling)? } else { Stage.paint(output, frame, scaling)? }
+    }
+    fn blank(output: u64) { if on { X11Desk.blank(output) } else { Stage.blank(output) } }
+    fn pump() -> bool { if on { false } else { Stage.pump() } }
+    fn end() { if on { for i in 0..2 { X11Desk.release(i) } } else { Stage.end() } }
+}
