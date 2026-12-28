@@ -1,0 +1,30 @@
+namespace freemix.io
+
+priv fn uvc_pan_info(flags: u32, step: i32 = 3600) -> Vec<u8> {
+    let info = v4l2_query_control(.Pan)
+    v4l2_put(mut info, 4, 1)
+    v4l2_put(mut info, 40, (-360000i32).to_u32())
+    v4l2_put(mut info, 44, 360000)
+    v4l2_put(mut info, 48, step.to_u32())
+    v4l2_put(mut info, 56, flags)
+    move info
+}
+
+// The kernel's uvcvideo never sets VOLATILE (0x80). Before Linux 6.17 a
+// pan control has no flag at all, since then HAS_WHICH_MIN_MAX (0x1000).
+test "UVC PTZ: the flags of the kernel's own camera driver are accepted and faulty controls stay refused" {
+    for flags in [0u32, 0x1000, 0x80, 0x1080] {
+        assert v4l2_control_range(.Pan, uvc_pan_info(flags)) is .Some(r) && r.step == 3600 && !r.inactive
+    }
+    // Disabled, grabbed, read-only, inactive, write-only, with a payload,
+    // run on write, a changing layout and a dynamic array.
+    for bad in [1u32, 2, 4, 0x10, 0x40, 0x100, 0x200, 0x400, 0x800, 0x2000] {
+        for driver in [0u32, 0x1000, 0x80] { assert v4l2_control_range(.Pan, uvc_pan_info(driver | bad)).is_none() }
+    }
+    let focus = v4l2_query_control(.Focus)
+    v4l2_put(mut focus, 4, 1)
+    v4l2_put(mut focus, 44, 250)
+    v4l2_put(mut focus, 48, 5)
+    v4l2_put(mut focus, 56, 0x1010)
+    assert v4l2_control_range(.Focus, focus) is .Some(r) && r.inactive && r.max == 50
+}

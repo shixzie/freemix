@@ -15,11 +15,11 @@ test "UVC PTZ: control IDs, native signed steps and independent reads" {
     v4l2_put(mut info, 40, (-360000i32).to_u32())
     v4l2_put(mut info, 44, 360000)
     v4l2_put(mut info, 48, 3600)
-    for flags in [0u32, 0x81, 0x82, 0x84, 0x90, 0xc0] {
+    for flags in [1u32, 0x81, 0x82, 0x84, 0x90, 0xc0] {
         v4l2_put(mut info, 56, flags)
         assert v4l2_control_range(.Pan, info).is_none()
     }
-    v4l2_put(mut info, 56, 128)
+    v4l2_put(mut info, 56, 0x1000)
     let .Some(axis) = v4l2_control_range(.Pan, info) else { assert false; return }
     assert axis.min == -100 && axis.max == 100 && axis.read(set) == .Some(-1)
     assert axis.read(v4l2_control(.Pan, 123)).is_none() && axis.read(v4l2_control(.Pan, 363600)).is_none()

@@ -21,8 +21,10 @@ pub struct UvcOrder {
 @derive(Copy, Eq, Show)
 pub enum UvcLoss { Identity, Controls, Unavailable, Unknown }
 
-/// The live readings are in whole driver steps, relative to zero for
-/// pan and tilt. A setpoint or a cached control is never an observation.
+/// The driver's latest answer in whole steps, relative to zero for pan and
+/// tilt. It is a commanded position: a camera that does not report its own
+/// changes has the kernel repeat the last value written, even while the
+/// motor still travels, and nothing here can tell which kind it is.
 @derive(Copy, Eq, Show)
 pub struct UvcReading {
     pub at: CameraStand

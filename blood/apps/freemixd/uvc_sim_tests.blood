@@ -3,7 +3,7 @@ namespace freemixd_main
 // A camera driver in memory. The public typed bytes must agree with
 // these independent ABI values. No device node or network is touched.
 @derive(Copy, Eq)
-priv enum UvcFault { None, Denied, Sibling, Bus, Label, Cached, BadId, Input, MissingLens, Stuck, Late, Unplug, Interrupted }
+priv enum UvcFault { None, Denied, Sibling, Bus, Label, Before617, Disabled, BadId, Input, MissingLens, Stuck, Late, Unplug, Interrupted }
 
 priv struct UvcFixture {
     now: u64 = 0
@@ -17,6 +17,15 @@ priv struct UvcFixture {
 
 priv fn uvc_text(mut b: [u8], at: u64, text: str) {
     for i in 0..text.len() { b[at + i] = text.byte(i) }
+}
+
+/// What the kernel's uvcvideo answers: HAS_WHICH_MIN_MAX since Linux 6.17
+/// for a control with limits, INACTIVE on a focus that runs by itself, and
+/// never VOLATILE. Read from Linux 7.0 with tools/e2e/uvc_ptz.sh.
+priv fn uvc_mock_flags(s: UvcFixture, i: u64) -> u32 {
+    if s.fault == .Disabled { return 0x1001 }
+    let limits: u32 = if s.fault == .Before617 || i == 4 { 0 } else { 0x1000 }
+    if i == 3 && s.values[4] == 1 { limits + 0x10 } else { limits }
 }
 
 priv fn uvc_mock_control(mut s: UvcFixture, request: u64, mut b: [u8]) -> i32 {
@@ -41,7 +50,7 @@ priv fn uvc_mock_control(mut s: UvcFixture, request: u64, mut b: [u8]) -> i32 {
         std.bytes.store_u32_le_slice(mut b, 40, low.to_u32())
         std.bytes.store_u32_le_slice(mut b, 44, high.to_u32())
         std.bytes.store_u32_le_slice(mut b, 48, step.to_u32())
-        std.bytes.store_u32_le_slice(mut b, 56, if s.fault == .Cached { 0 } else { 128 })
+        std.bytes.store_u32_le_slice(mut b, 56, uvc_mock_flags(s, i))
         if s.fault == .BadId { b[0] = 4 }
         return 0
     }

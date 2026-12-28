@@ -160,10 +160,12 @@ pub struct PtzDeskCamera {
     pub recalling: Option<u16>
     /// Slots 0 up to this one may be recalled.
     pub presets: u16
+    /// What the camera told. Of a USB camera it is the commanded position,
+    /// which the kernel may repeat before the motor has reached it.
     pub position: Option<PtzDeskPosition>
     /// The latest problem or finished preset, as a fixed token.
     pub last: Option<str>
-    /// It rests at `position`: two looks in a row found it there.
+    /// It rests at `position`: two looks in a row gave the same answer.
     @std.Json(omit_empty: true) pub settled: Option<bool> = .None
 }
 

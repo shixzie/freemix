@@ -52,15 +52,18 @@ pub fn V4l2Range.read(r: V4l2Range, b: [u8]) -> Option<i32> {
     if here < r.min || here > r.max { .None } else { .Some(here) }
 }
 
-/// Refuse cached setpoints. VOLATILE tells the framework to query the
-/// driver on every read. INACTIVE is allowed only on a manual focus
+/// A reading may be the last value written and not a measurement: the
+/// kernel's uvcvideo repeats it from memory unless the camera declares
+/// that the control changes by itself, and it never tells which, as it
+/// does not use VOLATILE. INACTIVE is allowed only on a manual focus
 /// control which will be read only in manual mode.
 pub fn v4l2_control_range(c: V4l2Control, b: [u8]) -> Option<V4l2Range> {
     if b.len() != 68 || v4l2_word(b, 0) != control_number(c) { return .None }
     let flags = v4l2_word(b, 56)
-    // Only VOLATILE, UPDATE, SLIDER and (manual focus only) INACTIVE.
+    // Only VOLATILE, UPDATE, SLIDER, HAS_WHICH_MIN_MAX (uvcvideo since
+    // Linux 6.17) and (manual focus only) INACTIVE.
     let inactive = flags & 0x10 != 0
-    if flags & 0x80 == 0 || flags & 0xffff_ff47 != 0 || (inactive && c != .Focus) { return .None }
+    if flags & 0xffff_ef47 != 0 || (inactive && c != .Focus) { return .None }
     let low = io_i32_le(b, 40)?
     let high = io_i32_le(b, 44)?
     let step = io_i32_le(b, 48)?
