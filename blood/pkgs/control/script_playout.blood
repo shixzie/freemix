@@ -226,6 +226,24 @@ pub fn finish_script_step(mut core: ControlCore, mut grants: freemix.engine.Scri
         .Ok(.Accepted { .. }) => {
             grants.used += step.part.actions.len()
             if step.part.handled.is_some() { grants.used += 1 }
+            let ended: Option<str> = .None
+            if !failed && freemix.engine.authority_show_view(core.engine).script_run_index(run) is .Some(at) {
+                ended = freemix.engine.authority_show_view(core.engine).script_runs[at].fault.clone()
+            }
+            if ended is .Some(detail) {
+                // The show moved on while the disk was busy and refused the whole part as it landed. Nothing of it was
+                // done, and the row stays to say so.
+                core.script_modules.settle(run, .None)
+                // A command that came before this frame has told it already.
+                if grants.index(run).is_some() {
+                    let lost = step.part.clone()
+                    lost.next = .Fault { detail: detail.clone() }
+                    lost.handled = .None
+                    core.script_log.part(lost)
+                    grants.forget(run)
+                }
+                return
+            }
             core.script_modules.settle(run, step.part.module)
             core.script_log.part(step.part)
             match step.part.next {
