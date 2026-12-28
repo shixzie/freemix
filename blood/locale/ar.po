@@ -2109,6 +2109,10 @@ msgctxt "cli.ee9d7491d1ba"
 msgid "brightness is that of a Stream Deck, whose program freemix-surface-streamdeck stands beside freemixd."
 msgstr "brightness هو سطوع Stream Deck، وبرنامجه freemix-surface-streamdeck موجود بجانب freemixd."
 
+msgctxt "cli.d81a752d8465"
+msgid "A fader is a T-bar with the target tbar.EFFECT, or tbar.EFFECT.MIX for mix 2 to 16, on a device with the operator role. EFFECT is fade, alpha_fade, wipe, vertical_wipe, slide, vertical_slide, zoom, fly, fly_rotate, cube, cube_zoom, cross_zoom or merge."
+msgstr "يعمل المنزلق ذراعَ T-bar مع الهدف tbar.EFFECT، أو tbar.EFFECT.MIX للمزيج من 2 إلى 16، على جهاز دوره operator. قيمة EFFECT هي fade أو alpha_fade أو wipe أو vertical_wipe أو slide أو vertical_slide أو zoom أو fly أو fly_rotate أو cube أو cube_zoom أو cross_zoom أو merge."
+
 msgctxt "cli.3e48f9defacb"
 msgid "KIND is fader, button, lamp, encoder, wheel, pad or screen. A profile replaces the device with this ID."
 msgstr "قيمة KIND هي fader أو button أو lamp أو encoder أو wheel أو pad أو screen. يستبدل الملف التعريفي الجهاز بهذا المعرّف."
@@ -19412,6 +19416,22 @@ msgstr "العودة إلى البث المباشر"
 msgctxt "studio.80b509b55f80"
 msgid "Fades this mix back from black."
 msgstr "يعيد هذا المزيج تدريجيًا من الأسود."
+
+msgctxt "studio.66cccf8c7aad"
+msgid "T-bar of mix {value}: {label}"
+msgstr "ذراع T-bar للمزيج {value}: {label}"
+
+msgctxt "studio.074e2599db8c"
+msgid "T-bar: {label}"
+msgstr "ذراع T-bar: {label}"
+
+msgctxt "studio.efad7d2b80eb"
+msgid "Set access to ‘{access}’ first."
+msgstr "اختر أولًا صلاحية «{access}»."
+
+msgctxt "studio.e5c9bd6d8a39"
+msgid "Use shortcut.3, bus.2, tbar.wipe, tbar.fade.2 for mix 2, or visual.scene.layer.key.index.millionths. Leave blank to use the menu."
+msgstr "استخدم shortcut.3 أو bus.2 أو tbar.wipe أو tbar.fade.2 للمزيج 2 أو visual.scene.layer.key.index.millionths. اتركه فارغًا لاستخدام القائمة."
 
 msgctxt "studio.742afd36a988"
 msgid "Start T-bar"
