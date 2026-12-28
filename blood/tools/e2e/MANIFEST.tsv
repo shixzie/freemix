@@ -248,6 +248,8 @@ slow_disk.sh	freemixd	gcc	900	RC-012	persistence	check	quiet
 social_feed.sh	freemixd,freemix-cli,freemix-web-probe	inspircd	900	GX-010	data-feeds	check	-
 source_load.sh	freemixd,freemix-cli,freemix-capture-node	mediamtx,linux-perf	900	IN-015,IN-017	performance	check	quiet
 srt_latency.sh	freemixd,freemix-cli	-	900	IN-017	network-inputs	check	quiet
+srt_loss.sh	freemixd,freemix-cli	srt-tools	300	IN-017	network-inputs	check	quiet
+srt_sync.sh	freemixd,freemix-cli	srt-tools	900	IN-017	network-inputs	check	quiet
 stream_failover.sh	freemixd,freemix-cli	mediamtx,nginx,srt-tools	900	OR-005	outputs	check	-
 stream_receivers.sh	freemixd,freemix-cli	mediamtx,nginx,srt-tools	900	OR-005	outputs	check	-
 still_daemon.sh	freemixd,freemix-cli	-	20	SW-016	outputs	check	-
@@ -282,6 +284,7 @@ oldest_kernel.sh	freemixd,freemix-cli	qemu-system-x86,cpio,busybox-static	900	-	
 agent_first_hour.sh	freemixd,freemix-cli	-	60	RC-008	agents	check	-
 ubuntu_chromium.sh	freemix-cli	qemu-system-x86,qemu-utils	240	IN-013	install	check	-
 rebuild_compare.sh	-	clang,lld	900	-	install	check	-
+rtmp_reconnect.sh	freemixd,freemix-cli	-	900	IN-016	network-inputs	check	quiet
 quality.sh	-	-	300	-	quality	check	-
 gpu_helper.sh	freemix-gpu,freemix-gpu-fixture,freemix-gpu-rig	libvulkan1,mesa-vulkan-drivers	200	-	performance	check	vulkan
 effects_helper.sh	freemix-fx-host,freemix-fx-probe	-	120	VJ-001,VJ-002,VJ-006	performance	check	-
