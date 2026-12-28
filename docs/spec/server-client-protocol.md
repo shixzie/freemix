@@ -5503,8 +5503,9 @@ implementation). Each part adds its sentence here when it lands.
   frame can also belong to an interrupted file. Disk writer losses stay
   in `take.lost_frames`. `dropped_frames` less `repeated` is what no file
   was given; the rest of `missing` was given to a file that failed. A take
-  that ends while it waits for its next file (a stop, a new start, a retry
-  or the end of the daemon) counts the ticks of that wait. Ticks that the
+  that ends while it waits for its next file (a stop, a new start, a retry,
+  a failure for good or the end of the daemon) counts the ticks of that
+  wait. What follows a failure for good is not counted. Ticks that the
   show skipped just before a stop are missing from no file. The media
   status of a recorder adds `earlier_takes` with `dropped`, `repeated`,
   `silent` and `disk_lost` of the takes before this one.

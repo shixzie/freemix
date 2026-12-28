@@ -126,13 +126,15 @@ priv fn note_hole(mut d: Destination, ticks: u64) {
     d.status.missing += ticks
 }
 
-/// A take ends while it waits for its next file: no file gets the ticks of the show before `end`.
+/// A take ends. If it waits for its next file, no file gets the ticks of the show before `end`.
 priv fn note_open_hole(mut d: Destination, end: u64) {
+    // Later ticks are no part of it, so nothing is counted twice.
+    let fed = d.fed.take()
     // One that has failed for good ended there, and says so.
     if d.latched { return }
     // An open file has every picture up to its end. Ticks that the show skipped after it had none.
     if d.handle is .Some(_) { return }
-    if d.fed is .Some(last) { note_hole(mut d, end.saturating_sub(last).saturating_sub(1)) }
+    if fed is .Some(last) { note_hole(mut d, end.saturating_sub(last).saturating_sub(1)) }
 }
 
 priv fn remember_losses(mut d: Destination, more: EarlierTakes) {

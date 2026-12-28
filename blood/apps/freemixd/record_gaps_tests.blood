@@ -188,3 +188,25 @@ test "recording gaps: the media report names what earlier takes lost, and only t
     row.earlier_takes = .Some(EarlierTakes { dropped: 50, repeated: 5, silent: 2, disk_lost: 11 })
     assert std.json.encode(row).contains(r#","earlier_takes":{"dropped":50,"repeated":5,"silent":2,"disk_lost":11}"#)
 }
+
+test "recording gaps: a recorder that fails for good while it waits for its next file counts the wait, and nothing after it" {
+    provide { RlSinks(100, 0), StorageReadings([.Some(SPACE_FLOOR * 8), .Some(1)]) } {
+        let show = freemix.engine.ShowState.demo()
+        let d = local_test_recorder(1, "/private-path", false)?
+        d.status.desired = true
+        d.take = 1
+        for t in 0..100 { rl_tick(mut d, t) }
+        RlStage.fail(1, .Pipe, 90)
+        for t in 100..125 { rl_tick(mut d, t) }
+        assert !d.latched && d.status.dropped == 1 && d.status.missing == 11
+        // The second is over at tick 125, and the disk has no room for the next file.
+        for t in 125..200 { rl_tick(mut d, t) }
+        assert d.latched && d.status.failure is .Some(why) && why.code == .DiskFull && RlStage.opened() == 1
+        assert d.status.accepted == 100 && d.status.dropped == 26 && d.status.missing == 36
+        assert recorder_sample(d.status).gaps is .Some(g) && g.missing == 36
+        d.tick = 200
+        set_desired(mut d, false, show, 200 * 40)
+        assert d.status.dropped == 26
+        assert closing_lines(d.status).contains("freemixd: recorder 1: could not keep up: 0 pictures repeated, 0 of them silent, 36 ticks lost")
+    }
+}
