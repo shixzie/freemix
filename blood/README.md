@@ -343,9 +343,14 @@ switches to a rendered recording. The OMT drop count includes discarded
 replay packets and blocks. Source packets must fit the replay segment
 and queue budgets. The existing deck and export renderer uses RGBA8.
 
-Each connection anchors its first accepted timestamp to the show clock.
-Subsequent timestamps must advance and stay within two seconds of that
-clock. Restart recording or reconnect after a sender clock reset.
+Each connection anchors its first accepted timestamp to the show clock
+and then follows the sender's. When the two clocks have drifted nearly
+one picture apart since then, one picture with its sound is left out or
+stored twice. That keeps the drift within about one picture and leaves
+no hole. A timestamp that repeats, runs backward or is more than two
+seconds from the show clock is refused. After one second of refused
+pictures replay counts a fault. Restart recording or reconnect after a
+sender clock reset.
 Restart with the same project, input, route and audio width. A changed
 route or recording format for a stored camera requires a separate store.
 A named route follows its approved discovery name and IP across port

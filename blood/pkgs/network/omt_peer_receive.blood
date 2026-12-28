@@ -197,7 +197,7 @@ priv fn omt_intake_frame(mut r: OmtIntake, move bytes: Vec<u8>, now_ms: u64) fai
         .Video(picture) => {
             r.counts.video_frames += 1
             if r.config.video {
-                let original = retain_vmx(mut r, picture, move bytes)
+                let original = retain_vmx(mut r, picture, move bytes, now_ms)
                 r.video.push(OmtReceipt { frame: move picture, original })
                 omt_intake_media(mut r, now_ms)
             }
@@ -215,7 +215,8 @@ priv fn omt_intake_frame(mut r: OmtIntake, move bytes: Vec<u8>, now_ms: u64) fai
     }
 }
 
-/// Dials, reads, writes and reconnects as far as possible without waiting.
+/// Dials, reads, writes and reconnects as far as possible without waiting. `now_ms` is stamped on the pictures
+/// that it reads, so it must be the clock's time, never that of a tick which may be overdue.
 pub fn OmtIntake.pump(mut r: OmtIntake, now_ms: u64) needs { OmtLink } {
     let frames: Vec<Vec<u8>> = []
     let event = omt_wire_step(mut r.wire, now_ms, mut frames)

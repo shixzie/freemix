@@ -667,9 +667,10 @@ pub layer MediaDriver.Connected: MediaDriver needs {
     fn take_encoder_jobs() -> Option<freemix.live_sink.EncoderJobs> { freemix.live_sink.Sinks.take_encoder_jobs() }
     fn beat_ready(live: MediaState, movie: freemix.engine.MovieAhead) -> bool { ahead_ready(live, movie) }
     fn relay_book() -> Option<freemix.capture_node.RelayBook> { freemix.capture_node.RelayGate.book() }
-    fn omt_place(name: str, now_ms: u64) -> freemix.network.OmtPlace {
-        // No input may be open yet, and only they are pumped every tick.
-        OmtPeers.pump_once(now_ms)
+    fn omt_place(name: str, _now_ms: u64) -> freemix.network.OmtPlace {
+        // No input may be open yet, and only they are pumped every tick. Those that are read here too, so the
+        // time is the clock's, not the tick's.
+        OmtPeers.pump_once(std.sys.Clock.now() / 1_000_000)
         OmtPeers.place(name)
     }
     fn relay_pair(node: freemix.capture_node.RelayPaired, replace: bool) fails { freemix.capture_node.RelayStoreError } {
@@ -725,7 +726,8 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         let began = std.sys.Clock.now()
         if live.relay.is_some() { relay_poll(mut live.relay, show.frame_rate, began) }
         connect_admitted(mut live, show)
-        poll_network(mut live, now_ms)
+        // `now_ms` is when the tick was due. After a stall that is before the pictures read here arrived.
+        poll_network(mut live, std.sys.Clock.now() / 1_000_000)
         follow_direct(live.direct, show, project)
         if !live.visuals.slots.is_empty() {
             retire_grid(mut live, show)

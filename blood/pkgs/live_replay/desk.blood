@@ -280,6 +280,14 @@ priv fn admit(mut b: Inbox, c: LiveReplayConfig, move f: ReplayInput) -> ReplayO
         b.cameras[i].dropped_stopped += 1
         return .NotRunning
     }
+    if f.clock_jumped {
+        b.cameras[i].rejected += 1
+        if b.cameras[i].last != .Some(.Rejected) {
+            note_fault(mut b, "input ${f.camera.input()}: its sender's clock jumped, so replay refuses its pictures; reconnect it or restart recording")
+        }
+        b.cameras[i].last = .Some(.Rejected)
+        return .NotRunning
+    }
     let size = frame_bytes(f)
     if b.cameras[i].queued >= c.queue_frames || b.bytes + size > c.queue_bytes {
         b.cameras[i].dropped_queue += 1
