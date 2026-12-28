@@ -68,6 +68,15 @@ priv fn vmix_timed_room(presets: VmixPresets) fails { ApiError } {
     if presets.timed.len() >= VMIX_MAX_TIMED { fail vmix_unavailable("too many timed functions are running") }
 }
 
+/// What tasks have ordered of a recorder or a live delay, and nobody has an answer to yet.
+priv fn vmix_go_on_orders(mut presets: VmixPresets) needs { VmixHost } {
+    let waiting = std.mem.take(mut presets.orders)
+    for item in move waiting {
+        let sent = move item
+        if sent.go_on(mut presets).is_none() { presets.orders.push(move sent) }
+    }
+}
+
 /// Goes on with what is due. A step that is refused ends its task: the client
 /// has its answer already, and the document shows how far it came. While other
 /// changes wait for the disk no step is made; the next one makes up for it.
@@ -75,13 +84,7 @@ pub fn vmix_tick(mut presets: VmixPresets, now_ms: u64) needs { VmixHost } {
     if !presets.tickets.is_empty() {
         presets.tickets.retain({ ticket => freemix.server.ShowHost.deck_result(ticket) == .Pending })
     }
-    if !presets.orders.is_empty() {
-        let waiting = std.mem.take(mut presets.orders)
-        for item in move waiting {
-            let sent = move item
-            if sent.go_on(mut presets).is_none() { presets.orders.push(move sent) }
-        }
-    }
+    if !presets.orders.is_empty() { vmix_go_on_orders(mut presets) }
     if !(presets.timed.any { row => now_ms >= row.next_ms }) { return }
     // Orders for the recorders can take longer, and do not touch the show.
     if freemix.ingress.Authority.waiting() is .Some(mark) &&
