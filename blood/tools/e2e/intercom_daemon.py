@@ -410,6 +410,15 @@ def show(held):
         g = Guest(studio, browser, name, camera=False)
         g.enter(number, share=("mic",))
         wait(name + " is over WebRTC", 15, lambda: g.look()["state"] == "connected", 0.2)
+        # "Connected" is the studio's word. The page puts its track on the sender by itself, and may be a moment later.
+        sends = lambda: g.page.run("__peers.at(-1).getSenders().some(r=>r.track&&r.track.kind==='audio')")
+        since = time.monotonic()
+        try:
+            wait(name + "'s microphone is on the connection", 10, sends, 0.05)
+        except Failed as e:
+            raise Failed("%s: %s" % (e, g.told())) from None
+        if time.monotonic() - since > 0.2:
+            print("  info %s's microphone came %.0f ms after the connection" % (name, (time.monotonic() - since) * 1000), flush=True)
         g.page.run(EARS)
         guests.append(g)
     ana, bo, cy = guests

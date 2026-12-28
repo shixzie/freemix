@@ -96,6 +96,48 @@ class Ear(threading.Thread):
         return next((t - 0.01 for t, a in rows if max(map(abs, a)) > LEVEL / 4), None)
 
 
+def microphone(row, node, media, heard):
+    """The camera is on air. Its microphone comes after it, is unplugged and is plugged in again, and the camera is opened once."""
+    def told(word):
+        with open(WORK + "/talker.mic.new", "w") as f:
+            f.write(word)
+        os.replace(WORK + "/talker.mic.new", WORK + "/talker.mic")
+    camera = lambda: next(iter(row().get("inputs", [])), {})
+    status = lambda: next((i for i in media().get("inputs", []) if i["input"] == 3), {})
+    until(lambda: not camera().get("live"), 10)
+    opens = camera()["opens"]
+    told("late 6")
+    began = time.monotonic()
+    n = node("--speaker", "pulse:fm_speaker", "--speaker-player", PACAT)
+    good = until(lambda: camera().get("live") and camera().get("without_sound") and status().get("without_sound"), 20)
+    check("a camera whose microphone is late is live without it, and the studio says so", good, "%.1f s after the start; %s" % (time.monotonic() - began, json.dumps([camera(), status().get("state")])))
+    slowest = [0.0]
+    def through(name, good):
+        """Until `good`, with a new picture at least every second."""
+        end, last, seen = time.monotonic() + 20, camera()["pictures"], time.monotonic()
+        while time.monotonic() < end:
+            now = camera()
+            if now["pictures"] != last:
+                last, seen = now["pictures"], time.monotonic()
+            slowest[0] = max(slowest[0], time.monotonic() - seen)
+            if good(now):
+                break
+            time.sleep(0.05)
+        check(name, good(now) and now["live"] and now["opens"] == opens + 1, json.dumps(now) + ("" if good(now) else text(n)[-600:]))
+    sound = camera()["sounds"]
+    through("the late microphone joins the running camera", lambda c: not c["without_sound"] and c["sounds"] > sound + 50)
+    heard("and is heard in Program", False, True)
+    told("gone")
+    through("unplugged, the camera goes on and the studio says that it is without its microphone", lambda c: c["without_sound"])
+    heard("and Program is silent", False)
+    told("back")
+    sound = camera()["sounds"]
+    through("plugged in again, it joins again", lambda c: not c["without_sound"] and c["sounds"] > sound + 50)
+    heard("and is heard again", False, True)
+    check("the camera on Program was opened once and its pictures never stopped", camera()["opens"] == opens + 1 and slowest[0] < 1, "%.2f s without a new picture at most" % slowest[0])
+    stop(n, "the node")
+
+
 def one(turn):
     http, control, relay = ports(3)
     path, studio, keys = ("%s/%s%d" % (WORK, name, turn) for name in ("show", "studio", "node"))
@@ -151,7 +193,7 @@ def one(turn):
     row = lambda: (media().get("relay") or {})
     check("the node is sealed, its camera and microphone arrive, and it hears output 2",
           until(lambda: row().get("sealed") == 1 and any(i["pictures"] > 20 and i["sounds"] > 20 for i in row().get("inputs", [])) and any(r["hears"] and r["blocks"] > 20 for r in row().get("returns", [])), 40),
-          json.dumps(row().get("returns")) + text(n)[-300:])
+          json.dumps([row().get("inputs"), row().get("returns")]) + text(n)[-300:])
     ear, other = Ear("fm_speaker"), Ear("fm_other")
 
     def heard(name, operator, mic=False):
@@ -214,6 +256,7 @@ def one(turn):
     check("the studio says that this node hears itself", until(lambda: any(r.get("hears_self") and r["blocks"] > 20 for r in row().get("returns", [])), 40), json.dumps(row().get("returns")))
     heard("asked for with hear_self, the node hears its own microphone in Program", False, True)
     stop(n, "the node")
+    microphone(row, node, media, heard)
     stop(d, "the daemon")
     for e in (ear, other):
         e.p.kill()

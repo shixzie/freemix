@@ -1,0 +1,249 @@
+namespace freemix.capture_node
+
+// The microphone of a node's camera may come after the camera, go, and come
+// back. The picture may be on air all that time, so its stream is never opened
+// again for that.
+
+priv fn sound_test_offer(sound: Option<RelaySound>) -> RelayOffer { RelayOffer { sound, ..relay_test_offer(1, .Camera, "camera:1") } }
+
+priv fn sound_test_node(sound: Option<RelaySound>) -> RelayNode fails { RelayFault } {
+    let n = RelayNode.new(relay_test_config("desk", RELAY_TEST_TOKEN), [sound_test_offer(sound)])?
+    n.permit(.Camera, .Granted)
+    n.start()
+    n
+}
+
+/// What both ends saw of one running camera.
+priv struct SoundSeen {
+    now: u64
+    /// The number of the last picture sent, which is also its time.
+    sent: i64 = 0
+    pictures: u64 = 0
+    sounds: u64 = 0
+    /// The changes of the sound as the node and the studio heard of them.
+    node: Vec<Option<RelaySound>> = []
+    desk: Vec<Option<RelaySound>> = []
+    /// Starts and stops at the node, and losses at the studio.
+    breaks: u64 = 0
+}
+
+/// A picture and a block of sound each turn. The studio must get every picture.
+priv fn sound_test_play(mut n: RelayNode, mut d: RelayDesk, stream: u64, mut w: SoundSeen, turns: u64, channels: u64)
+    needs { RelayLink, RelayGate, std.test.Asserts } {
+    let block: Vec<f32> = Vec.filled(channels * 4, 0.5f32)
+    for _ in 0..turns {
+        w.sent += 1
+        assert n.picture(stream, w.sent, 1, relay_test_picture(7u8)) == .Queued { displaced: 0 }
+        let _ = n.sound(stream, w.sent, 1, block)
+        w.now = relay_test_run(mut n, mut d, w.now, 2)
+        for e in n.take_events() {
+            match e {
+                .Sound { sound, .. } => w.node.push(sound),
+                .Start { .. } | .Stop { .. } => w.breaks += 1,
+                _ => (),
+            }
+        }
+        for e in d.take_events() {
+            match e {
+                .Sounds { input, sound } => {
+                    assert input == 4
+                    w.desk.push(sound)
+                }
+                .Picture { .. } => w.pictures += 1,
+                .Sound { block: got, .. } => {
+                    assert got.samples == block
+                    w.sounds += 1
+                }
+                _ => w.breaks += 1,
+            }
+        }
+    }
+}
+
+test "capture relay: a late microphone joins the running camera, goes and comes back, and no picture is lost" {
+    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
+        let stereo = RelaySound { sample_rate: 48_000, channels: 2 }
+        let mono = RelaySound { sample_rate: 44_100, channels: 1 }
+        let d = relay_test_desk()?
+        let n = sound_test_node(.None)?
+        d.choose(4, relay_test_choice("desk", "camera:1"))?
+        d.tally(4, false, true)
+        let w = SoundSeen { now: relay_test_run(mut n, mut d, 0, 20) }
+        let stream = relay_test_stream(mut n)
+        assert d.take_events() == [RelayDeskEvent.Live { input: 4, format: .Some(relay_test_format(.Bgra)), sound: .None }]
+        sound_test_play(mut n, mut d, stream, mut w, 5, 2)
+        assert d.report(4) is .Some(r) && r.live && r.without_sound && r.sounds == 0
+        assert n.status().sounds == 0
+
+        n.offer([sound_test_offer(.Some(stereo))])?
+        sound_test_play(mut n, mut d, stream, mut w, 5, 2)
+        assert w.node == [.Some(stereo)] && w.desk == [.Some(stereo)] && w.sounds >= 3
+        assert d.report(4) is .Some(r) && r.live && !r.without_sound && r.lost_sounds == 0
+
+        // It is unplugged. Nothing more of it arrives, and nobody asks.
+        n.offer([sound_test_offer(.None)])?
+        let before = w.sounds
+        sound_test_play(mut n, mut d, stream, mut w, 120, 2)
+        assert w.node == [.Some(stereo), .None] && w.desk == [.Some(stereo), .None] && w.sounds <= before + 1
+        assert d.report(4) is .Some(r) && r.live && r.without_sound
+
+        // Another one in its place, with another format.
+        n.offer([sound_test_offer(.Some(mono))])?
+        before = w.sounds
+        sound_test_play(mut n, mut d, stream, mut w, 120, 1)
+        assert w.desk == [.Some(stereo), .None, .Some(mono)] && w.sounds > before + 100
+        // A change without a gap between the two lists goes the same way.
+        n.offer([sound_test_offer(.Some(stereo))])?
+        sound_test_play(mut n, mut d, stream, mut w, 120, 2)
+        assert w.desk == [.Some(stereo), .None, .Some(mono), .None, .Some(stereo)] && w.node == w.desk
+
+        assert w.breaks == 0 && w.pictures == w.sent.to_u64()
+        assert d.report(4) is .Some(r) && r.opens == 1 && r.pictures == w.pictures && r.lost_pictures == 0 && r.lost_sounds == 0
+        assert n.status().connections == 1 && d.last_fault().is_none()
+    } }
+}
+
+test "capture relay: a camera that nobody wants to hear is not asked for its sound and is not called silent" {
+    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
+        let d = relay_test_desk()?
+        let n = sound_test_node(.None)?
+        d.choose(4, RelayChoice { sound: false, ..relay_test_choice("desk", "camera:1") })?
+        let w = SoundSeen { now: relay_test_run(mut n, mut d, 0, 20) }
+        let stream = relay_test_stream(mut n)
+        let _ = d.take_events()
+        n.offer([sound_test_offer(.Some(RelaySound { sample_rate: 48_000, channels: 2 }))])?
+        sound_test_play(mut n, mut d, stream, mut w, 20, 2)
+        assert w.node.is_empty() && w.desk.is_empty() && w.breaks == 0 && w.sounds == 0
+        assert d.report(4) is .Some(r) && r.live && !r.without_sound
+    } }
+}
+
+/// The hand's camera, open and live without a sound.
+priv fn sound_test_hand(mut d: RelayDesk) -> (AgainHand, u64)
+    needs { RelayLink, RelayGate, std.test.Asserts } fails { RelayLinkError, RelayFault } {
+    let conn = RelayLink.dial(BrokerEndpoint { host: "127.0.0.1", port: 9_000 })?
+    let h = AgainHand { conn }
+    relay_test_say(conn, .Hello {
+        protocol: RELAY_PROTOCOL, token: RELAY_TEST_TOKEN, node_id: "desk", node_name: "Hand", session_id: "s", offers: [sound_test_offer(.None)],
+    })?
+    let stream: u64 = 0
+    for i in 0..5u64 {
+        d.pump(i * 10_000_000)
+        for m in again_hear(mut h)? { if m is .Open { stream: s, .. } { stream = s } }
+    }
+    assert stream > 0
+    relay_test_say(conn, .Opened { stream, sound: false, coding: .Raw })?
+    d.pump(50_000_000)
+    assert d.report(4) is .Some(r) && r.live && r.without_sound
+    (move h, stream)
+}
+
+test "capture relay: a node gives a camera no sound that the studio did not ask for" {
+    let good: Option<RelaySound> = .Some(RelaySound { sample_rate: 48_000, channels: 2 })
+    // Unasked, asked but impossible, and asked and good.
+    for (asked, sound, kept) in [(false, good, false), (true, .Some(RelaySound { sample_rate: 48_000, channels: 9 }), false), (true, good, true)] {
+        provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
+            let d = relay_test_desk()?
+            d.choose(4, relay_test_choice("desk", "camera:1"))?
+            let (h, stream) = sound_test_hand(mut d)?
+            if asked { relay_test_say(h.conn, .Offers { offers: [sound_test_offer(good)] })? }
+            let heard: u64 = 0
+            // Asked once, although no answer comes for a while.
+            for i in 6..300u64 {
+                d.pump(i * 10_000_000)
+                for m in again_hear(mut h)? {
+                    match m {
+                        .Listen { stream: s } => {
+                            assert s == stream
+                            heard += 1
+                        }
+                        .Ping { id, .. } => relay_test_say(h.conn, .Pong { id, node_ns: i * 10_000_000 })?,
+                        _ => (),
+                    }
+                }
+            }
+            assert heard == if asked { 1u64 } else { 0u64 }
+            relay_test_say(h.conn, .Sounds { stream, sound })?
+            d.pump(3_010_000_000)
+            if kept { assert d.report(4) is .Some(r) && r.live && !r.without_sound && d.last_fault().is_none() }
+            else { assert d.last_fault() == .Some(.Protocol) && d.peers.is_empty() }
+        } }
+    }
+}
+
+test "capture relay: an answer that there is still no sound is asked again, a second apart" {
+    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
+        let d = relay_test_desk()?
+        d.choose(4, relay_test_choice("desk", "camera:1"))?
+        let (h, stream) = sound_test_hand(mut d)?
+        relay_test_say(h.conn, .Offers { offers: [sound_test_offer(.Some(RelaySound { sample_rate: 48_000, channels: 2 }))] })?
+        let asked: Vec<u64> = []
+        for i in 6..350u64 {
+            d.pump(i * 10_000_000)
+            for m in again_hear(mut h)? {
+                match m {
+                    .Listen { .. } => {
+                        asked.push(i * 10)
+                        relay_test_say(h.conn, .Sounds { stream, sound: .None })?
+                    }
+                    .Ping { id, .. } => relay_test_say(h.conn, .Pong { id, node_ns: i * 10_000_000 })?,
+                    _ => (),
+                }
+            }
+        }
+        assert asked.len() == 4
+        for i in 1..asked.len() { assert asked[i] - asked[i - 1] >= 1_000 && asked[i] - asked[i - 1] <= 1_050 }
+        assert d.report(4) is .Some(r) && r.live && r.without_sound && r.opens == 1
+        // Nothing changed, so nothing is told.
+        for e in d.take_events() { assert !(e is .Sounds { .. }) }
+    } }
+}
+
+test "capture relay: a camera whose microphone sends nothing for 2 s is without its sound until a block comes, a screen is not" {
+    for camera in [true, false] {
+        provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
+            let d = relay_test_desk()?
+            let n = if camera { sound_test_node(.Some(RelaySound { sample_rate: 48_000, channels: 2 }))? } else { relay_test_node("desk")? }
+            d.choose(4, relay_test_choice("desk", if camera { "camera:1" } else { "screen:1" }))?
+            let w = SoundSeen { now: relay_test_run(mut n, mut d, 0, 20) }
+            let stream = relay_test_stream(mut n)
+            let _ = d.take_events()
+            w.now = relay_test_run(mut n, mut d, w.now, 160)
+            assert d.report(4) is .Some(r) && r.live && !r.without_sound && r.sounds == 0
+            w.now = relay_test_run(mut n, mut d, w.now, 60)
+            assert d.report(4) is .Some(r) && r.live && r.without_sound == camera
+            sound_test_play(mut n, mut d, stream, mut w, 3, 2)
+            assert w.sounds > 0 && w.breaks == 0 && d.report(4) is .Some(r) && r.live && !r.without_sound
+            // It falls silent again while its stream stays agreed on.
+            w.now = relay_test_run(mut n, mut d, w.now, 230)
+            assert d.report(4) is .Some(r) && r.live && r.without_sound == camera && r.opens == 1
+        } }
+    }
+}
+
+test "capture relay: a node of the protocol before this one is turned away, and the studio keeps the reason until it is updated" {
+    // Without the right token it is a stranger, and learns no more than any other.
+    for known in [true, false] {
+        provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
+            let d = relay_test_desk()?
+            d.choose(4, relay_test_choice("desk", "camera:1"))?
+            let conn = RelayLink.dial(BrokerEndpoint { host: "127.0.0.1", port: 9_000 })?
+            relay_test_say(conn, .Hello {
+                protocol: RELAY_PROTOCOL - 1, token: if known { RELAY_TEST_TOKEN } else { "ffffffffffffffffffffffffffffffff" },
+                node_id: "desk", node_name: "Old", session_id: "s", offers: [],
+            })?
+            d.pump(10_000_000)
+            d.pump(20_000_000)
+            let h = AgainHand { conn }
+            let told = again_hear(mut h)?
+            assert told.len() == 1 && told[0] is .Refused { reason } && reason == if known { RelayRefusal.Version } else { RelayRefusal.Denied }
+            assert d.listings().is_empty() && d.peers.is_empty()
+            assert d.last_fault() == .Some(if known { RelayFault.Version } else { RelayFault.Denied })
+            assert d.outdated().len() == if known { 1u64 } else { 0u64 }
+            assert d.report(4) is .Some(r) && r.node == if known { RelayPresence.Version } else { RelayPresence.Connecting }
+            let n = sound_test_node(.None)?
+            let _ = relay_test_run(mut n, mut d, 30, 20)
+            assert d.outdated().is_empty() && d.report(4) is .Some(r) && r.live && r.node == .Loopback
+        } }
+    }
+}

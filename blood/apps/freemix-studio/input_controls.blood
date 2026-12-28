@@ -139,6 +139,7 @@ priv fn input_state_text(view: freemix.studio_admin.OutputView, row: freemix.pro
     else if s.offline is .Some(reason) {
         parts.push("${freemix.ui.guide_text("OFFLINE", "SIN CONEXIÓN").pick(lang)}: ${freemix.ui.input_offline_text(reason).pick(lang)}")
     } else if s.preparing { parts.push(freemix.ui.guide_text("Preparing", "Preparando").pick(lang)) }
+    else if s.without_sound == .Some(true) { parts.push(freemix.ui.guide_text("LIVE WITHOUT ITS SOUND", "EN VIVO SIN SU SONIDO").pick(lang)) }
     if s.paused { parts.push(freemix.ui.guide_text("Paused", "En pausa").pick(lang)) }
     if s.hdr_view() is .Some(hdr) { parts.push(input_hdr_text(hdr).pick(lang)) }
     let freeze = freeze_state_text(input_freeze_state(view, row.input.value))
@@ -152,13 +153,16 @@ priv fn input_state_text(view: freemix.studio_admin.OutputView, row: freemix.pro
 priv fn roster_summary(view: freemix.studio_admin.OutputView) -> str {
     let offline = 0u64
     let preparing = 0u64
+    let silent = 0u64
     for row in view.catalogue {
+        if row.lifecycle.without_sound == .Some(true) { silent += 1 }
         if row.lifecycle.offline.is_some() { offline += 1 }
         if row.lifecycle.preparing { preparing += 1 }
     }
     let text = "Inputs ${view.catalogue.len()}/${freemix.protocol.MAX_LIST_ITEMS}"
     if view.online && offline > 0 { text.push(" · ${offline} offline") }
     if view.online && preparing > 0 { text.push(" · ${preparing} preparing") }
+    if view.online && silent > 0 { text.push(" · ${silent} without sound") }
     text
 }
 
