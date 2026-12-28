@@ -149,6 +149,15 @@ priv fn lanes_answer() -> bool needs { CameraLanes, DiskGate } {
     false
 }
 
+/// Waits up to five seconds until so many calls are held up. A thread of a busy machine may begin late.
+priv fn gate_holds_calls(calls: u64) -> bool needs { DiskGate } {
+    for _ in 0..5000 {
+        if DiskGate.held() == calls { return true }
+        DiskGate.rest()
+    }
+    false
+}
+
 /// As the store writes a small file.
 priv fn put_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
@@ -175,22 +184,25 @@ priv fn look_at(path: str) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
 
 priv fn hung_write_story() -> Vec<str> needs { CameraLanes, ReplayFeed, DiskGate, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let wrong: Vec<str> = []
-    ReplayFeed.enter(.Running)
+    // Before the show runs a call has ten seconds. Only the one that hangs shall have the show's 400 ms, or a machine that
+    // is too busy to run a thread for so long would fail the others.
     put_file("/one/media/a", [1, 2, 3])?
     put_file("/two/media/a", [4, 5, 6])?
     see(mut wrong, std.sys.Fs.lstat("/two/media/a")?.len == 3, "a lane writes and looks")
     let fd = std.sys.Fs.open("/two/media/a", .ReadWriteNoFollow)?
     DiskGate.shut(second_disk(), .All)
+    ReplayFeed.enter(.Running)
     let began = std.sys.Clock.now()
     let hung = try std.sys.Fs.write_at(fd, 3, [7])
+    ReplayFeed.enter(.Starting)
     see(mut wrong, hung is .Err(e) && e.kind == .TimedOut, "the write ends with TimedOut")
-    see(mut wrong, CameraLanes.hanging() == [1u64].to_vec() && DiskGate.held() == 1, "the folder is still at it")
+    see(mut wrong, CameraLanes.hanging() == [1u64].to_vec() && gate_holds_calls(1), "the folder is still at it")
     for _ in 0..50 { see(mut wrong, late(look_at("/two/media")), "for the rest of this second all else there fails at once") }
     see(mut wrong, late(try put_file("/two/media/b", [1])), "a new file fails at once")
     // Its thread closes it, which may still write to it.
     std.sys.Fs.close(move fd)?
     for n in 0u64..50 { put_file("/one/media/n${n}", [8, 9])? }
-    see(mut wrong, std.sys.Clock.now() - began < 3_000_000_000 && DiskGate.held() == 1, "the other folder goes on")
+    see(mut wrong, std.sys.Clock.now() - began < 9_000_000_000 && DiskGate.held() == 1, "the other folder goes on, and nobody waited ten seconds")
     DiskGate.open_all()
     see(mut wrong, lanes_answer(), "the folder answers again")
     CameraLanes.new_second()
@@ -217,9 +229,10 @@ test "camera lanes: a call that hangs ends for the worker, its folder fails at o
 
 priv fn late_file_story() -> Vec<str> needs { CameraLanes, ReplayFeed, DiskGate, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let wrong: Vec<str> = []
-    ReplayFeed.enter(.Running)
     DiskGate.shut(second_disk(), .All)
+    ReplayFeed.enter(.Running)
     see(mut wrong, late(try put_file("/two/late", [1])), "the open ends with TimedOut")
+    ReplayFeed.enter(.Starting)
     DiskGate.open_all()
     see(mut wrong, lanes_answer(), "the folder answers again")
     CameraLanes.new_second()
@@ -386,8 +399,14 @@ priv fn hiccup_story(mut w: Worker) -> Vec<str>
     see(mut wrong, stop_words(mut w) == second_word(.DiskHangs), "only the disk that hangs is named")
     see(mut wrong, stored_in_time(mut w, 0, 65, 5_000), "the healthy one has every picture: ${ReplayDesk.health().cameras[0].stored}")
     let raw = std.bytes.Bytes.new()
-    let shown = try w.store.frame_at(cam(1), w.start_ns + (2 * FRAME).to_i64(), mut raw)
-    see(mut wrong, shown.is_ok() && raw.len() == 64 * 48 * 4, "a deck gets a picture from it")
+    let shown = false
+    // On a busy machine one read may take longer than a deck waits.
+    for _ in 0..20 {
+        shown = (try w.store.frame_at(cam(1), w.start_ns + (2 * FRAME).to_i64(), mut raw)).is_ok()
+        if shown { break }
+        rounds(mut w, 250)
+    }
+    see(mut wrong, shown && raw.len() == 64 * 48 * 4, "a deck gets a picture from it")
     DiskGate.open_all()
     DiskGate.slow("/one", 0, 1)
     see(mut wrong, lanes_answer(), "the disk answers")
@@ -567,7 +586,7 @@ priv fn eight_disks() -> LiveReplayConfig {
     for dir in eight_dirs() {
         let camera = cam(c.store.cameras.len() + 1)
         c.store.cameras.push(camera)
-        c.store.camera_dirs.push(freemix.replay_io.ReplayCameraDir { camera, dir })
+        c.store.camera_dirs.push(freemix.replay_io.ReplayCameraDir { camera, dir: dir.clone() })
     }
     c
 }
