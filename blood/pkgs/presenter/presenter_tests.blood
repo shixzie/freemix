@@ -69,6 +69,7 @@ pub layer Stage.Fake: Stage needs { FakeDesk } {
         FakeDesk.note("paint ${output}", false)?
     }
     fn blank(output: u64) { FakeDesk.note("blank ${output}", false) ?? () }
+    fn landed(output: u64) -> Option<u64> { .None }
     fn pump() -> bool { FakeDesk.escaped() }
     fn end() { FakeDesk.note("end", false) ?? () }
 }

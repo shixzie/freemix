@@ -103,6 +103,8 @@ def main():
         for kind in (X.KeyPress, X.KeyRelease): xtest.fake_input(d, kind, d.keysym_to_keycode(XK.XK_Escape))
         for kind in (X.ButtonPress, X.ButtonRelease): xtest.fake_input(d, kind, 1)
         d.sync()
+    elif what == "window":  # the id of an output's window
+        print([w.id for w in d.screen().root.query_tree().children if w.get_wm_name() == "FreeMix Display Output " + rest[0]])
     elif what == "close":  # as another program could: destroys the window at x = 0, or ends its connection
         for window in d.screen().root.query_tree().children:
             if window.get_wm_name() == "FreeMix Display Output 1":

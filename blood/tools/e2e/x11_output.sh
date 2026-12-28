@@ -7,8 +7,9 @@ command -v xrandr >/dev/null 2>&1 || lacks "xrandr"
 /usr/bin/python3 -c 'import Xlib.ext.xfixes' 2>/dev/null || lacks "python3-xlib"
 need curl python3 ps ffmpeg
 need_binary freemixd
+need_binary freemix-cli
 unset WAYLAND_DISPLAY DISPLAY XAUTHORITY
-export FM_WORK
+export FM_WORK XDG_STATE_HOME="$FM_WORK/state"
 PIDS=""; HTTP_PORT=0
 stop_all() { code=$?; trap - EXIT INT TERM; for p in $PIDS; do kill "$p" 2>/dev/null || true; done; [ -z "$DAEMON" ] || kill -KILL "$DAEMON" 2>/dev/null || true; exit "$code"; }
 trap stop_all EXIT INT TERM
@@ -37,7 +38,7 @@ right_monitor() { x xrandr --setmonitor RIGHT 800/200x600/150+800+0 none; }
 
 launch() { # ARGS...: with the DISPLAY and XAUTHORITY of the caller
     HOME="$FM_WORK/home" FREEMIX_OPERATOR_TOKEN="$OPERATOR" FREEMIX_VIEWER_TOKEN="$VIEWER" \
-        "$FM_BIN/freemixd" serve "$BUNDLE" --native-media --port "$HTTP_PORT" "$@" >"$LOG" 2>&1 & DAEMON=$!
+        "$FM_BIN/freemixd" serve "$BUNDLE" --native-media --port "$HTTP_PORT" --control-listen "$CONTROL" "$@" >"$LOG" 2>&1 & DAEMON=$!
 }
 ready() {
     n=0
@@ -120,14 +121,20 @@ kill -0 "$DAEMON" 2>/dev/null || fail "Escape or a click ended the daemon"
 shows "the picture after Escape" 2 "left:2 right:3"
 pass "Escape and a click over an output do nothing"
 
-for how in destroy kill; do
-    see close $how || fail "close the window: $how"
-    sleep 0.5
-    shows "the outputs after a window was closed ($how)" 5 "left:2 right:3"
-    kill -0 "$DAEMON" 2>/dev/null || fail "a closed window ended the daemon"
-done
-grep -q "FREEMIXD_DISPLAY_OUTPUT.*slot=1.*state=enumeration-failed" "$LOG" || fail "the closed window is not in the log"
-pass "a window that another program closes opens again by itself, the show goes on, and the log says so"
+BESIDE=$(see window 2)
+CHANGES=$(grep -c "FREEMIXD_DISPLAY_OUTPUT	" "$LOG" || true)
+see close destroy || fail "close a window"
+shows "the output whose window was closed" 2 "left:2 right:3"
+[ "$(see window 2)" = "$BESIDE" ] && [ "$(see window 1)" != "$BESIDE" ] || fail "the window of the other output was opened anew"
+grep -q "another program closed the window of display output 1; it opens again" "$LOG" || fail "the closed window is not in the log"
+[ "$(grep -c "FREEMIXD_DISPLAY_OUTPUT	" "$LOG" || true)" = "$CHANGES" ] || fail "a closed window changed the state of an output"
+pass "one output's window is closed by another program: it opens again, the other output keeps its own, and the log says so"
+see close kill || fail "end the connection"
+sleep 0.3
+shows "both outputs after their connection was ended" 2 "left:2 right:3"
+grep -q "lost: the X11 server ended the connection" "$LOG" || fail "the ended connection is not in the log"
+kill -0 "$DAEMON" 2>/dev/null || fail "a closed window ended the daemon"
+pass "the connection of the outputs is ended by another program: both are back within two seconds"
 
 mkfifo "$FM_WORK/quad.in"
 x /usr/bin/python3 tools/e2e/x11_window.py 300 200 320 240 "Pop-up" <"$FM_WORK/quad.in" >"$FM_WORK/quad.out" 2>"$FM_WORK/quad.err" & PIDS="$PIDS $!"
@@ -148,14 +155,23 @@ while [ $round -le 5 ]; do
 done
 pass "a display that goes and comes back, 5 times: reported, and its picture is there again within 5 seconds"
 
-FROM=$(frame); kill -KILL "$X"; sleep 3; TO=$(frame)
-[ $((TO - FROM)) -ge 60 ] || fail "the show stood still without the X server: $((TO - FROM)) frames in 3 seconds"
+skipped() { # frames that the show has left out so far
+    FREEMIX_CONTROL_TOKEN="$VIEWER" "$FM_BIN/freemix-cli" remote "$CONTROL" stats --json >"$FM_WORK/stats.json" 2>"$FM_WORK/cli.err" || { cat "$FM_WORK/cli.err" >&2; fail "stats"; }
+    field "$FM_WORK/stats.json" 'next(r["value"] for r in d["rows"] if r["metric"] == "show.skipped")'
+}
+# The loss of the server may cost the show nothing: as many frames and no more left out than in the 3 seconds before.
+START=$(skipped); BEFORE=$(frame); sleep 3; FROM=$(frame); CALM=$(skipped)
+kill -KILL "$X"
+AGAIN=$(frame); sleep 3; TO=$(frame); LOSS=$(skipped)
+echo "   3 seconds before the loss: $((FROM - BEFORE)) frames, $((CALM - START)) left out; after it: $((TO - AGAIN)) frames, $((LOSS - CALM)) left out"
+[ $((LOSS - CALM)) -le $((CALM - START)) ] || fail "the show left out frames because the X server was gone"
+[ $((TO - AGAIN)) -ge $((FROM - BEFORE - 3)) ] || fail "the show became slower without the X server"
+grep -q "the display outputs are lost: " "$LOG" || fail "the reason of the loss is not in the log"
 until_display "the lost server is not reported" 1 "r['state'] != 'active'"
 rm -f "/tmp/.X$NUMBER-lock" "/tmp/.X11-unix/X$NUMBER"
 start_x; two_monitors
 shows "the pictures on the new server" 10 "left:2 right:3"
-echo "   $((TO - FROM)) frames of the show in the 3 seconds after the loss"
-pass "the X server is killed and starts anew: the show goes on, and both pictures come back"
+pass "the X server is killed and starts anew: the show goes on, without a frame less, and both pictures come back"
 grep -E "blood trap|panic" "$LOG" && fail "a trap in the log"
 ends "two displays"
 shows "the desktop is not as it was" 5 bare

@@ -1,0 +1,23 @@
+namespace freemix.presenter
+
+// What the pictures cost on the worker: FM_BENCH=1 blood test --release pkgs/presenter -k "x11 bench"
+
+test "x11 bench: a picture of 1080p and of 4K for a display of each" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live } {
+        if std.sys.Env.var("FM_BENCH") != .Some("1") { return }
+        for (w, h) in [(1920u64, 1080u64), (3840, 2160)] {
+            let frame = xt_noise(w, h, 5)
+            for (ow, oh) in [(1920u64, 1080u64), (3840, 2160), (1920, 1200)] {
+                let out: Vec<u8> = []
+                let times: Vec<u64> = []
+                for _ in 0..21 {
+                    let began = std.sys.Clock.now()
+                    assert x11_raster(frame, .Fit, ow, oh, mut out)
+                    times.push(std.sys.Clock.now() - began)
+                }
+                times.sort()
+                std.sys.Stdio.eprintln("X11 ${w}x${h} to ${ow}x${oh}: median ${times[10] / 1_000} us, slowest ${times[20] / 1_000} us")
+            }
+        }
+    }
+}

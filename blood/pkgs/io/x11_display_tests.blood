@@ -41,7 +41,7 @@ priv fn xdt_edid(serial: u32, model: str, text: str) -> Vec<u8> {
     b[9] = 0xac
     b.put_u16_le(10, 41_114)
     b.put_u32_le(12, serial)
-    for (at, kind, words) in [(72u64, 0xfcu8, model), (90, 0xff, text)] {
+    for (at, kind, words) in [(72u64, 0xfcu8, model.clone()), (90, 0xff, text.clone())] {
         b[at + 3] = kind
         for i in 0..words.len() { b[at + 5 + i] = words.byte(i) }
         b[at + 5 + words.len()] = 10
@@ -72,7 +72,7 @@ priv fn xdt_started(randr: bool, shared: bool) -> X11Display fails { X11Fault } 
 /// Names, modes and identities of two monitors: the answers to requests 18 to 25.
 priv fn xdt_answers(mut c: X11Display, first: [u8], second: [u8]) fails { X11Fault } {
     for (sequence, name) in [(18u16, "DP-1"), (21, "HDMI-1,x")] {
-        let text = std.bytes.of_str(name).to_vec()
+        let text = std.bytes.of_str(name)
         while text.len() % 4 != 0 { text.push(0) }
         c.inbox.push_bytes(x11t_reply(0, sequence, [name.len().to_u32()], text))
         c.inbox.push_bytes(x11t_reply(0, sequence + 1, [9, 0x40], []))
@@ -177,7 +177,7 @@ test "x11 display: equal monitors never share an identity, and one without an ED
 test "x11 display: without RandR the screen is one display, and an old MIT-SHM is not used" {
     let c = xdt_started(false, false)?
     assert c.stage == .Ready && c.displays.len() == 1 && c.displays[0].id.value == "x11:screen"
-    assert c.displays[0].current_mode == DisplayMode.new(800, 600, 0) && !c.shares()
+    assert c.displays[0].current_mode == DisplayMode.new(800, 600, 0) && !c.shares(0)
     c.outbox.clear()
     c.check()
     assert xdt_requests(c.outbox) == [(43u8, 0u8, 4u64)].to_vec() && c.waiting()
@@ -216,16 +216,107 @@ test "x11 display: a window is black, unmanaged, without pointer and keys, and t
     c.remove(1)
     assert xdt_requests(c.outbox) == [(12u8, 0u8, 16u64), (61, 0, 16), (4, 0, 8), (XDT_SAVER, 5, 8)].to_vec()
     assert std.bytes.load_u32_le(c.outbox, 44) == 0 && c.window(1).is_none()
-    // The server tells of our own removal too. A window that somebody else closes ends the connection.
-    let closed: Vec<u8> = Vec.filled(32, 0u8)
-    closed[0] = 17
-    closed.put_u32_le(8, id)
-    c.inbox.push_bytes(closed)
+}
+
+test "x11 display: a window that another program closes is forgotten alone, and errors about it are expected" {
+    let c = xdt_ready(true)?
+    let whole = X11Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    c.place(0, whole)?
+    let first = std.bytes.load_u32_le(c.outbox, 4)
+    c.outbox.clear()
+    c.place(1, X11Rect { x: 1920, y: 0, width: 1280, height: 720 })?
+    let second = std.bytes.load_u32_le(c.outbox, 4)
+    for w in 0..2u64 {
+        assert c.share(w, 55)?
+        c.inbox.push_bytes(x11t_reply(0, c.sequence, [], []))
+        c.advance()?
+    }
+    for w in 0..2u64 { c.draw_shared(w) }
+    let late = c.sequence
+    c.outbox.clear()
+    // UnmapNotify, then DestroyNotify, both about the first window.
+    for kind in [18u8, 17] {
+        let event: Vec<u8> = Vec.filled(32, 0u8)
+        event[0] = kind
+        event.put_u32_le(4, first)
+        event.put_u32_le(8, first)
+        c.inbox.push_bytes(event)
+    }
     c.advance()?
-    c.place(1, X11Rect { x: 0, y: 0, width: 1920, height: 1080 })?
-    closed.put_u32_le(8, id + 2)
-    c.inbox.push_bytes(closed)
-    assert (try c.advance()) is .Err(.Gone)
+    assert c.closed[0] && !c.closed[1] && c.window(0).is_none() && c.window(1).is_some() && c.attached(1) && c.busy(1) && !c.busy(0)
+    // Destroyed for the case that it was only hidden, and its memory given up. Nothing about the other one.
+    assert xdt_requests(c.outbox) == [(4u8, 0u8, 8u64), (XDT_SHARED, 2, 8), (43, 0, 4)].to_vec() && std.bytes.load_u32_le(c.outbox, 4) == first
+    c.outbox.clear()
+    c.place(0, whole)?
+    assert c.outbox[0] == 1 && std.bytes.load_u32_le(c.outbox, 4) != first && c.asked.len() == 4
+    // BadDrawable for the picture and BadWindow for the end of the first window; both pictures are confirmed, one counts.
+    for (code, about, sequence) in [(9u8, first, late - 3), (3, first, late + 1)] {
+        let error = x11t_error(code, sequence)
+        error.put_u32_le(4, about)
+        c.inbox.push_bytes(error)
+        if code == 9 {
+            c.inbox.push_bytes(x11t_reply(0, late - 2, [], []))
+            c.inbox.push_bytes(x11t_reply(0, late, [], []))
+        }
+    }
+    c.advance()?
+    assert c.drawn[0] == 0 && c.drawn[1] == 1 && !c.busy(1) && c.closed[0]
+    // The same errors about a window that is there are not.
+    let wrong = x11t_error(9, late + 4)
+    wrong.put_u32_le(4, second)
+    c.inbox.push_bytes(wrong)
+    assert (try c.advance()) is .Err(.Unsupported)
+}
+
+priv fn xdt_unplugged(mut c: X11Display, rows: [XdtMonitor], names: [str], edid: [u8]) -> Vec<str> fails { X11Fault } {
+    let event: Vec<u8> = Vec.filled(32, 0u8)
+    event[0] = 90
+    c.inbox.push_bytes(event)
+    c.advance()?
+    let count = rows.len()
+    c.inbox.push_bytes(x11t_reply(0, c.sequence - 1, [6, count.to_u32(), count.to_u32()], xdt_monitors(rows, count)))
+    c.inbox.push_bytes(x11t_reply(0, c.sequence, [6, 9, 1u32 << 16 | 1, 2], xdt_modes()))
+    c.advance()?
+    while !c.asked.is_empty() {
+        let (sequence, ask) = (c.asked[0].0, c.asked[0].1)
+        match ask {
+            .Name(i) => {
+                let text = std.bytes.of_str(names[i])
+                while text.len() % 4 != 0 { text.push(0) }
+                c.inbox.push_bytes(x11t_reply(0, sequence, [names[i].len().to_u32()], text))
+            },
+            .Identity(_) => c.inbox.push_bytes(x11t_reply(8, sequence, [19, 0, edid.len().to_u32()], edid)),
+            _ => c.inbox.push_bytes(x11t_error(15, sequence)),
+        }
+        c.advance()?
+    }
+    c.displays.map { d => d.id.value.clone() }
+}
+
+test "x11 display: a monitor keeps its id when its twin comes and goes, also over a new connection" {
+    let twin = xdt_edid(7, "A", "")
+    let c = xdt_ready(true)?
+    let both = xdt_pair()
+    let (a, b) = ("edid:DEL-41114-7", "edid:DEL-41114-7@DP-2")
+    assert xdt_unplugged(mut c, both[0..1], ["DP-1"], twin)? == [a.clone()].to_vec()
+    assert xdt_unplugged(mut c, both, ["DP-1", "DP-2"], twin)? == [a.clone(), b.clone()].to_vec()
+    // The first one is unplugged and comes back.
+    assert xdt_unplugged(mut c, both[1..2], ["DP-2"], twin)? == [b.clone()].to_vec()
+    assert xdt_unplugged(mut c, both, ["DP-1", "DP-2"], twin)? == [a.clone(), b.clone()].to_vec()
+    let next = xdt_ready(true)?
+    next.known = c.known.clone()
+    assert xdt_unplugged(mut next, both, ["DP-1", "DP-2"], twin)? == [a.clone(), b.clone()].to_vec()
+    // Moved to a third connector while its twin is there: known by both, as nothing else tells them apart.
+    assert xdt_unplugged(mut next, both, ["DP-3", "DP-2"], twin)? == ["edid:DEL-41114-7@DP-3", b.clone()].to_vec()
+}
+
+test "x11 display: a monitor larger than any picture that a display takes is not listed, the others are" {
+    let c = xdt_ready(true)?
+    let huge = XdtMonitor { atom: 302, output: 0, x: 0, y: 0, width: 16_384, height: 16_384 }
+    let wall = XdtMonitor { atom: 303, output: 0, x: 0, y: 0, width: 15_360, height: 2_160 }
+    assert xdt_unplugged(mut c, [huge, wall], ["A", "B"], [])? == ["x11:B"].to_vec()
+    assert c.vast is .Some(r) && r.width == 16_384
+    assert xdt_unplugged(mut c, [wall], ["B"], [])? == ["x11:B"].to_vec() && c.vast.is_none()
 }
 
 test "x11 display: without shared memory a picture goes out in rows that fit the requests, and is confirmed" {
@@ -250,7 +341,8 @@ test "x11 display: without shared memory a picture goes out in rows that fit the
         requests += 1
         c.outbox.consume(size)
         // Behind the last rows the question that confirms them.
-        assert xdt_requests(c.outbox) == (if rows == 1080 { [(43u8, 0u8, 4u64)].to_vec() } else { [].to_vec() })
+        let behind = xdt_requests(c.outbox)
+        assert if rows == 1080 { behind == [(43u8, 0u8, 4u64)].to_vec() } else { behind.is_empty() }
         c.outbox.clear()
     }
     assert rows == 1080 && requests == 32 && c.busy(0) && c.drawn[0] == 0
@@ -270,7 +362,7 @@ test "x11 display: shared memory is offered once, used when the server has it, a
     let c = xdt_ready(true)?
     c.place(0, X11Rect { x: 0, y: 0, width: 1920, height: 1080 })?
     c.outbox.clear()
-    c.share(0, 55)?
+    assert c.share(0, 55)?
     assert c.fds == [55i32].to_vec() && c.busy(0) && !c.attached(0)
     assert xdt_requests(c.outbox) == [(XDT_SHARED, 6u8, 12u64), (43, 0, 4)].to_vec() && std.bytes.load_u32_le(c.outbox, 8) == 1
     let segment = std.bytes.load_u32_le(c.outbox, 4)
@@ -291,11 +383,20 @@ test "x11 display: shared memory is offered once, used when the server has it, a
     c.inbox.push_bytes(x11t_reply(0, c.sequence - 1, [], []))
     c.advance()?
     assert c.asked.is_empty()
-    c.share(0, 56)?
+    // Refused for one window: that one draws in the requests, and the other one shares as before.
+    c.place(1, X11Rect { x: 1280, y: 0, width: 800, height: 600 })?
+    assert c.share(1, 57)?
+    c.inbox.push_bytes(x11t_reply(0, c.sequence, [], []))
+    c.advance()?
+    assert c.share(0, 56)? && !c.share(0, 58)?
     c.inbox.push_bytes(x11t_error(10, c.sequence - 1))
     c.inbox.push_bytes(x11t_reply(0, c.sequence, [], []))
     c.advance()?
-    assert !c.shares() && !c.attached(0) && !c.busy(0)
+    assert !c.shares(0) && !c.attached(0) && !c.busy(0) && !c.share(0, 59)?
+    assert c.shares(1) && c.attached(1)
+    c.outbox.clear()
+    c.draw_shared(1)
+    assert xdt_requests(c.outbox) == [(XDT_SHARED, 3u8, 40u64), (43, 0, 4)].to_vec()
 }
 
 test "x11 display: a change of the monitors is read again, also when it comes in the middle of reading" {

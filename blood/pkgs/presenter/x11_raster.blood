@@ -33,17 +33,17 @@ priv fn raster_axis(source: u64, placed: u64, start: u64, count: u64) -> RasterA
             shares[k] = if away < 1.0 { 1.0 - away } else { 0.0 }
             sum += shares[k]
         }
-        // What rounding loses or adds goes to the largest share.
-        let total = 0u64
-        let largest = 0u64
-        let base = out.weights.len()
+        // The running sum is rounded, not each share: so the weights add up to 256 also when there are more of them
+        // than that, and none can fall below zero.
+        let running = 0.0
+        let given = 0u64
         for k in 0..taps {
-            let weight = (shares[k] / sum * 256.0 + 0.5).to_u64()
-            out.weights.push(weight)
-            total += weight
-            if weight > out.weights[base + largest] { largest = k }
+            running += shares[k]
+            let until = if k + 1 == taps { 256u64 } else { std.num.min<u64>((running / sum * 256.0 + 0.5).to_u64(), 256) }
+            until = std.num.max<u64>(until, given)
+            out.weights.push(until - given)
+            given = until
         }
-        out.weights[base + largest] = out.weights[base + largest] + 256 - total
         out.first.push(first)
     }
     move out
@@ -94,6 +94,16 @@ priv fn raster_columns(line: [u8], from: u64, axis: RasterAxis, mut out: Vec<u8>
     }
 }
 
+// The bars are black in every picture, whatever the buffer held before.
+priv fn raster_bars(mut out: Vec<u8>, width: u64, height: u64, left: u64, top: u64, columns: u64, rows: u64) {
+    let black = Vec.zeroed_u8(width * 4)
+    for y in 0..height {
+        if y < top || y >= top + rows { out.copy_from_slice(y * width * 4, black, 0, width * 4); continue }
+        out.copy_from_slice(y * width * 4, black, 0, left * 4)
+        out.copy_from_slice((y * width + left + columns) * 4, black, 0, (width - left - columns) * 4)
+    }
+}
+
 /// Fills `out` with `width` x `height` pixels of blue, green, red and an unused byte, black where the picture does not
 /// reach. The picture's alpha does not count: it is composed over black already. False for a picture without pixels.
 priv fn x11_raster(frame: freemix.types.RawVideo, scaling: freemix.types.OutputScaling, width: u64, height: u64, mut out: Vec<u8>) -> bool {
@@ -105,8 +115,8 @@ priv fn x11_raster(frame: freemix.types.RawVideo, scaling: freemix.types.OutputS
     let skip_y = std.num.max<i64>(-at.y, 0).to_u64()
     let columns = std.num.min<u64>(at.width - skip_x, width - left)
     let rows = std.num.min<u64>(at.height - skip_y, height - top)
-    // The bars are black in every picture, whatever the buffer held before.
-    if out.len() != width * height * 4 || columns < width || rows < height { out = Vec.zeroed_u8(width * height * 4) }
+    if out.len() != width * height * 4 { out = Vec.zeroed_u8(width * height * 4) }
+    else if columns < width || rows < height { raster_bars(mut out, width, height, left, top, columns, rows) }
     if at.width == d.width && at.height == d.height {
         for y in 0..rows {
             out.copy_from_slice(((top + y) * width + left) * 4, frame.data, ((skip_y + y) * d.width + skip_x) * 4, columns * 4)

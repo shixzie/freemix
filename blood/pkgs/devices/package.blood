@@ -57,7 +57,7 @@ Package {
             "leftShoulder", "xAxis", "yAxis", "value", "isPressed",
             // PipeWire and the desktop portal (pipewire_sys.blood): descriptors, shared memory and eventfds.
             "recvmsg", "sendmsg", "mmap", "munmap", "memfd_create", "ftruncate", "fstat", "poll", "read", "write",
-            "eventfd", "close", "memcpy", "syscall", "socket", "connect",
+            "eventfd", "close", "memcpy", "syscall", "socket", "connect", "fcntl",
             // Cameras (v4l2_door.blood).
             "open", "ioctl",
         ]

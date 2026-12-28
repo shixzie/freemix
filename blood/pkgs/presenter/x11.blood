@@ -62,6 +62,8 @@ priv struct X11Lane {
     spare: Vec<u8> = []
     /// Pictures in a row that a newer one replaced before the worker took them.
     skipped: u64 = 0
+    /// Pictures that the server says it has drawn.
+    landed: u64 = 0
 }
 
 /// What the worker has to do now.
@@ -99,6 +101,9 @@ pub shareable service X11Desk default X11Desk.Off {
     fn orders(free: [bool; 2]) -> X11Orders
     /// Gives the memory of a picture back.
     fn done(output: u64, move bytes: Vec<u8>)
+    /// The server has drawn that many more.
+    fn confirm(output: u64, pictures: u64)
+    fn landed(output: u64) -> u64
     fn report(link: X11Link)
     /// Readable once there is something to do.
     fn bell() -> i32
@@ -116,18 +121,25 @@ pub layer X11Desk.Off: X11Desk {
     fn blank(output: u64) {}
     fn orders(free: [bool; 2]) -> X11Orders { X11Orders {} }
     fn done(output: u64, move _bytes: Vec<u8>) {}
+    fn confirm(output: u64, pictures: u64) {}
+    fn landed(output: u64) -> u64 { 0 }
     fn report(link: X11Link) {}
     fn bell() -> i32 { -1 }
     fn finish() {}
     fn finished() -> bool { true }
 }
 
-priv fn x11_bell() -> i32 needs { freemix.devices.PipewireSys } { freemix.devices.pipewire_bell() catch { _ => -1 } }
+priv fn x11_bell(on: bool) -> i32 needs { freemix.devices.PipewireSys } {
+    if !on { return -1 }
+    freemix.devices.pipewire_bell() catch { _ => -1 }
+}
+
+priv fn x11_board(on: bool) -> std.sync.Mutex<X11Board> { std.sync.Mutex.new(X11Board { finished: !on }) }
 
 /// Off, it opens nothing and answers as `X11Desk.Off` does.
 pub layer X11Desk.Live(on: bool): X11Desk needs { freemix.devices.PipewireSys } {
-    let board: std.sync.Mutex<X11Board> = std.sync.Mutex.new(X11Board { finished: !on })
-    let ringer: i32 = if on { x11_bell() } else { -1 }
+    let board: std.sync.Mutex<X11Board> = x11_board(on)
+    let ringer: i32 = x11_bell(on)
     defer freemix.devices.pipewire_close(ringer)
 
     fn link() -> X11Link { board.with { mut b => b.link.clone() } }
@@ -159,6 +171,8 @@ pub layer X11Desk.Live(on: bool): X11Desk needs { freemix.devices.PipewireSys } 
     }
     fn orders(free: [bool; 2]) -> X11Orders { board.with { mut b => board_orders(mut b, free) } }
     fn done(output: u64, move bytes: Vec<u8>) { board.with { mut b => { b.lanes[output].spare = move bytes } } }
+    fn confirm(output: u64, pictures: u64) { board.with { mut b => { b.lanes[output].landed += pictures } } }
+    fn landed(output: u64) -> u64 { board.with { mut b => if output < 2 { b.lanes[output].landed } else { 0u64 } } }
     fn report(link: X11Link) { board.with { mut b => { b.link = link.clone() } } }
     fn bell() -> i32 { ringer }
     fn finish() {
@@ -252,6 +266,7 @@ pub layer Stage.X11(on: bool): Stage needs { Stage, X11Desk } {
         if on { X11Desk.offer(output, frame, scaling)? } else { Stage.paint(output, frame, scaling)? }
     }
     fn blank(output: u64) { if on { X11Desk.blank(output) } else { Stage.blank(output) } }
+    fn landed(output: u64) -> Option<u64> { if on { .Some(X11Desk.landed(output)) } else { Stage.landed(output) } }
     fn pump() -> bool { if on { false } else { Stage.pump() } }
     fn end() { if on { for i in 0..2 { X11Desk.release(i) } } else { Stage.end() } }
 }
