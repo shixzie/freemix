@@ -33,7 +33,7 @@ priv struct PeerCall {
     beat: Option<freemix.control.BeatArrival> = .None
     behind: Option<PeerLead> = .None
     /// For a press that had to wait for a cue step.
-    early: freemix.control.EarlyPress = .Same
+    early: Option<freemix.control.EarlyPress> = .None
 }
 
 /// The command right before this one in the queue, without which it is not carried out.
@@ -151,10 +151,6 @@ priv fn submit_scoped_peer(state: std.sync.Mutex<freemix.control.ControlCore>, m
         }
         call.caller = d.aimed(state, caller, cmd)
         call.early = state.with { core => core.early_press(cmd) }
-        if call.early is .After { revision } {
-            call.command.expected_revision = .Some(revision)
-            call.scoped.expected_revision = .Some(revision)
-        }
         d.waiting.push(move call)
         d.taken += 1
         fail freemix.ingress.AuthorityError.Pending
@@ -179,9 +175,10 @@ fn PeerDesk.aimed(desk: PeerDesk, state: std.sync.Mutex<freemix.control.ControlC
     let book = state.with { core => core.previews() }
     for row in desk.waiting {
         if !row.caller.same(caller) { continue }
-        // What has just ended is in the show already.
+        // What has just ended is in the show already, and a mute changes no mix.
         let key = row.scoped.idempotency_key.clone()
-        if !(state.with { core => core.knows(key) && !core.in_flight(key) }) { book.follow(row.command.payload) }
+        let known = state.with { core => (core.knows(key) && !core.in_flight(key)) || core.leaves_mixes(row.command.payload) }
+        if !known { book.follow(row.command.payload) }
     }
     freemix.ingress.CallerContext { aimed: book.aim(cmd.payload), ..caller }
 }

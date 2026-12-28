@@ -12,10 +12,20 @@ priv struct EarlySteps {
     steps: Vec<CueClockStep>
     /// What the writer said before that picture came.
     done: Option<Result<freemix.persistence.JournalYield, freemix.persistence.PersistenceError>> = .None
-    /// Whether they put another source on the Preview of a mix.
-    moves_preview: bool = false
-    /// Lists that a step of another list has set going or changed.
-    begun: Vec<u64> = []
+    changes: EarlyChanges = EarlyChanges {}
+}
+
+/// What the early steps change of all that a press can depend on, seen on the copy.
+@derive(Eq, Show)
+priv struct EarlyChanges {
+    /// The Preview of a mix.
+    preview: bool = false
+    /// The Program of a mix.
+    program: bool = false
+    /// Cue lists, also those that a step of another list has set going.
+    lists: Vec<u64> = []
+    /// Inputs with a media list.
+    clips: Vec<freemix.types.InputId> = []
 }
 
 /// Gives the writer the cue steps of the next picture, if there are any and the journal is free. The host calls it
@@ -45,41 +55,97 @@ pub fn ControlCore.write_early(mut core: ControlCore) needs { freemix.persistenc
 /// Whether a control surface has input that it holds back while a record is under way.
 pub fn ControlCore.note_surface_waits(mut core: ControlCore, on: bool) { core.surface_waits = on }
 
-/// What becomes of a press that has to wait for the early steps.
-@derive(Copy, Eq, Show)
-pub enum EarlyPress {
-    /// As without them. There are none, or it names no revision or another one, or it is an edit, which was made on the
-    /// show as it was.
-    Same
-    /// It is carried out after the steps, which leave this revision. With the one that it names it would be refused
-    /// because of a step that its sender could not see.
-    After { revision: u64 }
-    /// It keeps what it names, so it is refused once the steps are there. `preview`: they change what stands on Preview.
-    Refused { preview: bool }
+/// Goes with a press that has to wait behind the early steps: which they are, and what they change.
+@derive(Eq, Show)
+pub struct EarlyPress {
+    /// The revision that its sender saw.
+    priv base: u64
+    /// Whether it named that revision.
+    priv named: bool
+    priv steps: Vec<CueClockStep>
+    priv changes: EarlyChanges
 }
 
-pub fn ControlCore.early_press(core: ControlCore, cmd: freemix.protocol.CommandMessage) -> EarlyPress {
-    let .Some(early) = core.early else { return .Same }
-    if cmd.expected_revision != .Some(core.revision()) { return .Same }
-    let class = match cmd.payload {
-        .Cue { operation: .Stop { list } } => PressClass.Stops { list },
-        .Shortcut { operation: .Invoke { shortcut, .. } } => {
-            let show = freemix.engine.authority_show_view(core.engine)
-            let .Some(i) = show.shortcut_index(shortcut) else { return .Same }
-            if !show.shortcuts[i].enabled { return .Same }
-            press_class(show.shortcuts[i].action)
+pub fn EarlyPress.moves_preview(press: EarlyPress) -> bool { press.changes.preview }
+
+/// None: there are no early steps, or it names another revision, or it is neither a shortcut nor a button of the cue
+/// desk. An edit was made on the show as it was and keeps the revision that it names.
+pub fn ControlCore.early_press(core: ControlCore, cmd: freemix.protocol.CommandMessage) -> Option<EarlyPress> {
+    let .Some(early) = core.early else { return .None }
+    let named = cmd.expected_revision.is_some()
+    if named && cmd.expected_revision != .Some(core.revision()) { return .None }
+    if !(cmd.payload is .Shortcut { operation: .Invoke { .. } } | .Cue { .. }) { return .None }
+    .Some(EarlyPress { base: core.revision(), named, steps: early.steps.clone(), changes: early.changes.clone() })
+}
+
+/// The revision that such a press names, asked when it is run. One that means the same after the steps names what they
+/// left: with the one that its sender saw it would be refused because of a step that nobody could see. Any other names the
+/// old one and is refused, also if its sender named none. If no step was carried out, the show is the one that the sender saw.
+pub fn ControlCore.press_revision(core: ControlCore, press: EarlyPress, payload: freemix.protocol.CommandPayload) -> Option<u64> {
+    let as_sent: Option<u64> = if press.named { .Some(press.base) } else { .None }
+    if core.revision() == press.base { return as_sent }
+    if !press_holds(core, press.changes, payload) { return .Some(press.base) }
+    // A button of the desk that names a revision is for that one, except the two that end a list.
+    let bound = if payload is .Cue { operation } { !(operation is .Stop { .. } | .Reset { .. }) } else { false }
+    if !press.named || bound { return as_sent }
+    let landed: u64 = 0
+    for step in press.steps {
+        // One that failed is tried again on a later picture.
+        for frame in step.frame..=std.num.max(step.frame, core.now_frame) {
+            if core.receipt_exists(cue_step_key(CueClockStep { frame, ..step })) {
+                landed += 1
+                break
+            }
+        }
+    }
+    .Some(press.base + landed)
+}
+
+/// Whether everything that the press depends on is as its sender saw it.
+priv fn press_holds(core: ControlCore, changes: EarlyChanges, payload: freemix.protocol.CommandPayload) -> bool {
+    let from: Option<freemix.types.InputId> = .None
+    let needs = match payload {
+        .Cue { operation } => desk_needs(operation),
+        .Shortcut { operation: .Invoke { shortcut, selected } } => {
+            if selected is .Some(input) { from = .Some(freemix.types.InputId { value: input.value }) }
+            // One that is gone or off is refused for that.
+            let .Some(action) = core.pressed(shortcut) else { return true }
+            press_needs(action)
         },
-        _ => return .Same,
+        _ => return true,
     }
-    let good = match class {
-        .Named => true,
-        // A Stop puts nothing on air. But it is for the run that its sender saw, not for one that another list has just begun.
-        .Stops { list } => !early.begun.contains(list),
-        .Moves { list } => !early.moves_preview && !early.begun.contains(list) && !(early.steps.any { step => step.list == list }),
-        .Takes => !early.moves_preview,
-        .Follows => false,
+    changes.leave(needs, from)
+}
+
+priv fn EarlyChanges.leave(changes: EarlyChanges, needs: PressNeeds, selected: Option<freemix.types.InputId>) -> bool {
+    if needs.all || (needs.preview && changes.preview) || (needs.program && changes.program) { return false }
+    if needs.lists.any({ list => changes.lists.contains(list) }) { return false }
+    for target in needs.clips {
+        // Which input stands on Preview or Program is not asked: then no list may have changed.
+        let hit = match target.resolve(freemix.model.TargetBindings { selected }) {
+            .Some(input) => changes.clips.contains(input),
+            .None => !changes.clips.is_empty(),
+        }
+        if hit { return false }
     }
-    if good { .After { revision: core.revision() + early.steps.len() } } else { .Refused { preview: early.moves_preview } }
+    true
+}
+
+/// Whether the command is a shortcut that leaves Program and Preview of every mix as they are.
+pub fn ControlCore.leaves_mixes(core: ControlCore, payload: freemix.protocol.CommandPayload) -> bool {
+    let .Shortcut { operation: .Invoke { shortcut, .. } } = payload else { return false }
+    let .Some(action) = core.pressed(shortcut) else { return false }
+    match action {
+        .Script { .. } => false,
+        .Cue { operation, .. } => !(operation is .Go { .. }),
+        .Actions { actions } => !(actions.any { step => step_moves_mix(step) }),
+    }
+}
+
+priv fn ControlCore.pressed(core: ControlCore, shortcut: u64) -> Option<freemix.model.ShortcutAction> {
+    let show = freemix.engine.authority_show_view(core.engine)
+    let .Some(i) = show.shortcut_index(shortcut) else { return .None }
+    if show.shortcuts[i].enabled { .Some(show.shortcuts[i].action.clone()) } else { .None }
 }
 
 /// Brings the copy to `frame` and prepares there what is due, up to the first step that cannot be prepared.
@@ -92,20 +158,26 @@ priv fn steps_ahead(mut core: ControlCore, frame: u64) -> EarlySteps needs { fre
     // An entry of the playlist that is due on the same picture goes first.
     if freemix.engine.playlist_due(freemix.engine.authority_show_view(core.engine), frame).is_some() { return out }
     let before = core.previews()
+    let cues = freemix.engine.authority_show_view(core.engine).cues.clone()
+    let clips = freemix.engine.authority_show_view(core.engine).media_lists.clone()
     for list in freemix.engine.due_cue_lists(freemix.engine.authority_show_view(core.engine), frame) {
         // An earlier list may have stopped, fired or removed this one.
         let .Some(at) = cue_clock_due(freemix.engine.authority_show_view(core.engine), list) else { continue }
         if at > frame { continue }
         let step = CueClockStep { list, frame, revision: core.revision(), now_ms }
-        let states = freemix.engine.authority_show_view(core.engine).cues.map { row => (row.list, row.state.clone()) }
         if !(send_cue_step(mut core, step) is .Err(.Pending)) || !core.in_flight(cue_step_key(step)) { break }
         out.steps.push(step)
-        for row in freemix.engine.authority_show_view(core.engine).cues {
-            if row.list != list && !states.contains((row.list, row.state.clone())) && !out.begun.contains(row.list) { out.begun.push(row.list) }
-        }
     }
     let after = core.previews()
-    for mix in 1..=freemix.model.MAX_MIX_NUMBER { if before.preview(mix.to_u8()) != after.preview(mix.to_u8()) { out.moves_preview = true } }
+    for number in 1..=freemix.model.MAX_MIX_NUMBER {
+        let mix = number.to_u8()
+        if before.preview(mix) != after.preview(mix) { out.changes.preview = true }
+        if before.program(mix) != after.program(mix) { out.changes.program = true }
+    }
+    for row in freemix.engine.authority_show_view(core.engine).cues {
+        if !(cues.any { old => old.list == row.list && old.state == row.state }) { out.changes.lists.push(row.list) }
+    }
+    for row in freemix.engine.authority_show_view(core.engine).media_lists { if !clips.contains(row) { out.changes.clips.push(row.input) } }
     out
 }
 

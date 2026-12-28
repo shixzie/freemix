@@ -1,66 +1,84 @@
 namespace freemix.control
 
 priv fn prc_steps(actions: Vec<freemix.model.CueAction>) -> freemix.model.ShortcutAction { .Actions { actions: actions.clone() } }
+priv fn prc_go(list: u64) -> PressNeeds { PressNeeds { preview: true, program: true, lists: [list] } }
 
-test "press class: every kind of shortcut and of step has its class" {
+/// The steps that have a target, for this one.
+priv fn prc_aimed(input: freemix.model.InputTarget) -> Vec<freemix.model.CueAction> {
+    let .Some(channel) = freemix.model.OverlayChannel.check(1) else { return [] }
+    [
+        .Take { input }, .Fade { input, duration_frames: 5 }, .Preview { input }, .TitleOn { input }, .TitleOff { input }, .TitleText { input, field: 1, text: "x" },
+        .TitleNumber { input, field: 1, update: .Set { value: 3 } }, .TitleNumber { input, field: 1, update: .Delta { delta: 1 } },
+        .Media { input, operation: .Play }, .Media { input, operation: .Pause }, .Media { input, operation: .Stop }, .Media { input, operation: .Restart },
+        .Media { input, operation: .Seek { frame: 9 } }, .Page { input, page: 2 }, .Overlay { channel, input }, .AudioMute { input, muted: true },
+        .AudioGain { input, gain_millidb: -6_000 },
+    ]
+}
+
+test "press class: every kind of shortcut, of step and of target has what it needs" {
+    let none = PressNeeds {}
+    let any = PressNeeds { all: true }
     let one = cw_fix(1)
     let .Some(channel) = freemix.model.OverlayChannel.check(1) else { assert false; return }
-    let steps: Vec<(freemix.model.CueAction, PressClass)> = [
-        (.Take { input: one }, .Takes),
-        (.Cut, .Takes),
-        (.Fade { input: one, duration_frames: 5 }, .Takes),
-        (.TitleOn { input: one }, .Named),
-        (.TitleOff { input: one }, .Named),
-        (.TitleText { input: one, field: 1, text: "x" }, .Named),
-        (.TitleNumber { input: one, field: 1, update: .Set { value: 3 } }, .Named),
-        (.TitleNumber { input: one, field: 1, update: .Delta { delta: 1 } }, .Follows),
-        (.Media { input: one, operation: .Play }, .Named),
-        (.Media { input: one, operation: .Pause }, .Named),
-        (.Media { input: one, operation: .Stop }, .Named),
-        (.Media { input: one, operation: .Restart }, .Follows),
-        (.Media { input: one, operation: .Next }, .Follows),
-        (.Media { input: one, operation: .Previous }, .Follows),
-        (.Media { input: one, operation: .Seek { frame: 9 } }, .Follows),
-        (.Page { input: one, page: 2 }, .Named),
-        (.Stream { target: 1, on: true }, .Named),
-        (.Stream { target: 1, on: false }, .Named),
-        (.Overlay { channel, input: one }, .Named),
-        (.OverlayOff { channel }, .Follows),
-        (.AudioMute { input: one, muted: true }, .Named),
-        (.AudioGain { input: one, gain_millidb: -6_000 }, .Named),
-        (.Visual { control: freemix.types.VisualParameter { scene: 1, layer: 1, key: "a", index: 0, millionths: 0 } }, .Named),
-        (.Wait { frames: 1 }, .Follows),
-        (.Delay { millis: 1 }, .Follows),
-        (.Script { script: 1 }, .Follows),
-        (.Cue { list: 1, cue: 1 }, .Follows),
-        (.Preview { input: one }, .Named),
-        (.FadeToBlack { active: true, duration_frames: 5 }, .Named),
-        (.FadeToBlack { active: false, duration_frames: 5 }, .Follows),
-    ]
-    for (step, class) in steps { std.r#test.assert_eq("${step}", press_class(prc_steps([step.clone()])), class) }
-    // Whom a step is for.
-    for (target, class) in [(freemix.model.InputTarget.Selected, PressClass.Named), (.Preview, .Takes), (.Program, .Follows)] {
-        assert press_class(prc_steps([.AudioMute { input: target, muted: true }])) == class
+    for (target, needs) in [(one, none.clone()), (.Selected, none.clone()), (.Preview, PressNeeds { preview: true }), (.Program, PressNeeds { program: true })] {
+        assert prc_aimed(target).len() == 17
+        for step in prc_aimed(target) { std.r#test.assert_eq("${step}", press_needs(prc_steps([step.clone()])), needs) }
+        for operation in [freemix.model.CueMediaOperation.Next, .Previous] {
+            assert press_needs(prc_steps([.Media { input: target, operation }])) == PressNeeds { clips: [target], ..needs.clone() }
+        }
     }
-    let lists: Vec<(freemix.model.ShortcutCueOperation, PressClass)> = [
-        (.Go { cue: .None }, .Moves { list: 2 }), (.Go { cue: .Some(1) }, .Moves { list: 2 }), (.Back, .Moves { list: 2 }),
-        (.Skip, .Moves { list: 2 }), (.Reset, .Moves { list: 2 }), (.Stop, .Stops { list: 2 }),
+    let steps: Vec<(freemix.model.CueAction, PressNeeds)> = [
+        (.Cut, PressNeeds { preview: true, program: true }),
+        (.Stream { target: 1, on: true }, none.clone()),
+        (.Stream { target: 1, on: false }, none.clone()),
+        (.OverlayOff { channel }, none.clone()),
+        (.Visual { control: freemix.types.VisualParameter { scene: 1, layer: 1, key: "a", index: 0, millionths: 0 } }, none.clone()),
+        (.FadeToBlack { active: true, duration_frames: 5 }, none.clone()),
+        (.FadeToBlack { active: false, duration_frames: 5 }, PressNeeds { program: true }),
+        (.Cue { list: 1, cue: 1 }, prc_go(1)),
+        (.Wait { frames: 1 }, any.clone()),
+        (.Delay { millis: 1 }, any.clone()),
+        (.Script { script: 1 }, any.clone()),
     ]
-    for (operation, class) in lists { assert press_class(.Cue { list: 2, operation }) == class }
-    assert press_class(.Script { script: 1 }) == .Follows
-    // The step that depends on most decides.
+    for (step, needs) in steps { std.r#test.assert_eq("${step}", press_needs(prc_steps([step.clone()])), needs) }
+    let lists: Vec<(freemix.model.ShortcutCueOperation, PressNeeds)> = [
+        (.Go { cue: .None }, prc_go(2)), (.Go { cue: .Some(1) }, prc_go(2)), (.Back, PressNeeds { lists: [2] }), (.Skip, PressNeeds { lists: [2] }),
+        (.Reset, none.clone()), (.Stop, none.clone()),
+    ]
+    for (operation, needs) in lists { assert press_needs(.Cue { list: 2, operation }) == needs }
+    assert press_needs(.Script { script: 1 }) == any
+    // Several steps need all that one of them needs.
     let mute: freemix.model.CueAction = .AudioMute { input: one, muted: true }
-    assert press_class(prc_steps([mute.clone(), .Cut, mute.clone()])) == .Takes
-    assert press_class(prc_steps([.OverlayOff { channel }, .Cut])) == .Follows && press_class(prc_steps([.Cut, .OverlayOff { channel }])) == .Follows
+    assert press_needs(prc_steps([mute.clone(), .Cut, mute.clone()])) == PressNeeds { preview: true, program: true }
+    assert press_needs(prc_steps([.Cue { list: 3, cue: 1 }, .Media { input: one, operation: .Next }])) == PressNeeds { clips: [one], ..prc_go(3) }
 }
 
-priv fn prc_stop(core: ControlCore, list: u64) -> EarlyPress {
-    let stop = pc_cmd("stop", "stop", .Cue { operation: .Stop { list } })
-    stop.expected_revision = .Some(core.revision())
-    core.early_press(stop)
+priv fn prc_next(target: freemix.model.InputTarget) -> PressNeeds { PressNeeds { clips: [target] } }
+
+test "press class: a press is refused if one thing that it needs has changed" {
+    let two = cw_in(2)
+    let changes = EarlyChanges { preview: true, program: true, lists: [1], clips: [two] }
+    assert !changes.leave(prc_next(cw_fix(2)), .None) && changes.leave(prc_next(cw_fix(3)), .None)
+    assert !changes.leave(prc_next(.Selected), .Some(two)) && changes.leave(prc_next(.Selected), .Some(cw_in(3)))
+    let program = EarlyChanges { program: true }
+    assert !program.leave(press_needs(prc_steps([.Cut])), .None) && !program.leave(prc_go(1), .None) && program.leave(PressNeeds { preview: true, lists: [1] }, .None)
+    let lists = EarlyChanges { lists: [1] }
+    assert !lists.leave(prc_go(1), .None) && lists.leave(prc_go(2), .None) && !lists.leave(PressNeeds { all: true }, .None)
+    assert !changes.leave(prc_next(.Preview), .None) && (EarlyChanges { lists: [1] }).leave(prc_next(.Preview), .None)
 }
 
-test "early cue steps: a Stop is for the run that its sender saw, and not for one that another list has just begun" {
+/// Whether a press of now is carried out after the early steps. None: they are nothing to it.
+priv fn prc_good(core: ControlCore, payload: freemix.protocol.CommandPayload, named: bool = true) -> Option<bool> {
+    let press = pc_cmd("press", "press", payload.clone())
+    if named { press.expected_revision = .Some(core.revision()) }
+    let .Some(early) = core.early_press(press) else { return .None }
+    .Some(press_holds(core, early.changes, payload))
+}
+
+priv fn prc_key(shortcut: u64) -> freemix.protocol.CommandPayload { .Shortcut { operation: .Invoke { shortcut, selected: .None } } }
+priv fn prc_desk(operation: freemix.protocol.CueDeskCommand) -> freemix.protocol.CommandPayload { .Cue { operation } }
+
+test "early cue steps: Stop and Reset are for every list, and the other buttons of the desk not for one that the step has changed" {
     provide { CueClockTestHost } {
         let core = cc_core([
             [cw_cue(1, [.Wait { frames: 3 }, .Cue { list: 2, cue: 1 }, .Wait { frames: 9 }, .Cut])],
@@ -69,15 +87,110 @@ test "early cue steps: a Stop is for the run that its sender saw, and not for on
         ])?
         let _ = tick_control(mut core, 1, 33)
         for list in [2u64, 3, 1] { assert cc_cue(mut core, list, .Go { cue: .None })? }
-        assert prc_stop(core, 1) == .Same
+        assert prc_good(core, prc_desk(.Stop { list: 1 })).is_none()
         for frame in 2..=3u64 { let _ = es_frame(mut core, frame) }
         assert core.early.is_some() && core.revision() == 3
-        // The list of the step, and one that has nothing to do with it.
-        assert prc_stop(core, 1) == .After { revision: 4 } && prc_stop(core, 3) == .After { revision: 4 }
-        assert prc_stop(core, 2) == .Refused { preview: false }
-        let unnamed = pc_cmd("stop", "stop", .Cue { operation: .Stop { list: 2 } })
-        assert core.early_press(unnamed) == .Same
+        // The list of the step, the one that it sets going, and one that has nothing to do with it.
+        for (list, same) in [(1u64, false), (2, false), (3, true)] {
+            for named in [false, true] {
+                for button in [freemix.protocol.CueDeskCommand.Stop { list }, .Reset { list }] { assert prc_good(core, prc_desk(button), named) == .Some(true) }
+                for button in [freemix.protocol.CueDeskCommand.Go { list, cue: .None, selected: .None }, .Arm { list, cue: .None, in_ms: 500, selected: .None },
+                    .Standby { list, cue: 1 }, .Back { list }, .Skip { list }, .Confirm { list }, .Hold { list }] {
+                    std.r#test.assert_eq("list ${list}, ${button}", prc_good(core, prc_desk(button), named), .Some(same))
+                }
+            }
+        }
         let _ = tick_control(mut core, 4, 132)
-        assert core.revision() == 4 && prc_stop(core, 2) == .Same
+        assert core.revision() == 4 && prc_good(core, prc_desk(.Stop { list: 2 })).is_none()
+    }
+}
+
+/// Picture 3 of a show whose list 1 runs the step on picture 4. One shortcut for each action.
+priv fn prc_core(step: freemix.model.CueAction, keys: Vec<freemix.model.ShortcutAction>) -> ControlCore
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, std.test.Asserts }
+    fails { freemix.model.ModelError, freemix.ingress.AuthorityError, freemix.playback.MediaControlError } {
+    let project = media_project()?
+    project.cue_lists = [
+        freemix.model.CueList { id: 1, name: "A", cues: [cw_cue(1, [.Wait { frames: 3 }, step.clone()]), cw_cue(2, [.Cut])] },
+        freemix.model.CueList { id: 2, name: "B", cues: [cw_cue(1, [.Cut])] },
+    ]
+    let id: u64 = 0
+    for action in keys {
+        id += 1
+        project.shortcuts.push(freemix.model.Shortcut { id, name: "Key ${id}", action: action.clone() })
+    }
+    let core = ControlCore.from_project(cc_config(), project)?
+    let _ = save_control_project(mut core)?
+    register_players(mut core)?
+    let _ = tick_control(mut core, 1, 33)
+    assert cc_cue(mut core, 1, .Go { cue: .None })?
+    for frame in 2..=3u64 { let _ = tick_control(mut core, frame, frame * 33) }
+    core
+}
+
+test "early cue steps: a press is refused only if the step changed what it depends on" {
+    let next: freemix.model.ShortcutAction = prc_steps([.Media { input: cw_fix(2), operation: .Next }])
+    let keys: Vec<freemix.model.ShortcutAction> = [
+        .Cue { list: 1, operation: .Go { cue: .None } }, .Cue { list: 2, operation: .Go { cue: .None } }, .Cue { list: 1, operation: .Skip },
+        .Cue { list: 2, operation: .Back }, .Cue { list: 1, operation: .Reset }, prc_steps([.Cut]),
+        prc_steps([.AudioMute { input: .Preview, muted: true }]), prc_steps([.AudioMute { input: .Program, muted: true }]),
+        prc_steps([.AudioMute { input: cw_fix(2), muted: true }, .Cut]), prc_steps([.Take { input: cw_fix(4) }]),
+        prc_steps([.FadeToBlack { active: false, duration_frames: 5 }]), next,
+    ]
+    let rows: Vec<(freemix.model.CueAction, Vec<bool>)> = [
+        (.AudioMute { input: cw_fix(1), muted: true }, [false, true, false, true, true, true, true, true, true, true, true, true]),
+        (.Take { input: cw_fix(3) }, [false, false, false, true, true, false, false, false, false, true, false, true]),
+        // It changes Preview and not Program.
+        (.Preview { input: cw_fix(3) }, [false, false, false, true, true, false, false, true, false, true, true, true]),
+        // The step is on the same media list.
+        (.Media { input: cw_fix(2), operation: .Next }, [false, true, false, true, true, true, true, true, true, true, true, false]),
+    ]
+    for (step, good) in rows {
+        provide { CueClockTestHost } {
+            let core = prc_core(step, keys)?
+            core.write_early()
+            assert core.early.is_some() && cc_program(core.show()) == 1
+            for i in 0..good.len() {
+                std.r#test.assert_eq("${step}, key ${i + 1}", prc_good(core, prc_key(i + 1)), .Some(good[i]))
+                // A sender that names no revision is judged as well.
+                assert prc_good(core, prc_key(i + 1), false) == .Some(good[i])
+            }
+            assert prc_good(core, .Cut).is_none()
+        }
+    }
+}
+
+test "early cue steps: what a press names follows the steps that were carried out, and not the ones that failed" {
+    let keys: Vec<freemix.model.ShortcutAction> = [prc_steps([.AudioMute { input: cw_fix(2), muted: true }]), prc_steps([.Cut])]
+    provide { SlowDisk } {
+        let core = prc_core(.Take { input: cw_fix(3) }, keys)?
+        freemix.persistence.JournalLane.begin()
+        core.write_early()
+        let cmd = pc_cmd("press", "press", prc_key(1))
+        let .Some(free) = core.early_press(cmd) else { assert false; return }
+        cmd.expected_revision = .Some(1)
+        let .Some(named) = core.early_press(cmd) else { assert false; return }
+        let (mute, cut, go) = (prc_key(1), prc_key(2), prc_desk(.Go { list: 2, cue: .None, selected: .None }))
+        // Picture 4 comes and the disk says no.
+        assert jf_fail(false)
+        let tick = tick_control(mut core, 4, 132)
+        assert core.revision() == 1 && tick.diagnostics.len() == 1
+        for payload in [mute.clone(), cut.clone(), go.clone()] {
+            assert core.press_revision(named, payload) == .Some(1) && core.press_revision(free, payload).is_none()
+        }
+        // The second try goes through.
+        let disk = freemix.persistence.JournalWriter.new()
+        for frame in 5..=8u64 {
+            jf_serve(core, mut disk)
+            let _ = tick_control(mut core, frame, frame * 33)
+        }
+        assert core.revision() == 2 && cc_program(core.show()) == 3
+        assert core.press_revision(named, mute) == .Some(2) && core.press_revision(free, mute).is_none()
+        assert core.press_revision(named, cut) == .Some(1) && core.press_revision(free, cut) == .Some(1)
+        // The desk's own buttons keep the revision that they name.
+        let hold = prc_desk(.Hold { list: 2 })
+        assert core.press_revision(named, hold) == .Some(1) && core.press_revision(free, hold).is_none()
+        assert core.press_revision(named, go) == .Some(1) && core.press_revision(free, go) == .Some(1)
+        freemix.persistence.JournalLane.close()
     }
 }

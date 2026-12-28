@@ -60,6 +60,8 @@ pub service SurfaceShow {
     fn input_waits(_on: bool) {}
     /// For the alert and the statistics, whenever one of them changes. None without a control surface.
     fn surface_counts(counts: Option<SurfaceCounts>) {}
+    /// Presses of a lighting desk that were thrown away before they reached the show.
+    fn presses_lost(_count: u64) {}
 }
 
 @derive(Copy, Eq, Show)
@@ -474,6 +476,13 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
     s.report.turns = parts.knobs.stats()
 }
 
+/// Without a surface no input waits.
+priv fn surface_let_go(mut s: SurfaceState) needs { SurfaceShow } {
+    if !s.holds { return }
+    s.holds = false
+    SurfaceShow.input_waits(false)
+}
+
 /// Tells whoever sets up the surfaces what is plugged in, twice a second.
 priv fn surface_tell(mut s: SurfaceState, there: Vec<bool>, now_ms: u64) needs { SurfaceMidi, SurfaceBook } {
     if !SurfaceBook.asked(now_ms) { return }
@@ -560,7 +569,7 @@ pub layer ControlSurface.Live(config: SurfaceConfig): ControlSurface
             if s.parts.take() is .Some(parts) {
                 surface_poll(mut s, mut parts, config.run, now_ms)
                 s.parts = .Some(move parts)
-            }
+            } else { surface_let_go(mut s) }
             if s.report.stuck != 0 { s.report.stuck = surface_still(s.report.stuck, SurfaceShow.read_surface([])) }
             let counts = surface_count(s)
             if counts != s.counted {
@@ -580,6 +589,7 @@ pub layer ControlSurface.Live(config: SurfaceConfig): ControlSurface
                 surface_dark_tally(s.sockets, parts.tallies)
                 SurfaceMidi.close()
             }
+            surface_let_go(mut s)
             surface_close(mut s.sockets)
             s.report.connected = 0
         }

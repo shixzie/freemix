@@ -24,6 +24,10 @@ priv fn run_peer_on(mut core: freemix.control.ControlCore, media: std.sync.Mutex
         call.command.expected_revision = .Some(lead.revision ?? core.revision())
         call.scoped.expected_revision = call.command.expected_revision
     }
+    if call.early is .Some(press) && call.before.is_none() {
+        call.command.expected_revision = core.press_revision(press, call.command.payload)
+        call.scoped.expected_revision = call.command.expected_revision
+    }
     let cmd = call.command.clone()
     let scoped = call.scoped.clone()
     let started = call.before

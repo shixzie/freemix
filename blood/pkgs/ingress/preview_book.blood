@@ -78,6 +78,12 @@ pub fn PreviewBook.preview(book: PreviewBook, mix: u8) -> Option<freemix.protoco
     .None
 }
 
+/// The Program of a mix, if the book knows it.
+pub fn PreviewBook.program(book: PreviewBook, mix: u8) -> Option<freemix.protocol.WireSecondaryMixSource> {
+    for row in book.rows { if row.mix == mix && row.program_known { return row.program } }
+    .None
+}
+
 /// The caller's own choice for the Preview of a mix.
 pub fn PreviewBook.put(mut book: PreviewBook, mix: u8, source: freemix.protocol.WireSecondaryMixSource) {
     for row in mut book.rows {

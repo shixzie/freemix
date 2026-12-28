@@ -8,6 +8,11 @@ priv const PRESS_NOTICE_GAP_MS: u64 = 1_000
 /// How long the sentence stays after the last of them.
 priv const PRESS_NOTICE_MS: u64 = 60_000
 
+/// What had changed. `Queue`: a lighting desk's press that never got into the show's queue, because the show changed
+/// before it was read or because another one of the desk was still waiting.
+@derive(Copy, Eq, Show)
+pub enum PressMiss { Preview, Show, Queue }
+
 @derive(Eq, Show)
 pub struct RefusedPresses {
     /// Since the daemon started.
@@ -20,17 +25,17 @@ pub struct PressNotice {
     count: u64
     /// `a lighting desk`, or None if there were several kinds.
     sender: Option<str>
-    /// Preview had changed for every one of them.
-    preview: bool
+    why: PressMiss
     last_ms: u64
 }
 
-fn RefusedPresses.note(mut r: RefusedPresses, sender: str, preview: bool, now_ms: u64) {
-    r.count += 1
-    let next = PressNotice { count: 1, sender: .Some(sender.clone()), preview, last_ms: now_ms }
+fn RefusedPresses.note(mut r: RefusedPresses, sender: str, why: PressMiss, now_ms: u64, count: u64 = 1) {
+    r.count += count
+    let next = PressNotice { count, sender: .Some(sender.clone()), why, last_ms: now_ms }
     if r.notice is .Some(now) && now_ms.saturating_sub(now.last_ms) < PRESS_NOTICE_GAP_MS {
         next.count += now.count
-        next.preview = preview && now.preview
+        // The one that is true of all of them.
+        if now.why != why { next.why = if now.why == .Queue || why == .Queue { .Queue } else { .Show } }
         if now.sender != next.sender { next.sender = .None }
     }
     r.notice = .Some(move next)
@@ -43,9 +48,13 @@ fn RefusedPresses.age(mut r: RefusedPresses, now_ms: u64) {
 
 priv fn press_notice_words(n: PressNotice) -> str {
     let who = if n.sender is .Some(name) { name.clone() } else { "several senders" }
-    let what = if n.preview { "Preview" } else { "the show" }
-    if n.count == 1 { return "a press from ${who} was not carried out because ${what} had just changed; look and press again" }
-    "${n.count} presses from ${who} were not carried out because ${what} had just changed; look and press again"
+    let what = match n.why {
+        .Preview => "Preview had just changed",
+        .Show => "the show had just changed",
+        .Queue => "the show had just changed or another press was still waiting",
+    }
+    if n.count == 1 { return "a press from ${who} was not carried out because ${what}; look and press again" }
+    "${n.count} presses from ${who} were not carried out because ${what}; look and press again"
 }
 
 fn RefusedPresses.rows(r: RefusedPresses) -> Vec<freemix.protocol.StatisticsRow> {
@@ -73,9 +82,9 @@ priv fn note_refused_press(state: std.sync.Mutex<freemix.control.ControlCore>, m
     done: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>) {
     let .Ok(.Rejected { code, .. }) = done else { return }
     let aimed = code == freemix.ingress.PREVIEW_CHANGED_CODE
-    let late = (call.early is .After { .. } | .Refused { .. }) && (code is "revision_conflict" | "conflict")
-    if !aimed && !late { return }
-    let preview = aimed || call.early == .Refused { preview: true }
+    let press = call.command.payload is .Shortcut { operation: .Invoke { .. } } | .Cue { .. }
+    if !aimed && !(press && code == "revision_conflict") { return }
+    let preview = aimed || (call.early is .Some(early) && early.moves_preview())
     let now_ms = state.with { core => core.now_ms }
-    media.with { mut live => live.refused.note(press_sender(call), preview, now_ms) }
+    media.with { mut live => live.refused.note(press_sender(call), if preview { PressMiss.Preview } else { PressMiss.Show }, now_ms) }
 }

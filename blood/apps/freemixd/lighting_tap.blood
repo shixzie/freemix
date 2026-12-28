@@ -187,6 +187,8 @@ pub shareable service LightingQueue default LightingQueue.Off {
     /// Nobody stands behind these orders any more. One that the show already took cannot be called back.
     fn withdraw(device: u64)
     fn troubles() -> Vec<str>
+    /// The presses that were thrown away since the last call: made on another show, too old, or behind one that waited.
+    fn lost_presses() -> u64
     /// What the worker tells `stats`, whole each time.
     fn report(move rows: Vec<freemix.protocol.StatisticsRow>)
     /// The last report, once.
@@ -213,6 +215,7 @@ pub layer LightingQueue.Off: LightingQueue {
     fn offer(move _orders: Vec<freemix.automation.SurfaceOrder>, now_ms: u64) {}
     fn withdraw(device: u64) {}
     fn troubles() -> Vec<str> { [] }
+    fn lost_presses() -> u64 { 0 }
     fn report(move _rows: Vec<freemix.protocol.StatisticsRow>) {}
     fn rows() -> Option<Vec<freemix.protocol.StatisticsRow>> { .None }
     fn take() -> Option<LightingImage> { .None }
@@ -257,6 +260,8 @@ priv struct LightingMailbox {
     /// Refused levels the operator was told of, and what is still to be told.
     told: Vec<(bool, freemix.automation.SurfaceFader)> = []
     troubles: Vec<str> = []
+    /// Presses thrown away, still to be told.
+    lost: u64 = 0
     rows: Option<Vec<freemix.protocol.StatisticsRow>> = .None
 }
 
@@ -264,7 +269,12 @@ priv const LIGHTING_GESTURE_MS: u64 = 150
 /// Between two tries of a level that the disk refused.
 priv const LIGHTING_RETRY_MS: u64 = 250
 
-priv fn drop_presses(mut pending: Vec<LightingWait>) { pending.retain { w => lighting_level(w.order).is_some() } }
+/// How many there were.
+priv fn drop_presses(mut pending: Vec<LightingWait>) -> u64 {
+    let all = pending.len()
+    pending.retain { w => lighting_level(w.order).is_some() }
+    all - pending.len()
+}
 
 /// As `lighting_shown` says it, once the show has carried out the order.
 priv fn lighting_value(order: freemix.automation.SurfaceOrder) -> Option<i32> {
@@ -366,8 +376,10 @@ pub layer LightingQueue.Live: LightingQueue {
     fn exchange(now_ms: u64, revision: u64, move image: Option<LightingImage>, held: bool) -> Option<LightingPending> {
         state.with { mut s =>
             if s.closed { return .None }
-            if s.revision != .Some(revision) { drop_presses(mut s.pending) }
+            if s.revision != .Some(revision) { s.lost += drop_presses(mut s.pending) }
+            let all = s.pending.len()
             s.pending.retain { w => lighting_level(w.order).is_some() || now_ms.saturating_sub(w.at_ms) <= LIGHTING_GESTURE_MS }
+            s.lost += all - s.pending.len()
             s.revision = .Some(revision)
             s.heard = now_ms
             s.serving = true
@@ -485,13 +497,13 @@ pub layer LightingQueue.Live: LightingQueue {
                 s.revision = accepted
                 // This change was its own, and moved no fader that still waits.
                 if s.looked == .Some(expected) { s.looked = accepted }
-            } else { drop_presses(mut s.pending) }
+            } else { s.lost += drop_presses(mut s.pending) }
         }
     }
 
     fn refuse(why: str) {
         state.with { mut s =>
-            drop_presses(mut s.pending)
+            s.lost += drop_presses(mut s.pending)
             let .Some(row) = s.out.take() else { return }
             let .Some(level) = lighting_level(row.order) else { return }
             if s.closed || s.told.contains(level) { return }
@@ -504,7 +516,7 @@ pub layer LightingQueue.Live: LightingQueue {
 
     fn again(from_ms: u64) {
         state.with { mut s =>
-            drop_presses(mut s.pending)
+            s.lost += drop_presses(mut s.pending)
             let .Some(row) = s.out.take() else { return }
             if s.closed { return }
             let level = lighting_level(row.order)
@@ -527,6 +539,7 @@ pub layer LightingQueue.Live: LightingQueue {
                 s.count += 1
                 if lighting_level(order).is_some() { keep_latest(mut s.pending, order, now_ms, s.count) }
                 else if fresh { s.pending.push(LightingWait { order, at_ms: now_ms, came: s.count }) }
+                else if s.serving { s.lost += 1 }
             }
         }
     }
@@ -541,6 +554,7 @@ pub layer LightingQueue.Live: LightingQueue {
     }
 
     fn troubles() -> Vec<str> { state.with { mut s => std.mem.take(mut s.troubles) } }
+    fn lost_presses() -> u64 { state.with { mut s => std.mem.replace<u64>(mut s.lost, 0) } }
     fn report(move rows: Vec<freemix.protocol.StatisticsRow>) { state.with { mut s => s.rows = .Some(move rows) } }
     fn rows() -> Option<Vec<freemix.protocol.StatisticsRow>> { state.with { mut s => s.rows.take() } }
     fn take() -> Option<LightingImage> { state.with { mut s => s.image.take() } }
@@ -637,6 +651,8 @@ priv layer LightingSurface(run: u64): ControlSurface
     fn poll_once(now_ms: u64) {
         ControlSurface.poll_once(now_ms)
         if run == 0 { return }
+        let lost = LightingQueue.lost_presses()
+        if lost > 0 { SurfaceShow.presses_lost(lost) }
         let revision = DaemonMaintenance.revision()
         let held = false
         let waiting: Vec<freemix.automation.SurfaceFader> = []

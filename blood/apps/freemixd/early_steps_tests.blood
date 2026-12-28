@@ -54,7 +54,8 @@ test "early cue steps: on a disk that stalls, what was sent before the step's pi
     }
 }
 
-/// The list runs `step` on picture 4 and takes input 4 on picture 7. Shortcut 1 mutes input 2, 2 stops the list, 3 cuts and 4 is a GO.
+/// The list runs `step` on picture 4 and takes input 4 on picture 7. Shortcut 1 mutes input 2, 2 stops the list, 3 cuts, 4 is a GO,
+/// 5 mutes what is on Preview, 6 mutes input 2 and cuts, and 7 takes input 2.
 priv fn est_project(step: freemix.model.CueAction) -> freemix.model.Project fails { BootError } {
     let project = default_demo_project()?
     project.cue_lists = [freemix.model.CueList { id: 1, name: "A", cues: [freemix.model.Cue { id: 1, name: "Cue 1", auto_follow: false,
@@ -64,6 +65,9 @@ priv fn est_project(step: freemix.model.CueAction) -> freemix.model.Project fail
         freemix.model.Shortcut { id: 2, name: "Stop", osc: .Some("stop"), action: .Cue { list: 1, operation: .Stop } },
         freemix.model.Shortcut { id: 3, name: "Cut", osc: .Some("cut"), action: .Actions { actions: [.Cut] } },
         freemix.model.Shortcut { id: 4, name: "Go", osc: .Some("go"), action: .Cue { list: 1, operation: .Go { cue: .Some(1) } } },
+        freemix.model.Shortcut { id: 5, name: "Next one", osc: .Some("next"), action: .Actions { actions: [.AudioMute { input: .Preview, muted: true }] } },
+        freemix.model.Shortcut { id: 6, name: "Both", osc: .Some("both"), action: .Actions { actions: [.AudioMute { input: est_input(2), muted: true }, .Cut] } },
+        freemix.model.Shortcut { id: 7, name: "Take 2", osc: .Some("take"), action: .Actions { actions: [.Take { input: est_input(2) }] } },
     ]
     move project
 }
@@ -82,7 +86,7 @@ priv fn est_settle(mut disk: freemix.persistence.JournalWriter) needs { freemix.
 
 /// The sender presses a shortcut, naming the revision that it sees.
 priv fn est_press(sender: str, shortcut: u64, mut heard: OscState) needs { freemix.ingress.Authority, LightingQueue, ControlSurface } {
-    let name = match shortcut { 1 => "mute", 2 => "stop", 3 => "cut", _ => "go" }
+    let name = match shortcut { 1 => "mute", 2 => "stop", 3 => "cut", 4 => "go", 5 => "next", 6 => "both", _ => "take" }
     match sender {
         "osc" => { assert osc_fire(mut heard, OscTrigger { name, request: "r1", revision: 1, selected: .None, sequence: .None }, 101) is .None }
         "lighting" => {
@@ -98,12 +102,13 @@ priv fn est_press(sender: str, shortcut: u64, mut heard: OscState) needs { freem
     }
 }
 
-test "early cue steps: a press that means the same after the step is carried out, and one that depends on Preview or on the list is not" {
+test "early cue steps: a press is carried out after the step unless the step changed what it depends on" {
     let quiet = freemix.model.CueAction.AudioMute { input: est_input(1), muted: true }
     let take = freemix.model.CueAction.Take { input: est_input(3) }
     for sender in ["osc", "lighting", "studio"] {
-        for (moves, shortcut, done) in [(false, 1u64, true), (false, 2, true), (false, 3, true), (false, 4, false), (true, 1, true), (true, 2, true),
-            (true, 3, false), (true, 4, false)] {
+        for (moves, shortcut, done) in [(false, 1u64, true), (false, 2, true), (false, 3, true), (false, 4, false), (false, 5, true),
+            (false, 6, true), (false, 7, true), (true, 1, true), (true, 2, true), (true, 3, false), (true, 4, false), (true, 5, false), (true, 6, false),
+            (true, 7, true)] {
             provide { std.sys.MemFs, std.sys.Clock.Live, LaneByHand } {
                 let project = est_project(if moves { take.clone() } else { quiet.clone() })?
                 let config = control_config_for(daemon_options("press.freemix")?, project).with_checkpoint_cadence(0, 0)
@@ -129,7 +134,7 @@ test "early cue steps: a press that means the same after the step is carried out
                         est_settle(mut disk)
                         let revision = DaemonMaintenance.revision()
                         std.r#test.assert_eq("${sender}, shortcut ${shortcut}, Preview changed ${moves}", revision, if done { 3u64 } else { 2u64 })
-                        assert ls_level(ll_strip(2)).muted == (done && shortcut == 1)
+                        if shortcut != 5 { assert ls_level(ll_strip(2)).muted == (done && shortcut is 1 | 6) }
                         if sender == "osc" {
                             osc_collect(mut heard, 150)
                             assert heard.waiting.is_empty() && heard.report.accepted == (if done { 1u64 } else { 0u64 }) && heard.report.refused == (if done { 0u64 } else { 1u64 })
@@ -149,7 +154,7 @@ test "early cue steps: a press that means the same after the step is carried out
     }
 }
 
-test "early cue steps: a cut pressed before a step that takes is refused and says to press again, and an edit is refused as before" {
+test "early cue steps: a cut before a step that takes is refused, also behind a mute of the same sender and as a shortcut without a revision" {
     provide { std.sys.MemFs, std.sys.Clock.Live, LaneByHand } {
         let project = est_project(.Take { input: est_input(3) })?
         let config = control_config_for(daemon_options("cut.freemix")?, project).with_checkpoint_cadence(0, 0)
@@ -167,15 +172,19 @@ test "early cue steps: a cut pressed before a step that takes is refused and say
                 let cut = bun_command("cut", "cut", .Cut)
                 let edit = pdt_name("edit")
                 edit.expected_revision = .Some(1)
-                assert (try freemix.ingress.Authority.submit(who, cut)) is .Err(.Pending)
-                assert (try freemix.ingress.Authority.submit(who, edit)) is .Err(.Pending)
+                // The mute leaves the mixes alone, so it is still known which Preview the cut is for. The key names no
+                // revision, as the telestrator's.
+                let mute = bun_command("mute", "mute", ltt_take(1))
+                let key = bun_command("key", "key", ltt_take(3))
+                for press in [mute, cut, key, edit] { assert (try freemix.ingress.Authority.submit(who, press)) is .Err(.Pending) }
                 est_settle(mut disk)
                 let _ = DaemonMaintenance.tick(4, 133)
                 est_settle(mut disk)
                 let .Ok(.Rejected { code, message, .. }) = (try freemix.ingress.Authority.submit(who, cut)) else { assert false; return }
                 assert code == "preview_changed" && message.contains("press again")
-                assert (try freemix.ingress.Authority.submit(who, edit)) is .Ok(.Rejected { code: "revision_conflict", .. })
-                assert DaemonMaintenance.revision() == 2 && freemix.ingress.Authority.snapshot()?.desired_program.value == 3
+                assert (try freemix.ingress.Authority.submit(who, mute)) is .Ok(.Accepted { revision: 3, .. })
+                for late in [key, edit] { assert (try freemix.ingress.Authority.submit(who, late)) is .Ok(.Rejected { code: "revision_conflict", .. }) }
+                assert DaemonMaintenance.revision() == 3 && freemix.ingress.Authority.snapshot()?.desired_program.value == 3
                 freemix.persistence.JournalLane.close()
                 freemix.persistence.JournalLane.end()
             }
@@ -243,6 +252,45 @@ priv fn est_picture(state: std.sync.Mutex<freemix.control.ControlCore>, media: s
     }
 }
 
+test "early cue steps: if the step's record fails, a Stop that waited goes before the second try" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, LaneByHand, freemix.auth.AuthGate.Memory, MediaDriver.Generated, DiscFeeds.Off, freemix.ptz.PtzDesk.Off, ZoneFiles.Off } {
+        provide { freemix.persistence.ProjectPersistence.Behind } {
+            let project = est_project(.Take { input: est_input(3) })?
+            let core = freemix.control.ControlCore.from_project(control_config_for(daemon_options("retry.freemix")?, project).with_checkpoint_cadence(0, 0), project)?
+            let _ = freemix.control.save_control_project(mut core)?
+            let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(new_media())
+            defer { let _ = std.sync.Mutex.into_inner(move media) }
+            let state = preview_state(core)
+            defer { let _ = std.sync.Mutex.into_inner(move state) }
+            let desk = peer_desk()
+            defer { let _ = std.sync.Mutex.into_inner(move desk) }
+            state.with { mut core => let _ = freemix.control.tick_control(mut core, 1, 33) }
+            let who = pdt_admin()
+            let go = est_go()
+            assert (try submit_scoped_peer(state, media, desk, who, go, freemix.control.peer_command(who, go), .None, false)) is .Ok(.Accepted { revision: 1, .. })
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            for frame in 2..=3u64 { est_picture(state, media, desk, mut disk, frame) }
+            state.with { mut core => core.write_early() }
+            let stop = bun_command("stop", "stop", ltt_take(2))
+            stop.expected_revision = .Some(1)
+            assert (try submit_scoped_peer(state, media, desk, who, stop, freemix.control.peer_command(who, stop), .None, false)) is .Err(.Pending)
+            assert freemix.persistence.JournalLane.next().is_some()
+            freemix.persistence.JournalLane.done(freemix.persistence.JournalDone { kind: .Append,
+                result: .Err(freemix.persistence.PersistenceError.Io { path: "journal", detail: "no" }) })
+            for frame in 4..=9u64 {
+                est_picture(state, media, desk, mut disk, frame)
+                // The Stop is in, on the picture of the failure already, and the step never comes.
+                assert ltt_revision(state) == 2 && (state.with { core => core.show().current_program() }) == .Some(freemix.types.InputId { value: 1 })
+            }
+            assert (try submit_scoped_peer(state, media, desk, who, stop, freemix.control.peer_command(who, stop), .None, false)) is .Ok(.Accepted { revision: 2, .. })
+            assert (media.with { live => live.refused.rows() }).is_empty()
+            freemix.persistence.JournalLane.close()
+            freemix.persistence.JournalLane.end()
+        }
+    }
+}
+
 test "refused presses: five cuts from a lighting desk before a step that takes are counted and told in one notice, a mute beside them is carried out" {
     provide { std.sys.MemFs, std.sys.Clock.Live, LaneByHand, freemix.auth.AuthGate.Memory, MediaDriver.Generated, DiscFeeds.Off, freemix.ptz.PtzDesk.Off, ZoneFiles.Off } {
         provide { freemix.persistence.ProjectPersistence.Behind } {
@@ -288,16 +336,17 @@ test "refused presses: five cuts from a lighting desk before a step that takes a
 test "refused presses: presses of one second share a notice, it goes after a minute, and the count stays" {
     let r = RefusedPresses {}
     assert r.rows().is_empty()
-    r.note("an OSC sender", true, 10_000)
+    r.note("an OSC sender", .Preview, 10_000)
     assert r.rows()[1].subject == "a press from an OSC sender was not carried out because Preview had just changed; look and press again"
-    r.note("an OSC sender", false, 10_900)
+    r.note("an OSC sender", .Show, 10_900)
     assert r.rows()[1].subject.starts_with("2 presses from an OSC sender were not carried out because the show had just changed")
-    r.note("a lighting desk", true, 11_800)
-    assert r.rows()[1].subject.starts_with("3 presses from several senders") && r.rows()[1].value == .Some(3)
-    r.note("a lighting desk", true, 12_800)
-    assert r.rows()[1].subject.starts_with("a press from a lighting desk") && r.rows()[0].value == .Some(4)
+    r.note("a lighting desk", .Queue, 11_800, 2)
+    assert r.rows()[1].subject == "4 presses from several senders were not carried out because the show had just changed or another press was still waiting; look and press again"
+    assert r.rows()[1].value == .Some(4)
+    r.note("a lighting desk", .Preview, 12_800)
+    assert r.rows()[1].subject.starts_with("a press from a lighting desk") && r.rows()[0].value == .Some(5)
     r.age(72_799)
     assert r.rows().len() == 2
     r.age(72_800)
-    assert r.rows().len() == 1 && r.rows()[0].value == .Some(4)
+    assert r.rows().len() == 1 && r.rows()[0].value == .Some(5)
 }

@@ -1,64 +1,94 @@
 namespace freemix.control
 
 // What a shortcut depends on. One that is pressed just before an automatic cue step is carried out after that step, and
-// the operator has not seen what the step left. There is no default arm here: a new kind of step or shortcut does not
-// compile until somebody has decided this for it. If in doubt it is `Follows`.
+// the operator has not seen what the step left. It is refused if the step changed something that it depends on.
+// There is no default arm here: a new kind of step, shortcut or target does not compile until somebody has decided this for it.
 
-@derive(Copy, Eq, Show)
-pub enum PressClass {
-    /// It names what it changes and what to, so it does the same on every Preview and on every picture.
-    Named
-    /// Ends what this list has still to do: its wait, its armed GO and what is held of the two. Nothing else.
-    Stops { list: u64 }
-    /// What it does depends on where this list stands.
-    Moves { list: u64 }
-    /// Puts a picture on air. The operator decided on it by looking at Preview.
-    Takes
-    /// Relative, for whatever is on air then, or not known before it runs.
-    Follows
+/// All of it has to be as the operator saw it. Nothing set: the press names what it changes and what to, and does the
+/// same on every show.
+@derive(Eq, Show)
+pub struct PressNeeds {
+    /// Refused after any step: it can read the whole show, or it is not known what it does.
+    pub all: bool = false
+    pub preview: bool = false
+    pub program: bool = false
+    /// Where these cue lists stand.
+    pub lists: Vec<u64> = []
+    /// Where the media lists of these inputs stand.
+    pub clips: Vec<freemix.model.InputTarget> = []
 }
 
-pub fn press_class(action: freemix.model.ShortcutAction) -> PressClass {
+pub fn press_needs(action: freemix.model.ShortcutAction) -> PressNeeds {
     match action {
-        .Script { .. } => .Follows,
+        .Script { .. } => PressNeeds { all: true },
         .Cue { list, operation } => match operation {
-            .Stop => .Stops { list },
-            .Go { .. } | .Back | .Skip | .Reset => .Moves { list },
+            // They put nothing on air, and the list is to end wherever it stands.
+            .Stop | .Reset => PressNeeds {},
+            .Go { .. } => go_needs(list),
+            .Back | .Skip => PressNeeds { lists: [list] },
         },
         .Actions { actions } => {
-            let out = PressClass.Named
+            let out = PressNeeds {}
             for step in actions {
-                let class = step_class(step)
-                if class == .Follows { return .Follows }
-                if class != .Named { out = class }
+                let more = step_needs(step)
+                out.all = out.all || more.all
+                out.preview = out.preview || more.preview
+                out.program = out.program || more.program
+                for list in more.lists { out.lists.push(list) }
+                for clip in more.clips { out.clips.push(clip) }
             }
             out
         },
     }
 }
 
-priv fn step_class(action: freemix.model.CueAction) -> PressClass {
+/// The same for a command of the cue desk.
+priv fn desk_needs(operation: freemix.protocol.CueDeskCommand) -> PressNeeds {
+    match operation {
+        .Stop { .. } | .Reset { .. } => PressNeeds {},
+        .Go { list, .. } | .Arm { list, .. } => go_needs(list),
+        .Standby { list, .. } | .Back { list } | .Skip { list } | .Confirm { list } | .Hold { list } => PressNeeds { lists: [list] },
+    }
+}
+
+/// The cue on standby can be another one, and whatever it does was decided by looking at the mixer.
+priv fn go_needs(list: u64) -> PressNeeds { PressNeeds { preview: true, program: true, lists: [list] } }
+
+priv fn step_needs(action: freemix.model.CueAction) -> PressNeeds {
     match action {
-        .Take { .. } | .Cut | .Fade { .. } => .Takes,
-        // They can hold any other step, or run it later.
-        .Script { .. } | .Cue { .. } | .Wait { .. } | .Delay { .. } => .Follows,
-        // Whatever is on that channel then. The step can have put another title there.
-        .OverlayOff { .. } => .Follows,
-        // To black is the same from every picture. Back from it shows the one that is there.
-        .FadeToBlack { active, .. } => if active { .Named } else { .Follows },
-        .Stream { .. } | .Visual { .. } => .Named,
+        // It takes the one and puts the other in its place.
+        .Cut => PressNeeds { preview: true, program: true },
+        .Script { .. } | .Wait { .. } | .Delay { .. } => PressNeeds { all: true },
+        .Cue { list, .. } => go_needs(list),
+        // Black is black. The way back from it shows Program.
+        .FadeToBlack { active, .. } => PressNeeds { program: !active },
+        // A stream, a channel, and one control of the named effect on a layer of a scene, with its value.
+        .Stream { .. } | .OverlayOff { .. } | .Visual { .. } => PressNeeds {},
         .Media { input, operation } => match operation {
-            .Play | .Pause | .Stop => target_class(input),
-            // Of the item that a list is at.
-            .Restart | .Next | .Previous | .Seek { .. } => .Follows,
+            .Next | .Previous => PressNeeds { clips: [input], ..target_needs(input) },
+            .Play | .Pause | .Stop | .Restart | .Seek { .. } => target_needs(input),
         },
-        .TitleNumber { input, update, .. } => match update { .Set { .. } => target_class(input), .Delta { .. } => .Follows },
-        .TitleOn { input } | .TitleOff { input } | .TitleText { input, .. } | .Page { input, .. } | .Overlay { input, .. }
-        | .AudioMute { input, .. } | .AudioGain { input, .. } | .Preview { input } => target_class(input),
+        // A take names its own picture, and one point more is right at every score.
+        .Take { input } | .Fade { input, .. } | .Preview { input } | .TitleOn { input } | .TitleOff { input } | .TitleText { input, .. }
+        | .TitleNumber { input, .. } | .Page { input, .. } | .Overlay { input, .. } | .AudioMute { input, .. } | .AudioGain { input, .. } =>
+            target_needs(input),
     }
 }
 
 /// The selected input comes with the press.
-priv fn target_class(target: freemix.model.InputTarget) -> PressClass {
-    match target { .Fixed { .. } | .Selected => .Named, .Preview => .Takes, .Program => .Follows }
+priv fn target_needs(target: freemix.model.InputTarget) -> PressNeeds {
+    match target {
+        .Fixed { .. } | .Selected => PressNeeds {},
+        .Preview => PressNeeds { preview: true },
+        .Program => PressNeeds { program: true },
+    }
+}
+
+/// Whether the step changes Program or Preview of a mix, now or later.
+priv fn step_moves_mix(action: freemix.model.CueAction) -> bool {
+    match action {
+        .Take { .. } | .Cut | .Fade { .. } | .Preview { .. } | .Script { .. } | .Cue { .. } | .Wait { .. } | .Delay { .. } => true,
+        .TitleOn { .. } | .TitleOff { .. } | .TitleText { .. } | .TitleNumber { .. } | .Media { .. } | .Page { .. } | .Stream { .. } | .Overlay { .. }
+        | .OverlayOff { .. } | .AudioMute { .. } | .AudioGain { .. } | .Visual { .. } | .FadeToBlack { .. } => false,
+    }
 }

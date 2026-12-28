@@ -161,6 +161,10 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         state.with { core => surface_view(core, media, targets) }
     }
     fn surface_counts(counts: Option<SurfaceCounts>) { media.with { mut live => live.surface = counts } }
+    fn presses_lost(count: u64) {
+        let now_ms = state.with { core => core.now_ms }
+        media.with { mut live => live.refused.note("a lighting desk", .Queue, now_ms, count) }
+    }
 
     fn camera_of(input: u64) -> Option<(u64, Option<freemix.protocol.WireCameraPlace>)> {
         state.with { core => surface_camera_of(core, input) }
