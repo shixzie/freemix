@@ -369,9 +369,8 @@ priv fn surface_lamp_echo(mut button: SurfaceButtonState, pressed: bool, since_m
     true
 }
 
-/// Queues the event if it is an operator's. Decided for each event, because
-/// merging a motor's report into an operator's move would hide the difference.
-priv fn surface_event(mut d: SurfaceDesk, device: u64, event: ControlEvent, since_ms: u64, now_ms: u64) {
+/// Takes the event if it is a T-bar fader's. Such a fader does nothing else.
+priv fn surface_bar_event(mut d: SurfaceDesk, device: u64, event: ControlEvent, now_ms: u64) -> bool {
     for i in 0..d.layout.bars.len() {
         if d.layout.bars[i].device != device || d.layout.bars[i].control != event.control { continue }
         if event.value is .Absolute { raw, .. } {
@@ -379,8 +378,14 @@ priv fn surface_event(mut d: SurfaceDesk, device: u64, event: ControlEvent, sinc
             let top = surface_top(d.layout.bars[i].control)
             surface_bar_heard(mut d.bars[i], raw, top, now_ms)
         }
-        return
+        return true
     }
+    false
+}
+
+/// Queues the event if it is an operator's. Decided for each event, because
+/// merging a motor's report into an operator's move would hide the difference.
+priv fn surface_event(mut d: SurfaceDesk, device: u64, event: ControlEvent, since_ms: u64, now_ms: u64) {
     let wanted = false
     for i in 0..d.layout.faders.len() {
         let row = d.layout.faders[i]
@@ -446,7 +451,7 @@ pub fn SurfaceDesk.receive_since(mut d: SurfaceDesk, device: u64, generation: u6
     }
     for item in d.devices[device].parser.feed(bytes) {
         let .Ok(message) = item else { continue }
-        if d.devices[device].decoder.decode(message) is .Some(event) { surface_event(mut d, device, event, since_ms, now_ms) }
+        if d.devices[device].decoder.decode(message) is .Some(event) && !surface_bar_event(mut d, device, event, now_ms) { surface_event(mut d, device, event, since_ms, now_ms) }
     }
     true
 }
