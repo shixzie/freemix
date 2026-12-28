@@ -611,6 +611,18 @@ pub fn ImageReel.slides(r: ImageReel, offset: u64, limit: u64) -> Vec<ImageLabel
     catalogue_page(r.catalogue, offset, limit, r.thumbnails())
 }
 
+/// The file of a slide, by its place in the list.
+pub fn ImageReel.slide_file(r: ImageReel, slide: u64) -> Option<str> {
+    if slide < r.catalogue.slides.len() { .Some(r.catalogue.files[r.catalogue.slides[slide]].clone()) } else { .None }
+}
+
+/// Where `file` is in the list: at `near` if it is there, else its first place.
+pub fn ImageReel.slide_of(r: ImageReel, file: str, near: u64) -> Option<u64> {
+    if r.slide_file(near) == .Some(file.clone()) { return .Some(near) }
+    for slide in 0..r.catalogue.slides.len() { if r.catalogue.files[r.catalogue.slides[slide]] == file { return .Some(slide) } }
+    .None
+}
+
 /// The most decoded data the reel and its jobs' replies can hold. A running job needs its
 /// encoded file and the full-size picture besides.
 pub fn ImageReel.reserved_bytes(r: ImageReel) -> u64 {

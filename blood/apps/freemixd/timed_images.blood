@@ -127,18 +127,23 @@ priv fn edit_timed_image(mut timed: TimedImages, row: freemix.model.Input, old: 
     false
 }
 
-/// Hands the reel of `old` to the input's present settings, on the page it shows. None when this is
-/// not such an edit, or the settings cannot be used: retire and register then.
+/// Hands the reel of `old` to the input's present settings. The page on air stays, wherever the new list has
+/// its file; if the file is gone, as in a presentation drawn anew, the page now at its place comes. None when
+/// this is not such an edit, or the settings cannot be used: retire and register then.
 priv fn keep_edited_reel(mut timed: TimedImages, show: freemix.engine.ShowState, project: freemix.model.Project, old: InputTicket)
     -> Option<InputTicket> {
     let .Some(i) = show.input_index(old.input) else { return .None }
     if show.inputs[i].lifecycle.closed { return .None }
     let .Some(row) = project.input(old.input) else { return .None }
     if !(row.kind is .Slideshow { .. }) { return .None }
+    let .Some(k) = page_reel(timed, old.input) else { return .None }
     let .Some(before) = page_position(timed, old.input) else { return .None }
+    let file = timed.inputs[k].reel.slide_file(before.page.to_u64())
     let ticket = input_ticket(show.inputs[i])
     if !(edit_timed_image(mut timed, row, old, ticket) catch { _ => false }) { return .None }
-    let _ = turn_page(mut timed, old.input, .Goto(before.page))
+    let page = before.page
+    if file is .Some(name) && timed.inputs[k].reel.slide_of(name, page.to_u64()) is .Some(at) { page = at.to_u32() }
+    let _ = turn_page(mut timed, old.input, .Goto(page))
     .Some(ticket)
 }
 
