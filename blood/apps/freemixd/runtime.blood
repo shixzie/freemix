@@ -776,6 +776,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     }
 
     fn tick(frame: u64, now_ms: u64) -> DaemonTickSummary {
+        note_peers(state, desk)
         state.with { mut core =>
             follow_admissions(media, mut core, now_ms)
             update_inputs(media, mut core)

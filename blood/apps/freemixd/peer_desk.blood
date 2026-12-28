@@ -130,7 +130,9 @@ priv fn submit_scoped_peer(state: std.sync.Mutex<freemix.control.ControlCore>, m
             fail freemix.ingress.AuthorityError.Busy
         }
         let call = PeerCall { caller, command: cmd.clone(), scoped, lut: lut.clone(), importing, beat, zones: read_clock_zones(caller, cmd) }
-        if d.waiting.is_empty() || kept {
+        // A list that has the next turn takes it in the next frame.
+        let free = d.waiting.is_empty() && (state.with { core => core.list_comes_after().is_none() })
+        if free || kept {
             let done = try run_peer(state, media, mut call)
             if !(done is .Err(.Pending)) { return done? }
         }
@@ -229,14 +231,33 @@ priv fn goes_with_others(call: PeerCall) -> bool {
         | .MultiviewSet { .. } | .AudioRoute { .. } | .TakeInput { .. }
 }
 
+/// For the lists, before each frame.
+priv fn note_peers(state: std.sync.Mutex<freemix.control.ControlCore>, desk: std.sync.Mutex<PeerDesk>) {
+    let queue = desk.with { d =>
+        freemix.control.CommandQueue { ended: d.ended, taken: d.ended + d.waiting.len(), tied: !d.waiting.is_empty() && d.waiting[0].behind.is_some() }
+    }
+    state.with { mut core => core.note_commands(queue) }
+}
+
+/// How many of those that wait go before a list that asked for the journal. All of them, if none did. Whoever follows one of them goes with it.
+priv fn PeerDesk.ahead(desk: PeerDesk, state: std.sync.Mutex<freemix.control.ControlCore>) -> u64 {
+    let count = desk.waiting.len()
+    let first = state.with { core => core.list_comes_after() }
+    let .Some(after) = first else { return count }
+    let ahead = std.num.min(count, after.saturating_sub(desk.ended))
+    while ahead < count && desk.waiting[ahead].behind.is_some() { ahead += 1 }
+    ahead
+}
+
 /// Gives the writer the first few that wait, prepared one on the other. The first that cannot be told now what becomes
 /// of it, as one that would be refused, stays where it is with all after it, for the show as it will be.
 priv fn send_together(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>, mut d: PeerDesk)
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, DiscFeeds, freemix.ptz.PtzDesk } {
-    if d.waiting.len() < 2 || !goes_with_others(d.waiting[0]) || !goes_with_others(d.waiting[1]) { return }
+    let count = std.num.min(d.ahead(state), PEER_TOGETHER)
+    if count < 2 || !goes_with_others(d.waiting[0]) || !goes_with_others(d.waiting[1]) { return }
     // What it already knows has its answer.
     if !(state.with { mut core => !core.knows(d.waiting[0].scoped.idempotency_key) && core.begin_together() }) { return }
-    for i in 0..std.num.min(d.waiting.len(), PEER_TOGETHER) {
+    for i in 0..count {
         let call = d.waiting[i].clone()
         if !goes_with_others(call) { break }
         let planned = try run_peer(state, media, mut call, true)
@@ -250,15 +271,15 @@ priv fn send_together(state: std.sync.Mutex<freemix.control.ControlCore>, media:
 /// Takes over what the disk has finished, then goes on with those that waited for it.
 priv fn turn_peers(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>, desk: std.sync.Mutex<PeerDesk>, wait_ns: i64)
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, DiscFeeds, freemix.ptz.PtzDesk } {
-    let waiting = desk.with { d => !d.waiting.is_empty() }
     state.with { mut core =>
-        core.note_commands(waiting)
+        // Whoever waits to the end holds the show's thread, and a list would never have its turn.
+        if wait_ns == std.i64.MAX { core.drop_list_turns() }
         core.land_journal(wait_ns)
     }
     // An order for the recorders, replay or guests was waiting as well. It goes first, once.
     if (state.with { mut core => core.take_decision_turn() }) { return }
     desk.with { mut d =>
-        while !d.waiting.is_empty() {
+        while d.ahead(state) > 0 {
             send_together(state, media, mut d)
             // Its authority already has the draft. Polling a slow writer
             // must not clone the payload or re-enter the authority.
@@ -285,7 +306,6 @@ priv fn turn_peers(state: std.sync.Mutex<freemix.control.ControlCore>, media: st
                 d.answers.push(move answer)
             }
         }
-        state.with { mut core => core.note_commands(false) }
     }
 }
 

@@ -2,7 +2,8 @@ namespace freemixd_main
 
 // The change of item that a list makes by itself, beside the trigger rules that
 // fire just before it. The reader is scripted: the first item is as long as the
-// test says, and the ones after it do not end.
+// test says, and the ones after it do not end. The disk's writer sleeps until it has a job, so each test looks first
+// whether a write is under way: it fails then where it would stand for good.
 
 priv const LCT_FIRST: u64 = 100
 
@@ -95,12 +96,12 @@ test "list change: an item that ends while the disk writes a rule's action chang
             // The action went to the disk on the frame on which the item ended.
             assert core.append_under_way() && core.revision() == 0 && lct_item(core) == 4
             assert lct_frame(mut core, media, 7) == 0 && core.revision() == 0
-            assert disk.turn()
+            assert core.append_under_way() && disk.turn()
             assert lct_frame(mut core, media, 8) == 0
             assert core.revision() == 1 && core.show().current_program() == .Some(p.inputs[2].id)
             // The journal was free, so the change of item is on its way.
             assert core.append_under_way() && lct_item(core) == 4
-            assert disk.turn()
+            assert core.append_under_way() && disk.turn()
             assert lct_frame(mut core, media, 9) == 0
             assert core.revision() == 2 && lct_item(core) == 7
             assert !(media.with { live => live.feeds[0].status.advance_fault })
@@ -125,9 +126,9 @@ test "list change: a rule's Next that waits for the disk beside the list's own c
             // An operator's command is first, so both the rule and the list have to wait.
             assert (try freemix.control.control_submit_at(mut core, bun_operator(), bun_command("cut", "cut", .Cut), 170)) is .Err(.Pending)
             assert lct_frame(mut core, media, 6) == 0 && lct_item(core) == 4
-            assert disk.turn()
+            assert core.append_under_way() && disk.turn()
             assert lct_frame(mut core, media, 7) == 0 && core.revision() == 1 && lct_item(core) == 4
-            assert disk.turn()
+            assert core.append_under_way() && disk.turn()
             assert lct_frame(mut core, media, 8) == 0 && core.revision() == 2 && lct_item(core) == 7
             for frame in 9..=50 { assert lct_frame(mut core, media, frame) == 0 }
             assert core.revision() == 2 && lct_item(core) == 7 && !core.append_under_way()
@@ -168,7 +169,7 @@ test "list change: a Next on the frame of the hand-over that the disk holds does
             for frame in 1..=32 { assert lct_frame(mut core, media, frame) == 0 }
             // The list's own change has been with the disk since frame 30, and the rule waits behind it.
             assert core.append_under_way() && core.revision() == 0 && lct_item(core) == 4
-            assert disk.turn()
+            assert core.append_under_way() && disk.turn()
             for frame in 33..=60 {
                 assert lct_frame(mut core, media, frame) == 0
                 assert core.revision() == 1 && lct_item(core) == 7 && !core.append_under_way()
@@ -176,6 +177,13 @@ test "list change: a Next on the frame of the hand-over that the disk holds does
             freemix.persistence.JournalLane.close()
         } }
     }
+}
+
+/// The queue as the daemon tells it, then the frame.
+priv fn lct_next(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>, desk: std.sync.Mutex<PeerDesk>, frame: u64) -> u64
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, freemix.live_source.Sources } {
+    note_peers(state, desk)
+    state.with { mut core => lct_frame(mut core, media, frame) }
 }
 
 /// An operator's command that waits for the disk.
@@ -201,7 +209,7 @@ test "list change: a Pause that waited for the disk stops this item, and the lis
             defer { let _ = std.sync.Mutex.into_inner(move desk) }
             let disk = freemix.persistence.JournalWriter.new()
             freemix.persistence.JournalLane.begin()
-            for frame in 1..=5 { state.with { mut core => assert lct_frame(mut core, media, frame) == 0 } }
+            for frame in 1..=5 { assert lct_next(state, media, desk, frame) == 0 }
             desk.with { mut d =>
                 d.waiting.push(lct_first())
                 d.waiting.push(lct_waiting("pause", .Media { input: freemix.protocol.WireInputId { value: p.inputs[0].id.value }, operation: .Pause }))
@@ -209,24 +217,24 @@ test "list change: a Pause that waited for the disk stops this item, and the lis
             // The item ends on frame 6.
             for frame in 6..=8 {
                 turn_peers(state, media, desk, 0)
-                state.with { mut core =>
-                    assert lct_frame(mut core, media, frame) == 0
+                assert lct_next(state, media, desk, frame) == 0
+                state.with { core =>
                     assert core.append_under_way() && core.revision() == 0 && lct_item(core) == 4
                 }
             }
             // The disk is done just after the commands had their turn, so the journal is free for the list.
             turn_peers(state, media, desk, 0)
-            assert disk.turn()
-            state.with { mut core =>
-                assert lct_frame(mut core, media, 9) == 0
+            assert ltt_writes(state) && disk.turn()
+            assert lct_next(state, media, desk, 9) == 0
+            state.with { core =>
                 assert core.revision() == 1 && !core.append_under_way() && lct_item(core) == 4
             }
             turn_peers(state, media, desk, 0)
-            assert disk.turn()
+            assert ltt_writes(state) && disk.turn()
             for frame in 10..=60 {
                 turn_peers(state, media, desk, 0)
-                state.with { mut core =>
-                    assert lct_frame(mut core, media, frame) == 0
+                assert lct_next(state, media, desk, frame) == 0
+                state.with { core =>
                     assert core.revision() == 2 && lct_item(core) == 4 && !core.show().media_lists[0].playing && !core.append_under_way()
                 }
             }
@@ -249,32 +257,35 @@ test "list change: a Cut that waited for the disk goes on air before the list's 
             defer { let _ = std.sync.Mutex.into_inner(move desk) }
             let disk = freemix.persistence.JournalWriter.new()
             freemix.persistence.JournalLane.begin()
-            for frame in 1..=5 { state.with { mut core => assert lct_frame(mut core, media, frame) == 0 } }
+            for frame in 1..=5 { assert lct_next(state, media, desk, frame) == 0 }
             desk.with { mut d =>
                 d.waiting.push(lct_first())
                 d.waiting.push(lct_waiting("cut", .Cut))
             }
             turn_peers(state, media, desk, 0)
-            state.with { mut core => assert lct_frame(mut core, media, 6) == 0 && core.revision() == 0 && lct_item(core) == 4 }
-            // Between two frames the commands have a turn as well.
-            assert disk.turn()
+            assert lct_next(state, media, desk, 6) == 0
+            state.with { core => assert core.revision() == 0 && lct_item(core) == 4 }
+            // The commands have one turn before the next frame, and the Cut takes the free journal in it.
+            assert ltt_writes(state) && disk.turn()
             turn_peers(state, media, desk, 0)
-            turn_peers(state, media, desk, 0)
-            let next = state.with { mut core =>
-                assert lct_frame(mut core, media, 7) == 0 && core.revision() == 1 && lct_item(core) == 4 && core.append_under_way()
+            assert lct_next(state, media, desk, 7) == 0
+            let next = state.with { core =>
+                assert core.revision() == 1 && lct_item(core) == 4 && core.append_under_way()
                 assert core.show().current_program() == .Some(p.inputs[2].id)
                 core.show().current_preview()
             }
-            assert next.is_some() && next != .Some(p.inputs[2].id) && disk.turn()
+            assert next.is_some() && next != .Some(p.inputs[2].id) && ltt_writes(state) && disk.turn()
             turn_peers(state, media, desk, 0)
-            state.with { mut core =>
-                assert core.revision() == 2 && core.show().current_program() == next && lct_item(core) == 4
-                assert lct_frame(mut core, media, 8) == 0 && core.append_under_way() && lct_item(core) == 4
+            state.with { core => assert core.revision() == 2 && core.show().current_program() == next && lct_item(core) == 4 }
+            assert lct_next(state, media, desk, 8) == 0
+            state.with { core =>
+                assert core.append_under_way() && lct_item(core) == 4
             }
-            assert disk.turn()
+            assert ltt_writes(state) && disk.turn()
             for frame in 9..=40 {
                 turn_peers(state, media, desk, 0)
-                state.with { mut core => assert lct_frame(mut core, media, frame) == 0 && core.revision() == 3 && lct_item(core) == 7 }
+                assert lct_next(state, media, desk, frame) == 0
+                state.with { core => assert core.revision() == 3 && lct_item(core) == 7 }
             }
             freemix.persistence.JournalLane.close()
         } }
