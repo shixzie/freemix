@@ -136,9 +136,10 @@ priv fn record_frame(mut w: Worker, f: ReplayInput) -> CaptureNote
         if freemix.replay.SourceTimeline.latest(w.store.timeline, f.camera) is .Some(last) {
             if at_ns <= last.synchronized_at_ns { refuse("invalid_value", "camera ${f.camera.value}: time did not advance")? }
         }
+        // Also when there is no room for the picture, or the next one that fits would seem to go on from the last.
+        note_sequence(mut w, f)?
         // Heads and marks of a new segment included.
         if !frame_fits(mut w, frame_bytes(f) + 256) { return .Full }
-        note_sequence(mut w, f)?
         reserve_ahead(mut w, at_ns)
         reserve_edge(mut w.edge, at_ns)?
         let got = try {

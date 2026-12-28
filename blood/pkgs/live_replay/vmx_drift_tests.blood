@@ -1,0 +1,33 @@
+namespace freemix.live_replay
+
+priv fn vmx_offer(tick: u64, at_ns: u64, sequence: u64) -> ReplayInput
+    fails { freemix.network.OmtError, freemix.network.OmtPeerFault } {
+    let packet = vmx_test_pair(tick)?
+    ReplayInput {
+        camera: cam(1), at_ns, duration_ns: packet.duration_ns(), width: 16, height: 16, source_sequence: sequence,
+        source_frame: tick, rgba: [], audio: [], vmx: .Some(move packet),
+    }
+}
+
+test "vmx replay: a camera that reconnected while storage was low records again when there is room" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks } { provide { FileVolume } {
+        std.sys.Fs.write_atomic("/free", b"100000000")?
+        std.sys.Fs.write_atomic("/free-out", b"100000000")?
+        let c = vmx_test_config()
+        c.minimum_free_bytes = 1_000
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            assert record_frame(mut w, vmx_offer(7, 0, 0)?) == .Stored
+            assert record_frame(mut w, vmx_offer(1_000_007, 100_000_000, 1)?) == .Stored
+            std.sys.Fs.write_atomic("/free", b"0")?
+            measure_store(mut w)
+            // A new connection with another anchor.
+            for n in 0u64..3 {
+                assert record_frame(mut w, vmx_offer(50_000_000 + n * 1_000_000, 300_000_000 + n * 100_000_000, n)?) == .Full
+            }
+            std.sys.Fs.write_atomic("/free", b"100000000")?
+            assert record_frame(mut w, vmx_offer(53_000_000, 600_000_000, 3)?) == .Stored
+            assert record_frame(mut w, vmx_offer(54_000_000, 700_000_000, 4)?) == .Stored
+        }
+    } }
+}
