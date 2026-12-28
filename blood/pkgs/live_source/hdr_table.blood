@@ -1,8 +1,15 @@
 namespace freemix.live_source
 
 // The tables of `hdr.blood`, one for each kind of HDR that a show has met. FFmpeg makes one in a process of its own,
-// in about a second of processor time, and writes it to a private folder; the sources that need it wait for that, and
-// the show does not. Every later clip and stream finds it there, and reads it in a few milliseconds.
+// in one to two seconds of processor time, and writes it to a private folder; the sources that need it wait for that,
+// and the show does not. Every later clip and stream finds it there, and reads it in a few milliseconds.
+//
+// A wrong table would mean wrong colours on air, and nobody would be told. So:
+// - a table is made anew by each daemon, and none is ever taken over from an earlier one or from anybody else;
+// - its folder is made for it, with a name that did not exist, and only this user may enter it;
+// - it counts only if FFmpeg ended without a fault, and if places all over it hold what a linear show makes of the same
+//   signal (`table_checked`);
+// - before each use the folder and the file still have to be the ones that were checked (`table_sound`).
 
 /// Longer than this is not waited for.
 priv const TABLE_NS: u64 = 20_000_000_000
@@ -19,13 +26,17 @@ priv enum TableStage {
 priv struct HdrTable {
     curve: freemix.types.TransferFunction
     primaries: freemix.types.ColorPrimaries
-    path: str
+    /// Made for this table alone. Empty if that failed.
+    folder: str = ""
+    /// The folder as it was made, and the file as it was checked.
+    home: Option<std.sys.Stat> = .None
+    stamp: Option<std.sys.Stat> = .None
     stage: TableStage
 }
 
+priv fn HdrTable.path(t: HdrTable) -> str { "${t.folder}/table.rgb" }
+
 priv struct HdrShelf {
-    /// Made with the first table, for this user alone.
-    folder: str = ""
     tables: Vec<HdrTable> = []
     made: u64 = 0
 }
@@ -48,27 +59,114 @@ priv fn table_args(signal: HdrSignal, path: str) -> Vec<str> {
         "-frames:v", "1", "-pix_fmt", HDR_PIXEL.clone(), "-f", "rawvideo", "file:${path}"]
 }
 
-priv fn table_whole(path: str) -> bool needs { std.sys.Fs } {
-    if (try std.sys.Fs.lstat(path)) is .Ok(st) { st.kind == .File && st.len == HDR_BYTES } else { false }
+/// One place of a table: where it stands in the file, and its red, green and blue in 16 bits.
+priv struct TableMark {
+    at: u64
+    rgb: [i64; 3]
 }
 
-/// Starts to make the table at `path`.
-priv fn make_table(mut shelf: HdrShelf, signal: HdrSignal, now: u64) -> TableStage
+/// Every 21st step along each colour, black and white and the pure colours among them.
+priv const MARK_STEPS: [u64; 4] = [0, 21, 42, 63]
+/// One code of 8 bits. FFmpeg's own rounding is a seventh of that.
+priv const MARK_ERROR: i64 = 257
+
+/// What has to stand at 64 places of the table for `signal`. This is the code that draws a linear show, and not the
+/// expression that FFmpeg got.
+priv fn table_marks(signal: HdrSignal) -> Vec<TableMark> {
+    let steps = HDR_LEVEL * HDR_LEVEL
+    let last = (steps - 1).to_f64()
+    let light: Vec<f32> = []
+    for b in MARK_STEPS { for g in MARK_STEPS { for r in MARK_STEPS {
+        light.push((r.to_f64() / last).to_f32())
+        light.push((g.to_f64() / last).to_f32())
+        light.push((b.to_f64() / last).to_f32())
+        light.push(1.0f32)
+    } } }
+    let source = freemix.types.ColorMetadata { primaries: signal.primaries, transfer: signal.curve, matrix: .Bt709, range: .Full }
+    freemix.color.FloatSignal.new(source, .Straight).decode_row(mut light)
+    let policy = freemix.color.ToneMapPolicy.HdrToSdr { source: signal.curve, source_peak_nits: HDR_PEAK.to_f32(), target_peak_nits: SDR_WHITE.to_f32() }
+    if (try freemix.color.tone_map_working_row(policy, mut light)).is_err() { return [] }
+    freemix.color.FloatSignal.new(freemix.color.float_grading_metadata(), .Straight).encode_row(mut light)
+    let out: Vec<TableMark> = []
+    let i: u64 = 0
+    for b in MARK_STEPS { for g in MARK_STEPS { for r in MARK_STEPS {
+        let rgb: [i64; 3] = [0, 0, 0]
+        for k in 0..3 { rgb[k] = (std.f64.clamp(light[i * 4 + k].to_f64(), 0.0, 1.0) * 65_535.0).round().to_i64() }
+        out.push(TableMark { at: (r + steps * (g + steps * b)) * 6, rgb })
+        i += 1
+    } } }
+    out
+}
+
+/// The file at `path` if it is a whole table for `signal`.
+priv fn table_checked(signal: HdrSignal, path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let .Ok(fd) = (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(st) = (try std.sys.Fs.lstat(path)) else { return .None }
+    if st.kind != .File || st.len != HDR_BYTES { return .None }
+    let marks = table_marks(signal)
+    if marks.is_empty() { return .None }
+    for mark in marks {
+        let into = std.bytes.Bytes.with_capacity(6)
+        if (try std.sys.Fs.read_at(fd, mark.at, 6, mut into)).is_err() { return .None }
+        let bytes = std.bytes.Bytes.into_vec(move into)
+        if bytes.len() != 6 { return .None }
+        for k in 0..3 {
+            let found = bytes[k * 2].to_i64() + bytes[k * 2 + 1].to_i64() * 256
+            if (found - mark.rgb[k]).abs() > MARK_ERROR { return .None }
+        }
+    }
+    .Some(st)
+}
+
+/// Whether the folder is still the one that was made, and nobody else may enter it.
+priv fn own_folder(t: HdrTable) -> bool needs { std.sys.Fs } {
+    let .Some(made) = t.home else { return false }
+    let .Ok(st) = (try std.sys.Fs.lstat(t.folder)) else { return false }
+    st.kind == .Dir && st.file_id() == made.file_id() && (st.mode & 0o077) == 0
+}
+
+/// Whether the table is still the one that was checked. Writing to a file, or putting another in its place, changes
+/// what is compared here.
+priv fn table_sound(t: HdrTable) -> bool needs { std.sys.Fs } {
+    let .Some(stamp) = t.stamp else { return false }
+    own_folder(t) && (try std.sys.Fs.lstat(t.path())) == .Ok(stamp)
+}
+
+/// The folder for temporary files, without links in its name. None if another user could put a folder of theirs in the
+/// place of one made there: that takes a folder on the way which everybody may write to and which, unlike `/tmp`, lets
+/// everybody rename what is not theirs.
+priv fn table_place() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Ok(real) = (try std.sys.Fs.resolve(std.sys.temp_dir())) else { return .None }
+    let at = "".clone()
+    for part in real.split("/") {
+        if part.is_empty() { continue }
+        at = "${at}/${part}"
+        let .Ok(st) = (try std.sys.Fs.lstat(at)) else { return .None }
+        if (st.mode & 0o002) != 0 && (st.mode & 0o1000) == 0 { return .None }
+    }
+    .Some(real)
+}
+
+/// Starts to make a table.
+priv fn make_table(mut shelf: HdrShelf, signal: HdrSignal, now: u64) -> HdrTable
     needs { freemix.process.Processes, std.sys.Env, std.sys.Fs } {
-    if shelf.folder.is_empty() || !(std.sys.Fs.exists(shelf.folder) catch { _ => false }) {
-        // The name need not be a secret: nobody else's folder is ever taken, because this fails if there is one.
-        let folder = "${std.sys.temp_dir()}/freemix-hdr-${now}-${shelf.made}"
-        shelf.made += 1
-        if (try std.sys.Fs.create_dir_mode(folder, 0o700)) is .Err(_) { return .Failed { again: now + TABLE_AGAIN_NS } }
-        shelf.folder = folder
-    }
-    match (try spawn("ffmpeg", table_args(signal, table_path(shelf, shelf.made)), false, false)) {
-        .Ok(child) => .Making { child, until: now + TABLE_NS },
-        .Err(_) => .Failed { again: now + TABLE_AGAIN_NS },
-    }
+    let t = HdrTable { curve: signal.curve, primaries: signal.primaries, stage: .Failed { again: now + TABLE_AGAIN_NS } }
+    let .Some(place) = table_place() else { return t }
+    shelf.made += 1
+    // The name need not be a secret: this fails if there is anything of that name.
+    let folder = "${place}/freemix-hdr-${now}-${shelf.made}"
+    if (try std.sys.Fs.create_dir_mode(folder, 0o700)) is .Err(_) { return t }
+    t.folder = folder
+    t.home = try std.sys.Fs.lstat(t.folder)
+    if (try spawn("ffmpeg", table_args(signal, t.path()), false, false)) is .Ok(child) { t.stage = .Making { child, until: now + TABLE_NS } }
+    t
 }
 
-priv fn table_path(shelf: HdrShelf, number: u64) -> str { "${shelf.folder}/${number}.rgb" }
+/// Takes the table and its folder away. A folder that is no longer ours stays as it is.
+priv fn drop_table(t: HdrTable) needs { std.sys.Fs } {
+    if own_folder(t) { let _ = try std.sys.Fs.remove_tree(t.folder) }
+}
 
 /// Looks after the tables that are being made. True when one is finished. `lacks` is set when FFmpeg has no filter
 /// for it.
@@ -77,16 +175,17 @@ priv fn tend_tables(mut shelf: HdrShelf, mut dead: Vec<u64>, now: u64, mut lacks
     let moved = false
     for i in 0..shelf.tables.len() {
         let .Making { child, until } = shelf.tables[i].stage else { continue }
-        let status = check_child(child) catch { _ => {
-            shelf.tables[i].stage = .Failed { again: now + TABLE_AGAIN_NS }
-            continue
-        } }
-        if !(status.phase is .Exited { .. }) && now < until { continue }
-        if status.phase is .Exited { .. } && table_whole(shelf.tables[i].path) { shelf.tables[i].stage = .Ready }
+        let phase: Option<freemix.process.ProcPhase> = .None
+        if (try check_child(child)) is .Ok(status) { phase = .Some(status.phase) }
+        if phase is .Some(p) && !(p is .Exited { .. }) && now < until { continue }
+        // A full disk leaves a short file and a fault, a stopped FFmpeg any part of one.
+        if phase == .Some(.Exited { exit: .Code { code: 0 } }) {
+            let signal = HdrSignal { curve: shelf.tables[i].curve, primaries: shelf.tables[i].primaries }
+            shelf.tables[i].stamp = table_checked(signal, shelf.tables[i].path())
+        } else if (try last_said(child)) is .Ok(said) && lacks_hdr_filter(said) { lacks = true }
+        if table_sound(shelf.tables[i]) { shelf.tables[i].stage = .Ready }
         else {
-            let said = last_said(child) catch { _ => "" }
-            if lacks_hdr_filter(said) { lacks = true }
-            let _ = try std.sys.Fs.remove(shelf.tables[i].path)
+            drop_table(shelf.tables[i])
             shelf.tables[i].stage = .Failed { again: now + TABLE_AGAIN_NS }
         }
         retire_child(child, mut dead)
@@ -95,7 +194,8 @@ priv fn tend_tables(mut shelf: HdrShelf, mut dead: Vec<u64>, now: u64, mut lacks
     moved
 }
 
-/// The file of the table for `signal`, an empty name if there is none to be had, or None while it is being made.
+/// The file of the table for `signal`, an empty name if there is none to be had, or None while it is being made. Those
+/// who ask meanwhile wait for the same one.
 priv fn find_table(mut shelf: HdrShelf, signal: HdrSignal, now: u64) -> Option<str>
     needs { freemix.process.Processes, std.sys.Env, std.sys.Fs } {
     for i in 0..shelf.tables.len() {
@@ -104,17 +204,16 @@ priv fn find_table(mut shelf: HdrShelf, signal: HdrSignal, now: u64) -> Option<s
             .Making { .. } => return .None,
             .Failed { again } => if now < again { return .Some("".clone()) },
             // Somebody may have tidied the folder for temporary files.
-            .Ready => if table_whole(shelf.tables[i].path) { return .Some(shelf.tables[i].path.clone()) },
+            .Ready => if table_sound(shelf.tables[i]) { return .Some(shelf.tables[i].path()) },
         }
+        drop_table(shelf.tables[i])
         let _ = shelf.tables.try_remove(i)
         break
     }
-    shelf.made += 1
-    let stage = make_table(mut shelf, signal, now)
-    let path = table_path(shelf, shelf.made)
-    shelf.tables.push(HdrTable { curve: signal.curve, primaries: signal.primaries, path, stage })
-    if stage is .Failed { .. } { return .Some("".clone()) }
-    .None
+    let t = make_table(mut shelf, signal, now)
+    let failed = t.stage is .Failed { .. }
+    shelf.tables.push(move t)
+    if failed { .Some("".clone()) } else { .None }
 }
 
 /// Answers a source that asked. True when it need not wait any longer.
@@ -129,8 +228,9 @@ priv fn answer_wish(mut shelf: HdrShelf, mut s: Source, now: u64) -> bool
 }
 
 priv fn clear_shelf(mut shelf: HdrShelf, mut dead: Vec<u64>) needs { freemix.process.Processes, std.sys.Fs } {
-    for table in shelf.tables { if table.stage is .Making { child, .. } { retire_child(child, mut dead) } }
+    for i in 0..shelf.tables.len() {
+        if shelf.tables[i].stage is .Making { child, .. } { retire_child(child, mut dead) }
+        drop_table(shelf.tables[i])
+    }
     shelf.tables = []
-    if !shelf.folder.is_empty() { let _ = try std.sys.Fs.remove_tree(shelf.folder) }
-    shelf.folder = "".clone()
 }

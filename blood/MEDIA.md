@@ -117,12 +117,32 @@ conversion, flat and pale; a show that had been corrected by hand for that is
 now too bright and too colorful, and needs its correction taken out. SDR is
 not touched.
 
-FFmpeg converts with a table of 64 steps for each of red, green and blue. The
-first input of each kind of HDR has it made, which takes one to two seconds of
-processor time in a process beside the show; the input appears that much
-later. The table is a file of 1.5 MB in a private folder under `TMPDIR`, which
-goes when the daemon ends. Saturated PQ colors are up to 5 codes of 255 off
-the exact curve, HLG up to 1.
+How exact this is. Greys, whites and skin are within 2 codes of 255 of what a
+linear show makes, and so are most colors: 95 of 100 colors taken at random
+are within 1.3 codes in PQ and 0.5 in HLG, and 99 of 100 within 4.1 and 2.3.
+Saturated colors at the edge of BT.709 are further off, because FFmpeg looks
+the color up in a table of 64 steps for each of red, green and blue, and the
+curve has a kink there. A saturated green in PQ comes out with 5 codes too
+little red. The worst found among 400,000 was 26 in PQ, a light cyan with too
+much red, and 13 in HLG. Use `--linear-video` where that matters: it has no
+table. The test `hdr match` holds these bounds for 12 colors of each kind,
+through the real FFmpeg and beside a linear show.
+
+The table is made once in each run of the daemon for each kind of HDR (PQ or
+HLG, and each set of primaries). That takes one to two seconds of processor
+time in a process beside the show, and the first input of that kind appears
+so much later. Inputs of the same kind that start meanwhile wait for the same
+table. All of them read `Preparing` until then. On a machine so busy that it
+takes more than 20 seconds they are shown without conversion, as
+`table_failed`.
+
+No table is kept for the next run, so that none has to be trusted that
+FreeMix has not just made and checked. It is a file of 1.5 MB in a folder of
+its own, `freemix-hdr-*` under `TMPDIR`, that only the daemon's user may
+enter. It counts only if FFmpeg ended without a fault and 64 places all over
+it hold what a linear show makes of the same signal. Before each use the
+folder and the file still have to be the same, unchanged; otherwise a new one
+is made. The folder goes when the daemon ends, but not if it is killed.
 
 Studio, the web pages and `freemix-cli remote ... input list` say `HDR,
 converted` beside such an input, or why it is not converted:
@@ -130,7 +150,7 @@ converted` beside such an input, or why it is not converted:
 | `hdr_reason` | What to do |
 |---|---|
 | `filter_missing` | Install a full FFmpeg. It needs the filters `nullsrc`, `geq`, `movie` and `haldclut` |
-| `table_failed` | Make room in the folder for temporary files. FreeMix tries again with the next input that needs it, or when this one is reopened |
+| `table_failed` | Make room in the folder for temporary files (`TMPDIR`, else `/tmp`), or have it at a place where not everybody may rename folders: a folder that all may write to needs the sticky bit, as `/tmp` has. Then reopen the input. A clip in a loop tries again by itself at its next pass |
 | `coding_unsupported` | Convert the file first. ICtCp and BT.2020 with constant luminance are not converted |
 
 These are shown as before and named nowhere: still pictures, BT.2020 without
