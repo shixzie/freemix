@@ -2023,6 +2023,22 @@ fn assign_grade_source(
     .Ok(())
 }
 
+fn remove_library_grade(mut show: ShowState, id: u64) -> Result<(), freemix.command.Rejection> {
+    let kept: Vec<freemix.model.ProjectGrade> = []
+    let found = false
+    for existing in show.grading.grades {
+        if existing.id == id { found = true } else { kept.push(existing.clone()) }
+    }
+    if !found {
+        return .Err(reject_not_found("grade", "unknown_grade", "grade ${id} does not exist"))
+    }
+    if grade_in_use(show, id) {
+        return .Err(reject_conflict("grade", "grade_in_use", "grade ${id} is used by the program, an input or a layer"))
+    }
+    show.grading.grades = kept
+    .Ok(())
+}
+
 fn apply_grade_edit(
     mut show: ShowState,
     target: GradeTarget,
@@ -2084,20 +2100,7 @@ fn apply_grade_edit(
             }
             show.grading.grades = kept
         }
-        .RemoveLibrary { id } => {
-            let kept: Vec<freemix.model.ProjectGrade> = []
-            let found = false
-            for existing in show.grading.grades {
-                if existing.id == id { found = true } else { kept.push(existing.clone()) }
-            }
-            if !found {
-                return .Err(reject_not_found("grade", "unknown_grade", "grade ${id} does not exist"))
-            }
-            if grade_in_use(show, id) {
-                return .Err(reject_conflict("grade", "grade_in_use", "grade ${id} is used by the program, an input or a layer"))
-            }
-            show.grading.grades = kept
-        }
+        .RemoveLibrary { id } => remove_library_grade(mut show, id)?,
         .AddLut { lut } => {
             if lut.id == 0 {
                 return .Err(reject_invalid("lut", "invalid_id", "LUT id must be nonzero"))
