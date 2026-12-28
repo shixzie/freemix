@@ -3,6 +3,9 @@ namespace freemix.live_replay
 // Guarded reel edits. Only the worker calls this, between taking the action from its queue and
 // changing the reel, so no other action can come in between. Nothing here reads a file.
 
+/// Two ways to say which clip is which. With the clips' IDs nothing has to be guessed, and that page sends them.
+priv const NAME_THE_CLIPS: str = "edit the reel on Studio's Highlights page, or give each clip its ID, which reel status shows (id=N at the end of the clip on the command line)"
+
 /// The reel to store for an edit made from `base`, or a refusal when `base` is not what `reels`
 /// holds now. The reel is compared as a status shows it.
 priv fn edited_reel(
@@ -56,7 +59,7 @@ priv fn keep_unseen(old: freemix.replay.ReelTimeline, edited: freemix.replay.Ree
     let next = edited.clone()
     next.sound = old.sound
     if old.fade_in_frames != 0 || old.fade_out_frames != 0 {
-        if old.frame_rate != edited.frame_rate { refuse("needs_editor", "the reel's fades were made for another frame rate; edit it in FreeMix")? }
+        if old.frame_rate != edited.frame_rate { refuse("needs_editor", "the reel's fades were made for another frame rate; change one clip at a time, or make a new reel")? }
         next.fade_in_frames = old.fade_in_frames
         next.fade_out_frames = old.fade_out_frames
     }
@@ -94,12 +97,12 @@ priv fn keep_unseen(old: freemix.replay.ReelTimeline, edited: freemix.replay.Ree
         let unsaid = after.any { a => !(said.get_cloned(a) ?? false) }
         for b in before {
             if unsaid && old.clips[b].program_audio != sound {
-                refuse("needs_editor", "clips of event ${clip.event_id.value} have different sound settings; edit them in FreeMix")?
+                refuse("needs_editor", "clips of event ${clip.event_id.value} have different sound settings; ${NAME_THE_CLIPS}")?
             }
         }
         // An unsaid clip has its sound on so far.
         if unsaid && !sound && after.len() > before.len() {
-            refuse("needs_editor", "it is unclear which clip of event ${clip.event_id.value} has its sound off; edit them in FreeMix")?
+            refuse("needs_editor", "it is unclear which clip of event ${clip.event_id.value} has its sound off; ${NAME_THE_CLIPS}")?
         }
         let single = before.len() == 1 && after.len() == 1
         for a in after {
@@ -154,6 +157,6 @@ priv fn repeated_trims(
         for row in now { if row == now[place] { count += 1 } }
         if count > alike { unclear = true }
     }
-    if unclear { refuse("needs_editor", "it is unclear which clip of event ${clip.event_id.value} has a trim finer than a frame; edit them in FreeMix")? }
+    if unclear { refuse("needs_editor", "it is unclear which clip of event ${clip.event_id.value} has a trim finer than a frame; ${NAME_THE_CLIPS}")? }
     trims
 }
