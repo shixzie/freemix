@@ -1,0 +1,24 @@
+namespace freemix.gateway
+
+test "web room: an open page learns of edited project guides and asks for their layer again" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "watch"), COOKIE)
+            let .Some(before) = rm_state(server, jar) else { assert false; return }
+            assert before.guides == "title"
+            let guides = freemix.protocol.ProjectGuides { action: true, custom: [freemix.protocol.ProjectGuideBox { x: 2_500, y: 0, width: 5_000, height: 10_000 }] }
+            let _ = freemix.api.submit_api_command(mix_caller(.Graphics), .SetProjectGuides { guides }, "guides-1", .None)?
+            std.sys.Clock.Test.advance(std.time.millis(ROOM_STATE_MS + 1))
+            let .Some(after) = rm_state(server, jar) else { assert false; return }
+            assert after.guides == "action box:25,0,50,100" && after.at > before.at
+            // The page is not written again for it, so its script has to act on the words.
+            assert after.shape == before.shape
+            let html = page_text(server, "/room", jar)
+            assert html.contains("background:var(--room-guides,") && html.contains("if(root.dataset.guides!==s.guides)")
+            assert html.contains("setProperty('--room-guides',\"url('/monitor/room-guides?at=\"+s.at+\"')\")")
+        } } }
+    }
+}

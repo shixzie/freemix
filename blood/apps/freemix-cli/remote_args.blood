@@ -383,6 +383,8 @@ pub fn remote_help() -> str {
     out.push("  freemix-cli remote <127.0.0.1:PORT> ${freemix.routing.ROUTE_USAGE}\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> ${freemix.routing.FADE_SETTINGS_USAGE}\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> ${freemix.routing.GUIDES_USAGE}\n")
+    out.push("  Guides set replaces all of them, also what another operator has just set. With --expect-revision N it is\n")
+    out.push("  refused if the show has changed since revision N of guides list.\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> ${freemix.routing.MIX_USAGE}\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> ${freemix.routing.EFFECT_USAGE}\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> ${freemix.routing.STINGER_USAGE}\n")

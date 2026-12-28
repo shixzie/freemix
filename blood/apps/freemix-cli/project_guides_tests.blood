@@ -46,5 +46,11 @@ test "agent guides: a selection is set and read in the same words, and an empty 
         for args in ["{}", "{'guides':'title'}", "{'guides':['titles']}", "{'guides':['title','title']}", "{'guides':[1]}", "{'guides':['box:0,0,0,1']}"] {
             assert aet_sent("outputs.setGuides", args).starts_with("invalid_argument")
         }
+        // Which one is wrong, and why.
+        assert aet_sent("outputs.setGuides", "{'guides':['title','4:3','title']}") == "invalid_argument guides[2]: each guide is named once."
+        assert aet_sent("outputs.setGuides", "{'guides':['titles']}") == "invalid_argument guides[0]: a guide is action, title, 4:3, 16:9, 9:16 or box:X,Y,WIDTH,HEIGHT."
+        assert aet_sent("outputs.setGuides", "{'guides':['title','box:60,0,50,10']}").starts_with("invalid_argument guides[1]: a box is X,Y,WIDTH,HEIGHT in percent, inside the picture")
+        let nine = "{'guides':['box:0,0,1,1','box:0,0,2,2','box:0,0,3,3','box:0,0,4,4','box:0,0,5,5','box:0,0,6,6','box:0,0,7,7','box:0,0,8,8','box:0,0,9,9']}"
+        assert aet_sent("outputs.setGuides", nine) == "invalid_argument guides[8]: a project has at most 8 guide boxes."
     }
 }

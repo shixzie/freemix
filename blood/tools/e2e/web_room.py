@@ -1,7 +1,7 @@
 """The control room in a real browser: pictures, switching, sound and outputs, each checked at the show itself."""
 import json, os, statistics, time
 from web_cdp import WORK, check, server, story, wait
-from web_guides import project_guides
+from web_guides import edited_guides, project_guides
 
 LIVE = "!!document.querySelector('#room[data-link=live]')"
 
@@ -52,6 +52,7 @@ def run(browser, held):
                    "const s=new Set();for(let i=0;i<d.length;i+=404)s.add(d[i]>>5<<6|d[i+1]>>5<<3|d[i+2]>>5);return s.size})()")
     check("the multiview shows real pictures", ink > 4, "%d colours, first after %.2f s" % (ink, first))
     project_guides(page, probe, room=True)
+    edited_guides(page, probe)
     was, start = pictures(page), time.monotonic()
     time.sleep(5)
     rate = (pictures(page) - was) / (time.monotonic() - start)

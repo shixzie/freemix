@@ -5672,7 +5672,9 @@ implementation). Each part adds its sentence here when it lands.
   has the same `project_guides`, and the layer of `GET /api/monitor/guides`
   names what it draws in `X-FreeMix-Guides`: `action`, `title`, `4:3`, `16:9`,
   `9:16` and `box:X,Y,WIDTH,HEIGHT` in percent with a space between, or `none`.
-  A client marks the layer as current only while the two agree.
+  A client marks the layer as current only while the two agree. The control room
+  page has the words in `guides` of `GET /room/state`, and asks for its layer
+  again when they change.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

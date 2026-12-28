@@ -359,6 +359,8 @@ function draw(s,again){
   state=s;
   const v=s.view;
   root.dataset.link='live';text($('link'),t('Live','En directo'));
+  // Another address for every edit, also for one that comes back to earlier guides.
+  if(root.dataset.guides!==s.guides){root.dataset.guides=s.guides;root.style.setProperty('--room-guides',"url('/monitor/room-guides?at="+s.at+"')");}
   text($('on-program'),name(v.program));text($('on-preview'),name(v.preview));
   for(const b of all('.tile')){
     const r=v.inputs.find(x=>x.id===Number(b.dataset.input));

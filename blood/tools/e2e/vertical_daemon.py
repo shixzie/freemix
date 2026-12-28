@@ -152,7 +152,7 @@ def live_guides(d):
     displays(d, marks=())
     need(not any(monitor(d, "guides")), "an empty selection still draws")
     for _ in range(2):
-        d.agent("history.undo", dict(edit=str(d.agent("show.get", {})["nextUndo"])), "edit")
+        d.agent("history.undo", dict(edit=str(d.agent("show.get", {})["nextUndo"])), "history")
     displays(d)
     operator(d)
 
