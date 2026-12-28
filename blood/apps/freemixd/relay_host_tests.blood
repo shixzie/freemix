@@ -273,12 +273,22 @@ test "relay return: the file names a node once and an output, and only its speak
         }
         assert loud > 0.1 && back == 0.0 && other > 0.1
         let .Some(status) = describe_relay(host) else { assert false; return }
-        assert heard > 0 && status.returns.len() == 1 && status.returns[0].hears && status.returns[0].fault.is_none() && status.returns[0].blocks > 10 && status.returns[0].dropped == 0
+        assert heard > 0 && status.returns.len() == 1 && status.returns[0].hears && status.returns[0].fault.is_none() && status.returns[0].blocks > 10 && status.returns[0].dropped == 0 && status.returns[0].underruns == .Some(0)
         assert !std.json.encode(status).contains("suite")
+        // The node says how often its speaker found too little.
+        node.speaker_short(3)
+        for _ in 0..110 {
+            now += 10_000_000
+            node.pump(now)
+            relay_poll(mut host, show.frame_rate, now)
+            feed_relay_returns(mut host, now)
+        }
+        assert describe_relay(host) is .Some(told) && told.returns[0].underruns == .Some(3)
         node.stop(now)
         relay_poll(mut host, show.frame_rate, now + 10_000_000)
         feed_relay_returns(mut host, now + 10_000_000)
-        assert describe_relay(host) is .Some(after) && !after.returns[0].hears
+        // Its last word stays.
+        assert describe_relay(host) is .Some(after) && !after.returns[0].hears && after.returns[0].underruns == .Some(3)
     } }
 }
 

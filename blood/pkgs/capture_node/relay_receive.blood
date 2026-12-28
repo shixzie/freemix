@@ -142,6 +142,7 @@ priv struct RelayPeer {
     /// It takes nothing, and a message to it was lost.
     choked: bool = false
     speaker: bool = false
+    speaker_short: Option<u64> = .None
     returns: u64 = 0
 }
 
@@ -577,7 +578,10 @@ priv fn relay_desk_control(mut d: RelayDesk, conn: u64, body: [u8], now_ns: u64)
         .Opened { stream, sound, coding } => relay_opened(mut d, conn, stream, sound, coding)?,
         .Closed { stream, reason } => relay_closed(mut d, conn, stream, reason, now_ns)?,
         .Speaker { on } => d.peers[p].speaker = on,
-        .Pong { id, node_ns } => relay_pong(mut d, conn, id, node_ns, now_ns)?,
+        .Pong { id, node_ns, speaker_short } => {
+            relay_pong(mut d, conn, id, node_ns, now_ns)?
+            if speaker_short.is_some() { d.peers[p].speaker_short = speaker_short }
+        }
     }
 }
 
@@ -587,6 +591,13 @@ priv fn relay_desk_control(mut d: RelayDesk, conn: u64, body: [u8], now_ns: u64)
 pub fn RelayDesk.has_speaker(d: RelayDesk, node_id: str) -> bool {
     for p in d.peers { if p.speaker && p.member is .Some(m) { if m.grant.node_id == node_id { return true } } }
     false
+}
+
+/// How often the speaker of this node found too little sound, as it says with
+/// each answer to a ping. `None` while it is away or has not said it.
+pub fn RelayDesk.speaker_short(d: RelayDesk, node_id: str) -> Option<u64> {
+    for p in d.peers { if p.member is .Some(m) { if m.grant.node_id == node_id { return p.speaker_short } } }
+    .None
 }
 
 /// Stereo at 48 kHz for the speaker of one node. It goes out with the next

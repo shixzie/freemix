@@ -76,6 +76,9 @@ pub struct RelayReturnStatus {
     pub blocks: u64 = 0
     /// Left out because the link was slow.
     pub dropped: u64 = 0
+    /// How often the speaker found too little sound since the node began, as
+    /// the node says once a second. Its last word, while it is away.
+    @std.Json(omit_empty: true) pub underruns: Option<u64> = .None
 }
 
 /// Holds no node, source, port, path or token.
@@ -627,6 +630,7 @@ priv fn feed_relay_returns(mut host: Option<RelayHost>, now_ns: u64) needs { fre
     let any = false
     for r in mut h.returns {
         r.status.hears = h.desk.has_speaker(r.grant.node_id)
+        if h.desk.speaker_short(r.grant.node_id) is .Some(n) { r.status.underruns = .Some(n) }
         let sound = std.mem.replace(mut r.mixed, [])
         if !r.status.hears || sound.is_empty() { continue }
         if h.desk.speak(r.grant.node_id, sound, now_ns) is .Queued { displaced } {

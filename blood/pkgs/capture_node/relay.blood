@@ -144,7 +144,9 @@ priv enum RelayToStudio {
     Offers { offers: Vec<RelayOffer> }
     Opened { stream: u64, sound: bool, coding: RelayCoding }
     Closed { stream: u64, reason: RelayStop }
-    Pong { id: u64, node_ns: u64 }
+    /// `speaker_short` is how often the node's speaker found too little sound
+    /// since the node began. A node without a speaker leaves it out.
+    Pong { id: u64, node_ns: u64, speaker_short: Option<u64> = .None }
     /// Only from a node that was started with a speaker, after the welcome.
     Speaker { on: bool }
 }

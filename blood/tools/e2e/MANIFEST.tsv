@@ -265,6 +265,9 @@ trigger_daemon.sh	freemixd,freemix-cli	-	900	IN-027	daemon	check	-
 talk_delay.sh	freemixd,freemix-cli,freemix-capture-node	chromium,pipewire,baresip	900	AU-008	audio	check	quiet,chromium
 telestrator_show.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	GX-007	web	check	chromium
 tls_daemon.sh	freemixd,freemix-cli	mediamtx	900	IN-015,OR-005	network-inputs	check	-
+talk_posts.sh	freemixd,freemix-cli	-	900	AU-004,AU-008	audio	check	quiet
+telestrator_show.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	-	web	check	chromium
+tls_daemon.sh	freemixd,freemix-cli	mediamtx	900	-	network-inputs	check	-
 uvc_kernel.sh	freemixd,freemix-cli,freemix-adapter-uvc	qemu-system-x86,socat,v4l-utils	900	IN-002	network-inputs	check	kernel
 ptz_keys.sh	freemixd,freemix-cli	-	900	IN-028,RC-004	surfaces	check	-
 ptz_keys_x11.sh	freemixd,freemix-cli,freemix-desktop	xvfb,xdotool	900	IN-028,RC-004	surfaces	check	desktop

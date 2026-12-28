@@ -1,0 +1,216 @@
+namespace freemixd_main
+
+// The producer's microphone from the exchange to the mixer's tick, with the
+// real desk and queue. `td_*` and `icd_*` come from the talkback and intercom
+// tests. No device, socket, process or file.
+
+priv struct MicBench {
+    d: TalkDesk
+    t: Talkback
+    now: u64 = 1_000
+    /// Where the next post begins, and the frames that the ticks took.
+    frame: u64 = 0
+    passed: u64 = 0
+}
+
+/// A lease that talks on intercom channel 3.
+priv fn mic_bench(rate: freemix.types.FrameRate) -> MicBench
+    fails { MediaError, freemix.guest.LobbyRefusal, freemix.daemon_arguments.ArgError } {
+    let t = new_talkback(rate)?
+    claim_talk(mut t, 9, .Admin)?
+    let d = new_talk_desk(7, 3, [], [])?
+    d.hold = TalkHold { held: true, session: 9, principal: 9, channels: [3u8], spare_ms: 1_000 }
+    MicBench { d: move d, t: move t }
+}
+
+/// One post of a steady level comes in; `skip` frames before it never do.
+priv fn mic_post(mut b: MicBench, frames: u64, skip: u64 = 0) -> Option<freemix.protocol.TalkDrop> {
+    b.frame += skip
+    mic_sound(mut b, Vec.filled(frames, 0.5f32))
+}
+
+priv fn mic_sound(mut b: MicBench, samples: Vec<f32>) -> Option<freemix.protocol.TalkDrop> {
+    let sound = freemix.protocol.TalkSound { first_frame: b.frame, pcm: freemix.protocol.TalkPcm.from_samples(samples) }
+    b.frame += samples.len()
+    let (key, now) = (b.d.key, b.now)
+    talk_take_mic(mut b.d, key, sound, now)
+}
+
+/// One tick of the show: what came moves on, and the mixer takes its block.
+priv fn mic_tick(mut b: MicBench, frames: u64) -> Vec<f32> {
+    talk_feed_mic(mut b.d, mut b.t)
+    let out: Vec<f32> = []
+    if b.t.seat.take() is .Some(seat) {
+        out = pull_talk_mic(mut seat, frames)
+        b.t.seat = .Some(move seat)
+    }
+    // Whole milliseconds, without losing the rest of each tick.
+    b.now += (b.passed + frames) / 48 - b.passed / 48
+    b.passed += frames
+    move out
+}
+
+priv fn mic_short(b: MicBench) -> u64 { if b.t.seat is .Some(seat) { seat.short } else { 0 } }
+
+priv fn mic_target(b: MicBench) -> u64 { if b.t.seat is .Some(seat) { seat.mic.config.target_fill_frames } else { 0 } }
+
+test "talk queue: posts of 40 and 60 ms play from the first one on, also when the clocks slip" {
+    // Ticks of 40 ms. Posts of 60 ms come in two ticks of three. A slip of the
+    // two clocks moves either by the step that the lengths have in common.
+    for (post, slip) in [(1_920u64, 1_920u64), (2_880, 960)] {
+        let b = mic_bench(freemix.types.FPS_25)?
+        let heard: Vec<f32> = []
+        for tick in 0..100u64 {
+            let made = (tick + 1) * 1_920
+            if tick >= 50 { made -= slip }
+            while b.frame + post <= made + (post - 1_920) { assert mic_post(mut b, post).is_none() }
+            for v in mic_tick(mut b, 1_920) { heard.push(v) }
+        }
+        // Silence of less than two ticks, a rise, and then no hole.
+        let first = heard.len()
+        for i in 0..heard.len() { if heard[i] > 0.0 && first == heard.len() { first = i } }
+        assert first >= 1_920 && first < 3_840
+        for i in first + TALK_FADE..heard.len() { assert std.f32.abs(heard[i] - 0.5) < 0.000_1 }
+        for i in first + 1..first + TALK_FADE { assert heard[i] - heard[i - 1] < 0.01 }
+        assert mic_short(b) == 0
+    }
+}
+
+test "talk queue: posts of 60 ms that come 10 ms late have no hole, and neither has a long talk" {
+    // Ticks of 800 frames. Every other post misses the tick it would have made.
+    let b = mic_bench(freemix.types.FPS_60)?
+    let heard: Vec<f32> = []
+    let came = 0u64
+    for tick in 0..1_200u64 {
+        while came * 2_880 + 480 * (came % 2) <= tick * 800 {
+            assert mic_post(mut b, 2_880).is_none()
+            came += 1
+        }
+        for v in mic_tick(mut b, 800) { heard.push(v) }
+    }
+    let first = heard.len()
+    for i in 0..heard.len() { if heard[i] > 0.0 && first == heard.len() { first = i } }
+    // A tick, 2 frames and 10 ms, and no more.
+    assert first >= 1_282 && first <= 1_284
+    for i in first + TALK_FADE..heard.len() { assert std.f32.abs(heard[i] - 0.5) < 0.000_1 }
+    assert mic_short(b) == 0
+}
+
+/// Sound in which every sample differs from its neighbours, so that a queue
+/// that reads a part of a frame beside another one gives other samples.
+priv fn mic_noise(from: u64, frames: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(frames)
+    for i in from..from + frames { out.push(((i * 48_271) % 65_521).to_f32() / 65_521.0 - 0.5) }
+    out
+}
+
+test "talk queue: posts of 20 ms give the very samples that the desk gave before, at every show rate" {
+    // Before, the desk gave the queue all that had come since the last tick as
+    // one block. `q` is such a queue. The microphone is 300 ppm fast.
+    for (rate, frames, parts) in [(freemix.types.FPS_60, 800u64, 1u64), (freemix.types.FPS_5994, 4_004, 5), (freemix.types.FPS_50, 960, 1), (freemix.types.FPS_30, 1_600, 1),
+        (freemix.types.FPS_2997, 8_008, 5), (freemix.types.FPS_25, 1_920, 1), (freemix.types.FPS_2398, 2_002, 1)] {
+        let plain = output_queue(rate)?
+        assert talk_mic_config(plain, 0) == plain && talk_mic_config(plain, 960) == plain
+        let b = mic_bench(rate)?
+        let q = output_side(plain)?
+        let passed = 0u64
+        let loudest: f32 = 0.0
+        for tick in 0..200u64 {
+            while b.frame + 960 <= passed * 10_003 / 10_000 {
+                let sound = mic_noise(b.frame, 960)
+                assert mic_sound(mut b, sound).is_none()
+            }
+            if !b.d.hold.waiting.is_empty() { assert push_talk_in(mut q, b.d.hold.waiting) }
+            let n = (tick + 1) * frames / parts - tick * frames / parts
+            let (want, _) = pull_talk_in(mut q, n)
+            let got = mic_tick(mut b, n)
+            assert got == want
+            for v in got { loudest = std.f32.max(loudest, v) }
+            passed += n
+        }
+        assert loudest > 0.4 && mic_target(b) == plain.target_fill_frames && mic_short(b) == 0
+    }
+}
+
+test "talk queue: the longest post sizes the queue, also after a key and at another show rate" {
+    let b = mic_bench(freemix.types.FPS_50)?
+    assert mic_post(mut b, 960).is_none()
+    let _ = mic_tick(mut b, 960)
+    assert mic_target(b) == 1_920
+    b.now += 60
+    assert mic_post(mut b, 2_880).is_none()
+    let _ = mic_tick(mut b, 960)
+    assert mic_target(b) == 3_180
+    // A shorter one later changes nothing.
+    b.now += 60
+    assert mic_post(mut b, 960).is_none()
+    let _ = mic_tick(mut b, 960)
+    assert mic_target(b) == 3_180
+    talk_clear_mic(mut b.d, mut b.t)
+    assert mic_target(b) == 3_180
+    retime_talkback(mut b.t, freemix.types.FPS_25)?
+    assert mic_target(b) == 4_200
+    // A new lease starts with the small one.
+    release_talk(mut b.t, 9)
+    claim_talk(mut b.t, 9, .Admin)?
+    assert mic_target(b) == 2_880
+}
+
+test "talk queue: a hole in the sound counts, the end of it and a pause of the client do not" {
+    let b = mic_bench(freemix.types.FPS_50)?
+    for _ in 0..10 {
+        assert mic_post(mut b, 960).is_none()
+        let _ = mic_tick(mut b, 960)
+    }
+    assert mic_short(b) == 0
+    // Nothing comes for 100 ms: so far that may be the end.
+    for _ in 0..5 { let _ = mic_tick(mut b, 960) }
+    assert mic_short(b) == 0
+    // It goes on where it stopped, so it was a hole.
+    assert mic_post(mut b, 960).is_none()
+    let _ = mic_tick(mut b, 960)
+    let holes = mic_short(b)
+    assert holes >= 1 && holes <= 2
+    for _ in 0..5 {
+        assert mic_post(mut b, 960).is_none()
+        let _ = mic_tick(mut b, 960)
+    }
+    // Muted for 100 ms, which the positions tell.
+    for _ in 0..5 { let _ = mic_tick(mut b, 960) }
+    assert mic_post(mut b, 960, 4_800).is_none()
+    let _ = mic_tick(mut b, 960)
+    assert mic_short(b) == holes
+}
+
+test "talk queue: the desk's status has the holes of the microphone and of a guest's voice" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, freemix.auth.AuthGate.Memory } { provide { freemix.guest.GuestLobby.Live } {
+        let r = td_rig()?
+        r.rig.show.intercom = [icd_channel(.None)]
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let (bo, bo_token) = tb_join(lobby, "Bo")?
+        let line = td_guest(bo, 1, tb_open(mut r.rig, bo_token)?)
+        icd_tick(mut r)?
+        let lease = td_claim(mut r, 9)?
+        assert td_ask(mut r, 9, .TalkChannel { lease, channel: 3, on: true })? is .Status(_)
+        let at = 0u64
+        for i in 0..20 {
+            // Both stop for 100 ms and go on where they were.
+            if i < 10 || i >= 15 {
+                assert push_guest_voice(mut r.rig.t, bo.value, line.generation, Vec.filled(960, 0.25f32))
+                assert td_say(mut r, 9, lease, at, 0.5)?.dropped.is_none()
+                at += 960
+            }
+            icd_tick(mut r)?
+            if i == 9 {
+                let .Status(good) = td_ask(mut r, 9, .Status)? else { assert false; return }
+                assert good.mic_underruns == .Some(0) && good.lines.len() == 1 && good.lines[0].voice_underruns == .Some(0)
+            }
+        }
+        let .Status(status) = td_ask(mut r, 9, .Status)? else { assert false; return }
+        assert status.mic_underruns is .Some(mic) && mic >= 1 && mic <= 2
+        assert status.lines[0].voice_underruns is .Some(voice) && voice >= 1 && voice <= 2
+        // Another operator is not told of a lease that is not theirs.
+        let .Status(other) = td_ask(mut r, 8, .Status)? else { assert false; return }
+        assert other.mic_underruns.is_none()
+    } }
+}

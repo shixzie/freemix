@@ -1,0 +1,34 @@
+namespace freemixd_main
+
+test "talk queue: statistics have the holes of nodes' speakers and of the producer's microphone" {
+    let returns = [RelayReturnStatus { output: 2, underruns: .Some(3) }, RelayReturnStatus { output: 4 }, RelayReturnStatus { output: 2, underruns: .Some(1) }]
+    let rows = node_shortage_rows(returns)
+    // One that has not said anything has no row, never a zero.
+    assert rows.len() == 1 && rows[0].metric == "sound.output_underruns" && rows[0].subject == "node.output.2" && rows[0].value == .Some(4)
+
+    let b = mic_bench(freemix.types.FPS_50)?
+    let quiet = new_talkback(freemix.types.FPS_50)?
+    assert talk_shortage_rows(quiet).is_empty()
+    for i in 0..20 {
+        // Nothing for 100 ms, then it goes on where it stopped.
+        if i < 10 || i >= 15 { assert mic_post(mut b, 960).is_none() }
+        let _ = mic_tick(mut b, 960)
+    }
+    let holes = mic_short(b)
+    assert holes >= 1
+    // The lease ends, and its count can still be read.
+    release_talk(mut b.t, 9)
+    let after = talk_shortage_rows(b.t)
+    assert after.len() == 1 && after[0].metric == "sound.talk_underruns" && after[0].value == .Some(holes)
+
+    let facts = ShowFacts {}
+    for row in rows { facts.shortages.push(row.clone()) }
+    for row in after { facts.shortages.push(row.clone()) }
+    provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent } {
+        let sampler = freemix.daemon_statistics.HostSampler.new(1)
+        let pace = freemix.daemon_statistics.ShowPacer.new(1).pace()
+        let page = desk_rows(sampler.sample(1, []), pace, facts)
+        assert page.any { r => r.subject == "node.output.2" && r.value == .Some(4) }
+        assert page.any { r => r.metric == "sound.talk_underruns" && r.value == .Some(holes) }
+    }
+}

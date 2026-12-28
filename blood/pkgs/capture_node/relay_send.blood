@@ -127,6 +127,8 @@ pub struct RelayNode {
     priv trip_us: u64 = 0
     priv returned: Vec<RelayHeard> = []
     priv next_return: u64 = 0
+    /// How often the speaker found too little sound.
+    priv short: u64 = 0
     priv heard: u64 = 0
     priv unheard: u64 = 0
 }
@@ -168,6 +170,10 @@ pub fn RelayNode.take_events(mut n: RelayNode) -> Vec<RelayNodeEvent> { std.mem.
 
 /// Sound for the speaker since the last call, oldest first.
 pub fn RelayNode.take_heard(mut n: RelayNode) -> Vec<RelayHeard> { std.mem.take(mut n.returned) }
+
+/// How often the speaker found too little sound since the node began. The
+/// studio hears it with the next answer to a ping.
+pub fn RelayNode.speaker_short(mut n: RelayNode, count: u64) { n.short = count }
 
 pub fn RelayNode.permission(n: RelayNode, kind: PermissionKind) -> PermissionStatus { n.broker.permission(kind) }
 
@@ -541,7 +547,7 @@ priv fn relay_node_control(mut n: RelayNode, body: [u8], now_ns: u64) fails { Re
             if !live { fail RelayFault.Protocol }
             // The least of this connection: what is queued only ever makes it longer.
             if trip_us > 0 && (n.trip_us == 0 || trip_us < n.trip_us) { n.trip_us = trip_us }
-            relay_say_studio(mut n, .Pong { id, node_ns: now_ns })?
+            relay_say_studio(mut n, .Pong { id, node_ns: now_ns, speaker_short: if n.config.speaker { .Some(n.short) } else { .None } })?
         }
     }
 }
