@@ -370,3 +370,63 @@ test "recorder full disk: a restart asked for at the first failure survives the 
         assert d.news.len() == 1 && d.status.missing == 0
     }
 }
+
+test "recording gaps: a new take tells none of the pictures that the take before it lost" {
+    provide { RlSinks(100, 3), StorageReadings([]) } {
+        let d = rl_slot()?
+        for t in 0..350 { rl_tick(mut d, t) }
+        RlStage.fail(1, .DrainTimeout, 100)
+        RlStage.fail(2, .DrainTimeout, 100)
+        for t in 350..500 { rl_tick(mut d, t) }
+        let before = recorder_sample(d.status)
+        assert before.is_valid() && before.gaps is .Some(g) && g.missing > 0 && before.dropped_frames == g.missing
+        fresh_take(mut d)
+        let fresh = recorder_sample(d.status)
+        assert fresh.is_valid() && fresh.dropped_frames == 0 && fresh.gaps.is_none()
+    }
+}
+
+test "recording gaps: pictures cut from a failed file are told with the failure" {
+    provide { RlSinks(100, 1), StorageReadings([]) } {
+        let d = rl_slot()?
+        for t in 0..150 { rl_tick(mut d, t) }
+        RlStage.fail(1, .DrainTimeout, 60)
+        for t in 150..400 { rl_tick(mut d, t) }
+        let sample = recorder_sample(d.status)
+        assert sample.is_valid() && sample.realized is .Recording && sample.dropped_frames == 0
+        assert sample.gaps is .Some(g) && g.missing == 40 && g.repeated == 0 && g.cut_by is .Some(why) && why.code == .FellBehind
+    }
+}
+
+test "recording gaps: a stop during a pause counts the ticks up to the stop" {
+    provide { RlSinks(100, 3), StorageReadings([]) } {
+        let show = freemix.engine.ShowState.demo()
+        let d = rl_slot()?
+        for t in 0..350 { rl_tick(mut d, t) }
+        assert d.paused && d.status.accepted == 300
+        d.tick = 350
+        set_desired(mut d, false, show, 350 * 40)
+        let sample = recorder_sample(d.status)
+        assert d.status.missing == 50 && sample.dropped_frames == 50
+        assert sample.is_valid() && sample.gaps is .Some(g) && g.missing == 50 && g.cut_by is .Some(why) && why.code == .FellBehind
+    }
+}
+
+test "recording gaps: a recording that is stopped while it runs, or after the disk ended it, gains no gap" {
+    provide { RlSinks(100, 0), StorageReadings([]) } {
+        let show = freemix.engine.ShowState.demo()
+        let d = rl_slot()?
+        for t in 0..10 { rl_tick(mut d, t) }
+        d.tick = 10
+        set_desired(mut d, false, show, 400)
+        assert d.status.missing == 0 && recorder_sample(d.status).gaps.is_none()
+        let full = rl_slot()?
+        for t in 0..10 { rl_tick(mut full, t) }
+        RlStage.fail(2, .DiskFull, 4)
+        refresh_sink(mut full, 380)
+        assert full.latched && full.status.missing == 6
+        full.tick = 90
+        set_desired(mut full, false, show, 90 * 40)
+        assert full.status.missing == 6
+    }
+}

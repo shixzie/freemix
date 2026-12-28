@@ -252,3 +252,32 @@ test "remote: no listener means nothing was sent" {
         assert remote_as(EDITOR, port, "undo")?.stderr.contains("cannot reach")
     }
 }
+
+priv fn rt_gaps(dropped: u64, gaps: freemix.protocol.RecordingGaps) -> freemix.protocol.RecorderStatusSample {
+    freemix.protocol.RecorderStatusSample {
+        recorder: freemix.protocol.WireRecorderSlot { value: 1 }, realized: .Recording, elapsed_ms: 5, failure: .None, free_bytes: .None, remaining_seconds: .None,
+        dropped_frames: dropped, gaps: .Some(gaps),
+    }
+}
+
+test "recording gaps: the status line does not call repeated pictures dropped" {
+    let text = remote_recorder_text(rt_gaps(3, freemix.protocol.RecordingGaps { repeated: 3, silent: 1, missing: 0 }))
+    assert !text.contains("dropped") && text.contains(" repeated=3")
+}
+
+test "recording gaps: the status line tells pictures of a failed file, and why" {
+    let text = remote_recorder_text(rt_gaps(0, freemix.protocol.RecordingGaps { repeated: 0, silent: 0, missing: 40, cut_by: .Some(freemix.protocol.OutputFailure.new(.FellBehind)) }))
+    assert text.contains(" unconfirmed=40") && text.contains(" cut_by=fell_behind")
+}
+
+test "recording gaps: an agent reads what is skipped, unconfirmed and repeated apart, and why" {
+    let server = freemix.control.ControlConfig.default_server()
+    let s = freemix.control.snapshot_from_show(freemix.engine.ShowState.demo(), 5, server.engine_identity())
+    let sample = rt_gaps(13, freemix.protocol.RecordingGaps { repeated: 3, silent: 1, missing: 50, cut_by: .Some(freemix.protocol.OutputFailure.new(.FellBehind)) })
+    assert sample.is_valid()
+    let row = agent_output_data(s, RemoteReports { live_lan: .None, recorders: [sample], streams: [], seen: true })?.get("recorders")?.at(0)?
+    for (field, value) in [("skipped", "10"), ("unconfirmed", "40"), ("cutBy", "fell_behind"), ("repeated", "3"), ("silent", "1")] {
+        assert row.get(field) is .Ok(found) && found.as_str() == .Some(value)
+        assert agent_answer_fields("outputs.get").contains("${field}:")
+    }
+}
