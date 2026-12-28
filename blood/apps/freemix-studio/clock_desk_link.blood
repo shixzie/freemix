@@ -196,7 +196,7 @@ priv fn clock_link_step(mut s: ClockLink, target: DeckTarget, now_ms: u64) needs
         return clock_link_offline(mut s, "The server stopped responding.", "El servidor no responde.", now_ms)
     }
     if s.phase != .Live { return }
-    let late = if s.sent is .Some(sent) { now_ms >= sent.until_ms } else { false }
+    let late = s.sent is .Some(sent) && now_ms >= sent.until_ms
     if late { clock_link_settle(mut s, .Unknown) }
     clock_arm_step(mut s, now_ms)
     if s.phase != .Live || s.sent.is_some() { return }
