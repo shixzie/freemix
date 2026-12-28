@@ -145,7 +145,7 @@ test "vj lighting desks: a poll is read as Art-Net 4 writes it, also a short one
 test "vj lighting desks: the reply has the published places of its fields and tells nothing of the show" {
     let reply = ArtPollReply { address: 0xC000_0205, universe: 0x1235, index: 3, live: true, sent: 10_042 }
     let b = reply.encode()?
-    assert b.len() == 239 && b.view_of()[0..12].to_vec() == [65, 114, 116, 45, 78, 101, 116, 0, 0, 0x21, 192, 0].to_vec()
+    assert b.len() == 239 && b.view_of()[0..12].to_vec() == [65u8, 114, 116, 45, 78, 101, 116, 0, 0, 0x21, 192, 0].to_vec()
     assert b[12] == 2 && b[13] == 5 && b[14] == 0x36 && b[15] == 0x19
     // Port-Address 0x1234.
     assert b[18] == 0x12 && b[19] == 3 && b[190] == 4

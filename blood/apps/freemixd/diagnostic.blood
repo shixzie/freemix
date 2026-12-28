@@ -350,6 +350,7 @@ priv fn show_facts(live: MediaState, status: MediaStatus) -> ShowFacts {
     out.scenes = live.video.scene_reuse()
     out.texture = texture_rows(live.texture)
     out.visuals = visual_rows(live.visuals)
+    out.lighting = live.lighting.rows.clone()
     if live.motion.active() > 0 || !live.motion.signals().is_empty() || live.motion.failures() > 0 {
         out.motion = .Some(MotionFacts { routes: live.motion.active(), taps: live.motion.signals().len(),
             reads: live.motion.analyses(), nanos: live.motion.elapsed(), faults: live.motion.failures() })
@@ -372,7 +373,7 @@ priv fn frame_peaks(mut live: MediaState, timing: Option<FrameTiming>) -> Option
 /// Every wake of the ticker, after its frames. The media lock is taken only
 /// when frames ran or a measurement is due, and never the core's.
 priv fn watch_health(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<DiagnosticWatch>, first: u64, last: u64, now_ms: u64,
-    fenced: bool = false, wall_ms: u64 = 0, timing: Option<FrameTiming> = .None) needs { StatisticsDesk, MediaDriver, LightingQueue } {
+    fenced: bool = false, wall_ms: u64 = 0, timing: Option<FrameTiming> = .None) needs { StatisticsDesk, MediaDriver } {
     let peaks: Option<(f32, f32)> = if last >= first && last > 0 {
         media.with { mut live => frame_peaks(mut live, timing) }
     } else { .None }
@@ -411,7 +412,6 @@ priv fn watch_health(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<D
     }
     facts.inputs = paces
     facts.corrections = correction_rows(sync)
-    facts.lighting = LightingQueue.rows()
     if MediaDriver.take_encoder_jobs() is .Some(jobs) {
         facts.hardware = .Some(jobs.hardware)
         facts.encoder_pids = jobs.processes.clone()

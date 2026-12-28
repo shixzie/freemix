@@ -898,6 +898,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn observe_health(first: u64, last: u64, now_ms: u64, timing: Option<FrameTiming>) {
         let fenced = state.with { core => core.append_uncertain() }
         let wall = StatisticsDesk.wall_ms()
+        keep_lighting_rows(media)
         watch_health(media, health, first, last, now_ms, fenced, wall, timing)
     }
 

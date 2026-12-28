@@ -17,6 +17,8 @@ priv struct LightingTap {
     listening: bool = false
     watched: Vec<freemix.automation.SurfaceFader> = []
     landed: Vec<LightingLanding> = []
+    /// The last report of the lighting worker, for `stats`.
+    rows: Vec<freemix.protocol.StatisticsRow> = []
 }
 
 /// A command that may set faders and that the show has accepted. `own`: of the lighting desk itself.
@@ -68,6 +70,12 @@ priv fn forget_busy(caller: freemix.ingress.CallerContext, cmd: freemix.protocol
     sent: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>) needs { LightingQueue } {
     if !(sent is .Err(.Busy)) || faders_touched(cmd.payload) is .Nothing || from_lighting(caller, cmd) { return }
     LightingQueue.forget(caller.scoped_key(cmd.idempotency_key))
+}
+
+/// Puts a new report of the lighting worker beside the other facts of the show, where `show_facts` finds it.
+priv fn keep_lighting_rows(media: std.sync.Mutex<MediaState>) needs { LightingQueue } {
+    let .Some(rows) = LightingQueue.rows() else { return }
+    media.with { mut live => live.lighting.rows = rows.clone() }
 }
 
 /// When the picture after one taken at `now_ms` is due. Each time counts from the one before it and not from the frame
@@ -158,7 +166,8 @@ pub shareable service LightingQueue default LightingQueue.Off {
     fn troubles() -> Vec<str>
     /// What the worker tells `stats`, whole each time.
     fn report(move rows: Vec<freemix.protocol.StatisticsRow>)
-    fn rows() -> Vec<freemix.protocol.StatisticsRow>
+    /// The last report, once.
+    fn rows() -> Option<Vec<freemix.protocol.StatisticsRow>>
     fn take() -> Option<LightingImage>
     fn closed() -> bool
     fn close()
@@ -178,7 +187,7 @@ pub layer LightingQueue.Off: LightingQueue {
     fn withdraw(device: u64) {}
     fn troubles() -> Vec<str> { [] }
     fn report(move _rows: Vec<freemix.protocol.StatisticsRow>) {}
-    fn rows() -> Vec<freemix.protocol.StatisticsRow> { [] }
+    fn rows() -> Option<Vec<freemix.protocol.StatisticsRow>> { .None }
     fn take() -> Option<LightingImage> { .None }
     fn closed() -> bool { true }
     fn close() {}
@@ -219,7 +228,7 @@ priv struct LightingMailbox {
     /// Refused levels the operator was told of, and what is still to be told.
     told: Vec<(bool, freemix.automation.SurfaceFader)> = []
     troubles: Vec<str> = []
-    rows: Vec<freemix.protocol.StatisticsRow> = []
+    rows: Option<Vec<freemix.protocol.StatisticsRow>> = .None
 }
 
 priv const LIGHTING_GESTURE_MS: u64 = 150
@@ -459,8 +468,8 @@ pub layer LightingQueue.Live: LightingQueue {
     }
 
     fn troubles() -> Vec<str> { state.with { mut s => std.mem.take(mut s.troubles) } }
-    fn report(move rows: Vec<freemix.protocol.StatisticsRow>) { state.with { mut s => s.rows = move rows } }
-    fn rows() -> Vec<freemix.protocol.StatisticsRow> { state.with { s => s.rows.clone() } }
+    fn report(move rows: Vec<freemix.protocol.StatisticsRow>) { state.with { mut s => s.rows = .Some(move rows) } }
+    fn rows() -> Option<Vec<freemix.protocol.StatisticsRow>> { state.with { mut s => s.rows.take() } }
     fn take() -> Option<LightingImage> { state.with { mut s => s.image.take() } }
     fn closed() -> bool { state.with { s => s.closed } }
     fn close() {
