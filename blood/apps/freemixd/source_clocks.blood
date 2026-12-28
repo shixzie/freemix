@@ -43,8 +43,8 @@ priv fn sync_reading(status: FeedStatus, kind: freemix.protocol.SourceSyncKind, 
     let t = clock.telemetry()
     clock_reading(status, kind, ClockObservation {
         input_hz: c.input_rate_hz, output_hz: c.output_rate_hz, limit: c.drift_limit_ppm,
-        ppm: clock.correction_ppm(), primed: clock.is_primed(), fill: clock.fill_frames(), target: c.target_fill_frames,
-        resyncs: t.resyncs, underruns: t.underruns, overruns: t.overruns, pictures_dropped: status.dropped,
+        ppm: clock.correction_ppm(), primed: clock.is_primed(), fill: clock.fill_frames(), target: clock.target_frames(),
+        resyncs: t.resyncs, underruns: t.short_pulls(), overruns: t.overruns, pictures_dropped: status.dropped,
     })
 }
 

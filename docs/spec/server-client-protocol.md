@@ -2858,7 +2858,9 @@ drift-correcting resampler and keeps its pictures following that audio.
   milli-ppm within ±10⁹ (a positive correction consumes the source
   faster, so the resampling ratio is `input_hz / output_hz × (1 +
   correction)`); the backlog and its target are microseconds of source
-  audio; the counts are read-side hard resyncs, underruns, overruns, extra
+  audio, the target being the one the loop steers to at that moment; the
+  counts are read-side hard resyncs, underruns (pulls that found too few
+  samples, whether they broke off or were read up to 2 per cent slower), overruns, extra
   pictures dropped and pictures repeated to follow the audio, and
   connections. Anything else is refused.
 - Native `freemixd` builds it at most once a second while any live source

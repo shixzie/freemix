@@ -218,7 +218,7 @@ priv fn relay_pull(mut bind: RelayBind, frames: u64) -> Option<(Vec<f32>, i64)> 
     let l = c.left.pull_block(mut left)
     let r = c.right.pull_block(mut right)
     bind.clock = .Some(move c)
-    if l.underrun { bind.status.underruns += 1 }
+    if l.fell_short() { bind.status.underruns += 1 }
     if l != r || l.rendered_frames == 0 { return .None }
     let out: Vec<f32> = Vec.with_capacity(frames * 2)
     for i in 0..frames {

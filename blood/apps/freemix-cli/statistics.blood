@@ -118,7 +118,7 @@ pub fn statistics_text(page: freemix.protocol.StatisticsPage) -> str {
         // Two blanks: a sentence of its own, for the translation too.
         let about = match row.metric {
             _ if row.value.is_none() => "",
-            "sound.output_underruns" => "  the show was late, so silence was sent to the sound output",
+            "sound.output_underruns" => "  too little sound was waiting for the output: silence was sent, or a few samples were stretched",
             "sound.correction_ppm" => "  positive means source samples are read faster",
             "sound.device_gaps" => "  times the sound device got nothing from its player; one hole can count twice",
             "texture.frames" => "  on-time frames in this 120-frame rehearsal",

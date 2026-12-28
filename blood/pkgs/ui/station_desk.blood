@@ -449,7 +449,7 @@ priv fn station_metric_name(metric: str) -> GuideText {
         "input.ticks_without_picture" => guide_text("Frames without a new picture, input", "Fotogramas sin imagen nueva, entrada"),
         "input.ticks_without_picture_rate" => guide_text("Without a new picture in the last 10 s, input", "Sin imagen nueva en los últimos 10 s, entrada"),
         "input.page_starts_again" => guide_text("Web page started again after a fault, input", "Página web reiniciada tras un fallo, entrada"),
-        "sound.output_underruns" => guide_text("Show too late for the sound output", "El programa llegó tarde a la salida de sonido"),
+        "sound.output_underruns" => guide_text("Too little sound waiting for the sound output", "Muy poco sonido en espera para la salida de sonido"),
         "sound.device_gaps" => guide_text("Sound device got nothing from its player", "El dispositivo de sonido no recibió nada de su reproductor"),
         "sound.correction_ppm" => guide_text("Audio read speed (+ faster), input", "Velocidad de lectura del audio (+ acelera), entrada"),
         "timecode.running_free" => guide_text("Running on without timecode for", "Funcionando sin código de tiempo desde hace"),

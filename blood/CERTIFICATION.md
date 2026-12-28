@@ -1280,7 +1280,15 @@ Rows: AU-001, AU-008, RC-002.
 6. Measure the time from mouth to ear for each path, ten times.
 7. A camera with a talkback connector: there is no support for hardware talkback connectors. Do not claim it.
 
-**Pass.** Nothing of any talkback or cue is on Program. Nobody hears themself. For `/listen` the design note expects 140 to 180 ms and names 250 ms as the limit; the others have none. **Script.** As above, virtual.
+**Pass.** Nothing of any talkback or cue is on Program. Nobody hears themself. For `/listen` the design note expects 140 to 180 ms and names 250 ms as the limit; the others have none. A talk page that posts its microphone in pieces of 60 ms waits longer, so that speech does not break up; Studio posts 20 ms and does not. **Script.** As above, virtual.
+
+Longer wait with pieces of 60 ms, at most, calculated in simulated time and not measured. "Apart" is a microphone whose clock is up to 500 ppm off the show's. With equal clocks a part of it goes back by a frame a minute.
+
+| Show rate | 60 | 59.94 | 50 | 30 | 29.97 | 25 | 24 |
+|---|---|---|---|---|---|---|---|
+| Clocks apart, ms | 16.8 | 16.8 | 22.2 | 19.9 | 19.0 | 24.5 | 21.0 |
+| Equal clocks, ms | 16.8 | 16.8 | 10.1 | 16.7 | 16.8 | 10.1 | 11.9 |
+| Equal clocks after six hours, ms | 10.0 | 11.1 | 10.0 | 10.0 | 12.0 | 10.0 | 11.8 |
 
 ## 5.4 System sound and virtual devices on Linux
 

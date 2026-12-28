@@ -113,6 +113,7 @@ priv fn read_mic_pipe(mut mic: HelperMic, now: u64) needs { freemix.process.Proc
 priv struct MicPull {
     at_ns: Option<i64> = .None
     samples: Vec<f32> = []
+    /// Too few samples: the pull broke off or was read slower.
     underrun: bool = false
 }
 
@@ -124,8 +125,8 @@ priv fn pull_mic(mut clock: MicClock, frames: u64) -> MicPull {
     let right = Vec.filled(frames, 0.0f32)
     let l = clock.left.pull_block(mut left)
     let r = clock.right.pull_block(mut right)
-    if l != r || l.rendered_frames == 0 { return MicPull { underrun: l.underrun || r.underrun } }
+    if l != r || l.rendered_frames == 0 { return MicPull { underrun: l.fell_short() || r.fell_short() } }
     let samples: Vec<f32> = Vec.with_capacity(frames * 2)
     for i in 0..frames { samples.push(left[i]); samples.push(right[i]) }
-    MicPull { at_ns: .Some(tail.saturating_sub(fill_ns.to_i64())), samples: move samples, underrun: l.underrun }
+    MicPull { at_ns: .Some(tail.saturating_sub(fill_ns.to_i64())), samples: move samples, underrun: l.fell_short() }
 }
