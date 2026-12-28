@@ -75,15 +75,14 @@ priv fn check_edit(p: Port, mut a: Approval, now_us: u64) needs { std.sys.Fs } {
     a.change = .Some(Change { slot: move next, until_us: now_us + 30_000_000, turned_us: now_us })
 }
 
-priv fn poll_edits(mut s: Survey, ports: [Port], mut workers: Vec<Approval>, now_us: u64) needs { std.sys.Fs } {
-    if now_us < s.next_us { return }
-    s.next_us = now_us + 250_000
-    if (workers.any { a => a.cleanup_failed }) { return }
+/// Looks after the candidate that is under way, and says whether there is one. It keeps its place, or gives it to an edit
+/// that goes first.
+priv fn under_way(mut s: Survey, mut workers: Vec<Approval>, now_us: u64) -> bool needs { std.sys.Fs } {
     for i in 0..workers.len() {
         if workers[i].change.is_none() { continue }
         if !(workers[i].change is .Some(c) && c.waiting && !c.retiring) {
             forget_air(mut workers)
-            return
+            return true
         }
         if saved_since(workers, i) {
             shelve(mut workers[i])
@@ -92,8 +91,16 @@ priv fn poll_edits(mut s: Survey, ports: [Port], mut workers: Vec<Approval>, now
             s.index = next
             shelve(mut workers[i])
         }
-        return
+        return true
     }
+    false
+}
+
+priv fn poll_edits(mut s: Survey, ports: [Port], mut workers: Vec<Approval>, now_us: u64) needs { std.sys.Fs } {
+    if now_us < s.next_us { return }
+    s.next_us = now_us + 250_000
+    if (workers.any { a => a.cleanup_failed }) { return }
+    if under_way(mut s, mut workers, now_us) { return }
     // An effect on the air comes first, then what was never tried, and last
     // the edits that gave way.
     for rank in 0..3u64 {
