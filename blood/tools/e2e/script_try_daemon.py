@@ -69,7 +69,8 @@ def play(show, script, trial):
     """Compare the saved run with the frame numbers and messages of its trial."""
     expect(not show.log_of(script), "the script ran before")
     show.script("script", "run", str(script))
-    show.until("the run ends", lambda: show.run_state(script) in ("idle", "faulted"), 30)
+    # The last line comes when the disk has the end, which can be some frames after the state.
+    show.until("the run ends", lambda: show.run_state(script) in ("idle", "faulted") and [k for k, _ in show.log_of(script)[-1:] if k in ("done", "failed", "stopped")], 30)
     rows = show.asked("script", "log", str(script), "after:0")["log"]["lines"]
     acted = [r["frame"] for r in rows if r["kind"] == "acted"]
     want = sorted({at for at, _ in commands(trial)})

@@ -52,19 +52,24 @@ pub fn ScriptGrants.forget(mut grants: ScriptGrants, run: u64) {
 /// Call this after every commit and tick that can start or end a run, before
 /// anything can edit a script. Runs that left the show lose their grant, and
 /// a run seen for the first time is bound to its source as it is now and to
-/// `allowed`, the rights of whoever started it.
+/// `allowed`, the rights of whoever started it. The failure of the run
+/// `ending` is still on its way to the disk: it keeps its grant, for if it
+/// cannot be saved the run tries again.
 pub fn ScriptGrants.capture(mut grants: ScriptGrants, show: ShowState, public_only: bool,
-    allowed: freemix.script.CapabilitySet) {
+    allowed: freemix.script.CapabilitySet, ending: Option<u64> = .None) {
     let kept: Vec<ScriptGrant> = []
     for grant in grants.rows {
         if show.script_run_index(grant.run) is .Some(i) && show.script_runs[i].script == grant.script &&
-            show.script_runs[i].fault.is_none() { kept.push(grant.clone()) }
+            (show.script_runs[i].fault.is_none() || ending == .Some(grant.run)) { kept.push(grant.clone()) }
     }
     grants.rows = kept
+    // It is over, so it takes no other run's place.
+    let most = freemix.script.MAX_SCRIPT_RUNS
+    if ending is .Some(run) && grants.index(run).is_some() { most += 1 }
     for row in show.script_runs {
         // A run that already waited cannot be new. Without a grant it faults.
         if row.fault.is_some() || row.suspension.is_some() || grants.index(row.run).is_some() { continue }
-        if grants.rows.len() >= freemix.script.MAX_SCRIPT_RUNS { continue }
+        if grants.rows.len() >= most { continue }
         let .Some(at) = show.script_index(row.script) else { continue }
         grants.rows.push(ScriptGrant { run: row.run, script: row.script, source: show.scripts[at].source.clone(), public_only,
             allowed: allowed.clone() })

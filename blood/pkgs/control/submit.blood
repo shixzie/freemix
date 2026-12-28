@@ -498,9 +498,10 @@ priv fn plan_sender(caller: freemix.ingress.CallerContext) -> PlanSender needs {
 }
 
 priv fn grant_to_sender(mut core: ControlCore, sender: PlanSender) needs { freemix.persistence.ProjectPersistence } {
-    core.script_grants.capture(freemix.engine.authority_show_view(core.engine), sender.web, sender.capabilities)
+    let ending = core.ending_script()
+    core.script_grants.capture(freemix.engine.authority_show_view(core.engine), sender.web, sender.capabilities, ending)
     let frame = core.now_frame
-    core.script_log.follow(core.script_grants, frame, sender.asker)
+    core.script_log.follow(core.script_grants, frame, sender.asker, ending)
     core.script_modules.prune(core.script_grants)
     load_script_modules(mut core)
 }

@@ -72,11 +72,12 @@ priv fn script_log_text(text: str) -> str {
 }
 
 /// Notes the runs that began, and those that somebody stopped, since the
-/// last call. `by` says who asked, where that is known.
-pub fn ScriptLog.follow(mut log: ScriptLog, grants: freemix.engine.ScriptGrants, frame: u64, by: str = "") {
+/// last call. `by` says who asked, where that is known. Nothing is said of
+/// the run `ending`: it failed, and `part` tells why once that is saved.
+pub fn ScriptLog.follow(mut log: ScriptLog, grants: freemix.engine.ScriptGrants, frame: u64, by: str = "", ending: Option<u64> = .None) {
     if log.open.is_empty() && grants.rows.is_empty() { return }
     let gone: Vec<(u64, u64)> = []
-    for row in log.open { if grants.index(row.0).is_none() { gone.push(row) } }
+    for row in log.open { if grants.index(row.0).is_none() && ending != .Some(row.0) { gone.push(row) } }
     for row in gone {
         log.note(row.0, row.1, frame, "stopped", by)
         log.close(row.0)
