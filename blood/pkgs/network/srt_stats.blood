@@ -14,7 +14,8 @@ pub fn srt_receive_stats_args() -> Vec<str> {
 /// An unwanted first output, because FFmpeg counts only that one's bytes. It
 /// copies one stream without a container, so no odd timestamp can end it. For
 /// pictures not `data`: that one wants to know their size at once, and without
-/// a key frame in the first second it ends FFmpeg, and the sound with it.
+/// a key frame while FFmpeg looks at the stream it ends the child, and the
+/// sound with it.
 pub fn srt_receive_count_args(video: bool) -> Vec<str> {
     ["-map", if video { "0:V:0" } else { "0:a:0" }, "-c", "copy", "-f", if video { "image2pipe" } else { "data" }, "/dev/null"]
 }

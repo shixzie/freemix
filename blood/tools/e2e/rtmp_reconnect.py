@@ -9,6 +9,7 @@ RETURNS, HOLD = int(os.environ.get("RTMP_RETURNS", "5")), float(os.environ.get("
 KEY, WRONG = secrets.token_hex(20), secrets.token_hex(20)
 BACK, LOST = 10.0, 3.0  # Seconds until a publisher is on Program again, and until its last picture has left it.
 APART = 1 / rx.FPS + 0.01  # Seconds between a picture and its sound: one picture, and the step in which the tone is read.
+HURRY = ["-max_interleave_delta", "500000"]  # Else FFmpeg keeps the sound of a stream without pictures back for 10 s.
 SILENT = 0.03  # The share of a connection that may be without a tone, once it is on Program.
 TONES = [400 + 200 * i for i in range(8)]  # One for each second of the stream, so a shift of less than 4 s has one reading.
 TAKEOVER = 3.0  # RTMP_DOOR_TAKEOVER_MS
@@ -44,7 +45,7 @@ class Publisher(threading.Thread):
         self.p = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", "%dx%d" % (rx.W, rx.H), "-r", str(rx.FPS), "-i", "pipe:0",
                                    "-re", "-f", "lavfi", "-i", "aevalsrc='%s|%s':s=48000" % (tone, tone), *(["-vf", "scale=%d:%d:flags=neighbor" % size] if size else []),
                                    "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "16", "-g", str(gop), "-keyint_min", str(gop), "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
-                                   "-f", form, url], stdin=subprocess.PIPE, stderr=open(self.log, "w"))
+                                   *(HURRY if stop else []), "-f", form, url], stdin=subprocess.PIPE, stderr=open(self.log, "w"))
         publishers.append(self)
         if not wait: self.gate.set()
         self.start()
@@ -210,7 +211,7 @@ def radio(show):
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30", "-t", "2", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", clip], check=True)
     # `noise=drop=1` leaves out every packet, after the header that announces them.
     for name, words, fault in (("a publisher of sound alone", tone + ["-c:a", "aac"], None),
-                               ("a publisher that announces pictures and sends none", ["-i", clip, *tone, "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-bsf:v", "noise=drop=1", "-c:a", "aac"], "no_pictures")):
+                               ("a publisher that announces pictures and sends none", ["-i", clip, *tone, "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-bsf:v", "noise=drop=1", "-c:a", "aac", *HURRY], "no_pictures")):
         one = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", *words, "-f", "flv", show.url(KEY)], stderr=open(WORK + "/radio.log", "a")); radios.append(one)
         lone(show, name, read, fault); one.kill(); one.wait(); show.until("lost", lambda s: s["state"] == "recovering", 10)
     one = Publisher(show.url(KEY), MARKS[0], stop=4); lone(show, "a publisher whose pictures stop", read, "no_pictures"); one.kill()
@@ -261,7 +262,8 @@ def pitch(x):
 
 
 def edges(sound, seen, at, first):
-    """Seconds that the sound is ahead of the pictures at each change of the tone, and the share of 10 ms without a tone."""
+    """Seconds that the sound is ahead of the pictures at each change of the tone, and the share of 10 ms without a tone until
+    the last picture comes: a lost connection's last picture stands still on Program, and nothing is heard with it."""
     begin, step = at[0] * 1600, 480
     kinds = [pitch(sound[i:i + step]) for i in range(begin, min((at[-1] + 1) * 1600, len(sound)) - step, step)]
     out = []
@@ -272,7 +274,8 @@ def edges(sound, seen, at, first):
         if not seen[place]: continue
         picture = (seen[place][1] - first) / rx.FPS + (sample % 1600) / 48000; second = TONES.index(b[0])
         out.append(second + 8 * round((picture - second) / 8) - picture)
-    return out, kinds.count(None) / max(1, len(kinds))
+    last = next(i for i in at if seen[i][1] == seen[at[-1]][1]); live = kinds[:max(1, (last - at[0]) * 1600 // step)]
+    return out, live.count(None) / max(1, len(live))
 
 
 def told(rows): return "; ".join("%s: %+.0f..%+.0f ms in %d changes, %.0f%% still" % (k, 1000 * a, 1000 * b, n, 100 * q) for k, a, b, n, q in rows)

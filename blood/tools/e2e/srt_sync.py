@@ -52,14 +52,13 @@ class Show:
     def row(m, number): return next(r for r in m["inputs"] if r["input"] == number)
 
     @staticmethod
-    def pictures(m, number): return next(r for r in m["srt"]["inputs"] if r["input"] == number)["pictures"]
+    def count(m, number, what): return next(r for r in m["srt"]["inputs"] if r["input"] == number)[what]
 
-    def mark(self, number): self.before = self.pictures(self.look(), number)
+    def mark(self, number): self.before = self.count(self.look(), number, "pictures")
 
     def playing(self, number):
         """Since `mark` it has had pictures too: on a daemon that plays sound without them the state alone says little."""
-        m = self.until("input %d plays" % number, lambda m: self.row(m, number)["state"] == "playing" and self.pictures(m, number) > self.before + 15, 45)
-        print("info input %d has pictures; %d connections were lost so far" % (number, next(r for r in m["srt"]["inputs"] if r["input"] == number)["retries"]), flush=True)
+        self.until("input %d plays" % number, lambda m: self.row(m, number)["state"] == "playing" and self.count(m, number, "pictures") > self.before + 15, 45)
 
     def on_air(self, name, number, sender):
         """Input `number` plays: it is on Program for a while, and which pictures that are is noted."""
@@ -71,13 +70,25 @@ class Show:
         return y if a == b else x + (y - x) * (picture - a) / (b - a)
 
 
+def listens(port):
+    """Whether someone on this machine has the UDP port."""
+    return any(int(line.split()[1].split(":")[1], 16) == port for line in list(open("/proc/net/udp"))[1:])
+
+
 def story(show):
     stream = rr.Publisher("udp://127.0.0.1:%d?pkt_size=1316" % show.feed, CALLS, form="mpegts", gop=GOP); time.sleep(2)
     for k in range(JOINS):
         show.mark(CALLS)
+        # With key frames far apart it joins right behind one, which is the longest wait for the next.
+        if GOP > 5 * rx.FPS: time.sleep(-(time.time() - rx.START - stream.first / rx.FPS) % (GOP / rx.FPS) + 0.2)
         relay = subprocess.Popen(["srt-live-transmit", "-q", "udp://127.0.0.1:%d" % show.feed, "srt://127.0.0.1:%d?mode=listener&transtype=live&passphrase=%s" % (show.call, WORD)],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        relays.append(relay); show.playing(CALLS); show.on_air("joined %d" % (k + 1), CALLS, stream)
+        relays.append(relay)
+        # Until the relay listens the daemon calls in vain. What it loses from then on it had, and nothing may be lost.
+        show.until("the relay", lambda m: listens(show.call)); show.hold(0.5); lost = show.count(show.look(), CALLS, "retries")
+        show.playing(CALLS); show.on_air("joined %d" % (k + 1), CALLS, stream)
+        lost = show.count(show.look(), CALLS, "retries") - lost
+        rr.check("joined %d: the first connection lasts" % (k + 1), lost == 0, "%d lost" % lost)
         relay.kill(); relay.wait(); show.until("lost", lambda m: show.row(m, CALLS)["state"] == "recovering")
         # Where between two key frames the next one joins is left to chance; this keeps two from joining at the same place.
         time.sleep(0.9 * (k + 1))
