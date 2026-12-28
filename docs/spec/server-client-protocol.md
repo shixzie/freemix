@@ -6119,6 +6119,7 @@ order is promised between them and the answer to a function; after `ER`, tally
 says what is on air. After an `ER` with `outcome unknown` the change may still
 come, with its tally, and a function of several commands can end in `ER` after
 its first command took effect.
+
 Known difference from vMix, for the safety of what is on air: `SetFader` remembers the
 T-bar that it moves. In vMix, by the descriptions of its users, the next value after
 somebody else has completed the T-bar mixes back towards the old picture, and 255 cuts to

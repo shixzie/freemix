@@ -128,10 +128,13 @@ priv fn room_off(model: freemix.ui.StudioModel, press: RoomPress) -> Option<(str
     }
 }
 
+priv const ROOM_OVERLAY_OFF: str = "this overlay channel is already off"
+
 /// The reducer's sentences for this page. One it does not know is still a
 /// refusal, in general words.
 pub fn room_reason(text: str) -> (str, str) {
     for row in ROOM_REASONS { if row.0 == text { return (row.1.clone(), row.2.clone()) } }
+    if text == ROOM_OVERLAY_OFF { return ("This overlay is already off.", "Esta superposición ya está quitada.") }
     if text.starts_with("Mix ") && text.ends_with(" needs an idle Preview bus for this Stinger.") {
         return ("That mix needs a free Preview for this Stinger.", "Esa mezcla necesita una vista previa libre para este stinger.")
     }
@@ -142,6 +145,7 @@ pub fn room_reason(text: str) -> (str, str) {
 pub fn room_reasons() -> Vec<(str, str)> {
     let out: Vec<(str, str)> = [room_reason("Mix 2 needs an idle Preview bus for this Stinger."), room_reason("")]
     for row in ROOM_REASONS { out.push((row.1.clone(), row.2.clone())) }
+    out.push(room_reason(ROOM_OVERLAY_OFF))
     out
 }
 

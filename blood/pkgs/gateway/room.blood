@@ -161,6 +161,9 @@ priv struct RoomDesk {
     /// The last position of each sign-in that was sent. Its page can send it once more if the answer was lost.
     moves: Vec<(str, str)> = []
     presses: Vec<RoomPressed> = []
+    told: Vec<RoomTold> = []
+    /// Presses that are carried out at this moment, and since when.
+    working: Vec<(str, u64)> = []
 }
 
 /// A press that waits for the project's disk. Its page asks for the answer until it has it. A session has one at a time:
@@ -175,10 +178,46 @@ priv struct RoomPressed {
     /// With `mark`: what stood on the mixes at the press.
     seen: Option<freemix.ingress.PreviewBook> = .None
     level: str = ""
+    /// Which button, once `command` is known.
+    op: str = ""
+    /// Whether the log says that it was sent again.
+    noted: bool = false
     since_ms: u64
     /// When its page last asked.
     seen_ms: u64
 }
+
+/// A press that has its answer. Its page sends it once more if it did not hear the answer, and gets the first one: the
+/// show may have moved on since, by this very press.
+priv struct RoomTold {
+    session: str
+    id: str
+    op: str
+    caller: freemix.ingress.CallerContext
+    command: Option<freemix.protocol.CommandMessage>
+    level: str
+    /// None: the show accepted `command`, and its own receipt is the answer. Else whether it was done, and why not.
+    said: Option<(bool, str)>
+    /// Whether the log says that it was sent again.
+    noted: bool = false
+    at_ms: u64
+}
+
+/// What is known of a press when it comes.
+priv enum RoomLook {
+    /// It was answered, as the row says.
+    Told(RoomTold)
+    /// It was answered, to somebody whose rights are others now.
+    Strange
+    /// The first one is carried out at this moment.
+    Working
+    /// This request carries it out, until `room_free`. The row is there if it waits for the disk.
+    Own(Option<RoomPressed>)
+}
+
+/// Answered presses that are remembered for `ROOM_FORGET_MS`: of all sign-ins, and of one, whose oldest goes first.
+priv const MAX_ROOM_TOLD: u64 = 256
+priv const MAX_ROOM_TOLD_EACH: u64 = 16
 
 /// Presses that wait at once. The next one is refused before anything of it is sent.
 priv const MAX_ROOM_WAITING: u64 = 32
@@ -211,6 +250,50 @@ priv fn room_keep(mut desk: RoomDesk, press: RoomPressed) {
 }
 
 priv fn room_drop(mut desk: RoomDesk, id: str) { desk.presses.retain { row => row.id != id } }
+
+/// Moves of a fader or a T-bar come many times a second. One that is sent again is the same command, or has a newer one
+/// behind it. That of a T-bar is judged again (`moves`): it is for its own T-bar only.
+priv fn room_rides(op: str) -> bool { op is "gain" | "bar-move" }
+
+/// Looks once, so that of two requests with the same press only one carries it out.
+priv fn room_look_up(mut desk: RoomDesk, id: str, op: str, caller: freemix.ingress.CallerContext, now_ms: u64) -> RoomLook {
+    if room_first(desk, id, now_ms) is .Some(row) {
+        if !row.caller.same(caller) { return .Strange }
+        for kept in mut desk.told { if kept.id == id { kept.noted = true } }
+        return .Told(row.clone())
+    }
+    if !room_rides(op) {
+        desk.working.retain { row => room_within(now_ms, row.1, ROOM_FORGET_MS) }
+        if desk.working.any({ row => row.0 == id }) { return .Working }
+        desk.working.push((id.clone(), now_ms))
+    }
+    .Own(room_pressed(desk, id))
+}
+
+/// To be called once the press waits in `presses` or has its answer in `told`.
+priv fn room_free(mut desk: RoomDesk, id: str) { desk.working.retain { row => row.0 != id } }
+
+/// Keeps the first answer to a press. No other one takes its place.
+priv fn room_remember(mut desk: RoomDesk, press: RoomPressed, op: str, reply: RoomReply, now_ms: u64) {
+    if room_rides(op) || room_first(desk, press.id, now_ms).is_some() { return }
+    desk.told.retain { row => room_within(now_ms, row.at_ms, ROOM_FORGET_MS) }
+    let own: u64 = 0
+    let oldest: u64 = 0
+    for i in 0..desk.told.len() {
+        if desk.told[i].session != press.session { continue }
+        if own == 0 { oldest = i }
+        own += 1
+    }
+    if own >= MAX_ROOM_TOLD_EACH { let _ = desk.told.try_remove(oldest) } else if desk.told.len() >= MAX_ROOM_TOLD { let _ = desk.told.try_remove(0) }
+    let receipt = reply.ok && press.command.is_some()
+    desk.told.push(RoomTold { session: press.session.clone(), id: press.id.clone(), op: op.clone(), caller: press.caller, command: press.command.clone(),
+        level: press.level.clone(), said: if receipt { .None } else { .Some((reply.ok, reply.why.clone())) }, noted: press.noted, at_ms: now_ms })
+}
+
+priv fn room_first(desk: RoomDesk, id: str, now_ms: u64) -> Option<RoomTold> {
+    for row in desk.told { if row.id == id && room_within(now_ms, row.at_ms, ROOM_FORGET_MS) { return .Some(row.clone()) } }
+    .None
+}
 
 priv fn room_desk() -> std.sync.Mutex<RoomDesk> { std.sync.Mutex.new(RoomDesk {}) }
 
@@ -445,7 +528,8 @@ priv fn room_state(room: std.sync.Mutex<RoomDesk>, caller: freemix.ingress.Calle
 priv struct RoomReply {
     ok: bool
     /// The frame the show gave the command. What acts at once has none, and
-    /// gets the show's frame at the answer, which is the same one or the next.
+    /// gets the show's frame at the answer: the same one or the next, or a much
+    /// later one if the press waited for the disk or was sent again.
     frame: Option<u64> = .None
     revision: u64 = 0
     /// Why not, in the page's two languages.
@@ -607,9 +691,9 @@ priv fn room_bar(op: str, form: str, role: freemix.protocol.Role, hands: Option<
     .Some(.Ok(.Bank { operation }))
 }
 
-priv fn room_answered(said: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>, press: RoomPressed) -> RoomReply {
+priv fn room_answered(said: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>, level: str) -> RoomReply {
     match (try freemix.api.api_command_ack(said)) {
-        .Ok(ack) => RoomReply { ok: true, frame: ack.scheduled_frame, revision: ack.revision, db: press.level.clone() },
+        .Ok(ack) => RoomReply { ok: true, frame: ack.scheduled_frame, revision: ack.revision, db: level.clone() },
         .Err(.CommandRejected { code, .. }) if code == freemix.ingress.PREVIEW_CHANGED_CODE => room_moved(),
         .Err(.CommandRejected { code, .. }) if code == freemix.ingress.TBAR_REPLACED_CODE => room_other_bar(),
         .Err(.CommandRejected { code, .. }) if code == freemix.ingress.TBAR_MOVED_CODE => room_let_go(),
@@ -628,7 +712,7 @@ priv fn room_send(room: std.sync.Mutex<RoomDesk>, press: RoomPressed, now_ms: u6
         let _ = freemix.ingress.Authority.settled(freemix.ingress.ShowMark { orders: false, ..mark }, true)
         said = try freemix.ingress.Authority.outcome(press.caller, command, false)
     }
-    if !(said is .Err(.Pending)) { return room_answered(said, press) }
+    if !(said is .Err(.Pending)) { return room_answered(said, press.level) }
     room.with { mut desk => room_keep(mut desk, press) }
     RoomReply { ok: false, wait: true }
 }
@@ -643,7 +727,26 @@ priv fn room_ask(room: std.sync.Mutex<RoomDesk>, move press: RoomPressed, comman
         return RoomReply { ok: false, wait: true }
     }
     room.with { mut desk => room_drop(mut desk, press.id) }
-    room_answered(said, press)
+    room_answered(said, press.level)
+}
+
+/// The first answer to a press that was answered before. Nothing is judged or sent again.
+priv fn room_again(row: RoomTold) -> RoomReply needs { freemix.ingress.Authority } {
+    if row.said is .Some((ok, why)) { return RoomReply { ok, why: why.clone() } }
+    let .Some(command) = row.command else { return room_busy() }
+    let said = try freemix.ingress.Authority.outcome(row.caller, command, false)
+    // A show without a queue answers nobody who comes back. The same command again gets its receipt.
+    if said is .Err(.Pending) && freemix.ingress.Authority.waiting().is_none() { said = try freemix.ingress.Authority.submit(row.caller, command) }
+    if said is .Err(.Pending) { return RoomReply { ok: false, wait: true } }
+    room_answered(said, row.level)
+}
+
+/// For the daemon's log. `op` is what a client wrote until the show was asked, so only a short plain word is repeated.
+priv fn room_note_again(op: str, what: str) needs { freemix.web_access.WebAccess } {
+    let plain = op.len() <= 16
+    for b in std.bytes.of_str(op) { if !((b >= 'a' && b <= 'z') || b == '-') { plain = false } }
+    let name = if plain { op.clone() } else { "unknown" }
+    freemix.web_access.WebAccess.note("freemixd: control room: a page sent its press \"${name}\" again, ${what}")
 }
 
 priv fn room_busy() -> RoomReply { room_refused(.Unavailable { detail: "" }) }
@@ -654,18 +757,53 @@ priv fn room_behind() -> RoomReply {
 
 /// Answers `/room/do`, whose session and form key were checked.
 priv fn room_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemix.ingress.CallerContext, form: str) -> http.Response
-    needs { http.App, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock } {
+    needs { http.App, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock, freemix.web_access.WebAccess } {
     let now = std.sys.Clock.now() / 1_000_000
     let once = field(form, "once")
     if once.len() != 32 { return room_json(400, room_no("Reload this page.", "Vuelve a cargar esta página.")) }
     // The page sends a press without an answer once more. It acts once.
     let id = "web-${std.enc.hex_32(std.crypto.sha256("${caller.principal_id}\n${once}"))}"
-    let held: Option<RoomPressed> = room.with { desk => room_pressed(desk, id) }
+    let look: RoomLook = room.with { mut desk => room_look_up(mut desk, id, field(form, "op"), caller, now) }
+    match look {
+        .Told(row) => room_repeat(room, session, caller, form, row, now),
+        .Strange => room_told(room, session, caller, form, room_busy()),
+        .Working => room_json(200, RoomReply { ok: false, wait: true }),
+        .Own(held) => {
+            let res = room_press(room, session, caller, form, id, held, now)
+            room.with { mut desk => room_free(mut desk, id) }
+            res
+        }
+    }
+}
+
+/// Answers a press that was answered before. The log has one line for it, however often the page asks.
+priv fn room_repeat(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemix.ingress.CallerContext, form: str, row: RoomTold, now: u64) -> http.Response
+    needs { http.App, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock, freemix.web_access.WebAccess } {
+    if !room.with({ mut desk => room_allows(mut desk, session.key, now) }) {
+        return room_json(429, room_no("Too many presses at once. Wait a second.", "Demasiadas pulsaciones a la vez. Espera un segundo."))
+    }
+    if !row.noted { room_note_again(row.op, "and got its first answer") }
+    let reply = room_again(row)
+    if reply.wait { return room_json(200, reply) }
+    room_told(room, session, caller, form, reply)
+}
+
+/// Carries out a press, or goes on with it. `held`: it waits for the disk since an earlier request.
+priv fn room_press(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemix.ingress.CallerContext, form: str, id: str, held: Option<RoomPressed>, now: u64) -> http.Response
+    needs { http.App, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock, freemix.web_access.WebAccess } {
     if held is .Some(row) {
         if !row.caller.same(caller) { return room_told(room, session, caller, form, room_busy()) }
         if row.command is .Some(sent) {
-            let reply = room_ask(room, row.clone(), sent, now)
+            // It was not told to wait, or did not hear that. One line says so, however often the page asks.
+            let press = row.clone()
+            if !press.noted && field(form, "held") != "1" {
+                room_note_again(press.op, "while the first one waits for the project's disk")
+                press.noted = true
+            }
+            let asked = press.clone()
+            let reply = room_ask(room, move press, sent, now)
             if reply.wait { return room_json(200, reply) }
+            room.with { mut desk => room_remember(mut desk, asked, asked.op, reply, now) }
             return room_told(room, session, caller, form, reply)
         }
         // Its page was away too long. Others may have gone out since.
@@ -681,7 +819,7 @@ priv fn room_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemi
         }
         if room.with({ desk => room_waits(desk, session.key, now) }) { return room_json(409, room_behind()) }
     }
-    let own = held ?? RoomPressed { session: session.key.clone(), id: id.clone(), caller, since_ms: now, seen_ms: now }
+    let own = held.clone() ?? RoomPressed { session: session.key.clone(), id: id.clone(), caller, since_ms: now, seen_ms: now }
     own.seen_ms = now
     let op = field(form, "op")
     let level = ""
@@ -753,9 +891,11 @@ priv fn room_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemi
         if seen is .Some(book) { own.caller.aimed = book.aim(command) }
         own.command = .Some(freemix.api.api_command(command, id, .None))
         own.level = level
+        own.op = field(form, "op")
         reply = room_send(room, own, now)
         if reply.wait { return room_json(200, reply) }
     }
+    room.with { mut desk => room_remember(mut desk, own, field(form, "op"), reply, now) }
     room_told(room, session, caller, form, reply)
 }
 

@@ -99,7 +99,9 @@ test "web room: a movement from an older look moves nothing, also at the same pl
             assert rm_do(server, jar, key, 3, rb_form("bar-move", first, 8_000)).1.ok
             // The answer to the last one was lost, and the page sends the same press again: it is no second hand.
             let hand = rb_seen()
-            assert rm_do(server, jar, key, 3, rb_form("bar-move", first, 8_000)).1.ok && rb_seen() == hand
+            let (_, same) = rm_do(server, jar, key, 3, rb_form("bar-move", first, 8_000))
+            // The page goes on from the place in this answer.
+            assert same.ok && same.hands == [hand.clone()].to_vec() && rb_seen() == hand
             let sent = MixerProbe.sent().len()
             // It was on its way for long. The hand has gone on since.
             let (_, late) = rm_do(server, jar, key, 4, rb_form("bar-move", start, 2_000))
@@ -153,6 +155,10 @@ test "web room: of two hands on a T-bar the one that saw less lets go, and whoev
             // An end is for the T-bar and not for a place: it needs no newest look.
             let (_, done) = rm_do(server, jar, key, 10, rb_form("bar-commit", mine))
             assert done.ok && done.state is .Some(after) && after.view.program == preview && after.view.preview == program && after.view.bars.is_empty() && rb_program() == preview
+            // Its answer was lost. The T-bar is gone by this very press, so the same press is no refusal, and a new one is.
+            let (_, done_again) = rm_do(server, jar, key, 10, rb_form("bar-commit", mine))
+            assert done_again.ok && done_again.revision == done.revision && rb_program() == preview
+            assert rm_do(server, jar, key, 11, rb_form("bar-commit", mine)).1.why == room_no_bar().why && rb_program() == preview
         } } }
     }
 }
