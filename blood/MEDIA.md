@@ -135,6 +135,25 @@ much red, and 13 in HLG. Use `--linear-video` where that matters: it has no
 table. The test `hdr match` holds these bounds for 12 colors of each kind,
 through the real FFmpeg and beside a linear show.
 
+How fast this is. Converting costs much more than playing the same file as SDR.
+Measured on 28 December 2026 with the reader's own filters and FFmpeg 9.1 on an
+ARM server with four processors (Neoverse N1), one HEVC clip in 10 bits at a
+time, as fast as it would go. Other work took part of the computer meanwhile,
+so an idle one may do somewhat better:
+
+| Clip and show | Without conversion | Converted |
+|---|---|---|
+| 1080p in a 1080p show | 68 pictures a second, 47 ms of processor time each | 24 pictures a second, 117 ms |
+| UHD in a 1080p show | 18 pictures a second, 168 ms | 15 pictures a second, 232 ms |
+| UHD in a UHD show | 17 pictures a second, 193 ms | 7 pictures a second, 468 ms |
+
+So this computer does not keep up with one converted 1080p clip at 50 pictures
+a second, is at its limit with one at 25, and does not play this UHD clip at 25
+even without conversion. Try your own clips on your own computer before a show.
+A clip that is too slow stutters; convert it to SDR beforehand. The conversion
+works at the size of the show, so a clip that is enlarged costs as much as one
+of the show's size.
+
 The table is made once in each run of the daemon for each kind of HDR (PQ or
 HLG, and each set of primaries). That takes one to two seconds of processor
 time in a process beside the show, and the first input of that kind appears
