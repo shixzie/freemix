@@ -196,6 +196,37 @@ priv fn comb_over(sum: [f32; 8], count: u64) -> bool {
     all * 255.0 > (COMB_FLOOR * count.to_i64()).to_f32() + 0.5
 }
 
+/// The margin of `sticks_out` on a straight signal, without the part for the
+/// gap. A thirty-second of a code more: whole codes are a sixteenth from it at
+/// the least, so rounding cannot turn a tie there.
+@inline(always)
+priv fn comb_margin() -> f32 { (COMB_MARGIN.to_f32() + 0.03125) / 255.0 }
+
+/// `sticks_out` on a straight signal.
+@inline(always)
+priv fn float_sticks_out(v: f32, a: f32, b: f32) -> bool {
+    let high = if a > b { a } else { b }
+    let low = if a < b { a } else { b }
+    let room = comb_margin() + (high - low) / COMB_GAP.to_f32()
+    v > high + room || v < low - room
+}
+
+/// Where the two pixels start whose mean a deinterlaced pixel is.
+priv fn float_fields(signal: [f32], width: u64, height: u64, x: u64, y: u64, mode: u64) -> (u64, u64) {
+    let line = width * 4
+    let own = y * line + x * 4
+    let even = own - y % 2 * line
+    let odd = if y % 2 == 0 && y + 1 < height { own + line } else { own }
+    if mode == 0 { return (own, if y % 2 == 0 { odd } else { even }) }
+    if mode == 1 { return (even, even) }
+    if mode == 2 { return (odd, odd) }
+    if y % 2 == 0 || !is_float_combed(signal, width, height, x - x % COMB_GROUP, y) { return (own, own) }
+    let below = if y + 1 < height { own + line } else { even }
+    // `comb_pixel`
+    for k in 0..4 { if float_sticks_out(signal[own + k], signal[even + k], signal[below + k]) { return (even, below) } }
+    (own, own)
+}
+
 /// `apply_video_effect` on a straight signal. Results are not clipped, so a
 /// later effect can bring back what an earlier one pushed out of range.
 pub fn apply_float_effect(signal: [f32], width: u64, height: u64, effect: VideoEffect) -> Vec<f32> fails { FloatError } {
@@ -236,25 +267,7 @@ pub fn apply_float_effect(signal: [f32], width: u64, height: u64, effect: VideoE
                     }
                 }
                 .Deinterlace { mode } => {
-                    let even = y - y % 2
-                    let odd = std.num.min(even + 1, last)
-                    let own = if mode == 1 { even } else if mode == 2 { odd } else { y }
-                    let other = if mode != 0 { own } else if y == even { odd } else { even }
-                    if mode == 3 && y % 2 == 1 && is_float_combed(signal, width, height, x - x % COMB_GROUP, y) {
-                        let below = if y < last { y + 1 } else { even }
-                        // `comb_pixel`: what lies between both lines stays.
-                        let out_of = false
-                        for k in 0..4 {
-                            let (v, a, b) = (signal[i + k], signal[(even * width + x) * 4 + k], signal[(below * width + x) * 4 + k])
-                            if (v > a && v > b) || (v < a && v < b) { out_of = true }
-                        }
-                        if out_of {
-                            own = even
-                            other = below
-                        }
-                    }
-                    let first = (own * width + x) * 4
-                    let second = (other * width + x) * 4
+                    let (first, second) = float_fields(signal, width, height, x, y, mode)
                     for k in 0..4 { out[i + k] = (signal[first + k] + signal[second + k]) / 2.0 }
                 }
                 _ => {

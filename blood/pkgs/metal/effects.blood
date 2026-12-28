@@ -13,8 +13,8 @@ static int3 rounded(int3 n, int d) {
 // CPU, with its constants packed into `rule` by `comb_rule`.
 static bool combed(device const uchar4 *src, uint w, uint h, uint x, uint y, uint rule) {
     if (h < 5) return true;
-    int least = int(rule & 255u), across = int((rule >> 8) & 15u), within = int((rule >> 12) & 15u), middle = int((rule >> 16) & 255u);
-    uint group = rule >> 24, count = min(group, w);
+    int least = int(rule & 255u), across = int((rule >> 8) & 15u), within = int((rule >> 12) & 15u), middle = int((rule >> 16) & 15u);
+    uint group = (rule >> 20) & 15u, count = min(group, w);
     uint left = min(x - x % group, w - count), top = min(max(y, 2u) - 2, h - 5);
     int4 sum = int4(0);
     for (uint i = top*w + left; i < top*w + left + count; i++) {
@@ -32,8 +32,10 @@ static int4 field_pixel(device const uchar4 *src, uint w, uint h, uint x, uint y
     if (mode == 3) {
         if (y == a) return even;
         int4 next = int4(src[(y+1 < h ? y+1 : a)*w+x]);
-        // `comb_pixel`: what lies between both lines stays.
-        if (!any(odd > max(even, next)) && !any(odd < min(even, next))) return odd;
+        // `comb_pixel`: what lies between both lines, or hardly outside, stays.
+        int4 high = max(even, next), low = min(even, next);
+        int4 room = (high - low) / int(rule >> 27) + int((rule >> 24) & 7u);
+        if (!any(odd > high + room) && !any(odd < low - room)) return odd;
         return combed(src, w, h, x, y, rule) ? (even + next + 1) >> 1 : odd;
     }
     return (even + odd + 1) >> 1;
@@ -77,7 +79,8 @@ kernel void layer_effects(device const uchar4 *src [[buffer(0)]], device uchar4 
 priv fn comb_rule() -> u32 {
     freemix.compositor.COMB_FLOOR.to_u32() | (freemix.compositor.COMB_ACROSS.to_u32() << 8)
         | (freemix.compositor.COMB_WITHIN.to_u32() << 12) | (freemix.compositor.COMB_MIDDLE.to_u32() << 16)
-        | (freemix.compositor.COMB_GROUP.to_u32() << 24)
+        | (freemix.compositor.COMB_GROUP.to_u32() << 20) | (freemix.compositor.COMB_MARGIN.to_u32() << 24)
+        | (freemix.compositor.COMB_GAP.to_u32() << 27)
 }
 
 priv fn effect_code(step: freemix.compositor.VideoEffect) -> [u32; 3] fails { MetalError } {

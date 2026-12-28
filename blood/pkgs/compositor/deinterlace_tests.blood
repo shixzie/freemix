@@ -14,6 +14,10 @@ priv struct FieldMove {
     dy: u64 = 0
     /// Only a box of 120 by 80 moves, over a still background.
     object: bool = false
+    /// `di_hard` instead of `di_scene`.
+    hard: bool = false
+    /// How far mode 3 must be above mode 1, in decibels.
+    ahead: f64 = -1.0
 }
 
 @overflow(wrap)
@@ -43,6 +47,15 @@ priv fn di_scene(x: u64, y: u64, k: u64) -> u8 {
     clamp_u8_i64(v)
 }
 
+/// A harder pattern, like a test card: flat boxes with hard edges, bars of six
+/// lines and bright hairlines on a slant.
+priv fn di_hard(x: u64, y: u64, k: u64) -> u8 {
+    let v = di_hash(x / 26, y / 22, k + 11)
+    if (x + y) % 37 == 0 || (x + 3 * y) % 71 < 2 { v = if k == 1 { 255i64 } else { 230i64 } }
+    if x % 64 < 8 && y / 6 % 2 == 1 { v = 255 - v }
+    clamp_u8_i64(v)
+}
+
 /// The progressive picture at a moment, counted in fields.
 priv fn di_view(m: FieldMove, time: u64) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity<u8>(DW * DH * 4)
@@ -53,7 +66,7 @@ priv fn di_view(m: FieldMove, time: u64) -> Vec<u8> {
                 if x >= left && x < left + 120 && y >= top && y < top + 80 { (x + 500 - left, y + 700 - top, true) } else { (x, y, false) }
             }
             for k in 0..3u64 {
-                let v = di_scene(sx, sy, k)
+                let v = if m.hard { di_hard(sx, sy, k) } else { di_scene(sx, sy, k) }
                 out.push(if flip { 255u8 - v } else { v })
             }
             out.push(255)
@@ -101,18 +114,30 @@ priv fn di_tenths(v: f64) -> str {
     "${n / 10}.${n % 10}"
 }
 
-test "deinterlace: the adaptive mode keeps a still picture and takes the combs out of a moving one" {
-    let moves: Vec<FieldMove> = [
-        FieldMove {}, FieldMove { dx: 1 }, FieldMove { dx: 3 }, FieldMove { dx: 13 }, FieldMove { dy: 2 }, FieldMove { dy: 3 }, FieldMove { dx: 5, dy: 3 },
-        FieldMove { dx: 4, object: true }, FieldMove { dx: 12, dy: 5, object: true }]
+/// Every line of the bottom field from the lines above and below: one field
+/// alone, but drawn more smoothly than mode 1.
+priv fn di_smooth(d: [u8], line: u64) -> Vec<u8> {
+    let out = d.to_vec()
+    for y in 0..d.len() / line {
+        if y % 2 == 0 { continue }
+        let up = (y - 1) * line
+        let down = if (y + 1) * line < d.len() { (y + 1) * line } else { up }
+        for i in 0..line { out[y * line + i] = mean_u8(d[up + i], d[down + i]) }
+    }
+    out
+}
+
+/// Prints how near each mode comes to the progressive picture, and says what
+/// mode 3 does worse than it may. `still` is what it must reach where nothing moves.
+priv fn di_judge(moves: [FieldMove], still: f64) -> Vec<str> {
     let wrong: Vec<str> = []
-    let table: Vec<str> = []
-    table.push("DEINTERLACE dB against the progressive picture (combed pixels)")
+    let table: Vec<str> = ["DEINTERLACE dB against the progressive picture (combed pixels)"]
     for m in moves {
         let truth = di_view(m, 0)
         let woven = di_weave(truth, di_view(m, 1), DW * 4)
-        let name = "${if m.object { "box" } else { "pan" }} ${m.dx},${m.dy}"
-        let row = "${name}: woven ${di_tenths(di_psnr(truth, woven))} (${di_combs(woven, DW, DH)})"
+        let before = di_combs(woven, DW, DH)
+        let name = "${if m.hard { "hard " } else { "" }}${if m.object { "box" } else { "pan" }} ${m.dx},${m.dy}"
+        let row = "${name}: woven ${di_tenths(di_psnr(truth, woven))} (${before})"
         let got: Vec<f64> = []
         let combs: Vec<u64> = []
         for mode in 0..4u64 {
@@ -121,22 +146,74 @@ test "deinterlace: the adaptive mode keeps a still picture and takes the combs o
             combs.push(di_combs(out, DW, DH))
             row = "${row}  mode ${mode} ${di_tenths(got[mode])} (${combs[mode]})"
         }
-        table.push(row)
-        let still = m.dx == 0 && m.dy == 0
-        let before = di_combs(woven, DW, DH)
-        if still {
+        table.push("${row}  smooth field ${di_tenths(di_psnr(truth, di_smooth(woven, DW * 4)))}")
+        if got[3] < got[1] + m.ahead { wrong.push("${name}: too far below one field, or too little above it") }
+        if m.dx == 0 && m.dy == 0 {
             // The woven picture is the truth here.
-            if got[3] < 35.0 || got[3] < got[0] + 8.0 || got[3] < got[1] + 8.0 { wrong.push("${name}: still detail is lost") }
+            if got[3] < still { wrong.push("${name}: still detail is lost") }
         } else {
-            if got[3] < got[1] - 1.0 { wrong.push("${name}: worse than one field") }
-            if got[3] < di_psnr(truth, woven) { wrong.push("${name}: worse than doing nothing") }
             if combs[3] * 10 > before { wrong.push("${name}: combs are left") }
         }
-        // Half of the picture stands still, and one field alone loses its detail.
-        if m.object && got[3] < got[1] + 3.0 { wrong.push("${name}: the still background is lost") }
     }
     provide { std.sys.SystemStdio } { for row in table { std.sys.Stdio.eprintln(row) } }
-    assert wrong == []
+    wrong
+}
+
+test "deinterlace: the adaptive mode keeps a still picture and takes the combs out of a moving one" {
+    // Where nothing moves it reaches 44.3 dB and not 99: on the two rows beside
+    // the one-pixel level line 139 pixels still pass for combs, where another
+    // edge crosses it. One field reaches 24.2 there. In the pictures with a box
+    // most of the picture stands still.
+    let moves: Vec<FieldMove> = [
+        FieldMove { ahead: 20.0 }, FieldMove { dx: 1, ahead: 3.0 }, FieldMove { dx: 3, ahead: 2.5 }, FieldMove { dx: 13, ahead: 2.0 },
+        FieldMove { dy: 1 }, FieldMove { dy: 2 }, FieldMove { dy: 3 }, FieldMove { dx: 5, dy: 3, ahead: 1.5 },
+        FieldMove { dx: 4, object: true, ahead: 9.0 }, FieldMove { dx: 12, dy: 5, object: true, ahead: 8.0 }]
+    assert di_judge(moves, 44.0) == []
+}
+
+test "deinterlace: what the adaptive mode reaches on a test card with hard edges and hairlines" {
+    // These limits are what the rule reaches, not what one would wish for. A
+    // move of one line for each field looks like still detail in one picture,
+    // so nothing is done about it, and slow moves up and down stay up to 2.8 dB
+    // below mode 1. A still hairline on a slant passes for a comb and is broken.
+    let moves: Vec<FieldMove> = [
+        FieldMove { hard: true, ahead: 3.4 }, FieldMove { dx: 1, hard: true, ahead: 0.4 }, FieldMove { dx: 3, hard: true, ahead: -0.3 },
+        FieldMove { dx: 13, hard: true, ahead: -0.3 }, FieldMove { dy: 1, hard: true, ahead: -2.8 }, FieldMove { dy: 2, hard: true, ahead: -2.1 },
+        FieldMove { dy: 3, hard: true, ahead: -1.9 }, FieldMove { dx: 5, dy: 3, hard: true, ahead: -1.4 },
+        FieldMove { dx: 4, hard: true, object: true, ahead: 2.6 }, FieldMove { dx: 12, dy: 5, hard: true, object: true, ahead: 2.4 }]
+    assert di_judge(moves, 22.0) == []
+}
+
+test "deinterlace: a still level line does not flicker under noise, on either field" {
+    let (width, height): (u64, u64) = (320, 24)
+    // Noise as strong as `sigma` codes, the same in all colours or not.
+    for grey in [false, true] {
+        for sigma in [1i64, 2] {
+            for at in [10u64, 11] {
+                let (wrong, jumps): (u64, u64) = (0, 0)
+                let last: Vec<u8> = []
+                for frame in 0..8u64 {
+                    let from: Vec<u8> = []
+                    for y in 0..height { for x in 0..width { for k in 0..4u64 {
+                        let sum: i64 = 0
+                        for n in 0..4u64 { sum += di_hash(x, y, frame * 16 + (if grey { 0u64 } else { k }) * 4 + n + 100) }
+                        let v = (if y == at { 220i64 } else { 100i64 }) + effect_round_div((sum - 510) * sigma * 10, 1478)
+                        from.push(if k == 3 { 255u8 } else { clamp_u8_i64(v) })
+                    } } }
+                    let out = apply_video_effect(from, width, height, .Deinterlace { mode: 3 })
+                    for y in at - 1..at + 2 {
+                        for i in y * width * 4..(y + 1) * width * 4 {
+                            if i % 4 == 3 { continue }
+                            if effect_diff(out[i], if y == at { 220u8 } else { 100u8 }) > 20 { wrong += 1 }
+                            if frame > 0 && effect_diff(out[i], last[i]) > 20 { jumps += 1 }
+                        }
+                    }
+                    last = move out
+                }
+                assert (grey, sigma, at, wrong, jumps) == (grey, sigma, at, 0u64, 0u64)
+            }
+        }
+    }
 }
 
 test "deinterlace: the adaptive mode gives back a still picture without single lines byte for byte" {

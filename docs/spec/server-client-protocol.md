@@ -4454,23 +4454,18 @@ schema 88).
 Protocol 2.117 adds a deinterlace layer effect (schema 89).
 
 - `deinterlace` joins the layer effect kinds after `flip` (kind byte 5 in
-  the binary layout), with one parameter `0..=2`: 0 blends each line pair
+  the binary layout), with one parameter `0..=3`: 0 blends each line pair
   (both lines become `(a + b + 1) / 2` per channel, alpha included), 1
   keeps the top field and 2 the bottom field (each line shows the even or
-  odd line of its pair); a last unpaired line stays. The native
-  compositor matches the CPU reference as closely as the other effects.
-- The parameter now goes to `3`, the adaptive mode, which is also what
-  vMix's Deinterlace switch selects. It keeps the top field on its lines.
-  A line of the bottom field stays where both fields fit together. Where
-  they are combed, its pixels that stick out from the lines above and
-  below become the mean of those two. Combs are found for groups of eight
-  pixels from the five lines around them, by comparing the differences
-  between the fields with those inside each field. It sees one picture
-  only, so a still pattern of alternating single lines counts as combed.
+  odd line of its pair); a last unpaired line stays. 3 is the adaptive
+  mode, which vMix's Deinterlace switch selects too; "Protocol 2.201" says
+  what it does. The native compositor matches the CPU reference as closely
+  as the other effects.
 - Durability (schema 89): a layer effect may be `deinterlace`; schema 88
   projects are refused.
 - Studio's EFFECTS inspector offers Deinterlace with a Fields choice
-  (Blend fields, Top field, Bottom field), with English and Spanish help.
+  (Blend fields, Top field, Bottom field, Motion adaptive), with English
+  and Spanish help.
 - 2.116 is refused.
 
 Protocol 2.118 adds Master plus seven aux buses A–G to the live mix
@@ -5455,6 +5450,16 @@ implementation).
 Protocol 2.201 is open: it collects the parts that missed 2.200 (Blood
 implementation). Each part adds its sentence here when it lands.
 
+- Parameter 3 of the layer effect `deinterlace` keeps its name and number
+  and changes its picture. It keeps the top field on its lines. A line of
+  the bottom field stays where both fields fit together. Where they are
+  combed, its pixels that stick out from the lines above and below by more
+  than 4 codes and a sixteenth of the gap between those two become their
+  mean. Combs are found for groups of eight pixels from the five lines
+  around them, by comparing the differences between the fields with those
+  inside each field. The effect sees one picture only: a still pattern of
+  alternating single lines and a still slanted hairline count as combed,
+  and a movement of one line for each field counts as still.
 - A virtual input may include `WireInputSource.Virtual.camera` with
   `WireCameraPlace.At` on creation to save its position in one edit with an
   expected revision, without moving the camera or writing a hardware preset.

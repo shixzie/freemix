@@ -217,6 +217,23 @@ priv fn comb_group(data: [u8], line: u64, i: u64) -> bool {
     std.simd.i32x8.reduce_add(sum) > (COMB_FLOOR * 8).to_i32()
 }
 
+/// `sticks_out` for each byte: zero where it does not. Beyond the margin `n`
+/// is above a whole sixteenth of the gap where `16 * n` is above the gap. A sum
+/// that stops at 255 decides alike: with 16 codes beyond the margin there is
+/// no room for a gap of 255.
+@inline(always) @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn comb_bytes(p: simd<u8, 32>, u: simd<u8, 32>, d: simd<u8, 32>) -> simd<u8, 32> {
+    let first = u > d
+    let (high, low) = (std.simd.u8x32.select(first, u, d), std.simd.u8x32.select(first, d, u))
+    let beyond = std.simd.u8x32.sat_sub(std.simd.u8x32.sat_sub(p, high) | std.simd.u8x32.sat_sub(low, p), std.simd.u8x32.splat(COMB_MARGIN.to_u8()))
+    let times: i64 = 1
+    while times < COMB_GAP {
+        beyond = std.simd.u8x32.sat_add(beyond, beyond)
+        times *= 2
+    }
+    std.simd.u8x32.sat_sub(beyond, std.simd.u8x32.sat_sub(high, low))
+}
+
 /// `adaptive_line` for an odd line `at` of at least eight pixels, with the
 /// five lines from `top` on to look at.
 @overflow(wrap) @budget(max_heap_allocs: 0)
@@ -228,9 +245,7 @@ priv fn adaptive_codes(data: [u8], line: u64, top: u64, at: u64, up: u64, down: 
             let p = std.simd.u8x32.load(data, at + i)
             let u = std.simd.u8x32.load(data, up + i)
             let d = std.simd.u8x32.load(data, down + i)
-            let first = u > d
-            // Zero in all four bytes of a pixel that lies between both.
-            let out_of = std.simd.u8x32.sat_sub(p, std.simd.u8x32.select(first, u, d)) | std.simd.u8x32.sat_sub(std.simd.u8x32.select(first, d, u), p)
+            let out_of = comb_bytes(p, u, d)
             let mean = px_mean(std.simd.i32x8.load(data, up + i), std.simd.i32x8.load(data, down + i))
             own = std.simd.i32x8.select(px_words(out_of) == px_all(0), own, mean)
         }

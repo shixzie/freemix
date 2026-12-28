@@ -14,13 +14,20 @@ namespace freemix.compositor
 pub const COMB_GROUP: u64 = 8
 /// The weights of the four differences between neighbouring lines, of the two
 /// inside the field that has three of the five lines, and of the one inside
-/// the other field. The first two are equal, so that an edge at the rim of the
-/// group and a single level line count as still. Combed: the first sum is
-/// above the others and `COMB_FLOOR` codes a pixel, which noise stays under.
-pub const COMB_ACROSS: i64 = 2
-pub const COMB_WITHIN: i64 = 2
-pub const COMB_MIDDLE: i64 = 3
-pub const COMB_FLOOR: i64 = 12
+/// the other field. Combed: the first sum is above the others by more than
+/// `COMB_FLOOR` a pixel. The second weight is above the first, so that a
+/// single level line on the line in question counts as still under noise too.
+/// Noise and a single level line beside it can still pass for a comb; there
+/// `COMB_MARGIN` keeps the pixels.
+pub const COMB_ACROSS: i64 = 8
+pub const COMB_WITHIN: i64 = 9
+pub const COMB_MIDDLE: i64 = 8
+pub const COMB_FLOOR: i64 = 48
+/// How far a pixel of a combed group must stick out from the lines above and
+/// below to be a comb: so many codes, and one more for each `COMB_GAP` codes
+/// between those two. The mean is far from both where they are far apart.
+pub const COMB_MARGIN: i64 = 4
+pub const COMB_GAP: i64 = 16
 pub const MAX_BLUR_RADIUS: u64 = 16
 
 @derive(Copy, Eq, Show)
@@ -183,14 +190,18 @@ fn is_combed(data: [u8], width: u64, height: u64, x: u64, y: u64) -> bool {
     COMB_ACROSS * across > within + COMB_FLOOR * count.to_i64()
 }
 
-/// A pixel of a combed group. What lies between the lines above and below is
-/// no comb, and keeps the detail.
+/// A pixel of a combed group. What lies between the lines above and below, or
+/// hardly outside, is no comb and keeps the detail.
 fn comb_pixel(p: Rgba8, up: Rgba8, down: Rgba8) -> Rgba8 {
     let out = sticks_out(p.r, up.r, down.r) || sticks_out(p.g, up.g, down.g) || sticks_out(p.b, up.b, down.b) || sticks_out(p.a, up.a, down.a)
     if out { mean_pixel(up, down) } else { p }
 }
 
-fn sticks_out(v: u8, a: u8, b: u8) -> bool { (v > a && v > b) || (v < a && v < b) }
+fn sticks_out(v: u8, a: u8, b: u8) -> bool {
+    let (low, high) = (std.num.min(a, b).to_i64(), std.num.max(a, b).to_i64())
+    let room = COMB_MARGIN + (high - low) / COMB_GAP
+    v.to_i64() > high + room || v.to_i64() < low - room
+}
 
 /// Line `y` of the adaptive deinterlacer.
 fn adaptive_line(data: [u8], width: u64, height: u64, y: u64, mut out: [u8]) {

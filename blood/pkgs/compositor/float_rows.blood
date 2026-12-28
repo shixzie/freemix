@@ -324,7 +324,10 @@ priv fn adaptive_signal(signal: [f32], width: u64, height: u64, y: u64, mut out:
             let v = std.simd.f32x4.load_slice(signal, y * line + i)
             if combed {
                 let (a, b) = (std.simd.f32x4.load_slice(signal, up + i), std.simd.f32x4.load_slice(signal, down + i))
-                let out_of = (v > freemix.types.f32x4_max(a, b)).bitmask() | (v < freemix.types.f32x4_min(a, b)).bitmask()
+                // `float_sticks_out`
+                let (high, low) = (freemix.types.f32x4_max(a, b), freemix.types.f32x4_min(a, b))
+                let room = std.simd.f32x4.splat(comb_margin()) + (high - low) / std.simd.f32x4.splat(COMB_GAP.to_f32())
+                let out_of = (v > high + room).bitmask() | (v < low - room).bitmask()
                 if out_of != 0 { v = (a + b) / std.simd.f32x4.splat(2.0) }
             }
             v.store_slice(mut out, i)
