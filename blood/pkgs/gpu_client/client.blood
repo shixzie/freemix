@@ -63,8 +63,8 @@ priv fn prepare_ring(mut link: Link, mut ring: freemix.picture_ring.Ring, ticket
     let .Ok(taken) = (try ring.begin(ticket.tag, c.output())) else { return retire(mut link, .Mismatch) }
     let .Some(order) = taken else { return .Busy }
     let work = order
-    for input in inputs {
-        if (try ring.add(mut work, c.source(), input.data)).is_err() {
+    for i in 0..inputs.len() {
+        if (try ring.add(mut work, if i == 0 { c.source() } else { c.inset() }, inputs[i].data)).is_err() {
             ring.cancel(work)
             return retire(mut link, .Lost)
         }

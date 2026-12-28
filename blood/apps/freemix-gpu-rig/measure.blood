@@ -6,7 +6,7 @@ priv fn measure_hd(mut link: freemix.gpu_client.Link, id: u64, mut rings: [freem
     c: freemix.gpu_job.Canvas, generation: u64)
     needs { freemix.process.Processes, std.sys.Clock, std.sys.Stdio, freemix.picture_ring.Sealed }
     fails { Failure, freemix.process.ProcError } {
-    let inputs = [source(c, 1, true), source(c, 12, false)]
+    let inputs = [source(c, 1, true), inset_source(c, 12)]
     for i in 0..31 {
         let overlay = freemix.gpu_job.Overlay {
             x: (7 * i + 3).to_u32(), y: (3 * i + 1).to_u32(), opacity: (3500 + i * 173).to_u32(), smooth: false
