@@ -338,7 +338,7 @@ priv fn sound_outputs(status: MediaStatus) -> Vec<(str, HeadphoneOutputStatus)> 
 priv fn show_facts(live: MediaState, status: MediaStatus) -> ShowFacts {
     let out = ShowFacts { costs: live.costs.clone() }
     if timecode_trouble(live.timecode) is .Some(t) { out.timecode = .Some((t.free_ms / 1_000, t.jumps)) }
-    out.surface = live.surface.map { c => (c.presses, c.pulls) }
+    out.surface = live.surface.map { move c => (c.presses, c.pulls) }
     for (name, s) in sound_outputs(status) { out.sounds.push((name.clone(), s.underruns, s.device_gaps)) }
     for d in status.destinations {
         if d.generation == 0 || !d.desired || !(d.state is "live" | "congested" | "recording" | "running") { continue }
