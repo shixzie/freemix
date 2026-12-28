@@ -79,5 +79,8 @@ pub fn ControlCore.adopt_idle(mut core: ControlCore, checkpoint: freemix.persist
 }
 
 pub fn ControlCore.idle_flushed(mut core: ControlCore, checkpoint: freemix.persistence.IdleCheckpoint) {
-    if core.project_sha256 == checkpoint.digest() { core.pending_manifest_sync = false }
+    if core.project_sha256 != checkpoint.digest() { return }
+    core.pending_manifest_sync = false
+    // This flush did what a failed check could not. Nobody is refused for that check any more.
+    if core.uncertain_checkpoint.is_none() { core.check_failure = .None }
 }

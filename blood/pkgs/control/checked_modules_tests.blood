@@ -28,3 +28,31 @@ test "checked modules: only what the host has tried is loaded, and an upload of 
         assert open_control_project(core, SW_ROOT)?.script_modules.index(digest).is_some()
     }
 }
+
+test "checked modules: a disk that fails is asked again for a module that was checked, and never for another" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let first = sw_core()?
+        let source = sw_send(mut first, WASM_CUTTER)?
+        let digest = sw_digest(sw_bytes(WASM_CUTTER))
+        assert sw_do(mut first, .Admin, "set", sw_set(1, source))? == "accepted"
+        assert freemix.persistence.ProjectPersistence.load_asset(SW_ROOT, digest)?.len() > 0
+        let none: Vec<str> = []
+        let own: Vec<str> = [digest.clone()]
+        // The first read would fail and the second would not. Neither takes place, and the row speaks of no disk.
+        provide { AssetReads.Live } { provide { PoorAssets(1) } {
+            let open = recover_control_core(sw_config().with_checked_modules(.Some(none)), SW_ROOT)?
+            for second in 1..=100u64 {
+                assert sw_issue(mut open, 1)? == "script_module_missing" && unread_module(open, source).is_empty()
+                let _ = tick_control_in_place(mut open, second, second * 1_000)
+            }
+            assert AssetReads.seen() == 0 && open.script_modules.index(digest).is_none()
+        } }
+        provide { AssetReads.Live } { provide { PoorAssets(1) } {
+            let open = recover_control_core(sw_config().with_checked_modules(.Some(own)), SW_ROOT)?
+            assert sw_issue(mut open, 1)? == "script_module_unread" && AssetReads.seen() == 1
+            let _ = tick_control_in_place(mut open, 1, 2_000)
+            assert sw_issue(mut open, 1)? == "" && AssetReads.seen() == 2
+            assert open.script_modules.index(digest).is_some()
+        } }
+    }
+}
