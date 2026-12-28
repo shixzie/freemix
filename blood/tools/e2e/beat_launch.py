@@ -46,11 +46,13 @@ class Client:
         text = Path("pkgs/protocol/version.blood").read_text()
         version = {k: int(re.search(f"PROTOCOL_{k.upper()}: u16 = (\\d+)", text).group(1)) for k in ("major", "minor")}
         self.program = self.revision = self.fault = None
+        self.closing = False
         self.link = socket.create_connection(("127.0.0.1", d.control), 10)
+        self.link.settimeout(None)
         self.lines = self.link.makefile("rw", encoding="utf-8", newline="\n")
         hello = {"protocol": version, "build": "e2e", "client_type": "Cli", "desired_role": "Viewer", "resume_cursor": None}
-        self.lines.write("Bearer " + d.keys["viewer"] + "\n" + json.dumps({"Client": {"0": {"Handshake": {"0": hello}}}}, separators=(",", ":")) + "\n")
-        self.lines.flush()
+        self.lines.write("Bearer " + d.keys["viewer"] + "\n")
+        self.send("Handshake", hello)
         threading.Thread(target=self.follow, daemon=True).start()
         until(lambda: self.program, lambda program: program is not None or self.fault, 10)
         assert not self.fault, self.fault
@@ -58,7 +60,12 @@ class Client:
     def __enter__(self):
         return self
 
+    def send(self, kind, body):
+        self.lines.write(json.dumps({"Client": {"0": {kind: {"0": body}}}}, separators=(",", ":")) + "\n")
+        self.lines.flush()
+
     def __exit__(self, *_):
+        self.closing = True
         try:
             self.link.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -70,25 +77,30 @@ class Client:
             for line in self.lines:
                 message = json.loads(line).get("Server", {}).get("0", {})
                 if "Error" in message:
-                    self.fault = line[:400]
+                    raise AssertionError(line[:400])
+                if "Heartbeat" in message:
+                    beat = message["Heartbeat"]["0"]
+                    self.send("HeartbeatAcknowledgement", {"server": beat["server"], "heartbeat_sequence": beat["sequence"],
+                                                           "received_at_ms": time.monotonic_ns() // 1_000_000})
                 if "Snapshot" in message:
                     assert self.program is None, "a second snapshot would hide a missing event"
                     self.take(message["Snapshot"]["0"]["revision"], message["Snapshot"]["0"]["desired_program"])
                 if "DurableEventBatch" in message:
                     batch = message["DurableEventBatch"]["0"]
-                    program = {"value": self.program}
+                    program = self.program
                     for event in batch["events"]:
                         if event["event_type"] in ("desired_switcher", "playlist_changed"):
                             (body,) = json.loads(event["payload"]).values()
                             program = body["program"]
                     self.take(batch["cursor"]["revision"], program)
-        except (AssertionError, KeyError, ValueError) as why:
-            self.fault = repr(why)
-        except OSError:
-            pass
+            raise AssertionError("the daemon closed the client's link")
+        except Exception as why:  # whatever it is, `agrees` must not mistake it for an old Program
+            if not self.closing:
+                self.fault = repr(why)
 
     def take(self, revision, program):
-        self.revision, self.program = revision, program["value"]
+        assert isinstance(program, int), program
+        self.revision, self.program = revision, program
 
     def agrees(self, d, what, seconds=3):
         """The daemon's own answer comes from the show, this client's from events."""
