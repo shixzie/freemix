@@ -105,8 +105,11 @@ mixed, said while the guest still agreed, is not taken back:
 
 - With a delay of N ms on a bus, the guest is heard on that bus for N ms more.
 - A mix that feeds back into Program carries the guest for one or two ticks more.
+- Off air, a finished mix on its way to a listener plays out, 200 ms at most: the
+  packets of an intercom channel's page, a capture node's loudspeaker, and
+  headphones, also when they have this guest alone.
 
-Emptying either would take everybody off the air.
+Emptying the first two would take everybody off the air.
 
 Browser inputs run in isolated profiles/processes. Their network policy can
 block loopback, RFC1918, metadata-service, and file access. Downloads, popups,

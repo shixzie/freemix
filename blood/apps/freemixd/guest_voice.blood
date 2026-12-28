@@ -18,13 +18,15 @@ namespace freemixd_main
 /// `hold` is what the guest's connection asks for, whatever the show's rate is.
 /// Without one, `base` stays as it is: another transport smooths its own sound.
 priv fn guest_voice_queue(base: freemix.audio.SourceSyncConfig, hold: u64) -> freemix.audio.SourceSyncState fails { MediaError } {
+    if hold == 0 { return output_side(base)? }
     let config = base
-    if hold > 0 {
-        config.target_fill_frames = hold
-        config.max_fill_frames = freemix.guest.media_voice_most(hold)
-        config.capacity_frames = config.max_fill_frames
-    }
-    output_side(config)?
+    config.target_fill_frames = hold
+    config.max_fill_frames = freemix.guest.media_voice_most(hold)
+    config.capacity_frames = config.max_fill_frames
+    let voice = output_side(config)?
+    // It is always read a little beside its samples, and a voice needs its treble.
+    voice.read_curved()
+    move voice
 }
 
 /// Sound that comes in larger pieces needs more. What waits stays.
@@ -40,5 +42,22 @@ priv fn end_guest_voices(mut t: Talkback, before: [(u64, u64)]) {
     for (guest, generation) in before {
         if t.linked.contains((guest, generation)) { continue }
         t.paths.retain { p => p.guest != guest || p.generation != generation }
+    }
+}
+
+/// Whom the producer hears, with the term of each: the line that carries them
+/// may hold 200 ms, and only voices on an input are in `withdraw_guest_voices`.
+/// When one of the last tick may no longer be heard, all that waits there goes,
+/// because it is one mix. To stop listening is no end of a permission.
+priv fn settle_talk_ears(mut t: Talkback, move now: Vec<(u64, u64, u64)>) {
+    let gone = false
+    for (guest, generation, term) in t.ears {
+        if !(t.paths.any { p => p.guest == guest && p.generation == generation && p.term == term && p.audio_in }) { gone = true }
+    }
+    t.ears = move now
+    if !gone { return }
+    if t.seat.take() is .Some(seat) {
+        trim_talk_out(mut seat.out, 0)
+        t.seat = .Some(move seat)
     }
 }

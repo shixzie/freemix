@@ -3,9 +3,11 @@
 # part of a word in FM_SECONDS (170) seconds. Real clocks differ by 0.05 per cent at most and slip as far in 11 minutes.
 # At 60 only: with 0.2 per cent the reserve is nearly used up, and by the model a show at 24 still breaks a slow guest off
 # 4 to 5 times an hour. With 0.05 per cent the model has no break at any show rate.
+# At the end one guest closes the connection while speaking and an operator removes the other one: Program's recording may
+# not have what still waited in the show then (RC-002). Without the drop it has all that was sent.
 # No browser and no sound server: the guests send the requests of the guest page, and a listener of an intercom channel
 # takes the packets that the listen-only page takes.
-# Needs freemixd and freemix-cli in $FM_BIN, and python3. It measures times: a quiet machine.
+# Needs freemixd and freemix-cli in $FM_BIN, ffmpeg and python3. It measures times: a quiet machine.
 . tools/e2e/web_lib.sh
 for name in freemixd freemix-cli; do [ -x "$FM_BIN/$name" ] || { echo "FAIL $name is not built"; exit 1; }; done
 export PYTHONPATH=tools/e2e
