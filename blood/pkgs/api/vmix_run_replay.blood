@@ -579,6 +579,15 @@ priv fn vmix_replay_recording(mut job: VmixJob, mut presets: VmixPresets, want: 
 
 priv const VMIX_REEL: str = "vMix export"
 
+/// After every reel of the show, also those that the status had no room for:
+/// an ID in use would replace that reel.
+priv fn vmix_free_reel(reels: freemix.protocol.ReelStatusMessage) -> u64 fails { ApiError } {
+    let last: u64 = if reels.library is .Some(part) { part.newest } else { 0 }
+    for row in reels.reels { last = std.num.max(last, row.id) }
+    if last == std.u64.MAX { fail vmix_unavailable("no reel number is free") }
+    last + 1
+}
+
 /// Exports are made from reels, so the newest event becomes the only clip of a
 /// reel that is there for this. An editor makes it and an operator exports it.
 priv fn vmix_export_event(mut job: VmixJob, status: freemix.protocol.ReplayStatusMessage) needs { freemix.server.ShowHost } fails { ApiError } {
@@ -589,7 +598,7 @@ priv fn vmix_export_event(mut job: VmixJob, status: freemix.protocol.ReplayStatu
     let .Some(.ReelStatus(reels)) = freemix.server.ShowHost.status(VMIX_READ, true) else { fail vmix_unavailable("the replay reels cannot be read") }
     let clips: Vec<freemix.protocol.ReelClip> = []
     for angle in vmix_event_angles(event) { clips.push(freemix.protocol.ReelClip { event: event.id, angle, trim_in_frames: 0, trim_out_frames: 0, speed_percent: 100, reverse: false, dissolve_frames: 0, sound: .Some(true) }) }
-    let (edit, fingerprint) = vmix_export_reel(reels, clips)
+    let (edit, fingerprint) = vmix_export_reel(reels, clips)?
     let export: u64 = 1
     for row in reels.exports { export = std.num.max(export, row.job + 1) }
     job.caller = editor
@@ -602,18 +611,17 @@ priv fn vmix_export_event(mut job: VmixJob, status: freemix.protocol.ReplayStatu
 /// The edit that puts `clips` into the reel for exports, and the fingerprint of that reel afterwards. The status
 /// may leave reels out and may be older than another client's change, so the edit is refused where it would
 /// touch any other reel, and the export where the edit was refused.
-priv fn vmix_export_reel(reels: freemix.protocol.ReelStatusMessage, clips: Vec<freemix.protocol.ReelClip>) -> (freemix.protocol.ReelEdit, u64) {
-    let newest: u64 = 0
-    if reels.library is .Some(l) { newest = l.newest }
-    for row in reels.reels { newest = std.num.max<u64>(newest, row.id) }
+priv fn vmix_export_reel(reels: freemix.protocol.ReelStatusMessage, clips: Vec<freemix.protocol.ReelClip>)
+    -> (freemix.protocol.ReelEdit, u64) fails { ApiError } {
     let base = freemix.protocol.ReelEditBase.New
-    let spec = freemix.protocol.ReelSpec { id: newest.saturating_add(1), name: VMIX_REEL.clone(), clips: clips.clone(), music: .None }
+    let spec = freemix.protocol.ReelSpec { id: 0, name: VMIX_REEL.clone(), clips: clips.clone(), music: .None }
     for row in reels.reels {
         if row.spec.name != VMIX_REEL { continue }
         base = .Read { fingerprint: row.spec.fingerprint() }
         // Music and the choice of sound that somebody gave it stay.
         spec = freemix.protocol.ReelSpec { clips: clips.clone(), ..row.spec.clone() }
     }
+    if base == .New { spec.id = vmix_free_reel(reels)? }
     (freemix.protocol.ReelEdit { reel: spec.id, base, name: spec.name.clone(), clips: clips.clone() }, spec.fingerprint())
 }
 
