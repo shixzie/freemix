@@ -462,7 +462,10 @@ pub fn repair_session(m: SessionManifest, found: [SessionTakeFound], root: str) 
         while last < m.files.len() && m.files[last].take == head.take {
             for g in m.files[last].gaps { gaps.push(g) }
             for run in m.files[last].source_timecodes { labels.push(run.clone()) }
-            if m.files[last].source_timecodes_known_to is .Some(end) { labels_full = .Some(std.num.min<u64>(end, labels_full ?? end)) }
+            let end = m.files[last].source_timecodes_known_to
+            // Before the first confirmed frames a file lists no labels, whether the camera had any or not.
+            if m.files[last].role is .Iso { .. } && m.files[last].frames.is_none() { end = m.files[last].start }
+            if end is .Some(to) { labels_full = .Some(std.num.min<u64>(to, labels_full ?? to)) }
             known = std.num.max<u64>(known, m.files[last].gaps_known_to)
             last += 1
         }

@@ -30,17 +30,17 @@ test "layer modulation: a layer over a cropped alias moves and grows by the proj
     }
 }
 
-test "layer modulation: a crop route over a cropped alias still counts in the alias's own pixels" {
+test "layer modulation: over a cropped alias a crop route counts in the alias's own pixels and x in those of the canvas" {
     let (show, project) = camera_show()
     show.inputs[at(show, 21)].saved_kind = .Some(.Alias { target: vid(20),
         crop: .Some(freemix.model.CropRect { x: 4, y: 0, width: 4, height: 2 }), effects: [], opacity: 255, mask: .None })
     let layer = box(0, 0, 8, 4)
     layer.source = .Input { id: vid(21) }
-    layer.modulation = .Some(freemix.types.LayerModulation { routes: [lm_wave("crop_x", 500_000), lm_wave("x", 125_000)] })
+    layer.modulation = .Some(freemix.types.LayerModulation { routes: [lm_wave("crop_x", 500_000), lm_wave("x", 250_000)] })
     show.scenes = [freemix.model.Scene { id: SR_SCENE, layers: [layer.clone()] }]
     let cache = Cache.new()
     lc_publish(show, mut cache)
     let .Some((got, _)) = frame_layer(cache.mixes.opacity, canvas_now(show, project, 8, 4)?, show, show.scenes[0], layer, .None)? else { assert false; return }
     assert got.crop == .Some(freemix.model.CropRect { x: 2, y: 0, width: 2, height: 2 })
-    assert got.geometry.translation_x == 1
+    assert got.geometry.translation_x == 2
 }
