@@ -168,7 +168,7 @@ test "social list: an older file whose check never ends does not hold up the one
             provide { SuStuck("endless", fault) } { provide { SocialDesk.Live(launch) } {
                 assert resume_social(SST_ROOT, launch) is .Some(_)
                 SocialDesk.open(1_900_000_060_000, 0)
-                assert SocialDesk.view(social_caller(.Graphics), 0, 100)?.blocked.len() == if taken { 1 } else { 0 }
+                assert SocialDesk.view(social_caller(.Graphics), 0, 100)?.blocked.len() == if taken { 1u64 } else { 0u64 }
                 let page = su_page(.Graphics, false)?
                 assert page.contains("1 author from an older list is blocked again.") == taken && page.contains("<bdi>assets/social/desk.damaged</bdi>")
             } }
