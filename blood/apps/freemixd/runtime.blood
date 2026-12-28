@@ -138,6 +138,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     let desk: std.sync.Mutex<PeerDesk> = peer_desk()
     let actions: std.sync.Mutex<ActionDesk> = action_desk()
     let held_feeds: std.sync.Mutex<HeldFeeds> = held_feeds_none()
+    let clicks: std.sync.Mutex<Vec<WallWaiting>> = wall_waiting()
     let sampling: std.sync.Mutex<ProgressCadence> = progress_cadence(core)
     let health: std.sync.Mutex<DiagnosticWatch> = std.sync.Mutex.new(new_diagnostics())
 
@@ -790,9 +791,18 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn intercom_window(channel: u8, after: u64) -> Option<IntercomWindow> { read_intercom_window(media, channel, after) }
 
     fn request(caller: freemix.ingress.CallerContext, request: freemix.protocol.MultiviewRequest)
-        -> Option<freemix.server.MultiviewAnswer> {
+        -> freemix.server.MultiviewOutcome {
         let waits = desk.with { d => !d.waiting.is_empty() }
-        state.with { mut core => .Some(wall_request(mut core, caller, request, waits)) }
+        state.with { mut core =>
+            let now = core.now_ms
+            clicks.with { mut waiting => wall_request(mut core, caller, request, mut waiting, waits, now) }
+        }
+    }
+    fn finished_multiviews() -> Vec<freemix.server.MultiviewReply> {
+        state.with { mut core =>
+            let now = core.now_ms
+            clicks.with { mut waiting => wall_finished(mut core, mut waiting, now) }
+        }
     }
 
     fn picture(request: freemix.protocol.MultiviewFrameRequest) -> Option<freemix.server.MultiviewPixels> {

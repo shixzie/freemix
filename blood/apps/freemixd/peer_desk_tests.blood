@@ -160,8 +160,7 @@ test "peer desk: a click on the picture wall does not pass the commands that wer
                 assert disk.turn()
                 let _ = DaemonMaintenance.tick(1, 33)
                 assert DaemonMaintenance.revision() == 2
-                let click = request_wall(.Operator, "click", .Preview { slot: 2, view: .Confidence, x: 2, y: 2, width: 160, height: 90 })?
-                let taken = click.response.error is .Some(words) && words.contains("carried out")
+                let taken = (try request_wall(.Operator, "click", .Preview { slot: 2, view: .Confidence, x: 2, y: 2, width: 160, height: 90 })).is_err()
                 for _ in 0..3 {
                     freemix.persistence.JournalLane.close()
                     while disk.turn() {}

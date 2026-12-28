@@ -2,8 +2,8 @@ namespace freemix.server
 
 priv layer TestWall: ShowHost {
     fn request(caller: freemix.ingress.CallerContext, request: freemix.protocol.MultiviewRequest)
-        -> Option<MultiviewAnswer> {
-        .Some(MultiviewAnswer {
+        -> MultiviewOutcome {
+        .Ready(MultiviewAnswer {
             revision: 11,
             response: freemix.protocol.MultiviewResponse {
                 request_id: request.request_id.clone(), protocol: request.protocol, slots: [],
@@ -105,4 +105,32 @@ test "multiview: queue pressure evicts all parts together and preserves accepted
     assert q.count == 2 && q.bytes == 7 && q.bytes_match()
     assert q.drain() == ["ack", "ack2"].to_vec()
     assert q.count == 0 && q.bytes_match()
+}
+
+priv layer LateWall: ShowHost {
+    fn request(caller: freemix.ingress.CallerContext, request: freemix.protocol.MultiviewRequest) -> MultiviewOutcome { .Later }
+}
+
+test "multiview: an answer that comes later goes once to the session that asked, and to nobody after it" {
+    provide { freemix.ingress.Authority.Unavailable, freemix.ingress.Editors.Unavailable, WebAccessManager.Unavailable,
+        DisplayCatalog.Unavailable, LateWall, ImportHost.Unavailable,
+        TitlePreviewHost.Unavailable, ProductionHost.Unavailable, PhoneHost.Off } {
+        let core = ready_core(test_config())?
+        let id = admit_and_activate(mut core, .Operator, .Operator, 0)?
+        let _ = take_outbound(mut core, id)
+        let click = wall_request(.Preview { slot: 1, view: .Confidence, x: 0, y: 0, width: 96, height: 54 })?
+        let report = dispatch_managed_line(mut core, id, click, 1)
+        assert report.outcome is .Handled && take_outbound(mut core, id).lines.is_empty()
+        let .Some(caller) = core.sessions[0].caller else { return assert false }
+        let answer = MultiviewAnswer { revision: 12, response: freemix.protocol.MultiviewResponse {
+            request_id: "edit", protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, slots: [], selected: .None, error: .None } }
+        deliver_multiviews(mut core, [
+            MultiviewReply { caller, answer },
+            MultiviewReply { caller: freemix.ingress.CallerContext { principal_id: caller.principal_id + 1, ..caller }, answer },
+            MultiviewReply { caller: freemix.ingress.CallerContext { session_id: caller.session_id + 1, ..caller }, answer },
+        ], 2)
+        let lines = take_outbound(mut core, id).lines
+        assert lines.len() == 1 && core.sessions[0].current_revision == 12
+        assert freemix.protocol.decode_server_line(lines[0])? is .MultiviewResponse(r) && r.request_id == "edit"
+    }
 }

@@ -118,31 +118,78 @@ priv fn wall_command(core: freemix.control.ControlCore, op: freemix.protocol.Mul
     }
 }
 
-/// A click shares the frame's journal budget. On a slow disk its reply says
-/// the click is pending. A retry gets the result with the same request id.
-priv fn wall_submit(mut core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
-    -> Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>
+/// A request whose command the project's disk still holds back. The show goes on meanwhile.
+priv struct WallWaiting {
+    caller: freemix.ingress.CallerContext
+    request: freemix.protocol.MultiviewRequest
+    command: freemix.protocol.CommandMessage
+    since_ms: u64
+}
+
+/// Requests that wait at once. The next one is refused before anything of it is sent.
+priv const WALL_WAITING: u64 = 32
+/// Then the caller is told that the outcome is not known.
+priv const WALL_WAIT_MS: u64 = 10_000
+
+priv fn wall_waiting() -> std.sync.Mutex<Vec<WallWaiting>> { std.sync.Mutex.new([]) }
+
+/// The answers to those that waited. Nothing is sent a second time: the authority only says what became of it.
+priv fn wall_finished(mut core: freemix.control.ControlCore, mut waiting: Vec<WallWaiting>, now_ms: u64) -> Vec<freemix.server.MultiviewReply>
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, StatisticsDesk } {
-    let now = core.now_ms
-    let sent = try freemix.control.control_submit_at(mut core, caller, cmd, now)
-    if !(sent is .Err(.Pending)) || !core.in_flight(cmd.idempotency_key) { return sent }
-    let from = freemix.persistence.ProjectPersistence.waited_ns()
-    core.land_journal(0)
-    sent = try freemix.control.control_submit_at(mut core, caller, cmd, now)
-    StatisticsDesk.answered((freemix.persistence.ProjectPersistence.waited_ns() - from).to_u64(), sent is .Err(.Pending))
-    sent
+    let out: Vec<freemix.server.MultiviewReply> = []
+    if waiting.is_empty() { return out }
+    let rows = std.mem.replace(mut waiting, [])
+    for row in rows {
+        let key = row.command.idempotency_key
+        let sent: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError> = .Err(.OutcomeUnknown { detail: freemix.ingress.PENDING_WORDS })
+        if core.in_flight(key) {
+            if now_ms.saturating_sub(row.since_ms) < WALL_WAIT_MS {
+                waiting.push(row.clone())
+                continue
+            }
+        } else if core.knows(key) {
+            let at = core.now_ms
+            sent = try freemix.control.control_submit_at(mut core, row.caller, row.command, at)
+        }
+        if sent is .Err(.OutcomeUnknown { .. }) { StatisticsDesk.answered(0, true) }
+        let reply = wall_reply(row.request)
+        wall_told(mut reply, row.command.payload, sent)
+        out.push(freemix.server.MultiviewReply { caller: row.caller, answer: wall_answer(core, move reply) })
+    }
+    out
+}
+
+priv fn wall_reply(request: freemix.protocol.MultiviewRequest) -> freemix.protocol.MultiviewResponse {
+    freemix.protocol.MultiviewResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: request.request_id.clone(),
+        slots: [], selected: .None, error: .None,
+    }
+}
+
+priv fn wall_answer(core: freemix.control.ControlCore, move reply: freemix.protocol.MultiviewResponse) -> freemix.server.MultiviewAnswer {
+    reply.slots = freemix.control.public_multiviews(freemix.engine.authority_show_view(core.engine).multiviews)
+    freemix.server.MultiviewAnswer { revision: core.revision(), response: move reply }
+}
+
+priv fn wall_told(mut reply: freemix.protocol.MultiviewResponse, payload: freemix.protocol.CommandPayload,
+    sent: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>) {
+    match sent {
+        .Err(.Pending) | .Err(.Busy) => reply.error = .Some(freemix.ingress.BUSY_WORDS),
+        .Err(.OutcomeUnknown { .. }) => reply.error = .Some("outcome unknown: the click may still be carried out"),
+        .Err(_) => reply.error = .Some("multiview commit unavailable"),
+        .Ok(.Rejected { message, .. }) => reply.error = .Some(message.clone()),
+        .Ok(.Accepted { .. }) => if payload is .SelectPreview { input } { reply.selected = .Some(input) },
+    }
 }
 
 /// Hit-test and submit while holding the authority lock. Request identifiers
 /// name one operation for this session; an explicit Command carries its own
 /// durable idempotency key across reconnects.
 priv fn wall_request(
-    mut core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.MultiviewRequest, waits: bool = false,
-) -> freemix.server.MultiviewAnswer needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, StatisticsDesk } {
-    let reply = freemix.protocol.MultiviewResponse {
-        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: request.request_id.clone(),
-        slots: [], selected: .None, error: .None,
-    }
+    mut core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.MultiviewRequest, mut waiting: Vec<WallWaiting>,
+    waits: bool, now_ms: u64,
+) -> freemix.server.MultiviewOutcome needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let reply = wall_reply(request)
     if !(request.operation is .Status) {
         match wall_command(core, request.operation) {
             .Err(reason) => reply.error = .Some(reason),
@@ -152,23 +199,20 @@ priv fn wall_request(
                     protocol: request.protocol, id: "mv-${key}", idempotency_key: caller.scoped_key("mv-${key}"),
                     expected_revision: .Some(core.revision()), deadline_ms: .None, payload: payload.clone(),
                 }
-                // Never past the commands that were sent before it.
-                if waits && !core.knows(cmd.idempotency_key) {
+                // Never past the commands that were sent before it, and never without a place for its answer.
+                if (waits && !core.knows(cmd.idempotency_key)) || waiting.len() >= WALL_WAITING {
                     reply.error = .Some(freemix.ingress.BUSY_WORDS)
-                    reply.slots = freemix.control.public_multiviews(freemix.engine.authority_show_view(core.engine).multiviews)
-                    return freemix.server.MultiviewAnswer { revision: core.revision(), response: move reply }
+                    return .Ready(wall_answer(core, move reply))
                 }
-                match wall_submit(mut core, caller, cmd) {
-                    .Err(.Pending) if core.in_flight(cmd.idempotency_key) => reply.error = .Some("the project's disk is slow; the click is carried out as soon as it is saved"),
-                    .Err(.Pending) | .Err(.Busy) => reply.error = .Some(freemix.ingress.BUSY_WORDS),
-                    .Err(.OutcomeUnknown { .. }) => reply.error = .Some("outcome unknown: the click may still be carried out"),
-                    .Err(_) => reply.error = .Some("multiview commit unavailable"),
-                    .Ok(.Rejected { message, .. }) => reply.error = .Some(message),
-                    .Ok(.Accepted { .. }) => if payload is .SelectPreview { input } { reply.selected = .Some(input) },
+                let at = core.now_ms
+                let sent = try freemix.control.control_submit_at(mut core, caller, cmd, at)
+                if sent is .Err(.Pending) && core.in_flight(cmd.idempotency_key) {
+                    waiting.push(WallWaiting { caller, request: request.clone(), command: cmd, since_ms: now_ms })
+                    return .Later
                 }
+                wall_told(mut reply, payload, sent)
             },
         }
     }
-    reply.slots = freemix.control.public_multiviews(freemix.engine.authority_show_view(core.engine).multiviews)
-    freemix.server.MultiviewAnswer { revision: core.revision(), response: move reply }
+    .Ready(wall_answer(core, move reply))
 }

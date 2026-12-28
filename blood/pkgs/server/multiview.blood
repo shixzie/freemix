@@ -5,6 +5,20 @@ pub struct MultiviewAnswer {
     pub revision: u64
 }
 
+/// What a host says to a request at once.
+pub enum MultiviewOutcome {
+    Ready(MultiviewAnswer)
+    /// The project's disk is slow. `finished_multiviews` will answer it exactly once.
+    Later
+    Unavailable
+}
+
+/// The answer to a request that was `Later`.
+pub struct MultiviewReply {
+    pub caller: freemix.ingress.CallerContext
+    pub answer: MultiviewAnswer
+}
+
 pub struct MultiviewPixels {
     pub frame: u64
     pub qoi: Vec<u8>
@@ -36,8 +50,10 @@ priv fn dispatch_multiview(
     if !allowed {
         return media_refusal(mut core, index, session_id, id, "permission_denied", "multiview operation denied", now_ms)
     }
-    let .Some(answer) = ShowHost.request(caller, request) else {
-        return media_refusal(mut core, index, session_id, id, "unavailable", "no multiview service", now_ms)
+    let answer = match ShowHost.request(caller, request) {
+        .Ready(answer) => move answer,
+        .Later => return dispatch_report(core, session_id, .Handled, true),
+        .Unavailable => return media_refusal(mut core, index, session_id, id, "unavailable", "no multiview service", now_ms),
     }
     core.sessions[index].current_revision = answer.revision
     if answer.response.request_id != id ||
@@ -45,6 +61,18 @@ priv fn dispatch_multiview(
         return media_refusal(mut core, index, session_id, id, "internal", "invalid multiview response", now_ms)
     }
     dispatch_report(core, session_id, .Handled, true)
+}
+
+/// Whoever has left, or is somebody else by now, gets nothing.
+priv fn deliver_multiviews(mut core: ServerCore, replies: [MultiviewReply], now_ms: u64) {
+    for reply in replies {
+        let .Some(i) = find_session_index(core, reply.caller.session_id) else { continue }
+        if !core.sessions[i].state.accepts_commands() || !is_caller(core, i, reply.caller) { continue }
+        core.sessions[i].current_revision = std.num.max(core.sessions[i].current_revision, reply.answer.revision)
+        if enqueue_server_message_at(mut core, i, .MultiviewResponse(reply.answer.response), now_ms) is .InvalidMessage {
+            let _ = media_refusal(mut core, i, reply.caller.session_id, reply.answer.response.request_id, "internal", "invalid multiview response", now_ms)
+        }
+    }
 }
 
 priv fn queue_multiview(
