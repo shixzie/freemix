@@ -89,6 +89,7 @@ test "install: a process called freemixd and a named LibreOffice are told and ne
         planted("/tmp/freemixd")?
         planted("/tmp/soffice")?
         std.sys.Fs.write_atomic("/proc/43/comm", b"freemixd\n")?
+        std.sys.Fs.write_atomic("/proc/43/status", b"Name:\tfreemixd\nUid:\t0\t0\t0\t0\n")?
         std.sys.Fs.symlink("/tmp/freemixd", "/proc/43/exe")?
         let rows: Vec<DoctorRow> = []
         doctor_system("/usr/bin", mut rows)

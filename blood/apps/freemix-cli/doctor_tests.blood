@@ -281,6 +281,7 @@ test "install: every warning of the outside programs has a word and Spanish" {
         for path in [Option.Some("/x/freemixd (deleted)"), Option.Some("/y/freemixd"), Option.None, Option.Some("/x/freemixd")] {
             rows.push(doctor_running("/x", [DoctorDaemon { process: "1", path: path.clone() }])[0].clone())
         }
+        rows.push(doctor_running("/x", [DoctorDaemon { process: "1", path: .None, foreign: .Some(1_007) }])[0].clone())
         assert rows.len() > 90
         for row in rows {
             assert (row.state == .Fine) == (row.word == "ok")
