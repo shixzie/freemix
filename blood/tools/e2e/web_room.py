@@ -2,6 +2,7 @@
 import json, os, statistics, time
 from web_cdp import WORK, check, server, story, wait
 from web_guides import project_guides
+from web_room_note import PATIENCE, idle, said as words
 
 LIVE = "!!document.querySelector('#room[data-link=live]')"
 
@@ -62,18 +63,20 @@ def run(browser, held):
     for n in range(6):
         now = probe.ask("state")
         to = next(i for i in (1, 2, 3) if i != now["program"])
+        idle(page)
         if now["preview"] != to:
             page.press("[data-op=preview][data-input='%d']" % to)
-            wait("Preview", 5, lambda: probe.ask("state")["preview"] == to)
+            wait("Preview", PATIENCE, lambda: probe.ask("state")["preview"] == to)
+            idle(page)
         wait("Cut is free", 5, lambda: page.run("!document.querySelector('[data-op=cut]').dataset.off"))
         start = time.monotonic()
         page.press("[data-op=cut]")
-        wait("the show cuts", 5, lambda: probe.ask("state")["program"] == to, step=0.002)
+        wait("the show cuts", PATIENCE, lambda: probe.ask("state")["program"] == to, step=0.002)
         took.append((time.monotonic() - start) * 1000)
         wait("the page shows it", 5, lambda: page.run("document.querySelector('[data-input=\"%d\"]').classList.contains('program')" % to))
         wait("the picture shows Camera %d on Program" % to, 5, lambda: alike(page, "program", to))
         drawn.append((time.monotonic() - start) * 1000)
-    receipt = json.loads(page.run("document.getElementById('room').dataset.receipt"))
+    receipt = json.loads(wait("the receipt of the last cut", PATIENCE, lambda: page.run("(r=>r&&JSON.parse(r).op==='cut'?r:'')(document.getElementById('room').dataset.receipt)"))[0])
     check("Cut on the page cuts the show", receipt["op"] == "cut" and receipt["frame"] > 0, "median %.0f ms, worst %.0f ms, receipt %s" % (statistics.median(took), max(took), receipt))
 
     now = probe.ask("state")
@@ -87,9 +90,11 @@ def run(browser, held):
     to = next(i for i in (1, 2, 3) if i != now["program"])
     if now["preview"] != to:
         page.type(str(to))
-        wait("a digit cues", 5, lambda: probe.ask("state")["preview"] == to)
+        wait("a digit cues", PATIENCE, lambda: probe.ask("state")["preview"] == to)
+        idle(page)
     page.type("c")
-    wait("C cuts", 5, lambda: probe.ask("state")["program"] == to)
+    wait("C cuts", PATIENCE, lambda: probe.ask("state")["program"] == to)
+    idle(page)
     was = probe.ask("state")["revision"]
     page.run("document.getElementById('ms').focus()")
     page.type("1")
@@ -125,7 +130,7 @@ def run(browser, held):
     other = enter(probe, browser, "viewer", 390, 844, True)
     was = probe.ask("state")
     other.press("[data-op=cut]")
-    said, _ = wait("the reason", 5, lambda: other.run("document.getElementById('say').textContent"))
+    said, _ = wait("the reason", PATIENCE, lambda: words(other))
     check("a viewer is told why", "role" in said and probe.ask("state")["program"] == was["program"], said)
     wide = other.run("[document.documentElement.scrollWidth,innerWidth]")
     check("the page fits a phone", wide[0] <= wide[1], wide)
