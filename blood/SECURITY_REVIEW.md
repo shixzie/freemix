@@ -161,6 +161,16 @@ workbooks, databases, XML, HTML and RSS of feeds. The child has an empty environ
 lives, **the daemon parses the same bytes again in its own process.** Questions for the reviewer: is there a way in that
 skips the child, and can the two readings differ?
 
+The command line and Studio do the same with projects and the other files they open (`pkgs/vetting`, `try_input.blood`
+in both programs). They keep good verdicts as notes in `~/.local/state/freemix/checked`, a folder of mode 700, so that the
+next start needs no child (`pkgs/vetting/memory.blood`). A note counts for one program file and for the SHA-256 of the
+project's bytes that a reader went through. The times of the files are a short cut to that, for files older than two
+seconds. After its own change of a project, `freemix-cli` reads the new bytes back with the child's reader, in its own
+process and after its answer, and only then notes them. It does so only if the files are still exactly those that it saw
+right after writing. A note cannot vouch for bytes that no reader had, unless someone
+can write in that folder, who then has the account anyway. Not covered: a change of the project between the verdict and the
+program's own reading.
+
 It is not a sandbox against code execution: the child keeps the daemon's account and has no system call filter.
 
 ## 6. Helper processes and what each may reach

@@ -1,16 +1,34 @@
 namespace freemix.vetting
 
-// What a child has read well is not tried again while it stays the same file. Only that is remembered, never a
-// refusal: whatever is missing, unreadable, different or too young here means that a child reads the bytes again. The
-// notes lie in a folder that only this user can enter, never in the project: it could come with a note of its own.
+// What a child has read well is not tried again while it stays the same. Only that is remembered, never a refusal:
+// whatever is missing, unreadable or different here means that a child reads the bytes again.
+//
+// A note says two things of one program file. `read`: a reader of this program went through bytes with this SHA-256 to
+// their end. `seen`: these files, with these numbers, lengths and times, held those bytes. The second is only a short
+// cut to the first, for a caller that has not read the bytes yet. It is left out while one of the files is young: the
+// clock of a file system stands still for some milliseconds, so such a file could change once more under the same time.
+// The first needs no such rule. It holds for the bytes, whenever and wherever they were written.
+//
+// Who could turn this against us?
+// - Who writes the project gets a verdict only for bytes that a reader has had. For others under an old note they need
+//   two packs with one SHA-256, or a file whose time of change goes back, which the system sets and no program can.
+//   The times are taken from the open files that the bytes came from: folders exchanged meanwhile change nothing.
+// - Who writes the notes can vouch for anything. The notes lie in a folder that only this user can enter, never in the
+//   project, which could come with a note of its own. Who can write there can replace our programs as well.
+// - Who writes both gains nothing more than that.
+// - Another build has other readers: its file is another one, and its notes do not count here.
+// What no note prevents, and no child either: the program reads the files again after the verdict. Who changes them in
+// that moment is read without a child. The note is still about the bytes from before.
 
 /// Raise it when a reader or a limit changes without the program changing.
-priv const VET_NOTE_VERSION: str = "freemix.checked.1"
+priv const VET_NOTE_VERSION: str = "freemix.checked.2"
 priv const VET_NOTE_BYTES: u64 = 1_048_576
 /// One for each path. Beyond that all go, and are made again as they are needed.
 priv const VET_NOTES: u64 = 256
 /// A file that changed this lately could change once more under the same time.
 priv const VET_SETTLE_NS: u64 = 2_000_000_000
+/// Beyond this only the times count, so that a very large project costs no more than before.
+priv const VET_DIGEST_BYTES: u64 = 16_777_216
 
 /// `$XDG_STATE_HOME/freemix/checked`, or the same place under the home folder. None: nothing is remembered.
 pub fn vet_notes_folder() -> Option<str> needs { std.sys.Env } {
@@ -19,28 +37,63 @@ pub fn vet_notes_folder() -> Option<str> needs { std.sys.Env } {
     .None
 }
 
-/// Which files, exactly, and when the last of them changed.
+/// Which files, exactly, and once they have been read, which bytes.
 @derive(Eq)
-pub struct VetMark { text: str, newest: u64 }
+pub struct VetMark {
+    /// One line for each file: name, numbers, length and times.
+    lines: Vec<str>
+    /// The same without what changes when a file is written again as it was.
+    names: str
+    /// None of them was young when this was taken.
+    settled: bool
+    /// Of the bytes and `names`. Empty if they were not read, or are too many.
+    digest: str = ""
+}
 
-/// None if one of them cannot be told: then nothing is remembered.
-priv fn vet_mark(paths: Vec<str>) -> Option<VetMark> needs { std.sys.Fs } {
-    let text = ""
+priv fn vet_line(path: str, st: std.sys.Stat) -> str {
+    // The time of change is the system's own: a program that sets the other one back moves it.
+    "${path.len()}:${path}:${st.dev}:${st.inode_hi}:${st.inode}:${st.len}:${st.modified.ns}:${st.changed.ns}\n"
+}
+
+/// `now` is the time before the first look. None if one of them cannot be told: then nothing is remembered.
+priv fn vet_mark(paths: Vec<str>, now: u64) -> Option<VetMark> needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+    let names = ""
     let newest: u64 = 0
     for path in paths {
-        let .Ok(st) = (try std.sys.Fs.stat(path)) else { return .None }
+        let .Ok(st) = (try std.sys.Fs.lstat(path)) else { return .None }
         // A link would stand for whatever it leads to.
         if st.kind != .File { return .None }
-        // The time of change is the system's own: a program that sets the other one back moves it.
-        text.push("${path.len()}:${path}:${st.dev}:${st.inode_hi}:${st.inode}:${st.len}:${st.modified.ns}:${st.changed.ns}\n")
-        let (made, moved) = (st.modified.ns.to_u64(), st.changed.ns.to_u64())
-        newest = std.num.max(newest, std.num.max(made, moved))
+        lines.push(vet_line(path, st))
+        names.push("${path.len()}:${path}:${st.len}\n")
+        newest = std.num.max(newest, std.num.max(st.modified.ns.to_u64(), st.changed.ns.to_u64()))
     }
-    .Some(VetMark { text, newest })
+    .Some(VetMark { lines, names, settled: now >= newest.saturating_add(VET_SETTLE_NS) })
+}
+
+/// Whether each file was read as it was seen.
+fn VetMark.covers(seen: VetMark, pack: VetPack) -> bool {
+    for line in pack.lines { if !seen.lines.contains(line) { return false } }
+    true
+}
+
+/// `seen` with the digest of what was read then. The times stay only if each file was read as it was seen.
+fn VetMark.with_bytes(seen: VetMark, pack: VetPack) -> VetMark {
+    let mark = seen.clone()
+    if !seen.covers(pack) { mark.settled = false }
+    if pack.bytes.len() <= VET_DIGEST_BYTES {
+        // Each has its length in front, so no two different pairs make the same run of bytes.
+        let whole = std.bytes.Bytes.with_capacity(pack.bytes.len() + mark.names.len() + 16)
+        whole.push_u64_le(mark.names.len())
+        whole.push_str(mark.names)
+        whole.push_bytes(pack.bytes.view_of())
+        mark.digest = freemix.persistence.sha256_hex(whole.view_of())
+    }
+    mark
 }
 
 /// Everything that opening a project may read, and the folders that would show another file.
-priv fn vet_project_mark(root: str) -> Option<VetMark> needs { std.sys.Fs } {
+priv fn vet_project_mark(root: str, now: u64) -> Option<VetMark> needs { std.sys.Fs } {
     let paths = [freemix.persistence.manifest_path(root)].to_vec()
     let folder = freemix.persistence.journal_directory(root)
     let .Ok(there) = (try std.sys.Fs.exists(folder)) else { return .None }
@@ -51,7 +104,7 @@ priv fn vet_project_mark(root: str) -> Option<VetMark> needs { std.sys.Fs } {
     let .Ok(assets) = (try freemix.persistence.list_assets(root)) else { return .None }
     for asset in assets { paths.push(freemix.persistence.join_path(root, asset.key)) }
     paths.sort()
-    vet_mark(paths)
+    vet_mark(paths, now)
 }
 
 /// Whose note, about what: `place` is the project or folder, `word` its reader.
@@ -60,26 +113,66 @@ priv struct VetSubject { folder: str, program: str, word: str, place: str }
 priv fn vet_note_path(s: VetSubject) -> str { "${s.folder}/${freemix.persistence.sha256_text("${s.word}\0${s.place}")}" }
 
 /// The program is part of it: another build has other readers.
-priv fn vet_note(program: str, mark: VetMark) -> Option<str> needs { std.sys.Fs } {
+priv fn vet_note_head(program: str) -> Option<str> needs { std.sys.Fs } {
     // On Linux the name is a link that is new in every process.
     let .Ok(file) = (try std.sys.Fs.resolve(program)) else { return .None }
-    let own = vet_mark([file.clone()].to_vec())?
-    .Some("${VET_NOTE_VERSION}\n${own.text}${mark.text}")
+    let own = vet_mark([file.clone()].to_vec(), 0)?
+    .Some("${VET_NOTE_VERSION}\n${own.lines[0]}")
 }
 
+/// The number of the lines and an end of its own tell a whole note from one that was cut short.
+priv fn vet_note(program: str, mark: VetMark) -> Option<str> needs { std.sys.Fs } {
+    let text = vet_note_head(program)?
+    text.push("read:${mark.digest}\n")
+    let seen: u64 = if mark.settled { mark.lines.len() } else { 0 }
+    text.push("seen:${seen}\n")
+    if mark.settled { for line in mark.lines { text.push(line) } }
+    text.push("end\n")
+    .Some(text)
+}
+
+/// Whether the note vouches for `mark`: for its bytes if they are known, or else for its files.
 priv fn vet_noted(s: VetSubject, mark: VetMark) -> bool needs { std.sys.Fs } {
-    let .Some(want) = vet_note(s.program, mark) else { return false }
+    let .Some(head) = vet_note_head(s.program) else { return false }
     let .Ok(.Some(have)) = (try freemix.persistence.read_private(vet_note_path(s), VET_NOTE_BYTES)) else { return false }
-    std.bytes.of_str(want).view_of() == have.view_of()
+    let .Ok(text) = (try std.text.from_utf8_slice(have.view_of())) else { return false }
+    if !text.starts_with(head) || !text.ends_with("\nend\n") { return false }
+    let seen = "seen:${mark.lines.len()}\n"
+    for line in mark.lines { seen.push(line) }
+    seen.push("end\n")
+    let rest = text[head.len()..text.len()]
+    if mark.digest.is_empty() { return !mark.lines.is_empty() && vet_note_read(rest) is .Some(at) && rest[at..rest.len()] == seen }
+    let read = "read:${mark.digest}\n"
+    // Either no files, or a whole list of them: a note is written in one piece, and a damaged one says nothing.
+    rest.starts_with(read) && vet_note_whole(rest[read.len()..rest.len()])
+}
+
+/// Where the line of the digest ends.
+priv fn vet_note_read(rest: str) -> Option<u64> {
+    if rest.starts_with("read:\n") { return .Some(6) }
+    if rest.len() < 70 || !rest.starts_with("read:") || rest.byte(69) != '\n' { return .None }
+    let .Ok(digest) = (try std.text.from_utf8_slice(std.bytes.of_str(rest)[5..69])) else { return .None }
+    if freemix.persistence.is_sha256_hex(digest) { .Some(70) } else { .None }
+}
+
+/// `seen:N`, N lines, `end`, and nothing else.
+priv fn vet_note_whole(rest: str) -> bool {
+    let rows = rest.split("\n")
+    // The last line ends too, which leaves an empty one.
+    rows.len() >= 3 && rows[0] == "seen:${rows.len() - 3}" && rows[rows.len() - 2] == "end" && rows[rows.len() - 1].is_empty()
 }
 
 /// Without a note the next call tries the file again, which is all that a failure here costs.
-priv fn vet_make_note(s: VetSubject, mark: VetMark, now: u64) needs { std.sys.Fs } {
-    if now < mark.newest + VET_SETTLE_NS { return }
+priv fn vet_make_note(s: VetSubject, mark: VetMark) needs { std.sys.Fs } {
+    if (try freemix.persistence.private_dir(s.folder)).is_ok() { vet_write_note(s, mark) }
+}
+
+/// The folder is ours alone.
+priv fn vet_write_note(s: VetSubject, mark: VetMark) needs { std.sys.Fs } {
+    if !mark.settled && mark.digest.is_empty() { return }
     let .Some(text) = vet_note(s.program, mark) else { return }
     if text.len() > VET_NOTE_BYTES { return }
-    let .Ok(own) = (try freemix.persistence.private_dir(s.folder)) else { return }
-    let .Ok(rows) = (try std.sys.Fs.list(own)) else { return }
-    if rows.len() >= VET_NOTES { for row in rows { if (try std.sys.Fs.remove("${own}/${row.name}")).is_err() { return } } }
+    let .Ok(rows) = (try std.sys.Fs.list(s.folder)) else { return }
+    if rows.len() >= VET_NOTES { for row in rows { if (try std.sys.Fs.remove("${s.folder}/${row.name}")).is_err() { return } } }
     if (try freemix.persistence.replace_private(vet_note_path(s), std.bytes.of_str(text).view_of())).is_err() { return }
 }

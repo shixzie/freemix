@@ -6,6 +6,9 @@ layer TrialBad(fault: freemix.vetting.VetFault): freemix.vetting.FileTrial {
     fn inspect(word: str, bytes: [u8]) -> Result<freemix.vetting.VetReport, freemix.vetting.VetFault> { .Err(fault) }
     fn noted(word: str, place: str, mark: freemix.vetting.VetMark) -> bool { false }
     fn note(word: str, place: str, mark: freemix.vetting.VetMark) {}
+    fn clock() -> u64 { 0 }
+    fn open(row: freemix.vetting.VetOpen) {}
+    fn opened() -> Vec<freemix.vetting.VetOpen> { [] }
 }
 
 test "foreign files: what the checker failed on is refused by every command, and nothing is written" {

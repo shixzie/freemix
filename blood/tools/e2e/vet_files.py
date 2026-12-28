@@ -195,12 +195,11 @@ def notes():
     opens = lambda **more: run(call, **more)[0] == 0
     names = lambda: set(os.listdir(kept)) if os.path.isdir(kept) else set()
     before = names()
-    check(opens(), "a project that has just changed opens")
-    check(names() == before and not opens(marked=True), "one that has just changed is not remembered")
-    time.sleep(2.5)
     check(not opens(marked=True) and not opens(marked=True) and names() == before, "a refusal leaves no note, and is made again")
     check(opens() and len(names() - before) == 1, "a good reading leaves one note")
-    check(opens(marked=True), "the note answers: no child was started")
+    check(opens(marked=True), "the note answers for the bytes at once, though the file has only just changed: no child was started")
+    time.sleep(2.5)
+    check(opens(marked=True) and opens(marked=True), "and it still does when the file has settled")
     note = kept + "/" + (names() - before).pop()
     check(os.stat(kept).st_mode & 0o777 == 0o700 and os.stat(note).st_mode & 0o777 == 0o600, "folder and note are private")
 
@@ -236,7 +235,7 @@ def notes():
     # The note of now: each fault below must be the only reason to refuse it.
     good = open(note, "rb").read()
     check(opens(marked=True), "the note counts before it is damaged")
-    for what, bad in (("cut short", good[:-9]), ("empty", b""), ("of another version", good.replace(b".1\n", b".0\n", 1))):
+    for what, bad in (("cut short", good[:-9]), ("empty", b""), ("of another version", good.replace(b".2\n", b".1\n", 1))):
         with open(note, "wb") as f: f.write(bad)
         check(not opens(marked=True), "a note that is %s does not count" % what)
     with open(note, "wb") as f: f.write(good)
@@ -249,6 +248,19 @@ def notes():
     check(not opens(marked=True) and opens(), "without a usable folder every call tries the file, and still works")
     os.remove(kept)
     os.rename(kept + "-real", kept)
+    # Our own changes: the command itself reads back what it wrote, so the next one needs no child.
+    cut = [CLI, "cut", path]
+    check(run(cut)[0] == 0 and run(cut, marked=True)[0] == 0 and run(cut, marked=True)[0] == 0, "a command after a command starts no child")
+    log = path + "/journal/journal.log"
+    with open(log, "ab") as f: f.write(b"{")
+    check(run(cut, marked=True)[0] != 0, "one byte from elsewhere in between, and a child read it again")
+    # What lies beside the journal cannot keep the journal from the child.
+    path = show("beside")
+    check(run([CLI, "cut", path])[0] == 0, "a project with a journal")
+    with open(path + "/journal/journal.log", "ab") as f: f.write(MARK.encode() + b"-trap")
+    for i in range(300): open(path + "/journal/a%d" % i, "w").close()
+    os.chmod(path + "/journal/a7", 0)
+    check(run([CLI, "status", path], marked=True)[0] != 0 and CRASHED in run([CLI, "status", path], marked=True)[2], "the child gets the journal, whatever lies beside it")
 
 
 def bench():
@@ -270,11 +282,13 @@ def bench():
     data = pack(path)
     small = show("small")
 
-    def times(call, n=100, stdin=None, touch=None):
+    def times(call, n=100, stdin=None, touch=None, first=None):
+        """`first` is a command that runs before each measured one, at once and unmeasured."""
         run(call, stdin=stdin)
         out = []
         for _ in range(n):
             if touch: os.utime(touch)
+            if first: assert run(first)[0] == 0
             t = time.perf_counter()
             code, _, err = run(call, stdin=stdin)
             out.append((time.perf_counter() - t) * 1000)
@@ -286,6 +300,9 @@ def bench():
     time.sleep(2.5)
     for name, folder in (("4 inputs", small), ("256 inputs", path)):
         rows = [("status, nothing changed", times([CLI, "status", folder])), ("status, just changed", times([CLI, "status", folder], touch=folder + "/project.json"))]
+        # Each cut changes the manifest and the journal, so the next command finds files that nobody has checked but us.
+        cut, status = [CLI, "cut", folder], [CLI, "status", folder]
+        rows += [("cut right after a cut", times(cut, first=cut)), ("status right after a cut", times(status, first=cut))]
         # The program of before has no checker.
         if run([CLI, "try-input", "project"], stdin=pack(folder))[0] == 0: rows.append(("of that, the checker's child", times([CLI, "try-input", "project"], stdin=pack(folder))))
         for what, (mid, worst) in rows: print("   %-11s %-30s median %6.2f ms, worst %6.2f ms" % (name, what, mid, worst))
