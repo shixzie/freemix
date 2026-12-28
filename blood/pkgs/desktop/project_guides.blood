@@ -14,8 +14,9 @@ priv struct GuideLayer {
     // when a status of the same show has caught up with its revision.
     priv held: Vec<u8> = []
     priv revision: u64 = 0
-    // The newest revision for which the layer in the views is known to be right.
-    priv shown: u64 = 0
+    // The last answer was unusable, or it has other guides than the views and is
+    // not confirmed yet. A commit alone says nothing against the layer.
+    priv failed: bool = false
     priv painted: Spots = Spots { preview: no_box(), program: no_box() }
 }
 
@@ -47,11 +48,16 @@ priv fn current_layer(mut desk: Desk, stamp: Option<MonitorStamp>, png: [u8], no
     if desk.layer.phase != .Loading { return false }
     desk.layer.phase = .Needed
     desk.layer.due = now + 1_000 * MS
+    let before = desk.layer.failed
+    desk.layer.failed = true
     if !desk.online || !valid_png(png) || dimension(png, 16) > 320 || dimension(png, 20) > 320 { return false }
     let .Some(status) = desk.status else { return false }
     let .Some(frame) = stamp else { return false }
     if frame.input.is_some() { return false }
-    // A commit overtook the request. Nothing is wrong, so ask again soon.
+    // Usable. Other guides than those in the views mean that the project's were
+    // edited, also when a commit has overtaken this answer.
+    desk.layer.failed = before || !std.bytes.eq(png, desk.layer.png.view_of())
+    // Overtaken: nothing is wrong, so ask again soon.
     desk.layer.due = now + 250 * MS
     frame.revision >= status.revision
 }
@@ -72,12 +78,9 @@ priv fn refuse_layer(mut layer: GuideLayer, now: u64) {
     layer.due = now + 1_000 * MS
 }
 
-// Whether the layer on the pictures is known to be that of the revision shown.
-// While the answer to a commit is awaited, or fails, the last one stays there.
-priv fn layer_confirmed(desk: Desk) -> bool {
-    let .Some(status) = desk.status else { return false }
-    !desk.layer.png.is_empty() && status.revision <= desk.layer.shown
-}
+// Whether nothing speaks against the layer on the pictures. Steady commits do
+// not: only an answer can, by failing or by having other guides.
+priv fn layer_confirmed(layer: GuideLayer) -> bool { !layer.png.is_empty() && !layer.failed }
 
 // The held layer once a status of this show has reached its revision, and only
 // if it differs from the one in the views.
@@ -86,7 +89,7 @@ priv fn confirmed_layer(mut desk: Desk) -> Option<Vec<u8>> {
     let .Some(status) = desk.status else { return .None }
     if status.revision < desk.layer.revision { return .None }
     let png = std.mem.take(mut desk.layer.held)
-    desk.layer.shown = desk.layer.revision
+    desk.layer.failed = false
     if png == desk.layer.png { return .None }
     .Some(move png)
 }

@@ -30,8 +30,7 @@ test "monitor guides: commits refresh the layer without taking it off the pictur
         accept(mut desk, Probe { status: .Some(edited(revision)) }, revision, false)
         assert desk.layer.phase == .Needed
         assert layer_box(desk, traffic.preview, false, picture) == picture && layer_box(desk, traffic.program, true, picture) == picture
-        // They stay, but nobody has said yet that they are right for this revision.
-        assert guides_titled(desk, "Project…")
+        assert guides_titled(desk, "Project ✓")
     }
     assert look_action(mut desk.look, .GuideBus(true))
     assert layer_box(desk, traffic.program, true, picture) == no_box()
@@ -66,23 +65,85 @@ test "monitor guides: another show, an older revision or a lost connection takes
     assert desk.layer.png.is_empty() && desk.layer.phase == .Needed
 }
 
-test "monitor guides: the tick stands only for guides of the revision shown, however long the refresh fails" {
+test "monitor guides: steady commits never flip the button, whichever of the status and the answer comes first" {
     let desk = guided_desk()
+    let mask = layer_test_png(8, 4)
+    let revision = 73u64
+    for n in 1u64..20 {
+        let now = n * 1_000 * MS
+        revision += 2
+        accept(mut desk, Probe { status: .Some(edited(revision)) }, now, false)
+        assert confirmed_layer(mut desk).is_none() && guides_titled(desk, "Project ✓")
+        // A commit has overtaken the first answer.
+        desk.layer.phase = .Loading
+        assert guides_titled(desk, "Project ✓")
+        assert !current_layer(mut desk, .Some(MonitorStamp { revision: revision - 1 }), mask.view_of(), now + 1)
+        assert guides_titled(desk, "Project ✓")
+        // The second one is newer than the status, and waits for the next.
+        desk.layer.phase = .Loading
+        let stamp = Option.Some(MonitorStamp { revision: revision + 1 })
+        assert current_layer(mut desk, stamp, mask.view_of(), now + 2)
+        hold_layer(mut desk.layer, stamp, mask.clone())
+        assert confirmed_layer(mut desk).is_none() && guides_titled(desk, "Project ✓")
+    }
+}
+
+test "monitor guides: a refresh without a usable answer takes the tick away until the next confirmed layer" {
     let traffic = pictures_on()
     let picture = box_at(90.0, 50.0, 320.0, 160.0)
     let mask = layer_test_png(8, 4)
-    hold_layer(mut desk.layer, .Some(MonitorStamp { revision: 73 }), mask.clone())
-    assert confirmed_layer(mut desk).is_none() && guides_titled(desk, "Project ✓")
-    accept(mut desk, Probe { status: .Some(edited(74)) }, 3, false)
-    for n in 1u64..20 {
+    let good = Option.Some(MonitorStamp { revision: 74 })
+    let unusable: Vec<(Option<MonitorStamp>, Vec<u8>)> = [(.None, []), (.None, mask.clone()), (good, layer_test_png(321, 180)),
+        (.Some(MonitorStamp { revision: 74, input: .Some(42) }), mask.clone())]
+    for answer in unusable {
+        let desk = guided_desk()
+        accept(mut desk, Probe { status: .Some(edited(74)) }, 3, false)
+        assert guides_titled(desk, "Project ✓")
+        for n in 1u64..4 {
+            desk.layer.phase = .Loading
+            assert !current_layer(mut desk, answer.0, answer.1.view_of(), n * 1_000 * MS)
+            assert desk.layer.phase == .Needed && desk.layer.due == (n + 1) * 1_000 * MS
+            // The last guides stay, but nobody vouches for them.
+            assert guides_titled(desk, "Project…") && layer_box(desk, traffic.program, true, picture) == picture
+        }
+        // An answer that a commit overtook does not bring the tick back.
+        accept(mut desk, Probe { status: .Some(edited(75)) }, 4_000 * MS, false)
         desk.layer.phase = .Loading
-        assert !current_layer(mut desk, .None, [], n * 1_000 * MS)
-        assert desk.layer.phase == .Needed && desk.layer.due == (n + 1) * 1_000 * MS
-        assert guides_titled(desk, "Project…") && layer_box(desk, traffic.program, true, picture) == picture
+        assert !current_layer(mut desk, good, mask.view_of(), 4_001 * MS) && guides_titled(desk, "Project…")
+        desk.layer.phase = .Loading
+        let next = Option.Some(MonitorStamp { revision: 75 })
+        assert current_layer(mut desk, next, mask.view_of(), 5_000 * MS)
+        hold_layer(mut desk.layer, next, mask.clone())
+        assert confirmed_layer(mut desk).is_none() && guides_titled(desk, "Project ✓")
     }
-    // The answer comes at last. The guides themselves have not changed.
-    hold_layer(mut desk.layer, .Some(MonitorStamp { revision: 74 }), move mask)
-    assert confirmed_layer(mut desk).is_none() && guides_titled(desk, "Project ✓")
+}
+
+test "monitor guides: other guides than those on the pictures take the tick away until they are confirmed" {
+    let other = flat(8, 4, 9, 9, 9)
+    let traffic = pictures_on()
+    let picture = box_at(90.0, 50.0, 320.0, 160.0)
+    // The answer is newer than the status, or a commit has overtaken it.
+    for answered in [75u64, 73] {
+        let desk = guided_desk()
+        accept(mut desk, Probe { status: .Some(edited(74)) }, 3, false)
+        desk.layer.phase = .Loading
+        let stamp = Option.Some(MonitorStamp { revision: answered })
+        assert current_layer(mut desk, stamp, other.view_of(), 4) == (answered == 75)
+        if answered == 75 { hold_layer(mut desk.layer, stamp, other.clone()) }
+        assert confirmed_layer(mut desk).is_none()
+        assert guides_titled(desk, "Project…") && layer_box(desk, traffic.program, true, picture) == picture
+        if answered == 73 {
+            desk.layer.phase = .Loading
+            let next = Option.Some(MonitorStamp { revision: 75 })
+            assert current_layer(mut desk, next, other.view_of(), 5)
+            hold_layer(mut desk.layer, next, other.clone())
+        }
+        accept(mut desk, Probe { status: .Some(edited(75)) }, 6, false)
+        let confirmed = confirmed_layer(mut desk)
+        assert confirmed == .Some(other.clone())
+        desk.layer.png = confirmed ?? Vec.new()
+        assert guides_titled(desk, "Project ✓")
+    }
 }
 
 test "monitor guides: a layer that the views refuse is asked for again after a second" {
