@@ -11,13 +11,15 @@ priv fn ceiling_name(es: bool, target: freemix.protocol.OutputCeilingTarget) -> 
             .Recording => tr(es, "Recordings", "Grabaciones"),
             .Iso => tr(es, "ISO recordings", "Grabaciones ISO"),
             .Replay => tr(es, "Replay clips", "Clips de repetición"),
+            .Headphones => tr(es, "Headphones", "Auriculares"),
+            .Patch => tr(es, "Output patch", "Conexionado de salida"),
         }
     }
     match target.kind {
         .Stream => "${tr(es, "Stream", "Transmisión")} ${n}",
         .Recording => "${tr(es, "Recorder", "Grabador")} ${n}",
         .Iso => "${tr(es, "ISO of input", "ISO de la entrada")} ${n}",
-        .Replay => "",
+        .Replay | .Headphones | .Patch => "",
     }
 }
 

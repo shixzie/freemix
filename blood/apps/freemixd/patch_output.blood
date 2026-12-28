@@ -115,6 +115,10 @@ priv fn sync_patch(mut slot: Option<PatchOutput>, show: freemix.engine.ShowState
             p.out = .Some(move next)
         }
     }
+    if p.out.take() is .Some(out) {
+        limit_output(mut out, freemix.model.ceiling_of(show.output_ceilings, .Patch, 0))
+        p.out = .Some(move out)
+    }
     slot = .Some(move p)
 }
 

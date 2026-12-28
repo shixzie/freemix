@@ -86,10 +86,13 @@ priv fn mixer_slot_renames(target: MixerTarget, section: MixerSection, at: u64) 
 }
 
 // The Level slots of Master after its gain. One output's own ceiling is set by CLI, web or agent.
-priv const MIXER_CEILINGS: [freemix.protocol.OutputCeilingKind; 4] = [.Stream, .Recording, .Iso, .Replay]
+priv const MIXER_CEILINGS: [freemix.protocol.OutputCeilingKind; 6] = [.Stream, .Recording, .Iso, .Replay, .Headphones, .Patch]
 
 priv fn mixer_ceiling_name(kind: freemix.protocol.OutputCeilingKind) -> str {
-    match kind { .Stream => "Streams dBTP", .Recording => "Recordings dBTP", .Iso => "ISO dBTP", .Replay => "Replay clips dBTP" }
+    match kind {
+        .Stream => "Streams dBTP", .Recording => "Recordings dBTP", .Iso => "ISO dBTP", .Replay => "Replay clips dBTP",
+        .Headphones => "Headphones dBTP", .Patch => "Output patch dBTP",
+    }
 }
 
 priv fn mixer_ceiling_text(desk: freemix.protocol.MixerDeskView, kind: freemix.protocol.OutputCeilingKind) -> str {

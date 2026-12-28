@@ -1,0 +1,19 @@
+namespace freemix_studio_main
+
+test "mixer page: Master's sheet has a text field for every ceiling, the two sound devices last" {
+    let slots = mixer_slots(.Master, .Level)
+    let names: Vec<str> = []
+    for slot in slots { names.push(slot.name.clone()) }
+    assert names == ["Gain dB", "Streams dBTP", "Recordings dBTP", "ISO dBTP", "Replay clips dBTP", "Headphones dBTP", "Output patch dBTP"].to_vec()
+    // The fields of a strip are others: its fifth and sixth are check boxes.
+    assert mixer_desk_sheet_at(.Master, .Level) != mixer_desk_sheet_at(.Strip(1), .Level) && mixer_desk_sheet_at(.Bus(1), .Level) == mixer_desk_sheet_at(.Strip(1), .Level)
+    for i in 1..slots.len() {
+        assert slots[i].text && !slots[i].check
+        assert guide_spanish(guide_slot_phrases(), slots[i].name, 0).is_some()
+    }
+    let saved: Vec<str> = ["0", "-1", "-1", "off", "-1", "-1", "-1"]
+    let .Ok(steps) = mixer_steps(.Master, .Level, saved, ["0", "-1", "-1", "off", "-1", "-3", "off"]) else { return assert false }
+    assert steps.len() == 2
+    assert steps[0].command == .Ceiling { target: freemix.protocol.OutputCeilingTarget { kind: .Headphones }, change: .Limit { millidb: -3_000 } }
+    assert steps[1].command == .Ceiling { target: freemix.protocol.OutputCeilingTarget { kind: .Patch }, change: .Off }
+}

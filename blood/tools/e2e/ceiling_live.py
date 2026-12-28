@@ -204,7 +204,7 @@ for n in range(1, int(os.environ.get("FM_RUNS", "3")) + 1):
     check("%s: mixer list tells the ceilings" % show.name, "ceiling stream=-9.000 dBTP" in text and "ceiling recording=-12.000 dBTP" in text and "recording:1" not in text)
     rows = show.agent("mixer.get", {})
     rows = rows.get("ceilings") or rows.get("data", {}).get("ceilings")
-    check("%s: and an agent reads the same" % show.name, [r["ceiling_millidb"] for r in rows] == [-9000, -12000, None, None], rows)
+    check("%s: and an agent reads the same" % show.name, [r["ceiling_millidb"] for r in rows] == [-9000, -12000, None, None, None, None], rows)
     show.agent("mixer.ceiling_off", {"output": "recording"})
     show.settle(3.5)
     wav, hls = show.close()

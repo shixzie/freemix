@@ -5648,6 +5648,13 @@ implementation). Each part adds its sentence here when it lands.
   often a fault made the page's helper start again, and `last_fault`, the word
   of the last reason (`[a-z_]`, 32 bytes at most), kept after the page plays
   again (IN-013). An operator's own starts do not count.
+- `Ceiling` has two more kinds of output, `Headphones` and `Patch` (words
+  `headphones` and `patch`): the sound devices of the headphone bus and of the
+  output patch (AU-005). Neither takes a number. The four kinds before them and
+  their numbers are unchanged. A new show holds both to -1 dBTP; a project
+  without a row for them cuts what is over full scale, as before. The sound to
+  both devices is 73 samples later than in 2.200, with a ceiling or without, and
+  `in_flight_frames` of the media status counts them.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

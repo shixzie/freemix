@@ -152,15 +152,18 @@ priv fn build_mixer_desk_pane(page: Ref, picks: Ref) -> MixerDeskPane needs { Ou
     for row in MIXER_SECTIONS { sheets.push(mixer_desk_sheet(root, picks, .Strip(1), row)) }
     sheets.push(mixer_desk_sheet(root, picks, .Aux(1), .Level))
     sheets.push(mixer_desk_sheet(root, picks, .Group(1), .Level))
+    sheets.push(mixer_desk_sheet(root, picks, .Master, .Level))
     let hint = text_line(root, 20.0, 598.0, 640.0)
     MixerDeskPane { root, summary, bank, pages, solo, lines: move lines, detail, section, sheets: move sheets, buttons: move buttons, hint,
         opener, patch: build_channel_patch_pane(board_page(page), picks) }
 }
 
-// Buses and Master use the first field of a strip's Level sheet.
+// Buses use the first field of a strip's Level sheet. Master has the ceilings
+// of the outputs after its gain, so it has a sheet of its own.
 priv fn mixer_desk_sheet_at(target: MixerTarget, section: MixerSection) -> u64 {
     if target is .Aux(_) { return 3 }
     if target is .Group(_) { return 4 }
+    if target is .Master && section == .Level { return 5 }
     match section { .Level => 0, .Sends => 1, .Processing => 2 }
 }
 
