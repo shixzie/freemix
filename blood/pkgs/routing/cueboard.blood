@@ -190,6 +190,8 @@ pub fn cue_board_words(issue: str) -> (str, str) {
         "unbound_target" => ("The input of this step was not bound.", "La entrada de este paso no estaba asignada."),
         "unknown_input" => ("The selected input was removed.", "La entrada elegida ya no existe."),
         "no_free_overlay" => ("Every overlay channel is in use.", "Todos los canales están ocupados."),
+        "input_closed" => ("An input of this cue is closed. Reopen it first.", "Una entrada del cue está cerrada. Ábrela antes."),
+        "overlay_off" => ("That overlay channel is off already.", "Ese canal de superposición ya está apagado."),
         "conflicting_takes" => ("The cue takes Program twice on one frame.", "El cue cambia Programa dos veces a la vez."),
         "cue_budget" => ("The cue runs too many steps on one frame.", "El cue ejecuta demasiados pasos a la vez."),
         "cue_nesting" => ("Cues fire each other too deeply.", "Demasiados cues encadenados."),

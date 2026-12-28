@@ -79,6 +79,8 @@ priv fn ca_kind_text(kind: CaKind) -> freemix.ui.GuideText {
         .Stream => ca_text("Stream", "Emisión"), .Overlay => ca_text("Overlay", "Superposición"), .Mute => ca_text("Mute", "Silenciar"),
         .Visual => ca_text("Visual control", "Control visual"),
         .Gain => ca_text("Gain", "Ganancia"), .Wait => ca_text("Wait, frames", "Esperar, fotogramas"), .Delay => ca_text("Pause, seconds", "Pausa, segundos"),
+        .Preview => ca_text("Select on Preview", "Elegir en Previo"), .OverlayOff => ca_text("Overlay off", "Quitar superposición"),
+        .ToBlack => ca_text("Fade to black", "Fundir a negro"), .FromBlack => ca_text("Fade from black", "Volver del negro"),
         .Cue => ca_text("Fire a cue", "Disparar un cue"), .Kept => ca_text("Cannot run from a cue", "No funciona en un cue"),
     }
 }
@@ -387,9 +389,9 @@ priv fn ca_field_text(field: CaField) -> (freemix.ui.GuideText, freemix.ui.Guide
 priv fn ca_first_text(kind: CaKind) -> freemix.ui.GuideText {
     match kind {
         .Visual => ca_text("Control", "Control"),
-        .Fade | .Wait => ca_text("Frames", "Fotogramas"), .Delay => ca_text("Seconds", "Segundos"), .Gain => ca_text("dB", "dB"),
+        .Fade | .Wait | .ToBlack | .FromBlack => ca_text("Frames", "Fotogramas"), .Delay => ca_text("Seconds", "Segundos"), .Gain => ca_text("dB", "dB"),
         .TitleText => ca_text("Text", "Texto"), .TitleSet | .TitleAdd => ca_text("Number", "Número"), .Media => ca_text("Frame", "Fotograma"),
-        .Stream => ca_text("Stream", "Emisión"), .Overlay => ca_text("Channel", "Canal"), .Cue => ca_text("List", "Lista"), _ => ca_fine(),
+        .Stream => ca_text("Stream", "Emisión"), .Overlay | .OverlayOff => ca_text("Channel", "Canal"), .Cue => ca_text("List", "Lista"), _ => ca_fine(),
     }
 }
 

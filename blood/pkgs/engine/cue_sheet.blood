@@ -338,6 +338,19 @@ priv fn apply_cue_step(mut show: ShowState, command: EngineCommand, mut events: 
     .Ok(())
 }
 
+/// For the rest of a run Preview is the input that one of its steps selected.
+priv fn cue_rebind_preview(mut show: ShowState, list: u64, input: freemix.types.InputId) {
+    let .Some(at) = show.cue_list_index(list) else { return }
+    let .Some(bound) = show.cues[at].targets.clone() else { return }
+    show.cues[at].targets = .Some(freemix.model.TargetBindings { preview: .Some(input), ..bound })
+}
+
+/// What the operator's Off button sends. The channel goes with its own
+/// transition, and one that is off already refuses the step.
+priv fn overlay_off_step(channel: u8) -> EngineCommand {
+    .OverlayDesk { edit: OverlayDeskEdit { channel, change: .Off { cut: false } } }
+}
+
 /// Maps one saved action to its engine command, or refuses it.
 priv fn cue_saved_command(show: ShowState, action: freemix.model.CueAction, targets: Option<freemix.model.TargetBindings>,
     frame: u64, public_only: bool) -> Result<EngineCommand, freemix.command.Rejection> {
@@ -384,6 +397,9 @@ priv fn cue_saved_command(show: ShowState, action: freemix.model.CueAction, targ
         .Visual { control: p } => visual_control_command(show, p),
         .Cue { list, cue } => .Ok(.CueControl { list, operation: .Go { cue: .Some(cue) }, frame, public_only }),
         .Page { input, page } => .Ok(.TurnPage { input: cue_bound(input, targets)?, turn: .Goto { page } }),
+        .Preview { input } => .Ok(.SelectPreview { input: cue_bound(input, targets)? }),
+        .OverlayOff { channel } => .Ok(overlay_off_step(channel.to_u8())),
+        .FadeToBlack { active, duration_frames } => .Ok(.SetFadeToBlack { active, duration_frames }),
         .Script { .. } | .Wait { .. } | .Delay { .. } =>
             .Err(reject_unavailable("action", "action_unsupported", "this cue action has no engine command")),
     }
@@ -437,6 +453,7 @@ priv fn cue_run_action(mut run: CueRun, list: u64, fired: freemix.automation.Fir
         }
     }
     apply_cue_step(mut run.show, command.clone(), mut run.events)?
+    if command is .SelectPreview { input } { cue_rebind_preview(mut run.show, list, input) }
     run.commands.push(command)
     .Ok(())
 }

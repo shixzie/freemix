@@ -85,6 +85,9 @@ priv fn cue_step_action(step: freemix.model.CueAction) -> Result<Option<freemix.
         .AudioGain { .. } => .Ok(.Some(.AudioGain)),
         .Visual { .. } => .Ok(.Some(.EditProject)),
         .Cue { .. } => .Ok(.Some(.CueGo)),
+        .Preview { .. } => .Ok(.Some(.SelectPreview)),
+        .OverlayOff { .. } => .Ok(.Some(.OverlayOff)),
+        .FadeToBlack { .. } => .Ok(.Some(.FadeToBlack)),
         .Wait { .. } | .Delay { .. } => .Ok(.None),
         // The engine does not run it from a cue.
         .Script { .. } => .Err("script_unsupported"),

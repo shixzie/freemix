@@ -5534,6 +5534,18 @@ implementation). Each part adds its sentence here when it lands.
   respects edit locks and fails if the selection or control changed.
   Shortcut summaries use `visual`. Cue sheet agent steps use `kind=visual`
   and the same fields, with decimal strings for the two IDs.
+- `CueEditStep` and the steps a shortcut saves gain `Preview { input }`,
+  `OverlayOff { channel }` and `FadeToBlack { active, duration_frames }` (1 to
+  3600 frames; `active` false comes back from black). Each is the operator's
+  command of that name with its refusals and needs that command's right. An
+  overlay goes with its channel's saved transition, and a channel that is off
+  already refuses the step (`overlay_off`) and with it the whole GO. For the
+  later steps of the same cue or shortcut the target `Preview` is the input
+  the step selected. Shortcut summaries and previews of a GO use the steps
+  `Preview`, `OverlayOff`, `ToBlack` and `FromBlack`. A previewed step can
+  carry the overlay `channel` it changes, and each previewed picture says
+  with `black` whether Program is black or on its way there. A saved shortcut
+  still holds no wait: a timed sequence is a cue or a script.
 - A saved or wire scene layer can carry `modulation`, edited with
   `WireLayerChange.Modulation { settings }` (null clears it) and returned
   in scene order as optional `modulations` entries with `layer` and

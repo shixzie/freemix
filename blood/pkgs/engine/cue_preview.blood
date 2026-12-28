@@ -24,6 +24,8 @@ pub struct CuePicture {
     pub preview: Option<freemix.types.InputId>
     pub program: Option<freemix.types.InputId>
     pub overlays: Vec<CueOverlay>
+    /// Program is faded to black, or on its way there.
+    pub black: bool = false
 }
 
 @derive(Eq, Show)
@@ -50,7 +52,8 @@ pub fn cue_picture(show: ShowState) -> CuePicture {
         let ch = show.switcher.overlays[i].clone()
         if ch.active && ch.source is .Some(input) { overlays.push(CueOverlay { channel: (i + 1).to_u8(), input }) }
     }
-    CuePicture { preview: show.current_preview(), program: show.current_program(), overlays }
+    let black = show.switcher.mix(1) is .Some(main) && main.fade_to_black.target.active()
+    CuePicture { preview: show.current_preview(), program: show.current_program(), overlays, black }
 }
 
 /// Plays running transitions on for at most `frames`.
