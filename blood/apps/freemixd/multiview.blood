@@ -200,7 +200,7 @@ priv fn wall_request(
                     expected_revision: .Some(core.revision()), deadline_ms: .None, payload: payload.clone(),
                 }
                 // Asked again while it waits: the one answer is for both.
-                if waiting.any { row => row.command.idempotency_key == cmd.idempotency_key } { return .Later }
+                if (waiting.any { row => row.command.idempotency_key == cmd.idempotency_key }) { return .Later }
                 // Never past the commands that were sent before it, and never without a place for its answer.
                 if (waits && !core.knows(cmd.idempotency_key)) || waiting.len() >= WALL_WAITING {
                     reply.error = .Some(freemix.ingress.BUSY_WORDS)
