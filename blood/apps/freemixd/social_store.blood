@@ -54,7 +54,7 @@ priv fn social_store_picture(folder: str, key: str) -> Option<freemix.social.Pic
 priv fn load_social_store(root: str, base: freemix.social.ModerationDesk) -> Option<SocialKept> needs { std.sys.Fs, Vetting } fails { SocialStoreError } {
     let folder = social_store_folder(root)
     let path = freemix.persistence.join_path(folder, SOCIAL_STORE_DESK)
-    let found: Option<Vec<u8>> = freemix.persistence.read_private(path, SOCIAL_STORE_DESK_BYTES) catch { e => fail SocialStoreError.Unjudged { why: e.message() } }
+    let found: Option<Vec<u8>> = freemix.persistence.read_private(path, SOCIAL_STORE_DESK_BYTES) catch { _ => fail SocialStoreError.Unjudged { why: social_store_unread(path) } }
     let .Some(bytes) = found else { return .None }
     match Vetting.check(.Social, bytes.view_of()) {
         .None => {}
@@ -86,6 +86,15 @@ priv enum SocialStoreError {
     SetAside { name: str }
     /// It is still in its place.
     Unjudged { why: str }
+}
+
+/// Why `read_private` refused the file. The first three stay as they are until somebody does something about them.
+priv fn social_store_unread(path: str) -> str needs { std.sys.Fs } {
+    let .Ok(st) = (try std.sys.Fs.lstat(path)) else { return "the file could not be read" }
+    if st.kind != .File { return "it is a folder, a link or another thing that is no file" }
+    if st.mode & 0o077 != 0 { return "others on this computer may open the file; it needs mode 600" }
+    if st.len > SOCIAL_STORE_DESK_BYTES { return "the file is longer than ${SOCIAL_STORE_DESK_BYTES / 1_048_576} MiB" }
+    "the file could not be read"
 }
 
 /// Never over an earlier one: that may be the only copy of what was in it.
@@ -176,7 +185,7 @@ priv fn resume_social(root: str, launch: SocialLaunch) -> Option<Vec<str>> needs
         }
         .Err(.SetAside { name }) => std.sys.Stdio.eprintln("freemixd: social: the saved messages are damaged and were set aside as ${SOCIAL_STORE_FOLDER}/${name}; the show runs without them and without the list of blocked people")
         .Err(.Unjudged { why }) => {
-            std.sys.Stdio.eprintln("freemixd: social: the saved messages and the list of blocked people were not loaded: ${why}. ${SOCIAL_STORE_FOLDER}/${SOCIAL_STORE_DESK} is unchanged. The show runs without them and saves no messages; the next start tries again")
+            std.sys.Stdio.eprintln("freemixd: social: the saved messages and the list of blocked people were not loaded: ${why}. ${SOCIAL_STORE_FOLDER}/${SOCIAL_STORE_DESK} is unchanged. The show runs without them and saves no messages; the next start tries again, or move that file away to start a new list")
             return .None
         }
     }
