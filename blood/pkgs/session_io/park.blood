@@ -95,6 +95,15 @@ priv enum FunctionStart {
 
 priv fn busy_text() -> str { freemix.api.api_error_from_authority(.Busy).message() }
 
+/// What the function must see in the show before it starts. What a recorder, a live delay or replay still waits for is
+/// nothing to a function of the mixer.
+priv fn function_mark(op: freemix.api.VmixOp) -> Option<freemix.ingress.ShowMark> needs { freemix.ingress.Authority } {
+    let .Some(mark) = freemix.ingress.Authority.waiting() else { return .None }
+    if !op.reads_mixer() { return .Some(mark) }
+    let edits = freemix.ingress.ShowMark { orders: false, ..mark }
+    if freemix.ingress.Authority.settled(edits, false) { .None } else { .Some(edits) }
+}
+
 /// `seen` is the show that the client's line was read with, good for as long as nothing waits. `key`: it
 /// belongs to the press of a console key that came then, at `place`.
 priv fn start_function(sender: FunctionSender, caller: freemix.ingress.CallerContext, also: Option<freemix.ingress.CallerContext>, move seen: ShowSeen,
@@ -102,7 +111,7 @@ priv fn start_function(sender: FunctionSender, caller: freemix.ingress.CallerCon
     // Whoever has a place got here first, and this one would wait as well.
     if call.op.reads_show() && (desk.parked >= PARK_PLACES || desk.parked_bytes + bytes > PARK_BYTES) { return .Done(.Err(busy_text()), .None) }
     desk.came += 1
-    let parked = ParkedFunction { sender, came: desk.came, caller, also, call: call.clone(), since: key ?? now, most: if key.is_some() { KEY_ANSWER_MS } else { PARK_MS }, bytes, mark: freemix.ingress.Authority.waiting() }
+    let parked = ParkedFunction { sender, came: desk.came, caller, also, call: call.clone(), since: key ?? now, most: if key.is_some() { KEY_ANSWER_MS } else { PARK_MS }, bytes, mark: function_mark(call.op) }
     if call.op.sets_faders() { parked.place = if place != 0 { place } else { freemix.ingress.Authority.arrive() } }
     // A take that has to wait is for the Preview that its client sees now, or for what their earlier functions leave.
     if call.op.reads_show() && parked.call.aimed is .None {
@@ -174,11 +183,7 @@ priv fn turn_function(mut parked: ParkedFunction, move first: Option<ShowSeen>, 
                 }
                 parked.begun = true
                 match parked.start(show, mut desk, mut sequence, now) {
-                    .Ok(started) => {
-                        let begun = move started
-                        begun.came_at(parked.place)
-                        move begun
-                    }
+                    .Ok(row) => move row,
                     .Err(error) => {
                         if parked.next_role(error) {
                             seen = .Some(move show)
@@ -226,6 +231,7 @@ fn ParkedFunction.start(parked: ParkedFunction, seen: ShowSeen, mut desk: VmixDe
     let acting = if parked.second { parked.also ?? parked.caller } else { parked.caller }
     let asked = parked.call.clone()
     asked.also = if parked.second { .Some(parked.caller) } else { parked.also }
+    asked.place = parked.place
     sequence += 1
     let id = "vmix-${now}-${sequence}-${seen.snapshot.revision}"
     let .Some(then) = parked.settings else { return try freemix.api.vmix_start(acting, seen.snapshot, seen.state, asked, id, now, mut desk.presets) }
@@ -333,7 +339,7 @@ priv fn turn_parked(mut s: LoopState, now: u64) needs { std.sys.Net, freemix.ser
         let .Some(taken) = s.peers[i].parked.take() else { continue }
         let parked = move taken
         // What an older one has just sent belongs to the show that this one looks at.
-        if sent && parked.row.is_none() { parked.mark = freemix.ingress.Authority.waiting() }
+        if sent && parked.row.is_none() { parked.mark = function_mark(parked.call.op) }
         let (begins, role) = (parked.row.is_none(), parked.second)
         match turn_function(mut parked, .None, mut s.vmix, mut s.sequence, now) {
             .Some(outcome) => {
@@ -364,7 +370,7 @@ priv fn oldest_place(s: LoopState) -> u64 {
         if peer.parked is .Some(function) && function.row.is_none() { oldest = earlier_place(oldest, function.place) }
     }
     for press in s.vmix.presses {
-        if press.faders_ahead() { oldest = earlier_place(oldest, press.place) }
+        if faders_ahead(press) { oldest = earlier_place(oldest, press.place) }
     }
     oldest
 }

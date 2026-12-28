@@ -8,6 +8,7 @@ priv struct ArState {
     /// The places of the commands that were sent with one.
     sent: Vec<u64> = []
     oldest: u64 = 0
+    recorder: bool = false
 }
 
 priv service ArLog {
@@ -15,6 +16,8 @@ priv service ArLog {
     fn given() -> u64
     fn sent() -> Vec<u64>
     fn oldest() -> u64
+    /// An order for a recorder waits, or not any more.
+    fn recorder(waits: bool)
 }
 
 /// Counts, over the slow disk of `PtShow`.
@@ -24,6 +27,7 @@ priv layer ArShow: freemix.ingress.Authority, ArLog needs { freemix.ingress.Auth
     fn given() -> u64 { state.with { s => s.count } }
     fn sent() -> Vec<u64> { state.with { s => s.sent.clone() } }
     fn oldest() -> u64 { state.with { s => s.oldest } }
+    fn recorder(waits: bool) { state.with { mut s => s.recorder = waits } }
     fn arrive() -> u64 {
         state.with { mut s =>
             s.count += 1
@@ -42,8 +46,16 @@ priv layer ArShow: freemix.ingress.Authority, ArLog needs { freemix.ingress.Auth
     fn follow(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, after: str)
         -> Option<freemix.protocol.CommandResult> fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.follow(caller, cmd, after)? }
     fn takes(count: u64) -> bool { freemix.ingress.Authority.takes(count) }
-    fn waiting() -> Option<freemix.ingress.ShowMark> { freemix.ingress.Authority.waiting() }
-    fn settled(mark: freemix.ingress.ShowMark, hold: bool) -> bool { freemix.ingress.Authority.settled(mark, hold) }
+    fn waiting() -> Option<freemix.ingress.ShowMark> {
+        let edits = freemix.ingress.Authority.waiting()
+        if !(state.with { s => s.recorder }) { return edits }
+        if edits is .Some(mark) { return .Some(freemix.ingress.ShowMark { orders: true, ..mark }) }
+        .Some(freemix.ingress.ShowMark { commands: 0, appends: 0, orders: true })
+    }
+    fn settled(mark: freemix.ingress.ShowMark, hold: bool) -> bool {
+        if mark.orders && (state.with { s => s.recorder }) { return false }
+        freemix.ingress.Authority.settled(mark, hold)
+    }
     fn handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest) -> freemix.ingress.HandshakeReply
         fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.handshake(caller, req)? }
     fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.snapshot()? }
@@ -96,6 +108,36 @@ test "arrival: a key whose time is over keeps nobody back" {
                 // The disk never answers.
                 assert result_of(console, 2 + KEY_ANSWER_MS)? is .Some(.Rejected { id: "k1", .. })
                 assert ArLog.oldest() == 0 && ArLog.sent().is_empty() && PtDisk.waits() == 1
+            }
+        } }
+    }
+}
+
+test "arrival: a recorder that starts holds up no function of the mixer, and still any other one" {
+    provide { std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles } {
+        provide { PtShow } { provide { ArShow } {
+            provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(Config { ports: Ports { control: .Some(0) } }) } {
+                let _ = freemix.server.SessionServer.mark_ready()?
+                let ports = SessionIo.open()?
+                defer SessionIo.close()
+                let console = std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.control ?? 0), .None)?
+                defer std.sys.Net.close_quiet(move console)
+                fs_greet(console)?
+                ArLog.recorder(true)
+                send_text(console, ask_functions("k1", ["SetVolume Input=1&Value=50"].to_vec())?)?
+                assert result_of(console, 2)? is .Some(.Accepted { id: "k1", .. }) && ArLog.oldest() == 0 && ArLog.given() == 1
+                send_text(console, ask_functions("k2", ["Cut"].to_vec())?)?
+                assert result_of(console, 3)?.is_none()
+                ArLog.recorder(false)
+                assert result_of(console, 4)? is .Some(.Accepted { id: "k2", .. })
+                // On a slow disk it waits for the edits before it, and for nothing else.
+                ArLog.recorder(true)
+                PtDisk.slow(true)
+                PtDisk.other("o1", .SelectPreview { input: pt_input(3) })
+                send_text(console, ask_functions("k3", ["SetVolume Input=1&Value=60"].to_vec())?)?
+                assert result_of(console, 5)?.is_none() && ArLog.oldest() == 2 && PtDisk.waits() == 1 && PtDisk.land(1) == 0
+                assert result_of(console, 6)?.is_none() && ArLog.oldest() == 0 && PtDisk.waits() == 1 && PtDisk.land(1) == 0
+                assert result_of(console, 7)? is .Some(.Accepted { id: "k3", .. })
             }
         } }
     }

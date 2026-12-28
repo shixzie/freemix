@@ -234,6 +234,9 @@ pub fn VmixOp.sets_faders(op: VmixOp) -> bool {
     op is .InputAudio(_) | .Volume | .BusAudio(_, _) | .BusVolume(_) | .VolumeFade(_) | .KeyPress | .Go | .Script(.Start) | .Undo
 }
 
+/// Whether it needs nothing of the show but the mixer, so that it need not wait for a recorder or a live delay to start.
+pub fn VmixOp.reads_mixer(op: VmixOp) -> bool { op is .InputAudio(_) | .Volume | .BusAudio(_, _) | .BusVolume(_) | .VolumeFade(_) }
+
 /// Why FreeMix has nothing that the function could act on. The listing groups by it.
 @derive(Copy, Eq, Show)
 pub enum VmixAbsence {

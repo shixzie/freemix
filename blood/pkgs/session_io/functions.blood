@@ -81,7 +81,7 @@ priv fn keep_press(press: KeyPress, mut desk: VmixDesk) {
 }
 
 /// Whether a function that may set a fader has not sent its commands yet.
-fn KeyPress.faders_ahead(press: KeyPress) -> bool {
+priv fn faders_ahead(press: KeyPress) -> bool {
     if press.done { return false }
     press.begun < press.last_fader || (press.begun == press.last_fader && press.parked.is_some() && !press_sent(press))
 }
@@ -129,7 +129,7 @@ priv fn turn_press(mut press: KeyPress, mut desk: VmixDesk, mut sequence: u64, n
         return press_sent(press)
     }
     let parked = move taken
-    if fresh && parked.row.is_none() { parked.mark = freemix.ingress.Authority.waiting() }
+    if fresh && parked.row.is_none() { parked.mark = function_mark(parked.call.op) }
     let (begins, role) = (parked.row.is_none(), parked.second)
     let told = turn_function(mut parked, .None, mut desk, mut sequence, now)
     if told is .Some(outcome) {

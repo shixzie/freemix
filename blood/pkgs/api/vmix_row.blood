@@ -48,13 +48,13 @@ pub struct VmixRow {
     left: Option<freemix.ingress.PreviewBook>
     /// See `VmixOp.begins_takes`.
     stirs: bool
-    /// From `Authority.arrive`, when the function came. 0: it counts from when it is sent.
+    /// See `VmixCall.place`.
     place: u64 = 0
 }
 
 fn VmixJob.into_row(job: VmixJob, end: Option<ApiError>) -> VmixRow {
     VmixRow { caller: job.sender ?? job.caller, commands: job.row.clone(), aims: job.aims.clone(), after: job.after.clone(), order: job.order.clone(), end: end.clone(),
-        revision: job.revision, now_ms: job.now_ms, left: job.call.aimed.clone(), stirs: job.call.op.begins_takes() }
+        revision: job.revision, now_ms: job.now_ms, left: job.call.aimed.clone(), stirs: job.call.op.begins_takes(), place: job.call.place }
 }
 
 /// Whether a command of the function was accepted, so that it must not be carried out a second time.
@@ -69,8 +69,12 @@ pub fn VmixRow.previews(row: VmixRow, before: freemix.ingress.PreviewBook) -> fr
     book
 }
 
-/// The function came at this place, before its commands could be sent.
-pub fn VmixRow.came_at(mut row: VmixRow, place: u64) { row.place = place }
+/// Whether somebody has moved one of its controls after the function came, and still waits for that.
+fn VmixRow.overtaken(row: VmixRow) -> bool needs { freemix.ingress.Authority } {
+    if row.place == 0 { return false }
+    for command in row.commands { if freemix.ingress.Authority.overtaken(command, row.place) { return true } }
+    false
+}
 
 fn VmixRow.tell_place(row: VmixRow, at: u64) needs { freemix.ingress.Authority } {
     if row.place != 0 { freemix.ingress.Authority.arrived_at(row.sender(at), row.commands[at], row.place) }

@@ -115,6 +115,8 @@ pub service Authority default Authority.Unavailable {
     fn arrive() -> u64 { 0 }
     /// The command that is sent next belongs to a call that came at `place`, which is not 0, and counts from there.
     fn arrived_at(_caller: CallerContext, _cmd: freemix.protocol.CommandMessage, _place: u64) {}
+    /// Whether somebody has moved the control that this command sets since `place`, and still waits for that. A fade then ends.
+    fn overtaken(_cmd: freemix.protocol.CommandMessage, _place: u64) -> bool { false }
     /// The first place of a call that is still kept back and may set a fader, or 0. Only the listener of the sessions
     /// says so, on each of its turns, so that a call that is gone holds nobody up.
     fn kept_back(_oldest: u64) {}

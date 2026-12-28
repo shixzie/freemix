@@ -31,6 +31,11 @@ pub service DaemonMaintenance {
     fn show_takes(_count: u64) -> bool { true }
     fn show_follow(_caller: freemix.ingress.CallerContext, _cmd: freemix.protocol.CommandMessage, _after: str)
         fails { freemix.ingress.AuthorityError } { fail freemix.ingress.AuthorityError.Unavailable { detail: "one command at a time" } }
+    // Without a default, so that nobody forgets them: a place that does not arrive here is lost without a word.
+    fn show_arrive() -> u64
+    fn show_arrived_at(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, place: u64)
+    fn show_overtaken(cmd: freemix.protocol.CommandMessage, place: u64) -> bool
+    fn show_kept_back(oldest: u64)
     fn show_waiting() -> Option<freemix.ingress.ShowMark>
     fn show_settled(mark: freemix.ingress.ShowMark, hold: bool) -> bool
     /// Lets the commands go on that wait for the project's disk; all of them, however long it takes, if `last`.
@@ -269,10 +274,13 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         follow_peer(state, desk, caller, cmd, after)?
     }
     fn arrive() -> u64 { LightingQueue.place() }
-    fn arrived_at(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, place: u64) {
-        if !(faders_touched(cmd.payload) is .Nothing) { LightingQueue.placed(caller.scoped_key(cmd.idempotency_key), place) }
-    }
+    fn show_arrive() -> u64 { LightingQueue.place() }
+    fn arrived_at(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, place: u64) { note_place_of(caller, cmd, place) }
+    fn show_arrived_at(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, place: u64) { note_place_of(caller, cmd, place) }
+    fn overtaken(cmd: freemix.protocol.CommandMessage, place: u64) -> bool { desk_overtakes(cmd, place) }
+    fn show_overtaken(cmd: freemix.protocol.CommandMessage, place: u64) -> bool { desk_overtakes(cmd, place) }
     fn kept_back(oldest: u64) { LightingQueue.hold_after(oldest) }
+    fn show_kept_back(oldest: u64) { LightingQueue.hold_after(oldest) }
     fn waiting() -> Option<freemix.ingress.ShowMark> { mark_peers(state, desk, orders_wait(media, actions)) }
     fn show_waiting() -> Option<freemix.ingress.ShowMark> { mark_peers(state, desk, orders_wait(media, actions)) }
     fn settled(mark: freemix.ingress.ShowMark, hold: bool) -> bool {
