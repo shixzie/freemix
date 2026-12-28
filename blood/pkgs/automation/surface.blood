@@ -190,8 +190,8 @@ priv struct SurfaceFaderState {
 @derive(Copy)
 priv struct SurfaceButtonState {
     down: bool = false
-    /// The message its lamp was sent, which some devices repeat back.
-    echo: Option<(bool, u64)> = .None
+    /// Until when its lamp, which was lit, may come back as a press.
+    echo_ms: u64 = 0
 }
 
 priv struct SurfaceDeviceState {
@@ -350,15 +350,13 @@ priv fn surface_moved_by_hand(state: SurfaceFaderState, row: SurfaceFaderRow, ra
     !((raw >= low && raw <= high) || surface_near(raw, low, top) || surface_near(raw, high, top))
 }
 
-/// Whether this is the button's lamp, sent back. Only a press can do harm: a
-/// release that is taken for an echo leaves the button down, and its next press
-/// is lost. So only a press is judged by `since_ms`.
-priv fn surface_lamp_echo(mut button: SurfaceButtonState, pressed: bool, since_ms: u64, now_ms: u64) -> bool {
-    let .Some((on, until_ms)) = button.echo else { return false }
-    let over = (if on { since_ms } else { now_ms }) >= until_ms
-    if !over && on != pressed { return false }
-    button.echo = .None
-    !over
+/// Whether this is the button's lamp, sent back. `since_ms` is as in
+/// `SurfaceDesk.receive_since`. Only a press can be one: a release that is taken
+/// for an echo leaves the button down, and its next press is lost.
+priv fn surface_lamp_echo(mut button: SurfaceButtonState, pressed: bool, since_ms: u64) -> bool {
+    if !pressed || since_ms >= button.echo_ms { return false }
+    button.echo_ms = 0
+    true
 }
 
 /// Queues the event if it is an operator's. Decided for each event, because
@@ -402,7 +400,7 @@ priv fn surface_event(mut d: SurfaceDesk, device: u64, event: ControlEvent, sinc
             // `SurfaceCameras` takes its own from the same bytes, without a frame's wait.
             if d.layout.buttons[i].device != device || d.layout.buttons[i].control != event.control || d.layout.buttons[i].action is .Camera { .. } { continue }
             d.stats.events += 1
-            if surface_lamp_echo(mut d.buttons[i], surface_pressed(event.value), since_ms, now_ms) {
+            if surface_lamp_echo(mut d.buttons[i], surface_pressed(event.value), since_ms) {
                 d.stats.suppressed += 1
                 return
             }
@@ -719,7 +717,7 @@ priv fn surface_expect(mut d: SurfaceDesk, message: FeedbackMessage, view: Surfa
         }
         if !same { continue }
         let on = if row.output is .MidiNote { .. } { bytes[2] > 0 } else { bytes[2] >= 64 }
-        d.buttons[i].echo = .Some((on, now_ms.saturating_add(SURFACE_ECHO_MS)))
+        if on { d.buttons[i].echo_ms = now_ms.saturating_add(SURFACE_ECHO_MS) }
     }
 }
 
