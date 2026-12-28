@@ -130,6 +130,22 @@ priv fn archive_title(line: str) -> KeptTitle fails { DeskDocumentError } {
     KeptTitle { input, template, current: parts[3] == "current", held: parts[4] == "held", pictures }
 }
 
+priv fn archive_picture(line: str) -> KeptPicture fails { DeskDocumentError } {
+    let tokens = doc_tokens(freemix.types.text_from(line, 8))
+    let account = message_identity(mut tokens)?
+    let .Some(source) = take_picture(mut tokens)? else { fail DeskDocumentError.State }
+    let key = take_message(mut tokens)?
+    if !archive_key(key) || !doc_done(tokens) { fail DeskDocumentError.State }
+    KeptPicture { account, source, key }
+}
+
+/// The desk's own document decides who is blocked. A name alone blocks nobody.
+priv fn name_blocked(mut desk: ModerationDesk, names: Vec<(BlockedAuthor, str)>) {
+    for (author, name) in names {
+        if desk.social.blocked_authors.contains(author) { desk.social.blocked_names.insert(author.clone(), name.clone()) }
+    }
+}
+
 priv fn archive_author(line: str) -> (BlockedAuthor, str) fails { DeskDocumentError } {
     let tokens = doc_tokens(freemix.types.text_from(line, 7))
     let provider = message_identity(mut tokens)?
@@ -160,12 +176,8 @@ pub fn SocialArchive.from_document(text: str, base: ModerationDesk) -> SocialArc
             if title.is_some() || !pictures.is_empty() { fail DeskDocumentError.State }
             title = .Some(archive_title(line)?)
         } else if line.starts_with("picture ") {
-            let tokens = doc_tokens(freemix.types.text_from(line, 8))
-            let account = message_identity(mut tokens)?
-            let .Some(source) = take_picture(mut tokens)? else { fail DeskDocumentError.State }
-            let key = take_message(mut tokens)?
-            if !archive_key(key) || !doc_done(tokens) || pictures.len() >= ARCHIVE_MAX_ROWS { fail DeskDocumentError.State }
-            pictures.push(KeptPicture { account, source, key })
+            if pictures.len() >= ARCHIVE_MAX_ROWS { fail DeskDocumentError.State }
+            pictures.push(archive_picture(line)?)
         } else if line.starts_with("author ") {
             if names.len() >= ARCHIVE_MAX_ROWS { fail DeskDocumentError.State }
             names.push(archive_author(line)?)
@@ -176,10 +188,7 @@ pub fn SocialArchive.from_document(text: str, base: ModerationDesk) -> SocialArc
     if desk.rotation.len() > base.config.rotation_capacity { fail DeskDocumentError.TooManyRotation }
     desk.config = base.config
     desk.operators = base.operators.clone()
-    // The desk's own document decides who is blocked. A name alone blocks nobody.
-    for (author, name) in names {
-        if desk.social.blocked_authors.contains(author) { desk.social.blocked_names.insert(author.clone(), name.clone()) }
-    }
+    name_blocked(mut desk, names)
     SocialArchive { desk, pictures, title }
 }
 
