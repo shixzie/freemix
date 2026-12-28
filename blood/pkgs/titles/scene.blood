@@ -225,6 +225,9 @@ pub struct TitleScene {
     pub width: u32
     pub height: u32
     pub background: Color
+    /// Where rolls that are on air changed their speed. Never saved: a roll
+    /// starts from the top when a project is opened.
+    @std.Json(omit_empty: true) pub roll_points: Vec<RollPoint> = []
     pub fields: TitleFieldSet
     pub elements: Vec<Element>
     pub animation: TitleAnimation

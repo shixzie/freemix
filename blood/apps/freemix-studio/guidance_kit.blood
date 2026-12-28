@@ -79,7 +79,8 @@ priv fn guide_pair(mut g: GuideDesk, lists: GuideLists, page: Option<WindowPage>
 priv fn guide_effect_modes(mut g: GuideDesk, page: Option<WindowPage>, sheet: DesignerSheet, id: str) {
     for i in 0..sheet.modes.len() {
         let name = freemix.ui.guide_text("Effect ${i + 1} mode", "Modo del efecto ${i + 1}")
-        let what = freemix.ui.guide_text("Select the flip axes or the deinterlacing method.", "Elige los ejes de volteo o el método de desentrelazado.")
+        let what = freemix.ui.guide_text("Select the flip axes or the deinterlacing method. Motion adaptive is for interlaced pictures with fine detail that stand still or move fast. For slow vertical movement, such as a roll of credits, choose the top field. A still thin line on a slant can look broken with Motion adaptive.",
+            "Elige los ejes de volteo o el método de desentrelazado. Adaptativo es para imágenes entrelazadas con detalle fino que están quietas o se mueven deprisa. Para un movimiento vertical lento, como unos créditos que suben, elige el campo superior. Una línea fina, quieta e inclinada puede verse rota con Adaptativo.")
         let entry = GuideEntry { id: id.clone(), first: 0, count: 0, need: .Edit, name, what }
         guide_put(mut g, page, sheet.modes[i].view, .Some(entry))
     }

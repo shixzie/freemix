@@ -4454,15 +4454,18 @@ schema 88).
 Protocol 2.117 adds a deinterlace layer effect (schema 89).
 
 - `deinterlace` joins the layer effect kinds after `flip` (kind byte 5 in
-  the binary layout), with one parameter `0..=2`: 0 blends each line pair
+  the binary layout), with one parameter `0..=3`: 0 blends each line pair
   (both lines become `(a + b + 1) / 2` per channel, alpha included), 1
   keeps the top field and 2 the bottom field (each line shows the even or
-  odd line of its pair); a last unpaired line stays. The native
-  compositor matches the CPU reference as closely as the other effects.
+  odd line of its pair); a last unpaired line stays. 3 is the adaptive
+  mode, which vMix's Deinterlace switch selects too; "Protocol 2.201" says
+  what it does. The native compositor matches the CPU reference as closely
+  as the other effects.
 - Durability (schema 89): a layer effect may be `deinterlace`; schema 88
   projects are refused.
 - Studio's EFFECTS inspector offers Deinterlace with a Fields choice
-  (Blend fields, Top field, Bottom field), with English and Spanish help.
+  (Blend fields, Top field, Bottom field, Motion adaptive), with English
+  and Spanish help.
 - 2.116 is refused.
 
 Protocol 2.118 adds Master plus seven aux buses A–G to the live mix
@@ -5458,6 +5461,56 @@ implementation).
 Protocol 2.201 is open: it collects the parts that missed 2.200 (Blood
 implementation). Each part adds its sentence here when it lands.
 
+- Parameter 3 of the layer effect `deinterlace` keeps its name and number
+  and changes its picture. It keeps the top field on its lines. A line of
+  the bottom field stays where both fields fit together. Where they are
+  combed, its pixels that stick out from the lines above and below by more
+  than 4 codes and a sixteenth of the gap between those two become their
+  mean. Combs are found for groups of eight pixels from the five lines
+  around them, by comparing the differences between the fields with those
+  inside each field.
+- What parameter 3 is for: interlaced pictures with fine detail that stand
+  still or move fast. What it is not for: slow vertical movement, such as a
+  roll of credits; use parameter 1 there. The effect sees one picture only,
+  in which a movement of one line for each field looks like still detail, so
+  combs stay. For the same reason a still slanted hairline and a still
+  pattern of alternating single lines are taken for combs and look broken.
+  Where such hairlines stand still around a small thing that moves slowly,
+  the picture can be worse than without any deinterlacing; use no
+  deinterlacer there. A faint still level line can flicker a little under
+  noise of two codes or more.
+- `WireDesignKind.Ticker` may carry `roll` with `once`, left out for a crawl;
+  `right` must then be false. The text wraps at the width of the element's
+  box, enters at its lower edge at `at_ms` and moves up at `speed`. With
+  `once` false it comes again after its own height, that of the box and `gap`.
+  With `once` true it leaves the box empty and the overlay stays on. The
+  height counts everything drawn: outline, shadow and letters that reach out
+  of their lines. A roll shows one field, so at most 4,096 characters (Unicode
+  code points). All fields of a title together hold 12,288 bytes, so a text of
+  only four-byte characters stops at 3,072. `fit_min`, `max_lines` and the
+  vertical alignment do not apply to it. An older program shows a roll as a
+  crawl to the left.
+- A roll starts with the first frame that shows its title on a Program: on the
+  bus of any bank, on an overlay, or routed to an output by itself, also
+  inside a scene or under another input's name. Everywhere else, as in Preview
+  and on a multiview, it stands at its start, where the box is still empty.
+  Off and on again starts it from the top. A roll on bank 2 may be over before
+  bank 2 is cut to Main. `at_ms` counts from that start. A title in the clip
+  of a Stinger goes by the clip's time.
+- A new `speed` of a roll on Program counts from the place it has reached. A
+  roll moves by whole pixels of the title. It is clean when the title is as
+  large as the show and is shown at full size; any other size is scaled
+  afterwards, and the roll can shimmer. A repeating roll moves to another
+  place when its text or box gets another height or its gap changes. One that
+  is set to run one time after its first round is over.
+- `InputAvailabilityMessage.ended_rolls`, left out when empty, names the
+  titles on a Program whose rolls with `once` have all gone through. The
+  empty overlay stays on until somebody or a cue takes it off; no cue, agent,
+  web page or vMix client is told.
+- A title text over 4,096 characters is refused with the issue
+  `text_too_long` (before, `invalid_title_command` or
+  `invalid_design_command`) and a message that names the limit. Nothing is
+  cut. A text from a data feed has the same limit in characters, not bytes.
 - A virtual input may include `WireInputSource.Virtual.camera` with
   `WireCameraPlace.At` on creation to save its position in one edit with an
   expected revision, without moving the camera or writing a hardware preset.

@@ -77,27 +77,88 @@ fn ticker_distance_px(spec: TickerSpec, time_ms: u64, part: MsPart) -> u64 {
     crawl_distance_px(elapsed, speed) + (rest * part.whole + part.part * speed) / (1000 * part.whole)
 }
 
-/// Position of a template ticker field relative to its viewport, mirroring
-/// the reference `evaluate_ticker_position`.
-///
-/// A left-moving ticker starts at the right edge (`viewport_width`) at its
-/// start time and wraps after clearing the left edge plus `gap_px`; a
-/// right-moving ticker is the mirror image starting at `-content_width`.
-pub fn evaluate_ticker_position(
-    spec: TickerSpec,
-    scene_time_ms: u64,
-    viewport_width: u32,
-    content_width: u32,
-    part: MsPart = MsPart {},
-) -> i64 {
+/// A place on the way of a running roll from which it goes on at the speed it
+/// has now: the time of the title's rolls, and the pixels it had come by then.
+@derive(Copy, Eq, Show, std.Json)
+pub struct RollPoint {
+    pub element: ElementId
+    pub time_ms: u64
+    pub part: MsPart
+    pub px: u64
+}
+
+/// The time from `point` to `now`; `None` if that is before it.
+fn RollPoint.passed(point: RollPoint, now: RollTime) -> Option<(u64, MsPart)> {
+    // Both parts belong to one rate, or are zero.
+    let whole = std.num.max(point.part.whole, now.part.whole)
+    let from = point.part.part.saturating_mul(whole) / point.part.whole
+    let to = now.part.part.saturating_mul(whole) / now.part.whole
+    if now.time_ms < point.time_ms || (now.time_ms == point.time_ms && to < from) { return .None }
+    let ms = now.time_ms - point.time_ms
+    if to >= from { return .Some((ms, MsPart { part: to - from, whole })) }
+    .Some((ms - 1, MsPart { part: whole - (from - to), whole }))
+}
+
+/// Whole pixels the ticker `element` has come. A crawl goes by the title's
+/// time, and a roll by its own where it has one.
+fn TitleScene.ticker_px(scene: TitleScene, element: ElementId, spec: TickerSpec, time_ms: u64, parts: TitleParts) -> u64 {
+    if !spec.direction.rolls() { return ticker_distance_px(spec, time_ms, parts.scene) }
+    let .Some(now) = parts.roll else { return ticker_distance_px(spec, time_ms, parts.scene) }
+    for point in scene.roll_points {
+        if point.element != element { continue }
+        let .Some((ms, part)) = point.passed(now) else { continue }
+        return point.px.saturating_add(ticker_distance_px(TickerSpec { starts_at_ms: 0, ..spec }, ms, part))
+    }
+    ticker_distance_px(spec, now.time_ms, now.part)
+}
+
+/// How high the text of a roll is, and how far its ink reaches beyond that:
+/// outlines, shadows, and letters that are higher than their lines.
+@derive(Copy, Eq, Show)
+struct RollText {
+    height: u64
+    above: u64 = 0
+    below: u64 = 0
+}
+
+/// Where the first line of a roll lies below the top of its box after `px`
+/// pixels, and whether the roll has gone through for good. It starts under the
+/// lower edge with all its ink out of sight, and a round turns over when none
+/// is left in the box.
+fn roll_place(spec: TickerSpec, px: u64, box_height: u64, text: RollText) -> (i64, bool) {
+    let start = box_height.saturating_add(text.above)
+    let way = start.saturating_add(text.height).saturating_add(text.below)
+    if spec.direction == .UpOnce { return (start.to_i64() - std.num.min(px, way).to_i64(), px >= way) }
+    let round = std.num.max(way.saturating_add(spec.gap_px.to_u64()), 1)
+    (start.to_i64() - (px % round).to_i64(), false)
+}
+
+/// Whether the scene has a credit roll.
+pub fn TitleScene.has_rolls(scene: TitleScene) -> bool {
+    for element in scene.elements { if element.kind is .Ticker { spec } && spec.direction.rolls() { return true } }
+    false
+}
+
+/// Whether the scene has a credit roll that ends.
+pub fn TitleScene.rolls_once(scene: TitleScene) -> bool {
+    for element in scene.elements { if element.kind is .Ticker { spec } && spec.direction == .UpOnce { return true } }
+    false
+}
+
+/// Position of a ticker field in its viewport after `px` pixels. A left-moving
+/// ticker starts at the right edge (`viewport_width`) and wraps after clearing
+/// the left edge plus `gap_px`; a right-moving one is the mirror image and
+/// starts at `-content_width`. A roll does not move sideways.
+fn crawl_place(spec: TickerSpec, px: u64, viewport_width: u32, content_width: u32) -> i64 {
     let cycle = viewport_width.to_u64()
         .saturating_add(content_width.to_u64())
         .saturating_add(spec.gap_px.to_u64())
     let cycle = if cycle == 0 { 1 } else { cycle }
-    let distance = ticker_distance_px(spec, scene_time_ms, part) % cycle
+    let distance = px % cycle
     match spec.direction {
         .Left => viewport_width.to_i64() - distance.to_i64()
         .Right => 0 - content_width.to_i64() + distance.to_i64()
+        .Up | .UpOnce => 0
     }
 }
 

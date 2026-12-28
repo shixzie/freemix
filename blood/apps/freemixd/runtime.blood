@@ -870,7 +870,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     }
 
     fn availability_sample() -> Option<freemix.protocol.ServerMessage> {
-        state.with { core => availability_report(core, media) }
+        state.with { core => availability_with_rolls(core, media) }
     }
 
     fn meter_sample() -> Option<freemix.protocol.ServerMessage> {

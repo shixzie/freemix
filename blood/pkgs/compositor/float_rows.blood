@@ -274,26 +274,65 @@ priv fn deinterlace_line(signal: [f32], width: u64, height: u64, y: u64, mode: u
     let last = height - 1
     let even = y - y % 2
     let odd = std.num.min(even + 1, last)
-    let own = if mode == 1 { even } else if mode == 2 { odd } else { y }
-    let other = if mode == 1 || mode == 2 { own } else if y == even { odd } else { even }
-    let above = (if y >= 2 { y - 2 } else { 0u64 }) * line
-    let below = std.num.min(y + 2, last) * line
+    if mode == 3 && y != even {
+        adaptive_signal(signal, width, height, y, mut out)
+        return
+    }
+    let own = (if mode == 1 { even } else if mode == 2 { odd } else { y }) * line
+    if mode != 0 {
+        for x in 0..width { std.simd.f32x4.load_slice(signal, own + x * 4).store_slice(mut out, x * 4) }
+        return
+    }
+    let other = (if y == even { odd } else { even }) * line
     let two = std.simd.f32x4.splat(2.0)
-    let most = DEINTERLACE_MOTION_THRESHOLD.to_f32()
     for x in 0..width {
-        let at = x * 4
-        let v = (std.simd.f32x4.load_slice(signal, own * line + at) + std.simd.f32x4.load_slice(signal, other * line + at)) / two
-        if mode == 3 {
-            let field = (std.simd.f32x4.load_slice(signal, above + at) + std.simd.f32x4.load_slice(signal, below + at)) / two
-            let off = std.simd.f32x4.load_slice(signal, y * line + at) - field
-            let moving = false
-            for k in 0..4 {
-                let d = off.lane(k)
-                if (if d < 0.0 { 0.0 - d } else { d }) * 255.0 >= most { moving = true }
+        ((std.simd.f32x4.load_slice(signal, own + x * 4) + std.simd.f32x4.load_slice(signal, other + x * 4)) / two).store_slice(mut out, x * 4)
+    }
+}
+
+/// `is_float_combed` for the eight pixels at `at` of five lines.
+@inline(always)
+priv fn wide_combed(signal: [f32], line: u64, at: u64) -> bool {
+    let sum = wide(0.0)
+    let i = at
+    while i < at + WIDE {
+        let a = std.simd.f32x8.load_slice(signal, i)
+        let b = std.simd.f32x8.load_slice(signal, i + line)
+        let c = std.simd.f32x8.load_slice(signal, i + 2 * line)
+        let d = std.simd.f32x8.load_slice(signal, i + 3 * line)
+        let e = std.simd.f32x8.load_slice(signal, i + 4 * line)
+        let across = wide_abs(a - b) + wide_abs(b - c) + wide_abs(c - d) + wide_abs(d - e)
+        let within = (wide_abs(a - c) + wide_abs(c - e)) * wide(COMB_WITHIN.to_f32()) + wide_abs(b - d) * wide(COMB_MIDDLE.to_f32())
+        sum = sum + (across * wide(COMB_ACROSS.to_f32()) - within)
+        i += 8
+    }
+    comb_over(std.simd.f32x8.to_array(sum), COMB_GROUP)
+}
+
+/// An odd line of the adaptive deinterlacer.
+priv fn adaptive_signal(signal: [f32], width: u64, height: u64, y: u64, mut out: [f32]) {
+    let line = width * 4
+    let up = (y - 1) * line
+    let down = if y + 1 < height { (y + 1) * line } else { up }
+    let i: u64 = 0
+    while i < line {
+        let end = std.num.min(i + WIDE, line)
+        let combed = if height >= 5 && width >= COMB_GROUP {
+            wide_combed(signal, line, std.num.min(y.saturating_sub(2), height - 5) * line + end - WIDE)
+        } else { is_float_combed(signal, width, height, i / 4, y) }
+        while i < end {
+            let v = std.simd.f32x4.load_slice(signal, y * line + i)
+            if combed {
+                let (a, b) = (std.simd.f32x4.load_slice(signal, up + i), std.simd.f32x4.load_slice(signal, down + i))
+                // `float_sticks_out`
+                let (high, low) = (freemix.types.f32x4_max(a, b), freemix.types.f32x4_min(a, b))
+                let room = std.simd.f32x4.splat(comb_margin()) + (high - low) / std.simd.f32x4.splat(COMB_GAP.to_f32())
+                let out_of = (v > high + room).bitmask() | (v < low - room).bitmask()
+                if out_of != 0 { v = (a + b) / std.simd.f32x4.splat(2.0) }
             }
-            if moving { v = field }
+            v.store_slice(mut out, i)
+            i += 4
         }
-        v.store_slice(mut out, at)
     }
 }
 

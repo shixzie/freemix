@@ -41,7 +41,7 @@ pub fn effect_band(data: [u8], width: u64, height: u64, effect: VideoEffect, row
         let done = match effect {
             .Sharpen { amount } => sharpened(data, width, height, y, amount.to_i32(), effect, mut band[k * line..(k + 1) * line])
             .Flip { horizontal, vertical } => flipped(data, line, if vertical { height - 1 - y } else { y }, horizontal, mut band[k * line..(k + 1) * line])
-            .Deinterlace { mode } => deinterlaced(data, line, height - 1, y, mode, mut band[k * line..(k + 1) * line])
+            .Deinterlace { mode } => deinterlaced(data, width, height, y, mode, mut band[k * line..(k + 1) * line])
             _ => 0u64
         }
         for x in done..width { set_pixel_at(mut band, k * line + x * 4, effect_pixel(data, width, height, x, y, effect)) }
@@ -67,14 +67,16 @@ priv fn flipped(data: [u8], line: u64, from: u64, mirror: bool, mut out: [u8]) -
     line / 4
 }
 
-priv fn deinterlaced(data: [u8], line: u64, last: u64, y: u64, mode: u64, mut out: [u8]) -> u64 {
+priv fn deinterlaced(data: [u8], width: u64, height: u64, y: u64, mode: u64, mut out: [u8]) -> u64 {
+    let (line, last) = (width * 4, height - 1)
     let even = y - y % 2
     let odd = if even + 1 < last { even + 1 } else { last }
     if mode == 1 || mode == 2 { return flipped(data, line, if mode == 1 { even } else { odd }, false, mut out) }
-    let other = if y == even { odd } else { even }
-    let up = if y >= 2 { y - 2 } else { 0u64 }
-    let down = if y + 2 < last { y + 2 } else { last }
-    weave_line(data, y * line, other * line, up * line, down * line, mode == 3, mut out) / 4
+    if mode != 3 { return blend_line(data, y * line, (if y == even { odd } else { even }) * line, mut out) / 4 }
+    if y == even { return flipped(data, line, y, false, mut out) }
+    if height < 5 || width < COMB_GROUP { adaptive_line(data, width, height, y, mut out) }
+    else { adaptive_codes(data, line, std.num.min(y.saturating_sub(2), height - 5) * line, y * line, even * line, (if y < last { y + 1 } else { even }) * line, mut out) }
+    width
 }
 
 /// The effects that look at one pixel, on whole groups of eight.
@@ -172,22 +174,89 @@ priv fn px_mean(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> {
 @inline @overflow(wrap) @budget(max_heap_allocs: 0)
 priv fn px_apart(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { freemix.types.i32x8_max(a - b, b - a) }
 
-/// Deinterlacing modes 0 and 3 on a line; returns the bytes made.
+/// Two lines blended; returns the bytes made.
 @overflow(wrap) @budget(max_heap_allocs: 0)
-priv fn weave_line(data: [u8], at: u64, other: u64, up: u64, down: u64, adaptive: bool, mut out: [u8]) -> u64 {
+priv fn blend_line(data: [u8], at: u64, other: u64, mut out: [u8]) -> u64 {
     let i: u64 = 0
     while i + 32 <= out.len() {
-        let p = std.simd.i32x8.load(data, at + i)
-        let both = px_mean(p, std.simd.i32x8.load(data, other + i))
-        if adaptive {
-            let field = px_mean(std.simd.i32x8.load(data, up + i), std.simd.i32x8.load(data, down + i))
-            let a = px_split(p)
-            let b = px_split(field)
-            let most = freemix.types.i32x8_max(freemix.types.i32x8_max(px_apart(a.r, b.r), px_apart(a.g, b.g)), freemix.types.i32x8_max(px_apart(a.b, b.b), px_apart(a.a, b.a)))
-            both = std.simd.i32x8.select(most < px_all(DEINTERLACE_MOTION_THRESHOLD.to_i32()), both, field)
-        }
-        both.store(mut out, i)
+        px_mean(std.simd.i32x8.load(data, at + i), std.simd.i32x8.load(data, other + i)).store(mut out, i)
         i += 32
     }
     i
+}
+
+@inline(always) @budget(max_heap_allocs: 0)
+priv fn bytes_apart(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> { std.simd.u8x32.sat_sub(a, b) | std.simd.u8x32.sat_sub(b, a) }
+
+/// The same bits as eight pixels.
+@inline(always) @budget(max_heap_allocs: 0)
+priv fn px_words(v: simd<u8, 32>) -> simd<i32, 8> {
+    let b = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.i32x8.load(b, 0)
+}
+
+/// `is_combed` for the eight pixels at `i` of five lines.
+@inline(always) @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn comb_group(data: [u8], line: u64, i: u64) -> bool {
+    let a = std.simd.u8x32.load(data, i)
+    let b = std.simd.u8x32.load(data, i + line)
+    let c = std.simd.u8x32.load(data, i + 2 * line)
+    let d = std.simd.u8x32.load(data, i + 3 * line)
+    let e = std.simd.u8x32.load(data, i + 4 * line)
+    let across = std.simd.i8x32.splat(COMB_ACROSS.to_i8())
+    let within = std.simd.i8x32.splat((-COMB_WITHIN).to_i8())
+    let middle = std.simd.i8x32.splat((-COMB_MIDDLE).to_i8())
+    let sum = std.simd.u8x32.usdot(px_all(0), bytes_apart(a, b), across)
+    sum = std.simd.u8x32.usdot(sum, bytes_apart(b, c), across)
+    sum = std.simd.u8x32.usdot(sum, bytes_apart(c, d), across)
+    sum = std.simd.u8x32.usdot(sum, bytes_apart(d, e), across)
+    sum = std.simd.u8x32.usdot(sum, bytes_apart(a, c), within)
+    sum = std.simd.u8x32.usdot(sum, bytes_apart(c, e), within)
+    sum = std.simd.u8x32.usdot(sum, bytes_apart(b, d), middle)
+    std.simd.i32x8.reduce_add(sum) > (COMB_FLOOR * 8).to_i32()
+}
+
+/// `sticks_out` for each byte: zero where it does not. Beyond the margin `n`
+/// is above a whole sixteenth of the gap where `16 * n` is above the gap. A sum
+/// that stops at 255 decides alike: with 16 codes beyond the margin there is
+/// no room for a gap of 255.
+@inline(always) @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn comb_bytes(p: simd<u8, 32>, u: simd<u8, 32>, d: simd<u8, 32>) -> simd<u8, 32> {
+    let first = u > d
+    let (high, low) = (std.simd.u8x32.select(first, u, d), std.simd.u8x32.select(first, d, u))
+    let beyond = std.simd.u8x32.sat_sub(std.simd.u8x32.sat_sub(p, high) | std.simd.u8x32.sat_sub(low, p), std.simd.u8x32.splat(COMB_MARGIN.to_u8()))
+    let times: i64 = 1
+    while times < COMB_GAP {
+        beyond = std.simd.u8x32.sat_add(beyond, beyond)
+        times *= 2
+    }
+    std.simd.u8x32.sat_sub(beyond, std.simd.u8x32.sat_sub(high, low))
+}
+
+/// `adaptive_line` for an odd line `at` of at least eight pixels, with the
+/// five lines from `top` on to look at.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn adaptive_codes(data: [u8], line: u64, top: u64, at: u64, up: u64, down: u64, mut out: [u8]) {
+    let i: u64 = 0
+    while i + 32 <= line {
+        let own = std.simd.i32x8.load(data, at + i)
+        if comb_group(data, line, top + i) {
+            let p = std.simd.u8x32.load(data, at + i)
+            let u = std.simd.u8x32.load(data, up + i)
+            let d = std.simd.u8x32.load(data, down + i)
+            let out_of = comb_bytes(p, u, d)
+            let mean = px_mean(std.simd.i32x8.load(data, up + i), std.simd.i32x8.load(data, down + i))
+            own = std.simd.i32x8.select(px_words(out_of) == px_all(0), own, mean)
+        }
+        own.store(mut out, i)
+        i += 32
+    }
+    if i == line { return }
+    let combed = comb_group(data, line, top + line - 32)
+    while i < line {
+        let p = pixel_at(data, at + i)
+        set_pixel_at(mut out, i, if combed { comb_pixel(p, pixel_at(data, up + i), pixel_at(data, down + i)) } else { p })
+        i += 4
+    }
 }

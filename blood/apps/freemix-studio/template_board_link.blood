@@ -85,6 +85,7 @@ priv struct TplSession {
     titles: KsList = KsList { kind: .Title }
     // The highest input number heard of, for the number of a new title.
     top_input: u64 = 0
+    rate: Option<freemix.types.FrameRate> = .None
     title: u64 = 0
     // The open title as far as it was read, and the last complete reading.
     view: Option<freemix.protocol.TitleDesignSheet> = .None
@@ -426,6 +427,7 @@ priv fn tps_reason(code: str, issue: str) -> str {
         "field_in_use" => "An element still shows this field. Change that first. / Un elemento aún muestra este campo. Cámbialo antes.",
         "no_picture_slot" => "This preset has no place for a logo. / Este modelo no tiene lugar para un logotipo.",
         "out_of_range" => "A size or position is out of range. / Un tamaño o una posición está fuera de rango.",
+        "text_too_long" => "The text is too long: a field holds at most 4096 characters. / El texto es demasiado largo: un campo admite 4096 caracteres como máximo.",
         "design_too_large" | "content_too_large" => "The title would be too large. / El título sería demasiado grande.",
         "duplicate_input" => "Another input has this number. Type a free one. / Otra entrada tiene este número. Escribe uno libre.",
         "invalid_design" | "invalid_design_command" => "The title would not be valid like this. / El título no sería válido así.",
@@ -586,6 +588,7 @@ priv fn tps_install(mut s: TplSession, snapshot: freemix.protocol.SnapshotMessag
         s.titles = KsList { kind: .Title }
     }
     s.top_input = snapshot.top_input
+    s.rate = .Some(snapshot.frame_rate)
     for row in snapshot.inputs { s.top_input = std.num.max(s.top_input, row.input.value) }
     // After a gap anything may have changed, so nothing read before is used.
     // The page keeps its draft and compares it with what is read next.
@@ -687,7 +690,7 @@ priv fn template_board_session_job(mut s: TplSession, job: TplJob, now_ms: u64) 
 priv fn template_board_session_frame(s: TplSession) -> TplFrame {
     let online = s.known.is_some()
     let data = TplData { online, server: s.known.clone(), role: s.role, listed: s.titles.ready, free_input: s.top_input + 1, source: s.source.clone(),
-        problem: s.problem.clone(), refusal: s.refusal.clone() }
+        rate: s.rate, problem: s.problem.clone(), refusal: s.refusal.clone() }
     if online && !s.role.allows_edit() { data.refusal = TPL_ROLE.clone() }
     for row in s.titles.rows { data.titles.push(TplChoice { title: row.owner, name: row.name.clone() }) }
     TplFrame { epoch: s.epoch, data, answers: s.answers.clone(), svg: s.svg.clone() }

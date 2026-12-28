@@ -90,3 +90,23 @@ test "title turn: it goes back in as many frames as it came, to the part of a mi
         }
     }
 }
+
+test "title turn: called back, its credit rolls run on, also from a pause, and a new take begins them again" {
+    let r = ttt_title()?
+    let rate = freemix.types.FPS_25
+    r.take_air()
+    for _ in 0..=20 { r.advance_frames(1, rate); r.advance_rolls(true, 1, rate) }
+    let .Some(before) = r.playback.parts.roll else { assert false; return }
+    assert before.running && before.time_ms == 800
+    r.pause()
+    r.off_air()
+    let fresh = r.clone()
+    r.take_back()
+    assert r.playback.parts.roll == .Some(before)
+    r.advance_rolls(true, 1, rate)
+    let .Some(after) = r.playback.parts.roll else { assert false; return }
+    assert after.time_ms == 840
+    fresh.take_air()
+    fresh.advance_rolls(true, 1, rate)
+    assert fresh.playback.parts.roll == .Some(RollTime { running: true })
+}

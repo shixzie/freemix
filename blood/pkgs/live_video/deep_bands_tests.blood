@@ -70,6 +70,34 @@ test "deep: keys, mattes, effects and light wrap are the same bits on one thread
     }
 }
 
+test "deep: the adaptive deinterlacer works in the float chain, with the same bits on one thread and on all" {
+    // The lines of `dbt_rig` jump by half the range, as two fields do.
+    let plain = box(0, 0, 64, 32)
+    let adaptive = plain.clone()
+    adaptive.effects = [dbt_effect("deinterlace", [3])]
+    let coloured = plain.clone()
+    coloured.effects = [dbt_effect("saturation", [40]), dbt_effect("deinterlace", [3]), dbt_effect("levels", [10, 240])]
+    let top = plain.clone()
+    top.effects = [dbt_effect("deinterlace", [1])]
+    let bus: DeepRoute = .Bus(fl_scene1())
+    let seen: Vec<freemix.types.RawVideo> = []
+    for layer in [plain, top, adaptive, coloured] {
+        let (show, project, frames) = dbt_rig(layer)
+        let one = provide { Bands.Inline } { render_deep_on(mut dp_deep(), show, project, frames, bus, W, H, deep_options(DEEP_SDR))? }
+        let cache = dp_deep()
+        provide { std.tasks.PoolTasks, Bands.Pooled } {
+            for _ in 0..2 { assert render_deep_on(mut cache, show, project, frames, bus, W, H, deep_options(DEEP_SDR))? == one }
+        }
+        assert cache.linear.fallbacks == 0
+        seen.push(move one)
+    }
+    let line = W * 2
+    // The top field stays, and the combs between its lines go.
+    assert seen[2].data[2 * line..3 * line] == seen[0].data[2 * line..3 * line]
+    assert seen[2].data[3 * line..4 * line] != seen[0].data[3 * line..4 * line]
+    assert seen[2] != seen[1] && seen[3] != seen[2]
+}
+
 test "deep: a garbage matte is worked out once for as long as it stands still" {
     provide { Bands.Inline } {
         let covers = MatteCovers {}
