@@ -1426,7 +1426,7 @@ Rows: RC-014, OR-017, RC-006.
 
 Row: RC-009.
 
-**Already proven.** Real programs: `vmix_daemon.sh`, `vmix_compat.sh`, `vmix_clients.sh` and `vmix_desks.sh` passed three times in a row: Companion's module, node-vmix, a client written from the public pages, and vMix's own example scripts. 673 of 775 function names are mapped, 102 are refused with a reason; some of the mapped ones ran only against a probe. Not one comparison with a real vMix.
+**Already proven.** Real programs: `vmix_daemon.sh`, `vmix_compat.sh`, `vmix_clients.sh` and `vmix_desks.sh` passed three times in a row: Companion's module, node-vmix, a client written from the public pages, and vMix's own example scripts. 684 of 775 function names are mapped, 91 are refused with a reason; some of the mapped ones ran only against a probe. Not one comparison with a real vMix.
 
 **Steps**
 
@@ -1878,7 +1878,7 @@ Where a limit names something that is still engineering work, the row cannot pas
 | RC-006 | Activators/tally feedback | exercised | 4, 7.4 including Linux lamp timing and reconnect | P: light within 100 ms; right again within 2 s after a cable is pulled |
 | RC-007 | Web controller | exercised | 2.2, 11 | P: each action seen on the page within 500 ms; judges Operator and Security |
 | RC-008 | HTTP/WebSocket API | exercised | 12.2 (scene `sockets`); otherwise engineering work (independent clients) | S: two clients by other authors, 0 lost events in 1 h, repeated keys act once |
-| RC-009 | vMix API compatibility adapter | adapter | 8.1; 102 functions are refused | S: 100 % of the mapped functions act or refuse with a reason; judge Operator, who knows vMix |
+| RC-009 | vMix API compatibility adapter | adapter | 8.1; 91 functions are refused | S: 100 % of the mapped functions act or refuse with a reason; judge Operator, who knows vMix |
 | RC-010 | Macros and scripts | adapter | 1.1 page 35 | S: 0 steps out of order in 100 runs; stop within 1 s |
 | RC-011 | Sandboxed scripting | exercised | 11 | judge Security; C: 0 failed checks in `wasm_spec.sh` |
 | RC-012 | Project presets and bundles | exercised | 1.1 project picker, append and relink on a second machine | S: a bundle opens on another machine with 0 missing files; judge Operator for the picker |
