@@ -9,7 +9,7 @@ priv const X11_RETRY_MS: u64 = 1_000
 
 /// The shared memory of one output.
 priv struct X11Hand {
-    map: freemix.devices.PipewireMap = freemix.devices.PipewireMap {}
+    map: freemix.devices.PipewireMap
     offered: bool = false
     raster: Vec<u8> = []
     raised: u64 = 0
@@ -34,7 +34,7 @@ priv fn x11_session(seat: X11Seat)
     needs { X11Desk, freemix.devices.PipewireSys, std.sys.Fs, std.sys.Clock } fails { X11Trouble } {
     let raw = freemix.devices.pipewire_dial(seat.path) catch { _ => fail X11Trouble.NoServer }
     let port = freemix.devices.pipewire_port(raw) catch { _ => { freemix.devices.pipewire_close(raw); fail X11Trouble.NoServer } }
-    let hands: [X11Hand; 2] = [X11Hand {}, X11Hand {}]
+    let hands: [X11Hand; 2] = [X11Hand { map: freemix.devices.pipewire_unmapped() }, X11Hand { map: freemix.devices.pipewire_unmapped() }]
     let c = freemix.io.x11_display(seat.screen, freemix.devices.x11_permission_in(seat.authority, seat.display))
     // The windows, the memory and the wish to stay awake end with the connection.
     let ended = try x11_serve(port, mut c, mut hands)

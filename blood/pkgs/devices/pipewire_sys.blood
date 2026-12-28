@@ -201,6 +201,9 @@ pub fn pipewire_map(fd: i32, offset: u64, size: u64, write: bool) -> PipewireMap
     PipewireMap { base, whole, at: base + offset - start, size }
 }
 
+/// A map of nothing: every read and write of it fails.
+pub fn pipewire_unmapped() -> PipewireMap { PipewireMap {} }
+
 pub fn PipewireMap.close(mut m: PipewireMap) needs { PipewireSys } {
     if !(std.os.target() is .Linux) { return }
     if m.base != 0 { let _ = PipewireSys.pws_unmap(m.base, m.whole) }
