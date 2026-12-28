@@ -309,7 +309,7 @@ test "surface t-bar: a take that the journal refuses is made as soon as it can b
 }
 
 test "surface t-bar: a stuck one raises its alert until the show holds none, and the two counts are rows of the statistics" {
-    provide { StatisticsDesk.Off, MediaDriver.Generated } {
+    provide { StatisticsDesk.Off, MediaDriver.Generated, LightingQueue.Off } {
         let live = new_media()
         assert show_facts(live, describe_media(live)).surface.is_none()
         live.surface = .Some(SurfaceCounts { stuck: 2, presses: 3, pulls: 5 })
