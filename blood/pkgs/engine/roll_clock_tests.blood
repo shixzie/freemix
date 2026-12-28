@@ -135,7 +135,7 @@ test "roll clock: the T-bar starts it when it leaves its end" {
 test "roll clock: a cue starts it on the bus and on an overlay" {
     for action in [freemix.model.CueAction.Take { input: cs_fix(4) }, .Overlay { channel: 2, input: cs_fix(4) }, .TitleOn { input: cs_fix(4) }] {
         let show = rck_show()
-        show.cues = restore_cue_sheets(show, [cs_list(1, [cs_cue(1, [action])])], [])
+        show.cues = restore_cue_sheets(show, [cs_list(1, [cs_cue(1, [action.clone()])])], [])
         let going = cs_go(show, 1, 601)?.show
         rck_starts(mut going)
     }

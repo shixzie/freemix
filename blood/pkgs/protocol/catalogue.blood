@@ -296,7 +296,8 @@ pub struct InputAvailabilityMessage {
 priv fn check_ended_rolls(rolls: [WireInputId]) fails { WireError } {
     if rolls.len() > MAX_LIST_ITEMS { fail catalogue_error("input_availability") }
     for i in 0..rolls.len() {
-        if rolls[i].value == 0 || rolls[0..i].contains(rolls[i]) { fail catalogue_error("input_availability") }
+        if rolls[i].value == 0 { fail catalogue_error("input_availability") }
+        for j in 0..i { if rolls[j] == rolls[i] { fail catalogue_error("input_availability") } }
     }
 }
 

@@ -3,6 +3,7 @@ namespace freemixd_main
 test "credit roll: without native media a sample still goes out while the show has a roll that ends" {
     let show = sbl_show()
     let media = std.sync.Mutex.new(new_media())
+    defer { let _ = std.sync.Mutex.into_inner(move media) }
     assert availability_with_rolls(fd_core(show), media).is_none()
     for direction in [freemix.titles.TickerDirection.Up, freemix.titles.TickerDirection.UpOnce] {
         for element in mut show.titles[0].runtime.scene.elements {
