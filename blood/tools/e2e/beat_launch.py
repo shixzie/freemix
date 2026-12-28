@@ -55,7 +55,7 @@ class Client:
         self.send("Handshake", hello)
         threading.Thread(target=self.follow, daemon=True).start()
         until(lambda: self.program, lambda program: program is not None or self.fault, 10)
-        assert not self.fault, self.fault
+        self.shown()
 
     def __enter__(self):
         return self
@@ -85,8 +85,18 @@ class Client:
                 if "Snapshot" in message:
                     assert self.program is None, "a second snapshot would hide a missing event"
                     self.take(message["Snapshot"]["0"]["revision"], message["Snapshot"]["0"]["desired_program"])
+                if "DurableGap" in message:
+                    # The copy is void: a client must take a new snapshot. That would show the right
+                    # Program without the event that this client is here to see, so it ends instead.
+                    gap = message["DurableGap"]["0"]
+                    raise AssertionError("the daemon no longer has the events after revision %d (from %d, now %d), so this run cannot judge a client"
+                                         % (gap["requested_after_revision"], gap["available_from_revision"], gap["current_revision"]))
                 if "DurableEventBatch" in message:
                     batch = message["DurableEventBatch"]["0"]
+                    now = batch["cursor"]["revision"]
+                    if now <= self.revision:
+                        continue
+                    assert now == self.revision + 1, f"after revision {self.revision} the daemon sent {now}"
                     program = self.program
                     for event in batch["events"]:
                         if event["event_type"] in ("desired_switcher", "playlist_changed"):
@@ -102,11 +112,16 @@ class Client:
         assert isinstance(program, int), program
         self.revision, self.program = revision, program
 
+    def shown(self):
+        """The Program of this client's copy. A client that failed has none."""
+        if self.fault:
+            raise RuntimeError(f"the script's own client failed, which says nothing about the launch: {self.fault}")
+        return self.program
+
     def agrees(self, d, what, seconds=3):
         """The daemon's own answer comes from the show, this client's from events."""
         def both():
-            assert not self.fault, self.fault
-            return {"client": self.program, "daemon": d.program(), "at revision": self.revision}
+            return {"client": self.shown(), "daemon": d.program(), "at revision": self.revision}
         try:
             row = until(both, lambda row: row["client"] == row["daemon"], seconds)
         except AssertionError as why:
@@ -269,7 +284,7 @@ def crash(plan):
         assert after != before, (before, after)
         # A disk that is asked once has its answer in well under a second here.
         time.sleep(1)
-        shown = client.program
+        shown = client.shown()
     d.child.kill()
     d.child.wait(10)
     back = Daemon(plan, str(SHOW))
