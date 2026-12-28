@@ -131,6 +131,10 @@ running” are separate fields with explicit restart policy. Recovery restores
 configuration, reconciles safe desired states, and never repeats an irreversible
 action merely because its acknowledgement was lost.
 
+A show runs at 12 to 240 pictures a second. A project file may hold 1 to 240. Below 12
+the show has no sound and does not start with native media, because the sound of one
+picture must fit one block of 4,096 samples at 48 kHz. New shows are made at 12 to 240 only.
+
 The project file is at schema 119. During current development, loading accepts the
 exact current schema only.
 Breaking schema changes replace the contract and its current-state coverage in
