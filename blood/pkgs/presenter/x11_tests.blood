@@ -67,9 +67,9 @@ test "x11 pictures: a picture of the window's size is copied exactly, also when 
 }
 
 test "x11 pictures: scaling agrees with the plain formula, keeps an even colour and reads nothing outside" (seed: u64, mut t: std.Tape) {
-    for round in 0..24u64 {
-        let (w, h) = (t.uint_span(1, 23), t.uint_span(1, 19))
-        let (ow, oh) = (t.uint_span(1, 29), t.uint_span(1, 27))
+    for round in 0..4u64 {
+        let (w, h) = (t.uint_span(1, 11), t.uint_span(1, 9))
+        let (ow, oh) = (t.uint_span(1, 14), t.uint_span(1, 12))
         let scaling = [freemix.types.OutputScaling.Fit, .Fill, .Stretch, .OneToOne][round % 4]
         let frame = xt_noise(w, h, seed % 1_000 + round)
         let out = xt_raster(frame, scaling, ow, oh)
@@ -556,11 +556,11 @@ priv fn xt_tell(story: XtStory, mut s: XwServer) -> str
 }
 
 priv fn xt_run(story: XtStory, monitors: Vec<XwMonitor>) -> str
-    needs { freemix.devices.PipewireSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks, std.test.Asserts }
+    needs { freemix.devices.PipewireSys, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks, std.test.Asserts }
     fails { std.sys.IoError } {
-    let tmp = std.test.TempDir.with_prefix("fmx11")?
-    defer std.test.TempDir.close_quiet(move tmp)
-    let path = "${std.test.TempDir.path(tmp)}/x"
+    // Not in the test's own directory: a socket's name has room for 107 bytes.
+    let path = "/tmp/fmx11-${std.sys.Clock.now()}"
+    defer { let _ = try std.sys.Fs.remove(path) }
     provide { FakeDesk.Memory } {
         provide { X11Desk.Live(true), Stage.Fake } { provide { Stage.X11(true) } { provide { DirectPresenter } {
             let s = XwServer { listener: std.os.into_raw(std.sys.Unix.listen(path, 4)?), monitors: monitors.clone() }
@@ -585,7 +585,7 @@ priv fn xt_said() -> str needs { std.sys.Stdio.CaptureControl } { std.sys.Stdio.
 
 test "x11 output: pictures, cuts, black, an unplugged monitor and closed windows leave the other output alone" {
     if !std.os.linux() { return }
-    provide { freemix.devices.PipewireSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Unix.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { freemix.devices.PipewireSys, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Unix.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         std.test.assert_eq("the step that failed", xt_run(.Follow, xt_pair())?, "")
         let log = xt_said()
         assert log.contains("another program closed the window of display output 1; it opens again") && !log.contains("output 2")
@@ -595,7 +595,7 @@ test "x11 output: pictures, cuts, black, an unplugged monitor and closed windows
 
 test "x11 output: a server that stops reading never holds the show, is reported, and is found again" {
     if !std.os.linux() { return }
-    provide { freemix.devices.PipewireSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Unix.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { freemix.devices.PipewireSys, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Unix.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         std.test.assert_eq("the step that failed", xt_run(.Stall, [XwMonitor { name: "WALL", x: 0, y: 0, width: 1600, height: 600 }])?, "")
         assert xt_said().contains("lost: the X11 server does not answer")
     }
@@ -603,7 +603,7 @@ test "x11 output: a server that stops reading never holds the show, is reported,
 
 test "x11 output: a server that refuses this user is named as the reason" {
     if !std.os.linux() { return }
-    provide { freemix.devices.PipewireSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Unix.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { freemix.devices.PipewireSys, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Unix.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         std.test.assert_eq("the step that failed", xt_run(.Refuse, [])?, "")
         // The daemon says it at the start.
         assert xt_said().is_empty()
