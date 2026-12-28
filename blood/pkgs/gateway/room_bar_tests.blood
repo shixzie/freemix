@@ -74,7 +74,7 @@ test "web room: a viewer sees a held T-bar and may neither begin, move, finish n
             assert rm_do(server, jar, key, 2, "op=bar-start&slot=1&kind=wipe").1.ok
             assert rm_do(server, jar, key, 3, rb_form("bar-move", rb_seen(), 4_000)).1.ok
             let (hand, sent) = (rb_seen(), MixerProbe.sent().len())
-            assert rm_state(server, looking) is .Some(theirs) && theirs.view.bars.len() == 1 && theirs.view.bars[0].off != 0 && theirs.hands == [hand].to_vec()
+            assert rm_state(server, looking) is .Some(theirs) && theirs.view.bars.len() == 1 && theirs.view.bars[0].off != 0 && theirs.hands == [hand.clone()].to_vec()
             for (n, op) in [(4u64, "bar-move"), (5, "bar-commit"), (6, "bar-cancel")] {
                 let (status, no) = rm_do(server, looking, pass, n, rb_form(op, hand, 9_000))
                 assert status == 200 && !no.ok && no.why.starts_with("Your role may not switch the show or run outputs.|")
@@ -104,7 +104,7 @@ test "web room: a movement from an older look moves nothing, also at the same pl
             // It was on its way for long. The hand has gone on since.
             let (_, late) = rm_do(server, jar, key, 4, rb_form("bar-move", start, 2_000))
             assert !late.ok && late.why == room_let_go().why && MixerProbe.sent().len() == sent && rb_seen() == hand
-            assert late.state is .Some(now) && now.view.bars[0].at == 8_000 && now.hands == [hand].to_vec()
+            assert late.state is .Some(now) && now.view.bars[0].at == 8_000 && now.hands == [hand.clone()].to_vec()
             // Back at a place where it has been, an older movement is still an older one.
             assert rm_do(server, jar, key, 5, rb_form("bar-move", hand, 4_000)).1.ok && rb_seen().at == first.at
             assert !rm_do(server, jar, key, 6, rb_form("bar-move", first, 9_000)).1.ok && rb_seen().at == 4_000
