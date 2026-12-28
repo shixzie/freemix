@@ -321,18 +321,24 @@ test "stinger room: nothing is taken from the pads for a Stinger that would not 
 priv service RoomInputs {
     /// What the queues of the inputs' readers take from now on.
     fn hold(bytes: u64)
+    fn held() -> u64
+}
+
+priv layer HeldInputs: RoomInputs {
+    let bytes_held: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn hold(bytes: u64) { bytes_held.with { mut held => held = bytes } }
+    fn held() -> u64 { bytes_held.with { held => held } }
 }
 
 @derive(Copy)
-priv struct SharedUse { inputs: u64 = 0, clips: u64 = 0, reader: u64 = 0 }
+priv struct SharedUse { clips: u64 = 0, reader: u64 = 0 }
 
 /// The second limit as the real service has it: clips, the inputs' queues and the queue of the clips' own reader.
-priv layer SharedLimit: freemix.live_source.Sources, RoomInputs needs { freemix.live_source.Sources } {
+priv layer SharedLimit: freemix.live_source.Sources needs { freemix.live_source.Sources, RoomInputs } {
     let used: std.sync.Mutex<SharedUse> = std.sync.Mutex.new(SharedUse {})
-    fn hold(bytes: u64) { used.with { mut u => u.inputs = bytes } }
     fn open(spec: freemix.live_source.SourceSpec) -> u64 fails { freemix.live_source.SourceError } {
         let queue = freemix.live_source.reader_bytes(spec)
-        let sum = used.with { u => u.inputs + u.clips + queue }
+        let sum = RoomInputs.held() + used.with { u => u.clips + queue }
         if sum > freemix.live_source.MAX_VIDEO_BYTES { fail freemix.live_source.SourceError.Capacity }
         used.with { mut u => u.reader = queue }
         freemix.live_source.Sources.open(spec)?
@@ -342,7 +348,7 @@ priv layer SharedLimit: freemix.live_source.Sources, RoomInputs needs { freemix.
         freemix.live_source.Sources.close(id)?
     }
     fn reserve_stinger_bytes(bytes: u64) fails { freemix.live_source.SourceError } {
-        let sum = used.with { u => u.inputs + u.reader + bytes }
+        let sum = RoomInputs.held() + used.with { u => u.reader + bytes }
         if sum > freemix.live_source.MAX_VIDEO_BYTES { fail freemix.live_source.SourceError.Capacity }
         used.with { mut u => u.clips = bytes }
         freemix.live_source.Sources.reserve_stinger_bytes(bytes)?
@@ -351,7 +357,7 @@ priv layer SharedLimit: freemix.live_source.Sources, RoomInputs needs { freemix.
 }
 
 test "stinger room: clips refused beside the inputs' readers load once an input has closed, and are not read meanwhile" {
-    provide { InputTestHost, ReelDecoder } { provide { SmallReels, StingerPasses.Live } { provide { SharedLimit } {
+    provide { InputTestHost, ReelDecoder } { provide { SmallReels, StingerPasses.Live, HeldInputs } { provide { SharedLimit } {
         let r = reel_rig(3)?
         room_unslot(mut r.show)
         let pads = [0u64, 1, 2]
