@@ -162,6 +162,10 @@ priv fn confirm_hint(armed: Option<freemix.protocol.InputCommand>) -> str {
     if armed is .Some(.Look { input, .. }) {
         return "Confirm picture and effects on input ${input.value}. This can change Program. / Confirma imagen y efectos en la entrada ${input.value}. Puede cambiar Programa."
     }
+    if armed is .Some(.Hdr { unconverted, .. }) {
+        return if unconverted { "Press Confirm. On air the picture stands still, without sound, until the source runs again; a stream has to connect first. / Pulsa Confirmar. Al aire la imagen queda fija, sin sonido, hasta que la fuente vuelva; una transmisión tiene que conectarse antes." }
+            else { "Press Confirm. On air the picture stands still, without sound, until the source runs again. The first conversion takes seconds longer, at most 20. / Pulsa Confirmar. Al aire la imagen queda fija, sin sonido, hasta que la fuente vuelva. La primera conversión tarda unos segundos más, 20 como máximo." }
+    }
     if armed is .Some(.Replace { input, source }) {
         let summary = source_summary(source)
         return "Confirm replacing input ${input.value} and its settings with ${vs_say(summary, .En)}. Undo Show Edit restores it. / Confirma sustituir la entrada ${input.value} y sus ajustes por ${vs_say(summary, .Es)}. Deshacer restaura la entrada."

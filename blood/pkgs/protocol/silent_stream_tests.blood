@@ -1,0 +1,45 @@
+namespace freemix.protocol
+
+test "silent inputs: the list is bounded, unique, apart from the issues, and left out when it is empty" {
+    let sample = InputAvailabilityMessage { server: test_server(), revision: 9, frame: 100, issues: [] }
+    let none = encode_server_line(.InputAvailability(sample.clone()))?
+    assert !none.contains("silent") && decode_server_line(none)? == .InputAvailability(sample.clone())
+    sample.silent = [id2()]
+    sample.issues = [InputIssue { input: id1(), reason: .None }]
+    let line = encode_server_line(.InputAvailability(sample.clone()))?
+    assert line.contains("\"silent\":[2]") && decode_server_line(line)? == .InputAvailability(sample.clone())
+    for bad in [[id2(), id2()].to_vec(), [id1()].to_vec(), [WireInputId { value: 0 }].to_vec()] {
+        sample.silent = bad.clone()
+        assert (try sample.validate()).is_err()
+    }
+    sample.silent = []
+    for i in 0..MAX_LIST_ITEMS + 1 { sample.silent.push(WireInputId { value: i + 10 }) }
+    assert (try sample.validate()).is_err()
+}
+
+test "silent inputs: a row says it only of an input that plays, and the next sample takes it back" {
+    let row = catalogue_row(2).row
+    let sample = InputAvailabilityMessage { server: test_server(), revision: 9, frame: 100, issues: [], silent: [id2()] }
+    assert sample.matches(9, 99, [id1(), id2()]) && !sample.matches(9, 99, [id1()])
+    sample.apply_row(id2(), mut row.lifecycle)
+    assert row.lifecycle.silent && row.lifecycle.offline.is_none() && !row.lifecycle.preparing
+    validate_catalogue([row.clone()], [])?
+    let wrong = [row.clone(), row.clone(), row.clone()].to_vec()
+    wrong[0].lifecycle.closed = true
+    wrong[1].lifecycle.preparing = true
+    wrong[2].lifecycle.offline = .Some("source_missing")
+    for one in wrong { assert (try validate_catalogue([one.clone()], [])).is_err() }
+    // An edit carries no state of the media. The one that is there stays, unless the source is another.
+    let told = catalogue_row(2)
+    told.row.lifecycle.silent = true
+    assert (try InputChange.Updated { row: told, replaced: false }.validate()).is_err()
+    for replaced in [false, true] {
+        let rows = [row.clone()].to_vec()
+        let groups: Vec<InputCategoryStatus> = []
+        InputChange.Updated { row: catalogue_row(2), replaced }.apply(mut rows, mut groups)?
+        assert rows[0].lifecycle.silent == !replaced
+    }
+    sample.silent = []
+    sample.apply_row(id2(), mut row.lifecycle)
+    assert !row.lifecycle.silent
+}

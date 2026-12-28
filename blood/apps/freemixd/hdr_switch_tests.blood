@@ -1,0 +1,93 @@
+namespace freemixd_main
+
+priv service HdrOrders {
+    fn note_order(id: u64, unconverted: bool)
+    fn orders() -> Vec<(u64, bool)>
+}
+
+priv layer HdrBook: HdrOrders {
+    let heard: std.sync.Mutex<Vec<(u64, bool)>> = std.sync.Mutex.new([])
+    fn note_order(id: u64, unconverted: bool) { heard.with { mut all => all.push((id, unconverted)) } }
+    /// What came since the last call.
+    fn orders() -> Vec<(u64, bool)> { heard.with { mut all => std.mem.take(mut all) } }
+}
+
+/// Writes down what the readers are told.
+priv layer HdrEar: freemix.live_source.Sources needs { freemix.live_source.Sources, HdrOrders } {
+    fn set_hdr(id: u64, unconverted: bool) { HdrOrders.note_order(id, unconverted) }
+    ..
+}
+
+test "hdr switch: every reader of an input is told its choice, the ones that wait for a turn too" {
+    let p = test_list_project()?
+    let show = freemix.engine.from_project(p)?
+    let ticket = input_ticket(show.inputs[0])
+    let slot = show.media_lists[0].clone()
+    let list = ListReader { canvas: native_canvas(p)?, clips: [], active: slot.list.active, cycle: slot.list.cycle, position: 0, next: .None, spare: .Some(12) }
+    let waiting = MovieAheadState { reader: .Some(MovieReader { handle: 13, frame: 0, settings: freemix.model.MediaPlaybackSettings {} }) }
+    let feed = Feed { id: ticket.input, owner: ticket.generation, list: .Some(list), handle: 11, ahead: waiting,
+        status: FeedStatus { input: ticket.input.value, kind: "list" }, video: true, paused: false }
+    provide { CountedReader, HdrBook } { provide { HdrEar } {
+        for unconverted in [true, false] {
+            show.inputs[0].lifecycle.hdr_unconverted = unconverted
+            follow_hdr(feed, show)
+            assert HdrOrders.orders() == [(11u64, unconverted), (12u64, unconverted), (13u64, unconverted)]
+        }
+        // Neither a closed feed, nor one that is only heard, nor one whose input is gone.
+        feed.video = false
+        follow_hdr(feed, show)
+        feed.video = true
+        feed.closed = true
+        follow_hdr(feed, show)
+        feed.closed = false
+        feed.id = freemix.types.InputId { value: 999 }
+        follow_hdr(feed, show)
+        assert HdrOrders.orders().is_empty()
+    } }
+    assert wire_hdr_view(.Some(.SwitchedOff)) == .Some(.SwitchedOff)
+}
+
+/// Whether the first reader of this input was told the choice.
+priv fn hdr_told(live: MediaState, orders: Vec<(u64, bool)>, id: freemix.types.InputId, unconverted: bool) -> bool {
+    for feed in live.feeds { if feed.id == id { return orders.any { order => order.0 == feed.handle && order.1 == unconverted } } }
+    false
+}
+
+test "hdr switch: the daemon tells a movie, a list and a stream when they open, and every reader again in each frame" {
+    provide { InputTestHost, CountedReader, HdrBook, freemix.live_replay.ReplayDesk.Off, OmtPeers.Off, SrtFeeds.Off } { provide { HdrEar } {
+        let p = test_list_project()?
+        for item in mut p.media_lists[0].list.items { item.mark_in = 0; item.mark_out = .None }
+        p.inputs[1].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: "rtsp://h/a" } }
+        p.inputs[2].kind = .Media { asset_uri: "asset://film.mov", playback: freemix.model.MediaPlaybackSettings {} }
+        std.sys.Fs.make_dir_all("show/assets")?
+        for name in ["a.mkv", "b.mkv", "film.mov"] { std.sys.Fs.write_atomic("show/assets/${name}", b"sample")? }
+        let show = freemix.engine.from_project(p)?
+        for i in 0..3 { show.inputs[i].lifecycle.hdr_unconverted = true }
+        let live = test_roster(p)?
+        live.roster.grants.push(BoundGrant { input: p.inputs[1].id, source: freemix.control.project_from_show(p, show).inputs[1].kind.clone() })
+        let list = p.inputs[0].id
+        let stream = p.inputs[1].id
+        let film = p.inputs[2].id
+        for _ in 0..12u64 {
+            admit_edits(mut live, mut show, p)
+            if InputQueue.idle() { continue }
+            let job = pending_request()?
+            let info = freemix.codec.parse_probe("{\"format\":{\"format_name\":\"mov\",\"duration\":\"2\"},\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"avg_frame_rate\":\"30/1\",\"disposition\":{\"default\":1,\"attached_pic\":0}}]}", 4)?
+            if job.ticket.input == film {
+                let path = "show/assets/film.mov"
+                let binding = MovieBinding { path: path.clone(), root: "show", uri: "asset://film.mov", canvas: job.canvas, original: .Some(std.sys.Fs.lstat(path)?) }
+                assert InputQueue.finish(InputResult { ticket: job.ticket, result: .Ok(.Movie { binding, info }) })
+            } else { assert InputQueue.finish(complete_preparation(job)) }
+        }
+        let first = HdrOrders.orders()
+        assert live.feeds.len() == 3
+        assert hdr_told(live, first, stream, true)
+        assert hdr_told(live, first, list, true)
+        assert hdr_told(live, first, film, true)
+        for i in 0..3 { show.inputs[i].lifecycle.hdr_unconverted = false }
+        let _ = source_tick(mut live, show, p, 33)
+        let next = HdrOrders.orders()
+        assert hdr_told(live, next, stream, false) && hdr_told(live, next, list, false) && hdr_told(live, next, film, false)
+        assert !(next.any { order => order.1 })
+    } }
+}

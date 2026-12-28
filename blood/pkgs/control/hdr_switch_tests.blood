@@ -1,0 +1,28 @@
+namespace freemix.control
+
+test "hdr switch: every client reads the choice in the input's row, a restart keeps it, and a viewer may not make it" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "hdrswitch.freemix"
+        let cfg = pc_config(root).with_checkpoint_cadence(0, 0)
+        let p = pc_new_project()?
+        let core = ControlCore.from_project(cfg, p)?
+        let _ = save_control_project(mut core)?
+        let replica = freemix.client.Replica.new(freemix.types.ProjectId { value: 42 })
+        replica.install_snapshot(core.snapshot())
+        for row in core.snapshot().inputs { assert row.lifecycle.hdr_unconverted.is_none() }
+        let on = input_cmd("on", .Hdr { input: pc_id(4), unconverted: true })
+        assert refusal_of(control_submit_at(mut core, pc_caller(.Viewer), on, 3)?) == "forbidden"
+        assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Graphics), on, 4)?) == 1
+        replica.apply_durable_batch(core.events_page(0, 1).batches[0].clone())?
+        let .Some(view) = replica.snapshot else { assert false; return }
+        assert view.inputs == core.snapshot().inputs
+        for row in view.inputs { assert row.lifecycle.hdr_unconverted == (if row.input == pc_id(4) { .Some(true) } else { .None }) }
+        let restored = recover_control_core(cfg, root)?
+        assert restored.snapshot().inputs == view.inputs
+        let project = restored.project_template.clone()
+        assert project.input_lifecycle_of(freemix.types.InputId { value: 4 }).hdr_unconverted
+        let off = input_cmd("off", .Hdr { input: pc_id(4), unconverted: false })
+        assert pc_accepted_revision(control_submit_at(mut restored, pc_caller(.Graphics), off, 5)?) == 2
+        for row in restored.snapshot().inputs { assert row.lifecycle.hdr_unconverted.is_none() }
+    }
+}

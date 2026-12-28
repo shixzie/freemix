@@ -92,6 +92,8 @@ pub enum InputCommand {
     Delay { input: WireInputId, frames: u32 }
     /// Only for a slideshow.
     Slides { input: WireInputId, pace: WireSlidePace }
+    /// Show PQ and HLG of this input as they are, or convert them for an ordinary show.
+    Hdr { input: WireInputId, unconverted: bool }
 }
 
 pub fn InputCommand.token(cmd: InputCommand) -> str {
@@ -113,6 +115,7 @@ pub fn InputCommand.token(cmd: InputCommand) -> str {
         .Look { .. } => "input_look_set",
         .Delay { .. } => "input_video_delay_set",
         .Slides { .. } => "input_slides_set",
+        .Hdr { .. } => "input_hdr_set",
     }
 }
 
@@ -214,7 +217,7 @@ pub fn InputCommand.validate(cmd: InputCommand) fails { WireError } {
         .Replace { input, source } => input.value != 0 && (source_valid(source) ||
             (source is .Media { uri } && valid_import_path(uri))),
         .Category { input, category } => input.value != 0 && category != .Some(0),
-        .Color { input, .. } | .Pause { input, .. } | .Close { input, .. } | .Freeze { input, .. } => input.value != 0,
+        .Color { input, .. } | .Pause { input, .. } | .Close { input, .. } | .Freeze { input, .. } | .Hdr { input, .. } => input.value != 0,
         .Categories { categories } => categories_valid(categories),
         // Item validation belongs to the ordered planner. Rejecting one
         // malformed row here would discard the rest of the batch.
@@ -297,6 +300,8 @@ pub struct InputAvailabilityMessage {
     @std.Json(omit_empty: true) pub without_sound: Vec<WireInputId> = []
     /// Every input that brings HDR pictures into a show that works in 8 bits.
     @std.Json(omit_empty: true) pub hdr: Vec<InputHdrStatus> = []
+    /// Every input that plays a network stream without sound. None of them has an issue.
+    @std.Json(omit_empty: true) pub silent: Vec<WireInputId> = []
 }
 
 priv fn check_ended_rolls(rolls: [WireInputId]) fails { WireError } {
@@ -318,12 +323,17 @@ pub fn InputAvailabilityMessage.validate(msg: InputAvailabilityMessage) fails { 
             if msg.issues[j].input == msg.issues[i].input { fail catalogue_error("input_availability") }
         }
     }
-    if msg.without_sound.len() > MAX_LIST_ITEMS { fail catalogue_error("input_availability") }
-    for i in 0..msg.without_sound.len() {
-        let id = msg.without_sound[i]
-        // Without a picture there is nothing to be without sound.
-        if id.value == 0 || (msg.issues.any { issue => issue.input == id }) { fail catalogue_error("input_availability") }
-        for j in 0..i { if msg.without_sound[j] == id { fail catalogue_error("input_availability") } }
+    validate_soundless(msg.silent, msg.issues)?
+    validate_soundless(msg.without_sound, msg.issues)?
+}
+
+/// A list of live inputs that are not heard, each once. Without a picture there is nothing to be without sound.
+priv fn validate_soundless(list: Vec<WireInputId>, issues: Vec<InputIssue>) fails { WireError } {
+    if list.len() > MAX_LIST_ITEMS { fail catalogue_error("input_availability") }
+    for i in 0..list.len() {
+        let id = list[i]
+        if id.value == 0 || (issues.any { issue => issue.input == id }) { fail catalogue_error("input_availability") }
+        for j in 0..i { if list[j] == id { fail catalogue_error("input_availability") } }
     }
 }
 
@@ -333,17 +343,20 @@ pub fn InputAvailabilityMessage.matches(msg: InputAvailabilityMessage, revision:
     for issue in msg.issues { if !open.contains(issue.input) { return false } }
     for id in msg.without_sound { if !open.contains(id) { return false } }
     for row in msg.hdr { if !open.contains(row.input) { return false } }
+    for id in msg.silent { if !open.contains(id) { return false } }
     true
 }
 
 pub fn InputAvailabilityMessage.apply_row(msg: InputAvailabilityMessage, id: WireInputId, mut state: InputLifecycleStatus) {
     state.offline = .None
     state.preparing = false
+    state.silent = false
     state.without_sound = .None
     state.set_hdr(.None)
     if state.closed { return }
     for row in msg.hdr { if row.input == id { state.set_hdr(.Some(row.hdr)) } }
     if msg.without_sound.contains(id) { state.without_sound = .Some(true) }
+    state.silent = msg.silent.contains(id)
     for issue in msg.issues {
         if issue.input != id { continue }
         if issue.reason is .Some(reason) { state.offline = .Some(reason.token()) }
@@ -362,12 +375,15 @@ priv fn validate_public_row(row: InputStatus) fails { WireError } {
     if row.look is .Some(look) && !look_valid(look) { fail catalogue_error("look") }
     if state.without_sound == .Some(true) && (state.closed || state.preparing || state.offline.is_some()) { fail catalogue_error("input_availability") }
     if state.preparing && (state.closed || state.offline.is_some()) { fail catalogue_error("input_availability") }
+    if state.silent && (state.closed || state.preparing || state.offline.is_some()) { fail catalogue_error("input_availability") }
     if state.offline is .Some(reason) && (state.closed || InputOfflineReason.from_token(reason).is_none()) {
         fail catalogue_error("input_availability")
     }
     if (state.hdr.is_some() || state.hdr_reason.is_some()) && (state.closed || state.hdr_view().is_none()) {
         fail catalogue_error("hdr")
     }
+    // Absent is the one way to say no.
+    if state.hdr_unconverted == .Some(false) { fail catalogue_error("hdr_unconverted") }
     match state.color_label {
         "none" | "red" | "orange" | "yellow" | "green" | "teal" | "blue" | "purple" | "pink" => {},
         _ => fail catalogue_error("input_color"),
@@ -394,8 +410,7 @@ pub fn validate_catalogue(inputs: [InputStatus], categories: [InputCategoryStatu
 priv fn check_public_update(update: InputUpdate) fails { WireError } {
     validate_public_row(update.row)?
     if update.delay > MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES || update.row.lifecycle.offline.is_some() || update.row.lifecycle.preparing ||
-        update.row.lifecycle.without_sound.is_some() ||
-        update.row.lifecycle.hdr.is_some() {
+        update.row.lifecycle.silent || update.row.lifecycle.without_sound.is_some() || update.row.lifecycle.hdr.is_some() {
         fail catalogue_error("input_lifecycle")
     }
 }
@@ -465,12 +480,14 @@ pub fn InputChange.apply(change: InputChange, mut inputs: Vec<InputStatus>, mut 
                 let preparing = current.lifecycle.preparing
                 let without_sound = current.lifecycle.without_sound
                 let hdr = current.lifecycle.hdr_view()
+                let silent = current.lifecycle.silent
                 current = row.row.clone()
                 if !replaced && !current.lifecycle.closed {
                     current.lifecycle.offline = offline
                     current.lifecycle.preparing = preparing
                     current.lifecycle.without_sound = without_sound
                     current.lifecycle.set_hdr(hdr)
+                    current.lifecycle.silent = silent
                 }
                 found = true
             }

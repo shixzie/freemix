@@ -494,6 +494,8 @@ pub enum EngineInputLifecycleEdit {
     SetClosed { input: freemix.types.InputId, closed: bool }
     ReopenPaused { input: freemix.types.InputId }
     SetCategories { categories: Vec<freemix.model.InputCategory> }
+    /// Whether HDR is shown as it is, without conversion for an ordinary show.
+    SetHdr { input: freemix.types.InputId, unconverted: bool }
 }
 
 pub fn EngineInputLifecycleEdit.names_input(edit: EngineInputLifecycleEdit, input: freemix.types.InputId) -> bool {
@@ -502,6 +504,7 @@ pub fn EngineInputLifecycleEdit.names_input(edit: EngineInputLifecycleEdit, inpu
         | .SetColor { input: target, .. }
         | .SetPaused { input: target, .. }
         | .ReopenPaused { input: target }
+        | .SetHdr { input: target, .. }
         | .SetClosed { input: target, .. } => target == input,
         .SetCategories { .. } => false,
     }

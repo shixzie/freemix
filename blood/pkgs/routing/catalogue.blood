@@ -1,10 +1,11 @@
 namespace freemix.routing
 
-pub const INPUT_USAGE: str = "input list | add ID NAME SOURCE | duplicate ID NEW_ID [NAME] | replace ID SOURCE | rename ID NAME | reorder ID... | remove ID... | pause ID | resume ID | close ID | reopen ID | freeze ID | unfreeze ID | look ID WHAT... | delay ID FRAMES | slide-pace ID WHAT..."
+pub const INPUT_USAGE: str = "input list | add ID NAME SOURCE | duplicate ID NEW_ID [NAME] | replace ID SOURCE | rename ID NAME | reorder ID... | remove ID... | pause ID | resume ID | close ID | reopen ID | freeze ID | unfreeze ID | look ID WHAT... | delay ID FRAMES | slide-pace ID WHAT... | hdr ID convert|unconverted"
 pub const INPUT_GROUP_USAGE: str = "input categories ID~NAME... | categories - | category ID CATEGORY_ID|- | color ID red|orange|yellow|green|teal|blue|purple|pink|- | import ID~NAME_OR_DASH~URI..."
 pub const SOURCE_USAGE: str = "SOURCE = solid:RRGGBBAA[:HZ] | bars[:HZ] | media:asset://FILE | image:asset://FILE | device:KEY | system-audio:KEY | network:URL | replay | program-feed | preview-feed (that bus one picture earlier) | scene:SCENE_ID (add only) | virtual:INPUT_ID (add only) | admission:ID (from remote sources) | sequence:asset://DIR/F_0001.png[:OPTION...] | slideshow:asset://FOLDER[:OPTION...] | slides:asset://A.png,asset://B.png...[:OPTION...]"
 
 pub const INPUT_LOOK_USAGE: str = "input look ID [crop=X,Y,WIDTH,HEIGHT|none] [place=X,Y,WIDTH,HEIGHT|none] [mask=X,Y,WIDTH,HEIGHT|none] [camera=PAN,TILT[,ZOOM]|none] [opacity=0..255] [effects=EFFECT[,EFFECT...]|none], only for a virtual input, in project pixels. EFFECT is levels:BLACK:WHITE, brightness_contrast:BRIGHTNESS:CONTRAST, saturation:AMOUNT, sharpen:AMOUNT, flip:0|1:0|1, deinterlace:0..3 or blur:PIXELS"
+pub const HDR_USAGE: str = "input hdr ID convert|unconverted, on air without asking: the last picture stands, without sound, until the source runs again"
 pub const SLIDE_PACE_USAGE: str = "input slide-pace ID [transition=cut|fade|wipe|slide] [transition-frames=N] [slide-frames=N] [thumbnails=auto|on|off], only for a slideshow"
 
 priv fn nibble(byte: u8) -> u8 fails { Usage } {
@@ -89,6 +90,14 @@ pub fn import_item(text: str) -> freemix.protocol.WireImportItem fails { Usage }
     }
 }
 
+priv fn input_setting(verb: str, input: freemix.protocol.WireInputId, value: str) -> freemix.protocol.InputCommand fails { Usage } {
+    if verb == "delay" {
+        return .Delay { input, frames: bounded(value, "delay in frames", 0, freemix.protocol.MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES.to_u64())?.to_u32() }
+    }
+    if value != "convert" && value != "unconverted" { fail problem(INPUT_USAGE) }
+    .Hdr { input, unconverted: value == "unconverted" }
+}
+
 priv fn input_edit(verb: str, args: [str]) -> freemix.protocol.InputCommand fails { Usage } {
     let count = args.len()
     if count == 0 { fail problem(INPUT_USAGE) }
@@ -138,7 +147,7 @@ priv fn input_edit(verb: str, args: [str]) -> freemix.protocol.InputCommand fail
         "close" | "reopen" if count == 1 => .Close { input, closed: verb == "close" },
         "freeze" | "unfreeze" if count == 1 => .Freeze { input, frozen: verb == "freeze" },
         "look" if count > 1 => .Look { input, look: input_look(args[1..])? },
-        "delay" if count == 2 => .Delay { input, frames: bounded(args[1], "delay in frames", 0, freemix.protocol.MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES.to_u64())?.to_u32() },
+        "delay" | "hdr" if count == 2 => input_setting(verb, input, args[1])?,
         "slide-pace" if count > 1 => .Slides { input, pace: slide_pace(args[1..])? },
         _ => fail problem(INPUT_USAGE),
     }
@@ -150,6 +159,19 @@ priv fn parse_input(words: [str]) -> Action fails { Usage } {
     let operation = input_edit(words[1], words[2..])?
     operation.validate() catch { _ => fail problem("check input IDs, names, source and category assignments") }
     .Inputs(move operation)
+}
+
+/// What the daemon says of an input's media, where there is something to say.
+priv fn media_words(s: freemix.protocol.InputLifecycleStatus) -> str {
+    let out = ""
+    if s.offline is .Some(reason) { out.push(" offline=${reason}") }
+    if s.preparing { out.push(" preparing=true") }
+    if s.keeps_hdr() { out.push(" hdr_unconverted=true") }
+    if s.without_sound == .Some(true) { out.push(" without_sound=true") }
+    if s.hdr is .Some(word) { out.push(" hdr=${word}") }
+    if s.hdr_reason is .Some(word) { out.push(" hdr_reason=${word}") }
+    if s.silent { out.push(" silent=true") }
+    out
 }
 
 /// `frozen` is the snapshot's `frozen_inputs`; a freeze is not a lifecycle state.
@@ -170,12 +192,7 @@ pub fn catalogue_text(inputs: [freemix.protocol.InputStatus], groups: [freemix.p
         }
         if row.look is .Some(look) { out.push(" virtual=true ${input_look_text(look)}") }
         for d in delays { if d.input == row.input && d.frames > 0 { out.push(" delay=${d.frames}") } }
-        if s.offline is .Some(reason) { out.push(" offline=${reason}") }
-        if s.preparing { out.push(" preparing=true") }
-        if s.without_sound == .Some(true) { out.push(" without_sound=true") }
-        if s.hdr is .Some(word) { out.push(" hdr=${word}") }
-        if s.hdr_reason is .Some(word) { out.push(" hdr_reason=${word}") }
-        out.push("\n")
+        out.push("${media_words(s)}\n")
     }
     out
 }

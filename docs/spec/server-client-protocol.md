@@ -1037,6 +1037,23 @@ import, besides the existing add, remove, rename, and reorder):
   network URL retries=N` in `freemix-cli`): then every one of these reasons
   stays until the input is closed and opened. Offline
   is runtime state and never persisted.
+  The same report has a list `silent` of the inputs that play a network stream
+  without sound; it is left out when there is none, and each row's lifecycle
+  has `silent` for a client that joins. Such an input is on air: its pictures
+  move, silence takes the place of the sound, and nothing is tried again. So it
+  is not `network_unavailable`, not a stall, not `preparing`, and never in the
+  list beside one of these. A stream that has a sound track in which nobody
+  speaks is not `silent` either. `silent` describes the stream and asks nobody
+  to do anything: a camera without a microphone has it all day. It is not to be
+  merged with `without_sound`, which is an alarm: a sound that the input is set
+  to have is missing now. That is the report's other list, and the same word in
+  a row's lifecycle, for a live input whose paired microphone is not there; the
+  server puts an input in one of the two lists at most. A playlist whose separate list of sound does not come
+  is not `silent`: it has a sound, so the input is `network_unavailable` and is
+  tried again. The daemon asks for sound at each new
+  connection, and never during one: sound that a sender adds later is heard once
+  the input was closed and opened, or lost and found again. A client that does
+  not know the word shows an input that plays, and nothing of its sound.
 - Realization: a paused input holds its last frame (its media transport
   stops moving while it keeps its play state); a closed input releases its
   source (the engine drops the media transport and reports one `media`
@@ -5942,12 +5959,18 @@ implementation). Each part adds its sentence here when it lands.
 - An input that brings PQ or HLG pictures into a show that works in 8 bits
   carries `hdr` in its `lifecycle`: `hdr_mapped` (converted for the show) or
   `hdr_unmapped` (shown without conversion). Beside the second stands
-  `hdr_reason`: `filter_missing`, `table_failed` or `coding_unsupported`.
-  `InputAvailability.hdr` lists these inputs, each once, as `{ input, hdr }`
-  with `Mapped`, `FilterMissing`, `TableFailed` or `CodingUnsupported`. An input
-  that is closed, offline or not HDR has none of this, and neither has any
-  input of a linear show. No other words are taken, and no command carries
-  them.
+  `hdr_reason`: `filter_missing`, `table_failed`, `coding_unsupported` or
+  `switched_off`. `InputAvailability.hdr` lists these inputs, each once, as
+  `{ input, hdr }` with `Mapped`, `FilterMissing`, `TableFailed`,
+  `CodingUnsupported` or `SwitchedOff`. An input that is closed, offline or not
+  HDR has none of this, and neither has any input of a linear show. No other
+  words are taken, and no command carries them.
+- The input command `Hdr { input, unconverted }` (`input_hdr_set`) says whether
+  PQ and HLG of an input are shown without conversion in a show that works in
+  8 bits. While that is so, the input's `lifecycle` has `hdr_unconverted: true`,
+  also for an input that is closed or not HDR; otherwise the field is absent,
+  and `false` is refused. It is an edit like the color label, saved and
+  undoable, and a virtual input refuses it with the field code `virtual_input`.
 - A field of a mapping that is added while the daemon runs takes two optional
   members: `fallback`, the text shown when the value is missing, or wrong under
   `format` or `date`, and `rule`, the rule of the title data file with the same

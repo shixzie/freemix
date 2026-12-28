@@ -1,0 +1,41 @@
+namespace freemixd_main
+
+/// Tells every reader of an input whether its HDR is to be shown unconverted. Asked for each tick, since readers come
+/// and go with items, takes and channel maps; a reader that knows it already does nothing.
+priv fn follow_hdr(feed: Feed, show: freemix.engine.ShowState) needs { freemix.live_source.Sources } {
+    if feed.closed || !feed.video { return }
+    let .Some(i) = show.input_index(feed.id) else { return }
+    let unconverted = show.inputs[i].lifecycle.hdr_unconverted
+    freemix.live_source.Sources.set_hdr(feed.handle, unconverted)
+    if feed.list is .Some(reader) && reader.spare is .Some(handle) { freemix.live_source.Sources.set_hdr(handle, unconverted) }
+    if feed.ahead.reader is .Some(reader) { freemix.live_source.Sources.set_hdr(reader.handle, unconverted) }
+}
+
+/// Whether this clip was read, or is being read, with the other choice, and its pictures are others for it.
+priv fn clip_hdr_differs(clip: StingerLoad, unconverted: bool) -> bool {
+    // One that is not open yet, or is opened again after a failure, gets the choice of that moment.
+    if clip.report.state == "queued" || clip.report.state == "failed" { return false }
+    if clip.head == 0 && clip.reader.is_some() { return clip.spec is .Some(spec) && spec.hdr_unconverted != unconverted }
+    if unconverted { clip.hdr == .Some(.Mapped) } else { clip.hdr == .Some(.SwitchedOff) }
+}
+
+/// The clips of Stingers and pads keep the pictures they were read with. When the choice makes others of them the clip is
+/// read again from its beginning, and is not ready until then. One that is on air, or about to be, plays to its end first.
+priv fn follow_clip_hdr(mut live: MediaState, show: freemix.engine.ShowState, index: u64) needs { freemix.live_source.Sources } {
+    let .Some(row) = show.input_index(live.stingers.loads[index].input) else { return }
+    if !clip_hdr_differs(live.stingers.loads[index], show.inputs[row].lifecycle.hdr_unconverted) { return }
+    if !clip_idle(live.stingers, live.stingers.loads[index], show) { return }
+    let whole = live.stingers.loads[index].whole
+    empty_clip(mut live.stingers, mut live.video, index)
+    // The grid called a pad with this clip ready, and may be pressed before the next frame.
+    live.stingers.recalled = true
+    live.stingers.loads[index].samples = []
+    live.stingers.loads[index].grid_blocked = .None
+    queue_clip(mut live.stingers.loads[index], mut live.stingers.generation, whole)
+}
+
+/// Keeps what the reader of a clip that was read to its end says about HDR.
+priv fn note_clip_hdr(mut clip: StingerLoad, reader: u64, whole: bool) needs { freemix.live_source.Sources } {
+    if !whole { return }
+    if (try freemix.live_source.Sources.status(reader)) is .Ok(status) { clip.hdr = status.hdr }
+}

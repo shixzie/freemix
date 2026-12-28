@@ -1,0 +1,9 @@
+namespace freemix.network
+
+test "srt silent: only a stream that was opened and has no sound is called so, in the words of FFmpeg 7.1 and 9.1" {
+    let words = "[fatal] Stream map '' matches no streams.\nTo ignore this, add a trailing '?' to the map.\n[error] Failed to set value '0:a:0' for option 'map': Invalid argument\n[error] Error parsing options for output file pipe:3.\n[fatal] Error opening output files: Invalid argument\n"
+    assert srt_lacks_sound(words) && srt_live_classify(words) == .MissingStream
+    assert srt_lacks_sound(std.text.replace(std.text.replace(words, "[fatal] ", ""), "[error] ", ""))
+    let others = [std.text.replace(words, "0:a:0", "0:V:0"), "[error] rejected: Failed to set value '0:a:0' for option 'map'\n", "[fatal] Stream map '' matches no streams.\n", ""].to_vec()
+    for log in others { assert !srt_lacks_sound(log) }
+}

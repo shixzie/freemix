@@ -87,6 +87,8 @@ priv struct Source {
     unread_line: bool = false
     /// The stream sends interlaced pictures. See `learn_fields`.
     woven: bool = false
+    /// This connection's stream has no sound. See `silent_stream.blood`.
+    silent: bool = false
     relief: Relief = .Off
     /// What the last description of a URL's first picture asked for, and how often that was not what the
     /// pipe carried. See `url_form`.
@@ -347,6 +349,8 @@ priv const DEVICE_BACK_MS: u64 = 1_000
 priv fn give_up(mut s: Source, mut dead: Vec<u64>, e: SourceError, now: u64) needs { freemix.process.Processes } {
     drop_child(mut s, mut dead)
     drop_watch(mut s, mut dead)
+    // The next connection may have sound.
+    s.silent = false
     if e == .Replaced || e == .Truncated || sound_device(s.spec) { flush(mut s) }
     s.fault = .Some(e)
     s.last_error = .Some(e)
@@ -465,7 +469,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
     s.sure = true
     if s.search is .Some(search) { return begin_search(mut s, search)? }
     let video = has_video(s)
-    let audio = s.spec.audio
+    let audio = asks_for_sound(s)
     let channels = bus_width(s.spec)
     let span = whole_span(s.spec, s.clip, s.base_ms)
     s.partway = false
@@ -490,8 +494,8 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
         if video && s.spec.video is .Some(canvas) {
             if found.fields != .Whole && s.deinterlacer.is_none() { return ask_filters(mut s)? }
             let tool = s.deinterlacer ?? Deinterlacer.Missing
-            look = picture_of(found, canvas, tool, s.hdr_off)
-            let view: Option<HdrView> = if canvas.deep { .None } else { hdr_view(found.hdr, s.hdr_off) }
+            look = picture_of(found, canvas, tool, leaves_hdr(s))
+            let view: Option<HdrView> = if canvas.deep { .None } else { hdr_view(found.hdr, s.hdr_off, s.spec.hdr_unconverted) }
             if look.hdr is .Some(hdr) {
                 let .Some(path) = ask_table(mut s, hdr) else {
                     // `answer_wish` ends the wait.
@@ -558,7 +562,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
     if s.spec.input is .Url(_) && video && s.spec.video is .Some(c) && c.deep { look.deep = .Some(url_signal(c.height, url_form(s, c))) }
     s.late = .None
     s.late_run = is_late(s, video, look)
-    let script = url_script(s.spec, s.listed, s.late_run)
+    let script = url_script(s.spec, s.listed, s.late_run, s.silent)
     s.straight = false
     s.device_latency = .None
     s.device_priority = .None
@@ -846,6 +850,35 @@ priv fn pump_filters(mut s: Source, child: u64, now: u64) -> bool
     true
 }
 
+/// Opens an address whose run failed once more at once where that was only the wrong way to open it: without the sound
+/// that it has not, or as a playlist. Any other failure is the source's fault.
+priv fn open_otherwise(mut s: Source, child: u64, exit: freemix.process.ProcExit, now: u64)
+    needs { freemix.process.Processes } fails { SourceError } {
+    let error = run_error(mut s, child, exit)?
+    if goes_silent(s, last_said(child)?) {
+        s.silent = true
+        s.note = .Some(NO_SOUND.clone())
+        release_child(child)?
+        s.child = .None
+        // A server gets a moment to see that the first caller left.
+        s.stage = .Waiting { until: now + 200 * NS_PER_MS }
+        return
+    }
+    // A page of another kind may stand where the stream will be, so the next try starts over.
+    if s.listed && error == .UnsupportedMedia { s.listed = false }
+    else if error == .UnsupportedMedia && frames_in(s) == s.run_frames && samples_in(s) == s.run_samples && may_be_playlist(s.spec) {
+        // A playlist, or a page that stands there for a while. Nothing is wrong with its certificate, but
+        // those of a playlist's further connections would go unchecked.
+        if leaks_login(s.spec) { fail error }
+        s.listed = true
+        release_child(child)?
+        s.child = .None
+        s.stage = .Waiting { until: now }
+        return
+    }
+    fail error
+}
+
 priv fn pump_run(mut s: Source, child: u64, now: u64) -> bool
     needs { freemix.process.Processes } fails { SourceError } {
     let status = check_child(child)?
@@ -859,6 +892,7 @@ priv fn pump_run(mut s: Source, child: u64, now: u64) -> bool
     }
     let moved = if s.unread_line { false } else { read_video(mut s, child, now)? }
     if read_audio(mut s, child, now)? { moved = true }
+    if s.silent { fill_silence(mut s) }
     status = check_child(child)?
     s.messages = status.stderr_bytes
     let live = is_live(s)
@@ -875,20 +909,8 @@ priv fn pump_run(mut s: Source, child: u64, now: u64) -> bool
                 return true
             }
             if exit != (freemix.process.ProcExit.Code { code: 0 }) {
-                let error = run_error(mut s, child, exit)?
-                // A page of another kind may stand where the stream will be, so the next try starts over.
-                if s.listed && error == .UnsupportedMedia { s.listed = false }
-                else if error == .UnsupportedMedia && frames_in(s) == s.run_frames && samples_in(s) == s.run_samples && may_be_playlist(s.spec) {
-                    // A playlist, or a page that stands there for a while. Nothing is wrong with its certificate, but
-                    // those of a playlist's further connections would go unchecked.
-                    if leaks_login(s.spec) { fail error }
-                    s.listed = true
-                    release_child(child)?
-                    s.child = .None
-                    s.stage = .Waiting { until: now }
-                    return true
-                }
-                fail error
+                open_otherwise(mut s, child, exit, now)?
+                return true
             }
             if live { fail SourceError.Disconnected }
             if aligned {

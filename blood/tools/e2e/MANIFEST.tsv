@@ -343,3 +343,5 @@ settings_exchange.sh	freemix-cli	-	900	RC-013	persistence	check	-
 #   which another user must reach or whose path must be short), hosts (/etc/hosts), roots (the certificate authorities), etc (another
 #   file in /etc), user (an account), address (on the loopback interface), module (of the kernel), netns (named networks), disk (loop
 #   devices), cgroup. tools/ci/outside.py finds them, and no other script may change anything there.
+silent_stream.sh	freemixd,freemix-cli	peer:mediamtx	900	IN-015,IN-017	network-inputs	check	-
+hdr_switch_daemon.sh	freemixd,freemix-cli	-	900	IN-004	playback	check	quiet

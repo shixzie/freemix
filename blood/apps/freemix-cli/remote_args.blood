@@ -391,6 +391,7 @@ pub fn remote_help() -> str {
     out.push("  freemix-cli remote <127.0.0.1:PORT> ${freemix.routing.INPUT_USAGE}\n")
     out.push("  ${freemix.routing.INPUT_GROUP_USAGE}\n")
     out.push("  ${freemix.routing.INPUT_LOOK_USAGE}\n")
+    out.push("  ${freemix.routing.HDR_USAGE}\n")
     out.push("  ${freemix.routing.SLIDE_PACE_USAGE}\n")
     out.push("  ${freemix.routing.SOURCE_USAGE}\n")
     out.push("  ${freemix.routing.IMAGE_SOURCE_USAGE}\n")
