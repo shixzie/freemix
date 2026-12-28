@@ -5559,7 +5559,12 @@ implementation). Each part adds its sentence here when it lands.
   whose sound is on. Otherwise the change is refused with `sound_missing`,
   which names the event. An export is refused with the same code when an
   event has lost that input since or its sound has a gap. No clip is made
-  silent instead.
+  silent instead: a running export whose chosen sound cannot be decoded fails
+  and names the event.
+- `ReelOperation.Export.fingerprint` (optional) is `ReelSpec.fingerprint` of
+  the reel that is meant. With one, an export of any other content is refused
+  with `reel_changed`. A client that makes a reel sends `Edit` with base `New`,
+  which is refused with `reel_exists` if another client took the ID.
 
 - `StillRequest { request_id, name, input?, retry_key? }` asks for a lossless
   PNG of Program, or of `input`, in the folder that the daemon was granted;

@@ -6,6 +6,10 @@ priv fn rs_choose(print: u64, sound: freemix.protocol.ReelSound) -> freemix.prot
 
 priv fn rs_input(n: u64) -> freemix.protocol.ReelSound { .Input { input: wid(n) } }
 
+priv fn rs_export(job: u64, print: u64) -> freemix.protocol.ReelOperation {
+    .Export { job, reel: 6, destination: "/exports/${job}.mp4", fingerprint: .Some(print) }
+}
+
 priv fn rs_read() -> freemix.protocol.ReelSpec needs { ReplayDesk } fails { freemix.protocol.WireError } { reels_now("/t")?.reels[0].spec.clone() }
 
 /// The code and the words of a refusal.
@@ -174,6 +178,29 @@ test "reel sound: a bin of 100 events becomes one reel, and eight reels of 256 c
                 page.after = next
             }
             assert seen == [5u64, 11, 12, 13, 14, 15, 16, 17, 18].to_vec()
+        }
+    }
+}
+
+test "reel sound: two clients that both found the same free ID make one reel, and the other is refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        std.sys.Fs.make_dir_all("/t/out")?
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            rs_reel(mut w)?
+            let first = wire_spec(6, [wire_clip(1, 1, 100, 0)])
+            let second = wire_spec(6, [wire_clip(1, 2, 100, 0)])
+            second.name = "other"
+            for (spec, made) in [(first, true), (second, false)] {
+                let edit = freemix.protocol.ReelEdit { reel: spec.id, base: .New, name: spec.name.clone(), clips: spec.clips.clone() }
+                let answer = tell_reel(mut w, "/t", .Edit { edit })
+                if made { assert answer == ci_reel(6) } else { assert rs_why(answer).starts_with("reel_exists") }
+            }
+            // The refused one does not export the reel of the other either.
+            assert rs_why(tell_reel(mut w, "/t", rs_export(1, second.fingerprint()))).starts_with("reel_changed")
+            assert w.store.state.exports.jobs.is_empty()
+            assert tell_reel(mut w, "/t", rs_export(2, first.fingerprint())) is .Done(.Export(_))
         }
     }
 }

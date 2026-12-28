@@ -247,11 +247,11 @@ pub fn submit_reel(w: ReplayWiring, op: freemix.protocol.ReelOperation) -> u64 n
         .Undo => .ReelHistory { forward: false },
         .Redo => .ReelHistory { forward: true },
         .Delete { reel } => .RemoveReel { reel: freemix.replay.ReelId { value: reel } },
-        .Export { job, reel, destination } => {
+        .Export { job, reel, destination, fingerprint } => {
             if job == 0 { refuse("invalid_value", "the export job must not be zero")? }
             .ExportAs {
                 job: freemix.replay.ExportJobId { value: job }, reel: freemix.replay.ReelId { value: reel }
-                path: wire_export_path(w.export_dir, destination)?
+                path: wire_export_path(w.export_dir, destination)?, fingerprint
             }
         }
         .CancelExport { job } => .CancelExport { job: freemix.replay.ExportJobId { value: job } },

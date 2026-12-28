@@ -588,22 +588,33 @@ priv fn vmix_export_event(mut job: VmixJob, status: freemix.protocol.ReplayStatu
     let event = vmix_replay_event(status, VmixPresets.passing(), false, 0)?
     let .Some(.ReelStatus(reels)) = freemix.server.ShowHost.status(VMIX_READ, true) else { fail vmix_unavailable("the replay reels cannot be read") }
     let clips: Vec<freemix.protocol.ReelClip> = []
-    for angle in vmix_event_angles(event) { clips.push(freemix.protocol.ReelClip { event: event.id, angle, trim_in_frames: 0, trim_out_frames: 0, speed_percent: 100, reverse: false, dissolve_frames: 0 }) }
-    let reel: u64 = 1
-    let found = false
-    for row in reels.reels {
-        if row.spec.name == VMIX_REEL {
-            reel = row.id
-            found = true
-        }
-    }
-    if !found { for row in reels.reels { reel = std.num.max(reel, row.id + 1) } }
+    for angle in vmix_event_angles(event) { clips.push(freemix.protocol.ReelClip { event: event.id, angle, trim_in_frames: 0, trim_out_frames: 0, speed_percent: 100, reverse: false, dissolve_frames: 0, sound: .Some(true) }) }
+    let (edit, fingerprint) = vmix_export_reel(reels, clips)
     let export: u64 = 1
     for row in reels.exports { export = std.num.max(export, row.job + 1) }
     job.caller = editor
-    job.reel(.Set { spec: freemix.protocol.ReelSpec { id: reel, name: VMIX_REEL.clone(), clips, music: .None } })?
+    let reel = edit.reel
+    job.reel(.Edit { edit })?
     job.caller = operator
-    job.reel(.Export { job: export, reel, destination: "/exports/vmix-event-${event.id}-${export}.mp4" })?
+    job.reel(.Export { job: export, reel, destination: "/exports/vmix-event-${event.id}-${export}.mp4", fingerprint: .Some(fingerprint) })?
+}
+
+/// The edit that puts `clips` into the reel for exports, and the fingerprint of that reel afterwards. The status
+/// may leave reels out and may be older than another client's change, so the edit is refused where it would
+/// touch any other reel, and the export where the edit was refused.
+priv fn vmix_export_reel(reels: freemix.protocol.ReelStatusMessage, clips: Vec<freemix.protocol.ReelClip>) -> (freemix.protocol.ReelEdit, u64) {
+    let newest: u64 = 0
+    if reels.library is .Some(l) { newest = l.newest }
+    for row in reels.reels { newest = std.num.max<u64>(newest, row.id) }
+    let base = freemix.protocol.ReelEditBase.New
+    let spec = freemix.protocol.ReelSpec { id: newest.saturating_add(1), name: VMIX_REEL.clone(), clips: clips.clone(), music: .None }
+    for row in reels.reels {
+        if row.spec.name != VMIX_REEL { continue }
+        base = .Read { fingerprint: row.spec.fingerprint() }
+        // Music and the choice of sound that somebody gave it stay.
+        spec = freemix.protocol.ReelSpec { clips: clips.clone(), ..row.spec.clone() }
+    }
+    (freemix.protocol.ReelEdit { reel: spec.id, base, name: spec.name.clone(), clips: clips.clone() }, spec.fingerprint())
 }
 
 fn VmixJob.reel(mut job: VmixJob, move operation: freemix.protocol.ReelOperation) needs { freemix.server.ShowHost } fails { ApiError } {

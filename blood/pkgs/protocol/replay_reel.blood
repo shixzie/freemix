@@ -828,7 +828,8 @@ pub enum ReelOperation {
     Undo
     Redo
     Delete { reel: u64 }
-    Export { job: u64, reel: u64, destination: str }
+    /// `fingerprint` is `ReelSpec.fingerprint` of the reel that is meant. With one, no other reel is ever exported.
+    Export { job: u64, reel: u64, destination: str, @std.Json(omit_empty: true) fingerprint: Option<u64> = .None }
     CancelExport { job: u64 }
     ForgetExport { job: u64 }
     Sound { edit: ReelSoundEdit }
@@ -866,7 +867,7 @@ pub fn ReelOperation.is_valid(op: ReelOperation) -> bool {
         .Build { build } => build.is_valid(),
         .Undo | .Redo => true,
         .Delete { reel } => reel != 0,
-        .Export { job, reel, destination } => job != 0 && reel != 0 && reel_export_path_is_valid(destination),
+        .Export { job, reel, destination, .. } => job != 0 && reel != 0 && reel_export_path_is_valid(destination),
         .CancelExport { job } | .ForgetExport { job } => job != 0,
         .Sound { edit } => edit.reel != 0 && edit.sound.is_valid(),
     }

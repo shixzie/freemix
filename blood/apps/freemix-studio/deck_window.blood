@@ -783,7 +783,7 @@ priv fn check_deck() -> bool needs { OutputKit, StudioWords } fails { OutputsErr
     let locked = view.clone()
     locked.edit_refusal = .Some("read-only")
     let .Act(save) = press_deck(mut b, view, TAG_PLAYER + 100 + OP_REEL, 6) else { return false }
-    if !(save is .Reel(.Set { .. })) || deck_refusal(locked, save) is .None { return false }
+    if !(save is .Reel(.Edit { .. })) || deck_refusal(locked, save) is .None { return false }
     locked.replay_refusal = .Some("read-only")
     locked.return_refusal = .Some("read-only")
     paint_deck(mut b, locked, 7)

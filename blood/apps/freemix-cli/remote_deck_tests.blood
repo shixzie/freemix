@@ -143,7 +143,7 @@ priv fn FakeDesk.apply(mut d: FakeDesk, payload: freemix.protocol.CommandPayload
                     d.reels.retain { r => r.id != spec.id }
                     d.reels.push(freemix.protocol.ReelStatus { id: spec.id, spec: spec.clone(), total_frames: .Some(100), error: .None })
                 }
-                .Export { job, reel, destination } => d.exports.push(freemix.protocol.ReelExportStatus {
+                .Export { job, reel, destination, .. } => d.exports.push(freemix.protocol.ReelExportStatus {
                     job, reel, destination: destination.clone(), state: .Queued, completed_frames: 0, total_frames: .Some(100),
                     bytes: .None, failure: .None,
                 }),

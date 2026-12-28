@@ -1,0 +1,35 @@
+namespace freemix.api
+
+priv fn vr_reel(id: u64, name: str) -> freemix.protocol.ReelStatus {
+    freemix.protocol.ReelStatus { id, spec: freemix.protocol.ReelSpec { id, name: name.clone(), clips: [vr_clip(1)], music: .None }, total_frames: .None, error: .None }
+}
+
+priv fn vr_clip(event: u32) -> freemix.protocol.ReelClip {
+    freemix.protocol.ReelClip { event, angle: freemix.protocol.WireInputId { value: 1 }, trim_in_frames: 0, trim_out_frames: 0, speed_percent: 100, reverse: false, dissolve_frames: 0, sound: .Some(true) }
+}
+
+priv fn vr_status(reels: Vec<freemix.protocol.ReelStatus>, newest: Option<u64>) -> freemix.protocol.ReelStatusMessage {
+    let part: Option<freemix.protocol.ReelLibraryPart> = .None
+    if newest is .Some(n) { part = .Some(freemix.protocol.ReelLibraryPart { reels: 70, newest: n }) }
+    freemix.protocol.ReelStatusMessage {
+        server: freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "project", state_epoch: 1, log_id: "log" }
+        sequence: 1, request_id: .None, reels: reels.clone(), exports: [], library: part
+    }
+}
+
+test "vmix: the reel for exports is made above every reel, also those that the status leaves out, and never replaces one" {
+    // Reel 90 was too large for the status.
+    let (edit, _) = vmix_export_reel(vr_status([vr_reel(3, "Best"), vr_reel(4, "Goals")], .Some(90)), [vr_clip(7)])
+    assert edit.reel == 91 && edit.base == .New && edit.clips[0].event == 7
+    let (first, _) = vmix_export_reel(vr_status([], .None), [vr_clip(7)])
+    assert first.reel == 1 && first.base == .New
+}
+
+test "vmix: its own reel is changed only as it was read, and only that content is exported" {
+    let own = vr_reel(4, VMIX_REEL)
+    own.spec.sound = .Some(.Off)
+    let (edit, print) = vmix_export_reel(vr_status([vr_reel(3, "Best"), own], .Some(90)), [vr_clip(7)])
+    assert edit.reel == 4 && edit.base == .Read { fingerprint: own.spec.fingerprint() }
+    // The daemon keeps the sound that somebody chose, so the exported reel has it.
+    assert print == freemix.protocol.ReelSpec { sound: .Some(.Off), ..edit.spec() }.fingerprint() && print != own.spec.fingerprint()
+}

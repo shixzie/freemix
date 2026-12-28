@@ -282,7 +282,7 @@ priv layer NotedGear: Gear {
     fn reel(operation: freemix.protocol.ReelOperation) {
         state.with { mut s =>
             s.orders.push("${operation}")
-            if operation is .Set { spec } { s.reels = [freemix.protocol.ReelStatus { id: spec.id, spec: spec.clone(), total_frames: .None, error: .None }] }
+            if operation is .Edit { edit } { s.reels = [freemix.protocol.ReelStatus { id: edit.reel, spec: edit.spec(), total_frames: .None, error: .None }] }
         }
     }
     fn reels() -> Vec<freemix.protocol.ReelStatus> { state.with { s => s.reels.clone() } }

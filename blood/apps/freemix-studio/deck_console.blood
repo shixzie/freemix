@@ -550,6 +550,11 @@ priv fn deck_new_reel(reels: freemix.protocol.ReelStatusMessage) -> u64 {
     deck_free_id(used)
 }
 
+/// Makes a reel under an ID that was free a moment ago. If another client took it since, the daemon refuses.
+priv fn deck_make_reel(spec: freemix.protocol.ReelSpec) -> DeckAction {
+    .Reel(.Edit { edit: freemix.protocol.ReelEdit { reel: spec.id, base: .New, name: spec.name.clone(), clips: spec.clips.clone() } })
+}
+
 /// The reel, asked for by its ID if the status had no room for it.
 priv fn deck_one_reel(mut s: DeckSession, target: DeckTarget, reel: u64) -> Option<freemix.protocol.ReelSpec>
     needs { freemix.client.ClientTransport, std.sys.Clock, std.tasks.Tasks } {
@@ -644,15 +649,12 @@ pub fn run_deck_command(command: DeckCommand, control: Option<DeckTarget>) -> St
             let .Some(reels) = view.reels else { return failed(1, "the daemon did not report its reels") }
             match command {
                 .SaveReel { reel, name, clips } => {
-                    let music: Option<freemix.protocol.ReelMusic> = .None
-                    let sound: Option<freemix.protocol.ReelSound> = .None
-                    if reel != 0 {
+                    if reel == 0 {
+                        deck_make_reel(freemix.protocol.ReelSpec { id: deck_new_reel(reels), name: name.clone(), clips: clips.clone(), music: .None })
+                    } else {
                         let .Some(old) = deck_one_reel(mut s, target, reel) else { return failed(1, "there is no reel ${reel}; nothing was changed") }
-                        music = old.music.clone()
-                        sound = old.sound
+                        .Reel(.Set { spec: freemix.protocol.ReelSpec { id: reel, name: name.clone(), clips: clips.clone(), music: old.music.clone(), sound: old.sound } })
                     }
-                    let id = if reel == 0 { deck_new_reel(reels) } else { reel }
-                    .Reel(.Set { spec: freemix.protocol.ReelSpec { id, name: name.clone(), clips: clips.clone(), music, sound } })
                 }
                 .Build(build) => .Reel(.Build { build: freemix.protocol.ReelBuild { reel: deck_new_reel(reels), ..build.clone() } }),
                 .Music { reel, music } => {

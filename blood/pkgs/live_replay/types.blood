@@ -157,7 +157,7 @@ pub enum ReplayAction {
     /// An event in the files of a recording session. See `RecordingMedia`.
     CaptureRecorded { event: RecordedEvent }
     /// `Export` with a job ID that no listed export has, within `REPLAY_CLIENT_EXPORTS`.
-    ExportAs { job: freemix.replay.ExportJobId, reel: freemix.replay.ReelId, path: str }
+    ExportAs { job: freemix.replay.ExportJobId, reel: freemix.replay.ReelId, path: str, fingerprint: Option<u64> = .None }
     /// Drops a finished export from the list. Its file stays.
     ForgetExport { job: freemix.replay.ExportJobId }
 }
