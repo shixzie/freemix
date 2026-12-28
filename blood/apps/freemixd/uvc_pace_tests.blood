@@ -102,7 +102,7 @@ test "UVC PTZ: a place is not reached before its last step was sent, and shutdow
     } }
 }
 
-test "UVC PTZ: a camera that is not ready is asked again, and is lost only after fifty turns" {
+test "UVC PTZ: a camera that is not ready is asked again, and its order is given up only after fifty turns" {
     let core = ph_core()
     let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
     provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
@@ -121,7 +121,9 @@ test "UVC PTZ: a camera that is not ready is asked again, and is lost only after
         UvcLab.fault(.NotReady)
         assert uv_order(core, 2590, .Place { target: again.target(5), pan: 9, tilt: 0, zoom: .None })
         for n in 0..49u64 { assert !uv_test_tick(mut run, device, 2591 + n * 40)? }
-        assert (try uv_test_tick(mut run, device, 4551)) is .Err(.Unknown)
+        assert ph_look(core, 4550) is .Some(m) && m.held && m.last.is_none()
+        assert !uv_test_tick(mut run, device, 4551)?
+        assert ph_look(core, 4552) is .Some(m) && !m.held && m.state != .Lost && m.last == .Some("uvc_not_ready")
         assert UvcLab.writes().len() == 1
         freemix.ptz.PtzDesk.close(4552)
     } }

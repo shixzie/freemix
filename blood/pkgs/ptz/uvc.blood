@@ -39,6 +39,8 @@ pub struct UvcReading {
     /// The answers have been seen to follow the motor on every axis that
     /// was sent anywhere. Only then do they show that the camera rests.
     pub told: bool = true
+    /// The camera has taken an order since the reading before.
+    pub taken: bool = false
 }
 
 @derive(Copy)
@@ -49,6 +51,12 @@ priv struct UvcChannel {
     observed: Option<u64> = .None
     start_by: Option<u64> = .None
     loss: Option<UvcLoss> = .None
+    /// When it last answered "not ready" to the question for its place.
+    quiet: Option<u64> = .None
+    /// It said so for so long that the last place counts no more.
+    deaf: bool = false
+    /// The last order ended because the camera was not ready for it.
+    refused: bool = false
 }
 
 // No motion may start after waiting for a stalled worker. A running
@@ -76,9 +84,33 @@ priv fn uvc_lost(mut camera: PtzCamera, loss: UvcLoss) {
 priv fn uvc_watch(mut camera: PtzCamera, now: u64) {
     if !camera.live && uvc_resting(camera) { return }
     let u = camera.local
+    // A camera in standby answers, so it is not gone.
+    let quiet = u.quiet is .Some(at) && now.saturating_sub(at) <= UVC_WATCH_MS
     if u.observed is .Some(at) && now.saturating_sub(at) > UVC_WATCH_MS {
-        uvc_lost(mut camera, .Unknown)
-    } else if u.start_by is .Some(by) && now > by { ptz_halt(mut camera, now) }
+        if quiet { uvc_deaf(mut camera, now) } else { uvc_lost(mut camera, .Unknown) }
+    } else if u.start_by is .Some(by) && now > by {
+        if quiet { camera.local.refused = true }
+        ptz_halt(mut camera, now)
+    }
+}
+
+priv fn uvc_working(u: UvcChannel) -> bool { u.order.motion != .Stop && u.order.motion != .Idle }
+
+/// Without a place no order is taken, and the one under way ends. The next
+/// place is a new one: nothing counts on from the old.
+priv fn uvc_deaf(mut camera: PtzCamera, now: u64) {
+    if camera.local.deaf { return }
+    camera.local.deaf = true
+    camera.local.seen = .None
+    if uvc_working(camera.local) {
+        camera.local.refused = true
+        ptz_halt(mut camera, now)
+    }
+}
+
+/// What to say to an order that finds the camera not `Ready`.
+priv fn uvc_away(c: PtzCamera) -> freemix.protocol.PtzFault {
+    if c.local.loss.is_none() && (c.local.deaf || c.local.refused) { .NotReady } else { .Offline }
 }
 
 priv fn uvc_place_valid(seen: UvcReading, place: CameraStand) -> bool {
@@ -133,16 +165,35 @@ priv fn uvc_request(mut desk: PtzDeskState, input: u64, now: u64) -> Option<UvcO
     .Some(desk.cameras[i].local.order)
 }
 
+/// The camera is there but not ready. `place`: it did not tell its place in
+/// this turn. Otherwise it has not taken an order: that ends the order and
+/// never the grant. A stop is still owed.
+priv fn uvc_unready(mut desk: PtzDeskState, input: u64, ticket: u64, place: bool, now: u64) {
+    let .Some(current) = uvc_request(mut desk, input, now) else { return }
+    if current.ticket != ticket { return }
+    let .Some(i) = ptz_find(desk, input) else { return }
+    if place {
+        desk.cameras[i].local.quiet = .Some(now)
+        if desk.cameras[i].local.observed.is_none() { desk.cameras[i].local.deaf = true }
+        return
+    }
+    desk.cameras[i].local.refused = true
+    if uvc_working(desk.cameras[i].local) { ptz_halt(mut desk.cameras[i], now) }
+}
+
 priv fn uvc_observed(
     mut desk: PtzDeskState, input: u64, ticket: u64, result: Result<UvcReading, UvcLoss>, now: u64,
 ) {
     let .Some(i) = ptz_find(desk, input) else { return }
     if !(desk.cameras[i].grant.endpoint is .Uvc(_)) { return }
     if result is .Err(fault) { uvc_lost(mut desk.cameras[i], fault); return }
+    if result is .Ok(look) && look.taken { desk.cameras[i].local.refused = false }
     if uvc_request(mut desk, input, now) is .Some(current) && current.ticket == ticket && result is .Ok(sample) {
         desk.cameras[i].local.seen = .Some(sample)
         desk.cameras[i].local.observed = .Some(now)
         desk.cameras[i].local.start_by = .None
+        desk.cameras[i].local.quiet = .None
+        desk.cameras[i].local.deaf = false
         if sample.stable && !(current.motion is .Drive { .. }) {
             desk.cameras[i].local.order.motion = .Idle
             desk.cameras[i].local.cue = .None
@@ -160,7 +211,7 @@ priv fn uvc_status(u: UvcChannel, mut row: freemix.protocol.PtzDeskCamera) {
             .Unavailable => "uvc_unavailable"
             .Unknown => "uvc_outcome_unknown"
         })
-    }
+    } else if u.deaf || u.refused { row.last = .Some(freemix.protocol.PTZ_NOT_READY) }
     let .Some(s) = u.seen else { return }
     // Until here `resting` only says that no order waits and that the time
     // of a slow motor has passed.

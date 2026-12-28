@@ -195,6 +195,8 @@ test "PTZ window: StudioWords translates the camera table, joined status and num
             camera.last = .Some("no_answer")
             let translated = StudioWords.say(camera_status_title(s, camera))
             assert translated.contains("مشغّل") && translated.contains("مدخل") && translated.contains("ساكنة") && translated.contains("لم تردّ")
+            camera.last = .Some("uvc_not_ready")
+            assert StudioWords.say(camera_status_title(s, camera)).contains("الخصوصية")
             assert StudioWords.say("Camera mark: pan -100, tilt 12.").contains("الدوران")
             assert StudioWords.say("Speed 25%").contains("السرعة")
             assert StudioWords.say("Camera preset 5").contains("المحفوظ")

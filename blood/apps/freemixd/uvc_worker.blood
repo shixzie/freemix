@@ -9,11 +9,14 @@ namespace freemixd_main
 priv const UVC_STEP_MS: u64 = 40
 priv const UVC_READ_MS: u64 = 100
 priv const UVC_RESPONSE_MS: u64 = 400
-/// So many turns without a write in between, each at least UVC_STEP_MS, may
-/// find a step due and not write it: the camera was not ready, or its
-/// answers took the whole turn. Then it is lost, not silently still. Turns
-/// of several orders add up, or short nudges would never get there.
+/// So many turns of one order without a write in between, each at least
+/// UVC_STEP_MS, may find the camera not ready for a step. Then the order is
+/// given up and not the camera: a privacy shutter stays closed for minutes.
+/// A stop is owed for as long as it takes.
 priv const UVC_BUSY_TURNS: u64 = 50
+/// So many turns may find a step due and an answer that took the whole turn.
+/// Then the camera is lost, not silently still. Turns of several orders add
+/// up, or short nudges would never get there.
 priv const UVC_LATE_TURNS: u64 = 25
 
 @derive(Copy)
@@ -40,6 +43,11 @@ priv struct UvcRun {
     paces: [UvcPace; 4] = [UvcPace {}; 4]
     busy: u64 = 0
     late: u64 = 0
+    // The order of `turned` is to move something. The camera has taken a step
+    // of it, or any step that the desk has not heard of yet.
+    works: bool = false
+    moved: bool = false
+    taken: bool = false
 }
 
 /// The most of one turn: a degree or a percent, or what the assumed speed
@@ -209,12 +217,22 @@ priv fn uvc_send(
     .Done
 }
 
+/// Before the first turn of another order. A drive that is renewed goes on.
+/// One that ended before the limit, and of which the camera took nothing, was
+/// refused as well: a short push has no fifty turns.
+priv fn uvc_fresh(mut run: UvcRun, input: u64, order: freemix.ptz.UvcOrder, now: u64) needs { freemix.ptz.PtzDesk } {
+    if order.ticket == run.turned || (run.works && run.driving && order.motion is .Drive { .. }) { return }
+    if order.motion == .Stop && run.works && run.busy > 0 && !run.moved { freemix.ptz.PtzDesk.unready(input, order.ticket, false, now) }
+    run.works = !(order.motion is .Stop | .Idle)
+    run.moved = false
+    run.busy = 0
+}
+
 /// Counts the turns that could not write what was due.
 priv fn uvc_count(mut run: UvcRun, done: UvcWrite, some: bool) fails { freemix.ptz.UvcLoss } {
-    if some { run.busy = 0; run.late = 0; return }
+    if some { run.busy = 0; run.late = 0; run.moved = true; run.taken = true; return }
     if done == .Busy { run.busy += 1 }
     if done == .Late { run.late += 1 }
-    if run.busy >= UVC_BUSY_TURNS { fail .Unknown }
     if run.late >= UVC_LATE_TURNS { fail .Unavailable }
 }
 
@@ -309,6 +327,7 @@ priv fn uvc_issue(
     let sent = from
     let done = uvc_send(mut run, device, order, mut sent, goal, raw, now)?
     uvc_count(mut run, done, sent != from)?
+    if done == .Busy && run.busy >= UVC_BUSY_TURNS { freemix.ptz.PtzDesk.unready(device.input, order.ticket, false, ptz_now()) }
     uvc_unsent(mut run, was, sent, goal)
     if sent != from {
         run.pending = .Some(sent)
@@ -372,15 +391,22 @@ priv fn uvc_tick(mut run: UvcRun, device: UvcDevice, now: u64) -> bool
     let .Some(order) = freemix.ptz.PtzDesk.uvc(device.input, now) else { return true }
     // New drives replace the demand, never the cadence. A stop preempts.
     if now < run.due && (order.ticket == run.turned || (run.driving && order.motion is .Drive { .. })) { return false }
+    uvc_fresh(mut run, device.input, order, now)
     run.turned = order.ticket
     run.due = now.saturating_add(if order.motion == .Idle { UVC_READ_MS } else { UVC_STEP_MS })
     uvc_check_input(device.fd)?
-    // Without a reading for 500 ms the desk calls the camera lost.
-    let .Some(look) = uvc_look(device)? else { return false }
+    // Without a reading for 500 ms the desk knows no place any more.
+    let .Some(look) = uvc_look(device)? else {
+        freemix.ptz.PtzDesk.unready(device.input, order.ticket, true, ptz_now())
+        return false
+    }
     let stable = uvc_move(mut run, device, order, look, now)?
     let at = ptz_now()
     let travels = uvc_travels(run.paces, at)
-    freemix.ptz.PtzDesk.observed(device.input, order.ticket, .Ok(uvc_result(device, look.here, stable, travels, uvc_told(run.paces))), at)
+    let reading = uvc_result(device, look.here, stable, travels, uvc_told(run.paces))
+    reading.taken = run.taken
+    run.taken = false
+    freemix.ptz.PtzDesk.observed(device.input, order.ticket, .Ok(reading), at)
     stable && !travels
 }
 

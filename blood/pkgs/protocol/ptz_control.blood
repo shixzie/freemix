@@ -11,6 +11,10 @@ pub const PTZ_FULL_SPEED: i32 = 1_000
 pub const PTZ_MIN_HOLD_MS: u64 = 100
 pub const PTZ_MAX_HOLD_MS: u64 = 1_000
 pub const MAX_PTZ_REASON_BYTES: u64 = 32
+/// `last` of a USB camera that answers but is not ready, as in privacy or
+/// standby: its last order ended for that, or it does not tell its place. The
+/// first order that it takes, or the first place, ends it.
+pub const PTZ_NOT_READY: str = "uvc_not_ready"
 
 /// What a status said about a camera. `epoch` moves on at every stop, preset,
 /// lost connection and input change, so a command that arrives late, or is
@@ -71,6 +75,8 @@ pub enum PtzFault {
     Stale
     Busy
     Offline
+    /// It answers, but takes no order now.
+    NotReady
     Slot
     Destructive
     Closing
@@ -80,7 +86,7 @@ pub fn PtzFault.code(f: PtzFault) -> RefusalCode {
     match f {
         .Invalid | .Slot | .Destructive => .InvalidCommand,
         .Stale | .Busy => .Conflict,
-        .NotGranted | .Unbound | .Offline | .Closing => .Unavailable,
+        .NotGranted | .Unbound | .Offline | .NotReady | .Closing => .Unavailable,
     }
 }
 
@@ -92,6 +98,7 @@ pub fn PtzFault.message(f: PtzFault) -> str {
         .Stale => "the PTZ camera has stopped or changed; read the status again",
         .Busy => "another operator is moving this PTZ camera",
         .Offline => "the PTZ camera is not answering",
+        .NotReady => "the PTZ camera is not ready: privacy or standby",
         .Slot => "this preset was not granted at launch",
         .Destructive => "FreeMix does not change presets stored in a PTZ camera",
         .Closing => "the daemon is closing its PTZ cameras",
@@ -99,7 +106,7 @@ pub fn PtzFault.message(f: PtzFault) -> str {
 }
 
 /// Whether the same command may succeed a little later.
-pub fn PtzFault.retryable(f: PtzFault) -> bool { f == .Offline || f == .Busy }
+pub fn PtzFault.retryable(f: PtzFault) -> bool { f == .Offline || f == .NotReady || f == .Busy }
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum PtzCameraState {

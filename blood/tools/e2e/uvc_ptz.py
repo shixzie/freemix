@@ -278,6 +278,36 @@ for kind in ("cached", "live"):
         need(at == (x, y) and close(true, (x * STEP, y * STEP), STEP / 2), "goto %d %d after standby" % (x, y))
     ok("%s: a camera in standby is asked again, and moves when it wakes" % kind)
 
+    # Longer than the daemon waits. The order ends and says why, the next one is taken and ends as well, and the camera is kept.
+    n = len(orders()); tune(asleep=True, reason=reason)
+    for turn in (1, 2):
+        m = len(orders("refused")); ptz("goto", 1, -6, -6); end = time.monotonic() + 30
+        need(ptz("goto", 1, 9, 9, bad=True).returncode != 0, "a second order waits behind the first")
+        while len(orders("refused")) < m + 50 or " moving" in line():
+            if time.monotonic() > end or " lost" in line(): fail("an order to a sleeping camera does not end: " + line())
+            time.sleep(0.05)
+        need("last=uvc_not_ready" in line(), "nothing says why the order ended: " + line())
+        rest(10, "after an order that was given up")
+        print("    standby for longer than the limit: %d orders refused, then %s" % (len(orders("refused")) - m, line()))
+    need(len(orders()) == n, "a sleeping camera got an order: %r" % orders()[n:])
+    tune(reason=reason); ptz("goto", 1, -6, -6)
+    at = rest(30, "a camera that woke up late"); true = truth(); tune()
+    need(at == (-6, -6) and close(true, (-6 * STEP, -6 * STEP), STEP / 2) and "last=" not in line(), "the next order: %r, motors at %r, %s" % (at, true, line()))
+    ok("%s: a camera that sleeps on loses its orders one by one and is never lost itself" % kind)
+
+    # Only the questions of a `live` camera reach it: of the other kind the kernel repeats the last order.
+    if kind == "live":
+        tune(deaf=True, reason=2); end = time.monotonic() + 15
+        while "last=uvc_not_ready" not in line():
+            if time.monotonic() > end: fail("nothing says that the camera tells no place: " + line())
+            time.sleep(0.05)
+        time.sleep(2); n = len(orders()); said = ptz("goto", 1, 1, 1, bad=True)
+        need(" lost" not in line() and " pan=" not in line(), "the old place is still shown, or the camera is lost: " + line())
+        need(said.returncode != 0 and "privacy or standby" in said.stdout + said.stderr and len(orders()) == n, "an order without a place: %s%s" % (said.stdout, said.stderr))
+        tune(reason=2); at = rest(15, "a camera that tells its place again"); tune()
+        need(at == (-6, -6) and "last=" not in line(), "the place after standby: %r, %s" % (at, line()))
+        ok("%s: a camera that tells no place is kept without one, and takes no order until it does" % kind)
+
     # A camera that stalls every order for two axes. It is asked once, and then each axis by itself. The kernel says EPIPE when the
     # camera gives no reason, and EIO (EINVAL up to Linux 5.15) for the reason 7, "invalid request".
     reason = {"cached": None, "live": 7}[kind]

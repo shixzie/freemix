@@ -10521,6 +10521,10 @@ msgctxt "studio.50632cea9b0f"
 msgid "Camera reported an error"
 msgstr "أبلغت الكاميرا عن خطأ"
 
+msgctxt "studio.a00ef7bf31b8"
+msgid "Camera not ready: privacy or standby"
+msgstr "الكاميرا غير جاهزة: وضع الخصوصية أو الاستعداد"
+
 msgctxt "studio.00d65773d574"
 msgid "Camera nudge"
 msgstr "تحريك قصير للكاميرا"

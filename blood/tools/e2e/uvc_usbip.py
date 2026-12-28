@@ -11,7 +11,7 @@ change by themselves, so each reading comes from the motor; of a `cached` one th
 to DIR/orders and the motors' true places to DIR/motors, a line of JSON each. DIR/motor.json may set `speed` (the units a second of
 pan and tilt), `short` (they rest so many units before the place), `answer_ms` (the time that each request takes), `apart` (an
 order that sends pan and tilt both somewhere new is stalled, and goes to DIR/refused instead), `asleep` (the same for every order
-for pan and tilt) and `reason` (the number that the camera gives when the kernel asks why it stalled; without it that question is
+for pan and tilt), `deaf` (every question for their place is stalled) and `reason` (the number that the camera gives when the kernel asks why it stalled; without it that question is
 stalled too).
 """
 import json, os, select, signal, socket, struct, sys, time
@@ -100,6 +100,7 @@ def motors(request, selector, data):
         return b""
     if request == 0x86: return bytes([3 | (8 if MOTORS == "live" else 0)])   # GET and SET, and "changes by itself"
     if request == 0x85: return struct.pack("<H", struct.calcsize(form))
+    if request == 0x81 and selector == 0x0D and tuning("deaf", False): return None
     pick = {0x81: Motor.now, 0x82: lambda a: a.low, 0x83: lambda a: a.high, 0x84: lambda a: a.step, 0x87: lambda a: a.first}.get(request)
     return struct.pack(form, *map(pick, axes)) if pick else None
 

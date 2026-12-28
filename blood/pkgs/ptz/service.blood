@@ -33,6 +33,10 @@ pub service PtzDesk default PtzDesk.Off {
     /// Only the local device worker consumes these orders. No I/O here.
     fn uvc(input: u64, now_ms: u64) -> Option<UvcOrder>
     fn observed(input: u64, ticket: u64, result: Result<UvcReading, UvcLoss>, now_ms: u64)
+    /// The camera answers that it is not ready, as in privacy or standby.
+    /// `place`: to the question for its place. Otherwise to the order of this
+    /// ticket, which ends. The camera is kept, and the next order asks anew.
+    fn unready(input: u64, ticket: u64, place: bool, now_ms: u64)
     /// Accepted means the order was taken. Only the network path sends
     /// before returning. The status reports subsequent observations.
     fn submit(caller: freemix.ingress.CallerContext, req: freemix.protocol.PtzControlRequest, revision: u64, now_ms: u64)
@@ -56,6 +60,7 @@ pub layer PtzDesk.Off: PtzDesk {
     fn poll_once(now_ms: u64) { () }
     fn uvc(input: u64, now_ms: u64) -> Option<UvcOrder> { .None }
     fn observed(input: u64, ticket: u64, result: Result<UvcReading, UvcLoss>, now_ms: u64) {}
+    fn unready(input: u64, ticket: u64, place: bool, now_ms: u64) {}
     fn submit(caller: freemix.ingress.CallerContext, req: freemix.protocol.PtzControlRequest, revision: u64, now_ms: u64)
         -> freemix.protocol.CommandResult {
         let desk = PtzDeskState.new(0, [])
@@ -171,6 +176,10 @@ pub layer PtzDesk.Live(config: PtzConfig): PtzDesk needs { std.sys.Net } {
 
     fn observed(input: u64, ticket: u64, result: Result<UvcReading, UvcLoss>, now_ms: u64) {
         state.with { mut rig => uvc_observed(mut rig.desk, input, ticket, result, now_ms) }
+    }
+
+    fn unready(input: u64, ticket: u64, place: bool, now_ms: u64) {
+        state.with { mut rig => uvc_unready(mut rig.desk, input, ticket, place, now_ms) }
     }
 
     fn submit(caller: freemix.ingress.CallerContext, req: freemix.protocol.PtzControlRequest, revision: u64, now_ms: u64)

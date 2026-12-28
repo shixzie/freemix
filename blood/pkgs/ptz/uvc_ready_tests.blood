@@ -1,0 +1,49 @@
+namespace freemix.ptz
+
+priv fn ur_seen(pan: i32, taken: bool = false) -> UvcReading {
+    let range = AxisLimits { min: -100, max: 100 }
+    UvcReading { at: CameraStand { pan, tilt: 0 }, pan: range, tilt: range, stable: true, taken }
+}
+
+priv fn ur_row(desk: PtzDeskState) -> freemix.protocol.PtzDeskCamera { ptz_camera_status(desk.cameras[0], PtzHolder { principal: 1, session: 1 }) }
+
+priv fn ur_goto(mut desk: PtzDeskState, pan: i32, now: u64) -> Option<freemix.protocol.PtzFault> {
+    let target = ur_row(desk).target(5)
+    ptz_order(mut desk, .Place { target, pan, tilt: 0, zoom: .None }, PtzHolder { principal: 1, session: 1 }, now, .None)
+}
+
+test "UVC PTZ: a camera that is not ready loses its order and not its grant, and a place that is too old counts no more" {
+    let desk = PtzDeskState.new(5, [PtzGrant { input: 3, endpoint: .Uvc(7), presets: 0 }])
+    ptz_bind(mut desk, [PtzInput { input: 3, generation: 6 }], .None, 0)
+    let .Some(first) = uvc_request(mut desk, 3, 1) else { assert false; return }
+    uvc_observed(mut desk, 3, first.ticket, .Ok(ur_seen(0)), 200)
+    assert ur_row(desk).state == .Ready && ur_row(desk).last.is_none()
+    assert ur_goto(mut desk, 4, 210).is_none() && ur_goto(mut desk, 5, 211) == .Some(.Busy)
+    let .Some(move1) = uvc_request(mut desk, 3, 212) else { assert false; return }
+    assert move1.motion is .Place(at) && at.pan == 4
+    // An older ticket ends nothing.
+    uvc_unready(mut desk, 3, first.ticket, false, 213)
+    assert ur_row(desk).held && ur_row(desk).last.is_none()
+    uvc_unready(mut desk, 3, move1.ticket, false, 214)
+    assert !ur_row(desk).held && ur_row(desk).last == .Some("uvc_not_ready") && ur_goto(mut desk, 4, 215) == .Some(.NotReady)
+    let .Some(stop) = uvc_request(mut desk, 3, 216) else { assert false; return }
+    assert stop.motion == .Stop
+    // A stop is not given up.
+    uvc_unready(mut desk, 3, stop.ticket, false, 217)
+    assert uvc_request(mut desk, 3, 218) == .Some(stop)
+    uvc_observed(mut desk, 3, stop.ticket, .Ok(ur_seen(0)), 220)
+    assert ur_row(desk).state == .Ready && ur_row(desk).last == .Some("uvc_not_ready")
+    assert ur_goto(mut desk, 4, 230).is_none()
+    let .Some(move2) = uvc_request(mut desk, 3, 231) else { assert false; return }
+    uvc_observed(mut desk, 3, move2.ticket, .Ok(ur_seen(4, true)), 240)
+    assert ur_row(desk).last.is_none() && ur_row(desk).position is .Some(p) && p.pan == 4
+    // No place: the old one counts for 500 ms, and the camera is not lost.
+    for n in 1..=9u64 { uvc_unready(mut desk, 3, move2.ticket, true, 240 + n * 100) }
+    assert ur_row(desk).state == .Connecting && ur_row(desk).position.is_none() && ur_row(desk).last == .Some("uvc_not_ready")
+    assert ur_goto(mut desk, 4, 1141) == .Some(.NotReady)
+    uvc_observed(mut desk, 3, move2.ticket, .Ok(ur_seen(9)), 1200)
+    assert ur_row(desk).state == .Ready && ur_row(desk).last.is_none() && ur_row(desk).position is .Some(p) && p.pan == 9
+    uvc_unready(mut desk, 3, move2.ticket, true, 1300)
+    uvc_watch(mut desk.cameras[0], 1801)
+    assert ur_row(desk).state == .Lost && ur_row(desk).last == .Some("uvc_outcome_unknown")
+}

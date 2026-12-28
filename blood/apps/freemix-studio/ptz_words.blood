@@ -37,6 +37,7 @@ priv fn camera_status_title(s: DeckSession, c: freemix.protocol.PtzDeskCamera) -
             "recalled" => "Preset reached", "recall_timeout" => "Preset timed out",
             "no_answer" => "No camera reply", "sequence_fault" => "Camera sequence error",
             "cancelled" => "Move cancelled", "unconfirmed" => "Camera result unknown",
+            "uvc_not_ready" => "Camera not ready: privacy or standby",
             _ => "Camera reported an error",
         }
         out.push("   ·   ${note}")
@@ -116,6 +117,7 @@ priv fn camera_words() -> Vec<(str, str)> {
         ("Move cancelled", "Movimiento cancelado"),
         ("Camera result unknown", "Resultado de cámara desconocido"),
         ("Camera reported an error", "La cámara indicó un error"),
+        ("Camera not ready: privacy or standby", "Cámara no lista: privacidad o reposo"),
         ("Camera nudge", "Movimiento breve"),
         ("Waiting for camera receipt", "Esperando confirmación del servidor"),
         ("Result unknown. Check the camera.", "Resultado desconocido. Comprueba la cámara."),
