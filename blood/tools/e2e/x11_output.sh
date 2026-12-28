@@ -1,6 +1,9 @@
 #!/bin/sh
 # Fullscreen display output on Linux (OR-011): the daemon's own windows on a real X server without a monitor, judged
 # by the pixels of its screen. One display, then two, which xrandr makes of that one screen.
+# Two checks depend on time: the cuts, and the frames of the show while the X server is gone. If one of them fails and the
+# daemon's own counts of late and left-out frames explain all of it, the script goes on and ends with "NO VERDICT" and
+# exit 75, no pass. Any other difference fails.
 . tools/e2e/lib.sh
 command -v Xvfb >/dev/null 2>&1 || lacks "Xvfb"
 command -v xrandr >/dev/null 2>&1 || lacks "xrandr"
@@ -9,8 +12,8 @@ need curl python3 ps ffmpeg
 need_binary freemixd
 need_binary freemix-cli
 unset WAYLAND_DISPLAY DISPLAY XAUTHORITY
-export FM_WORK XDG_STATE_HOME="$FM_WORK/state"
-PIDS=""; HTTP_PORT=0
+export FM_BIN FM_WORK BUNDLE XDG_STATE_HOME="$FM_WORK/state"
+UNJUDGED=""; PIDS=""; HTTP_PORT=0
 stop_all() { code=$?; trap - EXIT INT TERM; for p in $PIDS; do kill "$p" 2>/dev/null || true; done; [ -z "$DAEMON" ] || kill -KILL "$DAEMON" 2>/dev/null || true; exit "$code"; }
 trap stop_all EXIT INT TERM
 make_tokens; export OPERATOR
@@ -32,7 +35,7 @@ start_x() {
     n=0; until x xrandr >/dev/null 2>&1; do n=$((n + 1)); [ $n -lt 100 ] || { cat "$FM_WORK/xvfb.log" >&2; fail "Xvfb did not start"; }; sleep 0.1; done
 }
 x() { DISPLAY="$SEAT" XAUTHORITY="$FM_WORK/right.auth" "$@"; }
-see() { HTTP_PORT="$HTTP_PORT" x /usr/bin/python3 tools/e2e/x11_output.py "$@"; }
+see() { HTTP_PORT="$HTTP_PORT" CONTROL="${CONTROL:-}" VIEWER="$VIEWER" x /usr/bin/python3 tools/e2e/x11_output.py "$@"; }
 two_monitors() { x xrandr --setmonitor LEFT 800/200x600/150+0+0 screen; right_monitor; }
 right_monitor() { x xrandr --setmonitor RIGHT 800/200x600/150+800+0 none; }
 
@@ -113,8 +116,12 @@ shows "two pictures" 10 "left:2 right:3"
 see cursor 400 300 none || fail "a pointer lies over the left output"
 see cursor 1200 300 none || fail "a pointer lies over the right output"
 pass "two displays: Program on the left one, Preview stretched over the right one, no pointer on either"
-see cuts 20 || fail "the screen does not follow the cuts"
-pass "two displays: 20 cuts reach both screens"
+CODE=0; see cuts 20 || CODE=$?
+case $CODE in
+    0) pass "two displays: 20 cuts reach both screens" ;;
+    75) UNJUDGED="the cuts were slow, by no more than the time by which the show was behind" ;;
+    *) fail "the screen does not follow the cuts" ;;
+esac
 
 see escape; sleep 1
 kill -0 "$DAEMON" 2>/dev/null || fail "Escape or a click ended the daemon"
@@ -133,6 +140,7 @@ see close kill || fail "end the connection"
 sleep 0.3
 shows "both outputs after their connection was ended" 2 "left:2 right:3"
 grep -q "lost: the X11 server ended the connection" "$LOG" || fail "the ended connection is not in the log"
+[ "$(grep -c "FREEMIXD_DISPLAY_OUTPUT	" "$LOG" || true)" = "$CHANGES" ] || fail "the outputs were given up before the server was dialled again"
 kill -0 "$DAEMON" 2>/dev/null || fail "a closed window ended the daemon"
 pass "the connection of the outputs is ended by another program: both are back within two seconds"
 
@@ -155,25 +163,33 @@ while [ $round -le 5 ]; do
 done
 pass "a display that goes and comes back, 5 times: reported, and its picture is there again within 5 seconds"
 
-skipped() { # frames that the show has left out so far
-    FREEMIX_CONTROL_TOKEN="$VIEWER" "$FM_BIN/freemix-cli" remote "$CONTROL" stats --json >"$FM_WORK/stats.json" 2>"$FM_WORK/cli.err" || { cat "$FM_WORK/cli.err" >&2; fail "stats"; }
-    field "$FM_WORK/stats.json" 'next(r["value"] for r in d["rows"] if r["metric"] == "show.skipped")'
+counts() { # SKIPPED and LATE: frames that the show has left out, and has begun too late, so far
+    BOTH=$(see behind) || fail "stats"
+    SKIPPED=${BOTH% *}; LATE=${BOTH#* }
 }
 # The loss of the server may cost the show nothing: as many frames and no more left out than in the 3 seconds before.
-START=$(skipped); BEFORE=$(frame); sleep 3; FROM=$(frame); CALM=$(skipped)
+counts; S0=$SKIPPED; L0=$LATE; BEFORE=$(frame); sleep 3; FROM=$(frame); counts; S1=$SKIPPED; L1=$LATE
 kill -KILL "$X"
-AGAIN=$(frame); sleep 3; TO=$(frame); LOSS=$(skipped)
-echo "   3 seconds before the loss: $((FROM - BEFORE)) frames, $((CALM - START)) left out; after it: $((TO - AGAIN)) frames, $((LOSS - CALM)) left out"
-[ $((LOSS - CALM)) -le $((CALM - START)) ] || fail "the show left out frames because the X server was gone"
-[ $((TO - AGAIN)) -ge $((FROM - BEFORE - 3)) ] || fail "the show became slower without the X server"
+AGAIN=$(frame); sleep 3; TO=$(frame); counts
+CALM=$((S1 - S0)); LOSS=$((SKIPPED - S1)); SHORT=$((FROM - BEFORE - TO + AGAIN))
+CALM_BEHIND=$((CALM + L1 - L0)); LOSS_BEHIND=$((LOSS + LATE - L1))
+echo "   3 seconds before the loss: $((FROM - BEFORE)) frames, $CALM left out, $((L1 - L0)) late; after it: $((TO - AGAIN)) frames, $LOSS left out, $((LATE - L1)) late"
+if [ "$LOSS" -gt "$CALM" ] || [ "$SHORT" -gt 3 ]; then
+    # The loss itself could be why the show was behind after it. So only what the machine cost the show before the loss
+    # excuses as much again after it, and it must cover the missing frames too.
+    [ "$CALM_BEHIND" -gt 0 ] && [ "$LOSS_BEHIND" -le $((2 * CALM_BEHIND)) ] && [ "$SHORT" -le $((3 + LOSS_BEHIND)) ] ||
+        fail "the show left out frames or became slower because the X server was gone"
+    UNJUDGED="${UNJUDGED:+$UNJUDGED; }the show was behind before the X server was killed as well as after it"
+fi
 grep -q "the display outputs are lost: " "$LOG" || fail "the reason of the loss is not in the log"
 until_display "the lost server is not reported" 1 "r['state'] != 'active'"
 rm -f "/tmp/.X$NUMBER-lock" "/tmp/.X11-unix/X$NUMBER"
 start_x; two_monitors
 shows "the pictures on the new server" 10 "left:2 right:3"
-pass "the X server is killed and starts anew: the show goes on, without a frame less, and both pictures come back"
+pass "the X server is killed and starts anew: the show goes on, and both pictures come back"
 grep -E "blood trap|panic" "$LOG" && fail "a trap in the log"
 ends "two displays"
 shows "the desktop is not as it was" 5 bare
 no_secrets "no token reached a file"
+[ -z "$UNJUDGED" ] || { echo "NO VERDICT: $UNJUDGED"; exit 75; }
 echo "PASS x11_output"

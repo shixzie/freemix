@@ -16,6 +16,8 @@ priv struct X11Hand {
     offered: bool = false
     raster: Vec<u8> = []
     raised: u64 = 0
+    /// What the server had answered by then.
+    answered: u64 = 0
     opened: u64 = 0
     /// Of the pictures that the server has drawn, those that the board knows of.
     counted: u64 = 0
@@ -208,8 +210,10 @@ priv fn x11_obey(mut c: freemix.io.X11Display, mut hands: [X11Hand; 2], now: u64
             .None => c.remove(i),
         }
         // At most once a second: a menu above it is gone by then, and a second program that insists does not flicker.
-        if c.covered(i) && now >= hands[i].raised + X11_SECOND_NS {
+        // And only if the server has answered since: a silent one would seem alive for as long as its buffer takes these.
+        if c.covered(i) && now >= hands[i].raised + X11_SECOND_NS && c.answers != hands[i].answered {
             hands[i].raised = now
+            hands[i].answered = c.answers
             c.raise(i)
         }
         let .Some(size) = c.window(i) else { continue }
