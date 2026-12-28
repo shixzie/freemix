@@ -74,7 +74,7 @@ priv fn page_for(path: str, deck: bool) -> str {
         _ if room_path(path) => ROOM.clone(),
         _ if path == LISTEN_SOUND => LISTEN.clone(),
         "/presenter" if !deck => "/operator",
-        _ if path == GUESTS && !deck => "/operator",
+        _ if desk_page(path) && !deck => "/operator",
         _ if slides_path(path) => SLIDES.clone(),
         _ if tally_path_input(path) is .Some(_) => "/tally",
         "/mixer" | "/mixer/buses" if !deck => "/operator",
@@ -128,7 +128,7 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Shared<std.sync.Mute
     let live = current != "/titles" && current != ROOM && current != SLIDES && current != LISTEN && !desk_page(current) && (field(query, "live") == "1" || (current == "/tally" && field(query, "live") != "0"))
     // A pairing link opened by a browser that is signed in already names its page in the query.
     let named = tally_path_input(if path == "/pair" { field(query, "page") } else { path.clone() })
-    let focus = if named is .Some(input) { input } else if current == "/tally" || current == "/titles" || current == SLIDES { std.num.parse_u64(field(query, "input")) ?? 0 } else { 0 }
+    let focus = if named is .Some(input) { input } else if current == "/tally" || current == "/titles" || current == SLIDES || current == CLOCKS { std.num.parse_u64(field(query, "input")) ?? 0 } else { 0 }
     let resumed = false
     if found is .None && paired && !posting && !image && path != "/pair" {
         found = resume(req, host, store)
@@ -212,6 +212,7 @@ priv fn answer(ctx: Context, session: Session, caller: freemix.ingress.CallerCon
         if ctx.path == "/titles" { return title_page(ctx, caller, state) }
         if mixer_path(ctx.path) { return mixer_page(ctx, caller, state, session.token) }
         if ctx.path == GUESTS { return guests_page(ctx, caller, state) }
+        if ctx.path == CLOCKS { return clocks_page(ctx, caller, state) }
         if ctx.path == SLIDES { return slides_open(ctx, caller, state) }
         if ctx.path == "/replay" { return replay_page(ctx, state, caller.role) }
         let levels: Option<AudioLevels> = if ctx.path == "/operator" || ctx.path == "/status" { audio_levels(session.token) } else { .None }
@@ -288,7 +289,7 @@ priv fn paired_path(path: str) -> bool {
 
 priv fn paired_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     browser_routes(mut b)?
-    for path in ["/pair", "/titles", "/replay", "/mixer", "/mixer/buses", TALLY_EVENTS, "/tally/{input}", PREVIEW_STATE, PREVIEW_IMAGE, ROOM, ROOM_STATE, ROOM_PICTURE, SLIDES, SLIDES_STATE, SLIDES_PICTURE, LISTEN, LISTEN_SOUND, GUESTS] {
+    for path in ["/pair", "/titles", "/replay", "/mixer", "/mixer/buses", TALLY_EVENTS, "/tally/{input}", PREVIEW_STATE, PREVIEW_IMAGE, ROOM, ROOM_STATE, ROOM_PICTURE, SLIDES, SLIDES_STATE, SLIDES_PICTURE, LISTEN, LISTEN_SOUND, GUESTS, CLOCKS] {
         b.add(.Get, path, b.len().to_u32())?
     }
     for path in ["/titles/action", "/mixer/action", TALLY_SEEN, TALLY_DO, PREVIEW_ASK, ROOM_DO, SLIDES_DO, DESK_DO] {
@@ -309,6 +310,7 @@ pub layer PairedBrowser: http.App needs {
     let store: std.sync.Shared<std.sync.Mutex<Vec<Session>>> = session_table()
     defer end_sessions(move store)
     let room: std.sync.Mutex<RoomDesk> = room_desk()
+    let copies: std.sync.Mutex<DeskCopies> = desk_copies()
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
@@ -318,7 +320,11 @@ pub layer PairedBrowser: http.App needs {
     fn handle(mut req: http.Request) -> http.Response {
         let path = std.bytes.to_str(req.path()) ?? ""
         if paired_path(path) {
-            return protect(spoken(serve(req, path, store, room, true), page_spanish(req)), freemix.web_access.WebAccess.enabled(), path)
+            let reader = desk_reader(req, path, if page_spanish(req) { "es" } else { "en" }, store)
+            if desk_copy(copies, reader) is .Some(copy) { return protect(copy.clone(), freemix.web_access.WebAccess.enabled(), path) }
+            let page = spoken(serve(req, path, store, room, true), page_spanish(req))
+            desk_keep(copies, reader, page)
+            return protect(move page, freemix.web_access.WebAccess.enabled(), path)
         }
         http.App.handle(mut req)
     }
