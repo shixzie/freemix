@@ -139,7 +139,8 @@ priv fn uvc_resting(c: PtzCamera) -> bool {
 priv fn uvc_order_allowed(c: PtzCamera, cmd: freemix.protocol.PtzCommand) -> Option<freemix.protocol.PtzFault> {
     let .Some(s) = c.local.seen else { return .Some(.Offline) }
     let driving = c.local.order.motion is .Drive { .. }
-    if !uvc_idle(c) && !(driving && cmd is .Drive { .. }) { return .Some(.Busy) }
+    // Another holder was refused before, so this is about the camera itself.
+    if !uvc_idle(c) && !(driving && cmd is .Drive { .. }) { return .Some(.Working) }
     match cmd {
         .Drive { zoom, focus, .. } => {
             if zoom != 0 && s.zoom.is_none() { return .Some(.Invalid) }

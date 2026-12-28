@@ -51,6 +51,8 @@ test "ptz control: commands are bound to the state that was seen and a stop to n
     assert bind_ptz_board(status, nudge) == .Err(.NotReady) && ptz_board_text(status).contains(" last=uvc_not_ready\n")
     let why = freemix.protocol.PtzFault.NotReady
     assert why.code() == .Unavailable && why.retryable() && why.message().contains("privacy or standby")
+    let own = freemix.protocol.PtzFault.Working
+    assert own.code() == .Conflict && own.retryable() && !own.message().contains("operator")
     assert (try status.validate()).is_ok()
     status.closing = true
     assert bind_ptz_board(status, nudge) == .Err(.Closing)

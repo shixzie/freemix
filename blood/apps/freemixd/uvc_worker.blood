@@ -16,7 +16,8 @@ priv const UVC_RESPONSE_MS: u64 = 400
 priv const UVC_BUSY_TURNS: u64 = 50
 /// So many turns may find a step due and an answer that took the whole turn.
 /// Then the camera is lost, not silently still. Turns of several orders add
-/// up, or short nudges would never get there.
+/// up, or short nudges would never get there. A step that was taken, or
+/// refused in time, ends the row.
 priv const UVC_LATE_TURNS: u64 = 25
 
 @derive(Copy)
@@ -231,7 +232,8 @@ priv fn uvc_fresh(mut run: UvcRun, input: u64, order: freemix.ptz.UvcOrder, now:
 /// Counts the turns that could not write what was due.
 priv fn uvc_count(mut run: UvcRun, done: UvcWrite, some: bool) fails { freemix.ptz.UvcLoss } {
     if some { run.busy = 0; run.late = 0; run.moved = true; run.taken = true; return }
-    if done == .Busy { run.busy += 1 }
+    // An answer that came in time, although it was "not ready".
+    if done == .Busy { run.busy += 1; run.late = 0 }
     if done == .Late { run.late += 1 }
     if run.late >= UVC_LATE_TURNS { fail .Unavailable }
 }

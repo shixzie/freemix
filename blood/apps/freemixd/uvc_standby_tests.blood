@@ -37,7 +37,7 @@ test "UVC PTZ: ten seconds of standby end three orders one by one, queue none, k
                     assert ph_look(core, at) is .Some(row) && row.state == .Ready && row.idle()
                     assert uv_goto(core, at, 5, tilt)
                     // The one that comes meanwhile is refused and does not wait.
-                    assert uv_refusal(core, at + 1, .Busy)
+                    assert uv_refusal(core, at + 1, .Working)
                     assert !uv_run(mut run, device, at + 1, at + 1951)?
                     assert ph_look(core, at + 1952) is .Some(row) && row.held && row.last.is_none() == (n == 0)
                     assert !uv_run(mut run, device, at + 1961, at + 1961)?
@@ -210,4 +210,24 @@ test "UVC PTZ: a camera that is gone, or whose transfer broke, is no standby and
             } }
         }
     }
+}
+
+test "UVC PTZ: a camera in standby that answers late now and then is kept, and one that is late 25 times in a row is lost" {
+    let core = ph_core()
+    let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+    provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+        let run = UvcRun {}
+        let device = uv_ready(mut run, core, input)?
+        defer freemix.devices.V4l2Door.close(device.fd)
+        UvcLab.fault(.Slow)
+        assert uv_goto(core, 210, 5, 0)
+        for n in 0..24u64 { assert !uv_test_tick(mut run, device, 211 + n * 70)? }
+        UvcLab.unready(13, false)
+        assert !uv_test_tick(mut run, device, 1891)?
+        UvcLab.fault(.Slow)
+        for n in 0..24u64 { assert !uv_test_tick(mut run, device, 1961 + n * 70)? }
+        assert ph_look(core, 3640) is .Some(row) && row.state == .Ready && row.held && UvcLab.writes().is_empty()
+        assert (try uv_test_tick(mut run, device, 3641)) is .Err(.Unavailable)
+        freemix.ptz.PtzDesk.close(3702)
+    } }
 }
