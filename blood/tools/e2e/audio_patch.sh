@@ -73,7 +73,9 @@ p['main_mix'] = {'desired_program': ident(1), 'desired_preview': ident(2)}
 p['settings']['video']['dims'] = {'width': 320, 'height': 180}   # only the sound is judged
 route = lambda bus, side, channel, gain=0: {'bus': bus, 'side': side, 'channel': channel, 'gain_millidb': gain}
 p['audio_patch'] = {'channels': 16, 'routes': sorted([route(0, 'Left', 4), route(0, 'Right', 9), route(1, 'Left', 15), route(1, 'Right', 0, -6000),
-    route(2, 'Left', 12), route(2, 'Right', 12)], key=lambda r: (r['channel'], r['bus'], r['side'] == 'Right'))}
+    route(2, 'Left', 12), route(2, 'Right', 12), route(0, 'Left', 6, 12000)], key=lambda r: (r['channel'], r['bus'], r['side'] == 'Right'))}
+# Channel 6 is 12 dB louder than the others, 0.4, and the device may have -12 dBTP: 0.25.
+p['output_ceilings'] = [{'kind': 'Patch', 'millidb': -12000}]
 json.dump(doc, open(sys.argv[1], 'w'))
 P
 TRACK=$(for i in 1 2 3 4 5 6 7 8; do printf '%sstrip:%s' "$([ $i = 1 ] || echo +)" $i; done)
@@ -86,8 +88,17 @@ until_ok 150 "playing output patch" patch_is "p['state'] == 'playing'"
 sleep 3
 hear fm_out16 16 $AUX16 out.f32
 # Program is input 1 (1800 and 1700 Hz), aux A input 4 (1200 and 1100 Hz, its right side 6 dB down), aux B input 9 (950 and 450 Hz) on one channel.
-levels "$FM_WORK/out.f32" 16 "{4: {1800: .1}, 9: {1700: .1}, 15: {1200: .1}, 0: {1100: .0501}, 12: {950: .1, 450: .1}}" || fail "output patch"
+# Channel 6 has Program too, at 0.398 before the ceiling. The limiter aims 0.1 dB under it and turns down no other channel here.
+PATCHED="{4: {1800: .1}, 6: {1800: .2483}, 9: {1700: .1}, 15: {1200: .1}, 0: {1100: .0501}, 12: {950: .1, 450: .1}}"
+levels "$FM_WORK/out.f32" 16 "$PATCHED" || fail "output patch"
 pass "Program and two aux buses are each on their own channel of the 16-channel device"
+/usr/bin/python3 - "$FM_WORK/out.f32" <<'P' || fail "true-peak ceiling of the output patch"
+import array, sys
+a = array.array('f'); d = open(sys.argv[1], 'rb').read(); a.frombytes(d[:len(d) // 64 * 64])
+peak = max(map(abs, a[6::16])); print('   highest sample of channel 6: %.4f' % peak)
+sys.exit(not .24 < peak < .2512)
+P
+pass "a channel that is too loud is held under the ceiling of the output patch, and the others keep their level"
 
 pactl unload-module "$OUT"
 until_ok 50 "report of the lost device" patch_is "p['state'] == 'waiting' and p['fault']"
@@ -97,7 +108,7 @@ pass "an unplugged device is reported, and its sound goes to no other device"
 device fm_out16 16 $AUX16 >/dev/null; pactl set-default-sink fm_other
 until_ok 200 "return of the device" patch_is "p['state'] == 'playing'"
 sleep 2; hear fm_out16 16 $AUX16 again.f32
-levels "$FM_WORK/again.f32" 16 "{4: {1800: .1}, 9: {1700: .1}, 15: {1200: .1}, 0: {1100: .0501}, 12: {950: .1, 450: .1}}" || fail "output patch after the return"
+levels "$FM_WORK/again.f32" 16 "$PATCHED" || fail "output patch after the return"
 pass "the same device plugged in again has every bus on its channel again"
 
 stop_daemon TERM; [ "$STOPPED" = 0 ] || { tail -n 5 "$LOG" >&2; fail "the daemon stopped with $STOPPED"; }
