@@ -134,9 +134,10 @@ priv fn srt_stride(p: SrtInputPlan) -> u64 { p.grant.channels * 4 }
 /// FFmpeg's complete arguments. The address, passphrase and stream ID are not among them.
 priv fn srt_decode_args(p: SrtInputPlan) -> Vec<str> {
     let args: Vec<str> = ["-nostdin", "-hide_banner", "-nostats", "-filter_threads", "2", "-threads", listener_threads(p.canvas)]
-    for a in freemix.network.srt_receive_stats_args() { args.push(a.clone()) }
+    for a in freemix.network.srt_receive_stats_args(p.avformat) { args.push(a.clone()) }
     let more = freemix.network.srt_live_receive_args()
-    for a in freemix.network.srt_receive_count_args(p.grant.video) { more.push(a.clone()) }
+    // See `srt_stats.blood` for the place of the counting copy: behind the decoders, or FFmpeg may stop for good.
+    for a in freemix.network.srt_count_first_args(p.grant.video, p.avformat) { more.push(a.clone()) }
     let c = p.canvas
     if p.grant.video {
         let size = "${c.width}:${c.height}"
@@ -157,6 +158,7 @@ priv fn srt_decode_args(p: SrtInputPlan) -> Vec<str> {
         if n == 2 { for a in ["-ac", "2"] { more.push(a.clone()) } }
         for a in ["-c:a", "pcm_f32le", "-f", "f32le", "pipe:3"] { more.push(a.clone()) }
     }
+    for a in freemix.network.srt_count_last_args(p.grant.video, p.avformat) { more.push(a.clone()) }
     for a in more { args.push(a.clone()) }
     args
 }
@@ -627,6 +629,14 @@ pub struct SrtDesk {
     feeds: Vec<SrtFeed> = []
     /// Shutdown used up its time.
     overdue: bool = false
+    /// FFmpeg did not tell its version, so its inputs keep the order of outputs that suits only the old ones.
+    unknown_ffmpeg: bool = false
+}
+
+/// What the log says of it at the start.
+priv fn srt_version_words(desk: SrtDesk) -> Option<str> {
+    if !desk.unknown_ffmpeg { return .None }
+    .Some("freemixd: SRT inputs: `ffmpeg -version` did not answer; if this is FFmpeg 8.1 or newer, a damaged stream can stop an input until it connects again. A restart of freemixd asks once more")
 }
 
 /// Checks every input approval against the project, then lets them connect.
@@ -641,7 +651,10 @@ pub fn prepare_srt(
         let .Some(i) = show.input_index(id) else { fail input_error(id, "unknown SRT grant") }
         desk.feeds.push(SrtFeed { id, owner: show.inputs[i].generation, channels: p.grant.channels })
     }
-    if !plans.is_empty() { SrtFeeds.start(plans, now_ms)? }
+    if !plans.is_empty() {
+        desk.unknown_ffmpeg = plans[0].avformat == 0
+        SrtFeeds.start(plans, now_ms)?
+    }
     move desk
 }
 

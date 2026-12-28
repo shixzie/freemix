@@ -296,6 +296,13 @@ QR/audio-loop measurement fixtures validate true glass-to-glass latency.
   thirty: if the other side comes late, its attempt is still dropped and made again. So
   for a sender with key frames more than five seconds apart leave it at 0 or set 10,000 or
   more.
+- **What the `media_bytes` of an SRT input count.** The compressed picture, or the sound if
+  only that is taken, as it came out of the connection. Of a damaged stream they are what
+  arrived: damaged packets count, without the part they lost. FFmpeg counts them by a copy
+  of the stream. From FFmpeg 8.0 on that copy is the last output, because FFmpeg can stop
+  for good on a stream with losses if it is the first (seen on 9.1). Older releases, and one
+  that does not tell its version, keep it first: they would end the input's sound on
+  pictures without an early key frame, and 7.1.5 was not seen to stop.
 - **Pictures** are 8-bit RGBA by default. `--linear-video` asks for the linear float
   path. Both run on the CPU ([gpu-and-rendering.md](gpu-and-rendering.md) section 5).
 - **Replay** stores uncompressed RGBA8 and stereo sound, in one folder for all

@@ -356,6 +356,8 @@ pub struct SinkConfig {
 pub service Sinks {
     /// Asks FFmpeg what it supports, once; later calls answer from memory.
     fn probe() -> SinkCaps fails { SinkError }
+    /// The major version of FFmpeg's libavformat, 0 if it does not say. One short run of FFmpeg, no trials.
+    fn avformat() -> u64 { 0 }
     /// Collect the last probe or encoder's helpers without starting another.
     fn collect() {}
     /// Once per statistics interval. No probes or process calls.

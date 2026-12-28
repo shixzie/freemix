@@ -6,18 +6,70 @@ namespace freemix.network
 // Two things can: how much compressed media came out of the socket, and how
 // many media packets were still damaged after SRT had done its repairs.
 
+//
+// The media is counted by a copy of the stream beside its decoder, and that
+// copy must be the LAST output wherever FFmpeg lets it. FFmpeg has a fault
+// (`unchoke_for_stream` in `fftools/ffmpeg_sched.c`): when it lets an input go
+// on, it wakes only the first receiver of each stream. With the copy as the
+// first one, nothing wakes the decoder's filters. FFmpeg 9.1 then stopped for
+// good on streams that had lost packets, its process alive.
+//
+// The last output cannot be counted by `-progress`, which tells the first
+// one's bytes. `framecrc` writes a line for each packet instead, with its size.
+// Before FFmpeg 8.0 it refuses pictures of unknown size: without an early key
+// frame the child would end, and the sound with it. Those releases keep the
+// copy first; 7.1.5 was never seen to stop.
+
+/// The libavformat of FFmpeg 8.0, the first whose `framecrc` takes any picture.
+pub const SRT_PACKET_LINES_AVFORMAT: u64 = 62
+
+/// `avformat` is the major version of FFmpeg's libavformat, 0 if not known.
+priv fn srt_packet_lines(avformat: u64) -> bool { avformat >= SRT_PACKET_LINES_AVFORMAT }
+
 /// FFmpeg options that write both to the child's standard error.
-pub fn srt_receive_stats_args() -> Vec<str> {
-    ["-loglevel", "repeat+level+warning", "-progress", "pipe:2", "-stats_period", "0.5", "-y"]
+pub fn srt_receive_stats_args(avformat: u64) -> Vec<str> {
+    if srt_packet_lines(avformat) { ["-loglevel", "repeat+level+warning", "-y"] }
+    else { ["-loglevel", "repeat+level+warning", "-progress", "pipe:2", "-stats_period", "0.5", "-y"] }
 }
 
-/// An unwanted first output, because FFmpeg counts only that one's bytes. It
-/// copies one stream without a container, so no odd timestamp can end it. For
-/// pictures not `data`: that one wants to know their size at once, and without
-/// a key frame while FFmpeg looks at the stream it ends the child, and the
-/// sound with it.
-pub fn srt_receive_count_args(video: bool) -> Vec<str> {
+/// The counting copy where it must be the first output, else nothing. No
+/// container, so no odd timestamp can end it. For pictures not `data`: that one
+/// wants to know their size at once, like `framecrc` before 8.0.
+pub fn srt_count_first_args(video: bool, avformat: u64) -> Vec<str> {
+    if srt_packet_lines(avformat) { return [] }
     ["-map", if video { "0:V:0" } else { "0:a:0" }, "-c", "copy", "-f", if video { "image2pipe" } else { "data" }, "/dev/null"]
+}
+
+/// The counting copy that goes after every other output, else nothing.
+pub fn srt_count_last_args(video: bool, avformat: u64) -> Vec<str> {
+    if !srt_packet_lines(avformat) { return [] }
+    ["-map", if video { "0:V:0" } else { "0:a:0" }, "-c", "copy", "-f", "framecrc", "-flush_packets", "1", "pipe:2"]
+}
+
+priv fn srt_number(text: str) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(text)
+    n
+}
+
+priv fn srt_signed(text: str) -> bool {
+    let t = std.text.trim(text)
+    let digits = if t.starts_with("-") { freemix.types.text_from(t, 1) } else { t.clone() }
+    srt_number(digits).is_some()
+}
+
+/// The size in a line of `framecrc`: `0, dts, pts, duration, size, 0x` and a
+/// checksum. It may stand behind the beginning of a warning, because FFmpeg
+/// writes one of those in several pieces.
+priv fn srt_packet_size(line: str) -> Option<u64> {
+    if !line.contains(", 0x") { return .None }
+    let parts = std.text.split(line, ",")
+    for i in 0..parts.len().saturating_sub(5) {
+        if !parts[i].ends_with("0") || !std.text.trim(parts[i + 5]).starts_with("0x") { continue }
+        if !srt_signed(parts[i + 1]) || !srt_signed(parts[i + 2]) || !srt_signed(parts[i + 3]) { continue }
+        let size = srt_number(std.text.trim(parts[i + 4]))
+        if size.is_some() { return size }
+    }
+    .None
 }
 
 priv const SRT_STATS_LINE: u64 = 512
@@ -26,6 +78,7 @@ priv const SRT_STATS_LINE: u64 = 512
 @derive(Eq, Show)
 pub struct SrtReceiveStats {
     /// Compressed bytes of the picture, or of the sound if only that is taken.
+    /// Of a damaged stream, what arrived: damaged packets too, without what they lost.
     pub media_bytes: u64 = 0
     /// Media packets with a hole in them: loss that SRT did not repair in time.
     pub damaged: u64 = 0
@@ -61,8 +114,13 @@ priv fn SrtReceiveStats.take_line(mut s: SrtReceiveStats) {
         }
         return
     }
-    // The demuxers below say the same in other words; count one of them.
-    if text.contains("[warning] corrupt input packet in stream") { s.damaged = s.damaged.saturating_add(1) }
+    if srt_packet_size(text) is .Some(n) {
+        s.media_bytes = s.media_bytes.saturating_add(n)
+        return
+    }
+    // The demuxers below say the same in other words; count one of them. A
+    // packet's line may have cut off its beginning.
+    if text.contains("[warning] corrupt input packet in stream") || text.starts_with("corrupt input packet in stream") { s.damaged = s.damaged.saturating_add(1) }
 }
 
 /// `tail` is the end of the child's standard error and `dropped` how much of
@@ -92,12 +150,18 @@ pub fn SrtReceiveStats.sample(mut s: SrtReceiveStats, now_ms: u64) {
     s.sampled_bytes = s.media_bytes
 }
 
-/// The log without its warnings and progress, which say nothing of why a
-/// connection ended.
+/// The log without its warnings, progress and packets, which say nothing of why
+/// a connection ended.
 pub fn srt_error_text(log: str) -> str {
     let out = "".clone()
+    // A packet's line cut a warning in two, and the rest of it comes next.
+    let rest = false
     for line in std.text.split(log, "\n") {
-        if !line.contains("[warning]") { out.push("${line}\n") }
+        if srt_packet_size(line).is_some() {
+            if line.contains("[warning]") { rest = true }
+            continue
+        }
+        if rest { rest = false } else if !line.contains("[warning]") { out.push("${line}\n") }
     }
     out
 }

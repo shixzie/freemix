@@ -993,6 +993,8 @@ pub layer Sinks.Live(move config: SinkConfig): Sinks
         state.with { mut t => caps_of(mut t, config, dir)? }
     }
 
+    fn avformat() -> u64 { avformat_of(config.ffmpeg) }
+
     fn collect() { freemix.process.Processes.collect() }
 
     fn take_encoder_jobs() -> Option<EncoderJobs> {

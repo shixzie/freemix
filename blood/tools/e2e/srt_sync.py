@@ -7,6 +7,8 @@ import rtmp_reconnect as rr
 
 JOINS, GOP = int(os.environ.get("SRT_JOINS", "4")), int(os.environ.get("SRT_GOP", "120"))
 CALLS, LISTENS, HOLD = 101, 102, 8.0
+# The default limit: a caller that waits for a distant key frame (SRT_GOP=300) must not be dropped by it.
+LIMIT = 0
 WORD = secrets.token_hex(12)
 FILM = rr.WORK + "/program.mp4"
 relays = []
@@ -22,8 +24,7 @@ class Show:
         project["input_audio_strips"] = [s for s in project["input_audio_strips"] if s["input"]["value"] <= LISTENS]
         for number, mode, port in ((CALLS, "Caller", self.call), (LISTENS, "Listener", self.door)):
             net = next(r for r in project["inputs"] if r["id"]["value"] == number)["kind"]["NetworkStream"]["config"]
-            # timeout_ms=0 is the default limit: a caller that waits for a distant key frame (SRT_GOP=300) must not be dropped by it.
-            net.update(url="srt://127.0.0.1:%d" % port, transport="Auto", mode=mode, passphrase=WORD, reconnect_attempts=1000, reconnect_delay_ms=200, jitter_ms=120, timeout_ms=0)
+            net.update(url="srt://127.0.0.1:%d" % port, transport="Auto", mode=mode, passphrase=WORD, reconnect_attempts=1000, reconnect_delay_ms=200, jitter_ms=120, timeout_ms=LIMIT)
         with open(bundle + "/project.json", "w") as f: json.dump(whole, f)
         self.d = data_daemon.Daemon(rr.p, bundle, "--srt-input", "%d=caller:127.0.0.1:%d" % (CALLS, self.call), "--srt-input", "%d=listener:127.0.0.1:%d" % (LISTENS, self.door),
                                     "--record-program", FILM, "--record-on-start", wait=90)

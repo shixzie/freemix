@@ -1,6 +1,57 @@
 namespace freemix.network
 
-test "srt live: counting the pictures' bytes needs no picture size, which a stream without a key frame does not give" {
-    assert srt_receive_count_args(true) == ["-map", "0:V:0", "-c", "copy", "-f", "image2pipe", "/dev/null"]
-    assert srt_receive_count_args(false) == ["-map", "0:a:0", "-c", "copy", "-f", "data", "/dev/null"]
+test "srt live: before FFmpeg 8.0 the counting copy is the first output, of a kind that needs no picture size" {
+    // 61 is FFmpeg 7.1; 0 is one whose version was not understood.
+    for old in [0u64, 61] {
+        assert srt_count_first_args(true, old) == ["-map", "0:V:0", "-c", "copy", "-f", "image2pipe", "/dev/null"]
+        assert srt_count_first_args(false, old) == ["-map", "0:a:0", "-c", "copy", "-f", "data", "/dev/null"]
+        assert srt_count_last_args(true, old).is_empty() && srt_receive_stats_args(old).contains("-progress")
+    }
+}
+
+test "srt live: since FFmpeg 8.0 the counting copy is the last output and says each packet's size" {
+    for new in [62u64, 63] {
+        assert srt_count_last_args(true, new) == ["-map", "0:V:0", "-c", "copy", "-f", "framecrc", "-flush_packets", "1", "pipe:2"]
+        assert srt_count_last_args(false, new)[1] == "0:a:0"
+        // `-progress` would tell the bytes of the decoded pictures.
+        assert srt_count_first_args(true, new).is_empty() && !srt_receive_stats_args(new).contains("-progress")
+    }
+}
+
+// Lines of FFmpeg 9.1, a picture with its stream's side data and a plain packet.
+priv const SRT_PACKET_A: str = "0,      -6000,          0,     3000,     4099, 0xb56692f6, S=1, MPEGTS Stream ID,        1, 0x00e000e0"
+priv const SRT_PACKET_B: str = "0, -9223372036854775808, 9000,     3000,     1303, 0x48527fbc, F=0x0"
+
+test "srt live: packets are counted by their own lines, also inside a warning that FFmpeg wrote in pieces" {
+    let s = SrtReceiveStats {}
+    let log = std.bytes.of_str("#tb 0: 1/90000\n#dimensions 0: 320x180\n${SRT_PACKET_A}\n[h264 @ 0x1] ${SRT_PACKET_B}\n[warning] data unreachable\n")
+    s.read(log.view_of(), 0)
+    assert s.media_bytes == 4_099 + 1_303 && s.damaged == 0
+    // The report of a damaged packet loses its beginning to another packet, and still counts once.
+    let cut = std.bytes.of_str("[in#0/concat @ 0x1] [warning] ${SRT_PACKET_B}\ncorrupt input packet in stream 0\n[in#0/concat @ 0x1] [warning] corrupt input packet in stream 0\n")
+    s.restart()
+    s.read(cut.view_of(), 0)
+    assert s.media_bytes == 4_099 + 2 * 1_303 && s.damaged == 2
+    // Nothing else with numbers and commas is a packet.
+    for other in ["0, 1, 2, 3, 4, 5", "0, 1, 2, 3, x, 0x1", "0, 1, 2, 0x1", "[mpegts @ 0x2] [warning] Packet corrupt (stream = 0, dts = 1), 0x1.", ", 0x", ""] {
+        assert srt_packet_size(other) is .None
+    }
+}
+
+test "srt live: a packet's line with something else in place of a number counts nothing, and the next one counts" {
+    // Both times, the duration and the size; then nothing, a sign alone, and a size over 64 bits.
+    for bad in ["0, x, 2, 3, 4, 0x1", "0, 1, NOPTS, 3, 4, 0x1", "0, 1, 2, 3.5, 4, 0x1", "0, 1, 2, 3, x, 0x1", "0, 1, 2, 3, -4, 0x1",
+        "0, 1, 2, 3, , 0x1", "0, -, 2, 3, 4, 0x1", "0, 1, 2, 3, 18446744073709551616, 0x1"] {
+        assert srt_packet_size(bad) is .None
+        let s = SrtReceiveStats {}
+        let log = std.bytes.of_str("${bad}\n${SRT_PACKET_A}\n")
+        s.read(log.view_of(), 0)
+        assert s.media_bytes == 4_099 && s.damaged == 0
+    }
+}
+
+test "srt live: neither packets nor the rest of a cut warning decide why a connection ended" {
+    let log = "${SRT_PACKET_A}\n[h264 @ 0x1] [warning] ${SRT_PACKET_B}\n${SRT_PACKET_A}\nhost unreachable, says a warning\n[in#0 @ 0x2] [error] ${SRT_PACKET_B}\nConnection setup failure: connection rejected\n"
+    assert std.text.trim(srt_error_text(log)) == "Connection setup failure: connection rejected"
+    assert srt_live_classify(srt_error_text(log)) == .Rejected
 }
