@@ -372,15 +372,25 @@ priv fn talk_setup(post: u64, show: (u64, u64)) -> DriftSetup {
     drift_setup("talk posts", 48_000, (post, 1), show, (target, target + 4_096), true, (0.0, 0, 0))
 }
 
-/// Pulls that broke off and that were read slower, in the first half hour and
-/// in the second.
-priv fn two_half_hours(mut s: SourceSyncState, d: DriftSetup, place: u64, ppm: i64) -> [(u64, u64); 2] {
+/// An hour of posts: pulls that broke off and that were read slower in each
+/// half, and the most frames ever held above the configured target.
+priv struct PostHour {
+    first: (u64, u64)
+    second: (u64, u64)
+    held: u64
+}
+
+priv fn post_hour(mut s: SourceSyncState, d: DriftSetup, place: u64, ppm: i64) -> PostHour {
     let c = drift_source(place)
-    let _ = coast(mut s, mut c, d, ppm, 1_800, 0)
-    let first = s.telemetry()
-    let _ = coast(mut s, mut c, d, ppm, 1_800, 0)
+    let a = coast(mut s, mut c, d, ppm, 1_800, 0)
+    let half = s.telemetry()
+    let b = coast(mut s, mut c, d, ppm, 1_800, 0)
     let all = s.telemetry()
-    [(first.underruns, first.stretched_pulls), (all.underruns - first.underruns, all.stretched_pulls - first.stretched_pulls)]
+    PostHour {
+        first: (half.underruns, half.stretched_pulls),
+        second: (all.underruns - half.underruns, all.stretched_pulls - half.stretched_pulls),
+        held: std.num.max<u64>(a.steered, b.steered) - d.config.target_fill_frames,
+    }
 }
 
 test "source sync drift: long posts at 59.94 are not read slower for ever" {
@@ -390,9 +400,10 @@ test "source sync drift: long posts at 59.94 are not read slower for ever" {
     for ppm in [-500i64, -200] {
         for place in [360u64, 1_260, 1_440] {
             let s = SourceSyncState.new(d.config, 1)?
-            let half = two_half_hours(mut s, d, place, ppm)
-            assert half[0].0 <= 2 && half[0].1 <= if ppm == -200 { 40u64 } else { 150u64 }
-            assert half[1] == (0, 0)
+            let hour = post_hour(mut s, d, place, ppm)
+            let slower: u64 = if ppm == -200 { 40 } else { 150 }
+            assert hour.first.0 <= 2 && hour.first.1 <= slower
+            assert hour.second.0 == 0 && hour.second.1 == 0
         }
     }
 }
@@ -402,21 +413,27 @@ test "source sync drift: long posts at 60 dry the queue out a few times and neve
         let d = talk_setup(post, (800, 1))
         for place in [0u64, 180, 360, 1_260] {
             let s = SourceSyncState.new(d.config, 1)?
-            let half = two_half_hours(mut s, d, place, -500)
-            assert half[0].0 <= 8 && half[0].1 <= 8
-            assert half[1] == (0, 0)
+            let hour = post_hour(mut s, d, place, -500)
+            assert hour.first.0 <= 8 && hour.first.1 <= 8
+            assert hour.second.0 == 0 && hour.second.1 == 0
         }
     }
 }
 
 test "source sync drift: posts of 60 ms find their room at every show rate, 25 ms at most" {
-    for show in [(800u64, 1u64), (4_004, 5), (960, 1), (1_600, 1), (8_008, 5), (1_920, 1), (2_000, 1)] {
+    // The contract of the talk path: ms held for them, with clocks up to 500
+    // ppm apart and with equal ones. CERTIFICATION.md 5.3 has the table.
+    for (show, apart, equal) in [
+        ((800u64, 1u64), 17u64, 17u64), ((4_004, 5), 17, 17), ((960, 1), 23, 11), ((1_600, 1), 20, 17),
+        ((8_008, 5), 20, 17), ((1_920, 1), 25, 11), ((2_000, 1), 22, 12),
+    ] {
         let d = talk_setup(2_880, show)
-        for ppm in [-500i64, 0, 500] {
+        for ppm in [-500i64, -200, 0, 500] {
             let s = SourceSyncState.new(d.config, 1)?
-            let half = two_half_hours(mut s, d, 360, ppm)
-            assert half[0].0 <= 8 && half[1] == (0, 0)
-            assert s.target_frames() <= d.config.target_fill_frames + 1_200
+            let hour = post_hour(mut s, d, 360, ppm)
+            let most = if ppm == 0 { equal } else { apart }
+            assert hour.first.0 <= 8 && hour.held <= most * 48
+            assert hour.second.0 == 0 && hour.second.1 == 0
         }
     }
 }
