@@ -834,7 +834,8 @@ def slides(d, v):
 def titles(d, v):
     number = v.number("Score")
     texts = lambda: [t.text for t in v.input(number).iter("text")][:2]
-    for function, value, wanted in (("SelectTitlePreset", 2, ["Cy", "8"]), ("PreviousTitlePreset", None, ["Bo", "5"]), ("NextTitlePreset", None, ["Cy", "8"])):
+    # data() has given Bo another score by now.
+    for function, value, wanted in (("SelectTitlePreset", 2, ["Cy", "8"]), ("PreviousTitlePreset", None, ["Bo", "6"]), ("NextTitlePreset", None, ["Cy", "8"])):
         v.do(function, Input=number, **({} if value is None else {"Value": value}))
         until(function, lambda: texts() == wanted)
     v.do("ActiveInput", Input=number)
