@@ -533,6 +533,14 @@ msgctxt "cli.534cbb9c5aa4"
 msgid "live-lan set needs at least one change"
 msgstr "يحتاج live-lan set إلى تغيير واحد على الأقل"
 
+msgctxt "cli.ceb551345cf9"
+msgid "Choose 20 to 300 BPM, up to three decimals. The default meter is 4 beats per bar and 4 bars per phrase."
+msgstr "اختر من 20 إلى 300 BPM، بما لا يزيد على ثلاث منازل عشرية. الميزان الافتراضي هو 4 نبضات في كل مازورة و4 مازورات في كل جملة."
+
+msgctxt "cli.5ca3987f1207"
+msgid "MIDI in follows the device granted with --tempo-midi. MIDI out sends transport and 24 pulses per beat."
+msgstr "يتبع دخل MIDI الجهاز المسموح به عبر --tempo-midi. ويرسل خرج MIDI أوامر التشغيل والإيقاف و24 نبضة لكل ضربة."
+
 msgctxt "cli.46593c2753fa"
 msgid "midi=in follows MIDI timecode from the device of the daemon's --timecode-midi, midi=out sends the show's there, midi=both does both."
 msgstr "يتبع midi=in رمز MIDI الزمني من جهاز --timecode-midi الخاص بالخادم، ويرسل midi=out رمز العرض إليه، ويفعل midi=both الأمرين معًا."
@@ -2101,6 +2109,10 @@ msgctxt "cli.b8863f69e868"
 msgid "All need operator access and a daemon started with --control-surface FILE, where edits are kept."
 msgstr "تحتاج كلها إلى صلاحية المشغّل وخادم بدأ باستخدام --control-surface FILE، وفيه تُحفظ التعديلات."
 
+msgctxt "cli.abefef1f6066"
+msgid "Use operator access and start the daemon with --control-surface FILE. Graphics devices and visual.SCENE.LAYER.KEY.INDEX.MILLIONTHS buttons require admin."
+msgstr "استخدم صلاحية المشغّل وابدأ الخادم باستخدام --control-surface FILE. تتطلب أجهزة graphics وأزرار visual.SCENE.LAYER.KEY.INDEX.MILLIONTHS صلاحية admin."
+
 msgctxt "cli.dc880c44cf49"
 msgid "learn listens while you move one control and prints its name; meanwhile that device moves nothing."
 msgstr "ينصت learn أثناء تحريك عنصر تحكم واحد ويطبع اسمه؛ وفي هذه الأثناء لا يحرك ذلك الجهاز شيئًا."
@@ -2445,9 +2457,17 @@ msgctxt "cli.f13c837f3c69"
 msgid "Status needs viewer access, everything else operator. stop goes out at once, whatever the camera's state,"
 msgstr "تحتاج الحالة إلى صلاحية المشاهد، والباقي إلى المشغّل. يُرسل stop فورًا مهما كانت حالة الكاميرا،"
 
-msgctxt "cli.c3168fe8169a"
-msgid "and succeeds only when the camera confirms that it rests. Repeating it is always safe."
-msgstr "ولا ينجح إلا عندما تؤكد الكاميرا أنها ساكنة. وتكراره آمن دائمًا."
+msgctxt "cli.a5bd6b47813b"
+msgid "and succeeds when the camera confirms that it rests. A USB camera that does not tell its own place cannot:"
+msgstr "وينجح عندما تؤكد الكاميرا أنها ساكنة. أما كاميرا USB التي لا تخبر بموضعها فلا تستطيع ذلك:"
+
+msgctxt "cli.623733360421"
+msgid "there it succeeds once a slow motor has had the time for everything that was sent. That takes about as long"
+msgstr "فينجح معها بعد أن يكون محرك بطيء قد نال الوقت الكافي لكل ما أُرسل. ويستغرق ذلك تقريبًا مدة"
+
+msgctxt "cli.0941e35aab1f"
+msgid "as the move took, 75 s at most. The stop itself is not delayed. Repeating it is always safe."
+msgstr "الحركة نفسها، و75 ثانية على الأكثر. أما الإيقاف نفسه فلا يتأخر. وتكراره آمن دائمًا."
 
 msgctxt "cli.cf6d789ce4d6"
 msgid "Other commands apply only if the camera has not stopped or changed since the status read just before."
@@ -2468,6 +2488,10 @@ msgstr "التحكم عن بعد في خادم يعمل (عنوان --control-li
 msgctxt "cli.7c408cd0f9d5"
 msgid "Input edits need graphics or admin. Import takes up to 64 bundle URIs. Use - for automatic names."
 msgstr "تحتاج تعديلات المدخلات إلى graphics أو admin. يقبل الاستيراد حتى 64 من عناوين الحزم. استخدم - للأسماء التلقائية."
+
+msgctxt "cli.727148c1cb2c"
+msgid "Shortcut edits need graphics or admin. Use --as-admin and an admin token to run a shortcut marked needs=edit."
+msgstr "تحتاج تعديلات الاختصارات إلى graphics أو admin. استخدم --as-admin ورمز admin لتشغيل اختصار يحمل العلامة needs=edit."
 
 msgctxt "cli.efb2b2ae5644"
 msgid "Shortcut edits need graphics or admin. A run needs operator, plus the rights of everything it does."
@@ -3024,6 +3048,10 @@ msgstr "تأتي الموسيقى من --replay-music-dir في الخادم وت
 msgctxt "cli.07d2dc004230"
 msgid "duck the percent of it that is left while a clip's own sound plays. Defaults are 80 and 25."
 msgstr "وduck النسبة التي تبقى منه أثناء صوت المقطع نفسه. الافتراضي 80 و25."
+
+msgctxt "cli.9f36bb1f8597"
+msgid "preserve event order, main angles and speeds"
+msgstr "يحافظ على ترتيب الأحداث والزوايا الرئيسية والسرعات"
 
 msgctxt "cli.d94147178f78"
 msgid "Take back the last change of reels, tags, marks, bins or event names, or a deletion."

@@ -144,7 +144,7 @@ priv fn camera_paint(mut b: CameraWindow, s: DeckSession, focused: bool) needs {
         b.slots.titles = []
     }
     if camera_row(s, input) is .Some(c) {
-        ready = ready && c.state == .Ready && !c.held && c.resting
+        ready = ready && c.state == .Ready && !c.held && c.idle()
         settled = c.settled == .Some(true) && c.position.is_some()
         status = camera_status_title(s, c)
         camera_slots(mut b.slots, c.presets)
