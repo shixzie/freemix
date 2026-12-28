@@ -19,13 +19,76 @@ pub struct SourceTimecode {
     pub fps_den: u64
 }
 
-/// Consecutive camera labels on consecutive session offsets. Every tick
-/// in the run was observed, even across midnight. End is exclusive.
+/// A stretch of the camera's labels that go on at its own rate, even across
+/// midnight. `timecode` is the label at `start`, and `end` is exclusive.
+///
+/// In each session frame the camera moves on by its rate over the session's:
+/// by one label where they are equal, by two for 50 in 25. A camera of 25 in
+/// 50 holds each picture for two frames, and both have its label. Where the
+/// rates do not divide, the odd step comes as late as it can: `label_pace`.
 @derive(Eq, Show, std.Json)
 pub struct SourceTimecodeRun {
     pub start: u64
     pub end: u64
     pub timecode: SourceTimecode
+}
+
+/// `num` labels in `den` session frames, in lowest terms. The label `offset`
+/// frames into a run is `(offset * num + phase) / den` after its first.
+@derive(Copy)
+priv struct LabelPace { num: u64, den: u64, phase: u64 }
+
+priv fn common_divisor(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    x
+}
+
+/// `.None` for rates that no show or camera has; their labels are not kept.
+priv fn label_pace(rate: freemix.types.FrameRate, fps_num: u64, fps_den: u64) -> Option<LabelPace> {
+    if !source_rate(rate, false) || tc_rate(fps_num, fps_den).is_none() { return .None }
+    let num = rate.num * fps_den
+    let den = fps_num * rate.den
+    let shared = common_divisor(num, den)
+    num /= shared
+    den /= shared
+    // Keeps every product of the two inside 64 bits.
+    if num > 0x7FFF_FFFF || den > 0x7FFF_FFFF { return .None }
+    // A slower camera's run begins with a new picture that stays for the
+    // shorter of its two possible times. A faster one's begins with the usual step.
+    let phase = if num < den { num - 1 } else if num % den * 2 <= den { 0 } else { den - 1 }
+    .Some(LabelPace { num, den, phase })
+}
+
+/// How many labels the camera moves on in `offset` frames, short of whole days of `day` labels.
+priv fn LabelPace.passed(p: LabelPace, offset: u64, day: u64) -> u64 {
+    offset / p.den % day * p.num + (offset % p.den * p.num + p.phase) / p.den
+}
+
+/// Whether the picture of the frame before is still there.
+priv fn LabelPace.holds(p: LabelPace, offset: u64) -> bool {
+    offset > 0 && p.num < p.den && (offset % p.den * p.num + p.phase) % p.den >= p.num
+}
+
+/// For how many of `count` frames a run that begins `from` frames into another goes on like it.
+priv fn LabelPace.agrees(p: LabelPace, from: u64, count: u64) -> u64 {
+    let theirs = (from % p.den * p.num + p.phase) % p.den
+    if theirs == p.phase { return count }
+    let own = p.phase
+    // Both repeat after `den` frames.
+    for n in 1..std.num.min<u64>(count, p.den) {
+        theirs += p.num
+        own += p.num
+        if theirs / p.den != own / p.den { return n }
+        theirs %= p.den
+        own %= p.den
+    }
+    count
 }
 
 priv fn source_rate(rate: freemix.types.FrameRate, drop: bool) -> bool {
@@ -39,45 +102,73 @@ pub fn CaptureMark.source_timecode(mark: CaptureMark) -> Option<SourceTimecode> 
 }
 
 /// Advance within a run, respecting the device's own label convention.
-priv fn source_at(code: SourceTimecode, offset: u64) -> Option<CaptureMark> {
+priv fn source_at(code: SourceTimecode, offset: u64, fps_num: u64, fps_den: u64) -> Option<CaptureMark> {
     let rate = freemix.types.FrameRate { num: code.fps_num, den: code.fps_den }
     let drop = code.label.contains(";")
     if !source_rate(rate, drop) { return .None }
     let first = label_number(code.label, rate, drop) ?? return .None
+    let pace = label_pace(rate, fps_num, fps_den) ?? return .None
     let day = label_day(rate, drop)
-    let label = freemix.types.Timecode.from_frames((first + offset % day) % day, rate, drop) catch { _ => return .None }
+    let label = freemix.types.Timecode.from_frames((first + pace.passed(offset, day)) % day, rate, drop) catch { _ => return .None }
     .Some(CaptureMark { rate, label })
 }
 
-/// Look up one documented picture without extending a label across a gap.
-pub fn SourceTimecodeRun.mark_at(run: SourceTimecodeRun, offset: u64) -> Option<CaptureMark> {
+/// The camera's label in a session frame, without extending one across a gap.
+/// The rate is the session's, `fps_num` over `fps_den` in its manifest.
+pub fn SourceTimecodeRun.mark_at(run: SourceTimecodeRun, offset: u64, fps_num: u64, fps_den: u64) -> Option<CaptureMark> {
     if offset < run.start || offset >= run.end { return .None }
-    source_at(run.timecode, offset - run.start)
+    source_at(run.timecode, offset - run.start, fps_num, fps_den)
 }
 
-/// Bound even a source that jumps every frame. A missing run makes no claim.
-priv fn note_source_label(mut runs: Vec<SourceTimecodeRun>, at: u64, mark: CaptureMark, mut total: u64) {
+/// Whether the camera, slower than the session, still shows the picture of the
+/// frame before. No new one is due, so a frame without a label is no gap.
+priv fn SourceTimecodeRun.holds(run: SourceTimecodeRun, offset: u64, fps_num: u64, fps_den: u64) -> bool {
+    let rate = freemix.types.FrameRate { num: run.timecode.fps_num, den: run.timecode.fps_den }
+    if label_pace(rate, fps_num, fps_den) is .Some(pace) { pace.holds(offset - run.start) } else { false }
+}
+
+/// Take one frame's label, or none. The log bounds even a source that jumps
+/// every frame: answers whether the label had to be left out for that.
+priv fn note_source_label(mut runs: Vec<SourceTimecodeRun>, at: u64, capture: Option<CaptureMark>, mut total: u64, fps_num: u64, fps_den: u64)
+    -> bool {
     let n = runs.len()
-    if n > 0 && runs[n - 1].end == at && source_at(runs[n - 1].timecode, at - runs[n - 1].start) == .Some(mark) {
+    let goes_on = n > 0 && runs[n - 1].end == at
+    let .Some(mark) = capture else {
+        if goes_on && runs[n - 1].holds(at, fps_num, fps_den) { runs[n - 1].end += 1 }
+        return false
+    }
+    if goes_on && source_at(runs[n - 1].timecode, at - runs[n - 1].start, fps_num, fps_den) == .Some(mark) {
         runs[n - 1].end += 1
-        return
+        return false
     }
-    if n >= MAX_SESSION_GAPS || total >= 8 * MAX_SESSION_GAPS { return }
-    if mark.source_timecode() is .Some(timecode) {
-        runs.push(SourceTimecodeRun { start: at, end: at + 1, timecode })
-        total += 1
-    }
+    let .Some(timecode) = mark.source_timecode() else { return false }
+    if label_pace(mark.rate, fps_num, fps_den).is_none() { return false }
+    if n >= MAX_SESSION_GAPS || total >= 8 * MAX_SESSION_GAPS { return true }
+    runs.push(SourceTimecodeRun { start: at, end: at + 1, timecode })
+    total += 1
+    false
 }
 
-priv fn add_source_part(mut out: Vec<SourceTimecodeRun>, run: SourceTimecodeRun, start: u64, end: u64) {
-    if end <= start { return }
-    let .Some(mark) = run.mark_at(start) else { return }
-    if mark.source_timecode() is .Some(timecode) { out.push(SourceTimecodeRun { start, end, timecode }) }
+/// A cut can fall into a held picture or just before an odd step. A run that
+/// begins there goes on differently, so the part becomes several.
+priv fn add_source_part(mut out: Vec<SourceTimecodeRun>, run: SourceTimecodeRun, start: u64, end: u64, fps_num: u64, fps_den: u64) {
+    let rate = freemix.types.FrameRate { num: run.timecode.fps_num, den: run.timecode.fps_den }
+    let .Some(pace) = label_pace(rate, fps_num, fps_den) else { return }
+    let at = start
+    while at < end && out.len() <= 2 * MAX_SESSION_GAPS {
+        let .Some(mark) = run.mark_at(at, fps_num, fps_den) else { return }
+        let .Some(timecode) = mark.source_timecode() else { return }
+        let stop = at + pace.agrees(at - run.start, end - at)
+        out.push(SourceTimecodeRun { start: at, end: stop, timecode })
+        at = stop
+    }
 }
 
 /// Intersect observed runs with the file and discard any pictures the disk lost.
-/// The recorder supplies both runs and recording gaps in order.
-priv fn source_parts(runs: [SourceTimecodeRun], from: u64, to: u64, gaps: [SessionGap]) -> Vec<SourceTimecodeRun> {
+/// The recorder supplies both runs and recording gaps in order. The second
+/// answer is where the list ends if the file has more runs than it may list.
+priv fn source_parts(runs: [SourceTimecodeRun], from: u64, to: u64, gaps: [SessionGap], fps_num: u64, fps_den: u64)
+    -> (Vec<SourceTimecodeRun>, Option<u64>) {
     let out: Vec<SourceTimecodeRun> = []
     let i = 0u64
     for run in runs {
@@ -89,12 +180,17 @@ priv fn source_parts(runs: [SourceTimecodeRun], from: u64, to: u64, gaps: [Sessi
             let g = gaps[i]
             if g.kind != .RecordingGap || g.end <= at { i += 1; continue }
             if g.start >= end { break }
-            add_source_part(mut out, run, at, g.start)
+            add_source_part(mut out, run, at, g.start, fps_num, fps_den)
             at = g.end
         }
-        add_source_part(mut out, run, at, end)
+        add_source_part(mut out, run, at, end, fps_num, fps_den)
+        if out.len() > 2 * MAX_SESSION_GAPS {
+            let full = out[2 * MAX_SESSION_GAPS].start
+            out.truncate(2 * MAX_SESSION_GAPS)
+            return (move out, .Some(full))
+        }
     }
-    move out
+    (move out, .None)
 }
 
 priv fn crosses_picture_gap(runs: [SourceTimecodeRun], gaps: [SessionGap], kind: SessionGapKind) -> bool {
@@ -107,15 +203,19 @@ priv fn crosses_picture_gap(runs: [SourceTimecodeRun], gaps: [SessionGap], kind:
     false
 }
 
-priv fn check_source_runs(f: SessionFile) fails { SessionManifestError } {
-    if f.source_timecodes.is_empty() { return }
+priv fn check_source_runs(f: SessionFile, fps_num: u64, fps_den: u64) fails { SessionManifestError } {
+    if f.source_timecodes.is_empty() && f.source_timecodes_known_to.is_none() { return }
     if !(f.role is .Iso { .. }) || f.source_timecodes.len() > 2 * MAX_SESSION_GAPS { wrong("unexpected camera labels")? }
     let .Some(start) = f.start else { return wrong("camera labels without a start")? }
     let .Some(frames) = f.frames else { return wrong("camera labels without recorded frames")? }
     let limit = std.num.min<u64>(f.gaps_known_to, f.end ?? f.gaps_known_to)
+    if f.source_timecodes_known_to is .Some(known) {
+        if known < start || known > limit { wrong("camera labels known outside the file")? }
+        limit = known
+    }
     let next = start
     for run in f.source_timecodes {
-        if run.start < next || run.start >= run.end || run.end > limit || source_at(run.timecode, 0).is_none() {
+        if run.start < next || run.start >= run.end || run.end > limit || source_at(run.timecode, 0, fps_num, fps_den).is_none() {
             wrong("invalid camera label run")?
         }
         next = run.end

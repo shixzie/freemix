@@ -5490,7 +5490,17 @@ implementation). Each part adds its sentence here when it lands.
   with `label`, `fps_num` and `fps_den`, and ISO session files can list
   `source_timecodes` with the same `timecode` for the first of consecutive
   camera labels from session offset `start` to `end` exclusive, preserving
-  the shared recording and EDL clock.
+  the shared recording and EDL clock. Within a run the label moves on at the
+  camera's rate: `floor((n * N + P) / D)` labels after the first at offset
+  `start + n`, where `N/D` is `fps_num/fps_den` of the run divided by that of
+  the session, in lowest terms. `P` is `N - 1` for a camera slower than the
+  session, otherwise 0 if the remainder of `N/D` is at most half of `D` and
+  `D - 1` if it is more. So equal rates advance by one label, 50 in 25 by two,
+  and a camera of 25 in 50 has each label for two offsets.
+  `source_timecodes_known_to` beside the list is the offset from which labels
+  may be missing in it, because the list was full or the file is not confirmed
+  so far. Without it every label up to the file's end and `gaps_known_to` is
+  listed.
 - A running bridge reports `device_ports[].device.reference` as `unknown`
   after three seconds without device status, even if pictures continue.
   For an external reference, missing or expired status or an explicit

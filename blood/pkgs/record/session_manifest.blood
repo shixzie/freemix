@@ -120,6 +120,10 @@ pub struct SessionFile {
     pub gaps_known_to: u64
     /// ISO only. Offsets outside the observed runs have no known camera label.
     @std.Json(omit_empty: true) pub source_timecodes: Vec<SourceTimecodeRun> = []
+    /// Set when the file goes on after the last camera label that could be
+    /// listed: later frames may have had more. Without it every label is listed
+    /// that came before the file's end and before `gaps_known_to`.
+    @std.Json(omit_empty: true) pub source_timecodes_known_to: Option<u64> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -294,7 +298,7 @@ pub fn check_session(m: SessionManifest) fails { SessionManifestError } {
             if g.kind == .Restarted { if f.start != .Some(g.end) { wrong("a restart is not before its file")? } }
             else if g.start < start { wrong("a gap is outside its file")? }
         }
-        check_source_runs(f)?
+        check_source_runs(f, m.fps_num, m.fps_den)?
         if f.end is .Some(end) {
             if end < start { wrong("a file ends before it starts")? }
             if f.frames is .Some(n) && f.gaps_known_to >= end && n + session_missing(f.gaps, start, end) != end - start {

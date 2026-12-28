@@ -32,6 +32,8 @@ priv struct SessionTake {
     frames: u64 = 0
     gaps: Vec<SessionGap> = []
     labels: Vec<SourceTimecodeRun> = []
+    /// Offset of the first camera label that no longer fitted.
+    labels_full: Option<u64> = .None
     /// What the disk was too slow for: places on the recording's own time line, and frames.
     holes: Vec<(u64, u64)> = []
     /// Not in the manifest before its file is there.
@@ -205,8 +207,9 @@ pub fn SessionLog.note(mut log: SessionLog, take: u64, frame: u64, lost: bool, s
     }
     if lost { note_gap(mut log.takes[take], .SourceLost, at, at + 1) }
     if silent { note_gap(mut log.takes[take], .SoundLost, at, at + 1) }
-    if !lost && capture is .Some(mark) && log.takes[take].opening.role is .Iso { .. } {
-        note_source_label(mut log.takes[take].labels, at, mark, mut log.label_runs)
+    if !lost && log.takes[take].labels_full.is_none() && log.takes[take].opening.role is .Iso { .. } &&
+        note_source_label(mut log.takes[take].labels, at, capture, mut log.label_runs, log.fps_num, log.fps_den) {
+        log.takes[take].labels_full = .Some(at)
     }
     log.takes[take].next = at + 1
     log.takes[take].frames += 1
@@ -320,6 +323,8 @@ priv struct TakeFacts {
     start: u64
     gaps: Vec<SessionGap>
     labels: Vec<SourceTimecodeRun> = []
+    /// Set when camera labels from this offset on may be missing in `labels`.
+    labels_full: Option<u64> = .None
     /// Every gap before this offset is in `gaps`.
     known: u64
     /// Frames the file has before `known`.
@@ -329,12 +334,18 @@ priv struct TakeFacts {
 
 /// Even a still-growing piece may have a confirmed prefix. Never label an
 /// unconfirmed tail, a piece whose placement is unknown, or a missing frame.
-priv fn piece_labels(facts: TakeFacts, start: Option<u64>, begin: u64, frames: Option<u64>) -> Vec<SourceTimecodeRun> {
-    if facts.labels.is_empty() || begin >= facts.counted { return [] }
-    let .Some(at) = start else { return [] }
-    let .Some(n) = frames else { return [] }
+/// The second answer is where the labels end if they do so before `limit`, the
+/// end of what is known about the piece.
+priv fn piece_labels(facts: TakeFacts, start: Option<u64>, begin: u64, frames: Option<u64>, limit: u64, num: u64, den: u64)
+    -> (Vec<SourceTimecodeRun>, Option<u64>) {
+    if (facts.labels.is_empty() && facts.labels_full.is_none()) || begin >= facts.counted { return ([], .None) }
+    let .Some(at) = start else { return ([], .None) }
+    let .Some(n) = frames else { return ([], .None) }
     let end = end_of(facts.start, facts.gaps, std.num.min<u64>(begin.saturating_add(n), facts.counted))
-    source_parts(facts.labels, at, std.num.min<u64>(end, facts.known), facts.gaps)
+    let to = std.num.min<u64>(end, std.num.min<u64>(facts.known, facts.labels_full ?? facts.known))
+    let (runs, full) = source_parts(facts.labels, at, to, facts.gaps, num, den)
+    let known = std.num.max<u64>(at, full ?? to)
+    (move runs, if known < limit { .Some(known) } else { .None })
 }
 
 /// One entry per piece. `state` is for the take as a whole; its earlier
@@ -365,6 +376,7 @@ priv fn take_files(facts: TakeFacts, pieces: [SessionPiece], state: SessionFileS
         let last = i + 1 == pieces.len()
         let wav: Option<str> = .None
         if piece.wav is .Some(path) { wav = .Some(relative_path(root, path)) }
+        let (labels, labels_end) = piece_labels(facts, start, begin, piece.frames, known, num, den)
         out.push(SessionFile {
             take: facts.number, part: i + 1, role: facts.opening.role.clone(), file: relative_path(root, piece.path), wav,
             reel: facts.reel.clone(), state: if last { state } else { .Complete },
@@ -375,7 +387,7 @@ priv fn take_files(facts: TakeFacts, pieces: [SessionPiece], state: SessionFileS
             size: piece.size, sha256: piece.sha256.clone(),
             gaps: gaps_within(facts.gaps, start ?? facts.known, end ?? facts.known, i == 0),
             gaps_known_to: std.num.max<u64>(known, start ?? known),
-            source_timecodes: piece_labels(facts, start, begin, piece.frames),
+            source_timecodes: move labels, source_timecodes_known_to: labels_end,
         })
     }
     out
@@ -401,6 +413,7 @@ pub fn SessionLog.manifest(log: SessionLog, root: str, finished: bool) -> Sessio
             counted: if t.full_at is .Some(full) { full - t.start - session_missing(t.gaps, t.start, full) } else { t.frames },
             reason: t.reason.clone(),
             labels: if t.holes.len() > MAX_SESSION_GAPS { [] } else { t.labels.clone() },
+            labels_full: if t.holes.len() > MAX_SESSION_GAPS && !t.labels.is_empty() { .Some(t.start) } else { t.labels_full },
         }
         let state: SessionFileState = if !t.settled { .Recording } else if t.complete { .Complete } else { .Incomplete }
         for f in take_files(facts, pieces, state, log.number, log.fps_num, log.fps_den, root) { files.push(f.clone()) }
@@ -442,12 +455,14 @@ pub fn repair_session(m: SessionManifest, found: [SessionTakeFound], root: str) 
         let head = m.files[i]
         let gaps: Vec<SessionGap> = []
         let labels: Vec<SourceTimecodeRun> = []
+        let labels_full: Option<u64> = .None
         let start = head.start ?? 0
         let known = start
         let last = i
         while last < m.files.len() && m.files[last].take == head.take {
             for g in m.files[last].gaps { gaps.push(g) }
             for run in m.files[last].source_timecodes { labels.push(run.clone()) }
+            if m.files[last].source_timecodes_known_to is .Some(end) { labels_full = .Some(std.num.min<u64>(end, labels_full ?? end)) }
             known = std.num.max<u64>(known, m.files[last].gaps_known_to)
             last += 1
         }
@@ -456,12 +471,13 @@ pub fn repair_session(m: SessionManifest, found: [SessionTakeFound], root: str) 
         let open = m.files[i..last].any { f => f.state == .Recording }
         if open && disk is .Some(have) {
             gaps = with_holes(start, gaps, have.holes)
+            if have.holes.len() > MAX_SESSION_GAPS && !labels.is_empty() { labels_full = .Some(start) }
             let facts = TakeFacts {
                 number: head.take, reel: head.reel.clone(), start, known,
                 opening: SessionOpening { role: head.role.clone(), path: "", video: head.video.clone(), audio: head.audio.clone() },
                 counted: known - start - session_missing(gaps, start, known), gaps: gaps.clone(),
                 reason: or_interrupted(m.files[last - 1].reason),
-                labels: if have.holes.len() > MAX_SESSION_GAPS { [] } else { move labels },
+                labels: if have.holes.len() > MAX_SESSION_GAPS { [] } else { move labels }, labels_full,
             }
             // An encoder that was stopped early also finalizes its file, but without every frame.
             let stored = 0u64
