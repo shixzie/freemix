@@ -167,7 +167,7 @@ priv fn build_designer_pane(win: Ref, root: Ref, picks: Ref) -> DesignerPane
             buttons.push((DS_CENTER, center))
             buttons.push((DS_FULL, full))
             sheet.views.push(reference.view)
-            for item in [(DS_ABSOLUTE, "Absolute", 16.0), (DS_FIT_SCENE, "Fit scene", 176.0), (DS_FILL_SCENE, "Fill canvas", 336.0)] {
+            for item in [(DS_ABSOLUTE, "Absolute", 16.0f64), (DS_FIT_SCENE, "Fit scene", 176.0), (DS_FILL_SCENE, "Fill canvas", 336.0)] {
                 let button = push_button(root, picks, item.1, item.0, spot(item.2, 540.0, 156.0, 28.0))
                 sheet.views.push(button)
                 buttons.push((item.0, button))

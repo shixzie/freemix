@@ -40,6 +40,15 @@ priv layer PageAuthority: freemix.ingress.Authority needs { freemix.ingress.Auth
         // statistics for a command whose outcome is still unknown.
         freemix.ingress.Authority.linger(caller, cmd)?
     }
+    fn outcome(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, last: bool)
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        freemix.ingress.Authority.outcome(caller, cmd, last)?
+    }
+    fn takes(count: u64) -> bool { freemix.ingress.Authority.takes(count) }
+    fn follow(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, after: str)
+        -> Option<freemix.protocol.CommandResult> fails { freemix.ingress.AuthorityError } {
+        freemix.ingress.Authority.follow(caller, cmd, after)?
+    }
     fn waiting() -> Option<freemix.ingress.ShowMark> { freemix.ingress.Authority.waiting() }
     fn settled(mark: freemix.ingress.ShowMark, hold: bool) -> bool {
         freemix.ingress.Authority.settled(mark, hold) || (hold && page_caught_up(mark))

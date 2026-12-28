@@ -4,6 +4,7 @@ namespace freemix.studio_admin
 // the shared Studio reducer from the daemon's records and sends one command at
 // a time. It never repeats a command whose outcome is unknown.
 
+/// The daemon answers a console key sooner than this: `freemix.session_io.KEY_ANSWER_MS`.
 priv const ANSWER_MS: u64 = 5_000
 // A granted clip can be several GiB. Keep answering heartbeats while the
 // worker copies it. Losing contact still trips the ordinary silence timer.
@@ -84,6 +85,7 @@ pub struct OutputSession {
     role: str = ""
     note: str = ""
     tone: OutputTone = .Quiet
+    warned: str = ""
     link: str = ""
     denied: bool = false
     nonce: str
@@ -354,7 +356,11 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
 priv fn say(mut s: OutputSession, tone: OutputTone, text: str) {
     s.tone = tone
     s.note = text.clone()
+    if tone is .Warn | .Bad { s.warned = text.clone() }
 }
+
+/// The last thing that went wrong, also when something else was said since. Empty: nothing did.
+pub fn OutputSession.last_warning(s: OutputSession) -> str { s.warned.clone() }
 
 priv fn deliver(mut s: OutputSession, line: str) -> bool needs { freemix.client.ClientTransport } {
     let ok = (try freemix.client.ClientTransport.send_line(line)).is_ok()
@@ -773,7 +779,8 @@ priv fn receipt(mut s: OutputSession, result: freemix.protocol.CommandResult) {
             let why = if code == "revision_conflict" { "the show changed; check it and try again" }
                 else if sent.title { title_refusal_text(issue) } else { message.clone() }
             // A drag that is overtaken is retried by its page.
-            if !sent.quiet || code != "revision_conflict" { say(mut s, .Warn, "${label}: refused, ${why}") }
+            let words = if code == "outcome_unknown" { "${label} UNCONFIRMED: ${why}. Check the state before repeating it." } else { "${label}: refused, ${why}" }
+            if !sent.quiet || code != "revision_conflict" { say(mut s, .Warn, words) }
             file_receipt(mut s, sent.tag, if code == "revision_conflict" { .Stale } else { .Refused { issue, reason: why } })
         }
     }

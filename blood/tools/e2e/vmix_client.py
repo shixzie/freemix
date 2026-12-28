@@ -15,6 +15,7 @@ import xml.etree.ElementTree as ET
 HTTP, TCP, NAMES = 0, 0, []
 CUTS = 240
 HELLO = b"VERSION OK 29.0.0.1\r\n"
+DONE = b"FUNCTION OK Completed\r\n"
 # What a vMix 29.0.0.47 sends, in its order.
 TOP = ["version", "edition", "preset", "inputs", "outputs", "overlays", "preview", "active", "fadeToBlack", "transitions", "recording", "external",
        "streaming", "playList", "multiCorder", "fullscreen", "mix", "audio", "dynamic"]
@@ -105,6 +106,16 @@ class Line:
             if seen[-1] == wanted:
                 return seen
         check(False, "a line that should come", seen[-5:], wanted)
+
+    def told(self, text, wanted, seconds=3):
+        """A function that a subscriber asks for: `wanted` is its last subscription line. No order is promised between that line and the answer."""
+        self.say(text)
+        seen = self.until(wanted, seconds)
+        arrived = time.perf_counter()
+        if DONE not in seen:
+            seen += self.until(DONE, seconds)
+        check(seen.count(DONE) == 1 and seen.count(wanted) == 1, "one answer and one line", text, seen)
+        return [line for line in seen if line != DONE], arrived
 
 
 def document():
@@ -218,36 +229,42 @@ def functions():
 
 def follow(deck, watchers, cuts, before, after):
     """Cuts from `deck`, to and fro between the two tallies. Every subscriber gets
-    every change once; `deck` may be one of them. Milliseconds until the first
-    of them had it, and until all had."""
+    every change once; `deck` may be one of them, and then gets its answer once as
+    well, before the tally or after it. Milliseconds until the first of them had
+    the tally, and until all had."""
     poll = selectors.DefaultSelector()
     for watcher in watchers:
         poll.register(watcher.sock, selectors.EVENT_READ, watcher)
-    first, last, done = [], [], b"FUNCTION OK Completed\r\n"
+    first, last = [], []
     for n in range(cuts):
         # Off the beat of the server.
         time.sleep(0.004 + n % 7 * 0.0013)
         tally = after if n % 2 == 0 else before
-        waiting, start = set(watchers), time.perf_counter()
+        owed, start, reached = {watcher: [tally] for watcher in watchers}, time.perf_counter(), 0.0
+        if deck in owed:
+            owed[deck].append(DONE)
         deck.say("FUNCTION Cut")
-        while waiting:
+        while owed:
             ready = poll.select(5)
-            check(ready, f"tally after cut {n + 1}", len(waiting))
+            check(ready, f"tally or answer after cut {n + 1}", list(owed.values()))
             now = time.perf_counter()
             for key, _ in ready:
                 got = key.data.sock.recv(4096)
                 check(got, f"a connection closed at cut {n + 1}")
                 key.data.held += got
-                wanted = done + tally if key.data is deck else tally
-                if len(key.data.held) >= len(wanted):
-                    key.data.expect(wanted)
-                    waiting.discard(key.data)
-                    if key.data is watchers[0]:
-                        first.append((now - start) * 1000)
-            if not waiting:
-                last.append((now - start) * 1000)
+                while b"\r\n" in key.data.held:
+                    line = key.data.line()
+                    check(line in owed.get(key.data, ()), f"a line after cut {n + 1}", line, owed.get(key.data))
+                    owed[key.data].remove(line)
+                    if not owed[key.data]:
+                        del owed[key.data]
+                    if line == tally:
+                        reached = now
+                        if key.data is watchers[0]:
+                            first.append((now - start) * 1000)
+        last.append((reached - start) * 1000)
         if deck not in watchers:
-            deck.expect(done)
+            deck.expect(DONE)
     for watcher in watchers:
         watcher.silent(0.01)
     return first, last
@@ -305,12 +322,11 @@ def fade():
     line = Line()
     line.ask("SUBSCRIBE TALLY", b"SUBSCRIBE OK TALLY Subscribed\r\nTALLY OK 12000000000\r\n")
     began = time.perf_counter()
-    line.ask("FUNCTION Fade Duration=500", b"FUNCTION OK Completed\r\n")
-    seen = line.until(b"TALLY OK 21000000000\r\n")
-    took = (time.perf_counter() - began) * 1000
+    seen, arrived = line.told("FUNCTION Fade Duration=500", b"TALLY OK 21000000000\r\n")
+    took = (arrived - began) * 1000
     check(seen[0] == b"TALLY OK 11000000000\r\n" and 400 < took < 700, "tally through a fade", seen, took)
-    line.ask("FUNCTION Cut", b"FUNCTION OK Completed\r\n")
-    line.expect(b"TALLY OK 12000000000\r\n")
+    seen, _ = line.told("FUNCTION Cut", b"TALLY OK 12000000000\r\n")
+    check(len(seen) == 1, "tally after a cut", seen)
     print(f"PASS fade: both cameras on air during a 500 ms fade, one after {took:.0f} ms")
 
 

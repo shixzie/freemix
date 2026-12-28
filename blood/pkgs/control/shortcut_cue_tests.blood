@@ -149,7 +149,7 @@ test "visual cue: direct and nested buttons require edit rights, including contr
     sq_add(mut show, sq_steps([action.clone()]))
     sq_add(mut show, sq_go(1))
     for id in [1u64, 2] { assert sq_needs(show, id) == [.Transition, .EditProject] }
-    assert cue_edit_saved_step(cue_edit_wire_step(action)) == .Ok(action)
-    assert shortcut_saved_step(.Visual { control: p.clone() }) == .Ok(action)
+    assert cue_edit_saved_step(cue_edit_wire_step(action)) == .Ok(action.clone())
+    assert shortcut_saved_step(.Visual { control: p.clone() }) == .Ok(action.clone())
     assert shortcut_public_step(action) == .Visual
 }

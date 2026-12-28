@@ -47,6 +47,7 @@ pub struct LightingReceiver {
     priv art_ms: u64 = 0
     priv now_ms: u64 = 0
     priv selected: Option<Vec<u8>> = .None
+    priv left: bool = false
     priv watches: Vec<LightingWatch>
 }
 
@@ -76,6 +77,7 @@ pub fn LightingReceiver.new(protocol: LightingProtocol, universe: u64, channels:
 
 priv fn select_lighting(mut r: LightingReceiver, source: Option<Vec<u8>>) {
     if r.selected == source { return }
+    if r.selected.is_some() { r.left = true }
     r.selected = source.clone()
     for watch in mut r.watches {
         watch.previous = .None
@@ -163,6 +165,14 @@ pub fn LightingReceiver.poll(mut r: LightingReceiver, now_ms: u64) -> Vec<Lighti
         }
     }
     move out
+}
+
+/// Whether the source was lost or another took over since the last call. Nobody
+/// stands behind what the old one changed any more.
+pub fn LightingReceiver.source_left(mut r: LightingReceiver) -> bool {
+    let left = r.left
+    r.left = false
+    left
 }
 
 /// A blackout interlock needs a sampled low level. A missing, unlearned
