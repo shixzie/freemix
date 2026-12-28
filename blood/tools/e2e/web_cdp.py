@@ -8,8 +8,6 @@ import chromium_start
 WORK = os.environ["FM_WORK"]
 BIN = os.environ["FM_BIN"]
 CHECKS = [0]
-# Requests of web_daemon.py sent once more, because the project's disk was slow.
-AGAIN = [0]
 
 
 class Failed(Exception):
@@ -44,6 +42,7 @@ def free_port():
 
 
 MADE = []
+AGAIN = [0]    # requests of web_daemon.py sent once more, because the project's disk was slow
 MORE = []      # further options for the server, the same for the probe and the daemon
 
 
@@ -368,9 +367,18 @@ class Page:
         check(name + ": every request goes to this server", not away and self.requests, away[:3] if away else "%d requests" % len(self.requests))
 
 
+def counted(run):
+    """`run`, whose last words also say how many requests to a daemon had to be repeated."""
+    def told(browser, held):
+        line = run(browser, held)
+        daemon = AGAIN[0] or os.environ.get("FM_WEB_SERVER", "probe") != "probe"
+        return "%s, %d requests repeated after a 503" % (line, AGAIN[0]) if daemon else line
+    return told
+
+
 def story(run):
     """Runs one script's story and prints its verdict."""
-    held = []
+    held, run = [], counted(run)
     try:
         made = None
         if os.environ.get("FM_WEB_SERVER") == "daemon-tls":
@@ -399,8 +407,7 @@ def story(run):
         held.append(browser.close)
         print("browser %s" % browser.version, flush=True)
         line = run(browser, held)
-        again = ", %d requests repeated after a 503" % AGAIN[0] if AGAIN[0] or os.environ.get("FM_WEB_SERVER", "probe") != "probe" else ""
-        print("PASS %s: %d checks, %s, %s%s" % (os.path.basename(sys.argv[0])[:-3], CHECKS[0], browser.version, line, again), flush=True)
+        print("PASS %s: %d checks, %s, %s" % (os.path.basename(sys.argv[0])[:-3], CHECKS[0], browser.version, line), flush=True)
         code = 0
     except Failed as why:
         print("FAIL %s" % why, flush=True)
