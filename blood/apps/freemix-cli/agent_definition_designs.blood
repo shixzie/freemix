@@ -142,7 +142,7 @@ priv struct AdDesignPage {
     rows: Vec<std.json.Value>
 }
 
-priv const AD_ELEMENT: str = "Whole element as designs.elements returns it: {element: ID, name, x, y, width, height, z, visible, opacity 0-255, colorField?: ID, style: {family, weight: light|regular|medium|bold|black, size, color, spacing, lineHeight, horizontal and vertical: start|center|end, background?, outline?: {color, width}, shadow?: {color, x, y}, fitMin, widthPermille, maxLines, ellipsis}, content}. content is {kind: text, field}, {kind: image, field, fit: stretch|contain|cover|none, placeholder}, {kind: shape, shape: rectangle|ellipse, fill, stroke, strokeWidth, radius}, {kind: clock, clock?: name, down, startMs, atMs, format: minutes_seconds|minutes_seconds_tenths|minutes_seconds_compact} {kind: ticker, field, right, speed, gap, atMs} or {kind: drawing, svg: a still SVG document of at most 32 KiB}. masks?: up to 4 of ${AD_MASK} Mask boxes are measured from the element. Colors are {red, green, blue, alpha}; startMs and atMs are decimal strings. hiddenBy, the data mapping that hides an element now, is ignored."
+priv const AD_ELEMENT: str = "Whole element as designs.elements returns it: {element: ID, name, x, y, width, height, z, visible, opacity 0-255, colorField?: ID, style: {family, weight: light|regular|medium|bold|black, size, color, spacing, lineHeight, horizontal and vertical: start|center|end, background?, outline?: {color, width}, shadow?: {color, x, y}, fitMin, widthPermille, maxLines, ellipsis}, content}. content is {kind: text, field}, {kind: image, field, fit: stretch|contain|cover|none, placeholder}, {kind: shape, shape: rectangle|ellipse, fill, stroke, strokeWidth, radius}, {kind: clock, clock?: name, down, startMs, atMs, format: minutes_seconds|minutes_seconds_tenths|minutes_seconds_compact} {kind: ticker, field, right, speed, gap, atMs} or {kind: drawing, svg: a still SVG document of at most 32 KiB}. masks?: up to 4 of ${AD_MASK} Mask boxes are measured from the element. Colors are {red, green, blue, alpha}; startMs and atMs are decimal strings."
 
 priv const AD_SIDE: i64 = 32_768
 
@@ -172,7 +172,7 @@ priv fn ad_design_specs(mut out: Vec<AgentSpec>) {
 
     out.push(agent_spec("designs.get", "Reads a title design's canvas, fonts and the numbers of elements, fields and groups. A title that plays a template file has no design here.",
         .Graphics, GX_READ, false, [ad_design_param()]))
-    out.push(ad_design_page_spec("designs.elements", "Reads a design's elements with their style. Read until next is null or reaches the total."))
+    out.push(ad_design_page_spec("designs.elements", "Reads a design's elements with their style. hiddenBy names the data mapping that hides one now; it is ignored when the element is sent back. Read until next is null or reaches the total."))
     out.push(ad_design_page_spec("designs.fields", "Reads a design's fields and default values. titles.get has the live values. Pictures are not named."))
     out.push(ad_design_page_spec("designs.groups", "Reads a design's element groups."))
     out.push(agent_spec("designs.create", "Adds a title input with a ready design, animated and off air. It has no logo; an operator can add pictures.",
