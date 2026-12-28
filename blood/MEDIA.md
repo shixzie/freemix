@@ -101,21 +101,28 @@ wrong in every player that follows this rule. To mark such an H.264 file
 without encoding it again:
 `ffmpeg -i in.mp4 -map 0 -c copy -bsf:v h264_metadata=matrix_coefficients=6 out.mp4`.
 
-Network streams follow the same rule. FreeMix learns what a stream is from the
-connection that plays it, so this takes no second connection. It needs FFmpeg
-7.0 or newer, which can read its filters after it has opened the stream.
-Versions 7.1.5 and 9.1 were tried. An older FFmpeg shows HD streams that name
-no matrix in the colors of BT.601; `freemix-cli doctor` says so. The same is
-true, with any FFmpeg, of senders that publish to FreeMix's own RTMP and SRT
-listeners. Have such a sender name its matrix.
+`freemix-cli import-hap` follows this rule too, so a clip and its HAP copy
+have the same colors. A HAP file carries no matrix, so a copy of an unmarked HD
+clip that an earlier version made keeps its old, too bright greens. Import the
+clip again. HDR clips are refused by `import-hap`.
 
-An ordinary show works in 8-bit BT.709. A clip or stream that is marked as
-PQ or HLG is converted for it, with the curves that a linear show uses, so it
-looks the same in both. White of 203 cd/m2 becomes 211 of 255 from PQ and 241
-from HLG. Light above 1000 cd/m2 is lost in PQ. Before, HDR was shown without
-conversion, flat and pale; a show that had been corrected by hand for that is
-now too bright and too colorful, and needs its correction taken out. SDR is
-not touched.
+Network streams follow the same rule, in ordinary and in linear shows. FreeMix
+learns what a stream is from the connection that plays it, so this takes no
+second connection. It needs FFmpeg 7.0 or newer, which can read its filters
+after it has opened the stream. Versions 7.1.5 and 9.1 were tried. An older
+FFmpeg shows HD streams that name no matrix in the colors of BT.601;
+`freemix-cli doctor` says so. The same is true, with any FFmpeg, of senders
+that publish to FreeMix's own RTMP and SRT listeners. Have such a sender name
+its matrix.
+
+An ordinary show works in 8-bit BT.709. A clip that is marked as PQ or HLG is
+converted for it, and so is a stream that FreeMix fetches from an address (not
+one that is sent to FreeMix, see below), with the curves that a linear show
+uses, so it looks the same in both. White of 203 cd/m2 becomes 211 of 255 from
+PQ and 241 from HLG. Light above 1000 cd/m2 is lost in PQ. Before, HDR was
+shown without conversion, flat and pale; a show that had been corrected by
+hand for that is now too bright and too colorful, and needs its correction
+taken out. SDR is not touched.
 
 How exact this is. Greys, whites and skin are within 2 codes of 255 of what a
 linear show makes, and so are most colors: 95 of 100 colors taken at random
@@ -155,7 +162,10 @@ converted` beside such an input, or why it is not converted:
 
 These are shown as before and named nowhere: still pictures, BT.2020 without
 an HDR curve, Dolby Vision files that carry no PQ or HLG mark (profile 5), and
-HDR streams on an FFmpeg older than 7.0.
+HDR streams on an FFmpeg older than 7.0. The same goes for HDR that is sent to
+FreeMix's own RTMP and SRT listeners, with any FFmpeg: it is not converted,
+looks flat and pale, and no surface says so. Have such a sender send SDR, or
+let FreeMix fetch the stream from a media server.
 
 Color is read where the file places it. FreeMix takes the chroma location from
 ffprobe: left for most H.264, HEVC and MPEG-2, center for Motion JPEG, top

@@ -18,6 +18,9 @@ test "deep url: the first picture's own description gives its depth and colour" 
     assert described_signal(shown_log("yuv420p", "1280x720", none)) == .Some(eight)
     // Small pictures without tags are BT.601.
     assert described_signal(shown_log("yuv420p", "720x576", none)) is .Some(s) && s.color.matrix == .Smpte170M && s.bits == 8
+    // A film without its black bars is HD, as it is from a file and in an ordinary show.
+    for size in ["1280x544", "1920x700", "1280x720", "960x720"] { assert described_signal(shown_log("yuv420p10le", size, none)) == .Some(plain) }
+    for size in ["1278x544", "1024x576"] { assert described_signal(shown_log("yuv420p10le", size, none)) is .Some(s) && s.color.matrix == .Smpte170M }
     let pc = "color_range:pc color_space:bt709 color_primaries:bt709 color_trc:bt709"
     assert described_signal(shown_log("yuv420p10le", "1920x1080", pc)) is .Some(f) && f.color.range == .Full
     assert described_signal(shown_log("yuvj420p", "1920x1080", pc)) == .Some(eight)
