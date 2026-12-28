@@ -459,8 +459,9 @@ pub fn OutputSession.step(mut s: OutputSession, target: AdminTarget, now_ms: u64
     if now_ms >= s.heard_at + SILENCE_MS || (s.phase == .Greeting && now_ms >= s.began_at + ANSWER_MS) {
         return offline(mut s, "the daemon stopped responding", now_ms)
     }
-    if s.resync && s.phase == .Live && s.sent is .None && now_ms >= s.synced_at + RESYNC_GAP_MS {
+    if s.resync && s.phase == .Live && s.sent is .None && now_ms >= s.synced_at + RESYNC_GAP_MS && !camera_holds_line(s, now_ms) {
         // Batches carry no edit history. A new handshake returns a snapshot.
+        camera_leave(mut s, now_ms)
         freemix.client.ClientTransport.close()
         greet(mut s, target, now_ms)
         return
@@ -482,12 +483,15 @@ pub fn OutputSession.step(mut s: OutputSession, target: AdminTarget, now_ms: u64
         }
     }
     drive_keymap(mut s, now_ms)
+    drive_cameras(mut s, now_ms)
     drive_bar(mut s, now_ms)
     ask_picture(mut s, now_ms)
     ask_editors(mut s, now_ms)
 }
 
 pub fn OutputSession.close(mut s: OutputSession) needs { freemix.client.ClientTransport } {
+    // Without a clock here, every camera that was ever pushed is asked.
+    camera_leave(mut s, 0)
     freemix.client.ClientTransport.close()
     reset_screens(mut s.screens)
     s.meters = .None
@@ -506,6 +510,7 @@ priv fn session_error(mut s: OutputSession, error: freemix.protocol.ErrorMessage
         "permission_denied" => "This role is not permitted.", "resource_exhausted" => "The daemon is limiting requests.",
         _ => "The daemon cannot read this now.",
     }
+    if camera_refused(mut s, id, why) { return }
     if refuse_title_preview(mut s, id, error.error.code, error.error.retryable, now_ms) { return }
     if refuse_editor(mut s, id, why, error.error.retryable, now_ms) { return }
     if s.sent is .Some(sent) && sent.id == id {
@@ -530,7 +535,7 @@ priv fn accept(mut s: OutputSession, line: str, now_ms: u64) needs { freemix.cli
         return offline(mut s, "Missing playlist snapshot", now_ms)
     }
     match move frame {
-        .CommandResult(result) => session_receipt(mut s, result),
+        .CommandResult(result) => if !camera_result(mut s, result) { session_receipt(mut s, result) },
         .Server(message) => match move message {
             .HandshakeResponse(response) => {
                 if response.outcome is .Rejected { .. } {
@@ -580,6 +585,7 @@ priv fn accept(mut s: OutputSession, line: str, now_ms: u64) needs { freemix.cli
             .TitleDesk(reply) => { let _ = s.editors.titles.receive(reply, now_ms) }
             .MixerDesk(reply) => { if !s.editors.patch.receive(reply, now_ms) { let _ = s.editors.mixer.receive(reply, now_ms) } }
             .CueDesk(reply) => { let _ = s.editors.cues.receive(reply, now_ms) }
+            .PtzDesk(reply) => camera_news(mut s, reply, now_ms),
             .TitlePreviewPart(part) => { let _ = s.editors.preview.receive(part, now_ms) }
             .AudioMeters(sample) => take_meters(mut s, sample, now_ms),
             .MultiviewResponse(answer) => pointed(mut s, answer),
