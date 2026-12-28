@@ -3730,6 +3730,12 @@ schema 77).
   wait for a slow disk it goes after those that were in the queue when the
   item ended, and before all that came later. A command that stops the list
   in between, such as a Pause, ends that wait.
+  In the frame of its turn it also goes before cues, scripts, trigger rules
+  and feeds. A Next that comes while the last picture stands goes after that
+  change and is a second step: it skips an item that nobody saw. With an
+  `expected_revision`, as Studio's Next has it, it is refused instead. The
+  HTTP API without `expected_revision`, and a shortcut fired without one,
+  have no such protection.
 - The native daemon composites the outgoing and incoming decoders on the
   CPU into the list input's picture and mixes their sound with the
   transition's gains; the next item's file is opened ahead (prefetched) so
