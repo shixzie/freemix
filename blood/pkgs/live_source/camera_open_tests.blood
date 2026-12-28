@@ -24,7 +24,7 @@ priv fn webcam_asked() -> str needs { ScreenScript } {
     "none"
 }
 
-priv fn webcam_picture() needs { ScreenScript, Sources } {
+priv fn webcam_picture() needs { ScreenScript, Sources, std.sys.Clock.TestControl } {
     ScreenScript.send(ScreenScript.running("ffmpeg"), Vec.zeroed_u8(64 * 64 * 4))
     wide_later(1)
 }

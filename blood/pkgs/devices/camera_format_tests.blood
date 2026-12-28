@@ -75,7 +75,7 @@ test "camera format: h264 is taken only when no other format reaches the asked r
     assert !camera_account(alone, target, false).contains("passed over")
     // Motion JPEG at 30, at 27 and at 60 is enough for 30. At 26 it is not.
     for (rate, name, fps) in [("30.000", "mjpeg", 30u64), ("27.000", "mjpeg", 27), ("60.000", "mjpeg", 60), ("26.000", "h264", 30)] {
-        let jpeg = webcam_format(1, "'MJPG' (Motion-JPEG, compressed)", [("1920x1080", rate)])
+        let jpeg = webcam_format(1, "'MJPG' (Motion-JPEG, compressed)", [("1920x1080", rate.clone())])
         let d = webcam("${raw}${jpeg}${packed}")?
         assert webcam_args(d, 1920, 1080, 30)?.contains("-input_format ${name} -video_size 1920x1080 -framerate ${fps} ")
         assert camera_account(d, target, false).ends_with("in ${name}; h264 passed over: ${name} reaches ${fps}") == (name == "mjpeg")
