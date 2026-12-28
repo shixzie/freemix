@@ -34,6 +34,10 @@ pub struct Approval {
     priv slot: freemix.effects.FxSlot
     priv pending: Option<Ticket> = .None
     priv seen: Option<freemix.effects.FxGrant> = .None
+    /// Try the files again although they are the ones in `seen`.
+    priv again: bool = false
+    /// When the show last sent a picture. An effect gets one only while it is drawn.
+    priv drawn_us: Option<u64> = .None
     priv change: Option<Change> = .None
     priv cleanup_failed: bool = false
 }

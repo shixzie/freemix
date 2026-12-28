@@ -133,7 +133,13 @@ layer's ordinary input supplies its plain picture when needed. Replacing
 an input invalidates its grant. For an ISF file, `images` lists approved
 PNG or JPEG file names in that directory. Optional `follow: true` also
 allows edits to those named ISF resources. A candidate must compile and
-warm up before replacing the previous renderer.
+warm up before replacing the previous renderer. It compiles as soon as
+the file is saved, so an error is reported at once. It warms up on the
+pictures of the effect: an edit saved while the layer is off the air, or
+between the fades of a transition, waits and takes over a few pictures
+after the effect is drawn again. A newer save replaces an edit that
+waits. One edit is tried at a time. After 30 seconds without pictures it
+lets an edit of an effect on the air go first and is tried again later.
 
 Use 1–30 ASCII letters, digits, hyphens or underscores for the key.
 In the Visual plug-in section set the key, enable it, and choose the
