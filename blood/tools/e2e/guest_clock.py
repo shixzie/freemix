@@ -12,6 +12,8 @@ PIECE, HALF, SLICE, HZ = 2880, 24000, 240, 1000
 SHY = 0.060
 # The least that has to be missing of a guest who left, in ms: a slow one has the least waiting, 60 by the model.
 WAITED = 40
+# Sound that waited longer than this is left out, as the page does. The daemon takes four posts at once and refuses more.
+HELD = 0.120
 READY = {"camera": "Ready", "microphone": "Ready", "speaker": "Ready", "audio_on": True, "video_on": False,
          "round_trip_ms": 40, "echo_loss_db10": None, "jitter_ms": 7, "loss_permille": 0, "send_kbps": 900, "receive_kbps": 800}
 SECOND = b"".join(struct.pack("<h", int(32767 * (0.25 if i < HALF else 0.125) * math.sin(2 * math.pi * HZ * i / 48000))) for i in range(48000)) * 2
@@ -55,6 +57,7 @@ class Caller:
     def __init__(self, studio, name, ppm):
         self.studio, self.name, self.speed, self.on, self.why = studio, name, 1 + ppm / 1e6, True, None
         self.seat, self.term, self.lates, self.sent = None, 0, [], 0
+        self.left, self.waited, self.posts = 0, 0, 0
         self.says, self.steady, self.taken, self.leaving, self.denied = "clock", 0, threading.Event(), False, 0
         got = self.post("claim", {"code": studio.invite(name), "name": name, "key": secrets.token_hex(32)})
         if "token" not in got:
@@ -121,17 +124,28 @@ class Caller:
     def talk(self):
         link, self.begin = http_link(self.studio), time.monotonic()
         self.wall = time.time() - self.begin
+        free = 0
         while self.on:
             due = self.begin + (self.sent + 1) * PIECE / 48000 / self.speed
             time.sleep(max(0, due - time.monotonic()))
             late = time.monotonic() - due
             if late > SHY:
                 self.lates.append((time.time(), late))
+                # A post waits for the answer to the one before.
+                self.waited += free > due
+            if late > HELD:
+                # What is said goes on in time, whatever part of it is sent.
+                gone = math.ceil(late * 48000 * self.speed / PIECE)
+                self.sent += gone
+                self.left += gone
+                continue
             at, says = self.sent * PIECE % 48000 * 2, self.says
             self.sent += 1
+            self.posts += 1
             piece = SECOND[at:at + PIECE * 2] if says == "clock" else STEADY if says == "steady" else QUIET
-            status, body = self.ask(link, "media/sound", struct.pack("<BBHI", 1, 0, self.term, self.sent) + piece,
+            status, body = self.ask(link, "media/sound", struct.pack("<BBHI", 1, 0, self.term, self.posts) + piece,
                                     "application/octet-stream", {"X-FreeMix-Media": self.key})
+            free = time.monotonic()
             if status != 200:
                 # A guest who left goes on asking, as a page may that does not know it yet.
                 if self.leaving:
@@ -150,12 +164,14 @@ class Caller:
 
     def leave(self, how):
         """Speaks for 1.2 s and goes right after a post. How many ms were taken before, and how long that took."""
-        self.says = "steady"
+        self.says, left = "steady", self.left
         wait("%s speaks" % self.name, 10, lambda: self.steady >= 20, 0.01)
         self.leaving = True
         self.taken.clear()
         if not self.taken.wait(2):
             raise Failed("%s cannot speak any more: %s" % (self.name, self.why))
+        if self.left != left:
+            raise Failed("%s left sound out by being late, so nothing is proved about leaving" % self.name)
         sent, asked = self.steady, time.monotonic()
         how()
         return sent * PIECE / 48, (time.monotonic() - asked) * 1000
@@ -199,8 +215,8 @@ def judge(name, caller, listener, start):
     waits = [(times[e] - caller.wall - caller.begin) % half * 1000 for e in edges]
     judged = [f for f in faults if not any(f[0] - 1.5 < now <= f[0] for now, _ in caller.lates)]
     told = (caller.line(caller.slot) or {}).get("voice_underruns")
-    print("  %d fps, %s: %d faults in %.0f s, %d more not judged because this client was late (%d late posts, %.0f ms at most)"
-          % (FPS, name, len(judged), len(rows) / 50, len(faults) - len(judged), len(caller.lates), max([l for _, l in caller.lates], default=0) * 1000))
+    print("  %d fps, %s: %d faults in %.0f s, %d more not judged because a post was late (%d late posts, %.0f ms at most, %d of them waited for the daemon's answer; %d ms of sound left out)"
+          % (FPS, name, len(judged), len(rows) / 50, len(faults) - len(judged), len(caller.lates), max([l for _, l in caller.lates], default=0) * 1000, caller.waited, caller.left * PIECE / 48))
     for at, what in judged[:6]:
         print("    after %.1f s: %s" % (at - start, what))
     print("    microphone to listener %.0f ms at the start, %.0f at the end, %.0f to %.0f between; the daemon counts %s ticks without enough sound"
@@ -210,7 +226,7 @@ def judge(name, caller, listener, start):
         out.append("%s has %d faults" % (name, len(judged)))
     # A fast guest is cut once or twice in all this time, so none of its faults may be put down to this client.
     if len(faults) - len(judged) > (0 if caller.speed > 1 else 3):
-        out.append("%s could not be judged: this client was late" % name)
+        out.append("%s could not be judged: posts were late" % name)
     if listener.lost:
         out.append("the listener of %s lost %d packets" % (name, listener.lost))
     return out
