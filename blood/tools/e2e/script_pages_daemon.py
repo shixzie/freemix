@@ -1,6 +1,6 @@
 """Turns the pages of a slideshow every way that is not an operator's hand. Run by script_pages_daemon.sh."""
 import json, os, struct, subprocess, time, zlib
-from web_cdp import BIN, WORK
+from web_cdp import BIN, WORK, Failed
 from wasm_daemon import Session, Show, expect, judge, passed
 
 DECK, BARS, PAGES = 50, 1, 5
@@ -49,17 +49,20 @@ class Deck(Show):
         with open(path, "w") as f: json.dump(whole, f)
 
     def page(self):
-        """The page on air, counted from 1, or None while the pages load."""
-        got = self.script_once("page", str(DECK), "show", "--json", fails=None)
-        if got is not True: return None
-        shown = json.loads(self.script("page", str(DECK), "show", "--json"))
-        return shown["on_air"] if shown["pages"] == PAGES else None
+        """The page on air, counted from 1, or what the daemon says while there is none."""
+        try: shown = json.loads(self.script("page", str(DECK), "show", "--json"))
+        except Failed as why: return str(why)[-200:]
+        return shown["on_air"] if shown["pages"] == PAGES else "%d pages" % shown["pages"]
 
     def at(self, page, what):
         """The show stands on `page` and stays there."""
-        self.until("%s: page %d" % (what, page), lambda: self.page() == page)
+        end = time.monotonic() + 20
+        while (got := self.page()) != page:
+            expect(time.monotonic() < end, "%s: page %d is awaited, not %s" % (what, page, got))
+            time.sleep(0.05)
         time.sleep(0.5)
-        expect(self.page() == page, "%s: the show went on to page %s" % (what, self.page()))
+        got = self.page()
+        expect(got == page, "%s: the show went on from page %d to %s" % (what, page, got))
 
     def runs(self, script):
         self.script("script", "run", str(script))
@@ -68,7 +71,7 @@ class Deck(Show):
 
 
 def main():
-    show = Deck("pages")
+    show = Deck("pages", media=("--native-media",))
     walk = "page_next 50\npage_next 50\nwait 5\npage_next 50\n"
     show.script("script", "create", str(WALK), "Walk", "text:" + walk, "--as-admin")
     show.script("script", "create", str(ENDS), "Ends", "text:page_last 50\npage_next 50\nwait 10\npage_first 50\npage_previous 50\n", "--as-admin")

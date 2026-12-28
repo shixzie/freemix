@@ -85,3 +85,17 @@ test "page orders: a cue's page step holds its input to a slideshow" {
     let back = ld_undo(ld_undo(replaced))
     assert back.inputs[4].saved_kind is .Some(.Slideshow { .. }) && ce_saved(back) == ce_saved(cued)
 }
+
+test "page orders: a saved list whose page step names an input without pages says so before its GO" {
+    let show = po_show()
+    let asks: Vec<freemix.model.InputTarget> = [cs_fix(1), cs_fix(5), .Selected]
+    let lists: Vec<freemix.model.CueList> = []
+    for i in 0..asks.len() { lists.push(cs_list(i + 1, [cs_cue(1, [.Cut, .Page { input: asks[i], page: 1 }])])) }
+    show.cues = restore_cue_sheets(show, lists, [])
+    assert (show.cues.map { row => if row.unavailable is .Some(why) { why.token() } else { "" } }) == ["not_a_slideshow", "", ""]
+    // GO and its forecast say the same, and the list is still in the project.
+    assert plan_cue(show, 1, .Go { cue: .None }, 10).is_err() && forecast_cue(show, 1, .None, 10).is_err()
+    assert plan_cue(show, 2, .Go { cue: .None }, 10).is_ok() && forecast_cue(show, 2, .None, 10).is_ok()
+    assert ce_saved(show).len() == 3
+    assert ld_issue(show, am_cues(.PutCue { list: 2, cue: cs_cue(2, [.Page { input: cs_fix(1), page: 1 }]) })) == "invalid_command input not_a_slideshow"
+}

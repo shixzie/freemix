@@ -90,20 +90,29 @@ test "page orders: an order waits while the pages load, and not for ever or for 
         // One that never finds its reader is given up.
         show.inputs[0].generation = generation + 1
         po_order(mut show, id, .First)
+        po_order(mut show, id, .Previous)
         timed_turn(mut timed, mut show, mut frames)
-        assert timed.turner.waiting.len() == 1
+        assert timed.turner.waiting.len() == 2 && timed.turner.lost.is_empty() && timed.turner.lines.is_empty()
         show.current_frame += freemix.engine.PAGE_ORDER_FRAMES
         timed_turn(mut timed, mut show, mut frames)
-        assert timed.turner.waiting.is_empty()
+        // Two were lost, and the log and the operator learn it once.
+        assert timed.turner.waiting.is_empty() && timed.turner.lost == [id.value]
+        assert timed.turner.lines == ["freemixd: input ${id.value}: a page turn was dropped: its pages were not ready within 300 frames"]
         show.inputs[0].generation = generation
         timed_turn(mut timed, mut show, mut frames)
         assert page_position(timed, id) == .Some(PagePosition { page: 2, count: 3 })
+
+        // A page that turns again, by an operator too, ends the notice.
+        assert timed.turner.lost == [id.value]
+        assert turn_page(mut timed, id, .Last).is_some()
+        assert timed.turner.lost.is_empty()
 
         // Closed before its turn: the order goes with the reader.
         po_order(mut show, id, .First)
         show.inputs[0].lifecycle.closed = true
         timed_turn(mut timed, mut show, mut frames)
         assert timed.turner.waiting.is_empty() && page_position(timed, id).is_none()
+        assert timed.turner.lines.len() == 2 && timed.turner.lines[1].ends_with("the input is closed")
         close_timed_images(mut timed)
     }
 }

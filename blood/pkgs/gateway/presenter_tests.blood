@@ -68,6 +68,7 @@ test "web presenter: slide, notes and pictures reach an operator, explained in b
             for text in [state.why, sl_state(server, jar, 3).why, sl_state(server, jar, 1).why, sl_state(server, jar, 0).why] {
                 assert SLIDES_SCRIPT.contains(text.split("|")[0])
             }
+            assert SLIDES_SCRIPT.contains("'${freemix.protocol.PAGE_TURN_DROPPED}'")
         } } }
     }
 }

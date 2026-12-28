@@ -2675,8 +2675,10 @@ generic paged-input step.
   a host path there refuses the record.
 - `page_navigate` with `input` and `action=next|previous|first|last`, or
   `action=goto` with a zero-based `page`, steps a paged input; it is a live
-  operation (switcher authority) realized on the next frame, and answered by
-  the durable event `page_navigated` (`input`, `frame`, `action`[, `page`]).
+  operation (switcher authority) realized on the next frame. No event tells a
+  client that a page turned, whoever turned it: `paged_page_request` with
+  `slide` asks for the page on air (Studio's presenter page and the web
+  presenter poll it, `freemix-cli page INPUT show` asks once).
   Next and Previous stop at the first and the last page, also when the
   slideshow loops. A script turns pages with `page_next`, `page_previous`,
   `page_first`, `page_last` and `page_goto`; a cue step (`page` with a
@@ -2685,7 +2687,12 @@ generic paged-input step.
   means that the turn is ordered: the picture reader carries it out before
   its next picture, in the given order, and two orders on one frame are two
   turns. An order waits up to 300 frames for a slideshow that still loads.
-  It is not saved, so no restart turns a page again. Any other input is
+  After that, or when its input is closed, removed or no slideshow any more,
+  the order is dropped. The first drop of an input writes one line in the
+  daemon's log, and `notice` of the slide says "a page turn came too late and
+  was dropped" until a page of that input turns again. An order
+  is not saved, so no restart turns a page again, and one that was accepted
+  just before a crash is lost. Any other input is
   refused `invalid_command` (field `input`, `not_a_slideshow`), a closed one
   as `conflict`. A shortcut step with `next`, `previous` or `last` is refused
   `unsupported_command` when it is saved: let the shortcut run a script. An
@@ -2898,8 +2905,8 @@ shows a PDF or a presentation one page at a time, stepped with the generic
   replaces an input's whole status on every record.
 - `page_navigate` on a document input (the same command, operator class,
   and refusals as a slideshow step) moves its page at once: journaled but
-  not undoable, and not padlocked, and answered by `paged_changed` instead
-  of `page_navigated`. It resolves against the page count, clamping at both
+  not undoable, and not padlocked, and answered by `paged_changed`. It
+  resolves against the page count, clamping at both
   ends (a document never wraps); a page that does not move is still
   accepted. An input that is neither a slideshow nor a document is refused
   `invalid_command` (field `input`, `not_paged`); a document whose count is

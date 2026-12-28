@@ -424,6 +424,15 @@ test "cue author desk: words, tags and keys are whole in both languages" {
     assert ca_step_text(ca_step_form(cat_take(7)), [(7, "Camera")], .En).contains("Camera")
 }
 
+test "cue author desk: a page step is named by what it does, and only a script is said not to run" {
+    let page = ca_step_form(.Page { input: .Input(freemix.protocol.WireInputId { value: 7 }), page: 3 })
+    assert page.kind == .Kept && ca_step_text(page, [(7, "Deck")], .En) == "Go to page 4  ·  7   Deck"
+    assert ca_step_text(page, [(7, "Deck")], .Es) == "Ir a la página 4  ·  7   Deck"
+    assert ca_kept_text(page).en == "Page of a slideshow"
+    let script = ca_step_form(.Script { script: 4 })
+    assert ca_step_text(script, [], .En) == "Script 4, cannot run from a cue" && ca_kept_text(script).en == "Cannot run from a cue"
+}
+
 test "visual cue: Studio preserves six places, a full scene ID and a zero index" {
     let step: freemix.protocol.CueEditStep = .Visual { control: freemix.types.VisualParameter {
         scene: 4_294_967_391, layer: 1, key: "red-blue", index: 0, millionths: 17,

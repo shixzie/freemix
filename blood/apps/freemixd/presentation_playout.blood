@@ -361,13 +361,17 @@ priv fn turn_page(mut timed: TimedImages, input: freemix.types.InputId, navigati
     let .Some(k) = page_reel(timed, input) else { return .None }
     let .Some(at) = reel_position(timed.inputs[k].reel) else { return .None }
     let page = navigation.target(at.page, at.count)
-    if page == at.page { return .Some(at) }
+    if page == at.page {
+        page_turn_worked(mut timed, input)
+        return .Some(at)
+    }
     if navigation == .Next { let _ = timed.inputs[k].reel.next_slide() }
     if timed.inputs[k].reel.status().slide != page.to_u64() {
         if (try timed.inputs[k].reel.seek_slide(page.to_u64())).is_err() { return .None }
     }
     let present = timed.inputs[k].shown.is_some()
     note_timed_status(mut timed.inputs[k], present)
+    page_turn_worked(mut timed, input)
     .Some(PagePosition { page, count: at.count })
 }
 

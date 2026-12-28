@@ -243,6 +243,7 @@ priv fn presenter_slide(live: MediaState, input: freemix.types.InputId, saved: f
         slide.next = slide_label(live.images, input, next.to_u64(), deck_page(live, input.value, saved, next.to_u64()))
     }
     for deck in live.decks { if deck.input == input.value { slide.notice = presenter_words(deck.notice, freemix.protocol.MAX_PAGED_MESSAGE_BYTES, false) } }
+    if slide.notice.is_empty() && live.images.turner.lost.contains(input.value) { slide.notice = freemix.protocol.PAGE_TURN_DROPPED }
     slide
 }
 

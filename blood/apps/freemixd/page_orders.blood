@@ -7,6 +7,10 @@ pub struct PageTurner {
     /// Serial of the newest order that was read.
     seen: u64 = 0
     waiting: Vec<freemix.engine.PageOrder> = []
+    /// Inputs with a dropped order since a page of theirs last turned.
+    lost: Vec<u64> = []
+    /// What the log still has to say: one line for each of them.
+    lines: Vec<str> = []
 }
 
 priv fn page_order_navigation(turn: freemix.engine.PageTurn) -> freemix.protocol.PagedNavigation {
@@ -19,30 +23,52 @@ priv fn page_order_navigation(turn: freemix.engine.PageTurn) -> freemix.protocol
     }
 }
 
-/// Whether the order may still be carried out. It waits for a slideshow that
-/// still loads or changes hands, but a turn that comes much too late would
-/// surprise.
-priv fn page_order_stands(show: freemix.engine.ShowState, order: freemix.engine.PageOrder) -> bool {
-    let .Some(i) = show.input_index(order.input) else { return false }
-    !show.inputs[i].lifecycle.closed && show.inputs[i].saved_kind is .Some(.Slideshow { .. }) &&
-        show.current_frame >= order.frame && show.current_frame - order.frame <= freemix.engine.PAGE_ORDER_FRAMES
+/// Why an order is given up, or None while it may still be carried out. It
+/// waits for a slideshow that still loads or changes hands, but a turn that
+/// comes much too late would surprise.
+priv fn page_order_lost(show: freemix.engine.ShowState, order: freemix.engine.PageOrder) -> Option<str> {
+    let .Some(i) = show.input_index(order.input) else { return .Some("the input was removed") }
+    if show.inputs[i].lifecycle.closed { return .Some("the input is closed") }
+    if !(show.inputs[i].saved_kind is .Some(.Slideshow { .. })) { return .Some("the input is no slideshow any more") }
+    if show.current_frame < order.frame { return .Some("the show began anew") }
+    let most = freemix.engine.PAGE_ORDER_FRAMES
+    if show.current_frame - order.frame <= most { return .None }
+    .Some("its pages were not ready within ${most} frames")
 }
 
 /// Call it before the pictures of a frame are drawn. Each order acts once, in
 /// the order given; one that waits holds back the later ones of its input.
 priv fn carry_page_orders(mut timed: TimedImages, show: freemix.engine.ShowState) {
     // A count that went back belongs to a show that was opened anew.
-    if show.page_orders.last < timed.turner.seen { timed.turner.seen = 0 }
+    if show.page_orders.last < timed.turner.seen {
+        timed.turner.seen = 0
+        timed.turner.lost.clear()
+    }
     let due = timed.turner.waiting.clone()
     for order in show.page_orders.rows { if order.serial > timed.turner.seen { due.push(order) } }
     timed.turner.seen = show.page_orders.last
     let left: Vec<freemix.engine.PageOrder> = []
     for order in due {
-        if !page_order_stands(show, order) { continue }
         let input = order.input
+        if page_order_lost(show, order) is .Some(why) {
+            if !timed.turner.lost.contains(input.value) {
+                timed.turner.lost.push(input.value)
+                timed.turner.lines.push("freemixd: input ${input.value}: a page turn was dropped: ${why}")
+            }
+            continue
+        }
         let turned = !(left.any { row => row.input == input }) && owned_page_reel(timed, show, input).is_some() &&
             turn_page(mut timed, input, page_order_navigation(order.turn)).is_some()
         if !turned { left.push(order) }
     }
     timed.turner.waiting = move left
+    timed.turner.lost.retain { id => show.has_input(freemix.types.InputId { value: id }) }
+}
+
+/// Pages turn again, so the next loss is worth a word.
+priv fn page_turn_worked(mut timed: TimedImages, input: freemix.types.InputId) { timed.turner.lost.retain { id => id != input.value } }
+
+priv fn say_page_turns(mut timed: TimedImages) needs { std.sys.Stdio } {
+    for line in timed.turner.lines { std.sys.Stdio.eprintln(line) }
+    timed.turner.lines.clear()
 }

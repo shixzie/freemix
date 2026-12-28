@@ -83,6 +83,11 @@ priv fn ca_kind_text(kind: CaKind) -> freemix.ui.GuideText {
     }
 }
 
+/// The name of a step that this page keeps as it is. A page step runs; it just has no form here.
+priv fn ca_kept_text(step: CaStep) -> freemix.ui.GuideText {
+    if step.kept is .Some(.Page { .. }) { ca_text("Page of a slideshow", "Página de una presentación") } else { ca_kind_text(.Kept) }
+}
+
 priv fn ca_play_text(play: CaPlay) -> freemix.ui.GuideText {
     match play {
         .Play => ca_text("Play", "Reproducir"), .Pause => ca_text("Pause", "Pausar"), .Stop => ca_text("Stop", "Detener"),
@@ -119,7 +124,13 @@ priv fn ca_step_text(step: CaStep, names: [(u64, str)], lang: freemix.ui.GuideLa
     if step.kept is .Some(kept) {
         return match kept {
             .Script { script } => ca_text("Script ${script}, cannot run from a cue", "Script ${script}, no funciona en un cue").pick(lang),
-            _ => ca_text("Page, cannot run from a cue", "Página, no funciona en un cue").pick(lang),
+            // People count pages from 1.
+            .Page { input, page } => {
+                let number = page.to_u64() + 1
+                let words = ca_text("Go to page ${number}", "Ir a la página ${number}").pick(lang)
+                "${words}  ·  ${ca_target_text(input, names, lang)}"
+            },
+            _ => ca_kind_text(.Kept).pick(lang),
         }
     }
     let out = ca_kind_text(step.kind).pick(lang)
