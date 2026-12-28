@@ -77,7 +77,7 @@ test "clock arm: an Arm that the record of the last launch got in the way of goe
         // The same order under the same key, for the show as it is now. The operator has seen nothing of it.
         assert second.expected_revision == .Some(6) && second.payload == first.payload
         assert second.idempotency_key == first.idempotency_key && second.id != first.id
-        assert r.page.state.flight.is_some() && !r.page.state.warn && r.page.refused == 0
+        assert r.page.state.flight.is_some() && r.page.state.note.en.is_empty() && r.page.refused == 0
         td_inject(cal_batch(7, ["clock_changed"]))?
         td_answer(.Accepted { id: second.id, revision: 7, scheduled_frame: .Some(130) })?
         assert cal_serve(mut r, 7, cal_armed(.Cut))?.is_empty()
@@ -112,7 +112,7 @@ test "clock arm: pressed while the record of the last launch is still read, it w
         ckl_press(mut r, CK_ARM_BEAT)
         assert r.link.held.is_some() && r.link.sent.is_none()
         let command = ckl_command(cal_serve(mut r, 6, cal_fired())?)?
-        assert command.expected_revision == .Some(6) && command.id == command.idempotency_key && !r.page.state.warn
+        assert command.expected_revision == .Some(6) && command.id == command.idempotency_key && r.page.state.note.en.is_empty()
     }
 }
 
