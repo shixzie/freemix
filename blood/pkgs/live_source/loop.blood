@@ -51,6 +51,8 @@ priv fn prepare_loop(mut s: Source, mut dead: Vec<u64>)
     if s.paused || s.video_done || !(s.next_loop is .At { frame, .. } && frames_in(s) >= frame) { return }
     let .At { args, until, .. } = std.mem.replace(mut s.next_loop, .Off) else { return }
     let .Clips { clips, .. } = s.spec.input else { return }
+    // The ordinary start has a lost table made again.
+    if !s.hdr_table.is_empty() && !(std.sys.Fs.exists(s.hdr_table) catch { _ => false }) { return }
     // One attempt per pass. A busy process table or a changed file
     // leaves the ordinary start at the boundary in charge.
     if (try check_clip_path(clips[0], false, .None, 0)) is .Err(_) { return }

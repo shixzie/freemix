@@ -207,6 +207,8 @@ priv fn feed_late(mut s: Source, child: u64, now: u64) -> bool needs { freemix.p
             return false
         }
         let .Some(text) = told_filters(mut s, late.filters, late.tags.clone() ?? freemix.video.DeepTags {}) else {
+            // It is ours that takes time, for `TABLE_NS` at most, and not the sender.
+            s.moved_at = now
             s.late = .Some(move late)
             return false
         }

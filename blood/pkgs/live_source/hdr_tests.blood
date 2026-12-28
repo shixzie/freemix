@@ -70,14 +70,71 @@ test "hdr clip: the command of an SDR clip is what it was, letter by letter" {
     assert chain_of(shown).contains("${extra}${end}")
 }
 
-/// Ends the FFmpeg that makes a table. `bytes` is what it wrote.
-priv fn end_table(child: u64, bytes: u64, said: str = "") needs { ScreenScript, std.sys.Fs, Sources, std.test.Asserts } fails { std.sys.IoError } {
+priv const HLG_WIDE: HdrSignal = HdrSignal { curve: .Hlg, primaries: .Rec2020 }
+
+/// The places of a table that are looked at, and nothing else.
+priv fn table_bytes(signal: HdrSignal) -> Vec<u8> {
+    let out = Vec.zeroed_u8(HDR_BYTES)
+    for mark in table_marks(signal) {
+        for k in 0..3 {
+            out[mark.at + k * 2] = (mark.rgb[k] % 256).to_u8()
+            out[mark.at + k * 2 + 1] = (mark.rgb[k] / 256).to_u8()
+        }
+    }
+    out
+}
+
+/// Ends the FFmpeg that makes a table, after it wrote `data`.
+priv fn end_table(child: u64, data: Vec<u8>, code: u8 = 0, said: str = "") needs { ScreenScript, std.sys.Fs, Sources, std.test.Asserts } fails { std.sys.IoError } {
     let args = ScreenScript.args(child)
     let file: str = args[args.len() - 1].clone()
     assert file.starts_with("file:/tmp/freemix-hdr-") && args.contains("-n") && args.contains("rgb48le")
-    if bytes > 0 { std.sys.Fs.write(file[5..], Vec.zeroed_u8(bytes))? }
-    ScreenScript.finish(child, said, if said.is_empty() { 0 } else { 8 })
+    if !data.is_empty() { std.sys.Fs.write(file[5..], data)? }
+    ScreenScript.finish(child, said, code)
     for _ in 0..3 { Sources.poll(0) }
+}
+
+test "hdr table: sources of one kind that start together wait for one table, and another kind has its own" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        std.sys.Fs.create_dir("/tmp")?
+        let spec = url_spec("rtsp://h/a")
+        let ids: Vec<u64> = []
+        let runs: Vec<u64> = []
+        for _ in 0..3 {
+            ids.push(Sources.open(spec)?)
+            wide_later(1)
+            runs.push(ScreenScript.running("ffmpeg"))
+        }
+        ScreenScript.say(runs[0], HLG_LINE)
+        for _ in 0..3 { Sources.poll(0) }
+        let hlg = ScreenScript.running("ffmpeg")
+        assert hlg != runs[2] && ScreenScript.live() == 4
+        ScreenScript.say(runs[1], HLG_LINE)
+        for _ in 0..3 { Sources.poll(0) }
+        // The second asks for the same one, and no other FFmpeg is started for it.
+        assert ScreenScript.running("ffmpeg") == hlg && ScreenScript.live() == 4
+        ScreenScript.say(runs[2], HLG_LINE.replace("arib-std-b67", "smpte2084"))
+        for _ in 0..3 { Sources.poll(0) }
+        let pq = ScreenScript.running("ffmpeg")
+        assert pq != hlg && ScreenScript.live() == 5
+        // Longer than a sender may be silent. They wait with their connections, show nothing, and nothing is said of HDR
+        // yet: a client reads `preparing`.
+        wide_later(8_000)
+        wide_later(8_000)
+        for k in 0..3 {
+            let status = Sources.status(ids[k])?
+            assert status.state is .Buffering && status.hdr.is_none() && status.reconnects == 0 && status.last_error.is_none()
+            assert ScreenScript.note(runs[k]).is_none()
+        }
+        end_table(hlg, table_bytes(HLG_WIDE))?
+        let first = ScreenScript.note(runs[0]) ?? ""
+        assert first.contains("haldclut") && ScreenScript.note(runs[1]) == .Some(first.clone()) && ScreenScript.note(runs[2]).is_none()
+        assert Sources.status(ids[0])?.hdr == .Some(.Mapped) && Sources.status(ids[1])?.hdr == .Some(.Mapped)
+        end_table(pq, table_bytes(HdrSignal { curve: .Pq, primaries: .Rec2020 }))?
+        let third = ScreenScript.note(runs[2]) ?? ""
+        assert third.contains("haldclut") && third != first && Sources.status(ids[2])?.hdr == .Some(.Mapped)
+        for id in ids { Sources.close(id)? }
+    } }
 }
 
 test "hdr stream: its table is made once, beside the show, and every later stream finds it" {
@@ -95,7 +152,7 @@ test "hdr stream: its table is made once, beside the show, and every later strea
         assert maker != run && ScreenScript.live() == 2 && ScreenScript.note(run).is_none()
         wide_later(900)
         assert ScreenScript.live() == 2 && ScreenScript.note(run).is_none()
-        end_table(maker, HDR_BYTES)?
+        end_table(maker, table_bytes(HLG_WIDE))?
         let got = ScreenScript.note(run) ?? ""
         assert got.contains("haldclut=clut=first") && got.contains(".rgb:format_name=rawvideo") && Sources.status(id)?.hdr == .Some(.Mapped)
         // Nothing else of the filters changed.
@@ -118,7 +175,7 @@ test "hdr stream: its table is made once, beside the show, and every later strea
         assert ScreenScript.live() == 3
         // If somebody clears the folder, the table is made again.
         let folder = std.sys.Fs.list("/tmp")?
-        assert folder.len() == 1
+        assert folder.len() == 1 && !folder[0].name.is_empty()
         std.sys.Fs.remove_tree("/tmp/${folder[0].name}")?
         let last = Sources.open(spec)?
         wide_later(1)
@@ -130,11 +187,17 @@ test "hdr stream: its table is made once, beside the show, and every later strea
 }
 
 test "hdr stream: what cannot be converted is shown as before, and the reason is told" {
-    // The words of the FFmpeg that makes the table, how much it wrote, and what the operator hears.
-    for (said, bytes, view) in [
-        ("[AVFilterGraph @ 0x1] No such filter: 'geq'\nError opening input: Filter not found\n", 0u64, HdrView.FilterMissing),
-        ("[out#0/rawvideo @ 0x1] Error writing trailer: No space left on device\n", 4096, .TableFailed),
-        ("", 0, .TableFailed),
+    // How the FFmpeg that makes the table ended, what it wrote, and what the operator hears.
+    let good = table_bytes(HLG_WIDE)
+    for (said, code, data, view) in [
+        ("[AVFilterGraph @ 0x1] No such filter: 'geq'\nError opening input: Filter not found\n", 8u8, Vec.new<u8>(), HdrView.FilterMissing),
+        ("[out#0/rawvideo @ 0x1] Error writing trailer: No space left on device\n", 228, good[0..4096].to_vec(), .TableFailed),
+        // Nothing, half of it, the right size with other bytes, the table of the other curve, and a whole one with a fault.
+        ("", 0, Vec.new<u8>(), .TableFailed),
+        ("", 0, good[0..HDR_BYTES / 2].to_vec(), .TableFailed),
+        ("", 0, Vec.zeroed_u8(HDR_BYTES), .TableFailed),
+        ("", 0, table_bytes(HdrSignal { curve: .Pq, primaries: .Rec2020 }), .TableFailed),
+        ("", 1, good.clone(), .TableFailed),
     ] {
         provide { Told } { provide { Sources.Ffmpeg } {
             std.sys.Fs.create_dir("/tmp")?
@@ -144,7 +207,8 @@ test "hdr stream: what cannot be converted is shown as before, and the reason is
             let run = ScreenScript.running("ffmpeg")
             ScreenScript.say(run, HLG_LINE)
             for _ in 0..3 { Sources.poll(0) }
-            end_table(ScreenScript.running("ffmpeg"), bytes, said)?
+            end_table(ScreenScript.running("ffmpeg"), data.clone(), code, said)?
+            assert std.sys.Fs.list("/tmp")?.is_empty()
             assert ScreenScript.note(run) == .Some(told_before(spec)?) && Sources.status(id)?.hdr == .Some(view)
             assert ScreenScript.live() == 1 && Sources.status(id)?.reconnects == 0
             // Another stream does not try again at once. After a while it does, unless the filter is not there.
@@ -171,7 +235,7 @@ test "hdr stream: what cannot be converted is shown as before, and the reason is
         let run = ScreenScript.running("ffmpeg")
         ScreenScript.say(run, HLG_LINE)
         for _ in 0..3 { Sources.poll(0) }
-        end_table(ScreenScript.running("ffmpeg"), HDR_BYTES)?
+        end_table(ScreenScript.running("ffmpeg"), table_bytes(HLG_WIDE))?
         assert Sources.status(id)?.hdr == .Some(.Mapped)
         ScreenScript.finish(run, "${HLG_LINE}\n[AVFilterGraph @ 0x1] No such filter: 'haldclut'\nError opening output files: Filter not found\n", 8)
         for _ in 0..3 { Sources.poll(0) }

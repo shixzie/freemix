@@ -65,6 +65,8 @@ priv struct Source {
     /// The table that this source waits for, and what it heard of it. See `ask_table`.
     hdr_wish: Option<HdrSignal> = .None
     hdr_answer: Option<HdrAnswer> = .None
+    /// The file of the table that this run of a clip reads.
+    hdr_table: str = ""
     generation: u64 = 1
     clip: u64 = 0
     base_ms: u64 = 0
@@ -489,6 +491,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
                 table = path
             }
             s.hdr = view
+            s.hdr_table = table.clone()
             s.decoder = clip_decoder(s.spec, found, s.hardware_failed)?
         }
         if s.spec.growth is .Some(g) {
