@@ -789,6 +789,34 @@ class Peers(unittest.TestCase):
             self.assertIn("is not the file we know", said.stdout)
 
 
+class DaemonLog(unittest.TestCase):
+    """A line of the daemon's log comes a moment after what it tells of."""
+    def later(self, path, words):
+        write = lambda: open(path, "a", encoding="utf-8").write(words + "\n")
+        timer = threading.Timer(0.5, write)
+        timer.start()
+        self.addCleanup(timer.join)
+
+    def test_a_script_waits_for_a_line_and_gets_the_log_without_it_at_the_limit(self):
+        loader = importlib.machinery.SourceFileLoader("daemon_log", os.path.join(TREE, "tools/e2e/daemon_log.py"))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader("daemon_log", loader))
+        loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as root:
+            path = root + "/daemon.log"
+            open(path, "w").close()
+            self.later(path, "4 pages were drawn")
+            self.assertIn("4 pages were drawn", module.wait(path, "4 pages", lambda text: text.count("drawn") == 1, limit=60))
+            self.assertNotIn("5 pages", module.wait(path, "5 pages", limit=0.3))
+
+    def test_a_shell_script_waits_as_well(self):
+        with tempfile.TemporaryDirectory() as root:
+            open(root + "/daemon.log", "w").close()
+            self.later(root + "/daemon.log", "outputs waiting: 1")
+            body = '. tools/e2e/lib.sh; trap - EXIT; sleep() { command sleep 0.01; [ "$1" != 0.2 ] || [ -s "$LOG" ] || command sleep 0.2; }; logged "outputs waiting" || exit 3; ! logged "[never]" || exit 4'
+            done = subprocess.run(["sh", "-c", body], cwd=TREE, env=dict(os.environ, FM_BIN=root, FM_WORK=root), capture_output=True, text=True, timeout=120)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+
 class OutsideChanges(unittest.TestCase):
     """What a script changes outside its work folder is known, and goes back."""
 

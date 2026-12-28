@@ -2,6 +2,7 @@
 import json, os, shutil, subprocess, sys, time
 
 sys.path.insert(0, "tools/e2e")
+import daemon_log
 import replay_export as rx
 from url_lib import server
 
@@ -77,7 +78,8 @@ def case(kind, place):
     out, surface = f"{place}/out", f"{place}/desk.jsn"
     os.makedirs(out)
     d = daemon(kind, out, surface)
-    said = open(d.log).read()
+    wanted = ([] if links or swaps else [f"{out}: {UNSAFE}"]) + ([] if swaps else [f"{place}: {UNSAFE}"])
+    said = daemon_log.wait(d.log, *wanted)
     check(f"{kind}: the start tells of the export folder once", said.count(f"{out}: {UNSAFE}") == (0 if links or swaps else 1))
     check(f"{kind}: and of the surface file's folder once", said.count(f"{place}: {UNSAFE}") == (0 if swaps else 1))
     r = d.do("surface", "device", "desk", "Desk One", "operator")

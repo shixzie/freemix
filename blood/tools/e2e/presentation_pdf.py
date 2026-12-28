@@ -64,8 +64,8 @@ def show():
         others = {HIDE[t]: "/nowhere" for t in HIDE if t != tool}
         bundle = "%s/%s.freemix" % (RUN, tool)
         d = data_daemon.Daemon(p, bundle, "--presentation", "40=" + first, extra=dict(TMP, **others), wait=90)
+        d.stop()    # all that it said is in the file only then
         with open(d.log) as f: log = f.read()
-        d.stop()
         if log.count("pages were drawn by the installed converters") != 1: d.bad("the deck was not drawn")
         if wall() and "no network wall" in log: d.bad("the converters had no network wall")
         left_behind(tool)
@@ -121,9 +121,10 @@ def show():
     # ---- a restart converts nothing, even without the programs
     shutil.copy(second, deck); gone = dict(TMP, FREEMIX_SOFFICE="/nowhere", FREEMIX_PDFTOPPM="/nowhere", FREEMIX_MUTOOL="/nowhere")
     d = data_daemon.Daemon(p, bundle, "--presentation", "40=" + deck, extra=gone, wait=30)
+    now = page(d, 40); d.stop()
     with open(d.log) as f: log = f.read()
-    if "come from an earlier conversion" not in log or page(d, 40)["pages"] != PAGES: d.bad("the restart did not use the kept pages")
-    d.stop(); passed("a restart uses the kept pages with no converter installed (at most %d of 255 off)" % drawn("the restart", saved(bundle, 40), 1))
+    if "come from an earlier conversion" not in log or now["pages"] != PAGES: d.bad("the restart did not use the kept pages")
+    passed("a restart uses the kept pages with no converter installed (at most %d of 255 off)" % drawn("the restart", saved(bundle, 40), 1))
 
     # ---- files that are refused before any converter runs, or by it
     say = []

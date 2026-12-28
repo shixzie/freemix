@@ -3,6 +3,7 @@
 usage: hostile_tokens.py        (FM_BIN, FM_WORK)
 """
 import http.client, json, os, re, signal, socket, ssl, stat, subprocess, sys, threading, time, urllib.parse
+import daemon_log
 import hostile_ports as ports
 import hostile_wire as wire
 
@@ -41,7 +42,8 @@ def bare():
     while up is None and time.monotonic() < end and child.poll() is None:
         try: up = ask("nobody")
         except OSError: time.sleep(0.2)
-    log = open(WORK + "/bare.log", errors="replace").read()
+    named = re.compile(r"tokens?[^\n]*?(/[^\s]+)")
+    log = daemon_log.wait(WORK + "/bare.log", lambda text: named.search(text) or up is None)
     if up is None:
         check("a daemon without tokens starts", False, log[-600:])
         return
@@ -55,7 +57,7 @@ def bare():
             c.close()
         except (OSError, wire.Gone, TimeoutError): held.append("closed")
     check("a well-known token opens nothing at the control port", held == ["closed", "closed"], held)
-    where = re.search(r"tokens?[^\n]*?(/[^\s]+)", log)
+    where = named.search(log)
     if not where or not os.path.isfile(where.group(1)):
         check("it says where its own tokens are", False, log[-600:])
     else:
@@ -66,7 +68,7 @@ def bare():
         keys = {k: v for k, v in rows.items() if k in ("operator", "viewer", "admin")}
         check("the tokens in it work", ask(keys["operator"]) == 200 and ask(keys["viewer"]) == 200)
         check("they are long and different", len(set(keys.values())) == len(keys) and all(len(v) >= 32 for v in keys.values()))
-        check("their values are not in the log", not [v for v in keys.values() if v in log])
+        check("their values are not in the log", not [v for v in keys.values() if v in daemon_log.wait(WORK + "/bare.log")])
     child.send_signal(signal.SIGTERM)
     child.wait(20)
 

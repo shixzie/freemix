@@ -12,6 +12,8 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
+import daemon_log
+
 LOCAL = "127.0.0.1"
 CID = bytes(range(16))
 BLACK = b"\0" * 4
@@ -309,7 +311,7 @@ def run():
             expect(True)
             a.sendto(art(20, 2, b"\0\xff"), targets[a])
             expect(True)
-            assert "learned channel 2" in log.read_text()
+            assert "learned channel 2" in daemon_log.wait(log, "learned channel 2")
             assert not master(cli)["muted"]
             a.sendto(art(20, 3, b"\0\0"), targets[a])
             expect(True)

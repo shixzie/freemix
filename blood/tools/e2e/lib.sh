@@ -114,6 +114,12 @@ start_daemon() {
     done
 }
 
+# logged WORDS: whether the daemon says them. It writes its log through a queue, a moment after what a line tells of, so this waits up to 20 s.
+logged() {
+    looks=0
+    until grep -qF -- "$1" "$LOG"; do looks=$((looks + 1)); [ "$looks" -lt 100 ] || return 1; sleep 0.2; done
+}
+
 # stop_daemon SIGNAL: leaves the exit code in STOPPED. A hung daemon is killed and reads as 137.
 stop_daemon() {
     kill "-$1" "$DAEMON" || fail "the daemon was already gone"

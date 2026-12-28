@@ -102,7 +102,7 @@ def show():
         bundle = "%s/%s.freemix" % (RUN, tool); began = time.monotonic()
         args = [w for n, f in made.items() for w in ("--presentation", "%d=%s" % (n, f))]
         d = data_daemon.Daemon(p, bundle, *args, extra=dict(TMP, **{other: "/nowhere"}), wait=200); took = time.monotonic() - began
-        log = open(d.log).read(); d.stop()
+        d.stop(); log = open(d.log).read()    # all that it said is in the file only then
         if log.count("pages were drawn by the installed converters") != 4: d.bad("not every deck was drawn")
         if "no network wall" in log: d.bad("the converters had no network wall")
         left_behind(tool)
@@ -155,10 +155,11 @@ def show():
 
     # ---- a restart converts nothing, even without the programs
     shutil.copy(RUN + "/new.pptx", deck); gone = dict(TMP, FREEMIX_SOFFICE="/nowhere", FREEMIX_PDFTOPPM="/nowhere", FREEMIX_MUTOOL="/nowhere")
-    began = time.monotonic(); d = data_daemon.Daemon(p, bundle, "--presentation", "40=" + deck, extra=gone, wait=30); took = time.monotonic() - began; log = open(d.log).read()
-    if "come from an earlier conversion" not in log: d.bad("the restart did not use the kept pages")
+    began = time.monotonic(); d = data_daemon.Daemon(p, bundle, "--presentation", "40=" + deck, extra=gone, wait=30); took = time.monotonic() - began
     if page(d, 40)["title"] != decks.SLIDES[0][0]: d.bad("no notes after the restart")
-    d.stop(); passed("a restart uses the kept pages: ready in %.1f s with no converter installed" % took)
+    d.stop()
+    if "come from an earlier conversion" not in open(d.log).read(): d.bad("the restart did not use the kept pages")
+    passed("a restart uses the kept pages: ready in %.1f s with no converter installed" % took)
 
     # ---- hostile decks and missing programs
     say = []

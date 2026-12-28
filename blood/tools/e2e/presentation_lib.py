@@ -54,7 +54,14 @@ def refused(name, path, wanted, limit, extra=()):
     left_behind(name); return said[0].split("presentation: ", 1)[1], time.monotonic() - began
 
 
-def page(d, number, *more): return json.loads(d.feed("page", str(number), "show", *more, "--json", key="operator"))
+def page(d, number, *more):
+    """Asks again while the pages are being loaded: just after the start the daemon refuses with "the pages are not ready yet"."""
+    ask, end = ("page", str(number), "show", *more, "--json"), time.monotonic() + 60
+    while time.monotonic() < end:
+        said = d.feed(*ask, key="operator", ok=False)
+        if said.strip(): return json.loads(said)
+        time.sleep(0.2)
+    return json.loads(d.feed(*ask, key="operator"))
 
 
 def end_daemons():

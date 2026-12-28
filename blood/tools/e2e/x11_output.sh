@@ -81,7 +81,7 @@ DISPLAY="$SEAT" XAUTHORITY="$FM_WORK/wrong.auth"; export XAUTHORITY; refused "a 
 unset DISPLAY XAUTHORITY
 pass "without DISPLAY, without a server and without permission the daemon refuses and says why"
 serve --display-presenter-if-available
-grep -q "DISPLAY is not set" "$LOG" && grep -q "outputs waiting" "$LOG" || fail "the outputs that wait are not explained"
+logged "DISPLAY is not set" && logged "outputs waiting" || fail "the outputs that wait are not explained"
 ends "--display-presenter-if-available"
 pass "--display-presenter-if-available goes on without a display"
 callers() { grep -c "/tmp/.X11-unix/X$NUMBER\$" /proc/net/unix || true; }
@@ -134,13 +134,13 @@ CHANGES=$(grep -c "FREEMIXD_DISPLAY_OUTPUT	" "$LOG" || true)
 see close destroy || fail "close a window"
 shows "the output whose window was closed" 2 "left:2 right:3"
 [ "$(see window 2)" = "$BESIDE" ] && [ "$(see window 1)" != "$BESIDE" ] || fail "the window of the other output was opened anew"
-grep -q "another program closed the window of display output 1; it opens again" "$LOG" || fail "the closed window is not in the log"
+logged "another program closed the window of display output 1; it opens again" || fail "the closed window is not in the log"
 [ "$(grep -c "FREEMIXD_DISPLAY_OUTPUT	" "$LOG" || true)" = "$CHANGES" ] || fail "a closed window changed the state of an output"
 pass "one output's window is closed by another program: it opens again, the other output keeps its own, and the log says so"
 see close kill || fail "end the connection"
 sleep 0.3
 shows "both outputs after their connection was ended" 2 "left:2 right:3"
-grep -q "lost: the X11 server ended the connection" "$LOG" || fail "the ended connection is not in the log"
+logged "lost: the X11 server ended the connection" || fail "the ended connection is not in the log"
 [ "$(grep -c "FREEMIXD_DISPLAY_OUTPUT	" "$LOG" || true)" = "$CHANGES" ] || fail "the outputs were given up before the server was dialled again"
 kill -0 "$DAEMON" 2>/dev/null || fail "a closed window ended the daemon"
 pass "the connection of the outputs is ended by another program: both are back within two seconds"
@@ -182,7 +182,7 @@ if [ "$LOSS" -gt "$CALM" ] || [ "$SHORT" -gt 3 ]; then
         fail "the show left out frames or became slower because the X server was gone"
     UNJUDGED="${UNJUDGED:+$UNJUDGED; }the show was behind before the X server was killed as well as after it"
 fi
-grep -q "the display outputs are lost: " "$LOG" || fail "the reason of the loss is not in the log"
+logged "the display outputs are lost: " || fail "the reason of the loss is not in the log"
 until_display "the lost server is not reported" 1 "r['state'] != 'active'"
 rm -f "/tmp/.X$NUMBER-lock" "/tmp/.X11-unix/X$NUMBER"
 start_x; two_monitors
