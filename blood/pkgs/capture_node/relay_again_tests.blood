@@ -302,10 +302,10 @@ test "capture relay: a list too long for one message is refused at once and the 
 }
 
 /// Lets the camera's question run out once, and returns the time after.
-priv fn again_run_out(mut d: RelayDesk, mut h: AgainHand, mut asked: Vec<AgainOpen>, mut closed: Vec<u64>) -> u64
+priv fn again_run_out(mut d: RelayDesk, mut h: AgainHand, from_ms: u64, mut asked: Vec<AgainOpen>, mut closed: Vec<u64>) -> u64
     needs { RelayLink, RelayGate, std.test.Asserts } fails { RelayLinkError, RelayFault } {
-    let now: u64 = 0
-    while now < 20_000 && closed.is_empty() {
+    let now = from_ms
+    while now < from_ms + 20_000 && closed.is_empty() {
         d.pump(now * 1_000_000)
         again_turn(mut h, now, mut asked, mut closed)?
         now += 10
@@ -321,7 +321,7 @@ test "capture relay: a late answer with compressed pictures does no harm either"
         d.choose(5, relay_test_choice("desk", "camera:2"))?
         let asked: Vec<AgainOpen> = []
         let closed: Vec<u64> = []
-        let now = again_run_out(mut d, mut h, mut asked, mut closed)?
+        let now = again_run_out(mut d, mut h, 0, mut asked, mut closed)?
         assert asked.len() == 1 && closed == [asked[0].stream].to_vec()
         let stream = asked[0].stream
         relay_test_say(h.conn, .Opened { stream, sound: true, coding: .Vmx })?
@@ -351,7 +351,19 @@ test "capture relay: a question left open does not hide that the node was turned
         d.choose(5, relay_test_choice("desk", "camera:2"))?
         let asked: Vec<AgainOpen> = []
         let closed: Vec<u64> = []
-        let now = again_run_out(mut d, mut h, mut asked, mut closed)?
+        let now = again_run_out(mut d, mut h, 0, mut asked, mut closed)?
+        assert d.report(5) is .Some(r) && r.refused == .Some(.Link) && r.node == .Loopback
+        // Gone.
+        RelayLink.close(h.conn)
+        now += 10
+        d.pump(now * 1_000_000)
+        assert d.peers.is_empty() && d.report(5) is .Some(r) && r.node == .Connecting && r.refused.is_none()
+
+        // Back, silent again, and then turned away.
+        let back = again_hand()?
+        let more: Vec<u64> = []
+        now = again_run_out(mut d, mut back, now + 10, mut asked, mut more)?
+        assert asked.len() == 2 && more == [asked[1].stream].to_vec()
         assert d.report(5) is .Some(r) && r.refused == .Some(.Link) && r.node == .Loopback
         RelayTestWire.allow(false)
         now += 1_000
