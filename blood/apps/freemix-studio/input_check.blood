@@ -213,7 +213,7 @@ priv fn check_input_page() -> bool needs { OutputKit, StudioWords } fails { Outp
         OutputKit.release(b.win)
     }
     let view = input_check_view()
-    if !check_input_details(mut b, mut view) || !check_clip_panel(mut b, view) || !check_padlocks(mut b, view) { return false }
+    if !check_input_details(mut b, mut view) || !check_clip_panel(mut b, view) || !check_hdr_press(mut b, view) || !check_padlocks(mut b, view) { return false }
     view.edit_refusal = .Some("viewer")
     paint_board(mut b, view, 24)
     for i in 2..b.roster.buttons.len() { if OutputKit.enabled(b.roster.buttons[i]) { return false } }
