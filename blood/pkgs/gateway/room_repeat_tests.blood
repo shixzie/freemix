@@ -57,14 +57,19 @@ test "web room: a press that is sent again gets its first answer, though the sho
             let (_, faded_again) = rm_do(server, jar, key, 8, "op=auto&kind=wipe&ms=500")
             assert faded.ok && faded_again.ok && faded_again.revision == faded.revision && MixerProbe.revision() == faded.revision
             assert rm_do(server, jar, key, 9, "op=auto&kind=wipe&ms=500").1.why.starts_with("A transition is running.")
+            // The camera went to its preset by this press. Its desk is not asked again: it would refuse the older look.
+            assert rm_do(server, jar, key, 10, "op=recall&input=2&slot=1&run=7&generation=1&epoch=5").1.ok
+            assert rm_do(server, jar, key, 10, "op=recall&input=2&slot=1&run=7&generation=1&epoch=4").1.ok
+            // The log says it once for each press.
+            assert rm_do(server, jar, key, 5, "op=overlay-off&slot=2").1.ok
             let notes = RmNotes.notes()
-            assert notes.len() == 4 && notes[1] == "freemixd: control room: a page sent its press \"overlay-off\" again, and got its first answer"
+            assert notes.len() == 5 && notes[1] == "freemixd: control room: a page sent its press \"overlay-off\" again, and got its first answer"
             // Nobody else gets it, and it is not kept for ever.
             let other = extract(authenticate(server, "boss"), COOKIE)
             let (_, theirs) = rm_do(server, other, rm_key(page_text(server, "/room", other)), 8, "op=auto&kind=wipe&ms=500")
             assert !theirs.ok
             std.sys.Clock.sleep(std.time.millis(ROOM_FORGET_MS.to_i64()))
-            assert !rm_do(server, jar, key, 8, "op=auto&kind=wipe&ms=500").1.ok && RmNotes.notes().len() == 4 && MixerProbe.revision() == faded.revision
+            assert !rm_do(server, jar, key, 8, "op=auto&kind=wipe&ms=500").1.ok && RmNotes.notes().len() == 5 && MixerProbe.revision() == faded.revision
         } } }
     }
 }
@@ -87,9 +92,41 @@ test "web room: a press that is sent again while the first one waits for the dis
             RmDisk.land()
             let (_, done) = rm_do(server, jar, key, 2, "op=overlay-off&slot=2&held=1")
             let (_, again) = rm_do(server, jar, key, 2, "op=overlay-off&slot=2&held=1")
-            assert done.ok && again.ok && again.revision == done.revision && RmDisk.held() == 0 && MixerProbe.revision() == done.revision
+            assert done.ok && again.ok && again.revision == done.revision && RmDisk.held() == 0 && MixerProbe.revision() == done.revision && RmNotes.notes().len() == 1
         } } }
         } } }
+    }
+}
+
+test "web room: a press that is sent again while the first one is carried out waits, and the first answer stays" {
+    let who = freemix.ingress.CallerContext { principal_id: 2, session_id: 2, role: .Operator }
+    let press = RoomPressed { session: "one", id: "p", caller: who, since_ms: 1_000, seen_ms: 1_000 }
+    let desk = RoomDesk {}
+    assert room_look_up(mut desk, "p", "recall", who, 1_000) is .Own(.None)
+    assert room_look_up(mut desk, "p", "recall", who, 1_100) is .Working
+    // Another press is not held up by it. A movement never waits: the same one again is the same command.
+    assert room_look_up(mut desk, "q", "cut", who, 1_100) is .Own(.None)
+    for _ in 0..2 { assert room_look_up(mut desk, "m", "bar-move", who, 1_100) is .Own(.None) }
+    room_remember(mut desk, press, "recall", RoomReply { ok: true }, 1_200)
+    room_free(mut desk, "p")
+    room_remember(mut desk, press, "recall", room_busy(), 1_300)
+    let .Told(first) = room_look_up(mut desk, "p", "recall", who, 1_300) else { assert false; return }
+    assert first.said is .Some((ok, why)) && ok && why.is_empty() && !first.noted
+    let .Told(second) = room_look_up(mut desk, "p", "recall", who, 1_300) else { assert false; return }
+    assert second.noted
+    // The same person with other rights is somebody else.
+    assert room_look_up(mut desk, "p", "recall", freemix.ingress.CallerContext { role: .Viewer, ..who }, 1_300) is .Strange
+    // Whatever became of the request that had it, a press is not carried out for ever.
+    assert room_look_up(mut desk, "q", "cut", who, 1_100 + ROOM_FORGET_MS - 1) is .Working
+    assert room_look_up(mut desk, "q", "cut", who, 1_100 + ROOM_FORGET_MS) is .Own(.None)
+}
+
+test "web room: a press whose receipt is gone is answered as not confirmed" {
+    provide { freemix.ingress.Authority.Unavailable } {
+        let who = freemix.ingress.CallerContext { principal_id: 2, session_id: 2, role: .Operator }
+        let command = freemix.api.api_command(.SetFadeToBlack { active: true, duration_frames: 30 }, "web-1", .None)
+        let reply = room_again(RoomTold { session: "one", id: "web-1", op: "black", caller: who, command: .Some(command), level: "", said: .None, at_ms: 1_000 })
+        assert !reply.ok && !reply.wait && reply.why == room_busy().why
     }
 }
 

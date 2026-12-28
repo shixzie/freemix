@@ -612,7 +612,8 @@ async function send(form,name,b){
         }
         if(a.state)draw(a.state);
         return a;
-      }catch(e){i++;}
+      // A phone may have slept since: nobody expects an old press any more. One that waits is known to the show.
+      }catch(e){i++;if(!own&&Date.now()-from>6000)return null;}
     }
     return null;
   }finally{

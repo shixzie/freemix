@@ -160,6 +160,8 @@ priv struct RoomDesk {
     moves: Vec<(str, str)> = []
     presses: Vec<RoomPressed> = []
     told: Vec<RoomTold> = []
+    /// Presses that are carried out at this moment, and since when.
+    working: Vec<(str, u64)> = []
 }
 
 /// A press that waits for the project's disk. Its page asks for the answer until it has it. A session has one at a time:
@@ -194,7 +196,21 @@ priv struct RoomTold {
     level: str
     /// None: the show accepted `command`, and its own receipt is the answer. Else whether it was done, and why not.
     said: Option<(bool, str)>
+    /// Whether the log says that it was sent again.
+    noted: bool = false
     at_ms: u64
+}
+
+/// What is known of a press when it comes.
+priv enum RoomLook {
+    /// It was answered, as the row says.
+    Told(RoomTold)
+    /// It was answered, to somebody whose rights are others now.
+    Strange
+    /// The first one is carried out at this moment.
+    Working
+    /// This request carries it out, until `room_free`. The row is there if it waits for the disk.
+    Own(Option<RoomPressed>)
 }
 
 /// Answered presses that are remembered for `ROOM_FORGET_MS`: of all sign-ins, and of one, whose oldest goes first.
@@ -233,11 +249,32 @@ priv fn room_keep(mut desk: RoomDesk, press: RoomPressed) {
 
 priv fn room_drop(mut desk: RoomDesk, id: str) { desk.presses.retain { row => row.id != id } }
 
+/// Moves of a fader or a T-bar come many times a second. One that is sent again is the same command, or has a newer one
+/// behind it. That of a T-bar is judged again (`moves`): it is for its own T-bar only.
+priv fn room_rides(op: str) -> bool { op is "gain" | "bar-move" }
+
+/// Looks once, so that of two requests with the same press only one carries it out.
+priv fn room_look_up(mut desk: RoomDesk, id: str, op: str, caller: freemix.ingress.CallerContext, now_ms: u64) -> RoomLook {
+    if room_first(desk, id, now_ms) is .Some(row) {
+        if !row.caller.same(caller) { return .Strange }
+        for kept in mut desk.told { if kept.id == id { kept.noted = true } }
+        return .Told(row.clone())
+    }
+    if !room_rides(op) {
+        desk.working.retain { row => room_within(now_ms, row.1, ROOM_FORGET_MS) }
+        if desk.working.any({ row => row.0 == id }) { return .Working }
+        desk.working.push((id.clone(), now_ms))
+    }
+    .Own(room_pressed(desk, id))
+}
+
+/// To be called once the press waits in `presses` or has its answer in `told`.
+priv fn room_free(mut desk: RoomDesk, id: str) { desk.working.retain { row => row.0 != id } }
+
+/// Keeps the first answer to a press. No other one takes its place.
 priv fn room_remember(mut desk: RoomDesk, press: RoomPressed, op: str, reply: RoomReply, now_ms: u64) {
-    // Moves of a fader or a T-bar come many times a second. One that is sent again is the same command, or has a newer one
-    // behind it. That of a T-bar is judged again (`moves`): it is for its own T-bar only.
-    if op is "gain" | "bar-move" { return }
-    desk.told.retain { row => row.id != press.id && room_within(now_ms, row.at_ms, ROOM_FORGET_MS) }
+    if room_rides(op) || room_first(desk, press.id, now_ms).is_some() { return }
+    desk.told.retain { row => room_within(now_ms, row.at_ms, ROOM_FORGET_MS) }
     let own: u64 = 0
     let oldest: u64 = 0
     for i in 0..desk.told.len() {
@@ -248,7 +285,7 @@ priv fn room_remember(mut desk: RoomDesk, press: RoomPressed, op: str, reply: Ro
     if own >= MAX_ROOM_TOLD_EACH { let _ = desk.told.try_remove(oldest) } else if desk.told.len() >= MAX_ROOM_TOLD { let _ = desk.told.try_remove(0) }
     let receipt = reply.ok && press.command.is_some()
     desk.told.push(RoomTold { session: press.session.clone(), id: press.id.clone(), op: op.clone(), caller: press.caller, command: press.command.clone(),
-        level: press.level.clone(), said: if receipt { .None } else { .Some((reply.ok, reply.why.clone())) }, at_ms: now_ms })
+        level: press.level.clone(), said: if receipt { .None } else { .Some((reply.ok, reply.why.clone())) }, noted: press.noted, at_ms: now_ms })
 }
 
 priv fn room_first(desk: RoomDesk, id: str, now_ms: u64) -> Option<RoomTold> {
@@ -724,18 +761,34 @@ priv fn room_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemi
     if once.len() != 32 { return room_json(400, room_no("Reload this page.", "Vuelve a cargar esta página.")) }
     // The page sends a press without an answer once more. It acts once.
     let id = "web-${std.enc.hex_32(std.crypto.sha256("${caller.principal_id}\n${once}"))}"
-    let first: Option<RoomTold> = room.with { desk => room_first(desk, id, now) }
-    if first is .Some(row) {
-        if !row.caller.same(caller) { return room_told(room, session, caller, form, room_busy()) }
-        if !room.with({ mut desk => room_allows(mut desk, session.key, now) }) {
-            return room_json(429, room_no("Too many presses at once. Wait a second.", "Demasiadas pulsaciones a la vez. Espera un segundo."))
+    let look: RoomLook = room.with { mut desk => room_look_up(mut desk, id, field(form, "op"), caller, now) }
+    match look {
+        .Told(row) => room_repeat(room, session, caller, form, row, now),
+        .Strange => room_told(room, session, caller, form, room_busy()),
+        .Working => room_json(200, RoomReply { ok: false, wait: true }),
+        .Own(held) => {
+            let res = room_press(room, session, caller, form, id, held, now)
+            room.with { mut desk => room_free(mut desk, id) }
+            res
         }
-        room_note_again(row.op, "and got its first answer")
-        let reply = room_again(row)
-        if reply.wait { return room_json(200, reply) }
-        return room_told(room, session, caller, form, reply)
     }
-    let held: Option<RoomPressed> = room.with { desk => room_pressed(desk, id) }
+}
+
+/// Answers a press that was answered before. The log has one line for it, however often the page asks.
+priv fn room_repeat(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemix.ingress.CallerContext, form: str, row: RoomTold, now: u64) -> http.Response
+    needs { http.App, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock, freemix.web_access.WebAccess } {
+    if !room.with({ mut desk => room_allows(mut desk, session.key, now) }) {
+        return room_json(429, room_no("Too many presses at once. Wait a second.", "Demasiadas pulsaciones a la vez. Espera un segundo."))
+    }
+    if !row.noted { room_note_again(row.op, "and got its first answer") }
+    let reply = room_again(row)
+    if reply.wait { return room_json(200, reply) }
+    room_told(room, session, caller, form, reply)
+}
+
+/// Carries out a press, or goes on with it. `held`: it waits for the disk since an earlier request.
+priv fn room_press(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemix.ingress.CallerContext, form: str, id: str, held: Option<RoomPressed>, now: u64) -> http.Response
+    needs { http.App, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock, freemix.web_access.WebAccess } {
     if held is .Some(row) {
         if !row.caller.same(caller) { return room_told(room, session, caller, form, room_busy()) }
         if row.command is .Some(sent) {
@@ -745,9 +798,10 @@ priv fn room_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemi
                 room_note_again(press.op, "while the first one waits for the project's disk")
                 press.noted = true
             }
+            let asked = press.clone()
             let reply = room_ask(room, move press, sent, now)
             if reply.wait { return room_json(200, reply) }
-            room.with { mut desk => room_remember(mut desk, row, row.op, reply, now) }
+            room.with { mut desk => room_remember(mut desk, asked, asked.op, reply, now) }
             return room_told(room, session, caller, form, reply)
         }
         // Its page was away too long. Others may have gone out since.
@@ -763,7 +817,7 @@ priv fn room_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemi
         }
         if room.with({ desk => room_waits(desk, session.key, now) }) { return room_json(409, room_behind()) }
     }
-    let own = held ?? RoomPressed { session: session.key.clone(), id: id.clone(), caller, since_ms: now, seen_ms: now }
+    let own = held.clone() ?? RoomPressed { session: session.key.clone(), id: id.clone(), caller, since_ms: now, seen_ms: now }
     own.seen_ms = now
     let op = field(form, "op")
     let level = ""
