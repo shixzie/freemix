@@ -9,6 +9,8 @@ pub struct CommandQueue {
     pub ended: u64 = 0
     /// Those that have ended and those that wait.
     pub taken: u64 = 0
+    /// The next one goes on with what the last one left. Nothing comes between them.
+    pub tied: bool = false
 }
 
 priv struct ListTurn {
@@ -28,16 +30,16 @@ pub fn ControlCore.note_commands(mut core: ControlCore, queue: CommandQueue) {
 
 /// The list of `input` asks for the journal. False: commands go first, and it asks again in the next frame.
 pub fn ControlCore.ask_list_turn(mut core: ControlCore, input: freemix.types.InputId) -> bool {
-    let ended = core.commands.ended
+    let (ended, tied) = (core.commands.ended, core.commands.tied)
     for row in mut core.list_turns {
         if row.input == input {
             row.asked = true
-            return ended >= row.after
+            return !tied && ended >= row.after
         }
     }
     let after = core.commands.taken
     core.list_turns.push(ListTurn { input, after })
-    ended >= after
+    !tied && ended >= after
 }
 
 /// The list has changed its item, or could not.

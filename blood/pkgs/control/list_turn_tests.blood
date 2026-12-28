@@ -38,3 +38,13 @@ test "list turn: a list that does not ask in a frame has lost its place" {
     core.drop_list_turns()
     assert core.list_comes_after().is_none()
 }
+
+test "list turn: a list does not come between a command and the one that follows it" {
+    let core = aat_loose()?
+    core.note_commands(CommandQueue { ended: 0, taken: 1 })
+    assert !core.ask_list_turn(ltu_list(1))
+    core.note_commands(CommandQueue { ended: 1, taken: 2, tied: true })
+    assert !core.ask_list_turn(ltu_list(1)) && core.list_comes_after() == .Some(1)
+    core.note_commands(CommandQueue { ended: 2, taken: 3 })
+    assert core.ask_list_turn(ltu_list(1))
+}

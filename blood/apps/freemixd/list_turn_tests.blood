@@ -191,3 +191,35 @@ test "list turn: commands that go to the disk in one job do not take those with 
         } }
     }
 }
+
+test "list turn: a list whose turn comes between a Preview and the Cut that follows it lets the Cut go first" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, freemix.persistence.JournalLane.Live, freemix.auth.AuthGate.Memory, MediaDriver.Generated, DiscFeeds.Off, freemix.ptz.PtzDesk.Off, ZoneFiles.Off, StatisticsDesk.Off } {
+        provide { freemix.persistence.ProjectPersistence.Behind, CountedReader } { provide { ListEndReader(6) } {
+            let p = lct_project(.Cut)?
+            let core = lct_core(p, [])?
+            let media = std.sync.Mutex.new(lct_media(core, p)?)
+            defer { let _ = std.sync.Mutex.into_inner(move media) }
+            let state = preview_state(core)
+            let desk = peer_desk()
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            for frame in 1..=5 { assert lct_next(state, media, desk, frame) == 0 }
+            assert ltt_send(state, media, desk, "preview", .SelectPreview { input: freemix.protocol.WireInputId { value: p.inputs[3].id.value } })
+            // The list asks when only the Preview waits. The Cut comes after that, for the show that the Preview leaves.
+            assert lct_next(state, media, desk, 6) == 0
+            let cut = bun_command("cut", "cut", .Cut)
+            cut.expected_revision = .Some(0)
+            follow_peer(state, desk, pdt_admin(), cut, "preview")?
+            assert ltt_send(state, media, desk, "later", ltt_take(8))
+            for (frame, revision, item) in [(7u64, 1u64, 4u32), (8, 2, 4), (9, 3, 7), (10, 4, 7)] {
+                assert ltt_writes(state) && disk.turn()
+                turn_peers(state, media, desk, 0)
+                assert ltt_revision(state) == revision && ltt_item(state) == item
+                if revision == 2 { assert (state.with { core => core.show().current_program() }) == .Some(p.inputs[3].id) }
+                assert lct_next(state, media, desk, frame) == 0
+            }
+            assert (desk.with { d => d.waiting.is_empty() }) && !ltt_writes(state)
+            freemix.persistence.JournalLane.close()
+        } }
+    }
+}

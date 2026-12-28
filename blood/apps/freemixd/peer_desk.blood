@@ -232,15 +232,20 @@ priv fn goes_with_others(call: PeerCall) -> bool {
 
 /// For the lists, before each frame.
 priv fn note_peers(state: std.sync.Mutex<freemix.control.ControlCore>, desk: std.sync.Mutex<PeerDesk>) {
-    let queue = desk.with { d => freemix.control.CommandQueue { ended: d.ended, taken: d.ended + d.waiting.len() } }
+    let queue = desk.with { d =>
+        freemix.control.CommandQueue { ended: d.ended, taken: d.ended + d.waiting.len(), tied: !d.waiting.is_empty() && d.waiting[0].behind.is_some() }
+    }
     state.with { mut core => core.note_commands(queue) }
 }
 
-/// How many of those that wait go before a list that asked for the journal. All of them, if none did.
+/// How many of those that wait go before a list that asked for the journal. All of them, if none did. Whoever follows one of them goes with it.
 priv fn PeerDesk.ahead(desk: PeerDesk, state: std.sync.Mutex<freemix.control.ControlCore>) -> u64 {
     let count = desk.waiting.len()
     let first = state.with { core => core.list_comes_after() }
-    if first is .Some(after) { std.num.min(count, after.saturating_sub(desk.ended)) } else { count }
+    let .Some(after) = first else { return count }
+    let ahead = std.num.min(count, after.saturating_sub(desk.ended))
+    while ahead < count && desk.waiting[ahead].behind.is_some() { ahead += 1 }
+    ahead
 }
 
 /// Gives the writer the first few that wait, prepared one on the other. The first that cannot be told now what becomes
