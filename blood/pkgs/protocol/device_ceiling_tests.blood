@@ -31,5 +31,6 @@ test "device ceilings: both kinds are listed after the replay clips, off without
         levels.push(row.millidb)
     }
     assert words == ["stream", "recording", "iso", "replay", "headphones", "patch"].to_vec()
-    assert levels == [.None, .None, .None, .None, .Some(-3_000), .None].to_vec()
+    let wanted: Vec<Option<i32>> = [.None, .None, .None, .None, .Some(-3_000), .None]
+    assert levels == wanted
 }

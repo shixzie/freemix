@@ -7,7 +7,7 @@ test "browser mixer: the headphones and the output patch have a ceiling, and non
         let html = mix_read(mix_open(ctx, .Audio)?)
         assert html.contains("<section class='row' id='ceiling-headphones'><h3>Headphones</h3>") && html.contains("<section class='row' id='ceiling-patch'><h3>Output patch</h3>")
         assert !html.contains("<option value='headphones'>") && !html.contains("<option value='patch'>")
-        let spanish = mix_read(mix_open(Context { es: true, ..ctx }, .Audio)?)
+        let spanish = mix_read(mix_open(mix_ctx("/mixer", true), .Audio)?, true)
         assert spanish.contains("<h3>Auriculares</h3>") && spanish.contains("<h3>Conexionado de salida</h3>")
         assert mix_send(ctx, mix_ceiling(html, "mixer-ceiling-set", "&output=headphones&was=off&ceiling=-2"))?.status == 303
         assert freemix.model.ceiling_of(MixerProbe.show().output_ceilings, .Headphones, 0) == .Some(-2_000)
