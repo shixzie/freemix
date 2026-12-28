@@ -238,6 +238,7 @@ pub fn open_designed_title(input: freemix.types.InputId, instance: u64, design: 
     let .Ok(template) = (try own.compile()) else { return .None }
     let .Ok(runtime) = (try freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(instance))) else { return .None }
     runtime.scene.fields = restore_title_fields(runtime.scene.fields, saved)?
+    if !restore_title_hidden(mut runtime.scene, saved) { return .None }
     let title = ShowTitle { input, runtime, template_id: template.id.value, on_air_channel: .None }
     if !restore_title_animation(mut title, saved) { return .None }
     .Some(move title)
@@ -271,6 +272,9 @@ pub struct TitleDesignPut {
 pub struct TitleDesignBack {
     pub fields: Vec<freemix.model.TitleFieldEntry>
     pub animation: Option<freemix.model.SavedTitleAnimation>
+    /// Elements that a feed hid then, and its mapping.
+    pub hidden: Vec<u64> = []
+    pub hidden_by: Option<str> = .None
 }
 
 priv fn reject_design() -> freemix.command.Rejection {
@@ -319,7 +323,8 @@ priv fn carried_animation(own: Option<freemix.model.SavedTitleAnimation>, design
 /// title's own motion. Take it before the put.
 pub fn title_design_inverse(current: freemix.model.SavedTitleDesign, saved: freemix.model.TitleInput) -> Option<TitleDesignPut> {
     .Some(TitleDesignPut { design: live_title_design(current)?,
-        back: .Some(TitleDesignBack { fields: saved.fields.clone(), animation: saved.animation.clone() }) })
+        back: .Some(TitleDesignBack { fields: saved.fields.clone(), animation: saved.animation.clone(),
+            hidden: saved.hidden.clone(), hidden_by: saved.hidden_by.clone() }) })
 }
 
 /// Puts a design into input `input`, whose record now is `current`. Returns
@@ -352,18 +357,28 @@ pub fn apply_title_design(mut show: ShowState, input: freemix.types.InputId, cur
     let .Ok(scene) = (try template.instantiate(before.runtime.scene.id)) else { return .Err(reject_design()) }
     let back: Vec<freemix.model.TitleFieldEntry> = []
     let motion = base.animation.clone()
+    let veiled: Vec<u64> = []
     if put.back is .Some(old) {
         back = old.fields.clone()
+        veiled = old.hidden.clone()
+        if base.hidden_by.is_none() { base.hidden_by = old.hidden_by.clone() }
         motion = old.animation.clone()
     }
     let .Some(fields) = carried_fields(before.runtime.scene.fields, scene.fields, back) else {
         return .Err(reject_invalid("design", "content_too_large", "the title would hold too much text"))
     }
     scene.fields = fields
+    base.hidden = carried_hidden(before, scene, veiled)
+    let absent = kept_absent(before, scene, base.hidden_by)
+    // The mapping of the newest row, also when no element is lost any more. A project with hidden elements and no name does not open.
+    if base.hidden_by.is_none() && !before.absent.by.is_empty() { base.hidden_by = .Some(before.absent.by.clone()) }
+    if base.hidden.is_empty() { base.hidden_by = .None }
+    scene.hidden = base.hidden.map { id => freemix.titles.ElementId.new(id) }
     let next = before.clone()
     next.runtime.scene = scene
     next.template_id = template.id.value
     next.template_animation = .None
+    next.absent = absent
     base.animation = carried_animation(motion, record)
     if !restore_title_animation(mut next, base) { return .Err(reject_design()) }
     let .Ok(saved) = (try save_title(base, next)) else { return .Err(reject_design()) }

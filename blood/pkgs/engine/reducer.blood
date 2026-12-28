@@ -1279,9 +1279,16 @@ fn apply_command_body(
             apply_title_fields(mut show, input, expected_revision, fields, mut events)?
             .Ok(.None)
         }
-        .FeedTitleFields { input, expected_revision, fields } => {
+        .FeedTitleFields { input, expected_revision, fields, hidden } => {
+            // The whole row is written or none of it.
+            let next: Vec<u64> = if hidden is .Some(change) { feed_hidden_after(show, input, change)? } else { [] }
             if !fields.is_empty() { apply_title_fields(mut show, input, expected_revision, fields, mut events)? }
-            mark_fed_title(mut show, input, fields.is_empty())?
+            let row = true
+            if hidden is .Some(change) {
+                put_title_hidden(mut show, input, next, change, !fields.is_empty(), mut events)?
+                row = !change.by.is_empty()
+            }
+            if row { mark_fed_title(mut show, input, fields.is_empty() && hidden.is_none())? }
             .Ok(.None)
         }
         .SetTitleField { input, field, value } => {

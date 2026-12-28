@@ -154,6 +154,11 @@ priv fn tpl_element_word(e: freemix.protocol.WireDesignElement) -> str {
     match e.kind { .Text { .. } => "Text / Texto", .Image { .. } => "Picture / Imagen", .Shape { .. } => "Shape / Forma", .Clock { .. } => "Clock / Reloj", .Ticker { .. } => "Ticker / Teletipo", .Drawing { .. } => "Drawing / Dibujo" }
 }
 
+/// The design shows the element, and a data feed takes it off the picture.
+priv fn tpl_hidden_by(mapping: str) -> freemix.ui.GuideText {
+    freemix.ui.guide_text("hidden by the data feed ${mapping}", "oculto por la fuente de datos ${mapping}")
+}
+
 priv fn tpl_row_text(s: TplState, row: TplRow, lang: freemix.ui.GuideLanguage) -> str {
     let .Some(d) = s.desk else { return "" }
     let what = match row.key {
@@ -162,7 +167,9 @@ priv fn tpl_row_text(s: TplState, row: TplRow, lang: freemix.ui.GuideLanguage) -
         .Group { id } => "${tpl_members(d.sheet, id).len()} ${vs_say("inside / dentro", lang)}",
         _ => "",
     }
-    if row.hidden { "${what} · ${vs_say("hidden / oculto", lang)}" } else { what }
+    let out = if row.hidden { "${what} · ${vs_say("hidden / oculto", lang)}" } else { what }
+    if row.key is .Element { id } && d.sheet.hidden.contains(id) { out.push(" · ${tpl_hidden_by(d.sheet.hidden_by.clone() ?? "").pick(lang)}") }
+    out
 }
 
 priv fn tpl_open_tab(s: TplState) -> Option<TplTab> {

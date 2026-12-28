@@ -82,6 +82,8 @@ priv struct AdElement {
     style: AdStyle
     content: AdContent
     masks: Option<Vec<AdMask>> = .None
+    /// The data mapping that hides the element now. It is no part of the design, so a definition may hold it and it is not read.
+    hidden_by: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -170,7 +172,7 @@ priv fn ad_design_specs(mut out: Vec<AgentSpec>) {
 
     out.push(agent_spec("designs.get", "Reads a title design's canvas, fonts and the numbers of elements, fields and groups. A title that plays a template file has no design here.",
         .Graphics, GX_READ, false, [ad_design_param()]))
-    out.push(ad_design_page_spec("designs.elements", "Reads a design's elements with their style. Read until next is null or reaches the total."))
+    out.push(ad_design_page_spec("designs.elements", "Reads a design's elements with their style. hiddenBy names the data mapping that hides one now; it is ignored when the element is sent back. Read until next is null or reaches the total."))
     out.push(ad_design_page_spec("designs.fields", "Reads a design's fields and default values. titles.get has the live values. Pictures are not named."))
     out.push(ad_design_page_spec("designs.groups", "Reads a design's element groups."))
     out.push(agent_spec("designs.create", "Adds a title input with a ready design, animated and off air. It has no logo; an operator can add pictures.",
@@ -559,8 +561,12 @@ priv fn ad_design_data(asked: freemix.protocol.TitleDesignQuery, m: freemix.prot
                 groups: overview.groups,
             })?
         },
-        (.Elements, .Elements { offset, rows: found }) => {
-            for e in found { rows.push(ad_lean(agent_value(ad_element(e))?)) }
+        (.Elements, .Elements { offset, rows: found, hidden, hidden_by }) => {
+            for e in found {
+                let row = ad_element(e)
+                if hidden.contains(e.id) { row.hidden_by = hidden_by.clone() }
+                rows.push(ad_lean(agent_value(row)?))
+            }
             ad_design_page(asked, "elements", offset, rows)?
         },
         (.Fields, .Fields { offset, rows: found }) => {

@@ -127,7 +127,7 @@ priv fn append_kind(ids: AppendIds, input: freemix.model.Input) -> freemix.model
             fail WorkflowFault.Append { detail: "input ${input.id.value} uses a folder; choose an explicit list of slides before appending" },
         .Title { title } => {
             check_append_title(input.id.value, title)?
-            .Title { title: freemix.model.TitleInput { fed_revision: .None, ..title.clone() } }
+            .Title { title: freemix.model.TitleInput { fed_revision: .None, hidden: [], hidden_by: .None, ..title.clone() } }
         },
         .Color | .Media { .. } | .Image { .. } | .Document { .. } | .Slideshow { .. } | .Simulated { .. } |
             .NetworkStream { .. } | .Browser { .. } => input.kind.clone(),

@@ -208,6 +208,7 @@ commit_cost.sh	freemix-journal-probe	-	900	-	persistence	bench	quiet
 daemon_power.sh	freemixd,freemix-cli	e2fsprogs	900	OR-003,RC-012	persistence	check	kernel
 daemon_start.sh	freemixd,freemix-cli	-	900	-	daemon	check	quiet
 data_agent.sh	freemixd,freemix-cli	-	900	GX-004,GX-005	data-feeds	check	-
+data_rules.sh	freemixd,freemix-cli	-	900	GX-005	data-feeds	check	-
 data_mysql.sh	-	mariadb,mysql	900	GX-004	data-feeds	check	-
 deep_islands.sh	freemixd,freemix-cli	-	900	SW-009	color	check	quiet
 doctor_tools.sh	freemixd,freemix-cli,freemix-desktop	chromium,libreoffice-impress,poppler-utils,pipewire,wireplumber,fontconfig,dbus	900	RC-015	agents	check	chromium

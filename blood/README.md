@@ -472,6 +472,50 @@ a restart. The mode is the one that the desktop has set; another `mode=` is
 reported as `mode_fallback`. The windows take no key and no click. There is no
 output on Wayland alone; under Xwayland the compositor decides what is seen.
 `tools/e2e/x11_output.sh` shows all of this on Xvfb.
+## Title data: rules, numbers and dates
+
+`freemixd --data-feeds FILE` fills titles from files, web addresses, databases and pushes. In the file, a field of a
+title may have a `rule` that changes the value on its way, and a `fallback`:
+
+```json
+{"field": 2, "column": "votes", "kind": "text", "fallback": "–",
+ "rule": {"number": {"divide": 1000}, "format": {"decimals": 1, "thousands": ".", "point": ","}, "suffix": " k"}}
+{"field": 3, "column": "kickoff", "kind": "text", "fallback": "TBC",
+ "rule": {"date": {"pattern": "%d.%m. %H:%M", "utc_offset": "+01:00", "source_offset": "Z"}}}
+```
+
+- `format` writes 0 to 6 decimals. Halves round away from zero, unless `number` has the
+  `rounding` `truncate`, or `reject`, which shows the fallback instead. So does a value that is no number.
+- `date` reads `2026-12-28`, or with a time `2026-12-28T20:15:00+01:00`; with `"input": "seconds"` it reads seconds since
+  1970. `utc_offset` is the offset to show.
+  - A time that names its own offset is moved from that to `utc_offset`.
+  - A time without an offset has `source_offset`. Without `source_offset` it is shown as it is written.
+  - A date without a time is a day and is never moved. A spreadsheet cell at exactly midnight arrives as such a date.
+- **Daylight saving is not followed.** When the clocks change, times that name an offset, and times with a
+  `source_offset`, are one hour wrong on air until `utc_offset` has its new value. For the file this needs a restart of
+  the daemon. A mapping that an agent added is removed and added again with the new offset, without a restart.
+- An agent gives the same words to `data.map` (see Agents below), without a change of the file.
+
+A title of the file may also have `elements`. Each hides one element of the design by one cell of the row:
+
+```json
+"elements": [{"element": 4, "column": "live"},
+             {"element": 5, "column": "status", "hide_when": "on", "off_word": "no"}]
+```
+
+- A cell is off when it is empty, `false`, 0, an empty list, or `off_word`. A column that the source does not have is
+  empty, and names are exact (`Live` is not `live`): the preview of the row then says that the source has no such column.
+  `hide_when` `off` (the default) hides the element while the cell is off, `on` while it is not.
+- `element` is the number in the design. If the title does not have it, at the start or after a design edit, the row is
+  written without it and the mapping lists the element as `missing`. When undo brings it back, it follows the newest
+  row at once. `data.map` still refuses an element that the title does not have.
+- The design does not change: an element that a feed hides still works as a mask, and Studio's Templates page and
+  `designs.elements` name the mapping that hides it. It is no undo step.
+- Nobody can show a hidden element by hand, also not while the mapping is on hold or its source fails. Ways out: choose
+  another row, remove the mapping if an agent added it, restart without the rule, or duplicate the title, because the
+  copy shows everything. For a title from a template file only the preview of the mapping's row tells that it is hidden.
+- Holding the mapping, a source that fails and a restart keep the last state. Without the rule, the mapping or the
+  data feed file the daemon shows the element again.
 
 ## Live visuals
 

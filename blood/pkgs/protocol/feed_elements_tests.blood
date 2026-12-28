@@ -1,0 +1,57 @@
+namespace freemix.protocol
+
+test "data feeds: an added mapping names elements to hide, and one without them keeps its bytes" {
+    let bind = FeedDeskBind { id: "low", source: "scores", input: WireInputId { value: 7 }, row: .Some(0), fields: [FeedDeskBindField { field: 1, column: "name", kind: "text" }] }
+    bind.validate()?
+    assert !std.json.encode(bind).contains("elements")
+    bind.elements = [FeedElementRule { element: 4, column: "live" }, FeedElementRule { element: 5, column: "status", hide_when: "on", off_word: .Some("no") }]
+    bind.validate()?
+    let text = std.json.encode(bind)
+    assert text.contains("\"elements\":[{\"element\":4,\"column\":\"live\",\"hide_when\":\"off\"},{") && std.json.decode<FeedDeskBind>(text)? == bind
+    assert std.json.decode<FeedElementRule>("{\"element\":4,\"column\":\"live\"}")? == bind.elements[0]
+    assert (try std.json.decode<FeedElementRule>("{\"element\":4,\"column\":\"live\",\"when\":\"on\"}")).is_err()
+    let many: Vec<FeedElementRule> = []
+    for id in 1..MAX_FEED_ELEMENTS + 2 { many.push(FeedElementRule { element: id, column: "live" }) }
+    let bad: Vec<Vec<FeedElementRule>> = [[FeedElementRule { element: 0, column: "live" }], [FeedElementRule { element: 4, column: "" }],
+        [FeedElementRule { element: 4, column: "live", hide_when: "never" }], [FeedElementRule { element: 4, column: "live", off_word: .Some("") }], many]
+    for elements in bad { assert (try FeedDeskBind { elements: elements.clone(), ..bind.clone() }.validate()).is_err() }
+}
+
+test "data feeds: a preview says what the row does to elements" {
+    let p = FeedDeskPreview { mapping: "lower", asked: .Some(2), ready: true, row: .Some(2), rows: 3, stale: false, writes: true, fields: [], more_fields: 0 }
+    assert !std.json.encode(p).contains("elements")
+    p.elements = [FeedDeskElement { element: 4, name: "Badge", status: "mapped", hides: .Some(true), hidden: false }, FeedDeskElement { element: 5, name: "", status: "fallback", hidden: true }]
+    p.validate()?
+    assert std.json.decode<FeedDeskPreview>(std.json.encode(p))? == p
+    p.elements[1].element = 0
+    assert (try p.validate()).is_err()
+}
+
+test "title author: a page tells which of its elements a feed hides, and one without them keeps its bytes" {
+    let plain = tdp_message(4, .Elements { offset: 0, rows: [tdp_element(1)] })
+    assert !std.json.encode(plain).contains("hidden")
+    let sheet = TitleDesignSheet.new(tdp_server(), tdp_input())
+    assert sheet.install(tdp_message(4, tdp_overview(3)))?
+    let first = tdp_message(4, .Elements { offset: 0, rows: [tdp_element(1), tdp_element(2)], hidden: [2], hidden_by: .Some("scores") })
+    first.validate()?
+    assert std.json.decode<TitleDesignMessage>(std.json.encode(first))? == first
+    assert sheet.install(first)? && sheet.install(tdp_message(4, .Elements { offset: 2, rows: [tdp_element(3)] }))?
+    assert sheet.hidden == [2] && sheet.hidden_by == .Some("scores") && sheet.elements[1].visible
+    let bad: Vec<TitleDesignReply> = [.Elements { offset: 0, rows: [tdp_element(1)], hidden: [2], hidden_by: .Some("scores") },
+        .Elements { offset: 0, rows: [tdp_element(1)], hidden: [1] }, .Elements { offset: 0, rows: [tdp_element(1)], hidden_by: .Some("scores") }]
+    for reply in bad { assert (try tdp_message(4, reply).validate()).is_err() }
+}
+
+test "data feeds: a problem of a mapping names an element that the title has lost, and one of a field keeps its bytes" {
+    assert std.json.encode(FeedDeskProblem { field: 2, status: "coercion" }) == "{\"field\":2,\"status\":\"coercion\"}"
+    let gone = FeedDeskProblem { field: 0, status: "missing", element: .Some(5) }
+    assert std.json.encode(gone) == "{\"field\":0,\"status\":\"missing\",\"element\":5}" && std.json.decode<FeedDeskProblem>(std.json.encode(gone))? == gone
+    let row = fdp_row("lower")
+    let .Some(detail) = row.detail.clone() else { return assert false }
+    for (field, element, fine) in [(0u64, 5u64, true), (0, 0, false), (2, 5, false)] {
+        let next = detail.clone()
+        next.problems = [FeedDeskProblem { field, status: "missing", element: .Some(element) }]
+        row.detail = .Some(next)
+        assert (try row.validate()).is_ok() == fine
+    }
+}

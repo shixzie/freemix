@@ -302,12 +302,9 @@ pub fn numeric_value(value: DataValue) -> DataDecimal fails { FormatError } {
         .Integer(i) => DataDecimal.from_integer(i)
         .Decimal(d) => d
         .Float(fl) => {
-            if fl.is_nan() { fail FormatError.NotANumber("${fl}") }
-            let text = "${fl}"
-            try {
-                DataDecimal.parse(text)?
-            } catch {
-                _ => { fail FormatError.NotANumber("${fl}") }
+            float_decimal(fl) catch {
+                DecimalError.OutOfRange => fail FormatError.NumberOutOfRange
+                _ => fail FormatError.NotANumber("${fl}")
             }
         }
         .String(text) => {
@@ -364,6 +361,13 @@ pub fn UtcOffset.from_hours_minutes(hours: i32, minutes: u32) -> UtcOffset fails
         fail FormatError.OffsetOutOfRange { minutes: if total < 0i64 { -2_147_483_648i32 } else { 2_147_483_647i32 } }
     }
     UtcOffset { minutes: total.to_i32() }
+}
+
+/// `Z`, `+02`, `+0200` or `+02:00`, as a time in ISO 8601 has it.
+pub fn UtcOffset.from_text(text: str) -> Option<UtcOffset> {
+    if text != "Z" && !text.starts_with("+") && !text.starts_with("-") { return .None }
+    let midnight = parse_iso8601("1970-01-02T00:00${text}", .None) catch { _ => return .None }
+    .Some(UtcOffset { minutes: ((86_400 - midnight.seconds) / 60).to_i32() })
 }
 
 pub fn UtcOffset.text(offset: UtcOffset) -> str {
@@ -855,10 +859,17 @@ pub fn DateTimeFormat.with_locale(f: DateTimeFormat, locale: DateLocale) -> Date
     out
 }
 
+/// The offset of a text that names none. A date without a time is a day of the
+/// calendar, not a moment: it is never moved to another day.
+fn DateTimeFormat.own_offset(f: DateTimeFormat, text: str) -> Option<UtcOffset> {
+    // `YYYY-MM-DD`. Every text with a time is longer.
+    if std.text.trim(text).len() == 10 { .Some(f.output_offset) } else { f.naive_offset }
+}
+
 pub fn DateTimeFormat.instant(f: DateTimeFormat, value: DataValue) -> DataTimestamp fails { FormatError } {
     match (f.input, value) {
-        (.Auto, .String(text)) => parse_iso8601(text, f.naive_offset)?
-        (.Iso8601, .String(text)) => parse_iso8601(text, f.naive_offset)?
+        (.Auto, .String(text)) => parse_iso8601(text, f.own_offset(text))?
+        (.Iso8601, .String(text)) => parse_iso8601(text, f.own_offset(text))?
         (.Auto, .Integer(i)) => timestamp_from_unix(DataDecimal.from_integer(i))?
         (.Auto, .Decimal(d)) => timestamp_from_unix(d)?
         (.Auto, .Float(fl)) => {

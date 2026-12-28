@@ -17377,6 +17377,34 @@ msgctxt "studio.f243901a503e"
 msgid "the value has the wrong type"
 msgstr "نوع القيمة غير صحيح"
 
+msgctxt "studio.21fd23cf2278"
+msgid "hidden by the data feed {mapping}"
+msgstr "مخفي بواسطة تدفّق البيانات {mapping}"
+
+msgctxt "studio.42f73741ec54"
+msgid "{name}: stays hidden"
+msgstr "{name}: يبقى مخفيًا"
+
+msgctxt "studio.35f315237bea"
+msgid "{name}: will be hidden"
+msgstr "{name}: سيُخفى"
+
+msgctxt "studio.547beefaef1d"
+msgid "{name}: will be shown again"
+msgstr "{name}: سيظهر من جديد"
+
+msgctxt "studio.72307b1e6c2a"
+msgid "{name}: stays shown"
+msgstr "{name}: يبقى ظاهرًا"
+
+msgctxt "studio.870228b16270"
+msgid " · PROBLEM, the source has no such column"
+msgstr " · مشكلة، لا يحتوي المصدر على هذا العمود"
+
+msgctxt "studio.691e185c3197"
+msgid "{name}: PROBLEM, the title has no such element"
+msgstr "{name}: مشكلة، لا يحتوي العنوان على هذا العنصر"
+
 msgctxt "studio.1c7b4392c961"
 msgid "its column is not in the source"
 msgstr "عموده غير موجود في المصدر"
@@ -17401,9 +17429,17 @@ msgctxt "studio.60506c1b7606"
 msgid "the number is out of range"
 msgstr "العدد خارج النطاق"
 
+msgctxt "studio.e3d09cf5c10c"
+msgid "the value is not a date in the expected form"
+msgstr "القيمة ليست تاريخًا بالصيغة المتوقعة"
+
 msgctxt "studio.b40746369230"
 msgid "the value cannot be used ({status})"
 msgstr "يتعذّر استخدام القيمة ({status})"
+
+msgctxt "studio.0aae343747b4"
+msgid "{name}: “{text}” instead, {why}"
+msgstr "{name}: “{text}” بدلًا منها، {why}"
 
 msgctxt "studio.ba8a2ccdeacb"
 msgid "{name}: PROBLEM, {why}"
@@ -17453,9 +17489,9 @@ msgctxt "studio.07ca4ab8cf31"
 msgid "Data feed to control"
 msgstr "تدفّق البيانات المراد التحكم فيه"
 
-msgctxt "studio.76da2793d73a"
-msgid "Feeds are granted in a file when the server starts."
-msgstr "يُصرّح بالتدفّقات في ملف عند بدء تشغيل الخادم."
+msgctxt "studio.bdef3cd00286"
+msgid "Feeds are granted in a file when the server starts. Time offsets in it do not follow daylight saving: when the clocks change, set the new ones and restart."
+msgstr "يُصرّح بالتدفّقات في ملف عند بدء تشغيل الخادم. فروق التوقيت فيه لا تتبع التوقيت الصيفي: عند تغيير الساعة اضبط الفروق الجديدة وأعد التشغيل."
 
 msgctxt "studio.88dbdbade1b1"
 msgid "Data row number"

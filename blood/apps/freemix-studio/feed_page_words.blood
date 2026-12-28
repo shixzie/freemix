@@ -179,7 +179,14 @@ priv fn feed_page_place(s: FeedPageState, d: FeedPageData) -> freemix.ui.GuideTe
             en.push(", following a value")
             es.push(", siguiendo un valor")
         }
-        let bad = detail.problems.len() + detail.more_problems.to_u64()
+        let gone = detail.problems.filter { p => p.element.is_some() }.len()
+        if gone > 0 {
+            let parts = freemix.ui.guide_count(gone, "{n} element that the title does not have", "{n} elements that the title does not have",
+                "{n} elemento que el título no tiene", "{n} elementos que el título no tiene")
+            en.push(", ${parts.en}")
+            es.push(", ${parts.es}")
+        }
+        let bad = detail.problems.len() - gone + detail.more_problems.to_u64()
         if bad > 0 {
             let fields = freemix.ui.guide_count(bad, "{n} field with a problem", "{n} fields with a problem", "{n} campo con problema", "{n} campos con problema")
             en.push(", ${fields.en}")
@@ -252,15 +259,21 @@ priv fn feed_page_field(f: freemix.protocol.FeedDeskValue) -> freemix.ui.GuideTe
     let name = if f.name.is_empty() { "${f.field}" } else { feed_page_plain(f.name) }
     if f.status != "mapped" {
         let why = match f.status {
-            "missing" => freemix.ui.guide_text("the source has no value for it", "la fuente no tiene un valor"),
+            "missing" | "fallback" => freemix.ui.guide_text("the source has no value for it", "la fuente no tiene un valor"),
             "coercion" => freemix.ui.guide_text("the value has the wrong type", "el valor es de otro tipo"),
             "path" => freemix.ui.guide_text("its column is not in the source", "su columna no está en la fuente"),
             "transform" => freemix.ui.guide_text("its conversion failed", "falló su conversión"),
-            "rule_not_text" => freemix.ui.guide_text("the value cannot be shown as text", "el valor no se puede mostrar como texto"),
-            "rule_not_number" => freemix.ui.guide_text("the value is not a number", "el valor no es un número"),
-            "rule_fraction" => freemix.ui.guide_text("the number has decimals that are not allowed", "el número tiene decimales no permitidos"),
-            "rule_out_of_range" => freemix.ui.guide_text("the number is out of range", "el número está fuera de rango"),
+            "rule_not_text" | "fallback_not_text" => freemix.ui.guide_text("the value cannot be shown as text", "el valor no se puede mostrar como texto"),
+            "rule_not_number" | "fallback_not_number" => freemix.ui.guide_text("the value is not a number", "el valor no es un número"),
+            "rule_fraction" | "fallback_fraction" => freemix.ui.guide_text("the number has decimals that are not allowed", "el número tiene decimales no permitidos"),
+            "rule_out_of_range" | "fallback_out_of_range" => freemix.ui.guide_text("the number is out of range", "el número está fuera de rango"),
+            "rule_not_date" | "fallback_not_date" => freemix.ui.guide_text("the value is not a date in the expected form", "el valor no es una fecha en la forma esperada"),
             _ => freemix.ui.guide_text("the value cannot be used (${f.status})", "el valor no sirve (${f.status})"),
+        }
+        // The title gets the fallback of the launch file.
+        if f.status.starts_with("fallback") && f.value is .Some(instead) {
+            let text = feed_page_plain(instead)
+            return freemix.ui.guide_text("${name}: “${text}” instead, ${why.en}", "${name}: “${text}” en su lugar, ${why.es}")
         }
         return freemix.ui.guide_text("${name}: PROBLEM, ${why.en}", "${name}: PROBLEMA, ${why.es}")
     }
@@ -300,15 +313,45 @@ priv fn feed_page_preview_head(s: FeedPageState, d: FeedPageData) -> freemix.ui.
     freemix.ui.guide_text(en, es)
 }
 
-/// Up to `room` lines, fields with a problem first.
+/// What the row does to an element of the title.
+priv fn feed_page_element(e: freemix.protocol.FeedDeskElement) -> freemix.ui.GuideText {
+    let name = if e.name.is_empty() { "${e.element}" } else { feed_page_plain(e.name) }
+    if e.status == "missing" { return freemix.ui.guide_text("${name}: PROBLEM, the title has no such element", "${name}: PROBLEMA, el título no tiene ese elemento") }
+    let fate = feed_page_fate(e, name)
+    if e.status != "fallback" { return fate }
+    // It counts as an empty cell, so a wrong name would look like a value.
+    let en = fate.en.clone()
+    let es = fate.es.clone()
+    en.push(" · PROBLEM, the source has no such column")
+    es.push(" · PROBLEMA, la fuente no tiene esa columna")
+    freemix.ui.guide_text(en, es)
+}
+
+priv fn feed_page_fate(e: freemix.protocol.FeedDeskElement, name: str) -> freemix.ui.GuideText {
+    let hides = e.hides ?? e.hidden
+    if hides && e.hidden { return freemix.ui.guide_text("${name}: stays hidden", "${name}: sigue oculto") }
+    if hides { return freemix.ui.guide_text("${name}: will be hidden", "${name}: se ocultará") }
+    if e.hidden { return freemix.ui.guide_text("${name}: will be shown again", "${name}: volverá a verse") }
+    freemix.ui.guide_text("${name}: stays shown", "${name}: sigue visible")
+}
+
+/// Up to `room` lines, fields with a problem first and elements last.
 priv fn feed_page_preview_lines(s: FeedPageState, d: FeedPageData, room: u64) -> Vec<freemix.ui.GuideText> {
     let out: Vec<freemix.ui.GuideText> = []
     let .Some(p) = feed_page_preview(s, d) else { return out }
     if room == 0 || p.row.is_none() { return out }
     let total = p.fields.len() + p.more_fields.to_u64()
-    let shown = if total > room { std.num.min(room - 1, p.fields.len()) } else { p.fields.len() }
+    // Elements have half the lines at most.
+    let below = std.num.min(p.elements.len(), room / 2)
+    let top = room - below
+    let shown = if total > top { std.num.min(top - 1, p.fields.len()) } else { p.fields.len() }
     for trouble in [true, false] { for f in p.fields { if (f.status != "mapped") == trouble && out.len() < shown { out.push(feed_page_field(f)) } } }
     if total > shown { out.push(freemix.ui.guide_count(total - shown, "and {n} more field", "and {n} more fields", "y {n} campo más", "y {n} campos más")) }
+    let said = if p.elements.len() > room - out.len() { std.num.max(room - out.len(), 1) - 1 } else { p.elements.len() }
+    let last = out.len() + said
+    for trouble in [true, false] { for e in p.elements { if (e.status != "mapped") == trouble && out.len() < last { out.push(feed_page_element(e)) } } }
+    let rest = p.elements.len() - said
+    if rest > 0 && out.len() < room { out.push(freemix.ui.guide_count(rest, "and {n} more element", "and {n} more elements", "y {n} elemento más", "y {n} elementos más")) }
     out
 }
 
@@ -327,7 +370,7 @@ priv fn feed_page_guides(mut o: Vec<GuideEntry>) {
 }
 
 priv fn feed_page_fields(mut o: Vec<GuideEntry>) {
-    guide_field(mut o, "feeds.mapping", .Open, "Data feed to control", "Fuente que se controla", "Feeds are granted in a file when the server starts.", "Las fuentes se conceden en un archivo al arrancar el servidor.")
+    guide_field(mut o, "feeds.mapping", .Open, "Data feed to control", "Fuente que se controla", "Feeds are granted in a file when the server starts. Time offsets in it do not follow daylight saving: when the clocks change, set the new ones and restart.", "Las fuentes se conceden en un archivo al arrancar el servidor. Los desfases horarios que contiene no siguen el horario de verano: al cambiar la hora, pon los nuevos y reinicia.")
     guide_field(mut o, "feeds.row", .Open, "Data row number", "Número de fila", "Counted from 0. Nothing happens until you press a button.", "Se cuenta desde 0. No pasa nada hasta que pulses un botón.")
     guide_field(mut o, "feeds.value", .Open, "Value in the key column", "Valor en la columna clave", "For example a player's number. Only one row may have it.", "Por ejemplo, el dorsal de un jugador. Solo una fila puede tenerlo.")
 }

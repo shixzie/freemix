@@ -14,7 +14,7 @@ pub struct FeedBinding {
 
 /// `left` is the revision a feed last wrote, from the project; the last number of
 /// a field is the revision it changed at.
-priv struct FeedDesign { revision: u64, left: Option<u64>, fields: Vec<(freemix.titles.FieldId, freemix.titles.FieldType, u64)> }
+priv struct FeedDesign { revision: u64, left: Option<u64>, fields: Vec<(freemix.titles.FieldId, freemix.titles.FieldType, u64)>, elements: Vec<u64> }
 
 /// A mapped input as the show has it now. `design` is absent while the title
 /// is still being prepared.
@@ -28,6 +28,8 @@ pub struct FeedBatch {
     pub binding: FeedBinding
     pub stale: bool
     pub command: freemix.engine.EngineCommand
+    /// What the same row does to the elements of the title.
+    pub hidden: Option<freemix.engine.FeedHidden> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -112,6 +114,7 @@ pub struct FeedDeskRow {
     serial: u64
     last: Option<freemix.protocol.FeedDeskOutcome>
     link: Option<freemix.data.ProviderLinkDesk>
+    elements: Vec<FeedElement>
 }
 
 pub struct FeedDeskView {
@@ -186,6 +189,8 @@ pub shareable service DataFeeds default DataFeeds.Off {
     /// Wakes the worker. Cheap to call on every frame.
     fn tick(now_ms: u64)
     fn ready() -> Option<FeedBatch>
+    /// The elements that a mapping may hide, for each title with one that has not ended. Nothing else may keep them hidden.
+    fn hides() -> Vec<(freemix.types.InputId, Vec<u64>)>
     fn settle(batch: u64, outcome: FeedOutcome) -> bool
     /// Lets a held mapping write again over the title as it is at `revision`.
     /// Only an operator's explicit choice should call this.
@@ -246,6 +251,7 @@ pub layer DataFeeds.Off: DataFeeds {
     fn bind(targets: [FeedTarget]) {}
     fn tick(now_ms: u64) {}
     fn ready() -> Option<FeedBatch> { .None }
+    fn hides() -> Vec<(freemix.types.InputId, Vec<u64>)> { [] }
     fn settle(batch: u64, outcome: FeedOutcome) -> bool { false }
     fn resume(mapping: str, revision: u64) -> bool { false }
     fn open_pushes(wall_ms: u64) {}
@@ -306,7 +312,8 @@ priv fn release_feed_wake(move ch: std.sync.Channel<u8>) { std.sync.Channel.rele
 priv fn release_feed_jobs(move ch: std.sync.Channel<freemix.data.ProviderJob>) { std.sync.Channel.release(move ch) }
 
 /// Decides one mapping from what the show has now. Once sealed, a different
-/// generation or design detaches it for the rest of the run.
+/// generation or design detaches it for the rest of the run. An element that is
+/// gone does not: the row is written without it, and the desk says `missing`.
 priv fn bind_slot(link: FeedLink, state: FeedSlotState, target: Option<FeedTarget>) -> (FeedSlotState, Option<u64>) {
     let .Some(found) = target else { return (.Detached, .None) }
     if found.binding.template_uri != link.template_uri { return (.Detached, .None) }
@@ -332,13 +339,13 @@ priv fn FeedSeat.waiting(seat: FeedSeat) -> bool {
 priv fn feed_picks_row(change: freemix.protocol.FeedDeskChange) -> bool { change is .Row { .. } | .Move { .. } | .Key { .. } }
 
 /// The launch key column, or `named` if it is that one or is already shown on
-/// the title. Any other column could be searched for values nobody granted.
+/// the title. Any other column could be searched for values nobody granted, also one that only hides an element.
 priv fn feed_key_column(link: FeedLink, named: Option<str>) -> Option<str> {
     let launched: Option<str> = match link.spec.selection { .Key { column, .. } => .Some(column.clone()), _ => .None }
     let .Some(name) = named else { return launched }
     if launched == .Some(name.clone()) { return launched }
     let path = freemix.data.DataPath.root().field(name)
-    if (link.spec.bindings.any { b => b.source == path }) { .Some(name.clone()) } else { .None }
+    if (link.spec.bindings.any { b => b.source == path && !(b.rule is .Some(rule) && rule.hide.is_some()) }) { .Some(name.clone()) } else { .None }
 }
 
 /// Takes back title writes that nobody has submitted yet, so that an old row
@@ -492,6 +499,17 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
         mail.with { mut m =>
             if m.batches.is_empty() { return Option<FeedBatch>.None }
             m.batches.try_remove(0)
+        }
+    }
+
+    fn hides() -> Vec<(freemix.types.InputId, Vec<u64>)> {
+        mail.with { m =>
+            let out: Vec<(freemix.types.InputId, Vec<u64>)> = []
+            for i in 0..m.table.len() {
+                if m.spots[i] != .Used || m.slots[i] is .Detached || m.table[i].elements.is_empty() { continue }
+                out.push((m.table[i].input, m.table[i].elements.map { e => e.id }))
+            }
+            out
         }
     }
 
@@ -730,7 +748,7 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
                 rows.push(FeedDeskRow {
                     id: link.spec.id.clone(), source: link.spec.source_id.clone(), slot: m.slots[i]
                     binding: FeedBinding { input: link.input, generation, template_uri: link.template_uri.clone() }
-                    serial: m.seats[i].serial, last: m.seats[i].last, link: place
+                    serial: m.seats[i].serial, last: m.seats[i].last, link: place, elements: link.elements.clone()
                 })
             }
             let provider = m.summary.clone()
@@ -830,7 +848,7 @@ pub fn feed_targets(wanted: [freemix.types.InputId], show: freemix.engine.ShowSt
                 .Some(row) => match row.saved_kind { .Some(.Title { title }) => title.fed_revision, _ => .None }
                 .None => .None
             }
-            design = .Some(FeedDesign { revision: live.revision, left, fields })
+            design = .Some(FeedDesign { revision: live.revision, left, fields, elements: show.titles[i].runtime.scene.elements.map { e => e.id.value } })
         }
         out.push(FeedTarget { binding, design })
     }
@@ -877,9 +895,25 @@ priv struct FeedDesk {
     shown: Vec<freemix.data.ProviderLinkDesk> = []
 }
 
-priv fn feed_command(link: FeedLink, batch: freemix.data.ProviderTitleBatch) -> Option<freemix.engine.EngineCommand> {
+/// What a row does to an element. The provider empties text when the row is gone, which counts as an empty cell.
+priv fn feed_hides(elements: [FeedElement], id: u64, value: freemix.data.TitleFieldValue) -> Option<bool> {
+    let .Text(word) = value else { return .None }
+    for element in elements {
+        if element.id != id { continue }
+        return .Some(if word.is_empty() { element.empty } else { word == freemix.data.TITLE_HIDE })
+    }
+    .None
+}
+
+priv fn feed_command(link: FeedLink, batch: freemix.data.ProviderTitleBatch) -> Option<(freemix.engine.EngineCommand, Option<freemix.engine.FeedHidden>)> {
     let fields: Vec<freemix.titles.FieldUpdate> = []
+    let hidden = freemix.engine.FeedHidden { by: link.spec.id.clone() }
     for update in batch.updates {
+        if feed_element_id(update.field_id) is .Some(element) {
+            let .Some(hide) = feed_hides(link.elements, element, update.value) else { return .None }
+            if hide { hidden.hide.push(element) } else { hidden.show.push(element) }
+            continue
+        }
         let id = std.num.parse_u64(update.field_id) catch { _ => return .None }
         let value: freemix.titles.FieldValue = match update.value {
             .Text(text) => .Text(text.clone())
@@ -890,7 +924,8 @@ priv fn feed_command(link: FeedLink, batch: freemix.data.ProviderTitleBatch) -> 
         }
         fields.push(freemix.titles.FieldUpdate.new(freemix.titles.FieldId.new(id), value))
     }
-    .Some(.SetTitleFields { input: link.input, expected_revision: batch.expected_revision, fields })
+    let command = freemix.engine.EngineCommand.SetTitleFields { input: link.input, expected_revision: batch.expected_revision, fields }
+    .Some((command, if link.elements.is_empty() { .None } else { .Some(hidden) }))
 }
 
 priv fn feed_link_result(error: freemix.data.ProviderLinkError) -> freemix.protocol.FeedDeskResult {
@@ -995,8 +1030,8 @@ priv fn feed_turn(mut desk: FeedDesk, launch: FeedLaunch, move work: FeedWork, n
         for link in desk.table {
             if link.spec.id != batch.link_id { continue }
             match feed_command(link, batch) {
-                .Some(command) => batches.push(FeedBatch {
-                    id: batch.batch_id, mapping: batch.link_id.clone(), stale: batch.stale, command
+                .Some((command, hidden)) => batches.push(FeedBatch {
+                    id: batch.batch_id, mapping: batch.link_id.clone(), stale: batch.stale, command, hidden
                     binding: FeedBinding { input: link.input, generation: 0, template_uri: link.template_uri.clone() }
                 })
                 .None => { let _ = provider.settle(batch.batch_id, .Refused) }
