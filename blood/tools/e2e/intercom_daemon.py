@@ -52,16 +52,24 @@ class Crew(Studio):
 
 
 class Operator(threading.Thread):
-    """Studio's side of the talk desk: one lease, 20 ms of a tone at a time."""
+    """Studio's side of the talk desk: one lease, 20 ms of a tone at a time. It sends as Studio does
+    (pkgs/routing/talkback_link.blood): sound that has waited for more than 120 ms is left out, and no more than 12 posts are
+    without an answer. So after a stall it does not catch up with everything at once, which the daemon refuses as `Busy`.
+    Unlike Studio it also posts while no key is down, and any refusal ends it."""
+    HELD, UNANSWERED = 6, 12        # blocks of sound, posts
+
     def __init__(self, studio):
         super().__init__(daemon=True)
         self.s = socket.create_connection(("127.0.0.1", studio.control), 10)
-        self.f = self.s.makefile("rb")
         self.n, self.lease, self.key, self.frame, self.level = 0, None, 0, 0, 0.0
-        self.on, self.sent, self.first, self.lock, self.why = True, 0, None, threading.Lock(), None
+        self.on, self.first, self.lock, self.why = True, None, threading.Lock(), None
         self.slow = []   # when each block was with the daemon, and how late
+        self.left_out = []   # when a block was left out
+        self.news = threading.Condition()
+        self.posted, self.answers, self.ended = {}, {}, None    # sound without an answer, other answers, why nothing more comes
         self.s.sendall(("Bearer %s\n" % studio.keys["OPERATOR"]).encode())
         self.say({"Handshake": {"0": {"protocol": VERSION, "build": "0.1.0", "client_type": "Studio", "desired_role": "Operator", "resume_cursor": None}}})
+        threading.Thread(target=self.listen, daemon=True).start()
         status = self.ask("Status")["Status"]["0"]
         status = self.ask({"Claim": {"run": status["run"]}})["Status"]["0"]
         self.lease, self.key = status["lease"], status["key"]
@@ -69,29 +77,69 @@ class Operator(threading.Thread):
             raise Failed("no lease: %s" % status)
 
     def say(self, message):
-        self.s.sendall((json.dumps({"Client": {"0": message}}, separators=(",", ":")) + "\n").encode())
-
-    def ask(self, action):
-        """Heartbeats are answered, everything else that is not the answer is passed over."""
         with self.lock:
+            self.s.sendall((json.dumps({"Client": {"0": message}}, separators=(",", ":")) + "\n").encode())
+
+    def listen(self):
+        """Heartbeats are answered, everything else that is no answer is passed over."""
+        held, why = b"", "the control session ended"
+        self.s.settimeout(0.5)
+        try:
+            while self.on:
+                try:
+                    part = self.s.recv(65536)
+                except socket.timeout:
+                    continue
+                if not part:
+                    break
+                *lines, held = (held + part).split(b"\n")
+                for text in lines:
+                    self.take(json.loads(text))
+        except (OSError, ValueError) as e:
+            why = repr(e)
+        with self.news:
+            self.ended = why
+            self.news.notify_all()
+
+    def take(self, got):
+        beat, answer = deep_row(got, "Heartbeat"), deep_row(got, "Talkback")
+        if beat:
+            self.say({"HeartbeatAcknowledgement": {"0": {"server": beat["server"], "heartbeat_sequence": beat["sequence"], "received_at_ms": int(time.monotonic() * 1000)}}})
+        if answer:
+            with self.news:
+                due = self.posted.pop(answer["request_id"], None)
+                if due is None:
+                    self.answers[answer["request_id"]] = answer["answer"]
+                else:
+                    self.slow.append((time.time(), time.monotonic() - due))
+                    if "Refused" in answer["answer"] and not self.why:
+                        self.why = "a block of sound was refused: %s" % answer["answer"]
+                self.news.notify_all()
+
+    def request(self, action, due=None):
+        """`due` is for sound: the moment at which its microphone had it."""
+        with self.news:
             self.n += 1
             name = "op-%d" % self.n
-            self.say({"Talkback": {"0": {"request_id": name, "action": action}}})
-            while True:
-                text = self.f.readline()
-                if not text:
-                    raise Failed("the control session ended")
-                got = json.loads(text)
-                beat, answer = deep_row(got, "Heartbeat"), deep_row(got, "Talkback")
-                if beat:
-                    self.say({"HeartbeatAcknowledgement": {"0": {"server": beat["server"], "heartbeat_sequence": beat["sequence"], "received_at_ms": int(time.monotonic() * 1000)}}})
-                if answer and answer["request_id"] == name:
-                    if "Refused" in answer["answer"]:
-                        raise Failed("refused: %s for %s" % (answer["answer"], str(action)[:200]))
-                    return answer["answer"]
+            if due is not None:
+                self.posted[name] = due
+        self.say({"Talkback": {"0": {"request_id": name, "action": action}}})
+        return name
+
+    def ask(self, action):
+        name = self.request(action)
+        with self.news:
+            self.news.wait_for(lambda: name in self.answers or self.ended, 10)
+            if name not in self.answers:
+                raise Failed(self.ended or "no answer in 10 s to %s" % str(action)[:200])
+            answer = self.answers.pop(name)
+        if "Refused" in answer:
+            raise Failed("refused: %s for %s" % (answer, str(action)[:200]))
+        return answer
 
     def lateness(self, since):
-        return "the operator's blocks were %.0f ms late at most" % max((1000 * late for now, late in list(self.slow) if now >= since), default=-1)
+        return "the operator's blocks were %.0f ms late at most, %d left out" % (
+            max((1000 * late for now, late in list(self.slow) if now >= since), default=-1), sum(now >= since for now in list(self.left_out)))
 
     def talk(self, channel, on):
         status = self.ask({"TalkChannel": {"lease": self.lease, "channel": channel, "on": on}})["Status"]["0"]
@@ -99,22 +147,32 @@ class Operator(threading.Thread):
         return status
 
     def run(self):
-        begin, blocks = time.monotonic(), 0
+        begin, wall, blocks, held = time.monotonic(), time.time(), 0, []
         try:
-            while self.on:
+            while self.on and not self.why:
+                now = time.monotonic()
+                while begin + blocks * 0.02 <= now:
+                    # A microphone's block ends when it is due, also if this thread comes later.
+                    held.append((blocks * 960, blocks * 0.02, self.level))
+                    blocks += 1
+                self.left_out += [time.time()] * (len(held) - self.HELD)
+                del held[:-self.HELD]
+                while held and len(self.posted) < self.UNANSWERED:
+                    self.frame, due, level = held.pop(0)
+                    pcm = b"".join(struct.pack("<h", int(32767 * level * math.sin(2 * math.pi * OPERATOR * (self.frame + i) / 48000))) for i in range(960))
+                    if level and self.first is None:
+                        self.first = wall + due - 0.02
+                    self.request({"Exchange": {"lease": self.lease, "key": self.key, "sound": {"first_frame": self.frame, "pcm": base64.urlsafe_b64encode(pcm).decode().rstrip("=")}}}, begin + due)
+                if self.ended:
+                    raise Failed(self.ended)
                 pause = begin + blocks * 0.02 - time.monotonic()
-                if pause > 0:
+                if held:
+                    with self.news:
+                        self.news.wait_for(lambda: len(self.posted) < self.UNANSWERED or self.ended or self.why, max(0, pause))
+                elif pause > 0:
                     time.sleep(pause)
-                level, at = self.level, time.time()
-                pcm = b"".join(struct.pack("<h", int(32767 * level * math.sin(2 * math.pi * OPERATOR * (self.frame + i) / 48000))) for i in range(960))
-                if level and self.first is None:
-                    self.first = at - 0.02  # a microphone's block ends now
-                self.ask({"Exchange": {"lease": self.lease, "key": self.key, "sound": {"first_frame": self.frame, "pcm": base64.urlsafe_b64encode(pcm).decode().rstrip("=")}}})
-                self.frame += 960
-                blocks += 1
-                self.slow.append((time.time(), time.monotonic() - begin - (blocks - 1) * 0.02))
         except (Failed, OSError, ValueError) as e:
-            self.why = str(e)
+            self.why = self.why or str(e)
 
 
 def deep_row(value, name):
@@ -435,7 +493,6 @@ def show(held):
     desk.join(3)
     check("the operator's session had no fault", desk.why is None, desk.why or "")
     desk.s.close()
-    desk.f.close()
     wait("the operator's session ends and with it the talk", 4, lambda: max(map(abs, listener.last(0.5))) < 0.001, 0.05)
     listener.on = False
     listener.join(3)
