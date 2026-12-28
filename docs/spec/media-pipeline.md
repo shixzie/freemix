@@ -104,12 +104,16 @@ A file is probed for its field order, a camera's is the scan mode saved with the
 input, and a network stream says it with every picture. A stream that begins
 interlaced is opened again with a deinterlacer at once. One that turns
 interlaced later (a channel after a film, a camera after its slate) gets a
-second connection beside the first over SRT, UDP and RTP, and the first plays on
-until the other has pictures. Over HTTP (playlists too), RTSP, RTMP and TCP a second
-connection might start a recording again from its beginning, on air. So there,
-and where a server takes one reader only, the pictures stay combed until the
-next connection, which has the deinterlacer: close and open the input to have it
-at once. A progressive stream has no deinterlacer and none of its delay.
+second connection beside the first over SRT and over multicast UDP and RTP, and
+the first plays on until the other has pictures. Over HTTP (playlists too),
+RTSP, RTMP and TCP a second connection might start a recording again from its
+beginning, on air. So there, over unicast UDP and RTP, whose port only one
+reader can have, and where a server takes one reader only, the pictures stay
+combed until the next connection of the open input, which has the deinterlacer.
+A live stream has it at once when the operator closes and opens its input. That
+does not help a recording: it begins with its progressive part again, and is
+combed again after the turn. A progressive stream has no deinterlacer and none
+of its delay.
 
 A camera on Linux opens in one of the modes it lists: the nearest size to the
 saved one, then the nearest rate, then the best pixel format, raw before Motion
