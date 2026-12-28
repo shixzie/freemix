@@ -4,12 +4,12 @@ Every wall picture names the frame of the show it was drawn on, and Program is r
 picture is held to the recording of that same frame: which input was on Program, which picture of its movie, and with that the
 tally. Every other movie goes on by one picture a frame, but for the ticks on which the daemon says that it was not ready. A
 wall whose movies stand still, or whose tally comes one frame after the cut, is wrong. How long a picture takes to a panel is not measured: this script runs beside other work."""
-import collections, os, random, sys, threading, time
+import bisect, collections, os, random, sys, threading, time
 
 sys.path.insert(0, "tools/e2e")
 from hostile_wire import version
 from schedule_media import checksum
-from switcher_kit import WORK, Daemon, NoVerdict, Session, check, code, luma, must, new_show, note, qoi, run
+from switcher_kit import WORK, Daemon, Session, check, code, judged, luma, must, new_show, note, qoi, run
 
 SECONDS, CUTS, CLICKS = 180, 25, 60               # goes on until all three are reached
 LENGTH, CLIP = 4000, WORK + "/program.mp4"
@@ -168,8 +168,7 @@ def main():
     end, cuts = time.monotonic() + SECONDS, 0
     while time.monotonic() < end or cuts < CUTS or op.taken < CLICKS:
         must("both panels read on", all(p.is_alive() for p in panels), [p.why for p in panels])
-        if time.monotonic() > end + 300 or op.buses()[1] > LENGTH - 150:
-            raise NoVerdict("the computer was too slow for this script: %d cuts and %d clicks before the movies end" % (cuts, op.taken))
+        must("the orders are done before the movies end", time.monotonic() < end + 300 and op.buses()[1] <= LENGTH - 150, "%d cuts and %d clicks" % (cuts, op.taken))
         slot = pick.choice((1, 2))
         # The four corners of a cell belong to it as its middle does.
         spot = pick.choice([(0, 0), (CELL_W - 1, 0), (0, CELL_H - 1), (CELL_W - 1, CELL_H - 1), (80, 90), (pick.randrange(CELL_W), pick.randrange(CELL_H))])
@@ -214,7 +213,7 @@ def main():
     black = next((i for i, c in enumerate(recorded) if c), 0)
     must("every recorded picture after the black start is one of a movie, whole", all(c and c[0] % 8 == 0 for c in recorded[black:]), recorded[black:].count(None))
     note("%d pictures of Program recorded, the first %d of them black" % (len(recorded), black))
-    judge(orders, [Wall(*picture) for panel in panels for picture in panel.seen], [(mark // 8, number) for mark, number in recorded[black:]], d.holes().get("recorder 1", 0), d.starved, d.blame)
+    judge(orders, [Wall(*picture) for panel in panels for picture in panel.seen], [(mark // 8, number) for mark, number in recorded[black:]], d.holes().get("recorder 1", 0), d.starved, d.late.get("recorder 1", 0))
 
 
 def usual(values):
@@ -227,18 +226,23 @@ EARLY, LATE = "it shows the cut of the next frame", "it does not show the cut of
 def compare(orders, seen, recorded, holes=0, starved={}):
     """Holds each wall picture to the recording of Program on its own frame. `holes` are the ticks that the daemon says it left
     out, `starved` those on which an input had no picture ready. (what is wrong, pictures of a cut's own frame a wall, those of
-    the frame before a cut, cuts in the recording, ticks that each movie waited)"""
+    the frame before a cut, cuts in the recording, ticks that each movie waited, pictures that are twice or missing in the
+    recording beside those ticks, and where)"""
     wrong, own, before, waited = [], {1: 0, 2: 0}, {1: 0, 2: 0}, dict.fromkeys(INPUTS, 0)
     cuts = [i for i in range(1, len(recorded)) if recorded[i][0] != recorded[i - 1][0]]
     steps = [b[1] - a[1] for a, b in zip(recorded, recorded[1:]) if a[0] == b[0]]
-    if any(by not in (0, 1) for by in steps) or steps.count(0) > holes + sum(starved.values()):
-        wrong.append("Program's own recording repeats %d pictures and leaves some out %d times; the daemon left out %d ticks, and inputs were not ready on %s" % (
-            steps.count(0), sum(by not in (0, 1) for by in steps), holes, starved))
+    gaps = {(a[0], k) for a, b in zip(recorded, recorded[1:]) if a[0] == b[0] for k in range(a[1] + 1, b[1])}
+    # A late picture is both: the one before stands in its place, and then its number is missing.
+    off, where = max(len(gaps), steps.count(0) - holes - sum(starved.values())), []
+    if off:
+        where.append("Program's own recording repeats %d pictures and leaves out %d; the daemon left out %d ticks, and inputs were not ready on %s" % (steps.count(0), len(gaps), holes, starved))
+    if any(by < 0 for by in steps):
+        wrong.append("a movie goes back in Program's own recording")
     path = [recorded[0][0]] + [recorded[i][0] for i in cuts]
     told = [orders[0][0][0]] + [o[0][0] for o in orders if o[4] == "a cut"]
     if path != told:
         k = next((i for i, (a, b) in enumerate(zip(path, told)) if a != b), min(len(path), len(told)))
-        return ["Program was cut to %s, but the orders were %s, from order %d on" % (path[k:][:5], told[k:][:5], k)], own, before, cuts, waited
+        return ["Program was cut to %s, but the orders were %s, from order %d on" % (path[k:][:5], told[k:][:5], k)], own, before, cuts, waited, off, where
     after, count = [], 0                            # how many cuts were ordered up to each order
     for o in orders:
         count += o[4] == "a cut"
@@ -248,10 +252,28 @@ def compare(orders, seen, recorded, holes=0, starved={}):
         first.setdefault(one, i)
     places = [(w, first.get(w.source[WALLS[w.slot].index("program")])) for w in seen]
     if not any(i is not None for _, i in places):
-        return ["no wall picture has a Program that is in the recording"], own, before, cuts, waited
-    shift = usual(w.frame - i for w, i in places if i is not None)
+        return ["no wall picture has a Program that is in the recording"], own, before, cuts, waited, off, where
+    # Frame numbers and recorded pictures run side by side. Where the recording lacks pictures they move against each other, for
+    # all walls from there on: so each wall is held to the distance that most of its neighbours have, never to its own.
+    known = sorted((w.frame, w.frame - i) for w, i in places if i is not None)
+    shifts, NEAR = {}, 20
+    for frame in {w.frame for w in seen}:
+        k = bisect.bisect_left(known, (frame, -1 << 40))
+        shifts[frame] = (usual(by for _, by in known[max(0, k - NEAR):k] or known[:NEAR]), usual(by for _, by in known[k:k + NEAR] or known[-NEAR:]))
+    runs = [shifts[frame][0] for frame in sorted(shifts)]
+    moved = sum(abs(b - a) for a, b in zip(runs, runs[1:]))
+    if moved > len(gaps):
+        off += moved - len(gaps)
+        where.append("the walls' frame numbers and the recording move against each other by %d pictures in all" % moved)
     last = {1: -1, 2: -1}
     for wall in seen:
+        if wall.source[WALLS[wall.slot].index("program")] in gaps:
+            continue                            # just this picture is missing in the recording, and is counted above
+        shift, other = shifts[wall.frame]
+        if other != shift:
+            # Right beside the place where they moved: it is on either side of it, or on a left-out tick that went missing too.
+            mine = wall.source[WALLS[wall.slot].index("program")]
+            shift = next((by for by in (shift, other, shift + 1) if 0 <= wall.frame - by < len(recorded) and recorded[wall.frame - by] == mine), shift)
         i = wall.frame - shift
         if not 0 <= i < len(recorded):
             wrong.append("wall %d, frame %d is not in the recording" % (wall.slot, wall.frame))
@@ -281,34 +303,32 @@ def compare(orders, seen, recorded, holes=0, starved={}):
     left = [0]
     for old, new in zip(recorded, recorded[1:]):
         left.append(left[-1] + (old == new))
-    inside = lambda frame: min(max(frame - shift, 0), len(recorded) - 1)
+    inside = lambda frame: min(max(frame - shifts[frame][0], 0), len(recorded) - 1)
     for n in INPUTS:
         shown = sorted((w.frame, s[1]) for w in seen for name, s in zip(WALLS[w.slot], w.source) if name == str(n) and s)
         for (f, a), (g, b) in zip(shown, shown[1:]):
             if not 0 <= b - a <= g - f:
                 wrong.append("input %d goes from picture %d on frame %d to picture %d on frame %d" % (n, a, f, b, g))
             waited[n] += max(0, g - f - (b - a) - (left[inside(g)] - left[inside(f)]))
-        if waited[n] > starved.get(n, 0):
+        if waited[n] > starved.get(n, 0) + off:
             wrong.append("input %d stood still on the walls on %d ticks that were not left out; the daemon says that it had no picture ready on %d" % (n, waited[n], starved.get(n, 0)))
-    return wrong, own, before, cuts, waited
+    return wrong, own, before, cuts, waited, off, where
 
 
-def judge(orders, seen, recorded, holes, starved, blame):
-    wrong, own, before, cuts, waited = compare(orders, seen, recorded, holes, starved)
-    for line in wrong[:8]:
+def judge(orders, seen, recorded, holes, starved, late):
+    wrong, own, before, cuts, waited, off, where = compare(orders, seen, recorded, holes, starved)
+    for line in wrong[:8] + where:
         note("WRONG " + line)
-    blame(wrong)
     one, two = ([w for w in seen if w.slot == slot] for slot in (1, 2))
-    note("the daemon left out %d ticks. On others the movies waited on the walls %s times; the daemon had no picture ready of input: %s" % (holes, waited, starved or "none"))
-    check("every picture of both walls has in every cell the right input and tally for its own frame, by the recording of Program, and every movie runs", not wrong,
+    note("the daemon left out %d ticks, and its recorder was late for %d pictures. On others the movies waited on the walls %s times; the daemon had no picture ready of input: %s" % (holes, late, waited, starved or "none"))
+    judged("every picture of both walls has in every cell the right input and tally for its own frame, by the recording of Program, and every movie runs", wrong, off, off <= late,
           "%d and %d pictures over %d orders, %d of them cuts; %d and %d are of the very frame of a cut, %d and %d of the one before; %d wrong: %d show a cut one frame before Program has it, %d one frame after" % (
               len(one), len(two), len(orders) - 1, len(cuts), own[1], own[2], before[1], before[2], len(wrong), sum(EARLY in w for w in wrong), sum(LATE in w for w in wrong)))
     share = {name: sum(name in w.meter for w in one) / max(1, len(one)) for name in WALLS[1]}
     check("wall 1 has meters on Program and input 2 alone, wall 2 has none", all((share[n] > 0.5) == (n in METERS) and (share[n] == 0 or n in METERS) for n in share) and not any(w.meter for w in two),
           {n: round(s, 2) for n, s in share.items()})
     check("wall 1 has a label in every cell, wall 2 in none", not any(any(w.bare) for w in one) and all(all(w.bare) for w in two))
-    if min(own.values()) < 10:
-        raise NoVerdict("the walls were read on the very frame of only %s and %s cuts; 10 are wanted" % (own[1], own[2]))
+    check("each wall was read on the very frame of at least 10 cuts", min(own.values()) >= 10, "%d and %d" % (own[1], own[2]))
 
 
 # ------------------------------------------------------------------ the judge judged
@@ -335,8 +355,13 @@ def self_test():
         return w
     orders = [(o[0], o[1], o[2] + 7 if o[2] >= 0 else -1, *o[3:]) for o in orders]
     good = [wall(i, slot) for slot in WALLS for i in range(slot, 600, 2)]
-    def expect(what, seen, bad=True, film=recorded, holes=24, starved={}, way=""):
-        wrong = compare(orders, seen, film, holes, starved)[0]
+    def expect(what, seen, bad=True, film=recorded, holes=24, starved={}, way="", lacks=0):
+        """`lacks`: so many pictures twice or missing in the recording are all that is wrong, which the daemon may have counted."""
+        found = compare(orders, seen, film, holes, starved)
+        wrong, off = found[0], found[5]
+        if lacks:
+            return must("self-test: %s are refused for %d pictures of the recording alone" % (what, lacks), not wrong and off == lacks, (wrong[:3], off, found[6]))
+        wrong = wrong + found[6]
         must("self-test: %s are called so" % what, all(way in w for w in wrong), wrong[:3])
         must("self-test: %s are %s" % (what, "refused" if bad else "accepted"), bool(wrong) == bad, wrong[:3])
     expect("right walls", good, False)
@@ -353,11 +378,19 @@ def self_test():
     expect("walls whose frames the daemon did not leave out", good, True, holes=0)
     expect("walls that show each cut one frame late", [wall(i, 1, states[max(0, i - 1)]) for i in range(600) if i % 25 != 24], way=LATE)
     expect("walls that show each cut one frame early", [wall(i, 1, states[min(599, i + 1)]) for i in range(600) if i % 25 != 23], way=EARLY)
+    def flip(w):
+        w.tally = w.tally[::-1]
+        return w
     def tally(w):
         w.tally = ["red" if t == "green" else "green" if t == "red" else t for t in w.tally] if w.frame - 7 in range(25, 600, 25) else w.tally
         return w
     expect("walls whose tally alone comes one frame late", [tally(wall(i, 1)) for i in range(600)])
     expect("walls with one picture of an older frame", good[:200] + [wall(300, 1, number=recorded[299][1])] + good[200:])
+    expect("walls beside a recording that lacks three pictures", good, film=recorded[:310] + recorded[313:], lacks=3)
+    late = recorded[:320] + [recorded[319]] * 2 + recorded[322:]
+    expect("walls beside a recording with two late pictures", good, film=late, lacks=2)
+    must("self-test: beside such a recording a wrong tally is still a fault", compare(orders, good + [flip(wall(500, 1))], late, 24)[0])
+    must("self-test: and so is a wall one frame early", compare(orders, good + [wall(499, 1, states[500])], late, 24)[0])
     expect("a Program that was cut by nobody's order", good, True, recorded[:310] + [(6, n) for _, n in recorded[310:]])
     print("PASS self-test of multiview_walls", flush=True)
 
