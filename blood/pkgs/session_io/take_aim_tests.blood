@@ -1,0 +1,105 @@
+namespace freemix.session_io
+
+// Takes of a console key on a disk that finishes a command only when the test says so (`PtShow`), while somebody else
+// changes Preview.
+
+test "keymap: a take that waited goes on air only with the Preview that its key was pressed for" {
+    provide { std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles } {
+        provide { PtShow } {
+            provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(Config { ports: Ports { control: .Some(0) } }) } {
+                let _ = freemix.server.SessionServer.mark_ready()?
+                let ports = SessionIo.open()?
+                defer SessionIo.close()
+                let console = std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.control ?? 0), .None)?
+                defer std.sys.Net.close_quiet(move console)
+                fs_greet(console)?
+                assert pt_show()? == (1u64, 2u64)
+                PtDisk.slow(true)
+                // The key selects 4 and cuts. Between the two somebody else selects 3.
+                send_text(console, ask_functions("k1", ["PreviewInput Input=4", "Cut"].to_vec())?)?
+                assert result_of(console, 2)?.is_none() && PtDisk.land(1) == 0 && pt_show()? == (1u64, 4u64)
+                assert PtDisk.at_once("else-1", .SelectPreview { input: pt_input(3) })
+                assert result_of(console, 3)?.is_none() && PtDisk.waits() == 1 && PtDisk.land(1) == 0
+                assert result_of(console, 4)? is .Some(.Rejected { id: "k1", code: "rejected", message, .. }) && message.starts_with("Cut: ") && message.contains("Preview changed while this take waited")
+                assert pt_show()? == (1u64, 3u64)
+                // A cut alone, behind the command of somebody else that is not in the show yet.
+                PtDisk.other("else-2", .SelectPreview { input: pt_input(2) })
+                send_text(console, ask_functions("k2", ["Cut"].to_vec())?)?
+                assert result_of(console, 5)?.is_none() && PtDisk.waits() == 1 && PtDisk.land(1) == 0
+                assert result_of(console, 6)?.is_none() && PtDisk.land(1) == 0
+                assert result_of(console, 7)? is .Some(.Rejected { id: "k2", message, .. }) && message.contains("Preview changed while this take waited")
+                assert pt_show()? == (1u64, 2u64)
+            }
+        }
+    }
+}
+
+test "keymap: a take that waited goes on air when its Preview is still there, also behind the key that chose it" {
+    provide { std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles } {
+        provide { PtShow } {
+            provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(Config { ports: Ports { control: .Some(0) } }) } {
+                let _ = freemix.server.SessionServer.mark_ready()?
+                let ports = SessionIo.open()?
+                defer SessionIo.close()
+                let console = std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.control ?? 0), .None)?
+                defer std.sys.Net.close_quiet(move console)
+                fs_greet(console)?
+                PtDisk.slow(true)
+                send_text(console, ask_functions("k1", ["PreviewInput Input=4"].to_vec())?)?
+                send_text(console, ask_functions("k2", ["Cut", "Cut Input=3"].to_vec())?)?
+                // Something of somebody else that leaves Preview as it is.
+                assert result_of(console, 2)?.is_none() && PtDisk.waits() == 1
+                PtDisk.other("else", .SetFadeToBlack { active: true, duration_frames: 1 })
+                assert PtDisk.land(2) == 0 && result_of(console, 3)? is .Some(.Accepted { id: "k1", .. })
+                assert result_of(console, 4)?.is_none() && PtDisk.land(1) == 0 && pt_show()? == (4u64, 1u64)
+                // The second function names its input, so it is for that one, whatever stood on Preview.
+                assert result_of(console, 5)?.is_none() && PtDisk.waits() == 2 && PtDisk.land(2) == 0
+                assert result_of(console, 6)? is .Some(.Accepted { id: "k2", .. }) && pt_show()? == (3u64, 4u64)
+            }
+        }
+    }
+}
+
+test "keymap: a take that did not wait takes what stands on Preview, whoever put it there" {
+    provide { std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles } {
+        provide { PtShow } {
+            provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(Config { ports: Ports { control: .Some(0) } }) } {
+                let _ = freemix.server.SessionServer.mark_ready()?
+                let ports = SessionIo.open()?
+                defer SessionIo.close()
+                let console = std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.control ?? 0), .None)?
+                defer std.sys.Net.close_quiet(move console)
+                fs_greet(console)?
+                assert PtDisk.at_once("else", .SelectPreview { input: pt_input(4) })
+                send_text(console, ask_functions("k1", ["Cut"].to_vec())?)?
+                assert result_of(console, 2)? is .Some(.Accepted { id: "k1", .. }) && pt_show()? == (4u64, 1u64)
+            }
+        }
+    }
+}
+
+test "vmix park: a take that waited is refused on another Preview, and one that did not wait takes what is there" {
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles } {
+        provide { PtShow } {
+            provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(vmix_config(.Operator)) } {
+                let _ = SessionIo.open()?
+                let panel = pt_meet()
+                PtDisk.slow(true)
+                PtDisk.other("else", .SelectPreview { input: pt_input(4) })
+                VwWire.say(panel, "FUNCTION Cut\r\n")
+                let _ = SessionIo.poll_once(1)
+                assert vw_text(panel) == "" && PtDisk.land(1) == 0
+                let _ = SessionIo.poll_once(2)
+                assert PtDisk.land(1) == 0
+                let _ = SessionIo.poll_once(3)
+                let told = vw_text(panel)
+                assert told.starts_with("FUNCTION ER ") && told.contains("Preview changed while this take waited") && pt_show()? == (1u64, 4u64)
+                PtDisk.slow(false)
+                VwWire.say(panel, "FUNCTION Cut\r\n")
+                let _ = SessionIo.poll_once(4)
+                assert vw_text(panel) == PT_OK && pt_show()? == (4u64, 1u64)
+                SessionIo.close()
+            }
+        }
+    }
+}

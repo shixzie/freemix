@@ -157,6 +157,8 @@ priv struct RoomPressed {
     /// None: it is worked out from the show, and has to see `mark` in it first. Nothing was sent.
     command: Option<freemix.protocol.CommandMessage> = .None
     mark: Option<freemix.ingress.ShowMark> = .None
+    /// With `mark`: what stood on the mixes at the press.
+    seen: Option<freemix.ingress.PreviewBook> = .None
     level: str = ""
     since_ms: u64
     /// When its page last asked.
@@ -520,9 +522,15 @@ priv fn room_share(caller: freemix.ingress.CallerContext, form: str) -> Option<f
     .Some(.MicAutomix { operation })
 }
 
+priv fn room_moved() -> RoomReply {
+    room_no("Preview changed while this press waited for the project disk. Nothing was put on air. Look and press again.",
+        "La vista previa cambió mientras esta pulsación esperaba al disco del proyecto. No salió nada al aire. Mira y pulsa de nuevo.")
+}
+
 priv fn room_answered(said: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>, level: str) -> RoomReply {
     match (try freemix.api.api_command_ack(said)) {
         .Ok(ack) => RoomReply { ok: true, frame: ack.scheduled_frame, revision: ack.revision, db: level.clone() },
+        .Err(.CommandRejected { code, .. }) if code == freemix.ingress.PREVIEW_CHANGED_CODE => room_moved(),
         .Err(error) => room_refused(error),
     }
 }
@@ -599,7 +607,10 @@ priv fn room_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemi
     // The others say what they want, whatever the show is.
     let reads = !(op is "recall" | "gain" | "mute" | "solo") && !op.starts_with("cue-")
     let first_time = own.mark is .None
-    if reads && first_time { own.mark = freemix.ingress.Authority.waiting() }
+    if reads && first_time {
+        own.mark = freemix.ingress.Authority.waiting()
+        if own.mark.is_some() && (try freemix.ingress.Authority.snapshot()) is .Ok(show) { own.seen = .Some(freemix.ingress.snapshot_previews(show)) }
+    }
     let ready = if own.mark is .Some(mark) { freemix.ingress.Authority.settled(mark, first_time) } else { true }
     if !ready && room_within(now, own.since_ms, ROOM_WAIT_MS) && !(first_time && room.with({ mut desk => room_full(mut desk, now) })) {
         room.with { mut desk => room_keep(mut desk, own) }
@@ -635,6 +646,9 @@ priv fn room_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemi
         }
     }
     if payload is .Some(command) {
+        // A take that waited is only for the Preview it was pressed for.
+        let seen = own.seen.clone()
+        if seen is .Some(book) { own.caller.aimed = book.aim(command) }
         own.command = .Some(freemix.api.api_command(command, id, .None))
         own.level = level
         reply = room_send(room, own, now)

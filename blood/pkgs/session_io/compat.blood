@@ -83,7 +83,7 @@ priv fn vmix_input(
             queue(mut peer, payload, now)
         }
         .Dispatch(call) => match start_function(caller, also, ShowSeen { snapshot: move snapshot, state: move state }, call, line.len(), mut desk, mut sequence, now) {
-            .Done(outcome) => answer_function(mut peer, outcome, now),
+            .Done(outcome, _) => answer_function(mut peer, outcome, now),
             .Parked(function) => {
                 peer.parked = .Some(function)
                 true
@@ -140,7 +140,7 @@ priv fn http_input(mut peer: Peer, config: Config, mut desk: VmixDesk, mut seque
                     peer.closing = true
                     return queue(mut peer, response.raw(), now)
                 }
-                .Started(.Done(outcome)) => return answer_function(mut peer, outcome, now),
+                .Started(.Done(outcome, _)) => return answer_function(mut peer, outcome, now),
                 .Started(.Parked(function)) => {
                     peer.parked = .Some(function)
                     return true

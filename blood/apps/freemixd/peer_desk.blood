@@ -134,6 +134,7 @@ priv fn submit_scoped_peer(state: std.sync.Mutex<freemix.control.ControlCore>, m
             let done = try run_peer(state, media, mut call)
             if !(done is .Err(.Pending)) { return done? }
         }
+        call.caller = d.aimed(state, caller, cmd)
         d.waiting.push(move call)
         d.taken += 1
         fail freemix.ingress.AuthorityError.Pending
@@ -150,6 +151,21 @@ priv fn beat_time(cmd: freemix.protocol.CommandMessage) -> Option<u64> needs { S
     if cmd.payload is .ProductionClock { operation: .Beat { .. } } { StatisticsDesk.monotonic_ms() } else { .None }
 }
 
+/// The caller of a command that joins the queue. A take is for the Preview of now, with what the same caller's commands
+/// before it in the queue will change; `ControlCore` refuses it on another one.
+fn PeerDesk.aimed(desk: PeerDesk, state: std.sync.Mutex<freemix.control.ControlCore>, caller: freemix.ingress.CallerContext,
+    cmd: freemix.protocol.CommandMessage) -> freemix.ingress.CallerContext {
+    if caller.aimed.is_some() || !freemix.ingress.takes_preview(cmd.payload) { return caller }
+    let book = state.with { core => core.previews() }
+    for row in desk.waiting {
+        if !row.caller.same(caller) { continue }
+        // What has just ended is in the show already.
+        let key = row.scoped.idempotency_key.clone()
+        if !(state.with { core => core.knows(key) && !core.in_flight(key) }) { book.follow(row.command.payload) }
+    }
+    freemix.ingress.CallerContext { aimed: book.aim(cmd.payload), ..caller }
+}
+
 /// `Authority.follow`. The caller has just sent the one before it, so that one is the last in the queue.
 priv fn follow_peer(state: std.sync.Mutex<freemix.control.ControlCore>, desk: std.sync.Mutex<PeerDesk>,
     caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, after: str)
@@ -161,7 +177,8 @@ priv fn follow_peer(state: std.sync.Mutex<freemix.control.ControlCore>, desk: st
             fail freemix.ingress.AuthorityError.Unavailable { detail: "nothing waits that this command could follow" }
         }
         let key = d.waiting[at - 1].scoped.idempotency_key.clone()
-        d.waiting.push(PeerCall { caller, command: cmd.clone(), scoped: freemix.control.peer_command(caller, cmd), lut: .None, importing: false,
+        let sender = d.aimed(state, caller, cmd)
+        d.waiting.push(PeerCall { caller: sender, command: cmd.clone(), scoped: freemix.control.peer_command(caller, cmd), lut: .None, importing: false,
             zones: read_clock_zones(caller, cmd), beat: state.with { core => beat_stamp(core, cmd, when) }, behind: .Some(PeerLead { key }) })
         d.taken += 1
     }

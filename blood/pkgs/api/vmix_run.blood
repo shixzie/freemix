@@ -13,6 +13,8 @@ pub struct VmixCall {
     /// The other role of the same connection, for the few functions with one
     /// part that editors do and another that operators do.
     pub also: Option<freemix.ingress.CallerContext> = .None
+    /// The Previews that a call was made for that had to wait. None: a take takes what is there.
+    pub aimed: Option<freemix.ingress.PreviewBook> = .None
 }
 
 /// One call being carried out.
@@ -28,6 +30,8 @@ struct VmixJob {
     sent: u64 = 0
     /// The commands of the call so far, in their order. The authority gets them once the call is understood.
     row: Vec<freemix.protocol.CommandMessage> = []
+    /// For each of them `CallerContext.aimed`.
+    aims: Vec<Option<u64>> = []
     /// Who they come from.
     sender: Option<freemix.ingress.CallerContext> = .None
     /// What has to be done here once all of them were accepted.
@@ -70,6 +74,14 @@ fn VmixJob.command(mut job: VmixJob, payload: freemix.protocol.CommandPayload) -
 fn VmixJob.send(mut job: VmixJob, payload: freemix.protocol.CommandPayload) fails { ApiError } {
     if job.row.len() >= VMIX_ROW_MOST { fail vmix_unavailable("the function has too many steps") }
     job.sender = .Some(job.caller)
+    let aim: Option<u64> = .None
+    if job.call.aimed is .Some(known) {
+        let book = known.clone()
+        aim = book.aim(payload)
+        book.follow(payload)
+        job.call.aimed = .Some(move book)
+    }
+    job.aims.push(aim)
     job.row.push(job.command(payload))
 }
 
@@ -247,7 +259,14 @@ pub fn vmix_start(caller: freemix.ingress.CallerContext, snapshot: freemix.proto
             }
         }
     }
+    if job.call.aimed is .Some(known) {
+        let book = known.clone()
+        book.fill(freemix.ingress.snapshot_previews(snapshot))
+        job.call.aimed = .Some(move book)
+    }
     let ended = try vmix_carry_out(mut job, snapshot, state, call, mut presets)
+    // What these set going can change a Preview later.
+    if job.call.aimed.is_some() && call.op is .Script(_) | .KeyPress | .Go | .Replay(_) { job.call.aimed = .Some(freemix.ingress.unknown_previews()) }
     // Before the first command nothing of the call was done by the authority.
     if ended is .Err(why) && job.row.is_empty() { fail why.clone() }
     job.into_row(if ended is .Err(why) { .Some(why.clone()) } else { .None })
@@ -415,14 +434,23 @@ fn VmixJob.bank(job: VmixJob, mix: u8) -> freemix.protocol.WireSecondaryMixState
     fail vmix_bad("mix ${mix - 1} is not set up")
 }
 
+/// The Preview that the call asks for is there already, whoever put it there.
+fn VmixJob.stands(mut job: VmixJob, mix: u8, input: freemix.protocol.WireInputId) {
+    if job.call.aimed is .Some(known) {
+        let book = known.clone()
+        book.put(mix, .Input(input))
+        job.call.aimed = .Some(move book)
+    }
+}
+
 priv fn vmix_preview(mut job: VmixJob, mix: u8, input: freemix.protocol.WireInputId)
     needs { freemix.ingress.Authority } fails { ApiError } {
     if mix == 1 {
-        if job.snapshot.desired_preview == input { return }
+        if job.snapshot.desired_preview == input { return job.stands(1, input) }
         job.send(.SelectPreview { input })?
     } else {
         let bank = job.bank(mix)?
-        if bank.preview == .Some(freemix.protocol.WireSecondaryMixSource.Input(input)) { return }
+        if bank.preview == .Some(freemix.protocol.WireSecondaryMixSource.Input(input)) { return job.stands(mix, input) }
         job.send(.Bank { operation: .SecondaryMixSelectPreview { number: vmix_wire_mix(mix), source: .Input(input) } })?
     }
 }

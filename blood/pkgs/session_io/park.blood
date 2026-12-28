@@ -33,6 +33,8 @@ priv struct ParkedFunction {
     /// The settings of the listener when the function came, if it has to wait before it starts. A setting that was sent
     /// after it, as a script does that does not wait for the first answer, is not for this function.
     settings: Option<KeptSettings> = .None
+    /// What it has left on the mixes, if `call.aimed` says what it began with.
+    left: Option<freemix.ingress.PreviewBook> = .None
 }
 
 /// What functions leave for those after them, and what a client can set without waiting for the disk.
@@ -64,7 +66,8 @@ priv struct ShowSeen {
 }
 
 priv enum FunctionStart {
-    Done(Result<(), str>)
+    /// And what it has left on the mixes, if that was asked for.
+    Done(Result<(), str>, Option<freemix.ingress.PreviewBook>)
     Parked(ParkedFunction)
 }
 
@@ -75,12 +78,16 @@ priv fn busy_text() -> str { freemix.api.api_error_from_authority(.Busy).message
 priv fn start_function(caller: freemix.ingress.CallerContext, also: Option<freemix.ingress.CallerContext>, move seen: ShowSeen,
     call: freemix.api.VmixCall, bytes: u64, mut desk: VmixDesk, mut sequence: u64, now: u64, key: Option<u64> = .None) -> FunctionStart needs { freemix.api.VmixHost } {
     // Whoever has a place got here first, and this one would wait as well.
-    if call.op.reads_show() && (desk.parked >= PARK_PLACES || desk.parked_bytes + bytes > PARK_BYTES) { return .Done(.Err(busy_text())) }
+    if call.op.reads_show() && (desk.parked >= PARK_PLACES || desk.parked_bytes + bytes > PARK_BYTES) { return .Done(.Err(busy_text()), .None) }
     let parked = ParkedFunction { caller, also, call: call.clone(), since: key ?? now, most: if key.is_some() { KEY_ANSWER_MS } else { PARK_MS }, bytes, mark: freemix.ingress.Authority.waiting() }
+    // A take that has to wait is for the Preview that its client sees now.
+    if call.op.reads_show() && parked.call.aimed is .None && (desk.parked > 0 || parked.mark.is_some()) {
+        parked.call.aimed = .Some(freemix.ingress.snapshot_previews(seen.snapshot))
+    }
     if call.op.reads_show() && desk.parked > 0 {
         // Those that wait go on first, also if the disk has just finished: they may still have something to do here.
         if parked.mark is .None { parked.mark = .Some(freemix.ingress.ShowMark { commands: 0, appends: 0 }) }
-    } else if parked.turn(.Some(move seen), mut desk, mut sequence, now) is .Some(done) { return .Done(done.clone()) }
+    } else if parked.turn(.Some(move seen), mut desk, mut sequence, now) is .Some(done) { return .Done(done.clone(), parked.left.clone()) }
     if parked.row.is_none() { parked.settings = .Some(kept_settings(desk.presets)) }
     take_place(mut desk, parked)
     .Parked(move parked)
@@ -157,8 +164,12 @@ fn ParkedFunction.turn(mut parked: ParkedFunction, move first: Option<ShowSeen>,
                 parked.row = .Some(move row)
                 return told
             }
-            .Some(.Ok(_)) => return .Some(.Ok(())),
+            .Some(.Ok(_)) => {
+                parked.leaves(row)
+                return .Some(.Ok(()))
+            }
             .Some(.Err(error)) => {
+                parked.leaves(row)
                 // Never a second time once a part of the function is done.
                 if !row.touched() && parked.next_role(error) {
                     parked.row_bytes = 0
@@ -168,6 +179,10 @@ fn ParkedFunction.turn(mut parked: ParkedFunction, move first: Option<ShowSeen>,
             }
         }
     }
+}
+
+fn ParkedFunction.leaves(mut parked: ParkedFunction, row: freemix.api.VmixRow) {
+    if parked.call.aimed is .Some(before) { parked.left = .Some(row.previews(before)) }
 }
 
 /// The authority has the last word on every role. With `also`, a function that `caller` may not carry out is asked for
@@ -236,7 +251,10 @@ priv fn turn_parked(mut s: LoopState, now: u64) needs { std.sys.Net, freemix.ser
         if i >= peers {
             if press_before(presses, i - peers) {
                 presses[i - peers].keep_place(mut s.vmix)
-            } else if presses[i - peers].turn(mut s.vmix, mut s.sequence, now, sent) { sent = true }
+            } else {
+                if presses[i - peers].turn(mut s.vmix, mut s.sequence, now, sent) { sent = true }
+                if presses[i - peers].done { hand_over(mut presses, i - peers) }
+            }
             continue
         }
         let .Some(taken) = s.peers[i].parked.take() else { continue }

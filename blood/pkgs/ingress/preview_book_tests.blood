@@ -1,0 +1,35 @@
+namespace freemix.ingress
+
+priv fn pb_input(value: u64) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value } }
+
+priv fn pb_mix(number: u8, program: u64, preview: Option<u64>) -> freemix.protocol.WireSecondaryMixState {
+    freemix.protocol.WireSecondaryMixState { number: freemix.protocol.WireMixNumber { number }, program: .Some(.Input(pb_input(program))),
+        preview: if preview is .Some(id) { .Some(.Input(pb_input(id))) } else { .None } }
+}
+
+test "previews: a take is compared by what stands on the Preview of its mixes, after what its caller did" {
+    let two = freemix.protocol.WireMixNumber { number: 2 }
+    let three = freemix.protocol.WireMixNumber { number: 3 }
+    let slot = freemix.protocol.WireStingerSlotId { number: 1 }
+    let both = freemix.protocol.CommandPayload.Bank { operation: .MixStinger { targets: [two, three], slot, duration_frames: 1 } }
+    let second = freemix.protocol.CommandPayload.Bank { operation: .SecondaryMixCut { number: two } }
+    let seen = preview_book(pb_input(1), pb_input(2), [pb_mix(2, 5, .Some(6)), pb_mix(3, 7, .Some(8))])
+    let now = preview_book(pb_input(1), pb_input(3), [pb_mix(2, 5, .Some(6)), pb_mix(3, 7, .Some(9))])
+    assert seen.aim(.Cut) != now.aim(.Cut) && seen.aim(.Cut) == seen.aim(.Fade { duration_frames: 5 })
+    assert seen.aim(second) == now.aim(second) && seen.aim(both) != now.aim(both)
+    assert seen.aim(.SelectPreview { input: pb_input(4) }) is .None && !takes_preview(.SelectPreview { input: pb_input(4) }) && takes_preview(both)
+    // The caller's own choice, and what a cut leaves.
+    let mine = seen.clone()
+    mine.follow(.SelectPreview { input: pb_input(3) })
+    assert mine.aim(.Cut) == now.aim(.Cut)
+    mine.follow(.Cut)
+    let after = preview_book(pb_input(3), pb_input(1), [pb_mix(2, 5, .Some(6)), pb_mix(3, 7, .Some(8))])
+    assert mine.aim(.Cut) == after.aim(.Cut)
+    mine.follow(.SetFadeToBlack { active: true, duration_frames: 1 })
+    assert mine == after
+    // An undo can put anything there: such a take is not compared, until the mixes are known again.
+    mine.follow(.Undo { expected_edit: 1 })
+    assert mine.aim(.Cut) is .None && mine.aim(both) is .None
+    mine.fill(now)
+    assert mine == now
+}

@@ -278,18 +278,21 @@ Rules that hold the control part together:
 5. Only then the draft becomes the state, and the events go out as one durable batch.
 
 On a slow disk the answer comes later and the show goes on. A session gets it as a
-message. A vMix client waits for it on its connection, and its next function waits behind
-it. The control-room page asks again and says which press waits; until then its next press
-is refused, so presses cannot pass each other. If the daemon cannot tell whether the
-append reached the disk, or no answer came within 10 seconds, it answers that the outcome
-is unknown. A vMix function that was sent goes on to its end also when its client has
-gone. At most 64 commands wait, and vMix and OSC senders can take 48 of these places. The
-vMix functions of one press of a console key go one after the other and get one answer,
-within 4 seconds, because Studio and `freemix-cli keymap press` wait 5 seconds. The next
-such press of that session waits behind it. Other commands of the session do not: Studio
-and the command line send one thing at a time. When the daemon stops, waiting vMix clients are told what is known by then; what they had sent is
-still saved. A checkpoint rewrites `project.json` and shortens the journal, by default
-after 30 changes or 10 seconds.
+message. A vMix client waits for it on its connection, and its next function waits
+behind it. The control-room page asks again and says which press waits; until then its
+next press is refused, so presses cannot pass each other. If the daemon cannot tell
+whether the append reached the disk, or no answer came within 10 seconds, it answers
+that the outcome is unknown. A vMix function that was sent goes on to its end also when
+its client has gone. At most 64 commands wait, and vMix and OSC senders can take 48 of
+these places. The vMix functions of one press of a console key go one after the other
+and get one answer, within 4 seconds, because Studio and `freemix-cli keymap press` wait
+5 seconds. The next such press of that session waits behind it. Other commands of the
+session do not: Studio and the command line send one thing at a time. A take that
+waited, whoever pressed it, goes on air only if Preview is still the one of its press,
+with the sender's own changes; otherwise it is refused with `preview_changed`. A take
+that did not wait takes what is there. When the daemon stops, waiting vMix clients are
+told what is known by then; what they had sent is still saved. A checkpoint rewrites
+`project.json` and shortens the journal, by default after 30 changes or 10 seconds.
 
 `ServerMessage` has no variant for the result of a command. The result travels in an
 envelope of its own, `{"kind":"command_result","result":...}`.
