@@ -107,7 +107,7 @@ priv fn late_press(post: u64, show: (u64, u64), posts: u64, ppm: i64, mut seed: 
             due = std.num.max<u64>(due, made + seed % 481)
         }
         if came == posts { break }
-        let frames = d.pull_at(s.pulls)
+        let frames = block_at(d.pull, d.pull_parts, s.pulls)
         coast_pull(mut s, frames)
         now += frames
     }
