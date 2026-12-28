@@ -4,9 +4,10 @@ Every picture of the three clips carries its source and frame number, and each c
 recording itself says when each cut came, how loud each source was, and which pictures were repeated or lost.
 """
 import array, json, math, os, random, statistics, subprocess, threading, time, urllib.request
-import web_daemon
+import web_daemon, web_room_note
 from soak_media import FPS, RATE, codes, picture
 from web_cdp import WORK, Failed, check, free_port, story, wait
+from web_room_note import PATIENCE
 
 SECONDS = int(os.environ.get("FM_ROOM_SECONDS", "180"))
 CLIPS = os.path.join(os.path.dirname(WORK), "room-clips")
@@ -99,21 +100,27 @@ class Room:
         return self.page.safe("document.querySelector('.tile[data-input=\"%d\"]').classList.contains('program')" % number)
 
     def free(self, css):
+        web_room_note.idle(self.page)
         wait("%s is free" % css, 12, lambda: self.page.safe("(b=>b&&!b.hidden&&!b.dataset.off)(document.querySelector(%s))" % json.dumps(css)))
 
     def press(self, css, twice=False):
-        """-> the receipt that the page got: operation, frame, revision."""
+        """-> the receipt that the page got: operation, frame, revision, and whether the press waited for the disk."""
         self.free(css)
-        self.page.run("delete document.getElementById('room').dataset.receipt")
+        web_room_note.arm(self.page)
         self.page.press(css)
         if twice:
             wait("it asks again", 3, lambda: self.page.run("document.querySelector(%s).classList.contains('armed')" % json.dumps(css)))
             self.page.press(css)
-        got, _ = wait("a receipt for %s" % css, 6, lambda: self.page.safe("document.getElementById('room').dataset.receipt||(document.getElementById('say').textContent&&JSON.stringify({said:document.getElementById('say').textContent}))"))
-        got = json.loads(got)
-        if "said" in got:
-            raise Failed("%s was refused: %s" % (css, got["said"]))
-        return got
+        return self.receipt(css)
+
+    def refused(self, css):
+        why = self.page.safe(web_room_note.SAID)
+        if why:
+            raise Failed("%s was refused: %s" % (css, why))
+
+    def receipt(self, css):
+        got, _ = wait("a receipt for %s" % css, PATIENCE, lambda: self.page.safe("document.getElementById('room').dataset.receipt") or self.refused(css))
+        return dict(json.loads(got), waited=web_room_note.waited(self.page))
 
     def choose(self, name, value):
         self.page.run("(n=>{n.value=%s})(document.getElementById(%s))" % (json.dumps(str(value)), json.dumps(name)))
@@ -131,7 +138,7 @@ class Room:
             now = self.state()
             row = next(s for s in now["sound"]["strips"] if s["key"] == "strip-%d" % number)
             return (now["view"]["frame"], row["db"]) if abs(row["at"] - want) <= 1 else None
-        return wait("the level is there", 5, there, step=0.1)[0]
+        return wait("the level is there", PATIENCE, there, step=0.1)[0]
 
 
 def tone(samples, begin, hz, count=4800):
@@ -153,10 +160,14 @@ def judge(show, cuts, others, rides, marks):
     def change(near, to):
         spots = [n for n in range(max(1, near - 45), min(len(seen), near + 45)) if seen[n] and seen[n][0] == to and (seen[n - 1] is None or seen[n - 1][0] != to)]
         return min(spots, key=lambda n: abs(n - near), default=None)
-    first = next((n for n in range(1, len(seen)) if seen[n] and seen[n][0] == cuts[0][1] and seen[n - 1] and seen[n - 1][0] != cuts[0][1]), None)
-    if first is None:
+    # A cut that waited for the disk may stand before it and go to the same source, so the place counts that most cuts agree with.
+    starts = [n for n in range(1, len(seen)) if seen[n] and seen[n][0] == cuts[0][1] and seen[n - 1] and seen[n - 1][0] != cuts[0][1]]
+    if not starts:
         raise Failed("the first cut is not in the recording")
-    offs, base = [], first - cuts[0][0]
+    def fits(n):
+        found = [(change(frame + n - cuts[0][0], to), frame + n - cuts[0][0]) for frame, to in cuts]
+        return sum(at is not None and abs(at - near) <= 1 for at, near in found)
+    offs, base = [], max(starts, key=fits) - cuts[0][0]
     for frame, to in cuts:
         at = change(frame + base, to)
         if at is None:
@@ -164,7 +175,7 @@ def judge(show, cuts, others, rides, marks):
         offs.append(at - frame - base)
     check("every cut is on its receipt's frame", max(offs) - min(offs) <= 1, "%d cuts, spread of %d frame" % (len(offs), max(offs) - min(offs)))
     wrong = [(frame, to) for frame, to in others if not any(c and c[0] == to for c in seen[frame + base:frame + base + 5])]
-    check("autos and Stingers end on their source", not wrong, "%d of them" % len(others))
+    check("autos, Stingers and cuts that waited for the disk end on their source", not wrong, "%d of them" % len(others))
     # Pictures of one source that did not count up by one, away from transitions and from the loop of a clip.
     held, gone, pairs, spots = 0, 0, 0, []
     for n, (a, b) in enumerate(zip(seen, seen[1:])):
@@ -235,7 +246,7 @@ def run(browser, held):
     rows, _ = wait("statistics", 8, lambda: boss.page.run("document.querySelectorAll('#stats li').length>10&&document.querySelectorAll('#stats li').length"))
     check("the statistics are there", "Processor" in boss.page.run("document.querySelector('#stats ul').textContent"), "%d lines" % rows)
     boss.page.press("#stats summary")
-    began, cuts, others, rides, quick, seen_by, marks = time.monotonic(), [], [], [], [], [], []
+    began, cuts, others, rides, quick, seen_by, marks, slow = time.monotonic(), [], [], [], [], [], [], []
     program = boss.state()["view"]["program"]
     done, plan, lost = {}, [], False
     level = {n: number(next(s for s in boss.state()["sound"]["strips"] if s["key"] == "strip-%d" % n)["db"]) for n in CAMERAS}
@@ -252,15 +263,22 @@ def run(browser, held):
                 boss.cue(to)
             if what == "cut":
                 boss.free("[data-op=cut]")
-                boss.page.run("delete document.getElementById('room').dataset.receipt")
+                web_room_note.arm(boss.page)
                 start = time.monotonic()
                 boss.page.press("[data-op=cut]")
-                wait("the show cuts", 5, lambda: show.status()["realized_program"] == to, step=0.002)
-                quick.append((time.monotonic() - start) * 1000)
+                wait("the show cuts", PATIENCE, lambda: show.status()["realized_program"] == to or time.monotonic() - start > 1 and boss.refused("[data-op=cut]"), step=0.002)
+                took = (time.monotonic() - start) * 1000
                 wait("the second operator sees it", 5, lambda: second.lit(to), step=0.01)
-                seen_by.append((time.monotonic() - start) * 1000)
-                got, _ = wait("the receipt", 5, lambda: boss.page.safe("document.getElementById('room').dataset.receipt"))
-                cuts.append((json.loads(got)["frame"], to))
+                there = (time.monotonic() - start) * 1000
+                got = boss.receipt("[data-op=cut]")
+                if got["waited"]:
+                    # Its receipt names the frame of the late answer, not the frame of the cut.
+                    slow.append(took)
+                    others.append((got["frame"], to))
+                else:
+                    quick.append(took)
+                    seen_by.append(there)
+                    cuts.append((got["frame"], to))
             else:
                 boss.choose("ms", 1500 if what == "stinger" else random.choice([500, 1000]))
                 if what == "auto":
@@ -290,6 +308,7 @@ def run(browser, held):
             boss.page.run("window.realFetch=window.fetch,window.fetch=()=>Promise.reject(new Error('test')),1")
             wait("the page says so", 6, lambda: boss.page.run("document.getElementById('room').dataset.link==='lost'"))
             was = show.status()["revision"]
+            web_room_note.idle(boss.page)
             boss.page.press("[data-op=cut]")
             time.sleep(1)
             check("without a line nothing is sent, and the page says it", show.status()["revision"] == was and "Nothing was sent" in boss.page.run("document.getElementById('say').textContent"))
@@ -302,7 +321,7 @@ def run(browser, held):
             check("the page comes back by itself, and after a reload", back < 2, "%.2f s" % back)
             was = show.status()["revision"]
             second.page.press("[data-op=cut]")
-            said, _ = wait("the refusal", 5, lambda: second.page.run("document.getElementById('say').textContent"))
+            said, _ = wait("the refusal", PATIENCE, lambda: web_room_note.said(second.page))
             check("the second operator may not switch, and reads why", "role" in said and show.status()["revision"] == was, said)
     time.sleep(1)
     check("the stream ran all the time", show.playlist() > 0)
@@ -313,6 +332,8 @@ def run(browser, held):
     if getattr(boss.page, "requests", None):
         boss.page.clean("first operator", faults=True)
     show.stop()
+    print("  info %d of %d cuts waited for the project disk%s" % (len(slow), len(slow) + len(cuts), ", %.0f ms at most" % max(slow) if slow else ""))
+    check("most cuts did not wait for the disk, so that the others can be judged", len(cuts) > len(slow), "%d did not" % len(cuts))
     spread, held_, gone, pairs, worst = judge(show, cuts, others, rides, marks)
     check("a click reaches Program at once", statistics.median(quick) < 150, "median %.0f ms, worst %.0f ms" % (statistics.median(quick), max(quick)))
     check("the second operator sees a cut within a second", max(seen_by) < 1000, "median %.0f ms, worst %.0f ms" % (statistics.median(seen_by), max(seen_by)))
