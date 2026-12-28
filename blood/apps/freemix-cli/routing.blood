@@ -126,15 +126,16 @@ priv fn route_list(s: freemix.protocol.SnapshotMessage, json: bool) -> str {
 priv struct FadeList {
     revision: u64
     outputs: Vec<freemix.protocol.OutputStatus>
+    logical_outputs: Vec<freemix.protocol.WireLogicalOutputConfig>
     fade_to_black_settings: freemix.protocol.FadeToBlackSettings
 }
 
 priv fn fade_list(s: freemix.protocol.SnapshotMessage, json: bool) -> str {
     if json {
-        return "${std.json.encode(FadeList { revision: s.revision, outputs: s.outputs.clone(), fade_to_black_settings: s.fade_to_black_settings.clone() })}\n"
+        return "${std.json.encode(FadeList { revision: s.revision, outputs: s.outputs.clone(), logical_outputs: s.logical_outputs.clone(), fade_to_black_settings: s.fade_to_black_settings.clone() })}\n"
     }
     let outputs = s.outputs.map { row => (row.output.value, remote_clean(row.name)) }
-    "revision=${s.revision}\n${freemix.routing.fade_settings_text(outputs, s.fade_to_black_settings)}"
+    "revision=${s.revision}\n${freemix.routing.fade_settings_text(outputs, s.logical_outputs, s.fade_to_black_settings)}"
 }
 
 @derive(std.Json)

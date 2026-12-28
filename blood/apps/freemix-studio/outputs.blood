@@ -350,7 +350,7 @@ pub fn run_output_command(command: OutputCommand, control: Option<freemix.studio
         .Routing(.Bank(operation)) => .Bank { operation: operation.clone(), revision: view.revision },
         .Routing(.Display { slot, config }) => .Display { slot, config: config.clone(), revision: view.revision },
         .Routing(.FadeSettings) => {
-            let text = freemix.routing.fade_settings_text(view.outputs.map { row => (row.id, row.name.clone()) }, view.fade_settings)
+            let text = freemix.routing.fade_settings_text(view.outputs.map { row => (row.id, row.name.clone()) }, view.routes, view.fade_settings)
             return StudioRunResult { exit_code: 0, stdout: "Revision ${view.revision}\n${text}", stderr: "" }
         }
         .Routing(.FadeSetting(operation)) => .FadeSetting { operation: operation.clone(), revision: view.revision },

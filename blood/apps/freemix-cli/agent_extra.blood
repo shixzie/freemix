@@ -26,7 +26,7 @@ priv fn agent_extra_specs(mut out: Vec<AgentSpec>) {
         agent_param("loopMode", .Choice(["off", "all", "one"]), "What happens at the end."),
         agent_param("entries", .Array { limit: freemix.protocol.MAX_LIST_ITEMS }, "Rows as in items of playlist.get: id (new entries take an unused one), input, frames, effect (cut, fade, alpha_fade, wipe, slide, zoom or stinger:N), transitionFrames (0 for a cut), and optionally enabled and followMedia.")]))
 
-    out.push(agent_spec("outputs.routes", "What the project's four output slots, two full screen outputs and LiveLAN show, the IDs of the project's outputs and what Fade to Black does to each.", .Viewer, "inspect", false))
+    out.push(agent_spec("outputs.routes", "What the project's four output slots, two full screen outputs and LiveLAN show, the IDs of the project's outputs and what Fade to Black does to each. The sound of an output that fades does so with Program; fadePicture tells whether its picture does: program, mix:N for that mix's own fade, cells for the Program cells of a grid, or none.", .Viewer, "inspect", false))
     let route = agent_param("slot", .Int { low: 1, high: freemix.protocol.MAX_WIRE_LOGICAL_OUTPUTS.to_i64() }, "Output slot, from outputs.routes.")
     out.push(agent_spec("outputs.setRoute", "Sets what an output slot shows and which sound goes with it.", .Graphics, "edit", true, [
         route.clone(), agent_param("output", .Id, "Output ID from outputs.routes."), agent_param("source", .Text { bytes: 24 }, "program, preview, an input ID or mix:N."),
@@ -35,9 +35,9 @@ priv fn agent_extra_specs(mut out: Vec<AgentSpec>) {
         agent_param("name", .Text { bytes: freemix.protocol.MAX_STILL_NAME_BYTES }, "File name without a folder or an ending."), agent_param("input", .Id, "Input ID. Without it, Program.", true)]))
     out.push(agent_spec("outputs.clearRoute", "Empties an output slot.", .Graphics, "edit", true, [route]))
     let faded = agent_param("output", .Id, "Output ID from outputs.routes.")
-    out.push(agent_spec("outputs.setFade", "Sets whether Fade to Black fades a project output. One left out goes on showing Program, also from the next frame of a running fade.", .Graphics, "edit", true, [
+    out.push(agent_spec("outputs.setFade", "Sets whether Fade to Black fades a project output. One left out keeps its picture and its sound on air, also from the next frame of a running fade.", .Graphics, "edit", true, [
         faded.clone(), agent_param("fades", .Flag, "False leaves the output out of Fade to Black.")]))
-    out.push(agent_spec("outputs.setFadeLength", "Gives a project output its own length of Fade to Black, or takes it back. A running fade keeps its length.", .Graphics, "edit", true, [
+    out.push(agent_spec("outputs.setFadeLength", "Gives a project output its own length of Fade to Black, for its sound and for a picture of Program, or takes it back. A running fade keeps its length.", .Graphics, "edit", true, [
         faded, agent_param("frames", .Int { low: 1, high: freemix.protocol.MAX_FADE_TO_BLACK_FRAMES.to_i64() }, "Length in show frames. Without it, the output follows the length of each fade.", true)]))
     out.push(agent_spec("outputs.setFadeCurve", "Sets how every Fade to Black moves. A running fade keeps its curve.", .Graphics, "edit", true, [
         agent_param("curve", .Choice(["linear", "ease", "smooth"]), "linear is even; ease and smooth start and end softly.")]))
@@ -237,7 +237,7 @@ priv fn agent_route(args: std.json.Value) -> freemix.protocol.WireLogicalOutputC
 }
 
 @derive(std.Json)
-priv struct AgentOutputName { output: str, name: str, fades: bool, fadeFrames: Option<u32> }
+priv struct AgentOutputName { output: str, name: str, fades: bool, fadeFrames: Option<u32>, fadePicture: str }
 @derive(std.Json)
 priv struct AgentRoute { slot: u8, output: str, source: str, overlays: str, audio: str }
 @derive(std.Json)
@@ -267,7 +267,7 @@ priv fn agent_routes(s: freemix.protocol.SnapshotMessage) -> AgentRoutes {
         maxViewers: s.live_lan.max_viewers, pin: s.live_lan.has_pin }
     let fades = s.fade_to_black_settings
     AgentRoutes { outputs: s.outputs.map { o => AgentOutputName { output: "${o.output.value}", name: remote_clean(o.name),
-        fades: fades.affects(o.output), fadeFrames: fades.duration(o.output) } }, routes,
+        fades: fades.affects(o.output), fadeFrames: fades.duration(o.output), fadePicture: freemix.routing.fade_picture(s.logical_outputs, o.output.value) } }, routes,
         displays: screens, liveLan, fadeCurve: freemix.protocol.fade_curve_word(fades.curve) }
 }
 

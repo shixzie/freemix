@@ -70,7 +70,9 @@ test "local fade settings: each output is set, listed and kept in the project, a
         assert saved.project.fade_to_black_excluded_outputs == [freemix.types.OutputId { value: 2 }]
         assert saved.project.fade_to_black_output_durations == [freemix.model.FadeToBlackDuration { output: freemix.types.OutputId { value: 3 }, frames: 90 }]
         let text = run_cli(["fade-to-black-list", path.clone()]).stdout
-        assert text.contains("curve=smooth\n") && text.contains("output 2 off length=follow ") && text.contains("output 3 on length=90 ")
+        assert text.contains("curve=smooth\n") && text.contains("output 1 on length=follow picture=program ")
+        // Only the first output of a new show has a route.
+        assert text.contains("output 2 off length=follow picture=none ") && text.contains("output 3 on length=90 picture=none ")
         let list = std.json.decode<FadeList>(run_cli(["fade-to-black-list", path.clone(), "--json"]).stdout)?
         assert list.revision == 4 && list.outputs.len() == 4 && list.fade_to_black_settings.curve == .Smoothstep
         for words in [["fade-to-black-output", path.clone(), "99", "off"].to_vec(), ["fade-to-black-length", path.clone(), "2", "3601"].to_vec(),

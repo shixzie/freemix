@@ -17,15 +17,36 @@ test "fade settings line: each choice makes one command, and one that changes no
 
 test "fade settings line: the state of an output is told in English and Spanish" {
     let two = freemix.protocol.WireOutputId { value: 2 }
+    let route = freemix.protocol.WireLogicalOutputConfig { slot: freemix.protocol.WireLogicalOutputSlot { number: 2 }, output: two, source: .Program, overlays: .All, audio: .Master }
     let settings = freemix.protocol.FadeToBlackSettings {}
-    assert guide_say(fade_state(settings, 2)).es == "La salida 2 usa la duración de cada fundido. Curva lineal."
+    assert guide_say(fade_state(settings, [route.clone()], 2)).es == "La salida 2 usa la duración de cada fundido. Curva lineal."
     settings.output_durations = [freemix.protocol.FadeToBlackOutputDuration { output: two, duration_frames: 45 }]
     settings.curve = .EaseInOut
-    assert fade_state(settings, 2) == "Output 2 fades in 45 frames of its own. Ease curve."
-    assert guide_say(fade_state(settings, 2)).es == "La salida 2 usa 45 fotogramas propios. Curva suave."
+    assert fade_state(settings, [route.clone()], 2) == "Output 2 fades in 45 frames of its own. Ease curve."
+    assert guide_say(fade_state(settings, [route.clone()], 2)).es == "La salida 2 usa 45 fotogramas propios. Curva suave."
     settings.excluded_outputs = [two]
     settings.curve = .Smoothstep
-    assert guide_say(fade_state(settings, 2)).es == "La salida 2 no participa en el fundido a negro. Curva muy suave."
+    assert fade_state(settings, [route.clone()], 2) == "Output 2 is left out of Fade to Black, picture and sound. Smooth curve."
+    assert guide_say(fade_state(settings, [route], 2)).es == "La salida 2 no participa en el fundido a negro: ni imagen ni sonido. Curva muy suave."
     for row in fade_changes() { assert guide_label(row.1, .Es) != row.1 }
     assert !guide_say("This Fade to Black setting is unchanged.").es.contains("en inglés")
+}
+
+test "fade settings line: an output that does not show Program is not said to fade its picture with it" {
+    let two = freemix.protocol.WireOutputId { value: 2 }
+    let settings = freemix.protocol.FadeToBlackSettings {}
+    let route = freemix.protocol.WireLogicalOutputConfig { slot: freemix.protocol.WireLogicalOutputSlot { number: 2 }, output: two, source: .Preview, overlays: .All, audio: .Master }
+    let none = "Output 2 fades in the length of each fade. Sound only: it does not show Program. Linear curve."
+    assert fade_state(settings, [], 2) == none && fade_state(settings, [route.clone()], 2) == none
+    assert guide_say(none).es == "La salida 2 usa la duración de cada fundido. Solo el sonido: no muestra Programa. Curva lineal."
+    settings.output_durations = [freemix.protocol.FadeToBlackOutputDuration { output: two, duration_frames: 45 }]
+    route.source = .Mix(3)
+    let mixed = fade_state(settings, [route.clone()], 2)
+    assert mixed == "Output 2 fades in 45 frames of its own. Sound only: its picture fades with mix 3. Linear curve."
+    assert guide_say(mixed).es == "La salida 2 usa 45 fotogramas propios. Solo el sonido: su imagen funde con la mezcla 3. Curva lineal."
+    route.source = .MultiView([freemix.protocol.WireLogicalOutputCell.Program].to_vec())
+    settings.excluded_outputs = [two]
+    let wall = fade_state(settings, [route], 2)
+    assert wall == "Output 2 is left out of Fade to Black, picture and sound. Its sound and the Program cells of its grid. Linear curve."
+    assert !guide_say(wall).es.contains("en inglés") && guide_say(wall).es.contains("celdas de Programa")
 }

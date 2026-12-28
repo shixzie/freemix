@@ -5656,8 +5656,11 @@ implementation). Each part adds its sentence here when it lands.
   (`output`, `duration_frames` 1 to 3600, or null for the length of each fade) and
   `fade_to_black_curve` (`Linear`, `EaseInOut` or `Smoothstep`). They are project
   edits with undo that need `edit_project`, not `transition` as in 2.48; an
-  unknown output is `not_found`. A fade that runs keeps its length and curve;
-  leaving an output out shows from the next frame.
+  unknown output is `not_found`. A fade that runs keeps its length and curve.
+  An output left out keeps its picture and its sound, from the next frame; the
+  sound gets there within that frame, without a step. The sound of every other
+  output fades with Program. Its picture does so while it shows Program or, in a
+  grid, in the Program cells; mix 2 and up fade the picture in their own length.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

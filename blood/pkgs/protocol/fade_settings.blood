@@ -8,9 +8,10 @@ pub const MAX_FADE_TO_BLACK_FRAMES: u32 = 3_600
 
 @derive(Eq, Show, std.Json)
 pub enum FadeToBlackSettingsCommand {
-    /// An output that is not affected goes on showing the unfaded Program.
+    /// An output that is not affected keeps its picture and its sound on air.
     Output { output: WireOutputId, affected: bool }
-    /// `None` follows the length of each fade.
+    /// `None` follows the length of each fade. The sound of every output takes
+    /// it, and the picture of one that shows Program.
     OutputDuration { output: WireOutputId, duration_frames: Option<u32> }
     Curve { curve: freemix.types.FadeToBlackCurve }
 }

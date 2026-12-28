@@ -36353,10 +36353,6 @@ msgctxt "studio.28f9e001596c"
 msgid "Output {n} fades in {frames} frames of its own. {why}."
 msgstr "يتلاشى المخرج {n} خلال مدته الخاصة: {frames} إطار. {why}."
 
-msgctxt "studio.392bba7b0790"
-msgid "The output to set."
-msgstr "المخرج المراد ضبطه."
-
 msgctxt "studio.4b3be9a4efe0"
 msgid "This Fade to Black setting is unchanged."
 msgstr "لم يتغير إعداد التلاشي إلى الأسود هذا."
@@ -36368,10 +36364,6 @@ msgstr "يتلاشى المخرج {n} خلال مدة كل تلاشٍ. {why}."
 msgctxt "studio.59ea571eb796"
 msgid "Ease curve"
 msgstr "منحنى متدرّج"
-
-msgctxt "studio.5e84bf0df548"
-msgid "The output to set. The line below tells its state."
-msgstr "المخرج المراد ضبطه. يوضّح السطر أدناه حالته."
 
 msgctxt "studio.6605f2ac840e"
 msgid "A running fade keeps its length and curve."
@@ -36392,14 +36384,6 @@ msgstr "يطبّق التغيير المختار فورًا. يحتفظ التل
 msgctxt "studio.9a8b26ab5288"
 msgid "Set Fade to Black"
 msgstr "ضبط التلاشي إلى الأسود"
-
-msgctxt "studio.a2eee3bcee5e"
-msgid "What Fade to Black does to this output. A curve is for all outputs."
-msgstr "ما يفعله التلاشي إلى الأسود بهذا المخرج. المنحنى لكل المخارج."
-
-msgctxt "studio.c2417e168e79"
-msgid "Output {n} is left out of Fade to Black. {why}."
-msgstr "المخرج {n} مستثنى من التلاشي إلى الأسود. {why}."
 
 msgctxt "studio.d2ac416a1e39"
 msgid "Linear curve"
@@ -36432,3 +36416,31 @@ msgstr "من 1 إلى 3600، للمدة الخاصة."
 msgctxt "studio.b71f63dc1110.021707"
 msgid "Fade to Black"
 msgstr "التلاشي إلى الأسود"
+
+msgctxt "studio.db527038aad2"
+msgid "The output to set, picture and sound."
+msgstr "المخرج المراد ضبطه، صورةً وصوتًا."
+
+msgctxt "studio.a0f5a20da620"
+msgid "The output to set, picture and sound. The line below tells its state."
+msgstr "المخرج المراد ضبطه، صورةً وصوتًا. يوضّح السطر أدناه حالته."
+
+msgctxt "studio.2b2d89573fe5"
+msgid "An output left out keeps its picture and its sound. A curve is for all outputs."
+msgstr "المخرج المستثنى يحتفظ بصورته وصوته. المنحنى لكل المخارج."
+
+msgctxt "studio.1df8f77c541f"
+msgid "Output {n} is left out of Fade to Black, picture and sound. {why}."
+msgstr "المخرج {n} مستثنى من التلاشي إلى الأسود، صورةً وصوتًا. {why}."
+
+msgctxt "studio.78f11101e9c0"
+msgid "Sound only: it does not show Program. {why}"
+msgstr "الصوت فقط: لا يعرض هذا المخرج البرنامج. {why}"
+
+msgctxt "studio.dd6ee34e2e90"
+msgid "Sound only: its picture fades with mix {n}. {why}"
+msgstr "الصوت فقط: تتلاشى صورته مع المزيج {n}. {why}"
+
+msgctxt "studio.ace421a0ca6d"
+msgid "Its sound and the Program cells of its grid. {why}"
+msgstr "صوته وخلايا البرنامج في شبكته. {why}"

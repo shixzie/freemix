@@ -156,7 +156,8 @@ Unless a section says otherwise: no question is asked before an action, the gate
   `FadeToBlackSettings { operation }` leaves an output out or takes it back, gives it a
   length of its own, and sets the curve of all outputs. It is on the Routing page.
 - **Shows:** Program live, black, fading, restoring, or requested. The Program monitor
-  carries a mark. The Routing page tells the settings of the chosen output.
+  carries a mark. The Routing page tells the settings of the chosen output,
+  and says so when only its sound fades because it does not show Program.
 - **Refuses:** the fade while the T-bar is held; a setting that is already so, a length
   outside 1 to 3600 frames, an unknown output, and any setting under the project's
   padlock. A fade that runs keeps its length and curve.

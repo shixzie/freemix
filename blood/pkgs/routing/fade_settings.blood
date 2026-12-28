@@ -24,13 +24,31 @@ priv fn parse_fade_settings(words: [str]) -> Action fails { Usage } {
     .FadeSetting(.OutputDuration { output, duration_frames: .Some(frames.to_u32()) })
 }
 
-/// One row for each output of the project.
-pub fn fade_settings_text(outputs: [(u64, str)], settings: freemix.protocol.FadeToBlackSettings) -> str {
+/// Whose Fade to Black the picture of an output takes while it is not left
+/// out: `program`, `mix:N` for that mix's own, `cells` for the Program cells of
+/// a grid, or `none`. Its sound always fades with Program.
+pub fn fade_picture(routes: [freemix.protocol.WireLogicalOutputConfig], output: u64) -> str {
+    for row in routes {
+        if row.output.value != output { continue }
+        return match row.source {
+            .Program | .Mix(1) => "program",
+            .Mix(n) => "mix:${n}",
+            .MultiView(_) => "cells",
+            .Preview | .Input(_) => "none",
+        }
+    }
+    "none"
+}
+
+/// One row for each output of the project. The sound is on, off and as long
+/// as the row says for every output, the picture where `picture` is `program`.
+pub fn fade_settings_text(outputs: [(u64, str)], routes: [freemix.protocol.WireLogicalOutputConfig],
+    settings: freemix.protocol.FadeToBlackSettings) -> str {
     let text = "curve=${freemix.protocol.fade_curve_word(settings.curve)}\n"
     for row in outputs {
         let id = freemix.protocol.WireOutputId { value: row.0 }
         let length = if settings.duration(id) is .Some(n) { "${n}" } else { "follow" }
-        text.push("output ${row.0} ${if settings.affects(id) { "on" } else { "off" }} length=${length} ${row.1}\n")
+        text.push("output ${row.0} ${if settings.affects(id) { "on" } else { "off" }} length=${length} picture=${fade_picture(routes, row.0)} ${row.1}\n")
     }
     text
 }

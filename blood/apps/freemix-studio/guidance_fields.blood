@@ -54,8 +54,8 @@ priv fn guide_output_fields(mut o: Vec<GuideEntry>) {
     guide_field(mut o, "screen.hdr", .Edit, "HDR preference", "Preferencia de HDR", "Auto reports what the display can do. The picture is SDR.", "Auto informa de lo que admite la pantalla. La imagen es SDR.")
     guide_field(mut o, "screen.guides", .Edit, "Display guides", "Guías de pantalla", "Add project guides only to this screen by ID. The alignment grid takes precedence. Multiview fits its own guides.", "Añade guías del proyecto solo a esta pantalla por ID. La cuadrícula de ajuste tiene prioridad. Multivista ajusta sus propias guías.")
     guide_field(mut o, "screen.projection", .Edit, "Projection", "Proyección", "Use the saved map or start at full size. The grid replaces the picture on this display only. Direct picture removes the map on Save.", "Usa el mapa guardado o inicia a tamaño completo. La cuadrícula sustituye la imagen solo en esta pantalla. Imagen directa borra el mapa al guardar.")
-    guide_field(mut o, "fade.output", .Open, "Fade to Black output", "Salida del fundido a negro", "The output to set. The line below tells its state.", "La salida que se ajusta. La línea de abajo dice su estado.")
-    guide_field(mut o, "fade.change", .Edit, "Fade to Black change", "Ajuste del fundido a negro", "What Fade to Black does to this output. A curve is for all outputs.", "Qué hace el fundido a negro con esta salida. La curva es para todas.")
+    guide_field(mut o, "fade.output", .Open, "Fade to Black output", "Salida del fundido a negro", "The output to set, picture and sound. The line below tells its state.", "La salida que se ajusta, imagen y sonido. La línea de abajo dice su estado.")
+    guide_field(mut o, "fade.change", .Edit, "Fade to Black change", "Ajuste del fundido a negro", "An output left out keeps its picture and its sound. A curve is for all outputs.", "Una salida que no participa conserva su imagen y su sonido. La curva es para todas.")
     guide_field(mut o, "fade.frames", .Edit, "Fade to Black frames", "Fotogramas del fundido a negro", "1 to 3600, for Own length.", "De 1 a 3600, para la duración propia.")
 }
 
