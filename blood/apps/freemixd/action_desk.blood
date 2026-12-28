@@ -202,7 +202,8 @@ priv fn turn_actions(media: std.sync.Mutex<MediaState>, mut core: freemix.contro
             .Some(.Result(result)) => if row.caller.via is .Some(.Vmix) {
                 desk.with { mut d => keep_order_end(mut d, row.key, result) }
             } else { replies.push(freemix.server.ReplayReply { caller: row.caller, result }) },
-            .Some(.Unrecorded(reply)) if !last => {
+            // Not as a guard: one that binds a value would make this match borrow `ended`, and the others keep parts of it.
+            .Some(.Unrecorded(reply)) => if !last {
                 row.action = say_kept(reply, now_ms)
                 desk.with { mut d => d.rows.push(move row) }
             },
