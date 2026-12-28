@@ -48,3 +48,44 @@ test "list turn: a list does not come between a command and the one that follows
     core.note_commands(CommandQueue { ended: 2, taken: 3 })
     assert core.ask_list_turn(ltu_list(1))
 }
+
+test "list turn: in the frame of its turn the journal is busy for everything but the list" {
+    let core = aat_loose()?
+    core.note_commands(CommandQueue { ended: 0, taken: 1 })
+    assert !core.journal_busy() && !core.ask_list_turn(ltu_list(1))
+    core.end_list_asks()
+    // A command goes on with what this one left. That is not the list's frame.
+    core.note_commands(CommandQueue { ended: 1, taken: 2, tied: true })
+    assert !core.journal_busy() && !core.ask_list_turn(ltu_list(1))
+    core.end_list_asks()
+    core.note_commands(CommandQueue { ended: 2, taken: 2 })
+    assert core.journal_busy() && !core.journal_at_work()
+    assert core.ask_list_turn(ltu_list(1)) && !core.journal_busy()
+    core.end_list_asks()
+    // Its write did not start, and in the next frame it does not ask: the journal is kept for that one frame only.
+    core.note_commands(CommandQueue { ended: 2, taken: 2 })
+    assert core.journal_busy()
+    core.end_list_asks()
+    assert !core.journal_busy()
+    core.note_commands(CommandQueue { ended: 2, taken: 2 })
+    assert !core.journal_busy()
+}
+
+test "list turn: a launch on the beat does not miss it because a list is next" {
+    provide { CueClockTestHost } {
+        let core = bt_core()?
+        assert recovery_submit(mut core, pc_caller(.Operator), bt_order("take", 0, .Arm { quantum: .Beat, target: .Cut })?)? is .Accepted { scheduled_frame: .Some(1015), .. }
+        bt_advance(mut core, 1014)
+        core.note_commands(CommandQueue { ended: 1, taken: 1 })
+        assert core.ask_list_turn(ltu_list(9))
+        core.note_commands(CommandQueue { ended: 1, taken: 1 })
+        assert core.journal_busy()
+        bt_advance(mut core, 1015)
+        assert cc_program(core.show()) == 2 && core.last_beat is .Some(row) && row.state == .Fired
+        // Its record waits for the list.
+        assert core.revision() == 1
+        core.end_list_asks()
+        bt_advance(mut core, 1017)
+        assert core.revision() == 2
+    }
+}

@@ -42,7 +42,10 @@ priv fn apply_list_timing(mut show: freemix.engine.ShowState, ticket: InputTicke
 priv fn commit_media_steps(
     mut core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>, steps: [MediaStep],
 ) -> u64 needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
-    if steps.is_empty() { return 0 }
+    if steps.is_empty() {
+        core.end_list_asks()
+        return 0
+    }
     core.engine.runtime_update { mut show =>
         for step in steps {
             match step {
@@ -82,7 +85,9 @@ priv fn commit_media_steps(
         }
     }
     core.observe_media_delivery()
-    advance_lists(mut core, media, steps)
+    let failures = advance_lists(mut core, media, steps)
+    core.end_list_asks()
+    failures
 }
 
 /// The items that reached their end. Returns how many could not be changed.

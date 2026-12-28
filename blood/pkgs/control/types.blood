@@ -215,6 +215,8 @@ pub struct ControlCore {
     /// See list_turn.blood.
     priv commands: CommandQueue = CommandQueue {}
     priv list_turns: Vec<ListTurn> = []
+    /// In this frame the journal is kept for a list.
+    priv list_next: bool = false
     priv published: Option<bool> = .None
     /// The appends of the writer that have ended, for `ShowMark`.
     priv appends: u64 = 0

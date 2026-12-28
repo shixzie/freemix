@@ -3,6 +3,8 @@ namespace freemix.control
 // A list that reached the end of its item changes the project as a command does, so it waits for the disk as well.
 // It lets the commands go first that were in the host's queue when it first asked, and goes before all that came later.
 // Its turn is lost as soon as it does not ask in a frame, for example because a Pause stopped it.
+// In the frame of its turn the cues, scripts, rules and feeds, which come before it, find the journal busy: with one of
+// them due in every frame neither the list nor the commands behind it would ever have it.
 
 /// The host's queue of commands, counted since the start.
 pub struct CommandQueue {
@@ -25,22 +27,29 @@ priv struct ListTurn {
 pub fn ControlCore.note_commands(mut core: ControlCore, queue: CommandQueue) {
     core.commands = queue
     core.list_turns.retain { row => row.asked }
+    core.list_next = !queue.tied && core.list_turns.any { row => queue.ended >= row.after }
     for row in mut core.list_turns { row.asked = false }
 }
 
 /// The list of `input` asks for the journal. False: commands go first, and it asks again in the next frame.
 pub fn ControlCore.ask_list_turn(mut core: ControlCore, input: freemix.types.InputId) -> bool {
-    let (ended, tied) = (core.commands.ended, core.commands.tied)
+    let place: Option<u64> = .None
     for row in mut core.list_turns {
         if row.input == input {
             row.asked = true
-            return !tied && ended >= row.after
+            place = .Some(row.after)
         }
     }
-    let after = core.commands.taken
-    core.list_turns.push(ListTurn { input, after })
-    !tied && ended >= after
+    let after = place ?? core.commands.taken
+    if place.is_none() { core.list_turns.push(ListTurn { input, after }) }
+    if core.commands.tied || core.commands.ended < after { return false }
+    // Kept for a list that has waited: this one, or it asks on the same frame.
+    if place.is_some() { core.list_next = false }
+    true
 }
+
+/// Every list has had its chance in this frame.
+pub fn ControlCore.end_list_asks(mut core: ControlCore) { core.list_next = false }
 
 /// The list has changed its item, or could not.
 pub fn ControlCore.end_list_turn(mut core: ControlCore, input: freemix.types.InputId) {
@@ -48,7 +57,10 @@ pub fn ControlCore.end_list_turn(mut core: ControlCore, input: freemix.types.Inp
 }
 
 /// No frame comes any more in which a list could ask.
-pub fn ControlCore.drop_list_turns(mut core: ControlCore) { core.list_turns = [] }
+pub fn ControlCore.drop_list_turns(mut core: ControlCore) {
+    core.list_turns = []
+    core.list_next = false
+}
 
 /// After how many commands the first list comes that asked. None: no list waits.
 pub fn ControlCore.list_comes_after(core: ControlCore) -> Option<u64> {
