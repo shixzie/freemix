@@ -73,7 +73,7 @@ priv fn ls_level(target: freemix.automation.SurfaceFader) -> freemix.automation.
 priv fn ls_gain(value: u16) -> i32 { freemix.automation.surface_gain(value, 255, -60_000, 0) }
 
 test "lighting show: on a slow disk every fader and mute arrives once, at its last value, past the edits of others" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, LaneByHand } {
         let ready = ensure_daemon_bundle("light.freemix")?
         let config = control_config_for(daemon_options("light.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
         provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
@@ -156,7 +156,7 @@ priv fn ls_console(id: str, muted: bool) -> freemix.protocol.CommandMessage {
 }
 
 test "lighting show: a microphone muted at the console stays muted while the desk's unmute waits" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, LaneByHand } {
         let ready = ensure_daemon_bundle("console.freemix")?
         let config = control_config_for(daemon_options("console.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
         provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
