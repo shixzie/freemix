@@ -115,16 +115,23 @@ class Verdicts(unittest.TestCase):
 
 
 class Order(unittest.TestCase):
-    def ran(self, steps, fails=()):
-        """The order of starts and ends, without containers."""
+    def ran(self, steps, fails=(), together=()):
+        """The order of starts and ends, without containers. A step named in `together` ends only when all of them have started, or after five
+        seconds: a busy computer must not make two steps that do run together look like one after the other."""
         with tempfile.TemporaryDirectory() as folder:
             with open(folder + "/run.json", "w") as file:
                 fmci.json.dump(dict(slot="s", once=False, members=[]), file)
             run, seen = onhost.Run(folder), []
+            started = {name: threading.Event() for name in together}
 
             def step(s):
                 seen.append("+" + s["name"])
-                onhost.time.sleep(0.03)
+                if s["name"] in started:
+                    started[s["name"]].set()
+                    for other in started.values():
+                        other.wait(5)
+                else:
+                    onhost.time.sleep(0.03)
                 seen.append("-" + s["name"])
                 return dict(state="done", code=int(s["name"] in fails))
             run.step = step
@@ -136,7 +143,7 @@ class Order(unittest.TestCase):
     def test_steps_wait_for_each_other_for_memory_and_for_the_database(self):
         small = dict(weight=1)
         self.assertEqual(self.ran([dict(name="a", db="1", **small), dict(name="b", db="1", **small)])[0], ["+a", "-a", "+b", "-b"])
-        self.assertEqual(self.ran([dict(name="a", db="1", **small), dict(name="b", db="2", **small)])[0][:2], ["+a", "+b"])
+        self.assertEqual(sorted(self.ran([dict(name="a", db="1", **small), dict(name="b", db="2", **small)], together=("a", "b"))[0][:2]), ["+a", "+b"])
         self.assertEqual(self.ran([dict(name="a", db="1"), dict(name="b", db="2")])[0], ["+a", "-a", "+b", "-b"])   # No weight: alone.
         self.assertEqual(self.ran([dict(name="b", db="2", after=["a"], **small), dict(name="a", db="1", **small)])[0], ["+a", "-a", "+b", "-b"])
 

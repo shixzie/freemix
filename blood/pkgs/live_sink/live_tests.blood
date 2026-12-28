@@ -522,12 +522,10 @@ test "srt: a listener that nobody called ends soon after its stop, and that is n
         if !has_ffmpeg() || !Sinks.probe()?.srt { return }
         let h = Sinks.open(srt_listener(19461))?
         for n in 0..5 { let _ = send(h, n, 1)? }
-        let asked = std.sys.Clock.now()
         Sinks.stop(h)?
         let report = finish(h)?
-        let took = (std.sys.Clock.now() - asked) / 1_000_000
+        // At the ordinary deadline it would be `DrainTimeout`. When the short stop comes is judged in `stop scope`.
         assert report.status.phase == .Finished
-        assert took < 6_000
         assert report.status.unmet && report.status.encoded_frames == 0
     } } }
 }

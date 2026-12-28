@@ -217,8 +217,8 @@ test "counters: this machine's own files are read, container included" {
             assert (r.volumes[0].free_bytes.get() ?? 0) > 0 && (r.volumes[0].total_bytes.get() ?? 0) >= (r.volumes[0].free_bytes.get() ?? 0)
             assert (r.interfaces.any { i => i.name == "lo" && i.received_bits.is_known() }) && r.retransmits_per_second.is_known()
             if r.gpu_permille is .Value(n) { assert n <= 1_000 && n % 10 == 0 }
+            // What a sample may cost is judged by tools/e2e/stats_daemon.sh.
             assert r.children == 0 && r.children_permille == .Value(0)
-            assert cost < 100_000_000
         } }
     }
 }
