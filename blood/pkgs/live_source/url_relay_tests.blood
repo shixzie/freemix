@@ -35,7 +35,7 @@ test "url relay: rtsps goes through the web proxy by its environment, as FFmpeg 
 
 test "url relay: what the environment of a decoder has besides the usual reaches it" {
     provide { Host } { provide { freemix.process.Processes.Posix } {
-        let child = spawn("/bin/sh", ["-c", "test \"$$http_proxy$$no_proxy\" = http://f:k3y@127.0.0.1:1"], false, false, false, 0, ["http_proxy=http://f:k3y@127.0.0.1:1"].to_vec())?
+        let child = spawn("/bin/sh", ["-c", "test \"$$http_proxy$$no_proxy\" = http://f:k3y@127.0.0.1:1"], false, false, false, 0, false, ["http_proxy=http://f:k3y@127.0.0.1:1"].to_vec())?
         let ended: Option<freemix.process.ProcExit> = .None
         for _ in 0..5_000 {
             if check_child(child)?.phase is .Exited { exit } { ended = .Some(exit); break }

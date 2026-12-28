@@ -1,0 +1,228 @@
+namespace freemix.live_source
+
+// The colour matrix of a network stream that names none (see `missing_matrix`) in an ordinary show, and the conversion
+// of one that is HDR (see `hdr_filters`). A clip is probed before it plays, but a stream can be asked only once. FFmpeg
+// says what a stream is as soon as it has opened it, and reads the text of an option such as `-/filter:v FILE` only
+// after that. So the filters of an address do not stand in the command: they go through a pipe, and are written when
+// FFmpeg has described the stream. That takes no second connection, and no time besides that of the next pass.
+//
+// Whatever goes wrong here costs the right colour and nothing else. If the description does not come, the filters are
+// written without it. An FFmpeg before 7.0 does not know the option and says so before it opens anything; it then
+// gets the filters in the command, as a clip does.
+
+priv const LATE_OPTION: str = "-/filter:v"
+/// FFmpeg describes an input in one go, so what is missing this long after its first line will not come.
+priv const LATE_LINE_NS: u64 = 250_000_000
+
+/// The filters of a run that has yet to get them.
+priv struct LateText {
+    filters: str
+    /// They are written now whether the stream has been described or not.
+    until: u64
+    heard: u64 = 0
+    /// FFmpeg has begun to describe the input.
+    begun: bool = false
+    /// What the stream was described as, while the table for its HDR is made.
+    tags: Option<freemix.video.DeepTags> = .None
+    /// Bytes still to be written; empty until the filters are known.
+    rest: Vec<u8> = []
+}
+
+priv fn late_file() -> str { "/dev/fd/${freemix.process.note_number()}" }
+
+/// When the filters are written at the latest. No description took longer than 9 s on a busy machine, and a stream
+/// that says nothing for `stall_ms` is given up anyway, so this ends just before that.
+priv fn late_until(spec: SourceSpec, now: u64) -> u64 {
+    now + (spec.stall_ms - std.num.min<u64>(spec.stall_ms / 4, 1000)) * NS_PER_MS
+}
+
+/// Takes the filters out of the command `args` and has FFmpeg read them from the pipe. Without `info` it would not
+/// describe the stream.
+priv fn late_args(args: Vec<str>) -> (Vec<str>, str) {
+    let out: Vec<str> = []
+    let filters = "".clone()
+    let i: u64 = 0
+    while i < args.len() {
+        if i + 1 < args.len() && args[i] == "-vf" {
+            filters = args[i + 1].clone()
+            pair(mut out, LATE_OPTION, late_file())
+            i += 2
+        } else if i + 1 < args.len() && args[i] == "-loglevel" {
+            pair(mut out, "-loglevel", "info")
+            out.push("-nostats")
+            i += 2
+        } else {
+            out.push(args[i].clone())
+            i += 1
+        }
+    }
+    (out, filters)
+}
+
+/// The command of a run that starts now, without its filters if they come late.
+priv fn hold_filters(mut s: Source, move args: Vec<str>, now: u64) -> Vec<str> {
+    if !s.late_run { return move args }
+    let (told, filters) = late_args(args)
+    s.late = .Some(LateText { filters, until: late_until(s.spec, now) })
+    told
+}
+
+/// The parts of `text` between commas that stand in no bracket.
+priv fn open_parts(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let (depth, from) = (0u64, 0u64)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '(' || b == '[' { depth += 1 }
+        else if (b == ')' || b == ']') && depth > 0 { depth -= 1 }
+        else if b == ',' && depth == 0 {
+            parts.push(text[from..i].trim().clone())
+            from = i + 1
+        }
+    }
+    parts.push(text[from..].trim().clone())
+    parts
+}
+
+/// The matrix, primaries and curve in FFmpeg's words about a pixel format, such as `tv, bt709, progressive` or
+/// `tv, bt2020nc/bt2020/smpte2084`. Three equal names are written once. Any word that is not known here counts as the
+/// name of a matrix, and then nothing is filled in.
+priv fn shown_colour(words: str) -> (str, str, str) {
+    for word in open_parts(words) {
+        if word.is_empty() || word == "tv" || word == "pc" || word == "progressive" || word.ends_with(" bpc") || word.contains(" first") { continue }
+        let names = std.text.split(word, "/")
+        if names.len() == 3 { return (names[0].clone(), names[1].clone(), names[2].clone()) }
+        return (word.clone(), word.clone(), word.clone())
+    }
+    ("".clone(), "".clone(), "".clone())
+}
+
+/// The same for a playlist, whose pictures come through a filter of FFmpeg's. That names nothing but their size, so
+/// `url_script` has `showinfo` describe the first one before. Its lines are those that `described_signal` reads.
+priv fn shown_tags(log: str) -> Option<freemix.video.DeepTags> {
+    let tags = freemix.video.DeepTags {}
+    let width: u64 = 0
+    for line in log.split("\n") {
+        if !line.starts_with("[Parsed_showinfo_") { continue }
+        let pixel = shown_word(line, "fmt:")
+        let size = std.text.split(shown_word(line, "s:"), "x")
+        if !pixel.is_empty() && size.len() == 2 {
+            tags.pixel = pixel
+            width = std.num.parse_u64(size[0]) ?? 0
+            tags.height = std.num.parse_u64(size[1]) ?? 0
+        }
+        if tags.pixel.is_empty() || shown_word(line, "color_range:").is_empty() { continue }
+        tags.space = shown_word(line, "color_space:")
+        tags.primaries = shown_word(line, "color_primaries:")
+        tags.transfer = shown_word(line, "color_trc:")
+        // The line may not have come whole.
+        if tags.transfer.is_empty() { return .None }
+        return .Some(sized_tags(tags, width))
+    }
+    .None
+}
+
+/// What a stream says of its colours, from FFmpeg's description of it:
+/// `  Stream #0:0[0x100]: Video: h264 (High) (..), yuv420p(tv, bt709, progressive), 1280x720 [SAR 1:1 DAR 16:9], ..`
+/// Tags without a pixel format for one that nothing can be said of, None while there is no whole line about a picture.
+priv fn stream_tags(log: str) -> Option<freemix.video.DeepTags> {
+    let lines = std.text.split(log, "\n")
+    if lines.is_empty() { return .None }
+    for line in lines[..lines.len() - 1] {
+        if !line.trim().starts_with("Stream #0:") || line.contains("(attached pic)") { continue }
+        let at = std.text.find(line, ": Video: ") ?? { continue }
+        let parts = open_parts(line[at + 9..])
+        if parts[0].starts_with("wrapped_avframe") { return .Some(shown_tags(log) ?? freemix.video.DeepTags {}) }
+        if parts.len() < 3 { return .Some(freemix.video.DeepTags {}) }
+        let open = std.text.find(parts[1], "(") ?? parts[1].len()
+        let pixel = parts[1][..open].clone()
+        let (space, primaries, transfer) = if open + 1 < parts[1].len() { shown_colour(parts[1][open + 1..parts[1].len() - 1]) } else { shown_colour("") }
+        let size = std.text.split(std.text.split(parts[2], " ")[0], "x")
+        if size.len() != 2 { return .Some(freemix.video.DeepTags {}) }
+        let tags = freemix.video.DeepTags { pixel, space, primaries, transfer, height: std.num.parse_u64(size[1]) ?? 0 }
+        return .Some(sized_tags(tags, std.num.parse_u64(size[0]) ?? 0))
+    }
+    .None
+}
+
+/// The filters of a stream with these tags, from those that serve one without any. None while the table for its HDR is
+/// made.
+priv fn told_filters(mut s: Source, filters: str, tags: freemix.video.DeepTags) -> Option<str> {
+    let signal = hdr_signal(tags)
+    let view = hdr_view(signal, s.hdr_off)
+    let table = "".clone()
+    if view == .Some(.Mapped) && signal is .Some(hdr) {
+        let .Some(path) = ask_table(mut s, hdr) else { return .None }
+        if path.is_empty() { view = .Some(.TableFailed) }
+        table = path
+    }
+    s.hdr = view
+    .Some("${matrix_label(missing_matrix(tags))}${with_hdr(filters, signal, table)}")
+}
+
+/// Whether this run gets its filters late. A deep run describes its own first picture, see `learn_signal`.
+priv fn is_late(s: Source, video: bool, look: Picture) -> bool {
+    s.spec.input is .Url(_) && video && look.deep.is_none() && !s.early_text
+}
+
+/// Whether FFmpeg itself says that it cannot take its filters from the pipe. How soon it ended says nothing: a server
+/// may refuse a caller at once, and an address may hold any words. An FFmpeg that does not know the option says so
+/// before it opens an input.
+priv fn cannot_be_told(log: str) -> bool {
+    for line in log.split("\n") {
+        if line.starts_with("Input #0,") { return false }
+        if line.starts_with("Unrecognized option '${LATE_OPTION[1..]}'") { return true }
+        if line.contains("] Error reading the value for option ") && line.trim().ends_with(" from file: ${late_file()}") { return true }
+    }
+    false
+}
+
+/// Writes the filters once the stream has been described, and closes the pipe: FFmpeg reads to its end. True when this
+/// FFmpeg cannot read them from there. It has opened nothing then, or nothing that was shown, and is started once more
+/// with the filters in its command.
+priv fn feed_late(mut s: Source, child: u64, now: u64) -> bool needs { freemix.process.Processes } fails { SourceError } {
+    if !s.late_run || s.stage != .Running || frames_in(s) != s.run_frames { return false }
+    let status = check_child(child)?
+    if status.phase is .Exited { exit } {
+        if exit == (freemix.process.ProcExit.Code { code: 0 }) { return false }
+        s.early_text = cannot_be_told(last_said(child)?)
+        return s.early_text
+    }
+    let .Some(taken) = std.mem.take(mut s.late) else { return false }
+    let late = taken
+    if late.rest.is_empty() {
+        if late.tags.is_none() && status.stderr_bytes != late.heard {
+            late.heard = status.stderr_bytes
+            let log = last_said(child)?
+            late.tags = stream_tags(log)
+            // That is a sign of life, and what follows may take a second.
+            if late.tags.is_some() { s.moved_at = now }
+            if !late.begun && log.contains("Input #0,") {
+                late.begun = true
+                late.until = std.num.min<u64>(late.until, now + LATE_LINE_NS)
+            }
+        }
+        if late.tags.is_none() && now < late.until {
+            s.late = .Some(move late)
+            return false
+        }
+        let .Some(text) = told_filters(mut s, late.filters, late.tags.clone() ?? freemix.video.DeepTags {}) else {
+            s.late = .Some(move late)
+            return false
+        }
+        late.rest = std.bytes.of_str(text)
+    }
+    let sent = try { freemix.process.Processes.write(child, .Note, late.rest)? } catch { _ => fail SourceError.Process }
+    match sent {
+        .Moved { bytes } => late.rest.consume(bytes),
+        .Blocked => (),
+        // The child is gone; its exit says why.
+        .Closed => late.rest = [],
+    }
+    if !late.rest.is_empty() {
+        s.late = .Some(move late)
+        return false
+    }
+    try { freemix.process.Processes.close(child, .Note)? } catch { _ => fail SourceError.Process }
+    false
+}

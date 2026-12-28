@@ -1,0 +1,26 @@
+namespace freemix.gateway
+
+test "web inputs: an HDR input says whether it is converted, and why not, in both languages" {
+    let row = "{\"id\":3,\"name\":\"Gate\",\"category\":\"\",\"color_label\":\"\",\"paused\":false,\"closed\":false,\"offline\":null,\"preparing\":false,\"movie\":false}"
+    let text = "{\"revision\":3,\"show_name\":\"Gala\",\"desired_program\":1,\"desired_preview\":2,\"realized_program\":1,\"realized_preview\":2,\"fade_to_black_active\":false,\"fade_to_black_numerator\":0,\"recording_active\":true,\"streaming_active\":false,\"undo_depth\":0,\"redo_depth\":0,\"frame_rate_num\":30,\"frame_rate_den\":1,\"inputs\":[${row}],\"overlays\":[]}"
+    let state = std.json.decode<freemix.api.ApiStatusView>(text)?
+    let who = freemix.api.ApiWhoAmI { kind: "session", principal_id: 2, session_id: 2, role: "viewer" }
+    for (reason, english, spanish) in [
+        ("", "HDR, converted for this show", "HDR, convertido para este programa"),
+        ("filter_missing", "HDR, shown without conversion: the server's FFmpeg lacks a filter for it", "HDR, mostrado sin convertir: al FFmpeg del servidor le falta un filtro para ello"),
+        ("table_failed", "HDR, shown without conversion: the server could not write the table for it", "HDR, mostrado sin convertir: el servidor no pudo escribir la tabla para ello"),
+        ("coding_unsupported", "HDR, shown without conversion: its color coding is not supported", "HDR, mostrado sin convertir: su codificación de color no es compatible"),
+        // A word from a newer server is no text for a page.
+        ("<b>new</b>", "HDR, shown without conversion", "HDR, mostrado sin convertir"),
+    ] {
+        for (es, words) in [(false, english.clone()), (true, spanish.clone())] {
+            let ctx = Context { path: "/inputs", es, live: false, csrf: "c", paired: true, deck: false, focus: 0, offset: 0, done: false }
+            state.inputs[0].hdr = .None
+            state.inputs[0].hdr_reason = .None
+            assert !mix_read(dashboard(ctx, state, who, .None), es).contains("HDR")
+            state.inputs[0].hdr = .Some(if reason.is_empty() { "hdr_mapped" } else { "hdr_unmapped" })
+            state.inputs[0].hdr_reason = if reason.is_empty() { .None } else { .Some(reason.clone()) }
+            assert mix_read(dashboard(ctx, state, who, .None), es).contains("<p>${words}</p>")
+        }
+    }
+}

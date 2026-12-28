@@ -15,7 +15,7 @@ priv fn start_decoder(s: Source, args: Vec<str>, video: bool, audio: bool, scrip
     -> u64 needs { freemix.process.Processes, std.sys.Env } fails { SourceError } {
     if s.next_loop is .Open { id, .. } { return id }
     let pipe = if video { picture_pipe(is_live(s), frame_bytes(s.spec)) } else { 0u64 }
-    spawn("ffmpeg", args, video, audio, script, pipe, proxy_env(s.spec))?
+    spawn("ffmpeg", args, video, audio, script, pipe, s.late_run, proxy_env(s.spec))?
 }
 
 priv fn plan_loop(s: Source, video: bool, move args: Vec<str>) -> LoopCue {

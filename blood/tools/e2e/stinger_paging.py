@@ -36,11 +36,13 @@ def cells(slot, n):
 
 def make_clips(folder):
     for slot in range(SLOTS):
-        # Half of them in the two formats that Stingers are usually made in.
+        # Half of them in the two formats that Stingers are usually made in. HD that names no matrix is read as BT.709,
+        # and FFmpeg writes BT.601 without a name when it is not told.
         how = ["-c:v", "qtrle", "-pix_fmt", "argb"] if slot % 2 == 0 else ["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le"]
+        matrix = "" if slot % 2 == 0 else ":out_color_matrix=bt709,format=yuva444p10le,setparams=colorspace=bt709"
         subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "16x6", "-r", str(FPS), "-i", "pipe:0",
                         "-f", "lavfi", "-i", f"sine=frequency={400 + 100 * slot}:sample_rate=48000:duration={FRAMES / FPS}",
-                        "-vf", f"scale={W}:{H}:flags=neighbor", *how, "-c:a", "pcm_s16le", f"{folder}/s{slot}.mov"],
+                        "-vf", f"scale={W}:{H}:flags=neighbor{matrix}", *how, "-c:a", "pcm_s16le", f"{folder}/s{slot}.mov"],
                        input=b"".join(cells(slot, n) for n in range(FRAMES)), check=True)
 
 
