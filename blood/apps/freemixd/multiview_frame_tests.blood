@@ -157,11 +157,43 @@ test "multiview: after an edit of the grid nobody gets the wall of the old one, 
 
 test "multiview: a show that is short of time or late draws fewer walls for panels, and never none for long" {
     let frame_ns: u64 = 33_333_333
-    assert wall_turns(0, 0, frame_ns, 1) == WALLS_A_TICK && wall_turns(0, frame_ns, frame_ns, 1) == WALLS_A_TICK && wall_turns(3, 0, frame_ns, 1) == 1
+    assert wall_turns(0, 0, frame_ns, 1) == WALLS_A_TICK && wall_turns(0, frame_ns, frame_ns, 1) == WALLS_A_TICK
+    // Short of time: at the rate that MultiView has on that step.
+    for step in 1..SHED_STEPS.len() {
+        for frame in 1..=16 { assert (wall_turns(step, 0, frame_ns, frame) == 1) == (frame % SHED_STEPS[step].0 == 0) }
+        assert wall_turns(step, 0, frame_ns, 1) == 0
+    }
     for frame in 1..=16 { assert (wall_turns(0, frame_ns * 2, frame_ns, frame) == 1) == (frame % 8 == 0) }
     assert wall_turns(0, frame_ns * 2, frame_ns, 1) == 0
     // Not this show's clock.
     assert wall_turns(0, frame_ns * 1_000, frame_ns, 1) == WALLS_A_TICK
+}
+
+test "multiview: panels that ask for another size every time make the walls give way, and never Preview" {
+    let budget: u64 = 33_333_333
+    // In microseconds: what is always drawn, one wall, one Preview picture.
+    for (always, wall, preview) in [(24_000u64, 12_000u64, 4000u64), (22_000, 9000, 3000), (26_000, 12_000, 4000)] {
+        let shed = Shed {}
+        let behind: u64 = 0
+        let drawn: u64 = 0
+        let deepest: u64 = 0
+        for frame in 1..=3000 {
+            let work = always
+            if shed_due(mut shed, .Preview, frame, 1) { shed.drew = true; work += preview }
+            // Somebody always waits for a wall that nobody has asked for before.
+            shed.walls = true
+            let walls = wall_turns(shed.step, behind + work * 1000, budget, frame)
+            if walls > 0 { shed.drew = true }
+            drawn += walls
+            work += walls * wall
+            behind = (behind + work * 1000).saturating_sub(budget)
+            assert behind <= budget * MAX_CATCH_UP_FRAMES
+            shed_tick(mut shed, work * 1000, behind, budget)
+            deepest = std.num.max<u64>(deepest, shed.step)
+            assert SHED_STEPS[shed.step].1 == 1
+        }
+        assert deepest > 0 && drawn >= 3000 / 8
+    }
 }
 
 test "multiview: a drawn wall answers until something is changed, and for later ticks only while the show is short of time" {
