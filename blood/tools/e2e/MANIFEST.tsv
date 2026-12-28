@@ -243,6 +243,7 @@ slow_disk.sh	freemixd	gcc	900	RC-012	persistence	check	quiet
 social_feed.sh	freemixd,freemix-cli,freemix-web-probe	inspircd	900	-	data-feeds	check	-
 source_load.sh	freemixd,freemix-cli,freemix-capture-node	mediamtx,linux-perf	900	IN-006	performance	check	quiet
 srt_latency.sh	freemixd,freemix-cli	-	900	-	network-inputs	check	quiet
+srt_loss.sh	freemixd,freemix-cli	srt-tools	300	IN-017	network-inputs	check	quiet
 srt_sync.sh	freemixd,freemix-cli	srt-tools	900	IN-017	network-inputs	check	quiet
 stream_failover.sh	freemixd,freemix-cli	mediamtx,nginx,srt-tools	900	-	outputs	check	-
 stream_receivers.sh	freemixd,freemix-cli	mediamtx,nginx,srt-tools	900	-	outputs	check	-
