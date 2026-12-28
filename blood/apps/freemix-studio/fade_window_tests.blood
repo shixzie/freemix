@@ -82,7 +82,8 @@ test "fade settings line: the state of an output is told in Arabic, and fits its
                     settings.excluded_outputs = if left_out { [two].to_vec() } else { [] }
                     for frames in [0u32, 3_600] {
                         settings.output_durations = if frames == 0 { [] } else { [freemix.protocol.FadeToBlackOutputDuration { output: two, duration_frames: frames }].to_vec() }
-                        let said = StudioWords.say(fade_state(settings, [route.clone()], 2))
+                        // Each part that is put in stands between two marks for its direction, which nobody sees.
+                        let said = StudioWords.say(fade_state(settings, [route.clone()], 2)).replace("\u{2068}", "").replace("\u{2069}", "")
                         std.test.assert_msg(said.contains("المخرج") && said.ends_with("منحنى ناعم."), said)
                         for word in ["Output", "Sound", "mix", "curve"] { std.test.assert_msg(!said.contains(word), said) }
                         let count = 0u64

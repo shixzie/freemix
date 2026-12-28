@@ -121,14 +121,21 @@ test "agent extra: what Fade to Black does to an output is set and read in the s
         ("outputs.setFadeLength", "{'output':'2','frames':45}", .OutputDuration { output: two, duration_frames: .Some(45) }),
         ("outputs.setFadeLength", "{'output':'2'}", .OutputDuration { output: two, duration_frames: .None }),
         ("outputs.setFadeCurve", "{'curve':'ease'}", .Curve { curve: .EaseInOut })]
+    let specs: Vec<AgentSpec> = []
+    agent_extra_specs(mut specs)
     for (path, args, want) in rows {
         assert agent_extra_owns(path)
+        let .Some(spec) = specs.find { s => s.path == path } else { assert false; return }
+        agent_validate(spec.params, adt_args(args))?
         let .Change(.FadeToBlackSettings { operation }) = agent_extra_plan(path, adt_args(args), "q")? else { assert false; return }
         assert operation == want
     }
     for (path, args) in [("outputs.setFadeLength", "{'output':'2','frames':0}"), ("outputs.setFadeLength", "{'output':'2','frames':3601}"),
         ("outputs.setFade", "{'output':'0','fades':true}"), ("outputs.setFadeCurve", "{'curve':'bounce'}")] {
-        assert aet_sent(path, args).starts_with("invalid_argument")
+        // The limits are the schema's, which every call meets before it is planned.
+        let .Some(spec) = specs.find { s => s.path == path } else { assert false; return }
+        let refused = try agent_validate(spec.params, adt_args(args))
+        assert refused is .Err(e) && e.code == "invalid_argument"
     }
 }
 
