@@ -23,7 +23,7 @@ priv layer DirectRefusal(bytes: Vec<u8>, words: str): freemix.process.Processes 
         freemix.process.ProcReady {}
     }
     fn stderr(_id: u64) -> freemix.process.StderrTail fails { freemix.process.ProcError } {
-        freemix.process.StderrTail { bytes: std.bytes.of_str(words).to_vec(), dropped: 0 }
+        freemix.process.StderrTail { bytes: std.bytes.of_str(words), dropped: 0 }
     }
     fn release(_id: u64) fails { freemix.process.ProcError } {}
     fn abort(_id: u64) fails { freemix.process.ProcError } {}
