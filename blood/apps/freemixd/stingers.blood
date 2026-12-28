@@ -366,6 +366,24 @@ priv fn current_movie(feeds: [Feed], clip: StingerLoad) -> bool needs { std.sys.
     false
 }
 
+/// Hands the pictures of a clip that was read to the cache and its sound to the mixer. False if the cache has no place.
+priv fn install_loaded_clip(mut clip: StingerLoad, mut tracks: Vec<freemix.live_audio.StingerSound>, mut video: freemix.live_video.Cache) -> bool {
+    let frames: Vec<freemix.types.RawVideo> = []
+    std.mem.swap(mut frames, mut clip.frames)
+    let head = frames.len()
+    let paged = clip.report.frames > head
+    let installed = if paged { video.install_stinger_paged(clip.input, move frames, clip.report.frames) }
+        else { video.install_stinger(clip.input, move frames) }
+    if installed {
+        let samples: Vec<f32> = []
+        std.mem.swap(mut samples, mut clip.samples)
+        tracks.push(freemix.live_audio.StingerSound { input: clip.input, samples: move samples })
+        // A long clip is ready once its first pass is parked behind the pictures in memory.
+        if paged { clip.head = head } else { clip.report.state = "ready" }
+    }
+    installed
+}
+
 priv fn pump_stingers(mut pool: StingerPool, mut video: freemix.live_video.Cache, feeds: [Feed])
     needs { freemix.live_source.Sources, StingerPasses, std.sys.Fs } {
     for clip in mut pool.loads {
@@ -379,22 +397,7 @@ priv fn pump_stingers(mut pool: StingerPool, mut video: freemix.live_video.Cache
             return
         }
         let fault = if result is .Err(error) { error } else { freemix.live_source.SourceError.InvalidSpec }
-        if result is .Ok(true) {
-            let frames: Vec<freemix.types.RawVideo> = []
-            std.mem.swap(mut frames, mut clip.frames)
-            let head = frames.len()
-            let paged = clip.report.frames > head
-            let installed = if paged { video.install_stinger_paged(clip.input, move frames, clip.report.frames) }
-                else { video.install_stinger(clip.input, move frames) }
-            if installed {
-                let samples: Vec<f32> = []
-                std.mem.swap(mut samples, mut clip.samples)
-                pool.tracks.push(freemix.live_audio.StingerSound { input: clip.input, samples: move samples })
-                // A long clip is ready once its first pass is parked behind the pictures in memory.
-                if paged { clip.head = head } else { clip.report.state = "ready" }
-                return
-            }
-        }
+        if result is .Ok(true) && install_loaded_clip(mut clip, mut pool.tracks, mut video) { return }
         if result is .Ok(true) { clip.measured = clip.report.bytes }
         pool.bytes -= clip.report.bytes
         let _ = try freemix.live_source.Sources.reserve_stinger_bytes(pool.bytes)
