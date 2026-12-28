@@ -348,6 +348,12 @@ priv fn wire_refusal(core: ControlCore, cmd: freemix.protocol.CommandMessage) ->
     }
 }
 
+/// The answer to an order for a T-bar or a Preview that is another one by now.
+priv fn overtaken_refusal(core: ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> Option<freemix.protocol.CommandResult> {
+    if bar_refusal(core, caller, cmd) is .Some(refused) { return .Some(refused) }
+    aim_refusal(core, caller, cmd)
+}
+
 /// The single-writer submit transition. Callers hold the authority mutex.
 /// Persistence (`append_project` / checkpoint) always happens BEFORE
 /// `engine.commit`; on replay or rejection nothing is appended or committed.
@@ -379,8 +385,7 @@ pub fn control_submit_at(
 
     // (c) Idempotent replay BEFORE deadline/revision checks.
     if project_answered(core, caller, cmd) is .Some(answer) { return answer }
-    if bar_refusal(core, caller, cmd) is .Some(refused) { return refused }
-    if aim_refusal(core, caller, cmd) is .Some(refused) { return refused }
+    if overtaken_refusal(core, caller, cmd) is .Some(refused) { return refused }
 
     // (d) Explicit deadline refusal before doing any work.
     if cmd.deadline_exceeded(now_ms) {
