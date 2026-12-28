@@ -4,7 +4,7 @@ namespace freemix.live_video
 // the length depends on the fonts. The box is empty from then on and the
 // channel stays on, so the operator is told.
 
-/// The title time at which the rolls of an input were seen to be over.
+/// How long the rolls of an input had run when they were seen to be over.
 @derive(Copy)
 priv struct RollEnd {
     input: freemix.types.InputId
@@ -17,9 +17,9 @@ priv struct RollEnd {
 priv fn note_roll(mut cache: Cache, show: freemix.engine.ShowState, t: u64, playback: freemix.titles.TitlePlayback) {
     let over = cache.rolls_over
     if !over && cache.rolls.is_empty() { return }
+    let .Some(roll) = playback.parts.roll else { return }
     let input = show.titles[t].input
-    if playback.scene_time_ms != show.titles[t].runtime.playback.scene_time_ms { return }
-    let end = RollEnd { input, revision: show.titles[t].runtime.scene.fields.revision, from_ms: playback.scene_time_ms }
+    let end = RollEnd { input, revision: show.titles[t].runtime.scene.fields.revision, from_ms: roll.time_ms }
     for i in 0..cache.rolls.len() {
         let known = cache.rolls[i]
         if known.input != input { continue }
@@ -33,15 +33,19 @@ priv fn note_roll(mut cache: Cache, show: freemix.engine.ShowState, t: u64, play
     if over { cache.rolls.push(end) }
 }
 
-/// The inputs whose credit rolls have gone through and that are still on air.
-/// A new take or another text starts the roll again and takes the input out.
+/// The inputs whose credit rolls have gone through while they are on Program:
+/// on its bus, on an overlay or inside a scene there. When its title comes
+/// back the roll starts again, and another text may have more to show: then
+/// the input is named once that is over too.
 pub fn Cache.ended_rolls(cache: Cache, show: freemix.engine.ShowState) -> Vec<freemix.types.InputId> {
     let out: Vec<freemix.types.InputId> = []
+    if cache.rolls.is_empty() { return out }
+    let shown = freemix.engine.titles_on_program(show)
     for end in cache.rolls {
         let .Some(t) = show.title_index(end.input) else { continue }
-        let playback = show.titles[t].runtime.playback
-        if !(playback.state is .In | .OnAir | .Out) { continue }
-        if show.titles[t].runtime.scene.fields.revision == end.revision && playback.scene_time_ms >= end.from_ms { out.push(end.input) }
+        let .Some(roll) = show.titles[t].runtime.playback.parts.roll else { continue }
+        if !shown.contains(end.input) || !roll.running || roll.time_ms < end.from_ms { continue }
+        if show.titles[t].runtime.scene.fields.revision == end.revision { out.push(end.input) }
     }
     move out
 }

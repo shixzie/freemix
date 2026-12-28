@@ -228,6 +228,9 @@ pub struct TitleScene {
     pub fields: TitleFieldSet
     pub elements: Vec<Element>
     pub animation: TitleAnimation
+    /// Where rolls that are on air changed their speed. Never saved: a roll
+    /// starts from the top when a project is opened.
+    @std.Json(omit_empty: true) pub roll_points: Vec<RollPoint> = []
 }
 
 pub fn TitleTemplate.instantiate(t: TitleTemplate, id: TitleId) -> TitleScene fails { InstantiateError } {

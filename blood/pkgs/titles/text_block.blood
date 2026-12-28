@@ -34,6 +34,10 @@ struct TextBlock {
     outlines: Map<u64, GlyphMask>
     /// Glyphs that turned out to have no outline, with their characters.
     undrawn: Vec<(u64, u32)>
+    /// Of a roll: how far its ink with the outline stands above the first line
+    /// and hangs below the last. Negative where the lines have room to spare.
+    ink_above: i64 = 0
+    ink_below: i64 = 0
     mask_bytes: u64
     turn: u64
 }
@@ -78,10 +82,61 @@ fn shape_block(assets: TitleAssets, text: str, style: TextStyle, width: u64, hei
             if ch != 0 && !missing.contains(ch) { missing.push(ch) }
         }
     }
-    TextBlock {
+    let block = TextBlock {
         text: text.clone(), style: block_style(style), width, height, flow, fonts: assets.font_marks(),
         faces: move faces, shaped: move shaped, pixels: move pixels, metrics, laid: move laid, missing: move missing,
         fills: Map.new(), outlines: Map.new(), undrawn: [], mask_bytes: 0, turn: 0,
+    }
+    if flow == .Roll { block.measure_ink(assets) }
+    move block
+}
+
+/// Glyphs further than this from their line are not drawn.
+fn TextMetrics.glyph_reach(m: TextMetrics) -> i64 {
+    2 * m.font_size_px.to_i64() * std.num.max(m.char_width_factor_permille.to_i64(), 1000) / 1000
+}
+
+/// Draws the glyphs of the first and the last lines, as many as can reach out
+/// of the text, and notes how far they do.
+fn TextBlock.measure_ink(mut block: TextBlock, assets: TitleAssets) {
+    let height = block.laid.height_px.to_i64()
+    let line_height = block.laid.line_height_px.to_i64()
+    let reach = block.metrics.glyph_reach()
+    let baseline = face_baseline(assets, block.faces[0], block.metrics)
+    let placed: Vec<PlacedGlyph> = []
+    let line_y: i64 = 0
+    for line in block.laid.lines {
+        if line_y <= reach || line_y + line_height + reach >= height {
+            for glyph in line.glyphs {
+                let g = block.shaped.glyphs[glyph.source]
+                if g.kind != .Ink { continue }
+                let y = line_y + block.pixels[glyph.source].dy + baseline - face_baseline(assets, g.face, block.metrics)
+                placed.push(PlacedGlyph { face: g.face, glyph: g.glyph, ch: g.ch, x: 0, y })
+            }
+        }
+        line_y += line_height
+    }
+    block.rasterize(assets, placed)
+    // Without any ink there is nothing to wait for.
+    let top = height
+    let bottom: i64 = 0
+    for glyph in placed {
+        let found = if block.style.outline is .Some(_) { block.outlines.get_view(glyph.key()) } else { block.fills.get_view(glyph.key()) }
+        if found is .Some(mask) && mask.height > 0 {
+            top = std.num.min(top, glyph.y + mask.top)
+            bottom = std.num.max(bottom, glyph.y + mask.top + mask.height.to_i64())
+        }
+    }
+    block.ink_above = 0 - top
+    block.ink_below = bottom - height
+}
+
+/// The way of a roll with this text and a shadow `shadow_y` pixels lower.
+fn TextBlock.roll_text(block: TextBlock, shadow_y: i64) -> RollText {
+    RollText {
+        height: block.laid.height_px
+        above: std.num.max(block.ink_above - std.num.min(shadow_y, 0), 0).to_u64()
+        below: std.num.max(block.ink_below + std.num.max(shadow_y, 0), 0).to_u64()
     }
 }
 

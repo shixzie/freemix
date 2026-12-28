@@ -115,7 +115,7 @@ test "credit roll: it waits for its start, and its way is told apart from what e
     assert roll_rows(render_scene_at(late, 500, .Hold)?).is_empty()
     assert roll_rows(render_scene_at(late, 510, .Hold)?) == [ROLL_Y + 39]
     let moment = late.moment(510, .Hold)
-    assert moment.live.is_empty() && moment.rolls == "1\n"
+    assert moment.live.is_empty() && moment.rolls == [1]
     let again = roll_title("HH", RollFixture {}, roll_style())?.moment(510, .Hold)
     assert again.live == "51\n" && again.rolls.is_empty()
 }
@@ -227,21 +227,52 @@ test "credit roll: a crawl is written to a file as it always was" {
 // "Fresh" does in every frame what every frame of a ticker did before its text
 // was kept; "kept" is how a title on air is drawn.
 
-/// 4,088 characters in 146 lines of 28 with the newline, in letters of 48 pixels.
-priv fn bench_credits(family: str, direction: TickerDirection) -> TitleScene fails { InstantiateError } {
+/// Lines of real credits in Latin and Arabic letters. Two of three have an
+/// uncommon letter somewhere, so that a page needs many glyphs.
+priv const BENCH_CREDITS: [str; 6] = ["Directed by  Julia Weber", "Kamera  Oscar Quist", "تصوير  ليلى حداد", "Sound  Zoe Kjaer, Max Fry", "إخراج  سامي الخطيب", "Thanks to  Bay View Studios"]
+
+/// A face with a different block for each Latin and Arabic letter, digit and
+/// mark of the text.
+priv fn bench_faces() -> TitleAssets fails { TitleAssetError } {
+    let scalars: Vec<u32> = [44]
+    for ch in 65..91u32 { scalars.push(ch) }
+    for ch in 97..123u32 { scalars.push(ch) }
+    for ch in 0x621..0x64Bu32 { scalars.push(ch) }
+    let blocks: Vec<Block> = []
+    for i in 0..scalars.len() { blocks.push(block(420 + i * 3, 20, 340 + i * 2, 450 + i * 7 % 300)) }
+    let assets = TitleAssets.empty()
+    assets.add_font("Main", .Regular, block_font(blocks, map_of(scalars), []))?
+    assets
+}
+
+/// As many whole lines of the credits as one field holds, in letters of 48
+/// pixels; `edged` with an outline and a shadow.
+priv fn bench_credits(family: str, direction: TickerDirection, edged: bool) -> TitleScene fails { InstantiateError } {
     let template = TitleTemplate.new(TemplateId.new(32), "Credits", 1920, 1080, COLOR_TRANSPARENT)
     let field = FieldId.new(1)
-    let text = repeated("AAAA AAAA AAAA AAAA AA AAAA\n", 146)
+    let text = ""
+    let chars: u64 = 0
+    let at: u64 = 0
+    while chars + char_count(BENCH_CREDITS[at % 6]) < MAX_TITLE_TEXT_CHARS {
+        text.push("${BENCH_CREDITS[at % 6]}\n")
+        chars += char_count(BENCH_CREDITS[at % 6]) + 1
+        at += 1
+    }
     template.fields.push(FieldDefinition.new(field, "Credits", FieldValue.Text(text)))
     let spec = TickerSpec { field, direction, pixels_per_second: 120, gap_px: 80, starts_at_ms: 0 }
-    template.elements.push(Element.new_ticker(ElementId.new(1), "Credits", Bounds.new(0, 0, 1920, 1080), spec, TextStyle.new(family, 48, COLOR_WHITE)))
+    let style = TextStyle.new(family, 48, COLOR_WHITE)
+    if edged {
+        style.outline = .Some(TextOutline { color: COLOR_BLACK, width_px: 2 })
+        style.shadow = .Some(TextShadow { color: COLOR_BLACK, offset_x_px: 3, offset_y_px: 3 })
+    }
+    template.elements.push(Element.new_ticker(ElementId.new(1), "Credits", Bounds.new(0, 0, 1920, 1080), spec, style))
     template.instantiate(TitleId.new(1))?
 }
 
 /// Pictures one sixtieth of a second apart, from where the box is full.
-priv fn bench_roll(mut b: std.perf.Bencher, family: str, direction: TickerDirection, keep: bool) -> u64 {
-    let assets = snapshot_faces() catch { _ => TitleAssets.empty() }
-    let .Ok(scene) = (try bench_credits(family, direction)) else { return 0 }
+priv fn bench_roll(mut b: std.perf.Bencher, family: str, direction: TickerDirection, keep: bool, edged: bool = false) -> u64 {
+    let assets = bench_faces() catch { _ => TitleAssets.empty() }
+    let .Ok(scene) = (try bench_credits(family, direction, edged)) else { return 0 }
     let kept = DrawingCache.new()
     let time_ms: u64 = 10_000
     let ink: u64 = 0
@@ -255,6 +286,8 @@ priv fn bench_roll(mut b: std.perf.Bencher, family: str, direction: TickerDirect
 
 pub fn bench_credit_roll_fresh(mut b: std.perf.Bencher) -> u64 { bench_roll(mut b, "Main", .UpOnce, false) }
 pub fn bench_credit_roll_kept(mut b: std.perf.Bencher) -> u64 { bench_roll(mut b, "Main", .UpOnce, true) }
+pub fn bench_credit_roll_edged_fresh(mut b: std.perf.Bencher) -> u64 { bench_roll(mut b, "Main", .UpOnce, false, true) }
+pub fn bench_credit_roll_edged_kept(mut b: std.perf.Bencher) -> u64 { bench_roll(mut b, "Main", .UpOnce, true, true) }
 pub fn bench_credit_roll_builtin_fresh(mut b: std.perf.Bencher) -> u64 { bench_roll(mut b, "Sans", .UpOnce, false) }
 pub fn bench_credit_roll_builtin_kept(mut b: std.perf.Bencher) -> u64 { bench_roll(mut b, "Sans", .UpOnce, true) }
 /// The crawl of today, whose text is kept from now on too.

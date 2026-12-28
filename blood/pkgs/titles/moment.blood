@@ -13,21 +13,21 @@ pub struct TitleMoment {
     pub live: str
     /// How far the rolls that run once have come. Apart from `live`, because it
     /// no longer matters when they are over: see `TitleFrame.rolls_over`.
-    pub rolls: str = ""
+    pub rolls: Vec<u64> = []
 }
 
 /// Clocks and crawls follow scene time. Only keyframes restart at Off.
 pub fn TitleScene.moment(scene: TitleScene, time_ms: u64, phase: AnimationPhase,
     phase_elapsed_ms: Option<u64> = .None, parts: TitleParts = TitleParts {}) -> TitleMoment {
     let live: str = ""
-    let rolls: str = ""
+    let rolls: Vec<u64> = []
     for element in scene.elements {
         match element.kind {
             .Clock { spec } => live.push("${evaluate_clock(spec, time_ms)}\n")
             .ProductionClock { spec } => live.push("${evaluate_production_clock(spec, time_ms)}\n")
             .Ticker { spec, .. } => {
-                let line = "${ticker_distance_px(spec, time_ms, parts.scene)}\n"
-                if spec.direction == .UpOnce { rolls.push(line) } else { live.push(line) }
+                let px = scene.ticker_px(element.id, spec, time_ms, parts)
+                if spec.direction == .UpOnce { rolls.push(px) } else { live.push("${px}\n") }
             }
             _ => {}
         }

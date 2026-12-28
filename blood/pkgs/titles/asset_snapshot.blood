@@ -32,6 +32,8 @@ struct SceneText {
 @derive(Copy)
 struct RollBox {
     spec: TickerSpec
+    /// How far it has come.
+    px: u64
     width: u64
     height: u64
 }
@@ -143,8 +145,8 @@ fn drawn_elements(scene: TitleScene) -> Vec<u64> {
     out
 }
 
-fn roll_box(spec: TickerSpec, rect: DrawRect) -> Option<RollBox> {
-    if spec.direction.rolls() { .Some(RollBox { spec, width: rect.width.to_u64(), height: rect.height.to_u64() }) } else { .None }
+fn roll_box(spec: TickerSpec, px: u64, rect: DrawRect) -> Option<RollBox> {
+    if spec.direction.rolls() { .Some(RollBox { spec, px, width: rect.width.to_u64(), height: rect.height.to_u64() }) } else { .None }
 }
 
 fn scene_needs(scene: TitleScene, options: RenderOptions, max_text: u64) -> SceneNeeds fails { TitleSnapshotError } {
@@ -184,7 +186,7 @@ fn scene_needs(scene: TitleScene, options: RenderOptions, max_text: u64) -> Scen
             .ProductionClock { spec } => text = evaluate_production_clock(spec, options.time_ms),
             .Ticker { spec } => {
                 text = scene.value_text(spec.field) ?? ""
-                roll = roll_box(spec, scaled_rect(element.bounds, pose))
+                roll = roll_box(spec, scene.ticker_px(element.id, spec, options.time_ms, options.parts), scaled_rect(element.bounds, pose))
             },
         }
         bytes += text.len() + 1
@@ -326,14 +328,14 @@ fn layout_count(item: SceneText) -> u64 {
     if least > 0 && item.style.size_px > least { (item.style.size_px - least).to_u64() } else { 0 }
 }
 
-/// The glyphs that are drawn at `options`: of a roll only those on the lines
-/// that touch its box.
-fn drawn_glyphs(assets: TitleAssets, shaped: ShapedText, metrics: TextMetrics, box: Option<RollBox>, options: RenderOptions) -> Vec<ShapedGlyph> {
+/// The glyphs that are drawn: of a roll only those on the lines that touch its
+/// box. What hangs out of the lines is left out, which would need the glyphs.
+fn drawn_glyphs(assets: TitleAssets, shaped: ShapedText, metrics: TextMetrics, box: Option<RollBox>) -> Vec<ShapedGlyph> {
     let .Some(roll) = box else { return shaped.glyphs.clone() }
     let laid = layout_shaped(shaped, size_glyphs(assets, shaped.glyphs, metrics), metrics, roll.width, 0)
-    let (below, _) = roll_place(roll.spec, options.time_ms, options.parts.scene, roll.height, laid.height_px)
+    let (below, _) = roll_place(roll.spec, roll.px, roll.height, RollText { height: laid.height_px })
     // The renderer looks this far beyond the box for glyphs that reach into it.
-    let reach = 2 * metrics.font_size_px.to_i64() * std.num.max(metrics.char_width_factor_permille.to_i64(), 1000) / 1000
+    let reach = metrics.glyph_reach()
     let out: Vec<ShapedGlyph> = []
     let y = below
     for line in laid.lines {
@@ -396,7 +398,7 @@ pub fn TitleAssets.draw_work(
             passes += across * across / 4
         }
         let boxes: Map<u64, u64> = Map.new()
-        for g in drawn_glyphs(assets, shaped, metrics, item.roll, options) {
+        for g in drawn_glyphs(assets, shaped, metrics, item.roll) {
             if g.kind != .Ink || g.face == BUILTIN_FACE { continue }
             let key = g.face * 0x200000 + g.glyph
             let each: u64 = 0

@@ -124,9 +124,9 @@ pub struct TitleRenderCacheEntry {
     pub drawing_warnings: Vec<freemix.titles.TitleDrawingWarning> = []
     /// Set once the picture is used again. See `TitleRenderCache.picture_key`.
     pub content: Option<freemix.compositor.PictureKey> = .None
-    /// Credit rolls that run once were over at this title time, and they change
-    /// nothing afterwards. `steady` is what may still change.
-    priv over_ms: Option<u64> = .None
+    /// Set when the credit rolls that run once were over: how far each had
+    /// come. Further on they change nothing. `steady` is what may still change.
+    priv over: Option<Vec<u64>> = .None
     priv steady: str = ""
     /// The pixels are with a caller that will give them back.
     priv lent: bool = false
@@ -332,6 +332,14 @@ pub fn render_title_cached(
     (move frame.video, hit)
 }
 
+/// Whether each roll has come at least as far as when all were over.
+priv fn rolls_past(over: Option<Vec<u64>>, now: [u64]) -> bool {
+    let .Some(from) = over else { return false }
+    if from.len() != now.len() { return false }
+    for i in 0..now.len() { if now[i] < from[i] { return false } }
+    true
+}
+
 /// The owner increments asset_revision whenever the picture or font set changes.
 /// The same warnings must reach the operator on a hit and on a fresh render.
 pub fn render_title_cached_with(
@@ -348,13 +356,13 @@ pub fn render_title_cached_with(
     let known = find_title_source(cache, scene)
     key.animation = known ?? 0
     let steady = if moment.live.is_empty() { clock_readings.clone() } else { "${clock_readings}\n\n${moment.live}" }
-    let readings = if moment.rolls.is_empty() { steady.clone() } else { "${steady}\n\n${moment.rolls}" }
+    let readings = if moment.rolls.is_empty() { steady.clone() } else { "${steady}\n\n${std.text.join(moment.rolls.map { px => "${px}" }, "\n")}" }
     cache.picture_key = .None
     let lend = std.mem.replace(mut cache.lend, false)
     let popular = false
     for i in 0..cache.entries.len() {
         if known.is_none() || cache.entries[i].key != key { continue }
-        let over = cache.entries[i].over_ms is .Some(from) && time_ms >= from && cache.entries[i].steady == steady
+        let over = rolls_past(cache.entries[i].over, moment.rolls) && cache.entries[i].steady == steady
         if !over && cache.entries[i].clock_readings != readings { continue }
         if cache.entries[i].lent {
             popular = true
@@ -369,7 +377,7 @@ pub fn render_title_cached_with(
         let entry = cache.entries[i]
         let frame = freemix.titles.TitleFrame {
             video: move video, diagnostics: entry.diagnostics.clone(), shape_warnings: entry.shape_warnings.clone(),
-            drawing_warnings: entry.drawing_warnings.clone(), rolls_over: entry.over_ms.is_some(),
+            drawing_warnings: entry.drawing_warnings.clone(), rolls_over: entry.over.is_some(),
         }
         frame.video.pts_ns = (time_ms % 1_000_000_000).to_i64() * 1_000_000
         cache.picture_key = entry.content
@@ -383,7 +391,7 @@ pub fn render_title_cached_with(
         store_title(mut cache, TitleRenderCacheEntry {
             key, popular, clock_readings: readings, frame: frame.video.clone(), diagnostics: frame.diagnostics.clone(),
             shape_warnings: frame.shape_warnings.clone(), drawing_warnings: frame.drawing_warnings.clone(),
-            over_ms: if frame.rolls_over { .Some(time_ms) } else { .None }, steady: move steady,
+            over: if frame.rolls_over { .Some(moment.rolls.clone()) } else { .None }, steady: move steady,
         })
         drop_unused_title_sources(mut cache)
     }

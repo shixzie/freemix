@@ -43,6 +43,7 @@ pub fn TitleRuntime.scene(r: TitleRuntime) -> TitleScene { r.scene.clone() }
 pub fn TitleRuntime.playback(r: TitleRuntime) -> TitlePlayback { r.playback }
 
 pub fn TitleRuntime.take_air(mut r: TitleRuntime) {
+    r.scene.roll_points.clear()
     r.playback.take_air()
 }
 
@@ -59,16 +60,64 @@ pub fn TitleRuntime.off_air(mut r: TitleRuntime) {
 }
 
 pub fn TitleRuntime.idle(mut r: TitleRuntime) {
+    r.scene.roll_points.clear()
     r.playback.idle()
 }
 
 pub fn TitleRuntime.seek(mut r: TitleRuntime, time_ms: u64) {
+    r.scene.roll_points.clear()
     r.playback.seek(time_ms)
 }
 
 /// See `TitlePlayback.advance_frames`.
 pub fn TitleRuntime.advance_frames(mut r: TitleRuntime, frames: u64, rate: freemix.types.FrameRate) -> u64 {
     r.playback.advance_frames(frames, rate)
+}
+
+/// See `TitlePlayback.advance_rolls`.
+pub fn TitleRuntime.advance_rolls(mut r: TitleRuntime, on_program: bool, frames: u64, rate: freemix.types.FrameRate) {
+    if r.playback.advance_rolls(on_program, frames, rate) && !r.scene.roll_points.is_empty() { r.scene.roll_points.clear() }
+}
+
+/// After another design took the place of `before`: a roll that is under way
+/// goes on from where it is, also at another speed. One that was no roll
+/// before begins now.
+pub fn TitleRuntime.carry_rolls(mut r: TitleRuntime, before: TitleScene) {
+    let playback = r.playback
+    let now = playback.parts.roll ?? RollTime {}
+    if r.scene.has_rolls() {
+        // Until the next frame of the show they would go by the title's time.
+        r.playback.parts.roll = .Some(now)
+        r.scene.roll_points = if now.running { carried_points(r.scene, before, playback, now) } else { [] }
+    }
+}
+
+priv fn carried_points(scene: TitleScene, before: TitleScene, playback: TitlePlayback, now: RollTime) -> Vec<RollPoint> {
+    let points: Vec<RollPoint> = []
+    for element in scene.elements {
+        let .Ticker { spec } = element.kind else { continue }
+        if !spec.direction.rolls() { continue }
+        let px: u64 = 0
+        if before.roll_spec(element.id) is .Some(was) {
+            if was.pixels_per_second == spec.pixels_per_second && was.starts_at_ms == spec.starts_at_ms {
+                for p in before.roll_points { if p.element == element.id { points.push(p) } }
+                continue
+            }
+            px = before.ticker_px(element.id, was, playback.scene_time_ms, playback.parts)
+        }
+        // It still waits for its start, which may be another one now.
+        if px == 0 && now.time_ms < spec.starts_at_ms { continue }
+        points.push(RollPoint { element: element.id, time_ms: now.time_ms, part: now.part, px })
+    }
+    move points
+}
+
+/// The ticker `id` if it is a credit roll.
+priv fn TitleScene.roll_spec(scene: TitleScene, id: ElementId) -> Option<TickerSpec> {
+    for e in scene.elements {
+        if e.id == id && e.kind is .Ticker { spec } && spec.direction.rolls() { return .Some(spec) }
+    }
+    .None
 }
 
 pub fn TitleRuntime.set_speed_permille(mut r: TitleRuntime, speed_permille: u64) {
