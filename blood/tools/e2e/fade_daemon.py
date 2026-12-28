@@ -47,6 +47,8 @@ def new_show():
     p["settings"]["frame_rate"] = rate
     p["settings"]["video"].update(dims={"width": W, "height": H}, rate=rate)
     for one in p["inputs"]: one["kind"] = {"Image": {"config": {"asset_uri": "asset://bars.png"}}}
+    # Only output 1 of a new show has a route, and an output without one shows a black scene.
+    p["logical_outputs"].append({"slot": 2, "output": {"value": 2}, "source": "Program", "overlays": "All", "audio": "Master"})
     with open(BUNDLE + "/project.json", "w") as f: json.dump(whole, f)
 
 
@@ -107,7 +109,7 @@ def cycles(what, all_of, count):
 def told(d):
     r = d.agent("outputs.routes", {})
     row = next(o for o in r["outputs"] if o["output"] == "2")
-    return row["fades"], row.get("fadeFrames"), r["fadeCurve"]
+    return row["fades"], row.get("fadeFrames"), row["fadePicture"], r["fadeCurve"]
 
 
 def black_and_back(d, longest):
@@ -121,11 +123,11 @@ def main():
     time.sleep(2)
     # First output 2 is left out, then it fades in a length of its own.
     d.agent("outputs.setFade", {"output": "2", "fades": False}, "edit")
-    need(told(d) == (False, None, "linear"), "output 2 is not told as left out: %r" % (told(d),))
+    need(told(d) == (False, None, "program", "linear"), "output 2 is not told as left out: %r" % (told(d),))
     black_and_back(d, LONG)
     d.agent("outputs.setFade", {"output": "2", "fades": True}, "edit")
     d.agent("outputs.setFadeLength", {"output": "2", "frames": OWN}, "edit")
-    need(told(d) == (True, OWN, "linear"), "the length of output 2 is not told: %r" % (told(d),))
+    need(told(d) == (True, OWN, "program", "linear"), "the length of output 2 is not told: %r" % (told(d),))
     black_and_back(d, OWN)
     d.stop()
     count = 0
