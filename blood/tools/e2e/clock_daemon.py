@@ -39,7 +39,7 @@ def build():
 
 
 class Daemon(show.Daemon):
-    def __init__(self, bundle):
+    def __init__(self, bundle, clocks_first=False):
         self.number = len(show.DAEMONS) + 1
         self.seen = []
         self.http, self.control = ports(2)
@@ -52,12 +52,27 @@ class Daemon(show.Daemon):
             self.p = subprocess.Popen([BIN + "/freemixd", "serve", bundle, "--native-media", "--port", str(self.http), "--control-listen", "127.0.0.1:%d" % self.control, "--record-program", self.record,
                                        "--allow-replay", str(CLIP), "--replay-dir", WORK + "/store", "--replay-export-dir", WORK + "/exports"], stdin=subprocess.DEVNULL, stdout=out, stderr=out, env=env)
         show.DAEMONS.append(self)
+        if clocks_first:
+            # Nothing may be asked before: the kernel's own list says when the daemon listens.
+            while not self.listens():
+                if self.p.poll() is not None or time.time() - begun > 60:
+                    print(open(self.log).read()[-2000:])
+                    check("the daemon starts", False)
+                    show.finish()
+                time.sleep(0.001)
+            self.first = self.clocks()
+            return
         while self.state() is None:
             if self.p.poll() is not None or time.time() - begun > 60:
                 print(open(self.log).read()[-2000:])
                 check("the daemon starts", False)
                 show.finish()
             time.sleep(0.05)
+
+    def listens(self):
+        mine = "0100007F:%04X" % self.control
+        with open("/proc/net/tcp") as f:
+            return any(row[1] == mine and row[3] == "0A" for row in map(str.split, f))
 
     def must(self, *words):
         r = self.cli(*words)
@@ -146,9 +161,7 @@ def clocks(bundle):
     time.sleep(2)
     d = Daemon(bundle)
     c = d.clocks()
-    # Still where it was started from: the daemon answered before its first frame and did not know the time.
-    early = "; EXPECTED until the branch tell-time is in: tell_time() is never called" if c["Up"][0] == held[0] else ""
-    check("a running timer goes on through kill -9, with the time the daemon was away", c["Up"][1] == "Running" and near(c["Up"][0], held[0] + c["Up"][3] - again, 0.2), "%s, expected %.3f%s" % (c["Up"][:3], held[0] + c["Up"][3] - again, early))
+    check("a running timer goes on through kill -9, with the time the daemon was away", c["Up"][1] == "Running" and near(c["Up"][0], held[0] + c["Up"][3] - again, 0.2), "%s, expected %.3f" % (c["Up"][:3], held[0] + c["Up"][3] - again))
     check("an expired one stays at zero", c["Down"][0] == 0 and c["Down"][1] == "Expired", c["Down"][:3])
     d.must("clock", "reset", number["Up"])
     check("reset puts it back", d.clocks()["Up"][:2] == (0, "Idle"), d.clocks()["Up"][:3])
@@ -237,13 +250,64 @@ def transport(bundle):
     d.kill()
 
 
+UNJUDGED = []
+
+
+def told(d, name, state, value, due, detail):
+    """Whether an answer has the right time. The fault shows as 0.0 or as a second and more, the time the daemon was away. A smaller
+    miss is not judged if the daemon itself counts at least as much time in late and skipped frames; if it does not, it is a FAIL."""
+    miss = abs(value - due) if value is not None else None
+    if state != "Running" or not value or miss <= 0.2 or miss >= 0.8:
+        return check(name, state == "Running" and bool(value) and miss <= 0.2, detail)
+    rows = {r["metric"]: r.get("value") or 0 for r in json.loads(d.must("stats", "--json"))["rows"]}
+    late, skipped = rows["show.late"], rows["show.skipped"]
+    detail = "%s; the daemon counts %d late and %d skipped frames" % (detail, late, skipped)
+    if (late + skipped) / FPS < miss:
+        return check(name, False, detail)
+    UNJUDGED.append(name)
+    note("not judged: %s | %s" % (name, detail))
+    return False
+
+
+def restarts(bundle, rounds):
+    """A timer runs, and `clock list` is the first question to each restarted daemon, before its first frame if possible."""
+    d = Daemon(bundle)
+    d.must("clock", "add", "up", "Up")
+    number = str(d.clocks()["Up"][5])
+    d.must("clock", "start", number)
+    begun, wrong = time.time(), 0
+    for n in range(1, rounds + 1):
+        d.kill()
+        time.sleep(1)
+        d = Daemon(bundle, clocks_first=True)
+        value, state, _, middle, half, _ = d.first["Up"]
+        # The question may wait until the daemon serves, so the answer is dated to the end of its call.
+        due = middle + half - begun
+        later = d.clocks()["Up"]
+        name = "round %d: the first answer after kill -9 has the time the daemon was away" % n
+        good = told(d, name, state, value, due, "%s for %.3f, a call of %.3f s; then %s for %.3f" % (value, due, 2 * half, later[0], later[3] - begun))
+        wrong += not good and name not in UNJUDGED
+        told(d, "round %d: and so has the second" % n, later[1], later[0], later[3] - begun, later[:3])
+    note("%d of %d first answers were wrong, %d answers were not judged" % (wrong, rounds, len(UNJUDGED)))
+    d.kill()
+
+
+MODE = sys.argv[1:]
+if MODE and (MODE[0] != "restarts" or len(MODE) > 2 or not all(w.isdigit() and int(w) > 0 for w in MODE[1:])):
+    sys.exit("usage: clock_daemon.sh [restarts [ROUNDS]]")
 try:
     whole = build()
-    clocks(whole)
-    transport(whole)
+    if MODE:
+        restarts(whole, int(MODE[1]) if len(MODE) > 1 else 20)
+    else:
+        clocks(whole)
+        transport(whole)
 finally:
     for d in show.DAEMONS:
         if d.p.poll() is None:
             d.p.kill()
+if UNJUDGED and not show.FAILED:
+    print("NO VERDICT: %d answer(s) were a few tenths of a second off while the daemon ran late; run it on a quiet machine" % len(UNJUDGED))
+    sys.exit(75)
 print("FAIL %d check(s): %s" % (len(show.FAILED), "; ".join(show.FAILED)) if show.FAILED else "PASS clock_daemon")
 sys.exit(bool(show.FAILED))

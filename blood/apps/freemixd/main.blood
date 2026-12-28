@@ -1054,7 +1054,7 @@ priv fn serve_listeners(options: DaemonRuntimeOptions, server: freemix.protocol.
                             if options.tempo_midi is .Some(name) { TimecodeMidi.tempo_grant(name) }
                             if devices > 0 { std.sys.Stdio.eprintln("freemixd: ${devices} control surface devices configured") }
                             announce_delivery(delivery)
-                            let started_ms = std.sys.Clock.now() / 1_000_000
+                            let started_ms = tell_time()
                             let web: Result<(), str> = try {
                                 provide { DaemonTicker(timebase, started_ms, options.stop_after_ms, DaemonMaintenance.meters().frame),
                                     PageAuthority, PublicTokens, freemix.api.ControlApiLive, RejoinStatus(rejoin), freemix.api.ControlApi.Http.App } {
