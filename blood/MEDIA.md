@@ -92,6 +92,15 @@ matrix and a known range. FFmpeg expands the input to full-range RGBA.
 The playlist tests cover limited-range linear and full-range sRGB bars
 in FFV1/Matroska and H.264/MP4.
 
+A video file may not say which matrix its color was coded with. FreeMix then
+uses the one of its size, as other players do: BT.709 from 720 lines or 1280
+columns up, BT.601 below. A file marked as PQ, HLG or BT.2020 gets BT.2020. A
+matrix that the file names is always used. Some HD files without a mark were
+coded with BT.601, for example by `ffmpeg` from pictures or a screen, and look
+wrong in every player that follows this rule. To mark such an H.264 file
+without encoding it again:
+`ffmpeg -i in.mp4 -map 0 -c copy -bsf:v h264_metadata=matrix_coefficients=6 out.mp4`.
+
 Color is read where the file places it. FreeMix takes the chroma location from
 ffprobe: left for most H.264, HEVC and MPEG-2, center for Motion JPEG, top
 left for many HDR masters. A file that names none is read as left-sited, or as

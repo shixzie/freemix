@@ -266,7 +266,7 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
             "trim=start=${s},setpts=PTS-${s}/TB,"
         }
         let beat = stream_beat(spec.input, c.rate)
-        let label = if described { DESCRIBE_FIRST.clone() } else { deep_label(look) }
+        let label = if described { DESCRIBE_FIRST.clone() } else { "${deep_label(look)}${matrix_label(look.matrix)}" }
         let download = if !hardware { "" } else if look.download == .ProRes {
             "hwdownload,format=p210le,format=yuv422p10le,"
         } else { "hwdownload,format=nv12,format=yuv420p," }
@@ -377,6 +377,8 @@ priv struct Streams {
     /// Set for a picture of more than 8 bits that can be handed over as it is.
     deep: Option<freemix.video.DeepSignal> = .None
     rgba: Option<freemix.types.ColorMetadata> = .None
+    /// Of a picture that does not name its own. See `missing_matrix`.
+    matrix: Option<freemix.types.MatrixCoefficients> = .None
     /// The smallest format that holds it, for a picture without bars.
     tight: Option<freemix.types.PixelFormat> = .None
     /// As stored, before any turn.
@@ -513,7 +515,9 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
                 out.frame_rate = rate
                 out.uneven = uneven_rate(fine, rate)
                 out.video_start_us = began
-                out.deep = freemix.video.DeepSignal.of(tags)
+                let judged = sized_tags(tags, width)
+                out.deep = freemix.video.DeepSignal.of(judged)
+                out.matrix = missing_matrix(judged)
                 out.rgba = clip_rgba(tags)
                 out.tight = freemix.video.deep_tight(tags.pixel)
                 out.siting = clip_siting(tags.pixel, location)
