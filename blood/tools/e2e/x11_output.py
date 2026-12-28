@@ -107,12 +107,14 @@ def cursor(d, x, y):
     return sum(1 for pixel in picture.cursor_image if pixel >> 24)
 
 def main():
-    d = display.Display()
     what, rest = sys.argv[1], sys.argv[2:]
+    if what == "behind":  # asks the daemon only, also while there is no X server
+        print("%d %d" % behind())
+        return
+    d = display.Display()
     if what == "keep": open(rest[0], "wb").write(screen(d))
     elif what == "wait": print("   after %.2f s" % wait(d, float(rest[0]), rest[1:]))
     elif what == "cuts": cuts(d, int(rest[0]))
-    elif what == "behind": print("%d %d" % behind())
     elif what == "cursor":
         count = cursor(d, int(rest[0]), int(rest[1]))
         print("   the pointer has %d visible pixels" % count)
