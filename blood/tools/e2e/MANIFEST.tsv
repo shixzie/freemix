@@ -8,7 +8,8 @@
 #mac hui_reference.sh mac_sitting.sh browser_mac.sh
 # needs: what the machine must offer: quiet (nothing beside it, its numbers judge), kernel (modules or block devices), desktop (a
 #   graphical session), cores32 (32 cores; with fewer the script may say "NO VERDICT: why" and end with 75, which is no pass),
-#   chromium, vulkan (a driver). May be left out. A script that misses something prints "NEEDS what" and ends with 77.
+#   chromium, vulkan (a driver), root (many older rows leave it out; their scripts say it). May be left out. A script that misses
+#   something prints "NEEDS what" and ends with 77.
 # script: a name in this directory, and its arguments if it has several modes.
 #script	executables	packages	seconds	features	area	kind	needs
 capture_node_smoke.sh	freemix-capture-node	-	30	IN-012	capture-node	check	-
@@ -171,7 +172,7 @@ schedule_late.sh	freemixd,freemix-cli	-	300	OR-015	schedule	check	-
 stinger_paging.sh	freemixd,freemix-cli	-	50	SW-003	switcher	check	-
 stinger_replay.sh	freemixd,freemix-cli	mediamtx	900	SW-003,OR-013	switcher	check	quiet,cores32
 vet_daemon.sh	freemixd,freemix-cli	-	80	-	hostile	check	-
-confine_hostile.sh	freemix-confine-probe	-	60	-	hostile	check	-
+confine_hostile.sh	freemix-confine-probe	-	60	-	hostile	check	root
 program_child.sh	freemix-cli	-	120	-	hostile	check	-
 vet_files.sh	freemix-cli,freemix-rejoin-probe	-	120	-	hostile	check
 vet_files_bench.sh	freemix-cli	-	60	-	hostile	bench
