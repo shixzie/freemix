@@ -139,7 +139,7 @@ def measure(held):
     desk.talk(1, True)
     time.sleep(3)
     check("nobody hears anything before the first word", all(ear[k].quiet(1) for k in ("node", "page")) and not phone.loud, [k for k in ("node", "page") if not ear[k].quiet(1)])
-    rows, dice = [], random.Random(time.time())
+    rows, spoiled, dice = [], 0, random.Random(time.time())
     for n in range(WORDS + 2):
         began = time.time()
         desk.first, desk.level = None, LOUD
@@ -149,6 +149,11 @@ def measure(held):
         # Quiet for longer than any way takes, and never in step with the pictures.
         time.sleep(0.75 + dice.random() * 0.1)
         late = [ear[k].onset(began) for k in WAY]
+        if desk.missing(began) and not desk.why:
+            # A word that was not sent whole measures nothing, and may come late into the next one.
+            spoiled += 1
+            time.sleep(1)
+            continue
         if None in late:
             raise Failed("word %d is not heard: %s, %s" % (n, dict(zip(WAY, late)), desk.why))
         # The first two may find a buffer that is still settling.
@@ -158,12 +163,14 @@ def measure(held):
     for r in rows:
         for k in range(3):
             r[k] -= 10
+    check("words were measured", rows, "%d, and %d left out of the table because blocks of them were not sent; %s" % (len(rows), spoiled, desk.lateness()))
     print("  this run: " + ", ".join("%s %.0f" % (way, statistics.median(r[k] for r in rows)) for k, way in enumerate(WAY)))
     desk.level, desk.first = LOUD, None
     time.sleep(6.5)
     for way in ("node", "page", "guest"):
         usual, holes, parts = ear[way].dropouts(time.time() - 5, time.time() - 0.5)
-        check("five steady seconds at the %s have no hole" % way, holes <= (1 if way != "guest" else 3) and parts >= 40, "%.3f for 0.25, %d of %d tenths differ" % (usual, holes, parts))
+        check("five steady seconds at the %s have no hole" % way, usual > 0.1 and holes <= (1 if way != "guest" else 3) and parts >= 40, "%.3f for 0.25, %d of %d tenths differ, %s" % (usual, holes, parts, desk.lateness(time.time() - 7)))
+    check("the operator's session had no fault", desk.why is None, "%s%s" % (desk.why + "; " if desk.why else "", desk.lateness()))
     desk.on = False
     desk.join(3)
     with open(os.environ["FM_TABLE"], "a") as f:

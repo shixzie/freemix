@@ -376,6 +376,31 @@ test "relay app: the studio opens a camera and a screen and gets their pictures 
     }
 }
 
+test "relay app: cameras found between the hello and the welcome are offered, and the studio opens one" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, freemix.devices.ProducerAudio.Off, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(true), DesktopNone, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, BenchLink,
+        freemix.capture_node.RelayGate.Table(bench_grants()) } {
+        let h = bench_host()?
+        let d = bench_desk()?
+        d.choose(1, bench_choice("av:video:uid:Cam-1"))?
+        // These helpers answer in the turn they are started; real ones take longer
+        // than a dial. The first turn therefore goes without them.
+        let camera = h.camera.take()
+        let screen = h.screen.take()
+        let _ = host_step(mut h, 0)
+        assert h.node.status().phase == .Greeting && h.offers.is_empty()
+        h.camera = move camera
+        h.screen = move screen
+        // A busy studio answers late, and the helpers do not wait for it.
+        for i in 1..40u64 { let _ = host_step(mut h, i * 10_000_000) }
+        assert h.node.status().phase == .Greeting && h.offers.len() == 2
+        let now = bench_run(mut h, mut d, 400, 40)
+        assert h.node.status().phase == .Live && d.listings().len() == 2
+        assert d.report(1) is .Some(r) && r.live && r.pictures > 0
+        host_finish(mut h, now * 1_000_000)
+        assert ToolBench.live() == 0
+    }
+}
+
 test "relay app: nothing is listed or captured without the system's permission" {
     provide { std.sys.MemFs, std.sys.Env.Empty, freemix.devices.ProducerAudio.Off, std.sim.SimClockStore(), std.sim.SimClock, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(false), DesktopNone, std.tasks.Tasks.Deterministic, BenchLink,
         freemix.capture_node.RelayGate.Table(bench_grants()) } {

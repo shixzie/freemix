@@ -180,7 +180,7 @@ def one(turn):
         desk.first, desk.level = None, LEVEL
         began = until(lambda: desk.first, 5)
         first = until(lambda: ear.first(began), 5)
-        check("the operator is heard on the node", first, desk.why or "")
+        check("the operator is heard on the node", first, "" if first else "%s%s" % (desk.why + "; " if desk.why else "", desk.lateness()))
         delays.append((first - began) * 1000)
         if i == 4:
             heard("the operator talks: the node's speaker plays it", True)
@@ -188,7 +188,7 @@ def one(turn):
         time.sleep(0.6)
         desk.talk(1, False)
         time.sleep(0.4)
-    check("from the operator's microphone to the node's speaker", max(delays) <= MOST_MS, "%s ms, %d allowed" % (" ".join("%.0f" % v for v in delays), MOST_MS))
+    check("from the operator's microphone to the node's speaker", max(delays) <= MOST_MS, "%s ms, %d allowed; %s" % (" ".join("%.0f" % v for v in delays), MOST_MS, desk.lateness()))
     cli("intercom", "talk", 1, 3)
     heard("the camera's own microphone talks on the channel: its speaker stays silent", False)
     cli("intercom", "end", 1, 3)
@@ -196,7 +196,7 @@ def one(turn):
     check("the channel is gone, and the node hears output 2 again", until(lambda: row()["returns"][0]["hears"] and "fault" not in row()["returns"][0], 3), row()["returns"][0])
     heard("that is Program, still without its own microphone", False)
     check("nothing played on the default device", max(map(abs, other.last(3000)), default=1.0) < 0.0001)
-    check("the operator's session had no fault", desk.why is None, desk.why or "%s" % row()["returns"][0])
+    check("the operator's session had no fault", desk.why is None, "%s%s; %s" % (desk.why + "; " if desk.why else "", desk.lateness(), row()["returns"][0]))
 
     stop(n, "the node")
     check("the studio sees that nobody hears", until(lambda: not row()["returns"][0]["hears"], 10))
