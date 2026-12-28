@@ -1,0 +1,482 @@
+namespace freemixd_main
+
+// RTSP through the gate of stream_gate.blood. FFmpeg follows the redirect of an RTSP server by itself and asks nobody, so
+// it never sees one: it talks to the gate alone, and the gate talks to the server that the input names. A redirect is
+// followed here, to a server that the rule for web streams allows. Everything that goes to FFmpeg is written anew from
+// what was understood, so that both read the same.
+//
+// The addresses that a server writes into its answers stay as they are: FFmpeg sends them back over the connection it
+// has and opens none for them. Media comes over that connection too. An input for UDP gets its packets straight from the
+// server; the gate then puts the address that it dialled in the place of the one that the server names.
+//
+// The login stays between FFmpeg and the gate. FFmpeg gives it in the plain form when the gate asks, and the gate answers
+// the server's own question with it. A server behind a redirect gets none.
+//
+// `rtsps` does not come here. Its TLS ends at the server, and the gate cannot read what is inside.
+
+priv const RTSP_PORT: u16 = 554
+/// As many redirects as FFmpeg follows.
+priv const RTSP_HOPS: u64 = 8
+priv const RTSP_BODY_BYTES: u64 = 131_072
+/// Requests without an answer. FFmpeg waits for each but its signs of life.
+priv const RTSP_WAITING: u64 = 32
+
+@derive(Eq, Show)
+priv struct RtspHead { first: str, lines: Vec<str>, body: Vec<u8> }
+
+@derive(Eq, Show)
+priv enum RtspPart {
+    /// Not all of it is here.
+    More
+    /// Nothing that may go on.
+    Bad
+    /// Empty lines between two messages.
+    Blank(u64)
+    /// Sound or pictures, with the four bytes in front.
+    Media(u64)
+    Message { head: RtspHead, took: u64 }
+}
+
+/// What stands at `at`. A line ends at a line feed, whatever carriage returns there are, because FFmpeg reads it so.
+priv fn rtsp_part(from: [u8], at: u64) -> RtspPart {
+    let left = from.len() - at
+    if left == 0 { return .More }
+    if from[at] == 13 || from[at] == 10 { return .Blank(1) }
+    if from[at] == '$' {
+        if left < 4 { return .More }
+        let size = 4 + from[at + 2].to_u64() * 256 + from[at + 3].to_u64()
+        return if left < size { .More } else { .Media(size) }
+    }
+    let lines: Vec<str> = []
+    let start = at
+    for i in at..from.len() {
+        if i - at >= GATE_HEAD_BYTES { return .Bad }
+        if from[i] != 10 { continue }
+        let .Some(line) = rtsp_line(from[start..i]) else { return .Bad }
+        start = i + 1
+        if !line.is_empty() {
+            lines.push(line)
+            continue
+        }
+        let .Some(size) = rtsp_size(lines) else { return .Bad }
+        if from.len() - start < size { return .More }
+        let head = RtspHead { first: lines[0].clone(), lines: lines[1..].to_vec(), body: from[start..start + size].to_vec() }
+        return .Message { head, took: start + size - at }
+    }
+    .More
+}
+
+/// None for control characters, and for a `$` in front: FFmpeg takes that for media, even in the middle of a message.
+priv fn rtsp_line(raw: [u8]) -> Option<str> {
+    let kept = std.bytes.Bytes.new()
+    for b in raw {
+        if b == 13 { continue }
+        if (b < 32 && b != 9) || b == 127 { return .None }
+        if b == '$' && kept.is_empty() { return .None }
+        kept.push_byte(b)
+    }
+    .Some(std.text.from_utf8_lossy(kept.view_of()))
+}
+
+/// The bytes behind the head. None for a size that is none, too much, or said twice.
+priv fn rtsp_size(lines: Vec<str>) -> Option<u64> {
+    let size: Option<u64> = .None
+    for line in lines {
+        let .Some(value) = rtsp_value(line, "content-length") else { continue }
+        let said: Option<u64> = (try std.num.parse_u64(value)).ok()
+        let .Some(n) = said else { return .None }
+        if size.is_some() || n > RTSP_BODY_BYTES { return .None }
+        size = .Some(n)
+    }
+    .Some(size ?? 0)
+}
+
+/// The value of the line if its name is `name`, which is in lower case.
+priv fn rtsp_value(line: str, name: str) -> Option<str> {
+    if !std.text.ascii_lower_str(line).starts_with("${name}:") { return .None }
+    .Some(std.text.trim(line[name.len() + 1..]).clone())
+}
+
+priv fn rtsp_find(lines: Vec<str>, name: str) -> Option<str> {
+    for line in lines { if rtsp_value(line, name) is .Some(value) { return .Some(value) } }
+    .None
+}
+
+priv fn rtsp_write(mut out: std.bytes.Bytes, first: str, lines: Vec<str>, body: Vec<u8>) {
+    out.push_str("${first}\r\n")
+    for line in lines { out.push_str("${line}\r\n") }
+    if !body.is_empty() { out.push_str("Content-Length: ${body.len()}\r\n") }
+    out.push_str("\r\n")
+    out.push_bytes(body.view_of())
+}
+
+/// One request of FFmpeg's. It is kept until it is answered: the answer may be to ask elsewhere, or with the login.
+priv struct RtspAsk {
+    method: str
+    address: str
+    seq: str
+    lines: Vec<str> = []
+    body: Vec<u8> = []
+    /// It went out with the login.
+    signed: bool = false
+    /// It went out twice with the login, since the server's number for the first was too old.
+    again: bool = false
+}
+
+/// Neither has a Show: they hold a password.
+priv struct RtspLogin { user: str, secret: freemix.sip.SipSecret, plain: str }
+
+/// What the server wants for a login.
+@derive(Eq)
+priv enum RtspWants { Nothing, Plain, Digest(freemix.sip.SipChallenge) }
+
+/// One stream on its way through the gate.
+priv struct RtspWay {
+    /// The server that the input names.
+    own: str
+    /// FFmpeg's address for the stream. It holds the password of the gate.
+    asked: str
+    /// What the server is asked for instead.
+    target: str
+    /// The server of `target`.
+    place: str
+    /// The address that was dialled, if it is of the kind that FFmpeg's sockets for UDP have; else empty.
+    dialled: str = ""
+    waiting: Vec<RtspAsk> = []
+    hops: u64 = 0
+    /// The server has given a session. A redirect after that would need everything anew.
+    settled: bool = false
+    login: Option<RtspLogin> = .None
+    wants: RtspWants = .Nothing
+    count: u64 = 0
+    /// For the server, and what came from it.
+    out: std.bytes.Bytes
+    back: std.bytes.Bytes
+}
+
+@derive(Eq, Show)
+priv enum RtspNext { Go, End, Dial { host: str, port: u16 } }
+
+/// Whether FFmpeg speaks RTSP on this connection.
+priv fn rtsp_speaks(from: [u8]) -> bool {
+    let text = std.text.from_utf8_lossy(from)
+    let line = text.split("\n")[0].clone()
+    line.contains(" rtsp://")
+}
+
+/// Begins with FFmpeg's first request, which is read again as any other when the server is there.
+priv fn rtsp_open(first: str, secret: str) -> Option<RtspWay> {
+    let words = std.text.split(first, " ")
+    if words.len() != 3 { return .None }
+    let address = words[1].clone()
+    let .Some((own, rest)) = rtsp_door(address, secret) else { return .None }
+    let .Some((host, port)) = gate_place(own, 0) else { return .None }
+    let place = "${host}:${port}"
+    .Some(RtspWay { own: place.clone(), asked: address, target: "rtsp://${place}${rest}", place, out: std.bytes.Bytes.new(), back: std.bytes.Bytes.new() })
+}
+
+/// Reads the address that `StreamGate.way` made: the input's own server, and what follows it. None without the password.
+priv fn rtsp_door(address: str, secret: str) -> Option<(str, str)> {
+    if !address.starts_with("rtsp://") { return .None }
+    let rest = address[7..].clone()
+    let slash: Option<u64> = (try std.text.find(rest, "/")).ok()
+    let .Some(at) = slash else { return .None }
+    let path = rest[at + 1..].clone()
+    let end = rtsp_host_end(path)
+    let .Some(own) = gate_own(path[..end].clone(), secret) else { return .None }
+    .Some((own, path[end..].clone()))
+}
+
+/// Where the first part of an address ends.
+priv fn rtsp_host_end(text: str) -> u64 {
+    for i in 0..text.len() { if text.byte(i) == '/' || text.byte(i) == '?' { return i } }
+    text.len()
+}
+
+/// FFmpeg makes the addresses of the tracks from the one it has, by adding to it.
+priv fn rtsp_mapped(w: RtspWay, address: str) -> str {
+    if address.starts_with(w.asked) { "${w.target}${address[w.asked.len()..]}" } else { address.clone() }
+}
+
+/// Puts a request into the server's queue. `seed` is secret and never the same twice.
+priv fn rtsp_send(mut w: RtspWay, mut ask: RtspAsk, seed: str) {
+    let address = rtsp_mapped(w, ask.address)
+    let lines = ask.lines.clone()
+    ask.signed = false
+    if w.place == w.own {
+        w.count += 1
+        if rtsp_signature(w, ask.method, address, seed) is .Some(line) {
+            lines.push(line)
+            ask.signed = true
+        }
+    }
+    rtsp_write(mut w.out, "${ask.method} ${address} RTSP/1.0", lines, ask.body)
+}
+
+priv fn rtsp_signature(w: RtspWay, method: str, address: str, seed: str) -> Option<str> {
+    let .Some(login) = w.login else { return .None }
+    match w.wants {
+        .Nothing => .None,
+        .Plain => .Some("Authorization: Basic ${login.plain}"),
+        .Digest(c) => {
+            let text = "${seed}:${w.count}"
+            let raw: [u8] = text
+            let once = std.enc.hex_str(std.crypto.sha256(raw)[..8])
+            .Some("Authorization: ${c.answer(login.user, login.secret, method, address, once, w.count)}")
+        }
+    }
+}
+
+/// From the plain form, the only one that the gate asks for.
+priv fn rtsp_login(value: str) -> Option<RtspLogin> {
+    if !value.starts_with("Basic ") { return .None }
+    let plain = std.text.trim(value[6..]).clone()
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(plain).view_of(), .Standard) catch { _ => return .None }
+    let said = std.text.from_utf8_slice(raw.view_of()) catch { _ => return .None }
+    let colon: Option<u64> = (try std.text.find(said, ":")).ok()
+    let .Some(at) = colon else { return .None }
+    .Some(RtspLogin { user: said[..at].clone(), secret: freemix.sip.SipSecret.new(said[at + 1..]), plain })
+}
+
+/// The best that a server offers and we can: Digest, then the plain form.
+priv fn rtsp_wants(lines: Vec<str>) -> RtspWants {
+    let out: RtspWants = .Nothing
+    for line in lines {
+        let .Some(value) = rtsp_value(line, "www-authenticate") else { continue }
+        if freemix.sip.SipChallenge.parse(value) is .Some(c) { return .Digest(c) }
+        if std.text.ascii_lower_str(value).starts_with("basic") { out = .Plain }
+    }
+    out
+}
+
+/// An answer of the gate's own.
+priv fn rtsp_say(mut down: std.bytes.Bytes, status: u16, seq: str, more: str = "") {
+    down.push_str("RTSP/1.0 ${status} ${if status == 401 { "Unauthorized" } else { "Refused" }}\r\nCSeq: ${seq}\r\n${more}\r\n")
+}
+
+/// Ends FFmpeg's connection with the reason, once it has read it.
+priv fn rtsp_refuse(mut p: GatePipe, status: u16) {
+    let seq = ""
+    if p.rtsp is .Some(w) && !w.waiting.is_empty() { seq = w.waiting[0].seq.clone() }
+    rtsp_say(mut p.down, status, seq)
+    p.leaving = true
+}
+
+/// The server answers the call. It gets all that FFmpeg asked so far.
+priv fn rtsp_reached(mut p: GatePipe, dialled: str, seed: str) {
+    let .Some(w) = p.rtsp.take() else { return }
+    w.dialled = dialled.clone()
+    let asks: Vec<RtspAsk> = []
+    std.mem.swap(mut asks, mut w.waiting)
+    for ask in move asks {
+        let next = ask
+        rtsp_send(mut w, mut next, seed)
+        w.waiting.push(move next)
+    }
+    p.rtsp = .Some(move w)
+}
+
+/// A request of FFmpeg's. False ends the connection.
+priv fn rtsp_request(mut w: RtspWay, mut down: std.bytes.Bytes, head: RtspHead, secret: str, seed: str, open: bool) -> bool {
+    let lines: Vec<str> = []
+    for line in head.lines {
+        if line.contains(secret) { return false }
+        if rtsp_value(line, "authorization") is .Some(value) {
+            w.login = rtsp_login(value)
+            continue
+        }
+        if rtsp_value(line, "content-length").is_none() { lines.push(line.clone()) }
+    }
+    if head.first.starts_with("RTSP/") {
+        // What it says to a question of the server's.
+        if open { rtsp_write(mut w.out, head.first, lines, head.body) }
+        return true
+    }
+    let words = std.text.split(head.first, " ")
+    // The password of the gate is not for the server.
+    if words.len() != 3 || rtsp_mapped(w, words[1]).contains(secret) || w.waiting.len() >= RTSP_WAITING { return false }
+    let ask = RtspAsk { method: words[0].clone(), address: words[1].clone(), seq: rtsp_find(lines, "cseq") ?? "", lines, body: head.body.clone() }
+    if ask.method == "SETUP" && w.dialled.is_empty() && !std.text.ascii_lower_str(rtsp_find(ask.lines, "transport") ?? "").contains("/tcp") {
+        // FFmpeg waits for packets on its IPv4 address, because it knows the gate's address only.
+        rtsp_say(mut down, 461, ask.seq)
+        return true
+    }
+    if open { rtsp_send(mut w, mut ask, seed) }
+    w.waiting.push(move ask)
+    true
+}
+
+/// All whole messages of FFmpeg's. False ends the connection.
+priv fn rtsp_up(mut w: RtspWay, mut up: std.bytes.Bytes, mut down: std.bytes.Bytes, secret: str, seed: str, open: bool) -> bool {
+    let at: u64 = 0
+    while true {
+        match rtsp_part(up.view_of(), at) {
+            .More => break,
+            .Bad => return false,
+            .Blank(n) => at += n,
+            // Its reports about what arrived.
+            .Media(n) => {
+                if open { w.out.push_bytes(up.view_of()[at..at + n]) }
+                at += n
+            }
+            .Message { head, took } => {
+                at += took
+                if !rtsp_request(mut w, mut down, head, secret, seed, open) { return false }
+            }
+        }
+    }
+    up.consume(at)
+    true
+}
+
+/// All whole messages of the server's.
+priv fn rtsp_down(mut w: RtspWay, mut down: std.bytes.Bytes, seed: str) -> RtspNext {
+    let at: u64 = 0
+    // Media before this has gone on.
+    let done: u64 = 0
+    while true {
+        let part = rtsp_part(w.back.view_of(), at)
+        if part is .Media(n) {
+            at += n
+            continue
+        }
+        if at > done { down.push_bytes(w.back.view_of()[done..at]) }
+        match move part {
+            .Blank(n) => at += n,
+            .Message { head, took } => {
+                at += took
+                let next = rtsp_answer(mut w, mut down, head, seed)
+                if next != .Go { return next }
+            }
+            .Bad => return .End,
+            _ => break,
+        }
+        done = at
+    }
+    w.back.consume(at)
+    .Go
+}
+
+priv fn rtsp_answer(mut w: RtspWay, mut down: std.bytes.Bytes, head: RtspHead, seed: str) -> RtspNext {
+    let lines: Vec<str> = []
+    for line in head.lines {
+        if rtsp_value(line, "location").is_none() && rtsp_value(line, "content-length").is_none() && rtsp_value(line, "www-authenticate").is_none() { lines.push(line.clone()) }
+    }
+    if !head.first.starts_with("RTSP/") {
+        // A question of the server's. FFmpeg answers it and follows none.
+        rtsp_write(mut down, head.first, lines, head.body)
+        return .Go
+    }
+    let words = std.text.split(head.first, " ")
+    let status: u64 = if words.len() < 2 { 0 } else { std.num.parse_u64(words[1]) ?? 0 }
+    if status < 100 || status > 599 { return .End }
+    let seq = rtsp_find(lines, "cseq") ?? ""
+    let at: u64 = 0
+    for i in 0..w.waiting.len() { if w.waiting[w.waiting.len() - 1 - i].seq == seq { at = w.waiting.len() - 1 - i } }
+    let .Some(was) = w.waiting.try_remove(at) else {
+        // Nobody asked.
+        return .End
+    }
+    if status >= 300 && status < 400 { return rtsp_moved(mut w, mut down, move was, rtsp_find(head.lines, "location") ?? "") }
+    if status == 401 { return rtsp_locked(mut w, mut down, move was, head.lines, seed) }
+    if was.method == "SETUP" && status == 200 {
+        w.settled = true
+        for i in 0..lines.len() { if rtsp_value(lines[i], "transport") is .Some(value) { lines[i] = rtsp_transport(value, w.dialled) } }
+    }
+    let reason = ""
+    for word in words[2..] { reason.push(" ${word}") }
+    rtsp_write(mut down, "RTSP/1.0 ${status}${reason}", lines, head.body)
+    .Go
+}
+
+/// FFmpeg sends to the address that stands here, if one does.
+priv fn rtsp_transport(value: str, dialled: str) -> str {
+    let out = "Transport: "
+    let first = true
+    for part in std.text.split(value, ";") {
+        let low = std.text.ascii_lower_str(std.text.trim(part))
+        if low.starts_with("source=") || low.starts_with("destination=") { continue }
+        out.push(if first { part.clone() } else { ";${part}" })
+        first = false
+    }
+    if !std.text.ascii_lower_str(value).contains("/tcp") { out.push(";source=${dialled}") }
+    out
+}
+
+/// A redirect. The same request goes to the new server if the gate lets it.
+priv fn rtsp_moved(mut w: RtspWay, mut down: std.bytes.Bytes, move was: RtspAsk, location: str) -> RtspNext {
+    let plain = std.text.ascii_lower_str(location).starts_with("rtsp://") && location.len() <= 2_048 && !location.contains(" ") && !location.contains("#")
+    let rest = if plain { location[7..].clone() } else { "" }
+    let end = rtsp_host_end(rest)
+    let place = gate_place(rest[..end].clone(), RTSP_PORT)
+    let early = !w.settled && (was.method == "OPTIONS" || was.method == "DESCRIBE")
+    if place is .Some((host, port)) && early && w.hops < RTSP_HOPS {
+        w.hops += 1
+        w.place = "${host}:${port}"
+        w.target = "rtsp://${host}:${port}${rest[end..]}"
+        w.wants = .Nothing
+        w.count = 0
+        w.out.clear()
+        w.back.clear()
+        w.waiting.clear()
+        w.waiting.push(move was)
+        return .Dial { host: host.clone(), port }
+    }
+    rtsp_say(mut down, 502, was.seq)
+    .Go
+}
+
+/// The server wants a login.
+priv fn rtsp_locked(mut w: RtspWay, mut down: std.bytes.Bytes, move was: RtspAsk, lines: Vec<str>, seed: str) -> RtspNext {
+    let wants = rtsp_wants(lines)
+    if w.place != w.own || wants == .Nothing {
+        rtsp_say(mut down, 401, was.seq)
+        return .Go
+    }
+    let stale = was.signed && !was.again && std.text.ascii_lower_str(rtsp_find(lines, "www-authenticate") ?? "").contains("stale=true")
+    w.wants = move wants
+    w.count = 0
+    if w.login.is_some() && (!was.signed || stale) {
+        let next = was
+        next.again = stale
+        rtsp_send(mut w, mut next, seed)
+        w.waiting.push(move next)
+        return .Go
+    }
+    // With a login that was refused it is not asked for another: FFmpeg then says so.
+    rtsp_say(mut down, 401, was.seq, if w.login.is_none() { "WWW-Authenticate: Basic realm=\"freemix\"\r\n" } else { "" })
+    .Go
+}
+
+/// As `gate_step`, for a connection that speaks RTSP.
+priv fn rtsp_step(mut p: GatePipe, mut w: RtspWay, secret: str, now_ms: u64, mut moved: u64) -> bool needs { std.sys.Net } {
+    let before = moved
+    let seed = "${secret}:${p.id}:${now_ms}"
+    if !p.near_ended && !p.leaving {
+        match gate_read(p.near, mut p.up) { .Some(n) => moved += n, .None => p.near_ended = true }
+        if !rtsp_up(mut w, mut p.up, mut p.down, secret, seed, p.open) { return false }
+    }
+    if p.open && !p.leaving {
+        if gate_write(p.far, mut w.out) is .Some(n) { moved += n } else { return false }
+        if !p.far_ended && p.down.len() < GATE_PIPE_BYTES {
+            match gate_read(p.far, mut w.back) { .Some(n) => moved += n, .None => p.far_ended = true }
+            match rtsp_down(mut w, mut p.down, seed) {
+                .Go => (),
+                .End => p.leaving = true,
+                .Dial { host, port } => {
+                    gate_close(p.far)
+                    p.far = -1
+                    p.open = false
+                    p.far_ended = false
+                    p.job = .Some(GateJob { id: p.id, host, port, own: w.own.clone() })
+                }
+            }
+        }
+    }
+    // FFmpeg says goodbye and hangs up. The server still hears it.
+    if p.near_ended && (!p.open || w.out.is_empty()) { return false }
+    if gate_write(p.near, mut p.down) is .Some(n) { moved += n } else { return false }
+    if moved != before { p.moved_ms = now_ms }
+    if p.down.is_empty() && (p.leaving || p.far_ended) { return false }
+    now_ms.saturating_sub(p.moved_ms) < GATE_IDLE_MS
+}

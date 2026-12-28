@@ -235,6 +235,8 @@ dist/freemixd serve studio.freemix --sim --port 19090 --diagnostic-stop-after 10
 # file. The old example tokens `dev-token` and `dev-viewer-token` are refused.
 # Web streams (http, https, HLS) go through a gate in the daemon: a playlist or redirect reaches the input's own
 # server and public addresses only. `--allow-stream-host HOST:PORT` permits another server on a private network.
+# `rtsp://` goes the same way: media comes over that connection unless the project or the camera wants UDP, which works
+# with an IPv4 camera; multicast is not asked for. `rtsps://` does not pass the gate.
 # `--alerts FILE` keeps the last 100 announcements beside the file, in FILE.history, across restarts.
 # `freemix-cli support-bundle` adds the last 300 lines of the daemon's standard error as daemon.log, with known
 # secrets, host names and key-like words masked. Read a bundle before you send it.

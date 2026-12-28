@@ -1,0 +1,283 @@
+namespace freemixd_main
+
+// FFmpeg and the servers are played here, over real connections. `rg_turn` does for one connection what `gate_pump` does.
+
+/// Everything that a way through the gate needs, without a thread.
+priv struct RgLine { pipe: GatePipe, hosts: Vec<str>, client: i32, got: std.bytes.Bytes }
+
+priv fn rg_send(raw: i32, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    let bytes = std.bytes.of_str(text)
+    let sent = try std.sys.Net.send(fd, bytes.view_of())
+    let _ = std.os.into_raw(move fd)
+    let _ = sent?
+}
+
+priv fn rg_turn(mut line: RgLine) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+    let moved: u64 = 0
+    if !gate_step(mut line.pipe, GATE_KEY, 1, mut moved) { return false }
+    if line.pipe.job.take() is .Some(job) {
+        let made = gate_dial(job, line.hosts)
+        if made.raw < 0 || !gate_quick(made.raw) {
+            gate_answer(mut line.pipe, if made.raw == -1 { 403 } else { 502 })
+        } else {
+            line.pipe.far = made.raw
+            line.pipe.open = true
+            rtsp_reached(mut line.pipe, made.at, "seed")
+        }
+    }
+    true
+}
+
+/// The next message as text: its lines, and the body behind an empty one. Empty when none comes.
+priv fn rg_hear(raw: i32, mut held: std.bytes.Bytes, mut line: RgLine) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+    for _ in 0..20_000 {
+        if rtsp_part(held.view_of(), 0) is .Message { head, took } {
+            let out = head.first.clone()
+            for one in head.lines { out.push("\n${one}") }
+            if !head.body.is_empty() { out.push("\n\n${std.text.from_utf8_lossy(head.body.view_of())}") }
+            held.consume(took)
+            return out
+        }
+        let _ = rg_turn(mut line)
+        let _ = gate_read(raw, mut held)
+    }
+    ""
+}
+
+/// What FFmpeg hears.
+priv fn rg_reply(mut line: RgLine) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+    let held = std.bytes.Bytes.new()
+    std.mem.swap(mut held, mut line.got)
+    let raw = line.client
+    let out = rg_hear(raw, mut held, mut line)
+    std.mem.swap(mut held, mut line.got)
+    out
+}
+
+/// The connection that the gate makes to a server; -1 when it makes none.
+priv fn rg_called(server: i32, mut line: RgLine) -> i32 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+    for _ in 0..2_000 {
+        let raw = gate_accept(server)
+        if raw >= 0 {
+            let _ = gate_quick(raw)
+            return raw
+        }
+        let _ = rg_turn(mut line)
+    }
+    -1
+}
+
+priv fn rg_server() -> (i32, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let port = std.sys.Net.local_port(fd)?
+    (std.os.into_raw(move fd), port)
+}
+
+/// FFmpeg's connection to the gate. `hosts` are those that the operator allowed.
+priv fn rg_line(hosts: Vec<str>) -> RgLine needs { std.sys.Net } fails { std.sys.IoError } {
+    let (door, port) = rg_server()?
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    std.sys.Net.set_nonblocking(client, true)?
+    let near: i32 = -1
+    for _ in 0..100_000 { if near < 0 { near = gate_accept(door) } }
+    gate_close(door)
+    let _ = gate_quick(near)
+    let pipe = GatePipe { id: 1, near, since_ms: 1, moved_ms: 1, up: std.bytes.Bytes.new(), down: std.bytes.Bytes.new() }
+    RgLine { pipe, hosts: hosts.clone(), client: std.os.into_raw(move client), got: std.bytes.Bytes.new() }
+}
+
+priv fn rg_end(line: RgLine) needs { std.sys.Net } {
+    gate_close(line.client)
+    gate_close(line.pipe.near)
+    gate_close(line.pipe.far)
+}
+
+/// What stands before the path in FFmpeg's requests.
+priv fn rg_way(port: u16) -> str {
+    let gate = StreamGate { raw: 3, port: 4000, secret: GATE_KEY.clone() }
+    gate.way("rtsp://127.0.0.1:${port}/cam") ?? "none"
+}
+
+priv fn rg_names() needs { std.sys.DnsTable } {
+    for ip in ["127.0.0.1", "10.0.0.8", "169.254.169.254", "::1"] { std.sys.DnsTable.set(ip, [ip.clone()]) }
+}
+
+test "hostile: an RTSP redirect to this computer, its network or a cloud's address is refused as a web stream's is" {
+    provide { std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+        rg_names()
+        let (camera, port) = rg_server()?
+        let (inner, trap) = rg_server()?
+        for method in ["OPTIONS", "DESCRIBE"] {
+            for place in ["127.0.0.1:${trap}", "10.0.0.8:554", "169.254.169.254:80", "[::1]:9"] {
+                let line = rg_line([])?
+                rg_send(line.client, "${method} ${rg_way(port)}/cam RTSP/1.0\r\nCSeq: 4\r\n\r\n")?
+                let far = rg_called(camera, mut line)
+                let held = std.bytes.Bytes.new()
+                assert rg_hear(far, mut held, mut line) == "${method} rtsp://127.0.0.1:${port}/cam RTSP/1.0\nCSeq: 4"
+                rg_send(far, "RTSP/1.0 302 Moved\r\nCSeq: 4\r\nLocation: rtsp://${place}/x\r\n\r\n")?
+                let said = rg_reply(mut line)
+                assert said.starts_with("RTSP/1.0 4") && said.ends_with(" Refused\nCSeq: 4")
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("a web stream was kept from ${place}, which is not a public server")
+                gate_close(far)
+                rg_end(line)
+            }
+        }
+        // The service there was never called.
+        assert gate_accept(inner) == -1
+        gate_close(inner)
+        gate_close(camera)
+    }
+}
+
+test "rtsp gate: a redirect to an allowed server plays, with the tracks asked for there and the media untouched" {
+    provide { std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+        rg_names()
+        let (camera, port) = rg_server()?
+        let (other, second) = rg_server()?
+        let line = rg_line(["127.0.0.1:${second}"])?
+        let way = rg_way(port)
+        rg_send(line.client, "OPTIONS ${way}/cam?a=b RTSP/1.0\r\nCSeq: 1\r\n\r\n")?
+        let far = rg_called(camera, mut line)
+        let held = std.bytes.Bytes.new()
+        assert rg_hear(far, mut held, mut line).starts_with("OPTIONS rtsp://127.0.0.1:${port}/cam?a=b RTSP/1.0")
+        rg_send(far, "RTSP/1.0 200 OK\r\nCSeq: 1\r\nPublic: DESCRIBE\r\n\r\n")?
+        assert rg_reply(mut line) == "RTSP/1.0 200 OK\nCSeq: 1\nPublic: DESCRIBE"
+        rg_send(line.client, "DESCRIBE ${way}/cam?a=b RTSP/1.0\r\nCSeq: 2\r\nAccept: application/sdp\r\n\r\n")?
+        assert rg_hear(far, mut held, mut line).starts_with("DESCRIBE ")
+        rg_send(far, "RTSP/1.0 301 Moved\nCSeq: 2\nLocation: RTSP://127.0.0.1:${second}/new/a\n\n")?
+        let next = rg_called(other, mut line)
+        let more = std.bytes.Bytes.new()
+        assert rg_hear(next, mut more, mut line) == "DESCRIBE rtsp://127.0.0.1:${second}/new/a RTSP/1.0\nCSeq: 2\nAccept: application/sdp"
+        rg_send(next, "RTSP/1.0 200 OK\r\nCSeq: 2\r\nLocation: rtsp://10.0.0.8/\r\nContent-Length: 13\r\n\r\na=control:one")?
+        assert rg_reply(mut line) == "RTSP/1.0 200 OK\nCSeq: 2\nContent-Length: 13\n\na=control:one"
+        rg_send(line.client, "SETUP ${way}/cam?a=b/one RTSP/1.0\r\nCSeq: 3\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n")?
+        assert rg_hear(next, mut more, mut line).starts_with("SETUP rtsp://127.0.0.1:${second}/new/a/one RTSP/1.0\n")
+        rg_send(next, "RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: 7\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n")?
+        assert rg_reply(mut line) == "RTSP/1.0 200 OK\nCSeq: 3\nSession: 7\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1"
+        // Media with line feeds and a redirect in it, a sign of life, and media again.
+        let media = "$$\u{1}\u{0}\u{1e}\n\nRTSP/1.0 302 x\nLocation: a\n\n"
+        assert std.bytes.of_str(media).len() == 34
+        rg_send(line.client, "OPTIONS ${way}/cam?a=b RTSP/1.0\r\nCSeq: 5\r\n\r\n")?
+        assert rg_hear(next, mut more, mut line).starts_with("OPTIONS ")
+        rg_send(next, "${media}${media}RTSP/1.0 302 Moved\r\nCSeq: 5\r\nLocation: rtsp://127.0.0.1:${second}/new/a\r\n\r\n${media}")?
+        for _ in 0..2_000 {
+            let _ = rg_turn(mut line)
+            let raw = line.client
+            let _ = gate_read(raw, mut line.got)
+        }
+        // In the middle of a session nothing moves on.
+        assert std.text.from_utf8_lossy(line.got.view_of()) == "${media}${media}RTSP/1.0 502 Refused\r\nCSeq: 5\r\n\r\n${media}"
+        for raw in [far, next, camera, other] { gate_close(raw) }
+        rg_end(line)
+    }
+}
+
+test "hostile: a circle of RTSP redirects ends" {
+    provide { std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+        rg_names()
+        let (camera, port) = rg_server()?
+        let line = rg_line([])?
+        rg_send(line.client, "DESCRIBE ${rg_way(port)}/cam RTSP/1.0\r\nCSeq: 1\r\n\r\n")?
+        for hop in 0..RTSP_HOPS + 1 {
+            let far = rg_called(camera, mut line)
+            let held = std.bytes.Bytes.new()
+            assert rg_hear(far, mut held, mut line).starts_with("DESCRIBE rtsp://127.0.0.1:${port}/${if hop == 0 { "cam" } else { "again" }} ")
+            rg_send(far, "RTSP/1.0 302 Moved\r\nCSeq: 1\r\nLocation: rtsp://127.0.0.1:${port}/again\r\n\r\n")?
+            // The last answer is for FFmpeg, on the connection that is still open.
+            if hop == RTSP_HOPS { assert rg_reply(mut line) == "RTSP/1.0 502 Refused\nCSeq: 1" }
+            gate_close(far)
+        }
+        assert gate_accept(camera) == -1
+        gate_close(camera)
+        rg_end(line)
+    }
+}
+
+test "rtsp gate: the login goes to the input's own server in the form that it wants, and to no other" {
+    provide { std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+        rg_names()
+        let (camera, port) = rg_server()?
+        let (other, second) = rg_server()?
+        let line = rg_line(["127.0.0.1:${second}"])?
+        let way = rg_way(port)
+        rg_send(line.client, "DESCRIBE ${way}/cam RTSP/1.0\r\nCSeq: 1\r\n\r\n")?
+        let far = rg_called(camera, mut line)
+        let held = std.bytes.Bytes.new()
+        assert !rg_hear(far, mut held, mut line).contains("Authorization")
+        let wants = "WWW-Authenticate: Basic realm=\"cam\"\r\nWWW-Authenticate: Digest realm=\"cam\", nonce=\"77\"\r\n"
+        rg_send(far, "RTSP/1.0 401 Unauthorized\r\nCSeq: 1\r\n${wants}\r\n")?
+        assert rg_reply(mut line) == "RTSP/1.0 401 Unauthorized\nCSeq: 1\nWWW-Authenticate: Basic realm=\"freemix\""
+        let plain = std.enc.base64_str(std.bytes.of_str("joe:a:word").view_of(), .Standard)
+        rg_send(line.client, "DESCRIBE ${way}/cam RTSP/1.0\r\nCSeq: 2\r\nAuthorization: Basic ${plain}\r\n\r\n")?
+        let asked = rg_hear(far, mut held, mut line)
+        let .Some(c) = freemix.sip.SipChallenge.parse("Digest realm=\"cam\", nonce=\"77\"") else { return assert false }
+        let answer = c.answer("joe", freemix.sip.SipSecret.new("a:word"), "DESCRIBE", "rtsp://127.0.0.1:${port}/cam", "", 1)
+        assert asked == "DESCRIBE rtsp://127.0.0.1:${port}/cam RTSP/1.0\nCSeq: 2\nAuthorization: ${answer}"
+        // The server moves the stream only now. The next one asks too, and gets nothing.
+        rg_send(far, "RTSP/1.0 302 Moved\r\nCSeq: 2\r\nLocation: rtsp://127.0.0.1:${second}/x\r\n\r\n")?
+        let next = rg_called(other, mut line)
+        let more = std.bytes.Bytes.new()
+        assert rg_hear(next, mut more, mut line) == "DESCRIBE rtsp://127.0.0.1:${second}/x RTSP/1.0\nCSeq: 2"
+        rg_send(next, "RTSP/1.0 401 Unauthorized\r\nCSeq: 2\r\n${wants}\r\n")?
+        assert rg_reply(mut line) == "RTSP/1.0 401 Unauthorized\nCSeq: 2"
+        for raw in [far, next, camera, other] { gate_close(raw) }
+        rg_end(line)
+    }
+}
+
+test "rtsp gate: a wrong login is told once, and a server's old number is answered anew once" {
+    let way = "rtsp://127.0.0.1:4000/${GATE_KEY}${std.enc.hex_str(std.bytes.of_str("cam:554").view_of())}/a"
+    let .Some(w) = rtsp_open("DESCRIBE ${way} RTSP/1.0", GATE_KEY) else { return assert false }
+    let down = std.bytes.Bytes.new()
+    w.login = rtsp_login("Basic ${std.enc.base64_str(std.bytes.of_str("joe:word").view_of(), .Standard)}")
+    let digest = "WWW-Authenticate: Digest realm=\"r\", nonce=\"1\", qop=\"auth\""
+    let ask = RtspAsk { method: "DESCRIBE", address: way.clone(), seq: "3", lines: ["CSeq: 3"] }
+    assert rtsp_locked(mut w, mut down, move ask, [digest.clone()], "s") == .Go
+    assert down.is_empty() && w.waiting.len() == 1 && w.waiting[0].signed
+    assert std.text.from_utf8_lossy(w.out.view_of()).contains("nc=00000001")
+    for (more, again) in [(", stale=true", true), (", stale=true", false)] {
+        let .Some(was) = w.waiting.try_remove(0) else { return assert false }
+        assert rtsp_locked(mut w, mut down, move was, ["${digest}${more}"], "s") == .Go
+        assert w.waiting.is_empty() != again
+        if !again { assert std.text.from_utf8_lossy(down.view_of()) == "RTSP/1.0 401 Unauthorized\r\nCSeq: 3\r\n\r\n" }
+    }
+}
+
+test "hostile: what FFmpeg would read in another way than the gate goes no further" {
+    let whole = "RTSP/1.0 302 x\nLocation: rtsp://10.0.0.8/\r\n\nrest"
+    let .Message { head, took } = rtsp_part(whole, 0) else { return assert false }
+    assert head.first == "RTSP/1.0 302 x" && head.lines == ["Location: rtsp://10.0.0.8/"].to_vec() && head.body.is_empty() && took == whole.len() - 4
+    assert rtsp_part("\r\nRTSP", 0) == .Blank(1)
+    for bad in ["RTSP/1.0 200 OK\r\n$$\u{0}\u{0}\u{0}\r\n\r\n", "RTSP/1.0 200\u{0} OK\r\n\r\n", "A\r\nContent-Length: 1\r\ncontent-length: 2\r\n\r\nxx",
+        "A\r\nContent-Length: -1\r\n\r\n", "A\r\nContent-Length: 131073\r\n\r\n", std.text.repeat("x", GATE_HEAD_BYTES + 1)] { assert rtsp_part(bad, 0) == .Bad }
+    for short in ["", "RTSP/1.0 200 OK\r\n", "$$", "$$\u{0}\u{0}\u{2}x", "A\r\nContent-Length: 3\r\n\r\nxx"] { assert rtsp_part(short, 0) == .More }
+    assert rtsp_part("$$\u{0}\u{0}\u{2}xyz", 0) == .Media(6)
+    let way = "rtsp://127.0.0.1:4000/${GATE_KEY}${std.enc.hex_str(std.bytes.of_str("cam:554").view_of())}/a"
+    let .Some(w) = rtsp_open("OPTIONS ${way} RTSP/1.0", GATE_KEY) else { return assert false }
+    let down = std.bytes.Bytes.new()
+    // Nobody asked for this answer. And the gate's password stays here.
+    w.back.push_str("RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n")
+    assert rtsp_down(mut w, mut down, "s") == .End && down.is_empty()
+    for line in ["Referer: ${way}", "Range: ${GATE_KEY}"] {
+        assert !rtsp_request(mut w, mut down, RtspHead { first: "OPTIONS ${way} RTSP/1.0", lines: [line.clone()], body: [] }, GATE_KEY, "s", true)
+    }
+    assert !rtsp_request(mut w, mut down, RtspHead { first: "OPTIONS x${way} RTSP/1.0", lines: [], body: [] }, GATE_KEY, "s", true)
+    assert w.out.is_empty()
+}
+
+test "rtsp gate: packets by UDP come from the dialled server only, and rtsp needs the gate's password" {
+    let named = "RTP/AVP;unicast;client_port=5000-5001;source=10.0.0.9;Destination=10.0.0.7;server_port=7000-7001"
+    assert rtsp_transport(named, "192.0.2.5") == "Transport: RTP/AVP;unicast;client_port=5000-5001;server_port=7000-7001;source=192.0.2.5"
+    assert rtsp_transport("RTP/AVP/TCP;interleaved=0-1;source=10.0.0.9", "192.0.2.5") == "Transport: RTP/AVP/TCP;interleaved=0-1"
+    let gate = StreamGate { raw: 3, port: 4000, secret: GATE_KEY.clone() }
+    for (url, own) in [("rtsp://Cam/a", "cam:554"), ("rtsp://cam:8554", "cam:8554"), ("rtsp://[fd00::1]/a?b", "[fd00::1]:554"), ("rtsp://c%61m/a", "")] {
+        let way = gate.way(url) ?? "none"
+        assert way == "rtsp://127.0.0.1:4000/${GATE_KEY}${std.enc.hex_str(std.bytes.of_str(own).view_of())}"
+        let opened = rtsp_open("OPTIONS ${way}/a?b RTSP/1.0", GATE_KEY)
+        if own.is_empty() { assert opened.is_none() } else if opened is .Some(w) { assert w.target == "rtsp://${own}/a?b" } else { assert false }
+        assert rtsp_open("OPTIONS ${way}/a RTSP/1.0", "f${GATE_KEY[1..]}").is_none()
+    }
+    assert StreamGate {}.way("rtsp://cam/a").is_none()
+}

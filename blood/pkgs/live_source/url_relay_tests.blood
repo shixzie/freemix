@@ -1,0 +1,21 @@
+namespace freemix.live_source
+
+test "url relay: an rtsp input is opened at the relay, with its login, path and query, and media over that connection first" {
+    let door = "rtsp://127.0.0.1:4000/k3y"
+    let spec = SourceSpec { input: .Url("rtsp://cam.example:8554/live/a"), video: .Some(SMALL), audio: true, web_proxy: .Some(door.clone()),
+        access: .Some(Access { user: .Some("joe"), password: .Some("w:rd"), query: .Some("x=1") }) }
+    check_spec(spec)?
+    let script = url_script(spec) ?? ""
+    assert script.contains("\nfile 'rtsp://joe:w%3Ard@127.0.0.1:4000/k3y/live/a?x=1'\n") && !script.contains("cam.example") && !script.contains("http_proxy")
+    assert script.ends_with("option rtsp_transport 'udp+tcp'\noption rtsp_flags 'prefer_tcp'\n")
+    for a in decode_args(spec, 0, Span { at_us: 0 }, true, true)? { assert !a.contains("k3y") && !a.contains("4000") }
+    for (wish, word) in [(RtspTransport.Tcp, "tcp"), (.Udp, "udp")] {
+        spec.rtsp_transport = wish
+        assert (url_script(spec) ?? "").ends_with("option rtsp_transport '${word}'\n")
+    }
+    assert relayed("rtsp://cam", .Some(door.clone())) == door && relayed("rtsp://cam?a/b", .Some(door.clone())) == "${door}?a/b" && relayed("rtsp://cam/a", .None) == "rtsp://cam/a"
+    // Each kind of address has its own kind of way.
+    for (url, way) in [("rtsp://cam/a", "http://u:p@127.0.0.1:1"), ("http://cam/a.ts", door), ("rtsps://cam/a", door), ("rtsp://cam/a", "rtsp://127.0.0.1:1/a b")] {
+        assert (try check_spec(SourceSpec { input: .Url(url.clone()), audio: true, web_proxy: .Some(way.clone()) })) is .Err(.InvalidSpec)
+    }
+}

@@ -60,7 +60,7 @@ test "hostile: every http address of an input goes through the gate" {
         let way = gate.way(url) ?? "none"
         assert way == "http://freemix:${GATE_KEY}${std.enc.hex_str(std.bytes.of_str(own).view_of())}@127.0.0.1:4000"
     }
-    assert gate.way("rtsp://cam/1").is_none()
+    assert gate.way("rtsps://cam/1").is_none() && gate.way("rtmp://cam/1").is_none()
     // An unreadable server is named to the gate, which refuses it.
     assert gate_ask("GET http://c%61m/a HTTP/1.1\r\n${gate_login("")}\r\n", GATE_KEY) == .No(400)
 }

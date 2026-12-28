@@ -656,7 +656,7 @@ priv fn check_spec(spec: SourceSpec) fails { SourceError } {
         }
         .Url(url) => {
             if protocols(url) is .None { fail SourceError.InvalidSpec }
-            if spec.web_proxy is .Some(p) && (!url.starts_with("http") || !visible(p, 2048) || !p.starts_with("http://")) { fail SourceError.InvalidSpec }
+            if spec.web_proxy is .Some(p) && !proxy_fits(url, p) { fail SourceError.InvalidSpec }
             if spec.access is .Some(a) && !access_fits(url, a) { fail SourceError.InvalidSpec }
             if spec.srt_listener && !url.starts_with("srt://") { fail SourceError.InvalidSpec }
         }
