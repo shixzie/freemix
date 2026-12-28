@@ -7,9 +7,9 @@ priv struct TextureInput {
     picture: freemix.devices.PipewireChunk = freemix.devices.PipewireChunk { bytes: [], stride: 0 }
     pacer: Pacer = Pacer {}
     frame: u64 = 0
-    /// When the wait for a first picture began. 0: at the next turn.
+    /// When the wait for the first picture of this format began. 0: at the next turn.
     began: u64 = 0
-    /// When the newest picture of this format came. 0: none yet.
+    /// When the newest picture came. 0: none yet. Before `began`: none of this format yet.
     seen: u64 = 0
     /// The record in the outbox is a picture, and the pipe has taken this much of it.
     sending: bool = false
@@ -133,7 +133,7 @@ priv fn texture_pixels(c: freemix.io.BridgeConfig, v: freemix.io.PipewireRawVide
 priv fn send_texture(mut peer: freemix.io.BridgePeer, mut c: Camera, now: u64) fails { Ending } {
     let .Some(config) = c.config else { return }
     if c.input.began == 0 { c.input.began = now }
-    if c.input.seen == 0 && now.saturating_sub(c.input.began) > PICTURE_FIRST_NS { fail Ending.TimedOut }
+    if c.input.seen < c.input.began && now.saturating_sub(c.input.began) > PICTURE_FIRST_NS { fail Ending.TimedOut }
     if !peer.outbox.is_empty() { return }
     let next = c.input.again.take()
     if c.input.pacer.take_due(config.mode.rate.frame_ns(), now) {
@@ -189,8 +189,7 @@ priv fn outbox_release(mut peer: freemix.io.BridgePeer, mut input: TextureInput)
 priv fn texture_turn(mut peer: freemix.io.BridgePeer, mut c: Camera, now: u64) {
     if !texture_front(peer, c.input) || !outbox_done(peer, c.input) { return }
     let newer = c.input.pacer.held && now >= c.input.pacer.due
-    // A picture made for an earlier format is not shown again.
-    if !newer && c.input.seen != 0 && c.config is .Some(config) {
+    if !newer && c.config is .Some(config) {
         if now < c.input.pacer.sent + PICTURE_REPEAT_NS { return }
         let m = config.mode
         c.input.again = .Some(peer.outbox.next()[0..m.width * m.height * 4].to_vec())

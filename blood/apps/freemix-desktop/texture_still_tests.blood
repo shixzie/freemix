@@ -48,7 +48,26 @@ test "texture sharing: a silent source keeps its signal while its node and link 
     assert (try c.event(0, .Vanished { id: 17 })) is .Err(.Gone)
 }
 
-test "texture sharing: a new format after a long silence gets the whole wait for its first picture" {
+/// The format that the server settles on for a source of this size.
+priv fn still_format(width: u64, height: u64) -> Option<Vec<u8>> {
+    let offer = freemix.io.pipewire_picture_offer(width, height, 30, 1, true)
+    let .Ok(.Object { object }) = (try freemix.io.PipewirePodValue.decode(offer)) else { return .None }
+    object.id = freemix.io.PW_PARAM_FORMAT
+    let settled = freemix.io.PipewirePodValue.Object { object: move object }
+    let .Ok(bytes) = (try settled.encode()) else { return .None }
+    .Some(move bytes)
+}
+
+/// Whether the next report to the host says that the source is there.
+priv fn still_signal(mut h: freemix.io.BridgeHost, mut peer: freemix.io.BridgePeer, mut c: Camera, now: u64) -> bool
+    fails { freemix.io.BridgeFault, Ending } {
+    camera_report(mut c, mut peer, now)?
+    let status = texture_record(mut peer.outbox, mut h.reader)?
+    let _ = h.receive(move status)?
+    h.status.signal
+}
+
+test "texture sharing: a paused source without a format keeps its last picture, and a changed format gets the whole wait" {
     if !std.os.linux() { return }
     provide { freemix.devices.PipewireSys, std.sys.Unix.Live } {
         let (a, b) = std.sys.Unix.pair_nonblocking()?
@@ -59,18 +78,29 @@ test "texture sharing: a new format after a long silence gets the whole wait for
         let c = Camera {}
         still_camera(mut h, mut peer, mut c)?
         c.streams.push(freemix.devices.pipewire_adopt(one, [])?)
+        assert still_format(320, 180).is_some()
+        // The pause comes before the last picture is on its way: it still goes out.
+        c.video_format(0, .None)?
+        send_texture(mut peer, mut c, STILL_T0)?
+        let first = texture_record(mut peer.outbox, mut h.reader)?
+        assert h.receive(move first)? is .Media(m) && m.picture[0] == 71
         let late = STILL_T0 + 60_000_000_000
-        c.video_format(0, .None)?
-        assert c.input.seen == 0 && !c.input.pacer.held
-        // The old picture belongs to the old format: no signal until a new one comes.
-        camera_report(mut c, mut peer, late)?
-        let status = texture_record(mut peer.outbox, mut h.reader)?
-        assert h.receive(move status)? is .Status && !h.status.signal
+        assert still_signal(mut h, mut peer, mut c, late)?
         assert (try send_texture(mut peer, mut c, late)).is_ok()
-        // Changing the format again does not extend the wait.
-        c.video_format(0, .None)?
-        assert (try send_texture(mut peer, mut c, late + PICTURE_FIRST_NS)).is_ok()
-        assert (try send_texture(mut peer, mut c, late + PICTURE_FIRST_NS + 1)) is .Err(.TimedOut)
+        // It comes back with the same format and has nothing new to show.
+        c.video_format(0, still_format(320, 180))?
+        assert (try send_texture(mut peer, mut c, late + 1)).is_ok()
+        assert still_signal(mut h, mut peer, mut c, late + 2 * PICTURE_FIRST_NS)?
+        assert (try send_texture(mut peer, mut c, late + 2 * PICTURE_FIRST_NS)).is_ok()
+        // Another size must bring a picture, and has the whole wait for it.
+        let changed = late + 3 * PICTURE_FIRST_NS
+        c.video_format(0, still_format(640, 360))?
+        assert (try send_texture(mut peer, mut c, changed)).is_ok()
+        assert still_signal(mut h, mut peer, mut c, changed + 1)?
+        // Changing it again does not extend the wait.
+        c.video_format(0, still_format(160, 90))?
+        assert (try send_texture(mut peer, mut c, changed + PICTURE_FIRST_NS)).is_ok()
+        assert (try send_texture(mut peer, mut c, changed + PICTURE_FIRST_NS + 1)) is .Err(.TimedOut)
         for stream in mut c.streams { stream.close() }
         freemix.devices.pipewire_close(other)
     }

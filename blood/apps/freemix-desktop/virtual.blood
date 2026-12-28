@@ -159,6 +159,7 @@ priv fn Camera.cycle(mut c: Camera, i: u64, now: u64) needs { freemix.devices.Pi
             if c.input.pacer.held { c.dropped += 1 }
             c.input.pacer.held = true
             c.input.seen = now
+            if c.input.began == 0 { c.input.began = now }
         }
     } else if i == 0 {
         c.publish(now)
@@ -173,24 +174,32 @@ priv fn Camera.cycle(mut c: Camera, i: u64, now: u64) needs { freemix.devices.Pi
     }
 }
 
-/// Discard any pending picture made for the old layout, in either direction.
+/// Discard any pending picture made for another layout, in either direction.
 fn Camera.video_format(mut c: Camera, port: u64, format: Option<Vec<u8>>) fails { Ending } {
-    c.format = .None
-    if c.newest.take().is_some() || c.input.pacer.held { c.dropped += 1 }
-    c.input.pacer.held = false
-    c.input.again = .None
-    // The last picture may be old, for a still source sends none. Only a picture
-    // starts a new wait, so a source that keeps changing its format still ends.
-    if c.input.seen != 0 { c.input.began = 0 }
-    c.input.seen = 0
-    let .Some(f) = format else {
+    let next: Option<freemix.io.PipewireRawVideo> = .None
+    if format is .Some(f) {
+        next = freemix.io.pipewire_picture_format(f)
+        let .Some(v) = next else { fail Ending.Unsupported }
+        if c.texture.is_some() && c.config is .Some(config) && !texture_format(config, c.receiving, v) { fail Ending.Unsupported }
+    }
+    if !c.receiving {
+        c.format = next
+        if c.newest.take().is_some() { c.dropped += 1 }
+        c.input.seen = 0
+    } else if next.is_some() && next != c.format {
+        // A source that pauses clears its format and may come back with the same one. Neither ends its last
+        // picture. Another format has the whole wait for its first picture, and only a picture starts a new
+        // wait, so a source that keeps changing its format still ends.
+        c.format = next
+        if c.input.pacer.held { c.dropped += 1 }
+        c.input.pacer.held = false
+        if c.input.seen >= c.input.began { c.input.began = 0 }
+    }
+    let .Some(v) = next else {
         c.streams[0].client.describe_port(port, .None, [])
         return
     }
-    let .Some(v) = freemix.io.pipewire_picture_format(f) else { fail Ending.Unsupported }
-    if c.texture.is_some() && c.config is .Some(config) && !texture_format(config, c.receiving, v) { fail Ending.Unsupported }
     let bytes = v.width * v.height * 4
-    c.format = .Some(v)
     if c.receiving {
         c.streams[0].client.describe_port(port, format, freemix.io.pipewire_buffers(bytes, bytes, 0), freemix.io.pipewire_crop_wish())
     } else {
