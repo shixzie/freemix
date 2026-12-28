@@ -77,7 +77,8 @@ pub enum State { Starting, Warming, On, Slow, Waiting, Disabled, Closed }
 /// A refused edit leaves the previous renderer live. Waiting means that the
 /// edit compiled and takes over once the effect is drawn long enough.
 /// Unavailable means that the active helper failed or is too slow. Recovered
-/// means that a slow one keeps up again.
+/// means that a slow one keeps up again; if an edit waits then, Waiting comes
+/// once more in its place.
 @derive(Eq, Show)
 pub enum Edit { Applied, Refused { detail: str }, Unavailable { detail: str }, Waiting, Recovered }
 

@@ -235,7 +235,8 @@ KNOWN_LOOKS = {
 }
 # The set at github.com/vidvox/ISF-Files, commit 395072d48b3ce7351ccb20a5fda54470591324df.
 WHOLE_SET = 327
-WHOLE_SET_LOADED = 0
+# How many of them load. Until a run has given this number, no run over a set gives a verdict.
+WHOLE_SET_LOADED = None
 
 
 def regular(path):
@@ -273,7 +274,7 @@ def published(host, probe, work, source):
     faults = []
     if not loaded:
         faults.append("no file loaded")
-    if len(rows) == WHOLE_SET and len(loaded) < WHOLE_SET_LOADED:
+    if len(rows) == WHOLE_SET and WHOLE_SET_LOADED and len(loaded) < WHOLE_SET_LOADED:
         faults.append(f"{len(loaded)} files loaded, and it was {WHOLE_SET_LOADED}")
     seen = 0
     for row in rows if probe != "-" else []:
@@ -304,6 +305,9 @@ def main():
         faults = own(host, probe, folder) if len(sys.argv) == 5 else published(host, probe, folder, sys.argv[5])
     for fault in faults:
         print("FAIL", plain(fault))
+    if not faults and len(sys.argv) == 6 and not WHOLE_SET_LOADED:
+        print("NO VERDICT: isf_published.py does not have the number of files that must load, WHOLE_SET_LOADED")
+        sys.exit(75)
     sys.exit(1 if faults else 0)
 
 

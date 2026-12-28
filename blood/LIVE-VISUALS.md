@@ -217,7 +217,8 @@ changes nothing. A slow effect keeps getting the pictures, but its layer
 stays plain, so the picture does not flicker between the two. The slot's
 `show.visual_notice` says "The effect is too slow: its layer is plain
 until it keeps up", and the daemon's log says how long the last picture
-took. After fifty pictures in time it is shown again and the notice goes.
+took. After fifty pictures in time it is shown again and the notice goes,
+or says again that an edit waits, if one does.
 Each time that it turns slow again it needs twice as many, up to 3,200.
 With `follow` a lighter shader that is saved meanwhile takes over as
 usual.

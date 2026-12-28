@@ -140,6 +140,11 @@ priv fn stays(a: Approval, now_us: u64) -> bool {
 /// The time on the air counts from the moment when a candidate begins to wait.
 priv fn forget_air(mut workers: Vec<Approval>) { for i in 0..workers.len() { workers[i].aired_us = 0 } }
 
+/// The operator was told that an edit waits, and it still does. It may have given way to another one meanwhile.
+priv fn edit_waits(a: Approval) -> bool {
+    a.again || (a.change is .Some(c) && c.told && !c.retiring)
+}
+
 /// Ends the candidate without a word to the operator. The edit is tried again.
 priv fn shelve(mut a: Approval) {
     let .Some(owner) = a.change.take() else { return }
@@ -187,6 +192,8 @@ priv fn install(p: Port, mut a: Approval, mut c: Change) needs { std.sys.Fs } {
         notify_edit(p, .Refused { detail: "the selected files changed again during warm-up" })
     } else {
         std.mem.swap(mut a.slot, mut c.slot)
+        // Another shader is shown. If the old one was slow, it did not recover.
+        publish(p, worker_state(a.slot.state()))
         notify_edit(p, .Applied)
     }
     c.retiring = true

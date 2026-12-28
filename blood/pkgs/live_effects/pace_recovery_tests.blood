@@ -21,3 +21,51 @@ test "slow effects: one that keeps up again is shown again, and the notice is ta
         assert drain(mut workers)
     } } }
 }
+
+test "slow effects: a saved edit that replaces a slow one is no recovery" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.picture_ring.Sealed } { provide { RtFiles } { provide { RtHelpers } {
+        let workers = rt_workers([])?
+        rt_save("wash.fs", "heavy")?
+        workers.push(approve(rt_config("wash.fs"))?)
+        let ports = ports_for(1)
+        defer drop_ports(move ports)
+        let survey = Survey {}
+        rt_run(ports, mut workers, mut survey, 12_000, [0])
+        assert status(ports[0]) == .Slow && workers[0].log.len() == 1 && workers[0].log[0].contains("too slow")
+        let _ = edit_result(ports[0])
+        rt_save("wash.fs", "light")?
+        rt_run(ports, mut workers, mut survey, 3_000, [0])
+        assert status(ports[0]) == .On && edit_result(ports[0]) == .Some(.Applied)
+        // The log does not say that the old shader keeps up again.
+        assert workers[0].log.len() == 1
+        assert drain(mut workers)
+    } } }
+}
+
+test "slow effects: an edit that still waits when its effect keeps up again is told once more" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.picture_ring.Sealed } { provide { RtFiles } { provide { RtHelpers } {
+        let workers = rt_workers([])?
+        rt_save("wash.fs", "one that tires")?
+        workers.push(approve(rt_config("wash.fs"))?)
+        let ports = ports_for(1)
+        defer drop_ports(move ports)
+        let survey = Survey {}
+        rt_run(ports, mut workers, mut survey, 100, [])
+        rt_run(ports, mut workers, mut survey, 160, [0])
+        assert status(ports[0]) == .On
+        rt_save("wash.fs", "heavy")?
+        rt_run(ports, mut workers, mut survey, 2_000, [])
+        assert edit_result(ports[0]) == .Some(.Waiting)
+        // Both get the pictures now. The live one tires and recovers before the edit has had its ten seconds.
+        rt_run(ports, mut workers, mut survey, 2_500, [0])
+        assert status(ports[0]) == .Slow && edit_result(ports[0]) == .Some(.Unavailable { detail: TOO_SLOW })
+        rt_run(ports, mut workers, mut survey, 5_000, [0])
+        assert status(ports[0]) == .On && edit_result(ports[0]) == .Some(.Waiting)
+        rt_run(ports, mut workers, mut survey, 8_000, [0])
+        assert edit_result(ports[0]) == .Some(.Refused { detail: "shader edit missed the picture budget" })
+        assert status(ports[0]) == .On && RtScript.starts() == 2
+        assert drain(mut workers)
+    } } }
+}

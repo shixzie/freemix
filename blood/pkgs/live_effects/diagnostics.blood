@@ -137,8 +137,9 @@ priv fn report_state(p: Port, mut a: Approval) {
     }
     if previous == .Slow && next == .On {
         log_line(mut a, "keeps up again and is shown")
-        // An edit that was just applied or refused is the newer word.
-        let _ = p.edits.try_send(Edit.Recovered)
+        // The notice of an edit that still waits comes back. One that was just refused is the newer word.
+        let news: Edit = if edit_waits(a) { .Waiting } else { .Recovered }
+        let _ = p.edits.try_send(move news)
         return
     }
     if next != .Disabled && next != .Waiting && next != .Slow { return }
