@@ -36,15 +36,16 @@ priv fn build_fade_editor(root: Ref, picks: Ref, mut faces: Vec<Face>) -> FadeEd
 }
 
 /// The sound of every output fades with Program. Its picture does so only
-/// where it shows Program.
+/// where it shows Program. One short row: the curve stands last.
 priv fn fade_state(settings: freemix.protocol.FadeToBlackSettings, routes: [freemix.protocol.WireLogicalOutputConfig], output: u64) -> str {
     let id = freemix.protocol.WireOutputId { value: output }
     let curve = match settings.curve { .Linear => "Linear curve", .EaseInOut => "Ease curve", .Smoothstep => "Smooth curve" }
     let picture = freemix.routing.fade_picture(routes, output)
-    let what = if picture == "cells" { "Its sound and the Program cells of its grid. ${curve}" } else { curve.clone() }
-    if !settings.affects(id) { return "Output ${output} is left out of Fade to Black, picture and sound. ${what}." }
-    if picture == "none" { what = "Sound only: it does not show Program. ${curve}" }
-    if picture.starts_with("mix:") { what = "Sound only: its picture fades with mix ${picture[4..picture.len()]}. ${curve}" }
+    if !settings.affects(id) { return "Output ${output} is left out, picture and sound. ${curve}." }
+    let what = curve.clone()
+    if picture == "cells" { what = "Sound and Program cells. ${curve}" }
+    if picture == "none" { what = "Sound only: no Program picture. ${curve}" }
+    if picture.starts_with("mix:") { what = "Sound only: picture on mix ${picture[4..picture.len()]}. ${curve}" }
     if settings.duration(id) is .Some(n) { return "Output ${output} fades in ${n} frames of its own. ${what}." }
     "Output ${output} fades in the length of each fade. ${what}."
 }
