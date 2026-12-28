@@ -136,7 +136,7 @@ priv struct SurfaceBarState {
     /// The end that is home once the T-bar is gone, after a take or a cancel.
     landing: Option<bool> = .None
     /// The Preview that the operator saw last, and the one that stood there
-    /// when the fader left an end.
+    /// when the fader left its home.
     shown: Option<str> = .None
     aim: Option<str> = .None
     left_ms: u64 = 0
@@ -198,7 +198,10 @@ priv fn surface_bar_heard(mut b: SurfaceBarState, raw: u16, top: u16, now_ms: u6
             b.ready = true
         }
     }
-    if lay.is_some() && surface_bar_end(raw, top) != lay {
+    // Only from the end that the next pull counts from. At the other one the
+    // fader ends a pull, and moving back from there does not make it anew.
+    let from = if b.landing.is_some() { b.landing } else { b.home }
+    if lay.is_some() && lay == from && surface_bar_end(raw, top) != lay {
         b.aim = b.shown.clone()
         b.left_ms = now_ms
     }

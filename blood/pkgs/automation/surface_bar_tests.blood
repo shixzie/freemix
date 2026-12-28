@@ -451,3 +451,28 @@ test "surface t-bar: going home past a T-bar cancels it in one frame as in two" 
         assert r.cancels == 1 && r.takes == 0 && sb_held(r).is_none()
     }
 }
+
+test "surface t-bar: an old pull does not become a new one when the fader is moved back from the far end" {
+    // The operator pulls, sees nothing happen for five seconds and moves back.
+    let r = sb_rig(SB_FILE)?
+    assert sb_to(mut r, 0).is_empty()
+    sb_hear(mut r, [0xB0u8, 7, 127])
+    let none: Vec<u8> = []
+    for _ in 0..150 { sb_hear(mut r, none) }
+    sb_hear(mut r, [0xB0u8, 7, 120])
+    std.r#test.assert_eq("after five seconds", sb_frame(mut r, false), "")
+    assert sb_held(r).is_none() && r.takes == 0 && r.desk.stats().dropped == 1
+
+    // Somebody else's Preview lands, and the show still waits for another command.
+    let r = sb_rig(SB_FILE)?
+    assert sb_to(mut r, 0).is_empty()
+    sb_hear(mut r, [0xB0u8, 7, 127])
+    r.view.bars[0].preview = "3"
+    r.desk.saw(r.view)
+    sb_hear(mut r, none)
+    sb_hear(mut r, [0xB0u8, 7, 120])
+    std.r#test.assert_eq("with another Preview", sb_frame(mut r, false), "")
+    assert sb_held(r).is_none() && r.takes == 0 && r.desk.stats().dropped == 1
+    // From an end it is a new pull, with the picture that can be seen now.
+    assert sb_to(mut r, 127).is_empty() && sb_to(mut r, 120) == "start fade, move 480"
+}
