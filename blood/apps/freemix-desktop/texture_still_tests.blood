@@ -1,0 +1,149 @@
+namespace freemix_desktop
+
+// A source whose picture does not change sends nothing. Its node and its link
+// say whether it is there.
+
+priv const STILL_T0: u64 = 1_000_000_002
+
+/// A running capture that has just received its first picture.
+priv fn still_camera(mut h: freemix.io.BridgeHost, mut peer: freemix.io.BridgePeer, mut c: Camera)
+    fails { freemix.io.BridgeFault } {
+    camera_handshake(mut h, mut peer, mut c)?
+    let opened = texture_record(mut peer.outbox, mut h.reader)?
+    let _ = h.receive(move opened)?
+    c.links.peer = 17
+    c.format = .Some(freemix.io.PipewireRawVideo { width: 320, height: 180, format: freemix.io.PW_VIDEO_RGBA })
+    c.input.began = STILL_T0
+    still_arrives(mut c, 71, STILL_T0)
+}
+
+priv fn still_arrives(mut c: Camera, value: u8, now: u64) {
+    c.input.picture.bytes = Vec.filled(320 * 180 * 4, value)
+    c.input.pacer.held = true
+    c.input.seen = now
+}
+
+priv fn still_host() -> freemix.io.BridgeHost fails { freemix.io.BridgeFault } {
+    freemix.io.BridgeHost.new(23, .Capture, "pipewire/Live.1", freemix.io.bridge_config("320x180@30:rgba:alpha=straight")?)?
+}
+
+test "texture sharing: a silent source keeps its signal while its node and link exist, and loses it at once with either" {
+    let h = still_host()?
+    let peer = freemix.io.BridgePeer {}
+    let c = Camera {}
+    still_camera(mut h, mut peer, mut c)?
+    send_texture(mut peer, mut c, STILL_T0)?
+    let first = texture_record(mut peer.outbox, mut h.reader)?
+    assert h.receive(move first)? is .Media(m) && m.picture[0] == 71
+    // A minute without a new picture, with a report every other second.
+    for n in 1u64..30 {
+        let now = STILL_T0 + n * 2_000_000_000
+        camera_report(mut c, mut peer, now)?
+        let status = texture_record(mut peer.outbox, mut h.reader)?
+        assert h.receive(move status)? is .Status && h.status.signal
+        assert (try send_texture(mut peer, mut c, now)).is_ok()
+    }
+    c.links.made = [31]
+    assert (try c.event(0, .Deleted { object: 31 })) is .Err(.Gone)
+    assert (try c.event(0, .Vanished { id: 17 })) is .Err(.Gone)
+}
+
+test "texture sharing: a new format after a long silence gets the whole wait for its first picture" {
+    if !std.os.linux() { return }
+    provide { freemix.devices.PipewireSys, std.sys.Unix.Live } {
+        let (a, b) = std.sys.Unix.pair_nonblocking()?
+        let one = std.os.into_raw(move a)
+        let other = std.os.into_raw(move b)
+        let h = still_host()?
+        let peer = freemix.io.BridgePeer {}
+        let c = Camera {}
+        still_camera(mut h, mut peer, mut c)?
+        c.streams.push(freemix.devices.pipewire_adopt(one, [])?)
+        let late = STILL_T0 + 60_000_000_000
+        c.video_format(0, .None)?
+        assert c.input.seen == 0 && !c.input.pacer.held
+        // The old picture belongs to the old format: no signal until a new one comes.
+        camera_report(mut c, mut peer, late)?
+        let status = texture_record(mut peer.outbox, mut h.reader)?
+        assert h.receive(move status)? is .Status && !h.status.signal
+        assert (try send_texture(mut peer, mut c, late)).is_ok()
+        // Changing the format again does not extend the wait.
+        c.video_format(0, .None)?
+        assert (try send_texture(mut peer, mut c, late + PICTURE_FIRST_NS)).is_ok()
+        assert (try send_texture(mut peer, mut c, late + PICTURE_FIRST_NS + 1)) is .Err(.TimedOut)
+        c.close()
+        freemix.devices.pipewire_close(other)
+    }
+}
+
+/// What a pipe with room for `most` bytes takes, as the reader at its other end sees it.
+priv fn still_pipe(mut peer: freemix.io.BridgePeer, mut c: Camera, mut reader: freemix.io.BridgeReader, most: u64)
+    -> Option<freemix.io.BridgeRecord> fails { freemix.io.BridgeFault } {
+    let left = most
+    while left > 0 && !outbox_done(peer, c.input) {
+        let from = outbox_from(peer, c.input)
+        let have = peer.outbox.next().len() - from
+        let n = std.num.min<u64>(left, std.num.min<u64>(reader.buffer.len() - reader.filled, have))
+        let start = reader.filled
+        reader.buffer.copy_from_slice(start, peer.outbox.next(), from, n)
+        outbox_took(mut peer, mut c.input, n)
+        left -= n
+        if reader.advance(n)? is .Some(record) { return .Some(record) }
+    }
+    .None
+}
+
+test "texture sharing: a still picture goes out again after half a second, and a newer one takes its place at once" {
+    let h = still_host()?
+    let peer = freemix.io.BridgePeer {}
+    let c = Camera {}
+    still_camera(mut h, mut peer, mut c)?
+    send_texture(mut peer, mut c, STILL_T0)?
+    let .Some(first) = still_pipe(mut peer, mut c, mut h.reader, std.u64.MAX)? else { assert false; return }
+    assert h.receive(move first)? is .Media(m) && m.frame == 0 && m.picture[0] == 71
+    // All of it is in the pipe, which must not be polled for room any more.
+    assert outbox_done(peer, c.input) && !peer.outbox.is_empty()
+    texture_turn(mut peer, mut c, STILL_T0 + PICTURE_REPEAT_NS - 1)
+    assert !peer.outbox.is_empty() && c.input.again.is_none()
+    let now = STILL_T0 + PICTURE_REPEAT_NS
+    texture_turn(mut peer, mut c, now)
+    assert peer.outbox.is_empty() && c.input.again.is_some()
+    // The report goes first, then the picture, byte for byte.
+    camera_report(mut c, mut peer, now + 1)?
+    send_texture(mut peer, mut c, now + 1)?
+    let .Some(status) = still_pipe(mut peer, mut c, mut h.reader, std.u64.MAX)? else { assert false; return }
+    assert h.receive(move status)? is .Status && h.status.signal && c.input.again.is_some()
+    send_texture(mut peer, mut c, now + 2)?
+    let .Some(second) = still_pipe(mut peer, mut c, mut h.reader, std.u64.MAX)? else { assert false; return }
+    let .Media(same) = h.receive(move second)? else { assert false; return }
+    assert same.frame == 1 && same.picture == Vec.filled(320 * 180 * 4, 71u8) && c.input.again.is_none()
+    still_arrives(mut c, 99, now + 3)
+    texture_turn(mut peer, mut c, now + 3)
+    assert peer.outbox.is_empty() && c.input.again.is_none()
+    send_texture(mut peer, mut c, now + 3)?
+    let .Some(third) = still_pipe(mut peer, mut c, mut h.reader, std.u64.MAX)? else { assert false; return }
+    assert h.receive(move third)? is .Media(m) && m.frame == 2 && m.picture[0] == 99
+    assert c.presented == 3 && c.dropped == 0
+}
+
+test "texture sharing: the end of a session writes only what the pipe has not taken of the last picture" {
+    // Inside the header, inside the picture, and after all of it.
+    for taken in [7u64, 32, 5_000, std.u64.MAX] {
+        let h = still_host()?
+        let peer = freemix.io.BridgePeer {}
+        let c = Camera {}
+        still_camera(mut h, mut peer, mut c)?
+        send_texture(mut peer, mut c, STILL_T0)?
+        let whole = still_pipe(mut peer, mut c, mut h.reader, taken)?
+        assert whole.is_some() == (taken == std.u64.MAX)
+        if whole.take() is .Some(record) { assert h.receive(move record)? is .Media }
+        peer.refuse(.Missing)
+        outbox_release(mut peer, mut c.input)
+        if taken != std.u64.MAX {
+            let rest = texture_record(mut peer.outbox, mut h.reader)?
+            assert h.receive(move rest)? is .Media(m) && m.frame == 0 && m.picture[230_399] == 71
+        }
+        let last = texture_record(mut peer.outbox, mut h.reader)?
+        assert (try h.receive(move last)) is .Err(.Refused(.Missing)) && peer.outbox.is_empty()
+    }
+}

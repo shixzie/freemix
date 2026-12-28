@@ -7,8 +7,15 @@ priv struct TextureInput {
     picture: freemix.devices.PipewireChunk = freemix.devices.PipewireChunk { bytes: [], stride: 0 }
     pacer: Pacer = Pacer {}
     frame: u64 = 0
+    /// When the wait for a first picture began. 0: at the next turn.
     began: u64 = 0
+    /// When the newest picture of this format came. 0: none yet.
     seen: u64 = 0
+    /// The record in the outbox is a picture, and the pipe has taken this much of it.
+    sending: bool = false
+    wrote: u64 = 0
+    /// The last picture of a source that is still, until the pipe has room for it.
+    again: Option<Vec<u8>> = .None
 }
 
 /// After binding, both directions of the association must still hold.
@@ -119,18 +126,75 @@ priv fn texture_pixels(c: freemix.io.BridgeConfig, v: freemix.io.PipewireRawVide
 }
 
 /// A congested pipe holds only the newest complete picture. The source
-/// still gets its buffers back immediately.
+/// still gets its buffers back immediately. Many sources send only when their
+/// picture changes: once one has come, silence is no fault while the node and
+/// the link are there, and the last picture goes out again twice a second, so
+/// that a resumed or re-cued input shows it too.
 priv fn send_texture(mut peer: freemix.io.BridgePeer, mut c: Camera, now: u64) fails { Ending } {
     let .Some(config) = c.config else { return }
-    if now.saturating_sub(std.num.max(c.input.began, c.input.seen)) > PICTURE_FIRST_NS { fail Ending.TimedOut }
-    if !peer.outbox.is_empty() || !c.input.pacer.take_due(config.mode.rate.frame_ns(), now) { return }
-    let .Some(v) = c.format else { return }
-    let .Some(picture) = texture_pixels(config, v, mut c.input.picture) else { fail Ending.Unsupported }
+    if c.input.began == 0 { c.input.began = now }
+    if c.input.seen == 0 && now.saturating_sub(c.input.began) > PICTURE_FIRST_NS { fail Ending.TimedOut }
+    if !peer.outbox.is_empty() { return }
+    let next = c.input.again.take()
+    if c.input.pacer.take_due(config.mode.rate.frame_ns(), now) {
+        let .Some(v) = c.format else { return }
+        next = texture_pixels(config, v, mut c.input.picture)
+        if next.is_none() { fail Ending.Unsupported }
+    }
+    let .Some(picture) = move next else { return }
     let tick = c.input.frame
     c.input.frame += 1
     let frame = freemix.io.BridgeMedia { frame: tick, picture: move picture }
     match (peer.capture(move frame) catch { _ => fail Ending.Broken }) {
-        .Queued => c.presented += 1,
+        .Queued => {
+            c.presented += 1
+            c.input.sending = true
+            c.input.wrote = 0
+        },
         .Dropped => c.dropped += 1,
     }
+}
+
+/// Whether the record at the front of the outbox is a picture. Its header goes first.
+priv fn texture_front(peer: freemix.io.BridgePeer, input: TextureInput) -> bool {
+    input.sending && peer.outbox.next().len() > freemix.io.BRIDGE_HEADER_BYTES
+}
+
+/// How much of the front of the outbox is already in the pipe. A picture stays
+/// there when it is sent, so that the last one can be sent again without a
+/// copy of every one before it.
+priv fn outbox_from(peer: freemix.io.BridgePeer, input: TextureInput) -> u64 {
+    if texture_front(peer, input) { input.wrote } else { 0 }
+}
+
+priv fn outbox_done(peer: freemix.io.BridgePeer, input: TextureInput) -> bool {
+    outbox_from(peer, input) == peer.outbox.next().len()
+}
+
+/// The pipe took `n` more bytes.
+priv fn outbox_took(mut peer: freemix.io.BridgePeer, mut input: TextureInput, n: u64) {
+    if texture_front(peer, input) { input.wrote += n } else { peer.outbox.sent(n) }
+}
+
+/// Leaves in the outbox only what the pipe has not taken yet.
+priv fn outbox_release(mut peer: freemix.io.BridgePeer, mut input: TextureInput) {
+    let from = outbox_from(peer, input)
+    if from > 0 { peer.outbox.sent(from) }
+    input.sending = false
+    input.wrote = 0
+}
+
+/// Makes room for the next record once the last picture is in the pipe: for a
+/// newer one that is due, or for the same one after half a second of silence.
+priv fn texture_turn(mut peer: freemix.io.BridgePeer, mut c: Camera, now: u64) {
+    if !texture_front(peer, c.input) || !outbox_done(peer, c.input) { return }
+    let newer = c.input.pacer.held && now >= c.input.pacer.due
+    // A picture made for an earlier format is not shown again.
+    if !newer && c.input.seen != 0 && c.config is .Some(config) {
+        if now < c.input.pacer.sent + PICTURE_REPEAT_NS { return }
+        let m = config.mode
+        c.input.again = .Some(peer.outbox.next()[0..m.width * m.height * 4].to_vec())
+        c.input.pacer.sent = now
+    }
+    outbox_release(mut peer, mut c.input)
 }
