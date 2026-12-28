@@ -244,11 +244,26 @@ test "lighting desks: stats name the live desk and the packets of strangers by n
     provide { LightingQueue.Live } {
         LightingQueue.report(lighting_rows(plan.ports))
         // The second look finds no new report, and the last one stays.
-        let media = std.sync.Mutex.new(new_media())
+        let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(new_media())
+        defer { let _ = std.sync.Mutex.into_inner(move media) }
         for _ in 0..2 { keep_lighting_rows(media) }
         assert LightingQueue.rows().is_none()
         let kept = media.with { live => show_facts(live, describe_media(live)).lighting }
         assert kept.len() == 12 && kept[1].metric == "lighting.takeovers"
+    }
+}
+
+test "lighting desks: the daemon takes the worker's report whenever it looks at its health" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let plan = lighting_plan(dk_file()?, rend_project()?, [], .None)?
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), default_demo_project()?)?
+        // `DetachedWorkers` has the queue off, so the live one goes inside.
+        provide { DetachedWorkers } { provide { LightingQueue.Live } { provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
+            DaemonControlLayer(core, new_media()) } {
+            LightingQueue.report(lighting_rows(plan.ports))
+            DaemonMaintenance.observe_health(1, 1, 1_000, .None)
+            assert LightingQueue.rows().is_none()
+        } } }
     }
 }
 
