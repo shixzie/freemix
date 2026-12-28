@@ -23,6 +23,7 @@ priv struct RtChild {
     due: u64 = 0
     broken: bool
     heavy: bool
+    renamed: bool
     stopped: bool = false
 }
 
@@ -52,6 +53,7 @@ priv fn rt_answer(mut c: RtChild, now: u64) -> bool {
             return true
         }
         let info = freemix.effects.FxInfo { format: "ISF", name: "wash", id: "", version: "2", role: "effect" }
+        if c.renamed { info.uniforms.push(freemix.effects.IsfInput { name: "tint", label: "Tint", line: 3, kind: .Bool { initial: .None } }) }
         rt_say(mut c.says, freemix.effects.FxHead { kind: .Inventory }, std.bytes.of_str(std.json.encode(info)))
         rt_say(mut c.says, freemix.effects.FxHead { kind: .Ready }, std.bytes.of_str("script"))
         return true
@@ -85,7 +87,8 @@ priv layer RtHelpers: freemix.process.Processes, RtScript needs { std.sys.Fs, st
         let report = freemix.confine.Report { profile: .Effects, calls: true }
         rt_say(mut hello, freemix.effects.FxHead { kind: .Hello }, std.bytes.of_str(report.line()))
         children.with { mut list =>
-            list.push(RtChild { says: hello.clone(), broken: shader.contains("missingInk"), heavy: shader.contains("heavy") })
+            list.push(RtChild { says: hello.clone(), broken: shader.contains("missingInk"), heavy: shader.contains("heavy"),
+                renamed: shader.contains("renamed") })
             list.len()
         }
     }
@@ -184,6 +187,9 @@ test "shader edits: one saved while the effect is off the air waits and is appli
         assert status(ports[0]) == .On && rt_current(workers[0])
         rt_save("wash.fs", "second")?
         rt_run(ports, mut workers, mut survey, 90_000, [])
+        // The operator was told once.
+        assert edit_result(ports[0]) == .Some(.Waiting)
+        rt_run(ports, mut workers, mut survey, 10_000, [])
         assert edit_result(ports[0]) == .None
         // One spare helper all that time, not one after the other.
         assert RtScript.starts() == 2 && RtScript.running() == 2 && !rt_current(workers[0])
@@ -204,6 +210,7 @@ test "shader edits: a transition effect warms its edit up over several short fad
         rt_run(ports, mut workers, mut survey, 1_000, [0])
         rt_save("wipe.fs", "second")?
         rt_run(ports, mut workers, mut survey, 15_000, [])
+        assert edit_result(ports[0]) == .Some(.Waiting)
         // Two pictures a fade: the fifth, in the third fade, ends the warm-up.
         for fade in 0..3u64 {
             assert edit_result(ports[0]) == .None && !rt_current(workers[0])
@@ -231,10 +238,37 @@ test "shader edits: off the air an error is told at once and a newer save replac
         rt_run(ports, mut workers, mut survey, 60_000, [])
         // The refused text is not tried again by itself.
         assert edit_result(ports[0]) == .None && RtScript.starts() == 3 && RtScript.running() == 1
-        rt_save("wash.fs", "fourth")?
+        rt_save("wash.fs", "fourth, with a renamed control")?
+        rt_run(ports, mut workers, mut survey, 2_000, [])
+        assert edit_result(ports[0]) == .Some(.Refused { detail: "shader input changes require fresh approval" })
+        rt_save("wash.fs", "fifth")?
         rt_run(ports, mut workers, mut survey, 40_000, [])
         rt_run(ports, mut workers, mut survey, 1_000, [0])
-        assert edit_result(ports[0]) == .Some(.Applied) && rt_current(workers[0]) && RtScript.starts() == 4
+        assert edit_result(ports[0]) == .Some(.Applied) && rt_current(workers[0]) && RtScript.starts() == 5
+        assert drain(mut workers)
+    } } }
+}
+
+test "shader edits: a second effect saved off the air is compiled at once while the first one waits" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.picture_ring.Sealed } { provide { RtFiles } { provide { RtHelpers } {
+        let workers = rt_workers(["wash.fs", "wipe.fs"])?
+        let ports = ports_for(2)
+        defer drop_ports(move ports)
+        let survey = Survey {}
+        rt_run(ports, mut workers, mut survey, 1_000, [0, 1])
+        rt_save("wash.fs", "second")?
+        rt_run(ports, mut workers, mut survey, 2_000, [])
+        assert edit_result(ports[0]) == .Some(.Waiting)
+        rt_save("wipe.fs", "second, with missingInk")?
+        rt_run(ports, mut workers, mut survey, 2_000, [])
+        assert edit_result(ports[1]) == .Some(.Refused { detail: "ISF compile error at 0:12" })
+        // The first one waits again, with one helper.
+        rt_run(ports, mut workers, mut survey, 60_000, [])
+        assert RtScript.starts() == 5 && RtScript.running() == 3 && edit_result(ports[1]) == .None
+        let _ = edit_result(ports[0])
+        rt_run(ports, mut workers, mut survey, 1_000, [0])
+        assert edit_result(ports[0]) == .Some(.Applied) && rt_current(workers[0]) && RtScript.starts() == 5
         assert drain(mut workers)
     } } }
 }
@@ -250,15 +284,43 @@ test "shader edits: one that waits gives way to an effect on the air and is appl
         rt_save("wipe.fs", "second")?
         rt_run(ports, mut workers, mut survey, 5_000, [0])
         rt_save("wash.fs", "second")?
-        rt_run(ports, mut workers, mut survey, 40_000, [0])
-        assert edit_result(ports[0]) == .Some(.Applied) && rt_current(workers[0])
-        assert edit_result(ports[1]) == .None && !rt_current(workers[1])
+        rt_run(ports, mut workers, mut survey, 2_000, [0])
+        assert edit_result(ports[0]) == .Some(.Applied) && rt_current(workers[0]) && !rt_current(workers[1])
         // Its turn again, once, however long it takes until it is drawn.
         rt_run(ports, mut workers, mut survey, 60_000, [0])
-        assert RtScript.starts() == 5 && RtScript.running() == 3
+        assert edit_result(ports[1]) == .Some(.Waiting) && RtScript.starts() == 5 && RtScript.running() == 3
         rt_run(ports, mut workers, mut survey, 1_000, [0, 1])
         assert edit_result(ports[1]) == .Some(.Applied) && rt_current(workers[1])
         assert RtScript.starts() == 5 && RtScript.running() == 2
+        assert drain(mut workers)
+    } } }
+}
+
+test "shader edits: of three that wait each is applied when its effect comes on the air, whichever is first" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.picture_ring.Sealed } { provide { RtFiles } { provide { RtHelpers } {
+        let workers = rt_workers(["a.fs", "b.fs", "c.fs"])?
+        let ports = ports_for(3)
+        defer drop_ports(move ports)
+        let survey = Survey {}
+        rt_run(ports, mut workers, mut survey, 1_000, [0, 1, 2])
+        let leaves = ["a.fs", "b.fs", "c.fs"]
+        for i in 0..3u64 {
+            rt_save(leaves[i], "second")?
+            rt_run(ports, mut workers, mut survey, 2_000, [])
+            assert edit_result(ports[i]) == .Some(.Waiting)
+        }
+        // Every one was compiled once, and one helper waits. They do not take turns.
+        rt_run(ports, mut workers, mut survey, 60_000, [])
+        assert RtScript.starts() == 6 && RtScript.running() == 4
+        // The first gave way long ago. Its files have not changed since.
+        rt_run(ports, mut workers, mut survey, 2_000, [0])
+        assert edit_result(ports[0]) == .Some(.Applied) && rt_current(workers[0]) && !rt_current(workers[1]) && !rt_current(workers[2])
+        for i in 1..3u64 {
+            rt_run(ports, mut workers, mut survey, 35_000, [i])
+            assert edit_result(ports[i]) == .Some(.Applied) && rt_current(workers[i])
+        }
+        assert RtScript.running() == 3
         assert drain(mut workers)
     } } }
 }
@@ -273,7 +335,7 @@ test "shader edits: one that is too slow with pictures is still refused, and onc
         rt_run(ports, mut workers, mut survey, 1_000, [0])
         rt_save("wash.fs", "heavy")?
         rt_run(ports, mut workers, mut survey, 60_000, [])
-        assert edit_result(ports[0]) == .None
+        assert edit_result(ports[0]) == .Some(.Waiting)
         rt_run(ports, mut workers, mut survey, 12_000, [0])
         assert edit_result(ports[0]) == .Some(.Refused { detail: "shader edit missed the picture budget" })
         assert status(ports[0]) == .On && RtScript.starts() == 2 && RtScript.running() == 1

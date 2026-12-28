@@ -7,6 +7,8 @@ namespace freemix.live_effects
 // operator still edits. It warms up on the pictures of the live effect, and
 // those come only while the show draws it: not off the air, and for a
 // transition only during a fade. Between them the candidate waits, warm so far.
+// While it waits, every newer save goes first: it is compiled at once too, and
+// the one that waited is started again later.
 priv struct Survey { next_us: u64 = 0, index: u64 = 0 }
 priv struct Change {
     slot: freemix.effects.FxSlot
@@ -16,12 +18,15 @@ priv struct Change {
     rested_us: u64 = 0
     /// Since when it has been waiting for pictures.
     waiting_us: Option<u64> = .None
+    /// The operator knows that it waits.
+    told: bool = false
     retiring: bool = false
 }
 
 /// An effect without a picture for this long is not being drawn.
 priv const REST_US: u64 = 1_000_000
-/// After this long a candidate that waits gives the spare process to an edit of an effect that is being drawn.
+/// After this long a candidate that waits gives the spare process to an earlier edit whose effect is being drawn.
+/// So two transitions in turn cannot take it from each other at every fade.
 priv const YIELD_US: u64 = 30_000_000
 
 priv fn drawn_lately(at: Option<u64>, now_us: u64) -> bool {
@@ -74,29 +79,36 @@ priv fn poll_edits(mut s: Survey, ports: [Port], mut workers: Vec<Approval>, now
         if superseded(workers, i, now_us) { shelve(mut workers[i]) }
         return
     }
-    // An edit of an effect on the air comes before one that has to wait.
-    for lately in [true, false] {
+    // An effect on the air comes first, then what was never tried, and last
+    // the edits that gave way.
+    for rank in 0..3u64 {
         for _ in 0..workers.len() {
             let i = s.index
             s.index = (i + 1) % workers.len()
-            if !followed(workers[i]) || drawn_lately(workers[i].drawn_us, now_us) != lately { continue }
+            if !followed(workers[i]) || (rank == 0 && !drawn_lately(workers[i].drawn_us, now_us)) { continue }
+            if rank == 1 && !untried(workers[i]) { continue }
             check_edit(ports[i], mut workers[i], now_us)
             if workers[i].change.is_some() { return }
         }
     }
 }
 
+/// The files are not the ones that were tried last.
+priv fn untried(a: Approval) -> bool needs { std.sys.Fs } { selection(a.config) != a.seen }
+
 priv fn followed(a: Approval) -> bool { a.config.follow && a.slot.state() == .On }
 
-/// Whether the candidate that waits for pictures should wait no longer: its
-/// files were saved again, or it has kept the process from an effect on the air.
+/// Whether the candidate that waits for pictures should make room: for any
+/// newer save, its own or another effect's, or after a while for an edit that
+/// gave way before and whose effect is on the air now.
 priv fn superseded(workers: [Approval], i: u64, now_us: u64) -> bool needs { std.sys.Fs } {
     let since: Option<u64> = if workers[i].change is .Some(c) && !c.retiring { c.waiting_us } else { .None }
     let .Some(start) = since else { return false }
-    if selection(workers[i].config) != workers[i].seen { return true }
-    if now_us < start.saturating_add(YIELD_US) { return false }
+    if untried(workers[i]) { return true }
+    let long = now_us >= start.saturating_add(YIELD_US)
     for a in workers {
-        if a.change.is_none() && followed(a) && drawn_lately(a.drawn_us, now_us) && selection(a.config) != a.seen { return true }
+        if a.change.is_some() || !followed(a) { continue }
+        if untried(a) || (long && a.again && drawn_lately(a.drawn_us, now_us)) { return true }
     }
     false
 }
@@ -164,6 +176,13 @@ priv fn refresh(p: Port, mut a: Approval, now_us: u64) -> bool
     if rejection(c, own_us) is .Some(detail) {
         notify_edit(p, .Refused { detail: move detail })
         c.retiring = true
+    } else if c.slot.state() == .Warming && a.slot.state() == .On && !a.slot.same_controls(c.slot) {
+        // Known as soon as it is compiled, also off the air. `install` looks again, in case the live helper was away.
+        notify_edit(p, .Refused { detail: "shader input changes require fresh approval" })
+        c.retiring = true
+    } else if c.waiting_us.is_some() && !c.told {
+        c.told = true
+        notify_edit(p, .Waiting)
     } else if c.slot.state() == .On && a.pending.is_none() && a.slot.free() {
         install(p, mut a, mut c)
     }

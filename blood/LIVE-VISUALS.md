@@ -138,8 +138,11 @@ the file is saved, so an error is reported at once. It warms up on the
 pictures of the effect: an edit saved while the layer is off the air, or
 between the fades of a transition, waits and takes over a few pictures
 after the effect is drawn again. A newer save replaces an edit that
-waits. One edit is tried at a time. After 30 seconds without pictures it
-lets an edit of an effect on the air go first and is tried again later.
+waits, of the same effect or of another: it is compiled within seconds
+too, and the one that waited is started again later. While an edit waits
+its slot has the `show.visual_notice` "shader edit waits for pictures".
+If two edited effects wait in turn, one that comes on the air can keep
+its old look for up to 30 seconds before its edit is started again.
 
 Use 1–30 ASCII letters, digits, hyphens or underscores for the key.
 In the Visual plug-in section set the key, enable it, and choose the

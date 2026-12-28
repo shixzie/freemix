@@ -66,10 +66,11 @@ pub fn approve(move c: Config) -> Approval needs { std.sys.Fs } fails { Refusal 
 @derive(Copy, Eq, Show)
 pub enum State { Starting, Warming, On, Slow, Waiting, Disabled, Closed }
 
-/// A refused edit leaves the previous renderer live. Unavailable means
-/// the active helper failed or missed its warm-up budget.
+/// A refused edit leaves the previous renderer live. Waiting means that the
+/// edit compiled and takes over once the effect is drawn again. Unavailable
+/// means the active helper failed or missed its warm-up budget.
 @derive(Eq, Show)
-pub enum Edit { Applied, Refused { detail: str }, Unavailable { detail: str } }
+pub enum Edit { Applied, Refused { detail: str }, Unavailable { detail: str }, Waiting }
 
 /// One complete show moment. Pixel arrays are straight RGBA8, top row first.
 pub struct Request {
