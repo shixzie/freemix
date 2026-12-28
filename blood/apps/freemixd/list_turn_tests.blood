@@ -30,7 +30,9 @@ test "list turn: with a command in every frame on a slow disk the list goes afte
             let media = std.sync.Mutex.new(lct_media(core, p)?)
             defer { let _ = std.sync.Mutex.into_inner(move media) }
             let state = preview_state(core)
+            defer { let _ = std.sync.Mutex.into_inner(move state) }
             let desk = peer_desk()
+            defer { let _ = std.sync.Mutex.into_inner(move desk) }
             let disk = freemix.persistence.JournalWriter.new()
             freemix.persistence.JournalLane.begin()
             // 30 commands a second, and each write takes three frames. They never end by themselves.
@@ -71,7 +73,9 @@ test "list turn: a command that comes when the list is next does not take the fr
             let media = std.sync.Mutex.new(lct_media(core, p)?)
             defer { let _ = std.sync.Mutex.into_inner(move media) }
             let state = preview_state(core)
+            defer { let _ = std.sync.Mutex.into_inner(move state) }
             let desk = peer_desk()
+            defer { let _ = std.sync.Mutex.into_inner(move desk) }
             let disk = freemix.persistence.JournalWriter.new()
             freemix.persistence.JournalLane.begin()
             for frame in 1..=5 { assert lct_next(state, media, desk, frame) == 0 }
@@ -105,7 +109,9 @@ test "list turn: a list that a Pause has stopped gives its turn back to the comm
             let media = std.sync.Mutex.new(lct_media(core, p)?)
             defer { let _ = std.sync.Mutex.into_inner(move media) }
             let state = preview_state(core)
+            defer { let _ = std.sync.Mutex.into_inner(move state) }
             let desk = peer_desk()
+            defer { let _ = std.sync.Mutex.into_inner(move desk) }
             let disk = freemix.persistence.JournalWriter.new()
             freemix.persistence.JournalLane.begin()
             for frame in 1..=5 { assert lct_next(state, media, desk, frame) == 0 }
@@ -142,7 +148,9 @@ test "list turn: when no more frames come the commands do not wait for the list"
             let media = std.sync.Mutex.new(lct_media(core, p)?)
             defer { let _ = std.sync.Mutex.into_inner(move media) }
             let state = preview_state(core)
+            defer { let _ = std.sync.Mutex.into_inner(move state) }
             let desk = peer_desk()
+            defer { let _ = std.sync.Mutex.into_inner(move desk) }
             let disk = freemix.persistence.JournalWriter.new()
             freemix.persistence.JournalLane.begin()
             for frame in 1..=5 { assert lct_next(state, media, desk, frame) == 0 }
@@ -170,7 +178,9 @@ test "list turn: commands that go to the disk in one job do not take those with 
             let media = std.sync.Mutex.new(lct_media(core, p)?)
             defer { let _ = std.sync.Mutex.into_inner(move media) }
             let state = preview_state(core)
+            defer { let _ = std.sync.Mutex.into_inner(move state) }
             let desk = peer_desk()
+            defer { let _ = std.sync.Mutex.into_inner(move desk) }
             let disk = freemix.persistence.JournalWriter.new()
             freemix.persistence.JournalLane.begin()
             for frame in 1..=5 { assert lct_next(state, media, desk, frame) == 0 }
@@ -200,7 +210,9 @@ test "list turn: a list whose turn comes between a Preview and the Cut that foll
             let media = std.sync.Mutex.new(lct_media(core, p)?)
             defer { let _ = std.sync.Mutex.into_inner(move media) }
             let state = preview_state(core)
+            defer { let _ = std.sync.Mutex.into_inner(move state) }
             let desk = peer_desk()
+            defer { let _ = std.sync.Mutex.into_inner(move desk) }
             let disk = freemix.persistence.JournalWriter.new()
             freemix.persistence.JournalLane.begin()
             for frame in 1..=5 { assert lct_next(state, media, desk, frame) == 0 }
@@ -238,7 +250,9 @@ test "list turn: a script that writes in every frame takes neither the list's tu
             defer { let _ = std.sync.Mutex.into_inner(move media) }
             let before = core.show().current_program()
             let state = preview_state(core)
+            defer { let _ = std.sync.Mutex.into_inner(move state) }
             let desk = peer_desk()
+            defer { let _ = std.sync.Mutex.into_inner(move desk) }
             let disk = freemix.persistence.JournalWriter.new()
             freemix.persistence.JournalLane.begin()
             let changed = 0u64
