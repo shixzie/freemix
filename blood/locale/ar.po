@@ -7301,6 +7301,10 @@ msgctxt "cli.0e0ba47411eb"
 msgid "this file took the checker too long; it was not loaded"
 msgstr "استغرق فحص هذا الملف وقتًا طويلًا؛ لم يُحمَّل"
 
+msgctxt "cli.9bb1a2d23e2d"
+msgid "the checker did not get enough processor time, so the file was not loaded; try again"
+msgstr "لم يحصل الفاحص على وقت كافٍ من المعالج، فلم يُحمَّل الملف؛ حاول مرة أخرى"
+
 msgctxt "cli.55bc08f78fd7"
 msgid "too many files are being checked; try again shortly"
 msgstr "يجري فحص ملفات كثيرة؛ حاول مرة أخرى بعد قليل"

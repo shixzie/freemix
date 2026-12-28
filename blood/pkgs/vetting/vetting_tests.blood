@@ -305,5 +305,6 @@ test "file trial: a font gets the time and limits of a whole file, and other wor
     for word in ["project", "psd", "archived", "font"] { assert vet_is_whole(word) && trial_deadline_ms(word) == 30_000 }
     for word in ["svg", "inputs", "playlist", "keys", "shortcuts", "settings", "catalogue", "cdl", "surface", ""] {
         assert !vet_is_whole(word) && trial_deadline_ms(word) == 10_000
+        assert vet_processor_seconds(false, false) * 1000 < trial_deadline_ms(word) && vet_processor_seconds(true, false) * 1000 < trial_deadline_ms("project")
     }
 }

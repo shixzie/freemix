@@ -317,7 +317,7 @@ priv const MCP_LUT_REASONS: [(str, str); 18] = [
     ("lut_limit", "The show has the most LUTs it can. Remove one that no grade uses."),
     ("lut_not_stored", "The project could not keep its copy. The operator must check the disk."),
     ("unknown_asset", "The project has no such file among its assets."),
-    ("checker_failed / checker_too_slow / checker_busy / checker_missing", "The file was not loaded, because the daemon could not check it safely. After checker_busy try again."),
+    ("checker_failed / checker_too_slow / checker_starved / checker_busy / checker_missing", "The file was not loaded, because the daemon could not check it safely. After checker_starved (the computer was too busy) and checker_busy try again."),
 ]
 
 priv fn mcp_errors_text() -> str {
