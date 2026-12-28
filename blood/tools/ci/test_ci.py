@@ -787,7 +787,7 @@ class Outside(unittest.TestCase):
                 with open(root + "/tools/e2e/" + name, "w", encoding="utf-8") as file:
                     file.write(text)
             with open(root + "/tools/e2e/MANIFEST.tsv", "w", encoding="utf-8") as file:
-                file.write("#library present.sh l.sh\nx.sh\t-\t-\t1\t-\tci\tcheck\t%s\n" % marks)
+                file.write("#library l.sh\n#library present.sh\nx.sh\t-\t-\t1\t-\tci\tcheck\t%s\n" % marks)
             return outside.wrong_rows(root)
 
     def test_every_script_that_changes_the_machine_says_so(self):
@@ -800,6 +800,7 @@ class Outside(unittest.TestCase):
             wrong = self.judge(body, l_sh="echo x >/etc/hosts\n", p_py='import tempfile\nA = tempfile.mkdtemp()\n')
             self.assertTrue(any("MANIFEST.tsv says that it changes []" in w for w in wrong), (body, wrong))
             self.assertTrue(any("its head does not say" in w for w in wrong), (body, wrong))
+            self.assertFalse(any(w.startswith("l.sh") for w in wrong), "every line of #library counts")
 
     def test_some_things_no_script_may_do(self):
         for body in ("useradd x", "id x || useradd -m x", "modprobe uhid", "ip addr add 10.0.0.1/32 dev lo", "mkdir -p /opt/fm-sql", "mkdir -p /var/tmp/fm-x", "echo x >/root/y", 'A=/usr/local/x\nrm -rf "$A/y"'):

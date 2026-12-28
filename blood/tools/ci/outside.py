@@ -137,7 +137,7 @@ def wrong_rows(tree):
         for line in file:
             cells = line.rstrip("\n").split("\t")
             if line.startswith("#library"):
-                libraries = set(line.split()[1:])
+                libraries.update(line.split()[1:])
             elif not line.startswith("#") and len(cells) >= 7:
                 rows.setdefault(cells[0].split(" ")[0], set()).update(c[8:] for c in (cells + [""])[7].split(",") if c.startswith("changes:"))
     for name in sorted((set(found) | set(rows)) - libraries):
