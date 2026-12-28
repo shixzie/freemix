@@ -8449,6 +8449,14 @@ msgctxt "cli.8e05bebdb839"
 msgid "{a} {b} is too old; FreeMix needs {c} or newer"
 msgstr "{a} {b} قديم جدًا؛ يحتاج FreeMix إلى {c} أو أحدث"
 
+msgctxt "cli.e237730692e8"
+msgid "FFmpeg {a} shows HD network streams that name no color matrix in the colors of SD; {b} or newer does not"
+msgstr "يعرض FFmpeg {a} بألوان SD بثوث الشبكة عالية الدقة التي لا تذكر مصفوفة ألوانها؛ أما {b} أو أحدث فلا"
+
+msgctxt "cli.87221fc423d4"
+msgid "Update FFmpeg if greens and reds of such a stream look wrong. Everything else is unaffected."
+msgstr "حدِّث FFmpeg إذا بدت درجات الأخضر والأحمر في مثل هذا البث خاطئة. لا يتأثر أي شيء آخر."
+
 msgctxt "cli.9bf034df2a1a"
 msgid "FFmpeg encodes picture and sound"
 msgstr "يرمّز FFmpeg الصورة والصوت"

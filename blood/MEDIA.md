@@ -101,6 +101,14 @@ wrong in every player that follows this rule. To mark such an H.264 file
 without encoding it again:
 `ffmpeg -i in.mp4 -map 0 -c copy -bsf:v h264_metadata=matrix_coefficients=6 out.mp4`.
 
+Network streams follow the same rule. FreeMix learns what a stream is from the
+connection that plays it, so this takes no second connection. It needs FFmpeg
+7.0 or newer, which can read its filters after it has opened the stream.
+Versions 7.1.5 and 9.1 were tried. An older FFmpeg shows HD streams that name
+no matrix in the colors of BT.601; `freemix-cli doctor` says so. The same is
+true, with any FFmpeg, of senders that publish to FreeMix's own RTMP and SRT
+listeners. Have such a sender name its matrix.
+
 Color is read where the file places it. FreeMix takes the chroma location from
 ffprobe: left for most H.264, HEVC and MPEG-2, center for Motion JPEG, top
 left for many HDR masters. A file that names none is read as left-sited, or as

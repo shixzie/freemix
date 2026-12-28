@@ -1,0 +1,260 @@
+namespace freemix.live_source
+
+/// FFmpeg's words about streams that need nothing, and about one that names no matrix.
+priv const SMALL_LINE: str = "Input #0, concat, from 'pipe:0':\n  Duration: N/A, start: 0.000000, bitrate: N/A\n  Stream #0:0: Video: mpeg2video (Main), yuv420p(tv, progressive), 64x64 [SAR 1:1 DAR 1:1], 25 fps, 25 tbr, 90k tbn"
+priv const HD_LINE: str = "Input #0, concat, from 'pipe:0':\n  Duration: N/A, start: 1.400000, bitrate: N/A\n  Stream #0:0: Video: h264 (High), yuv420p(progressive), 1280x720 [SAR 1:1 DAR 16:9], 25 fps, 25 tbr, 90k tbn, Start-Time 1.400s"
+
+priv fn described(pixel: str, size: str) -> str { "  Stream #0:0[0x100]: Video: h264 (High) ([27][0][0][0] / 0x001B), ${pixel}, ${size} [SAR 1:1 DAR 16:9], 25 fps, 25 tbr, 90k tbn\n" }
+
+test "late text: FFmpeg's line about a stream says whether its matrix has to be named" {
+    let hd = "setparams=colorspace=bt709,"
+    for (pixel, size, want) in [
+        ("yuv420p", "1280x720", hd), ("yuv420p(progressive)", "1920x1080", hd), ("yuv420p(tv, progressive)", "1920x1080", hd),
+        ("yuv420p(tv, top coded first (swapped))", "1920x1080", hd), ("yuv422p10le(tv, top first)", "1920x1080", hd), ("p010le(10 bpc, tv)", "1280x544", hd),
+        // The matrix is what counts, not the primaries.
+        ("yuv420p(tv, unknown/bt709/bt709, progressive)", "1920x1080", hd),
+        ("yuv420p10le(tv, unknown/bt2020/smpte2084, progressive)", "3840x2160", "setparams=colorspace=bt2020nc,"),
+        ("yuv420p(tv, bt709, progressive)", "1280x720", ""), ("yuv420p(tv, smpte170m, progressive)", "1280x720", ""),
+        ("yuv420p(tv, bt470bg/unknown/unknown, progressive)", "1920x1080", ""), ("yuvj420p(pc, bt470bg/unknown/unknown)", "1920x1080", ""),
+        ("yuv420p10le(tv, bt2020nc/bt2020/arib-std-b67)", "3840x2160", ""), ("yuv420p(progressive)", "720x576", ""), ("yuv420p", "1024x576", ""),
+        ("gbrp(pc, gbr/bt709/iec61966-2-1)", "1920x1080", ""), ("rgb24", "1920x1080", ""), ("gray", "1920x1080", ""),
+        // A word nobody knows here may be a matrix.
+        ("yuv420p(tv, something new, progressive)", "1920x1080", ""), ("none", "1920x1080", ""),
+    ] {
+        let got = stream_label(described(pixel, size))
+        assert got == .Some(want.clone())
+    }
+    assert stream_label("${HD_LINE}\n") == .Some(hd) && stream_label("${SMALL_LINE}\n") == .Some("")
+    // Not from a part of the line, not from another stream's, and not from a picture on a cover.
+    for n in [0u64, 60, HD_LINE.len() - 40, HD_LINE.len()] { assert stream_label(HD_LINE[..n]) is .None }
+    assert stream_label("  Stream #0:0: Audio: aac (LC), 48000 Hz, stereo, fltp\n") is .None
+    let cover = "  Stream #0:0: Video: mjpeg, yuvj420p(pc, bt470bg/unknown/unknown), 600x600, 90k tbr (attached pic)\n"
+    assert stream_label(cover) is .None && stream_label("${cover}${described("yuv420p", "1280x720").replace("#0:0", "#0:1")}") == .Some(hd)
+}
+
+test "late text: a playlist's first picture is described by its own graph, for FFmpeg's line names no matrix there" {
+    let line = "Input #0, lavfi, from '':\n  Stream #0:0: Video: wrapped_avframe, yuv420p, 1280x720 [SAR 1:1 DAR 16:9], 25 fps, 25 tbr, 90k tbn\n"
+    for (tags, want) in [
+        ("color_range:unknown color_space:unknown color_primaries:unknown color_trc:unknown", "setparams=colorspace=bt709,"),
+        ("color_range:tv color_space:unknown color_primaries:bt2020 color_trc:smpte2084", "setparams=colorspace=bt2020nc,"),
+        ("color_range:tv color_space:bt709 color_primaries:bt709 color_trc:bt709", ""),
+        ("color_range:tv color_space:smpte170m color_primaries:smpte170m color_trc:smpte170m", ""),
+    ] { assert stream_label("${shown_log("yuv420p", "1280x720", tags)}${line}") == .Some(want.clone()) }
+    let none = "color_range:unknown color_space:unknown color_primaries:unknown color_trc:unknown"
+    assert stream_label("${shown_log("yuv420p", "720x576", none)}${line}") == .Some("")
+    // Without the description nothing is guessed: the picture itself may name one.
+    assert stream_label(line) == .Some("")
+    let spec = SourceSpec { input: .Url("http://h/a.m3u8"), video: .Some(SMALL), audio: true }
+    let plain = url_script(spec) ?? ""
+    assert plain.ends_with("[out0][out1]") && url_script(spec, false, true) == .Some("${plain[..plain.len() - 12]}[all][out1];[all]split[out0][first];[first]trim=end_frame=1,showinfo=checksum=0[out2]")
+    spec.audio = false
+    assert (url_script(spec, false, true) ?? "").ends_with("[all];[all]split[out0][first];[first]trim=end_frame=1,showinfo=checksum=0[out1]")
+    // Everything else has a line of its own.
+    let direct = SourceSpec { input: .Url("http://h/a.ts"), video: .Some(SMALL) }
+    assert url_script(direct, false, true) == url_script(direct)
+}
+
+/// The filters of a first run of this address, as they stood in the command until now.
+priv fn told_before(spec: SourceSpec) -> str fails { SourceError } { chain_of(decode_args(spec, 0, whole_span(spec, 0, 0), true, false)?) }
+
+test "late text: the filters wait for the stream's line, and nothing else of the command changes" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        for (line, label) in [(HD_LINE, "setparams=colorspace=bt709,"), (SMALL_LINE, "")] {
+            let spec = url_spec("rtsp://h/a")
+            let id = Sources.open(spec)?
+            wide_later(1)
+            let run = ScreenScript.running("ffmpeg")
+            let got = ScreenScript.args(run)
+            let before = decode_args(spec, 0, whole_span(spec, 0, 0), true, false)?
+            // One word more, for the statistics that `info` would print.
+            assert got.len() == before.len() + 1 && !got.contains("-vf") && got.contains("-nostats")
+            let left: Vec<str> = []
+            for a in got { if a != "-nostats" { left.push(a.clone()) } }
+            for i in 0..before.len() {
+                let want = if before[i] == "-vf" { "-/filter:v" } else if i > 0 && before[i - 1] == "-vf" { "/dev/fd/4" } else if i > 0 && before[i - 1] == "-loglevel" { "info" } else { before[i].clone() }
+                assert left[i] == want
+            }
+            wide_later(5000)
+            assert ScreenScript.note(run).is_none() && ScreenScript.running("ffmpeg") == run
+            ScreenScript.say(run, line)
+            Sources.poll(0)
+            assert ScreenScript.note(run) == .Some("${label}${told_before(spec)?}")
+            // Written once.
+            ScreenScript.say(run, HD_LINE)
+            wide_later(20)
+            assert ScreenScript.note(run) == .Some("${label}${told_before(spec)?}") && ScreenScript.live() == 1
+            Sources.close(id)?
+        }
+        // What is only heard has no filters to wait for, and the description of a linear show's stream comes another way.
+        let sound = SourceSpec { input: .Url("rtsp://h/a"), audio: true, retry_delay_ms: 100 }
+        let linear = url_spec("rtsp://h/a")
+        linear.video = .Some(Canvas { width: 64, height: 64, rate: freemix.types.FPS_25, deep: true })
+        for spec in [sound, linear] {
+            let id = Sources.open(spec)?
+            wide_later(1)
+            assert !ScreenScript.args(ScreenScript.running("ffmpeg")).contains("-/filter:v")
+            Sources.close(id)?
+        }
+    } }
+}
+
+test "late text: without a description the filters are those of before, a moment after it should have come or before the stream is given up" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        let spec = url_spec("udp://127.0.0.1:9")
+        // FFmpeg begins to describe the input, and says nothing about a picture.
+        let id = Sources.open(spec)?
+        wide_later(1)
+        let run = ScreenScript.running("ffmpeg")
+        wide_later(3000)
+        ScreenScript.say(run, "Input #0, concat, from 'pipe:0':\n  Duration: N/A")
+        wide_later(1)
+        wide_later(240)
+        assert ScreenScript.note(run).is_none()
+        wide_later(20)
+        assert ScreenScript.note(run) == .Some(told_before(spec)?)
+        Sources.close(id)?
+        // It says nothing at all. Without pictures a stream is given up after 10 s.
+        let mute = Sources.open(spec)?
+        wide_later(1)
+        let second = ScreenScript.running("ffmpeg")
+        wide_later(8990)
+        assert ScreenScript.note(second).is_none()
+        wide_later(20)
+        assert ScreenScript.note(second) == .Some(told_before(spec)?)
+        send_pictures(second, 2, 7)
+        assert ScreenScript.running("ffmpeg") == second && Sources.status(mute)?.state == .Playing && Sources.status(mute)?.reconnects == 0
+        Sources.close(mute)?
+        let quick = spec
+        quick.stall_ms = 400
+        assert late_until(quick, 0) == 300 * NS_PER_MS && late_until(spec, 7) == 9000 * NS_PER_MS + 7
+    } }
+}
+
+test "late text: a child that ends before it reads its filters is judged as ever, and the next one gets them the same way" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        let id = Sources.open(url_spec("rtsp://h/a"))?
+        wide_later(1)
+        let first = ScreenScript.running("ffmpeg")
+        assert told(id, last_words("", "Connection refused"), 146)? is .Recovering { attempt: 1, error: .Unreachable }
+        assert ScreenScript.note(first).is_none() && ScreenScript.live() == 0
+        wide_later(100)
+        let second = ScreenScript.running("ffmpeg")
+        assert second != 0 && ScreenScript.args(second).contains("-/filter:v")
+        ScreenScript.say(second, HD_LINE)
+        Sources.poll(0)
+        assert (ScreenScript.note(second) ?? "").starts_with("setparams=colorspace=bt709,")
+        Sources.close(id)?
+        assert ScreenScript.live() == 0
+    } }
+}
+
+test "late text: an FFmpeg that does not know the option, or cannot read the pipe, gets the command of before at once" {
+    for said in ["Unrecognized option '/filter:v'.\nError splitting the argument list: Option not found\n",
+        "[out#0 @ 0x1] Error reading the value for option 'filter:v' from file: /dev/fd/4\nError opening output files: No such file or directory\n"] {
+        provide { Told } { provide { Sources.Ffmpeg } {
+            let spec = url_spec("rtsp://h/a", 0)
+            let id = Sources.open(spec)?
+            wide_later(1)
+            let first = ScreenScript.running("ffmpeg")
+            ScreenScript.finish(first, said, 8)
+            // No time passes, and the project allows no other try.
+            for _ in 0..3 { Sources.poll(0) }
+            let second = ScreenScript.running("ffmpeg")
+            assert second != 0 && second != first && ScreenScript.live() == 1
+            assert ScreenScript.args(second) == decode_args(spec, 0, whole_span(spec, 0, 0), true, false)?
+            let status = Sources.status(id)?
+            assert status.state == .Buffering && status.reconnects == 0 && status.last_error.is_none()
+            // It is asked once. Another address knows already.
+            let other = Sources.open(spec)?
+            wide_later(1)
+            let third = ScreenScript.running("ffmpeg")
+            assert third != second && ScreenScript.live() == 2 && ScreenScript.args(third).contains("-vf")
+            // A run without the pipe is never taken for one that could not read it.
+            assert told(other, said, 8)? is .Failed { .. }
+            Sources.close(other)?
+            Sources.close(id)?
+        } }
+    }
+}
+
+/// How many descriptors this process has open.
+priv fn open_descriptors() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.list("/proc/self/fd")?.len() }
+
+test "late text: closing an address while FFmpeg waits for its filters ends the child and leaves no pipe" {
+    if !std.os.linux() { return }
+    provide { Host, std.sys.Net.Live } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        if !run("ffmpeg", ["-hide_banner", "-loglevel", "quiet", "-version"])? { skip_without_ffmpeg()?; return }
+        // One that takes the connection and then says nothing, so FFmpeg stays before its first word.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        std.sys.Net.set_nonblocking(listener, true)?
+        let before = open_descriptors()?
+        for way in ["close", "restart"] {
+            let id = Sources.open(SourceSpec { input: .Url("http://127.0.0.1:${std.sys.Net.local_port(listener)?}/a.ts"), video: .Some(SMALL), audio: true })?
+            let until = std.sys.Clock.now() + 20_000 * NS_PER_MS
+            let caller: Option<std.os.Fd> = .None
+            while caller.is_none() && std.sys.Clock.now() < until {
+                Sources.poll(5)
+                if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(fd) { caller = .Some(fd) }
+            }
+            assert caller.is_some()
+            for _ in 0..20 { Sources.poll(5) }
+            assert open_descriptors()? > before
+            if way == "restart" { Sources.restart(id)? }
+            Sources.close(id)?
+            if caller.take() is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+            for _ in 0..100 {
+                Sources.poll(0)
+                if open_descriptors()? == before { break }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+            assert open_descriptors()? == before
+        }
+    } } }
+}
+
+test "late text: an HD stream that names no matrix has the colours of HD, over HTTP and in a playlist" {
+    provide { Host, std.sys.Net.Live, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        if !format_tools()? { return }
+        let dir = std.test.TempDir.with_prefix("fmlate")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let port = free_port()?
+        let served = false
+        let wrong: Vec<str> = []
+        for clip in [
+            MatrixClip { name: "untagged-720" }, MatrixClip { name: "tagged-720", said: "bt709" },
+            MatrixClip { name: "old-matrix-720", made: "smpte170m", said: "smpte170m" }, MatrixClip { name: "untagged-576", width: 720, height: 576, made: "smpte170m" },
+        ] {
+            let whole = std.path.join(root, "${clip.name}.mkv")
+            if !make_matrix_clip(whole, clip)? {
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
+                return
+            }
+            // The clip is three pictures long. A stream needs more.
+            assert run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-stream_loop", "40", "-i", whole, "-c", "copy", std.path.join(root, "${clip.name}.ts")])?
+            assert run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-i", std.path.join(root, "${clip.name}.ts"), "-c", "copy", "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod",
+                "-hls_segment_filename", std.path.join(root, "${clip.name}-%d.ts"), std.path.join(root, "${clip.name}.m3u8")])?
+            if !served {
+                let _ = background("python3", ["-m", "http.server", "${port}", "--bind", "127.0.0.1"], root)?
+                std.sys.Clock.sleep(std.time.millis(700))
+                served = true
+            }
+            for kind in ["ts", "m3u8"] {
+                let id = Sources.open(SourceSpec { input: .Url("http://127.0.0.1:${port}/${clip.name}.${kind}"), video: .Some(SMALL), retries: 20 })?
+                let until = std.sys.Clock.now() + 30_000 * NS_PER_MS
+                let shown: Option<freemix.types.RawVideo> = .None
+                while shown.is_none() && std.sys.Clock.now() < until {
+                    Sources.poll(5)
+                    if Sources.read(id, 1920)?.image is .Some(f) { shown = .Some(f) }
+                }
+                Sources.close(id)?
+                let .Some(f) = shown else { wrong.push("${clip.name}.${kind}: no picture"); continue }
+                let error = colour_error(f, SMALL)
+                std.sys.Stdio.eprintln("late text ${clip.name}.${kind}: at most ${error} codes off")
+                if error > 3 { wrong.push("${clip.name}.${kind}: ${error}") }
+            }
+        }
+        assert wrong == Vec.new<str>()
+    } } }
+}

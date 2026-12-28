@@ -6,6 +6,8 @@ priv struct Table {
     stinger_bytes: u64 = 0
     /// Killed children the system had not ended yet.
     dead: Vec<u64> = []
+    /// One address found that this FFmpeg cannot read its filters late. See `feed_late`.
+    early_text: bool = false
 }
 
 priv fn index_of(t: Table, id: u64) -> u64 fails { SourceError } {
@@ -243,7 +245,9 @@ priv fn pump_all(mut t: Table, now: u64, short: bool) -> Pass needs { freemix.pr
     share_burst(mut t.sources)
     for i in 0..t.sources.len() {
         t.sources[i].short = short
+        if t.early_text { t.sources[i].early_text = true }
         if pump(mut t.sources[i], mut t.dead, now) { pass.moved = true }
+        if t.sources[i].early_text { t.early_text = true }
         // Nobody waits for a relief.
         if hungry(t.sources[i]) && !is_relief(t.sources[i]) {
             pass.hungry = true
