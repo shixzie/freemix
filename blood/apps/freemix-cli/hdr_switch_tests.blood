@@ -16,5 +16,5 @@ test "hdr switch: an agent sets and reads it, and the list says why HDR looks pa
     row.lifecycle.set_hdr(.Some(.SwitchedOff))
     let said = hdr_sentences([row])
     assert said == "Input 7 is HDR and is shown without conversion, so it looks flat and pale: conversion is switched off for this input.\n"
-    assert cli_translate(said, "es").contains("la conversión está desactivada para esta entrada")
+    provide { freemix.catalog.Catalogs.BuiltIn } { assert cli_translate(said, "es").contains("la conversión está desactivada para esta entrada") }
 }
