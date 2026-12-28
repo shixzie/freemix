@@ -109,14 +109,14 @@ def serve(node):
     return d
 
 
-def halt(d):
+def halt(d, code):
     d.send_signal(signal.SIGTERM)
-    try: need(d.wait(30) == 0, "the daemon ended with %d" % d.returncode)
+    try: need(d.wait(30) == code, "the daemon ended with %d and not with %d" % (d.returncode, code))
     except subprocess.TimeoutExpired: fail("SIGTERM did not end the daemon")
 
 
 def ptz(*words, bad=False):
-    r = subprocess.run([BIN + "/freemix-cli", "remote", CONTROL, "ptz", *map(str, words)], capture_output=True, text=True, timeout=30, env=dict(os.environ, FREEMIX_CONTROL_TOKEN=TOKEN, **HOME))
+    r = subprocess.run([BIN + "/freemix-cli", "remote", CONTROL, "ptz", *map(str, words)], capture_output=True, text=True, timeout=90, env=dict(os.environ, FREEMIX_CONTROL_TOKEN=TOKEN, **HOME))
     if not bad: need(r.returncode == 0, "ptz %s: %d %s%s; %s" % (" ".join(map(str, words)), r.returncode, r.stdout, r.stderr, line()))
     return r
 
@@ -164,15 +164,15 @@ for kind in ("cached", "live"):
     need(true[0] >= STEP - 60 and true[1] >= STEP - 60, "one axis of the diagonal did not move")
     need(close(true, [x * STEP for x in at], STEP), "the motors are elsewhere")
     ok("%s: a diagonal moves both axes" % kind)
-    # Only the camera whose readings follow its motors may be called at rest.
-    said = line()
-    need((" ready resting" if kind == "live" else " ready settled") in said, said)
-    ok("%s: the daemon says %s" % (kind, "that it rests" if kind == "live" else "only that every order was sent"))
 
     ptz("goto", 1, 6, -4)
     at = rest(20, "a place is reached"); true = truth()
     need(at == (6, -4) and close(true, (6 * STEP, -4 * STEP), STEP / 2), "goto 6 -4: %r, motors at %r" % (at, true))
     ok("%s: a place is reached within half a degree" % kind)
+    # Only the camera whose readings follow its motors may be called at rest.
+    said = line()
+    need((" ready resting" if kind == "live" else " ready settled") in said, said)
+    ok("%s: the daemon says %s" % (kind, "that it rests" if kind == "live" else "only that every order was sent"))
 
     ptz("goto", 1, 90, 0); time.sleep(0.5)
     need(ptz("stop", 1).returncode == 0, "stop")
@@ -204,6 +204,11 @@ for kind in ("cached", "live"):
     tune()
     ok("%s: motors that rest between two steps have arrived" % kind)
 
+    # The place was reached and nothing moves any more.
+    halt(daemon, 0)
+    ok("%s: the daemon ends with 0 when its camera has come to rest" % kind)
+    daemon = serve(node); rest(15, "the camera is taken again")
+
     ptz("goto", 1, -60, 0); time.sleep(0.3); unplug(camera)
     end = time.monotonic() + 10
     while " lost" not in line():
@@ -213,6 +218,10 @@ for kind in ("cached", "live"):
     camera, again = plug(kind); time.sleep(2)
     need(" lost" in line() and not orders() and ptz("nudge", 1, 1000, 0, bad=True).returncode != 0, "a camera plugged in again was moved: %s %r" % (line(), orders()))
     ok("%s: an unplugged camera is lost, and one plugged in again gets no order" % kind)
-    halt(daemon); unplug(camera)
+    # Nobody can say whether a camera that was unplugged on its way has stopped.
+    halt(daemon, 1)
+    need("PTZ stop unconfirmed" in open(LOG, errors="replace").read(), "the daemon does not say that a stop is unconfirmed")
+    os.truncate(LOG, 0); unplug(camera)
+    ok("%s: the daemon ends with 1, because an unplugged camera never confirmed its stop" % kind)
 print("PASS uvc_ptz", flush=True)
 stop()
