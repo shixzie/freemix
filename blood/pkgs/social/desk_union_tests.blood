@@ -25,3 +25,31 @@ test "social desk: the blocks of an older desk are added, and nothing else of it
     let generation = desk.on_air_generation()
     assert desk.add_blocks(older)? == 0 && desk.on_air_generation() == generation && desk.blocked_page().len() == 2
 }
+
+priv fn du_names(desk: ModerationDesk) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in desk.blocked_page() { out.push(row.name.clone()) }
+    out
+}
+
+test "social desk: a saved desk keeps what blocked authors called themselves, and a name alone blocks nobody" {
+    let base = ModerationDesk.new(aggregator(10), DeskConfig.default(), oid("alice"))?
+    let desk = du_desk([("n1", "bob"), ("n2", "eve"), ("n3", "ann")], ["n1", "n2"], ["n3"])?
+    let text = SocialArchive { desk: desk.clone() }.to_document()
+    let back = SocialArchive.from_document(text, base)?
+    assert du_names(back.desk) == ["Author bob", "Author eve"].to_vec() && back.to_document() == text
+    // Joined to another desk they keep their names.
+    let other = du_desk([("m1", "ann")], ["m1"], [])?
+    assert other.add_blocks(back.desk)? == 2 && du_names(other) == ["Author ann", "Author bob", "Author eve"].to_vec()
+    // A list without names loads, with identifiers in their place.
+    let plain: Vec<str> = []
+    for line in text.split("\n") { if !line.starts_with("author ") { plain.push(line.clone()) } }
+    assert plain.len() + 2 == text.split("\n").len()
+    assert du_names(SocialArchive.from_document(std.text.join(plain, "\n"), base)?.desk) == ["bob", "eve"].to_vec()
+    // `zed` of `channel` at `fake` is not blocked.
+    let more = text.replace("freemix-social 1\n", "freemix-social 1\nauthor 66616b65 6368616e6e656c 7a6564 5a6564\n")
+    assert more != text && SocialArchive.from_document(more, base)?.to_document() == text
+    for bad in ["author 66616b65 6368616e6e656c 7a6564", "author 66616b65 6368616e6e656c 7a6564 5a6564 5a", "author 66616b65 6368616e6e656c 7a6564 5"] {
+        assert (try SocialArchive.from_document(text.replace("freemix-social 1\n", "freemix-social 1\n${bad}\n"), base)).is_err()
+    }
+}

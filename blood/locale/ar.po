@@ -5659,9 +5659,9 @@ msgstr[3] "عاد {n} كتّاب من قائمة سابقة محظورين"
 msgstr[4] "عاد {n} كاتبًا من قائمة سابقة محظورين"
 msgstr[5] "عاد {n} كاتب من قائمة سابقة محظورين"
 
-msgctxt "web.ac850f3c5da6"
-msgid "What they had sent since is hidden. The messages in the older file were not taken over."
-msgstr "ما أرسلوه منذ ذلك الحين مخفي. لم تُنقل الرسائل التي في الملف السابق."
+msgctxt "web.06f4ce44b302"
+msgid "What they had sent since is hidden, and taken off air. The messages in the older file were not taken over."
+msgstr "ما أرسلوه منذ ذلك الحين مخفي وأُزيل من الهواء. لم تُنقل الرسائل التي في الملف السابق."
 
 msgctxt "web.caf85b0888d7"
 msgid "Sources"
