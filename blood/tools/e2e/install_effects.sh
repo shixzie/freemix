@@ -13,7 +13,7 @@ umask 022
 asks_network "a fresh Debian and the packages that FreeMix recommends for visual effects"
 # Both work from a private folder in PATH as well, so the programs count and not the packages.
 command -v debootstrap >/dev/null && command -v systemd-nspawn >/dev/null || lacks_packages debootstrap systemd-container
-need debootstrap systemd-nspawn nsenter dpkg-deb python3 cc ffmpeg ffprobe
+need nsenter dpkg-deb python3 cc ffmpeg ffprobe
 grep -qw landlock /sys/kernel/security/lsm 2>/dev/null || lacks "a kernel with Landlock switched on, for the confinement of visual effects"
 ROOT="$FM_WORK/box"
 BASE="$ROOT"

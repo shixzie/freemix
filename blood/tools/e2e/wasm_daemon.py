@@ -228,9 +228,10 @@ def from_catalogue(show):
     about, example = schema["properties"]["wat"]["description"], schema["examples"][0]
     # "(INPUT, i64, TEXT): title_text[edit]; ..." gives the type of each host function.
     types = {}
-    for shape, answer, names in re.findall(r"\(([^()]*)\)( \(result i32\))?: ([a-z_\[\] ]+)", about.split("Functions by parameters: ")[1].split(". Limits")[0]):
+    for shape, answer, names in re.findall(r"\(([^()]*)\)( \(result i32\))?: ([a-z_\[\] ]+)", about.split(". Limits")[0]):
         words = [w for part in shape.split(", ") if part for w in (["i64"] if part == "i64" else ["i32", "i32"])]
         for name in names.split(): types[name.split("[")[0]] = (" (param %s)" % " ".join(words) if words else "") + answer
+    expect({"title_text", "program_input", "log"} <= set(types), "the catalogue gives no types for these functions: %s" % about)
     space = re.search(r'\(import "(\w+)"', about).group(1)
     use = lambda *names: "".join('  (import "%s" "%s" (func $%s%s))\n' % (space, n, n, types[n]) for n in names)
     says = "On air: input "

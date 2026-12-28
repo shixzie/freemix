@@ -287,7 +287,7 @@ priv fn social_api(req: http.Request, path: str) -> http.Response needs { Social
 /// Takes no login: the signature is the proof. A browser never sends one.
 priv fn social_zoom_door(req: http.Request, source: str) -> http.Response needs { SocialDesk, std.sys.Clock } {
     if req.method() != .Post { return http.Response.wrong_method("POST") }
-    if req.header("Origin").is_some() || req.header("Cookie").is_some() || req.header("Sec-Fetch-Site").is_some() { return feed_reply(403, "forbidden") }
+    if sent_by_browser(req) { return feed_reply(403, "forbidden") }
     let (now_ms, wall_ms) = zoom_clock()
     zoom_reply(SocialDesk.zoom(source, req.header("x-zm-request-timestamp") ?? "", req.header("x-zm-signature") ?? "", req.body_bytes(), now_ms, wall_ms))
 }

@@ -10,6 +10,7 @@ need ffmpeg python3 curl chromium
 need_ffmpeg srt
 need_binary freemixd
 need_binary freemix-cli
+python3 -B tools/e2e/chromium_start.py --place || exit 77
 hls=1.7.5
 curl -sSfL -m 120 -o "$FM_WORK/hls.tgz" "https://registry.npmjs.org/hls.js/-/hls.js-$hls.tgz" || fail "cannot fetch hls.js"
 echo "abcddc768851c45d70afb3edade9b3e5a2307e2d8380232446b0d51073e1a14e  $FM_WORK/hls.tgz" | sha256sum -c - >/dev/null 2>&1 || fail "hls.js is not the release we know"

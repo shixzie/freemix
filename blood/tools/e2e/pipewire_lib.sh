@@ -13,16 +13,8 @@ stop_all() {
 }
 trap stop_all EXIT INT TERM
 
-install_desktop() { # PACKAGES...
-    export DEBIAN_FRONTEND=noninteractive
-    missing=""
-    for p in "$@"; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'ok installed' || missing="$missing $p"; done
-    if [ -n "$missing" ]; then
-        apt-get -o DPkg::Lock::Timeout=180 update -qq >"$FM_WORK/apt.log" 2>&1 || true
-        # shellcheck disable=SC2086
-        apt-get -o DPkg::Lock::Timeout=180 install -y -qq --no-install-recommends $missing >>"$FM_WORK/apt.log" 2>&1 ||
-            { tail -n 5 "$FM_WORK/apt.log" >&2; fail "these packages could not be installed:$missing"; }
-    fi
+install_desktop() { # PACKAGES...: must be here; prints their versions. It installs nothing any more.
+    want_packages "$@"
     echo "VERSIONS$(for p in "$@"; do printf ' %s %s,' "$p" "$(dpkg-query -W -f='${Version}' "$p")"; done) $(ffmpeg -version | head -1 | cut -d' ' -f1-3)"
 }
 

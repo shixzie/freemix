@@ -940,6 +940,7 @@ pub fn serve_options_for(options: DaemonRuntimeOptions) -> http.ServerConfig {
     http.ServerConfig {
         addr: options.bind_addr
         port: options.port
+        max_conns: PLAIN_SOCKETS
         tick_ms: Option.Some(DEFAULT_TICK_MS)
         drain_ms: DEFAULT_DRAIN_MS
     }

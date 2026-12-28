@@ -73,9 +73,9 @@ priv fn kf_store_selection(mut s: KeyframesState, form: KeyframesForm) {
         return
     }
     match (try s.edit.motion(s.target, form.leaving)) {
-        .Ok(motion) => s.library.pending = .Some(.Add(KfNamedMotion { name, motion: move motion }))
+        .Ok(motion) => s.library.pending = .Some(.Add(KfNamedMotion { name, motion: motion.clone() }))
         .Err(.Missing) => s.edit.note = "Choose keys on one layer or element. / Elige claves de una sola capa o elemento."
-        .Err(e) => s.edit.note = e.text()
+        .Err(e) => s.edit.note = e.text().clone()
     }
 }
 

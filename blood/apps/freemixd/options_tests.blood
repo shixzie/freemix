@@ -397,6 +397,7 @@ test "runtime: serve options and bounded tick stop helper" {
     let serve_options = serve_options_for(opts)
     assert serve_options.addr == http.LOOPBACK
     assert serve_options.drain_ms == DEFAULT_DRAIN_MS
+    assert serve_options.max_conns == 512
     match serve_options.tick_ms {
         .Some(value) => assert value == DEFAULT_TICK_MS,
         .None => assert false,

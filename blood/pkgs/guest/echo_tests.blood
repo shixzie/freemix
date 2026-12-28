@@ -1,0 +1,17 @@
+namespace freemix.guest
+
+// The echo figure of a guest's browser: it warns, and it keeps nobody out.
+
+test "guest echo: a weak figure warns and does not keep a guest from being admitted" {
+    let ready = LobbyPreflight { camera: .Ready, microphone: .Ready, speaker: .Ready, signal: LatencyEchoHealth.new(.Some(80), .None)? }
+    assert ready.is_ready()
+    for db in [0.0f32, 5.0, 19.9, 60.0] {
+        ready.signal = LatencyEchoHealth.new(.Some(80), .Some(db))?
+        assert ready.is_ready()
+    }
+    ready.signal = LatencyEchoHealth.new(.Some(80), .Some(0.0))?
+    assert ready.signal.echo_severity() == .Unhealthy
+    // A slow line still does.
+    ready.signal = LatencyEchoHealth.new(.Some(301), .Some(60.0))?
+    assert !ready.is_ready()
+}
