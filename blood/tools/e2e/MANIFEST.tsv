@@ -131,6 +131,7 @@ wall_load.sh	freemixd,freemix-cli	-	600	SW-011	performance	check	quiet
 vertical_daemon.sh	freemixd,freemix-cli	-	60	SW-015	switcher	check	-
 vertical_daemon.sh	freemixd,freemix-cli	-	240	SW-014,SW-015	switcher	check	-
 precompose_daemon.sh	freemixd,freemix-cli	-	60	SW-018	switcher	check	-
+layer_curve_daemon.sh	freemixd,freemix-cli	-	900	GX-011	titles	check	-
 modulation_daemon.sh	freemixd,freemix-cli	-	120	VJ-004,VJ-006	switcher	check	-
 grade_daemon.sh	freemixd,freemix-cli	python3-pyopencolorio	90	SW-019	color	check	-
 auto_key_daemon.sh	freemixd,freemix-cli	-	60	SW-008	keying	check	-
