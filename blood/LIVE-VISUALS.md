@@ -276,18 +276,27 @@ port they send from, name them in the row:
   highest sACN priority counts, and at the same priority the desk that is
   named first. Art-Net has no priority, so the order of the names alone
   decides. sACN priority for single channels (start code DD) is ignored,
-  and the daemon's standard error says so once.
+  and the daemon's standard error says so once. A channel that a desk marks
+  as not its own still counts with the level that the desk sends there.
   For two desks that work at the same time, use two universes. FreeMix
   handles four desks for each universe and two sources (sACN senders or
   Art-Net physical ports) for each desk.
-- **A takeover moves nothing.** The next desk is live after 2.5 s without
-  a packet, or at once when an sACN desk ends its stream. A control acts
-  when it is moved. The better desk is live again as soon as it sends.
+- **A takeover moves no fader, mute or shortcut.** The next desk is live
+  when the first one is lost (sACN 2.5 s, Art-Net 10 s without a packet),
+  or at once when an sACN desk ends its stream. A control acts when it is
+  moved. The better desk is live again as soon as it sends.
+- **The blackout channel is the exception.** It always follows the desk
+  that is live. If the first desk holds the blackout and fails, a backup
+  whose channel is low brings the picture back, and one whose channel is
+  high makes it dark. **Let the backup desk track the blackout of the
+  first one.**
 - **`multicast`** also joins the sACN group of the universe, on the
   interface of `bind` only. **`polls`** is the broadcast address of the
   lighting network. Art-Net desks named in the port's `peers` get an answer
   when they ask who is there, with their own universes and nothing about
-  the show.
+  the show. Levels are not heard there: set an Art-Net desk to send them
+  to the address of `bind` (unicast). The daemon's standard error names a
+  desk that broadcasts them.
 - A synchronization address is ignored and the levels are used at once.
   sACN preview data is refused.
 - `freemix-cli remote ... stats` shows for each universe which desk is live, by

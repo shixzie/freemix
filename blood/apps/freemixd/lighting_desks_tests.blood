@@ -114,23 +114,24 @@ test "lighting desks: a backup desk at other levels moves nothing until it moves
         let plan = lighting_plan(doc, rend_project()?, [], .None)?
         // The first desk of each universe: 127.0.0.2 for sACN, 127.0.0.3 for Art-Net.
         let first = dk_at(if art { 3 } else { 2 }, 40_001)
+        // When the first desk has been silent for too long.
+        let lost = 1_000 + (if art { freemix.network.ART_SOURCE_LOSS_MS } else { freemix.network.DMX_SOURCE_LOSS_MS })
         let backup = dk_at(if art { 2 } else { 3 }, 40_001)
         provide { std.sys.Stdio.Capture, LightingQueue.Live } {
             assert lighting_datagram(mut plan.ports[port], first, dk_levels(art, 1, 1, [200, 200, 0, 0])?, 1_000)
             let _ = lighting_controls(mut plan.ports, 1_000)
             assert lighting_datagram(mut plan.ports[port], backup, dk_levels(art, 2, 1, [10, 20, 255, 255])?, 1_001)
             let _ = lighting_controls(mut plan.ports, 1_050)
-            assert lighting_datagram(mut plan.ports[port], backup, dk_levels(art, 2, 2, [10, 20, 255, 255])?, 3_000)
-            // The first desk is silent for 2.5 s.
-            let _ = lighting_controls(mut plan.ports, 3_499)
+            assert lighting_datagram(mut plan.ports[port], backup, dk_levels(art, 2, 2, [10, 20, 255, 255])?, lost - 500)
+            let _ = lighting_controls(mut plan.ports, lost - 1)
             assert plan.ports[port].desks[row].receiver.live() == .Some(0)
-            let _ = lighting_controls(mut plan.ports, 3_500)
+            let _ = lighting_controls(mut plan.ports, lost)
             assert plan.ports[port].desks[row].receiver.live() == .Some(1) && LightingQueue.looks(1).is_none()
-            assert lighting_datagram(mut plan.ports[port], backup, dk_levels(art, 2, 3, [10, 21, 255, 255])?, 3_510)
-            let _ = lighting_controls(mut plan.ports, 3_550)
-            assert LightingQueue.exchange(3_551, 1, .None, false) is .Some(item) && item.order.command is .Gain { target: .Aux(1), .. }
+            assert lighting_datagram(mut plan.ports[port], backup, dk_levels(art, 2, 3, [10, 21, 255, 255])?, lost + 10)
+            let _ = lighting_controls(mut plan.ports, lost + 50)
+            assert LightingQueue.exchange(lost + 51, 1, .None, false) is .Some(item) && item.order.command is .Gain { target: .Aux(1), .. }
             LightingQueue.answer(1, .Some(2))
-            assert LightingQueue.exchange(3_552, 2, .None, false).is_none()
+            assert LightingQueue.exchange(lost + 52, 2, .None, false).is_none()
         }
     }
 }
@@ -139,6 +140,47 @@ priv fn dk_levels(art: bool, cid: u8, sequence: u8, slots: [u8]) -> Vec<u8> fail
     if !art { return dk_sacn(42, cid, sequence, 100, slots)? }
     let packet = freemix.network.ArtDmx { sequence, physical: 0, levels: freemix.network.DmxLevels { universe: 21, slots: slots.to_vec() } }
     packet.encode()?
+}
+
+test "lighting desks: the blackout gate follows the live desk at once, so a backup that stands differently moves it" {
+    for held in [true, false] {
+        let plan = lighting_plan(dk_file()?, rend_project()?, [], .None)?
+        let first: u8 = if held { 255 } else { 0 }
+        let backup: u8 = if held { 0 } else { 255 }
+        provide { std.sys.Stdio.Capture, LightingQueue.Off } {
+            assert lighting_datagram(mut plan.ports[0], dk_at(2, 40_001), dk_sacn(42, 1, 1, 100, [first, 9])?, 1_000)
+            assert lighting_datagram(mut plan.ports[0], dk_at(3, 40_001), dk_sacn(42, 2, 1, 100, [backup, 9])?, 1_000)
+            assert lighting_controls(mut plan.ports, 1_000) == held
+            assert lighting_datagram(mut plan.ports[0], dk_at(3, 40_001), dk_sacn(42, 2, 2, 100, [backup, 9])?, 3_000)
+            assert lighting_controls(mut plan.ports, 3_499) == held
+            // The first desk is gone, and with it the blackout that it held or did not hold.
+            assert lighting_controls(mut plan.ports, 3_500) != held
+            assert lighting_datagram(mut plan.ports[0], dk_at(2, 40_001), dk_sacn(42, 1, 2, 100, [first, 9])?, 3_600)
+            assert lighting_controls(mut plan.ports, 3_600) == held
+        }
+    }
+}
+
+test "lighting desks: a granted desk that broadcasts its levels is no stranger, and is told once how to send them" {
+    let plan = lighting_plan(dk_file()?, rend_project()?, [], .None)?
+    let poll: Vec<u8> = [65, 114, 116, 45, 78, 101, 116, 0, 0, 0x20, 0, 14, 0, 0]
+    provide { std.sys.Stdio.Capture, LightingQueue.Off } {
+        for n in 0..3u64 {
+            let at = 1_000 + n * 6_000
+            for i in 0..100u64 { lighting_called(mut plan.ports[1], dk_at(3, 6_454), dk_levels(true, 1, (1 + i).to_u8(), [0, 99])?, at) }
+            lighting_called(mut plan.ports[1], dk_at(3, 6_454), poll, at)
+            let _ = lighting_controls(mut plan.ports, at)
+        }
+        assert plan.ports[1].refused + plan.ports[1].count.strangers == 0 && plan.ports[1].count.unusable == 0
+        assert plan.ports[1].desks[1].receiver.live().is_none() && plan.ports[1].callers.len() == 1
+        // Somebody else, whatever they send, and a desk of the list that sends rubbish.
+        lighting_called(mut plan.ports[1], dk_at(9, 6_454), poll, 13_001)
+        lighting_called(mut plan.ports[1], dk_at(9, 6_454), dk_levels(true, 1, 1, [0, 99])?, 13_001)
+        lighting_called(mut plan.ports[1], dk_at(3, 6_454), [1, 2, 3], 13_001)
+        assert plan.ports[1].count.strangers == 2 && plan.ports[1].count.unusable == 1
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        assert text == "freemixd: lighting port 127.0.0.1:6454: 127.0.0.3 broadcasts its levels, which are not used, set it to send them to 127.0.0.1:6454\n"
+    }
 }
 
 test "lighting desks: priorities for single channels are dropped, told once, and keep no silent desk alive" {

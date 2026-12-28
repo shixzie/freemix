@@ -88,6 +88,9 @@ priv struct LightingPort {
     /// The first desk that sent priorities for single channels, and whether it was told.
     channel_priority: Option<std.sys.Ipv4Addr> = .None
     channel_priority_told: bool = false
+    /// The first desk that broadcast its levels, and whether it was told.
+    broadcaster: Option<std.sys.Ipv4Addr> = .None
+    broadcaster_told: bool = false
     /// All since the start that `count` no longer holds.
     refused: u64 = 0
     cuts: u64 = 0

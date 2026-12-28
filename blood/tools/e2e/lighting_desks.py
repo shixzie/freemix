@@ -255,13 +255,17 @@ def run():
                 assert log.read_text().count("priorities for single channels") == 1
                 print("PASS the package sacn %s takes over by multicast, moves one control and ends, and its priorities for single channels are ignored" % PACKAGE)
 
+            aux = levels(cli)[5]
             ask = b"Art-Net\0\0\x20\0\x0e\0\0"
             for address in (MAIN, BACKUP, STRANGER):
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                     s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
                     s.bind((address, 0))
-                    for _ in range(20):
+                    for n in range(20):
                         s.sendto(ask, ("127.255.255.255", poll_port))
+                        if address == MAIN:
+                            # Levels too, as an old desk does. They are not used, and it is no stranger.
+                            s.sendto(art(20, 1 + n, bytes([1 + n, 0])), ("127.255.255.255", poll_port))
             replies = {address: [] for address in ears}
             until = time.monotonic() + 3
             while time.monotonic() < until:
@@ -276,6 +280,9 @@ def run():
             port = (raw[18] & 127) << 8 | (raw[19] & 15) << 4 | raw[190] & 15
             assert (socket.inet_ntoa(raw[10:14]), port, raw[173], raw[174] >> 7) == (LOCAL, 19, 1, 1), raw.hex()
             assert b"show" not in raw.lower() and raw[26:34] == b"FreeMix\0", raw.hex()
+            assert stats()[("lighting.packets_refused", "2")] == 40 and levels(cli)[5] == aux, (stats(), aux, levels(cli)[5])
+            assert log.read_text().count("broadcasts its levels") == 1
+            print("PASS a granted desk that broadcasts its levels is told so once and is not counted as a stranger; the levels are not used")
             print("PASS twenty polls of a granted desk at once are answered once a second at most, with its universe, and nobody else gets any")
 
             def ride(seconds):

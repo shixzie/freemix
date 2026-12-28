@@ -141,6 +141,22 @@ priv fn lighting_datagram(mut port: LightingPort, from: std.sys.SocketAddr, byte
     false
 }
 
+/// What came to the broadcast address. Only a poll is of use there: levels go to one address each (Art-Net 4, ArtDmx).
+priv fn lighting_called(mut port: LightingPort, from: std.sys.SocketAddr, bytes: [u8], now_ms: u64) {
+    if lighting_stranger(port, from, .None) {
+        port.count.strangers += 1
+        return
+    }
+    if lighting_asked(mut port, from, bytes, now_ms) || port.protocol.is_other(bytes) { return }
+    let read = (try port.protocol.parse(bytes)).ok()
+    if read.is_none() {
+        port.count.unusable += 1
+        return
+    }
+    let .V4 { ip, .. } = from else { return }
+    if port.broadcaster.is_none() { port.broadcaster = .Some(ip) }
+}
+
 /// A poll of a desk that `polls` and `peers` name. The answer waits for `lighting_answer`.
 priv fn lighting_asked(mut port: LightingPort, from: std.sys.SocketAddr, bytes: [u8], now_ms: u64) -> bool {
     if port.polls.is_none() { return false }
@@ -212,7 +228,7 @@ priv fn lighting_round(mut port: LightingPort, intake: LightingIntake, now_ms: u
             .Ok(from) => {
                 if !intake.polls {
                     let _ = lighting_datagram(mut port, from.addr, buffer.view_of(), now_ms, intake.desk)
-                } else if !lighting_asked(mut port, from.addr, buffer.view_of(), now_ms) { port.count.strangers += 1 }
+                } else { lighting_called(mut port, from.addr, buffer.view_of(), now_ms) }
             }
             .Err(e) => {
                 if e.kind is .WouldBlock { break }
@@ -253,6 +269,11 @@ priv fn lighting_desk_name(desk: LightingDesk, peer: std.sys.SocketAddr, rank: u
     peer.text()
 }
 
+priv fn lighting_seconds(ms: u64) -> str {
+    let tenths = (ms % 1_000) / 100
+    if tenths == 0 { "${ms / 1_000} s" } else { "${ms / 1_000}.${tenths} s" }
+}
+
 /// Tells who is live and who takes over, at most one change a second for each universe.
 priv fn lighting_watch(mut desk: LightingDesk, peer: std.sys.SocketAddr, now_ms: u64) needs { std.sys.Stdio } {
     let live = desk.receiver.live()
@@ -267,7 +288,7 @@ priv fn lighting_watch(mut desk: LightingDesk, peer: std.sys.SocketAddr, now_ms:
     let why = match desk.receiver.handover() {
         .First => "the other one had left",
         .Ended => "stream ended",
-        .Silent => "silent for 2.5 s",
+        .Silent => "silent for ${lighting_seconds(desk.receiver.loss_ms())}",
         .Outranked { priority, over } => "priority ${priority} over ${over}",
         .Rank => "named first",
     }
@@ -285,12 +306,16 @@ priv fn lighting_watch(mut desk: LightingDesk, peer: std.sys.SocketAddr, now_ms:
     desk.shown = LightingShown { live, rival, at_ms: .Some(now_ms) }
 }
 
-/// Tells of packets that were thrown away, at most once in ten seconds for each port, and of priorities for single
-/// channels once in all.
+/// Tells of packets that were thrown away, at most once in ten seconds for each port. Two habits of a desk that
+/// are no fault are told once in all.
 priv fn lighting_tally(mut port: LightingPort, now_ms: u64) needs { std.sys.Stdio } {
     if !port.channel_priority_told && port.channel_priority is .Some(desk) {
         port.channel_priority_told = true
         std.sys.Stdio.eprintln("freemixd: lighting port ${port.bind.text()}: ${desk.text()} sends priorities for single channels (start code DD), which are ignored, the priority of its universe counts")
+    }
+    if !port.broadcaster_told && port.broadcaster is .Some(desk) {
+        port.broadcaster_told = true
+        std.sys.Stdio.eprintln("freemixd: lighting port ${port.bind.text()}: ${desk.text()} broadcasts its levels, which are not used, set it to send them to ${port.bind.text()}")
     }
     let .Some(since) = port.count.since_ms else {
         port.count.since_ms = .Some(now_ms)
