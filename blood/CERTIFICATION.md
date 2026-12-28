@@ -365,7 +365,10 @@ On the M5 the cold frame took 15.05 ms through the helper and 1.20 ms
 on CPU. Warm medians were 11.82 and 1.17 ms; p95 was 12.52 and 1.25 ms.
 All 31 comparisons matched. The CPU cost falls below the 4 ms threshold
 for offload. Keep this two-layer scene on CPU. These measurements cover
-one serial scene and exclude concurrent show work.
+one serial scene and exclude concurrent show work. They were taken while
+the helper still received the inset as a picture of the whole canvas. It
+receives it at half that width and height, a quarter of the bytes, so the
+helper's times must be measured again before they are quoted.
 
 On macOS the two processes copy pixels through pipes. On Linux they share
 a sealed input region and a separate output region. `gpu_helper.sh` uses
@@ -874,7 +877,7 @@ pictures. A second queue received the software return throughout.
 6. *Echo.* Without earphones, at normal volume, in a quiet room. Record Program and the other guest's return.
 7. *Round trip.* Phone A claps next to a recorder; guest B's phone lies next to a loudspeaker of the studio return. Measure the clap and its return on one recording, ten times.
 8. Take a phone call, put the browser in the background, lock the phone, change from Wi-Fi to mobile data. After each the page must recover or say what to do.
-9. Lobby and chat: private and group messages, `$R guest say all "TEXT"`, remove a guest. The removed one cannot come back with the same link.
+9. Lobby and chat: private and group messages, `$R guest say all "TEXT"`, remove a guest. The removed one cannot come back with the same link. With a delay of 500 ms on Master, remove a guest who is speaking: they are heard for half a second more. Without a delay they are silent at once.
 10. Eight phones at once for 30 minutes. Write down heat, battery and stops.
 11. A telephone: `--sip-listen 192.0.2.10:5060 --sip-allow 192.0.2.0/24`, then `$R sip list`, `$R sip answer CALL 5`. Use a desk phone of a known maker. The call is encrypted only with `--sip-tls PORT` and a phone that asks for it; `--sip-encrypted` refuses all others. With `--sip-video` also a video phone: its picture in its seat, Program on its screen, and no torn picture when the phone turns or changes its size.
 
@@ -1129,10 +1132,12 @@ Row: IN-028.
 **USB control on Linux.** Grant capture and PTZ separately. For example,
 `--native-media --allow-capture 1 --ptz-uvc 1=/dev/video2` requires
 input 1 to match the UVC bus and camera identity (`v4l2:BUS#CARD` or
-bridge `BUS/0`). Use the actual node for the rig. The daemon asks
-each control for the volatile flag, which the kernel's uvcvideo driver
-does not set in the versions read, so a real camera is likely to be refused;
-write down the reason that it gives. Confirm that another
+bridge `BUS/0`). Use the actual node for the rig. The daemon accepts
+the control flags that the kernel's uvcvideo driver sets in the versions
+read; no real camera was tried. If yours is refused, write down the
+reason that it gives. Do not move the camera by its remote or its own
+tracking: a camera that only repeats its last order swings back at the
+next small move. Confirm that another
 node, a different bus and a missing capture grant are refused. Check
 reported absolute ranges, steps and readback for each supported axis.
 Measure travel after Stop even if the application reports completion.
@@ -1280,15 +1285,14 @@ Rows: AU-001, AU-008, RC-002.
 6. Measure the time from mouth to ear for each path, ten times.
 7. A camera with a talkback connector: there is no support for hardware talkback connectors. Do not claim it.
 
-**Pass.** Nothing of any talkback or cue is on Program. Nobody hears themself. For `/listen` the design note expects 140 to 180 ms and names 250 ms as the limit; the others have none. A talk page that posts its microphone in pieces of 60 ms waits longer, so that speech does not break up; Studio posts 20 ms and does not. **Script.** As above, virtual.
+**Pass.** Nothing of any talkback or cue is on Program. Nobody hears themself. For `/listen` the design note expects 140 to 180 ms and names 250 ms as the limit; the others have none. A client that posts its microphone in pieces of 40 or 60 ms waits longer, so that speech does not break up; Studio posts 20 ms and does not. **Script.** As above, virtual.
 
-Longer wait with pieces of 60 ms, at most, calculated in simulated time and not measured. "Apart" is a microphone whose clock is up to 500 ppm off the show's. With equal clocks a part of it goes back by a frame a minute.
+Longer wait than with pieces of 20 ms, at most, once the queue is at rest, calculated in simulated time and not measured. The microphone's clock is up to 500 ppm off the show's.
 
 | Show rate | 60 | 59.94 | 50 | 30 | 29.97 | 25 | 24 |
 |---|---|---|---|---|---|---|---|
-| Clocks apart, ms | 16.8 | 16.8 | 22.2 | 19.9 | 19.0 | 24.5 | 21.0 |
-| Equal clocks, ms | 16.8 | 16.8 | 10.1 | 16.7 | 16.8 | 10.1 | 11.9 |
-| Equal clocks after six hours, ms | 10.0 | 11.1 | 10.0 | 10.0 | 12.0 | 10.0 | 11.8 |
+| Pieces of 40 ms, ms | 7.7 | 6.1 | 16.2 | 10.4 | 7.8 | 27.5 | 9.5 |
+| Pieces of 60 ms, ms | 17.7 | 16.3 | 26.2 | 20.4 | 19.0 | 27.5 | 21.0 |
 
 ## 5.4 System sound and virtual devices on Linux
 
@@ -1315,7 +1319,7 @@ Rows: OR-011, SW-004, SW-012.
 1. `$R display inventory`. Names, modes and HDR state agree with the system.
 2. `$R display set 1 display=id:ID,source=program,mode=1920x1080@60,scaling=fit,hdr=auto`, then `fill`, `stretch`, `1:1`.
 3. Both displays show different sources for an hour. No desktop, bar or cursor is seen; move the mouse over them.
-4. With an output's window in front, press Escape. In the code this stops the whole daemon, with its streams and recordings, so do it on a test show. Write down what happens, and start the show again for the next step.
+4. With an output's window in front, press Escape. In the code this stops the whole daemon on macOS, with its streams and recordings, and does nothing on Linux, so do it on a test show. Write down what happens, and start the show again for the next step.
 5. Pull each cable; switch the display off; change the order; let the computer sleep and wake.
 6. The projector with another resolution.
 7. Send a display a flash and a beep; measure the time between them.
@@ -1445,9 +1449,10 @@ Row: RC-009.
 2. Build the same show in vMix. Fetch the state document of both; compare field by field.
 3. Send the same 50 common functions to both, one after another; compare the state after each.
 4. Use Companion, a vMix controller app and one of your own scripts for a ten-minute show.
-5. `--vmix-tcp-role viewer`: switching must be refused.
+5. Pull `SetFader` to 128 with a controller, finish the T-bar on `/room`, and go on to 255. In FreeMix Program must stay on the new picture. Do the same in vMix, finishing the T-bar there by hand, and write down what it does: FreeMix differs here on purpose, and vMix's own behaviour was never tried.
+6. `--vmix-tcp-role viewer`: switching must be refused.
 
-**Pass.** The same command gives the same visible effect, or FreeMix refuses with a reason. FreeMix has 8 overlays, vMix 16. **Script.** The four above.
+**Pass.** The same command gives the same visible effect, or FreeMix refuses with a reason. FreeMix has 8 overlays, vMix 16. `SetFader` after somebody else has finished or cancelled the T-bar is the one intended difference (step 5; README, "vMix controllers: where `SetFader` differs from vMix"). **Script.** The four above.
 
 ## 8.2 OMT with vMix and OBS
 
@@ -1820,7 +1825,7 @@ Where a limit names something that is still engineering work, the row cannot pas
 | IN-025 | Virtual inputs/aliases | exercised | 3.1 | S: 0 effects of a change in one alias on the other, for each of the five properties |
 | IN-026 | Input lifecycle | exercised | 1.1 page 39, 3.1, 12.3 | S: each of the 11 actions done and undone once on air; 0 pictures of another source |
 | IN-027 | Per-input triggers | exercised | 1.1 page 24 | S: each of the 12 triggers fires exactly once, within 1 frame of its moment |
-| IN-028 | PTZ cameras | adapter | 3.5; Studio includes mouse, arrow and Mac controller nudges and Preview positions. Verify the native controller, physical recall and stops. USB control on Linux exists behind a grant, but its check asks for a flag that the kernel's uvcvideo driver does not set in the versions read, so a real camera is likely to be refused; none was tried. | P: stops within 200 ms of the stop request; preset within 0.5 degrees in 10 of 10; `unknown` after a lost answer |
+| IN-028 | PTZ cameras | adapter | 3.5; Studio includes mouse, arrow and Mac controller nudges and Preview positions. Verify the native controller, physical recall and stops. USB control on Linux exists behind a grant; no real camera was tried. | P: stops within 200 ms of the stop request; preset within 0.5 degrees in 10 of 10; `unknown` after a lost answer |
 | IN-029 | Open meeting guests | adapter | 2.4, 7.1 | S: each way of joining, 5 of 5; P: back within 15 s after a change of network |
 | IN-030 | Archived-format inputs | exercised | needs no sitting: engineering work left (only the first picture of a Flash movie is imported; never run on Windows) | S: 0 silent losses: every part left out is in the report |
 | SW-001 | Main preview/program switcher | exercised | 1.3, 4 | S: every cut on one frame, 100 of 100; four surfaces show the same state within 200 ms |
@@ -1906,10 +1911,9 @@ Where a limit names something that is still engineering work, the row cannot pas
 
 An earlier version of this document listed 28 places where `gap` in `roadmap.toml` was behind the tree. The ledger was rewritten on 24 December (`40ec0db4`, `fb48288b`), and the words quoted there are gone from it. The last two, in GX-006 and RC-014, were corrected on 28 December 2026.
 
-Four more, not in `roadmap.toml`:
+Three more, not in `roadmap.toml`:
 
-- Sitting 4, step 7, asks for a T-bar on a controller, and its list of things to bring names a MIDI T-bar. No control surface can move the T-bar: a fader drives a strip, a bus, Master, an aux bus or a strip group (`SurfaceFader` in `blood/pkgs/automation/surface_config.blood`). Until that exists, do the step with the T-bar on Studio's page Secondary Mixes.
-- That page moves the T-bars of mixes 2 to 16 only. The main mix has one through vMix clients and the remote CLI: `$R mix tbar-start 1 fade`, then `tbar-position 1 5000`, and `tbar-commit 1` or `tbar-cancel 1`.
+- Studio's page Secondary Mixes moves the T-bars of mixes 2 to 16 only. The main mix has one through a fader of a control surface (README, `tbar.EFFECT`), the page `/room`, vMix clients, agents and the remote CLI: `$R mix tbar-start 1 fade`, then `tbar-position 1 5000`, and `tbar-commit 1` or `tbar-cancel 1`. No physical fader was tried for it.
 - `adapter_daemon.sh` proves that the AJA and Bluefish444 programs only shake hands and refuse with the word `driver`; the release leaves both out.
 - `blood/tools/package/macos/layout.tsv` lists the other files besides the three that `studio-bundle` writes. `package.py app` adds them (step 2 of 1.9). Verify the signed AV worker can load the required libraries under the hardened runtime. The bundle does not include FFmpeg or grant a library validation exception.
 
