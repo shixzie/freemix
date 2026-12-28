@@ -2,8 +2,8 @@ namespace freemix.server
 
 priv layer TestWall: ShowHost {
     fn request(caller: freemix.ingress.CallerContext, request: freemix.protocol.MultiviewRequest)
-        -> Option<MultiviewAnswer> {
-        .Some(MultiviewAnswer {
+        -> MultiviewOutcome {
+        .Ready(MultiviewAnswer {
             revision: 11,
             response: freemix.protocol.MultiviewResponse {
                 request_id: request.request_id.clone(), protocol: request.protocol, slots: [],

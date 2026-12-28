@@ -1,0 +1,7 @@
+namespace freemix.gateway
+
+/// For a change without an answer in time, which may still be carried out. `problem(503)` would ask for a repeat.
+priv fn unsure(es: bool, back: str) -> http.Response {
+    let msg = tr(es, "The show did not confirm this. Look before you repeat it.", "La producción no lo confirmó. Mira antes de repetirlo.")
+    document(503, es, msg, "", "<main class='narrow'><b>FreeMix / 503</b><div role='alert'><h1>${msg}</h1></div><a href='${esc(url(back, es, false))}'>${title(back, es)}</a></main>")
+}

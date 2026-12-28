@@ -1,0 +1,44 @@
+namespace freemix.gateway
+
+test "web room: a cut that was held for the disk goes on air only with the Preview it was pressed for" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.web_access.WebAccess.Off,
+        freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { RmSlow } { provide { freemix.api.ControlApiLive } { provide { freemix.api.ControlApi.Http.App } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "boss"), COOKIE)
+            let key = rm_key(page_text(server, "/room", jar))
+            let other = extract(authenticate(server, "switch"), COOKIE)
+            let pass = rm_key(page_text(server, "/room", other))
+            let .Some(before) = rm_state(server, jar) else { assert false; return }
+            let tile = before.view.inputs[3].id
+            assert before.view.preview != tile && before.view.program != tile
+            RmDisk.slow(true)
+            // Somebody else's Preview is not in the show yet when the cut is pressed.
+            assert rm_do(server, other, pass, 1, "op=preview&input=${tile}").1.wait
+            assert rm_do(server, jar, key, 2, "op=cut").1.wait && RmDisk.held() == 1
+            RmDisk.land()
+            assert rm_do(server, jar, key, 2, "op=cut&held=1").1.wait && RmDisk.held() == 1
+            RmDisk.land()
+            let (_, told) = rm_do(server, jar, key, 2, "op=cut&held=1")
+            assert !told.ok && !told.wait && told.why == room_moved().why
+            assert told.state is .Some(after) && after.view.program == before.view.program && after.view.preview == tile
+            // Behind something that leaves Preview alone it goes on air as before.
+            assert rm_do(server, other, pass, 3, "op=black&ms=100").1.wait
+            assert rm_do(server, jar, key, 4, "op=cut").1.wait
+            RmDisk.land()
+            assert rm_do(server, jar, key, 4, "op=cut&held=1").1.wait
+            RmDisk.land()
+            let (_, done) = rm_do(server, jar, key, 4, "op=cut&held=1")
+            assert done.ok && done.state is .Some(shown) && shown.view.program == tile
+            // One that does not wait takes what is there, whoever put it there.
+            RmDisk.slow(false)
+            let next = before.view.inputs[4].id
+            assert rm_do(server, other, pass, 5, "op=preview&input=${next}").1.ok
+            let (_, quick) = rm_do(server, jar, key, 6, "op=cut")
+            assert quick.ok && quick.state is .Some(last) && last.view.program == next
+        } } }
+        } } }
+    }
+}

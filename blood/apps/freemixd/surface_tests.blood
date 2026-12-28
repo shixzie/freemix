@@ -78,7 +78,7 @@ priv fn su_sound() -> std.sync.Mutex<SuSound> { std.sync.Mutex.new(SuSound {}) }
 
 priv fn su_media() -> std.sync.Mutex<MediaState> { std.sync.Mutex.new(new_media()) }
 
-priv layer SuAuthority(core: freemix.control.ControlCore): freemix.ingress.Authority, SurfaceShow, SurfaceReplay, SuStage
+priv layer SuAuthority(core: freemix.control.ControlCore): freemix.ingress.Authority, SurfaceShow, SurfaceReplay, SurfaceCamera, SuStage
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
     let state: std.sync.Mutex<freemix.control.ControlCore> = freemix.control.control_mutex_from(core)
     let media: std.sync.Mutex<MediaState> = su_media()
@@ -109,6 +109,10 @@ priv layer SuAuthority(core: freemix.control.ControlCore): freemix.ingress.Autho
         state.with { core => surface_view(core, media, targets) }
     }
     fn input_names(inputs: [freemix.types.InputId]) -> Vec<Option<str>> { state.with { core => surface_names(core, inputs) } }
+    // A daemon without cameras.
+    fn camera_of(input: u64) -> Option<(u64, Option<freemix.protocol.WireCameraPlace>)> { .None }
+    fn camera_status(caller: freemix.ingress.CallerContext, now_ms: u64) -> Option<freemix.protocol.PtzDeskStatus> { .None }
+    fn camera_order(caller: freemix.ingress.CallerContext, id: str, command: freemix.protocol.PtzCommand, now_ms: u64) -> bool { false }
     // A daemon without a replay worker.
     fn read_replay(events: bool) -> Option<freemix.automation.SurfaceReplayView> { .None }
     fn press_replay(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64) -> bool { false }
