@@ -100,7 +100,9 @@ test "live fields: a stream that turns interlaced later gets a second connection
             ScreenScript.finish(ask, "", 0)
             for _ in 0..3 { Sources.poll(0) }
             let second = ScreenScript.running("ffmpeg")
-            assert second != first && second != ask && chain_of(ScreenScript.args(second)).starts_with("bwdif=mode=send_frame:parity=auto:deint=interlaced,")
+            ScreenScript.say(second, SMALL_LINE)
+            Sources.poll(0)
+            assert second != first && second != ask && (ScreenScript.note(second) ?? "").starts_with("bwdif=mode=send_frame:parity=auto:deint=interlaced,")
             // Nobody else sees it, and the first one goes on.
             assert Sources.list() == [id].to_vec() && ScreenScript.live() == 2
             send_pictures(first, 3, 2)

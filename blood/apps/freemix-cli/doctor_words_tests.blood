@@ -24,3 +24,13 @@ test "install: what a part of FFmpeg is needed for has a Spanish and an Arabic n
         assert count > 40
     }
 }
+
+test "install: an FFmpeg that cannot be told the matrix of a stream late is named, and still good enough" {
+    for (version, word) in [("5.1.6-0+deb12u1", "old"), ("6.1.1-3ubuntu5", "old"), ("n6.0", "old"), ("7.0", "-"), ("7.1.5", "-"), ("9.1", "-"), ("N-118000-gabc", "-"), ("4.4.2", "-")] {
+        let rows: Vec<DoctorRow> = []
+        provide { StandIns(fake_ffmpeg(version, [], 0)) } { doctor_media(mut rows) }
+        assert found(rows, "media.ffmpeg.matrix") == word
+        if version != "4.4.2" { assert rows.all { row => row.state != .Failed } && rows.count({ row => row.state == .Warning }) == (if word == "old" { 1u64 } else { 0 }) }
+        for row in rows { if row.id == "media.ffmpeg.matrix" { assert row.text.starts_with("FFmpeg ${version} shows HD network streams") && row.text.ends_with("; 7.0 or newer does not") } }
+    }
+}

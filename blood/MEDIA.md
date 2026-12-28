@@ -92,6 +92,71 @@ matrix and a known range. FFmpeg expands the input to full-range RGBA.
 The playlist tests cover limited-range linear and full-range sRGB bars
 in FFV1/Matroska and H.264/MP4.
 
+A video file may not say which matrix its color was coded with. FreeMix then
+uses the one of its size, as other players do: BT.709 from 720 lines or 1280
+columns up, BT.601 below. A file marked as PQ, HLG or BT.2020 gets BT.2020. A
+matrix that the file names is always used. Some HD files without a mark were
+coded with BT.601, for example by `ffmpeg` from pictures or a screen, and look
+wrong in every player that follows this rule. To mark such an H.264 file
+without encoding it again:
+`ffmpeg -i in.mp4 -map 0 -c copy -bsf:v h264_metadata=matrix_coefficients=6 out.mp4`.
+
+Network streams follow the same rule. FreeMix learns what a stream is from the
+connection that plays it, so this takes no second connection. It needs FFmpeg
+7.0 or newer, which can read its filters after it has opened the stream.
+Versions 7.1.5 and 9.1 were tried. An older FFmpeg shows HD streams that name
+no matrix in the colors of BT.601; `freemix-cli doctor` says so. The same is
+true, with any FFmpeg, of senders that publish to FreeMix's own RTMP and SRT
+listeners. Have such a sender name its matrix.
+
+An ordinary show works in 8-bit BT.709. A clip or stream that is marked as
+PQ or HLG is converted for it, with the curves that a linear show uses, so it
+looks the same in both. White of 203 cd/m2 becomes 211 of 255 from PQ and 241
+from HLG. Light above 1000 cd/m2 is lost in PQ. Before, HDR was shown without
+conversion, flat and pale; a show that had been corrected by hand for that is
+now too bright and too colorful, and needs its correction taken out. SDR is
+not touched.
+
+How exact this is. Greys, whites and skin are within 2 codes of 255 of what a
+linear show makes, and so are most colors: 95 of 100 colors taken at random
+are within 1.3 codes in PQ and 0.5 in HLG, and 99 of 100 within 4.1 and 2.3.
+Saturated colors at the edge of BT.709 are further off, because FFmpeg looks
+the color up in a table of 64 steps for each of red, green and blue, and the
+curve has a kink there. A saturated green in PQ comes out with 5 codes too
+little red. The worst found among 400,000 was 26 in PQ, a light cyan with too
+much red, and 13 in HLG. Use `--linear-video` where that matters: it has no
+table. The test `hdr match` holds these bounds for 12 colors of each kind,
+through the real FFmpeg and beside a linear show.
+
+The table is made once in each run of the daemon for each kind of HDR (PQ or
+HLG, and each set of primaries). That takes one to two seconds of processor
+time in a process beside the show, and the first input of that kind appears
+so much later. Inputs of the same kind that start meanwhile wait for the same
+table. All of them read `Preparing` until then. On a machine so busy that it
+takes more than 20 seconds they are shown without conversion, as
+`table_failed`.
+
+No table is kept for the next run, so that none has to be trusted that
+FreeMix has not just made and checked. It is a file of 1.5 MB in a folder of
+its own, `freemix-hdr-*` under `TMPDIR`, that only the daemon's user may
+enter. It counts only if FFmpeg ended without a fault and 64 places all over
+it hold what a linear show makes of the same signal. Before each use the
+folder and the file still have to be the same, unchanged; otherwise a new one
+is made. The folder goes when the daemon ends, but not if it is killed.
+
+Studio, the web pages and `freemix-cli remote ... input list` say `HDR,
+converted` beside such an input, or why it is not converted:
+
+| `hdr_reason` | What to do |
+|---|---|
+| `filter_missing` | Install a full FFmpeg. It needs the filters `nullsrc`, `geq`, `movie` and `haldclut` |
+| `table_failed` | Make room in the folder for temporary files (`TMPDIR`, else `/tmp`), or have it at a place where not everybody may rename folders: a folder that all may write to needs the sticky bit, as `/tmp` has. Then reopen the input. A clip in a loop tries again by itself at its next pass |
+| `coding_unsupported` | Convert the file first. ICtCp and BT.2020 with constant luminance are not converted |
+
+These are shown as before and named nowhere: still pictures, BT.2020 without
+an HDR curve, Dolby Vision files that carry no PQ or HLG mark (profile 5), and
+HDR streams on an FFmpeg older than 7.0.
+
 Color is read where the file places it. FreeMix takes the chroma location from
 ffprobe: left for most H.264, HEVC and MPEG-2, center for Motion JPEG, top
 left for many HDR masters. A file that names none is read as left-sited, or as
