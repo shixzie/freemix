@@ -1,0 +1,80 @@
+namespace freemix.control
+
+priv service AssetReads {
+    fn next() -> u64
+    fn seen() -> u64
+}
+
+priv layer AssetReads.Live: AssetReads {
+    let reads: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn next() -> u64 { reads.with { mut n => n += 1; n } }
+    fn seen() -> u64 { reads.with { n => n } }
+}
+
+/// No file descriptor is free for the first `fails` reads of an asset.
+priv layer PoorAssets(fails: u64): freemix.persistence.ProjectPersistence needs { freemix.persistence.ProjectPersistence, AssetReads } {
+    fn load_asset(root: str, hash: str) -> Vec<u8> fails { freemix.persistence.PersistenceError } {
+        if AssetReads.next() <= fails { fail freemix.persistence.PersistenceError.Io { path: hash.clone(), detail: "too many open files" } }
+        freemix.persistence.ProjectPersistence.load_asset(root, hash)?
+    }
+    ..
+}
+
+test "wasm scripts: a module that could not be read once is read again a second later, and its script runs" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, AssetReads.Live } {
+        let first = sw_core()?
+        let source = sw_send(mut first, WASM_CUTTER)?
+        assert sw_do(mut first, .Admin, "set", sw_set(1, source))? == "accepted"
+        provide { PoorAssets(1) } {
+            let open = recover_control_core(sw_config(), SW_ROOT)?
+            assert AssetReads.seen() == 1
+            // Not at hand, but nobody has seen that the file is damaged.
+            assert sw_issue(mut open, 1)? == "script_module_missing" && sw_issue(mut open, 1)? == "script_module_missing"
+            let told = control_submit_at(mut open, pc_caller(.Admin), pc_cmd("early", "early", sw_set(1, source)), 1)?
+            assert told is .Rejected { code: "unavailable", retryable: true, .. } && AssetReads.seen() == 1
+            let _ = sp_tick(mut open, 40)
+            assert AssetReads.seen() == 1
+            assert sw_issue(mut open, 1)? == "" && AssetReads.seen() == 2
+            assert sw_do(mut open, .Admin, "run", .RunScript { script: 1 })? == "accepted"
+            let _ = sp_tick(mut open, 41)
+            assert sw_program(open) == 2 && AssetReads.seen() == 2
+        }
+    }
+}
+
+test "wasm scripts: a module that can never be read is given up after ten reads, and sending it again mends it" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, AssetReads.Live } {
+        let first = sw_core()?
+        assert sw_do(mut first, .Admin, "set", sw_set(1, sw_send(mut first, WASM_CUTTER)?))? == "accepted"
+        provide { PoorAssets(1_000) } {
+            let open = recover_control_core(sw_config(), SW_ROOT)?
+            let at: Vec<u64> = []
+            for second in 1..=600u64 {
+                let _ = tick_control_in_place(mut open, second, second * 1_000)
+                let before = AssetReads.seen()
+                assert sw_issue(mut open, 1)? == "script_module_missing"
+                if AssetReads.seen() > before { at.push(second) }
+            }
+            assert at == [1, 3, 7, 15, 31, 63, 123, 183, 243]
+            assert sw_send(mut open, WASM_CUTTER)?.contains("freemix-wasm") && sw_issue(mut open, 1)? == ""
+        }
+    }
+}
+
+test "wasm scripts: a damaged file that could not be read at first is called damaged once it is read, and then left alone" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, AssetReads.Live } {
+        let first = sw_core()?
+        assert sw_do(mut first, .Admin, "set", sw_set(1, sw_send(mut first, WASM_CUTTER)?))? == "accepted"
+        let file = freemix.persistence.asset_blob_path(SW_ROOT, sw_digest(sw_bytes(WASM_CUTTER)))?
+        std.sys.Fs.write_atomic(file, std.bytes.of_str("not a module").view_of())?
+        provide { PoorAssets(1) } {
+            let open = recover_control_core(sw_config(), SW_ROOT)?
+            assert sw_issue(mut open, 1)? == "script_module_missing"
+            for second in 1..=100u64 {
+                let _ = tick_control_in_place(mut open, second, second * 1_000)
+                assert sw_issue(mut open, 1)? == "script_module_damaged"
+            }
+            assert AssetReads.seen() == 2
+        }
+    }
+}
