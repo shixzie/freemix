@@ -122,7 +122,8 @@ pub fn reduce_command(
             record_overlay_queue(mut show, channel, before.clone())
         } else if (command is .SetMicAutomix { .. } | .SetInputPlugins { .. } | .SetSceneAnimation { .. } |
             .SetTitleAnimation { .. } | .SetVirtualSet { .. } | .EditCues { .. } | .EditMediaList { .. } | .StripDsp { .. } | .BusDsp { .. } | .Intercom { .. } | .Monitor { .. } | .SetAudioPatch { .. } | .SetOutputCeilings { .. } |
-            .SetInputTriggers { .. } | .SetDrawBoard { .. } | .PutTitleDesign { .. } | .OverlayDesk { .. }) && events.len() == old_events {
+            .SetInputTriggers { .. } | .SetDrawBoard { .. } | .PutTitleDesign { .. } | .OverlayDesk { .. } |
+            .SetFadeToBlackCurve { .. } | .SetFadeToBlackOutput { .. } | .SetFadeToBlackOutputDuration { .. }) && events.len() == old_events {
             // It said what was already so: keep the redo entries.
         } else {
             let _ = record_edit(mut show, command.clone(), inverse)
@@ -199,6 +200,7 @@ pub fn apply_switcher(
         .Applied { events: emitted } => {
             step_output_fades(mut show.outputs, command)?
             show.switcher = outcome.state.clone()
+            rejoin_output_fades(mut show)
             for ev in emitted {
                 if !queues.is_empty() { follow_overlay_queue(mut show, queues, ev) }
                 events.push(EngineEvent.Switcher(ev))
@@ -609,7 +611,16 @@ fn apply_command_body(
             )?
             .Ok(.None)
         }
+        .SetFadeToBlackOutput { output, affected } => {
+            apply_fade_output(mut show, output, affected, mut events)?
+            .Ok(.None)
+        }
+        .SetFadeToBlackOutputDuration { output, duration_frames } => {
+            apply_fade_output_duration(mut show, output, duration_frames, mut events)?
+            .Ok(.None)
+        }
         .SetFadeToBlackCurve { curve } => {
+            if freemix.switcher.fade_curve_code(curve) == show.switcher.fade_to_black_curve { return .Ok(.None) }
             apply_switcher(
                 mut show,
                 freemix.switcher.SwitcherCommand.SetFadeToBlackCurve { curve },

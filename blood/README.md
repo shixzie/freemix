@@ -286,7 +286,28 @@ lines. One absolute OSC float, zero or one, controls each lamp.
 }
 ```
 
-The daemon sends changes immediately. Local `osc` destinations may
+A fader of a MIDI controller can be the T-bar of a mix. Its device
+needs `"role":"operator"`, and the row goes into `faders`:
+
+```json
+{"device":"desk","control":"cc.1.7","target":"tbar.wipe"}
+```
+
+`tbar.EFFECT` is the main mix and `tbar.EFFECT.MIX` one of 2 to 16.
+Moving the fader away from the end where it rests starts the
+transition, the other end takes it, and going back cancels it. After a
+take the fader rests at the other end. If somebody else moves or ends
+the transition, the fader lets go and takes hold again only when it
+passes the place where the T-bar stands. Use a fader without a motor:
+nothing is sent to it, and many motor faders then return by themselves.
+
+The last 1/127 of the way counts as the end, on both sides, because many
+faders never send their very last value. After connecting, a fader whose
+first position is within 3/127 of an end counts as having rested there.
+One that is first heard farther in does nothing until it has been at an
+end or passes a T-bar that is held.
+
+The daemon sends lamp changes immediately. Local `osc` destinations may
 choose a `refresh_ms` between 500 and 5000. Use 500 here. The default
 5000 is too long for lamps. Silence for 1500 ms clears that line on
 the next poll. A backed-up queue is discarded until drained. The

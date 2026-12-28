@@ -85,7 +85,7 @@ test "surface profiles: Studio adds a controller, learns a fader and binds it wi
         let _ = spt_serve(mut r)?
         assert surface_page_off(r.page.state, r.page.data, SP_BIND).en.contains("Choose")
         let uses = surface_page_uses(pick, [(4, "Cámara")])
-        assert uses.len() == 13 && surface_use_title(uses[0], [(4, "Cámara")], .Es) == "Fader: Nivel de Cámara"
+        assert uses.len() == 14 && surface_use_title(uses[0], [(4, "Cámara")], .Es) == "Fader: Nivel de Cámara"
         r.page.state.use = .Some(uses[0].clone())
         assert spt_press(mut r, SP_BIND)
         let bind = spt_serve(mut r)?
@@ -205,4 +205,29 @@ test "surface profiles: Studio starts the daemon with this console's file, but n
         std.sys.Fs.write_atomic(path, "{broken")?
         assert studio_surface_file(vars, true).is_none()
     }
+}
+
+test "surface profiles: Studio binds a fader as a T-bar only with operator access, and without touch and motor" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = spt_open(.Operator)?
+        r.status.devices = [freemix.protocol.SurfaceDeskDevice { id: "desk", midi: "X-Touch", role: "audio", connected: true }]
+        r.status.rows = [freemix.protocol.SurfaceDeskRow { device: "desk", kind: "fader", control: "bend.2", target: "strip.4", touch: "note.1.105", motor: true }]
+        r.status.version = "v2"
+        let _ = spt_serve(mut r)?
+        r.page.state.use = .Some(SurfaceUse { kind: "fader", target: "tbar.fade" })
+        assert !spt_press(mut r, SP_BIND) && r.page.state.note.en.contains("Mixer, replay and shortcuts") && r.page.state.note.es.contains("atajos")
+        r.status.devices[0].role = "operator"
+        r.status.version = "v3"
+        let _ = spt_serve(mut r)?
+        r.page.state.typed = "tbar.fly_rotate.2"
+        assert spt_press(mut r, SP_BIND)
+        let sent = spt_serve(mut r)?
+        assert sent.len() == 1
+        assert sent[0].action == .Bind { version: "v3", row: freemix.protocol.SurfaceDeskRow { device: "desk", kind: "fader", control: "bend.2", target: "tbar.fly_rotate.2" } }
+    }
+    let none: Vec<(u64, str)> = []
+    assert surface_target_word("fader", "tbar.fly_rotate.2", none).es == "Palanca de la mezcla 2: Vuelo y giro"
+    for effect in freemix.automation.SURFACE_EFFECTS { assert surface_target_word("fader", "tbar.${effect}", none).en.starts_with("T-bar: ") }
+    // A knob turns without an end, so it is no T-bar.
+    assert !surface_page_uses(SurfacePick { heard: true, kind: "encoder", control: "x" }, none).any({ u => u.target.starts_with("tbar.") })
 }
