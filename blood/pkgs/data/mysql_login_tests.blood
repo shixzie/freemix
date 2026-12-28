@@ -63,21 +63,38 @@ test "mysql login: the grant's word lets both digests out, and TLS needs no word
     assert std.enc.hex_str(sealed.take().view_of()).contains(std.enc.hex_str(proof.view_of()))
 }
 
-/// Answers with whether the word of the grant came along.
-priv layer PlainWordPeers: ProviderPeers {
-    fn query(ask: PeerQuery) -> Vec<u8> fails { ProviderFault } { [if ask.query.plain_login { 1u8 } else { 0u8 }].to_vec() }
+priv struct PlainWordSeen { calls: u64 = 0 }
+
+priv service PlainWordLook { fn calls() -> u64 }
+
+/// Counts the connections and answers with whether the word of the grant came along.
+priv layer PlainWordPeers: ProviderPeers, PlainWordLook {
+    let seen: std.sync.Mutex<PlainWordSeen> = std.sync.Mutex.new(PlainWordSeen {})
+
+    fn query(ask: PeerQuery) -> Vec<u8> fails { ProviderFault } {
+        seen.with { mut s => { s.calls += 1 } }
+        [if ask.query.plain_login { 1u8 } else { 0u8 }].to_vec()
+    }
+    fn calls() -> u64 { seen.with { s => s.calls } }
 }
 
 priv layer PlainWordSecrets: ProviderSecrets {
     fn bearer(id: SecretRefId) -> Option<str> { .Some("relay-Password-1") }
 }
 
-test "mysql login: the word reaches the session from the grant, and is off when the grant leaves it out" {
+test "mysql login: without TLS only the grant's word opens a connection, and it reaches the session" {
     provide { PlainWordPeers, PlainWordSecrets } {
         let secret = SecretRefId.parse("FREEMIXD_FEED_DB")?
         let quiet = ProviderPeer { host: "10.0.0.5", port: 3306, tls: false, private: true }
+        for _ in 0..3 { assert (try peer_ask_for(65_536, .MySql, quiet, "feed", "show", secret, "SELECT 1", 5)) is .Err(.LoginUnsafe) }
+        assert PlainWordLook.calls() == 0
         let told = ProviderPeer { plain_login: true, ..quiet.clone() }
-        assert peer_ask_for(65_536, .MySql, quiet, "feed", "show", secret, "SELECT 1", 5)? == [0u8].to_vec()
         assert peer_ask_for(65_536, .MySql, told, "feed", "show", secret, "SELECT 1", 5)? == [1u8].to_vec()
+        assert PlainWordLook.calls() == 1
+        // TLS needs no word, and PostgreSQL has another way to log in.
+        let sealed = ProviderPeer { tls: true, ..quiet.clone() }
+        assert peer_ask_for(65_536, .MySql, sealed, "feed", "show", secret, "SELECT 1", 5)? == [0u8].to_vec()
+        assert peer_ask_for(65_536, .Postgres, quiet, "feed", "show", secret, "SELECT 1", 5)? == [0u8].to_vec()
+        assert PlainWordLook.calls() == 3
     }
 }

@@ -1,18 +1,23 @@
 namespace freemix.model
 
 test "file names: every type that plays is sound or picture, never both, in any case of letters" {
-    for ending in ["wav", "mp3", "aac", "m4a", "flac", "ogg", "opus", "aiff", "aif", "aifc", "caf", "w64", "au", "wma", "ac3", "eac3", "mka"] {
+    for ending in AUDIO_FILE_ENDINGS {
         for name in ["asset://show/a.${ending}", "a.${std.text.ascii_upper_str(ending)}"] {
             assert is_audio_file_name(name) && !is_video_file_name(name) && !is_image_file_name(name)
             assert is_media_file_name(name) && is_media_list_file_name(name)
         }
     }
-    for ending in ["mp4", "m4v", "mov", "mkv", "mxf", "ts", "m2ts", "mts", "webm", "avi", "nut", "mpg", "mpeg", "flv", "wmv", "asf", "vob", "dv", "3gp"] {
+    for ending in VIDEO_FILE_ENDINGS {
         for name in ["asset://show/a.${ending}", "a.${std.text.ascii_upper_str(ending)}"] {
             assert is_video_file_name(name) && !is_audio_file_name(name) && !is_image_file_name(name)
             assert is_media_file_name(name) && is_media_list_file_name(name)
         }
     }
+}
+
+test "file names: files of other programs are taken as what they are" {
+    for name in ["Mac.aiff", "a.AIF", "a.caf", "a.wma", "a.ac3"] { assert is_audio_file_name(name) && is_media_list_file_name(name) }
+    for name in ["Windows.wmv", "VTS_01_1.VOB", "tape.dv", "phone.3gp"] { assert is_video_file_name(name) && is_media_list_file_name(name) }
 }
 
 test "file names: raw pictures, lists, patterns and other files stay out" {

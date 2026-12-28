@@ -68,7 +68,7 @@ sql("SET GLOBAL log_bin_trust_function_creators=1; CREATE DATABASE showdb CHARAC
 class Relay:
     """Passes bytes on. `mode` says what else it does; recorded flights are what the server said between two client messages."""
     def __init__(self, port, mode=""):
-        self.mode, self.count, self.flights, self.heard = mode, 0, [], b""
+        self.mode, self.count, self.flights = mode, 0, []
         self.s = socket.socket(); self.s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); self.s.bind(("", port)); self.s.listen(16)
         threading.Thread(target=self.run, daemon=True).start()
     def run(self):
@@ -79,7 +79,7 @@ class Relay:
             up = socket.create_connection(("127.0.0.1", DBPORT))
             def back():
                 try:
-                    while got := peer.recv(65536): said.append(got); self.heard += got; flights.append(b""); up.sendall(got)
+                    while got := peer.recv(65536): said.append(got); flights.append(b""); up.sendall(got)
                 except OSError: pass
                 try: up.shutdown(socket.SHUT_RDWR)
                 except OSError: pass
@@ -167,8 +167,8 @@ try:
     passed("refused by name: a wrong password, a login that needs TLS, a missing table, a query over the time limit, a SELECT that writes, too many rows, a server whose TLS offer was removed on the way, and one that asks for a local file")
     if not MARIA: passed("a server that has to see the password gets it over TLS only")
     if strip.count < 1: fail("nobody came to the stripped port")
-    if mute.count < 1 or mute.heard: fail("without TLS and plain_login %d calls sent %r" % (mute.count, mute.heard))
-    passed("without TLS and without plain_login the server hears nothing at all, no user name and no digest")
+    if mute.count: fail("without TLS and plain_login somebody connected %d times" % mute.count)
+    passed("without TLS and without plain_login nobody connects at all")
     # ---- failures on the wire keep the last good row
     for mode, fault in (("stall", "timeout"), ("cut", "unreachable"), ("number", "encoding"), ("long", "too_large")):
         before = mark(); relay.mode = mode; wait("^source relay .*fault=%s" % fault, before, 45)

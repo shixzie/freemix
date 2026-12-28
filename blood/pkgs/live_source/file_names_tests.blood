@@ -3,7 +3,14 @@ namespace freemix.live_source
 // The names that a show may give a file (`freemix.model`) against what this package can read and seek.
 
 /// (ending, FFmpeg's reader, what FFmpeg needs to write one, its options)
-priv const NAMED_SOUNDS: [(str, str, str, str); 10] = [
+priv const NAMED_SOUNDS: [(str, str, str, str); 17] = [
+    ("wav", "wav", "pcm_s16le wav", "-c:a pcm_s16le"),
+    ("mp3", "mp3", "libmp3lame mp3", "-c:a libmp3lame -b:a 320k"),
+    ("aac", "aac", "aac adts", "-c:a aac -b:a 256k"),
+    ("m4a", "mov", "aac ipod", "-c:a aac -b:a 256k"),
+    ("flac", "flac", "flac", "-c:a flac -sample_fmt s16"),
+    ("ogg", "ogg", "libvorbis ogg", "-c:a libvorbis -q:a 8"),
+    ("opus", "ogg", "libopus opus", "-c:a libopus -b:a 256k"),
     ("aiff", "aiff", "pcm_s24be aiff", "-c:a pcm_s24be"),
     ("aif", "aiff", "pcm_s16be aiff", "-c:a pcm_s16be -f aiff"),
     ("aifc", "aiff", "pcm_s16le aiff", "-c:a pcm_s16le -f aiff"),
@@ -16,7 +23,21 @@ priv const NAMED_SOUNDS: [(str, str, str, str); 10] = [
     ("mka", "matroska", "flac matroska", "-c:a flac -f matroska"),
 ]
 
-priv const NAMED_PICTURES: [(str, str, str, str); 5] = [
+priv const NAMED_PICTURES: [(str, str, str, str); 19] = [
+    ("mp4", "mov", "libx264 aac mp4", "-c:v libx264 -g 50 -bf 3 -c:a aac -b:a 192k"),
+    ("m4v", "mov", "libx264 aac ipod", "-c:v libx264 -g 25 -bf 2 -c:a aac -b:a 192k -f ipod"),
+    ("mov", "mov", "libx264 aac mov", "-c:v libx264 -g 25 -bf 2 -c:a aac -b:a 192k -f mov"),
+    ("mkv", "matroska", "libx264 aac matroska", "-c:v libx264 -g 50 -bf 3 -c:a aac -b:a 192k"),
+    ("mxf", "mxf", "mpeg2video pcm_s16le mxf", "-c:v mpeg2video -q:v 2 -bf 2 -c:a pcm_s16le"),
+    ("ts", "mpegts", "libx264 aac mpegts", "-c:v libx264 -g 12 -bf 2 -c:a aac -b:a 192k"),
+    ("m2ts", "mpegts", "libx264 ac3 mpegts", "-c:v libx264 -g 12 -bf 2 -c:a ac3 -ac 2 -b:a 192k -f mpegts -mpegts_m2ts_mode 1"),
+    ("mts", "mpegts", "libx264 ac3 mpegts", "-c:v libx264 -g 12 -bf 2 -c:a ac3 -ac 2 -b:a 192k -f mpegts -mpegts_m2ts_mode 1"),
+    ("webm", "webm", "libvpx-vp9 libopus webm", "-c:v libvpx-vp9 -deadline realtime -cpu-used 8 -g 50 -c:a libopus -b:a 192k"),
+    ("avi", "avi", "mjpeg pcm_s16le avi", "-c:v mjpeg -q:v 2 -pix_fmt yuvj420p -c:a pcm_s16le"),
+    ("nut", "nut", "mpeg4 pcm_s16le nut", "-c:v mpeg4 -q:v 2 -c:a pcm_s16le -f nut"),
+    ("mpg", "mpeg", "mpeg2video mp2 mpeg", "-c:v mpeg2video -q:v 2 -g 5 -c:a mp2 -f mpeg"),
+    ("mpeg", "mpeg", "mpeg2video mp2 mpeg", "-c:v mpeg2video -q:v 2 -g 5 -c:a mp2 -f mpeg"),
+    ("flv", "flv", "flv pcm_s16le flv", "-c:v flv -q:v 2 -g 12 -c:a pcm_s16le -ar 44100"),
     ("wmv", "asf", "wmv2 wmav2 asf", "-c:v wmv2 -q:v 2 -c:a wmav2 -f asf"),
     ("asf", "asf", "wmv2 wmav2 asf", "-c:v wmv2 -q:v 2 -c:a wmav2 -f asf"),
     ("vob", "mpeg", "mpeg2video mp2 vob", "-c:v mpeg2video -q:v 2 -g 5 -c:a mp2 -f vob"),
@@ -24,13 +45,26 @@ priv const NAMED_PICTURES: [(str, str, str, str); 5] = [
     ("3gp", "mov", "libx264 aac 3gp", "-c:v libx264 -preset ultrafast -c:a aac -f 3gp"),
 ]
 
-test "file names: the reader of every added type is one that files may use" {
+/// The endings of the model's list that have no row, or whose reader files may not use.
+priv fn names_without_reader(endings: [str], rows: [(str, str, str, str)]) -> Vec<str> {
     let formats = FILE_FORMATS.split(",")
-    for (ending, reader, _, _) in NAMED_SOUNDS { assert formats.contains(reader) && freemix.model.is_audio_file_name("a.${ending}") }
-    for (ending, reader, _, _) in NAMED_PICTURES { assert formats.contains(reader) && freemix.model.is_video_file_name("a.${ending}") }
+    let out: Vec<str> = []
+    for ending in endings {
+        let read = false
+        for (name, reader, _, _) in rows { if name == ending && formats.contains(reader) { read = true } }
+        if !read { out.push(ending.clone()) }
+    }
+    out
 }
 
-test "file names: every added type plays from its start and from a place inside it" {
+test "file names: every ending that a show may use has a reader for files and a file in the test below" {
+    assert names_without_reader(freemix.model.AUDIO_FILE_ENDINGS, NAMED_SOUNDS).is_empty()
+    assert names_without_reader(freemix.model.VIDEO_FILE_ENDINGS, NAMED_PICTURES).is_empty()
+    // The walk notices an ending that nothing here reads.
+    assert names_without_reader(["wav", "xyz"], NAMED_SOUNDS) == ["xyz"].to_vec()
+}
+
+test "file names: a file of every ending plays, also from a place inside it" {
     provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
         let w = writer()
         if w.encoders.is_empty() { assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None; return }
@@ -42,7 +76,7 @@ test "file names: every added type plays from its start and from a place inside 
             let path = std.path.join(std.test.TempDir.path(dir), "sound.${ending}")
             if !make_sound(path, 48000, options)? { bad.push("${ending} not written"); continue }
             // A coder's own delay and whole packets move the click; PCM and FLAC are exact but for a packet's time.
-            let slack: u64 = if ending is "wma" | "ac3" | "eac3" { 4_096 } else { 48 }
+            let slack: u64 = if ending is "wma" | "ac3" | "eac3" | "mp3" | "aac" | "m4a" | "ogg" | "opus" { 4_096 } else { 48 }
             let all = hear(path)?
             let later = hear(path, 1_000)?
             if !(all.state is .Ended) || !close_to(.Some(all.samples), 96_000, slack) || !close_to(all.click, 9_600, slack) ||

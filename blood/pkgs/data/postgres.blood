@@ -33,7 +33,7 @@ pub struct SqlQuery {
     pub timeout_ms: u64
     pub max_rows: u64
     pub max_bytes: u64
-    /// As in [[ProviderPeer]]. PostgreSQL has no such login.
+    /// As in [[ProviderPeer]], for MySQL only.
     pub plain_login: bool = false
 }
 
