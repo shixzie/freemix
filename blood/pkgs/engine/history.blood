@@ -66,6 +66,8 @@ pub fn command_class(command: EngineCommand) -> EngineCommandClass {
         | .SetLogicalOutputOverlays { .. }
         | .SetLogicalOutputAudio { .. }
         | .SetFadeToBlackCurve { .. }
+        | .SetFadeToBlackOutput { .. }
+        | .SetFadeToBlackOutputDuration { .. }
         | .SetCueList { .. }
         | .EditProductionClock { .. }
         | .SetShortcut { .. }
@@ -465,6 +467,7 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
         .SetFadeToBlackCurve { .. } => .Some(EngineCommand.SetFadeToBlackCurve {
             curve: freemix.switcher.fade_curve_from_code(show.switcher.fade_to_black_curve),
         }),
+        .SetFadeToBlackOutput { .. } | .SetFadeToBlackOutputDuration { .. } => fade_settings_inverse(show, command),
         _ => .None,
     }
 }

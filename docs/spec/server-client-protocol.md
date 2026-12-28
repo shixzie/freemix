@@ -5495,6 +5495,13 @@ implementation). Each part adds its sentence here when it lands.
   (advanced between samples and still accepting work) and
   `encoder.hardware_draining` (stopping), with `encoder.hardware_limit`
   unavailable when the device session limit cannot be measured.
+- A Stinger row of a snapshot or a status sample can have `clip`, only while a
+  preloaded slot is not ready: `Loading` with `frames` read so far and `of`,
+  about how many the file has (0 if that is not known), or `Refused` with
+  `fault`: `Capacity`, `TooLarge`, `NotFound`, `Denied`, `Unsupported`,
+  `Empty`, `Damaged`, `Changed`, `Failed`, or `Offline` with the `reason` of
+  the input's availability. `readiness` stays `Missing` meanwhile, because the
+  fallback for missing media applies. Durable events never carry `clip`.
 - On a running local `pipewire/NAME` video bridge the optional daemon
   report field `device_ports[].device.transport` is `pipewire_shm` for a
   negotiated PipeWire shared memory connection. A `syphon/NAME` bridge
@@ -5562,6 +5569,13 @@ implementation). Each part adds its sentence here when it lands.
   input ID in decimal at capture time (the requested ID for an input
   still), alongside `X-FreeMix-Frame` and `X-FreeMix-Revision`. A
   transition can swap inputs without advancing the revision.
+- HTTP `/api/status` carries `top_input`, the highest input ID that the show
+  ever used, also of an input that was removed or whose creation was undone. A
+  new input takes a higher one, since the show refuses a used ID; 0 comes from
+  a daemon that does not say. An input in `/api/status` and `/api/inputs`
+  carries `look` and `shows` only when it is a virtual one: `look` is its whole
+  look in the form that `InputCommand` `Look` takes, and `shows` is the ID of
+  the input whose source it shows in the end.
 
 - `StillRequest { request_id, name, input?, retry_key? }` asks for a lossless
   PNG of Program, or of `input`, in the folder that the daemon was granted;
@@ -5679,6 +5693,19 @@ implementation). Each part adds its sentence here when it lands.
   often a fault made the page's helper start again, and `last_fault`, the word
   of the last reason (`[a-z_]`, 32 bytes at most), kept after the page plays
   again (IN-013). An operator's own starts do not count.
+- `FadeToBlackSettings { operation }` sets what Fade to Black does, and
+  `FadeToBlackSettingsChanged { settings }` (`fade_to_black_settings_changed`)
+  and `fade_to_black_settings` in every snapshot tell it whole: `excluded_outputs`
+  and `output_durations`, by output ID, and `curve`. The operations are
+  `fade_to_black_output` (`output`, `affected`), `fade_to_black_output_duration`
+  (`output`, `duration_frames` 1 to 3600, or null for the length of each fade) and
+  `fade_to_black_curve` (`Linear`, `EaseInOut` or `Smoothstep`). They are project
+  edits with undo that need `edit_project`, not `transition` as in 2.48; an
+  unknown output is `not_found`. A fade that runs keeps its length and curve.
+  An output left out keeps its picture and its sound, from the next frame; the
+  sound gets there within that frame, without a step. The sound of every other
+  output fades with Program. Its picture does so while it shows Program or, in a
+  grid, in the Program cells; mix 2 and up fade the picture in their own length.
 - An input's offline reason may be `LoginRefused` (`login_refused` in a
   catalogue row) or `CertificateUntrusted` (`certificate_untrusted`): the server
   of a network source refuses the login, or shows a certificate that nobody this

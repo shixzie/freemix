@@ -123,7 +123,7 @@ test "visual cue: a settings file preserves the selection and exact absolute val
     let step: freemix.protocol.WireCueAction = .Visual { control: freemix.types.VisualParameter {
         scene: 9, layer: 17, key: "rgb-a", index: 0, millionths: 1,
     } }
-    assert exchange_token(step) == .Some(token) && exchange_wire_step(token) == .Some(step)
+    assert exchange_token(step) == .Some(token.clone()) && exchange_wire_step(token) == .Some(step)
     for bad in ["visual.9.17.rgb-a.01.1", "visual.9.17.rgb-a.0.-1", "visual.9.17.rgb.a.0.1"] {
         assert exchange_wire_step(bad).is_none()
     }

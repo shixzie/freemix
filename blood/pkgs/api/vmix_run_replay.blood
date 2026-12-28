@@ -579,6 +579,15 @@ priv fn vmix_replay_recording(mut job: VmixJob, mut presets: VmixPresets, want: 
 
 priv const VMIX_REEL: str = "vMix export"
 
+/// After every reel of the show, also those that the status had no room for:
+/// an ID in use would replace that reel.
+priv fn vmix_free_reel(reels: freemix.protocol.ReelStatusMessage) -> u64 fails { ApiError } {
+    let last: u64 = if reels.library is .Some(part) { part.newest } else { 0 }
+    for row in reels.reels { last = std.num.max(last, row.id) }
+    if last == std.u64.MAX { fail vmix_unavailable("no reel number is free") }
+    last + 1
+}
+
 /// Exports are made from reels, so the newest event becomes the only clip of a
 /// reel that is there for this. An editor makes it and an operator exports it.
 priv fn vmix_export_event(mut job: VmixJob, status: freemix.protocol.ReplayStatusMessage) needs { freemix.server.ShowHost } fails { ApiError } {
@@ -597,7 +606,7 @@ priv fn vmix_export_event(mut job: VmixJob, status: freemix.protocol.ReplayStatu
             found = true
         }
     }
-    if !found { for row in reels.reels { reel = std.num.max(reel, row.id + 1) } }
+    if !found { reel = vmix_free_reel(reels)? }
     let export: u64 = 1
     for row in reels.exports { export = std.num.max(export, row.job + 1) }
     job.caller = editor

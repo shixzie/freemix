@@ -106,4 +106,7 @@ test "relay desk: a node's own name never carries control or direction character
         let page = relay_desk_page(book, [rd_listing(name), rd_listing(name)], server, "q")
         assert page.nodes[0].online && page.nodes[0].offers == 2 && page.nodes[0].name == shown
     }
+    for (seen, outdated, told) in [([].to_vec(), ["edit"].to_vec(), true), ([].to_vec(), ["other"].to_vec(), false), ([rd_listing("Edit")].to_vec(), ["edit"].to_vec(), false)] {
+        assert (relay_desk_page(book, seen, server, "q", outdated).nodes[0].other_version == .Some(true)) == told
+    }
 }

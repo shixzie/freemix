@@ -100,6 +100,8 @@ pub struct ApiInputView {
     pub closed: bool
     pub offline: Option<str>
     pub preparing: bool = false
+    /// Live, but the sound that it is set to have is not there.
+    @std.Json(omit_empty: true) pub without_sound: Option<bool> = .None
     /// `hdr_mapped` or `hdr_unmapped`, for an input that brings HDR into an 8-bit show, and why it is the second.
     @std.Json(omit_empty: true) pub hdr: Option<str> = .None
     @std.Json(omit_empty: true) pub hdr_reason: Option<str> = .None
@@ -107,6 +109,10 @@ pub struct ApiInputView {
     @std.Json(omit_empty: true) pub hdr_unconverted: Option<bool> = .None
     /// Frames that it is shown and heard late.
     pub delay_frames: u32 = 0
+    /// Only of a virtual input, and then whole.
+    @std.Json(omit_empty: true) pub look: Option<freemix.protocol.WireInputLook> = .None
+    /// Only of a virtual input: the input whose source it shows in the end.
+    @std.Json(omit_empty: true) pub shows: Option<u64> = .None
 }
 
 /// One overlay channel in API answers.
@@ -153,6 +159,8 @@ pub struct ApiStatusView {
     /// Present, and true, only while the program that controls the daemon has
     /// gone and the show runs on without it.
     @std.Json(omit_empty: true) pub controller_lost: Option<bool> = .None
+    /// The highest input number the show ever used. A removed input's number is refused.
+    pub top_input: u64 = 0
 }
 
 /// Input list served by `/api/inputs`.
@@ -241,6 +249,9 @@ pub fn api_input_view(status: freemix.protocol.InputStatus) -> ApiInputView {
         hdr: status.lifecycle.hdr.clone(), hdr_reason: status.lifecycle.hdr_reason.clone(), hdr_unconverted: status.lifecycle.hdr_unconverted,
         offline: status.lifecycle.offline.clone(),
         preparing: status.lifecycle.preparing,
+        without_sound: status.lifecycle.without_sound,
+        look: status.look.clone(),
+        shows: if status.shows is .Some(input) { .Some(input.value) } else { .None },
     }
 }
 
@@ -328,6 +339,7 @@ pub fn api_status_view(snapshot: freemix.protocol.SnapshotMessage) -> ApiStatusV
         inputs,
         input_categories: snapshot.input_categories.clone(),
         overlays: snapshot_overlay_views(snapshot),
+        top_input: snapshot.top_input,
     }
 }
 

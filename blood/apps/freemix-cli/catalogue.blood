@@ -33,6 +33,8 @@ priv fn catalogue_project(before: freemix.model.Project, show: freemix.engine.Sh
     project.input_video_delays = move current.input_video_delays
     project.locked_inputs = move current.locked_inputs
     project.media_lists = move current.media_lists
+    // The number of an input that this edit removed stays used.
+    project.id_marks = move current.id_marks
     move project
 }
 

@@ -96,7 +96,12 @@ priv fn sync_readings(live: MediaState) -> Vec<SyncReading> {
     }
     if live.relay is .Some(host) {
         for bind in host.binds {
-            if bind.clock is .Some(clock) { out.push(sync_reading(bind.status, .Capture, clock.left)) }
+            if bind.clock is .Some(clock) {
+                let r = sync_reading(bind.status, .Capture, clock.left)
+                // The picture runs ahead of its sound: the operator is told.
+                if bind.lead_ns > RELAY_LEAD_NS { r.limited = true }
+                out.push(r)
+            }
         }
     }
     for feed in live.omt.feeds {

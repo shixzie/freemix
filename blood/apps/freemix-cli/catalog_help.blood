@@ -106,6 +106,8 @@ priv fn cli_help_phrases() -> Vec<(str, str)> {
             "learn escucha mientras mueves un control y muestra su nombre; entretanto ese aparato no mueve nada."),
         ("brightness is that of a Stream Deck, whose program freemix-surface-streamdeck stands beside freemixd.",
             "brightness es el brillo de un Stream Deck, cuyo programa freemix-surface-streamdeck está junto a freemixd."),
+        ("A fader is a T-bar with the target tbar.EFFECT, or tbar.EFFECT.MIX for mix 2 to 16, on a device with the operator role. EFFECT is fade, alpha_fade, wipe, vertical_wipe, slide, vertical_slide, zoom, fly, fly_rotate, cube, cube_zoom, cross_zoom or merge.",
+            "Un fader hace de palanca de transición con el destino tbar.EFFECT, o tbar.EFFECT.MIX para las mezclas 2 a 16, en un aparato con el rol operator. EFFECT es fade, alpha_fade, wipe, vertical_wipe, slide, vertical_slide, zoom, fly, fly_rotate, cube, cube_zoom, cross_zoom o merge."),
         ("KIND is fader, button, lamp, encoder, wheel, pad or screen. A profile replaces the device with this ID.",
             "KIND es fader, button, lamp, encoder, wheel, pad o screen. Un perfil sustituye el aparato con ese ID."),
         ("Sources admitted while the daemon runs, after freemix-cli remote <127.0.0.1:PORT>:",

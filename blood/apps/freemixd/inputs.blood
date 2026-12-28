@@ -16,6 +16,8 @@ pub struct FeedStatus {
     pub duration_ms: Option<u64> = .None
     pub growth: Option<GrowthReport> = .None
     pub capture: Option<CaptureReport> = .None
+    /// Live, but the sound that it is set to have is not there.
+    @std.Json(omit_empty: true) pub without_sound: Option<bool> = .None
     pub settings: Option<freemix.model.MediaPlaybackSettings> = .None
     pub buffered: u64 = 0
     pub picture_bytes: u64 = 0

@@ -496,8 +496,20 @@ test "relay host: held pictures stay bounded and follow the sound" {
         relay_hold(mut bind, move p)
     }
     assert bind.pending.len() == RELAY_HELD_PICTURES && bind.late == 4
-    assert relay_due(mut bind, .Some(399)).is_none()
+    // No more can wait, so the oldest goes before its sound instead of being lost.
+    assert relay_due(mut bind, .Some(399)) is .Some(p) && p.pts_ns == 400
+    assert bind.early == 1 && bind.lead_ns == 1 && bind.late == 4
+    assert relay_due(mut bind, .Some(499)).is_none()
     assert relay_due(mut bind, .Some(650)) is .Some(p) && p.pts_ns == 600
+    assert bind.early == 1 && bind.lead_ns == 0
     assert relay_due(mut bind, .None) is .Some(p) && p.pts_ns == 900
     assert bind.pending.is_empty()
+}
+
+test "relay host: a node that speaks another version is named as the reason" {
+    let project = relay_test_project()?
+    let .Device { stable_key, capture } = project.inputs[0].kind else { assert false; return }
+    let bind = relay_bind(relay_test_launch()?, project.inputs[0], stable_key, capture)?
+    relay_condition(mut bind, freemix.capture_node.RelayReport { input: 1, node: .Version }, 1)
+    assert bind.status.state == "failed" && bind.status.fault == .Some("node_version") && bind.status.offline == .Some(.DeviceUnavailable)
 }

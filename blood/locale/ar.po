@@ -2109,6 +2109,10 @@ msgctxt "cli.ee9d7491d1ba"
 msgid "brightness is that of a Stream Deck, whose program freemix-surface-streamdeck stands beside freemixd."
 msgstr "brightness هو سطوع Stream Deck، وبرنامجه freemix-surface-streamdeck موجود بجانب freemixd."
 
+msgctxt "cli.d81a752d8465"
+msgid "A fader is a T-bar with the target tbar.EFFECT, or tbar.EFFECT.MIX for mix 2 to 16, on a device with the operator role. EFFECT is fade, alpha_fade, wipe, vertical_wipe, slide, vertical_slide, zoom, fly, fly_rotate, cube, cube_zoom, cross_zoom or merge."
+msgstr "يعمل المنزلق ذراعَ T-bar مع الهدف tbar.EFFECT، أو tbar.EFFECT.MIX للمزيج من 2 إلى 16، على جهاز دوره operator. قيمة EFFECT هي fade أو alpha_fade أو wipe أو vertical_wipe أو slide أو vertical_slide أو zoom أو fly أو fly_rotate أو cube أو cube_zoom أو cross_zoom أو merge."
+
 msgctxt "cli.3e48f9defacb"
 msgid "KIND is fader, button, lamp, encoder, wheel, pad or screen. A profile replaces the device with this ID."
 msgstr "قيمة KIND هي fader أو button أو lamp أو encoder أو wheel أو pad أو screen. يستبدل الملف التعريفي الجهاز بهذا المعرّف."
@@ -4240,6 +4244,22 @@ msgstr "مباشر"
 msgctxt "web.dc380888c4e2"
 msgid "Loading"
 msgstr "جارٍ التحميل"
+
+msgctxt "web.bd39fcf6ce8d"
+msgid "No memory free"
+msgstr "لا ذاكرة متاحة"
+
+msgctxt "web.9b41ba20b8a3"
+msgid "Not loaded"
+msgstr "غير محمَّل"
+
+msgctxt "web.44c6277bb469"
+msgid "source unavailable"
+msgstr "المصدر غير متاح"
+
+msgctxt "web.8812185eb97c"
+msgid "Cannot be loaded"
+msgstr "يتعذّر تحميله"
 
 msgctxt "web.80e8dd1a5a05.f277c8"
 msgid "Recording"
@@ -6445,6 +6465,18 @@ msgctxt "web.1a7763262bfa"
 msgid "This Stinger is still loading, or its file is missing."
 msgstr "ما زال هذا الستينغر قيد التحميل، أو ملفه مفقود."
 
+msgctxt "web.5bc376a61438"
+msgid "This Stinger is still loading."
+msgstr "ما زال هذا الستينغر قيد التحميل."
+
+msgctxt "web.0d28abe74095"
+msgid "There is no memory free for this Stinger."
+msgstr "لا توجد ذاكرة متاحة لهذا الستينغر."
+
+msgctxt "web.c94b64c2d1b7"
+msgid "This Stinger’s clip could not be loaded."
+msgstr "تعذّر تحميل مقطع هذا الستينغر."
+
 msgctxt "web.19f4f1afec90"
 msgid "The duration is shorter than this Stinger’s cut point."
 msgstr "المدة أقصر من نقطة القطع في هذا الستينغر."
@@ -6504,6 +6536,66 @@ msgstr "ما زالت قائمة التشغيل قيد التحميل."
 msgctxt "web.c9280f319c48"
 msgid "That mix needs a free Preview for this Stinger."
 msgstr "يحتاج ذلك المزيج إلى معاينة شاغرة لهذا الستينغر."
+
+msgctxt "web.eda671fbae9d"
+msgid "source missing"
+msgstr "المصدر مفقود"
+
+msgctxt "web.43ad51e7db43"
+msgid "source changed"
+msgstr "تغيّر المصدر"
+
+msgctxt "web.77bb6be15ce7"
+msgid "unsupported format"
+msgstr "تنسيق غير مدعوم"
+
+msgctxt "web.6722d8524fa8"
+msgid "cannot decode"
+msgstr "يتعذّر فك الترميز"
+
+msgctxt "web.a3b1e6959f2d"
+msgid "media tool missing"
+msgstr "أداة الوسائط مفقودة"
+
+msgctxt "web.93b11aa8f202"
+msgid "device unavailable"
+msgstr "الجهاز غير متاح"
+
+msgctxt "web.aad5249be2c8"
+msgid "network unavailable"
+msgstr "الشبكة غير متاحة"
+
+msgctxt "web.f492db0242ff"
+msgid "title file not read; start the server with --native-media"
+msgstr "لم يُقرأ ملف العنوان. شغّل الخادم مع --native-media"
+
+msgctxt "web.3dfce12e914a"
+msgid "Clip too long"
+msgstr "المقطع أطول من اللازم"
+
+msgctxt "web.f52edea4c267"
+msgid "File missing"
+msgstr "الملف مفقود"
+
+msgctxt "web.1c50fcfb6367"
+msgid "Input refused"
+msgstr "رُفض المدخل"
+
+msgctxt "web.03e133879837"
+msgid "Format not supported"
+msgstr "التنسيق غير مدعوم"
+
+msgctxt "web.a57d8f3977f1"
+msgid "No pictures in the clip"
+msgstr "لا صور في المقطع"
+
+msgctxt "web.4267cfdeb239"
+msgid "File damaged"
+msgstr "الملف تالف"
+
+msgctxt "web.7bb841888f37"
+msgid "File changed"
+msgstr "تغيّر الملف"
 
 msgctxt "web.6e293a8c009e"
 msgid "Waiting"
@@ -7460,6 +7552,178 @@ msgstr "يضيف هذا المدخل في نهاية العرض. التراجع 
 msgctxt "web.3c006e02eee2"
 msgid "Gives this input the chosen source. Its name, sound and place stay."
 msgstr "يعطي هذا المدخل المصدر المختار. يبقى اسمه وصوته ومكانه."
+
+msgctxt "web.b14821319ef8"
+msgid "Levels"
+msgstr "المستويات"
+
+msgctxt "web.2afe5bd043f1"
+msgid "Brightness and contrast"
+msgstr "السطوع والتباين"
+
+msgctxt "web.993f024b650e"
+msgid "Saturation"
+msgstr "التشبع"
+
+msgctxt "web.ac6f0be1274c"
+msgid "Sharpen"
+msgstr "زيادة الحدة"
+
+msgctxt "web.2449d137ea15"
+msgid "Flip"
+msgstr "قلب"
+
+msgctxt "web.e551b1f1b22a"
+msgid "Deinterlace"
+msgstr "إزالة التشابك"
+
+msgctxt "web.cd83e6731d2b"
+msgid "Blur"
+msgstr "تمويه"
+
+msgctxt "web.3019947b6daf"
+msgid "Width"
+msgstr "العرض"
+
+msgctxt "web.bfe2eca40179"
+msgid "Height"
+msgstr "الارتفاع"
+
+msgctxt "web.358511c8c098"
+msgid "Effects"
+msgstr "التأثيرات"
+
+msgctxt "web.2252d5cf9376"
+msgid "Effect"
+msgstr "التأثير"
+
+msgctxt "web.dc937b598926"
+msgid "None"
+msgstr "بدون"
+
+msgctxt "web.8e37953d23da"
+msgid "Value"
+msgstr "القيمة"
+
+msgctxt "web.0738bde22770"
+msgid "Hide the inside"
+msgstr "إخفاء الداخل"
+
+msgctxt "web.a0de5719f595"
+msgid "Look"
+msgstr "المظهر"
+
+msgctxt "web.98caf7c43c6f"
+msgid "Crop"
+msgstr "الاقتصاص"
+
+msgctxt "web.4e16cbc4838f"
+msgid "Place in the picture"
+msgstr "الموضع في الصورة"
+
+msgctxt "web.e368929abd36"
+msgid "Mask"
+msgstr "القناع"
+
+msgctxt "web.6062652e10dd"
+msgid "Opacity"
+msgstr "العتامة"
+
+msgctxt "web.89516ce544a9"
+msgid "Save look"
+msgstr "حفظ المظهر"
+
+msgctxt "web.076a4d099e30"
+msgid "Virtual input of"
+msgstr "مدخل افتراضي من"
+
+msgctxt "web.859189abcacf"
+msgid "Virtual input with the source of"
+msgstr "مدخل افتراضي بمصدر"
+
+msgctxt "web.320152f46ccc"
+msgid "What the input shows. Cameras and streams appear here once an administrator admits them in Studio. A virtual input shows another input with a look of its own."
+msgstr "ما يعرضه المدخل. تظهر الكاميرات والبثوث هنا بعد أن يسمح بها مسؤول في Studio. يعرض المدخل الافتراضي مدخلًا آخر بمظهر خاص به."
+
+msgctxt "web.aedcdb8be71c"
+msgid "Shows or hides how this virtual input shows its source."
+msgstr "يظهر أو يخفي كيفية عرض هذا المدخل الافتراضي لمصدره."
+
+msgctxt "web.d19839972b0d"
+msgid "Saves this look, also on air. The input that it was made from does not change."
+msgstr "يحفظ هذا المظهر، حتى أثناء البث. لا يتغير المدخل الذي أُنشئ منه."
+
+msgctxt "web.48ebfbdde32d"
+msgid "The part of the source to show, in pixels of the show's picture. Leave all four empty for the whole picture."
+msgstr "الجزء المعروض من المصدر، ببكسلات صورة العرض. اترك الحقول الأربعة فارغة للصورة كاملة."
+
+msgctxt "web.e2d01b37800a"
+msgid "Where the picture goes, in pixels of the show's picture. X and Y may be negative. Leave all four empty to fill it."
+msgstr "مكان الصورة، ببكسلات صورة العرض. يمكن أن يكون X وY سالبين. اترك الحقول الأربعة فارغة لملئها."
+
+msgctxt "web.2b9648e6e49c"
+msgid "Hides what is outside this rectangle and moves nothing. It lies in the cropped picture. Leave all four empty for no mask."
+msgstr "يخفي ما هو خارج هذا المستطيل ولا يحرك شيئًا. يقع داخل الصورة المقتصة. اترك الحقول الأربعة فارغة لعدم استخدام قناع."
+
+msgctxt "web.a71dee2c152f"
+msgid "Hides what is inside the mask instead of what is outside."
+msgstr "يخفي ما هو داخل القناع بدلًا مما هو خارجه."
+
+msgctxt "web.ab1021ecfd37"
+msgid "Effects work from the first to the last. None takes this one away; a new one goes last."
+msgstr "تعمل التأثيرات من الأول إلى الأخير. اختيار «بدون» يزيل هذا التأثير، والتأثير الجديد يأتي أخيرًا."
+
+msgctxt "web.ca58e0925742"
+msgid "Levels takes black and white, 0 to 255. Brightness and contrast takes both, and Saturation one, -100 to 100. Sharpen 0 to 1000, Blur 0 to 16, Deinterlace 0 to 3. Flip takes across and down, 0 or 1. An effect with one value ignores the second."
+msgstr "تأخذ المستويات الأسود والأبيض، من 0 إلى 255. يأخذ السطوع والتباين قيمتين، والتشبع قيمة واحدة، من -100 إلى 100. زيادة الحدة من 0 إلى 1000، والتمويه من 0 إلى 16، وإزالة التشابك من 0 إلى 3. يأخذ القلب الأفقي والرأسي، 0 أو 1. التأثير ذو القيمة الواحدة يتجاهل الثانية."
+
+msgctxt "web.cf7d1342714f"
+msgid "Crop: enter four whole numbers inside the show's picture, or leave all four empty."
+msgstr "الاقتصاص: أدخل أربعة أعداد صحيحة داخل صورة العرض، أو اترك الحقول الأربعة فارغة."
+
+msgctxt "web.61bbcb6246c3"
+msgid "Place in the picture: enter four whole numbers up to 65536, or leave all four empty. Width and height start at 1."
+msgstr "الموضع في الصورة: أدخل أربعة أعداد صحيحة حتى 65536، أو اترك الحقول الأربعة فارغة. يبدأ العرض والارتفاع من 1."
+
+msgctxt "web.6f6cef0ed8e1"
+msgid "Mask: enter four whole numbers inside the picture that the crop leaves, or leave all four empty."
+msgstr "القناع: أدخل أربعة أعداد صحيحة داخل الصورة التي يتركها الاقتصاص، أو اترك الحقول الأربعة فارغة."
+
+msgctxt "web.5e1359643be9"
+msgid "Opacity: enter a whole number from 0 to 255."
+msgstr "العتامة: أدخل عددًا صحيحًا من 0 إلى 255."
+
+msgctxt "web.50988ba035f0"
+msgid "Effect {n}, {name}: enter two whole numbers from {least} to {most}, black below white."
+msgstr "التأثير {n}، {name}: أدخل عددين صحيحين من {least} إلى {most}، والأسود أقل من الأبيض."
+
+msgctxt "web.de366b640bd9"
+msgid "Effect {n}, {name}: enter two whole numbers from {least} to {most}."
+msgstr "التأثير {n}، {name}: أدخل عددين صحيحين من {least} إلى {most}."
+
+msgctxt "web.85c4af32ae4f"
+msgid "Effect {n}, {name}: enter a whole number from {least} to {most}."
+msgstr "التأثير {n}، {name}: أدخل عددًا صحيحًا من {least} إلى {most}."
+
+msgctxt "web.9b074e332161"
+msgid "Camera position: enter pan and tilt from -32768 to 32767, and zoom from 0 to 65535 or empty. Leave all three empty for no position."
+msgstr "موضع الكاميرا: أدخل التحريك الأفقي والميل من -32768 إلى 32767، والتكبير من 0 إلى 65535 أو اتركه فارغًا. اترك الحقول الثلاثة فارغة لعدم استخدام موضع."
+
+msgctxt "web.3f33bf4b1685"
+msgid "Camera position"
+msgstr "موضع الكاميرا"
+
+msgctxt "web.fd92d952db92"
+msgid "Pan"
+msgstr "تحريك أفقي"
+
+msgctxt "web.9498a1877483"
+msgid "Tilt"
+msgstr "الميل"
+
+msgctxt "web.adc36f9336f1"
+msgid "Where the camera behind the source stands for this input. It moves there when the input comes to Preview, unless it is on air. Zoom may stay empty. Leave all three empty for no position."
+msgstr "موضع كاميرا المصدر لهذا المدخل. تتحرك إليه عندما ينتقل المدخل إلى المعاينة، ما لم تكن على الهواء. يمكن ترك التكبير فارغًا. اترك الحقول الثلاثة فارغة لعدم استخدام موضع."
 
 msgctxt "web.3e42bd48df64"
 msgid "Stops this input and frees its source. It stays in the show."
@@ -19380,6 +19644,22 @@ msgstr "العودة إلى البث المباشر"
 msgctxt "studio.80b509b55f80"
 msgid "Fades this mix back from black."
 msgstr "يعيد هذا المزيج تدريجيًا من الأسود."
+
+msgctxt "studio.66cccf8c7aad"
+msgid "T-bar of mix {value}: {label}"
+msgstr "ذراع T-bar للمزيج {value}: {label}"
+
+msgctxt "studio.074e2599db8c"
+msgid "T-bar: {label}"
+msgstr "ذراع T-bar: {label}"
+
+msgctxt "studio.efad7d2b80eb"
+msgid "Set access to ‘{access}’ first."
+msgstr "اختر أولًا صلاحية «{access}»."
+
+msgctxt "studio.e5c9bd6d8a39"
+msgid "Use shortcut.3, bus.2, tbar.wipe, tbar.fade.2 for mix 2, or visual.scene.layer.key.index.millionths. Leave blank to use the menu."
+msgstr "استخدم shortcut.3 أو bus.2 أو tbar.wipe أو tbar.fade.2 للمزيج 2 أو visual.scene.layer.key.index.millionths. اتركه فارغًا لاستخدام القائمة."
 
 msgctxt "studio.742afd36a988"
 msgid "Start T-bar"
@@ -36476,3 +36756,103 @@ msgstr "X %"
 msgctxt "studio.bd78df28ec7e"
 msgid "Y %"
 msgstr "Y %"
+
+msgctxt "studio.0a83786a657e"
+msgid "Own length"
+msgstr "مدة خاصة"
+
+msgctxt "studio.28f9e001596c"
+msgid "Output {n} fades in {frames} frames of its own. {why}."
+msgstr "يتلاشى المخرج {n} خلال مدته الخاصة: {frames} إطار. {why}."
+
+msgctxt "studio.4b3be9a4efe0"
+msgid "This Fade to Black setting is unchanged."
+msgstr "لم يتغير إعداد التلاشي إلى الأسود هذا."
+
+msgctxt "studio.59cb406b58c6"
+msgid "Output {n} fades in the length of each fade. {why}."
+msgstr "يتلاشى المخرج {n} خلال مدة كل تلاشٍ. {why}."
+
+msgctxt "studio.59ea571eb796"
+msgid "Ease curve"
+msgstr "منحنى متدرّج"
+
+msgctxt "studio.6605f2ac840e"
+msgid "A running fade keeps its length and curve."
+msgstr "يحتفظ التلاشي الجاري بمدته ومنحناه."
+
+msgctxt "studio.6797e33d40f6"
+msgid "Length of each fade"
+msgstr "مدة كل تلاشٍ"
+
+msgctxt "studio.6960d3bafd2e"
+msgid "Fade to Black frames"
+msgstr "إطارات التلاشي إلى الأسود"
+
+msgctxt "studio.72d3a1922858"
+msgid "Applies the chosen change at once. A running fade keeps its length and curve."
+msgstr "يطبّق التغيير المختار فورًا. يحتفظ التلاشي الجاري بمدته ومنحناه."
+
+msgctxt "studio.9a8b26ab5288"
+msgid "Set Fade to Black"
+msgstr "ضبط التلاشي إلى الأسود"
+
+msgctxt "studio.d2ac416a1e39"
+msgid "Linear curve"
+msgstr "منحنى خطي"
+
+msgctxt "studio.d340e1a53489"
+msgid "Smooth curve"
+msgstr "منحنى ناعم"
+
+msgctxt "studio.d9287c9fc2d4"
+msgid "Left out"
+msgstr "مستثنى"
+
+msgctxt "studio.de16907ec727"
+msgid "Fade to Black output"
+msgstr "مخرج التلاشي إلى الأسود"
+
+msgctxt "studio.e2f27f47e07d"
+msgid "Fade to Black change"
+msgstr "تغيير التلاشي إلى الأسود"
+
+msgctxt "studio.eabfd6499f5c"
+msgid "Fades with Program"
+msgstr "يتلاشى مع البرنامج"
+
+msgctxt "studio.ef0bb3591a1e"
+msgid "1 to 3600, for Own length."
+msgstr "من 1 إلى 3600، للمدة الخاصة."
+
+msgctxt "studio.b71f63dc1110.021707"
+msgid "Fade to Black"
+msgstr "التلاشي إلى الأسود"
+
+msgctxt "studio.db527038aad2"
+msgid "The output to set, picture and sound."
+msgstr "المخرج المراد ضبطه، صورةً وصوتًا."
+
+msgctxt "studio.a0f5a20da620"
+msgid "The output to set, picture and sound. The line below tells its state."
+msgstr "المخرج المراد ضبطه، صورةً وصوتًا. يوضّح السطر أدناه حالته."
+
+msgctxt "studio.2b2d89573fe5"
+msgid "An output left out keeps its picture and its sound. A curve is for all outputs."
+msgstr "المخرج المستثنى يحتفظ بصورته وصوته. المنحنى لكل المخارج."
+
+msgctxt "studio.7923ccda335b"
+msgid "Output {n} is left out, picture and sound. {why}."
+msgstr "المخرج {n} مستثنى، صورةً وصوتًا. {why}."
+
+msgctxt "studio.74b95ae3d052"
+msgid "Sound only: no Program picture. {why}"
+msgstr "الصوت فقط: لا يعرض البرنامج. {why}"
+
+msgctxt "studio.fd3e27c47f8f"
+msgid "Sound only: picture on mix {n}. {why}"
+msgstr "الصوت فقط: الصورة على المزيج {n}. {why}"
+
+msgctxt "studio.3ad297a427a7"
+msgid "Sound and Program cells. {why}"
+msgstr "الصوت وخلايا البرنامج. {why}"

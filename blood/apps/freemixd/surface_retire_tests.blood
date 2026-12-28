@@ -8,12 +8,12 @@ priv struct SrTickets {
 
 /// The first answer arrives after the operator removes the controller. A
 /// release has to wait one more turn because the worker's queue is full.
-priv layer SrBehind(log: std.sync.Mutex<SrTickets>, refuse: bool): SurfaceReplay needs { SurfaceReplay } {
+priv layer SrBehind(log: std.sync.Shared<std.sync.Mutex<SrTickets>>, refuse: bool): SurfaceReplay needs { SurfaceReplay } {
     fn read_replay(events: bool) -> Option<freemix.automation.SurfaceReplayView> {
         .Some(freemix.automation.SurfaceReplayView { a: .Some(freemix.automation.SurfaceDeckView { input: 11, event: .Some(1) }) })
     }
     fn move_deck(show: str, motion: freemix.automation.SurfaceDeckMotion) -> freemix.live_replay.ReplayMotionStart {
-        log.with { mut s =>
+        log.with_mutex { mut s =>
             s.calls.push(motion)
             s.shows.push(show.clone())
             if s.calls.len() == 2 { return .Busy }
@@ -21,7 +21,7 @@ priv layer SrBehind(log: std.sync.Mutex<SrTickets>, refuse: bool): SurfaceReplay
         }
     }
     fn motion_result(ticket: u64) -> freemix.live_replay.ReplayMotionResult {
-        log.with { mut s =>
+        log.with_mutex { mut s =>
             s.answers.push(ticket)
             if s.answers.len() == 1 { return .Pending }
             if refuse { .Refused } else { .Applied }
@@ -32,8 +32,8 @@ priv layer SrBehind(log: std.sync.Mutex<SrTickets>, refuse: bool): SurfaceReplay
 
 test "replay surface: removing the only wheel drains its late ticket and releases only an applied shuttle" {
     for refuse in [false, true] {
-        let log = std.sync.Mutex.new(SrTickets {})
-        defer { let _ = std.sync.Mutex.into_inner(move log) }
+        let log = std.sync.Shared.new_mutex<SrTickets>(SrTickets {})
+        defer std.sync.Shared.release_mutex(move log)
         let document = freemix.automation.SurfaceDocument.read(SR_FILE)?
         let config = SurfaceConfig { layout: .Some(document.plan()?), run: 9 }
         let core = su_core()
@@ -52,7 +52,7 @@ test "replay surface: removing the only wheel drains its late ticket and release
                     assert ControlSurface.report().devices == 0 && SuMidi.closed() == 1
                     su_turn(3)
                     ControlSurface.poll_once(100)
-                    assert log.with({ s => s.answers.len() == 2 && s.calls.len() == if refuse { 1 } else { 2 } })
+                    assert log.with_mutex({ s => s.answers.len() == 2 && s.calls.len() == if refuse { 1 } else { 2 } })
                     for frame in 4..10 { su_turn(frame) }
                     ControlSurface.close()
                 }
@@ -60,7 +60,7 @@ test "replay surface: removing the only wheel drains its late ticket and release
         }
         let start = freemix.automation.SurfaceDeckMotion { device: 0, deck: .A, input: 11, operator: true, motion: .Shuttle { permille: 4_000 } }
         let stop = freemix.automation.SurfaceDeckMotion { motion: .Shuttle { permille: 0 }, ..start }
-        let result = log.with { s => s.clone() }
+        let result = log.with_mutex { s => s.clone() }
         if refuse {
             assert result.calls == [start] && result.answers == [1u64, 1]
         } else {

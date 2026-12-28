@@ -252,6 +252,28 @@ test "studio: logical output edits are revision guarded and await a valid graph"
     assert update(next, clear).refused
 }
 
+test "studio: Fade to Black settings need an editor, name an output of the show and follow the event" {
+    let model = t_studio_ready()
+    let ten = freemix.protocol.WireOutputId { value: 10 }
+    let edit = StudioMsg.ConfigureFadeToBlack(.Output { output: ten, affected: false })
+    assert update(model, edit).refused
+    model = update(model, .RoleGranted { role: .Graphics }).model
+    let sent = update(model, edit)
+    assert !sent.refused && sent.commands[0].expected_revision == .Some(3) && sent.model.fade_settings.affects(ten)
+    assert sent.commands[0].payload == .FadeToBlackSettings { operation: .Output { output: ten, affected: false } }
+    let settings = freemix.protocol.FadeToBlackSettings { excluded_outputs: [ten] }
+    let next = apply_server_message(sent.model, .Event(t_event(4, .FadeToBlackSettingsChanged { settings })), 1001).model
+    assert !next.fade_settings.affects(ten) && update(next, edit).refused
+    for bad in [freemix.protocol.FadeToBlackSettingsCommand.OutputDuration { output: ten, duration_frames: .Some(0) },
+        .OutputDuration { output: ten, duration_frames: .None }, .Curve { curve: .Linear },
+        .Output { output: freemix.protocol.WireOutputId { value: 1000 }, affected: false }] {
+        assert update(next, .ConfigureFadeToBlack(bad)).refused
+    }
+    assert emit(update(next, .ConfigureFadeToBlack(.Curve { curve: .Smoothstep })))[0] == .FadeToBlackSettings { operation: .Curve { curve: .Smoothstep } }
+    next.edit_locks_project = true
+    assert update(next, .ConfigureFadeToBlack(.Output { output: ten, affected: true })).refused
+}
+
 test "studio: LiveLAN requires an editor, a real source and an unlocked project" {
     let viewer = t_studio_ready()
     let settings = freemix.protocol.LiveLanSettings {

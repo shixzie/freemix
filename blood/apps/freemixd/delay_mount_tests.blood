@@ -19,7 +19,7 @@ test "delay routing: explicit launch, protected clip destinations and no address
     assert encoder_count(live) == 2
     delay_movie_queue(live, mut spec)?
     assert spec.queue_frames >= 2
-    assert (try prepare_live_delays(p, options.delays, 0)).is_err()
+    assert (try prepare_live_delays(p, options.delays, 0, false, [])).is_err()
 }
 
 test "delay routing: a catalogue change retires history and cannot arm its replacement" {
@@ -27,7 +27,7 @@ test "delay routing: a catalogue change retires history and cannot arm its repla
         let p = iso_project()?
         let show = freemix.engine.from_project(p)?
         let live = test_roster(p)?
-        live.delays = prepare_live_delays(p, ldd_launch(p, 6, 2), 72)?
+        live.delays = prepare_live_delays(p, ldd_launch(p, 6, 2), 72, false, [])?
         bind_delay_sources(mut live.delays, show)?
         let _ = ldd_tick(mut live.delays, mut live.frames, mut show, p, .Some(4))
         let order = ldd_order(live.delays, .Freeze)
@@ -56,7 +56,7 @@ test "delay routing: the authority delivers late answers without repeating a fre
         let live = test_roster(p)?
         let launch = ldd_launch(p, 6, 3)
         launch.clips = .Some("/granted/clip.mp4")
-        live.delays = prepare_live_delays(p, launch, 72)?
+        live.delays = prepare_live_delays(p, launch, 72, false, [])?
         bind_delay_sources(mut live.delays, show)?
         for n in 0..6 { let _ = ldd_tick(mut live.delays, mut live.frames, mut show, p, .Some(n)) }
         let op = freemix.ingress.CallerContext { role: .Operator, principal_id: 1, session_id: 8 }

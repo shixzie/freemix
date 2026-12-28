@@ -63,6 +63,7 @@ priv enum AuthorEventJson {
     AudioRoutesChanged { change: AudioRouteChange, history: EditHistoryStatus }
     TriggerEditChanged { change: TriggerEditChange, history: EditHistoryStatus }
     DrawDeskChanged { change: DrawDeskChange, history: EditHistoryStatus }
+    FadeToBlackSettingsChanged { settings: FadeToBlackSettings }
 }
 
 priv fn author_payload(move value: AuthorEventJson) -> EventPayload {
@@ -73,6 +74,7 @@ priv fn author_payload(move value: AuthorEventJson) -> EventPayload {
         .AudioRoutesChanged { change, history } => .AudioRoutesChanged { change, history },
         .TriggerEditChanged { change, history } => .TriggerEditChanged { change, history },
         .DrawDeskChanged { change, history } => .DrawDeskChanged { change, history },
+        .FadeToBlackSettingsChanged { settings } => .FadeToBlackSettingsChanged { settings },
     }
 }
 
@@ -179,6 +181,7 @@ priv fn encode_event(move event: EventPayload, mut out: [u8], mut at: u64) {
         .MediaChanged { input, operation, frame } => std.Json.to_json<LiveEventJson>(.MediaChanged { input, operation, frame }, mut out, mut at),
         .ScriptRunChanged { script, frame, run } => std.Json.to_json<LiveEventJson>(.ScriptRunChanged { script, frame, run }, mut out, mut at),
         .EditLockChanged { edit_locks, history } => std.Json.to_json<EditEventJson>(.EditLockChanged { edit_locks, history }, mut out, mut at),
+        .FadeToBlackSettingsChanged { settings } => std.Json.to_json<AuthorEventJson>(.FadeToBlackSettingsChanged { settings }, mut out, mut at),
     }
 }
 

@@ -1,0 +1,49 @@
+namespace freemix_cli_main
+
+test "agent t-bar: the main mix is moved, shown and ended like any other" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        let main = agt_ok(agt_call("mixes.list")?)?.get("items")?.at(0)?
+        assert main.get("tbar")? is .Null && agent_text(main, "program")? == "1" && agent_text(main, "preview")? == "2"
+        let _ = agt_ok(aot_call("mixes.tbarStart", r#","mix":1,"effect":"vertical_wipe""#, 5, "switch")?)?
+        let _ = agt_ok(aot_call("mixes.tbarMove", r#","mix":1,"position":2500"#, 6, "switch")?)?
+        let held = agt_ok(agt_call("mixes.list")?)?.get("items")?.at(0)?
+        assert held.get("tbar")?.encode() == r#"{"effect":"vertical_wipe","position":2500}"#
+        assert agent_text(held, "program")? == "1"
+        let _ = agt_ok(aot_call("mixes.tbarCancel", r#","mix":1"#, 7, "switch")?)?
+        let left = agt_ok(agt_call("mixes.list")?)?.get("items")?.at(0)?
+        assert left.get("tbar")? is .Null && agent_text(left, "program")? == "1"
+        let _ = agt_ok(aot_call("mixes.tbarStart", r#","mix":1,"effect":"fade""#, 8, "switch")?)?
+        let _ = agt_ok(aot_call("mixes.tbarFinish", r#","mix":1"#, 9, "switch")?)?
+        let taken = agt_ok(agt_call("mixes.list")?)?.get("items")?.at(0)?
+        assert taken.get("tbar")? is .Null && agent_text(taken, "program")? == "2" && agent_text(taken, "preview")? == "1"
+    }
+}
+
+test "agent t-bar: a held bar of a secondary mix shows its effect and its place" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        let _ = agt_ok(aot_call("mixes.configure", r#","mix":2,"name":"Stage","program":"3","preview":"4""#, 5, "edit")?)?
+        let _ = agt_ok(aot_call("mixes.tbarStart", r#","mix":2,"effect":"slide""#, 6, "switch")?)?
+        let _ = agt_ok(aot_call("mixes.tbarMove", r#","mix":2,"position":10000"#, 7, "switch")?)?
+        let items = agt_ok(agt_call("mixes.list")?)?.get("items")?
+        assert items.at(1)?.get("tbar")?.encode() == r#"{"effect":"slide","position":10000}"# && items.at(0)?.get("tbar")? is .Null
+    }
+}
+
+test "agent t-bar: only the four T-bar methods take the main mix" {
+    for row in [("mixes.tbarStart", "{'mix':1,'effect':'merge'}", "secondary_mix_tbar_start"), ("mixes.tbarMove", "{'mix':1,'position':0}", "secondary_mix_tbar_position"),
+        ("mixes.tbarFinish", "{'mix':1}", "secondary_mix_tbar_commit"), ("mixes.tbarCancel", "{'mix':1}", "secondary_mix_tbar_cancel")] {
+        assert aet_sent(row.0, row.1) == row.2
+    }
+    // The wire has no direct cut for the main mix.
+    assert aet_sent("mixes.cutTo", "{'mix':1,'source':'3'}") == "not encoded" && aet_sent("mixes.cutTo", "{'mix':2,'source':'3'}") != "not encoded"
+    let main = 0u64
+    for spec in agent_catalogue() {
+        if !spec.path.starts_with("mixes.tbar") && spec.path != "mixes.cutTo" { continue }
+        for p in spec.params {
+            if p.name != "mix" { continue }
+            assert p.kind == .Int { low: if spec.path == "mixes.cutTo" { 2 } else { 1 }, high: 16 }
+            main += 1
+        }
+    }
+    assert main == 5
+}

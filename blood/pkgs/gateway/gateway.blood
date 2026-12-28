@@ -208,7 +208,7 @@ priv fn answer(ctx: Context, session: Session, caller: freemix.ingress.CallerCon
                 return redirect("${destination(form, es, true)}&done=1#${deck_anchor(form)}")
             }
             let payload = command(form, state)?
-            let _ = freemix.api.submit_api_command(caller, payload, "web-${id}", .Some(rev))?
+            if payload is .Inputs { operation: .Look { .. } } { submit_look(caller, payload, "web-${id}", rev)? } else { let _ = freemix.api.submit_api_command(caller, payload, "web-${id}", .Some(rev))? }
             return redirect("${destination(form, es, ctx.deck)}&done=1#${anchor(form)}")
         }
         if ctx.path == "/titles" { return title_page(ctx, caller, state) }
@@ -220,7 +220,7 @@ priv fn answer(ctx: Context, session: Session, caller: freemix.ingress.CallerCon
         let choices: Vec<InputChoice> = if ctx.path == "/inputs" && (who.role == "graphics" || who.role == "admin") { input_choices(es, caller) } else { [] }
         dashboard(ctx, state, who, levels, TallyDesk.alerts(), choices)
     } catch {
-        error => problem(http.status_of(error), es, back)
+        error => problem(http.status_of(error), es, back, false, look_words(es, error))
     }
 }
 

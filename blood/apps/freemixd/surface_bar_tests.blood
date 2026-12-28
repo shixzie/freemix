@@ -1,0 +1,308 @@
+namespace freemixd_main
+
+// A fader that is a T-bar, from MIDI bytes to the real authority and engine.
+
+priv const SUB_FILE: str = "{\"version\":1,\"devices\":[{\"id\":\"desk\",\"midi\":\"Desk\",\"role\":\"operator\"}],\"faders\":[{\"device\":\"desk\",\"control\":\"cc.1.7\",\"target\":\"tbar.wipe\"}]}"
+
+priv fn sub_config() -> SurfaceConfig fails { freemix.automation.SurfacePlanError } {
+    SurfaceConfig { layout: .Some(freemix.automation.parse_surface_plan(SUB_FILE)?), run: 78 }
+}
+
+/// Where the T-bar of the main mix is held in the engine.
+priv fn sub_held() -> Option<u16> needs { SuStage } {
+    let .Some(mix) = SuStage.view().bar(1) else { return .None }
+    if mix.held is .Some(bar) { .Some(bar.position) } else { .None }
+}
+
+priv fn sub_program(input: u64) -> bool needs { SuStage } { SuStage.view().program == .Some(freemix.types.InputId { value: input }) }
+
+/// The same as somebody else's T-bar does.
+priv fn sub_other(change: freemix.automation.SurfaceBarChange, id: str) -> bool needs { freemix.ingress.Authority } {
+    let .Some(payload) = surface_bar_payload(1, change) else { return false }
+    su_admin(payload, id)
+}
+
+/// Takes the start, and cannot say so.
+priv layer SubUntold: freemix.ingress.Authority needs { freemix.ingress.Authority } {
+    fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        let answer = freemix.ingress.Authority.submit(caller, cmd)?
+        if cmd.payload is .Bank { operation: .SecondaryMixStartTBar { .. } } { fail freemix.ingress.AuthorityError.OutcomeUnknown { detail: "slow" } }
+        answer
+    }
+    ..
+}
+
+test "surface t-bar: a pull through the driver is one take, and the way back is the next" {
+    let config = sub_config()?
+    let core = su_core()
+    provide { SuWire, MidiSystem.Sim, std.sys.Clock.Test, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { OscNet, SuAuthority(core), SurfaceMidi.Live } {
+            provide { SurfaceBook.Off, ControlSurface.Live(config) } {
+                assert ControlSurface.open()? == 1
+                su_turn(1)
+                MidiSim.plug([MidiEndpoint { id: 1, name: "Desk", input: true }, MidiEndpoint { id: 2, name: "Desk", input: false }])
+                std.sys.Clock.Test.advance(std.time.millis(500))
+                su_turn(2)
+                assert ControlSurface.report().connected == 1 && sub_program(1)
+                let frame: u64 = 2
+                let last: u16 = 0
+                for value in 1..128u64 {
+                    frame += 1
+                    MidiSim.play(1, [0xB0u8, 7, value.to_u8()])
+                    su_turn(frame)
+                    if sub_held() is .Some(at) {
+                        assert at > last && at - last <= 200 && sub_program(1)
+                        last = at
+                    }
+                }
+                // A start, 124 places and a take.
+                assert last == 9_920 && sub_held().is_none() && sub_program(2)
+                assert ControlSurface.report().accepted == 126 && ControlSurface.report().input.refused == 0
+                for value in 1..128u64 {
+                    frame += 1
+                    MidiSim.play(1, [0xB0u8, 7, (127 - value).to_u8()])
+                    su_turn(frame)
+                }
+                assert sub_held().is_none() && sub_program(1) && ControlSurface.report().accepted == 252
+
+                // Half way and back.
+                for value in [40u8, 64, 40, 0] {
+                    frame += 1
+                    MidiSim.play(1, [0xB0u8, 7, value])
+                    su_turn(frame)
+                }
+                assert sub_held().is_none() && sub_program(1) && ControlSurface.report().accepted == 257
+                // Nothing is ever sent to the fader.
+                assert MidiSim.sent().is_empty()
+                ControlSurface.close()
+            }
+        }
+    }
+}
+
+test "surface t-bar: another operator's move, take and transition make it let go, and unplugged it holds" {
+    let config = sub_config()?
+    let core = su_core()
+    provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { OscNet, SuAuthority(core) } {
+            provide { SurfaceBook.Off, ControlSurface.Live(config) } {
+                let _ = ControlSurface.open()?
+                su_turn(1)
+                SuMidi.play([0xB0u8, 7, 0, 0xB0, 7, 50])
+                su_turn(2)
+                assert sub_held() == .Some(3_920)
+                assert sub_other(.Move(7_000), "rival")
+                su_turn(3)
+                SuMidi.play([0xB0u8, 7, 51])
+                su_turn(4)
+                assert sub_held() == .Some(7_000)
+                SuMidi.play([0xB0u8, 7, 100])
+                su_turn(5)
+                assert sub_held() == .Some(7_920)
+                // Unplugged in the middle.
+                SuMidi.plug(.None)
+                for frame in 6..20 { su_turn(frame) }
+                assert sub_held() == .Some(7_920) && sub_program(1)
+                SuMidi.plug(.Some(2))
+                SuMidi.play([0xB0u8, 7, 100])
+                su_turn(20)
+                SuMidi.play([0xB0u8, 7, 99])
+                su_turn(21)
+                assert sub_held() == .Some(7_840)
+
+                assert sub_other(.Commit, "take") && sub_program(2)
+                SuMidi.play([0xB0u8, 7, 60])
+                su_turn(22)
+                assert sub_held().is_none()
+                SuMidi.play([0xB0u8, 7, 0])
+                su_turn(23)
+                assert su_admin(.Transition { kind: .Fade, duration_frames: 200 }, "auto")
+                su_turn(24)
+                SuMidi.play([0xB0u8, 7, 60])
+                su_turn(25)
+                assert sub_held().is_none() && ControlSurface.report().input.refused == 0
+            }
+        }
+    }
+}
+
+test "surface t-bar: it needs the operator role and the show it was decided on, and knows every effect of the wire" {
+    let core = su_core()
+    provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { OscNet, SuAuthority(core) } {
+            let .Some(effect) = freemix.automation.SurfaceEffect.from_token("merge") else { assert false; return }
+            let order = freemix.automation.SurfaceOrder { device: 0, operator: true, command: .Bar { mix: 1, change: .Start(effect) } }
+            let at = SuStage.view().revision
+            assert surface_submit(freemix.automation.SurfaceOrder { operator: false, ..order }, "surface:1:1", .Some(at)) == .Err(.Refused)
+            assert surface_submit(order, "surface:1:2", .Some(at + 1)) == .Err(.Refused) && sub_held().is_none()
+            assert surface_submit(order, "surface:1:3", .Some(at)) is .Ok(_)
+            assert sub_held() == .Some(0)
+        }
+    }
+    for word in freemix.automation.SURFACE_EFFECTS {
+        let .Some(effect) = freemix.automation.SurfaceEffect.from_token(word) else { assert false; return }
+        let .Some(kind) = freemix.protocol.AutoTransitionKind.from_token(word) else { assert false; return }
+        assert surface_bar_payload(2, .Start(effect)) == .Some(.Bank { operation: .SecondaryMixStartTBar { number: freemix.protocol.WireMixNumber { number: 2 }, kind } })
+    }
+}
+
+test "surface t-bar: a start whose answer is late is followed from the next frame on" {
+    let config = sub_config()?
+    let core = su_core()
+    provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { OscNet, SuAuthority(core) } { provide { SubUntold } {
+            provide { SurfaceBook.Off, ControlSurface.Live(config) } {
+                let _ = ControlSurface.open()?
+                su_turn(1)
+                SuMidi.play([0xB0u8, 7, 0, 0xB0, 7, 50])
+                su_turn(2)
+                assert sub_held() == .Some(0) && ControlSurface.report().input.refused == 0
+                su_turn(3)
+                assert sub_held() == .Some(3_920) && sub_program(1)
+                SuMidi.play([0xB0u8, 7, 127])
+                su_turn(4)
+                assert sub_held().is_none() && sub_program(2) && ControlSurface.report().input.refused == 0
+            }
+        } }
+    }
+}
+
+test "surface t-bar: a pull made while the disk held the show takes only the Preview that it was made for" {
+    // Another operator's Preview or another change waits for the disk, for so many frames, and the pull is made or not.
+    for row in [(true, 3u64, false), (false, 3, true), (false, 45, false)] {
+        let (rival, frames, made) = row
+        let surface = sub_config()?
+        provide { SuWire, SuCables, std.sys.MemFs, std.sys.Random.Live, PeerClock, freemix.persistence.JournalLane.Live } {
+            let p = default_demo_project()?
+            let cfg = control_config_for(daemon_options("surface-bar.freemix")?, p).with_checkpoint_cadence(0, 0)
+            provide { OscNet, freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+                let core = freemix.control.ControlCore.from_project(cfg, p)?
+                let _ = freemix.control.save_control_project(mut core)?
+                provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+                    provide { ControlSurface.Live(surface) } {
+                        let disk = freemix.persistence.JournalWriter.new()
+                        assert ControlSurface.open()? == 1
+                        SuMidi.play([0xB0u8, 7, 0])
+                        let _ = DaemonMaintenance.tick(1, 33)
+                        ControlSurface.poll_once(33)
+                        let before = SurfaceShow.read_surface([])
+                        let other = p.inputs[3].id
+                        assert before.preview is .Some(_) && before.preview != .Some(other)
+                        freemix.persistence.JournalLane.begin()
+                        let first = if rival { bun_command("first", "first", .SelectPreview { input: freemix.protocol.WireInputId { value: other.value } }) } else { pdt_name("first") }
+                        assert (try freemix.ingress.Authority.submit(pdt_admin(), first)) is .Err(.Pending)
+                        SuMidi.play([0xB0u8, 7, 127])
+                        let frame = 1u64
+                        for _ in 0..frames {
+                            frame += 1
+                            let _ = DaemonMaintenance.tick(frame, frame * 33)
+                            ControlSurface.poll_once(frame * 33)
+                        }
+                        // The desk waits for the show, and the show for the disk.
+                        assert freemix.ingress.Authority.waiting().is_some() && ControlSurface.report().accepted == 0
+                        for _ in 0..12 {
+                            // Without a job the writer sleeps until somebody gives one, and only this thread could.
+                            if freemix.ingress.Authority.waiting().is_some() {
+                                assert disk.turn()
+                                let _ = DaemonMaintenance.journal_turn(false)
+                            }
+                            frame += 1
+                            let _ = DaemonMaintenance.tick(frame, frame * 33)
+                            ControlSurface.poll_once(frame * 33)
+                        }
+                        std.test.assert_eq("a command still waits for the disk after 12 turns", "${freemix.ingress.Authority.waiting().is_some()}", "false")
+                        let after = SurfaceShow.read_surface([])
+                        let .Some(mix) = after.bar(1) else { assert false; return }
+                        assert mix.held.is_none() && ControlSurface.report().input.refused == 0
+                        assert after.program == if made { before.preview } else { before.program }
+                        assert ControlSurface.report().input.dropped == if made { 0u64 } else { 1u64 }
+                        if rival { assert after.preview == .Some(other) }
+                        freemix.persistence.JournalLane.close()
+                        freemix.persistence.JournalLane.end()
+                        ControlSurface.close()
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One show frame, then the ticker as the daemon mounts it.
+priv fn sub_tick(frame: u64) needs { SuStage, http.Ticker } {
+    SuStage.tick(frame)
+    let _ = http.Ticker.on_tick(frame * 33)
+}
+
+/// The journal takes no end of a T-bar for as many times as `left` says.
+priv layer SubFull(left: std.sync.Shared<std.sync.Mutex<u64>>): freemix.ingress.Authority needs { freemix.ingress.Authority } {
+    fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        if cmd.payload is .Bank { operation: .SecondaryMixCommitTBar { .. } | .SecondaryMixCancelTBar { .. } } {
+            let no = left.with_mutex { mut n => {
+                let full = n > 0
+                if full { n -= 1 }
+                full
+            } }
+            if no { fail freemix.ingress.AuthorityError.Unavailable { detail: "disk full" } }
+        }
+        freemix.ingress.Authority.submit(caller, cmd)?
+    }
+    ..
+}
+
+test "surface t-bar: a take that the journal refuses is made as soon as it can be, and the log says when it cannot" {
+    let config = sub_config()?
+    let core = su_core()
+    let left = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex(move left)
+    provide { std.sys.Stdio.Capture, SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { OscNet, SuAuthority(core), DoorIdle } { provide { SubFull(left) } {
+            provide { SurfaceBook.Off, ControlSurface.Live(config) } { provide { SurfaceTicker } {
+                let _ = ControlSurface.open()?
+                su_turn(1)
+                SuMidi.play([0xB0u8, 7, 0, 0xB0, 7, 60])
+                su_turn(2)
+                assert sub_held() == .Some(4_720)
+                // One refusal each: the fader lies still, and the next frame asks again.
+                left.with_mutex { mut n => n = 1 }
+                SuMidi.play([0xB0u8, 7, 0])
+                su_turn(3)
+                assert sub_held() == .Some(4_720)
+                su_turn(4)
+                assert sub_held().is_none() && sub_program(1)
+                left.with_mutex { mut n => n = 1 }
+                SuMidi.play([0xB0u8, 7, 127])
+                su_turn(5)
+                assert sub_held() == .Some(0) && sub_program(1)
+                su_turn(6)
+                assert sub_held().is_none() && sub_program(2) && ControlSurface.report().input.refused == 2
+
+                left.with_mutex { mut n => n = 1_000_000 }
+                SuMidi.play([0xB0u8, 7, 0])
+                for frame in 7..310 { sub_tick(frame) }
+                assert sub_held() == .Some(0) && sub_program(2)
+                // Ten seconds.
+                assert ControlSurface.report().input.refused == 2 + 15 && ControlSurface.report().stuck == 2
+                left.with_mutex { mut n => n = 0 }
+                for frame in 310..342 { sub_tick(frame) }
+                assert sub_held().is_none() && sub_program(1) && ControlSurface.report().stuck == 0
+
+                // Unplugged it is stuck all the same, until somebody ends it.
+                left.with_mutex { mut n => n = 1_000_000 }
+                SuMidi.play([0xB0u8, 7, 127])
+                for frame in 342..440 { sub_tick(frame) }
+                SuMidi.plug(.None)
+                for frame in 440..450 { sub_tick(frame) }
+                assert sub_held() == .Some(0) && ControlSurface.report().stuck == 2
+                left.with_mutex { mut n => n = 0 }
+                assert sub_other(.Commit, "by hand")
+                sub_tick(450)
+                assert sub_program(2) && ControlSurface.report().stuck == 0
+                ControlSurface.close()
+            } }
+        } }
+        let said = std.sys.Stdio.Capture.stderr_text()?
+        assert std.text.split(said, "the T-bar of mix 1 cannot be ended").len() == 3 && said.contains("mix tbar-cancel 1")
+    }
+}
