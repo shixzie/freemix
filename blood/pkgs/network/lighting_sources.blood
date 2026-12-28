@@ -1,6 +1,10 @@
 namespace freemix.network
 
+/// E1.31, network data loss: a source without a packet for so long is gone.
 pub const DMX_SOURCE_LOSS_MS: u64 = 2_500
+/// The same for Art-Net, which names no such time. A source that does not change may repeat its levels only about every
+/// four seconds, and a node that merges holds a failed source for ten.
+pub const ART_SOURCE_LOSS_MS: u64 = 10_000
 
 priv struct SacnSample {
     packet: SacnData

@@ -47,6 +47,7 @@ pub struct LightingReceiver {
     priv art_ms: u64 = 0
     priv now_ms: u64 = 0
     priv selected: Option<Vec<u8>> = .None
+    priv left: bool = false
     priv watches: Vec<LightingWatch>
 }
 
@@ -76,6 +77,7 @@ pub fn LightingReceiver.new(protocol: LightingProtocol, universe: u64, channels:
 
 priv fn select_lighting(mut r: LightingReceiver, source: Option<Vec<u8>>) {
     if r.selected == source { return }
+    if r.selected.is_some() { r.left = true }
     r.selected = source.clone()
     for watch in mut r.watches {
         watch.previous = .None
@@ -86,7 +88,7 @@ priv fn select_lighting(mut r: LightingReceiver, source: Option<Vec<u8>>) {
 priv fn lighting_signal(mut r: LightingReceiver, now_ms: u64) -> Option<DmxLevels> {
     r.now_ms = now_ms
     if r.protocol == .ArtNet {
-        if now_ms.saturating_sub(r.art_ms) >= DMX_SOURCE_LOSS_MS { r.art = .None }
+        if now_ms.saturating_sub(r.art_ms) >= ART_SOURCE_LOSS_MS { r.art = .None }
         if r.art is .Some(art) {
             let levels = art.levels.clone()
             select_lighting(mut r, .Some([art.physical]))
@@ -163,6 +165,14 @@ pub fn LightingReceiver.poll(mut r: LightingReceiver, now_ms: u64) -> Vec<Lighti
         }
     }
     move out
+}
+
+/// Whether the source was lost or another took over since the last call. Nobody
+/// stands behind what the old one changed any more.
+pub fn LightingReceiver.source_left(mut r: LightingReceiver) -> bool {
+    let left = r.left
+    r.left = false
+    left
 }
 
 /// A blackout interlock needs a sampled low level. A missing, unlearned

@@ -66,7 +66,7 @@ wasm_spec.sh	-	wabt	30	RC-011	scripts	survey	-
 wasm_compilers.sh	-	clang,lld,wabt,nodejs,npm	30	RC-011	scripts	survey	-
 surface_kernel.sh	-	-	30	RC-005	surfaces	survey	kernel
 surface_raw_midi.sh	freemix-surface-probe	-	40	RC-005	surfaces	check	kernel
-lighting.sh	freemixd,freemix-cli	-	30	VJ-008	surfaces	check	-
+lighting.sh	freemixd,freemix-cli	-	60	VJ-008	surfaces	check	-
 streamdeck_daemon.sh	freemixd,freemix-cli,freemix-surface-streamdeck	-	120	RC-005	surfaces	check
 web_operator_chromium.sh	freemix-web-probe	chromium	30	RC-007	web	check	chromium
 web_title_preview_chromium.sh	freemix-web-probe	chromium	140	GX-006	web	check	chromium
