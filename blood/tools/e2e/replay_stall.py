@@ -11,6 +11,7 @@ import mmap, os, shutil, struct, subprocess, sys, threading, time
 
 sys.path.insert(0, "tools/e2e")
 import replay_export as rx
+import replay_folders
 import replay_speed as rs
 from url_lib import server
 
@@ -23,10 +24,13 @@ class Daemon(rs.Daemon):
     def slow(self):
         return f"{self.dir}/slow"
 
-    def own_disks(self):
-        return f"{self.slow}/disks"
+    def __init__(self, name, folders):
+        self.folders = folders
+        super().__init__(name)
 
     def launch(self):
+        if self.folders:
+            replay_folders.give_folders(self, f"{self.slow}/disks")
         for d in ("store", "out"):
             os.makedirs(f"{self.slow}/{d}", exist_ok=True)
         self.args = [a.replace(f"{self.dir}/store", f"{self.slow}/store").replace(f"{self.dir}/out", f"{self.slow}/out") for a in self.args]
@@ -150,7 +154,7 @@ def one(case):
     for thread, w in sorted(waits.items(), key=lambda x: -len(x[1]))[:4]:
         print(f"  {case}: thread {thread} waited {len(w)} times over 50 ms, longest {sorted(w, reverse=True)[:3]}")
     if folders:
-        rs.no_blame(case, d)
+        replay_folders.no_blame(case, d)
     pictures(case, d)
 
 
