@@ -1,7 +1,7 @@
 namespace freemixd_main
 
 test "peer desk: a take in the queue goes on air only with the Preview of its press and of its sender's own commands" {
-    provide { std.sys.MemFs, std.sys.Random.Live, PeerClock, freemix.persistence.JournalLane.Live } {
+    provide { std.sys.MemFs, std.sys.Random.Live, PeerClock, LaneByHand } {
         let ready = ensure_daemon_bundle("aim.freemix")?
         let config = control_config_for(daemon_options("aim.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
         provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {

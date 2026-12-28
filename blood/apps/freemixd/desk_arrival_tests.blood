@@ -1,0 +1,195 @@
+namespace freemixd_main
+
+// A lighting desk and a vMix function on one control. The function came first and waits for its turn outside the queue
+// for the disk, because it has to look at the show. It counts from when it came, not from when it is sent.
+
+test "desk arrival: a desk's level waits for a call that came before it, and not for one that came after it" {
+    provide { LightingQueue.Live } {
+        // Nobody counts before a desk is served.
+        assert LightingQueue.place() == 0
+        assert LightingQueue.exchange(0, 1, .None, false).is_none()
+        let before = LightingQueue.place()
+        LightingQueue.offer([ll_order(1, true, 1)], 1)
+        LightingQueue.hold_after(before)
+        assert before == 1 && LightingQueue.exchange(2, 1, .None, false).is_none()
+        // The call is sent and lands. Its number is the one that it had when it came.
+        LightingQueue.placed("call", before)
+        LightingQueue.arrived("call", false)
+        LightingQueue.hold_after(0)
+        LightingQueue.landed([ll_landing("call", ll_order(1, false, 1), 0, false)])
+        assert LightingQueue.exchange(3, 2, .None, false) is .Some(item) && item.order == ll_order(1, true, 1)
+        LightingQueue.answer(2, .Some(3))
+        LightingQueue.offer([ll_order(1, false, 1)], 4)
+        let after = LightingQueue.place()
+        LightingQueue.hold_after(after)
+        assert after == 4 && LightingQueue.exchange(5, 3, .None, false) is .Some(item) && item.order == ll_order(1, false, 1)
+    }
+}
+
+test "desk arrival: a level that came before the call goes past one that moved on after it, and a press never does" {
+    provide { LightingQueue.Live } {
+        assert LightingQueue.exchange(0, 1, .None, false).is_none()
+        LightingQueue.offer([ll_gain(1, 40), ll_gain(2, 50)], 1)
+        let call = LightingQueue.place()
+        // The first fader moves on. Its new value stands where the old one did, and is later than the call.
+        LightingQueue.offer([ll_gain(1, 90)], 1)
+        LightingQueue.hold_after(call)
+        assert call == 3 && LightingQueue.overtakes(false, ll_strip(1), call)
+        assert !LightingQueue.overtakes(true, ll_strip(1), call) && !LightingQueue.overtakes(false, ll_strip(2), call)
+        assert LightingQueue.exchange(2, 1, .None, false) is .Some(item) && item.order == ll_gain(2, 50)
+        LightingQueue.answer(1, .Some(2))
+        assert LightingQueue.exchange(3, 2, .None, false).is_none()
+        // Whoever presses after a level does so with the level in the show.
+        LightingQueue.offer([ll_press()], 3)
+        assert LightingQueue.exchange(4, 2, .None, false).is_none()
+        LightingQueue.hold_after(0)
+        assert LightingQueue.exchange(5, 2, .None, false) is .Some(item) && item.order == ll_gain(1, 90)
+        LightingQueue.answer(2, .Some(3))
+        assert LightingQueue.exchange(6, 3, .None, false) is .Some(item) && item.is_press()
+    }
+}
+
+/// What the daemon does between two frames, so many times, with a disk that finishes one job each time.
+priv fn da_turns(mut disk: freemix.persistence.JournalWriter, mut now: u64, count: u64)
+    needs { freemix.persistence.JournalLane, std.sys.Fs, freemix.session_io.SessionIo, DaemonMaintenance, ControlSurface } {
+    for _ in 0..count {
+        let _ = freemix.session_io.SessionIo.poll_once(now)
+        let _ = disk.turn()
+        let _ = DaemonMaintenance.journal_turn(false)
+        for _ in 0..3 {
+            now += 5
+            ControlSurface.poll_once(now)
+        }
+    }
+}
+
+/// Serves the client, while the disk does nothing, until it has read so many lines. How many it has.
+priv fn da_read(client: std.os.Fd, mut got: std.bytes.Bytes, now: u64, count: u64) -> u64 needs { std.sys.Net, freemix.session_io.SessionIo } {
+    let lines: u64 = 0
+    for _ in 0..2_000 {
+        let _ = freemix.session_io.SessionIo.poll_once(now)
+        let _ = try std.sys.Net.recv_upto(client, mut got, 4096)
+        lines = 0
+        for b in got.view_of() { if b == '\n' { lines += 1 } }
+        if lines >= count { break }
+    }
+    lines
+}
+
+// The two tests below mount `ImportDesk` as the daemon does: every listener speaks to that one, and not to the show itself.
+
+test "desk arrival: whoever came last has the mute, also when a vMix function waited for its turn" {
+    for desk_last in [true, false] {
+        provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, LaneByHand, ImportQueue.Live } {
+            let options = daemon_options("arrival.freemix")?
+            let ready = ensure_daemon_bundle("arrival.freemix")?
+            let config = control_config_for(options, ready.project).with_checkpoint_cadence(0, 0)
+            provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+                let core = freemix.control.recover_control_core(config, "arrival.freemix")?
+                // `DetachedWorkers` has the queue off, so the live one goes inside.
+                provide { DetachedWorkers } { provide { LightingQueue.Live } { provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
+                    DaemonControlLayer(core, new_media()), LightingAlone, StaticTokens(options.keys), freemix.session_io.BearerRoles } {
+                    provide { ImportDesk([]) } { provide { freemix.server.SessionServer.Memory } { provide { LightingSurface(96),
+                        freemix.session_io.SessionIo.Live(socket_config(freemix.session_io.Ports { vmix_tcp: .Some(0) })) } {
+                        let disk = freemix.persistence.JournalWriter.new()
+                        freemix.persistence.JournalLane.begin()
+                        let bound = freemix.session_io.SessionIo.open()?
+                        defer freemix.session_io.SessionIo.close()
+                        let now: u64 = 5
+                        ControlSurface.poll_once(now)
+                        assert (try freemix.ingress.Authority.submit(pdt_admin(), ls_console("hush", true))) is .Err(.Pending)
+                        da_turns(mut disk, mut now, 12)
+                        std.test.assert_eq_str("still waiting after 12 turns of the writer", row_waits(), "nothing")
+                        assert ls_level(ll_strip(1)).muted
+                        let begun = DaemonMaintenance.revision()
+                        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(bound.vmix_tcp ?? 0), .None)?
+                        defer std.sys.Net.close_quiet(move client)
+                        std.sys.Net.set_nonblocking(client, true)?
+                        let got = std.bytes.Bytes.new()
+                        assert da_read(client, mut got, now, 1) == 1
+                        // This has nothing to do with faders, and the disk is slow.
+                        assert (try freemix.ingress.Authority.submit(pdt_admin(), pdt_name("step"))) is .Err(.Pending)
+                        if !desk_last {
+                            LightingQueue.offer([ll_order(1, true, 1)], now)
+                            now += 5
+                            ControlSurface.poll_once(now)
+                        }
+                        let text = std.bytes.Bytes.new()
+                        text.push_str("VERSION\r\nFUNCTION AudioOn Input=1\r\n")
+                        std.sys.Net.send(client, text.view_of())?
+                        // The answer to the first line shows that both have been read. The function has none yet.
+                        assert da_read(client, mut got, now, 2) == 2
+                        for _ in 0..3 { let _ = freemix.session_io.SessionIo.poll_once(now) }
+                        if desk_last {
+                            LightingQueue.offer([ll_order(1, true, 1)], now)
+                            now += 5
+                            ControlSurface.poll_once(now)
+                        }
+                        da_turns(mut disk, mut now, 40)
+                        std.test.assert_eq_str("still waiting after 40 turns of the writer", row_waits(), "nothing")
+                        assert da_read(client, mut got, now, 3) == 3 && got.to_str()?.ends_with("FUNCTION OK Completed\r\n")
+                        assert ls_level(ll_strip(1)).muted == desk_last
+                        // The name, the function's unmute and the desk's mute after it.
+                        if desk_last { assert DaemonMaintenance.revision() == begun + 3 }
+                        freemix.persistence.JournalLane.close()
+                        freemix.persistence.JournalLane.end()
+                    } } }
+                } } }
+            }
+        }
+    }
+}
+
+test "desk arrival: a vMix fade ends when the desk moves its fader while a step waits for the disk" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, LaneByHand, ImportQueue.Live } {
+        let options = daemon_options("fade.freemix")?
+        let ready = ensure_daemon_bundle("fade.freemix")?
+        let config = control_config_for(options, ready.project).with_checkpoint_cadence(0, 0)
+        provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "fade.freemix")?
+            // `DetachedWorkers` has the queue off, so the live one goes inside.
+            provide { DetachedWorkers } { provide { LightingQueue.Live } { provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
+                DaemonControlLayer(core, new_media()), LightingAlone, StaticTokens(options.keys), freemix.session_io.BearerRoles } {
+                provide { ImportDesk([]) } { provide { freemix.server.SessionServer.Memory } { provide { LightingSurface(97),
+                    freemix.session_io.SessionIo.Live(socket_config(freemix.session_io.Ports { vmix_tcp: .Some(0) })) } {
+                    let disk = freemix.persistence.JournalWriter.new()
+                    freemix.persistence.JournalLane.begin()
+                    let bound = freemix.session_io.SessionIo.open()?
+                    defer freemix.session_io.SessionIo.close()
+                    let now: u64 = 5
+                    ControlSurface.poll_once(now)
+                    let begun = DaemonMaintenance.revision()
+                    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(bound.vmix_tcp ?? 0), .None)?
+                    defer std.sys.Net.close_quiet(move client)
+                    std.sys.Net.set_nonblocking(client, true)?
+                    let got = std.bytes.Bytes.new()
+                    assert da_read(client, mut got, now, 1) == 1
+                    let text = std.bytes.Bytes.new()
+                    text.push_str("FUNCTION SetVolumeFade Input=1&Value=0,400\r\n")
+                    std.sys.Net.send(client, text.view_of())?
+                    // It has its answer at once, and the first step goes to the disk.
+                    assert da_read(client, mut got, now, 2) == 2 && got.to_str()?.ends_with("FUNCTION OK Completed\r\n")
+                    let _ = freemix.session_io.SessionIo.poll_once(now)
+                    assert freemix.ingress.Authority.waiting().is_some() && DaemonMaintenance.revision() == begun
+                    LightingQueue.offer([ll_gain(1, 200)], now)
+                    ControlSurface.poll_once(now)
+                    // The disk ends first, then the listener has its turn and then the desk, as in the daemon. Each time the
+                    // fade's next step is due.
+                    for _ in 0..30 {
+                        let _ = disk.turn()
+                        let _ = DaemonMaintenance.journal_turn(false)
+                        now += 45
+                        let _ = freemix.session_io.SessionIo.poll_once(now)
+                        ControlSurface.poll_once(now)
+                    }
+                    std.test.assert_eq_str("still waiting after 30 turns of the writer", row_waits(), "nothing")
+                    assert ls_level(ll_strip(1)).gain_millidb == ls_gain(200)
+                    // One step of the fade, and the desk's level.
+                    assert DaemonMaintenance.revision() == begun + 2
+                    freemix.persistence.JournalLane.close()
+                    freemix.persistence.JournalLane.end()
+                } } }
+            } } }
+        }
+    }
+}

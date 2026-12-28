@@ -285,8 +285,11 @@ Unless a section says otherwise: no question is asked before an action, the gate
   another motion where it is, and plays no title.
 - **vMix functions:** `OverlayInputN`, `In` and `Last` bring back a channel that is going
   off, and `Out` leaves it to end. `Off` and `AllOff` cut, also in the middle of a
-  transition; `AllOff` tries every channel and then reports the first that stayed on. On
-  the mixes 2 to 16 all of them cut.
+  transition; `AllOff` tries every channel and then reports the first that was refused. On
+  the web server's address one request waits about 100 ms: when the disk is slower, `AllOff`
+  names the first channel without an answer "and those after it". They may still go off, so
+  look at the show before you repeat it. vMix's own listeners wait for the answers. On the
+  mixes 2 to 16 all of them cut.
 - **Controls:** take, update, off (with or without a transition), next; add, move and
   remove in the queue; transition and length; position; border; outputs.
 - **Shows:** wanted and confirmed state for each channel. Confirmed means the state of
