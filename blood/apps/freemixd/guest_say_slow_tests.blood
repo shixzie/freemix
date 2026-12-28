@@ -71,3 +71,55 @@ test "web guests: on a slow disk a message goes out once and after its reservati
         } } } }
     } }
 }
+
+/// The writer reports that it did not write the record it was given. Waits if it was given none.
+priv fn gsl_lose_record() needs { freemix.persistence.JournalLane } {
+    let _ = freemix.persistence.JournalLane.next()
+    freemix.persistence.JournalLane.done(freemix.persistence.JournalDone { kind: .Append, result: .Err(.InvalidRecord { detail: "not written" }) })
+}
+
+test "web guests: a message whose reservation the disk loses while it waits is not sent, and asking for it starts no second one" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, GuestDice, freemix.persistence.JournalLane.Live, freemix.auth.AuthGate.Memory, GuestPictureQueue.Off,
+        Admissions.Off, freemix.ptz.PtzDesk.Off, freemix.playback.LiveClips.Off } { provide { freemix.persistence.ProjectPersistence.Behind } {
+        provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } { provide { GuestStudio.Live } {
+            let s = gs_stage()?
+            let core = freemix.control.ControlCore.demo(freemix.control.ControlConfig.demo().with_bundle("lost.freemix").with_checkpoint_cadence(0, 0))
+            let _ = freemix.control.save_control_project(mut core)?
+            let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move s.live)
+            defer { let _ = std.sync.Mutex.into_inner(move media) }
+            let desk = action_desk()
+            defer { let _ = std.sync.Mutex.into_inner(move desk) }
+            let receipts = media.with { live => delay_receipts(live) }
+            defer { let _ = std.sync.Mutex.into_inner(move receipts) }
+            let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+            let (ana, _) = gm_join(lobby, "Ana")?
+            let to = freemix.protocol.GuestAddress.Guest { guest: ana.guest.value }
+            let operator = td_caller(5, .Operator)
+            operator.web = true
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+
+            // The journal takes "not sent" as its outcome, or refuses that as well; then the desk remembers it, but not past the end of the show.
+            for (id, at, recorded, stop) in [("recorded", 1_000u64, true, false), ("unrecorded", 101_000, false, false), ("stop", 201_000, false, true)] {
+                let message = wdh_say(lobby, id, to, "Stand by")
+                assert web_desk_read(mut core, media, desk, receipts, operator, message, at) is .Result(.Rejected { code: "unavailable", retryable: true, .. })
+                gsl_lose_record()
+                core.land_journal(0)
+                assert turn_actions(media, mut core, desk, receipts, at + 100, false).is_empty()
+                assert web_desk_read(mut core, media, desk, receipts, operator, message, at + 150) is .Result(.Rejected { code: "journal_busy", .. })
+                if recorded { assert disk.turn() } else { gsl_lose_record() }
+                core.land_journal(0)
+                assert turn_actions(media, mut core, desk, receipts, at + 200, false).is_empty() && desk.with({ d => d.rows.is_empty() }) == recorded
+                // As often as the page asks: more than the five messages in ten seconds that an operator has.
+                for later in [300u64, 1_800, 3_300, 4_800, 6_300, 7_800, 9_300, 10_800] {
+                    assert web_desk_read(mut core, media, desk, receipts, operator, message, at + later) is .Result(.Rejected { code: "journal_busy", .. })
+                    assert turn_actions(media, mut core, desk, receipts, at + later, false).is_empty()
+                }
+                let end = if stop { at + 10_900 } else { at + 12_300 }
+                assert turn_actions(media, mut core, desk, receipts, end, stop).is_empty() && desk.with({ d => d.rows.is_empty() })
+                assert wdh_heard(ana)?.is_empty() && core.journal_sequence == 1
+            }
+            freemix.persistence.JournalLane.close()
+        } } } }
+    } }
+}
