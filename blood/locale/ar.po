@@ -3509,6 +3509,14 @@ msgctxt "web.cf1aa6cc5951"
 msgid "Preparing"
 msgstr "جارٍ التحضير"
 
+msgctxt "web.d2ec8436d445"
+msgid "No sound in the stream"
+msgstr "لا يوجد صوت في البث"
+
+msgctxt "web.5fdf30ead9ce"
+msgid "Live without its sound"
+msgstr "مباشر من دون صوته"
+
 msgctxt "web.a1794783aab7"
 msgid "Offline"
 msgstr "غير متصل"
