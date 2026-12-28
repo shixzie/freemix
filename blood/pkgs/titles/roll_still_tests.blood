@@ -1,0 +1,69 @@
+namespace freemix.titles
+
+// A roll that runs once as Preview shows it. Text and sizes are those of the
+// credit roll tests: three lines of 18 pixels for a box of 40.
+
+test "credit roll: standing still it is the picture that it passes when its box is full for the first time" {
+    let scene = roll_title("HHH HHH\nHH", RollFixture { direction: .UpOnce }, roll_style())?
+    let passed = render_scene_with(scene, TitleAssets.empty(), RenderOptions.hold(400))?
+    let rows = roll_rows(passed.video)
+    assert rows[0] < ROLL_Y + ROLL_LINE && rows[rows.len() - 1] >= ROLL_Y + ROLL_LINE
+    // Neither its speed nor its start nor the time of the title moves it.
+    let cases: Vec<(u32, u64)> = [(100, 0), (0, 0), (977, 0), (100, 5_000)]
+    for f in cases {
+        let still = roll_title("HHH HHH\nHH", RollFixture { direction: .UpOnce, speed: f.0, start_ms: f.1 }, roll_style())?
+        for time_ms in [0u64, 333, 900_000] {
+            let parts = TitleParts {}
+            still.stand_rolls(time_ms, mut parts)
+            let frame = render_scene_with(still, TitleAssets.empty(), RenderOptions { time_ms, phase: .Hold, parts })?
+            assert frame.video.data == passed.video.data && !frame.rolls_over
+        }
+    }
+}
+
+test "credit roll: standing still its first ink is on the highest row of its box, however far that hangs out of its line" {
+    let assets = ink_faces()?
+    for c in ink_cases() {
+        let still = ink_title(c, .UpOnce)?
+        let parts = TitleParts {}
+        still.stand_rolls(0, mut parts)
+        let rows = roll_rows(render_scene_with(still, assets, RenderOptions { time_ms: 0, phase: .Hold, parts })?.video)
+        assert rows[0] == ROLL_Y
+        still = ink_title(c, .UpOnce)?
+        assert roll_rows(render_scene_with(still, assets, RenderOptions.hold(41))?.video)[0] == ROLL_Y
+        assert roll_rows(render_scene_with(still, assets, RenderOptions.hold(39))?.video)[0] == ROLL_Y + 1
+    }
+}
+
+test "credit roll: standing still leaves the other tickers of the title where they are, and forgets an old speed" {
+    let scene = roll_title("HHH HHH\nHH", RollFixture { direction: .UpOnce }, roll_style())?
+    let box = Bounds.new(0, 0, 60, 20)
+    for row in [(2u64, TickerDirection.Up), (3, .Left)] {
+        let spec = TickerSpec { field: FieldId.new(1), direction: row.1, pixels_per_second: 50, gap_px: 6, starts_at_ms: 100 }
+        scene.elements.push(Element.new_ticker(ElementId.new(row.0), "Other", box, spec, roll_style()))
+    }
+    let roll = RollTime { time_ms: 640, part: MsPart { part: 1, whole: 3 }, running: true }
+    for given in [TitleParts {}, TitleParts { scene: MsPart { part: 1, whole: 3 } }, TitleParts { roll: .Some(roll) }] {
+        let before = scene.moment(700, .Hold, .None, given)
+        let still = scene.clone()
+        still.roll_points.push(RollPoint { element: ElementId.new(1), time_ms: 0, part: MsPart {}, px: 500 })
+        let parts = given
+        still.stand_rolls(700, mut parts)
+        let after = still.moment(700, .Hold, .None, parts)
+        assert before.rolls != [40u64].to_vec() && after.rolls == [40u64].to_vec() && after.live == before.live
+        assert parts.scene == given.scene && parts.phase == given.phase
+    }
+    // A title without such a roll is not touched.
+    let again = roll_title("HH", RollFixture {}, roll_style())?
+    let parts = TitleParts {}
+    again.stand_rolls(700, mut parts)
+    assert again.roll_points.is_empty() && parts == TitleParts {}
+}
+
+test "credit roll: standing still counts the height that the box is drawn with" {
+    let scene = roll_title("HHH HHH\nHH", RollFixture { direction: .UpOnce }, roll_style())?
+    scene.animation.tracks.push(AnimationTrack.single(ElementId.new(1), .Scale, 0, SCALE_IDENTITY_BP / 2))
+    let parts = TitleParts {}
+    scene.stand_rolls(0, mut parts)
+    assert scene.moment(0, .Hold, .None, parts).rolls == [20u64].to_vec()
+}

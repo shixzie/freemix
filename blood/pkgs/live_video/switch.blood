@@ -55,8 +55,9 @@ priv fn bus_source(
         .Mix(number) => {
             if !freemix.switcher.mix_configured(show.switcher, number) { fail VideoError.MissingBus }
             if left_out(cache.mixes, c, number) && show.switcher.mix(number) is .Some(mix) {
-                let base = switched(mut cache, c, show, project, sources, mix, depth + 1)?
-                let now = keyed(mut cache, c, show, project, sources, mix, .None, move base, depth + 1)?
+                let bank = bank_canvas(c)
+                let base = switched(mut cache, bank, show, project, sources, mix, depth + 1)?
+                let now = keyed(mut cache, bank, show, project, sources, mix, .None, move base, depth + 1)?
                 fade(mut now, mix.fade_to_black.position)?
                 return move now
             }
@@ -335,7 +336,7 @@ priv fn preview_picture(
     sources: [freemix.render.SourceFrame], mix: freemix.switcher.MixState,
 ) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     let .Some(source) = mix.preview else { fail VideoError.MissingBus }
-    let base = bus_source(mut cache, c, show, project, sources, source, 0)?
+    let base = bus_source(mut cache, preview_canvas(c), show, project, sources, source, 0)?
     previewed(mut cache, c, show, project, sources, .None, move base)?
 }
 
@@ -347,7 +348,7 @@ priv fn previewed(
     for n in 0..show.switcher.overlays.len() {
         if only is .Some(chosen) && (n >= chosen.len() || !chosen[n]) { continue }
         let .Some(id) = show.switcher.overlays[n].preview else { continue }
-        let frame = source_frame(mut cache, c, show, project, sources, id, 0)?
+        let frame = source_frame(mut cache, preview_canvas(c), show, project, sources, id, 0)?
         Raster.rows(mut base.data, c.width * 4, .Overlay { from: frame.data, c, layer: overlay_layer(c, show.switcher.overlays[n]), alpha: 255 })
     }
     move base

@@ -1,0 +1,39 @@
+namespace freemix.live_video
+
+// Preview shows a credit roll that runs once at its first full box, standing
+// still (`TitleScene.stand_rolls`). The bus being drawn decides, never the state
+// of the roll: a command that comes late must not flash a box full of credits
+// on Program.
+
+/// The canvas for what Preview itself shows: its source and the overlays that
+/// are in Preview only.
+priv fn preview_canvas(c: Canvas) -> Canvas {
+    let own = c
+    own.preview = true
+    own
+}
+
+/// The canvas for another bank inside that picture. It shows its Program.
+priv fn bank_canvas(c: Canvas) -> Canvas {
+    let own = c
+    own.preview = false
+    own
+}
+
+/// Whether the title at `t` is drawn with its rolls standing still. One that
+/// some Program shows runs in Preview too.
+priv fn rolls_stand(c: Canvas, show: freemix.engine.ShowState, t: u64) -> bool {
+    c.preview && !c.clip_local && show.titles[t].runtime.scene.rolls_once() &&
+        !freemix.engine.titles_on_program(show).contains(show.titles[t].input)
+}
+
+/// `live_title_picture` of such a title. It says nothing about the end of a
+/// roll. The picture stays the same, so the title cache draws it once.
+priv fn standing_title(mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, t: u64,
+    playback: freemix.titles.TitlePlayback) -> freemix.types.RawVideo fails { VideoError } {
+    let scene = show.titles[t].runtime.scene.clone()
+    let readings = if freemix.engine.has_production_clock(show, scene) { freemix.engine.bind_production_clocks(show, mut scene, show.utc_ms) } else { "" }
+    let still = playback
+    scene.stand_rolls(still.scene_time_ms, mut still.parts)
+    title_picture(mut cache, c, scene, still, readings)?
+}

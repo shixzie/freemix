@@ -87,6 +87,24 @@ def hears(d, want, what, limit=20):
     while (got := ended(d)) != want: need(time.monotonic() < end, "%s: the client is told %r and not %r" % (what, got, want))
 
 
+def previews(d, roll, name, limit=20):
+    """Puts the title on Preview, off air. One that runs once stands there with its first ink at the top of its box and the box
+    full; one that repeats waits below it. Program has nothing of either: the recording shows that."""
+    d.serial += 1
+    code, said = d.http("POST", "/api/switch/preview", {"input": TITLE, "idempotency_key": "roll-%d-%d" % (d.port, d.serial)})
+    need(code == 200, "%s: Preview does not take the title: %d %r" % (name, code, said[:200]))
+    seen, end = [], time.monotonic() + limit
+    while time.monotonic() < end and len(seen) < 5:
+        code, body = d.http("GET", "/api/monitor/preview")
+        r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", "-", "-vf", "scale=%d:%d" % (W, H), "-f", "rawvideo", "-pix_fmt", "gray", "-"], input=body, capture_output=True)
+        ink = [y for y in range(H) if max(r.stdout[y * W:(y + 1) * W]) > 128] if code == 200 and len(r.stdout) == W * H else None
+        # The last source is still there at first, and one row either way is the scaling.
+        full = bool(ink) and abs(ink[0] - BOX_Y) <= 1 and BOX_Y + LINE < ink[-1] < BOX_Y + BOX_H
+        seen = seen + [ink] if (full if roll == "once" else ink == []) else []
+        time.sleep(0.1)
+    need(len(seen) == 5 and all(ink == seen[0] for ink in seen), "%s: Preview shows the rows %r" % (name, ink and (ink[0], ink[-1])))
+
+
 def pictures(path, rate):
     """By the number of its frame, the first and the last row of the box with ink, or None for an empty one."""
     rows = run("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "frame=pts_time", "-of", "csv=p=0", path).decode().split()
@@ -133,7 +151,7 @@ def case(name, rate, roll):
     d = Daemon(P, new_show(name, rate), "--record-program", path, "--record-on-start")
     credits(d, roll)
     hears(d, [], "%s: off air" % name)
-    time.sleep(0.5)
+    previews(d, roll, name)
     take(d)
     time.sleep(4)
     if roll == "once":

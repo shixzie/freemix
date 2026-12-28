@@ -1,0 +1,24 @@
+namespace freemix.titles
+
+// A credit roll that runs once, as Preview shows it. Its start is an empty
+// box, which tells an operator nothing. So it stands where its box is full for
+// the first time: a place on the way it takes on Program, not a layout of its own.
+
+/// Stops every roll that runs once where it has come as far as its box is
+/// high: its first ink is at the top edge. `time_ms` and `parts` are the moment
+/// that is drawn. All else in the title stays at that moment.
+pub fn TitleScene.stand_rolls(mut scene: TitleScene, time_ms: u64, mut parts: TitleParts) {
+    if !scene.rolls_once() { return }
+    // Without a time of their own the other rolls go by the title's.
+    let now = parts.roll ?? RollTime { time_ms, part: parts.scene }
+    parts.roll = .Some(now)
+    for i in 0..scene.elements.len() {
+        let .Ticker { spec } = scene.elements[i].kind else { continue }
+        if spec.direction != .UpOnce { continue }
+        let id = scene.elements[i].id
+        let pose = sample_pose(scene.animation, id, i, time_ms, .Hold)
+        let px = scaled_rect(scene.elements[i].bounds, pose).height.to_u64()
+        scene.roll_points.retain { point => point.element != id }
+        scene.roll_points.push(RollPoint { element: id, time_ms: now.time_ms, part: now.part, px })
+    }
+}

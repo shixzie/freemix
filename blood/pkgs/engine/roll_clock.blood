@@ -3,6 +3,8 @@ namespace freemix.engine
 // Credit rolls start when their title begins to show on Program, whichever way
 // it gets there, and wait at their start everywhere else. The channels and the
 // buses are asked in every frame, so no way in can be forgotten.
+// Preview draws one that runs once further on (`TitleScene.stand_rolls`), which
+// does not change its clock.
 
 priv fn add_shown(mut out: Vec<freemix.types.InputId>, source: freemix.switcher.MixSource) {
     if source is .Input(id) && !out.contains(id) { out.push(id) }

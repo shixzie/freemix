@@ -158,6 +158,8 @@ priv struct Canvas {
     clip_local: bool = false
     /// Read a source on behalf of an alias: not its hold, nor its grade.
     shared: bool = false
+    /// This is what Preview shows: see `rolls_stand`.
+    preview: bool = false
 }
 
 priv fn valid_size(w: u64, h: u64) -> bool {
@@ -488,6 +490,7 @@ priv fn source_frame(
 /// always use the host's reading for this output frame.
 priv fn live_title_picture(mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, t: u64,
     playback: freemix.titles.TitlePlayback) -> freemix.types.RawVideo fails { VideoError } {
+    if rolls_stand(c, show, t) { return standing_title(mut cache, c, show, t, playback)? }
     if !freemix.engine.has_production_clock(show, show.titles[t].runtime.scene) {
         let picture = title_picture(mut cache, c, show.titles[t].runtime.scene, playback)?
         note_roll(mut cache, show, t, playback)

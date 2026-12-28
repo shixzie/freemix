@@ -1,0 +1,189 @@
+namespace freemix.live_video
+
+// The title of `roll_show`: a roll of two pixels a frame in a box of 20 pixels
+// that covers the canvas, so its box is full in the tenth frame after its start.
+// Input 1 is black and on Program, so whatever has ink is the title.
+
+priv const RP_BLACK: freemix.switcher.MixSource = .Input(freemix.types.InputId { value: 1 })
+priv const RP_TITLE: freemix.switcher.MixSource = .Input(freemix.types.InputId { value: 3 })
+priv const RP_FULL: u64 = 10
+
+priv fn rp_show(once: bool = true) -> freemix.engine.ShowState fails { freemix.titles.InstantiateError } {
+    let show = roll_show(once)?
+    show.switcher.overlays[0].source = .None
+    show.switcher.overlays[0].active = false
+    show.switcher.mixes[0].program = RP_BLACK
+    show.switcher.mixes[0].preview = .Some(RP_TITLE)
+    move show
+}
+
+priv fn rp_project() -> freemix.model.Project {
+    let project = freemix.model.Project {}
+    project.settings.video.dims = freemix.types.VideoDimensions { width: 320, height: 20 }
+    project
+}
+
+priv fn rp_tick(mut show: freemix.engine.ShowState) {
+    let engine = freemix.engine.EngineRuntime.new()
+    let frame = show.current_frame + 1
+    let _ = freemix.engine.tick_show(mut show, mut engine, frame, 0)
+}
+
+priv fn rp_cache(light: bool) -> Cache {
+    let cache = Cache.new()
+    cache.linear.enabled = light
+    move cache
+}
+
+priv fn rp_ink(f: freemix.types.RawVideo) -> bool {
+    for i in 0..f.data.len() { if i % 4 != 3 && f.data[i] != 0 { return true } }
+    false
+}
+
+priv fn rp_draw(mut cache: Cache, show: freemix.engine.ShowState, bus: Bus) -> freemix.types.RawVideo fails { VideoError } {
+    render(mut cache, show, rp_project(), [], bus, 320, 20)?
+}
+
+test "roll preview: Preview shows the first full box of a roll that runs once, and Program begins with an empty one" {
+    for light in [false, true] {
+        let show = rp_show()?
+        let cache = rp_cache(light)
+        rp_tick(mut show)
+        let still = rp_draw(mut cache, show, .Preview)?
+        assert rp_ink(still)
+        for _ in 0..30 {
+            rp_tick(mut show)
+            assert rp_draw(mut cache, show, .Preview)?.data == still.data && !rp_ink(rp_draw(mut cache, show, .Program)?)
+        }
+        // It stands still, so it was drawn once.
+        assert cache.titles.renders == 1 && cache.rolls.is_empty()
+        show.switcher.mixes[0].program = RP_TITLE
+        show.switcher.mixes[0].preview = .Some(RP_BLACK)
+        for n in 0..40u64 {
+            rp_tick(mut show)
+            let now = rp_draw(mut cache, show, .Program)?
+            assert rp_ink(now) == (n > 0 && n < 17) && (n != RP_FULL || now.data == still.data) && !rp_ink(rp_draw(mut cache, show, .Preview)?)
+        }
+        // Cut away, it stands there again.
+        show.switcher.mixes[0].program = RP_BLACK
+        show.switcher.mixes[0].preview = .Some(RP_TITLE)
+        rp_tick(mut show)
+        assert rp_draw(mut cache, show, .Preview)?.data == still.data
+    }
+}
+
+test "roll preview: a command that comes late never puts the full box on a Program" {
+    for light in [false, true] {
+        let show = rp_show()?
+        rp_tick(mut show)
+        // Program has the title and no frame of the show has started its roll.
+        show.switcher.mixes[0].program = RP_TITLE
+        for bus in [Bus.Program, .Preview, .Input(freemix.switcher.input(3))] { assert !rp_ink(rp_draw(mut rp_cache(light), show, bus)?) }
+        // The same on an overlay, which an output of Preview draws too.
+        show.switcher.mixes[0].program = RP_BLACK
+        show.switcher.mixes[0].preview = .Some(RP_BLACK)
+        show.switcher.overlays[0].take(freemix.switcher.input(3))
+        let project = rp_project()
+        for n in 1..=2 { project.outputs.push(freemix.model.Output { id: oid(n) }) }
+        project.logical_outputs.push(freemix.model.LogicalOutputConfig { slot: 1, output: oid(1), source: .Program, overlays: .All })
+        project.logical_outputs.push(freemix.model.LogicalOutputConfig { slot: 2, output: oid(2), source: .Preview, overlays: .All })
+        for n in 1..=2 { assert !rp_ink(render_output(mut rp_cache(light), show, project, [], oid(n), 320, 20)?) }
+        // Another bank inside Preview shows its Program, whatever the engine knows of it.
+        let c = preview_canvas(owned_canvas(320, 20))
+        show.switcher.overlays[0].source = .None
+        show.switcher.overlays[0].active = false
+        assert rolls_stand(c, show, 0) && !rolls_stand(bank_canvas(c), show, 0) && !rolls_stand(owned_canvas(320, 20), show, 0)
+        // The clip of a Stinger goes by a time of its own.
+        c.clip_local = true
+        assert !rolls_stand(c, show, 0)
+    }
+}
+
+test "roll preview: every picture of Preview shows it, under each way the title can be there, and an input's own picture does not" {
+    for light in [false, true] {
+        let show = rp_show()?
+        rp_tick(mut show)
+        let still = rp_draw(mut rp_cache(light), show, .Preview)?
+        assert !rp_ink(rp_draw(mut rp_cache(light), show, .Input(freemix.switcher.input(3)))?)
+        let project = rp_project()
+        project.outputs.push(freemix.model.Output { id: oid(1) })
+        project.logical_outputs.push(freemix.model.LogicalOutputConfig { slot: 1, output: oid(1), source: .Preview, overlays: .All })
+        assert render_output(mut rp_cache(light), show, project, [], oid(1), 320, 20)?.data == still.data
+        // Under another name, in a scene, and on an overlay that is in Preview only.
+        add_alias(mut show, 21, .Alias { target: vid(3), crop: .None, effects: [], opacity: 255, mask: .None })
+        show.switcher.mixes[0].preview = .Some(.Input(vid(21)))
+        assert rp_ink(rp_draw(mut rp_cache(light), show, .Preview)?)
+        show.scenes.push(freemix.model.Scene { id: SR_SCENE, layers: [sr_layer(1, .Input { id: vid(3) }, 0, 0, 320, 20)].to_vec() })
+        show.inputs[1].source = .Scene { scene: SR_SCENE }
+        show.switcher.mixes[0].preview = .Some(.Input(vid(2)))
+        assert rp_ink(rp_draw(mut rp_cache(light), show, .Preview)?) && !rp_ink(rp_draw(mut rp_cache(light), show, .Scene(SR_SCENE))?)
+        show.switcher.mixes[0].preview = .Some(RP_BLACK)
+        show.switcher.overlays[1].preview = .Some(vid(3))
+        assert rp_ink(rp_draw(mut rp_cache(light), show, .Preview)?)
+        assert rp_ink(render_output(mut rp_cache(light), show, project, [], oid(1), 320, 20)?)
+        assert !rp_ink(rp_draw(mut rp_cache(light), show, .Program)?)
+        // On a Program anywhere, it runs in Preview too.
+        show.switcher.mixes.push(chain_mix(2, RP_TITLE))
+        rp_tick(mut show)
+        assert !rp_ink(rp_draw(mut rp_cache(light), show, .Preview)?)
+        rp_tick(mut show)
+        assert rp_ink(rp_draw(mut rp_cache(light), show, .Preview)?)
+    }
+}
+
+test "roll preview: the Preview tile of a multiview shows it and the title's own tile waits" {
+    let show = rp_show()?
+    rp_tick(mut show)
+    let project = mv_project(mv_plain([freemix.model.MultiviewSource.Program, .Preview, mv_input(3), mv_input(1)]))
+    project.safe_area_guides.title = false
+    let p = render_multiview(mut Cache.new(), show, project, [], 1, .Multiview, 640, 360, .None, .None)?
+    assert p.failures.is_empty()
+    let inked: [bool; 4] = [false, false, false, false]
+    for y in 0..360u64 { for x in 0..640u64 { if mv_pixel(p, x, y) != (0, 0, 0) { inked[y / 180 * 2 + x / 320] = true } } }
+    assert inked == [false, true, false, false]
+}
+
+test "roll preview: a roll that repeats is as it was" {
+    let show = rp_show(false)?
+    for _ in 0..30 {
+        rp_tick(mut show)
+        assert !rolls_stand(preview_canvas(owned_canvas(320, 20)), show, 0) && !rp_ink(rp_draw(mut Cache.new(), show, .Preview)?)
+    }
+}
+
+test "roll preview: a scene that is kept as one picture changes between Preview and its own picture" {
+    let show = rp_show()?
+    rp_tick(mut show)
+    show.scenes.push(freemix.model.Scene { id: SR_SCENE, layers: [sr_layer(1, .Input { id: vid(3) }, 0, 0, 320, 20)].to_vec() })
+    show.scene_flatten.push(freemix.model.SceneFlattenEntry { scene: SR_SCENE, mode: .Precompose })
+    show.inputs[1].source = .Scene { scene: SR_SCENE }
+    show.switcher.mixes[0].preview = .Some(.Input(vid(2)))
+    let r = ReuseRig { show, project: rp_project(), sources: [] }
+    for bus in [Bus.Preview, .Scene(SR_SCENE), .Preview, .Scene(SR_SCENE)] {
+        let again: u64 = 0
+        for _ in 0..200 { if sr_next(mut r, bus, 320, 20)? { again += 1 } }
+        assert again > 0
+    }
+    let _ = sr_next(mut r, .Scene(SR_SCENE), 320, 20)?
+    // `sr_next` holds each against a fresh one.
+    for _ in 0..4 { for bus in [Bus.Preview, .Scene(SR_SCENE)] { let _ = sr_next(mut r, bus, 320, 20)? } }
+}
+
+test "roll preview: the picture of a draft shows the first full box with the draft's text, also after the roll is over" {
+    let show = rp_show()?
+    rp_tick(mut show)
+    let cache = Cache.new()
+    let still = rp_draw(mut Cache.new(), show, .Preview)?
+    for on_air in [false, true] {
+        if on_air { show.switcher.mixes[0].program = RP_TITLE }
+        for _ in 0..200 { rp_tick(mut show) }
+        let job = prepare_title_preview(show, freemix.switcher.input(3), 0, [], 320, 20)?
+        let drawn = cache.draw_title_preview(job)?
+        assert drawn.picture.data == live_title_picture(mut Cache.new(), preview_canvas(owned_canvas(320, 20)), rp_show()?, 0, show.titles[0].runtime.playback)?.data
+        for i in 0..320u64 * 20 { if still.data[i * 4] != 0 { assert drawn.picture.data[i * 4 + 3] != 0 } }
+        // What the snapshot takes along is chosen for the picture that is drawn.
+        assert cache.snapshot_title_preview(move job)?.draw()?.picture.data == drawn.picture.data
+        let empty = prepare_title_preview(show, freemix.switcher.input(3), 0, [tp_set(1, .Text(""))], 320, 20)?
+        assert !rp_ink(cache.draw_title_preview(empty)?.picture)
+    }
+}

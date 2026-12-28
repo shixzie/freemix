@@ -71,7 +71,7 @@ priv fn feed_frame(
         }
         .Preview => {
             let .Some(source) = mix.preview else { fail VideoError.MissingBus }
-            bus_source(mut cache, c, show, project, sources, source, 0)?
+            bus_source(mut cache, preview_canvas(c), show, project, sources, source, 0)?
         }
         .Input(input) => bus_source(mut cache, c, show, project, sources, .Input(input), 0)?
         .Scene(_) => fail VideoError.InvalidOutput(id.value)

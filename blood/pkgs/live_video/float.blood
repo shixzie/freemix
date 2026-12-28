@@ -515,8 +515,9 @@ priv fn float_bus_source(
         .Mix(number) => {
             if !freemix.switcher.mix_configured(show.switcher, number) { fail VideoError.MissingBus }
             if left_out(cache.mixes, c, number) && show.switcher.mix(number) is .Some(mix) {
-                let base = float_switched(mut cache, mut run, c, show, project, sources, mix, depth + 1)?
-                let now = float_keyed(mut cache, mut run, c, show, project, sources, mix, .None, move base)?
+                let bank = bank_canvas(c)
+                let base = float_switched(mut cache, mut run, bank, show, project, sources, mix, depth + 1)?
+                let now = float_keyed(mut cache, mut run, bank, show, project, sources, mix, .None, move base)?
                 return float_program_look(mut cache, run, show, move now, mix.fade_to_black.position, false)?
             }
             previous_light(run, cache.mixes, c, number)?
@@ -675,7 +676,7 @@ priv fn float_preview(
     sources: [freemix.render.SourceFrame], mix: freemix.switcher.MixState,
 ) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
     let .Some(source) = mix.preview else { fail VideoError.MissingBus }
-    let base = float_bus_source(mut cache, mut run, c, show, project, sources, source, 0)?
+    let base = float_bus_source(mut cache, mut run, preview_canvas(c), show, project, sources, source, 0)?
     float_previewed(mut cache, mut run, c, show, project, sources, .None, move base)?
 }
 
@@ -690,7 +691,7 @@ priv fn float_previewed(
         let .Some(id) = show.switcher.overlays[n].preview else { continue }
         let layer = overlay_layer(c, show.switcher.overlays[n])
         layer.alpha_mode = .Premultiplied
-        let p = float_source(mut cache, mut run, c, show, project, sources, id, 0)?
+        let p = float_source(mut cache, mut run, preview_canvas(c), show, project, sources, id, 0)?
         float_paint(c, mut base, layer, p, 1.0)?
         float_done(move p)
     }
@@ -906,7 +907,7 @@ priv fn float_feed(
         }
         .Preview => {
             let .Some(source) = mix.preview else { fail VideoError.MissingBus }
-            float_bus_source(mut cache, mut run, c, show, project, sources, source, 0)?
+            float_bus_source(mut cache, mut run, preview_canvas(c), show, project, sources, source, 0)?
         }
         .Input(input) => float_bus_source(mut cache, mut run, c, show, project, sources, .Input(input), 0)?
         .Scene(_) => fail VideoError.InvalidOutput(id.value)

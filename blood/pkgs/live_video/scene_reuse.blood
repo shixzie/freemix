@@ -371,7 +371,7 @@ priv fn input_facts(
         .Color { .. } => true
         .Bars => still_pattern(mut facts, project, id)
         .Scene { scene } => scene_facts(mut facts, cache, scene_ground(c), show, project, sources, scene, depth + 1)?
-        .Title => title_facts(mut facts, cache, show, id)
+        .Title => title_facts(mut facts, cache, show, id, .Some(c))
         _ => false
     }
 }
@@ -388,11 +388,13 @@ priv fn still_pattern(mut facts: SceneFacts, project: freemix.model.Project, id:
     false
 }
 
-priv fn title_facts(mut facts: SceneFacts, cache: Cache, show: freemix.engine.ShowState, id: freemix.types.InputId) -> bool {
+priv fn title_facts(mut facts: SceneFacts, cache: Cache, show: freemix.engine.ShowState, id: freemix.types.InputId,
+    c: Option<Canvas> = .None) -> bool {
     let .Some(t) = show.title_index(id) else { return false }
     let playback = show.titles[t].runtime.playback
     let scene = show.titles[t].runtime.scene.clone()
     let readings = if freemix.engine.has_production_clock(show, scene) { freemix.engine.bind_production_clocks(show, mut scene, show.utc_ms) } else { "" }
+    if c is .Some(canvas) && rolls_stand(canvas, show, t) { scene.stand_rolls(playback.scene_time_ms, mut playback.parts) }
     let phase = playback.animation_phase()
     let moment = scene.moment(playback.scene_time_ms, phase, .Some(playback.phase_elapsed_ms), playback.parts)
     facts.list.push(.Title { scene: move scene, moment: move moment, readings: move readings, assets: cache.asset_revision })
