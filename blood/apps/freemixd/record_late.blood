@@ -133,6 +133,14 @@ priv fn note_open_hole(mut d: Destination) {
     if d.fed is .Some(last) { note_hole(mut d, d.tick.saturating_sub(last).saturating_sub(1)) }
 }
 
+priv fn remember_losses(mut d: Destination, more: EarlierTakes) {
+    if more == (EarlierTakes {}) { return }
+    let sum = d.status.earlier_takes ?? EarlierTakes {}
+    d.status.earlier_takes = .Some(EarlierTakes {
+        dropped: sum.dropped + more.dropped, repeated: sum.repeated + more.repeated, silent: sum.silent + more.silent, disk_lost: sum.disk_lost + more.disk_lost,
+    })
+}
+
 /// What a recorder counts for one take starts over.
 priv fn fresh_take(mut d: Destination) {
     d.take += 1
@@ -141,6 +149,8 @@ priv fn fresh_take(mut d: Destination) {
     d.paused = false
     d.again = 0
     if !d.recorder { return }
+    let was = EarlierTakes { dropped: d.status.dropped, repeated: d.status.repeated, silent: d.status.silent, disk_lost: d.finished_disk.lost }
+    remember_losses(mut d, was)
     d.status.dropped = 0
     d.status.repeated = 0
     d.status.silent = 0

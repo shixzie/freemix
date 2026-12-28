@@ -274,7 +274,9 @@ priv struct AgentRecorderView {
     remainingSeconds: Option<str> = .None
     /// `skipped` and `repeated` together, as the daemon counts them.
     dropped: Option<str> = .None
-    /// Of this take: ticks that no file was given, pictures that a failed file may lack, and that failure.
+    /// Of this take: `skipped` ticks that no file was given and `unconfirmed` pictures that a failed file may lack,
+    /// `missing` in all, and that failure.
+    missing: Option<str> = .None
     skipped: Option<str> = .None
     unconfirmed: Option<str> = .None
     cutBy: Option<str> = .None
@@ -333,6 +335,7 @@ priv fn agent_recorder(mut r: AgentRecorderView, sample: freemix.protocol.Record
     r.skipped = .Some("${sample.skipped_frames()}")
     r.unconfirmed = .Some("${sample.unconfirmed_frames()}")
     let gaps = sample.gaps ?? freemix.protocol.RecordingGaps { repeated: 0, silent: 0, missing: 0 }
+    r.missing = .Some("${gaps.missing}")
     r.repeated = .Some("${gaps.repeated}")
     r.silent = .Some("${gaps.silent}")
     if gaps.cut_by is .Some(why) { r.cutBy = .Some(why.token()) }

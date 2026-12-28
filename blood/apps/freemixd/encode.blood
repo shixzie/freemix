@@ -161,7 +161,11 @@ priv fn TakeDisk.count(mut disk: TakeDisk, st: freemix.live_sink.SinkStatus) {
 priv fn note_disk(mut d: Destination, st: freemix.live_sink.SinkStatus, take: u64) {
     if !d.recorder { return }
     if st.ended { remember_file_end(mut d, st) }
-    if d.take != take { return }
+    if d.take != take {
+        // A take counts only its files that had ended when the next began.
+        if st.ended { remember_losses(mut d, EarlierTakes { disk_lost: st.lost_frames }) }
+        return
+    }
     if d.newest == .Some(st.handle) { file_state(mut d, st) }
     d.take_disk.count(st)
     if st.ended { d.finished_disk.count(st) }

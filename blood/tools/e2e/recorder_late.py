@@ -175,7 +175,7 @@ def stopped():
     row, (sample, line), (whole, calm) = d.last[slot - 1], d.told(slot), d.told(3 - slot)
     gaps = sample.get("gaps") or {}
     check("a session is told what the files lack, and why", gaps.get("missing", 0) == row["missing"] > 0 and (gaps.get("cut_by") or {}).get("code") == "FfmpegExited", (sample, row))
-    check("the command line says the same", " unconfirmed=%d " % (row["missing"] - row["dropped"]) in line + " " and " cut_by=ffmpeg_exited" in line and " dropped=" not in line, line)
+    check("the command line says the same", " unconfirmed=%d " % (row["missing"] - row["dropped"]) in line + " " and " cut_by=ffmpeg_exited" in line and " missing=%d " % row["missing"] in line + " ", line)
     check("nothing is missing from the other recorder", (whole.get("gaps") or {}).get("missing", 0) == 0 and " skipped=" not in calm and " unconfirmed=" not in calm, (whole, calm))
     code, seconds, log = d.end()
     check("the daemon ends in order", code == 0, "%s after %.1f s" % (code, seconds))

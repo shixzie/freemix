@@ -430,3 +430,51 @@ test "recording gaps: a recording that is stopped while it runs, or after the di
         assert full.status.missing == 6
     }
 }
+
+test "recording gaps: the closing log counts every take since the launch, not the last one alone" {
+    provide { RlSinks(100, 3), StorageReadings([]) } {
+        let show = freemix.engine.ShowState.demo()
+        let d = rl_slot()?
+        for t in 0..350 { rl_tick(mut d, t) }
+        d.status.repeated = 5
+        d.status.silent = 2
+        d.tick = 350
+        set_desired(mut d, false, show, 350 * 40)
+        // The first take: 300 of 350 ticks went to three files, which then fail with 80 pictures each.
+        for id in [1u64, 2, 3] { RlStage.fail(id, .DrainTimeout, 80) }
+        refresh_sink(mut d, 350 * 40)
+        assert d.status.dropped == 50 && d.status.cut == 60 && d.finishing.is_empty()
+        fresh_take(mut d)
+        d.latched = false
+        d.status.desired = true
+        for t in 400..410 { rl_tick(mut d, t) }
+        d.status.repeated = 1
+        assert d.status.dropped == 0 && d.status.earlier_takes == .Some(EarlierTakes { dropped: 50, repeated: 5, silent: 2 })
+        // The third take has lost nothing, and the figures stay.
+        fresh_take(mut d)
+        let lines = closing_lines(d.status)
+        assert lines.contains("freemixd: recorder 1: ${d.status.accepted - 60} frames recorded")
+        assert lines.contains("freemixd: recorder 1: could not keep up: 6 pictures repeated, 2 of them silent, 110 ticks lost")
+    }
+}
+
+test "recording gaps: the closing log counts what the disk was too slow for in every take, once" {
+    let d = rl_slot()?
+    let st = freemix.live_sink.SinkStatus {
+        handle: freemix.live_sink.SinkHandle { id: 1 }, phase: .Finished, ended: true, accepted_frames: 20, accepted_samples: 0, dropped_frames: 0, repaired_values: 0,
+        queued_frames: 0, queued_bytes: 0, encoded_frames: 20, encoded_us: 0, output_bytes: 0, committed_frames: 13, lost_frames: 7,
+    }
+    // One file of the first take ends in its take, another one only after the next has begun.
+    note_disk(mut d, st, 1)
+    fresh_take(mut d)
+    st.lost_frames = 4
+    st.ended = false
+    note_disk(mut d, st, 1)
+    st.ended = true
+    note_disk(mut d, st, 1)
+    d.status.recording = .Some(freemix.protocol.RecordingTake { number: 2, opened: true, lost_frames: 2 })
+    assert d.status.earlier_takes == .Some(EarlierTakes { disk_lost: 11 })
+    assert closing_lines(d.status) == ["freemixd: recorder 1: the disk was too slow for 13 frames; the files lack them and keep their time"].to_vec()
+    // An output that lost nothing says nothing of it.
+    assert closing_lines(DestinationStatus { kind: "stream", id: 2, output: .None, accepted: 9 }).is_empty()
+}
