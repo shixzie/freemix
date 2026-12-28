@@ -296,20 +296,22 @@ priv fn agent_guides(words: [str]) -> freemix.protocol.ProjectGuides fails { Age
     guides
 }
 
+priv fn agent_guide_words(args: std.json.Value) -> Vec<str> fails { AgentError } {
+    let words: Vec<str> = []
+    // An empty list draws no guides. `gx_rows` wants at least one row.
+    if !(args.get_view("guides") is .Some(list) && list.is_array() && list.len() == 0) {
+        words = gx_rows<str>(args, "guides", 5 + freemix.protocol.MAX_GUIDE_BOXES)?
+    }
+    words
+}
+
 priv fn agent_extra_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
     if path == "mixes.cutTo" { return .Change(.Bank { operation: .SecondaryMixCutTo { number: freemix.protocol.WireMixNumber { number: agent_int(args, "mix")?.to_u8() }, source: agent_bus_source(args, "source")? } }) }
     if path == "playlist.set" { return .Change(.Playlist { operation: agent_playlist_set(args)? }) }
     if path == "replay.configure" { return .Change(.Replay { operation: .Configure { settings: agent_replay_settings(args)? } }) }
     if path == "outputs.routes" { return .Snapshot }
     if path == "outputs.setRoute" || path == "outputs.clearRoute" || path.starts_with("outputs.setFade") { return .Change(agent_output_change(path, args)?) }
-    if path == "outputs.setGuides" {
-        let words: Vec<str> = []
-        // An empty list draws no guides. `gx_rows` wants at least one row.
-        if !(args.get_view("guides") is .Some(list) && list.is_array() && list.len() == 0) {
-            words = gx_rows<str>(args, "guides", 5 + freemix.protocol.MAX_GUIDE_BOXES)?
-        }
-        return .Change(.SetProjectGuides { guides: agent_guides(words)? })
-    }
+    if path == "outputs.setGuides" { return .Change(.SetProjectGuides { guides: agent_guides(agent_guide_words(args)?)? }) }
     if path.starts_with("alerts.") {
         let action: freemix.protocol.HealthAlertAction = if path == "alerts.silence" { .Silence { duration_ms: agent_int(args, "minutes")?.to_u64() * 60_000 } } else { .Unsilence }
         return .Ask(.HealthAlertRequest(freemix.protocol.HealthAlertRequest { action, ..alert_request(id, agent_rule(args)?, 1) }))
