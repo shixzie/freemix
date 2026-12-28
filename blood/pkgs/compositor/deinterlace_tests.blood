@@ -130,7 +130,7 @@ priv fn di_smooth(d: [u8], line: u64) -> Vec<u8> {
 
 /// Prints how near each mode comes to the progressive picture, and says what
 /// mode 3 does worse than it may. `still` is what it must reach where nothing moves.
-priv fn di_judge(moves: [FieldMove], still: f64) -> Vec<str> {
+priv fn di_judge(moves: [FieldMove], still: f64) -> Vec<str> needs { std.sys.Stdio } {
     let wrong: Vec<str> = []
     let table: Vec<str> = ["DEINTERLACE dB against the progressive picture (combed pixels)"]
     for m in moves {
@@ -156,7 +156,7 @@ priv fn di_judge(moves: [FieldMove], still: f64) -> Vec<str> {
             if combs[3] * 10 > before { wrong.push("${name}: combs are left") }
         }
     }
-    provide { std.sys.SystemStdio } { for row in table { std.sys.Stdio.eprintln(row) } }
+    for row in table { std.sys.Stdio.eprintln(row) }
     wrong
 }
 
@@ -173,7 +173,8 @@ test "deinterlace: the adaptive mode keeps a still picture and takes the combs o
         // level line under noise: 1.65 without them.
         FieldMove { dy: 3, ahead: 0.01 }, FieldMove { dx: 5, dy: 3, ahead: 1.80 },
         FieldMove { dx: 4, object: true, ahead: 9.54 }, FieldMove { dx: 12, dy: 5, object: true, ahead: 8.35 }]
-    assert di_judge(moves, 44.28) == []
+    let wrong = provide { std.sys.SystemStdio } { di_judge(moves, 44.28) }
+    assert wrong == []
 }
 
 test "deinterlace: the known limit of the adaptive mode on a test card with hard edges and hairlines" {
@@ -188,11 +189,13 @@ test "deinterlace: the known limit of the adaptive mode on a test card with hard
         FieldMove { dx: 13, hard: true, ahead: 0.01 }, FieldMove { dy: 1, hard: true, ahead: -2.63 }, FieldMove { dy: 2, hard: true, ahead: -1.87 },
         FieldMove { dy: 3, hard: true, ahead: -1.70 }, FieldMove { dx: 5, dy: 3, hard: true, ahead: -1.19 },
         FieldMove { dx: 4, hard: true, object: true, ahead: 2.72 }, FieldMove { dx: 12, dy: 5, hard: true, object: true, ahead: 2.59 }]
-    assert di_judge(moves, 22.29) == []
+    let wrong = provide { std.sys.SystemStdio } { di_judge(moves, 22.29) }
+    assert wrong == []
 }
 
 test "deinterlace: a still level line does not flicker under noise, on either field" {
     let (width, height): (u64, u64) = (320, 24)
+    let faults: Vec<str> = []
     // Noise as strong as `sigma` codes, the same in all colours or not.
     for grey in [false, true] {
         for sigma in [1i64, 2] {
@@ -217,10 +220,11 @@ test "deinterlace: a still level line does not flicker under noise, on either fi
                     }
                     last = move out
                 }
-                assert (grey, sigma, at, wrong, jumps) == (grey, sigma, at, 0u64, 0u64)
+                if wrong + jumps > 0 { faults.push("grey ${grey}, sigma ${sigma}, line ${at}: ${wrong} wrong samples, ${jumps} jumps") }
             }
         }
     }
+    assert faults == []
 }
 
 test "deinterlace: the adaptive mode gives back a still picture without single lines byte for byte" {
@@ -298,6 +302,25 @@ test "deinterlace: rows and float take the decisions of the plain 8-bit form on 
                 }
             }
         }
+    }
+}
+
+test "deinterlace: the adaptive mode makes the pictures that the shader's functions make" {
+    // The sums come from the field functions of `EFFECTS_MSL` in pkgs/metal,
+    // compiled as C++ and run on these pictures; no GPU took part. Whoever
+    // changes the rule changes both and takes the sums again.
+    let sums: [(u64, u64, u64); 10] = [
+        (1u64, 1u64, 3635690025u64), (1, 8, 689761760), (17, 1, 2351301569), (7, 4, 525329935),
+        (8, 5, 1702693969), (9, 6, 3124559499), (19, 23, 2413594065), (61, 24, 3536211958),
+        (128, 7, 1843043758), (91, 35, 3280966540)]
+    for (width, height, want) in sums {
+        let from: Vec<u8> = []
+        for y in 0..height { for x in 0..width { for k in 0..4u64 {
+            from.push(((x * 7 + y / 3 * 40 + k * 30 + y % 2 * (x / 16 % 2) * 90 + x * y * 13 % 23) % 256).to_u8())
+        } } }
+        let sum: u64 = 1_469_598_103
+        for v in apply_video_effect(from, width, height, .Deinterlace { mode: 3 }) { sum = (sum * 31 + v.to_u64()) % 4_294_967_291 }
+        assert sum == want
     }
 }
 
