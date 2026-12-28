@@ -151,7 +151,7 @@ priv fn doctor_browser(engine: str, version: DoctorSaid, page: DoctorSaid) -> Do
     let fix = "Install Chromium from the system's packages. Ubuntu has only a snap, which does not work: install the .deb file of Google Chrome there, from google.com/chrome."
     // Ubuntu puts a script in the place of Chromium. It asks for the snap or starts it, and snap refuses a closed environment.
     if version.code != .Some(0) && (version.err.contains(" snap ") || version.out.contains(" snap ")) {
-        return DoctorRow { id, state: .Warning, word: "snap", text: "this Chromium is a snap, which cannot run as FreeMix starts it; web pages cannot be inputs", fix: "Install the .deb file of Google Chrome, from google.com/chrome. FreeMix finds it by itself, and the snap can stay." }
+        return doctor_snap(false)
     }
     if version.code != .Some(0) || release.is_empty() {
         return DoctorRow { id, state: .Warning, word: "silent", text: "Chromium does not start: ${engine}", fix }
@@ -166,11 +166,66 @@ priv fn doctor_browser(engine: str, version: DoctorSaid, page: DoctorSaid) -> Do
     DoctorRow { id, state: .Warning, word: "silent", text: "Chromium ${release} starts but shows no page", fix }
 }
 
+/// `named`: freemixd was told to use it, so another browser helps only without that option.
+priv fn doctor_snap(named: bool) -> DoctorRow {
+    let fix = if named { "Install the .deb file of Google Chrome, from google.com/chrome, as INSTALL.md describes under Package, and start freemixd without --browser-engine. The snap can stay." }
+        else { "Install the .deb file of Google Chrome, from google.com/chrome, as INSTALL.md describes under Package. FreeMix finds it by itself, and the snap can stay." }
+    DoctorRow { id: "web.chromium", state: .Warning, word: "snap", text: "this Chromium is a snap, which cannot run as FreeMix starts it; web pages cannot be inputs", fix }
+}
+
+/// The browser that a freemixd was started with, from its command line. Its other words are never told: they can hold addresses.
+priv fn doctor_told_engine(line: str) -> Option<str> {
+    let next = false
+    for word in line.split("\0") {
+        if next { return .Some(word.clone()) }
+        if word.starts_with("--browser-engine=") { return .Some(word["--browser-engine=".len()..].clone()) }
+        next = word == "--browser-engine"
+    }
+    .None
+}
+
+/// What each running freemixd was told to use, each once. Without one, what the next would find.
+priv fn doctor_engines() -> Vec<Option<str>> needs { std.sys.Fs } {
+    let told: Vec<Option<str>> = []
+    if (try std.sys.Fs.list("/proc")) is .Ok(entries) {
+        for entry in entries {
+            let number: Option<u64> = try std.num.parse_u64(entry.name)
+            if number.is_none() || told.len() >= 8 || doctor_small_file("/proc/${entry.name}/comm") != "freemixd" { continue }
+            let engine = doctor_told_engine(doctor_command_line("/proc/${entry.name}/cmdline"))
+            if !told.contains(engine) { told.push(engine) }
+        }
+    }
+    if told.is_empty() { told.push(.None) }
+    told
+}
+
+priv fn doctor_command_line(path: str) -> str needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => return "" }
+    let bytes = std.bytes.Bytes.with_capacity(4_096)
+    while bytes.len() <= 262_144 {
+        let n = std.sys.Fs.read_some(fd, mut bytes) catch { _ => 0 }
+        if n == 0 { break }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    std.text.from_utf8_lossy(bytes)
+}
+
 priv fn doctor_web(mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if !std.os.linux() { return }
-    let engine = ""
-    for path in freemix.browser.CHROMIUM_PLACES { if engine.is_empty() && (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok() { engine = path.clone() } }
-    if engine.is_empty() {
+    for named in doctor_engines() { doctor_engine(named, mut out) }
+}
+
+priv fn doctor_engine(named: Option<str>, mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let found = freemix.browser.find_chromium(named)
+    if found is .Snap(_) {
+        out.push(doctor_snap(named.is_some()))
+        return
+    }
+    if found is .Nothing && named is .Some(path) {
+        out.push(doctor_browser(path, DoctorSaid { there: false, code: .None, out: "", err: "" }, DoctorSaid { there: false, code: .None, out: "", err: "" }))
+        return
+    }
+    let .Program(engine) = found else {
         out.push(DoctorRow { id: "web.chromium", state: .Warning, word: "missing", text: "no Chromium found; web pages cannot be inputs", fix: "Install Chromium from the system's packages. Ubuntu has only a snap, which does not work: install the .deb file of Google Chrome there, from google.com/chrome." })
         return
     }
@@ -184,7 +239,9 @@ priv fn doctor_web(mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Process,
     let page = doctor_try(engine, ["--headless=new", "--user-data-dir=${home}/profile", "--no-first-run", "--disable-background-networking", "--disable-component-update",
         "--disable-breakpad", "--password-store=basic", "--mute-audio", "--dump-dom", "data:text/html,<p>${DOCTOR_PAGE}</p>"], .Some(env))
     let _ = try std.sys.Fs.remove_tree(home)
-    out.push(doctor_browser(engine, version, page))
+    let row = doctor_browser(engine, version, page)
+    // A script of somebody's own that starts the snap shows only in what snap answers.
+    out.push(if row.word == "snap" { doctor_snap(named.is_some()) } else { row })
 }
 
 // ------------------------------------------------------------ presentations

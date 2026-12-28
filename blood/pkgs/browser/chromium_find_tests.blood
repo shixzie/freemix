@@ -1,0 +1,26 @@
+namespace freemix.browser
+
+test "browser: a Chromium that is a snap is told from one that can run, by name, by link and by Ubuntu's script" {
+    provide { std.sys.MemFs } {
+        assert find_chromium(.None) == .Nothing && find_chromium(.Some("/opt/chromium")) == .Nothing
+        for dir in ["/usr/bin", "/snap/bin", "/opt/google/chrome"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.write_atomic("/usr/bin/snap", b"\x7fELF snap")?
+        std.sys.Fs.symlink("/usr/bin/snap", "/snap/bin/chromium")?
+        // Only the snap's own command: it is not in the known places, and is named all the same.
+        assert find_chromium(.None) == .Snap("/snap/bin/chromium")
+        assert find_chromium(.Some("/snap/bin/chromium")) == .Snap("/snap/bin/chromium")
+        std.sys.Fs.symlink("/snap/bin/chromium", "/opt/browser")?
+        assert find_chromium(.Some("/opt/browser")) == .Snap("/opt/browser")
+        // Ubuntu's package.
+        std.sys.Fs.write_atomic("/usr/bin/chromium-browser", b"#!/bin/sh\nif ! [ -x /snap/bin/chromium ]; then exit 1; fi\nexec /snap/bin/chromium \"$@\"\n")?
+        assert find_chromium(.None) == .Snap("/usr/bin/chromium-browser")
+        // A script that starts no snap is a Chromium like any other, also when it stands behind the snap.
+        std.sys.Fs.write_atomic("/usr/bin/google-chrome-stable", b"#!/bin/bash\nexec /opt/google/chrome/chrome \"$@\"\n")?
+        assert find_chromium(.None) == .Program("/usr/bin/google-chrome-stable")
+        std.sys.Fs.write_atomic("/opt/google/chrome/chrome", b"\x7fELF /snap/bin/chromium")?
+        assert find_chromium(.None) == .Program("/opt/google/chrome/chrome")
+        // The operator's word goes first, whatever else is there.
+        assert find_chromium(.Some("/snap/bin/chromium")) == .Snap("/snap/bin/chromium")
+    }
+    assert browser_exit_fault(.Code { code: SNAP_EXIT }) == .Snap && BrowserFault.Snap.token() == "engine_snap"
+}

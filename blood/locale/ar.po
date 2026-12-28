@@ -9573,9 +9573,13 @@ msgctxt "cli.3967159112cf"
 msgid "Install Chromium from the system's packages. Ubuntu has only a snap, which does not work: install the .deb file of Google Chrome there, from google.com/chrome."
 msgstr "ثبّت Chromium من حزم النظام. لا يوجد في Ubuntu إلا snap، وهو لا يعمل: ثبّت هناك ملف .deb الخاص بـ Google Chrome من google.com/chrome."
 
-msgctxt "cli.877beb6db603"
-msgid "Install the .deb file of Google Chrome, from google.com/chrome. FreeMix finds it by itself, and the snap can stay."
-msgstr "ثبّت ملف .deb الخاص بـ Google Chrome من google.com/chrome. يجده FreeMix بنفسه، ويمكن أن تبقى نسخة snap."
+msgctxt "cli.128fff3f7c85"
+msgid "Install the .deb file of Google Chrome, from google.com/chrome, as INSTALL.md describes under Package. FreeMix finds it by itself, and the snap can stay."
+msgstr "ثبّت ملف .deb الخاص بـ Google Chrome من google.com/chrome، كما يشرح INSTALL.md تحت Package. يجده FreeMix بنفسه، ويمكن أن تبقى نسخة snap."
+
+msgctxt "cli.1b41720fd952"
+msgid "Install the .deb file of Google Chrome, from google.com/chrome, as INSTALL.md describes under Package, and start freemixd without --browser-engine. The snap can stay."
+msgstr "ثبّت ملف .deb الخاص بـ Google Chrome من google.com/chrome، كما يشرح INSTALL.md تحت Package، وشغّل freemixd بدون --browser-engine. ويمكن أن تبقى نسخة snap."
 
 msgctxt "cli.3949d8fbfbc6"
 msgid "this Chromium is a snap, which cannot run as FreeMix starts it; web pages cannot be inputs"
@@ -9992,6 +9996,10 @@ msgstr "توقف متصفحها من تلقاء نفسه."
 msgctxt "web.02051f450dd0"
 msgid "No browser was found on the server."
 msgstr "لم يُعثر على متصفح على الخادم."
+
+msgctxt "web.2236aec38348"
+msgid "The browser on the server is a snap, which FreeMix cannot use. Install Google Chrome there, from google.com/chrome; INSTALL.md describes it."
+msgstr "المتصفح على الخادم من نوع snap، ولا يستطيع FreeMix استخدامه. ثبّت هناك Google Chrome من google.com/chrome؛ والشرح في INSTALL.md."
 
 msgctxt "web.3f40f31230bd"
 msgid "The browser on the server cannot be used."

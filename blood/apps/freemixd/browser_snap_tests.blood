@@ -1,0 +1,14 @@
+namespace freemixd_main
+
+test "browser host: a page without a browser on the server does not blame the network" {
+    for (fault, word, offline) in [(freemix.browser.BrowserFault.Snap, "engine_snap", freemix.protocol.InputOfflineReason.ToolUnavailable),
+        (freemix.browser.BrowserFault.NoEngine, "no_engine", freemix.protocol.InputOfflineReason.ToolUnavailable),
+        (freemix.browser.BrowserFault.Engine, "engine_ended", freemix.protocol.InputOfflineReason.NetworkUnavailable)] {
+        let status = freemix.browser.BrowserIsolateStatus { input: 3, state: .Quarantined, fault: .Some(fault), load_failed: false, generation: 1, starts: 4,
+            frames: 0, dropped: 0, underruns: 0, trimmed_samples: 0, allowed: 0, denied: 0, stderr_bytes: 0 }
+        let row = browser_feed_status(status, false)
+        assert row.state == "failed" && row.fault == .Some(word) && row.offline == .Some(offline)
+        let again = freemix.browser.BrowserIsolateStatus { state: .Live, ..status }
+        assert browser_feed_status(again, false).offline is .None
+    }
+}

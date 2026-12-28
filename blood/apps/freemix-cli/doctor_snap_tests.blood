@@ -1,0 +1,31 @@
+namespace freemix_cli_main
+
+test "install: a Chromium that is only a snap is told as one, also when a running freemixd was told to use it" {
+    assert doctor_told_engine("freemixd\0show.freemix\0--browser-engine\0/snap/bin/chromium\0--listen\0x\0") == .Some("/snap/bin/chromium")
+    assert doctor_told_engine("freemixd\0--browser-engine=/opt/chrome\0") == .Some("/opt/chrome")
+    assert doctor_told_engine("freemixd\0--browser-helper\0/x\0") is .None && doctor_told_engine("") is .None
+    let why = freemix.ui.browser_fault_words("engine_snap")
+    assert why.en.contains("a snap") && why.en.contains("Google Chrome") && why.en.contains("INSTALL.md") && why.es.contains("INSTALL.md")
+    if !std.os.linux() { return }
+    provide { freemix.catalog.Catalogs.BuiltIn, std.sys.MemFs, std.sys.Env.Test, StandIns([]) } {
+        for dir in ["/usr/bin", "/snap/bin", "/proc/42"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.write_atomic("/usr/bin/snap", b"ELF snap")?
+        std.sys.Fs.symlink("/usr/bin/snap", "/snap/bin/chromium")?
+        let alone: Vec<DoctorRow> = []
+        doctor_web(mut alone)
+        assert alone.len() == 1 && alone[0].id == "web.chromium" && alone[0].word == "snap" && alone[0].state == .Warning
+        assert alone[0].fix.contains("Google Chrome") && alone[0].fix.contains("INSTALL.md") && !alone[0].fix.contains("--browser-engine")
+        // One daemon names the snap, two more name nothing. Another program's words do not count.
+        for (id, name, line) in [("42", "freemixd\n", "freemixd\0--browser-engine\0/snap/bin/chromium\0"), ("43", "freemixd\n", "freemixd\0"),
+            ("44", "freemixd\n", "freemixd\0"), ("45", "other\n", "other\0--browser-engine\0/usr/bin/snap\0")] {
+            std.sys.Fs.make_dir_all("/proc/${id}")?
+            std.sys.Fs.write_atomic("/proc/${id}/comm", std.bytes.of_str(name))?
+            std.sys.Fs.write_atomic("/proc/${id}/cmdline", std.bytes.of_str(line))?
+        }
+        let rows: Vec<DoctorRow> = []
+        doctor_web(mut rows)
+        assert rows.len() == 2 && rows.all { row => row.word == "snap" }
+        assert rows.any { row => row.fix.contains("without --browser-engine") }
+        for row in rows { assert cli_translate(row.text, "es") != row.text && cli_translate(row.fix, "es") != row.fix }
+    }
+}
