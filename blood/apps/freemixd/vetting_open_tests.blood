@@ -207,8 +207,9 @@ test "vetting open: the social desk reads no saved messages that its checker fai
             assert load_social_store(SST_ROOT, launch.desk)? is .Some(_)
         }
         provide { VtBad(.Social, .Crashed) } {
-            assert (try load_social_store(SST_ROOT, launch.desk)) is .Err(.SetAside { name }) && name == "desk.damaged"
-            assert std.sys.Fs.read_text(freemix.persistence.join_path(folder, "desk.damaged"))? == text && !std.sys.Fs.exists(desk)?
+            // The system may have killed the child, so the file is neither read nor called damaged.
+            assert (try load_social_store(SST_ROOT, launch.desk)) is .Err(.Unjudged { why }) && why == SocialUnread.Check(.Crashed)
+            assert std.sys.Fs.read_text(desk)? == text && std.sys.Fs.list(folder)?.len() == 1
         }
     }
 }

@@ -197,7 +197,7 @@ test "social pictures: without a verdict the saved desk stays where it is, start
             assert sst_start(launch, "m1")? is .Some(_)
         } }
         let before = std.sys.Fs.read(desk)?
-        for fault in [freemix.vetting.VetFault.Busy, .TooSlow, .Starved, .NoChecker] {
+        for fault in [freemix.vetting.VetFault.Busy, .TooSlow, .Starved, .NoChecker, .Crashed] {
             for _ in 0..2u64 {
                 provide { VtBad(.Social, fault) } { provide { SocialDesk.Live(launch) } {
                     assert sst_start(launch, "m2")? is .None
@@ -266,6 +266,6 @@ test "social pictures: a reason that stays from start to start is named, with th
         // Something else under that name.
         std.sys.Fs.remove(desk)?
         std.sys.Fs.make_dir_all(desk)?
-        assert social_store_unread(desk) == "it is a folder, a link or another thing that is no file"
+        assert social_store_unread(desk).message() == "it is a folder, a link or another thing that is no file"
     }
 }

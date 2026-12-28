@@ -1,0 +1,19 @@
+namespace freemix.social
+
+/// Blocks everyone whom `other` blocks too, and nobody less. What those who are new here wrote is withdrawn, as if their
+/// platform had taken it back: it no longer waits, and an approved message is hidden. How many are new.
+pub fn ModerationDesk.add_blocks(mut desk: ModerationDesk, other: ModerationDesk) -> u64 fails { DeskError } {
+    let fresh: Set<BlockedAuthor> = Set.new()
+    for author in other.social.blocked_authors.items_view() {
+        if desk.social.blocked_authors.insert(author.clone()) { fresh.insert(author.clone()) }
+    }
+    let keys: Vec<MessageKey> = []
+    for key in desk.social.message_order {
+        let .Some(message) = desk.social.messages.lookup(key) else { continue }
+        let author = BlockedAuthor { provider_id: key.provider_id.clone(), account_id: key.account_id.clone(), author_id: message.author_id.clone() }
+        if fresh.contains(author) { keys.push(key.clone()) }
+    }
+    let now = desk.last_time
+    for key in keys { let _ = desk.withdraw(key, now)? }
+    fresh.len()
+}

@@ -5761,6 +5761,112 @@ msgctxt "web.bb9de6b5565e"
 msgid "After you unblock an author, only their new messages appear."
 msgstr "بعد إلغاء حظر كاتب تظهر رسائله الجديدة فقط."
 
+msgctxt "web.6f2d76cde6b0"
+msgid "The check of the file took too long."
+msgstr "استغرق فحص الملف وقتًا طويلًا."
+
+msgctxt "web.98f5bd2a263e"
+msgid "The computer was too busy to check the file."
+msgstr "كان الحاسوب مشغولًا جدًا فلم يُفحص الملف."
+
+msgctxt "web.ee8b63128abd"
+msgid "Too many other files were being checked."
+msgstr "كان يجري فحص ملفات أخرى كثيرة."
+
+msgctxt "web.37e7394ed9f2"
+msgid "The check of the file could not be started."
+msgstr "تعذّر بدء فحص الملف."
+
+msgctxt "web.5c78dd5a038e"
+msgid "It is a folder, a link or another thing that is no file."
+msgstr "إنه مجلد أو رابط أو شيء آخر ليس ملفًا."
+
+msgctxt "web.e356d689c5eb"
+msgid "Others on this computer may open the file. It needs mode 600."
+msgstr "يمكن لآخرين على هذا الحاسوب فتح الملف. يجب أن تكون أذوناته 600."
+
+msgctxt "web.95906accc456"
+msgid "The file is longer than {mib} MiB."
+msgstr "حجم الملف أكبر من {mib} ميبيبايت."
+
+msgctxt "web.307ec902d159"
+msgid "The file is damaged and could not be set aside."
+msgstr "الملف تالف وتعذّر وضعه جانبًا."
+
+msgctxt "web.8d3a505af072"
+msgid "The file is damaged and was set aside."
+msgstr "الملف تالف ووُضع جانبًا."
+
+msgctxt "web.f60f4735bf99"
+msgid "The file could not be read."
+msgstr "تعذّرت قراءة الملف."
+
+msgctxt "web.87f57a051c65"
+msgid "The saved messages and the list of blocked authors were not loaded."
+msgstr "لم تُحمَّل الرسائل المحفوظة ولا قائمة الكتّاب المحظورين."
+
+msgctxt "web.7e912188d833"
+msgid "Nobody on that list is blocked. Look at the author before you approve a message."
+msgstr "لا أحد في تلك القائمة محظور الآن. انظر إلى الكاتب قبل الموافقة على رسالة."
+
+msgctxt "web.7f458ee6068c"
+msgid "The title may still show a message from before the start. “Take message off air” empties it."
+msgstr "قد يعرض العنوان رسالة من قبل التشغيل. الزر «إزالة الرسالة من الهواء» يفرغه."
+
+msgctxt "web.ed6dabb0e814"
+msgid "The saved list of blocked authors is not loaded. This author may be on it."
+msgstr "قائمة الكتّاب المحظورين المحفوظة غير محمّلة. قد يكون هذا الكاتب فيها."
+
+msgctxt "web.211483170c97"
+msgid "Blocked authors: the saved list is not loaded"
+msgstr "الكتّاب المحظورون: القائمة المحفوظة غير محمّلة"
+
+msgctxt "web.6cdfb1e34521"
+msgid "Nobody on the saved list is blocked."
+msgstr "لا أحد في القائمة المحفوظة محظور."
+
+msgctxt "web.e8eb711c202c"
+msgid "Blocked since then:"
+msgstr "المحظورون منذ ذلك الحين:"
+
+msgctxt "web.fd0741f4503f"
+msgid "The saved list of blocked authors is not loaded, so nobody on it can be unblocked."
+msgstr "قائمة الكتّاب المحظورين المحفوظة غير محمّلة، لذلك لا يمكن إلغاء حظر أحد فيها."
+
+msgctxt "web.e8db32b80c47"
+msgid "The check of the file ended without a result."
+msgstr "انتهى فحص الملف دون نتيجة."
+
+msgctxt "web.701a809a4c48"
+msgid "Its blocks could not be saved in the new list."
+msgstr "تعذّر حفظ عمليات الحظر التي فيه في القائمة الجديدة."
+
+msgctxt "web.b21629465c4c"
+msgid "A file with older messages and blocked authors was not loaded."
+msgstr "لم يُحمَّل ملف فيه رسائل وكتّاب محظورون من قبل."
+
+msgctxt "web.670e5ca72174"
+msgid "Messages and authors you block now are saved in a new list. Repair the file where it lies. The next start of FreeMix then adds its blocks to the new list. If you move the file away, its blocks are given up."
+msgstr "تُحفظ الرسائل والكتّاب الذين تحظرهم الآن في قائمة جديدة. أصلح الملف في مكانه، وعندها يضيف التشغيل التالي لـ FreeMix عمليات الحظر التي فيه إلى القائمة الجديدة. إن نقلت الملف إلى مكان آخر فستفقد عمليات الحظر التي فيه."
+
+msgctxt "web.aa2685269790"
+msgid "No messages are saved, and authors you block now are forgotten at the next start. Start FreeMix again to load the list. If that does not help, repair the file where it lies. If you move it away, a new list begins and its blocks are given up."
+msgstr "لا تُحفظ أي رسائل، ويُنسى الكتّاب الذين تحظرهم الآن عند التشغيل التالي. شغّل FreeMix من جديد لتحميل القائمة. إن لم ينفع ذلك فأصلح الملف في مكانه. إن نقلته إلى مكان آخر فستبدأ قائمة جديدة وتفقد عمليات الحظر التي فيه."
+
+msgctxt "web.0fafc31e5891"
+msgid "{n} author from an older list is blocked again."
+msgid_plural "{n} authors from an older list are blocked again."
+msgstr[0] "لم يُضَف أي كاتب من قائمة سابقة ({n})"
+msgstr[1] "عاد كاتب واحد من قائمة سابقة محظورًا ({n})"
+msgstr[2] "عاد كاتبان من قائمة سابقة محظورين ({n})"
+msgstr[3] "عاد {n} كتّاب من قائمة سابقة محظورين"
+msgstr[4] "عاد {n} كاتبًا من قائمة سابقة محظورين"
+msgstr[5] "عاد {n} كاتب من قائمة سابقة محظورين"
+
+msgctxt "web.ac850f3c5da6"
+msgid "What they had sent since is hidden. The messages in the older file were not taken over."
+msgstr "ما أرسلوه منذ ذلك الحين مخفي. لم تُنقل الرسائل التي في الملف السابق."
+
 msgctxt "web.caf85b0888d7"
 msgid "Sources"
 msgstr "المصادر"

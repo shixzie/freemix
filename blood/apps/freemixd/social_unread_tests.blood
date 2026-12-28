@@ -1,0 +1,278 @@
+namespace freemixd_main
+
+// A list of blocked authors that was not loaded must never look like an empty one, and following our own words must never lose
+// one. These tests name nothing that is newer than the pages, so they also run, and fail, on a tree without that warning.
+
+priv const SU_NOTE: str = "The saved list of blocked authors is not loaded. This author may be on it."
+
+/// The page of a moderator of this role.
+priv fn su_page(role: freemix.protocol.Role, spanish: bool) -> str needs { SocialDesk } fails { SocialRefusal } {
+    let view = SocialDesk.view(social_caller(role), 0, 200)?
+    freemix.catalog.catalog_unmark(social_shell(social_page(view, "k", false), false), spanish)
+}
+
+priv fn su_count(text: str, part: str) -> u64 { (text.len() - text.replace(part, "").len()) / part.len() }
+
+/// What is wrong with the pages and the API after a start in which `words` is why the list is unread. Two messages are shown.
+priv fn su_faults(words: str, spanish: str, code: str, file: str) -> Vec<str> needs { SocialDesk } fails { SocialRefusal } {
+    let out: Vec<str> = []
+    let page = su_page(.Graphics, false)?
+    for never in ["No authors are blocked.", "Blocked authors (0)"] { if page.contains(never) { out.push("says: ${never}") } }
+    let what = if file.ends_with("desk.private") { "The saved messages and the list of blocked authors were not loaded." } else { "A file with older messages and blocked authors was not loaded." }
+    for part in [words.clone(), file.clone(), what, "Nobody on that list is blocked.", "Blocked authors: the saved list is not loaded"] {
+        if !page.contains(part) { out.push("misses: ${part}") }
+    }
+    // An operator approves without seeing who is blocked, so the warning is theirs too.
+    for role in [freemix.protocol.Role.Graphics, .Operator] {
+        let seen = su_page(role, false)?
+        if su_count(seen, SU_NOTE) != 2 || !seen.contains(words) { out.push("a message without its warning") }
+    }
+    let translated = su_page(.Graphics, true)?
+    if !translated.contains(spanish) || translated.contains(SU_NOTE) || translated.contains("No hay autores bloqueados.") { out.push("the Spanish page") }
+    let api = std.json.encode(SocialDesk.view(social_caller(.Operator), 0, 200)?)
+    for part in ["\"not_loaded\":{\"code\":\"${code}\"", "\"file\":\"${file}\""] { if !api.contains(part) { out.push("the API misses: ${part}") } }
+    if su_count(api, "\"author_unchecked\":true") != 2 { out.push("the API: a message without its flag") }
+    out
+}
+
+/// A start of the desk in which one message waits and one is approved. What `resume_social` said.
+priv fn su_start(launch: SocialLaunch) -> Option<Vec<str>> needs { Vetting, SocialDesk, std.sys.Fs, std.sys.Stdio } fails { SocialRefusal } {
+    let had = resume_social(SST_ROOT, launch)
+    SocialDesk.open(1_900_000_060_000, 0)
+    SocialDesk.take(0, freemix.social.SocialRead { messages: [pic_message("n1", "", ""), pic_message("n2", "", "")] }, 0)
+    SocialDesk.act(social_caller(.Operator), pic_do("approve", "n1"), 10)?
+    had
+}
+
+test "social list: when the checker gives no verdict, the page and the API say so beside every message" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, DataFeeds.Off } {
+        provide { Vetting.Off } { provide { SocialDesk.Live(launch) } { assert sst_start(launch, "m1")? is .Some(_) } }
+        let rows: Vec<(freemix.vetting.VetFault, str, str)> = [
+            (.TooSlow, "The check of the file took too long.", "La comprobación del archivo tardó demasiado."),
+            (.Starved, "The computer was too busy to check the file.", "El equipo estaba demasiado ocupado para comprobar el archivo."),
+            (.Busy, "Too many other files were being checked.", "Se estaban comprobando demasiados archivos."),
+            (.Crashed, "The check of the file ended without a result.", "La comprobación del archivo terminó sin resultado."),
+            (.NoChecker, "The check of the file could not be started.", "No se pudo iniciar la comprobación del archivo."),
+        ]
+        for (fault, en, es) in rows {
+            provide { VtBad(.Social, fault) } { provide { SocialDesk.Live(launch) } {
+                assert su_start(launch)? is .None
+                assert su_faults(en, es, fault.code(), "assets/social/desk.private")? == []
+                assert su_page(.Graphics, false)?.contains("No messages are saved, and authors you block now are forgotten at the next start.")
+            } }
+        }
+    }
+}
+
+test "social list: a saved file that nobody may read is named with its reason" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, DataFeeds.Off, Vetting.Off } {
+        provide { SocialDesk.Live(launch) } { assert sst_start(launch, "m1")? is .Some(_) }
+        let rows: Vec<(u16, u64, str, str, str)> = [
+            (0o100644, 0, "Others on this computer may open the file. It needs mode 600.", "Otras personas de este equipo pueden abrir el archivo. Necesita el modo 600.", "open_to_others"),
+            (0o100600, SOCIAL_STORE_DESK_BYTES, "The file is longer than 64 MiB.", "El archivo ocupa más de 64 MiB.", "too_long"),
+        ]
+        for (mode, more, en, es, code) in rows {
+            provide { SstOdd(mode, more) } { provide { SocialDesk.Live(launch) } {
+                assert su_start(launch)? is .None
+                assert su_faults(en, es, code, "assets/social/desk.private")? == []
+            } }
+        }
+    }
+}
+
+priv fn su_path(name: str) -> str { freemix.persistence.join_path(social_store_folder(SST_ROOT), name) }
+
+/// Saves a desk that blocks the author `a-old`, and answers its file.
+priv fn su_older(launch: SocialLaunch) -> Vec<u8> needs { Vetting, SocialDesk, std.sys.Fs, std.sys.Stdio } fails { SocialRefusal, std.sys.IoError } {
+    let _ = resume_social(SST_ROOT, launch)
+    let stored: Vec<str> = []
+    SocialDesk.open(1_900_000_000_000, 0)
+    SocialDesk.take(0, freemix.social.SocialRead { messages: [pic_message("old", "", ""), pic_message("said", "", "")] }, 0)
+    SocialDesk.act(social_caller(.Operator), pic_do("block", "old"), 10)?
+    SocialDesk.act(social_caller(.Operator), pic_do("approve", "said"), 10)?
+    let _ = social_store_once(SST_ROOT, mut stored)
+    std.sys.Fs.read(su_path("desk.private"))?
+}
+
+test "social list: a damaged file that is repaired where it lies gives its blocks to the new list, which keeps its own" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Vetting.Off } {
+        let (en, es, file) = ("The file is damaged and was set aside.", "El archivo está dañado y se apartó.", "assets/social/desk.damaged")
+        let good: Vec<u8> = []
+        provide { SocialDesk.Live(launch) } { good = su_older(launch)? }
+        freemix.persistence.replace_private(su_path("desk.private"), good[0..good.len() - 9])?
+        provide { SocialDesk.Live(launch) } {
+            let stored = su_start(launch)?.get()?
+            assert su_faults(en, es, "set_aside", file)? == []
+            assert su_page(.Graphics, false)?.contains("Repair the file where it lies. The next start of FreeMix then adds its blocks to the new list.")
+            SocialDesk.act(social_caller(.Operator), pic_do("block", "n2"), 20)?
+            // Someone on the unread list is let through and put in rotation.
+            let one = pic_message("n3", "", "")
+            one.author_id = freemix.social.AuthorId.new("a-old")
+            SocialDesk.take(0, freemix.social.SocialRead { messages: [one] }, 30)
+            SocialDesk.act(social_caller(.Operator), pic_do("approve", "n3"), 40)?
+            SocialDesk.act(social_caller(.Graphics), pic_do("rotate", "n3"), 50)?
+            assert social_store_once(SST_ROOT, mut stored)
+        }
+        // Not repaired yet: the new list works, and the warning stays.
+        provide { SocialDesk.Live(launch) } {
+            assert resume_social(SST_ROOT, launch) is .Some(_)
+            SocialDesk.open(1_900_000_120_000, 0)
+            let seen = SocialDesk.view(social_caller(.Graphics), 0, 200)?
+            assert seen.blocked.len() == 1 && seen.blocked[0].author == "a-n2" && seen.approved.len() == 2
+            let page = su_page(.Graphics, false)?
+            assert page.contains(en) && page.contains(file) && su_count(page, SU_NOTE) == 2
+            assert page.contains("Blocked since then:") && page.contains("Unblock author") && !page.contains("Blocked authors (")
+        }
+        freemix.persistence.replace_private(su_path("desk.damaged"), good.view_of())?
+        // The first of these starts takes the blocks in. The second finds them saved, though nobody touched the desk between.
+        for turn in 0..2u64 {
+            provide { SocialDesk.Live(launch) } {
+                assert resume_social(SST_ROOT, launch) is .Some(_)
+                SocialDesk.open(1_900_000_180_000 + turn * 60_000, 0)
+                let seen = SocialDesk.view(social_caller(.Graphics), 0, 200)?
+                assert seen.blocked.len() == 2 && (seen.blocked.any { row => row.author == "a-old" }) && (seen.blocked.any { row => row.author == "a-n2" })
+                // Only the blocks: `said` was approved in the older file. What the blocked one got approved since is off.
+                assert seen.approved.len() == 2 && (seen.approved.any { row => row.message == "n3" && row.hidden && !row.in_rotation })
+                let page = su_page(.Graphics, false)?
+                assert page.contains("Blocked authors (2)") && !page.contains(SU_NOTE) && !page.contains("not loaded")
+                assert page.contains("1 author from an older list is blocked again.") == (turn == 0)
+            }
+            assert !std.sys.Fs.exists(su_path("desk.damaged"))? && std.sys.Fs.read(su_path("desk.taken-in"))? == good
+        }
+    }
+}
+
+test "social list: a healthy list that was once set aside is taken in as soon as its checker answers" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        provide { Vetting.Off } { provide { SocialDesk.Live(launch) } { let _ = su_older(launch)? } }
+        std.sys.Fs.rename(su_path("desk.private"), su_path("desk.damaged"))?
+        provide { VtBad(.Social, .Crashed) } { provide { SocialDesk.Live(launch) } {
+            assert su_start(launch)? is .Some(_)
+            assert su_faults("The check of the file ended without a result.", "La comprobación del archivo terminó sin resultado.", "checker_failed", "assets/social/desk.damaged")? == []
+        } }
+        assert std.sys.Fs.exists(su_path("desk.damaged"))? && !std.sys.Fs.exists(su_path("desk.private"))?
+        provide { Vetting.Off } { provide { SocialDesk.Live(launch) } {
+            assert su_start(launch)? is .Some(_)
+            let page = su_page(.Graphics, false)?
+            assert page.contains("Blocked authors (1)") && page.contains("1 author from an older list is blocked again.") && !page.contains("not loaded")
+        } }
+        assert !std.sys.Fs.exists(su_path("desk.damaged"))? && std.sys.Fs.exists(su_path("desk.private"))?
+    }
+}
+
+test "social list: a list that is loaded, or that never was, is told as before" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Vetting.Off } {
+        let stored: Vec<str> = []
+        for turn in 0..2u64 {
+            provide { SocialDesk.Live(launch) } {
+                assert resume_social(SST_ROOT, launch) is .Some(_)
+                SocialDesk.open(1_900_000_000_000 + turn * 60_000, 0)
+                SocialDesk.take(0, freemix.social.SocialRead { messages: [pic_message("n${turn}", "", "")] }, 0)
+                let page = su_page(.Graphics, false)?
+                assert page.contains("Blocked authors (0)") && page.contains("No authors are blocked.") && !page.contains("not loaded")
+                assert !std.json.encode(SocialDesk.view(social_caller(.Graphics), 0, 200)?).contains("\"author_unchecked\":true")
+                assert (try SocialDesk.act(social_caller(.Graphics), su_unblock(), 210)) is .Err(why) && why.token() == "message_changed"
+                assert social_store_once(SST_ROOT, mut stored)
+            }
+        }
+    }
+}
+
+priv fn su_unblock() -> SocialAsk { SocialAsk { op: "unblock", platform: "bluesky", source: "sky", author: "a-m1" } }
+
+test "social list: nobody can be unblocked from a list that is not loaded, and the refusal says why" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, DataFeeds.Off } {
+        provide { Vetting.Off } { provide { SocialDesk.Live(launch) } { assert sst_start(launch, "m1")? is .Some(_) } }
+        provide { VtBad(.Social, .Starved) } { provide { SocialDesk.Live(launch) } {
+            assert su_start(launch)? is .None
+            assert (try SocialDesk.act(social_caller(.Graphics), su_unblock(), 210)) is .Err(why) && why.token() == "block_list_not_loaded" && social_status(why) == 409
+            // One who was blocked since can be.
+            SocialDesk.act(social_caller(.Operator), pic_do("block", "n2"), 220)?
+            SocialDesk.act(social_caller(.Graphics), SocialAsk { op: "unblock", platform: "bluesky", source: "sky", author: "a-n2" }, 230)?
+        } }
+    }
+}
+
+test "social list: a message of the last run that an unread desk does not know can be taken off air" {
+    let held = HeldFeeds {}
+    let launch = social_plan(social_text(SOCIAL_SOURCES, SOCIAL_TITLE))?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, freemix.persistence.ProjectPersistence.Disk } {
+        let core = fd_core(feed_show(4, 9))
+        let field = freemix.titles.FieldId.new(1)
+        let stored: Vec<str> = []
+        provide { SocialDesk.Live(launch) } {
+            SocialDesk.open(1_900_000_000_000, 0)
+            SocialDesk.take(0, freemix.social.SocialRead { messages: [social_incoming("m1", "First one", 1)] }, 0)
+            SocialDesk.act(social_caller(.Operator), social_ask("approve", "m1"), 10)?
+            SocialDesk.act(social_caller(.Graphics), social_ask("feature", "m1"), 20)?
+            assert tick_social(mut core, mut held, 200) == 0 && core.revision() == 1
+            assert social_store_once(SST_ROOT, mut stored)
+        }
+        provide { VtBad(.Social, .Starved) } { provide { SocialDesk.Live(launch) } {
+            assert resume_social(SST_ROOT, launch) is .None
+            SocialDesk.open(1_900_000_060_000, 0)
+            // A start alone changes nothing on air.
+            assert tick_social(mut core, mut held, 100) == 0 && core.revision() == 1
+            assert core.show().titles[0].runtime.value(field) == .Some(.Text("First"))
+            SocialDesk.act(social_caller(.Graphics), SocialAsk { op: "clear" }, 300)?
+            assert tick_social(mut core, mut held, 400) == 0 && core.revision() == 2
+            assert core.show().titles[0].runtime.value(field) == .Some(.Text(""))
+            // Once it is empty the page has no more to say about it, and a second press writes nothing.
+            assert !su_page(.Graphics, false)?.contains("The title may still show a message")
+            SocialDesk.act(social_caller(.Graphics), SocialAsk { op: "clear" }, 500)?
+            assert tick_social(mut core, mut held, 600) == 0 && core.revision() == 2
+        } }
+    }
+}
+
+priv fn su_sponsor(mut core: freemix.control.ControlCore) -> bool needs { freemix.persistence.ProjectPersistence } {
+    let input = freemix.types.InputId { value: 7 }
+    let number = 500 + core.revision()
+    let write = freemix.engine.EngineCommand.SetTitleFields { input, expected_revision: core.show().titles[0].runtime.revision()
+        fields: [freemix.titles.FieldUpdate.new(freemix.titles.FieldId.new(1), .Text("Sponsor"))] }
+    freemix.control.submit_feed_fields(mut core, input, 4, number, write).is_none()
+}
+
+test "social list: taking a message off air never empties a title that somebody else has written since" {
+    let held = HeldFeeds {}
+    let launch = social_plan(social_text(SOCIAL_SOURCES, SOCIAL_TITLE))?
+    let hint = "The title may still show a message"
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Vetting.Off, freemix.persistence.ProjectPersistence.Disk } {
+        let core = fd_core(feed_show(4, 9))
+        let field = freemix.titles.FieldId.new(1)
+        freemix.persistence.ensure_dir(social_store_folder(SST_ROOT))?
+        freemix.persistence.replace_private(su_path("desk.private"), std.bytes.of_str("freemix-social 9\n").view_of())?
+        // The run that sets the file aside does not know the title, until somebody writes on it: then the press is refused.
+        provide { SocialDesk.Live(launch) } {
+            let stored = resume_social(SST_ROOT, launch).get()?
+            SocialDesk.open(1_900_000_000_000, 0)
+            assert tick_social(mut core, mut held, 100) == 0 && core.revision() == 0 && su_page(.Graphics, false)?.contains(hint)
+            assert su_sponsor(mut core)
+            SocialDesk.act(social_caller(.Graphics), SocialAsk { op: "clear" }, 300)?
+            assert tick_social(mut core, mut held, 400) == 1 && core.show().titles[0].runtime.value(field) == .Some(.Text("Sponsor"))
+            assert SocialDesk.view(social_caller(.Graphics), 0, 500)?.title == "held" && !su_page(.Graphics, false)?.contains(hint)
+            SocialDesk.act(social_caller(.Graphics), SocialAsk { op: "resume_title" }, 600)?
+            assert tick_social(mut core, mut held, 700) == 0 && core.show().titles[0].runtime.value(field) == .Some(.Text(""))
+            assert social_store_once(SST_ROOT, mut stored)
+        }
+        // The next one has loaded its own list. The damaged file beside it says nothing about the title.
+        assert su_sponsor(mut core)
+        let revision = core.revision()
+        provide { SocialDesk.Live(launch) } {
+            assert resume_social(SST_ROOT, launch) is .Some(_)
+            SocialDesk.open(1_900_000_060_000, 0)
+            assert tick_social(mut core, mut held, 100) == 0
+            let page = su_page(.Graphics, false)?
+            assert page.contains("The file is damaged and was set aside.") && !page.contains(hint)
+            SocialDesk.act(social_caller(.Graphics), SocialAsk { op: "clear" }, 300)?
+            assert tick_social(mut core, mut held, 400) == 0 && core.revision() == revision
+            assert core.show().titles[0].runtime.value(field) == .Some(.Text("Sponsor"))
+        }
+    }
+}

@@ -196,6 +196,7 @@ to look at every parser here. It has happened: a malformed SIP message ended the
 | MIDI, HID, control surfaces | a plugged device | `pkgs/automation/midi.blood`, `surface*.blood` | 40,000 |
 | VISCA answers | a camera | `pkgs/ptz/visca.blood`, `visca_ip.blood` | 30,000 |
 | Linear and MIDI timecode | a sound input or MIDI port | `pkgs/timecode_ltc`, `pkgs/protocol` | 10,000 and 30,000 |
+| Chat of Zoom | whoever is in the meeting | `pkgs/data/zoom.blood`. As a data feed (`"zoom"` in `--data-feeds`) it goes to its title without a moderator and without the list of blocked authors. A station that wants moderation gives the same chat to the social desk (`"zoom"` in `--social`) and maps the approved messages (`"social"` in `--data-feeds`) | - |
 | Chat of Twitch, YouTube, Facebook, Bluesky | the platform, and whoever writes there | `pkgs/social/irc.blood`, `platforms.blood` | 40,000 |
 | PostgreSQL and MySQL answers, JSON, CSV | the server of a feed. Without TLS MySQL gets no digest of the password unless the launch file says `plain_login` | `pkgs/data/postgres.blood`, `mysql.blood`, `parse.blood` | 20,000 sessions each, 50,000 payloads |
 | HLS playlists of an input | the web server | `pkgs/network/hls.blood` | 12,000 |
@@ -254,7 +255,7 @@ longer than 256 KiB, it looks like any other asset, and the row says that the mo
 | LUTs in `luts/` and those that are imported | daemon | yes, each |
 | Pictures, fonts and templates of titles; pictures of sequences, slideshows and stingers | daemon | yes, each |
 | Presentations | daemon | yes, each; pages that LibreOffice or poppler drew count as ours |
-| `assets/social/desk.private`, the messages the social desk kept, and their pictures | daemon | yes, the messages since 28 December. If the child has no verdict (busy, too slow, not started), the file stays as it is and the desk runs without it and saves nothing |
+| `assets/social/desk.private`, the messages the social desk kept, and their pictures | daemon | yes, the messages since 28 December. If the child has no verdict (killed, busy, too slow, not started), the file stays as it is and the desk runs without it and saves nothing. A file that the child read to its end and the daemon refuses is set aside as `desk.damaged`; each start tries it again, in the child first, and adds the blocks of one that reads to the list in use. While one of them is unread, the page and the API say beside every message that its author may be on the unread list of blocked authors |
 | Movies and sound | FFmpeg and ffprobe, in processes of their own (section 6) | no. What ffprobe says is parsed in the daemon: `hostile: 20000 damaged reports of ffprobe about a peer's stream are read` |
 | `assets/decks/.drawn-*.json`, up to 256 KiB, and the headers of the kept pages it names | **daemon, in process** | **no.** A damaged page has a test, a damaged list has none. Open, section 8 |
 | What a recording left beside its movie (manifest, session, arrival sheet, HLS list), if `--record-program` or another option names a place inside the project | **daemon, in process** | **no.** Torn files have tests, hostile ones have not. Open, section 8 |
