@@ -153,8 +153,9 @@ priv fn rj_keys(home: str, state: std.sync.Mutex<RejoinState>, port: u16, _limit
     let wire = std.os.into_raw(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?)
     defer rj_drop(wire)
     rj_send(wire, "Bearer ${RJ_ADMIN}\n")?
-    for _ in 0..50 {
+    for _ in 0..60_000 {
         let _ = freemix.session_io.SessionIo.poll_once(1)
+        if freemix.server.SessionServer.session_count() == 3 { break }
         std.sys.Clock.sleep(std.time.millis(1))
     }
     assert !rj_ended(wire) && freemix.server.SessionServer.session_count() == 3

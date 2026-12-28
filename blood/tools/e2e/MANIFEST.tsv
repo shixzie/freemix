@@ -34,7 +34,8 @@ schedule_cues.sh	freemixd,freemix-cli	-	30	RC-017	schedule	check	-
 script_pages_daemon.sh	freemixd,freemix-cli	-	900	RC-010,RC-017	scripts	check	-
 schedule_restart.sh	freemixd,freemix-cli	-	140	OR-015	schedule	check	-
 schedule_zones.sh	freemixd,freemix-cli	-	30	SW-013,OR-015	schedule	check	-
-stats_daemon.sh	freemixd,freemix-cli	openssl	30	RC-015	statistics	check	-
+# stats_daemon.sh needs root for one private mount and nothing else: FM_E2E_SUDO_MOUNT=1 lets it ask `sudo -n` for that. Without it the script judges the rest and ends with 77.
+stats_daemon.sh	freemixd,freemix-cli	openssl	30	RC-015	statistics	check	root
 capacity_daemon.sh	freemixd,freemix-cli	-	360	RC-015	statistics	check	-
 picture_figures.sh	freemixd,freemix-cli	-	900	RC-015	statistics	check	-
 stats_survey.sh	-	-	30	RC-015	statistics	survey	-
@@ -274,6 +275,7 @@ slow_disk.sh	freemixd	gcc	900	RC-012	persistence	check	quiet
 social_feed.sh	freemixd,freemix-cli,freemix-web-probe	inspircd	900	GX-010	data-feeds	check	-
 source_load.sh	freemixd,freemix-cli,freemix-capture-node	mediamtx,linux-perf	900	IN-015,IN-017	performance	check	quiet
 srt_latency.sh	freemixd,freemix-cli	-	900	IN-017	network-inputs	check	quiet
+replay_recorded.sh	freemixd,freemix-cli	mediamtx	180	OR-013,OR-012	replay	check	quiet
 stream_failover.sh	freemixd,freemix-cli	mediamtx,nginx,srt-tools	900	OR-005	outputs	check	-
 stream_receivers.sh	freemixd,freemix-cli	mediamtx,nginx,srt-tools	900	OR-005	outputs	check	-
 social_feed.sh	freemixd,freemix-cli,freemix-web-probe	inspircd	900	-	data-feeds	check	-
@@ -318,6 +320,7 @@ zoom_chat.sh	freemixd,freemix-cli,freemix-web-probe	-	900	GX-004,GX-010	data-fee
 relay_lossy.sh	-	-	900	IN-012	capture-node	check	-
 # stream_blocked.sh asks for less than 1 ms a frame for a blocked receiver. It cost 3.1 ms at p50 on 24 December 2026, before a stalled pipe lost its extra time; no run since then is recorded.
 stream_blocked.sh	freemixd,freemix-cli	mediamtx,nginx,srt-tools	900	OR-005,OR-006	outputs	check	quiet
+output_stop.sh	freemixd,freemix-cli	-	90	OR-006,OR-001	outputs	check	quiet
 web_stream_words.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	OR-005,RC-007	web	check	chromium
 package_linux.sh	freemixd,freemix-cli,freemix-capture-node,freemix-desktop,freemix-browser,freemix-dsp-host,freemix-plugin-host,freemix-verify	man-db	70	-	install	check	-
 install_smoke.sh	freemixd,freemix-cli	debootstrap,systemd-container	50	-	install	check	-

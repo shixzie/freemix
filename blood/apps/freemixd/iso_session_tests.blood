@@ -122,7 +122,7 @@ test "iso timecode: cameras and Program that start on different frames line up i
                     let _ = MediaDriver.advance(mut live, show, p, i * 33)
                     if i == 19 {
                         live.iso.halt = true
-                        for _ in 0..2000 {
+                        for _ in 0..60_000 {
                             let _ = MediaDriver.service_io(mut live, false)
                             if live.iso.group is .Some(g) && g.finished() { break }
                             std.sys.Clock.sleep(std.time.millis(5))

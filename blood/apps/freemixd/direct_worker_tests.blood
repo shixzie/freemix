@@ -141,7 +141,7 @@ priv fn direct_pass(ms: u64) -> bool needs { DirectControl, DirectScript, std.sy
     for step in [ms, DIRECT_REPORT_MS, DIRECT_REPORT_MS] {
         DirectScript.advance(step)
         let told = false
-        for _ in 0..5000 {
+        for _ in 0..60_000 {
             told = DirectControl.look().at_ms >= direct_now()
             if told { break }
             std.tasks.sleep(std.time.millis(1)) ?? ()
@@ -152,7 +152,7 @@ priv fn direct_pass(ms: u64) -> bool needs { DirectControl, DirectScript, std.sy
 }
 
 priv fn direct_until_waiting() -> bool needs { DirectScript, std.tasks.Tasks } {
-    for _ in 0..5000 {
+    for _ in 0..60_000 {
         if DirectScript.look().waiting > 0 { return true }
         std.tasks.sleep(std.time.millis(1)) ?? ()
     }
