@@ -772,6 +772,11 @@ priv fn draft_refusal(core: ControlCore, draft_show: freemix.engine.ShowState) -
     cue_save_refusal(draft_show)
 }
 
+/// The show's own record of a launch has nothing else to tell, so that a refusal of it is the answer.
+priv fn beat_batch_stands(whole: Result<freemix.protocol.DurableEventBatch, ControlRefusal>, origin: Origin) -> bool {
+    whole.is_ok() || origin is .BeatLaunch(_)
+}
+
 /// The command on a copy of the show, with everything that must be able to be saved and sent
 /// before it is. Its `Err` is the answer to a command that changes nothing.
 priv fn draft_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommandPlan, now_ms: u64)
@@ -801,7 +806,7 @@ priv fn draft_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommandP
                     // is no room for that does the command go alone, and the launch has the next one.
                     if staging.is_ok() && core.beat_record.owed is .Some(fired) {
                         let whole = stage_batch(core, catalogue, draft_project, draft_show, after_fired_beat(core, prepared.events(), fired, new_revision), new_revision, cmd.actor)
-                        if whole.is_ok() || cmd.origin is .BeatLaunch(_) {
+                        if beat_batch_stands(whole, cmd.origin) {
                             staging = move whole
                             tells_beat = true
                         }
