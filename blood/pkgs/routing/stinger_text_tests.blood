@@ -1,0 +1,17 @@
+namespace freemix.routing
+
+test "mix list: a Stinger line says loading and how far, or why the clip was refused, behind the fields it always had" {
+    let row = freemix.protocol.StingerStatus { slot: freemix.protocol.WireStingerSlotId { number: 3 }, media_input: freemix.protocol.WireInputId { value: 2 }
+        preload: true, audio_policy: .Muted, cut_point_frames: 4, missing_media_fallback: .Cut, readiness: .Missing }
+    let tail = "preload=true cut=4 audio=muted fallback=cut"
+    assert stinger_text(row) == "stinger 3 input:2 missing ${tail}"
+    row.clip = .Some(.Loading { frames: 30, of: 60 })
+    assert stinger_text(row) == "stinger 3 input:2 loading ${tail} loaded=50%"
+    row.clip = .Some(.Loading { frames: 30, of: 0 })
+    assert stinger_text(row) == "stinger 3 input:2 loading ${tail}"
+    row.clip = .Some(.Refused { fault: .TooLarge })
+    assert stinger_text(row) == "stinger 3 input:2 refused ${tail} fault=too_large"
+    row.clip = .None
+    row.readiness = .Ready
+    assert stinger_text(row) == "stinger 3 input:2 ready ${tail}"
+}

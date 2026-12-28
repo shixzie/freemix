@@ -1,0 +1,24 @@
+namespace freemix.ui
+
+test "stinger stage: a slot that loads asks for patience, and only a refused or missing clip offers a retry" {
+    let slot = freemix.protocol.WireStingerSlotId { number: 3 }
+    let row = freemix.protocol.StingerStatus { slot, media_input: freemix.protocol.WireInputId { value: 2 }, preload: true, audio_policy: .Muted
+        cut_point_frames: 0, missing_media_fallback: .Cut, readiness: .Missing }
+    let rows: Vec<(Option<freemix.protocol.StingerClip>, str, str, bool)> = [
+        (.Some(.Loading { frames: 30, of: 60 }), "Loading 50%", "This Stinger is still loading.", false),
+        (.Some(.Loading { frames: 0, of: 0 }), "Loading", "This Stinger is still loading.", false),
+        (.Some(.Refused { fault: .Capacity }), "No memory free", "There is no memory free for this Stinger.", true),
+        (.Some(.Refused { fault: .NotFound }), "File missing", "This Stinger's clip could not be loaded.", true),
+        (.None, "Unavailable", "This Stinger's clip could not be loaded.", true),
+    ]
+    for (clip, label, why, retry) in rows {
+        let now = row
+        now.clip = clip
+        assert stinger_stage_text(now).en == label && stinger_needs_retry(now) == retry
+        assert stinger_take_problem(slot, 10, [freemix.protocol.WireMixNumber { number: 1 }], false, [], [now]) == .Some(why.clone())
+    }
+    let ready = row
+    ready.readiness = .Ready
+    assert stinger_stage_text(ready).en == "Ready" && !stinger_needs_retry(ready)
+    assert stinger_take_problem(slot, 10, [freemix.protocol.WireMixNumber { number: 1 }], false, [], [ready]).is_none()
+}

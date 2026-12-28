@@ -144,6 +144,11 @@ class Daemon:
             print("  " + " ".join(map(str, words)) + " -> " + (r.stderr + r.stdout)[-400:])
         return r.returncode == 0
 
+    def listing(self):
+        r = subprocess.run([f"{BIN}/freemix-cli", "remote", f"127.0.0.1:{self.control}", "mix", "list"], capture_output=True, text=True,
+                           env=dict(os.environ, FREEMIX_CONTROL_TOKEN=TOKEN), timeout=60)
+        return r.stdout.splitlines()
+
     def slots(self):
         """Reports of the clips by slot, each with the bytes the daemon says it holds."""
         rows = {b["input"] - 101: b for b in self.get("/api/media/status")["stinger_buffers"]}
@@ -196,6 +201,26 @@ class Daemon:
             return "killed"
 
 
+def watch_listing(d):
+    """What an operator reads while eight clips of 2 s load one after the other: loading and how far, and never missing."""
+    seen = [[] for _ in range(SLOTS)]
+    end = time.time() + 90
+    while time.time() < end and not all(s and s[-1][0] == "ready" for s in seen):
+        for line in d.listing():
+            words = line.split()
+            if len(words) < 4 or words[0] != "stinger":
+                continue
+            now = (words[3], next((w[7:] for w in words if w.startswith("loaded=")), ""))
+            if now not in seen[int(words[1]) - 1][-1:]:
+                seen[int(words[1]) - 1].append(now)
+    states = [[state for state, _ in s] for s in seen]
+    far = sorted({int(n.rstrip("%")) for s in seen for _, n in s if n})
+    check("the listing says ready for every slot once it is", all(s and s[-1] == "ready" for s in states), [s[-1:] for s in states])
+    # The first clip can be there before the first question. The last cannot.
+    check("the listing says loading, and never missing, while a clip is read", "loading" in states[-1] and not any("missing" in s for s in states), states)
+    check("the listing says how far a clip is", len(far) > 1 and far[-1] > 0, far)
+
+
 def settled(d):
     """The ordinary readers of the eight inputs have played out, so that no measurement has their decoders."""
     d.until("the ordinary readers", lambda: all(i["state"] == "ended" for i in d.get("/api/media/status")["inputs"] if i["input"] > 100))
@@ -243,6 +268,7 @@ def main():
     before = settled(plain)
     print("  without Stingers: daemon %d MiB, %d MiB in %d movie decoders" % before, "exit", plain.stop())
     d = Daemon("show", clips)
+    watch_listing(d)
     rows = d.until("every slot to load or fail", d.loaded)
     after = settled(d)
     check("eight 1080p Stingers of two seconds are ready together", all(r["state"] == "ready" and r["frames"] == FRAMES for r in rows), [r["fault"] for r in rows if r["fault"]])

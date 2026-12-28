@@ -57,6 +57,7 @@ priv fn stinger_problem(desk: Desk, taking: bool) -> Option<str> {
     let slot = match freemix.protocol.ready_stinger(status.stingers, key, frames) {
         .Ok(row) => row,
         .Err(.CutPoint(cut)) => return .Some(switcher_text("Increase duration to cover frame ${cut}. / Aumenta la duración hasta el fotograma ${cut}.", es)),
+        .Err(.Unready(_)) if slot_loads(desk, desk.style) => return .Some(switcher_text("This Stinger is still loading. / El Stinger aún se está cargando.", es)),
         .Err(_) => return .Some(switcher_text("Stinger unavailable. Check preload and media. / Stinger no disponible. Comprueba la precarga y el archivo.", es)),
     }
     if desk.armed_stinger != .Some(slot) {
@@ -162,7 +163,7 @@ priv fn slot_state(desk: Desk, key: freemix.protocol.WireStingerSlotId) -> str {
     let state = match freemix.protocol.ready_stinger(status.stingers, key) {
         .Ok(row) => "Ready · input ${row.media_input.value} / Listo · entrada ${row.media_input.value}",
         .Err(.PreloadOff) => "Preload off / Precarga desactivada", .Err(.Unconfigured) => "Not set up / Sin configurar",
-        .Err(.Unready(.Missing)) => "Missing media / Falta el archivo", .Err(_) => "Not ready / No preparado",
+        .Err(.Unready(_)) => unready_state(status.stingers, key), .Err(_) => "Not ready / No preparado",
     }
     switcher_text(state, desk.spanish)
 }
@@ -170,6 +171,9 @@ priv fn slot_state(desk: Desk, key: freemix.protocol.WireStingerSlotId) -> str {
 priv fn slot_hint(desk: Desk, style: u64) -> str {
     if ready_slot(desk, style) is .Some(slot) {
         return switcher_text("Input ${slot.media_input.value}, cut at frame ${slot.cut_point_frames}. / Entrada ${slot.media_input.value}, corte en el fotograma ${slot.cut_point_frames}.", desk.spanish)
+    }
+    if slot_loads(desk, style) {
+        return switcher_text("Still loading. It can be taken once it is ready. / Aún se está cargando. Se podrá lanzar cuando esté listo.", desk.spanish)
     }
     switcher_text("Unavailable. Check preload and media. / No disponible. Comprueba la precarga y el archivo.", desk.spanish)
 }
@@ -200,7 +204,8 @@ priv fn favorite_tile(desk: Desk, slot: u64, r: Rect) -> Tile {
         item.hint = "${slot_hint(desk, saved.style)} ${item.hint}"
         if ready_slot(desk, saved.style).is_none() {
             item.ink = GOLD
-            item.subtitle = if spanish { "Sin señal" } else { "Offline" }
+            item.subtitle = if slot_loads(desk, saved.style) { if spanish { "Cargando" } else { "Loading" } }
+                else if spanish { "Sin señal" } else { "Offline" }
             item.spoken.push(if spanish { ", no disponible" } else { ", unavailable" })
         }
     }

@@ -1,0 +1,56 @@
+namespace freemixd_main
+
+// What the consoles are told about a preloaded slot that is not ready: how far its clip is, or why it was refused.
+// The engine only knows that it is not there, which is all that a take needs.
+
+/// Frames of the show that the whole clip lasts, as the probe has it. 0 if that is not known.
+priv fn clip_length(playback: freemix.playback.MediaPlayback) -> u64 {
+    let (step, denominator) = playback.frames_per_tick()
+    if step == 0 || !playback.end_is_final() { return 0 }
+    let frames = playback.playable_end().value.saturating_sub(playback.trim_in)
+    frames.saturating_mul(denominator).saturating_add(step - 1) / step
+}
+
+/// The reason without anything else that a fault carries. `hopeless` is a clip that no amount of free memory would do for.
+priv fn stinger_fault(text: str, hopeless: bool) -> freemix.protocol.StingerFault {
+    let known: Vec<(str, freemix.protocol.StingerFault)> = [("Capacity", .Capacity), ("TooLarge", .TooLarge), ("TooMany", .TooLarge),
+        ("NotFound", .NotFound), ("InputRefused", .Denied), ("Unsafe", .Denied), ("Denied", .Denied), ("Unsupported", .Unsupported),
+        ("MissingStream", .Unsupported), ("Empty", .Empty), ("Unreadable", .Damaged), ("Corrupt", .Damaged), ("Gap", .Damaged),
+        ("DuplicateNumber", .Damaged), ("Decoder", .Damaged), ("Replaced", .Changed), ("Truncated", .Changed)]
+    if hopeless { return .TooLarge }
+    for (name, fault) in known {
+        if text.starts_with(name) || text.starts_with("SourceError.${name}") || text.starts_with("ImagesFault.${name}") { return fault }
+    }
+    .Failed
+}
+
+priv fn clip_stage(report: StingerBuffer, of: u64, hopeless: bool) -> freemix.protocol.StingerClip {
+    if report.state == "failed" { return .Refused { fault: stinger_fault(report.fault ?? "", hopeless) } }
+    .Loading { frames: std.num.min(report.frames, 3600u64).to_u32(), of: std.num.min(of, 3600u64).to_u32() }
+}
+
+priv fn stinger_clip(live: MediaState, show: freemix.engine.ShowState, row: freemix.protocol.StingerStatus) -> Option<freemix.protocol.StingerClip> {
+    if !row.preload || row.readiness == .Ready { return .None }
+    let .Some(input) = freemix.live_video.open_source(show, freemix.types.InputId { value: row.media_input.value }) else { return .None }
+    for clip in live.stingers.loads {
+        if clip.input != input { continue }
+        // Every place has a Stinger or a pad that plays, so nothing reads this one until a pad stops.
+        if clip.report.state == "queued" && !place_free(live, show) { return .Some(.Refused { fault: .Capacity }) }
+        return .Some(clip_stage(clip.report, clip.length, clip.needs > freemix.live_video.STINGER_PICTURE_LIMIT))
+    }
+    for load in live.sting_images.loads {
+        if load.ticket.input == input { return .Some(clip_stage(load.report, 0, load.needs > freemix.live_video.STINGER_PICTURE_LIMIT)) }
+    }
+    .None
+}
+
+/// The rows of the engine with what the loader knows about their clips.
+priv fn tell_stingers(live: MediaState, show: freemix.engine.ShowState, rows: [freemix.protocol.StingerStatus]) -> Vec<freemix.protocol.StingerStatus> {
+    let out: Vec<freemix.protocol.StingerStatus> = []
+    for row in rows {
+        let told = row
+        told.clip = stinger_clip(live, show, row)
+        out.push(told)
+    }
+    move out
+}

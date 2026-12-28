@@ -1,0 +1,39 @@
+namespace freemix.ui
+
+/// The state of a slot as a list shows it.
+pub fn stinger_stage_text(row: freemix.protocol.StingerStatus) -> GuideText {
+    match row.stage() {
+        .Ready => guide_text("Ready", "Lista"),
+        .NotRequested => guide_text("Not armed", "Sin preparar"),
+        .Loading { percent } => if percent is .Some(n) { guide_text("Loading ${n}%", "Cargando ${n} %") } else { guide_text("Loading", "Cargando") },
+        .Refused { fault } => match fault {
+            .Capacity => guide_text("No memory free", "Sin memoria libre"),
+            .TooLarge => guide_text("Clip too long", "Clip demasiado largo"),
+            .NotFound => guide_text("File missing", "Falta el archivo"),
+            .Denied => guide_text("Input refused", "Entrada rechazada"),
+            .Unsupported => guide_text("Format not supported", "Formato no admitido"),
+            .Empty => guide_text("No pictures in the clip", "Clip sin imágenes"),
+            .Damaged => guide_text("File damaged", "Archivo dañado"),
+            .Changed => guide_text("File changed", "El archivo cambió"),
+            .Failed => guide_text("Loading failed", "Falló la carga"),
+        },
+        .Missing => guide_text("Unavailable", "No disponible"),
+    }
+}
+
+/// Whether the slot needs somebody, and asking for the clip again can help. Not while it loads.
+pub fn stinger_needs_retry(row: freemix.protocol.StingerStatus) -> bool { row.stage() is .Refused { .. } | .Missing }
+
+/// Why the slot cannot be taken yet. Fixed sentences, because the consoles translate them.
+priv fn stinger_wait(slots: [freemix.protocol.StingerStatus], slot: freemix.protocol.WireStingerSlotId) -> str {
+    for row in slots {
+        if row.slot != slot { continue }
+        return match row.stage() {
+            .Loading { .. } => "This Stinger is still loading.",
+            .Refused { fault: .Capacity } => "There is no memory free for this Stinger.",
+            .Refused { .. } | .Missing => "This Stinger's clip could not be loaded.",
+            .Ready | .NotRequested => "Wait for this Stinger slot to be ready.",
+        }
+    }
+    "Wait for this Stinger slot to be ready."
+}

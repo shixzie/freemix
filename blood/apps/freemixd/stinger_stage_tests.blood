@@ -1,0 +1,77 @@
+namespace freemixd_main
+
+// What a console is told about a slot that is not ready, with the rig of stinger_paging_tests.blood and the small
+// clips of stinger_room_tests.blood.
+
+/// The first slot, as a new session and as the ten samples of a second have it.
+priv fn stage_seen() -> (freemix.protocol.StingerStage, freemix.protocol.StingerStage)
+    needs { DaemonMaintenance, freemix.ingress.Authority, std.test.Asserts } fails { freemix.ingress.AuthorityError, freemix.protocol.WireError } {
+    let whole = freemix.ingress.Authority.snapshot()?
+    let .Some(.SecondaryMixStatus(sample)) = DaemonMaintenance.mix_sample() else { assert false; return (.NotRequested, .NotRequested) }
+    sample.validate()?
+    (whole.stingers[0].stage(), sample.stingers[0].stage())
+}
+
+test "stinger stage: the daemon says loading and how far, then ready, or that the file is not there" {
+    for lost in [false, true] {
+        provide { InputTestHost, ReelDecoder } { provide { SmallReels, StingerPasses.Live } {
+            provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, DetachedWorkers, freemix.live_replay.ReplayDesk.Off, RoomDriver } {
+                let r = room_before_ninth()?
+                if lost { std.sys.Fs.remove("show/assets/s8.mov")? }
+                let core = freemix.control.ControlCore.new(r.show, r.project, freemix.control.ControlConfig.demo())
+                let at = r.show.current_frame
+                let live = new_media()
+                std.mem.swap(mut live, mut r.live)
+                provide { DaemonControlLayer(core, move live) } {
+                    let stages: Vec<freemix.protocol.StingerStage> = []
+                    for n in 1..=4u64 {
+                        let _ = DaemonMaintenance.tick(at + n, (at + n) * 33)
+                        let (whole, sample) = stage_seen()?
+                        assert whole == sample
+                        stages.push(sample)
+                    }
+                    if lost {
+                        for stage in stages { assert stage == .Refused { fault: .NotFound } }
+                    } else {
+                        // Four of six pictures, all six, and the slot is armed on the frame after that. The file claims sixty.
+                        assert stages[0] == .Loading { percent: .Some(6) } && stages[1] == .Loading { percent: .Some(10) }
+                        assert stages[2] == .Ready && stages[3] == .Ready
+                    }
+                }
+            }
+        } }
+    }
+}
+
+test "stinger stage: a refusal names its reason, and a clip that waits for a place is not called loading" {
+    provide { InputTestHost, ReelDecoder } { provide { SmallReels, StingerPasses.Live } {
+        let r = reel_rig(1)?
+        reconcile_stingers(mut r.live, r.show)
+        r.show.switcher.stingers[0].preload_state = .Missing
+        let rows = freemix.control.stinger_statuses(r.show)
+        assert rows.len() == 1 && rows[0].clip.is_none() && r.live.stingers.loads.len() == 1
+        assert r.live.stingers.loads[0].length == PAGED_FRAMES
+        let faults: Vec<(str, u64, freemix.protocol.StingerFault)> = [("SourceError.Capacity", 1, .Capacity), ("SourceError.Capacity", std.u64.MAX, .TooLarge),
+            ("SourceError.NotFound", 0, .NotFound), ("SourceError.UnsupportedMedia", 0, .Unsupported), ("SourceError.Replaced", 0, .Changed),
+            ("SourceError.Decoder { code: 1 }", 0, .Damaged), ("SourceError.Stalled", 0, .Failed)]
+        for (text, needs, fault) in faults {
+            r.live.stingers.loads[0].needs = needs
+            r.live.stingers.loads[0].report = StingerBuffer { input: reel_input(0).value, generation: 1, state: "failed", fault: .Some(text.clone()) }
+            assert tell_stingers(r.live, r.show, rows)[0].clip == .Some(.Refused { fault })
+        }
+        for (text, fault) in [("InputRefused", freemix.protocol.StingerFault.Denied), ("ImagesFault.Gap { first: 3, last: 4 }", .Damaged),
+            ("ImagesFault.TooMany", .TooLarge), ("ImagesFault.NotFound", .NotFound)] {
+            assert stinger_fault(text, false) == fault
+        }
+        // What the loader itself writes.
+        assert stinger_fault(std.text.show(freemix.live_source.SourceError.Empty), false) == .Empty
+        assert stinger_fault(std.text.show(freemix.live_source.ImagesFault.Unsupported), false) == .Unsupported
+
+        r.live.stingers.loads[0].needs = 0
+        r.live.stingers.loads[0].report = StingerBuffer { input: reel_input(0).value, generation: 2 }
+        assert tell_stingers(r.live, r.show, rows)[0].clip == .Some(.Loading { frames: 0, of: PAGED_FRAMES.to_u32() })
+        for n in 0..freemix.live_video.STINGER_PLACES { assert r.live.video.install_stinger(aid(900 + n), [iso_picture(16, 1)].to_vec()) }
+        assert tell_stingers(r.live, r.show, rows)[0].clip == .Some(.Refused { fault: .Capacity })
+        close_stingers(mut r.live.stingers, mut r.live.video)
+    } }
+}

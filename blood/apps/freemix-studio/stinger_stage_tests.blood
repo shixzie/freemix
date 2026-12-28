@@ -1,0 +1,16 @@
+namespace freemix_studio_main
+
+test "stinger page: a clip that loads, one without memory and a lost one are named, and each reason has its Spanish" {
+    let view = mix_check_view()
+    let clips: Vec<(Option<freemix.protocol.StingerClip>, str)> = [(.Some(.Loading { frames: 30, of: 60 }), "8     Loading 50%   ·"),
+        (.Some(.Refused { fault: .Capacity }), "8     No memory free   ·"), (.Some(.Refused { fault: .NotFound }), "8     File missing   ·"), (.None, "8     Unavailable   ·")]
+    for (clip, start) in clips {
+        view.stingers[0].readiness = .Missing
+        view.stingers[0].clip = clip
+        assert stinger_summary(view, 8).starts_with(start)
+        let targets = [freemix.protocol.WireMixNumber { number: 1 }]
+        let .Some(why) = freemix.ui.stinger_take_problem(view.stingers[0].slot, 30, targets, false, view.secondary_mix_states, view.stingers) else { assert false; return }
+        let said = guide_say(why)
+        assert said.en == why && said.es != why
+    }
+}

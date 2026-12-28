@@ -1,0 +1,45 @@
+namespace freemix.protocol
+
+priv fn clip_row(readiness: StingerReadiness, clip: Option<StingerClip>) -> StingerStatus {
+    StingerStatus { slot: WireStingerSlotId { number: 3 }, media_input: id1(), preload: true, cut_point_frames: 2, audio_policy: .Muted,
+        missing_media_fallback: .Cut, readiness, clip }
+}
+
+priv fn clip_sample(row: StingerStatus) -> MixStatusMessage {
+    MixStatusMessage { server: test_server(), revision: 7, frame: 98, states: [], stingers: [row] }
+}
+
+test "stinger clip: loading, ready, refused and missing are four different things to an operator" {
+    assert clip_row(.Missing, .None).stage() == .Missing && clip_row(.NotRequested, .None).stage() == .NotRequested
+    assert clip_row(.Ready, .None).stage() == .Ready
+    for (frames, of, percent) in [(0u32, 0u32, Option<u8>.None), (9, 0, .None), (0, 60, .Some(0)), (30, 60, .Some(50)), (60, 60, .Some(99)), (3600, 60, .Some(99))] {
+        assert clip_row(.Missing, .Some(.Loading { frames, of })).stage() == .Loading { percent }
+    }
+    assert clip_row(.Missing, .Some(.Refused { fault: .Capacity })).stage() == .Refused { fault: .Capacity }
+}
+
+test "stinger clip: a sample carries it, a ready or disarmed slot cannot, and a slot without one is written as before" {
+    let loading = clip_row(.Missing, .Some(.Loading { frames: 12, of: 60 }))
+    let message = ServerMessage.SecondaryMixStatus(clip_sample(loading))
+    let line = encode_server_line(message)?
+    assert decode_server_line(line)? == message
+    assert !encode_server_line(.SecondaryMixStatus(clip_sample(clip_row(.Missing, .None))))?.contains("clip")
+    assert (try clip_sample(clip_row(.Ready, .Some(.Loading { frames: 1, of: 2 }))).validate()).is_err()
+    let off = clip_row(.NotRequested, .Some(.Refused { fault: .NotFound }))
+    assert (try clip_sample(off).validate()).is_ok()
+    off.preload = false
+    assert (try clip_sample(off).validate()).is_err()
+    // Like the readiness, it changes without an edit of the slot.
+    assert clip_sample(loading).same_slots([clip_row(.NotRequested, .None)])
+    assert !clip_sample(loading).same_slots([StingerStatus { cut_point_frames: 3, ..loading }])
+}
+
+test "stinger clip: an edit of one slot does not make another look missing until the next sample" {
+    let loading = clip_row(.Missing, .Some(.Loading { frames: 12, of: 60 }))
+    let bare = clip_row(.Missing, .None)
+    assert stingers_after_edit([bare], [loading]) == [loading].to_vec()
+    // Another clip in the slot, or one that is ready by now, has nothing from before.
+    assert stingers_after_edit([StingerStatus { media_input: id2(), ..bare }], [loading])[0].clip.is_none()
+    assert stingers_after_edit([clip_row(.Ready, .None)], [loading])[0].clip.is_none()
+    assert stingers_after_edit([bare], [])[0].clip.is_none()
+}

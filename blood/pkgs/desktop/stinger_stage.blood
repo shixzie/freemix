@@ -1,0 +1,23 @@
+namespace freemix.desktop
+
+/// What the menu says of a preloaded slot that is not ready, in both languages.
+priv fn unready_state(slots: [freemix.protocol.StingerStatus], key: freemix.protocol.WireStingerSlotId) -> str {
+    for row in slots {
+        if row.slot != key { continue }
+        return match row.stage() {
+            .Loading { percent } => if percent is .Some(n) { "Loading ${n}% / Cargando ${n} %" } else { "Loading / Cargando" },
+            .Refused { fault: .Capacity } => "No memory free / Sin memoria libre",
+            .Refused { fault: .NotFound } | .Missing => "Missing media / Falta el archivo",
+            .Refused { .. } => "Clip refused / Clip rechazado",
+            .Ready | .NotRequested => "Not ready / No preparado",
+        }
+    }
+    "Not ready / No preparado"
+}
+
+/// Whether the clip of this style's slot is on its way.
+priv fn slot_loads(desk: Desk, style: u64) -> bool {
+    let .Stinger(key) = STYLES[style] else { return false }
+    let .Some(status) = desk.status else { return false }
+    desk.online && (status.stingers.any { row => row.slot == key && row.preload && row.stage() is .Loading { .. } })
+}

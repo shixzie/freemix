@@ -39,6 +39,8 @@ priv struct StingerLoad {
     frames: Vec<freemix.types.RawVideo> = []
     samples: Vec<f32> = []
     frame_bytes: u64 = 0
+    /// Pictures of the whole clip as its file claims, or 0. See stinger_stage.blood.
+    length: u64 = 0
     /// How the clip was opened, for its later passes.
     spec: Option<freemix.live_source.SourceSpec> = .None
     /// Pictures in memory of a clip that is not kept whole, else 0. See stinger_roll.blood.
@@ -185,6 +187,7 @@ priv fn open_stinger(show: freemix.engine.ShowState, feeds: [Feed], mut clip: St
         let playback = freemix.engine.configured_playback(show.media[m].playback, clip.settings) catch {
             _ => fail freemix.live_source.SourceError.InvalidSpec
         }
+        clip.length = clip_length(playback)
         let spec = movie_spec(binding, playback, clip.settings, false) catch {
             _ => fail freemix.live_source.SourceError.InvalidSpec
         }

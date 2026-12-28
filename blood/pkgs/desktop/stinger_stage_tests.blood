@@ -1,0 +1,19 @@
+namespace freemix.desktop
+
+test "transition favorites: a Stinger that loads is called loading, and a refused one says why" {
+    let desk = online(8)
+    let status = favorite_bank()
+    let clips: Vec<(freemix.protocol.StingerClip, str)> = [(.Loading { frames: 30, of: 60 }, "Loading 50%"), (.Loading { frames: 0, of: 0 }, "Loading"),
+        (.Refused { fault: .Capacity }, "No memory free"), (.Refused { fault: .NotFound }, "Missing media"), (.Refused { fault: .Damaged }, "Clip refused")]
+    for (clip, label) in clips {
+        status.stingers[0].readiness = .Missing
+        status.stingers[0].clip = .Some(clip)
+        desk.status = .Some(status.clone())
+        assert transition_menu_title(desk, .TransitionStyle(14)) == .Some("Select STINGER 1 · ${label}")
+        assert slot_loads(desk, 14) == label.starts_with("Loading") && ready_slot(desk, 14).is_none()
+        assert slot_hint(desk, 14).starts_with("Still loading.") == slot_loads(desk, 14)
+    }
+    assert !slot_loads(desk, 15) && !slot_loads(desk, 0)
+    desk.online = false
+    assert !slot_loads(desk, 14)
+}
