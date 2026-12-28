@@ -1578,6 +1578,9 @@ Protocol 2.50 adds operator cue lists with a GO key (RC-017).
   played cues and stands by the first) are the other controls. All are
   `transition`-class operator controls in the `switcher` domain, journaled
   but never undoable. A refused action refuses the whole GO.
+  A GO sent between two pictures counts its waits from the next one, the
+  first that can show it: `take`, `wait` 30, `take` keeps the first input on
+  Program for exactly 30 pictures, as an armed GO does.
 - Automation authority: a cue never acts with more authority than the
   session that fires it. Each cue action needs the permission of its
   direct command: `preview` needs `select_preview`; `audio_gain` and

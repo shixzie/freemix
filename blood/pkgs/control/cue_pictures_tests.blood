@@ -1,0 +1,62 @@
+namespace freemix.control
+
+/// List 1 takes input 3, waits and takes input 4. Both shortcuts lead to it.
+priv fn cpt_core(frames: u32) -> ControlCore
+    needs { freemix.persistence.ProjectPersistence } fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    let project = pc_new_project()?
+    project.cue_lists.push(freemix.model.CueList { id: 1, name: "Show", cues: [
+        cw_cue(1, [.Take { input: cw_fix(3) }, .Wait { frames }, .Take { input: cw_fix(4) }]),
+    ] })
+    let actions: Vec<freemix.model.ShortcutAction> = [sq_go(1), sq_steps([.Cue { list: 1, cue: 1 }])]
+    for i in 0..actions.len() { project.shortcuts.push(freemix.model.Shortcut { id: i + 1, name: "Key ${i + 1}", action: actions[i].clone() }) }
+    let core = ControlCore.from_project(cc_config(), project)?
+    let _ = save_control_project(mut core)?
+    move core
+}
+
+/// Shows the frames from `first` on and counts those with input 3 on Program,
+/// until input 4 follows. 0 when it never does.
+priv fn cpt_count(mut core: ControlCore, first: u64) -> u64 needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let count: u64 = 0
+    for frame in first..first + 60 {
+        let on = cc_program(tick_control(mut core, frame, frame * 33).show)
+        if on == 3 { count += 1 }
+        if on == 4 { return count }
+    }
+    0
+}
+
+test "cue pictures: a pressed GO, one of a shortcut and an armed GO keep the first take as long as the preview says" {
+    provide { CueClockTestHost } {
+        for frames in [1u32, 2, 30] {
+            let ways: Vec<freemix.protocol.CommandPayload> = [
+                .Cue { operation: cw_go(1) }, .Shortcut { operation: .Invoke { shortcut: 1, selected: .None } },
+                .Shortcut { operation: .Invoke { shortcut: 2, selected: .None } },
+                .Cue { operation: .Arm { list: 1, cue: .None, in_ms: 100, selected: .None } },
+            ]
+            for way in ways {
+                let core = cpt_core(frames)?
+                let _ = tick_control(mut core, 10, 330)
+                let .Some(seen) = cue_go_preview(core.show(), 1, .None, .None, 10) else { assert false; return }
+                assert seen.steps.len() == 2 && seen.steps[1].in_frames == frames.to_u64()
+                assert control_submit_at(mut core, pc_caller(.Operator), pc_cmd("way", "way", way), 331)? is .Accepted { .. }
+                assert cpt_count(mut core, 11) == frames.to_u64()
+            }
+        }
+    }
+}
+
+test "cue pictures: a hold adds the pictures it lasted and no other" {
+    provide { CueClockTestHost } {
+        let core = cpt_core(30)?
+        let operator = pc_caller(.Operator)
+        let _ = tick_control(mut core, 10, 330)
+        assert control_submit_at(mut core, operator, live_cue("go", 0, cw_go(1))?, 331)? is .Accepted { .. }
+        for frame in 11..=12u64 { assert cc_program(tick_control(mut core, frame, frame * 33).show) == 3 }
+        assert control_submit_at(mut core, operator, live_cue("hold", 1, .Hold { list: 1 })?, 400)? is .Accepted { .. }
+        for frame in 13..=20u64 { assert cc_program(tick_control(mut core, frame, frame * 33).show) == 3 }
+        assert control_submit_at(mut core, operator, live_cue("release", 2, .Confirm { list: 1 })?, 700)? is .Accepted { .. }
+        // 2 before the hold and 28 after it.
+        assert cpt_count(mut core, 21) == 28
+    }
+}
