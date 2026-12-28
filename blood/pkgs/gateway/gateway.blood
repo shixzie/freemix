@@ -186,6 +186,11 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>,
     res
 }
 
+priv fn submit_form(caller: freemix.ingress.CallerContext, payload: freemix.protocol.CommandPayload, id: str, revision: u64)
+    needs { freemix.ingress.Authority } fails { freemix.api.ApiError } {
+    if payload is .Inputs { operation: .Look { .. } } { submit_look(caller, payload, id, revision)? } else { let _ = freemix.api.submit_api_command(caller, payload, id, .Some(revision))? }
+}
+
 priv fn answer(ctx: Context, session: Session, caller: freemix.ingress.CallerContext, form: str, posting: bool) -> http.Response
     needs { http.App, freemix.api.ControlApi, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Random, std.sys.Clock, freemix.server.ShowHost, TallyDesk } {
     let es = ctx.es
@@ -208,7 +213,7 @@ priv fn answer(ctx: Context, session: Session, caller: freemix.ingress.CallerCon
                 return redirect("${destination(form, es, true)}&done=1#${deck_anchor(form)}")
             }
             let payload = command(form, state)?
-            if payload is .Inputs { operation: .Look { .. } } { submit_look(caller, payload, "web-${id}", rev)? } else { let _ = freemix.api.submit_api_command(caller, payload, "web-${id}", .Some(rev))? }
+            submit_form(caller, payload, "web-${id}", rev)?
             return redirect("${destination(form, es, ctx.deck)}&done=1#${anchor(form)}")
         }
         if ctx.path == "/titles" { return title_page(ctx, caller, state) }
