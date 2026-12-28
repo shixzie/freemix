@@ -592,15 +592,14 @@ priv fn room_bar(op: str, form: str, role: freemix.protocol.Role, hands: Option<
         let (en, es) = freemix.webui.room_reason(freemix.ui.ControlPermission.message(.Transition))
         return .Some(.Err(room_no(en, es)))
     }
-    if !again {
-        let .Some(rows) = hands.clone() else { return .Some(.Err(room_busy())) }
-        let .Some(hand) = rows.find { row => row.mix == slot } else {
-            let (en, es) = freemix.webui.room_reason("Start a T-bar on this mix first.")
-            return .Some(.Err(room_no(en, es)))
-        }
-        if hand.began != began { return .Some(.Err(room_other_bar())) }
-        if op == "bar-move" && hand.moved != moved { return .Some(.Err(room_let_go())) }
+    let .Some(rows) = hands.clone() else { return .Some(.Err(room_busy())) }
+    let .Some(hand) = rows.find { row => row.mix == slot } else {
+        let (en, es) = freemix.webui.room_reason("Start a T-bar on this mix first.")
+        return .Some(.Err(room_no(en, es)))
     }
+    if hand.began != began { return .Some(.Err(room_other_bar())) }
+    // `again`: this very movement may be the one that moved it last.
+    if op == "bar-move" && !again && hand.moved != moved { return .Some(.Err(room_let_go())) }
     .Some(.Ok(.Bank { operation }))
 }
 

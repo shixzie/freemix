@@ -109,9 +109,13 @@ test "web room: a movement from an older look moves nothing, also at the same pl
             assert rm_do(server, jar, key, 5, rb_form("bar-move", hand, 4_000)).1.ok && rb_seen().at == first.at
             assert !rm_do(server, jar, key, 6, rb_form("bar-move", first, 9_000)).1.ok && rb_seen().at == 4_000
 
-            assert rm_do(server, jar, key, 7, rb_form("bar-cancel", rb_seen())).1.ok && rm_do(server, jar, key, 8, "op=bar-start&slot=1&kind=wipe").1.ok
+            let last = rb_seen()
+            assert rm_do(server, jar, key, 7, rb_form("bar-cancel", last)).1.ok && rm_do(server, jar, key, 8, "op=bar-start&slot=1&kind=wipe").1.ok
             let (next, count) = (rb_seen(), MixerProbe.sent().len())
             assert next.at == start.at && next.began != start.began
+            // Also the last press sent once more is for its own T-bar only.
+            let (_, twice) = rm_do(server, jar, key, 5, rb_form("bar-move", hand, 4_000))
+            assert !twice.ok && twice.why == room_other_bar().why && MixerProbe.sent().len() == count && rb_seen() == next
             for (n, op) in [(9u64, "bar-move"), (10, "bar-commit"), (11, "bar-cancel")] {
                 let (_, no) = rm_do(server, jar, key, n, rb_form(op, start, 6_000))
                 assert !no.ok && no.why == room_other_bar().why && MixerProbe.sent().len() == count && rb_seen() == next
