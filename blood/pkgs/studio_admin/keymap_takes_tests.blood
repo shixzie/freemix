@@ -13,6 +13,7 @@ test "keymap: of three takes in one stall the first and the last are sent, howev
         let first = last_command()?
         assert first.payload == kt_take(2)
         assert s.act(ks_ask("take 3")?, 500) && s.act(ks_ask("take 4")?, 900) && ks_none()
+        assert s.view().note == "take 4: waits for Cut to input 2" && s.last_warning() == ""
         for now in [2_000u64, 3_000, 4_500] {
             s.step(target()?, now)
             assert ks_none() && s.view().busy
@@ -80,7 +81,46 @@ test "keymap: the take that waited when the session is given up is said to be lo
         assert s.act(ks_ask("take 2")?, 10) && s.act(ks_ask("take 4")?, 20)
         let _ = last_command()?
         s.step(target()?, 10 + ANSWER_MS)
-        assert s.last_warning().contains("UNCONFIRMED") && s.last_warning().ends_with("take 4: not sent.")
+        assert s.last_warning().contains("UNCONFIRMED")
+            && s.last_warning().ends_with("Input 2 may still go on air. take 4: not sent, press it again if you still want it.")
         assert !keymap_busy(s.keys) && s.change_progress().lost == 1 && s.change_progress().refused == 1
+    }
+}
+
+test "keymap: a waiting take is not kept past a later key that can change Program" {
+    for text in ["cut", "auto 12", "take next", "fade 12 preview", "shortcut 1", "vmix ActiveInput Input=4"] {
+        provide { freemix.client.ClientTransport.Memory } {
+            let s = ks_start(.Operator)?
+            assert s.act(ks_ask("take 2")?, 10)
+            let first = last_command()?
+            assert s.act(ks_ask("take 3")?, 20) && s.act(ks_ask(text)?, 30)
+            // As the session is stepped while the answer is out.
+            for now in [600u64, 1_200] { s.step(target()?, now) }
+            ks_done(mut s, first.id, 6, 2, 1, 2_000)?
+            assert ks_none() && !s.view().busy && s.model.program.value == 2 && s.refused_changes == 2
+        }
+    }
+    // Any other key leaves it the last word.
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = ks_start(.Operator)?
+        assert s.act(ks_ask("take 2")?, 10)
+        let first = last_command()?
+        assert s.act(ks_ask("take 3")?, 20) && s.act(ks_ask("overlay 1 4")?, 30)
+        ks_done(mut s, first.id, 6, 2, 1, 2_000)?
+        assert last_command()?.payload == kt_take(3) && ks_none()
+    }
+}
+
+test "keymap: the take that waited when the show has to be read again is said to be lost" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = ks_start(.Operator)?
+        assert s.act(ks_ask("take 2")?, 10) && s.act(ks_ask("take 4")?, 20)
+        let first = last_command()?
+        // A revision is missing, so the session asks for the show again after the answer.
+        inject(batch(9, ks_switch(1, 3)))?
+        answer(.Accepted { id: first.id, revision: 6, scheduled_frame: .None })?
+        s.step(target()?, 2_000)
+        s.step(target()?, 2_004)
+        assert s.last_warning() == "take 4: not sent, the show is refreshing; try again" && !keymap_busy(s.keys)
     }
 }

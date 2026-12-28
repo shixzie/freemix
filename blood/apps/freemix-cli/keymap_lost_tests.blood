@@ -1,0 +1,21 @@
+namespace freemix_cli_main
+
+test "keymap: press does not end well when its key had no answer" {
+    // 50 ms pass whenever somebody looks at the clock.
+    provide { std.sys.Net.Live, VsSteps(50_000_000), freemix.client.ClientTransport.Memory } {
+        let server = freemix.control.ControlConfig.default_server()
+        let state = freemix.control.snapshot_from_show(freemix.engine.ShowState.demo(), 5, server.engine_identity())
+        freemix.client.ClientTransport.inject_inbound(dt_line(.HandshakeResponse(freemix.protocol.HandshakeResponse {
+            protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, granted_role: .Operator, permissions: [],
+            capabilities: freemix.protocol.CapabilityReportSummary { digest: "d", total: 0, available: 0, degraded: 0, unavailable: 0 },
+            server, current_revision: 5, outcome: .Snapshot { reason: .NoCursor },
+        })))?
+        freemix.client.ClientTransport.inject_inbound(dt_line(.Snapshot(state)))?
+        let s = freemix.studio_admin.OutputSession.new("press")
+        let target = freemix.studio_admin.AdminTarget.session("127.0.0.1:9", "token")?
+        let call = KeymapPressCli { file: "keys", control: "127.0.0.1:9", keys: [] }
+        // Nobody answers, and the session is given up after 5 s.
+        let told = keymap_send(mut s, target, call, [("Space", Option.Some(freemix.automation.KeymapAction.Cut))])
+        assert told.exit_code == 1 && told.stdout.ends_with(" refused=0 lost=1\n") && told.stderr.starts_with("error: Cut UNCONFIRMED: ")
+    }
+}
