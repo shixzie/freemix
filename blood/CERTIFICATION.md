@@ -1129,10 +1129,12 @@ Row: IN-028.
 **USB control on Linux.** Grant capture and PTZ separately. For example,
 `--native-media --allow-capture 1 --ptz-uvc 1=/dev/video2` requires
 input 1 to match the UVC bus and camera identity (`v4l2:BUS#CARD` or
-bridge `BUS/0`). Use the actual node for the rig. The daemon asks
-each control for the volatile flag, which the kernel's uvcvideo driver
-does not set in the versions read, so a real camera is likely to be refused;
-write down the reason that it gives. Confirm that another
+bridge `BUS/0`). Use the actual node for the rig. The daemon accepts
+the control flags that the kernel's uvcvideo driver sets in the versions
+read; no real camera was tried. If yours is refused, write down the
+reason that it gives. Do not move the camera by its remote or its own
+tracking: a camera that only repeats its last order swings back at the
+next small move. Confirm that another
 node, a different bus and a missing capture grant are refused. Check
 reported absolute ranges, steps and readback for each supported axis.
 Measure travel after Stop even if the application reports completion.
@@ -1819,7 +1821,7 @@ Where a limit names something that is still engineering work, the row cannot pas
 | IN-025 | Virtual inputs/aliases | exercised | 3.1 | S: 0 effects of a change in one alias on the other, for each of the five properties |
 | IN-026 | Input lifecycle | exercised | 1.1 page 39, 3.1, 12.3 | S: each of the 11 actions done and undone once on air; 0 pictures of another source |
 | IN-027 | Per-input triggers | exercised | 1.1 page 24 | S: each of the 12 triggers fires exactly once, within 1 frame of its moment |
-| IN-028 | PTZ cameras | adapter | 3.5; Studio includes mouse, arrow and Mac controller nudges and Preview positions. Verify the native controller, physical recall and stops. USB control on Linux exists behind a grant, but its check asks for a flag that the kernel's uvcvideo driver does not set in the versions read, so a real camera is likely to be refused; none was tried. | P: stops within 200 ms of the stop request; preset within 0.5 degrees in 10 of 10; `unknown` after a lost answer |
+| IN-028 | PTZ cameras | adapter | 3.5; Studio includes mouse, arrow and Mac controller nudges and Preview positions. Verify the native controller, physical recall and stops. USB control on Linux exists behind a grant; no real camera was tried. | P: stops within 200 ms of the stop request; preset within 0.5 degrees in 10 of 10; `unknown` after a lost answer |
 | IN-029 | Open meeting guests | adapter | 2.4, 7.1 | S: each way of joining, 5 of 5; P: back within 15 s after a change of network |
 | IN-030 | Archived-format inputs | exercised | needs no sitting: engineering work left (only the first picture of a Flash movie is imported; never run on Windows) | S: 0 silent losses: every part left out is in the report |
 | SW-001 | Main preview/program switcher | exercised | 1.3, 4 | S: every cut on one frame, 100 of 100; four surfaces show the same state within 200 ms |
