@@ -89,14 +89,16 @@ test "url faults: no words of a server end the tries, they only make them rare" 
             assert "${url} ${Sources.status(id)?.state}" == "${url} ${SourceState.Failed { error }}"
             Sources.close(id)?
         }
-        // A login over checked TLS is not handed to a playlist's unchecked connections, but a page may have stood there for a while.
+        // A login over checked TLS is not handed to a playlist's unchecked connections. Its certificate was good, so nothing is said of it.
         let spec = url_spec("https://h/live")
         spec.access = .Some(Access { bearer: .Some("x") })
         let id = Sources.open(spec)?
         wide_later(1)
-        assert told(id, last_words("", "Invalid data found when processing input"), 183)? == .Recovering { attempt: 1, error: .Untrusted }
-        wide_later(59_000)
-        assert ScreenScript.live() == 0
+        assert told(id, last_words("", "Invalid data found when processing input"), 183)? == .Recovering { attempt: 1, error: .UnsupportedMedia }
+        assert !Sources.status(id)?.tls_unchecked
+        // A page may have stood there for a while.
+        wide_later(100)
+        assert ScreenScript.live() == 1 && !ScreenScript.args(ScreenScript.running("ffmpeg")).any({ a => a == "lavfi" })
         Sources.close(id)?
     } }
 }
@@ -127,6 +129,9 @@ test "url faults: a server without the stream, a dropped connection and a lost n
         ("rtsp://h/a", last_words("[rtsp @ 0x3] method DESCRIBE failed: 503did not match any stream", "Server returned 5XX Server Error reply"), 8, .Unreachable)
         ("rtsp://h/a", last_words("[rtsp @ 0x3] method DESCRIBE failed: 503certificate verify failed", "Server returned 5XX Server Error reply"), 8, .Unreachable)
         ("rtsp://h/a", last_words("[rtsp @ 0x3] method DESCRIBE failed: 503Backend said 403 Forbidden", "Server returned 5XX Server Error reply"), 8, .Unreachable)
+        // Opened, and lost later: then all there is to go by is the whole log.
+        ("http://h/a.m3u8", "[hls @ 0x3] Failed to open segment 5 of playlist 0: http://h/Protocol not found.ts\n", 1, .UnsupportedMedia)
+        ("http://h/a.m3u8", "[hls @ 0x3] Failed to open segment 5 of playlist 0: http://h/matches no streams, 401 Unauthorized.ts\n", 1, .Unreachable)
         ("http://h/a.m3u8", last_words("[hls @ 0x3] Error when loading first segment 'http://h/certificate verify failed 403 Forbidden.ts'", "Invalid data found when processing input"), 183, .UnsupportedMedia)
     ]
     provide { Told } { provide { Sources.Ffmpeg } {

@@ -328,3 +328,27 @@ test "chroma siting: 10-bit 4:2:0 is moved to the left only when it lies elsewhe
 test "chroma siting: an FFmpeg without a filter that the show needs is a missing tool, not bad media" {
     assert classify("[AVFilterGraph @ 0x1] No such filter: 'blend'\nError opening output files: Filter not found", 8) == .MissingTool
 }
+
+test "chroma siting: only FFmpeg itself can say that a filter is missing, not the address of a playlist's segment" {
+    // Opened, and lost later, so the whole log is judged.
+    let segment = "[hls @ 0x3] Failed to open segment 5 of playlist 0: http://h/No such filter: 'blend'.ts\n"
+    // What FFmpeg 7.1 printed for a filter that it does not have.
+    let missing = "[AVFilterGraph @ 0x3] No such filter: 'blend'\nError opening output file pipe:1.\nError opening output files: Filter not found\n"
+    let url = "http://h/a.m3u8"
+    let guess = judge_url(segment, 1, url)
+    assert guess.error == .MissingTool && !guess.sure
+    let certain = judge_url("${segment}${missing}", 8, url)
+    assert certain.error == .MissingTool && certain.sure
+    provide { Told } { provide { Sources.Ffmpeg } {
+        let id = Sources.open(url_spec(url))?
+        wide_later(1)
+        assert told(id, segment, 1)? == .Recovering { attempt: 1, error: .MissingTool }
+        wide_later(100)
+        assert ScreenScript.live() == 1
+        // Trying again gives this FFmpeg no filter.
+        assert told(id, missing, 8)? == .Failed { error: .MissingTool }
+        wide_later(3_600_000)
+        assert ScreenScript.live() == 0
+        Sources.close(id)?
+    } }
+}
