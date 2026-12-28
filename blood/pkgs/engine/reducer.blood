@@ -157,10 +157,11 @@ fn check_locked_inputs(show: ShowState, command: EngineCommand) -> Result<(), fr
             .Catalogue { edit } => {
                 if edit.edits_existing(input.id) { return .Err(reject_input_locked(input.id)) }
             }
-            .Grade { target, .. } => match target {
-                .Input(id) => if id == input.id { return .Err(reject_input_locked(input.id)) },
-                _ => {}
-            },
+            .Grade { target, edit } => {
+                if target == .Input(input.id) || follows_library_edit(show, input.id, edit) {
+                    return .Err(reject_input_locked(input.id))
+                }
+            }
             .ReorderInputs { inputs } => {
                 let old_pos = show.input_index(input.id)
                 let new_pos: Option<u64> = .None
@@ -178,6 +179,17 @@ fn check_locked_inputs(show: ShowState, command: EngineCommand) -> Result<(), fr
         }
     }
     check_overlay_desk_locks(show, command)
+}
+
+/// Whether the edit changes the library grade that `input` follows, and with
+/// it the input's picture. Undo and redo of such an edit come here too.
+priv fn follows_library_edit(show: ShowState, input: freemix.types.InputId, edit: GradeEdit) -> bool {
+    let id = match edit {
+        .SetLibrary { grade } => grade.id,
+        .RemoveLibrary { id } => id,
+        _ => return false,
+    }
+    show.grading.inputs.any { row => row.input == input && row.source == .Library { id } }
 }
 
 // ---------------------------------------------------------------------------
