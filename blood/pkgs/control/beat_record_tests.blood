@@ -221,9 +221,10 @@ test "beat retry: on a full disk the record is tried at growing intervals and re
         let again = bt_order("again", 2, .Arm { quantum: .Beat, target: .Cut })?
         assert (try recovery_submit(mut core, pc_caller(.Operator), again)) is .Err(.Pending)
         jf_disk(mut disk, 1)
-        bt_advance(mut core, 1155)
-        assert core.last_beat is .Some(row) && row.state == .Fired && row.frame == 1155 && cc_program(core.show()) == 1
-        assert br_outage(mut core, 1170, mut told) == [1156, 1159, 1162, 1165, 1168] && told == 2
+        // A beat every 15 frames since 1000.
+        bt_advance(mut core, 1150)
+        assert core.last_beat is .Some(row) && row.state == .Fired && row.frame == 1150 && cc_program(core.show()) == 1
+        assert br_outage(mut core, 1165, mut told) == [1151, 1154, 1157, 1160, 1163] && told == 2
         freemix.persistence.JournalLane.close()
     }
 }
@@ -363,7 +364,8 @@ test "beat press: a tap that a slow disk kept for more than half a beat keeps it
         bt_advance(mut core, 1027)
         let .Some(heard) = clock_page(core)?.tempo else { assert false; return }
         assert core.revision() == 2 && heard.now.milli_bpm == 120_000
-        assert (heard.position - 1_800_000).abs() < 1_000
+        // The press and the frame that has it on the disk are told in whole milliseconds. One is 2,000 millionths of a beat here.
+        assert (heard.position - 1_800_000).abs() <= 2_000
         freemix.persistence.JournalLane.close()
     }
 }
