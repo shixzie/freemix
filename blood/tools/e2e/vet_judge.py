@@ -101,6 +101,35 @@ def runs(d, what):
 
 # ------------------------------------------------------------------ opening a project
 
+def nice(pid):
+    """As the kernel tells it."""
+    try:
+        with open("/proc/%s/stat" % pid) as f: return int(f.read().rsplit(")", 1)[1].split()[16])
+    except (OSError, IndexError): return None
+
+
+class Priorities(threading.Thread):
+    """The nice values of the children that try a project, from the start of a daemon that nobody knows the number of yet."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.on, self.seen = True, []
+        self.start()
+
+    def run(self):
+        while self.on:
+            for pid in subprocess.run(["pgrep", "-f", "try-input project$"], capture_output=True, text=True).stdout.split():
+                try: ours = b"FREEMIX_VET_SELFTEST=" + MARK.encode() in open("/proc/%s/environ" % pid, "rb").read()
+                except OSError: continue
+                if ours: self.seen.append(nice(pid))
+            time.sleep(0.2)
+
+    def stop(self):
+        self.on = False
+        self.join(5)
+        return self.seen
+
+
 def opening():
     print("== opening a project")
     show = WORK + "/show.freemix"
@@ -115,9 +144,10 @@ def opening():
         with open(note, "w") as f: f.write("%s-%s" % (MARK, word))
         before = tree(show)
         for turn in range(3 if word == "trap" else 1):
-            began = time.monotonic()
+            began, priorities = time.monotonic(), Priorities()
             try: d = Daemon(show)
             except RuntimeError as e:
+                priorities.stop()
                 # The child gets 20 s of processor time and 30 s on the clock. On a full machine the clock runs out first, which
                 # says nothing about the project: then there is no stand-in, and the daemon ends.
                 check(word == "slow" and "the project was not opened: the checker did not get enough processor time" in str(e), "opening/%s: %s" % (word, e))
@@ -125,6 +155,9 @@ def opening():
                 print("   the machine was too busy for the check of 20 s, and the daemon said so")
                 times.setdefault(word, []).append(time.monotonic() - began)
                 continue
+            seen = priorities.stop()
+            # A check of 20 s is seen many times; its first moments, before the child could set anything, are not enough.
+            if word == "slow": check(len(seen) > 5 and set(seen[3:]) == {nice(os.getpid())}, "opening/slow: no show runs yet, so the check steps back behind nothing: %s" % seen[:20])
             s = runs(d, "opening/" + word)
             times.setdefault(word, []).append(d.ready)
             check(s["show_name"] == "NOT OPENED: show.freemix", "opening/%s: the desks are told: %s" % (word, s["show_name"]))
@@ -638,11 +671,7 @@ def commands():
     until = time.monotonic() + 5
     while not child and time.monotonic() < until: child = subprocess.run("pgrep -P %d -f try-input" % d.child.pid, shell=True, capture_output=True, text=True).stdout.split()[:1]
     check(bool(child), "a child was there to freeze")
-    # As the kernel tells it. The child asks for it before it reads anything.
-    def nice(pid):
-        try:
-            with open("/proc/%s/stat" % pid) as f: return int(f.read().rsplit(")", 1)[1].split()[16])
-        except (OSError, IndexError): return None
+    # The child asks for it before it reads anything.
     while child and nice(child[0]) != 19 and time.monotonic() < until: time.sleep(0.005)
     check(bool(child) and nice(child[0]) == 19 and nice(d.child.pid) == nice(os.getpid()), "the checker steps back behind the show: nice %s, the daemon %s" % (nice(child[0]) if child else None, nice(d.child.pid)))
     began = time.monotonic()
