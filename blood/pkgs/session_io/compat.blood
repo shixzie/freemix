@@ -35,10 +35,10 @@ fn VmixDesk.hear(mut desk: VmixDesk, caller: Option<freemix.ingress.CallerContex
 }
 
 /// Once a second. A connection over TCP counts while it is open, since a client may only listen; over HTTP a request does.
-priv fn tell_vmix_heard(mut desk: VmixDesk, config: Config, connected: bool, now: u64) needs { freemix.ingress.Authority } {
+priv fn tell_vmix_heard(mut desk: VmixDesk, peers: Vec<Peer>, config: Config, now: u64) needs { freemix.ingress.Authority } {
     if desk.heard_ms is .Some(last) && now.saturating_sub(last) < 1_000 { return }
     desk.heard_ms = .Some(now)
-    if connected {
+    if peers.any({ peer => peer.kind == .Vmix }) {
         desk.hear(config.trusted_vmix)
         desk.hear(config.trusted_vmix_also)
     }
