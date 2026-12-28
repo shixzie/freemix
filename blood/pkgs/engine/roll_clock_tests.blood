@@ -198,7 +198,7 @@ priv fn rck_designed(rate: freemix.types.FrameRate, frames: u64) -> ShowState fa
 
 test "roll clock: another speed goes on from where the roll is, exact by the frames since" {
     for rate in [freemix.types.FPS_25, freemix.types.FPS_2997, freemix.types.FPS_50, freemix.types.FPS_5994, freemix.types.FPS_60] {
-        for speed in [100u32, 130, 480, 0, 1] {
+        for speed in [100u32, 130, 480, 1] {
             // A minute at 120 pixels a second: 1,200 pixels would be lost at 100.
             let start = 60 * rate.num / rate.den + 7
             let show = rck_designed(rate, start)?
@@ -239,10 +239,19 @@ test "roll clock: an edit that leaves the speed alone changes no step, and a new
 }
 
 test "roll clock: a roll that stood still does not make up for the time when it gets a speed" {
+    // A design cannot have the speed zero; the title's own speed can.
     let show = rck_designed(freemix.types.FPS_60, 0)?
-    for (speed, frames, px) in [(0u32, 600u64, 0u64), (120, 10, 20), (0, 600, 20), (60, 10, 30)] {
-        show = ok(show, .PutTitleDesign { input: input6(), put: TitleDesignPut { design: freemix.titles.TitleDesign.new(rck_template(speed)) } }).show
+    for (speed, frames, px) in [(0u64, 600u64, 0u64), (1_000, 10, 20), (0, 600, 20), (500, 10, 30)] {
+        show = ok(show, .TitleSetSpeed { input: input6(), speed_permille: speed }).show
         ttm_run(mut show, frames)
         assert rck_px(show) == px
     }
+    // The same with a new design while it stands.
+    show = ok(show, .TitleSetSpeed { input: input6(), speed_permille: 0 }).show
+    show = ok(show, .PutTitleDesign { input: input6(), put: TitleDesignPut { design: freemix.titles.TitleDesign.new(rck_template(60)) } }).show
+    ttm_run(mut show, 600)
+    assert rck_px(show) == 30
+    show = ok(show, .TitleSetSpeed { input: input6(), speed_permille: 1_000 }).show
+    ttm_run(mut show, 10)
+    assert rck_px(show) == 40
 }

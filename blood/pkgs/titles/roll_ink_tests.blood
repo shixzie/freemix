@@ -93,8 +93,6 @@ test "credit roll ink: a text without ink ends, and a shadow alone changes the w
 test "credit roll ink: right-to-left and joined text rolls like any other and ends empty" {
     let assets = snapshot_faces()?
     let scene = roll_title("لا A\nا ل", RollFixture { direction: .UpOnce, speed: 1_000 }, TextStyle.new("Arabic", 14, COLOR_WHITE))?
-    let still = roll_title("لا A\nا ل", RollFixture { direction: .UpOnce, speed: 0 }, TextStyle.new("Arabic", 14, COLOR_WHITE))?
-    assert roll_rows(render_scene_with(still, assets, RenderOptions.hold(9_000))?.video).is_empty()
     let seen: u64 = 0
     for d in 0..200u64 {
         let frame = render_scene_with(scene, assets, RenderOptions.hold(d))?
