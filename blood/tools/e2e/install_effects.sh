@@ -48,7 +48,7 @@ if within /usr/bin/freemix-fx-host --libraries | grep -qx 'landlock missing'; th
     echo "NOTE systemd-nspawn refuses Landlock by itself here; started again with $BOX_OPTIONS"
     boot_box "$ROOT"
 fi
-within /usr/bin/freemix-fx-host --libraries >"$FM_WORK/libraries"
+within /usr/bin/freemix-fx-host --libraries >"$FM_WORK/libraries" || fail "the helper does not say what it finds"
 printf 'libEGL.so.1 ok\nlibGLEW.so.2.2 ok\nlandlock ok\n' | cmp - "$FM_WORK/libraries" || { cat "$FM_WORK/libraries"; fail "the helper lacks something in the installed system"; }
 
 python3 -B tools/e2e/install_effects.py show "$ROOT" || fail "the show"
@@ -93,7 +93,7 @@ box systemctl start freemix >/dev/null 2>&1 || true
 [ "$(box systemctl show -p ExecMainStatus --value freemix)" = 216 ] || { journal | tail; fail "the service starts without the group that its unit names, so the row of doctor is wrong"; }
 box systemctl stop freemix || true
 box dpkg --force-confold -i /root/new.deb >"$FM_WORK/again" 2>&1 || { cat "$FM_WORK/again"; fail "installing it again"; }
-box systemctl reset-failed freemix || true
+box systemctl reset-failed freemix 2>/dev/null || true
 row service.groups ok
 pass "without the group render the service does not start and doctor says why; the package makes the group"
 
