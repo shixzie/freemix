@@ -143,7 +143,10 @@ priv fn judge_all(goldens: Vec<Golden>) needs { freemix.process.Processes, Sourc
     defer std.test.TempDir.close_quiet(move dir)
     let bad: Vec<str> = []
     for g in goldens {
-        if !can_write(mut w, g.needs_.split(" ")) { continue }
+        if !can_write(mut w, g.needs_.split(" ")) {
+            let _ = try std.os.print("LEFT OUT ${g.name}: this FFmpeg lacks one of ${g.needs_}\n")
+            continue
+        }
         let path = std.path.join(std.test.TempDir.path(dir), g.name)
         if !make_counted(path, g.options)? { bad.push("${g.name}: not written"); continue }
         for fault in judge(path, g.slack)? { bad.push("${g.name}: ${fault}") }
@@ -188,8 +191,10 @@ test "frame accuracy: MP4, Matroska and WebM play, seek, trim, loop and restart 
             golden("hevc.mkv", "libx265 flac matroska", "-c:v libx265 -x265-params log-level=none:keyint=50:bframes=3 -c:a flac", EXACT + 48)
             golden("vp9.webm", "libvpx-vp9 libopus webm", "-c:v libvpx-vp9 -deadline realtime -cpu-used 8 -g 50 -c:a libopus -b:a 192k", CODED)
             golden("vp9.mkv", "libvpx-vp9 libvorbis matroska", "-c:v libvpx-vp9 -deadline realtime -cpu-used 8 -g 50 -c:a libvorbis -q:a 6", CODED)
-            golden("av1.webm", "libsvtav1 libopus webm", "-c:v libsvtav1 -preset 12 -g 50 -c:a libopus -b:a 192k", CODED)
-            golden("av1.mkv", "libsvtav1 pcm_s16le matroska", "-c:v libsvtav1 -preset 12 -g 50 -c:a pcm_s16le", EXACT + 48)
+            // At its own quality SVT-AV1 of FFmpeg 7.1 drops bars from some pictures, with this preset. An FFmpeg built without
+            // `libsvtav1` leaves these two out and says so.
+            golden("av1.webm", "libsvtav1 libopus webm", "-c:v libsvtav1 -preset 12 -crf 20 -g 50 -c:a libopus -b:a 192k", CODED)
+            golden("av1.mkv", "libsvtav1 pcm_s16le matroska", "-c:v libsvtav1 -preset 12 -crf 20 -g 50 -c:a pcm_s16le", EXACT + 48)
         ])?
     } } }
 }
