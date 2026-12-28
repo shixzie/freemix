@@ -77,7 +77,7 @@ priv fn listen_args(map: freemix.automation.Keymap, desktop: KeymapDesktop) -> V
 }
 
 @derive(Eq, Show)
-pub enum ListenLine { Said(str), Press(u64), Release(u64), Ready, Other }
+pub enum ListenLine { Said(str), Press(u64), Again(u64), Release(u64), Ready, Other }
 
 /// One line of the helper. `count` is how many keys it was given.
 priv fn listen_line(line: str, map: freemix.automation.Keymap) -> ListenLine {
@@ -90,8 +90,7 @@ priv fn listen_line(line: str, map: freemix.automation.Keymap) -> ListenLine {
     let b = map.bindings[rows[place]]
     match words[0] {
         "press" => .Press(rows[place]),
-        // What is held goes on by itself. It is a press if its press was missed.
-        "repeat" => if b.repeats || freemix.automation.keymap_holds(b.action) { .Press(rows[place]) } else { .Said("") },
+        "repeat" => if freemix.automation.keymap_holds(b.action) { .Again(rows[place]) } else if b.repeats { .Press(rows[place]) } else { .Said("") },
         "release" => .Release(rows[place]),
         "granted" => .Said("key ${listen_key(b)}\t${freemix.automation.keymap_action_text(b.action)}"),
         "taken" => .Said("taken ${listen_key(b)}"),
@@ -156,12 +155,17 @@ priv fn listen_release(mut s: freemix.studio_admin.OutputSession, mut held: Vec<
     held.retain { row => place.is_some() && place != .Some(row.0) }
 }
 
-/// Key `i` of the map went down. One that is held already only repeats.
-priv fn listen_press(mut s: freemix.studio_admin.OutputSession, b: freemix.automation.KeymapBinding, i: u64, mut held: Vec<(u64, freemix.automation.KeymapAction)>, now: u64)
+/// Key `i` of the map went down, or with `again` is down still, which starts it
+/// only if its press was missed. A second press of a held key means that the
+/// desktop does not tell releases, as some portals: it stops the camera.
+priv fn listen_press(mut s: freemix.studio_admin.OutputSession, b: freemix.automation.KeymapBinding, i: u64, again: bool, mut held: Vec<(u64, freemix.automation.KeymapAction)>, now: u64)
     needs { freemix.client.ClientTransport, std.sys.Stdio } {
     let action = b.action.clone()
     let holds = freemix.automation.keymap_holds(action)
-    if holds && held.any({ row => row.0 == i }) { return }
+    if holds && held.any({ row => row.0 == i }) {
+        if !again { listen_release(mut s, mut held, .Some(i), now) }
+        return
+    }
     let online = s.view().online
     let _ = listen_say("press ${listen_key(b)}\t${freemix.automation.keymap_action_text(action)}${if online { "" } else { "\tnot sent: no connection" }}")
     if !online { return }
@@ -220,7 +224,8 @@ priv fn listen_run(mut s: freemix.studio_admin.OutputSession, target: freemix.st
                 match listen_line(lines[k], map) {
                     .Said(words) => if !listen_say(words) { h.end(); return CliOutcome.success("") },
                     .Ready => { h.ready = true; worked = true; if !listen_say("ready") { h.end(); return CliOutcome.success("") } },
-                    .Press(i) => listen_press(mut s, map.bindings[i], i, mut held, now),
+                    .Press(i) => listen_press(mut s, map.bindings[i], i, false, mut held, now),
+                    .Again(i) => listen_press(mut s, map.bindings[i], i, true, mut held, now),
                     .Release(i) => listen_release(mut s, mut held, .Some(i), now),
                     .Other => ended = true,
                 }

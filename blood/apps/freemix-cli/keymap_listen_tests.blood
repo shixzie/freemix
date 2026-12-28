@@ -16,10 +16,22 @@ test "keymap: listen gives the desktop only the system-wide keys, and reads its 
     assert listen_args(map, .X11(":7")) == ["keys", "x11", ":7", "Ctrl+F9=cut", "Ctrl+Alt+K=level -1 master", "Ctrl+F7=camera left 300 2"].to_vec()
     assert listen_args(map, .Portal)[1] == "portal"
     assert listen_line("press 1", map) == .Press(2) && listen_line("repeat 1", map) == .Press(2) && listen_line("repeat 0", map) == .Said("")
-    // A camera key goes on until its release, whether or not it may repeat.
-    assert listen_line("press 2", map) == .Press(3) && listen_line("repeat 2", map) == .Press(3) && listen_line("release 2", map) == .Release(3) && listen_line("release 0", map) == .Release(0)
+    // A camera key goes on until its release, and its repeats are no second press.
+    assert listen_line("press 2", map) == .Press(3) && listen_line("repeat 2", map) == .Again(3) && listen_line("release 2", map) == .Release(3) && listen_line("release 0", map) == .Release(0)
     assert listen_line("granted 0", map) == .Said("key Ctrl+F9\tcut") && listen_line("taken 1", map) == .Said("taken Ctrl+Alt+K") && listen_line("ready", map) == .Ready
     for wrong in ["", "press", "press 3", "release 3", "release", "press -1", "press 0 0", "run 0", "press 18446744073709551616"] { assert listen_line(wrong, map) == .Other }
+}
+
+test "keymap: a second press of a held camera key lets go of it, and a repeat does not" {
+    let map = klt_map()
+    provide { freemix.client.ClientTransport.Memory, std.sys.Stdio.Capture } {
+        let s = freemix.studio_admin.OutputSession.new("run1")
+        let held = [(3u64, map.bindings[3].action.clone())].to_vec()
+        listen_press(mut s, map.bindings[3], 3, true, mut held, 10)
+        assert held.len() == 1
+        listen_press(mut s, map.bindings[3], 3, false, mut held, 20)
+        assert held.is_empty() && std.sys.Stdio.Capture.stdout_text()? == ""
+    }
 }
 
 test "keymap: listen takes one desktop, and Wayland's portal before X11" {
