@@ -148,6 +148,42 @@ priv fn turn_unheard(mut desk: VmixDesk, mut sequence: u64, now: u64, mut ended:
     sent
 }
 
+priv enum FunctionBegin {
+    /// Its commands are made, and nothing of them is sent yet.
+    Started(freemix.api.VmixRow)
+    /// The second caller is asked now.
+    Again
+    /// It did not begin. None: it still waits.
+    Stays(Option<Result<(), str>>)
+}
+
+/// Begins a function on the show, once that has all that the function must see. `seen` is the show if it was read
+/// already, and has it again for the second caller. `late`: its client waits no longer.
+priv fn begin_function(mut parked: ParkedFunction, mut seen: Option<ShowSeen>, late: bool, mut desk: VmixDesk, mut sequence: u64, now: u64) -> FunctionBegin
+    needs { freemix.api.VmixHost } {
+    if parked.call.op.reads_show() && parked.mark is .Some(mark) {
+        if !freemix.ingress.Authority.settled(mark, false) { return .Stays(if late { .Some(.Err(busy_text())) } else { .None }) }
+        seen = .None
+    }
+    let show: ShowSeen = match seen.take() {
+        .Some(kept) => move kept,
+        .None => {
+            let .Ok(snapshot) = (try freemix.ingress.Authority.snapshot()) else { return .Stays(.Some(.Err((parked.refusal ?? "the show cannot be read").clone()))) }
+            let state = desk_state(mut desk, parked.caller, snapshot, parked.also)
+            ShowSeen { snapshot: move snapshot, state: move state }
+        }
+    }
+    parked.begun = true
+    match parked.start(show, mut desk, mut sequence, now) {
+        .Ok(row) => .Started(move row),
+        .Err(error) => {
+            if !parked.next_role(error) { return .Stays(.Some(.Err(parked.words(error)))) }
+            seen = .Some(move show)
+            .Again
+        }
+    }
+}
+
 /// Goes as far as the function can now. None: it still waits.
 priv fn turn_function(mut parked: ParkedFunction, move first: Option<ShowSeen>, mut desk: VmixDesk, mut sequence: u64, now: u64) -> Option<Result<(), str>>
     needs { freemix.api.VmixHost } {
@@ -156,31 +192,11 @@ priv fn turn_function(mut parked: ParkedFunction, move first: Option<ShowSeen>, 
         let late = now.saturating_sub(parked.since) >= parked.most
         let row = match parked.row.take() {
             .Some(started) => started,
-            .None => {
-                if parked.call.op.reads_show() && parked.mark is .Some(mark) {
-                    if !freemix.ingress.Authority.settled(mark, false) { return if late { .Some(.Err(busy_text())) } else { .None } }
-                    seen = .None
-                }
-                let show: ShowSeen = match seen.take() {
-                    .Some(kept) => move kept,
-                    .None => {
-                        let .Ok(snapshot) = (try freemix.ingress.Authority.snapshot()) else { return .Some(.Err((parked.refusal ?? "the show cannot be read").clone())) }
-                        let state = desk_state(mut desk, parked.caller, snapshot, parked.also)
-                        ShowSeen { snapshot: move snapshot, state: move state }
-                    }
-                }
-                parked.begun = true
-                match parked.start(show, mut desk, mut sequence, now) {
-                    .Ok(row) => move row,
-                    .Err(error) => {
-                        if parked.next_role(error) {
-                            seen = .Some(move show)
-                            continue
-                        }
-                        return .Some(.Err(parked.words(error)))
-                    }
-                }
-            }
+            .None => match begin_function(mut parked, mut seen, late, mut desk, mut sequence, now) {
+                .Started(begun) => begun,
+                .Again => continue,
+                .Stays(told) => return told,
+            },
         }
         match row.go_on(mut desk.presets) {
             .None => {
