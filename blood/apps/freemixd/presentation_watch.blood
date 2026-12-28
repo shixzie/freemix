@@ -143,9 +143,11 @@ priv fn deck_worker(root: str, decks: Vec<DeckLaunch>)
 
 // ---------------------------------------------------------------- the foreground
 
-/// Every tick, under both locks. Returns 1 when a new version could not be taken.
+/// Every tick, under both locks. Returns 1 when a new version could not be taken. While the journal is busy the
+/// version stays in the queue: taken and refused, it would not come again until the file changes once more.
 priv fn follow_decks(mut live: MediaState, mut core: freemix.control.ControlCore, now_ms: u64) -> u64
     needs { DeckQueue, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    if core.journal_busy() { return 0 }
     let .Some(fresh) = DeckQueue.take() else { return 0 }
     for deck in mut live.decks {
         if deck.input != fresh.input { continue }

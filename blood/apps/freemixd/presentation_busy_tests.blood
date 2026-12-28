@@ -1,0 +1,29 @@
+namespace freemixd_main
+
+// A changed deck whose new pages come while the journal is busy with something else.
+
+test "presentation busy: a changed deck that comes in the frame kept for a list goes in on the next one" {
+    provide { Vetting.Off, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, freemix.process.Processes.Unavailable, freemix.persistence.ProjectPersistence.Disk,
+        freemix.auth.AuthGate.Memory, DeckSpace(.Some(DECK_FREE)), TimedImageQueue.Live, DeckQueue.Live } {
+        let core = launch_core()?
+        put_launch_deck("a.pptx", [10, 20])?
+        let mounted = mount_decks(mut core, [launch_deck(40, "a.pptx")], DECK_ROOT, 1)?
+        let live = new_media()
+        live.decks = [deck_playing(mounted[0])]
+        let input = freemix.types.InputId { value: 40 }
+        put_launch_deck("a.pptx", [11, 21, 31])?
+        assert DeckQueue.offer(DeckFresh { input: 40, staged: .Ok(dw_stage("a.pptx")?) })
+        // A list has asked in the last frame, and this one keeps the journal for it.
+        core.note_commands(freemix.control.CommandQueue {})
+        assert core.ask_list_turn(freemix.types.InputId { value: 1 })
+        core.note_commands(freemix.control.CommandQueue {})
+        assert core.journal_busy()
+        let revision = core.revision()
+        assert follow_decks(mut live, mut core, 3) == 0 && core.revision() == revision && live.decks[0].notice.is_empty()
+        core.end_list_asks()
+        assert follow_decks(mut live, mut core, 4) == 0 && core.revision() == revision + 1 && live.decks[0].notice.is_empty()
+        assert DeckQueue.verdict()
+        assert saved_pages(core, input) is .Some(.Some(saved)) && deck_pictures(saved).len() == 3
+        close_timed_images(mut live.images)
+    }
+}
