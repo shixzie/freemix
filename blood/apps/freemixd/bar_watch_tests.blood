@@ -10,7 +10,7 @@ priv fn bw_alert(now_ms: u64) -> Option<i64> needs { freemix.server.ProductionHo
 }
 
 priv fn bw_send(caller: freemix.ingress.CallerContext, id: str, operation: freemix.protocol.BankCommand) -> bool needs { freemix.ingress.Authority } {
-    (try freemix.ingress.Authority.submit(caller, bun_command(id, id, .Bank { operation }))) is .Ok(.Accepted { .. })
+    (try freemix.ingress.Authority.submit(caller, bun_command(id, id, .Bank { operation: operation.clone() }))) is .Ok(.Accepted { .. })
 }
 
 test "t-bar left: the warning and one line of the log come thirty seconds after the page is gone, and a movement ends the warning" {
