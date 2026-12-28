@@ -230,6 +230,7 @@ replay_direct.sh	freemixd,freemix-cli	mediamtx	900	OR-004,OR-013,OR-016	replay	c
 replay_edl.sh	freemixd,freemix-cli	mediamtx,opentimelineio	900	OR-004,OR-013	replay	check	quiet
 replay_now.sh	freemixd,freemix-cli	mediamtx	900	OR-013	replay	check	quiet
 replay_speed.sh	freemixd,freemix-cli	mediamtx	900	OR-012,OR-013	replay	check	quiet
+replay_recorded.sh	freemixd,freemix-cli	mediamtx	180	OR-013,OR-012	replay	check	quiet
 replay_marks.sh	freemixd,freemix-cli	mediamtx	900	OR-013	replay	check	quiet
 replay_size.sh	freemixd,freemix-cli	mediamtx	900	OR-013,OR-016	replay	check	quiet
 replay_stall.sh	freemixd,freemix-cli	mediamtx,gcc	240	OR-013,OR-016	replay	check	quiet

@@ -5,8 +5,6 @@
 # During each play another event is saved, and every stored segment must have its end mark within 2 s of its end: the
 # worker that plays waits for no disk, a writer beside it does.
 # The show and the replay worker tick by clocks that begin at different moments, so the daemon is started many times.
-# In the first launch the deck also plays an event of a camera file that is still being recorded, and its pictures and its
-# sound on Program are compared with that file. SPEED_HOLD=1 holds the deck for a second in it: those checks must then fail.
 # Needs the built freemixd and freemix-cli, ffmpeg with libx264, python3 and network access for mediamtx.
 . tools/e2e/lib.sh
 need ffmpeg ffprobe python3 curl
