@@ -5,7 +5,9 @@ namespace freemix.social
 pub fn ModerationDesk.add_blocks(mut desk: ModerationDesk, other: ModerationDesk) -> u64 fails { DeskError } {
     let fresh: Set<BlockedAuthor> = Set.new()
     for author in other.social.blocked_authors.items_view() {
-        if desk.social.blocked_authors.insert(author.clone()) { fresh.insert(author.clone()) }
+        if !desk.social.blocked_authors.insert(author.clone()) { continue }
+        if other.social.blocked_names.lookup(author) is .Some(name) { desk.social.blocked_names.insert(author.clone(), name.clone()) }
+        fresh.insert(author.clone())
     }
     let keys: Vec<MessageKey> = []
     for key in desk.social.message_order {

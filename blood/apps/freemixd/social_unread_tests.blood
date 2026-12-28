@@ -136,11 +136,43 @@ test "social list: a damaged file that is repaired where it lies gives its block
                 assert seen.blocked.len() == 2 && (seen.blocked.any { row => row.author == "a-old" }) && (seen.blocked.any { row => row.author == "a-n2" })
                 // Only the blocks: `said` was approved in the older file. What the blocked one got approved since is off.
                 assert seen.approved.len() == 2 && (seen.approved.any { row => row.message == "n3" && row.hidden && !row.in_rotation })
+                // Whoever looks for one of them to unblock finds the name, not only the identifier.
+                assert seen.blocked.all { row => row.name == "Ana" }
                 let page = su_page(.Graphics, false)?
                 assert page.contains("Blocked authors (2)") && !page.contains(SU_NOTE) && !page.contains("not loaded")
                 assert page.contains("1 author from an older list is blocked again.") == (turn == 0)
+                assert page.contains("What they had sent since is hidden, and taken off air.") == (turn == 0)
             }
             assert !std.sys.Fs.exists(su_path("desk.damaged"))? && std.sys.Fs.read(su_path("desk.taken-in"))? == good
+        }
+    }
+}
+
+/// No verdict on a saved desk that has `word` in it.
+priv layer SuStuck(word: str, fault: freemix.vetting.VetFault): Vetting {
+    fn check(kind: VetKind, bytes: [u8]) -> Option<freemix.vetting.VetFault> {
+        if kind == .Social && freemix.vetting.vet_contains(bytes, word) { .Some(fault) } else { .None }
+    }
+    fn counts() -> VetCounts { VetCounts {} }
+}
+
+test "social list: an older file whose check never ends does not hold up the one behind it" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    // So many files are stuck before the good one. Those that cost time are tried twice at most in one start.
+    let rows: Vec<(freemix.vetting.VetFault, u64, bool)> = [(.TooSlow, 1, true), (.TooSlow, 2, false), (.Crashed, 3, true)]
+    for (fault, stuck, taken) in rows {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+            provide { Vetting.Off } { provide { SocialDesk.Live(launch) } { let _ = su_older(launch)? } }
+            std.sys.Fs.rename(su_path("desk.private"), su_path("desk.damaged-${stuck + 1}"))?
+            for i in 1..stuck + 1 { freemix.persistence.replace_private(su_path(if i == 1 { "desk.damaged" } else { "desk.damaged-${i}" }), std.bytes.of_str("endless ${i}").view_of())? }
+            provide { SuStuck("endless", fault) } { provide { SocialDesk.Live(launch) } {
+                assert resume_social(SST_ROOT, launch) is .Some(_)
+                SocialDesk.open(1_900_000_060_000, 0)
+                assert SocialDesk.view(social_caller(.Graphics), 0, 100)?.blocked.len() == if taken { 1u64 } else { 0u64 }
+                let page = su_page(.Graphics, false)?
+                assert page.contains("1 author from an older list is blocked again.") == taken && page.contains("<bdi>assets/social/desk.damaged</bdi>")
+            } }
+            assert std.sys.Fs.exists(su_path("desk.damaged"))? && std.sys.Fs.exists(su_path("desk.taken-in"))? == taken
         }
     }
 }
