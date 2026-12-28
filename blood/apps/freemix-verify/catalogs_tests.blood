@@ -40,3 +40,50 @@ test "catalogs: ar.po has every text of the pages and the command line and none 
         assert count > 1_500
     }
 }
+
+/// Messages of one surface whose English is the same but for the names of
+/// its values, and whose translations are not. A window finds a message by
+/// the text on the screen, so it cannot tell the two apart and stays English
+/// (`speech_match` in pkgs/catalog). Of a plural the first form counts, as there.
+priv fn ct_ties(entries: [freemix.catalog.PoEntry]) -> str {
+    let seen: std.Map<str, (str, str)> = std.Map.new()
+    let out = ""
+    for e in entries {
+        if e.texts.is_empty() || e.texts[0].is_empty() { continue }
+        let .Some(english) = freemix.catalog.catalog_parts(e.en) else { continue }
+        let .Some(words) = freemix.catalog.catalog_parts(e.texts[0]) else { continue }
+        let values: Vec<(str, str)> = []
+        for part in english {
+            if part.slot && !values.any({ v => v.0 == part.text }) { values.push((part.text.clone(), "${values.len()}")) }
+        }
+        if values.is_empty() { continue }
+        let surface = e.id[0..std.text.find_from(e.id, ".", 0) ?? 0].clone()
+        let shape = "${surface} ${freemix.catalog.catalog_fill(english.view_of(), values.view_of(), false)}"
+        let said = freemix.catalog.catalog_fill(words.view_of(), values.view_of(), false)
+        if seen.get_cloned(shape) is .Some(other) {
+            if other.1 != said { out.push("${surface}: \"${other.0}\" and \"${e.en}\"\n") }
+            continue
+        }
+        let _ = seen.insert(shape, (e.en.clone(), said))
+    }
+    out
+}
+
+priv fn ct_entry(id: str, en: str, text: str) -> freemix.catalog.PoEntry {
+    freemix.catalog.PoEntry { id: id.clone(), en: en.clone(), texts: [text.clone()].to_vec() }
+}
+
+test "catalogs: no two messages of ar.po differ in English only by the names of their values" {
+    let slot = ct_entry("studio.1", "Camera preset {slot}", "A {slot}")
+    let tie = ct_ties([slot.clone(), ct_entry("studio.2", "Camera preset {n}", "B {n}")])
+    std.test.assert_eq("a tie", tie, "studio: \"Camera preset {slot}\" and \"Camera preset {n}\"\n")
+    // The same words are no doubt, and neither is another surface or shape.
+    let none = ct_ties([slot.clone(), ct_entry("studio.2", "Camera preset {n}", "A {n}"), ct_entry("web.2", "Camera preset {n}", "B {n}"), ct_entry("studio.3", "Camera {n}", "B {n}")])
+    std.test.assert_eq("no tie", none, "")
+    provide { std.sys.SystemFs } {
+        let file = freemix.catalog.read_po(std.sys.Fs.read_text("locale/ar.po")?)?
+        assert file.entries.len() > 1_500
+        let ties = ct_ties(file.entries.view_of())
+        std.test.assert_eq("give one of the two its own English words:\n${ties}", ties, "")
+    }
+}
