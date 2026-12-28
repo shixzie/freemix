@@ -264,6 +264,7 @@ test "output limiter: windows that are left out change no sample and no reading,
     let a: Vec<f32> = []
     let b: Vec<f32> = []
     let left_out = false
+    let one_side = false
     for part in 0..24u64 {
         if part % 5 == 4 {
             let want: Option<f64> = match part % 4 { 0 => .None, 1 => .Some(-20.0), 2 => .Some(-6.0), _ => .Some(0.0) }
@@ -272,12 +273,14 @@ test "output limiter: windows that are left out change no sample and no reading,
         }
         let level = match (part + seed) % 4 { 0 => 0.02, 1 => 1.0, 2 => 0.3, _ => 3.0 }
         let block: Vec<f32> = []
-        for _ in 0..1_600u64 { block.push((ol_next(mut state) * level).to_f32()) }
+        // In every third part the right side is far too quiet for any ceiling here, so only the left one is measured.
+        for i in 0..1_600u64 { block.push((ol_next(mut state) * (if i % 2 == 1 && part % 3 == 0 { 0.001 } else { level })).to_f32()) }
         every.process(block, mut a)
         some.process(block, mut b)
         for i in 0..a.len() { assert a[i].to_bits() == b[i].to_bits() }
         assert every.take_reduction_db() == some.take_reduction_db()
-        if some.near == 0 { left_out = true }
+        if some.near[0] == 0 && some.near[1] == 0 { left_out = true }
+        if some.near[0] > 0 && some.near[1] == 0 { one_side = true }
     }
-    assert left_out
+    assert left_out && one_side
 }

@@ -66,8 +66,8 @@ pub struct OutputLimiter {
     least: f64 = 1.0
     /// See `true_peak_reach`.
     reach: f64
-    /// Frames until the samples that could pass the ceiling have left the window.
-    near: u64 = 0
+    /// For each limited channel the frames until the samples that could pass the ceiling have left its window.
+    near: Vec<u64>
 }
 
 priv fn limiter_linear(ceiling_dbtp: Option<f64>) -> f64 {
@@ -110,7 +110,7 @@ pub fn OutputLimiter.new(ceiling_dbtp: Option<f64>, channels: u64 = 2, limited: 
     OutputLimiter {
         ceiling, goal: ceiling, channels, limited: kept, reach: true_peak_reach(taps),
         taps, window, history: Vec.filled(kept * 2 * TRUE_PEAK_TAPS, 0.0f32),
-        held: Vec.filled(OUTPUT_LIMITER_DELAY * channels, 0.0f32),
+        held: Vec.filled(OUTPUT_LIMITER_DELAY * channels, 0.0f32), near: Vec.filled(kept, 0u64),
         low: Vec.filled(LIMITER_REACH + 1, 1.0f64), low_time: Vec.filled(LIMITER_REACH + 1, 0u64),
         steps: [1.0f64; 96],
     }
@@ -141,29 +141,26 @@ priv fn limiter_smooth(window: [f64], steps: [f64], from: u64) -> f64 {
     four[0] + four[1] + four[2] + four[3]
 }
 
-/// Takes in one frame. Its peak, or 0 where nothing in the window can pass the ceiling: the gain wanted is 1 then either way.
+/// Takes in one frame. Its peak, without the channels where nothing in the window can pass the ceiling: they ask for a gain of 1 either way.
 @inline(always) @budget(max_heap_allocs: 0)
 priv fn limiter_peak(mut l: OutputLimiter, frame: [f32]) -> f64 {
     // While the ceiling moves, what was quiet enough a moment ago may not be now.
-    if l.gliding > 0 {
+    let moving = l.gliding > 0
+    if moving {
         l.gliding -= 1
         l.ceiling = if l.gliding == 0 { l.goal } else { l.ceiling * l.pace }
-        l.near = TRUE_PEAK_TAPS
     }
+    let peak: f64 = 0.0
     for c in 0..l.limited {
         let x: f32 = if freemix.types.f32_is_finite(frame[c]) { frame[c] } else { 0.0f32 }
         let base = c * 2 * TRUE_PEAK_TAPS
         l.history[base + l.at] = x
         l.history[base + l.at + TRUE_PEAK_TAPS] = x
-        if std.f64.abs(x.to_f64()) * l.reach > l.ceiling { l.near = TRUE_PEAK_TAPS }
-    }
-    let peak: f64 = 0.0
-    if l.near > 0 {
-        l.near -= 1
-        for c in 0..l.limited {
-            let p = true_peak_simd(l.taps, l.history, (c * 2 + 1) * TRUE_PEAK_TAPS + l.at)
-            if p > peak { peak = p }
-        }
+        if moving || std.f64.abs(x.to_f64()) * l.reach > l.ceiling { l.near[c] = TRUE_PEAK_TAPS }
+        if l.near[c] == 0 { continue }
+        l.near[c] -= 1
+        let p = true_peak_simd(l.taps, l.history, base + TRUE_PEAK_TAPS + l.at)
+        if p > peak { peak = p }
     }
     l.at = (l.at + 1) % TRUE_PEAK_TAPS
     peak
