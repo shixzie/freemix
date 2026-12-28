@@ -119,7 +119,9 @@ priv fn apply_output_status(mut snapshot: freemix.protocol.SnapshotMessage, stat
         row.lifecycle.offline = .None
         row.lifecycle.preparing = false
         row.lifecycle.without_sound = .None
+        row.lifecycle.set_hdr(.None)
         if row.lifecycle.closed { continue }
+        row.lifecycle.set_hdr(input_hdr(status.inputs, row.input.value))
         if input_issue(status.inputs, row.input.value) is .Some(issue) {
             if issue.reason is .Some(reason) { row.lifecycle.offline = .Some(reason.token()) }
             else { row.lifecycle.preparing = true }
@@ -437,6 +439,7 @@ priv fn update_feed_status(mut feed: Feed, block: freemix.live_source.Block, sta
     if feed.movie.is_some() || feed.list.is_some() {
         feed.status.notice = decoder_notice(status.video_decoder, status.hardware_failed)
     }
+    feed.status.hdr = wire_hdr_view(status.hdr)
     feed.status.duration_ms = status.duration_ms
     feed.status.buffered = status.buffered_frames
     feed.status.picture_bytes = status.picture_bytes

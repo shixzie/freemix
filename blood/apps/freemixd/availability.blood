@@ -3,7 +3,7 @@ namespace freemixd_main
 /// Decoder diagnostics are private. No provider-controlled string is
 /// ever used as an availability token, even when preparation failed.
 priv fn source_reason(kind: str, error: freemix.live_source.SourceError) -> freemix.protocol.InputOfflineReason {
-    if kind == "network" { return .NetworkUnavailable }
+    if kind == "network" { return network_reason(error) }
     if kind != "media" && kind != "list" && kind != "image" { return .DeviceUnavailable }
     match error {
         .NotFound => .SourceMissing,
@@ -11,6 +11,20 @@ priv fn source_reason(kind: str, error: freemix.live_source.SourceError) -> free
         .MissingTool => .ToolUnavailable,
         .NotSupported | .InvalidSpec | .MissingStream | .UnsupportedMedia | .Empty => .Unsupported,
         _ => .DecodeFailed,
+    }
+}
+
+/// What an operator can do differs for each: a login and a certificate need a person, a network does not.
+priv fn network_reason(error: freemix.live_source.SourceError) -> freemix.protocol.InputOfflineReason {
+    match error {
+        .Denied => .LoginRefused,
+        .Untrusted => .CertificateUntrusted,
+        .MissingTool => .ToolUnavailable,
+        // The server answered; it has no such stream, or none yet.
+        .NotFound => .SourceMissing,
+        .NotSupported | .InvalidSpec | .MissingStream | .UnsupportedMedia | .Empty => .Unsupported,
+        .Decoder { .. } | .Capacity | .Process => .DecodeFailed,
+        _ => .NetworkUnavailable,
     }
 }
 
@@ -45,13 +59,17 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
     if !status.native && freezes.is_empty() && status.inputs.is_empty() { return .None }
     let issues: Vec<freemix.protocol.InputIssue> = []
     let silent: Vec<freemix.protocol.WireInputId> = []
+    let hdr: Vec<freemix.protocol.InputHdrStatus> = []
     for row in show.inputs {
         if row.lifecycle.closed { continue }
         if input_issue(status.inputs, row.id.value) is .Some(issue) { issues.push(issue) }
         else if input_without_sound(status.inputs, row.id.value) { silent.push(freemix.protocol.WireInputId { value: row.id.value }) }
+        if input_hdr(status.inputs, row.id.value) is .Some(view) {
+            hdr.push(freemix.protocol.InputHdrStatus { input: freemix.protocol.WireInputId { value: row.id.value }, hdr: view })
+        }
     }
     .Some(.InputAvailability(freemix.protocol.InputAvailabilityMessage {
-        server: core.server.clone(), revision: core.revision(), frame: show.current_frame, issues: move issues, freezes: move freezes,
+        server: core.server.clone(), revision: core.revision(), frame: show.current_frame, issues: move issues, freezes: move freezes, hdr: move hdr,
         without_sound: move silent,
     }))
 }
@@ -86,6 +104,7 @@ priv fn alias_statuses(aliases: [AliasBinding], mut feeds: Vec<FeedStatus>) {
                 if feeds[i].input != source.value { continue }
                 if !found { status.state = feeds[i].state.clone() }
                 if feeds[i].without_sound == .Some(true) { status.without_sound = .Some(true) }
+                if status.hdr.is_none() { status.hdr = feeds[i].hdr }
                 found = true
             }
             if !found { continue }

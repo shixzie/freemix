@@ -173,6 +173,8 @@ pub fn catalogue_text(inputs: [freemix.protocol.InputStatus], groups: [freemix.p
         if s.offline is .Some(reason) { out.push(" offline=${reason}") }
         if s.preparing { out.push(" preparing=true") }
         if s.without_sound == .Some(true) { out.push(" without_sound=true") }
+        if s.hdr is .Some(word) { out.push(" hdr=${word}") }
+        if s.hdr_reason is .Some(word) { out.push(" hdr_reason=${word}") }
         out.push("\n")
     }
     out

@@ -449,29 +449,11 @@ priv fn relay_bgra(mut data: Vec<u8>) {
 /// The same for a host whose pictures are RGBA: the exchange is its own inverse.
 pub fn relay_swap(mut data: Vec<u8>) { relay_bgra(mut data) }
 
-priv fn relay_level(v: i64) -> u8 {
-    if v <= 0 { 0u8 } else if v >= 65_280 { 255u8 } else { (v / 256).to_u8() }
-}
-
 /// Limited-range Rec.709 NV12 to opaque RGBA, which is what the compositor
-/// takes. Each pair of pixels shares its chroma.
+/// takes. `relay_picture_bytes` has judged the size, so the empty picture is never seen.
 priv fn relay_nv12(data: [u8], width: u64, height: u64) -> Vec<u8> {
-    let out: Vec<u8> = Vec.zeroed_u8(width * height * 4)
-    for y in 0..height {
-        let chroma = width * height + y / 2 * width
-        for x in 0..width {
-            let c = chroma + x / 2 * 2
-            let luma = (data[y * width + x].to_i64() - 16) * 298 + 128
-            let u = data[c].to_i64() - 128
-            let v = data[c + 1].to_i64() - 128
-            let at = (y * width + x) * 4
-            out[at] = relay_level(luma + 459 * v)
-            out[at + 1] = relay_level(luma - 55 * u - 136 * v)
-            out[at + 2] = relay_level(luma + 541 * u)
-            out[at + 3] = 255u8
-        }
-    }
-    out
+    // lint-ignore silent_catch -- the only failure is a wrong size
+    freemix.video.nv12_to_rgba8(data, width.to_u32(), height.to_u32(), freemix.types.BT709_LIMITED) catch { _ => Vec.zeroed_u8(width * height * 4) }
 }
 
 /// Opaque full-range RGBA, ready for the compositor.

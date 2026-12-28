@@ -602,6 +602,9 @@ pub struct InputLifecycleStatus {
     pub preparing: bool = false,
     /// It is live, but the sound that it is set to have is not there.
     @std.Json(omit_empty: true) pub without_sound: Option<bool> = .None,
+    /// `hdr_mapped` or `hdr_unmapped`, and why it is the second. See `InputHdr`.
+    @std.Json(omit_empty: true) pub hdr: Option<str> = .None,
+    @std.Json(omit_empty: true) pub hdr_reason: Option<str> = .None,
 }
 
 @derive(Eq, Show, std.Json)

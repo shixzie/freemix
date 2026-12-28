@@ -30,7 +30,7 @@ pub enum ExtraPipe { Off, ToChild, FromChild }
 
 /// The caller's data ports. Stderr is drained internally and read with `stderr`.
 @derive(Copy, Eq, Show)
-pub enum ProcPort { Stdin, Stdout, Extra }
+pub enum ProcPort { Stdin, Stdout, Extra, Note }
 
 /// What becomes of a child whose owner dies without ending it: killed, crashed or out of memory.
 @derive(Copy, Eq, Show)
@@ -61,6 +61,9 @@ pub struct SharedFd {
 /// The number under which the child finds entry `place` of `ProcSpec.share`.
 pub fn share_number(place: u64) -> i32 { SHARE_FIRST + place.to_i32() }
 
+/// The number of the pipe that `ProcSpec.note` asks for, behind `shared` entries of `share`.
+pub fn note_number(shared: u64 = 0) -> i32 { share_number(shared) }
+
 /// `program` is a path or a `PATH` name and `args` follow it verbatim; no shell is involved.
 /// An unrequested stdin or stdout is `/dev/null`, and besides `share` no other descriptor of this process
 /// is passed on. Every user of the machine can read `args`, so secrets belong in `env` or on a pipe.
@@ -88,6 +91,10 @@ pub struct ProcSpec {
     pub extra: ExtraPipe = .Off
     /// Descriptors passed on as 4, 5 and so on, in this order: see `share_number`.
     pub share: Vec<SharedFd> = []
+    /// A second pipe to the child, for a text that can only be written once the child has said something. It has
+    /// the number behind the last of `share` and takes the place of one. `wait` does not look at it: whoever writes
+    /// a few KiB always has room. The child's reading ends when the port is closed, by `close` or with the child.
+    pub note: bool = false
     /// How much of the end of stderr is kept, 1..=PROC_MAX_STDERR.
     pub stderr_limit: u64 = 65_536
     pub orphan: OrphanRule = OrphanRule.End { terminate_ms: PROC_ORPHAN_MS }
@@ -247,8 +254,8 @@ priv fn check_text(s: str, what: str) fails { ProcError } {
     }
 }
 
-priv fn check_share(share: Vec<SharedFd>) fails { ProcError } {
-    if share.len() > PROC_MAX_SHARED { fail ProcError.InvalidSpec { detail: "too many shared descriptors" } }
+priv fn check_share(share: Vec<SharedFd>, note: bool) fails { ProcError } {
+    if share.len() + (if note { 1u64 } else { 0u64 }) > PROC_MAX_SHARED { fail ProcError.InvalidSpec { detail: "too many shared descriptors" } }
     for i in 0..share.len() {
         if share[i].name.is_empty() { fail ProcError.InvalidSpec { detail: "shared descriptor has no name" } }
         // Numbers 0 to 2 are this process's own input, output and log.
@@ -282,7 +289,7 @@ pub fn check_spec(spec: ProcSpec) fails { ProcError } {
             }
         }
     }
-    check_share(spec.share)?
+    check_share(spec.share, spec.note)?
     if spec.stderr_limit == 0 || spec.stderr_limit > PROC_MAX_STDERR {
         fail ProcError.InvalidSpec { detail: "stderr_limit is out of range" }
     }

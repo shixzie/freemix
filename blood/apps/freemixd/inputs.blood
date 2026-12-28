@@ -40,6 +40,8 @@ pub struct FeedStatus {
     /// File readers report their selected decoder or a hardware startup fallback.
     /// `tls_unchecked`: part of this stream comes over TLS connections whose certificates nobody checks.
     @std.Json(omit_empty: true) pub notice: Option<str> = .None
+    /// Of a source with PQ or HLG pictures in a show that works in 8 bits.
+    @std.Json(omit_empty: true) pub hdr: Option<freemix.protocol.InputHdr> = .None
 }
 
 priv struct Feed {

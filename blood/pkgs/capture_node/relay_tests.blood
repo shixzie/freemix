@@ -543,6 +543,10 @@ test "capture relay: formats, colours and addresses are checked" {
     assert grey[0..8].to_vec() == [255u8, 255, 255, 255, 0, 0, 0, 255].to_vec()
     let red = relay_nv12([63u8, 63, 63, 63, 102, 240], 2, 2)
     assert red[12] >= 254 && red[13] <= 2 && red[14] <= 2 && red[15] == 255
+    // A colour edge at column 2, which has a sample of its own: column 1 lies between grey and red.
+    let edge = relay_nv12([63u8, 63, 63, 63, 63, 63, 63, 63, 128, 128, 102, 240], 4, 2)
+    assert edge[0..4].to_vec() == edge[16..20].to_vec() && edge[0] == edge[1] && edge[0] == edge[2]
+    assert edge[4] > edge[0] + 80 && edge[4] < edge[8] - 80 && edge[8] == red[12] && edge[12] == red[12]
     assert relay_pack_sound([0.0f32 / 0.0f32]).is_none()
 
     for host in ["localhost", "127.0.0.1", "127.8.0.1", "::1"] {

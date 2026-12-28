@@ -49,6 +49,8 @@ priv fn deep_filter(spec: SinkSpec, deep: SinkDeep) -> str {
 }
 
 priv fn add_output_tags(mut args: Vec<str>, spec: SinkSpec) {
+    // Becomes a Matroska element. FFmpeg 5.1 to 8.0 take the option and forget it.
+    if spec.encoder != .Ffv1 { add(mut args, ["-chroma_sample_location", "left"]) }
     if spec.deep.is_none() && !spec.encoder.codec().editing() { return }
     let deep = spec.deep ?? SinkDeep.Sdr
     let (primaries, transfer, space) = deep.tags()

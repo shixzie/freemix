@@ -70,12 +70,30 @@ priv fn parse_modes(text: str) -> Vec<VideoMode> fails { DeviceError } {
     modes
 }
 
+/// The nodes of the camera with this key in what `v4l2-ctl --list-devices` prints: under each `card (bus):` one
+/// line a node. Which of them gives pictures is for `camera_node` to say, and whether it is that camera.
+pub fn camera_spots(listing: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !key.starts_with("v4l2:") { return out }
+    let end = std.text.find(key, "#") ?? key.len()
+    let bus = "(${key[5..end]})"
+    let here = false
+    for raw in listing.split("\n") {
+        let path = raw.trim()
+        if raw.len() > 0 && !raw.starts_with("\t") && !raw.starts_with(" ") { here = raw.contains(bus) }
+        else if here && node_path(path) && !out.contains(path) && out.len() < 32 { out.push(path) }
+    }
+    out
+}
+
 // Inspect the node capabilities (not the aggregate capabilities of the
 // entire card, which include metadata-only siblings).
-priv fn camera_node(path: str, report: str) -> Option<Device> fails { DeviceError } {
+/// The camera that `v4l2-ctl --device PATH --all --list-formats-ext` describes. None for a node without pictures.
+pub fn camera_node(path: str, report: str) -> Option<Device> fails { DeviceError } {
     if !node_path(path) { fail DeviceError.InvalidSelection }
     let card = ""
     let bus = ""
+    let serial = ""
     let capture = false
     let in_caps = false
     for raw in report.split("\n") {
@@ -85,6 +103,7 @@ priv fn camera_node(path: str, report: str) -> Option<Device> fails { DeviceErro
             let split = std.text.find(line, ":") ?? line.len()
             if line.starts_with("Card type") { card = line[split + 1..].trim() }
             if line.starts_with("Bus info") { bus = line[split + 1..].trim() }
+            if line.starts_with("Serial") { serial = line[split + 1..].trim() }
         } else if in_caps && (line == "Video Capture" || line == "Video Capture Multiplanar") {
             capture = true
         }
@@ -93,19 +112,29 @@ priv fn camera_node(path: str, report: str) -> Option<Device> fails { DeviceErro
     if !valid_text(card) || !valid_text(bus) || bus.contains("#") { fail DeviceError.MalformedInventory }
     .Some(Device {
         backend: .V4l2, kind: .Camera, key: "v4l2:${bus}#${card}", label: card,
-        source: path.clone(), modes: parse_modes(report)?
+        source: path.clone(), modes: parse_modes(report)?, serial
     })
 }
 
-priv fn cameras() -> Vec<Device> needs { std.sys.Process, std.sys.Env } fails { DeviceError } {
-    let listing = query("v4l2-ctl", ["--list-devices"])?
-    let out: Vec<Device> = []
+/// The nodes on the list of `v4l2-ctl`. Up to version 1.26 it opens /dev/video0 after it has printed the list, and
+/// ends with 1 when there is none: a camera that came back as /dev/video1 would hide every camera.
+priv fn camera_paths(ended_well: bool, listing: str, complaint: str) -> Vec<str> fails { DeviceError } {
     let paths: Vec<str> = []
     for line in listing.split("\n") {
         let path = line.trim()
         if !node_path(path) || paths.contains(path) { continue }
         if paths.len() >= 32 { fail DeviceError.Overflow }
-        paths.push(path.clone())
+        paths.push(path)
+    }
+    if !ended_well && paths.is_empty() { fail classify(complaint, .ProbeFailed) }
+    paths
+}
+
+priv fn cameras() -> Vec<Device> needs { std.sys.Process, std.sys.Env } fails { DeviceError } {
+    let listed = invoke("v4l2-ctl", ["--list-devices"], 262144, 4000)?
+    let out: Vec<Device> = []
+    let ended_well = listed.status == std.sys.Exit.Code(0)
+    for path in camera_paths(ended_well, std.text.from_utf8_lossy(listed.stdout.view_of()), std.text.from_utf8_lossy(listed.stderr.view_of()))? {
         let report = query("v4l2-ctl", ["--device", path.clone(), "--all", "--list-formats-ext"])?
         if camera_node(path, report)? is .Some(d) { out.push(d) }
     }
