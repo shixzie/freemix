@@ -116,7 +116,7 @@ check("and nothing changed", all(now[k] == before[k] for k in ("revision", "desi
 # ---------------------------------------------------------------- roles over HTTP and the whole agent catalogue
 wrong = []
 for path, body in (("/api/switch/cut", {}), ("/api/switch/preview", {"input": 2}), ("/api/switch/transition", {"kind": "fade", "frames": 10}), ("/api/record/stop", {}), ("/api/record/start", {}), ("/api/stream/start", {"target": 1}),
-                   ("/api/stream/stop", {"target": 1}), ("/api/media/control", {"input": 1, "operation": "play"}), ("/api/media/settings", {"input": 1, "speed_basis_points": 5000}), ("/api/overlays", {"channel": 1, "source": 2}), ("/v1/social/action", {})):
+                   ("/api/stream/stop", {"target": 1}), ("/api/media/control", {"input": 1, "operation": "play"}), ("/api/media/settings", {"input": 1, "speed_basis_points": 5000}), ("/api/overlays", {"channel": 1, "source": 2}), ("/v1/social/action", {"op": "clear"})):
     for who, headers in (("nobody", {}), ("viewer", bearer("VIEWER")), ("wrong", {"Authorization": "Bearer " + "0" * 64})):
         got = ask("POST", path, json.dumps(body), dict(headers, **{"Content-Type": "application/json"}))[0]
         if got not in (401, 403, 404, 405): wrong.append((path, who, got))
