@@ -227,9 +227,11 @@ test "hostile: 3000 damaged files of saved messages are read or refused by the c
     let state: u64 = 88_172_645_463_325_252
     provide { std.sys.MemFs } {
         assert try_input(.Social, good.view_of()).taken
-        for _ in 0..3000u64 {
+        for turn in 0..3000u64 {
             let bad = good.clone()
-            for _ in 0..3u64 {
+            // Three faults seldom leave the last rows to be read, and those are the blocked authors.
+            let faults: u64 = if turn % 2 == 0 { 1 } else { 3 }
+            for _ in 0..faults {
                 state = state ^ (state << 13)
                 state = state ^ (state >> 7)
                 state = state ^ (state << 17)
