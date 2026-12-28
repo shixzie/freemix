@@ -5648,6 +5648,11 @@ implementation). Each part adds its sentence here when it lands.
   often a fault made the page's helper start again, and `last_fault`, the word
   of the last reason (`[a-z_]`, 32 bytes at most), kept after the page plays
   again (IN-013). An operator's own starts do not count.
+- A row of the script desk whose WebAssembly module could not be read just now
+  has the `issue` `script_module_unread` (RC-011), and `SetScript` names the
+  same word for `source`. The daemon reads the file again at growing intervals.
+  `script_module_damaged` is left for a file that was read and is not the
+  module.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

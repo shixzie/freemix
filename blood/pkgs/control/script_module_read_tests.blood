@@ -28,8 +28,8 @@ test "wasm scripts: a module that could not be read once is read again a second 
         provide { PoorAssets(1) } {
             let open = recover_control_core(sw_config(), SW_ROOT)?
             assert AssetReads.seen() == 1
-            // Not at hand, but nobody has seen that the file is damaged.
-            assert sw_issue(mut open, 1)? == "script_module_missing" && sw_issue(mut open, 1)? == "script_module_missing"
+            // Nobody has seen that the file is damaged or gone.
+            assert sw_issue(mut open, 1)? == "script_module_unread" && sw_issue(mut open, 1)? == "script_module_unread"
             let told = control_submit_at(mut open, pc_caller(.Admin), pc_cmd("early", "early", sw_set(1, source)), 1)?
             assert told is .Rejected { code: "unavailable", retryable: true, .. } && AssetReads.seen() == 1
             let _ = sp_tick(mut open, 40)
@@ -52,7 +52,7 @@ test "wasm scripts: a module that can never be read is given up after ten reads,
             for second in 1..=600u64 {
                 let _ = tick_control_in_place(mut open, second, second * 1_000)
                 let before = AssetReads.seen()
-                assert sw_issue(mut open, 1)? == "script_module_missing"
+                assert sw_issue(mut open, 1)? == "script_module_unread"
                 if AssetReads.seen() > before { at.push(second) }
             }
             assert at == [1, 3, 7, 15, 31, 63, 123, 183, 243]
@@ -69,12 +69,47 @@ test "wasm scripts: a damaged file that could not be read at first is called dam
         std.sys.Fs.write_atomic(file, std.bytes.of_str("not a module").view_of())?
         provide { PoorAssets(1) } {
             let open = recover_control_core(sw_config(), SW_ROOT)?
-            assert sw_issue(mut open, 1)? == "script_module_missing"
+            assert sw_issue(mut open, 1)? == "script_module_unread"
             for second in 1..=100u64 {
                 let _ = tick_control_in_place(mut open, second, second * 1_000)
                 assert sw_issue(mut open, 1)? == "script_module_damaged"
             }
             assert AssetReads.seen() == 2
+        }
+    }
+}
+
+test "wasm scripts: modules that could not be read are read again one at a tick" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, AssetReads.Live } {
+        let first = sw_core()?
+        assert sw_do(mut first, .Admin, "set1", sw_set(1, sw_send(mut first, WASM_CUTTER)?))? == "accepted"
+        assert sw_do(mut first, .Admin, "set2", sw_set(2, sw_send(mut first, WASM_SPIN)?))? == "accepted"
+        provide { PoorAssets(2) } {
+            let open = recover_control_core(sw_config(), SW_ROOT)?
+            assert AssetReads.seen() == 2
+            let _ = tick_control_in_place(mut open, 1, 2_000)
+            for _ in 0..3 {
+                assert sw_issue(mut open, 1)? == "" && sw_issue(mut open, 2)? == "script_module_unread"
+            }
+            assert AssetReads.seen() == 3
+            let _ = tick_control_in_place(mut open, 2, 2_033)
+            assert sw_issue(mut open, 2)? == "" && AssetReads.seen() == 4
+        }
+    }
+}
+
+test "wasm scripts: an unread module has its own word on the wire" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, AssetReads.Live } {
+        let first = sw_core()?
+        assert sw_do(mut first, .Admin, "set", sw_set(1, sw_send(mut first, WASM_CUTTER)?))? == "accepted"
+        provide { PoorAssets(1) } {
+            let open = recover_control_core(sw_config(), SW_ROOT)?
+            let request = freemix.protocol.ScriptDeskRequest { request_id: "rows" }
+            let .Some(answer) = answer_script_desk(mut open, pc_caller(.Operator), request) else { assert false; return }
+            let line = freemix.protocol.encode_server_line(.ScriptDesk(answer))?
+            assert line.contains("\"issue\":\"script_module_unread\"")
+            assert (try freemix.protocol.decode_server_line(line)).is_ok()
+            assert (try freemix.protocol.decode_server_line(line.replace("script_module_unread", "Script module unread"))).is_err()
         }
     }
 }

@@ -23,12 +23,14 @@ pub struct ScriptFiles {
     /// Modules that are not at hand. A missing or bad file is not looked for
     /// again until a new upload or opening.
     priv lost: Vec<LostModule> = []
+    /// When a file was last read again. One in each tick, for the show waits for it.
+    priv reread_ms: Option<u64> = .None
     /// See [[ControlCore.offer_stored_module]].
     priv stored: Option<str> = .None
 }
 
-/// `issue` is `script_module_missing` or `script_module_damaged`. Only a file
-/// that was read can be damaged.
+/// `issue` is `script_module_missing`, `script_module_damaged` or, when the
+/// disk failed, `script_module_unread`.
 priv struct LostModule {
     sha256: str
     issue: str
@@ -52,7 +54,7 @@ priv fn ScriptFiles.lose(mut files: ScriptFiles, move row: LostModule) {
 }
 
 priv fn ScriptFiles.lost_issue(files: ScriptFiles, sha256: str) -> Option<str> {
-    files.lost_row(sha256).map { row => row.issue.clone() }
+    files.lost_row(sha256).map { move row => row.issue.clone() }
 }
 
 /// Compiles the modules of the show's scripts that are not at hand yet, and
@@ -89,7 +91,8 @@ priv fn fetch_script_module(mut core: ControlCore, sha256: str) -> bool needs { 
     let lost = LostModule { sha256: sha256.clone(), issue: "script_module_missing" }
     let failures: u64 = 0
     if core.script_files.lost_row(sha256) is .Some(before) {
-        if !before.open() || core.now_ms < before.next_ms { return false }
+        if !before.open() || core.now_ms < before.next_ms || core.script_files.reread_ms == .Some(core.now_ms) { return false }
+        core.script_files.reread_ms = .Some(core.now_ms)
         failures = before.failures
     }
     let found: Option<freemix.script.WasmScript> = .None
@@ -97,9 +100,10 @@ priv fn fetch_script_module(mut core: ControlCore, sha256: str) -> bool needs { 
         // The store checks the digest of what it reads.
         match (try freemix.persistence.ProjectPersistence.load_asset(root, sha256)) {
             .Ok(bytes) => if freemix.script.load_wasm_script(bytes) is .Ok(script) { found = .Some(script.clone()) } else { lost.issue = "script_module_damaged" },
-            .Err(.MissingAsset { .. }) => {},
+            .Err(.MissingAsset { .. } | .NotFound { .. }) => {},
             // This says nothing about the file: there may be no free descriptor.
             .Err(.Io { .. }) => {
+                lost.issue = "script_module_unread"
                 lost.failures = failures + 1
                 lost.next_ms = core.now_ms.saturating_add(std.num.min(1_000u64 << failures, MAX_MODULE_WAIT_MS))
             },
@@ -144,9 +148,10 @@ priv fn script_module_refusal(mut core: ControlCore, source: str) -> Option<Cont
     needs { freemix.persistence.ProjectPersistence } {
     let .Some(wanted) = freemix.script.wasm_reference(source) else { return .None }
     if !fetch_script_module(mut core, wanted.sha256) {
-        if core.script_files.lost_row(wanted.sha256) is .Some(lost) && lost.open() {
-            return .Some(ControlRefusal { code: "unavailable", field: "source", issue: "script_module_missing",
-                message: "the WebAssembly module ${wanted.sha256} could not be read from the project folder; try again", retryable: true, reason: .Some(.Unavailable) })
+        if core.script_files.lost_row(wanted.sha256) is .Some(lost) && lost.failures > 0 {
+            return .Some(ControlRefusal { code: "unavailable", field: "source", issue: lost.issue.clone(),
+                message: "the WebAssembly module ${wanted.sha256} could not be read from the project folder; try again or send the module again",
+                retryable: lost.open(), reason: .Some(.Unavailable) })
         }
         return .Some(ControlRefusal { code: "not_found", field: "source", issue: "script_module_missing",
             message: "the project has no WebAssembly module ${wanted.sha256}; send the module first", retryable: false, reason: .Some(.NotFound) })
