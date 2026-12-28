@@ -125,7 +125,9 @@ test "station files: the disk is asked around a request alone, a full one takes 
         let tmp = std.test.TempDir.with_prefix("fmdisk")?
         defer std.test.TempDir.close_quiet(move tmp)
         let asked: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+        defer { let _ = std.sync.Mutex.into_inner(move asked) }
         let free: std.sync.Mutex<Option<u64>> = std.sync.Mutex.new(Option.Some(SPACE_FLOOR - 1))
+        defer { let _ = std.sync.Mutex.into_inner(move free) }
         provide { SentSender } { sft_disk_story(std.test.TempDir.path(tmp).clone(), asked, free)? }
     }
 }
@@ -155,7 +157,7 @@ test "vmix files: a name that is taken many times costs one write, and a link in
         let written = sft_write(folder, hits)
         let writes = std.sync.Mutex.into_inner(move hits)
         assert written == .Some(7) && writes == 1
-        assert std.sys.Fs.read("${folder}/a-40.png")?.to_vec() == b"new one".to_vec() && std.sys.Fs.read("${folder}/a.png")?.to_vec() == b"old".to_vec()
+        assert std.sys.Fs.read_text("${folder}/a-40.png")? == "new one" && std.sys.Fs.read_text("${folder}/a.png")? == "old"
         assert !std.sys.Fs.exists("${folder}/nowhere")?
     }
 }
