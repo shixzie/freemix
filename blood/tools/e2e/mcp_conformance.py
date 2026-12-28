@@ -492,6 +492,8 @@ ABSENT = {
     "keys.list": "unavailable",
     "scripts.get": "not_found", "scripts.wat": "not_found", "scripts.try": "not_found",
     "streams.compare": "not_found",
+    # The simulated input has no single green or blue backing to key out.
+    "scenes.proposeKey": "conflict",
 }
 
 
