@@ -1,0 +1,71 @@
+namespace freemixd_main
+
+priv const SRT_MUTE: str = "[fatal] Stream map '' matches no streams.\nTo ignore this, add a trailing '?' to the map.\n[error] Failed to set value '0:a:0' for option 'map': Invalid argument\n[error] Error parsing options for output file pipe:3.\n[fatal] Error opening output files: Invalid argument\n"
+
+priv fn srt_asks_sound(child: u64) -> bool needs { SrtStage } { SrtStage.child(child).spec.args.contains("0:a:0") }
+
+test "srt silent: a stream without sound is called once more for its pictures, plays with silence and says so" {
+    provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard, SrtFeeds.Live } {
+        for mode in [freemix.model.StreamMode.Caller, .Listener] {
+            let p = srt_project(mode)?
+            let show = freemix.engine.from_project(p)?
+            let id = p.inputs[2].id.value
+            let route = if mode == .Caller { "caller" } else { "listener" }
+            let desk = prepare_srt(srt_args(["--srt-input", "${id}=${route}:10.0.0.4:9000"])?, show, p, .Some(srt_native(p)), 0)?
+            let first = SrtStage.count() + 1
+            for n in 0..100 { SrtFeeds.pump_once(n) }
+            assert SrtStage.count() == first && srt_asks_sound(first)
+            SrtStage.end(first, SRT_MUTE)
+            SrtFeeds.pump_once(100)
+            for n in 101u64..200 { SrtFeeds.pump_once(n) }
+            // No loss: it did not wait for a retry, and none is counted.
+            let health = SrtFeeds.health(id, 200)
+            assert "${route} ${SrtStage.count()} ${health.retries} ${health.fault.is_none()}" == "${route} ${first + 1} 0 true"
+            assert SrtStage.child(first).gone && !srt_asks_sound(first + 1) && SrtStage.child(first + 1).spec.args.contains("0:V:0")
+            assert SrtStage.child(first + 1).spec.extra is .Off
+            let frames: Vec<freemix.render.SourceFrame> = []
+            let blocks: Vec<freemix.live_audio.SourceBlock> = []
+            let now = 200u64
+            for n in 0..30 {
+                now += 33
+                SrtStage.give(first + 1, srt_pixels((n + 1).to_u8()), [])
+                SrtFeeds.pump_once(now)
+                srt_receive_tick(mut desk, show, 1_600, now, mut frames, mut blocks)
+            }
+            assert frames.len() == 1 && frames[0].frame.data[0] > 20 && blocks.len() > 15
+            for b in blocks { assert b.channels == 2 && b.samples.len() == 3_200 && (b.samples.all { x => x == 0.0 }) }
+            let rows: Vec<FeedStatus> = []
+            srt_statuses(desk, mut rows)
+            assert rows.len() == 1 && rows[0].state == "playing" && input_silent(rows, id) && input_issue(rows, id).is_none()
+            // It is lost. The next connection may have sound, so it is asked for.
+            SrtStage.end(first + 1, "[error] Input/output error\n")
+            SrtFeeds.pump_once(now)
+            rows.clear()
+            srt_receive_tick(mut desk, show, 1_600, now, mut frames, mut blocks)
+            srt_statuses(desk, mut rows)
+            assert !input_silent(rows, id)
+            for n in 1u64..60 { SrtFeeds.pump_once(now + n * 100) }
+            assert SrtStage.count() == first + 2 && srt_asks_sound(first + 2)
+            SrtFeeds.revoke(id)
+        }
+    } }
+}
+
+test "srt silent: missing pictures stay a fault, and an approval for sound alone is not muted" {
+    let p = srt_project(.Caller)?
+    let id = p.inputs[2].id.value
+    let show = freemix.engine.from_project(p)?
+    for (media, log) in [("", std.text.replace(SRT_MUTE, "0:a:0", "0:V:0")), ("audio", SRT_MUTE.clone())] {
+        provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard, SrtFeeds.Live } {
+            let words = ["--srt-input", "${id}=caller:10.0.0.4:9000"].to_vec()
+            if !media.is_empty() { words.append_cloned(["--srt-input-media", "${id}=${media}"]) }
+            let desk = prepare_srt(srt_args(words)?, show, p, .Some(srt_native(p)), 0)?
+            assert desk.feeds.len() == 1
+            for n in 0..100 { SrtFeeds.pump_once(n) }
+            SrtStage.end(1, log)
+            SrtFeeds.pump_once(100)
+            let health = SrtFeeds.health(id, 100)
+            assert !health.silent && health.fault == .Some(freemix.network.SrtLiveFault.MissingStream.token())
+        } }
+    }
+}

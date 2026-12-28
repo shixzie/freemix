@@ -1,5 +1,6 @@
 #!/bin/sh
-# A real daemon plays cameras without a microphone: one over RTSP (mediamtx), one over HTTP. Their pictures move on
+# A real daemon plays cameras without a microphone: one over RTSP (mediamtx), one over HTTP, and one at a dedicated
+# SRT input where FFmpeg has SRT. Their pictures move on
 # Program, the sound is silence, and the input says why. The same address with sound has it, from one connection, and a
 # camera that comes back with a microphone is heard. Needs the built freemixd and freemix-cli.
 . tools/e2e/lib.sh

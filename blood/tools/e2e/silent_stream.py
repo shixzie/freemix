@@ -4,7 +4,7 @@ from url_lib import *
 
 BIN, WORK = sys.argv[1], sys.argv[2]
 OPERATOR = secrets.token_hex(32)
-RTSP, FILES, LATER = 11, 12, 13
+RTSP, FILES, LATER, CALL = 11, 12, 13, 14
 NOTE = "the stream has no sound; it plays with silence"
 show, log = f"{WORK}/show.freemix", f"{WORK}/daemon.log"
 failed = []
@@ -25,6 +25,9 @@ def ports(count):
 
 
 rtsp, rtp, rtmp, web, control, files = 0, 0, *ports(4)
+srt = udp_socket()
+srt, spare = srt.getsockname()[1], srt.close()
+HAS_SRT = "srt" in subprocess.run(["ffmpeg", "-hide_banner", "-protocols"], capture_output=True, text=True).stdout.split()
 while rtp % 2 or not rtp:
     rtsp, rtp = ports(2)
 CONFIG = f"""
@@ -165,36 +168,51 @@ for number, url in ((RTSP, f"rtsp://127.0.0.1:{rtsp}/still"), (FILES, f"http://1
         config["transport"] = "RtspTcp"
     project["inputs"].append(dict(json.loads(json.dumps(first)), id={"value": number}, name=f"Camera {number}", kind={"NetworkStream": {"config": config}}))
     project["input_audio_strips"].append(dict(json.loads(json.dumps(strip)), input={"value": number}))
+if HAS_SRT:
+    # A dedicated SRT input, which has a reader of its own. The camera listens.
+    config = {"url": f"srt://127.0.0.1:{srt}", "mode": "Caller", "reconnect_attempts": 1000}
+    project["inputs"].append(dict(json.loads(json.dumps(first)), id={"value": CALL}, name=f"Camera {CALL}", kind={"NetworkStream": {"config": config}}))
+    project["input_audio_strips"].append(dict(json.loads(json.dumps(strip)), input={"value": CALL}))
 json.dump(saved, open(f"{show}/project.json", "w"))
 
 server_of_files = http.server.ThreadingHTTPServer(("127.0.0.1", files), Files)
 threading.Thread(target=server_of_files.serve_forever, daemon=True).start()
 mtx = server(WORK, CONFIG)
 still, voice, daemon = sender("mute", "still"), None, None
+caller = Sender(FF + ["-re", "-stream_loop", "-1", "-i", f"{WORK}/mute.mp4", "-c", "copy", "-f", "mpegts", f"srt://127.0.0.1:{srt}?mode=listener"], open(f"{WORK}/send-srt.log", "a")) if HAS_SRT else None
 os.makedirs(f"{WORK}/home", exist_ok=True)
 try:
     until(lambda: "is publishing to path 'still'" in open(f"{WORK}/mtx.log").read(), 20)
     allowed = [word for n in (RTSP, FILES, LATER) for word in ("--allow-network-input", str(n))]
+    if HAS_SRT:
+        allowed += ["--srt-input", f"{CALL}=caller:127.0.0.1:{srt}"]
     begun = time.time()
     daemon = subprocess.Popen([f"{BIN}/freemixd", "serve", show, "--port", str(web), "--control-listen", f"127.0.0.1:{control}", "--native-media", *allowed],
         stdout=open(log, "a"), stderr=subprocess.STDOUT, env={"PATH": os.environ["PATH"], "HOME": f"{WORK}/home", "FREEMIX_OPERATOR_TOKEN": OPERATOR})
     if not until(lambda: daemon.poll() is not None or get("/api/status"), 60) or daemon.poll() is not None:
         print(open(log).read()[-1500:])
         raise SystemExit("FAIL the daemon was not ready")
-    for number, name in ((RTSP, "RTSP"), (FILES, "HTTP")):
+    for number, name in ((RTSP, "RTSP"), (FILES, "HTTP"), *([(CALL, "SRT input")] if HAS_SRT else [])):
         up = playing(number)
         print(f"  {name}: plays {time.time() - begun:.1f} s after the start", flush=True)
         now, line = feed(number), row(number)
         check(f"{name}: a stream without sound plays", up, {k: now.get(k) for k in ("state", "fault", "reconnects")})
         check(f"{name}: the input says that it has no sound, and is not offline",
               now.get("sound_fault") == "NoSound" and line.get("silent") is True and line.get("offline") is None, (now.get("sound_fault"), line.get("silent"), line.get("offline")))
-        check(f"{name}: that was no loss, and the log says it once", now.get("reconnects") == 0 and told(number) == 1, (now.get("reconnects"), told(number)))
+        if number != CALL:
+            check(f"{name}: that was no loss, and the log says it once", now.get("reconnects") == 0 and told(number) == 1, (now.get("reconnects"), told(number)))
+        else:
+            # The camera serves one caller and takes a moment to listen again, so a call may fail in between.
+            print(f"  {name}: {now.get('reconnects')} failed calls before it played", flush=True)
+        calls_before = now.get("reconnects")
         on_air = take(number)
         moving, (own, everything, reads) = pictures(), loudest(number)
         check(f"{name}: its pictures move on Program", on_air and moving >= 5, f"{moving} different")
         check(f"{name}: Program has silence", reads >= 5 and own == 0 and everything == 0, f"{reads} readings, highest {own:.4f} and {everything:.4f}")
-        check(f"{name}: it still plays without a gap in its connection", feed(number).get("state") == "playing" and feed(number).get("reconnects") == 0)
+        check(f"{name}: it still plays without a gap in its connection", feed(number).get("state") == "playing" and feed(number).get("reconnects") == calls_before)
     check("HTTP: the address was asked for twice, and no more", len(asked) == 2, asked)
+    if not HAS_SRT:
+        print("SKIPPED without [protocol srt]: the dedicated SRT input", flush=True)
     # The same server, with sound.
     voice = sender("loud", "voice")
     up = playing(LATER)
@@ -219,7 +237,7 @@ try:
 finally:
     if daemon and daemon.poll() is None:
         daemon.kill()
-    for one in (still, voice):
+    for one in (still, voice, caller):
         if one:
             one.stop()
     mtx.kill()

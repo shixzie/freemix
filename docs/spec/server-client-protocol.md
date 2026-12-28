@@ -1043,7 +1043,10 @@ import, besides the existing add, remove, rename, and reorder):
   move, silence takes the place of the sound, and nothing is tried again. So it
   is not `network_unavailable`, not a stall, not `preparing`, and never in the
   list beside one of these. A stream that has a sound track in which nobody
-  speaks is not `silent` either. The daemon asks for sound at each new
+  speaks is not `silent` either. `silent` describes the stream and asks nobody
+  to do anything: a camera without a microphone has it all day. It is not to be
+  merged with `without_sound`, which is an alarm: a sound that the input is set
+  to have is missing now. The daemon asks for sound at each new
   connection, and never during one: sound that a sender adds later is heard once
   the input was closed and opened, or lost and found again. A client that does
   not know the word shows an input that plays, and nothing of its sound.
