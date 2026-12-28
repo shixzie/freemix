@@ -163,12 +163,17 @@ priv fn sting_image_clip(id: u64, load: StingImageLoad, canvas: freemix.live_sou
     freemix.live_source.ImageClip.new(id, spec)?
 }
 
+/// The clips that had their room when the places were looked at.
+priv fn note_placed(mut images: StingImages) {
+    for load in mut images.loads { load.placed = load.reserved > 0 }
+}
+
 /// Follows the slots, once a frame and without I/O. Only an input already admitted to `timed`
 /// gets a clip, and only one clip loads at a time.
 priv fn reconcile_sting_images(mut images: StingImages, mut pool: StingerPool, mut video: freemix.live_video.Cache,
     timed: TimedImages, show: freemix.engine.ShowState)
     needs { TimedImageQueue, freemix.live_source.Sources } {
-    for load in mut images.loads { load.placed = load.reserved > 0 }
+    note_placed(mut images)
     let i = 0u64
     while i < images.loads.len() {
         let keep = stinger_uses(show, images.loads[i].ticket.input) && sting_image_current(images.loads[i], show)
