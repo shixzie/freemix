@@ -849,8 +849,13 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         }
     }
 
-    fn picture(request: freemix.protocol.MultiviewFrameRequest) -> Option<freemix.server.MultiviewPixels> {
-        state.with { core => read_wall(media, core, request) }
+    fn picture(caller: freemix.ingress.CallerContext, request: freemix.protocol.MultiviewFrameRequest)
+        -> freemix.server.MultiviewSight {
+        state.with { core => read_wall(media, core, caller, request) }
+    }
+
+    fn finished_pictures() -> Vec<freemix.server.MultiviewPicture> {
+        media.with { mut live => std.mem.replace(mut live.wall_answers, []) }
     }
 
     fn execute(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64)
