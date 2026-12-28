@@ -2,6 +2,7 @@ namespace freemix.confine
 
 // FFmpeg is not our program and cannot confine itself. A program of ours does it and then becomes FFmpeg: file rules, the
 // filter and the limits outlast that. It fails closed: what cannot be confined as far as this kernel can is not started.
+// The converters of documents go the same way, with less taken away and that checked on the spot.
 
 /// The first argument with which a program of ours is started to become a tool.
 pub const CONFINE_COMMAND: str = "confined"
@@ -26,9 +27,10 @@ pub fn confined_command(args: Vec<str>, env: Vec<str>) -> Option<u8> needs { Ker
 }
 
 priv fn become_confined(want: Confinement, words: Vec<str>, env: Vec<str>) needs { Kernel, std.sys.Fs, std.sys.Stdio } fails { Failure } {
-    if !(want.profile is .Tool) || !std.os.linux() { fail Failure { message: "this system cannot confine a tool" } }
+    if !(want.profile is .Tool | .Converter) || !std.os.linux() { fail Failure { message: "this system cannot confine a tool" } }
     let .Some(program) = find_tool(words[0], env) else { fail Failure { message: "${words[0]}: not found" } }
     let report = take_away(want, program)?
+    if want.profile is .Converter && !internet_closed(report) { fail Failure { message: "cannot confine this converter: it could still use the network" } }
     // The tool's own output goes on in the same place, so this is said only when there is something to say.
     if !report.missing.is_empty() { std.sys.Stdio.eprintln(report.line()) }
     calm_signals()?
@@ -36,6 +38,14 @@ priv fn become_confined(want: Confinement, words: Vec<str>, env: Vec<str>) needs
     let argv = native_words(words)?
     let envp = native_words(env)?
     let _ = linux_call((59, 221), path, argv, envp, 0)?
+}
+
+/// Whether the filter is there and refuses, by trying it. The network is all that a converter is kept from.
+priv fn internet_closed(report: Report) -> bool needs { Kernel } {
+    if !report.calls { return false }
+    // socket: IPv4 and IPv6, a stream. A kernel without the family refuses too.
+    for family in [2u64, 10] { if (try linux_try((41, 198), family, 1, 0, 0)) is .Ok(_) { return false } }
+    true
 }
 
 priv fn find_tool(name: str, env: Vec<str>) -> Option<str> needs { std.sys.Fs } {

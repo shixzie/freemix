@@ -3,6 +3,9 @@ namespace freemix_cli_main
 // Process entrypoint: pass argv[1..] to `run_cli`, emit captured stdout and
 // stderr, and return the exit status (0 ok, 1 domain/IO error, 2 usage).
 pub fn main() -> u8 needs { std.sys.Host } {
+    // Before any thread. `doctor` tries with it whether slide converters can be kept off the network.
+    let confined = provide { freemix.confine.Kernel, std.sys.ProcSys } { freemix.confine.confined_command(std.os.args(), std.sys.inherited_env()) }
+    if confined is .Some(code) { return code }
     if provide { freemix.vetting.VetSys } { try_input_command(std.os.args()) } is .Some(code) { return code }
     if provide { freemix.confine.Kernel } { freemix.program_child.program_command(std.os.args()) } is .Some(code) { return code }
     provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys } { provide { freemix.vetting.FileTrial.Live(freemix.vetting.vet_launch_brief()) } {

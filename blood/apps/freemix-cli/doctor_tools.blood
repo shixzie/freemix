@@ -205,15 +205,18 @@ priv fn doctor_slides(mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Proce
     if pages is .Some(tool) { out.push(doctor_fine("slides.pages", "PDF pages are drawn by ${tool}")) }
     else { out.push(DoctorRow { id: "slides.pages", state: .Warning, word: "missing", text: "neither pdftoppm nor mutool; PDF files and presentations cannot be inputs", fix: "Install the system's package poppler-utils." }) }
     if !std.os.linux() { return }
-    let walled = false
+    let walls: Vec<freemix.presentations.NetworkWall> = []
     if freemix.presentations.find_program(.None, ["unshare"], path, |p| doctor_runs(p)) is .Some(program) {
-        for user in [true, false] {
-            let words = freemix.presentations.wall_args(.Namespace { program: program.clone(), user })
-            words.push("/bin/sh")
-            words.push("-c")
-            words.push("exit 0")
-            if !walled && doctor_try(words[0], words[1..]).code == .Some(0) { walled = true }
-        }
+        for user in [true, false] { walls.push(.Namespace { program: program.clone(), user }) }
+    }
+    // As the daemon does it, with this program in the daemon's place.
+    let own: Option<str> = try std.sys.Process.self_path()
+    if own is .Some(program) { walls.push(.Filter { program: program.clone() }) }
+    let walled = false
+    for wall in walls {
+        if walled { break }
+        let words = freemix.presentations.walled_args(wall, "/bin/sh", ["-c", "exit 0"])
+        walled = doctor_try("/bin/sh", words.view_of()).code == .Some(0)
     }
     if walled { out.push(doctor_fine("slides.wall", "converters run without any network")) }
     else { out.push(DoctorRow { id: "slides.wall", state: .Warning, word: "blocked", text: "this system forbids network namespaces; only the converters' own settings keep them off the network", fix: "Allow this user network namespaces, or open only presentations that you trust." }) }

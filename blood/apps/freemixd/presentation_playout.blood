@@ -194,6 +194,13 @@ priv fn deck_scratch() -> str needs { std.sys.Fs, std.sys.Env } {
     std.sys.Fs.resolve(if named.starts_with("/") { named } else { "/tmp" }) catch { _ => "/tmp" }
 }
 
+/// This program, which can keep a converter off the network where namespaces are forbidden: `main` answers the command for
+/// it. Only `main` and the worker ask, because the program of a test does not know that command.
+priv fn converter_wall() -> Option<str> needs { std.sys.Fs } {
+    let own: Option<str> = try std.sys.Fs.read_link("/proc/self/exe")
+    own
+}
+
 /// Puts every launched deck into the project, or explains the first one that cannot be. Blocking:
 /// call it once, after journal recovery and before `prepare_media`. All files are granted before
 /// anything is written, and all decks are staged and checked before the project changes. A later
@@ -206,7 +213,7 @@ priv fn vet_grant(grant: freemix.presentations.DeckGrant) -> Option<str> needs {
     .Some(fault.message())
 }
 
-priv fn mount_decks(mut core: freemix.control.ControlCore, decks: Vec<DeckLaunch>, root: str, now_ms: u64) -> Vec<DeckMounted>
+priv fn mount_decks(mut core: freemix.control.ControlCore, decks: Vec<DeckLaunch>, root: str, now_ms: u64, own: Option<str> = .None) -> Vec<DeckMounted>
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, freemix.live_sink.Volume, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, Vetting }
     fails { DeckFault } {
     if decks.len() > MAX_DECKS { fail DeckFault { message: "at most ${MAX_DECKS} presentations can be launched" } }
@@ -236,7 +243,7 @@ priv fn mount_decks(mut core: freemix.control.ControlCore, decks: Vec<DeckLaunch
             fail deck_fault("input ${id}: ${why}", clean, false)
         }
         let made = provide { freemix.presentations.RenderStop.Never } {
-            try freemix.presentations.stage_drawn_presentation(root, grants[i], decks[i].pages, settings, budget, deck_scratch())
+            try freemix.presentations.stage_drawn_presentation(root, grants[i], decks[i].pages, settings, budget, deck_scratch(), own)
         }
         match move made {
             .Ok(ready) => staged.push(move ready),

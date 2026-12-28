@@ -31,20 +31,16 @@ priv fn is_program(path: str) -> bool needs { std.sys.Fs } {
     st.kind == .File && (st.mode & 0o111) != 0
 }
 
-/// Whether `true` runs behind the wall. A kernel or a policy may forbid namespaces.
+/// Whether a program starts behind the wall, in the way and with the limits that a converter does. A kernel or a policy may
+/// forbid namespaces, and `Filter` starts nothing before it was refused an internet socket itself.
 priv fn wall_works(wall: NetworkWall) -> bool needs { freemix.process.Processes, std.sys.Clock, std.sys.Fs, RenderStop } {
-    let words = wall_args(wall)
-    let program = words[0].clone()
-    let args = words[1..].to_vec()
-    args.push("/bin/sh")
-    args.push("-c")
-    args.push("exit 0")
-    let spec = freemix.process.ProcSpec { program, args, env: .Some([]) }
+    let spec = freemix.process.ProcSpec { program: "/bin/sh", args: walled_args(wall, "/bin/sh", ["-c", "exit 0"]), env: .Some([]) }
     (try run_step(spec, .Pages, 5_000, .None)).is_ok()
 }
 
-/// Looks for the programs again on every call, so one installed later is found.
-pub fn find_render_tools() -> RenderTools needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, RenderStop } {
+/// Looks for the programs again on every call, so one installed later is found. `own` is for `NetworkWall.Filter`: a program
+/// that does not know the command would do its own work instead, so a test names none.
+pub fn find_render_tools(own: Option<str> = .None) -> RenderTools needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, RenderStop } {
     let path = std.sys.Env.var("PATH")
     let office: Option<str> = .None
     if OfficeConverter.locate_in(std.sys.Env.var(CONVERTER_ENV), path.clone(), |p| p.starts_with("/") && is_program(p)) is .Some(found) {
@@ -59,6 +55,7 @@ pub fn find_render_tools() -> RenderTools needs { std.sys.Fs, std.sys.Env, std.s
         walls.push(.Namespace { program: program.clone(), user: true })
         walls.push(.Namespace { program, user: false })
     }
+    if own is .Some(program) && std.os.linux() { walls.push(.Filter { program: program.clone() }) }
     for wall in walls { if wall_works(wall) { return RenderTools { office, pages, wall: wall.clone() } } }
     RenderTools { office, pages }
 }
