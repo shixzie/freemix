@@ -116,6 +116,8 @@ pub struct ReplayMountReport {
     pub recovered_frames: u64
     /// Recordings that events refer to but that are not there now. They are looked for at every mount.
     pub missing_recordings: u64 = 0
+    /// For each camera directory, the names of what is not the store's. It is left alone.
+    pub strays: Vec<str> = []
 }
 
 @derive(Copy, Eq, Show)

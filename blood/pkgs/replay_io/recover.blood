@@ -290,7 +290,7 @@ priv fn repair_media(roots: Vec<MediaRoot>, mut found: Vec<Media>, empty: Vec<st
 /// Take `lock_replay_store` first. A damaged state file fails the mount and is left as it is,
 /// because an empty state would let protected media be deleted.
 pub fn mount_replay(config: ReplayStoreConfig) -> MountedReplay needs { std.sys.Fs } fails { ReplayIoError } {
-    prepare_replay_dirs(config)?
+    let strays = prepare_replay_dirs(config)?
     let (state, library) = load_state(config)?
     let roots = bind_roots(config, mut state.catalog)?
     let next: u64 = 1
@@ -359,7 +359,7 @@ pub fn mount_replay(config: ReplayStoreConfig) -> MountedReplay needs { std.sys.
         store: move store
         report: ReplayMountReport {
             state: recovery, repaired, discarded_bytes: discarded, unreadable, recovered_frames: frames
-            missing_recordings: missing
+            missing_recordings: missing, strays
         }
     }
 }

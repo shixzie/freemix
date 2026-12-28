@@ -1,0 +1,39 @@
+namespace freemix.replay_io
+
+test "replay roots: what a file system, a desktop or a person left in a camera directory does not stop the store" {
+    provide { std.sys.MemFs } {
+        let c = split_config(20)?
+        std.sys.Fs.make_dir_all("/first/lost+found")?
+        std.sys.Fs.write_atomic("/first/notes.txt", b"camera one")?
+        let s = mount_replay(c)?.store
+        for n in 0..3 { let _ = put(mut s, 1, n)? }
+        s.close()?
+        std.sys.Fs.write_atomic("/second/.DS_Store", b"finder")?
+        let back = mount_replay(c)?
+        assert shows(back.store, 1, 2) && back.report.unreadable.is_empty()
+        assert std.sys.Fs.read_text("/second/.DS_Store")? == "finder" && std.sys.Fs.read_text("/first/notes.txt")? == "camera one"
+        assert std.sys.Fs.exists("/first/lost+found")?
+    }
+}
+
+test "replay roots: strays are named once a mount, and a second catalog or a false lock or media entry is refused" {
+    provide { std.sys.MemFs } {
+        let c = split_config(20)?
+        assert mount_replay(c)?.report.strays.is_empty()
+        for name in ["a", "b", "c", "d", "e"] { std.sys.Fs.write_atomic("/first/${name}", b"x")? }
+        std.sys.Fs.write_atomic("/second/.DS_Store", b"x")?
+        let strays = mount_replay(c)?.report.strays
+        assert strays.len() == 2 && strays[0] == "input 2: .DS_Store"
+        assert strays[1].starts_with("input 1: ") && strays[1].ends_with(" and 2 more")
+        std.sys.Fs.write_atomic("/first/replay.json", b"{}")?
+        assert (try mount_replay(c)) is .Err(.InvalidConfig { .. })
+        std.sys.Fs.remove("/first/replay.json")?
+        std.sys.Fs.make_dir_all("/first/lock")?
+        assert (try mount_replay(c)) is .Err(.InvalidConfig { .. })
+        std.sys.Fs.remove_tree("/first/lock")?
+        // The store's own directory is still judged by its content.
+        std.sys.Fs.write_atomic("/first/media/c1-s1.fmr", b"torn")?
+        std.sys.Fs.write_atomic("/first/media/c2-s7.fmr", b"wrong disk")?
+        assert (try mount_replay(c)) is .Err(.State { .. })
+    }
+}
