@@ -1,5 +1,6 @@
 """Stingers beside clip-grid pads: one long clip on both, a restart, a take, and a ninth movie on a slot."""
 import json
+import re
 import subprocess
 import time
 
@@ -97,6 +98,10 @@ def long_clip(plan):
     time.sleep(1)
     late = clip(d, 101)["late"]
     d.stop()
+    # A recorder that cannot keep up writes a picture twice and says how often. Read after the stop, when it is final.
+    with open(d.log, errors="replace") as log:
+        told = re.search(r"recorder 1: could not keep up: (\d+) pictures repeated", log.read())
+    repeated = int(told[1]) if told else 0
     runs = []
     for name in names(record):
         if runs and runs[-1][0] == name:
@@ -104,9 +109,10 @@ def long_clip(plan):
         else:
             runs.append([name, 1])
     assert [r[0] for r in runs] == ["red", *PARTS, "blue"], runs
-    # A loaded machine may repeat or hold a picture. The order above stays exact.
-    assert all(abs(count - PART) <= 2 for _, count in runs[1:-1]) or late, runs
-    print(f"PASS a {TOTAL}-picture 1080p clip on a slot and a pad is ready after a restart and plays on Program: {runs}, late {late}")
+    # A loaded machine may hold a picture or record one twice. No part may be short, or longer than those explain.
+    counts = [count for _, count in runs[1:-1]]
+    assert late or (min(counts) >= PART - 2 and sum(counts) - TOTAL <= repeated + 2), f"{runs}, {repeated} repeated by the recorder"
+    print(f"PASS a {TOTAL}-picture 1080p clip on a slot and a pad is ready after a restart and plays on Program: {runs}, late {late}, {repeated} repeated by the recorder")
 
 
 def ninth_movie(plan):
