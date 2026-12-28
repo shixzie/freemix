@@ -18,8 +18,11 @@ priv fn pin_effect(args: [str], mut want: freemix.confine.Confinement) -> (Pinne
     if args.len() == 3 { return (Pinned { path: freemix.effects.TEST_EFFECT, handle: "", mark: "" }, images) }
     let file = pin_selected(args[3], args[4], mut want)?
     let folder = std.path.parent(file.path) ?? ""
+    let vertex = freemix.effects.vertex_file(file.path)
     for i in 0..(args.len() - 6) / 2 {
         let path = args[6 + 2 * i]
+        // The name of the vertex shader follows from the approved file. Everything else is an image.
+        if vertex == .Some(path.clone()) { images.push(pin_selected(path, args[7 + 2 * i], mut want)?); continue }
         if file.path.ends_with(".so") || (std.path.parent(path) ?? "") != folder || !freemix.effects.image_leaf(std.path.file_name(path) ?? "") {
             fail Stuck { what: "an ISF image must be alongside the selected shader" }
         }

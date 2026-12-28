@@ -134,7 +134,10 @@ an input invalidates its grant. For an ISF file, `images` lists approved
 PNG or JPEG file names in that directory. Optional `follow: true` also
 allows edits to those named ISF resources. A candidate must compile and
 warm up before replacing the previous renderer. It compiles as soon as
-the file is saved, so an error is reported at once. It warms up on the
+the file is saved, so an error is reported at once: `show.visual_notice`
+has the place and the first error, such as "ISF compile error at 0:31: no
+function with name 'ink'", and the daemon's log has all that the driver
+said. It warms up on the
 pictures of the effect: an edit saved while the layer is off the air, or
 between the fades of a transition, waits and takes over a few pictures
 after the effect is drawn again. A newer save replaces an edit that
@@ -147,6 +150,32 @@ up while the effect whose edit is ready is not drawn itself. Each further
 time that this ends without the edit being applied, it must be drawn
 twice as long. So transitions used in turn all get their edits, and so
 does one with short fades beside an edited effect that nobody uses.
+
+### What an ISF file can have
+
+The helper reads ISF 2 files as they are published. A file without
+`ISFVSN` was written for ISF 1 and is refused with that reason.
+
+- A `bool` can start with 0 or 1. `VSN` and `IDENTITY` are read over.
+- A field that has no effect here refuses nothing. The scan lists it
+  under `ignored`, and the daemon's log names it once for each file that
+  it loads, with its line. A field that decides something may be there
+  once only.
+- The last pass can have a `TARGET`, also a persistent one or one of
+  another size. It is then drawn there and copied to the output. The
+  output counts for the 128 MiB that the passes of a file may use.
+- A vertex shader has the file's name with `.vs` and lies beside it. To
+  approve `wash.fs` is to approve `wash.vs` too, also one that is added
+  later if the slot has `follow`. It must be a regular file of at most
+  1 MiB, and only the confined helper reads it. Nothing in a file can name
+  another one. In an error the place 0:31 is line 31 of the `.fs` file, and
+  1:31 is line 31 of the `.vs` file.
+- Inputs can be `float`, `bool`, `long`, `event`, `point2D`, `color`,
+  `image`, `audio` and `audioFFT`, with at most two images.
+
+[isf_published.sh](tools/e2e/isf_published.sh) draws one file for each of
+these forms. With `FM_ISF_SET=/path/to/a/folder` it also loads every file
+of a published set and says for each why it was refused.
 
 Use 1–30 ASCII letters, digits, hyphens or underscores for the key.
 In the Visual plug-in section set the key, enable it, and choose the

@@ -135,6 +135,11 @@ pub fn FxSlot.inspector(program: str, move selected: FxGrant) -> FxSlot needs { 
     slot
 }
 
+/// The fields of an ISF header that have no effect here, once the helper has read the file.
+pub fn FxSlot.ignored(s: FxSlot) -> Vec<str> {
+    if s.info is .Some(info) { info.ignored.clone() } else { [] }
+}
+
 pub fn FxSlot.inspected(mut s: FxSlot) -> Option<FxInfo> { s.info.take() }
 
 /// A person turns it on again.
@@ -299,6 +304,7 @@ priv fn FxSlot.start(mut s: FxSlot, now_ms: u64) needs { freemix.process.Process
         args.push(g.path.clone())
         args.push(g.mark.clone())
         args.push("${s.inputs}")
+        if g.vertex is .Some(shader) { args.push(shader.path.clone()); args.push(shader.mark.clone()) }
         for image in g.images { args.push(image.path.clone()); args.push(image.mark.clone()) }
     }
     let env: Vec<str> = ["PATH=/usr/bin:/bin", "LC_ALL=C", "MESA_SHADER_CACHE_DISABLE=true"]

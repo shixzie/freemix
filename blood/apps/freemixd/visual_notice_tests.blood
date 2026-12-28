@@ -1,0 +1,16 @@
+namespace freemixd_main
+
+test "visual edits: the statistics have the whole words of a compile error" {
+    let id = freemix.types.InputId { value: 7 }
+    let target = freemix.model.SceneLayerRef { scene: freemix.types.SceneId { value: 1 }, layer: freemix.types.LayerId { value: 1 } }
+    let rack = VisualRack {}
+    rack.slots.push(VisualBinding { key: "wash", inputs: 1, source: VisualInput { id, owner: 0 },
+        link: freemix.live_video.VisualLink { target, input: id, width: 64, height: 32, generation: 1 } })
+    let told = "ISF compile error at 0:31: no function with name 'missingInk'"
+    provide { VwEdits([freemix.live_effects.Edit.Refused { detail: told.clone() }]) } {
+        let _ = visual_result(mut rack.slots[0], 0, 1)
+        assert vw_notices(rack) == [told] && rack.slots[0].refused == 1
+    }
+    // The names in other rows stay short.
+    assert plain_subject("0123456789012345678901234567890123456789").len() == 32
+}

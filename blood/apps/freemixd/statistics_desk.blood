@@ -289,11 +289,11 @@ priv fn stat_row(metric: str, unit: str, gauge: freemix.daemon_statistics.Gauge,
 }
 
 /// An interface name is chosen by whoever set up the machine.
-priv fn plain_subject(text: str, spaces: bool = false) -> str {
+priv fn plain_subject(text: str, spaces: bool = false, most: u64 = 32) -> str {
     let out = ""
     for i in 0..text.len() {
         let b = text.byte(i)
-        if (b > 32 || (spaces && b == 32)) && b < 127 && out.len() < 32 { out.push(text[i..i + 1].clone()) }
+        if (b > 32 || (spaces && b == 32)) && b < 127 && out.len() < most { out.push(text[i..i + 1].clone()) }
     }
     out
 }

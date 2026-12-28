@@ -18,6 +18,8 @@ priv struct Change {
     rested_us: u64 = 0
     /// It compiled, and its effect is not being drawn.
     waiting: bool = false
+    /// The unused header fields of this file are in the log.
+    listed: bool = false
     /// The operator knows that it waits.
     told: bool = false
     retiring: bool = false
@@ -195,7 +197,13 @@ priv fn refresh(p: Port, mut a: Approval, now_us: u64) -> bool
     let own_us = candidate_time(mut c, drawn_lately(a.drawn_us, now_us), now_us)
     let moved = c.slot.turn(own_us)
     let _ = c.slot.take()
+    if !c.listed && c.slot.state() == .Warming {
+        c.listed = true
+        let unused = c.slot.ignored()
+        log_ignored(mut a, unused)
+    }
     if rejection(c, own_us) is .Some(detail) {
+        if c.slot.report().fault is .Some(fault) { log_fault(mut a, .Some(fault.clone())) } else { log_line(mut a, detail) }
         notify_edit(p, .Refused { detail: move detail })
         c.retiring = true
     } else if c.slot.state() == .Warming && a.slot.state() == .On && !a.slot.same_controls(c.slot) {

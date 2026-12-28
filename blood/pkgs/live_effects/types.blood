@@ -44,6 +44,10 @@ pub struct Approval {
     priv stay_us: u64 = STAY_US
     priv change: Option<Change> = .None
     priv cleanup_failed: bool = false
+    /// The unused header fields of the live file are in the log.
+    priv listed: bool = false
+    /// Lines for the log of the machine. The worker writes them between turns.
+    priv log: Vec<str> = []
 }
 
 pub fn Approval.config(a: Approval) -> view Config from { a } { a.config }
