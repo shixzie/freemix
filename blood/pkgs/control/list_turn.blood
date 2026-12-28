@@ -25,7 +25,7 @@ priv struct ListTurn {
 
 /// The host tells it before each frame, and changes nothing in its queue until the frame is done.
 pub fn ControlCore.note_commands(mut core: ControlCore, queue: CommandQueue) {
-    core.commands = queue
+    core.commands = queue.clone()
     core.list_turns.retain { row => row.asked }
     core.list_next = !queue.tied && core.list_turns.any { row => queue.ended >= row.after }
     for row in mut core.list_turns { row.asked = false }
