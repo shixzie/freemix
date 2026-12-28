@@ -43,6 +43,8 @@ pub struct VmixTimed {
     pub next_ms: u64
     /// Of the function that began it, for each of its steps. See `VmixCall.place`.
     pub place: u64 = 0
+    /// The last step, if its answer was still out then.
+    pub sent: Option<VmixRow> = .None
 }
 
 /// The first picture that a delay recording holds.
@@ -94,24 +96,43 @@ pub fn vmix_tick(mut presets: VmixPresets, now_ms: u64) needs { VmixHost } {
             presets.timed.push(move row)
             continue
         }
+        let task = move row
+        if task.sent.take() is .Some(last) {
+            let step = move last
+            match step.go_on(mut presets) {
+                .Some(.Err(_)) => continue,
+                .Some(.Ok(_)) => {},
+                .None => {
+                    task.sent = .Some(move step)
+                    behind = true
+                    presets.timed.push(move task)
+                    continue
+                }
+            }
+        }
         let id = "vmix-timed-${now_ms}-${number}-${snapshot.revision}"
-        let job = VmixJob { caller: row.caller, snapshot: snapshot.clone(), state: snapshot_compat_state(snapshot),
-            call: VmixCall { function: "", op: .Undo, parameters: [], place: row.place }, id, now_ms, revision: snapshot.revision }
+        let job = VmixJob { caller: task.caller, snapshot: snapshot.clone(), state: snapshot_compat_state(snapshot),
+            call: VmixCall { function: "", op: .Undo, parameters: [], place: task.place }, id, now_ms, revision: snapshot.revision }
         // An earlier step of this call has moved the show on.
         if number > 1 { if (try freemix.ingress.Authority.snapshot()) is .Ok(fresh) { job.revision = fresh.revision } }
-        let .Ok(next) = (try vmix_step(mut job, mut presets, row)) else { continue }
-        // A step that waits for the disk counts as made: the next one looks at the show after it.
+        let .Ok(next) = (try vmix_step(mut job, mut presets, task)) else { continue }
+        // A step that waits for the disk counts as made: the next one looks at the show after it, and is not made if it
+        // was refused.
         let sent = job.into_row(.None)
         // Whoever moves the fader meanwhile has it, also while that move waits for the disk. On a slow one the next step
         // would always be sent before it.
-        if row.task is .Fade { .. } && sent.overtaken() { continue }
+        if task.task is .Fade { .. } && sent.overtaken() { continue }
+        let late: Option<VmixRow> = .None
         match sent.go_on(mut presets) {
             .Some(.Err(_)) => continue,
             .Some(.Ok(_)) => {},
             // An order for a recorder or a live delay holds nobody up.
-            .None => if sent.order.is_some() { presets.orders.push(move sent) } else { behind = true },
+            .None => if sent.order.is_some() { presets.orders.push(move sent) } else {
+                behind = true
+                late = .Some(move sent)
+            },
         }
-        if next is .Some(more) { presets.timed.push(move more) }
+        if next is .Some(more) { presets.timed.push(VmixTimed { sent: move late, ..more.clone() }) }
     }
 }
 
