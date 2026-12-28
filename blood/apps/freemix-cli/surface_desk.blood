@@ -215,6 +215,7 @@ priv fn surface_remote_help() -> str {
     out.push("  A fader is a T-bar with the target tbar.EFFECT, or tbar.EFFECT.MIX for mix 2 to 16, on a device with the operator role. EFFECT is fade, alpha_fade, wipe, vertical_wipe, slide, vertical_slide, zoom, fly, fly_rotate, cube, cube_zoom, cross_zoom or merge.\n")
     out.push("  A button moves a PTZ camera while it is held with camera.left.300.INPUT: left, right, up, down, up-left and the other diagonals, zoom-in or zoom-out, and a speed of 1 to 1000.\n")
     out.push("  camera.recall.PRESET.INPUT, camera.stop.INPUT, camera.home.INPUT and camera.go.INPUT also need the operator role; camera.store.INPUT needs a graphics device.\n")
+    out.push("  Such a button must be momentary: one that latches keeps the camera moving until it is pressed again, for a minute at most.\n")
     out.push("  KIND is fader, button, lamp, encoder, wheel, pad or screen. A profile replaces the device with this ID.\n")
     out
 }

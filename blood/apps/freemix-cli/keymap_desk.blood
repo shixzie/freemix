@@ -105,6 +105,7 @@ priv fn keymap_help() -> str {
     out.push("  Keys, clicks and wheel of one console. Studio reads keymap.json beside its preferences and follows a change.\n")
     out.push("  camera left|right|up|down|up-left|up-right|down-left|down-right|zoom-in|zoom-out SPEED INPUT moves a PTZ camera while the key is held. SPEED is 1 to 1000.\n")
     out.push("  camera recall PRESET INPUT, camera stop INPUT and camera home INPUT act at once. camera store and camera go keep a position in a virtual input and return to it.\n")
+    out.push("  A USB camera has no home and no presets. camera store waits until the camera rests, for 1.5 seconds at most.\n")
     out.push("  press taps a camera key. With hold=MS it is held for that long, up to 60000.\n")
     out.push("  Primary is Cmd on a Mac and Ctrl elsewhere. A change that leaves two keys in each other's way is refused.\n")
     out

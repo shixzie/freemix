@@ -3137,6 +3137,10 @@ msgctxt "cli.fd0a98588416"
 msgid "camera recall PRESET INPUT, camera stop INPUT and camera home INPUT act at once. camera store and camera go keep a position in a virtual input and return to it."
 msgstr "camera recall PRESET INPUT و camera stop INPUT و camera home INPUT تعمل فورًا. أما camera store و camera go فتحفظان موضعًا في مدخل افتراضي وتعودان إليه."
 
+msgctxt "cli.2ad1bea1d2f4"
+msgid "A USB camera has no home and no presets. camera store waits until the camera rests, for 1.5 seconds at most."
+msgstr "لا تملك كاميرا USB موضعًا رئيسيًا ولا مواضع محفوظة. وينتظر camera store حتى تتوقف الكاميرا، لمدة 1.5 ثانية على الأكثر."
+
 msgctxt "cli.3d85d82acfbb"
 msgid "press taps a camera key. With hold=MS it is held for that long, up to 60000."
 msgstr "ينقر press مفتاح الكاميرا نقرة واحدة. ومع hold=MS يبقى مضغوطًا تلك المدة، حتى 60000."
@@ -3148,6 +3152,10 @@ msgstr "يحرّك الزر كاميرا PTZ ما دام مضغوطًا مع cam
 msgctxt "cli.8551f494c7cd"
 msgid "camera.recall.PRESET.INPUT, camera.stop.INPUT, camera.home.INPUT and camera.go.INPUT also need the operator role; camera.store.INPUT needs a graphics device."
 msgstr "تحتاج camera.recall.PRESET.INPUT و camera.stop.INPUT و camera.home.INPUT و camera.go.INPUT أيضًا إلى دور operator؛ وتحتاج camera.store.INPUT إلى جهاز graphics."
+
+msgctxt "cli.42b22790f54d"
+msgid "Such a button must be momentary: one that latches keeps the camera moving until it is pressed again, for a minute at most."
+msgstr "يجب أن يكون هذا الزر لحظيًا: فالزر الذي يبقى مضغوطًا يُبقي الكاميرا متحركة حتى يُضغط مرة أخرى، لمدة دقيقة على الأكثر."
 
 msgctxt "cli.5b0d662eb942"
 msgid "Primary is Cmd on a Mac and Ctrl elsewhere. A change that leaves two keys in each other's way is refused."

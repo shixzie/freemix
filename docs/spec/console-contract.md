@@ -360,6 +360,16 @@ They use the PTZ desk of the daemon (`PtzControlRequest`) and add nothing to the
   controller is unplugged, after 400 ms when Studio or `keymap listen` no longer says
   that the key is held, and after 60 s in every case.
 - What has no release, such as a notch of the wheel, moves the camera for 300 ms.
+- A press that waited for more than a second because the daemon stood still moves
+  nothing. A stop and a release always count.
+- Nothing is sent to a camera that another operator moves, except a stop key.
+- A button of a controller must be momentary. One that latches moves the camera until it
+  is pressed again. Where a desktop portal does not tell when a key goes up, a second
+  press stops the camera. In both cases 60 s are the limit.
+- `home` and `recall` are for network cameras; a USB camera refuses them. While a USB
+  camera is on its way to a kept position, a new key stops it first.
+- `store` needs a camera at rest and waits 1.5 s for it. A USB camera that does not tell
+  its position can need up to 75 s before it counts as resting.
 - There is no focus key.
 
 ## 5. Languages
