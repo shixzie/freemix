@@ -181,9 +181,10 @@ def run():
     board.edit("titles.take", {"title": str(board.title), "titleRevision": board.revision, "channel": 1}, "switch", "take-1")
 
     # ---- presses on the free score. After every new row they go on until it is on the title, so rows land among them at any speed.
-    n, twice, began = 0, 0, time.monotonic()
+    n, twice, slowest, began = 0, 0, 0.0, time.monotonic()
     for row in range(1, ROUNDS + 1):
         put("Hawks", 1000 + row, "Owls")
+        written = time.monotonic()
         least, end, landed = n + 20, time.monotonic() + 60, False
         while n < least or not landed:
             if time.monotonic() > end:
@@ -196,14 +197,15 @@ def run():
                 now = board.score()
                 if now[3] != n:
                     check("%d presses count %d" % (n, n), False, now)
-                landed = now[1] == 1000 + row
+                if now[1] == 1000 + row and not landed:
+                    landed, slowest = True, max(slowest, time.monotonic() - written)
         check("row %d came onto the title among the presses, and %d presses count %d" % (row, n, n), True)
     if WRONG == "count":
         board.press(FREE)
     last = 1000 + ROUNDS
     board.shows(("Hawks", last, "Owls", n), "%d presses count %d beside the last row of the file" % (n, n))
-    print("  info %d presses in %.0f s; %d sent again without an answer, %d met a new row first, %d sent twice on purpose; %d rows of the feed in between"
-          % (Board.sent, time.monotonic() - began, Board.again, Board.late, twice, ROUNDS), flush=True)
+    print("  info %d presses in %.0f s; %d sent again without an answer, %d met a new row first, %d sent twice on purpose; %d rows of the feed in between, seen on the title at most %.1f s after they were written (looked at every five presses)"
+          % (Board.sent, time.monotonic() - began, Board.again, Board.late, twice, ROUNDS, slowest), flush=True)
     board.feed_is("current")
 
     # ---- after a press on the fed score the feed holds its next row back
