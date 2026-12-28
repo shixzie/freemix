@@ -280,6 +280,37 @@ pub fn vmix_start(caller: freemix.ingress.CallerContext, snapshot: freemix.proto
     job.into_row(if ended is .Err(why) { .Some(why.clone()) } else { .None })
 }
 
+priv fn vmix_quick_play(mut job: VmixJob, snapshot: freemix.protocol.SnapshotMessage, presets: VmixPresets) needs { freemix.ingress.Authority } fails { ApiError } {
+    let input = job.input()?
+    if (snapshot.inputs.any { row => row.input == input && row.movie }) { job.send(.Media { input, operation: .Play })? }
+    vmix_button(mut job, presets, 0)?
+}
+
+/// What a transition button does from now on.
+priv fn vmix_keep_effect(job: VmixJob, mut presets: VmixPresets, slot: u8) fails { ApiError } {
+    if !presets.kept { fail vmix_unavailable("transition buttons are not kept on this address") }
+    match vmix_parse_transition_effect(job.value()?) {
+        .Some(.Cut) => presets.cuts[slot.to_u64() - 1] = true,
+        .Some(.Mix(kind)) => {
+            presets.cuts[slot.to_u64() - 1] = false
+            presets.effects[slot.to_u64() - 1] = kind
+        }
+        _ => fail vmix_bad("unknown transition"),
+    }
+}
+
+priv fn vmix_keep_input(job: VmixJob, mut presets: VmixPresets, slot: u8) fails { ApiError } {
+    if !presets.kept { fail vmix_unavailable("dynamic inputs are not kept on this address") }
+    let value = job.value()?
+    if !value.is_empty() { let _ = job.find(value)? }
+    presets.inputs[slot.to_u64() - 1] = value
+}
+
+priv fn vmix_keep_value(job: VmixJob, mut presets: VmixPresets, slot: u8) fails { ApiError } {
+    if !presets.kept { fail vmix_unavailable("dynamic values are not kept on this address") }
+    presets.values[slot.to_u64() - 1] = job.value()?
+}
+
 /// `call` as it came; the job has it with the dynamic values in their places.
 priv fn vmix_carry_out(mut job: VmixJob, snapshot: freemix.protocol.SnapshotMessage, state: VmixCompatState, call: VmixCall,
     mut presets: VmixPresets) needs { VmixHost } fails { ApiError } {
@@ -294,11 +325,7 @@ priv fn vmix_carry_out(mut job: VmixJob, snapshot: freemix.protocol.SnapshotMess
             vmix_take(mut job, .Some(kind), millis)?
         }
         .TransitionButton(slot) => vmix_button(mut job, presets, slot.to_u64() - 1)?,
-        .QuickPlay => {
-            let input = job.input()?
-            if (snapshot.inputs.any { row => row.input == input && row.movie }) { job.send(.Media { input, operation: .Play })? }
-            vmix_button(mut job, presets, 0)?
-        }
+        .QuickPlay => vmix_quick_play(mut job, snapshot, presets)?,
         .ActiveInput | .CutDirect => vmix_direct(mut job)?,
         .PreviewInput => {
             let input = job.input()?
@@ -315,31 +342,13 @@ priv fn vmix_carry_out(mut job: VmixJob, snapshot: freemix.protocol.SnapshotMess
             let duration_frames = api_ms_to_frames(DEFAULT_TRANSITION_MILLIS, snapshot.frame_rate)?
             job.send(.SetFadeToBlack { active: !snapshot.desired_fade_to_black.target_active, duration_frames })?
         }
-        .TransitionEffect(slot) => {
-            if !presets.kept { fail vmix_unavailable("transition buttons are not kept on this address") }
-            match vmix_parse_transition_effect(job.value()?) {
-                .Some(.Cut) => presets.cuts[slot.to_u64() - 1] = true,
-                .Some(.Mix(kind)) => {
-                    presets.cuts[slot.to_u64() - 1] = false
-                    presets.effects[slot.to_u64() - 1] = kind
-                }
-                _ => fail vmix_bad("unknown transition"),
-            }
-        }
+        .TransitionEffect(slot) => vmix_keep_effect(job, mut presets, slot)?,
         .TransitionDuration(slot) => {
             if !presets.kept { fail vmix_unavailable("transition buttons are not kept on this address") }
             presets.millis[slot.to_u64() - 1] = vmix_whole(job.value()?, 1, MAX_TRANSITION_MILLIS.to_u64())?.to_u32()
         }
-        .DynamicInput(slot) => {
-            if !presets.kept { fail vmix_unavailable("dynamic inputs are not kept on this address") }
-            let value = job.value()?
-            if !value.is_empty() { let _ = job.find(value)? }
-            presets.inputs[slot.to_u64() - 1] = value
-        }
-        .DynamicValue(slot) => {
-            if !presets.kept { fail vmix_unavailable("dynamic values are not kept on this address") }
-            presets.values[slot.to_u64() - 1] = job.value()?
-        }
+        .DynamicInput(slot) => vmix_keep_input(job, mut presets, slot)?,
+        .DynamicValue(slot) => vmix_keep_value(job, mut presets, slot)?,
         .Stinger(slot) => vmix_stinger(mut job, slot)?,
         .Overlay(channel, act) => vmix_overlay(mut job, channel, act)?,
         .OverlayPreview(channel) => vmix_overlay_preview(mut job, channel)?,
