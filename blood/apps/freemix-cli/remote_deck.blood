@@ -40,6 +40,8 @@ pub struct RemoteReelRow {
     @std.Json(omit_empty: true) pub bins: Vec<u32> = []
     /// Its path starts with /music/ and is not one of the daemon's machine.
     @std.Json(omit_empty: true) pub music_cue: Option<freemix.protocol.ReelMusic> = .None
+    /// Absent when each clip plays the sound of its own angle.
+    @std.Json(omit_empty: true) pub sound: Option<freemix.protocol.ReelSound> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -229,7 +231,7 @@ priv fn deck_reel_view(w: RemoteWire, snapshot: freemix.protocol.SnapshotMessage
     for r in s.reels {
         status.reels.push(RemoteReelRow {
             reel: r.id, name: r.spec.name.clone(), clips: r.spec.clips.clone(), music: r.spec.music is .Some(_),
-            total_frames: r.total_frames, error: deck_detail(w, r.error), bins: r.bins.clone(), music_cue: deck_music(r.spec.music),
+            total_frames: r.total_frames, error: deck_detail(w, r.error), bins: r.bins.clone(), music_cue: deck_music(r.spec.music), sound: r.spec.sound,
         })
     }
     for x in s.exports { status.exports.push(deck_export_row(w, x)) }
@@ -356,6 +358,7 @@ priv fn deck_clip_text(c: freemix.protocol.ReelClip) -> str {
     if c.trim_out_frames > 0 { out.push(",trim-out=${c.trim_out_frames}") }
     if c.dissolve_frames > 0 { out.push(",dissolve=${c.dissolve_frames}") }
     if c.reverse { out.push(",reverse") }
+    if c.sound == .Some(false) { out.push(",sound=off") }
     if c.id is .Some(id) { out.push(",id=${id}") }
     out
 }
@@ -393,6 +396,7 @@ pub fn deck_reel_text(s: RemoteReelStatus) -> str {
             if m.out_ms is .Some(n) { out.push(" out_ms=${n}") }
             if m.repeat == .Some(true) { out.push(" repeat=yes") }
         }
+        if r.sound is .Some(s) { out.push(" sound=${s.word()}") }
         if !r.bins.is_empty() { out.push(" bins=${std.text.join(r.bins.map { b => "${b}" }, ",")}") }
         if r.error is .Some(e) { out.push(" error=\"${e}\"") }
         out.push("\n")
@@ -449,7 +453,7 @@ priv fn deck_reel_operation(
         .Replace { reel, name, clips } => {
             for c in clips { deck_known(snapshot, [c.angle].to_vec())? }
             let old = deck_reel_or_fail(fd, mut w, reel, until)?
-            .Set { spec: freemix.protocol.ReelSpec { id: reel, name: name.clone(), clips: clips.clone(), music: old.music.clone() } }
+            .Set { spec: freemix.protocol.ReelSpec { id: reel, name: name.clone(), clips: clips.clone(), music: old.music.clone(), sound: old.sound } }
         }
         .Clip { reel, clip, position, change } => {
             if change is .Replace { clip: c } { deck_known(snapshot, [c.angle].to_vec())? }
@@ -465,6 +469,11 @@ priv fn deck_reel_operation(
         .Music { reel, music } => {
             let old = deck_reel_or_fail(fd, mut w, reel, until)?
             .Music { edit: freemix.protocol.ReelMusicEdit { reel, fingerprint: old.fingerprint(), music: music.clone() } }
+        }
+        .Sound { reel, sound } => {
+            if sound is .Input { input } { deck_known(snapshot, [input].to_vec())? }
+            let old = deck_reel_or_fail(fd, mut w, reel, until)?
+            .Sound { edit: freemix.protocol.ReelSoundEdit { reel, fingerprint: old.fingerprint(), sound } }
         }
         .Undo => .Undo,
         .Redo => .Redo,
@@ -567,11 +576,12 @@ priv fn deck_change(
                 .Edit { edit } => receipt.reel = .Some(edit.reel),
                 .Clip { edit } => receipt.reel = .Some(edit.reel),
                 .Music { edit } => receipt.reel = .Some(edit.reel),
+                .Sound { edit } => receipt.reel = .Some(edit.reel),
                 .Build { build } => receipt.reel = .Some(build.reel),
                 .Undo | .Redo => (),
                 .Set { spec } => {
                     receipt.reel = .Some(spec.id)
-                    // The ID and any kept music come from what was just listed.
+                    // The ID, and any music and sound that are kept, come from what was just listed.
                     expected = .Some(snapshot.revision)
                 }
                 .Delete { reel } => receipt.reel = .Some(reel),

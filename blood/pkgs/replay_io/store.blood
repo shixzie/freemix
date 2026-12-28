@@ -561,12 +561,12 @@ pub fn ReplayStore.submit_reel(
         .Ok(r) => r,
         .Err(e) => fail ReplayIoError.State { detail: "${e}" },
     }
-    for clip in compiled.clips {
-        if clip.angle.is_recorded() { continue }
-        if newest(s, clip.angle.value) is .Some(i) {
+    for clip in compiled.clips { for camera in [clip.angle, clip.sound_camera()] {
+        if camera.is_recorded() { continue }
+        if newest(s, camera.value) is .Some(i) {
             if s.media[i].open { finish_segment(mut s, i, s.media[i].end_ns)? }
         }
-    }
+    } }
     if (try freemix.replay.RecordExportQueue.submit(
         mut s.state.exports, id, output_path, compiled, mut s.state.catalog, s.timeline,
     )) is .Err(e) { fail ReplayIoError.State { detail: "${e}" } }

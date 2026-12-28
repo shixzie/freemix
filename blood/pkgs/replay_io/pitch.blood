@@ -52,7 +52,7 @@ priv fn clip_output(reel: freemix.replay.CompiledReel, clip: freemix.replay.Comp
 priv fn clip_camera(clip: freemix.replay.CompiledClip, policy: freemix.replay.AudioPolicy) -> Option<freemix.replay.CameraId> {
     if !clip.program_audio { return .None }
     match policy.source {
-        .FollowAngle => .Some(clip.angle),
+        .FollowAngle => .Some(clip.sound_camera()),
         .Camera(id) => .Some(id),
         .Muted => .None,
     }

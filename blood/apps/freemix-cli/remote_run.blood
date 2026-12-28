@@ -138,7 +138,7 @@ priv fn remote_role(action: RemoteAction) -> freemix.protocol.Role {
         .Replay { op: .Return { .. } } => .Operator,
         .Replay { .. } => .Replay,
         .Reel { edit } => match edit {
-            .Create { .. } | .Replace { .. } | .Clip { .. } | .Build { .. } | .Music { .. } | .Undo | .Redo | .Delete { .. } => .Graphics,
+            .Create { .. } | .Replace { .. } | .Clip { .. } | .Build { .. } | .Music { .. } | .Sound { .. } | .Undo | .Redo | .Delete { .. } => .Graphics,
             .Export { .. } | .Cancel { .. } | .Forget { .. } => .Replay,
         },
     }

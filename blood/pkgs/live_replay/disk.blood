@@ -126,7 +126,14 @@ priv fn risk_text(w: Worker, done: ReplayDone) -> Option<str> needs { std.sys.Fs
             for reel in w.store.state.reels {
                 if reel.id != id { continue }
                 for clip in reel.timeline.clips {
-                    if !cameras.contains(clip.angle) && w.store.unsafe_angles(clip.event_id).contains(clip.angle) { cameras.push(clip.angle) }
+                    let used: Vec<freemix.replay.CameraId> = [clip.angle]
+                    if clip.program_audio && reel.timeline.sound is .Some(.Input { input }) {
+                        if freemix.replay.EventDatabase.event(w.store.state.events, clip.event_id) is .Some(e) {
+                            if e.camera_of(input) is .Some(sound) { used.push(sound) }
+                        }
+                    }
+                    let bad = w.store.unsafe_angles(clip.event_id)
+                    for camera in used { if !cameras.contains(camera) && bad.contains(camera) { cameras.push(camera) } }
                 }
             }
         }

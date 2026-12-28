@@ -5546,6 +5546,20 @@ implementation). Each part adds its sentence here when it lands.
   input ID in decimal at capture time (the requested ID for an input
   still), alongside `X-FreeMix-Frame` and `X-FreeMix-Revision`. A
   transition can swap inputs without advancing the revision.
+- A highlight reel holds up to 256 clips (64 before); the longest fits one
+  line. `ReelClip.sound` is `false` when the clip's own sound is off, and
+  absent in a status otherwise. In `Edit` and in the clip change `Replace`,
+  absence keeps what a known clip has; a new clip, and every clip of `Set`,
+  is on without it. The clip change `Sound { on }` switches one clip.
+- `ReelSpec.sound` says where the clips' sound comes from: `Angle` (each
+  clip's own, and what absence means), `Input { input }` or `Off`.
+  `ReelOperation.Sound { edit: { reel, fingerprint, sound } }` changes it
+  alone; `Edit` keeps it and `Set` replaces it. Both choices are part of the
+  reel's fingerprint. The input must be an angle of the event of every clip
+  whose sound is on. Otherwise the change is refused with `sound_missing`,
+  which names the event. An export is refused with the same code when an
+  event has lost that input since or its sound has a gap. No clip is made
+  silent instead.
 
 - `StillRequest { request_id, name, input?, retry_key? }` asks for a lossless
   PNG of Program, or of `input`, in the folder that the daemon was granted;

@@ -571,6 +571,7 @@ priv fn deck_label(action: DeckAction) -> str {
             .Edit { edit } => "Edit reel ${edit.reel}",
             .Clip { edit } => "Edit a clip of reel ${edit.reel}",
             .Music { edit } => if edit.music is .Some(_) { "Music of reel ${edit.reel}" } else { "Remove music of reel ${edit.reel}" },
+            .Sound { edit } => "Sound of reel ${edit.reel}",
             .Build { build } => "Build reel ${build.name}",
             .Undo => "Undo the last replay change",
             .Redo => "Redo the last replay change",
@@ -586,7 +587,7 @@ priv fn deck_label(action: DeckAction) -> str {
 priv fn deck_refusal(view: DeckView, action: DeckAction) -> Option<str> {
     match action {
         .Settings { .. } | .Replay(.Configure { .. }) | .Reel(.Set { .. }) | .Reel(.Delete { .. }) | .Reel(.Edit { .. }) | .Reel(.Clip { .. })
-        | .Reel(.Music { .. }) | .Reel(.Build { .. }) | .Reel(.Undo) | .Reel(.Redo) => view.edit_refusal.clone(),
+        | .Reel(.Music { .. }) | .Reel(.Sound { .. }) | .Reel(.Build { .. }) | .Reel(.Undo) | .Reel(.Redo) => view.edit_refusal.clone(),
         .Replay(.Return { .. }) => view.return_refusal.clone(),
         .Turn(_) => .None,
         _ => view.replay_refusal.clone(),

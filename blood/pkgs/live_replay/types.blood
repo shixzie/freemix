@@ -142,12 +142,14 @@ pub enum ReplayAction {
     SetReel { id: freemix.replay.ReelId, name: str, timeline: freemix.replay.ReelTimeline }
     /// `SetReel` only while the reel is still what `base` says. The worker compares and changes it in
     /// one step, and keeps what a client cannot see of the reel.
-    EditReel { id: freemix.replay.ReelId, base: freemix.protocol.ReelEditBase, name: str, timeline: freemix.replay.ReelTimeline }
+    /// `said` tells for each clip whether the client said anything about its sound.
+    EditReel { id: freemix.replay.ReelId, base: freemix.protocol.ReelEditBase, name: str, timeline: freemix.replay.ReelTimeline, said: Vec<bool> }
     /// One clip of a reel, whatever happened to the others since.
     EditClip { edit: freemix.protocol.ReelClipEdit }
     /// `SetReel` with music. `SetReel` itself leaves a reel without.
     SetReelMusic { id: freemix.replay.ReelId, name: str, timeline: freemix.replay.ReelTimeline, music: freemix.protocol.ReelMusic }
     ReelMusic { edit: freemix.protocol.ReelMusicEdit }
+    ReelSound { edit: freemix.protocol.ReelSoundEdit }
     BuildReel { build: freemix.protocol.ReelBuild }
     Library { change: freemix.protocol.ReplayLibraryChange }
     /// Takes back the last change of events, bins or reels, or makes it again.

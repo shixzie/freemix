@@ -214,6 +214,7 @@ priv fn export_reel(mut w: Worker, id: freemix.replay.ReelId, path: str, wanted:
         }
     }
     check_export_path(w.config.export_dir, path)?
+    check_reel_sound(w, reel.timeline)?
     let most = if wanted is .Some(_) { REPLAY_CLIENT_EXPORTS } else { freemix.replay.MAX_RECORD_EXPORT_JOBS }
     let next: u64 = 1
     let ended: Option<freemix.replay.ExportJobId> = .None
@@ -492,11 +493,12 @@ priv fn apply_action(mut w: Worker, action: ReplayAction) -> ReplayDone
             put_reel(mut w, .Some(id), name, timeline, .Put(.Some(music)))?
         }
         .ReelMusic { edit } => edit_music(mut w, edit)?,
+        .ReelSound { edit } => edit_sound(mut w, edit)?,
         .BuildReel { build } => build_from_filter(mut w, build)?,
         .Library { change } => change_library(mut w, change)?,
         // Compared and replaced here, so nothing queued before this can be lost.
-        .EditReel { id, base, name, timeline } => {
-            let next = edited_reel(w.store.state.reels, w.rate, id, base, name, timeline)?
+        .EditReel { id, base, name, timeline, said } => {
+            let next = edited_reel(w.store.state.reels, w.rate, id, base, name, timeline, said)?
             protect_reel(mut w, .Some(id), next.name, next.timeline)?
         }
         .EditClip { edit } => edit_clip(mut w, edit)?,

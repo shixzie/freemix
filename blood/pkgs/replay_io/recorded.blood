@@ -209,7 +209,7 @@ priv fn decode_needed(
         let real_time = clip.speed.is_real_time() && !clip.reverse
         if !clip.program_audio || (!real_time && policy.variable_speed == .Mute) { continue }
         let camera = match policy.source {
-            .FollowAngle => clip.angle,
+            .FollowAngle => clip.sound_camera(),
             .Camera(id) => id,
             .Muted => continue,
         }

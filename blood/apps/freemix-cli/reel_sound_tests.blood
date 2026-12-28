@@ -1,0 +1,46 @@
+namespace freemix_cli_main
+
+priv fn rsc_edit(words: str) -> Option<RemoteReelEdit> {
+    if (try remote_parsed("127.0.0.1:9 reel ${words}")) is .Ok(o) && o.action is .Reel { edit } { .Some(edit.clone()) } else { .None }
+}
+
+test "reel sound: the command line chooses an input, the angle or nothing, and switches one clip" {
+    assert rsc_edit("sound 4 angle") == .Some(.Sound { reel: 4, sound: .Angle }) && rsc_edit("sound 4 off") == .Some(.Sound { reel: 4, sound: .Off })
+    assert rsc_edit("sound 4 12") == .Some(.Sound { reel: 4, sound: .Input { input: rt_in(12) } })
+    assert rsc_edit("clip 4 id:7 sound off") is .Some(.Clip { clip, change, .. }) && clip == .Some(7) && change == .Sound { on: false }
+    assert rsc_edit("clip 4 at:200 sound on") is .Some(.Clip { position, change, .. }) && position == 200 && change == .Sound { on: true }
+    for bad in ["sound 4", "sound 4 on", "sound 4 0", "sound 0 off", "sound 4 off off", "clip 4 id:7 sound", "clip 4 id:7 sound angle", "create Best 1:2,sound=2"] {
+        assert rsc_edit(bad).is_none()
+    }
+    let clip = deck_test_clip(2, 1)
+    clip.sound = .Some(false)
+    assert deck_clip_text(clip) == "2:1,sound=off" && deck_clip(deck_clip_text(clip), false)? == clip
+    assert deck_clip("2:1,sound=on", false)?.sound == .Some(true)
+}
+
+test "reel sound: a reel of 256 clips is taken and one of 257 is refused" {
+    let words: Vec<str> = []
+    for i in 1..=256u32 { words.push("${i}:1") }
+    assert rsc_edit("create Season ${std.text.join(words, " ")}") is .Some(.Create { clips, .. }) && clips.len() == 256
+    words.push("257:1")
+    assert rsc_edit("create Season ${std.text.join(words, " ")}").is_none()
+}
+
+test "reel sound: agents read the choice, set it and switch one clip" {
+    let plan = agent_replay_plan("reels.setSound", rt_args("{\"reel\":\"3\",\"fingerprint\":\"5\",\"sound\":\"2\"}"), "q1")?
+    assert plan is .Change(.Reel { operation: .Sound { edit } }) && edit.reel == 3 && edit.fingerprint == 5 && edit.sound == .Input { input: rt_in(2) }
+    for bad in ["{\"reel\":\"3\",\"fingerprint\":\"5\"}", "{\"reel\":\"3\",\"fingerprint\":\"5\",\"sound\":\"0\"}", "{\"reel\":\"3\",\"sound\":\"off\"}"] {
+        assert rt_refusal("reels.setSound", bad) == "invalid_argument"
+    }
+    let status = rt_reels(.Some("q1"))
+    let ask = "{\"reel\":\"9007199254740993\"}"
+    assert rt_args(rt_reply("reels.get", ask, .ReelStatus(status.clone()))).get("sound")? == std.json.Value.Str { value: "angle" }
+    status.reels[0].spec.sound = .Some(.Input { input: rt_in(2) })
+    status.reels[0].spec.clips[1].sound = .Some(false)
+    let got = rt_args(rt_reply("reels.get", ask, .ReelStatus(status)))
+    assert got.get("sound")? == std.json.Value.Str { value: "2" }
+    assert got.get("clips")?.at(0)?.get_view("sound").is_none() && got.get("clips")?.at(1)?.get("sound")? == std.json.Value.Bool { value: false }
+    // What was read can be written back.
+    let set = agent_replay_plan("reels.set", rt_args("{\"reel\":\"3\",\"fingerprint\":\"5\",\"name\":\"R\",\"clips\":[{\"event\":\"4\",\"angle\":\"2\",\"sound\":false},{\"event\":\"4\",\"angle\":\"2\"}]}"), "q1")?
+    assert set is .Change(.Reel { operation: .Edit { edit } }) && edit.clips[0].sound == .Some(false) && edit.clips[1].sound.is_none()
+}

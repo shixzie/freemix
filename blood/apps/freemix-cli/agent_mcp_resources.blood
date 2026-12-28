@@ -282,6 +282,7 @@ priv const MCP_REPLAY_REASONS: [(str, str); 36] = [
     ("reel_changed", "The reel changed since it was read. Read it again."),
     ("reel_exists", "The reel ID is used. Read reels.list for a free one."),
     ("reel_invalid / trims_leave_nothing / dissolve_too_long / clip_place / last_clip", "The clips do not make a reel; the message says which rule."),
+    ("sound_missing", "An event has no sound of the input that the reel takes it from. Turn that clip's sound off, or choose another with reels.setSound."),
     ("name_taken", "The name is used. Choose another."),
     ("no_match", "No event matches the filter."),
     ("nothing_to_undo / nothing_to_redo", "There is no such change."),
