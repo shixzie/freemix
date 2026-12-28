@@ -532,6 +532,7 @@ priv fn remote_deck_help() -> str {
     out.push("  R reel build <NAME> bin=<BIN> playlist    preserve event order, main angles and speeds\n")
     out.push("  R reel music <REEL> off | </music/FILE> [level=0-100] [duck=0-100] [in-ms=N] [out-ms=N] [fade-in-ms=N] [fade-out-ms=N] [repeat]\n")
     out.push("  R reel sound <REEL> angle | off | <INPUT>    whose sound the clips play: each angle's, none, or one input's\n")
+    out.push("                                               counts in exports only; under slow motion it is slowed or muted with the clip\n")
     out.push("  R reel undo | redo                Take back the last change of reels, tags, marks, bins or event names, or a deletion.\n")
     out.push("  R reel export <REEL> </exports/FILE.mp4|.mkv> [--job N] [--wait [--seconds N]]\n")
     out.push("  R reel cancel <JOB> [--wait [--seconds N]] | forget <JOB>\n")

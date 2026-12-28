@@ -43,6 +43,17 @@ priv fn hb_header(s: HbState, data: HbData) -> freemix.ui.GuideText {
         en.push("   ·   Backing track, view only")
         es.push("   ·   Pista de fondo, solo lectura")
     }
+    match draft.base.sound {
+        .Some(.Input { input }) => {
+            en.push("   ·   Sound of input ${input.value}")
+            es.push("   ·   Audio de la entrada ${input.value}")
+        }
+        .Some(.Off) => {
+            en.push("   ·   Reel sound off")
+            es.push("   ·   Resumen sin audio")
+        }
+        _ => {}
+    }
     freemix.ui.guide_text(en, es)
 }
 

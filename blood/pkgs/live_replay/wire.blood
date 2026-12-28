@@ -30,6 +30,8 @@ priv const MAX_EXPORT_NAME: u64 = 200
 /// `freemix.protocol.MAX_LINE_BYTES` with everything else in it.
 priv const LISTS_BUDGET: u64 = 20_000
 priv const REELS_BUDGET: u64 = 53_000
+/// No clip of a reel takes less JSON. So a long reel that cannot fit is passed over before it is made and encoded.
+priv const REEL_CLIP_LEAST: u64 = 100
 /// Reels and exports together. Reels come first, because a client edits those that it sees;
 /// the oldest finished exports are left out when both are at their largest.
 priv const REEL_STATUS_BUDGET: u64 = 63_000
@@ -598,6 +600,11 @@ pub fn reel_status(
     let reels: Vec<freemix.protocol.ReelStatus> = []
     let used: u64 = 0
     for reel in library.reels {
+        if used + reel.timeline.clips.len() * REEL_CLIP_LEAST > REELS_BUDGET && used > 0 {
+            if page is .None { continue }
+            next = .Some(last)
+            break
+        }
         let .Some(spec) = reel_spec(r, reel) else { continue }
         let status = freemix.protocol.ReelStatus { id: reel.id.value, spec, total_frames: .None, error: .None, bins: bin_ids(reel.folders) }
         match (try freemix.replay.ReelTimeline.compile(reel.timeline, events)) {

@@ -3037,6 +3037,10 @@ msgctxt "cli.226d3be377fb"
 msgid "whose sound the clips play: each angle's, none, or one input's"
 msgstr "صوت مَن يُسمَع في المقاطع: صوت كل زاوية، أو لا صوت، أو صوت مدخل واحد"
 
+msgctxt "cli.fddc5004079c"
+msgid "counts in exports only; under slow motion it is slowed or muted with the clip"
+msgstr "يسري في التصدير فقط؛ وفي الحركة البطيئة يُبطَّأ الصوت أو يُكتم مع المقطع"
+
 msgctxt "cli.648765717254"
 msgid "CLIP is EVENT:ANGLE[,speed=25|50|75|100][,trim-in=F][,trim-out=F][,dissolve=F][,reverse][,sound=on|off][,id=N], in frames."
 msgstr "‏CLIP هو EVENT:ANGLE[,speed=25|50|75|100][,trim-in=F][,trim-out=F][,dissolve=F][,reverse][,sound=on|off][,id=N] بالإطارات."

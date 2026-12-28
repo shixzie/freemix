@@ -44,3 +44,11 @@ test "reel sound: agents read the choice, set it and switch one clip" {
     let set = agent_replay_plan("reels.set", rt_args("{\"reel\":\"3\",\"fingerprint\":\"5\",\"name\":\"R\",\"clips\":[{\"event\":\"4\",\"angle\":\"2\",\"sound\":false},{\"event\":\"4\",\"angle\":\"2\"}]}"), "q1")?
     assert set is .Change(.Reel { operation: .Edit { edit } }) && edit.clips[0].sound == .Some(false) && edit.clips[1].sound.is_none()
 }
+
+test "reel sound: the help says where the choice counts, and a wrong switch is told in Spanish" {
+    provide { freemix.catalog.Catalogs.BuiltIn } {
+        let help = remote_deck_help()
+        assert help.contains("counts in exports only") && cli_translate(help, "es").contains("solo cuenta en las exportaciones")
+        assert cli_translate("error: sound is on or off", "es").contains("on u off")
+    }
+}

@@ -33,3 +33,17 @@ test "reel sound: a save turns a silent clip on again only by saying so" {
     let .Edit { edit: plain } = hb_reel_edit(hbt_spec(), hbt_spec()) else { assert false; return }
     assert plain.clips == hbt_spec().clips
 }
+
+test "reel sound: the header of the highlights page says whose sound the whole reel has" {
+    for (sound, en, es) in [
+        (Option<freemix.protocol.ReelSound>.Some(.Input { input: input_wire(7) }), "Sound of input 7", "Audio de la entrada 7"), (.Some(.Off), "Reel sound off", "Resumen sin audio")
+    ] {
+        let spec = hbt_spec()
+        spec.sound = sound
+        let data = hbt_data(.Graphics, spec)
+        let head = hb_header(hbt_state(data), data)
+        assert head.en.contains(en) && head.es.contains(es) && head.en.contains("Saved")
+    }
+    let data = hbt_data(.Graphics, hbt_spec())
+    assert !hb_header(hbt_state(data), data).en.contains("ound")
+}

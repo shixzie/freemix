@@ -516,6 +516,8 @@ priv fn cli_help_phrases() -> Vec<(str, str)> {
             "Deshace el último cambio de bobinas, etiquetas, marcas, grupos o nombres de eventos, o un borrado."),
         ("whose sound the clips play: each angle's, none, or one input's",
             "de quién es el audio de los clips: de cada ángulo, de nadie o de una entrada"),
+        ("counts in exports only; under slow motion it is slowed or muted with the clip",
+            "solo cuenta en las exportaciones; a cámara lenta se ralentiza o se silencia con el clip"),
         ("CLIP is EVENT:ANGLE[,speed=25|50|75|100][,trim-in=F][,trim-out=F][,dissolve=F][,reverse][,sound=on|off][,id=N], in frames.",
             "CLIP es EVENT:ANGLE[,speed=25|50|75|100][,trim-in=F][,trim-out=F][,dissolve=F][,reverse][,sound=on|off][,id=N], en fotogramas."),
         ("capture-recorded makes an event from the ISO files of a recording session, also while they",

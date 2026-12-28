@@ -204,3 +204,24 @@ test "reel sound: two clients that both found the same free ID make one reel, an
         }
     }
 }
+
+test "reel sound: reels too long for the status are passed over, and what a clip takes is never less than was counted" {
+    let least = freemix.protocol.ReelClip { event: 1, angle: wid(1), trim_in_frames: 0, trim_out_frames: 0, speed_percent: 25, reverse: true, dissolve_frames: 0 }
+    assert std.json.encode<freemix.protocol.ReelClip>(least).len() >= REEL_CLIP_LEAST
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            rs_reel(mut w)?
+            let clips: Vec<freemix.protocol.ReelClip> = []
+            for i in 0..freemix.protocol.MAX_REEL_CLIPS { clips.push(wire_clip(1, 1 + i % 2, 100, 0)) }
+            for id in 11..=17u64 { assert tell_reel(mut w, "/t", .Set { spec: wire_spec(id, clips) }) == ci_reel(id) }
+            let s = reel_status(wiring("/t"), server_id(), 8, .None)
+            let _ = freemix.protocol.encode_server_line(.ReelStatus(s.clone()))?
+            // The short one is still listed, and the newest ID with it.
+            let ids = s.reels.map { r => r.id }
+            assert ids.contains(5) && ids.len() < 8 && ids.len() > 1
+            assert s.library is .Some(l) && l.reels == 8 && l.newest == 17
+        }
+    }
+}
