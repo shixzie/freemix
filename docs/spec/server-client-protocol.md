@@ -5562,6 +5562,13 @@ implementation). Each part adds its sentence here when it lands.
   input ID in decimal at capture time (the requested ID for an input
   still), alongside `X-FreeMix-Frame` and `X-FreeMix-Revision`. A
   transition can swap inputs without advancing the revision.
+- HTTP `/api/status` carries `top_input`, the highest input ID that the show
+  ever used, also of an input that was removed or whose creation was undone. A
+  new input takes a higher one, since the show refuses a used ID; 0 comes from
+  a daemon that does not say. An input in `/api/status` and `/api/inputs`
+  carries `look` and `shows` only when it is a virtual one: `look` is its whole
+  look in the form that `InputCommand` `Look` takes, and `shows` is the ID of
+  the input whose source it shows in the end.
 
 - `StillRequest { request_id, name, input?, retry_key? }` asks for a lossless
   PNG of Program, or of `input`, in the folder that the daemon was granted;
