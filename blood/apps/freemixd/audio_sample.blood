@@ -7,8 +7,11 @@ namespace freemixd_main
 // - Inputs: ONE channel per open strip, after fader, pan, mute and solo in
 //   place. Its peak is the louder side of this block. Its RMS covers both
 //   sides with the mixer's own release, and is held to the peak.
-// - Monitor: left and right of the local headphones when they are granted,
-//   otherwise of the project's monitor bus, which then reaches no device.
+// - Monitor: left and right as the local headphones play them, after their
+//   true-peak ceiling or, without one, the cut at full scale. So it shows a clip
+//   only where the listener hears one. (Master has no single ceiling: each
+//   recording and stream has its own behind it.) While the device does not play,
+//   and without headphones, it is the bus, which then reaches no device.
 
 /// The most strips the mixer renders.
 priv const MAX_METERED_STRIPS: u64 = 64
@@ -24,6 +27,17 @@ priv fn meter_millionths(level: f32) -> u32 {
 priv fn meter_channel(peak: f32, rms: f32) -> freemix.protocol.AudioMeterChannel {
     let top = meter_millionths(peak)
     freemix.protocol.AudioMeterChannel { peak_millionths: top, rms_millionths: std.num.min<u32>(meter_millionths(rms), top) }
+}
+
+/// One channel of a block that has at least one frame.
+priv fn meter_plane(block: [f32]) -> freemix.protocol.AudioMeterChannel {
+    let peak: f32 = 0.0
+    let power: f64 = 0.0
+    for v in block {
+        peak = std.num.max<f32>(peak, std.f32.abs(v))
+        power += v.to_f64() * v.to_f64()
+    }
+    meter_channel(peak, std.f64.sqrt(power / block.len().to_f64()).to_f32())
 }
 
 /// Both sides of an interleaved stereo block; none without samples.
@@ -56,7 +70,7 @@ priv fn meter_monitor(live: MediaState, mixer: freemix.live_audio.LiveAudio, sho
     if live.headphone_output is .Some(out) && !live.listeners.is_empty() {
         return freemix.protocol.AudioMonitorMeters {
             solo: live.listeners[0].cueing(), output: meter_output(out, live.headphone_allowed),
-            channels: meter_sides(live.listeners[0].block()),
+            channels: if live.headphone_allowed && !out.heard.is_empty() { out.heard.clone() } else { meter_sides(live.listeners[0].block()) },
         }
     }
     freemix.protocol.AudioMonitorMeters { solo: mixer.monitor_soloed(show), output: .Off, channels: meter_sides(mixer.monitor()) }

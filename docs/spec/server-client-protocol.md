@@ -1764,7 +1764,8 @@ local audio output device at its own level and mute, independent of Program.
 - `payload=audio_monitor_level` (`gain_millidb` -96000..=24000, `muted`
   `0|1`) moves the headphone feed's level. It is a live audio operation:
   never recorded, never undone, never padlock-guarded. It changes neither
-  Program, recordings, streams, nor the monitor meters.
+  Program, recordings nor streams. The `monitor` meters follow it while the
+  server has a headphone device.
 - Both are announced by `event=audio_mixer_changed` with
   `operation=audio_monitor_device|audio_monitor_level` and the same fields.
 - The snapshot adds `audio_monitor=<device>~<gain_millidb>~<muted>` after
@@ -5770,6 +5771,21 @@ implementation). Each part adds its sentence here when it lands.
   same word for `source`. The daemon reads the file again at growing intervals.
   `script_module_damaged` is left for a file that was read and is not the
   module.
+- `Ceiling` has two more kinds of output, `Headphones` and `Patch` (words
+  `headphones` and `patch`): the sound devices of the headphone bus and of the
+  output patch (AU-005). Neither takes a number. The four kinds before them and
+  their numbers are unchanged. A new show holds both to -1 dBTP; a project
+  without a row for them cuts what is over full scale, as before. The sound to
+  both devices is 73 samples later than in 2.200, with a ceiling or without, and
+  `in_flight_frames` of the media status counts them.
+- `monitor` of `audio_meters` is the sound that the headphones play: after their
+  ceiling or, without one, after the cut at full scale. A mix 6 dB over full
+  scale under a ceiling of -1 dBTP reads about -1 dB. Master and the inputs are
+  metered before every ceiling, because each recording and stream has its own.
+  While the headphones do not play, and without them, `monitor` is the level of
+  the bus, which can exceed unity.
+  Studio says CLIP from -0.1 dBFS on. Under a ceiling of exactly 0 dBTP the
+  sound is held at -0.1 dBTP, so Studio can say CLIP although nothing is cut.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

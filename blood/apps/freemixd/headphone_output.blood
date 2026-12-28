@@ -6,7 +6,7 @@ namespace freemixd_main
 // output patch; what follows about the opening is macOS only, since pacat takes
 // a sink by name and refuses a missing one.
 //
-//   mixer tick -> push -> drift-corrected queue -> pump -> pipe -> device
+//   mixer tick -> push -> true-peak ceiling -> drift-corrected queue -> pump -> pipe -> device
 //
 // The device is opened with silence. Sound follows only once the child has
 // logged that it bound the granted UID, so another device never hears it.
@@ -93,6 +93,13 @@ priv struct HeadphoneOutput {
     /// same frames, so they correct alike.
     queues: Vec<freemix.audio.SourceSyncState>
     blocks: Vec<Vec<f32>>
+    /// The project's true-peak ceiling in thousandths of a dBTP, see `limit_output`. It runs without one
+    /// too, so that the delay stays when one is set on air.
+    ceiling: Option<i64> = .None
+    limiter: freemix.true_peak.OutputPairs
+    /// Left and right of the last block as the device gets it, after the limiter and the cut. Empty while nothing
+    /// is played, and always for numbered channels.
+    heard: Vec<freemix.protocol.AudioMeterChannel> = []
     /// The PulseAudio sink. None is CoreAudio.
     sink: Option<str> = .None
     /// To the left and right of the sink, not to numbered channels.
@@ -142,8 +149,8 @@ pub struct HeadphoneOutputStatus {
     fault: Option<str> = .None
     retries: u64 = 0
     buffered_frames: u64 = 0
-    /// Already mixed and pulled, still on the way to the device. For a
-    /// sink count the unsent suffix plus the player's measurement (the
+    /// Already mixed, and in the limiter or pulled and still on the way to the
+    /// device. For a sink count the unsent suffix plus the player's measurement (the
     /// pipe size is our only estimate with pacat).
     in_flight_frames: u64 = 0
     /// How freemix-desktop's sound thread runs: realtime, realtime_kit, high or normal.
@@ -188,7 +195,8 @@ priv fn make_output(device: str, program: HelperProgram, rate: freemix.types.Fra
     let config = output_queue(rate)?
     let blocks: Vec<Vec<f32>> = []
     for _ in 0..channels { blocks.push(Vec.filled(OUTPUT_MOST, 0.0f32)) }
-    HeadphoneOutput { device: device.clone(), program: program.clone(), rate, config, channels, queues: output_sides(config, channels)?, blocks: move blocks }
+    HeadphoneOutput { device: device.clone(), program: program.clone(), rate, config, channels, queues: output_sides(config, channels)?, blocks: move blocks,
+        limiter: freemix.true_peak.OutputPairs.new(.None, channels) }
 }
 
 priv fn make_headphones(device: str, program: HelperProgram, rate: freemix.types.FrameRate) -> HeadphoneOutput fails { MediaError } {
@@ -217,14 +225,25 @@ priv fn headphones_granted(o: HeadphoneOutput, project: freemix.model.Project) -
     if project.audio_monitor_output.device is .Some(saved) { saved == o.device } else { true }
 }
 
+/// The ceiling of the show, before every block. While it plays it glides there; `begin_playing` starts with it.
+priv fn limit_output(mut o: HeadphoneOutput, millidb: Option<i64>) {
+    if o.ceiling == millidb { return }
+    o.ceiling = millidb
+    o.limiter.set_ceiling(ceiling_level(millidb))
+}
+
 /// Queue one finished headphone block. Never waits and never grows. A block
 /// that cannot be played now is dropped, so a recovered device starts live.
 priv fn push_headphones(mut o: HeadphoneOutput, block: [f32]) {
     let n = block.len() / o.channels
+    o.heard.clear()
     if o.stage != .Playing || block.len() % o.channels != 0 || n == 0 || n > OUTPUT_MOST { return }
     o.given += 1
+    o.limiter.process(block, mut o.blocks)
     for c in 0..o.channels {
-        for f in 0..n { o.blocks[c][f] = ear_sample(block[o.channels * f + c]) }
+        // Without a ceiling the limiter lets everything pass.
+        for f in 0..n { o.blocks[c][f] = ear_sample(o.blocks[c][f]) }
+        if o.stereo { o.heard.push(meter_plane(o.blocks[c][0..n])) }
         let _ = o.queues[c].push_block(o.blocks[c][0..n])
     }
 }
@@ -247,11 +266,12 @@ priv fn output_holes(o: HeadphoneOutput) -> OutputHoles {
         gaps: o.past.gaps + (if o.stage == .Playing { o.log.gaps.saturating_sub(o.gaps_from) } else { 0u64 }) }
 }
 
-/// The child plays from now on. New queues, so that it starts live; the counts go on.
+/// The child plays from now on. New queues and a new limiter, so that it starts live; the counts go on.
 priv fn begin_playing(mut o: HeadphoneOutput, now: u64) fails { OutputFault } {
     let next = output_sides(o.config, o.channels) catch { _ => fail OutputFault.Protocol }
     o.past = output_holes(o)
     o.queues = move next
+    o.limiter = freemix.true_peak.OutputPairs.new(ceiling_level(o.ceiling), o.channels)
     o.gaps_from = o.log.gaps
     o.short_ms = .None
     o.stage = .Playing
@@ -437,6 +457,7 @@ priv fn describe_headphones(o: HeadphoneOutput) -> HeadphoneOutputStatus {
         let pending = (o.pending.len() - o.sent + stride - 1) / stride
         status.in_flight_frames = pending + (o.log.latency ?? SINK_PIPE)
     } else { status.in_flight_frames = o.generated - o.packets * OUTPUT_PACKET }
+    status.in_flight_frames += freemix.true_peak.OUTPUT_LIMITER_DELAY
     status.priority = o.log.priority.clone()
     status.correction_ppm = o.queues[0].correction_ppm()
     status
