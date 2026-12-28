@@ -327,16 +327,6 @@ show holds no such T-bar any more. The statistics count the button
 presses and the pulls that came to nothing because they had waited too
 long (`surface.dropped_presses`, `surface.dropped_pulls`).
 
-A shortcut that is pressed within the last picture before an automatic
-cue step, from a key, a lighting desk or OSC, comes after that step. It is
-carried out if it does the same whatever the step did: mute a named input,
-start or stop a named stream, put a named input on Preview, stop a cue
-list. A cut, a take or a fade is refused if the step changed Preview; a GO,
-Back, Skip or Reset also if the step moved that list; and a script, the
-next clip, a step up or down and an overlay channel's Off always. The
-statistics count such presses (`show.refused_presses`) and say for a minute
-what was not carried out and whose press it was (`show.press_notice`).
-
 Unplugging the fader in the middle leaves the transition held, and every
 Cut and Fade of that mix is refused until it is ended. Plug the fader in
 again, move it past the place where the T-bar stands and on to an end, or
@@ -665,6 +655,12 @@ MCP client entry (the token comes from the client's environment, never from a to
   `freemix-cli remote HOST:PORT shortcut add 1 Dark do preview:4 overlay-off:2 to-black:25` (`from-black:25` comes back).
   An input that is on Preview already may be selected again. While a fade runs nothing can be selected: put
   a wait a few frames longer than the fade first. A cue that another cue fires does not see the Preview which that cue selected.
+  A shortcut that is pressed within the last picture before an automatic cue step, from a key, a lighting desk or OSC,
+  comes after that step. It is carried out if it does the same whatever the step did: mute a named input, start or stop
+  a named stream, put a named input on Preview, stop a cue list. A cut, a take or a fade is refused if the step changed
+  Preview; a GO, Back, Skip or Reset also if the step moved that list; and a script, the next clip, a step up or down
+  and an overlay channel's Off always. The statistics count such presses (`show.refused_presses`) and say for a minute
+  what was not carried out and whose press it was (`show.press_notice`).
 - **`mixer.meters`** listens to the show's meters for 50 to 3,000 ms and gives peak and RMS levels of each strip.
 - **MCP has two tools.** `execute` runs a program. Its description has the rules, one line per namespace and the
   signatures of a few methods, 12 KiB at most. `search` finds the other methods, inside a program too, and answers
