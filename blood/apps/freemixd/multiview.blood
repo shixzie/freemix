@@ -135,17 +135,11 @@ priv fn answer_walls(mut live: MediaState, show: freemix.engine.ShowState, proje
     for ask in asks {
         let pixels: Option<freemix.server.MultiviewPixels> = .None
         if wall_exists(project, ask.request) {
-            let tried = false
-            for row in fresh {
-                if !same_wall(row.request, ask.request) { continue }
-                tried = true
-                match row.qoi {
-                    .Some(qoi) => { pixels = .Some(freemix.server.MultiviewPixels { frame: row.frame, qoi: qoi.clone() }) },
-                    .None => {},
-                }
-            }
-            if !tried { pixels = wall_kept(live, ask.request, show.current_frame, revision) }
-            if !tried && pixels.is_none() {
+            let drawn = drawn_at(fresh, ask.request)
+            if drawn is .Some(at) {
+                if fresh[at].qoi is .Some(qoi) { pixels = .Some(freemix.server.MultiviewPixels { frame: fresh[at].frame, qoi: qoi.clone() }) }
+            } else { pixels = wall_kept(live, ask.request, show.current_frame, revision) }
+            if drawn.is_none() && pixels.is_none() {
                 if fresh.len() >= most {
                     live.wall_asks.push(WallAsk { caller: ask.caller, request: ask.request.clone() })
                     continue
@@ -166,6 +160,12 @@ priv struct WallDrawn {
     frame: u64
     /// None: it could not be drawn, and is not tried again on this tick.
     qoi: Option<Vec<u8>>
+}
+
+/// Where this tick's drawing of the wall that is asked for stands, if there was one.
+priv fn drawn_at(fresh: Vec<WallDrawn>, request: freemix.protocol.MultiviewFrameRequest) -> Option<u64> {
+    for i in 0..fresh.len() { if same_wall(fresh[i].request, request) { return .Some(i) } }
+    .None
 }
 
 priv fn same_wall(a: freemix.protocol.MultiviewFrameRequest, b: freemix.protocol.MultiviewFrameRequest) -> bool {
