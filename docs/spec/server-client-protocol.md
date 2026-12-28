@@ -1496,13 +1496,6 @@ Protocol 2.48 completes Fade to Black and the T-bar (SW-004).
   `realized_manual_duration_frames`, or `manual_duration_frames` for a
   Stinger. Moving the T-bar back reverses the mix exactly; commit and
   cancel complete at the next frame boundary.
-- A Stinger row of a snapshot or a status sample can have `clip`, only while a
-  preloaded slot is not ready: `Loading` with `frames` read so far and `of`,
-  about how many the file has (0 if that is not known), or `Refused` with
-  `fault`: `Capacity`, `TooLarge`, `NotFound`, `Denied`, `Unsupported`,
-  `Empty`, `Damaged`, `Changed`, `Failed`, or `Offline` with the `reason` of
-  the input's availability. `readiness` stays `Missing` meanwhile, because the
-  fallback for missing media applies. Durable events never carry `clip`.
 - Durability: the project gains `fade_to_black_output_durations` (a list of
   `{"output", "duration_frames"}`) and `fade_to_black_curve`, and a
   persisted manual transition carries `clip_frames` (0 for a mix) (schema
@@ -5502,6 +5495,13 @@ implementation). Each part adds its sentence here when it lands.
   (advanced between samples and still accepting work) and
   `encoder.hardware_draining` (stopping), with `encoder.hardware_limit`
   unavailable when the device session limit cannot be measured.
+- A Stinger row of a snapshot or a status sample can have `clip`, only while a
+  preloaded slot is not ready: `Loading` with `frames` read so far and `of`,
+  about how many the file has (0 if that is not known), or `Refused` with
+  `fault`: `Capacity`, `TooLarge`, `NotFound`, `Denied`, `Unsupported`,
+  `Empty`, `Damaged`, `Changed`, `Failed`, or `Offline` with the `reason` of
+  the input's availability. `readiness` stays `Missing` meanwhile, because the
+  fallback for missing media applies. Durable events never carry `clip`.
 - On a running local `pipewire/NAME` video bridge the optional daemon
   report field `device_ports[].device.transport` is `pipewire_shm` for a
   negotiated PipeWire shared memory connection. A `syphon/NAME` bridge
