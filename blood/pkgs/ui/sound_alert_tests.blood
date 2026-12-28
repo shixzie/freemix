@@ -1,8 +1,8 @@
 namespace freemix.ui
 
-priv fn sat_data(more: u64) -> StationData {
+priv fn sat_data(more: u64, value: i64 = freemix.protocol.SOUND_STOPPED_SLOW_SHOW) -> StationData {
     let alerts: Vec<freemix.protocol.HealthAlert> = [freemix.protocol.HealthAlert { rule: .SoundStopped, severity: .Critical, since_ms: 1,
-        value_milli: .Some(freemix.protocol.SOUND_STOPPED_SLOW_SHOW), acknowledged_until_ms: .None }]
+        value_milli: .Some(value), acknowledged_until_ms: .None }]
     for i in 0..more {
         alerts.push(freemix.protocol.HealthAlert { rule: freemix.protocol.HealthAlertRule.all()[i], severity: .Warning, since_ms: 1, value_milli: .None, acknowledged_until_ms: .None })
     }
@@ -14,16 +14,12 @@ test "sound alert: Studio says under the alert that the show's frame rate is too
     let lines = station_alert_lines(sat_data(0))
     assert lines.len() == 2 && lines[0].en == "Critical: Sound does not get through" && lines[0].es == "Crítica: El sonido no llega"
     let least = "${freemix.types.MIN_SHOW_FPS}"
-    for text in [lines[1].en, lines[1].es] { assert text.split(least).len() == 3 }
+    assert lines[1].en.split(least).len() == 3 && lines[1].es.split(least).len() == 3
     assert lines[1].en != lines[1].es
     // Two more fit; of three more, one line is left for what has no room.
     assert station_alert_lines(sat_data(2)).len() == STATION_ALERTS
     let full = station_alert_lines(sat_data(3))
     assert full.len() == STATION_ALERTS && full[1].en == lines[1].en && full[3].en == "and 2 more"
     // Any other stage keeps its value and gets no such line.
-    let other = sat_data(0)
-    let .Some(page) = other.alerts else { return assert false }
-    page.health.alerts[0].value_milli = .Some(freemix.protocol.SOUND_STOPPED_STAGE)
-    other.alerts = .Some(page)
-    assert station_alert_lines(other).len() == 1
+    assert station_alert_lines(sat_data(0, freemix.protocol.SOUND_STOPPED_STAGE)).len() == 1
 }

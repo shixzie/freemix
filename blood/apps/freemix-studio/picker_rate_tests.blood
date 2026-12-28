@@ -6,7 +6,8 @@ test "picker rate: a show below twelve frames a second is refused where it is ma
         d.state.form.video = text.clone()
         assert pick_press(mut d, .New).is_empty() && d.order.is_none()
         let .Some(note) = d.state.note else { return assert false }
-        for said in [note.en, note.es] { assert said.contains("${freemix.types.MIN_SHOW_FPS}") && said.contains("${freemix.types.MAX_SHOW_FPS}") }
+        assert note.en.contains("${freemix.types.MIN_SHOW_FPS}") && note.en.contains("${freemix.types.MAX_SHOW_FPS}")
+        assert note.es.contains("${freemix.types.MIN_SHOW_FPS}") && note.es.contains("${freemix.types.MAX_SHOW_FPS}")
     }
     assert pc_error("project new /s/a.freemix --name Slow --video 1080x1920@10/1").contains("12 to 240 frames per second")
 }
