@@ -13,6 +13,54 @@ priv struct LightingTap {
     next_ms: u64 = 0
     wanted: bool = false
     latest: Option<LightingImage> = .None
+    /// A lighting desk hears of the commands that set faders: with what those it `watched` have then.
+    listening: bool = false
+    watched: Vec<freemix.automation.SurfaceFader> = []
+    landed: Vec<LightingLanding> = []
+}
+
+/// A command that may set faders and that the show has accepted. `own`: of the lighting desk itself.
+pub struct LightingLanding {
+    key: str
+    own: bool
+    /// The one fader or mute that it sets, and to what. None: any of them, as an undo or a shortcut may.
+    control: Option<(bool, freemix.automation.SurfaceFader)>
+    value: Option<i32>
+    watched: Vec<freemix.automation.SurfaceFader>
+    levels: Vec<freemix.automation.SurfaceLevel>
+}
+
+/// More than the authority lets wait, with those that have just ended.
+priv const LIGHTING_COMMANDS: u64 = 256
+
+/// What the desk's queue has to know of a command that the show has accepted. Nothing without a lighting desk.
+priv fn tell_lighting(media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext,
+    cmd: freemix.protocol.CommandMessage) {
+    let touch = faders_touched(cmd.payload)
+    if touch is .Nothing { return }
+    let show = freemix.engine.authority_show_view(core.engine)
+    media.with { mut live =>
+        if !live.lighting.listening { return }
+        let levels: Vec<freemix.automation.SurfaceLevel> = []
+        for fader in live.lighting.watched { if surface_level(show, fader) is .Some(level) { levels.push(level) } }
+        let row = LightingLanding { key: caller.scoped_key(cmd.idempotency_key), own: from_lighting(caller, cmd), control: .None, value: .None,
+            watched: live.lighting.watched.clone(), levels: move levels }
+        if touch is .One { mute, fader, value } {
+            row.control = .Some((mute, fader))
+            row.value = .Some(value)
+        }
+        if live.lighting.landed.len() >= LIGHTING_COMMANDS { let _ = live.lighting.landed.try_remove(0) }
+        live.lighting.landed.push(move row)
+    }
+}
+
+/// A command that may set faders gets its place among the desk's levels as it comes in.
+priv fn note_arrival(state: std.sync.Mutex<freemix.control.ControlCore>, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+    needs { LightingQueue } {
+    if faders_touched(cmd.payload) is .Nothing || from_lighting(caller, cmd) { return }
+    let key = caller.scoped_key(cmd.idempotency_key)
+    let done = state.with { core => core.receipt_exists(key) }
+    LightingQueue.arrived(key, done)
 }
 
 /// When the picture after one taken at `now_ms` is due. Each time counts from the one before it and not from the frame
@@ -80,8 +128,15 @@ pub shareable service LightingQueue default LightingQueue.Off {
     fn exchange(now_ms: u64, revision: u64, move image: Option<LightingImage>, held: bool) -> Option<LightingPending>
     /// The faders of the levels that wait, none if there are none.
     fn looks(revision: u64) -> Option<LightingLook>
-    /// What the show has for the faders `asked`. A level goes when somebody else has set the same since it came.
-    fn seen(revision: u64, asked: [freemix.automation.SurfaceFader], levels: [freemix.automation.SurfaceLevel])
+    /// What the show has for the faders `asked`. With `held` a command that may set them is still to be heard of.
+    /// Else a level goes when its control was changed by the show itself, as by a trigger.
+    fn seen(revision: u64, asked: [freemix.automation.SurfaceFader], levels: [freemix.automation.SurfaceLevel], held: bool)
+    /// A command that may set faders came in. Levels and commands are counted together, in the order they reach the
+    /// daemon. `done`: the show has answered it before.
+    fn arrived(key: str, done: bool)
+    /// The show has accepted these. Whatever was sent after a level counts more than it, and what was sent before it less,
+    /// however late the disk lets it through.
+    fn landed(rows: [LightingLanding])
     /// The new revision, or none when the show refused the order for good.
     fn answer(expected: u64, accepted: Option<u64>)
     /// The show refused the last level for good. The operator hears of a control once, until it works again.
@@ -100,7 +155,9 @@ pub shareable service LightingQueue default LightingQueue.Off {
 pub layer LightingQueue.Off: LightingQueue {
     fn exchange(now_ms: u64, revision: u64, move _image: Option<LightingImage>, held: bool) -> Option<LightingPending> { .None }
     fn looks(revision: u64) -> Option<LightingLook> { .None }
-    fn seen(revision: u64, asked: [freemix.automation.SurfaceFader], levels: [freemix.automation.SurfaceLevel]) {}
+    fn seen(revision: u64, asked: [freemix.automation.SurfaceFader], levels: [freemix.automation.SurfaceLevel], held: bool) {}
+    fn arrived(key: str, done: bool) {}
+    fn landed(rows: [LightingLanding]) {}
     fn answer(expected: u64, accepted: Option<u64>) {}
     fn refuse(why: str) {}
     fn again(from_ms: u64) {}
@@ -116,18 +173,24 @@ pub layer LightingQueue.Off: LightingQueue {
 priv struct LightingWait {
     order: freemix.automation.SurfaceOrder
     at_ms: u64
+    /// Its place among all that came to the daemon.
+    came: u64 = 0
     /// Its number, once it was sent and nobody could say what became of it.
     serial: Option<u64> = .None
-    /// What the show had on the first turn after it came. The inner none: the show has no such fader.
+    /// What the show had when it was last looked at. The inner none: the show has no such fader.
     before: Option<Option<i32>> = .None
-    /// The value of the same control that was sent before this one and may arrive yet. It is no news.
-    own: Option<i32> = .None
 }
+
+priv struct LightingArrival { key: str, at: u64, done: bool }
 
 priv struct LightingMailbox {
     revision: Option<u64> = .None
     heard: u64 = 0
     serial: u64 = 0
+    /// Counts levels and commands as they come, once the desk is served.
+    count: u64 = 0
+    serving: bool = false
+    arrivals: Vec<LightingArrival> = []
     closed: bool = false
     image: Option<LightingImage> = .None
     /// No level leaves before.
@@ -149,7 +212,7 @@ priv const LIGHTING_RETRY_MS: u64 = 250
 
 priv fn drop_presses(mut pending: Vec<LightingWait>) { pending.retain { w => lighting_level(w.order).is_some() } }
 
-/// As `lighting_shown` says it, once the show has carried the order out.
+/// As `lighting_shown` says it, once the show has carried out the order.
 priv fn lighting_value(order: freemix.automation.SurfaceOrder) -> Option<i32> {
     match order.command {
         .Gain { gain_millidb, .. } => .Some(gain_millidb),
@@ -159,18 +222,15 @@ priv fn lighting_value(order: freemix.automation.SurfaceOrder) -> Option<i32> {
 }
 
 /// A newer value takes the place of the one that waits for the same fader or mute.
-priv fn keep_latest(mut pending: Vec<LightingWait>, order: freemix.automation.SurfaceOrder, now_ms: u64) {
+priv fn keep_latest(mut pending: Vec<LightingWait>, order: freemix.automation.SurfaceOrder, now_ms: u64, came: u64) {
     let level = lighting_level(order)
     for i in 0..pending.len() {
         if lighting_level(pending[i].order) == level {
-            // What the show may still make of the one it replaces, or of the one before that.
-            let old = pending[i]
-            let own = if old.serial.is_some() { lighting_value(old.order) } else { old.own }
-            pending[i] = LightingWait { order, at_ms: now_ms, own }
+            pending[i] = LightingWait { order, at_ms: now_ms, came }
             return
         }
     }
-    pending.push(LightingWait { order, at_ms: now_ms })
+    pending.push(LightingWait { order, at_ms: now_ms, came })
 }
 
 priv fn names_fader(faders: [freemix.automation.SurfaceFader], wanted: freemix.automation.SurfaceFader) -> bool {
@@ -187,19 +247,45 @@ priv fn lighting_shown(levels: [freemix.automation.SurfaceLevel], mute: bool, fa
     .None
 }
 
-/// Whether the level still waits. It goes once the show has something else than before: either it was
-/// carried out after all, or somebody has set the same fader since, and that counts.
-priv fn lighting_compare(mut row: LightingWait, asked: [freemix.automation.SurfaceFader], levels: [freemix.automation.SurfaceLevel]) -> bool {
+/// Whether the level still waits, after a look at the show. Every command has been heard of unless `held`, so
+/// that a change nobody ordered is one of the show itself, and newer.
+priv fn lighting_compare(mut row: LightingWait, asked: [freemix.automation.SurfaceFader], levels: [freemix.automation.SurfaceLevel], held: bool) -> bool {
     let .Some((mute, fader)) = lighting_level(row.order) else { return true }
     if !names_fader(asked, fader) { return true }
     let shown = lighting_shown(levels, mute, fader)
-    if row.before is .Some(before) {
-        if before == shown { return true }
-        if row.own.is_none() || row.own != shown { return false }
-        row.own = .None
-    }
+    if row.before is .Some(before) { return held || before == shown }
     row.before = .Some(shown)
     true
+}
+
+/// Whether the level still waits, after the show accepted a command that reached the daemon as number `at`.
+priv fn lighting_outlives(mut wait: LightingWait, row: LightingLanding, at: u64) -> bool {
+    let .Some((mute, fader)) = lighting_level(wait.order) else { return true }
+    let shown = lighting_shown(row.levels, mute, fader)
+    let watched = names_fader(row.watched, fader)
+    if row.control is .Some((other, target)) {
+        if other != mute || target != fader { return true }
+        // It is this one, which the disk has let through at last.
+        if row.own && wait.serial.is_some() && lighting_value(wait.order) == row.value { return false }
+        if !row.own && at > wait.came { return false }
+    } else {
+        if !watched || wait.before.is_none() { return true }
+        if !row.own && at > wait.came && wait.before != .Some(shown) { return false }
+    }
+    if wait.before.is_some() { wait.before = if watched { .Some(shown) } else { .None } }
+    true
+}
+
+/// The place of a command among all that came, or none if it was heard of before. One that nobody counted is taken
+/// for the newest.
+priv fn arrival_place(mut arrivals: Vec<LightingArrival>, key: str) -> Option<u64> {
+    for i in 0..arrivals.len() {
+        if arrivals[i].key != key { continue }
+        if arrivals[i].done { return .None }
+        arrivals[i].done = true
+        return .Some(arrivals[i].at)
+    }
+    .Some(std.u64.MAX)
 }
 
 pub layer LightingQueue.Live: LightingQueue {
@@ -212,6 +298,7 @@ pub layer LightingQueue.Live: LightingQueue {
             s.pending.retain { w => lighting_level(w.order).is_some() || now_ms.saturating_sub(w.at_ms) <= LIGHTING_GESTURE_MS }
             s.revision = .Some(revision)
             s.heard = now_ms
+            s.serving = true
             s.out = .None
             if image.is_some() { s.image = move image }
             if s.pending.is_empty() { return .None }
@@ -241,17 +328,48 @@ pub layer LightingQueue.Live: LightingQueue {
         }
     }
 
-    fn seen(revision: u64, asked: [freemix.automation.SurfaceFader], levels: [freemix.automation.SurfaceLevel]) {
+    fn seen(revision: u64, asked: [freemix.automation.SurfaceFader], levels: [freemix.automation.SurfaceLevel], held: bool) {
         state.with { mut s =>
             let i: u64 = 0
             while i < s.pending.len() {
                 let row = s.pending[i]
-                if lighting_compare(mut row, asked, levels) {
+                if lighting_compare(mut row, asked, levels, held) {
                     s.pending[i] = row
                     i += 1
                 } else { let _ = s.pending.try_remove(i) }
             }
-            s.looked = .Some(revision)
+            if !held { s.looked = .Some(revision) }
+        }
+    }
+
+    fn arrived(key: str, done: bool) {
+        state.with { mut s =>
+            if s.closed || !s.serving || (s.arrivals.any { row => row.key == key }) { return }
+            s.count += 1
+            if s.arrivals.len() >= LIGHTING_COMMANDS { let _ = s.arrivals.try_remove(0) }
+            s.arrivals.push(LightingArrival { key: key.clone(), at: s.count, done })
+        }
+    }
+
+    fn landed(rows: [LightingLanding]) {
+        state.with { mut s =>
+            for row in rows {
+                let at: u64 = 0
+                if row.own {
+                    if row.control is .Some(level) { s.told.retain { known => known != level } }
+                } else {
+                    let .Some(place) = arrival_place(mut s.arrivals, row.key) else { continue }
+                    at = place
+                }
+                let i: u64 = 0
+                while i < s.pending.len() {
+                    let wait = s.pending[i]
+                    if lighting_outlives(mut wait, row, at) {
+                        s.pending[i] = wait
+                        i += 1
+                    } else { let _ = s.pending.try_remove(i) }
+                }
+            }
         }
     }
 
@@ -293,12 +411,7 @@ pub layer LightingQueue.Live: LightingQueue {
             if level.is_none() { return }
             s.from_ms = from_ms
             // The control may have moved on in the meantime.
-            for i in 0..s.pending.len() {
-                if lighting_level(s.pending[i].order) == level {
-                    s.pending[i].own = lighting_value(row.order)
-                    return
-                }
-            }
+            if (s.pending.any { w => lighting_level(w.order) == level }) { return }
             // Behind the others, so that one the disk refuses holds none of them up.
             s.pending.push(row)
         }
@@ -311,8 +424,9 @@ pub layer LightingQueue.Live: LightingQueue {
             let fresh = s.revision.is_some() && now_ms.saturating_sub(s.heard) <= LIGHTING_GESTURE_MS &&
                 !(s.pending.any { w => lighting_level(w.order).is_none() })
             for order in orders {
-                if lighting_level(order).is_some() { keep_latest(mut s.pending, order, now_ms) }
-                else if fresh { s.pending.push(LightingWait { order, at_ms: now_ms }) }
+                s.count += 1
+                if lighting_level(order).is_some() { keep_latest(mut s.pending, order, now_ms, s.count) }
+                else if fresh { s.pending.push(LightingWait { order, at_ms: now_ms, came: s.count }) }
             }
         }
     }
@@ -362,23 +476,50 @@ priv fn lighting_submit(item: LightingPending, run: u64) -> LightingReply needs 
     }
 }
 
+/// What a command may do to the faders and mutes that a desk can have.
+@derive(Copy)
+priv enum FaderTouch { Nothing, One { mute: bool, fader: freemix.automation.SurfaceFader, value: i32 }, Several }
+
+priv fn touches_gain(fader: freemix.automation.SurfaceFader, gain_millidb: i32) -> FaderTouch { .One { mute: false, fader, value: gain_millidb } }
+priv fn touches_mute(fader: freemix.automation.SurfaceFader, muted: bool) -> FaderTouch { .One { mute: true, fader, value: if muted { 1 } else { 0 } } }
+
+/// Only the mixer's own commands, and what may contain them or take them back, set a fader or a mute. All other edits
+/// of the show pass a waiting desk by.
+priv fn faders_touched(payload: freemix.protocol.CommandPayload) -> FaderTouch {
+    match payload {
+        .Undo { .. } | .Redo { .. } | .Cue { .. } | .RunScript { .. } | .Shortcut { operation: .Invoke { .. } } => .Several,
+        .Mixer { operation } => match operation {
+            .Strip { input, change: .Gain { gain_millidb } } => touches_gain(.Strip(freemix.types.InputId { value: input.value }), gain_millidb),
+            .Strip { input, change: .Mute { muted } } => touches_mute(.Strip(freemix.types.InputId { value: input.value }), muted),
+            .Bus { bus, change: .Gain { gain_millidb } } => touches_gain(.Bus(freemix.types.BusId { value: bus.value }), gain_millidb),
+            .Bus { bus, change: .Mute { muted } } => touches_mute(.Bus(freemix.types.BusId { value: bus.value }), muted),
+            .Master { change: .Gain { gain_millidb } } => touches_gain(.Master, gain_millidb),
+            .Master { change: .Mute { muted } } => touches_mute(.Master, muted),
+            .Aux { aux, change: .Gain { gain_millidb } } => touches_gain(.Aux(aux), gain_millidb),
+            .Aux { aux, change: .Mute { muted } } => touches_mute(.Aux(aux), muted),
+            .Group { group, change: .Gain { gain_millidb } } => touches_gain(.Group(group), gain_millidb),
+            .Group { group, change: .Mute { muted } } => touches_mute(.Group(group), muted),
+            // A new group begins at 0 dB, and one that ends takes its fader along.
+            .Group { change: .Create { .. }, .. } | .Group { change: .Delete, .. } => .Several,
+            _ => .Nothing,
+        },
+        _ => .Nothing,
+    }
+}
+
+priv fn from_lighting(caller: freemix.ingress.CallerContext, command: freemix.protocol.CommandMessage) -> bool {
+    caller.principal_id == SURFACE_PRINCIPAL_ID && command.idempotency_key.starts_with("lighting:")
+}
+
 /// Whether this command, which waits for the disk, may set one of these faders or their mutes. A level sent behind it
 /// could undo what a person has set after it came. The desk's own command counts too: one waits there, and not all 32.
 priv fn may_set_faders(caller: freemix.ingress.CallerContext, command: freemix.protocol.CommandMessage,
     faders: [freemix.automation.SurfaceFader]) -> bool {
-    if caller.principal_id == SURFACE_PRINCIPAL_ID && command.idempotency_key.starts_with("lighting:") { return true }
-    match command.payload {
-        .SelectPreview { .. } | .Cut | .Fade { .. } | .Transition { .. } | .SetFadeToBlack { .. } | .SetOverlay { .. }
-            | .RenameInput { .. } | .Title { .. } | .OverlayDesk { .. } | .MultiviewSet { .. } => false,
-        .Mixer { operation } => match operation {
-            .Strip { input, .. } => names_fader(faders, .Strip(freemix.types.InputId { value: input.value })),
-            .Bus { bus, .. } => names_fader(faders, .Bus(freemix.types.BusId { value: bus.value })),
-            .Master { .. } => names_fader(faders, .Master),
-            .Aux { aux, .. } => names_fader(faders, .Aux(aux)),
-            .Group { group, .. } => names_fader(faders, .Group(group)),
-            _ => false,
-        },
-        _ => true,
+    if from_lighting(caller, command) { return true }
+    match faders_touched(command.payload) {
+        .Nothing => false,
+        .One { fader, .. } => names_fader(faders, fader),
+        .Several => true,
     }
 }
 
@@ -394,10 +535,14 @@ priv layer LightingSurface(run: u64): ControlSurface
         if run == 0 { return }
         let revision = DaemonMaintenance.revision()
         let held = false
+        let waiting: Vec<freemix.automation.SurfaceFader> = []
+        if LightingQueue.looks(revision) is .Some(look) { waiting = look.faders.clone() }
+        let landed = DaemonMaintenance.lighting_landings(move waiting)
+        if !landed.is_empty() { LightingQueue.landed(landed) }
         // The show is read only when a level came or somebody changed something.
         if LightingQueue.looks(revision) is .Some(look) {
-            if look.news { LightingQueue.seen(revision, look.faders, SurfaceShow.read_surface(look.faders).levels) }
             held = DaemonMaintenance.holds_faders(look.faders)
+            if look.news { LightingQueue.seen(revision, look.faders, SurfaceShow.read_surface(look.faders).levels, held) }
         }
         let .Some(item) = LightingQueue.exchange(now_ms, revision, DaemonMaintenance.lighting_picture(), held) else { return }
         match lighting_submit(item, run) {

@@ -158,34 +158,44 @@ test "lighting levels: what a person sets after the desk's level came counts, on
         // The desk opens strip 1 and sets its fader. Both wait.
         LightingQueue.offer([ll_order(1, false, 1), ll_gain(1, 90)], 1)
         assert LightingQueue.looks(5) == .Some(LightingLook { faders: one.to_vec(), news: true })
-        LightingQueue.seen(5, one, [ll_level(1, 0, false)])
+        LightingQueue.seen(5, one, [ll_level(1, 0, false)], false)
         assert LightingQueue.looks(5) is .Some(look) && !look.news
         // Somebody else changes something else.
         assert LightingQueue.looks(6) is .Some(look) && look.news
-        LightingQueue.seen(6, one, [ll_level(1, 0, false)])
+        LightingQueue.seen(6, one, [ll_level(1, 0, false)], false)
         assert LightingQueue.exchange(2, 6, .None, true).is_none()
         // Then the operator mutes strip 1. The fader is another control.
-        LightingQueue.seen(7, one, [ll_level(1, 0, true)])
+        LightingQueue.arrived("operator", false)
+        LightingQueue.landed([ll_landing("operator", ll_order(1, true, 1), 0, true)])
+        LightingQueue.seen(7, one, [ll_level(1, 0, true)], false)
         assert LightingQueue.exchange(3, 7, .None, false) is .Some(item) && item.order == ll_gain(1, 90)
         // Its own change is no news.
         LightingQueue.answer(7, .Some(8))
         assert LightingQueue.exchange(4, 8, .None, false).is_none()
         // The desk's next movement counts as usual, and a strip that is taken away ends one that waits.
         LightingQueue.offer([ll_order(1, false, 1), ll_gain(1, 50)], 5)
-        LightingQueue.seen(8, one, [ll_level(1, 0, true)])
+        LightingQueue.seen(8, one, [ll_level(1, 0, true)], false)
         assert LightingQueue.exchange(6, 8, .None, false) is .Some(item) && item.order == ll_order(1, false, 1)
         LightingQueue.answer(8, .Some(9))
-        LightingQueue.seen(10, one, [])
+        LightingQueue.seen(10, one, [], false)
         assert LightingQueue.exchange(7, 10, .None, false).is_none()
     }
 }
 
+priv fn ll_millidb(value: u16) -> i32 { freemix.automation.surface_gain(value, 255, -60_000, 0) }
+
 priv fn ll_heard(revision: u64, value: u16) needs { LightingQueue } {
     let one: [freemix.automation.SurfaceFader] = [ll_strip(1)]
-    LightingQueue.seen(revision, one, [ll_level(1, freemix.automation.surface_gain(value, 255, -60_000, 0), false)])
+    LightingQueue.seen(revision, one, [ll_level(1, ll_millidb(value), false)], false)
 }
 
-test "lighting levels: the desk's own earlier value that arrives late does not count as a person's" {
+/// The show has accepted `order`, of somebody with `key` or of the desk itself without one.
+priv fn ll_landing(key: str, order: freemix.automation.SurfaceOrder, gain_millidb: i32, muted: bool) -> LightingLanding {
+    LightingLanding { key: key.clone(), own: key.is_empty(), control: lighting_level(order), value: lighting_value(order),
+        watched: [ll_strip(1)], levels: [ll_level(1, gain_millidb, muted)] }
+}
+
+test "lighting levels: the order in which things came counts, and not the order in which the disk let them through" {
     // The fader moved on while its first value waited for the disk, or in the very turn it was sent.
     for early in [false, true] {
         provide { LightingQueue.Live } {
@@ -197,19 +207,38 @@ test "lighting levels: the desk's own earlier value that arrives late does not c
             if !early { LightingQueue.offer([ll_gain(1, 80)], 3) }
             LightingQueue.offer([ll_gain(1, 90)], 3)
             ll_heard(1, 10)
+            // The desk's own first value.
+            LightingQueue.landed([ll_landing("", ll_gain(1, 40), ll_millidb(40), false)])
             ll_heard(2, 40)
             assert LightingQueue.exchange(4, 2, .None, false) is .Some(item) && item.order == ll_gain(1, 90)
             LightingQueue.answer(2, .Some(3))
-            // Behind the desk's own value a person's still counts.
-            LightingQueue.offer([ll_gain(1, 50)], 6)
+            // A person's that came before the desk's, and lands after it came.
+            LightingQueue.arrived("before", false)
+            LightingQueue.offer([ll_gain(1, 60)], 5)
             ll_heard(3, 90)
-            assert LightingQueue.exchange(6, 3, .None, false).is_some()
+            LightingQueue.landed([ll_landing("before", ll_gain(1, 30), ll_millidb(30), false)])
+            ll_heard(4, 30)
+            assert LightingQueue.exchange(6, 4, .None, false) is .Some(item) && item.order == ll_gain(1, 60)
+            // That one waits for the disk, the desk moves on, and then a person sets the very value it had.
             LightingQueue.again(6)
             LightingQueue.offer([ll_gain(1, 80)], 7)
-            ll_heard(3, 90)
-            ll_heard(4, 50)
-            ll_heard(5, 20)
+            ll_heard(4, 30)
+            LightingQueue.arrived("after", false)
+            LightingQueue.landed([ll_landing("", ll_gain(1, 60), ll_millidb(60), false), ll_landing("after", ll_gain(1, 60), ll_millidb(60), false)])
+            ll_heard(5, 60)
             assert LightingQueue.exchange(8, 5, .None, false).is_none()
+            // Whoever asks for that answer again changes nothing.
+            LightingQueue.offer([ll_gain(1, 70)], 9)
+            LightingQueue.arrived("after", true)
+            LightingQueue.landed([ll_landing("after", ll_gain(1, 60), ll_millidb(60), false)])
+            ll_heard(5, 60)
+            // An undo counts where it changes the fader, and only then.
+            for (key, value, stays) in [("undo-1", 60u16, true), ("undo-2", 20, false)] {
+                LightingQueue.arrived(key, false)
+                LightingQueue.landed([ll_landing(key, ll_press(), ll_millidb(value), false)])
+                ll_heard(6, value)
+                assert LightingQueue.looks(6).is_some() == stays
+            }
         }
     }
 }
@@ -223,6 +252,11 @@ test "lighting levels: only a command that may set the same fader holds a level 
     assert !may_set_faders(by, surface_deck_command("person", .None, two), faders)
     assert !may_set_faders(by, surface_deck_command("person", .None, .Cut), faders)
     assert may_set_faders(by, surface_deck_command("person", .None, .Undo { expected_edit: 1 }), faders)
+    // No plain edit of the show holds the desk up, not even one of the same strip's sound.
+    let input = freemix.protocol.WireInputId { value: 1 }
+    assert !may_set_faders(by, surface_deck_command("person", .None, .Media { input, operation: .Play }), faders)
+    assert !may_set_faders(by, surface_deck_command("person", .None, .Mixer { operation: .Strip { input, change: .Pan { pan_bp: 10 } } }), faders)
+    assert !may_set_faders(by, surface_deck_command("person", .None, .SceneLifecycle { request: .Create { name: .None } }), faders)
     let desk = freemix.ingress.CallerContext { principal_id: SURFACE_PRINCIPAL_ID, session_id: SURFACE_PRINCIPAL_ID, role: .Audio }
     assert may_set_faders(desk, surface_deck_command("lighting:1:1", .None, two), faders)
     assert !may_set_faders(desk, surface_deck_command("surface:1:1", .None, two), faders)

@@ -78,8 +78,8 @@ test "lighting show: on a slow disk every fader and mute arrives once, at its la
         let config = control_config_for(daemon_options("light.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
         provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
             let core = freemix.control.recover_control_core(config, "light.freemix")?
-            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()),
-                LightingAlone, LightingQueue.Live } { provide { LightingSurface(77) } {
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, LightingQueue.Live,
+                DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingSurface(77) } {
                 let disk = freemix.persistence.JournalWriter.new()
                 freemix.persistence.JournalLane.begin()
                 LightingQueue.offer([ll_mute(), ll_gain(1, 40), ll_gain(2, 50)], 0)
@@ -118,8 +118,8 @@ test "lighting show: what the disk refuses is sent again a few times a second an
         let config = control_config_for(daemon_options("full.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
         provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
             let core = freemix.control.recover_control_core(config, "full.freemix")?
-            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()),
-                LightingAlone, LightingQueue.Live } { provide { LightingDisk } { provide { LightingSurface(78) } {
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, LightingQueue.Live,
+                DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingDisk } { provide { LightingSurface(78) } {
                 LightingFault.start_recorder()
                 LightingFault.refuse(1_000)
                 LightingQueue.offer([ll_mute(), ll_gain(1, 40)], 0)
@@ -159,8 +159,8 @@ test "lighting show: a microphone muted at the console stays muted while the des
         let config = control_config_for(daemon_options("console.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
         provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
             let core = freemix.control.recover_control_core(config, "console.freemix")?
-            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()),
-                LightingAlone, LightingQueue.Live } { provide { LightingSurface(79) } {
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, LightingQueue.Live,
+                DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingSurface(79) } {
                 let disk = freemix.persistence.JournalWriter.new()
                 freemix.persistence.JournalLane.begin()
                 let open = ll_order(1, false, 1)
