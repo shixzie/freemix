@@ -5,11 +5,24 @@ priv fn inset_plan(bp: u32) -> freemix.compositor.RenderPlan {
     canvas.plan(freemix.gpu_job.Overlay { x: 7, y: 3, opacity: bp, smooth: false })
 }
 
+/// What the inset of `worker_rig` shows of its source: every second pixel of every second row.
+priv fn inset_picture(seed: u64) -> freemix.types.RawVideo {
+    let whole = ht_picture(ht_canvas(), seed)
+    let data: Vec<u8> = []
+    for y in 0..H / 2 { for x in 0..W / 2 {
+        let at = (y * 2 * W + x * 2) * 4
+        data.push_bytes(whole.data[at..at + 4])
+    } }
+    let format = whole.format
+    format.dims = freemix.types.VideoDimensions { width: W / 2, height: H / 2 }
+    freemix.types.RawVideo { data: move data, format, pts_ns: whole.pts_ns, duration_ns: whole.duration_ns }
+}
+
 // A successful match deliberately stops this pass so a bypass cannot pass the test.
 priv layer Raster.ProbeJob: Raster {
     fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo], program: Option<ProgramDraw>) -> freemix.types.RawVideo
         fails { freemix.compositor.CompositorError } {
-        if frames.len() == 2 && frames[0] == ht_picture(ht_canvas(), 17) && frames[1] == ht_picture(ht_canvas(), 99) {
+        if frames.len() == 2 && frames[0] == ht_picture(ht_canvas(), 17) && frames[1] == inset_picture(99) {
             if plan == inset_plan(10000) { fail freemix.compositor.CompositorError.ConflictingKeys { layer: 0 } }
             if plan == inset_plan(5020) { fail freemix.compositor.CompositorError.ConflictingKeys { layer: 1 } }
         }
@@ -46,6 +59,11 @@ priv fn worker_rig() -> (freemix.engine.ShowState, freemix.model.Project, Vec<fr
 
 test "GPU worker plan is reachable from Program with two device pictures" {
     let (show, project, sources) = worker_rig()
+    // The renderer hands over the inset in the size the helper's order has for it.
+    let canvas = freemix.gpu_job.Canvas { width: 64, height: 32 }
+    let form = canvas.inset()
+    let small = inset_picture(99)
+    assert small.data.len() == form.bytes() && small.format.dims.width == form.width.to_u64()
     provide { Raster.ProbeJob, Bands.Inline } {
         let previous: Vec<u8> = []
         for (alpha, bp, width) in [(255u8, 10000u32, 32u32), (128, 5020, 32), (128, 5020, 31)] {
@@ -57,6 +75,8 @@ test "GPU worker plan is reachable from Program with two device pictures" {
             let cache = Cache.new()
             let program = render(mut cache, show, project, sources, .Program, W, H)?
             let cpu = freemix.compositor.compose_cpu(worker, [sources[0].frame.clone(), sources[1].frame.clone()])?
+            // The cut picture draws the same bytes as the whole one.
+            assert freemix.compositor.compose_cpu(worker, [sources[0].frame.clone(), small.clone()])?.data == cpu.data
             if width == 32 {
                 if alpha == 255 { assert result is .Err(.Composite(.ConflictingKeys { layer: 0 })) }
                 else { assert result is .Err(.Composite(.ConflictingKeys { layer: 1 })) }
@@ -80,7 +100,7 @@ priv layer Raster.ObserveProgram: Raster needs { Raster } {
             let expected = ProgramDraw { request: p.request, tick: 7, input: vid(1),
                 scene: freemix.types.SceneId { value: 41 }, base: vid(2), inset: vid(3) }
             if p == expected && plan == inset_plan(10000) && frames.len() == 2 &&
-                frames[0] == ht_picture(ht_canvas(), 17) && frames[1] == ht_picture(ht_canvas(), p.request) {
+                frames[0] == ht_picture(ht_canvas(), 17) && frames[1] == inset_picture(p.request) {
                 fail freemix.compositor.CompositorError.ConflictingKeys { layer: p.request }
             }
             fail freemix.compositor.CompositorError.ConflictingKeys { layer: 0 }
