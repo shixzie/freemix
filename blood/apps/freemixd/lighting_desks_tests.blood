@@ -145,7 +145,7 @@ priv fn dk_levels(art: bool, cid: u8, sequence: u8, slots: [u8]) -> Vec<u8> fail
 test "lighting desks: a group that cannot be joined is named, and what was open is closed" {
     let plan = lighting_plan(dk_file()?, rend_project()?, [], .None)?
     // This net knows no groups.
-    provide { std.os.Libc, OscWire.Memory, OscNet } {
+    provide { std.os.Libc, DkWire, OscNet } {
         assert lighting_open(mut plan.ports) == .Some("group 239.255.0.42:5568 of universe 42 on 127.0.0.1:5568")
         lighting_close(mut plan.ports)
         // The port's own socket and the one that could not join.
