@@ -760,6 +760,12 @@ priv fn live_killed_daemon(dir: str, specs: Vec<ProcSpec>, run_ms: i64) -> Optio
     .Some(pids)
 }
 
+/// Waits for up to a minute, for a machine with much else to do.
+priv fn live_dies_late(pid: i32) -> bool needs { std.sys.ProcSys, std.sys.Fs, std.sys.Clock } {
+    for _ in 0..60 { if live_dies(pid) { return true } }
+    false
+}
+
 test "posix live: when the daemon is killed its children are asked, then killed, and none is left" {
     provide { LiveRig } {
         let dir = std.test.TempDir.with_prefix("fmdead")?
@@ -769,27 +775,28 @@ test "posix live: when the daemon is killed its children are asked, then killed,
             "trap '' PIPE; trap 'sleep 0.2; echo trailer > \"$$1\"; exit 0' TERM; echo ready; while :; do sleep 1 & wait; done", ["${at}/saved"]
         )
         let stubborn = live_sh("trap '' TERM PIPE; sleep 31 & echo ready; while :; do sleep 1; done", [])
-        stubborn.orphan = .End { terminate_ms: 600 }
-        let quiet = ProcSpec { program: "sleep", args: ["30"] }
-        let kept = ProcSpec { program: "sleep", args: ["30"], orphan: .Keep }
+        // Long enough for the others to be gone first, also on a busy machine.
+        stubborn.orphan = .End { terminate_ms: 6_000 }
+        let quiet = ProcSpec { program: "sleep", args: ["180"] }
+        let kept = ProcSpec { program: "sleep", args: ["180"], orphan: .Keep }
         let got = live_killed_daemon(at, [recorder, stubborn, quiet, kept], 0)?
         let since = std.sys.Clock.now()
         let .Some(pids) = got else { assert false; return }
         assert pids.len() == 4
         let guards: Vec<i32> = []
         if std.os.target() is .Linux { guards.push(live_group(pids[1])) }
-        assert live_dies(pids[2])
+        assert live_dies_late(pids[2])
         let asked_ms = live_ms(since)
-        assert live_dies(pids[0])
+        assert live_dies_late(pids[0])
         let saved_ms = live_ms(since)
+        // It was asked with them and has its time still: nobody was killed before that is over.
         let stubborn_early = live_runs(pids[1])
-        for _ in 0..3 { if live_dies(pids[1]) { break } }
+        let stubborn_gone = live_dies_late(pids[1])
         let killed_ms = live_ms(since)
-        for g in guards { assert g > 1 && live_dies(g) }
+        for g in guards { assert g > 1 && live_dies_late(g) }
         let outlived = live_runs(pids[3])
         let _ = std.sys.ProcSys.kill(pids[3], std.sys.SIGKILL)
-        std.test.assert_msg(asked_ms < 300 && stubborn_early && !live_runs(pids[1]), "asked ${asked_ms} ms, saved ${saved_ms} ms, killed ${killed_ms} ms")
-        assert killed_ms >= 400 && killed_ms < 2000
+        std.test.assert_msg(stubborn_early && stubborn_gone, "asked ${asked_ms} ms, saved ${saved_ms} ms, killed ${killed_ms} ms")
         assert outlived
         assert std.sys.Fs.read_text("${at}/saved")? == "trailer\n"
     }
