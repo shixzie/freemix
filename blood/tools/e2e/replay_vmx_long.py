@@ -76,6 +76,7 @@ class Sender(threading.Thread):
         super().__init__(daemon=True)
         self.peer, self.body, self.fps, self.count, self.fast, self.anchor = peer, body, fps, count, fast, anchor
         self.sent, self.latest = 0, 0.0
+        self.late, self.held = [0.0] * (count + 1), 0.0  # For each picture, and the longest that one send took.
 
     def run(self):
         samples = SOUND // self.fps
@@ -83,11 +84,14 @@ class Sender(threading.Thread):
         for n in range(1, self.count + 1):
             due = self.anchor + (n - 1) / self.fps / (1 + self.fast)
             time.sleep(max(0, due - time.monotonic()))
-            self.latest = max(self.latest, time.monotonic() - due)
+            begun = time.monotonic()
+            self.late[n] = begun - due
+            self.latest = max(self.latest, begun - due)
             tick = replay_vmx.FIRST + n * (10_000_000 // self.fps)
             data, note = numbered(self.body, n)
             self.peer.sendall(replay_vmx.HEADER.pack(1, 2, tick, note, len(data)) + data +
                               replay_vmx.HEADER.pack(1, 4, tick, 0, len(sound)) + sound)
+            self.held = max(self.held, time.monotonic() - begun)
             self.sent = n
 
 
@@ -159,6 +163,21 @@ def judge(name, camera, rows, fps, sent, fast, told, check):
     return max(gone, told // 2) if rows and not odd and gone <= counted else None
 
 
+def whose(name, camera, rows, fps, late, held):
+    """Said and not judged: a picture that was lost because the sender stood still and then sent many at once was itself sent
+    late. One that the daemon did not get to was sent on time."""
+    gaps = [(m, n) for (a, m), (b, n) in zip(rows, rows[1:]) if min(round((b - a) * fps / 1_000_000_000), n - m) > 1]
+    lost = [n for m, k in gaps for n in range(m + 1, k)]
+    behind = [n for n in lost if late[n] > 3 / fps]
+    line = f"SEEN {name}: camera {camera}: {len(behind)} of {len(lost)} lost pictures were sent more than {3000 // fps} ms late, by the test's own sender; " \
+           f"of all pictures {sum(x > 3 / fps for x in late)} were; one send took {held * 1000:.0f} ms at most"
+    print(line, flush=True)
+    for m, k in gaps:
+        those = [late[n] * 1000 for n in range(m + 1, k)]
+        print(f"SEEN {name}: camera {camera}: {m / fps:.1f} s: {len(those)} lost after picture {m}, sent {min(those):.0f} to {max(those):.0f} ms late", flush=True)
+    return len(behind), len(lost)
+
+
 def too_busy(name, lost):
     """What is out of order or gone without a word of the intake is the product's fault, however busy the machine was."""
     return None not in lost and max(lost) > MOST_LOST[name]
@@ -202,6 +221,8 @@ def run(name):
     faults = [line for line in Path(daemon.log).read_text(errors="replace").splitlines() if "freemixd: replay:" in line]
     rx.check(f"{name}: the log has no fault of a replay camera", not faults, faults[:3])
     rows = recorded(root / "store", fps, body)
+    for camera in servers:
+        whose(name, camera, rows.get(camera, []), fps, senders[camera].late, senders[camera].held)
     seen = []
     lost = [judge(name, camera, rows.get(camera, []), fps, senders[camera].count, fast, told[camera], lambda *words: seen.append(words))
             for camera, fast in zip(servers, clocks)]
@@ -275,6 +296,12 @@ def self_test():
         jump = [(at, n + (5 if fast > 0 else -5) * (n > 1000)) for at, n in film(count, 25, **way)]
         expect(f"a {word} sender with a slip of five pictures at once", "drift", jump, 0, "FAIL", "in order", fast)
         expect(f"a {word} sender of which 200 were dropped", "drift", film(count, 25, some, **way), 400, "busy", fast=fast)
+    # Pictures 41 to 50 are lost: by a sender that was late with them, or by a daemon that stood still.
+    for what, slow, want in (("a sender that stood still", 0.4, (10, 10)), ("a daemon that stood still", 0.0, (0, 10))):
+        late = [slow if 40 < n <= 50 else 0.0 for n in range(101)]
+        if whose("drift", 101, film(100, 25, range(41, 51)), 25, late, 0.0) != want:
+            wrong.append(what)
+            print(f"FAIL self-test: {what} is not told from the other", flush=True)
     if wrong:
         sys.exit(1)
     print("PASS self-test of replay_vmx_long", flush=True)
