@@ -169,17 +169,27 @@ priv fn adt_sheet(steps: Vec<freemix.protocol.CueEditStep>, first: u32 = 0) -> f
 }
 
 test "agent definition: cue steps can be sent back as they were read" {
-    let text = adt_read("cuesheets.get", "{'list':'1'}", adt_sheet(adt_steps()))
-    let page = adt_json(text)
-    assert agent_int(page, "next")? == 1 && agent_int(page, "total")? == 3 && agent_text(page, "busyList")? == "${ADT_BIG}"
-    let row = page.get("cues")?.at(0)?
-    assert !row.encode().contains("null")
-    let args = "{'list':'1','cue':'9','name':'Go','autoFollow':true,'steps':${row.get("steps")?.encode()}}"
-    let .Some(.CueEdit { operation: .ReplaceCue { cue, .. } }) = adt_change("cuesheets.replaceCue", args) else {
-        assert false
-        return
+    let all = adt_steps()
+    let at: u64 = 0
+    // One cue holds fewer steps than there are kinds.
+    while at < all.len() {
+        let steps: Vec<freemix.protocol.CueEditStep> = []
+        while at < all.len() && steps.len() < freemix.protocol.MAX_CUE_ACTIONS {
+            steps.push(all[at].clone())
+            at += 1
+        }
+        let text = adt_read("cuesheets.get", "{'list':'1'}", adt_sheet(steps))
+        let page = adt_json(text)
+        assert agent_int(page, "next")? == 1 && agent_int(page, "total")? == 3 && agent_text(page, "busyList")? == "${ADT_BIG}"
+        let row = page.get("cues")?.at(0)?
+        assert !row.encode().contains("null")
+        let args = "{'list':'1','cue':'9','name':'Go','autoFollow':true,'steps':${row.get("steps")?.encode()}}"
+        let .Some(.CueEdit { operation: .ReplaceCue { cue, .. } }) = adt_change("cuesheets.replaceCue", args) else {
+            assert false
+            return
+        }
+        assert cue.steps == steps
     }
-    assert cue.steps == adt_steps()
 }
 
 test "agent definition: cue steps refuse what their kind does not take" {
