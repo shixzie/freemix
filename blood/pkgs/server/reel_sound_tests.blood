@@ -14,7 +14,7 @@ test "reel sound: who may edit reels may choose their sound, and nobody else" {
                     let core = ready_core(test_config())?
                     let id = admit_and_activate(mut core, role, role, 0)?
                     let _ = take_outbound(mut core, id)
-                    let report = dispatch_managed_line(mut core, id, desk_line(.Reel { operation })?, 1)
+                    let report = dispatch_managed_line(mut core, id, desk_line(.Reel { operation: operation.clone() })?, 1)
                     assert report.authority_invoked == allowed
                     let replies = take_outbound(mut core, id)
                     if allowed { assert replies.lines.is_empty() }
