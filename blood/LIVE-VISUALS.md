@@ -299,7 +299,16 @@ for opaque video. A graphic needs its alpha setting. These grants do
 not carry audio, timecode or an external reference.
 
 The adapter fits a changed source size into the granted dimensions.
-A slow bridge keeps the newest waiting frame. On loss the camera input
+A slow bridge keeps the newest waiting frame. A source may send only
+when its picture changes: after its first picture it stays live, with
+its last picture, for as long as its node and its link exist, also
+while it is paused and has no format. A program that hangs with its
+node still in the graph therefore keeps its last picture on the input.
+The last picture is sent again about twice a second and counted in
+`presented`, so a count that rises by about two a second means a still
+or hung source. A source that sends no picture within eight seconds of
+the connection or of a changed format is tried again. When the
+node or the link goes, the input is lost at once. On loss the camera input
 uses its configured loss policy. A restarted source must have the same
 name, though its PipeWire serial may change. Check `device_ports` in
 `/api/media/status`. Running lanes identify `device.transport` as

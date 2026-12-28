@@ -40,7 +40,7 @@ pub fn parse_output_line(line: str) -> Option<OutputCommand> {
     if words[0] == "shortcut" || words[0] == "shortcuts" { return .Some(parse_shortcut_line(line)) }
     let count = words.len()
     match words[0] {
-        "route" | "display" | "black" | "mix" | "stinger" | "playlist" | "input" => .Some(parse_routing_line(line, words)),
+        "route" | "display" | "black" | "guides" | "mix" | "stinger" | "playlist" | "input" => .Some(parse_routing_line(line, words)),
         "outputs" => .Some(if count == 1 { .List } else { .Usage("usage: outputs") }),
         "undo" => .Some(if count == 1 { .Undo } else { .Usage("usage: undo") }),
         "redo" => .Some(if count == 1 { .Redo } else { .Usage("usage: redo") }),
@@ -344,6 +344,8 @@ pub fn run_output_command(command: OutputCommand, control: Option<freemix.studio
             let text = freemix.routing.fade_settings_text(view.outputs.map { row => (row.id, row.name.clone()) }, view.routes, view.fade_settings)
             return StudioRunResult { exit_code: 0, stdout: "Revision ${view.revision}\n${text}", stderr: "" }
         }
+        .Routing(.Guides) => return StudioRunResult { exit_code: 0, stdout: "Revision ${view.revision}\nguides ${view.project_guides.line()}\n", stderr: "" },
+        .Routing(.SetGuides(guides)) => .ProjectGuides { guides: guides.clone(), revision: view.revision },
         .Routing(.FadeSetting(operation)) => .FadeSetting { operation: operation.clone(), revision: view.revision },
         .Routing(.Route { slot, config }) => .Route { slot, config: config.clone(), revision: view.revision },
         .Record { slot, on } => .Record { slot, on },

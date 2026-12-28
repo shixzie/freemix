@@ -607,7 +607,7 @@ priv fn gbs_idle_event(kind: str) -> bool {
             | "input_video_delay_changed" | "shortcut_changed" | "shortcut_fired" | "script_changed" | "script_removed" | "script_run_changed"
             | "script_started" | "script_fault" | "script_budget_exhausted" | "script_stopped" | "animation_changed" | "virtual_set_changed"
             | "recording_changed" | "stream_changed" | "live_lan_changed" | "multiview_changed" | "secondary_mix_changed" | "secondary_mix_live"
-            | "stinger_slots_changed" | "playlist_changed" | "output_renamed" | "logical_output_changed" | "fade_to_black_settings_changed" | "display_output_changed" | "replay_changed"
+            | "stinger_slots_changed" | "playlist_changed" | "output_renamed" | "logical_output_changed" | "fade_to_black_settings_changed" | "project_guides_changed" | "display_output_changed" | "replay_changed"
             | "reel_changed" | "reel_removed" | "paged_changed" | "show_renamed" => true,
         _ => false,
     }

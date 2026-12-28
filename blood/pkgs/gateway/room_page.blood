@@ -427,6 +427,12 @@ function draw(s,again){
   state=s;
   const v=s.view;
   root.dataset.link='live';text($('link'),t('Live','En directo'));
+  // Another address for every edit, also for one that comes back to earlier guides. A shown layer that does not come is asked for once more.
+  if(root.dataset.guides!==s.guides){
+    const now=root,url='/monitor/room-guides?at='+s.at,see=new Image(),second=now.dataset.missed===s.guides;
+    now.dataset.guides=s.guides;delete now.dataset.missed;now.style.setProperty('--room-guides',"url('"+url+"')");
+    if($('project-guides').checked&&!second){see.onerror=()=>{if(now.dataset.guides===s.guides){now.dataset.missed=s.guides;delete now.dataset.guides;}};see.src=url;}
+  }
   text($('on-program'),name(v.program));text($('on-preview'),name(v.preview));
   for(const b of all('.tile')){
     const r=v.inputs.find(x=>x.id===Number(b.dataset.input));

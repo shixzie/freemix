@@ -149,14 +149,18 @@ pub fn parse_input_list(text: str) -> Vec<InputListRow> fails { Usage } {
 /// The edit for this show: free IDs filled in and categories looked up.
 pub fn place_input_list(rows: Vec<InputListRow>, inputs: [freemix.protocol.InputStatus], groups: [freemix.protocol.InputCategoryStatus], top: u64 = 0)
     -> freemix.protocol.InputCommand fails { Usage } {
-    let next = if top < std.u64.MAX { top + 1 } else { 1u64 }
-    for row in inputs { if row.input.value >= next && row.input.value < std.u64.MAX { next = row.input.value + 1 } }
-    for row in rows { if row.id >= next && row.id < std.u64.MAX { next = row.id + 1 } }
+    let last = top
+    for row in inputs { last = std.num.max(last, row.input.value) }
+    for row in rows { if row.id > last && row.id < std.u64.MAX { last = row.id } }
     let items: Vec<freemix.protocol.WireBatchInput> = []
     for i in 0..rows.len() {
         let row = rows[i]
         let id = row.id
-        if id == 0 { id = next; next += 1 }
+        if id == 0 {
+            if last == std.u64.MAX { fail list_problem(i + 1, "no input number is free; give it an id") }
+            last += 1
+            id = last
+        }
         let category: Option<u64> = .None
         if !row.category.is_empty() {
             for g in groups { if g.name == row.category { category = .Some(g.id) } }

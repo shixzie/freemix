@@ -123,7 +123,8 @@ pub fn reduce_command(
         } else if (command is .SetMicAutomix { .. } | .SetInputPlugins { .. } | .SetSceneAnimation { .. } |
             .SetTitleAnimation { .. } | .SetVirtualSet { .. } | .EditCues { .. } | .EditMediaList { .. } | .StripDsp { .. } | .BusDsp { .. } | .Intercom { .. } | .Monitor { .. } | .SetAudioPatch { .. } | .SetOutputCeilings { .. } |
             .SetInputTriggers { .. } | .SetDrawBoard { .. } | .PutTitleDesign { .. } | .OverlayDesk { .. } |
-            .SetFadeToBlackCurve { .. } | .SetFadeToBlackOutput { .. } | .SetFadeToBlackOutputDuration { .. }) && events.len() == old_events {
+            .SetFadeToBlackCurve { .. } | .SetFadeToBlackOutput { .. } | .SetFadeToBlackOutputDuration { .. } |
+            .SetProjectGuides { .. }) && events.len() == old_events {
             // It said what was already so: keep the redo entries.
         } else {
             let _ = record_edit(mut show, command.clone(), inverse)
@@ -158,10 +159,11 @@ fn check_locked_inputs(show: ShowState, command: EngineCommand) -> Result<(), fr
             .Catalogue { edit } => {
                 if edit.edits_existing(input.id) { return .Err(reject_input_locked(input.id)) }
             }
-            .Grade { target, .. } => match target {
-                .Input(id) => if id == input.id { return .Err(reject_input_locked(input.id)) },
-                _ => {}
-            },
+            .Grade { target, edit } => {
+                if target == .Input(input.id) || follows_library_edit(show, input.id, edit) {
+                    return .Err(reject_input_locked(input.id))
+                }
+            }
             .ReorderInputs { inputs } => {
                 let old_pos = show.input_index(input.id)
                 let new_pos: Option<u64> = .None
@@ -179,6 +181,20 @@ fn check_locked_inputs(show: ShowState, command: EngineCommand) -> Result<(), fr
         }
     }
     check_overlay_desk_locks(show, command)
+}
+
+/// Whether the edit changes the library grade that `input` follows, and with
+/// it the input's picture. Undo and redo of such an edit come here too.
+priv fn follows_library_edit(show: ShowState, input: freemix.types.InputId, edit: GradeEdit) -> bool {
+    edit is .SetLibrary { grade } && show.grading.inputs.any { row => row.input == input && row.source == .Library { id: grade.id } }
+}
+
+/// A target may follow a grade whose making is the next step to undo: the
+/// step that made it follow can be forgotten with an input.
+priv fn grade_in_use(show: ShowState, id: u64) -> bool {
+    let source = freemix.model.GradeSource.Library { id }
+    show.grading.program == .Some(source) || show.grading.inputs.any { row => row.source == source } ||
+        show.grading.layers.any { row => row.source == source }
 }
 
 // ---------------------------------------------------------------------------
@@ -446,6 +462,7 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.live_lan = source.live_lan.clone()
     target.multiviews = source.multiviews.clone()
     target.display_outputs = source.display_outputs.clone()
+    target.safe_area_guides = source.safe_area_guides.clone()
     target.project_locked = source.project_locked
     target.history = source.history.clone()
     target.current_frame = source.current_frame
@@ -617,6 +634,10 @@ fn apply_command_body(
         }
         .SetFadeToBlackOutputDuration { output, duration_frames } => {
             apply_fade_output_duration(mut show, output, duration_frames, mut events)?
+            .Ok(.None)
+        }
+        .SetProjectGuides { guides } => {
+            apply_project_guides(mut show, guides, mut events)?
             .Ok(.None)
         }
         .SetFadeToBlackCurve { curve } => {
@@ -1645,6 +1666,9 @@ fn apply_command_body(
         }
         .RemoveScript { script } => {
             check_script_idle(show, script)?
+            if cue_naming_script(show, script) is .Some(list) {
+                return .Err(reject_conflict("script", "cue_reference", "script is used by cue list ${list}"))
+            }
             match show.script_index(script) {
                 .Some(i) => {
                     let _ = show.scripts.try_remove(i)
@@ -2049,6 +2073,9 @@ fn apply_grade_edit(
             }
             if !found {
                 return .Err(reject_not_found("grade", "unknown_grade", "grade ${id} does not exist"))
+            }
+            if grade_in_use(show, id) {
+                return .Err(reject_conflict("grade", "grade_in_use", "grade ${id} is used by the program, an input or a layer"))
             }
             show.grading.grades = kept
         }

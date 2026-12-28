@@ -458,8 +458,8 @@ Protocol 2.28 edits and replicates project colour grading (`SW-019`):
   - `grade_library_add` (`grade_id`, `name`, `grade`, optional
     `index` below 256, else appended), `grade_library_update` (`grade_id`,
     `name`, `grade`; every target referencing the grade follows), and
-    `grade_library_remove` (`grade_id`; refused while an input or the
-    program uses it).
+    `grade_library_remove` (`grade_id`; refused while the program, an
+    input or a scene layer uses it).
   - `grade_lut_import` (`lut_id`, `name`, `data`) and `grade_lut_remove`
     (`lut_id`; refused while any grade references it).
 - Ids are chosen by the client, like `input_add`: grade and LUT ids are
@@ -1729,7 +1729,7 @@ control (OR-006).
       `endpoint`, `backup_endpoint`, `stream_key`, `video_bitrate_kbps`,
       `reconnect`);
     - for removal, a destination a cue list starts or stops
-      (`stream_in_use`).
+      (`cue_reference`).
 - The snapshot adds `stream_targets`, a comma-separated list of
   `<target>~<name>~<protocol>~<endpoint>~<backup>~<output>~<startup>~<kbps>~<reconnect>~<has_key>~<ladder rungs>`
   in authored order.
@@ -2018,7 +2018,7 @@ Protocol 2.60 lets a cue run a project script (RC-011, RC-017).
   `0`, or with a non-canonical id is malformed. The script must exist: a
   list naming an unknown script is refused `not_found` (reason
   `unknown_id:script:<id>`), and `script_remove` of a script any cue list
-  runs is refused `conflict` with field issue `script:script_in_use`
+  runs is refused `conflict` with field issue `script:cue_reference`
   (remove the step first; editing the script stays allowed).
 - Semantics: the step runs the script in the `script_run` sandbox on the
   frame the step runs (the GO's frame, or a wait's due frame for an
@@ -5586,6 +5586,13 @@ implementation). Each part adds its sentence here when it lands.
   input ID in decimal at capture time (the requested ID for an input
   still), alongside `X-FreeMix-Frame` and `X-FreeMix-Revision`. A
   transition can swap inputs without advancing the revision.
+- HTTP `/api/status` carries `top_input`, the highest input ID that the show
+  ever used, also of an input that was removed or whose creation was undone. A
+  new input takes a higher one, since the show refuses a used ID; 0 comes from
+  a daemon that does not say. An input in `/api/status` and `/api/inputs`
+  carries `look` and `shows` only when it is a virtual one: `look` is its whole
+  look in the form that `InputCommand` `Look` takes, and `shows` is the ID of
+  the input whose source it shows in the end.
 
 - `StillRequest { request_id, name, input?, retry_key? }` asks for a lossless
   PNG of Program, or of `input`, in the folder that the daemon was granted;
@@ -5720,6 +5727,20 @@ implementation). Each part adds its sentence here when it lands.
   frames. It needs both `select_preview` and `transition`, is refused while a
   transition or T-bar runs, and changes no picture if Program names the source
   already.
+- `SetProjectGuides { guides }` (`set_project_guides`) replaces the safe-area
+  guides that the project draws for its operators, and `ProjectGuidesChanged
+  { guides }` (`project_guides_changed`) and `project_guides` in every snapshot
+  tell them whole: `action`, `title`, `center_4_3`, `center_16_9`, `center_9_16`
+  and `custom`, up to 8 different boxes of `x`, `y`, `width` and `height` in
+  hundredths of a percent, inside the picture. It is a project edit with undo
+  that needs `edit_project`. Operator pictures and displays with `show_guides`
+  follow; clean outputs and recordings never carry guides. `GET /api/status`
+  has the same `project_guides`, and the layer of `GET /api/monitor/guides`
+  names what it draws in `X-FreeMix-Guides`: `action`, `title`, `4:3`, `16:9`,
+  `9:16` and `box:X,Y,WIDTH,HEIGHT` in percent with a space between, or `none`.
+  A client marks the layer as current only while the two agree. The control room
+  page has the words in `guides` of `GET /room/state`, and asks for its layer
+  again when they change.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

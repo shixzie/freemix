@@ -19,6 +19,8 @@ pub enum Action {
     Route { slot: freemix.protocol.WireLogicalOutputSlot, config: Option<freemix.protocol.WireLogicalOutputConfig> }
     FadeSettings
     FadeSetting(freemix.protocol.FadeToBlackSettingsCommand)
+    Guides
+    SetGuides(freemix.protocol.ProjectGuides)
 }
 
 @derive(Eq, Show)
@@ -35,13 +37,14 @@ pub fn Action.payload(action: Action) -> Option<freemix.protocol.CommandPayload>
         .Shortcut(operation) => .Some(.Shortcut { operation: operation.clone() }),
         .Playlist(operation) => .Some(.Playlist { operation: operation.clone() }),
         .FadeSetting(operation) => .Some(.FadeToBlackSettings { operation: operation.clone() }),
-        .Displays | .Inventory | .Routes | .Mixes | .PlaylistStatus | .Catalogue | .Shortcuts | .FadeSettings => .None,
+        .SetGuides(guides) => .Some(.SetProjectGuides { guides: guides.clone() }),
+        .Displays | .Inventory | .Routes | .Mixes | .PlaylistStatus | .Catalogue | .Shortcuts | .FadeSettings | .Guides => .None,
     }
 }
 
 pub fn Action.role(action: Action) -> freemix.protocol.Role {
     match action {
-        .Displays | .Routes | .Mixes | .PlaylistStatus | .Catalogue | .Shortcuts | .FadeSettings => .Viewer,
+        .Displays | .Routes | .Mixes | .PlaylistStatus | .Catalogue | .Shortcuts | .FadeSettings | .Guides => .Viewer,
         .Shortcut(.Invoke { .. }) => .Operator,
         .Playlist(.Set { .. } | .Times { .. }) => .Graphics,
         .Playlist(_) => .Operator,
@@ -66,6 +69,7 @@ priv fn parse_own_grammar(words: [str]) -> Option<Action> fails { Usage } {
         "shortcut" => .Some(parse_shortcut(words)?),
         "playlist" => .Some(parse_playlist(words)?),
         "black" => .Some(parse_fade_settings(words)?),
+        "guides" => .Some(parse_guides(words)?),
         "mix" | "stinger" => .Some(parse_bank(words)?),
         _ => .None,
     }

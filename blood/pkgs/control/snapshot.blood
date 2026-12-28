@@ -469,6 +469,7 @@ pub fn snapshot_from_show(
         multiviews: public_multiviews(show.multiviews)
         logical_outputs: public_logical_outputs(show)
         fade_to_black_settings: public_fade_settings(show)
+        project_guides: public_project_guides(show.safe_area_guides)
         display_outputs: public_display_routes(show)
         display_output_status: waiting_displays(show)
         audio_buses: show.buses.map { b => freemix.protocol.AudioBusEntry {

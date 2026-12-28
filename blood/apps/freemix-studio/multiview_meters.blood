@@ -242,7 +242,7 @@ priv fn wall_note(raw: str, lang: freemix.ui.GuideLanguage) -> str {
     let rest = raw[at + 2..raw.len()].clone()
     let known = false
     for row in [("Save multiview ", "Guardar multiview "), ("Clear multiview ", "Vaciar multiview "), ("Preview from multiview ", "Previo desde multiview "),
-        ("Undo", "Deshacer"), ("Redo", "Rehacer")] {
+        ("Undo", "Deshacer"), ("Redo", "Rehacer"), ("Project guides", "Guías del proyecto")] {
         if !known && label.starts_with(row.0) {
             label = "${row.1}${label[row.0.len()..label.len()].clone()}"
             known = true

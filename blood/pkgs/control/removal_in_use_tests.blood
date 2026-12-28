@@ -1,0 +1,85 @@
+namespace freemix.control
+
+// What something in the show still uses is not removed, also not by undo: the
+// project could neither be saved nor opened again.
+
+/// The show after a save and a load, which refuse what validation refuses.
+priv fn riu_reopened(template: freemix.model.Project, show: freemix.engine.ShowState) -> freemix.engine.ShowState
+    fails { freemix.persistence.PersistenceError, freemix.engine.EngineLoadError } {
+    let project = project_from_show(template, show)
+    assert save_cue_sheets(mut project, show).is_ok()
+    let text = freemix.persistence.encode_project_document(project)?
+    freemix.engine.from_project(freemix.persistence.decode_project_document(text)?)?
+}
+
+priv fn riu_do(show: freemix.engine.ShowState, command: freemix.engine.EngineCommand) -> freemix.engine.ShowState {
+    let out = freemix.engine.step(show, command)
+    assert out.rejection.is_none()
+    out.show.clone()
+}
+
+/// The issue of a refusal, which leaves the show and its history alone, or "" when accepted.
+priv fn riu_issue(show: freemix.engine.ShowState, command: freemix.engine.EngineCommand) -> str {
+    let out = freemix.engine.step(show, command)
+    let .Some(why) = out.rejection else { return "" }
+    assert out.show == show
+    why.fields[0].code.clone()
+}
+
+test "removal in use: undo keeps a library grade whose use its history has forgotten" {
+    let project = aat_project()?
+    let (scene, layer) = (freemix.types.SceneId { value: 5 }, freemix.types.LayerId { value: 1 })
+    let extra = freemix.types.LayerId { value: 9 }
+    let four = freemix.types.InputId { value: 4 }
+    project.scenes[0].layers = [freemix.model.Layer { id: layer, name: "Wide", source: .Input { id: freemix.types.InputId { value: 1 } } }]
+    let show = freemix.engine.from_project(project)?
+    let grade = freemix.model.ProjectGrade { id: 7, name: "Stage", grade: grade_desk_model_values(gdc_values()) }
+    let undo = freemix.engine.EngineCommand.Undo { expected_edit: .None }
+    let redo = freemix.engine.EngineCommand.Redo { expected_edit: .None }
+    let steps: Vec<freemix.engine.EngineCommand> = [
+        .Grade { target: .Program, edit: .SetLibrary { grade } },
+        .Grade { target: .Layer { scene, layer }, edit: .Assign { source: .Some(.Library { id: 7 }) } },
+        .EditSceneLayer { edit: freemix.engine.SceneLayerEdit { scene, layer: extra, change: .Add { index: 0,
+            layer: freemix.model.Layer { id: extra, name: "Extra", source: .Input { id: four } } } } },
+        .EditSceneLayer { edit: freemix.engine.SceneLayerEdit { scene, layer: extra, change: .Remove } },
+        .RemoveInput { input: four },
+    ]
+    for command in steps {
+        show = riu_do(show, command)
+        assert riu_reopened(project, show)?.grading == show.grading
+    }
+    // Removing the input forgot who follows the grade, but not who made it.
+    assert show.history.undo.len() == 1 && riu_issue(show, undo) == "grade_in_use"
+    // Taking the grade off is a step of its own, so undo first puts it on again.
+    let off = riu_do(show, .Grade { target: .Layer { scene, layer }, edit: .Assign { source: .None } })
+    let on = riu_do(off, undo)
+    assert on.grading == show.grading && riu_issue(on, undo) == "grade_in_use"
+    // From there the grade can be removed, and every step back and forth can be saved.
+    let gone = riu_do(off, .Grade { target: .Program, edit: .RemoveLibrary { id: 7 } })
+    assert gone.grading.grades.is_empty() && riu_reopened(project, gone)?.grading == gone.grading
+    let at = gone.clone()
+    for (command, want) in [(undo.clone(), off.grading.clone()), (undo.clone(), show.grading.clone()),
+        (redo.clone(), off.grading.clone()), (redo.clone(), gone.grading.clone())] {
+        at = riu_do(at, command)
+        assert at.grading == want && riu_reopened(project, at)?.grading == want
+    }
+}
+
+test "removal in use: a script that a loaded cue names stays until the cue is gone" {
+    let project = aat_project()?
+    project.scripts = [freemix.model.Script { id: 1, name: "Opening", source: "wait 5\ncut 3\n" },
+        freemix.model.Script { id: 2, name: "Spare", source: "wait 5\n" }]
+    project.cue_lists = [freemix.model.CueList { id: 1, name: "Main", cues: [cw_cue(1, [.Script { script: 1 }]), cw_cue(2, [.Cut])] }]
+    let show = freemix.engine.from_project(project)?
+    assert riu_issue(show, .RemoveScript { script: 1 }) == "cue_reference"
+    let _ = riu_reopened(project, riu_do(show, .RemoveScript { script: 2 }))?
+    let free = riu_do(show, .EditCues { edit: freemix.engine.CueListEdit { change: .RemoveCue { list: 1, cue: 1 } } })
+    let at = riu_do(free, .RemoveScript { script: 1 })
+    assert riu_reopened(project, at)?.scripts.len() == 1
+    // Undo brings the script back before the cue that names it.
+    for scripts in [2u64, 2] {
+        at = riu_do(at, .Undo { expected_edit: .None })
+        assert riu_reopened(project, at)?.scripts.len() == scripts
+    }
+    assert riu_issue(at, .RemoveScript { script: 1 }) == "cue_reference"
+}

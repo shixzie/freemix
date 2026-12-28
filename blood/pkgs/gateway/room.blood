@@ -97,6 +97,8 @@ priv struct RoomState {
     hands: Vec<RoomHand> = []
     /// The statistics page's lines, "en|es|en|es": the name, then the rest.
     stats: Vec<str>
+    /// The project's guides in words. The page asks for the layer again when they change.
+    guides: str
 }
 
 @derive(Eq, Show, std.Json)
@@ -427,7 +429,7 @@ priv fn room_state(room: std.sync.Mutex<RoomDesk>, caller: freemix.ingress.Calle
     }
     let (outs, free) = room.with { desk => (desk.outs.clone(), desk.free) }
     let (cameras, stats) = room_crew(room, role, token, now)
-    let state = RoomState { at: now, shape: "", view: freemix.webui.room_view(model, snapshot, lit, cued), sound: room_sound(caller, token, aux), outs, free, cues: room_cues(caller), cameras, stats }
+    let state = RoomState { at: now, shape: "", view: freemix.webui.room_view(model, snapshot, lit, cued), sound: room_sound(caller, token, aux), outs, free, cues: room_cues(caller), cameras, stats, guides: snapshot.project_guides.line() }
     state.shape = room_shape(state, role)
     if !state.view.bars.is_empty() { state.hands = room_bars(token) ?? [] }
     room.with { mut desk =>

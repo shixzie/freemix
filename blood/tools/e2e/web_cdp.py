@@ -7,6 +7,7 @@ import base64, json, os, queue, re, shutil, signal, socket, struct, subprocess, 
 WORK = os.environ["FM_WORK"]
 BIN = os.environ["FM_BIN"]
 CHECKS = [0]
+UNJUDGED = []  # what a starved machine did not let the story judge; without a failure it ends with NO VERDICT and 75
 
 
 class Failed(Exception):
@@ -408,8 +409,12 @@ def story(run):
         held.append(browser.close)
         print("browser %s" % browser.version, flush=True)
         line = run(browser, held)
-        print("PASS %s: %d checks, %s, %s" % (os.path.basename(sys.argv[0])[:-3], CHECKS[0], browser.version, line), flush=True)
-        code = 0
+        if UNJUDGED:
+            print("NO VERDICT: %s" % "; ".join(UNJUDGED), flush=True)
+            code = 75
+        else:
+            print("PASS %s: %d checks, %s, %s" % (os.path.basename(sys.argv[0])[:-3], CHECKS[0], browser.version, line), flush=True)
+            code = 0
     except Failed as why:
         print("FAIL %s" % why, flush=True)
         code = 1
