@@ -24,6 +24,10 @@ priv layer ImportDesk(files: Vec<ImportFile>): freemix.server.ImportHost, freemi
         -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
         DaemonMaintenance.show_linger(caller, cmd)?
     }
+    fn arrive() -> u64 { DaemonMaintenance.show_arrive() }
+    fn arrived_at(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, place: u64) { DaemonMaintenance.show_arrived_at(caller, cmd, place) }
+    fn overtaken(cmd: freemix.protocol.CommandMessage, place: u64) -> bool { DaemonMaintenance.show_overtaken(cmd, place) }
+    fn kept_back(oldest: u64) { DaemonMaintenance.show_kept_back(oldest) }
     fn waiting() -> Option<freemix.ingress.ShowMark> { DaemonMaintenance.show_waiting() }
     fn settled(mark: freemix.ingress.ShowMark, hold: bool) -> bool { DaemonMaintenance.show_settled(mark, hold) }
     fn begin_import(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage,

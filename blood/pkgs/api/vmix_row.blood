@@ -50,11 +50,13 @@ pub struct VmixRow {
     left: Option<freemix.ingress.PreviewBook>
     /// See `VmixOp.begins_takes`.
     stirs: bool
+    /// See `VmixCall.place`.
+    place: u64 = 0
 }
 
 fn VmixJob.into_row(job: VmixJob, end: Option<ApiError>) -> VmixRow {
     VmixRow { caller: job.sender ?? job.caller, commands: job.row.clone(), aims: job.aims.clone(), after: job.after.clone(), order: job.order.clone(), end: end.clone(),
-        revision: job.revision, now_ms: job.now_ms, left: job.call.aimed.clone(), stirs: job.call.op.begins_takes() }
+        revision: job.revision, now_ms: job.now_ms, left: job.call.aimed.clone(), stirs: job.call.op.begins_takes(), place: job.call.place }
 }
 
 /// Whether a command of the function was accepted, so that it must not be carried out a second time.
@@ -67,6 +69,17 @@ pub fn VmixRow.previews(row: VmixRow, before: freemix.ingress.PreviewBook) -> fr
     for i in 0..row.done { book.follow(row.commands[i].payload) }
     if row.stirs { book.lose(0) }
     book
+}
+
+/// Whether somebody has moved one of its controls after the function came, and still waits for that.
+fn VmixRow.overtaken(row: VmixRow) -> bool needs { freemix.ingress.Authority } {
+    if row.place == 0 { return false }
+    for command in row.commands { if freemix.ingress.Authority.overtaken(command, row.place) { return true } }
+    false
+}
+
+fn VmixRow.tell_place(row: VmixRow, at: u64) needs { freemix.ingress.Authority } {
+    if row.place != 0 { freemix.ingress.Authority.arrived_at(row.sender(at), row.commands[at], row.place) }
 }
 
 /// The caller of one command.
@@ -88,6 +101,7 @@ pub fn VmixRow.go_on(mut row: VmixRow, mut presets: VmixPresets) -> Option<Resul
     while row.done < row.commands.len() {
         let asked = if row.done < row.sent { try freemix.ingress.Authority.outcome(row.caller, row.commands[row.done], false) } else {
             row.stand(row.done)
+            row.tell_place(row.done)
             let first = try freemix.ingress.Authority.submit(row.sender(row.done), row.commands[row.done])
             row.sent = row.done + 1
             if first is .Err(.Pending) { row.follow() }
@@ -168,6 +182,7 @@ fn VmixRow.stand(mut row: VmixRow, at: u64) {
 /// Puts the rest behind the one that waits. The authority drops them if that one is refused.
 fn VmixRow.follow(mut row: VmixRow) needs { freemix.ingress.Authority } {
     while row.sent < row.commands.len() {
+        row.tell_place(row.sent)
         let taken = try freemix.ingress.Authority.follow(row.sender(row.sent), row.commands[row.sent], row.commands[row.sent - 1].idempotency_key)
         let refusal: Option<ApiError> = match taken {
             .Ok(.None) => .None,

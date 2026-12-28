@@ -41,6 +41,8 @@ pub struct VmixTimed {
     pub begun_ms: u64
     pub lasts_ms: u64
     pub next_ms: u64
+    /// Of the function that began it, for each of its steps. See `VmixCall.place`.
+    pub place: u64 = 0
 }
 
 /// The first picture that a delay recording holds.
@@ -57,7 +59,7 @@ pub struct VmixDelayMark {
 /// How often the first step may come depends on the task.
 priv fn vmix_begin(mut presets: VmixPresets, job: VmixJob, move task: VmixTask, lasts_ms: u64) {
     let next_ms = if task is .Fade { .. } | .Layers { .. } { job.now_ms } else if task is .MarkOut { .. } { job.now_ms.saturating_add(500) } else { job.now_ms.saturating_add(lasts_ms) }
-    presets.timed.push(VmixTimed { task: move task, caller: job.caller, begun_ms: job.now_ms, lasts_ms, next_ms })
+    presets.timed.push(VmixTimed { task: move task, caller: job.caller, begun_ms: job.now_ms, lasts_ms, next_ms, place: job.call.place })
 }
 
 priv fn vmix_timed_room(presets: VmixPresets) fails { ApiError } {
@@ -94,12 +96,15 @@ pub fn vmix_tick(mut presets: VmixPresets, now_ms: u64) needs { VmixHost } {
         }
         let id = "vmix-timed-${now_ms}-${number}-${snapshot.revision}"
         let job = VmixJob { caller: row.caller, snapshot: snapshot.clone(), state: snapshot_compat_state(snapshot),
-            call: VmixCall { function: "", op: .Undo, parameters: [] }, id, now_ms, revision: snapshot.revision }
+            call: VmixCall { function: "", op: .Undo, parameters: [], place: row.place }, id, now_ms, revision: snapshot.revision }
         // An earlier step of this call has moved the show on.
         if number > 1 { if (try freemix.ingress.Authority.snapshot()) is .Ok(fresh) { job.revision = fresh.revision } }
         let .Ok(next) = (try vmix_step(mut job, mut presets, row)) else { continue }
         // A step that waits for the disk counts as made: the next one looks at the show after it.
         let sent = job.into_row(.None)
+        // Whoever moves the fader meanwhile has it, also while that move waits for the disk. On a slow one the next step
+        // would always be sent before it.
+        if row.task is .Fade { .. } && sent.overtaken() { continue }
         match sent.go_on(mut presets) {
             .Some(.Err(_)) => continue,
             .Some(.Ok(_)) => {},
