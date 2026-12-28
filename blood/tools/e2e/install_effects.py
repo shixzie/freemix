@@ -76,8 +76,9 @@ def judge(want, path):
         longest = max(longest, gap)
     print(f"the first with both is number {first}; after it {both} of {count - first} have both, and the longest run that lacks one is {longest}")
     if want == "plain": return count >= 60 and plain == count
-    # Pictures before the helpers are warm, or after a miss, are plain. Nothing else may appear. A helper that died would warm up
-    # anew for longer than a second, which is 30 pictures.
+    # Pictures before the helpers are warm, or after a miss, are plain. Nothing else may appear. An effect that stays away for
+    # more than a second, which is 30 pictures, is refused. A helper that is killed once is back sooner (18 pictures when it was
+    # tried, 14 in a run without a fault), so install_effects.sh compares the helpers' PIDs for that.
     others = sum(not (near(n, 80, MIRROR) or near(n, 80, WHITE)) or not (near(n, 240, TINT) or near(n, 240, WHITE)) for n in range(1, count))
     if others: print(f"{others} pictures are neither")
     return both >= 100 and others == 0 and longest <= 30 and 2 * both > count - first
