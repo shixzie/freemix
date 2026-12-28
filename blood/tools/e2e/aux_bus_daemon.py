@@ -209,10 +209,11 @@ class Show:
         everything = sorted(hz for l, r, _ in TONES.values() for hz in (l, r))
         for what, start, then in self.marks:
             worst, loudest, heard = 0.0, -math.inf, 0
+            first = round(start * RATE)     # once: both ends cut on their own can lose a sample
             for title, x in sound.items():
                 track = title[4:] if title.startswith("Aux ") else title
                 for side in (0, 1):
-                    part = x[2 * int(start * RATE) + side:2 * int((start + 1) * RATE) + side:2]
+                    part = x[2 * first + side:2 * (first + RATE) + side:2]
                     if len(part) != RATE:
                         check("%s: a second of %s" % (what, title), False, len(part))
                     part = fold(part)
