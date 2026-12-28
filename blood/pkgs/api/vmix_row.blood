@@ -178,28 +178,51 @@ fn VmixRow.finish(mut row: VmixRow, mut presets: VmixPresets) needs { VmixHost }
 
 fn VmixRow.stands_apart(row: VmixRow, at: u64) -> bool { at < row.apart.len() && row.apart[at].is_some() }
 
+fn VmixRow.apart_name(row: VmixRow, at: u64) -> str {
+    match row.apart[at] {
+        .Some(name) => name.clone(),
+        .None => "".clone(),
+    }
+}
+
 /// Like `finish`, for the commands that stand apart. All are sent before the first answer is waited for, and the caller waits
 /// one time for all of them: what has no answer then is told as unknown, and may still be carried out.
 fn VmixRow.finish_apart(mut row: VmixRow) needs { freemix.ingress.Authority } fails { ApiError } {
     let answers: Vec<Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>> = []
     while row.stands_apart(answers.len()) {
         let at = answers.len()
+        row.tell_place(at)
         answers.push(try freemix.ingress.Authority.submit(row.sender(at), row.commands[at]))
     }
+    // The queue ends them in their order: behind the first without an answer none has one.
+    let lost: Option<ApiError> = .None
     let waited = false
     for at in 0..answers.len() {
         if answers[at] is .Err(.Pending) {
-            answers[at] = if waited { try freemix.ingress.Authority.outcome(row.caller, row.commands[at], true) }
+            let later = if waited { try freemix.ingress.Authority.outcome(row.caller, row.commands[at], true) }
                 else { try freemix.ingress.Authority.linger(row.sender(at), row.commands[at]) }
+            answers[at] = move later
             waited = true
         }
+        if lost.is_none() && answers[at] is .Err(.Pending) | .Err(.OutcomeUnknown { .. }) { lost = .Some(row.unsure_from(at)) }
         row.take(answers[at])?
     }
+    if lost.is_some() { row.end = lost.clone() }
+}
+
+/// What is told when the commands from `at` on, which stand apart, have no answer yet. A refusal before them goes first.
+fn VmixRow.unsure_from(row: VmixRow, at: u64) -> ApiError {
+    let name = row.apart_name(at)
+    let last = row.apart_name(row.apart.len() - 1)
+    let who = if name == last { name.clone() } else { "${name} and those after it" }
+    let before = match row.end { .Some(why) => "${why.message()}; ", .None => "".clone() }
+    .Unavailable { detail: "${before}${who}: outcome unknown: ${freemix.ingress.PENDING_WORDS}; ${LOOK_FIRST_WORDS}; the vMix listener waits for the answer" }
 }
 
 /// The first is on its way. What stands apart enters the authority's queue by itself.
 fn VmixRow.send_rest(mut row: VmixRow) needs { freemix.ingress.Authority } {
     while row.stands_apart(row.sent) {
+        row.tell_place(row.sent)
         // Whatever else it is told now, it is told again when its turn comes.
         if !((try freemix.ingress.Authority.submit(row.sender(row.sent), row.commands[row.sent])) is .Err(.Pending)) { return }
         row.sent += 1
@@ -239,7 +262,8 @@ fn VmixRow.take(mut row: VmixRow, answer: Result<freemix.protocol.CommandResult,
     let at = row.done
     let .Err(why) = (try row.count(answer)) else { return }
     if !row.stands_apart(at) { fail why.clone() }
-    if row.end.is_none() { row.end = .Some(vmix_named_refusal(row.apart[at] ?? "", why)) }
+    let name = row.apart_name(at)
+    if row.end.is_none() { row.end = .Some(vmix_named_refusal(name, why)) }
     row.done = at + 1
     row.sent = std.num.max(row.sent, row.done)
 }
