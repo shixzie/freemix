@@ -3,6 +3,13 @@ namespace freemix.capture_node
 // The receiving end, inside the studio. Choices are kept by input, so a node
 // that drops out and returns resumes on the same input with the same tally.
 
+/// The longest pause before a node that leaves a question for a source without
+/// an answer is asked again. It starts with `retry_ms`.
+priv const RELAY_ASK_AGAIN_MS: u64 = 30_000
+/// Ended streams of one node that wait for its word, once it left a question
+/// without an answer. What it still sends for an older one breaks the protocol.
+priv const RELAY_UNANSWERED: u64 = 32
+
 pub struct RelayDeskConfig {
     pub listen: BrokerEndpoint
     pub engine: EngineIdentity
@@ -93,6 +100,9 @@ priv struct RelayWant {
     format: Option<freemix.io.CaptureFormat> = .None
     sound: Option<RelaySound> = .None
     retry_ns: u64 = 0
+    /// When `stream` was asked for, and how often in a row nothing came back.
+    asked_ns: u64 = 0
+    unanswered: u64 = 0
     next_picture: u64 = 0
     next_sound: u64 = 0
     picture_pts: Option<u64> = .None
@@ -129,6 +139,8 @@ priv struct RelayPeer {
     asked_ns: u64 = 0
     /// It sent something that is not a picture.
     broken: bool = false
+    /// It takes nothing, and a message to it was lost.
+    choked: bool = false
     speaker: bool = false
     returns: u64 = 0
 }
@@ -259,10 +271,11 @@ priv fn relay_peer(d: RelayDesk, conn: u64) -> Option<u64> {
     .None
 }
 
-/// A full queue shows as a stall at the next write.
+/// A node whose queue is full misses this, so the next `pump` cuts it off. It
+/// comes back by itself and is then told everything anew.
 priv fn relay_say_node(mut d: RelayDesk, peer: u64, message: RelayToNode) {
     let json = std.json.encode(message)
-    let _ = try relay_put_control(mut d.peers[peer].lane, json)
+    if (try relay_put_control(mut d.peers[peer].lane, json)).is_err() { d.peers[peer].choked = true }
 }
 
 priv fn relay_send_tally(mut d: RelayDesk, want: u64) {
@@ -294,10 +307,33 @@ priv fn relay_unwant(mut d: RelayDesk, want: u64, reason: RelayStop) {
     relay_down(mut d, want, reason)
 }
 
+/// Takes back a question that the node left without an answer, and waits a
+/// little longer each time before the next.
+priv fn relay_unanswered(mut d: RelayDesk, want: u64, now_ns: u64) {
+    let conn = d.wants[want].conn
+    relay_unwant(mut d, want, .Link)
+    d.wants[want].report.refused = .Some(.Link)
+    d.wants[want].unanswered += 1
+    let pause = BackoffPolicy { initial_ms: d.config.retry_ms, maximum_ms: std.num.max<u64>(d.config.retry_ms, RELAY_ASK_AGAIN_MS) }
+    d.wants[want].retry_ns = now_ns.saturating_add(pause.delay_for_attempt(d.wants[want].unanswered) * 1_000_000)
+    let .Some(p) = relay_peer(d, conn) else { return }
+    while d.peers[p].closing.len() > RELAY_UNANSWERED {
+        let old = d.peers[p].closing[0]
+        relay_without(mut d.peers[p].closing, old)
+        relay_forget(mut d.peers[p].lane, old)
+    }
+}
+
 /// Asks for every wanted source its node offers and its grant allows.
 priv fn relay_open_wants(mut d: RelayDesk, now_ns: u64) {
     for i in 0..d.wants.len() {
-        if d.wants[i].stream != 0 || now_ns < d.wants[i].retry_ns { continue }
+        if d.wants[i].stream != 0 {
+            if !d.wants[i].report.live && now_ns.saturating_sub(d.wants[i].asked_ns) >= d.config.stall_ms * 1_000_000 {
+                relay_unanswered(mut d, i, now_ns)
+            }
+            continue
+        }
+        if now_ns < d.wants[i].retry_ns { continue }
         let choice = d.wants[i].choice.clone()
         let place: Option<u64> = .None
         let picked: Option<RelayOffer> = .None
@@ -324,9 +360,12 @@ priv fn relay_open_wants(mut d: RelayDesk, now_ns: u64) {
             d.wants[i].retry_ns = now_ns.saturating_add(d.config.retry_ms * 1_000_000)
             continue
         }
+        // Asked by a later turn, once the node has taken some of what waits.
+        if !relay_control_room(d.peers[p].lane) { continue }
         let stream = d.next_stream
         d.next_stream += 1
         d.wants[i].stream = stream
+        d.wants[i].asked_ns = now_ns
         d.wants[i].conn = d.peers[p].lane.conn
         d.wants[i].format = format
         d.wants[i].sound = sound
@@ -434,6 +473,13 @@ priv fn relay_hello(
     let session = SessionToken { session: d.next_session, generation: relay_generation(mut d, node_id) }
     d.next_session += 1
     d.peers[p].member = .Some(RelayMember { grant: g.clone(), name: name.clone(), offers: offers.clone() })
+    // What an earlier connection left without an answer says nothing about this one.
+    for w in mut d.wants {
+        if w.unanswered > 0 && w.choice.node_id == node_id {
+            w.unanswered = 0
+            w.retry_ns = 0
+        }
+    }
     let engine = d.config.engine.clone()
     relay_say_node(mut d, p, .Welcome { session, engine })
 }
@@ -464,6 +510,7 @@ priv fn relay_opened(mut d: RelayDesk, conn: u64, stream: u64, sound: bool, codi
     }
     d.wants[i].report.coding = coding
     d.wants[i].report.live = true
+    d.wants[i].unanswered = 0
     d.wants[i].report.refused = .None
     d.wants[i].report.opens += 1
     d.events.push(RelayDeskEvent.Live { input: d.wants[i].input, format: d.wants[i].format, sound: d.wants[i].sound })
@@ -480,6 +527,7 @@ priv fn relay_closed(mut d: RelayDesk, conn: u64, stream: u64, reason: RelayStop
     if ours { return }
     let .Some(i) = relay_want_of(d, conn, stream) else { fail RelayFault.Protocol }
     relay_down(mut d, i, reason)
+    d.wants[i].unanswered = 0
     d.wants[i].report.refused = .Some(reason)
     d.wants[i].retry_ns = now_ns.saturating_add(d.config.retry_ms * 1_000_000)
 }
@@ -746,5 +794,6 @@ pub fn RelayDesk.pump(mut d: RelayDesk, now_ns: u64) needs { RelayLink, RelayGat
     for conn in conns {
         let .Some(p) = relay_peer(d, conn) else { continue }
         if (try relay_write(mut d.peers[p].lane, 1, stall, now_ns)) is .Err(fault) { relay_drop(mut d, p, fault) }
+        else if d.peers[p].choked { relay_drop(mut d, p, .Stalled) }
     }
 }

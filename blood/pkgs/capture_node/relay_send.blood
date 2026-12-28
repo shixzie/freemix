@@ -105,6 +105,10 @@ pub struct RelayNode {
     priv config: RelayNodeConfig
     priv broker: CaptureBroker
     priv offers: Vec<RelayOffer>
+    /// The studio was told of `offers` as they are now.
+    priv listed: bool = false
+    /// A message found the queue full, so the studio does not know everything.
+    priv choked: bool = false
     priv phase: RelayPhase = .Stopped
     priv fault: Option<RelayFault> = .None
     priv trust: Option<RelayTrust> = .None
@@ -129,7 +133,7 @@ pub struct RelayNode {
 
 pub fn RelayNode.new(move config: RelayNodeConfig, offers: Vec<RelayOffer>) -> RelayNode fails { RelayFault } {
     if !relay_text_ok(config.node_id, 128) || !relay_text_ok(config.node_name, 128) || !relay_text_ok(config.session_id, 128)
-        || (!config.token.is_empty() && !relay_token_ok(config.token)) || !relay_offers_ok(offers) || config.studio.port == 0
+        || (!config.token.is_empty() && !relay_token_ok(config.token)) || !relay_offers_ok(offers) || !relay_offers_fit(offers) || config.studio.port == 0
         || (try BackoffPolicy.new(config.backoff.initial_ms, config.backoff.maximum_ms)).is_err()
         || config.window == 0 || config.window > 8 || config.sound_queue == 0 || config.sound_queue > 256
         || config.picture_mbits == 0 || config.picture_mbits > RELAY_MAX_PICTURE_MBITS || config.stall_ms < 1_000 || config.stall_ms > 60_000 || config.max_streams == 0 || config.max_streams > 32
@@ -192,7 +196,23 @@ priv fn relay_say_studio(mut n: RelayNode, message: RelayToStudio) fails { Relay
     let .Some(lane) = n.lane.take() else { fail RelayFault.Closed }
     let result = try relay_put_control(mut lane, json)
     n.lane = .Some(move lane)
+    if result is .Err(.Stalled) { n.choked = true }
     result?
+}
+
+/// Whether a list fits into one message, also beside the names of a hello.
+priv fn relay_offers_fit(offers: Vec<RelayOffer>) -> bool {
+    std.json.encode(RelayToStudio.Offers { offers: offers.clone() }).len() + 2_048 <= RELAY_CONTROL_BYTES
+}
+
+/// Tells the studio of a list that it does not have yet. It may have changed
+/// after the hello, and it waits while the queue is full.
+priv fn relay_node_list(mut n: RelayNode) {
+    if n.listed || !(n.phase is .Live) { return }
+    let room = if n.lane is .Some(l) { relay_control_room(l) } else { false }
+    if !room { return }
+    let offers = n.offers.clone()
+    n.listed = (try relay_say_studio(mut n, .Offers { offers })).is_ok()
 }
 
 /// Removes one stream and its publication, and tells the host to stop.
@@ -225,6 +245,8 @@ priv fn relay_node_hang_up(mut n: RelayNode, fault: RelayFault, now_ns: u64) nee
     let _ = try n.broker.disconnect(now_ns / 1_000_000, "relay link closed")
     n.trust = .None
     n.returned = []
+    n.listed = false
+    n.choked = false
 }
 
 priv fn relay_node_fail(mut n: RelayNode, fault: RelayFault, now_ns: u64) needs { RelayLink } {
@@ -312,9 +334,11 @@ pub fn RelayNode.end(mut n: RelayNode, stream: u64) {
     }
 }
 
-/// Replaces the list of sources. Streams whose source is gone end.
+/// Replaces the list of sources. Streams whose source is gone end. Fails only
+/// for a list that can never be sent, and then keeps the old one.
 pub fn RelayNode.offer(mut n: RelayNode, offers: Vec<RelayOffer>) fails { RelayFault } {
-    if !relay_offers_ok(offers) { fail RelayFault.Config }
+    if !relay_offers_ok(offers) || !relay_offers_fit(offers) { fail RelayFault.Config }
+    if n.offers != offers { n.listed = false }
     n.offers = offers.clone()
     let gone: Vec<u64> = []
     for s in n.streams {
@@ -327,7 +351,7 @@ pub fn RelayNode.offer(mut n: RelayNode, offers: Vec<RelayOffer>) fails { RelayF
         if !kept { gone.push(s.stream) }
     }
     for stream in gone { n.end(stream) }
-    if n.phase is .Live { relay_say_studio(mut n, .Offers { offers: offers.clone() })? }
+    relay_node_list(mut n)
 }
 
 // ---------------------------------------------------------------- media
@@ -594,6 +618,7 @@ priv fn relay_node_greet(mut n: RelayNode, now_ns: u64) needs { RelayLink } fail
         protocol: RELAY_PROTOCOL, token: n.config.token.clone(), node_id: n.config.node_id.clone(),
         node_name: n.config.node_name.clone(), session_id: n.config.session_id.clone(), offers: n.offers.clone(),
     })?
+    n.listed = true
 }
 
 priv fn relay_node_step(mut n: RelayNode, now_ns: u64) needs { RelayLink } fails { RelayFault } {
@@ -604,6 +629,8 @@ priv fn relay_node_step(mut n: RelayNode, now_ns: u64) needs { RelayLink } fails
     if n.phase is .Dialing { relay_node_greet(mut n, now_ns)? }
     if !(n.phase is .Greeting | .Live) { return }
     relay_node_read(mut n, now_ns)?
+    if n.choked { fail RelayFault.Stalled }
+    relay_node_list(mut n)
     let .Some(lane) = n.lane.take() else { fail RelayFault.Closed }
     let wrote = try relay_write(mut lane, relay_node_window(n), n.config.stall_ms * 1_000_000, now_ns)
     n.lane = .Some(move lane)

@@ -283,11 +283,16 @@ priv struct RelayLane {
 
 priv fn relay_lane(conn: u64, now_ns: u64) -> RelayLane { RelayLane { conn, wrote_ns: now_ns, heard_ns: now_ns } }
 
-priv fn relay_put_control(mut lane: RelayLane, json: str) fails { RelayFault } {
+/// Whether another control message may wait.
+priv fn relay_control_room(lane: RelayLane) -> bool {
     let count: u64 = 0
     for r in lane.waiting { if r.header.kind == .Control { count += 1 } }
+    count < RELAY_CONTROLS
+}
+
+priv fn relay_put_control(mut lane: RelayLane, json: str) fails { RelayFault } {
     if json.len() > RELAY_CONTROL_BYTES { fail RelayFault.Config }
-    if count >= RELAY_CONTROLS { fail RelayFault.Stalled }
+    if !relay_control_room(lane) { fail RelayFault.Stalled }
     let body: Vec<u8> = Vec.with_capacity(json.len())
     body.push_str(json)
     lane.waiting.push(RelayRecord { header: RelayHeader { kind: .Control, length: body.len() }, body: move body })

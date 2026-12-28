@@ -1,0 +1,302 @@
+namespace freemix.capture_node
+
+// What one end says must reach the other, or be said again: the node's list,
+// and the studio's question for a source. A node by hand stands for one that
+// does not answer, since a real one always does.
+
+/// The far end of one connection, played by the test.
+priv struct AgainHand { conn: u64, inbox: RelayInbox = RelayInbox {} }
+
+priv fn again_offers() -> Vec<RelayOffer> { [relay_test_offer(1, .Screen, "screen:1"), relay_test_offer(2, .Camera, "camera:2")] }
+
+/// A node by hand that has said hello and offers a screen and a camera.
+priv fn again_hand() -> AgainHand needs { RelayLink } fails { RelayLinkError } {
+    let conn = RelayLink.dial(BrokerEndpoint { host: "127.0.0.1", port: 9_000 })?
+    relay_test_say(conn, .Hello {
+        protocol: RELAY_PROTOCOL, token: RELAY_TEST_TOKEN, node_id: "desk", node_name: "Hand", session_id: "s", offers: again_offers(),
+    })?
+    AgainHand { conn }
+}
+
+/// Everything the studio has said since the last call.
+priv fn again_hear(mut h: AgainHand) -> Vec<RelayToNode> needs { RelayLink, std.test.Asserts } fails { RelayLinkError, RelayFault } {
+    let out: Vec<RelayToNode> = []
+    while RelayLink.recv(h.conn, 65_536)? is .Data { bytes } {
+        let at: u64 = 0
+        while at < bytes.len() {
+            at += relay_feed(mut h.inbox, bytes[at..bytes.len()])?
+            if h.inbox.ready.take() is .Some(r) {
+                let text = std.text.from_utf8_slice(r.body.view_of()) catch { _ => fail RelayFault.Protocol }
+                out.push(std.json.decode<RelayToNode>(text) catch { _ => fail RelayFault.Protocol })
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+priv struct AgainOpen { at_ms: u64, stream: u64, source: u64 }
+
+/// Answers pings, and every question for the screen. Questions for the camera
+/// are only noted, and so is what the studio takes back.
+priv fn again_turn(mut h: AgainHand, now_ms: u64, mut asked: Vec<AgainOpen>, mut closed: Vec<u64>)
+    needs { RelayLink, std.test.Asserts } fails { RelayLinkError, RelayFault } {
+    for m in again_hear(mut h)? {
+        match m {
+            .Ping { id, .. } => relay_test_say(h.conn, .Pong { id, node_ns: now_ms * 1_000_000 })?,
+            .Open { stream, source, .. } => {
+                if source == 1 { relay_test_say(h.conn, .Opened { stream, sound: true, coding: .Raw })? }
+                else { asked.push(AgainOpen { at_ms: now_ms, stream, source }) }
+            }
+            .Close { stream } => closed.push(stream),
+            _ => (),
+        }
+    }
+}
+
+/// Fills what waits for the first node, whose connection takes nothing.
+priv fn again_fill(mut d: RelayDesk) fails { RelayFault } {
+    let more = true
+    while more { more = (try relay_put_control(mut d.peers[0].lane, std.json.encode(RelayToNode.Seen { stream: 99, sequence: 1 }))).is_ok() }
+}
+
+/// Writes one control record as the studio does.
+priv fn again_say(conn: u64, message: RelayToNode) needs { RelayLink } fails { RelayLinkError } {
+    let json = std.json.encode(message)
+    let bytes = relay_encode_header(RelayHeader { kind: .Control, length: json.len() })
+    bytes.push_str(json)
+    let _ = RelayLink.send(conn, bytes.view_of())?
+}
+
+test "capture relay: a list that changes between the hello and the welcome reaches the studio" {
+    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
+        let d = relay_test_desk()?
+        let n = RelayNode.new(relay_test_config("desk", RELAY_TEST_TOKEN), [])?
+        n.permit(.ScreenRecording, .Granted)
+        n.start()
+        d.choose(4, relay_test_choice("desk", "screen:1"))?
+        // The hello leaves with an empty list; the studio has not read it yet.
+        n.pump(RELAY_TEST_AHEAD)
+        assert n.status().phase == .Greeting && RelayTestWire.moved() > 0
+        n.offer([relay_test_offer(1, .Screen, "screen:1")])?
+        let now = relay_test_run(mut n, mut d, 10, 20)
+        assert n.status().phase == .Live && d.listings().len() == 1
+        assert d.report(4) is .Some(r) && r.live && r.opens == 1
+
+        // The same with a source that goes away meanwhile.
+        RelayTestWire.cut()
+        now = relay_test_run(mut n, mut d, now, 2)
+        while !(n.status().phase is .Greeting) {
+            now += 10
+            n.pump(now * 1_000_000 + RELAY_TEST_AHEAD)
+        }
+        n.offer([])?
+        let _ = relay_test_run(mut n, mut d, now, 20)
+        assert n.status().phase == .Live && d.listings().is_empty()
+    } }
+}
+
+test "capture relay: a list that finds the queue full is sent once there is room" {
+    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
+        let d = relay_test_desk()?
+        let n = RelayNode.new(relay_test_config("desk", RELAY_TEST_TOKEN), [])?
+        n.permit(.ScreenRecording, .Granted)
+        n.start()
+        d.choose(4, relay_test_choice("desk", "screen:1"))?
+        let now = relay_test_run(mut n, mut d, 0, 20)
+        assert n.status().phase == .Live && d.listings().is_empty()
+        RelayTestWire.tune(1_048_576, 0)
+        let .Some(lane) = n.lane.take() else { assert false; return }
+        let more = true
+        while more { more = (try relay_put_control(mut lane, std.json.encode(RelayToStudio.Speaker { on: false }))).is_ok() }
+        n.lane = .Some(move lane)
+        let _ = try n.offer([relay_test_offer(1, .Screen, "screen:1")])
+        now = relay_test_run(mut n, mut d, now, 5)
+        RelayTestWire.tune(1_048_576, 67_108_864)
+        let _ = relay_test_run(mut n, mut d, now, 60)
+        assert n.status().phase == .Live && n.status().connections == 1 && d.listings().len() == 1
+        assert d.report(4) is .Some(r) && r.live
+    } }
+}
+
+test "capture relay: a real node answers every question in the turn it reads it, so none stays open" {
+    provide { RelayTestWireMemory } { provide { RelayTestLink } {
+        // The studio is played by hand here.
+        let door = RelayLink.listen(BrokerEndpoint { host: "127.0.0.1", port: 9_000 })?
+        let n = RelayNode.new(relay_test_config("desk", RELAY_TEST_TOKEN), again_offers())?
+        n.permit(.ScreenRecording, .Granted)
+        n.start()
+        n.pump(0)
+        let .Some(arrival) = RelayLink.accept(door)? else { assert false; return }
+        again_say(arrival.id, .Welcome { session: SessionToken { session: 1, generation: 1 }, engine: relay_test_engine("studio") })?
+        let good = Option.Some(relay_test_format(.Bgra))
+        let other = Option.Some(relay_test_format(.Nv12))
+        // Opened; busy; no such source; no such format; not permitted; nothing asked for.
+        again_say(arrival.id, .Open { stream: 1, source: 1, format: good, sound: true })?
+        again_say(arrival.id, .Open { stream: 2, source: 1, format: good, sound: true })?
+        again_say(arrival.id, .Open { stream: 3, source: 9, format: good, sound: true })?
+        again_say(arrival.id, .Open { stream: 4, source: 2, format: other, sound: true })?
+        again_say(arrival.id, .Open { stream: 5, source: 2, format: good, sound: true })?
+        again_say(arrival.id, .Open { stream: 6, source: 2, format: .None, sound: false })?
+        again_say(arrival.id, .Ping { id: 1, trip_us: 0 })?
+        n.pump(10_000_000)
+        let inbox = RelayInbox {}
+        let answers: Vec<str> = []
+        while RelayLink.recv(arrival.id, 65_536)? is .Data { bytes } {
+            let at: u64 = 0
+            while at < bytes.len() {
+                at += relay_feed(mut inbox, bytes[at..bytes.len()])?
+                let .Some(r) = inbox.ready.take() else { continue }
+                match std.json.decode<RelayToStudio>(std.text.from_utf8_slice(r.body.view_of())?)? {
+                    .Opened { stream, .. } => answers.push("opened ${stream}"),
+                    .Closed { stream, reason } => answers.push("closed ${stream} ${std.json.encode(reason)}"),
+                    .Pong { id, .. } => answers.push("pong ${id}"),
+                    _ => (),
+                }
+            }
+        }
+        // The answer to the ping comes last: a studio that hears it has every answer.
+        let want: [str] = ["opened 1", "closed 2 \"Busy\"", "closed 3 \"Source\"", "closed 4 \"Format\"", "closed 5 \"Permission\"", "closed 6 \"Format\"", "pong 1"]
+        assert answers.len() == want.len()
+        for i in 0..want.len() { if answers[i] != want[i] { std.test.fail_msg("${answers[i]}, not ${want[i]}") } }
+    } }
+}
+
+test "capture relay: a question without an answer is taken back and asked again, and a late answer does no harm" {
+    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
+        let d = relay_test_desk()?
+        let h = again_hand()?
+        d.choose(4, relay_test_choice("desk", "screen:1"))?
+        d.choose(5, relay_test_choice("desk", "camera:2"))?
+        let asked: Vec<AgainOpen> = []
+        let closed: Vec<u64> = []
+        let now: u64 = 0
+        while now < 20_000 && asked.len() < 2 {
+            d.pump(now * 1_000_000)
+            again_turn(mut h, now, mut asked, mut closed)?
+            now += 10
+        }
+        assert asked.len() == 2 && closed == [asked[0].stream].to_vec()
+        assert asked[1].stream > asked[0].stream
+        // Five seconds without an answer, then the usual second.
+        let waited = asked[1].at_ms - asked[0].at_ms
+        assert waited >= 6_000 && waited <= 6_050
+        // The other source of the node went on all the time.
+        assert d.peers.len() == 1 && d.report(4) is .Some(r) && r.live && r.opens == 1
+        assert d.report(5) is .Some(r) && !r.live && r.refused == .Some(.Link)
+
+        // Both answers at last, the first of them too late.
+        relay_test_say(h.conn, .Opened { stream: asked[0].stream, sound: true, coding: .Raw })?
+        let late = relay_encode_header(RelayHeader { kind: .Picture, length: 1_024, stream: asked[0].stream })
+        late.push_bytes(relay_test_picture(1u8).view_of())
+        let _ = RelayLink.send(h.conn, late.view_of())?
+        relay_test_say(h.conn, .Closed { stream: asked[0].stream, reason: .Studio })?
+        relay_test_say(h.conn, .Opened { stream: asked[1].stream, sound: true, coding: .Raw })?
+        d.pump(now * 1_000_000)
+        assert d.peers.len() == 1 && d.peers[0].closing.is_empty()
+        assert d.report(5) is .Some(r) && r.live && r.opens == 1 && r.pictures == 0 && r.refused.is_none()
+        // Once answered it is not asked again.
+        for _ in 0..1_000 {
+            now += 10
+            d.pump(now * 1_000_000)
+            again_turn(mut h, now, mut asked, mut closed)?
+        }
+        assert asked.len() == 2 && closed.len() == 1 && d.report(5) is .Some(r) && r.live
+    } }
+}
+
+test "capture relay: a node that never answers is asked ever less often, and costs the studio a bounded memory" {
+    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
+        let d = relay_test_desk()?
+        let h = again_hand()?
+        d.choose(4, relay_test_choice("desk", "screen:1"))?
+        d.choose(5, relay_test_choice("desk", "camera:2"))?
+        let asked: Vec<AgainOpen> = []
+        let closed: Vec<u64> = []
+        for i in 0..12_000u64 {
+            d.pump(i * 250_000_000)
+            again_turn(mut h, i * 250, mut asked, mut closed)?
+            assert d.peers.len() == 1 && d.peers[0].closing.len() <= 33 && d.peers[0].lane.inbox.limits.len() <= 35
+        }
+        // Fifty minutes: the first minute has five questions, a later one two.
+        assert asked.len() >= 60 && asked.len() <= 95
+        let gaps: Vec<u64> = []
+        for i in 1..asked.len() { gaps.push(asked[i].at_ms - asked[i - 1].at_ms) }
+        for i in 1..gaps.len() { assert gaps[i] + 500 >= gaps[i - 1] }
+        assert gaps[0] >= 6_000 && gaps[gaps.len() - 1] >= 34_000 && gaps[gaps.len() - 1] <= 36_000
+        assert d.report(4) is .Some(r) && r.live && r.opens == 1
+
+        // A node that comes back is asked at once.
+        RelayLink.close(h.conn)
+        d.pump(3_000_000_000_000)
+        assert d.peers.is_empty()
+        let again = again_hand()?
+        let before = asked.len()
+        for i in 0..5u64 {
+            d.pump(3_000_010_000_000 + i * 10_000_000)
+            again_turn(mut again, 3_000_010 + i * 10, mut asked, mut closed)?
+        }
+        assert asked.len() == before + 1
+    } }
+}
+
+test "capture relay: a question that finds the queue full goes out once there is room" {
+    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
+        let d = relay_test_desk()?
+        let n = relay_test_node("desk")?
+        let now = relay_test_run(mut n, mut d, 0, 20)
+        assert n.status().phase == .Live
+        RelayTestWire.tune(1_048_576, 0)
+        again_fill(mut d)?
+        d.choose(4, relay_test_choice("desk", "screen:1"))?
+        now = relay_test_run(mut n, mut d, now, 5)
+        assert d.report(4) is .Some(r) && !r.live
+        RelayTestWire.tune(1_048_576, 67_108_864)
+        // Long before a question without an answer would be repeated.
+        let _ = relay_test_run(mut n, mut d, now, 10)
+        assert d.report(4) is .Some(r) && r.live && r.opens == 1
+        assert n.status().phase == .Live && n.status().connections == 1
+    } }
+}
+
+test "capture relay: a node that cannot be told to stop is cut off, so it does not go on capturing" {
+    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
+        let d = relay_test_desk()?
+        let n = relay_test_node("desk")?
+        d.choose(4, relay_test_choice("desk", "screen:1"))?
+        let now = relay_test_run(mut n, mut d, 0, 20)
+        assert d.report(4) is .Some(r) && r.live && n.status().streams == 1
+        RelayTestWire.tune(1_048_576, 0)
+        again_fill(mut d)?
+        d.release(4)
+        RelayTestWire.tune(1_048_576, 67_108_864)
+        now = relay_test_run(mut n, mut d, now, 10)
+        assert n.status().streams == 0 && d.last_fault() == .Some(.Stalled)
+        // It comes back by itself.
+        let _ = relay_test_run(mut n, mut d, now, 60)
+        assert n.status().phase == .Live && n.status().connections == 2 && n.status().streams == 0
+    } }
+}
+
+test "capture relay: a list too long for one message is refused at once and the old one stays" {
+    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
+        let long: Vec<RelayOffer> = []
+        for i in 1..=RELAY_MAX_OFFERS {
+            let o = relay_test_offer(i, .Screen, "screen:${i}")
+            for w in 1..32u64 { o.formats.push(freemix.io.CaptureFormat { width: 16 + w * 2, ..relay_test_format(.Bgra) }) }
+            o.name = std.text.repeat("n", 256)
+            long.push(move o)
+        }
+        assert relay_offers_ok(long)
+        assert (try RelayNode.new(relay_test_config("desk", RELAY_TEST_TOKEN), long)) is .Err(.Config)
+        let d = relay_test_desk()?
+        let n = relay_test_node("desk")?
+        // Between the hello and the welcome, and again when live.
+        n.pump(RELAY_TEST_AHEAD)
+        assert (try n.offer(long)) is .Err(.Config)
+        let now = relay_test_run(mut n, mut d, 10, 20)
+        assert (try n.offer(long)) is .Err(.Config)
+        let _ = relay_test_run(mut n, mut d, now, 20)
+        assert n.status().phase == .Live && n.status().connections == 1 && d.listings().len() == 1
+    } }
+}
