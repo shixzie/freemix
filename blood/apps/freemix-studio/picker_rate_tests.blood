@@ -1,0 +1,12 @@
+namespace freemix_studio_main
+
+test "picker rate: a show below twelve frames a second is refused where it is made, with the range, in both languages" {
+    for text in ["1080x1920@10/1", "1080x1920@12000/1001", "1080x1920@241/1"] {
+        let d = pick_drive()
+        d.state.form.video = text.clone()
+        assert pick_press(mut d, .New).is_empty() && d.order.is_none()
+        let .Some(note) = d.state.note else { return assert false }
+        for said in [note.en, note.es] { assert said.contains("${freemix.types.MIN_SHOW_FPS}") && said.contains("${freemix.types.MAX_SHOW_FPS}") }
+    }
+    assert pc_error("project new /s/a.freemix --name Slow --video 1080x1920@10/1").contains("12 to 240 frames per second")
+}
