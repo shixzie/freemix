@@ -109,8 +109,9 @@ priv fn doctor_matrix(release: str) -> Option<DoctorRow> {
         fix: "Update FFmpeg if greens and reds of such a stream look wrong. Everything else is unaffected." })
 }
 
-priv fn doctor_media(mut out: Vec<DoctorRow>) needs { std.sys.Process } {
-    let fix = "Install FFmpeg with ffprobe, from the system's packages, so that both are in PATH."
+/// Whether both programs of FFmpeg run and are new enough, and what this release is known for. False when `ffmpeg` does not
+/// run, so that nothing more can be asked.
+priv fn doctor_releases(mut out: Vec<DoctorRow>, fix: str) -> bool needs { std.sys.Process } {
     let oldest = "${FFMPEG_OLDEST.0}.${FFMPEG_OLDEST.1}"
     let runs = false
     for tool in ["ffmpeg", "ffprobe"] {
@@ -130,7 +131,12 @@ priv fn doctor_media(mut out: Vec<DoctorRow>) needs { std.sys.Process } {
             if doctor_matrix(release) is .Some(row) { out.push(row) }
         }
     }
-    if !runs { return }
+    runs
+}
+
+priv fn doctor_media(mut out: Vec<DoctorRow>) needs { std.sys.Process } {
+    let fix = "Install FFmpeg with ffprobe, from the system's packages, so that both are in PATH."
+    if !doctor_releases(mut out, fix) { return }
     let lists: Vec<(str, str)> = []
     for kind in ["-encoders", "-decoders", "-muxers", "-demuxers", "-filters", "-protocols", "-devices"] {
         if doctor_run("ffmpeg", ["-hide_banner", kind.clone()]) is .Some(text) { lists.push((kind.clone(), text)) }
