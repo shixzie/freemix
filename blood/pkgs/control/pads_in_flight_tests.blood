@@ -25,3 +25,31 @@ test "pads in flight: the clip of a press that the disk has not taken yet is nam
         freemix.persistence.JournalLane.close()
     }
 }
+
+test "pads in flight: the clip of a press in a group is named before the writer has the group, and until it lands" {
+    provide { SlowDisk } {
+        let core = ControlCore.demo(jf_config())
+        let _ = save_control_project(mut core)?
+        cg_stage(mut core)?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        let now = core.now_ms
+        let start = core.revision()
+        assert core.begin_together()
+        core.ahead_turn()
+        assert jf_send(mut core, "name", .RenameInput { input: pc_id(1), name: "One" }) is .Err(.Pending)
+        core.ahead_turn()
+        assert core.pads_in_flight().is_empty()
+        core.ahead_turn()
+        let press = cg_order("press", start + 1, .PlayGrid { action: .Press { column: 1 } })?
+        assert (try control_submit_at(mut core, pc_caller(.Operator), press, now)) is .Err(.Pending)
+        core.ahead_turn()
+        assert core.pads_in_flight() == [3u64].to_vec()
+        core.end_together()
+        assert core.revision() == start && core.pads_in_flight() == [3u64].to_vec()
+        jf_disk(mut disk, 1)
+        core.land_journal(0)
+        assert core.revision() == start + 2 && core.pads_in_flight().is_empty()
+        freemix.persistence.JournalLane.close()
+    }
+}

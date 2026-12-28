@@ -8,11 +8,14 @@ priv fn draft_pads(draft: PlanDraft, mut inputs: Vec<u64>) {
     }
 }
 
-/// Inputs that play on the clip grid as soon as the commands land that the journal's writer has. A command that the show
+/// Inputs that play on the clip grid as soon as the commands land that the journal's writer has, or gets next in a group
+/// that is being put together. A command that the show
 /// refuses by then still lands as it was accepted, so the host keeps the clips of these inputs as if they played now.
 pub fn ControlCore.pads_in_flight(core: ControlCore) -> Vec<u64> {
     let inputs: Vec<u64> = []
     if core.flight is .Some(flight) { draft_pads(flight.draft, mut inputs) }
     for row in core.followers { draft_pads(row.draft, mut inputs) }
+    // The host puts no grid command in a group today (`goes_with_others`). If it ever does, its clip is kept too.
+    if core.ahead is .Some(ahead) { for row in ahead.flights { draft_pads(row.draft, mut inputs) } }
     move inputs
 }

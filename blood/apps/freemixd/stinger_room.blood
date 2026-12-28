@@ -62,7 +62,8 @@ priv fn pad_order(show: freemix.engine.ShowState, input: u64) -> u64 {
     first
 }
 
-/// The first pad whose movie is not staged yet. Like this the same pads get the room after a restart.
+/// The first pad whose movie is not staged yet. So after a restart the grid decides which pads have room, and not the order
+/// in which they were bound. During the show a pad never takes room from another, so these can be other pads than before.
 priv fn next_pad_clip(live: MediaState, show: freemix.engine.ShowState) -> Option<freemix.types.InputId> {
     let .Some(grid) = show.clip_grid else { return .None }
     let found: Option<freemix.types.InputId> = .None
@@ -182,7 +183,8 @@ priv fn place_free(live: MediaState, show: freemix.engine.ShowState) -> bool {
     live.video.stinger_count() < freemix.live_video.STINGER_PLACES || spare_place(live, show, true).is_some()
 }
 
-/// Takes the places of pads for Stingers. One whose file is not open yet takes none that is in use: it may never load.
+/// Takes the places of pads for Stingers. A movie whose file is not open yet takes none that is in use: it may never load.
+/// An image sequence takes its place at once.
 priv fn make_places(mut live: MediaState, show: freemix.engine.ShowState) needs { freemix.live_source.Sources } {
     while clip_places(live) > freemix.live_video.STINGER_PLACES {
         let spare = spare_place(live, show, false)

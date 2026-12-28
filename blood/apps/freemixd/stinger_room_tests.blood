@@ -383,3 +383,41 @@ test "stinger room: clips refused beside the inputs' readers load once an input 
         assert r.live.stingers.bytes == 0
     } } }
 }
+
+/// All readers but those of the test belong to `RoomInputs.held()` other inputs.
+priv layer ReaderPlaces: freemix.live_source.Sources needs { freemix.live_source.Sources, RoomInputs } {
+    fn list() -> Vec<u64> {
+        let ids = freemix.live_source.Sources.list()
+        for n in 0..RoomInputs.held() { ids.push(1_000_000 + n) }
+        move ids
+    }
+    fn open(spec: freemix.live_source.SourceSpec) -> u64 fails { freemix.live_source.SourceError } {
+        if freemix.live_source.Sources.list().len() + RoomInputs.held() >= freemix.live_source.MAX_SOURCES {
+            fail freemix.live_source.SourceError.Capacity
+        }
+        freemix.live_source.Sources.open(spec)?
+    }
+    ..
+}
+
+test "stinger room: clips that found every reader taken load once one is free" {
+    provide { InputTestHost, ReelDecoder } { provide { SmallReels, StingerPasses.Live, HeldInputs } { provide { ReaderPlaces } {
+        let r = reel_rig(3)?
+        room_unslot(mut r.show)
+        room_pads(mut r.show, [0, 1])
+        room_slot(mut r.show, 0, 2)
+        let opened = ReelBench.opened()
+        RoomInputs.hold(freemix.live_source.MAX_SOURCES)
+        room_ticks(mut r, 20)
+        assert room_pad(r, 0) is .Err(.Capacity) && room_pad(r, 1) is .Err(.Capacity)
+        assert r.show.switcher.stingers[0].preload_state == .Missing && ReelBench.opened() == opened
+        // One is enough: the clips are read one after the other.
+        RoomInputs.hold(0)
+        let own = freemix.live_source.Sources.list().len()
+        RoomInputs.hold(freemix.live_source.MAX_SOURCES - 1 - own)
+        assert reel_settle(mut r, 1)
+        room_ticks(mut r, 10)
+        assert room_all_but(r, [0, 1], .None) && ReelBench.opened() == opened + 3
+        close_stingers(mut r.live.stingers, mut r.live.video)
+    } } }
+}
