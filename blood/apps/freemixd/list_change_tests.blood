@@ -252,9 +252,8 @@ test "list change: a Cut that waited for the disk goes on air before the list's 
             }
             turn_peers(state, media, desk, 0)
             state.with { mut core => assert lct_frame(mut core, media, 6) == 0 && core.revision() == 0 && lct_item(core) == 4 }
-            // Between two frames the commands have a turn as well.
+            // The commands have one turn before the next frame, and the Cut takes the free journal in it.
             assert disk.turn()
-            turn_peers(state, media, desk, 0)
             turn_peers(state, media, desk, 0)
             let next = state.with { mut core =>
                 assert lct_frame(mut core, media, 7) == 0 && core.revision() == 1 && lct_item(core) == 4 && core.append_under_way()
