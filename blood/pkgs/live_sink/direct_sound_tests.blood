@@ -1,0 +1,57 @@
+namespace freemix.live_sink
+
+/// A copier that prints `bytes`, says `words` and fails.
+priv layer DirectRefusal(bytes: Vec<u8>, words: str): freemix.process.Processes {
+    let given: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    fn start(_spec: freemix.process.ProcSpec) -> u64 fails { freemix.process.ProcError } { 7 }
+    fn read(_id: u64, _port: freemix.process.ProcPort, mut into: [u8]) -> freemix.process.Transfer
+        fails { freemix.process.ProcError } {
+        if bytes.is_empty() || (given.with { mut g => std.mem.replace(mut g, true) }) { return .Closed }
+        for i in 0..bytes.len() { into[i] = bytes[i] }
+        .Moved { bytes: bytes.len() }
+    }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus fails { freemix.process.ProcError } {
+        freemix.process.ProcStatus {
+            id, pid: 1, phase: .Exited { exit: .Code { code: 1 } }, stdin_open: false, stdout_open: false, extra_open: false, stderr_bytes: words.len(),
+        }
+    }
+    fn stop(_id: u64, _policy: freemix.process.StopPolicy) fails { freemix.process.ProcError } {}
+    fn write(_id: u64, _port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer
+        fails { freemix.process.ProcError } { .Moved { bytes: bytes.len() } }
+    fn close(_id: u64, _port: freemix.process.ProcPort) fails { freemix.process.ProcError } {}
+    fn wait(_id: u64, _writes: bool, _timeout_ms: u64) -> freemix.process.ProcReady fails { freemix.process.ProcError } {
+        freemix.process.ProcReady {}
+    }
+    fn stderr(_id: u64) -> freemix.process.StderrTail fails { freemix.process.ProcError } {
+        freemix.process.StderrTail { bytes: std.bytes.of_str(words).to_vec(), dropped: 0 }
+    }
+    fn release(_id: u64) fails { freemix.process.ProcError } {}
+    fn abort(_id: u64) fails { freemix.process.ProcError } {}
+}
+
+test "direct ingest: the headers of AAC in MPEG-TS are taken off for a camera as for SRT" {
+    for url in ["srt://10.0.0.4:9000", "rtsp://camera.test/one", "rtsps://camera.test/one"] {
+        assert std.text.join(direct_args(DirectSource { url: url.clone() })?, " ").contains("-bsf:a aac_adtstoasc")
+    }
+    assert !std.text.join(direct_args(DirectSource { url: "rtmp://live.test/app/x" })?, " ").contains("-bsf")
+}
+
+test "direct ingest: sound that a copier refuses is a codec, and any other failure is a lost source" {
+    let mp2 = "Codec 'mp2' (86016) is not supported by the bitstream filter 'aac_adtstoasc'. Supported codecs are: aac (86018)\n"
+    // RTMP has no filter, so there the writer refuses.
+    let alaw = "[mp4 @ 0x55d] Could not find tag for codec pcm_alaw in stream #1, codec not currently supported in container\n"
+    let movie = direct_movie(1)?
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, DirectSpace(8_000_000_000) } {
+        std.sys.Fs.make_dir_all("/rec")?
+        for words in [mp2.clone(), alaw] { provide { DirectRefusal([], words.clone()) } {
+            let s = direct_run("/rec/refused.mp4", false)?
+            assert s.end == .Some(.Media { why: .Codec }) && s.outputs.is_empty()
+        } }
+        provide { DirectRefusal([], "Connection refused\n") } { assert direct_run("/rec/away.mp4", false)?.end == .Some(.Exited) }
+        // Once something was stored the sound did fit, whatever is said later.
+        provide { DirectRefusal(movie.clone(), mp2.clone()) } {
+            let s = direct_run("/rec/late.mp4", false)?
+            assert s.end == .Some(.Exited) && s.pictures == 1
+        }
+    }
+}

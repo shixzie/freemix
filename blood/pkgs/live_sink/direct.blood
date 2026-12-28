@@ -210,8 +210,9 @@ priv fn direct_args(s: DirectSource) -> Vec<str> fails { SinkError } {
     add(mut args, [
         "-safe", "0", "-f", "concat", "-i", "pipe:0", "-map", "0:V:0", "-map", "0:a:0?", "-c", "copy", "-map_metadata", "-1", "-map_chapters", "-1",
     ])
-    // AAC in MPEG-TS has headers that MP4 must not have. No other sound is accepted.
-    if s.url.starts_with("srt://") { add(mut args, ["-bsf:a", "aac_adtstoasc"]) }
+    // AAC in MPEG-TS has headers that MP4 must not have, and a camera may send MPEG-TS over RTSP too. AAC without them
+    // passes as it is. FFmpeg refuses to start with other sound: `direct_unfit`.
+    if s.url.starts_with("srt://") || s.url.starts_with("rtsp") { add(mut args, ["-bsf:a", "aac_adtstoasc"]) }
     // FFmpeg marks no AAC packet from RTSP as a key packet. A copy would drop them all and wait for sound for ever.
     if s.url.starts_with("rtsp") { add(mut args, ["-copyinkf:a"]) }
     add(mut args, [
@@ -314,6 +315,21 @@ pub fn DirectCopy.stop(mut c: DirectCopy) needs { freemix.process.Processes, std
     if (try freemix.process.Processes.stop(id, policy)).is_err() { c.abort(.Stopped) }
 }
 
+/// Whether a child that failed before its first fragment refused what the source sends. Another attempt would end alike.
+/// The words are FFmpeg's, from its filter for AAC and from its MP4 writer.
+priv fn direct_unfit(words: [u8]) -> bool {
+    let said = std.text.from_utf8_lossy(words)
+    said.contains("is not supported by the bitstream filter") || said.contains("codec not currently supported in container")
+}
+
+/// How a child ended that nobody stopped.
+priv fn direct_failed(c: DirectCopy, id: u64) -> DirectEnd needs { freemix.process.Processes } {
+    if c.file.status.fragments == 0 && (try freemix.process.Processes.stderr(id)) is .Ok(tail) && direct_unfit(tail.bytes.view_of()) {
+        return .Media { why: .Codec }
+    }
+    .Exited
+}
+
 /// Moves at most `rounds` reads of 64 KiB into the file. True while the child
 /// exists. Then `status` is final.
 pub fn DirectCopy.pump(mut c: DirectCopy, rounds: u64) -> bool
@@ -363,9 +379,9 @@ pub fn DirectCopy.pump(mut c: DirectCopy, rounds: u64) -> bool
         }
     }
     if closed && state.phase is .Exited { exit } {
+        let end: DirectEnd = if c.stopping { .Stopped } else if exit == (.Code { code: 0 }) { .SourceEnded } else { direct_failed(c, id) }
         let _ = try freemix.process.Processes.release(id)
         c.child = .None
-        let end: DirectEnd = if c.stopping { .Stopped } else if exit == (.Code { code: 0 }) { .SourceEnded } else { .Exited }
         c.file.close(end)
         return false
     }
