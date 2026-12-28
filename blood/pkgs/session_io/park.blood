@@ -295,14 +295,8 @@ priv fn pass_on(mut peers: Vec<Peer>, mut presses: Vec<KeyPress>, left: LeftBehi
     }
 }
 
-/// Goes on with those that wait: first with those that have sent their commands, then with the one that has waited
-/// longest. A function that was not begun is not begun any more when its client has hung up, and its place is free.
-priv fn turn_parked(mut s: LoopState, now: u64) needs { std.sys.Net, freemix.server.SessionServer, freemix.api.VmixHost } {
-    s.vmix.parked = 0
-    s.vmix.parked_bytes = 0
-    let ended: Vec<LeftBehind> = []
-    let sent = turn_unheard(mut s.vmix, mut s.sequence, now, mut ended)
-    for row in ended { pass_on(mut s.peers, mut s.vmix.presses, row) }
+/// The turns of the connections that wait: whether their commands are still to be sent, since when, and which one.
+priv fn order_peers(mut s: LoopState) -> Vec<(u64, u64, u64)> needs { std.sys.Net } {
     let order: Vec<(u64, u64, u64)> = []
     for i in 0..s.peers.len() {
         let (phase, since) = match s.peers[i].parked {
@@ -316,27 +310,63 @@ priv fn turn_parked(mut s: LoopState, now: u64) needs { std.sys.Net, freemix.ser
         }
         order.push((phase, since, i))
     }
-    // The presses of console keys come behind the connections in `order`.
-    let peers = s.peers.len()
-    let presses = std.mem.replace(mut s.vmix.presses, [])
+    order
+}
+
+/// Puts the presses of console keys behind the `peers` connections. One that nobody waits for is done.
+priv fn order_presses(mut presses: Vec<KeyPress>, mut desk: VmixDesk, peers: u64, mut order: Vec<(u64, u64, u64)>) needs { freemix.server.SessionServer } {
     for i in 0..presses.len() {
         if press_wanted(presses[i]) {
             order.push((if press_sent(presses[i]) { 0u64 } else { 1u64 }, presses[i].since, peers + i))
             continue
         }
-        if presses[i].parked.take() is .Some(function) { leave_function(mut s.vmix, move function) }
+        if presses[i].parked.take() is .Some(function) { leave_function(mut desk, move function) }
         presses[i].done = true
     }
+}
+
+/// The turn of one press. Whether it has sent something, as `turn_press` says it.
+priv fn turn_one_press(mut presses: Vec<KeyPress>, at: u64, mut desk: VmixDesk, mut sequence: u64, now: u64, fresh: bool) -> bool
+    needs { freemix.server.SessionServer, freemix.api.VmixHost } {
+    if press_before(presses, at) {
+        keep_press(presses[at], mut desk)
+        return false
+    }
+    let sent = turn_press(mut presses[at], mut desk, mut sequence, now, fresh)
+    if presses[at].done { hand_over(mut presses, at) }
+    sent
+}
+
+/// The function of connection `i` has its outcome.
+priv fn end_function(mut s: LoopState, mut presses: Vec<KeyPress>, i: u64, move parked: ParkedFunction, outcome: Result<(), str>, now: u64) {
+    if !answer_function(mut s.peers[i], outcome, now) { s.peers[i].drop_now = true }
+    // Lines that its connection has sent meanwhile are for the same row.
+    if parked.sender == .Connection {
+        let left = if parked.left.is_some() { parked.left.clone() } else { parked.call.aimed.clone() }
+        s.peers[i].own = if has_lines(s.peers[i]) { move left } else { .None }
+    }
+    if left_behind(parked) is .Some(row) { pass_on(mut s.peers, mut presses, row) }
+    leave_function(mut s.vmix, move parked)
+}
+
+/// Goes on with those that wait: first with those that have sent their commands, then with the one that has waited
+/// longest. A function that was not begun is not begun any more when its client has hung up, and its place is free.
+priv fn turn_parked(mut s: LoopState, now: u64) needs { std.sys.Net, freemix.server.SessionServer, freemix.api.VmixHost } {
+    s.vmix.parked = 0
+    s.vmix.parked_bytes = 0
+    let ended: Vec<LeftBehind> = []
+    let sent = turn_unheard(mut s.vmix, mut s.sequence, now, mut ended)
+    for row in ended { pass_on(mut s.peers, mut s.vmix.presses, row) }
+    let order = order_peers(mut s)
+    // The presses of console keys come behind the connections in `order`.
+    let peers = s.peers.len()
+    let presses = std.mem.replace(mut s.vmix.presses, [])
+    order_presses(mut presses, mut s.vmix, peers, mut order)
     // Those that came together keep the order of their connections.
     order.sort_by_key { row => row }
     for (_, _, i) in order {
         if i >= peers {
-            if press_before(presses, i - peers) {
-                keep_press(presses[i - peers], mut s.vmix)
-            } else {
-                if turn_press(mut presses[i - peers], mut s.vmix, mut s.sequence, now, sent) { sent = true }
-                if presses[i - peers].done { hand_over(mut presses, i - peers) }
-            }
+            if turn_one_press(mut presses, i - peers, mut s.vmix, mut s.sequence, now, sent) { sent = true }
             continue
         }
         let .Some(taken) = s.peers[i].parked.take() else { continue }
@@ -345,16 +375,7 @@ priv fn turn_parked(mut s: LoopState, now: u64) needs { std.sys.Net, freemix.ser
         if sent && parked.row.is_none() { parked.mark = freemix.ingress.Authority.waiting() }
         let (begins, role) = (parked.row.is_none(), parked.second)
         match turn_function(mut parked, .None, mut s.vmix, mut s.sequence, now) {
-            .Some(outcome) => {
-                if !answer_function(mut s.peers[i], outcome, now) { s.peers[i].drop_now = true }
-                // Lines that its connection has sent meanwhile are for the same row.
-                if parked.sender == .Connection {
-                    let left = if parked.left.is_some() { parked.left.clone() } else { parked.call.aimed.clone() }
-                    s.peers[i].own = if has_lines(s.peers[i]) { move left } else { .None }
-                }
-                if left_behind(parked) is .Some(row) { pass_on(mut s.peers, mut presses, row) }
-                leave_function(mut s.vmix, move parked)
-            }
+            .Some(outcome) => end_function(mut s, mut presses, i, move parked, outcome, now),
             .None => {
                 if parked.row.is_some() && (begins || parked.second != role) { sent = true }
                 take_place(mut s.vmix, parked)
