@@ -161,18 +161,40 @@ workbooks, databases, XML, HTML and RSS of feeds. The child has an empty environ
 lives, **the daemon parses the same bytes again in its own process.** Questions for the reviewer: is there a way in that
 skips the child, and can the two readings differ?
 
-**What of a project the child gets** (`pkgs/vetting/pack.blood`), the same for all three programs. By name, each up to the
-length that its own reader takes: `project.json`; in `journal/` the files `journal.log`, `journal_progress`,
-`journal_timers`, `script_runs`, `script_log.1.jsonl` and `script_log.jsonl`; and every file of a digest's name under
-`assets/` that starts like a Wasm module and has at most 256 KiB. Nothing else in the folder has an influence.
+**What of a project the child gets** (`pkgs/vetting/pack.blood`). By name, each up to the length that its own reader takes:
+`project.json`, and in `journal/` the files `journal.log`, `journal_progress`, `journal_timers`, `script_runs`,
+`script_log.1.jsonl` and `script_log.jsonl`. The child and the reader ask for the same names, so a folder that hides a file
+from a listing hides nothing.
 
-- **Left out alone:** a named file that is missing, closed to us, a link or too long. The rest is tried. Its reader refuses
-  that file as well.
-- **Refused whole, without a child:** a project whose `assets/` or a folder in it cannot be listed, or whose files are more
-  than 256 MiB together.
+- **Left out alone:** a named file that is missing, closed to us, a link, no file, or too long. The rest is tried. Its
+  reader refuses that file as well.
+- **Refused, without a child:** a project in which reading a named file fails in any other way, such as a disk error or a
+  file that gets shorter meanwhile. The programs say that it could not be read. The daemon then ends; it starts no
+  stand-in.
 - **Not tried:** a project without a readable `project.json`. Every reader stops there, before it has read anything.
-- **Not the child's business:** media, which FFmpeg reads later; the LUT files of `luts/`, each of which has a child of its
-  own; and autosaves, in which the daemon only looks for the names of files that it could delete, without parsing them.
+- **Locked by someone else:** the daemon does not open it. Until 28 December it opened such a project unchecked if the
+  lock was free again a moment later.
+
+**Script modules** are loaded only by the daemon. The folders under `assets/` tell its side what to try, but the bytes
+come from `load_asset`, the function that the daemon loads them with, which finds a file by its SHA-256 and compares the
+two. The child compiles all of them, and the daemon gets the list of their digests. **A digest that is not in the list is
+not loaded** (`ControlConfig.checked_modules`), unless the module is uploaded, which has a child of its own. So a folder
+that cannot be listed, a name in large letters on a disk that ignores case, or an exchange after the check costs the
+script its module and opens no way round the child. Modules that do not fit into 256 MiB with the rest are not in the list
+either.
+
+**Everything else that FreeMix parses from a project folder,** found by following each opening and reading:
+
+| File | Who parses it | Tried in a child first |
+|---|---|---|
+| LUTs in `luts/` and those that are imported | daemon | yes, each |
+| Pictures, fonts and templates of titles; pictures of sequences, slideshows and stingers | daemon | yes, each |
+| Presentations | daemon | yes, each; pages that LibreOffice or poppler drew count as ours |
+| `assets/social/desk.private`, the messages the social desk kept, and their pictures | daemon | yes, the messages since 28 December |
+| Movies and sound | FFmpeg and ffprobe, in processes of their own (section 6) | no. What ffprobe says is parsed in the daemon: `hostile: 20000 damaged reports of ffprobe about a peer's stream are read` |
+| `assets/decks/.drawn-*.json`, up to 256 KiB, and the headers of the kept pages it names | **daemon, in process** | **no.** A damaged page has a test, a damaged list has none. Open, section 8 |
+| What a recording left beside its movie (manifest, session, arrival sheet, HLS list), if `--record-program` or another option names a place inside the project | **daemon, in process** | **no.** Torn files have tests, hostile ones have not. Open, section 8 |
+| Autosaves | nobody: the daemon only searches them for the names of files that it could delete | - |
 
 With `--recover-to-checkpoint` the daemon's child takes the steps of that option, which reads on after a bad line of the
 journal. "Append inputs" of Studio's launcher has both projects tried, the one that gives and the one that gets.
@@ -269,14 +291,25 @@ Beside a journal that breaks its reader it held one of these: 300 other files in
 were packed, in the order of their names; one file there that cannot be read, or one of more than 160 MiB, because either
 ended the packing; or a `journal/` that can be entered but not listed. The child then got no journal, or was not started
 at all, and the program read the journal itself. With a `journal.log` that cannot be read, the same went for
-`project.json`; with 300 modules, for the module that a script names. The daemon also read `script_runs` and the script log
-without any child. What was lost is the child's protection: a fault of a reader ended the program, and the limits of time and
-memory did not hold. No such fault of a reader is known. `--recover-to-checkpoint` read the lines after a bad one, which the
-child had not reached. The rule of section 5.2 replaces all this. `vet_files.sh` has a case
-for each of the four and for the manifest, and the daemon and Studio have a test each with 300 files.
+`project.json`; with 300 modules, for the module that a script names. The daemon also read `script_runs`, the script log
+and the messages of the social desk without any child. What was lost is the child's protection: a fault of a reader ended
+the program, and the limits of time and memory did not hold. No such fault of a reader is known. `--recover-to-checkpoint`
+read the lines after a bad one, which the child had not reached. The rule of section 5.2 replaces all this. `vet_files.sh`
+has a case for each of the four and for the manifest, and the daemon and Studio have a test each with 300 files.
 
-Still open: the program reads the files again after the verdict, so whoever can change the folder at that moment is read
-without a child; the number of autosaves that the daemon searches at the start has no limit; and the names in `pack.blood` must be kept in step with the readers by hand.
+A review of the first repair found two more, both closed on 28 December: a module in a folder with large letters on a disk
+that ignores case (macOS), and a verdict that was remembered for a journal which had been moved away while the child's
+side read the project. The tests are in `pkgs/vetting/pack_tests.blood`, `pkgs/control/checked_modules_tests.blood` and
+`apps/freemixd/vetting_open_tests.blood`.
+
+Still open:
+
+- The program reads the named files again after the verdict. Whoever can change the folder at that moment is read without a
+  child. For modules this is closed: they are known by their digests.
+- The list of the names, `vet_named` in `pack.blood`, must be kept in step with the readers by hand.
+- `.drawn-*.json` and what a recording leaves behind are parsed in the daemon without a child; see section 5.2.
+- The number of autosaves that the daemon searches at the start has no limit.
+- `freemix-cli import-hap` reads the structure of a foreign movie in its own process, without a child.
 
 ## 9. Never reviewed or tried
 

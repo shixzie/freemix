@@ -54,6 +54,8 @@ priv fn load_social_store(root: str, base: freemix.social.ModerationDesk) -> Opt
     let path = freemix.persistence.join_path(folder, SOCIAL_STORE_DESK)
     let found: Option<Vec<u8>> = freemix.persistence.read_private(path, SOCIAL_STORE_DESK_BYTES) catch { _ => fail social_store_aside(folder) }
     let .Some(bytes) = found else { return .None }
+    // Also if the checker only had no time for it: left where it is, the next save would write over it.
+    if Vetting.check(.Social, bytes.view_of()).is_some() { fail social_store_aside(folder) }
     let text = std.bytes.to_str(bytes.view_of()) ?? ""
     let archive = freemix.social.SocialArchive.from_document(text, base) catch { _ => fail social_store_aside(folder) }
     let kept = SocialKept { archive }
@@ -152,7 +154,7 @@ priv fn resume_social(root: str, launch: SocialLaunch) -> Vec<str> needs { Vetti
             for (key, _) in kept.pictures { keys.push(key.clone()) }
             SocialDesk.resume(kept)
         }
-        .Err(.SetAside) => std.sys.Stdio.eprintln("freemixd: social: the saved messages are damaged and were set aside as ${SOCIAL_STORE_FOLDER}/${SOCIAL_STORE_BAD_DESK}")
+        .Err(.SetAside) => std.sys.Stdio.eprintln("freemixd: social: the saved messages could not be read and were set aside as ${SOCIAL_STORE_FOLDER}/${SOCIAL_STORE_BAD_DESK}")
         .Err(.Stuck) => std.sys.Stdio.eprintln("freemixd: social: the saved messages cannot be read; starting without them")
     }
     keys

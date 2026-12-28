@@ -2,6 +2,8 @@
 import json, os, shutil, struct, subprocess, sys, time
 
 CLI, PROBE, WORK, MARK = os.environ["FM_BIN"] + "/freemix-cli", os.environ["FM_BIN"] + "/freemix-rejoin-probe", os.environ["FM_WORK"], "vet-files-word"
+# The notes of a run belong to it alone, whatever the caller has set.
+os.environ["XDG_STATE_HOME"] = WORK + "/.local/state"
 CRASHED, SLOW = "this file made the checker fail; it was not loaded", "this file took the checker too long; it was not loaded"
 faults = []
 
@@ -215,17 +217,21 @@ def notes():
     check(os.stat(file).st_size == st.st_size and os.stat(file).st_mtime_ns == st.st_mtime_ns, "the file looks as old and as long as before")
     again("a file changed under its old time and length")
     os.makedirs(path + "/journal", exist_ok=True)
-    extra = path + "/journal/.other"
+    # One that no program reads changes nothing.
+    open(path + "/journal/.other", "w").close()
+    check(opens(marked=True), "a file in the journal that nobody reads does not count")
+    extra = path + "/journal/script_runs"
     open(extra, "w").close()
     again("a new file in the journal")
     os.remove(extra)
     check(not opens(marked=True), "a file gone from the journal: a child read it again")
     time.sleep(2.5)
     check(opens() and opens(marked=True), "remembered once more")
-    os.symlink(file, path + "/journal/.link")
+    link = path + "/journal/script_log.jsonl"
+    os.symlink(file, link)
     time.sleep(2.5)
     check(opens() and not opens(marked=True), "with a link among the files nothing is remembered")
-    os.remove(path + "/journal/.link")
+    os.remove(link)
     check(opens(marked=True) or (opens() and opens(marked=True)), "without it the note counts again")
     # Another build of the program: same readers here, but nobody can know that.
     other = WORK + "/other-cli"
@@ -235,7 +241,7 @@ def notes():
     # The note of now: each fault below must be the only reason to refuse it.
     good = open(note, "rb").read()
     check(opens(marked=True), "the note counts before it is damaged")
-    for what, bad in (("cut short", good[:-9]), ("empty", b""), ("of another version", good.replace(b".2\n", b".1\n", 1))):
+    for what, bad in (("cut short", good[:-9]), ("empty", b""), ("of another version", good.replace(b".3\n", b".2\n", 1))):
         with open(note, "wb") as f: f.write(bad)
         check(not opens(marked=True), "a note that is %s does not count" % what)
     with open(note, "wb") as f: f.write(good)
@@ -248,6 +254,25 @@ def notes():
     check(not opens(marked=True) and opens(), "without a usable folder every call tries the file, and still works")
     os.remove(kept)
     os.rename(kept + "-real", kept)
+    # A pipe that nobody writes to: whoever opens it like a file waits for ever.
+    for name in ("journal.log", "journal_progress", "journal_timers", "script_runs", "script_log.1.jsonl", "script_log.jsonl"):
+        pipe = show("pipe-" + name)
+        os.makedirs(pipe + "/journal", exist_ok=True)
+        if os.path.exists(pipe + "/journal/" + name): os.remove(pipe + "/journal/" + name)
+        os.mkfifo(pipe + "/journal/" + name)
+        began = time.time()
+        run([CLI, "status", pipe], slow=20)
+        check(time.time() - began < 15, "a pipe in place of %s: the command ends" % name)
+    # Moved away while the project is tried, and back: the verdict of then is not one on the journal of now.
+    moved = show("moved-journal")
+    check(run([CLI, "cut", moved])[0] == 0, "a project with a journal")
+    os.rename(moved + "/journal", WORK + "/away")
+    time.sleep(2.5)
+    check(run([CLI, "status", moved])[0] == 0 and run([CLI, "status", moved], marked=True)[0] == 0, "without its journal it is remembered")
+    with open(WORK + "/away/journal.log", "ab") as f: f.write(MARK.encode() + b"-trap")
+    os.rename(WORK + "/away", moved + "/journal")
+    code, _, err = run([CLI, "status", moved], marked=True)
+    check(code == 1 and CRASHED in err, "with the journal back a child reads it: %d %s" % (code, err[-200:]))
     # Our own changes: the command itself reads back what it wrote, so the next one needs no child.
     cut = [CLI, "cut", path]
     check(run(cut)[0] == 0 and run(cut, marked=True)[0] == 0 and run(cut, marked=True)[0] == 0, "a command after a command starts no child")

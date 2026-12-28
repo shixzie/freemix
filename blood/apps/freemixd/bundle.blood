@@ -125,4 +125,5 @@ pub fn control_config_for(
     freemix.control.ControlConfig.demo()
         .with_bundle(options.bundle.clone())
         .with_project(project)
+        .with_checked_modules(.Some(options.checked_modules))
 }

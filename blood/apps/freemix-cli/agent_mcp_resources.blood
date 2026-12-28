@@ -19,7 +19,7 @@ priv const MCP_REPORTS: u64 = 16
 priv const MCP_REPORT_BYTES: u64 = 262144
 
 /// Every code an agent can be given, with what to do about it.
-priv const MCP_ERROR_CODES: [(str, str); 55] = [
+priv const MCP_ERROR_CODES: [(str, str); 56] = [
     ("outcome_unknown", "The change may or may not have been made; reason says what kept the daemon from telling, if anything did. receipt_gone: more changes came after it than the daemon keeps receipts for, and it was not made again. Read the state before anything else. Never repeat it with a new retryKey."),
     ("revision_conflict", "The show changed since you read it. Read it again and plan again; currentRevision is the revision now."),
     ("conflict", "The change does not fit the current state, or its retryKey was used before with other arguments."),
@@ -317,6 +317,7 @@ priv const MCP_LUT_REASONS: [(str, str); 18] = [
     ("lut_not_stored", "The project could not keep its copy. The operator must check the disk."),
     ("unknown_asset", "The project has no such file among its assets."),
     ("checker_failed / checker_too_slow / checker_busy / checker_missing", "The file was not loaded, because the daemon could not check it safely. After checker_busy try again."),
+    ("project_unreadable", "A file of the project could not be read, so the project was not opened. The operator must check the disk."),
 ]
 
 priv fn mcp_errors_text() -> str {

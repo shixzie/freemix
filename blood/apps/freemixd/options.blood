@@ -52,6 +52,8 @@ pub struct DaemonRuntimeOptions {
     pub advertise: bool = false
     pub sim_mode: bool
     pub recover_to_checkpoint: bool = false
+    /// The script modules of the project that the checker has read: see `choose_project`. No other is loaded.
+    checked_modules: Vec<str> = []
     pub native: Option<freemix.daemon_arguments.DaemonConfig> = .None
     /// One launch only. Do not persist, advertise or render in diagnostics.
     import_files: Vec<str> = []

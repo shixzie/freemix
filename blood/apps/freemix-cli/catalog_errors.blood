@@ -1431,6 +1431,8 @@ priv fn cli_error_phrases() -> Vec<(str, str)> {
             "se están comprobando demasiados archivos; repite en un momento"),
         ("the checker could not be started; the file was not loaded",
             "no se pudo iniciar el comprobador; el archivo no se cargó"),
+        ("the project could not be read; it was not loaded",
+            "no se pudo leer el proyecto; no se cargó"),
         ("{a}, as published {b}: {c}",
             "{a}, según lo publicado el {b}: {c}"),
         ("unverified: its own pages disagree about the time between keyframes",

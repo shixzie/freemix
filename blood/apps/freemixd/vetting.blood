@@ -29,20 +29,22 @@ pub enum VetKind {
     Script
     /// A language file (PO).
     Catalogue
+    /// The messages that the social desk kept in the project.
+    Social
     /// A data feed's workbook, database file, XML, HTML or RSS, as `freemix.data.ProviderTrial` packs it.
     Feed
     /// Always traps. For the tests of the checker itself; nothing in the daemon asks for it.
     SelftestTrap
 }
 
-pub const VET_KINDS: [VetKind; 16] = [.Project, .Checkpoint, .Edit, .Template, .Playlist, .Lut, .Pdf, .Pptx, .Odp, .Font, .Picture,
-    .Module, .Script, .Catalogue, .Feed, .SelftestTrap]
+pub const VET_KINDS: [VetKind; 17] = [.Project, .Checkpoint, .Edit, .Template, .Playlist, .Lut, .Pdf, .Pptx, .Odp, .Font, .Picture,
+    .Module, .Script, .Catalogue, .Social, .Feed, .SelftestTrap]
 
 priv fn vet_word(kind: VetKind) -> str {
     match kind {
         .Project => "project", .Checkpoint => "checkpoint", .Edit => "edit", .Template => "template", .Playlist => "playlist", .Lut => "lut",
         .Pdf => "pdf", .Pptx => "pptx", .Odp => "odp", .Font => "font", .Picture => "picture", .Module => "module",
-        .Script => "script", .Catalogue => "catalogue", .Feed => "feed", .SelftestTrap => "selftest-trap",
+        .Script => "script", .Catalogue => "catalogue", .Social => "social", .Feed => "feed", .SelftestTrap => "selftest-trap",
     }
 }
 
@@ -202,7 +204,7 @@ priv fn vet_log(kind: VetKind, fault: freemix.vetting.VetFault) -> str {
     match fault {
         .Crashed => "a ${what} made its checker fail and was not read here",
         .TooSlow => "a ${what} took its checker too long and was not read here",
-        .Busy | .NoChecker => "the checker for a ${what} could not be started",
+        .Busy | .NoChecker | .Unreadable => "the checker for a ${what} could not be started",
     }
 }
 

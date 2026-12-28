@@ -27,8 +27,9 @@ test "vetting pack: a project cut short is not taken for a whole one" {
         std.sys.Fs.make_dir_all("/s/a.freemix")?
         std.sys.Fs.write_atomic("/s/a.freemix/project.json", "{\"x\":1}")?
         let .Some(pack) = vet_pack("/s/a.freemix")? else { assert false; return }
-        assert vet_unpack(pack.view_of())?
-        for len in 1..pack.len() { assert !vet_unpack(pack.view_of()[0..len])? }
+        let bytes = pack.bytes.view_of()
+        assert vet_unpack(bytes)?
+        for len in 1..bytes.len() { assert !vet_unpack(bytes[0..len])? }
     }
 }
 
@@ -52,31 +53,16 @@ test "vetting pack: what lies beside the files of a project cannot keep them fro
             provide { VtShut(shut) } {
                 let .Some(pack) = vet_pack("/s/a.freemix")? else { assert false; return }
                 for name in ["manifest", "journal.log.", "journal_progress.", "journal_timers.", "script_runs.", "script_log.1.jsonl.", "script_log.jsonl."] {
-                    assert vet_contains(pack.view_of(), "the-${name}")
+                    assert vet_contains(pack.bytes.view_of(), "the-${name}")
                 }
             }
         }
         // The reader refuses this one too, but only after the manifest: so the manifest is tried all the same.
         provide { VtShut("/s/a.freemix/journal/journal.log") } {
             let .Some(pack) = vet_pack("/s/a.freemix")? else { assert false; return }
-            assert vet_contains(pack.view_of(), "the-manifest") && !vet_contains(pack.view_of(), "the-journal.log.")
+            assert vet_contains(pack.bytes.view_of(), "the-manifest") && !vet_contains(pack.bytes.view_of(), "the-journal.log.")
         }
         provide { VtShut("/s/a.freemix/project.json") } { assert vet_pack("/s/a.freemix")? is .None }
-    }
-}
-
-test "vetting pack: every module goes in, and modules that cannot be listed refuse the project" {
-    provide { std.sys.MemFs, FileTrial.Off } {
-        std.sys.Fs.make_dir_all("/s/a.freemix/assets/ab")?
-        std.sys.Fs.write_atomic("/s/a.freemix/project.json", "{}")?
-        let rest = "0000000000000000000000000000000000000000000000000000000000"
-        for i in 1000..1300u64 { std.sys.Fs.write_atomic("/s/a.freemix/assets/ab/ab${rest}${i}", "\u{0}asm module ${i}.")? }
-        let .Some(pack) = vet_pack("/s/a.freemix")? else { assert false; return }
-        for i in 1000..1300u64 { assert vet_contains(pack.view_of(), "module ${i}.") }
-        assert refuse_project("/s/a.freemix") == .None
-        for shut in ["/s/a.freemix/assets", "/s/a.freemix/assets/ab"] {
-            provide { VtShut(shut) } { assert (try vet_pack("/s/a.freemix")).is_err() && refuse_project("/s/a.freemix") == .Some(.Crashed) }
-        }
     }
 }
 
@@ -180,30 +166,27 @@ test "vetting notes: a new, a lost or a longer file is read by a child again" {
     provide { std.sys.MemFs } { provide { VtOneTime } {
         vt_show()?
         assert vt_run("/bin1", 200) == (.None, 1) && vt_run("/bin1", 200) == (.None, 0)
+        // No program reads this one, so it does not count.
         std.sys.Fs.write_atomic("/s/a.freemix/journal/.other", "")?
+        assert vt_run("/bin1", 200) == (.None, 0)
+        std.sys.Fs.write_atomic("/s/a.freemix/journal/script_runs", "")?
         assert vt_run("/bin1", 200) == (.None, 1) && vt_run("/bin1", 200) == (.None, 0)
-        std.sys.Fs.remove("/s/a.freemix/journal/.other")?
+        std.sys.Fs.remove("/s/a.freemix/journal/script_runs")?
         assert vt_run("/bin1", 200) == (.None, 1)
         std.sys.Fs.write_atomic(VT_LOG, "one more")?
         assert vt_run("/bin1", 200) == (.None, 1)
     } }
 }
 
-test "vetting notes: times count only for files that were read as they were seen" {
+test "vetting notes: a file is young from its change on, and one from the future always is" {
     provide { std.sys.MemFs } { provide { VtOneTime } {
         vt_show()?
-        let .Some(seen) = vet_project_mark(VT_ROOT, 200_000_000_000) else { assert false; return }
-        let .Some(pack) = vet_pack_seen(VT_ROOT)? else { assert false; return }
-        assert seen.settled && seen.with_bytes(pack).settled && !seen.with_bytes(pack).digest.is_empty()
-        // Exchanged for the moment of the reading: the line of the file that was open is another one.
-        for line in ["", "28:/s/a.freemix/journal/other:1:0:9:3:1:1\n"] {
-            let other = VetPack { bytes: pack.bytes.clone(), lines: [line.clone()] }
-            assert !seen.with_bytes(other).settled
-        }
-        // A file is young from its change on, and one from the future always is.
+        let .Some(pack) = vet_pack(VT_ROOT)? else { assert false; return }
         for (second, settled) in [(99u64, false), (101, false), (102, true)] {
-            let .Some(mark) = vet_project_mark(VT_ROOT, second * 1_000_000_000) else { assert false; return }
-            assert mark.settled == settled
+            let .Some(seen) = vet_look(VT_ROOT, second * 1_000_000_000) else { assert false; return }
+            let .Some(read) = pack.mark(second * 1_000_000_000) else { assert false; return }
+            assert seen.settled == settled && read.settled == settled && seen.lines == read.lines && seen.names == read.names
+            assert !read.digest.is_empty() && seen.digest.is_empty()
         }
     } }
 }
@@ -229,9 +212,9 @@ test "hostile: a note that is cut short, longer or altered anywhere counts for n
             let _ = vt_run("/bin1", second)
             let .Some(good) = freemix.persistence.read_private(vt_note_path(), VET_NOTE_BYTES)? else { assert false; return }
             // Asked by the files and by the bytes: neither may be taken for the other.
-            let .Some(seen) = vet_project_mark(VT_ROOT, second * 1_000_000_000) else { assert false; return }
-            let .Some(pack) = vet_pack_seen(VT_ROOT)? else { assert false; return }
-            let known = seen.with_bytes(pack)
+            let .Some(seen) = vet_look(VT_ROOT, second * 1_000_000_000) else { assert false; return }
+            let .Some(pack) = vet_pack(VT_ROOT)? else { assert false; return }
+            let .Some(known) = pack.mark(second * 1_000_000_000) else { assert false; return }
             let s = vt_subject("/bin1", VET_PROJECT, VT_ROOT)
             assert vet_noted(s, known) && vet_noted(s, seen) == (second == 200)
             for len in 0..good.len() {

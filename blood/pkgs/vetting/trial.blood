@@ -73,18 +73,18 @@ pub fn vet_is_whole(word: str) -> bool { word is "project" | "psd" | "archived" 
 
 priv fn trial_deadline_ms(word: str) -> u64 { if vet_is_whole(word) { 30_000 } else { 10_000 } }
 
-/// Every opening of a project that someone else may have written comes through here first.
+/// Every opening of a project that someone else may have written comes through here first, in the programs that load no
+/// modules. The daemon has its own way, which hands those to the child too: `vet_bundle` there.
 pub fn refuse_project(root: str) -> Option<VetFault> needs { FileTrial, std.sys.Fs } {
-    let seen = vet_project_mark(root, FileTrial.clock())
-    if seen is .Some(mark) && FileTrial.noted(VET_PROJECT, root, mark) {
+    if vet_look(root, FileTrial.clock()) is .Some(seen) && FileTrial.noted(VET_PROJECT, root, seen) {
         FileTrial.open(VetOpen { place: root.clone() })
         return .None
     }
+    let now = FileTrial.clock()
     // Without a manifest that can be read the reader stops at once, with its own words.
-    let .Some(pack) = vet_pack_seen(root) catch { _ => return .Some(.Crashed) } else { return .None }
-    let .Some(before) = seen else { return FileTrial.refuse(VET_PROJECT, pack.bytes.view_of()) }
+    let .Some(pack) = vet_pack(root) catch { fault => return .Some(fault) } else { return .None }
+    let .Some(mark) = pack.mark(now) else { return FileTrial.refuse(VET_PROJECT, pack.bytes.view_of()) }
     // The bytes are in hand now, so they are asked for, not the files.
-    let mark = before.with_bytes(pack)
     let known = !mark.digest.is_empty() && FileTrial.noted(VET_PROJECT, root, mark)
     if !known && FileTrial.refuse(VET_PROJECT, pack.bytes.view_of()) is .Some(fault) { return .Some(fault) }
     // Known bytes in files that have settled meanwhile: from now on their times will do.
@@ -100,7 +100,7 @@ priv const VET_OWN_BYTES: u64 = 8_388_608
 pub fn vet_wrote(root: str) needs { FileTrial, std.sys.Fs } {
     // Not one that this process has no verdict on.
     for row in FileTrial.opened() {
-        if row.place == root { FileTrial.open(VetOpen { place: root.clone(), written: vet_project_mark(root, FileTrial.clock()) }) }
+        if row.place == root { FileTrial.open(VetOpen { place: root.clone(), written: vet_look(root, FileTrial.clock()) }) }
     }
 }
 
@@ -114,11 +114,11 @@ pub fn vet_wrote(root: str) needs { FileTrial, std.sys.Fs } {
 pub fn note_own_projects(read: |[u8]| -> bool) needs { FileTrial, std.sys.Fs } {
     for row in FileTrial.opened() {
         let .Some(written) = row.written else { continue }
-        let .Some(seen) = vet_project_mark(row.place, FileTrial.clock()) else { continue }
-        if seen.lines != written.lines { continue }
-        let .Ok(.Some(pack)) = (try vet_pack_seen(row.place)) else { continue }
-        if pack.bytes.len() > VET_OWN_BYTES || !seen.covers(pack) { continue }
-        if read(pack.bytes.view_of()) { FileTrial.note(VET_PROJECT, row.place, seen.with_bytes(pack)) }
+        let now = FileTrial.clock()
+        let .Ok(.Some(pack)) = (try vet_pack(row.place)) else { continue }
+        let .Some(mark) = pack.mark(now) else { continue }
+        if pack.bytes.len() > VET_OWN_BYTES || mark.lines != written.lines { continue }
+        if read(pack.bytes.view_of()) { FileTrial.note(VET_PROJECT, row.place, mark) }
     }
 }
 

@@ -12,7 +12,7 @@ pub const VET_SELFTEST: str = "FREEMIX_VET_SELFTEST"
 /// Why the daemon must not read the bytes itself.
 @derive(Copy, Eq, Show)
 pub enum VetFault {
-    /// The child ended in any other way than by itself with status 0. Also a project that cannot be handed to it whole.
+    /// The child ended in any other way than by itself with status 0.
     Crashed
     /// It ran out of processor time or was still busy at the deadline.
     TooSlow
@@ -20,6 +20,8 @@ pub enum VetFault {
     Busy
     /// The child could not be started or fed. Nothing was tried.
     NoChecker
+    /// A file of the project failed while it was read for the child. Nothing was tried.
+    Unreadable
 }
 
 pub fn VetFault.message(fault: VetFault) -> str {
@@ -28,17 +30,19 @@ pub fn VetFault.message(fault: VetFault) -> str {
         .TooSlow => "this file took the checker too long; it was not loaded",
         .Busy => "too many files are being checked; try again shortly",
         .NoChecker => "the checker could not be started; the file was not loaded",
+        .Unreadable => "the project could not be read; it was not loaded",
     }
 }
 
 pub fn VetFault.code(fault: VetFault) -> str {
     match fault {
         .Crashed => "checker_failed", .TooSlow => "checker_too_slow", .Busy => "checker_busy", .NoChecker => "checker_missing",
+        .Unreadable => "project_unreadable",
     }
 }
 
 /// Whether the same bytes may pass another time.
-pub fn VetFault.passes_later(fault: VetFault) -> bool { fault == .Busy || fault == .NoChecker }
+pub fn VetFault.passes_later(fault: VetFault) -> bool { fault is .Busy | .NoChecker | .Unreadable }
 
 /// What a child did with its input. `walked` counts what the format is made of, such as slides, so that a whole file can
 /// be told from one that was given up early.

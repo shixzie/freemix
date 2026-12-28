@@ -7309,6 +7309,10 @@ msgctxt "cli.da178f2de180"
 msgid "the checker could not be started; the file was not loaded"
 msgstr "تعذّر تشغيل الفاحص؛ لم يُحمَّل الملف"
 
+msgctxt "cli.c53c81baa347"
+msgid "the project could not be read; it was not loaded"
+msgstr "تعذّرت قراءة المشروع؛ لم يُحمَّل"
+
 msgctxt "cli.3eec288ad147"
 msgid "LUTs of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):"
 msgstr "ملفات LUT في خادم يعمل (R = freemix-cli remote <127.0.0.1:PORT>):"

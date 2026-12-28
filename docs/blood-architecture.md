@@ -386,8 +386,8 @@ direction has since been corrected.
   [slow-disk runs](../blood/TEST-RUNS.md#live-behavior) had no late or skipped
   frames. Confirm control latency and the fallback after a writer exits on a
   production system. See OR-003 and RC-012 in the [coverage matrix](../blood/coverage.md).
-- Every local command that opens a project takes 17.5 ms where it took 3.4 ms, with four
-  inputs. `status` on an unchanged project is fast again.
+- A local command that opens a project for the first time, or after someone else has changed it,
+  starts a child that reads it first. That takes several times as long as the reading itself.
 - The smallest show falls behind when other work loads the machine.
 
 ### 7.2 Security

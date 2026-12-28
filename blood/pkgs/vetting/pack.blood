@@ -12,87 +12,184 @@ priv fn vet_put(mut out: std.bytes.Bytes, name: str, bytes: [u8]) {
     out.push_bytes(bytes)
 }
 
-/// The bytes, and for each file in them the line that `vet_mark` would write, from the file that was open.
-pub struct VetPack { bytes: std.bytes.Bytes, lines: Vec<str> = [] }
-
-/// What `vet_pack_seen` packs, for a caller that remembers nothing.
-pub fn vet_pack(root: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { freemix.persistence.PersistenceError } {
-    match move vet_pack_seen(root)? { .Some(pack) => .Some(pack.bytes.clone()), .None => .None }
+/// What a child is given of a project, and what is known of the files that it came from.
+pub struct VetPack {
+    pub bytes: std.bytes.Bytes
+    /// The modules in it, by digest. Whoever opens the project may load these and no others.
+    pub modules: Vec<str> = []
+    /// Modules that could not be read, or for which there was no room. They are not in `modules`.
+    pub left: u64 = 0
+    /// One for each name of `vet_named`, as `vet_look` would write it, but from the file that was open.
+    lines: Vec<str> = []
+    /// See `VetMark.names`.
+    names: str = ""
+    newest: u64 = 0
+    /// Every name was read or is not there, and nothing changed meanwhile. If not, nothing may be remembered.
+    whole: bool = true
 }
 
-/// Whether one file went in. It is opened without following a link at its name: its reader does not follow one either.
-priv fn vet_put_file(mut pack: VetPack, name: str, path: str, most: u64) -> bool needs { std.sys.Fs } {
-    let .Ok(fd) = (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) else { return false }
-    let read = try {
-        let st = std.sys.Fs.stat_fd(fd)?
-        if st.kind != .File || st.len > most { Option<(Vec<u8>, str, str)>.None } else {
-            let bytes = std.sys.Fs.read_exact_at(fd, 0, st.len)?
-            Option.Some((bytes, vet_line(path, st), vet_line(path, std.sys.Fs.stat_fd(fd)?)))
-        }
-    }
-    std.sys.Fs.close_quiet(move fd)
-    let .Ok(.Some((bytes, before, after))) = read else { return false }
-    vet_put(mut pack.bytes, name, bytes.view_of())
-    // Changed under our hands: an empty line is none that was seen.
-    pack.lines.push(if before == after { after } else { "" })
-    true
-}
+/// A file that opening a project reads, and the most that its own reader takes.
+priv struct VetNamed { name: str, path: str, most: u64 }
 
-/// Every file that a program reads when it opens a project: the manifest, the journal with its marks, the files about
-/// script runs, and the modules. Each is asked for by its name. What else lies in the project plays no part: before, 300
-/// files beside the journal, or one that was closed, kept the journal from the child, and the program read it all the same.
+/// Every file that a program reads when it opens a project, but for its modules, in the order of the reading. Each is
+/// asked for by its name, here, by `vet_look` and by its reader: a list of a folder can leave out what a name still finds.
 /// A new file that opening reads must come in here.
-///
-/// A file that is closed to us, a link or too long is left out alone and the rest is tried: its reader refuses it too,
-/// but may have read others by then. None if that is the manifest, before which nothing is read.
-///
-/// It fails if it cannot tell what the program would find. The caller must then refuse the project.
-priv fn vet_pack_seen(root: str) -> Option<VetPack> needs { std.sys.Fs } fails { freemix.persistence.PersistenceError } {
-    if !freemix.persistence.is_bundle_root(root) { return .None }
-    let pack = VetPack { bytes: std.bytes.Bytes.with_capacity(65_536) }
-    if !vet_put_file(mut pack, freemix.persistence.MANIFEST_FILE_NAME, freemix.persistence.manifest_path(root), freemix.persistence.MAX_MANIFEST_BYTES) { return .None }
-    // Each with the most that its own reader takes.
+priv fn vet_named(root: str) -> Vec<VetNamed> {
     let mark = freemix.persistence.MAX_JOURNAL_PROGRESS_BYTES
     let log = 2 * freemix.persistence.MAX_SCRIPT_LOG_FILE_BYTES
-    let named: Vec<(str, u64)> = [(freemix.persistence.journal_path(root), freemix.persistence.MAX_JOURNAL_FILE_BYTES),
+    let rows: Vec<(str, u64)> = [(freemix.persistence.journal_path(root), freemix.persistence.MAX_JOURNAL_FILE_BYTES),
         (freemix.persistence.journal_progress_path(root), mark), (freemix.persistence.journal_timers_path(root), mark),
         (freemix.persistence.script_runs_path(root), freemix.persistence.MAX_SCRIPT_RUNS_FILE_BYTES),
         (freemix.persistence.script_log_old_path(root), log), (freemix.persistence.script_log_path(root), log)]
-    for row in named {
-        let _ = vet_put_file(mut pack, "${freemix.persistence.JOURNAL_DIRECTORY}/${freemix.persistence.path_leaf(row.0)}", row.0, row.1)
+    let out = [VetNamed { name: freemix.persistence.MANIFEST_FILE_NAME.clone(), path: freemix.persistence.manifest_path(root),
+        most: freemix.persistence.MAX_MANIFEST_BYTES }].to_vec()
+    for row in rows {
+        out.push(VetNamed { name: "${freemix.persistence.JOURNAL_DIRECTORY}/${freemix.persistence.path_leaf(row.0)}", path: row.0.clone(), most: row.1 })
     }
-    vet_put_modules(mut pack, freemix.persistence.assets_root(root))?
+    out
+}
+
+priv enum VetRead {
+    Bytes { data: Vec<u8>, before: std.sys.Stat, after: std.sys.Stat }
+    /// Nothing has this name.
+    Absent
+    /// Closed to us, a link, no file at all, or longer than its reader takes. That reader refuses it as well.
+    Refused
+}
+
+/// Any other trouble, such as a disk that fails or a file that gets shorter, says nothing of what the reader will find a
+/// moment later. So it is no reason to go on without the file.
+priv fn vet_read(path: str, most: u64) -> VetRead needs { std.sys.Fs } fails { VetFault } {
+    // Never through a link at its name, and without waiting for whoever may write into a pipe.
+    let fd = match (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) {
+        .Ok(value) => move value,
+        .Err(e) => return vet_unopened(path, e)?,
+    }
+    let read: Result<VetRead, std.sys.IoError> = try {
+        let before = std.sys.Fs.stat_fd(fd)?
+        if before.kind != .File || before.len > most { VetRead.Refused } else {
+            let data = std.sys.Fs.read_exact_at(fd, 0, before.len)?
+            VetRead.Bytes { data, before, after: std.sys.Fs.stat_fd(fd)? }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match move read { .Ok(found) => move found, .Err(_) => fail VetFault.Unreadable }
+}
+
+priv fn vet_unopened(path: str, e: std.sys.IoError) -> VetRead needs { std.sys.Fs } fails { VetFault } {
+    match e.kind {
+        // The readers take the second for the first too.
+        .NotFound | .NotDir => return .Absent,
+        .Denied => return .Refused,
+        _ => {},
+    }
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind != .File { return .Refused }
+    fail VetFault.Unreadable
+}
+
+/// The named files of a project. None without a manifest: its reader then stops before it reads anything else.
+///
+/// A file that its own reader refuses is left out alone and the rest is tried, for others are read before it.
+/// It fails if it cannot tell what the program would find. The caller must then not open the project.
+pub fn vet_pack(root: str) -> Option<VetPack> needs { std.sys.Fs } fails { VetFault } {
+    if !freemix.persistence.is_bundle_root(root) { return .None }
+    let pack = VetPack { bytes: std.bytes.Bytes.with_capacity(65_536) }
+    for row in vet_named(root) {
+        match vet_read(row.path, row.most)? {
+            .Bytes { data, before, after } => {
+                vet_put(mut pack.bytes, row.name, data.view_of())
+                pack.lines.push(vet_line(row.path, after))
+                pack.names.push(vet_name(row.path, after.len))
+                pack.newest = std.num.max(pack.newest, vet_changed(after))
+                if vet_line(row.path, before) != vet_line(row.path, after) { pack.whole = false }
+            },
+            .Absent => {
+                if row.name == freemix.persistence.MANIFEST_FILE_NAME { return .None }
+                pack.lines.push(vet_absent(row.path))
+                pack.names.push(vet_absent(row.path))
+            },
+            .Refused => {
+                if row.name == freemix.persistence.MANIFEST_FILE_NAME { return .None }
+                pack.whole = false
+            },
+        }
+    }
     .Some(move pack)
 }
 
-/// All modules: which of them the scripts name is only known to who reads the project. A program opens them by name, so
-/// a folder that does not say what is in it is a reason to stop, and so are more than the child takes.
-priv fn vet_put_modules(mut pack: VetPack, assets: str) needs { std.sys.Fs } fails { freemix.persistence.PersistenceError } {
-    for bucket in vet_list(assets)? {
+/// The same with its modules, for the daemon, the only program that loads them.
+pub fn vet_pack_modules(root: str) -> Option<VetPack> needs { std.sys.Fs } fails { VetFault } {
+    let pack = match vet_pack(root)? { .Some(found) => move found, .None => return .None }
+    vet_put_modules(mut pack, root, VET_MAX_BYTES)
+    .Some(move pack)
+}
+
+/// Every module that is found. Which of them the scripts name is only known to who reads the project.
+///
+/// The folders only say what to try. The bytes come from `load_asset`, which finds a file by its digest and compares the
+/// two, and which the daemon uses as well. A digest that is not in `pack.modules` is never loaded, whatever hides it here:
+/// a folder that cannot be listed, a name in other letters on a disk that ignores them, a link, a disk that fails. So
+/// nothing here can refuse a project, and nothing can get past the child.
+priv fn vet_put_modules(mut pack: VetPack, root: str, most: u64) needs { std.sys.Fs } {
+    let assets = freemix.persistence.assets_root(root)
+    let found: Vec<str> = []
+    let buckets = match (try std.sys.Fs.list(assets)) {
+        .Ok(rows) => rows,
+        .Err(e) => {
+            if !(e.kind is .NotFound | .NotDir) { pack.left += 1 }
+            return
+        },
+    }
+    for bucket in buckets {
         if bucket.kind == .File || bucket.name.len() != 2 { continue }
-        let dir = freemix.persistence.join_path(assets, bucket.name)
-        for file in vet_list(dir)? {
-            if file.kind != .File || !freemix.persistence.is_sha256_hex(file.name) || !file.name.starts_with(bucket.name) { continue }
-            let path = freemix.persistence.join_path(dir, file.name)
-            if !vet_is_module(path) { continue }
-            let _ = vet_put_file(mut pack, "${freemix.persistence.ASSETS_DIRECTORY}/${bucket.name}/${file.name}", path, freemix.protocol.MAX_SCRIPT_MODULE_BYTES)
-            if pack.bytes.len() > VET_MAX_BYTES {
-                fail freemix.persistence.PersistenceError.TooLarge { what: "project", bytes: pack.bytes.len(), maximum: VET_MAX_BYTES }
-            }
+        let .Ok(files) = (try std.sys.Fs.list(freemix.persistence.join_path(assets, bucket.name))) else {
+            pack.left += 1
+            continue
         }
+        for file in files {
+            // A disk that ignores the case of letters finds them by the small ones too.
+            let hash = file.name.lower()
+            if freemix.persistence.is_sha256_hex(hash) && hash.starts_with(bucket.name.lower()) { found.push(hash) }
+        }
+    }
+    found.sort()
+    found.dedup()
+    for hash in found {
+        let .Ok(path) = (try freemix.persistence.asset_blob_path(root, hash)) else { continue }
+        match vet_is_module(path) {
+            .Some(true) => {},
+            .Some(false) => continue,
+            .None => {
+                pack.left += 1
+                continue
+            },
+        }
+        let .Ok(bytes) = (try freemix.persistence.load_asset(root, hash)) else {
+            pack.left += 1
+            continue
+        }
+        if pack.bytes.len() + VET_ROW_BYTES + bytes.len() > most {
+            pack.left += 1
+            continue
+        }
+        vet_put(mut pack.bytes, "${freemix.persistence.ASSETS_DIRECTORY}/${hash[0..2]}/${hash}", bytes.view_of())
+        pack.modules.push(hash)
     }
 }
 
-/// Nothing if there is no such folder.
-priv fn vet_list(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { freemix.persistence.PersistenceError } {
-    std.sys.Fs.list(dir) catch { e => if e.kind is .NotFound { [] } else { fail freemix.persistence.fs_io_error(dir, e) } }
-}
+/// Name and lengths of a module in the pack: `assets/ab/`, 64 characters, and two numbers.
+priv const VET_ROW_BYTES: u64 = 90
 
-priv fn vet_is_module(path: str) -> bool needs { std.sys.Fs } {
-    let .Ok(fd) = (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) else { return false }
-    let first = try std.sys.Fs.read_exact_at(fd, 0, 4)
+/// None if it cannot be told.
+priv fn vet_is_module(path: str) -> Option<bool> needs { std.sys.Fs } {
+    let .Ok(fd) = (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) else { return .None }
+    let first: Result<Vec<u8>, std.sys.IoError> = try {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.kind != .File || st.len < 4 || st.len > freemix.protocol.MAX_SCRIPT_MODULE_BYTES { Vec.new<u8>() } else { std.sys.Fs.read_exact_at(fd, 0, 4)? }
+    }
     std.sys.Fs.close_quiet(move fd)
-    first is .Ok(b) && b.len() == 4 && b[0] == 0 && b[1] == 'a' && b[2] == 's' && b[3] == 'm'
+    let .Ok(b) = first else { return .None }
+    .Some(b.len() == 4 && b[0] == 0 && b[1] == 'a' && b[2] == 's' && b[3] == 'm')
 }
 
 /// Name and bytes of each file, each with its length in front: eight bytes, little end first.

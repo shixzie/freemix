@@ -12,7 +12,8 @@ namespace freemix.vetting
 // Who could turn this against us?
 // - Who writes the project gets a verdict only for bytes that a reader has had. For others under an old note they need
 //   two packs with one SHA-256, or a file whose time of change goes back, which the system sets and no program can.
-//   The times are taken from the open files that the bytes came from: folders exchanged meanwhile change nothing.
+//   A note is made from the pack alone: the times are those of the open files that the bytes came from, and a file that
+//   was not there is noted as such. Folders moved away meanwhile, and back, change nothing.
 // - Who writes the notes can vouch for anything. The notes lie in a folder that only this user can enter, never in the
 //   project, which could come with a note of its own. Who can write there can replace our programs as well.
 // - Who writes both gains nothing more than that.
@@ -21,7 +22,7 @@ namespace freemix.vetting
 // that moment is read without a child. The note is still about the bytes from before.
 
 /// Raise it when a reader or a limit changes without the program changing.
-priv const VET_NOTE_VERSION: str = "freemix.checked.2"
+priv const VET_NOTE_VERSION: str = "freemix.checked.3"
 priv const VET_NOTE_BYTES: u64 = 1_048_576
 /// One for each path. Beyond that all go, and are made again as they are needed.
 priv const VET_NOTES: u64 = 256
@@ -40,7 +41,7 @@ pub fn vet_notes_folder() -> Option<str> needs { std.sys.Env } {
 /// Which files, exactly, and once they have been read, which bytes.
 @derive(Eq)
 pub struct VetMark {
-    /// One line for each file: name, numbers, length and times.
+    /// One line for each file: name, numbers, length and times. A project has one for a file that is not there too.
     lines: Vec<str>
     /// The same without what changes when a file is written again as it was.
     names: str
@@ -55,32 +56,44 @@ priv fn vet_line(path: str, st: std.sys.Stat) -> str {
     "${path.len()}:${path}:${st.dev}:${st.inode_hi}:${st.inode}:${st.len}:${st.modified.ns}:${st.changed.ns}\n"
 }
 
+priv fn vet_absent(path: str) -> str { "${path.len()}:${path}:absent\n" }
+
+priv fn vet_name(path: str, len: u64) -> str { "${path.len()}:${path}:${len}\n" }
+
+priv fn vet_changed(st: std.sys.Stat) -> u64 { std.num.max(st.modified.ns.to_u64(), st.changed.ns.to_u64()) }
+
+priv fn vet_settled(newest: u64, now: u64) -> bool { now >= newest.saturating_add(VET_SETTLE_NS) }
+
 /// `now` is the time before the first look. None if one of them cannot be told: then nothing is remembered.
-priv fn vet_mark(paths: Vec<str>, now: u64) -> Option<VetMark> needs { std.sys.Fs } {
+/// `gone`: one that is not there is told as such.
+priv fn vet_mark(paths: Vec<str>, now: u64, gone: bool = false) -> Option<VetMark> needs { std.sys.Fs } {
     let lines: Vec<str> = []
     let names = ""
     let newest: u64 = 0
     for path in paths {
-        let .Ok(st) = (try std.sys.Fs.lstat(path)) else { return .None }
-        // A link would stand for whatever it leads to.
-        if st.kind != .File { return .None }
-        lines.push(vet_line(path, st))
-        names.push("${path.len()}:${path}:${st.len}\n")
-        newest = std.num.max(newest, std.num.max(st.modified.ns.to_u64(), st.changed.ns.to_u64()))
+        match (try std.sys.Fs.lstat(path)) {
+            .Ok(st) => {
+                // A link would stand for whatever it leads to.
+                if st.kind != .File { return .None }
+                lines.push(vet_line(path, st))
+                names.push(vet_name(path, st.len))
+                newest = std.num.max(newest, vet_changed(st))
+            },
+            .Err(e) => {
+                if !gone || !(e.kind is .NotFound | .NotDir) { return .None }
+                lines.push(vet_absent(path))
+                names.push(vet_absent(path))
+            },
+        }
     }
-    .Some(VetMark { lines, names, settled: now >= newest.saturating_add(VET_SETTLE_NS) })
+    .Some(VetMark { lines, names, settled: vet_settled(newest, now) })
 }
 
-/// Whether each file was read as it was seen.
-fn VetMark.covers(seen: VetMark, pack: VetPack) -> bool {
-    for line in pack.lines { if !seen.lines.contains(line) { return false } }
-    true
-}
-
-/// `seen` with the digest of what was read then. The times stay only if each file was read as it was seen.
-fn VetMark.with_bytes(seen: VetMark, pack: VetPack) -> VetMark {
-    let mark = seen.clone()
-    if !seen.covers(pack) { mark.settled = false }
+/// What the child was given, and nothing that was only seen beside it. None if a file was left out or changed meanwhile.
+/// `now` is the time before the reading.
+fn VetPack.mark(pack: VetPack, now: u64) -> Option<VetMark> {
+    if !pack.whole { return .None }
+    let mark = VetMark { lines: pack.lines.clone(), names: pack.names.clone(), settled: vet_settled(pack.newest, now) }
     if pack.bytes.len() <= VET_DIGEST_BYTES {
         // Each has its length in front, so no two different pairs make the same run of bytes.
         let whole = std.bytes.Bytes.with_capacity(pack.bytes.len() + mark.names.len() + 16)
@@ -89,22 +102,12 @@ fn VetMark.with_bytes(seen: VetMark, pack: VetPack) -> VetMark {
         whole.push_bytes(pack.bytes.view_of())
         mark.digest = freemix.persistence.sha256_hex(whole.view_of())
     }
-    mark
+    .Some(mark)
 }
 
-/// Everything that opening a project may read, and the folders that would show another file.
-priv fn vet_project_mark(root: str, now: u64) -> Option<VetMark> needs { std.sys.Fs } {
-    let paths = [freemix.persistence.manifest_path(root)].to_vec()
-    let folder = freemix.persistence.journal_directory(root)
-    let .Ok(there) = (try std.sys.Fs.exists(folder)) else { return .None }
-    if there {
-        let .Ok(entries) = (try std.sys.Fs.list(folder)) else { return .None }
-        for entry in entries { paths.push(freemix.persistence.join_path(folder, entry.name)) }
-    }
-    let .Ok(assets) = (try freemix.persistence.list_assets(root)) else { return .None }
-    for asset in assets { paths.push(freemix.persistence.join_path(root, asset.key)) }
-    paths.sort()
-    vet_mark(paths, now)
+/// The files that `vet_pack` reads, as they are now, without reading them. Only good to ask for a note with.
+priv fn vet_look(root: str, now: u64) -> Option<VetMark> needs { std.sys.Fs } {
+    vet_mark(vet_named(root).map({ row => row.path.clone() }), now, true)
 }
 
 /// Whose note, about what: `place` is the project or folder, `word` its reader.

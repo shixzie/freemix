@@ -94,5 +94,6 @@ priv fn trial_words(fault: freemix.vetting.VetFault) -> str {
         .TooSlow => "This file took the checker too long; it was not loaded. / El comprobador tardó demasiado con este archivo; no se cargó.",
         .Busy => "Too many files are being checked; try again shortly. / Se están comprobando demasiados archivos; inténtelo de nuevo en breve.",
         .NoChecker => "The checker could not be started; the file was not loaded. / No se pudo iniciar el comprobador; el archivo no se cargó.",
+        .Unreadable => "The project could not be read; it was not loaded. / No se pudo leer el proyecto; no se cargó.",
     }
 }
