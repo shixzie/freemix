@@ -7709,6 +7709,34 @@ msgctxt "web.5ce90261899a"
 msgid "Lost packets"
 msgstr "الحزم المفقودة"
 
+msgctxt "web.2a18adb7b380"
+msgid "What this figure means"
+msgstr "معنى هذا الرقم"
+
+msgctxt "web.8335e4c92c40"
+msgid "Echo"
+msgstr "الصدى"
+
+msgctxt "web.85eb7eda282f"
+msgid "little echo"
+msgstr "صدى قليل"
+
+msgctxt "web.f423bd8dbfff"
+msgid "some echo"
+msgstr "بعض الصدى"
+
+msgctxt "web.78cc6d4adb39"
+msgid "strong echo, headphones would help"
+msgstr "صدى قوي، قد تفيد سماعات الرأس"
+
+msgctxt "web.99a23f1b0276"
+msgid "The more dB, the less comes back of what this guest hears. The guest's browser measures it."
+msgstr "كلما زادت قيمة dB قلّ ما يعود مما يسمعه هذا الضيف. يقيسها متصفح الضيف."
+
+msgctxt "web.cdd921428564"
+msgid "Shows or hides what the echo figure means. It is a warning and keeps nobody out."
+msgstr "يعرض معنى قيمة الصدى أو يخفيه. هذا تنبيه ولا يمنع قبول أحد."
+
 msgctxt "web.91fbe4c855fb"
 msgid "Jitter"
 msgstr "تذبذب التأخير"
@@ -18932,10 +18960,6 @@ msgstr "مشكلة في الكاميرا"
 msgctxt "studio.5a2ece736868"
 msgid "connection too slow"
 msgstr "الاتصال بطيء جدًا"
-
-msgctxt "studio.99c6df3fbd7b"
-msgid "echo; needs headphones"
-msgstr "يوجد صدى، يلزم استخدام سماعات رأس"
 
 msgctxt "studio.9b09b6af0924.fe61db"
 msgid "Choose a guest first."

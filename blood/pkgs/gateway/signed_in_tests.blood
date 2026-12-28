@@ -1,0 +1,69 @@
+namespace freemix.gateway
+
+// Asking for a sign-in before a body is read: what a server around the pages
+// does with their own table. `extract`, `authenticate`, `bindings`, `post` and
+// `OneToken` come from the tests beside this file.
+
+/// Answers a large form of a stranger from its headers.
+priv layer SignedInGate(sessions: std.sync.Shared<std.sync.Mutex<Vec<Session>>>): http.Exchange needs { http.Exchange, freemix.api.TokenAuthenticator, std.sys.Clock } {
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if large_form(std.bytes.to_str(req.path()) ?? "") && !signed_in(req, sessions) { return .Reply(http.Response.status(401)) }
+        http.Exchange.check_head(meta, req)
+    }
+    ..
+}
+
+priv const SIT_PATHS: [str; 3] = ["/titles/action?input=3", "/titles/preview", "/desk/do"]
+
+priv fn sit_large(path: str, jar: str) -> http.TestReq { post(path, jar, "x=${"y".repeat(8_000)}").expect_continue() }
+
+priv fn sit_unread(server: http.TestServer, jar: str, host: str = "") -> bool needs { http.Exchange } {
+    for path in SIT_PATHS {
+        let req = sit_large(path, jar)
+        if !host.is_empty() { req = req.header("Host", host) }
+        let answer = server.call(req)
+        if answer.status != 401 || answer.saw_continue { return false }
+    }
+    true
+}
+
+test "gateway: the headers alone tell who is signed in, as the pages do" {
+    assert large_form("/titles/action") && large_form("/titles/preview") && large_form("/desk/do")
+    assert !large_form("/action") && !large_form("/login") && !large_form("/draw/ink") && !large_form("")
+    let sessions = session_table()
+    defer end_sessions(move sessions)
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, OneToken, freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, freemix.ingress.Editors.Unavailable, freemix.catalog.Catalogs.BuiltIn } {
+        provide { TallyDesk.Off, WebPreviews.Off, LocalizedBrowser(sessions) } { provide { http.Exchange.FromApp, SignedInGate(sessions) } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "secret%2Bkey"), COOKIE)
+            assert jar.len() == COOKIE.len() + 65
+            // No cookie, one of the same shape, an empty one, and the right one at another host.
+            assert sit_unread(server, "") && sit_unread(server, "${COOKIE}=${"a".repeat(64)}") && sit_unread(server, "${COOKIE}=")
+            assert sit_unread(server, jar, "other.example")
+            for path in SIT_PATHS {
+                let answer = server.call(sit_large(path, jar))
+                assert answer.saw_continue && answer.status != 401
+            }
+            // Taken back while the session is still there.
+            TokenSwitch.revoke()
+            assert sit_unread(server, jar)
+        } }
+    }
+}
+
+test "gateway: a sign-in that has ended counts for nothing before the body either" {
+    let sessions = session_table()
+    defer end_sessions(move sessions)
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, OneToken, freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, freemix.ingress.Editors.Unavailable, freemix.catalog.Catalogs.BuiltIn } {
+        provide { TallyDesk.Off, WebPreviews.Off, LocalizedBrowser(sessions) } { provide { http.Exchange.FromApp, SignedInGate(sessions) } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "secret%2Bkey"), COOKIE)
+            assert server.call(sit_large("/desk/do", jar)).saw_continue
+            std.sys.Clock.Test.advance(std.time.seconds(28_801))
+            assert sit_unread(server, jar)
+            assert (sessions.with_mutex { all => all.len() }) == 0
+        } }
+    }
+}

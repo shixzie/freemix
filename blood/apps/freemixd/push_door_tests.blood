@@ -1,0 +1,119 @@
+namespace freemixd_main
+
+// The limits of a push belong to its route. Headers that anybody can make up
+// open that route, and nothing beside it. `ppf_*` and `PpfDoor` come from
+// push_proof_tests.blood, `ggp_*`, `gg_*`, `feed_*`, `zlt_*` and `social_*`
+// from the tests of the gate and of the desks.
+
+priv fn pdt_social() -> SocialLaunch fails { SocialManifestError } {
+    let source = "{\"id\":\"hook\",\"zoom\":{},\"secret_env\":\"FREEMIXD_SOCIAL_ZOOM\"}"
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("FREEMIXD_SOCIAL_ZOOM", ZLT_SECRET)
+        plan_social(std.bytes.of_str(social_text(source, SOCIAL_TITLE)).view_of(), feed_logins(), [])?
+    }
+}
+
+/// Made-up headers for both kinds of door, with a time that is right.
+priv fn pdt_made_up(req: http.TestReq, wall_ms: u64, zoom: bool) -> http.TestReq {
+    let zeros = std.text.repeat("0", 64)
+    let out = req.clone().header("Host", "localhost")
+    if zoom { return out.header("x-zm-request-timestamp", "${wall_ms / 1_000}").header("x-zm-signature", "v0=${zeros}") }
+    out.header("X-FreeMix-Timestamp", "${wall_ms}").header("X-FreeMix-Signature", zeros)
+}
+
+/// Whether neither a long body nor one in chunks is asked for.
+priv fn pdt_shut(server: http.TestServer, req: http.TestReq) -> bool needs { http.Exchange } {
+    let long = server.call(req.clone().body_text("x".repeat(60_000)).expect_continue())
+    let chunked = server.call(req.clone().header("Transfer-Encoding", "chunked").body_text("1\r\nx\r\n0\r\n\r\n").expect_continue())
+    ggp_refused(long, 401) && ggp_refused(chunked, 401)
+}
+
+/// The door at `path`, which ends in a slash, with the source `name`.
+priv fn pdt_door(server: http.TestServer, path: str, name: str, wall_ms: u64, zoom: bool) -> bool needs { http.Exchange } {
+    let right = server.call(pdt_made_up(http.TestReq.post("${path}${name}"), wall_ms, zoom).body_text("x".repeat(60_000)).expect_continue())
+    right.saw_continue
+        && pdt_shut(server, pdt_made_up(http.TestReq.put("${path}${name}"), wall_ms, zoom))
+        && pdt_shut(server, pdt_made_up(http.TestReq.patch("${path}${name}"), wall_ms, zoom))
+        && pdt_shut(server, pdt_made_up(http.TestReq.post("${path}${name}/x"), wall_ms, zoom))
+        && pdt_shut(server, pdt_made_up(http.TestReq.post(path), wall_ms, zoom))
+}
+
+test "hostile: the door of the data feeds reads a long body for its route only" {
+    let sessions = freemix.gateway.session_table()
+    defer freemix.gateway.end_sessions(move sessions)
+    let launch = feed_launch("live")?
+    provide { std.sys.Clock.Test, DataFeeds.Live(launch), SocialDesk.Off, FeedInnerApp, freemix.guest.MediaLinks.Off,
+        freemix.api.TokenAuthenticator.DenyAll, freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        provide { DataPush } { provide { http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443, sessions, push_doors()) } {
+            let server = http.TestServer.new()?
+            let wall = zoom_clock().1
+            assert pdt_door(server, "/v1/data/", "live", wall, false)
+            // Zoom's headers at the same door.
+            assert pdt_door(server, "/v1/data/", "live", wall, true)
+        } }
+    }
+}
+
+test "hostile: the social desk's Zoom door reads a long body for its route only" {
+    let sessions = freemix.gateway.session_table()
+    defer freemix.gateway.end_sessions(move sessions)
+    let launch = pdt_social()?
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, SocialDesk.Live(launch), DataFeeds.Off, SocialInnerApp, freemix.guest.MediaLinks.Off,
+        freemix.api.TokenAuthenticator.DenyAll, freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        provide { SocialRoutes(true) } { provide { http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443, sessions, push_doors()) } {
+            let server = http.TestServer.new()?
+            assert pdt_door(server, "/v1/social/zoom/", "hook", zoom_clock().1, true)
+        } }
+    }
+}
+
+test "hostile: another method or path at a push door never reaches the show thread" {
+    let feeds = feed_launch("live")?
+    let social = pdt_social()?
+    provide { std.sys.Clock.Test, DataFeeds.Live(feeds), SocialDesk.Live(social), PpfDoor } {
+        let doors = push_doors()
+        let routes = ppf_routes()?
+        provide { PagesBehindDoor(routes, doors) } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            for path in ["/v1/data/live", "/v1/social/zoom/hook"] {
+                let other = server.call(http.TestReq.put(path).header("Host", "localhost").body_text("x"))
+                assert other.status == 405 && other.has_header("Allow")
+                assert server.call(http.TestReq.get(path).header("Host", "localhost")).status == 405
+                assert server.call(http.TestReq.post("${path}/x").header("Host", "localhost").body_text("x")).status == 404
+            }
+            for path in ["/v1/data/", "/v1/social/zoom/"] { assert server.call(http.TestReq.post(path).header("Host", "localhost").body_text("x")).status == 404 }
+            assert PpfShow.reached().is_empty() && PpfShow.counted().is_empty()
+        } }
+    }
+}
+
+test "hostile: a push refused by its headers is counted for its source, and only there" {
+    let sessions = freemix.gateway.session_table()
+    defer freemix.gateway.end_sessions(move sessions)
+    let feeds = zlt_plan("{\"secret_env\":\"FREEMIXD_FEED_ZOOM\"}")?
+    provide { std.sys.Clock.Test, DataFeeds.Live(feeds), SocialDesk.Off, PpfDoor, freemix.guest.MediaLinks.Off,
+        freemix.api.TokenAuthenticator.DenyAll, freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let doors = push_doors()
+        let routes = ppf_routes()?
+        provide { PagesBehindDoor(routes, doors) } { provide { http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443, sessions, doors) } {
+            let server = http.TestServer.new()?
+            let wall = zoom_clock().1
+            let text = "x".repeat(70_000)
+            // A message of Zoom that is too long: by its length, and in one chunk of 0x11170 bytes.
+            for name in ["chat", "none"] {
+                let req = pdt_made_up(http.TestReq.post("/v1/data/${name}"), wall, true)
+                assert ggp_refused(server.call(req.clone().body_text(text).expect_continue()), 413)
+                assert server.call(req.clone().header("Transfer-Encoding", "chunked").body_text("11170\r\n${text}\r\n0\r\n\r\n")).status == 413
+            }
+            assert PpfShow.counted() == [0, 0]
+            // An hour late, and a signature that cannot be one.
+            assert ggp_refused(server.call(pdt_made_up(http.TestReq.post("/v1/data/chat"), wall - 3_600_000, true).body_text(text).expect_continue()), 409)
+            let odd = http.TestReq.post("/v1/data/chat").header("Host", "localhost").header("x-zm-request-timestamp", "${wall / 1_000}").header("x-zm-signature", "v0=")
+            assert ggp_refused(server.call(odd.body_text(text).expect_continue()), 401)
+            assert PpfShow.counted() == [0, 0, 0, 0] && PpfShow.reached().is_empty()
+        } }
+    }
+}

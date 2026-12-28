@@ -84,7 +84,7 @@ priv fn page_for(path: str, deck: bool) -> str {
 }
 
 /// Signs a paired device in again from its device cookie.
-priv fn resume(req: http.Request, host: str, store: std.sync.Mutex<Vec<Session>>) -> Option<Session>
+priv fn resume(req: http.Request, host: str, store: std.sync.Shared<std.sync.Mutex<Vec<Session>>>) -> Option<Session>
     needs { freemix.api.TokenAuthenticator, std.sys.Random, std.sys.Clock } {
     let token = cookie(req, DEVICE, freemix.web_access.DEVICE_TOKEN_BYTES)
     if !device_token(token) || freemix.api.TokenAuthenticator.authenticate(token) is .None { return .None }
@@ -96,7 +96,7 @@ priv fn sign_out(move res: http.Response, paired: bool) -> http.Response {
     if paired { set_cookie(move out, DEVICE, "", 0) } else { out }
 }
 
-priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>, room: std.sync.Mutex<RoomDesk>, deck: bool) -> http.Response
+priv fn serve(req: http.Request, path: str, store: std.sync.Shared<std.sync.Mutex<Vec<Session>>>, room: std.sync.Mutex<RoomDesk>, deck: bool) -> http.Response
     needs { http.App, freemix.api.TokenAuthenticator, freemix.api.ControlApi, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Random, std.sys.Clock,
         freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.server.ShowHost, TallyDesk, WebPreviews } {
     if path == ICON_PATH { return http.Response.ok(ICON.clone()).with_content_type("image/svg+xml") }
@@ -119,10 +119,7 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>,
     }
     let key = cookie(req, COOKIE)
     let now = seconds()
-    let found = store.with { mut sessions =>
-        purge(mut sessions, now, "")
-        find_session(sessions, key, host)
-    }
+    let found = held_session(store, key, host, now)
     // Answers for a page, not pages: they never carry a sign-in form.
     let image = monitor_target(path).is_some() || path == TALLY_EVENTS || path == PREVIEW_STATE || path == PREVIEW_IMAGE || path == ROOM_STATE || path == ROOM_PICTURE || path == SLIDES_STATE || path == SLIDES_PICTURE || path == LISTEN_SOUND
     let wanted = page_for(field(query, "page"), deck)
@@ -147,14 +144,14 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>,
     if posting {
         if !equal_secret(session.csrf, field(form, "csrf")) { return problem(403, es) }
         if path == "/logout" {
-            store.with { mut sessions => purge(mut sessions, now, key) }
+            store.with_mutex { mut sessions => purge(mut sessions, now, key) }
             TallyDesk.sign_out(key)
             WebPreviews.forget(key)
             return sign_out(redirect(url("/operator", es, false)), paired)
         }
     }
     let .Some(caller) = freemix.api.TokenAuthenticator.authenticate(session.token) else {
-        store.with { mut sessions => purge(mut sessions, now, session.key) }
+        store.with_mutex { mut sessions => purge(mut sessions, now, session.key) }
         TallyDesk.sign_out(session.key)
         WebPreviews.forget(session.key)
         if posting || image { return sign_out(problem(401, es), paired) }
@@ -233,10 +230,16 @@ priv fn browser_path(path: str) -> bool {
         || monitor_target(path).is_some()
 }
 
+priv const SMALL_FORM_BYTES: u64 = 4_096
+
 /// The largest form of each path. More is refused by its header, unread.
 priv fn form_limit(path: str) -> u64 {
-    if path == "/titles/action" || path == PREVIEW_ASK { TITLE_FORM_BYTES } else if path == DESK_DO { DESK_FORM_BYTES } else { 4096 }
+    if path == "/titles/action" || path == PREVIEW_ASK { TITLE_FORM_BYTES } else if path == DESK_DO { DESK_FORM_BYTES } else { SMALL_FORM_BYTES }
 }
+
+/// The paths whose forms may be larger than what a server reads from anybody.
+/// Read one only from a browser that is [[signed_in]].
+pub fn large_form(path: str) -> bool { form_limit(path) > SMALL_FORM_BYTES }
 
 priv fn form_policy(path: str) -> http.RoutePolicy { http.RoutePolicy { max_body: .Some(form_limit(path)) } }
 
@@ -255,7 +258,8 @@ pub layer Browser: http.App needs {
     http.App, freemix.api.TokenAuthenticator, freemix.api.ControlApi,
     freemix.ingress.Authority, std.sys.Clock, std.sys.Random
 } {
-    let store: std.sync.Mutex<Vec<Session>> = std.sync.Mutex.new([])
+    let store: std.sync.Shared<std.sync.Mutex<Vec<Session>>> = session_table()
+    defer end_sessions(move store)
     let room: std.sync.Mutex<RoomDesk> = room_desk()
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -301,7 +305,8 @@ pub layer PairedBrowser: http.App needs {
     freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock, std.sys.Random,
     freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.server.ShowHost, TallyDesk, WebPreviews
 } {
-    let store: std.sync.Mutex<Vec<Session>> = std.sync.Mutex.new([])
+    let store: std.sync.Shared<std.sync.Mutex<Vec<Session>>> = session_table()
+    defer end_sessions(move store)
     let room: std.sync.Mutex<RoomDesk> = room_desk()
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {

@@ -193,6 +193,10 @@ pub shareable service DataFeeds default DataFeeds.Off {
     /// Allows pushes only from [[FEED_PUSH_AHEAD_MS]] after `wall_ms`.
     fn open_pushes(wall_ms: u64)
     fn push(source: str, stamp: u64, signature: str, body: [u8], now_ms: u64, wall_ms: u64) -> FeedPushAnswer
+    /// What the HTTP worker judges signatures with. The same for the whole run.
+    fn push_keys() -> Vec<PushKey>
+    /// Counts pushes for the key at `at` that the HTTP worker has refused.
+    fn refused_at_door(at: u64, count: u64)
     /// A request of Zoom's webhook, answered as Zoom wants it.
     fn zoom(source: str, stamp: str, signature: str, body: [u8], now_ms: u64, wall_ms: u64) -> ZoomPushAnswer
     /// How many rows the social desk should keep here; 0 when no source asks for them.
@@ -236,6 +240,8 @@ pub shareable service DataFeeds default DataFeeds.Off {
 
 pub layer DataFeeds.Off: DataFeeds {
     fn enabled() -> bool { false }
+    fn push_keys() -> Vec<PushKey> { [] }
+    fn refused_at_door(at: u64, count: u64) {}
     fn wanted() -> Vec<freemix.types.InputId> { [] }
     fn bind(targets: [FeedTarget]) {}
     fn tick(now_ms: u64) {}
@@ -428,11 +434,11 @@ priv fn feed_push_message(source: str, stamp: u64, body: [u8]) -> std.bytes.Byte
     out
 }
 
-priv fn feed_push_signed(key: FeedKey, stamp: u64, signature: str, body: [u8]) -> bool {
+priv fn feed_push_signed(source: str, token: str, stamp: u64, signature: str, body: [u8]) -> bool {
     if signature.len() != 64 { return false }
     let given = std.enc.hex_decode_vec(signature) catch { _ => return false }
-    let message = feed_push_message(key.source, stamp, body)
-    std.crypto.ct_eq(std.crypto.hmac_sha256(key.token, message.view_of()), given.view_of())
+    let message = feed_push_message(source, stamp, body)
+    std.crypto.ct_eq(std.crypto.hmac_sha256(token, message.view_of()), given.view_of())
 }
 
 pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
@@ -525,6 +531,20 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
         } }
     }
 
+    fn push_keys() -> Vec<PushKey> {
+        let out: Vec<PushKey> = []
+        for i in 0..launch.keys.len() {
+            let zoom = launch.keys[i].zoom > 0
+            let secret = if zoom { launch.keys[i].zoom_secret.clone() } else { launch.keys[i].token.clone() }
+            out.push(PushKey { door: .Feed, at: i, source: launch.keys[i].source.clone(), secret, zoom })
+        }
+        out
+    }
+
+    fn refused_at_door(at: u64, count: u64) {
+        mail.with { mut m => if at < m.gates.len() { m.gates[at].refused = m.gates[at].refused.saturating_add(count) } }
+    }
+
     fn push(source: str, stamp: u64, signature: str, body: [u8], now_ms: u64, wall_ms: u64) -> FeedPushAnswer {
         if body.len() > MAX_FEED_PUSH_BYTES { return .TooLarge }
         let key: Option<u64> = .None
@@ -532,7 +552,7 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
         let .Some(at) = key else { return .Unauthorized }
         if launch.keys[at].zoom > 0 { return .Unauthorized }
         // Hash outside the mailbox.
-        let refuse: Option<FeedPushAnswer> = if !feed_push_signed(launch.keys[at], stamp, signature, body) { .Some(.Unauthorized) }
+        let refuse: Option<FeedPushAnswer> = if !feed_push_signed(source, launch.keys[at].token, stamp, signature, body) { .Some(.Unauthorized) }
             else if body.len() > launch.keys[at].max_bytes { .Some(.TooLarge) } else { .None }
         if refuse is .Some(why) {
             mail.with { mut m => m.gates[at].refused = m.gates[at].refused.saturating_add(1) }
@@ -543,8 +563,7 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
             if m.closed { return FeedPushAnswer.Unavailable }
             // No push signed before this run can carry a stamp past `opened`,
             // so a restart does not make old requests good again.
-            if stamp <= opened || stamp > wall_ms.saturating_add(FEED_PUSH_AHEAD_MS) ||
-                stamp < wall_ms.saturating_sub(FEED_PUSH_AGE_MS) { return FeedPushAnswer.OutOfWindow }
+            if stamp <= opened || !feed_push_fresh(stamp, wall_ms) { return FeedPushAnswer.OutOfWindow }
             let gate = m.gates[at]
             if stamp <= gate.stamp { return FeedPushAnswer.Replayed }
             if gate.waiting { return FeedPushAnswer.TooSoon }

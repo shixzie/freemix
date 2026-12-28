@@ -1,0 +1,124 @@
+namespace freemixd_main
+
+// The gate before the forms of the web pages and the drawing page: more than
+// `STRANGER_BODY_BYTES` is read only from a browser that is signed in. Real
+// pages, sessions and routes, in memory. `wtl_*`, `draw_*` and `gg_*` come from
+// the tests beside this file.
+
+/// One sign-in token, "operator", that can be taken back.
+priv service GgfTokens { fn revoke() }
+priv layer GgfOne: freemix.api.TokenAuthenticator, GgfTokens {
+    let gone: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    fn authenticate(token: str) -> Option<freemix.ingress.CallerContext> {
+        if (gone.with { g => g }) || token != "operator" { return .None }
+        .Some(wt_tokens()[0].caller)
+    }
+    fn revoke() { gone.with { mut g => { g = true } } }
+}
+
+/// The large forms, each just below the limit of its route.
+priv const GGF_FORMS: [(str, u64); 3] = [("/titles/action?input=3", 90_000), ("/titles/preview", 90_000), ("/desk/do", 8_000)]
+
+priv fn ggf_form(path: str, bytes: u64, jar: str, host: str = "localhost") -> http.TestReq {
+    let req = http.TestReq.post(path).header("Host", host).header("Origin", "https://${host}")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+    if !jar.is_empty() { req = req.header("Cookie", jar) }
+    req.body_text("csrf=x&op=x&page=%2Foperator&x=${"x".repeat(bytes - 40)}").expect_continue()
+}
+
+/// Whether each large form gets 401 without being asked for.
+priv fn ggf_refused(server: http.TestServer, jar: str, host: str = "localhost") -> bool needs { http.Exchange } {
+    for row in GGF_FORMS {
+        let answer = server.call(ggf_form(row.0, row.1, jar, host))
+        if answer.status != 401 || answer.saw_continue || !answer.closed { return false }
+    }
+    true
+}
+
+test "guest gate: a large form is asked for only from a browser that is signed in" {
+    let sessions = freemix.gateway.session_table()
+    defer freemix.gateway.end_sessions(move sessions)
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, freemix.guest.MediaLinks.Off, GgfOne } {
+        provide { freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App, freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared,
+            freemix.server.ShowHost.Unavailable, freemix.ingress.Editors.Unavailable, freemix.catalog.Catalogs.BuiltIn, freemix.gateway.TallyDesk.Off, freemix.gateway.WebPreviews.Off } {
+            provide { freemix.gateway.LocalizedBrowser(sessions) } {
+                provide { http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443, sessions, PushDoors {}) } {
+                    let server = http.TestServer.new()?
+                    let jar = wtl_sign_in(server)
+                    assert jar.starts_with("__Host-freemix=")
+                    // No cookie, a made-up one, and the right one under another name.
+                    assert ggf_refused(server, "") && ggf_refused(server, "__Host-freemix=${std.text.repeat("a", 64)}")
+                    assert ggf_refused(server, jar.replace("__Host-freemix=", "freemix="))
+                    // The page of the route, as a small form gets it, and in the language of the address.
+                    let small = server.call(ggf_form("/titles/action?input=3", 400, "")).body_text()?
+                    assert small.contains("Check your token or sign in again.")
+                    assert server.call(ggf_form("/titles/action?input=3", 90_000, "")).body_text()? == small
+                    assert server.call(ggf_form("/titles/action?input=3&lang=es", 90_000, "")).body_text()?.contains("Comprueba tu token")
+                    // A sign-in counts for its own host.
+                    assert ggf_refused(server, jar, "other.example")
+                    for row in GGF_FORMS {
+                        let answer = server.call(ggf_form(row.0, row.1, jar))
+                        assert answer.saw_continue && answer.status != 401 && answer.status != 413
+                    }
+                    // Other forms are as small for a guest of the pages as they were.
+                    let other = server.call(ggf_form("/action", 5_000, jar))
+                    assert other.status == 401 && !other.saw_continue
+                    // A small one goes to its route, which says the same.
+                    assert server.call(ggf_form("/desk/do", 400, "")).status == 401
+                    // The token is taken back while the session is still in the table.
+                    GgfTokens.revoke()
+                    assert ggf_refused(server, jar)
+                }
+            }
+        }
+    }
+}
+
+test "guest gate: a large form of a sign-in that has ended is not asked for" {
+    let sessions = freemix.gateway.session_table()
+    defer freemix.gateway.end_sessions(move sessions)
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, freemix.guest.MediaLinks.Off, GgfOne } {
+        provide { freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App, freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared,
+            freemix.server.ShowHost.Unavailable, freemix.ingress.Editors.Unavailable, freemix.catalog.Catalogs.BuiltIn, freemix.gateway.TallyDesk.Off, freemix.gateway.WebPreviews.Off } {
+            provide { freemix.gateway.LocalizedBrowser(sessions) } {
+                provide { http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443, sessions, PushDoors {}) } {
+                    let server = http.TestServer.new()?
+                    let jar = wtl_sign_in(server)
+                    assert server.call(ggf_form("/desk/do", 8_000, jar)).saw_continue
+                    std.sys.Clock.Test.advance(std.time.seconds(28_801))
+                    assert ggf_refused(server, jar)
+                }
+            }
+        }
+    }
+}
+
+priv fn ggf_ink(device: str) -> http.TestReq {
+    let req = http.TestReq.post("/draw/ink").header("Host", DRAW_HOST).header("Origin", "https://${DRAW_HOST}").header("Sec-Fetch-Site", "same-origin")
+        .header("Content-Type", "application/json")
+    if !device.is_empty() { req = req.header("Cookie", "__Host-freemix-device=${device}") }
+    req.body_text("{\"op\":\"${"x".repeat(8_000)}\"}").expect_continue()
+}
+
+test "guest gate: a long stroke is asked for only from a paired device" {
+    let sessions = freemix.gateway.session_table()
+    defer freemix.gateway.end_sessions(move sessions)
+    let p = draw_project()?
+    let tokens = [draw_token("a", 1, .Graphics)].to_vec()
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, SocialInnerApp, freemix.ingress.Authority.Unavailable, freemix.api.TokenAuthenticator.Memory(tokens),
+        freemix.guest.MediaLinks.Off, freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, TelestratorDesk.Live(telestrator_seed(draw_launch(), p, 1_000)) } {
+        provide { TelestratorRoutes(true) } {
+            provide { http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443, sessions, PushDoors {}) } {
+                let server = http.TestServer.new()?
+                // No cookie, a badly formed one, and a device that is not or no longer paired.
+                for device in ["", "operator", draw_device("x")] {
+                    let answer = server.call(ggf_ink(device))
+                    assert answer.status == 401 && !answer.saw_continue && answer.closed
+                }
+                // The key of the page is the route's to judge.
+                let known = server.call(ggf_ink(draw_device("a")))
+                assert known.saw_continue && known.status == 403
+            }
+        }
+    }
+}

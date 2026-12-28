@@ -637,6 +637,7 @@ priv fn guest_desk_blocked(s: GuestDeskState, data: GuestDeskData) -> str {
 }
 
 /// Why a waiting guest cannot be admitted yet, or "". The server decides.
+/// An echo is no reason: [[guest_desk_stats]] warns of it.
 priv fn guest_desk_unready(p: freemix.protocol.GuestPerson) -> str {
     if !p.connected { return "connection lost / sin conexión" }
     let .Some(r) = p.report else { return "no device check yet / sin comprobar" }
@@ -644,7 +645,6 @@ priv fn guest_desk_unready(p: freemix.protocol.GuestPerson) -> str {
     if r.speaker != .Ready { return "speaker not checked / altavoz sin comprobar" }
     if r.camera != .Ready && r.camera != .Disabled { return "camera problem / problema de cámara" }
     if (r.round_trip_ms ?? 0) > 300 { return "connection too slow / conexión lenta" }
-    if r.echo_loss_db10 is .Some(e) && e < 200 { return "echo; needs headphones / eco; usar auriculares" }
     ""
 }
 
