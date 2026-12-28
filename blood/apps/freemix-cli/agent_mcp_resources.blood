@@ -74,6 +74,7 @@ priv const MCP_ERROR_CODES: [(str, str); 56] = [
     ("client_gone", "The client stopped reading before the next call was sent."),
     ("unknown_tool", "Use execute or search."),
     ("usage", "A launch option is wrong. Seen only on the command line."),
+    ("project_unreadable", "A file of the project could not be read, so the project was not opened. The operator must check the disk."),
     ("io", "Standard input could not be read. Seen only on the command line."),
 ]
 
@@ -317,7 +318,6 @@ priv const MCP_LUT_REASONS: [(str, str); 18] = [
     ("lut_not_stored", "The project could not keep its copy. The operator must check the disk."),
     ("unknown_asset", "The project has no such file among its assets."),
     ("checker_failed / checker_too_slow / checker_busy / checker_missing", "The file was not loaded, because the daemon could not check it safely. After checker_busy try again."),
-    ("project_unreadable", "A file of the project could not be read, so the project was not opened. The operator must check the disk."),
 ]
 
 priv fn mcp_errors_text() -> str {

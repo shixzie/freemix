@@ -173,7 +173,7 @@ priv fn vet_put_modules(mut pack: VetPack, root: str, most: u64) needs { std.sys
             continue
         }
         vet_put(mut pack.bytes, "${freemix.persistence.ASSETS_DIRECTORY}/${hash[0..2]}/${hash}", bytes.view_of())
-        pack.modules.push(hash)
+        pack.modules.push(hash.clone())
     }
 }
 
