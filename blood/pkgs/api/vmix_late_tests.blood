@@ -63,3 +63,11 @@ test "vmix overlay: AllOff sends every off at once to a slow show, goes on past 
         assert VotDesk.sent().len() == 6
     }
 }
+
+test "vmix overlay: AllOff over HTTP, which gives one answer, sends every off also when none of them is answered in time" {
+    provide { std.sys.Random.Live, LateAuthority(0), ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
+        let answer = http.call(http.Method.Get, "/api?Function=OverlayInputAllOff", "Authorization: Bearer test-token")
+        assert VotDesk.sent() == vot_offs([2, 5, 7])
+        assert response_body(answer) != "OK" && response_body(answer).contains("overlay 2: ")
+    }
+}

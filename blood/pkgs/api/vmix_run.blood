@@ -228,6 +228,7 @@ priv fn vmix_bus_of(name: str) -> u8 fails { ApiError } {
 pub fn vmix_execute(caller: freemix.ingress.CallerContext, snapshot: freemix.protocol.SnapshotMessage, state: VmixCompatState,
     call: VmixCall, id: str, now_ms: u64, mut presets: VmixPresets) needs { VmixHost } fails { ApiError } {
     let row = vmix_start(caller, snapshot, state, call, id, now_ms, mut presets)?
+    row.finish_apart()?
     row.finish(mut presets)?
 }
 
@@ -275,7 +276,9 @@ pub fn vmix_start(caller: freemix.ingress.CallerContext, snapshot: freemix.proto
     }
     // Before the first command nothing of the call was done by the authority.
     if ended is .Err(why) && job.row.is_empty() { fail why.clone() }
-    job.into_row(if ended is .Err(why) { .Some(why.clone()) } else { .None })
+    let row = job.into_row(if ended is .Err(why) { .Some(why.clone()) } else { .None })
+    row.apart = job.apart.clone()
+    move row
 }
 
 /// `call` as it came; the job has it with the dynamic values in their places.

@@ -24,17 +24,17 @@ pub struct VmixRow {
     caller: freemix.ingress.CallerContext
     commands: Vec<freemix.protocol.CommandMessage>
     aims: Vec<Option<u64>>
-    /// The name of a command that stands apart: it goes behind no other one, and its refusal is told under this name but
-    /// stops none after it. Such a command names no revision. None: it goes on what the one before it has left.
-    apart: Vec<Option<str>>
     after: Vec<VmixAfter>
-    /// Why the function went no further than these commands, or the first refusal of one that stands apart.
+    /// Why the function went no further than these commands.
     end: Option<ApiError>
-    /// Answered so far, all of them accepted but for those that stand apart.
+    /// Answered so far, all of them accepted.
     done: u64 = 0
-    accepted: u64 = 0
     /// So many are with the authority.
     sent: u64 = 0
+    /// For each command its name if it stands apart. Such a command names no revision and waits for no other one. Its
+    /// refusal stops none after it: it counts in `done` too, and the first of them is told, by name, as the `end`.
+    apart: Vec<Option<str>> = []
+    accepted: u64 = 0
     revision: u64
     now_ms: u64
     /// What its caller finds on the mixes once all is accepted.
@@ -44,7 +44,7 @@ pub struct VmixRow {
 }
 
 fn VmixJob.into_row(job: VmixJob, end: Option<ApiError>) -> VmixRow {
-    VmixRow { caller: job.sender ?? job.caller, commands: job.row.clone(), aims: job.aims.clone(), apart: job.apart.clone(), after: job.after.clone(), end: end.clone(),
+    VmixRow { caller: job.sender ?? job.caller, commands: job.row.clone(), aims: job.aims.clone(), after: job.after.clone(), end: end.clone(),
         revision: job.revision, now_ms: job.now_ms, left: job.call.aimed.clone(), stirs: job.call.op.begins_takes() }
 }
 
@@ -71,7 +71,7 @@ pub fn VmixRow.bytes(row: VmixRow) -> u64 {
 }
 
 /// Sends what is not sent yet and takes the answers that are there. None: an answer is still out, ask again. The show
-/// is never held. A command goes on only when the one before it was accepted, or stands apart.
+/// is never held. A command goes on only when the one before it was accepted.
 pub fn VmixRow.go_on(mut row: VmixRow, mut presets: VmixPresets) -> Option<Result<(), ApiError>> needs { VmixHost } {
     if row.sent == 0 && row.commands.len() > 1 && !freemix.ingress.Authority.takes(row.commands.len()) {
         return .Some(.Err(api_error_from_authority(.Busy)))
@@ -81,11 +81,11 @@ pub fn VmixRow.go_on(mut row: VmixRow, mut presets: VmixPresets) -> Option<Resul
             row.stand(row.done)
             let first = try freemix.ingress.Authority.submit(row.sender(row.done), row.commands[row.done])
             row.sent = row.done + 1
-            if first is .Err(.Pending) { row.follow() }
+            if first is .Err(.Pending) { row.send_rest() }
             first
         }
         if asked is .Err(.Pending) { return .None }
-        if (try row.answer(asked)) is .Err(why) { return .Some(.Err(why.clone())) }
+        if (try row.take(asked)) is .Err(why) { return .Some(.Err(why.clone())) }
     }
     .Some(try row.close(mut presets))
 }
@@ -103,9 +103,26 @@ pub fn VmixRow.give_up(row: VmixRow) -> ApiError needs { freemix.ingress.Authori
 fn VmixRow.finish(mut row: VmixRow, mut presets: VmixPresets) needs { VmixHost } fails { ApiError } {
     while row.done < row.commands.len() {
         row.stand(row.done)
-        row.answer(try freemix.ingress.submit_now(row.sender(row.done), row.commands[row.done]))?
+        row.take(try freemix.ingress.submit_now(row.sender(row.done), row.commands[row.done]))?
     }
     row.close(mut presets)?
+}
+
+fn VmixRow.stands_apart(row: VmixRow, at: u64) -> bool { at < row.apart.len() && row.apart[at].is_some() }
+
+/// Like `finish`, for the commands that stand apart: each is sent, also if nobody knows yet what became of the one before.
+fn VmixRow.finish_apart(mut row: VmixRow) needs { freemix.ingress.Authority } fails { ApiError } {
+    while row.stands_apart(row.done) { row.take(try freemix.ingress.submit_now(row.sender(row.done), row.commands[row.done]))? }
+}
+
+/// The first is on its way. What stands apart enters the authority's queue by itself.
+fn VmixRow.send_rest(mut row: VmixRow) needs { freemix.ingress.Authority } {
+    while row.stands_apart(row.sent) {
+        // Whatever else it is told now, it is told again when its turn comes.
+        if !((try freemix.ingress.Authority.submit(row.sender(row.sent), row.commands[row.sent])) is .Err(.Pending)) { return }
+        row.sent += 1
+    }
+    row.follow()
 }
 
 /// The command is for the show that the one before it has left.
@@ -116,12 +133,6 @@ fn VmixRow.stand(mut row: VmixRow, at: u64) {
 /// Puts the rest behind the one that waits. The authority drops them if that one is refused.
 fn VmixRow.follow(mut row: VmixRow) needs { freemix.ingress.Authority } {
     while row.sent < row.commands.len() {
-        if row.apart[row.sent].is_some() {
-            // Whatever else it is told now, it is told again when its turn comes.
-            if !((try freemix.ingress.Authority.submit(row.sender(row.sent), row.commands[row.sent])) is .Err(.Pending)) { return }
-            row.sent += 1
-            continue
-        }
         let taken = try freemix.ingress.Authority.follow(row.sender(row.sent), row.commands[row.sent], row.commands[row.sent - 1].idempotency_key)
         let refusal: Option<ApiError> = match taken {
             .Ok(.None) => .None,
@@ -141,11 +152,11 @@ fn VmixRow.follow(mut row: VmixRow) needs { freemix.ingress.Authority } {
 }
 
 /// The next answer. Fails where the function ends with it.
-fn VmixRow.answer(mut row: VmixRow, answer: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>) fails { ApiError } {
+fn VmixRow.take(mut row: VmixRow, answer: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>) fails { ApiError } {
     let at = row.done
-    let .Err(why) = (try row.take(answer)) else { return }
-    let .Some(name) = row.apart[at] else { fail why.clone() }
-    if row.end.is_none() { row.end = .Some(vmix_named_refusal(name, why)) }
+    let .Err(why) = (try row.count(answer)) else { return }
+    if !row.stands_apart(at) { fail why.clone() }
+    if row.end.is_none() { row.end = .Some(vmix_named_refusal(row.apart[at] ?? "", why)) }
     row.done = at + 1
     row.sent = std.num.max(row.sent, row.done)
 }
@@ -161,7 +172,7 @@ priv fn vmix_named_refusal(name: str, why: ApiError) -> ApiError {
     }
 }
 
-fn VmixRow.take(mut row: VmixRow, answer: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>) fails { ApiError } {
+fn VmixRow.count(mut row: VmixRow, answer: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>) fails { ApiError } {
     match answer {
         .Err(why) => fail api_error_from_authority(why),
         .Ok(result) => {
