@@ -92,11 +92,11 @@ priv fn xs_story(seat: X11Seat, number: u64, options: str, mut server: u64) -> s
     if xs_screen(seat, true) == bare { return "the test cannot see the pointer" }
     Presenter.start([program_on(0), program_on(1)])?
     let (one, two) = (xt_noise(800, 600, 1), xt_noise(800, 600, 2))
-    if !xs_until(seat, one, .Some(two), mut now) { return "two pictures" }
+    if !xs_until(seat, one, .Some(two.clone()), mut now) { return "two pictures" }
     if xs_screen(seat, true) != xs_screen(seat, false) { return "a pointer lies over the output" }
     let shares = (std.sys.Fs.read_text("/proc/${server}/maps") ?? "").contains("memfd:freemix")
     if shares != options.is_empty() { return "shared memory: ${shares}" }
-    if !xs_until(seat, two, .Some(one), mut now) { return "a cut on both" }
+    if !xs_until(seat, two, .Some(one.clone()), mut now) { return "a cut on both" }
     let _ = xs_shell("xrandr -d :${number} --delmonitor RIGHT")
     for _ in 0..600 {
         now += 100
@@ -106,7 +106,7 @@ priv fn xs_story(seat: X11Seat, number: u64, options: str, mut server: u64) -> s
     }
     if Presenter.status().outputs[1].health != .Waiting || Presenter.status().outputs[0].health == .Waiting { return "a monitor that is gone" }
     let _ = xs_shell("xrandr -d :${number} --setmonitor RIGHT 800/200x600/150+800+0 none")
-    if !xs_until(seat, one, .Some(two), mut now) { return "a monitor that is back" }
+    if !xs_until(seat, one, .Some(two.clone()), mut now) { return "a monitor that is back" }
     // The whole server ends, and another one starts.
     let _ = try std.sys.Process.kill(server, 9)
     for _ in 0..600 {
@@ -117,7 +117,7 @@ priv fn xs_story(seat: X11Seat, number: u64, options: str, mut server: u64) -> s
     }
     if Presenter.status().error != .Some(.InventoryFailed) { return "a server that is gone" }
     server = xs_start(number, options)
-    if !xs_until(seat, two, .Some(one), mut now) { return "a new server" }
+    if !xs_until(seat, two, .Some(one.clone()), mut now) { return "a new server" }
     Presenter.shutdown()
     for _ in 0..600 {
         if xs_screen(seat, false) == bare { return "" }
@@ -136,7 +136,8 @@ priv fn xs_run(options: str) -> str needs { freemix.devices.PipewireSys, std.sys
             let said = ""
             scope {
                 let worker = fork { x11_stage_worker(seat) }
-                said = (try xs_story(seat, number, options, mut server)) ?? "a call failed"
+                let told: Option<str> = try xs_story(seat, number, options, mut server)
+                said = told ?? "a call failed"
                 X11Desk.finish()
                 std.tasks.Task.join_ok(move worker)
             }

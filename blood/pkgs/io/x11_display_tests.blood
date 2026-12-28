@@ -314,7 +314,7 @@ test "x11 display: a monitor larger than any picture that a display takes is not
     let c = xdt_ready(true)?
     let huge = XdtMonitor { atom: 302, output: 0, x: 0, y: 0, width: 16_384, height: 16_384 }
     let wall = XdtMonitor { atom: 303, output: 0, x: 0, y: 0, width: 15_360, height: 2_160 }
-    assert xdt_unplugged(mut c, [huge, wall], ["A", "B"], [])? == ["x11:B"].to_vec()
+    assert xdt_unplugged(mut c, [huge, wall.clone()], ["A", "B"], [])? == ["x11:B"].to_vec()
     assert c.vast is .Some(r) && r.width == 16_384
     assert xdt_unplugged(mut c, [wall], ["B"], [])? == ["x11:B"].to_vec() && c.vast.is_none()
 }

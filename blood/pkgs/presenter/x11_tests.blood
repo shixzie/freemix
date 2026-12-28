@@ -545,6 +545,16 @@ priv fn xt_refuse(mut s: XwServer) -> str
 
 priv enum XtStory { Follow, Stall, Refuse }
 
+priv fn xt_tell(story: XtStory, mut s: XwServer) -> str
+    needs { Presenter, X11Desk, std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock }
+    fails { std.sys.IoError, freemix.devices.PipewireSysError, PresenterError } {
+    match story {
+        .Follow => xt_follow(mut s)?,
+        .Stall => xt_stall(mut s)?,
+        .Refuse => xt_refuse(mut s)?,
+    }
+}
+
 priv fn xt_run(story: XtStory, monitors: Vec<XwMonitor>) -> str needs { freemix.devices.PipewireSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.test.Asserts } fails { std.sys.IoError } {
     let tmp = std.test.TempDir.with_prefix("fmx11")?
     defer std.test.TempDir.close_quiet(move tmp)
@@ -556,8 +566,8 @@ priv fn xt_run(story: XtStory, monitors: Vec<XwMonitor>) -> str needs { freemix.
             let wrong = ""
             scope {
                 let worker = fork { x11_stage_worker(seat) }
-                let told = match story { .Follow => try xt_follow(mut s), .Stall => try xt_stall(mut s), .Refuse => try xt_refuse(mut s) }
-                wrong = match told { .Ok(text) => text.clone(), .Err(_) => "a call failed" }
+                let told: Option<str> = try xt_tell(story, mut s)
+                wrong = told ?? "a call failed"
                 X11Desk.finish()
                 std.tasks.Task.join_ok(move worker)
             }
