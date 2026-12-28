@@ -13,7 +13,8 @@ priv shareable service DiskGate {
     fn slow(dir: str, ns: u64, every: u64)
     fn pass(path: str, what: GateFor)
     fn opened(file: i32, path: str)
-    fn pass_file(file: i32)
+    /// Where an open file is.
+    fn path_of(file: i32) -> str
     /// How many calls wait now.
     fn held() -> u64
     /// A millisecond, whatever clock the test has.
@@ -81,10 +82,7 @@ priv layer DiskGate.Live: DiskGate {
         } }
     }
 
-    fn pass_file(file: i32) {
-        let path = state.with { g => gate_path(g, file) }
-        DiskGate.pass(path, .Writes)
-    }
+    fn path_of(file: i32) -> str { state.with { g => gate_path(g, file) } }
 
     fn held() -> u64 { state.with { g => g.held } }
 
@@ -108,16 +106,17 @@ priv layer GatedDisk: std.sys.Fs needs { std.sys.Fs, DiskGate } {
         move fd
     }
     fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
-        DiskGate.pass_file(fd.borrow().raw_fd())
+        DiskGate.pass(DiskGate.path_of(fd.borrow().raw_fd()), .Writes)
         std.sys.Fs.write_at(fd, at, bytes)?
     }
     fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
-        DiskGate.pass_file(fd.borrow().raw_fd())
+        DiskGate.pass(DiskGate.path_of(fd.borrow().raw_fd()), .Writes)
         std.sys.Fs.sync(fd, how)?
     }
-    fn remove(path: str) fails { std.sys.IoError } {
+    /// How a thread of the folders removes a file.
+    fn remove_tree(path: str) fails { std.sys.IoError } {
         DiskGate.pass(path, .Removes)
-        std.sys.Fs.remove(path)?
+        std.sys.Fs.remove_tree(path)?
     }
     ..
 }

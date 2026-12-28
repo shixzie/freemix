@@ -111,7 +111,7 @@ priv fn paper_next(p: PaperTable, lane: Option<u64>, side: u64) -> Option<u64> {
     next
 }
 
-priv layer PaperLanes(folders: u64): CameraLanes needs { PaperTime, std.sys.Fs, freemix.live_sink.Volume } {
+priv layer PaperLanes(folders: u64): CameraLanes needs { PaperTime, std.sys.Fs } {
     let state: std.sync.Mutex<PaperTable> = paper_table(folders)
 
     fn folders() -> u64 { folders }
@@ -120,7 +120,7 @@ priv layer PaperLanes(folders: u64): CameraLanes needs { PaperTime, std.sys.Fs, 
         let later = job.later
         if !(state.with { mut p => lane_begins(mut p.lanes, lane, later) }) { return false }
         let until = PaperTime.now() + PaperTime.takes(lane) * paper_calls(job.call)
-        let answer = lane_answer(move job.call)
+        let answer = provide { freemix.live_sink.Volume.Unavailable } { lane_answer(move job.call) }
         state.with { mut p => {
             p.lanes.slots[lane].begun = true
             p.calls.push(PaperCall { lane, until, answer: move answer })
@@ -129,6 +129,8 @@ priv layer PaperLanes(folders: u64): CameraLanes needs { PaperTime, std.sys.Fs, 
     }
 
     fn wait(lane: u64, timeout_ns: u64) -> Option<LaneAnswer> {
+        let here = state.with { mut p => p.lanes.slots[lane].answer.take() }
+        if here.is_some() { return move here }
         let now = PaperTime.now()
         let back = state.with { p => paper_next(p, .Some(lane), lane % 2) }
         PaperTime.pass(std.num.min<u64>(timeout_ns, (back ?? now + timeout_ns).saturating_sub(now)))

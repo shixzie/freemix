@@ -418,7 +418,11 @@ priv fn lane_does(call: LaneCall) -> LaneAnswer needs { std.sys.Fs, freemix.live
             std.sys.Fs.close(std.os.from_raw(file))?
             .Done
         }
-        .Space { path } => .Free(freemix.live_sink.Volume.available(path)),
+        .Space { path } => {
+            // `LaneDisk` says why it is looked at first.
+            let _ = std.sys.Fs.stat(path)?
+            .Free(freemix.live_sink.Volume.available(path))
+        }
         .Survey { place, dir } => {
             if (try place.check()) is .Err(e) { return .Surveyed { trouble: .Some(e.clone()), free: .None } }
             .Surveyed { trouble: .None, free: freemix.live_sink.Volume.available(dir) }
@@ -455,16 +459,30 @@ priv fn lane_takes_back(answer: LaneAnswer) needs { std.sys.Fs } {
     }
 }
 
+/// A thread that hangs must leave its place among the show's running threads to another. Reading, writing, flushing,
+/// `resolve` and `remove_tree` do that, `stat` and `remove` do not. On a frozen disk a delete hangs, and on a network disk
+/// whose server is gone the first look at a path.
+priv layer LaneDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        // lint-ignore silent_try_discard -- `stat` says what is wrong with the path
+        let _ = try std.sys.Fs.resolve(path)
+        std.sys.Fs.stat(path)?
+    }
+    /// Only for a file: what `remove_tree` would do to a folder is not asked for here.
+    fn remove(path: str) fails { std.sys.IoError } {
+        if !(std.sys.Fs.stat(path)?.kind is .File) { fail std.sys.io(.Invalid, path) }
+        std.sys.Fs.remove_tree(path)?
+    }
+    ..
+}
+
 /// One thread of the camera folders, until `CameraLanes.close`. It may never return.
 pub fn run_camera_lane() needs { CameraLanes, std.sys.Fs, freemix.live_sink.Volume } {
-    while CameraLanes.next() is .Some(job) { lane_serves(move job) }
+    provide { LaneDisk } { while CameraLanes.next() is .Some(job) { lane_serves(move job) } }
 }
 
 priv fn lane_serves(move job: LaneJob) needs { CameraLanes, std.sys.Fs, freemix.live_sink.Volume } {
     let lane = job.lane
-    // Not every call on a disk gives its place among the show's running threads away by itself. A delete that hangs would
-    // keep one for good.
-    let place = std.rt.enter_blocking(.Syscall)
     let answer = lane_answer(move job.call)
     if CameraLanes.back(lane, move answer) is .Some(late) { lane_takes_back(late) }
     while true {
@@ -472,7 +490,6 @@ priv fn lane_serves(move job: LaneJob) needs { CameraLanes, std.sys.Fs, freemix.
         if files.is_empty() { break }
         for file in files { std.sys.Fs.close_quiet(std.os.from_raw(file)) }
     }
-    std.rt.exit_blocking(place)
 }
 
 /// How much longer the worker may wait for a folder in this second. That is all that slow folders can take from the
