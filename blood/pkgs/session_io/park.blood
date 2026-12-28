@@ -3,7 +3,8 @@ namespace freemix.session_io
 // A vMix function whose answer the disk still holds back. Its client has one place here and no more: nothing further
 // is read from it until it has its answer, so that its functions keep their order, and everybody else goes on. The
 // show is never held for it. A function first waits until all that was sent before it is in the show, because it
-// looks at the show before it changes anything; then for the answers to its own commands.
+// looks at the show before it changes anything; then for the answers to its own commands. Once they are sent, it goes
+// on to its end also if nobody waits for its answer any more.
 
 /// After that the client is told that the function was not taken, or that its outcome is not known.
 priv const PARK_MS: u64 = 10_000
@@ -24,6 +25,33 @@ priv struct ParkedFunction {
     refusal: Option<str> = .None
     /// None: it waits to see the show.
     row: Option<freemix.api.VmixRow> = .None
+    /// What the commands in `row` take.
+    row_bytes: u64 = 0
+    /// The settings of the listener when the function came, if it has to wait before it starts. A setting that was sent
+    /// after it, as a script does that does not wait for the first answer, is not for this function.
+    settings: Option<KeptSettings> = .None
+}
+
+/// What functions leave for those after them, and what a client can set without waiting for the disk.
+priv struct KeptSettings {
+    effects: Vec<freemix.protocol.AutoTransitionKind>
+    cuts: Vec<bool>
+    millis: Vec<u32>
+    inputs: Vec<str>
+    values: Vec<str>
+}
+
+priv fn kept_settings(presets: freemix.api.VmixPresets) -> KeptSettings {
+    KeptSettings { effects: presets.effects.clone(), cuts: presets.cuts.clone(), millis: presets.millis.clone(),
+        inputs: presets.inputs.clone(), values: presets.values.clone() }
+}
+
+priv fn put_settings(mut presets: freemix.api.VmixPresets, kept: KeptSettings) {
+    presets.effects = kept.effects.clone()
+    presets.cuts = kept.cuts.clone()
+    presets.millis = kept.millis.clone()
+    presets.inputs = kept.inputs.clone()
+    presets.values = kept.values.clone()
 }
 
 /// The show as a function was read against it.
@@ -45,15 +73,43 @@ priv fn start_function(caller: freemix.ingress.CallerContext, also: Option<freem
     // Whoever has a place got here first, and this one would wait as well.
     if call.op.reads_show() && (desk.parked >= PARK_PLACES || desk.parked_bytes + bytes > PARK_BYTES) { return .Done(.Err(busy_text())) }
     let parked = ParkedFunction { caller, also, call: call.clone(), since: now, bytes, mark: freemix.ingress.Authority.waiting() }
-    let outcome = parked.turn(.Some(move seen), mut desk, mut sequence, now)
-    if outcome is .Some(done) { return .Done(done.clone()) }
+    if call.op.reads_show() && desk.parked > 0 {
+        // Those that wait go on first, also if the disk has just finished: they may still have something to do here.
+        if parked.mark is .None { parked.mark = .Some(freemix.ingress.ShowMark { commands: 0, appends: 0 }) }
+    } else if parked.turn(.Some(move seen), mut desk, mut sequence, now) is .Some(done) { return .Done(done.clone()) }
+    if parked.row.is_none() { parked.settings = .Some(kept_settings(desk.presets)) }
     take_place(mut desk, parked)
     .Parked(move parked)
 }
 
 priv fn take_place(mut desk: VmixDesk, parked: ParkedFunction) {
     desk.parked += 1
-    desk.parked_bytes += parked.bytes + if parked.row is .Some(row) { row.bytes() } else { 0 }
+    desk.parked_bytes += parked.bytes + parked.row_bytes
+}
+
+/// Nobody waits for the answer any more. What was sent goes on, and keeps its place; what had not begun does not begin.
+priv fn leave_function(mut desk: VmixDesk, move left: ParkedFunction) {
+    if left.row.is_none() { return }
+    take_place(mut desk, left)
+    desk.unheard.push(move left)
+}
+
+/// Goes on with those that nobody waits for. Their commands always end: accepted, refused or lost with the disk.
+/// Whether one of them has sent something new.
+priv fn turn_unheard(mut desk: VmixDesk, mut sequence: u64, now: u64) -> bool needs { freemix.api.VmixHost } {
+    let sent = false
+    let rows = std.mem.replace(mut desk.unheard, [])
+    for function in move rows {
+        let left = move function
+        // Never too late: whoever was to be told has been told.
+        left.since = now
+        let role = left.second
+        if left.turn(.None, mut desk, mut sequence, now).is_some() { continue }
+        if left.second != role { sent = true }
+        take_place(mut desk, left)
+        desk.unheard.push(move left)
+    }
+    sent
 }
 
 /// Goes as far as the function can now. None: it still waits.
@@ -72,7 +128,7 @@ fn ParkedFunction.turn(mut parked: ParkedFunction, move first: Option<ShowSeen>,
                 let show: ShowSeen = match seen.take() {
                     .Some(kept) => move kept,
                     .None => {
-                        let .Ok(snapshot) = (try freemix.ingress.Authority.snapshot()) else { return .Some(.Err(parked.refusal ?? "the show cannot be read")) }
+                        let .Ok(snapshot) = (try freemix.ingress.Authority.snapshot()) else { return .Some(.Err((parked.refusal ?? "the show cannot be read").clone())) }
                         let state = desk_state(mut desk, parked.caller, snapshot, parked.also)
                         ShowSeen { snapshot: move snapshot, state: move state }
                     }
@@ -91,14 +147,19 @@ fn ParkedFunction.turn(mut parked: ParkedFunction, move first: Option<ShowSeen>,
         }
         match row.go_on(mut desk.presets) {
             .None => {
-                if late { return .Some(.Err(row.give_up().message())) }
+                let told: Option<Result<(), str>> = if late { .Some(.Err(row.give_up().message())) } else { .None }
+                if parked.row_bytes == 0 { parked.row_bytes = row.bytes() }
+                // It stays here also if its client is told: see `leave_function`.
                 parked.row = .Some(move row)
-                return .None
+                return told
             }
             .Some(.Ok(_)) => return .Some(.Ok(())),
             .Some(.Err(error)) => {
                 // Never a second time once a part of the function is done.
-                if !row.touched() && parked.next_role(error) { continue }
+                if !row.touched() && parked.next_role(error) {
+                    parked.row_bytes = 0
+                    continue
+                }
                 return .Some(.Err(parked.words(error)))
             }
         }
@@ -113,7 +174,13 @@ fn ParkedFunction.start(parked: ParkedFunction, seen: ShowSeen, mut desk: VmixDe
     let asked = parked.call.clone()
     asked.also = if parked.second { .Some(parked.caller) } else { parked.also }
     sequence += 1
-    try freemix.api.vmix_start(acting, seen.snapshot, seen.state, asked, "vmix-${now}-${sequence}-${seen.snapshot.revision}", now, mut desk.presets)
+    let id = "vmix-${now}-${sequence}-${seen.snapshot.revision}"
+    let .Some(then) = parked.settings else { return try freemix.api.vmix_start(acting, seen.snapshot, seen.state, asked, id, now, mut desk.presets) }
+    let today = kept_settings(desk.presets)
+    put_settings(mut desk.presets, then)
+    let started = try freemix.api.vmix_start(acting, seen.snapshot, seen.state, asked, id, now, mut desk.presets)
+    put_settings(mut desk.presets, today)
+    move started
 }
 
 /// Whether the second caller is asked now. The answer keeps the words of the first refusal.
@@ -129,38 +196,62 @@ fn ParkedFunction.words(parked: ParkedFunction, error: freemix.api.ApiError) -> 
     if refused_role(error) && parked.refusal is .Some(first) { first.clone() } else { error.message() }
 }
 
-/// Goes on with those that wait, the one that has waited longest first. The place of a client that has hung up is free
-/// at once, and a function of it that was not begun is not begun any more.
+/// Goes on with those that wait: first with those that have sent their commands, then with the one that has waited
+/// longest. A function that was not begun is not begun any more when its client has hung up, and its place is free.
 priv fn turn_parked(mut s: LoopState, now: u64) needs { std.sys.Net, freemix.api.VmixHost } {
     s.vmix.parked = 0
     s.vmix.parked_bytes = 0
-    let order: Vec<(u64, u64)> = []
+    let sent = turn_unheard(mut s.vmix, mut s.sequence, now)
+    let order: Vec<(u64, u64, u64)> = []
     for i in 0..s.peers.len() {
-        let .Some(since) = s.peers[i].parked.map({ move p => p.since }) else { continue }
+        let (phase, since) = match s.peers[i].parked {
+            .Some(function) => (if function.row.is_some() { 0u64 } else { 1u64 }, function.since),
+            .None => continue,
+        }
         if !still_there(mut s.peers[i]) {
-            s.peers[i].parked = .None
+            if s.peers[i].parked.take() is .Some(function) { leave_function(mut s.vmix, move function) }
             s.peers[i].drop_now = true
             continue
         }
-        order.push((since, i))
+        order.push((phase, since, i))
     }
     // Those that came together keep the order of their connections.
     order.sort_by_key { row => row }
-    let sent = false
-    for (_, i) in order {
+    for (_, _, i) in order {
         let .Some(taken) = s.peers[i].parked.take() else { continue }
         let parked = move taken
         // What an older one has just sent belongs to the show that this one looks at.
         if sent && parked.row.is_none() { parked.mark = freemix.ingress.Authority.waiting() }
-        let begins = parked.row.is_none()
+        let (begins, role) = (parked.row.is_none(), parked.second)
         match parked.turn(.None, mut s.vmix, mut s.sequence, now) {
-            .Some(outcome) => if !answer_function(mut s.peers[i], outcome, now) { s.peers[i].drop_now = true },
+            .Some(outcome) => {
+                if !answer_function(mut s.peers[i], outcome, now) { s.peers[i].drop_now = true }
+                leave_function(mut s.vmix, move parked)
+            }
             .None => {
-                if begins && parked.row.is_some() { sent = true }
+                if parked.row.is_some() && (begins || parked.second != role) { sent = true }
                 take_place(mut s.vmix, parked)
                 s.peers[i].parked = .Some(move parked)
             }
         }
+    }
+}
+
+/// The daemon ends. Everybody who still waits is told what is known by now, and nothing begins any more.
+priv fn end_parked(mut s: LoopState) needs { std.sys.Net, freemix.api.VmixHost } {
+    for i in 0..s.peers.len() {
+        let .Some(function) = s.peers[i].parked.take() else { continue }
+        let left = move function
+        let outcome: Result<(), str> = .Err(busy_text())
+        if left.row.take() is .Some(started) {
+            let row = move started
+            outcome = match row.go_on(mut s.vmix.presets) {
+                .Some(.Ok(_)) => .Ok(()),
+                .Some(.Err(error)) => .Err(error.message()),
+                .None => .Err(row.give_up().message()),
+            }
+        }
+        if answer_function(mut s.peers[i], outcome, 0) { let _ = flush(mut s.peers[i], 0) }
     }
 }
 

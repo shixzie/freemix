@@ -13,6 +13,8 @@ priv struct VmixDesk {
     /// Functions that wait for the disk, and what they hold.
     parked: u64 = 0
     parked_bytes: u64 = 0
+    /// Functions whose commands were sent and whose client asks no more. What is left to do after them is still done.
+    unheard: Vec<ParkedFunction> = []
 }
 
 /// `also` is the second role of a caller, which sees what the first may not.

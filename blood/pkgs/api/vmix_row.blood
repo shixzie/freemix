@@ -4,8 +4,8 @@ namespace freemix.api
 // nobody waits here: the listener asks again each time it wakes (`go_on`), and the show goes on meanwhile. All of
 // them enter the authority's queue together, so that nothing of another client comes between a Preview and its cut.
 
-/// More steps than any function has; the authority must be able to take them all at once.
-pub const VMIX_ROW_MOST: u64 = 64
+/// As many steps as the longest function has: three for each of 16 mixes. The authority must be able to take them all at once.
+pub const VMIX_ROW_MOST: u64 = 48
 
 /// What a function leaves to do here once the authority has accepted all its commands.
 @derive(Eq, Show)

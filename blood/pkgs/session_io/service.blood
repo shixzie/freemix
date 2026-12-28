@@ -178,6 +178,7 @@ pub layer SessionIo.Live(config: Config): SessionIo needs {
         state.with { mut s =>
             close_listeners(mut s)
             s.stopped = true
+            end_parked(mut s)
             while s.peers.try_remove(0) is .Some(peer) {
                 release(peer, .ServerShutdown)
             }
@@ -349,6 +350,7 @@ priv fn poll_all(mut s: LoopState, config: Config, now: u64) -> u64 needs {
         if !peer.drop_now && publish(mut peer, now, config, mut cache, mut s.vmix, mut shared) && flush(mut peer, now) {
             kept.push(peer)
         } else {
+            if peer.parked.take() is .Some(function) { leave_function(mut s.vmix, move function) }
             release(peer, peer.reason)
         }
     }

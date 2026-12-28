@@ -371,3 +371,126 @@ test "vmix park: an HTTP request on a slow disk gets the same one answer, later"
         }
     }
 }
+
+test "vmix park: what was sent goes on to its end when its client hangs up or is told that nobody knows" {
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles } {
+        provide { PtShow } {
+            provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(vmix_config(.Graphics)) } {
+                let _ = SessionIo.open()?
+                let channel = freemix.protocol.WireOverlayChannelId { number: 1 }
+                assert PtDisk.at_once("place", .OverlayDesk { operation: freemix.protocol.OverlayDeskCommand { channel,
+                    operation: .Appearance { position: .TopLeft, border: .None } } })
+                // Zoomed out, the listener has to remember where the overlay was, and zoomed back that it is there.
+                for late in [false, true] {
+                    let start: u64 = if late { 100_000 } else { 10 }
+                    let first = pt_meet()
+                    PtDisk.slow(true)
+                    VwWire.say(first, "FUNCTION OverlayInput1Zoom\r\n")
+                    let _ = SessionIo.poll_once(start)
+                    assert PtDisk.waits() == 1 && vw_text(first) == ""
+                    if late {
+                        let _ = SessionIo.poll_once(start + PARK_MS)
+                        assert vw_text(first).starts_with("FUNCTION ER outcome unknown")
+                    } else {
+                        VwWire.leave(first)
+                        let _ = SessionIo.poll_once(start + 1)
+                        assert VwWire.closed(first)
+                    }
+                    assert PtDisk.land(1) == 0
+                    PtDisk.slow(false)
+                    let next = pt_meet()
+                    VwWire.say(next, "FUNCTION OverlayInput1Zoom\r\n")
+                    let _ = SessionIo.poll_once(start + PARK_MS + 1)
+                    assert vw_text(next) == PT_OK && vw_text(first) == ""
+                    let shown = freemix.ingress.Authority.snapshot()?
+                    assert shown.overlays.any { row => row.channel == channel && row.position is .TopLeft }
+                }
+                SessionIo.close()
+            }
+        }
+    }
+}
+
+test "vmix park: a function that only the second role may do is done for a client that has hung up" {
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles } {
+        provide { PtShow } {
+            provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(vmix_granted(.Operator)) } {
+                let _ = SessionIo.open()?
+                let stays = pt_meet()
+                let leaves = pt_meet()
+                PtDisk.slow(true)
+                VwWire.say(stays, "FUNCTION SetInputName Input=1&Value=Wide\r\n")
+                VwWire.say(leaves, "FUNCTION SetInputName Input=2&Value=Close\r\n")
+                let _ = SessionIo.poll_once(1)
+                // Refused as operator, it goes out once more as graphics. The other one starts behind it.
+                for now in 2..=9 {
+                    let _ = PtDisk.land(1)
+                    if now == 4 { VwWire.leave(leaves) }
+                    let _ = SessionIo.poll_once(now)
+                }
+                let names = freemix.ingress.Authority.snapshot()?.inputs
+                assert vw_text(stays) == PT_OK && names[0].name == "Wide" && names[1].name == "Close" && PtDisk.waits() == 0
+                SessionIo.close()
+            }
+        }
+    }
+}
+
+test "vmix park: a setting that is sent after a function that waits is not for that function" {
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles } {
+        provide { PtShow } {
+            provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(vmix_config(.Operator)) } {
+                let _ = SessionIo.open()?
+                let script = pt_meet()
+                let next = pt_meet()
+                VwWire.say(script, "FUNCTION SetDynamicInput1 Value=3\r\n")
+                let _ = SessionIo.poll_once(1)
+                assert vw_text(script) == PT_OK
+                PtDisk.slow(true)
+                PtDisk.other("before", .SelectPreview { input: pt_input(2) })
+                VwWire.say(script, "FUNCTION PreviewInput Input=Dynamic1\r\n")
+                let _ = SessionIo.poll_once(2)
+                // Another connection, as for every request over HTTP. A setting has no need to wait for the disk.
+                VwWire.say(next, "FUNCTION SetDynamicInput1 Value=4\r\n")
+                let _ = SessionIo.poll_once(3)
+                assert vw_text(script) == "" && vw_text(next) == PT_OK && PtDisk.land(1) == 0
+                let _ = SessionIo.poll_once(4)
+                assert PtDisk.land(1) == 0 && pt_show()? == (1u64, 3u64)
+                PtDisk.slow(false)
+                VwWire.say(next, "FUNCTION PreviewInput Input=Dynamic1\r\n")
+                for now in 5..=7 { let _ = SessionIo.poll_once(now) }
+                assert vw_text(script) == PT_OK && vw_text(next) == PT_OK && pt_show()? == (1u64, 4u64)
+                SessionIo.close()
+            }
+        }
+    }
+}
+
+test "vmix park: when the daemon ends, everybody who waits is told what is known, and nothing begins any more" {
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles } {
+        provide { PtShow } {
+            provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(vmix_config(.Operator)) } {
+                let _ = SessionIo.open()?
+                let done = pt_meet()
+                let sent = pt_meet()
+                let behind = pt_meet()
+                PtDisk.slow(true)
+                VwWire.say(done, "FUNCTION Cut\r\n")
+                let _ = SessionIo.poll_once(1)
+                VwWire.say(sent, "FUNCTION FadeToBlack\r\n")
+                assert PtDisk.land(1) == 0
+                let _ = SessionIo.poll_once(2)
+                assert vw_text(done) == PT_OK
+                VwWire.say(done, "FUNCTION Cut\r\n")
+                let _ = SessionIo.poll_once(3)
+                VwWire.say(behind, "FUNCTION Cut\r\n")
+                let _ = SessionIo.poll_once(4)
+                assert PtDisk.waits() == 1
+                SessionIo.close()
+                assert vw_text(sent).starts_with("FUNCTION ER outcome unknown") && PtDisk.unknown() == 1
+                assert vw_text(done).starts_with("FUNCTION ER journal_busy") && vw_text(behind).starts_with("FUNCTION ER journal_busy")
+                assert VwWire.closed(done) && VwWire.closed(sent) && VwWire.closed(behind) && PtDisk.waits() == 1
+            }
+        }
+    }
+}
