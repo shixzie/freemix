@@ -199,18 +199,51 @@ test "capture relay: an answer that there is still no sound is asked again, a se
     } }
 }
 
-test "capture relay: a node of the protocol before this one is turned away with the reason" {
-    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
-        let d = relay_test_desk()?
-        let conn = RelayLink.dial(BrokerEndpoint { host: "127.0.0.1", port: 9_000 })?
-        relay_test_say(conn, .Hello {
-            protocol: RELAY_PROTOCOL - 1, token: RELAY_TEST_TOKEN, node_id: "desk", node_name: "Old", session_id: "s", offers: [],
-        })?
-        d.pump(10_000_000)
-        d.pump(20_000_000)
-        let h = AgainHand { conn }
-        let told = again_hear(mut h)?
-        assert told.len() == 1 && told[0] is .Refused { reason } && reason == .Version
-        assert d.listings().is_empty()
-    } }
+test "capture relay: a camera whose microphone sends nothing for 2 s is without its sound until a block comes, a screen is not" {
+    for camera in [true, false] {
+        provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
+            let d = relay_test_desk()?
+            let n = if camera { sound_test_node(.Some(RelaySound { sample_rate: 48_000, channels: 2 }))? } else { relay_test_node("desk")? }
+            d.choose(4, relay_test_choice("desk", if camera { "camera:1" } else { "screen:1" }))?
+            let w = SoundSeen { now: relay_test_run(mut n, mut d, 0, 20) }
+            let stream = relay_test_stream(mut n)
+            let _ = d.take_events()
+            w.now = relay_test_run(mut n, mut d, w.now, 160)
+            assert d.report(4) is .Some(r) && r.live && !r.without_sound && r.sounds == 0
+            w.now = relay_test_run(mut n, mut d, w.now, 60)
+            assert d.report(4) is .Some(r) && r.live && r.without_sound == camera
+            sound_test_play(mut n, mut d, stream, mut w, 3, 2)
+            assert w.sounds > 0 && w.breaks == 0 && d.report(4) is .Some(r) && r.live && !r.without_sound
+            // It falls silent again while its stream stays agreed on.
+            w.now = relay_test_run(mut n, mut d, w.now, 230)
+            assert d.report(4) is .Some(r) && r.live && r.without_sound == camera && r.opens == 1
+        } }
+    }
+}
+
+test "capture relay: a node of the protocol before this one is turned away, and the studio keeps the reason until it is updated" {
+    // Without the right token it is a stranger, and learns no more than any other.
+    for known in [true, false] {
+        provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
+            let d = relay_test_desk()?
+            d.choose(4, relay_test_choice("desk", "camera:1"))?
+            let conn = RelayLink.dial(BrokerEndpoint { host: "127.0.0.1", port: 9_000 })?
+            relay_test_say(conn, .Hello {
+                protocol: RELAY_PROTOCOL - 1, token: if known { RELAY_TEST_TOKEN } else { "ffffffffffffffffffffffffffffffff" },
+                node_id: "desk", node_name: "Old", session_id: "s", offers: [],
+            })?
+            d.pump(10_000_000)
+            d.pump(20_000_000)
+            let h = AgainHand { conn }
+            let told = again_hear(mut h)?
+            assert told.len() == 1 && told[0] is .Refused { reason } && reason == if known { RelayRefusal.Version } else { RelayRefusal.Denied }
+            assert d.listings().is_empty() && d.peers.is_empty()
+            assert d.last_fault() == .Some(if known { RelayFault.Version } else { RelayFault.Denied })
+            assert d.outdated().len() == if known { 1u64 } else { 0u64 }
+            assert d.report(4) is .Some(r) && r.node == if known { RelayPresence.Version } else { RelayPresence.Connecting }
+            let n = sound_test_node(.None)?
+            let _ = relay_test_run(mut n, mut d, 30, 20)
+            assert d.outdated().is_empty() && d.report(4) is .Some(r) && r.live && r.node == .Loopback
+        } }
+    }
 }

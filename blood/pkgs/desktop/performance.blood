@@ -79,9 +79,10 @@ priv fn performance_preview(mut tiles: Vec<Tile>, desk: Desk, r: Rect) {
             if input.id != status.realized_preview { continue }
             let state = if input.closed { "Closed" } else if input.offline.is_some() { "Offline" }
                 else if input.preparing { "Preparing" } else if input.paused { "Paused" }
+                else if input.without_sound == .Some(true) { "Live without its sound" }
                 else if input.movie { "Movie" } else { input.category.clone() }
             detail = if state.is_empty() { "#${input.id}" } else { "#${input.id}  ·  ${state}" }
-            ink = if input.closed || input.offline.is_some() || input.preparing { GOLD } else { GREEN }
+            ink = if input.closed || input.offline.is_some() || input.preparing || input.without_sound == .Some(true) { GOLD } else { GREEN }
             break
         }
     }

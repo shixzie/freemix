@@ -13,3 +13,11 @@ test "input sound: the listing and the agents tell a live camera that is without
         for row in [items.at(i)?, one] { assert agent_bool(row, "withoutSound")? == (i == 1) }
     }
 }
+
+test "input sound: the list of capture nodes says which one has another version" {
+    let node = freemix.protocol.RelayDeskNode { node: "edit", code: "c", sources: [.Camera], paired_at_ms: 9, online: false }
+    let page = freemix.protocol.RelayDeskMessage { server: freemix.control.ControlConfig.default_server(), request_id: "q", code: "s", nodes: [node.clone()] }
+    assert relay_page_text(page).contains("camera offline\n") && !std.json.encode(page).contains("other_version")
+    page.nodes[0].other_version = .Some(true)
+    assert relay_page_text(page).contains("camera offline other_version=true\n")
+}

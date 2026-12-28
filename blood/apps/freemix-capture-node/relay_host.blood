@@ -57,6 +57,7 @@ priv fn relay_fault_text(f: freemix.capture_node.RelayFault) -> str {
         .Identity => "a different studio answered; restart to pair with it",
         .Replaced => "another node with this id connected; retrying",
         .Busy => "the studio is busy; retrying",
+        .Version => "the studio runs an incompatible version",
     }
 }
 

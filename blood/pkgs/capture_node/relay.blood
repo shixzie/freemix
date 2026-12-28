@@ -60,6 +60,8 @@ pub enum RelayFault {
     Waiting
     /// The operator ended the pairing.
     Revoked
+    /// The node holds a grant but speaks another version of this protocol.
+    Version
 }
 
 @derive(Copy, Eq, Show, std.Json)

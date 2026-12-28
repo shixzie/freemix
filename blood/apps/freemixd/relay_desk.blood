@@ -25,7 +25,7 @@ priv fn remote_name_clean(text: str) -> str {
 }
 
 priv fn relay_desk_page(book: freemix.capture_node.RelayBook, seen: Vec<freemix.capture_node.RelayListing>,
-    server: freemix.protocol.ServerIdentity, id: str) -> freemix.protocol.RelayDeskMessage {
+    server: freemix.protocol.ServerIdentity, id: str, outdated: Vec<str> = []) -> freemix.protocol.RelayDeskMessage {
     let out = freemix.protocol.RelayDeskMessage { server: server.clone(), request_id: id.clone(), code: book.code.text() }
     for n in book.roster.nodes {
         let sources: Vec<freemix.protocol.RelaySource> = []
@@ -37,6 +37,7 @@ priv fn relay_desk_page(book: freemix.capture_node.RelayBook, seen: Vec<freemix.
             row.name = relay_shown_name(l.node_name)
             row.offers += 1
         }
+        if !row.online && outdated.contains(n.id) { row.other_version = .Some(true) }
         out.nodes.push(row)
     }
     for k in book.waiting { out.waiting.push(freemix.protocol.RelayDeskKnock { code: k.code.text(), seen_at_ms: k.seen_at_ms }) }
@@ -82,6 +83,9 @@ priv fn answer_relay_desk(media: std.sync.Mutex<MediaState>, server: freemix.pro
         return .Err(freemix.control.relay_desk_refused(id, relay_desk_code(why), why.message(), revision, why is .Changed | .NotSeen))
     }
     let .Some(book) = MediaDriver.relay_book() else { return .Err(absent) }
-    let seen = media.with { live => if live.relay is .Some(host) { host.desk.listings() } else { Vec<freemix.capture_node.RelayListing>.new() } }
-    .Ok(relay_desk_page(book, seen, server, id))
+    let (seen, outdated) = media.with { live =>
+        if live.relay is .Some(host) { (host.desk.listings(), host.desk.outdated()) }
+        else { (Vec<freemix.capture_node.RelayListing>.new(), Vec<str>.new()) }
+    }
+    .Ok(relay_desk_page(book, seen, server, id, outdated))
 }
