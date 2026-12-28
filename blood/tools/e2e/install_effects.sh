@@ -4,16 +4,16 @@
 # drawn by the packaged helper on the processor: this system has no graphics card. Then the same without the group that the
 # unit names, and without the helper, which must both show.
 # Installs only inside that system. Needs root, a C compiler for the plug-in and, with FM_NETWORK=1, the network, for debootstrap
-# and Debian's packages.
+# and Debian's packages. After a failure the whole system, about 700 MB, stays in FM_WORK/box for a look; clear it afterwards.
 . tools/e2e/lib.sh
 OUT="${FM_RELEASE:-$FM_BIN/../release}"
 [ -s "$OUT/freemix.deb" ] || fail "run package_linux.sh first"
-[ "$(id -u)" = 0 ] || fail "needs root"
+[ "$(id -u)" = 0 ] || lacks "root"
 umask 022
 asks_network "a fresh Debian and the packages that FreeMix recommends for visual effects"
 # Both work from a private folder in PATH as well, so the programs count and not the packages.
 command -v debootstrap >/dev/null && command -v systemd-nspawn >/dev/null || lacks_packages debootstrap systemd-container
-need nsenter dpkg-deb python3 cc ffmpeg ffprobe
+need nsenter findmnt dpkg-deb python3 cc ffmpeg ffprobe
 grep -qw landlock /sys/kernel/security/lsm 2>/dev/null || lacks "a kernel with Landlock switched on, for the confinement of visual effects"
 ROOT="$FM_WORK/box"
 BASE="$ROOT"
@@ -40,12 +40,14 @@ pass "the package has the effects helper, and recommends what it needs: $librari
 # `box` enters the system from outside and escapes the call filter of systemd-nspawn. What the box's own systemd starts does not.
 within() { box systemd-run --quiet --pipe --wait --collect "$@"; }
 boot_box "$ROOT"
-if within /usr/bin/freemix-fx-host --libraries | grep -qx 'landlock missing'; then
+answer=$(within /usr/bin/freemix-fx-host --libraries | grep '^landlock ') || fail "the helper does not say whether it finds Landlock"
+echo "NOTE the helper inside systemd-nspawn as it comes: $answer"
+if [ "$answer" = 'landlock missing' ]; then
     # The kernel has it, so systemd-nspawn's own call filter refuses it. These three calls only take rights away: letting
     # them through opens this box a little and the helper not at all.
     end_box
     BOX_OPTIONS="--system-call-filter=landlock_create_ruleset --system-call-filter=landlock_add_rule --system-call-filter=landlock_restrict_self"
-    echo "NOTE systemd-nspawn refuses Landlock by itself here; started again with $BOX_OPTIONS"
+    echo "NOTE started again with $BOX_OPTIONS"
     boot_box "$ROOT"
 fi
 within /usr/bin/freemix-fx-host --libraries >"$FM_WORK/libraries" || fail "the helper does not say what it finds"
@@ -74,7 +76,11 @@ options effects
 start
 n=0
 while [ "$(box pgrep -c -x freemix-fx-host || true)" != 2 ]; do n=$((n + 1)); [ "$n" -lt 150 ] || { journal | tail -20; fail "the two helpers do not run"; }; sleep 0.2; done
+# A helper that dies starts again by itself, with another PID, and its effect is off Program for a while.
+before=$(box pgrep -x freemix-fx-host | sort | tr '\n' ' ')
 sleep 12
+after=$(box pgrep -x freemix-fx-host | sort | tr '\n' ' ')
+[ "$before" = "$after" ] || { journal | tail -20; fail "a helper ended and started again: $before, then $after"; }
 render=$(box getent group render | cut -d: -f3)
 for pid in $(box pgrep -x freemix-fx-host); do
     box cat "/proc/$pid/status" >"$FM_WORK/status"
@@ -107,5 +113,6 @@ journal | grep -q 'visual mirror unavailable, using plain picture' || { journal 
 python3 -B tools/e2e/install_effects.py plain "$STATE/plain.mkv" || fail "a show without the helper"
 pass "without the helper the show goes on with plain pictures"
 end_box
+if findmnt -rno TARGET | grep -F "$ROOT"; then fail "this is still mounted in the box, so it is not deleted"; fi
 rm -rf --one-file-system "$ROOT"
 echo "PASS install_effects"

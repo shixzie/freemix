@@ -293,11 +293,15 @@ being replaced before every start, except those found through `PATH` (FFmpeg, ff
 The packaged system service narrows all of them together: `NoNewPrivileges`, no capabilities, `ProtectSystem=strict`,
 `ProtectHome`, `PrivateTmp`, no other kernel modules, clocks or logs (`tools/package/systemd/system.service`). It has no
 `SystemCallFilter`, and FFmpeg still reads `/var/lib/freemix`, **where the access tokens are**. The service of a desktop
-user has much less of this. The unit has the groups `video` (cameras, but on many systems also `/dev/dri/card*`, with which
-a program can set what a screen shows), `audio` and, since the package has the effects helper, `render`. The last opens
-`/dev/dri/renderD*`: whoever takes over the daemon can give the graphics card work, fill its memory, make it hang and reach
-its driver in the kernel; the render node shows no other program's pictures and sets no screen. The effects helper is shown
-all of `/dev/dri`, not only the render nodes. A decoder fault in FFmpeg is therefore the shortest way from a guest's video to an Admin token.
+user has much less of this. A decoder fault in FFmpeg is therefore the shortest way from a guest's video to an Admin token.
+
+The unit has the groups `video` (cameras, but on many systems also `/dev/dri/card*`, with which a program can set what a
+screen shows), `audio` and, since the package has the effects helper, `render`. By udev's own rules `render` opens
+`/dev/dri/renderD*`, `/dev/kfd` (computing on AMD cards) and `/dev/accel/*` (processors for neural networks). The daemon has
+these groups and hands them to every program that it starts, FFmpeg, Chromium and LibreOffice among them. Whoever takes over
+one that is not confined further can give such a device work, fill its memory, make it hang and reach its driver in the
+kernel. The render node shows no other program's pictures and sets no screen. The effects helper is shown all of `/dev/dri`,
+not only the render nodes, and also `/dev/kfd` and NVIDIA's devices, but not `/dev/accel`.
 
 ## 7. What was attacked, for how long, and the result
 

@@ -11,3 +11,9 @@ test "confine: the kernel's answer about Landlock is the one that it gives in it
         if answer is .Some(version) { assert (version > 0) == names.trim().split(",").contains("landlock") }
     }
 }
+
+test "confine: a refused question about Landlock is a fault, and only an old or switched-off kernel has none" {
+    for code in [38i32, 95i32] { assert landlock_refusal(code)? == 0 }
+    // EPERM, EACCES, EINVAL.
+    for code in [1i32, 13i32, 22i32] { assert (try landlock_refusal(code)) is .Err(e) && e.message.contains("Landlock (error ${code})") }
+}

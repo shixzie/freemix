@@ -68,11 +68,19 @@ def judge(want, path):
     plain = sum(near(n, 80, WHITE) and near(n, 240, WHITE) for n in range(count))
     one = sum(near(n, 80, MIRROR) or near(n, 240, TINT) for n in range(count))
     print(f"{count} pictures: {both} with both effects, {one - both} with one, {plain} without")
+    good = [near(n, 80, MIRROR) and near(n, 240, TINT) for n in range(count)]
+    first = good.index(True) if both else count
+    gap = longest = 0
+    for one_good in good[first:]:
+        gap = 0 if one_good else gap + 1
+        longest = max(longest, gap)
+    print(f"the first with both is number {first}; after it {both} of {count - first} have both, and the longest run that lacks one is {longest}")
     if want == "plain": return count >= 60 and plain == count
-    # Pictures before the helpers are warm, or after a miss, are plain. Nothing else may appear.
+    # Pictures before the helpers are warm, or after a miss, are plain. Nothing else may appear. A helper that died would warm up
+    # anew for longer than a second, which is 30 pictures.
     others = sum(not (near(n, 80, MIRROR) or near(n, 80, WHITE)) or not (near(n, 240, TINT) or near(n, 240, WHITE)) for n in range(1, count))
     if others: print(f"{others} pictures are neither")
-    return both >= 100 and others == 0
+    return both >= 100 and others == 0 and longest <= 30 and 2 * both > count - first
 
 
 if __name__ == "__main__":

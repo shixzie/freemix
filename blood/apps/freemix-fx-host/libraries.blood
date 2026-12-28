@@ -15,5 +15,8 @@ priv fn library_lines(names: Vec<str>) -> str needs { freemix.dynlib.Loader } {
 /// Without Landlock this program draws nothing: it starts only confined. Forbidden counts as missing.
 priv fn landlock_line() -> str needs { freemix.confine.Kernel } {
     let version: Option<u64> = try freemix.confine.landlock_version()
-    if (version ?? 0) > 0 { "landlock ok\n" } else { "landlock missing\n" }
+    landlock_word(version)
 }
+
+/// None: the question itself was refused.
+priv fn landlock_word(version: Option<u64>) -> str { if (version ?? 0) > 0 { "landlock ok\n" } else { "landlock missing\n" } }

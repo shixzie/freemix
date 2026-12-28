@@ -5,7 +5,12 @@ namespace freemix.confine
 pub fn landlock_version() -> u64 needs { Kernel } fails { Failure } {
     match (try linux_try((444, 444), 0, 0, 1, 0)) {
         .Ok(n) => n.to_u64()
-        // ENOSYS and EOPNOTSUPP: not built, or switched off.
-        .Err(std.os.Errno { code }) => if code == 38 || code == 95 { 0 } else { fail no_way("Landlock", code) }
+        .Err(std.os.Errno { code }) => landlock_refusal(code)?
     }
+}
+
+/// ENOSYS and EOPNOTSUPP: not built, or switched off. Any other refusal is no answer.
+priv fn landlock_refusal(code: i32) -> u64 fails { Failure } {
+    if code == 38 || code == 95 { return 0 }
+    fail no_way("Landlock", code)
 }

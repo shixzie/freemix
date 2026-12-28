@@ -50,7 +50,9 @@ and the file for `--visual-plugins` where the user `freemix` can read them, such
 The service has the groups `video`, `audio` and `render`, the last for the graphics card. The
 package makes `render` where the system lacks it, and leaves it when it is removed. Without
 access to the card, effects are drawn on the processor. A drop-in with `SupplementaryGroups=`
-and then `SupplementaryGroups=video audio` takes the card away again.
+and then `SupplementaryGroups=video audio` takes `/dev/dri/renderD*` away from the service again,
+and what else belongs to `render`, but not the whole card: `video`, which cameras need, still
+opens `/dev/dri/card*` on most systems.
 
 ## Archive
 
@@ -63,7 +65,8 @@ Unpack `freemix-linux.tar.xz` anywhere. Without a service, start it with
     getent group render >/dev/null || groupadd --system render
     systemctl enable --now /opt/freemix/lib/systemd/system/freemix.service
 
-For an upgrade, move the old folder away, unpack the new one, delete the old one, run
+For an upgrade, move the old folder away, unpack the new one, delete the old one, run the
+`getent` line above again, because the service does not start without that group, then
 `systemctl daemon-reload`, and restart the service when no show is on.
 
 ## For agents
