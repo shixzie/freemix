@@ -79,7 +79,7 @@ priv fn room_tile(es: bool, row: freemix.webui.RoomInput) -> str {
 
 /// Program's T-bar with its slider, and a line for each other mix whose T-bar is held. Letting go of the slider ends
 /// nothing, as in Studio's Mixes window.
-priv fn room_bars(es: bool, view: freemix.webui.RoomView) -> str {
+priv fn room_bar_rows(es: bool, view: freemix.webui.RoomView) -> str {
     let bar = tr(es, "T-bar", "Palanca")
     let out = "<div class='line' role='group' data-bar-row='1' aria-label='${bar}'><b>${bar}</b>"
     out.push(room_button("bar-start", tr(es, "Start T-bar", "Iniciar palanca"), "data-slot='1' data-kind='kind'"))
@@ -107,7 +107,7 @@ priv fn room_switcher(es: bool, view: freemix.webui.RoomView) -> str {
     out.push("<label>${tr(es, "Duration", "Duración")} (ms) <input id='ms' data-guide='room.ms' type='number' inputmode='numeric' min='40' max='10000' step='10' value='500'></label>")
     out.push(room_button("black", tr(es, "Fade to black", "Fundir a negro"), "data-ms='ms' ${ROOM_TWICE}", "b"))
     out.push(room_button("restore", tr(es, "Return from black", "Volver de negro"), "data-ms='ms' hidden"))
-    out.push("</div><progress id='running' max='1' value='0' aria-label='${tr(es, "Transition", "Transición")}'></progress>${room_bars(es, view)}<p id='why' class='reason'></p></section>")
+    out.push("</div><progress id='running' max='1' value='0' aria-label='${tr(es, "Transition", "Transición")}'></progress>${room_bar_rows(es, view)}<p id='why' class='reason'></p></section>")
     out
 }
 
