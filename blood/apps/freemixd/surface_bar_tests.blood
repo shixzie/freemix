@@ -202,13 +202,16 @@ test "surface t-bar: a pull made while the disk held the show takes only the Pre
                         // The desk waits for the show, and the show for the disk.
                         assert freemix.ingress.Authority.waiting().is_some() && ControlSurface.report().accepted == 0
                         for _ in 0..12 {
-                            let _ = disk.turn()
-                            let _ = DaemonMaintenance.journal_turn(false)
+                            // Without a job the writer sleeps until somebody gives one, and only this thread could.
+                            if freemix.ingress.Authority.waiting().is_some() {
+                                assert disk.turn()
+                                let _ = DaemonMaintenance.journal_turn(false)
+                            }
                             frame += 1
                             let _ = DaemonMaintenance.tick(frame, frame * 33)
                             ControlSurface.poll_once(frame * 33)
                         }
-                        assert freemix.ingress.Authority.waiting().is_none()
+                        std.test.assert_eq("a command still waits for the disk after 12 turns", "${freemix.ingress.Authority.waiting().is_some()}", "false")
                         let after = SurfaceShow.read_surface([])
                         let .Some(mix) = after.bar(1) else { assert false; return }
                         assert mix.held.is_none() && ControlSurface.report().input.refused == 0
