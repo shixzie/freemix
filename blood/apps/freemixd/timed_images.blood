@@ -30,6 +30,8 @@ pub struct TimedImages {
     clip_replies: Vec<TimedImageReply> = []
     /// Small pictures of pages, for presenters.
     thumbs: PageThumbs = PageThumbs {}
+    /// Page turns that the show ordered.
+    turner: PageTurner = PageTurner {}
 }
 
 priv fn is_timed_image(kind: freemix.model.InputKind) -> bool {
@@ -293,6 +295,7 @@ priv fn tick_timed_images(mut timed: TimedImages, show: freemix.engine.ShowState
     if timed.last_frame == .Some(now) { return }
     let gap = if timed.last_frame is .Some(last) && now > last { now - last - 1 } else { 0 }
     timed.last_frame = .Some(now)
+    carry_page_orders(mut timed, show)
     let k: u64 = 0
     while k < timed.inputs.len() {
         let ticket = timed.inputs[k].ticket

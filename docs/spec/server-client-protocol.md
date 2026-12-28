@@ -458,8 +458,8 @@ Protocol 2.28 edits and replicates project colour grading (`SW-019`):
   - `grade_library_add` (`grade_id`, `name`, `grade`, optional
     `index` below 256, else appended), `grade_library_update` (`grade_id`,
     `name`, `grade`; every target referencing the grade follows), and
-    `grade_library_remove` (`grade_id`; refused while an input or the
-    program uses it).
+    `grade_library_remove` (`grade_id`; refused while the program, an
+    input or a scene layer uses it).
   - `grade_lut_import` (`lut_id`, `name`, `data`) and `grade_lut_remove`
     (`lut_id`; refused while any grade references it).
 - Ids are chosen by the client, like `input_add`: grade and LUT ids are
@@ -1713,7 +1713,7 @@ control (OR-006).
       `endpoint`, `backup_endpoint`, `stream_key`, `video_bitrate_kbps`,
       `reconnect`);
     - for removal, a destination a cue list starts or stops
-      (`stream_in_use`).
+      (`cue_reference`).
 - The snapshot adds `stream_targets`, a comma-separated list of
   `<target>~<name>~<protocol>~<endpoint>~<backup>~<output>~<startup>~<kbps>~<reconnect>~<has_key>~<ladder rungs>`
   in authored order.
@@ -2002,7 +2002,7 @@ Protocol 2.60 lets a cue run a project script (RC-011, RC-017).
   `0`, or with a non-canonical id is malformed. The script must exist: a
   list naming an unknown script is refused `not_found` (reason
   `unknown_id:script:<id>`), and `script_remove` of a script any cue list
-  runs is refused `conflict` with field issue `script:script_in_use`
+  runs is refused `conflict` with field issue `script:cue_reference`
   (remove the step first; editing the script stays allowed).
 - Semantics: the step runs the script in the `script_run` sandbox on the
   frame the step runs (the GO's frame, or a wait's due frame for an
@@ -2675,11 +2675,29 @@ generic paged-input step.
   a host path there refuses the record.
 - `page_navigate` with `input` and `action=next|previous|first|last`, or
   `action=goto` with a zero-based `page`, steps a paged input; it is a live
-  operation (switcher authority) realized on the next frame, and answered by
-  the durable event `page_navigated` (`input`, `frame`, `action`[, `page`]).
-  Next and Previous wrap when the slideshow loops. A cue action
-  `page.<input>.<next|previous|first|last>` or `page.<input>.goto.<page>`
-  steps it from a cue list.
+  operation (switcher authority) realized on the next frame. No event tells a
+  client that a page turned, whoever turned it: `paged_page_request` with
+  `slide` asks for the page on air (Studio's presenter page and the web
+  presenter poll it, `freemix-cli page INPUT show` asks once).
+  Next and Previous stop at the first and the last page, also when the
+  slideshow loops. A script turns pages with `page_next`, `page_previous`,
+  `page_first`, `page_last` and `page_goto`; a cue step (`page` with a
+  zero-based page) and a shortcut step (`goto` or `first`) go to one page.
+  Scripts, cues and shortcuts need the right of the media transport. Accepted
+  means that the turn is ordered: the picture reader carries it out before
+  its next picture, in the given order, and two orders on one frame are two
+  turns. An order waits up to 300 frames for a slideshow that still loads.
+  After that, or when its input is closed, removed or no slideshow any more,
+  the order is dropped. The first drop of an input writes one line in the
+  daemon's log, and `notice` of the slide says "a page turn came too late and
+  was dropped" until a page of that input turns again. An order
+  is not saved, so no restart turns a page again, and one that was accepted
+  just before a crash is lost. Any other input is
+  refused `invalid_command` (field `input`, `not_a_slideshow`), a closed one
+  as `conflict`. A shortcut step with `next`, `previous` or `last` is refused
+  `unsupported_command` when it is saved: let the shortcut run a script. An
+  input that a cue's page step names cannot be replaced by anything but a
+  slideshow (`conflict`, `cue_reference`).
 - A snapshot's `still_states` (0 to 256) announces one `still_state` per
   image and slideshow input, in input order, after the `shortcut_state`
   records: `revision`, `input`, the source fields as above, and the page
@@ -2887,16 +2905,15 @@ shows a PDF or a presentation one page at a time, stepped with the generic
   replaces an input's whole status on every record.
 - `page_navigate` on a document input (the same command, operator class,
   and refusals as a slideshow step) moves its page at once: journaled but
-  not undoable, and not padlocked, and answered by `paged_changed` instead
-  of `page_navigated`. It resolves against the page count, clamping at both
+  not undoable, and not padlocked, and answered by `paged_changed`. It
+  resolves against the page count, clamping at both
   ends (a document never wraps); a page that does not move is still
   accepted. An input that is neither a slideshow nor a document is refused
   `invalid_command` (field `input`, `not_paged`); a document whose count is
   not known yet is refused retryable `unavailable` (field `input`,
   `pages_unknown`). Pages are counted from 1 to 10,000. The page is saved
-  with the project and restored on restart. A cue action
-  `page.<input>.<action>` steps a document the same way when its cue fires,
-  and an input a cue steps must stay a slideshow or a document.
+  with the project and restored on restart. Scripts,
+  cues and shortcuts turn the pages of slideshows only.
 - The page count, title, and notes come from the asset's bytes only (a PDF
   is parsed; a presentation package's XML is
   read, counting hidden slides), so journal replay resolves every page step

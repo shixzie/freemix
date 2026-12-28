@@ -190,6 +190,9 @@ priv fn replace_definition(mut show: ShowState, input: freemix.types.InputId, de
     if !definition_plays_media(definition) && cue_playing_media(show, input) is .Some(list) {
         return .Err(reject_conflict("input", "cue_reference", "cue list ${list} plays this input, which needs a media file"))
     }
+    if !(definition.kind is .Some(.Slideshow { .. })) && cue_turning_pages(show, input) is .Some(list) {
+        return .Err(reject_conflict("input", "cue_reference", "cue list ${list} turns pages of this input, which needs a slideshow"))
+    }
     drop_transport(mut show, input, mut events)
     show.input_generation = show.input_generation.wrapping_add(1)
     show.inputs[i].generation = show.input_generation

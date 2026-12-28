@@ -14,9 +14,37 @@ pub enum PlaybackMode { Once, Loop }
 /// Largest playback speed accepted, in permille (`8000` = 8x).
 pub const MAX_SPEED_PERMILLE: u64 = 8_000
 
+/// What whole milliseconds leave over: `part / whole` of one, always less
+/// than one. A frame at 60 fps lasts 16 and 40/60 milliseconds.
+@derive(Copy, Eq, Show, std.Json)
+pub struct MsPart {
+    pub part: u64 = 0
+    pub whole: u64 = 1
+}
+
+/// Adds `num / den` milliseconds and returns the whole ones. Exact as long as
+/// `den` stays the same, which for a title is as long as its show's rate does.
+fn MsPart.add(mut p: MsPart, num: u64, den: u64) -> u64 {
+    let more = num % den
+    if more == 0 { return num / den }
+    let kept = if p.whole == den { p.part } else { p.part.saturating_mul(den) / p.whole }
+    let sum = kept + more
+    let left = sum % den
+    p.part = left
+    p.whole = if left == 0 { 1 } else { den }
+    num / den + sum / den
+}
+
+/// The parts that belong to `scene_time_ms` and to `phase_elapsed_ms`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TitleParts {
+    pub scene: MsPart = MsPart {}
+    pub phase: MsPart = MsPart {}
+}
+
 /// Playback controller for one title instance.
 ///
-/// Time is supplied by the caller in milliseconds (scaled by
+/// Time is supplied by the caller in frames of a show (scaled by
 /// `speed_permille / 1000`); the controller reads no clock. Transitions:
 ///
 /// * `Loaded`/`Idle`/`OffAir` + take -> `In` (or `OnAir` when the intro is
@@ -36,6 +64,7 @@ pub struct TitlePlayback {
     pub out_duration_ms: u64
     pub phase_elapsed_ms: u64
     pub scene_time_ms: u64
+    pub parts: TitleParts = TitleParts {}
 }
 
 pub fn TitlePlayback.new(in_duration_ms: u64, out_duration_ms: u64) -> TitlePlayback {
@@ -84,6 +113,7 @@ pub fn TitlePlayback.set_durations(mut p: TitlePlayback, in_duration_ms: u64, ou
 fn enter_in(mut p: TitlePlayback) {
     p.phase_elapsed_ms = 0
     p.scene_time_ms = 0
+    p.parts = TitleParts {}
     if p.in_duration_ms > 0 {
         p.state = .In
         p.playing = true
@@ -122,6 +152,7 @@ pub fn TitlePlayback.idle(mut p: TitlePlayback) {
     p.playing = false
     p.phase_elapsed_ms = 0
     p.scene_time_ms = 0
+    p.parts = TitleParts {}
 }
 
 /// Takes the title off air: starts `Out`, or becomes `OffAir` when the outro
@@ -129,6 +160,7 @@ pub fn TitlePlayback.idle(mut p: TitlePlayback) {
 pub fn TitlePlayback.off_air(mut p: TitlePlayback) {
     match p.state {
         .In | .OnAir => {
+            p.parts.phase = MsPart {}
             if p.out_duration_ms > 0 {
                 p.state = .Out
                 p.phase_elapsed_ms = 0
@@ -147,6 +179,7 @@ pub fn TitlePlayback.off_air(mut p: TitlePlayback) {
 pub fn TitlePlayback.seek(mut p: TitlePlayback, time_ms: u64) {
     p.phase_elapsed_ms = time_ms
     p.scene_time_ms = time_ms
+    p.parts = TitleParts {}
     match p.state {
         .In => {
             if p.in_duration_ms == 0 || time_ms >= p.in_duration_ms {
@@ -164,24 +197,31 @@ pub fn TitlePlayback.seek(mut p: TitlePlayback, time_ms: u64) {
     }
 }
 
-/// Advances playback by `delta_ms` (scaled by `speed_permille`). Returns the
-/// effective milliseconds applied. A paused controller applies zero.
-pub fn TitlePlayback.advance(mut p: TitlePlayback, delta_ms: u64) -> u64 {
-    if !p.playing { return 0 }
-    let effective = delta_ms.saturating_mul(p.speed_permille) / 1000
-    if effective == 0 { return 0 }
+/// Advances playback by whole frames of a show at `rate`, without losing the
+/// part of a millisecond that a frame takes: an hour of frames is an hour.
+/// Scaled by `speed_permille`. Returns the whole milliseconds applied, which
+/// is zero for a paused controller.
+pub fn TitlePlayback.advance_frames(mut p: TitlePlayback, frames: u64, rate: freemix.types.FrameRate) -> u64 {
+    // A frame has `1000 * den / num` ms, and the speed is in thousandths.
+    let num = frames.saturating_mul(rate.den.saturating_mul(p.speed_permille))
+    let den = rate.num
+    if !p.playing || num == 0 || den == 0 { return 0 }
+    let effective = p.parts.scene.add(num, den)
     p.scene_time_ms = p.scene_time_ms.saturating_add(effective)
     match p.state {
         .In => {
-            p.phase_elapsed_ms = p.phase_elapsed_ms.saturating_add(effective)
+            let more = p.parts.phase.add(num, den)
+            p.phase_elapsed_ms = p.phase_elapsed_ms.saturating_add(more)
             if p.phase_elapsed_ms >= p.in_duration_ms {
                 p.state = .OnAir
                 p.phase_elapsed_ms = 0
+                p.parts.phase = MsPart {}
             }
         }
         .OnAir => {}
         .Out => {
-            p.phase_elapsed_ms = p.phase_elapsed_ms.saturating_add(effective)
+            let more = p.parts.phase.add(num, den)
+            p.phase_elapsed_ms = p.phase_elapsed_ms.saturating_add(more)
             if p.phase_elapsed_ms >= p.out_duration_ms {
                 if p.mode == .Loop {
                     enter_in(mut p)
@@ -189,6 +229,7 @@ pub fn TitlePlayback.advance(mut p: TitlePlayback, delta_ms: u64) -> u64 {
                     p.state = .OffAir
                     p.playing = false
                     p.phase_elapsed_ms = p.out_duration_ms
+                    p.parts.phase = MsPart {}
                 }
             }
         }
@@ -197,4 +238,25 @@ pub fn TitlePlayback.advance(mut p: TitlePlayback, delta_ms: u64) -> u64 {
         }
     }
     effective
+}
+
+/// Lets the time go on by `frames` and leaves the state alone.
+pub fn TitlePlayback.pass_frames(mut p: TitlePlayback, frames: u64, rate: freemix.types.FrameRate) {
+    if rate.num == 0 { return }
+    let num = frames.saturating_mul(rate.den.saturating_mul(p.speed_permille))
+    let scene = p.parts.scene.add(num, rate.num)
+    let phase = p.parts.phase.add(num, rate.num)
+    p.scene_time_ms = p.scene_time_ms.saturating_add(scene)
+    p.phase_elapsed_ms = p.phase_elapsed_ms.saturating_add(phase)
+}
+
+/// How many frames of `advance_frames` the phase needs to reach `phase_ms`.
+/// Zero when it is there, and at speed zero, which never gets there.
+pub fn TitlePlayback.frames_until(p: TitlePlayback, phase_ms: u64, rate: freemix.types.FrameRate) -> u64 {
+    let step = rate.den.saturating_mul(p.speed_permille)
+    if step == 0 || rate.num == 0 || p.phase_elapsed_ms >= phase_ms { return 0 }
+    let part = p.parts.phase
+    let done = if part.whole == rate.num { part.part } else { part.part.saturating_mul(rate.num) / part.whole }
+    let left = (phase_ms - p.phase_elapsed_ms).saturating_mul(rate.num) - done
+    left / step + (if left % step == 0 { 0u64 } else { 1u64 })
 }

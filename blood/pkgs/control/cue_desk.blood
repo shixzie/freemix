@@ -78,7 +78,7 @@ priv fn cue_step_action(step: freemix.model.CueAction) -> Result<Option<freemix.
         .TitleOn { .. } => .Ok(.Some(.TakeTitle)),
         .TitleOff { .. } => .Ok(.Some(.TitleOffAir)),
         .TitleText { .. } | .TitleNumber { .. } => .Ok(.Some(.SetTitleFields)),
-        .Media { .. } => .Ok(.Some(.MediaTransport)),
+        .Media { .. } | .Page { .. } => .Ok(.Some(.MediaTransport)),
         .Stream { .. } => .Ok(.Some(.Stream)),
         .Overlay { .. } => .Ok(.Some(.TakeOverlay)),
         .AudioMute { .. } => .Ok(.Some(.AudioMute)),
@@ -86,9 +86,8 @@ priv fn cue_step_action(step: freemix.model.CueAction) -> Result<Option<freemix.
         .Visual { .. } => .Ok(.Some(.EditProject)),
         .Cue { .. } => .Ok(.Some(.CueGo)),
         .Wait { .. } | .Delay { .. } => .Ok(.None),
-        // The engine runs neither from a cue.
+        // The engine does not run it from a cue.
         .Script { .. } => .Err("script_unsupported"),
-        .Page { .. } => .Err("page_unsupported"),
     }
 }
 

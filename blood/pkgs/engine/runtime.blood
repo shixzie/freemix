@@ -73,7 +73,7 @@ pub fn scheduled_domains(command: EngineCommand) -> Vec<EngineDomain> {
         | .TitleAnimate { .. } | .TitlePlay { .. } | .TitlePause { .. } | .TitleSeek { .. }
         | .TitleSetSpeed { .. } | .TitleSetMode { .. } => [EngineDomain.Titles].to_vec(),
         .SetPlaylist { .. } | .SetPlaylistTimes { .. } | .PlaylistControl { .. } | .MediaConfigure { .. }
-        | .ControlGrid { .. } | .MediaControl { .. } | .SetMediaPlayback { .. } | .EditMediaList { .. } => [EngineDomain.Playback].to_vec(),
+        | .ControlGrid { .. } | .MediaControl { .. } | .TurnPage { .. } | .SetMediaPlayback { .. } | .EditMediaList { .. } => [EngineDomain.Playback].to_vec(),
         .ReplayControl { .. } | .SetReplaySettings { .. } => [EngineDomain.Replay].to_vec(),
         .ReplayReturn { .. } => [EngineDomain.Switcher, EngineDomain.Replay].to_vec(),
         .SetZoneRules { .. } | .EditProductionClock { .. } | .ControlClock { .. } | .ControlBeat { .. } => [EngineDomain.Titles, EngineDomain.Automation].to_vec(),
@@ -385,7 +385,7 @@ pub fn tick_show(
     local_playlist: bool = true,
     local_cues: bool = true,
 ) -> FrameTick {
-    // The production clocks count from the frame before this one.
+    // Titles and production clocks count from the frame before this one.
     let last_frame = draft.current_frame
     engine_runtime.frame = frame
     engine_runtime.last_tick_ms = now_ms
@@ -407,7 +407,9 @@ pub fn tick_show(
     }
 
     // 2. Title playback (in/out phase elapsed, animation scene time).
-    let frame_ms = draft.frame_ms()
+    // A late host skips frames; titles, the replay clock and the clocks count them.
+    let passed = if frame > last_frame { frame - last_frame } else { 1 }
+    let rate = draft.frame_rate
     let i = 0
     while i < draft.titles.len() {
         if !draft.provider_running(draft.titles[i].input) {
@@ -420,15 +422,14 @@ pub fn tick_show(
         // once, keeping the operator's loop setting for the next take.
         let released = before == .Out && draft.titles[i].on_air_channel.is_none()
         if released { draft.titles[i].runtime.set_mode(.Once) }
-        let applied = draft.titles[i].runtime.advance(frame_ms)
+        let _ = draft.titles[i].runtime.advance_frames(passed, rate)
         if released { draft.titles[i].runtime.set_mode(played.mode) }
         // At rest a title shows whole again. One that has played out before its
         // channel is off stays out until then, or it would come back into view.
         if released && draft.titles[i].runtime.playback.state != .Out &&
             overlay_desk_leaving(draft, draft.titles[i].input) {
             // The time goes on: with a stagger the last elements end later.
-            played.phase_elapsed_ms = played.phase_elapsed_ms.saturating_add(applied)
-            played.scene_time_ms = played.scene_time_ms.saturating_add(applied)
+            played.pass_frames(passed, rate)
             draft.titles[i].runtime.playback = played
         }
         let after = draft.titles[i].runtime.playback.state
@@ -581,7 +582,11 @@ pub fn tick_show(
 
     // 7. Replay clock.
     if draft.replay.playing && draft.replay.mode != .LivePassthrough && draft.replay.speed_permille != 0 {
-        let step = (frame_ms.to_i64() * draft.replay.speed_permille) / 1000
+        // From the frame number, so that what rounding drops comes back later.
+        let speed = std.i64.unsigned_abs(draft.replay.speed_permille)
+        let end = frame.saturating_add(1)
+        let ms = (draft.frames_as_ms(end, speed) - draft.frames_as_ms(end - passed, speed)).to_i64()
+        let step = if draft.replay.speed_permille < 0 { -ms } else { ms }
         let next = draft.replay.position_ms.to_i64() + step
         if next >= draft.replay.duration_ms.to_i64() {
             draft.replay.position_ms = draft.replay.duration_ms
@@ -599,9 +604,7 @@ pub fn tick_show(
     }
 
     // 8. Production clocks.
-    // A late host skips frames; the clocks still count them.
-    let clock_frames = if frame > last_frame { frame - last_frame } else { 1 }
-    tick_production_clocks(mut draft, clock_frames, mut events)
+    tick_production_clocks(mut draft, passed, mut events)
 
     FrameTick { events, diagnostics, script_work, runtime_events }
 }

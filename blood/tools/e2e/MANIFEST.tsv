@@ -30,6 +30,7 @@ journal_crash.sh	freemix-journal-probe	-	50	-	persistence	check	-
 journal_errors.sh	freemix-journal-probe	strace	30	-	persistence	check	-
 journal_order.sh	freemix-journal-probe	strace	30	-	persistence	check	-
 schedule_cues.sh	freemixd,freemix-cli	-	30	RC-017	schedule	check	-
+script_pages_daemon.sh	freemixd,freemix-cli	-	900	RC-010,RC-017	scripts	check	-
 schedule_restart.sh	freemixd,freemix-cli	-	140	OR-015	schedule	check	-
 schedule_zones.sh	freemixd,freemix-cli	-	30	SW-013,OR-015	schedule	check	-
 stats_daemon.sh	freemixd,freemix-cli	openssl	30	RC-015	statistics	check	-

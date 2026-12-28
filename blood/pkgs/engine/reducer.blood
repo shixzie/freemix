@@ -157,10 +157,11 @@ fn check_locked_inputs(show: ShowState, command: EngineCommand) -> Result<(), fr
             .Catalogue { edit } => {
                 if edit.edits_existing(input.id) { return .Err(reject_input_locked(input.id)) }
             }
-            .Grade { target, .. } => match target {
-                .Input(id) => if id == input.id { return .Err(reject_input_locked(input.id)) },
-                _ => {}
-            },
+            .Grade { target, edit } => {
+                if target == .Input(input.id) || follows_library_edit(show, input.id, edit) {
+                    return .Err(reject_input_locked(input.id))
+                }
+            }
             .ReorderInputs { inputs } => {
                 let old_pos = show.input_index(input.id)
                 let new_pos: Option<u64> = .None
@@ -178,6 +179,20 @@ fn check_locked_inputs(show: ShowState, command: EngineCommand) -> Result<(), fr
         }
     }
     check_overlay_desk_locks(show, command)
+}
+
+/// Whether the edit changes the library grade that `input` follows, and with
+/// it the input's picture. Undo and redo of such an edit come here too.
+priv fn follows_library_edit(show: ShowState, input: freemix.types.InputId, edit: GradeEdit) -> bool {
+    edit is .SetLibrary { grade } && show.grading.inputs.any { row => row.input == input && row.source == .Library { id: grade.id } }
+}
+
+/// A target may follow a grade whose making is the next step to undo: the
+/// step that made it follow can be forgotten with an input.
+priv fn grade_in_use(show: ShowState, id: u64) -> bool {
+    let source = freemix.model.GradeSource.Library { id }
+    show.grading.program == .Some(source) || show.grading.inputs.any { row => row.source == source } ||
+        show.grading.layers.any { row => row.source == source }
 }
 
 // ---------------------------------------------------------------------------
@@ -423,6 +438,8 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.titles = source.titles.clone()
     target.media = source.media.clone()
     target.media_lists = source.media_lists.clone()
+    // The count goes on, or the host would take new orders for old ones.
+    target.page_orders.rows.clear()
     target.playlist = source.playlist.clone()
     target.playlist_end = source.playlist_end
     target.cues = source.cues.clone()
@@ -1445,6 +1462,10 @@ fn apply_command_body(
             apply_media_control(mut show, input, operation, mut events)?
             .Ok(.None)
         }
+        .TurnPage { input, turn } => {
+            order_page_turn(mut show, input, turn)?
+            .Ok(.None)
+        }
         .SetMediaPlayback { input, settings } => {
             apply_media_settings(mut show, input, settings, mut events)?
             .Ok(.None)
@@ -1634,6 +1655,9 @@ fn apply_command_body(
         }
         .RemoveScript { script } => {
             check_script_idle(show, script)?
+            if cue_naming_script(show, script) is .Some(list) {
+                return .Err(reject_conflict("script", "cue_reference", "script is used by cue list ${list}"))
+            }
             match show.script_index(script) {
                 .Some(i) => {
                     let _ = show.scripts.try_remove(i)
@@ -2039,6 +2063,9 @@ fn apply_grade_edit(
             if !found {
                 return .Err(reject_not_found("grade", "unknown_grade", "grade ${id} does not exist"))
             }
+            if grade_in_use(show, id) {
+                return .Err(reject_conflict("grade", "grade_in_use", "grade ${id} is used by the program, an input or a layer"))
+            }
             show.grading.grades = kept
         }
         .AddLut { lut } => {
@@ -2412,11 +2439,10 @@ pub fn cue_action_to_command(
                 .Previous => .Ok(.MediaControl { input: id, operation: .Previous }),
             }
         }
-        .Page { .. } => .Err(reject_unavailable(
-            "page",
-            "paged_unsupported",
-            "paged input navigation is not supported by this engine",
-        )),
+        .Page { input, page } => {
+            let id = resolve_input_target(show, input, selected)?
+            .Ok(.TurnPage { input: id, turn: .Goto { page } })
+        }
         .Stream { target, on } => if on {
             .Ok(.StreamStart { target })
         } else {

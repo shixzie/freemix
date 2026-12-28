@@ -20,8 +20,8 @@ pub enum CueEditNumber {
 @derive(Copy, Eq, Show, std.Json)
 pub enum CueEditMedia { Play, Pause, Stop, Restart, Next, Previous, Seek { frame: u64 } }
 
-/// Every step a project can hold. `Script` and `Page` cannot run from a cue:
-/// they are shown and may stay where they are, but cannot be added.
+/// Every step a project can hold. `Script` cannot run from a cue: it is shown
+/// and may stay where it is, but cannot be added.
 @derive(Eq, Show, std.Json)
 pub enum CueEditStep {
     Take { input: WireInputTarget }
