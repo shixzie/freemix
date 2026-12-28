@@ -70,7 +70,7 @@ priv layer DiskGate.Live: DiskGate {
         if ns > 0 { let _ = never.recv_timeout(ns) }
         if !(state.with { g => gate_holds(g, path, what) }) { return }
         state.with { mut g => { g.held += 1 } }
-        while state.with { g => gate_holds(g, path, what) } { let _ = never.recv_timeout(2_000_000) }
+        while (state.with { g => gate_holds(g, path, what) }) { let _ = never.recv_timeout(2_000_000) }
         state.with { mut g => { g.held -= 1 } }
     }
 
