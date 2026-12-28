@@ -47,6 +47,17 @@ test "peer desk: a take in the queue goes on air only with the Preview of its pr
     }
 }
 
+/// Lets the disk write until nobody waits for it any more, `turns` times at most. A writer without a job would sleep for good.
+priv fn aim_land(mut disk: freemix.persistence.JournalWriter, turns: u64) -> bool
+    needs { freemix.persistence.JournalLane, std.sys.Fs, DaemonMaintenance, freemix.ingress.Authority } {
+    for _ in 0..turns {
+        if freemix.ingress.Authority.waiting().is_none() { return true }
+        if !disk.turn() { return false }
+        let _ = DaemonMaintenance.journal_turn(false)
+    }
+    freemix.ingress.Authority.waiting().is_none()
+}
+
 test "peer desk: an order to a T-bar in the queue is only for the T-bar and the place that its page saw" {
     provide { std.sys.MemFs, std.sys.Random.Live, PeerClock, freemix.persistence.JournalLane.Live } {
         let ready = ensure_daemon_bundle("bar-aim.freemix")?
@@ -66,10 +77,8 @@ test "peer desk: an order to a T-bar in the queue is only for the T-bar and the 
                 freemix.persistence.JournalLane.begin()
                 freemix.persistence.ProjectPersistence.frame(1_000_000)
                 assert (try freemix.ingress.Authority.submit(other, bun_command("start", "start", start))) is .Err(.Pending)
-                while freemix.ingress.Authority.waiting().is_some() {
-                    assert disk.turn()
-                    let _ = DaemonMaintenance.journal_turn(false)
-                }
+                let started = aim_land(mut disk, 16)
+                std.test.assert_eq("the start of the T-bar: nobody waits for the disk after 16 turns", "${started}", "true")
                 let program = freemix.ingress.Authority.snapshot()?.desired_program
                 // In each round the orders of others lie before the page's in the queue, and all are given while its look is
                 // still the show's. The first of each round only keeps the disk busy.
@@ -87,10 +96,8 @@ test "peer desk: an order to a T-bar in the queue is only for the T-bar and the 
                         let sender = freemix.ingress.CallerContext { bar: .Some(freemix.ingress.BarAim { began, moved: if i == 0 { .Some(moved) } else { .None } }), ..page }
                         assert (try freemix.ingress.Authority.submit(sender, bun_command("page-${round}-${i}", "page-${round}-${i}", orders[i]))) is .Err(.Pending)
                     }
-                    while freemix.ingress.Authority.waiting().is_some() {
-                        assert disk.turn()
-                        let _ = DaemonMaintenance.journal_turn(false)
-                    }
+                    let landed = aim_land(mut disk, 16)
+                    std.test.assert_eq("round ${round}: nobody waits for the disk after 16 turns", "${landed}", "true")
                     for i in 0..orders.len() {
                         let said = try freemix.ingress.Authority.outcome(page, bun_command("page-${round}-${i}", "page-${round}-${i}", orders[i]), false)
                         assert said is .Ok(.Rejected { code, .. }) && code == codes[i]
