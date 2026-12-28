@@ -206,7 +206,7 @@ priv fn feed_added_link(bind: freemix.protocol.FeedDeskBind, template: str) -> R
         _ => .None
     }
     let title = ManifestTitle { id: bind.id.clone(), source: bind.source.clone(), input: bind.input.value, template: template.clone(), fields, row: bind.row, key
-        when_missing: if bind.clear_when_missing { "clear" } else { "keep" } }
+        when_missing: if bind.clear_when_missing { "clear" } else { "keep" }, elements: bind.elements.clone() }
     match (try feed_link(title, 0, [])) { .Ok(link) => .Ok(link), .Err(_) => .Err(.BadMapping) }
 }
 

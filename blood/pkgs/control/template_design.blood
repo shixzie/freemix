@@ -326,6 +326,13 @@ priv fn design_page_end(sizes: [u64], offset: u64) -> u64 {
     end
 }
 
+/// The elements that a data feed hides now, and its mapping.
+priv fn feed_hidden_of(show: freemix.engine.ShowState, input: freemix.types.InputId) -> (Vec<u64>, Option<str>) {
+    let .Some(row) = show.input_by_id(input) else { return ([], .None) }
+    let .Some(.Title { title }) = row.saved_kind else { return ([], .None) }
+    (title.hidden.clone(), title.hidden_by.clone())
+}
+
 /// Answers one page from one consistent show at `revision`. A page asked for
 /// at another revision is answered with this one's overview.
 pub fn title_design_reply(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext,
@@ -365,7 +372,11 @@ pub fn title_design_reply(show: freemix.engine.ShowState, caller: freemix.ingres
         .Elements => {
             let rows = t.elements.map { e => wire_element(e) }
             let end = design_page_end(rows.map { r => std.json.encode(r).len() }, offset)
-            .Elements { offset: query.offset, rows: rows[offset..end].to_vec() }
+            let page = rows[offset..end].to_vec()
+            let (hidden, by) = feed_hidden_of(show, input)
+            let here = hidden.filter { id => page.any { row => row.id == id } }
+            let named = if here.is_empty() { Option<str>.None } else { by }
+            .Elements { offset: query.offset, rows: page, hidden: here, hidden_by: named }
         },
         .Fields => {
             let rows = t.fields.map { f => wire_design_field(f) }

@@ -4,26 +4,38 @@ namespace freemix.control
 /// while holding the authority lock. Only a nonempty batch for that input
 /// can cross this boundary. A source cannot ask for a take or a second edit.
 pub fn submit_feed_fields(mut core: ControlCore, input: freemix.types.InputId, generation: u64,
-    batch: u64, command: freemix.engine.EngineCommand) -> Option<freemix.command.RejectionCode>
+    batch: u64, command: freemix.engine.EngineCommand, hidden: Option<freemix.engine.FeedHidden> = .None) -> Option<freemix.command.RejectionCode>
     needs { freemix.persistence.ProjectPersistence } {
     let .SetTitleFields { input: target, expected_revision, fields } = command else { return .Some(.InvalidCommand) }
-    if input != target || fields.is_empty() || batch == 0 { return .Some(.InvalidCommand) }
-    submit_feed(mut core, input, generation, batch, .FeedTitleFields { input, expected_revision, fields: fields.clone() })
+    if input != target || (fields.is_empty() && hidden.is_none()) || batch == 0 { return .Some(.InvalidCommand) }
+    let key = feed_key(core, input, batch)
+    submit_feed(mut core, input, generation, batch, key, .FeedTitleFields { input, expected_revision, fields: fields.clone(), hidden: hidden.clone() })
 }
 
 /// Marks a title that a feed is about to fill for the first time, so that an
 /// edit made before its first row is still known as one after a restart.
 pub fn claim_feed_title(mut core: ControlCore, input: freemix.types.InputId, generation: u64) -> Option<freemix.command.RejectionCode>
     needs { freemix.persistence.ProjectPersistence } {
-    submit_feed(mut core, input, generation, 0, .FeedTitleFields { input, expected_revision: 0, fields: [] })
+    let key = feed_key(core, input, 0)
+    submit_feed(mut core, input, generation, 0, key, .FeedTitleFields { input, expected_revision: 0, fields: [] })
 }
 
-/// The journal key of a batch.
+/// Shows elements that a feed hid and that nothing drives any more. It is no row of a feed, so the title keeps its mark.
+/// The project's revision in the key makes each of them a new record.
+pub fn release_feed_elements(mut core: ControlCore, input: freemix.types.InputId, generation: u64, show: Vec<u64>)
+    -> Option<freemix.command.RejectionCode> needs { freemix.persistence.ProjectPersistence } {
+    if show.is_empty() { return .Some(.InvalidCommand) }
+    let key = automation_key(.Feed(input.value), "${freemix.persistence.sha256_text(core.server.log_id)}-show-${core.revision()}")
+    submit_feed(mut core, input, generation, 0, key, .FeedTitleFields { input, expected_revision: 0, fields: [], hidden: .Some(freemix.engine.FeedHidden { show: show.clone() }) })
+}
+
+/// The journal key of a batch. Each provider numbers its batches from one on opening. A fresh log ID keeps their receipts
+/// distinct even when a show resumes at the same frame.
 pub fn feed_key(core: ControlCore, input: freemix.types.InputId, batch: u64) -> str {
     automation_key(.Feed(input.value), "${freemix.persistence.sha256_text(core.server.log_id)}-${batch}")
 }
 
-priv fn submit_feed(mut core: ControlCore, input: freemix.types.InputId, generation: u64, batch: u64, move command: freemix.engine.EngineCommand)
+priv fn submit_feed(mut core: ControlCore, input: freemix.types.InputId, generation: u64, batch: u64, key: str, move command: freemix.engine.EngineCommand)
     -> Option<freemix.command.RejectionCode> needs { freemix.persistence.ProjectPersistence } {
     let show = freemix.engine.authority_show_view(core.engine)
     let .Some(row) = show.input_by_id(input) else { return .Some(.NotFound) }
@@ -31,11 +43,8 @@ priv fn submit_feed(mut core: ControlCore, input: freemix.types.InputId, generat
     if row.locked || show.project_locked { return .Some(.PermissionDenied) }
     let revision = core.revision()
     let now = core.now_ms
-    // Each provider numbers its batches from one on opening. A fresh log ID
-    // keeps their receipts distinct even when a show resumes at the same frame.
     let adapter: freemix.protocol.Adapter = .Feed(input.value)
-    let key = feed_key(core, input, batch)
-    let intent = Submission { id: key.clone(), idempotency_key: key, expected_revision: .Some(revision),
+    let intent = Submission { id: key.clone(), idempotency_key: key.clone(), expected_revision: .Some(revision),
         origin: .DataFeed { input: input.value, batch }, actor: .Some(.Automation(adapter)) }
     let result = submit_plan(mut core, intent, ControlCommandPlan { commands: [command] }, now) catch {
         _ => return .Some(.Unavailable)

@@ -315,6 +315,19 @@ pub struct FeedDeskValue {
     pub shown: Option<str>
 }
 
+/// What a row does to one element of the title.
+@derive(Eq, Show, std.Json)
+pub struct FeedDeskElement {
+    pub element: u64
+    pub name: str
+    /// As for a field. `fallback`: the source does not have the column, so the cell counts as empty.
+    pub status: str
+    /// Whether the row would hide it. Absent when it stays as it is.
+    @std.Json(omit_empty: true) pub hides: Option<bool> = .None
+    /// Whether a feed hides it now.
+    pub hidden: bool
+}
+
 @derive(Eq, Show, std.Json)
 pub struct FeedDeskPreview {
     pub mapping: str
@@ -330,6 +343,8 @@ pub struct FeedDeskPreview {
     pub writes: bool
     pub fields: Vec<FeedDeskValue>
     pub more_fields: u32
+    /// The elements that the mapping hides or shows.
+    @std.Json(omit_empty: true) pub elements: Vec<FeedDeskElement> = []
 }
 
 @derive(Eq, Show, std.Json)
@@ -481,6 +496,8 @@ pub fn FeedDeskPreview.validate(p: FeedDeskPreview) fails { WireError } {
     for f in p.fields {
         if f.name.len() > MAX_FEED_VALUE_BYTES || !feed_desk_token(f.status) || !feed_value_ok(f.value) || !feed_value_ok(f.shown) { fail bad_feed("fields") }
     }
+    if p.elements.len() > MAX_FEED_ELEMENTS || (!p.ready && !p.elements.is_empty()) { fail bad_feed("elements") }
+    for e in p.elements { if e.element == 0 || e.name.len() > MAX_FEED_VALUE_BYTES || !feed_desk_token(e.status) { fail bad_feed("elements") } }
 }
 
 priv fn check_feed_page(start: u32, total: u32, rows: u64, limit: u64) fails { WireError } {

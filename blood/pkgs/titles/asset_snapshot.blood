@@ -118,12 +118,12 @@ struct SceneNeeds {
     images: Vec<str>
 }
 
-/// Every element as often as it is drawn: once if it is visible, and once more
-/// for each visible element it masks.
+/// Every element as often as it is drawn: once if it is shown, and once more
+/// for each shown element it masks.
 fn drawn_elements(scene: TitleScene) -> Vec<u64> {
     let out: Vec<u64> = []
     for i in 0..scene.elements.len() {
-        if !scene.elements[i].visible { continue }
+        if !scene.draws(scene.elements[i]) { continue }
         out.push(i)
         for mask in scene.elements[i].masks {
             let .Some(id) = mask.matte() else { continue }
@@ -312,7 +312,7 @@ pub fn TitleAssets.draw_work(
     let work: u64 = 0
     let canvas = PixelBox { x0: 0, y0: 0, x1: scene.width.to_i64(), y1: scene.height.to_i64() }
     for i in 0..scene.elements.len() {
-        if !scene.elements[i].visible || scene.elements[i].masks.is_empty() { continue }
+        if !scene.draws(scene.elements[i]) || scene.elements[i].masks.is_empty() { continue }
         if place_element(scene, i, options) is .Some(placed) { work = work.saturating_add(mask_work(scene, placed, canvas)) }
         if work > limit { return work }
     }

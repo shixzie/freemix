@@ -182,6 +182,7 @@ priv layer DataFeedsWhen(on: bool): DataFeeds needs { DataFeeds } {
     fn bind(targets: [FeedTarget]) { if on { DataFeeds.bind(targets) } }
     fn tick(now_ms: u64) { if on { DataFeeds.tick(now_ms) } }
     fn ready() -> Option<FeedBatch> { if on { DataFeeds.ready() } else { .None } }
+    fn hides() -> Vec<(freemix.types.InputId, Vec<u64>)> { if on { DataFeeds.hides() } else { [] } }
     fn settle(batch: u64, outcome: FeedOutcome) -> bool { on && DataFeeds.settle(batch, outcome) }
     fn zoom(source: str, stamp: str, signature: str, body: [u8], now_ms: u64, wall_ms: u64) -> ZoomPushAnswer {
         if on { DataFeeds.zoom(source, stamp, signature, body, now_ms, wall_ms) } else { .Refused(.Unauthorized) }

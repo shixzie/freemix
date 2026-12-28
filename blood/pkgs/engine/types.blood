@@ -747,6 +747,7 @@ pub enum EngineCommand {
         input: freemix.types.InputId
         expected_revision: u64
         fields: Vec<freemix.titles.FieldUpdate>
+        hidden: Option<FeedHidden> = .None
     }
     SetTitleField {
         input: freemix.types.InputId

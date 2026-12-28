@@ -923,7 +923,7 @@ fn paint_scene(scene: TitleScene, assets: TitleAssets, options: RenderOptions, m
         }
         match found {
             .Some((element, element_index)) => {
-                if !element.visible { continue }
+                if !scene.draws(element) { continue }
                 if element.style.size_px > MAX_FONT_SIZE_PX {
                     fail RenderError.FontSizeTooLarge { element: element.id, size_px: element.style.size_px }
                 }

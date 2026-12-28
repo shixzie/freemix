@@ -58,6 +58,8 @@ priv fn feed_desk_mapping(row: FeedDeskRow, provider: Option<freemix.data.Provid
         if summary is .Some(s) {
             mapped = .Some(s.title_revision)
             for p in s.problems {
+                // A field has a number here. What an element does is in the preview.
+                if feed_element_id(p.field).is_some() { continue }
                 if problems.len() >= freemix.protocol.MAX_FEED_PROBLEMS { more += 1 }
                 else { problems.push(freemix.protocol.FeedDeskProblem { field: std.num.parse_u64(p.field) ?? 0, status: p.status.clone() }) }
             }
@@ -127,10 +129,27 @@ priv fn feed_desk_preview(show: freemix.engine.ShowState, view: FeedDeskView, ma
     out.stale = preview.stale
     out.writes = preview.publishable
     let title: Option<u64> = .None
-    for row in view.rows { if row.id == mapping { title = show.title_index(row.binding.input) } }
+    let mapped: Vec<FeedElement> = []
+    for row in view.rows {
+        if row.id != mapping { continue }
+        title = show.title_index(row.binding.input)
+        mapped = row.elements.clone()
+    }
     // Quotes and controls grow when they are written as JSON.
     let bytes: u64 = 0
     for report in preview.fields {
+        let .Some(element) = feed_element_id(report.field) else { continue }
+        let row = freemix.protocol.FeedDeskElement { element, name: "", status: report.status.clone(), hidden: false }
+        if title is .Some(i) {
+            for e in show.titles[i].runtime.scene.elements { if e.id.value == element { row.name = feed_short(e.name, 64) } }
+            row.hidden = (show.titles[i].runtime.scene.hidden.any { id => id.value == element })
+        }
+        for update in preview.updates { if update.field_id == report.field { row.hides = feed_hides(mapped, element, update.value) } }
+        bytes += std.json.encode(row).len() + 1
+        out.elements.push(row)
+    }
+    for report in preview.fields {
+        if feed_element_id(report.field).is_some() { continue }
         let id = std.num.parse_u64(report.field) ?? 0
         let name: str = ""
         let shown: Option<str> = .None

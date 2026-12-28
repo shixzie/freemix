@@ -5649,6 +5649,15 @@ implementation). Each part adds its sentence here when it lands.
   not fit answers `bad_mapping`. The offsets of `date` do not follow daylight
   saving: after the clocks change, times that carry an offset are an hour wrong
   until the mapping has its new `utc_offset`.
+- A mapping may hide elements of its title (GX-005). `FeedDeskBind.elements` lists
+  up to 64 of them: `element`, `column`, `hide_when` (`off`, the default, or
+  `on`) and `off_word`. A cell is off when it is empty, `false`, 0, an empty
+  list or `off_word`. An element that the title does not have answers
+  `bad_mapping`. `FeedDeskPreview.elements` says for each what the row would do
+  (`hides`, absent when it leaves it) and how the title is now (`hidden`).
+  `TitleDesignReply.Elements` ends with `hidden`, the elements of the page that a
+  feed hides now, and `hidden_by`, the name of its mapping; `visible` stays what
+  the design says. All of these are left out when empty.
 - An operator says how an opaque web page is drawn (IN-013): the browser order
   `display` takes `auto`, `own` or `capture`, and the page's row tells with
   `display`, `display_reason` and `display_pin` how its pictures come now, why,

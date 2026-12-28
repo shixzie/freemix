@@ -63,6 +63,8 @@ pub struct TitleFieldRule {
     pub case: TitleTextCase = .Keep
     pub prefix: str = ""
     pub suffix: str = ""
+    /// Instead of all others: the value is `hide` or `show`, for an element of the title and not for a field.
+    pub hide: Option<TitleHideRule> = .None
 }
 
 /// Why a rule is refused when it is set up.
@@ -78,6 +80,7 @@ pub enum TitleRuleProblem {
     Affix
     Format
     Date
+    Hide
 }
 
 pub fn TitleRuleProblem.message(p: TitleRuleProblem) -> str {
@@ -90,6 +93,7 @@ pub fn TitleRuleProblem.message(p: TitleRuleProblem) -> str {
         .Affix => "a prefix or suffix is longer than ${TITLE_RULE_MAX_AFFIX_BYTES} bytes or has a control character"
         .Format => "decimals must be from 0 to ${TITLE_RULE_MAX_DECIMALS}, and the separators two different characters that no number has"
         .Date => "a date needs a pattern with at least one % directive, and neither number nor format beside it"
+        .Hide => "hiding takes no other step, and a word of 1 to ${TITLE_RULE_MAX_AFFIX_BYTES} bytes without control characters"
     }
 }
 
@@ -139,6 +143,11 @@ fn TitleFieldRule.writes_text(rule: TitleFieldRule) -> bool { rule.format.is_som
 pub fn TitleFieldRule.validate(rule: TitleFieldRule, kind: TitleFieldKind) fails { TitleRuleProblem } {
     let words = rule.trim || rule.blank_is_missing || rule.case != .Keep || rule.prefix.len() > 0 || rule.suffix.len() > 0 || rule.writes_text()
     if words && kind != .Text { fail TitleRuleProblem.WrongKind }
+    if rule.hide is .Some(hide) {
+        if kind != .Text { fail TitleRuleProblem.WrongKind }
+        if words || rule.number.is_some() || !hide_word_ok(hide) { fail TitleRuleProblem.Hide }
+        return
+    }
     if rule_affix_bad(rule.prefix) || rule_affix_bad(rule.suffix) { fail TitleRuleProblem.Affix }
     if rule.format is .Some(format) {
         if rule.case != .Keep { fail TitleRuleProblem.CaseOfNumber }

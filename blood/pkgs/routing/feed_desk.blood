@@ -166,6 +166,13 @@ pub fn feed_preview_text(p: freemix.protocol.FeedDeskPreview) -> str {
         out.push("\n")
     }
     if p.more_fields > 0 { out.push("    and ${p.more_fields} more fields\n") }
+    for e in p.elements {
+        out.push("    element ${e.element}")
+        if !e.name.is_empty() { out.push(" ${feed_quoted(e.name)}") }
+        out.push(" ${e.status}")
+        out.push(match e.hides { .Some(true) => " hide", .Some(false) => " show", .None => " unchanged" })
+        out.push(if e.hidden { " now hidden\n" } else { " now shown\n" })
+    }
     out
 }
 

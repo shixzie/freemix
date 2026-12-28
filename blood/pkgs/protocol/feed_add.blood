@@ -11,6 +11,8 @@ pub const MAX_FEED_URL_BYTES: u64 = 2_048
 /// What a test shows of a source.
 pub const FEED_TEST_ROWS: u64 = 5
 pub const FEED_TEST_COLUMNS: u64 = 32
+/// How many elements of its title one mapping may hide.
+pub const MAX_FEED_ELEMENTS: u64 = 64
 
 /// One file or one HTTPS address, and how to read it.
 @derive(Eq, Show, std.Json)
@@ -92,6 +94,19 @@ pub struct FeedDeskBindField {
     @std.Json(omit_empty: true) pub rule: Option<FeedRule> = .None
 }
 
+/// Hides an element of the title by one cell of the row. The data feed file has the same words. The cell is off when it is
+/// empty, `false`, 0, an empty list or `off_word`; a column that the source does not have is empty.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct FeedElementRule {
+    pub element: u64
+    pub column: str
+    /// `off` or `on`.
+    pub hide_when: str = "off"
+    /// Such as `no`. Letter case and spaces around it do not count.
+    @std.Json(omit_empty: true) pub off_word: Option<str> = .None
+}
+
 /// Maps one row of a source to the fields of one title.
 @derive(Eq, Show, std.Json)
 pub struct FeedDeskBind {
@@ -105,6 +120,8 @@ pub struct FeedDeskBind {
     @std.Json(omit_empty: true) pub key: Option<str> = .None
     /// Whether the title is emptied when the row is gone. It keeps it otherwise.
     pub clear_when_missing: bool = false
+    /// Elements that the row hides or shows.
+    @std.Json(omit_empty: true) pub elements: Vec<FeedElementRule> = []
 }
 
 /// What may be added, and what has been. Names only.
@@ -199,6 +216,10 @@ pub fn FeedDeskBind.validate(b: FeedDeskBind) fails { WireError } {
     for f in b.fields {
         if f.fallback is .Some(text) && text.len() > MAX_FEED_KEY_BYTES { fail bad_feed("fallback") }
         if f.rule is .Some(rule) && !feed_rule_short(rule) { fail bad_feed("rule") }
+    }
+    if b.elements.len() > MAX_FEED_ELEMENTS { fail bad_feed("elements") }
+    for e in b.elements {
+        if e.element == 0 || !feed_desk_text(e.column, MAX_FEED_COLUMN_BYTES) || !(e.hide_when is "off" | "on") || !feed_optional(e.off_word, MAX_FEED_VALUE_BYTES) { fail bad_feed("elements") }
     }
     if b.key_column.is_some() != b.key.is_some() || b.row.is_some() == b.key.is_some() { fail bad_feed("row") }
     if b.row is .Some(n) && n > MAX_FEED_ROW { fail bad_feed("row") }

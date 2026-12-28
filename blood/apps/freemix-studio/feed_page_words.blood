@@ -306,15 +306,32 @@ priv fn feed_page_preview_head(s: FeedPageState, d: FeedPageData) -> freemix.ui.
     freemix.ui.guide_text(en, es)
 }
 
-/// Up to `room` lines, fields with a problem first.
+/// What the row does to an element of the title.
+priv fn feed_page_element(e: freemix.protocol.FeedDeskElement) -> freemix.ui.GuideText {
+    let name = if e.name.is_empty() { "${e.element}" } else { feed_page_plain(e.name) }
+    let hides = e.hides ?? e.hidden
+    if hides && e.hidden { return freemix.ui.guide_text("${name}: stays hidden", "${name}: sigue oculto") }
+    if hides { return freemix.ui.guide_text("${name}: will be hidden", "${name}: se ocultará") }
+    if e.hidden { return freemix.ui.guide_text("${name}: will be shown again", "${name}: volverá a verse") }
+    freemix.ui.guide_text("${name}: stays shown", "${name}: sigue visible")
+}
+
+/// Up to `room` lines, fields with a problem first and elements last.
 priv fn feed_page_preview_lines(s: FeedPageState, d: FeedPageData, room: u64) -> Vec<freemix.ui.GuideText> {
     let out: Vec<freemix.ui.GuideText> = []
     let .Some(p) = feed_page_preview(s, d) else { return out }
     if room == 0 || p.row.is_none() { return out }
     let total = p.fields.len() + p.more_fields.to_u64()
-    let shown = if total > room { std.num.min(room - 1, p.fields.len()) } else { p.fields.len() }
+    // Elements have half the lines at most.
+    let below = std.num.min(p.elements.len(), room / 2)
+    let top = room - below
+    let shown = if total > top { std.num.min(top - 1, p.fields.len()) } else { p.fields.len() }
     for trouble in [true, false] { for f in p.fields { if (f.status != "mapped") == trouble && out.len() < shown { out.push(feed_page_field(f)) } } }
     if total > shown { out.push(freemix.ui.guide_count(total - shown, "and {n} more field", "and {n} more fields", "y {n} campo más", "y {n} campos más")) }
+    let said = if p.elements.len() > room - out.len() { std.num.max(room - out.len(), 1) - 1 } else { p.elements.len() }
+    for i in 0..said { out.push(feed_page_element(p.elements[i])) }
+    let rest = p.elements.len() - said
+    if rest > 0 && out.len() < room { out.push(freemix.ui.guide_count(rest, "and {n} more element", "and {n} more elements", "y {n} elemento más", "y {n} elementos más")) }
     out
 }
 

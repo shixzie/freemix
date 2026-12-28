@@ -410,6 +410,22 @@ title may have a `rule` that changes the value on its way, and a `fallback`:
   the daemon. A mapping that an agent added is removed and added again with the new offset, without a restart.
 - An agent gives the same words to `data.map` (see Agents below), without a change of the file.
 
+A title of the file may also have `elements`. Each hides one element of the design by one cell of the row:
+
+```json
+"elements": [{"element": 4, "column": "live"},
+             {"element": 5, "column": "status", "hide_when": "on", "off_word": "no"}]
+```
+
+- A cell is off when it is empty, `false`, 0, an empty list, or `off_word`. A column that the source does not have is
+  empty. `hide_when` `off` (the default) hides the element while the cell is off, `on` while it is not.
+- `element` is the number in the design. If the title does not have it when the daemon starts, the mapping ends
+  (`detached`). If a design edit removes it later, the title refuses the next row and the mapping is on hold.
+- The design does not change: an element that a feed hides still works as a mask, and Studio's Templates page and
+  `designs.elements` name the mapping that hides it. An operator cannot show it there; it is no undo step either.
+- Holding the mapping, a source that fails and a restart keep the last state. Without the rule, the mapping or the
+  data feed file the daemon shows the element again.
+
 ## Live visuals
 
 The [live visuals guide](LIVE-VISUALS.md) covers beat launches, the

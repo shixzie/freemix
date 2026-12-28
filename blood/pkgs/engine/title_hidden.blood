@@ -1,0 +1,87 @@
+namespace freemix.engine
+
+// Elements of a title that a data feed hides. The design is not changed, so
+// this is no undo step and no edit of an operator, like the fields of a feed.
+
+/// What a data feed does to elements of its title. One that neither list names
+/// stays as it is.
+@derive(Eq, Show)
+pub struct FeedHidden {
+    pub hide: Vec<u64> = []
+    pub show: Vec<u64> = []
+    /// The mapping. Empty when the daemon only shows again what nothing drives
+    /// any more: that is no row of a feed.
+    pub by: str = ""
+}
+
+priv fn hidden_ids(live: [freemix.titles.ElementId]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in live { out.push(id.value) }
+    out
+}
+
+/// The elements hidden after `change`, in ascending order. It changes nothing.
+priv fn feed_hidden_after(show: ShowState, input: freemix.types.InputId, change: FeedHidden) -> Result<Vec<u64>, freemix.command.Rejection> {
+    let index = title_index_required(show, input)?
+    if show.input_by_id(input) is .Some(row) && row.locked { return .Err(reject_input_locked(input)) }
+    let scene = show.titles[index].runtime.scene.clone()
+    for list in [change.hide.clone(), change.show.clone()] {
+        for id in list {
+            if !(scene.elements.any { e => e.id.value == id }) { return .Err(reject_invalid("hidden", "unknown_element", "the title has no element ${id}")) }
+        }
+    }
+    let out = hidden_ids(scene.hidden).filter { id => !change.show.contains(id) && !change.hide.contains(id) }
+    for id in change.hide { if !out.contains(id) { out.push(id) } }
+    out.sort()
+    if out.len() > freemix.model.MAX_TITLE_HIDDEN { return .Err(reject_invalid("hidden", "too_many_elements", "a feed would hide too many elements")) }
+    if !out.is_empty() && change.by.len() > freemix.model.MAX_TITLE_HIDDEN_BY_BYTES { return .Err(reject_invalid("hidden", "bad_mapping", "the name of the mapping is too long")) }
+    .Ok(out)
+}
+
+/// Hides `next` in the live title and in the project. `written`: the fields of
+/// the same row were just written, which made a new revision. Frames drawn
+/// before are told apart by that number, so without fields it moves on here.
+priv fn put_title_hidden(mut show: ShowState, input: freemix.types.InputId, next: Vec<u64>, by: str, written: bool, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    let index = title_index_required(show, input)?
+    let row = require_input_index(show, input)?
+    let changed = hidden_ids(show.titles[index].runtime.scene.hidden) != next
+    if changed {
+        show.titles[index].runtime.scene.hidden = next.map { id => freemix.titles.ElementId.new(id) }
+        if !written {
+            let last = show.titles[index].runtime.revision()
+            if last == freemix.titles.U64_MAX { return .Err(reject_invalid("hidden", "revision_exhausted", "the title cannot change any more")) }
+            show.titles[index].runtime.scene.fields.revision = last + 1
+            events.push(.TitleFieldsUpdated { input, revision: last + 1 })
+        }
+    }
+    let .Some(.Title { title: saved }) = show.inputs[row].saved_kind.clone() else { return .Ok(()) }
+    saved.field_revision = show.titles[index].runtime.revision()
+    saved.hidden = next.clone()
+    if next.is_empty() { saved.hidden_by = .None } else if !by.is_empty() { saved.hidden_by = .Some(by.clone()) }
+    show.inputs[row].saved_kind = .Some(.Title { title: saved })
+    .Ok(())
+}
+
+/// Hides in a freshly loaded title what the project says a feed hid. False,
+/// and nothing changed, when an element is not in the design.
+pub fn restore_title_hidden(mut scene: freemix.titles.TitleScene, saved: freemix.model.TitleInput) -> bool {
+    if (try freemix.model.validate_title_hidden(saved)).is_err() { return false }
+    for id in saved.hidden { if !(scene.elements.any { e => e.id.value == id }) { return false } }
+    scene.hidden = saved.hidden.map { id => freemix.titles.ElementId.new(id) }
+    true
+}
+
+/// What stays hidden under a new design: what was, as far as it still exists,
+/// and with `back` what undo brings back with its element.
+priv fn carried_hidden(before: freemix.titles.TitleScene, next: freemix.titles.TitleScene, back: [u64]) -> Vec<u64> {
+    let out = hidden_ids(before.hidden).filter { id => next.elements.any { e => e.id.value == id } }
+    for id in back {
+        let gone = !(before.elements.any { e => e.id.value == id })
+        if gone && !out.contains(id) && (next.elements.any { e => e.id.value == id }) { out.push(id) }
+    }
+    out.sort()
+    // More than a feed may hide can only come from the way back.
+    out.truncate(freemix.model.MAX_TITLE_HIDDEN)
+    out
+}

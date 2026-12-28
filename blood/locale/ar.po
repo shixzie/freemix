@@ -16473,6 +16473,26 @@ msgctxt "studio.f243901a503e"
 msgid "the value has the wrong type"
 msgstr "نوع القيمة غير صحيح"
 
+msgctxt "studio.21fd23cf2278"
+msgid "hidden by the data feed {mapping}"
+msgstr "مخفي بواسطة تدفّق البيانات {mapping}"
+
+msgctxt "studio.42f73741ec54"
+msgid "{name}: stays hidden"
+msgstr "{name}: يبقى مخفيًا"
+
+msgctxt "studio.35f315237bea"
+msgid "{name}: will be hidden"
+msgstr "{name}: سيُخفى"
+
+msgctxt "studio.547beefaef1d"
+msgid "{name}: will be shown again"
+msgstr "{name}: سيظهر من جديد"
+
+msgctxt "studio.72307b1e6c2a"
+msgid "{name}: stays shown"
+msgstr "{name}: يبقى ظاهرًا"
+
 msgctxt "studio.1c7b4392c961"
 msgid "its column is not in the source"
 msgstr "عموده غير موجود في المصدر"

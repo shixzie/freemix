@@ -1,0 +1,9 @@
+namespace freemix.routing
+
+test "data feeds: the console says what a row does to elements" {
+    let row = freemix.protocol.FeedDeskElement { element: 4, name: "Badge", status: "mapped", hides: .Some(true), hidden: false }
+    let p = freemix.protocol.FeedDeskPreview { mapping: "lower", asked: .None, ready: true, row: .Some(2), rows: 3, stale: false, writes: true, fields: [], more_fields: 0
+        elements: [row, freemix.protocol.FeedDeskElement { element: 5, name: "", status: "fallback", hides: .Some(false), hidden: true },
+            freemix.protocol.FeedDeskElement { element: 6, name: "", status: "missing", hidden: true }] }
+    assert feed_preview_text(p) == "preview lower row=2 rows=3\n    element 4 \"Badge\" mapped hide now shown\n    element 5 fallback show now hidden\n    element 6 missing unchanged now hidden\n"
+}

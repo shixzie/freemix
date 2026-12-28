@@ -165,6 +165,8 @@ priv struct ManifestTitle {
     key: Option<ManifestKey> = .None
     when_missing: str = "keep"
     partial: bool = false
+    /// Elements of the title that the row hides or shows.
+    elements: Vec<freemix.protocol.FeedElementRule> = []
 }
 
 @derive(std.Json)
@@ -202,7 +204,7 @@ pub enum FeedManifestError {
 pub enum FeedSourceProblem { Id, Origin, Format, Size, SecretName, SecretReused, SecretMissing, Cleartext, Credential, Folder, InsideProject, Pictures, Refused }
 
 @derive(Copy, Eq, Show)
-pub enum FeedTitleProblem { Id, Source, Input, Template, Fields, Kind, Fallback, Rule, Row, Missing, Withdrawn }
+pub enum FeedTitleProblem { Id, Source, Input, Template, Fields, Kind, Fallback, Rule, Elements, Row, Missing, Withdrawn }
 
 pub fn FeedManifestError.message(e: FeedManifestError) -> str {
     match e {
@@ -247,6 +249,7 @@ pub fn FeedManifestError.message(e: FeedManifestError) -> str {
                 .Kind => "a field must be text, number or color, or image when its source grants pictures"
                 .Fallback => "a fallback must match its field's kind, and when_missing fallback needs one for every field"
                 .Rule => "a field rule is not valid or does not fit its field's kind"
+                .Elements => "elements needs up to ${freemix.protocol.MAX_FEED_ELEMENTS} different element numbers, each with a column, hide_when off or on, and an off_word that is not empty"
                 .Row => "give either a row or a valid key"
                 .Missing => "when_missing must be keep, clear or fallback"
                 .Withdrawn => "for a social source when_missing must be clear or fallback, so that a withdrawn message leaves the title"
@@ -263,6 +266,37 @@ priv struct FeedLink {
     input: freemix.types.InputId
     template_uri: str
     fields: Vec<(freemix.titles.FieldId, freemix.titles.FieldType)>
+    elements: Vec<FeedElement> = []
+}
+
+/// An element that a mapping hides or shows. `empty`: whether a cell with nothing in it hides it.
+@derive(Copy, Eq, Show)
+priv struct FeedElement { id: u64, empty: bool }
+
+/// The name under which the provider answers for an element. Fields have plain numbers.
+priv fn feed_element_name(id: u64) -> str { "e${id}" }
+priv fn feed_element_id(name: str) -> Option<u64> {
+    if !name.starts_with("e") { return .None }
+    let id = std.num.parse_u64(name[1..name.len()].clone()) catch { _ => return .None }
+    .Some(id)
+}
+
+priv fn feed_elements(given: [freemix.protocol.FeedElementRule], mut bindings: Vec<freemix.data.TitleFieldBinding>) -> Option<Vec<FeedElement>> {
+    if given.len() > freemix.protocol.MAX_FEED_ELEMENTS { return .None }
+    let out: Vec<FeedElement> = []
+    for entry in given {
+        if entry.element == 0 || !feed_plain_text(entry.column, 256) || (out.any { e => e.id == entry.element }) { return .None }
+        if !(entry.hide_when is "off" | "on") { return .None }
+        let hide = freemix.data.TitleHideRule { off_word: entry.off_word.clone(), when_on: entry.hide_when == "on" }
+        let rule = freemix.data.TitleFieldRule { hide: .Some(hide) }
+        if (try rule.validate(.Text)).is_err() { return .None }
+        let binding = freemix.data.TitleFieldBinding.new(feed_element_name(entry.element), freemix.data.DataPath.root().field(entry.column), .Text)
+        binding.required = false
+        binding.rule = .Some(rule)
+        bindings.push(binding)
+        out.push(FeedElement { id: entry.element, empty: entry.hide_when == "off" })
+    }
+    .Some(out)
 }
 
 /// Where the image cells of one source may lead.
@@ -470,6 +504,7 @@ priv fn feed_link(title: ManifestTitle, row: u64, pictured: Vec<str>) -> FeedLin
         bindings.push(binding)
         fields.push((freemix.titles.FieldId.new(entry.field), expected))
     }
+    let .Some(elements) = feed_elements(title.elements, mut bindings) else { fail FeedManifestError.Title { row, problem: .Elements } }
     if (try freemix.data.TitleMapper.new(bindings, freemix.data.CoercionPolicy.default())).is_err() { fail bad_fields }
     let selection: freemix.data.ProviderSelection = match (title.row, title.key) {
         (.Some(index), .None) => .Row(index)
@@ -489,7 +524,7 @@ priv fn feed_link(title: ManifestTitle, row: u64, pictured: Vec<str>) -> FeedLin
         }
         input: freemix.types.InputId { value: title.input }
         template_uri: title.template.clone()
-        fields
+        fields, elements
     }
 }
 

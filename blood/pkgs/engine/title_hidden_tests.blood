@@ -1,0 +1,97 @@
+namespace freemix.engine
+
+priv fn thd_ids(ids: [u64]) -> Vec<freemix.titles.ElementId> { ids.to_vec().map { id => freemix.titles.ElementId.new(id) } }
+
+/// A row of the feed `by`: it types `name` in field 1 and hides or shows elements.
+priv fn thd_row(show: ShowState, name: str, hide: Vec<u64>, shown: Vec<u64> = [], by: str = "scores") -> EngineCommand {
+    let fields: Vec<freemix.titles.FieldUpdate> = []
+    if !name.is_empty() { fields.push(freemix.titles.FieldUpdate.new(tde_field(1), .Text(name.clone()))) }
+    .FeedTitleFields { input: input6(), expected_revision: tde_title(show).runtime.revision(), fields
+        hidden: .Some(FeedHidden { hide: hide.clone(), show: shown.clone(), by: by.clone() }) }
+}
+
+priv fn thd_hidden(show: ShowState) -> (Vec<u64>, Option<str>) {
+    let saved = tde_saved(show)
+    assert tde_title(show).runtime.scene.hidden == thd_ids(saved.hidden)
+    (saved.hidden.clone(), saved.hidden_by.clone())
+}
+
+test "feed hides elements: with its fields in one step that is no undo step, and the project keeps it" {
+    let made = ok(ShowState.demo(), amt_create()).show
+    let out = ok(made, thd_row(made, "Ana", [4, 1]))
+    let show = out.show.clone()
+    assert thd_hidden(show) == ([1, 4], .Some("scores")) && amt_text(show, 1) == "Ana" && amt_reopens(show)
+    // One new revision for the whole row, so a picture of before is not reused.
+    let revision = tde_title(show).runtime.revision()
+    assert revision == tde_title(made).runtime.revision() + 1 && tde_saved(show).fed_revision == .Some(revision)
+    assert out.events == [EngineEvent.TitleFieldsUpdated { input: input6(), revision }]
+    assert show.history.undo.len() == made.history.undo.len()
+    // The design stays as it is.
+    assert saved_title_design(show, input6()) == saved_title_design(made, input6())
+    // What the row does not name stays.
+    show = ok(show, thd_row(show, "Bo", [], [4])).show
+    assert thd_hidden(show) == ([1], .Some("scores"))
+    let read = std.json.decode<freemix.model.TitleInput>(std.json.encode(tde_saved(show)))?
+    assert read == tde_saved(show)
+    show = ok(show, thd_row(show, "Bo", [], [1])).show
+    assert thd_hidden(show) == ([], .None) && !std.json.encode(tde_saved(show)).contains("hidden")
+}
+
+test "feed hides elements: a row without fields moves the revision only when something changes" {
+    let show = ok(ShowState.demo(), amt_create()).show
+    let first = tde_title(show).runtime.revision()
+    show = ok(show, thd_row(show, "", [2])).show
+    assert thd_hidden(show).0 == [2] && tde_title(show).runtime.revision() == first + 1 && tde_saved(show).fed_revision == .Some(first + 1)
+    let same = ok(show, thd_row(show, "", [2]))
+    assert same.events.is_empty() && tde_title(same.show).runtime.revision() == first + 1
+}
+
+test "feed hides elements: the daemon shows them again without a mark of a feed" {
+    let show = ok(ShowState.demo(), amt_create()).show
+    show = ok(show, thd_row(show, "Ana", [1, 2])).show
+    let fed = tde_saved(show).fed_revision
+    // An operator's edit after the feed's row.
+    show = ok(show, amt_type(1, "Typed")).show
+    show = ok(show, thd_row(show, "", [], [1], "")).show
+    assert thd_hidden(show) == ([2], .Some("scores")) && tde_saved(show).fed_revision == fed
+    show = ok(show, thd_row(show, "", [], [2], "")).show
+    assert thd_hidden(show) == ([], .None) && tde_saved(show).fed_revision == fed && amt_text(show, 1) == "Typed"
+}
+
+test "feed hides elements: a row for an element the title does not have, or for a locked title, changes nothing" {
+    let show = ok(ShowState.demo(), amt_create()).show
+    assert ld_issue(show, thd_row(show, "Ana", [99])) == "invalid_command hidden unknown_element"
+    let held = ok(show, .SetEditLock { scope: .Input(input6()), locked: true }).show
+    assert ld_issue(held, thd_row(held, "Ana", [1])) == "conflict input input_locked"
+    assert ld_issue(held, thd_row(held, "", [1])) == "conflict input input_locked"
+    assert thd_hidden(held) == ([], .None) && amt_text(held, 1) != "Ana"
+}
+
+test "feed hides elements: a design edit keeps them and undo brings a removed one back as it was" {
+    let show = ok(ShowState.demo(), amt_create()).show
+    show = ok(show, thd_row(show, "Ana", [1, 4])).show
+    // The edit removes element 4.
+    let cut = ok(show, amt_put(amt_next()?)).show
+    assert thd_hidden(cut) == ([1], .Some("scores")) && amt_reopens(cut)
+    let back = ld_undo(cut)
+    assert thd_hidden(back) == ([1, 4], .Some("scores")) && amt_reopens(back)
+    assert thd_hidden(ld_redo(back)) == ([1], .Some("scores"))
+    // Element 1 was shown again in between: undo does not hide it.
+    let shown = ld_undo(ok(cut, thd_row(cut, "Ana", [], [1])).show)
+    assert thd_hidden(shown) == ([4], .Some("scores")) && amt_reopens(shown)
+}
+
+test "feed hides elements: a copy starts with everything shown, and a misfit does not open" {
+    let show = ok(ShowState.demo(), amt_create()).show
+    show = ok(show, thd_row(show, "Ana", [1])).show
+    let twin = ok(show, .Catalogue { edit: .Duplicate { source: input6(), input: input5(), name: .None } }).show
+    let .Some(row) = twin.input_by_id(input5()) else { assert false; return }
+    assert row.saved_kind is .Some(.Title { title }) && title.hidden.is_empty() && title.hidden_by.is_none() && title.fed_revision.is_none()
+    let i = twin.title_index(input5()) ?? 99
+    assert i < twin.titles.len() && twin.titles[i].runtime.scene.hidden.is_empty() && thd_hidden(twin).0 == [1]
+    let .Some(design) = saved_title_design(show, input6()) else { assert false; return }
+    let saved = tde_saved(show)
+    assert open_designed_title(input6(), 6, design, saved) is .Some(opened) && opened.runtime.scene.hidden == thd_ids([1])
+    saved.hidden = [99]
+    assert open_designed_title(input6(), 6, design, saved).is_none()
+}

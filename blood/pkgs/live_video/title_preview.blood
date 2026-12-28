@@ -354,7 +354,7 @@ priv fn title_preview_work(scene: freemix.titles.TitleScene, time_ms: u64) -> u6
     let images: u64 = 0
     for i in 0..scene.elements.len() {
         let element = scene.elements[i]
-        if !element.visible { continue }
+        if !scene.draws(element) { continue }
         let pose = freemix.titles.sample_pose(scene.animation, element.id, i, time_ms, .Hold)
         let scale = std.f64.clamp(pose.scale, 0.0, 1_000_000.0)
         if scale <= 0.0 { continue }

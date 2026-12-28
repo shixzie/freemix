@@ -493,6 +493,7 @@ pub fn TitleMapper.new(raw_bindings: Vec<TitleFieldBinding>, policy: CoercionPol
 }
 
 priv fn map_title_binding(binding: TitleFieldBinding, row: DataValue, policy: CoercionPolicy) -> (Option<TitleFieldValue>, TitleFieldStatus) {
+    if binding.rule is .Some(rule) && rule.hide is .Some(hide) { return hide_answer(hide, binding.source, row) }
     let chain_has_fallback = has_fallback(binding.transforms.clone())
     let extracted: DataValue = try {
         DataPath.extract(binding.source.clone(), row.clone())?

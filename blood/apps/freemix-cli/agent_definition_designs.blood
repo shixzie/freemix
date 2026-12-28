@@ -82,6 +82,8 @@ priv struct AdElement {
     style: AdStyle
     content: AdContent
     masks: Option<Vec<AdMask>> = .None
+    /// The data mapping that hides the element now. It is no part of the design, so a definition may hold it and it is not read.
+    hidden_by: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -140,7 +142,7 @@ priv struct AdDesignPage {
     rows: Vec<std.json.Value>
 }
 
-priv const AD_ELEMENT: str = "Whole element as designs.elements returns it: {element: ID, name, x, y, width, height, z, visible, opacity 0-255, colorField?: ID, style: {family, weight: light|regular|medium|bold|black, size, color, spacing, lineHeight, horizontal and vertical: start|center|end, background?, outline?: {color, width}, shadow?: {color, x, y}, fitMin, widthPermille, maxLines, ellipsis}, content}. content is {kind: text, field}, {kind: image, field, fit: stretch|contain|cover|none, placeholder}, {kind: shape, shape: rectangle|ellipse, fill, stroke, strokeWidth, radius}, {kind: clock, clock?: name, down, startMs, atMs, format: minutes_seconds|minutes_seconds_tenths|minutes_seconds_compact} {kind: ticker, field, right, speed, gap, atMs} or {kind: drawing, svg: a still SVG document of at most 32 KiB}. masks?: up to 4 of ${AD_MASK} Mask boxes are measured from the element. Colors are {red, green, blue, alpha}; startMs and atMs are decimal strings."
+priv const AD_ELEMENT: str = "Whole element as designs.elements returns it: {element: ID, name, x, y, width, height, z, visible, opacity 0-255, colorField?: ID, style: {family, weight: light|regular|medium|bold|black, size, color, spacing, lineHeight, horizontal and vertical: start|center|end, background?, outline?: {color, width}, shadow?: {color, x, y}, fitMin, widthPermille, maxLines, ellipsis}, content}. content is {kind: text, field}, {kind: image, field, fit: stretch|contain|cover|none, placeholder}, {kind: shape, shape: rectangle|ellipse, fill, stroke, strokeWidth, radius}, {kind: clock, clock?: name, down, startMs, atMs, format: minutes_seconds|minutes_seconds_tenths|minutes_seconds_compact} {kind: ticker, field, right, speed, gap, atMs} or {kind: drawing, svg: a still SVG document of at most 32 KiB}. masks?: up to 4 of ${AD_MASK} Mask boxes are measured from the element. Colors are {red, green, blue, alpha}; startMs and atMs are decimal strings. hiddenBy, the data mapping that hides an element now, is ignored."
 
 priv const AD_SIDE: i64 = 32_768
 
@@ -559,8 +561,12 @@ priv fn ad_design_data(asked: freemix.protocol.TitleDesignQuery, m: freemix.prot
                 groups: overview.groups,
             })?
         },
-        (.Elements, .Elements { offset, rows: found }) => {
-            for e in found { rows.push(ad_lean(agent_value(ad_element(e))?)) }
+        (.Elements, .Elements { offset, rows: found, hidden, hidden_by }) => {
+            for e in found {
+                let row = ad_element(e)
+                if hidden.contains(e.id) { row.hidden_by = hidden_by.clone() }
+                rows.push(ad_lean(agent_value(row)?))
+            }
             ad_design_page(asked, "elements", offset, rows)?
         },
         (.Fields, .Fields { offset, rows: found }) => {

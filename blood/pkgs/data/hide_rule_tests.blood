@@ -1,0 +1,46 @@
+namespace freemix.data
+
+priv fn hr_word(hide: TitleHideRule, cell: DataValue) -> str fails { TitleMapperError } {
+    let (value, status) = fr_map(TitleFieldRule { hide: .Some(hide) }, .Text, cell, .None)?
+    if status != .Mapped { return "not mapped" }
+    if value is .Some(.Text(word)) { word.clone() } else { "" }
+}
+
+test "data feeds: a cell that is off hides, or shows with the opposite rule" {
+    let off: Vec<DataValue> = [.Null, .Bool(false), .Integer(0), .Float(0.0), .Decimal(DataDecimal { coefficient: 0, scale: 2 }), .List([]), .Object(Map.new()),
+        .String(""), .String("  "), .String("false"), .String(" FALSE "), .String("0"), .String("0.00"), .String("-0")]
+    let on: Vec<DataValue> = [.Bool(true), .Integer(-1), .Float(0.5), .Decimal(DataDecimal { coefficient: 1, scale: 2 }), .List([.Null]),
+        .String("no"), .String("0 min"), .String("true"), .String("Ana")]
+    for cell in off { assert hr_word(TitleHideRule {}, cell)? == TITLE_HIDE && hr_word(TitleHideRule { when_on: true }, cell)? == TITLE_SHOW }
+    for cell in on { assert hr_word(TitleHideRule {}, cell)? == TITLE_SHOW && hr_word(TitleHideRule { when_on: true }, cell)? == TITLE_HIDE }
+}
+
+test "data feeds: the word given counts as off, in any case and with spaces around it" {
+    let rule = TitleHideRule { off_word: .Some("No") }
+    for cell in ["no", " NO ", "No", "", "0"] { assert hr_word(rule, .String(cell.clone()))? == TITLE_HIDE }
+    for cell in ["not", "yes", "n"] { assert hr_word(rule, .String(cell.clone()))? == TITLE_SHOW }
+    assert hr_word(TitleHideRule { off_word: .Some("7") }, .Integer(7))? == TITLE_HIDE
+}
+
+test "data feeds: a column that is not there is off, and the row is written all the same" {
+    let hidden = TitleFieldBinding.new("e4", DataPath.root().field("live"), .Text).with_rule(TitleFieldRule { hide: .Some(TitleHideRule {}) })
+    hidden.required = false
+    let row: Map<str, DataValue> = Map.new()
+    row.insert("name", .String("Ana"))
+    let report = TitleMapper.new([TitleFieldBinding.new("1", DataPath.root().field("name"), .Text), hidden], CoercionPolicy.default())?.map_row(.Object(row))
+    assert report.values.get_cloned_str("e4") == .Some(.Text("hide")) && report.values.get_cloned_str("1") == .Some(.Text("Ana"))
+    for f in report.fields { assert f.status == (if f.field == "e4" { TitleFieldStatus.Fallback } else { TitleFieldStatus.Mapped }) }
+}
+
+test "data feeds: a hiding rule takes no other step and no empty word" {
+    let hide: Option<TitleHideRule> = .Some(TitleHideRule {})
+    TitleFieldRule { hide }.validate(.Text)?
+    let long = std.text.repeat("x", TITLE_RULE_MAX_AFFIX_BYTES + 1)
+    let bad: Vec<(TitleFieldRule, TitleFieldKind, TitleRuleProblem)> = [
+        (TitleFieldRule { hide }, .Number, .WrongKind), (TitleFieldRule { hide, trim: true }, .Text, .Hide),
+        (TitleFieldRule { hide, number: .Some(TitleNumberScale {}) }, .Text, .Hide),
+        (TitleFieldRule { hide: .Some(TitleHideRule { off_word: .Some(" ") }) }, .Text, .Hide),
+        (TitleFieldRule { hide: .Some(TitleHideRule { off_word: .Some("a\nb") }) }, .Text, .Hide),
+        (TitleFieldRule { hide: .Some(TitleHideRule { off_word: .Some(long) }) }, .Text, .Hide)]
+    for (rule, kind, why) in bad { assert (try rule.validate(kind)) == .Err(why) }
+}

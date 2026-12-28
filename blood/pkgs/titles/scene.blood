@@ -228,7 +228,12 @@ pub struct TitleScene {
     pub fields: TitleFieldSet
     pub elements: Vec<Element>
     pub animation: TitleAnimation
+    /// Elements that a data feed takes off the picture. They still serve as masks.
+    @std.Json(omit_empty: true) pub hidden: Vec<ElementId> = []
 }
+
+/// Whether the element is drawn: its design shows it, and no data feed hides it.
+pub fn TitleScene.draws(s: TitleScene, element: Element) -> bool { element.visible && !s.hidden.contains(element.id) }
 
 pub fn TitleTemplate.instantiate(t: TitleTemplate, id: TitleId) -> TitleScene fails { InstantiateError } {
     let errors = validate_template_structure(t)
