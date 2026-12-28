@@ -39,6 +39,12 @@ def size(path):
     return int(re.findall(r"total_size=(\d+)", r.stdout)[-1])
 
 
+def even(path):
+    """srt-live-transmit keeps a last message that is not full, so empty packets fill it."""
+    n = os.path.getsize(path) // PACKET
+    with open(path, "ab") as f: f.write((b"\x47\x1f\xff\x10" + b"\xff" * (PACKET - 4)) * (-n % TOGETHER))
+
+
 def send(show, wire, path, looks):
     """At the stream's own speed, 7 packets to an SRT message, through a pipe that loses none. Every quarter of a second one look at the input."""
     all_, start, first, at, seen = packets(path), time.monotonic(), None, 0.0, 0.0
@@ -62,16 +68,17 @@ def round_(show, name, path):
     ss.relays.append(relay)
     show.until("the relay", lambda m: ss.listens(show.call))
     # The daemon calls again 0.2 s after a call in vain, and one of those takes 3 s at most. It is there before the first packet.
-    show.hold(5); before, looks = facts(show), []
+    show.hold(5); before, looks, begun = facts(show), [], time.monotonic()
     send(show, relay.stdin.fileno(), path, looks); show.hold(2); looks.append((time.monotonic(), facts(show)))
     moved = [t for (t, a), (_, b) in zip(looks[1:], looks) if a["pictures"] > b["pictures"]]
-    # From the first pictures to the end of sending.
-    still = max((b - a for a, b in zip(moved, moved[1:] + [looks[-2][0]])), default=SECONDS)
-    # SRT notices that the sender is gone after about 5 s. FFmpeg then ends and tells its last count.
-    had = facts(show)["retries"]; relay.kill(); relay.wait(); show.until("the end of the connection", lambda m: facts(show)["retries"] > had); show.hold(0.5); after = facts(show)
+    # From the first pictures to the end of sending; when, counted from its beginning.
+    still, when = max(((b - a, a - begun) for a, b in zip(moved, moved[1:] + [looks[-2][0]])), default=(SECONDS, 0))
+    # The sender ends in order, so that nothing is under way: one that is killed takes its last pictures along.
+    had = facts(show)["retries"]; relay.stdin.close(); time.sleep(0.5); relay.send_signal(signal.SIGINT)
+    show.until("the end of the connection", lambda m: facts(show)["retries"] > had); show.hold(0.5); after = facts(show); relay.kill(); relay.wait()
     got, sent, lost = after["media_bytes"] - before["media_bytes"], size(path), looks[-1][1]["retries"] - before["retries"]
-    print("info %s: %d pictures, longest standstill %.1f s, %d connections lost, %d of %d bytes, %d packets reported damaged" % (
-        name, after["pictures"] - before["pictures"], still, lost, got, sent, after["damaged"] - before["damaged"]), flush=True)
+    print("info %s: %d pictures, longest standstill %.1f s (%.1f s after the beginning), %d connections lost, %d of %d bytes, %d packets reported damaged" % (
+        name, after["pictures"] - before["pictures"], still, when, lost, got, sent, after["damaged"] - before["damaged"]), flush=True)
     rr.check("%s: the pictures never stand still for %.0f s" % (name, STILL), still < STILL, "%.1f s" % still)
     rr.check("%s: the first connection lasts" % name, lost == 0, "%d lost" % lost)
     return got, sent
@@ -81,7 +88,7 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     try:
         print("info %s" % subprocess.run(["ffmpeg", "-version"], stdout=subprocess.PIPE, text=True).stdout.split(" Copyright")[0], flush=True)
-        whole, holed = rr.WORK + "/whole.ts", rr.WORK + "/holed.ts"; make(whole, holed)
+        whole, holed = rr.WORK + "/whole.ts", rr.WORK + "/holed.ts"; make(whole, holed); even(whole); even(holed)
         show = ss.Show()
         got, sent = round_(show, "whole", whole)
         rr.check("whole: the input counted every byte of the pictures and no more", got == sent, "%d of %d" % (got, sent))
