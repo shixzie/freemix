@@ -64,3 +64,22 @@ test "removal in use: undo keeps a library grade whose use its history has forgo
         assert at.grading == want && riu_reopened(project, at)?.grading == want
     }
 }
+
+test "removal in use: a script that a loaded cue names stays until the cue is gone" {
+    let project = aat_project()?
+    project.scripts = [freemix.model.Script { id: 1, name: "Opening", source: "wait 5\ncut 3\n" },
+        freemix.model.Script { id: 2, name: "Spare", source: "wait 5\n" }]
+    project.cue_lists = [freemix.model.CueList { id: 1, name: "Main", cues: [cw_cue(1, [.Script { script: 1 }]), cw_cue(2, [.Cut])] }]
+    let show = freemix.engine.from_project(project)?
+    assert riu_issue(show, .RemoveScript { script: 1 }) == "cue_reference"
+    let _ = riu_reopened(project, riu_do(show, .RemoveScript { script: 2 }))?
+    let free = riu_do(show, .EditCues { edit: freemix.engine.CueListEdit { change: .RemoveCue { list: 1, cue: 1 } } })
+    let at = riu_do(free, .RemoveScript { script: 1 })
+    assert riu_reopened(project, at)?.scripts.len() == 1
+    // Undo brings the script back before the cue that names it.
+    for scripts in [2u64, 2] {
+        at = riu_do(at, .Undo { expected_edit: .None })
+        assert riu_reopened(project, at)?.scripts.len() == scripts
+    }
+    assert riu_issue(at, .RemoveScript { script: 1 }) == "cue_reference"
+}

@@ -641,6 +641,17 @@ priv fn cue_naming_stream(show: ShowState, id: u64) -> Option<u64> {
     .None
 }
 
+/// Only a loaded list can name one: no edit adds a script step to a cue.
+priv fn cue_naming_script(show: ShowState, id: u64) -> Option<u64> {
+    for row in show.cues {
+        let .Some(saved) = row.saved.clone() else { continue }
+        for cue in saved.cues {
+            for action in cue.actions { if action is .Script { script } && script == id { return .Some(row.list) } }
+        }
+    }
+    .None
+}
+
 priv fn cue_fresh_row(row: ShowCueList, rate: freemix.types.FrameRate) -> ShowCueList {
     let .Some(saved) = row.saved.clone() else { return row.clone() }
     let disabled: Vec<u64> = if row.held is .Some(held) { held.disabled.clone() } else { [] }

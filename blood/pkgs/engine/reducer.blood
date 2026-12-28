@@ -1649,6 +1649,9 @@ fn apply_command_body(
         }
         .RemoveScript { script } => {
             check_script_idle(show, script)?
+            if cue_naming_script(show, script) is .Some(list) {
+                return .Err(reject_conflict("script", "cue_reference", "script is used by cue list ${list}"))
+            }
             match show.script_index(script) {
                 .Some(i) => {
                     let _ = show.scripts.try_remove(i)
