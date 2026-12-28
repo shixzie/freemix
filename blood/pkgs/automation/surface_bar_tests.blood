@@ -375,7 +375,7 @@ test "surface t-bar: a pull that waited goes on air only with the Preview it was
         r.desk.saw(r.view)
         let what = "Preview ${row.0} after ${row.1} frames"
         std.r#test.assert_eq(what, sb_frame(mut r, false), row.2)
-        std.r#test.assert_eq(what, r.desk.stats().dropped, if row.2.is_empty() { 1u64 } else { 0u64 })
+        std.r#test.assert_eq(what, r.desk.stats().dropped_pulls, if row.2.is_empty() { 1u64 } else { 0u64 })
         std.r#test.assert_eq(what, r.takes, if row.2.is_empty() { 0u64 } else { 1u64 })
         // At rest nothing more comes of it, and the next pull is a new one.
         assert sb_rest(mut r).is_empty() && sb_held(r).is_none()
@@ -385,7 +385,7 @@ test "surface t-bar: a pull that waited goes on air only with the Preview it was
     let r = sb_rig(SB_FILE)?
     assert sb_to(mut r, 0).is_empty()
     sb_hear(mut r, [0xB0u8, 7, 60])
-    assert sb_frame(mut r, true).is_empty() && r.desk.stats().dropped == 1
+    assert sb_frame(mut r, true).is_empty() && r.desk.stats().dropped_pulls == 1
     assert sb_to(mut r, 100).is_empty() && sb_to(mut r, 127).is_empty() && sb_held(r).is_none()
     assert sb_to(mut r, 60) == "start fade, move 5280"
 }
@@ -396,7 +396,7 @@ test "surface t-bar: a fader that moved while the show waited does not take what
     sb_hear(mut r, [0xB0u8, 7, 127])
     r.view.bars[0].held = .Some(SurfaceHeldBar { run: "slide from 1", position: 5_000 })
     r.desk.saw(r.view)
-    assert sb_frame(mut r, false).is_empty() && sb_held(r) == .Some(5_000) && r.desk.stats().dropped == 1
+    assert sb_frame(mut r, false).is_empty() && sb_held(r) == .Some(5_000) && r.desk.stats().dropped == 1 && r.desk.stats().dropped_pulls == 0
     // Now it can be seen, and is met like any other.
     assert sb_to(mut r, 100).is_empty() && sb_to(mut r, 63) == "move 5040"
 }
@@ -461,7 +461,7 @@ test "surface t-bar: an old pull does not become a new one when the fader is mov
     for _ in 0..150 { sb_hear(mut r, none) }
     sb_hear(mut r, [0xB0u8, 7, 120])
     std.r#test.assert_eq("after five seconds", sb_frame(mut r, false), "")
-    assert sb_held(r).is_none() && r.takes == 0 && r.desk.stats().dropped == 1
+    assert sb_held(r).is_none() && r.takes == 0 && r.desk.stats().dropped_pulls == 1
 
     // Somebody else's Preview lands, and the show still waits for another command.
     let r = sb_rig(SB_FILE)?
@@ -472,7 +472,7 @@ test "surface t-bar: an old pull does not become a new one when the fader is mov
     sb_hear(mut r, none)
     sb_hear(mut r, [0xB0u8, 7, 120])
     std.r#test.assert_eq("with another Preview", sb_frame(mut r, false), "")
-    assert sb_held(r).is_none() && r.takes == 0 && r.desk.stats().dropped == 1
+    assert sb_held(r).is_none() && r.takes == 0 && r.desk.stats().dropped_pulls == 1
     // From an end it is a new pull, with the picture that can be seen now.
     assert sb_to(mut r, 127).is_empty() && sb_to(mut r, 120) == "start fade, move 480"
 }

@@ -93,6 +93,8 @@ priv struct RoomState {
     free: Option<u64>
     cues: Vec<RoomCueList>
     cameras: Vec<RoomCamera>
+    /// Beside `view.bars`: the hands on them.
+    hands: Vec<RoomHand> = []
     /// The statistics page's lines, "en|es|en|es": the name, then the rest.
     stats: Vec<str>
     /// The project's guides in words. The page asks for the layer again when they change.
@@ -114,6 +116,11 @@ priv struct RoomCueList {
     fault: bool
 }
 
+/// A T-bar that is held. `by` moved it last: "surface", "page", "agent", "person", "vmix", "osc" or "automation". `began`
+/// is a number of this T-bar only and `moved` one of its last movement only; the page sends back what it saw.
+@derive(Eq, Show, std.Json)
+priv struct RoomHand { mix: u64, by: str, began: u64, moved: u64, at: u64 }
+
 /// The parts of the daemon's crew report that the page shows.
 @derive(Eq, Show, std.Json)
 priv struct RoomCamera {
@@ -128,7 +135,7 @@ priv struct RoomCamera {
 }
 
 @derive(std.Json)
-priv struct RoomCrew { cameras: Vec<RoomCamera> = [], rows: Vec<freemix.protocol.StatisticsRow> = [], picture: Option<freemix.protocol.PictureFitRow> = .None, refused: str = "" }
+priv struct RoomCrew { cameras: Vec<RoomCamera> = [], bars: Vec<RoomHand> = [], rows: Vec<freemix.protocol.StatisticsRow> = [], picture: Option<freemix.protocol.PictureFitRow> = .None, refused: str = "" }
 
 priv struct RoomCrewKept { role: str, made_ms: u64, cameras: Vec<RoomCamera>, stats: Vec<str> }
 
@@ -151,6 +158,8 @@ priv struct RoomDesk {
     free: Option<u64> = .None
     outs_ms: Option<u64> = .None
     crew: Vec<RoomCrewKept> = []
+    /// The last position of each sign-in that was sent. Its page can send it once more if the answer was lost.
+    moves: Vec<(str, str)> = []
     presses: Vec<RoomPressed> = []
 }
 
@@ -380,6 +389,14 @@ priv fn room_crew(room: std.sync.Mutex<RoomDesk>, role: str, token: str, now: u6
     (cameras, stats)
 }
 
+/// The T-bars that are held, without reading the show. None if there is no answer.
+priv fn room_bars(token: str) -> Option<Vec<RoomHand>> needs { http.App } {
+    let res = http.call(.Get, "${ROOM_DESK_ADDRESS}?bars=1", "Authorization: Bearer ${token}\r\n")
+    if res.status != 200 { return .None }
+    let .Ok(crew) = (try std.json.decode<RoomCrew>(std.bytes.to_str(res.body.as_bytes()) ?? "")) else { return .None }
+    .Some(crew.bars.clone())
+}
+
 /// `fresh` never answers from what another page was told.
 priv fn room_state(room: std.sync.Mutex<RoomDesk>, caller: freemix.ingress.CallerContext, token: str, fresh: bool, aux: u64) -> Option<RoomState>
     needs { http.App, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock } {
@@ -414,6 +431,7 @@ priv fn room_state(room: std.sync.Mutex<RoomDesk>, caller: freemix.ingress.Calle
     let (cameras, stats) = room_crew(room, role, token, now)
     let state = RoomState { at: now, shape: "", view: freemix.webui.room_view(model, snapshot, lit, cued), sound: room_sound(caller, token, aux), outs, free, cues: room_cues(caller), cameras, stats, guides: snapshot.project_guides.line() }
     state.shape = room_shape(state, role)
+    if !state.view.bars.is_empty() { state.hands = room_bars(token) ?? [] }
     room.with { mut desk =>
         desk.kept.retain { k => (k.role != role || k.aux != aux) && room_within(now, k.made_ms, ROOM_OUTPUT_MS) }
         desk.kept.push(RoomKept { role: role.clone(), aux, made_ms: now, state: state.clone() })
@@ -437,6 +455,8 @@ priv struct RoomReply {
     /// The level of a moved fader.
     db: str = ""
     state: Option<RoomState> = .None
+    /// Instead of the state, after a movement of a T-bar: where all of them are now.
+    hands: Vec<RoomHand> = []
 }
 
 priv fn room_json(status: u16, reply: RoomReply) -> http.Response {
@@ -539,10 +559,60 @@ priv fn room_moved() -> RoomReply {
         "La vista previa cambió mientras esta pulsación esperaba al disco del proyecto. No salió nada al aire. Mira y pulsa de nuevo.")
 }
 
-priv fn room_answered(said: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>, level: str) -> RoomReply {
+priv fn room_other_bar() -> RoomReply {
+    room_no("Another T-bar is held there now, and Program shows its mix. Nothing changed. Look and press again.",
+        "Ahora hay otra palanca en curso ahí, y Programa muestra su mezcla. No cambió nada. Mira y pulsa de nuevo.")
+}
+
+priv fn room_let_go() -> RoomReply {
+    room_no("The slider let go: somebody else moved the T-bar. Take hold of it again to go on from there.",
+        "El control se soltó: alguien más movió la palanca. Vuelve a tomarlo para seguir desde ahí.")
+}
+
+priv fn room_figure(form: str, name: str) -> Option<u64> { try std.num.parse_u64(field(form, name)) }
+
+/// An order to a T-bar that is held, or why not. A movement is good only for the place where its page put the T-bar or saw
+/// it last, so of two hands one lets go, and an old one moves nothing. An end is good for its own T-bar, wherever it is:
+/// a T-bar that a fader keeps moving can be ended too. None: the page did not make this.
+priv fn room_bar(op: str, form: str, role: freemix.protocol.Role, hands: Option<Vec<RoomHand>>, again: bool) -> Option<Result<freemix.protocol.CommandPayload, RoomReply>> {
+    let slot = room_figure(form, "slot")?
+    if slot == 0 || slot > 255 { return .None }
+    let number = freemix.protocol.WireMixNumber { number: slot.to_u8() }
+    let began = room_figure(form, "began")?
+    let moved = room_figure(form, "moved") ?? 0
+    let operation: freemix.protocol.BankCommand = match op {
+        "bar-commit" => .SecondaryMixCommitTBar { number },
+        "bar-cancel" => .SecondaryMixCancelTBar { number },
+        "bar-move" => {
+            let at = room_figure(form, "at")?
+            if at > 10_000 || moved == 0 { return .None }
+            .SecondaryMixSetTBarPosition { number, position: freemix.protocol.ManualTransitionPosition { basis_points: at.to_u16() } }
+        }
+        _ => return .None,
+    }
+    if !freemix.protocol.Role.allows_transition(role) {
+        let (en, es) = freemix.webui.room_reason(freemix.ui.ControlPermission.message(.Transition))
+        return .Some(.Err(room_no(en, es)))
+    }
+    if !again {
+        let .Some(rows) = hands.clone() else { return .Some(.Err(room_busy())) }
+        let .Some(hand) = rows.find { row => row.mix == slot } else {
+            let (en, es) = freemix.webui.room_reason("Start a T-bar on this mix first.")
+            return .Some(.Err(room_no(en, es)))
+        }
+        if hand.began != began { return .Some(.Err(room_other_bar())) }
+        if op == "bar-move" && hand.moved != moved { return .Some(.Err(room_let_go())) }
+    }
+    .Some(.Ok(.Bank { operation }))
+}
+
+priv fn room_answered(said: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>, press: RoomPressed) -> RoomReply {
     match (try freemix.api.api_command_ack(said)) {
-        .Ok(ack) => RoomReply { ok: true, frame: ack.scheduled_frame, revision: ack.revision, db: level.clone() },
-        .Err(.CommandRejected { code, .. }) if code == freemix.ingress.PREVIEW_CHANGED_CODE => room_moved(),
+        .Ok(ack) => RoomReply { ok: true, frame: ack.scheduled_frame, revision: ack.revision, db: press.level.clone() },
+        .Err(.CommandRejected { code, .. }) if code == freemix.ingress.PREVIEW_CHANGED_CODE => {
+            // Only a T-bar that took the place of this one brings another picture.
+            if press.command is .Some(sent) && sent.payload is .Bank { operation: .SecondaryMixCommitTBar { .. } } { room_other_bar() } else { room_moved() }
+        }
         .Err(error) => room_refused(error),
     }
 }
@@ -557,7 +627,7 @@ priv fn room_send(room: std.sync.Mutex<RoomDesk>, press: RoomPressed, now_ms: u6
         let _ = freemix.ingress.Authority.settled(freemix.ingress.ShowMark { orders: false, ..mark }, true)
         said = try freemix.ingress.Authority.outcome(press.caller, command, false)
     }
-    if !(said is .Err(.Pending)) { return room_answered(said, press.level) }
+    if !(said is .Err(.Pending)) { return room_answered(said, press) }
     room.with { mut desk => room_keep(mut desk, press) }
     RoomReply { ok: false, wait: true }
 }
@@ -572,7 +642,7 @@ priv fn room_ask(room: std.sync.Mutex<RoomDesk>, move press: RoomPressed, comman
         return RoomReply { ok: false, wait: true }
     }
     room.with { mut desk => room_drop(mut desk, press.id) }
-    room_answered(said, press.level)
+    room_answered(said, press)
 }
 
 priv fn room_busy() -> RoomReply { room_refused(.Unavailable { detail: "" }) }
@@ -645,6 +715,21 @@ priv fn room_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemi
             level = text
             payload = .Some(.Mixer { operation: command })
         } else { return room_json(400, room_no("Reload this page.", "Vuelve a cargar esta página.")) }
+    } else if op is "bar-move" | "bar-commit" | "bar-cancel" {
+        // A position that was sent already is sent again as it is, and acts once.
+        let again = op == "bar-move" && room.with({ desk => desk.moves.any { row => row.0 == session.key && row.1 == id } })
+        match room_bar(op, form, caller.role, room_bars(session.token), again) {
+            .Some(.Ok(command)) => payload = .Some(command),
+            .Some(.Err(no)) => reply = no,
+            .None => return room_json(400, room_no("Reload this page.", "Vuelve a cargar esta página.")),
+        }
+        if op == "bar-move" && payload.is_some() {
+            room.with { mut desk =>
+                desk.moves.retain { row => row.0 != session.key }
+                if desk.moves.len() >= MAX_ROOM_VIEWERS { let _ = desk.moves.try_remove(0) }
+                desk.moves.push((session.key.clone(), id.clone()))
+            }
+        }
     } else {
         let .Some((model, _)) = room_read(caller) else { return room_json(503, room_refused(.Unavailable { detail: "" })) }
         let press = freemix.webui.RoomPress {
@@ -672,6 +757,11 @@ priv fn room_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemi
 /// The last answer to a press, with the show after it.
 priv fn room_told(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemix.ingress.CallerContext, form: str, move reply: RoomReply) -> http.Response
     needs { http.App, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock } {
+    if reply.ok && field(form, "op") == "bar-move" {
+        // The page asks for the state soon enough. To read the show for every step of a hand would hold it up.
+        reply.hands = room_bars(session.token) ?? []
+        return room_json(200, reply)
+    }
     reply.state = room_state(room, caller, session.token, true, room_aux(form))
     if reply.ok && reply.frame is .None && reply.state is .Some(state) { reply.frame = .Some(state.view.frame) }
     room_json(200, reply)
@@ -715,8 +805,12 @@ priv fn guide_room_texts(mut o: Vec<freemix.catalog.PageGuide>) {
     web_guide(mut o, "room.preview", "Puts this input on Preview. Shortcut: 1 to 9, by its place in the multiview.", "Pone esta entrada en vista previa. Atajo: del 1 al 9, según su lugar en el multivista.")
     web_guide(mut o, "room.cut", "Puts the picture of Preview on air at once. Shortcut: C.", "Saca al aire de inmediato la imagen de vista previa. Atajo: C.")
     web_guide(mut o, "room.auto", "Puts Preview on air with the chosen transition and duration. Shortcut: A.", "Saca al aire la vista previa con la transición y la duración elegidas. Atajo: A.")
-    web_guide(mut o, "room.kind", "The transition that Auto uses.", "La transición que usa Automática.")
+    web_guide(mut o, "room.kind", "The transition that Auto and Start T-bar use.", "La transición que usan Automática e Iniciar palanca.")
     web_guide(mut o, "room.ms", "How long a transition takes, in thousandths of a second.", "Cuánto dura una transición, en milésimas de segundo.")
+    web_guide(mut o, "room.bar-start", "Starts the chosen transition from Program to Preview, for you to move by hand with the slider beside it.", "Inicia la transición elegida de Programa a la vista previa, para que la muevas a mano con el control deslizante de al lado.")
+    web_guide(mut o, "room.bar", "Mixes Program with the picture that comes, at once and on air. Letting go ends nothing.", "Mezcla Programa con la imagen que entra, de inmediato y al aire. Soltarlo no termina nada.")
+    web_guide(mut o, "room.bar-commit", "Ends this T-bar with the new picture on air, whoever began it.", "Termina esta palanca con la imagen nueva al aire, la haya iniciado quien sea.")
+    web_guide(mut o, "room.bar-cancel", "Ends this T-bar and goes back to the picture from before it, whoever began it.", "Termina esta palanca y vuelve a la imagen anterior, la haya iniciado quien sea.")
     web_guide(mut o, "room.share", "Lets this microphone share its group's gain, or play at its own fader.", "Hace que este micrófono comparta la ganancia de su grupo o suene según su propio fader.")
     web_guide(mut o, "room.black", "Fades the program to black. Press it twice. Shortcut: B.", "Funde el programa a negro. Púlsalo dos veces. Atajo: B.")
     web_guide(mut o, "room.restore", "Brings the program back from black.", "Recupera el programa desde el negro.")

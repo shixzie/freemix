@@ -299,7 +299,7 @@ test "control surface: old presses expire separately from fresh presses and merg
     d.receive(0, 1, sf_bend(12_000).view_of(), 2_101)
     assert d.waiting()
     let orders = d.orders(view, 2_125, false)
-    assert orders.len() == 2 && d.stats().dropped == 1 && !d.waiting()
+    assert orders.len() == 2 && d.stats().dropped_presses == 1 && d.stats().dropped == 0 && !d.waiting()
     assert orders[0].command == .Gain { target: .Master, gain_millidb: surface_gain(12_000, 16_383, -60_000, 12_000) }
     assert orders[1].command == .Shortcut { shortcut: 5 }
     assert d.orders(view, 2_150, false).is_empty()

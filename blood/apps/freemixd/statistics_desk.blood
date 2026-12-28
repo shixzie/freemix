@@ -35,6 +35,8 @@ pub struct ShowFacts {
     pub shortages: Vec<freemix.protocol.StatisticsRow> = []
     /// Running source clocks at the last health measurement.
     pub corrections: Vec<freemix.protocol.StatisticsRow> = []
+    /// With a control surface: presses, and pulls of a T-bar, that came to nothing.
+    pub surface: Option<(u64, u64)> = .None
 }
 
 /// Callers who get one answer and hold the show while the project's disk is slow.
@@ -381,6 +383,10 @@ priv fn statistics_rows(h: freemix.daemon_statistics.HostSample, show: freemix.d
     if facts.timecode is .Some((free, jumps)) {
         out.push(stat_row("timecode.running_free", "seconds", .Value(free)))
         out.push(stat_row("timecode.jumps", "count", .Value(jumps)))
+    }
+    if facts.surface is .Some((presses, pulls)) {
+        out.push(stat_row("surface.dropped_presses", "count", .Value(presses)))
+        out.push(stat_row("surface.dropped_pulls", "count", .Value(pulls)))
     }
     // Under pressure omit whole volume groups before sound pairs and troubled pages.
     let host_limit = freemix.protocol.MAX_STATISTICS_ROWS.saturating_sub(priority)

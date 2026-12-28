@@ -5836,6 +5836,16 @@ implementation). Each part adds its sentence here when it lands.
   the daemon's media status names the stage in `sound_stopped`. The alert's
   `value_milli` is 1000 for such a stage, and 2000 if the show's own frame rate
   is the cause: below 11.72 pictures a second the mixer can make no sound.
+  the daemon's media status names the stage in `sound_stopped`.
+- The health rule `TBarStuck` (`tbar_stuck`) is critical and counts T-bars whose
+  take or cancel from the fader of a control surface has been refused for three
+  seconds. It resolves when the show holds none of them any more, whoever ended
+  them; unplugging the fader does not resolve it.
+- With a control surface the statistics have two more counts since the start of
+  the daemon: `surface.dropped_presses` are button presses that were not carried
+  out because they had waited too long or were too many, `surface.dropped_pulls`
+  are pulls of a T-bar that began nothing because they had waited for more than a
+  second or Preview had changed meanwhile.
 - `StatisticsPage.picture` says whether the show is drawn in time: by how much
   the slowest frame in a hundred is over, the scene that costs most, and the
   smallest thing to take out. The time over is measured; what one part takes of
@@ -5942,6 +5952,16 @@ implementation). Each part adds its sentence here when it lands.
   A client marks the layer as current only while the two agree. The control room
   page has the words in `guides` of `GET /room/state`, and asks for its layer
   again when they change.
+- An input's offline reason may be `LoginRefused` (`login_refused` in a
+  catalogue row) or `CertificateUntrusted` (`certificate_untrusted`): the server
+  of a network source refuses the login, or shows a certificate that nobody this
+  station trusts vouches for (IN-015).
+- `TakeInput { input, kind, duration_frames }` (`take_input`) puts a named source
+  on Program in one revision, whatever stands on Preview: `kind` null is a cut
+  with `duration_frames` 0, otherwise it is an automatic transition of 1 to 3600
+  frames. It needs both `select_preview` and `transition`, is refused while a
+  transition or T-bar runs, and changes no picture if Program names the source
+  already.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

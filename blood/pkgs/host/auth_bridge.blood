@@ -170,6 +170,8 @@ pub fn command_required_action(payload: freemix.protocol.CommandPayload) -> free
         | .ClearLogicalOutput { .. } | .SetDisplayOutput { .. } | .ClearDisplayOutput { .. }
         | .Undo { .. } | .Redo { .. } | .FadeToBlackSettings { .. } | .SetProjectGuides { .. } => .EditProject,
         .SetEditLock { .. } => .SetEditLock,
+        // `authorize_payload` and the authority also ask for the right to select Preview.
+        .TakeInput { kind, .. } => match kind { .None => .Cut, .Some(.Fade) => .Fade, .Some(_) => .AutoTransition },
         .Playlist { operation: .Set { .. } } => .EditProject,
         .Playlist { .. } => .PlaylistControl,
         .ProductionClock { operation: .Operate { .. } | .Beat { .. } } => .Transition,
@@ -203,6 +205,7 @@ pub fn authorize_payload(
     principal: freemix.auth.Principal,
     payload: freemix.protocol.CommandPayload,
 ) -> bool needs { freemix.auth.AuthGate } {
+    if payload is .TakeInput { input, .. } && !authorize_payload(principal, .SelectPreview { input }) { return false }
     let action = if payload is .Grade { .. } && principal.has_role(.Operator) {
         freemix.auth.Action.AutoTransition
     } else { command_required_action(payload) }

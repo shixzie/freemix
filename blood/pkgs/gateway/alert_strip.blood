@@ -79,5 +79,6 @@ priv fn alert_name(es: bool, rule: freemix.protocol.HealthAlertRule) -> str {
         .RecordingBehind => tr(es, "Recording waits for its disk", "La grabación espera al disco"),
         .RecordingGap => tr(es, "Frames missing in a recording", "Faltan fotogramas en una grabación"),
         .SoundStopped => tr(es, "Sound does not get through", "El sonido no llega"),
+        .TBarStuck => tr(es, "T-bar stuck: finish or cancel it", "Palanca atascada: termínala o cancélala"),
     }
 }

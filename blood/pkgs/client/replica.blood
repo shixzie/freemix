@@ -158,6 +158,11 @@ pub fn Replica.track_command(
             replica.optimistic_preview = Option.Some(input)
             replica.optimistic_command_id = Option.Some(command_id.clone())
         }
+        // The source goes past Preview to Program, and an older choice for Preview is over.
+        .TakeInput { .. } => {
+            replica.optimistic_preview = Option.None
+            replica.optimistic_command_id = Option.None
+        }
         _ => (),
     }
 }

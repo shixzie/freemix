@@ -320,7 +320,11 @@ another one by then, or more than a second has passed, nothing goes on
 air, and the fader starts again from an end. A take or a cancel that the
 show refuses is asked again, first at the next frame and later once a
 second, for as long as the fader lies at that end. After three seconds
-the daemon's log says that the T-bar cannot be ended.
+the daemon's log says that the T-bar cannot be ended, and the critical
+alert "T-bar stuck: finish or cancel it" (`tbar_stuck`) stands until the
+show holds no such T-bar any more. The statistics count the button
+presses and the pulls that came to nothing because they had waited too
+long (`surface.dropped_presses`, `surface.dropped_pulls`).
 
 Unplugging the fader in the middle leaves the transition held, and every
 Cut and Fade of that mix is refused until it is ended. Plug the fader in
@@ -335,6 +339,18 @@ freemix-cli remote 127.0.0.1:PORT mix tbar-cancel 1
 
 An agent does the same with `mixes.tbarFinish` and `mixes.tbarCancel`.
 Studio's Mixes window shows only the T-bars of mixes 2 to 16.
+
+The web page `/room` shows every held T-bar with its effect, its place
+and who moved it last: a control surface, a web page, an agent, Studio
+or the command line. An operator can press Finish or Cancel there,
+whoever began the transition. Start T-bar on that page begins one on
+Program with the transition chosen beside Auto; the slider then mixes on
+air. Letting go of the slider ends nothing, not even at its end: press
+Finish or Cancel. If somebody else moves the T-bar meanwhile, the slider
+lets go and says so; take hold of it again to go on from the new place.
+
+No T-bar outlives the daemon. After a restart, also after a crash in the
+middle of one, Program is the whole picture from before it.
 
 A button can move a PTZ camera (`--ptz` or `--ptz-uvc`) while it is held:
 

@@ -75,6 +75,7 @@ pub service DaemonMaintenance {
     fn room_sheet(now_ms: u64) -> RoomSheet
     /// Cameras and statistics for it, or the recall of a camera's preset.
     fn room_desk(caller: freemix.ingress.CallerContext, recall: Option<freemix.protocol.PtzCommand>, now_ms: u64) -> RoomDeskPage
+    fn room_bars() -> Vec<RoomDeskBar>
     /// The intercom channels a page may carry, and the sound of one of them.
     fn intercom_pages() -> IntercomPageList
     fn intercom_window(channel: u8, after: u64) -> Option<IntercomWindow>
@@ -154,6 +155,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn read_surface(targets: [freemix.automation.SurfaceFader]) -> freemix.automation.SurfaceView {
         state.with { core => surface_view(core, media, targets) }
     }
+    fn surface_counts(counts: Option<SurfaceCounts>) { media.with { mut live => live.surface = counts } }
 
     fn camera_of(input: u64) -> Option<(u64, Option<freemix.protocol.WireCameraPlace>)> {
         state.with { core => surface_camera_of(core, input) }
@@ -831,6 +833,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn room_desk(caller: freemix.ingress.CallerContext, recall: Option<freemix.protocol.PtzCommand>, now_ms: u64) -> RoomDeskPage {
         state.with { core => room_desk_page(core, caller, recall, now_ms) }
     }
+    fn room_bars() -> Vec<RoomDeskBar> { state.with { core => room_desk_bars(core) } }
     fn intercom_pages() -> IntercomPageList { read_intercom_pages(media) }
     fn intercom_window(channel: u8, after: u64) -> Option<IntercomWindow> { read_intercom_window(media, channel, after) }
 

@@ -402,9 +402,8 @@ test "ControlApi transition converts milliseconds using snapshot frame rate" {
                 Option<str>.Some("Bearer test-token"),
             )?
             let with_input = AuthorityProbe.commands()
-            assert with_input.len() == 2u64
-            assert with_input[0].payload == freemix.protocol.CommandPayload.SelectPreview { input: api_id(3) }
-            assert with_input[1].payload == freemix.protocol.CommandPayload.Fade { duration_frames: 30u32 }
+            assert with_input.len() == 1u64
+            assert with_input[0].payload == freemix.protocol.CommandPayload.TakeInput { input: api_id(3), kind: .Some(.Fade), duration_frames: 30u32 }
             AuthorityProbe.clear()
             AuthorityProbe.set_snapshot(api_snapshot_at(12, 30000, 1001))
             let _: ApiCommandAck = client.switch_transition(

@@ -52,6 +52,8 @@ priv service SuStage {
     /// The mixer's Program sound for this frame, with `samples` on input 1 and nothing else.
     fn hear(samples: [f32]) -> Vec<f32>
     fn block_frames() -> u64
+    /// What the surfaces told for the alert and the statistics last.
+    fn counts() -> Option<SurfaceCounts>
 }
 
 priv struct SuSound { mixer: Option<freemix.live_audio.LiveAudio> = .None }
@@ -132,6 +134,8 @@ priv layer SuAuthority(core: freemix.control.ControlCore): freemix.ingress.Autho
                 route: .Bus(.Program), recorder: kind == "recorder" })
         }
     }
+    fn surface_counts(counts: Option<SurfaceCounts>) { media.with { mut live => live.surface = counts } }
+    fn counts() -> Option<SurfaceCounts> { media.with { live => live.surface } }
     fn visual() -> Option<freemix.types.LayerModulation> {
         state.with { core => freemix.engine.authority_show_view(core.engine).scenes[0].layers[0].modulation.clone() }
     }
@@ -360,7 +364,7 @@ test "control surface: an unplugged or full device loses nothing it should show"
                 // A press that waited through a stall is not acted on.
                 SuMidi.play(b"\x90\x3C\x7F")
                 su_turn(100)
-                assert !su_master().muted && ControlSurface.report().input.dropped == 1
+                assert !su_master().muted && ControlSurface.report().input.dropped_presses == 1
                 ControlSurface.close()
                 ControlSurface.close()
                 assert SuMidi.closed() == 1 && OscWire.view().2 == 1

@@ -56,6 +56,17 @@ pub service SurfaceShow {
     fn read_surface(targets: [freemix.automation.SurfaceFader]) -> freemix.automation.SurfaceView
     /// In the order asked, and nothing for an input that is gone.
     fn input_names(inputs: [freemix.types.InputId]) -> Vec<Option<str>>
+    /// For the alert and the statistics, whenever one of them changes. None without a control surface.
+    fn surface_counts(counts: Option<SurfaceCounts>) {}
+}
+
+@derive(Copy, Eq, Show)
+pub struct SurfaceCounts {
+    /// T-bars that a fader could not end and that are still held.
+    pub stuck: u64 = 0
+    /// Presses and T-bar pulls since the daemon started that came to nothing because they were too old or too many.
+    pub presses: u64 = 0
+    pub pulls: u64 = 0
 }
 
 /// `None` leaves surfaces off. `run` must differ between daemon runs, because
@@ -110,6 +121,9 @@ priv struct SurfaceState {
     full: u64 = 0
     late: bool = false
     next_request: u64 = 0
+    /// What the surfaces of earlier files counted, and what the show was told last.
+    earlier: SurfaceCounts = SurfaceCounts {}
+    counted: Option<SurfaceCounts> = .None
 }
 
 pub service ControlSurface {
@@ -279,6 +293,13 @@ priv fn surface_still(mixes: u64, view: freemix.automation.SurfaceView) -> u64 {
         if surface_has(mixes, mix) && view.bar(mix.to_u8()) is .Some(bar) && bar.held.is_some() { out += 1u64 << mix }
     }
     out
+}
+
+priv fn surface_count(s: SurfaceState) -> Option<SurfaceCounts> {
+    if s.report.devices == 0 && s.report.stuck == 0 { return .None }
+    let stuck = 0u64
+    for mix in 1..=16u64 { if surface_has(s.report.stuck, mix) { stuck += 1 } }
+    .Some(SurfaceCounts { stuck, presses: s.earlier.presses + s.report.input.dropped_presses, pulls: s.earlier.pulls + s.report.input.dropped_pulls })
 }
 
 priv fn surface_unended_line(mix: u64) -> str {
@@ -475,6 +496,9 @@ priv fn surface_reopen(mut s: SurfaceState, plan: freemix.automation.SurfacePlan
     for link in mut s.links { link.retiring = link.pending.is_some() || link.held.is_some() }
     s.report.devices = 0
     s.report.connected = 0
+    s.earlier.presses += s.report.input.dropped_presses
+    s.earlier.pulls += s.report.input.dropped_pulls
+    s.report.input = freemix.automation.SurfaceStats {}
     s.told_ms = .None
     if (try surface_open(mut s, plan)).is_err() { SurfaceBook.tell(.None, [], false) }
 }
@@ -517,6 +541,11 @@ pub layer ControlSurface.Live(config: SurfaceConfig): ControlSurface
                 s.parts = .Some(move parts)
             }
             if s.report.stuck != 0 { s.report.stuck = surface_still(s.report.stuck, SurfaceShow.read_surface([])) }
+            let counts = surface_count(s)
+            if counts != s.counted {
+                s.counted = counts
+                SurfaceShow.surface_counts(counts)
+            }
         }
     }
 

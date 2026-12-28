@@ -62,21 +62,3 @@ pub fn api_command_ack(said: Result<freemix.protocol.CommandResult, freemix.ingr
         },
     }
 }
-
-pub fn submit_api_payloads(
-    caller: freemix.ingress.CallerContext,
-    payloads: Vec<freemix.protocol.CommandPayload>,
-    id_prefix: str,
-    expected_revision: Option<u64>,
-) -> Vec<ApiCommandAck> needs { freemix.ingress.Authority } fails { ApiError } {
-    let acks: Vec<ApiCommandAck> = []
-    for i in 0..payloads.len() {
-        let command_id = if payloads.len() == 1u64 {
-            id_prefix.clone()
-        } else {
-            "${id_prefix}-${i + 1}"
-        }
-        acks.push(submit_api_command(caller, payloads[i].clone(), command_id, expected_revision)?)
-    }
-    acks
-}

@@ -269,7 +269,7 @@ test "peer desk: two presses of a mute button on a slow disk mute and open again
                 let _ = DaemonMaintenance.journal_turn(false)
                 let _ = DaemonMaintenance.tick(80, 3_300)
                 ControlSurface.poll_once(3_300)
-                assert freemix.ingress.Authority.waiting() is .None && DaemonMaintenance.revision() == 3 && ControlSurface.report().input.dropped == 1
+                assert freemix.ingress.Authority.waiting() is .None && DaemonMaintenance.revision() == 3 && ControlSurface.report().input.dropped_presses == 1
                 freemix.persistence.JournalLane.close()
                 freemix.persistence.JournalLane.end()
             }

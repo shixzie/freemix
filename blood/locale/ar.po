@@ -3101,6 +3101,14 @@ msgctxt "cli.44161586865f"
 msgid "too little sound was waiting for the output: silence was sent, or a few samples were stretched"
 msgstr "كان الصوت المنتظر للمخرج غير كافٍ: أُرسل صمت أو مُدِّدت بضع عينات"
 
+msgctxt "cli.a913ed6f7e6c"
+msgid "button presses of control surfaces that waited too long or were too many"
+msgstr "ضغطات أزرار أسطح التحكم التي انتظرت طويلًا أو كانت كثيرة جدًا"
+
+msgctxt "cli.03e930d2f09f"
+msgid "T-bar pulls that waited too long, or Preview had changed; pull again from the end"
+msgstr "حركات ذراع T-bar التي انتظرت طويلًا أو تغيّرت المعاينة أثناءها؛ اسحب مرة أخرى من الطرف"
+
 msgctxt "cli.8c0a5ae8a037"
 msgid "times the sound device got nothing from its player; one hole can count twice"
 msgstr "مرات لم يتلقَّ فيها جهاز الصوت شيئًا من مشغّله؛ وقد يُحسب الانقطاع الواحد مرتين"
@@ -4173,9 +4181,77 @@ msgctxt "web.8e113a1671a1"
 msgid "Puts Preview on air with the chosen transition and duration. Shortcut: A."
 msgstr "يضع المعاينة على الهواء بالانتقال والمدة المختارين. الاختصار: A."
 
-msgctxt "web.ec75785068b2"
-msgid "The transition that Auto uses."
-msgstr "الانتقال الذي يستخدمه الزر التلقائي."
+msgctxt "web.118f9721936e"
+msgid "The transition that Auto and Start T-bar use."
+msgstr "الانتقال الذي يستخدمه الزر التلقائي وبدء ذراع T-bar."
+
+msgctxt "web.6063d665f711"
+msgid "Starts the chosen transition from Program to Preview, for you to move by hand with the slider beside it."
+msgstr "يبدأ الانتقال المختار من البرنامج إلى المعاينة، لتحركه يدويًا بشريط التمرير المجاور."
+
+msgctxt "web.fb483644f7af"
+msgid "Mixes Program with the picture that comes, at once and on air. Letting go ends nothing."
+msgstr "يمزج البرنامج بالصورة القادمة فورًا وعلى الهواء. إفلاته لا ينهي شيئًا."
+
+msgctxt "web.d0c597771985"
+msgid "Ends this T-bar with the new picture on air, whoever began it."
+msgstr "ينهي ذراع T-bar هذا والصورة الجديدة على الهواء، أيًا كان من بدأه."
+
+msgctxt "web.2210039b0f7f"
+msgid "Ends this T-bar and goes back to the picture from before it, whoever began it."
+msgstr "ينهي ذراع T-bar هذا ويعود إلى الصورة التي سبقته، أيًا كان من بدأه."
+
+msgctxt "web.1a19e35550c7"
+msgid "T-bar"
+msgstr "ذراع T-bar"
+
+msgctxt "web.742afd36a988"
+msgid "Start T-bar"
+msgstr "بدء ذراع T-bar"
+
+msgctxt "web.323406cd2c7b"
+msgid "Another T-bar is held there now, and Program shows its mix. Nothing changed. Look and press again."
+msgstr "ذراع T-bar آخر قيد الحركة هناك الآن، والبرنامج يعرض مزيجه. لم يتغير شيء. انظر ثم اضغط مجددًا."
+
+msgctxt "web.b71aefe7cb4a"
+msgid "The slider let go: somebody else moved the T-bar. Take hold of it again to go on from there."
+msgstr "أفلت شريط التمرير: حرّك شخص آخر ذراع T-bar. أمسكه مجددًا للمتابعة من هناك."
+
+msgctxt "web.a6553594436a"
+msgid "No T-bar is held there any more."
+msgstr "لم يعد هناك ذراع T-bar قيد الحركة."
+
+msgctxt "web.f472b2fb7ffd"
+msgid "a control surface"
+msgstr "سطح تحكم"
+
+msgctxt "web.9755bb7a8313"
+msgid "a web page"
+msgstr "صفحة ويب"
+
+msgctxt "web.647936ec3e40"
+msgid "an agent"
+msgstr "وكيل"
+
+msgctxt "web.1036e924804b"
+msgid "Studio or the command line"
+msgstr "Studio أو سطر الأوامر"
+
+msgctxt "web.4c2c786ef30b"
+msgid "a vMix client"
+msgstr "عميل vMix"
+
+msgctxt "web.125307ff8777"
+msgid "an automation"
+msgstr "أتمتة"
+
+msgctxt "web.c761bca73142"
+msgid "Held by"
+msgstr "بيد"
+
+msgctxt "web.a6c7a84baa67"
+msgid "Finish"
+msgstr "إنهاء"
 
 msgctxt "web.69901d9dcf63"
 msgid "How long a transition takes, in thousandths of a second."
@@ -10845,6 +10921,14 @@ msgctxt "web.f4eeb398c2de"
 msgid "It failed for a reason that this program does not know."
 msgstr "تعطلت لسبب لا يعرفه هذا البرنامج."
 
+msgctxt "web.b00c482612f4"
+msgid "Presses on control surfaces not carried out"
+msgstr "ضغطات على أسطح التحكم لم تُنفَّذ"
+
+msgctxt "web.79948e31f8a5"
+msgid "T-bar pulls on control surfaces not carried out"
+msgstr "حركات ذراع T-bar على أسطح التحكم لم تُنفَّذ"
+
 msgctxt "web.eba205da1ae1"
 msgid "Answers that held the show"
 msgstr "ردود أخّرت العرض"
@@ -10884,6 +10968,10 @@ msgstr "لا يمكن للمزيج أن يعرض نفسه"
 msgctxt "studio.62510a5bdded"
 msgid "This project was not opened or changed: replay.sources lists input {input}, which shows the replay. A camera of the replay may not show the replay: not as a copy, in a scene or as a key input."
 msgstr "لم يُفتح هذا المشروع ولم يتغيّر: يتضمن replay.sources المدخل {input} الذي يعرض الإعادة. لا يجوز لكاميرا الإعادة أن تعرض الإعادة: لا كنسخة ولا في مشهد ولا كمدخل مفتاح."
+
+msgctxt "web.b8881c8a2f9d"
+msgid "T-bar stuck: finish or cancel it"
+msgstr "ذراع T-bar عالق: أكمله أو ألغِه"
 
 msgctxt "web.7c904dd1c62d"
 msgid "Sound does not get through"
@@ -11360,6 +11448,18 @@ msgstr "التسجيل ينتظر القرص"
 msgctxt "studio.c3deffc92f39"
 msgid "Frames missing in a recording"
 msgstr "إطارات مفقودة في تسجيل"
+
+msgctxt "studio.b8881c8a2f9d"
+msgid "T-bar stuck: finish or cancel it"
+msgstr "ذراع T-bar عالق: أكمله أو ألغِه"
+
+msgctxt "studio.b00c482612f4"
+msgid "Presses on control surfaces not carried out"
+msgstr "ضغطات على أسطح التحكم لم تُنفَّذ"
+
+msgctxt "studio.79948e31f8a5"
+msgid "T-bar pulls on control surfaces not carried out"
+msgstr "حركات ذراع T-bar على أسطح التحكم لم تُنفَّذ"
 
 msgctxt "studio.7c904dd1c62d"
 msgid "Sound does not get through"

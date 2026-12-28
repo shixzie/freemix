@@ -54,8 +54,8 @@ pub enum OutputAction {
     Shortcut { operation: freemix.protocol.ShortcutCommand, revision: u64 }
     /// A key of this console, looked up in the show when its turn comes.
     Keymap(KeymapAsk)
-    /// One order of such a key. `guarded`: only for the show as it is now.
-    Live { order: freemix.automation.KeymapOrder, guarded: bool }
+    /// One order of such a key.
+    Live { order: freemix.automation.KeymapOrder }
     Undo
     Redo
 }
@@ -962,10 +962,7 @@ priv fn send_action(mut s: OutputSession, action: OutputAction, tag: Option<Edit
             guarded = true
             .ConfigureLiveLan(settings.clone())
         }
-        .Live { order, guarded: strict } => {
-            guarded = strict
-            live_message(order) ?? .Tick { now_ms }
-        }
+        .Live { order } => live_message(order) ?? .Tick { now_ms },
         .Undo => .History(.Undo),
         .Redo => .History(.Redo),
         .Display { slot, config, .. } => {

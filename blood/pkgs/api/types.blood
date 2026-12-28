@@ -194,7 +194,7 @@ pub struct ApiCutRequest {
 @derive(Eq, Show, std.Json)
 pub struct ApiTransitionRequest {
     pub idempotency_key: Option<str> = .None
-    /// Guards a single take of the existing Preview. Required for stinger_1..stinger_8.
+    /// Guards the take. Required for stinger_1..stinger_8, which take Preview and no `input`.
     @std.Json(omit_empty: true) pub expected_revision: Option<u64> = .None
     pub kind: str = "fade"
     pub duration_ms: Option<u32> = .None

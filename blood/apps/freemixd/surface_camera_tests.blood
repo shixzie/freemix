@@ -287,7 +287,7 @@ test "control surface: a cut that was pressed during a stalled turn of the serve
                     let before = ControlSurface.report()
                     suc_serve(10)
                     let after = ControlSurface.report()
-                    assert SuStage.view().program == program && after.accepted == before.accepted && after.input.dropped == before.input.dropped + 1
+                    assert SuStage.view().program == program && after.accepted == before.accepted && after.input.dropped_presses == before.input.dropped_presses + 1
                     // Pressed now, it cuts.
                     SuMidi.play(b"\x90\x3D\x7F\x90\x3D\x00")
                     suc_serve(3)

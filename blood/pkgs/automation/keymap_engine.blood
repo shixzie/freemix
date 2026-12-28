@@ -121,7 +121,7 @@ pub enum KeymapOrder {
     Preview(u64)
     Cut
     Auto(u32)
-    /// Goes to Preview first, and to Program only if it is still there.
+    /// Puts the input on Program, whatever is on Preview.
     Take(u64)
     Fade { frames: u32, input: u64 }
     Black { on: bool, frames: u32 }
