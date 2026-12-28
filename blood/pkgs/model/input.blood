@@ -307,12 +307,15 @@ pub fn is_image_file_name(path: str) -> bool {
     has_extension_in(path, ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "svg"])
 }
 
+/// Only types whose reader `freemix.live_source` lets FFmpeg use for files, and that it can seek: its test of this name
+/// list writes one of each. Pictures without a container (.h264, .m2v) have no times to seek by, so they are not here.
 pub fn is_audio_file_name(path: str) -> bool {
-    has_extension_in(path, ["wav", "mp3", "aac", "m4a", "flac", "ogg", "opus"])
+    has_extension_in(path, ["wav", "mp3", "aac", "m4a", "flac", "ogg", "opus", "aiff", "aif", "aifc", "caf", "w64", "au", "wma", "ac3", "eac3", "mka"])
 }
 
 pub fn is_video_file_name(path: str) -> bool {
-    has_extension_in(path, ["mp4", "m4v", "mov", "mkv", "mxf", "ts", "m2ts", "mts", "webm", "avi", "nut", "mpg", "mpeg", "flv"])
+    has_extension_in(path, ["mp4", "m4v", "mov", "mkv", "mxf", "ts", "m2ts", "mts", "webm", "avi", "nut", "mpg", "mpeg", "flv",
+        "wmv", "asf", "vob", "dv", "3gp"])
 }
 
 pub fn extension_of(path: str) -> str {
