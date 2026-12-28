@@ -6013,6 +6013,16 @@ implementation). Each part adds its sentence here when it lands.
   the bus, which can exceed unity.
   Studio says CLIP from -0.1 dBFS on. Under a ceiling of exactly 0 dBTP the
   sound is held at -0.1 dBTP, so Studio can say CLIP although nothing is cut.
+- An input's offline reason may be `LoginRefused` (`login_refused` in a
+  catalogue row) or `CertificateUntrusted` (`certificate_untrusted`): the server
+  of a network source refuses the login, or shows a certificate that nobody this
+  station trusts vouches for (IN-015).
+- `TakeInput { input, kind, duration_frames }` (`take_input`) puts a named source
+  on Program in one revision, whatever stands on Preview: `kind` null is a cut
+  with `duration_frames` 0, otherwise it is an automatic transition of 1 to 3600
+  frames. It needs both `select_preview` and `transition`, is refused while a
+  transition or T-bar runs, and changes no picture if Program names the source
+  already.
 - `SetProjectGuides { guides }` (`set_project_guides`) replaces the safe-area
   guides that the project draws for its operators, and `ProjectGuidesChanged
   { guides }` (`project_guides_changed`) and `project_guides` in every snapshot

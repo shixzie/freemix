@@ -1624,6 +1624,34 @@ priv fn is_editor_event(kind: str) -> bool {
     }
 }
 
+/// The routes, the displays, what Fade to Black does to each output, and the guides.
+priv fn check_output_event(event: DurableEvent) -> () fails { WireError } {
+    if event.event_type == "logical_output_changed" {
+        let .Ok(.LogicalOutputChanged { slots }) = (try std.json.decode<EventPayload>(event.payload)) else {
+            fail WireError.InvalidField { field: "events", value: "invalid logical output event" }
+        }
+        validate_logical_outputs(slots)?
+    }
+    if event.event_type == "display_output_changed" {
+        let .Ok(.DisplayOutputChanged { slots }) = (try std.json.decode<EventPayload>(event.payload)) else {
+            fail invalid_display()
+        }
+        validate_display_routes(slots)?
+    }
+    if event.event_type == "fade_to_black_settings_changed" {
+        let .Ok(.FadeToBlackSettingsChanged { settings }) = (try std.json.decode<EventPayload>(event.payload)) else {
+            fail bad_fade_settings("event")
+        }
+        settings.validate()?
+    }
+    if event.event_type == "project_guides_changed" {
+        let .Ok(.ProjectGuidesChanged { guides }) = (try std.json.decode<EventPayload>(event.payload)) else {
+            fail bad_guides("event")
+        }
+        guides.validate()?
+    }
+}
+
 pub fn DurableEventBatch.validate(batch: DurableEventBatch) -> () fails { WireError } {
     if batch.events.len() == 0 || batch.events.len() > MAX_BATCH_EVENTS {
         fail WireError.TooManyItems {
@@ -1670,30 +1698,7 @@ pub fn DurableEventBatch.validate(batch: DurableEventBatch) -> () fails { WireEr
             if payload.kind() != kind { fail bad_bank() }
             validate_bank_event(payload)?
         }
-        if batch.events[i].event_type == "logical_output_changed" {
-            let .Ok(.LogicalOutputChanged { slots }) = (try std.json.decode<EventPayload>(batch.events[i].payload)) else {
-                fail WireError.InvalidField { field: "events", value: "invalid logical output event" }
-            }
-            validate_logical_outputs(slots)?
-        }
-        if batch.events[i].event_type == "display_output_changed" {
-            let .Ok(.DisplayOutputChanged { slots }) = (try std.json.decode<EventPayload>(batch.events[i].payload)) else {
-                fail invalid_display()
-            }
-            validate_display_routes(slots)?
-        }
-        if kind == "fade_to_black_settings_changed" {
-            let .Ok(.FadeToBlackSettingsChanged { settings }) = (try std.json.decode<EventPayload>(batch.events[i].payload)) else {
-                fail bad_fade_settings("event")
-            }
-            settings.validate()?
-        }
-        if kind == "project_guides_changed" {
-            let .Ok(.ProjectGuidesChanged { guides }) = (try std.json.decode<EventPayload>(batch.events[i].payload)) else {
-                fail bad_guides("event")
-            }
-            guides.validate()?
-        }
+        check_output_event(batch.events[i])?
     }
 }
 

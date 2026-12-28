@@ -104,6 +104,18 @@ priv fn main_bar_problem(model: StudioModel, operation: freemix.protocol.BankCom
     .None
 }
 
+priv fn bank_targets_problem(model: StudioModel, operation: freemix.protocol.BankCommand) -> Option<str> {
+    match operation {
+        .SetMixOverlay { targets, .. } => {
+            for n in targets {
+                if !model.mix_numbers.contains(n.number) { return .Some("A target mix is unavailable.") }
+            }
+        }
+        _ => (),
+    }
+    .None
+}
+
 priv fn bank_problem(model: StudioModel, operation: freemix.protocol.BankCommand) -> Option<str> {
     if (try operation.validate()).is_err() { return .Some("Check the mix number, sources, position and duration.") }
     match operation {
@@ -157,15 +169,7 @@ priv fn bank_problem(model: StudioModel, operation: freemix.protocol.BankCommand
             return .Some("Choose a configured secondary mix.")
         }
     }
-    match operation {
-        .SetMixOverlay { targets, .. } => {
-            for n in targets {
-                if !model.mix_numbers.contains(n.number) { return .Some("A target mix is unavailable.") }
-            }
-        }
-        _ => (),
-    }
-    .None
+    bank_targets_problem(model, operation)
 }
 
 priv fn queue_bank(model: StudioModel, operation: freemix.protocol.BankCommand) -> UiStep {

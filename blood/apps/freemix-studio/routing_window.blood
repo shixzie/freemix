@@ -321,6 +321,18 @@ priv fn paint_routes(mut p: RoutePanel, view: freemix.studio_admin.OutputView, i
     paint_fade(mut p.fade, view)
 }
 
+/// Save or Clear of a route.
+priv fn route_edit_button(mut p: RoutePanel, view: freemix.studio_admin.OutputView, tag: i64, now: u64)
+    -> Option<freemix.studio_admin.OutputAction> needs { OutputKit } {
+    let number = route_number(p.routes)
+    if number != p.routes.number || p.routes.edit.revision != view.revision { return .None }
+    let config = draft_route(p.routes)
+    if tag == SAVE_ROUTE && config.is_none() { return .None }
+    if !edit_click(mut p.routes.edit, tag == SAVE_ROUTE, now) { return .None }
+    .Some(.Route { slot: freemix.protocol.WireLogicalOutputSlot { number },
+        config: if tag == SAVE_ROUTE { config } else { .None }, revision: view.revision })
+}
+
 priv fn route_button(mut p: RoutePanel, view: freemix.studio_admin.OutputView, tag: i64, now: u64)
     -> Option<freemix.studio_admin.OutputAction> needs { OutputKit } {
     if tag == LOAD_ROUTE { p.routes.edit.reload_next = true }
@@ -328,13 +340,7 @@ priv fn route_button(mut p: RoutePanel, view: freemix.studio_admin.OutputView, t
     if !view.online || view.busy || view.edit_refusal.is_some() { return .None }
     if tag == SET_FADE { return fade_button(p.fade, view) }
     if tag == SAVE_ROUTE || tag == CLEAR_ROUTE {
-        let number = route_number(p.routes)
-        if number != p.routes.number || p.routes.edit.revision != view.revision { return .None }
-        let config = draft_route(p.routes)
-        if tag == SAVE_ROUTE && config.is_none() { return .None }
-        if !edit_click(mut p.routes.edit, tag == SAVE_ROUTE, now) { return .None }
-        return .Some(.Route { slot: freemix.protocol.WireLogicalOutputSlot { number },
-            config: if tag == SAVE_ROUTE { config } else { .None }, revision: view.revision })
+        return route_edit_button(mut p, view, tag, now)
     }
     if tag == SAVE_SCREEN || tag == CLEAR_SCREEN {
         let slot = screen_slot(p.screens)
