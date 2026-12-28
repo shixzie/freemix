@@ -367,6 +367,14 @@ priv fn relay_release(mut h: RelayHost, i: u64, rate: freemix.types.FrameRate) {
     h.binds[i].lost = false
 }
 
+/// Paused or closed: nothing is wrong and nothing is missing.
+priv fn relay_rest(mut status: FeedStatus, state: str) {
+    status.state = state.clone()
+    status.fault = .None
+    status.without_sound = .None
+    status.offline = .None
+}
+
 /// The row, while it still has the source this binding was approved for.
 priv fn relay_row(bind: RelayBind, show: freemix.engine.ShowState) -> Option<u64> {
     let .Some(i) = show.input_index(bind.id) else { return .None }
@@ -394,10 +402,7 @@ priv fn retire_relays(mut host: Option<RelayHost>, show: freemix.engine.ShowStat
             h.binds[i].status = FeedStatus { input: id.value, kind: "relay", state: if row.is_none() { "closed" } else { "buffering" } }
         } else if !freemix.live_video.acquisition_needed(show, id) {
             relay_release(mut h, i, show.frame_rate)
-            h.binds[i].status.state = "paused"
-            h.binds[i].status.fault = .None
-            h.binds[i].status.without_sound = .None
-            h.binds[i].status.offline = .None
+            relay_rest(mut h.binds[i].status, "paused")
         }
     }
     host = .Some(move h)
@@ -590,19 +595,13 @@ priv fn relay_frame(mut host: Option<RelayHost>, show: freemix.engine.ShowState,
                 clear_picture(mut frames, id.value)
                 h.binds[i].shown = false
             }
-            h.binds[i].status.state = "closed"
-            h.binds[i].status.fault = .None
-            h.binds[i].status.without_sound = .None
-            h.binds[i].status.offline = .None
+            relay_rest(mut h.binds[i].status, "closed")
             continue
         }
         if !freemix.live_video.acquisition_needed(show, id) {
             // The node stops capturing; the last picture stays on screen.
             relay_release(mut h, i, show.frame_rate)
-            h.binds[i].status.state = "paused"
-            h.binds[i].status.fault = .None
-            h.binds[i].status.without_sound = .None
-            h.binds[i].status.offline = .None
+            relay_rest(mut h.binds[i].status, "paused")
             continue
         }
         if h.binds[i].owner.is_none() {
