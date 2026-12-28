@@ -185,6 +185,61 @@ def crashes(samples):
     check(out.strip() == "opened", "studio opens a good project: %s" % (out + err))
 
 
+def hidden():
+    """Nothing in or around a project keeps one of its files from the child."""
+    print("== the child gets every file that the program will read")
+    # What lies beside the journal cannot keep the journal from the child, which would then find nothing wrong.
+    def many(folder):
+        for i in range(300): open(folder + "/a%d" % i, "w").close()
+
+    def closed(folder):
+        open(folder + "/a", "w").close()
+        os.chmod(folder + "/a", 0)
+
+    def long(folder):
+        with open(folder + "/a", "wb") as f: f.truncate(161 << 20)
+
+    for name, beside in (("300 files", many), ("a file that cannot be read", closed), ("a file of 161 MiB", long), ("a folder that cannot be listed", lambda folder: os.chmod(folder, 0o300))):
+        path = show("beside-" + beside.__name__.strip("<>"))
+        check(run([CLI, "cut", path])[0] == 0, "a project with a journal")
+        with open(path + "/journal/journal.log", "ab") as f: f.write(MARK.encode() + b"-trap")
+        beside(path + "/journal")
+        code, _, err = run([CLI, "status", path], marked=True)
+        check(code == 1 and CRASHED in err, "%s: the child gets the journal all the same: %d %s" % (name, code, err[-200:]))
+        if beside is many:
+            code, out, err = run([PROBE, "project", "append", show("gets-inputs"), path], marked=True)
+            check(code == 1 and CRASHED in out + err, "%s: nor are its inputs appended to another project: %d %s" % (name, code, (out + err)[-200:]))
+        os.chmod(path + "/journal", 0o700)
+    # The other way round: the reader comes to the closed journal only after it has read the manifest.
+    path = show("closed-journal")
+    check(run([CLI, "cut", path])[0] == 0, "a project with a journal")
+    body = json.load(open(path + "/project.json"))
+    body.get("project", body)["name"] = MARK + "-trap"
+    json.dump(body, open(path + "/project.json", "w"))
+    os.chmod(path + "/journal/journal.log", 0)
+    code, _, err = run([CLI, "status", path], marked=True)
+    check(code == 1 and CRASHED in err, "a journal that cannot be read: the child gets the manifest all the same: %d %s" % (code, err[-200:]))
+    # A pipe that nobody writes to: whoever opens it like a file waits for ever.
+    for name in ("journal.log", "journal_progress", "journal_timers", "script_runs", "script_log.1.jsonl", "script_log.jsonl"):
+        pipe = show("pipe-" + name)
+        os.makedirs(pipe + "/journal", exist_ok=True)
+        if os.path.exists(pipe + "/journal/" + name): os.remove(pipe + "/journal/" + name)
+        os.mkfifo(pipe + "/journal/" + name)
+        began = time.time()
+        run([CLI, "status", pipe], slow=20)
+        check(time.time() - began < 15, "a pipe in place of %s: the command ends" % name)
+    # Moved away while the project is tried, and back: the verdict of then is not one on the journal of now.
+    moved = show("moved-journal")
+    check(run([CLI, "cut", moved])[0] == 0, "a project with a journal")
+    os.rename(moved + "/journal", WORK + "/away")
+    time.sleep(2.5)
+    check(run([CLI, "status", moved])[0] == 0 and run([CLI, "status", moved], marked=True)[0] == 0, "without its journal it is remembered")
+    with open(WORK + "/away/journal.log", "ab") as f: f.write(MARK.encode() + b"-trap")
+    os.rename(WORK + "/away", moved + "/journal")
+    code, _, err = run([CLI, "status", moved], marked=True)
+    check(code == 1 and CRASHED in err, "with the journal back a child reads it: %d %s" % (code, err[-200:]))
+
+
 def notes():
     """What a child has read well is not tried again. With the trap on, a project that opens was answered from the note: a child would have failed."""
     print("== a verdict is remembered, and only a good one")
@@ -198,7 +253,7 @@ def notes():
     names = lambda: set(os.listdir(kept)) if os.path.isdir(kept) else set()
     before = names()
     check(not opens(marked=True) and not opens(marked=True) and names() == before, "a refusal leaves no note, and is made again")
-    check(opens() and len(names() - before) == 1, "a good reading leaves one note")
+    if not check(opens() and len(names() - before) == 1, "a good reading leaves one note, though the file has only just changed"): return
     check(opens(marked=True), "the note answers for the bytes at once, though the file has only just changed: no child was started")
     time.sleep(2.5)
     check(opens(marked=True) and opens(marked=True), "and it still does when the file has settled")
@@ -254,62 +309,12 @@ def notes():
     check(not opens(marked=True) and opens(), "without a usable folder every call tries the file, and still works")
     os.remove(kept)
     os.rename(kept + "-real", kept)
-    # A pipe that nobody writes to: whoever opens it like a file waits for ever.
-    for name in ("journal.log", "journal_progress", "journal_timers", "script_runs", "script_log.1.jsonl", "script_log.jsonl"):
-        pipe = show("pipe-" + name)
-        os.makedirs(pipe + "/journal", exist_ok=True)
-        if os.path.exists(pipe + "/journal/" + name): os.remove(pipe + "/journal/" + name)
-        os.mkfifo(pipe + "/journal/" + name)
-        began = time.time()
-        run([CLI, "status", pipe], slow=20)
-        check(time.time() - began < 15, "a pipe in place of %s: the command ends" % name)
-    # Moved away while the project is tried, and back: the verdict of then is not one on the journal of now.
-    moved = show("moved-journal")
-    check(run([CLI, "cut", moved])[0] == 0, "a project with a journal")
-    os.rename(moved + "/journal", WORK + "/away")
-    time.sleep(2.5)
-    check(run([CLI, "status", moved])[0] == 0 and run([CLI, "status", moved], marked=True)[0] == 0, "without its journal it is remembered")
-    with open(WORK + "/away/journal.log", "ab") as f: f.write(MARK.encode() + b"-trap")
-    os.rename(WORK + "/away", moved + "/journal")
-    code, _, err = run([CLI, "status", moved], marked=True)
-    check(code == 1 and CRASHED in err, "with the journal back a child reads it: %d %s" % (code, err[-200:]))
     # Our own changes: the command itself reads back what it wrote, so the next one needs no child.
     cut = [CLI, "cut", path]
     check(run(cut)[0] == 0 and run(cut, marked=True)[0] == 0 and run(cut, marked=True)[0] == 0, "a command after a command starts no child")
     log = path + "/journal/journal.log"
     with open(log, "ab") as f: f.write(b"{")
     check(run(cut, marked=True)[0] != 0, "one byte from elsewhere in between, and a child read it again")
-    # What lies beside the journal cannot keep the journal from the child, which would then find nothing wrong.
-    def many(folder):
-        for i in range(300): open(folder + "/a%d" % i, "w").close()
-
-    def closed(folder):
-        open(folder + "/a", "w").close()
-        os.chmod(folder + "/a", 0)
-
-    def long(folder):
-        with open(folder + "/a", "wb") as f: f.truncate(161 << 20)
-
-    for name, beside in (("300 files", many), ("a file that cannot be read", closed), ("a file of 161 MiB", long), ("a folder that cannot be listed", lambda folder: os.chmod(folder, 0o300))):
-        path = show("beside-" + beside.__name__.strip("<>"))
-        check(run([CLI, "cut", path])[0] == 0, "a project with a journal")
-        with open(path + "/journal/journal.log", "ab") as f: f.write(MARK.encode() + b"-trap")
-        beside(path + "/journal")
-        code, _, err = run([CLI, "status", path], marked=True)
-        check(code == 1 and CRASHED in err, "%s: the child gets the journal all the same: %d %s" % (name, code, err[-200:]))
-        if beside is many:
-            code, out, err = run([PROBE, "project", "append", show("gets-inputs"), path], marked=True)
-            check(code == 1 and CRASHED in out + err, "%s: nor are its inputs appended to another project: %d %s" % (name, code, (out + err)[-200:]))
-        os.chmod(path + "/journal", 0o700)
-    # The other way round: the reader comes to the closed journal only after it has read the manifest.
-    path = show("closed-journal")
-    check(run([CLI, "cut", path])[0] == 0, "a project with a journal")
-    body = json.load(open(path + "/project.json"))
-    body.get("project", body)["name"] = MARK + "-trap"
-    json.dump(body, open(path + "/project.json", "w"))
-    os.chmod(path + "/journal/journal.log", 0)
-    code, _, err = run([CLI, "status", path], marked=True)
-    check(code == 1 and CRASHED in err, "a journal that cannot be read: the child gets the manifest all the same: %d %s" % (code, err[-200:]))
 
 
 def bench():
@@ -364,6 +369,7 @@ try:
         found = make_samples()
         whole(found)
         crashes(found)
+        hidden()
         notes()
 except Exception as e:
     import traceback
