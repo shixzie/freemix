@@ -101,6 +101,38 @@ test "livelan load: a slow viewer that gets whole segments keeps its place, and 
     assert viewers_count(v, 40_000) == 2
 }
 
+test "livelan load: a viewer that comes back has thirty seconds again before it can lose its place" {
+    let v = viewers_new()
+    let _ = viewers_set_access(mut v, on("", 1))
+    viewers_publish(mut v, root("/one"))
+    let a = load_viewer(mut v, 1, "a", 0)
+    for second in 1..=30u64 { load_send(mut v, a, 1, false, second * 1000) }
+    assert viewers_join(mut v, v4(2), "", .None, "b", 30_000) == .Ok("b") && viewers_admit(mut v, .Some("b"), 30_001).is_ok()
+    // The second leaves, and its place is free ten seconds later.
+    assert viewers_join(mut v, v4(1), "", .Some("a"), "x", 40_002) == .Ok("a") && viewers_admit(mut v, .Some("a"), 40_003).is_ok()
+    assert viewers_join(mut v, v4(3), "", .None, "c", 41_003) == .Err(.Full)
+    for second in 42..=69u64 { load_send(mut v, a, 1, false, second * 1000) }
+    assert viewers_join(mut v, v4(3), "", .None, "c", 69_000) == .Err(.Full)
+    load_send(mut v, a, 1, false, 70_003)
+    assert viewers_join(mut v, v4(3), "", .None, "c", 70_003) == .Ok("c")
+}
+
+test "livelan load: who lost its place is told that the house is full, and gets in again with the same cookie" {
+    let v = viewers_new()
+    let _ = viewers_set_access(mut v, on("", 1))
+    viewers_publish(mut v, root("/one"))
+    let a = load_viewer(mut v, 1, "a", 0)
+    for second in 1..=30u64 { load_send(mut v, a, 1, false, second * 1000) }
+    assert viewers_join(mut v, v4(2), "", .None, "b", 30_000) == .Ok("b") && viewers_admit(mut v, .Some("b"), 30_001).is_ok()
+    for i in 0..3u64 { assert viewers_join(mut v, v4(1), "", .Some("a"), "x", 30_100 + i) == .Err(.Full) }
+    assert viewers_load(v, 30_200).turned_away == 1 && viewers_count(v, 30_200) == 1
+    // Its own place, that nobody took, is still its own.
+    assert viewers_join(mut v, v4(2), "", .Some("b"), "x", 30_300) == .Ok("b")
+    assert viewers_join(mut v, v4(1), "", .Some("a"), "x", 40_302) == .Ok("a") && viewers_admit(mut v, .Some("a"), 40_303).is_ok()
+    // Asking again is no way back into a place that somebody else has by now.
+    assert viewers_join(mut v, v4(2), "", .Some("b"), "x", 40_304) == .Err(.Full) && viewers_count(v, 40_304) == 1
+}
+
 test "livelan load: who finds the house full counts once, until LiveLAN is switched on again" {
     let v = viewers_new()
     let _ = viewers_set_access(mut v, on("", 1))

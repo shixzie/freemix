@@ -1889,7 +1889,13 @@ PIN.
   cookie. The encoder writes one-second H.264/AAC HLS segments into a
   private temporary directory, so the delay is a few seconds. A change of
   source or PIN, or disabling, ends every session. A viewer is a session
-  that fetched media within ten seconds. Every request must carry one
+  that asked for media, or whose connection took bytes of it, within ten
+  seconds. In a full house two kinds of viewer give their place to the next
+  who asks: first one that has finished no whole segment for 30 seconds since
+  it took the place, then the quietest of an address that has at least two
+  places more than the newcomer's. With a place free nobody has to go. Who
+  has lost its place gets `503` like any other while the house is full, and
+  keeps its cookie. Every request must carry one
   `Host` naming an IP address, `localhost`, a single-label name, or a name
   under `.local`, `.lan`, `.home.arpa`, `.internal`, or `.localhost`
   (optionally with a port); any other is refused `421 Misdirected Request`

@@ -16,17 +16,17 @@ test "livelan load: Studio tells measured from calculated, says that the house i
         live_lan: freemix.protocol.LiveLanEntry { enabled: true, max_viewers: 2, has_pin: true },
     }
     assert lan_state_text(view) == "LIVE, 2 of 2 viewers, full, 14 were turned away, 6.0 Mbit/s (measured)"
-    assert lan_load_text(view) == "All 2 places taken: 8.2 Mbit/s, 4.1 each (calculated); 1 viewer missed pictures"
-    assert lan_state_text(view, .Es) == "EN VIVO, 2 de 2 espectadores, completo, 14 se quedaron fuera, 6.0 Mbit/s (medido)"
-    assert lan_load_text(view, .Es) == "Con los 2 puestos ocupados: 8.2 Mbit/s, 4.1 cada uno (calculado); 1 espectador perdió imágenes"
+    assert lan_load_text(view) == "All 2 places taken: 8.2 Mbit/s, 4.1 each (calculated)" && lan_missed_text(view) == "1 viewer missed pictures"
+    assert lan_state_text(view, .Es) == "EN VIVO, 2 de 2 espectadores, completo, 14 sin puesto, 6.0 Mbit/s (medido)"
+    assert lan_load_text(view, .Es) == "2 puestos ocupados: 8.2 Mbit/s, 4.1 cada uno (calculado)" && lan_missed_text(view, .Es) == "1 espectador con cortes"
     let text = outputs_text(view)
-    for part in ["  viewer 3: 4.1 Mbit/s\n", "  viewer 7: 1.9 Mbit/s, 9 s skipped, nothing for 3 s\n"] { assert text.contains(part) }
+    for part in ["  1 viewer missed pictures\n", "  viewer 3: 4.1 Mbit/s\n", "  viewer 7: 1.9 Mbit/s, 9 s skipped, nothing for 3 s\n"] { assert text.contains(part) }
     // A place is free and nobody was turned away.
     view.live_lan.max_viewers = 3
     let calm = status.clone()
     calm.load = .Some(freemix.protocol.LiveLanLoad { window_ms: 10_000, sent_kbps: 950, planned_seat_kbps: 4_128, planned_full_kbps: 12_384, turned_away: 0 })
     view.live_lan_status = .Some(calm)
-    assert lan_state_text(view) == "LIVE, 2 of 3 viewers, 0.9 Mbit/s (measured)"
+    assert lan_state_text(view) == "LIVE, 2 of 3 viewers, 0.9 Mbit/s (measured)" && lan_missed_text(view).is_empty()
     // Before there are figures, the line is as it was.
     status.load = .None
     view.live_lan_status = .Some(move status)

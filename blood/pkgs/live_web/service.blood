@@ -385,8 +385,9 @@ priv fn route_lan(mut c: Conn, mut v: Viewers, languages: [ViewerLanguage], r: R
         }
         match viewers_admit(mut v, r.session, now) {
             .Ok(root) => {
-                c.viewer = viewers_asked(mut v, r.session, leaf, r.method == "GET")
                 serve(mut c, root, .None, leaf, kind, r, now)
+                // Not for a name that is no file: anybody can ask for any number.
+                c.viewer = viewers_asked(mut v, r.session, leaf, c.file >= 0)
             }
             .Err(why) => refuse(mut c, why, now),
         }

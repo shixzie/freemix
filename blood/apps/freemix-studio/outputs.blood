@@ -136,14 +136,14 @@ priv fn lan_live_text(view: freemix.studio_admin.OutputView, status: freemix.pro
     if status.viewers >= view.live_lan.max_viewers { out.push(freemix.ui.guide_text(", full", ", completo").pick(lang)) }
     if load.turned_away > 0 {
         out.push(freemix.ui.guide_count(load.turned_away.to_u64(), ", {n} was turned away", ", {n} were turned away",
-            ", {n} se quedó fuera", ", {n} se quedaron fuera").pick(lang))
+            ", {n} sin puesto", ", {n} sin puesto").pick(lang))
     }
     let rate = mbit_text(load.sent_kbps)
     out.push(freemix.ui.guide_text(", ${rate} Mbit/s (measured)", ", ${rate} Mbit/s (medido)").pick(lang))
     out
 }
 
-/// What a full house would cost, and whether somebody already gets too little. Empty unless it is live
+/// What a full house would cost. Empty unless it is live
 /// and the connection stands.
 pub fn lan_load_text(view: freemix.studio_admin.OutputView, lang: freemix.ui.GuideLanguage = .En) -> str {
     if !view.online { return "" }
@@ -152,14 +152,19 @@ pub fn lan_load_text(view: freemix.studio_admin.OutputView, lang: freemix.ui.Gui
     let places = "${view.live_lan.max_viewers}"
     let full = mbit_text(load.planned_full_kbps)
     let seat = mbit_text(load.planned_seat_kbps)
-    let out = freemix.ui.guide_text("All ${places} places taken: ${full} Mbit/s, ${seat} each (calculated)",
-        "Con los ${places} puestos ocupados: ${full} Mbit/s, ${seat} cada uno (calculado)").pick(lang)
-    let short = load.viewers.filter({ row => row.skipped > 0 }).len()
-    if short > 0 {
-        out.push(freemix.ui.guide_count(short, "; {n} viewer missed pictures", "; {n} viewers missed pictures",
-            "; {n} espectador perdió imágenes", "; {n} espectadores perdieron imágenes").pick(lang))
-    }
-    out
+    freemix.ui.guide_text("All ${places} places taken: ${full} Mbit/s, ${seat} each (calculated)",
+        "${places} puestos ocupados: ${full} Mbit/s, ${seat} cada uno (calculado)").pick(lang)
+}
+
+/// Whether somebody gets too little already. It has a line of its own, so that nothing cuts it off.
+pub fn lan_missed_text(view: freemix.studio_admin.OutputView, lang: freemix.ui.GuideLanguage = .En) -> str {
+    if !view.online { return "" }
+    let .Some(status) = view.live_lan_status else { return "" }
+    let .Some(load) = status.load else { return "" }
+    let missed = load.viewers.filter({ row => row.skipped > 0 }).len()
+    if missed == 0 { return "" }
+    freemix.ui.guide_count(missed, "{n} viewer missed pictures", "{n} viewers missed pictures",
+        "{n} espectador con cortes", "{n} espectadores con cortes").pick(lang)
 }
 
 /// After this long without a request or a byte, a viewer's line says so. The page asks twice a second.
@@ -282,6 +287,8 @@ pub fn outputs_text(view: freemix.studio_admin.OutputView) -> str {
         if status.url.len() > 0 { out.push("  address ${status.url} (unencrypted)\n") }
         if view.online && status.load is .Some(load) {
             out.push("  ${lan_load_text(view)}\n")
+            let missed = lan_missed_text(view)
+            if !missed.is_empty() { out.push("  ${missed}\n") }
             for row in load.viewers { out.push("  ${lan_viewer_text(row)}\n") }
         }
     }

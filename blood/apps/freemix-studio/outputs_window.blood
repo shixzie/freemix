@@ -62,6 +62,7 @@ priv struct Board {
     priv source: Ref
     priv viewers: Ref
     priv load: TextLine
+    priv missed: TextLine
     priv pin: Ref
     priv clear: Ref
     priv hint: TextLine
@@ -227,6 +228,7 @@ priv fn build_board() -> Board needs { OutputKit, StudioWords } fails { OutputsE
     OutputKit.speak(pin, words("New LiveLAN PIN, 4 to 12 digits"))
     OutputKit.add(root, pin)
     let clear = check_box(root, picks, "Remove the current PIN", spot(262.0, 216.0, 185.0, 22.0))
+    let missed = text_line(root, 455.0, 218.0, 205.0)
     let hint = text_line(root, 140.0, 244.0, 520.0)
     let apply = push_button(root, picks, "Apply", TAG_APPLY, spot(134.0, 268.0, 110.0, 28.0), .Primary)
     let revert = push_button(root, picks, "Revert", TAG_REVERT, spot(246.0, 268.0, 110.0, 28.0))
@@ -249,7 +251,7 @@ priv fn build_board() -> Board needs { OutputKit, StudioWords } fails { OutputsE
     let undo = push_button(parent, picks, "Undo Show Edit", TAG_UNDO, spot(14.0, 620.0, 150.0, 28.0))
     let redo = push_button(parent, picks, "Redo Show Edit", TAG_REDO, spot(166.0, 620.0, 150.0, 28.0))
     let note = text_line(parent, 20.0, 654.0, 640.0)
-    Board { win, picks, header, link, lan, address, enable, source, viewers, load, pin, clear, hint, apply, revert, still,
+    Board { win, picks, header, link, lan, address, enable, source, viewers, load, missed, pin, clear, hint, apply, revert, still,
         recorders, streams, group, more, undo, redo, note, controls: root, pages, panel, mixes, stingers, sheet, roster, natives, faces }
 }
 
@@ -485,6 +487,7 @@ priv fn paint_controls(mut b: Board, view: freemix.studio_admin.OutputView, now:
     let editable = view.online && view.edit_refusal is .None
     put(mut b.lan, if view.online { lan_state_text(view, b.lang) } else { freemix.ui.guide_text("Unknown while offline", "Sin conexión, estado desconocido").pick(b.lang) })
     put(mut b.load, lan_load_text(view, b.lang))
+    put(mut b.missed, lan_missed_text(view, b.lang))
     let url = match view.live_lan_status { .Some(status) if view.online && status.url.len() > 0 => status.url.clone(), _ => "None" }
     put(mut b.address, url)
     for control in [b.enable, b.source, b.viewers, b.pin] { OutputKit.enable(control, editable) }

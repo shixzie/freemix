@@ -36,6 +36,8 @@ priv struct Session {
     number: u64
     /// When it first got media.
     began: Option<u64> = .None
+    /// When it took the place it has. Each time anew, unlike `began`.
+    seated: u64 = 0
     /// When it last had a whole segment.
     finished: u64 = 0
     /// The newest segment it asked for, and how many it jumped over.
@@ -121,6 +123,12 @@ priv fn viewers_publish(mut v: Viewers, root: Root) {
 
 priv fn Session.counts(s: Session, now: u64) -> bool {
     s.watching && now.saturating_sub(s.seen) < WEB_VIEWER_WINDOW_MS
+}
+
+/// Notes a sign of life that is no media. Who had lost its place does not get it back by this.
+priv fn Session.touch(mut s: Session, now: u64) {
+    if !s.counts(now) { s.watching = false }
+    s.seen = now
 }
 
 priv fn viewers_count(v: Viewers, now: u64) -> u64 {
@@ -221,8 +229,15 @@ priv fn viewers_failed(mut v: Viewers, at: Option<u64>, address: std.sys.IpAddr,
     v.failures[i] = f
 }
 
+/// Whether `address` has to be told that every seat is taken and nobody gives way.
+priv fn viewers_full(mut v: Viewers, seats: u64, address: std.sys.IpAddr, now: u64) -> bool {
+    if viewers_count(v, now) < seats || viewers_displaced(v, address, now) is .Some(_) { return false }
+    viewers_turn_away(mut v, address)
+    true
+}
+
 /// Checks `pin` and opens a session named `fresh`, or keeps the caller's live one, so a page that
-/// joins again is not refused by the seat it already holds.
+/// joins again is not refused by the seat it already holds. One that lost its seat hears that the house is full.
 priv fn viewers_join(
     mut v: Viewers, address: std.sys.IpAddr, pin: str, current: Option<str>, fresh: str, now: u64,
 ) -> Result<str, Refusal> {
@@ -249,14 +264,12 @@ priv fn viewers_join(
     }
     if current is .Some(token) {
         if viewers_find(v, token) is .Some(i) {
-            v.sessions[i].seen = now
+            v.sessions[i].touch(now)
+            if !v.sessions[i].watching && viewers_full(mut v, access.max_viewers, address, now) { return .Err(.Full) }
             return .Ok(token.clone())
         }
     }
-    if viewers_count(v, now) >= access.max_viewers && viewers_displaced(v, address, now) is .None {
-        viewers_turn_away(mut v, address)
-        return .Err(.Full)
-    }
+    if viewers_full(mut v, access.max_viewers, address, now) { return .Err(.Full) }
     if v.sessions.len() >= MAX_SESSIONS {
         // At most 32 sessions are watching, so one that is not always exists.
         let oldest: Option<u64> = .None
@@ -289,10 +302,11 @@ priv fn viewers_admit(mut v: Viewers, token: Option<str>, now: u64) -> Result<Ro
         }
     }
     let .Some(root) = v.media.clone() else {
-        v.sessions[i].seen = now
+        v.sessions[i].touch(now)
         return .Err(.Off)
     }
-    if !v.sessions[i].counts(now) && viewers_count(v, now) >= access.max_viewers {
+    let seated = v.sessions[i].counts(now)
+    if !seated && viewers_count(v, now) >= access.max_viewers {
         let address = v.sessions[i].address
         let .Some(leaving) = viewers_displaced(v, address, now) else {
             viewers_turn_away(mut v, address)
@@ -303,6 +317,7 @@ priv fn viewers_admit(mut v: Viewers, token: Option<str>, now: u64) -> Result<Ro
     }
     v.sessions[i].seen = now
     v.sessions[i].watching = true
+    if !seated { v.sessions[i].seated = now }
     if v.sessions[i].began is .None { v.sessions[i].began = .Some(now) }
     v.sessions[i].stream = .Some(v.stream)
     .Ok(root)

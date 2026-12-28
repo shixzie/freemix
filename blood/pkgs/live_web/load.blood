@@ -22,7 +22,7 @@ priv fn segment_number(leaf: str) -> Option<u64> {
     try std.num.parse_u64(leaf[4..leaf.len() - 4])
 }
 
-/// Notes which file the viewer asked for and returns the viewer's number. Segments it jumped over were never seen.
+/// Notes which file the viewer was given and returns the viewer's number. Segments it jumped over were never seen.
 priv fn viewers_asked(mut v: Viewers, token: Option<str>, leaf: str, whole: bool) -> u64 {
     let .Some(named) = token else { return 0 }
     let .Some(i) = viewers_find(v, named) else { return 0 }
@@ -93,9 +93,9 @@ priv fn viewers_turn_away(mut v: Viewers, address: std.sys.IpAddr) {
     v.turned.push(address)
 }
 
-/// How long this viewer has not finished a whole segment.
+/// How long this viewer has not finished a whole segment in the place it has now.
 priv fn Session.idle_for(s: Session, now: u64) -> u64 {
-    now.saturating_sub(std.num.max<u64>(s.finished, s.began ?? now))
+    now.saturating_sub(std.num.max<u64>(s.finished, s.seated))
 }
 
 /// The viewer that has gone longest without a whole segment, if that is `TRICKLE_MS` or more.
