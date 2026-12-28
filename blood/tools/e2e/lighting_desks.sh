@@ -4,6 +4,9 @@
 . tools/e2e/lib.sh
 [ "$(uname -s)" = Linux ] || lacks "Linux: other systems have one loopback address"
 need python3
+# A sender that shares nothing with this repository, exactly the release we know.
+python3 -m pip install -q --disable-pip-version-check --no-deps --only-binary :all: --require-hashes --target "$FM_WORK/sacn" \
+    -r tools/e2e/lighting_requirements.txt >"$FM_WORK/pip.log" 2>&1 || { tail -5 "$FM_WORK/pip.log"; fail "cannot install the sACN sender"; }
 need_binary freemixd
 need_binary freemix-cli
 pick_ports

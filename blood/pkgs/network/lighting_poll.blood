@@ -106,3 +106,10 @@ pub fn LightingProtocol.is_other(p: LightingProtocol, b: [u8]) -> bool {
         .Sacn => b.len >= 22 && dmx_matches(b[4..13], b"ASC-E1.17") && std.bytes.load_u32_be(b, 18) != 4
     }
 }
+
+/// An sACN packet with start code DD: priorities for single channels, which many consoles send beside their levels.
+/// FreeMix takes a desk whole or not at all, so it uses none of them.
+pub fn LightingProtocol.is_channel_priority(p: LightingProtocol, b: [u8]) -> bool {
+    p == .Sacn && b.len > 126 && b[125] == 0xdd && dmx_matches(b[4..13], b"ASC-E1.17") && std.bytes.load_u32_be(b, 18) == 4 &&
+        std.bytes.load_u32_be(b, 40) == 2
+}

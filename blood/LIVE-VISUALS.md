@@ -272,7 +272,8 @@ port they send from, name them in the row:
   because the channels are positions of faders, mutes and buttons. The
   highest sACN priority counts, and at the same priority the desk that is
   named first. Art-Net has no priority, so the order of the names alone
-  decides. sACN priority for single channels (start code DD) is ignored.
+  decides. sACN priority for single channels (start code DD) is ignored,
+  and the daemon's standard error says so once.
   For two desks that work at the same time, use two universes. FreeMix
   handles four desks for each universe and two sources (sACN senders or
   Art-Net physical ports) for each desk.

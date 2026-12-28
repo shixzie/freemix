@@ -118,6 +118,12 @@ priv fn lighting_datagram(mut port: LightingPort, from: std.sys.SocketAddr, byte
         return false
     }
     if group.is_none() && lighting_asked(mut port, from, bytes, now_ms) { return false }
+    if port.protocol.is_channel_priority(bytes) {
+        // Dropped whole: it sets nothing, and it does not keep a desk alive that sends no levels.
+        let .V4 { ip, .. } = from else { return false }
+        if port.channel_priority.is_none() { port.channel_priority = .Some(ip) }
+        return false
+    }
     let parsed = if bytes.len >= LIGHTING_BUFFER { Option<freemix.network.LightingPacket>.None } else { (try port.protocol.parse(bytes)).ok() }
     let .Some(packet) = parsed else {
         if !port.protocol.is_other(bytes) { port.count.unusable += 1 }
@@ -279,8 +285,13 @@ priv fn lighting_watch(mut desk: LightingDesk, peer: std.sys.SocketAddr, now_ms:
     desk.shown = LightingShown { live, rival, at_ms: .Some(now_ms) }
 }
 
-/// Tells of packets that were thrown away, at most once in ten seconds for each port.
+/// Tells of packets that were thrown away, at most once in ten seconds for each port, and of priorities for single
+/// channels once in all.
 priv fn lighting_tally(mut port: LightingPort, now_ms: u64) needs { std.sys.Stdio } {
+    if !port.channel_priority_told && port.channel_priority is .Some(desk) {
+        port.channel_priority_told = true
+        std.sys.Stdio.eprintln("freemixd: lighting port ${port.bind.text()}: ${desk.text()} sends priorities for single channels (start code DD), which are ignored, the priority of its universe counts")
+    }
     let .Some(since) = port.count.since_ms else {
         port.count.since_ms = .Some(now_ms)
         return

@@ -141,6 +141,32 @@ priv fn dk_levels(art: bool, cid: u8, sequence: u8, slots: [u8]) -> Vec<u8> fail
     packet.encode()?
 }
 
+test "lighting desks: priorities for single channels are dropped, told once, and keep no silent desk alive" {
+    let plan = lighting_plan(dk_file()?, rend_project()?, [], .None)?
+    provide { std.sys.Stdio.Capture, LightingQueue.Live } {
+        // As consoles send it: one of each kind, under one count.
+        for n in 0..4u64 {
+            let at = 1_000 + n * 50
+            assert lighting_datagram(mut plan.ports[0], dk_at(2, 40_001), dk_sacn(42, 1, (2 * n + 1).to_u8(), 100, [0, 9])?, at)
+            let priorities = dk_sacn(42, 1, (2 * n + 2).to_u8(), 100, [255, 200])?
+            priorities[125] = 0xdd
+            assert !lighting_datagram(mut plan.ports[0], dk_at(2, 40_001), priorities, at + 1)
+            assert !lighting_controls(mut plan.ports, at + 2)
+        }
+        assert LightingQueue.looks(1).is_none() && plan.ports[0].count.unusable == 0 && plan.ports[0].count.strangers == 0
+        // The levels stop at 1,150 and the priorities go on.
+        for at in [2_000u64, 3_000, 3_640] {
+            let priorities = dk_sacn(42, 1, 9, 100, [0, 200])?
+            priorities[125] = 0xdd
+            assert !lighting_datagram(mut plan.ports[0], dk_at(2, 40_001), priorities, at)
+            assert !lighting_controls(mut plan.ports, at)
+        }
+        assert lighting_controls(mut plan.ports, 3_650) && plan.ports[0].desks[0].receiver.live().is_none()
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        assert text == "freemixd: lighting universe 42: 127.0.0.2 is live\nfreemixd: lighting port 127.0.0.1:5568: 127.0.0.2 sends priorities for single channels (start code DD), which are ignored, the priority of its universe counts\nfreemixd: lighting universe 42: no desk (silent for 2.5 s)\n"
+    }
+}
+
 test "lighting desks: stats name the live desk and the packets of strangers by number" {
     let plan = lighting_plan(dk_file()?, rend_project()?, [], .None)?
     provide { std.sys.Stdio.Capture, LightingQueue.Off } {

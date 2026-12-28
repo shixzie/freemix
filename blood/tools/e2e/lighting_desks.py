@@ -1,4 +1,5 @@
-"""Two desks, multicast, polls and a flood, from a sender that shares no code with the daemon. Loopback only."""
+"""Two desks, multicast, polls and a flood, from a sender that shares no code with the daemon, and a desk that is the
+Python package `sacn`. Loopback only."""
 import multiprocessing
 import os
 import random
@@ -195,6 +196,41 @@ def run():
                     joined.append(name)
             assert joined == ["lo"], joined
             print("PASS a synchronized stream is used at once, and multicast is heard from granted desks, on the granted interface only")
+
+            # Somebody else's sender, at the backup desk's address. Before each packet of levels it sends one with
+            # start code DD, here with zero for every channel: "do not use my levels".
+            sys.path.append(str(work / "sacn"))
+            import sacn as package
+            steady = (main, [OPEN, 70, 10, 0])
+            still = shown()
+            ends = log.read_text().count("(stream ended)")
+            foreign = package.sACNsender(bind_address=BACKUP, bind_port=0, source_name="Another desk", cid=(7,) * 16,
+                                         universeDiscovery=False)
+            foreign.manual_flush = True
+            foreign.start()
+            try:
+                foreign.activate_output(universe)
+                out = foreign[universe]
+                out.multicast, out.priority = True, 150
+                out.per_address_priority = (0,) * 512
+                out.dmx_data = (OPEN, 20, 20, 255)
+                foreign.manual_flush = False
+                standing(2, steady)
+                assert "(priority 150 over 100)" in log.read_text() and shown() == still, (still, shown())
+                out.dmx_data = (OPEN, 80, 20, 255)
+                hold(0.5, steady)
+                assert shown() == (decibel(80), still[1], still[2]), (still, shown())
+                foreign.deactivate_output(universe)
+                until = time.monotonic() + 2
+                while log.read_text().count("(stream ended)") == ends:
+                    assert time.monotonic() < until, "the package's end of its stream is not heard"
+                    hold(0.1, steady)
+                standing(1, steady)
+            finally:
+                foreign.stop()
+            assert len(changes) == count, changes[count:]
+            assert log.read_text().count("priorities for single channels") == 1
+            print("PASS the package sacn 1.11.0 takes over by multicast, moves one control and ends; its priorities for single channels are ignored and told once")
 
             ask = b"Art-Net\0\0\x20\0\x0e\0\0"
             for address in (MAIN, BACKUP, STRANGER):

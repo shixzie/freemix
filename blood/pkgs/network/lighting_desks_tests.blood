@@ -182,3 +182,15 @@ test "vj lighting desks: 20000 damaged packets are refused or read within their 
     // Some have only a damaged level, name or sequence, and are read.
     assert read > 100
 }
+
+test "vj lighting desks: a packet of priorities for single channels is known as such and never read as levels" {
+    let bytes = independent(false)
+    assert !LightingProtocol.Sacn.is_channel_priority(bytes.view_of())
+    bytes[125] = 0xdd
+    assert LightingProtocol.Sacn.is_channel_priority(bytes.view_of()) && !LightingProtocol.ArtNet.is_channel_priority(bytes.view_of())
+    assert (try SacnData.parse(bytes.view_of())).is_err() && !LightingProtocol.Sacn.is_other(bytes.view_of())
+    // Any other start code, and a packet that is too short.
+    assert !LightingProtocol.Sacn.is_channel_priority(bytes.view_of()[0..126])
+    bytes[125] = 0x17
+    assert !LightingProtocol.Sacn.is_channel_priority(bytes.view_of())
+}
