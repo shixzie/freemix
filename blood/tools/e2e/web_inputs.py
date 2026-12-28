@@ -23,9 +23,24 @@ def run(browser, held):
         """Marks this document, so that `after` cannot take it for the one that follows."""
         page.run("(()=>{document.documentElement.setAttribute('data-left','1');return 1})()")
 
+    steps, unsure = [], []
+
     def after(what, true):
-        wait(what, 10, lambda: true(rows()))
-        wait("the next page", 10, lambda: page.safe("document.readyState==='complete'&&!document.documentElement.hasAttribute('data-left')&&!!document.getElementById('input-new')"))
+        """The show has the change, and then the next page is there. While the disk takes longer for a change than a page
+        waits, that page says that the show did not confirm it: whoever reads this looks at the show and goes back."""
+        wait(what, 10, true)
+        there = "document.readyState==='complete'&&!document.documentElement.hasAttribute('data-left')&&"
+        no = there + "(document.querySelector('main>b')||{}).textContent==='FreeMix / 503'"
+        wait("the page after " + what, 10, lambda: page.safe(there + "!!document.getElementById('input-new')") or page.safe(no))
+        steps.append(what)
+        if page.safe(no):
+            unsure.append(what); print("  info no answer in time for %s: %s" % (what, page.run("document.querySelector('h1').textContent")), flush=True)
+            page.open(show.url + "/inputs?lang=en")
+
+    def confirmed(name):
+        """Such an answer is right on a slow disk, but it must not be the rule."""
+        check(name + ": the show confirmed most changes in time", 3 * len(unsure) <= len(steps), "%d of %d not" % (len(unsure), len(steps)))
+        page.clean(name, faults=bool(unsure))
 
     def add(name):
         """A new input of the chosen source, by hand."""
@@ -44,21 +59,21 @@ def run(browser, held):
     own = "|".join(["Color bars", "Black", "Program feed", "Preview feed"] + ["Virtual input of #%d · %s" % row[:2] for row in first])
     check("bars, black, the feeds and every input are offered, and no address or path", offered() == own, offered())
     add("Mistake")
-    after("the mistaken input", lambda r: r[-1][1] == "Mistake")
+    after("the mistaken input", lambda: rows()[-1][1] == "Mistake")
     gone = rows()[-1][0]
     send("section.row", "undo")
-    after("the undo", lambda r: len(r) == len(first))
+    after("the undo", lambda: len(rows()) == len(first))
     add("Test card")
-    after("the new input", lambda r: len(r) == len(first) + 1)
+    after("the new input", lambda: len(rows()) == len(first) + 1)
     new = rows()[-1][0]
     check("Enter adds it at the end, with its name", rows()[-1][1:] == ("Test card", False), str(rows()[-1]))
     check("the number of the undone input is not used again", new > gone, "%d after %d" % (new, gone))
 
     send("#input-%d" % new, "up")
-    after("its new place", lambda r: r[-2][0] == new)
+    after("its new place", lambda: rows()[-2][0] == new)
     check("it moves up one place", True)
     send("section.row", "undo")
-    after("its old place", lambda r: r[-1][0] == new)
+    after("its old place", lambda: rows()[-1][0] == new)
     check("undo moves it back", True)
 
     # An administrator admits a sender; the page may use it and has no way to admit one.
@@ -67,23 +82,24 @@ def run(browser, held):
     check("an admitted source is offered by its name alone", "Truck" in offered() and "srt" not in page.run("document.documentElement.outerHTML").lower(), offered())
     page.run("(()=>{const s=document.querySelector('#input-%d select');s.closest('details').open=true;s.value=[...s.options].find(o=>o.textContent==='Truck').value;return 1})()" % new)
     revision = show.status()["revision"]
+    leave()
     page.press("#input-%d button[value=input-replace]" % new)
-    wait("the replacement", 10, lambda: show.status()["revision"] > revision)
+    after("the replacement", lambda: show.status()["revision"] > revision)
     listed = show.cli("remote", "127.0.0.1:%d" % show.control, "source", "list")
     check("the input has the admitted source and kept its name", rows()[-1][:2] == (new, "Test card"), listed.strip()[-200:])
 
     page.open(show.url + "/inputs?lang=en")
     send("#input-%d" % new, "input-close")
-    after("it is closed", lambda r: r[-1][2])
+    after("it is closed", lambda: rows()[-1][2])
     send("#input-%d" % new, "input-open")
-    after("it is open", lambda r: not r[-1][2])
+    after("it is open", lambda: not rows()[-1][2])
     check("it closes and opens again", True)
     air = show.status()["realized_program"]
 
     # A second input of the one on air, with a look of its own.
     page.run("(()=>{const s=document.querySelector('#input-new select');s.value='input-%d';return 1})()" % air)
     add("Close-up")
-    after("the virtual input", lambda r: r[-1][1] == "Close-up")
+    after("the virtual input", lambda: rows()[-1][1] == "Close-up")
     close = rows()[-1][0]
     seen = lambda n: [i for i in show.status()["inputs"] if i["id"] == n][0]
     source = seen(air)
@@ -102,7 +118,7 @@ def run(browser, held):
 
     fill(fields)
     send("#input-%d" % close, "input-look")
-    wait("the new look", 10, lambda: seen(close)["look"]["opacity"] == 128)
+    after("the new look", lambda: seen(close)["look"]["opacity"] == 128)
     look = seen(close)["look"]
     check("its crop, place, mask, opacity, camera position and effect are saved", look["crop"] == {"x": 10, "y": 20, "width": 640, "height": 360} and look["place"] == {"x": -5, "y": 0, "width": 960, "height": 540}
           and look["effects"] == [{"name": "flip", "parameters": [1, 0]}] and look["mask"] == {"x": 0, "y": 1, "width": 320, "height": 180, "invert": True}
@@ -121,11 +137,11 @@ def run(browser, held):
     wide = page.run("[document.documentElement.scrollWidth,innerWidth]")
     check("the page fits", wide[0] <= wide[1], wide)
     add("Taken back")
-    after("one more input", lambda r: r[-1][1] == "Taken back")
+    after("one more input", lambda: rows()[-1][1] == "Taken back")
     spent = rows()[-1][0]
     send("section.row", "undo")
-    after("its undo", lambda r: r[-1][0] == close)
-    page.clean("graphics")
+    after("its undo", lambda: rows()[-1][0] == close)
+    confirmed("graphics")
     other.clean("operator")
 
     # The show ends as an operator ends it, and starts again from its files.
@@ -139,7 +155,7 @@ def run(browser, held):
     page.open(show.url + "/inputs?lang=en")
     check("the page shows that look again", *shown())
     add("After the restart")
-    after("an input after the restart", lambda r: r[-1][1] == "After the restart")
+    after("an input after the restart", lambda: rows()[-1][1] == "After the restart")
     check("its number was never used before, not even by the undone input", rows()[-1][0] > spent, "%d after %d" % (rows()[-1][0], spent))
 
     # The mask that is saved does not fit into so small a crop.
