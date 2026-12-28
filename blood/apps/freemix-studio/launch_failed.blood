@@ -41,9 +41,22 @@ pub struct LaunchFailure {
 
 priv fn launch_not_started() -> LaunchFailure { LaunchFailure { what: freemix.ui.guide_text("freemixd could not be started.", "No se pudo iniciar freemixd.") } }
 
+/// What Linux and macOS answer when a user may not run a file.
+priv const LAUNCH_EACCES: i32 = 13
+
+/// Why the system did not run the program at all. Standard error has the error as it came.
+priv fn launch_not_run(plan: LaunchPlan, error: freemix.process.ProcError) -> LaunchFailure {
+    let .SpawnFailed { program, code } = error else { return launch_not_started() }
+    let path = launch_redact(plan, program)
+    let what = if code == std.os.ENOENT { freemix.ui.guide_text("freemixd could not be started: ${path} is missing.", "No se pudo iniciar freemixd: falta ${path}.") }
+        else if code == LAUNCH_EACCES { freemix.ui.guide_text("freemixd could not be started: this user may not run ${path}.", "No se pudo iniciar freemixd: este usuario no puede ejecutar ${path}.") }
+        else { freemix.ui.guide_text("freemixd could not be started: the system refused ${path} with error ${code}.", "No se pudo iniciar freemixd: el sistema rechazó ${path} con el error ${code}.") }
+    LaunchFailure { what }
+}
+
 /// `message` names the fault, in English.
 priv fn launch_refused(message: str) -> LaunchFailure {
-    LaunchFailure { what: freemix.ui.guide_text("Studio could not start the show: ${message}", "Studio no pudo iniciar el programa: ${message}") }
+    LaunchFailure { what: freemix.ui.guide_text("Studio could not start the show: ${message}", "Studio no pudo iniciar la producción: ${message}") }
 }
 
 priv fn launch_ended_alone(exit: freemix.process.ProcExit) -> freemix.ui.GuideText {
@@ -71,7 +84,7 @@ priv fn launch_joined_ended() -> LaunchFailure {
 
 priv fn launch_joined_silent() -> LaunchFailure {
     LaunchFailure { what: freemix.ui.guide_text("Studio joined the running freemixd, but its control address does not answer. The show was left running.",
-        "Studio se unió al freemixd en marcha, pero su dirección de control no responde. El programa sigue en marcha.") }
+        "Studio se unió al freemixd en marcha, pero su dirección de control no responde. La producción sigue en marcha.") }
 }
 
 priv fn launch_too_short() -> LaunchFailure {
@@ -122,7 +135,7 @@ priv fn launch_last_words(words: str) -> str {
     out
 }
 
-priv fn launch_failed_title() -> freemix.ui.GuideText { freemix.ui.guide_text("The show did not start", "El programa no se inició") }
+priv fn launch_failed_title() -> freemix.ui.GuideText { freemix.ui.guide_text("The show did not start", "La producción no se inició") }
 
 /// What happened in the operator's language, then the daemon's words as it wrote them.
 priv fn launch_failed_text(why: LaunchFailure, lang: freemix.ui.GuideLanguage = .En) -> str needs { StudioWords } {

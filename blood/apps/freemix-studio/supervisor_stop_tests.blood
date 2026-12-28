@@ -24,6 +24,8 @@ priv struct SstScript {
     /// The first `crashes` children end by themselves, with `crash`.
     crashes: u64 = 0
     crash: freemix.process.ProcExit = .Code { code: 7 }
+    /// The system runs no child at all, for this reason.
+    refused: Option<i32> = .None
     ready: bool = true
     /// The turn after which the window closes, a signal comes or the task is cancelled.
     close_at: u64 = 1_000_000
@@ -101,6 +103,7 @@ priv layer SstWorld(script: SstScript, door: std.sync.Channel<bool>): LaunchHost
     fn say(line: str) { world.with { mut w => w.said.push(line.clone()) } }
 
     fn start(_spec: freemix.process.ProcSpec) -> u64 fails { freemix.process.ProcError } {
+        if script.refused is .Some(code) { fail freemix.process.ProcError.SpawnFailed { program: "/opt/freemixd", code } }
         world.with { mut w =>
             w.children.push(SstChild {})
             w.children.len()
