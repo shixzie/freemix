@@ -77,7 +77,7 @@ test "list turn: a command that comes when the list is next does not take the fr
             for frame in 1..=5 { assert lct_next(state, media, desk, frame) == 0 }
             assert ltt_send(state, media, desk, "before", ltt_take(8))
             assert lct_next(state, media, desk, 6) == 0 && ltt_item(state) == 4
-            assert disk.turn()
+            assert ltt_writes(state) && disk.turn()
             turn_peers(state, media, desk, 0)
             assert ltt_revision(state) == 1 && (desk.with { d => d.waiting.is_empty() })
             // Nothing waits and the journal is free, but the list has asked for it.
@@ -85,11 +85,11 @@ test "list turn: a command that comes when the list is next does not take the fr
             turn_peers(state, media, desk, 0)
             assert !ltt_writes(state)
             assert lct_next(state, media, desk, 7) == 0 && ltt_writes(state)
-            assert disk.turn()
+            assert ltt_writes(state) && disk.turn()
             turn_peers(state, media, desk, 0)
             assert ltt_revision(state) == 2 && ltt_item(state) == 7 && ltt_writes(state)
             assert (state.with { core => core.show().current_program() }) == .Some(p.inputs[2].id)
-            assert disk.turn()
+            assert ltt_writes(state) && disk.turn()
             turn_peers(state, media, desk, 0)
             assert ltt_revision(state) == 3 && (state.with { core => core.show().current_program() }) == .Some(p.inputs[3].id)
             freemix.persistence.JournalLane.close()
@@ -113,10 +113,10 @@ test "list turn: a list that a Pause has stopped gives its turn back to the comm
             assert ltt_send(state, media, desk, "pause", .Media { input: freemix.protocol.WireInputId { value: p.inputs[0].id.value }, operation: .Pause })
             assert lct_next(state, media, desk, 6) == 0
             assert ltt_send(state, media, desk, "behind", ltt_take(10))
-            assert disk.turn()
+            assert ltt_writes(state) && disk.turn()
             turn_peers(state, media, desk, 0)
             assert lct_next(state, media, desk, 7) == 0 && ltt_revision(state) == 1
-            assert disk.turn()
+            assert ltt_writes(state) && disk.turn()
             // The Pause is in the show. The list was next, and in this frame it does not ask any more.
             turn_peers(state, media, desk, 0)
             assert ltt_revision(state) == 2 && !ltt_writes(state)
@@ -149,7 +149,7 @@ test "list turn: when no more frames come the commands do not wait for the list"
             assert ltt_send(state, media, desk, "before", ltt_take(8))
             assert lct_next(state, media, desk, 6) == 0
             assert ltt_send(state, media, desk, "after", ltt_take(10))
-            assert disk.turn()
+            assert ltt_writes(state) && disk.turn()
             turn_peers(state, media, desk, 0)
             assert ltt_revision(state) == 1 && !ltt_writes(state) && (desk.with { d => d.waiting.len() }) == 1
             // The daemon stops: it goes on until the queue is empty.
