@@ -3,7 +3,7 @@ namespace freemixd_main
 // A camera driver in memory. The public typed bytes must agree with
 // these independent ABI values. No device node or network is touched.
 @derive(Copy, Eq)
-priv enum UvcFault { None, Denied, Sibling, Bus, Label, Before617, Disabled, BadId, Input, MissingLens, Stuck, Late, Slow, Unplug, Interrupted }
+priv enum UvcFault { None, Denied, Sibling, Bus, Label, Before617, Disabled, BadId, Input, MissingLens, Stuck, Late, Slow, Travels, Unplug, Interrupted }
 
 priv struct UvcFixture {
     now: u64 = 0
@@ -13,6 +13,8 @@ priv struct UvcFixture {
     asked: u64 = 0
     writes: Vec<(u32, i32)> = []
     values: [i32; 5] = [0, 0, 150, 70, 0]
+    // With `.Travels` pan and tilt are on their way here until `at`.
+    goals: [i32; 2] = [0, 0]
 }
 
 priv fn uvc_text(mut b: [u8], at: u64, text: str) {
@@ -65,6 +67,13 @@ priv fn uvc_mock_control(mut s: UvcFixture, request: u64, mut b: [u8]) -> i32 {
     let value = std.bytes.load_u32_le(b, 4).cast_signed()
     s.writes.push((id, value))
     if s.fault == .Interrupted { return 4 }
+    if s.fault == .Travels && i < 2 {
+        // One control on the wire: the driver reads the other axis back
+        // from the camera and sends it again as an order.
+        s.goals = [s.values[0], s.values[1]]
+        s.goals[i] = value
+        return 0
+    }
     if s.fault != .Stuck { s.values[i] = value }
     0
 }
@@ -100,7 +109,15 @@ priv service UvcLab {
 priv layer UvcMemory: freemix.devices.V4l2Door, UvcLab, std.sys.Clock {
     let state: std.sync.Mutex<UvcFixture> = std.sync.Mutex.new(UvcFixture {})
     fn fault(value: UvcFault) { state.with { mut s => s.fault = value } }
-    fn at(ms: u64) { state.with { mut s => s.now = ms } }
+    fn at(ms: u64) {
+        state.with { mut s =>
+            s.now = ms
+            if s.fault == .Travels {
+                s.values[0] = s.goals[0]
+                s.values[1] = s.goals[1]
+            }
+        }
+    }
     fn place(axis: u64, raw: i32) { state.with { mut s => s.values[axis] = raw } }
     fn writes() -> Vec<(u32, i32)> { state.with { s => s.writes.clone() } }
     fn counts() -> (u64, u64, u64) { state.with { s => (s.opened, s.closed, s.asked) } }

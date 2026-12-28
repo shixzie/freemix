@@ -21,6 +21,8 @@ priv struct UvcRun {
     since: u64 = 0
     // Where the camera was sent when it came to rest one step beside it.
     asked: Option<UvcSample> = .None
+    // Of two axes the one that had to wait goes first next time.
+    tilt_first: bool = false
     // Distance already advanced by rounding up the first small nudge.
     advance: [i32; 4] = [0; 4]
 }
@@ -79,16 +81,26 @@ priv fn uvc_goal(mut run: UvcRun, device: UvcDevice, here: UvcSample, motion: fr
 
 /// Stop cancels an outstanding finite step by asking for the position just
 /// read on those axes. It never changes mode.
+///
+/// Pan and tilt are one control of a USB camera. For the axis that is not
+/// written the kernel sends what it holds, and of a camera that reports
+/// its own changes that is the place it is passing: the second write would
+/// end the first move. There the second axis waits for the next step.
 priv fn uvc_send(
-    device: UvcDevice, order: freemix.ptz.UvcOrder, mut sent: UvcSample, goal: UvcSample, before: u64,
+    mut run: UvcRun, device: UvcDevice, order: freemix.ptz.UvcOrder, mut sent: UvcSample, goal: UvcSample, before: u64,
 ) needs { freemix.devices.V4l2Door, freemix.ptz.PtzDesk, std.sys.Clock } fails { freemix.ptz.UvcLoss } {
-    if sent.at.pan != goal.at.pan {
-        if !uvc_write(device, order, device.pan, goal.at.pan, before)? { return }
-        sent.at.pan = goal.at.pan
-    }
-    if sent.at.tilt != goal.at.tilt {
-        if !uvc_write(device, order, device.tilt, goal.at.tilt, before)? { return }
-        sent.at.tilt = goal.at.tilt
+    let both = sent.at.pan != goal.at.pan && sent.at.tilt != goal.at.tilt && order.motion != .Stop
+    let turns = if both && run.tilt_first { [true, false] } else { [false, true] }
+    for tilt in turns {
+        let axis = if tilt { device.tilt } else { device.pan }
+        let step = if tilt { goal.at.tilt } else { goal.at.pan }
+        if step == (if tilt { sent.at.tilt } else { sent.at.pan }) { continue }
+        if !uvc_write(device, order, axis, step, before)? { return }
+        if tilt { sent.at.tilt = step } else { sent.at.pan = step }
+        if !both { continue }
+        both = false
+        run.tilt_first = !tilt
+        if uvc_read(device.fd, axis)?.1 != step * axis.step { break }
     }
     if sent.at.zoom != goal.at.zoom && device.zoom is .Some(r) && goal.at.zoom is .Some(z) {
         if !uvc_write(device, order, r, z, before)? { return }
@@ -190,7 +202,7 @@ priv fn uvc_move(
         // Keep only the issued steps if Stop arrives between axes.
         run.still = .None
         let sent = from
-        uvc_send(device, order, mut sent, goal, now.saturating_add(UVC_STEP_MS))?
+        uvc_send(mut run, device, order, mut sent, goal, now.saturating_add(UVC_STEP_MS))?
         uvc_unsent(mut run, was, sent, goal)
         if sent != from {
             run.pending = .Some(sent)
