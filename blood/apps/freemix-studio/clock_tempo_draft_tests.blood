@@ -26,9 +26,9 @@ test "beat transport: typed tempo text survives another edit, a closed sheet and
     s.tempo_text = CTT_TYPED.clone()
     let next = ckt_tempo(.Graphics, true)
     clock_page_sync(mut s, next, 1_100)
-    assert s.tempo_text == CTT_TYPED && s.warn && s.note.en.contains("Somebody changed the show tempo")
+    assert s.tempo_text == CTT_TYPED && s.tempo_conflict && clock_page_hint(s, next).en.contains("The show tempo changed since you typed")
     for _ in 0..2 { assert ckt_press(mut s, next, CK_BEATS).is_none() }
-    assert s.sheet == .Tempo && s.tempo_text == CTT_TYPED && s.note.es.contains("tempo del proyecto")
+    assert s.sheet == .Tempo && s.tempo_text == CTT_TYPED && s.tempo_conflict
     assert clock_page_keep_open(mut s, 20_000) && s.leave.en == "The typed tempo is not saved. Close again to lose it."
     assert !clock_page_keep_open(mut s, 20_001)
     // Discard gives it up and shows what is saved now.
@@ -63,7 +63,7 @@ test "beat transport: saving a tempo ends its draft whichever of the answer and 
             if reading_first { clock_page_sync(mut s, next, 1_100) }
             assert clock_page_answer(mut s, order.token, .Accepted { revision: 6 })
             if !reading_first { clock_page_sync(mut s, next, 1_100) }
-            assert !s.note.en.contains("Somebody") && s.tempo_text == if later.is_empty() { CTT_TYPED } else { later }
+            assert !s.tempo_conflict && s.tempo_text == if later.is_empty() { CTT_TYPED } else { later }
             assert clock_page_keep_open(mut s, 2_000) == !later.is_empty()
         }
     }
@@ -85,4 +85,74 @@ test "beat transport: typed tempo text belongs to one show and to a role that ma
     }
     clock_page_sync(mut s, other, 1_100)
     assert s.tempo_text == "123.456 beats=4 bars=4 midi=off" && s.note.en.contains("another show") && !clock_tempo_typed(s)
+}
+
+test "beat transport: a tempo that changed elsewhere blocks Save through a Tap until the operator decides" {
+    for keep in [true, false] {
+        let data = ckt_tempo(.Admin)
+        let s = ctt_open(data)
+        s.tempo_text = "140 beats=4 bars=4 midi=off"
+        let next = ctt_saved(data, ctt_setup(), 6)
+        clock_page_sync(mut s, next, 1_100)
+        assert !clock_page_enabled(s, next, CK_TEMPO) && ckt_press(mut s, next, CK_TEMPO).is_none() && s.warn && s.note.en.contains("Keep yours or discard it")
+        // Another command clears the note and says Done.
+        let .Some(tap) = ckt_press(mut s, next, CK_TAP) else { assert false; return }
+        assert (tap.command == .Beat { action: .Tap }) && clock_page_answer(mut s, tap.token, .Accepted { revision: 7 }) && s.note.en == "Done."
+        clock_page_sync(mut s, ctt_saved(data, ctt_setup(), 7), 1_200)
+        assert s.tempo_conflict && s.tempo_text == "140 beats=4 bars=4 midi=off" && ckt_press(mut s, next, CK_TEMPO).is_none() && s.flight.is_none()
+        assert clock_tempo_elsewhere(s).en.contains(CTT_TYPED) && clock_tempo_elsewhere(s).es.contains(CTT_TYPED)
+        if !keep {
+            assert ckt_press(mut s, next, CK_DISCARD).is_none() && s.tempo_text == CTT_TYPED && !s.tempo_conflict && !clock_page_keep_open(mut s, 1_300)
+            continue
+        }
+        // Keep is for the tempo that was on screen, not for a third one.
+        let seen = clock_page_seen(s)
+        let third = ctt_saved(data, freemix.types.TempoSetup { milli_bpm: 90_000 }, 8)
+        clock_page_sync(mut s, third, 1_300)
+        assert clock_page_press(mut s, third, CK_KEEP, seen).is_none() && s.tempo_conflict
+        assert clock_page_enabled(s, third, CK_KEEP) && ckt_press(mut s, third, CK_KEEP).is_none() && !s.tempo_conflict && clock_page_keep_open(mut s, 1_400)
+        let .Some(save) = ckt_press(mut s, third, CK_TEMPO) else { assert false; return }
+        assert save.revision == 8 && (save.command == .Tempo { setup: .Some(freemix.types.TempoSetup { milli_bpm: 140_000 }) })
+    }
+}
+
+test "beat transport: a save without an answer is known as this page's own when it is read" {
+    let data = ckt_tempo(.Admin)
+    for later in ["", "140 beats=4 bars=4 midi=off"] {
+        let s = ctt_open(data)
+        s.tempo_text = CTT_TYPED.clone()
+        let .Some(order) = ckt_press(mut s, data, CK_TEMPO) else { assert false; return }
+        if !later.is_empty() { s.tempo_text = later.clone() }
+        assert clock_page_answer(mut s, order.token, .Unknown) && s.doubt.is_some()
+        let next = ctt_saved(data, ctt_setup(), 6)
+        clock_page_sync(mut s, next, 1_100)
+        assert !s.tempo_conflict && s.tempo_text == if later.is_empty() { CTT_TYPED } else { later }
+        assert ckt_press(mut s, next, CK_DISMISS).is_none() && s.doubt.is_none()
+        assert clock_page_enabled(s, next, CK_TEMPO) && clock_page_keep_open(mut s, 2_000) == !later.is_empty()
+    }
+}
+
+test "beat transport: a stale or refused save keeps the typed tempo unsaved" {
+    let data = ckt_tempo(.Admin)
+    for stale in [true, false] {
+        let s = ctt_open(data)
+        s.tempo_text = CTT_TYPED.clone()
+        let .Some(order) = ckt_press(mut s, data, CK_TEMPO) else { assert false; return }
+        assert clock_page_answer(mut s, order.token, if stale { .Stale } else { .Refused { issue: "permission_denied" } }) && s.warn && s.flight.is_none()
+        assert s.tempo_text == CTT_TYPED && clock_tempo_typed(s) && !s.tempo_conflict && clock_page_keep_open(mut s, 1_100)
+        // The reading after a stale save brings the other tempo.
+        let next = ctt_saved(data, freemix.types.TempoSetup { milli_bpm: 90_000 }, 6)
+        clock_page_sync(mut s, next, 1_200)
+        assert s.tempo_text == CTT_TYPED && s.tempo_conflict && !clock_page_enabled(s, next, CK_TEMPO)
+    }
+}
+
+test "beat transport: a tempo saved after this page's own is shown when the answer comes late" {
+    let data = ckt_tempo(.Admin)
+    let s = ctt_open(data)
+    s.tempo_text = CTT_TYPED.clone()
+    let .Some(order) = ckt_press(mut s, data, CK_TEMPO) else { assert false; return }
+    clock_page_sync(mut s, ctt_saved(data, freemix.types.TempoSetup { milli_bpm: 90_000 }, 7), 1_100)
+    assert clock_page_answer(mut s, order.token, .Accepted { revision: 6 })
+    assert s.tempo_text == "90 beats=4 bars=4 midi=off" && !clock_tempo_typed(s) && !clock_page_keep_open(mut s, 1_200)
 }

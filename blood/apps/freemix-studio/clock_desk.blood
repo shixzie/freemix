@@ -139,6 +139,7 @@ priv struct ClockPageState {
     tempo_text: str = ""
     // What the page wrote there last. Another text was typed.
     tempo_was: str = ""
+    tempo_conflict: bool = false
     launch_text: str = ""
 
     // A control that was pressed once, what it was for, and until when the
@@ -296,6 +297,7 @@ priv fn clock_page_blank(mut s: ClockPageState) {
     s.picture = .None
     s.tempo_text = ""
     s.tempo_was = ""
+    s.tempo_conflict = false
     s.launch_text = ""
     s.grid_text = ""
     s.grid_position = 0
@@ -643,6 +645,14 @@ priv fn clock_page_discard(mut s: ClockPageState) {
     }
 }
 
+priv fn clock_page_keep(mut s: ClockPageState) {
+    if clock_tempo_asks(s) { return clock_tempo_keep(mut s) }
+    let .Some(draft) = clock_page_drafted(s) else { return }
+    let fingerprint: u32 = if clock_page_row(s) is .Some(row) { row.fingerprint } else { 0 }
+    s.draft = .Some(ClockPageDraft { fingerprint, conflict: false, ..draft })
+    clock_page_say(mut s, "Your settings are kept. Save sends them.", "Se conservan tus ajustes. Guardar los envía.", false)
+}
+
 priv fn clock_page_local(mut s: ClockPageState, data: ClockPageData, tag: i64) -> bool {
     match tag {
         CK_GRID => s.sheet = if s.sheet == .Grid { .Timers } else { .Grid },
@@ -657,13 +667,7 @@ priv fn clock_page_local(mut s: ClockPageState, data: ClockPageData, tag: i64) -
         }
         // Also drops a draft of another clock, which would block typing here.
         CK_DISCARD => clock_page_discard(mut s),
-        CK_KEEP => {
-            if clock_page_enabled(s, data, CK_KEEP) && clock_page_drafted(s) is .Some(draft) {
-                let fingerprint: u32 = if clock_page_row(s) is .Some(row) { row.fingerprint } else { 0 }
-                s.draft = .Some(ClockPageDraft { fingerprint, conflict: false, ..draft })
-                clock_page_say(mut s, "Your settings are kept. Save sends them.", "Se conservan tus ajustes. Guardar los envía.", false)
-            }
-        }
+        CK_KEEP => if clock_page_enabled(s, data, CK_KEEP) { clock_page_keep(mut s) },
         CK_OVERRUN => {
             let form = clock_page_form(s)
             if clock_page_editable(s, data) && clock_form_overruns(form.kind) {
@@ -691,7 +695,7 @@ priv fn clock_page_moved(s: ClockPageState, tag: i64, seen: ClockPageSeen) -> bo
         let at = (tag - CK_ROW_RUN).to_u64()
         let now = clock_page_seen(s)
         moved = seen.rows.get_cloned(at) != now.rows.get_cloned(at)
-    } else if clock_beat_tag(tag) {
+    } else if clock_beat_tag(tag) || (tag == CK_KEEP && clock_tempo_asks(s)) {
         moved = seen.tempo != clock_tempo_setup(s) || ((tag == CK_ARM_BEAT || tag == CK_CANCEL_BEAT) && s.picture is .Some(p) && p.revision != seen.revision)
     } else if tag != CK_DISMISS && tag != CK_DISCARD && tag != CK_BACK && tag != CK_NEXT && tag != CK_NEW {
         moved = !clock_page_same(seen.chosen, clock_page_seen(s).chosen)
@@ -753,7 +757,7 @@ priv fn clock_page_enabled(s: ClockPageState, data: ClockPageData, tag: i64) -> 
         CK_NEW => clock_page_blocked(s, data).en.is_empty() && clock_page_edits(s.role) && !(s.draft is .Some(draft) && draft.clock != 0)
             && clock_page_free(clock_page_rows(s)).is_some(),
         CK_DISCARD => (s.draft.is_some() || (s.sheet == .Tempo && clock_tempo_typed(s))) && s.flight.is_none(),
-        CK_KEEP => data.online && data.current && s.flight.is_none() && clock_page_drafted(s) is .Some(draft) && draft.conflict,
+        CK_KEEP => data.online && data.current && s.flight.is_none() && (clock_tempo_asks(s) || (clock_page_drafted(s) is .Some(draft) && draft.conflict)),
         CK_OVERRUN => clock_page_editable(s, data) && clock_form_overruns(clock_page_form(s).kind),
         CK_REPEAT => s.doubt.is_some() && s.flight.is_none() && clock_page_unrepeatable(s, data).en.is_empty(),
         CK_DISMISS => s.doubt.is_some() && data.online && data.current,
@@ -790,7 +794,7 @@ priv fn clock_page_answer(mut s: ClockPageState, token: u64, outcome: ClockPageO
             let done = freemix.ui.guide_text("Done.", "Hecho.")
             match flight.order.command {
                 .Operate { .. } | .Timecode { .. } | .Beat { .. } | .Grid { .. } | .PlayGrid { .. } => {}
-                .Tempo { setup } => clock_tempo_done(mut s, setup),
+                .Tempo { setup } => clock_tempo_done(mut s, setup, revision),
                 .RefreshZones { .. } => done = freemix.ui.guide_text("Zone rules saved. Undo Show Edit brings the old ones back.", "Reglas guardadas. Deshacer edición recupera las anteriores."),
                 .Create { definition } => {
                     s.own = .Some(ClockPageOwn { revision, clock: definition.clock, removed: false })

@@ -12089,9 +12089,21 @@ msgctxt "studio.b339af10a2bd"
 msgid "The typed tempo is not saved. Close again to lose it."
 msgstr "الإيقاع المكتوب غير محفوظ. أغلق مرة أخرى للتخلي عنه."
 
-msgctxt "studio.35403c8c7f5d"
-msgid "Somebody changed the show tempo. Your text is kept. Save tempo sends it, Discard drops it."
-msgstr "غيّر شخص ما إيقاع العرض. بقي نصك كما هو. يرسله زر حفظ الإيقاع ويزيله زر التجاهل."
+msgctxt "studio.20f6fdd470c4"
+msgid "Your tempo is kept. Save tempo sends it."
+msgstr "بقي إيقاعك كما كتبته. يرسله زر حفظ الإيقاع."
+
+msgctxt "studio.2c16c006bdad"
+msgid "The show tempo changed since you typed. Keep yours or discard it."
+msgstr "تغيّر إيقاع العرض بعد إدخالك. احتفظ بإيقاعك أو تجاهله."
+
+msgctxt "studio.0301fa5747f8"
+msgid "the show tempo is off now"
+msgstr "إيقاع العرض متوقف الآن"
+
+msgctxt "studio.091c7c715124"
+msgid "saved now: {now}"
+msgstr "المحفوظ الآن: {now}"
 
 msgctxt "studio.58cc2be3eede"
 msgid "This is another show now, so the typed tempo was dropped."
