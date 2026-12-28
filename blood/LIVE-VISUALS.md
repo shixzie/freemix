@@ -252,7 +252,9 @@ A vMix function or a console key that may set a fader counts from when it
 came, also while it still waits for its turn. Until it is sent, every later
 position of the desk waits for it, also one of another fader: 10 seconds at
 most. A `SetVolumeFade` ends when the desk moves its fader. A mute from the
-desk neither ends the fade nor waits for its end. The order does not
+desk neither ends the fade nor waits for its end. Whoever moves the fader ends
+the fade: the gain stays where they put it, nobody is told that the fade has
+ended, and nothing is sent back to the desk. The order does not
 hold for the faders of a MIDI surface yet: while the disk is slow, those count
 from when they are sent.
 What still waits is dropped when its source is lost or another takes
