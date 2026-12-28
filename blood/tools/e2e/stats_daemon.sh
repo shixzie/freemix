@@ -4,7 +4,7 @@
 # The most that the cheapest of five samples may cost, in microseconds: ten times what the optimised daemon needs. Not
 # measured yet. While it is empty the script judges all the rest and then ends with NO VERDICT and exit 75, not a pass.
 STATS_COST_LIMIT_US="${STATS_COST_LIMIT_US:-}"
-need curl python3 openssl unshare
+need curl python3 openssl
 need_binary freemixd
 need_binary freemix-cli
 pick_ports
@@ -17,25 +17,37 @@ HEARD="$FM_WORK/heard.jsonl"
 RULES="$FM_WORK/station/alerts.json"
 mkdir -p "$FM_WORK/station"
 
-# A root of our own, seen only by the daemon: a private mount covers the system's list.
+# The webhook speaks only HTTPS and trusts only the system's list of roots. So a root of our own covers that list, in a
+# private mount that only the daemon sees. An ordinary user can do that in a user namespace, if the kernel allows those
+# (Ubuntu's AppArmor does not). Without it the receiver is refused, and the script judges the rest and ends with NEEDS.
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=e2e root" -keyout "$FM_WORK/ca.key" -out "$FM_WORK/ca.pem" \
     -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign 2>/dev/null || fail "making a root"
 openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout "$FM_WORK/hook.key" -out "$FM_WORK/hook.csr" 2>/dev/null
 printf 'subjectAltName=DNS:localhost\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\nkeyUsage=critical,digitalSignature\n' >"$FM_WORK/ext"
 openssl x509 -req -in "$FM_WORK/hook.csr" -CA "$FM_WORK/ca.pem" -CAkey "$FM_WORK/ca.key" -CAcreateserial -days 2 -extfile "$FM_WORK/ext" -out "$FM_WORK/hook.pem" 2>/dev/null || fail "signing the receiver"
 STORE=/etc/ssl/certs/ca-certificates.crt
-[ -f "$STORE" ] || fail "this script expects $STORE"
-unshare -rm mount --bind "$FM_WORK/ca.pem" "$STORE" 2>"$FM_WORK/unshare.err" || fail "no private mount here: $(cat "$FM_WORK/unshare.err")"
+TRUSTED=""
+if [ -f "$STORE" ] && unshare -rm mount --bind "$FM_WORK/ca.pem" "$STORE" 2>"$FM_WORK/unshare.err"; then
+    TRUSTED=1
+else
+    echo "no private mount over $STORE here: $(cat "$FM_WORK/unshare.err" 2>/dev/null)"
+fi
 
 python3 tools/e2e/stats_receiver.py "$HOOK_PORT" "$FM_WORK/hook.pem" "$FM_WORK/hook.key" "$HEARD" &
 GUARD=$!
 printf '{"version":1,"webhook":{"url":"https://localhost:%s/alerts","secret_env":"FREEMIXD_ALERT_HOOK","allow_private":true}}\n' "$HOOK_PORT" >"$RULES"
 
+# Runs its arguments in place of this shell, where the root is trusted if it can be.
+with_root() {
+    [ -n "$TRUSTED" ] || exec "$@"
+    exec unshare -rm sh -c 'mount --bind "$1" "$2"; shift 2; exec "$@"' sh "$FM_WORK/ca.pem" "$STORE" "$@"
+}
 run_daemon() {
     mkdir -p "$FM_WORK/home"
-    HOME="$FM_WORK/home" FREEMIX_OPERATOR_TOKEN="$OPERATOR" FREEMIX_VIEWER_TOKEN="$VIEWER" FREEMIX_ADMIN_TOKEN="$ADMIN" FREEMIXD_ALERT_HOOK="$FM_HOOK_SECRET" \
-        unshare -rm sh -c 'mount --bind "$1" "$2"; shift 2; exec "$@"' sh "$FM_WORK/ca.pem" "$STORE" \
-        "$FM_BIN/freemixd" serve "$BUNDLE" --sim --port "$HTTP_PORT" --control-listen "$CONTROL" --alerts "$RULES" >>"$LOG" 2>&1 &
+    (
+        export HOME="$FM_WORK/home" FREEMIX_OPERATOR_TOKEN="$OPERATOR" FREEMIX_VIEWER_TOKEN="$VIEWER" FREEMIX_ADMIN_TOKEN="$ADMIN" FREEMIXD_ALERT_HOOK="$FM_HOOK_SECRET"
+        with_root "$FM_BIN/freemixd" serve "$BUNDLE" --sim --port "$HTTP_PORT" --control-listen "$CONTROL" --alerts "$RULES"
+    ) >>"$LOG" 2>&1 &
     DAEMON=$!
     tries=0
     while [ "$(api "$VIEWER" GET /api/status)" != 200 ]; do
@@ -82,14 +94,24 @@ if [ -n "$STATS_COST_LIMIT_US" ]; then
 fi
 
 cli alerts test
-heard 'len(rows) >= 2 and rows[0]["status"] == 503 and rows[1]["status"] == 204 and rows[0]["id"] == rows[1]["id"]' || fail "the refused test message is tried again under its own number"
-pass "a refused message is tried again under the same number"
+if [ -n "$TRUSTED" ]; then
+    heard 'len(rows) >= 2 and rows[0]["status"] == 503 and rows[1]["status"] == 204 and rows[0]["id"] == rows[1]["id"]' || fail "the refused test message is tried again under its own number"
+    pass "a refused message is tried again under the same number"
+fi
 cli alerts set memory_high trigger=0.001 clear=0 hold=0
-heard 'any(r["body"].get("rule") == "memory_high" and r["body"]["event"] == "firing" for r in rows)' || fail "a rule that fires reaches the receiver"
-heard 'all(r["signed"] and r["fresh"] for r in rows)' || fail "every message is signed and fresh"
-pass "a firing rule reaches the receiver, signed and fresh"
+DELIVERED=0
+if [ -n "$TRUSTED" ]; then
+    DELIVERED=2
+    heard 'any(r["body"].get("rule") == "memory_high" and r["body"]["event"] == "firing" for r in rows)' || fail "a rule that fires reaches the receiver"
+    heard 'all(r["signed"] and r["fresh"] for r in rows)' || fail "every message is signed and fresh"
+    pass "a firing rule reaches the receiver, signed and fresh"
+else
+    sleep 4
+    [ ! -s "$HEARD" ] || fail "a receiver that nobody trusts was told something"
+    pass "a receiver that nobody trusts is told nothing"
+fi
 cli alerts
-check "the alert is active and the edit is kept" "$OUT" 'd["saved"] is True and any(a["rule"] == "MemoryHigh" for a in d["health"]["alerts"]) and d["webhook"]["delivered"] >= 2'
+check "the alert is active and the edit is kept" "$OUT" 'd["saved"] is True and any(a["rule"] == "MemoryHigh" for a in d["health"]["alerts"]) and d["webhook"]["delivered"] >= '"$DELIVERED"
 
 before=$(ps -o rss= -p "$DAEMON")
 FREEMIX_CONTROL_TOKEN="$OPERATOR" "$FM_BIN/freemix-cli" support-bundle "$FM_WORK/support.zip" --control "$CONTROL" || fail "making the bundle"
@@ -130,6 +152,10 @@ cli alerts
 check "undelivered messages wait and say why" "$OUT" 'd["webhook"]["queued"] >= 1 and d["webhook"]["last_error"] == "unreachable"'
 echo "resident before the bundle ${before} KiB, now $(ps -o rss= -p "$DAEMON") KiB (another run)"
 end_daemon
+if [ -z "$TRUSTED" ]; then
+    [ -n "$STATS_COST_LIMIT_US" ] || echo "STATS_COST_LIMIT_US is not set either: nobody judged the $COST us that a sample costs"
+    lacks "a private mount in a user namespace of its own, for the messages that the webhook's receiver gets; all else passed"
+fi
 if [ -z "$STATS_COST_LIMIT_US" ]; then
     echo "NO VERDICT: STATS_COST_LIMIT_US is not set, so nobody judged the $COST us that a sample costs; all else passed"
     exit 75
