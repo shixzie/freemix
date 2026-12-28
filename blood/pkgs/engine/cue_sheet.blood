@@ -21,7 +21,8 @@ pub enum CueUnavailable {
     Loop { cue: u64 }
     /// No host runs a cue's script inside the cue's own frame yet.
     Script { cue: u64, action: u64 }
-    Page { cue: u64, action: u64 }
+    /// A page step on an input whose pages no reader can turn, such as a document of an older project.
+    NoPages { cue: u64, action: u64 }
     Delay { cue: u64, action: u64 }
 }
 
@@ -29,7 +30,7 @@ pub fn CueUnavailable.token(why: CueUnavailable) -> str {
     match why {
         .InvalidList => "invalid_list", .InvalidCursor => "invalid_cursor", .MissingInput { .. } => "missing_input",
         .MissingStream { .. } => "missing_stream", .MissingCue { .. } => "missing_cue", .Loop { .. } => "cue_loop",
-        .Script { .. } => "script_unsupported", .Page { .. } => "page_unsupported", .Delay { .. } => "invalid_delay",
+        .Script { .. } => "script_unsupported", .NoPages { .. } => "not_a_slideshow", .Delay { .. } => "invalid_delay",
     }
 }
 
@@ -106,7 +107,10 @@ priv fn cue_action_problem(show: ShowState, lists: Vec<freemix.model.CueList>, c
     if saved.input() is .Some(input) && !show.has_input(input) { return .Some(.MissingInput { cue, action, input }) }
     match saved {
         .Script { .. } => .Some(.Script { cue, action }),
-        .Page { .. } => .Some(.Page { cue, action }),
+        .Page { input, .. } => {
+            let .Some(id) = input.fixed() else { return .None }
+            if (show.inputs.any { row => row.id == id && has_pages(row) }) { .None } else { .Some(.NoPages { cue, action }) }
+        },
         .Delay { millis } =>
             if freemix.model.cue_delay_frames(millis, show.frame_rate).is_none() { .Some(.Delay { cue, action }) } else { .None },
         .Stream { target, .. } =>
@@ -379,7 +383,8 @@ priv fn cue_saved_command(show: ShowState, action: freemix.model.CueAction, targ
         .AudioGain { input, gain_millidb } => .Ok(.SetStripGain { input: cue_bound(input, targets)?, gain_millidb }),
         .Visual { control: p } => visual_control_command(show, p),
         .Cue { list, cue } => .Ok(.CueControl { list, operation: .Go { cue: .Some(cue) }, frame, public_only }),
-        .Page { .. } | .Script { .. } | .Wait { .. } | .Delay { .. } =>
+        .Page { input, page } => .Ok(.TurnPage { input: cue_bound(input, targets)?, turn: .Goto { page } }),
+        .Script { .. } | .Wait { .. } | .Delay { .. } =>
             .Err(reject_unavailable("action", "action_unsupported", "this cue action has no engine command")),
     }
 }

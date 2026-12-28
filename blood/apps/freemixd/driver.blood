@@ -785,6 +785,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         note_session(mut live, show, now_ms)
         update_publications(mut live, now_ms)
         note_shed(mut live, show, began, now_ms)
+        say_page_turns(mut live.images)
         move delivered
     }
 

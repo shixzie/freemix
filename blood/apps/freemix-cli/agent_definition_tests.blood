@@ -156,7 +156,7 @@ priv fn adt_steps() -> Vec<freemix.protocol.CueEditStep> {
         .TitleNumber { input, field: 1, update: .Add { delta: -3 } }, .Media { input, operation: .Seek { frame: ADT_BIG } },
         .Media { input, operation: .Play }, .Stream { target: 4, on: false },
         .Overlay { channel: freemix.protocol.WireOverlayChannelId { number: 8 }, input }, .AudioMute { input, muted: false },
-        .AudioGain { input, gain_millidb: -6_000 }, .Delay { millis: 0 }, .Cue { list: 2, cue: ADT_BIG },
+        .AudioGain { input, gain_millidb: -6_000 }, .Delay { millis: 0 }, .Cue { list: 2, cue: ADT_BIG }, .Page { input, page: 0 },
         .Visual { control: freemix.types.VisualParameter { scene: ADT_BIG, layer: 7, key: "tint", index: 0, millionths: 0 } },
     ]
 }
@@ -192,13 +192,12 @@ test "agent definition: cue steps refuse what their kind does not take" {
         "{'kind':'visual','scene':'1','layer':'2','key':'tint','index':0}",
         "{'kind':'visual','scene':'1','layer':'2','key':'tint','index':256,'millionths':0}",
         "{'kind':'visual','scene':'1','layer':'2','key':'tint','index':0,'millionths':0,'input':'1'}",
+        "{'kind':'page','input':'1'}", "{'kind':'page','input':'1','page':-1}", "{'kind':'page','page':1}",
         "{'kind':'cue','list':'1'}", "{'kind':'cut','extra':1}", "{'kind':'run'}", "'cut'",
     ] {
         assert adt_refusal("cuesheets.addCue", "{'list':'1','cue':'2','name':'Go','autoFollow':false,'steps':[${step}]}") == "invalid_argument"
     }
-    for step in ["{'kind':'script'}", "{'kind':'page','input':'1'}"] {
-        assert adt_refusal("cuesheets.addCue", "{'list':'1','cue':'2','name':'Go','autoFollow':false,'steps':[${step}]}") == "unsupported"
-    }
+    assert adt_refusal("cuesheets.addCue", "{'list':'1','cue':'2','name':'Go','autoFollow':false,'steps':[{'kind':'script'}]}") == "unsupported"
     let text = adt_read("cuesheets.get", "{'list':'1'}", adt_sheet([.Script { script: 77 }]))
     assert text.contains("\"kind\":\"script\"") && !text.contains("77")
     assert adt_refusal("cuesheets.replace", "{'list':'1','name':'Main'}") == "invalid_argument"

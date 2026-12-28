@@ -74,7 +74,7 @@ pub fn scheduled_domains(command: EngineCommand) -> Vec<EngineDomain> {
         | .TitleAnimate { .. } | .TitlePlay { .. } | .TitlePause { .. } | .TitleSeek { .. }
         | .TitleSetSpeed { .. } | .TitleSetMode { .. } => [EngineDomain.Titles].to_vec(),
         .SetPlaylist { .. } | .SetPlaylistTimes { .. } | .PlaylistControl { .. } | .MediaConfigure { .. }
-        | .ControlGrid { .. } | .MediaControl { .. } | .SetMediaPlayback { .. } | .EditMediaList { .. } => [EngineDomain.Playback].to_vec(),
+        | .ControlGrid { .. } | .MediaControl { .. } | .TurnPage { .. } | .SetMediaPlayback { .. } | .EditMediaList { .. } => [EngineDomain.Playback].to_vec(),
         .ReplayControl { .. } | .SetReplaySettings { .. } => [EngineDomain.Replay].to_vec(),
         .ReplayReturn { .. } => [EngineDomain.Switcher, EngineDomain.Replay].to_vec(),
         .SetZoneRules { .. } | .EditProductionClock { .. } | .ControlClock { .. } | .ControlBeat { .. } => [EngineDomain.Titles, EngineDomain.Automation].to_vec(),
