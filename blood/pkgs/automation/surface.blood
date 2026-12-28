@@ -243,6 +243,12 @@ priv fn surface_reader(layout: SurfaceLayout, device: u64) -> SurfaceDeviceState
     SurfaceDeviceState { parser: MidiParser.default_parser(), decoder }
 }
 
+priv fn surface_bar_states(count: u64) -> Vec<SurfaceBarState> {
+    let bars: Vec<SurfaceBarState> = []
+    for _ in 0..count { bars.push(SurfaceBarState {}) }
+    bars
+}
+
 /// `layout` must come from `parse_surface`.
 pub fn SurfaceDesk.new(layout: SurfaceLayout) -> SurfaceDesk fails { CoalesceError, FeedbackError } {
     let router = FeedbackRouter.new()
@@ -278,8 +284,7 @@ pub fn SurfaceDesk.new(layout: SurfaceLayout) -> SurfaceDesk fails { CoalesceErr
     }
     let devices: Vec<SurfaceDeviceState> = []
     for i in 0..layout.devices.len() { devices.push(surface_reader(layout, i)) }
-    let bars: Vec<SurfaceBarState> = []
-    for _ in 0..layout.bars.len() { bars.push(SurfaceBarState {}) }
+    let bars = surface_bar_states(layout.bars.len())
     SurfaceDesk {
         layout: layout.clone(), devices, bars, queue, router, air, signs, follows_tally, audio,
         faders: Vec.filled(layout.faders.len(), SurfaceFaderState {}), buttons: Vec.filled(layout.buttons.len(), SurfaceButtonState {}),
