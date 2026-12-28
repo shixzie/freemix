@@ -183,7 +183,7 @@ pub fn X11Display.advance(mut c: X11Display) fails { X11Fault } {
         let extra = if kind == 1 || kind & 0x7f == 35 { std.bytes.load_u32_le(c.inbox, 4).to_u64() * 4 } else { 0u64 }
         if extra > X11_MOST_REPLY { fail X11Fault.Oversized }
         if c.inbox.len() < 32 + extra { return }
-        if kind > 1 { c.event() } else { c.answer(kind == 0, 32 + extra)? }
+        if kind > 1 { c.event()? } else { c.answer(kind == 0, 32 + extra)? }
         c.inbox.consume(32 + extra)
         if c.asked.is_empty() && c.stage == .Starting { c.scan() }
     }
@@ -380,9 +380,14 @@ priv fn X11Display.scanned(mut c: X11Display, ask: X11DisplayAsk, wrong: bool, s
     if c.dirty { c.scan() }
 }
 
-priv fn X11Display.event(mut c: X11Display) {
+priv fn X11Display.event(mut c: X11Display) fails { X11Fault } {
     let kind = c.inbox[0] & 0x7f
     if c.randr != 0 && (kind == c.randr_event || kind.to_u64() == c.randr_event.to_u64() + 1) && c.stage == .Ready { c.scan(); return }
+    if kind == 17 || kind == 18 {
+        // Another program destroyed or hid a window of ours. What is under way to it is lost: begin anew.
+        let gone = std.bytes.load_u32_le(c.inbox, 8)
+        if gone != 0 && (c.windows[0].id == gone || c.windows[1].id == gone) { fail X11Fault.Gone }
+    }
     if kind != 15 { return }
     let window = std.bytes.load_u32_le(c.inbox, 4)
     for w in 0..X11_WINDOWS { if c.windows[w].id == window && window != 0 { c.windows[w].covered = c.inbox[8] != 0 } }
@@ -483,8 +488,8 @@ pub fn X11Display.place(mut c: X11Display, w: u64, rect: X11Rect) fails { X11Fau
         return
     }
     let id = c.fresh_id()?
-    // Black below and around; no window manager; told when covered; keys and buttons end here; no pointer.
-    c.tell_words(1, 0, [id, c.root, corner, sides, 1u32 << 16, 0, 0x5a0a, 0, 0, 1, 0x1_0000, X11_KEYS_AND_BUTTONS, c.cursor])
+    // Black below and around; no window manager; told when covered or closed; keys and buttons end here; no pointer.
+    c.tell_words(1, 0, [id, c.root, corner, sides, 1u32 << 16, 0, 0x5a0a, 0, 0, 1, 0x3_0000, X11_KEYS_AND_BUTTONS, c.cursor])
     c.property(id, 39, std.bytes.of_str("FreeMix Display Output ${w + 1}"))
     // Two words, each with a zero behind it.
     let class: Vec<u8> = []

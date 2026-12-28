@@ -191,7 +191,7 @@ test "x11 display: a window is black, unmanaged, without pointer and keys, and t
     assert id == 0x20_0005
     // x and y, both signed; the sides; override-redirect; visibility; no key or button goes on to the desktop; the cursor.
     assert xdt_words(c.outbox, 8, 12) == [0x50fu32, 40u32 << 16 | (65_536 - 1280), 720u32 << 16 | 1280, 1u32 << 16, 0, 0x5a0a,
-        0, 0, 1, 0x1_0000, 0x204f, 0x20_0004].to_vec()
+        0, 0, 1, 0x3_0000, 0x204f, 0x20_0004].to_vec()
     assert std.text.from_utf8_lossy(c.outbox[56 + 24..56 + 48]) == "FreeMix Display Output 2"
     c.outbox.clear()
     c.place(1, X11Rect { x: -1280, y: 40, width: 1280, height: 720 })?
@@ -216,6 +216,16 @@ test "x11 display: a window is black, unmanaged, without pointer and keys, and t
     c.remove(1)
     assert xdt_requests(c.outbox) == [(12u8, 0u8, 16u64), (61, 0, 16), (4, 0, 8), (XDT_SAVER, 5, 8)].to_vec()
     assert std.bytes.load_u32_le(c.outbox, 44) == 0 && c.window(1).is_none()
+    // The server tells of our own removal too. A window that somebody else closes ends the connection.
+    let closed: Vec<u8> = Vec.filled(32, 0u8)
+    closed[0] = 17
+    closed.put_u32_le(8, id)
+    c.inbox.push_bytes(closed)
+    c.advance()?
+    c.place(1, X11Rect { x: 0, y: 0, width: 1920, height: 1080 })?
+    closed.put_u32_le(8, id + 2)
+    c.inbox.push_bytes(closed)
+    assert (try c.advance()) is .Err(.Gone)
 }
 
 test "x11 display: without shared memory a picture goes out in rows that fit the requests, and is confirmed" {

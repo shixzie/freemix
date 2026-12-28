@@ -411,6 +411,19 @@ priv fn xt_follow(mut s: XwServer) -> str
     if !s.until(100, black) { return "plugged in again" }
     Presenter.present(1, .Program, xt_colour(64, 48, 1, 2, 3))?
     if !s.until(100, .Some((1u8, 2u8, 3u8))) { return "picture after the return" }
+    // Another program closes a window: the outputs open again, and nothing asks the show to stop.
+    s.outbox.push_bytes([17u8, 0, 0, 0, 0, 0, 0, 0])
+    s.outbox.push_u32_le(s.windows[0].id)
+    for _ in 0..20 { s.outbox.push(0) }
+    for _ in 0..2_000 { if X11Desk.link() is .Down(_) { break }; s.step(); std.sys.Clock.sleep(std.time.millis(2)) }
+    if X11Desk.link() is .Up(_) { return "a closed window is not noticed" }
+    if Presenter.poll(1_800).stop_requested { return "a closed window stops the show" }
+    s.hang_up()
+    s.accept()?
+    if !s.connected() { return "no connection after a closed window" }
+    if Presenter.poll(2_400).stop_requested { return "a closed window stops the show" }
+    Presenter.present(0, .Program, xt_colour(80, 60, 9, 8, 7))?
+    if !s.until(0, .Some((9u8, 8u8, 7u8))) || !s.until(100, black) { return "windows after one was closed" }
     Presenter.shutdown()
     if !s.until(0, .None) || !s.until(100, .None) { return "windows left behind" }
     ""

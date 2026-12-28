@@ -120,6 +120,15 @@ kill -0 "$DAEMON" 2>/dev/null || fail "Escape or a click ended the daemon"
 shows "the picture after Escape" 2 "left:2 right:3"
 pass "Escape and a click over an output do nothing"
 
+for how in destroy kill; do
+    see close $how || fail "close the window: $how"
+    sleep 0.5
+    shows "the outputs after a window was closed ($how)" 5 "left:2 right:3"
+    kill -0 "$DAEMON" 2>/dev/null || fail "a closed window ended the daemon"
+done
+grep -q "FREEMIXD_DISPLAY_OUTPUT.*slot=1.*state=enumeration-failed" "$LOG" || fail "the closed window is not in the log"
+pass "a window that another program closes opens again by itself, the show goes on, and the log says so"
+
 mkfifo "$FM_WORK/quad.in"
 x /usr/bin/python3 tools/e2e/x11_window.py 300 200 320 240 "Pop-up" <"$FM_WORK/quad.in" >"$FM_WORK/quad.out" 2>"$FM_WORK/quad.err" & PIDS="$PIDS $!"
 exec 9>"$FM_WORK/quad.in"
