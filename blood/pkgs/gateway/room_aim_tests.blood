@@ -24,6 +24,8 @@ test "web room: a cut that was held for the disk goes on air only with the Previ
             let (_, told) = rm_do(server, jar, key, 2, "op=cut&held=1")
             assert !told.ok && !told.wait && told.why == room_moved().why
             assert told.state is .Some(after) && after.view.program == before.view.program && after.view.preview == tile
+            // The other page fetches its answers, or its next press is refused.
+            assert rm_do(server, other, pass, 1, "op=preview&input=${tile}&held=1").1.ok
             // Behind something that leaves Preview alone it goes on air as before.
             assert rm_do(server, other, pass, 3, "op=black&ms=100").1.wait
             assert rm_do(server, jar, key, 4, "op=cut").1.wait
@@ -32,6 +34,7 @@ test "web room: a cut that was held for the disk goes on air only with the Previ
             RmDisk.land()
             let (_, done) = rm_do(server, jar, key, 4, "op=cut&held=1")
             assert done.ok && done.state is .Some(shown) && shown.view.program == tile
+            assert rm_do(server, other, pass, 3, "op=black&ms=100&held=1").1.ok
             // One that does not wait takes what is there, whoever put it there.
             RmDisk.slow(false)
             let next = before.view.inputs[4].id

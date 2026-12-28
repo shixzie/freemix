@@ -1,0 +1,9 @@
+namespace freemix.client
+
+test "take input: an older choice for Preview is no longer shown once a named source is taken" {
+    let session = ts_ready_session(5)?
+    let _ = session.queue_command(.SelectPreview { input: ts_id(1) }, .None, .None, 10)?
+    assert session.replica.optimistic_preview == .Some(ts_id(1))
+    let _ = session.queue_command(.TakeInput { input: ts_id(2), kind: .None, duration_frames: 0 }, .None, .None, 11)?
+    assert session.replica.optimistic_preview is .None && session.replica.optimistic_command_id is .None
+}

@@ -5705,6 +5705,12 @@ implementation). Each part adds its sentence here when it lands.
   catalogue row) or `CertificateUntrusted` (`certificate_untrusted`): the server
   of a network source refuses the login, or shows a certificate that nobody this
   station trusts vouches for (IN-015).
+- `TakeInput { input, kind, duration_frames }` (`take_input`) puts a named source
+  on Program in one revision, whatever stands on Preview: `kind` null is a cut
+  with `duration_frames` 0, otherwise it is an automatic transition of 1 to 3600
+  frames. It needs both `select_preview` and `transition`, is refused while a
+  transition or T-bar runs, and changes no picture if Program names the source
+  already.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

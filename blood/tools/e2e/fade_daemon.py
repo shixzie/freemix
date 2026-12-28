@@ -75,9 +75,10 @@ def repeated(recorder):
     return sum(map(int, said))
 
 
-def in_time(ok, held, why):
-    """A picture that is repeated moves everything after it. Without one the time is the show's own."""
-    need(ok or held, why)
+def in_time(ok, excused, held, why):
+    """A repeated picture stands for one frame of the show and moves everything after it by that. `excused`: so many
+    repeats can be the reason. Anything beyond them is the show's own time, and wrong."""
+    need(ok or excused, "%s, more than %d repeated pictures explain" % (why, held))
     if not ok: LATE.append("%s, and the daemon repeated %d pictures" % (why, held))
     return ok
 
@@ -93,7 +94,7 @@ def judge(what, way, live, frames=LONG, held=0):
     seconds = frames / RATE
     began = sum(t - (1 - v) * seconds for t, v, _ in inside) / len(inside)
     far = max(abs(v - (1 - (t - began) / seconds)) for t, v, _ in inside)
-    straight = in_time(far <= .04, held, "%s: a picture is %.1f%% of the way off its time" % (what, 100 * far))
+    straight = in_time(far <= .04, far <= .04 + held / frames, held, "%s: a picture is %.1f%% of the way off its time" % (what, 100 * far))
     tint = max(abs(got - v * full) for _, v, p in inside for bar, whole in zip(p, live) for got, full in zip(bar, whole))
     need(tint <= 5, "%s: a colour is %.1f codes off its share of the live picture" % (what, tint))
     if straight: print("   %s: %d pictures between live and black, at most %.1f%% off the straight line and %.1f codes off in colour" % (what, len(inside), 100 * far, tint), flush=True)
@@ -110,7 +111,8 @@ def cycles(what, all_of, count, held):
     for first, last in zip(lit, lit[1:]):
         rest = [n for n in dark if first < n < last]
         if not rest: continue
-        in_time(all_of[rest[-1]][0] - all_of[rest[0]][0] >= .8, held, "%s: the show was not black for a second between two fades" % what)
+        black = all_of[rest[-1]][0] - all_of[rest[0]][0]
+        in_time(black >= .8, black >= .8 - held / RATE, held, "%s: the show was not black for a second between two fades" % what)
         middle = (rest[0] + rest[-1]) // 2
         out.append((all_of[first:middle + 1], [(-t, p) for t, p in reversed(all_of[middle:last + 1])]))
     need(len(out) == count, "%s went black %d times, not %d" % (what, len(out), count))

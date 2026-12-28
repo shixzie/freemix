@@ -156,6 +156,8 @@ fn authorize_submit(
     if payload is .TriggerEdit { .. } && !freemix.protocol.trigger_edit_allows(caller.role, caller.web) {
         return .Err(trigger_forbidden())
     }
+    // It changes both buses, and nothing may be left half done.
+    if payload is .TakeInput { .. } { authorize_action(caller, .SelectPreview)? }
     authorize_action(caller, payload_required_action(payload))
 }
 

@@ -1120,6 +1120,8 @@ pub enum CommandPayload {
     Cut
     Fade { duration_frames: u32 }
     Transition { kind: AutoTransitionKind, duration_frames: u32 }
+    /// Puts a named source on Program in one revision. `kind` absent: a cut, with a duration of 0.
+    TakeInput { input: WireInputId, kind: Option<AutoTransitionKind>, duration_frames: u32 }
     SetFadeToBlack { active: bool, duration_frames: u32 }
     SetOverlay {
         channel: WireOverlayChannelId,
@@ -1190,6 +1192,7 @@ pub fn CommandPayload.token(payload: CommandPayload) -> str {
         .Cut => "cut",
         .Fade { .. } => "fade",
         .Transition { .. } => "transition",
+        .TakeInput { .. } => "take_input",
         .SetFadeToBlack { .. } => "fade_to_black",
         .SetOverlay { .. } => "overlay_set",
         .RecordStart { .. } => "record_start",
@@ -1378,6 +1381,7 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
             _ => (),
         },
         .SetEditLock { scope, .. } => validate_lock_scope(scope)?,
+        .TakeInput { input, kind, duration_frames } => validate_take_input(input, kind, duration_frames)?,
         _ => (),
     }
 }

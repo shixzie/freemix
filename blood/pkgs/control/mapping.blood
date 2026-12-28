@@ -367,6 +367,7 @@ pub fn command_payload_to_engine_plan(
             }),
             .Err(error) => .Err(error),
         },
+        .TakeInput { input, kind, duration_frames } => take_input_plan(input, kind, duration_frames, show),
         .Cut => .Ok(ControlCommandPlan {
             commands: [freemix.engine.EngineCommand.Cut].to_vec(),
         }),
@@ -699,6 +700,7 @@ pub fn payload_required_action(
         .Cut => freemix.auth.Action.Cut,
         .Fade { .. } => freemix.auth.Action.Fade,
         .Transition { .. } => freemix.auth.Action.AutoTransition,
+        .TakeInput { kind, .. } => take_input_action(kind),
         .SetFadeToBlack { .. } => freemix.auth.Action.FadeToBlack,
         .SetOverlay { active, .. } => {
             if active {
@@ -740,6 +742,7 @@ pub fn payload_permitted_for_role(
         .Some(value) => value,
         .None => return false,
     }
+    if payload is .TakeInput { input, .. } && !payload_permitted_for_role(role, .SelectPreview { input }) { return false }
     let action = payload_required_action(payload)
     freemix.auth.Policy.production().can_role(
         auth_role,
