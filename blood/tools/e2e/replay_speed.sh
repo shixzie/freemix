@@ -5,7 +5,7 @@
 # During each play another event is saved, and every stored segment must have its end mark within 2 s of its end: the
 # worker that plays waits for no disk, a writer beside it does.
 # The show and the replay worker tick by clocks that begin at different moments, so the daemon is started many times.
-# Needs the built freemixd and freemix-cli, ffmpeg with libx264, python3 and mediamtx of tools/ci/peers.sh.
+# Needs the built freemixd and freemix-cli, ffmpeg with libx264, python3 and network access for mediamtx.
 . tools/e2e/lib.sh
 need ffmpeg ffprobe python3 curl
 need_binary freemixd
