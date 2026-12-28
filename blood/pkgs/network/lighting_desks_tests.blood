@@ -117,8 +117,8 @@ test "vj lighting desks: Art-Net has no priority, so the rank decides, and a phy
     assert r.offer(desk_art(0, 2, 60), 3, 1) && r.offer(desk_art(1, 1, 255), 3, 0) && !r.offer(desk_art(2, 1, 255), 3, 0)
     assert r.poll(3).is_empty() && r.source_left() && r.live() == .Some(0)
     assert r.offer(desk_art(0, 3, 60), 2_000, 1)
-    assert r.poll(2 + DMX_SOURCE_LOSS_MS).is_empty() && r.live() == .Some(0)
-    assert r.poll(3 + DMX_SOURCE_LOSS_MS).is_empty() && r.live() == .Some(1) && r.handover() == .Silent
+    assert r.poll(2 + ART_SOURCE_LOSS_MS).is_empty() && r.live() == .Some(0)
+    assert r.poll(3 + ART_SOURCE_LOSS_MS).is_empty() && r.live() == .Some(1) && r.handover() == .Silent
 }
 
 test "vj lighting desks: a poll is read as Art-Net 4 writes it, also a short one of an older desk" {

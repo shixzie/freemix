@@ -223,6 +223,11 @@ pub fn LightingReceiver.live(r: LightingReceiver) -> Option<u64> {
     .None
 }
 
+/// How long a desk may be silent before it is gone.
+pub fn LightingReceiver.loss_ms(r: LightingReceiver) -> u64 {
+    if r.protocol == .ArtNet { ART_SOURCE_LOSS_MS } else { DMX_SOURCE_LOSS_MS }
+}
+
 /// Why the live source is this one, or why there is none.
 pub fn LightingReceiver.handover(r: LightingReceiver) -> LightingHandover { r.reason }
 

@@ -211,9 +211,9 @@ test "lighting show: a lost source takes the levels with it that still wait, and
         LightingQueue.offer([ll_order(2, true, 99)], 61)
         assert LightingQueue.exchange(62, 1, .None, true).is_none()
         assert LightingQueue.looks(1) is .Some(look) && look.faders.len() == 2
-        let _ = lighting_controls(mut plan.ports, 60 + freemix.network.DMX_SOURCE_LOSS_MS)
-        assert LightingQueue.exchange(3_000, 1, .None, false) is .Some(item) && item.order == ll_order(2, true, 99)
+        let _ = lighting_controls(mut plan.ports, 60 + freemix.network.ART_SOURCE_LOSS_MS)
+        assert LightingQueue.exchange(10_100, 1, .None, false) is .Some(item) && item.order == ll_order(2, true, 99)
         LightingQueue.answer(1, .Some(2))
-        assert LightingQueue.exchange(3_001, 2, .None, false).is_none()
+        assert LightingQueue.exchange(10_101, 2, .None, false).is_none()
     }
 }

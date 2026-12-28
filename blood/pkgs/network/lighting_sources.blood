@@ -1,6 +1,10 @@
 namespace freemix.network
 
+/// E1.31, network data loss: a source without a packet for so long is gone.
 pub const DMX_SOURCE_LOSS_MS: u64 = 2_500
+/// The same for Art-Net, which names no such time. A source that does not change may repeat its levels only about every
+/// four seconds, and a node that merges holds a failed source for ten.
+pub const ART_SOURCE_LOSS_MS: u64 = 10_000
 
 /// One desk may hold this many sources of a universe, so that no desk can push out another.
 priv const LIGHTING_SOURCES_PER_DESK: u64 = 2
@@ -124,7 +128,7 @@ priv fn art_offer(mut s: ArtSources, p: ArtDmx, now_ms: u64, desk: u64) -> bool 
 }
 
 priv fn art_leader(mut s: ArtSources, now_ms: u64) -> Option<u64> {
-    s.samples.retain { sample => now_ms.saturating_sub(sample.at_ms) < DMX_SOURCE_LOSS_MS }
+    s.samples.retain { sample => now_ms.saturating_sub(sample.at_ms) < ART_SOURCE_LOSS_MS }
     let best: Option<u64> = .None
     for i in 0..s.samples.len() {
         if best is .Some(held) && s.samples[i].desk >= s.samples[held].desk { continue }

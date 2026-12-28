@@ -242,6 +242,9 @@ from fixtures for the initial check. The [two-port example](tools/e2e/lighting.p
 shows the 16-byte sACN sender ID, 16-bit level, learned mute, blackout
 channel and pixel rectangle. A blackout gate starts dark, passes only
 a fresh low signal and returns to dark when that signal disappears.
+An sACN source is lost after 2.5 s without a packet. An Art-Net source is
+lost after 10 s, because Art-Net lets a desk at rest repeat its levels only
+about every 4 s. Until then the gate stays as the desk left it.
 While a source is present, the last position of each granted fader and
 mute reaches the mixer, also when somebody else edits the show or its
 disk is slow. If a person sets the same fader or mute after the desk did,
