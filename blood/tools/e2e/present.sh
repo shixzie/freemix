@@ -70,5 +70,21 @@ give_back() {
     for one in $BORROWED_MODULES; do modprobe -r "$one" 2>/dev/null || true; done
     BORROWED_USERS="" BORROWED_ADDRESSES="" BORROWED_MODULES="" BORROWED_DISKS=""
 }
+# end_own FOLDER PROGRAM...: ends the programs of these names that this run started, and never those of another run beside it: FOLDER, the work
+# folder, is in their arguments or in their environment. The name of a program alone, even with $FM_BIN before it, is shared by all runs.
+end_own() {
+    own=$1; shift
+    case "$own" in /*/*) ;; *) return 0 ;; esac
+    for one in "$@"; do
+        for p in $(pgrep -f -- "$one"); do
+            ran=$(readlink "/proc/$p/exe" 2>/dev/null) || continue
+            ran=${ran% (deleted)}
+            [ "${ran##*/}" = "$one" ] || continue
+            cat "/proc/$p/cmdline" "/proc/$p/environ" 2>/dev/null | tr '\0' '\n' |
+                OWN="$own" awk '{ i = index($0, ENVIRON["OWN"]); c = substr($0, i + length(ENVIRON["OWN"]), 1); if (i && (c == "" || c == "/")) found = 1 } END { exit !found }' || continue
+            kill -KILL "$p" 2>/dev/null || true
+        done
+    done
+}
 # asks_network WHAT: for the few scripts whose subject lies in the network, such as a package manager that fetches what FreeMix depends on.
 asks_network() { [ "${FM_NETWORK:-0}" = 1 ] || { echo "NEEDS the network, for $1; FM_NETWORK=1 allows it"; exit 77; }; }

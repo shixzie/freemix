@@ -6,6 +6,8 @@ here="$PWD/tools/e2e"
 cd "$FM_WORK"
 pids=
 trap 'kill $pids 2>/dev/null' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 ff="ffmpeg -nostdin -v error -y"
 $ff -f lavfi -i testsrc=size=160x90:rate=25:duration=6 -f lavfi -i sine=frequency=440:duration=6 \
   -c:v libx264 -g 25 -pix_fmt yuv420p -c:a aac -f mpegts all.ts

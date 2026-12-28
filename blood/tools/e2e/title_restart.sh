@@ -4,7 +4,11 @@
 set -eu
 : "${FM_BIN:?}" "${FM_WORK:?}"
 umask 077
-trap 'pkill -KILL -f "$FM_BIN/freemixd" 2>/dev/null || true' EXIT
+. tools/e2e/present.sh
+root="$FM_WORK"
+trap 'end_own "$root" freemixd' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 export PYTHONPATH=tools/e2e
 root="$FM_WORK"
 n=1

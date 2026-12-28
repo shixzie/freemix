@@ -12,7 +12,9 @@ web_install sipsak sipsak
 web_install gcc gcc libc6-dev
 export PYTHONPATH=tools/e2e
 root="$FM_WORK"
-trap 'pkill -KILL -f "$FM_BIN/freemix-sip-probe" 2>/dev/null || true' EXIT
+trap 'end_own "$root" freemix-sip-probe' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 n=1
 while [ "$n" -le "${FM_SIP_RUNS:-3}" ]; do
     export FM_WORK="$root/sip-$n"

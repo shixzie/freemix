@@ -840,14 +840,49 @@ class OutsideChanges(unittest.TestCase):
         self.assertEqual(outside.unfinished(TREE), [])
         with tempfile.TemporaryDirectory() as root:
             os.makedirs(root + "/tools/e2e")
-            for body, wrong in (("trap 'code=$?; (exit $code); finish' EXIT\n", 1), ("trap 'code=$?; set +e; (exit $code); finish' EXIT\n", 0),
+            for body, wrong in (("trap 'code=$?; (exit $code); finish' EXIT\ntrap 'exit 143' TERM\n", 1), ("trap 'code=$?; set +e; (exit $code); finish' EXIT\ntrap 'exit 143' TERM\n", 0),
                                 ('leave() {\n    (exit "$code")\n    cleanup\n}\n', 1), ('leave() {\n    set +e\n    (exit "$code")\n    cleanup\n}\n', 0),
                                 ('fail "no picture (exit $CODE)"\n', 0),
                                 ("trap give_back EXIT\nborrow_module uhid\n", 1), ("trap give_back EXIT\ntrap 'exit 143' TERM\nborrow_module uhid\n", 0),
-                                ("trap - EXIT INT TERM\ntrap give_back EXIT\nborrow_module uhid\n", 1)):
+                                ("trap - EXIT INT TERM\ntrap give_back EXIT\nborrow_module uhid\n", 1),
+                                ("trap 'kill $pids' EXIT\n", 1), ("trap 'kill $pids' EXIT\ntrap 'exit 143' TERM\n", 0)):
                 with open(root + "/tools/e2e/x.sh", "w", encoding="utf-8") as file:
                     file.write(body)
                 self.assertEqual(len(outside.unfinished(root)), wrong, body)
+
+    def test_a_script_ends_only_programs_of_its_own_run(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(root + "/tools/e2e")
+            for body, wrong in (('pkill -KILL -f "$FM_BIN/freemixd" 2>/dev/null || true\n', 1), ("killall freemixd\n", 1), ("x || { pkill -x freemixd; }\n", 1),
+                                ('pkill -KILL -f "$FM_BIN/freemixd serve $FM_WORK" || true\n', 0), ('pkill -u "$WHO" -x pipewire\n', 0), ("box pkill -TERM -x freemixd\n", 0)):
+                with open(root + "/tools/e2e/x.sh", "w", encoding="utf-8") as file:
+                    file.write(body)
+                self.assertEqual(len(outside.unfinished(root)), wrong, body)
+
+    @unittest.skipUnless(os.path.isdir("/proc/self") and shutil.which("pgrep"), "needs /proc and pgrep")
+    def test_end_own_ends_a_program_by_its_run_and_its_name(self):
+        with tempfile.TemporaryDirectory() as root:
+            program = root + "/fm-end-own"
+            shutil.copy(shutil.which("sleep"), program)
+            clean = {"PATH": os.environ["PATH"]}
+            mine, other = root + "/run.1", root + "/run.10"
+            started = {
+                "mine by its environment": subprocess.Popen([program, "60"], env=dict(clean, FM_WORK=mine)),
+                "mine in a folder below": subprocess.Popen([program, "60"], env=dict(clean, FM_WORK=mine + "/3")),
+                "of a run whose name begins the same": subprocess.Popen([program, "60"], env=dict(clean, FM_WORK=other)),
+                "of nobody": subprocess.Popen([program, "60"], env=clean),
+                "another program of mine": subprocess.Popen(["sleep", "60"], env=dict(clean, FM_WORK=mine, SAID=program)),
+            }
+            try:
+                call = lambda folder: subprocess.run(["sh", "-euc", '. tools/e2e/present.sh; end_own "$0" fm-end-own', folder], cwd=TREE, check=True, timeout=120)
+                call(""); call("/"); call(mine)
+                for name in ("mine by its environment", "mine in a folder below"):
+                    self.assertEqual(started[name].wait(20), -9, name)
+                self.assertEqual([n for n, p in started.items() if p.poll() is None], ["of a run whose name begins the same", "of nobody", "another program of mine"])
+            finally:
+                for p in started.values():
+                    p.kill()
+                    p.wait()
 
     def test_what_is_borrowed_goes_back_and_what_was_there_stays(self):
         with tempfile.TemporaryDirectory() as root:

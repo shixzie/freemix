@@ -68,6 +68,8 @@ state="$out/state folder"
 "$app/Contents/Resources/start" "$state" --sim --listen 127.0.0.1:18870 --control-listen 127.0.0.1:18871 >"$out/start.log" 2>&1 &
 daemon=$!
 trap 'kill -KILL "$daemon" 2>/dev/null || true' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 n=0
 while :; do
     key=$(sed -n 's/^FREEMIX_VIEWER_TOKEN=//p' "$state/tokens" 2>/dev/null || true)
@@ -80,7 +82,7 @@ done
 kill -TERM "$daemon"
 code=0
 wait "$daemon" || code=$?
-trap - EXIT
+trap - EXIT INT TERM
 [ "$code" = 0 ] || { tail "$out/start.log"; stop "the daemon ends with $code"; }
 [ "$(stat -f %Lp "$state/tokens")" = 600 ] || stop "others can read the tokens"
 echo "PASS the start script of the launch agent runs the daemon, also from a folder with a space"

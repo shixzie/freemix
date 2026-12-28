@@ -34,6 +34,8 @@ OWN = "own_mount.sh"
 STARTS = re.compile(r"(?m)^\s*(?:\( )?\. tools/e2e/(\w+\.sh)|\bsh tools/e2e/(\w+\.sh)")
 # In a trap under `set -e` this ends the shell at once when the code is not 0, and what follows never runs.
 GIVES_UP = re.compile(r"""(?:^|;|&&|\|\||')\s*\(exit "?\$""", re.M)
+# What says whose process it is: a folder or a user of this run, or a parent. The name of a program is not enough.
+WHOSE = re.compile(r"\$\{?(?:FM_WORK|SHARED|SOAK|root|ROOM|path|own|USER_NAME|WHO|one)\b|\s-P\s")
 HEAD = "# Outside its work folder it changes "
 OWN_MOUNTS = re.compile(r"\bunshare\b[^\n]*\s(?:-m\b|--mount\b)")
 GUESTS = ("uvc_guest.sh",)  # runs in a virtual machine of its own
@@ -145,7 +147,17 @@ def unfinished(tree):
         for hit in GIVES_UP.finditer(text):
             if not re.search(r"\bset \+e\b", "\n".join(text[:hit.end()].split("\n")[-3:])):
                 out.append("%s: after a failure `(exit $code)` ends its clean-up there; `set +e` belongs before it" % name)
-    for name in outside(tree):
+    for name, text in texts.items():
+        for line in commands(text):
+            for call in re.findall(r"(?:^|[\s;|&({'])((?:pkill|killall)\s(?:(?!;|\|\||&&).)*)", line):
+                if name not in GUESTS and not WHOSE.search(call):
+                    out.append("%s: `%s` also ends what another run has started: end_own of present.sh" % (name, call.strip()))
+    # A library is judged with each script that uses it.
+    changed, libraries = outside(tree), set()
+    if os.path.exists(os.path.join(tree, "tools/e2e/MANIFEST.tsv")):
+        with open(os.path.join(tree, "tools/e2e/MANIFEST.tsv"), encoding="utf-8") as file:
+            libraries = {name for line in file if line.split()[:1] == ["#library"] for name in line.split()[1:]}
+    for name in sorted(set(texts) - libraries):
         seen, todo = set(), [name]
         while todo:
             one = todo.pop()
@@ -153,8 +165,11 @@ def unfinished(tree):
                 continue
             seen.add(one)
             todo += [a or b for a, b in STARTS.findall(texts[one])]
-        if name not in GUESTS and not any(re.search(r"(?m)^\s*trap\b[^\n]*\bTERM\b", re.sub(r"trap - [^\n]*", "", texts[one])) for one in seen):
-            out.append("%s: SIGTERM ends it without giving back: trap 'exit 143' TERM" % name)
+        traps = "\n".join(re.sub(r"trap - [^\n]*", "", texts[one]) for one in seen)
+        if name not in changed and not re.search(r"(?m)^\s*trap\b[^\n]*\bEXIT\b", traps):
+            continue
+        if name not in GUESTS and not re.search(r"(?m)^\s*trap\b[^\n]*\bTERM\b", traps):
+            out.append("%s: SIGTERM ends it without its clean-up: trap 'exit 143' TERM" % name)
     return out
 
 

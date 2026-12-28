@@ -17,8 +17,7 @@ need ffmpeg python3 cc
 [ -c /dev/uhid ] || lacks "/dev/uhid, which this kernel does not have or root must load: ${MODULE_SAID:-no reason}"
 export PYTHONPATH=tools/e2e
 timeout "${STREAMDECK_LIMIT:-600}" /usr/bin/python3 -B tools/e2e/streamdeck_daemon.py "${STREAMDECK_SEED:-1}" || {
-    pkill -KILL -f "$FM_BIN/freemixd" 2>/dev/null || true
-    pkill -KILL -f "$FM_BIN/freemix-surface-streamdeck" 2>/dev/null || true
+    end_own "$FM_WORK" freemixd freemix-surface-streamdeck
     fail "a Stream Deck on a running show"
 }
 echo "PASS streamdeck_daemon"

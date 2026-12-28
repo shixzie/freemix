@@ -15,7 +15,7 @@ chmod 755 "$SHARED"
 restore() {
     code=$?
     trap - EXIT INT TERM
-    pkill -KILL -f "$PROBE" 2>/dev/null || true
+    end_own "$FM_WORK" "${PROBE##*/}"
     pkill -KILL -f "datadir=$SHARED" 2>/dev/null || true
     cat "$FM_WORK/hosts.kept" >/etc/hosts
     give_back

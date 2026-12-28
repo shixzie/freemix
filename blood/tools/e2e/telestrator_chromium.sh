@@ -5,11 +5,12 @@
 set -eu
 : "${FM_BIN:?}" "${FM_WORK:?}"
 umask 077
+. tools/e2e/present.sh
 for tool in chromium python3; do command -v "$tool" >/dev/null || { echo "FAIL $tool is missing"; exit 1; }; done
 python3 -B tools/e2e/chromium_start.py --place || exit 77
 probe="$FM_BIN/freemix-tele-probe"
 [ -x "$probe" ] || { echo "FAIL freemix-tele-probe is not built"; exit 1; }
-trap 'pkill -KILL -f "$probe" 2>/dev/null || true; pkill -KILL -f "$FM_WORK/run-.*\.profile" 2>/dev/null || true' EXIT
+trap 'end_own "$FM_WORK" freemix-tele-probe; pkill -KILL -f "$FM_WORK/run-.*\.profile" 2>/dev/null || true' EXIT
 trap 'exit 1' INT TERM
 runs="${FM_WEB_RUNS:-3}"
 n=1

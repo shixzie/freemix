@@ -35,7 +35,7 @@ desktop() {
 }
 # systemd ends the portal and its backend together with the graphical session. Without it the front would
 # start a backend that belongs to no desktop and keeps the name.
-end_portals() { stop "$FRONT"; stop "$BACK"; pkill -f '^/usr/libexec/xdg-desktop-portal' || true; }
+end_portals() { stop "$FRONT"; stop "$BACK"; end_own "$FM_WORK" xdg-desktop-portal xdg-desktop-portal-gnome; }
 # choose ANSWER SECONDS NAME CURSOR SLOT: a capture whose dialog the operator answers
 choose() {
     timeout "$2" "$DESK" screen portal "$5" "${W}x$H" 30 "$4" >"$FM_WORK/$3.raw" 2>"$FM_WORK/$3.err" & C=$!; PIDS="$PIDS $C"
