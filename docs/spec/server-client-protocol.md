@@ -1748,7 +1748,8 @@ local audio output device at its own level and mute, independent of Program.
 - `payload=audio_monitor_level` (`gain_millidb` -96000..=24000, `muted`
   `0|1`) moves the headphone feed's level. It is a live audio operation:
   never recorded, never undone, never padlock-guarded. It changes neither
-  Program, recordings, streams, nor the monitor meters.
+  Program, recordings nor streams. The `monitor` meters follow it while the
+  server has a headphone device.
 - Both are announced by `event=audio_mixer_changed` with
   `operation=audio_monitor_device|audio_monitor_level` and the same fields.
 - The snapshot adds `audio_monitor=<device>~<gain_millidb>~<muted>` after
