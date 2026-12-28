@@ -271,7 +271,7 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
             "hwdownload,format=p210le,format=yuv422p10le,"
         } else { "hwdownload,format=nv12,format=yuv420p," }
         let stream = seated_stream(spec.input)
-        pair(mut args, "-vf", "${download}${listen_for_fields(spec, look)}${label}${deinterlace_filter(look)}${lead}${square_filter(look)}${turn_filter(look.turn)}${clock}${beat}fps=${c.rate.num}/${c.rate.den}:start_time=0,${seat_filter(look, stream)}scale=iw*sar:ih${shape_options(look, stream)},setsar=1,${reseat_filter(look)}scale=${size}:force_original_aspect_ratio=decrease${chroma_options(look, stream)},${layout_filter(look, size)}")
+        pair(mut args, "-vf", "${download}${listen_for_fields(spec, look)}${label}${deinterlace_filter(look)}${lead}${square_filter(look)}${turn_filter(look.turn)}${clock}${beat}fps=${c.rate.num}/${c.rate.den}:start_time=0,${fit_filter(look, c, stream)}${layout_filter(look, size)}")
         pair(mut args, "-fps_mode", "passthrough")
         // The last source frame may outlast the trim, which `-t` does not cut.
         if span.frames is .Some(n) { pair(mut args, "-frames:v", "${n}") }
@@ -587,23 +587,18 @@ priv fn mentions(log: str, words: Vec<str>) -> bool {
     false
 }
 
-/// What the TLS libraries that FFmpeg may be built with say of a certificate they do not take.
-priv fn names_certificate(log: str) -> bool {
-    mentions(log, ["certificate failed verification", "certificate verify failed", "does not match hostname", "verify peer certificate",
-        "Certificate verification failed", "not correctly signed by the trusted CA", "Invalid certificate chain", "certificate check failed"])
-}
-
-/// A server that wants another login, or any. FFmpeg's RTMP reader has words of its own for that.
-priv fn names_login(log: str) -> bool {
-    mentions(log, ["not authorized", "401 Unauthorized", "403 Forbidden", "authentication failed", "BADSECRET", "UNSECURE",
-        "Authentication failed", "No credentials set", "Incorrect username"])
-}
-
 priv fn classify(log: str, code: u8) -> SourceError {
     if mentions(log, ["matches no streams", "did not match any stream"]) { return .MissingStream }
-    if names_certificate(log) { return .Untrusted }
+    // An FFmpeg that was built without a filter the show needs. Trying again does not help.
+    if mentions(log, ["No such filter"]) { return .MissingTool }
+    if mentions(log, ["certificate failed verification", "certificate verify failed", "does not match hostname", "verify peer certificate"]) {
+        return .Untrusted
+    }
     if mentions(log, ["No such file", "404 Not Found", "No such device", "device not found"]) { return .NotFound }
-    if names_login(log) || mentions(log, ["Permission denied", "Operation not permitted"]) { return .Denied }
+    if mentions(log, ["Permission denied", "Operation not permitted", "not authorized", "401 Unauthorized", "403 Forbidden",
+        "authentication failed", "BADSECRET", "UNSECURE"]) {
+        return .Denied
+    }
     // An SRT server answers this to a wrong login and to a stream nobody sends yet, so it is worth another try.
     if mentions(log, ["Peer rejected connection"]) { return .Unreachable }
     if mentions(log, ["resource busy"]) { return .Busy }
@@ -613,32 +608,6 @@ priv fn classify(log: str, code: u8) -> SourceError {
         return .UnsupportedMedia
     }
     .Decoder { code }
-}
-
-/// The same for a run that read a network address. `Denied` then always means the login.
-priv fn classify_url(log: str, code: u8, url: str) -> SourceError {
-    let found = classify(log, code)
-    match found {
-        .Denied => {
-            if names_login(log) { return .Denied }
-            // FFmpeg's RTMP reader ends with "Operation not permitted" when the server has no such stream, or
-            // none yet. From anything else it is this computer or a firewall that lets nothing out.
-            if log.contains("Server error: ") { .NotFound } else { .Unreachable }
-        },
-        .UnsupportedMedia => {
-            // `protocols` knows every address that gets here, so it is this FFmpeg that was built without one.
-            if log.contains("Protocol not found") { return .MissingTool }
-            // All that FFmpeg says when an RTSP server hangs up before it answers.
-            if url.starts_with("rtsp") && log.contains("Invalid data found") { .Unreachable } else { found }
-        },
-        .Decoder { .. } => {
-            // The server was reached and refused the application or the stream, for a reason in its own words.
-            if log.contains("Server error: ") { return .NotFound }
-            if mentions(log, ["Server returned 4", "End of file", "Input/output error", "Network is down", "Broken pipe", "Software caused connection abort"]) { .Unreachable }
-            else { found }
-        },
-        _ => found,
-    }
 }
 
 priv fn check_streams(spec: SourceSpec) fails { SourceError } {

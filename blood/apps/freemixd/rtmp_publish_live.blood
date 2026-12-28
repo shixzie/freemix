@@ -135,7 +135,7 @@ priv fn rtmp_decode_args(p: RtmpPublishPlan, shape: freemix.network.RtmpFlvShape
     if shape.video {
         let size = "${c.width}:${c.height}"
         for a in ["-map", "0:V:0", "-vf",
-            "${freemix.live_source.beat_filter(c.rate)}fps=${c.rate.num}/${c.rate.den}:start_time=0,${freemix.live_source.stream_seat()}scale=iw*sar:ih:${freemix.live_source.CENTRED}:out_h_chr_pos=128,setsar=1,scale=${size}:force_original_aspect_ratio=decrease:${freemix.live_source.CENTRED},format=rgba,pad=${size}:(ow-iw)/2:(oh-ih)/2:color=black@0",
+            "${freemix.live_source.beat_filter(c.rate)}fps=${c.rate.num}/${c.rate.den}:start_time=0,${freemix.live_source.stream_picture(c.width, c.height)}format=rgba,pad=${size}:(ow-iw)/2:(oh-ih)/2:color=black@0",
             "-fps_mode", "passthrough", "-c:v", "rawvideo", "-f", "rawvideo", "pipe:1"] { args.push(a.clone()) }
     }
     if shape.audio {

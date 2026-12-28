@@ -227,7 +227,7 @@ test "rtmp publisher: a decoder that ends restarts at a key frame, and not more 
     let l = rtmp_live_plan(rtmp_live_text("", p.inputs[2].id.value))?
     let plan = plan_rtmp_publish_inputs(l, .Some(srt_native(p)), show, p)?[0].clone()
     let words = rtmp_decode_args(plan, freemix.network.RtmpFlvShape { video: true, audio: false })
-    assert words.any { a => a.contains(":start_time=0,${freemix.live_source.stream_seat()}scale=iw*sar:ih:in_h_chr_pos=128:out_h_chr_pos=128,setsar=1,") && a.contains("decrease:in_h_chr_pos=128,format=rgba") }
+    assert words.any { a => a.contains(":start_time=0,${freemix.live_source.stream_picture(plan.canvas.width, plan.canvas.height)}format=rgba,pad=") }
     provide { SrtPipes, std.sys.Env.Empty, RtmpStops } {
         let r = RtmpReader { plan }
         let dead: Vec<u64> = []

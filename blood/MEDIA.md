@@ -96,13 +96,27 @@ Color is read where the file places it. FreeMix takes the chroma location
 from ffprobe: left for most H.264, HEVC and MPEG-2, center for Motion JPEG,
 top left for many HDR masters. A file that names none is read as left-sited,
 or as centered if it has a full-range `yuvj` format. Rotated clips keep
-their color in place. For 8-bit 4:2:0 files of the canvas's own size this
-takes about 1.5 ms more processor time for each 1080p picture on one ARM
-server core, in the FFmpeg process. Other files cost what they did. 8-bit
-4:2:2 files of the canvas's own size keep their color half a pixel late,
-because moving it would take 2.3 ms. SRT, UDP, RTMP and HLS inputs are read as
-left-sited. RTSP and other web addresses are read as
-centered, because they can be Motion JPEG cameras.
+their color in place. For 8-bit 4:2:0 files that fill the canvas without
+scaling this takes about 1.5 ms more processor time for each 1080p picture on
+one ARM server core, in the FFmpeg process. Other files cost what they did.
+Two kinds that need no scaling keep their color half a pixel late: 8-bit 4:2:2
+files, because moving it would take 2.3 ms, and 4:2:0 files of odd width.
+
+SRT, UDP, RTMP and HLS inputs are read as left-sited. A stream of the canvas's
+own size takes 1.4 ms more for each 1080p picture in 8-bit 4:2:0, and up to
+3 ms in 10-bit 4:2:2. A stream that is scaled takes less time than before; it
+then keeps half as many lines of color as the canvas has, like any 4:2:0
+picture of that size. RTSP and other web addresses are read as centered,
+because they can be Motion JPEG cameras.
+
+Recordings, ISO files, replays and saved clips made by a FreeMix without this
+correction have centered chroma and do not say so. They are now read as
+left-sited, like other H.264, so their color lies half a pixel early when
+they are played. New recordings are right. To correct an old H.264 file,
+write its true location into it without encoding it again:
+`ffmpeg -i old.mp4 -map 0 -c copy -bsf:v h264_metadata=chroma_sample_loc_type=1 fixed.mp4`
+(for H.265, `hevc_metadata` with the same option). Import the new file as a
+clip; do not replace a file inside a project, whose size is recorded.
 
 Audio tests cover WAV (including BWF and RF64), Wave64, AIFF, CAF, AU,
 FLAC, ALAC in M4A, MP3, AAC in M4A and ADTS, Opus, Ogg Vorbis, WMA v2,
@@ -122,8 +136,9 @@ format can be recorded.
 
 Recordings and streams are left-sited in 4:2:0 and 4:2:2, the default of
 H.264, HEVC, MPEG-2 and DNxHR. libx265 says so in the stream. libx264 leaves
-the field out when it is left, and FreeMix does not ask the hardware encoders
-for it; players then assume left. FFmpeg 9.1 also writes it into Matroska
+the field out when it is left. FreeMix names the siting to the hardware
+encoders too, but not every one of them writes it. Players take a stream
+without the field for left-sited. FFmpeg 9.1 also writes it into Matroska
 files. Versions 5.1 to 8.0 do not, so FFV1 files from them name no siting.
 
 For a lossless copy of the 8-bit Program picture, use

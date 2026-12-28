@@ -1023,7 +1023,15 @@ import, besides the existing add, remove, rename, and reorder):
   source says which of these it is: `login_refused`, `certificate_untrusted`,
   `source_missing` (the server has no such stream, or none yet),
   `tool_unavailable`, `unsupported`, or `network_unavailable` when nobody
-  answers or the connection is lost. Offline
+  answers or the connection is lost. An SRT server that refuses the passphrase
+  gives `login_refused`; many answer a wrong login, which SRT puts into the
+  stream ID, just as a stream that nobody sends, and then it is
+  `source_missing`. A reason that comes from a server's words and not from a
+  number of the protocol (RTMP has none) makes the next tries rare, and never
+  ends them. How often a network source is tried again is its
+  `reconnect_attempts`, 0 unless the project says otherwise (`source admit NAME
+  network URL retries=N` in `freemix-cli`): then every one of these reasons
+  stays until the input is closed and opened. Offline
   is runtime state and never persisted.
 - Realization: a paused input holds its last frame (its media transport
   stops moving while it keeps its play state); a closed input releases its

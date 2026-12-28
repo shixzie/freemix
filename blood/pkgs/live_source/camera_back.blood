@@ -3,7 +3,8 @@ namespace freemix.live_source
 // A Linux camera that went away. Its node is no name for it: after the cable was out, the same camera may come
 // back as another /dev/videoN, and another camera may be given the node it had. So before a camera is opened again
 // it is looked for by its stable key, the place it is plugged in and its name, and only a node that answers to
-// this key is opened. The look is a child process at a time and never holds up the show.
+// this key is opened. Where a camera has a serial number that has to be the same too, so another unit of the same
+// make in the same socket is not taken for it. The look is a child process at a time and never holds up the show.
 
 /// How often a lost camera is looked for: after 1, 2 and 4 seconds, then every 5.
 priv const CAMERA_BACK_MS: u64 = 1_000
@@ -68,7 +69,7 @@ priv fn pump_search(mut s: Source, child: u64, now: u64) -> bool needs { freemix
         let path = nodes.try_remove(0) ?? { fail SourceError.Process }
         // A node that cannot be read is not this camera.
         let seen: Option<freemix.devices.Device> = (try freemix.devices.camera_node(path, text)).ok() ?? .None
-        if seen is .Some(d) && d.key == lost.key {
+        if seen is .Some(d) && d.key == lost.key && d.serial == lost.serial {
             if search.found.is_some() { fail SourceError.Device(.Ambiguous) }
             search.found = .Some(d.clone())
         }

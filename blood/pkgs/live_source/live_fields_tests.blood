@@ -40,7 +40,7 @@ test "live fields: a stream is listened to first, and one that is interlaced has
     let spec = SourceSpec { input: .Url("srt://127.0.0.1:9"), video: .Some(FIELDS_25), audio: true }
     let span = Span { at_us: 0 }
     let first = chain_of(decode_args(spec, 0, span, true, true)?)
-    assert first.starts_with("split[felt][on];[felt]trim=end_frame=25,") && first.contains("nullsink;[on]setpts=") && !first.contains("dif=")
+    assert first.starts_with("split[felt][on];[felt]select=") && first.contains("nullsink;[on]setpts=") && !first.contains("dif=")
     let look = Picture { fields: .Flagged, deinterlacer: .Bwdif }
     let next = chain_of(decode_args(spec, 0, span, true, true, 2, look)?)
     assert next.starts_with("bwdif=mode=send_frame:parity=auto:deint=interlaced,setpts=")
@@ -59,6 +59,109 @@ test "live fields: a stream is listened to first, and one that is interlaced has
     heard.spec.srt_listener = false
     heard.woven = true
     assert live_fields(heard) == .Flagged
+}
+
+/// Sends pictures of one value, and lets the source take them.
+priv fn send_pictures(child: u64, count: u64, value: u8) needs { ScreenScript, Sources } {
+    for _ in 0..count {
+        let one = Vec.zeroed_u8(64 * 64 * 4)
+        for i in 0..one.len() { one[i] = value }
+        ScreenScript.send(child, one)
+        for _ in 0..2 { Sources.poll(0) }
+    }
+}
+
+priv const HAS_FILTERS: str = " T.. bwdif V->V x\n T.. yadif V->V x\n"
+
+test "live fields: a stream that turns interlaced later gets a second connection, and plays on until that has pictures" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        for server in ["takes two", "refuses the second", "ends the first"] {
+            let id = Sources.open(url_spec("rtsp://h/a", if server == "ends the first" { 0 } else { 4 }))?
+            wide_later(1)
+            let first = ScreenScript.running("ffmpeg")
+            send_pictures(first, 40, 1)
+            assert ScreenScript.live() == 1 && Sources.status(id)?.generation == 1
+            // One interlaced picture is no turn. A damaged stream prints all the time, and is looked at once a second.
+            let looks = ScreenScript.looks()
+            ScreenScript.say(first, "freemix_fields=seen")
+            for _ in 0..100 {
+                ScreenScript.say(first, "[mpeg2video @ 0x1] ac-tex damaged at 3 4")
+                Sources.poll(0)
+            }
+            assert ScreenScript.looks() <= looks + 1 && ScreenScript.live() == 1
+            ScreenScript.say(first, "freemix_fields=steady")
+            wide_later(1000)
+            // The first question is what this FFmpeg has to offer.
+            let ask = ScreenScript.running("ffmpeg")
+            assert ask != first && ScreenScript.args(ask).contains("-filters") && ScreenScript.live() == 2
+            ScreenScript.send(ask, std.bytes.of_str(HAS_FILTERS))
+            ScreenScript.finish(ask, "", 0)
+            for _ in 0..3 { Sources.poll(0) }
+            let second = ScreenScript.running("ffmpeg")
+            assert second != first && second != ask && chain_of(ScreenScript.args(second)).starts_with("bwdif=mode=send_frame:parity=auto:deint=interlaced,")
+            // Nobody else sees it, and the first one goes on.
+            assert Sources.list() == [id].to_vec() && ScreenScript.live() == 2
+            send_pictures(first, 3, 2)
+            assert Sources.read(id, 1920)?.generation == 1
+            if server == "ends the first" {
+                // The project allows no other try, and none is needed.
+                ScreenScript.finish(first, last_words("", "Connection reset by peer"), 152)
+                wide_later(1)
+                assert ScreenScript.live() == 1
+                send_pictures(second, 3, 7)
+                let status = Sources.status(id)?
+                assert status.state == .Playing && status.generation == 2 && ScreenScript.running("ffmpeg") == second
+                Sources.close(id)?
+                continue
+            }
+            if server == "refuses the second" {
+                ScreenScript.finish(second, last_words("", "Server returned 5XX Server Error reply"), 8)
+                wide_later(1)
+                assert ScreenScript.live() == 1 && ScreenScript.running("ffmpeg") == first
+                wide_later(5000)
+                assert ScreenScript.live() == 1 && Sources.status(id)?.generation == 1 && Sources.status(id)?.reconnects == 0
+                // When it is lost, the next connection has the deinterlacer.
+                assert told(id, last_words("", "Connection reset by peer"), 152)? is .Recovering { attempt: 1, .. }
+                wide_later(100)
+                assert ScreenScript.args(ScreenScript.running("ffmpeg")).contains("-filters")
+                Sources.close(id)?
+                continue
+            }
+            send_pictures(second, 4, 7)
+            assert Sources.status(id)?.generation == 1
+            // Its backlog has gone by.
+            wide_later(1000)
+            send_pictures(second, 2, 8)
+            let status = Sources.status(id)?
+            assert status.generation == 2 && status.reconnects == 0 && status.last_error.is_none() && ScreenScript.live() == 1
+            assert ScreenScript.running("ffmpeg") == second && Sources.list() == [id].to_vec()
+            let shown = Sources.read(id, 1920)?
+            assert shown.state == .Playing && shown.image is .Some(f) && f.data[0] >= 7
+            Sources.close(id)?
+            assert ScreenScript.live() == 0
+        }
+        // Nobody is refused a place for it.
+        let all: Vec<u64> = []
+        for _ in 0..MAX_SOURCES - 1 { all.push(Sources.open(url_spec("rtsp://h/b", 0))?) }
+        let id = Sources.open(url_spec("rtsp://h/a"))?
+        wide_later(1)
+        send_pictures(ScreenScript.running("ffmpeg"), 40, 1)
+        ScreenScript.say(ScreenScript.running("ffmpeg"), "freemix_fields=steady")
+        wide_later(1000)
+        assert ScreenScript.live() == MAX_SOURCES && Sources.status(id)?.generation == 1
+        Sources.close(id)?
+        for one in all { Sources.close(one)? }
+        // A source that is closed takes its second connection along.
+        let last = Sources.open(url_spec("rtsp://h/a"))?
+        wide_later(1)
+        send_pictures(ScreenScript.running("ffmpeg"), 40, 1)
+        ScreenScript.say(ScreenScript.running("ffmpeg"), "freemix_fields=steady")
+        wide_later(1000)
+        assert ScreenScript.live() == 2
+        Sources.close(last)?
+        wide_later(1)
+        assert ScreenScript.live() == 0
+    } }
 }
 
 /// The distance to the nearest picture of one turn of the bar, and which that is.
@@ -117,5 +220,49 @@ test "live fields: interlaced MPEG-TS from the network is delivered without comb
             Sources.close(id)?
             freemix.process.Processes.abort(sender)?
         }
+    } } }
+}
+
+test "live fields: a stream that turns interlaced on air is whole again after a few seconds, without a gap" {
+    provide { Host, std.sys.Net.Live } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmturn")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let whole = std.path.join(root, "whole.mkv")
+        if !make_bar(whole, ["-c:v", "ffv1"])? { skip_without_ffmpeg()?; return }
+        let want = view_clip(Clip { path: whole }, FIELDS_50)?
+        // 3.2 seconds of a film and then the news.
+        assert make_long_bar(std.path.join(root, "flat.ts"), ["-vf", "fps=25", "-t", "3.2"])?
+        assert make_long_bar(std.path.join(root, "woven.ts"), ["-vf", "tinterlace=interleave_top,setfield=tff", "-flags", "+ildct+ilme"])?
+        std.sys.Fs.write(std.path.join(root, "list"), std.bytes.of_str("ffconcat version 1.0\nfile flat.ts\nfile woven.ts\n"))?
+        assert run("ffmpeg", ["-nostdin", "-v", "error", "-f", "concat", "-safe", "0", "-i", std.path.join(root, "list"), "-c", "copy", "-f", "hls",
+            "-hls_time", "1", "-hls_playlist_type", "vod", "-hls_segment_filename", std.path.join(root, "a-%d.ts"), std.path.join(root, "a.m3u8")])?
+        let port = free_port()?
+        let server = background("python3", ["-m", "http.server", "${port}", "--bind", "127.0.0.1"], root)?
+        let id = Sources.open(SourceSpec { input: .Url("http://127.0.0.1:${port}/a.m3u8"), video: .Some(FIELDS_25), retries: 50 })?
+        let (before, after, count, dry) = (0u64, 0u64, 0u64, 0u64)
+        let first: Option<u64> = .None
+        let next = std.sys.Clock.now()
+        // The second connection begins with the film again, so its first 80 pictures are that.
+        for _ in 0..750 {
+            Sources.poll(8)
+            let b = Sources.read(id, 1920)?
+            if b.state == .Playing && b.image is .Some(f) {
+                if first is .None { first = .Some(b.generation) }
+                let (_, far) = nearest(f.data, want)
+                if first == .Some(b.generation) { before = std.num.max<u64>(before, far) }
+                else { count += 1; after = std.num.max<u64>(after, far) }
+            } else if first is .Some(_) { dry += 1 }
+            if count == 130 { break }
+            next += 40 * NS_PER_MS
+            let now = std.sys.Clock.now()
+            if now < next { std.sys.Clock.sleep(std.time.nanos(next - now)) } else { next = now }
+        }
+        // Combed until then, and never again: 50 of the pictures after it are of the news.
+        assert before > CLOSE && count == 130 && after < CLOSE
+        // Two ticks are what a slow start of the second reader may cost here; a connection made anew takes ten and more.
+        assert dry <= 2 && Sources.status(id)?.reconnects == 0
+        Sources.close(id)?
+        freemix.process.Processes.abort(server)?
     } } }
 }

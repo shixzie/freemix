@@ -242,8 +242,8 @@ priv fn add_encoder(mut args: Vec<str>, spec: SinkSpec) {
     match spec.encoder {
         .X264 => add(mut args, ["-preset", preset, "-sc_threshold", "0", "-threads:v", "${software_threads(spec)}"])
         // Its own log goes to stderr, where a managed recording reads progress. `chromaloc=0` writes that the
-        // chroma is left-sited. x264 leaves the field out when it is 0, and FFmpeg has no such option for the
-        // hardware encoders; a stream without the field means left too.
+        // chroma is left-sited. x264 leaves the field out when it is 0; a stream without the field means left too.
+        // Hardware encoders are told by `add_output_tags`, and it depends on the encoder whether it writes it.
         .X265 => add(mut args, [
             "-preset", preset, "-forced-idr", "1", "-x265-params", "log-level=error:scenecut=0:open-gop=0:chromaloc=0",
         ])

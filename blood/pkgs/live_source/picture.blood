@@ -112,6 +112,8 @@ priv struct Picture {
     siting: Siting = Siting {}
     /// FFmpeg makes RGBA of it by its quick way.
     quick: bool = false
+    /// Its pixels are made square on the way to RGBA8.
+    stretched: bool = false
 }
 
 /// The last filters: the pixel layout of the pipe, and transparent bars around the picture.
@@ -146,8 +148,9 @@ priv fn picture_of(found: Streams, c: Canvas, tool: Deinterlacer) -> Picture {
     let fields: Fields = if found.turn == .Auto && found.turned { .Whole } else { found.fields }
     // Nor is it known where such a turn leaves the chroma.
     let siting = if found.turn == .Auto && found.turned { Siting {} } else { found.siting }
-    Picture { siting, quick: found.quick && !c.deep && exact(found, c), download: found.download, alpha: found.alpha, turn: found.turn, fields, deinterlacer: tool, both: doubled(c, found.frame_rate),
-        deep: if c.deep { deep_of(found, c) } else { .None },
+    let deep: Option<freemix.video.DeepSignal> = if c.deep { deep_of(found, c) } else { .None }
+    Picture { siting, quick: found.quick && deep.is_none() && unscaled(found, c), stretched: deep.is_none() && !square(found), download: found.download, alpha: found.alpha, turn: found.turn, fields, deinterlacer: tool, both: doubled(c, found.frame_rate),
+        deep,
         rgba: if c.deep { found.rgba } else { .None } }
 }
 
@@ -158,10 +161,16 @@ priv fn deep_of(found: Streams, c: Canvas) -> Option<freemix.video.DeepSignal> {
     .Some(signal)
 }
 
-/// Whether the upright picture has the canvas's size, pixel for pixel.
-priv fn exact(found: Streams, c: Canvas) -> bool {
+/// Whether FFmpeg leaves the width alone when it makes the pixels square.
+priv fn square(found: Streams) -> bool {
+    if turned_sideways(found.turn) { found.height * found.sar_den / found.sar_num == found.height } else { found.width * found.sar_num / found.sar_den == found.width }
+}
+
+/// Whether the picture goes into the canvas, with bars or without, and no scaling. FFmpeg's quick way needs
+/// even sides.
+priv fn unscaled(found: Streams, c: Canvas) -> bool {
     let (w, h) = if turned_sideways(found.turn) { (found.height, found.width) } else { (found.width, found.height) }
-    found.sar_num == found.sar_den && w == c.width && h == c.height
+    square(found) && w % 2 == 0 && h % 2 == 0 && w <= c.width && h <= c.height && (w == c.width || h == c.height)
 }
 
 /// Whether the upright picture covers the canvas to the last pixel. An odd canvas has half a chroma sample.

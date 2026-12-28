@@ -14,29 +14,37 @@ namespace freemix.live_source
 // 1920x1080 on one Neoverse N1 core. So 4:2:0 is moved to the centre first, by a quarter of a sample: three
 // parts of each and one of its neighbour. That takes 1.5 ms, and the quick way stays. In 4:2:2, with twice
 // the chroma, it would take 2.3 ms, which is more than a live show may lose here: such files keep the quick
-// way as it is, and their colour lies half a pixel late.
+// way as it is, and their colour lies half a pixel late. So does that of 4:2:0 with an odd width.
 
 priv const THREE_PARTS: str = "blend=c1_opacity=0.75:c2_opacity=0.75"
 
 /// Moves 4:2:0 chroma by a quarter of a sample towards the neighbour that `across` and `down` name. The
 /// neighbours are the same picture seen two pixels further; at the edge, where there is none, the last
-/// sample stands for it.
+/// sample stands for it. Both sides of the picture must be even, because `pad` makes them so.
 priv fn chroma_seat(across: i64, down: i64) -> str {
-    let (w, x, side) = if across < 0 { (2, 2, "right=2") } else if across > 0 { (2, 0, "left=2") } else { (0, 0, "") }
-    let (h, y, end) = if down < 0 { (2, 2, "bottom=2") } else if down > 0 { (2, 0, "top=2") } else { (0, 0, "") }
-    let both = if side.is_empty() || end.is_empty() { "" } else { ":" }
-    "split[ca][cb];[cb]crop=iw-${w}:ih-${h}:${x}:${y}:exact=1,pad=iw+${w}:ih+${h}:${w - x}:${h - y},fillborders=${side}${both}${end}:mode=smear[cs];[ca][cs]${THREE_PARTS},"
+    let w: i64 = if across == 0 { 0 } else { 2 }
+    let h: i64 = if down == 0 { 0 } else { 2 }
+    let x: i64 = if across < 0 { 2 } else { 0 }
+    let y: i64 = if down < 0 { 2 } else { 0 }
+    let edges = if across < 0 { "right=2:" } else if across > 0 { "left=2:" } else { "" }
+    if down < 0 { edges.push("bottom=2:") }
+    if down > 0 { edges.push("top=2:") }
+    "split[ca][cb];[cb]crop=iw-${w}:ih-${h}:${x}:${y}:exact=1,pad=iw+${w}:ih+${h}:${w - x}:${h - y},fillborders=${edges}mode=smear[cs];[ca][cs]${THREE_PARTS},"
 }
 
-/// The same for streams, before they are scaled to any size. Their format is not known before they are open:
-/// `hsub` is 1 where chroma has full width, which leaves such a picture as it is. For what carries H.264,
-/// HEVC and MPEG-2, whose chroma is left-sited.
-/// `CENTRED` belongs to the `scale` after it, or FFmpeg from 8.0 on would go by the frame's word and move it again.
-pub fn stream_seat() -> str {
-    "split=3[ca][cb][cc];[ca]crop=iw-2:ih:0:0:exact=1[cd];[cb]crop=iw-2:ih:2*(hsub-1):0:exact=1[ce];[cc]crop=2:ih:iw-2:0:exact=1[cf];[cd][ce]${THREE_PARTS}[cg];[cg][cf]hstack,"
+/// Fits a stream whose chroma is left-sited (H.264, HEVC, MPEG-2) into the canvas. `format=rgba` comes next.
+///
+/// Its size and format are not known before it is open, so the filters decide. A picture that needs scaling
+/// gets its chroma centred by the scaler, in its own format, which is also cheaper than scaling to RGBA. The
+/// scaler does nothing to a picture that has its size already; that one is cut in two before it, and the part
+/// `k` columns wide is moved as `chroma_seat` does it: all but the last two or three columns, or the first
+/// two by nothing if the scaler will do it or if chroma has full width (`hsub` is 1).
+pub fn stream_picture(width: u64, height: u64) -> str {
+    let still = "gt(hsub,1)*eq(sar,1)*eq(min(${width}/iw,${height}/ih),1)"
+    let k = "if(${still},2*floor(iw/2)-2,2)"
+    let seat = "split=3[ca][cb][cc];[ca]crop='${k}':ih:0:0:exact=1[cd];[cb]crop='${k}':ih:'2*${still}':0:exact=1[ce];[cc]crop='iw-${k}':ih:'${k}':0:exact=1[cf];[cd][ce]${THREE_PARTS}[cg];[cg][cf]hstack,"
+    "${seat}scale=w='min(${width},round(${height}*dar))':h='min(${height},round(${width}/dar))':in_h_chr_pos=0:out_h_chr_pos=128,setsar=1,scale=in_h_chr_pos=128,"
 }
-
-pub const CENTRED: str = "in_h_chr_pos=128"
 
 /// From the first pixel of a pair, in 1/256 of a pixel. None along a side where chroma has full size, or
 /// where nothing is known.
@@ -118,26 +126,34 @@ priv fn seat_step(at: Option<u64>) -> i64 {
 }
 
 /// Comes after the turn. Nothing if the chroma is centred already or the quick way is not taken.
-priv fn seat_filter(p: Picture, stream: bool) -> str {
-    if p.deep.is_some() { return "" }
-    if stream { return stream_seat() }
+priv fn seat_filter(p: Picture) -> str {
     let s = upright_siting(p)
     let (across, down) = (seat_step(s.across), seat_step(s.down))
     if p.quick && (across != 0 || down != 0) { chroma_seat(across, down) } else { "" }
 }
 
-/// Where the scalers find the chroma.
-priv fn scaled_siting(p: Picture, stream: bool) -> Siting {
-    if p.deep.is_none() && stream { return Siting { across: .Some(128), down: .None } }
-    let s = upright_siting(p)
-    if p.deep.is_some() || !p.quick { return s }
+priv fn centred(s: Siting) -> Siting {
     Siting { across: if s.across.is_some() { .Some(128) } else { .None }, down: if s.down.is_some() { .Some(128) } else { .None } }
 }
 
-/// For the step that only makes the pixels square: the chroma stays in its place.
-priv fn shape_options(p: Picture, stream: bool) -> str {
-    let s = scaled_siting(p, stream)
-    "${s.options("in")}${s.options("out")}"
+/// Where the chroma lies when the filters of the size begin. In a linear show a stream's place across is
+/// named too; the place down is not, because that would be wrong for 4:2:2.
+priv fn found_siting(p: Picture, stream: bool) -> Siting {
+    if stream { Siting { across: .Some(0), down: .None } } else if p.quick { centred(upright_siting(p)) } else { upright_siting(p) }
+}
+
+/// Where it lies when the pixels are square. The step that stretches them to RGBA8 puts it in the centre,
+/// because the next one takes the quick way if that was all.
+priv fn square_siting(p: Picture, stream: bool) -> Siting {
+    let s = found_siting(p, stream)
+    if p.stretched { centred(s) } else { s }
+}
+
+/// From the show's rate to the size of the canvas.
+priv fn fit_filter(p: Picture, c: Canvas, stream: bool) -> str {
+    if stream && p.deep.is_none() { return stream_picture(c.width, c.height) }
+    let shape = "${found_siting(p, stream).options("in")}${square_siting(p, stream).options("out")}"
+    "${seat_filter(p)}scale=iw*sar:ih${shape},setsar=1,${reseat_filter(p)}scale=${c.width}:${c.height}:force_original_aspect_ratio=decrease${chroma_options(p, stream)},"
 }
 
 /// What the reader of P010 and P210 takes for granted.
@@ -153,11 +169,13 @@ priv fn reseat_filter(p: Picture) -> str {
 
 /// For the step that makes the canvas's size and the pipe's format.
 priv fn chroma_options(p: Picture, stream: bool) -> str {
-    let from = scaled_siting(p, stream).options("in")
+    let s = square_siting(p, stream)
+    let known = stream || siting_known(p.siting)
+    let from = s.options("in")
     let tight: Option<freemix.types.PixelFormat> = if p.deep is .Some(d) { d.tight } else { .None }
     match tight {
-        .Some(.P010) if siting_known(p.siting) => "${from}${TIGHT_SITING.options("out")}"
-        .Some(.P210) if siting_known(p.siting) => "${from}:out_h_chr_pos=0"
+        .Some(.P010) if known => "${from}${TIGHT_SITING.options("out")}"
+        .Some(.P210) if known => "${from}:out_h_chr_pos=0"
         _ => from
     }
 }

@@ -46,6 +46,8 @@ priv struct Source {
     direct: bool = true
     straight: bool = false
     heard: u64 = 0
+    /// When the running stream's messages are looked at again. See `learn_fields`.
+    look_at: u64 = 0
     device_latency: Option<u64> = .None
     device_priority: Option<SoundPriority> = .None
     device_clock: Option<DeviceClock> = .None
@@ -71,6 +73,7 @@ priv struct Source {
     unread_line: bool = false
     /// The stream sends interlaced pictures. See `learn_fields`.
     woven: bool = false
+    relief: Relief = .Off
     /// What the last description of a URL's first picture asked for, and how often that was not what the
     /// pipe carried. See `url_form`.
     form: Option<freemix.types.PixelFormat> = .None
@@ -113,6 +116,8 @@ priv struct Source {
     attempts: u64 = 0
     /// Media has come with this login, so a refusal now is the server's trouble.
     proven: bool = false
+    /// The last fault rests on no words of a server. See `judge_url`.
+    sure: bool = true
     /// The camera was lost, and is opened again only where this finds it.
     search: Option<Search> = .None
     fault: Option<SourceError> = .None
@@ -300,14 +305,14 @@ priv const MOST_BACK_MS: u64 = 300_000
 /// A lost network, a server that is not up and a stream nobody sends yet come back by themselves, so they are
 /// asked for at the project's pace and as often as it says. A refused login or an unknown certificate needs a
 /// person, unless the same ones were good before: then the server is being restarted or repaired, and is asked
-/// again, but seldom.
+/// again, but seldom. So is one whose own words are all there is to go by, for they may be wrong or a trick.
 priv fn url_wait(s: Source, e: SourceError) -> Option<u64> {
     if s.attempts >= s.spec.retries { return .None }
     let ms = s.spec.retry_delay_ms
-    if e == .Denied || e == .Untrusted {
-        if !s.proven { return .None }
+    if !retryable(e) {
+        if s.sure && !(s.proven && (e == .Denied || e == .Untrusted)) { return .None }
         ms = std.num.max<u64>(ms, REFUSED_BACK_MS)
-    } else if !retryable(e) { return .None }
+    }
     for _ in 0..std.num.min<u64>(s.attempts, 5) { ms = std.num.min<u64>(ms * 2, MOST_BACK_MS) }
     .Some(ms)
 }
@@ -412,6 +417,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
     s.moved_at = now
     s.closed_at = 0
     s.messages = 0
+    s.sure = true
     if s.search is .Some(search) { return begin_search(mut s, search)? }
     let video = has_video(s)
     let audio = s.spec.audio
@@ -501,6 +507,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
     s.device_latency = .None
     s.device_priority = .None
     s.heard = 0
+    s.look_at = 0
     if s.direct && !video && s.spec.input is .Device(d) && d.backend == .Pulse {
         match (try spawn("freemix-desktop", capture_args(d, s.spec.audio_channels), false, true)) {
             .Ok(child) => { s.child = .Some(child); s.straight = true },
@@ -706,12 +713,24 @@ priv fn advance(mut s: Source, now: u64) fails { SourceError } {
     s.stage = .Waiting { until: now }
 }
 
-priv fn child_error(child: u64, exit: freemix.process.ProcExit, input: Option<Input> = .None) -> SourceError
-    needs { freemix.process.Processes } fails { SourceError } {
-    let code: u8 = if exit is .Code { code } { code } else { 255 }
+/// The end of what a child printed.
+priv fn last_said(child: u64) -> str needs { freemix.process.Processes } fails { SourceError } {
     let tail = try { freemix.process.Processes.stderr(child)? } catch { _ => fail SourceError.Process }
-    let log = std.text.from_utf8_lossy(tail.bytes.view_of())
-    if input is .Some(.Url(url)) { classify_url(log, code, url) } else { classify(log, code) }
+    std.text.from_utf8_lossy(tail.bytes.view_of())
+}
+
+priv fn child_error(child: u64, exit: freemix.process.ProcExit) -> SourceError
+    needs { freemix.process.Processes } fails { SourceError } {
+    classify(last_said(child)?, if exit is .Code { code } { code } else { 255 })
+}
+
+/// Why the running child of `s` ended. Notes how sure that is.
+priv fn run_error(mut s: Source, child: u64, exit: freemix.process.ProcExit) -> SourceError
+    needs { freemix.process.Processes } fails { SourceError } {
+    let .Url(url) = s.spec.input else { return child_error(child, exit)? }
+    let found = judge_url(last_said(child)?, if exit is .Code { code } { code } else { 255 }, url)
+    s.sure = found.sure
+    found.error
 }
 
 priv fn pump_probe(mut s: Source, child: u64, now: u64) -> bool
@@ -791,11 +810,15 @@ priv fn pump_run(mut s: Source, child: u64, now: u64) -> bool
                 return true
             }
             if exit != (freemix.process.ProcExit.Code { code: 0 }) {
-                let error = child_error(child, exit, .Some(s.spec.input.clone()))?
+                let error = run_error(mut s, child, exit)?
                 // A page of another kind may stand where the stream will be, so the next try starts over.
                 if s.listed && error == .UnsupportedMedia { s.listed = false }
                 else if error == .UnsupportedMedia && frames_in(s) == s.run_frames && samples_in(s) == s.run_samples && may_be_playlist(s.spec) {
-                    if leaks_login(s.spec) { fail SourceError.Untrusted }
+                    if leaks_login(s.spec) {
+                        // It may as well be a page that stands there for a while.
+                        s.sure = false
+                        fail SourceError.Untrusted
+                    }
                     s.listed = true
                     release_child(child)?
                     s.child = .None
@@ -859,7 +882,7 @@ priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemi
         let .Some(child) = s.child else { fail SourceError.Process }
         feed_script(mut s, child)?
         let again = s.stage == .Running && learn_signal(mut s, child)
-        if s.stage == .Running && learn_fields(mut s, child)? { again = true }
+        if s.stage == .Running && learn_fields(mut s, child, now)? { again = true }
         if again {
             // Nothing was shown yet. A server gets a moment to see that the first caller left.
             drop_child(mut s, mut dead)

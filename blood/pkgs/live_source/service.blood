@@ -15,24 +15,27 @@ priv fn index_of(t: Table, id: u64) -> u64 fails { SourceError } {
 
 priv fn reserved(spec: SourceSpec) -> u64 { most_bytes(spec) + reserved_sound(spec) }
 
+/// A second connection of another source. It takes no room from the others: `relieve` ends it when it does not fit.
+priv fn is_relief(s: Source) -> bool { s.relief is .For { .. } }
+
 /// Whether `spec` fits beside every source except `replaced`.
 priv fn check_budget(t: Table, spec: SourceSpec, replaced: u64) fails { SourceError } {
     let total = t.stinger_bytes + reserved(spec)
-    for s in t.sources { if s.id != replaced { total += reserved(s.spec) } }
+    for s in t.sources { if s.id != replaced && !is_relief(s) { total += reserved(s.spec) } }
     if total > MAX_VIDEO_BYTES { fail SourceError.Capacity }
 }
 
 priv fn reserve_clips(mut t: Table, bytes: u64) fails { SourceError } {
     if bytes > MAX_VIDEO_BYTES { fail SourceError.Capacity }
     let total = bytes
-    for s in t.sources { total += reserved(s.spec) }
+    for s in t.sources { if !is_relief(s) { total += reserved(s.spec) } }
     if total > MAX_VIDEO_BYTES { fail SourceError.Capacity }
     t.stinger_bytes = bytes
 }
 
 priv fn open_source(mut t: Table, spec: SourceSpec) -> u64 fails { SourceError } {
     check_spec(spec)?
-    if t.sources.len() >= MAX_SOURCES { fail SourceError.Capacity }
+    if t.sources.count({ s => !is_relief(s) }) >= MAX_SOURCES { fail SourceError.Capacity }
     check_budget(t, spec, 0)?
     let id = t.next
     t.next += 1
@@ -75,6 +78,17 @@ priv fn resume_growth(mut watch: Watch, current: Option<std.sys.Stat>) {
     }
 }
 
+/// The stage in which a lost address stays although its bus changes: the wait before the next try, or closed after
+/// a login or a certificate that was refused.
+priv fn waits_after_fault(s: Source) -> Option<Stage> {
+    let .Some(e) = s.fault else { return .None }
+    match s.stage {
+        .Waiting { until } | .Draining { until } => .Some(.Waiting { until }),
+        .Stopped => if e == .Denied || e == .Untrusted { .Some(.Stopped) } else { .None },
+        _ => .None,
+    }
+}
+
 priv fn reconfigure_source(mut t: Table, id: u64, spec: SourceSpec, clip: u64, at_ms: u64)
     needs { freemix.process.Processes, std.sys.Fs, FileBirths } fails { SourceError } {
     let i = index_of(t, id)?
@@ -84,9 +98,15 @@ priv fn reconfigure_source(mut t: Table, id: u64, spec: SourceSpec, clip: u64, a
         if clip != 0 || at_ms != 0 { fail SourceError.InvalidSpec }
         check_spec(spec)?
         check_budget(t, spec, id)?
-        move_to(mut t.sources[i], mut t.dead, 0, 0)
+        drop_relief(mut t, id)
+        let fresh_login = t.sources[i].spec.access != spec.access
+        if !fresh_login && waits_after_fault(t.sources[i]) is .Some(until) {
+            // The server is asked again when it would have been without this edit, and no more often.
+            flush(mut t.sources[i])
+            t.sources[i].stage = until
+        } else { move_to(mut t.sources[i], mut t.dead, 0, 0) }
         // Another login has yet to prove itself.
-        if t.sources[i].spec.access != spec.access { t.sources[i].proven = false }
+        if fresh_login { t.sources[i].proven = false }
         t.sources[i].spec = spec.clone()
         t.sources[i].paused = spec.paused
         return
@@ -219,14 +239,75 @@ priv fn pump_all(mut t: Table, now: u64, short: bool) -> Pass needs { freemix.pr
     for i in 0..t.sources.len() {
         t.sources[i].short = short
         if pump(mut t.sources[i], mut t.dead, now) { pass.moved = true }
-        if hungry(t.sources[i]) {
+        // Nobody waits for a relief.
+        if hungry(t.sources[i]) && !is_relief(t.sources[i]) {
             pass.hungry = true
             if pass.child is .None && !backed_up(t.sources[i]) {
                 pass.child = if t.sources[i].child is .Some(_) { t.sources[i].child } else { t.sources[i].watch.child }
             }
         }
     }
+    relieve(mut t, now)
     pass
+}
+
+/// Opens a second connection for each source that wants one, lets those that are ready take over, and closes those
+/// that failed or are late. The source they were for has gone on playing. A server that takes one reader and prefers
+/// the newer one ends the first connection; then the second is all there is.
+priv fn relieve(mut t: Table, now: u64) needs { freemix.process.Processes } {
+    for i in 0..t.sources.len() {
+        if t.sources[i].relief != .Wanted { continue }
+        t.sources[i].relief = .Off
+        let s = t.sources[i]
+        let spec = s.spec.clone()
+        spec.retries = 0
+        spec.paused = false
+        let fresh = Source { id: t.next, spec, repeat: false, paused: false, probes: Map.new(), woven: true, listed: s.listed,
+            proven: s.proven, deinterlacer: s.deinterlacer, form: s.form, form_known: s.form_known,
+            relief: .For { id: s.id, was: s.generation, since: 0, until: now + RELIEF_NS } }
+        t.next += 1
+        t.sources.push(move fresh)
+    }
+    // The sources that somebody asked for go first, also one that came a moment ago.
+    let total = t.stinger_bytes
+    for s in t.sources { total += reserved(s.spec) }
+    let full = t.sources.len() > MAX_SOURCES || total > MAX_VIDEO_BYTES
+    let j: u64 = 0
+    while j < t.sources.len() {
+        let .For { id, was, since, until } = t.sources[j].relief else { j += 1; continue }
+        let own: Option<u64> = .None
+        let lost = false
+        for i in 0..t.sources.len() {
+            if t.sources[i].id != id { continue }
+            if t.sources[i].stage == .Running && t.sources[i].generation == was { own = .Some(i) }
+            else if t.sources[i].fault is .Some(_) && t.sources[i].child is .None { own = .Some(i); lost = true }
+        }
+        if since == 0 && t.sources[j].stage == .Running && ready_ticks(t.sources[j]) > 0 {
+            since = now
+            t.sources[j].relief = .For { id, was, since, until }
+        }
+        if own is .Some(i) && relief_ready(t.sources[j], lost, since, now) {
+            if t.sources.try_remove(j) is .Some(fresh) { take_over(mut t.sources[i], move fresh, mut t.dead) }
+            continue
+        }
+        if full || own.is_none() || t.sources[j].stage == .Stopped || t.sources[j].deinterlacer == .Some(.Missing) || now >= until {
+            drop_child(mut t.sources[j], mut t.dead)
+            let _ = t.sources.try_remove(j)
+            continue
+        }
+        j += 1
+    }
+}
+
+/// The second connection of a source that is about to change.
+priv fn drop_relief(mut t: Table, of: u64) needs { freemix.process.Processes } {
+    for j in 0..t.sources.len() {
+        if t.sources[j].relief is .For { id, .. } && id == of {
+            drop_child(mut t.sources[j], mut t.dead)
+            let _ = t.sources.try_remove(j)
+            return
+        }
+    }
 }
 
 priv fn close_all(state: std.sync.Mutex<Table>) needs { freemix.process.Processes } {
@@ -358,7 +439,11 @@ pub layer Sources.Ffmpeg: Sources needs { freemix.process.Processes, std.sys.Clo
     }
 
     fn list() -> Vec<u64> {
-        state.with { mut t => t.sources.map { s => s.id } }
+        state.with { mut t =>
+            let own: Vec<u64> = []
+            for s in t.sources { if !is_relief(s) { own.push(s.id) } }
+            own
+        }
     }
 
     fn close(id: u64) fails { SourceError } {
