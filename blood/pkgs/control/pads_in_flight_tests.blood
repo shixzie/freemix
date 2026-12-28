@@ -1,0 +1,27 @@
+namespace freemix.control
+
+test "pads in flight: the clip of a press that the disk has not taken yet is named until the press lands" {
+    provide { SlowDisk } {
+        let core = ControlCore.demo(jf_config())
+        let _ = save_control_project(mut core)?
+        // Pad 1/1 plays input 3.
+        cg_stage(mut core)?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        assert core.pads_in_flight().is_empty()
+        let now = core.now_ms
+        let start = core.revision()
+        let press = cg_order("press", start, .PlayGrid { action: .Press { column: 1 } })?
+        assert (try control_submit_at(mut core, pc_caller(.Operator), press, now)) is .Err(.Pending)
+        for frame in 1..=3 {
+            let tick = tick_control(mut core, frame, frame * 33)
+            assert tick.show.clip_grid is .Some(waiting) && waiting.at(0, frame).is_none()
+            assert core.pads_in_flight() == [3u64].to_vec()
+        }
+        jf_disk(mut disk, 1)
+        let landed = tick_control(mut core, 4, 132)
+        assert core.pads_in_flight().is_empty() && core.revision() == start + 1
+        assert landed.show.clip_grid is .Some(grid) && grid.at(0, 4) is .Some(voice) && voice.input == 3
+        freemix.persistence.JournalLane.close()
+    }
+}
