@@ -579,6 +579,12 @@ priv fn vmix_replay_recording(mut job: VmixJob, mut presets: VmixPresets, want: 
 
 priv const VMIX_REEL: str = "vMix export"
 
+priv fn vmix_free_reel(reels: freemix.protocol.ReelStatusMessage) -> u64 {
+    let reel: u64 = 1
+    for row in reels.reels { reel = std.num.max(reel, row.id + 1) }
+    reel
+}
+
 /// Exports are made from reels, so the newest event becomes the only clip of a
 /// reel that is there for this. An editor makes it and an operator exports it.
 priv fn vmix_export_event(mut job: VmixJob, status: freemix.protocol.ReplayStatusMessage) needs { freemix.server.ShowHost } fails { ApiError } {
@@ -597,7 +603,7 @@ priv fn vmix_export_event(mut job: VmixJob, status: freemix.protocol.ReplayStatu
             found = true
         }
     }
-    if !found { for row in reels.reels { reel = std.num.max(reel, row.id + 1) } }
+    if !found { reel = vmix_free_reel(reels) }
     let export: u64 = 1
     for row in reels.exports { export = std.num.max(export, row.job + 1) }
     job.caller = editor
