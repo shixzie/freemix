@@ -30251,9 +30251,9 @@ msgctxt "studio.a9b9c65ca257"
 msgid "Chooses this layer."
 msgstr "يختار هذه الطبقة."
 
-msgctxt "studio.3a3ea8b9835c"
-msgid "Camera preset {n}"
-msgstr "إعداد الكاميرا المسبق {n}"
+msgctxt "studio.5a77121109af"
+msgid "Set camera preset {n}"
+msgstr "إعداد مسبق لكاميرا الاستوديو الافتراضي {n}"
 
 msgctxt "studio.f1aef0883c2a"
 msgid "Chooses this preset. The camera does not move."
