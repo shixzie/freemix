@@ -19,8 +19,9 @@ pub enum KeymapHold {
     Up(u64)
 }
 
-/// A request that has no answer yet. `turn` is that of a push.
-priv struct CameraSent { id: str, input: u64, turn: Option<u64>, quiet: bool, at: u64 }
+/// A request that has no answer yet. `turn` is that of a push, `usb` what a
+/// USB camera lacks for it.
+priv struct CameraSent { id: str, input: u64, turn: Option<u64>, quiet: bool, usb: str, at: u64 }
 
 priv struct KeymapCameras {
     hands: freemix.automation.CameraHands = freemix.automation.CameraHands.new(.Some(KEYMAP_SILENCE_MS))
@@ -121,10 +122,11 @@ priv fn camera_send(mut s: OutputSession, command: freemix.protocol.PtzCommand, 
     let id = "${s.nonce}-p${s.wall.serial}"
     let input = command.input().value
     let quiet = turn.is_some() || command is .Stop { .. }
+    let usb: str = if command is .Home { .. } { "a USB camera has no home position" } else if command is .Recall { .. } { "a USB camera has no presets" } else { "" }
     let line = freemix.protocol.encode_client_line(.PtzControlRequest(freemix.protocol.PtzControlRequest {
         request_id: id.clone(), expected_revision: .None, deadline_ms: .None, command,
     })) catch { _ => return camera_refuse(mut s, input, "the order is invalid") }
-    s.keys.cameras.sent.push(CameraSent { id, input, turn, quiet, at: now_ms })
+    s.keys.cameras.sent.push(CameraSent { id, input, turn, quiet, usb, at: now_ms })
     if !deliver(mut s, line) { offline(mut s, "the control connection was lost", now_ms) }
 }
 
@@ -156,7 +158,7 @@ priv fn camera_step(mut s: OutputSession, step: freemix.automation.CameraStep, n
         }
         .Drive { input, turn, aim, pan, tilt, zoom, hold_ms } =>
             camera_send(mut s, .Drive { target: camera_target(input, aim), serial: aim.serial, pan, tilt, zoom, focus: 0, hold_ms }, .Some(turn), now_ms)
-        .Late { input } => camera_refuse(mut s, input, "the camera was not ready in time")
+        .Late { input, moving } => camera_refuse(mut s, input, if moving { "the camera has not come to rest yet; press again once it rests" } else { "the camera was not ready in time" })
         .Once { input, aim, act, kept } => {
             let target = camera_target(input, aim)
             match act {
@@ -197,13 +199,18 @@ priv fn camera_news(mut s: OutputSession, status: freemix.protocol.PtzDeskStatus
     if status.request_id != id || s.server != .Some(status.server.clone()) { return }
     s.keys.cameras.asked = .None
     let rows = status.cameras.map { row => freemix.automation.CameraNews {
-        input: row.input.value, rests: row.settled == .Some(true) && !row.held,
+        input: row.input.value, rests: row.settled == .Some(true) && !row.held, taken: row.held && !row.yours,
+        // A USB camera tells no position before it has arrived.
+        blocked: row.held && row.yours && row.position.is_none(),
         aim: if row.state == .Connecting { .None } else {
             .Some(freemix.automation.CameraAim { run: status.run, generation: row.generation, epoch: row.epoch, serial: row.serial })
         },
     } }
     s.keys.cameras.news = .Some(status.clone())
-    for input in s.keys.cameras.hands.told(number, rows, now_ms) { camera_refuse(mut s, input, freemix.protocol.PtzFault.NotGranted.message()) }
+    for (input, lack) in s.keys.cameras.hands.told(number, rows, now_ms) {
+        let why = if lack == .Taken { freemix.protocol.PtzFault.Busy } else { freemix.protocol.PtzFault.NotGranted }
+        camera_refuse(mut s, input, why.message())
+    }
 }
 
 /// Whether this request was one of ours that the daemon would not carry out.
@@ -216,10 +223,12 @@ priv fn camera_refused(mut s: OutputSession, id: str, why: str) -> bool {
     let .Some(at) = s.keys.cameras.sent.find_index({ row => row.id == id }) else { return false }
     let input = s.keys.cameras.sent[at].input
     let turn = s.keys.cameras.sent[at].turn
+    let usb = s.keys.cameras.sent[at].usb.clone()
+    let unable = !usb.is_empty() && (why == freemix.protocol.PtzFault.Invalid.message() || why == freemix.protocol.PtzFault.Slot.message())
     let _ = s.keys.cameras.sent.try_remove(at)
     // One text for a push, although several of its renewals may be on their way.
     let told = if turn is .Some(number) { s.keys.cameras.hands.refused(input, number) } else { true }
-    if told { camera_refuse(mut s, input, why) }
+    if told { camera_refuse(mut s, input, if unable { "${why}; ${usb}" } else { why }) }
     true
 }
 

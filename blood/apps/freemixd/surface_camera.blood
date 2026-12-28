@@ -24,7 +24,10 @@ pub layer SurfaceCamera.Off: SurfaceCamera {
 
 /// For `camera_of`, under the authority lock.
 priv fn surface_camera_of(core: freemix.control.ControlCore, input: u64) -> Option<(u64, Option<freemix.protocol.WireCameraPlace>)> {
-    let show = freemix.engine.authority_show_view(core.engine)
+    surface_camera_shown(freemix.engine.authority_show_view(core.engine), input)
+}
+
+priv fn surface_camera_shown(show: freemix.engine.ShowState, input: u64) -> Option<(u64, Option<freemix.protocol.WireCameraPlace>)> {
     let id = freemix.types.InputId { value: input }
     let i = show.input_index(id)?
     let source = freemix.live_video.open_source(show, id)?
@@ -73,9 +76,7 @@ priv fn surface_camera_turn(mut cameras: freemix.automation.SurfaceCameras, run:
         match step {
             .Read(number) => {
                 news = SurfaceCamera.camera_status(caller, now_ms)
-                let rows: Vec<freemix.automation.CameraNews> = []
-                if news is .Some(status) { rows = surface_camera_news(status) }
-                cameras.stats.unknown += cameras.hands.told(number, rows, now_ms).len()
+                surface_camera_told(mut cameras, number, news, now_ms)
             }
             .Stop { input, .. } => {
                 if SurfaceCamera.camera_order(caller, id, .Stop { input: freemix.protocol.WireInputId { value: input } }, now_ms) {
@@ -100,13 +101,23 @@ priv fn surface_camera_turn(mut cameras: freemix.automation.SurfaceCameras, run:
     }
 }
 
+priv fn surface_camera_told(mut cameras: freemix.automation.SurfaceCameras, number: u64, news: Option<freemix.protocol.PtzDeskStatus>, now_ms: u64) {
+    let rows: Vec<freemix.automation.CameraNews> = []
+    if news is .Some(status) { rows = surface_camera_news(status) }
+    for (_, lack) in cameras.hands.told(number, rows, now_ms) {
+        if lack == .Taken { cameras.stats.refused += 1 } else { cameras.stats.unknown += 1 }
+    }
+}
+
 priv fn surface_camera_news(status: freemix.protocol.PtzDeskStatus) -> Vec<freemix.automation.CameraNews> {
     let rows: Vec<freemix.automation.CameraNews> = []
     for row in status.cameras {
         let aim: Option<freemix.automation.CameraAim> = if row.state == .Connecting { .None } else {
             .Some(freemix.automation.CameraAim { run: status.run, generation: row.generation, epoch: row.epoch, serial: row.serial })
         }
-        rows.push(freemix.automation.CameraNews { input: row.input.value, aim, rests: row.settled == .Some(true) && !row.held })
+        // A USB camera tells no position before it has arrived.
+        rows.push(freemix.automation.CameraNews { input: row.input.value, aim, rests: row.settled == .Some(true) && !row.held,
+            taken: row.held && !row.yours, blocked: row.held && row.yours && row.position.is_none() })
     }
     rows
 }

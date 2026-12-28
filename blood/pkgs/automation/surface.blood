@@ -385,9 +385,8 @@ priv fn surface_event(mut d: SurfaceDesk, device: u64, event: ControlEvent, now_
     }
     if !wanted {
         for i in 0..d.layout.buttons.len() {
-            if d.layout.buttons[i].device != device || d.layout.buttons[i].control != event.control { continue }
-            // `SurfaceCameras` takes it from the same bytes, without a frame's wait.
-            if d.layout.buttons[i].action is .Camera { .. } { return }
+            // `SurfaceCameras` takes its own from the same bytes, without a frame's wait.
+            if d.layout.buttons[i].device != device || d.layout.buttons[i].control != event.control || d.layout.buttons[i].action is .Camera { .. } { continue }
             d.stats.events += 1
             if d.buttons[i].echo is .Some((on, until_ms)) {
                 if now_ms >= until_ms { d.buttons[i].echo = .None }

@@ -89,6 +89,15 @@ pub fn SurfaceDevice.may_replay(d: SurfaceDevice) -> bool { d.operator || d.repl
 /// Whether it may move the mixer and be told its levels.
 pub fn SurfaceDevice.may_mix(d: SurfaceDevice) -> bool { !d.replay && !d.graphics }
 
+/// Whether it may have this button, as far as pictures and cameras go.
+priv fn SurfaceDevice.may_show(d: SurfaceDevice, action: SurfaceAction) -> bool {
+    match action {
+        .Visual(_) => d.graphics
+        .Camera { act, .. } => surface_camera_allowed(d, act)
+        _ => true
+    }
+}
+
 /// `device` is an index into the layout's devices.
 pub struct SurfaceFaderRow {
     pub device: u64
@@ -560,10 +569,9 @@ pub fn parse_surface(text: str) -> SurfaceLayout fails { SurfaceConfigError } {
         if surface_taken(uses, device, control) { fail SurfaceConfigError.Button { row, problem: .Taken } }
         uses.push(SurfaceUse { device, control: control.clone() })
         let .Some(action) = surface_action(saved.action) else { fail SurfaceConfigError.Button { row, problem: .Target } }
-        if action is .Visual(_) && !layout.devices[device].graphics { fail SurfaceConfigError.Button { row, problem: .Permission } }
+        if !layout.devices[device].may_show(action) { fail SurfaceConfigError.Button { row, problem: .Permission } }
         if action is .Shortcut(_) && !layout.devices[device].operator { fail SurfaceConfigError.Button { row, problem: .Permission } }
         if action is .Mute(_) && !layout.devices[device].may_mix() { fail SurfaceConfigError.Button { row, problem: .Permission } }
-        if action is .Camera { act, .. } && !surface_camera_allowed(layout.devices[device], act) { fail SurfaceConfigError.Button { row, problem: .Permission } }
         if action is .Replay(replay) {
             let allowed = if replay.needs_operator() { layout.devices[device].operator } else { layout.devices[device].may_replay() }
             if !allowed { fail SurfaceConfigError.Button { row, problem: .Permission } }

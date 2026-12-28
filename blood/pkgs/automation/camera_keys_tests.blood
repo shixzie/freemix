@@ -136,7 +136,7 @@ test "camera keys: notches of a wheel go on in one push and end by themselves" {
     assert h.next(900).is_none() && h.moving(0).is_empty()
 }
 
-test "camera keys: a release that never comes ends by silence, by a lost connection or after a minute" {
+test "camera keys: a release that never comes ends by silence or after a minute" {
     let h = CameraHands.new(.Some(400))
     assert h.down(1, 50, ck_push(300), 0) && ck_told(mut h, 4, 0) && ck_drive(mut h, 0).is_some()
     h.still(50, 300)
@@ -154,11 +154,45 @@ test "camera keys: a release that never comes ends by silence, by a lost connect
         now += CAMERA_RENEW_MS
     }
     assert pushes == CAMERA_HOLD_MAX_MS / CAMERA_RENEW_MS && ck_stops(mut long, now) == .Some(.TooLong) && long.next(now + 200).is_none()
+}
 
-    let gone = CameraHands.new(.None)
-    assert gone.down(1, 50, ck_push(300), 0) && ck_told(mut gone, 4, 0) && ck_drive(mut gone, 0).is_some()
-    gone.lost()
-    assert gone.next(200).is_none() && gone.moving(200).is_empty() && !gone.busy(200)
+test "camera keys: a camera that somebody else moves gets nothing, not even the stop of a quick tap" {
+    let h = CameraHands.new(.None)
+    let theirs = [CameraNews { input: 1, aim: .Some(ck_aim(4)), rests: false, taken: true }].to_vec()
+    assert h.down(1, 50, ck_push(300), 0)
+    let .Some(.Read(held)) = h.next(0) else { assert false; return }
+    assert h.told(held, theirs, 1) == [(1u64, CameraLack.Taken)].to_vec() && h.next(1).is_none()
+    h.up(50, true)
+    assert h.next(2).is_none() && h.moving(2).is_empty() && !h.busy(2)
+    // Up before the answer, and an order that needs no hold.
+    assert h.down(1, 50, ck_push(300), 100)
+    let .Some(.Read(tapped)) = h.next(100) else { assert false; return }
+    h.up(50, true)
+    assert h.told(tapped, theirs, 101).len() == 1 && h.next(101).is_none() && !h.busy(101)
+    assert h.once(1, .Recall(2), 1)
+    let .Some(.Read(recalled)) = h.next(200) else { assert false; return }
+    assert h.told(recalled, theirs, 201).len() == 1 && h.next(201).is_none()
+}
+
+test "camera keys: a camera on its own way that takes no other order is stopped first, but not to keep where it is" {
+    let h = CameraHands.new(.None)
+    let going = [CameraNews { input: 1, aim: .Some(ck_aim(4)), rests: false, blocked: true }].to_vec()
+    assert h.down(1, 50, ck_push(300), 0)
+    let .Some(.Read(first)) = h.next(0) else { assert false; return }
+    assert h.told(first, going, 1).is_empty() && ck_stops(mut h, 1) == .Some(.Released)
+    // The key is still held, and moves the camera as soon as it has stopped.
+    assert ck_told(mut h, 5, 2) && ck_drive(mut h, 3) == .Some((300, 0, 0, 1, CAMERA_LEASE_MS))
+    h.up(50, true)
+    assert ck_stops(mut h, 10).is_some()
+
+    assert h.once(1, .Store, 6)
+    let end: Option<CameraStep> = .None
+    let now: u64 = 1_000
+    while end.is_none() && now < 9_000 {
+        match h.next(now) { .Some(.Read(number)) => { let _ = h.told(number, going, now) }, other => end = other }
+        now += 20
+    }
+    assert end == .Some(.Late { input: 1, moving: true }) && now <= 1_000 + CAMERA_PATIENCE_MS + 40
 }
 
 test "camera keys: a recall ends a held key first, and each order looks at the camera again" {
@@ -199,11 +233,11 @@ test "camera keys: a camera that is not ready is looked at again, and not for ev
         match h.next(now) { .Some(.Read(number)) => { let _ = h.told(number, resting, now) }, other => late = other }
         now += 20
     }
-    assert late == .Some(.Late { input: 1 }) && now <= 1_000 + CAMERA_PATIENCE_MS + 40 && h.next(now).is_none()
+    assert late == .Some(.Late { input: 1, moving: false }) && now <= 1_000 + CAMERA_PATIENCE_MS + 40 && h.next(now).is_none()
     // No camera behind the input, or no answer at all.
     assert h.down(3, 50, ck_push(1), 9_000)
     let .Some(.Read(number)) = h.next(9_000) else { assert false; return }
-    assert h.told(number, resting, 9_000) == [3u64].to_vec() && h.next(9_001).is_none()
+    assert h.told(number, resting, 9_000) == [(3u64, CameraLack.NoCamera)].to_vec() && h.next(9_001).is_none()
     assert h.once(1, .Home, 1)
     let .Some(.Read(unread)) = h.next(9_100) else { assert false; return }
     assert h.unread(unread + 1).is_empty() && h.unread(unread) == [1u64].to_vec() && h.next(9_100).is_none()

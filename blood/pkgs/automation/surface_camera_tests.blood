@@ -92,6 +92,26 @@ test "surface cameras: a device that goes away lets go of its buttons and of no 
     assert c.hands.next(1_001) is .Some(.Stop { .. })
 }
 
+test "surface cameras: a press that waited while the daemon stood still moves nothing, but a release and a stop count" {
+    let c = sx_ready()?
+    assert sx_play(mut c, 0, [0x90, 10, 100], 0) == 1 && sx_told(mut c, 0) && c.hands.next(0) is .Some(.Drive { .. })
+    c.pace(0, true, false)
+    // The release of the move, then a preset and another move that were given up.
+    assert sx_play(mut c, 0, [0x80, 10, 0, 0x90, 12, 100, 0x80, 12, 0, 0xB0, 11, 127], 5_000) == 2 && c.stats.late == 2
+    assert c.hands.next(5_000) == .Some(.Stop { input: 4, why: .Released }) && c.hands.next(5_000).is_none() && !c.hands.busy(5_000)
+    // The rest of the same queue is as old. After it, a press counts again.
+    c.pace(0, false, false)
+    assert sx_play(mut c, 0, [0xB0, 11, 0, 0x90, 12, 100, 0x80, 12, 0], 5_001) == 2 && c.stats.late == 3 && c.hands.next(5_001).is_none()
+    c.pace(0, false, true)
+    c.pace(0, false, false)
+    assert sx_play(mut c, 0, [0x90, 12, 100], 5_010) == 1 && sx_told(mut c, 5_010) && c.hands.next(5_010) is .Some(.Once { act: .Recall(3), .. })
+    // A stop is never too late, and another device waited for nothing.
+    let stop = SurfaceCameras.new(parse_surface(std.text.replace(SX_FILE, "camera.recall.3.4", "camera.stop.4"))?)
+    stop.connection(0, .Some(1))
+    stop.pace(0, true, false)
+    assert sx_play(mut stop, 0, [0x90, 12, 100], 5_000) == 1 && stop.stats.late == 0 && stop.hands.next(5_000) is .Some(.Stop { input: 4, .. })
+}
+
 test "surface cameras: the desk of the other buttons leaves them alone" {
     let d = SurfaceDesk.new(parse_surface(SX_FILE)?)?
     d.connection(0, .Some(1), 0)

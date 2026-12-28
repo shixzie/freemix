@@ -266,7 +266,8 @@ priv fn surface_send_all(mut parts: SurfaceParts) {
 
 priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now_ms: u64)
     needs { std.sys.Net, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, SurfaceCamera, freemix.ingress.Authority } {
-    if s.polled_ms is .Some(last) && now_ms.saturating_sub(last) > freemix.automation.SURFACE_PRESS_MS { s.late = true }
+    let stood = s.polled_ms is .Some(last) && now_ms.saturating_sub(last) > freemix.automation.SURFACE_PRESS_MS
+    if stood { s.late = true }
     s.polled_ms = .Some(now_ms)
     let waiting = false
     let connected: u64 = 0
@@ -281,6 +282,7 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
         parts.cameras.connection(i, generation)
         parts.screens.connection(i, generation)
         there.push(generation.is_some())
+        parts.cameras.pace(i, stood, bytes.is_empty())
         let .Some(current) = generation else { continue }
         connected += 1
         if bytes.is_empty() { continue }

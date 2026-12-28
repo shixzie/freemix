@@ -29,12 +29,14 @@ priv fn kc_start(role: freemix.protocol.Role) -> OutputSession needs { freemix.c
 }
 
 /// Answers the question for the cameras that must have been sent.
-priv fn kc_status(mut s: OutputSession, epoch: u64, now: u64, settled: bool = true, state: freemix.protocol.PtzCameraState = .Ready)
+priv fn kc_status(mut s: OutputSession, epoch: u64, now: u64, settled: bool = true, state: freemix.protocol.PtzCameraState = .Ready, held: bool = false, yours: bool = false)
     needs { freemix.client.ClientTransport } fails { AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
     let .Some(.PtzDeskRequest(request)) = es_client()? else { fail AdminError { message: "no question" } }
     let row = freemix.protocol.PtzDeskCamera {
-        input: freemix.protocol.WireInputId { value: 2 }, generation: 4, epoch, serial: 0, state, resting: false, held: false, yours: false,
-        recalling: .None, presets: 9, position: .Some(freemix.protocol.PtzDeskPosition { pan: 100, tilt: -7, zoom: .None }), last: .None,
+        input: freemix.protocol.WireInputId { value: 2 }, generation: 4, epoch, serial: 0, state, resting: false, held, yours,
+        recalling: .None, presets: 9, last: .None,
+        // As a USB camera, which tells no place on its way.
+        position: if held { .None } else { .Some(freemix.protocol.PtzDeskPosition { pan: 100, tilt: -7, zoom: .None }) },
         settled: if settled { .Some(true) } else { .None },
     }
     inject(.PtzDesk(freemix.protocol.PtzDeskStatus { request_id: request.request_id, server: identity(), revision: 5, run: 77, closing: false, cameras: [row] }))?
@@ -61,8 +63,8 @@ priv fn kc_yes(id: str) needs { freemix.client.ClientTransport } fails { freemix
     answer(.Accepted { id: id.clone(), revision: 5, scheduled_frame: .None })?
 }
 
-priv fn kc_no(id: str) needs { freemix.client.ClientTransport } fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
-    answer(.Rejected { id: id.clone(), code: "busy", message: "another operator holds it", fields: [], current_revision: 5, retryable: false, reason: .None })?
+priv fn kc_no(id: str, why: str = "another operator holds it") needs { freemix.client.ClientTransport } fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    answer(.Rejected { id: id.clone(), code: "busy", message: why.clone(), fields: [], current_revision: 5, retryable: false, reason: .None })?
 }
 
 test "camera keys session: a held key moves the camera of a virtual input and its release stops it, whatever waits" {
@@ -128,6 +130,47 @@ test "camera keys session: another operator's camera is left alone until the key
         assert s.act(kc_ask("camera left 300 2", .Down(1))?, 400)
         kc_status(mut s, 9, 400)?
         assert kc_order()?.command == kc_push(9, 1, -300, 500)
+    }
+}
+
+test "camera keys session: a quick tap does not stop a camera that another operator moves" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = kc_start(.Operator)?
+        assert s.act(kc_ask("camera left 300 2", .Down(1))?, 10)
+        kc_status(mut s, 8, 11, false, .Ready, true)?
+        // Neither the push nor, after the release, a stop.
+        assert ks_none() && s.view().tone == .Warn && s.view().note.contains(freemix.protocol.PtzFault.Busy.message())
+        assert s.act(kc_ask("camera left 300 2", .Up(1))?, 12) && ks_none() && !s.camera_keys_busy(12)
+    }
+}
+
+test "camera keys session: a USB camera's own way ends for the next key, and what it cannot do is said" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = kc_start(.Admin)?
+        assert s.act(kc_ask("camera left 300 2", .Down(1))?, 10)
+        kc_status(mut s, 8, 11, false, .Ready, true, true)?
+        assert kc_order()?.command == kc_stop()
+        kc_status(mut s, 9, 12)?
+        assert kc_order()?.command == kc_push(9, 1, -300, 500)
+        assert s.act(kc_ask("camera left 300 2", .Up(1))?, 13) && kc_order()?.command == kc_stop()
+        let cases: [(str, freemix.protocol.PtzFault, str); 2] = [("camera home 2", .Invalid, "no home position"), ("camera recall 1 2", .Slot, "no presets")]
+        for (text, fault, words) in cases {
+            assert s.act(kc_ask(text)?, 100)
+            kc_status(mut s, 10, 100)?
+            kc_no(kc_order()?.request_id, fault.message())?
+            s.step(target()?, 101)
+            assert s.view().tone == .Warn && s.view().note.contains(text) && s.view().note.contains(words)
+        }
+        // A position is kept only at rest.
+        assert s.act(kc_ask("camera store 4")?, 1_000)
+        let now: u64 = 1_000
+        while now < 2_600 {
+            kc_status(mut s, 11, now, false)?
+            now += 80
+            s.step(target()?, now)
+            if !s.camera_keys_busy(now) { break }
+        }
+        assert now <= 2_600 && ks_none() && s.view().note.contains("has not come to rest yet")
     }
 }
 

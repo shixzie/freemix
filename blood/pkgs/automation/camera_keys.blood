@@ -148,9 +148,15 @@ priv fn camera_act_says(a: CameraAct, name: str) -> str {
 pub struct CameraAim { pub run: u64, pub generation: u64, pub epoch: u64, pub serial: u64 }
 
 /// One camera as its state was read. `aim` is absent if it is not ready to
-/// take an order; `rests` if nothing is known to move it.
+/// take an order; `rests` if nothing is known to move it. `taken`: somebody
+/// else moves it. `blocked`: it is still on a way that this console sent it,
+/// and takes no other order before a stop, as USB cameras do.
 @derive(Copy, Eq, Show)
-pub struct CameraNews { pub input: u64, pub aim: Option<CameraAim>, pub rests: bool }
+pub struct CameraNews { pub input: u64, pub aim: Option<CameraAim>, pub rests: bool, pub taken: bool = false, pub blocked: bool = false }
+
+/// Why a camera gets no order at all.
+@derive(Copy, Eq, Show)
+pub enum CameraLack { NoCamera, Taken }
 
 @derive(Copy, Eq, Show)
 pub enum CameraEnd {
@@ -170,8 +176,9 @@ pub enum CameraStep {
     Drive { input: u64, turn: u64, aim: CameraAim, pan: i32, tilt: i32, zoom: i32, hold_ms: u64 }
     /// Home, Recall, Go or Store. `kept` is the virtual input of Go and Store.
     Once { input: u64, aim: CameraAim, act: CameraAct, kept: u64 }
-    /// The camera was not ready in time. Nothing was sent.
-    Late { input: u64 }
+    /// The camera was not ready in time, or, if `moving`, not at rest for
+    /// Store. Nothing was sent.
+    Late { input: u64, moving: bool }
 }
 
 priv struct CameraHold {
@@ -210,6 +217,8 @@ priv struct CameraHand {
     /// Since when the state of the camera is awaited.
     since_ms: Option<u64> = .None
     again_ms: u64 = 0
+    /// Only that the camera still moves holds back a Store.
+    moving: bool = false
 }
 
 /// The held keys of one console or of all control surfaces.
@@ -382,7 +391,7 @@ priv fn camera_turn(mut c: CameraHand, silence_ms: Option<u64>, now_ms: u64) -> 
         c.since_ms = .Some(since)
         if now_ms.saturating_sub(since) >= CAMERA_PATIENCE_MS {
             camera_forget(mut c)
-            return .Send(.Late { input: c.input })
+            return .Send(.Late { input: c.input, moving: c.moving })
         }
         return if now_ms < c.again_ms { .Nothing } else { .Status }
     }
@@ -435,26 +444,39 @@ pub fn CameraHands.next(mut h: CameraHands, now_ms: u64) -> Option<CameraStep> {
     .Some(.Read(h.reads))
 }
 
-/// The state of the cameras. Returns the inputs that have none.
-pub fn CameraHands.told(mut h: CameraHands, read: u64, rows: Vec<CameraNews>, now_ms: u64) -> Vec<u64> {
-    let missing: Vec<u64> = []
-    let .Some((number, _)) = h.awaiting else { return missing }
-    if number != read { return missing }
+/// The state of the cameras. Returns the inputs whose keys now do nothing.
+/// Nothing is sent to a camera that somebody else moves: the stop of a quick
+/// release would overtake the refusal, and a stop counts from anyone.
+pub fn CameraHands.told(mut h: CameraHands, read: u64, rows: Vec<CameraNews>, now_ms: u64) -> Vec<(u64, CameraLack)> {
+    let out: Vec<(u64, CameraLack)> = []
+    let .Some((number, _)) = h.awaiting else { return out }
+    if number != read { return out }
     h.awaiting = .None
     for i in 0..h.hands.len() {
         if !camera_asks(h.hands[i]) { continue }
         let input = h.hands[i].input
         let .Some(at) = rows.find_index({ row => row.input == input }) else {
             camera_forget(mut h.hands[i])
-            missing.push(input)
+            out.push((input, .NoCamera))
+            continue
+        }
+        if rows[at].taken {
+            camera_forget(mut h.hands[i])
+            out.push((input, .Taken))
+            continue
+        }
+        let store = !h.hands[i].shots.is_empty() && h.hands[i].shots[0].0 == .Store
+        if rows[at].blocked && !store {
+            h.hands[i].stop = .Some(.Released)
             continue
         }
         // Where a camera is counts only once it is there.
-        let early = !h.hands[i].shots.is_empty() && h.hands[i].shots[0].0 == .Store && !rows[at].rests
+        let early = store && !rows[at].rests
+        h.hands[i].moving = early && rows[at].aim.is_some()
         h.hands[i].aim = if early { .None } else { rows[at].aim }
         if h.hands[i].aim.is_none() { h.hands[i].again_ms = now_ms.saturating_add(CAMERA_AGAIN_MS) }
     }
-    missing
+    out
 }
 
 /// The state could not be read. Returns the inputs whose keys now do nothing.
@@ -481,16 +503,6 @@ pub fn CameraHands.refused(mut h: CameraHands, input: u64, turn: u64) -> bool {
         return true
     }
     false
-}
-
-/// The connection is gone, and with it every lease. No held key goes on.
-pub fn CameraHands.lost(mut h: CameraHands) {
-    h.awaiting = .None
-    for i in 0..h.hands.len() {
-        camera_forget(mut h.hands[i])
-        h.hands[i].until_ms = 0
-        h.hands[i].stop = .None
-    }
 }
 
 /// The cameras that a push may still move, to stop them before leaving.
