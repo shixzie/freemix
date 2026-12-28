@@ -384,6 +384,12 @@ priv fn offline(mut s: OutputSession, reason: str, now_ms: u64, slow: bool = fal
         s.lost_changes = s.lost_changes.saturating_add(1)
         if sent.still { finish_still(mut s, .Unknown) }
         let text = "${sent.label} UNCONFIRMED: ${reason}. Check the state before repeating it."
+        // The picture still shows what was on air before. The daemon may have the take all the same.
+        if s.keys.taking is .Some(out) && out.id == sent.id { text.push(" Input ${out.input} may still go on air.") }
+        if keymap_last_take(s.keys) is .Some(action) {
+            s.refused_changes = s.refused_changes.saturating_add(1)
+            text.push(" ${freemix.automation.keymap_action_text(action)}: not sent, press it again if you still want it.")
+        }
         say(mut s, .Bad, text)
         file_receipt(mut s, sent.tag, .Unconfirmed)
     }
