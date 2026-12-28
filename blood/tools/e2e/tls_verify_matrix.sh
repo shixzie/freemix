@@ -56,13 +56,15 @@ rtmpServerCert: $S/$1.pem
 paths: { all_others: {} }
 YML
     "$T/mediamtx/mediamtx" server.yml > server.log 2>&1 & SERVER=$!
+    # A publisher that comes before the server listens is refused and ends.
+    for _ in $(seq 100); do ! grep -q 'RTSP\] started' server.log || break; sleep 0.1; done
     ffmpeg -nostdin -v error -re -f lavfi -i testsrc=size=160x90:rate=25 -c:v libx264 -preset ultrafast -g 25 -pix_fmt yuv420p \
         -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:18554/key 2>/dev/null & FEED=$!
     for _ in 1 2 3 4 5 6 7 8 9 10; do
         sleep 1
         timeout 5 ffmpeg -nostdin -v error -rtsp_transport tcp -i rtsp://127.0.0.1:18554/key -frames:v 1 -f null - 2>/dev/null && return 0
     done
-    fail "the local server did not start"
+    fail "the local server did not start: $(grep -m1 ERR server.log)"
 }
 # The way a direct recording opens its source: address and options in a script on stdin.
 pull() { # ffmpeg url

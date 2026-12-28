@@ -18,8 +18,10 @@ wasm_packages() {
 }
 
 # wasm_clang MAJOR VERSION: another version makes other modules, so it is refused.
+# FM_WASM_LLVM names a folder with LLVM's own release of that version, for a system whose packages have another one.
 wasm_clang() {
-    wasm_packages "clang-$1" "lld-$1"
+    if [ -x "${FM_WASM_LLVM:-}/bin/clang-$1" ]; then PATH="$FM_WASM_LLVM/bin:$PATH"; export PATH
+    else wasm_packages "clang-$1" "lld-$1"; fi
     said="$("clang-$1" --version | head -n 1)"
     case "$said" in *" $2"*) echo "$said" ;; *) wasm_fail "clang $2 is needed, here is: $said" ;; esac
 }
