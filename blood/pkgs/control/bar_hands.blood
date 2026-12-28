@@ -30,9 +30,9 @@ priv fn note_bars(mut core: ControlCore, before: Vec<(u8, freemix.switcher.TBarS
     core.bar_hands.retain { hand => now.any { row => row.0 == hand.mix } }
     for (mix, bar) in now {
         // Where its last picture began says nothing.
-        if before.any { row => row.0 == mix && same_bar(row.1, bar) && row.1.position == bar.position } { continue }
+        if before.any({ row => row.0 == mix && same_bar(row.1, bar) && row.1.position == bar.position }) { continue }
         let began = revision
-        if before.any { row => row.0 == mix && same_bar(row.1, bar) } {
+        if before.any({ row => row.0 == mix && same_bar(row.1, bar) }) {
             for hand in core.bar_hands { if hand.mix == mix { began = hand.began } }
         }
         core.bar_hands.retain { hand => hand.mix != mix }
