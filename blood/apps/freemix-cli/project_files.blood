@@ -60,8 +60,8 @@ priv fn project_help() -> str {
 
 priv struct ProjectWords {
     paths: Vec<str> = []
-    /// Each once, in the order given.
-    options: Vec<(str, str)> = []
+    /// Each once.
+    options: Map<str, str> = Map.new()
     json: bool = false
 }
 
@@ -74,9 +74,9 @@ priv fn project_words(args: [str]) -> ProjectWords fails { CliUsageError } {
         match word {
             "--json" => out.json = true,
             "--name" | "--from" | "--file" | "--asset" | "--max-mib" | "--expect" => {
-                if (out.options.any { o => o.0 == word }) { fail CliUsageError { message: "${word} is repeated" } }
+                if out.options.contains(word) { fail CliUsageError { message: "${word} is repeated" } }
                 if at >= args.len() || args[at].trim().is_empty() || args[at].starts_with("--") { fail CliUsageError { message: "missing value for ${word}" } }
-                out.options.push((word.clone(), args[at].clone()))
+                out.options.insert(word.clone(), args[at].clone())
                 at += 1
             },
             _ => {
@@ -87,16 +87,6 @@ priv fn project_words(args: [str]) -> ProjectWords fails { CliUsageError } {
         }
     }
     move out
-}
-
-priv fn project_take(mut words: ProjectWords, name: str) -> Option<str> {
-    for i in 0..words.options.len() {
-        if words.options[i].0 != name { continue }
-        let value = words.options[i].1.clone()
-        let _ = try std.Vec.remove(mut words.options, i)
-        return .Some(value)
-    }
-    .None
 }
 
 /// How many paths and words follow the operation.
@@ -129,26 +119,26 @@ priv fn parse_project(args: [str]) -> ProjectCli fails { CliUsageError } {
     if words.paths.len() > count { fail CliUsageError { message: "unexpected argument `${words.paths[count]}`" } }
     let first = words.paths[0].clone()
     let max_mib = 65_536u64
-    if !(verb is "check" | "recent") && project_take(mut words, "--max-mib") is .Some(text) {
+    if !(verb is "check" | "recent") && words.options.remove("--max-mib") is .Some(text) {
         max_mib = std.num.parse_u64(text) ?? 0
         if max_mib == 0 || max_mib > PROJECT_MOST_MIB { fail CliUsageError { message: "--max-mib takes a number from 1 to 16777216" } }
     }
     let work = match verb {
         "check" => ProjectWork.Check { path: first },
         "copy" | "template" => {
-            let name = project_take(mut words, "--name")
+            let name = words.options.remove("--name")
             ProjectWork.Create { source: first, to: words.paths[1].clone(), name, template: verb == "template" }
         },
         "relink" => {
-            let from = project_take(mut words, "--from") ?? fail CliUsageError { message: "project relink needs --from asset://FILE" }
-            let file = project_take(mut words, "--file")
-            let asset = project_take(mut words, "--asset")
+            let from = words.options.remove("--from") ?? fail CliUsageError { message: "project relink needs --from asset://FILE" }
+            let file = words.options.remove("--file")
+            let asset = words.options.remove("--asset")
             if file.is_some() == asset.is_some() { fail CliUsageError { message: "project relink needs either --file or --asset" } }
             ProjectWork.Relink { path: first, from, file, asset: asset ?? "" }
         },
         "append" => {
             let expected: Option<u64> = .None
-            if project_take(mut words, "--expect") is .Some(text) { expected = .Some(parse_u64_text(text, "revision")?) }
+            if words.options.remove("--expect") is .Some(text) { expected = .Some(parse_u64_text(text, "revision")?) }
             ProjectWork.Append { path: first, source: words.paths[1].clone(), expected }
         },
         _ => {
@@ -157,10 +147,8 @@ priv fn parse_project(args: [str]) -> ProjectCli fails { CliUsageError } {
             ProjectWork.Recent { list: first, change }
         },
     }
-    if !words.options.is_empty() {
-        let option = words.options[0].0.clone()
-        fail CliUsageError { message: "${option} does not belong to project ${verb}" }
-    }
+    // What nobody took above is an option of another operation.
+    for option in words.options.keys_view() { fail CliUsageError { message: "${option} does not belong to project ${verb}" } }
     ProjectCli { work, max_mib, json: words.json }
 }
 
@@ -357,55 +345,70 @@ priv fn project_failure(fault: freemix.persistence.WorkflowFault, clean: bool = 
 
 // ---- The work --------------------------------------------------------------
 
+priv fn project_do_check(path: str, json: bool) -> str needs { std.sys.Fs } fails { CliFailure } {
+    let seen = freemix.persistence.check_project(path) catch { fault => fail project_failure(fault) }
+    let rows: Vec<ProjectMediaRow> = []
+    for item in seen.missing {
+        let state = match item.state { .Linked => "linked", .WrongKind => "wrong_kind", .Missing | .Present => "missing" }
+        rows.push(ProjectMediaRow { asset: item.reference.uri.clone(), input: item.reference.input, state })
+    }
+    let a = ProjectCheckAnswer { project: seen.root.clone(), name: seen.name.clone(), project_id: seen.project_id, revision: seen.revision,
+        inputs: seen.inputs, interrupted: seen.interrupted, missing: rows }
+    if json { "${std.json.encode(a)}\n" } else { project_check_text(a) }
+}
+
+priv fn project_do_create(request: freemix.persistence.CreateRequest, json: bool, proceed: |u64| -> bool from { proceed }) -> str
+    needs { std.sys.Fs } fails { CliFailure } {
+    let made = freemix.persistence.create_project(request, proceed) catch { e => fail project_failure(e.fault, e.clean) }
+    let a = ProjectCreateAnswer { project: made.root.clone(), name: made.name.clone(), files: made.files, bytes: made.bytes,
+        left_out: made.left_out, private_settings: project_private_count(made.private_settings) }
+    if json { "${std.json.encode(a)}\n" } else { project_create_text(a, request.origin is .Template { .. }) }
+}
+
+priv fn project_do_relink(path: str, from: str, source: freemix.persistence.RelinkSource, max_bytes: u64, json: bool,
+    proceed: |u64| -> bool from { proceed }) -> str needs { std.sys.Fs } fails { CliFailure } {
+    let done = freemix.persistence.relink_media(path, from, source, max_bytes, proceed) catch {
+        e => {
+            // The project was there a moment ago, so it is the asset that is not.
+            if e.fault is .NotFound && source is .Asset { uri } { fail CliFailure.domain("the project has no asset `${uri}`; nothing was changed") }
+            fail project_failure(e.fault, e.clean)
+        }
+    }
+    let a = ProjectRelinkAnswer { project: done.root.clone(), revision: done.revision, asset: done.uri.clone(), replaced: done.replaced }
+    if json { return "${std.json.encode(a)}\n" }
+    "project=${project_quoted(a.project)} revision=${a.revision} asset=${project_quoted(a.asset)} replaced=${a.replaced}\n"
+}
+
+priv fn project_do_append(request: freemix.persistence.AppendRequest, json: bool, proceed: |u64| -> bool from { proceed }) -> str
+    needs { std.sys.Fs } fails { CliFailure } {
+    let done = freemix.persistence.append_project_inputs(request, proceed) catch {
+        e => {
+            if e.fault is .Changed && e.clean && request.expected_revision is .Some(n) {
+                fail CliFailure.domain("the project is not at revision ${n}, or a file changed during the operation; nothing was changed")
+            }
+            fail project_failure(e.fault, e.clean)
+        }
+    }
+    let a = ProjectAppendAnswer { project: done.root.clone(), revision: done.revision, inputs: done.inputs, scenes: done.scenes, renamed: done.renamed,
+        files: done.files, bytes: done.bytes, reused: done.reused, private_settings: done.private_settings }
+    if json { "${std.json.encode(a)}\n" } else { project_append_text(a) }
+}
+
 priv fn project_do(work: ProjectWork, max_bytes: u64, json: bool, proceed: |u64| -> bool from { proceed }) -> CliOutcome
     needs { std.sys.Fs, std.sys.Clock } fails { CliFailure } {
     let text = match work {
-        .Check { path } => {
-            let seen = freemix.persistence.check_project(path) catch { fault => fail project_failure(fault) }
-            let rows: Vec<ProjectMediaRow> = []
-            for item in seen.missing {
-                let state = match item.state { .Linked => "linked", .WrongKind => "wrong_kind", .Missing | .Present => "missing" }
-                rows.push(ProjectMediaRow { asset: item.reference.uri.clone(), input: item.reference.input, state })
-            }
-            let a = ProjectCheckAnswer { project: seen.root.clone(), name: seen.name.clone(), project_id: seen.project_id, revision: seen.revision,
-                inputs: seen.inputs, interrupted: seen.interrupted, missing: rows }
-            if json { "${std.json.encode(a)}\n" } else { project_check_text(a) }
-        },
+        .Check { path } => project_do_check(path, json)?,
         .Create { source, to, name, template } => {
             let origin: freemix.persistence.CreateOrigin = if template { .Template { source: source.clone() } } else { .Copy { source: source.clone() } }
-            let request = freemix.persistence.CreateRequest { destination: to.clone(), name: name.clone(), origin, max_bytes }
-            let made = freemix.persistence.create_project(request, proceed) catch { e => fail project_failure(e.fault, e.clean) }
-            let a = ProjectCreateAnswer { project: made.root.clone(), name: made.name.clone(), files: made.files, bytes: made.bytes,
-                left_out: made.left_out, private_settings: project_private_count(made.private_settings) }
-            if json { "${std.json.encode(a)}\n" } else { project_create_text(a, template) }
+            project_do_create(freemix.persistence.CreateRequest { destination: to.clone(), name: name.clone(), origin, max_bytes }, json, proceed)?
         },
         .Relink { path, from, file, asset } => {
             let source: freemix.persistence.RelinkSource = if file is .Some(named) { .File { path: named.clone() } } else { .Asset { uri: asset.clone() } }
-            let done = freemix.persistence.relink_media(path, from, source, max_bytes, proceed) catch {
-                e => {
-                    // The project was there a moment ago, so it is the asset that is not.
-                    if file.is_none() && e.fault is .NotFound { fail CliFailure.domain("the project has no asset `${asset}`; nothing was changed") }
-                    fail project_failure(e.fault, e.clean)
-                }
-            }
-            let a = ProjectRelinkAnswer { project: done.root.clone(), revision: done.revision, asset: done.uri.clone(), replaced: done.replaced }
-            if json { "${std.json.encode(a)}\n" } else {
-                "project=${project_quoted(a.project)} revision=${a.revision} asset=${project_quoted(a.asset)} replaced=${a.replaced}\n"
-            }
+            project_do_relink(path, from, source, max_bytes, json, proceed)?
         },
         .Append { path, source, expected } => {
             let request = freemix.persistence.AppendRequest { project: path.clone(), source: source.clone(), expected_revision: expected, max_bytes }
-            let done = freemix.persistence.append_project_inputs(request, proceed) catch {
-                e => {
-                    if e.fault is .Changed && e.clean && expected is .Some(n) {
-                        fail CliFailure.domain("the project is not at revision ${n}, or a file changed during the operation; nothing was changed")
-                    }
-                    fail project_failure(e.fault, e.clean)
-                }
-            }
-            let a = ProjectAppendAnswer { project: done.root.clone(), revision: done.revision, inputs: done.inputs, scenes: done.scenes, renamed: done.renamed,
-                files: done.files, bytes: done.bytes, reused: done.reused, private_settings: done.private_settings }
-            if json { "${std.json.encode(a)}\n" } else { project_append_text(a) }
+            project_do_append(request, json, proceed)?
         },
         .Recent { list, change } => {
             let a = ProjectRecentAnswer { list: list.clone(), projects: project_recent_rows(project_recent(list, change)?) }
