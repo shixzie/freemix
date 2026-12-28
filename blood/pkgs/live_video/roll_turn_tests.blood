@@ -78,6 +78,26 @@ test "roll preview: a title that is called back while its overlay fades rolls on
     }
 }
 
+test "roll preview: a title that is called back after its roll is over stays empty and is still named" {
+    for (light, moves) in [(false, false), (true, false), (false, true), (true, true)] {
+        let show = rv_show(moves)?
+        let cache = rp_cache(light)
+        rp_tick(mut show)
+        rv_take(mut show)
+        // Its way takes 73 frames.
+        for _ in 0..90 { rp_tick(mut show) }
+        assert !rp_ink(rp_draw(mut cache, show, .Program)?) && roll_named(cache, show)
+        rv_desk(mut show, .Off { cut: false })
+        for n in 0..40u64 {
+            if n == 5 { rv_take(mut show) }
+            rp_tick(mut show)
+            assert !rp_ink(rp_draw(mut cache, show, .Program)?) && !rp_ink(rp_draw(mut cache, show, .Preview)?)
+            assert roll_named(cache, show)
+        }
+        assert show.switcher.overlays[0].opacity == 255
+    }
+}
+
 test "roll preview: standing still keeps the pose of a title that was turned round on its way" {
     let cases: Vec<(freemix.titles.RuntimeState, bool)> = [(.In, true), (.Out, false), (.In, false)]
     for light in [false, true] {

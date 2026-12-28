@@ -93,10 +93,9 @@ def hears(d, want, what, limit=20):
     while (got := ended(d)) != want: need(time.monotonic() < end, "%s: the client is told %r and not %r" % (what, got, want))
 
 
-def previews(d, name, limit=20):
-    """Puts the title on Preview, off air. The roll stands there with its first line at the top of its box and the box full.
+def stands(d, name, limit=20):
+    """The title is on Preview, off air. The roll stands there with its first line at the top of its box and the box full.
     Program has nothing of it: the recording shows that."""
-    switch(d, name, "preview", input=TITLE)
     seen, end = [], time.monotonic() + limit
     while time.monotonic() < end and len(seen) < 5:
         code, body = d.http("GET", "/api/monitor/preview")
@@ -159,14 +158,15 @@ def case(name, rate, roll, cut=False):
     d = Daemon(P, new_show(name, rate), "--record-program", path, "--record-on-start")
     credits(d, roll)
     hears(d, [], "%s: off air" % name)
-    previews(d, name)
+    switch(d, name, "preview", input=TITLE)
+    stands(d, name)
     on()
     time.sleep(4)
     if roll == "once":
         hears(d, [TITLE], "%s: after its end" % name)
         off()                                   # an overlay that were off by itself would refuse it and end this run
         hears(d, [], "%s: taken off" % name)
-        if cut: previews(d, name)               # it stands there again
+        if cut: stands(d, name)                 # the cut put it back on Preview: it stands there again
         on()                                    # it runs again from its start
         time.sleep(0.5)
         need(ended(d, 0.7) in ([], None), "%s: the second run is called ended while it runs" % name)
