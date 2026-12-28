@@ -1,11 +1,13 @@
 """The story of srt_loss.sh, on the show of srt_sync.py."""
-import os, random, re, signal, socket, subprocess, sys, time
+import os, random, re, signal, subprocess, sys, time
 
 import rtmp_reconnect as rr
 import srt_sync as ss
 
 LOSS, SEED = float(os.environ.get("SRT_LOSS", "5")), int(os.environ.get("SRT_SEED", "1"))
 SECONDS, STILL = 30, 3.0
+# The line is idle before the stream begins, and only an FFmpeg that stopped may be dropped here.
+ss.LIMIT = 20000
 PACKET, TOGETHER = 188, 7
 
 
@@ -37,17 +39,16 @@ def size(path):
     return int(re.findall(r"total_size=(\d+)", r.stdout)[-1])
 
 
-def send(show, path, looks):
-    """At the stream's own speed, 7 packets to a datagram. Every quarter of a second one look at the input."""
-    wire, all_, start, first, at, seen = socket.socket(socket.AF_INET, socket.SOCK_DGRAM), packets(path), time.monotonic(), None, 0.0, 0.0
+def send(show, wire, path, looks):
+    """At the stream's own speed, 7 packets to an SRT message, through a pipe that loses none. Every quarter of a second one look at the input."""
+    all_, start, first, at, seen = packets(path), time.monotonic(), None, 0.0, 0.0
     for i in range(0, len(all_), TOGETHER):
         group = all_[i:i + TOGETHER]
         for p in group:
             if (t := clock(p)) is not None: first = t if first is None else first; at = t - first
         if (wait := start + at - time.monotonic()) > 0: time.sleep(wait)
-        wire.sendto(b"".join(group), ("127.0.0.1", show.feed))
+        os.write(wire, b"".join(group))
         if time.monotonic() - seen > 0.25: seen = time.monotonic(); looks.append((seen, facts(show)))
-    wire.close()
 
 
 def facts(show):
@@ -56,17 +57,18 @@ def facts(show):
 
 
 def round_(show, name, path):
-    relay = subprocess.Popen(["srt-live-transmit", "-q", "udp://127.0.0.1:%d" % show.feed, "srt://127.0.0.1:%d?mode=listener&transtype=live&passphrase=%s" % (show.call, ss.WORD)],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    relay = subprocess.Popen(["srt-live-transmit", "-q", "-chunk:1316", "file://con", "srt://127.0.0.1:%d?mode=listener&transtype=live&passphrase=%s" % (show.call, ss.WORD)],
+                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     ss.relays.append(relay)
     show.until("the relay", lambda m: ss.listens(show.call))
     # The daemon calls again 0.2 s after a call in vain, and one of those takes 3 s at most. It is there before the first packet.
     show.hold(5); before, looks = facts(show), []
-    send(show, path, looks); show.hold(2); looks.append((time.monotonic(), facts(show)))
+    send(show, relay.stdin.fileno(), path, looks); show.hold(2); looks.append((time.monotonic(), facts(show)))
     moved = [t for (t, a), (_, b) in zip(looks[1:], looks) if a["pictures"] > b["pictures"]]
     # From the first pictures to the end of sending.
     still = max((b - a for a, b in zip(moved, moved[1:] + [looks[-2][0]])), default=SECONDS)
-    relay.kill(); relay.wait(); show.hold(2); after = facts(show)
+    # SRT notices that the sender is gone after about 5 s. FFmpeg then ends and tells its last count.
+    had = facts(show)["retries"]; relay.kill(); relay.wait(); show.until("the end of the connection", lambda m: facts(show)["retries"] > had); show.hold(0.5); after = facts(show)
     got, sent, lost = after["media_bytes"] - before["media_bytes"], size(path), looks[-1][1]["retries"] - before["retries"]
     print("info %s: %d pictures, longest standstill %.1f s, %d connections lost, %d of %d bytes, %d packets reported damaged" % (
         name, after["pictures"] - before["pictures"], still, lost, got, sent, after["damaged"] - before["damaged"]), flush=True)
