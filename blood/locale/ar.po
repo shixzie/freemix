@@ -3509,6 +3509,10 @@ msgctxt "web.cf1aa6cc5951"
 msgid "Preparing"
 msgstr "جارٍ التحضير"
 
+msgctxt "web.5fdf30ead9ce"
+msgid "Live without its sound"
+msgstr "مباشر بلا صوته"
+
 msgctxt "web.a1794783aab7"
 msgid "Offline"
 msgstr "غير متصل"
@@ -24713,6 +24717,10 @@ msgctxt "studio.cf1aa6cc5951"
 msgid "Preparing"
 msgstr "جارٍ التحضير"
 
+msgctxt "studio.6336f7882e6d"
+msgid "LIVE WITHOUT ITS SOUND"
+msgstr "مباشر بلا صوته"
+
 msgctxt "studio.e159b06187d3"
 msgid "Paused"
 msgstr "متوقف مؤقتًا"
@@ -33620,6 +33628,10 @@ msgstr "{title_text} · متصلة{called}، تعرض {offers} · يُسمح ل�
 msgctxt "studio.598fc2e0f9f2"
 msgid "{title_text} · offline · may send {kinds}"
 msgstr "{title_text} · غير متصلة · يُسمح لها بإرسال {kinds}"
+
+msgctxt "studio.3a289550d82c"
+msgid "{title_text} · OTHER VERSION, update FreeMix on it · may send {kinds}"
+msgstr "{title_text} · إصدار مختلف، حدِّث FreeMix عليها · يُسمح لها بإرسال {kinds}"
 
 msgctxt "studio.f7ae9e6aac6c"
 msgid "and {rest} more"
