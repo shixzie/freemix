@@ -74,9 +74,16 @@ pub fn cameras() -> (Vec<Node>, bool) needs { freemix.devices.V4l2Door } {
 pub fn open_node(node: Node) -> i32 needs { freemix.devices.V4l2Door } fails { freemix.adapter.AdapterEnd } {
     let fd = freemix.devices.V4l2Door.open(node.path) catch { std.os.Errno { code } => fail .Refused(refusal_of(code)) }
     let body = freemix.io.v4l2_body(freemix.io.V4L2_QUERYCAP)
-    let told = (try freemix.devices.V4l2Door.ask(fd, freemix.io.V4L2_QUERYCAP, mut body)).is_ok()
+    freemix.devices.V4l2Door.ask(fd, freemix.io.V4L2_QUERYCAP, mut body) catch {
+        std.os.Errno { code } => {
+            freemix.devices.V4l2Door.close(fd)
+            // ENOTTY is the answer of a device that is no camera at all. The other errors are those of a camera that just left.
+            if code == 25 { fail .Refused(.Identity) }
+            fail .Refused(refusal_of(code))
+        },
+    }
     let id = freemix.io.v4l2_identity(body)
-    if !told || !id.camera || id.bus != node.bus || id.card != node.card || id.driver != node.driver {
+    if !id.camera || id.bus != node.bus || id.card != node.card || id.driver != node.driver {
         freemix.devices.V4l2Door.close(fd)
         fail .Refused(.Identity)
     }
