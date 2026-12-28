@@ -21,7 +21,7 @@ test "editing recorder: 4:2:2 profiles share a direct RGB conversion and uncompr
             ("-c:a", "pcm_s24le"), ("-ar", "48000"), ("-ac", "2"), ("-f", "matroska"),
             ("-cluster_time_limit", "250"), ("-flush_packets", "1"),
         ] { assert has_pair(args, key, value) }
-        assert pic_after(args, "-vf") == "scale=out_color_matrix=bt709:out_range=tv,format=yuv422p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+        assert pic_after(args, "-vf") == "scale=flags=bilinear+full_chroma_inp:out_color_matrix=bt709:out_range=tv:out_h_chr_pos=0,format=yuv422p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
         assert !args.contains("-b:v") && !args.contains("-b:a") && !args.contains("aac")
         if encoder == .Ffv1Yuv422 {
             assert has_pair(args, "-c:v", "ffv1") && has_pair(args, "-level", "3") && has_pair(args, "-slicecrc", "1")

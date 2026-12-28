@@ -1,0 +1,33 @@
+namespace freemix.process
+
+test "posix live: a pipe that was taken is read by its new owner, and the table still ends the child" {
+    provide { LiveRig } { provide { Processes.Posix } {
+        let before = live_lowest()?
+        let spec = live_sh("printf 'all of it'; exit 3", [])
+        spec.stdout_bytes = 1_048_576
+        let id = Processes.start(spec)?
+        let .Some(pipe) = Processes.take(id, .Stdout)? else { assert false; return }
+        // The system may give less than was asked for, but it says what it gave.
+        assert pipe.fd >= 0 && (!std.os.linux() || pipe.bytes >= 4_096)
+        let buf: [u8; 64] = [0u8; 64]
+        // It is closed for the table, which never touches the descriptor again.
+        assert Processes.read(id, .Stdout, mut buf)? == .Closed && Processes.take(id, .Stdout)? is .None
+        assert (try Processes.take(id, .Stdin)) is .Err(.WrongPort)
+        Processes.close(id, .Stdout)?
+        assert finish(id)? == .Some(.Code { code: 3 })
+        Processes.release(id)?
+        let text: Vec<u8> = []
+        for _ in 0..1000 {
+            let n = std.os.Libc.read(pipe.fd, mut buf)?
+            if n <= 0 { break }
+            text.push_bytes(buf[0..n.to_u64()])
+        }
+        std.sys.close_raw(pipe.fd)
+        assert std.text.from_utf8_lossy(text.view_of()) == "all of it"
+        assert live_lowest()? == before
+    } }
+}
+
+test "a process table without descriptors has none to give" {
+    provide { Processes.Unavailable } { assert Processes.take(1, .Stdout)? is .None }
+}

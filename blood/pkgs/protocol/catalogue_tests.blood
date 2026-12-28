@@ -27,6 +27,26 @@ test "input availability: only bounded unique runtime faults may cross the wire"
     assert (try validate_catalogue([item.row], [])).is_err()
 }
 
+test "input availability: a refused login and an untrusted certificate have words of their own" {
+    let message = InputAvailabilityMessage { server: test_server(), revision: 9, frame: 100, issues: [
+        InputIssue { input: id1(), reason: .Some(.LoginRefused) }, InputIssue { input: id2(), reason: .Some(.CertificateUntrusted) }] }
+    let line = encode_server_line(.InputAvailability(message.clone()))?
+    assert line.contains("\"issues\":[{\"input\":1,\"reason\":\"LoginRefused\"},{\"input\":2,\"reason\":\"CertificateUntrusted\"}]")
+    assert decode_server_line(line)? == .InputAvailability(message)
+    for word in ["LoginWrong", "login_refused", ""] {
+        assert (try decode_server_line(std.text.replace(line, "\"LoginRefused\"", "\"${word}\""))).is_err()
+    }
+    // The catalogue row names them in lower case, and takes no word that is not on the list.
+    let row = catalogue_row(1).row
+    for (reason, word) in [(InputOfflineReason.LoginRefused, "login_refused"), (InputOfflineReason.CertificateUntrusted, "certificate_untrusted")] {
+        assert reason.token() == word && InputOfflineReason.from_token(word) == .Some(reason)
+        row.lifecycle.offline = .Some(word.clone())
+        validate_catalogue([row.clone()], [])?
+    }
+    row.lifecycle.offline = .Some("login_wrong")
+    assert (try validate_catalogue([row], [])).is_err() && InputOfflineReason.from_token("LoginRefused").is_none()
+}
+
 test "host import: absolute files require the import service and never qualify as ordinary create sources" {
     for path in ["/épisode.mov", "/one/Clip 2.mxf"] {
         let op = InputCommand.Replace { input: id1(), source: .Media { uri: path.clone() } }

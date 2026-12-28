@@ -126,3 +126,20 @@ test "network routing: only the approved SRT address and mode reach the destinat
     target.endpoint = "srt://10.0.0.5:9002"
     assert (try publishing_spec(p, config, target, approved)).is_err()
 }
+
+test "network routing: a dedicated SRT input tells a missing tool from a lost network" {
+    let desk = SrtDesk {}
+    for (n, fault) in [(1u64, "missing_tool"), (2, "unsupported"), (3, "rejected"), (4, "unreachable")] {
+        for state in ["failed", "reconnecting", "connected"] {
+            desk.feeds.push(SrtFeed { id: freemix.types.InputId { value: n }, owner: 1, channels: 2, fault: .Some(fault.clone()), health: SrtInputHealth { state: state.clone() } })
+        }
+    }
+    let rows: Vec<FeedStatus> = []
+    srt_statuses(desk, mut rows)
+    assert rows.len() == 12
+    for i in 0..12u64 {
+        // An FFmpeg that was built without SRT is a missing tool too. What is connected is not offline.
+        let want: Option<freemix.protocol.InputOfflineReason> = if i % 3 == 2 { .None } else if i < 6 { .Some(.ToolUnavailable) } else { .Some(.NetworkUnavailable) }
+        assert rows[i].offline == want
+    }
+}

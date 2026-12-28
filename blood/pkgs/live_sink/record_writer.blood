@@ -138,7 +138,8 @@ priv fn choose_part(mut w: RecordWriter) -> bool needs { std.sys.Fs, Volume } {
 }
 
 priv fn start_record(spec: SinkSpec, plan: RecordPlan) -> RecordWriter needs { std.sys.Fs, Volume } fails { SinkError } {
-    let .File { path, wav, container: .Mp4 } = spec.target else { fail unavailable_storage() }
+    let .File { path, wav, container } = spec.target else { fail unavailable_storage() }
+    if !container.managed() { fail unavailable_storage() }
     let root = std.path.parent(path) ?? ""
     let name = std.path.file_name_in(.Posix, path) ?? ""
     let w = RecordWriter {

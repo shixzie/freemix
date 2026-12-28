@@ -1,7 +1,8 @@
 namespace freemix_cli_main
 
-// Return only the documented public fields. In particular, omit the reason a
-// source is offline, stream details, monitor names, destinations and auth data.
+// Return only the documented public fields. Why a source is offline is one word
+// of a fixed list, never what a server or a file said. Omit stream details,
+// monitor names, destinations and auth data.
 priv fn agent_display_name(text: str) -> str {
     if text.contains("/") || text.contains("\\") || text.contains("@") || text.contains("://") { return "[withheld]" }
     remote_clean(text)
@@ -61,6 +62,7 @@ priv struct AgentInputView {
     paused: bool
     closed: bool
     offline: bool
+    offlineReason: Option<str>
     preparing: bool
     frozen: bool
     freeze: str
@@ -78,11 +80,13 @@ priv fn agent_input_view(s: freemix.protocol.SnapshotMessage, row: freemix.proto
     let freeze = freemix.protocol.input_freeze(frozen, s.freeze_states, row.input)
     let look: Option<str> = if row.look is .Some(own) { .Some(freemix.routing.input_look_text(own)) } else { .None }
     let freezeReason: Option<str> = if freeze is .Declined(reason) { .Some(reason.token()) } else { .None }
+    let why: Option<freemix.protocol.InputOfflineReason> = if row.lifecycle.offline is .Some(word) { freemix.protocol.InputOfflineReason.from_token(word) } else { .None }
+    let offlineReason: Option<str> = if why is .Some(reason) { .Some(reason.token()) } else { .None }
     AgentInputView {
         id: "${row.input.value}", name: agent_display_name(row.name), category: agent_display_name(row.lifecycle.category),
         color: agent_display_name(row.lifecycle.color_label), movie: row.movie, live: row.input == s.realized_program,
         preview: row.input == s.realized_preview, locked: s.edit_locks.project || s.edit_locks.is_input_locked(row.input),
-        paused: row.lifecycle.paused, closed: row.lifecycle.closed, offline: row.lifecycle.offline.is_some(),
+        paused: row.lifecycle.paused, closed: row.lifecycle.closed, offline: row.lifecycle.offline.is_some(), offlineReason,
         preparing: row.lifecycle.preparing, frozen,
         freeze: if freeze is .Declined(_) { "declined" } else { freeze.token() }, freezeReason, look, reload: s.media_reload.contains(row.input), delayFrames,
     }
@@ -272,8 +276,17 @@ priv struct AgentRecorderView {
     state: Option<str> = .None
     elapsedMs: Option<str> = .None
     remainingSeconds: Option<str> = .None
-    /// Pictures lost in this take; its sound is whole.
+    /// `skipped` and `repeated` together, as the daemon counts them.
     dropped: Option<str> = .None
+    /// Of this take: `skipped` ticks that no file was given and `unconfirmed` pictures that a failed file may lack,
+    /// `missing` in all, and that failure.
+    missing: Option<str> = .None
+    skipped: Option<str> = .None
+    unconfirmed: Option<str> = .None
+    cutBy: Option<str> = .None
+    /// Pictures written again in place of a late one, so the file keeps its length; `silent` ones have no sound.
+    repeated: Option<str> = .None
+    silent: Option<str> = .None
     /// The take, as `recorders.set` numbers it, and how its start went: `starting`, `recording` or `refused`.
     take: Option<str> = .None
     start: Option<str> = .None
@@ -323,6 +336,13 @@ priv fn agent_recorder(mut r: AgentRecorderView, sample: freemix.protocol.Record
     r.elapsedMs = .Some("${sample.elapsed_ms}")
     r.remainingSeconds = agent_wide(sample.remaining_seconds)
     r.dropped = .Some("${sample.dropped_frames}")
+    r.skipped = .Some("${sample.skipped_frames()}")
+    r.unconfirmed = .Some("${sample.unconfirmed_frames()}")
+    let gaps = sample.gaps ?? freemix.protocol.RecordingGaps { repeated: 0, silent: 0, missing: 0 }
+    r.missing = .Some("${gaps.missing}")
+    r.repeated = .Some("${gaps.repeated}")
+    r.silent = .Some("${gaps.silent}")
+    if gaps.cut_by is .Some(why) { r.cutBy = .Some(why.token()) }
     if sample.take is .Some(take) { agent_take(mut r, take) }
 }
 
