@@ -56,3 +56,9 @@ test "replay lanes: each camera folder of the launch has its threads, and they e
         assert hold_lanes(4) && freemix.live_replay.CameraLanes.hanging().is_empty()
     }
 }
+
+/// `disk_worker_lanes` without threads for the cameras' own folders: it waits for those disks itself.
+priv fn disk_worker_quad() needs { freemix.live_replay.ReplayFeed, freemix.live_replay.QuadFeed, std.sys.Clock, std.sys.Fs, std.sys.Env, std.os.Libc,
+    std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.live_sink.VolumeSys } fails { freemix.live_replay.LiveReplayError } {
+    provide { freemix.live_replay.CameraLanes.Off } { disk_worker_lanes()? }
+}
