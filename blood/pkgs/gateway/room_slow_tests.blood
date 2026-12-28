@@ -152,6 +152,9 @@ test "web room: presses of one page go out in the order they were made, and the 
             let sent = MixerProbe.sent()
             assert sent.len() == 5 && sent[1].payload is .Cut && sent[2].payload is .SelectPreview { input } && input.value == tile
             assert sent[3].payload is .Mixer { operation: .Master { change: .Gain { .. } } } && sent[4].payload is .Mixer { operation: .Master { change: .Mute { .. } } }
+            // A session has one press at a time, and the other page had not asked for its answer yet.
+            assert rm_do(server, other, pass, 40, "op=mute&target=strip-2&on=0").0 == 409
+            assert rm_do(server, other, pass, 1, "op=mute&target=strip-2&on=1&held=1").1.ok
             // The page has gone away with a cut that was not sent. It does not come out later, behind the next press.
             assert rm_do(server, other, pass, 40, "op=mute&target=strip-2&on=0").1.wait
             assert rm_do(server, jar, key, 41, "op=cut").1.wait && RmDisk.held() == 1
