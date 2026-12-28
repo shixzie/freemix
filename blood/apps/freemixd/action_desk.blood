@@ -9,7 +9,10 @@ priv const ACTION_QUEUE: u64 = 32
 /// A message to guests that has waited this long for its reservation is never sent. The Guests page goes on asking
 /// for longer (nine seconds at least), so "not sent" is what the show says and not what the page guesses.
 priv const SAY_WAIT_MS: u64 = 8_000
-/// The outcome of such a message in the journal.
+/// Longer than the page asks after a press. If the journal cannot say that a message was not sent, the desk does
+/// for this long: otherwise each question would start the message anew.
+priv const SAY_ASKED_MS: u64 = 12_000
+/// The outcome in the journal of a message that waited too long, or whose reservation the disk lost meanwhile.
 priv const SAY_LATE: str = "not sent: the project's disk took too long"
 
 priv enum DeskAction {
@@ -18,8 +21,10 @@ priv enum DeskAction {
     DelayStart { ticket: freemix.control.LiveDelayTicket, command: freemix.protocol.LiveDelayCommand }
     DelayEnd { permit: freemix.control.LiveDelayPermit, fault: Option<freemix.protocol.LiveDelayFault> }
     SayStart { ticket: freemix.control.GuestSayTicket, request: freemix.protocol.GuestLobbyRequest, until_ms: u64 }
-    /// Without a reply it waited too long and was never sent.
+    /// Without a reply it was never sent: it waited too long, or its reservation was lost.
     SayEnd { ticket: freemix.control.GuestSayTicket, refused: Option<str>, reply: Option<freemix.protocol.GuestLobbyReply> }
+    /// Never sent, and the journal did not take that either. Kept for a page that still asks.
+    SayUnsent { until_ms: u64 }
 }
 
 priv struct ActionRow {
@@ -37,6 +42,8 @@ priv enum ActionEnd {
     Said(freemix.protocol.GuestLobbyReply)
     /// The journal took no reservation, or not in time, so nothing was sent.
     Unsaid
+    /// The same, and the journal does not say so.
+    Unrecorded
 }
 
 priv fn action_desk() -> std.sync.Mutex<ActionDesk> { std.sync.Mutex.new(ActionDesk {}) }
@@ -63,8 +70,11 @@ priv fn run_action(media: std.sync.Mutex<MediaState>, mut core: freemix.control.
             }
             row.action = .DelayEnd { permit, fault: media.with { mut live => apply_live_delay(mut live.delays, command) } }
         },
-        .SayStart { ticket, request, until_ms } => if now_ms >= until_ms { row.action = say_too_late(ticket) } else {
-            if !freemix.control.start_guest_say(mut core, ticket, now_ms)? { return .Some(.Unsaid) }
+        .SayStart { ticket, request, until_ms } => if now_ms >= until_ms { row.action = say_too_late(ticket) } else if !freemix.control.start_guest_say(mut core, ticket, now_ms)? {
+            if !again { return .Some(.Unsaid) }
+            // Its page has heard that it waits and asks on.
+            row.action = say_too_late(ticket)
+        } else {
             let answer = media.with { live => GuestStudio.lobby(live, row.caller, request) }
             let reply: freemix.protocol.GuestLobbyReply = if answer is .Some(message) { message.reply.clone() } else { .Refused { refusal: .Unavailable } }
             let refused: Option<str> = if reply is .Refused { refusal } { .Some(std.json.encode(refusal)) } else { .None }
@@ -84,9 +94,10 @@ priv fn end_action(mut core: freemix.control.ControlCore, receipts: std.sync.Mut
             .Some(.Result(ended?))
         },
         .SayEnd { ticket, refused, reply } => {
-            if !freemix.control.end_guest_say(mut core, ticket, refused, now_ms) { return .None }
-            match reply { .Some(said) => .Some(.Said(said.clone())), .None => .Some(.Unsaid) }
+            let kept = freemix.control.end_guest_say(mut core, ticket, refused, now_ms)?
+            match reply { .Some(said) => .Some(.Said(said.clone())), .None => if kept { .Some(.Unsaid) } else { .Some(.Unrecorded) } }
         },
+        .SayUnsent { until_ms } => if now_ms >= until_ms { .Some(.Unsaid) } else { .None },
         _ => .None,
     }
 }
@@ -121,6 +132,7 @@ priv fn say_now(mut d: ActionDesk, key: str, now_ms: u64) -> Option<SayNow> {
             .Some(.Dropped)
         },
         .SayEnd { reply, .. } => match reply { .Some(said) => .Some(.Went(said.clone())), .None => .Some(.Dropped) },
+        .SayUnsent { .. } => .Some(.Dropped),
         _ => .None,
     }
 }
@@ -163,10 +175,14 @@ priv fn turn_actions(media: std.sync.Mutex<MediaState>, mut core: freemix.contro
     for item in move rows {
         let row = move item
         let fresh = row.action is .IsoStart { .. } | .DelayStart { .. } | .SayStart { .. }
-        if last && fresh { continue }
+        if last && (fresh || row.action is .SayUnsent { .. }) { continue }
         let ended = if fresh { run_action(media, mut core, receipts, mut row, now_ms, true) } else { end_action(mut core, receipts, row, now_ms) }
         match ended {
             .Some(.Result(result)) => replies.push(freemix.server.ReplayReply { caller: row.caller, result }),
+            .Some(.Unrecorded) if !last => {
+                row.action = .SayUnsent { until_ms: now_ms + SAY_ASKED_MS }
+                desk.with { mut d => d.rows.push(move row) }
+            },
             // A page has its answer already and asks again by the same key.
             .Some(_) => (),
             .None => desk.with { mut d => d.rows.push(move row) },
