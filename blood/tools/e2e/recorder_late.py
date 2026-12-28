@@ -269,7 +269,8 @@ def waiting():
     known = row.get("dropped", 0) + row.get("cut", 0)
     more = int(line[0]) - known if len(line) == 1 else -1
     note("the last wait ran for %.2f s; %d ticks were counted before the end, the closing log tells %s" % (wait, known, line))
-    check("the closing log counts the wait up to the end", abs(more - wait * FPS) <= FPS, (more, wait * FPS))
+    # The show goes on until the daemon has ended, and those ticks are in no file either: at most `seconds` more, one second for the edges.
+    check("the closing log counts the wait up to the end", (wait - 1) * FPS <= more <= (wait + seconds + 1) * FPS, (more, wait * FPS, seconds * FPS))
 
 
 def camera():
