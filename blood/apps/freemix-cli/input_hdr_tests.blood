@@ -1,0 +1,28 @@
+namespace freemix_cli_main
+
+test "input hdr: the list says it in the row and in a sentence, which has a Spanish and an Arabic text" {
+    provide { LanguageDisk } {
+        let root = ""
+        for at in [".", "..", "../..", "../../..", "blood"] { if std.sys.Fs.exists("${at}/pkgs/catalog") ?? false { root = at.clone(); break } }
+        let arabic: Vec<str> = []
+        for e in freemix.catalog.read_po(std.sys.Fs.read_text("${root}/locale/ar.po")?)?.entries {
+            if !e.texts.is_empty() && !e.texts[0].is_empty() { arabic.push(e.id.clone()) }
+        }
+        for phrase in cli_hdr_phrases() { assert arabic.contains(freemix.catalog.catalog_id("cli", phrase.0)) }
+        let seen: Vec<str> = []
+        for (hdr, words) in [
+            (freemix.protocol.InputHdr.Mapped, " hdr=hdr_mapped\n"), (.FilterMissing, " hdr=hdr_unmapped hdr_reason=filter_missing\n"),
+            (.TableFailed, " hdr=hdr_unmapped hdr_reason=table_failed\n"), (.CodingUnsupported, " hdr=hdr_unmapped hdr_reason=coding_unsupported\n"),
+        ] {
+            let row = freemix.protocol.InputStatus { input: freemix.protocol.WireInputId { value: 7 }, name: "Film", lifecycle: freemix.protocol.InputLifecycleStatus {
+                category: "", color_label: "none", paused: false, closed: false, offline: .None } }
+            assert hdr_sentences([row.clone()]).is_empty() && !freemix.routing.catalogue_text([row.clone()], []).contains("hdr")
+            row.lifecycle.set_hdr(.Some(hdr))
+            assert freemix.routing.catalogue_text([row.clone()], []).ends_with(words)
+            let said = hdr_sentences([row])
+            assert said.starts_with("Input 7 is HDR") && said.contains("without conversion") == (hdr != .Mapped) && !seen.contains(said)
+            assert cli_translate(said, "es").starts_with("La entrada 7 es HDR")
+            seen.push(said)
+        }
+    }
+}

@@ -10001,6 +10001,22 @@ msgctxt "cli.8101c1f03d7f"
 msgid "expected limited-range BT.709 SDR; no HDR conversion is performed ({details})"
 msgstr "يلزم فيديو SDR بنطاق محدود وفق BT.709؛ لا يتم تحويل فيديو HDR ({details})"
 
+msgctxt "cli.59921f32a893"
+msgid "Input {id} is HDR; it is converted for this show."
+msgstr "المدخل {id} بصيغة HDR، ويجري تحويله لهذا العرض."
+
+msgctxt "cli.88187de2465e"
+msgid "Input {id} is HDR and is shown without conversion, so it looks flat and pale: the server's FFmpeg lacks a filter for it."
+msgstr "المدخل {id} بصيغة HDR ويُعرض دون تحويل، فيبدو باهتًا وقليل التباين: ينقص FFmpeg على الخادم مرشح لازم لذلك."
+
+msgctxt "cli.ca139a0a0131"
+msgid "Input {id} is HDR and is shown without conversion, so it looks flat and pale: the server could not write the table for it."
+msgstr "المدخل {id} بصيغة HDR ويُعرض دون تحويل، فيبدو باهتًا وقليل التباين: لم يتمكن الخادم من كتابة جدول التحويل."
+
+msgctxt "cli.801dd068089c"
+msgid "Input {id} is HDR and is shown without conversion, so it looks flat and pale: its color coding is not supported."
+msgstr "المدخل {id} بصيغة HDR ويُعرض دون تحويل، فيبدو باهتًا وقليل التباين: ترميز ألوانه غير مدعوم."
+
 msgctxt "cli.9bb205e469a1"
 msgid "expected 48 kHz stereo audio"
 msgstr "يلزم صوت ستيريو بتردد 48 كيلوهرتز"
@@ -10676,6 +10692,26 @@ msgstr "تأخر البرنامج عن إرسال الصوت إلى المخرج
 msgctxt "web.e616caf1d33b"
 msgid "Sound device got nothing from its player"
 msgstr "لم يتلقَّ جهاز الصوت أي بيانات من المشغّل"
+
+msgctxt "web.2e1316870066"
+msgid "HDR, converted for this show"
+msgstr "HDR، محوَّل لهذا العرض"
+
+msgctxt "web.d53093bcf732"
+msgid "HDR, shown without conversion"
+msgstr "HDR، يُعرض دون تحويل"
+
+msgctxt "web.b7c09a2e2309"
+msgid "the server's FFmpeg lacks a filter for it"
+msgstr "ينقص FFmpeg على الخادم مرشح لازم لذلك"
+
+msgctxt "web.271d21610382"
+msgid "the server could not write the table for it"
+msgstr "لم يتمكن الخادم من كتابة جدول التحويل"
+
+msgctxt "web.b879c308d4db"
+msgid "its color coding is not supported"
+msgstr "ترميز ألوانه غير مدعوم"
 
 msgctxt "web.b9143b195431"
 msgid "Audio read speed (+ faster), input"
@@ -21968,6 +22004,22 @@ msgstr "تعطيل HDR"
 msgctxt "studio.a87ca882b1be"
 msgid "HDR auto"
 msgstr "HDR تلقائي"
+
+msgctxt "studio.47e65213ef4d"
+msgid "HDR, converted"
+msgstr "HDR محوَّل"
+
+msgctxt "studio.89e7ce660d6e"
+msgid "HDR not converted: the server's FFmpeg lacks a filter"
+msgstr "HDR دون تحويل: ينقص FFmpeg على الخادم مرشح"
+
+msgctxt "studio.fff44ea57e2c"
+msgid "HDR not converted: the server could not write the table for it"
+msgstr "HDR دون تحويل: لم يتمكن الخادم من كتابة جدول التحويل"
+
+msgctxt "studio.6e95b76093b3"
+msgid "HDR not converted: its color coding is not supported"
+msgstr "HDR دون تحويل: ترميز ألوانه غير مدعوم"
 
 msgctxt "studio.3c3f6b3e010b"
 msgid "All overlays"

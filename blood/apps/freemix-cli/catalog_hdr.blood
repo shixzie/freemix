@@ -1,0 +1,15 @@
+namespace freemix_cli_main
+
+/// The sentences that `input_hdr.blood` puts under a list of inputs.
+priv fn cli_hdr_phrases() -> Vec<(str, str)> {
+    [
+        ("Input {id} is HDR; it is converted for this show.",
+            "La entrada {id} es HDR; se convierte para este programa."),
+        ("Input {id} is HDR and is shown without conversion, so it looks flat and pale: the server's FFmpeg lacks a filter for it.",
+            "La entrada {id} es HDR y se muestra sin convertir, por lo que se ve plana y pálida: al FFmpeg del servidor le falta un filtro para ello."),
+        ("Input {id} is HDR and is shown without conversion, so it looks flat and pale: the server could not write the table for it.",
+            "La entrada {id} es HDR y se muestra sin convertir, por lo que se ve plana y pálida: el servidor no pudo escribir la tabla para ello."),
+        ("Input {id} is HDR and is shown without conversion, so it looks flat and pale: its color coding is not supported.",
+            "La entrada {id} es HDR y se muestra sin convertir, por lo que se ve plana y pálida: su codificación de color no es compatible."),
+    ]
+}

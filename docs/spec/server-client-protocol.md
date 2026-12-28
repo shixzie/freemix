@@ -5656,6 +5656,15 @@ implementation). Each part adds its sentence here when it lands.
   the start of one tick to the start of the next in the last 60 seconds,
   whatever the show thread did in between.
 - 2.200 is refused.
+- An input that brings PQ or HLG pictures into a show that works in 8 bits
+  carries `hdr` in its `lifecycle`: `hdr_mapped` (converted for the show) or
+  `hdr_unmapped` (shown without conversion). Beside the second stands
+  `hdr_reason`: `filter_missing`, `table_failed` or `coding_unsupported`.
+  `InputAvailability.hdr` lists these inputs, each once, as `{ input, hdr }`
+  with `Mapped`, `FilterMissing`, `TableFailed` or `CodingUnsupported`. An input
+  that is closed, offline or not HDR has none of this, and neither has any
+  input of a linear show. No other words are taken, and no command carries
+  them.
 - An operator says how an opaque web page is drawn (IN-013): the browser order
   `display` takes `auto`, `own` or `capture`, and the page's row tells with
   `display`, `display_reason` and `display_pin` how its pictures come now, why,
