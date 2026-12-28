@@ -5623,7 +5623,7 @@ implementation). Each part adds its sentence here when it lands.
   (`sound_stopped`) reports a stage of the sound path that hands nothing on;
   the daemon's media status names the stage in `sound_stopped`. The alert's
   `value_milli` is 1000 for such a stage, and 2000 if the show's own frame rate
-  is the cause: below 12 a second the mixer can make no sound.
+  is the cause: below 11.72 pictures a second the mixer can make no sound.
 - `StatisticsPage.picture` says whether the show is drawn in time: by how much
   the slowest frame in a hundred is over, the scene that costs most, and the
   smallest thing to take out. The time over is measured; what one part takes of

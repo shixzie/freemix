@@ -144,7 +144,7 @@ dist/freemix-cli fade studio.freemix 30
 dist/freemix-cli status studio.freemix --json
 dist/freemix-cli render studio.freemix program.ppm --width 640 --height 360
 # Another canvas and frame rate. A show runs at 12 to 240 pictures a second. A project file may hold 1 to 240;
-# below 12 the show has no sound and does not start with --native-media, and `new` refuses such a rate.
+# below 12 it does not start with --native-media, at 11 or less it has no sound, and `new` refuses such a rate.
 dist/freemix-cli new portrait.freemix --video 1080x1920@60000/1001
 # Choose P6 PPM (691,215 bytes at 640x360), PNG or WebP by file extension.
 
