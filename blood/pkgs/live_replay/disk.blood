@@ -117,26 +117,36 @@ priv fn unsaved_answer(mut w: Worker, done: ReplayDone, detail: str) -> ReplayAn
     .Failed(.Refused { code: "store_failed", detail: detail.clone() })
 }
 
+/// The cameras that a clip needs, for its pictures and for the sound that the reel gives it.
+priv fn used_cameras(w: Worker, timeline: freemix.replay.ReelTimeline, clip: freemix.replay.ReelClipSpec) -> Vec<freemix.replay.CameraId> {
+    let used: Vec<freemix.replay.CameraId> = [clip.angle]
+    if clip.program_audio && timeline.sound is .Some(.Input { input }) {
+        if freemix.replay.EventDatabase.event(w.store.state.events, clip.event_id) is .Some(e) {
+            if e.camera_of(input) is .Some(sound) { used.push(sound) }
+        }
+    }
+    used
+}
+
+/// Those of them, over a whole reel, whose disk failed or is gone.
+priv fn unsafe_reel_cameras(w: Worker, id: freemix.replay.ReelId) -> Vec<freemix.replay.CameraId> needs { std.sys.Fs } {
+    let cameras: Vec<freemix.replay.CameraId> = []
+    for reel in w.store.state.reels {
+        if reel.id != id { continue }
+        for clip in reel.timeline.clips {
+            let bad = w.store.unsafe_angles(clip.event_id)
+            for camera in used_cameras(w, reel.timeline, clip) { if !cameras.contains(camera) && bad.contains(camera) { cameras.push(camera) } }
+        }
+    }
+    cameras
+}
+
 /// What a finished change needs on a camera's disk that failed or is gone. It is done, and not safe.
 priv fn risk_text(w: Worker, done: ReplayDone) -> Option<str> needs { std.sys.Fs } {
     let cameras: Vec<freemix.replay.CameraId> = []
     match done {
         .Event(id) => { cameras = w.store.unsafe_angles(id) }
-        .Reel(id) => {
-            for reel in w.store.state.reels {
-                if reel.id != id { continue }
-                for clip in reel.timeline.clips {
-                    let used: Vec<freemix.replay.CameraId> = [clip.angle]
-                    if clip.program_audio && reel.timeline.sound is .Some(.Input { input }) {
-                        if freemix.replay.EventDatabase.event(w.store.state.events, clip.event_id) is .Some(e) {
-                            if e.camera_of(input) is .Some(sound) { used.push(sound) }
-                        }
-                    }
-                    let bad = w.store.unsafe_angles(clip.event_id)
-                    for camera in used { if !cameras.contains(camera) && bad.contains(camera) { cameras.push(camera) } }
-                }
-            }
-        }
+        .Reel(id) => { cameras = unsafe_reel_cameras(w, id) }
         _ => (),
     }
     if cameras.is_empty() { return .None }
