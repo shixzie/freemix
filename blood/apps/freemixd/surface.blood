@@ -106,6 +106,8 @@ priv struct SurfaceState {
     polled_ms: Option<u64> = .None
     /// Since when the rest of a read that was full may have waited.
     since_ms: Option<u64> = .None
+    /// Rounds of full reads one after the other.
+    full: u64 = 0
     late: bool = false
     next_request: u64 = 0
 }
@@ -283,10 +285,15 @@ priv fn surface_unended_line(mix: u64) -> str {
     "freemixd: the T-bar of mix ${mix} cannot be ended although its fader lies at the end, and the picture may still be mixed; it is tried again once a second. Check the project's disk, or end it with `freemix-cli remote 127.0.0.1:PORT mix tbar-commit ${mix}` or `mix tbar-cancel ${mix}`"
 }
 
-/// Since when bytes may still wait after a round of reads that gave `heard`. A
-/// read ends at a whole message, so half of the most counts as full.
-priv fn surface_left(heard: u64, since_ms: u64) -> Option<u64> {
-    if heard * 2 >= freemix.automation.SURFACE_READ_BYTES { .Some(since_ms) } else { .None }
+/// After this many full rounds what is read is new, not left over.
+priv const SURFACE_FULL_ROUNDS: u64 = 32
+
+/// Keeps since when bytes may still wait after a round of reads that gave
+/// `heard`. A read ends at a whole message, so half of the most counts as full.
+/// Not for ever: a hand that rides without a pause would never be believed.
+priv fn surface_left(mut s: SurfaceState, heard: u64, since_ms: u64) {
+    s.full = if heard * 2 >= freemix.automation.SURFACE_READ_BYTES { s.full + 1 } else { 0 }
+    s.since_ms = if s.full > 0 && s.full <= SURFACE_FULL_ROUNDS { .Some(since_ms) } else { .None }
 }
 
 priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now_ms: u64)
@@ -329,7 +336,7 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
         parts.wheels.receive(i, current, bytes.view_of(), now_ms)
         surface_camera_edges(mut parts.cameras, i, current, bytes.view_of(), since_ms, now_ms)
     }
-    s.since_ms = surface_left(heard, since_ms)
+    surface_left(mut s, heard, since_ms)
     surface_camera_turn(mut parts.cameras, run, mut s.next_request, now_ms)
     s.report.cameras = parts.cameras.stats
     s.report.connected = connected

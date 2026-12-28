@@ -245,6 +245,35 @@ test "control surface: a ride becomes one mixer revision a frame and the motor f
     }
 }
 
+test "control surface: a hand that keeps every read full is believed after 32 of them" {
+    let config = su_config()?
+    let core = su_core()
+    provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { OscNet, SuAuthority(core) } {
+            provide { SurfaceBook.Off, ControlSurface.Live(config) } {
+                let _ = ControlSurface.open()?
+                su_turn(1)
+                su_turn(20)
+                // Somebody else pulls the master down, and its motor goes there.
+                assert su_admin(.Mixer { operation: .Master { change: .Gain { gain_millidb: -60_000 } } }, "other")
+                su_turn(21)
+                // A hand holds the fader inside that path, for 40 polls with 129 bytes each.
+                let place = freemix.automation.surface_gain(40 * 128, 16_383, -60_000, 12_000)
+                for frame in 22..62u64 {
+                    for _ in 0..43 { SuMidi.play([0xE1u8, 0, 40]) }
+                    su_turn(frame)
+                    // The first full read is at 22, and the 32nd keeps the time of 21 for one more.
+                    assert su_master().gain_millidb == (if frame <= 54 { -60_000 } else { place })
+                }
+                // It moves no more, and its last place holds.
+                for frame in 62..80u64 { su_turn(frame) }
+                assert su_master().gain_millidb == place
+                ControlSurface.close()
+            }
+        }
+    }
+}
+
 test "control surface: presses use the ordinary guards for role, revision and shortcut" {
     let config = su_config()?
     let core = su_core()
