@@ -288,8 +288,8 @@ Unless a section says otherwise: no question is asked before an action, the gate
   transition; `AllOff` tries every channel and then reports the first that was refused. On
   the web server's address one request waits about 100 ms: when the disk is slower, `AllOff`
   names the first channel without an answer "and those after it". They may still go off, so
-  look at the show before you repeat it. vMix's own listeners wait for the answers. On the
-  mixes 2 to 16 all of them cut.
+  look at the show before you repeat it. vMix's own listeners wait at most ten seconds and
+  then say "outcome unknown" without naming a channel. On the mixes 2 to 16 all of them cut.
 - **Controls:** take, update, off (with or without a transition), next; add, move and
   remove in the queue; transition and length; position; border; outputs.
 - **Shows:** wanted and confirmed state for each channel. Confirmed means the state of
