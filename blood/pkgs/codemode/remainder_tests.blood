@@ -1,0 +1,51 @@
+namespace freemix.codemode
+
+/// What a program sees of a number, all of its bits. Every NaN is one.
+priv fn seen_bits(x: f64) -> str { if x.is_nan() { "nan" } else { "${x.to_bits()}" } }
+
+test "codemode: a remainder has the same bits in a program as in the machine" {
+    let edges: Vec<f64> = [0.0, -0.0, 1.0, -1.0, 2.0, 3.0, -3.0, 0.1, -0.1, 5.5, -5.5, 360.0, 4294967296.0, 9007199254740991.0, 9007199254740992.0, 1e300, -1e300,
+        5e-324, -5e-324, 2.2250738585072014e-308, 1.7976931348623157e308, -1.7976931348623157e308, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NAN]
+    let given: Vec<str> = []
+    let want: Vec<str> = []
+    for x in edges {
+        given.push("${x.to_bits()}n")
+        // Two numbers, an object that becomes one, an assignment.
+        for y in edges { for _ in 0..3 { want.push(seen_bits(x % y)) } }
+        // A whole number in the program's text.
+        for y in [3.0, -7.0, 1000000.0] { want.push(seen_bits(x % y)) }
+    }
+    // Two numbers in the text, which the compiler works out.
+    for (x, y) in [(5.5, 2.25), (0.3, 0.1), (1e300, 3.0), (1.0, 0.0), (7.0, 3.0)] { want.push(seen_bits(x % y)) }
+    let code = """
+const view = new DataView(new ArrayBuffer(8));
+const number = (bits) => { view.setBigUint64(0, bits); return view.getFloat64(0) };
+const bits = (x) => { if (x !== x) return 'nan'; view.setFloat64(0, x); return String(view.getBigUint64(0)) };
+const all = [${std.text.join(given, ", ")}].map((b) => number(b));
+const out = [];
+for (const x of all) {
+    for (const y of all) {
+        let z = x;
+        z %= y;
+        out.push(bits(x % y), bits({ valueOf: () => x } % y), bits(z));
+    }
+    out.push(bits(x % 3), bits(x % -7), bits(x % 1000000));
+}
+out.push(bits(5.5 % 2.25), bits(0.3 % 0.1), bits(1e300 % 3), bits(1 % 0), bits(7 % 3));
+return out.join(' ');
+"""
+    provide { std.sys.Clock.Test } {
+        let (report, _) = drive(code, Limits {}, false)
+        assert report.fault is .None
+        let got = std.text.split(report.result[1..report.result.len() - 1], " ")
+        assert got.len() == want.len()
+        for i in 0..want.len() { assert got[i] == want[i] }
+    }
+}
+
+test "codemode: a whole number in another base keeps its digits" {
+    provide { std.sys.Clock.Test } {
+        let (report, _) = drive("return [(9007199254740991).toString(36), (1e21).toString(7), (2 ** 60).toString(3)].join(' ')", Limits {}, false)
+        assert report.fault is .None && report.result == "\"2gosa7pa2gv 5135235413265003022621156 21200101122222021102111220121112210001\""
+    }
+}

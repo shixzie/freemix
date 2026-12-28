@@ -1,0 +1,141 @@
+--- a/src/compiler.blood
++++ b/src/compiler.blood
+@@ -2419,7 +2419,7 @@
+     if op == TOK_MINUS { return .Some(x - y) }
+     if op == TOK_STAR { return .Some(x * y) }
+     if op == TOK_SLASH { return .Some(x / y) }
+-    if op == TOK_PERCENT { return .Some(x % y) }
++    if op == TOK_PERCENT { return .Some(val_rem_f64(x, y)) }
+     .None
+ }
+ 
+--- a/src/vm.blood
++++ b/src/vm.blood
+@@ -943,9 +943,9 @@
+ }
+ 
+ /// `a % b` as the number `a % b` names. When both are non-negative exact integers inside 2^53 - 1
+-/// the machine's integer remainder is that very number and needs no libm `fmod` call; every other
+-/// shape (a fraction, a huge magnitude, `-0`, a negative divisor, NaN or an infinity) keeps `fmod`,
+-/// which alone gets the sign and the edge cases right.
++/// the machine's integer remainder is that very number and needs no long division; every other
++/// shape (a fraction, a huge magnitude, `-0`, a negative divisor, NaN or an infinity) takes
++/// `val_rem_f64`, which gets the sign and the edge cases right.
+ @inline
+ priv fn vm_mod_f64(a: f64, b: f64) -> f64 {
+     if (a > 0.0f64 || (a == 0.0f64 && !val_is_neg_zero(a))) && b > 0.0f64 {
+@@ -965,7 +965,7 @@
+             }
+         }
+     }
+-    a % b
++    val_rem_f64(a, b)
+ }
+ 
+ /// The closure arena index the value `callee` names, or FRAME_NO_CLOSURE when it is not a live
+--- a/src/vm/ops.blood
++++ b/src/vm/ops.blood
+@@ -48,8 +48,8 @@
+ priv const OPS_IC_EMPTY: u32 = 0xFFFF_FFFFu32
+ 
+ /// The largest magnitude an f64 holds as an exact integer, 2^53 - 1. A modulo whose operands both
+-/// stay inside it takes the integer remainder, which is the same number fmod returns but without
+-/// the libm call.
++/// stay inside it takes the integer remainder, which is the same number `val_rem_f64` returns but
++/// without its long division.
+ priv const OPS_MOD_EXACT_MAX: f64 = 9007199254740991.0f64
+ 
+ // -- value description --------------------------------------------------------------------
+@@ -1318,9 +1318,9 @@
+     if op == OP_DIV { return .Some(val_num(fx / fy)) }
+     if op == OP_MOD {
+         // Both operands non-negative, positive and exact integers inside 2^53 - 1: the machine's
+-        // integer remainder is the very number fmod computes, and `a % b` with `a >= 0` is never
++        // integer remainder is the very number, and `a % b` with `a >= 0` is never
+         // -0.0. Every other shape (a fraction, a huge magnitude, -0.0, a negative divisor, NaN or
+-        // an infinity) keeps fmod, which alone gets the sign and the edge cases right.
++        // an infinity) takes val_rem_f64, which gets the sign and the edge cases right.
+         if fx >= 0.0 && fy > 0.0 && fx <= OPS_MOD_EXACT_MAX && fy <= OPS_MOD_EXACT_MAX && !val_is_neg_zero(fx) {
+             let ia: u64 = fx.to_u64()
+             let ib: u64 = fy.to_u64()
+@@ -1328,7 +1328,7 @@
+                 return .Some(val_num((ia % ib).to_f64()))
+             }
+         }
+-        return .Some(val_num(fx % fy))
++        return .Some(val_num(val_rem_f64(fx, fy)))
+     }
+     .Some(val_num(ops_js_pow(fx, fy)))
+ }
+--- a/src/vm/value.blood
++++ b/src/vm/value.blood
+@@ -59,6 +59,26 @@
+ @inline
+ priv fn val_num(x: f64) -> Slot {
+     if std.f64.is_nan(x) { SLOT_NAN } else { Slot { raw: x.to_bits() } }
++}
++
++/// `x % y` for every two numbers: exact, with the sign of `x`. In Blood alone, because the compiler takes
++/// `%` on floats from the C library, and the `fmod` of glibc 2.38 keeps a program from starting on every
++/// older system. At most about 4200 rounds, for the largest number and the smallest.
++priv fn val_rem_f64(x: f64, y: f64) -> f64 {
++    let a: f64 = x.abs()
++    let b: f64 = y.abs()
++    if std.f64.is_nan(x) || std.f64.is_nan(y) || a == std.f64.INFINITY || b == 0.0 { return std.f64.NAN }
++    if a < b { return x }
++    // Long division by powers of two. Each difference is exact, because its two numbers are never
++    // more than a factor of two apart.
++    let step: f64 = b
++    while a - step >= step { step = step * 2.0 }
++    loop {
++        if a >= step { a = a - step }
++        if step == b { break }
++        step = step * 0.5
++    }
++    std.f64.copysign(a, x)
+ }
+ 
+ /// An i32 as a JS number slot (numbers are doubles, never small integers).
+@@ -519,7 +539,7 @@
+     let fin: f64 = ip
+     let going: bool = true
+     while going && fin >= 1.0 && int_digits.len() < 1200u64 {
+-        let rem: f64 = fin % rf
++        let rem: f64 = val_rem_f64(fin, rf)
+         int_digits.push(rem.to_u8())
+         let next: f64 = (fin - rem) / rf
+         if next >= fin { going = false } else { fin = next }
+--- a/src/vm_tests.blood
++++ b/src/vm_tests.blood
+@@ -498,6 +498,31 @@
+     }
+ }
+ 
++test "vm: the remainder of two numbers is the one of the machine, bit for bit" {
++    let edges: Vec<f64> = [0.0, -0.0, 1.0, -1.0, 3.0, -3.0, 0.1, 5.5, -5.5, 360.0, 9007199254740991.0, 1e300, 5e-324, -5e-324, 2.2250738585072014e-308,
++        1.7976931348623157e308, -1.7976931348623157e308, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NAN]
++    for x in edges { for y in edges {
++        let got: f64 = val_rem_f64(x, y)
++        let ought: f64 = x % y
++        assert got.to_bits() == ought.to_bits() || (std.f64.is_nan(got) && std.f64.is_nan(ought))
++    } }
++    let seed: u64 = 0x9E3779B97F4A7C15u64
++    for _ in 0..20_000 {
++        let pair: Vec<u64> = []
++        for _ in 0..2 {
++            seed = seed ^ (seed << 13)
++            seed = seed ^ (seed >> 7)
++            seed = seed ^ (seed << 17)
++            pair.push(seed)
++        }
++        let x: f64 = std.f64.from_bits(pair[0])
++        let y: f64 = std.f64.from_bits(pair[1])
++        let got: f64 = val_rem_f64(x, y)
++        let ought: f64 = x % y
++        assert got.to_bits() == ought.to_bits() || (std.f64.is_nan(got) && std.f64.is_nan(ought))
++    }
++}
++
+ test "vm: max_steps stops an infinite loop with StepExceeded" {
+     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+         let kind: u8 = tvm_kind("""

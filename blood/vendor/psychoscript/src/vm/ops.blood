@@ -48,8 +48,8 @@ priv const OPS_KIND_NONE: u8 = 255u8
 priv const OPS_IC_EMPTY: u32 = 0xFFFF_FFFFu32
 
 /// The largest magnitude an f64 holds as an exact integer, 2^53 - 1. A modulo whose operands both
-/// stay inside it takes the integer remainder, which is the same number fmod returns but without
-/// the libm call.
+/// stay inside it takes the integer remainder, which is the same number `val_rem_f64` returns but
+/// without its long division.
 priv const OPS_MOD_EXACT_MAX: f64 = 9007199254740991.0f64
 
 // -- value description --------------------------------------------------------------------
@@ -1318,9 +1318,9 @@ priv fn ops_arith(mut vm: Vm, a: Slot, b: Slot, op: u8) -> Option<Slot> needs { 
     if op == OP_DIV { return .Some(val_num(fx / fy)) }
     if op == OP_MOD {
         // Both operands non-negative, positive and exact integers inside 2^53 - 1: the machine's
-        // integer remainder is the very number fmod computes, and `a % b` with `a >= 0` is never
+        // integer remainder is the very number, and `a % b` with `a >= 0` is never
         // -0.0. Every other shape (a fraction, a huge magnitude, -0.0, a negative divisor, NaN or
-        // an infinity) keeps fmod, which alone gets the sign and the edge cases right.
+        // an infinity) takes val_rem_f64, which gets the sign and the edge cases right.
         if fx >= 0.0 && fy > 0.0 && fx <= OPS_MOD_EXACT_MAX && fy <= OPS_MOD_EXACT_MAX && !val_is_neg_zero(fx) {
             let ia: u64 = fx.to_u64()
             let ib: u64 = fy.to_u64()
@@ -1328,7 +1328,7 @@ priv fn ops_arith(mut vm: Vm, a: Slot, b: Slot, op: u8) -> Option<Slot> needs { 
                 return .Some(val_num((ia % ib).to_f64()))
             }
         }
-        return .Some(val_num(fx % fy))
+        return .Some(val_num(val_rem_f64(fx, fy)))
     }
     .Some(val_num(ops_js_pow(fx, fy)))
 }

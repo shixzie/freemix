@@ -2419,7 +2419,7 @@ priv fn comp_fold_num(a: AstArena, l: u32, r: u32, op: u8) -> Option<f64> {
     if op == TOK_MINUS { return .Some(x - y) }
     if op == TOK_STAR { return .Some(x * y) }
     if op == TOK_SLASH { return .Some(x / y) }
-    if op == TOK_PERCENT { return .Some(x % y) }
+    if op == TOK_PERCENT { return .Some(val_rem_f64(x, y)) }
     .None
 }
 

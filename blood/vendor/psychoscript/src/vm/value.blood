@@ -61,6 +61,26 @@ priv fn val_num(x: f64) -> Slot {
     if std.f64.is_nan(x) { SLOT_NAN } else { Slot { raw: x.to_bits() } }
 }
 
+/// `x % y` for every two numbers: exact, with the sign of `x`. In Blood alone, because the compiler takes
+/// `%` on floats from the C library, and the `fmod` of glibc 2.38 keeps a program from starting on every
+/// older system. At most about 4200 rounds, for the largest number and the smallest.
+priv fn val_rem_f64(x: f64, y: f64) -> f64 {
+    let a: f64 = x.abs()
+    let b: f64 = y.abs()
+    if std.f64.is_nan(x) || std.f64.is_nan(y) || a == std.f64.INFINITY || b == 0.0 { return std.f64.NAN }
+    if a < b { return x }
+    // Long division by powers of two. Each difference is exact, because its two numbers are never
+    // more than a factor of two apart.
+    let step: f64 = b
+    while a - step >= step { step = step * 2.0 }
+    loop {
+        if a >= step { a = a - step }
+        if step == b { break }
+        step = step * 0.5
+    }
+    std.f64.copysign(a, x)
+}
+
 /// An i32 as a JS number slot (numbers are doubles, never small integers).
 @inline
 priv fn val_int(x: i32) -> Slot { val_num(x.to_f64()) }
@@ -519,7 +539,7 @@ priv fn val_f64_to_radix(x: f64, radix: u32) -> str {
     let fin: f64 = ip
     let going: bool = true
     while going && fin >= 1.0 && int_digits.len() < 1200u64 {
-        let rem: f64 = fin % rf
+        let rem: f64 = val_rem_f64(fin, rf)
         int_digits.push(rem.to_u8())
         let next: f64 = (fin - rem) / rf
         if next >= fin { going = false } else { fin = next }
