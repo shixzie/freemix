@@ -8,7 +8,7 @@ priv const PTZ_UVC_OPTION: str = "--ptz-uvc"
 priv const UVC_PREFIX: str = "/dev/video"
 /// Same range as the Linux UVC capture adapter.
 priv const UVC_NODES: u64 = 64
-pub const PTZ_HELP: str = "  --ptz ID=IPV4:PORT[,presets=N] let operators move the VISCA-over-IP camera behind this input\n                                (usually port 52381; repeat up to 8; N allows recalling slots 0 to N-1,\n                                default none). The camera is stopped when the daemon starts and ends.\n  --ptz-uvc ID=/dev/videoN       USB camera on Linux with absolute pan and tilt. The position\n                                shown is the commanded one. Requires --allow-capture ID\n                                and matching v4l2:BUS#CARD or device bridge BUS/0.\n                                N is 0 to 63. No automatic reconnect.\n"
+pub const PTZ_HELP: str = "  --ptz ID=IPV4:PORT[,presets=N] let operators move the VISCA-over-IP camera behind this input\n                                (usually port 52381; repeat up to 8; N allows recalling slots 0 to N-1,\n                                default none). The camera is stopped when the daemon starts and ends.\n  --ptz-uvc ID=/dev/videoN       USB camera on Linux with absolute pan and tilt. The position\n                                shown is the commanded one. Requires --allow-capture ID\n                                and matching v4l2:BUS#CARD or device bridge BUS/0.\n                                N is 0 to 63. No automatic reconnect. Cameras behind a USB\n                                controller whose kernel name has an underscore, such as\n                                ChipIdea ci_hdrc on NXP i.MX boards, are refused.\n"
 /// Slots 0 to 254.
 pub const PTZ_MAX_PRESETS: u64 = 255
 
