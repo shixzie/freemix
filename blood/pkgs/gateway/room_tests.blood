@@ -309,9 +309,14 @@ test "web room: a press that is worked out from the show is not made while comma
             let .Some(before) = rm_state(server, jar) else { assert false; return }
             for (n, form) in [(1u64, "op=preview&input=${before.view.inputs[3].id}"), (2, "op=overlay-on&slot=2&input=3"), (3, "op=share&target=strip-2&on=1")] {
                 let (status, held) = rm_do(server, jar, key, n, form)
-                assert status == 200 && !held.ok && held.wait && held.why.is_empty() && held.state is .None && held.after == "1.0.0"
+                assert status == 200 && !held.ok && held.wait && held.why.is_empty() && held.state is .None
                 // The page has asked for long enough.
-                let (told, late) = rm_do(server, jar, key, n, "${form}&after=${held.after}&waited=10000")
+                for _ in 0..4 {
+                    std.sys.Clock.sleep(std.time.millis(ROOM_WAIT_MS.to_i64() / 5))
+                    assert rm_do(server, jar, key, n, "${form}&held=1").1.wait
+                }
+                std.sys.Clock.sleep(std.time.millis(ROOM_WAIT_MS.to_i64() / 5))
+                let (told, late) = rm_do(server, jar, key, n, "${form}&held=1")
                 assert told == 200 && !late.ok && !late.wait && late.why.starts_with("The show did not confirm this. Look before you repeat it.|")
             }
             assert MixerProbe.sent().is_empty() && MixerProbe.revision() == before.view.revision

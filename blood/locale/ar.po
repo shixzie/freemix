@@ -4289,6 +4289,14 @@ msgctxt "web.1b2f550d8464"
 msgid "Press again to confirm:"
 msgstr "اضغط مرة أخرى للتأكيد:"
 
+msgctxt "web.30ad7660eceb"
+msgid "Waiting for the project disk:"
+msgstr "بانتظار قرص المشروع:"
+
+msgctxt "web.69a464e87df4"
+msgid "An earlier press still waits for the project disk. This one was not sent."
+msgstr "ما زالت ضغطة سابقة تنتظر قرص المشروع. لم تُرسل هذه الضغطة."
+
 msgctxt "web.39a75cc4d7e2"
 msgid "No answer. Look at the show before you repeat it."
 msgstr "لا يوجد رد. انظر إلى العرض قبل أن تكرر."
