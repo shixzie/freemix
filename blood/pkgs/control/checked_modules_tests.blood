@@ -1,15 +1,22 @@
 namespace freemix.control
 
-priv service CheckedReadCount { fn seen() -> u64 }
+priv service CheckedReadCount {
+    fn next() -> u64
+    fn seen() -> u64
+}
 
-/// Counts the reads of assets. The disk fails the first `fails` of them.
-priv layer CheckedReads(fails: u64): freemix.persistence.ProjectPersistence, CheckedReadCount needs { freemix.persistence.ProjectPersistence } {
-    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+priv layer CountedReads: CheckedReadCount {
+    let reads: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn next() -> u64 { reads.with { mut n => n += 1; n } }
+    fn seen() -> u64 { reads.with { n => n } }
+}
+
+/// The disk fails the first `fails` reads of an asset.
+priv layer CheckedReads(fails: u64): freemix.persistence.ProjectPersistence needs { freemix.persistence.ProjectPersistence, CheckedReadCount } {
     fn load_asset(root: str, hash: str) -> Vec<u8> fails { freemix.persistence.PersistenceError } {
-        if count.fetch_add(1, .Relaxed) < fails { fail freemix.persistence.PersistenceError.Io { path: hash.clone(), detail: "too many open files" } }
+        if CheckedReadCount.next() <= fails { fail freemix.persistence.PersistenceError.Io { path: hash.clone(), detail: "too many open files" } }
         freemix.persistence.ProjectPersistence.load_asset(root, hash)?
     }
-    fn seen() -> u64 { count.load(.Relaxed) }
     ..
 }
 
@@ -52,20 +59,20 @@ test "checked modules: a disk that fails is asked again for a module that was ch
         let none: Vec<str> = []
         let own: Vec<str> = [digest.clone()]
         // The first read would fail and the second would not. Neither takes place, and the row speaks of no disk.
-        provide { CheckedReads(1) } {
+        provide { CountedReads } { provide { CheckedReads(1) } {
             let open = recover_control_core(sw_config().with_checked_modules(.Some(none)), SW_ROOT)?
             for second in 1..=100u64 {
                 assert sw_issue(mut open, 1)? == "script_module_missing" && unread_module(open, source).is_empty()
                 let _ = tick_control_in_place(mut open, second, second * 1_000)
             }
             assert CheckedReadCount.seen() == 0 && open.script_modules.index(digest).is_none()
-        }
-        provide { CheckedReads(1) } {
+        } }
+        provide { CountedReads } { provide { CheckedReads(1) } {
             let open = recover_control_core(sw_config().with_checked_modules(.Some(own)), SW_ROOT)?
             assert sw_issue(mut open, 1)? == "script_module_unread" && CheckedReadCount.seen() == 1
             let _ = tick_control_in_place(mut open, 1, 2_000)
             assert sw_issue(mut open, 1)? == "" && CheckedReadCount.seen() == 2
             assert open.script_modules.index(digest).is_some()
-        }
+        } }
     }
 }
