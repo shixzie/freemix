@@ -579,10 +579,12 @@ priv fn vmix_replay_recording(mut job: VmixJob, mut presets: VmixPresets, want: 
 
 priv const VMIX_REEL: str = "vMix export"
 
+/// After every reel of the show, also those that the status had no room for:
+/// an ID in use would replace that reel.
 priv fn vmix_free_reel(reels: freemix.protocol.ReelStatusMessage) -> u64 {
-    let reel: u64 = 1
-    for row in reels.reels { reel = std.num.max(reel, row.id + 1) }
-    reel
+    let last: u64 = if reels.library is .Some(part) { part.newest } else { 0 }
+    for row in reels.reels { last = std.num.max(last, row.id) }
+    last.saturating_add(1)
 }
 
 /// Exports are made from reels, so the newest event becomes the only clip of a

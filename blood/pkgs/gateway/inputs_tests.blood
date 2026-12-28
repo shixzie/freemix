@@ -40,3 +40,60 @@ test "web inputs: graphics adds, replaces and closes; undo takes it back; an ope
         }
     }
 }
+
+/// The page's own form, at the revision of the show.
+priv fn add_bars(server: http.TestServer, jar: str, key: str, name: str) -> u16 needs { http.Exchange, freemix.ingress.Authority } fails { freemix.ingress.AuthorityError } {
+    act(server, jar, key, "revision=${freemix.ingress.Authority.snapshot()?.revision}&op=input-add&source=bars&name=${name}").status
+}
+
+/// What another program does meanwhile, for example Studio.
+priv fn at_desk(operation: freemix.protocol.InputCommand, id: str) -> str needs { freemix.ingress.Authority } {
+    let caller = freemix.ingress.CallerContext { role: .Graphics, principal_id: 31, session_id: 32 }
+    match (try freemix.api.submit_api_command(caller, .Inputs { operation: operation.clone() }, id, .None)) { .Ok(_) => "done", .Err(e) => e.message() }
+}
+
+test "web inputs: after an undone add and after the last input is removed, the next one gets a number never used" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
+        provide { Browser } {
+            provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                let editor = extract(authenticate(server, "editor"), COOKIE)
+                let key = csrf_value(server.call(get("/inputs", editor)))
+                let count = freemix.ingress.Authority.snapshot()?.inputs.len()
+                assert add_bars(server, editor, key, "First")? == 303
+                let first = freemix.ingress.Authority.snapshot()?
+                let used = first.inputs[count].input
+                assert act(server, editor, key, "revision=${first.revision}&op=undo").status == 303
+                assert freemix.ingress.Authority.snapshot()?.inputs.len() == count
+                // The show itself refuses the number, whoever asks for it.
+                assert at_desk(.Create { input: used, name: "Again", source: .ProgramFeed }, "again").contains("its number is not used again")
+                assert add_bars(server, editor, key, "Second")? == 303
+                let second = freemix.ingress.Authority.snapshot()?
+                assert second.inputs.len() == count + 1 && second.inputs[count].name == "Second" && second.inputs[count].input.value == used.value + 1
+
+                // The last one is removed for good.
+                assert at_desk(.Remove { inputs: [second.inputs[count].input] }, "gone") == "done"
+                assert add_bars(server, editor, key, "Third")? == 303
+                let third = freemix.ingress.Authority.snapshot()?
+                assert third.inputs.len() == count + 1 && third.inputs[count].name == "Third" && third.inputs[count].input.value == used.value + 2
+            }
+        }
+    }
+}
+
+test "web inputs: a new number follows the highest ever used, also from a server that does not name it" {
+    provide { std.sys.MemFs, freemix.control.ControlMemoryRig } {
+        let state = freemix.api.api_status_view(freemix.ingress.Authority.snapshot()?)
+        let highest: u64 = 0
+        for item in state.inputs { highest = std.num.max(highest, item.id) }
+        assert highest > 0 && state.top_input == highest
+        for (top, next) in [(0u64, highest + 1), (highest, highest + 1), (900u64, 901u64)] {
+            state.top_input = top
+            let .Inputs { operation: .Create { input, .. } } = input_command("op=input-add&source=black&name=New", state)? else { assert false; return }
+            assert input.value == next
+        }
+        state.top_input = std.u64.MAX
+        assert (try input_command("op=input-add&source=black&name=New", state)) is .Err(.Unavailable { .. })
+    }
+}

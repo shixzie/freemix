@@ -153,3 +153,14 @@ test "vMix replay: an event that was just changed is read as changed until the s
     presets.look_ahead(mut gone, 101)
     assert gone == [other] && presets.replay_ahead.is_empty()
 }
+
+test "vMix replay export: its new reel never replaces one that the status had no room for" {
+    let reel = freemix.protocol.ReelStatus { id: 4, spec: freemix.protocol.ReelSpec { id: 4, name: "Goals", clips: [], music: .None }, total_frames: .None, error: .None }
+    let status = freemix.protocol.ReelStatusMessage { server: freemix.protocol.ServerIdentity { engine_id: "e", project_id: "p", state_epoch: 1, log_id: "l" },
+        sequence: 1, request_id: .None, reels: [], exports: [] }
+    assert vmix_free_reel(status) == 1
+    status.reels = [reel]
+    assert vmix_free_reel(status) == 5
+    status.library = .Some(freemix.protocol.ReelLibraryPart { reels: 12, newest: 30 })
+    assert vmix_free_reel(status) == 31
+}

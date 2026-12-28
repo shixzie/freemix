@@ -58,6 +58,15 @@ priv fn input_source_of(form: str) -> Option<freemix.protocol.WireInputSource> {
     }
 }
 
+/// The number after the highest one ever used: the show refuses that of an
+/// input which was removed, or whose creation was undone.
+priv fn free_input(state: freemix.api.ApiStatusView) -> freemix.protocol.WireInputId fails { freemix.api.ApiError } {
+    let last = state.top_input
+    for item in state.inputs { last = std.num.max(last, item.id) }
+    if last == std.u64.MAX { fail freemix.api.ApiError.Unavailable { detail: "no input identifier is free" } }
+    freemix.protocol.WireInputId { value: last + 1 }
+}
+
 /// The commands of this file; the page's revision goes with each.
 priv fn input_command(form: str, state: freemix.api.ApiStatusView) -> freemix.protocol.CommandPayload fails { freemix.api.ApiError } {
     let op = field(form, "op")
@@ -65,9 +74,7 @@ priv fn input_command(form: str, state: freemix.api.ApiStatusView) -> freemix.pr
         let .Some(source) = input_source_of(form) else { fail bad_form() }
         let name = std.text.trim(field(form, "name")).clone()
         if name.is_empty() || name.len() > 128 { fail bad_form() }
-        let next: u64 = 1
-        for item in state.inputs { if item.id >= next { next = item.id + 1 } }
-        return .Inputs { operation: .Create { input: freemix.api.require_input_id(next)?, name, source } }
+        return .Inputs { operation: .Create { input: free_input(state)?, name, source } }
     }
     let input = freemix.api.require_input_id(number(form, "input")?)?
     let operation: freemix.protocol.InputCommand = match op {

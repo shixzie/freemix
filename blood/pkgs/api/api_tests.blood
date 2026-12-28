@@ -309,6 +309,21 @@ test "ControlApi typed Client round-trips status inputs overlays and whoami" {
     }
 }
 
+test "api status: the highest input number ever used stands last in the exact text and may be absent" {
+    let snapshot = api_snapshot(7)
+    let first = std.json.encode(api_status_view(snapshot))
+    assert first.ends_with(",\"top_input\":0}")
+    snapshot.top_input = 41
+    let text = std.json.encode(api_status_view(snapshot))
+    // Everything before it is as it was.
+    assert text == first.replace(",\"top_input\":0}", ",\"top_input\":41}") && text.starts_with("{\"revision\":7,\"frame\":")
+    assert std.json.decode<ApiStatusView>(text)?.top_input == 41
+    // The status of an older server.
+    let old = std.json.decode<ApiStatusView>(text.replace(",\"top_input\":41", ""))?
+    assert old.top_input == 0 && old.inputs.len() == 3
+    for bad in ["-1", "\"41\"", "null"] { assert (try std.json.decode<ApiStatusView>(text.replace("\"top_input\":41", "\"top_input\":${bad}"))).is_err() }
+}
+
 test "ControlApi auth failures return 401" {
     let caller = test_caller()
     provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", caller) } {
