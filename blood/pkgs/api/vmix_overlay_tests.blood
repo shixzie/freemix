@@ -127,7 +127,7 @@ test "vmix overlay: a channel that refuses does not keep AllOff from the next, a
     provide { std.sys.Random.Live, MovedAuthority(0, 2), ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
         let answer = http.call(http.Method.Get, "/api?Function=OverlayInputAllOff", "Authorization: Bearer test-token")
         assert VotDesk.sent().contains(vot_cut(5)) && VotDesk.sent()[VotDesk.sent().len() - 1] == vot_cut(5)
-        assert response_body(answer) != "OK" && response_body(answer).contains("refused")
+        assert response_body(answer) != "OK" && response_body(answer).contains("stuck: overlay 2: refused")
     }
 }
 

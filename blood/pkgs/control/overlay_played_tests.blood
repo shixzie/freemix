@@ -82,6 +82,8 @@ test "mapping: a title on a channel that cuts plays in with SetOverlay, plays ou
     let on = opt_set(show, .Some(2))
     assert opt_channel(on).active && opt_channel(on).automatic.is_none() && on.titles[0].on_air_channel == .Some(2)
     assert on.titles[0].runtime.playback.state == .In
+    for frame in 1..=20 { on = freemix.engine.tick_frame(on, freemix.engine.EngineRuntime.new(), frame, frame * 40).show.clone() }
+    assert on.titles[0].runtime.playback.state == .OnAir
     let off = opt_set(on, .None)
     assert opt_goes(off, false, 8) && opt_channel(off).active && off.titles[0].on_air_channel.is_none()
     assert overlay_statuses_from_show(off)[1].leaving == .Some(true)

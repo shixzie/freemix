@@ -25,7 +25,8 @@ pub const MAX_SPEED_PERMILLE: u64 = 8_000
 /// * `OnAir`/`In` + off_air -> `Out` (or `OffAir` when the outro is
 ///   zero-length).
 /// * `Out` finishes -> `OffAir`; in `Loop` mode it restarts `In` instead.
-/// * Re-taking while `Out` restarts `In` from the first frame.
+/// * Re-taking while `Out` restarts `In` from the first frame. `take_back`, for a title that is still seen, runs `Out`
+///   backwards instead, and off_air during `In` runs that backwards.
 @derive(Copy, Eq, Show, std.Json)
 pub struct TitlePlayback {
     pub state: RuntimeState
@@ -36,6 +37,8 @@ pub struct TitlePlayback {
     pub out_duration_ms: u64
     pub phase_elapsed_ms: u64
     pub scene_time_ms: u64
+    /// `In` plays the way out backwards, or `Out` the way in: `phase_elapsed_ms` counts down to zero.
+    pub turned: bool = false
 }
 
 pub fn TitlePlayback.new(in_duration_ms: u64, out_duration_ms: u64) -> TitlePlayback {
@@ -62,8 +65,8 @@ pub fn TitlePlayback.out_duration_ms(p: TitlePlayback) -> u64 { p.out_duration_m
 
 pub fn TitlePlayback.animation_phase(p: TitlePlayback) -> AnimationPhase {
     match p.state {
-        .In => .In
-        .Out => .Out
+        .In => if p.turned { .Out } else { .In }
+        .Out => if p.turned { .In } else { .Out }
         _ => .Hold
     }
 }
@@ -82,6 +85,7 @@ pub fn TitlePlayback.set_durations(mut p: TitlePlayback, in_duration_ms: u64, ou
 }
 
 fn enter_in(mut p: TitlePlayback) {
+    p.turned = false
     p.phase_elapsed_ms = 0
     p.scene_time_ms = 0
     if p.in_duration_ms > 0 {
@@ -99,6 +103,19 @@ pub fn TitlePlayback.take_air(mut p: TitlePlayback) {
     match p.state {
         .Loaded | .Idle | .OffAir | .Out | .In | .OnAir => enter_in(mut p)
     }
+}
+
+/// Takes a title back that is going off and is still seen: it goes back the way it came, from the pose it has. No more
+/// than `longest_ms` of that way are left to go. In any other state it is `take_air`.
+pub fn TitlePlayback.take_back(mut p: TitlePlayback, longest_ms: u64) {
+    if p.state != .Out {
+        p.take_air()
+        return
+    }
+    p.state = .In
+    p.turned = !p.turned
+    p.phase_elapsed_ms = std.num.min(p.phase_elapsed_ms, longest_ms)
+    p.playing = true
 }
 
 /// Alias for `take_air`, the usual transport command.
@@ -119,22 +136,24 @@ pub fn TitlePlayback.pause(mut p: TitlePlayback) {
 /// Returns to the idle state without playing an outro.
 pub fn TitlePlayback.idle(mut p: TitlePlayback) {
     p.state = .Idle
+    p.turned = false
     p.playing = false
     p.phase_elapsed_ms = 0
     p.scene_time_ms = 0
 }
 
 /// Takes the title off air: starts `Out`, or becomes `OffAir` when the outro
-/// is zero length.
+/// is zero length. One that is still coming in goes back from the pose it has.
 pub fn TitlePlayback.off_air(mut p: TitlePlayback) {
     match p.state {
         .In | .OnAir => {
             if p.out_duration_ms > 0 {
+                if p.state == .In { p.turned = !p.turned } else { p.phase_elapsed_ms = 0 }
                 p.state = .Out
-                p.phase_elapsed_ms = 0
                 p.playing = true
             } else {
                 p.state = .OffAir
+                p.turned = false
                 p.playing = false
                 p.phase_elapsed_ms = 0
             }
@@ -147,6 +166,7 @@ pub fn TitlePlayback.off_air(mut p: TitlePlayback) {
 pub fn TitlePlayback.seek(mut p: TitlePlayback, time_ms: u64) {
     p.phase_elapsed_ms = time_ms
     p.scene_time_ms = time_ms
+    p.turned = false
     match p.state {
         .In => {
             if p.in_duration_ms == 0 || time_ms >= p.in_duration_ms {
@@ -171,22 +191,29 @@ pub fn TitlePlayback.advance(mut p: TitlePlayback, delta_ms: u64) -> u64 {
     let effective = delta_ms.saturating_mul(p.speed_permille) / 1000
     if effective == 0 { return 0 }
     p.scene_time_ms = p.scene_time_ms.saturating_add(effective)
+    let ended = false
+    if p.state is .In | .Out {
+        p.phase_elapsed_ms = if p.turned { p.phase_elapsed_ms.saturating_sub(effective) } else { p.phase_elapsed_ms.saturating_add(effective) }
+        // Turned round, the way out is what comes in again, and the other way about.
+        ended = if p.turned { p.phase_elapsed_ms == 0 }
+            else if p.state == .In { p.phase_elapsed_ms >= p.in_duration_ms } else { p.phase_elapsed_ms >= p.out_duration_ms }
+    }
     match p.state {
         .In => {
-            p.phase_elapsed_ms = p.phase_elapsed_ms.saturating_add(effective)
-            if p.phase_elapsed_ms >= p.in_duration_ms {
+            if ended {
                 p.state = .OnAir
+                p.turned = false
                 p.phase_elapsed_ms = 0
             }
         }
         .OnAir => {}
         .Out => {
-            p.phase_elapsed_ms = p.phase_elapsed_ms.saturating_add(effective)
-            if p.phase_elapsed_ms >= p.out_duration_ms {
+            if ended {
                 if p.mode == .Loop {
                     enter_in(mut p)
                 } else {
                     p.state = .OffAir
+                    p.turned = false
                     p.playing = false
                     p.phase_elapsed_ms = p.out_duration_ms
                 }

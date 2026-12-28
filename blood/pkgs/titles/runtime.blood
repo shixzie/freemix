@@ -46,6 +46,26 @@ pub fn TitleRuntime.take_air(mut r: TitleRuntime) {
     r.playback.take_air()
 }
 
+/// Takes a title back that is going off and is still seen, from the pose it has.
+pub fn TitleRuntime.take_back(mut r: TitleRuntime) {
+    let longest = r.way_out_ms()
+    r.playback.take_back(longest)
+}
+
+/// Until the last element has gone: with a stagger that is later than the way out of the first.
+pub fn TitleRuntime.way_out_ms(r: TitleRuntime) -> u64 {
+    let delay: u64 = 0
+    if r.scene.animation.stagger_ms > 0 {
+        for index in 0..r.scene.elements.len() {
+            let id = r.scene.elements[index].id
+            if r.scene.animation.tracks.any({ track => track.element == id }) {
+                delay = index.saturating_mul(r.scene.animation.stagger_ms)
+            }
+        }
+    }
+    delay.saturating_add(r.playback.out_duration_ms)
+}
+
 pub fn TitleRuntime.play(mut r: TitleRuntime) {
     r.playback.play()
 }

@@ -1,0 +1,71 @@
+namespace freemix.engine
+
+// The title of `oot_show` on channel 2: 300 ms out and 400 ms in, at 40 ms a frame.
+
+test "overlay turn: a title that is called back on a channel that cuts goes on from the pose it has, by the desk and by a cut" {
+    for cut in [false, true] {
+        let show = oot_show(.Cut, 1)
+        assert odk_quiet(mut show, 2, .Off { cut: false }) == "ok"
+        show = oot_ticks(show, 3)
+        assert odk_quiet(mut show, 2, .Take { source: odk_source(4), cut }) == "ok"
+        let played = show.titles[0].runtime.playback
+        assert played.state == .In && played.turned && played.phase_elapsed_ms == 120 && show.titles[0].on_air_channel == .Some(2)
+        show = oot_ticks(show, 2)
+        assert show.titles[0].runtime.playback.phase_elapsed_ms == 40 && show.switcher.overlays[1].active
+        show = oot_ticks(show, 1)
+        assert oot_state(show) == .OnAir && show.switcher.overlays[1].opacity == 255
+    }
+}
+
+test "overlay turn: a title that is put off on its way in leaves by that way, and its channel stays as long as that takes" {
+    let show = oot_show(.Cut, 1)
+    show.titles[0].runtime.take_air()
+    show = oot_ticks(show, 4)
+    assert odk_quiet(mut show, 2, .Off { cut: false }) == "ok"
+    for _ in 0..3 {
+        show = oot_ticks(show, 1)
+        assert show.switcher.overlays[1].active && oot_state(show) == .Out && show.titles[0].runtime.phase() == .In
+    }
+    show = oot_ticks(show, 1)
+    assert !show.switcher.overlays[1].active && oot_state(show) == .OffAir
+    // Before anything of it was seen there is nothing to play.
+    let fresh = oot_show(.Cut, 1)
+    fresh.titles[0].runtime.take_air()
+    assert odk_quiet(mut fresh, 2, .Off { cut: false }) == "ok" && !fresh.switcher.overlays[1].active
+}
+
+test "overlay turn: a title that is back at its first pose stays there until a longer fade has ended" {
+    let show = oot_show(.Fade, 20)
+    show.titles[0].runtime.take_air()
+    show = oot_ticks(show, 2)
+    assert odk_quiet(mut show, 2, .Off { cut: false }) == "ok"
+    show = oot_ticks(show, 10)
+    // Not at rest, where it would show whole.
+    assert show.switcher.overlays[1].active && show.titles[0].runtime.phase() == .In && show.titles[0].runtime.playback.phase_elapsed_ms == 0
+    show = oot_ticks(show, 10)
+    assert !show.switcher.overlays[1].active && oot_state(show) == .OffAir
+}
+
+test "overlay turn: a title that was cut off, or that goes to another channel, plays in from the beginning" {
+    let show = oot_show(.Cut, 1)
+    assert odk_quiet(mut show, 2, .Off { cut: true }) == "ok"
+    show = oot_ticks(show, 3)
+    let other = show.clone()
+    for channel in [2u8, 3] {
+        let next = other.clone()
+        assert odk_quiet(mut next, channel, .Take { source: odk_source(4), cut: false }) == "ok"
+        assert next.titles[0].runtime.phase() == .In && next.titles[0].runtime.playback.phase_elapsed_ms == 0
+    }
+}
+
+test "overlay turn: the title desk's take and a vMix animation bring a title back from the pose it has" {
+    let show = oot_show(.Cut, 1)
+    let left = show.clone()
+    assert odk_quiet(mut left, 2, .Off { cut: false }) == "ok"
+    left = oot_ticks(left, 3)
+    let taken = ok(left, .TitleTake { input: input4(), channel: 2 }).show
+    assert oot_state(taken) == .In && taken.titles[0].runtime.playback.phase_elapsed_ms == 120
+    let out = oot_ticks(ok(show, .TitleAnimate { input: input4(), out: true }).show, 3)
+    let back = ok(out, .TitleAnimate { input: input4(), out: false }).show
+    assert oot_state(back) == .In && back.titles[0].runtime.playback.phase_elapsed_ms == 120 && back.switcher.overlays[1].active
+}

@@ -274,6 +274,12 @@ Unless a section says otherwise: no question is asked before an action, the gate
   the channel that length first and keeps its kind; only a channel set to cut becomes a
   fade. Off ignores the length. Off again while it goes off ends that at once. A title on a
   channel that cuts plays in and out by itself.
+- **Turning round:** taking the same input while it goes off, or off while it comes on,
+  goes on from the picture that is seen. A wipe or another motion goes back over its own
+  steps, a fade starts at the opacity of now, and a title goes back over its own poses.
+  Another input comes in from the beginning, and a channel that is set to cut meanwhile cuts.
+- **What cuts:** scripts, cues, saved shortcuts and triggers, and the title desk's take and
+  off, whatever the channel is set up with.
 - **vMix functions:** `OverlayInputN`, `In` and `Last` bring back a channel that is going
   off, and `Out` leaves it to end. `Off` and `AllOff` cut, also in the middle of a
   transition; `AllOff` tries every channel and then reports the first that stayed on. On

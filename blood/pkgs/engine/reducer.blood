@@ -1283,6 +1283,7 @@ fn apply_command_body(
         .TitleTake { input, channel } => {
             let index = title_index_required(show, input)?
             check_input_open(show, input)?
+            let back = overlay_desk_returns(show, channel, input)
             apply_switcher(
                 mut show,
                 freemix.switcher.SwitcherCommand.TakeOverlay { channel, source: input },
@@ -1290,7 +1291,7 @@ fn apply_command_body(
             )?
             release_replaced_titles(mut show, channel, mut events)
             let runtime = show.titles[index].runtime.clone()
-            runtime.take_air()
+            if back { runtime.take_back() } else { runtime.take_air() }
             show.titles[index].runtime = runtime
             show.titles[index].on_air_channel = .Some(channel)
             events.push(EngineEvent.TitleTaken { input, channel })
@@ -1332,7 +1333,7 @@ fn apply_command_body(
                     return .Err(reject_conflict("input", "title_not_on_air", "only a title on an overlay goes out"))
                 }
                 runtime.off_air()
-            } else { runtime.take_air() }
+            } else if show.titles[index].on_air_channel.is_some() { runtime.take_back() } else { runtime.take_air() }
             show.titles[index].runtime = runtime
             events.push(EngineEvent.TitlePlaybackChanged { input, state: if out { "out" } else { "in" } })
             .Ok(.None)

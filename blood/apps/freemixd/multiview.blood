@@ -108,7 +108,7 @@ priv fn ask_wall(
 /// How many walls one tick draws for panels. Studio asks for two sizes, so two panels have theirs on the next tick.
 priv const WALLS_A_TICK: u64 = 2
 
-/// While the show is short of time one, and only on the ticks that draw a MultiView: else panels that ask for many sizes
+/// While the show is short of time one, and only as often as a MultiView is drawn on that step: else panels that ask for many sizes
 /// would take the time that this step was to save, until Preview gave way too. On a tick that is late already none, but
 /// for one in eight, so that whoever waits is not forgotten.
 priv fn wall_turns(step: u64, behind_ns: u64, budget_ns: u64, frame: u64) -> u64 {

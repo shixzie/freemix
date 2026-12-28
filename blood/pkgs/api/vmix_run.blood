@@ -343,7 +343,9 @@ priv fn vmix_carry_out(mut job: VmixJob, snapshot: freemix.protocol.SnapshotMess
             let failed: Option<ApiError> = .None
             for row in snapshot.overlays {
                 if !row.active { continue }
-                if (try vmix_overlay_cut(mut job, row.channel)) is .Err(why) && failed.is_none() { failed = .Some(why.clone()) }
+                if (try vmix_overlay_cut(mut job, row.channel)) is .Err(why) && failed.is_none() {
+                    failed = .Some(vmix_overlay_refused(row.channel.number, why))
+                }
             }
             if failed is .Some(why) { fail why.clone() }
         }
@@ -567,6 +569,17 @@ priv fn vmix_overlay_named(job: VmixJob, at: u64, act: VmixOverlayAct) -> Option
     let waiting = job.state.preview_overlays[at]
     if job.target()?.is_none() && waiting.is_some() { return waiting }
     .Some(job.input()?)
+}
+
+/// The same refusal, with the channel that it is about.
+priv fn vmix_overlay_refused(number: u8, why: ApiError) -> ApiError {
+    match why {
+        .CommandRejected { code, message, current_revision, retryable } => .CommandRejected {
+            code: code.clone(), message: "overlay ${number}: ${message}", current_revision, retryable },
+        .Unauthorized { detail } => .Unauthorized { detail: "overlay ${number}: ${detail}" },
+        .Internal { detail } => .Internal { detail: "overlay ${number}: ${detail}" },
+        _ => .Unavailable { detail: "overlay ${number}: ${why.message()}" },
+    }
 }
 
 /// Off at once, whatever transition the channel has and whatever else changes in the show meanwhile.

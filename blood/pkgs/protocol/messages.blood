@@ -570,7 +570,8 @@ pub struct OverlayStatus {
     pub included_outputs: Vec<WireOutputId>,
     /// Shown over the Preview picture only, whatever is on air.
     @std.Json(omit_empty: true) pub preview: Option<WireInputId> = .None,
-    /// True while the channel goes off: it is still in the picture and `active`, and a take brings it back.
+    /// True while the channel goes off: it is still in the picture and `active`, and a take brings it back. True of the
+    /// moment of the snapshot only: `OverlayChanged` does not carry it, so a copy kept up to date by events goes stale.
     @std.Json(omit_empty: true) pub leaving: Option<bool> = .None,
 }
 

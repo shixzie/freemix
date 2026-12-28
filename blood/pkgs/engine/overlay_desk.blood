@@ -182,11 +182,16 @@ priv fn overlay_desk_release(mut show: ShowState, channel: u8, keep: Option<free
     }
 }
 
-/// `channel` now shows `input`, with its title playing in if it is one.
-priv fn overlay_desk_shown(mut show: ShowState, channel: u8, input: freemix.types.InputId, mut events: Vec<EngineEvent>) {
+/// Whether the channel is going off with `input` still in the picture, so that a take brings it back.
+priv fn overlay_desk_returns(show: ShowState, channel: u8, input: freemix.types.InputId) -> bool {
+    show.switcher.overlay_channel(channel) is .Some(ch) && ch.active && ch.source == .Some(input) && !overlay_desk_wanted(ch)
+}
+
+/// `channel` now shows `input`, with its title playing in if it is one. `back`: it was going off there, and goes on from what is seen.
+priv fn overlay_desk_shown(mut show: ShowState, channel: u8, input: freemix.types.InputId, back: bool, mut events: Vec<EngineEvent>) {
     overlay_desk_release(mut show, channel, .Some(input), mut events)
     let .Some(i) = show.title_index(input) else { return }
-    show.titles[i].runtime.take_air()
+    if back { show.titles[i].runtime.take_back() } else { show.titles[i].runtime.take_air() }
     show.titles[i].on_air_channel = .Some(channel)
     events.push(.TitleTaken { input, channel })
     events.push(.TitlePlaybackChanged { input, state: "in" })
@@ -203,21 +208,13 @@ priv fn overlay_desk_outro(show: ShowState, channel: u8) -> u32 {
     if show.titles[i].on_air_channel != .Some(channel) || !show.provider_running(input) { return 0 }
     let playback = show.titles[i].runtime.playback
     if playback.out_duration_ms == 0 { return 0 }
-    let scene = show.titles[i].runtime.scene
-    let delay: u64 = 0
-    if scene.animation.stagger_ms > 0 {
-        for index in 0..scene.elements.len() {
-            let id = scene.elements[index].id
-            if scene.animation.tracks.any({ track => track.element == id }) {
-                delay = index.saturating_mul(scene.animation.stagger_ms)
-            }
-        }
-    }
-    let duration = delay.saturating_add(playback.out_duration_ms)
+    let whole = show.titles[i].runtime.way_out_ms()
     let left = match playback.state {
-        .In | .OnAir => duration,
+        .OnAir => whole,
+        // Still coming in: it goes back as far as it has come.
+        .In => if playback.turned { whole.saturating_sub(playback.phase_elapsed_ms) } else { playback.phase_elapsed_ms },
         // Already on its way out. A paused one would never get there.
-        .Out => if playback.playing { duration.saturating_sub(playback.phase_elapsed_ms) } else { 0 },
+        .Out => if !playback.playing { 0 } else if playback.turned { playback.phase_elapsed_ms } else { whole.saturating_sub(playback.phase_elapsed_ms) },
         _ => 0,
     }
     // What one tick of `tick_show` plays, which is whole milliseconds.
@@ -245,14 +242,15 @@ pub fn apply_overlay_desk(mut show: ShowState, edit: OverlayDeskEdit, mut events
     match edit.change {
         .Take { source, cut } => {
             let input = source.input
+            let back = overlay_desk_returns(show, channel, input)
             let command: freemix.switcher.SwitcherCommand =
                 if cut { .TakeOverlay { channel, source: input } } else { .RequestOverlayTake { channel, source: input } }
             apply_switcher(mut show, command, mut events)?
-            overlay_desk_shown(mut show, channel, input, mut events)
+            overlay_desk_shown(mut show, channel, input, back, mut events)
         },
         .Update { source } => {
             apply_switcher(mut show, .UpdateOverlay { channel, source: source.input }, mut events)?
-            overlay_desk_shown(mut show, channel, source.input, mut events)
+            overlay_desk_shown(mut show, channel, source.input, false, mut events)
         },
         .Off { cut } => {
             let outro: u32 = if cut { 0 } else { overlay_desk_outro(show, channel) }
@@ -266,8 +264,9 @@ pub fn apply_overlay_desk(mut show: ShowState, edit: OverlayDeskEdit, mut events
             if show.switcher.overlays[index].preview != input { apply_switcher(mut show, .PreviewOverlay { channel, source: input }, mut events)? }
         },
         .Next { input } => {
+            let back = overlay_desk_returns(show, channel, input)
             apply_switcher(mut show, .TakeNextOverlay { channel }, mut events)?
-            overlay_desk_shown(mut show, channel, input, mut events)
+            overlay_desk_shown(mut show, channel, input, back, mut events)
         },
         .Enqueue { source, at } => {
             apply_switcher(mut show, .QueueOverlay { channel, source: source.input }, mut events)?
