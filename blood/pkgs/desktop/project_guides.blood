@@ -14,6 +14,8 @@ priv struct GuideLayer {
     // when a status of the same show has caught up with its revision.
     priv held: Vec<u8> = []
     priv revision: u64 = 0
+    // The newest revision for which the layer in the views is known to be right.
+    priv shown: u64 = 0
     priv painted: Spots = Spots { preview: no_box(), program: no_box() }
 }
 
@@ -54,16 +56,27 @@ priv fn current_layer(mut desk: Desk, stamp: Option<MonitorStamp>, png: [u8], no
     frame.revision >= status.revision
 }
 
-priv fn settle_layer(mut desk: Desk, canvas: Surface) needs { AppKit } {
+priv fn settle_layer(mut desk: Desk, canvas: Surface, now: u64) needs { AppKit } {
     let .Some(png) = confirmed_layer(mut desk) else { return }
     for view in canvas.guides {
-        if !install(view, png.view_of()) {
-            desk.layer.png = []
-            desk.layer.phase = .Needed
-            return
-        }
+        if !install(view, png.view_of()) { refuse_layer(mut desk.layer, now); return }
     }
     desk.layer.png = move png
+}
+
+// The views did not take the layer. The next one will hardly fare better, so
+// do not ask for it at the pace of commits.
+priv fn refuse_layer(mut layer: GuideLayer, now: u64) {
+    layer.png = []
+    if layer.phase == .Ready { layer.phase = .Needed }
+    layer.due = now + 1_000 * MS
+}
+
+// Whether the layer on the pictures is known to be that of the revision shown.
+// While the answer to a commit is awaited, or fails, the last one stays there.
+priv fn layer_confirmed(desk: Desk) -> bool {
+    let .Some(status) = desk.status else { return false }
+    !desk.layer.png.is_empty() && status.revision <= desk.layer.shown
 }
 
 // The held layer once a status of this show has reached its revision, and only
@@ -73,6 +86,7 @@ priv fn confirmed_layer(mut desk: Desk) -> Option<Vec<u8>> {
     let .Some(status) = desk.status else { return .None }
     if status.revision < desk.layer.revision { return .None }
     let png = std.mem.take(mut desk.layer.held)
+    desk.layer.shown = desk.layer.revision
     if png == desk.layer.png { return .None }
     .Some(move png)
 }
@@ -80,10 +94,10 @@ priv fn confirmed_layer(mut desk: Desk) -> Option<Vec<u8>> {
 priv fn accept_layer(mut desk: Desk, canvas: Surface, stamp: Option<MonitorStamp>, move png: Vec<u8>, now: u64) needs { AppKit } {
     // Under constant commits every answer is newer than the status. Show the
     // one that waits before this one takes its place.
-    settle_layer(mut desk, canvas)
+    settle_layer(mut desk, canvas, now)
     if !current_layer(mut desk, stamp, png.view_of(), now) { return }
     hold_layer(mut desk.layer, stamp, move png)
-    settle_layer(mut desk, canvas)
+    settle_layer(mut desk, canvas, now)
 }
 
 priv fn hold_layer(mut layer: GuideLayer, stamp: Option<MonitorStamp>, move png: Vec<u8>) {
@@ -103,7 +117,6 @@ priv fn layer_box(desk: Desk, feed: Feed, program: bool, picture: Rect) -> Rect 
 }
 
 priv fn paint_layer(mut desk: Desk, traffic: Traffic, canvas: Surface, pictures: Spots) needs { AppKit } {
-    settle_layer(mut desk, canvas)
     let boxes = Spots {
         preview: layer_box(desk, traffic.preview, false, pictures.preview),
         program: layer_box(desk, traffic.program, true, pictures.program),

@@ -11,6 +11,11 @@ priv fn guided_desk() -> Desk {
     desk
 }
 
+/// Whether the guides button of Program has this title.
+priv fn guides_titled(desk: Desk, title: str) -> bool {
+    layout(desk, box_at(0.0, 0.0, 800.0, 560.0)).any { item => item.action == .GuideBus(true) && item.title == title }
+}
+
 priv fn edited(revision: u64) -> freemix.api.ApiStatusView {
     let status = fixture(8)
     status.revision = revision
@@ -25,7 +30,8 @@ test "monitor guides: commits refresh the layer without taking it off the pictur
         accept(mut desk, Probe { status: .Some(edited(revision)) }, revision, false)
         assert desk.layer.phase == .Needed
         assert layer_box(desk, traffic.preview, false, picture) == picture && layer_box(desk, traffic.program, true, picture) == picture
-        assert layout(desk, box_at(0.0, 0.0, 800.0, 560.0)).any { item => item.action == .GuideBus(true) && item.title == "Project ✓" }
+        // They stay, but nobody has said yet that they are right for this revision.
+        assert guides_titled(desk, "Project…")
     }
     assert look_action(mut desk.look, .GuideBus(true))
     assert layer_box(desk, traffic.program, true, picture) == no_box()
@@ -47,6 +53,51 @@ test "monitor guides: another show, an older revision or a lost connection takes
         accept(mut desk, Probe { status: .Some(back.clone()) }, 4, false)
         assert layer_box(desk, traffic.program, true, picture) == no_box()
     }
+    // A restart between two polls: only the frame shows it.
+    let desk = guided_desk()
+    let running = edited(73)
+    running.frame = 500
+    accept(mut desk, Probe { status: .Some(running) }, 3, false)
+    assert layer_box(desk, traffic.program, true, picture) == picture
+    let restarted = edited(74)
+    restarted.frame = 499
+    accept(mut desk, Probe { status: .Some(restarted) }, 4, false)
+    assert layer_box(desk, traffic.program, true, picture) == no_box()
+    assert desk.layer.png.is_empty() && desk.layer.phase == .Needed
+}
+
+test "monitor guides: the tick stands only for guides of the revision shown, however long the refresh fails" {
+    let desk = guided_desk()
+    let traffic = pictures_on()
+    let picture = box_at(90.0, 50.0, 320.0, 160.0)
+    let mask = layer_test_png(8, 4)
+    hold_layer(mut desk.layer, .Some(MonitorStamp { revision: 73 }), mask.clone())
+    assert confirmed_layer(mut desk).is_none() && guides_titled(desk, "Project ✓")
+    accept(mut desk, Probe { status: .Some(edited(74)) }, 3, false)
+    for n in 1u64..20 {
+        desk.layer.phase = .Loading
+        assert !current_layer(mut desk, .None, [], n * 1_000 * MS)
+        assert desk.layer.phase == .Needed && desk.layer.due == (n + 1) * 1_000 * MS
+        assert guides_titled(desk, "Project…") && layer_box(desk, traffic.program, true, picture) == picture
+    }
+    // The answer comes at last. The guides themselves have not changed.
+    hold_layer(mut desk.layer, .Some(MonitorStamp { revision: 74 }), move mask)
+    assert confirmed_layer(mut desk).is_none() && guides_titled(desk, "Project ✓")
+}
+
+test "monitor guides: a layer that the views refuse is asked for again after a second" {
+    let desk = guided_desk()
+    let traffic = pictures_on()
+    refuse_layer(mut desk.layer, 5)
+    assert guides_titled(desk, "Project…")
+    assert layer_box(desk, traffic.program, true, box_at(90.0, 50.0, 320.0, 160.0)) == no_box()
+    let jobs = std.sync.Channel.new<Job>(1)
+    request_layer(mut desk, jobs, 4 + 1_000 * MS)
+    assert desk.layer.phase == .Needed
+    request_layer(mut desk, jobs, 5 + 1_000 * MS)
+    assert desk.layer.phase == .Loading
+    jobs.close()
+    std.sync.Channel.release(move jobs)
 }
 
 test "monitor guides: an answer that overtakes the status is taken, and one of a passed revision is asked for again soon" {

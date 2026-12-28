@@ -330,7 +330,10 @@ priv fn receive(mut desk: Desk, mut traffic: Traffic, canvas: Surface, lanes: La
     while lanes.replies.try_recv() is .Ok(reply) {
         match move reply {
             .Status(probe) => {
-                if receive_status(mut desk, mut traffic, move probe, now) { dirty = true }
+                if receive_status(mut desk, mut traffic, move probe, now) {
+                    settle_layer(mut desk, canvas, now)
+                    dirty = true
+                }
             },
             .Done(outcome) => {
                 conclude(mut desk, outcome)
