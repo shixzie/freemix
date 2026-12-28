@@ -16,7 +16,7 @@ FAR="fmfar$$"
 JITTER="${RELAY_JITTER:-20}"
 LOST=0
 ip netns add "$FAR"
-trap 'code=$?; ip netns delete "$FAR" 2>/dev/null || true; (exit $code); finish' EXIT
+trap 'code=$?; ip netns delete "$FAR" 2>/dev/null || true; set +e; (exit $code); finish' EXIT
 rss() { sed -n 's/^VmRSS:[^0-9]*\([0-9]*\).*/\1/p' "/proc/$1/status"; }
 echo "  TCP: $(cat /proc/sys/net/ipv4/tcp_congestion_control)"
 for trip in ${RELAY_TRIPS:-80 150}; do

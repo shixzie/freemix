@@ -825,6 +825,19 @@ class OutsideChanges(unittest.TestCase):
                      'tee "$FM_WORK/etc/x"', "cat /etc/hosts >\"$FM_WORK/kept\"", "modprobe -n uhid", 'A=$(mktemp -d "$FM_WORK/x.XXXX")'):
             self.assertEqual(self.judge(body), [], body)
 
+    def test_a_clean_up_also_runs_after_a_failure_and_when_stopped(self):
+        self.assertEqual(outside.unfinished(TREE), [])
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(root + "/tools/e2e")
+            for body, wrong in (("trap 'code=$?; (exit $code); finish' EXIT\n", 1), ("trap 'code=$?; set +e; (exit $code); finish' EXIT\n", 0),
+                                ('leave() {\n    (exit "$code")\n    cleanup\n}\n', 1), ('leave() {\n    set +e\n    (exit "$code")\n    cleanup\n}\n', 0),
+                                ('fail "no picture (exit $CODE)"\n', 0),
+                                ("trap give_back EXIT\nborrow_module uhid\n", 1), ("trap give_back EXIT\ntrap 'exit 143' TERM\nborrow_module uhid\n", 0),
+                                ("trap - EXIT INT TERM\ntrap give_back EXIT\nborrow_module uhid\n", 1)):
+                with open(root + "/tools/e2e/x.sh", "w", encoding="utf-8") as file:
+                    file.write(body)
+                self.assertEqual(len(outside.unfinished(root)), wrong, body)
+
     def test_what_is_borrowed_goes_back_and_what_was_there_stays(self):
         with tempfile.TemporaryDirectory() as root:
             for name, body in (("id", '[ "$1" != -u ] || exec /usr/bin/id -u; grep -qx "$1" "$W/users"'), ("useradd", 'for u in "$@"; do :; done; echo "$u" >>"$W/users"'),

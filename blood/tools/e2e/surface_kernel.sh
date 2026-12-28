@@ -3,6 +3,8 @@
 # Outside its work folder it changes the kernel's modules, and puts it back at its end.
 . tools/e2e/present.sh
 trap give_back EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 echo "uid $(id -u), kernel $(uname -r)"
 for m in snd-seq snd-virmidi snd-rawmidi uhid; do
   if borrow_module "$m"; then echo "module $m: there"; else echo "module $m: refused: $(echo "$MODULE_SAID" | tail -1)"; fi
