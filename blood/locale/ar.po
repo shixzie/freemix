@@ -7577,13 +7577,61 @@ msgctxt "web.a71dee2c152f"
 msgid "Hides what is inside the mask instead of what is outside."
 msgstr "يخفي ما هو داخل القناع بدلًا مما هو خارجه."
 
-msgctxt "web.1a2b51c3582e"
-msgid "Effects work from the first to the last. None takes this one away."
-msgstr "تعمل التأثيرات من الأول إلى الأخير. اختيار «بدون» يزيل هذا التأثير."
+msgctxt "web.ab1021ecfd37"
+msgid "Effects work from the first to the last. None takes this one away; a new one goes last."
+msgstr "تعمل التأثيرات من الأول إلى الأخير. اختيار «بدون» يزيل هذا التأثير، والتأثير الجديد يأتي أخيرًا."
 
 msgctxt "web.ca58e0925742"
 msgid "Levels takes black and white, 0 to 255. Brightness and contrast takes both, and Saturation one, -100 to 100. Sharpen 0 to 1000, Blur 0 to 16, Deinterlace 0 to 3. Flip takes across and down, 0 or 1. An effect with one value ignores the second."
 msgstr "تأخذ المستويات الأسود والأبيض، من 0 إلى 255. يأخذ السطوع والتباين قيمتين، والتشبع قيمة واحدة، من -100 إلى 100. زيادة الحدة من 0 إلى 1000، والتمويه من 0 إلى 16، وإزالة التشابك من 0 إلى 3. يأخذ القلب الأفقي والرأسي، 0 أو 1. التأثير ذو القيمة الواحدة يتجاهل الثانية."
+
+msgctxt "web.cf7d1342714f"
+msgid "Crop: enter four whole numbers inside the show's picture, or leave all four empty."
+msgstr "الاقتصاص: أدخل أربعة أعداد صحيحة داخل صورة العرض، أو اترك الحقول الأربعة فارغة."
+
+msgctxt "web.61bbcb6246c3"
+msgid "Place in the picture: enter four whole numbers up to 65536, or leave all four empty. Width and height start at 1."
+msgstr "الموضع في الصورة: أدخل أربعة أعداد صحيحة حتى 65536، أو اترك الحقول الأربعة فارغة. يبدأ العرض والارتفاع من 1."
+
+msgctxt "web.6f6cef0ed8e1"
+msgid "Mask: enter four whole numbers inside the picture that the crop leaves, or leave all four empty."
+msgstr "القناع: أدخل أربعة أعداد صحيحة داخل الصورة التي يتركها الاقتصاص، أو اترك الحقول الأربعة فارغة."
+
+msgctxt "web.5e1359643be9"
+msgid "Opacity: enter a whole number from 0 to 255."
+msgstr "العتامة: أدخل عددًا صحيحًا من 0 إلى 255."
+
+msgctxt "web.50988ba035f0"
+msgid "Effect {n}, {name}: enter two whole numbers from {least} to {most}, black below white."
+msgstr "التأثير {n}، {name}: أدخل عددين صحيحين من {least} إلى {most}، والأسود أقل من الأبيض."
+
+msgctxt "web.de366b640bd9"
+msgid "Effect {n}, {name}: enter two whole numbers from {least} to {most}."
+msgstr "التأثير {n}، {name}: أدخل عددين صحيحين من {least} إلى {most}."
+
+msgctxt "web.85c4af32ae4f"
+msgid "Effect {n}, {name}: enter a whole number from {least} to {most}."
+msgstr "التأثير {n}، {name}: أدخل عددًا صحيحًا من {least} إلى {most}."
+
+msgctxt "web.9b074e332161"
+msgid "Camera position: enter pan and tilt from -32768 to 32767, and zoom from 0 to 65535 or empty. Leave all three empty for no position."
+msgstr "موضع الكاميرا: أدخل التحريك الأفقي والميل من -32768 إلى 32767، والتكبير من 0 إلى 65535 أو اتركه فارغًا. اترك الحقول الثلاثة فارغة لعدم استخدام موضع."
+
+msgctxt "web.3f33bf4b1685"
+msgid "Camera position"
+msgstr "موضع الكاميرا"
+
+msgctxt "web.fd92d952db92"
+msgid "Pan"
+msgstr "تحريك أفقي"
+
+msgctxt "web.9498a1877483"
+msgid "Tilt"
+msgstr "الميل"
+
+msgctxt "web.adc36f9336f1"
+msgid "Where the camera behind the source stands for this input. It moves there when the input comes to Preview, unless it is on air. Zoom may stay empty. Leave all three empty for no position."
+msgstr "موضع كاميرا المصدر لهذا المدخل. تتحرك إليه عندما ينتقل المدخل إلى المعاينة، ما لم تكن على الهواء. يمكن ترك التكبير فارغًا. اترك الحقول الثلاثة فارغة لعدم استخدام موضع."
 
 msgctxt "web.3e42bd48df64"
 msgid "Stops this input and frees its source. It stays in the show."

@@ -1,10 +1,8 @@
 namespace freemix.gateway
 
 // How a virtual input shows its source, on `/inputs`. The form holds the whole
-// look except the camera's place, which an edit here leaves as it is.
+// look.
 
-/// Every effect and how many values it has. The show checks their ranges.
-priv const LOOK_EFFECTS: [(str, u64); 7] = [("levels", 2), ("brightness_contrast", 2), ("saturation", 1), ("sharpen", 1), ("flip", 2), ("deinterlace", 1), ("blur", 1)]
 priv const LOOK_BOX: [str; 4] = ["x", "y", "width", "height"]
 
 priv fn look_effect_name(es: bool, kind: str) -> str {
@@ -15,13 +13,66 @@ priv fn look_effect_name(es: bool, kind: str) -> str {
         "sharpen" => tr(es, "Sharpen", "Enfocar"),
         "flip" => tr(es, "Flip", "Voltear"),
         "deinterlace" => tr(es, "Deinterlace", "Desentrelazar"),
-        _ => tr(es, "Blur", "Desenfoque"),
+        "blur" => tr(es, "Blur", "Desenfoque"),
+        _ => kind.clone(),
     }
 }
 
-priv fn look_number(text: str, least: i64, most: i64) -> i32 fails { freemix.api.ApiError } {
-    let n = std.num.parse_i64(std.text.trim(text)) catch { _ => fail bad_form() }
-    if n < least || n > most { fail bad_form() }
+/// Its name, how many values it has, and the least and the most of each.
+priv fn look_effect(kind: str) -> Option<(str, u64, i32, i32)> {
+    let .Some(k) = freemix.types.layer_effect_kind(kind) else { return .None }
+    freemix.types.layer_effect_shape(k)
+}
+
+/// Says which part of the look is wrong, for `look_words`.
+priv const LOOK_FAULT: str = "look:"
+
+priv fn look_fault(what: str) -> freemix.api.ApiError { freemix.api.ApiError.BadRequest { detail: "${LOOK_FAULT}${what}" } }
+
+/// What to correct, when `error` is about a part of the look. "" otherwise.
+priv fn look_words(es: bool, error: freemix.api.ApiError) -> str {
+    let detail = match error { .BadRequest { detail } | .Unprocessable { detail } => detail.clone(), _ => return "" }
+    if !detail.starts_with(LOOK_FAULT) { return "" }
+    let parts = detail.split(":")
+    match parts[1] {
+        "crop" => tr(es, "Crop: enter four whole numbers inside the show's picture, or leave all four empty.", "Recorte: escribe cuatro números enteros dentro de la imagen de la producción o deja los cuatro vacíos."),
+        "place" => tr(es, "Place in the picture: enter four whole numbers up to 65536, or leave all four empty. Width and height start at 1.", "Lugar en la imagen: escribe cuatro números enteros hasta 65536 o deja los cuatro vacíos. El ancho y el alto empiezan en 1."),
+        "mask" => tr(es, "Mask: enter four whole numbers inside the picture that the crop leaves, or leave all four empty.", "Máscara: escribe cuatro números enteros dentro de la imagen que deja el recorte o deja los cuatro vacíos."),
+        "opacity" => tr(es, "Opacity: enter a whole number from 0 to 255.", "Opacidad: escribe un número entero de 0 a 255."),
+        "camera" => tr(es, "Camera position: enter pan and tilt from -32768 to 32767, and zoom from 0 to 65535 or empty. Leave all three empty for no position.", "Posición de la cámara: escribe giro e inclinación entre -32768 y 32767, y zoom de 0 a 65535 o vacío. Deja los tres vacíos para no usar posición."),
+        "effect" => {
+            if parts.len() != 4 { return "" }
+            let n = parts[2].clone()
+            let .Some((kind, count, least, most)) = look_effect(parts[3]) else { return "" }
+            let name = look_effect_name(es, kind)
+            if kind == "levels" { tr(es, "Effect ${n}, ${name}: enter two whole numbers from ${least} to ${most}, black below white.", "Efecto ${n}, ${name}: escribe dos números enteros de ${least} a ${most}, el negro menor que el blanco.") }
+            else if count == 2 { tr(es, "Effect ${n}, ${name}: enter two whole numbers from ${least} to ${most}.", "Efecto ${n}, ${name}: escribe dos números enteros de ${least} a ${most}.") }
+            else { tr(es, "Effect ${n}, ${name}: enter a whole number from ${least} to ${most}.", "Efecto ${n}, ${name}: escribe un número entero de ${least} a ${most}.") }
+        }
+        _ => "",
+    }
+}
+
+/// Like `submit_api_command`, but keeps which part of the look the show refused.
+priv fn submit_look(caller: freemix.ingress.CallerContext, payload: freemix.protocol.CommandPayload, id: str, revision: u64)
+    needs { freemix.ingress.Authority } fails { freemix.api.ApiError } {
+    let command = freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id.clone(), deadline_ms: .None,
+        expected_revision: .Some(revision), payload: payload.clone(),
+    }
+    let result = try { freemix.ingress.submit_now(caller, command)? } catch { error => fail freemix.api.api_error_from_authority(error) }
+    if result is .Rejected { code, message, fields, current_revision, retryable, .. } {
+        for issue in fields {
+            if issue.field == "crop" || issue.field == "place" || issue.field == "mask" || issue.field == "camera" { fail freemix.api.ApiError.Unprocessable { detail: "${LOOK_FAULT}${issue.field}" } }
+        }
+        fail freemix.api.ApiError.CommandRejected { code: code.clone(), message: message.clone(), current_revision, retryable }
+    }
+}
+
+/// `what` is the part of the look that is wrong when the number is.
+priv fn look_number(text: str, least: i64, most: i64, what: str) -> i32 fails { freemix.api.ApiError } {
+    let n = std.num.parse_i64(std.text.trim(text)) catch { _ => fail look_fault(what) }
+    if n < least || n > most { fail look_fault(what) }
     n.to_i32()
 }
 
@@ -34,10 +85,10 @@ priv fn look_box(form: str, what: str, least: i64) -> Option<[i32; 4]> fails { f
     for i in 0..4u64 {
         let .Some(text) = freemix.api.form_field(form, "${what}-${LOOK_BOX[i]}") else { continue }
         there += 1
-        if std.text.trim(text).is_empty() { empty += 1 } else { out[i] = look_number(text, if i < 2 { least } else { 1 }, freemix.protocol.MAX_PICTURE_PLACE.to_i64())? }
+        if std.text.trim(text).is_empty() { empty += 1 } else { out[i] = look_number(text, if i < 2 { least } else { 1 }, freemix.protocol.MAX_PICTURE_PLACE.to_i64(), what)? }
     }
     if there == 0 { return .None }
-    if there != 4 || (empty != 0 && empty != 4) { fail bad_form() }
+    if there != 4 || (empty != 0 && empty != 4) { fail look_fault(what) }
     .Some(out)
 }
 
@@ -48,18 +99,39 @@ priv fn look_effects(form: str) -> Option<Vec<freemix.protocol.WireLayerEffect>>
         let .Some(kind) = freemix.api.form_field(form, "effect-${n}") else { continue }
         there = true
         if kind.is_empty() { continue }
-        let count: u64 = 0
-        for (name, values) in LOOK_EFFECTS { if name == kind { count = values } }
-        if count == 0 { fail bad_form() }
+        let .Some((_, count, least, most)) = look_effect(kind) else { fail bad_form() }
+        let what = "effect:${n}:${kind}"
         let parameters: Vec<i32> = []
-        for v in 1..=count { parameters.push(look_number(field(form, "effect-${n}-${v}"), -1_000, 1_000)?) }
+        for v in 1..=count { parameters.push(look_number(field(form, "effect-${n}-${v}"), least.to_i64(), most.to_i64(), what)?) }
+        if kind == "levels" && parameters[0] >= parameters[1] { fail look_fault(what) }
         out.push(freemix.protocol.WireLayerEffect { name: kind.clone(), parameters })
     }
     if there { .Some(out) } else { .None }
 }
 
-/// The look that the form asks for. What the form does not have stays as it is.
-priv fn look_of_form(form: str) -> freemix.protocol.WireInputLook fails { freemix.api.ApiError } {
+/// Where the camera behind the input stands for it. All fields empty take it away.
+priv fn look_camera(form: str) -> Option<freemix.protocol.WireCameraPlace> fails { freemix.api.ApiError } {
+    let texts: Vec<str> = []
+    let empty: u64 = 0
+    for name in ["camera-pan", "camera-tilt", "camera-zoom"] {
+        let .Some(text) = freemix.api.form_field(form, name) else { continue }
+        if std.text.trim(text).is_empty() { empty += 1 }
+        texts.push(text)
+    }
+    if texts.is_empty() { return .None }
+    if texts.len() != 3 { fail look_fault("camera") }
+    if empty == 3 { return .Some(.None) }
+    let zoom: Option<i32> = .None
+    if !std.text.trim(texts[2]).is_empty() { zoom = .Some(look_number(texts[2], 0, 65_535, "camera")?) }
+    .Some(.At { pan: look_number(texts[0], -32_768, 32_767, "camera")?, tilt: look_number(texts[1], -32_768, 32_767, "camera")?, zoom })
+}
+
+/// The look that the form asks for. What the form does not have stays as it is,
+/// so a field that cannot be read is refused and not taken for a missing one.
+/// A camera position that is `saved` already is left out: only an edit of it
+/// may send the camera there.
+priv fn look_of_form(form: str, saved: Option<freemix.protocol.WireInputLook>) -> freemix.protocol.WireInputLook fails { freemix.api.ApiError } {
+    if !freemix.api.form_readable(form) { fail bad_form() }
     let look = freemix.protocol.WireInputLook { effects: look_effects(form)? }
     if look_box(form, "crop", 0)? is .Some(b) {
         look.crop = .Some(freemix.protocol.WireLayerCrop { x: b[0].to_u32(), y: b[1].to_u32(), width: b[2].to_u32(), height: b[3].to_u32() })
@@ -71,8 +143,11 @@ priv fn look_of_form(form: str) -> freemix.protocol.WireInputLook fails { freemi
         look.mask = .Some(freemix.protocol.WireLayerMask { x: b[0].to_u32(), y: b[1].to_u32(), width: b[2].to_u32(), height: b[3].to_u32(),
             invert: b[2] > 0 && field(form, "mask-invert") == "yes" })
     }
-    if freemix.api.form_field(form, "opacity") is .Some(text) { look.opacity = .Some(look_number(text, 0, 255)?.to_u8()) }
-    if look == (freemix.protocol.WireInputLook {}) { fail bad_form() }
+    if freemix.api.form_field(form, "opacity") is .Some(text) { look.opacity = .Some(look_number(text, 0, 255, "opacity")?.to_u8()) }
+    let camera = look_camera(form)?
+    if look == (freemix.protocol.WireInputLook {}) && camera.is_none() { fail bad_form() }
+    let same = saved is .Some(old) && old.camera == camera
+    if !same || look == (freemix.protocol.WireInputLook {}) { look.camera = camera }
     look
 }
 
@@ -88,21 +163,41 @@ priv fn look_box_fields(es: bool, what: str, legend: str, least: i64, at: [i64; 
     out
 }
 
-/// One line for every effect, in the order they work, and an empty one.
+priv fn look_camera_fields(es: bool, camera: freemix.protocol.WireCameraPlace) -> str {
+    let values = ["", "", ""]
+    if camera is .At { pan, tilt, zoom } { values = ["${pan}", "${tilt}", if zoom is .Some(z) { "${z}" } else { "" }] }
+    let out = "<fieldset><legend>${tr(es, "Camera position", "Posición de la cámara")}</legend>"
+    out.push("<label>${tr(es, "Pan", "Giro")} <input name='camera-pan' type='number' min='-32768' max='32767' value='${values[0]}' data-guide='look.camera'></label>")
+    out.push("<label>${tr(es, "Tilt", "Inclinación")} <input name='camera-tilt' type='number' min='-32768' max='32767' value='${values[1]}' data-guide='look.camera'></label>")
+    out.push("<label>${tr(es, "Zoom", "Zoom")} <input name='camera-zoom' type='number' min='0' max='65535' value='${values[2]}' data-guide='look.camera'></label></fieldset>")
+    out
+}
+
+/// One line for every effect, in the order they work, and an empty one. A line
+/// keeps its effect or loses it, so its numbers have the limits of that effect;
+/// the empty line takes any effect and the limits of all.
 priv fn look_effect_fields(es: bool, effects: [freemix.protocol.WireLayerEffect]) -> str {
     let out = "<fieldset><legend>${tr(es, "Effects", "Efectos")}</legend>"
     for n in 1..=std.num.min<u64>(effects.len() + 1, freemix.protocol.MAX_SCENE_LAYER_EFFECTS) {
         let kind = ""
         let values = ["", ""]
+        let count: u64 = 2
+        let least: i32 = -100
+        let most: i32 = 1_000
         if n <= effects.len() {
             let effect = effects[n - 1]
             kind = effect.name.clone()
+            if look_effect(kind) is .Some((_, values_of, low, high)) {
+                count = values_of
+                least = low
+                most = high
+            }
             for v in 0..std.num.min<u64>(effect.parameters.len(), 2) { values[v] = "${effect.parameters[v]}" }
         }
         out.push("<div class='row'><label>${tr(es, "Effect", "Efecto")} ${n} <select name='effect-${n}' data-guide='look.effect'><option value=''>${tr(es, "None", "Ninguno")}</option>")
-        for (name, _) in LOOK_EFFECTS { out.push("<option value='${name}'${if name == kind { " selected" } else { "" }}>${look_effect_name(es, name)}</option>") }
+        for (name, _, _, _) in freemix.types.LAYER_EFFECTS { if kind.is_empty() || name == kind { out.push("<option value='${name}'${if name == kind { " selected" } else { "" }}>${look_effect_name(es, name)}</option>") } }
         out.push("</select></label>")
-        for v in 1..=2u64 { out.push("<label>${tr(es, "Value", "Valor")} ${v} <input name='effect-${n}-${v}' type='number' min='-100' max='1000' value='${values[v - 1]}' data-guide='look.value'></label>") }
+        for v in 1..=count { out.push("<label>${tr(es, "Value", "Valor")} ${v} <input name='effect-${n}-${v}' type='number' min='${least}' max='${most}' value='${values[v - 1]}' data-guide='look.value'></label>") }
         out.push("</div>")
     }
     out.push("</fieldset>")
@@ -121,6 +216,7 @@ priv fn look_editor(es: bool, begin: str, look: freemix.protocol.WireInputLook) 
         [place.x.to_i64(), place.y.to_i64(), place.width.to_i64(), place.height.to_i64()]))
     out.push(look_box_fields(es, "mask", tr(es, "Mask", "Máscara"), 0, [mask.x.to_i64(), mask.y.to_i64(), mask.width.to_i64(), mask.height.to_i64()], invert))
     out.push("<label>${tr(es, "Opacity", "Opacidad")} <input name='opacity' type='number' min='0' max='255' required value='${look.opacity ?? 255}' data-guide='title.opacity'></label>")
+    out.push(look_camera_fields(es, look.camera ?? .None))
     out.push(look_effect_fields(es, (look.effects ?? []).view_of()))
     out.push("${button("input-look", tr(es, "Save look", "Guardar aspecto"))}</form></details>")
     out
@@ -133,7 +229,8 @@ priv fn guide_look_texts(mut o: Vec<freemix.catalog.PageGuide>) {
     web_guide(mut o, "look.place", "Where the picture goes, in pixels of the show's picture. X and Y may be negative. Leave all four empty to fill it.", "Dónde va la imagen, en píxeles de la imagen de la producción. X e Y pueden ser negativos. Deja los cuatro vacíos para llenarla.")
     web_guide(mut o, "look.mask", "Hides what is outside this rectangle and moves nothing. It lies in the cropped picture. Leave all four empty for no mask.", "Oculta lo que queda fuera de este rectángulo y no mueve nada. Está dentro de la imagen recortada. Deja los cuatro vacíos para no usar máscara.")
     web_guide(mut o, "look.invert", "Hides what is inside the mask instead of what is outside.", "Oculta lo que está dentro de la máscara en vez de lo que está fuera.")
-    web_guide(mut o, "look.effect", "Effects work from the first to the last. None takes this one away.", "Los efectos actúan del primero al último. Ninguno quita este.")
+    web_guide(mut o, "look.camera", "Where the camera behind the source stands for this input. It moves there when the input comes to Preview, unless it is on air. Zoom may stay empty. Leave all three empty for no position.", "Dónde se coloca la cámara de la fuente para esta entrada. Va allí cuando la entrada pasa a vista previa, salvo que esté al aire. El zoom puede quedar vacío. Deja los tres vacíos para no usar posición.")
+    web_guide(mut o, "look.effect", "Effects work from the first to the last. None takes this one away; a new one goes last.", "Los efectos actúan del primero al último. Ninguno quita este; uno nuevo va al final.")
     web_guide(mut o, "look.value", "Levels takes black and white, 0 to 255. Brightness and contrast takes both, and Saturation one, -100 to 100. Sharpen 0 to 1000, Blur 0 to 16, Deinterlace 0 to 3. Flip takes across and down, 0 or 1. An effect with one value ignores the second.",
         "Niveles usa negro y blanco, de 0 a 255. Brillo y contraste usa ambos, y Saturación uno, de -100 a 100. Enfocar de 0 a 1000, Desenfoque de 0 a 16, Desentrelazar de 0 a 3. Voltear usa horizontal y vertical, 0 o 1. Un efecto de un solo valor ignora el segundo.")
 }

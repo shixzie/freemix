@@ -19,28 +19,36 @@ def run(browser, held):
     page.open(show.url + "/inputs?lang=en")
     first = rows()
 
+    def leave():
+        """Marks this document, so that `after` cannot take it for the one that follows."""
+        page.run("(()=>{document.documentElement.setAttribute('data-left','1');return 1})()")
+
     def after(what, true):
         wait(what, 10, lambda: true(rows()))
-        wait("the page is back", 10, lambda: page.safe("document.readyState==='complete'&&!!document.getElementById('input-new')"))
+        wait("the next page", 10, lambda: page.safe("document.readyState==='complete'&&!document.documentElement.hasAttribute('data-left')&&!!document.getElementById('input-new')"))
+
+    def add(name):
+        """A new input of the chosen source, by hand."""
+        page.press("#input-new input[name=name]")
+        page.type(name)
+        leave()
+        page.key("Enter")
 
     def send(where, op):
         """The button, pressed; a form in a closed disclosure is opened first."""
         page.run("(()=>{const b=document.querySelector(%s+' button[value=%s]');const d=b.closest('details');if(d)d.open=true;b.scrollIntoView({block:'center'});return 1})()" % (json.dumps(where), op))
+        leave()
         page.press("%s button[value=%s]" % (where, op))
 
     offered = lambda: page.run("[...document.querySelectorAll('#input-new option')].filter(o=>!o.disabled).map(o=>o.textContent).join('|')")
     own = "|".join(["Color bars", "Black", "Program feed", "Preview feed"] + ["Virtual input of #%d · %s" % row[:2] for row in first])
     check("bars, black, the feeds and every input are offered, and no address or path", offered() == own, offered())
-    page.press("#input-new input[name=name]")
-    page.type("Mistake")
-    page.key("Enter")
+    add("Mistake")
     after("the mistaken input", lambda r: r[-1][1] == "Mistake")
     gone = rows()[-1][0]
     send("section.row", "undo")
     after("the undo", lambda r: len(r) == len(first))
-    page.press("#input-new input[name=name]")
-    page.type("Test card")
-    page.key("Enter")
+    add("Test card")
     after("the new input", lambda r: len(r) == len(first) + 1)
     new = rows()[-1][0]
     check("Enter adds it at the end, with its name", rows()[-1][1:] == ("Test card", False), str(rows()[-1]))
@@ -74,9 +82,7 @@ def run(browser, held):
 
     # A second input of the one on air, with a look of its own.
     page.run("(()=>{const s=document.querySelector('#input-new select');s.value='input-%d';return 1})()" % air)
-    page.press("#input-new input[name=name]")
-    page.type("Close-up")
-    page.key("Enter")
+    add("Close-up")
     after("the virtual input", lambda r: r[-1][1] == "Close-up")
     close = rows()[-1][0]
     seen = lambda n: [i for i in show.status()["inputs"] if i["id"] == n][0]

@@ -73,6 +73,11 @@ priv fn free_input(state: freemix.api.ApiStatusView) -> freemix.protocol.WireInp
     freemix.protocol.WireInputId { value: last + 1 }
 }
 
+priv fn saved_look(state: freemix.api.ApiStatusView, id: u64) -> Option<freemix.protocol.WireInputLook> {
+    for item in state.inputs { if item.id == id { return item.look.clone() } }
+    .None
+}
+
 /// The commands of this file; the page's revision goes with each.
 priv fn input_command(form: str, state: freemix.api.ApiStatusView) -> freemix.protocol.CommandPayload fails { freemix.api.ApiError } {
     let op = field(form, "op")
@@ -93,7 +98,7 @@ priv fn input_command(form: str, state: freemix.api.ApiStatusView) -> freemix.pr
             if frames > freemix.protocol.MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES.to_u64() { fail bad_form() }
             .Delay { input, frames: frames.to_u32() }
         }
-        "input-look" => .Look { input, look: look_of_form(form)? },
+        "input-look" => .Look { input, look: look_of_form(form, saved_look(state, input.value))? },
         "input-close" | "input-open" => .Close { input, closed: op == "input-close" },
         _ => fail bad_form(),
     }

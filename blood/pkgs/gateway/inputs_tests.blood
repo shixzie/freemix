@@ -146,7 +146,7 @@ test "web inputs: a virtual input is made from any input and its look is edited,
                 let card = card_of(page_text(server, "/inputs?lang=en", editor), id)
                 assert card.contains("Virtual input with the source of <bdi>#${of} · ") && card.contains("value='input-look'") && !card_of(page_text(server, "/inputs?lang=en", editor), of).contains("input-look")
                 // What the page shows, sent back, changes nothing.
-                assert look_sent(card).contains("&opacity=255&effect-1=&effect-1-1=&effect-1-2=")
+                assert look_sent(card).contains("&opacity=255&camera-pan=&camera-tilt=&camera-zoom=&effect-1=&effect-1-1=&effect-1-2=")
                 assert act(server, editor, key, "revision=1&op=input-look&input=${id}&${look_sent(card)}").status == 303
                 assert freemix.ingress.Authority.snapshot()?.inputs[before.inputs.len()].look == row.look
 
@@ -166,7 +166,7 @@ test "web inputs: a virtual input is made from any input and its look is edited,
                 for lang in ["en", "es"] {
                     let html = page_text(server, "/inputs?lang=${lang}", editor)
                     let _ = wg_check("virtual input ${lang}", html)
-                    assert look_sent(card_of(html, id)) == "crop-x=10&crop-y=20&crop-width=640&crop-height=360&place-x=-5&place-y=0&place-width=960&place-height=540&mask-x=0&mask-y=1&mask-width=320&mask-height=180&mask-invert=yes&opacity=128&effect-1=flip&effect-1-1=1&effect-1-2=0&effect-2=blur&effect-2-1=4&effect-2-2=&effect-3=&effect-3-1=&effect-3-2="
+                    assert look_sent(card_of(html, id)) == "crop-x=10&crop-y=20&crop-width=640&crop-height=360&place-x=-5&place-y=0&place-width=960&place-height=540&mask-x=0&mask-y=1&mask-width=320&mask-height=180&mask-invert=yes&opacity=128&camera-pan=&camera-tilt=&camera-zoom=&effect-1=flip&effect-1-1=1&effect-1-2=0&effect-2=blur&effect-2-1=4&effect-3=&effect-3-1=&effect-3-2="
                     assert html.contains(if lang == "es" { ">Guardar aspecto</button>" } else { ">Save look</button>" })
                 }
 
@@ -202,14 +202,14 @@ test "web inputs: a look or a virtual input that cannot be is refused, and so is
                 // Not a form of this page.
                 for bad in ["", "&opacity=", "&opacity=256", "&opacity=-1", "&opacity=x", "&crop-x=1", "&crop-x=1&crop-y=&crop-width=9&crop-height=9", "&crop-x=-1&crop-y=0&crop-width=9&crop-height=9",
                     "&crop-x=0&crop-y=0&crop-width=0&crop-height=9", "&place-x=0&place-y=0&place-width=65537&place-height=9", "&place-x=-65537&place-y=0&place-width=9&place-height=9",
-                    "&mask-x=0&mask-y=0&mask-width=1.5&mask-height=9", "&mask-invert=yes", "&effect-1=melt&effect-1-1=1", "&effect-1=blur&effect-1-1=", "&effect-1=flip&effect-1-1=1", "&effect-1=blur&effect-1-1=1001",
+                    "&mask-x=0&mask-y=0&mask-width=1.5&mask-height=9", "&mask-invert=yes", "&effect-1=melt&effect-1-1=1", "&effect-1=blur&effect-1-1=", "&effect-1=flip&effect-1-1=1", "&effect-1=blur&effect-1-1=17", "&effect-1=levels&effect-1-1=9&effect-1-2=9",
                     "&effect-9=blur&effect-9-1=1"] {
                     let status = act(server, editor, key, "${look}${bad}").status
                     if status != 400 { assert "${bad}: ${status}" == "" }
                 }
                 // The show itself says no: out of the picture, out of range, no look of its own, no such input.
                 for bad in ["${look}&crop-x=0&crop-y=0&crop-width=60000&crop-height=9", "${look}&crop-x=0&crop-y=0&crop-width=9&crop-height=9&mask-x=5&mask-y=0&mask-width=5&mask-height=9",
-                    "${look}&effect-1=blur&effect-1-1=17", "${look}&effect-1=levels&effect-1-1=9&effect-1-2=9", "revision=1&op=input-look&input=${of}&opacity=5", "revision=1&op=input-look&input=99&opacity=5",
+                    "revision=1&op=input-look&input=${of}&opacity=5", "revision=1&op=input-look&input=99&opacity=5",
                     "revision=1&op=input-add&source=input-99&name=a", "revision=1&op=input-replace&source=input-${of}&input=${before.inputs[2].input.value}"] {
                     let status = act(server, editor, key, bad).status
                     if status == 303 || status == 400 { assert "${bad}: ${status}" == "" }
@@ -252,4 +252,94 @@ test "web inputs: a padlock on a virtual input takes its look off the page and s
 priv fn wg_reason(key: str) -> str {
     for row in web_guides() { if row.key == key { return row.en.clone() } }
     ""
+}
+
+test "web inputs: a refused look says in both languages what is wrong with it, and nothing of it is saved" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
+        provide { Browser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let editor = extract(authenticate(server, "editor"), COOKIE)
+            let key = csrf_value(server.call(get("/inputs", editor)))
+            let of = freemix.ingress.Authority.snapshot()?.inputs[0].input.value
+            assert act(server, editor, key, "revision=0&op=input-add&source=input-${of}&name=Small").status == 303
+            let made = freemix.ingress.Authority.snapshot()?
+            let id = made.inputs[made.inputs.len() - 1].input.value
+            assert act(server, editor, key, "revision=1&op=input-look&input=${id}&mask-x=0&mask-y=0&mask-width=320&mask-height=180&effect-1=blur&effect-1-1=4&effect-2=sharpen&effect-2-1=30").status == 303
+            let saved = freemix.ingress.Authority.snapshot()?
+            let look = "revision=${saved.revision}&op=input-look&input=${id}"
+            let cases: Vec<(str, u16, str, str)> = [
+                // The mask fitted until the crop was made smaller.
+                ("&crop-x=0&crop-y=0&crop-width=100&crop-height=100", 422, "Mask: enter four whole numbers inside the picture that the crop leaves, or leave all four empty.", "Máscara: escribe cuatro números enteros dentro de la imagen que deja el recorte o deja los cuatro vacíos."),
+                ("&crop-x=0&crop-y=0&crop-width=60000&crop-height=9", 422, "Crop: enter four whole numbers inside the show's picture, or leave all four empty.", "Recorte: escribe cuatro números enteros dentro de la imagen de la producción o deja los cuatro vacíos."),
+                ("&crop-x=0&crop-y=0&crop-width=&crop-height=9", 400, "Crop: enter four", "Recorte: escribe cuatro"),
+                ("&place-x=1", 400, "Place in the picture: enter four", "Lugar en la imagen: escribe cuatro"),
+                ("&mask-x=0&mask-y=0&mask-width=x&mask-height=9", 400, "Mask: enter four", "Máscara: escribe cuatro"),
+                ("&opacity=256", 400, "Opacity: enter a whole number from 0 to 255.", "Opacidad: escribe un número entero de 0 a 255."),
+                ("&camera-pan=1&camera-tilt=&camera-zoom=", 400, "Camera position: enter pan and tilt from -32768 to 32767", "Posición de la cámara: escribe giro e inclinación entre -32768 y 32767"),
+                ("&camera-pan=32768&camera-tilt=0&camera-zoom=", 400, "Camera position: enter", "Posición de la cámara: escribe"),
+                ("&effect-1=saturation&effect-1-1=5&effect-2=blur&effect-2-1=", 400, "Effect 2, Blur: enter a whole number from 0 to 16.", "Efecto 2, Desenfoque: escribe un número entero de 0 a 16."),
+                ("&effect-1=blur&effect-1-1=17", 400, "Effect 1, Blur: enter a whole number from 0 to 16.", "Efecto 1, Desenfoque: escribe un número entero de 0 a 16."),
+                ("&effect-1=flip&effect-1-1=1&effect-1-2=2", 400, "Effect 1, Flip: enter two whole numbers from 0 to 1.", "Efecto 1, Voltear: escribe dos números enteros de 0 a 1."),
+                ("&effect-1=levels&effect-1-1=9&effect-1-2=9", 400, "Effect 1, Levels: enter two whole numbers from 0 to 255, black below white.", "Efecto 1, Niveles: escribe dos números enteros de 0 a 255, el negro menor que el blanco."),
+                // A field that is there and cannot be read is not taken for a missing one.
+                ("&effect-1=blur&effect-1-1=4&effect-2=%zz&effect-2-1=30", 400, "Request rejected.", "Solicitud rechazada."),
+                ("&effect-1=blur&effect-1-1=4&effect-%zz=sharpen&effect-2-1=30", 400, "Request rejected.", "Solicitud rechazada."),
+                ("&effect-1=blur&effect-1-1=9&opacity=%f", 400, "Request rejected.", "Solicitud rechazada."),
+                ("&opacity=9&mask-x=%&mask-y=0&mask-width=9&mask-height=9", 400, "Request rejected.", "Solicitud rechazada."),
+            ]
+            for (body, status, en, es) in cases {
+                for (lang, words) in [("en", en), ("es", es)] {
+                    let res = server.call(post("/action?lang=${lang}", editor, "csrf=${key}&page=/inputs&${look}${body}"))
+                    let html = res.body_text() ?? ""
+                    if res.status != status || !html.contains("<h1>${words}") { assert "${lang} ${body}: ${res.status} ${html}" == "" }
+                }
+            }
+            // Another edit in between is still said to be that.
+            let late = server.call(post("/action?lang=en", editor, "csrf=${key}&revision=0&op=input-look&input=${id}&opacity=5"))
+            assert late.status == 409 && (late.body_text() ?? "").contains("State conflict.")
+            assert freemix.ingress.Authority.snapshot()?.inputs == saved.inputs
+
+            // A saved effect has its own limits and fields, and keeps its kind; the empty line takes any.
+            let card = card_of(page_text(server, "/inputs?lang=en", editor), id)
+            assert card.contains("<input name='effect-1-1' type='number' min='0' max='16' value='4'") && card.contains("<input name='effect-2-1' type='number' min='0' max='1000' value='30'")
+            assert !card.contains("name='effect-1-2'") && card.contains("<input name='effect-3-2' type='number' min='-100' max='1000' value=''")
+            assert std.text.count(card, "<option value='blur'") == 2 && std.text.count(card, "<option value='flip'") == 1
+        } }
+    }
+}
+
+test "web inputs: every effect of the show has a name on the page, in both languages" {
+    for (kind, _, _, _) in freemix.types.LAYER_EFFECTS { assert look_effect_name(false, kind) != kind && look_effect_name(true, kind) != kind }
+}
+
+test "web inputs: the camera position of a virtual input is set, kept out of other edits and taken away" {
+    let none = freemix.protocol.WireInputLook {}
+    let at: freemix.protocol.WireCameraPlace = .At { pan: -5, tilt: 6, zoom: .Some(700) }
+    let sent = "opacity=9&camera-pan=-5&camera-tilt=6&camera-zoom=700"
+    assert look_of_form(sent, .Some(freemix.protocol.WireInputLook { camera: .Some(.None) }))?.camera == .Some(at)
+    // The camera moves on an edit of its position alone, not on one of the opacity.
+    assert look_of_form(sent, .Some(freemix.protocol.WireInputLook { camera: .Some(at) }))? == freemix.protocol.WireInputLook { opacity: .Some(9) }
+    assert look_of_form("camera-pan=1&camera-tilt=2&camera-zoom=", .Some(none.clone()))?.camera == .Some(.At { pan: 1, tilt: 2, zoom: .None })
+    assert look_of_form("opacity=9&camera-pan=&camera-tilt=&camera-zoom=", .Some(freemix.protocol.WireInputLook { camera: .Some(at) }))?.camera == .Some(.None)
+    let html = look_camera_fields(false, at)
+    assert html.contains("name='camera-pan' type='number' min='-32768' max='32767' value='-5'") && html.contains("name='camera-zoom' type='number' min='0' max='65535' value='700'")
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
+        provide { Browser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let editor = extract(authenticate(server, "editor"), COOKIE)
+            let key = csrf_value(server.call(get("/inputs", editor)))
+            let first = freemix.ingress.Authority.snapshot()?
+            assert act(server, editor, key, "revision=0&op=input-add&source=input-${first.inputs[0].input.value}&name=Wide").status == 303
+            let at_end = first.inputs.len()
+            let id = freemix.ingress.Authority.snapshot()?.inputs[at_end].input.value
+            assert act(server, editor, key, "revision=1&op=input-look&input=${id}&${sent}").status == 303
+            let made = freemix.ingress.Authority.snapshot()?
+            assert made.inputs[at_end].look is .Some(look) && look.camera == .Some(at) && look.opacity == .Some(9)
+            assert look_sent(card_of(page_text(server, "/inputs?lang=en", editor), id)).contains("&camera-pan=-5&camera-tilt=6&camera-zoom=700&")
+            assert act(server, editor, key, "revision=${made.revision}&op=input-look&input=${id}&camera-pan=&camera-tilt=&camera-zoom=").status == 303
+            assert freemix.ingress.Authority.snapshot()?.inputs[at_end].look is .Some(look) && look.camera == .Some(.None) && look.opacity == .Some(9)
+        } }
+    }
 }
