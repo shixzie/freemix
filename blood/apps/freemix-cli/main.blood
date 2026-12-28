@@ -28,8 +28,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 for problem in problems { std.sys.Stdio.eprintln("warning: ${problem.message()}") }
                 files = loaded
             }
-            let environment: Vec<str> = []
-            for name in LANGUAGE_VARIABLES { environment.push(std.sys.Env.var(name) ?? "") }
+            let environment = language_environment()
             provide { freemix.catalog.Catalogs.Loaded(move files) } {
                 let tag = language_tag(options.wanted, environment.view_of()) catch {
                     e => {
@@ -64,6 +63,13 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 code
             }
     } }
+}
+
+/// What this process was given for `LANGUAGE_VARIABLES`, in their order; empty where one is not set.
+priv fn language_environment() -> Vec<str> needs { std.sys.Env } {
+    let environment: Vec<str> = []
+    for name in LANGUAGE_VARIABLES { environment.push(std.sys.Env.var(name) ?? "") }
+    environment
 }
 
 /// The commands that need nothing but the files here.
