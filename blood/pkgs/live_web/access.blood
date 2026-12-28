@@ -236,6 +236,17 @@ priv fn viewers_full(mut v: Viewers, seats: u64, address: std.sys.IpAddr, now: u
     true
 }
 
+/// The answer to somebody whose session is still live, if it is.
+priv fn viewers_again(
+    mut v: Viewers, address: std.sys.IpAddr, current: Option<str>, seats: u64, now: u64,
+) -> Option<Result<str, Refusal>> {
+    let .Some(token) = current else { return .None }
+    let .Some(i) = viewers_find(v, token) else { return .None }
+    v.sessions[i].touch(now)
+    if !v.sessions[i].watching && viewers_full(mut v, seats, address, now) { return .Some(.Err(.Full)) }
+    .Some(.Ok(token.clone()))
+}
+
 /// Checks `pin` and opens a session named `fresh`, or keeps the caller's live one, so a page that
 /// joins again is not refused by the seat it already holds. One that lost its seat hears that the house is full.
 priv fn viewers_join(
@@ -262,13 +273,7 @@ priv fn viewers_join(
             return .Err(.Unauthorized)
         }
     }
-    if current is .Some(token) {
-        if viewers_find(v, token) is .Some(i) {
-            v.sessions[i].touch(now)
-            if !v.sessions[i].watching && viewers_full(mut v, access.max_viewers, address, now) { return .Err(.Full) }
-            return .Ok(token.clone())
-        }
-    }
+    if viewers_again(mut v, address, current, access.max_viewers, now) is .Some(answer) { return answer }
     if viewers_full(mut v, access.max_viewers, address, now) { return .Err(.Full) }
     if v.sessions.len() >= MAX_SESSIONS {
         // At most 32 sessions are watching, so one that is not always exists.
