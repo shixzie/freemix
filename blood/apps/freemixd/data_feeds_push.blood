@@ -20,22 +20,23 @@ priv fn feed_push_fresh(stamp: u64, wall_ms: u64) -> bool {
 
 /// Which doors for signed pushes are open in this run.
 @derive(Copy)
-priv struct PushDoors { feeds: bool = false }
+priv struct PushDoors { feeds: bool = false, social: bool = false }
 
 // Never inlined, so that `serve_listeners`, which mounts everything, does not grow by it.
 @inline(never)
-priv fn push_doors() -> PushDoors needs { DataFeeds } {
-    PushDoors { feeds: DataFeeds.enabled() }
+priv fn push_doors() -> PushDoors needs { DataFeeds, SocialDesk } {
+    PushDoors { feeds: DataFeeds.enabled(), social: SocialDesk.enabled() }
 }
 
 /// None for a path that takes no signed push now.
 priv fn push_door(path: str, doors: PushDoors) -> Option<PushDoor> {
     if doors.feeds && path.starts_with(FEED_PUSH_PATH) { return .Some(.Feed) }
+    if doors.social && path.starts_with(SOCIAL_ZOOM) { return .Some(.Social) }
     .None
 }
 
 @derive(Copy, Eq)
-priv enum PushDoor { Feed }
+priv enum PushDoor { Feed, Social }
 
 /// The refusal that the headers of a push alone call for, or None to read its body. The proof is a
 /// signature over the body, so only its length can be judged yet. That the source is unknown is not said
@@ -43,7 +44,7 @@ priv enum PushDoor { Feed }
 priv fn push_gate(req: http.Request, door: PushDoor, wall_ms: u64) -> Option<http.Response> {
     if sent_by_browser(req) { return .Some(feed_reply(403, "forbidden")) }
     let zoom = req.header("x-zm-signature") ?? ""
-    if !zoom.is_empty() {
+    if door == .Social || !zoom.is_empty() {
         if zoom.len() != 67 || !zoom.starts_with("v0=") { return .Some(feed_reply(401, "unauthorized")) }
         if freemix.data.zoom_hook_fresh(req.header("x-zm-request-timestamp") ?? "", wall_ms) { return .None }
     } else {
