@@ -1,7 +1,7 @@
 namespace freemix.data
 
 priv fn hr_word(hide: TitleHideRule, cell: DataValue) -> str fails { TitleMapperError } {
-    let (value, status) = fr_map(TitleFieldRule { hide: .Some(hide) }, .Text, cell, .None)?
+    let (value, status) = fr_map(TitleFieldRule { hide: .Some(hide.clone()) }, .Text, cell, .None)?
     if status != .Mapped { return "not mapped" }
     if value is .Some(.Text(word)) { word.clone() } else { "" }
 }
@@ -34,10 +34,10 @@ test "data feeds: a column that is not there is off, and the row is written all 
 
 test "data feeds: a hiding rule takes no other step and no empty word" {
     let hide: Option<TitleHideRule> = .Some(TitleHideRule {})
-    TitleFieldRule { hide }.validate(.Text)?
+    TitleFieldRule { hide: hide.clone() }.validate(.Text)?
     let long = std.text.repeat("x", TITLE_RULE_MAX_AFFIX_BYTES + 1)
     let bad: Vec<(TitleFieldRule, TitleFieldKind, TitleRuleProblem)> = [
-        (TitleFieldRule { hide }, .Number, .WrongKind), (TitleFieldRule { hide, trim: true }, .Text, .Hide),
+        (TitleFieldRule { hide: hide.clone() }, .Number, .WrongKind), (TitleFieldRule { hide: hide.clone(), trim: true }, .Text, .Hide),
         (TitleFieldRule { hide, number: .Some(TitleNumberScale {}) }, .Text, .Hide),
         (TitleFieldRule { hide: .Some(TitleHideRule { off_word: .Some(" ") }) }, .Text, .Hide),
         (TitleFieldRule { hide: .Some(TitleHideRule { off_word: .Some("a\nb") }) }, .Text, .Hide),
