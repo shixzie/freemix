@@ -127,6 +127,7 @@ class Editor(threading.Thread):
     def run(self):
         link = http.client.HTTPConnection(LOCAL, int(os.environ["HTTP_PORT"]), timeout=20)
         head = {"Authorization": "Bearer " + os.environ["FREEMIX_OPERATOR_TOKEN"], "Content-Type": "application/json"}
+        heard = time.monotonic()
         while not self.ended.wait(0.02):
             body = dict(input=2 + self.edits % 2, idempotency_key="ride-%d" % self.edits)
             try:
@@ -136,10 +137,14 @@ class Editor(threading.Thread):
             except OSError as error:
                 self.fault = repr(error)
                 return
+            # Not confirmed yet, because the disk is slow: the same press again, by the same key.
+            if reply.status == 503 and time.monotonic() - heard < 10:
+                continue
             if reply.status != 200:
                 self.fault = (reply.status, said[-300:])
                 return
             self.edits += 1
+            heard = time.monotonic()
 
 
 def ride():
