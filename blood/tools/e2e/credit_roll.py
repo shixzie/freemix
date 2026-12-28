@@ -1,12 +1,13 @@
 """The run behind credit_roll.sh. Two lines of large letters roll through a box over black. Of each recorded picture
-only the first and the last row with ink in the box are used, so neither the letters nor the coder matter."""
+only the first and the last row with ink in the box are used, so neither the letters nor the coder matter. The letters
+have an outline and a shadow, which reach out of the lines and must be gone at the end as well."""
 import json, os, secrets, subprocess, sys, time
 from data_daemon import BIN, Daemon
 from hostile_wire import Control
 
 ROOT = os.environ["FM_WORK"] + "/roll"
 W, H, TITLE, SPEED = 320, 180, 40, 120
-BOX_Y, BOX_H, SIZE, GAP = 10, 160, 56, 16
+BOX_Y, BOX_H, SIZE, GAP, LINE, SHADOW = 10, 160, 56, 16, 56, 6
 TEXT = "HH\nHH"
 # Pictures between a take and the first ink, at most: a line has some space above its letters.
 LEAD = 16
@@ -52,14 +53,16 @@ def new_show(name, rate):
 
 
 def credits(d, roll):
-    """The title, off air: one field, and one ticker that rolls."""
+    """The title, off air: one field, and one ticker that rolls. The edge is as bright as the letters, so that it counts as
+    ink, and the lines are as low as they may be."""
     white = {"red": 255, "green": 255, "blue": 255, "alpha": 255}
     d.agent("designs.create", {"title": str(TITLE), "name": "Credits", "preset": "blank", "width": W, "height": H}, "edit")
     d.agent("designs.putField", {"title": str(TITLE), "field": "1", "name": "Credits", "exposed": True, "text": TEXT}, "edit")
     d.agent("designs.putElement", {"title": str(TITLE), "definition": {
         "element": "1", "name": "Credits", "x": 0, "y": BOX_Y, "width": W, "height": BOX_H, "z": 0, "visible": True, "opacity": 255,
-        "style": {"family": "Sans", "weight": "bold", "size": SIZE, "color": white, "spacing": 0, "lineHeight": 0, "horizontal": "center", "vertical": "start",
-                  "fitMin": 0, "widthPermille": 1000, "maxLines": 0, "ellipsis": ""},
+        "style": {"family": "Sans", "weight": "bold", "size": SIZE, "color": white, "spacing": 0, "lineHeight": LINE, "horizontal": "center", "vertical": "start",
+                  "fitMin": 0, "widthPermille": 1000, "maxLines": 0, "ellipsis": "",
+                  "outline": {"color": white, "width": 2}, "shadow": {"color": white, "x": 0, "y": SHADOW}},
         "content": {"kind": "ticker", "field": "1", "right": False, "roll": roll, "speed": SPEED, "gap": GAP, "atMs": "0"}}}, "edit")
     page = d.agent("designs.elements", {"title": str(TITLE)})
     content = page["rows"][0]["content"]
@@ -163,10 +166,11 @@ def judge(name, seen, rate, roll):
         best = max((follow(part, first, rate, {"above": up, "below": up + tall - 1, "height": 2 * SIZE * 5 // 4}) for up in range(0, SIZE // 2)), key=lambda row: row[0])
         good, start, want = best
         steps = [part[a][0] - part[b][0] for a, b in zip(sorted(part), sorted(part)[1:]) if part[a] and part[b] and part[b][0] > BOX_Y]
-        need(good >= .97 * len(want), "%s, round %d: %d of %d pictures are where an even roll has them; steps %r" % (name, at + 1, good, len(want), steps))
+        # A busy machine may hold one picture, which is then in the wrong place and followed by a double step.
+        need(good >= len(want) - 1, "%s, round %d: %d of %d pictures are where an even roll has them; steps %r" % (name, at + 1, good, len(want), steps))
         base = SPEED * rate[1] // rate[0]
         held = sum(s == 0 for s in steps)
-        need(len(steps) > 20 and held <= .05 * len(steps) and sum(s in (base, base + 1) for s in steps) >= .9 * len(steps), "%s, round %d: the steps are %r" % (name, at + 1, steps))
+        need(len(steps) > 20 and held <= 1 and sum(s not in (base, base + 1) for s in steps) <= 2, "%s, round %d: the steps are %r" % (name, at + 1, steps))
         inked = [n for n in sorted(part) if part[n]]
         seconds = (inked[-1] - inked[0] + 1) * rate[1] / rate[0]
         need(abs(seconds - (BOX_H + tall) / SPEED) < 3 * rate[1] / rate[0], "%s, round %d: %.3f s from the first ink to the last" % (name, at + 1, seconds))
@@ -186,4 +190,5 @@ if __name__ == "__main__":
     os.makedirs(ROOT + "/home")
     case("once-5994", (60000, 1001), "once")
     case("once-2997", (30000, 1001), "once")
+    case("once-25", (25, 1), "once")
     case("again-5994", (60000, 1001), "repeat")
