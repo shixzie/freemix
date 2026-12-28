@@ -1,0 +1,12 @@
+namespace freemix.live_replay
+
+test "replay disks: the words of a fault are given once for the log, and a flood is counted" {
+    provide { ReplayDesk.Live(test_config("/t")) } {
+        for _ in 0..5 { ReplayFeed.fault("same") }
+        assert ReplayDesk.take_faults() == ["same"].to_vec() && ReplayDesk.health().faults == 5
+        for n in 0..40 { ReplayFeed.fault("fault ${n}") }
+        let told = ReplayDesk.take_faults()
+        assert told.len() == MAX_TOLD_FAULTS + 1 && told[0] == "fault 0" && told[MAX_TOLD_FAULTS] == "24 more faults"
+        assert ReplayDesk.take_faults().is_empty() && ReplayDesk.health().faults == 45
+    }
+}

@@ -821,6 +821,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
             close_session(mut live)
             return ok
         }
+        tell_replay_faults(mut live, std.sys.Clock.now() / 1_000_000)
         service_timed_images(mut live.images)
         service_sting_images(mut live.sting_images, mut live.stingers, mut live.images, mut live.video)
         poll_helpers(mut live.cameras)
