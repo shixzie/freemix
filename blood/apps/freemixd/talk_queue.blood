@@ -9,6 +9,10 @@ namespace freemixd_main
 // sized by the longest one of the lease. The desk moves everything that came
 // since the last tick at once, so the length of a post is only known there: in
 // a show at 25 two posts of 20 ms arrive here together.
+//
+// One session talks at a time, and this queue is only its. What its posts cost
+// is paid by its own sound: a guest's voice has a queue of its own, made for
+// one tick whatever anybody posts, and the next lease starts with a new one.
 
 /// The first samples after silence that was added here rise from zero.
 priv const TALK_FADE: u64 = 240
@@ -30,7 +34,10 @@ priv fn talk_mic_config(base: freemix.audio.SourceSyncConfig, post: u64) -> free
 /// too little was the end of the sound and no fault. How many frames fit.
 priv fn ready_talk_mic(mut t: Talkback, post: u64, paused: bool) -> u64 {
     let .Some(seat) = t.seat.take() else { return 0 }
-    if !paused { seat.short += seat.missed }
+    if !paused {
+        seat.short += seat.missed
+        t.mic_short += seat.missed
+    }
     seat.missed = 0
     if post > seat.post {
         seat.post = post

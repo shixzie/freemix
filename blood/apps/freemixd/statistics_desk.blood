@@ -30,6 +30,8 @@ pub struct ShowFacts {
     pub costs: Vec<freemix.daemon_statistics.PictureCost> = []
     /// Each granted sound output: its name, underruns, and gaps if its player tells them.
     pub sounds: Vec<(str, u64, Option<u64>)> = []
+    /// Holes at the speakers of capture nodes and in the producer's microphone.
+    pub shortages: Vec<freemix.protocol.StatisticsRow> = []
     /// Running source clocks at the last health measurement.
     pub corrections: Vec<freemix.protocol.StatisticsRow> = []
 }
@@ -457,9 +459,10 @@ priv fn desk_rows(host: freemix.daemon_statistics.HostSample, show: freemix.daem
         if again > 0 || fault.is_some() { troubled += 1 }
         if troubled >= PAGE_ROOM { break }
     }
-    let sound = 2 * facts.sounds.len() + facts.corrections.len()
+    let sound = 2 * facts.sounds.len() + facts.shortages.len() + facts.corrections.len()
     let rows = statistics_rows(host, show, facts, answers, sound + pages + last, sound + troubled)
     sound_rows(facts.sounds, mut rows)
+    for row in facts.shortages { if rows.len() < freemix.protocol.MAX_STATISTICS_ROWS { rows.push(row.clone()) } }
     for row in facts.corrections {
         if rows.len() >= freemix.protocol.MAX_STATISTICS_ROWS { break }
         rows.push(row.clone())

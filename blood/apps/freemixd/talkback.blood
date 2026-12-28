@@ -74,6 +74,8 @@ priv struct Talkback {
     linked: Vec<(u64, u64)> = []
     seat: Option<TalkSeat> = .None
     seats: u64 = 0
+    /// `short` of all seats so far.
+    mic_short: u64 = 0
     /// This tick's talkers and length.
     talk: Vec<freemix.live_audio.TalkBlock> = []
     frames: u64 = 0

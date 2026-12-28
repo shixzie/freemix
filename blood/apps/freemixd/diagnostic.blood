@@ -339,6 +339,7 @@ priv fn show_facts(live: MediaState, status: MediaStatus) -> ShowFacts {
     let out = ShowFacts { costs: live.costs.clone() }
     if timecode_trouble(live.timecode) is .Some(t) { out.timecode = .Some((t.free_ms / 1_000, t.jumps)) }
     for (name, s) in sound_outputs(status) { out.sounds.push((name.clone(), s.underruns, s.device_gaps)) }
+    if status.relay is .Some(r) { out.shortages = node_shortage_rows(r.returns) }
     for d in status.destinations {
         if d.generation == 0 || !d.desired || !(d.state is "live" | "congested" | "recording" | "running") { continue }
         out.encoders.push(encoder_counters(live, d))
@@ -346,7 +347,10 @@ priv fn show_facts(live: MediaState, status: MediaStatus) -> ShowFacts {
     for slot in live.destinations {
         if storage_directory(slot) is .Some(dir) && !out.volumes.contains(dir) && out.volumes.len() < 16 { out.volumes.push(dir) }
     }
-    if live.guests is .Some(g) { out.returns = .Some(g.pictures.tallies.clone()) }
+    if live.guests is .Some(g) {
+        out.returns = .Some(g.pictures.tallies.clone())
+        for row in talk_shortage_rows(g.talk) { out.shortages.push(row.clone()) }
+    }
     out.scenes = live.video.scene_reuse()
     out.texture = texture_rows(live.texture)
     out.visuals = visual_rows(live.visuals)

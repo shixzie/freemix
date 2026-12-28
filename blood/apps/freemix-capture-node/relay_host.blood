@@ -345,7 +345,7 @@ priv fn host_speak(mut h: RelayHost, now_ns: u64) needs { std.sys.Fs, std.sys.En
     let .Some(s) = h.speaker.take() else { return }
     let blocks = h.node.take_heard()
     if speaker_turn(mut s, mut h.retiring, blocks, now_ns) is .Some(text) { host_trouble(mut h, text) }
-    h.node.speaker_short(s.short, now_ns)
+    h.node.speaker_short(s.short)
     h.speaker = .Some(move s)
 }
 
