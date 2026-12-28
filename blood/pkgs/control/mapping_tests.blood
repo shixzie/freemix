@@ -443,7 +443,7 @@ test "mapping: page navigate playlist replay reel and scripts" {
         0,
     ) {
         .Ok(plan) => match plan.commands[0] {
-            .ReplayControl { operation: .Seek { position_ms } } => assert position_ms == 100 + 5 * 33,
+            .ReplayControl { operation: .Seek { position_ms } } => assert position_ms == 266,
             _ => assert false,
         }
         .Err(_) => assert false,

@@ -29,11 +29,7 @@ pub fn ms_to_frames(show: freemix.engine.ShowState, ms: u64) -> u32 {
 
 /// Converts whole output frames to milliseconds at the show frame rate.
 pub fn frames_to_ms(show: freemix.engine.ShowState, frames: u64) -> u64 {
-    let rate = show.frame_rate
-    if rate.num == 0 { return frames.saturating_mul(show.frame_ms()) }
-    let scale = rate.den.saturating_mul(1_000)
-    let whole = (frames / rate.num).saturating_mul(scale)
-    whole.saturating_add((frames % rate.num).saturating_mul(scale) / rate.num)
+    show.frames_as_ms(frames)
 }
 
 pub fn auto_transition_kind(kind: freemix.protocol.AutoTransitionKind) -> freemix.switcher.TransitionKind {
@@ -195,17 +191,13 @@ fn replay_operation_to_engine(
             if frames == 0 {
                 return .Err(ControlRefusal.invalid("operation", "invalid_step", "replay step must be nonzero"))
             }
-            let frame_ms = show.frame_ms().to_i64()
-            let delta = frames.to_i64() * frame_ms
-            let current = show.replay.position_ms.to_i64()
-            let raw = current + delta
-            let target: u64 = if raw <= 0 {
-                0
-            } else if raw >= show.replay.duration_ms.to_i64() {
-                show.replay.duration_ms
-            } else {
-                raw.to_u64()
-            }
+            // From the frame nearest to the position, so that ten steps go as far as one of ten.
+            let rate = show.frame_rate
+            let whole = std.num.max(rate.den.saturating_mul(1_000), 1)
+            let at = show.replay.position_ms.saturating_mul(rate.num).saturating_add(whole / 2) / whole
+            let by = std.i64.unsigned_abs(frames.to_i64())
+            let next = if frames < 0 { at.saturating_sub(by) } else { at.saturating_add(by) }
+            let target = std.num.min(frames_to_ms(show, next), show.replay.duration_ms)
             .Ok(freemix.engine.ReplayOperation.Seek { position_ms: target })
         }
         .Live { input, live } => {
