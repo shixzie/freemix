@@ -380,14 +380,22 @@ VERSION = protocol()
 
 class Watch(threading.Thread):
     """Asks for the frame number all the time: it must go on, and the answers, which come from the loop that runs
-    the show, must not be late."""
+    the show, must not be late. With every answer it notes what the kernel counted for the show's thread, so that a
+    stand tells a show that waited for a processor from one that was held."""
 
     def __init__(self, d):
         super().__init__(daemon=True)
-        self.d, self.on, self.rows = d, True, []
+        self.d, self.on, self.rows, self.own = d, True, [], ""
+        self.skipped = d.get("/api/audio/meters")["skipped_ticks"]
         self.start()
 
+    def thread(self, path):
+        """Milliseconds on a processor and in line for one, since the thread began."""
+        with open(path) as f: ran, waited = f.read().split()[:2]
+        return int(ran) / 1e6, int(waited) / 1e6
+
     def run(self):
+        self.own = "/proc/self/task/%d/schedstat" % threading.get_native_id()
         link = http.client.HTTPConnection("127.0.0.1", self.d.http, timeout=10)
         while self.on:
             began = time.perf_counter()
@@ -396,17 +404,27 @@ class Watch(threading.Thread):
                 frame = json.loads(link.getresponse().read())["frame"]
             except (OSError, http.client.HTTPException, ValueError, KeyError): return
             now = time.perf_counter()
-            self.rows.append((now, frame, (now - began) * 1000))
+            try: spent = self.thread("/proc/%d/task/%d/schedstat" % (self.d.child.pid, self.d.child.pid)) + self.thread(self.own)
+            except OSError: return
+            self.rows.append((now, frame, (now - began) * 1000, spent, time.time()))
             time.sleep(0.002)
 
     def stop(self, what):
         """Milliseconds: the median answer, the worst one, and the longest time without a new frame."""
         self.on = False
         self.join(12)
-        held, last = 0.0, self.rows[0]
+        held, last, stand = 0.0, self.rows[0], (self.rows[0], self.rows[0])
         for row in self.rows:
             if row[1] != last[1]:
-                held, last = max(held, row[0] - last[0]), row
+                if row[0] - last[0] > held: held, stand = row[0] - last[0], (last, row)
+                last = row
+        first, end = self.rows[0], self.rows[-1]
+        frames, (a, b) = max(1, end[1] - first[1]), stand
+        ran, waited, own_ran, own_waited = (y - x for x, y in zip(a[3], b[3]))
+        print("   %s: %d frames in %.1f s, %d ticks left out; the show's thread ran %.1f ms and stood in line %.1f ms for each frame" % (what, frames,
+            end[0] - first[0], self.d.get("/api/audio/meters")["skipped_ticks"] - self.skipped, (end[3][0] - first[3][0]) / frames, (end[3][1] - first[3][1]) / frames))
+        print("   its longest stand, %.0f ms up to %.3f: the show's thread ran %.0f ms, stood in line %.0f ms, slept %.0f ms, and the frame number went on by %d; this watcher stood in line %.0f ms, its slowest answer in there took %.0f ms" % (
+            held * 1000, b[4], ran, waited, max(0, held * 1000 - ran - waited), b[1] - a[1], own_waited, max(x[2] for x in self.rows if a[0] < x[0] <= b[0]) if held else 0))
         ms = [r[2] for r in self.rows]
         check(self.d.child.poll() is None and held < 0.2 and self.rows[-1][1] > self.rows[0][1], what + ": the frame counter went on; longest stand %.0f ms" % (held * 1000))
         return statistics.median(ms), max(ms), held * 1000
@@ -545,7 +563,7 @@ def commands():
     refused("a script", c.ask(script(7, "# %s\ncut\n" % text), now()))
     accepted("a script", c.ask(script(7, "cut\n"), now()))
     # A module that somebody puts into the folder while the show runs. No child had it when the show was opened, so the daemon
-    # does not read it. It has to be sent, or the show opened again: see below.
+    # does not read it. It has to be sent: a new start clears away what no script names, see below.
     beside, script_of = {}, lambda digest, data: "# freemix-wasm 1 sha256=%s bytes=%d\nneeds none\nstop\n" % (digest, len(data))
     for name in ("fresh", text):
         data = module(name)
@@ -638,7 +656,9 @@ def commands():
     d = Daemon(show)
     check(d.status()["revision"] >= revision and "NOT OPENED" not in d.said(), "the show opens again")
     c = Control(d)
-    accepted("a script with a module that a child had when the show was opened", c.ask(script(8, beside["fresh"][1]), now()))
+    check(not os.path.exists(beside["fresh"][0]), "a module that nothing names is cleared away at a start")
+    send_module(c, module("fresh"))
+    accepted("a script with the same module, sent", c.ask(script(8, beside["fresh"][1]), now()))
     # A crash of the checker is no outcome that could be unknown: the same key asks again.
     refused("the first edit after a new start", c.ask(edit(41, rename(text)), d.status()["revision"], key))
     c = Control(d)
