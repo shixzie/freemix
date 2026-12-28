@@ -1,0 +1,155 @@
+namespace freemixd_main
+
+// Camera buttons of a control surface (IN-028), on the way to the PTZ desk.
+// The desk checks the grant, the role and who holds the camera, as it does for
+// everyone else. A press needs no frame and no journal, and neither does the
+// release that stops the motor.
+
+/// The show and its cameras, read and moved under the authority lock.
+pub service SurfaceCamera default SurfaceCamera.Off {
+    /// The input whose camera this input shows, and the position that a
+    /// virtual input keeps. Nothing if the show has no such open input.
+    fn camera_of(input: u64) -> Option<(u64, Option<freemix.protocol.WireCameraPlace>)>
+    /// Nothing while this daemon has no cameras.
+    fn camera_status(caller: freemix.ingress.CallerContext, now_ms: u64) -> Option<freemix.protocol.PtzDeskStatus>
+    /// Whether the desk took the order.
+    fn camera_order(caller: freemix.ingress.CallerContext, id: str, command: freemix.protocol.PtzCommand, now_ms: u64) -> bool
+}
+
+pub layer SurfaceCamera.Off: SurfaceCamera {
+    fn camera_of(input: u64) -> Option<(u64, Option<freemix.protocol.WireCameraPlace>)> { .None }
+    fn camera_status(caller: freemix.ingress.CallerContext, now_ms: u64) -> Option<freemix.protocol.PtzDeskStatus> { .None }
+    fn camera_order(caller: freemix.ingress.CallerContext, id: str, command: freemix.protocol.PtzCommand, now_ms: u64) -> bool { false }
+}
+
+/// For `camera_of`, under the authority lock.
+priv fn surface_camera_of(core: freemix.control.ControlCore, input: u64) -> Option<(u64, Option<freemix.protocol.WireCameraPlace>)> {
+    let show = freemix.engine.authority_show_view(core.engine)
+    let id = freemix.types.InputId { value: input }
+    let i = show.input_index(id)?
+    let source = freemix.live_video.open_source(show, id)?
+    let place: Option<freemix.protocol.WireCameraPlace> = .None
+    if show.inputs[i].saved_kind is .Some(.Alias { camera: .Some(at), .. }) { place = .Some(.At { pan: at.pan, tilt: at.tilt, zoom: at.zoom }) }
+    .Some((source.value, place))
+}
+
+/// The parser gives camera motion only to devices with the operator role.
+priv fn surface_camera_caller() -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: SURFACE_PRINCIPAL_ID, session_id: SURFACE_PRINCIPAL_ID, role: .Operator, via: .Some(.Surface) }
+}
+
+/// Camera buttons among bytes that a device just sent, in their order.
+priv fn surface_camera_edges(mut cameras: freemix.automation.SurfaceCameras, device: u64, generation: u64, bytes: [u8], now_ms: u64)
+    needs { SurfaceCamera } {
+    for edge in cameras.receive(device, generation, bytes, now_ms) {
+        if !edge.pressed {
+            cameras.release(edge)
+            continue
+        }
+        let .Some((camera, place)) = SurfaceCamera.camera_of(edge.input) else {
+            cameras.stats.unknown += 1
+            continue
+        }
+        // Only a virtual input keeps a position, and only one that has it can give it.
+        if (edge.act is .Store && camera == edge.input) || (edge.act is .Go && place.is_none()) {
+            cameras.stats.refused += 1
+            continue
+        }
+        cameras.press(edge, camera, now_ms)
+    }
+}
+
+/// Sends what the held buttons need. In every turn of the reactor.
+priv fn surface_camera_turn(mut cameras: freemix.automation.SurfaceCameras, run: u64, mut next_request: u64, now_ms: u64)
+    needs { SurfaceCamera, freemix.ingress.Authority } {
+    if !cameras.used() { return }
+    let caller = surface_camera_caller()
+    let news: Option<freemix.protocol.PtzDeskStatus> = .None
+    // A bound for one turn. What is left comes in the next.
+    for _ in 0..64 {
+        let .Some(step) = cameras.hands.next(now_ms) else { return }
+        next_request += 1
+        let id = "surface:${run}:${next_request}"
+        match step {
+            .Read(number) => {
+                news = SurfaceCamera.camera_status(caller, now_ms)
+                let rows: Vec<freemix.automation.CameraNews> = []
+                if news is .Some(status) { rows = surface_camera_news(status) }
+                cameras.stats.unknown += cameras.hands.told(number, rows, now_ms).len()
+            }
+            .Stop { input, .. } => {
+                if SurfaceCamera.camera_order(caller, id, .Stop { input: freemix.protocol.WireInputId { value: input } }, now_ms) {
+                    cameras.stats.sent += 1
+                    cameras.stats.stops += 1
+                } else { cameras.stats.refused += 1 }
+            }
+            .Drive { input, turn, aim, pan, tilt, zoom, hold_ms } => {
+                let command = freemix.protocol.PtzCommand.Drive { target: surface_camera_target(input, aim), serial: aim.serial, pan, tilt, zoom, focus: 0, hold_ms }
+                if SurfaceCamera.camera_order(caller, id, command, now_ms) { cameras.stats.sent += 1 } else {
+                    cameras.stats.refused += 1
+                    let _ = cameras.hands.refused(input, turn)
+                }
+            }
+            .Late { .. } => cameras.stats.refused += 1
+            .Once { input, aim, act, kept } => {
+                let done = if act is .Store { surface_camera_keep(news, input, kept, id) }
+                    else { surface_camera_once(input, aim, act, kept, id, caller, now_ms) }
+                if done { cameras.stats.sent += 1 } else { cameras.stats.refused += 1 }
+            }
+        }
+    }
+}
+
+priv fn surface_camera_news(status: freemix.protocol.PtzDeskStatus) -> Vec<freemix.automation.CameraNews> {
+    let rows: Vec<freemix.automation.CameraNews> = []
+    for row in status.cameras {
+        let aim: Option<freemix.automation.CameraAim> = if row.state == .Connecting { .None } else {
+            .Some(freemix.automation.CameraAim { run: status.run, generation: row.generation, epoch: row.epoch, serial: row.serial })
+        }
+        rows.push(freemix.automation.CameraNews { input: row.input.value, aim, rests: row.settled == .Some(true) && !row.held })
+    }
+    rows
+}
+
+priv fn surface_camera_target(input: u64, aim: freemix.automation.CameraAim) -> freemix.protocol.PtzTarget {
+    freemix.protocol.PtzTarget { input: freemix.protocol.WireInputId { value: input }, run: aim.run, generation: aim.generation, epoch: aim.epoch }
+}
+
+priv fn surface_camera_once(input: u64, aim: freemix.automation.CameraAim, act: freemix.automation.CameraAct, kept: u64, id: str,
+    caller: freemix.ingress.CallerContext, now_ms: u64) -> bool needs { SurfaceCamera } {
+    let target = surface_camera_target(input, aim)
+    let command: freemix.protocol.PtzCommand = match act {
+        .Home => .Home { target }
+        .Recall(slot) => .Recall { target, slot }
+        .Go => {
+            let .Some((_, .Some(.At { pan, tilt, zoom }))) = SurfaceCamera.camera_of(kept) else { return false }
+            .Place { target, pan, tilt, zoom }
+        }
+        _ => return false
+    }
+    SurfaceCamera.camera_order(caller, id, command, now_ms)
+}
+
+/// An ordinary edit of the show, made as graphics: the journal records it and
+/// undo takes it back. The rest of the look is absent and so stays as it is.
+priv fn surface_camera_keep(news: Option<freemix.protocol.PtzDeskStatus>, input: u64, kept: u64, id: str) -> bool needs { freemix.ingress.Authority } {
+    let at: Option<freemix.protocol.PtzDeskPosition> = .None
+    if news is .Some(status) { for row in status.cameras { if row.input.value == input { at = row.position } } }
+    let .Some(place) = at else { return false }
+    let look = freemix.protocol.WireInputLook { camera: .Some(.At { pan: place.pan, tilt: place.tilt, zoom: place.zoom }) }
+    let command = surface_deck_command(id, .None, .Inputs { operation: .Look { input: freemix.protocol.WireInputId { value: kept }, look } })
+    let caller = freemix.ingress.CallerContext {
+        principal_id: SURFACE_PRINCIPAL_ID, session_id: SURFACE_PRINCIPAL_ID, role: .Graphics, via: .Some(.Surface),
+    }
+    !(surface_result(try freemix.ingress.submit_now(caller, command)) is .Err(.Refused))
+}
+
+/// Before the surfaces close or change their file: no camera goes on for the
+/// rest of its lease.
+priv fn surface_camera_leave(cameras: freemix.automation.SurfaceCameras, run: u64, mut next_request: u64, now_ms: u64) needs { SurfaceCamera } {
+    for input in cameras.hands.moving(now_ms) {
+        next_request += 1
+        let _ = SurfaceCamera.camera_order(surface_camera_caller(), "surface:${run}:${next_request}",
+            .Stop { input: freemix.protocol.WireInputId { value: input } }, now_ms)
+    }
+}

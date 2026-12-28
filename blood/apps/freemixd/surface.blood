@@ -76,6 +76,7 @@ pub struct SurfaceReport {
     pub motions: u64 = 0
     pub tally_sent: u64 = 0
     pub tally_unsent: u64 = 0
+    pub cameras: freemix.automation.SurfaceCameraStats = freemix.automation.SurfaceCameraStats {}
 }
 
 /// Faders, buttons and lamps, and beside them the encoders and wheels of the
@@ -84,6 +85,7 @@ priv struct SurfaceParts {
     desk: freemix.automation.SurfaceDesk
     knobs: freemix.automation.SurfaceKnobs
     wheels: freemix.automation.SurfaceWheels
+    cameras: freemix.automation.SurfaceCameras
     tallies: freemix.automation.SurfaceTallies
     screens: freemix.automation.SurfaceScreens
     /// For the devices that are a HUI.
@@ -141,6 +143,7 @@ priv fn surface_open(mut s: SurfaceState, plan: freemix.automation.SurfacePlan)
     s.report.devices = layout.devices.len()
     if !plan.wheels.is_empty() && s.links.is_empty() { s.links = [SurfaceDeckLink {}, SurfaceDeckLink {}] }
     s.parts = .Some(SurfaceParts {
+        cameras: freemix.automation.SurfaceCameras.new(layout),
         desk, knobs, wheels: freemix.automation.SurfaceWheels.new(plan), tallies: freemix.automation.SurfaceTallies.new(plan), screens, huis, replay: plan.uses_replay(),
     })
 }
@@ -245,7 +248,7 @@ priv fn surface_send_all(mut parts: SurfaceParts) {
 }
 
 priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now_ms: u64)
-    needs { std.sys.Net, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, freemix.ingress.Authority } {
+    needs { std.sys.Net, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, SurfaceCamera, freemix.ingress.Authority } {
     if s.polled_ms is .Some(last) && now_ms.saturating_sub(last) > freemix.automation.SURFACE_PRESS_MS { s.late = true }
     s.polled_ms = .Some(now_ms)
     let waiting = false
@@ -258,6 +261,7 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
         parts.desk.connection(i, generation, now_ms)
         parts.knobs.connection(i, generation)
         parts.wheels.connection(i, generation)
+        parts.cameras.connection(i, generation)
         parts.screens.connection(i, generation)
         there.push(generation.is_some())
         let .Some(current) = generation else { continue }
@@ -265,6 +269,8 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
         if bytes.is_empty() { continue }
         // While the operator teaches a control it must not move the show.
         if learning.is_some() && parts.desk.layout.devices[i].link is .Midi { name } && learning == .Some(name.clone()) {
+            // The release of a held button would be taken for a lesson.
+            parts.cameras.let_go(i)
             SurfaceBook.heard(bytes.view_of(), now_ms)
             continue
         }
@@ -272,7 +278,10 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
         parts.desk.receive(i, current, bytes.view_of(), now_ms)
         parts.knobs.receive(i, current, bytes.view_of(), now_ms)
         parts.wheels.receive(i, current, bytes.view_of(), now_ms)
+        surface_camera_edges(mut parts.cameras, i, current, bytes.view_of(), now_ms)
     }
+    surface_camera_turn(mut parts.cameras, run, mut s.next_request, now_ms)
+    s.report.cameras = parts.cameras.stats
     s.report.connected = connected
     surface_tell(mut s, there, now_ms)
 
@@ -341,6 +350,7 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
         if surface_send(s.sockets, parts.desk.layout.devices[message.device], message) {
             s.report.sent += 1
             parts.knobs.sent(message, now_ms)
+            parts.cameras.sent(message, now_ms)
         } else {
             s.report.unsent += 1
             failed.push(message.device)
@@ -386,8 +396,10 @@ priv fn surface_send_screens(mut s: SurfaceState, mut parts: SurfaceParts, view:
 
 /// Goes over to an edited file. Every device starts over, so nothing that one
 /// held under the old file goes on.
-priv fn surface_reopen(mut s: SurfaceState, plan: freemix.automation.SurfacePlan) needs { std.sys.Net, std.os.Libc, SurfaceMidi, SurfaceBook } {
+priv fn surface_reopen(mut s: SurfaceState, plan: freemix.automation.SurfacePlan, run: u64, now_ms: u64)
+    needs { std.sys.Net, std.os.Libc, SurfaceMidi, SurfaceBook, SurfaceCamera } {
     if s.parts.take() is .Some(parts) {
+        surface_camera_leave(parts.cameras, run, mut s.next_request, now_ms)
         surface_dark(mut s, parts.desk, parts.screens)
         surface_dark_tally(s.sockets, parts.tallies)
     }
@@ -418,7 +430,7 @@ priv fn surface_dark(mut s: SurfaceState, desk: freemix.automation.SurfaceDesk, 
 }
 
 pub layer ControlSurface.Live(config: SurfaceConfig): ControlSurface
-    needs { std.sys.Net, std.os.Libc, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, freemix.ingress.Authority } {
+    needs { std.sys.Net, std.os.Libc, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, SurfaceCamera, freemix.ingress.Authority } {
     let state: std.sync.Mutex<SurfaceState> = std.sync.Mutex.new(SurfaceState {})
 
     fn open() -> u64 fails { SurfaceOpenError } {
@@ -432,7 +444,7 @@ pub layer ControlSurface.Live(config: SurfaceConfig): ControlSurface
 
     fn poll_once(now_ms: u64) {
         state.with { mut s =>
-            if config.run != 0 && SurfaceBook.next_plan(now_ms) is .Some(plan) { surface_reopen(mut s, plan) }
+            if config.run != 0 && SurfaceBook.next_plan(now_ms) is .Some(plan) { surface_reopen(mut s, plan, config.run, now_ms) }
             surface_retire(mut s.links, now_ms)
             if s.parts.take() is .Some(parts) {
                 surface_poll(mut s, mut parts, config.run, now_ms)
@@ -446,6 +458,7 @@ pub layer ControlSurface.Live(config: SurfaceConfig): ControlSurface
     fn close() {
         state.with { mut s =>
             if s.parts.take() is .Some(parts) {
+                surface_camera_leave(parts.cameras, config.run, mut s.next_request, s.polled_ms ?? 0)
                 surface_dark(mut s, parts.desk, parts.screens)
                 surface_dark_tally(s.sockets, parts.tallies)
                 SurfaceMidi.close()
