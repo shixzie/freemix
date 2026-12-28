@@ -118,11 +118,12 @@ def wanted(slots):
 
 class Editor(threading.Thread):
     """A web client that changes the preview all the time. Its presses name no revision, so that the
-    desk's own changes refuse none of them."""
+    desk's own changes refuse none of them. It is there to change the show: a press without an answer is
+    made again, so this says nothing of presses that are lost."""
 
     def __init__(self):
         super().__init__(daemon=True)
-        self.ended, self.edits, self.fault = threading.Event(), 0, None
+        self.ended, self.edits, self.repeats, self.fault = threading.Event(), 0, 0, None
 
     def run(self):
         link = http.client.HTTPConnection(LOCAL, int(os.environ["HTTP_PORT"]), timeout=20)
@@ -134,11 +135,12 @@ class Editor(threading.Thread):
                 link.request("POST", "/api/switch/preview", json.dumps(body), head)
                 reply = link.getresponse()
                 said = reply.read()
-            except OSError as error:
+            except Exception as error:
                 self.fault = repr(error)
                 return
             # Not confirmed yet, because the disk is slow: the same press again, by the same key.
             if reply.status == 503 and time.monotonic() - heard < 10:
+                self.repeats += 1
                 continue
             if reply.status != 200:
                 self.fault = (reply.status, said[-300:])
@@ -226,7 +228,7 @@ def ride():
             assert editor.fault is None and editor.edits > 200, (editor.edits, editor.fault)
             for line in lost:
                 print(line)
-            print("%d positions of %d faders in 8 rides, %d presses by another client" % (moves, len(FADERS), editor.edits))
+            print("%d positions of %d faders in 8 rides, %d presses by another client, %d of them made again after no answer" % (moves, len(FADERS), editor.edits, editor.repeats))
             # Measured by the show's own clock, so that a busy machine cannot spoil it.
             frames.clear()
             until = time.monotonic() + 5
@@ -240,7 +242,7 @@ def ride():
             print("%.1f pictures sampled for each second of the show, in %.1f packets a second" % (pictures, sent))
             assert sent <= 26, sent
             assert not lost, "%d of %d final positions are not those of the desk" % (len(lost), 8 * len(FADERS))
-            print("PASS the last value of every fader and mute reaches the mixer while another client works in the show")
+            print("PASS the last value of every fader and mute reaches the mixer while another client works in the show (its own presses are not judged)")
             assert pictures >= 20, pictures
             print("PASS the pixel output samples a 30 fps show at close to its granted 25 pictures a second")
         finally:
