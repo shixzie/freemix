@@ -210,6 +210,7 @@ keys_kde.sh	freemixd,freemix-cli,freemix-desktop	kwin-wayland,xdg-desktop-portal
 keys_x11.sh	freemixd,freemix-cli,freemix-desktop	xvfb,xterm,openbox,xdotool	900	RC-004	surfaces	check	desktop
 listener_cadence.sh	freemixd,freemix-cli	-	110	IN-016,IN-017	network-inputs	check	quiet
 listener_exits.sh	freemixd	-	900	-	daemon	check	-
+rtmp_reconnect.sh	freemixd,freemix-cli	-	900	IN-016	network-inputs	check	quiet
 loudness_daemon.sh	freemixd,freemix-cli	-	900	IN-005,AU-005,AU-010	audio	check	-
 ltc_alerts.sh	freemixd,freemix-cli	-	900	RC-015	timecode	check	-
 ltc_range.sh	freemix-ltc-probe	ltc-tools-source	900	-	timecode	check	-
@@ -243,6 +244,7 @@ slow_disk.sh	freemixd	gcc	900	RC-012	persistence	check	quiet
 social_feed.sh	freemixd,freemix-cli,freemix-web-probe	inspircd	900	-	data-feeds	check	-
 source_load.sh	freemixd,freemix-cli,freemix-capture-node	mediamtx,linux-perf	900	IN-006	performance	check	quiet
 srt_latency.sh	freemixd,freemix-cli	-	900	-	network-inputs	check	quiet
+srt_sync.sh	freemixd,freemix-cli	srt-tools	900	IN-017	network-inputs	check	quiet
 stream_failover.sh	freemixd,freemix-cli	mediamtx,nginx,srt-tools	900	-	outputs	check	-
 stream_receivers.sh	freemixd,freemix-cli	mediamtx,nginx,srt-tools	900	-	outputs	check	-
 still_daemon.sh	freemixd,freemix-cli	-	20	SW-016	outputs	check	-
