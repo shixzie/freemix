@@ -32,7 +32,8 @@ journal_order.sh	freemix-journal-probe	strace	30	RC-012	persistence	check	-
 schedule_cues.sh	freemixd,freemix-cli	-	30	RC-017	schedule	check	-
 schedule_restart.sh	freemixd,freemix-cli	-	140	OR-015	schedule	check	-
 schedule_zones.sh	freemixd,freemix-cli	-	30	SW-013,OR-015	schedule	check	-
-stats_daemon.sh	freemixd,freemix-cli	openssl	30	RC-015	statistics	check	-
+# stats_daemon.sh needs root for one private mount and nothing else: FM_E2E_SUDO_MOUNT=1 lets it ask `sudo -n` for that. Without it the script judges the rest and ends with 77.
+stats_daemon.sh	freemixd,freemix-cli	openssl	30	RC-015	statistics	check	root
 capacity_daemon.sh	freemixd,freemix-cli	-	360	RC-015	statistics	check	-
 picture_figures.sh	freemixd,freemix-cli	-	900	RC-015	statistics	check	-
 stats_survey.sh	-	-	30	RC-015	statistics	survey	-
