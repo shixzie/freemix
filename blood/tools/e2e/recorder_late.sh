@@ -7,6 +7,7 @@
 #   LATE_CORES=4 LATE_HOGS=16 LATE_SECONDS=60
 . tools/e2e/lib.sh
 need ffmpeg ffprobe python3
+[ "${1:-}" = load ] || need_ffmpeg srt
 need_binary freemixd
 need_binary freemix-cli
 python3 -B tools/e2e/recorder_late.py "${1:-stopped}"

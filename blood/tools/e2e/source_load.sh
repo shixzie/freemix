@@ -8,6 +8,7 @@
 # The senders run on the other processors. If $FM_BIN also holds freemixd-before, that one is measured first and may fail.
 . tools/e2e/lib.sh
 need python3 ffmpeg ffprobe taskset curl
+case "${SOURCE_KINDS:-}" in *srt*) need_ffmpeg srt ;; esac
 for b in freemixd freemix-cli; do need_binary "$b"; done
 [ "${SOURCE_NODES:-0}" = 0 ] || need_binary freemix-capture-node
 . tools/e2e/url_server.sh

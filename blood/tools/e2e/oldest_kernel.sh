@@ -4,6 +4,7 @@
 # with simulated media answers. Then a processor without AVX2, where `start` must refuse in words.
 # Needs the network, for the kernel of Ubuntu 20.04, an image and QEMU. Slow: every instruction is emulated.
 . tools/e2e/lib.sh
+need_x86 "it boots an x86-64 kernel and processor with this machine's programs inside"
 OUT="${FM_RELEASE:-$FM_BIN/../release}"
 [ -s "$OUT/freemix-linux.tar.xz" ] || fail "$OUT/freemix-linux.tar.xz is missing: run package_linux.sh first"
 [ "$(id -u)" = 0 ] || fail "needs root"

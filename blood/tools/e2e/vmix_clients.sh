@@ -30,8 +30,12 @@ cp tools/e2e/vmix_library.cjs "$R/library/run.cjs"
     >"$FM_WORK/npm.log" 2>&1 || { tail -20 "$FM_WORK/npm.log"; fail "installing node-vmix"; }
 grep -q '"version": "1.7.1"' "$R/library/node_modules/node-vmix/package.json" || fail "node-vmix is not the version we know"
 SDK=10.0.405
-SDK_SHA=04194d97c08e371b9a91fa0617ad23dc6b228d3f7c776201c01af1433d569f95f3f30c88c6617c3bbc70f54eb8b4c4333a8b02bdb3ec80fb684dce54e2a37da5
-curl -fsSL -m 600 "https://builds.dotnet.microsoft.com/dotnet/Sdk/$SDK/dotnet-sdk-$SDK-linux-x64.tar.gz" -o "$R/sdk.tgz" || fail "fetching the .NET SDK"
+# From Microsoft's own list of this release, releases.json.
+case "$NODE_CPU" in
+    x64) SDK_SHA=04194d97c08e371b9a91fa0617ad23dc6b228d3f7c776201c01af1433d569f95f3f30c88c6617c3bbc70f54eb8b4c4333a8b02bdb3ec80fb684dce54e2a37da5 ;;
+    arm64) SDK_SHA=edd11c67120c01ca567547f5eaf018fbff6dad7f3bf09b2528b81f4e52c99aec931be3a486552578b988937ef3fabf7a097e9d9fdc91473c79503ae3cee8d7bb ;;
+esac
+curl -fsSL -m 600 "https://builds.dotnet.microsoft.com/dotnet/Sdk/$SDK/dotnet-sdk-$SDK-linux-$NODE_CPU.tar.gz" -o "$R/sdk.tgz" || fail "fetching the .NET SDK"
 echo "$SDK_SHA  $R/sdk.tgz" | sha512sum -c - >/dev/null 2>&1 || fail "the .NET SDK is not the file we know"
 tar -xzf "$R/sdk.tgz" -C "$R/dotnet"
 rm "$R/sdk.tgz"

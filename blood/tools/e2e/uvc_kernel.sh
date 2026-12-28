@@ -3,6 +3,7 @@
 # KVM needed), whose cameras are `vivid`, the kernel's own test driver, and `uvcvideo` with a USB camera made of software
 # (uvc_usbip.py). The adapter runs beside them; the real daemon runs outside and speaks the bridge with it over a connection.
 . tools/e2e/lib.sh
+need_x86 "this machine's programs run in an x86-64 guest"
 need_binary freemixd; need_binary freemix-cli; need_binary freemix-adapter-uvc
 for f in uvc_kernel.py uvc_usbip.py uvc_guest.sh; do [ -s "tools/e2e/$f" ] || fail "tools/e2e/$f is missing"; done
 export DEBIAN_FRONTEND=noninteractive

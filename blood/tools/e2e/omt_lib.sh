@@ -10,6 +10,12 @@ OMT_SDK=8.0.404
 export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 HOME="$FM_WORK" DOTNET_ROOT="${DOTNET_ROOT:-/var/tmp/fm-dotnet}"
 OMT_KEY=$(cat tools/e2e/omt_lib.sh tools/e2e/omt_reference/* | sha256sum | cut -c1-16)
 REF="/var/tmp/fm-omt-$OMT_KEY"
+# libvmx has one codec for each processor. The flags are those of its build/buildlinuxx64.sh and build/buildlinuxarm64.sh.
+case "$(uname -m)" in
+    x86_64) OMT_FLAGS="-mlzcnt -mavx2 -mbmi" OMT_CODEC="vmxcodec_x86.cpp vmxcodec_avx2.cpp" ;;
+    aarch64) OMT_FLAGS="" OMT_CODEC="vmxcodec_arm.cpp" ;;
+    *) echo "NEEDS x86-64 or arm64, for libvmx"; exit 77 ;;
+esac
 omt_fail() { echo "FAIL $1"; exit 1; }
 
 omt_tools() {
@@ -37,9 +43,10 @@ omt_build() {
         sed -i -e 's/new Socket(AddressFamily.InterNetworkV6/new Socket(AddressFamily.InterNetwork/' -e 's/IPAddress.IPv6Any/IPAddress.Any/' \
             -e '/SocketOptionName.IPv6Only/d' -e 's/s.BeginConnect(next,/s.BeginConnect(next.IsIPv4MappedToIPv6 ? next.MapToIPv4() : next,/' "$REF/libomtnet/src/OMTSend.cs" "$REF/libomtnet/src/OMTMultiConnectSocket.cs"
     fi
-    # The commands of libvmx/build/buildlinuxx64.sh.
-    clang++ -O3 -std=c++17 -fdeclspec -fPIC -mlzcnt -mavx2 -mbmi -shared "$REF/libvmx/src/vmxcodec_x86.cpp" "$REF/libvmx/src/vmxcodec_avx2.cpp" \
-        "$REF/libvmx/src/vmxcodec.cpp" -o "$REF/libvmx.so" >"$FM_WORK/vmx.log" 2>&1 || { tail -20 "$FM_WORK/vmx.log"; omt_fail "building libvmx"; }
+    sources=""
+    for file in $OMT_CODEC vmxcodec.cpp; do sources="$sources $REF/libvmx/src/$file"; done
+    # shellcheck disable=SC2086
+    clang++ -O3 -std=c++17 -fdeclspec -fPIC $OMT_FLAGS -shared $sources -o "$REF/libvmx.so" >"$FM_WORK/vmx.log" 2>&1 || { tail -20 "$FM_WORK/vmx.log"; omt_fail "building libvmx"; }
     clang++ -O2 -std=c++17 -fdeclspec -I"$REF/libvmx/src" tools/e2e/omt_reference/decode.cpp "$REF/libvmx.so" -Wl,-rpath,"$REF" -o "$REF/decode" \
         >"$FM_WORK/decode.log" 2>&1 || { tail -20 "$FM_WORK/decode.log"; omt_fail "building the stream check"; }
     if [ ! -x "$DOTNET_ROOT/dotnet" ]; then

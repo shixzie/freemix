@@ -5,6 +5,7 @@
 # Needs the built freemixd and freemix-cli, ffmpeg with libx264 and SRT, and python3.   SRT_LATE_MS=800
 . tools/e2e/lib.sh
 need ffmpeg python3
+need_ffmpeg srt
 need_binary freemixd
 need_binary freemix-cli
 python3 -B -u tools/e2e/srt_latency.py "$FM_WORK" "${SRT_LATE_MS:-800}" || fail "SRT latency"

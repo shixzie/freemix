@@ -13,6 +13,7 @@
 #   SOAK_SIZE=480x270   a smaller canvas: a --dev daemon does not play 720p in real time
 . tools/e2e/lib.sh
 need python3 ffmpeg ffprobe curl setsid
+need_ffmpeg srt
 need_binary "${SOAK_BIN:-freemixd}"
 need_binary "${SOAK_CLI:-freemix-cli}"
 SOAK="${SOAK_DIR:-$FM_WORK/soak}"

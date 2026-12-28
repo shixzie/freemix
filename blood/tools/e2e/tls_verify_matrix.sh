@@ -1,21 +1,20 @@
 #!/bin/sh
 # Which FFmpegs really check a TLS server's certificate, against one real server (MediaMTX) with a good certificate,
 # one for another name, a self-signed one and one that ran out. The rule tested here is the one in pkgs/live_sink/tls_checks.blood:
-# where it trusts an FFmpeg, all bad certificates must be refused. Downloads are pinned by checksum. Linux x86-64.
+# where it trusts an FFmpeg, all bad certificates must be refused. Downloads are pinned by checksum. Linux x86-64 or arm64.
 # Uses the installed FFmpeg, one 7.1 and one 8.1 from BtbN. HTTPS comes from Python's server: a file, and a
 # playlist whose own server is good while its segments lie on the one under test. Set FM_TLS_INSTALLED_ONLY=1 to skip those two.
 set -eu
 W="${FM_WORK:?set FM_WORK to an empty scratch directory}"
-S="$W/server"; T="$W/tools"; mkdir -p "$S" "$T/mtx"
+S="$W/server"; T="$W/tools"; mkdir -p "$S" "$T"
 SERVER=""; FEED=""; WEB=""
 stop() { for p in $WEB $FEED $SERVER; do kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; done; SERVER=""; FEED=""; WEB=""; }
 trap 'stop' EXIT
 trap 'exit 130' INT TERM
 fail() { echo "FAIL $1"; exit 1; }
+ffmpeg -hide_banner -protocols 2>/dev/null | grep -qw tls || { echo "NEEDS an FFmpeg with tls; $(command -v ffmpeg) has none"; exit 77; }
 . tools/e2e/tls_lab.sh
-tls_get https://github.com/bluenviron/mediamtx/releases/download/v1.23.0/mediamtx_v1.23.0_linux_amd64.tar.gz \
-    cd82c51ba450f2a495a54e3a2780c63cfe06fc2686ef453171b71759f1c30bbc "$T/mtx.tgz"
-tar -xzf "$T/mtx.tgz" -C "$T/mtx" mediamtx
+( FM_WORK="$T"; . tools/e2e/url_server.sh )
 set -- "installed=$(command -v ffmpeg)"
 if [ -z "${FM_TLS_INSTALLED_ONLY:-}" ]; then
     for v in 7.1 8.1; do tls_ffmpeg "$v" "$T/f$v"; set -- "$@" "f$v=$T/f$v/bin/ffmpeg"; done
@@ -56,7 +55,7 @@ rtmpServerKey: $S/$1.key
 rtmpServerCert: $S/$1.pem
 paths: { all_others: {} }
 YML
-    "$T/mtx/mediamtx" server.yml > server.log 2>&1 & SERVER=$!
+    "$T/mediamtx/mediamtx" server.yml > server.log 2>&1 & SERVER=$!
     ffmpeg -nostdin -v error -re -f lavfi -i testsrc=size=160x90:rate=25 -c:v libx264 -preset ultrafast -g 25 -pix_fmt yuv420p \
         -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:18554/key 2>/dev/null & FEED=$!
     for _ in 1 2 3 4 5 6 7 8 9 10; do

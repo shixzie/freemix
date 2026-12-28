@@ -5,6 +5,7 @@
 # environment and any user that systemd did not log in.
 # Needs freemix-cli in $FM_BIN, root, /dev/kvm and the network. About six minutes. FM_IMAGE names an image already here.
 . tools/e2e/lib.sh
+need_x86 "this machine's programs run in an x86-64 guest"
 need_binary freemix-cli
 [ "$(id -u)" = 0 ] || fail "needs root"
 [ -w /dev/kvm ] || { echo "NEEDS /dev/kvm, to boot Ubuntu"; exit 77; }

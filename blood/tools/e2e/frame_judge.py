@@ -9,6 +9,9 @@ OTHERS = 0.5            # processors that anybody else may take, on average, whi
 HERTZ = os.sysconf("SC_CLK_TCK")
 CALLS = {0: "read", 1: "write", 7: "poll", 18: "pwrite", 20: "writev", 35: "nanosleep", 74: "fsync", 75: "fdatasync", 82: "rename", 202: "futex",
          230: "clock_nanosleep", 232: "epoll_wait", 247: "waitid", 257: "openat", 271: "ppoll", 281: "epoll_pwait"}     # x86-64
+if os.uname().machine == "aarch64":
+    CALLS = {22: "epoll_pwait", 38: "renameat", 56: "openat", 63: "read", 64: "write", 66: "writev", 68: "pwrite", 73: "ppoll", 82: "fsync", 83: "fdatasync", 95: "waitid",
+             98: "futex", 101: "nanosleep", 115: "clock_nanosleep", 276: "renameat2"}
 RESTS = ("poll", "ppoll", "nanosleep", "clock_nanosleep", "epoll_wait", "epoll_pwait", "futex")
 
 

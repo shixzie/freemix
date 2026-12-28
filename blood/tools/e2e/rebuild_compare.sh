@@ -5,6 +5,7 @@
 # FM_ONLY="NAME NAME" limits it to those programs, and then the packages are not compared.
 # Needs blood, clang and the network, for the toolchain packages that package.lock names.
 . tools/e2e/lib.sh
+need_x86 "tools/package/build.sh builds for x86-64-v3 only"
 need blood clang ld.lld python3 sha256sum tar xz
 OUT="${FM_RELEASE:-$FM_BIN/../release}"
 for name in SHA256SUMS freemix-linux.tar.xz freemix.deb freemix.rpm freemix.spdx.json; do [ -s "$OUT/$name" ] || fail "$OUT/$name is missing: run package_linux.sh first, or unpack a release there"; done

@@ -5,6 +5,7 @@
 # Needs the built freemix-svg-probe, python3, chromium and a Debian amd64 root shell with FFmpeg: both makers are long gone from
 # Debian, so their last packages come from archive.debian.org. They and Ruffle from npm are checked by digest.
 . tools/e2e/lib.sh
+need_x86 "swftools and swfmill come as Debian's last amd64 packages"
 need_binary freemix-svg-probe
 need python3 ffmpeg chromium curl dpkg-deb sha256sum
 dejavu=/usr/share/fonts/truetype/dejavu

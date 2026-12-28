@@ -4,6 +4,7 @@
 # other side of the kernel's sequencer. The port is also taken away and given back by the driver, as with a pulled cable.
 # Needs the built freemixd and freemix-cli; installs the rest. The emulated machine is slow: no picture is judged here.
 . tools/e2e/lib.sh
+need_x86 "this machine's programs run in an x86-64 guest"
 need_binary freemixd
 need_binary freemix-cli
 [ -s tools/e2e/mtc_kernel.py ] || fail "tools/e2e/mtc_kernel.py is missing"

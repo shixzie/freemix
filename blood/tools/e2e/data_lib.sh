@@ -31,6 +31,7 @@ sql_fetch() { # NAME SHA256 PATH
     (umask 022; mkdir -p "$SQL_HOME/$1" && dpkg-deb -x "$FM_WORK/one.deb" "$SQL_HOME/$1")
 }
 sql_install() {
+    need_x86 "Oracle has MySQL for Debian on amd64 only"
     [ -x /usr/sbin/mariadbd ] || DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends mariadb-server-core mariadb-client-core >"$FM_WORK/apt-sql.log" 2>&1 || fail "MariaDB could not be installed"
     apt-get install -y --no-install-recommends libaio1t64 libmecab2 libnuma1 libtirpc3t64 >>"$FM_WORK/apt-sql.log" 2>&1 || fail "the libraries of MySQL could not be installed"
     v=mysql-8.4-lts/m/mysql-community/mysql-community

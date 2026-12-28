@@ -6,6 +6,7 @@
 . tools/e2e/lib.sh
 need python3
 need ffmpeg
+case "${FM_ONLY:-srt}" in *srt*) need_ffmpeg srt ;; esac
 need_binary freemix-source-probe
 . tools/e2e/url_server.sh
 python3 -u tools/e2e/url_impair.py "$FM_BIN/freemix-source-probe" "$FM_WORK" "${FM_ONLY:-}" || fail "url_impair: see above"
