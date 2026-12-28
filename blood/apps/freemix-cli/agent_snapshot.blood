@@ -276,8 +276,17 @@ priv struct AgentRecorderView {
     state: Option<str> = .None
     elapsedMs: Option<str> = .None
     remainingSeconds: Option<str> = .None
-    /// Pictures lost in this take; its sound is whole.
+    /// `skipped` and `repeated` together, as the daemon counts them.
     dropped: Option<str> = .None
+    /// Of this take: `skipped` ticks that no file was given and `unconfirmed` pictures that a failed file may lack,
+    /// `missing` in all, and that failure.
+    missing: Option<str> = .None
+    skipped: Option<str> = .None
+    unconfirmed: Option<str> = .None
+    cutBy: Option<str> = .None
+    /// Pictures written again in place of a late one, so the file keeps its length; `silent` ones have no sound.
+    repeated: Option<str> = .None
+    silent: Option<str> = .None
     /// The take, as `recorders.set` numbers it, and how its start went: `starting`, `recording` or `refused`.
     take: Option<str> = .None
     start: Option<str> = .None
@@ -327,6 +336,13 @@ priv fn agent_recorder(mut r: AgentRecorderView, sample: freemix.protocol.Record
     r.elapsedMs = .Some("${sample.elapsed_ms}")
     r.remainingSeconds = agent_wide(sample.remaining_seconds)
     r.dropped = .Some("${sample.dropped_frames}")
+    r.skipped = .Some("${sample.skipped_frames()}")
+    r.unconfirmed = .Some("${sample.unconfirmed_frames()}")
+    let gaps = sample.gaps ?? freemix.protocol.RecordingGaps { repeated: 0, silent: 0, missing: 0 }
+    r.missing = .Some("${gaps.missing}")
+    r.repeated = .Some("${gaps.repeated}")
+    r.silent = .Some("${gaps.silent}")
+    if gaps.cut_by is .Some(why) { r.cutBy = .Some(why.token()) }
     if sample.take is .Some(take) { agent_take(mut r, take) }
 }
 

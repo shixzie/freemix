@@ -4281,6 +4281,42 @@ msgctxt "web.1a4f630ac1b6"
 msgid "Stopped"
 msgstr "متوقف"
 
+msgctxt "web.6c17002577b2"
+msgid "Skipped ticks"
+msgstr "دورات متخطاة"
+
+msgctxt "web.778484b2afe8"
+msgid "Unconfirmed frames"
+msgstr "إطارات غير مؤكدة"
+
+msgctxt "web.64967f483f02"
+msgid "Frames lost to the slow disk"
+msgstr "إطارات فُقدت بسبب بطء القرص"
+
+msgctxt "web.de7a3200941b"
+msgid "Repeated pictures"
+msgstr "صور مكررة"
+
+msgctxt "web.40f7483b6bce"
+msgid "encoder fell behind"
+msgstr "تأخر المرمّز"
+
+msgctxt "web.15b729873ab8"
+msgid "encoder stopped"
+msgstr "توقف المرمّز"
+
+msgctxt "web.8c96d76f6202"
+msgid "disk full"
+msgstr "القرص ممتلئ"
+
+msgctxt "web.6f9449a17ff5"
+msgid "write error"
+msgstr "خطأ في الكتابة"
+
+msgctxt "web.87c0eabd921e"
+msgid "folder is read-only"
+msgstr "المجلد للقراءة فقط"
+
 msgctxt "web.947a207b9868"
 msgid "Lost or repeated pictures"
 msgstr "صور مفقودة أو مكررة"
