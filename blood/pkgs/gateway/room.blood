@@ -650,6 +650,37 @@ priv fn room_behind() -> RoomReply {
     room_no("An earlier press still waits for the project disk. This one was not sent.", "Una pulsación anterior aún espera al disco del proyecto. Esta no se envió.")
 }
 
+/// Whether the show has every order that was before this press. The first look keeps what its page could see.
+priv fn room_ready(mut own: RoomPressed, op: str, first_time: bool) -> bool needs { freemix.ingress.Authority } {
+    // The others say what they want, whatever the show is.
+    let reads = !(op is "recall" | "gain" | "mute" | "solo") && !op.starts_with("cue-")
+    if reads && first_time {
+        own.mark = freemix.ingress.Authority.waiting()
+        if own.mark.is_some() && (try freemix.ingress.Authority.snapshot()) is .Ok(show) { own.seen = .Some(freemix.ingress.snapshot_previews(show)) }
+    }
+    if own.mark is .Some(mark) { freemix.ingress.Authority.settled(mark, first_time) } else { true }
+}
+
+/// What a press on the T-bar sends, or why it sends nothing. None: no page of ours makes such a form.
+priv fn room_bar_press(room: std.sync.Mutex<RoomDesk>, session: Session, id: str, op: str, form: str, mut own: RoomPressed)
+    -> Option<Result<freemix.protocol.CommandPayload, RoomReply>> needs { http.App } {
+    // A position that was sent already is sent again as it is, and acts once.
+    let again = op == "bar-move" && room.with({ desk => desk.moves.any { row => row.0 == session.key && row.1 == id } })
+    let said = room_bar(op, form, own.caller.role, room_bars(session.token), again)
+    if said is .Some(.Ok(_)) {
+        // Others can be before it at the disk, so the show compares them once more when it carries this out.
+        own.caller.bar = .Some(freemix.ingress.BarAim { began: room_figure(form, "began") ?? 0, moved: if op == "bar-move" { room_figure(form, "moved") } else { .None } })
+        if op == "bar-move" {
+            room.with { mut desk =>
+                desk.moves.retain { row => row.0 != session.key }
+                if desk.moves.len() >= MAX_ROOM_VIEWERS { let _ = desk.moves.try_remove(0) }
+                desk.moves.push((session.key.clone(), id.clone()))
+            }
+        }
+    }
+    said
+}
+
 /// Answers `/room/do`, whose session and form key were checked.
 priv fn room_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemix.ingress.CallerContext, form: str) -> http.Response
     needs { http.App, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock } {
@@ -685,14 +716,8 @@ priv fn room_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemi
     let level = ""
     let payload: Option<freemix.protocol.CommandPayload> = .None
     let reply = RoomReply { ok: false }
-    // The others say what they want, whatever the show is.
-    let reads = !(op is "recall" | "gain" | "mute" | "solo") && !op.starts_with("cue-")
     let first_time = own.mark is .None
-    if reads && first_time {
-        own.mark = freemix.ingress.Authority.waiting()
-        if own.mark.is_some() && (try freemix.ingress.Authority.snapshot()) is .Ok(show) { own.seen = .Some(freemix.ingress.snapshot_previews(show)) }
-    }
-    let ready = if own.mark is .Some(mark) { freemix.ingress.Authority.settled(mark, first_time) } else { true }
+    let ready = room_ready(mut own, op, first_time)
     if !ready && room_within(now, own.since_ms, ROOM_WAIT_MS) && !(first_time && room.with({ mut desk => room_full(mut desk, now) })) {
         room.with { mut desk => room_keep(mut desk, own) }
         return room_json(200, RoomReply { ok: false, wait: true })
@@ -715,23 +740,10 @@ priv fn room_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemi
             payload = .Some(.Mixer { operation: command })
         } else { return room_json(400, room_no("Reload this page.", "Vuelve a cargar esta página.")) }
     } else if op is "bar-move" | "bar-commit" | "bar-cancel" {
-        // A position that was sent already is sent again as it is, and acts once.
-        let again = op == "bar-move" && room.with({ desk => desk.moves.any { row => row.0 == session.key && row.1 == id } })
-        match room_bar(op, form, caller.role, room_bars(session.token), again) {
-            .Some(.Ok(command)) => {
-                payload = .Some(command)
-                // Others can be before it at the disk, so the show compares them once more when it carries this out.
-                own.caller.bar = .Some(freemix.ingress.BarAim { began: room_figure(form, "began") ?? 0, moved: if op == "bar-move" { room_figure(form, "moved") } else { .None } })
-            }
+        match room_bar_press(room, session, id, op, form, mut own) {
+            .Some(.Ok(command)) => payload = .Some(command),
             .Some(.Err(no)) => reply = no,
             .None => return room_json(400, room_no("Reload this page.", "Vuelve a cargar esta página.")),
-        }
-        if op == "bar-move" && payload.is_some() {
-            room.with { mut desk =>
-                desk.moves.retain { row => row.0 != session.key }
-                if desk.moves.len() >= MAX_ROOM_VIEWERS { let _ = desk.moves.try_remove(0) }
-                desk.moves.push((session.key.clone(), id.clone()))
-            }
         }
     } else {
         let .Some((model, _)) = room_read(caller) else { return room_json(503, room_refused(.Unavailable { detail: "" })) }
