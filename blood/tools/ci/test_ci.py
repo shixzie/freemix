@@ -534,7 +534,7 @@ class Reading(unittest.TestCase):
         self.assertLessEqual({"catalogs_smoke.sh", "cli_languages_smoke.sh", "tests"}, names)
 
     def test_the_judges_of_the_switcher_scripts_refuse_made_up_faults(self):
-        for name in ("surface_parity.py", "overlay_outputs.py", "multiview_walls.py"):
+        for name in ("surface_parity.py", "overlay_outputs.py", "multiview_walls.py", "wall_load.py"):
             r = subprocess.run([sys.executable, "-B", "tools/e2e/" + name, "--self-test"], cwd=TREE, env=dict(os.environ, FM_BIN="-", FM_WORK="-"), capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
