@@ -1,5 +1,5 @@
 """The cases of replay_folders.sh. usage: replay_folders.py CASE...   CASE = one | two"""
-import json, os, re, shutil, sys, time
+import glob, json, os, re, shutil, struct, sys, time
 
 sys.path.insert(0, "tools/e2e")
 import replay_export as rx
@@ -7,8 +7,10 @@ import replay_speed as rs
 from url_lib import server
 
 LAUNCHES = int(os.environ.get("FOLDERS_LAUNCHES", "3"))
-OTHER, READ_US, PLAY = 121, 4000, 10  # The second deck, how much longer each read takes for both, and seconds of their play.
+OTHER, PLAY = 121, 10  # The second deck, and seconds of their play.
 SHOW = os.environ.get("FOLDERS_SHOW", "")
+READ_US = int(os.environ.get("FOLDERS_READ_US", "0" if SHOW else "4000"))  # So much longer each read takes for both.
+LIMIT_MS = 440  # More than the 400 ms that the worker may wait for one folder in a second while it is behind.
 
 
 def give_folders(d, disks):
@@ -48,7 +50,7 @@ class TwoDecks(Daemon):
         p["input_audio_strips"].append(strip)
         json.dump(whole, open(path, "w"))
         more, disks = {}, f"{self.dir}/disks"
-        if not SHOW:
+        if READ_US:
             with open(self.dir + "/gate", "wb") as f:
                 f.write(bytes(16))
             more = dict(LD_PRELOAD=rx.WORK + "/slow_disk.so", SLOW_ROOT=disks, SLOW_SEE=disks, SLOW_GATE=self.dir + "/gate", SLOW_LOG=self.dir + "/calls", SLOW_READ=str(READ_US))
@@ -78,6 +80,46 @@ def plays_in(numbers):
     return plays
 
 
+def were_slow(d, begun):
+    """How long the reads below the decks' folder took in each second of the play, by the shim's log."""
+    ms = [0.0] * (PLAY - 2)
+    for line in open(d.dir + "/calls", errors="replace"):
+        word = line.rstrip("\n").split(" ", 4)
+        if len(word) == 5 and word[0] == "read" and word[4].startswith(f"/{rs.CAM}/"):
+            second = int(word[2]) / 1e9 - begun
+            if 0 <= second < len(ms):
+                ms[int(second)] += int(word[3]) / 1e3
+    rx.check(f"two: the reads of the decks took more than {LIMIT_MS} ms in each second", min(ms) > LIMIT_MS, [round(x) for x in ms])
+
+
+def stored(folder):
+    """(time in ns, number) of every picture in a camera's files, from the heads alone."""
+    out = []
+    for path in glob.glob(f"{folder}/media/*.fmr"):
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            head = f.read(64)
+            assert head[:8] == b"FMXRPL01", head[:8]
+            width, height = struct.unpack_from("<II", head, 32)
+            while f.tell() + 64 <= size:
+                row = f.read(64)
+                if row[:8] != b"FMFRAM01":
+                    break
+                at, _, count, number = struct.unpack_from("<qIIQ", row, 8)
+                f.seek(width * height * 4 + count * 2 * 4, 1)
+                out.append((at, number))
+    return sorted(out)
+
+
+def none_lost(d):
+    """The numbers are those of the show's pictures, so each one that is missing was not recorded."""
+    for c in rs.STORED:
+        rows = stored(f"{d.disks}/{c}")
+        rows = [r for r in rows if r[0] > rows[-1][0] - PLAY * 10**9]
+        lost = sum(b[1] - a[1] - 1 for a, b in zip(rows, rows[1:]))
+        rx.check(f"two: camera {c} was recorded meanwhile without losing a picture", lost == 0 and len(rows) >= (PLAY - 1) * rx.FPS, f"{len(rows)} pictures, {lost} missing")
+
+
 def two():
     """Both decks play the same event from one camera's folder, while that camera is recorded there. Program shows the first
     deck for one half and the second, which began a little later, for the other. The log speaks for both all the time."""
@@ -100,11 +142,13 @@ def two():
         time.sleep(0.4)
         for deck in (rs.DECK, OTHER):
             d.do("replay", "play", deck, "--speed", 100)
+        begun = time.monotonic()
         time.sleep(PLAY / 2)
         d.show(OTHER)
         time.sleep(PLAY / 2 + 0.7)
         rx.check("two: the daemon ends in order", d.stop() == 0)
         m = d.session()
+        none_lost(d)
     finally:
         if d.p.poll() is None:
             d.p.kill()
@@ -112,6 +156,8 @@ def two():
         shutil.rmtree(f"{d.dir}/store", ignore_errors=True)
         shutil.rmtree(d.disks, ignore_errors=True)
     no_blame("two", d)
+    if READ_US:
+        were_slow(d, begun)
     files = {("Program" if "Program" in f["role"] else f["role"]["Iso"]["input"]): f"{d.dir}/rec/{f['file']}" for f in m["files"]}
     live = [n[1] for n in rx.file_numbers(files[rs.CAM]) if n]
     plays = plays_in([n[1] for n in rx.file_numbers(files["Program"]) if n and n[0] == rs.CAM])

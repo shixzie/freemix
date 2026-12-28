@@ -2,7 +2,8 @@
 # A deck that plays from a camera's own folder (--replay-camera-dir) shows every picture and has all its sound (OR-012,
 # OR-013). The worker waits for such a folder only so long in a second, and a healthy disk must never feel that limit.
 # FOLDERS_CASES picks from: one, three launches of replay_speed.py with a folder for each camera; two, with two decks that
-# play at once from one folder that is recorded, where each read takes 4 ms longer: more than 400 ms of reads in a second.
+# play at once from one folder that is recorded, where each read takes 4 ms longer: more than 400 ms of reads in a second,
+# which the script shows from the log of these reads. Both cameras must be recorded meanwhile without losing a picture.
 # FOLDERS_SHOW=1920x1080@60 plays `two` at this size and rate without longer reads, on a machine that can draw and record
 # such a show.
 # Needs the built freemixd and freemix-cli, ffmpeg with libx264, python3, cc and network access for mediamtx.
