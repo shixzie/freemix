@@ -135,7 +135,9 @@ priv fn mount_presentation(mut core: freemix.control.ControlCore, id: u64, name:
     let wire = freemix.protocol.WireInputId { value: id }
     let source: freemix.protocol.WireInputSource = .Slideshow { config: deck_wire(config) }
     let revision = core.revision()
-    let tag = presentation_caller().scoped_key("deck-${core.server.log_id}-${id}-${revision}")
+    // The time is in it because the revision stays when nobody knows what became of the version before. Under the same key
+    // this one would get that answer.
+    let tag = presentation_caller().scoped_key("deck-${core.server.log_id}-${id}-${revision}-${now_ms}")
     let cmd = freemix.protocol.CommandMessage {
         protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: tag.clone(), idempotency_key: tag,
         expected_revision: .Some(revision), deadline_ms: .None

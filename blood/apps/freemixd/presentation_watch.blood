@@ -146,7 +146,7 @@ priv fn deck_worker(root: str, decks: Vec<DeckLaunch>)
 /// A new version that the disk has not answered for. The worker waits for its verdict meanwhile.
 pub struct DeckSaving {
     fresh: DeckFresh
-    /// The command under way and the settings it saves. None: the journal did not take it.
+    /// The command under way and the settings it saves. None: the journal has not taken it yet.
     sent: Option<DeckSent> = .None
 }
 
@@ -160,8 +160,9 @@ priv enum DeckTaken {
     Saving { sent: DeckSent }
 }
 
-/// Every tick, under both locks. Returns 1 when a new version could not be taken. While the journal is busy the
-/// version stays in the queue: taken and refused, it would not come again until the file changes once more.
+/// Every tick, under both locks. Returns 1 when a new version could not be taken. While the journal is busy a version with
+/// pages is kept here: refused, it would not come again until the file changes once more. The queue has room for one
+/// offer and the worker does not wait after one that is only a message, so nothing is left in it.
 priv fn follow_decks(mut live: MediaState, mut core: freemix.control.ControlCore, now_ms: u64) -> u64
     needs { DeckQueue, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
     let sent: Option<str> = if live.deck_saving is .Some(saving) && saving.sent is .Some(row) { .Some(row.cmd.idempotency_key.clone()) } else { .None }
@@ -170,10 +171,14 @@ priv fn follow_decks(mut live: MediaState, mut core: freemix.control.ControlCore
         // One that the journal never saw starts anew, for the show as it is now.
         if core.knows(key) { return settle_deck(mut live, mut core, now_ms) }
     }
-    if core.journal_busy() { return 0 }
+    if live.deck_saving.is_some() && core.journal_busy() { return 0 }
     let fresh = if live.deck_saving.take() is .Some(saving) { saving.fresh.clone() } else {
         let .Some(offered) = DeckQueue.take() else { return 0 }
         move offered
+    }
+    if fresh.staged.is_ok() && core.journal_busy() {
+        live.deck_saving = .Some(DeckSaving { fresh: fresh.clone() })
+        return 0
     }
     let .Some(at) = deck_place(live, fresh.input) else {
         if fresh.staged.is_ok() { DeckQueue.judge(false) }
