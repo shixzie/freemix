@@ -261,10 +261,12 @@ for kind in ("cached", "live"):
     tune()
     ok("%s: motors that rest between two steps have arrived" % kind)
 
-    # A camera that stalls every order for two axes. It is asked once, and then each axis by itself.
-    tune(apart=True); ptz("goto", 1, 7, 8)
+    # A camera that stalls every order for two axes. It is asked once, and then each axis by itself. The kernel says EPIPE when the
+    # camera gives no reason, and EIO (EINVAL up to Linux 5.15) for the reason 7, "invalid request".
+    reason = {"cached": None, "live": 7}[kind]
+    tune(apart=True, reason=reason); ptz("goto", 1, 7, 8)
     at = rest(30, "one axis after the other"); true = truth(); tune()
-    print("    a camera that takes one axis at a time: %d refused, the daemon says %r, the motors stand at %r" % (len(orders("refused")), at, true))
+    print("    a camera that takes one axis at a time (reason %s): %d refused, the daemon says %r, the motors stand at %r" % (reason, len(orders("refused")), at, true))
     need(at == (7, 8) and close(true, (7 * STEP, 8 * STEP), STEP / 2), "goto 7 8, one axis at a time")
     need(len(orders("refused")) == 1, "it was asked again: %r" % orders("refused"))
     ok("%s: a camera that refuses pan and tilt together is asked once, and reaches its place" % kind)

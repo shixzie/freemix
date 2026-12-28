@@ -12,8 +12,18 @@ test "UVC PTZ: the rows of a call lie at the address that the kernel gets, and n
         let fd = linux_device_open("/dev/null", 0x0008_0802)?
         assert (try linux_device_rows(fd, freemix.io.V4L2_S_EXT_CTRLS, mut body)) is .Err(e) && e.code == 25
         assert body == freemix.io.v4l2_control_pair(3600, -3600)
-        let short: Vec<u8> = Vec.filled(32, 0u8)
-        assert (try linux_device_rows(fd, freemix.io.V4L2_S_EXT_CTRLS, mut short)) is .Err(e) && e.code == 22
+        // Refused before the kernel sees it: a count of rows that are not there.
+        for count in [0u8, 1, 3, 255] {
+            body[4] = count
+            assert (try linux_device_rows(fd, freemix.io.V4L2_S_EXT_CTRLS, mut body)) is .Err(e) && e.code == 22
+        }
+        body[4] = 2
+        body[7] = 1
+        assert (try linux_device_rows(fd, freemix.io.V4L2_S_EXT_CTRLS, mut body)) is .Err(e) && e.code == 22
+        for bytes in [0u64, 31, 32] {
+            let short: Vec<u8> = Vec.filled(bytes, 0u8)
+            assert (try linux_device_rows(fd, freemix.io.V4L2_S_EXT_CTRLS, mut short)) is .Err(e) && e.code == 22
+        }
         let _ = LinuxDeviceSys.vls_close(fd)
     }
 }

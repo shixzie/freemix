@@ -31,7 +31,7 @@ test "UVC PTZ: a diagonal is one order for both axes" {
 }
 
 test "UVC PTZ: a camera that refuses pan and tilt together is asked once, and then its axes move in turn" {
-    for code in [22i32, 25, 32, 34] {
+    for code in [5i32, 22, 25, 32, 34] {
         let core = ph_core()
         let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
         provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
@@ -54,7 +54,7 @@ test "UVC PTZ: a camera that refuses pan and tilt together is asked once, and th
 }
 
 test "UVC PTZ: a diagonal whose outcome is unknown is never repeated, together or apart" {
-    for code in [4i32, 5, 19, 71, 110] {
+    for code in [4i32, 19, 71, 110] {
         let core = ph_core()
         let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
         provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {

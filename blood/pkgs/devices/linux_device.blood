@@ -32,11 +32,12 @@ priv fn linux_device_request(fd: i32, request: u64, mut body: [u8]) needs { Linu
     fail std.os.Errno { code: std.os.EINTR }
 }
 
-/// A v4l2_ext_controls of 32 bytes with its rows right behind it. The
-/// address of the rows, at 24, is in the body only during the call. Asked
-/// once, also when a signal interrupts it.
+/// A v4l2_ext_controls of 32 bytes with its rows of 20 right behind it. The
+/// kernel reads and writes as many rows as the count at 4 says, so that has
+/// to be the number in the body. The address of the rows, at 24, is there
+/// only during the call. Asked once, also when a signal interrupts it.
 priv fn linux_device_rows(fd: i32, request: u64, mut body: [u8]) needs { LinuxDeviceSys } fails { std.os.Errno } {
-    if body.len() <= 32 { fail std.os.Errno { code: 22 } }
+    if body.len() <= 32 || std.bytes.load_u32_le(body, 4).to_u64() * 20 != body.len() - 32 { fail std.os.Errno { code: 22 } }
     let at = LinuxDeviceSys.vls_here(mut body, 0, 0)
     std.bytes.store_u64_le_slice(mut body, 24, at + 32)
     let got = try LinuxDeviceSys.vls_ask(fd, request, mut body)

@@ -144,10 +144,11 @@ priv fn uvc_write(device: UvcDevice, order: freemix.ptz.UvcOrder, axis: freemix.
     .Done
 }
 
-/// EINVAL, ENOTTY, EPIPE and ERANGE: the driver has no such call, or the
-/// camera stalled the request, with or without a reason. Nothing was done.
-/// After any other fault nobody knows what the motors do.
-priv fn uvc_refused(code: i32) -> bool { code == 22 || code == 25 || code == 32 || code == 34 }
+/// ENOTTY: the driver has no such call. EPIPE: the camera stalled the
+/// request and gave no reason. ERANGE, EIO and, up to Linux 5.15, EINVAL:
+/// it gave one. If EIO was a broken camera after all, the next write finds
+/// out. After any other fault nobody knows what the motors do.
+priv fn uvc_refused(code: i32) -> bool { code == 5 || code == 22 || code == 25 || code == 32 || code == 34 }
 
 /// Pan and tilt as the one order that they are on the wire. Checked like
 /// `uvc_write`.
