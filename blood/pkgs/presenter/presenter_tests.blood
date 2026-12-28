@@ -8,7 +8,7 @@ priv struct FakeState {
     log: Vec<str> = []
 }
 
-priv service FakeDesk {
+pub service FakeDesk {
     fn edit(change: FakeEdit)
     fn log() -> Vec<str>
     fn note(line: str, window: bool) fails { PresenterError }
@@ -16,9 +16,9 @@ priv service FakeDesk {
     fn escaped() -> bool
 }
 
-priv enum FakeEdit { Plug(freemix.io.DisplayInfo), Unplug, Broken(bool), Refuse(bool), Escape }
+pub enum FakeEdit { Plug(freemix.io.DisplayInfo), Unplug, Broken(bool), Refuse(bool), Escape }
 
-priv layer FakeDesk.Memory: FakeDesk {
+pub layer FakeDesk.Memory: FakeDesk {
     let state: std.sync.Mutex<FakeState> = std.sync.Mutex.new(FakeState {})
     fn edit(change: FakeEdit) {
         state.with { mut s =>
@@ -58,7 +58,7 @@ priv layer FakeDesk.Memory: FakeDesk {
     }
 }
 
-priv layer Stage.Fake: Stage needs { FakeDesk } {
+pub layer Stage.Fake: Stage needs { FakeDesk } {
     fn begin() fails { PresenterError } { FakeDesk.note("begin", false)? }
     fn displays() -> Vec<freemix.io.DisplayInfo> fails { PresenterError } { FakeDesk.listed()? }
     fn attach(output: u64, display: freemix.io.ActiveDisplay) fails { PresenterError } {
