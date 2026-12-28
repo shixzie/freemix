@@ -149,6 +149,7 @@ priv struct SurfaceBarState {
     again_ms: u64 = 0
     /// For the host, until it has taken them.
     dropped: bool = false
+    stale: bool = false
     unended: bool = false
     told: bool = false
 }
@@ -294,7 +295,7 @@ priv fn surface_bar_leave(mut b: SurfaceBarState, raw: u16, top: u16, mix: Surfa
             return out
         }
         // Nobody has looked at what would go on air. It starts from an end again.
-        b.dropped = true
+        b.stale = true
     }
     b.ready = end.is_some()
     if end.is_some() { b.home = end }

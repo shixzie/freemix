@@ -154,6 +154,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn read_surface(targets: [freemix.automation.SurfaceFader]) -> freemix.automation.SurfaceView {
         state.with { core => surface_view(core, media, targets) }
     }
+    fn surface_counts(counts: Option<SurfaceCounts>) { media.with { mut live => live.surface = counts } }
 
     fn timecode_line(here: bool, events: [MidiEvent], now_ms: u64) -> Vec<Vec<u8>> {
         media.with { mut live => timecode_midi_turn(mut live.timecode, here, events, now_ms) }

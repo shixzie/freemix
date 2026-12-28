@@ -21,6 +21,12 @@ test "alerts: sound that stops has one word on the wire and one in the alert fil
     assert HealthAlertRule.SoundStopped.token() == "sound_stopped" && HealthAlertRule.from_token("sound_stoppe") is .None
 }
 
+test "alerts: a stuck T-bar is a count that fires at one, at once, and resolves at none" {
+    let .Some(rule) = HealthAlertRule.from_token("tbar_stuck") else { assert false; return }
+    assert rule == .TBarStuck && HealthAlertRule.all()[HEALTH_ALERT_RULE_COUNT - 1] == .TBarStuck
+    assert default_alert_rule(rule) == AlertRuleConfig { rule, severity: .Critical, trigger_milli: 1_000, clear_milli: 0, hold_ms: 0 }
+}
+
 test "alerts: statistics cross the wire whole and a value never hides a missing counter" {
     let row = StatisticsRow { metric: "memory.container_used", unit: "bytes", value: .Some(5) }
     let page = StatisticsPage { at_ms: 1, cost_us: 2, rows: [row.clone(), StatisticsRow { metric: "gpu.busy", unit: "permille", missing: .Some("no_reader") }].to_vec(),

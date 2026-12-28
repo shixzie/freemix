@@ -101,9 +101,14 @@ pub struct SurfaceStats {
     pub stale: u64 = 0
     /// Echoes, motor travel, and moves of a fader that nobody touched.
     pub suppressed: u64 = 0
-    /// Presses over the limit or too old, pulls of a T-bar that waited too
-    /// long or for another Preview, and events that found no room.
+    /// Events that found no room, and T-bars that a late movement passed
+    /// without taking hold.
     pub dropped: u64 = 0
+    /// Presses of buttons over the limit or too old.
+    pub dropped_presses: u64 = 0
+    /// Pulls of a T-bar that began nothing, because they waited too long or
+    /// for another Preview.
+    pub dropped_pulls: u64 = 0
     /// The show has no such strip or bus.
     pub unknown: u64 = 0
     pub refused: u64 = 0
@@ -466,6 +471,10 @@ priv fn surface_bar_orders(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64, l
             d.bars[i].dropped = false
             d.stats.dropped += 1
         }
+        if d.bars[i].stale {
+            d.bars[i].stale = false
+            d.stats.dropped_pulls += 1
+        }
     }
     out
 }
@@ -531,7 +540,7 @@ pub fn SurfaceDesk.orders(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64, la
             d.buttons[i].down = pressed
             if !edge { continue }
             if late || now_ms.saturating_sub(item.last_at_ms) > SURFACE_PRESS_MS || d.presses.len() >= SURFACE_PRESSES_PER_SECOND {
-                d.stats.dropped += 1
+                d.stats.dropped_presses += 1
                 continue
             }
             let operator = d.layout.devices[row.device].operator

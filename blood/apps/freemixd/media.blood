@@ -107,6 +107,8 @@ pub struct MediaState {
     browser: BrowserDesk = BrowserDesk {}
     delays: LiveDelayDesk = LiveDelayDesk {}
     timecode: TimecodeDesk = TimecodeDesk {}
+    /// None without a control surface.
+    surface: Option<SurfaceCounts> = .None
     tempo_sender: freemix.tempo.MidiSender = freemix.tempo.MidiSender.new()
     beat_movie: Option<freemix.engine.MovieAhead> = .None
     delay_movie: Option<freemix.live_sink.SinkSpec> = .None

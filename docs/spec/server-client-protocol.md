@@ -5653,6 +5653,15 @@ implementation). Each part adds its sentence here when it lands.
   a call without one leaves it out. The health rule `SoundStopped`
   (`sound_stopped`) reports a stage of the sound path that hands nothing on;
   the daemon's media status names the stage in `sound_stopped`.
+- The health rule `TBarStuck` (`tbar_stuck`) is critical and counts T-bars whose
+  take or cancel from the fader of a control surface has been refused for three
+  seconds. It resolves when the show holds none of them any more, whoever ended
+  them; unplugging the fader does not resolve it.
+- With a control surface the statistics have two more counts since the start of
+  the daemon: `surface.dropped_presses` are button presses that were not carried
+  out because they had waited too long or were too many, `surface.dropped_pulls`
+  are pulls of a T-bar that began nothing because they had waited for more than a
+  second or Preview had changed meanwhile.
 - `StatisticsPage.picture` says whether the show is drawn in time: by how much
   the slowest frame in a hundred is over, the scene that costs most, and the
   smallest thing to take out. The time over is measured; what one part takes of

@@ -313,7 +313,11 @@ another one by then, or more than a second has passed, nothing goes on
 air, and the fader starts again from an end. A take or a cancel that the
 show refuses is asked again, first at the next frame and later once a
 second, for as long as the fader lies at that end. After three seconds
-the daemon's log says that the T-bar cannot be ended.
+the daemon's log says that the T-bar cannot be ended, and the critical
+alert "T-bar stuck: finish or cancel it" (`tbar_stuck`) stands until the
+show holds no such T-bar any more. The statistics count the button
+presses and the pulls that came to nothing because they had waited too
+long (`surface.dropped_presses`, `surface.dropped_pulls`).
 
 Unplugging the fader in the middle leaves the transition held, and every
 Cut and Fade of that mix is refused until it is ended. Plug the fader in
