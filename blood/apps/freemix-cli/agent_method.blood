@@ -85,6 +85,11 @@ priv fn agent_bad(name: str) -> AgentError {
     agent_error("invalid_argument", "Check '${name}' against the method's input schema.")
 }
 
+/// Rows past a limit are refused with the limit.
+priv fn agent_many(name: str, limit: u64) -> AgentError {
+    agent_error("invalid_argument", "Pass at most ${limit} rows of '${name}'.")
+}
+
 priv fn agent_has(args: std.json.Value, name: str) -> bool { args.get_view(name).is_some() }
 
 priv fn agent_text(args: std.json.Value, name: str) -> str fails { AgentError } {

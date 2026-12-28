@@ -110,8 +110,8 @@ priv fn gx_same_revision(at: Option<u64>, revision: u64) fails { AgentError } {
 /// Protocol field names are fixed words. The offending value stays out.
 priv fn gx_wire(e: freemix.protocol.WireError) -> AgentError {
     match e {
-        .InvalidField { field, .. } | .FieldValueTooLong { field, .. } | .TooManyItems { field, .. }
-        | .OutOfBounds { field, .. } => agent_bad(field),
+        .InvalidField { field, .. } | .FieldValueTooLong { field, .. } | .OutOfBounds { field, .. } => agent_bad(field),
+        .TooManyItems { field, maximum, .. } => agent_many(field, maximum),
         _ => agent_error("invalid_argument", "These arguments do not make a valid request."),
     }
 }
@@ -162,7 +162,8 @@ priv fn gx_record<T: std.Json>(args: std.json.Value, name: str) -> T fails { Age
 
 priv fn gx_rows<T: std.Json>(args: std.json.Value, name: str, limit: u64) -> Vec<T> fails { AgentError } {
     let .Some(value) = args.get_view(name) else { fail agent_bad(name) }
-    if !value.is_array() || value.len() == 0 || value.len() > limit { fail agent_bad(name) }
+    if !value.is_array() || value.len() == 0 { fail agent_bad(name) }
+    if value.len() > limit { fail agent_many(name, limit) }
     std.json.decode<Vec<T>>(value.encode()) catch { _ => fail agent_bad(name) }
 }
 

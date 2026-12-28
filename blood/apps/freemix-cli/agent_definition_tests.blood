@@ -38,7 +38,7 @@ priv fn adt_refusal(path: str, args: str) -> str {
 
 /// "none", "error CODE", or the data of the answer.
 priv fn adt_read(path: str, args: str, msg: freemix.protocol.ServerMessage, id: str = "q", epoch: u64 = 1) -> str {
-    let line = freemix.protocol.encode_server_line(msg) catch { _ => return "not encoded" }
+    let line = freemix.protocol.encode_server_line(msg) catch { e => return "not encoded: ${e.code()}" }
     let back = freemix.protocol.decode_server_line(line) catch { _ => return "not decoded" }
     let reply = agent_definition_reply(path, adt_args(args), id, adt_server(epoch), back) catch { e => return "error ${e.code}" }
     let .Some(got) = reply else { return "none" }
@@ -151,7 +151,7 @@ test "agent definition: every method is described once and plans what it describ
 priv fn adt_steps() -> Vec<freemix.protocol.CueEditStep> {
     let input: freemix.protocol.WireInputTarget = .Input(freemix.protocol.WireInputId { value: ADT_BIG })
     [
-        .Cut, .Take { input: .Preview }, .Fade { input, duration_frames: 25 }, .TitleOn { input: .Selected }, .TitleOff { input: .Program },
+        .Cut, .Wait { frames: 1 }, .Take { input: .Preview }, .Fade { input, duration_frames: 25 }, .TitleOn { input: .Selected }, .TitleOff { input: .Program },
         .TitleText { input, field: ADT_BIG, text: "Ana \"A\"" }, .TitleNumber { input, field: 1, update: .Set { value: 0 } },
         .TitleNumber { input, field: 1, update: .Add { delta: -3 } }, .Media { input, operation: .Seek { frame: ADT_BIG } },
         .Media { input, operation: .Play }, .Stream { target: 4, on: false },
@@ -179,6 +179,7 @@ test "agent definition: cue steps can be sent back as they were read" {
             at += 1
         }
         let text = adt_read("cuesheets.get", "{'list':'1'}", adt_sheet(steps))
+        std.r#test.assert_eq("the answer for ${steps.len()} steps", if text.starts_with("{") { "JSON" } else { text.clone() }, "JSON")
         let page = adt_json(text)
         assert agent_int(page, "next")? == 1 && agent_int(page, "total")? == 3 && agent_text(page, "busyList")? == "${ADT_BIG}"
         let row = page.get("cues")?.at(0)?
@@ -189,6 +190,31 @@ test "agent definition: cue steps can be sent back as they were read" {
             return
         }
         assert cue.steps == steps
+    }
+}
+
+test "agent definition: a cue with too many steps is refused with the limit" {
+    let rows: Vec<str> = []
+    while rows.len() < 17 { rows.push("{'kind':'cut'}") }
+    let steps = "[${std.text.join(rows, ",")}]"
+    let calls: Vec<(str, str)> = [
+        ("cuesheets.addCue", "{'list':'1','cue':'2','name':'Go','autoFollow':false,'steps':${steps}}"),
+        ("cuesheets.replaceCue", "{'list':'1','cue':'2','name':'Go','autoFollow':false,'steps':${steps}}"),
+        ("cuesheets.create", "{'list':'1','name':'Main','cues':[{'cue':'2','name':'Go','autoFollow':false,'steps':${steps}}]}"),
+        ("cuesheets.replace", "{'list':'1','name':'Main','cues':[{'cue':'2','name':'Go','autoFollow':false,'steps':${steps}}]}"),
+    ]
+    let specs: Vec<AgentSpec> = []
+    agent_definition_specs(mut specs)
+    for (path, text) in calls {
+        for s in specs {
+            if s.path != path { continue }
+            assert s.params.any { p => p.about.contains("at most 16 steps") || p.about.starts_with("At most 16 steps") }
+            // The outer limit is checked before the plan, the one inside a cue by the plan.
+            if path.ends_with("Cue") {
+                assert (try agent_validate(s.params, adt_args(text))) is .Err(e) && e.message == "Pass at most 16 rows of 'steps'."
+            }
+        }
+        assert (try agent_definition_plan(path, adt_args(text), "q")) is .Err(e) && e.code == "invalid_argument" && e.message == "Pass at most 16 rows of 'steps'."
     }
 }
 

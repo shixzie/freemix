@@ -90,7 +90,8 @@ priv fn ad_flag(args: std.json.Value, name: str) -> bool fails { AgentError } {
 /// Typed rows that may be none at all. Each record refuses unknown members.
 priv fn ad_rows<T: std.Json>(args: std.json.Value, name: str, limit: u64) -> Vec<T> fails { AgentError } {
     let .Some(value) = args.get_view(name) else { return [] }
-    if !value.is_array() || value.len() > limit { fail agent_bad(name) }
+    if !value.is_array() { fail agent_bad(name) }
+    if value.len() > limit { fail agent_many(name, limit) }
     std.json.decode<Vec<T>>(value.encode()) catch { _ => fail agent_bad(name) }
 }
 
