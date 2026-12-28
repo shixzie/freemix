@@ -11,6 +11,9 @@ test "mix list: a Stinger line says loading and how far, or why the clip was ref
     assert stinger_text(row) == "stinger 3 input:2 loading ${tail}"
     row.clip = .Some(.Refused { fault: .TooLarge })
     assert stinger_text(row) == "stinger 3 input:2 refused ${tail} fault=too_large"
+    // The token that `input list` has behind `offline=`.
+    row.clip = .Some(.Refused { fault: .Offline { reason: .DecodeFailed } })
+    assert stinger_text(row) == "stinger 3 input:2 refused ${tail} fault=decode_failed"
     row.clip = .None
     row.readiness = .Ready
     assert stinger_text(row) == "stinger 3 input:2 ready ${tail}"

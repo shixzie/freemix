@@ -175,6 +175,9 @@ priv fn slot_hint(desk: Desk, style: u64) -> str {
     if slot_loads(desk, style) {
         return switcher_text("Still loading. It can be taken once it is ready. / Aún se está cargando. Se podrá lanzar cuando esté listo.", desk.spanish)
     }
+    if slot_refusal(desk, style) is .Some(why) {
+        return "${why}. ${switcher_text("Check preload and media. / Comprueba la precarga y el archivo.", desk.spanish)}"
+    }
     switcher_text("Unavailable. Check preload and media. / No disponible. Comprueba la precarga y el archivo.", desk.spanish)
 }
 

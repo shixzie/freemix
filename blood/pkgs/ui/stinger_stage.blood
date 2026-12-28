@@ -1,5 +1,21 @@
 namespace freemix.ui
 
+/// Why an input is offline, in the words of Studio's list of inputs.
+pub fn input_offline_text(reason: str) -> GuideText {
+    match reason {
+        "source_missing" => guide_text("source missing", "falta la fuente"),
+        "source_changed" => guide_text("source changed", "la fuente ha cambiado"),
+        "unsupported" => guide_text("unsupported format", "formato no admitido"),
+        "decode_failed" => guide_text("cannot decode", "no se puede decodificar"),
+        "tool_unavailable" => guide_text("media tool missing", "falta la herramienta multimedia"),
+        "device_unavailable" => guide_text("device unavailable", "dispositivo no disponible"),
+        "network_unavailable" => guide_text("network unavailable", "red no disponible"),
+        "needs_native_media" => guide_text("title file not read; start the server with --native-media",
+            "archivo de rótulo sin leer; inicie el servidor con --native-media"),
+        _ => guide_text("source unavailable", "fuente no disponible"),
+    }
+}
+
 /// The state of a slot as a list shows it.
 pub fn stinger_stage_text(row: freemix.protocol.StingerStatus) -> GuideText {
     match row.stage() {
@@ -16,6 +32,10 @@ pub fn stinger_stage_text(row: freemix.protocol.StingerStatus) -> GuideText {
             .Damaged => guide_text("File damaged", "Archivo dañado"),
             .Changed => guide_text("File changed", "El archivo cambió"),
             .Failed => guide_text("Loading failed", "Falló la carga"),
+            .Offline { reason } => {
+                let why = input_offline_text(reason.token())
+                guide_text("Offline: ${why.en}", "Sin conexión: ${why.es}")
+            }
         },
         .Missing => guide_text("Unavailable", "No disponible"),
     }

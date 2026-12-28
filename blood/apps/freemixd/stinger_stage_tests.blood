@@ -75,3 +75,50 @@ test "stinger stage: a refusal names its reason, and a clip that waits for a pla
         close_stingers(mut r.live.stingers, mut r.live.video)
     } }
 }
+
+/// Ends the admission of a movie as the worker does for a file that the probe refuses.
+priv fn refuse_movie(mut r: ReelRig, input: freemix.types.InputId, reason: freemix.protocol.InputOfflineReason) -> bool
+    needs { freemix.live_source.Sources, std.sys.Fs } {
+    let .Some(i) = r.show.input_index(input) else { return false }
+    let ticket = input_ticket(r.show.inputs[i])
+    while !r.live.feeds.is_empty() {
+        if r.live.feeds.try_remove(0) is .Some(feed) { close_feed(mut feed) }
+    }
+    r.live.inactive_inputs = [FeedStatus { input: input.value, kind: "source", state: "preparing" }]
+    finish_input(mut r.live, r.show, r.project, InputResult { ticket, result: .Err(reason) }).is_none()
+}
+
+test "stinger stage: a clip whose input was refused has the reason that the list of inputs has" {
+    provide { InputTestHost, ReelDecoder } { provide { SmallReels, StingerPasses.Live } {
+        let r = reel_rig(1)?
+        let input = reel_input(0)
+        let reasons: Vec<freemix.protocol.InputOfflineReason> = [.SourceMissing, .SourceChanged, .Unsupported, .DecodeFailed, .ToolUnavailable, .DeviceUnavailable, .NetworkUnavailable, .NeedsNativeMedia]
+        for reason in reasons {
+            assert refuse_movie(mut r, input, reason)
+            room_ticks(mut r, 2)
+            // All that the loader knows is that it found no reader to copy.
+            assert r.live.stingers.loads[0].report.fault == .Some("SourceError.NotFound")
+            let rows = freemix.control.stinger_statuses(r.show)
+            assert rows[0].readiness != .Ready && tell_stingers(r.live, r.show, rows)[0].clip == .Some(.Refused { fault: .Offline { reason } })
+            assert input_issue(describe_media(r.live).inputs, input.value) is .Some(issue) && issue.reason == .Some(reason)
+        }
+        // An input that is there and whose file is gone.
+        r.live.inactive_inputs = []
+        assert tell_stingers(r.live, r.show, freemix.control.stinger_statuses(r.show))[0].clip == .Some(.Refused { fault: .NotFound })
+
+        // An image sequence, which has another loader.
+        r.show.inputs[3].source = .Bars
+        r.show.inputs[3].saved_kind = .Some(timed_sequence(.Loop))
+        let named = r.show.inputs[3].id
+        r.live.roster.owners.push(input_ticket(r.show.inputs[3]))
+        r.live.inactive_inputs = [offline_status(named, "source", .Unsupported)]
+        sting_slot(mut r.show, 0, named)
+        room_ticks(mut r, 2)
+        reconcile_sting_images(mut r.live.sting_images, mut r.live.stingers, mut r.live.video, r.live.images, r.show)
+        assert r.live.sting_images.loads.len() == 1 && r.live.sting_images.loads[0].report.fault == .Some("InputRefused")
+        r.show.switcher.stingers[0].preload_state = .Missing
+        assert tell_stingers(r.live, r.show, freemix.control.stinger_statuses(r.show))[0].clip == .Some(.Refused { fault: .Offline { reason: .Unsupported } })
+        close_sting_images(mut r.live.sting_images, mut r.live.stingers, mut r.live.video)
+        close_stingers(mut r.live.stingers, mut r.live.video)
+    } }
+}

@@ -201,14 +201,17 @@ pub struct RoomStinger {
     pub slot: u64
     pub input: u64
     pub ready: bool
-    /// "ready", "loading", "memory", "failed" or "off".
+    /// "ready", "loading", "memory", "offline", "failed" or "off".
     pub state: str
+    /// The token of the reason, for "offline" and "failed". Empty if nobody knows it.
+    pub fault: str
     /// How far a clip that loads is, if that is known.
     pub percent: Option<u8>
 }
 
 pub fn room_stinger(row: freemix.protocol.StingerStatus) -> RoomStinger {
     let percent: Option<u8> = .None
+    let fault = ""
     let state = match row.stage() {
         .Ready => "ready",
         .Loading { percent: so_far } => {
@@ -216,10 +219,14 @@ pub fn room_stinger(row: freemix.protocol.StingerStatus) -> RoomStinger {
             "loading"
         }
         .Refused { fault: .Capacity } => "memory",
-        .Refused { .. } | .Missing => "failed",
+        .Refused { fault: refused } => {
+            fault = refused.token()
+            if refused is .Offline { .. } { "offline" } else { "failed" }
+        }
+        .Missing => "failed",
         .NotRequested => "off",
     }
-    RoomStinger { slot: row.slot.number.to_u64(), input: row.media_input.value, ready: row.preload && row.readiness == .Ready, state, percent }
+    RoomStinger { slot: row.slot.number.to_u64(), input: row.media_input.value, ready: row.preload && row.readiness == .Ready, state, fault, percent }
 }
 
 @derive(Eq, Show, std.Json)

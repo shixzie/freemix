@@ -3,14 +3,15 @@ namespace freemix.webui
 test "web room: a Stinger button tells loading, no memory, a lost clip and ready apart" {
     let row = freemix.protocol.StingerStatus { slot: freemix.protocol.WireStingerSlotId { number: 3 }, media_input: freemix.protocol.WireInputId { value: 2 }
         preload: true, audio_policy: .Muted, cut_point_frames: 0, missing_media_fallback: .Cut, readiness: .Missing }
-    let rows: Vec<(Option<freemix.protocol.StingerClip>, str, Option<u8>)> = [(.Some(.Loading { frames: 30, of: 60 }), "loading", .Some(50)),
-        (.Some(.Loading { frames: 0, of: 0 }), "loading", .None), (.Some(.Refused { fault: .Capacity }), "memory", .None),
-        (.Some(.Refused { fault: .Damaged }), "failed", .None), (.None, "failed", .None)]
-    for (clip, state, percent) in rows {
+    let rows: Vec<(Option<freemix.protocol.StingerClip>, str, str, Option<u8>)> = [(.Some(.Loading { frames: 30, of: 60 }), "loading", "", .Some(50)),
+        (.Some(.Loading { frames: 0, of: 0 }), "loading", "", .None), (.Some(.Refused { fault: .Capacity }), "memory", "", .None),
+        (.Some(.Refused { fault: .Damaged }), "failed", "damaged", .None), (.None, "failed", "", .None),
+        (.Some(.Refused { fault: .Offline { reason: .DecodeFailed } }), "offline", "decode_failed", .None)]
+    for (clip, state, fault, percent) in rows {
         let now = row
         now.clip = clip
-        assert room_stinger(now) == RoomStinger { slot: 3, input: 2, ready: false, state: state.clone(), percent }
+        assert room_stinger(now) == RoomStinger { slot: 3, input: 2, ready: false, state: state.clone(), fault: fault.clone(), percent }
     }
     row.readiness = .Ready
-    assert room_stinger(row) == RoomStinger { slot: 3, input: 2, ready: true, state: "ready", percent: .None }
+    assert room_stinger(row) == RoomStinger { slot: 3, input: 2, ready: true, state: "ready", fault: "", percent: .None }
 }

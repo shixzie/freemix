@@ -1,5 +1,5 @@
 """The cases of stinger_paging.sh."""
-import glob, json, os, secrets, signal, socket, subprocess, time, urllib.request
+import glob, json, os, secrets, signal, socket, subprocess, sys, time, urllib.request
 
 BIN, WORK = os.environ["FM_BIN"], os.environ["FM_WORK"]
 DAEMON = f"{BIN}/freemixd"
@@ -8,6 +8,7 @@ PICTURE = W * H * 4
 MIB = 1 << 20
 TOKEN, OPERATOR = secrets.token_hex(32), secrets.token_hex(32)
 FAILED = []
+DAEMONS = []
 
 
 def check(name, good, detail=""):
@@ -114,6 +115,7 @@ class Daemon:
         self.p = subprocess.Popen([DAEMON, "serve", self.bundle, "--native-media", "--port", str(self.http), "--control-listen", f"127.0.0.1:{self.control}",
                                    "--record-program", f"{self.dir}/rec/a.mp4", "--record-bitrate-kbps", "20000"],
                                   stdin=subprocess.DEVNULL, stdout=open(self.log, "w"), stderr=subprocess.STDOUT, env=env)
+        DAEMONS.append(self)
         self.until("the daemon to answer", lambda: self.get("/api/status"), 60)
 
     def get(self, path):
@@ -198,7 +200,18 @@ class Daemon:
             return self.p.wait(60)
         except subprocess.TimeoutExpired:
             self.p.kill()
+            self.p.wait()
             return "killed"
+
+    def end(self):
+        """For a run that failed: a decoder that this script has stopped goes on, or the daemon would wait for it."""
+        if self.p.poll() is None:
+            for pid in self.children():
+                try:
+                    os.kill(pid, signal.SIGCONT)
+                except ProcessLookupError:
+                    pass
+            print("  the daemon still ran, exit", self.stop(), flush=True)
 
 
 def watch_listing(d):
@@ -331,4 +344,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("FAIL stopped from outside"))
+    try:
+        main()
+    finally:
+        for daemon in DAEMONS:
+            daemon.end()

@@ -43,3 +43,15 @@ test "stinger clip: an edit of one slot does not make another look missing until
     assert stingers_after_edit([clip_row(.Ready, .None)], [loading])[0].clip.is_none()
     assert stingers_after_edit([bare], [])[0].clip.is_none()
 }
+
+test "stinger clip: an offline input is told with the reason of the list of inputs, and no other word is taken" {
+    let reasons: Vec<InputOfflineReason> = [.SourceMissing, .SourceChanged, .Unsupported, .DecodeFailed, .ToolUnavailable, .DeviceUnavailable, .NetworkUnavailable, .NeedsNativeMedia]
+    for reason in reasons {
+        let message = ServerMessage.SecondaryMixStatus(clip_sample(clip_row(.Missing, .Some(.Refused { fault: .Offline { reason } }))))
+        assert decode_server_line(encode_server_line(message)?)? == message
+        assert StingerFault.Offline { reason }.token() == reason.token()
+    }
+    let line = encode_server_line(.SecondaryMixStatus(clip_sample(clip_row(.Missing, .Some(.Refused { fault: .Offline { reason: .DecodeFailed } })))))?
+    assert line.contains("\"clip\":{\"Refused\":{\"fault\":{\"Offline\":{\"reason\":\"DecodeFailed\"}}}}")
+    assert (try decode_server_line(line.replace("DecodeFailed", "Decoded"))).is_err()
+}

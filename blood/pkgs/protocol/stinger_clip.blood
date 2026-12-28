@@ -11,7 +11,7 @@ pub enum StingerFault {
     /// More pictures or bytes than any clip can have.
     TooLarge
     NotFound
-    /// The input itself was refused, or names a file outside the show.
+    /// The input was refused without a reason, or names a file outside the show.
     Denied
     Unsupported
     Empty
@@ -19,12 +19,16 @@ pub enum StingerFault {
     /// The file is another one than the show admitted.
     Changed
     Failed
+    /// The input itself is offline, for the reason that the list of inputs gives.
+    Offline { reason: InputOfflineReason }
 }
 
+/// An offline input has the token that the list of inputs has.
 pub fn StingerFault.token(fault: StingerFault) -> str {
     match fault {
         .Capacity => "capacity", .TooLarge => "too_large", .NotFound => "not_found", .Denied => "denied", .Unsupported => "unsupported",
         .Empty => "empty", .Damaged => "damaged", .Changed => "changed", .Failed => "failed",
+        .Offline { reason } => reason.token(),
     }
 }
 

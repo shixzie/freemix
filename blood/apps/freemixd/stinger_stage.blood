@@ -29,9 +29,16 @@ priv fn clip_stage(report: StingerBuffer, of: u64, hopeless: bool) -> freemix.pr
     .Loading { frames: std.num.min(report.frames, 3600u64).to_u32(), of: std.num.min(of, 3600u64).to_u32() }
 }
 
+/// Why the input itself brings nothing. A movie that was refused when it was admitted has no reader to copy, so the
+/// loader only knows that it found none.
+priv fn refused_input(live: MediaState, input: freemix.types.InputId) -> Option<freemix.protocol.InputOfflineReason> {
+    if input_issue(live.inactive_inputs, input.value) is .Some(issue) { issue.reason } else { .None }
+}
+
 priv fn stinger_clip(live: MediaState, show: freemix.engine.ShowState, row: freemix.protocol.StingerStatus) -> Option<freemix.protocol.StingerClip> {
     if !row.preload || row.readiness == .Ready { return .None }
     let .Some(input) = freemix.live_video.open_source(show, freemix.types.InputId { value: row.media_input.value }) else { return .None }
+    if refused_input(live, input) is .Some(reason) { return .Some(.Refused { fault: .Offline { reason } }) }
     for clip in live.stingers.loads {
         if clip.input != input { continue }
         // Every place has a Stinger or a pad that plays, so nothing reads this one until a pad stops.

@@ -17,6 +17,17 @@ test "stinger stage: a slot that loads asks for patience, and only a refused or 
         assert stinger_stage_text(now).en == label && stinger_needs_retry(now) == retry
         assert stinger_take_problem(slot, 10, [freemix.protocol.WireMixNumber { number: 1 }], false, [], [now]) == .Some(why.clone())
     }
+    // An offline input is told in the words of the list of inputs, and the clip can be asked for again.
+    let reasons: Vec<(freemix.protocol.InputOfflineReason, str, str)> = [(.SourceMissing, "source missing", "falta la fuente"),
+        (.SourceChanged, "source changed", "la fuente ha cambiado"), (.Unsupported, "unsupported format", "formato no admitido"),
+        (.DecodeFailed, "cannot decode", "no se puede decodificar"), (.ToolUnavailable, "media tool missing", "falta la herramienta multimedia"),
+        (.DeviceUnavailable, "device unavailable", "dispositivo no disponible"), (.NetworkUnavailable, "network unavailable", "red no disponible"),
+        (.NeedsNativeMedia, "title file not read; start the server with --native-media", "archivo de rótulo sin leer; inicie el servidor con --native-media")]
+    for (reason, en, es) in reasons {
+        let now = row
+        now.clip = .Some(.Refused { fault: .Offline { reason } })
+        assert stinger_stage_text(now) == guide_text("Offline: ${en}", "Sin conexión: ${es}") && stinger_needs_retry(now)
+    }
     let ready = row
     ready.readiness = .Ready
     assert stinger_stage_text(ready).en == "Ready" && !stinger_needs_retry(ready)

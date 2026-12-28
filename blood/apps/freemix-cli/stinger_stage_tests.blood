@@ -11,4 +11,6 @@ test "mixes.list: an agent reads how far a Stinger is, or the reason it was refu
     row.clip = .Some(.Refused { fault: .Capacity })
     let refused = agent_stinger(row)
     assert refused.readiness == "refused" && refused.percent.is_none() && refused.fault == .Some("capacity")
+    row.clip = .Some(.Refused { fault: .Offline { reason: .Unsupported } })
+    assert agent_stinger(row).fault == .Some("unsupported")
 }

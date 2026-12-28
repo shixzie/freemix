@@ -6,13 +6,23 @@ priv fn unready_state(slots: [freemix.protocol.StingerStatus], key: freemix.prot
         if row.slot != key { continue }
         return match row.stage() {
             .Loading { percent } => if percent is .Some(n) { "Loading ${n}% / Cargando ${n} %" } else { "Loading / Cargando" },
-            .Refused { fault: .Capacity } => "No memory free / Sin memoria libre",
             .Refused { fault: .NotFound } | .Missing => "Missing media / Falta el archivo",
-            .Refused { .. } => "Clip refused / Clip rechazado",
+            .Refused { .. } => {
+                let words = freemix.ui.stinger_stage_text(row)
+                "${words.en} / ${words.es}"
+            }
             .Ready | .NotRequested => "Not ready / No preparado",
         }
     }
     "Not ready / No preparado"
+}
+
+/// Why the clip of this style's slot was refused, as the menu says it.
+priv fn slot_refusal(desk: Desk, style: u64) -> Option<str> {
+    let .Stinger(key) = STYLES[style] else { return .None }
+    let .Some(status) = desk.status else { return .None }
+    if !desk.online || !(status.stingers.any { row => row.slot == key && row.preload && row.stage() is .Refused { .. } }) { return .None }
+    .Some(switcher_text(unready_state(status.stingers, key), desk.spanish))
 }
 
 /// Whether the clip of this style's slot is on its way.
