@@ -145,24 +145,10 @@ pub fn TitleScene.rolls_once(scene: TitleScene) -> bool {
     false
 }
 
-/// Position of a template ticker field relative to its viewport, mirroring
-/// the reference `evaluate_ticker_position`.
-///
-/// A left-moving ticker starts at the right edge (`viewport_width`) at its
-/// start time and wraps after clearing the left edge plus `gap_px`; a
-/// right-moving ticker is the mirror image starting at `-content_width`. A
-/// roll does not move sideways.
-pub fn evaluate_ticker_position(
-    spec: TickerSpec,
-    scene_time_ms: u64,
-    viewport_width: u32,
-    content_width: u32,
-    part: MsPart = MsPart {},
-) -> i64 {
-    crawl_place(spec, ticker_distance_px(spec, scene_time_ms, part), viewport_width, content_width)
-}
-
-/// The same after `px` pixels.
+/// Position of a ticker field in its viewport after `px` pixels. A left-moving
+/// ticker starts at the right edge (`viewport_width`) and wraps after clearing
+/// the left edge plus `gap_px`; a right-moving one is the mirror image and
+/// starts at `-content_width`. A roll does not move sideways.
 fn crawl_place(spec: TickerSpec, px: u64, viewport_width: u32, content_width: u32) -> i64 {
     let cycle = viewport_width.to_u64()
         .saturating_add(content_width.to_u64())
