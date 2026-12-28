@@ -42,8 +42,6 @@ class Daemon(rx.Daemon):
             json.dump(whole, open(path, "w"))
             self.tcp, = rx.ports(1)
             self.args += ["--vmix-listen", f"127.0.0.1:{self.tcp}", "--vmix-tcp-role", "operator", "--allow-replay", "102", "--replay-max-mib", "10240", "--record-program", f"{self.dir}/rec/program.mp4", "--record-on-start"]
-            if self.two:
-                self.args += ["--record-iso", f"{OTHER}={self.dir}/rec/deck{OTHER}.mp4"]
             for c in STORED if self.folders else ():
                 os.makedirs(f"{self.own_disks()}/{c}")
                 self.args += ["--replay-camera-dir", f"{c}={self.own_disks()}/{c}"]
@@ -60,8 +58,8 @@ class Daemon(rx.Daemon):
             for k in more:
                 del os.environ[k]
 
-    def switch(self, what, **body):
-        ask = urllib.request.Request(f"http://127.0.0.1:{self.http}/api/switch/{what}", json.dumps(dict(body, idempotency_key=f"speed-{what}")).encode(),
+    def switch(self, what, key="speed", **body):
+        ask = urllib.request.Request(f"http://127.0.0.1:{self.http}/api/switch/{what}", json.dumps(dict(body, idempotency_key=f"{key}-{what}")).encode(),
                                      {"Authorization": f"Bearer {rx.OPERATOR}", "Content-Type": "application/json"})
         urllib.request.urlopen(ask, timeout=10).read()
 
@@ -180,7 +178,8 @@ def first_event(d, seconds):
 
 
 def two():
-    """Both decks play the same event from one camera's folder, while that camera is recorded there."""
+    """Both decks play the same event from one camera's folder, while that camera is recorded there. Program shows the first
+    deck for one half and the second, which began a little later, for the other. The log speaks for both all the time."""
     room()
     d = Daemon("speed-two", folders=True, two=True)
     try:
@@ -192,7 +191,10 @@ def two():
         time.sleep(0.4)
         for deck in (DECK, OTHER):
             d.do("replay", "play", deck, "--speed", 100)
-        time.sleep(TWO_PLAY + 0.7)
+        time.sleep(TWO_PLAY / 2)
+        d.switch("preview", key="other", input=OTHER)
+        d.switch("cut", key="other")
+        time.sleep(TWO_PLAY / 2 + 0.7)
         rx.check("two: the daemon ends in order", d.stop() == 0)
         files = recorded(d)
     finally:
@@ -203,12 +205,13 @@ def two():
         shutil.rmtree(d.own_disks(), ignore_errors=True)
     no_blame("two", d)
     live = [n[1] for n in rx.file_numbers(files[CAM]) if n]
-    for name, path in (("the deck on Program", files["Program"]), ("the other deck", files[OTHER])):
-        plays = plays_in(path)
-        if rx.check(f"two: {name} has its play", len(plays) == 1, f"{[len(p) for p in plays]}"):
-            count, odd, same = judge(plays[0], live, 1, 1)
-            rx.check(f"two: {name} shows every picture once", same and count > (TWO_PLAY - 2) * rx.FPS,
-                     f"{count} compared; {sum(h > w for _, h, w in odd)} too often, {sum(h < w for _, h, w in odd)} too seldom {odd[:6]}")
+    plays = plays_in(files["Program"])
+    if not rx.check("two: Program has both plays", len(plays) == 2, f"{[len(p) for p in plays]}"):
+        return
+    for name, shown in zip(("the first deck", "the second deck"), plays):
+        count, odd, same = judge(shown, live, 1, 1)
+        rx.check(f"two: {name} shows every picture once", same and count > (TWO_PLAY / 2 - 1.5) * rx.FPS,
+                 f"{count} compared; {sum(h > w for _, h, w in odd)} too often, {sum(h < w for _, h, w in odd)} too seldom {odd[:6]}")
 
 
 def one(turn, folders):
