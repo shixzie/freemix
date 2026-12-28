@@ -28,7 +28,8 @@ replay exports. Direct packet copies bypass encoding. Choose the recording codec
 separately with `--record-codec`, `--record-codec-2` or `--record-iso-codec`
 (`h264` or `hevc`). Ten-bit H.264 requires software. For Program recording,
 `ffv1` requires MKV, 8-bit video at the show size and either `software`
-or `auto`. The encoder always runs on the CPU.
+or `auto`. ProRes and 10-bit DNxHR require MOV; see
+[Recording for editing](#recording-for-editing). The encoder always runs on the CPU.
 
 `auto` selects a device that passed an FFmpeg encode trial for the requested
 codec and bit depth, using software if none passed. A named backend must work.
@@ -88,22 +89,61 @@ still counts as a gap and records as black on the same clock.
 
 ## Recording for editing
 
-Each Program recorder can write an intra-frame Matroska file. Choose
-`--record-codec` for slot 1 or `--record-codec-2` for slot 2. Supply a
-`.mkv` path, keep the show size and select `software` or `auto`.
+Each Program recorder can write an intra-frame QuickTime MOV or Matroska
+file. Choose `--record-codec` for slot 1 or `--record-codec-2` for slot 2.
+Give the path the ending from the table, keep the show size and select
+`software` or `auto`.
 
-| Codec | Picture | Main audio |
-|---|---|---|
-| `ffv1` | Lossless RGB | AAC |
-| `ffv1-422` | FFV1 level 3, lossless after RGB to 4:2:2 conversion | PCM |
-| `dnxhr-hq` | DNxHR HQ, lossy 4:2:2, at least 256×120 | PCM |
-| `mpeg2-422` | MPEG-2 4:2:2 profile, all I pictures at quantizer 2 | PCM |
+| Codec | File | Picture | Main audio | 1080p30 |
+|---|---|---|---|---|
+| `prores-lt` | `.mov` | ProRes 422 LT, 10-bit 4:2:2 | PCM | 109 Mbit/s |
+| `prores` | `.mov` | ProRes 422, 10-bit 4:2:2 | PCM | 156 Mbit/s |
+| `prores-hq` | `.mov` | ProRes 422 HQ, 10-bit 4:2:2 | PCM | 233 Mbit/s |
+| `dnxhr-hqx` | `.mov` | DNxHR HQX, 10-bit 4:2:2, at least 256×120 | PCM | 221 Mbit/s |
+| `dnxhr-hq` | `.mov` or `.mkv` | DNxHR HQ, 8-bit 4:2:2, at least 256×120 | PCM | 221 Mbit/s |
+| `ffv1` | `.mkv` | Lossless RGB | AAC | |
+| `ffv1-422` | `.mkv` | FFV1 level 3, lossless after RGB to 4:2:2 conversion | PCM | |
+| `mpeg2-422` | `.mkv` | MPEG-2 4:2:2 profile, all I pictures at quantizer 2 | PCM | |
+
+The rates are what FreeMix expects and plans the free space with. DNxHR
+always has its rate. ProRes needs less for a simple picture. FFmpeg makes
+ProRes with `prores_ks`, which takes far more processor time than DNxHR.
+Test it at your show size before a show, above all with two recorders.
+
+### ProRes and DNxHR in a MOV
+
+A `.mov` takes the first five codecs and nothing else. Program goes to it
+in whole fragments of a quarter of a second, shorter for very large
+pictures. FreeMix writes each to the disk, syncs it and only then counts
+its pictures, as it does for a managed `.mp4`.
+
+A disk that stops answering may fall behind by ten seconds of pictures and
+by five seconds at the expected rate, at least 128 MiB and at most 512 MiB.
+Past either, whole fragments are left out and counted as lost.
+
+`prores-lt`, `prores`, `prores-hq` and `dnxhr-hqx` always write 10 bits.
+
+- Without a depth option they record the 8-bit mix. The format status then
+  reports `depth` 10 and `mix_depth` 8, because the file has no more
+  precision than the mix.
+- With `--linear-video` and `--record-depth 10` they record the 10-bit mix.
+  Every luma code reaches the encoder unchanged. The lines of chroma that
+  4:2:2 has and the mix lacks are made between its own, in 10 bits. The file
+  is tagged BT.709, or BT.2020 with HLG or PQ, as the project says.
+- `--record-depth 8` is refused for them, and `--record-depth 10` for
+  `dnxhr-hq`.
+
+FFmpeg must have the `mov` muxer, `pcm_s24le` and `prores_ks` or the DNxHR
+profile. FreeMix refuses to record without them and names what is missing.
+It never records another codec instead.
+
+### Matroska
 
 MPEG-2 accepts 24, 25, 30, 24000/1001 and 30000/1001 fps through 1920×1080.
 At 50, 60 or 60000/1001 fps the maximum is 1280×720. Use the exact
 fraction for a fractional rate. The recorder refuses other clocks.
 
-The 4:2:2 profiles require an 8-bit, limited-range BT.709 output.
+The 8-bit 4:2:2 profiles require a limited-range BT.709 output.
 They write stereo PCM at 48 kHz and 24 bits. Extra tracks need
 `--record-track-codec pcm` or `--record-track-codec-2 pcm` alongside the
 track definitions. Omit video and audio bitrate options on these slots.
@@ -122,12 +162,12 @@ FFmpeg to flush packets and limit Matroska clusters to 250 ms. Completed
 clusters may remain readable after an interruption. Data can still be
 in the encoder or in the filesystem cache. There is no 250 ms guarantee
 on data loss. The managed MP4 recorder provides disk sync tracking and
-volume failover. Direct MKV files have neither, even when the
-recorder reports that the file opened.
+volume failover, and a MOV has the same writer. Direct MKV files have
+neither, even when the recorder reports that the file opened.
 
 Recorder format status uses zero for the target video bitrate on these
-intra-frame codecs. The remaining time estimate uses the uncompressed
-RGB rate plus audio. When both Program slots write to the same filesystem
+intra-frame codecs. The remaining time estimate uses the rate in the table
+for a MOV and the uncompressed RGB rate for Matroska, plus audio. When both Program slots write to the same filesystem
 their estimates include both recordings. Other writers can reduce this
 time and actual space use depends on the picture. Studio
 distinguishes repeated pictures with live sound, silent repeats of

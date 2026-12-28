@@ -91,10 +91,11 @@ priv fn can_switch_volume(slot: Destination) -> bool needs { freemix.live_sink.V
 }
 
 priv fn recording_bps(slot: Destination) -> u64 {
-    // Use the raw RGB rate for intra-frame formats with no bitrate target.
+    // The codecs of a .mov aim at a rate. Use the raw RGB rate for the other intra-frame formats.
     // It is a planning estimate, not a bound on compressed size.
     let s = slot.spec
-    let video = if s.encoder.codec().intra() { s.width * s.height * 24 * s.fps_num / s.fps_den / 1000 } else { s.video_kbps }
+    let expected: Option<u64> = if s.target is .File { container: .Mov, .. } { s.edit_kbps() } else { .None }
+    let video = if expected is .Some(kbps) { kbps } else if s.encoder.codec().intra() { s.width * s.height * 24 * s.fps_num / s.fps_den / 1000 } else { s.video_kbps }
     let kbps = video + s.main_audio_kbps()
     if slot.spec.target is .File { wav: .Some(_), .. } { kbps += 2304 }
     if slot.spec.tracks is .Some(tracks) { kbps += tracks.kbps(slot.spec.audio_kbps) }

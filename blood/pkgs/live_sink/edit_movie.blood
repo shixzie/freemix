@@ -1,0 +1,104 @@
+namespace freemix.live_sink
+
+// Recordings for editing in QuickTime MOV: ProRes or DNxHR with PCM. FFmpeg gives the movie in whole
+// fragments, and the recording's own writer puts them on the disk, exactly as it does with those of an MP4.
+
+/// With its dot.
+pub fn SinkContainer.ending(c: SinkContainer) -> str {
+    match c { .Mp4 => ".mp4", .Mkv => ".mkv", .Mov => ".mov" }
+}
+
+/// The container that a file's name asks for.
+pub fn sink_container(path: str) -> Option<SinkContainer> {
+    for c in [SinkContainer.Mp4, .Mkv, .Mov] { if path.ends_with(c.ending()) { return .Some(c) } }
+    .None
+}
+
+/// Whether a program recording in it has its own writer, with synced fragments, a second disk and repair.
+pub fn SinkContainer.managed(c: SinkContainer) -> bool { c != .Mkv }
+
+/// The file has 10 bits, whatever the show has.
+pub fn SinkCodec.ten_bits(c: SinkCodec) -> bool { c is .ProresLt | .Prores | .ProresHq | .DnxhrHqx }
+
+priv fn SinkCodec.in_mov(c: SinkCodec) -> bool { c == .DnxhrHq || c.ten_bits() }
+
+/// What a reader of the file calls the codec. FFmpeg's encoder can have another name.
+pub fn SinkEncoder.stream_name(e: SinkEncoder) -> str {
+    if e is .ProresLt | .Prores | .ProresHq { "prores" } else { e.name() }
+}
+
+/// The rate to expect at the size and speed of the show, for the codecs that aim at one. DNxHR always has it.
+/// ProRes needs less for a simple picture and more for one far smaller than 1920x1080.
+pub fn SinkSpec.edit_kbps(spec: SinkSpec) -> Option<u64> {
+    // Thousandths of a bit for each pixel.
+    let rate: u64 = match spec.encoder {
+        .ProresLt => 1_750
+        .Prores => 2_500
+        .ProresHq => 3_750
+        .DnxhrHq | .DnxhrHqx => 3_560
+        _ => 0
+    }
+    if rate == 0 { return .None }
+    .Some(spec.width * spec.height * spec.fps_num / spec.fps_den * rate / 1_000_000)
+}
+
+/// Every picture is a key picture, so FFmpeg's flag for one fragment per key frame would sync each of them.
+priv const EDIT_FRAGMENT_US: u64 = 250_000
+/// 32 MiB, half of what a fragment may have.
+priv const EDIT_FRAGMENT_BITS: u64 = 268_435_456
+
+/// How long a fragment of a MOV is. FFmpeg never cuts a picture, so a large one is a fragment by itself.
+priv fn edit_fragment_us(spec: SinkSpec) -> u64 {
+    let kbps = std.num.max<u64>(1, spec.edit_kbps() ?? 1)
+    std.num.max<u64>(1_000, std.num.min<u64>(EDIT_FRAGMENT_US, EDIT_FRAGMENT_BITS * 1000 / kbps))
+}
+
+/// `delay_moov` waits for the first packets, which the sample descriptions of both codecs are made from.
+priv const EDIT_MOVFLAGS: str = "+delay_moov+default_base_moof+skip_trailer"
+
+/// The most that a recording for editing may have waiting for its disk.
+pub const EDIT_BEHIND_BYTES: u64 = 536_870_912
+priv const EDIT_BEHIND_S: u64 = 5
+
+/// Bytes that may wait for the disk before whole fragments are left out. `RECORD_BEHIND_BYTES` is many seconds
+/// of H.264, but less than one of ProRes HQ in 3840x2160 at 60 pictures a second.
+priv fn behind_bytes(spec: SinkSpec) -> u64 {
+    std.num.clamp<u64>((spec.edit_kbps() ?? 0) * 125 * EDIT_BEHIND_S, RECORD_BEHIND_BYTES, EDIT_BEHIND_BYTES)
+}
+
+/// A 1920x1080 picture takes prores_ks about a fifth of a second of processor time, ten times what x264 needs.
+priv fn prores_threads(spec: SinkSpec) -> u64 {
+    std.num.clamp<u64>(spec.width * spec.height * spec.fps_num / spec.fps_den / 10_368_000 + 1, 4, 16)
+}
+
+/// Which codec goes into which kind of file.
+priv fn check_edit_container(spec: SinkSpec) fails { SinkError } {
+    let codec = spec.encoder.codec()
+    let container: Option<SinkContainer> = match spec.target {
+        .File { container, .. } => .Some(container)
+        .Segments { container, .. } => .Some(container)
+        _ => .None
+    }
+    if container == .Some(.Mov) {
+        if !codec.in_mov() { bad("a .mov recording takes prores-lt, prores, prores-hq, dnxhr-hq or dnxhr-hqx")? }
+        if spec.recording is .None || spec.now_ms is .Some(_) { bad("a .mov is offered only for a program recording")? }
+        return
+    }
+    if codec.ten_bits() { bad("${codec.token()} is offered only for .mov recordings")? }
+    if codec.intra() && container != .Some(.Mkv) {
+        bad("${codec.token()} is offered only for .mkv ${if codec.in_mov() { "and .mov " } else { "" }}recordings")?
+    }
+}
+
+/// Whether the help of `prores_ks` has 4:2:2 in 10 bits and every profile that is offered.
+priv fn lists_prores(help: str) -> bool {
+    let words = std.text.split_whitespace(help)
+    takes_format(help, "yuv422p10le") && words.contains("lt") && words.contains("standard") && words.contains("hq")
+}
+
+priv fn prores_profiles(program: str) -> bool needs { freemix.process.Processes, std.sys.Env, std.sys.Clock } {
+    match (try query(program, ["-hide_banner", "-h", "encoder=prores_ks"])) {
+        .Ok(run) => run.ok && lists_prores(run.text)
+        .Err(_) => false
+    }
+}

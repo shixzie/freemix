@@ -1,0 +1,228 @@
+namespace freemix.live_sink
+
+priv const MOV_ENCODERS: [SinkEncoder; 5] = [.ProresLt, .Prores, .ProresHq, .DnxhrHq, .DnxhrHqx]
+
+priv fn edit_mov(encoder: SinkEncoder, path: str = "/rec/cut.mov") -> SinkSpec {
+    SinkSpec {
+        target: .File { path: path.clone(), container: .Mov, wav: .None }, recording: .Some(RecordPlan {}),
+        width: 320, height: 180, fps_num: 30, fps_den: 1, encoder, keyframe_s: 1,
+    }
+}
+
+priv fn mov_refusal(spec: SinkSpec) -> str {
+    match (try check_sink_spec(spec)) { .Err(.InvalidSpec { detail }) => detail.clone(), _ => "" }
+}
+
+priv fn mov_caps() -> SinkCaps {
+    let caps = pic_caps()
+    caps.rgb_yuv = true
+    caps.pcm24 = true
+    caps.dnxhr_hq = true
+    caps.dnxhr_hqx = true
+    caps.prores = true
+    caps.mov = true
+    move caps
+}
+
+test "editing movie: ProRes and DNxHR reach a pipe as short whole fragments with PCM and their own profile" {
+    for (encoder, name, profile, format) in [
+        (SinkEncoder.ProresLt, "prores_ks", "lt", "yuv422p10le"), (.Prores, "prores_ks", "standard", "yuv422p10le"), (.ProresHq, "prores_ks", "hq", "yuv422p10le"),
+        (.DnxhrHq, "dnxhd", "dnxhr_hq", "yuv422p"), (.DnxhrHqx, "dnxhd", "dnxhr_hqx", "yuv422p10le"),
+    ] {
+        let spec = edit_mov(encoder)
+        spec.timecode = .Some(108_000)
+        check_sink_spec(spec)?
+        let args = sink_args(spec, .None)?
+        for (key, value) in [
+            ("-pixel_format", "rgb0"), ("-g", "1"), ("-colorspace", "bt709"), ("-color_range", "tv"), ("-color_trc", "bt709"), ("-color_primaries", "bt709"),
+            ("-c:a", "pcm_s24le"), ("-ar", "48000"), ("-ac", "2"), ("-timecode", "01:00:00:00"), ("-frag_duration", "250000"),
+            ("-movflags", "+delay_moov+default_base_moof+skip_trailer"), ("-flush_packets", "1"), ("-f", "mov"), ("-progress", "pipe:2"),
+        ] { assert has_pair(args, key, value) }
+        assert has_pair(args, "-c:v", name) && has_pair(args, "-profile:v", profile) && has_pair(args, "-pix_fmt", "+${format}")
+        assert has_pair(args, "-vendor", "apl0") == (name == "prores_ks")
+        assert pic_after(args, "-vf") == "scale=flags=bilinear+full_chroma_inp:out_color_matrix=bt709:out_range=tv:out_h_chr_pos=0,format=${format},setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+        assert args[args.len() - 1] == "pipe:1" && !args.contains("-b:v") && !args.contains("aac")
+        // The child never learns where the file is, and no picture is a fragment only because it is a key picture.
+        assert !(args.any { a => a.contains("/rec") || a.contains("frag_keyframe") })
+        assert spec.main_audio_kbps() == 2304 && spec.encoder.stream_name() == (if name == "dnxhd" { "dnxhd" } else { "prores" })
+        // A late encoder never changes the selected profile.
+        spec.quick = true
+        assert sink_args(spec, .None)? == args
+        spec.tracks = .Some(rt_tracks(.Pcm24, [1, 2, 16]))
+        check_sink_spec(spec)?
+        let tracks = sink_args(spec, .None)?
+        for i in 0..4 { assert has_pair(tracks, "-c:a:${i}", "pcm_s24le") }
+    }
+}
+
+test "editing movie: the codec tokens are exact and nothing near them is taken" {
+    for (token, codec) in [("prores-lt", SinkCodec.ProresLt), ("prores", .Prores), ("prores-hq", .ProresHq), ("dnxhr-hqx", .DnxhrHqx)] {
+        assert codec.token() == token && SinkCodec.from_token(token) == .Some(codec)
+        assert codec.editing() && codec.intra() && codec.ten_bits() && codec.software_only()
+        assert sink_encoder(codec, false).codec() == codec && sink_encoder(codec, true).codec() == codec
+    }
+    for token in ["h264", "hevc", "ffv1", "ffv1-422", "dnxhr-hq", "mpeg2-422"] {
+        assert SinkCodec.from_token(token) is .Some(codec) && !codec.ten_bits() && codec.token() == token
+    }
+    for text in ["", "ProRes", "prores-4444", "prores-proxy", "prores_ks", "prores-HQ", "dnxhr", "dnxhr_hqx", "dnxhr-hqx ", "mov"] {
+        assert SinkCodec.from_token(text).is_none()
+    }
+}
+
+test "editing movie: a codec and a container that do not fit are refused by name" {
+    for encoder in MOV_ENCODERS {
+        assert mov_refusal(edit_mov(encoder)) == ""
+        let token = encoder.codec().token()
+        let ten = encoder.codec().ten_bits()
+        let other = edit_mov(encoder)
+        other.recording = .None
+        assert mov_refusal(other) == "a .mov is offered only for a program recording"
+        other.target = .File { path: "/rec/cut.mkv", container: .Mkv, wav: .None }
+        assert mov_refusal(other) == (if ten { "${token} is offered only for .mov recordings" } else { "" })
+        other.target = .File { path: "/rec/cut.mp4", container: .Mp4, wav: .None }
+        other.recording = .Some(RecordPlan {})
+        assert mov_refusal(other) == (if ten { "${token} is offered only for .mov recordings" } else { "${token} is offered only for .mkv and .mov recordings" })
+        let parts = edit_mov(encoder)
+        parts.recording = .None
+        parts.target = .Segments { dir: "/rec/parts", container: .Mov, seconds: 1, wav: false }
+        assert mov_refusal(parts) == "a .mov is offered only for a program recording"
+        let early = edit_mov(encoder)
+        early.now_ms = .Some(200)
+        assert mov_refusal(early) == "a .mov is offered only for a program recording"
+        let small = edit_mov(encoder)
+        small.picture = .Some(SinkPicture { width: 160, height: 90 })
+        assert mov_refusal(small).contains("at the size of the show")
+        let sound = edit_mov(encoder)
+        sound.tracks = .Some(rt_tracks(.Aac, [2]))
+        assert mov_refusal(sound).contains("PCM audio tracks")
+        let device = edit_mov(encoder)
+        device.acceleration = .Nvenc
+        assert mov_refusal(device) == "${token} requires software encoding"
+    }
+    for encoder in [SinkEncoder.X264, .X265, .Ffv1, .Ffv1Yuv422, .Mpeg2Yuv422] {
+        assert mov_refusal(edit_mov(encoder)) == "a .mov recording takes prores-lt, prores, prores-hq, dnxhr-hq or dnxhr-hqx"
+    }
+    // The name and the container say the same, and the sidecar has the name too.
+    let named = edit_mov(.Prores)
+    named.target = .File { path: "/rec/cut.mp4", container: .Mov, wav: .None }
+    assert mov_refusal(named).contains("requires a filename")
+    named.target = .File { path: "/rec/cut.mov", container: .Mov, wav: .Some("/rec/other.wav") }
+    assert mov_refusal(named) == "WAV must use the movie stem"
+    named.target = .File { path: "/rec/cut.mov", container: .Mov, wav: .Some("/rec/cut.wav") }
+    assert mov_refusal(named) == ""
+    for encoder in [SinkEncoder.DnxhrHq, .DnxhrHqx] {
+        let tiny = edit_mov(encoder)
+        tiny.width = 128
+        assert mov_refusal(tiny) == "DNxHR requires at least 256x120"
+    }
+    let loose = edit_mov(.ProresLt)
+    loose.width = 128
+    assert mov_refusal(loose) == ""
+}
+
+test "editing movie: a tool that is missing is a refusal by name and never another codec" {
+    for encoder in MOV_ENCODERS {
+        mov_caps().require_spec(edit_mov(encoder))?
+        let bare = mov_caps()
+        bare.prores = false
+        bare.dnxhr_hq = false
+        bare.dnxhr_hqx = false
+        assert (try bare.require_spec(edit_mov(encoder))) is .Err(.Missing { what }) && what == "the ${encoder.codec().token()} profile in the ${encoder.name()} encoder"
+        let muxer = mov_caps()
+        muxer.mov = false
+        assert (try muxer.require_spec(edit_mov(encoder))) is .Err(.Missing { what: "the mov muxer" })
+        let sound = mov_caps()
+        sound.pcm24 = false
+        assert (try sound.require_spec(edit_mov(encoder))) is .Err(.Missing { what: "the pcm_s24le encoder" })
+    }
+    let help = "Encoder prores_ks [x]:\n    Supported pixel formats: yuv422p10le yuv444p10le\n     proxy 0 E..V\n     lt 1 E..V\n     standard 2 E..V\n     hq 3 E..V\n"
+    assert lists_prores(help)
+    for (from, to) in [("yuv422p10le", "yuv422p10be"), (" lt ", " light "), (" standard ", " normal "), (" hq ", " hqx ")] {
+        assert !lists_prores(std.text.replace(help, from, to))
+    }
+}
+
+test "editing movie: encoders of the same name without the profiles reserve no file" {
+    let encoders = " V....D prores_ks x\n V....D dnxhd x\n A....D pcm_s24le x\n"
+    let filters = " .. scale V->V x\n .. format V->V x\n .. setparams V->V x\n"
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, Volume.Unavailable, PicTools(encoders, filters) } {
+        std.sys.Fs.make_dir_all("/rec")?
+        provide { RecordDesk.Off, Sinks.Live(SinkConfig { secret_dir: .Some("/rec") }) } {
+            let caps = Sinks.probe()?
+            assert caps.pcm24 && caps.rgb_yuv && !caps.prores && !caps.dnxhr_hqx && !caps.mov
+            for encoder in MOV_ENCODERS {
+                assert (try Sinks.open(edit_mov(encoder))) is .Err(.Missing { what }) && what.contains(encoder.codec().token())
+                assert std.sys.Fs.list("/rec")?.is_empty()
+            }
+        }
+    }
+}
+
+test "editing movie: a 10-bit mix keeps its luma codes and its colours, and an 8-bit codec refuses it" {
+    for encoder in MOV_ENCODERS {
+        for (deep, primaries, transfer, space) in [(SinkDeep.Sdr, "bt709", "bt709", "bt709"), (.Hlg, "bt2020", "arib-std-b67", "bt2020nc"), (.Pq, "bt2020", "smpte2084", "bt2020nc")] {
+            let spec = edit_mov(encoder)
+            spec.deep = .Some(deep)
+            if encoder == .DnxhrHq {
+                assert mov_refusal(spec) == "dnxhr-hq requires 8 bits at the size of the show"
+                continue
+            }
+            check_sink_spec(spec)?
+            assert spec.frame_bytes() == 320 * 180 * 3
+            let args = sink_args(spec, .None)?
+            for (key, value) in [("-pixel_format", "p010le"), ("-pix_fmt", "+yuv422p10le"), ("-color_primaries", primaries.clone()), ("-color_trc", transfer.clone()),
+                ("-colorspace", space.clone()), ("-color_range", "tv")] { assert has_pair(args, key, value) }
+            // No matrix and no range in the scaler: it makes lines of chroma and nothing else.
+            assert pic_after(args, "-vf") == "setparams=range=tv:color_primaries=${primaries}:color_trc=${transfer}:colorspace=${space},scale=flags=bilinear+accurate_rnd:in_h_chr_pos=0:in_v_chr_pos=128:out_h_chr_pos=0,format=yuv422p10le"
+            mov_caps().require_spec(spec)?
+        }
+    }
+}
+
+test "editing movie: a fragment and what may wait for the disk follow the rate of the codec" {
+    let spec = edit_mov(.ProresHq)
+    spec.width = 1920
+    spec.height = 1080
+    assert spec.edit_kbps() == .Some(233_280) && edit_fragment_us(spec) == 250_000
+    // Five seconds of it.
+    assert behind_bytes(spec) == 145_800_000
+    let view = RecordView { waiting_frames: 10, waiting_bytes: 140_000_000 }
+    let f = record_feed(1, spec)
+    assert feed_takes(mut f, view, 8, 1_000_000, true) && !feed_takes(mut f, view, 8, 6_000_000, true)
+    // After a gap half of its own limit has to be free, not half of the other one.
+    view.waiting_bytes = 72_000_000
+    assert feed_takes(mut f, view, 8, 1_000_000, true)
+    let plain = managed("/rec/a.mp4", .None)
+    let g = record_feed(2, plain)
+    view.waiting_bytes = 140_000_000
+    assert behind_bytes(plain) == RECORD_BEHIND_BYTES && !feed_takes(mut g, view, 8, 1_000_000, true)
+    spec.encoder = .ProresLt
+    assert behind_bytes(spec) == RECORD_BEHIND_BYTES
+    // One of this size is over the 64 MiB that a fragment may have in half a second.
+    spec.encoder = .ProresHq
+    spec.width = 3840
+    spec.height = 2160
+    spec.fps_num = 60
+    assert edit_fragment_us(spec) == 143_837 && behind_bytes(spec) == EDIT_BEHIND_BYTES
+    assert has_pair(sink_args(spec, .None)?, "-frag_duration", "143837")
+    assert plain.edit_kbps().is_none()
+}
+
+test "editing movie: the files of a MOV recording are named, numbered and found like those of an MP4" {
+    assert valid_movie_leaf("cut.mov") && valid_movie_leaf("cut.mp4")
+    for name in ["cut.mkv", ".mov", "cut.MOV", "cut.mov.bak", "a/cut.mov", "cut"] { assert !valid_movie_leaf(name) }
+    assert part_leaf("cut.mov", 1) == "cut.mov" && part_leaf("cut.mov", 3) == "cut-part003.mov" && part_leaf("cut.mp4", 3) == "cut-part003.mp4"
+    assert wav_path("/rec/cut-part003.mov") == "/rec/cut-part003.wav"
+    for (path, container) in [("/a.mp4", SinkContainer.Mp4), ("/a.mkv", .Mkv), ("/a.mov", .Mov)] {
+        assert sink_container(path) == .Some(container) && container.managed() == (container != .Mkv)
+    }
+    assert sink_container("/a.mov.txt").is_none() && sink_container("/mov").is_none()
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/rec")?
+        for (name, number) in [("cut.mov", 1u64), ("cut-002.mov", 2), ("cut-004-part002.mov", 4), (".freemix-record-cut-006.mov.fmr", 6)] {
+            std.sys.Fs.write("/rec/${name}", b"x".to_vec())?
+            assert recorded_number("/rec/cut.mov", [])? == number && recording_has("/rec/cut.mov", name)
+        }
+        assert !recording_has("/rec/cut.mov", "cutter.mov")
+    }
+}

@@ -3,7 +3,7 @@ namespace freemixd_main
 // Size and codec of each program recorder. Both take the project's full-size
 // picture; every encoder scales its own copy, so neither depends on the other.
 
-pub const RECORDER_FORMAT_HELP: str = "  --record-size WxH              encode slot 1 at this size (default: the project's)\n  --record-size-2 WxH            encode slot 2 at this size\n  --record-fit fit|fill|stretch  with --record-size: black bars (default), crop or distort\n  --record-fit-2 MODE            the same for slot 2\n  --record-codec CODEC           slot 1 uses h264 by default. Also hevc or lossless RGB ffv1.\n                                 ffv1-422, dnxhr-hq and mpeg2-422 use BT.709 8-bit 4:2:2\n                                 and 24-bit PCM. All editing codecs need .mkv, software\n                                 or auto, and the show size. MPEG-2 allows up to 1080p30\n                                 or 720p60. The 4:2:2 choices set their own rates.\n  --record-codec-2 CODEC         slot 2 video codec\n  --record-depth 8|10            slot 1 bits per sample. 10 needs --linear-video\n  --record-depth-2 8|10          the same for slot 2\n  --stream-depth 8|10            bits per sample of SRT and HLS streams\n"
+pub const RECORDER_FORMAT_HELP: str = "  --record-size WxH              encode slot 1 at this size (default: the project's)\n  --record-size-2 WxH            encode slot 2 at this size\n  --record-fit fit|fill|stretch  with --record-size: black bars (default), crop or distort\n  --record-fit-2 MODE            the same for slot 2\n  --record-codec CODEC           slot 1 uses h264 by default. Also hevc or lossless RGB ffv1.\n                                 ffv1-422, dnxhr-hq and mpeg2-422 use BT.709 8-bit 4:2:2\n                                 and 24-bit PCM in .mkv. dnxhr-hq also goes into .mov.\n                                 prores-lt, prores, prores-hq and dnxhr-hqx use 10-bit\n                                 4:2:2 and 24-bit PCM and need .mov. All editing codecs\n                                 need software or auto, and the show size. MPEG-2 allows up to 1080p30\n                                 or 720p60. The 4:2:2 choices set their own rates.\n  --record-codec-2 CODEC         slot 2 video codec\n  --record-depth 8|10            slot 1 bits per sample. 10 needs --linear-video\n  --record-depth-2 8|10          the same for slot 2\n  --stream-depth 8|10            bits per sample of SRT and HLS streams\n"
 
 /// What the operator asked of one slot. `None` was not asked.
 @derive(Copy, Eq, Show)
@@ -44,6 +44,8 @@ pub struct RecorderFormatStatus {
     /// Editing and 10-bit formats report their depth and `sdr`, `hlg` or `pq`.
     @std.Json(omit_empty: true) pub depth: Option<u64> = .None
     @std.Json(omit_empty: true) pub color: Option<str> = .None
+    /// Of the mix, when it has fewer bits than the file.
+    @std.Json(omit_empty: true) pub mix_depth: Option<u64> = .None
 }
 
 priv fn recorder_arg(message: str) -> freemix.daemon_arguments.ArgError {
@@ -104,7 +106,7 @@ priv fn set_recorder_format(mut format: RecorderFormat, name: str, option: str, 
         _ => {
             if format.codec.is_some() { fail again }
             format.codec = freemix.live_sink.SinkCodec.from_token(value)
-            if format.codec.is_none() { fail recorder_arg("${name} expects h264, hevc, ffv1, ffv1-422, dnxhr-hq or mpeg2-422") }
+            if format.codec.is_none() { fail recorder_arg("${name} expects h264, hevc, ffv1, ffv1-422, dnxhr-hq, mpeg2-422, prores-lt, prores, prores-hq or dnxhr-hqx") }
         }
     }
 }
@@ -174,7 +176,11 @@ priv fn apply_recorder_format(mut spec: freemix.live_sink.SinkSpec, id: u64, for
     let format = formats.slot(id)
     if format.codec is .Some(codec) {
         if video_toolbox && codec.software_only() { fail destination_error(id, "${codec.token()} requires software encoding") }
-        if codec.editing() && color != freemix.types.BT709_LIMITED {
+        if codec.ten_bits() && format.depth == .Some(8) {
+            fail destination_error(id, "${codec.token()} records 10 bits; leave out the depth to record an 8-bit mix")
+        }
+        // From a 10-bit mix it takes the colours of the project, which `deep_sink_for` judges.
+        if codec.editing() && !(codec.ten_bits() && format.depth == .Some(10)) && color != freemix.types.BT709_LIMITED {
             fail destination_error(id, "${codec.token()} requires a limited-range BT.709 project")
         }
         spec.encoder = freemix.live_sink.sink_encoder(codec, video_toolbox)
@@ -204,16 +210,19 @@ priv fn recorder_format_status(spec: freemix.live_sink.SinkSpec) -> Option<Recor
         match p.fit { .Fit => "fit", .Fill => "fill", .Stretch => "stretch" }
     } else { "source" }
     let codec = spec.encoder.codec()
+    let ten = codec.ten_bits() || spec.deep.is_some()
+    let ending = container.ending()
     .Some(RecorderFormatStatus {
         width, height, source_width: spec.width, source_height: spec.height, fit
         codec: codec.token()
         encoder: selected_encoder_name(spec)
-        container: match container { .Mp4 => "mp4", .Mkv => "mkv" }
+        container: ending[1..].clone()
         video_kbps: if codec.intra() { 0 } else { spec.video_kbps }, audio_kbps: spec.main_audio_kbps(), wav: wav.is_some()
-        depth: if codec.editing() { .Some(8) } else if spec.deep.is_some() { .Some(10) } else { .None }
-        color: if codec.editing() { .Some("sdr") } else if spec.deep is .Some(deep) {
+        depth: if ten { .Some(10) } else if codec.editing() { .Some(8) } else { .None }
+        color: if spec.deep is .Some(deep) {
             .Some(match deep { .Sdr => "sdr", .Hlg => "hlg", .Pq => "pq" })
-        } else { .None }
+        } else if codec.editing() { .Some("sdr") } else { .None }
+        mix_depth: if ten && spec.deep.is_none() { .Some(8) } else { .None }
     })
 }
 
@@ -223,5 +232,6 @@ priv fn recorder_format_line(id: u64, s: RecorderFormatStatus) -> str {
     line.push("\tsource=${s.source_width}x${s.source_height}\tfit=${s.fit}\tcodec=${s.codec}\tencoder=${s.encoder}")
     line.push("\tcontainer=${s.container}\tvideo_kbps=${s.video_kbps}\taudio_kbps=${s.audio_kbps}\twav=${s.wav}")
     if s.depth is .Some(bits) { line.push("\tdepth=${bits}\tcolor=${s.color ?? ""}") }
+    if s.mix_depth is .Some(bits) { line.push("\tmix_depth=${bits}") }
     line
 }

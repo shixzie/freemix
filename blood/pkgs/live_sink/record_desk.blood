@@ -5,7 +5,8 @@ namespace freemix.live_sink
 // recording is an ordered queue that belongs to one worker at a time, and so does each disk: one that has
 // stopped answering holds up nothing but its own recordings.
 
-/// What a recording may have waiting for its disk. Past either of the two, whole fragments are left out.
+/// What a recording may have waiting for its disk. Past either of the two, whole fragments are left out. The
+/// bytes are more for a recording for editing; see `behind_bytes`.
 pub const RECORD_BEHIND_S: u64 = 10
 pub const RECORD_BEHIND_BYTES: u64 = 134_217_728
 /// Disks that are written at once.
@@ -369,6 +370,7 @@ priv struct RecordFeed {
     wav: bool
     /// Frames that make up `RECORD_BEHIND_S`.
     limit: u64
+    most_bytes: u64 = RECORD_BEHIND_BYTES
     framer: freemix.record.Fmp4Framer = freemix.record.Fmp4Framer {}
     pcm: std.VecDeque<Vec<u8>> = std.VecDeque.new()
     held: u64 = 0
@@ -382,18 +384,18 @@ priv struct RecordFeed {
 }
 
 priv fn record_feed(id: u64, spec: SinkSpec) -> RecordFeed {
-    RecordFeed { id, wav: spec.target is .File { wav: .Some(_), .. }, limit: std.num.max<u64>(1, RECORD_BEHIND_S * spec.fps_num / spec.fps_den) }
+    RecordFeed { id, most_bytes: behind_bytes(spec), wav: spec.target is .File { wav: .Some(_), .. }, limit: std.num.max<u64>(1, RECORD_BEHIND_S * spec.fps_num / spec.fps_den) }
 }
 
 /// Whether a fragment goes to the writer, from what is waiting there.
 priv fn feed_takes(mut f: RecordFeed, view: RecordView, frames: u64, bytes: u64, key: bool) -> bool {
     if f.skipping {
         // Half of it has to be free again, or a slow disk would make a gap of every other fragment.
-        if !key || view.waiting_frames * 2 > f.limit || view.waiting_bytes * 2 > RECORD_BEHIND_BYTES { return false }
+        if !key || view.waiting_frames * 2 > f.limit || view.waiting_bytes * 2 > f.most_bytes { return false }
         f.skipping = false
     }
     // One fragment is always taken, however large.
-    if view.waiting_frames > 0 && (view.waiting_frames + frames > f.limit || view.waiting_bytes + bytes > RECORD_BEHIND_BYTES) {
+    if view.waiting_frames > 0 && (view.waiting_frames + frames > f.limit || view.waiting_bytes + bytes > f.most_bytes) {
         f.skipping = true
     }
     !f.skipping
