@@ -4,7 +4,7 @@ namespace freemixd_main
 // The routes check the same again once the body is there, since a permission
 // may end meanwhile. So this only decides how much a stranger can make the
 // daemon hold: `STRANGER_BODY_BYTES`, and more only for what carries its proof
-// in the body, a signed push or a guest's invitation. SECURITY_REVIEW.md, 3.2,
+// in the body, a signed push or a guest's invitation. SECURITY_REVIEW.md, 3.3,
 // has the bytes of each door.
 
 /// What anybody may send without a token, on paths with no limit of their own.
