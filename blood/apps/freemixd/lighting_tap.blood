@@ -69,16 +69,29 @@ priv fn lighting_level(order: freemix.automation.SurfaceOrder) -> Option<(bool, 
     }
 }
 
+/// `news`: before the next exchange the queue should be told what the show has for these faders.
+@derive(Eq, Show)
+pub struct LightingLook { faders: Vec<freemix.automation.SurfaceFader>, news: bool }
+
 // The last value of every control that moved, and one replaceable picture. No competing
 // writer owns the show. Release at most one command per reactor turn.
 pub shareable service LightingQueue default LightingQueue.Off {
-    /// With `held` a level stays where it is: an earlier one still waits for the disk.
+    /// With `held` a level stays where it is: an earlier command that may set the same still waits for the disk.
     fn exchange(now_ms: u64, revision: u64, move image: Option<LightingImage>, held: bool) -> Option<LightingPending>
+    /// The faders of the levels that wait, none if there are none.
+    fn looks(revision: u64) -> Option<LightingLook>
+    /// What the show has for the faders `asked`. A level goes when somebody else has set the same since it came.
+    fn seen(revision: u64, asked: [freemix.automation.SurfaceFader], levels: [freemix.automation.SurfaceLevel])
     /// The new revision, or none when the show refused the order for good.
     fn answer(expected: u64, accepted: Option<u64>)
-    /// Nobody knows yet whether the show has it. A level is asked for again from `from_ms` on, by the same number.
-    fn again(item: LightingPending, from_ms: u64)
+    /// The show refused the last level for good. The operator hears of a control once, until it works again.
+    fn refuse(why: str)
+    /// Nobody knows yet whether the show has the last order. A level is asked for again from `from_ms` on, by the same number.
+    fn again(from_ms: u64)
     fn offer(move orders: Vec<freemix.automation.SurfaceOrder>, now_ms: u64)
+    /// Nobody stands behind these orders any more. One that the show already took cannot be called back.
+    fn withdraw(device: u64)
+    fn troubles() -> Vec<str>
     fn take() -> Option<LightingImage>
     fn closed() -> bool
     fn close()
@@ -86,9 +99,14 @@ pub shareable service LightingQueue default LightingQueue.Off {
 
 pub layer LightingQueue.Off: LightingQueue {
     fn exchange(now_ms: u64, revision: u64, move _image: Option<LightingImage>, held: bool) -> Option<LightingPending> { .None }
+    fn looks(revision: u64) -> Option<LightingLook> { .None }
+    fn seen(revision: u64, asked: [freemix.automation.SurfaceFader], levels: [freemix.automation.SurfaceLevel]) {}
     fn answer(expected: u64, accepted: Option<u64>) {}
-    fn again(item: LightingPending, from_ms: u64) {}
+    fn refuse(why: str) {}
+    fn again(from_ms: u64) {}
     fn offer(move _orders: Vec<freemix.automation.SurfaceOrder>, now_ms: u64) {}
+    fn withdraw(device: u64) {}
+    fn troubles() -> Vec<str> { [] }
     fn take() -> Option<LightingImage> { .None }
     fn closed() -> bool { true }
     fn close() {}
@@ -100,6 +118,10 @@ priv struct LightingWait {
     at_ms: u64
     /// Its number, once it was sent and nobody could say what became of it.
     serial: Option<u64> = .None
+    /// What the show had on the first turn after it came. The inner none: the show has no such fader.
+    before: Option<Option<i32>> = .None
+    /// The value of the same control that was sent before this one and may arrive yet. It is no news.
+    own: Option<i32> = .None
 }
 
 priv struct LightingMailbox {
@@ -112,6 +134,13 @@ priv struct LightingMailbox {
     from_ms: u64 = 0
     /// In the order they came. One level for each fader and each mute, so never more than there are granted controls.
     pending: Vec<LightingWait> = []
+    /// The one that the show is asked to take now.
+    out: Option<LightingWait> = .None
+    /// The revision at which every waiting level was last compared with the show.
+    looked: Option<u64> = .None
+    /// Refused levels the operator was told of, and what is still to be told.
+    told: Vec<(bool, freemix.automation.SurfaceFader)> = []
+    troubles: Vec<str> = []
 }
 
 priv const LIGHTING_GESTURE_MS: u64 = 150
@@ -120,16 +149,52 @@ priv const LIGHTING_RETRY_MS: u64 = 250
 
 priv fn drop_presses(mut pending: Vec<LightingWait>) { pending.retain { w => lighting_level(w.order).is_some() } }
 
+/// As `lighting_shown` says it, once the show has carried the order out.
+priv fn lighting_value(order: freemix.automation.SurfaceOrder) -> Option<i32> {
+    match order.command {
+        .Gain { gain_millidb, .. } => .Some(gain_millidb),
+        .Mute { muted, .. } => .Some(if muted { 1 } else { 0 }),
+        _ => .None,
+    }
+}
+
 /// A newer value takes the place of the one that waits for the same fader or mute.
 priv fn keep_latest(mut pending: Vec<LightingWait>, order: freemix.automation.SurfaceOrder, now_ms: u64) {
     let level = lighting_level(order)
     for i in 0..pending.len() {
         if lighting_level(pending[i].order) == level {
-            pending[i] = LightingWait { order, at_ms: now_ms }
+            // What the show may still make of the one it replaces, or of the one before that.
+            let old = pending[i]
+            let own = if old.serial.is_some() { lighting_value(old.order) } else { old.own }
+            pending[i] = LightingWait { order, at_ms: now_ms, own }
             return
         }
     }
     pending.push(LightingWait { order, at_ms: now_ms })
+}
+
+/// The gain, or 1 for a mute that is on. None: no such fader.
+priv fn lighting_shown(levels: [freemix.automation.SurfaceLevel], mute: bool, fader: freemix.automation.SurfaceFader) -> Option<i32> {
+    for row in levels {
+        if row.target != fader { continue }
+        return .Some(if !mute { row.gain_millidb } else if row.muted { 1 } else { 0 })
+    }
+    .None
+}
+
+/// Whether the level still waits. It goes once the show has something else than before: either it was
+/// carried out after all, or somebody has set the same fader since, and that counts.
+priv fn lighting_compare(mut row: LightingWait, asked: [freemix.automation.SurfaceFader], levels: [freemix.automation.SurfaceLevel]) -> bool {
+    let .Some((mute, fader)) = lighting_level(row.order) else { return true }
+    if !asked.contains(fader) { return true }
+    let shown = lighting_shown(levels, mute, fader)
+    if row.before is .Some(before) {
+        if before == shown { return true }
+        if row.own.is_none() || row.own != shown { return false }
+        row.own = .None
+    }
+    row.before = .Some(shown)
+    true
 }
 
 pub layer LightingQueue.Live: LightingQueue {
@@ -142,13 +207,45 @@ pub layer LightingQueue.Live: LightingQueue {
             s.pending.retain { w => lighting_level(w.order).is_some() || now_ms.saturating_sub(w.at_ms) <= LIGHTING_GESTURE_MS }
             s.revision = .Some(revision)
             s.heard = now_ms
+            s.out = .None
             if image.is_some() { s.image = move image }
             if s.pending.is_empty() { return .None }
             if (held || now_ms < s.from_ms) && lighting_level(s.pending[0].order).is_some() { return .None }
             let row = s.pending.try_remove(0)?
-            if row.serial.is_none() { s.serial += 1 }
+            if row.serial.is_none() {
+                s.serial += 1
+                row.serial = .Some(s.serial)
+            }
+            s.out = .Some(row)
             s.revision = .None
             .Some(LightingPending { order: row.order, revision, at_ms: row.at_ms, serial: row.serial ?? s.serial })
+        }
+    }
+
+    fn looks(revision: u64) -> Option<LightingLook> {
+        state.with { s =>
+            let look = LightingLook { faders: [], news: s.looked != .Some(revision) }
+            for w in s.pending {
+                if lighting_level(w.order) is .Some((_, fader)) {
+                    if w.before.is_none() { look.news = true }
+                    if !look.faders.contains(fader) { look.faders.push(fader) }
+                }
+            }
+            if look.faders.is_empty() { .None } else { .Some(move look) }
+        }
+    }
+
+    fn seen(revision: u64, asked: [freemix.automation.SurfaceFader], levels: [freemix.automation.SurfaceLevel]) {
+        state.with { mut s =>
+            let i: u64 = 0
+            while i < s.pending.len() {
+                let row = s.pending[i]
+                if lighting_compare(mut row, asked, levels) {
+                    s.pending[i] = row
+                    i += 1
+                } else { let _ = s.pending.try_remove(i) }
+            }
+            s.looked = .Some(revision)
         }
     }
 
@@ -156,23 +253,49 @@ pub layer LightingQueue.Live: LightingQueue {
     // Any other answer ends the presses that wait, and none of the levels.
     fn answer(expected: u64, accepted: Option<u64>) {
         state.with { mut s =>
+            let sent = s.out.take()
+            if accepted.is_some() && sent is .Some(row) && !s.told.is_empty() {
+                let level = lighting_level(row.order)
+                s.told.retain { known => .Some(known) != level }
+            }
             if accepted == .Some(expected) || accepted == .Some(expected.saturating_add(1)) {
                 s.revision = accepted
+                // This change was its own, and moved no fader that still waits.
+                if s.looked == .Some(expected) { s.looked = accepted }
             } else { drop_presses(mut s.pending) }
         }
     }
 
-    fn again(item: LightingPending, from_ms: u64) {
+    fn refuse(why: str) {
         state.with { mut s =>
-            if s.closed { return }
             drop_presses(mut s.pending)
-            let level = lighting_level(item.order)
+            let .Some(row) = s.out.take() else { return }
+            let .Some(level) = lighting_level(row.order) else { return }
+            if s.closed || s.told.contains(level) { return }
+            s.told.push(level)
+            let (mute, fader) = level
+            let what = if mute { "mute" } else { "gain" }
+            s.troubles.push("${what} of ${std.text.show(fader)} refused: ${why}")
+        }
+    }
+
+    fn again(from_ms: u64) {
+        state.with { mut s =>
+            drop_presses(mut s.pending)
+            let .Some(row) = s.out.take() else { return }
+            if s.closed { return }
+            let level = lighting_level(row.order)
             if level.is_none() { return }
             s.from_ms = from_ms
             // The control may have moved on in the meantime.
-            if (s.pending.any { w => lighting_level(w.order) == level }) { return }
+            for i in 0..s.pending.len() {
+                if lighting_level(s.pending[i].order) == level {
+                    s.pending[i].own = lighting_value(row.order)
+                    return
+                }
+            }
             // Behind the others, so that one the disk refuses holds none of them up.
-            s.pending.push(LightingWait { order: item.order, at_ms: item.at_ms, serial: .Some(item.serial) })
+            s.pending.push(row)
         }
     }
 
@@ -189,6 +312,15 @@ pub layer LightingQueue.Live: LightingQueue {
         }
     }
 
+    fn withdraw(device: u64) {
+        state.with { mut s =>
+            s.pending.retain { w => w.order.device != device }
+            // Otherwise a late `again` would bring it back.
+            if s.out is .Some(row) && row.order.device == device { s.out = .None }
+        }
+    }
+
+    fn troubles() -> Vec<str> { state.with { mut s => std.mem.take(mut s.troubles) } }
     fn take() -> Option<LightingImage> { state.with { mut s => s.image.take() } }
     fn closed() -> bool { state.with { s => s.closed } }
     fn close() {
@@ -200,14 +332,13 @@ pub layer LightingQueue.Live: LightingQueue {
     }
 }
 
-/// `Again`: it may be carried out yet, or the disk did not take it.
-@derive(Copy, Eq, Show)
-priv enum LightingReply { Taken(u64), Refused, Again }
+/// `Waits`: the show has it and will carry it out. `Later`: the disk did not take it, or nobody can tell.
+priv enum LightingReply { Taken(u64), Waits, Later, Refused(str) }
 
 /// Only a press is bound to the show it was made on. A level keeps its number when it is sent again, so that one
-/// that was carried out after all is not made twice, over what somebody else has set since.
+/// that was carried out after all is not made twice.
 priv fn lighting_submit(item: LightingPending, run: u64) -> LightingReply needs { freemix.ingress.Authority } {
-    let .Some(payload) = surface_payload(item.order.command) else { return .Refused }
+    let .Some(payload) = surface_payload(item.order.command) else { return .Refused("not a mixer command") }
     let expected: Option<u64> = if item.is_press() { .Some(item.revision) } else { .None }
     let command = surface_deck_command("lighting:${run}:${item.serial}", expected, payload)
     let caller = freemix.ingress.CallerContext {
@@ -216,49 +347,58 @@ priv fn lighting_submit(item: LightingPending, run: u64) -> LightingReply needs 
     }
     match (try freemix.ingress.submit_now(caller, command)) {
         .Ok(.Accepted { revision, .. }) => .Taken(revision),
-        .Ok(.Rejected { .. }) => .Refused,
-        .Err(_) => .Again,
+        .Ok(.Rejected { code, .. }) => .Refused(code.clone()),
+        .Err(.OutcomeUnknown { detail }) if detail == freemix.ingress.PENDING_WORDS => .Waits,
+        .Err(.Pending) => .Waits,
+        .Err(.OutcomeUnknown { .. }) | .Err(.Busy) | .Err(.Unavailable { .. }) => .Later,
+        .Err(.Internal { detail }) => .Refused(detail.clone()),
+        .Err(.SessionInvalid { reason }) => .Refused(reason.clone()),
     }
 }
 
-/// Whether what waited for the disk when a level was last sent still does. Later commands of other
-/// people do not count, or a busy show would keep the faders waiting.
-priv fn lighting_held(mut mark: Option<freemix.ingress.ShowMark>) -> bool needs { freemix.ingress.Authority } {
-    let .Some(before) = mark else { return false }
-    if !freemix.ingress.Authority.settled(before, false) { return true }
-    mark = .None
-    false
-}
-
-/// What the show had not finished. A recorder that is still starting holds no fader up.
-priv fn lighting_mark() -> Option<freemix.ingress.ShowMark> needs { freemix.ingress.Authority } {
-    let .Some(mark) = freemix.ingress.Authority.waiting() else { return .None }
-    .Some(freemix.ingress.ShowMark { orders: false, ..mark })
+/// Whether this command, which waits for the disk, may set one of these faders or their mutes. A level sent behind it
+/// could undo what a person has set after it came. The desk's own command counts too: one waits there, and not all 32.
+priv fn may_set_faders(caller: freemix.ingress.CallerContext, command: freemix.protocol.CommandMessage,
+    faders: [freemix.automation.SurfaceFader]) -> bool {
+    if caller.principal_id == SURFACE_PRINCIPAL_ID && command.idempotency_key.starts_with("lighting:") { return true }
+    match command.payload {
+        .SelectPreview { .. } | .Cut | .Fade { .. } | .Transition { .. } | .SetFadeToBlack { .. } | .SetOverlay { .. }
+            | .RenameInput { .. } | .Title { .. } | .OverlayDesk { .. } | .MultiviewSet { .. } => false,
+        .Mixer { operation } => match operation {
+            .Strip { input, .. } => faders.contains(.Strip(freemix.types.InputId { value: input.value })),
+            .Bus { bus, .. } => faders.contains(.Bus(freemix.types.BusId { value: bus.value })),
+            .Master { .. } => faders.contains(.Master),
+            .Aux { aux, .. } => faders.contains(.Aux(aux)),
+            .Group { group, .. } => faders.contains(.Group(group)),
+            _ => false,
+        },
+        _ => true,
+    }
 }
 
 // Use the existing local-surface principal and command path. A missed
 // revision invalidates a press instead of replaying it on a new show.
 priv layer LightingSurface(run: u64): ControlSurface
-    needs { ControlSurface, LightingQueue, DaemonMaintenance, freemix.ingress.Authority } {
-    let sent: std.sync.Mutex<Option<freemix.ingress.ShowMark>> = std.sync.Mutex.new(.None)
+    needs { ControlSurface, LightingQueue, DaemonMaintenance, SurfaceShow, freemix.ingress.Authority } {
     fn open() -> u64 fails { SurfaceOpenError } { ControlSurface.open()? }
     fn report() -> SurfaceReport { ControlSurface.report() }
     fn close() { ControlSurface.close() }
     fn poll_once(now_ms: u64) {
         ControlSurface.poll_once(now_ms)
         if run == 0 { return }
-        let held = sent.with { mut mark => lighting_held(mut mark) }
-        let pending = LightingQueue.exchange(now_ms, DaemonMaintenance.revision(), DaemonMaintenance.lighting_picture(), held)
-        let .Some(item) = pending else { return }
+        let revision = DaemonMaintenance.revision()
+        let held = false
+        // The show is read only when a level came or somebody changed something.
+        if LightingQueue.looks(revision) is .Some(look) {
+            if look.news { LightingQueue.seen(revision, look.faders, SurfaceShow.read_surface(look.faders).levels) }
+            held = DaemonMaintenance.holds_faders(look.faders)
+        }
+        let .Some(item) = LightingQueue.exchange(now_ms, revision, DaemonMaintenance.lighting_picture(), held) else { return }
         match lighting_submit(item, run) {
-            .Taken(revision) => LightingQueue.answer(item.revision, .Some(revision)),
-            .Refused => LightingQueue.answer(item.revision, .None),
-            .Again => {
-                let mark = lighting_mark()
-                // Its answer is there as soon as the disk is done. Without one to wait for, the disk has failed.
-                LightingQueue.again(item, if mark.is_some() { now_ms } else { now_ms.saturating_add(LIGHTING_RETRY_MS) })
-                sent.with { mut kept => kept = mark }
-            },
+            .Taken(accepted) => LightingQueue.answer(item.revision, .Some(accepted)),
+            .Waits => LightingQueue.again(now_ms),
+            .Later => LightingQueue.again(now_ms.saturating_add(LIGHTING_RETRY_MS)),
+            .Refused(why) => LightingQueue.refuse(why),
         }
     }
 }

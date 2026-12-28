@@ -224,7 +224,7 @@ def ride():
             sent = (len(seen) - 1) / (frames[-1][0] - frames[0][0])
             print("%.1f pictures sampled for each second of the show, in %.1f packets a second" % (pictures, sent))
             assert sent <= 26, sent
-            assert not lost, "%d of 96 final values are not those of the desk" % len(lost)
+            assert not lost, "%d of %d final positions are not those of the desk" % (len(lost), 8 * len(FADERS))
             print("PASS the last value of every fader and mute reaches the mixer while another client edits the show")
             assert pictures >= 20, pictures
             print("PASS the pixel output samples a 30 fps show at close to its granted 25 pictures a second")

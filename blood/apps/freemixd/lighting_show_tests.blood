@@ -14,16 +14,32 @@ priv service LightingFault {
     /// Refuse the next so many commands, as a full disk does.
     fn refuse(count: u64)
     fn refused() -> u64
+    /// The next command fails in a way that no repeat can mend.
+    fn break_one()
+    /// Every command that reached the show or was refused.
+    fn sent() -> u64
+    /// A recorder waits for its files all the time.
+    fn start_recorder()
 }
 
-priv struct LightingFaults { left: u64 = 0, seen: u64 = 0 }
+priv struct LightingFaults { left: u64 = 0, seen: u64 = 0, broken: bool = false, sent: u64 = 0, starting: bool = false }
 
 priv layer LightingDisk: freemix.ingress.Authority, LightingFault needs { freemix.ingress.Authority } {
     let state: std.sync.Mutex<LightingFaults> = std.sync.Mutex.new(LightingFaults {})
     fn refuse(count: u64) { state.with { mut s => s.left = count } }
     fn refused() -> u64 { state.with { s => s.seen } }
+    fn break_one() { state.with { mut s => s.broken = true } }
+    fn sent() -> u64 { state.with { s => s.sent } }
+    fn start_recorder() { state.with { mut s => s.starting = true } }
     fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
         -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        let broken = state.with { mut s =>
+            let was = s.broken
+            s.broken = false
+            s.sent += 1
+            was
+        }
+        if broken { fail freemix.ingress.AuthorityError.Internal { detail: "a fault of the program" } }
         let full = state.with { mut s =>
             if s.left == 0 { false } else {
                 s.left -= 1
@@ -36,7 +52,11 @@ priv layer LightingDisk: freemix.ingress.Authority, LightingFault needs { freemi
     }
     fn linger(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
         -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.linger(caller, cmd)? }
-    fn waiting() -> Option<freemix.ingress.ShowMark> { freemix.ingress.Authority.waiting() }
+    fn waiting() -> Option<freemix.ingress.ShowMark> {
+        let mark = freemix.ingress.Authority.waiting()
+        if mark.is_none() && state.with({ s => s.starting }) { return .Some(freemix.ingress.ShowMark { commands: 0, appends: 0, orders: true }) }
+        mark
+    }
     fn settled(mark: freemix.ingress.ShowMark, hold: bool) -> bool { freemix.ingress.Authority.settled(mark, hold) }
     fn handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest)
         -> freemix.ingress.HandshakeReply fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.handshake(caller, req)? }
@@ -68,9 +88,11 @@ test "lighting show: on a slow disk every fader and mute arrives once, at its la
                 let .Some(mark) = freemix.ingress.Authority.waiting() else { assert false; return }
                 assert mark.commands == 1 && DaemonMaintenance.revision() == 0
                 LightingQueue.offer([ll_gain(1, 90)], 200)
-                assert (try freemix.ingress.Authority.submit(pdt_admin(), pdt_name("other"))) is .Err(.Pending)
                 let now: u64 = 1_000
-                for _ in 0..12 {
+                for n in 0..100u64 {
+                    // For a long time somebody's next edit waits before the last one is done. The faders pass all the same.
+                    if n < 40 { assert (try freemix.ingress.Authority.submit(pdt_admin(), pdt_name("other-${n}"))) is .Err(.Pending) }
+                    if n == 39 { assert ls_level(ll_strip(1)).gain_millidb == ls_gain(90) && ls_level(ll_strip(2)).gain_millidb == ls_gain(50) }
                     let _ = disk.turn()
                     let _ = DaemonMaintenance.journal_turn(false)
                     for _ in 0..3 {
@@ -81,8 +103,8 @@ test "lighting show: on a slow disk every fader and mute arrives once, at its la
                 assert freemix.ingress.Authority.waiting().is_none()
                 assert ls_level(.Master).muted && ls_level(ll_strip(1)).gain_millidb == ls_gain(90)
                 assert ls_level(ll_strip(2)).gain_millidb == ls_gain(50)
-                // A mute, a name and two faders: nothing was made twice.
-                assert DaemonMaintenance.revision() == 4
+                // A mute, two faders and the names: nothing was made twice.
+                assert DaemonMaintenance.revision() == 43
                 freemix.persistence.JournalLane.close()
                 freemix.persistence.JournalLane.end()
             } }
@@ -98,6 +120,7 @@ test "lighting show: what the disk refuses is sent again a few times a second an
             let core = freemix.control.recover_control_core(config, "full.freemix")?
             provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()),
                 LightingAlone, LightingQueue.Live } { provide { LightingDisk } { provide { LightingSurface(78) } {
+                LightingFault.start_recorder()
                 LightingFault.refuse(1_000)
                 LightingQueue.offer([ll_mute(), ll_gain(1, 40)], 0)
                 for turn in 0..200u64 { ControlSurface.poll_once(turn * 5) }
@@ -107,10 +130,87 @@ test "lighting show: what the disk refuses is sent again a few times a second an
                 assert DaemonMaintenance.revision() == 2
                 assert ls_level(.Master).muted && ls_level(ll_strip(1)).gain_millidb == ls_gain(40)
                 // The channel that the show does not have ends there, and its neighbour does not.
+                let before = LightingFault.sent()
                 LightingQueue.offer([ll_gain(999, 40), ll_gain(2, 60)], 2_000)
-                for turn in 400..460u64 { ControlSurface.poll_once(turn * 5) }
+                for turn in 400..600u64 { ControlSurface.poll_once(turn * 5) }
                 assert DaemonMaintenance.revision() == 3 && ls_level(ll_strip(2)).gain_millidb == ls_gain(60)
+                assert LightingFault.sent() == before + 2 && LightingQueue.troubles().len() == 1
+                // Nor does one that fails for good hold up the next.
+                LightingFault.break_one()
+                LightingQueue.offer([ll_gain(1, 70), ll_gain(2, 80)], 3_000)
+                ControlSurface.poll_once(3_000)
+                ControlSurface.poll_once(3_005)
+                assert DaemonMaintenance.revision() == 4 && ls_level(ll_strip(2)).gain_millidb == ls_gain(80)
+                for turn in 602..800u64 { ControlSurface.poll_once(turn * 5) }
+                assert LightingFault.sent() == before + 4 && DaemonMaintenance.revision() == 4
+                assert ls_level(ll_strip(1)).gain_millidb == ls_gain(40) && LightingQueue.troubles().len() == 1
             } } }
         }
+    }
+}
+
+priv fn ls_console(id: str, muted: bool) -> freemix.protocol.CommandMessage {
+    bun_command(id, id, .Mixer { operation: .Strip { input: freemix.protocol.WireInputId { value: 1 }, change: .Mute { muted } } })
+}
+
+test "lighting show: a microphone muted at the console stays muted while the desk's unmute waits" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+        let ready = ensure_daemon_bundle("console.freemix")?
+        let config = control_config_for(daemon_options("console.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
+        provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "console.freemix")?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()),
+                LightingAlone, LightingQueue.Live } { provide { LightingSurface(79) } {
+                let disk = freemix.persistence.JournalWriter.new()
+                freemix.persistence.JournalLane.begin()
+                let open = ll_order(1, false, 1)
+                LightingQueue.offer([ll_gain(2, 50), open], 0)
+                ControlSurface.poll_once(5)
+                assert (try freemix.ingress.Authority.submit(pdt_admin(), ls_console("quiet", true))) is .Err(.Pending)
+                let now: u64 = 10
+                for _ in 0..8 {
+                    let _ = disk.turn()
+                    let _ = DaemonMaintenance.journal_turn(false)
+                    for _ in 0..3 {
+                        now += 5
+                        ControlSurface.poll_once(now)
+                    }
+                }
+                assert freemix.ingress.Authority.waiting().is_none() && DaemonMaintenance.revision() == 2
+                assert ls_level(ll_strip(1)).muted && ls_level(ll_strip(2)).gain_millidb == ls_gain(50)
+                // Whoever then moves the desk opens it.
+                LightingQueue.offer([open], now)
+                for _ in 0..4 {
+                    now += 5
+                    ControlSurface.poll_once(now)
+                    let _ = disk.turn()
+                    let _ = DaemonMaintenance.journal_turn(false)
+                }
+                assert DaemonMaintenance.revision() == 3 && !ls_level(ll_strip(1)).muted
+                freemix.persistence.JournalLane.close()
+                freemix.persistence.JournalLane.end()
+            } }
+        }
+    }
+}
+
+test "lighting show: a lost source takes the levels with it that still wait, and no others" {
+    let doc = lighting_fixture()
+    doc.ports[0].receive[0].controls = [LightingControl { channel: freemix.network.LightingChannel { coarse: .Some(1) }, target: "gain.strip.1" }]
+    let plan = lighting_plan(doc, rend_project()?, [], .None)?
+    let peer = plan.ports[0].peer
+    provide { std.sys.Stdio.Capture, LightingQueue.Live } {
+        for (sequence, value, at) in [(1u8, 10u8, 1u64), (2, 200, 60)] {
+            let packet = freemix.network.ArtDmx { sequence, physical: 0, levels: freemix.network.DmxLevels { universe: 1, slots: [value, 0] } }
+            assert lighting_datagram(mut plan.ports[0], peer, packet.encode()?, at)
+            let _ = lighting_controls(mut plan.ports, at)
+        }
+        LightingQueue.offer([ll_order(2, true, 99)], 61)
+        assert LightingQueue.exchange(62, 1, .None, true).is_none()
+        assert LightingQueue.looks(1) is .Some(look) && look.faders.len() == 2
+        let _ = lighting_controls(mut plan.ports, 60 + freemix.network.DMX_SOURCE_LOSS_MS)
+        assert LightingQueue.exchange(3_000, 1, .None, false) is .Some(item) && item.order == ll_order(2, true, 99)
+        LightingQueue.answer(1, .Some(2))
+        assert LightingQueue.exchange(3_001, 2, .None, false).is_none()
     }
 }

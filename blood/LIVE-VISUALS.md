@@ -242,9 +242,13 @@ from fixtures for the initial check. The [two-port example](tools/e2e/lighting.p
 shows the 16-byte sACN sender ID, 16-bit level, learned mute, blackout
 channel and pixel rectangle. A blackout gate starts dark, passes only
 a fresh low signal and returns to dark when that signal disappears.
-The mixer always ends at the last position of each granted fader and
-mute, also when somebody else edits the show meanwhile or its disk is
-slow. A shortcut press is dropped after 150 ms or after another edit.
+While a source is present, the last position of each granted fader and
+mute reaches the mixer, also when somebody else edits the show or its
+disk is slow. If a person sets the same fader or mute while the desk's
+position still waits, the person's setting stays until the desk moves
+that control again. What still waits is dropped when its source is lost
+or another takes over, and when the show no longer has the strip.
+A shortcut press is dropped after 150 ms or after another edit.
 Check shutdown on the receiver before connecting any physical rig.
 
 
