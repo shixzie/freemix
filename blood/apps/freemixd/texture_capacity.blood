@@ -111,7 +111,7 @@ priv fn texture_scene(show: freemix.engine.ShowState, preview: bool, output: u64
     if mix.transition.is_some() || mix.t_bar.is_some() || mix.fade_to_black != freemix.switcher.FadeToBlackController.default() { return .None }
     if show.grading.program.is_some() || !show.grading.inputs.is_empty() || !show.grading.layers.is_empty() { return .None }
     if (show.switcher.overlays.any { c => c.active || c.automatic.is_some() || c.preview.is_some() }) { return .None }
-    let source = if preview { mix.preview } else { .Some(mix.program) }
+    let source: Option<freemix.switcher.MixSource> = if preview { mix.preview } else { .Some(mix.program) }
     let .Some(.Input(id)) = source else { return .None }
     let .Some(i) = show.input_index(id) else { return .None }
     let row = show.inputs[i]
