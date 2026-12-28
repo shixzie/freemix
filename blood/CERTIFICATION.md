@@ -365,7 +365,10 @@ On the M5 the cold frame took 15.05 ms through the helper and 1.20 ms
 on CPU. Warm medians were 11.82 and 1.17 ms; p95 was 12.52 and 1.25 ms.
 All 31 comparisons matched. The CPU cost falls below the 4 ms threshold
 for offload. Keep this two-layer scene on CPU. These measurements cover
-one serial scene and exclude concurrent show work.
+one serial scene and exclude concurrent show work. They were taken while
+the helper still received the inset as a picture of the whole canvas. It
+receives it at half that width and height, a quarter of the bytes, so the
+helper's times must be measured again before they are quoted.
 
 On macOS the two processes copy pixels through pipes. On Linux they share
 a sealed input region and a separate output region. `gpu_helper.sh` uses
