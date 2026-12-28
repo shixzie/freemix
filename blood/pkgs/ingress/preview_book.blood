@@ -151,7 +151,9 @@ fn PreviewBook.follow_bank(mut book: PreviewBook, operation: freemix.protocol.Ba
     }
 }
 
-/// The mixes whose Preview the command puts on air. A T-bar is no take: it moves under the operator's hand.
+/// The mixes whose Preview the command puts on air. The start of a T-bar is one: it holds on to the picture that stands
+/// on Preview then, and every movement mixes that one in. While it is held nobody can change Preview, so its end is for
+/// the picture that it began with, unless another T-bar took its place meanwhile. A movement alone is no take.
 priv fn taken_mixes(payload: freemix.protocol.CommandPayload) -> Vec<u8> {
     let out: Vec<u8> = []
     match payload {
@@ -159,6 +161,8 @@ priv fn taken_mixes(payload: freemix.protocol.CommandPayload) -> Vec<u8> {
         .Bank { operation: .Stinger { .. } } => out.push(1),
         .Bank { operation: .SecondaryMixCut { number } } => out.push(number.number),
         .Bank { operation: .SecondaryMixTransition { number, .. } } => out.push(number.number),
+        .Bank { operation: .SecondaryMixStartTBar { number, .. } } => out.push(number.number),
+        .Bank { operation: .SecondaryMixCommitTBar { number } } => out.push(number.number),
         .Bank { operation: .MixStinger { targets, .. } } => for target in targets { out.push(target.number) },
         _ => {},
     }
