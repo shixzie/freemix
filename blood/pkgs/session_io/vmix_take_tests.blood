@@ -1,0 +1,28 @@
+namespace freemix.session_io
+
+test "vmix park: a function that names its Input is one command, and goes on air whatever happens to Preview meanwhile" {
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles } {
+        provide { PtShow } {
+            provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(vmix_config(.Operator)) } {
+                let _ = SessionIo.open()?
+                let desk = pt_meet()
+                assert pt_show()? == (1u64, 2u64)
+                PtDisk.slow(true)
+                let now: u64 = 1
+                // The second and the third find their Input on Preview, and a plain cut would be refused for the change.
+                for (line, program) in [("Cut Input=3", 3u64), ("Cut Input=1", 1), ("ActiveInput Input=3", 3), ("Fade Input=2", 2)] {
+                    VwWire.say(desk, "FUNCTION ${line}\r\n")
+                    let _ = SessionIo.poll_once(now)
+                    assert PtDisk.waits() == 1
+                    assert PtDisk.at_once("else-${now}", .SelectPreview { input: pt_input(4) })
+                    assert PtDisk.land(1) == 0
+                    let _ = SessionIo.poll_once(now + 1)
+                    let shown = pt_show()?
+                    assert vw_text(desk) == PT_OK && shown.0 == program
+                    now += 10
+                }
+                SessionIo.close()
+            }
+        }
+    }
+}

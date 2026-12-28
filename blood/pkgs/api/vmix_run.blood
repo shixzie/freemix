@@ -495,8 +495,11 @@ priv fn vmix_take(mut job: VmixJob, kind: Option<freemix.protocol.AutoTransition
             continue
         }
         if target is .Some(input) {
-            if job.snapshot.desired_program == input { continue }
-            vmix_preview(mut job, 1, input)?
+            // One command, so that it either happens or does not, whatever stands on Preview.
+            if job.snapshot.desired_program != input {
+                job.send(.TakeInput { input, kind, duration_frames: if kind.is_some() { duration_frames } else { 0 } })?
+            }
+            continue
         }
         job.send(match kind {
             .None => .Cut,

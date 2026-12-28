@@ -341,9 +341,11 @@ priv fn vmix_replay(mut job: VmixJob, act: VmixReplay, mut presets: VmixPresets)
 priv fn vmix_replay_to_program(mut job: VmixJob, status: freemix.protocol.ReplayStatusMessage, input: freemix.protocol.WireInputId)
     needs { freemix.ingress.Authority } fails { ApiError } {
     if job.snapshot.desired_program == input { return }
-    vmix_preview(mut job, 1, input)?
     let how = status.settings.transition
-    job.send(match how.kind { .Cut => .Cut, .Fade => .Fade { duration_frames: how.duration_frames } })?
+    job.send(match how.kind {
+        .Cut => .TakeInput { input, kind: .None, duration_frames: 0 },
+        .Fade => .TakeInput { input, kind: .Some(.Fade), duration_frames: how.duration_frames },
+    })?
 }
 
 /// One deck of `act`.

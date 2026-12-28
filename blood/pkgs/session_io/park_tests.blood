@@ -221,7 +221,7 @@ test "vmix park: the steps of one function stay together, and end with the first
                 let _ = SessionIo.open()?
                 let desk = pt_meet()
                 PtDisk.slow(true)
-                VwWire.say(desk, "FUNCTION Cut Input=3\r\n")
+                VwWire.say(desk, "FUNCTION ActiveInput Input=3\r\n")
                 let _ = SessionIo.poll_once(1)
                 // Somebody else wants another Preview at this moment. It must not go on air.
                 PtDisk.other("elsewhere", .SelectPreview { input: pt_input(4) })
@@ -231,8 +231,8 @@ test "vmix park: the steps of one function stay together, and end with the first
                 assert vw_text(desk) == "" && PtDisk.land(2) == 0
                 let _ = SessionIo.poll_once(3)
                 assert vw_text(desk) == PT_OK && pt_show()? == (3u64, 4u64)
-                // Input 2 is gone when the function's turn comes, so there is no cut to whatever is on Preview.
-                VwWire.say(desk, "FUNCTION Cut Input=2\r\n")
+                // Input 2 is gone when the function's turn comes, so nothing goes on air and Preview is left alone.
+                VwWire.say(desk, "FUNCTION ActiveInput Input=2\r\n")
                 let _ = SessionIo.poll_once(4)
                 assert PtDisk.waits() == 2 && PtDisk.at_once("gone", .RemoveInput { input: pt_input(2) }) && PtDisk.land(1) == 0
                 let _ = SessionIo.poll_once(5)
