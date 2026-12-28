@@ -496,6 +496,19 @@ priv fn surface_lamp_moves(layout: SurfaceLayout, device: u64, output: str) -> b
     false
 }
 
+/// The contact that feels a hand on the fader, if the file names one.
+priv fn surface_file_touch(mut uses: Vec<SurfaceUse>, saved: SurfaceFileFader, row: u64, device: u64) -> Option<ControlId> fails { SurfaceConfigError } {
+    let touch: Option<ControlId> = .None
+    if saved.touch is .Some(word) {
+        let .Some(found) = surface_control(word) else { fail SurfaceConfigError.Fader { row, problem: .Control } }
+        if !(found is .MidiNote { .. }) { fail SurfaceConfigError.Fader { row, problem: .Control } }
+        if surface_taken(uses, device, found) { fail SurfaceConfigError.Fader { row, problem: .Taken } }
+        uses.push(SurfaceUse { device, control: found.clone() })
+        touch = .Some(found)
+    }
+    touch
+}
+
 /// Reads the whole file or refuses it.
 pub fn parse_surface(text: str) -> SurfaceLayout fails { SurfaceConfigError } {
     if text.len() > SURFACE_MAX_CONFIG_BYTES { fail SurfaceConfigError.TooLarge }
@@ -535,14 +548,7 @@ pub fn parse_surface(text: str) -> SurfaceLayout fails { SurfaceConfigError } {
         if control is .MidiNote { .. } { fail SurfaceConfigError.Fader { row, problem: .Control } }
         if surface_taken(uses, device, control) { fail SurfaceConfigError.Fader { row, problem: .Taken } }
         uses.push(SurfaceUse { device, control: control.clone() })
-        let touch: Option<ControlId> = .None
-        if saved.touch is .Some(word) {
-            let .Some(found) = surface_control(word) else { fail SurfaceConfigError.Fader { row, problem: .Control } }
-            if !(found is .MidiNote { .. }) { fail SurfaceConfigError.Fader { row, problem: .Control } }
-            if surface_taken(uses, device, found) { fail SurfaceConfigError.Fader { row, problem: .Taken } }
-            uses.push(SurfaceUse { device, control: found.clone() })
-            touch = .Some(found)
-        }
+        let touch = surface_file_touch(mut uses, saved, row, device)?
         if surface_bar_target(saved.target) is .Some((mix, effect)) {
             // Taking a picture to Program is more than the mixer's role allows.
             if !layout.devices[device].operator || saved.motor || touch.is_some() { fail SurfaceConfigError.Fader { row, problem: .Bar } }
