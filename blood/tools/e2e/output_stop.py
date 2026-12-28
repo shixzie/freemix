@@ -72,15 +72,21 @@ try:
             hung = now
         time.sleep(0.05)
     after = ticks(show)
+    ends = {(d["kind"], d["id"]): (d["state"], d.get("finalized"), d.get("fault")) for d in show.media()["destinations"]}
+    check("only the hung one failed", len(ends) == 4 and all((state == "failed") == (k == ("stream", 2)) for k, (state, _, _) in ends.items()), ends)
     say = lambda t: "never" if t is None else "%.2f s" % t
     check("the others end within %g s" % OTHERS_S, others is not None and others <= OTHERS_S, say(others))
     check("the hung one is ended after its %d s and within %g s" % (DRAIN_S, HUNG_S), hung is not None and DRAIN_S - 0.1 <= hung <= HUNG_S, say(hung))
     check("the show is not late and skips nothing meanwhile", after == before, "late and skipped %s, then %s" % (before, after))
     end = show.end()
-    check("the daemon ends in order", end == 0, end)
+    # An output that failed makes the daemon end with 1, and it says why.
+    why = "media shutdown reported an incomplete recording or a provider fault"
+    check("the daemon ends by itself and says that an output failed", end == 1 and why in lab.text(show.log), "%s; %s" % (end, lab.text(show.log)[-300:]))
     program = show.program()
-    # Repeats tell how fast this build draws, and that is not the question here.
-    check("the recording plays and misses nothing", program.missing == program.back == program.unread == 0 and program.count > 150, program.says())
+    # Repeats tell how fast this build draws, and that is not the question here. The recording starts before the clip shows.
+    lost = [i for i, code in enumerate(program.seen) if not code]
+    check("the recording plays and misses nothing", program.missing == program.back == 0 and lost == list(range(len(lost))) and len(lost) < 30 and program.count > 150,
+          "%s; unreadable ones at %s" % (program.says(), lost[:20]))
     for _ in range(40):
         left = mine()
         if not left:
