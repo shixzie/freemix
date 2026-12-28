@@ -3,7 +3,8 @@ namespace freemix.true_peak
 // The true-peak limiter of an output.
 //
 // It finds the peaks on the oversampled signal, with the interpolator of the
-// meter. The gain is one for all limited channels, so the image does not
+// meter, but for four frames at once and in f32, which is a few millionths of
+// a dB apart. The gain is one for all limited channels, so the image does not
 // move. For each sample it is the smallest that a peak from two samples
 // before to 49 after it asks for, or one in the 10 ms before (without that
 // hold, a bass note would turn the gain up and down with its own wave). It
@@ -43,31 +44,60 @@ pub struct OutputLimiter {
     channels: u64
     /// Channels from the front that are limited; the others are only delayed.
     limited: u64
-    taps: [f64; 384]
-    window: [f64; 48]
-    /// For each limited channel twice 48 values, so that the newest are in one piece.
-    history: Vec<f32>
-    at: u64 = 0
+    /// See `limiter_folded`.
+    folded: [f32; 192]
+    /// The older half of a symmetric window whose sum is one.
+    window: [f32; 24]
+    /// For each limited channel LIMITER_LINE samples in eighths, so that no sum of them is too large: first the
+    /// LIMITER_CARRY before this chunk, then the chunk.
+    line: Vec<f32>
+    /// The peak of each frame of this chunk, in eighths.
+    peaks: [f32; 256]
+    /// The gain that each frame of this chunk asks for, then the gain that it gets.
+    wanted: [f32; 256]
+    gains: [f32; 256]
     /// The samples that have not left yet.
     held: Vec<f32>
-    held_at: u64 = 0
-    /// Wanted gains that can still be the smallest, rising, with their time.
-    low: Vec<f64>
-    low_time: Vec<u64>
-    low_from: u64 = 0
-    low_count: u64 = 0
-    time: u64 = 0
+    /// Wanted gains in rounds of LIMITER_REACH: before `low_at` those of this round, from there on the smallest one
+    /// from each place to the end of the last round. The last place stays one.
+    low: [f32; 533]
+    low_at: u64 = 0
+    /// The smallest of this round.
+    lowest: f32 = 1.0f32
     gain: f64 = 1.0
-    /// The gains before smoothing, twice, so that 48 are in one piece.
-    steps: [f64; 96]
-    steps_at: u64 = 0
+    /// The gains before smoothing: LIMITER_BEFORE from before this chunk, then the chunk.
+    steps: [f32; 303]
     /// Samples since the last gain below one.
     calm: u64 = LIMITER_WINDOW
     least: f64 = 1.0
-    /// See `true_peak_reach`.
+    /// See `true_peak_reach`; a little more, for what f32 rounds.
     reach: f64
     /// For each limited channel the frames until the samples that could pass the ceiling have left its window.
     near: Vec<u64>
+}
+
+/// Frames that are measured in one go. Whole groups.
+priv const LIMITER_CHUNK: u64 = 256
+/// Frames that are looked at together before they are measured.
+priv const LIMITER_GROUP: u64 = 16
+priv const LIMITER_CARRY: u64 = TRUE_PEAK_TAPS - 1
+priv const LIMITER_BEFORE: u64 = LIMITER_WINDOW - 1
+priv const LIMITER_LINE: u64 = LIMITER_CARRY + LIMITER_CHUNK
+
+/// The places 5, 6 and 7 are 3, 2 and 1 mirrored in time. For the newer half of the taps and the places 1 to 4: half
+/// the sum with the mirrored tap, then half the difference. What the sums make of `a + b` and the differences of
+/// `a - b` is, added, the place itself and, subtracted, its mirror.
+priv fn limiter_folded(taps: [f64]) -> [f32; 192] {
+    let out: [f32; 192] = [0.0f32; 192]
+    for k in 0..24u64 {
+        for lane in 0..4u64 {
+            let a = taps[k * TRUE_PEAK_PLACES + lane + 1]
+            let b = taps[(LIMITER_CARRY - k) * TRUE_PEAK_PLACES + lane + 1]
+            out[k * 8 + lane] = ((a + b) * 0.5).to_f32()
+            out[k * 8 + 4 + lane] = ((a - b) * 0.5).to_f32()
+        }
+    }
+    out
 }
 
 priv fn limiter_linear(ceiling_dbtp: Option<f64>) -> f64 {
@@ -92,142 +122,407 @@ pub fn OutputLimiter.set_release(mut l: OutputLimiter, us: u64) {
 /// Nothing to find and nothing still on its way: the samples only wait.
 @inline(always)
 priv fn limiter_rests(l: OutputLimiter) -> bool {
-    l.ceiling == LIMITER_NONE && l.gliding == 0 && l.calm >= LIMITER_WINDOW && l.gain == 1.0 && (l.low_count == 0 || l.low[l.low_from] == 1.0)
+    l.ceiling == LIMITER_NONE && limiter_idle(l)
+}
+
+/// Every gain that can still count is 1, and the ceiling stands still.
+@inline(always)
+priv fn limiter_idle(l: OutputLimiter) -> bool {
+    l.gliding == 0 && l.calm >= LIMITER_WINDOW && l.gain == 1.0 && l.lowest == 1.0f32 && l.low[l.low_at + 1] == 1.0f32
 }
 
 /// `limited` of the `channels` in each frame, from the front, are held under the ceiling.
 pub fn OutputLimiter.new(ceiling_dbtp: Option<f64>, channels: u64 = 2, limited: u64 = 2) -> OutputLimiter {
-    let window: [f64; 48] = [0.0f64; 48]
-    let sum: f64 = 0.0
-    for i in 0..LIMITER_WINDOW {
-        window[i] = 1.0 - std.f64.cos(2.0 * std.f64.PI * (i.to_f64() + 0.5) / LIMITER_WINDOW.to_f64())
-        sum += window[i]
+    let window: [f32; 24] = [0.0f32; 24]
+    for i in 0..24u64 {
+        // The 48 cosines add up to nothing.
+        let part = 1.0 - std.f64.cos(2.0 * std.f64.PI * (i.to_f64() + 0.5) / LIMITER_WINDOW.to_f64())
+        window[i] = (part / LIMITER_WINDOW.to_f64()).to_f32()
     }
-    for i in 0..LIMITER_WINDOW { window[i] = window[i] / sum }
     let kept = std.num.min<u64>(limited, channels)
     let ceiling = limiter_linear(ceiling_dbtp)
     let taps = true_peak_taps()
     OutputLimiter {
-        ceiling, goal: ceiling, channels, limited: kept, reach: true_peak_reach(taps),
-        taps, window, history: Vec.filled(kept * 2 * TRUE_PEAK_TAPS, 0.0f32),
+        ceiling, goal: ceiling, channels, limited: kept, reach: true_peak_reach(taps) * 1.000_01,
+        folded: limiter_folded(taps), window, line: Vec.filled(kept * LIMITER_LINE, 0.0f32), peaks: [0.0f32; 256],
+        wanted: [1.0f32; 256], gains: [1.0f32; 256],
         held: Vec.filled(OUTPUT_LIMITER_DELAY * channels, 0.0f32), near: Vec.filled(kept, 0u64),
-        low: Vec.filled(LIMITER_REACH + 1, 1.0f64), low_time: Vec.filled(LIMITER_REACH + 1, 0u64),
-        steps: [1.0f64; 96],
+        low: [1.0f32; 533], steps: [1.0f32; 303],
     }
 }
 
-/// The smallest wanted gain of the last LIMITER_REACH ones.
+/// What [[true_peak_simd]] gives for the four windows whose newest samples are the last four of `line`, which has 51.
+/// One lane is one window: a frame gets the same bits wherever a block begins.
 @inline(always) @budget(max_heap_allocs: 0)
-priv fn limiter_low(mut l: OutputLimiter, wanted: f64) -> f64 {
-    let room = LIMITER_REACH + 1
-    while l.low_count > 0 && l.low[(l.low_from + l.low_count - 1) % room] >= wanted { l.low_count -= 1 }
-    let end = (l.low_from + l.low_count) % room
-    l.low[end] = wanted
-    l.low_time[end] = l.time
-    l.low_count += 1
-    if l.low_time[l.low_from] + LIMITER_REACH <= l.time {
-        l.low_from = (l.low_from + 1) % room
-        l.low_count -= 1
+priv fn limiter_four(folded: [f32; 192], line: [f32]) -> simd<f32, 4> {
+    let sum1 = std.simd.f32x4.splat(0.0f32)
+    let sum2 = sum1
+    let sum3 = sum1
+    let sum4 = sum1
+    let apart1 = sum1
+    let apart2 = sum1
+    let apart3 = sum1
+    for k in 0..24u64 {
+        let a = std.simd.f32x4.load_slice(line, LIMITER_CARRY - k)
+        let b = std.simd.f32x4.load_slice(line, k)
+        let both = a + b
+        let diff = a - b
+        sum1 = sum1 + std.simd.f32x4.splat(folded[k * 8]) * both
+        sum2 = sum2 + std.simd.f32x4.splat(folded[k * 8 + 1]) * both
+        sum3 = sum3 + std.simd.f32x4.splat(folded[k * 8 + 2]) * both
+        // The place in the middle is its own mirror.
+        sum4 = sum4 + std.simd.f32x4.splat(folded[k * 8 + 3]) * both
+        apart1 = apart1 + std.simd.f32x4.splat(folded[k * 8 + 4]) * diff
+        apart2 = apart2 + std.simd.f32x4.splat(folded[k * 8 + 5]) * diff
+        apart3 = apart3 + std.simd.f32x4.splat(folded[k * 8 + 6]) * diff
     }
-    l.time += 1
-    l.low[l.low_from]
+    // The greater of |s + d| and |s - d| is |s| + |d|.
+    let one = std.simd.f32x4.abs(sum1) + std.simd.f32x4.abs(apart1)
+    let two = std.simd.f32x4.abs(sum2) + std.simd.f32x4.abs(apart2)
+    let three = std.simd.f32x4.abs(sum3) + std.simd.f32x4.abs(apart3)
+    let sample = std.simd.f32x4.abs(std.simd.f32x4.load_slice(line, LIMITER_CARRY - 24))
+    let sides = freemix.types.f32x4_max(freemix.types.f32x4_max(one, two), three)
+    freemix.types.f32x4_max(sides, freemix.types.f32x4_max(std.simd.f32x4.abs(sum4), sample))
 }
 
+/// Moves `keep` samples from `by` on to the front.
 @inline(always) @budget(max_heap_allocs: 0)
-priv fn limiter_smooth(window: [f64], steps: [f64], from: u64) -> f64 {
-    let sum = std.simd.f64x4.splat(0.0)
-    for k in 0..12u64 { sum = sum + std.simd.f64x4.load_slice(window, k * 4) * std.simd.f64x4.load_slice(steps, from + k * 4) }
-    let four = sum.to_array()
-    four[0] + four[1] + four[2] + four[3]
+priv fn limiter_shift(mut x: [f32], by: u64, keep: u64) {
+    let k = 0u64
+    while k + 4 <= keep {
+        std.simd.f32x4.load_slice(x, by + k).store_slice(mut x, k)
+        k += 4
+    }
+    while k < keep {
+        x[k] = x[by + k]
+        k += 1
+    }
 }
 
-/// Takes in one frame. Its peak, without the channels where nothing in the window can pass the ceiling: they ask for a gain of 1 either way.
+/// Takes channel `c` of `block` into `line`, in eighths and behind the LIMITER_CARRY samples before it. What is no
+/// number is silence. Gives the greatest magnitude, and whether something was no number.
 @inline(always) @budget(max_heap_allocs: 0)
-priv fn limiter_peak(mut l: OutputLimiter, frame: [f32]) -> f64 {
+priv fn limiter_take(mut line: [f32], block: [f32], wide: u64, c: u64, frames: u64) -> (f32, bool) {
+    let nothing = std.simd.f32x4.splat(0.0f32)
+    let eighth = std.simd.f32x4.splat(0.125f32)
+    let top = nothing
+    let odd = nothing
+    let f = 0u64
+    while f + 4 <= frames {
+        let at = f * wide
+        let v = nothing
+        if wide == 2 {
+            let a = std.simd.f32x4.load_slice(block, at)
+            let b = std.simd.f32x4.load_slice(block, at + 4)
+            v = if c == 0 { std.simd.f32x4.from_array([a.lane(0), a.lane(2), b.lane(0), b.lane(2)]) }
+                else { std.simd.f32x4.from_array([a.lane(1), a.lane(3), b.lane(1), b.lane(3)]) }
+        } else {
+            let row = block[at..at + 4 * wide]
+            v = std.simd.f32x4.from_array([row[c], row[wide + c], row[2 * wide + c], row[3 * wide + c]])
+        }
+        v = v * eighth
+        v.store_slice(mut line, LIMITER_CARRY + f)
+        top = freemix.types.f32x4_max(std.simd.f32x4.abs(v), top)
+        // Nothing, unless one of them is no number.
+        odd = odd + v * nothing
+        f += 4
+    }
+    let most = std.simd.f32x4.reduce_max(top)
+    let strange = !(odd.lane(0) == 0.0f32 && odd.lane(1) == 0.0f32 && odd.lane(2) == 0.0f32 && odd.lane(3) == 0.0f32)
+    while f < frames {
+        let x = block[f * wide + c] * 0.125f32
+        line[LIMITER_CARRY + f] = x
+        if !freemix.types.f32_is_finite(x) { strange = true } else if std.f32.abs(x) > most { most = std.f32.abs(x) }
+        f += 1
+    }
+    if strange {
+        most = 0.0
+        for i in LIMITER_CARRY..LIMITER_CARRY + frames {
+            if !freemix.types.f32_is_finite(line[i]) { line[i] = 0.0f32 }
+            most = std.num.max<f32>(most, std.f32.abs(line[i]))
+        }
+    }
+    (most, strange)
+}
+
+/// Raises `peaks` to those of one channel, without the windows in which every sample is at most `quiet`: nothing in them
+/// can pass the ceiling, and they ask for a gain of 1 either way. `near` says for how many frames windows still reach
+/// back to a louder sample; it gives the new one. Behind the last frame are older samples: they can only have more
+/// windows measured.
+@inline(always) @budget(max_heap_allocs: 0)
+priv fn limiter_measure(folded: [f32; 192], line: [f32], mut peaks: [f32], frames: u64, quiet: f32, near: u64, all: bool) -> u64 {
+    let left = near
+    let f = 0u64
+    while f < frames {
+        let n = std.num.min<u64>(LIMITER_GROUP, frames - f)
+        let top = std.simd.f32x4.splat(0.0f32)
+        let i = f
+        while i < f + n {
+            top = freemix.types.f32x4_max(std.simd.f32x4.abs(std.simd.f32x4.load_slice(line, LIMITER_CARRY + i)), top)
+            i += 4
+        }
+        if all || std.simd.f32x4.reduce_max(top) > quiet { left = LIMITER_CARRY + LIMITER_GROUP }
+        if left > 0 {
+            i = f
+            while i < f + n {
+                let four = limiter_four(folded, line[i..i + LIMITER_CARRY + 4])
+                freemix.types.f32x4_max(four, std.simd.f32x4.load_slice(peaks, i)).store_slice(mut peaks, i)
+                i += 4
+            }
+        }
+        left = left.saturating_sub(n)
+        f += LIMITER_GROUP
+    }
+    left
+}
+
+/// Takes in `frames` frames, at most LIMITER_CHUNK, and sets their `peaks`. Gives the greatest of them or a little more,
+/// and whether something was no number.
+priv fn limiter_peaks(mut l: OutputLimiter, block: [f32], frames: u64) -> (f64, bool) {
+    l.peaks = [0.0f32; 256]
     // While the ceiling moves, what was quiet enough a moment ago may not be now.
     let moving = l.gliding > 0
-    if moving {
-        l.gliding -= 1
-        l.ceiling = if l.gliding == 0 { l.goal } else { l.ceiling * l.pace }
-    }
-    let peak: f64 = 0.0
+    // A little less, for what f32 rounds.
+    let quiet = (l.ceiling / (8.0 * l.reach) * 0.999_999).to_f32()
+    let odd = false
     for c in 0..l.limited {
-        let x: f32 = if freemix.types.f32_is_finite(frame[c]) { frame[c] } else { 0.0f32 }
-        let base = c * 2 * TRUE_PEAK_TAPS
-        l.history[base + l.at] = x
-        l.history[base + l.at + TRUE_PEAK_TAPS] = x
-        if moving || std.f64.abs(x.to_f64()) * l.reach > l.ceiling { l.near[c] = TRUE_PEAK_TAPS }
-        if l.near[c] == 0 { continue }
-        l.near[c] -= 1
-        let p = true_peak_simd(l.taps, l.history, base + TRUE_PEAK_TAPS + l.at)
-        if p > peak { peak = p }
+        let first = c * LIMITER_LINE
+        let end = first + LIMITER_LINE
+        let (top, strange) = limiter_take(mut l.line[first..end], block, l.channels, c, frames)
+        if strange { odd = true }
+        let near = l.near[c]
+        if moving || near > 0 || top > quiet {
+            l.near[c] = limiter_measure(l.folded, l.line[first..end], mut l.peaks, frames, quiet, near, moving)
+        }
+        limiter_shift(mut l.line[first..end], frames, LIMITER_CARRY)
     }
-    l.at = (l.at + 1) % TRUE_PEAK_TAPS
-    peak
+    let most = std.simd.f32x4.splat(0.0f32)
+    let f = 0u64
+    while f < frames {
+        most = freemix.types.f32x4_max(std.simd.f32x4.load_slice(l.peaks, f), most)
+        f += 4
+    }
+    (std.simd.f32x4.reduce_max(most).to_f64() * 8.0, odd)
 }
 
-/// The gain before smoothing: down at once, up with the release.
+/// The gains of `frames` frames from their peaks. Four frames at once where one does not need the one before it; a
+/// frame gets the same bits wherever a chunk begins.
+@budget(max_heap_allocs: 0)
+priv fn limiter_gains(mut l: OutputLimiter, frames: u64) {
+    limiter_wanted(mut l, frames)
+    // Copies: the compiler keeps them in registers.
+    let gain = l.gain
+    let lowest = l.lowest
+    let at = l.low_at
+    let calm = l.calm
+    let release = l.release
+    let calmest = calm
+    for f in 0..frames {
+        let wanted = l.wanted[f]
+        l.low[at] = wanted
+        if wanted < lowest { lowest = wanted }
+        at += 1
+        // The smallest of this round and of what is still in reach of the last one.
+        let older = l.low[at]
+        let low = (if older < lowest { older } else { lowest }).to_f64()
+        if at == LIMITER_REACH {
+            for i in 1..LIMITER_REACH { if l.low[LIMITER_REACH - i] < l.low[LIMITER_REACH - i - 1] { l.low[LIMITER_REACH - i - 1] = l.low[LIMITER_REACH - i] } }
+            at = 0
+            lowest = 1.0f32
+        }
+        // Down at once, up with the release.
+        gain = if low <= gain { low } else { low - (low - gain) * release }
+        if low == 1.0 && gain > 0.999_99 { gain = 1.0 }
+        let step = gain.to_f32()
+        l.steps[LIMITER_BEFORE + f] = step
+        calm = if step < 1.0f32 { 0 } else { calm + 1 }
+        if calm > calmest { calmest = calm }
+    }
+    l.gain = gain
+    l.lowest = lowest
+    l.low_at = at
+    let f = 0u64
+    while f < frames {
+        let four = limiter_smooth(l.window, l.steps, f)
+        std.simd.f32x4.store_slice(four, mut l.gains, f)
+        f += 4
+    }
+    if calmest >= LIMITER_WINDOW {
+        // Rounding must not touch a sample whose whole window is one.
+        let run = l.calm
+        for i in 0..frames {
+            run = if l.steps[LIMITER_BEFORE + i] < 1.0f32 { 0 } else { run + 1 }
+            if run >= LIMITER_WINDOW { l.gains[i] = 1.0f32 }
+        }
+    }
+    l.calm = calm
+    let lows = std.simd.f32x4.splat(1.0f32)
+    f = 0
+    while f + 4 <= frames {
+        lows = freemix.types.f32x4_min(std.simd.f32x4.load_slice(l.gains, f), lows)
+        f += 4
+    }
+    let least: f32 = 1.0
+    for v in lows.to_array() { if v < least { least = v } }
+    while f < frames {
+        if l.gains[f] < least { least = l.gains[f] }
+        f += 1
+    }
+    if least.to_f64() < l.least { l.least = least.to_f64() }
+    limiter_shift(mut l.steps, frames, LIMITER_BEFORE)
+}
+
+/// What each frame's own peak asks for, while the ceiling moves on.
 @inline(always) @budget(max_heap_allocs: 0)
-priv fn limiter_step(mut l: OutputLimiter, peak: f64) {
-    let low = limiter_low(mut l, if peak > l.ceiling { l.ceiling / peak } else { 1.0 })
-    l.gain = if low <= l.gain { low } else { low - (low - l.gain) * l.release }
-    if low == 1.0 && l.gain > 0.999_99 { l.gain = 1.0 }
-    l.steps[l.steps_at] = l.gain
-    l.steps[l.steps_at + LIMITER_WINDOW] = l.gain
-    l.steps_at = (l.steps_at + 1) % LIMITER_WINDOW
-    l.calm = if l.gain < 1.0 { 0 } else { l.calm + 1 }
+priv fn limiter_wanted(mut l: OutputLimiter, frames: u64) {
+    let one = std.simd.f32x4.splat(1.0f32)
+    let f = 0u64
+    if l.gliding == 0 {
+        let ceiling = std.simd.f32x4.splat(limiter_eighth(l.ceiling))
+        while f < frames {
+            // A peak of nothing asks for one, too.
+            let four = freemix.types.f32x4_min(ceiling / std.simd.f32x4.load_slice(l.peaks, f), one)
+            std.simd.f32x4.store_slice(four, mut l.wanted, f)
+            f += 4
+        }
+        return
+    }
+    while f < frames {
+        if l.gliding > 0 {
+            l.gliding -= 1
+            l.ceiling = if l.gliding == 0 { l.goal } else { l.ceiling * l.pace }
+        }
+        let ceiling = limiter_eighth(l.ceiling)
+        l.wanted[f] = if l.peaks[f] > ceiling { ceiling / l.peaks[f] } else { 1.0f32 }
+        f += 1
+    }
+}
+
+/// The ceiling as the peaks are kept. None is more than any peak.
+@inline(always)
+priv fn limiter_eighth(ceiling: f64) -> f32 { if ceiling == LIMITER_NONE { 3.0e38f32 } else { (ceiling * 0.125).to_f32() } }
+
+/// The smooth gains of frame `f` of the chunk and the three after it.
+@inline(always) @budget(max_heap_allocs: 0)
+priv fn limiter_smooth(window: [f32; 24], steps: [f32], f: u64) -> simd<f32, 4> {
+    let near = steps[f..f + LIMITER_BEFORE + 4]
+    let sum1 = std.simd.f32x4.splat(0.0f32)
+    let sum2 = sum1
+    let sum3 = sum1
+    // Three sums, as each has to wait for its last addition.
+    for i in 0..8u64 {
+        let k = i * 3
+        let a = std.simd.f32x4.load_slice(near, k) + std.simd.f32x4.load_slice(near, 47 - k)
+        let b = std.simd.f32x4.load_slice(near, k + 1) + std.simd.f32x4.load_slice(near, 46 - k)
+        let c = std.simd.f32x4.load_slice(near, k + 2) + std.simd.f32x4.load_slice(near, 45 - k)
+        sum1 = sum1 + std.simd.f32x4.splat(window[k]) * a
+        sum2 = sum2 + std.simd.f32x4.splat(window[k + 1]) * b
+        sum3 = sum3 + std.simd.f32x4.splat(window[k + 2]) * c
+    }
+    sum1 + sum2 + sum3
+}
+
+@inline(always) @budget(max_heap_allocs: 0)
+priv fn limiter_copy(mut out: [f32], from: [f32]) {
+    let i = 0u64
+    while i + 4 <= from.len() {
+        std.simd.f32x4.load_slice(from, i).store_slice(mut out, i)
+        i += 4
+    }
+    while i < from.len() {
+        out[i] = from[i]
+        i += 1
+    }
+}
+
+/// `from` with the gain of each frame on its first `limited` of `wide` channels.
+@inline(always) @budget(max_heap_allocs: 0)
+priv fn limiter_play(mut out: [f32], from: [f32], gains: [f32], wide: u64, limited: u64) {
+    let frames = from.len() / wide
+    let f = 0u64
+    if wide == 2 && limited == 2 {
+        while f + 4 <= frames {
+            let g = std.simd.f32x4.load_slice(gains, f)
+            let one = std.simd.f32x4.from_array([g.lane(0), g.lane(0), g.lane(1), g.lane(1)])
+            let two = std.simd.f32x4.from_array([g.lane(2), g.lane(2), g.lane(3), g.lane(3)])
+            (std.simd.f32x4.load_slice(from, f * 2) * one).store_slice(mut out, f * 2)
+            (std.simd.f32x4.load_slice(from, f * 2 + 4) * two).store_slice(mut out, f * 2 + 4)
+            f += 4
+        }
+    }
+    while f < frames {
+        for c in 0..wide { out[f * wide + c] = if c < limited { from[f * wide + c] * gains[f] } else { from[f * wide + c] } }
+        f += 1
+    }
+}
+
+/// What is held goes out, then as much of the block as fits, and the rest of it is held.
+priv fn limiter_pass(mut l: OutputLimiter, block: [f32], mut out: [f32], still: bool) {
+    let kept = OUTPUT_LIMITER_DELAY * l.channels
+    let count = block.len()
+    let early = std.num.min<u64>(kept, count)
+    if still { limiter_copy(mut out[0..early], l.held[0..early]) }
+    else { limiter_play(mut out[0..early], l.held[0..early], l.gains, l.channels, l.limited) }
+    if count > kept {
+        if still { limiter_copy(mut out[kept..count], block[0..count - kept]) }
+        else { limiter_play(mut out[kept..count], block[0..count - kept], l.gains[OUTPUT_LIMITER_DELAY..], l.channels, l.limited) }
+    }
+    if count < kept { limiter_shift(mut l.held, count, kept - count) }
+    limiter_copy(mut l.held[kept - early..kept], block[count - early..count])
 }
 
 /// `process` for a block at least as long as the delay while `limiter_rests`, which nothing in a block can end:
 /// the same samples, and the same state for what comes later, at the price of a copy.
-priv fn limiter_wait(mut l: OutputLimiter, block: [f32], mut out: Vec<f32>) {
-    let frames = block.len() / l.channels
-    let first = l.held_at * l.channels
-    for v in l.held[first..] { out.push(v) }
-    for v in l.held[0..first] { out.push(v) }
-    let kept = OUTPUT_LIMITER_DELAY * l.channels
-    let gone = frames * l.channels - kept
-    for v in block[0..gone] { out.push(v) }
-    for i in 0..kept { l.held[i] = block[gone + i] }
-    l.held_at = 0
+priv fn limiter_wait(mut l: OutputLimiter, block: [f32], mut out: [f32]) {
+    limiter_pass(mut l, block, mut out, true)
     // A ceiling that is set later begins with the sound before it.
+    let frames = block.len() / l.channels
     for c in 0..l.limited {
-        let base = c * 2 * TRUE_PEAK_TAPS
-        for k in 0..TRUE_PEAK_TAPS {
-            let v = block[(frames - TRUE_PEAK_TAPS + k) * l.channels + c]
-            let x: f32 = if freemix.types.f32_is_finite(v) { v } else { 0.0f32 }
-            let at = (l.at + k) % TRUE_PEAK_TAPS
-            l.history[base + at] = x
-            l.history[base + at + TRUE_PEAK_TAPS] = x
+        for k in 0..LIMITER_CARRY {
+            let v = block[(frames - LIMITER_CARRY + k) * l.channels + c]
+            l.line[c * LIMITER_LINE + k] = if freemix.types.f32_is_finite(v) { v * 0.125f32 } else { 0.0f32 }
         }
     }
 }
 
 /// Interleaved frames in, as many out, OUTPUT_LIMITER_DELAY later. What is no number counts as silence.
 pub fn OutputLimiter.process(mut l: OutputLimiter, block: [f32], mut out: Vec<f32>) {
-    out.clear()
-    out.reserve(block.len())
     let frames = block.len() / l.channels
+    let count = frames * l.channels
+    // Every place is written below. From the second block on it is long enough.
+    while out.len() < count { out.push(0.0f32) }
+    out.truncate(count)
     let open = l.ceiling == LIMITER_NONE
     if open && frames >= OUTPUT_LIMITER_DELAY && limiter_rests(l) {
-        limiter_wait(mut l, block, mut out)
+        limiter_wait(mut l, block[0..count], mut out[0..count])
         return
     }
-    for f in 0..frames {
-        let frame = block[f * l.channels..(f + 1) * l.channels]
-        let rests = open && limiter_rests(l)
-        let peak = limiter_peak(mut l, frame)
-        if !rests { limiter_step(mut l, peak) }
-        let gain: f64 = if l.calm >= LIMITER_WINDOW { 1.0 } else { limiter_smooth(l.window, l.steps, l.steps_at) }
-        if gain < l.least { l.least = gain }
-        let old = l.held_at * l.channels
-        for c in 0..l.channels {
-            let was = l.held[old + c]
-            out.push(if c < l.limited && gain != 1.0 { (was.to_f64() * gain).to_f32() } else { was })
-            l.held[old + c] = if c >= l.limited || open || freemix.types.f32_is_finite(frame[c]) { frame[c] } else { 0.0f32 }
-        }
-        l.held_at = (l.held_at + 1) % OUTPUT_LIMITER_DELAY
+    let from = 0u64
+    while from < count {
+        let end = std.num.min<u64>(count, from + LIMITER_CHUNK * l.channels)
+        limiter_chunk(mut l, block[from..end], mut out[from..end], open)
+        from = end
     }
+}
+
+priv fn limiter_chunk(mut l: OutputLimiter, block: [f32], mut out: [f32], open: bool) {
+    let frames = block.len() / l.channels
+    let (most, odd) = limiter_peaks(mut l, block, frames)
+    // Then the gains would all be one, and everything that they come from is one already.
+    let still = limiter_idle(l) && (open || most <= l.ceiling)
+    if still { l.calm += frames } else { limiter_gains(mut l, frames) }
+    if !odd || open {
+        limiter_pass(mut l, block, mut out, still)
+        return
+    }
+    let clean = block.to_vec()
+    for f in 0..frames {
+        for c in 0..l.limited {
+            let i = f * l.channels + c
+            if !freemix.types.f32_is_finite(clean[i]) { clean[i] = 0.0f32 }
+        }
+    }
+    limiter_pass(mut l, clean, mut out, still)
 }
 
 /// The OUTPUT_LIMITER_DELAY frames that are still held, as if silence followed. The limiter can go on after it.

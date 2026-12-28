@@ -33,6 +33,41 @@ pub fn OutputPairs.set_ceiling(mut l: OutputPairs, ceiling_dbtp: Option<f64>) {
     for one in mut l.pairs { one.set_ceiling(ceiling_dbtp) }
 }
 
+/// Two channels of `block`, `first` and the one after it.
+@inline(always) @budget(max_heap_allocs: 0)
+priv fn pair_from(mut pair: [f32], block: [f32], channels: u64, first: u64) {
+    let frames = block.len() / channels
+    let f = 0u64
+    while f + 2 <= frames {
+        let row = block[f * channels..(f + 2) * channels]
+        std.simd.f32x4.from_array([row[first], row[first + 1], row[channels + first], row[channels + first + 1]]).store_slice(mut pair, f * 2)
+        f += 2
+    }
+    if f < frames {
+        pair[f * 2] = block[f * channels + first]
+        pair[f * 2 + 1] = block[f * channels + first + 1]
+    }
+}
+
+/// One side of a pair.
+@inline(always) @budget(max_heap_allocs: 0)
+priv fn pair_side(mut plane: [f32], pair: [f32], side: u64) {
+    let frames = pair.len() / 2
+    let f = 0u64
+    while f + 4 <= frames {
+        let a = std.simd.f32x4.load_slice(pair, f * 2)
+        let b = std.simd.f32x4.load_slice(pair, f * 2 + 4)
+        let v = if side == 0 { std.simd.f32x4.from_array([a.lane(0), a.lane(2), b.lane(0), b.lane(2)]) }
+            else { std.simd.f32x4.from_array([a.lane(1), a.lane(3), b.lane(1), b.lane(3)]) }
+        v.store_slice(mut plane, f)
+        f += 4
+    }
+    while f < frames {
+        plane[f] = pair[f * 2 + side]
+        f += 1
+    }
+}
+
 /// Interleaved frames in; each channel's samples out, from the front of its own `planes`, which must be as long as the block.
 /// Without a ceiling values over full scale and what is no number pass: the caller guards the device.
 pub fn OutputPairs.process(mut l: OutputPairs, block: [f32], mut planes: Vec<Vec<f32>>) {
@@ -40,13 +75,20 @@ pub fn OutputPairs.process(mut l: OutputPairs, block: [f32], mut planes: Vec<Vec
     let frames = block.len() / l.channels
     for p in 0..l.pairs.len() {
         let first = p * 2
-        let wide = std.num.min<u64>(2, l.channels - first)
-        if wide == l.channels { l.pairs[p].process(block, mut l.held) } else {
+        if first + 1 == l.channels {
+            // The last odd one.
             l.raw.clear()
-            l.raw.reserve(frames * wide)
-            for f in 0..frames { for c in 0..wide { l.raw.push(block[f * l.channels + first + c]) } }
+            for f in 0..frames { l.raw.push(block[f * l.channels + first]) }
+            l.pairs[p].process(l.raw, mut l.held)
+            for f in 0..frames { planes[first][f] = l.held[f] }
+            continue
+        }
+        if l.channels == 2 { l.pairs[p].process(block, mut l.held) } else {
+            while l.raw.len() < frames * 2 { l.raw.push(0.0f32) }
+            l.raw.truncate(frames * 2)
+            pair_from(mut l.raw[0..frames * 2], block, l.channels, first)
             l.pairs[p].process(l.raw, mut l.held)
         }
-        for c in 0..wide { for f in 0..frames { planes[first + c][f] = l.held[f * wide + c] } }
+        for c in 0..2u64 { pair_side(mut planes[first + c][0..frames], l.held, c) }
     }
 }

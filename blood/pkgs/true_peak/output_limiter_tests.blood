@@ -1,12 +1,5 @@
 namespace freemix.true_peak
 
-/// Scalar reference for [[limiter_smooth]], in the same order.
-priv fn limiter_smooth_scalar(window: [f64], steps: [f64], from: u64) -> f64 {
-    let four: [f64; 4] = [0.0f64; 4]
-    for k in 0..LIMITER_WINDOW { four[k % 4] = four[k % 4] + window[k] * steps[from + k] }
-    four[0] + four[1] + four[2] + four[3]
-}
-
 priv fn ol_next(mut seed: u64) -> f64 {
     seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
     (seed >> 40).to_f64() / 8_388_608.0 - 1.0
@@ -176,14 +169,23 @@ test "output limiter: what is no number does not come out, and the sound after i
     assert out[3_999] == 0.25f32
 }
 
-test "output limiter: the vector smoothing is the scalar one, bit for bit" {
+test "output limiter: the window is even, adds up to one, and smooths four frames as it does one" {
     let l = OutputLimiter.new(.Some(-1.0))
+    let full = ol_window()
+    for i in 0..24u64 { assert std.f64.abs(l.window[i].to_f64() - full[i]) < 1.0e-8 && std.f64.abs(full[i] - full[47 - i]) < 1.0e-12 }
     let seed: u64 = 3
-    let steps: [f64; 96] = [0.0f64; 96]
-    for _ in 0..500u64 {
-        for i in 0..96u64 { steps[i] = (ol_next(mut seed) + 1.0) / 2.0 }
-        for from in 0..48u64 {
-            assert limiter_smooth(l.window, steps, from).to_bits() == limiter_smooth_scalar(l.window, steps, from).to_bits()
+    let steps: [f32; 303] = [0.0f32; 303]
+    for _ in 0..200u64 {
+        for i in 0..303u64 { steps[i] = ((ol_next(mut seed) + 1.0) / 2.0).to_f32() }
+        for f in 0..253u64 {
+            let four = limiter_smooth(l.window, steps, f).to_array()
+            for lane in 0..4u64 {
+                let want: f64 = 0.0
+                for k in 0..48u64 { want += full[k] * steps[f + lane + k].to_f64() }
+                assert std.f64.abs(four[lane].to_f64() - want) < 3.0e-7
+                // The same bits in every lane: a frame does not depend on where its chunk began.
+                if lane > 0 && f + lane < 253 { assert four[lane].to_bits() == limiter_smooth(l.window, steps, f + lane).to_array()[0].to_bits() }
+            }
         }
     }
 }
@@ -271,10 +273,10 @@ test "output limiter: windows that are left out change no sample and no reading,
             every.set_ceiling(want)
             some.set_ceiling(want)
         }
-        let level = match (part + seed) % 4 { 0 => 0.02, 1 => 1.0, 2 => 0.3, _ => 3.0 }
+        let level: f64 = match (part + seed) % 4 { 0 => 0.02, 1 => 1.0, 2 => 0.3, _ => 3.0 }
         let block: Vec<f32> = []
         // In every third part the right side is far too quiet for any ceiling here, so only the left one is measured.
-        for i in 0..1_600u64 { block.push((ol_next(mut state) * (if i % 2 == 1 && part % 3 == 0 { 0.001 } else { level })).to_f32()) }
+        for i in 0..1_600u64 { block.push((ol_next(mut state) * (if i % 2 == 1 && part % 3 == 0 { 0.001f64 } else { level })).to_f32()) }
         every.process(block, mut a)
         some.process(block, mut b)
         for i in 0..a.len() { assert a[i].to_bits() == b[i].to_bits() }
@@ -283,4 +285,170 @@ test "output limiter: windows that are left out change no sample and no reading,
         if some.near[0] > 0 && some.near[1] == 0 { one_side = true }
     }
     assert left_out && one_side
+}
+
+test "output limiter: the four windows at once are the scalar true peak, also for the largest numbers" {
+    let taps = true_peak_taps()
+    let folded = limiter_folded(taps)
+    let state: u64 = 5
+    let line: [f32; 64] = [0.0f32; 64]
+    for round in 0..2_000u64 {
+        let level: f64 = match round % 4 { 0 => 1.0, 1 => 0.001, 2 => 3.4e38, _ => 1.0e-20 }
+        // Every fifth line is the worst that one place can meet.
+        for i in 0..64u64 {
+            let x = if round % 5 == 4 && i < 48 { if taps[(47 - i) * 8 + round / 5 % 8] < 0.0 { -1.0 } else { 1.0 } } else { ol_next(mut state) }
+            line[i] = (x * level).to_f32() * 0.125f32
+        }
+        let at = LIMITER_CARRY + round % 14
+        let four = limiter_four(folded, line[at - LIMITER_CARRY..at + 4]).to_array()
+        for i in 0..4u64 {
+            let want = true_peak_scalar(taps, line, at + i)
+            assert want > 0.0 && std.f64.abs(four[i].to_f64() / want - 1.0) < 1.0e-6
+        }
+    }
+}
+
+test "output limiter: loud sound and moving ceilings give the same bits whatever the blocks" {
+    let state: u64 = 33
+    let whole = OutputLimiter.new(.Some(-1.0))
+    let parts = OutputLimiter.new(.Some(-1.0))
+    let sizes: [u64; 7] = [1, 255, 3, 257, 72, 513, 6]
+    let turn: u64 = 0
+    for part in 0..16u64 {
+        if part % 4 == 2 {
+            let want: Option<f64> = match part / 4 { 0 => .Some(-9.0), 1 => .None, 2 => .Some(-3.0), _ => .Some(-1.0) }
+            whole.set_ceiling(want)
+            parts.set_ceiling(want)
+        }
+        let level: f64 = match part % 3 { 0 => 2.0, 1 => 0.2, _ => 0.6 }
+        let block: Vec<f32> = []
+        for _ in 0..8_000u64 { block.push((ol_next(mut state) * level).to_f32()) }
+        let a: Vec<f32> = []
+        whole.process(block, mut a)
+        let b: Vec<f32> = []
+        let some: Vec<f32> = []
+        let from: u64 = 0
+        while from < 4_000 {
+            let n = std.num.min<u64>(sizes[turn % 7], 4_000 - from)
+            turn += 1
+            parts.process(block[from * 2..(from + n) * 2], mut some)
+            for v in some { b.push(v) }
+            from += n
+        }
+        assert a.len() == 8_000 && b.len() == 8_000
+        for i in 0..8_000u64 { assert a[i].to_bits() == b[i].to_bits() }
+        assert whole.take_reduction_db() == parts.take_reduction_db()
+    }
+}
+
+/// The raised cosine of 48 places whose sum is one.
+priv fn ol_window() -> [f64; 48] {
+    let out: [f64; 48] = [0.0f64; 48]
+    let sum: f64 = 0.0
+    for i in 0..48u64 {
+        out[i] = 1.0 - std.f64.cos(std.f64.TAU * (i.to_f64() + 0.5) / 48.0)
+        sum += out[i]
+    }
+    for i in 0..48u64 { out[i] = out[i] / sum }
+    out
+}
+
+/// The limiter as it was, written out without any short cut: every window in f64, every wanted gain looked at again
+/// for each frame. The lists begin with the silence before the sound.
+priv struct FormerLimiter {
+    ceiling: f64
+    goal: f64
+    pace: f64 = 1.0
+    gliding: u64 = 0
+    gain: f64 = 1.0
+    past: Vec<Vec<f32>> = [Vec.filled(200, 0.0f32), Vec.filled(200, 0.0f32)]
+    wanted: Vec<f64> = Vec.filled(532, 1.0f64)
+    steps: Vec<f64> = Vec.filled(48, 1.0f64)
+}
+
+priv fn ol_former(mut l: FormerLimiter, taps: [f64], window: [f64], block: [f32], mut out: Vec<f32>) {
+    for f in 0..block.len() / 2 {
+        if l.gliding > 0 {
+            l.gliding -= 1
+            l.ceiling = if l.gliding == 0 { l.goal } else { l.ceiling * l.pace }
+        }
+        let peak: f64 = 0.0
+        for c in 0..2u64 {
+            l.past[c].push(block[f * 2 + c])
+            peak = std.num.max<f64>(peak, true_peak_simd(taps, l.past[c], l.past[c].len() - 1))
+        }
+        l.wanted.push(if peak > l.ceiling { l.ceiling / peak } else { 1.0 })
+        let low: f64 = 1.0
+        for i in l.wanted.len() - 532..l.wanted.len() { if l.wanted[i] < low { low = l.wanted[i] } }
+        l.gain = if low <= l.gain { low } else { low - (low - l.gain) * LIMITER_RELEASE }
+        if low == 1.0 && l.gain > 0.999_99 { l.gain = 1.0 }
+        l.steps.push(l.gain)
+        let gain: f64 = 0.0
+        let one = true
+        for k in 0..48u64 {
+            let step = l.steps[l.steps.len() - 48 + k]
+            gain += window[k] * step
+            if step < 1.0 { one = false }
+        }
+        for c in 0..2u64 {
+            let was = l.past[c][l.past[c].len() - 1 - OUTPUT_LIMITER_DELAY]
+            out.push(if one { was } else { (was.to_f64() * gain).to_f32() })
+        }
+    }
+}
+
+/// How far a sample may be from the plain limiter in f64: -128 dB against full scale, which nobody hears. Peaks, gains
+/// and the smoothing window are f32, and the last bits of their sums differ. What is promised is the ceiling, not these.
+priv const OL_APART: f64 = 4.0e-7
+
+test "output limiter: it is within -128 dB of the plain one in f64, and never over the ceiling" {
+    let taps = true_peak_taps()
+    let state: u64 = 77
+    let now = OutputLimiter.new(.Some(-1.0))
+    let former = FormerLimiter { ceiling: limiter_linear(.Some(-1.0)), goal: limiter_linear(.Some(-1.0)) }
+    let window = ol_window()
+    let a: Vec<f32> = []
+    let b: Vec<f32> = []
+    // The ceiling that is promised for each frame: the higher one while one goes to the other.
+    let promised: Vec<f64> = []
+    let some: Vec<f32> = []
+    let held: f64 = -1.0
+    for wanted in [-1.0, -12.0, -3.0] {
+        let start = b.len() / 2
+        if limiter_linear(.Some(wanted)) != former.goal {
+            former.goal = limiter_linear(.Some(wanted))
+            former.pace = std.f64.pow(former.goal / former.ceiling, 1.0 / OUTPUT_LIMITER_GLIDE.to_f64())
+            former.gliding = OUTPUT_LIMITER_GLIDE
+        }
+        now.set_ceiling(.Some(wanted))
+        for part in 0..12u64 {
+            let level: f64 = match part % 4 { 0 => 2.0, 1 => 0.3, 2 => 1.0, _ => 0.05 }
+            let block: Vec<f32> = []
+            for i in 0..(1_201 + part * 37) * 2 {
+                let x: f64 = if part % 3 == 0 { std.f64.sin(i.to_f64() * 0.7) } else { ol_next(mut state) }
+                block.push((x * level).to_f32())
+            }
+            ol_former(mut former, taps, window, block, mut a)
+            now.process(block, mut some)
+            for v in some { b.push(v) }
+        }
+        for f in start..b.len() / 2 {
+            let db = if f < start + OUTPUT_LIMITER_GLIDE + 200 { std.f64.max(held, wanted) } else { wanted }
+            promised.push(std.f64.pow(10.0, db / 20.0))
+        }
+        held = wanted
+    }
+    assert a.len() == b.len()
+    let turned: u64 = 0
+    for c in 0..2u64 {
+        let x = ol_side(a, c)
+        let y = ol_side(b, c)
+        for i in 0..x.len() {
+            assert std.f64.abs(x[i].to_f64() - y[i].to_f64()) <= OL_APART
+            if i < OUTPUT_LIMITER_DELAY { continue }
+            if y[i].to_bits() != former.past[c][i + 200 - OUTPUT_LIMITER_DELAY].to_bits() { turned += 1 }
+            assert true_peak_simd(taps, y, i) <= promised[i]
+        }
+    }
+    assert turned > 10_000
 }
