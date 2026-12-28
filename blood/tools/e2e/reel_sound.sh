@@ -3,7 +3,7 @@
 # of their own. The same reel is exported with the sound of its angles, with one camera's for all clips, with one clip
 # silenced and with none; the tones are measured in the movies clip by clip, and the pictures must not change. Then 100
 # events become one reel, which is edited and exported.
-# Needs the built freemixd and freemix-cli, ffmpeg with libx264, python3 and network access for mediamtx.
+# Needs the built freemixd and freemix-cli, ffmpeg with libx264, python3 and mediamtx of tools/ci/peers.sh.
 . tools/e2e/lib.sh
 need ffmpeg ffprobe python3 curl
 need_binary freemixd

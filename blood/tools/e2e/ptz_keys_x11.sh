@@ -1,21 +1,11 @@
 #!/bin/sh
 # IN-028, RC-004: system-wide keys of a real X server hold and stop a PTZ camera through freemix-desktop, keymap listen and the
-# real daemon. xdotool presses them; the camera is a model on the network, judged by its motors. Needs root only to install a
-# missing package; what it cannot install ends it with NEEDS and 77, which is no pass.
+# real daemon. xdotool presses them; the camera is a model on the network, judged by its motors. Without
+# one of its packages it ends with NEEDS and 77, which is no pass.
 . tools/e2e/lib.sh
 need_binary freemixd; need_binary freemix-cli; need_binary freemix-desktop
 need python3
-missing=""
-for pair in Xvfb:xvfb xdotool:xdotool xprop:x11-utils setxkbmap:x11-xkb-utils; do command -v "${pair%%:*}" >/dev/null 2>&1 || missing="$missing ${pair#*:}"; done
-if [ -n "$missing" ]; then
-    [ "$(id -u)" = 0 ] || lacks "root, to install$missing; nothing was tested"
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get -o DPkg::Lock::Timeout=180 update -qq >"$FM_WORK/apt.log" 2>&1 || true
-    # Only what is missing: naming the others would also upgrade them.
-    apt-get -o DPkg::Lock::Timeout=180 install -y -qq --no-install-recommends $missing >>"$FM_WORK/apt.log" 2>&1 ||
-        lacks "$missing, which could not be installed ($(tail -n 1 "$FM_WORK/apt.log")); nothing was tested"
-    need Xvfb xdotool xprop setxkbmap
-fi
+for tool in Xvfb xdotool xprop setxkbmap; do command -v $tool >/dev/null 2>&1 || lacks_packages xvfb xdotool x11-utils x11-xkb-utils; done
 echo "VERSIONS xvfb $(dpkg-query -W -f='${Version}' xvfb), xdotool $(dpkg-query -W -f='${Version}' xdotool)"
 unset WAYLAND_DISPLAY
 Xvfb :74 -screen 0 800x600x24 -nolisten tcp >"$FM_WORK/xvfb.log" 2>&1 & X=$!

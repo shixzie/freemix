@@ -3,7 +3,7 @@
 # must be shown once, and the sound must be the file's: whole, as loud, beginning with the pictures, and no other camera's.
 # replay_speed.sh judges the plays from the replay's own store, which is another way through the daemon.
 # RECORDED_HOLD=1 holds the deck for a second: the checks must then fail. RECORDED_SIZE=320x180 tries it on a slow build.
-# Needs the built freemixd and freemix-cli, ffmpeg with libx264, python3 and network access for mediamtx.
+# Needs the built freemixd and freemix-cli, ffmpeg with libx264, python3 and mediamtx of tools/ci/peers.sh.
 . tools/e2e/lib.sh
 need ffmpeg ffprobe python3 curl
 need_binary freemixd

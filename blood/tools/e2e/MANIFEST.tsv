@@ -36,7 +36,7 @@ schedule_restart.sh	freemixd,freemix-cli	-	140	OR-015	schedule	check	-
 schedule_zones.sh	freemixd,freemix-cli	-	30	SW-013,OR-015	schedule	check	-
 #library own_mount.sh
 # stats_daemon.sh, recorder_late.sh and record_movie.sh make one private mount each. Start them as yourself: FM_E2E_SUDO_MOUNT=1 lets them ask `sudo -n` for that and nothing else (own_mount.sh). Without it they judge the rest and end with 77.
-# data_feeds.sh and data_daemon.sh ask under the same FM_E2E_SUDO_MOUNT=1 for private mounts AND a private network, with two addresses and the ports below 1024 of its own.
+# data_feeds.sh and data_daemon.sh ask under the same FM_E2E_SUDO_MOUNT=1 for private mounts AND a private network, with two addresses and the ports below 1024 of its own. Their part with MySQL 8.4 needs an amd64 machine; elsewhere they end with 77.
 stats_daemon.sh	freemixd,freemix-cli	openssl	40	RC-015	statistics	check	-
 capacity_daemon.sh	freemixd,freemix-cli	-	360	RC-015	statistics	check	-
 picture_figures.sh	freemixd,freemix-cli	-	900	RC-015	statistics	check	-
@@ -97,7 +97,7 @@ relay_seal.sh	freemix-capture-node,freemix-relay-probe	openssl	30	IN-012	capture
 relay_pictures.sh	-	-	90	IN-012	capture-node	check	-
 relay_x11.sh	-	xvfb,x11-utils,x11-xserver-utils,openbox,python3-xlib	40	IN-012	capture-node	check	desktop
 x11_capture.sh	freemix-desktop,freemix-screen-probe	xvfb,xterm,x11-utils,x11-xserver-utils,openbox,python3-xlib	60	IN-011	desktop	check	desktop
-x11_output.sh	freemixd,freemix-cli	xvfb,x11-xserver-utils,python3-xlib	900	OR-011	desktop	check	desktop
+x11_output.sh	freemixd,freemix-cli	xvfb,x11-xserver-utils,python3-xlib	900	OR-011	desktop	check	desktop,changes:tmp
 screen_replace.sh	freemixd,freemix-cli,freemix-desktop	xvfb,xterm,x11-utils,openbox,python3-xlib	30	IN-011,IN-026	desktop	check	-
 pipewire_picture.sh	freemix-desktop	dbus,pipewire,pipewire-pulse,wireplumber,pulseaudio-utils,gstreamer1.0	30	IN-011	desktop	check	-
 pipewire_sound.sh	freemix-desktop	dbus,pipewire,pipewire-pulse,wireplumber,pulseaudio-utils	30	AU-011	desktop	check	-
@@ -144,7 +144,7 @@ grade_daemon_linear.sh	freemixd,freemix-cli	python3-pyopencolorio	90	SW-019	colo
 grade_show_bench.sh	-	-	50	SW-019	color	bench	quiet
 hostile_access.sh	freemixd,freemix-cli	-	900	RC-008	hostile	check	-
 hostile_ports.sh	freemixd,freemix-cli	-	390	RC-008	hostile	check	-
-hostile_sources.sh	freemixd,freemix-cli	-	680	IN-015	hostile	check	-
+hostile_sources.sh	freemixd,freemix-cli	-	480	IN-015	hostile	check	-
 plain_places.sh	freemixd	-	900	RC-008	hostile	check	-
 stream_gate_log.sh	freemixd,freemix-cli	-	60	IN-015	hostile	check	-
 hostile_text.sh	freemixd,freemix-cli	-	40	-	hostile	check	-
@@ -187,7 +187,7 @@ ltc_tools.sh	-	peer:ltc-tools	30	-	timecode	survey	-
 ltc_files.sh	freemix-ltc-probe	peer:ltc-tools	40	SW-013	timecode	check	-
 ltc_daemon.sh	freemixd,freemix-cli	peer:ltc-tools	130	OR-015,SW-013	timecode	check	-
 replay_library.sh	freemixd,freemix-cli	peer:mediamtx	260	OR-013	replay	check	quiet
-replay_folders.sh	freemixd,freemix-cli	mediamtx,gcc	600	OR-012,OR-013	replay	check	quiet
+replay_folders.sh	freemixd,freemix-cli	peer:mediamtx,gcc	600	OR-012,OR-013	replay	check	quiet
 replay_roots.sh	freemixd,freemix-cli	-	120	OR-012,OR-013	replay	check	quiet
 replay_disks.sh	freemixd,freemix-cli	e2fsprogs	900	OR-012	replay	check	quiet,kernel
 replay_vmx.sh	freemixd,freemix-cli	-	900	IN-019,OR-016	replay	check	quiet
@@ -260,7 +260,7 @@ replay_edl.sh	freemixd,freemix-cli	peer:mediamtx,peer:otio	900	OR-004,OR-013	rep
 replay_now.sh	freemixd,freemix-cli	peer:mediamtx	900	OR-013	replay	check	quiet
 replay_speed.sh	freemixd,freemix-cli	peer:mediamtx	900	OR-012,OR-013	replay	check	quiet
 replay_marks.sh	freemixd,freemix-cli	peer:mediamtx	900	OR-013	replay	check	quiet
-reel_sound.sh	freemixd,freemix-cli	mediamtx	900	OR-013	replay	check	quiet
+reel_sound.sh	freemixd,freemix-cli	peer:mediamtx	900	OR-013	replay	check	quiet
 replay_size.sh	freemixd,freemix-cli	peer:mediamtx	900	OR-013,OR-016	replay	check	quiet
 replay_stall.sh	freemixd,freemix-cli	gcc,peer:mediamtx	420	OR-013,OR-016	replay	check	quiet
 rtkit_priority.sh	freemix-cli,freemix-desktop	pipewire,rtkit	900	IN-005,AU-003	desktop	check	changes:etc,changes:tmp,changes:user
@@ -290,9 +290,9 @@ talk_posts.sh	freemixd,freemix-cli	-	900	AU-004,AU-008	audio	check	quiet
 guest_clock.sh	freemixd,freemix-cli	-	900	RC-002,AU-004	audio	check	quiet
 uvc_kernel.sh	freemixd,freemix-cli,freemix-adapter-uvc	qemu-system-x86,socat,v4l-utils,peer:guest-kernel	900	IN-002	network-inputs	check	kernel
 ptz_keys.sh	freemixd,freemix-cli	-	900	IN-028,RC-004	surfaces	check	-
-ptz_keys_x11.sh	freemixd,freemix-cli,freemix-desktop	xvfb,xdotool	900	IN-028,RC-004	surfaces	check	desktop
+ptz_keys_x11.sh	freemixd,freemix-cli,freemix-desktop	xvfb,xdotool,x11-utils,x11-xkb-utils	900	IN-028,RC-004	surfaces	check	desktop
 ptz_surface.sh	freemixd,freemix-cli	util-linux	900	IN-028,RC-005	surfaces	check	kernel
-uvc_ptz.sh	freemixd,freemix-cli	gcc,kmod	900	IN-028	network-inputs	check	kernel
+uvc_ptz.sh	freemixd,freemix-cli	gcc,kmod	900	IN-028	network-inputs	check	kernel,changes:module
 vet_samples.sh	freemixd	libreoffice-impress,fonts-noto-core	900	-	hostile	check	-
 vmix_clients.sh	freemixd,freemix-cli	peer:dotnet,peer:node,peer:node-vmix,peer:vmix-pages	900	RC-009	vmix	check	-
 vmix_desks.sh	freemixd,freemix-cli,freemix-browser	chromium,peer:mediamtx	900	IN-028,RC-009	vmix	check	chromium,changes:tmp,changes:user

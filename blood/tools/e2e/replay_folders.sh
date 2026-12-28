@@ -6,7 +6,7 @@
 # which the script shows from the log of these reads. Both cameras must be recorded meanwhile without losing a picture.
 # FOLDERS_SHOW=1920x1080@60 plays `two` at this size and rate without longer reads, on a machine that can draw and record
 # such a show.
-# Needs the built freemixd and freemix-cli, ffmpeg with libx264, python3, cc and network access for mediamtx.
+# Needs the built freemixd and freemix-cli, ffmpeg with libx264, python3, cc and mediamtx of tools/ci/peers.sh.
 . tools/e2e/lib.sh
 need ffmpeg ffprobe python3 curl cc
 need_binary freemixd

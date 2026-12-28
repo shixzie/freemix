@@ -4,6 +4,7 @@
 # Two checks depend on time: the cuts, and the frames of the show while the X server is gone. If one of them fails and the
 # daemon's own counts of late and left-out frames explain all of it, the script goes on and ends with "NO VERDICT" and
 # exit 75, no pass. Any other difference fails.
+# Outside its work folder it changes the socket and the lock of its X server in /tmp, and puts it back at its end.
 . tools/e2e/lib.sh
 command -v Xvfb >/dev/null 2>&1 || lacks "Xvfb"
 command -v xrandr >/dev/null 2>&1 || lacks "xrandr"
