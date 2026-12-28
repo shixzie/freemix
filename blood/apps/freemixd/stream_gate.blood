@@ -256,22 +256,19 @@ priv fn gate_near(ip: std.sys.IpAddr) -> bool {
 priv fn gate_near_v4(a: u8, b: u8) -> bool { a == 0 || a == 127 || (a == 169 && b == 254) }
 
 /// `own` is the input's own server; empty when an http stream asks for another.
-priv struct GateJob { id: u64, host: str, port: u16, own: str }
+/// `who` tells the inputs apart, see `GateLogged`.
+priv struct GateJob { id: u64, host: str, port: u16, own: str, who: str }
 /// `raw` is a socket, or -1 for a refusal and -2 for a server that did not answer.
-/// `at` is its address if that is an IPv4 one.
-priv struct GateDone { id: u64, raw: i32, at: str = "" }
+/// `at` is its address if that is an IPv4 one, `kept` the server that `who` may not have.
+priv struct GateDone { id: u64, raw: i32, at: str = "", who: str = "", kept: Option<str> = .None }
 
-priv fn gate_dial(job: GateJob, hosts: Vec<str>) -> GateDone needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+priv fn gate_dial(job: GateJob, hosts: Vec<str>) -> GateDone needs { std.sys.Net, std.sys.Dns } {
     let bare = if job.host.starts_with("[") { job.host[1..job.host.len() - 1].clone() } else { job.host.clone() }
     let found = std.sys.Dns.resolve(bare) catch { _ => return GateDone { id: job.id, raw: -2 } }
     let addresses: Vec<std.sys.IpAddr> = []
     for text in found { if (try std.sys.IpAddr.parse(text)) is .Ok(ip) { addresses.push(ip) } }
     let open = gate_allows("${job.host}:${job.port}", job.own, hosts, addresses)
-    if open.is_empty() {
-        // The server only: a path may be a key.
-        std.sys.Stdio.eprintln("freemixd: a web stream was kept from ${job.host}:${job.port}, which is not a public server (see --allow-stream-host)")
-        return GateDone { id: job.id, raw: -1 }
-    }
+    if open.is_empty() { return GateDone { id: job.id, raw: -1, who: job.who.clone(), kept: .Some("${job.host}:${job.port}") } }
     for i in 0..std.num.min(open.len(), 4u64) {
         let made: Option<i32> = try {
             let fd = std.sys.Net.connect(std.sys.SocketAddr.from_ip(open[i], job.port), .Some(std.os.Timespec { sec: GATE_DIAL_S, nsec: 0 }))?
@@ -293,7 +290,7 @@ priv fn gate_spelled(ip: std.sys.IpAddr) -> str {
 }
 
 priv fn gate_dialler(jobs: std.sync.Channel<GateJob>, done: std.sync.Channel<GateDone>, hosts: Vec<str>)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+    needs { std.sys.Net, std.sys.Dns } {
     while (try jobs.recv()).ok() is .Some(job) {
         let made = gate_dial(job, hosts)
         let raw = made.raw
@@ -319,6 +316,8 @@ priv struct GatePipe {
     leaving: bool = false
     /// The server it asked for, and whose the input is.
     job: Option<GateJob> = .None
+    /// Whose stream it is, once it has asked.
+    who: str = ""
     /// The begin of a name that was too long, until it stands in the log.
     long: Option<str> = .None
     /// Set when FFmpeg speaks RTSP here.
@@ -386,15 +385,18 @@ priv fn gate_step(mut p: GatePipe, secret: str, now_ms: u64, mut moved: u64) -> 
             let .Some((host, port)) = gate_place(way.own, 0) else { return false }
             // An early refusal answers this very request.
             if !rtsp_up(mut way, mut p.up, mut p.down, secret, "", false) { return false }
-            p.job = .Some(GateJob { id: p.id, host, port, own: way.own.clone() })
+            p.who = way.own.clone()
+            p.job = .Some(GateJob { id: p.id, host, port, own: way.own.clone(), who: way.own.clone() })
             p.rtsp = .Some(move way)
             p.asked = true
             return true
         }
-        match gate_ask(std.text.from_utf8_lossy(p.up.view_of()), secret) {
+        let text = std.text.from_utf8_lossy(p.up.view_of())
+        match gate_ask(text, secret) {
             .More => (),
             .No(status) => gate_answer(mut p, status),
             .Long(name) => {
+                p.who = gate_asker(text, secret)
                 p.long = .Some(name)
                 gate_answer(mut p, 414)
             }
@@ -404,7 +406,8 @@ priv fn gate_step(mut p: GatePipe, secret: str, now_ms: u64, mut moved: u64) -> 
                 p.head = head
                 // FFmpeg waits for the answer before it says more.
                 p.up.clear()
-                p.job = .Some(GateJob { id: p.id, host, port, own })
+                p.who = gate_asker(text, secret)
+                p.job = .Some(GateJob { id: p.id, host, port, own, who: p.who.clone() })
             }
         }
     }
@@ -451,6 +454,7 @@ priv fn gate_pump(gate: StreamGate, jobs: std.sync.Channel<GateJob>, done: std.s
     let pipes: Vec<GatePipe> = []
     // The servers being dialled. A silent one holds up one dialler, not all.
     let busy: Vec<(u64, str)> = []
+    let book = GateBook {}
     let next: u64 = 1
     while !ending.load(.Acquire) {
         let now = std.sys.Clock.now() / 1_000_000
@@ -464,6 +468,7 @@ priv fn gate_pump(gate: StreamGate, jobs: std.sync.Channel<GateJob>, done: std.s
         }
         while done.try_recv().ok() is .Some(got) {
             busy.retain { b => b.0 != got.id }
+            if got.kept is .Some(place) { gate_tell(mut book, got.who, gate_kept(place), now) }
             moved += 1
             let at: Option<u64> = .None
             for i in 0..pipes.len() { if pipes[i].id == got.id { at = .Some(i) } }
@@ -486,9 +491,9 @@ priv fn gate_pump(gate: StreamGate, jobs: std.sync.Channel<GateJob>, done: std.s
         let i: u64 = 0
         while i < pipes.len() {
             let goes_on = gate_step(mut pipes[i], gate.secret, now, mut moved)
-            rtsp_say_notes(mut pipes[i])
+            rtsp_say_notes(mut pipes[i], mut book, now)
             if pipes[i].long.take() is .Some(name) {
-                std.sys.Stdio.eprintln("freemixd: a web stream was not opened: the name of a server in TLS is too long for FFmpeg, which takes 119 letters with the port: ${name}...")
+                gate_tell(mut book, pipes[i].who, "a web stream was not opened: the name of a server in TLS is too long for FFmpeg, which takes 119 letters with the port: ${name}...", now)
             }
             if !goes_on {
                 if pipes.try_remove(i) is .Some(gone) { gate_close(gone.near); gate_close(gone.far) }
@@ -496,7 +501,7 @@ priv fn gate_pump(gate: StreamGate, jobs: std.sync.Channel<GateJob>, done: std.s
             }
             if pipes[i].job is .Some(job) {
                 let place = "${job.host}:${job.port}"
-                if !(busy.any { b => b.1 == place }) && jobs.try_send(GateJob { id: job.id, host: job.host.clone(), port: job.port, own: job.own.clone() }).is_ok() {
+                if !(busy.any { b => b.1 == place }) && jobs.try_send(GateJob { id: job.id, host: job.host.clone(), port: job.port, own: job.own.clone(), who: job.who.clone() }).is_ok() {
                     busy.push((job.id, place))
                     pipes[i].job = .None
                 }

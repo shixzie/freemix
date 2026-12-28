@@ -1,0 +1,55 @@
+namespace freemixd_main
+
+// What the gate says on standard error. A stranger's stream decides how often FFmpeg asks and for what, so without a
+// limit it could fill the log and hide what else stands there.
+
+/// Different lines about one input in `GATE_LOG_MS`. A line that was said is not said again in that time.
+priv const GATE_LOG_LINES: u64 = 20
+priv const GATE_LOG_MS: u64 = 600_000
+/// The input that was heard of first leaves the book when more ask.
+priv const GATE_LOG_INPUTS: u64 = 256
+priv const GATE_LOG_FULL: str = "more lines about the web streams of that input are left out for ten minutes"
+
+/// `who` tells inputs apart. It can hold a part of the gate's password, so it never goes to the log.
+priv struct GateLogged { who: str, since_ms: u64, told: Vec<str> = [] }
+priv struct GateBook { inputs: Vec<GateLogged> = [] }
+
+/// The lines to write for this one: none, itself, or itself and the word that there will be no more.
+priv fn gate_lines(mut book: GateBook, who: str, line: str, now_ms: u64) -> Vec<str> {
+    let at = book.inputs.len()
+    for i in 0..book.inputs.len() { if book.inputs[i].who == who { at = i; break } }
+    if at == book.inputs.len() {
+        if at >= GATE_LOG_INPUTS {
+            let _ = book.inputs.try_remove(0)
+            at -= 1
+        }
+        book.inputs.push(GateLogged { who: who.clone(), since_ms: now_ms })
+    } else if now_ms.saturating_sub(book.inputs[at].since_ms) >= GATE_LOG_MS {
+        book.inputs[at].since_ms = now_ms
+        book.inputs[at].told.clear()
+    }
+    let told = book.inputs[at].told.len()
+    if told >= GATE_LOG_LINES || (book.inputs[at].told.any { t => t == line }) { return [] }
+    book.inputs[at].told.push(line.clone())
+    let out: Vec<str> = [line.clone()]
+    if told + 1 == GATE_LOG_LINES { out.push(GATE_LOG_FULL.clone()) }
+    out
+}
+
+priv fn gate_tell(mut book: GateBook, who: str, line: str, now_ms: u64) needs { std.sys.Stdio } {
+    for one in gate_lines(mut book, who, line, now_ms) { std.sys.Stdio.eprintln("freemixd: ${one}") }
+}
+
+/// The server only: a path may be a key.
+priv fn gate_kept(place: str) -> str { "a web stream was kept from ${place}, which is not a public server (see --allow-stream-host)" }
+
+/// Whose request to the proxy this is: the ticket is the same for every server that one input's stream asks for.
+/// Empty without the password.
+priv fn gate_asker(text: str, secret: str) -> str {
+    let who = ""
+    for line in std.text.split(text, "\r\n") {
+        if line.is_empty() { break }
+        if std.text.ascii_lower_str(line).starts_with("proxy-authorization:") { who = gate_proof(line[20..].clone(), secret) ?? "" }
+    }
+    who
+}

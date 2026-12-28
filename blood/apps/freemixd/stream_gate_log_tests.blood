@@ -1,0 +1,63 @@
+namespace freemixd_main
+
+test "hostile: a stream cannot fill the log, and another input's lines still stand there" {
+    let book = GateBook {}
+    let said: u64 = 0
+    for n in 0..1_000u64 {
+        // Each line twice, as FFmpeg tries again.
+        for _ in 0..2 { said += gate_lines(mut book, "a", "kept from ${n}", 5).len() }
+    }
+    assert said == GATE_LOG_LINES + 1
+    assert gate_lines(mut book, "b", "kept from 1", 5) == ["kept from 1"].to_vec()
+    assert gate_lines(mut book, "b", "kept from 1", 6).is_empty()
+    // The operator hears of it again after ten minutes, and not before.
+    assert gate_lines(mut book, "a", "kept from 1", GATE_LOG_MS + 4).is_empty()
+    assert gate_lines(mut book, "a", "kept from 1", GATE_LOG_MS + 5) == ["kept from 1"].to_vec()
+    // The book itself stays small.
+    for n in 0..1_000u64 { let _ = gate_lines(mut book, "input ${n}", "x", 9) }
+    assert book.inputs.len() == GATE_LOG_INPUTS && book.inputs[GATE_LOG_INPUTS - 1].who == "input 999"
+}
+
+test "hostile: the last line that the log takes about an input says that there are more" {
+    let book = GateBook {}
+    for n in 1..GATE_LOG_LINES { assert gate_lines(mut book, "a", "${n}", 1).len() == 1 }
+    assert gate_lines(mut book, "a", "last", 1) == ["last", GATE_LOG_FULL].to_vec()
+    assert gate_lines(mut book, "a", "one more", 1).is_empty()
+}
+
+test "hostile: requests of one input count together, whatever server they name" {
+    let own = "cam.example:80"
+    let first = gate_asker("GET http://cam.example/a HTTP/1.1\r\n${gate_login(own)}\r\n", GATE_KEY)
+    assert !first.is_empty()
+    assert gate_asker("CONNECT 10.0.0.8:443 HTTP/1.1\r\nHost: x\r\n${gate_login(own)}\r\n", GATE_KEY) == first
+    assert gate_asker("GET http://cam.example/a HTTP/1.1\r\n${gate_login("nas:80")}\r\n", GATE_KEY) != first
+    assert gate_asker("GET http://cam.example/a HTTP/1.1\r\n\r\n${gate_login(own)}", GATE_KEY).is_empty()
+}
+
+test "hostile: a playlist that names a thousand servers leaves twenty lines, over real connections" {
+    provide { std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+        rg_names()
+        let book = GateBook {}
+        for port in 1..31u64 {
+            let line = rg_line([])?
+            std.mem.swap(mut book, mut line.book)
+            rg_send(line.client, "GET http://10.0.0.8:${port}/a.ts HTTP/1.1\r\n${gate_login("cam.example:80")}\r\n")?
+            let on = true
+            for _ in 0..20_000 { if on { on = rg_turn(mut line) } }
+            assert !on
+            std.mem.swap(mut book, mut line.book)
+            rg_end(line)
+        }
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        let kept: u64 = 0
+        let full: u64 = 0
+        for one in std.text.split(text, "\n") {
+            if one.contains("a web stream was kept from 10.0.0.8:") { kept += 1 }
+            if one.contains(GATE_LOG_FULL) { full += 1 }
+        }
+        assert kept == GATE_LOG_LINES && full == 1
+        // No part of the password.
+        let start = GATE_KEY[..8].clone()
+        assert !text.contains(start)
+    }
+}

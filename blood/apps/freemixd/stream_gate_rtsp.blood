@@ -315,10 +315,10 @@ priv fn rtsp_refuse(mut p: GatePipe, status: u16) {
 }
 
 /// Standard error gets a line for what the operator can do something about.
-priv fn rtsp_say_notes(mut p: GatePipe) needs { std.sys.Stdio } {
+priv fn rtsp_say_notes(mut p: GatePipe, mut book: GateBook, now_ms: u64) needs { std.sys.Stdio } {
     let .Some(way) = p.rtsp.take() else { return }
     let w = way
-    for note in w.notes { std.sys.Stdio.eprintln("freemixd: ${w.place}: ${note}") }
+    for note in w.notes { gate_tell(mut book, p.who, "${w.place}: ${note}", now_ms) }
     w.notes.clear()
     p.rtsp = .Some(move w)
 }
@@ -632,7 +632,7 @@ priv fn rtsp_step(mut p: GatePipe, mut w: RtspWay, secret: str, now_ms: u64, mut
                     p.far = -1
                     p.open = false
                     p.far_ended = false
-                    p.job = .Some(GateJob { id: p.id, host, port, own: w.own.clone() })
+                    p.job = .Some(GateJob { id: p.id, host, port, own: w.own.clone(), who: w.own.clone() })
                 }
             }
         }
