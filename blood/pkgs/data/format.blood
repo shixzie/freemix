@@ -366,6 +366,13 @@ pub fn UtcOffset.from_hours_minutes(hours: i32, minutes: u32) -> UtcOffset fails
     UtcOffset { minutes: total.to_i32() }
 }
 
+/// `Z`, `+02`, `+0200` or `+02:00`, as a time in ISO 8601 has it.
+pub fn UtcOffset.from_text(text: str) -> Option<UtcOffset> {
+    if text != "Z" && !text.starts_with("+") && !text.starts_with("-") { return .None }
+    let midnight = parse_iso8601("1970-01-02T00:00${text}", .None) catch { _ => return .None }
+    .Some(UtcOffset { minutes: ((86_400 - midnight.seconds) / 60).to_i32() })
+}
+
 pub fn UtcOffset.text(offset: UtcOffset) -> str {
     let sign = if offset.minutes < 0i32 { "-" } else { "+" }
     let abs_minutes: u64 = if offset.minutes < 0i32 {

@@ -7,6 +7,8 @@ namespace freemix.data
 pub const TITLE_RULE_MAX_AFFIX_BYTES: u64 = 64
 pub const TITLE_RULE_MAX_FACTOR: i64 = 1_000_000
 pub const TITLE_RULE_MAX_OFFSET: i64 = 1_000_000_000_000
+/// With these many, a scaled number still fits 64 bits on its way.
+pub const TITLE_RULE_MAX_DECIMALS: u32 = 6
 
 /// Changes ASCII letters only: `á` and `ß` stay as they are.
 @derive(Copy, Eq, Show)
@@ -31,7 +33,7 @@ pub fn NumberRounding.from_token(token: str) -> Option<NumberRounding> {
 }
 
 /// `value * multiply / divide + offset`, worked out exactly and rounded once at
-/// the end. The answer is always a whole number.
+/// the end: to a whole number, or to the decimals of the rule's `format`.
 @derive(Copy, Eq, Show)
 pub struct TitleNumberScale {
     pub multiply: i64 = 1
@@ -42,15 +44,22 @@ pub struct TitleNumberScale {
 }
 
 /// Applied after the binding's transforms, in this order: `trim`,
-/// `blank_is_missing`, `number`, `case`, then `prefix` and `suffix`. The
-/// binding's fallback replaces a missing value as written, with no step applied.
-/// A value that is present but wrong is reported and never replaced.
+/// `blank_is_missing`, `number` and `format`, or `date`, then `case`, `prefix`
+/// and `suffix`. The binding's fallback replaces a missing value as written,
+/// with no step applied. A value that is present but wrong is reported and never
+/// replaced, except under `format` and `date`: there the fallback is written and
+/// the fault is reported beside it.
 @derive(Eq, Show)
 pub struct TitleFieldRule {
     pub trim: bool = false
     /// Treats a cell with nothing but spaces as missing.
     pub blank_is_missing: bool = false
     pub number: Option<TitleNumberScale> = .None
+    /// Writes the number with decimals and separators. Without `number`, the
+    /// format's own rounding counts; with it, only that of `number`.
+    pub format: Option<NumberFormat> = .None
+    /// Writes a date or time by a pattern.
+    pub date: Option<DateTimeFormat> = .None
     pub case: TitleTextCase = .Keep
     pub prefix: str = ""
     pub suffix: str = ""
@@ -59,7 +68,7 @@ pub struct TitleFieldRule {
 /// Why a rule is refused when it is set up.
 @derive(Copy, Eq, Show)
 pub enum TitleRuleProblem {
-    /// Text steps need a text field, and `number` a text or number field.
+    /// `number` needs a text or number field, and every other step a text field.
     WrongKind
     /// `case` would do nothing to a scaled number.
     CaseOfNumber
@@ -67,22 +76,26 @@ pub enum TitleRuleProblem {
     Divide
     Offset
     Affix
+    Format
+    Date
 }
 
 pub fn TitleRuleProblem.message(p: TitleRuleProblem) -> str {
     match p {
         .WrongKind => "a rule step does not fit the field's kind"
-        .CaseOfNumber => "a scaled number has no letters to change"
+        .CaseOfNumber => "a number has no letters to change"
         .Multiply => "multiply must be from -${TITLE_RULE_MAX_FACTOR} to ${TITLE_RULE_MAX_FACTOR}, and not 0"
         .Divide => "divide must be from 1 to ${TITLE_RULE_MAX_FACTOR}"
         .Offset => "offset must be from -${TITLE_RULE_MAX_OFFSET} to ${TITLE_RULE_MAX_OFFSET}"
         .Affix => "a prefix or suffix is longer than ${TITLE_RULE_MAX_AFFIX_BYTES} bytes or has a control character"
+        .Format => "decimals must be from 0 to ${TITLE_RULE_MAX_DECIMALS}, and the separators two different characters that no number has"
+        .Date => "a date needs a pattern with at least one % directive, and neither number nor format beside it"
     }
 }
 
 /// Why a rule could not be applied to a cell. It never holds the value.
 @derive(Copy, Eq, Show)
-pub enum TitleRuleError { NotText, NotNumber, Fraction, OutOfRange }
+pub enum TitleRuleError { NotText, NotNumber, Fraction, OutOfRange, NotDate }
 
 /// A fixed code for status pages.
 pub fn TitleRuleError.code(e: TitleRuleError) -> str {
@@ -91,6 +104,18 @@ pub fn TitleRuleError.code(e: TitleRuleError) -> str {
         .NotNumber => "rule_not_number"
         .Fraction => "rule_fraction"
         .OutOfRange => "rule_out_of_range"
+        .NotDate => "rule_not_date"
+    }
+}
+
+/// The code when the fallback was written instead. The title is not blocked.
+pub fn TitleRuleError.replaced_code(e: TitleRuleError) -> str {
+    match e {
+        .NotText => "fallback_not_text"
+        .NotNumber => "fallback_not_number"
+        .Fraction => "fallback_fraction"
+        .OutOfRange => "fallback_out_of_range"
+        .NotDate => "fallback_not_date"
     }
 }
 
@@ -100,17 +125,30 @@ pub fn TitleRuleError.message(e: TitleRuleError) -> str {
         .NotNumber => "the value is not a number"
         .Fraction => "the scaled number has a fraction and rounding is off"
         .OutOfRange => "the scaled number is out of range"
+        .NotDate => "the value is not a date in the form that the rule reads"
     }
 }
 
 priv fn rule_affix_bad(text: str) -> bool { text.len() > TITLE_RULE_MAX_AFFIX_BYTES || text_has_control(text) }
 
+/// Whether a wrong value gives the fallback.
+fn TitleFieldRule.writes_text(rule: TitleFieldRule) -> bool { rule.format.is_some() || rule.date.is_some() }
+
 /// Checks a rule against the kind of its field. [[TitleMapper.new]] does this
 /// too; call it to report a problem earlier.
 pub fn TitleFieldRule.validate(rule: TitleFieldRule, kind: TitleFieldKind) fails { TitleRuleProblem } {
-    let words = rule.trim || rule.blank_is_missing || rule.case != .Keep || rule.prefix.len() > 0 || rule.suffix.len() > 0
+    let words = rule.trim || rule.blank_is_missing || rule.case != .Keep || rule.prefix.len() > 0 || rule.suffix.len() > 0 || rule.writes_text()
     if words && kind != .Text { fail TitleRuleProblem.WrongKind }
     if rule_affix_bad(rule.prefix) || rule_affix_bad(rule.suffix) { fail TitleRuleProblem.Affix }
+    if rule.format is .Some(format) {
+        if rule.case != .Keep { fail TitleRuleProblem.CaseOfNumber }
+        if format.decimals > TITLE_RULE_MAX_DECIMALS || (try format.validate()).is_err() { fail TitleRuleProblem.Format }
+    }
+    if rule.date is .Some(date) {
+        // `DD.MM.YYYY` has no directive and would go on air as it stands.
+        let moves = date.pattern.tokens.any { t => t is .Directive(_) }
+        if !moves || text_has_control(date.pattern.source) || rule.number.is_some() || rule.format.is_some() { fail TitleRuleProblem.Date }
+    }
     let .Some(scale) = rule.number else { return }
     if kind != .Text && kind != .Number { fail TitleRuleProblem.WrongKind }
     if rule.case != .Keep { fail TitleRuleProblem.CaseOfNumber }
@@ -127,7 +165,8 @@ priv fn rule_magnitude(value: i64) -> u64 {
 priv enum RuleHalf { Zero, Below, Half, Above }
 
 /// `value * multiply / divide` without its sign: the whole part, and where the
-/// rest lies against one half. Needs `multiply` and `divide` within their limit.
+/// rest lies against one half. `divide` is within its limit, and `multiply` at
+/// most its limit times 10^6 for the decimals.
 priv fn rule_ratio(value: DataDecimal, multiply: u64, divide: u64) -> (u64, RuleHalf) fails { TitleRuleError } {
     let size = rule_magnitude(value.coefficient)
     let unit = pow10_u64(value.scale)
@@ -137,14 +176,14 @@ priv fn rule_ratio(value: DataDecimal, multiply: u64, divide: u64) -> (u64, Rule
     // whole units out. `part` stays below 10^18.
     let units: u64 = 0
     let part: u64 = 0
-    for step in 0..20 {
+    for step in 0..40 {
         units *= 2
         part *= 2
         if part >= unit {
             part -= unit
             units += 1
         }
-        if ((multiply >> (19 - step)) & 1) == 1 {
+        if ((multiply >> (39 - step)) & 1) == 1 {
             part += low
             if part >= unit {
                 part -= unit
@@ -152,7 +191,7 @@ priv fn rule_ratio(value: DataDecimal, multiply: u64, divide: u64) -> (u64, Rule
             }
         }
     }
-    // Both terms are at most 10^12.
+    // The first term is below 10^18, the second below 10^12.
     let rest = (high % divide) * multiply + units
     let whole = try {
         std.u64.checked_add(std.u64.checked_mul(high / divide, multiply)?, rest / divide)?
@@ -166,16 +205,18 @@ priv fn rule_ratio(value: DataDecimal, multiply: u64, divide: u64) -> (u64, Rule
     (whole, half)
 }
 
-/// The rule must have passed [[TitleFieldRule.validate]].
-priv fn scale_title_number(value: DataDecimal, scale: TitleNumberScale) -> i64 fails { TitleRuleError } {
-    let (whole, half) = rule_ratio(value, rule_magnitude(scale.multiply), scale.divide.to_u64())?
+/// The rule must have passed [[TitleFieldRule.validate]]. The answer counts
+/// units of the last of `places` decimals.
+priv fn scale_title_number(value: DataDecimal, scale: TitleNumberScale, places: u32 = 0) -> i64 fails { TitleRuleError } {
+    let units = pow10_u64(places)
+    let (whole, half) = rule_ratio(value, rule_magnitude(scale.multiply) * units, scale.divide.to_u64())?
     let negative = (value.coefficient < 0) != (scale.multiply < 0)
     // Write it as a whole number plus a fraction from 0 up to 1, so that the
     // offset is added before anything is rounded.
     let below = negative && half != .Zero
     let sum = try {
         let floor = signed_from_magnitude(if below { std.u64.checked_add(whole, 1)? } else { whole }, negative)?
-        std.i64.checked_add(floor, scale.offset)?
+        std.i64.checked_add(floor, scale.offset * units.to_i64())?
     } catch { _ => fail TitleRuleError.OutOfRange }
     if half == .Zero { return sum }
     let up = match scale.rounding {
@@ -197,8 +238,17 @@ priv fn rule_decimal(value: DataValue) -> DataDecimal fails { TitleRuleError } {
         .Integer(i) => DataDecimal.from_integer(i)
         .Decimal(d) => d
         .String(text) => title_text_decimal(text) catch { _ => fail TitleRuleError.NotNumber }
+        // Databases have columns of this type.
+        .Float(_) => numeric_value(value) catch { _ => fail TitleRuleError.NotNumber }
         _ => fail TitleRuleError.NotNumber
     }
+}
+
+priv fn rule_number_text(value: DataDecimal, scale: Option<TitleNumberScale>, format: NumberFormat) -> str fails { TitleRuleError } {
+    let shown = value
+    // Rounded here, once, so that the format has nothing left to round.
+    if scale is .Some(s) { shown = DataDecimal { coefficient: scale_title_number(value, s, format.decimals)?, scale: format.decimals } }
+    format.format_decimal(shown) catch { _ => fail TitleRuleError.OutOfRange }
 }
 
 /// `None` means the value is missing. `value` is not null.
@@ -208,7 +258,13 @@ priv fn apply_title_rule(rule: TitleFieldRule, value: DataValue) -> Option<DataV
         if rule.blank_is_missing && std.text.trim(text).len() == 0 { return .None }
         if rule.trim { current = .String(std.text.trim(text)) }
     }
-    if rule.number is .Some(scale) { current = .Integer(scale_title_number(rule_decimal(current)?, scale)?) }
+    if rule.date is .Some(date) {
+        let written = date.format_value(current) catch { _ => fail TitleRuleError.NotDate }
+        current = .String(written)
+    } else if rule.format is .Some(format) {
+        let written = rule_number_text(rule_decimal(current)?, rule.number, format)?
+        current = .String(written)
+    } else if rule.number is .Some(scale) { current = .Integer(scale_title_number(rule_decimal(current)?, scale)?) }
     if rule.case == .Keep && rule.prefix.len() == 0 && rule.suffix.len() == 0 { return .Some(current) }
     let .Some(text) = DataValue.scalar_text(current) else { fail TitleRuleError.NotText }
     let cased = match rule.case {

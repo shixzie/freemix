@@ -16497,9 +16497,17 @@ msgctxt "studio.60506c1b7606"
 msgid "the number is out of range"
 msgstr "العدد خارج النطاق"
 
+msgctxt "studio.e3d09cf5c10c"
+msgid "the value is not a date in the expected form"
+msgstr "القيمة ليست تاريخًا بالصيغة المتوقعة"
+
 msgctxt "studio.b40746369230"
 msgid "the value cannot be used ({status})"
 msgstr "يتعذّر استخدام القيمة ({status})"
+
+msgctxt "studio.0aae343747b4"
+msgid "{name}: “{text}” instead, {why}"
+msgstr "{name}: “{text}” بدلًا منها، {why}"
 
 msgctxt "studio.ba8a2ccdeacb"
 msgid "{name}: PROBLEM, {why}"

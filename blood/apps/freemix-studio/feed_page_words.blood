@@ -252,15 +252,21 @@ priv fn feed_page_field(f: freemix.protocol.FeedDeskValue) -> freemix.ui.GuideTe
     let name = if f.name.is_empty() { "${f.field}" } else { feed_page_plain(f.name) }
     if f.status != "mapped" {
         let why = match f.status {
-            "missing" => freemix.ui.guide_text("the source has no value for it", "la fuente no tiene un valor"),
+            "missing" | "fallback" => freemix.ui.guide_text("the source has no value for it", "la fuente no tiene un valor"),
             "coercion" => freemix.ui.guide_text("the value has the wrong type", "el valor es de otro tipo"),
             "path" => freemix.ui.guide_text("its column is not in the source", "su columna no está en la fuente"),
             "transform" => freemix.ui.guide_text("its conversion failed", "falló su conversión"),
-            "rule_not_text" => freemix.ui.guide_text("the value cannot be shown as text", "el valor no se puede mostrar como texto"),
-            "rule_not_number" => freemix.ui.guide_text("the value is not a number", "el valor no es un número"),
-            "rule_fraction" => freemix.ui.guide_text("the number has decimals that are not allowed", "el número tiene decimales no permitidos"),
-            "rule_out_of_range" => freemix.ui.guide_text("the number is out of range", "el número está fuera de rango"),
+            "rule_not_text" | "fallback_not_text" => freemix.ui.guide_text("the value cannot be shown as text", "el valor no se puede mostrar como texto"),
+            "rule_not_number" | "fallback_not_number" => freemix.ui.guide_text("the value is not a number", "el valor no es un número"),
+            "rule_fraction" | "fallback_fraction" => freemix.ui.guide_text("the number has decimals that are not allowed", "el número tiene decimales no permitidos"),
+            "rule_out_of_range" | "fallback_out_of_range" => freemix.ui.guide_text("the number is out of range", "el número está fuera de rango"),
+            "rule_not_date" | "fallback_not_date" => freemix.ui.guide_text("the value is not a date in the expected form", "el valor no es una fecha en la forma esperada"),
             _ => freemix.ui.guide_text("the value cannot be used (${f.status})", "el valor no sirve (${f.status})"),
+        }
+        // The title gets the fallback of the launch file.
+        if f.status.starts_with("fallback") && f.value is .Some(instead) {
+            let text = feed_page_plain(instead)
+            return freemix.ui.guide_text("${name}: “${text}” instead, ${why.en}", "${name}: “${text}” en su lugar, ${why.es}")
         }
         return freemix.ui.guide_text("${name}: PROBLEM, ${why.en}", "${name}: PROBLEMA, ${why.es}")
     }

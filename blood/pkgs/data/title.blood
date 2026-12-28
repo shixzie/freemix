@@ -349,6 +349,8 @@ pub enum TitleFieldStatus {
     Transform(TransformError)
     Coercion(CoercionError)
     Rule(TitleRuleError)
+    /// The value is wrong, so the fallback was taken.
+    Replaced(TitleRuleError)
 }
 
 pub fn TitleFieldStatus.is_error(s: TitleFieldStatus) -> bool {
@@ -369,6 +371,7 @@ pub fn TitleFieldStatus.message(s: TitleFieldStatus) -> str {
         .Transform(e) => TransformError.message(e)
         .Coercion(e) => CoercionError.message(e)
         .Rule(e) => e.message()
+        .Replaced(e) => "fallback: ${e.message()}"
     }
 }
 
@@ -557,6 +560,9 @@ pub fn TitleMapper.map_row(mapper: TitleMapper, row: DataValue) -> TitleMappingR
                         }
                         .None => if binding.required { TitleFieldStatus.Missing } else { TitleFieldStatus.Omitted }
                     }
+                } else if status is .Rule(error) && binding.rule is .Some(rule) && rule.writes_text() && binding.fallback is .Some(fallback) {
+                    values.insert(binding.field.clone(), fallback.clone())
+                    TitleFieldStatus.Replaced(error)
                 } else {
                     status
                 }
