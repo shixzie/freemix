@@ -17,14 +17,14 @@ import array, collections, functools, json, math, operator, statistics, subproce
 sys.path.insert(0, "tools/e2e")
 import stream_lab as lab
 from schedule_media import H, W, picture
-from switcher_kit import WORK, Daemon, NoVerdict, check, code, luma, must, new_show, note, png, run
+from switcher_kit import WORK, Daemon, check, code, judged, luma, must, new_show, note, png, run
 
-FPS, LENGTH, LONG = 15, 3000, 6                 # an overlay's transition takes LONG show frames
+FPS, LENGTH, LONG = 15, 3000, 7                 # an overlay's transition takes LONG show frames
 # input: (mark, tone in Hz). 4 is the movie in overlay channel 8, 5 the second input that Program cuts to.
 MOVIES = {1: (8, 400), 2: (14, 700), 3: (20, 1100), 4: (32, 1700), 5: (26, 2600)}
 GREY = {mark: 64 + 3 * mark for mark, _ in MOVIES.values()}
 CHANNELS = range(1, 9)
-EFFECT = {1: "cut", 2: "fade", 3: "vertical_wipe", 4: "slide", 5: "zoom", 6: "wipe", 7: "fade", 8: "merge"}
+EFFECT = {1: "cut", 2: "fade", 3: "merge", 4: "slide", 5: "zoom", 6: "wipe", 7: "fade", 8: "vertical_wipe"}
 FIRST = {n: 20 + n for n in range(1, 7)} | {7: 11, 8: 4}
 QUEUED = {n: 30 + n for n in range(1, 7)} | {7: 12, 8: 38}
 MIX_KEYS = {1: 41, 2: 42}                       # what mix 2 has on its own channels 1 and 2; its output carries 1 and 3
@@ -204,7 +204,8 @@ def spots(box, inset, across, down):
     return [(x, y) for y in range(top + inset, bottom - inset, down) for x in range(left + inset, right - inset, across)]
 
 
-SPOTS = {n: spots(place(n), 5, 8, 5) for n in range(1, 7)} | {7: spots((118, 160, 176, 163), 0, 6, 1), 8: spots((264, 130, 310, 166), 0, 6, 5)}   # not on the movie's digits
+# Close enough together that no other kind or length passes for the one that a channel is set to: the self-test tries them all.
+SPOTS = {n: spots(place(n), 5, 6, 8) for n in range(1, 7)} | {7: spots((118, 160, 176, 163), 0, 6, 1), 8: spots((264, 130, 310, 166), 0, 14, 1)}   # not on the movie's digits
 WANT = {n: {"a": coded(shade(FIRST[n])), "q": coded(shade(QUEUED[n]))} for n in range(1, 7)} | {7: {"a": 40, "q": 40}, 8: {"a": coded(GREY[32]), "q": coded(shade(38))}}
 
 # One recorded picture: the input below and its picture's number, one letter a channel, and the brightness at the spots of each
@@ -289,26 +290,34 @@ def fits(shot, n, letter, kind, step, long, enters):
         k = (step if enters else long - step) / long
         return kind == "fade" and k * k - 0.05 <= shown <= k + 0.04
     pairs = [(h, u + (card - u) * s) for h, u, s in zip(have, under, shares(kind, n, step, long, enters)) if s is not None]
-    return sum(abs(h - w) < 6 for h, w in pairs) >= 0.97 * len(pairs)
+    # A step on which no spot can be judged would let everything pass.
+    return len(pairs) >= 4 and sum(abs(h - w) < 6 for h, w in pairs) >= 0.97 * len(pairs)
 
 
 def fresh(shots):
-    """[(place in the file, shot)] without the pictures that repeat the one before, and what is wrong with the numbers: a movie
-    goes on by one picture a tick, and what stands on it does not change while it waits."""
-    out, wrong = [], []
+    """[(place in the file, shot, tick)] without the pictures that repeat the one before, what is wrong with the numbers, and how
+    many pictures are missing or twice, with where. A movie goes on by one picture a tick, so its numbers are the clock: a jump is
+    of ticks that are not in the file. If the movie waits and what stands on it goes on, a tick has passed all the same."""
+    out, wrong, off, where, tick = [], [], 0, [], 0
     for i, shot in enumerate(shots):
         if shot.mark is None:
             wrong.append("picture %d shows no input" % i)
             continue
         old = out[-1][1] if out else None
         if old and shot[:2] == old[:2]:
-            if shot.letters != old.letters:
-                wrong.append("picture %d repeats number %d of input mark %d, but with %s, not %s" % (i, shot.number, shot.mark, shot.letters, old.letters))
-            continue
-        if old and shot.mark == old.mark and shot.number != old.number + 1:
-            wrong.append("picture %d jumps from number %d to %d of input mark %d" % (i, old.number, shot.number, shot.mark))
-        out.append((i, shot))
-    return out, wrong
+            if shot.letters == old.letters and all(abs(a - b) < 6 for n in shot.have if n != 7 for a, b in zip(shot.have[n], old.have[n])):
+                continue
+            off += 1
+            where.append("picture %d repeats number %d of input mark %d, but with %s after %s" % (i, shot.number, shot.mark, shot.letters, old.letters))
+        by = shot.number - old.number if old and shot.mark == old.mark else 1
+        if by < 0:
+            wrong.append("picture %d goes back from number %d to %d of input mark %d" % (i, old.number, shot.number, shot.mark))
+        elif by > 1:
+            off += by - 1
+            where.append("picture %d jumps from number %d to %d of input mark %d" % (i, old.number, shot.number, shot.mark))
+        tick += max(1, by)
+        out.append((i, shot, tick))
+    return out, wrong, off, where
 
 
 def named(run, n, letter, enters):
@@ -316,18 +325,19 @@ def named(run, n, letter, enters):
     for kind in sorted({k for k in EFFECT.values() if k != "cut"}):
         for long in range(2, 41):
             for first in range(1, 4):
-                if len(run) >= long - 1 and all(fits(s, n, letter, kind, k, long, enters) for k, (_, s) in enumerate(run[first - 1:first + long - 2], 1)):
+                if len(run) >= long - 1 and all(fits(s, n, letter, kind, k, long, enters) for k, (_, s, _) in enumerate(run[first - 1:first + long - 2], 1)):
                     return "it is a %s of %d" % (kind, long)
     return "it is none of the kinds in use"
 
 
-def walk(name, plan, shots):
+def walk(name, plan, shots, explain=named):
     """Holds every picture of an output to its plan, the first and the last included: a state stands still, and between two of them
     stand exactly the pictures of the one transition that was ordered, each at its step. What is wrong, the transitions that were
-    held to their kind and length, and {place in the file: channel that moves there}."""
-    seen, wrong = fresh(shots)
+    held to their kind and length, {place in the file: channel that moves there}, and what `fresh` says is missing or twice. Such a
+    picture is no excuse for the others: each still has to be the one of its tick."""
+    seen, wrong, off, where = fresh(shots)
     if not seen or (seen[0][1].mark, seen[0][1].letters) != plan[0][1:3]:
-        return wrong + ["%s does not begin with %s: %s" % (name, plan[0][1:3], seen and seen[0][1][:3])], [], {}
+        return wrong + ["%s does not begin with %s: %s" % (name, plan[0][1:3], seen and seen[0][1][:3])], [], {}, off, where
     rest = lambda row, i: i < len(seen) and (seen[i][1].mark, seen[i][1].letters) == row[1:3]
     at, played, moving = 0, [], {}
     for old, new in zip(plan, plan[1:]):
@@ -341,25 +351,28 @@ def walk(name, plan, shots):
             # The first steps of a wipe may look as before and its last as after. So the step 0 is looked for.
             letter, enters = (new[2][n - 1], True) if new[2][n - 1] != "-" else (old[2][n - 1], False)
             alone = lambda s: s.mark == new[1] and still(s.letters) == still(new[2])
-            start = next((z for z in range(at - 1, max(at - 1 - LONG, -1), -1) if rest(new, z + LONG) and all(
-                alone(s) and fits(s, n, letter, EFFECT[n], k, LONG, enters) for k, (_, s) in enumerate(seen[z + 1:z + LONG], 1))), None)
-            if start is None:
+            for zero in range(seen[at][2] - 1, seen[at - 1][2] - LONG, -1):
+                steps = [i for i in range(max(0, at - LONG), min(len(seen), at + LONG)) if zero < seen[i][2] < zero + LONG]
+                end = steps[-1] + 1 if steps else at
+                if rest(new, end) and all(alone(seen[i][1]) and fits(seen[i][1], n, letter, EFFECT[n], seen[i][2] - zero, LONG, enters) for i in steps) and 2 * len(steps) >= LONG:
+                    break
+            else:
                 way = seen[at:next((i for i in range(at, len(seen)) if rest(new, i)), at + 2 * LONG)]
-                odd = next(("; %s is another channel's or input's" % (s[:3],) for _, s in way if not alone(s)), "")
+                odd = next(("; %s is another channel's or input's" % (s[:3],) for _, s, _ in way if not alone(s)), "")
                 wrong.append("%s at `%s`, picture %d: not a %s of %d pictures, %s%s: %s" % (name, new[0], seen[at][0], EFFECT[n], LONG,
-                    "%d pictures lie between the two states" % len(way), odd or "; " + named(seen[at - 1:at + 60], n, letter, enters), " ".join(s.letters for _, s in way[:14])))
+                    "%d pictures lie between the two states" % len(way), odd or "; " + explain(seen[at - 1:at + 60], n, letter, enters), " ".join(s.letters for _, s, _ in way[:14])))
                 break
-            moving |= {seen[i][0]: n for i in range(start + 1, start + LONG)}
+            moving |= {seen[i][0]: n for i in steps}
             played.append(new[0])
-            at = start + LONG
+            at = end
         elif not rest(new, at):
             wrong.append("%s at `%s`, picture %d: %s follows %s, not %s" % (name, new[0], seen[at][0], seen[at][1][:3], old[1:3], new[1:3]))
             break
     else:
-        odd = next((s for i, (_, s) in enumerate(seen) if i >= at and not rest(plan[-1], i)), None)
+        odd = next((s for i, (_, s, _) in enumerate(seen) if i >= at and not rest(plan[-1], i)), None)
         if odd:
             wrong.append("%s shows %s after the last order" % (name, odd[:3]))
-    return wrong, played, moving
+    return wrong, played, moving, off, where
 
 
 TICK = 48000 // FPS                             # samples
@@ -420,11 +433,16 @@ def judge_grid(cells, straight, moving, rates):
     """Holds each picture of the grid to the recordings of outputs 1 to 3 on the same tick. `cells` has four shots a picture,
     `straight` the shots of the outputs and `moving` what walk says of them. A new picture shows the tick it is made for; a repeat
     is allowed only where the daemon said that it draws a grid less often. (what is wrong, pictures that differ, the tick of
-    recorder 1 on which the grid's first picture lies)"""
-    where = {n: {} for n in straight}
+    recorder 1 on which the grid's first picture lies, how many pictures are twice or missing in one of the files beside those that
+    `walk` found, and where)"""
+    off, odds = 0, []
+    where, gaps = {n: {} for n in straight}, {n: set() for n in straight}
     for n, shots in straight.items():
         for i, shot in enumerate(shots):
             where[n].setdefault(shot[:2], i)
+        for a, b in zip(shots, shots[1:]):
+            if a[0] == b[0] and a[0] is not None:
+                gaps[n] |= {(a[0], k) for k in range(a[1] + 1, b[1])}
     wrong, news, last = [], [], None
     for i, four in enumerate(cells):
         key = tuple(shot[:3] for shot in four)
@@ -432,18 +450,27 @@ def judge_grid(cells, straight, moving, rates):
             continue
         last = key
         at = [where[n].get(shot[:2]) for n, shot in zip((1, 1, 2, 3), four)]
+        if None in at and all(k is not None or shot[:2] in gaps[n] for k, n, shot in zip(at, (1, 1, 2, 3), four)):
+            continue                            # the recording lacks just that picture, which `walk` counts
         if None in at:
             wrong.append("grid picture %d has a cell that is in no recording: %s" % (i, key))
         else:
             news.append((i, at))
     if not news:
-        return wrong or ["the grid has no picture"], [], 0
+        return wrong or ["the grid has no picture"], [], 0, 0, []
     usual = lambda values: collections.Counter(values).most_common(1)[0][0]
-    shift, apart = usual(at[1] - i for i, at in news), [usual(at[k] - at[1] for _, at in news) for k in (2, 3)]
+    shift = usual(at[1] - i for i, at in news)
+    # The files run side by side. A picture that is missing in one of them moves it against the others from there on.
+    now = [usual(at[1] - i for i, at in news[:20])] + [usual(at[k] - at[1] for _, at in news[:20]) for k in (2, 3)]
     for i, at in news:
-        if at[0] != at[1] or at[1] - i != shift or [at[2] - at[1], at[3] - at[1]] != apart:
-            wrong.append("grid picture %d is not of its own tick: its cells are pictures %s of the recordings, not %s" % (i, at, [i + shift, i + shift, i + shift + apart[0], i + shift + apart[1]]))
+        if at[0] != at[1]:
+            wrong.append("grid picture %d: output 1 is picture %d of its recording, but Program beside it is picture %d" % (i, at[0], at[1]))
             continue
+        this = [at[1] - i, at[2] - at[1], at[3] - at[1]]
+        if this != now:
+            off += max(abs(a - b) for a, b in zip(this, now))
+            odds.append("grid picture %d is not of its own tick: grid, output 2 and output 3 lie %s pictures from output 1, before that %s" % (i, this, now))
+            now = this
         for k, n in ((0, 1), (2, 2)):
             # At half size the two titles look the same.
             want, have = straight[n][at[k]].letters, cells[i][k].letters
@@ -456,7 +483,7 @@ def judge_grid(cells, straight, moving, rates):
                 wrong.append("grid picture %d, %s: %s" % (i, CELLS[k], cells[i][k].letters))
     # The daemon draws a grid on each tick, or on each second, fourth or eighth that divides evenly. Which of them that are is
     # not said, so the one of eight is taken that fits best. What the status said twice held in between.
-    made, repeats = {i + shift for i, _ in news}, {i for i, (a, b) in enumerate(zip(straight[1][1:], straight[1]), 1) if a[:2] == b[:2]}
+    made, repeats = {at[1] for _, at in news}, {i for i, (a, b) in enumerate(zip(straight[1][1:], straight[1]), 1) if a[:2] == b[:2]}
     due = set()
     rates = sorted(rates)
     ends = range(shift + 1, shift + len(cells) - 1)
@@ -466,13 +493,15 @@ def judge_grid(cells, straight, moving, rates):
     lazy = max(((b[0] - a[0], a[0]) for a, b in zip(news, news[1:])), default=(0, 0))
     tail = len(cells) - 1 - news[-1][0]
     if missing:
-        wrong.append("the grid was not drawn on %d ticks on which the daemon said it draws it, such as %s" % (len(missing), missing[:5]))
+        off += len(missing)
+        odds.append("the grid was not drawn on %d ticks on which the daemon said it draws it, such as %s" % (len(missing), missing[:5]))
     # Ticks that the show left out may fall on the one that was due.
     for long, start in (lazy, (tail, news[-1][0])):
         skipped = sum(i in repeats for i in range(start + shift, start + shift + long + 1))
         if long > slowest * (1 + skipped) + 1:
-            wrong.append("the grid stands still for %d pictures from %d on; the daemon said it draws one tick in %d at worst, and left out %d" % (long, start, slowest, skipped))
-    return wrong, news, shift
+            off += long - slowest * (1 + skipped) - 1
+            odds.append("the grid stands still for %d pictures from %d on; the daemon said it draws one tick in %d at worst, and left out %d" % (long, start, slowest, skipped))
+    return wrong, news, shift, off, odds
 
 
 def main():
@@ -519,8 +548,7 @@ def main():
         time.sleep(0.2)
     note("live: %s" % live())
     show.play(titles)
-    if drawn(d) >= LENGTH - 8 * FPS:
-        raise NoVerdict("the computer was too slow for this script: the movies ended before the show, after %d pictures" % drawn(d))
+    must("the orders are done before the movies end", drawn(d) < LENGTH - 8 * FPS, "picture %d of %d" % (drawn(d), LENGTH))
     note("%d pictures drawn in %d ticks" % (drawn(d), d.status()["frame"]))
     # The grid first: what is in its last picture is then in all the other recordings.
     for n in sorted(receivers, reverse=True):
@@ -534,8 +562,8 @@ def main():
         CLIPS[3 if r.name == "mix" else 4] = r.takes()[-1]
     note("orders asked again: %s" % (d.again or "none"))
     with open(WORK + "/plan.json", "w") as f:
-        json.dump({"plan": show.plan, "clips": CLIPS, "sent": titles.sent, "rates": RATES, "holes": d.holes()}, f)
-    judge(show.plan, titles.sent, RATES, d.holes(), d.blame)
+        json.dump({"plan": show.plan, "clips": CLIPS, "sent": titles.sent, "rates": RATES, "holes": d.holes(), "late": d.late, "starved": d.starved}, f)
+    judge(show.plan, titles.sent, RATES, d.holes(), d.late, d.starved)
 
 
 def wide(raw):
@@ -543,7 +571,13 @@ def wide(raw):
     return sum(raw[y * W + x] > 150 for y in range(138, 150) for x in range(50, 72)) > 8
 
 
-def judge(plan, sent, rates, reported, blame):
+def judge(plan, sent, rates, reported, late, starved):
+    """`reported`, `late` and `starved` are the daemon's own counts, for each file or movie: ticks that it left out, pictures that an
+    encoder came too late for, ticks on which a movie had no picture. Every file is judged, whatever the others were like."""
+    files = {1: "recorder 1", 2: "recorder 2", 3: "stream 3", 4: "stream 4"}
+    waits = {1: starved.get(1, 0) + starved.get(5, 0), 2: starved.get(2, 0), 3: starved.get(3, 0)}
+    may = lambda *some: sum(late.get(files[n], 0) + waits.get(n, 0) for n in some)
+    note("the daemon's own counts: left out %s; late %s; movies without a picture %s" % (reported, late, starved or "none"))
     names = {1: "output 1 (Program, all channels)", 2: "output 2 (input 2, routed channels)", 3: "output 3 (mix 2, channels 1 and 3)"}
     shown, straight, moving, holes = [], {}, {}, {}
     for n, name in names.items():
@@ -554,27 +588,25 @@ def judge(plan, sent, rates, reported, blame):
                 now = (min(ACCENTS, key=lambda a: abs(accent(raw) - coded(a))), wide(raw))
                 if not shown or shown[-1] != now:
                     shown.append(now)
-        wrong, played, moving[n] = walk(name, plan[n], seen)
-        for line in wrong[:6]:
+        wrong, played, moving[n], off, where = walk(name, plan[n], seen)
+        for line in wrong[:6] + where[:6]:
             note("WRONG " + line)
-        blame(wrong)
-        check("%s: every picture from the first to the last is one of its %d states in order, or one step of the one transition between two" % (name, len(plan[n])), not wrong,
+        judged("%s: every picture from the first to the last is one of its %d states in order, or one step of the one transition between two" % (name, len(plan[n])), wrong, off, off <= may(n),
               "%d pictures, %d of them different; the kind and the length of %d transitions (the title's within bounds, as it moves by itself too): %s" % (len(seen), len(fresh(seen)[0]), len(played), ", ".join(played) or "none"))
         holes[n] = {i for i, (a, b) in enumerate(zip(seen[1:], seen), 1) if a[:2] == b[:2]}
     same = (reported.get("recorder 1", 0), reported.get("recorder 2", 0))
-    blame("" if (len(holes[1]), len(holes[2])) == same else "more are repeated")
-    check("the recordings repeat a picture only where the daemon left out a tick", (len(holes[1]), len(holes[2])) == same and len(holes[3]) <= reported.get("stream 3", 0),
+    more = {n: max(0, len(holes[n]) - reported.get(files[n], 0)) for n in names}
+    judged("the recordings repeat a picture only where the daemon left out a tick", any(len(holes[n]) < same[n - 1] for n in (1, 2)), sum(more.values()), all(more[n] <= may(n) for n in names),
           "%s and %s repeated in the recordings, the daemon says %s; %d of %d in the stream" % (len(holes[1]), len(holes[2]), same, len(holes[3]), reported.get("stream 3", 0)))
     orders = [(a, bool(i % 2)) for i, a in enumerate(sent)]
     check("each edit of the title on air is in Program, text and colour in one picture, in the order they were made", shown == orders, "%d edits%s" % (len(orders), "" if shown == orders else ": %s, sent %s" % (shown, orders)))
 
     cells = [[look(raw, x, y, 2) for y in (0, H // 2) for x in (0, W // 2)] for raw in luma(CLIPS[4])]
-    wrong, news, shift = judge_grid(cells, straight, moving, rates)
-    for line in wrong[:6]:
+    wrong, news, shift, off, where = judge_grid(cells, straight, moving, rates)
+    for line in wrong[:6] + where[:6]:
         note("WRONG " + line)
-    blame(wrong)
     every = sorted({every for _, every, _ in rates})
-    check("output 4 (a grid): all four cells of each picture show what outputs 1 and 2, Program and mix 2 show on that same tick, and it is drawn as often as the daemon says", not wrong,
+    judged("output 4 (a grid): all four cells of each picture show what outputs 1 and 2, Program and mix 2 show on that same tick, and it is drawn as often as the daemon says", wrong, off, off <= may(1, 2, 3, 4),
           "%d pictures, %d of them different; the daemon drew a grid on one tick in %s" % (len(cells), len(news), ", ".join(map(str, every))))
     for k, n in ((0, 1), (2, 2)):
         there = {(cells[i][k].mark, cells[i][k].letters) for i, _ in news}
@@ -591,15 +623,16 @@ def judge(plan, sent, rates, reported, blame):
         check("output %d carries %s%s on every tick that the show did not leave out" % (n, name, "" if wanted == every else " and no other tone"), not wrong,
               "%d ticks measured at %d dB%s, %d beside a hole have sound, %d holes%s" % (measured, level, "" if wanted == every else ", the loudest other tone at %.0f dB" % other, beside, len(holes[n]),
                                                                                         "; wrong: %d, %s" % (len(wrong), wrong[:8]) if wrong else ""))
-        few += [measured] if measured < 300 else []
-    if few:
-        raise NoVerdict("the show left out so many ticks that only %s could be measured for their sound" % few)
+        few += [n] if measured < 300 else []
+    # `holes` are the daemon's own count, as checked above.
+    judged("at least 300 ticks of sound are measured in each output", False, sum(len(holes[n]) for n in few), all(3 * len(holes[n]) > count - 300 for n in few), "not in %s" % few if few else "")
 
 
 # ------------------------------------------------------------------ the judge judged
 
 def acted(plan, hold=20, spoil=None):
-    """Shots of a show that keeps to `plan`, each state for `hold` pictures. `spoil` may change a transition: (channel, kind, long)."""
+    """Shots of a show that keeps to `plan`, each state for `hold` pictures. `spoil` may change a transition: (channel, kind, long).
+    A transition of one picture is a cut."""
     out, number = [], 40
     def add(mark, letters, move=None):
         nonlocal number
@@ -629,13 +662,32 @@ def self_test():
     """Recordings made up here. The right ones pass, and each with a fault in it is refused."""
     def expect(what, wrong, bad=True):
         must("self-test: %s is %s" % (what, "refused" if bad else "accepted"), bool(wrong) == bad, wrong[:3])
+    def short(what, found, off):
+        """All that is wrong is `off` pictures twice or missing, which the daemon's own count may explain."""
+        must("self-test: %s is refused for %d pictures twice or missing, and for nothing else" % (what, off), not found[0] and found[3] == off, (found[0][:3], found[3:]))
     rows, letters = [("the start", 8, "--------", 0)], ["-"] * 8
     for word, letter in (("take", "a"), ("next of", "q"), ("off", "-")):
         for n in CHANNELS:
             letters[n - 1] = letter
             rows.append(("%s %d" % (word, n), 8, "".join(letters), 0 if EFFECT[n] == "cut" else n))
     good = acted(rows)
-    expect("a right recording", walk("x", rows, good)[0], False)
+    right = walk("x", rows, good)
+    expect("a right recording", right[0] + right[4], False)
+    # Each channel by itself: no other kind and no other length passes for the one that was ordered, a cut least of all.
+    kinds = sorted({k for k in EFFECT.values() if k != "cut"})
+    for n in CHANNELS:
+        state = lambda letter: "-" * (n - 1) + letter + "-" * (8 - n)
+        for word, old, new in (("take", "-", "a"), ("next of", "a", "q"), ("off", "q", "-")):
+            pair = [("the start", 8, state(old), 0), ("%s %d" % (word, n), 8, state(new), 0 if EFFECT[n] == "cut" else n)]
+            passes = lambda kind, long: not walk("x", pair, acted([*pair[:1], (*pair[1][:3], n)], 3, (n, kind, long)), lambda *_: "")[0]
+            if EFFECT[n] == "cut":
+                must("self-test: `%s %d` as a cut is accepted, and as a transition refused" % (word, n), passes("fade", 1) and not any(passes(kind, LONG) for kind in kinds))
+                continue
+            # The title moves by itself too, so its fade is held within bounds only, and the model has no other kind for it.
+            others = [(kind, long) for kind in (kinds if n != 7 else ["fade"]) for long in range(1, 2 * LONG + 1) if (kind, long) != (EFFECT[n], LONG) and (n != 7 or abs(long - LONG) > 1)]
+            must("self-test: `%s %d` as a %s of %d is accepted" % (word, n, EFFECT[n], LONG), passes(EFFECT[n], LONG))
+            for kind, long in others:
+                must("self-test: `%s %d` as a %s of %d is refused" % (word, n, kind, long), not passes(kind, long))
     foreign = Shot(20, 7, "mmmmmmmm", {n: [0] * len(SPOTS[n]) for n in CHANNELS})
     expect("a foreign picture before the first state", walk("x", rows, [foreign] * 40 + good)[0])
     mixed = lambda i, n: good[:i] + [good[i]._replace(letters=good[i].letters[:n - 1] + "?" + good[i].letters[n:])] + good[i + 1:]
@@ -644,9 +696,13 @@ def self_test():
     expect("a channel disturbed between two orders", walk("x", rows, mixed(middle - 5, 2))[0])
     off = next(i for i, s in enumerate(good) if s.letters.startswith("-?q"))
     expect("a channel that is cut off", walk("x", rows, [s for i, s in enumerate(good) if not (i >= off and s.letters.startswith("-?q"))])[0])
-    for n, kind, long in ((2, "wipe", LONG), (6, "fade", LONG), (3, "wipe", LONG), (4, "fade", LONG), (5, "fade", LONG), (8, "slide", LONG), (2, "fade", 2 * LONG), (6, "wipe", LONG - 1), (7, "fade", 2 * LONG), (7, "fade", LONG - 2)):
-        expect("channel %d with a %s of %d, not a %s of %d," % (n, kind, long, EFFECT[n], LONG), walk("x", rows, acted(rows, 20, (n, kind, long)))[0])
-    expect("a movie that leaves out a picture", walk("x", rows, good[:300] + good[301:])[0])
+    for k in (30, 32, middle, middle + 1):
+        short("a recording that lacks a picture", walk("x", rows, good[:k] + good[k + 1:]), 1)
+        short("a recording with a late picture, the one before in its place,", walk("x", rows, good[:k] + good[k - 1:k] + good[k + 1:]), 1)
+    waits = lambda k: good[:k] + [s._replace(number=s.number - 1, have={n: [a if s.letters[n - 1] != "-" else b for a, b in zip(s.have[n], below(s.mark, s.number - 1, n))] for n in CHANNELS}) for s in good[k:]]
+    short("a transition that goes on while the movie below it waits", walk("x", rows, waits(middle + 1)), 1)
+    expect("a transition of which most is missing", walk("x", rows, good[:middle] + good[middle + 4:])[0])
+    expect("a foreign card beside a missing picture", walk("x", rows, mixed(middle - 5, 2)[:300] + good[301:])[0])
     expect("a recording that ends too early", walk("x", rows, good[:300])[0])
 
     plain = [Shot(8, s.number, "--------", {}) for s in good]
@@ -658,17 +714,23 @@ def self_test():
         return [[title(good[i]), plain[i], title(two[i]), three[i]] for i in ticks]
     def rates(every):
         return [(i, every, int(every > 1)) for i in range(0, len(good) + 1, 10)]
-    expect("a right grid", judge_grid(grid(1), outputs, moves, rates(1))[0], False)
-    expect("a grid drawn on one tick in 8, as the daemon says,", judge_grid(grid(8), outputs, moves, rates(8))[0], False)
-    expect("a grid drawn on one tick in 8 without a word of it", judge_grid(grid(8), outputs, moves, rates(1))[0])
-    expect("a grid drawn on one tick in 8 where the daemon says 4", judge_grid(grid(8), outputs, moves, rates(4))[0])
+    def faults(cells, every):
+        wrong, _, _, off, where = judge_grid(cells, outputs, moves, rates(every))
+        return wrong + where[:off]
+    expect("a right grid", faults(grid(1), 1), False)
+    expect("a grid drawn on one tick in 8, as the daemon says,", faults(grid(8), 8), False)
+    expect("a grid drawn on one tick in 8 without a word of it", faults(grid(8), 1))
+    expect("a grid drawn on one tick in 8 where the daemon says 4", faults(grid(8), 4))
     end = [[title(good[-1]), plain[-1], title(two[-1]), three[-1]]]
-    expect("a grid that shows the first state all the time and then the last", judge_grid([grid(1)[0]] * (len(good) - 6) + end, outputs, moves, rates(8))[0])
-    expect("a grid that stands still at the end", judge_grid(grid(8, 400), outputs, moves, rates(8))[0])
+    expect("a grid that shows the first state all the time and then the last", faults([grid(1)[0]] * (len(good) - 6) + end, 8))
+    expect("a grid that stands still at the end", faults(grid(8, 400), 8))
     late = [[row[0], old[1], *row[2:]] for row, old in zip(grid(1)[1:], grid(1))]
-    expect("a grid whose nested output is one picture ahead of Program", judge_grid(late, outputs, moves, rates(1))[0])
+    expect("a grid whose nested output is one picture ahead of Program", faults(late, 1))
+    lost = grid(1)[:200] + grid(1)[199:200] + grid(1)[201:]
+    found = judge_grid(lost, outputs, moves, rates(1))
+    must("self-test: a grid with one late picture is refused for that alone", not found[0] and found[3] == 1, (found[0][:3], found[3:]))
     wrong_card = [[row[0], row[1], row[2]._replace(letters="aaaaaaaa"), row[3]] for row in grid(1)]
-    expect("a grid whose output 2 has other overlays than its recording", judge_grid(wrong_card, outputs, moves, rates(1))[0])
+    expect("a grid whose output 2 has other overlays than its recording", faults(wrong_card, 1))
 
     second = array.array("f", (0.125 * math.sin(2 * math.pi * 700 * i / 48000) for i in range(48000)))
     def play(silent=(), other=0.0, long=20):
