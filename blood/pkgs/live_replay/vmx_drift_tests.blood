@@ -101,6 +101,25 @@ priv fn drift_pair(vmx: Vec<u8>, tick: u64, arrived_ms: u64) -> freemix.network.
     move pair
 }
 
+test "vmx drift: a picture that the network brought late has waited for the worker only since it came" {
+    let image = Vec.filled(16 * 16 * 4, 85u8)
+    let .Some(vmx) = freemix.network.omt_encode_vmx(image.view_of(), freemix.network.OmtVmxPlan {
+        from: .Rgba, width: 16, height: 16, sd: true,
+    }) else { assert false; return }
+    let late = ReplayInput {
+        camera: cam(1), at_ns: 1_000_000_000, duration_ns: FRAME, width: 16, height: 16, source_sequence: 0, source_frame: 123,
+        rgba: [], audio: [], vmx: .Some(drift_pair(vmx, 123, 1_300)?),
+    }
+    provide { ReplayDesk.Live(vmx_test_config()) } {
+        assert ReplayDesk.offer(move late) == .Queued
+        assert ReplayFeed.behind_from([]) == .Some(1_400_000_000)
+        // Of any other picture its own time is known, which is the show's.
+        assert ReplayFeed.next() is .Some(.Frame(_))
+        assert ReplayDesk.offer(picture(2, 0, 1_000_000_000)) == .Queued
+        assert ReplayFeed.behind_from([]) == .Some(1_100_000_000)
+    }
+}
+
 test "vmx drift: a mounted session records a fast and a slow sender without a refusal or a hole" {
     for direction in 0u64..2 {
         provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable,

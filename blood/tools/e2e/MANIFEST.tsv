@@ -188,7 +188,9 @@ ltc_tools.sh	-	gcc,libsndfile1-dev,ltc-tools-source	30	-	timecode	survey	-
 ltc_files.sh	freemix-ltc-probe	-	40	SW-013	timecode	check	-
 ltc_daemon.sh	freemixd,freemix-cli	-	130	OR-015,SW-013	timecode	check	-
 replay_library.sh	freemixd,freemix-cli	mediamtx	260	OR-013	replay	check	quiet
+replay_folders.sh	freemixd,freemix-cli	mediamtx,gcc	600	OR-012,OR-013	replay	check	quiet
 replay_roots.sh	freemixd,freemix-cli	-	120	OR-012,OR-013	replay	check	quiet
+replay_disks.sh	freemixd,freemix-cli	e2fsprogs	900	OR-012	replay	check	quiet,kernel
 replay_vmx.sh	freemixd,freemix-cli	-	900	IN-019,OR-016	replay	check	quiet
 replay_vmx_long.sh	freemixd,freemix-cli	-	900	OR-016	replay	check	quiet
 restart_daemon.sh	freemixd,freemix-cli	mediamtx	240	OR-001,OR-004,OR-007	daemon	check	-
@@ -259,7 +261,7 @@ replay_speed.sh	freemixd,freemix-cli	mediamtx	900	OR-012,OR-013	replay	check	qui
 replay_marks.sh	freemixd,freemix-cli	mediamtx	900	OR-013	replay	check	quiet
 reel_sound.sh	freemixd,freemix-cli	mediamtx	900	OR-013	replay	check	quiet
 replay_size.sh	freemixd,freemix-cli	mediamtx	900	OR-013,OR-016	replay	check	quiet
-replay_stall.sh	freemixd,freemix-cli	mediamtx,gcc	240	OR-013,OR-016	replay	check	quiet
+replay_stall.sh	freemixd,freemix-cli	mediamtx,gcc	420	OR-013,OR-016	replay	check	quiet
 rtkit_priority.sh	freemix-cli,freemix-desktop	pipewire,rtkit	900	IN-005,AU-003	desktop	check	-
 schedule_clock.sh	freemixd,freemix-cli	faketime,tzdata	900	OR-015,SW-013	schedule	check	-
 script_try_daemon.sh	freemixd,freemix-cli	-	900	RC-010	scripts	check	-

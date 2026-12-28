@@ -164,18 +164,20 @@ priv fn replay_worker_error(e: freemix.live_replay.LiveReplayError) -> str {
 
 /// Only the filesystem, monotonic clock and mailbox are shared with the
 /// reactor. An export has its own subprocess table and encoder pump.
-priv fn disk_worker_quad() needs { freemix.live_replay.ReplayFeed, freemix.live_replay.QuadFeed, std.sys.Clock, std.sys.Fs, std.sys.Env, std.os.Libc,
-    std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.live_sink.VolumeSys } fails { freemix.live_replay.LiveReplayError } {
+priv fn disk_worker_lanes() needs { freemix.live_replay.ReplayFeed, freemix.live_replay.QuadFeed, std.sys.Clock, std.sys.Fs, std.sys.Env, std.os.Libc,
+    std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.live_sink.VolumeSys, freemix.live_replay.CameraLanes } fails { freemix.live_replay.LiveReplayError } {
+    let folders = freemix.live_replay.camera_folders()
     provide { freemix.process.Processes.Posix, freemix.live_sink.Volume.Posix } {
-        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg,
+        // A camera's own folder is reached through its lanes, so that one which hangs stops only its camera.
+        provide { freemix.live_replay.CameraDisks(folders.clone(), false), freemix.live_replay.CameraVolumes(folders) } { provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg,
             freemix.live_replay.RecordingReader.Sources } {
             freemix.live_replay.run_live_replay_quad()?
-        }
+        } }
     }
 }
 
-/// `disk_worker_quad` without a quad monitor.
+/// `disk_worker_lanes` without a quad monitor and without threads for the cameras' own folders.
 priv fn disk_worker() needs { freemix.live_replay.ReplayFeed, std.sys.Clock, std.sys.Fs, std.sys.Env, std.os.Libc,
     std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.live_sink.VolumeSys } fails { freemix.live_replay.LiveReplayError } {
-    provide { freemix.live_replay.QuadFeed.Off } { disk_worker_quad()? }
+    provide { freemix.live_replay.QuadFeed.Off, freemix.live_replay.CameraLanes.Off } { disk_worker_lanes()? }
 }

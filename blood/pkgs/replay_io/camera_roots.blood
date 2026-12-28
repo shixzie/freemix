@@ -142,6 +142,9 @@ priv struct MediaRoot {
     /// This camera's media could not be flushed. Until that works again it has jobs of its own, and no save
     /// depends on them.
     failing: bool = false
+    /// Somebody else looks at this folder and tells what is wrong with it, see `ReplayStore.keep_apart`.
+    apart: bool = false
+    trouble: Option<ReplayIoError> = .None
 }
 
 priv fn root_index(roots: Vec<MediaRoot>, camera: u64) -> u64 {
@@ -154,6 +157,10 @@ priv fn check_media_dir(path: str, identity: std.sys.FileId) needs { std.sys.Fs 
 }
 
 priv fn verify_folder(s: ReplayStore, folder: u64) needs { std.sys.Fs } fails { ReplayIoError } {
+    if s.roots[folder].apart {
+        if s.roots[folder].trouble is .Some(e) { fail e.clone() }
+        return
+    }
     if s.roots.len() > 1 { check_media_dir(s.roots[folder].path, s.roots[folder].identity)? }
 }
 
@@ -166,6 +173,30 @@ priv fn lost_folders(s: ReplayStore) -> Vec<u64> needs { std.sys.Fs } {
 }
 
 pub fn ReplayStore.has_own_disk(s: ReplayStore, camera: freemix.replay.CameraId) -> bool { root_index(s.roots, camera.value) > 0 }
+
+/// How a camera's own folder answers when it is looked at.
+@derive(Copy, Eq, Show)
+pub enum CameraFolder {
+    Here
+    /// Gone, exchanged, or no folder any more.
+    Gone
+    /// The look did not come back in time.
+    Hangs
+}
+
+pub fn ReplayStore.camera_folder(s: ReplayStore, camera: freemix.replay.CameraId) -> CameraFolder needs { std.sys.Fs } {
+    let folder = root_index(s.roots, camera.value)
+    if folder == 0 { return .Here }
+    match (try verify_folder(s, folder)) {
+        .Ok(_) => .Here,
+        .Err(e) => if e.is_late() { .Hangs } else { .Gone },
+    }
+}
+
+/// The file system that holds a camera's media, and that of the library and all cameras without a folder of their own.
+/// Folders on the same one fill up together.
+pub fn ReplayStore.volume_of(s: ReplayStore, camera: freemix.replay.CameraId) -> u64 { s.roots[root_index(s.roots, camera.value)].identity.dev }
+pub fn ReplayStore.main_volume(s: ReplayStore) -> u64 { s.roots[0].identity.dev }
 
 /// The camera has a disk of its own, and that is gone or was exchanged.
 pub fn ReplayStore.camera_disk_lost(s: ReplayStore, camera: freemix.replay.CameraId) -> bool needs { std.sys.Fs } {

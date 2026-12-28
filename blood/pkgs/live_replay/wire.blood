@@ -441,6 +441,17 @@ priv fn wire_list(
     .Some(freemix.protocol.ReplayListStatus { id: list.id.value.to_u32(), name: list.name.clone(), entries })
 }
 
+priv fn stop_word(stop: Option<CameraStop>) -> Option<freemix.protocol.ReplayDiskStop> {
+    let .Some(why) = stop else { return .None }
+    .Some(match why {
+        .Gone => .DiskGone,
+        .Hangs => .DiskHangs,
+        .Full => .DiskFull,
+        .Fails => .DiskFails,
+        .Slow => .DiskSlow,
+    })
+}
+
 /// What the desk last reported, always valid and within one protocol line. The newest events are
 /// listed, or those of `page`, as many as fit. `root` is only a label and
 /// `settings.storage_root` is left out, because both would tell a path of this machine.
@@ -461,6 +472,7 @@ pub fn replay_status(
         recorded.push(freemix.protocol.ReplaySourceStatus {
             input, segments: std.num.min<u64>(info.segments, 4_294_967_295).to_u32(), bytes: info.bytes
             first_frame: frame_option(r, info.first_ns), last_frame: frame_option(r, info.last_ns)
+            stopped: stop_word(info.stopped)
         })
     }
 

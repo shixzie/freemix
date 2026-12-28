@@ -359,6 +359,21 @@ four disk workers (`record_desk.blood`). The show thread only asks how far they 
 that falls more than 10 seconds or 128 MiB behind (up to 512 MiB for the codecs of a `.mov`)
 loses whole fragments, and the manifest says so.
 
+The replay worker takes the pictures of all replay cameras from one queue and a writer flushes them. Each
+`--replay-camera-dir` has two threads of its own, at most 16 (`camera_lanes.blood`): the worker hands one whole
+picture over and goes on, so a disk that is slow or hangs keeps only its own camera from being recorded. Its next
+pictures wait in the queue (60, and of the memory only its share) and are lost when that is full. What a deck, a monitor or an
+export reads from such a folder is waited for up to 400 ms a call. While the worker keeps up it may read as much as it
+likes. It is behind when a moving deck is two ticks late, when a picture that nothing else holds up has waited 100 ms, or
+when another camera's queue is half full. From then on its waiting counts: up to 400 ms in a second for each folder, and
+only 25 ms for all folders together while such a queue is half full. After that such reads fail until the next second: the
+deck keeps its last picture and is silent. So a slow disk under one deck costs the other some pictures at most. A call that nobody waited for to the end is not waited for again: the folder is refused
+to all others until that call is back. A folder counts as hanging after 3 s, or after 400 ms with its camera's queue
+half full. The price: a deck cued on a disk that begins to hang can hold up the other deck once for about 0.3 s.
+These threads are outside of the scope that holds the project: at the end the project closes
+first, the calls still on their way get 5 s, and then the daemon ends without them. Cameras without a folder of their
+own share `--replay-dir` with the library. If that disk hangs, all of them stop.
+
 One journal worker handles normal appends and checkpoints. The show can keep
 rendering the last committed state while a draft awaits its receipt. A writer
 job can include up to four commands, each written and synced separately.

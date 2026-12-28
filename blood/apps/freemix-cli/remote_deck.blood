@@ -337,7 +337,8 @@ pub fn deck_replay_text(s: RemoteReplayStatus, inputs: Vec<freemix.protocol.Inpu
     out.push("settings sources=${deck_ids(s.sources)} retention_seconds=${s.retention_seconds} transition=${entry} auto_return=${back}\n")
     out.push(deck_storage_text(s.storage))
     for r in s.recorded {
-        out.push("source input=${r.input.value} name=\"${deck_input_name(inputs, r.input)}\" bytes=${r.bytes} first_frame=${deck_number(r.first_frame)} last_frame=${deck_number(r.last_frame)}\n")
+        let stopped: str = if r.stopped is .Some(why) { " stopped=${why.token()}" } else { "" }
+        out.push("source input=${r.input.value} name=\"${deck_input_name(inputs, r.input)}\" bytes=${r.bytes} first_frame=${deck_number(r.first_frame)} last_frame=${deck_number(r.last_frame)}${stopped}\n")
     }
     out.push(deck_players_text(s.players, inputs))
     if s.library is .Some(l) { out.push("library events=${l.events} bins=${l.bins} reels=${l.reels} shown_events=${s.events.len()} shown_bins=${s.bins.len()}\n") }

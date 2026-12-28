@@ -260,6 +260,30 @@ pub struct ReplayMarks {
     pub out_frame: u64,
 }
 
+/// Why the folder of a camera takes no pictures now, or not all. The others go on.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ReplayDiskStop {
+    /// Gone or exchanged. It takes a restart with the disk in place.
+    @std.Json(rename: "disk_gone") DiskGone,
+    /// It does not answer. The camera is recorded again once it does.
+    @std.Json(rename: "disk_hangs") DiskHangs,
+    /// Its file system has no room left.
+    @std.Json(rename: "disk_full") DiskFull,
+    @std.Json(rename: "disk_fails") DiskFails,
+    /// It takes pictures, but slower than they come, and some are lost.
+    @std.Json(rename: "disk_slow") DiskSlow,
+}
+
+pub fn ReplayDiskStop.token(stop: ReplayDiskStop) -> str {
+    match stop {
+        .DiskGone => "disk_gone",
+        .DiskHangs => "disk_hangs",
+        .DiskFull => "disk_full",
+        .DiskFails => "disk_fails",
+        .DiskSlow => "disk_slow",
+    }
+}
+
 /// One recorded source's retained media.
 @derive(Copy, Eq, Show, std.Json)
 pub struct ReplaySourceStatus {
@@ -268,6 +292,8 @@ pub struct ReplaySourceStatus {
     pub bytes: u64,
     pub first_frame: Option<u64>,
     pub last_frame: Option<u64>,
+    /// Absent while the source is recorded whole, or stopped for a reason of all sources.
+    @std.Json(omit_empty: true) pub stopped: Option<ReplayDiskStop> = .None,
 }
 
 /// One captured replay event.

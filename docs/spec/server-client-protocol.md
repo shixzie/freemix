@@ -4253,6 +4253,14 @@ Protocol 2.106 adds instant replay (OR-012, schema 82): the
   `live_frame`, `mark_in`, and `mark_out`, and the `recorded`, `events`, and
   `players` lists. `replay_status_request` (`request_id`) asks for one and
   echoes the `request_id`.
+- A row of `recorded` has `stopped` when the input's own `--replay-camera-dir`
+  is why its pictures are not, or not all, recorded: `disk_gone` (missing or
+  another one), `disk_hangs` (it does not answer), `disk_full` (its file system
+  is below the reserve or refuses for want of room), `disk_fails` (any other
+  error, or its free space cannot be measured) or `disk_slow` (it takes pictures
+  slower than they come). The other inputs are not affected. It is absent as
+  soon as every picture is stored again, and some seconds after the disk is well
+  if the input sends none.
 - A shortcut key's `scope` may also name the `replay` panel, as in
   `F9@replay`; it answers only while the Replay panel has the console's focus.
 - Durability (schema 82): `project.json` gains `replay` (`sources`,

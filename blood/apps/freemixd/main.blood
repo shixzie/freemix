@@ -196,7 +196,7 @@ priv fn run_with_access(options: DaemonRuntimeOptions) -> u8 needs { freemix.av.
                 return 1
             }
         }
-        return serve_access(options, unused, false)
+        return serve_access(options, unused, false, .None)
     }
     let dir = state_path(options.web) catch {
         e => {
@@ -217,10 +217,10 @@ priv fn run_with_access(options: DaemonRuntimeOptions) -> u8 needs { freemix.av.
             return 1
         }
     }
-    serve_access(options, seed, true)
+    serve_access(options, seed, true, .Some(lock.borrow().raw_fd()))
 }
 
-priv fn serve_access(options: DaemonRuntimeOptions, seed: freemix.web_access.WebAccessSeed, on: bool) -> u8 needs { freemix.av.Video, freemix.av.Opus, freemix.live_sink.RecordDesk,
+priv fn serve_access(options: DaemonRuntimeOptions, seed: freemix.web_access.WebAccessSeed, on: bool, lock: Option<i32>) -> u8 needs { freemix.av.Video, freemix.av.Opus, freemix.live_sink.RecordDesk,
     freemix.live_source.KitFeeds, MidiSystem,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown,
     std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.devices.LinuxDeviceSys, freemix.live_effects.Effects, freemix.live_sink.VolumeSys, freemix.daemon_statistics.SpaceSys, freemix.live_sink.Volume,
@@ -228,11 +228,12 @@ priv fn serve_access(options: DaemonRuntimeOptions, seed: freemix.web_access.Web
     freemix.live_sink.Sinks, freemix.discovery.Discovery, freemix.discovery.Responder, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter, DisplayProbe,
 } {
     provide { freemix.web_access.WebAccess.Live(seed), freemix.web_access.WebAccess.Logged } {
-        provide { WebAccessWhen(on) } { run_serve(options) }
+        provide { WebAccessWhen(on) } { run_serve(options, lock) }
     }
 }
 
-pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { freemix.av.Video, freemix.av.Opus, freemix.live_sink.RecordDesk,
+/// `lock` is that of the web state, which the caller holds and gives back.
+pub fn run_serve(options: DaemonRuntimeOptions, lock: Option<i32> = .None) -> u8 needs { freemix.av.Video, freemix.av.Opus, freemix.live_sink.RecordDesk,
     freemix.live_source.KitFeeds, MidiSystem,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, std.sys.TlsRoots, std.sys.Dns,
     std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.devices.LinuxDeviceSys, freemix.live_effects.Effects, freemix.live_sink.VolumeSys, freemix.daemon_statistics.SpaceSys, freemix.live_sink.Volume,
@@ -240,25 +241,23 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { freemix.av.Video, 
     std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
     freemix.web_access.WebAccess, freemix.discovery.Discovery, freemix.discovery.Responder, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter, DisplayProbe,
 } {
-    provide { RotationQueue, LiveWorkerWatch, Vetting.Live(freemix.vetting.vet_launch()) } {
+    let inputs = lane_inputs(options)
+    provide { RotationQueue, LiveWorkerWatch, Vetting.Live(freemix.vetting.vet_launch()),
+        freemix.live_replay.CameraLanes.Live(inputs.len()) } {
         scope {
             // Only an operator-supplied pair can change under a live
             // listener. Local CA and cleartext listeners have no reader.
             let reload = options.web.tls is .Files { .. }
-            let certificates = fork {
-                if reload {
-                    defer WorkerWatch.left(.Certificate)
-                    tls_rotation_worker()
-                }
-            }
+            let outside = fork { outside_workers(reload, inputs.len()) }
             let status = provide { freemix.live_source.ScreenFeeds.Tools } {
                 provide { HostScreens } { serve_media(options) }
             }
             // Unwind the project and its writer lock before waiting for a
             // volume that may have disappeared during a certificate read.
             if reload { end_rotation() } else { TlsRotation.close() }
-            if std.tasks.Task.join(move certificates).is_err() {
-                std.sys.Stdio.eprintln("freemixd: TLS certificate worker failed")
+            end_lanes(inputs, status, lock)
+            if std.tasks.Task.join(move outside) != .Ok(true) {
+                std.sys.Stdio.eprintln("freemixd: TLS certificate worker or replay disk worker failed")
                 status = 1
             }
             status
@@ -268,6 +267,7 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { freemix.av.Video, 
 
 priv fn serve_media(options: DaemonRuntimeOptions) -> u8 needs { freemix.av.Video, freemix.av.Opus, freemix.live_sink.RecordDesk, Vetting,
     freemix.live_source.KitFeeds, MidiSystem, freemix.live_source.ScreenFeeds, TlsRotation, WorkerWatch,
+    freemix.live_replay.CameraLanes,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, std.sys.TlsRoots, std.sys.Dns,
     std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.devices.LinuxDeviceSys, freemix.live_effects.Effects, freemix.live_sink.VolumeSys, freemix.daemon_statistics.SpaceSys, freemix.live_sink.Volume,
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
@@ -339,6 +339,7 @@ priv fn check_video_backend(config: freemix.daemon_arguments.DaemonConfig) -> bo
 }
 
 priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs { freemix.av.Video, freemix.av.Opus, freemix.live_sink.RecordDesk, Vetting, freemix.live_source.KitFeeds, MidiSystem, TlsRotation, WorkerWatch,
+    freemix.live_replay.CameraLanes,
     OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, std.sys.TlsRoots, std.sys.Dns,
     std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.devices.LinuxDeviceSys, freemix.live_effects.Effects, freemix.live_sink.VolumeSys, freemix.daemon_statistics.SpaceSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
@@ -422,6 +423,7 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
 
 priv fn serve_locked(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs { freemix.av.Video, freemix.av.Opus, freemix.live_sink.RecordDesk, Vetting, SurfaceBook, Admissions,
     freemix.live_source.KitFeeds, MidiSystem, SocialDesk, StatisticsDesk, TlsRotation, WorkerWatch,
+    freemix.live_replay.CameraLanes,
     OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, DataFeeds,
     std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.devices.LinuxDeviceSys, freemix.live_effects.Effects, freemix.live_sink.VolumeSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
@@ -473,6 +475,7 @@ priv fn serve_locked(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 ne
 priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay: Option<RelayLaunch>,
     publishers: RtmpPublishLaunch, own: Vec<u16>, guest_returns: freemix.guest_media.ReturnDesk) -> u8 needs { freemix.av.Video, freemix.av.Opus, freemix.live_sink.RecordDesk, Vetting, SurfaceBook, Admissions,
     freemix.live_source.KitFeeds, MidiSystem, SocialDesk, StatisticsDesk, RtmpTape, RtmpInlets, TlsRotation, WorkerWatch,
+    freemix.live_replay.CameraLanes,
     OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, DataFeeds, freemix.capture_node.RelayGate, freemix.capture_node.RelayLink,
     std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.devices.LinuxDeviceSys, freemix.live_effects.Effects, freemix.live_sink.VolumeSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
@@ -785,7 +788,7 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
                 let worker = fork {
                     if replaying {
                         defer WorkerWatch.left(.Replay)
-                        provide { std.sys.Env.Snapshot } { disk_worker_quad()? }
+                        provide { std.sys.Env.Snapshot } { disk_worker_lanes()? }
                     }
                 }
                 let monitor = fork {
@@ -857,12 +860,14 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
 /// The writers of the replay store, the recordings and their manifests, in one task
 /// of `serve_approved`: the compiler has little room for more there.
 priv fn disk_writers(replaying: bool) -> bool needs { freemix.persistence.JournalLane, SessionFiles, WorkerWatch, freemix.live_replay.ReplayFeed,
+    freemix.live_replay.CameraLanes,
     freemix.live_sink.RecordDesk, freemix.live_sink.VolumeSys, std.tasks.Tasks, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     scope {
         let replay = fork {
             if replaying {
                 defer WorkerWatch.left(.ReplayDisk)
-                freemix.live_replay.run_replay_writer()
+                let folders = freemix.live_replay.camera_folders()
+                provide { freemix.live_replay.CameraDisks(folders, true) } { freemix.live_replay.run_replay_writer() }
             }
         }
         // They outlive the last picture, so that a stop can wait for the disk.

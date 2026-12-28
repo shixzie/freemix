@@ -14,6 +14,8 @@ priv struct AgentReplaySource {
     bytes: str
     first_frame: Option<str>
     last_frame: Option<str>
+    /// Why its own replay disk takes no pictures now.
+    @std.Json(omit_empty: true) stopped: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -563,6 +565,7 @@ priv fn agent_replay_status_data(s: freemix.protocol.ReplayStatusMessage) -> std
         recorded.push(AgentReplaySource {
             input: "${x.input.value}", segments: "${x.segments}", bytes: "${x.bytes}"
             first_frame: agent_replay_text(x.first_frame), last_frame: agent_replay_text(x.last_frame)
+            stopped: if x.stopped is .Some(why) { Option.Some(why.token()) } else { Option.None }
         })
     }
     let storage: Option<AgentReplayStorage> = .None

@@ -26,7 +26,8 @@ pub struct LiveReplayConfig {
     pub variable_audio: Option<freemix.replay.VariableSpeedAudio> = .None
     /// Frames each camera may have waiting for the disk.
     pub queue_frames: u64 = 60
-    /// Bytes all cameras together may have waiting. The worker holds one more frame.
+    /// Bytes all cameras together may have waiting. The worker holds one more frame, and each
+    /// camera folder with threads of its own another one.
     pub queue_bytes: u64 = 536_870_912
     pub queue_actions: u64 = 64
     /// How long a shutdown may spend on frames that are still queued.
@@ -199,6 +200,20 @@ pub struct ReplayPlayer {
     pub ended: bool = false
 }
 
+/// Why a camera's own folder takes no pictures now, or not all.
+@derive(Copy, Eq, Show)
+pub enum CameraStop {
+    /// Gone, or another disk is there.
+    Gone
+    /// A call to it has not come back.
+    Hangs
+    /// Its file system is below the reserve, or has no room.
+    Full
+    Fails
+    /// It takes pictures, but not as fast as they come.
+    Slow
+}
+
 @derive(Copy, Eq, Show)
 pub struct ReplaySourceInfo {
     pub camera: freemix.replay.CameraId
@@ -207,6 +222,8 @@ pub struct ReplaySourceInfo {
     pub first_ns: Option<i64> = .None
     /// Time of the newest frame.
     pub last_ns: Option<i64> = .None
+    /// Nothing while all its pictures are stored, and when the reason is not its own folder.
+    pub stopped: Option<CameraStop> = .None
 }
 
 @derive(Copy, Eq, Show)

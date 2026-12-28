@@ -471,6 +471,17 @@ priv fn deck_marks_of(status: freemix.protocol.ReplayStatusMessage, e: freemix.p
     out
 }
 
+priv fn deck_stop_text(stopped: Option<freemix.protocol.ReplayDiskStop>) -> str {
+    let .Some(why) = stopped else { return "" }
+    match why {
+        .DiskGone => ", STOPPED: its replay disk is gone",
+        .DiskHangs => ", STOPPED: its replay disk does not answer",
+        .DiskFull => ", STOPPED: its replay disk is full",
+        .DiskFails => ", STOPPED: its replay disk fails",
+        .DiskSlow => ", LOSING PICTURES: its replay disk is too slow",
+    }
+}
+
 pub fn deck_text(view: DeckView, status: freemix.protocol.ReplayStatusMessage) -> str {
     let out = "Replay of \"${view.show}\", revision ${view.revision}, role ${view.role}\n"
     if status.feed == .Synthetic { out.push("SYNTHETIC replay feed\n") }
@@ -478,7 +489,7 @@ pub fn deck_text(view: DeckView, status: freemix.protocol.ReplayStatusMessage) -
     out.push("Settings: ${deck_settings_text(view, status.settings)}\n")
     for row in status.recorded {
         let held = if row.first_frame is .Some(from) && row.last_frame is .Some(to) { deck_span(view.rate, to.saturating_sub(from)) } else { "nothing" }
-        out.push("Source ${deck_input_name(view, row.input.value)}: ${held} recorded, ${bytes_text(row.bytes)}\n")
+        out.push("Source ${deck_input_name(view, row.input.value)}: ${held} recorded, ${bytes_text(row.bytes)}${deck_stop_text(row.stopped)}\n")
     }
     out.push("Marks: ${deck_marks_text(view, status)}\n")
     if status.players.is_empty() { out.push("Players: this show has no Replay input\n") }
