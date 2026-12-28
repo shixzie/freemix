@@ -41,7 +41,7 @@ priv fn run_function(caller: freemix.ingress.CallerContext, text: str, mut desk:
     // Each sees what the one before it did.
     let .Ok(snapshot) = (try freemix.ingress.Authority.snapshot()) else { return .Err(("unavailable", function_why(name, "the show cannot be read"))) }
     let state = desk_state(mut desk, caller, snapshot)
-    match execute_function(caller, .None, snapshot, state, call, mut desk, mut sequence, now) {
+    match execute_function(caller, snapshot, state, call, mut desk, mut sequence, now) {
         .Ok(_) => .Ok(()),
         .Err(why) => .Err(("rejected", function_why(name, why))),
     }

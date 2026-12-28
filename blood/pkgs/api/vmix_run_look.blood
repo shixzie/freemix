@@ -136,11 +136,7 @@ priv fn vmix_effect(mut job: VmixJob, mut presets: VmixPresets, number: u8, want
     effects[index] = next.clone()
     vmix_set_look(mut job, input, freemix.protocol.WireInputLook { effects: .Some(effects) })?
     if on && !vmix_effect_on(next) || next.name != now.name {
-        presets.effects_off.retain({ row => row.input != input || row.index != index })
-        if on {
-            if presets.effects_off.len() >= 64 { let _ = try presets.effects_off.remove(0) }
-            presets.effects_off.push(VmixEffectMemory { input, index, effect: now })
-        }
+        job.after.push(.Effect { input, index, off: if on { .Some(VmixEffectMemory { input, index, effect: now }) } else { .None } })
     }
 }
 

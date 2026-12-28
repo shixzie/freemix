@@ -89,6 +89,20 @@ pub service Authority default Authority.Unavailable {
     fn linger(_caller: CallerContext, _cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult fails { AuthorityError } {
         fail AuthorityError.Pending
     }
+    /// The answer to a command that was `.Pending`, for a caller who comes back for it. It never holds the show and never
+    /// carries the command out again: `.Pending` means ask later. With `last` the caller will not, and is told that the
+    /// outcome is unknown.
+    fn outcome(_caller: CallerContext, _cmd: freemix.protocol.CommandMessage, _last: bool) -> freemix.protocol.CommandResult fails { AuthorityError } {
+        fail AuthorityError.Pending
+    }
+    /// Whether so many commands in a row would all be taken now.
+    fn takes(_count: u64) -> bool { true }
+    /// Puts a command right behind the caller's own one with the key `after`, which was `.Pending` a moment ago. It is
+    /// carried out only when that one is accepted, and else dropped without an answer. An expected revision becomes the
+    /// one that the other leaves. None: taken, `outcome` will have the answer.
+    fn follow(_caller: CallerContext, _cmd: freemix.protocol.CommandMessage, _after: str) -> Option<freemix.protocol.CommandResult> fails { AuthorityError } {
+        fail AuthorityError.Unavailable { detail: "this authority takes one command at a time" }
+    }
     /// What was taken before now and is not in the show yet. None: the show is as it was last ordered.
     fn waiting() -> Option<ShowMark> { .None }
     /// Whether all that is in `mark` has ended. With `hold` it may wait a short while for that.
