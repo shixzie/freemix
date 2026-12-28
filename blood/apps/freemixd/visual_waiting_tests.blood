@@ -1,8 +1,10 @@
 namespace freemixd_main
 
+priv fn vw_queue(edits: Vec<freemix.live_effects.Edit>) -> std.sync.Mutex<Vec<freemix.live_effects.Edit>> { std.sync.Mutex.new(edits.clone()) }
+
 /// Tells one edit after the other and never has a picture.
 priv layer VwEdits(edits: Vec<freemix.live_effects.Edit>): freemix.live_effects.Effects {
-    let left: std.sync.Mutex<Vec<freemix.live_effects.Edit>> = std.sync.Mutex.new(edits.clone())
+    let left: std.sync.Mutex<Vec<freemix.live_effects.Edit>> = vw_queue(edits)
     fn free(_slot: u64) -> bool { false }
     fn submit(_slot: u64, move _request: freemix.live_effects.Request) -> bool { false }
     fn take(_slot: u64) -> Option<freemix.live_effects.Reply> { .None }
