@@ -392,8 +392,10 @@ direction has since been corrected.
   correction are centred without saying so and play half a pixel early; `MEDIA.md` has the
   command that labels them. Recordings, streams, HLS, SRT and RTMP inputs, all other
   played files, device bridges and their adapters are sited where their
-  standards say. The siting is written into H.265, and into Matroska files by FFmpeg 9.1
-  but not by 5.1 to 8.0; H.264 without it means left, which is what is written.
+  standards say, except a stream that is marked as rotated: FFmpeg turns it before our
+  filters, which cannot tell, so its colour lies one pixel early after a half turn, and
+  half a pixel early and half a pixel up or down after a quarter turn. The siting is written
+  into H.265, and into Matroska files by FFmpeg 9.1 but not by 5.1 to 8.0; H.264 without it means left, which is what is written.
 - A stalled journal previously left a 315 ms gap between pictures. Two later
   [slow-disk runs](../blood/TEST-RUNS.md#live-behavior) had no late or skipped
   frames. Confirm control latency and the fallback after a writer exits on a

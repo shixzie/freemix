@@ -92,25 +92,37 @@ matrix and a known range. FFmpeg expands the input to full-range RGBA.
 The playlist tests cover limited-range linear and full-range sRGB bars
 in FFV1/Matroska and H.264/MP4.
 
-Color is read where the file places it. FreeMix takes the chroma location
-from ffprobe: left for most H.264, HEVC and MPEG-2, center for Motion JPEG,
-top left for many HDR masters. A file that names none is read as left-sited,
-or as centered if it has a full-range `yuvj` format. Rotated clips keep
-their color in place. Two kinds of file that need no scaling keep their color
-off: 8-bit 4:2:2 files by half a pixel, because moving it would take 2.3 ms a
-picture, and 4:2:0 files of odd width by about one pixel.
+Color is read where the file places it. FreeMix takes the chroma location from
+ffprobe: left for most H.264, HEVC and MPEG-2, center for Motion JPEG, top
+left for many HDR masters. A file that names none is read as left-sited, or as
+centered if it has a full-range `yuvj` format. Rotated clips keep their color
+in place; rotated streams do not, see below. Two kinds of file that need no
+scaling keep their color off: 8-bit 4:2:2 files by half a pixel, because
+moving it would take 2.3 ms a picture, and 4:2:0 files of odd width by about
+one pixel.
 
-SRT, UDP, RTMP and HLS inputs are read as left-sited. A 4:2:0 stream that has
-to be scaled carries half as many lines of color as the canvas has, like any
-4:2:0 picture of that size. RTSP and other web addresses are read as centered,
-because they can be Motion JPEG cameras.
+SRT, UDP, RTMP and HLS inputs are read as left-sited. The exception is a
+stream that is marked as rotated. FFmpeg turns it before FreeMix's filters see
+it, and they cannot tell. After a half turn its color lies one pixel to the
+left. After a quarter turn it lies half a pixel to the left and, as before
+this correction, half a pixel up or down. A 4:2:0 stream that has to be scaled
+carries half as many lines of color as the canvas has, like any 4:2:0 picture
+of that size. RTSP and other web addresses are read as centered, because they
+can be Motion JPEG cameras.
 
 What this costs, in ms of processor time for each picture on a canvas of
 1920x1080, without decoding. Measured on 28 December 2026 with FFmpeg 9.1 on
 one core of an ARM server (Neoverse N1) that was busy with other work; best of
-5 or 6 runs. It is spent in the FFmpeg process of the input or output, not in
-the show. The filters cannot see how many bits a stream has, so 10-bit 4:2:0
-and 4:2:2 streams pay more than they would have to.
+5 or 6 runs. Everything in the table is spent in the FFmpeg process of the
+input or output, not in the show. Two paths are not in the table, because they
+are not measured yet, and they are paid by the show itself: NV12 pictures for
+a device bridge, and NV12 pictures of the capture relay. NV12 pictures from a
+device bridge are paid by the bridge's adapter, or by the show if the adapter
+does not convert them. On a UHD canvas expect about four times the difference
+where a picture fills the canvas without scaling. That is an estimate from the
+number of pixels, not a measurement. The filters cannot see how many bits a
+stream has, so 10-bit 4:2:0 and 4:2:2 streams pay more than they would have
+to.
 
 | Picture | Format | Size | Before | After | Difference, best / median |
 |---|---|---|---|---|---|

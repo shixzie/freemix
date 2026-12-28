@@ -43,6 +43,9 @@ priv fn chroma_seat(across: i64, down: i64) -> str {
 /// The picture is cut in two, and the part `k` columns wide is moved: all but the last two or three columns,
 /// or the first two by nothing if the scaler did it or if chroma has full width (`hsub` is 1). Widths are
 /// even, because the scaler's quick way puts the colour of an odd one half a pixel off.
+///
+/// A stream that says it is turned has been turned by FFmpeg before it comes here, and nothing in a filter tells.
+/// Its colour lies one pixel early after a half turn, and half a pixel early and up or down after a quarter turn.
 pub fn stream_picture(width: u64, height: u64) -> str {
     let keeps = "eq(sar,1)*eq(min(${width}/w,${height}/h),1)*(eq(w,${width})+eq(mod(w,2),0))"
     let fit = "scale=w='if(eq(sar,1),iw,min(${width},2*round(${height}*dar/2000)))':h='if(eq(sar,1),ih,min(${height},round(${width}*1000/dar)))':in_h_chr_pos=0:out_h_chr_pos=128,"
