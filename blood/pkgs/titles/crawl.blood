@@ -66,6 +66,16 @@ pub fn crawl_cycle_ms(cycle_px: u64, speed_px_per_second: u64) -> u64 {
     (numerator + speed_px_per_second - 1) / speed_px_per_second
 }
 
+/// Whole pixels a ticker has come at `time_ms` and `part`. The part counts, or
+/// the steps from frame to frame would differ: 120 pixels a second at 60 fps
+/// are two in every frame, and whole milliseconds alone give 1, 2 and 3.
+fn ticker_distance_px(spec: TickerSpec, time_ms: u64, part: MsPart) -> u64 {
+    if time_ms < spec.starts_at_ms { return 0 }
+    let speed = spec.pixels_per_second.to_u64()
+    let whole = (time_ms - spec.starts_at_ms).saturating_mul(speed)
+    whole / 1000 + (whole % 1000 * part.whole + part.part * speed) / (1000 * part.whole)
+}
+
 /// Position of a template ticker field relative to its viewport, mirroring
 /// the reference `evaluate_ticker_position`.
 ///
@@ -77,13 +87,13 @@ pub fn evaluate_ticker_position(
     scene_time_ms: u64,
     viewport_width: u32,
     content_width: u32,
+    part: MsPart = MsPart {},
 ) -> i64 {
     let cycle = viewport_width.to_u64()
         .saturating_add(content_width.to_u64())
         .saturating_add(spec.gap_px.to_u64())
     let cycle = if cycle == 0 { 1 } else { cycle }
-    let elapsed = scene_time_ms.saturating_sub(spec.starts_at_ms)
-    let distance = crawl_distance_px(elapsed, spec.pixels_per_second.to_u64()) % cycle
+    let distance = ticker_distance_px(spec, scene_time_ms, part) % cycle
     match spec.direction {
         .Left => viewport_width.to_i64() - distance.to_i64()
         .Right => 0 - content_width.to_i64() + distance.to_i64()

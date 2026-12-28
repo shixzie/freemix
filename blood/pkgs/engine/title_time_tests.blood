@@ -1,0 +1,107 @@
+namespace freemix.engine
+
+// Title time through the real tick, at the rates a show can have.
+
+/// Input 6 is a title on air on channel 1 with a countdown of five minutes.
+priv fn ttm_show(rate: freemix.types.FrameRate, in_ms: u64 = 0, out_ms: u64 = 0) -> ShowState {
+    let show = ShowState.demo()
+    show.frame_rate = rate
+    let template = score_template()
+    template.animation = freemix.titles.TitleAnimation.empty().with_durations(in_ms, out_ms)
+    template.elements.push(freemix.titles.Element.new_clock(freemix.titles.ElementId.new(1), "Left",
+        freemix.titles.Bounds.new(0, 0, 200, 40), freemix.titles.ClockSpec {
+            direction: .CountDown, start_value_ms: 300_000, starts_at_ms: 0, format: .MinutesSeconds,
+        }, freemix.titles.TextStyle.new("Sans", 20, freemix.titles.COLOR_WHITE)))
+    show = ok(show, .AddTitle { input: input6(), name: "Countdown", template }).show
+    ok(show, .TitleTake { input: input6(), channel: 1 }).show
+}
+
+priv fn ttm_run(mut show: ShowState, frames: u64) {
+    let runtime = EngineRuntime.new()
+    for _ in 0..frames {
+        let frame = show.current_frame + 1
+        let _ = tick_show(mut show, mut runtime, frame, 0)
+    }
+}
+
+priv fn ttm_ms(show: ShowState) -> u64 { show.titles[0].runtime.playback.scene_time_ms }
+priv fn ttm_left(show: ShowState) -> str { show.titles[0].runtime.scene_clock_text(freemix.titles.ElementId.new(1)) ?? "" }
+
+/// Five minutes end with frame `frames` and not with the one before it.
+priv fn ttm_countdown(rate: freemix.types.FrameRate, frames: u64) {
+    let show = ttm_show(rate)
+    assert ttm_left(show) == "05:00"
+    ttm_run(mut show, frames - 1)
+    assert ttm_left(show) == "00:01"
+    ttm_run(mut show, 1)
+    assert ttm_left(show) == "00:00"
+}
+
+test "title time: five minutes are 9,000 frames at 30 fps" { ttm_countdown(freemix.types.FPS_30, 9_000) }
+
+test "title time: five minutes are 18,000 frames at 60 fps" { ttm_countdown(freemix.types.FPS_60, 18_000) }
+
+test "title time: five minutes are exact at NTSC and film rates and stay so at 25 fps" {
+    // 300 s are 8,991.009 frames at 30000/1001, so the last of them is needed.
+    ttm_countdown(freemix.types.FPS_2997, 8_992)
+    ttm_countdown(freemix.types.FrameRate { num: 24, den: 1 }, 7_200)
+    ttm_countdown(freemix.types.FPS_25, 7_500)
+}
+
+test "title time: frames that a late host skips count, and half speed loses nothing" {
+    let show = ttm_show(freemix.types.FPS_60)
+    let runtime = EngineRuntime.new()
+    let _ = tick_show(mut show, mut runtime, 3_600, 0)
+    assert ttm_ms(show) == 60_000
+    // A repeated or earlier frame is one frame, as for the production clocks.
+    for frame in [3_600u64, 1, 2] { let _ = tick_show(mut show, mut runtime, frame, 0) }
+    assert ttm_ms(show) == 60_050
+    let slow = ok(ttm_show(freemix.types.FPS_60), .TitleSetSpeed { input: input6(), speed_permille: 500 }).show
+    ttm_run(mut slow, 600)
+    assert ttm_ms(slow) == 5_000
+    // Slower than one millisecond in a frame, which used to stand still.
+    let crawl = ok(ttm_show(freemix.types.FPS_60), .TitleSetSpeed { input: input6(), speed_permille: 50 }).show
+    ttm_run(mut crawl, 600)
+    assert ttm_ms(crawl) == 500
+}
+
+test "title time: In and Out last as many frames as they say, also on a channel that cuts" {
+    let show = ttm_show(freemix.types.FPS_60, 1_000, 500)
+    ttm_run(mut show, 59)
+    assert show.titles[0].runtime.playback.state == .In
+    ttm_run(mut show, 1)
+    assert show.titles[0].runtime.playback.state == .OnAir
+    // 40 more frames, so that Out starts within a millisecond.
+    ttm_run(mut show, 40)
+    assert odk_quiet(mut show, 1, .Off { cut: false }) == "ok"
+    ttm_run(mut show, 29)
+    assert show.titles[0].runtime.playback.state == .Out && show.switcher.overlays[0].active
+    ttm_run(mut show, 1)
+    assert show.titles[0].runtime.playback.state == .OffAir && !show.switcher.overlays[0].active
+    assert ttm_ms(show) == 2_166
+}
+
+test "title time: an edit, its undo and its redo keep the time, also the part of a millisecond" {
+    let show = ttm_show(freemix.types.FPS_60)
+    // 100 frames are 1,666.67 ms, and 20 more make two seconds.
+    ttm_run(mut show, 100)
+    let playback = show.titles[0].runtime.playback
+    let edit = EngineCommand.SetTitleAnimation { input: input6(), animation: .Some(freemix.titles.TitleAnimation.empty().with_stagger(5)) }
+    show = ld_redo(ld_undo(ok(show, edit).show))
+    assert show.titles[0].runtime.playback == playback
+    ttm_run(mut show, 20)
+    assert ttm_ms(show) == 2_000
+    show = ld_undo(show)
+    ttm_run(mut show, 60)
+    assert ttm_ms(show) == 3_000
+}
+
+test "replay deck: its clock keeps the show's rate forwards, backwards and at half speed" {
+    for (permille, from, end) in [(1000i64, 0u64, 10_000u64), (-1000, 60_000, 50_000), (500, 0, 5_000)] {
+        let show = ShowState.demo()
+        show.frame_rate = freemix.types.FPS_60
+        show.replay = ShowReplay { mode: .ReplayOutput, position_ms: from, duration_ms: 100_000, speed_permille: permille, playing: true }
+        ttm_run(mut show, 600)
+        assert show.replay.position_ms == end
+    }
+}

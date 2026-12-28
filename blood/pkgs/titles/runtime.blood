@@ -70,6 +70,11 @@ pub fn TitleRuntime.advance(mut r: TitleRuntime, delta_ms: u64) -> u64 {
     r.playback.advance(delta_ms)
 }
 
+/// See `TitlePlayback.advance_frames`.
+pub fn TitleRuntime.advance_frames(mut r: TitleRuntime, frames: u64, rate: freemix.types.FrameRate) -> u64 {
+    r.playback.advance_frames(frames, rate)
+}
+
 pub fn TitleRuntime.set_speed_permille(mut r: TitleRuntime, speed_permille: u64) {
     r.playback.set_speed_permille(speed_permille)
 }
@@ -112,7 +117,7 @@ pub fn TitleRuntime.paint_order(r: TitleRuntime) -> Vec<ElementId> {
 
 /// Keyframes follow the current phase, even when the scene has been on air for hours.
 pub fn TitleRuntime.pose(r: TitleRuntime, element: ElementId) -> ElementPose {
-    sample_scene_pose(r.scene.clone(), element, r.playback.phase_elapsed_ms, r.playback.animation_phase())
+    sample_scene_pose(r.scene.clone(), element, r.playback.phase_elapsed_ms, r.playback.animation_phase(), r.playback.parts.phase)
 }
 
 /// Samples an element's pose at an explicit title-local time.
@@ -121,6 +126,7 @@ pub fn sample_scene_pose(
     element: ElementId,
     time_ms: u64,
     phase: AnimationPhase,
+    part: MsPart = MsPart {},
 ) -> ElementPose {
     let index: u64 = 0
     let found: u64 = 0
@@ -131,7 +137,7 @@ pub fn sample_scene_pose(
         }
         index += 1
     }
-    sample_pose(scene.animation, element, found, time_ms, phase)
+    sample_pose(scene.animation, element, found, time_ms, phase, part)
 }
 
 /// Text of every production-clock element in the scene, evaluated at the
