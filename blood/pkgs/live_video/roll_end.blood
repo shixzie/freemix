@@ -1,0 +1,47 @@
+namespace freemix.live_video
+
+// When a credit roll that runs once has gone through. Only the renderer knows:
+// the length depends on the fonts. The box is empty from then on and the
+// channel stays on, so the operator is told.
+
+/// The title time at which the rolls of an input were seen to be over.
+@derive(Copy)
+priv struct RollEnd {
+    input: freemix.types.InputId
+    revision: u64
+    from_ms: u64
+}
+
+/// Keeps what the picture just drawn says about the title at `t`. A Stinger
+/// draws a title at a time of its own, which says nothing about the show's.
+priv fn note_roll(mut cache: Cache, show: freemix.engine.ShowState, t: u64, playback: freemix.titles.TitlePlayback) {
+    let over = cache.rolls_over
+    if !over && cache.rolls.is_empty() { return }
+    let input = show.titles[t].input
+    if playback.scene_time_ms != show.titles[t].runtime.playback.scene_time_ms { return }
+    let end = RollEnd { input, revision: show.titles[t].runtime.scene.fields.revision, from_ms: playback.scene_time_ms }
+    for i in 0..cache.rolls.len() {
+        let known = cache.rolls[i]
+        if known.input != input { continue }
+        if !over {
+            let _ = cache.rolls.try_remove(i)
+        } else if known.revision != end.revision || known.from_ms > end.from_ms {
+            cache.rolls[i] = end
+        }
+        return
+    }
+    if over { cache.rolls.push(end) }
+}
+
+/// The inputs whose credit rolls have gone through and that are still on air.
+/// A new take or another text starts the roll again and takes the input out.
+pub fn Cache.ended_rolls(cache: Cache, show: freemix.engine.ShowState) -> Vec<freemix.types.InputId> {
+    let out: Vec<freemix.types.InputId> = []
+    for end in cache.rolls {
+        let .Some(t) = show.title_index(end.input) else { continue }
+        let playback = show.titles[t].runtime.playback
+        if !(playback.state is .In | .OnAir | .Out) { continue }
+        if show.titles[t].runtime.scene.fields.revision == end.revision && playback.scene_time_ms >= end.from_ms { out.push(end.input) }
+    }
+    move out
+}

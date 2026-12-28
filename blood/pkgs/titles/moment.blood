@@ -11,21 +11,28 @@ pub struct TitleMoment {
     /// What the clocks read and how far the tickers have come, and the part of
     /// a millisecond that belongs to `time_ms`. Empty without any.
     pub live: str
+    /// How far the rolls that run once have come. Apart from `live`, because it
+    /// no longer matters when they are over: see `TitleFrame.rolls_over`.
+    pub rolls: str = ""
 }
 
 /// Clocks and crawls follow scene time. Only keyframes restart at Off.
 pub fn TitleScene.moment(scene: TitleScene, time_ms: u64, phase: AnimationPhase,
     phase_elapsed_ms: Option<u64> = .None, parts: TitleParts = TitleParts {}) -> TitleMoment {
     let live: str = ""
+    let rolls: str = ""
     for element in scene.elements {
         match element.kind {
             .Clock { spec } => live.push("${evaluate_clock(spec, time_ms)}\n")
             .ProductionClock { spec } => live.push("${evaluate_production_clock(spec, time_ms)}\n")
-            .Ticker { spec, .. } => live.push("${ticker_distance_px(spec, time_ms, parts.scene)}\n")
+            .Ticker { spec, .. } => {
+                let line = "${ticker_distance_px(spec, time_ms, parts.scene)}\n"
+                if spec.direction == .UpOnce { rolls.push(line) } else { live.push(line) }
+            }
             _ => {}
         }
     }
-    let still = TitleMoment { time_ms: 0, phase: .Hold, live }
+    let still = TitleMoment { time_ms: 0, phase: .Hold, live, rolls }
     let anim = scene.animation
     if phase == .Hold || anim.tracks.is_empty() { return still }
     // The last keyframe that is reached, and the longest wait before one starts.
@@ -45,9 +52,9 @@ pub fn TitleScene.moment(scene: TitleScene, time_ms: u64, phase: AnimationPhase,
     let fine = if part.part == 0 { still.live.clone() } else { "${still.live}${part.part}/${part.whole}\n" }
     let gone = wait.saturating_add(anim.out_duration_ms)
     match phase {
-        .In => if elapsed >= end { still } else { TitleMoment { time_ms: elapsed, phase: .In, live: fine } }
-        .Out => if elapsed >= gone { TitleMoment { time_ms: gone, phase: .Out, live: still.live.clone() } }
-            else { TitleMoment { time_ms: elapsed, phase: .Out, live: fine } }
+        .In => if elapsed >= end { still } else { TitleMoment { time_ms: elapsed, phase: .In, live: fine, rolls: still.rolls.clone() } }
+        .Out => if elapsed >= gone { TitleMoment { time_ms: gone, phase: .Out, live: still.live.clone(), rolls: still.rolls.clone() } }
+            else { TitleMoment { time_ms: elapsed, phase: .Out, live: fine, rolls: still.rolls.clone() } }
         .Hold => still
     }
 }

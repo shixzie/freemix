@@ -442,6 +442,23 @@ priv fn ticker_origin(ticker: Option<(TickerSpec, u64, MsPart)>, clip: DrawRect,
     .Some(evaluate_ticker_position(spec, time_ms, clip.width, width, part))
 }
 
+priv fn text_flow(ticker: Option<(TickerSpec, u64, MsPart)>) -> TextFlow {
+    let .Some((spec, _, _)) = ticker else { return .Still }
+    if spec.direction.rolls() { .Roll } else { .Crawl }
+}
+
+/// Where the first line of a roll lies below the top of its box; `None` for
+/// any other text.
+priv fn roll_origin(ticker: Option<(TickerSpec, u64, MsPart)>, box_height: u64, height: u64, mut rolls: RollNotes) -> Option<i64> {
+    let .Some((spec, time_ms, part)) = ticker else { return .None }
+    if !spec.direction.rolls() { return .None }
+    let (below, gone) = roll_place(spec, time_ms, part, box_height, height)
+    if spec.direction == .UpOnce {
+        if gone { rolls.over = true } else { rolls.running = true }
+    }
+    .Some(below)
+}
+
 fn draw_text_in_rect(
     mut pixels: Vec<u8>,
     canvas_w: u64,
@@ -464,30 +481,20 @@ fn draw_text_in_rect(
     if font is .None && !text.is_empty() {
         report(mut notes.diagnostics, TitleDiagnostic.FontFallback { element, family: style.font_family.clone() })
     }
-    let faces = assets.face_order(font, style)
-    let shaped = shape_text(assets, faces, text, style.ellipsis)
-    // A ticker is one line that scrolls through its box, so it never wraps.
+    let flow = text_flow(ticker)
     let box_w: u64 = clip.width.to_u64()
-    let wrap: u64 = if ticker.is_some() { 0 } else { box_w }
-    let max_lines = style.max_lines.to_u64()
-    let size = style.size_px
-    let metrics = face_metrics(assets, font, style, size)
-    let pixels_at = size_glyphs(assets, shaped.glyphs, metrics)
-    let laid = layout_shaped(shaped, pixels_at, metrics, wrap, max_lines)
-    if style.auto_fit_min_px > 0 {
-        while size > style.auto_fit_min_px && ((ticker.is_none() && laid.width_px > box_w) || laid.height_px > clip.height.to_u64()) {
-            size -= 1
-            metrics = face_metrics(assets, font, style, size)
-            pixels_at = size_glyphs(assets, shaped.glyphs, metrics)
-            laid = layout_shaped(shaped, pixels_at, metrics, wrap, max_lines)
-        }
-    }
-    let forced_x = ticker_origin(ticker, clip, shaped, pixels_at)
-    let told = if laid.ellipsis_applied { shaped.issues.len() } else { shaped.text_issues }
-    for i in 0..told { notes.warn(element, shaped.issues[i]) }
+    let box_h: u64 = clip.height.to_u64()
+    // Only a ticker is drawn again although its text stays the same.
+    let block = if flow == .Still { shape_block(assets, text, style, box_w, box_h, flow) }
+        else { notes.art.take_text(assets, text, style, box_w, box_h, flow) }
+    let size = block.metrics.font_size_px
+    let forced_x: Option<i64> = if flow == .Crawl { ticker_origin(ticker, clip, block.shaped, block.pixels) } else { .None }
+    let told = if block.laid.ellipsis_applied { block.shaped.issues.len() } else { block.shaped.text_issues }
+    for i in 0..told { notes.warn(element, block.shaped.issues[i]) }
+    for scalar in block.missing { report(mut notes.diagnostics, TitleDiagnostic.MissingGlyph { element, scalar }) }
 
     // Only glyphs that can touch the visible box are rasterized.
-    let reach: i64 = 2 * size.to_i64() * std.num.max(metrics.char_width_factor_permille.to_i64(), 1000) / 1000
+    let reach: i64 = 2 * size.to_i64() * std.num.max(block.metrics.char_width_factor_permille.to_i64(), 1000) / 1000
     let shadow_x: i64 = 0
     let shadow_y: i64 = 0
     if style.shadow is .Some(shadow) {
@@ -500,57 +507,48 @@ fn draw_text_in_rect(
     let max_y = std.num.min(clip.y + clip.height.to_i64(), canvas_h.to_i64()) + reach - std.num.min(shadow_y, 0)
 
     // Glyphs from other faces share the styled face's baseline.
-    let baseline = face_baseline(assets, faces[0], metrics)
+    let baseline = face_baseline(assets, block.faces[0], block.metrics)
     let placed: Vec<PlacedGlyph> = []
-    let line_y = clip.y + align_block_y(laid.height_px, clip.height.to_u64(), style.alignment.vertical)
-    for line in laid.lines {
+    let line_height = block.laid.line_height_px.to_i64()
+    let next_y = clip.y + (roll_origin(ticker, box_h, block.laid.height_px, mut notes.rolls) ??
+        align_block_y(block.laid.height_px, box_h, style.alignment.vertical))
+    for line in block.laid.lines {
+        let line_y = next_y
+        next_y += line_height
+        // A long roll has many lines that nobody sees.
+        if line_y < min_y { continue }
+        if line_y > max_y { break }
         let line_x = match forced_x {
             .Some(x) => clip.x + x
             .None => clip.x + align_line_x(line.width, box_w, style.alignment.horizontal)
         }
         for glyph in line.glyphs {
-            let g = shaped.glyphs[glyph.source]
-            if g.missing != 0 { report(mut notes.diagnostics, TitleDiagnostic.MissingGlyph { element, scalar: g.missing }) }
+            let g = block.shaped.glyphs[glyph.source]
             if g.kind != .Ink { continue }
-            let sized = pixels_at[glyph.source]
-            let y = line_y + sized.dy + baseline - face_baseline(assets, g.face, metrics)
+            let sized = block.pixels[glyph.source]
+            let y = line_y + sized.dy + baseline - face_baseline(assets, g.face, block.metrics)
             // Faces without an ellipsis draw it as three dots.
             let count: i64 = if g.dots { 3 } else { 1 }
             let k: i64 = 0
             while k < count {
                 let x = line_x + glyph.x + k * (sized.advance.to_i64() / 3)
-                if x >= min_x && x <= max_x && line_y >= min_y && line_y <= max_y {
-                    placed.push(PlacedGlyph { face: g.face, glyph: g.glyph, ch: g.ch, x, y })
-                }
+                if x >= min_x && x <= max_x { placed.push(PlacedGlyph { face: g.face, glyph: g.glyph, ch: g.ch, x, y }) }
                 k += 1
             }
         }
-        line_y += laid.line_height_px.to_i64()
     }
 
-    let fills: Map<u64, GlyphMask> = Map.new()
-    let outlines: Map<u64, GlyphMask> = Map.new()
-    for glyph in placed {
-        if fills.contains(glyph.key()) { continue }
-        let mask = if glyph.face == BUILTIN_FACE {
-            bitmap_mask(glyph.glyph.to_u32(), metrics)
-        } else {
-            match assets.fonts[glyph.face].face.rasterize(glyph.glyph, metrics) {
-                .Some(drawn) => drawn
-                .None => {
-                    report(mut notes.diagnostics, TitleDiagnostic.MissingGlyph { element, scalar: glyph.ch })
-                    GlyphMask.empty()
-                }
+    block.rasterize(assets, placed)
+    if !block.undrawn.is_empty() {
+        for glyph in placed {
+            if block.undrawn.any({ u => u.0 == glyph.key() }) {
+                report(mut notes.diagnostics, TitleDiagnostic.MissingGlyph { element, scalar: glyph.ch })
             }
         }
-        if style.outline is .Some(outline) {
-            outlines.insert(glyph.key(), mask.dilated(outline.width_px))
-        }
-        fills.insert(glyph.key(), mask)
     }
     if style.shadow is .Some(shadow) {
         for glyph in placed {
-            let found = if style.outline is .Some(_) { outlines.get_view(glyph.key()) } else { fills.get_view(glyph.key()) }
+            let found = if style.outline is .Some(_) { block.outlines.get_view(glyph.key()) } else { block.fills.get_view(glyph.key()) }
             if found is .Some(mask) {
                 draw_mask(
                     mut pixels, canvas_w, canvas_h, clip, mask,
@@ -561,17 +559,19 @@ fn draw_text_in_rect(
     }
     if style.outline is .Some(outline) {
         for glyph in placed {
-            if outlines.get_view(glyph.key()) is .Some(mask) {
+            if block.outlines.get_view(glyph.key()) is .Some(mask) {
                 draw_mask(mut pixels, canvas_w, canvas_h, clip, mask, glyph.x, glyph.y, outline.color, opacity)
             }
         }
     }
     for glyph in placed {
-        if fills.get_view(glyph.key()) is .Some(mask) {
+        if block.fills.get_view(glyph.key()) is .Some(mask) {
             draw_mask(mut pixels, canvas_w, canvas_h, clip, mask, glyph.x, glyph.y, color, opacity)
         }
     }
-    laid.height_px
+    let used = block.laid.height_px
+    if flow != .Still { notes.art.keep_text(move block) }
+    used
 }
 
 /// Scales a non-zero length without letting it reach zero.
@@ -864,6 +864,9 @@ pub struct TitleFrame {
     /// Drawings that lost something, by element: too much detail, or features
     /// an SVG layer does without.
     pub drawing_warnings: Vec<TitleDrawingWarning> = []
+    /// The title has credit rolls that run once, and all of them have gone
+    /// through: from this moment on they change nothing.
+    pub rolls_over: bool = false
 }
 
 /// Renders one title frame without supplied assets: text uses the built-in
@@ -962,7 +965,7 @@ fn paint_scene(scene: TitleScene, assets: TitleAssets, options: RenderOptions, m
     }
     TitleFrame {
         video, diagnostics: std.mem.take(mut notes.diagnostics), shape_warnings: std.mem.take(mut notes.shaping),
-        drawing_warnings: std.mem.take(mut notes.drawings),
+        drawing_warnings: std.mem.take(mut notes.drawings), rolls_over: notes.rolls.over && !notes.rolls.running,
     }
 }
 

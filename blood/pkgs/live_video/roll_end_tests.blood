@@ -1,0 +1,60 @@
+namespace freemix.live_video
+
+/// A title of input 3 on overlay 1 whose roll of two pixels a frame passes a
+/// box of 20 pixels, one line of 18.
+priv fn roll_show(once: bool) -> freemix.engine.ShowState fails { freemix.titles.InstantiateError } {
+    let show = test_show()
+    show.frame_rate = freemix.types.FPS_60
+    show.inputs[2].source = .Title
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "Credits", 320, 20, freemix.titles.COLOR_TRANSPARENT)
+    let field = freemix.titles.FieldId.new(1)
+    template.fields.push(freemix.titles.FieldDefinition.new(field, "Credits", freemix.titles.FieldValue.Text("HHHH")))
+    template.elements.push(freemix.titles.Element.new_ticker(freemix.titles.ElementId.new(1), "Credits",
+        freemix.titles.Bounds.new(0, 0, 320, 20), freemix.titles.TickerSpec {
+            field, direction: if once { .UpOnce } else { .Up }, pixels_per_second: 120, gap_px: 4, starts_at_ms: 0,
+        }, freemix.titles.TextStyle.new("Sans", 14, freemix.titles.COLOR_WHITE)))
+    let runtime = freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(1))?
+    runtime.take_air()
+    show.titles.push(freemix.engine.ShowTitle { input: freemix.switcher.input(3), runtime, template_id: 1, on_air_channel: .Some(1) })
+    move show
+}
+
+test "roll end: the input is named from the frame on which the roll is over, and the empty picture is drawn once" {
+    let show = roll_show(true)?
+    let cache = Cache.new()
+    let engine = freemix.engine.EngineRuntime.new()
+    let c = owned_canvas(320, 20)
+    // 20 + 18 pixels at two a frame: over on frame 19.
+    for n in 1..=60u64 {
+        let _ = freemix.engine.tick_show(mut show, mut engine, n, 0)
+        let picture = live_title_picture(mut cache, c, show, 0, show.titles[0].runtime.playback)?
+        let inked = picture.data.any({ b => b != 0 })
+        assert inked == (n < 17)
+        let ended = cache.ended_rolls(show)
+        assert ended.contains(freemix.switcher.input(3)) == (n >= 19) && ended.len() < 2
+    }
+    assert cache.titles.renders == 19 && cache.titles.hits == 41
+    // Another take runs it again, and one that is off is not reported.
+    show.titles[0].runtime.take_air()
+    assert cache.ended_rolls(show).is_empty()
+    let _ = live_title_picture(mut cache, c, show, 0, show.titles[0].runtime.playback)?
+    assert cache.rolls.is_empty()
+}
+
+test "roll end: a title that is taken off is not named, and a repeating roll never is" {
+    let show = roll_show(true)?
+    let cache = Cache.new()
+    let c = owned_canvas(320, 20)
+    show.titles[0].runtime.playback.scene_time_ms = 1_000
+    let _ = live_title_picture(mut cache, c, show, 0, show.titles[0].runtime.playback)?
+    assert cache.ended_rolls(show).len() == 1
+    show.titles[0].runtime.off_air()
+    assert show.titles[0].runtime.playback.state == .OffAir && cache.ended_rolls(show).is_empty()
+    let again = roll_show(false)?
+    let other = Cache.new()
+    for ms in [0u64, 300, 1_000, 5_000] {
+        again.titles[0].runtime.playback.scene_time_ms = ms
+        let _ = live_title_picture(mut other, c, again, 0, again.titles[0].runtime.playback)?
+        assert other.ended_rolls(again).is_empty()
+    }
+}

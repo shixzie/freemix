@@ -77,12 +77,32 @@ fn ticker_distance_px(spec: TickerSpec, time_ms: u64, part: MsPart) -> u64 {
     crawl_distance_px(elapsed, speed) + (rest * part.whole + part.part * speed) / (1000 * part.whole)
 }
 
+/// Where the first line of a roll lies below the top of its box, and whether
+/// the roll has gone through for good. It starts at the lower edge, out of
+/// sight, and a round turns over while the box is empty.
+fn roll_place(spec: TickerSpec, time_ms: u64, part: MsPart, box_height: u64, content_height: u64) -> (i64, bool) {
+    let distance = ticker_distance_px(spec, time_ms, part)
+    if spec.direction == .UpOnce {
+        let way = box_height.saturating_add(content_height)
+        return (box_height.to_i64() - std.num.min(distance, way).to_i64(), distance >= way)
+    }
+    let cycle = roll_cycle_px(box_height, content_height, spec.gap_px.to_u64())
+    (box_height.to_i64() - (distance % cycle).to_i64(), false)
+}
+
+/// Whether the scene has a credit roll that ends.
+pub fn TitleScene.rolls_once(scene: TitleScene) -> bool {
+    for element in scene.elements { if element.kind is .Ticker { spec } && spec.direction == .UpOnce { return true } }
+    false
+}
+
 /// Position of a template ticker field relative to its viewport, mirroring
 /// the reference `evaluate_ticker_position`.
 ///
 /// A left-moving ticker starts at the right edge (`viewport_width`) at its
 /// start time and wraps after clearing the left edge plus `gap_px`; a
-/// right-moving ticker is the mirror image starting at `-content_width`.
+/// right-moving ticker is the mirror image starting at `-content_width`. A
+/// roll does not move sideways.
 pub fn evaluate_ticker_position(
     spec: TickerSpec,
     scene_time_ms: u64,
@@ -98,6 +118,7 @@ pub fn evaluate_ticker_position(
     match spec.direction {
         .Left => viewport_width.to_i64() - distance.to_i64()
         .Right => 0 - content_width.to_i64() + distance.to_i64()
+        .Up | .UpOnce => 0
     }
 }
 

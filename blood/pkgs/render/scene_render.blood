@@ -124,6 +124,10 @@ pub struct TitleRenderCacheEntry {
     pub drawing_warnings: Vec<freemix.titles.TitleDrawingWarning> = []
     /// Set once the picture is used again. See `TitleRenderCache.picture_key`.
     pub content: Option<freemix.compositor.PictureKey> = .None
+    /// Credit rolls that run once were over at this title time, and they change
+    /// nothing afterwards. `steady` is what may still change.
+    priv over_ms: Option<u64> = .None
+    priv steady: str = ""
     /// The pixels are with a caller that will give them back.
     priv lent: bool = false
     /// Wanted twice at once before, so it is copied from then on.
@@ -343,12 +347,15 @@ pub fn render_title_cached_with(
     key.asset_revision = asset_revision
     let known = find_title_source(cache, scene)
     key.animation = known ?? 0
-    let readings = if moment.live.is_empty() { clock_readings.clone() } else { "${clock_readings}\n\n${moment.live}" }
+    let steady = if moment.live.is_empty() { clock_readings.clone() } else { "${clock_readings}\n\n${moment.live}" }
+    let readings = if moment.rolls.is_empty() { steady.clone() } else { "${steady}\n\n${moment.rolls}" }
     cache.picture_key = .None
     let lend = std.mem.replace(mut cache.lend, false)
     let popular = false
     for i in 0..cache.entries.len() {
-        if known.is_none() || cache.entries[i].key != key || cache.entries[i].clock_readings != readings { continue }
+        if known.is_none() || cache.entries[i].key != key { continue }
+        let over = cache.entries[i].over_ms is .Some(from) && time_ms >= from && cache.entries[i].steady == steady
+        if !over && cache.entries[i].clock_readings != readings { continue }
         if cache.entries[i].lent {
             popular = true
             continue
@@ -362,7 +369,7 @@ pub fn render_title_cached_with(
         let entry = cache.entries[i]
         let frame = freemix.titles.TitleFrame {
             video: move video, diagnostics: entry.diagnostics.clone(), shape_warnings: entry.shape_warnings.clone(),
-            drawing_warnings: entry.drawing_warnings.clone(),
+            drawing_warnings: entry.drawing_warnings.clone(), rolls_over: entry.over_ms.is_some(),
         }
         frame.video.pts_ns = (time_ms % 1_000_000_000).to_i64() * 1_000_000
         cache.picture_key = entry.content
@@ -376,6 +383,7 @@ pub fn render_title_cached_with(
         store_title(mut cache, TitleRenderCacheEntry {
             key, popular, clock_readings: readings, frame: frame.video.clone(), diagnostics: frame.diagnostics.clone(),
             shape_warnings: frame.shape_warnings.clone(), drawing_warnings: frame.drawing_warnings.clone(),
+            over_ms: if frame.rolls_over { .Some(time_ms) } else { .None }, steady: move steady,
         })
         drop_unused_title_sources(mut cache)
     }

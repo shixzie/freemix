@@ -1,0 +1,224 @@
+namespace freemix.titles
+
+// The built-in face at 14 px: a character is 10 px wide and 14 px high, and a
+// line is 18 px. The box begins at (10, 20) and is 40 px wide, four characters.
+
+priv const ROLL_X: u64 = 10
+priv const ROLL_Y: u64 = 20
+priv const ROLL_LINE: u64 = 18
+
+priv struct RollFixture {
+    direction: TickerDirection = .Up
+    height: u32 = 40
+    speed: u32 = 100
+    gap: u32 = 6
+    start_ms: u64 = 0
+}
+
+priv fn roll_title(text: str, f: RollFixture, style: TextStyle) -> TitleScene fails { InstantiateError } {
+    let template = TitleTemplate.new(TemplateId.new(31), "Credits", 60, f.height + 40, COLOR_TRANSPARENT)
+    let field = FieldId.new(1)
+    template.fields.push(FieldDefinition.new(field, "Credits", FieldValue.Text(text.clone())))
+    let spec = TickerSpec { field, direction: f.direction, pixels_per_second: f.speed, gap_px: f.gap, starts_at_ms: f.start_ms }
+    let box = Bounds.new(ROLL_X.to_i32(), ROLL_Y.to_i32(), 40, f.height)
+    template.elements.push(Element.new_ticker(ElementId.new(1), "Credits", box, spec, style))
+    template.instantiate(TitleId.new(1))?
+}
+
+priv fn roll_style() -> TextStyle { TextStyle { size_px: 14, ..TextStyle.default() } }
+
+/// Whether a line of the picture has any ink.
+priv fn roll_row(video: freemix.types.RawVideo, y: u64) -> bool {
+    for x in 0..60u64 { if video.data[(y * 60 + x) * 4 + 3] != 0 { return true } }
+    false
+}
+
+priv fn roll_rows(video: freemix.types.RawVideo) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for y in 0..video.format.dims.height { if roll_row(video, y) { out.push(y) } }
+    move out
+}
+
+/// The first and the last column with ink between two lines of the picture.
+priv fn roll_columns(video: freemix.types.RawVideo, from: u64, to: u64) -> (u64, u64) {
+    let first: u64 = 60
+    let last: u64 = 0
+    for y in from..to {
+        for x in 0..60u64 {
+            if video.data[(y * 60 + x) * 4 + 3] == 0 { continue }
+            first = std.num.min(first, x)
+            last = std.num.max(last, x)
+        }
+    }
+    (first, last)
+}
+
+test "credit roll: the text enters below the box and wraps at its width" {
+    // "HHH HHH" is 70 px wide, so it makes two lines of 30 px.
+    let scene = roll_title("HHH HHH\nHH", RollFixture {}, roll_style())?
+    assert roll_rows(render_scene_at(scene, 0, .Hold)?).is_empty()
+    // One pixel every 10 ms: the first line shows at the lower edge first.
+    for d in 1..=40u64 {
+        let rows = roll_rows(render_scene_at(scene, d * 10, .Hold)?)
+        assert rows[0] == ROLL_Y + 40 - d && rows[rows.len() - 1] < ROLL_Y + 40
+    }
+    let full = render_scene_at(scene, 400, .Hold)?
+    let rows = roll_rows(full)
+    let expected: Vec<u64> = []
+    for line in 0..3u64 { for y in 0..14u64 { if line * ROLL_LINE + y < 40 { expected.push(ROLL_Y + line * ROLL_LINE + y) } } }
+    assert rows == expected
+    assert roll_columns(full, 20, 34) == (10, 39) && roll_columns(full, 38, 52) == (10, 39) && roll_columns(full, 56, 60) == (10, 29)
+}
+
+test "credit roll: each line follows the alignment, and no line is cut or shrunk" {
+    let style = TextStyle { alignment: Alignment.center(), ..roll_style() }
+    let centered = render_scene_at(roll_title("HHH HHH\nHH", RollFixture {}, style)?, 400, .Hold)?
+    assert roll_columns(centered, 20, 34) == (15, 44) && roll_columns(centered, 56, 60) == (20, 39)
+    let plain = roll_title("HHH HHH\nHH", RollFixture {}, roll_style())?
+    let limited = roll_title("HHH HHH\nHH", RollFixture {}, TextStyle { max_lines: 1, auto_fit_min_px: 7, ..roll_style() })?
+    for ms in [200u64, 400, 700] { assert render_scene_at(plain, ms, .Hold)?.data == render_scene_at(limited, ms, .Hold)?.data }
+}
+
+test "credit roll: every pixel of the way moves the picture up by one line, also where it repeats" {
+    let scene = roll_title("HHH HHH\nHH", RollFixture {}, roll_style())?
+    let row = 60 * 4
+    let before = render_scene_at(scene, 0, .Hold)?
+    // Box 40, three lines 54 and gap 6 make a round of 100 pixels.
+    for d in 1..=210u64 {
+        let now = render_scene_at(scene, d * 10, .Hold)?
+        assert now.data[ROLL_Y * row..(ROLL_Y + 39) * row] == before.data[(ROLL_Y + 1) * row..(ROLL_Y + 40) * row]
+        before = move now
+    }
+    for d in [1u64, 40, 93] { assert render_scene_at(scene, d * 10, .Hold)?.data == render_scene_at(scene, d * 10 + 1_000, .Hold)?.data }
+    assert roll_rows(render_scene_at(scene, 930, .Hold)?).len() == 0
+    assert !roll_rows(render_scene_at(scene, 750, .Hold)?).is_empty() && !roll_rows(render_scene_at(scene, 1_010, .Hold)?).is_empty()
+}
+
+test "credit roll: one that runs once leaves the box empty and says so" {
+    let again = roll_title("HHH HHH\nHH", RollFixture {}, roll_style())?
+    let once = roll_title("HHH HHH\nHH", RollFixture { direction: .UpOnce }, roll_style())?
+    let assets = TitleAssets.empty()
+    for d in [0u64, 1, 40, 80, 93] {
+        let frame = render_scene_with(once, assets, RenderOptions.hold(d * 10))?
+        assert frame.video.data == render_scene_at(again, d * 10, .Hold)?.data && !frame.rolls_over
+    }
+    // The lower edge of the third line leaves the box after 40 + 54 pixels.
+    for ms in [940u64, 1_010, 1_400, 360_000_000] {
+        let frame = render_scene_with(once, assets, RenderOptions.hold(ms))?
+        assert roll_rows(frame.video).is_empty() && frame.rolls_over
+    }
+    assert !render_scene_with(again, assets, RenderOptions.hold(940))?.rolls_over
+}
+
+test "credit roll: it waits for its start, and its way is told apart from what else moves" {
+    let late = roll_title("HH", RollFixture { direction: .UpOnce, start_ms: 500 }, roll_style())?
+    assert roll_rows(render_scene_at(late, 500, .Hold)?).is_empty()
+    assert roll_rows(render_scene_at(late, 510, .Hold)?) == [ROLL_Y + 39]
+    let moment = late.moment(510, .Hold)
+    assert moment.live.is_empty() && moment.rolls == "1\n"
+    let again = roll_title("HH", RollFixture {}, roll_style())?.moment(510, .Hold)
+    assert again.live == "51\n" && again.rolls.is_empty()
+}
+
+test "credit roll: the steps are even and the time is right at 25, 29.97, 50, 59.94 and 60 frames a second" {
+    let scene = roll_title("HH", RollFixture { height: 300, speed: 120 }, roll_style())?
+    for rate in [freemix.types.FPS_25, freemix.types.FPS_2997, freemix.types.FPS_50, freemix.types.FPS_5994, freemix.types.FPS_60] {
+        let p = TitlePlayback.new(0, 0)
+        p.take_air()
+        let last: u64 = 0
+        let least = 120 * rate.den / rate.num
+        for n in 1..=60u64 {
+            p.advance_frames(1, rate)
+            let options = RenderOptions { time_ms: p.scene_time_ms, phase: .Hold, parts: p.parts }
+            let rows = roll_rows(render_scene_with(scene, TitleAssets.empty(), options)?.video)
+            let come = ROLL_Y + 300 - rows[0]
+            assert come == n * rate.den * 120 / rate.num
+            assert come - last == least || (120 * rate.den % rate.num != 0 && come - last == least + 1)
+            last = come
+        }
+    }
+}
+
+test "credit roll: a field full of 4,096 characters rolls through to its last line" {
+    let text = repeated("HHH\n", 1_023)
+    text.push("HHHH")
+    assert char_count(text) == MAX_TITLE_TEXT_CHARS
+    let scene = roll_title(text, RollFixture { direction: .UpOnce, speed: 1_000 }, roll_style())?
+    // The last of 1,024 lines reaches the top of the box.
+    let way = 40 + 1_023 * ROLL_LINE
+    let frame = render_scene_with(scene, TitleAssets.empty(), RenderOptions.hold(way))?
+    let expected: Vec<u64> = []
+    for y in 0..14u64 { expected.push(ROLL_Y + y) }
+    assert roll_rows(frame.video) == expected && roll_columns(frame.video, 20, 34) == (10, 49) && !frame.rolls_over
+    assert render_scene_with(scene, TitleAssets.empty(), RenderOptions.hold(way + ROLL_LINE))?.rolls_over
+}
+
+/// Whether a frame drawn with what was kept equals one drawn without.
+priv fn roll_same(scene: TitleScene, assets: TitleAssets, mut kept: DrawingCache) -> bool fails { RenderError } {
+    let options = RenderOptions.hold(300)
+    let again = render_scene_cached(scene, assets, options, mut kept)?
+    again.video.data == render_scene_with(scene, assets, options)?.video.data
+}
+
+test "ticker text: the kept layout draws the same pixels as a fresh one and is made once" {
+    let assets = snapshot_faces()?
+    let style = TextStyle {
+        outline: .Some(TextOutline { color: COLOR_RED, width_px: 2 }),
+        shadow: .Some(TextShadow { color: COLOR_BLUE, offset_x_px: 3, offset_y_px: 2 }),
+        ..TextStyle.new("Main", 14, COLOR_WHITE)
+    }
+    for direction in [TickerDirection.Left, .Right, .Up, .UpOnce] {
+        let scene = roll_title("AAA AAAA AA\nAZ A", RollFixture { direction }, style)?
+        let kept = DrawingCache.new()
+        for step in 0..90u64 {
+            let options = RenderOptions.hold(step * 30)
+            let fresh = render_scene_with(scene, assets, options)?
+            let again = render_scene_cached(scene, assets, options, mut kept)?
+            assert again.video.data == fresh.video.data && again.diagnostics == fresh.diagnostics
+            assert again.shape_warnings == fresh.shape_warnings && again.rolls_over == fresh.rolls_over
+        }
+        assert kept.shaped == 1
+        // A color moves no glyph. The text, the size and the fonts do.
+        scene.elements[0].style.color = COLOR_GREEN
+        assert roll_same(scene, assets, mut kept)?
+        assert kept.shaped == 1
+        scene.elements[0].style.size_px = 15
+        assert roll_same(scene, assets, mut kept)?
+        assert kept.shaped == 2
+        assert roll_same(scene, TitleAssets.empty(), mut kept)?
+        assert kept.shaped == 3
+    }
+}
+
+test "ticker text: a glyph that no face can draw is reported in every frame, and few texts are kept" {
+    let scene = roll_title("A\u{4e00}", RollFixture {}, TextStyle.new("Main", 14, COLOR_WHITE))?
+    let assets = snapshot_faces()?
+    let kept = DrawingCache.new()
+    for ms in [100u64, 110, 120] {
+        let frame = render_scene_cached(scene, assets, RenderOptions.hold(ms), mut kept)?
+        assert frame.diagnostics.contains(TitleDiagnostic.MissingGlyph { element: ElementId.new(1), scalar: 0x4e00 })
+    }
+    for size in 10..40u32 {
+        scene.elements[0].style.size_px = size
+        let _ = render_scene_cached(scene, assets, RenderOptions.hold(100), mut kept)?
+    }
+    assert kept.texts.len() == MAX_KEPT_TEXTS
+}
+
+test "credit roll: the estimate counts the lines in the box and not the ones nobody sees" {
+    let assets = snapshot_faces()?
+    let style = TextStyle { outline: .Some(TextOutline { color: COLOR_RED, width_px: 8 }), ..TextStyle.new("Main", 14, COLOR_WHITE) }
+    let long = roll_title(repeated("AAA\n", 1_000), RollFixture { direction: .UpOnce, speed: 1_000 }, style)?
+    let limit: u64 = 1_000_000_000
+    let middle = assets.draw_work(long, RenderOptions.hold(5_000), limit)?
+    let over = assets.draw_work(long, RenderOptions.hold(100_000), limit)?
+    let flat = roll_title(repeated("AAA\n", 1_000), RollFixture { direction: .Left }, style)?
+    assert middle > over && assets.draw_work(flat, RenderOptions.hold(5_000), limit)? - over > (middle - over) * 50
+}
+
+test "credit roll: a crawl is written to a file as it always was" {
+    let spec = TickerSpec { field: FieldId.new(3), direction: .Right, pixels_per_second: 90, gap_px: 4, starts_at_ms: 7 }
+    assert std.json.encode(spec) == "{\"field\":{\"value\":3},\"direction\":\"Right\",\"pixels_per_second\":90,\"gap_px\":4,\"starts_at_ms\":7}"
+    let once = TickerSpec { direction: .UpOnce, ..spec }
+    assert std.json.decode<TickerSpec>(std.json.encode(once))? == once
+}
