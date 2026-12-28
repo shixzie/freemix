@@ -257,6 +257,12 @@ pub fn main() -> u8 needs { std.sys.Host } {
             }
         }
     }
+    if std.os.linux() && args.len() == 1 && args[0] == "--libraries" {
+        provide { std.Unsafe } { provide { freemix.dynlib.Loader } {
+            std.sys.Stdio.write_out(library_lines([freemix.effects.FX_EGL, freemix.effects.FX_GLEW].to_vec())) catch { _ => return 4 }
+            return 0
+        } }
+    }
     if std.os.linux() && args.len() == 1 && args[0] == "--prove-isf-gl" {
         provide { std.Unsafe } { provide { FxSys, freemix.dynlib.Loader, freemix.confine.Kernel } {
             prove_isf_gl() catch { why => {

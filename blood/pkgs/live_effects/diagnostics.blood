@@ -23,6 +23,7 @@ priv fn refusal(why: str) -> str {
         if why.contains("invalid or oversized image") { return "ISF line ${n}: invalid or oversized image" }
         return "ISF line ${n}: unsupported shader or control"
     }
+    if freemix.effects.faulty_library(why) is .Some(name) { return "The system library ${name} cannot be loaded; freemix-cli doctor says what to install" }
     if why.contains("approval") || why.contains("approved") { return "The approved effect or helper changed" }
     if why.contains("OpenGL") { return "Required OpenGL features are unavailable" }
     if why.contains("FFGL") { return "FFGL refused the selected role, parameter or picture" }

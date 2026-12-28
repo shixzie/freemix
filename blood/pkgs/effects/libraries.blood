@@ -1,0 +1,18 @@
+namespace freemix.effects
+
+// The system's libraries that the helper opens by name while it runs. No linker sees them, so the lists of
+// `tools/package/libraries.tsv` name them for the packages, and `doctor` asks the helper for them.
+
+/// OpenGL without a window. Every visual effect needs it.
+pub const FX_EGL: str = "libEGL.so.1"
+/// FFGL plug-ins share it with the helper. ISF shaders do without it.
+pub const FX_GLEW: str = "libGLEW.so.2.2"
+
+/// What the helper says when one does not open.
+pub fn library_fault(name: str, reason: str) -> str { "cannot load ${name}: ${reason}" }
+
+/// The library that `why` is about, if it is one of these. The name is ours and no text of the helper's.
+pub fn faulty_library(why: str) -> Option<str> {
+    for name in [FX_EGL, FX_GLEW] { if why.starts_with("cannot load ${name}: ") { return .Some(name.clone()) } }
+    .None
+}

@@ -36,6 +36,10 @@ stream needs. Install `ffmpeg` from RPM Fusion (`dnf swap ffmpeg-free ffmpeg
 --allowerasing`). Ubuntu's Chromium is a snap, which FreeMix cannot use for web pages;
 install the `.deb` file of Google Chrome from google.com/chrome. The snap can stay.
 
+No package holds `freemix-fx-host`, the helper for visual effects, so far. Built from the
+sources, it needs `libegl1` (Fedora: `mesa-libEGL`), and for FFGL plug-ins also `libglew2.2`
+(Fedora: `libGLEW`), which the package only suggests. ISF shaders do without the second.
+
 ## Archive
 
 Unpack `freemix-linux.tar.xz` anywhere. Without a service, start it with

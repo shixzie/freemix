@@ -1,0 +1,14 @@
+namespace freemix.live_effects
+
+test "live effects: a missing library of the system is named, and only one of those that the helper needs" {
+    for name in [freemix.effects.FX_EGL, freemix.effects.FX_GLEW] {
+        // The system's reason may hold paths and the word OpenGL. None of it goes on.
+        let why = freemix.effects.library_fault(name, "NotOpened { reason: /usr/lib/x: no OpenGL approved FFGL }")
+        assert refusal(why) == "The system library ${name} cannot be loaded; freemix-cli doctor says what to install"
+    }
+    // The old sentence stays where it is true.
+    assert refusal("no OpenGL 4.1: eglCreateContext") == "Required OpenGL features are unavailable"
+    // A plug-in's own library, and a text that only looks like one of ours.
+    assert refusal("cannot load /home/ana/libGLEW.so.2.2: x") == "The effects helper refused this effect"
+    assert freemix.effects.faulty_library("cannot load libGLEW.so.2.2").is_none() && freemix.effects.faulty_library("no OpenGL 4.1: cannot load libEGL.so.1: x").is_none()
+}

@@ -8525,6 +8525,34 @@ msgctxt "cli.fd3e761cfa6b"
 msgid "the desktop's portal gives no system-wide keys; under Wayland they do not work"
 msgstr "لا تتيح بوابة سطح المكتب المفاتيح العامة للنظام؛ فهي لا تعمل تحت Wayland"
 
+msgctxt "cli.c2e7251dc6bb"
+msgid "the system library {a} cannot be loaded; FFGL plug-ins cannot be visual effects, ISF shaders can"
+msgstr "تعذّر تحميل مكتبة النظام {a}؛ لا يمكن استخدام إضافات FFGL مؤثراتٍ بصرية، أما تظليلات ISF فيمكن"
+
+msgctxt "cli.a4d95609d333"
+msgid "Install the system's package libglew2.2, on Fedora libGLEW."
+msgstr "ثبّت الحزمة libglew2.2 من حزم النظام، وفي Fedora الحزمة libGLEW."
+
+msgctxt "cli.1466575bdb9d"
+msgid "the system library {a} cannot be loaded; there are no visual effects"
+msgstr "تعذّر تحميل مكتبة النظام {a}؛ لا توجد مؤثرات بصرية"
+
+msgctxt "cli.107032c5f15b"
+msgid "Install the system's package libegl1, on Fedora mesa-libEGL."
+msgstr "ثبّت الحزمة libegl1 من حزم النظام، وفي Fedora الحزمة mesa-libEGL."
+
+msgctxt "cli.e7e72ed9cc28"
+msgid "the helper for visual effects does not say which system libraries it finds"
+msgstr "لا يذكر البرنامج المساعد للمؤثرات البصرية أي مكتبات النظام يجدها"
+
+msgctxt "cli.2689abfeb335"
+msgid "Build freemix-fx-host again from the sources of this release."
+msgstr "ابنِ freemix-fx-host من جديد من مصادر هذا الإصدار."
+
+msgctxt "cli.4e6074982346"
+msgid "the system has the libraries for visual effects: {a}"
+msgstr "توجد في النظام مكتبات المؤثرات البصرية: {a}"
+
 msgctxt "cli.78f9191b9d8c"
 msgid "fc-list does not run; the fonts for web pages and presentations are unknown"
 msgstr "لا يعمل fc-list؛ خطوط صفحات الويب والعروض التقديمية غير معروفة"
