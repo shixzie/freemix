@@ -80,6 +80,10 @@ pub struct ControlConfig {
     pub checkpoint_interval_ms: u64
     pub autosave_retain: u64
     pub now_ms: u64
+    /// The script modules, by digest, that the host has tried in a child. No other is read from the project. None: any.
+    pub checked_modules: Option<Vec<str>> = .None
+    /// Modules that the host found damaged when it read the project for that child. They are not read again to say so.
+    pub damaged_modules: Vec<str> = []
 }
 
 pub fn ControlConfig.default_server() -> freemix.protocol.ServerIdentity {
@@ -114,6 +118,18 @@ pub fn ControlConfig.with_server(config: ControlConfig, server: freemix.protocol
 pub fn ControlConfig.with_bundle(config: ControlConfig, root: str) -> ControlConfig {
     let out = config.clone()
     out.bundle_root = .Some(root.clone())
+    out
+}
+
+pub fn ControlConfig.with_checked_modules(config: ControlConfig, modules: Option<Vec<str>>) -> ControlConfig {
+    let out = config.clone()
+    out.checked_modules = modules.clone()
+    out
+}
+
+pub fn ControlConfig.with_damaged_modules(config: ControlConfig, modules: Vec<str>) -> ControlConfig {
+    let out = config.clone()
+    out.damaged_modules = modules.clone()
     out
 }
 
@@ -264,6 +280,7 @@ pub fn ControlCore.new(
         checkpoint_interval_commits: config.checkpoint_interval_commits,
         checkpoint_interval_ms: config.checkpoint_interval_ms,
         autosave_retain: config.autosave_retain,
+        script_files: ScriptFiles { checked: config.checked_modules.clone(), damaged: config.damaged_modules.clone() },
     }
 }
 

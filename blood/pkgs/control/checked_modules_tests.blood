@@ -1,0 +1,138 @@
+namespace freemix.control
+
+priv service CheckedReadCount {
+    fn next() -> u64
+    fn seen() -> u64
+}
+
+priv layer CountedReads: CheckedReadCount {
+    let reads: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn next() -> u64 { reads.with { mut n => n += 1; n } }
+    fn seen() -> u64 { reads.with { n => n } }
+}
+
+/// The disk fails the first `fails` reads of an asset.
+priv layer CheckedReads(fails: u64): freemix.persistence.ProjectPersistence needs { freemix.persistence.ProjectPersistence, CheckedReadCount } {
+    fn load_asset(root: str, hash: str) -> Vec<u8> fails { freemix.persistence.PersistenceError } {
+        if CheckedReadCount.next() <= fails { fail freemix.persistence.PersistenceError.Io { path: hash.clone(), detail: "too many open files" } }
+        freemix.persistence.ProjectPersistence.load_asset(root, hash)?
+    }
+    ..
+}
+
+test "checked modules: only what the host has tried is loaded, and an upload of its own joins it" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let first = sw_core()?
+        let source = sw_send(mut first, WASM_CUTTER)?
+        let digest = sw_digest(sw_bytes(WASM_CUTTER))
+        assert sw_do(mut first, .Admin, "set", sw_set(1, source))? == "accepted"
+        // The file lies in the project and is a good one. That no child has had it is enough.
+        assert freemix.persistence.ProjectPersistence.load_asset(SW_ROOT, digest)?.len() > 0
+        let none: Vec<str> = []
+        let own: Vec<str> = [digest.clone()]
+        let other: Vec<str> = [digest.upper()]
+        let rows: Vec<(Option<Vec<str>>, bool)> = [(.None, true), (.Some(own), true), (.Some(none.clone()), false), (.Some(other), false)]
+        for i in 0..rows.len() {
+            let loaded = rows[i].1
+            let core = recover_control_core(sw_config().with_checked_modules(rows[i].0), SW_ROOT)?
+            assert core.script_modules.index(digest).is_some() == loaded
+            let said = sw_do(mut core, .Admin, "again ${i}", sw_set(2, source))?
+            assert said == if loaded { "accepted" } else { "not_found:source:script_module_missing" }
+            // Neither a trial nor a new authority over the same project gets round it.
+            assert unread_module(core, source).is_empty()
+            if !loaded { assert open_control_project(core, SW_ROOT)?.script_modules.loaded.is_empty() }
+        }
+        let core = recover_control_core(sw_config().with_checked_modules(.Some(none)), SW_ROOT)?
+        assert sw_send(mut core, WASM_CUTTER)? == source
+        assert core.script_modules.index(digest).is_some() && core.script_files.may_read(digest)
+        assert open_control_project(core, SW_ROOT)?.script_modules.index(digest).is_some()
+    }
+}
+
+test "checked modules: a disk that fails is asked again for a module that was checked, and never for another" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let first = sw_core()?
+        let source = sw_send(mut first, WASM_CUTTER)?
+        let digest = sw_digest(sw_bytes(WASM_CUTTER))
+        assert sw_do(mut first, .Admin, "set", sw_set(1, source))? == "accepted"
+        assert freemix.persistence.ProjectPersistence.load_asset(SW_ROOT, digest)?.len() > 0
+        let none: Vec<str> = []
+        let own: Vec<str> = [digest.clone()]
+        // The first read would fail and the second would not. Neither takes place, and the row speaks of no disk.
+        provide { CountedReads } { provide { CheckedReads(1) } {
+            let open = recover_control_core(sw_config().with_checked_modules(.Some(none)), SW_ROOT)?
+            for second in 1..=100u64 {
+                assert sw_issue(mut open, 1)? == "script_module_missing" && unread_module(open, source).is_empty()
+                let _ = tick_control_in_place(mut open, second, second * 1_000)
+            }
+            assert CheckedReadCount.seen() == 0 && open.script_modules.index(digest).is_none()
+        } }
+        provide { CountedReads } { provide { CheckedReads(1) } {
+            let open = recover_control_core(sw_config().with_checked_modules(.Some(own)), SW_ROOT)?
+            assert sw_issue(mut open, 1)? == "script_module_unread" && CheckedReadCount.seen() == 1
+            let _ = tick_control_in_place(mut open, 1, 2_000)
+            assert sw_issue(mut open, 1)? == "" && CheckedReadCount.seen() == 2
+            assert open.script_modules.index(digest).is_some()
+        } }
+    }
+}
+
+test "checked modules: a client gets no piece of one that was not checked, and the file is not read for it" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let first = sw_core()?
+        let source = sw_send(mut first, WASM_CUTTER)?
+        let digest = sw_digest(sw_bytes(WASM_CUTTER))
+        assert sw_do(mut first, .Admin, "set", sw_set(1, source))? == "accepted"
+        let none: Vec<str> = []
+        let own: Vec<str> = [digest.clone()]
+        provide { CountedReads } { provide { CheckedReads(0) } {
+            let core = recover_control_core(sw_config().with_checked_modules(.Some(none)), SW_ROOT)?
+            // The same answer as for a file that is not there.
+            let .Some(.Unknown { script }) = sw_ask(mut core, .Admin, sw_read(0, 1))? else { assert false; return }
+            assert script == 1 && CheckedReadCount.seen() == 0
+            // Sent again, it has been through a trial of its own.
+            assert sw_send(mut core, WASM_CUTTER)? == source
+            let .Some(.Bytes { piece }) = sw_ask(mut core, .Admin, sw_read(0, 1))? else { assert false; return }
+            assert piece.sha256 == digest && piece.data == WASM_CUTTER
+        } }
+        let core = recover_control_core(sw_config().with_checked_modules(.Some(own)), SW_ROOT)?
+        let .Some(.Bytes { piece }) = sw_ask(mut core, .Admin, sw_read(0, 1))? else { assert false; return }
+        assert piece.sha256 == digest && piece.data == WASM_CUTTER
+    }
+}
+
+test "checked modules: one that the host found damaged is named so without a read, and sending it again mends it" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let first = sw_core()?
+        let source = sw_send(mut first, WASM_CUTTER)?
+        let digest = sw_digest(sw_bytes(WASM_CUTTER))
+        assert sw_do(mut first, .Admin, "set", sw_set(1, source))? == "accepted"
+        std.sys.Fs.write_atomic(freemix.persistence.asset_blob_path(SW_ROOT, digest)?, "not a module")?
+        let none: Vec<str> = []
+        let bad: Vec<str> = [digest.clone()]
+        provide { CountedReads } { provide { CheckedReads(0) } {
+            let core = recover_control_core(sw_config().with_checked_modules(.Some(none)).with_damaged_modules(bad), SW_ROOT)?
+            assert sw_issue(mut core, 1)? == "script_module_damaged"
+            // A new authority over the same project knows it too.
+            let next = open_control_project(core, SW_ROOT)?
+            assert sw_issue(mut next, 1)? == "script_module_damaged" && CheckedReadCount.seen() == 0
+            assert sw_send(mut core, WASM_CUTTER)? == source && sw_issue(mut core, 1)? == ""
+        } }
+    }
+}
+
+test "checked modules: a script that names an unchecked one for the first time does not get it read" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let first = sw_core()?
+        // The file is there, and no script has named it yet: nothing is known to be lost.
+        let source = sw_send(mut first, WASM_CUTTER)?
+        let none: Vec<str> = []
+        provide { CountedReads } { provide { CheckedReads(0) } {
+            let core = recover_control_core(sw_config().with_checked_modules(.Some(none)), SW_ROOT)?
+            assert core.script_files.lost.is_empty()
+            assert unread_module(core, source).is_empty() && CheckedReadCount.seen() == 0
+            assert sw_do(mut core, .Admin, "set", sw_set(1, source))? == "not_found:source:script_module_missing"
+            assert CheckedReadCount.seen() == 0
+        } }
+    }
+}

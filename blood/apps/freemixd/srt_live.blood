@@ -108,6 +108,8 @@ priv struct SrtReader {
     dropped: u64 = 0
     underruns: u64 = 0
     stats: freemix.network.SrtReceiveStats = freemix.network.SrtReceiveStats.new()
+    /// The filter that this FFmpeg lacks, once it said so.
+    lacks: str = ""
 }
 
 priv struct SrtTable {
@@ -135,7 +137,7 @@ priv fn srt_decode_args(p: SrtInputPlan) -> Vec<str> {
     if p.grant.video {
         let size = "${c.width}:${c.height}"
         for a in ["-map", "0:V:0", "-vf",
-            "${freemix.live_source.beat_filter(c.rate)}fps=${c.rate.num}/${c.rate.den}:start_time=0,scale=iw*sar:ih,setsar=1,scale=${size}:force_original_aspect_ratio=decrease,format=rgba,pad=${size}:(ow-iw)/2:(oh-ih)/2:color=black@0",
+            "${freemix.live_source.beat_filter(c.rate)}fps=${c.rate.num}/${c.rate.den}:start_time=0,${freemix.live_source.stream_picture(c.width, c.height)}format=rgba,pad=${size}:(ow-iw)/2:(oh-ih)/2:color=black@0",
             "-fps_mode", "passthrough", "-c:v", "rawvideo", "-f", "rawvideo", "pipe:1"] { more.push(a.clone()) }
     }
     if p.grant.audio {
@@ -372,8 +374,9 @@ priv fn srt_step(mut r: SrtReader, id: u64, now_ms: u64) -> Option<freemix.netwo
         let tail = freemix.process.Processes.stderr(id)?
         r.stats.read(tail.bytes.view_of(), tail.dropped)
         if over {
-            return .Some(freemix.network.srt_live_classify(freemix.network.srt_error_text(
-                std.text.from_utf8_lossy(tail.bytes.view_of()))))
+            let said = freemix.network.srt_error_text(std.text.from_utf8_lossy(tail.bytes.view_of()))
+            r.lacks = freemix.network.srt_missing_filter(said) ?? ""
+            return .Some(freemix.network.srt_live_classify(said))
         }
     }
     if r.life.is_connected() { r.stats.sample(now_ms) }
@@ -475,9 +478,15 @@ priv fn srt_take(mut r: SrtReader, samples: u64) -> Option<SrtTick> {
     .Some(tick)
 }
 
+/// The fault's word. A missing filter is named behind it, as in `missing_filter:blend`: that says what to install.
+priv fn srt_fault_word(r: SrtReader) -> Option<str> {
+    let .Some(f) = r.life.fault else { return .None }
+    .Some(if f == .MissingFilter && !r.lacks.is_empty() { "${f.token()}:${r.lacks}" } else { f.token() })
+}
+
 priv fn srt_health(r: SrtReader, now_ms: u64) -> SrtInputHealth {
     SrtInputHealth {
-        state: r.life.state(), fault: if r.life.fault is .Some(f) { .Some(f.token()) } else { .None },
+        state: r.life.state(), fault: srt_fault_word(r),
         generation: r.life.connections, retries: r.life.retries, connected_ms: r.life.connected_ms(now_ms),
         pictures: r.pictures, samples: r.sound_bytes / srt_stride(r.plan), dropped: r.dropped, underruns: r.underruns, buffered: r.frames.len(),
         pace: pace_view(r.pace),

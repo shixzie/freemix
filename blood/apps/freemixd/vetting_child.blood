@@ -12,7 +12,7 @@ priv fn try_input_command(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio, s
         std.sys.Stdio.eprintln("freemixd: try-input is for the daemon's own use")
         return .Some(2)
     }
-    let .Some(bytes) = freemix.vetting.vet_input(what == .Project || what == .Font) else { return .Some(3) }
+    let .Some(bytes) = freemix.vetting.vet_input(what == .Project || what == .Checkpoint || what == .Font, what == .Feed) else { return .Some(3) }
     freemix.vetting.vet_say(bytes.len(), try_input(what, bytes.view_of()))
     .Some(0)
 }
@@ -21,7 +21,8 @@ priv fn try_input_command(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio, s
 priv fn try_input(kind: VetKind, bytes: [u8]) -> freemix.vetting.VetWork needs { std.sys.Fs } {
     let unit = vet_unit(kind)
     let walked: Option<u64> = match kind {
-        .Project => vet_project(bytes),
+        .Project => vet_project(bytes, false),
+        .Checkpoint => vet_project(bytes, true),
         .Edit => vet_edit(bytes),
         .Template => if vet_text(bytes) is .Some(text) { vet_template(text) } else { .None },
         .Playlist => if vet_text(bytes) is .Some(text) && (try freemix.playback.parse_m3u(text)) is .Ok(rows) { .Some(rows.len()) } else { .None },
@@ -39,6 +40,7 @@ priv fn try_input(kind: VetKind, bytes: [u8]) -> freemix.vetting.VetWork needs {
         .Module => vet_module(bytes),
         .Script => vet_script_file(bytes),
         .Catalogue => vet_catalogue(bytes),
+        .Social => if vet_text(bytes) is .Some(text) { vet_social(text) } else { .None },
         .Feed => freemix.data.try_provider_payload(bytes),
         .SelftestTrap => {
             freemix.vetting.vet_trap()
@@ -51,8 +53,8 @@ priv fn try_input(kind: VetKind, bytes: [u8]) -> freemix.vetting.VetWork needs {
 /// What `walked` counts.
 priv fn vet_unit(kind: VetKind) -> str {
     match kind {
-        .Project => "records", .Edit | .Template => "layers", .Playlist => "entries", .Lut => "colours", .Pdf => "pages", .Pptx | .Odp => "slides",
-        .Font => "glyphs", .Picture => "pixels", .Module => "functions", .Script => "lines", .Catalogue => "messages", .Feed => "rows", .SelftestTrap => "nothing",
+        .Project | .Checkpoint => "records", .Edit | .Template => "layers", .Playlist => "entries", .Lut => "colours", .Pdf => "pages", .Pptx | .Odp => "slides",
+        .Font => "glyphs", .Picture => "pixels", .Module => "functions", .Script => "lines", .Catalogue | .Social => "messages", .Feed => "rows", .SelftestTrap => "nothing",
     }
 }
 
@@ -83,6 +85,14 @@ priv fn vet_script(source: str) -> bool {
     let .Ok(program) = freemix.script.parse(source) else { return false }
     let _ = (program.calls(), program.capabilities(), program.verbs(), program.waits())
     true
+}
+
+/// The settings and operators of the launch replace the saved ones after the reading, so the usual ones will do here.
+priv fn vet_social(text: str) -> Option<u64> {
+    let social = freemix.social.SocialAggregator.new(SOCIAL_MAX_PENDING, freemix.social.ContentPolicy.default())
+    let base = freemix.social.ModerationDesk.new(social, freemix.social.DeskConfig.default(), freemix.social.OperatorId.new("daemon")) catch { _ => return .None }
+    let .Ok(archive) = (try freemix.social.SocialArchive.from_document(text, base)) else { return .None }
+    .Some(archive.pictures.len())
 }
 
 priv fn vet_module(bytes: [u8]) -> Option<u64> {
@@ -134,18 +144,30 @@ priv fn vet_template(text: str) -> Option<u64> {
 // ---- A project ---------------------------------------------------------------
 
 /// The start of a project as `serve_approved` makes it, on a copy in memory.
-/// Counts the inputs and the records of the journal.
-priv fn vet_project(bytes: [u8]) -> Option<u64> needs { std.sys.Fs } {
+/// Counts the inputs, the records of the journal, the functions of the modules, the lines of the script log and the saved runs.
+priv fn vet_project(bytes: [u8], discard: bool) -> Option<u64> needs { std.sys.Fs } {
     provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
         if !((try freemix.vetting.vet_unpack(bytes)) is .Ok(true)) { return .None }
+        // Also those that no script names now: an edit can bring one back, and nobody tries it then.
+        let functions: u64 = 0
+        let modules = freemix.persistence.list_assets(freemix.vetting.VET_ROOT) catch { _ => return .None }
+        for asset in modules {
+            let .Ok(module) = (try freemix.persistence.load_asset(freemix.vetting.VET_ROOT, asset.hash)) else { continue }
+            functions += vet_module(module.view_of()) ?? 0
+        }
         let ready = ensure_daemon_bundle(freemix.vetting.VET_ROOT) catch { _ => return .None }
+        if discard && (try freemix.persistence.abandon_to_checkpoint(freemix.vetting.VET_ROOT)).is_err() { return .None }
         let config = freemix.control.ControlConfig.demo().with_bundle(freemix.vetting.VET_ROOT).with_project(ready.project)
         let core = freemix.control.recover_control_core(config, freemix.vetting.VET_ROOT) catch { _ => return .None }
+        let runs = freemix.persistence.read_script_runs(freemix.vetting.VET_ROOT)
+        let log = freemix.persistence.read_script_log(freemix.vetting.VET_ROOT)
+        let kept: u64 = if runs.is_empty() { log.len() } else { log.len() + 1 }
+        core.open_script_files(runs, log)
         for row in core.project_template.inputs {
             if row.kind is .Title { title } && title.design is .Some(design) { let _ = vet_design(design, title) }
         }
         for script in freemix.engine.authority_show_view(core.engine).scripts { let _ = vet_script(script.source) }
         let records = if (try freemix.persistence.scan_journal(freemix.vetting.VET_ROOT)) is .Ok(journal) { journal.records.len() } else { 0 }
-        .Some(core.project_template.inputs.len() + records)
+        .Some(core.project_template.inputs.len() + records + functions + kept)
     }
 }

@@ -1019,7 +1019,23 @@ import, besides the existing add, remove, rename, and reorder):
   reports a source going offline or coming back: `source_missing`,
   `source_changed`, `unsupported`, `decode_failed`, `tool_unavailable`
   (mapped from media faults; a media input that ticks again is back), and
-  `device_unavailable`, `network_unavailable` for the media plane. Offline
+  `device_unavailable`, `network_unavailable` for the media plane. A network
+  source says which of these it is: `login_refused`, `certificate_untrusted`,
+  `source_missing` (the server has no such stream, or none yet),
+  `tool_unavailable`, `unsupported`, or `network_unavailable` when nobody
+  answers or the connection is lost. An SRT server that refuses the passphrase
+  gives `login_refused`; many answer a wrong login, which SRT puts into the
+  stream ID, just as a stream that nobody sends, and then it is
+  `source_missing`. A refusal of the login that is only a server's words and no
+  number of the protocol (RTMP has none) makes the next tries rare, and never
+  ends them. `unsupported` is also said when an `https` address with a login
+  sends no stream but a page or a playlist: FFmpeg does not check the
+  certificates of a playlist's further connections, so the login goes no
+  further. The address of the stream itself helps, or for a playlist a name that
+  ends in `.m3u8` and `allow_unchecked_tls` in the login's file. How often a network source is tried again is its
+  `reconnect_attempts`, 0 unless the project says otherwise (`source admit NAME
+  network URL retries=N` in `freemix-cli`): then every one of these reasons
+  stays until the input is closed and opened. Offline
   is runtime state and never persisted.
 - Realization: a paused input holds its last frame (its media transport
   stops moving while it keeps its play state); a closed input releases its
@@ -1370,7 +1386,15 @@ Protocol 2.46 adds network stream inputs (IN-015).
   the last picture, `black` shows black; audio fades to silence either
   way). The URL is at most 512 bytes of printable ASCII with a host, and its
   scheme is `rtsp`, `rtp`, `udp`, `tcp`, `http`, or `https` (a `.m3u8`
-  path is HLS). Both sides validate every field; the engine also refuses a
+  path is HLS). `rtp` and `tcp` carry an MPEG transport stream and are written
+  as `rtp://HOST:PORT` and `tcp://HOST:PORT`. FreeMix calls a TCP server and
+  never waits for a TCP caller. RTP that carries a bare codec, such as H.264,
+  needs a session description that FreeMix does not take: it is `unsupported`.
+  A unicast `udp` or `rtp` address takes its port on this computer, and `rtp`
+  the next one too, for RTCP: inputs on ports 5004 and 5005 cannot both open.
+  A port that is taken is `network_unavailable`, as the other faults of a
+  connection are; the media status says `SourceError.Busy` and the daemon's log
+  names the port. Both sides validate every field; the engine also refuses a
   transport hint on a non-RTSP URL.
 - `add_input` takes `kind=network_stream` with the configuration fields and
   the full URL. `payload=input_stream_set` with `input`, an optional `url`,
@@ -5479,6 +5503,13 @@ implementation). Each part adds its sentence here when it lands.
   (advanced between samples and still accepting work) and
   `encoder.hardware_draining` (stopping), with `encoder.hardware_limit`
   unavailable when the device session limit cannot be measured.
+- A Stinger row of a snapshot or a status sample can have `clip`, only while a
+  preloaded slot is not ready: `Loading` with `frames` read so far and `of`,
+  about how many the file has (0 if that is not known), or `Refused` with
+  `fault`: `Capacity`, `TooLarge`, `NotFound`, `Denied`, `Unsupported`,
+  `Empty`, `Damaged`, `Changed`, `Failed`, or `Offline` with the `reason` of
+  the input's availability. `readiness` stays `Missing` meanwhile, because the
+  fallback for missing media applies. Durable events never carry `clip`.
 - On a running local `pipewire/NAME` video bridge the optional daemon
   report field `device_ports[].device.transport` is `pipewire_shm` for a
   negotiated PipeWire shared memory connection. A `syphon/NAME` bridge
@@ -5501,9 +5532,21 @@ implementation). Each part adds its sentence here when it lands.
   the encoder was behind. `missing` counts omitted or unconfirmed frames
   and optional `cut_by` identifies the latest file failure. A repeated
   frame can also belong to an interrupted file. Disk writer losses stay
-  in `take.lost_frames`. Program format tokens `ffv1-422`, `dnxhr-hq` and
+  in `take.lost_frames`. `dropped_frames` less `repeated` is what no file
+  was given; the rest of `missing` was given to a file that failed. A take
+  that ends while it waits for its next file (a stop, a new start, a retry,
+  a failure for good or the end of the daemon) counts the ticks of that
+  wait. What follows a failure for good is not counted. Ticks that the
+  show skipped just before a stop are missing from no file. The media
+  status of a recorder adds `earlier_takes` with `dropped`, `repeated`,
+  `silent` and `disk_lost` of the takes before this one.
+  Program format tokens `ffv1-422`, `dnxhr-hq` and
   `mpeg2-422` request 8-bit 4:2:2 video and 24-bit PCM in Matroska. The
-  MPEG-2 profile uses independent progressive pictures.
+  MPEG-2 profile uses independent progressive pictures. `prores-lt`,
+  `prores`, `prores-hq` and `dnxhr-hqx` request 10-bit 4:2:2 and 24-bit PCM
+  in QuickTime MOV (`container` is `mov`), which `dnxhr-hq` also accepts.
+  Optional `mix_depth` is the depth of the mix when it is below the `depth`
+  of the file.
 - A `graphics` MIDI surface button uses the fixed target
   `visual.SCENE.LAYER.KEY.INDEX.MILLIONTHS`. Only a native Admin session
   may assign that device role or bind such a target through SurfaceDesk.
@@ -5621,7 +5664,9 @@ implementation). Each part adds its sentence here when it lands.
   packets, loss, resends, requests for a whole picture, and the line's rate);
   a call without one leaves it out. The health rule `SoundStopped`
   (`sound_stopped`) reports a stage of the sound path that hands nothing on;
-  the daemon's media status names the stage in `sound_stopped`.
+  the daemon's media status names the stage in `sound_stopped`. The alert's
+  `value_milli` is 1000 for such a stage, and 2000 if the show's own frame rate
+  is the cause: below 11.72 pictures a second the mixer can make no sound.
 - `StatisticsPage.picture` says whether the show is drawn in time: by how much
   the slowest frame in a hundred is over, the scene that costs most, and the
   smallest thing to take out. The time over is measured; what one part takes of
@@ -5640,6 +5685,15 @@ implementation). Each part adds its sentence here when it lands.
   the start of one tick to the start of the next in the last 60 seconds,
   whatever the show thread did in between.
 - 2.200 is refused.
+- An input that brings PQ or HLG pictures into a show that works in 8 bits
+  carries `hdr` in its `lifecycle`: `hdr_mapped` (converted for the show) or
+  `hdr_unmapped` (shown without conversion). Beside the second stands
+  `hdr_reason`: `filter_missing`, `table_failed` or `coding_unsupported`.
+  `InputAvailability.hdr` lists these inputs, each once, as `{ input, hdr }`
+  with `Mapped`, `FilterMissing`, `TableFailed` or `CodingUnsupported`. An input
+  that is closed, offline or not HDR has none of this, and neither has any
+  input of a linear show. No other words are taken, and no command carries
+  them.
 - An operator says how an opaque web page is drawn (IN-013): the browser order
   `display` takes `auto`, `own` or `capture`, and the page's row tells with
   `display`, `display_reason` and `display_pin` how its pictures come now, why,
@@ -5648,6 +5702,28 @@ implementation). Each part adds its sentence here when it lands.
   often a fault made the page's helper start again, and `last_fault`, the word
   of the last reason (`[a-z_]`, 32 bytes at most), kept after the page plays
   again (IN-013). An operator's own starts do not count.
+- `FadeToBlackSettings { operation }` sets what Fade to Black does, and
+  `FadeToBlackSettingsChanged { settings }` (`fade_to_black_settings_changed`)
+  and `fade_to_black_settings` in every snapshot tell it whole: `excluded_outputs`
+  and `output_durations`, by output ID, and `curve`. The operations are
+  `fade_to_black_output` (`output`, `affected`), `fade_to_black_output_duration`
+  (`output`, `duration_frames` 1 to 3600, or null for the length of each fade) and
+  `fade_to_black_curve` (`Linear`, `EaseInOut` or `Smoothstep`). They are project
+  edits with undo that need `edit_project`, not `transition` as in 2.48; an
+  unknown output is `not_found`. A fade that runs keeps its length and curve.
+  An output left out keeps its picture and its sound, from the next frame; the
+  sound gets there within that frame, without a step. The sound of every other
+  output fades with Program. Its picture does so while it shows Program or, in a
+  grid, in the Program cells; mix 2 and up fade the picture in their own length.
+- An input's offline reason may be `LoginRefused` (`login_refused` in a
+  catalogue row) or `CertificateUntrusted` (`certificate_untrusted`): the server
+  of a network source refuses the login, or shows a certificate that nobody this
+  station trusts vouches for (IN-015).
+- A row of the script desk whose WebAssembly module could not be read just now
+  has the `issue` `script_module_unread` (RC-011), and `SetScript` names the
+  same word for `source`. The daemon reads the file again at growing intervals.
+  `script_module_damaged` is left for a file that was read and is not the
+  module.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

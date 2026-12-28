@@ -1,0 +1,26 @@
+namespace freemix.model
+
+test "starter rate: a new show gets no rate at which it cannot run, and the refusal names the range" {
+    for (text, num, den) in [("64x48@12/1", 12u64, 1u64), ("64x48@24000/1001", 24_000, 1001), ("64x48@240/1", 240, 1)] {
+        let rate = freemix.types.FrameRate { num, den }
+        let mode = freemix.types.VideoMode { dims: freemix.types.VideoDimensions { width: 64, height: 48 }, rate }
+        assert parse_starter_video(text) == .Some(mode)
+        assert Project.starter("New", .Some(mode))?.settings.frame_rate == rate
+    }
+    for (text, num, den) in [("64x48@1/1", 1u64, 1u64), ("64x48@11/1", 11, 1), ("64x48@375/32", 375, 32), ("64x48@12000/1001", 12_000, 1001)] {
+        assert parse_starter_video(text) is .None
+        let mode = freemix.types.VideoMode { dims: freemix.types.VideoDimensions { width: 64, height: 48 },
+            rate: freemix.types.FrameRate { num, den } }
+        assert (try Project.starter("New", .Some(mode))) is .Err(.OutOfRange { field: "settings.video" })
+    }
+    assert STARTER_VIDEO_USAGE.contains("${freemix.types.MIN_SHOW_FPS} to ${freemix.types.MAX_SHOW_FPS} frames per second")
+}
+
+test "starter rate: a saved project below the rates of a show stays valid" {
+    let p = Project.starter("Old")?
+    let rate = freemix.types.FrameRate { num: 10, den: 1 }
+    p.settings.frame_rate = rate
+    p.settings.video.rate = rate
+    assert validate_project(p).is_valid() && !rate.runs_a_show()
+    assert MAX_FRAME_RATE_FPS == freemix.types.MAX_SHOW_FPS && MIN_FRAME_RATE_FPS <= freemix.types.MIN_SHOW_FPS
+}

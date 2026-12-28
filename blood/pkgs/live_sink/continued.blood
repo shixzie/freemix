@@ -23,7 +23,7 @@ priv fn padded_number(text: str) -> Option<(u64, str)> {
 }
 
 priv fn recorder_ending(text: str) -> bool {
-    text.starts_with(".mp4") || text.starts_with(".mkv") || text.starts_with(".wav") || text.starts_with("-part")
+    text.starts_with(".mp4") || text.starts_with(".mkv") || text.starts_with(".mov") || text.starts_with(".wav") || text.starts_with("-part")
 }
 
 /// The number of a recording's file, or of what its writer keeps beside it. `show.mp4`,

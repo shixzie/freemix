@@ -268,6 +268,8 @@ pub fn InputOfflineReason.from_token(value: str) -> Option<InputOfflineReason> {
         "device_unavailable" => .Some(.DeviceUnavailable),
         "network_unavailable" => .Some(.NetworkUnavailable),
         "needs_native_media" => .Some(.NeedsNativeMedia),
+        "login_refused" => .Some(.LoginRefused),
+        "certificate_untrusted" => .Some(.CertificateUntrusted),
         _ => .None,
     }
 }
@@ -288,11 +290,14 @@ pub struct InputAvailabilityMessage {
     pub issues: Vec<InputIssue>
     /// Every frozen input that the media side has tried to hold.
     pub freezes: Vec<InputFreezeStatus> = []
+    /// Every input that brings HDR pictures into a show that works in 8 bits.
+    @std.Json(omit_empty: true) pub hdr: Vec<InputHdrStatus> = []
 }
 
 pub fn InputAvailabilityMessage.validate(msg: InputAvailabilityMessage) fails { WireError } {
     if msg.issues.len() > MAX_LIST_ITEMS { fail catalogue_error("input_availability") }
     validate_freezes(msg.freezes)?
+    validate_hdr(msg.hdr)?
     for i in 0..msg.issues.len() {
         if msg.issues[i].input.value == 0 { fail catalogue_error("input_availability") }
         for j in 0..i {
@@ -305,13 +310,16 @@ pub fn InputAvailabilityMessage.matches(msg: InputAvailabilityMessage, revision:
     open: Vec<WireInputId>) -> bool {
     if msg.revision != revision || msg.frame <= frame || (try msg.validate()).is_err() { return false }
     for issue in msg.issues { if !open.contains(issue.input) { return false } }
+    for row in msg.hdr { if !open.contains(row.input) { return false } }
     true
 }
 
 pub fn InputAvailabilityMessage.apply_row(msg: InputAvailabilityMessage, id: WireInputId, mut state: InputLifecycleStatus) {
     state.offline = .None
     state.preparing = false
+    state.set_hdr(.None)
     if state.closed { return }
+    for row in msg.hdr { if row.input == id { state.set_hdr(.Some(row.hdr)) } }
     for issue in msg.issues {
         if issue.input != id { continue }
         if issue.reason is .Some(reason) { state.offline = .Some(reason.token()) }
@@ -331,6 +339,9 @@ priv fn validate_public_row(row: InputStatus) fails { WireError } {
     if state.preparing && (state.closed || state.offline.is_some()) { fail catalogue_error("input_availability") }
     if state.offline is .Some(reason) && (state.closed || InputOfflineReason.from_token(reason).is_none()) {
         fail catalogue_error("input_availability")
+    }
+    if (state.hdr.is_some() || state.hdr_reason.is_some()) && (state.closed || state.hdr_view().is_none()) {
+        fail catalogue_error("hdr")
     }
     match state.color_label {
         "none" | "red" | "orange" | "yellow" | "green" | "teal" | "blue" | "purple" | "pink" => {},
@@ -357,7 +368,8 @@ pub fn validate_catalogue(inputs: [InputStatus], categories: [InputCategoryStatu
 
 priv fn check_public_update(update: InputUpdate) fails { WireError } {
     validate_public_row(update.row)?
-    if update.delay > MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES || update.row.lifecycle.offline.is_some() || update.row.lifecycle.preparing {
+    if update.delay > MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES || update.row.lifecycle.offline.is_some() || update.row.lifecycle.preparing ||
+        update.row.lifecycle.hdr.is_some() {
         fail catalogue_error("input_lifecycle")
     }
 }
@@ -425,10 +437,12 @@ pub fn InputChange.apply(change: InputChange, mut inputs: Vec<InputStatus>, mut 
                 }
                 let offline = current.lifecycle.offline.clone()
                 let preparing = current.lifecycle.preparing
+                let hdr = current.lifecycle.hdr_view()
                 current = row.row.clone()
                 if !replaced && !current.lifecycle.closed {
                     current.lifecycle.offline = offline
                     current.lifecycle.preparing = preparing
+                    current.lifecycle.set_hdr(hdr)
                 }
                 found = true
             }

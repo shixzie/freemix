@@ -33,6 +33,12 @@ priv fn cut_line(who: str, take: u64, failure: freemix.protocol.OutputFailure, g
     "FREEMIXD_${who}\ttake=${take}\treason=${failure.token()}\tmissing_frames=${gone}\tgoes_on=${goes_on}\twords=${words}"
 }
 
+/// The recording goes on with a small pipe, but a busy machine then makes its encoder wait more often.
+priv fn note_pipe(mut d: Destination, st: freemix.live_sink.SinkStatus) {
+    if st.pipe_bytes == 0 || st.pipe_bytes >= st.pipe_wanted { return }
+    d.news.push("FREEMIXD_RECORDER_PIPE\tv=1\tslot=${d.status.id}\tbytes=${st.pipe_bytes}\twanted=${st.pipe_wanted}\twords=the system allows the encoder only a small pipe; see fs.pipe-max-size and fs.pipe-user-pages-soft")
+}
+
 /// Counts what a file that failed was given and does not have, and says it once.
 priv fn note_cut(mut d: Destination, st: freemix.live_sink.SinkStatus, take: u64, reason: freemix.live_sink.SinkFailure) {
     // Its writer still works on the rest, which is reported by itself.
@@ -126,6 +132,25 @@ priv fn note_hole(mut d: Destination, ticks: u64) {
     d.status.missing += ticks
 }
 
+/// A take ends. If it waits for its next file, no file gets the ticks of the show before `end`.
+priv fn note_open_hole(mut d: Destination, end: u64) {
+    // Later ticks are no part of it, so nothing is counted twice.
+    let fed = d.fed.take()
+    // One that has failed for good ended there, and says so.
+    if d.latched { return }
+    // An open file has every picture up to its end. Ticks that the show skipped after it had none.
+    if d.handle is .Some(_) { return }
+    if fed is .Some(last) { note_hole(mut d, end.saturating_sub(last).saturating_sub(1)) }
+}
+
+priv fn remember_losses(mut d: Destination, more: EarlierTakes) {
+    if more == (EarlierTakes {}) { return }
+    let sum = d.status.earlier_takes ?? EarlierTakes {}
+    d.status.earlier_takes = .Some(EarlierTakes {
+        dropped: sum.dropped + more.dropped, repeated: sum.repeated + more.repeated, silent: sum.silent + more.silent, disk_lost: sum.disk_lost + more.disk_lost,
+    })
+}
+
 /// What a recorder counts for one take starts over.
 priv fn fresh_take(mut d: Destination) {
     d.take += 1
@@ -134,6 +159,8 @@ priv fn fresh_take(mut d: Destination) {
     d.paused = false
     d.again = 0
     if !d.recorder { return }
+    let was = EarlierTakes { dropped: d.status.dropped, repeated: d.status.repeated, silent: d.status.silent, disk_lost: d.finished_disk.lost }
+    remember_losses(mut d, was)
     d.status.dropped = 0
     d.status.repeated = 0
     d.status.silent = 0

@@ -72,7 +72,7 @@ FreeMix shall:
 
 Faults known on the present tree:
 
-- 4:2:0 chroma is sited about half a pixel off.
+- Chroma of OMT, guests, FFmpeg input devices, RTSP cameras with H.264 and same-size 8-bit 4:2:2 files is sited about half a pixel off.
 - Journal writes left the show's thread, but some callers still wait there for a
   result. A project disk that stalls for seconds can still hold the picture.
 - The smallest show falls behind on a loaded machine.

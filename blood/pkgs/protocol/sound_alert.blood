@@ -1,0 +1,13 @@
+namespace freemix.protocol
+
+// Why sound stopped, as the value of a `SoundStopped` alert. The rule starts at 1, so both of them raise it.
+
+/// A stage of the sound path hands nothing on. The log and the media status name it.
+pub const SOUND_STOPPED_STAGE: i64 = 1_000
+/// The show's own frame rate is too low for the mixer, so there can be no sound at all.
+pub const SOUND_STOPPED_SLOW_SHOW: i64 = 2_000
+
+/// Whether the cause of this alert is a show below the lowest rate, `freemix.types.MIN_SHOW_FPS`.
+pub fn HealthAlert.slow_show(alert: HealthAlert) -> bool {
+    alert.rule == .SoundStopped && alert.value_milli == .Some(SOUND_STOPPED_SLOW_SHOW)
+}

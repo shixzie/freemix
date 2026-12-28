@@ -386,6 +386,16 @@ pub struct RecorderStatusSample {
     @std.Json(omit_empty: true) pub gaps: Option<RecordingGaps> = .None,
 }
 
+/// Ticks of this take that no file was given. `dropped_frames` holds them together with the repeats.
+pub fn RecorderStatusSample.skipped_frames(sample: RecorderStatusSample) -> u64 {
+    sample.dropped_frames.saturating_sub(if sample.gaps is .Some(g) { g.repeated } else { 0 })
+}
+
+/// Pictures that a file was given before it failed, and that nothing confirms to be in it.
+pub fn RecorderStatusSample.unconfirmed_frames(sample: RecorderStatusSample) -> u64 {
+    if sample.gaps is .Some(g) { g.missing.saturating_sub(sample.skipped_frames()) } else { 0 }
+}
+
 pub fn RecorderStatusSample.is_valid(sample: RecorderStatusSample) -> bool {
     if sample.gaps is .Some(g) && !g.valid(sample.dropped_frames) { return false }
     let elapsed = sample.elapsed_ms == 0 || sample.realized is .Recording

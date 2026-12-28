@@ -1,0 +1,9 @@
+namespace freemix_cli_main
+
+test "alert cause: the list of alerts gives the frame rate as the cause of missing sound" {
+    let alert = freemix.protocol.HealthAlert { rule: .SoundStopped, severity: .Critical, since_ms: 1,
+        value_milli: .Some(freemix.protocol.SOUND_STOPPED_SLOW_SHOW), acknowledged_until_ms: .None }
+    let page = freemix.protocol.AlertPage { rules: [], history: [], saved: true, webhook: freemix.protocol.AlertWebhookStatus {},
+        health: freemix.protocol.DaemonHealth { uptime_ms: 10, cpu_permille: .None, gpu_permille: .None, alerts: [alert].to_vec(), notifications: [], silences: [] } }
+    assert alert_page_text(page).contains("firing sound_stopped critical since_ms=1 value=2 cause=show_below_12_fps")
+}

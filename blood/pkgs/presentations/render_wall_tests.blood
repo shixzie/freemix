@@ -1,0 +1,38 @@
+namespace freemix.presentations
+
+/// A program of ours as far as the wall can tell: it answers the command and starts what is named.
+priv const OWN_PROGRAM: str = "[ \"$$1\" = confined ] || exit 2\nshift 2\nexec \"$$@\""
+/// `unshare`, where namespaces are allowed.
+priv const OPEN_UNSHARE: str = "while [ \"$$1\" != -- ]; do shift; done\nshift\nexec \"$$@\""
+
+test "presentation input: where namespaces are forbidden our own program is the wall, and only if it starts something" {
+    if !std.os.linux() { return }
+    provide { RenderRig } {
+        provide { freemix.process.Processes.Posix } {
+        let tmp = std.test.TempDir.with_prefix("fm-wall")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        for folder in ["shut", "open"] { std.sys.Fs.make_dir_all("${dir}/${folder}")? }
+        let _ = fake_program("${dir}/shut", "unshare", "exit 1")?
+        let _ = fake_program("${dir}/open", "unshare", OPEN_UNSHARE)?
+        let own = fake_program(dir, "own", OWN_PROGRAM)?
+        // The kernel checks no calls there.
+        let weak = fake_program(dir, "weak", "exit 126")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set("PATH", "${dir}/shut")
+            assert find_render_tools(.Some(own.clone())).wall == .Filter { program: own.clone() }
+            assert find_render_tools(.Some(weak.clone())).wall is .SettingsOnly
+            assert find_render_tools().wall is .SettingsOnly
+            std.sys.Env.TestControl.set("PATH", "${dir}/open")
+            assert find_render_tools(.Some(own.clone())).wall is .Namespace { .. }
+        }
+    } }
+}
+
+test "presentation input: our own program is told to take the network and nothing else from the converter" {
+    let words = wall_args(.Filter { program: "/opt/fm/freemixd" })
+    assert words.len() == 3 && words[0] == "/opt/fm/freemixd" && words[1] == freemix.confine.CONFINE_COMMAND
+    assert freemix.confine.confinement_of(words[2]) == .Some(freemix.confine.Confinement { profile: .Converter })
+    let whole = walled_args(.Filter { program: "/opt/fm/freemixd" }, "/usr/bin/soffice", ["a b"])
+    assert whole[whole.len() - 2] == "/usr/bin/soffice" && whole[whole.len() - 1] == "a b" && whole[whole.len() - 3] == words[2]
+}

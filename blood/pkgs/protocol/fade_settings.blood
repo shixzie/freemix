@@ -1,0 +1,100 @@
+namespace freemix.protocol
+
+// What Fade to Black does to each project output (SW-004): whether it fades
+// it, how long it takes there, and the curve of every fade. Project edits: a
+// running fade keeps the length and the curve it began with.
+
+pub const MAX_FADE_TO_BLACK_FRAMES: u32 = 3_600
+
+@derive(Eq, Show, std.Json)
+pub enum FadeToBlackSettingsCommand {
+    /// An output that is not affected keeps its picture and its sound on air.
+    Output { output: WireOutputId, affected: bool }
+    /// `None` follows the length of each fade. The sound of every output takes
+    /// it, and the picture of one that shows Program.
+    OutputDuration { output: WireOutputId, duration_frames: Option<u32> }
+    Curve { curve: freemix.types.FadeToBlackCurve }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct FadeToBlackOutputDuration {
+    pub output: WireOutputId
+    pub duration_frames: u32
+}
+
+/// Both lists go up by output ID.
+@derive(Eq, Show, Default, std.Json)
+pub struct FadeToBlackSettings {
+    pub excluded_outputs: Vec<WireOutputId> = []
+    pub output_durations: Vec<FadeToBlackOutputDuration> = []
+    pub curve: freemix.types.FadeToBlackCurve = freemix.types.FadeToBlackCurve.Linear
+}
+
+priv fn bad_fade_settings(field: str) -> WireError { WireError.InvalidField { field: "fade_to_black_settings", value: field.clone() } }
+
+pub fn FadeToBlackSettingsCommand.token(command: FadeToBlackSettingsCommand) -> str {
+    match command {
+        .Output { .. } => "fade_to_black_output",
+        .OutputDuration { .. } => "fade_to_black_output_duration",
+        .Curve { .. } => "fade_to_black_curve",
+    }
+}
+
+priv fn check_fade_frames(frames: u32) fails { WireError } {
+    if frames == 0 || frames > MAX_FADE_TO_BLACK_FRAMES {
+        fail WireError.OutOfBounds { field: "duration_frames", value: frames.to_u64(), maximum: MAX_FADE_TO_BLACK_FRAMES.to_u64() }
+    }
+}
+
+pub fn FadeToBlackSettingsCommand.validate(command: FadeToBlackSettingsCommand) fails { WireError } {
+    match command {
+        .Output { output, .. } => if output.value == 0 { fail bad_fade_settings("output") },
+        .OutputDuration { output, duration_frames } => {
+            if output.value == 0 { fail bad_fade_settings("output") }
+            if duration_frames is .Some(frames) { check_fade_frames(frames)? }
+        }
+        .Curve { .. } => {},
+    }
+}
+
+pub fn FadeToBlackSettings.validate(s: FadeToBlackSettings) fails { WireError } {
+    if s.excluded_outputs.len() > MAX_LIST_ITEMS || s.output_durations.len() > MAX_LIST_ITEMS { fail bad_fade_settings("too many outputs") }
+    let last = 0u64
+    for output in s.excluded_outputs {
+        if output.value <= last { fail bad_fade_settings("excluded_outputs") }
+        last = output.value
+    }
+    last = 0
+    for row in s.output_durations {
+        if row.output.value <= last { fail bad_fade_settings("output_durations") }
+        last = row.output.value
+        check_fade_frames(row.duration_frames)?
+    }
+}
+
+pub fn SnapshotMessage.validate_fade_settings(msg: SnapshotMessage) fails { WireError } {
+    let s = msg.fade_to_black_settings
+    s.validate()?
+    for output in s.excluded_outputs {
+        if !(msg.outputs.any { row => row.output == output }) { fail bad_fade_settings("unknown output") }
+    }
+    for one in s.output_durations {
+        if !(msg.outputs.any { row => row.output == one.output }) { fail bad_fade_settings("unknown output") }
+    }
+}
+
+pub fn FadeToBlackSettings.affects(s: FadeToBlackSettings, output: WireOutputId) -> bool { !s.excluded_outputs.contains(output) }
+
+pub fn FadeToBlackSettings.duration(s: FadeToBlackSettings, output: WireOutputId) -> Option<u32> {
+    for row in s.output_durations { if row.output == output { return .Some(row.duration_frames) } }
+    .None
+}
+
+/// The words of a curve for people: `ease` starts and ends softly, `smooth` more so.
+pub fn fade_curve_word(curve: freemix.types.FadeToBlackCurve) -> str {
+    match curve { .Linear => "linear", .EaseInOut => "ease", .Smoothstep => "smooth" }
+}
+
+pub fn fade_curve_of(word: str) -> Option<freemix.types.FadeToBlackCurve> {
+    match word { "linear" => .Some(.Linear), "ease" => .Some(.EaseInOut), "smooth" => .Some(.Smoothstep), _ => .None }
+}

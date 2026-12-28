@@ -102,6 +102,7 @@ priv fn show_handshake_of(state: std.sync.Mutex<freemix.control.ControlCore>, me
         if reply.initial is .Some(.SnapshotData(data)) {
             let snapshot = data.clone()
             apply_output_status(mut snapshot, media.with { live => describe_media(live) })
+            snapshot.stingers = media.with { live => tell_stingers(live, freemix.engine.authority_show_view(core.engine), snapshot.stingers) }
             snapshot.set_freezes(read_freezes(core, media))
             reply.initial = .Some(.SnapshotData(move snapshot))
         }
@@ -114,6 +115,7 @@ priv fn show_snapshot_of(state: std.sync.Mutex<freemix.control.ControlCore>, med
     state.with { core =>
         let snapshot = core.snapshot()
         apply_output_status(mut snapshot, media.with { live => describe_media(live) })
+        snapshot.stingers = media.with { live => tell_stingers(live, freemix.engine.authority_show_view(core.engine), snapshot.stingers) }
         snapshot.set_freezes(read_freezes(core, media))
         move snapshot
     }
@@ -734,11 +736,14 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
             observe_clock_sources(media, mut core)
             failures += media.with { mut live => follow_decks(mut live, mut core, now_ms) }
             failures += media.with { mut live => follow_luts(mut live, freemix.engine.authority_show_view(core.engine)) }
+            keep_promised_pads(core, media)
             let delivered = update_media(media, freemix.engine.authority_show_view(core.engine), core.project_template, now_ms, core.revision(), core.beat_movie())
+            settle_recalled(mut core, media)
             observe_timecode(media, mut core)
             media.with { live => observe_trigger_people(mut core, live) }
             failures += commit_media_steps(mut core, media, delivered.view_of())
             if replay_return(media, mut core) == .Waiting { failures += 1 }
+            if !result.diagnostics.is_empty() { media.with { mut live => note_work(mut live.work, result.diagnostics, now_ms) } }
             DaemonTickSummary {
                 frame
                 revision: freemix.control.ControlCore.revision(core)
@@ -834,7 +839,8 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
                 .Some(.SecondaryMixStatus(freemix.protocol.MixStatusMessage {
                     server: core.server.clone(), revision: core.revision(), frame: show.current_frame,
                     main_busy: busy, main_stinger: playing,
-                    states: freemix.control.secondary_states(show), stingers: freemix.control.stinger_statuses(show),
+                    states: freemix.control.secondary_states(show),
+                    stingers: media.with { live => tell_stingers(live, show, freemix.control.stinger_statuses(show)) },
                     starts: freemix.control.timed_starts_now(show),
                 }))
             }

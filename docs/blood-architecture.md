@@ -189,7 +189,9 @@ decode and encode, LibreOffice and a PDF tool to draw slides, `freemix-browser` 
 Chromium for pages, and the hosts and adapters above. Each gets a fixed environment without
 access tokens, and all run under the account of the daemon. FFmpeg has no sandbox. Section 6
 of the [security review](../blood/SECURITY_REVIEW.md) says what each program may reach.
-`freemix.confine` has Landlock profiles for Linux, but only a probe uses it.
+`freemix.confine` takes rights away from a process on Linux, with Landlock and a filter of system
+calls. The effects host, the scripts of Code Mode and, where the system forbids namespaces, the
+slide converters run behind it.
 
 Native plugins are trusted code. The process around them protects the show from a crash and
 not from a hostile plugin.
@@ -271,7 +273,7 @@ Four exceptions are named in that file. The gateway may use `ui` and `webui`,
 use the code of Studio.
 
 No program uses `capabilities`, `daemon_journal`, `frame`, `gpu`, `graph`, `host` or
-`scheduler`. Only probes use `confine`, `sound_port` and `vulkan`. `integration` holds
+`scheduler`. Only probes use `sound_port` and `vulkan`. `integration` holds
 tests. Having such a package is no evidence for a feature.
 
 Rules that hold the control part together:
@@ -333,10 +335,11 @@ drawn (section 2.5), mixes the sound and hands both to the outputs. One tick may
 64 script actions and 32 automation actions.
 
 Slow work has workers of its own: images, titles, LUTs, grade previews, imports, replay
-files, and the files of recordings. For recordings the show thread cuts FFmpeg's output
-into whole fragments and hands them to four disk workers (`record_desk.blood`). A disk that
-falls more than 10 seconds or 128 MiB behind loses whole fragments, and the manifest says
-so.
+files, and the files of recordings. For recordings one worker reads the pipes of all their
+encoders (`record_pipe.blood`), cuts FFmpeg's output into whole fragments and hands them to
+four disk workers (`record_desk.blood`). The show thread only asks how far they are. A disk
+that falls more than 10 seconds or 128 MiB behind (up to 512 MiB for the codecs of a `.mov`)
+loses whole fragments, and the manifest says so.
 
 One journal worker handles normal appends and checkpoints. The show can keep
 rendering the last committed state while a draft awaits its receipt. A writer
@@ -402,14 +405,28 @@ This is apart from `freemix.wasm`, an interpreter that runs the scripts of a sho
 This list starts from the review of `4ed56e06`. The 8-bit Fade to Black
 direction has since been corrected.
 
-- 4:2:0 pictures are sited at the centre and carry no label. Colour is about half a pixel
-  off in H.264 streams and files.
+- Colour is still half a pixel off in a few pictures. OMT video averages each pair of pixels
+  and gives its colour to both, as the reference codec libvmx does. The pictures of guests
+  do the same with blocks of four, as browsers do, except the VideoToolbox return. A camera
+  that FFmpeg opens as an input device does not say what it sends, so nothing is assumed.
+  A played file of 8-bit 4:2:2 (XDCAM HD422, DVCPRO50, our own `mpeg2-422`) that fits the
+  show without scaling is off too: moving its chroma would take 2.3 ms of processor time a
+  picture. So is a 4:2:0 file of odd width that needs no scaling, and H.264 from an RTSP camera
+  or a web address other than HLS: those are read as centred, as Motion JPEG cameras are,
+  because the codec shows only when the filters are set. Recordings from before the
+  correction are centred without saying so and play half a pixel early; `MEDIA.md` has the
+  command that labels them. Recordings, streams, HLS, SRT and RTMP inputs, all other
+  played files, device bridges and their adapters are sited where their
+  standards say, except a stream that is marked as rotated: FFmpeg turns it before our
+  filters, which cannot tell, so its colour lies one pixel early after a half turn, and
+  half a pixel early and half a pixel up or down after a quarter turn. The siting is written
+  into H.265, and into Matroska files by FFmpeg 9.1 but not by 5.1 to 8.0; H.264 without it means left, which is what is written.
 - A stalled journal previously left a 315 ms gap between pictures. Two later
   [slow-disk runs](../blood/TEST-RUNS.md#live-behavior) had no late or skipped
   frames. Confirm control latency and the fallback after a writer exits on a
   production system. See OR-003 and RC-012 in the [coverage matrix](../blood/coverage.md).
-- Every local command that opens a project takes 17.5 ms where it took 3.4 ms, with four
-  inputs. `status` on an unchanged project is fast again.
+- A local command that opens a project for the first time, or after someone else has changed it,
+  starts a child that reads it first. That takes several times as long as the reading itself.
 - The smallest show falls behind when other work loads the machine.
 
 ### 7.2 Security

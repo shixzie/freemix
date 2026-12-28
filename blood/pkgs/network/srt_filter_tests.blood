@@ -1,0 +1,40 @@
+namespace freemix.network
+
+/// What FFmpeg 9.1 and 7.1 print, with the levels that the daemon asks for.
+priv fn filter_graph(lines: [str]) -> str {
+    let out = "".clone()
+    for l in lines { out.push("[AVFilterGraph @ 0xb54a6532e5a0] [error] ${l}\n") }
+    out.push("[error] Error opening output file pipe:1.\n[fatal] Error opening output files: Invalid argument\n")
+    out
+}
+
+test "srt filter: a filter that FFmpeg lacks is named, whichever way FFmpeg complains" {
+    assert srt_missing_filter(filter_graph(["No such filter: 'blend'"])) == .Some("blend")
+    let cases: Vec<(str, str, str, str)> = [
+        ("25/1:start_time=0", "setpts='if(eq(N,0),1,2)',fps=25/1:start_time=0,format=rgba", ",format=rgba", "fps")
+        ("1", "[a]setsar=1[c];[b][c]blend=all_expr='A,B',format=rgba", "[c];[b][c]blend=all_expr='A,B',format=rgba", "setsar")
+        ("16:16:(ow-iw)/2:(oh-ih)/2:color=black@0", "scale=16:16,pad=16:16:(ow-iw)/2:(oh-ih)/2:color=black@0", "", "pad")
+        ("4c|c0=c0|c1=c1", "pan=4c|c0=c0|c1=c1,aresample=48000", ",aresample=48000", "pan")
+    ]
+    for (options, chain, rest, name) in cases {
+        let log = filter_graph(["No option name near '${options}'", "Error parsing a filter description around: ${rest}", "Error parsing filterchain '${chain}' around: ${rest}"])
+        assert srt_missing_filter(log) == .Some(name.clone()) && srt_live_classify(log) == .MissingFilter
+    }
+    // Known to be a filter, but not which.
+    assert srt_missing_filter(filter_graph(["No option name near '1'"])) == .Some("")
+    assert srt_missing_filter(filter_graph(["No such filter: 'Not one/of ours'"])) == .Some("")
+    // Only the filter graph says it. Any other line may hold somebody's words.
+    for other in ["", "[mpegts @ 0x1] [error] No such filter: 'blend'\n", "[error] No such filter: 'blend'\n", filter_graph(["Error initializing filters"])] {
+        assert srt_missing_filter(other) is .None && srt_live_classify(other) == .Ended
+    }
+}
+
+test "srt filter: neither a caller nor a listener starts again without the filter" {
+    for route in ["caller:10.0.0.4:9000", "listener:127.0.0.1:9000"] {
+        let life = SrtLiveLife.new(live_link(route, 9)?, 0)?
+        life.media(50)
+        assert life.is_connected()
+        life.lost(.MissingFilter, 100)
+        assert life.is_over() && !life.due(99_999_999) && life.state() == "failed" && life.retries == 0
+    }
+}

@@ -192,6 +192,11 @@ pub fn project_from_show(
     project.settings.frame_rate = show.frame_rate
     project.settings.video.rate = show.frame_rate
     project.fade_to_black_curve = freemix.switcher.fade_curve_from_code(show.switcher.fade_to_black_curve)
+    // A show that did not come from a project has no outputs of its own.
+    if !show.outputs.is_empty() {
+        project.fade_to_black_excluded_outputs = freemix.engine.saved_fade_exclusions(show)
+        project.fade_to_black_output_durations = freemix.engine.saved_fade_durations(show)
+    }
     project.live_lan = show.live_lan.clone()
     project.replay = show.replay_settings.clone()
     project.secondary_mixes = show.secondary_mixes.clone()

@@ -78,6 +78,7 @@ pub struct MediaState {
     patch_output: Option<PatchOutput> = .None
     meters: AudioStatus
     sound: SoundWatch = SoundWatch {}
+    work: WorkLog = WorkLog {}
     native: bool = false
     frames: Vec<freemix.render.SourceFrame> = []
     feeds: Vec<Feed> = []
@@ -293,7 +294,10 @@ priv fn advance_media(mut live: MediaState, show: freemix.engine.ShowState, proj
     let gap = show.current_frame.saturating_sub(previous).saturating_sub(1)
     live.meters.skipped_ticks = live.meters.skipped_ticks.saturating_add(gap)
     live.meters.frame = show.current_frame
+    note_frame_rate(mut live, show.frame_rate)
+    live.sound.slow_show = false
     if (try render_audio(mut live, show, project, sources)) is .Err(error) {
+        live.sound.slow_show = error is .Rate
         live.levels = freemix.live_video.MultiviewAudio {}
         live.meters = AudioStatus {
             frame: show.current_frame, skipped_ticks: live.meters.skipped_ticks,

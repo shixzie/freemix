@@ -1,0 +1,14 @@
+namespace freemix.gateway
+
+test "sound alert: the browser's pages say that the show's frame rate is too low, in both languages" {
+    let alert = freemix.protocol.HealthAlert { rule: .SoundStopped, severity: .Critical, since_ms: 1,
+        value_milli: .Some(freemix.protocol.SOUND_STOPPED_SLOW_SHOW), acknowledged_until_ms: .None }
+    let least = "${freemix.types.MIN_SHOW_FPS}"
+    let rows = web_alerts([alert].to_vec())
+    let (en, es) = (alert_strip(false, rows), alert_strip(true, rows))
+    assert en.contains("Sound does not get through") && en.contains("frame rate is below ${least} frames per second") && en.contains("at least ${least}")
+    assert es.contains("El sonido no llega") && es.contains("menos de ${least} fotogramas por segundo") && es.contains("al menos ${least}")
+    alert.value_milli = .Some(freemix.protocol.SOUND_STOPPED_STAGE)
+    let plain = alert_strip(false, web_alerts([alert].to_vec()))
+    assert plain.contains("Sound does not get through") && !plain.contains("frame rate")
+}

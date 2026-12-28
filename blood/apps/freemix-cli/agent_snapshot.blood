@@ -1,7 +1,8 @@
 namespace freemix_cli_main
 
-// Return only the documented public fields. In particular, omit the reason a
-// source is offline, stream details, monitor names, destinations and auth data.
+// Return only the documented public fields. Why a source is offline is one word
+// of a fixed list, never what a server or a file said. Omit stream details,
+// monitor names, destinations and auth data.
 priv fn agent_display_name(text: str) -> str {
     if text.contains("/") || text.contains("\\") || text.contains("@") || text.contains("://") { return "[withheld]" }
     remote_clean(text)
@@ -61,6 +62,7 @@ priv struct AgentInputView {
     paused: bool
     closed: bool
     offline: bool
+    offlineReason: Option<str>
     preparing: bool
     frozen: bool
     freeze: str
@@ -78,11 +80,13 @@ priv fn agent_input_view(s: freemix.protocol.SnapshotMessage, row: freemix.proto
     let freeze = freemix.protocol.input_freeze(frozen, s.freeze_states, row.input)
     let look: Option<str> = if row.look is .Some(own) { .Some(freemix.routing.input_look_text(own)) } else { .None }
     let freezeReason: Option<str> = if freeze is .Declined(reason) { .Some(reason.token()) } else { .None }
+    let why: Option<freemix.protocol.InputOfflineReason> = if row.lifecycle.offline is .Some(word) { freemix.protocol.InputOfflineReason.from_token(word) } else { .None }
+    let offlineReason: Option<str> = if why is .Some(reason) { .Some(reason.token()) } else { .None }
     AgentInputView {
         id: "${row.input.value}", name: agent_display_name(row.name), category: agent_display_name(row.lifecycle.category),
         color: agent_display_name(row.lifecycle.color_label), movie: row.movie, live: row.input == s.realized_program,
         preview: row.input == s.realized_preview, locked: s.edit_locks.project || s.edit_locks.is_input_locked(row.input),
-        paused: row.lifecycle.paused, closed: row.lifecycle.closed, offline: row.lifecycle.offline.is_some(),
+        paused: row.lifecycle.paused, closed: row.lifecycle.closed, offline: row.lifecycle.offline.is_some(), offlineReason,
         preparing: row.lifecycle.preparing, frozen,
         freeze: if freeze is .Declined(_) { "declined" } else { freeze.token() }, freezeReason, look, reload: s.media_reload.contains(row.input), delayFrames,
     }
@@ -127,18 +131,52 @@ priv fn agent_overlay_list(s: freemix.protocol.SnapshotMessage) -> AgentOverlayL
     AgentOverlayList { items }
 }
 
+/// A T-bar that somebody holds. `position` is what mixes.tbarMove takes.
+@derive(std.Json)
+priv struct AgentTBarView { effect: str, position: u32 }
+
 @derive(std.Json)
 priv struct AgentMixView {
     mix: u8
     program: Option<str>
     preview: Option<str>
     destination: Option<str> = .None
+    tbar: Option<AgentTBarView> = .None
     blackTarget: bool
     blackLevel: u16
 }
 
 @derive(std.Json)
-priv struct AgentStingerView { slot: u8, input: str, preload: bool, cutFrame: u32, readiness: str }
+priv struct AgentStingerView {
+    slot: u8
+    input: str
+    preload: bool
+    cutFrame: u32
+    /// "not_requested", "loading", "ready", "refused" or "missing".
+    readiness: str
+    /// How much of a clip that loads is there, if that is known.
+    percent: Option<u8> = .None
+    /// Why a clip was refused.
+    fault: Option<str> = .None
+}
+
+priv fn agent_stinger(row: freemix.protocol.StingerStatus) -> AgentStingerView {
+    let view = AgentStingerView { slot: row.slot.number, input: "${row.media_input.value}", preload: row.preload, cutFrame: row.cut_point_frames, readiness: "" }
+    match row.stage() {
+        .NotRequested => view.readiness = "not_requested",
+        .Ready => view.readiness = "ready",
+        .Missing => view.readiness = "missing",
+        .Loading { percent } => {
+            view.readiness = "loading"
+            view.percent = percent
+        }
+        .Refused { fault } => {
+            view.readiness = "refused"
+            view.fault = .Some(fault.token())
+        }
+    }
+    move view
+}
 
 @derive(std.Json)
 priv struct AgentMixList { items: Vec<AgentMixView>, stingers: Vec<AgentStingerView> }
@@ -151,21 +189,35 @@ priv fn agent_mix_source(source: Option<freemix.protocol.WireSecondaryMixSource>
     }
 }
 
+priv fn agent_main_tbar(status: freemix.protocol.ManualTransitionStatus) -> Option<AgentTBarView> {
+    match status {
+        .Inactive => .None,
+        .Active { state } => .Some(AgentTBarView { effect: state.kind.token(), position: state.position.basis_points.to_u32() }),
+    }
+}
+
+/// The numerator of a held T-bar is in the same ten thousandths.
+priv fn agent_mix_tbar(row: freemix.protocol.WireSecondaryMixState) -> Option<AgentTBarView> {
+    if !row.manual { return .None }
+    let .Some(kind) = row.kind else { return .None }
+    .Some(AgentTBarView { effect: kind.token(), position: row.numerator })
+}
+
 priv fn agent_mix_list(s: freemix.protocol.SnapshotMessage) -> AgentMixList {
     let items: Vec<AgentMixView> = [AgentMixView {
         mix: 1, program: .Some("${s.realized_program.value}"), preview: .Some("${s.realized_preview.value}"),
+        tbar: agent_main_tbar(s.desired_manual_transition),
         blackTarget: s.desired_fade_to_black.target_active, blackLevel: s.realized_fade_to_black.position.numerator,
     }]
     for row in s.secondary_mix_states {
         items.push(AgentMixView {
             mix: row.number.number, program: agent_mix_source(row.program), preview: agent_mix_source(row.preview),
-            destination: agent_mix_source(row.destination), blackTarget: row.fade_to_black.target_active, blackLevel: row.fade_to_black.position.numerator,
+            destination: agent_mix_source(row.destination), tbar: agent_mix_tbar(row), blackTarget: row.fade_to_black.target_active, blackLevel: row.fade_to_black.position.numerator,
         })
     }
     let stingers: Vec<AgentStingerView> = []
     for row in s.stingers {
-        let readiness = match row.readiness { .NotRequested => "not_requested", .Ready => "ready", .Missing => "missing" }
-        stingers.push(AgentStingerView { slot: row.slot.number, input: "${row.media_input.value}", preload: row.preload, cutFrame: row.cut_point_frames, readiness })
+        stingers.push(agent_stinger(row))
     }
     AgentMixList { items, stingers }
 }
@@ -272,8 +324,17 @@ priv struct AgentRecorderView {
     state: Option<str> = .None
     elapsedMs: Option<str> = .None
     remainingSeconds: Option<str> = .None
-    /// Pictures lost in this take; its sound is whole.
+    /// `skipped` and `repeated` together, as the daemon counts them.
     dropped: Option<str> = .None
+    /// Of this take: `skipped` ticks that no file was given and `unconfirmed` pictures that a failed file may lack,
+    /// `missing` in all, and that failure.
+    missing: Option<str> = .None
+    skipped: Option<str> = .None
+    unconfirmed: Option<str> = .None
+    cutBy: Option<str> = .None
+    /// Pictures written again in place of a late one, so the file keeps its length; `silent` ones have no sound.
+    repeated: Option<str> = .None
+    silent: Option<str> = .None
     /// The take, as `recorders.set` numbers it, and how its start went: `starting`, `recording` or `refused`.
     take: Option<str> = .None
     start: Option<str> = .None
@@ -323,6 +384,13 @@ priv fn agent_recorder(mut r: AgentRecorderView, sample: freemix.protocol.Record
     r.elapsedMs = .Some("${sample.elapsed_ms}")
     r.remainingSeconds = agent_wide(sample.remaining_seconds)
     r.dropped = .Some("${sample.dropped_frames}")
+    r.skipped = .Some("${sample.skipped_frames()}")
+    r.unconfirmed = .Some("${sample.unconfirmed_frames()}")
+    let gaps = sample.gaps ?? freemix.protocol.RecordingGaps { repeated: 0, silent: 0, missing: 0 }
+    r.missing = .Some("${gaps.missing}")
+    r.repeated = .Some("${gaps.repeated}")
+    r.silent = .Some("${gaps.silent}")
+    if gaps.cut_by is .Some(why) { r.cutBy = .Some(why.token()) }
     if sample.take is .Some(take) { agent_take(mut r, take) }
 }
 

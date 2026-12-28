@@ -193,7 +193,7 @@ to look at every parser here. It has happened: a malformed SIP message ended the
 | VISCA answers | a camera | `pkgs/ptz/visca.blood`, `visca_ip.blood` | 30,000 |
 | Linear and MIDI timecode | a sound input or MIDI port | `pkgs/timecode_ltc`, `pkgs/protocol` | 10,000 and 30,000 |
 | Chat of Twitch, YouTube, Facebook, Bluesky | the platform, and whoever writes there | `pkgs/social/irc.blood`, `platforms.blood` | 40,000 |
-| PostgreSQL and MySQL answers, JSON, CSV | the server of a feed | `pkgs/data/postgres.blood`, `mysql.blood`, `parse.blood` | 20,000 sessions each, 50,000 payloads |
+| PostgreSQL and MySQL answers, JSON, CSV | the server of a feed. Without TLS MySQL gets no digest of the password unless the launch file says `plain_login` | `pkgs/data/postgres.blood`, `mysql.blood`, `parse.blood` | 20,000 sessions each, 50,000 payloads |
 | HLS playlists of an input | the web server | `pkgs/network/hls.blood` | 12,000 |
 | D-Bus, PipeWire, X11 | the desktop of the same user | `pkgs/io`, `pkgs/devices` | 52,000 |
 | Records of capture and output adapters | our own child programs | `pkgs/io` | 20,000 |
@@ -205,9 +205,68 @@ The last column counts what the test names state. The seeds are fixed: a run rep
 These are read first in a child, `freemixd try-input` (`apps/freemixd/vetting*.blood`): projects, title edits and
 templates, M3U playlists, LUTs, PDF, PPTX, ODP, fonts, pictures, Wasm modules, scripts, language files, and the
 workbooks, databases, XML, HTML and RSS of feeds. The child has an empty environment, no core file, 5 s of processor time
-(20 s for a project), 3 GiB of memory (6 GiB) and cannot open a file or socket. If it dies, the file is refused. If it
+(20 s for a project, 2 s for a feed), 3 GiB of memory (6 GiB) and cannot open a file or socket. It runs at nice 19, so that a
+show goes first. If it dies or uses up its time, the file is refused. If the deadline on the clock comes first (10 s; 30 s; 3 s),
+the machine was too busy: the file is not loaded, and the refusal says so and may be tried again (`checker_starved`). If it
 lives, **the daemon parses the same bytes again in its own process.** Questions for the reviewer: is there a way in that
 skips the child, and can the two readings differ?
+
+**What of a project the child gets** (`pkgs/vetting/pack.blood`). By name, each up to the length that its own reader takes:
+`project.json`, and in `journal/` the files `journal.log`, `journal_progress`, `journal_timers`, `script_runs`,
+`script_log.1.jsonl` and `script_log.jsonl`. The child and the reader ask for the same names, so a folder that hides a file
+from a listing hides nothing.
+
+- **Left out alone:** a named file that is missing, closed to us, a link, no file, or too long. The rest is tried. Its
+  reader refuses that file as well.
+- **Refused, without a child:** a project in which reading a named file fails in any other way, such as a disk error or a
+  file that gets shorter meanwhile. The programs say that it could not be read. The daemon then ends; it starts no
+  stand-in.
+- **Not tried:** a project without a readable `project.json`. Every reader stops there, before it has read anything. If
+  there is no `project.json` at all, the daemon makes a new project, but not in a folder that holds one of the other
+  named files: it refuses to start there, for it would read them without a child. Until 28 December it refused only a
+  folder with `journal.log`. Our own first start writes `project.json` before any of them, so one that is killed cannot
+  leave a folder that is refused.
+- **Locked by someone else:** the daemon does not open it. Until 28 December it opened such a project unchecked if the
+  lock was free again a moment later.
+
+**Script modules** are loaded only by the daemon. The folders under `assets/` tell its side what to try, but the bytes
+come from `load_asset`, the function that the daemon loads them with, which finds a file by its SHA-256 and compares the
+two. The child compiles all of them, and the daemon gets the list of their digests. **A digest that is not in the list is
+not loaded** (`ControlConfig.checked_modules`), unless the module is uploaded, which has a child of its own. So a folder
+that cannot be listed, a name in large letters on a disk that ignores case, or an exchange after the check costs the
+script its module and opens no way round the child. Modules that do not fit into 256 MiB with the rest are not in the list
+either. A client that asks for the bytes of such a module is told that there is none. One reader does not ask the list:
+`collect_script_modules`, which deletes modules that nothing names. It reads each such file whole, up to 256 KiB, compares the first eight bytes with those of a module and parses nothing.
+
+A module whose bytes are not those of its name is not in the list either. The checker's side saw that, and tells the
+daemon, which says so in the script's row without reading the file. Where the first four bytes are damaged, or the file is
+longer than 256 KiB, it looks like any other asset, and the row says that the module is missing.
+
+**Everything else that FreeMix parses from a project folder,** found by following each opening and reading:
+
+| File | Who parses it | Tried in a child first |
+|---|---|---|
+| LUTs in `luts/` and those that are imported | daemon | yes, each |
+| Pictures, fonts and templates of titles; pictures of sequences, slideshows and stingers | daemon | yes, each |
+| Presentations | daemon | yes, each; pages that LibreOffice or poppler drew count as ours |
+| `assets/social/desk.private`, the messages the social desk kept, and their pictures | daemon | yes, the messages since 28 December. If the child has no verdict (busy, too slow, not started), the file stays as it is and the desk runs without it and saves nothing |
+| Movies and sound | FFmpeg and ffprobe, in processes of their own (section 6) | no. What ffprobe says is parsed in the daemon: `hostile: 20000 damaged reports of ffprobe about a peer's stream are read` |
+| `assets/decks/.drawn-*.json`, up to 256 KiB, and the headers of the kept pages it names | **daemon, in process** | **no.** A damaged page has a test, a damaged list has none. Open, section 8 |
+| What a recording left beside its movie (manifest, session, arrival sheet, HLS list), if `--record-program` or another option names a place inside the project | **daemon, in process** | **no.** Torn files have tests, hostile ones have not. Open, section 8 |
+| Autosaves | nobody: the daemon only searches them for the names of files that it could delete | - |
+
+With `--recover-to-checkpoint` the daemon's child takes the steps of that option, which reads on after a bad line of the
+journal. "Append inputs" of Studio's launcher has both projects tried, the one that gives and the one that gets.
+
+The command line and Studio do the same with projects and the other files they open (`pkgs/vetting`, `try_input.blood`
+in both programs). They keep good verdicts as notes in `~/.local/state/freemix/checked`, a folder of mode 700, so that the
+next start needs no child (`pkgs/vetting/memory.blood`). A note counts for one program file and for the SHA-256 of the
+project's bytes that a reader went through. The times of the files are a short cut to that, for files older than two
+seconds. After its own change of a project, `freemix-cli` reads the new bytes back with the child's reader, in its own
+process and after its answer, and only then notes them. It does so only if the files are still exactly those that it saw
+right after writing. A note cannot vouch for bytes that no reader had, unless someone
+can write in that folder, who then has the account anyway. Not covered: a change of the project between the verdict and the
+program's own reading.
 
 It is not a sandbox against code execution: the child keeps the daemon's account and has no system call filter.
 
@@ -222,7 +281,7 @@ being replaced before every start, except those found through `PATH` (FFmpeg, ff
 | FFmpeg for recordings and streams (`pkgs/live_sink`) | our own pictures and sound | network, recording folders | clean environment. No sandbox |
 | FFmpeg for guests (`pkgs/guest_media/child.blood`) | **the video and sound of guests** | network, all files of the account | reads and writes pipes only; clean environment. **No sandbox** |
 | `freemix-browser` and Chromium (`pkgs/browser`) | web pages | hosts granted to the page, through our own SOCKS proxy; one profile folder | Chromium's sandbox (`--browser-sandbox off` removes it, with a warning), memory limit, no name lookups of its own |
-| LibreOffice, pdftoppm, mutool (`pkgs/presentations`) | slides | all files of the account | no network where the system allows a namespace, macros off, 8 GiB, 600 s, 1 GiB on disk |
+| LibreOffice, pdftoppm, mutool (`pkgs/presentations`) | slides | all files of the account | no network, by a namespace or else by our filter, macros off, 8 GiB, 600 s, 1 GiB on disk |
 | `freemix-plugin-host`, `freemix-dsp-host` | plugins from third parties | what the account may | clean environment, memory limit, deadline. A native plugin is **trusted code** |
 | `freemix-fx-host` | effects (FFGL, ISF) that the operator approved, one file each | the approved file, the system's libraries, `/dev/dri` and the other nodes of a graphics card | Landlock, a system call filter, no network and no other program (`pkgs/confine`); without Landlock it does not start. With `"software": true` no graphics device either |
 | `freemix-adapter-uvc`, `-decklink` | a capture device | the device, all files of the account | clean environment, identity on standard input |
@@ -280,17 +339,43 @@ State on 24 December, 18:50Z. "Commit" is what the message of `195882b6` names a
 | vMix TCP has no sign-in | commit | **open by design**: loopback only, limits, `--vmix-tcp-role` |
 | Web routes hold bodies of 1 MiB before sign-in | commit | **smaller** in the tree, not gone: 4,096 bytes for everything with a sign-in, larger forms only with a session or a paired device. **Open by design**, because the proof is in the body: a guest's request, up to 147,456 bytes, and a signed push while data feeds are on, up to 589,824. 3.3 has every door |
 | A guest's offer can aim small UDP probes at addresses of the guest's choice, every 400 ms for 15 s | commit | **closed** in the tree since about 18:30Z, by `g2-rtc`: `pkgs/guest_media/guest_probe_hostile_tests.blood`. Not in the builds that section 7 attacked |
-| A playlist or redirect of a web stream can point at inner addresses, cloud metadata among them | `g3-stats` | **closed** in the tree since 18:22Z: `apps/freemixd/stream_gate.blood` judges each connection. RTSP redirects do not pass it, and a playlist can still make FFmpeg send a bare `CONNECT` line to an inner address |
+| A playlist or redirect of a web stream can point at inner addresses, cloud metadata among them | `g3-stats` | **closed** in the tree since 18:22Z: `apps/freemixd/stream_gate.blood` judges each connection. `rtsp://` passes it too (`apps/freemixd/stream_gate_rtsp.blood`): the gate follows a redirect itself and judges each server, a server behind a redirect gets no login, and nothing that a server writes about the transport reaches FFmpeg: that line is built from its numbers, with the dialled address, so packets by UDP go to that server and come from it only. What waits for a server is limited to 64 KiB. `rtsps://` passes the gate as https does: FFmpeg reads the redirect itself, but opens every server through the gate, and takes media over that connection only. **Open:** FFmpeg 7.1 repeats the login to a public server behind an `rtsps` redirect (9.1 does not). It is sent only with `allow_unchecked_tls`, and the camera that redirects could have it anyway. FFmpeg 7.1 does not check the certificate of `rtsps`; 9.1 does, by its source, and so refuses a self-signed camera unless its authority is in `ca_file`. And a playlist can still make FFmpeg send a bare `CONNECT` line to an inner address |
+| A project could hide its journal, manifest or modules from the child that tries them first; see below | `project-open`, 28 December, by reading; repeated with the real `freemix-cli` | **closed** in the tree. In the daemon since `e5e315a80`, in the command line and Studio since `4ed56e06a`, both of 24 December |
 | FFmpeg decodes strangers' media as the daemon's account | this document | **open**, no owner |
 | A paired capture node can connect during a flood and never be asked for its camera again; 2 of 30 reconnections | `relay_crowd.sh`, this document | **open**; reported to slot `g2-social` |
 | Grants of an agent are not checked by the daemon | this document | **open by design**; say so to whoever gives out keys |
 | LiveLAN and OMT are readable by anybody on their network | `g3-stats` | open by design |
-| The slide converter has the network where the system forbids namespaces, as Ubuntu 24.04 does by default | `g3-stats`, seen on Ubuntu 24.04.5 | open; LibreOffice's own settings remain, and `doctor` says so |
-| `--vmix-files DIR`: any local process may create files there without limit | `g3-stats` | open, read in the source |
+| The slide converter had the network where the system forbids namespaces, as Ubuntu 24.04 does by default | `g3-stats`, seen on Ubuntu 24.04.5 | **closed** in the tree for Linux with seccomp: `freemixd` becomes the converter after a filter that refuses it, and all that it starts, every socket but those of this machine (`Profile.Converter` in `pkgs/confine`, `converter_wall.sh`). Open: it still reads all files of the account, and could ask another program of the same user through a local socket. Where the kernel has no filter, LibreOffice's own settings remain, and `doctor` says so |
+| `--vmix-files DIR` and `--stills-dir DIR`: whoever may ask for files, for vMix any local process, could create them without limit | `g3-stats` | **closed** in the tree: each start of the daemon takes 10,000 files and 32 GiB at most, stills and files of vMix clients each for themselves, and none while the folder's disk has less than 512 MiB free as measured around the requests. The request itself is refused, with the reason (`apps/freemixd/station_files_tests.blood`). Open: a new start counts from zero, and the picture that crosses the limit of bytes is still written |
 | One router's colleagues share five wrong tokens a minute | `g3-stats` | open by design |
 | On Linux arm64 a symbolic link was followed where three places mean to refuse it: a numbered camera node, a GPIO chip (`pkgs/devices`) and the effect file that `freemix-fx-host` pins. They passed the x86-64 number of `O_NOFOLLOW`, which is `O_LARGEFILE` on arm64. So since the places were written (`ef762fb35`, 28 December); x86-64 was never affected. No way to use it is known: only root can put a link into `/dev`, and three later checks did not depend on the flag: the label of the GPIO chip, bus and model of a camera that is steered (`apps/freemixd/uvc_device.blood`), and the resolved path of the effect. The capture adapter had no such check, see the next line | reading, `arm64-abi` | **closed** in the tree: the number is taken for the processor that runs. Tests put a link in each of the three places: `pkgs/devices/linux_device_tests.blood`, `apps/freemix-fx-host/pinned_tests.blood` |
 | On every processor `freemix-adapter-uvc` looked for the granted camera, closed its node and opened the path again without comparing. A camera that took over the number in between was captured in place of the granted one | review of `arm64-abi` | **closed** in the tree: bus, model and driver are read again from the node that stays open, and another device is refused as `wrong_device`. Two cameras that tell the kernel the same bus, model and driver cannot be told apart. Test: `apps/freemix-adapter-uvc/reopen_tests.blood` |
 | Tokens as arguments are visible in `ps` | `g3-stats` | open by design, with a warning |
+
+**A project that hid its files from the child.** The attacker needed a project folder that somebody opens, nothing more.
+Beside a journal that breaks its reader it held one of these: 300 other files in `journal/`, because only the first 255
+were packed, in the order of their names; one file there that cannot be read, or one of more than 160 MiB, because either
+ended the packing; or a `journal/` that can be entered but not listed. The child then got no journal, or was not started
+at all, and the program read the journal itself. With a `journal.log` that cannot be read, the same went for
+`project.json`; with 300 modules, for the module that a script names. The daemon also read `script_runs`, the script log
+and the messages of the social desk without any child. What was lost is the child's protection: a fault of a reader ended
+the program, and the limits of time and memory did not hold. No such fault of a reader is known. `--recover-to-checkpoint`
+read the lines after a bad one, which the child had not reached. The rule of section 5.2 replaces all this. `vet_files.sh`
+has a case for each of the four and for the manifest, and the daemon and Studio have a test each with 300 files.
+
+A review of the first repair found two more, both closed on 28 December: a module in a folder with large letters on a disk
+that ignores case (macOS), and a verdict that was remembered for a journal which had been moved away while the child's
+side read the project. The tests are in `pkgs/vetting/pack_tests.blood`, `pkgs/control/checked_modules_tests.blood` and
+`apps/freemixd/vetting_open_tests.blood`.
+
+Still open:
+
+- The program reads the named files again after the verdict. Whoever can change the folder at that moment is read without a
+  child. For modules this is closed: they are known by their digests.
+- The list of the names, `vet_named` in `pack.blood`, must be kept in step with the readers by hand.
+- `.drawn-*.json` and what a recording leaves behind are parsed in the daemon without a child; see section 5.2.
+- The number of autosaves that the daemon searches at the start has no limit.
+- `freemix-cli import-hap` reads the structure of a foreign movie in its own process, without a child.
 
 ## 9. Never reviewed or tried
 

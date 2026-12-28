@@ -150,7 +150,8 @@ priv fn record_track_reason(e: freemix.live_audio.RecordTrackError) -> str {
 }
 
 /// Everything known before the project is read, including what the file type
-/// cannot hold. A managed .mp4 takes AAC tracks of one or two channels.
+/// cannot hold. A managed .mp4 takes AAC tracks of one or two channels,
+/// a .mov PCM tracks.
 pub fn check_record_track_options(requests: RecordTrackRequests, config: Option<freemix.daemon_arguments.DaemonConfig>)
     fails { freemix.daemon_arguments.ArgError } {
     check_stream_tracks(requests, config)?
@@ -169,7 +170,7 @@ pub fn check_record_track_options(requests: RecordTrackRequests, config: Option<
         freemix.live_audio.check_record_tracks(request.plans) catch {
             e => fail recorder_arg("--record-track${end}: ${record_track_reason(e)}")
         }
-        let container: freemix.live_sink.SinkContainer = if path.ends_with(".mkv") { .Mkv } else { .Mp4 }
+        let container = freemix.live_sink.sink_container(path) ?? freemix.live_sink.SinkContainer.Mp4
         freemix.live_sink.check_sink_tracks(tracks, .File { path: "/x", container, wav: .None }, .None) catch {
             e => fail recorder_arg("--record-track${end}: ${sink_error(e)}")
         }

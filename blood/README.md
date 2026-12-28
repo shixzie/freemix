@@ -143,6 +143,9 @@ dist/freemix-cli cut studio.freemix
 dist/freemix-cli fade studio.freemix 30
 dist/freemix-cli status studio.freemix --json
 dist/freemix-cli render studio.freemix program.ppm --width 640 --height 360
+# Another canvas and frame rate. A show runs at 12 to 240 pictures a second. A project file may hold 1 to 240;
+# below 12 it does not start with --native-media, at 11 or less it has no sound, and `new` refuses such a rate.
+dist/freemix-cli new portrait.freemix --video 1080x1920@60000/1001
 # Choose P6 PPM (691,215 bytes at 640x360), PNG or WebP by file extension.
 
 # Newsroom starter: four simulated sources, Program on 1 and Preview on 3.
@@ -235,6 +238,10 @@ dist/freemixd serve studio.freemix --sim --port 19090 --diagnostic-stop-after 10
 # file. The old example tokens `dev-token` and `dev-viewer-token` are refused.
 # Web streams (http, https, HLS) go through a gate in the daemon: a playlist or redirect reaches the input's own
 # server and public addresses only. `--allow-stream-host HOST:PORT` permits another server on a private network.
+# `rtsp://` goes the same way: media comes over that connection unless the project or the camera wants UDP. UDP works with
+# an IPv4 camera that sends from the port it names, or names none; packets from anybody else are dropped. Multicast is not
+# asked for. `rtsps://` passes it too, over the connection alone. FFmpeg 7.1 does not check
+# its certificate; 9.1 does, and wants the authority of a camera that signed itself in `ca_file`.
 # `--alerts FILE` keeps the last 100 announcements beside the file, in FILE.history, across restarts.
 # `freemix-cli support-bundle` adds the last 300 lines of the daemon's standard error as daemon.log, with known
 # secrets, host names and key-like words masked. Read a bundle before you send it.
@@ -286,7 +293,50 @@ lines. One absolute OSC float, zero or one, controls each lamp.
 }
 ```
 
-The daemon sends changes immediately. Local `osc` destinations may
+A fader of a MIDI controller can be the T-bar of a mix. Its device
+needs `"role":"operator"`, and the row goes into `faders`:
+
+```json
+{"device":"desk","control":"cc.1.7","target":"tbar.wipe"}
+```
+
+`tbar.EFFECT` is the main mix and `tbar.EFFECT.MIX` one of 2 to 16.
+Moving the fader away from the end where it rests starts the
+transition, the other end takes it, and going back cancels it. After a
+take the fader rests at the other end. If somebody else moves or ends
+the transition, the fader lets go and takes hold again only when it
+passes the place where the T-bar stands. Use a fader without a motor:
+nothing is sent to it, and many motor faders then return by themselves.
+
+The last 1/127 of the way counts as the end, on both sides, because many
+faders never send their very last value. After connecting, a fader whose
+first position is within 3/127 of an end counts as having rested there.
+One that is first heard farther in does nothing until it has been at an
+end or passes a T-bar that is held.
+
+A pull is made for the picture that stood on Preview when the fader left
+its end. If the show had to wait for the project's disk and Preview is
+another one by then, or more than a second has passed, nothing goes on
+air, and the fader starts again from an end. A take or a cancel that the
+show refuses is asked again, first at the next frame and later once a
+second, for as long as the fader lies at that end. After three seconds
+the daemon's log says that the T-bar cannot be ended.
+
+Unplugging the fader in the middle leaves the transition held, and every
+Cut and Fade of that mix is refused until it is ended. Plug the fader in
+again, move it past the place where the T-bar stands and on to an end, or
+end it without the fader. `tbar-commit` finishes it with Preview on air
+and `tbar-cancel` goes back to Program:
+
+```sh
+freemix-cli remote 127.0.0.1:PORT mix tbar-commit 1
+freemix-cli remote 127.0.0.1:PORT mix tbar-cancel 1
+```
+
+An agent does the same with `mixes.tbarFinish` and `mixes.tbarCancel`.
+Studio's Mixes window shows only the T-bars of mixes 2 to 16.
+
+The daemon sends lamp changes immediately. Local `osc` destinations may
 choose a `refresh_ms` between 500 and 5000. Use 500 here. The default
 5000 is too long for lamps. Silence for 1500 ms clears that line on
 the next poll. A backed-up queue is discarded until drained. The
@@ -312,7 +362,8 @@ dist/freemixd serve studio.freemix --native-media --port 19090 \
 
 For all-intra MPEG-2 use `mpeg2-422` in either slot. All three
 profiles use software encoding, limited-range BT.709 at 8-bit
-4:2:2 and 24-bit stereo PCM. Check CPU load and free space at your show
+4:2:2 and 24-bit stereo PCM. For ProRes or 10-bit DNxHR name a `.mov`
+file and choose `prores-lt`, `prores`, `prores-hq` or `dnxhr-hqx`. Check CPU load and free space at your show
 size before using both slots. See [recording formats and recovery limits](apps/freemixd/VIDEO.md#recording-for-editing)
 and [offline MOV and WebM export](OFFLINE_EXPORT.md).
 

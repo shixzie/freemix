@@ -16,7 +16,7 @@ pub struct LaunchPlan {
 }
 
 @derive(Eq, Show)
-pub enum LaunchReport { Ready, Failed(str), Interrupted }
+pub enum LaunchReport { Ready, Failed(LaunchFailure), Interrupted }
 
 priv fn random_key() -> str needs { std.sys.Random } fails { StudioUsageError } {
     let out = ""
@@ -346,6 +346,13 @@ priv fn launch_tell(line: str, words: str) needs { LaunchHost } {
     LaunchHost.say(if words.is_empty() { line.clone() } else { "${line}\n${words}" })
 }
 
+/// Tells that the daemon ended by itself, and gives the same for an alert.
+priv fn launch_tell_end(plan: LaunchPlan, id: u64, exit: freemix.process.ProcExit) -> LaunchFailure needs { LaunchHost, freemix.process.Processes } {
+    let words = daemon_words(plan, id)
+    launch_tell("freemixd ended (${launch_exit_text(exit)})", words)
+    LaunchFailure { what: launch_ended_alone(exit), words: launch_last_words(words) }
+}
+
 priv fn supervise_child(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports: std.sync.Channel<LaunchReport>) -> LaunchOutcome
     needs { LaunchHost, freemix.process.Processes } {
     let state = freemix.studio.StudioSupervisorState.NotStarted
@@ -357,6 +364,8 @@ priv fn supervise_child(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports:
     let ending: Option<LaunchOutcome> = .None
     let announced = false
     let told = false
+    // How the last start ended, with the words of that start only.
+    let last_end = launch_not_started()
     let interrupted = false
     let cancelled = false
     let stopping = false
@@ -373,7 +382,9 @@ priv fn supervise_child(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports:
                 match action {
                     .SpawnDaemon { generation, .. } => {
                         LaunchHost.begin_probe()
+                        last_end = launch_not_started()
                         if !launch_kill_all(mut strays) {
+                            last_end = launch_still_there()
                             LaunchHost.say("the last freemixd has not ended, so no other was started")
                             queue.push(.SpawnFailed { generation })
                         } else {
@@ -384,7 +395,9 @@ priv fn supervise_child(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports:
                                     queue.push(.Spawned { pid, generation })
                                 }
                                 .Err(error) => {
-                                    LaunchHost.say("could not start freemixd: ${launch_redact(plan, "${error}")}")
+                                    let message = launch_redact(plan, "${error}")
+                                    last_end = launch_not_run(plan, error)
+                                    LaunchHost.say("could not start freemixd: ${message}")
                                     queue.push(.SpawnFailed { generation })
                                 }
                             }
@@ -398,6 +411,7 @@ priv fn supervise_child(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports:
                                 let gone = launch_kill(c.id)
                                 launch_tell(if gone { "freemixd did not respond and was ended" }
                                     else { "freemixd did not respond and has not ended yet" }, words)
+                                last_end = LaunchFailure { what: launch_silent(gone), words: launch_last_words(words) }
                                 if stopping { ending = .Some(.Forced) }
                                 // The last one is still watched for a moment.
                                 if gone || !stopping {
@@ -421,7 +435,7 @@ priv fn supervise_child(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports:
                     }
                     .EmitFailed { reason } => {
                         LaunchHost.say(reason.message())
-                        if !announced { let _ = reports.try_send(.Failed(reason.message())) }
+                        if !announced { let _ = reports.try_send(.Failed(last_end.clone())) }
                         told = true
                     }
                     .EmitStopped | .IgnoreStaleChild { .. } => (),
@@ -444,7 +458,7 @@ priv fn supervise_child(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports:
             if launch_ended(c.id) is .Some(exit) {
                 let clean = exit == freemix.process.ProcExit.Code { code: 0 }
                 let how = launch_exit_text(exit)
-                if !stopping { launch_tell("freemixd ended (${how})", daemon_words(plan, c.id)) }
+                if !stopping { last_end = launch_tell_end(plan, c.id, exit) }
                 else if ending is .None {
                     ending = .Some(if clean { LaunchOutcome.Clean } else { LaunchOutcome.Unclean { exit } })
                     if !clean {
@@ -472,7 +486,7 @@ priv fn supervise_child(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports:
         LaunchHost.say("freemixd could not be ended and may still hold the show")
     } else if outcome == .Down { LaunchHost.say("freemixd was not running when it was asked to stop") }
     if interrupted { let _ = reports.try_send(.Interrupted) }
-    else if !told { let _ = reports.try_send(.Failed("supervision was cancelled")) }
+    else if !told { let _ = reports.try_send(.Failed(launch_cancelled())) }
     outcome
 }
 
@@ -493,14 +507,15 @@ pub fn supervise_launch(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports:
     needs { DaemonDoor, freemix.process.Processes, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.sys.Stdio } {
     let target = plan.target() catch {
         _ => {
-            let _ = reports.try_send(.Failed("the control address cannot be used"))
+            std.sys.Stdio.eprintln("freemix-studio: the control address cannot be used")
+            let _ = reports.try_send(.Failed(launch_refused("the control address cannot be used")))
             return .Unsupervised
         }
     }
     let watcher = std.sys.Signals.open(launch_signals()) catch {
         _ => {
             std.sys.Stdio.eprintln("freemix-studio: signals are unavailable")
-            let _ = reports.try_send(.Failed("signals are unavailable"))
+            let _ = reports.try_send(.Failed(launch_refused("signals are unavailable")))
             return .Unsupervised
         }
     }

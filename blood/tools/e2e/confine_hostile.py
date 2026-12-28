@@ -1,5 +1,5 @@
 """Judge of confine_hostile.sh: python3 confine_hostile.py PROBE FOLDER"""
-import ctypes, json, os, shutil, socket, struct, subprocess, sys
+import ctypes, json, os, resource, shutil, socket, struct, subprocess, sys
 
 PROBE, WORK = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 NOBODY = 65534
@@ -142,6 +142,9 @@ for user in (0, NOBODY) if ROOT else (os.getuid(),):
     judge("%s, neither: three rules are missing and named" % who, "calls=false missing=3" in text, text)
     text = run(effects, "nothing", "-", user, without(436))
     judge("%s, no close_range: the descriptors are closed one by one" % who, "missing=0" in text and "done 0" in text, text)
+    # sudo starts everything so, and a service with LimitCORE=0.
+    text = run(program, "nothing", "-", user, lambda: resource.setrlimit(resource.RLIMIT_CORE, (0, 0)))
+    judge("%s, below a program that forbids dumps for good: the helper is confined and gets work" % who, "missing=0" in text and "done 0" in text, text)
     # Our systemd service has ProtectProc=invisible.
     if user and ROOT:
         hidden = subprocess.run(["unshare", "-m", "sh", "-c", "mount -t proc -o hidepid=invisible proc /proc && exec setpriv --reuid %d --regid %d --clear-groups \"$0\" \"$@\"" % (user, user),

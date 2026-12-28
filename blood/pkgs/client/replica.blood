@@ -527,6 +527,12 @@ priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.Snaps
                 fail ClientError.InvalidEvent { reason: "invalid logical output graph" }
             }
         }
+        .FadeToBlackSettingsChanged { settings } => {
+            snapshot.fade_to_black_settings = settings.clone()
+            if (try snapshot.validate_fade_settings()).is_err() {
+                fail ClientError.InvalidEvent { reason: "invalid fade to black settings" }
+            }
+        }
         .SecondaryMixChanged { number, config, states } => {
             let .Ok(next) = (try freemix.protocol.edited_secondary_mixes(snapshot.secondary_mixes, number, config)) else {
                 fail ClientError.InvalidEvent { reason: "invalid secondary mix edit" }
@@ -539,7 +545,7 @@ priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.Snaps
             }
         }
         .SecondaryMixLive { states } | .StingerSlotsChanged { states, .. } => {
-            if payload is .StingerSlotsChanged { stingers, .. } { snapshot.stingers = stingers.clone() }
+            if payload is .StingerSlotsChanged { stingers, .. } { snapshot.stingers = freemix.protocol.stingers_after_edit(stingers, snapshot.stingers) }
             snapshot.secondary_mix_states = states.clone()
             if (try snapshot.validate_banks()).is_err() {
                 fail ClientError.InvalidEvent { reason: "invalid live bank graph" }
@@ -605,7 +611,8 @@ priv fn is_projection(kind: str) -> bool {
         | "recording_changed" | "stream_changed" | "live_lan_changed" | "multiview_changed"
         | "display_output_changed" | "logical_output_changed" | "replay_changed" | "reel_changed" | "reel_removed"
         | "secondary_mix_changed" | "secondary_mix_live" | "stinger_slots_changed" | "playlist_changed"
-        | "paged_changed" | "media_changed" | "script_changed" | "script_removed" | "script_run_changed" | "edit_lock_changed" => true,
+        | "paged_changed" | "media_changed" | "script_changed" | "script_removed" | "script_run_changed" | "edit_lock_changed"
+        | "fade_to_black_settings_changed" => true,
         _ => false,
     }
 }
