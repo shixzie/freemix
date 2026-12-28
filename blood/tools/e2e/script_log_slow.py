@@ -10,13 +10,14 @@ WAT = """(module (import "freemix_v1" "cut" (func $cut (param i32 i32))) (memory
   (func (export "run") (call $cut (i32.const 99) (i32.const 0))))"""
 
 
-def watch(show, script, seconds=5):
-    """[(state in the list, agent's state, lines of the log)], once for each change."""
-    seen, end = [], time.monotonic() + seconds
+def watch(show, script):
+    """[(state in the list, lines of the log)], once for each change, until 2 s after the log says "failed"."""
+    seen, end, told = [], time.monotonic() + 40, False
     while time.monotonic() < end:
         state = tag(show.row(script)["run"])
         lines = [(r["kind"], r["text"]) for r in show.asked("script", "log", str(script), "after:0")["log"]["lines"]]
         if not seen or seen[-1] != (state, lines): seen.append((state, lines))
+        if not told and any(kind == "failed" for kind, _ in lines): told, end = True, time.monotonic() + 2
     return seen
 
 
