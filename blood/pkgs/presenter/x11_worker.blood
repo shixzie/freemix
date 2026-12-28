@@ -118,10 +118,19 @@ priv fn x11_serve(port: freemix.devices.PipewirePort, patience: u64, mut c: free
         } else if now > heard + (if tale.up { X11_ANSWER_NS } else { patience }) { fail X11Trouble.NoAnswer }
         let rows = [freemix.devices.PipewireWait { fd: port.number(), write: c.outbox.len() > 0 },
             freemix.devices.PipewireWait { fd: bell }].to_vec()
-        freemix.devices.pipewire_wait(mut rows, if bell < 0 { 5 } else { 250 }) catch { _ => fail X11Trouble.Broken }
+        x11_wait(mut rows, if bell < 0 { 5 } else { 250 })?
         if rows[1].readable { let _ = freemix.devices.pipewire_signals(bell) }
         if rows[0].readable || rows[0].closed { x11_hear(port, mut c, mut hands, mut tale, now)? }
     }
+}
+
+// The pool counts this thread as running unless it is told: on a small machine it would keep a processor from the show's
+// other workers while it only waits.
+priv fn x11_wait(mut rows: Vec<freemix.devices.PipewireWait>, most_ms: u64) needs { freemix.devices.PipewireSys } fails { X11Trouble } {
+    let token = std.rt.enter_blocking(.Syscall)
+    let waited = try freemix.devices.pipewire_wait(mut rows, most_ms)
+    std.rt.exit_blocking(token)
+    if waited is .Err(_) { fail X11Trouble.Broken }
 }
 
 priv fn x11_hear(port: freemix.devices.PipewirePort, mut c: freemix.io.X11Display, mut hands: [X11Hand; 2], mut tale: X11Tale, now: u64)
