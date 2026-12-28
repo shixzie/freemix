@@ -31,7 +31,7 @@ priv fn tllt_sheet(unknown: u32) -> freemix.protocol.ListEditReply {
 }
 
 test "trigger board: a time before the end says in how many items of a list it cannot fire" {
-    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+    provide { freemix.client.ClientTransport.Memory, TriggerWireTape } {
         let r = tblt_open(.Operator)?
         r.now += TBL_LIST_MS
         tblt_pass(mut r)?
@@ -79,7 +79,7 @@ test "trigger board: a time before the end says in how many items of a list it c
 }
 
 test "trigger board: a movie is asked about seldom, and says nothing of items" {
-    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+    provide { freemix.client.ClientTransport.Memory, TriggerWireTape } {
         let r = tblt_new(tllt_rules())
         tblt_pass(mut r)?
         td_hello(.Operator)?
@@ -135,7 +135,7 @@ priv fn tllt_fading(loop_list: bool) -> freemix.protocol.ListEditSheet {
 }
 
 test "trigger board: a rule inside the transition says in how many items it fires early" {
-    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+    provide { freemix.client.ClientTransport.Memory, TriggerWireTape } {
         let r = tblt_new(tllt_rules())
         tblt_pass(mut r)?
         td_hello(.Operator)?
@@ -190,7 +190,7 @@ test "trigger board: a rule at the start of the transition or before it is not e
 }
 
 test "trigger board: after an edit of the list its rows are read again, though its sums are the same" {
-    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+    provide { freemix.client.ClientTransport.Memory, TriggerWireTape } {
         let r = tblt_new(tllt_rules())
         tblt_pass(mut r)?
         td_hello(.Operator)?
