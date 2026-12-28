@@ -30,7 +30,7 @@ if [ ! -f "$STORE" ]; then
 elif [ -z "${OWN_MOUNT_FIRST:-}" ] && [ "$(id -u)" != 0 ] && unshare -rm mount --bind "$FM_WORK/ca.pem" "$STORE" 2>/dev/null; then
     TRUSTED=own
 else
-    OWN_MOUNT_ENV="STATS_COST_LIMIT_US STATS_SCAN_LIMIT_US"
+    OWN_MOUNT_ENV="STATS_COST_LIMIT_US STATS_SCAN_LIMIT_US STATS_STALL_S"
     own_mount bind "$FM_WORK/ca.pem" "$STORE" -- tools/e2e/stats_daemon.sh
     if [ -n "$OWN_MOUNT" ]; then TRUSTED=here; else echo "no private mount over $STORE: $OWN_MOUNT_WHY"; fi
 fi
@@ -98,8 +98,9 @@ python3 -c 'import json,sys
 d=json.load(open(sys.argv[1])); print("one sample costs", d["cost_us"], "us; one more encode:", d["extra"]["answer"], d["extra"]["reason"])
 for x in d["rows"]: print("  ", x["metric"], x.get("subject",""), x.get("value"), x["unit"], x.get("missing") or "")' "$OUT"
 
-# A busy machine makes some of the samples slow, seldom all of them. So the cheapest one is judged, and of those that read the
-# process table the cheapest too: that is the dearest of each five in a row.
+# A busy machine makes some of the samples slow, seldom all of them, so the cheapest one is judged. Of 15 in a row at least two read
+# the process table, which is done every 5 s or a little later. So the second dearest never costs less than the cheaper of those two,
+# and one hiccup of the machine does not count.
 : >"$FM_WORK/costs"
 tries=0
 while [ "$(sort -nu -k 1,1 "$FM_WORK/costs" | wc -l)" -lt 15 ]; do
@@ -110,8 +111,8 @@ while [ "$(sort -nu -k 1,1 "$FM_WORK/costs" | wc -l)" -lt 15 ]; do
 done
 COSTS=$(sort -nu -k 1,1 "$FM_WORK/costs" | awk '{ print $2 }')
 COST=$(echo "$COSTS" | sort -n | head -n 1)
-SCAN=$(echo "$COSTS" | awk '$1 > most { most = $1 } NR % 5 == 0 { print most; most = 0 }' | sort -n | head -n 1)
-echo "samples cost $(echo "$COSTS" | tr '\n' ' ')us; the cheapest $COST us, the cheapest with the process table $SCAN us, $(ls /proc | grep -c '^[0-9]') processes here"
+SCAN=$(echo "$COSTS" | sort -n | tail -n 2 | head -n 1)
+echo "samples cost $(echo "$COSTS" | tr '\n' ' ')us; the cheapest $COST us, the second dearest $SCAN us, $(ls /proc | grep -c '^[0-9]') processes here"
 [ "$COST" -le "$STATS_COST_LIMIT_US" ] || fail "a sample costs at least $COST us, over $STATS_COST_LIMIT_US"
 pass "a sample costs no more than $STATS_COST_LIMIT_US us"
 [ "$SCAN" -le "$STATS_SCAN_LIMIT_US" ] || fail "a sample with the process table costs at least $SCAN us, over $STATS_SCAN_LIMIT_US"
@@ -167,13 +168,23 @@ sleep 3
 cli alerts
 check "the rule and the alerts of the first run survive a restart, with the time of day" "$OUT" 'any(r["rule"] == "MemoryHigh" and r["trigger_milli"] == 1 for r in d["rules"]) and all(n["at_ms"] < 20000 for n in d["history"]) and any(p["rule"] == "MemoryHigh" and p["kind"] == "Firing" and 0 < __import__("time").time() * 1000 - p["at_unix_ms"] < 600000 for p in d["past"])'
 
-# A receiver that is gone costs the show nothing.
-kill "$GUARD"; wait "$GUARD" 2>/dev/null || true; GUARD=""
+# A receiver that takes a connection and never answers costs the show nothing. The daemon gives it 5 s, so a show that waited for one
+# message would stand still for 5 s. The number of lost frames does not tell that from a busy machine, which took 100 of them in one run.
+# The longest pause of the last minute does. STATS_STALL_S=5 stops the daemon that long, and then this must fail.
+kill -STOP "$GUARD"
 for n in 1 2 3 4 5 6; do cli alerts test; done
-sleep 4
+if [ -n "${STATS_STALL_S:-}" ]; then kill -STOP "$DAEMON"; sleep "$STATS_STALL_S"; kill -CONT "$DAEMON"; fi
+alerts_say 'd["webhook"].get("last_error") == "timeout"'
+# The page is made once a second. The next one could still be from before the show woke up.
+sleep 2
+check "the daemon waited for a receiver that does not answer" "$OUT" 'd["webhook"]["queued"] >= 1 and d["webhook"]["last_error"] == "timeout"'
 cli stats
-check "the show keeps its pace with the receiver gone" "$OUT" '(lambda r: r["show.skipped"]["value"] == 0)({x["metric"]: x for x in d["rows"]})'
-cli alerts
+PAUSE=$(field "$OUT" 'next(x["value"] for x in d["rows"] if x["metric"] == "show.gap_max")')
+[ "$PAUSE" -lt 2500000 ] || fail "the show stood still for $PAUSE us while the receiver did not answer"
+pass "the show keeps its pace meanwhile (its longest pause was $PAUSE us, with $(field "$OUT" 'next(x["value"] for x in d["rows"] if x["metric"] == "show.skipped")') frames skipped since the start)"
+kill -KILL "$GUARD"; wait "$GUARD" 2>/dev/null || true; GUARD=""
+cli alerts test
+alerts_say 'd["webhook"].get("last_error") == "unreachable"'
 check "undelivered messages wait and say why" "$OUT" 'd["webhook"]["queued"] >= 1 and d["webhook"]["last_error"] == "unreachable"'
 echo "resident before the bundle ${before} KiB, now $(ps -o rss= -p "$DAEMON") KiB (another run)"
 end_daemon
