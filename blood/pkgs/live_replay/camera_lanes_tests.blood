@@ -377,7 +377,8 @@ priv fn beside_lanes(story: Story, c: LiveReplayConfig) -> str
         ReplayFeed.disk_close()
         end_test_lanes()
         let wrote = std.tasks.Task.join(move writer).is_ok()
-        (told, wrote && std.tasks.Task.join(move threads) is .Ok(true))
+        let served = std.tasks.Task.join(move threads) is .Ok(true)
+        (told, wrote && served)
     }
     if !ended { return "a thread failed" }
     match told {
