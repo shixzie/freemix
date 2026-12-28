@@ -109,7 +109,7 @@ test "agent replay: methods ask for the least role and grant" {
         assert rt_refusal(s.path, "{}") != "unknown_method"
         for p in s.params { assert p.name != "show" && p.name != "revision" && p.name != "key" }
     }
-    assert seen.len() == 50
+    assert seen.len() == 51
 }
 
 test "agent replay: reads ask for one correlated status" {
