@@ -80,7 +80,7 @@ priv fn agent_input_view(s: freemix.protocol.SnapshotMessage, row: freemix.proto
     let freeze = freemix.protocol.input_freeze(frozen, s.freeze_states, row.input)
     let look: Option<str> = if row.look is .Some(own) { .Some(freemix.routing.input_look_text(own)) } else { .None }
     let freezeReason: Option<str> = if freeze is .Declined(reason) { .Some(reason.token()) } else { .None }
-    let why = if row.lifecycle.offline is .Some(word) { freemix.protocol.InputOfflineReason.from_token(word) } else { .None }
+    let why: Option<freemix.protocol.InputOfflineReason> = if row.lifecycle.offline is .Some(word) { freemix.protocol.InputOfflineReason.from_token(word) } else { .None }
     let offlineReason: Option<str> = if why is .Some(reason) { .Some(reason.token()) } else { .None }
     AgentInputView {
         id: "${row.input.value}", name: agent_display_name(row.name), category: agent_display_name(row.lifecycle.category),

@@ -236,7 +236,7 @@ priv fn install_prepared(mut live: MediaState, show: freemix.engine.ShowState, p
                         fail input_error(id, "unexpected capture devices")
                     }
                     let mode = freemix.devices.VideoMode { width: capture.width, height: capture.height, fps: capture.frame_rate.fps_nominal() }
-                    open_capture(mut live, id, device, canvas, .Some(mode), paused, capture.loss_slate, scan: capture.scan)?
+                    open_capture(mut live, id, device, canvas, .Some(mode), paused, capture.loss_slate, .Stereo, capture.scan)?
                     if mic is .Some(m) {
                         if m.kind != .Microphone || capture.audio_device != .Some(m.key.clone()) {
                             fail input_error(id, "unexpected microphone")
