@@ -16,6 +16,8 @@ LATE, STANDS, SHY = 0.007, 0.010, 100 / 32768
 # In posts of 20 ms every third one comes this late instead and the others on time: by the model one word in seven has a
 # hole at 60 then, if the first post has to wait for the second one and no silence goes before it.
 THIRD = 0.009
+# So 1 ms more would leave such a word unjudged. By the model no word of 9,000 breaks at 60 or 25 up to 12.5 ms.
+STANDS_THIRD = 0.012
 # The queue reads up to 0.5 per cent faster or slower, and the first samples rise from zero.
 EVEN = 12
 # Studio's TALK_MIC_WAIT and the daemon's TALK_LEASE_MS, and what this process may stand still within a word, all in s.
@@ -185,7 +187,7 @@ def posts(held):
                 raise Failed("the client or the listener broke off: %s %s %s" % (desk.why, listener.why, desk.refused[:3]))
             lates = desk.lates.get(key, [(0, SCRIPT)])
             worst = max(lates)
-            cause = desk.spoilt.get(key) or (worst[1] if worst[0] - lates[0][0] > STANDS else None)
+            cause = desk.spoilt.get(key) or (worst[1] if worst[0] - lates[0][0] > (STANDS_THIRD if size == SIZES[0] else STANDS) else None)
             # The listener asks from this process too.
             if not cause and any(b > since and b - a > STILL for a, b in pulse.stops):
                 cause = SCRIPT
