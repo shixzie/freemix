@@ -38,8 +38,8 @@ schedule_cues.sh	freemixd,freemix-cli	-	30	RC-017	schedule	check	-
 schedule_restart.sh	freemixd,freemix-cli	-	140	OR-015	schedule	check	-
 schedule_zones.sh	freemixd,freemix-cli	-	30	SW-013,OR-015	schedule	check	-
 #library own_mount.sh
-# stats_daemon.sh, recorder_late.sh and record_movie.sh make one private mount each. FM_E2E_SUDO_MOUNT=1 lets them ask `sudo -n` for that and nothing else (own_mount.sh). Without it they judge the rest and end with 77.
-stats_daemon.sh	freemixd,freemix-cli	openssl	30	RC-015	statistics	check	-
+# stats_daemon.sh, recorder_late.sh and record_movie.sh make one private mount each. Start them as yourself: FM_E2E_SUDO_MOUNT=1 lets them ask `sudo -n` for that and nothing else (own_mount.sh). Without it they judge the rest and end with 77.
+stats_daemon.sh	freemixd,freemix-cli	openssl	40	RC-015	statistics	check	-
 capacity_daemon.sh	freemixd,freemix-cli	-	360	RC-015	statistics	check	-
 picture_figures.sh	freemixd,freemix-cli	-	900	RC-015	statistics	check	-
 stats_survey.sh	-	-	30	RC-015	statistics	survey	-
