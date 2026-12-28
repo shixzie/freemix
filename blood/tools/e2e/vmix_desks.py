@@ -14,7 +14,7 @@ import replay_export as rig
 
 BIN, WORK, FPS = rig.BIN, rig.WORK, rig.FPS
 DONE = b"FUNCTION OK Completed\r\n"
-DECK_A, DECK_B, PAGE, MOVIE, CLIPS, TITLE, BOXES, SLIDES = 201, 202, 30, 40, 41, 50, 60, 70
+DECK_A, DECK_B, PAGE, MOVIE, CLIPS, TITLE, BOXES, SLIDES, FIELDS = 201, 202, 30, 40, 41, 50, 60, 70, 80
 
 
 def passed(text):
@@ -103,6 +103,7 @@ def add_inputs(bundle, page):
     for number, name, kind in ((DECK_A, "Replay A", "Replay"), (DECK_B, "Replay B", "Replay"),
                                (PAGE, "Page", {"NetworkStream": {"config": {"url": page, "transport": "Auto", "reconnect_attempts": 0}}}),
                                (MOVIE, "Movie", {"Media": {"asset_uri": "asset://count.mp4", "playback": {"end_action": "Loop"}}}),
+                               (FIELDS, "Fields", {"Media": {"asset_uri": "asset://fields.mp4", "playback": {"end_action": "Loop"}}}),
                                (CLIPS, "Clips", {"Media": {"asset_uri": "asset://count.mp4", "playback": {"end_action": "Loop"}}})):
         row, strip = json.loads(json.dumps(row0)), json.loads(json.dumps(strip0))
         row.update(id={"value": number}, name=name, kind=kind)
@@ -125,6 +126,11 @@ def add_inputs(bundle, page):
     os.makedirs(bundle + "/assets", exist_ok=True)
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", f"testsrc=s={rig.W}x{rig.H}:r={FPS}:d=20", "-pix_fmt", "yuv420p", bundle + "/assets/count.mp4"], check=True)
     shutil.copy(bundle + "/assets/count.mp4", bundle + "/assets/other.mp4")
+    # A white box on black that is 30 pixels further on in the odd lines, in every picture alike. The file
+    # calls itself progressive, or the server would deinterlace it before any effect.
+    box = "if(between(X,if(mod(Y,2),120,90),if(mod(Y,2),199,169)),235,16)"
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", f"color=black:s={rig.W}x{rig.H}:r={FPS}:d=4", "-vf", f"format=yuv420p,geq=lum='{box}':cb=128:cr=128",
+                    "-crf", "5", "-pix_fmt", "yuv420p", bundle + "/assets/fields.mp4"], check=True)
     os.makedirs(bundle + "/assets/slides")
     for name, colour in (("a", "0xe00000"), ("b", "0x0000e0")):
         subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", f"color={colour}:s={rig.W}x{rig.H}", "-frames:v", "1", f"{bundle}/assets/slides/{name}.png"], check=True)
@@ -702,21 +708,46 @@ def effects(d, v):
     plain = d.program()[0]
     check(d.program()[0] == plain, "a standing picture")
     away = lambda: sum(abs(a - b) for a, b in zip(d.program()[0], plain)) / len(plain)
-    seen = {}
-    for name in ("Sharpen", "Deinterlace"):
-        v.do(name + "On", Input=own)
-        seen[name] = until(name + "On", away)
-        v.do(name + "Off", Input=own)
-        until(name + "Off", lambda: away() == 0)
+    v.do("SharpenOn", Input=own)
+    sharp = until("SharpenOn", away)
+    v.do("SharpenOff", Input=own)
+    until("SharpenOff", lambda: away() == 0)
     v.do("SharpenOn", Input=own)
     v.do("SetEffect1Strength", Input=own, Value=1)
-    strong = until("SetEffect1Strength 1", lambda: away() > seen["Sharpen"] * 1.3 and away())
+    strong = until("SetEffect1Strength 1", lambda: away() > sharp * 1.3 and away())
     v.do("SetEffect1Strength", Input=own, Value=0.1)
-    weak = until("SetEffect1Strength 0.1", lambda: 0 < away() < seen["Sharpen"] / 2 and away())
+    weak = until("SetEffect1Strength 0.1", lambda: 0 < away() < sharp / 2 and away())
     v.do("SetEffect1Strength", Input=own, Value=0)
     until("SetEffect1Strength 0", lambda: away() == 0)
-    passed(f"effects: mirror and Effect1 turn the picture round and back; sharpen ({weak:.2f}, {seen['Sharpen']:.2f} and {strong:.2f} by strength) and deinterlace "
-           f"({seen['Deinterlace']:.2f}) change the picture and leave it exactly as it was")
+    passed(f"effects: mirror and Effect1 turn the picture round and back; sharpen ({weak:.2f}, {sharp:.2f} and {strong:.2f} by strength) changes the picture and leaves it exactly as it was")
+
+
+def deinterlace(d, v):
+    film = v.number("Fields")
+    v.do("Pause", Input=film)
+    v.do("CreateVirtualInput", Input=film)
+    own = v.number("Fields Virtual")
+    v.do("ActiveInput", Input=own)
+
+    white, black = lambda lines: min(lines) > 200, lambda lines: max(lines) < 55
+
+    def shows(first, last):
+        """Whether the odd lines have these colours where only the even ones have the box, and where only they have it.
+        The even lines always show their own field, and what both fields agree on stays."""
+        raw = d.program()[0]
+        lines = lambda x, odd: [raw[(y * rig.W + x) * 3 + 1] for y in range(80 + odd, 100, 2)]
+        return (all(white(lines(x, 0)) and first(lines(x, 1)) for x in (100, 105, 115)) and all(black(lines(x, 0)) and last(lines(x, 1)) for x in (175, 185, 195))
+                and all(white(lines(145, odd)) and black(lines(20, odd)) and black(lines(300, odd)) for odd in (0, 1)))
+
+    combed, whole = lambda: shows(black, white), lambda: shows(white, black)
+    until("a picture with two fields", combed)
+    plain = d.program()[0]
+    for _ in range(2):
+        v.do("DeinterlaceOn", Input=own)
+        until("DeinterlaceOn", whole)
+        v.do("DeinterlaceOff", Input=own)
+        until("DeinterlaceOff", lambda: combed() and d.program()[0] == plain)
+    passed("deinterlace: a box that is 30 pixels further on in every other line stands in one place on all lines, and comes back exactly as it was")
 
 
 def mixing(d, v):
@@ -803,7 +834,8 @@ def slides(d, v):
 def titles(d, v):
     number = v.number("Score")
     texts = lambda: [t.text for t in v.input(number).iter("text")][:2]
-    for function, value, wanted in (("SelectTitlePreset", 2, ["Cy", "8"]), ("PreviousTitlePreset", None, ["Bo", "5"]), ("NextTitlePreset", None, ["Cy", "8"])):
+    # data() has given Bo another score by now.
+    for function, value, wanted in (("SelectTitlePreset", 2, ["Cy", "8"]), ("PreviousTitlePreset", None, ["Bo", "6"]), ("NextTitlePreset", None, ["Cy", "8"])):
         v.do(function, Input=number, **({} if value is None else {"Value": value}))
         until(function, lambda: texts() == wanted)
     v.do("ActiveInput", Input=number)
@@ -1026,7 +1058,7 @@ def main():
         v = Desk(d)
         preset = v.state().findtext("preset")
         check(preset == "show.freemix", "the name of the project in the document", preset)
-        for part in (data, sound, movie, layers, looks, effects, mixing, slides, titles, gains, files, go, waiting, cameras, positions, delay, replay, angles, page, isos):
+        for part in (data, sound, movie, layers, looks, effects, deinterlace, mixing, slides, titles, gains, files, go, waiting, cameras, positions, delay, replay, angles, page, isos):
             part(d, v)
         v.line.sock.close()
         code = d.stop()
