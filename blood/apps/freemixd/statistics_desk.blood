@@ -122,7 +122,7 @@ pub shareable service StatisticsDesk default StatisticsDesk.Off {
     fn kept_file(order: freemix.server.KeptFile) -> Option<Result<(), str>>
 
     // For the workers.
-    /// Where files go, if anywhere.
+    /// Where files go, once after each request for one. So a disk that hangs is not even asked while nobody wants a file.
     fn file_folder() -> Option<str>
     /// What the disk of that folder has free. `None` leaves the last answer.
     fn file_space(free: Option<u64>)
@@ -206,11 +206,14 @@ priv const LOG_LINE_BYTES: u64 = 600
 /// Lines that wait while standard error takes none.
 priv const LOG_WAITING: u64 = 2_000
 priv const ALERT_FILE_STEP_NS: u64 = 5_000_000_000
-priv const FILE_SPACE_STEP_NS: u64 = 5_000_000_000
 /// A bundle nobody fetches is forgotten.
 priv const SUPPORT_KEEP_NS: u64 = 600_000_000_000
 
 priv struct FinishedBundle { id: u64, bytes: Option<Vec<u8>>, sha256: str, message: str, at_ns: u64 }
+
+/// Files taken, and the bytes that the worker wrote for them.
+@derive(Copy)
+priv struct StationUse { files: u64 = 0, bytes: u64 = 0 }
 
 priv struct DeskBoard {
     began_ns: u64
@@ -244,13 +247,17 @@ priv struct DeskBoard {
     done: Option<FinishedBundle> = .None
     /// One at a time: a picture is large.
     file: Option<StationFile> = .None
+    /// Whether that is a still of the operator.
+    file_still: bool = false
     /// Retry keys of the last files, each with its name.
     kept: Vec<(str, str, u64)> = []
     files_gone: freemix.ingress.ReceiptsGone = freemix.ingress.ReceiptsGone {}
     limits: StationLimits = StationLimits {}
-    /// Files taken since the start, and the bytes that the worker wrote for them.
-    files: u64 = 0
-    file_bytes: u64 = 0
+    /// Since the start.
+    for_clients: StationUse = StationUse {}
+    for_stills: StationUse = StationUse {}
+    /// Somebody wants a file, or one was written.
+    look_at_disk: bool = false
     /// The last answer about the disk of the folder; `None` before the first.
     file_free: Option<u64> = .None
     closed: bool = false
@@ -270,11 +277,14 @@ priv fn file_answer(b: DeskBoard, order: freemix.server.KeptFile) -> Option<Resu
 }
 
 /// Why no file is taken now. A line for the log of durations makes no new file, and that log has a limit of its own.
-priv fn file_refusal(b: DeskBoard, line: bool) -> Option<str> {
+priv fn file_refusal(b: DeskBoard, line: bool, still: bool) -> Option<str> {
     if b.file_free is .Some(free) && free < SPACE_FLOOR { return .Some("the disk of the folder for files has less than ${SPACE_FLOOR / 1_048_576} MiB free") }
     if line { return .None }
-    if b.files >= b.limits.files { return .Some("this start of the daemon has written ${b.limits.files} files, which is its limit") }
-    if b.file_bytes >= b.limits.bytes { return .Some("this start of the daemon has written ${b.limits.bytes / 1_048_576} MiB of files, which is its limit") }
+    let used = if still { b.for_stills } else { b.for_clients }
+    let what = if still { "stills" } else { "files" }
+    let again = "Restart the daemon to write more"
+    if used.files >= b.limits.files { return .Some("this start of the daemon has written ${b.limits.files} ${what}, which is its limit. ${again}") }
+    if used.bytes >= b.limits.bytes { return .Some("this start of the daemon has written ${b.limits.bytes / 1_048_576} MiB of ${what}, which is its limit. ${again}") }
     .None
 }
 
@@ -283,7 +293,7 @@ priv fn queue_file(mut b: DeskBoard, move file: StationFile, order: freemix.serv
     if file_answer(b, order) is .Some(answer) { return answer.clone() }
     if b.file.is_some() { return .Err("the last file is still being written") }
     let line = file.body is .Line(_)
-    if file_refusal(b, line) is .Some(why) { return .Err(why) }
+    if file_refusal(b, line, order.native_still) is .Some(why) { return .Err(why) }
     if order.retry_key is .Some(key) {
         // The 64 keys are shared by all callers, so an eviction counts for everyone.
         if b.kept.len() >= MAX_KEPT_KEYS {
@@ -293,7 +303,8 @@ priv fn queue_file(mut b: DeskBoard, move file: StationFile, order: freemix.serv
         let request = if order.caller is .Some(caller) { caller.request } else { 0u64 }
         b.kept.push((key.clone(), still_target(order.name, order.body), request))
     }
-    if !line { b.files += 1 }
+    if !line { if order.native_still { b.for_stills.files += 1 } else { b.for_clients.files += 1 } }
+    b.file_still = order.native_still
     b.file = .Some(move file)
     .Ok(())
 }
@@ -681,7 +692,10 @@ pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): S
     }
 
     fn kept_file(order: freemix.server.KeptFile) -> Option<Result<(), str>> {
-        let (known, refusal) = board.with { b => (file_answer(b, order), file_refusal(b, order.body is .Line { .. })) }
+        let (known, refusal) = board.with { mut b =>
+            b.look_at_disk = true
+            (file_answer(b, order), file_refusal(b, order.body is .Line { .. }, order.native_still))
+        }
         if known.is_some() { return known }
         // The picture is drawn with the show held. Not for a file that is refused anyway.
         let .Some(why) = refusal else { return .None }
@@ -693,7 +707,14 @@ pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): S
         board.with { mut b => queue_file(mut b, move file, order) }
     }
 
-    fn file_folder() -> Option<str> { launch.files.clone() }
+    fn file_folder() -> Option<str> {
+        let asked = board.with { mut b =>
+            let was = b.look_at_disk
+            b.look_at_disk = false
+            was
+        }
+        if asked { launch.files.clone() } else { .None }
+    }
 
     fn file_space(free: Option<u64>) { if free.is_some() { board.with { mut b => b.file_free = free } } }
 
@@ -747,14 +768,20 @@ pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): S
 
     fn errand() -> bool {
         let now = std.sys.Clock.now()
-        let (unsaved, job, message, file) = board.with { mut b =>
+        let (unsaved, job, message, file, still, full) = board.with { mut b =>
             if b.done is .Some(old) && now.saturating_sub(old.at_ns) > SUPPORT_KEEP_NS { b.done = .None }
-            (b.unsaved.take(), b.job.take(), b.outbox.take(now / 1_000_000), b.file.take())
+            (b.unsaved.take(), b.job.take(), b.outbox.take(now / 1_000_000), b.file.take(), b.file_still, b.file_free is .Some(free) && free < SPACE_FLOOR)
         }
         let busy = unsaved.is_some() || job.is_some() || message.is_some() || file.is_some()
-        if file is .Some(kept) && launch.files is .Some(folder) {
+        // The first request finds nobody who has looked at the disk: that is done since.
+        if file.is_some() && full {
+            std.sys.Stdio.eprintln("freemixd: a file was not written: its disk has less than ${SPACE_FLOOR / 1_048_576} MiB free")
+        } else if file is .Some(kept) && launch.files is .Some(folder) {
             match write_station_file(folder, move kept, std.sys.Clock.wall()) {
-                .Some(bytes) => board.with { mut b => b.file_bytes = b.file_bytes.saturating_add(bytes) },
+                .Some(bytes) => board.with { mut b =>
+                    b.look_at_disk = true
+                    if still { b.for_stills.bytes = b.for_stills.bytes.saturating_add(bytes) } else { b.for_clients.bytes = b.for_clients.bytes.saturating_add(bytes) }
+                },
                 .None => std.sys.Stdio.eprintln("freemixd: a file could not be written to the folder of --vmix-files"),
             }
         }
@@ -810,21 +837,17 @@ pub fn statistics_worker() needs { StatisticsDesk, std.sys.Clock } {
     }
 }
 
-/// Asks how much room the disk of the folder for files has, when that is due. A call to a disk can take long, so the show
-/// never makes it; it goes by the last answer.
-priv fn look_at_file_space(mut due_ns: u64) needs { StatisticsDesk, std.sys.Clock, freemix.live_sink.Volume } {
-    let now = std.sys.Clock.now()
-    if now < due_ns { return }
-    due_ns = now.saturating_add(FILE_SPACE_STEP_NS)
+/// Asks how much room the disk of the folder for files has, around a request for a file and at no other time: a network
+/// folder that has gone can hold the question for good, and this worker also sends the alerts. The show never asks; it
+/// goes by the last answer.
+priv fn look_at_file_space() needs { StatisticsDesk, freemix.live_sink.Volume } {
     if StatisticsDesk.file_folder() is .Some(folder) { StatisticsDesk.file_space(freemix.live_sink.Volume.available(folder)) }
 }
 
 pub fn errand_worker() needs { StatisticsDesk, std.sys.Clock, freemix.live_sink.Volume } {
-    let due_ns: u64 = 0
     while !StatisticsDesk.closed() {
-        look_at_file_space(mut due_ns)
-        // What was just written may have been a file.
-        if StatisticsDesk.errand() { due_ns = 0 } else { std.sys.Clock.sleep(std.time.millis(100)) }
+        look_at_file_space()
+        if !StatisticsDesk.errand() { std.sys.Clock.sleep(std.time.millis(100)) }
     }
     // One last try for the alert that may explain why the show ended.
     let _ = StatisticsDesk.errand()

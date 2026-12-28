@@ -15,7 +15,7 @@ priv fn sft_refused(answer: Result<(), str>, word: str) -> bool {
     match answer { .Ok(_) => false, .Err(why) => why.contains(word) }
 }
 
-test "station files: the ten thousandth file is the last, an old request keeps its answer and the log goes on" {
+test "station files: the ten thousandth still is the last, vMix clients have ten thousand of their own, and the log goes on" {
     let board = sft_board()
     for _ in 0..9_999u64 {
         assert queue_file(mut board, still_sample(), sft_order()).is_ok()
@@ -23,13 +23,22 @@ test "station files: the ten thousandth file is the last, an old request keeps i
     }
     let last = still_order(10_000, "last")
     assert queue_file(mut board, still_sample(), last).is_ok() && board.file.take().is_some()
-    assert sft_refused(queue_file(mut board, still_sample(), sft_order()), "10000 files") && board.file.is_none()
+    assert sft_refused(queue_file(mut board, still_sample(), sft_order()), "10000 stills") && board.file.is_none()
     assert queue_file(mut board, still_sample(), last).is_ok() && board.file.is_none()
     // A refused request leaves no receipt behind: it is judged anew.
     let refused = still_order(10_001, "new")
-    for _ in 0..2 { assert sft_refused(queue_file(mut board, still_sample(), refused), "10000 files") }
+    for _ in 0..2 { assert sft_refused(queue_file(mut board, still_sample(), refused), "10000 stills") }
     let line = StationFile { name: "log.txt", body: .Line("0:10") }
-    assert queue_file(mut board, move line, sft_order()).is_ok() && board.files == 10_000
+    assert queue_file(mut board, move line, sft_order()).is_ok() && board.for_stills.files == 10_000
+    assert board.file.take().is_some()
+    // A client that used up its share leaves the operator's alone, and the other way round.
+    let theirs = sft_order()
+    theirs.native_still = false
+    assert queue_file(mut board, still_sample(), theirs).is_ok() && board.for_clients.files == 1 && board.file.take().is_some()
+    board.for_clients.files = 10_000
+    board.for_stills.files = 0
+    assert sft_refused(queue_file(mut board, still_sample(), theirs), "10000 files")
+    assert queue_file(mut board, still_sample(), sft_order()).is_ok() && board.for_stills.files == 1
 }
 
 test "station files: a disk that is nearly full takes no file and no line until it has room again" {
@@ -55,8 +64,8 @@ test "station files: the worker counts what it wrote, and the next request is re
             assert StatisticsDesk.kept_file(still_order(2, "b")).is_none()
             assert StatisticsDesk.keep_file(still_sample(), still_order(2, "b")).is_ok() && StatisticsDesk.errand()
             let .Some(answer) = StatisticsDesk.kept_file(still_order(3, "c")) else { return assert false }
-            assert sft_refused(answer, "MiB of files")
-            assert sft_refused(StatisticsDesk.keep_file(still_sample(), still_order(3, "c")), "MiB of files")
+            assert sft_refused(answer, "MiB of stills")
+            assert sft_refused(StatisticsDesk.keep_file(still_sample(), still_order(3, "c")), "MiB of stills")
             assert !StatisticsDesk.errand() && StatisticsDesk.kept_file(first) == .Some(.Ok(()))
         } }
         let names: Vec<str> = []
@@ -66,25 +75,53 @@ test "station files: the worker counts what it wrote, and the next request is re
     }
 }
 
-test "station files: the worker asks the disk every five seconds, and an answer that fails to come changes nothing" {
+/// A disk that says how often it was asked.
+priv layer SftDisk(asked: std.sync.Mutex<u64>, free: std.sync.Mutex<Option<u64>>): freemix.live_sink.Volume {
+    fn available(directory: str) -> Option<u64> {
+        asked.with { mut n => n += 1 }
+        free.with { n => n }
+    }
+}
+
+test "station files: the disk is asked around a request alone, a full one takes no file, and no answer changes nothing" {
     provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent, SentAlertMemory(.Delivered) } {
-        let plan = AlertLaunch { files: .Some("/rec") }
-        provide { SentSender, StorageReadings([.Some(SPACE_FLOOR - 1), .None, .Some(SPACE_FLOOR)]) } { provide { StatisticsDesk.Live(plan, 7, []) } {
+        let tmp = std.test.TempDir.with_prefix("fmdisk")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let folder = std.test.TempDir.path(tmp).clone()
+        let plan = AlertLaunch { files: .Some(folder.clone()) }
+        let asked: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+        let free: std.sync.Mutex<Option<u64>> = std.sync.Mutex.new(Option.Some(SPACE_FLOOR - 1))
+        provide { SentSender, SftDisk(asked, free) } { provide { StatisticsDesk.Live(plan, 7, []) } {
+            // A folder that hangs must not hold the alerts: nobody wants a file, so nobody asks.
+            for _ in 0..50 {
+                look_at_file_space()
+                let _ = StatisticsDesk.errand()
+            }
+            assert asked.with { n => n } == 0
+            // The first request is taken before anybody knows, and its file is not written.
             let order = still_order(1, "a")
-            let due_ns: u64 = 0
             assert StatisticsDesk.kept_file(order).is_none()
-            look_at_file_space(mut due_ns)
-            assert due_ns > std.sys.Clock.now()
-            let .Some(low) = StatisticsDesk.kept_file(order) else { return assert false }
+            assert StatisticsDesk.keep_file(still_sample(), order).is_ok()
+            look_at_file_space()
+            look_at_file_space()
+            assert asked.with { n => n } == 1 && StatisticsDesk.errand() && std.sys.Fs.list(folder)?.is_empty()
+            let next = still_order(2, "b")
+            let .Some(low) = StatisticsDesk.kept_file(next) else { return assert false }
             assert sft_refused(low, "512 MiB free")
-            // Not due yet: the disk is not asked.
-            look_at_file_space(mut due_ns)
-            due_ns = 0
-            look_at_file_space(mut due_ns)
-            assert StatisticsDesk.kept_file(order).is_some()
-            due_ns = 0
-            look_at_file_space(mut due_ns)
-            assert StatisticsDesk.kept_file(order).is_none()
+            free.with { mut n => n = .None }
+            look_at_file_space()
+            assert asked.with { n => n } == 2 && StatisticsDesk.kept_file(next).is_some()
+            free.with { mut n => n = .Some(SPACE_FLOOR) }
+            look_at_file_space()
+            assert StatisticsDesk.kept_file(next).is_none()
+            assert StatisticsDesk.keep_file(still_sample(), next).is_ok()
+            look_at_file_space()
+            assert StatisticsDesk.errand() && std.sys.Fs.list(folder)?.len() == 1
+            // And once more after the file is written.
+            let before = asked.with { n => n }
+            look_at_file_space()
+            look_at_file_space()
+            assert asked.with { n => n } == before + 1
         } }
     }
 }
