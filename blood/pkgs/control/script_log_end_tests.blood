@@ -89,7 +89,7 @@ test "script log: a script that failed never acts again, also when its command w
         let core = sw_core()?
         // The fade is still going on when script 1 cuts, and over long before the disk takes the failure.
         sp_start(mut core, 1, "wait 2\ncut 4\n")?
-        sp_start(mut core, 2, "transition fade, 3, 8\n")?
+        sp_start(mut core, 2, "transition fade, 8, 3\n")?
         let _ = sp_tick(mut core, 1)
         let base = core.revision()
         provide { freemix.persistence.ProjectPersistence.Behind } {
