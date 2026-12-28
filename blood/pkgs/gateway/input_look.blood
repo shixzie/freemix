@@ -128,8 +128,9 @@ priv fn look_camera(form: str) -> Option<freemix.protocol.WireCameraPlace> fails
 
 /// The look that the form asks for. What the form does not have stays as it is,
 /// so a field that cannot be read is refused and not taken for a missing one.
-/// A camera position that is `saved` already is left out: only an edit of it
-/// may send the camera there.
+/// A camera position that is `saved` already is left out: an edit of something
+/// else says nothing about it. No save moves the camera, which goes there when
+/// the input comes to Preview.
 priv fn look_of_form(form: str, saved: Option<freemix.protocol.WireInputLook>) -> freemix.protocol.WireInputLook fails { freemix.api.ApiError } {
     if !freemix.api.form_readable(form) { fail bad_form() }
     let look = freemix.protocol.WireInputLook { effects: look_effects(form)? }

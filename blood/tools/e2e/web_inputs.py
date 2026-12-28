@@ -89,17 +89,27 @@ def run(browser, held):
     source = seen(air)
     check("the virtual input shows the chosen one", seen(close).get("shows") == air, seen(close).get("shows"))
     fields = {"crop-x": 10, "crop-y": 20, "crop-width": 640, "crop-height": 360, "place-x": -5, "place-y": 0, "place-width": 960, "place-height": 540,
-              "opacity": 128, "effect-1": "flip", "effect-1-1": 1, "effect-1-2": 0}
-    page.run("(()=>{for(const [n,v] of Object.entries(%s))document.querySelector('#input-%d [name=\"'+n+'\"]').value=v;return 1})()" % (json.dumps(fields), close))
+              "mask-x": 0, "mask-y": 1, "mask-width": 320, "mask-height": 180, "mask-invert": True, "opacity": 128,
+              "camera-pan": -5, "camera-tilt": 6, "camera-zoom": 700, "effect-1": "flip", "effect-1-1": 1, "effect-1-2": 0}
+
+    def fill(values):
+        page.run("(()=>{for(const [n,v] of Object.entries(%s)){const e=document.querySelector('#input-%d [name=\"'+n+'\"]');if(e.type==='checkbox')e.checked=v;else e.value=v}return 1})()" % (json.dumps(values), close))
+
+    def shown():
+        """What the page has in these fields, as the script would have written it."""
+        got = page.run("(()=>{const o={};for(const n of %s){const e=document.querySelector('#input-%d [name=\"'+n+'\"]');o[n]=e.type==='checkbox'?e.checked:e.value}return o})()" % (json.dumps(list(fields)), close))
+        return got == {n: v if v is True else str(v) for n, v in fields.items()}, got
+
+    fill(fields)
     send("#input-%d" % close, "input-look")
     wait("the new look", 10, lambda: seen(close)["look"]["opacity"] == 128)
     look = seen(close)["look"]
-    check("its crop, place, opacity and effect are saved", look["crop"] == {"x": 10, "y": 20, "width": 640, "height": 360} and look["place"] == {"x": -5, "y": 0, "width": 960, "height": 540}
-          and look["effects"] == [{"name": "flip", "parameters": [1, 0]}] and look["mask"]["width"] == 0, json.dumps(look))
+    check("its crop, place, mask, opacity, camera position and effect are saved", look["crop"] == {"x": 10, "y": 20, "width": 640, "height": 360} and look["place"] == {"x": -5, "y": 0, "width": 960, "height": 540}
+          and look["effects"] == [{"name": "flip", "parameters": [1, 0]}] and look["mask"] == {"x": 0, "y": 1, "width": 320, "height": 180, "invert": True}
+          and look["camera"] == {"At": {"pan": -5, "tilt": 6, "zoom": 700}} and look["opacity"] == 128, json.dumps(look))
     check("the input it was made from is as it was", seen(air) == source)
     page.open(show.url + "/inputs?lang=en")
-    kept = page.run("(()=>{const o={};for(const n of %s)o[n]=document.querySelector('#input-%d [name=\"'+n+'\"]').value;return o})()" % (json.dumps(list(fields)), close))
-    check("the page shows the saved look", kept == {n: str(v) for n, v in fields.items()}, kept)
+    check("the page shows the saved look", *shown())
     check("only the virtual input has a look", page.run("document.querySelectorAll('button[value=input-look]').length") == 1)
     off = page.run("[...document.querySelectorAll('#input-%d [aria-disabled=true]')].map(b=>b.textContent+': '+b.title).join('|')" % air)
     check("the input on air cannot be closed, and the page says why", "Close input" in off and "this input is on air" in off, off)
@@ -110,9 +120,38 @@ def run(browser, held):
     check("an operator is not offered any of it", other.run("document.querySelectorAll('button[value^=input-]').length") == 0)
     wide = page.run("[document.documentElement.scrollWidth,innerWidth]")
     check("the page fits", wide[0] <= wide[1], wide)
+    add("Taken back")
+    after("one more input", lambda r: r[-1][1] == "Taken back")
+    spent = rows()[-1][0]
+    send("section.row", "undo")
+    after("its undo", lambda r: r[-1][0] == close)
     page.clean("graphics")
     other.clean("operator")
-    return "%d inputs, %d steps at the show" % (len(rows()), 9)
+
+    # The show ends as an operator ends it, and starts again from its files.
+    before = rows()
+    show.stop()
+    show.start()
+    back = seen(close)
+    check("after a restart the inputs are there, the virtual one with its look", rows() == before and back["look"] == look and back["shows"] == air, json.dumps(back))
+    page = browser.page(browser.context(), 1280, 900, False)
+    show.enter(page, show.url + "/inputs?lang=en", "graphics")
+    page.open(show.url + "/inputs?lang=en")
+    check("the page shows that look again", *shown())
+    add("After the restart")
+    after("an input after the restart", lambda r: r[-1][1] == "After the restart")
+    check("its number was never used before, not even by the undone input", rows()[-1][0] > spent, "%d after %d" % (rows()[-1][0], spent))
+
+    # The mask that is saved does not fit into so small a crop.
+    revision = show.status()["revision"]
+    fill({"crop-width": 100, "crop-height": 100, "opacity": 7})
+    send("#input-%d" % close, "input-look")
+    told = lambda: page.safe("(document.querySelector('[role=alert] h1')||{}).textContent") or ""
+    wait("the refusal", 10, told)
+    check("a refused look says what to correct", told() == "Mask: enter four whole numbers inside the picture that the crop leaves, or leave all four empty.", told())
+    check("nothing of it is saved", show.status()["revision"] == revision and seen(close)["look"] == look, json.dumps(seen(close)["look"]))
+    page.clean("after the restart", faults=True)
+    return "%d inputs, %d steps at the show" % (len(rows()), 13)
 
 
 web_cdp.server = station
