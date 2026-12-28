@@ -26,11 +26,13 @@ def clock(p):
 
 
 def make(whole, holed):
-    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30", "-f", "lavfi", "-i", "sine=r=48000", "-t", str(SECONDS), "-c:v", "libx264",
-                    "-preset", "ultrafast", "-tune", "zerolatency", "-g", "10", "-b:v", "1500k", "-pix_fmt", "yuv420p", "-c:a", "aac", "-f", "mpegts", whole], check=True)
-    # The tables and the packets with the clock stay: without them it would be another stream, not a damaged one.
+    # Do not change this stream without a red run. FFmpeg 9.1 with the copy in front stopped on it in 8 of 9 runs over SRT, but in
+    # none of 3 on one of 640x360 with x264's `ultrafast` and `zerolatency`: with that one this script was green with the fault too.
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30", "-f", "lavfi", "-i", "sine=r=48000", "-t", str(SECONDS), "-c:v", "libx264",
+                    "-bf", "0", "-g", "10", "-pix_fmt", "yuv420p", "-c:a", "aac", "-f", "mpegts", whole], check=True)
+    # The tables stay: without them it would be another stream, not a damaged one.
     dice = random.Random(SEED)
-    with open(holed, "wb") as f: f.write(b"".join(p for p in packets(whole) if number(p) in (0, 17, 4096) or clock(p) is not None or dice.random() * 100 >= LOSS))
+    with open(holed, "wb") as f: f.write(b"".join(p for p in packets(whole) if number(p) < 256 or number(p) == 4096 or dice.random() * 100 >= LOSS))
 
 
 def size(path):
