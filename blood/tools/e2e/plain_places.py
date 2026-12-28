@@ -3,7 +3,7 @@
 A page that is in use asks over one connection all the time, as the control room does, and must never lose it.
 usage: FM_BIN=... FM_WORK=... plain_places.py
 """
-import http.client, socket, threading, time
+import http.client, os, random, socket, struct, threading, time, zlib
 import web_daemon
 from web_cdp import Failed
 
@@ -11,7 +11,17 @@ PLACES, CROWD, SMALL = 256, 400, 2304
 
 
 class Show(web_daemon.Daemon):
-    def make_title(self): pass
+    """Program is a picture of noise. The demo's own colours make one of 500 bytes, and thousands of those fill no line."""
+
+    def make_title(self):
+        wide, high, part = 320, 180, lambda kind, body: struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+        dots = random.Random(16)
+        rows = b"".join(b"\0" + dots.randbytes(wide * 3) for _ in range(high))
+        os.makedirs(os.path.join(self.bundle, "assets"), exist_ok=True)
+        with open(os.path.join(self.bundle, "assets", "noise.png"), "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", wide, high, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress(rows)) + part(b"IEND", b""))
+        self.cli("remote", "127.0.0.1:%d" % self.control, "input", "add", "51", "Noise", "image:asset://noise.png")
+        self.ask("cut 51")
 
 
 class Page(threading.Thread):
@@ -74,7 +84,7 @@ def holds():
 def never_read(show):
     """Requests for more answers than a connection takes."""
     head = b"GET /api/monitor/program HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nAuthorization: Bearer %s\r\n\r\n" % (show.port, show.keys["viewer"].encode())
-    # Just after the start it is empty and small.
+    # Just after the cut it is still the last one.
     end = time.monotonic() + 20
     while True:
         status, picture = show.api("GET", "/api/monitor/program", role="viewer")
@@ -96,7 +106,17 @@ def full(port):
     return n
 
 
+def places(port):
+    """The connections that the daemon itself holds. One that it has closed has no inode any more, whatever its client still sees."""
+    n = 0
+    for line in open("/proc/net/tcp").read().splitlines()[1:]:
+        part = line.split()
+        if part[1].endswith(":%04X" % port) and part[3] != "0A" and part[9] != "0": n += 1
+    return n
+
+
 def still_open(lines):
+    """As the clients see it: with answers that nobody read, a closed connection looks open."""
     n = 0
     for s in lines:
         try:
@@ -119,7 +139,7 @@ def opens_a_page(show, within):
     raise Failed("no page within %.0f s" % within)
 
 
-show = Show("plain", tls=False)
+show = Show("plain", tls=False, media=("--native-media",))
 page = Page(show)
 try:
     page.start()
@@ -135,11 +155,12 @@ try:
             end = time.monotonic() + 4
             while full(show.port) < PLACES * 3 // 4 and time.monotonic() < end: time.sleep(0.1)
             if full(show.port) < PLACES * 3 // 4: raise Failed("only %d connections are full, so this crowd shows nothing" % full(show.port))
-        left = still_open(lines)
-        if not 1 <= left <= PLACES: raise Failed("%d of %d connections that %s are open, wanted 1 to %d" % (left, CROWD, name, PLACES))
+        left, seen = places(show.port), still_open(lines)
+        print("  the daemon holds %d connections, those of the page in use among them; %d of the crowd look open to their clients" % (left, seen), flush=True)
+        if not 1 <= left <= PLACES: raise Failed("%d connections are held beside %d that %s, wanted 1 to %d" % (left, CROWD, name, PLACES))
         took = opens_a_page(show, most)
         if page.lost: raise Failed("the page in use lost its connection beside those that %s: %s" % (name, page.lost))
-        print("PASS %d connections that %s: %d stay, and a new page is there after %.2f s" % (CROWD, name, left, took), flush=True)
+        print("PASS %d connections that %s: %d are held, and a new page is there after %.2f s" % (CROWD, name, left, took), flush=True)
         for s in lines: s.close()
         time.sleep(1)
     page.ending = True
