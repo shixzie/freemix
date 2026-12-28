@@ -1,0 +1,151 @@
+namespace freemix.live_source
+
+// What FFmpeg 9.1 printed for each of these servers, word for word but for the pointers. The lines of TLS and
+// SRT come from its sources (tls_*.c, libsrt.c), because the FFmpeg of the test machine has neither.
+
+/// One run's last words: the lines of the protocol, then those every failed run ends with.
+priv fn last_words(lines: str, reason: str) -> str {
+    "${lines}\n[in#0 @ 0x1] Impossible to open 'rtsp://127.0.0.1:9/a'\n[in#0 @ 0x2] Error opening input: ${reason}\nError opening input file pipe:0.\nError opening input files: ${reason}\n"
+}
+
+priv fn refused_401() -> str { last_words("[rtsp @ 0x3] method DESCRIBE failed: 401 (Unauthorized)", "Server returned 401 Unauthorized (authorization failed)") }
+priv fn refused_rtmp() -> str {
+    last_words("[rtmp @ 0x3] Incorrect username/password\n[rtmp @ 0x3] Server error: [ AccessManager.Reject ] : [ authmod=adobe ] : ?reason=authfailed&opaque=x", "Unknown error occurred")
+}
+priv fn no_stream_rtmp() -> str { last_words("[rtmp @ 0x3] Server error: no stream is available on path", "Operation not permitted") }
+
+priv fn url_spec(url: str, retries: u64 = 3) -> SourceSpec {
+    SourceSpec { input: .Url(url.clone()), video: .Some(SMALL), retries, retry_delay_ms: 100 }
+}
+
+priv bundle Told = { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Test, ScreenKids, FileBirths.Unknown }
+
+/// Ends the running FFmpeg with these words, and says what the operator then sees.
+priv fn told(id: u64, log: str, code: u8) -> SourceState needs { ScreenScript, Sources } fails { SourceError } {
+    let child = ScreenScript.running("ffmpeg")
+    if child == 0 { fail SourceError.Process }
+    ScreenScript.finish(child, log, code)
+    for _ in 0..3 { Sources.poll(0) }
+    Sources.status(id)?.state
+}
+
+test "url faults: a server that refuses the login is asked once, whatever its protocol says" {
+    let cases: Vec<(str, str, u8)> = [
+        ("rtsp://h/a", refused_401(), 8)
+        ("http://h/a.ts", last_words("", "Server returned 403 Forbidden (access denied)"), 8)
+        ("rtmp://h/a", refused_rtmp(), 171)
+        ("rtmp://h/a", last_words("[rtmp @ 0x3] No credentials set\n[rtmp @ 0x3] Server error: [ AccessManager.Reject ] : [ code=403 need auth; authmod=adobe ] : ", "Unknown error occurred"), 171)
+        ("rtmp://h/a", last_words("[rtmp @ 0x3] Incorrect username\n[rtmp @ 0x3] Server error: x", "Unknown error occurred"), 171)
+        ("rtmp://h/a", last_words("[rtmp @ 0x3] Authentication failed\n[rtmp @ 0x3] Server error: x", "Unknown error occurred"), 171)
+        ("rtmp://h/a", last_words("[rtmp @ 0x3] Unknown connect error (unsupported authentication method?)\n[rtmp @ 0x3] Server error: authentication failed", "Unknown error occurred"), 171)
+        ("srt://h:1", last_words("[srt @ 0x3] Connection to srt://h:1 failed: ERROR:BADSECRET", "Input/output error"), 251)
+    ]
+    provide { Told } { provide { Sources.Ffmpeg } {
+        for (url, log, code) in cases {
+            let id = Sources.open(url_spec(url))?
+            wide_later(1)
+            let seen = told(id, log, code)?
+            assert "${url} ${seen}" == "${url} ${SourceState.Failed { error: .Denied }}"
+            // An hour later nobody has asked again.
+            wide_later(3_600_000)
+            assert ScreenScript.live() == 0 && Sources.status(id)?.reconnects == 0
+            Sources.close(id)?
+        }
+    } }
+}
+
+test "url faults: a server without the stream, a dropped connection and a lost network are tried again" {
+    let cases: Vec<(str, str, u8, SourceError)> = [
+        // FFmpeg's RTMP reader says "not permitted" for every stream that a server does not have yet.
+        ("rtmp://h/a", no_stream_rtmp(), 255, .NotFound)
+        ("rtsp://h/a", last_words("[rtsp @ 0x3] method DESCRIBE failed: 404 (Not Found)", "Server returned 404 Not Found"), 8, .NotFound)
+        ("rtsp://h/a", last_words("[rtsp @ 0x3] method DESCRIBE failed: 454 (Session Not Found)", "Server returned 4XX Client Error, but not one of 40{0,1,3,4}"), 8, .Unreachable)
+        ("http://h/a.ts", last_words("", "Server returned 5XX Server Error reply"), 8, .Unreachable)
+        ("http://h/a.ts", last_words("", "Server returned 429 Too Many Requests"), 8, .Unreachable)
+        ("http://h/a.ts", last_words("[http @ 0x3] Error reading HTTP response: End of file", "End of file"), 187, .Unreachable)
+        ("rtmp://h/a", last_words("[rtmp @ 0x3] Cannot read RTMP handshake response", "End of file"), 187, .Unreachable)
+        // An RTSP server that hangs up leaves these words alone.
+        ("rtsp://h/a", last_words("", "Invalid data found when processing input"), 183, .Unreachable)
+        ("http://h/a.ts", last_words("[tcp @ 0x3] Failed to resolve hostname h: Name or service not known", "Input/output error"), 251, .Unreachable)
+        ("udp://h:1", last_words("", "Network is unreachable"), 155, .Unreachable)
+        ("udp://h:1", last_words("", "Operation not permitted"), 255, .Unreachable)
+        ("srt://h:1", last_words("[srt @ 0x3] Connection to srt://h:1 failed: ERROR:PEER Peer rejected connection", "Input/output error"), 251, .Unreachable)
+    ]
+    provide { Told } { provide { Sources.Ffmpeg } {
+        for (url, log, code, error) in cases {
+            let id = Sources.open(url_spec(url))?
+            wide_later(1)
+            let seen = told(id, log, code)?
+            assert "${url} ${seen}" == "${url} ${SourceState.Recovering { attempt: 1, error }}"
+            wide_later(100)
+            assert ScreenScript.live() == 1
+            Sources.close(id)?
+        }
+    } }
+}
+
+test "url faults: an untrusted certificate, a missing tool and another kind of page each keep their own reason" {
+    let page = last_words("", "Invalid data found when processing input")
+    let cases: Vec<(str, str, SourceError)> = [
+        ("https://h/a.ts", last_words("[tls @ 0x3] error:0A000086:SSL routines::certificate verify failed", "Input/output error"), .Untrusted)
+        ("https://h/a.ts", last_words("[tls @ 0x3] The certificate's owner does not match hostname h", "Input/output error"), .Untrusted)
+        ("https://h/a.ts", last_words("[tls @ 0x3] Peer certificate failed verification", "Input/output error"), .Untrusted)
+        ("https://h/a.ts", last_words("[tls @ 0x3] Certificate verification failed.", "Input/output error"), .Untrusted)
+        ("https://h/a.ts", last_words("[tls @ 0x3] The certificate is not correctly signed by the trusted CA.", "Input/output error"), .Untrusted)
+        ("https://h/a.ts", last_words("[tls @ 0x3] Invalid certificate chain", "Input/output error"), .Untrusted)
+        ("rtmps://h/a", last_words("[tls @ 0x3] SNI or certificate check failed", "Unknown error occurred"), .Untrusted)
+        // This FFmpeg was built without TLS or SRT.
+        ("https://h/a.ts", last_words("", "Protocol not found"), .MissingTool)
+        ("srt://h:1", last_words("", "Protocol not found"), .MissingTool)
+        ("rtsp://h/a", "Stream map '0:V:0' matches no streams.\n", .MissingStream)
+    ]
+    provide { Told } { provide { Sources.Ffmpeg } {
+        for (url, log, error) in cases {
+            let id = Sources.open(url_spec(url))?
+            wide_later(1)
+            let seen = told(id, log, 8)?
+            assert "${url} ${seen}" == "${url} ${SourceState.Failed { error }}"
+            wide_later(3_600_000)
+            assert ScreenScript.live() == 0
+            Sources.close(id)?
+        }
+        // A web page may stand where a stream will be: read as a playlist first, then tried again.
+        let id = Sources.open(url_spec("http://h/live"))?
+        wide_later(1)
+        assert told(id, page, 183)? == .Buffering
+        assert told(id, page, 183)? == .Recovering { attempt: 1, error: .UnsupportedMedia }
+        Sources.close(id)?
+    } }
+}
+
+test "url faults: a login that worked before is tried again, at a distance no server takes for an attack" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        let id = Sources.open(url_spec("rtsp://h/a", 4))?
+        wide_later(1)
+        // It played, so the login is right; then the server restarts and refuses for a while.
+        ScreenScript.send(ScreenScript.running("ffmpeg"), Vec.zeroed_u8(1000))
+        wide_later(1)
+        assert told(id, refused_401(), 8)? == .Recovering { attempt: 1, error: .Denied }
+        for wait in [60_000u64, 120_000, 240_000] {
+            wide_later(wait - 1000)
+            assert ScreenScript.live() == 0
+            wide_later(1000)
+            assert ScreenScript.live() == 1
+            assert told(id, refused_401(), 8)? is .Recovering { error: .Denied, .. }
+        }
+        // Back in the end, and the count starts over.
+        wide_later(300_000)
+        ScreenScript.send(ScreenScript.running("ffmpeg"), Vec.zeroed_u8(1000))
+        wide_later(1)
+        assert Sources.status(id)?.state == .Buffering
+        assert told(id, last_words("", "Connection refused"), 145)? == .Recovering { attempt: 1, error: .Unreachable }
+        // The network comes back at the project's own pace, up to the number of tries it allows.
+        for wait in [100u64, 200, 400] {
+            wide_later(wait)
+            assert told(id, last_words("", "Connection refused"), 145)? is .Recovering { error: .Unreachable, .. }
+        }
+        wide_later(800)
+        assert told(id, last_words("", "Connection refused"), 145)? == .Failed { error: .Unreachable }
+        Sources.close(id)?
+    } }
+}

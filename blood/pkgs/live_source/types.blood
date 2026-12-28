@@ -140,7 +140,9 @@ pub struct SourceSpec {
     /// whose media keeps coming in bursts holds up to two seconds for as long as it does.
     pub buffer_frames: u64 = 6
     pub stall_ms: u64 = 10_000
-    /// Consecutive reconnects of a URL before it stays Failed. Delivered media resets the count.
+    /// Consecutive reconnects of a URL before it stays Failed. Delivered media resets the count. A login or a
+    /// certificate that is refused before any media came is not tried again at all, and later no more than
+    /// once a minute.
     pub retries: u64 = 8
     pub retry_delay_ms: u64 = 250
 }

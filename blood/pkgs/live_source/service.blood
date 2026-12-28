@@ -85,6 +85,8 @@ priv fn reconfigure_source(mut t: Table, id: u64, spec: SourceSpec, clip: u64, a
         check_spec(spec)?
         check_budget(t, spec, id)?
         move_to(mut t.sources[i], mut t.dead, 0, 0)
+        // Another login has yet to prove itself.
+        if t.sources[i].spec.access != spec.access { t.sources[i].proven = false }
         t.sources[i].spec = spec.clone()
         t.sources[i].paused = spec.paused
         return

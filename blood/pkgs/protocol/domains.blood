@@ -2354,6 +2354,10 @@ pub enum InputOfflineReason {
     NetworkUnavailable,
     /// The file is only read by a server started with --native-media.
     NeedsNativeMedia,
+    /// The network source's server took neither this login nor none.
+    LoginRefused,
+    /// Nobody this station trusts vouches for the server's certificate.
+    CertificateUntrusted,
 }
 
 pub fn InputOfflineReason.token(reason: InputOfflineReason) -> str {
@@ -2366,6 +2370,8 @@ pub fn InputOfflineReason.token(reason: InputOfflineReason) -> str {
         .DeviceUnavailable => "device_unavailable",
         .NetworkUnavailable => "network_unavailable",
         .NeedsNativeMedia => "needs_native_media",
+        .LoginRefused => "login_refused",
+        .CertificateUntrusted => "certificate_untrusted",
     }
 }
 

@@ -107,6 +107,8 @@ priv struct Source {
     clip_ends: Vec<u64> = []
     barren: u64 = 0
     attempts: u64 = 0
+    /// Media has come with this login, so a refusal now is the server's trouble.
+    proven: bool = false
     fault: Option<SourceError> = .None
     last_error: Option<SourceError> = .None
     dropped: u64 = 0
@@ -283,6 +285,27 @@ priv fn retryable(e: SourceError) -> bool {
     !(e == .MissingTool || e == .MissingStream || e == .InvalidSpec || e == .Denied || e == .Untrusted)
 }
 
+/// The first wait after a refused login. Cameras lock an account after a few wrong ones in a row.
+priv const REFUSED_BACK_MS: u64 = 60_000
+priv const MOST_BACK_MS: u64 = 300_000
+
+/// Milliseconds until a network address is opened again after `e`; None when waiting cannot help.
+///
+/// A lost network, a server that is not up and a stream nobody sends yet come back by themselves, so they are
+/// asked for at the project's pace and as often as it says. A refused login or an unknown certificate needs a
+/// person, unless the same ones were good before: then the server is being restarted or repaired, and is asked
+/// again, but seldom.
+priv fn url_wait(s: Source, e: SourceError) -> Option<u64> {
+    if s.attempts >= s.spec.retries { return .None }
+    let ms = s.spec.retry_delay_ms
+    if e == .Denied || e == .Untrusted {
+        if !s.proven { return .None }
+        ms = std.num.max<u64>(ms, REFUSED_BACK_MS)
+    } else if !retryable(e) { return .None }
+    for _ in 0..std.num.min<u64>(s.attempts, 5) { ms = std.num.min<u64>(ms * 2, MOST_BACK_MS) }
+    .Some(ms)
+}
+
 /// How often a sound device that is gone is looked for.
 priv const DEVICE_BACK_MS: u64 = 1_000
 
@@ -293,9 +316,8 @@ priv fn give_up(mut s: Source, mut dead: Vec<u64>, e: SourceError, now: u64) nee
     s.fault = .Some(e)
     s.last_error = .Some(e)
     s.stage = .Stopped
-    if s.spec.input is .Url(_) && s.attempts < s.spec.retries && retryable(e) {
-        let ms = s.spec.retry_delay_ms
-        for _ in 0..std.num.min<u64>(s.attempts, 5) { ms = std.num.min<u64>(ms * 2, 300_000) }
+    if s.spec.input is .Url(_) {
+        let .Some(ms) = url_wait(s, e) else { return }
         s.attempts += 1
         s.reconnects += 1
         let until = now + ms * NS_PER_MS
@@ -524,6 +546,7 @@ priv fn healthy(mut s: Source, now: u64) {
     s.moved_at = now
     s.fault = .None
     s.attempts = 0
+    s.proven = true
 }
 
 /// The most a source reads of its pictures in a pass without a budget: well under a millisecond.
@@ -663,11 +686,12 @@ priv fn advance(mut s: Source, now: u64) fails { SourceError } {
     s.stage = .Waiting { until: now }
 }
 
-priv fn child_error(child: u64, exit: freemix.process.ProcExit) -> SourceError
+priv fn child_error(child: u64, exit: freemix.process.ProcExit, input: Option<Input> = .None) -> SourceError
     needs { freemix.process.Processes } fails { SourceError } {
     let code: u8 = if exit is .Code { code } { code } else { 255 }
     let tail = try { freemix.process.Processes.stderr(child)? } catch { _ => fail SourceError.Process }
-    classify(std.text.from_utf8_lossy(tail.bytes.view_of()), code)
+    let log = std.text.from_utf8_lossy(tail.bytes.view_of())
+    if input is .Some(.Url(url)) { classify_url(log, code, url) } else { classify(log, code) }
 }
 
 priv fn pump_probe(mut s: Source, child: u64, now: u64) -> bool
@@ -747,7 +771,7 @@ priv fn pump_run(mut s: Source, child: u64, now: u64) -> bool
                 return true
             }
             if exit != (freemix.process.ProcExit.Code { code: 0 }) {
-                let error = child_error(child, exit)?
+                let error = child_error(child, exit, .Some(s.spec.input.clone()))?
                 // A page of another kind may stand where the stream will be, so the next try starts over.
                 if s.listed && error == .UnsupportedMedia { s.listed = false }
                 else if error == .UnsupportedMedia && frames_in(s) == s.run_frames && samples_in(s) == s.run_samples && may_be_playlist(s.spec) {

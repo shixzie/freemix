@@ -60,7 +60,11 @@ H, S = "http://127.0.0.1:8888/live/index.m3u8", "srt://127.0.0.1:8890"
 # (name, address, login, probe options, what must happen: a picture, or this reason)
 RTSP = [("login", R, login, ["--tcp"], None), ("no login", R, {}, ["--tcp"], "Denied"), ("wrong login", R, {**login, "password": "PLANTEDwrong"}, ["--tcp"], "Denied"),
     ("rtsps login", RS, {**login, **loose}, ["--tcp"], None), ("rtsps login without consent", RS, login, ["--tcp"], "InvalidSpec")]
-REST = [("rtmp token", M, query, [], None), ("rtmp no token", M, {}, [], "Denied"), ("rtmps token, our authority", MS, {**query, **ca}, [], None),
+REST = [("rtmp token", M, query, [], None), ("rtmp no token", M, {}, [], "Denied"),
+    # A server is not asked twice with a login that it refused, although it may be asked again for anything else.
+    ("rtmp wrong token, with retries", M, {"query": "user=PLANTEDuser&pass=PLANTEDwrong"}, ["--retries", "5"], "Denied"),
+    # This server hangs up without a word when there is no such stream. That is no refused login.
+    ("rtmp stream that nobody sends yet", M.replace("live", "later"), query, [], "Unreachable"), ("rtmps token, our authority", MS, {**query, **ca}, [], None),
     ("rtmps token, unknown authority", MS, query, [], "Untrusted"), ("hls login", H, login, [], None), ("hls no login", H, {}, [], "Denied"),
     ("srt login and passphrase", S, srt, [], None), ("srt wrong passphrase", S, {**srt, "passphrase": "PLANTEDwrongone"}, [], "Unreachable"),
     ("srt passphrase, wrong login", S, {**srt, "stream_id": "#!::m=request,r=live,u=x,s=PLANTEDy"}, [], "Unreachable")]
@@ -104,7 +108,7 @@ def attempt(label, url, secret, options, want):
     elif want == "any":
         right = not played and "ticks=0" in text and "Failed" in text
     else:
-        right = not played and want in text
+        right = not played and want in text and ("--retries" not in options or "Recovering" not in text)
     clean = not seen and "PLANTED" not in text and (ran or want == "InvalidSpec")
     ok = right and clean
     good += ok

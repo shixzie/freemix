@@ -1019,7 +1019,11 @@ import, besides the existing add, remove, rename, and reorder):
   reports a source going offline or coming back: `source_missing`,
   `source_changed`, `unsupported`, `decode_failed`, `tool_unavailable`
   (mapped from media faults; a media input that ticks again is back), and
-  `device_unavailable`, `network_unavailable` for the media plane. Offline
+  `device_unavailable`, `network_unavailable` for the media plane. A network
+  source says which of these it is: `login_refused`, `certificate_untrusted`,
+  `source_missing` (the server has no such stream, or none yet),
+  `tool_unavailable`, `unsupported`, or `network_unavailable` when nobody
+  answers or the connection is lost. Offline
   is runtime state and never persisted.
 - Realization: a paused input holds its last frame (its media transport
   stops moving while it keeps its play state); a closed input releases its
@@ -5648,6 +5652,10 @@ implementation). Each part adds its sentence here when it lands.
   often a fault made the page's helper start again, and `last_fault`, the word
   of the last reason (`[a-z_]`, 32 bytes at most), kept after the page plays
   again (IN-013). An operator's own starts do not count.
+- An input's offline reason may be `LoginRefused` (`login_refused` in a
+  catalogue row) or `CertificateUntrusted` (`certificate_untrusted`): the server
+  of a network source refuses the login, or shows a certificate that nobody this
+  station trusts vouches for (IN-015).
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
