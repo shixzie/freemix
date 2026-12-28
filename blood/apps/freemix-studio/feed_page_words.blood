@@ -81,7 +81,7 @@ priv fn feed_page_reason(token: str) -> freemix.ui.GuideText {
         "table_limit" => freemix.ui.guide_text("it has too many rows or columns", "tiene demasiadas filas o columnas"),
         "cancelled" => freemix.ui.guide_text("the read was cancelled", "la lectura se canceló"),
         "login_refused" => freemix.ui.guide_text("it refused the login", "rechazó el inicio de sesión"),
-        "login_needs_tls" => freemix.ui.guide_text("it wants the password itself, which is never sent without TLS: turn TLS on for this source, or sign in to the server once over TLS with the same login", "pide la contraseña misma, que nunca se envía sin TLS: activa TLS en esta fuente o inicia sesión una vez en el servidor por TLS con el mismo usuario"),
+        "login_needs_tls" => freemix.ui.guide_text("its login needs TLS: turn TLS on for this source. Without TLS the password is never sent, and MySQL's digest of it only if the launch file says plain_login. MySQL may then want one sign-in over TLS after each restart", "su inicio de sesión necesita TLS: activa TLS en esta fuente. Sin TLS la contraseña nunca se envía, y el resumen que pide MySQL solo si el archivo de inicio dice plain_login. MySQL puede pedir entonces un inicio de sesión por TLS tras cada reinicio"),
         "checker_failed" => freemix.ui.guide_text("its data made the checker fail and was not read", "sus datos hicieron fallar al verificador y no se leyeron"),
         "checker_too_slow" => freemix.ui.guide_text("its data took too long to check", "sus datos tardaron demasiado en verificarse"),
         "checker_busy" => freemix.ui.guide_text("too much is being checked; it will be tried again", "se están verificando demasiadas cosas; se intentará de nuevo"),

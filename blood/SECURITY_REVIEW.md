@@ -192,7 +192,7 @@ to look at every parser here. It has happened: a malformed SIP message ended the
 | VISCA answers | a camera | `pkgs/ptz/visca.blood`, `visca_ip.blood` | 30,000 |
 | Linear and MIDI timecode | a sound input or MIDI port | `pkgs/timecode_ltc`, `pkgs/protocol` | 10,000 and 30,000 |
 | Chat of Twitch, YouTube, Facebook, Bluesky | the platform, and whoever writes there | `pkgs/social/irc.blood`, `platforms.blood` | 40,000 |
-| PostgreSQL and MySQL answers, JSON, CSV | the server of a feed | `pkgs/data/postgres.blood`, `mysql.blood`, `parse.blood` | 20,000 sessions each, 50,000 payloads |
+| PostgreSQL and MySQL answers, JSON, CSV | the server of a feed. Without TLS MySQL gets no digest of the password unless the launch file says `plain_login` | `pkgs/data/postgres.blood`, `mysql.blood`, `parse.blood` | 20,000 sessions each, 50,000 payloads |
 | HLS playlists of an input | the web server | `pkgs/network/hls.blood` | 12,000 |
 | D-Bus, PipeWire, X11 | the desktop of the same user | `pkgs/io`, `pkgs/devices` | 52,000 |
 | Records of capture and output adapters | our own child programs | `pkgs/io` | 20,000 |
