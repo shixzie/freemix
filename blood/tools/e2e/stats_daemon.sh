@@ -1,6 +1,7 @@
 #!/bin/sh
 # Statistics, alert rules, the signed webhook and the support bundle of the real daemon on this machine's kernel.
 . tools/e2e/lib.sh
+. tools/e2e/own_mount.sh
 # The most that the cheapest of five samples may cost, in microseconds. A development build on a busy machine needed 2,300 to
 # 2,600, so this is ten times that. It becomes ten times what the optimised daemon needs once that is measured.
 STATS_COST_LIMIT_US="${STATS_COST_LIMIT_US:-25000}"
@@ -10,56 +11,26 @@ need_binary freemix-cli
 STORE=/etc/ssl/certs/ca-certificates.crt
 # The webhook speaks only HTTPS and trusts only the system's list of roots. So a root of our own covers that list, in a
 # private mount that nobody else sees. There are two ways to it:
-# - A user namespace, if the kernel gives an ordinary user one (Ubuntu's AppArmor does not).
-# - FM_E2E_SUDO_MOUNT=1: `sudo -n` makes the mount in a new mount namespace and gives its rights up. This script then runs
-#   once more in there, as the user who called it. The namespace and its mount end with its last process.
+# - A user namespace, if the kernel gives an ordinary user one (Ubuntu's AppArmor does not). Only the daemon is in it.
+# - FM_E2E_SUDO_MOUNT=1, see own_mount.sh. The whole script is beside that mount.
 # With neither the receiver is refused, and the script judges the rest and ends with NEEDS.
-TRUSTED=""
-inside() { # The second run, beside this one, which only waits and passes on that it is told to end.
-    set --
-    for name in PATH HOME LANG TMPDIR XDG_RUNTIME_DIR XDG_STATE_HOME FM_BIN FM_WORK STATS_COST_LIMIT_US; do
-        eval "[ -z \"\${$name:-}\" ] || set -- \"\$@\" \"$name=\$$name\""
-    done
-    SECOND=""
-    trap 'code=$?; trap - EXIT; if [ -n "$SECOND" ]; then : >"$FM_WORK/inside.stop"; kill -TERM "$(cat "$FM_WORK/inside.pid")" 2>/dev/null || true; wait "$SECOND" || true; fi; exit "$code"' EXIT
-    sudo -n unshare --mount sh -c '
-        mount --bind "$1" "$2" || exit 1
-        user=$3 group=$4; shift 4
-        exec setpriv --reuid "$user" --regid "$group" --init-groups --inh-caps=-all --no-new-privs env -i "$@"' \
-        sh "$FM_WORK/ca.pem" "$STORE" "$(id -u)" "$(id -g)" "$@" STATS_OUTSIDE=$$ sh tools/e2e/stats_daemon.sh &
-    SECOND=$!
-    code=0
-    wait "$SECOND" || code=$?
-    SECOND=""
-    exit "$code"
-}
-if [ -n "${STATS_OUTSIDE:-}" ]; then
-    echo $$ >"$FM_WORK/inside.pid"
-    [ ! -e "$FM_WORK/inside.stop" ] || exit 143
-    [ "$(id -u)" != 0 ] || fail "sudo is for the mount alone, and this runs as root"
-    cmp -s "$FM_WORK/ca.pem" "$STORE" || fail "the private mount is not there"
-    TRUSTED=here
-    # If the first run is killed, this one ends too.
-    (setpriv --pdeathsig KILL tail --pid="$STATS_OUTSIDE" -f /dev/null; kill -TERM $$) >/dev/null 2>&1 &
-    WATCH=$!
-    trap 'code=$?; kill "$WATCH" 2>/dev/null || true; (exit "$code") && cleanup || cleanup' EXIT
-else
+make_roots() {
     openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=e2e root" -keyout "$FM_WORK/ca.key" -out "$FM_WORK/ca.pem" \
         -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign 2>/dev/null || fail "making a root"
     openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout "$FM_WORK/hook.key" -out "$FM_WORK/hook.csr" 2>/dev/null
     printf 'subjectAltName=DNS:localhost\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\nkeyUsage=critical,digitalSignature\n' >"$FM_WORK/ext"
     openssl x509 -req -in "$FM_WORK/hook.csr" -CA "$FM_WORK/ca.pem" -CAkey "$FM_WORK/ca.key" -CAcreateserial -days 2 -extfile "$FM_WORK/ext" -out "$FM_WORK/hook.pem" 2>/dev/null || fail "signing the receiver"
-    if [ ! -f "$STORE" ]; then
-        echo "no $STORE here"
-    elif unshare -rm mount --bind "$FM_WORK/ca.pem" "$STORE" 2>"$FM_WORK/unshare.err"; then
-        TRUSTED=own
-    elif [ "${FM_E2E_SUDO_MOUNT:-}" != 1 ]; then
-        echo "no private mount over $STORE here: $(cat "$FM_WORK/unshare.err")"
-    elif sudo -n unshare --mount mount --bind "$FM_WORK/ca.pem" "$STORE" 2>"$FM_WORK/unshare.err"; then
-        inside
-    else
-        echo "no private mount over $STORE with sudo -n either: $(cat "$FM_WORK/unshare.err")"
-    fi
+}
+[ -n "${OWN_MOUNT_FIRST:-}" ] || make_roots
+TRUSTED=""
+if [ ! -f "$STORE" ]; then
+    echo "no $STORE here"
+elif [ -z "${OWN_MOUNT_FIRST:-}" ] && [ "$(id -u)" != 0 ] && unshare -rm mount --bind "$FM_WORK/ca.pem" "$STORE" 2>/dev/null; then
+    TRUSTED=own
+else
+    OWN_MOUNT_ENV=STATS_COST_LIMIT_US
+    own_mount bind "$FM_WORK/ca.pem" "$STORE" -- tools/e2e/stats_daemon.sh
+    if [ -n "$OWN_MOUNT" ]; then TRUSTED=here; else echo "no private mount over $STORE: $OWN_MOUNT_WHY"; fi
 fi
 
 pick_ports
@@ -96,7 +67,7 @@ run_daemon() {
         kill -0 "$DAEMON" 2>/dev/null || fail "the daemon ended before it was ready"
         sleep 0.2
     done
-    echo "$(cat "/proc/$DAEMON/comm") runs as $(ps -o user= -p "$DAEMON"), $(grep -E '^(Uid|CapEff|NoNewPrivs)' "/proc/$DAEMON/status" | tr -s '\t\n' '  ')"
+    runs_as "$DAEMON"
 }
 end_daemon() { kill -TERM "$DAEMON"; wait "$DAEMON" || true; DAEMON=""; }
 cli() { FREEMIX_CONTROL_TOKEN="$OPERATOR" "$FM_BIN/freemix-cli" remote "$CONTROL" "$@" --json >"$OUT" 2>"$FM_WORK/err" || fail "remote $1: $(cat "$FM_WORK/err")"; }

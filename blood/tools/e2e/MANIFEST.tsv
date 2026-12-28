@@ -32,7 +32,8 @@ journal_order.sh	freemix-journal-probe	strace	30	RC-012	persistence	check	-
 schedule_cues.sh	freemixd,freemix-cli	-	30	RC-017	schedule	check	-
 schedule_restart.sh	freemixd,freemix-cli	-	140	OR-015	schedule	check	-
 schedule_zones.sh	freemixd,freemix-cli	-	30	SW-013,OR-015	schedule	check	-
-# stats_daemon.sh needs root for one private mount and nothing else: FM_E2E_SUDO_MOUNT=1 lets it ask `sudo -n` for that. Without it the script judges the rest and ends with 77.
+#library own_mount.sh
+# stats_daemon.sh, recorder_late.sh and record_movie.sh make one private mount each. FM_E2E_SUDO_MOUNT=1 lets them ask `sudo -n` for that and nothing else (own_mount.sh). Without it they judge the rest and end with 77.
 stats_daemon.sh	freemixd,freemix-cli	openssl	30	RC-015	statistics	check	-
 capacity_daemon.sh	freemixd,freemix-cli	-	360	RC-015	statistics	check	-
 picture_figures.sh	freemixd,freemix-cli	-	900	RC-015	statistics	check	-
@@ -43,7 +44,7 @@ recorder_late.sh	freemixd,freemix-cli	-	240	OR-001,OR-003	recorder	check	-
 recorder_late.sh load	freemixd,freemix-cli	-	900	OR-001,OR-003	recorder	check	quiet
 key_fill_load.sh	freemixd	-	60	GX-009	recorder	check	quiet
 record_disk.sh	freemixd,freemix-cli	-	170	OR-001,OR-002,OR-003	recorder	check	kernel
-record_movie.sh	freemixd,freemix-cli	-	900	OR-001	recorder	check	kernel
+record_movie.sh	freemixd,freemix-cli	-	900	OR-001	recorder	check	-
 record_movie.sh 1080	freemixd,freemix-cli	-	900	OR-001	recorder	check	quiet
 ladder_daemon.sh	freemixd	-	210	OR-007	outputs	check	-
 srt_daemon.sh	freemixd	srt-tools,mediamtx	430	IN-017,OR-009	network-inputs	check	-

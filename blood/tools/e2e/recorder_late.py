@@ -15,6 +15,7 @@ sys.path.insert(0, "tools/e2e")
 import schedule_restart as show
 from delay_kit import coded, movie_bundle
 from schedule_media import read_beeps, read_pictures
+from own_mount import runs_as
 from schedule_restart import FPS, OPERATOR, WORK, check, note
 
 MOVIE, FRAMES = 50, 3900
@@ -329,14 +330,14 @@ def camera():
 
 def full():
     """The disk is full, the recording ends, room is made: a start is a start again."""
-    room = WORK + "/small"
-    os.mkdir(room)
-    if subprocess.run(["mount", "-t", "tmpfs", "-o", "size=700m", "tmpfs", room], capture_output=True).returncode:
-        print("NOT RUN: starting again after a full disk needs a mount")
+    room = os.environ.get("SMALL_DISK")
+    if not room:
+        print("NOT RUN: starting again after a full disk needs a small disk")
         return
     try:
         show.BUNDLE = movie_bundle("room", {"Media": {"asset_uri": "asset://movie.mp4"}}, WORK + "/movie.mp4", MOVIE, (640, 360))
         d = Daemon("--record-program-2", room + "/b.mp4")
+        note(runs_as(d.p.pid))
         d.until("both recorders run", lambda: running(d), 20)
         # Long enough for something to be on the disk.
         time.sleep(6)
@@ -360,7 +361,10 @@ def full():
         for path in glob.glob(room + "/b*.mp4"):
             check("%s plays" % os.path.basename(path), lengths(path) is not None)
     finally:
-        subprocess.run(["umount", "-l", room])
+        for d in show.DAEMONS:
+            if d.p.poll() is None:
+                d.p.kill()
+                d.p.wait()
 
 
 def load():
