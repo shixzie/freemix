@@ -2,28 +2,29 @@ namespace freemix.live_replay
 
 // Playlist entries that go on where the one before them ended, in the same recording.
 
-/// Records 90 frames of camera 1 at this rate. Its sound is 3 kHz, as a whistle has it: a step of one sample is large.
-priv fn dk_feed(mut w: Worker, rate: TickRate) needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
+/// Records 90 frames of the first cameras at this rate. Their sound is 3 kHz, as a whistle has it: a step of one sample is large.
+priv fn dk_feed(mut w: Worker, rate: TickRate, cameras: u64 = 1) needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
     for n in 0..90u64 {
-        let one = picture(1, n, tick_ns(rate, n))
-        one.duration_ns = tick_ns(rate, n + 1) - tick_ns(rate, n)
-        let sound: Vec<f32> = []
-        for i in tick_sample(rate, n)..tick_sample(rate, n + 1) {
-            let x = (0.5 * std.f64.sin(std.f64.TAU * (i % 16).to_f64() / 16.0)).to_f32()
-            sound.push(x)
-            sound.push(x)
+        for camera in 1..=cameras {
+            let one = picture(camera, n, tick_ns(rate, n))
+            one.duration_ns = tick_ns(rate, n + 1) - tick_ns(rate, n)
+            let sound: Vec<f32> = []
+            for i in tick_sample(rate, n)..tick_sample(rate, n + 1) {
+                let x = (0.5 * std.f64.sin(std.f64.TAU * (i % 16).to_f64() / 16.0)).to_f32()
+                sound.push(x)
+                sound.push(x)
+            }
+            one.audio = move sound
+            ReplayFeed.captured(cam(camera), record_frame(mut w, one))
         }
-        one.audio = move sound
-        ReplayFeed.captured(cam(1), record_frame(mut w, one))
     }
 }
 
-/// The left channel of deck A while it plays events 1 to 4, or as much of it as `ticks` ticks hold.
-priv fn dk_play(mut w: Worker, rate: TickRate, permille: i64, ticks: u64) -> Vec<f32>
+/// The left channel of deck A while it plays these entries from event 1 of camera 1 on, for this many ticks.
+priv fn dk_play(mut w: Worker, rate: TickRate, items: Vec<ReplayPlaylistItem>, ticks: u64) -> Vec<f32>
     needs { ReplayDesk, ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks, freemix.live_sink.Volume, std.test.Asserts } {
-    let items: Vec<ReplayPlaylistItem> = []
-    for n in 1..=4 { items.push(ReplayPlaylistItem { event: ev(n), permille }) }
-    assert did(mut w, .SetPlaylist { deck: .A, items })
+    let permille = items[0].permille
+    assert did(mut w, .SetPlaylist { deck: .A, items: items.clone() })
     assert did(mut w, .CueAngle { deck: .A, event: ev(1), angle: .Some(cam(1)) }) && did(mut w, .Play { deck: .A, permille })
     let left: Vec<f32> = []
     for tick in 1..=ticks {
@@ -65,7 +66,9 @@ test "deck join: a whistle goes on through playlist entries that follow each oth
                     let _ = save_event(mut w, "part", range, [cam(1)])?
                 }
                 let slow = 1000 / permille.to_u64()
-                let heard = dk_play(mut w, rate, permille, 65 * slow)
+                let items: Vec<ReplayPlaylistItem> = []
+                for n in 1..=4 { items.push(ReplayPlaylistItem { event: ev(n), permille }) }
+                let heard = dk_play(mut w, rate, items, 65 * slow)
                 // Not a tick more than the frames need.
                 assert w.player_a.ended
                 let cut = tick_sample(rate, 50 * slow)
@@ -77,6 +80,39 @@ test "deck join: a whistle goes on through playlist entries that follow each oth
                 let sharpest = 0.0f32
                 for i in 1..heard.len() - 1 { sharpest = std.f32.max(sharpest, std.f32.abs(heard[i + 1] - 2.0 * heard[i] + heard[i - 1])) }
                 assert sharpest < 0.09
+                stop_worker(mut w)?
+            }
+        }
+    }
+}
+
+test "deck join: an entry that touches the one before it keeps its edge with another camera, another speed or three samples between" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        // The second entry's camera and speed, how far behind the first it begins, and whether the sound goes on.
+        for (name, camera, permille, later_ns, joins) in [
+            ("same", 1u64, 1000i64, 0i64, true), ("near", 1, 1000, 41_667, true), ("camera", 2, 1000, 0, false), ("speed", 1, 500, 0, false),
+            ("three", 1, 1000, 62_500, false),
+        ] {
+            let c = test_config("/deck-edge-${name}")
+            c.fps_num = 25
+            c.variable_audio = .Some(.Resample)
+            let rate = TickRate { num: 25, den: 1 }
+            provide { ReplayDesk.Live(c.clone()) } {
+                let w = mount_worker(c)?
+                dk_feed(mut w, rate, 2)
+                let middle = tick_ns(rate, 40).to_i64()
+                let first = freemix.replay.TimelineRange { start_ns: tick_ns(rate, 20).to_i64(), end_ns: middle }
+                let second = freemix.replay.TimelineRange { start_ns: middle + later_ns, end_ns: tick_ns(rate, 60).to_i64() }
+                for range in [first, second] { let _ = save_event(mut w, "part", range, [cam(1), cam(2)])? }
+                let heard = dk_play(mut w, rate, [
+                    ReplayPlaylistItem { event: ev(1), angle: .Some(cam(1)) }, ReplayPlaylistItem { event: ev(2), angle: .Some(cam(camera)), permille },
+                ], 25)
+                let cut = tick_sample(rate, 20)
+                let around = 0.0f32
+                for i in cut - 32..cut + 32 { around = std.f32.max(around, std.f32.abs(heard[i])) }
+                assert dk_whole(heard, freemix.replay_io.SOUND_EDGE, cut - freemix.replay_io.SOUND_EDGE)
+                assert dk_whole(heard, cut + freemix.replay_io.SOUND_EDGE, heard.len())
+                assert if joins { dk_whole(heard, cut - freemix.replay_io.SOUND_EDGE, cut + freemix.replay_io.SOUND_EDGE) } else { around < 0.1 }
                 stop_worker(mut w)?
             }
         }
