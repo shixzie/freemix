@@ -13,6 +13,8 @@ pub struct VmixCall {
     /// The other role of the same connection, for the few functions with one
     /// part that editors do and another that operators do.
     pub also: Option<freemix.ingress.CallerContext> = .None
+    /// The Previews that a call was made for that had to wait. None: a take takes what is there.
+    pub aimed: Option<freemix.ingress.PreviewBook> = .None
 }
 
 /// One call being carried out.
@@ -26,6 +28,14 @@ struct VmixJob {
     now_ms: u64
     revision: u64
     sent: u64 = 0
+    /// The commands of the call so far, in their order. The authority gets them once the call is understood.
+    row: Vec<freemix.protocol.CommandMessage> = []
+    /// For each of them `CallerContext.aimed`.
+    aims: Vec<Option<u64>> = []
+    /// Who they come from.
+    sender: Option<freemix.ingress.CallerContext> = .None
+    /// What has to be done here once all of them were accepted.
+    after: Vec<VmixAfter> = []
 }
 
 priv fn vmix_bad(detail: str) -> ApiError { ApiError.BadRequest { detail: detail.clone() } }
@@ -42,16 +52,10 @@ fn VmixJob.next_id(mut job: VmixJob) -> str {
 
 fn VmixJob.settle(mut job: VmixJob, result: freemix.protocol.CommandResult) fails { ApiError } {
     match result {
-        .Accepted { revision, outputs, .. } => {
-            job.revision = std.num.max(job.revision, revision)
-            for row in outputs {
-                if !row.outcome.accepted() { fail vmix_unavailable("${row.output.token()} ${row.outcome.token()}") }
-            }
-        }
-        .Rejected { code, message, current_revision, retryable, .. } => fail ApiError.CommandRejected {
-            code: code.clone(), message: message.clone(), current_revision, retryable,
-        },
+        .Accepted { revision, .. } => job.revision = std.num.max(job.revision, revision),
+        .Rejected { .. } => {},
     }
+    vmix_accepted(result)?
 }
 
 fn VmixJob.command(mut job: VmixJob, payload: freemix.protocol.CommandPayload) -> freemix.protocol.CommandMessage {
@@ -65,11 +69,20 @@ fn VmixJob.command(mut job: VmixJob, payload: freemix.protocol.CommandPayload) -
     }
 }
 
-fn VmixJob.send(mut job: VmixJob, payload: freemix.protocol.CommandPayload)
-    needs { freemix.ingress.Authority } fails { ApiError } {
-    let command = job.command(payload)
-    let result = freemix.ingress.submit_now(job.caller, command) catch { error => fail api_error_from_authority(error) }
-    job.settle(result)?
+/// The next command of this call. It is sent when the whole call is known: `VmixRow.go_on` has the answers.
+/// Whatever depends on its answer goes into `after`.
+fn VmixJob.send(mut job: VmixJob, payload: freemix.protocol.CommandPayload) fails { ApiError } {
+    if job.row.len() >= VMIX_ROW_MOST { fail vmix_unavailable("the function has too many steps") }
+    job.sender = .Some(job.caller)
+    let aim: Option<u64> = .None
+    if job.call.aimed is .Some(known) {
+        let book = known.clone()
+        aim = book.aim(payload)
+        book.follow(payload)
+        job.call.aimed = .Some(move book)
+    }
+    job.aims.push(aim)
+    job.row.push(job.command(payload))
 }
 
 // ---- Parameters ----------------------------------------------------------------
@@ -207,9 +220,18 @@ priv fn vmix_bus_of(name: str) -> u8 fails { ApiError } {
 // ---- Dispatch ------------------------------------------------------------------
 
 /// Carries out one call. Success means that the authority took every command,
-/// or that the show was already as the call wants it.
+/// or that the show was already as the call wants it. An answer that the disk
+/// holds back is an unknown outcome here; after `vmix_start` it can be awaited.
 pub fn vmix_execute(caller: freemix.ingress.CallerContext, snapshot: freemix.protocol.SnapshotMessage, state: VmixCompatState,
     call: VmixCall, id: str, now_ms: u64, mut presets: VmixPresets) needs { VmixHost } fails { ApiError } {
+    let row = vmix_start(caller, snapshot, state, call, id, now_ms, mut presets)?
+    row.finish(mut presets)?
+}
+
+/// Understands one call on the show as it is, and does all of it that is no command to the authority. The commands
+/// are in the row, and nothing of them is sent yet.
+pub fn vmix_start(caller: freemix.ingress.CallerContext, snapshot: freemix.protocol.SnapshotMessage, state: VmixCompatState,
+    call: VmixCall, id: str, now_ms: u64, mut presets: VmixPresets) -> VmixRow needs { VmixHost } fails { ApiError } {
     // Whoever's token it is, what comes in here is a vMix panel or program.
     let job = VmixJob { caller: freemix.ingress.CallerContext { via: .Some(.Vmix), ..caller }, snapshot: snapshot.clone(), state: state.clone(), call: call.clone(), id: id.clone(), now_ms, revision: snapshot.revision }
     if call.also is .Some(other) { job.call.also = .Some(freemix.ingress.CallerContext { via: .Some(.Vmix), ..other }) }
@@ -237,6 +259,25 @@ pub fn vmix_execute(caller: freemix.ingress.CallerContext, snapshot: freemix.pro
             }
         }
     }
+    if job.call.aimed is .Some(known) {
+        let book = known.clone()
+        book.fill(freemix.ingress.snapshot_previews(snapshot))
+        job.call.aimed = .Some(move book)
+    }
+    let ended = try vmix_carry_out(mut job, snapshot, state, call, mut presets)
+    if job.call.aimed is .Some(known) && call.op.begins_takes() {
+        let book = known.clone()
+        book.lose(0)
+        job.call.aimed = .Some(move book)
+    }
+    // Before the first command nothing of the call was done by the authority.
+    if ended is .Err(why) && job.row.is_empty() { fail why.clone() }
+    job.into_row(if ended is .Err(why) { .Some(why.clone()) } else { .None })
+}
+
+/// `call` as it came; the job has it with the dynamic values in their places.
+priv fn vmix_carry_out(mut job: VmixJob, snapshot: freemix.protocol.SnapshotMessage, state: VmixCompatState, call: VmixCall,
+    mut presets: VmixPresets) needs { VmixHost } fails { ApiError } {
     match call.op {
         .Cut => vmix_take(mut job, .None, 0)?,
         .Fade => {
@@ -396,14 +437,23 @@ fn VmixJob.bank(job: VmixJob, mix: u8) -> freemix.protocol.WireSecondaryMixState
     fail vmix_bad("mix ${mix - 1} is not set up")
 }
 
+/// The Preview that the call asks for is there already, whoever put it there.
+fn VmixJob.stands(mut job: VmixJob, mix: u8, input: freemix.protocol.WireInputId) {
+    if job.call.aimed is .Some(known) {
+        let book = known.clone()
+        book.put(mix, .Input(input))
+        job.call.aimed = .Some(move book)
+    }
+}
+
 priv fn vmix_preview(mut job: VmixJob, mix: u8, input: freemix.protocol.WireInputId)
     needs { freemix.ingress.Authority } fails { ApiError } {
     if mix == 1 {
-        if job.snapshot.desired_preview == input { return }
+        if job.snapshot.desired_preview == input { return job.stands(1, input) }
         job.send(.SelectPreview { input })?
     } else {
         let bank = job.bank(mix)?
-        if bank.preview == .Some(freemix.protocol.WireSecondaryMixSource.Input(input)) { return }
+        if bank.preview == .Some(freemix.protocol.WireSecondaryMixSource.Input(input)) { return job.stands(mix, input) }
         job.send(.Bank { operation: .SecondaryMixSelectPreview { number: vmix_wire_mix(mix), source: .Input(input) } })?
     }
 }
@@ -545,7 +595,7 @@ priv fn vmix_overlay_zoom(mut job: VmixJob, mut presets: VmixPresets, number: u8
         }
         job.send(.OverlayDesk { operation: freemix.protocol.OverlayDeskCommand { channel: row.channel,
             operation: .Appearance { position, border: row.border } } })?
-        presets.zoomed[at] = if full { .None } else { .Some(row.position) }
+        job.after.push(.Zoomed { at, place: if full { .None } else { .Some(row.position) } })
         return
     }
     fail vmix_unavailable("there is no overlay ${number}")

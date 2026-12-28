@@ -144,10 +144,15 @@ pub fn render_vmix_http_decision(
     match decision {
         .XmlState => vmix_http_xml(state),
         .Reply { response } => response.clone(),
-        .Execute(_) => match outcome {
-            .Some(message) => vmix_http_error(message),
-            .None => vmix_http_ok(),
-        },
+        .Execute(_) => vmix_http_outcome(outcome),
+    }
+}
+
+/// The answer to a function: `outcome` says why it failed.
+pub fn vmix_http_outcome(outcome: Option<str>) -> VmixHttpResponse {
+    match outcome {
+        .Some(message) => vmix_http_error(message),
+        .None => vmix_http_ok(),
     }
 }
 

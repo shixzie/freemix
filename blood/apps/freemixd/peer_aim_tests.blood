@@ -1,0 +1,48 @@
+namespace freemixd_main
+
+test "peer desk: a take in the queue goes on air only with the Preview of its press and of its sender's own commands" {
+    provide { std.sys.MemFs, std.sys.Random.Live, PeerClock, freemix.persistence.JournalLane.Live } {
+        let ready = ensure_daemon_bundle("aim.freemix")?
+        let config = control_config_for(daemon_options("aim.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
+        provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "aim.freemix")?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+                let who = pdt_admin()
+                let other = freemix.ingress.CallerContext { principal_id: 9, session_id: 9, role: .Operator }
+                let disk = freemix.persistence.JournalWriter.new()
+                let before = freemix.ingress.Authority.snapshot()?
+                let free: Vec<freemix.protocol.WireInputId> = []
+                for row in before.inputs { if row.input != before.desired_program && row.input != before.desired_preview { free.push(row.input) } }
+                assert free.len() >= 2
+                freemix.persistence.JournalLane.begin()
+                freemix.persistence.ProjectPersistence.frame(1_000_000)
+                assert (try freemix.ingress.Authority.submit(other, bun_command("else", "else", .SelectPreview { input: free[0] }))) is .Err(.Pending)
+                let cut = bun_command("cut", "cut", .Cut)
+                assert (try freemix.ingress.Authority.submit(who, cut)) is .Err(.Pending)
+                // The same sender chooses a Preview and takes it, without waiting for an answer.
+                assert (try freemix.ingress.Authority.submit(who, bun_command("mine", "mine", .SelectPreview { input: free[1] }))) is .Err(.Pending)
+                let take = bun_command("take", "take", .Cut)
+                assert (try freemix.ingress.Authority.submit(who, take)) is .Err(.Pending)
+                while freemix.ingress.Authority.waiting().is_some() {
+                    assert disk.turn()
+                    let _ = DaemonMaintenance.journal_turn(false)
+                }
+                assert (try freemix.ingress.Authority.outcome(who, cut, false)) is .Ok(.Rejected { id: "cut", code: "preview_changed", .. })
+                assert (try freemix.ingress.Authority.outcome(who, take, false)) is .Ok(.Accepted { id: "take", .. })
+                let shown = freemix.ingress.Authority.snapshot()?
+                assert shown.desired_program == free[1] && shown.desired_preview == before.desired_program
+                // Nothing waits before this one, so it takes what is there, whoever put it there.
+                for (id, sender, payload) in [("else-2", other, freemix.protocol.CommandPayload.SelectPreview { input: free[0] }), ("last", who, .Cut)] {
+                    assert (try freemix.ingress.Authority.submit(sender, bun_command(id, id, payload))) is .Err(.Pending)
+                    while freemix.ingress.Authority.waiting().is_some() {
+                        assert disk.turn()
+                        let _ = DaemonMaintenance.journal_turn(false)
+                    }
+                }
+                assert freemix.ingress.Authority.snapshot()?.desired_program == free[0]
+                freemix.persistence.JournalLane.close()
+                freemix.persistence.JournalLane.end()
+            }
+        }
+    }
+}
