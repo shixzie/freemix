@@ -343,6 +343,11 @@ pub fn apply_engine_command(
                             next.fade_to_black_curve = staged_show.switcher.fade_to_black_curve_kind()
                             move next
                         }
+                        .SetProjectGuides { .. } => {
+                            let next = session.project.clone()
+                            next.safe_area_guides = staged_show.safe_area_guides.clone()
+                            move next
+                        }
                         _ => project_with_switcher(session.project, staged_show)?,
                     }
                     // The marker belongs only to the restored show until the

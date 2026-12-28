@@ -1,0 +1,9 @@
+namespace freemix.api
+
+test "api status: it names the guides that the monitor layer draws" {
+    let show = api_snapshot(7)
+    show.project_guides = freemix.protocol.ProjectGuides { action: true, custom: [freemix.protocol.ProjectGuideBox { x: 0, y: 0, width: 1_000, height: 1_000 }] }
+    let view = api_status_view(show)
+    assert view.project_guides == show.project_guides && view.project_guides.line() == "action box:0,0,10,10"
+    assert std.json.decode<ApiStatusView>(std.json.encode(view))? == view
+}

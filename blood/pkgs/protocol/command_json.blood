@@ -73,6 +73,7 @@ priv enum AuthorCommandJson {
     OutputGroup { operation: OutputGroupCommand }
     SetEditLock { scope: EditLockScope, locked: bool }
     FadeToBlackSettings { operation: FadeToBlackSettingsCommand }
+    SetProjectGuides { guides: ProjectGuides }
 }
 
 priv fn author_command(move value: AuthorCommandJson) -> CommandPayload {
@@ -90,6 +91,7 @@ priv fn author_command(move value: AuthorCommandJson) -> CommandPayload {
         .OutputGroup { operation } => .OutputGroup { operation },
         .SetEditLock { scope, locked } => .SetEditLock { scope, locked },
         .FadeToBlackSettings { operation } => .FadeToBlackSettings { operation },
+        .SetProjectGuides { guides } => .SetProjectGuides { guides },
     }
 }
 
@@ -109,6 +111,7 @@ priv fn encode_author(value: CommandPayload, mut out: [u8], mut at: u64) {
         .OutputGroup { operation } => .OutputGroup { operation: operation.clone() },
         .SetEditLock { scope, locked } => .SetEditLock { scope, locked },
         .FadeToBlackSettings { operation } => .FadeToBlackSettings { operation: operation.clone() },
+        .SetProjectGuides { guides } => .SetProjectGuides { guides: guides.clone() },
         _ => { assert false; return },
     }
     std.Json.to_json<AuthorCommandJson>(author, mut out, mut at)

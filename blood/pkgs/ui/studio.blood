@@ -134,6 +134,7 @@ pub struct StudioModel {
     pub multiviews: Vec<freemix.protocol.WireMultiviewSlot> = [],
     pub logical_outputs: Vec<freemix.protocol.WireLogicalOutputConfig> = [],
     pub fade_settings: freemix.protocol.FadeToBlackSettings = freemix.protocol.FadeToBlackSettings {},
+    pub project_guides: freemix.protocol.ProjectGuides = freemix.protocol.ProjectGuides {},
     pub display_outputs: Vec<freemix.protocol.DisplayRoute> = [],
     pub display_output_status: Vec<freemix.protocol.DisplaySignalStatus> = [],
     pub display_sequence: Option<u64> = .None,
@@ -417,6 +418,7 @@ fn studio_apply_snapshot(
     next.multiviews = snapshot.multiviews.clone()
     next.logical_outputs = snapshot.logical_outputs.clone()
     next.fade_settings = snapshot.fade_to_black_settings.clone()
+    next.project_guides = snapshot.project_guides.clone()
     next.display_outputs = snapshot.display_outputs.clone()
     next.display_output_status = snapshot.display_output_status.clone()
     next.display_sequence = .None
@@ -720,6 +722,9 @@ fn studio_apply_event(
         }
         .FadeToBlackSettingsChanged { settings } => {
             if (try settings.validate()).is_ok() { next.fade_settings = settings.clone() }
+        }
+        .ProjectGuidesChanged { guides } => {
+            if (try guides.validate()).is_ok() { next.project_guides = guides.clone() }
         }
         .SecondaryMixLive { .. } | .SecondaryMixChanged { .. } | .StingerSlotsChanged { .. } => {
             if model.engine != .Some(event.cursor.engine.clone()) || revision <= model.revision || revision - model.revision != 1 ||
@@ -1072,6 +1077,7 @@ pub enum StudioMsg {
     ConfigureLogicalOutput { slot: freemix.protocol.WireLogicalOutputSlot, config: Option<freemix.protocol.WireLogicalOutputConfig> }
     ConfigureDisplayOutput { slot: freemix.protocol.DisplayOutputSlot, config: Option<freemix.protocol.DisplayOutputConfig> }
     ConfigureFadeToBlack(freemix.protocol.FadeToBlackSettingsCommand)
+    ConfigureProjectGuides(freemix.protocol.ProjectGuides)
     History(HistoryVerb)
     SetEditLock { scope: freemix.protocol.EditLockScope, locked: bool }
 }
@@ -2030,6 +2036,15 @@ pub fn update(model: StudioModel, msg: StudioMsg) -> UiStep {
             if !known { return studio_step_refused(model, ["The selected output is unavailable."]) }
             if same { return studio_step_refused(model, ["This Fade to Black setting is unchanged."]) }
             studio_project_edit(model, .FadeToBlackSettings { operation: operation.clone() })
+        }
+        .ConfigureProjectGuides(guides) => {
+            if studio_gate(model).control_refusal(.EditProject) is .Some(reason) {
+                return studio_step_refused(model, [switching_refusal_text(reason)])
+            }
+            if model.edit_locks_project { return studio_step_refused(model, [PROJECT_LOCKED_REASON]) }
+            if (try guides.validate()).is_err() { return studio_step_refused(model, ["A guide box is empty, outside the picture or there twice."]) }
+            if model.project_guides == guides { return studio_step_refused(model, ["These guides are already set."]) }
+            studio_project_edit(model, .SetProjectGuides { guides: guides.clone() })
         }
         .ConfigureLiveLan(settings) => {
             if studio_gate(model).control_refusal(.EditProject) is .Some(reason) {

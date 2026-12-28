@@ -168,7 +168,7 @@ pub fn command_required_action(payload: freemix.protocol.CommandPayload) -> free
         .Disc { .. } | .PageNavigate { .. } | .Media { .. } => .MediaTransport,
         .ConfigureMedia { .. } | .LiveLanSet { .. } | .MultiviewSet { .. } | .SetLogicalOutput { .. }
         | .ClearLogicalOutput { .. } | .SetDisplayOutput { .. } | .ClearDisplayOutput { .. }
-        | .Undo { .. } | .Redo { .. } | .FadeToBlackSettings { .. } => .EditProject,
+        | .Undo { .. } | .Redo { .. } | .FadeToBlackSettings { .. } | .SetProjectGuides { .. } => .EditProject,
         .SetEditLock { .. } => .SetEditLock,
         .Playlist { operation: .Set { .. } } => .EditProject,
         .Playlist { .. } => .PlaylistControl,

@@ -64,6 +64,7 @@ priv enum AuthorEventJson {
     TriggerEditChanged { change: TriggerEditChange, history: EditHistoryStatus }
     DrawDeskChanged { change: DrawDeskChange, history: EditHistoryStatus }
     FadeToBlackSettingsChanged { settings: FadeToBlackSettings }
+    ProjectGuidesChanged { guides: ProjectGuides }
 }
 
 priv fn author_payload(move value: AuthorEventJson) -> EventPayload {
@@ -75,6 +76,7 @@ priv fn author_payload(move value: AuthorEventJson) -> EventPayload {
         .TriggerEditChanged { change, history } => .TriggerEditChanged { change, history },
         .DrawDeskChanged { change, history } => .DrawDeskChanged { change, history },
         .FadeToBlackSettingsChanged { settings } => .FadeToBlackSettingsChanged { settings },
+        .ProjectGuidesChanged { guides } => .ProjectGuidesChanged { guides },
     }
 }
 
@@ -182,6 +184,7 @@ priv fn encode_event(move event: EventPayload, mut out: [u8], mut at: u64) {
         .ScriptRunChanged { script, frame, run } => std.Json.to_json<LiveEventJson>(.ScriptRunChanged { script, frame, run }, mut out, mut at),
         .EditLockChanged { edit_locks, history } => std.Json.to_json<EditEventJson>(.EditLockChanged { edit_locks, history }, mut out, mut at),
         .FadeToBlackSettingsChanged { settings } => std.Json.to_json<AuthorEventJson>(.FadeToBlackSettingsChanged { settings }, mut out, mut at),
+        .ProjectGuidesChanged { guides } => std.Json.to_json<AuthorEventJson>(.ProjectGuidesChanged { guides }, mut out, mut at),
     }
 }
 

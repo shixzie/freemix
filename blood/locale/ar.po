@@ -37028,3 +37028,71 @@ msgstr "الصوت فقط: الصورة على المزيج {n}. {why}"
 msgctxt "studio.3ad297a427a7"
 msgid "Sound and Program cells. {why}"
 msgstr "الصوت وخلايا البرنامج. {why}"
+
+msgctxt "studio.1aec9a678096"
+msgid "Action safe"
+msgstr "منطقة الحركة الآمنة"
+
+msgctxt "studio.16f7fab20b6c"
+msgid "Title safe"
+msgstr "منطقة العناوين الآمنة"
+
+msgctxt "studio.5509dc678c23"
+msgid "Boxes"
+msgstr "المربعات"
+
+msgctxt "studio.5e78f64d9d61"
+msgid "Guide boxes in percent"
+msgstr "مربعات الأدلّة بالنسبة المئوية"
+
+msgctxt "studio.51d0dc5f4e92"
+msgid "X,Y,WIDTH,HEIGHT in percent, up to 8 with a space between, such as 25,20,50,60.5."
+msgstr "X,Y,WIDTH,HEIGHT بالنسبة المئوية، حتى 8 مربعات تفصل بينها مسافة، مثل 25,20,50,60.5."
+
+msgctxt "studio.e08ea4a1a714"
+msgid "Set Guides"
+msgstr "تطبيق الأدلّة"
+
+msgctxt "studio.782012a0345e"
+msgid "Revert Guides"
+msgstr "استعادة الأدلّة"
+
+msgctxt "studio.0abc2898105e"
+msgid "A box is X,Y,WIDTH,HEIGHT in percent, inside the picture"
+msgstr "المربع هو X,Y,WIDTH,HEIGHT بالنسبة المئوية داخل الصورة"
+
+msgctxt "studio.82ed753aff11"
+msgid "One box is there twice"
+msgstr "يوجد مربع مكرر"
+
+msgctxt "studio.735743f94736"
+msgid "At most 8 boxes"
+msgstr "8 مربعات على الأكثر"
+
+msgctxt "studio.81ad1247adb6"
+msgid "Changed in another session. Set replaces that."
+msgstr "غُيّرت في جلسة أخرى. التطبيق يستبدلها."
+
+msgctxt "studio.c4f0e49939c8"
+msgid "Clean outputs never show them."
+msgstr "لا تظهر أبدًا في المخارج النظيفة."
+
+msgctxt "studio.80e3e4334c9c"
+msgid "Not set yet."
+msgstr "لم تُطبّق بعد."
+
+msgctxt "studio.fff4d1e9a80b"
+msgid "A guide box is empty, outside the picture or there twice."
+msgstr "أحد مربعات الأدلّة فارغ أو خارج الصورة أو مكرر."
+
+msgctxt "studio.2288393f9d6e"
+msgid "These guides are already set."
+msgstr "هذه الأدلّة مطبّقة بالفعل."
+
+msgctxt "cli.cdebc54c5e44"
+msgid "Guides set replaces all of them, also what another operator has just set. With --expect-revision N it is"
+msgstr "يستبدل Guides set كل خطوط الإرشاد، حتى ما ضبطه مشغّل آخر للتو. ومع --expect-revision N"
+
+msgctxt "cli.725ed2e1a36a"
+msgid "refused if the show has changed since revision N of guides list."
+msgstr "يُرفض الأمر إذا تغيّر العرض منذ المراجعة N التي أظهرها guides list."

@@ -57,7 +57,7 @@ test "monitor guides: static scenes share one authenticated layer until the proj
         replies.close()
         std.sync.Channel.release(move jobs)
         std.sync.Channel.release(move replies)
-        let .Ok(.Guides(stamp, layer)) = reply else { return assert false }
+        let .Ok(.Guides { stamp, png: layer, .. }) = reply else { return assert false }
         assert http.ClientStubCtrl.requests().len() == 1 && layer == payload
         assert current_layer(mut desk, stamp, layer.view_of(), 2)
         desk.layer.phase = .Ready

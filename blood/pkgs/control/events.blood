@@ -96,6 +96,7 @@ pub fn engine_event_to_payload(
         | .MicAutomixChanged
         | .OutputCeilingsChanged
         | .FadeToBlackSettingsChanged
+        | .ProjectGuidesChanged
         | .InputPluginsChanged { .. }
         | .InputDspChanged { .. }
         | .BusDspChanged { .. }
@@ -226,6 +227,7 @@ pub fn engine_event_to_payload_in(
         | .Switcher(.LogicalOutputAudioChanged { .. }) => .Some(.LogicalOutputChanged { slots: public_logical_outputs(show) }),
         .FadeToBlackSettingsChanged | .Switcher(.FadeToBlackCurveChanged { .. }) =>
             .Some(.FadeToBlackSettingsChanged { settings: public_fade_settings(show) }),
+        .ProjectGuidesChanged => .Some(.ProjectGuidesChanged { guides: public_project_guides(show.safe_area_guides) }),
         .Switcher(inner) => {
             match switcher_event_to_payload(inner.clone()) {
                 .Some(payload) => .Some(payload),
@@ -332,6 +334,7 @@ pub fn engine_event_type_token(event: freemix.engine.EngineEvent) -> str {
         .MasterChanged => "master_changed".clone(),
         .OutputCeilingsChanged => "output_ceilings_changed".clone(),
         .FadeToBlackSettingsChanged => "fade_to_black_settings_changed",
+        .ProjectGuidesChanged => "project_guides_changed",
         .MicAutomixChanged => "mic_automix_changed".clone(),
         .InputPluginsChanged { .. } => "plugin_desk_changed",
         .InputDspChanged { .. } | .BusDspChanged { .. } | .ProjectBusDspChanged { .. } => "dsp_changed",

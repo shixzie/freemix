@@ -460,6 +460,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         live_lan: project.live_lan.clone()
         multiviews: project.multiviews.clone()
         display_outputs: project.display_outputs.clone()
+        safe_area_guides: project.safe_area_guides.clone()
         project_locked: project.locked
         history: ShowHistory.empty()
         current_frame: project.playlist.observed_frame
