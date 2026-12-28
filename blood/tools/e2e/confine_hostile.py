@@ -107,6 +107,10 @@ for user in (0, NOBODY) if ROOT else (os.getuid(),):
         nodes = sorted(n for n in os.listdir("/dev/dri") if n.startswith(("card", "renderD"))) if os.path.isdir("/dev/dri") else []
         if nodes: rows.append(("list", "/dev/dri", "done", NO + "13", "done"))
         rows += [("write", "/dev/dri/" + n, "done", NO + "13", "done" if n.startswith("renderD") else NO + "13") for n in nodes]
+        # The same node by its other name.
+        other = [n for n in sorted(os.listdir("/dev/dri/by-path")) if n.endswith("-card")] if os.path.isdir("/dev/dri/by-path") else []
+        rows += [("write", "/dev/dri/by-path/" + n, "done", NO + "13", NO + "13") for n in other[:1]]
+        if not other: print("NOTE this machine has no /dev/dri/by-path/*-card, so its row was not tried")
         if os.path.exists("/dev/kfd"): rows.append(("write", "/dev/kfd", "done", NO + "13", NO + "13"))
         for kind in ("card", "renderD"):
             if not any(n.startswith(kind) for n in nodes): print("NOTE this machine has no /dev/dri/%s*, so its row was not tried" % kind)
