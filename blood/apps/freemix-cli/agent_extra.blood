@@ -280,10 +280,11 @@ priv fn agent_fade_setting(path: str, args: std.json.Value) -> freemix.protocol.
     .OutputDuration { output, duration_frames: if agent_has(args, "frames") { .Some(agent_int(args, "frames")?.to_u32()) } else { .None } }
 }
 
-/// The methods that change a route, or what Fade to Black does.
+/// The methods that change a route, the guides, or what Fade to Black does.
 priv fn agent_output_change(path: str, args: std.json.Value) -> freemix.protocol.CommandPayload fails { AgentError } {
     if path == "outputs.setRoute" { return .SetLogicalOutput { config: agent_route(args)? } }
     if path == "outputs.clearRoute" { return .ClearLogicalOutput { slot: agent_route_slot(args)? } }
+    if path == "outputs.setGuides" { return .SetProjectGuides { guides: agent_guides(agent_guide_words(args)?)? } }
     .FadeToBlackSettings { operation: agent_fade_setting(path, args)? }
 }
 
@@ -310,8 +311,7 @@ priv fn agent_extra_plan(path: str, args: std.json.Value, id: str) -> AgentPlan 
     if path == "playlist.set" { return .Change(.Playlist { operation: agent_playlist_set(args)? }) }
     if path == "replay.configure" { return .Change(.Replay { operation: .Configure { settings: agent_replay_settings(args)? } }) }
     if path == "outputs.routes" { return .Snapshot }
-    if path == "outputs.setRoute" || path == "outputs.clearRoute" || path.starts_with("outputs.setFade") { return .Change(agent_output_change(path, args)?) }
-    if path == "outputs.setGuides" { return .Change(.SetProjectGuides { guides: agent_guides(agent_guide_words(args)?)? }) }
+    if path == "outputs.setRoute" || path == "outputs.clearRoute" || path == "outputs.setGuides" || path.starts_with("outputs.setFade") { return .Change(agent_output_change(path, args)?) }
     if path.starts_with("alerts.") {
         let action: freemix.protocol.HealthAlertAction = if path == "alerts.silence" { .Silence { duration_ms: agent_int(args, "minutes")?.to_u64() * 60_000 } } else { .Unsilence }
         return .Ask(.HealthAlertRequest(freemix.protocol.HealthAlertRequest { action, ..alert_request(id, agent_rule(args)?, 1) }))
