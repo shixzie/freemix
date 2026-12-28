@@ -19,7 +19,7 @@ priv fn su_faults(words: str, spanish: str, code: str, file: str) -> Vec<str> ne
     let page = su_page(.Graphics, false)?
     for never in ["No authors are blocked.", "Blocked authors (0)"] { if page.contains(never) { out.push("says: ${never}") } }
     let what = if file.ends_with("desk.private") { "The saved messages and the list of blocked authors were not loaded." } else { "A file with older messages and blocked authors was not loaded." }
-    for part in [words, file, what, "Nobody on that list is blocked.", "Blocked authors: the saved list is not loaded"] {
+    for part in [words.clone(), file.clone(), what, "Nobody on that list is blocked.", "Blocked authors: the saved list is not loaded"] {
         if !page.contains(part) { out.push("misses: ${part}") }
     }
     // An operator approves without seeing who is blocked, so the warning is theirs too.
