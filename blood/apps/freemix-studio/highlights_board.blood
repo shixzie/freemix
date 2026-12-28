@@ -646,6 +646,9 @@ priv fn hb_local(mut s: HbState, data: HbData, tag: i64, seen: HbSeen) -> bool {
     true
 }
 
+/// Whether a control changes the chosen clip.
+priv fn hb_edits_clip(tag: i64) -> bool { (tag >= HB_EARLIER && tag <= HB_MIX_MORE) || tag == HB_SOUND }
+
 /// Presses a control of the picture the operator saw. Perform the result at
 /// once. Refresh is the host's to do.
 priv fn hb_press(mut s: HbState, data: HbData, tag: i64, seen: HbSeen) -> Option<HbOperation> {
@@ -665,7 +668,7 @@ priv fn hb_press(mut s: HbState, data: HbData, tag: i64, seen: HbSeen) -> Option
         return .None
     }
     if hb_local(mut s, data, tag, seen) { return .None }
-    if (tag >= HB_EARLIER && tag <= HB_MIX_MORE) || tag == HB_SOUND {
+    if hb_edits_clip(tag) {
         match hb_plan(s, tag) {
             .Ok(clips) => {
                 hb_calm(mut s)
