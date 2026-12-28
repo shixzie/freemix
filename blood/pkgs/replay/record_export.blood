@@ -191,6 +191,43 @@ priv fn sound_segments(clip: CompiledClip, catalog: RollingSegmentCatalog) -> Ve
     coverage.segments
 }
 
+/// Adds the finished segments that one clip needs to `segments`, each once, and says where its pictures are.
+priv fn plan_clip(
+    clip: CompiledClip, catalog: RollingSegmentCatalog, timeline: SourceTimeline, mut planned: Set<u64>, mut segments: Vec<SegmentId>,
+) -> ExportClipAnchor fails { RecordExportError } {
+    let coverage = RollingSegmentCatalog.coverage(catalog, clip.angle, clip.source)
+    if coverage.gaps.len() > 0 {
+        fail RecordExportError.CoverageGap { clip: clip.id, gap: coverage.gaps[0] }
+    }
+    let anchor = try { capture_anchor(clip, timeline)? } catch {
+        error => fail RecordExportError.Unresolved { clip: clip.id, error }
+    }
+    // The frame on screen at the in point may live in the preceding segment.
+    let lead_ns = anchor.lead.synchronized_at_ns
+    let needed = coverage.segments.clone()
+    match RollingSegmentCatalog.segment_at(catalog, clip.angle, lead_ns) {
+        Option.Some(segment) => needed.push(segment.id),
+        Option.None => fail RecordExportError.Unresolved {
+            clip: clip.id,
+            error: ReplayError.SegmentUnavailable { camera: clip.angle, at_ns: lead_ns },
+        },
+    }
+    for segment_id in needed {
+        if !planned.insert(segment_id.value) { continue }
+        let closed = match RollingSegmentCatalog.segment(catalog, segment_id) {
+            Option.Some(segment) => segment.state == SegmentState.Closed,
+            Option.None => false,
+        }
+        if !closed { fail RecordExportError.SegmentNotFinalized { clip: clip.id, segment: segment_id } }
+        segments.push(segment_id)
+    }
+    // Another camera's sound is kept like the pictures, or it could be gone before its turn.
+    if clip.program_audio && CompiledClip.sound_camera(clip) != clip.angle {
+        for segment_id in sound_segments(clip, catalog)? { if planned.insert(segment_id.value) { segments.push(segment_id) } }
+    }
+    anchor
+}
+
 /// Plans an export of `reel` and protects its media, or changes nothing. Every
 /// clip needs gap-free coverage by finalized segments and observed frames.
 pub fn RecordExportQueue.submit(
@@ -212,36 +249,7 @@ pub fn RecordExportQueue.submit(
     let segments: Vec<SegmentId> = Vec.new()
     let anchors: Vec<ExportClipAnchor> = Vec.new()
     for clip in reel.clips {
-        let coverage = RollingSegmentCatalog.coverage(catalog, clip.angle, clip.source)
-        if coverage.gaps.len() > 0 {
-            fail RecordExportError.CoverageGap { clip: clip.id, gap: coverage.gaps[0] }
-        }
-        let anchor = try { capture_anchor(clip, timeline)? } catch {
-            error => fail RecordExportError.Unresolved { clip: clip.id, error }
-        }
-        // The frame on screen at the in point may live in the preceding segment.
-        let lead_ns = anchor.lead.synchronized_at_ns
-        let needed = coverage.segments.clone()
-        match RollingSegmentCatalog.segment_at(catalog, clip.angle, lead_ns) {
-            Option.Some(segment) => needed.push(segment.id),
-            Option.None => fail RecordExportError.Unresolved {
-                clip: clip.id,
-                error: ReplayError.SegmentUnavailable { camera: clip.angle, at_ns: lead_ns },
-            },
-        }
-        for segment_id in needed {
-            if !planned.insert(segment_id.value) { continue }
-            let closed = match RollingSegmentCatalog.segment(catalog, segment_id) {
-                Option.Some(segment) => segment.state == SegmentState.Closed,
-                Option.None => false,
-            }
-            if !closed { fail RecordExportError.SegmentNotFinalized { clip: clip.id, segment: segment_id } }
-            segments.push(segment_id)
-        }
-        // Another camera's sound is kept like the pictures, or it could be gone before its turn.
-        if clip.program_audio && CompiledClip.sound_camera(clip) != clip.angle {
-            for segment_id in sound_segments(clip, catalog)? { if planned.insert(segment_id.value) { segments.push(segment_id) } }
-        }
+        let anchor = plan_clip(clip, catalog, timeline, mut planned, mut segments)?
         if segments.len() > MAX_SEGMENTS_PER_EXPORT {
             fail RecordExportError.TooManySegments { maximum: MAX_SEGMENTS_PER_EXPORT }
         }
