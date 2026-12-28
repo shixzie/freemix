@@ -134,3 +134,16 @@ test "agent switch: sanitized projections use decimal counters and page without 
     let missing = agent_output_data(s, RemoteReports { live_lan: .None, recorders: [], streams: [], seen: false })?
     assert missing.get("recorders")?.len() == 2 && missing.get("recorders")?.at(0)?.get("state")? is .Null
 }
+
+test "agent switch: why an input is offline is one word of the closed list, and never what a server said" {
+    let server = freemix.control.ControlConfig.default_server()
+    let s = freemix.control.snapshot_from_show(dt_show(), 5, server.engine_identity())
+    let cases: Vec<(Option<str>, bool, Option<str>)> = [(.Some("login_refused"), true, .Some("login_refused")),
+        (.Some("certificate_untrusted"), true, .Some("certificate_untrusted")), (.Some("401 for rtsp://user:secret@host"), true, .None), (.None, false, .None)]
+    for (word, offline, reason) in cases {
+        s.inputs[0].lifecycle.offline = word.clone()
+        let row = agent_snapshot_data("inputs.get", asw_json("{\"input\":\"${s.inputs[0].input.value}\"}")?, s, freemix.protocol.PlaylistStatus {})?
+        assert agent_bool(row, "offline")? == offline && !row.encode().contains("secret")
+        if reason is .Some(told) { assert agent_text(row, "offlineReason")? == told } else { assert row.get("offlineReason")? is .Null }
+    }
+}

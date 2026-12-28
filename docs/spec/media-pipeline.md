@@ -100,6 +100,19 @@ using mapped presentation time. Policies:
 Interlaced sources preserve field metadata until an output or effect requires
 deinterlacing. Supported policies include weave, bob, blend, and motion-adaptive
 backend when available. Tests cover field order and cadence.
+A file is probed for its field order, a camera's is the scan mode saved with the
+input, and a network stream says it with every picture. A stream that begins
+interlaced is opened again with a deinterlacer at once. One that turns
+interlaced later (a channel after a film, a camera after its slate) gets a
+second connection beside the first over SRT and multicast UDP, and the first
+plays on until the other has pictures. Over HTTP (playlists too), RTSP and RTMP
+a second connection might start a recording again from its beginning, on air. So
+there, over unicast UDP, whose port only one reader can have, and where a server
+takes one reader only, the pictures stay combed until the next connection of the
+open input, which has the deinterlacer. A live stream has it at once when the
+operator closes and opens its input. That does not help a recording: it begins
+with its progressive part again, and is combed again after the turn.
+A progressive stream has no deinterlacer and none of its delay.
 
 ## 5. Audio pipeline
 

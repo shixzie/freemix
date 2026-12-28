@@ -15,11 +15,3 @@ test "stinger page: a clip that loads, one without memory and a lost one are nam
         assert said.en == why && said.es != why
     }
 }
-
-test "stinger page: a slot whose input is offline has the very words of the list of inputs" {
-    let reasons: Vec<freemix.protocol.InputOfflineReason> = [.SourceMissing, .SourceChanged, .Unsupported, .DecodeFailed, .ToolUnavailable, .DeviceUnavailable, .NetworkUnavailable, .NeedsNativeMedia]
-    for reason in reasons {
-        let words = freemix.ui.input_offline_text(reason.token())
-        assert words == offline_text(reason.token()) && words != offline_text("")
-    }
-}

@@ -1,7 +1,8 @@
 namespace freemix_cli_main
 
-// Return only the documented public fields. In particular, omit the reason a
-// source is offline, stream details, monitor names, destinations and auth data.
+// Return only the documented public fields. Why a source is offline is one word
+// of a fixed list, never what a server or a file said. Omit stream details,
+// monitor names, destinations and auth data.
 priv fn agent_display_name(text: str) -> str {
     if text.contains("/") || text.contains("\\") || text.contains("@") || text.contains("://") { return "[withheld]" }
     remote_clean(text)
@@ -61,6 +62,7 @@ priv struct AgentInputView {
     paused: bool
     closed: bool
     offline: bool
+    offlineReason: Option<str>
     preparing: bool
     frozen: bool
     freeze: str
@@ -78,11 +80,13 @@ priv fn agent_input_view(s: freemix.protocol.SnapshotMessage, row: freemix.proto
     let freeze = freemix.protocol.input_freeze(frozen, s.freeze_states, row.input)
     let look: Option<str> = if row.look is .Some(own) { .Some(freemix.routing.input_look_text(own)) } else { .None }
     let freezeReason: Option<str> = if freeze is .Declined(reason) { .Some(reason.token()) } else { .None }
+    let why: Option<freemix.protocol.InputOfflineReason> = if row.lifecycle.offline is .Some(word) { freemix.protocol.InputOfflineReason.from_token(word) } else { .None }
+    let offlineReason: Option<str> = if why is .Some(reason) { .Some(reason.token()) } else { .None }
     AgentInputView {
         id: "${row.input.value}", name: agent_display_name(row.name), category: agent_display_name(row.lifecycle.category),
         color: agent_display_name(row.lifecycle.color_label), movie: row.movie, live: row.input == s.realized_program,
         preview: row.input == s.realized_preview, locked: s.edit_locks.project || s.edit_locks.is_input_locked(row.input),
-        paused: row.lifecycle.paused, closed: row.lifecycle.closed, offline: row.lifecycle.offline.is_some(),
+        paused: row.lifecycle.paused, closed: row.lifecycle.closed, offline: row.lifecycle.offline.is_some(), offlineReason,
         preparing: row.lifecycle.preparing, frozen,
         freeze: if freeze is .Declined(_) { "declined" } else { freeze.token() }, freezeReason, look, reload: s.media_reload.contains(row.input), delayFrames,
     }
