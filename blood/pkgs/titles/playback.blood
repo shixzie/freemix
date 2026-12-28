@@ -67,7 +67,7 @@ pub struct TitleParts {
 ///   zero-length).
 /// * `Out` finishes -> `OffAir`; in `Loop` mode it restarts `In` instead.
 /// * Re-taking while `Out` restarts `In` from the first frame. `take_back`, for a title that is still seen, runs `Out`
-///   backwards instead, and off_air during `In` runs that backwards.
+///   backwards instead, and off_air during `In` runs that backwards, also in a title without an outro.
 @derive(Copy, Eq, Show, std.Json)
 pub struct TitlePlayback {
     pub state: RuntimeState
@@ -148,18 +148,25 @@ pub fn TitlePlayback.take_air(mut p: TitlePlayback) {
     }
 }
 
-/// Takes a title back that is going off and is still seen: it goes back the way it came, from the pose it has. No more
-/// than `longest_ms` of that way are left to go. Its credit rolls run on. In any other state it is `take_air`.
+/// Takes a title back whose channel is going off and still shows it, so that nothing of it jumps. On its way out it goes
+/// back the way it came, from the pose it has; when that is the way out itself, no more than `longest_ms` of it are left.
+/// On its way in it goes on. At rest, as without a way out, it is on air as it is seen. Its time and credit rolls run on.
 pub fn TitlePlayback.take_back(mut p: TitlePlayback, longest_ms: u64) {
-    if p.state != .Out {
-        p.take_air()
-        return
-    }
-    p.state = .In
-    p.turned = !p.turned
-    if p.phase_elapsed_ms >= longest_ms {
-        p.phase_elapsed_ms = longest_ms
-        p.parts.phase = MsPart {}
+    match p.state {
+        .Out => {
+            p.state = .In
+            p.turned = !p.turned
+            if p.turned && p.phase_elapsed_ms >= longest_ms {
+                p.phase_elapsed_ms = longest_ms
+                p.parts.phase = MsPart {}
+            }
+        }
+        .In => {}
+        .Loaded | .Idle | .OnAir | .OffAir => {
+            p.state = .OnAir
+            p.phase_elapsed_ms = 0
+            p.parts.phase = MsPart {}
+        }
     }
     p.playing = true
     p.hold_rolls(false)
@@ -222,23 +229,16 @@ pub fn TitlePlayback.idle(mut p: TitlePlayback) {
 /// is zero length. One that is still coming in goes back from the pose it has.
 pub fn TitlePlayback.off_air(mut p: TitlePlayback) {
     match p.state {
-        .In | .OnAir => {
-            if p.out_duration_ms > 0 {
-                if p.state == .In {
-                    p.turned = !p.turned
-                } else {
-                    p.phase_elapsed_ms = 0
-                    p.parts.phase = MsPart {}
-                }
-                p.state = .Out
-                p.playing = true
-            } else {
-                p.state = .OffAir
-                p.turned = false
-                p.parts.phase = MsPart {}
-                p.playing = false
-                p.phase_elapsed_ms = 0
-            }
+        .In => {
+            p.turned = !p.turned
+            p.state = .Out
+            p.playing = true
+        }
+        .OnAir => {
+            p.phase_elapsed_ms = 0
+            p.parts.phase = MsPart {}
+            p.playing = p.out_duration_ms > 0
+            p.state = if p.playing { .Out } else { .OffAir }
         }
         .Out | .Loaded | .Idle | .OffAir => {}
     }

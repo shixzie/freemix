@@ -69,3 +69,67 @@ test "overlay turn: the title desk's take and a vMix animation bring a title bac
     let back = ok(out, .TitleAnimate { input: input4(), out: false }).show
     assert oot_state(back) == .In && back.titles[0].runtime.playback.phase_elapsed_ms == 120 && back.switcher.overlays[1].active
 }
+
+/// Called back by the desk, by a cut, and by the title desk.
+priv fn ott_back(show: ShowState, door: u64) -> ShowState {
+    let next = show.clone()
+    if door == 2 { return ok(next, .TitleTake { input: input4(), channel: 2 }).show }
+    assert odk_quiet(mut next, 2, .Take { source: odk_source(4), cut: door == 1 }) == "ok"
+    next
+}
+
+test "overlay turn: a title without a way out that is called back stays whole, whoever put it on the channel" {
+    for owned in [true, false] {
+        for door in 0..3u64 {
+            let show = oot_show(.Fade, 20, 0)
+            // A script, a cue or a shortcut takes only the channel.
+            if !owned { show.titles[0].on_air_channel = .None }
+            assert odk_quiet(mut show, 2, .Off { cut: false }) == "ok"
+            show = ott_back(oot_ticks(show, 5), door)
+            for _ in 0..25 {
+                assert show.titles[0].runtime.phase() == .Hold && oot_state(show) == .OnAir && show.switcher.overlays[1].active
+                show = oot_ticks(show, 1)
+            }
+            assert show.titles[0].on_air_channel == .Some(2) && show.switcher.overlays[1].opacity == 255
+            // A vMix animation still plays the whole way in.
+            let again = ok(show, .TitleAnimate { input: input4(), out: false }).show
+            assert again.titles[0].runtime.phase() == .In && again.titles[0].runtime.playback.phase_elapsed_ms == 0
+        }
+    }
+}
+
+test "overlay turn: a title without a way out that is put off on its way in goes back while the channel fades, and at once where it cuts" {
+    let show = oot_show(.Fade, 20, 0)
+    show.titles[0].runtime.take_air()
+    show = oot_ticks(show, 5)
+    let cut = show.clone()
+    assert odk_quiet(mut show, 2, .Off { cut: false }) == "ok"
+    for left in [160u64, 120, 80, 40, 0, 0, 0] {
+        show = oot_ticks(show, 1)
+        let played = show.titles[0].runtime.playback
+        assert played.animation_phase() == .In && played.phase_elapsed_ms == left && show.switcher.overlays[1].active
+    }
+    show = oot_ticks(show, 13)
+    assert !show.switcher.overlays[1].active && oot_state(show) == .OffAir
+    cut = ok(cut, .ConfigureOverlayTransition { channel: 2, transition: .Cut, duration_frames: 1 }).show
+    assert odk_quiet(mut cut, 2, .Off { cut: false }) == "ok" && !cut.switcher.overlays[1].active
+}
+
+test "overlay turn: plain credits that are called back while they fade roll on, and after the fade they begin again" {
+    let show = ok(rck_show(), .ConfigureOverlayTransition { channel: 1, transition: .Fade, duration_frames: 20 }).show
+    show = ok(show, .TitleTake { input: input4(), channel: 1 }).show
+    ttm_run(mut show, 31)
+    assert rck_px(show) == 60
+    let gone = show.clone()
+    assert odk_quiet(mut show, 1, .Off { cut: false }) == "ok"
+    ttm_run(mut show, 5)
+    assert odk_quiet(mut show, 1, .Take { source: odk_source(4), cut: false }) == "ok"
+    for n in 1..=30u64 {
+        ttm_run(mut show, 1)
+        assert rck_px(show) == 70 + n * 2 && show.titles[0].runtime.phase() == .Hold
+    }
+    assert odk_quiet(mut gone, 1, .Off { cut: false }) == "ok"
+    ttm_run(mut gone, 25)
+    assert odk_quiet(mut gone, 1, .Take { source: odk_source(4), cut: false }) == "ok"
+    rck_starts(mut gone)
+}

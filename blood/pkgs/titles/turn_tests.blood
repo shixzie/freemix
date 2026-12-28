@@ -110,3 +110,39 @@ test "title turn: called back, its credit rolls run on, also from a pause, and a
     fresh.advance_rolls(true, 1, rate)
     assert fresh.playback.parts.roll == .Some(RollTime { running: true })
 }
+
+test "title turn: turned twice near the end of a way in that is longer than the way out, it goes on from the pose it has" {
+    let r = ttt_title()?
+    let rate = freemix.types.FPS_25
+    r.take_air()
+    let seen: Vec<str> = [ttt_poses(r)]
+    for _ in 0..14 { r.advance_frames(1, rate); seen.push(ttt_poses(r)) }
+    r.off_air()
+    r.advance_frames(1, rate)
+    assert ttt_poses(r) == seen[13] && r.playback.phase_elapsed_ms > r.way_out_ms()
+    r.take_back()
+    assert r.state() == .In && !r.playback.turned && ttt_poses(r) == seen[13]
+    r.advance_frames(1, rate)
+    assert ttt_poses(r) == seen[14]
+}
+
+test "title turn: without a way out it goes back over its way in, and called back at rest it stays as it is seen" {
+    let p = TitlePlayback.new(400, 0)
+    let rate = freemix.types.FPS_25
+    p.take_air()
+    p.advance_frames(5, rate)
+    p.off_air()
+    assert p.state == .Out && p.turned && p.animation_phase() == .In && p.phase_elapsed_ms == 200
+    p.advance_frames(2, rate)
+    p.take_back(0)
+    assert p.state == .In && !p.turned && p.phase_elapsed_ms == 120
+    p.advance_frames(7, rate)
+    assert p.state == .OnAir
+    let time = p.scene_time_ms
+    p.off_air()
+    assert p.state == .OffAir && !p.is_playing()
+    p.take_back(0)
+    assert p.state == .OnAir && p.is_playing() && p.animation_phase() == .Hold && p.scene_time_ms == time
+    p.advance_frames(1, rate)
+    assert p.scene_time_ms == time + 40
+}

@@ -1348,7 +1348,9 @@ fn apply_command_body(
                     return .Err(reject_conflict("input", "title_not_on_air", "only a title on an overlay goes out"))
                 }
                 runtime.off_air()
-            } else if show.titles[index].on_air_channel.is_some() { runtime.take_back() } else { runtime.take_air() }
+            } else if runtime.playback.state == .Out && show.titles[index].on_air_channel.is_some() {
+                runtime.take_back()
+            } else { runtime.take_air() }
             show.titles[index].runtime = runtime
             events.push(EngineEvent.TitlePlaybackChanged { input, state: if out { "out" } else { "in" } })
             .Ok(.None)

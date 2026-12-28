@@ -47,12 +47,8 @@ pub fn TitleRuntime.take_air(mut r: TitleRuntime) {
     r.playback.take_air()
 }
 
-/// Takes a title back that is going off and is still seen, from the pose it has.
+/// Takes a title back whose channel is going off and still shows it. See `TitlePlayback.take_back`.
 pub fn TitleRuntime.take_back(mut r: TitleRuntime) {
-    if r.playback.state != .Out {
-        r.take_air()
-        return
-    }
     let longest = r.way_out_ms()
     r.playback.take_back(longest)
 }
