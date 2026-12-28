@@ -226,6 +226,25 @@ priv fn surface_visual_admin() -> freemix.ui.GuideText {
     freemix.ui.guide_text("Only an administrator can assign visual controls.", "Solo un administrador puede asignar controles visuales.")
 }
 
+/// The binding that a press on Bind makes, or why it makes none.
+priv fn surface_bind_row(s: SurfacePageState, data: SurfacePageData, p: SurfacePick, use: SurfaceUse, heard: Option<freemix.protocol.SurfaceDeskHeard>,
+    id: str, bar: bool) -> Result<freemix.protocol.SurfaceDeskRow, freemix.ui.GuideText> {
+    let row = freemix.protocol.SurfaceDeskRow { device: id.clone(), kind: use.kind.clone(), control: p.control.clone(), target: use.target.clone() }
+    // What the binding has beside its target stays.
+    if surface_page_row(s, SurfacePick { heard: false, kind: use.kind.clone(), control: p.control.clone() }, data) is .Some(old) {
+        if old.target == row.target { return .Err(freemix.ui.guide_text("It does that already.", "Ya hace eso.")) }
+        row = freemix.protocol.SurfaceDeskRow { target: use.target.clone(), ..old.clone() }
+        // A T-bar has neither.
+        if bar { row.touch = ""; row.motor = false }
+    } else if heard is .Some(h) {
+        row.touch = if use.kind == "fader" && !bar { h.touch.clone() } else { "" }
+        // A fader that feels a finger has a motor; without one it ignores what is sent.
+        row.motor = !row.touch.is_empty()
+        row.style = if use.kind is "encoder" | "wheel" { h.style.clone() } else { "" }
+    }
+    .Ok(row)
+}
+
 priv fn surface_page_plan(s: SurfacePageState, data: SurfacePageData, tag: i64) -> Result<freemix.protocol.SurfaceDeskAction, freemix.ui.GuideText> {
     let why = surface_page_blocked(s, data)
     if !why.en.is_empty() { return .Err(why) }
@@ -268,18 +287,9 @@ priv fn surface_page_plan(s: SurfacePageState, data: SurfacePageData, tag: i64) 
                 let access = surface_role_word("operator")
                 return .Err(freemix.ui.guide_text("Set access to ‘${access.en}’ first.", "Primero elige el acceso «${access.es}»."))
             }
-            let row = freemix.protocol.SurfaceDeskRow { device: id, kind: use.kind.clone(), control: p.control.clone(), target: use.target.clone() }
-            // What the binding has beside its target stays.
-            if surface_page_row(s, SurfacePick { heard: false, kind: use.kind.clone(), control: p.control.clone() }, data) is .Some(old) {
-                if old.target == row.target { return .Err(freemix.ui.guide_text("It does that already.", "Ya hace eso.")) }
-                row = freemix.protocol.SurfaceDeskRow { target: use.target.clone(), ..old.clone() }
-                // A T-bar has neither.
-                if bar { row.touch = ""; row.motor = false }
-            } else if heard is .Some(h) {
-                row.touch = if use.kind == "fader" && !bar { h.touch.clone() } else { "" }
-                // A fader that feels a finger has a motor; without one it ignores what is sent.
-                row.motor = !row.touch.is_empty()
-                row.style = if use.kind is "encoder" | "wheel" { h.style.clone() } else { "" }
+            let row = match surface_bind_row(s, data, p, use, heard, id, bar) {
+                .Ok(value) => value,
+                .Err(issue) => return .Err(issue),
             }
             if (try row.validate()).is_err() { return .Err(freemix.ui.guide_text("The typed target is not valid.", "El destino escrito no es válido.")) }
             let action = freemix.protocol.SurfaceDeskAction.Bind { version, row }
