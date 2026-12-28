@@ -123,6 +123,9 @@ pub struct RelayNode {
     priv trip_us: u64 = 0
     priv returned: Vec<RelayHeard> = []
     priv next_return: u64 = 0
+    /// What the studio knows of the speaker's shortages, and when it may hear more.
+    priv short_told: u64 = 0
+    priv short_ns: u64 = 0
     priv heard: u64 = 0
     priv unheard: u64 = 0
 }
@@ -164,6 +167,19 @@ pub fn RelayNode.take_events(mut n: RelayNode) -> Vec<RelayNodeEvent> { std.mem.
 
 /// Sound for the speaker since the last call, oldest first.
 pub fn RelayNode.take_heard(mut n: RelayNode) -> Vec<RelayHeard> { std.mem.take(mut n.returned) }
+
+/// How often the speaker found too little sound since the node began. Call it
+/// every turn: the studio is told of a change, at most once a second.
+pub fn RelayNode.speaker_short(mut n: RelayNode, count: u64, now_ns: u64) {
+    if !n.config.speaker || n.phase != .Live || count == n.short_told || now_ns < n.short_ns { return }
+    // Never at the cost of the messages that the link lives by.
+    let waiting: u64 = 0
+    if n.lane is .Some(l) { for r in l.waiting { if r.header.kind == .Control { waiting += 1 } } }
+    if waiting * 2 >= RELAY_CONTROLS { return }
+    if (try relay_say_studio(mut n, .SpeakerShort { count })).is_err() { return }
+    n.short_told = count
+    n.short_ns = now_ns.saturating_add(1_000_000_000)
+}
 
 pub fn RelayNode.permission(n: RelayNode, kind: PermissionKind) -> PermissionStatus { n.broker.permission(kind) }
 
@@ -472,6 +488,8 @@ priv fn relay_node_control(mut n: RelayNode, body: [u8], now_ns: u64) fails { Re
             n.trip_us = 0
             n.events.push(RelayNodeEvent.Connected { session, engine: engine.clone() })
             n.next_return = 0
+            n.short_told = 0
+            n.short_ns = 0
             if n.config.speaker {
                 if n.lane.take() is .Some(lane) {
                     lane.inbox.limits.push(RelayLimit { stream: RELAY_RETURN_STREAM, picture: 0, channels: RELAY_RETURN_CHANNELS })

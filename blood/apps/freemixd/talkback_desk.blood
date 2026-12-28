@@ -43,6 +43,10 @@ priv struct TalkHold {
     spare: u64 = TALK_SPARE_FRAMES
     spare_ms: u64 = 0
     waiting: Vec<f32> = []
+    /// The longest block of this lease, in frames.
+    post: u64 = 0
+    /// The client left a gap before what waits: it was muted or lost sound.
+    paused: bool = false
 }
 
 /// The guest whose voice an input carries. It outlives a lost connection of
@@ -165,7 +169,8 @@ priv fn talk_lobby_set(guest: u64, on: bool) -> bool needs { freemix.guest.Guest
 priv fn talk_clear_mic(mut d: TalkDesk, mut t: Talkback) {
     d.hold.waiting.clear()
     if t.seat.take() is .Some(seat) {
-        match (try output_side(t.config)) { .Ok(mic) => seat.mic = move mic, .Err(_) => {} }
+        match (try output_side(talk_mic_config(t.config, seat.post))) { .Ok(mic) => seat.mic = move mic, .Err(_) => {} }
+        seat.missed = 0
         t.seat = .Some(move seat)
     }
 }
@@ -239,20 +244,6 @@ priv fn talk_desk_tick(mut d: TalkDesk, mut t: Talkback, roster: [freemix.protoc
     for person in people { if person.1 && !d.hold.talk.contains(person.0) { let _ = talk_lobby_set(person.0.guest, false) } }
 
     talk_feed_mic(mut d, mut t)
-}
-
-/// Moves on what the mixer's queue has room for; the rest waits here.
-priv fn talk_feed_mic(mut d: TalkDesk, mut t: Talkback) {
-    if talk_idle(d.hold) {
-        d.hold.waiting.clear()
-        return
-    }
-    let fill: u64 = match t.seat { .Some(seat) => seat.mic.fill_frames(), .None => return }
-    let room = std.num.min<u64>(t.config.max_fill_frames.saturating_sub(fill), TALK_MOST)
-    let n = std.num.min<u64>(room, d.hold.waiting.len())
-    if n == 0 { return }
-    let _ = push_talk(mut t, d.hold.session, d.hold.waiting[0..n])
-    d.hold.waiting.drop_front(n)
 }
 
 // ---- Requests ------------------------------------------------------------
@@ -362,7 +353,9 @@ priv fn talk_take_mic(mut d: TalkDesk, key: u64, sound: freemix.protocol.TalkSou
     if frames > d.hold.spare { return .Some(.TooMuch) }
     d.hold.spare -= frames
     if sound.first_frame < d.hold.next_frame { return .Some(.Repeated) }
+    if sound.first_frame != d.hold.next_frame { d.hold.paused = true }
     d.hold.next_frame = sound.first_frame + frames
+    d.hold.post = std.num.max<u64>(d.hold.post, frames)
 
     // The most punctual block sets the measure. It fades by a thousandth, so
     // a microphone whose clock is a little slow never counts as late.
@@ -430,6 +423,7 @@ priv fn talk_desk_status(d: TalkDesk, t: Talkback, caller: freemix.ingress.Calle
                     talk_gain_millidb: line.levels.talk_gain_millidb, dim: line.levels.dim },
                 fault: .None, delay_ms: .None, delay: .Unknown, echo: .Unknown,
             }
+            if talk_path(t, line.guest.value, line.generation) is .Some(i) { out.voice_underruns = .Some(t.paths[i].short) }
             for row in health {
                 if row.guest != line.guest.value { continue }
                 out.fault = match row.fault { .Some("missing") => .Some(.Missing), .Some("capacity") => .Some(.Capacity), _ => .None }
@@ -455,6 +449,7 @@ priv fn talk_desk_status(d: TalkDesk, t: Talkback, caller: freemix.ingress.Calle
     freemix.protocol.TalkDeskStatus {
         run: d.run, held: d.hold.held, lease, expires_in_ms: if yours { d.hold.until_ms.saturating_sub(now_ms) } else { 0 }, key: d.key, lines, inputs,
         channels: if yours { d.hold.channels.clone() } else { [] }, mic_frames: if yours { .Some(talk_mic_frames(d, t)) } else { .None },
+        mic_underruns: if yours && t.seat is .Some(seat) { .Some(seat.short) } else { .None },
     }
 }
 

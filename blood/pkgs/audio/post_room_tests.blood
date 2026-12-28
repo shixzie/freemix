@@ -1,0 +1,80 @@
+namespace freemix.audio
+
+// Posts of 40 and 60 ms in a queue sized for them, in simulated time. `coast`
+// and `post_hour` are those of `drift_tests`.
+
+/// The show rates with the target and the most ms that posts of 1920 and of
+/// 2880 frames wait longer than posts of 960 do.
+priv struct PostRow { show: (u64, u64), short: (u64, u64), long: (u64, u64) }
+
+priv fn post_rows() -> Vec<PostRow> {
+    [
+        PostRow { show: (800, 1), short: (1_890, 3), long: (2_370, 13) },
+        PostRow { show: (4_004, 5), short: (1_813, 2), long: (2_296, 13) },
+        PostRow { show: (960, 1), short: (2_460, 12), long: (2_940, 22) },
+        PostRow { show: (1_600, 1), short: (2_820, 6), long: (3_300, 16) },
+        PostRow { show: (8_008, 5), short: (2_665, 4), long: (3_151, 14) },
+        PostRow { show: (1_920, 1), short: (3_960, 23), long: (3_960, 23) },
+        PostRow { show: (2_000, 1), short: (3_120, 4), long: (3_605, 15) },
+    ]
+}
+
+/// The most frames that a tick of this show pulls.
+priv fn post_pull(show: (u64, u64)) -> u64 { (show.0 + show.1 - 1) / show.1 }
+
+/// An hour of posts of `post` frames from the first one on. The ms held above
+/// what posts of 960 frames have, rounded up, come with it.
+priv fn sized_hour(post: u64, show: (u64, u64), place: u64, ppm: i64) -> (PostHour, u64) fails { AudioMixError } {
+    let pull = post_pull(show)
+    let target = post_target_frames(post, pull)
+    let d = drift_setup("posts with their own room", 48_000, (post, 1), show, (target, target + 4_096), false, (0.0, 0, 0))
+    let s = SourceSyncState.new(d.config, 1)?
+    // The silence that goes before the first post.
+    coast_push(mut s, post_start_frames(post, pull) - post)
+    let hour = post_hour(mut s, d, place, ppm)
+    let extra = target + hour.held - pull - 960
+    (move hour, (extra + 47) / 48)
+}
+
+test "post room: the target for posts of 40 and 60 ms at every show rate" {
+    for row in post_rows() {
+        let pull = post_pull(row.show)
+        assert post_target_frames(1_920, pull) == row.short.0 && post_target_frames(2_880, pull) == row.long.0
+        for post in [1_920u64, 2_880] {
+            // A pull and a whole post: the next may take that long.
+            assert post_start_frames(post, pull) >= pull + post + 2 && post_start_frames(post, pull) >= post_target_frames(post, pull)
+        }
+    }
+}
+
+test "post room: posts of 40 ms never fall short with clocks up to 100 ppm apart, and wait as the table says" {
+    for row in post_rows() {
+        for ppm in [-100i64, 0, 100] {
+            let (hour, wait) = sized_hour(1_920, row.show, 480, ppm)?
+            assert hour.first.0 == 0 && hour.first.1 == 0 && hour.second.0 == 0 && hour.second.1 == 0
+            assert wait <= row.short.1
+        }
+    }
+}
+
+test "post room: posts of 60 ms never fall short with clocks up to 100 ppm apart, and wait as the table says" {
+    for row in post_rows() {
+        for ppm in [-100i64, 0, 100] {
+            let (hour, wait) = sized_hour(2_880, row.show, 720, ppm)?
+            assert hour.first.0 == 0 && hour.first.1 == 0 && hour.second.0 == 0 && hour.second.1 == 0
+            assert wait <= row.long.1
+        }
+    }
+}
+
+test "post room: with a microphone 500 ppm slow long posts fall short only at the start, and 25 ms is the most" {
+    for row in post_rows() {
+        for post in [1_920u64, 2_880] {
+            for place in [0u64, 480] {
+                let (hour, wait) = sized_hour(post, row.show, place, -500)?
+                assert hour.first.0 <= 8 && hour.first.1 <= 160 && wait <= 25
+                assert hour.second.0 == 0 && hour.second.1 == 0
+            }
+        }
+    }
+}

@@ -13,7 +13,7 @@ namespace freemix.capture_node
 // a stream the studio opened, and only at a length its format can have, so
 // every length is checked before memory is reserved for it.
 
-pub const RELAY_PROTOCOL: u32 = 3
+pub const RELAY_PROTOCOL: u32 = 4
 pub const RELAY_HEADER_BYTES: u64 = 40
 pub const RELAY_CONTROL_BYTES: u64 = 65_536
 /// One 3840x2160 BGRA picture.
@@ -147,6 +147,8 @@ priv enum RelayToStudio {
     Pong { id: u64, node_ns: u64 }
     /// Only from a node that was started with a speaker, after the welcome.
     Speaker { on: bool }
+    /// How often this speaker found too little sound since the node began.
+    SpeakerShort { count: u64 }
 }
 
 @derive(std.Json)

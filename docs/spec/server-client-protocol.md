@@ -5459,6 +5459,15 @@ implementation). Each part adds its sentence here when it lands.
   `keyboard_disabled` and `mouse_disabled` (both default false). A blocked
   gesture returns `ControlsDisabled`. The restrictions survive a reload of
   this input and end with its launch grant.
+- Talkback posts of 40 and 60 ms get a queue of their own size, from the
+  longest post of the lease; posts of 20 ms keep theirs. `TalkDeskStatus` may
+  carry `mic_underruns`: ticks of the show in this lease that found too little
+  microphone sound, told only to the session that has the lease. The count
+  waits until the sound goes on where it stopped, so a pause of the client is
+  none. A `TalkLine` may carry `voice_underruns`: the same for that guest's
+  voice on this connection, while the microphone is on. A row of the relay's
+  `returns` in the media status has `underruns`: how often the loudspeaker of
+  that capture node found too little sound since the node began.
 - Optional HAP or DXV station rows name the codec, full canvas and rational
   show rate in `subject`. Rehearse a plain Program or Preview scene with
   distinct full-size readers and translucent upper layers. `texture.layers`

@@ -130,6 +130,7 @@ priv struct RelayPeer {
     /// It sent something that is not a picture.
     broken: bool = false
     speaker: bool = false
+    speaker_short: u64 = 0
     returns: u64 = 0
 }
 
@@ -522,6 +523,7 @@ priv fn relay_desk_control(mut d: RelayDesk, conn: u64, body: [u8], now_ns: u64)
         .Opened { stream, sound, coding } => relay_opened(mut d, conn, stream, sound, coding)?,
         .Closed { stream, reason } => relay_closed(mut d, conn, stream, reason, now_ns)?,
         .Speaker { on } => d.peers[p].speaker = on,
+        .SpeakerShort { count } => d.peers[p].speaker_short = count,
         .Pong { id, node_ns } => relay_pong(mut d, conn, id, node_ns, now_ns)?,
     }
 }
@@ -532,6 +534,12 @@ priv fn relay_desk_control(mut d: RelayDesk, conn: u64, body: [u8], now_ns: u64)
 pub fn RelayDesk.has_speaker(d: RelayDesk, node_id: str) -> bool {
     for p in d.peers { if p.speaker && p.member is .Some(m) { if m.grant.node_id == node_id { return true } } }
     false
+}
+
+/// How often the speaker of this node found too little sound, as it says.
+pub fn RelayDesk.speaker_short(d: RelayDesk, node_id: str) -> u64 {
+    for p in d.peers { if p.member is .Some(m) { if m.grant.node_id == node_id { return p.speaker_short } } }
+    0
 }
 
 /// Stereo at 48 kHz for the speaker of one node. It goes out with the next

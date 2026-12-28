@@ -1,0 +1,26 @@
+namespace freemix.capture_node
+
+test "relay return: the studio learns how often a node's speaker found too little, once a second at most" {
+    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
+        let d = relay_test_desk()?
+        let config = relay_test_config("desk", RELAY_TEST_TOKEN)
+        config.speaker = true
+        let n = RelayNode.new(config, [relay_test_offer(1, .Screen, "screen:1")])?
+        n.start()
+        // Before the link is up nothing is said.
+        n.speaker_short(1, RELAY_TEST_AHEAD)
+        let now = relay_test_run(mut n, mut d, 0, 20)
+        assert d.has_speaker("desk") && d.speaker_short("desk") == 0 && d.speaker_short("other") == 0
+        n.speaker_short(2, now * 1_000_000 + RELAY_TEST_AHEAD)
+        now = relay_test_run(mut n, mut d, now, 2)
+        assert d.speaker_short("desk") == 2
+        // More within the second waits for the end of it.
+        n.speaker_short(5, now * 1_000_000 + RELAY_TEST_AHEAD)
+        now = relay_test_run(mut n, mut d, now, 2)
+        assert d.speaker_short("desk") == 2
+        now = relay_test_run(mut n, mut d, now, 100)
+        n.speaker_short(5, now * 1_000_000 + RELAY_TEST_AHEAD)
+        now = relay_test_run(mut n, mut d, now, 2)
+        assert d.speaker_short("desk") == 5 && n.status().phase == .Live && n.status().connections == 1
+    } }
+}

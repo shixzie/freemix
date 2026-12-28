@@ -365,8 +365,9 @@ test "source sync drift: a clock that keeps the show's time never waits longer, 
     }
 }
 
-/// The talk queue of the daemon, for posts of `post` frames and a show whose
-/// blocks are `show.0 / show.1` long.
+/// A queue sized for one block of a show and posts of 960 frames, fed with
+/// posts of `post`. The show's blocks are `show.0 / show.1` long. The daemon's
+/// talk queue has a size of its own for longer posts, see `post_room_tests`.
 priv fn talk_setup(post: u64, show: (u64, u64)) -> DriftSetup {
     let target = (show.0 + show.1 - 1) / show.1 + 960
     drift_setup("talk posts", 48_000, (post, 1), show, (target, target + 4_096), true, (0.0, 0, 0))
@@ -420,9 +421,8 @@ test "source sync drift: long posts at 60 dry the queue out a few times and neve
     }
 }
 
-/// The contract of the talk path: at each show rate the ms held for posts of
+/// What the queue learns by itself: at each show rate the ms held for posts of
 /// 2880 frames, with clocks up to 500 ppm apart and with equal ones.
-/// CERTIFICATION.md 5.3 has the table.
 priv fn post_bounds() -> Vec<((u64, u64), u64, u64)> {
     [
         ((800u64, 1u64), 17u64, 17u64), ((4_004, 5), 17, 17), ((960, 1), 23, 11), ((1_600, 1), 20, 17),
