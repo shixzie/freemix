@@ -775,7 +775,7 @@ class Peers(unittest.TestCase):
             self.assertIn("is not the file we know", said.stdout)
 
 
-class Outside(unittest.TestCase):
+class OutsideChanges(unittest.TestCase):
     """What a script changes outside its work folder is known, and goes back."""
 
     def judge(self, body, marks="-", head="", **files):
