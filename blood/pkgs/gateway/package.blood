@@ -3,6 +3,8 @@ Package {
     deps: [
         Dep { name: "freemix.api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "freemix.catalog" }
+        // Only for the thresholds of a guest's echo.
+        Dep { name: "freemix.guest" }
         Dep { name: "freemix.ingress" }
         Dep { name: "freemix.protocol" }
         Dep { name: "freemix.server" }

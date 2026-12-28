@@ -1,0 +1,44 @@
+namespace freemixd_main
+
+// The echo figure of a guest's browser, from the page's scripts to the lobby
+// and back to those who watch it. `gb_*` and `gp_act` come from the tests
+// beside this file.
+
+priv fn gec_report(echo: Option<u32>) -> freemix.protocol.GuestDeviceReport {
+    freemix.protocol.GuestDeviceReport { camera: .Ready, microphone: .Ready, speaker: .Ready, audio_on: true, video_on: true, round_trip_ms: .Some(40), echo_loss_db10: echo }
+}
+
+test "guest echo: both scripts send what is left after the canceller, and only once it has heard an echo" {
+    // The room's share is at -30 until then, and either figure can be missing or endless.
+    let rule = "if(s.type==='media-source'&&s.kind==='audio'){\n        const left=s.echoReturnLoss+s.echoReturnLossEnhancement;\n        if(s.echoReturnLoss>-30&&left>=0&&Number.isFinite(left))out.echo_loss_db10="
+    for script in [GUEST_SCRIPT, GUEST_MEDIA_SCRIPT] {
+        assert script.split(rule).len() == 2 && script.split("echoReturnLoss").len() == 5
+    }
+    assert GUEST_SCRIPT.contains("out.echo_loss_db10=Math.min(2000,Math.round(left*10));") && GUEST_MEDIA_SCRIPT.contains("out.echo_loss_db10=left*10;")
+    // What the media script says reaches the report rounded and within the lobby's limit.
+    assert GUEST_SCRIPT.contains("['echo_loss_db10',2000]") && GUEST_SCRIPT.contains("if(Number.isFinite(got[key]))out[key]=Math.min(top,Math.max(0,Math.round(got[key])));")
+    let shape = "{\"Report\":{\"report\":{\"camera\":\"Ready\",\"microphone\":\"Ready\",\"speaker\":\"Ready\",\"audio_on\":true,\"video_on\":true,\"echo_loss_db10\":"
+    assert gp_act("${shape}364}}}") && gp_act("${shape}0}}}") && gp_act("${shape}2000}}}")
+    assert !gp_act("${shape}2001}}}") && !gp_act("${shape}-1}}}") && !gp_act("${shape}36.4}}}")
+}
+
+test "guest echo: the bridge keeps every tenth, and a missing figure stays missing" {
+    assert wire_guest_report(guest_report(gec_report(.None))).echo_loss_db10.is_none()
+    for tenths in 0..2_001u32 {
+        assert wire_guest_report(guest_report(gec_report(.Some(tenths)))).echo_loss_db10 == .Some(tenths)
+    }
+}
+
+test "guest echo: a guest with a strong echo is admitted and the desk sees the figure" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { freemix.guest.GuestLobby.Live } { provide { LobbyGuests } {
+        let .Opened { lobby } = GuestDesk.manage(.Admin, .Open) else { assert false; return }
+        let .Invited { secret } = GuestDesk.manage(.Admin, .Run { lobby, command: .Invite { label: "Ana", slot: .Some(4), lifetime_ms: 60_000, pin: false } })
+            else { assert false; return }
+        let seat = GuestDesk.claim(freemix.protocol.GuestClaimRequest { code: secret.code.clone(), pin: .None, name: "Ana", key: GB_KEY })?
+        let epoch = GuestDesk.link(seat.token)?.epoch
+        assert GuestDesk.act(seat.token, .{ epoch, act: .Report { report: gec_report(.Some(31)) } })? == .Done
+        assert GuestDesk.manage(.Operator, .Run { lobby, command: .Admit { guest: seat.guest, grant: freemix.protocol.GuestGrantSet { audio: true } } }) == .Done
+        let person = gb_status()?.people[0].clone()
+        assert person.slot == .Some(4) && person.report == .Some(gec_report(.Some(31)))
+    } } }
+}

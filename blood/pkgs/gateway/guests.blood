@@ -187,6 +187,19 @@ priv fn guest_device(es: bool, name: str, device: freemix.protocol.GuestDevice) 
     "<li>${name}: ${state}</li>"
 }
 
+/// How much of the guest's return is gone from their microphone, and what that means.
+priv fn guest_echo(es: bool, tenths: u32) -> str {
+    let means = match freemix.guest.echo_severity_db10(.Some(tenths)) {
+        .Healthy | .Unknown => tr(es, "little echo", "poco eco"),
+        .Degraded => tr(es, "some echo", "algo de eco"),
+        .Unhealthy => tr(es, "strong echo, headphones would help", "mucho eco, ayudarían unos auriculares"),
+    }
+    let out = "<li><details><summary data-guide='desk.guest-echo'>${tr(es, "Echo", "Eco")}: ${means} (<bdi>${tenths / 10}.${tenths % 10} dB</bdi>)</summary><p>"
+    out.push(tr(es, "The more dB, the less comes back of what this guest hears. The guest's browser measures it.", "Cuantos más dB, menos vuelve de lo que oye este invitado. Lo mide el navegador del invitado."))
+    out.push("</p></details></li>")
+    out
+}
+
 /// What the server measured, then what the guest's browser reports.
 priv fn guest_health(es: bool, p: freemix.protocol.GuestPerson) -> str {
     let out = "<ul class='health'><li>${if p.connected { tr(es, "Connected", "Conectado") } else { tr(es, "Not connected", "Sin conexión") }}</li>"
@@ -199,6 +212,7 @@ priv fn guest_health(es: bool, p: freemix.protocol.GuestPerson) -> str {
         if !r.audio_on { out.push("<li>${tr(es, "The guest muted the microphone", "El invitado silenció su micrófono")}</li>") }
         if !r.video_on { out.push("<li>${tr(es, "The guest switched the camera off", "El invitado apagó su cámara")}</li>") }
         if r.loss_permille is .Some(n) { out.push("<li>${tr(es, "Lost packets", "Paquetes perdidos")}: <bdi>${n / 10}.${n % 10} %</bdi></li>") }
+        if r.echo_loss_db10 is .Some(n) { out.push(guest_echo(es, n)) }
         if r.jitter_ms is .Some(n) { out.push("<li>${tr(es, "Jitter", "Fluctuación")}: <bdi>${n} ms</bdi></li>") }
         if r.send_kbps is .Some(n) { out.push("<li>${tr(es, "Sends", "Envía")}: <bdi>${n} kbit/s</bdi></li>") }
         if r.receive_kbps is .Some(n) { out.push("<li>${tr(es, "Receives", "Recibe")}: <bdi>${n} kbit/s</bdi></li>") }
@@ -299,6 +313,7 @@ priv fn guide_guest_texts(mut o: Vec<freemix.catalog.PageGuide>) {
     web_guide(mut o, "desk.guest-names", "Shows or hides the field for another name.", "Muestra u oculta el campo para otro nombre.")
     web_guide(mut o, "desk.guest-name", "The name everybody sees, also the guest.", "El nombre que ven todos, también el invitado.")
     web_guide(mut o, "desk.guest-rename", "Gives this guest the typed name.", "Da a este invitado el nombre escrito.")
+    web_guide(mut o, "desk.guest-echo", "Shows or hides what the echo figure means. It is a warning and keeps nobody out.", "Muestra u oculta qué significa el valor del eco. Es un aviso y no impide admitir a nadie.")
     web_guide(mut o, "desk.guest-removal", "Shows or hides the button that removes this guest.", "Muestra u oculta el botón que quita a este invitado.")
     web_guide(mut o, "desk.guest-remove", "Ends this guest's connection. They need a new link to come back.", "Termina la conexión de este invitado. Necesita otro enlace para volver.")
 }
