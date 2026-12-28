@@ -259,6 +259,73 @@ test "timed images: a finished sequence clears, and an edit keeps the slide on a
     }
 }
 
+/// Saves another list for the first row and hands its reel over, as `refresh_roster` does.
+priv fn relist_timed(mut timed: TimedImages, mut show: freemix.engine.ShowState, mut p: freemix.model.Project, names: Vec<str>, hold: u64, fade: u64)
+    -> bool {
+    let old = input_ticket(show.inputs[0])
+    show.inputs[0].generation += 1
+    p.inputs[0].kind = timed_list(names, hold, fade)
+    keep_edited_reel(mut timed, show, p, old) == .Some(input_ticket(show.inputs[0]))
+}
+
+priv fn timed_list(names: Vec<str>, hold: u64, fade: u64) -> freemix.model.InputKind {
+    .Slideshow { config: freemix.model.SlideshowConfig {
+        source: .List { items: names.map { name => freemix.model.SlideshowItem { asset_uri: "asset://pics/${name}.png" } } }
+        slide_frames: hold.to_u32(), transition_frames: fade.to_u32(), transition: if fade == 0 { .Cut } else { .Fade } } }
+}
+
+test "timed images: a list edited on air keeps its slide and the slide's time, and its place when the file is gone" {
+    provide { std.sys.MemFs, TimedImageQueue.Live } {
+        for (name, red) in [("a", 10u8), ("b", 20u8), ("c", 30u8), ("d", 40u8), ("e", 50u8), ("f", 60u8)] { put_timed("${name}.png", red, 0)? }
+        let p = timed_project([timed_list(["a", "b", "c", "d", "e"], 4, 0)])?
+        let show = freemix.engine.from_project(p)?
+        let timed = mount_timed(show, p, 1)?
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let order: Vec<u64> = []
+        let id = p.inputs[0].id.value
+        for _ in 0..14 { settle_timed(mut timed, mut order)?; timed_turn(mut timed, mut show, mut frames) }
+        assert timed_red(frames, id) == .Some(40)
+        // D has had two of its four pictures. The new list has it at another place.
+        assert relist_timed(mut timed, mut show, mut p, ["d", "b", "e"], 4, 0)
+        for red in [40u8, 40u8, 20u8, 20u8, 20u8, 20u8, 50u8] {
+            settle_timed(mut timed, mut order)?
+            timed_turn(mut timed, mut show, mut frames)
+            assert timed_red(frames, id) == .Some(red)
+        }
+        // E is gone: its place is the third, or the last there is.
+        assert relist_timed(mut timed, mut show, mut p, ["a", "b", "f", "c"], 4, 0)
+        settle_timed(mut timed, mut order)?
+        timed_turn(mut timed, mut show, mut frames)
+        assert timed_red(frames, id) == .Some(60)
+        assert relist_timed(mut timed, mut show, mut p, ["a", "b"], 4, 0)
+        settle_timed(mut timed, mut order)?
+        timed_turn(mut timed, mut show, mut frames)
+        assert timed_red(frames, id) == .Some(20)
+    }
+}
+
+test "timed images: an edit keeps the second showing of a picture and the page a transition goes to" {
+    provide { std.sys.MemFs, TimedImageQueue.Live } {
+        for (name, red) in [("a", 10u8), ("b", 20u8), ("c", 30u8), ("d", 40u8)] { put_timed("${name}.png", red, 0)? }
+        let p = timed_project([timed_list(["a", "b", "a", "c"], 4, 2)])?
+        let show = freemix.engine.from_project(p)?
+        let timed = mount_timed(show, p, 1)?
+        let input = p.inputs[0].id
+        assert turn_page(mut timed, input, .Goto(2)).is_some()
+        assert relist_timed(mut timed, mut show, mut p, ["a", "b", "a", "c"], 8, 2)
+        assert page_position(timed, input) == .Some(PagePosition { page: 2, count: 4 })
+        // On the way from the second a to c: c has moved, then every file is another one.
+        assert timed.inputs[0].reel.next_slide() && page_position(timed, input) == .Some(PagePosition { page: 3, count: 4 })
+        assert relist_timed(mut timed, mut show, mut p, ["c", "b", "a"], 8, 2)
+        assert page_position(timed, input) == .Some(PagePosition { page: 0, count: 3 })
+        // The first step ends that transition with a cut, the second starts one to b.
+        assert timed.inputs[0].reel.next_slide() && timed.inputs[0].reel.next_slide()
+        assert page_position(timed, input) == .Some(PagePosition { page: 1, count: 3 })
+        assert relist_timed(mut timed, mut show, mut p, ["d", "d", "d"], 8, 2)
+        assert page_position(timed, input) == .Some(PagePosition { page: 1, count: 3 })
+    }
+}
+
 test "timed images: caches share one budget and an input that cannot fit is refused" {
     provide { std.sys.MemFs, TimedImageQueue.Live } {
         for i in 0..9u64 { put_timed("f_${i}.png", i.to_u8(), 0)? }
