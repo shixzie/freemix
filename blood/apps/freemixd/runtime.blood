@@ -734,7 +734,9 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
             observe_clock_sources(media, mut core)
             failures += media.with { mut live => follow_decks(mut live, mut core, now_ms) }
             failures += media.with { mut live => follow_luts(mut live, freemix.engine.authority_show_view(core.engine)) }
+            keep_promised_pads(core, media)
             let delivered = update_media(media, freemix.engine.authority_show_view(core.engine), core.project_template, now_ms, core.revision(), core.beat_movie())
+            settle_recalled(mut core, media)
             observe_timecode(media, mut core)
             media.with { live => observe_trigger_people(mut core, live) }
             failures += commit_media_steps(mut core, media, delivered.view_of())
