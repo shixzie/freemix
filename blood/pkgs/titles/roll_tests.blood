@@ -222,3 +222,41 @@ test "credit roll: a crawl is written to a file as it always was" {
     let once = TickerSpec { direction: .UpOnce, ..spec }
     assert std.json.decode<TickerSpec>(std.json.encode(once))? == once
 }
+
+// Costs of a full field in full HD: `blood bench -k credit_roll pkgs/titles`.
+// "Fresh" does in every frame what every frame of a ticker did before its text
+// was kept; "kept" is how a title on air is drawn.
+
+/// 4,088 characters in 146 lines of 28 with the newline, in letters of 48 pixels.
+priv fn bench_credits(family: str, direction: TickerDirection) -> TitleScene fails { InstantiateError } {
+    let template = TitleTemplate.new(TemplateId.new(32), "Credits", 1920, 1080, COLOR_TRANSPARENT)
+    let field = FieldId.new(1)
+    let text = repeated("AAAA AAAA AAAA AAAA AA AAAA\n", 146)
+    template.fields.push(FieldDefinition.new(field, "Credits", FieldValue.Text(text)))
+    let spec = TickerSpec { field, direction, pixels_per_second: 120, gap_px: 80, starts_at_ms: 0 }
+    template.elements.push(Element.new_ticker(ElementId.new(1), "Credits", Bounds.new(0, 0, 1920, 1080), spec, TextStyle.new(family, 48, COLOR_WHITE)))
+    template.instantiate(TitleId.new(1))?
+}
+
+/// Pictures one sixtieth of a second apart, from where the box is full.
+priv fn bench_roll(mut b: std.perf.Bencher, family: str, direction: TickerDirection, keep: bool) -> u64 {
+    let assets = snapshot_faces() catch { _ => TitleAssets.empty() }
+    let .Ok(scene) = (try bench_credits(family, direction)) else { return 0 }
+    let kept = DrawingCache.new()
+    let time_ms: u64 = 10_000
+    let ink: u64 = 0
+    while b.step() {
+        if !keep { kept = DrawingCache.new() }
+        time_ms += 17
+        if (try render_scene_cached(scene, assets, RenderOptions.hold(time_ms), mut kept)) is .Ok(frame) { ink += frame.video.data[4 * 1920 * 540 + 203].to_u64() }
+    }
+    ink
+}
+
+pub fn bench_credit_roll_fresh(mut b: std.perf.Bencher) -> u64 { bench_roll(mut b, "Main", .UpOnce, false) }
+pub fn bench_credit_roll_kept(mut b: std.perf.Bencher) -> u64 { bench_roll(mut b, "Main", .UpOnce, true) }
+pub fn bench_credit_roll_builtin_fresh(mut b: std.perf.Bencher) -> u64 { bench_roll(mut b, "Sans", .UpOnce, false) }
+pub fn bench_credit_roll_builtin_kept(mut b: std.perf.Bencher) -> u64 { bench_roll(mut b, "Sans", .UpOnce, true) }
+/// The crawl of today, whose text is kept from now on too.
+pub fn bench_credit_roll_crawl_fresh(mut b: std.perf.Bencher) -> u64 { bench_roll(mut b, "Main", .Left, false) }
+pub fn bench_credit_roll_crawl_kept(mut b: std.perf.Bencher) -> u64 { bench_roll(mut b, "Main", .Left, true) }
