@@ -322,7 +322,7 @@ long (`surface.dropped_presses`, `surface.dropped_pulls`).
 A T-bar that is held but forgotten raises the warning "T-bar left: finish
 or cancel it" (`tbar_left`). It comes when nobody has moved the T-bar for
 30 seconds and whoever moved it last is gone: Studio closed or lost its
-network, the page was closed, the fader was unplugged, the vMix client hung
+network, the page was closed or hidden, the fader was unplugged, the vMix client hung
 up. The daemon's log names the mix, the place and what kind of sender it
 was, and the web control room shows the same. It stands until somebody
 moves, finishes or cancels the T-bar. An OSC fader sends nothing while it

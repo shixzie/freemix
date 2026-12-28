@@ -5670,7 +5670,7 @@ implementation). Each part adds its sentence here when it lands.
   that nobody has moved for 30 seconds while whoever moved them last was not
   heard either. A session is heard when it answers a heartbeat, a vMix client
   while its TCP connection is open or when it asks over HTTP, the web control
-  room while its page is open, and a control surface while a MIDI device with a
+  room while its page is open and visible, and a control surface while a MIDI device with a
   T-bar is plugged in. OSC clients, commands sent once and automations count only
   when they move the T-bar. Any movement, taking or cancelling resolves it; that
   the sender comes back does not. The value never names the mix. The daemon's log

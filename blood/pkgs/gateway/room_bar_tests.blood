@@ -175,7 +175,7 @@ priv fn rb_heard(said: std.sync.Shared<std.sync.Mutex<RbSaid>>) -> Vec<freemix.i
     said.with_mutex { mut s => std.mem.replace(mut s.heard, []) }
 }
 
-test "web room: while a T-bar is held each open page is there for itself, also when it is told what another page was" {
+test "web room: while a T-bar is held each page that asks is there for itself, also when it is told what another page was" {
     let said = std.sync.Shared.new_mutex<RbSaid>(RbSaid {})
     defer std.sync.Shared.release_mutex(move said)
     // Two phones, each with an access token of its own and the same role.

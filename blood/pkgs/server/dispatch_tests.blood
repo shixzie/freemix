@@ -779,7 +779,9 @@ test "service names the sessions that answer their heartbeats, once a second and
         let second = handshake_service_session("viewer-token", .Viewer, 1)?
         let _ = SessionServer.tick(10)
         let all = here_heard(said)
-        assert all.len() == 2 && all[0].session_id == first && all[1].session_id == second
+        // Each for itself and for the keys of its console.
+        assert all.len() == 4 && all[0].session_id == first && all[1] == freemix.ingress.CallerContext { via: .Some(.Vmix), ..all[0] }
+        assert all[2].session_id == second && all[2].via.is_none() && all[3].session_id == second && all[3].via == .Some(.Vmix)
         assert SessionServer.submit_client_line(first, test_command_line("one"), 20).outcome is .Handled
         let sender = said.with_mutex { s => s.sent[0] }
         assert freemix.ingress.CallerContext.same(all[0], sender)
@@ -792,7 +794,7 @@ test "service names the sessions that answer their heartbeats, once a second and
         let _ = SessionServer.submit_client_line(first, test_heartbeat_ack_line(1), 1_020)
         let _ = SessionServer.tick(2_010)
         let one = here_heard(said)
-        assert one.len() == 1 && one[0].session_id == first
+        assert one.len() == 2 && one[0].session_id == first && one[1].session_id == first
         let _ = SessionServer.tick(3_010)
         assert here_heard(said).is_empty()
     } } }

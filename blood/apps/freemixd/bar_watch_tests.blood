@@ -44,8 +44,8 @@ test "t-bar left: the warning and one line of the log come thirty seconds after 
     }
 }
 
-priv layer BwHere(heard: std.sync.Shared<std.sync.Mutex<Vec<freemix.ingress.CallerContext>>>): freemix.ingress.Authority needs { freemix.ingress.Authority } {
-    fn heard(callers: Vec<freemix.ingress.CallerContext>) { heard.with_mutex { mut h => { for c in callers { h.push(c) } } } }
+priv layer BwHere(said: std.sync.Shared<std.sync.Mutex<Vec<freemix.ingress.CallerContext>>>): freemix.ingress.Authority needs { freemix.ingress.Authority } {
+    fn heard(callers: Vec<freemix.ingress.CallerContext>) { said.with_mutex { mut h => { for c in callers { h.push(c) } } } }
     ..
 }
 
@@ -71,5 +71,35 @@ test "t-bar left: a control surface is there while a device with a T-bar is plug
                 }
             } }
         }
+    }
+}
+
+/// Holds a T-bar still for forty seconds while its sender is named through whatever wraps the authority here, then stops.
+priv fn bw_named(who: freemix.ingress.CallerContext) needs { freemix.ingress.Authority, DaemonMaintenance, std.test.Asserts } {
+    assert bw_send(who, "start", .SecondaryMixStartTBar { number: freemix.protocol.WireMixNumber { number: 1 }, kind: .Fade })
+    for t in 1..=40u64 {
+        assert DaemonMaintenance.bars_left(t * 1_000).is_empty()
+        freemix.ingress.Authority.heard([who])
+    }
+    assert DaemonMaintenance.bars_left(41_000).is_empty() && DaemonMaintenance.bars_left(70_999).is_empty()
+    assert DaemonMaintenance.bars_left(71_000).len() == 1
+}
+
+test "t-bar left: whoever is named to the authority of the web pages is there for the show" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, PageDoor.Live } {
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), default_demo_project()?)?
+        provide { DaemonControlLayer(core, new_media()), DoorIdle } { provide { PageAuthority } {
+            bw_named(freemix.ingress.CallerContext { web: true, ..dgd_caller(.Operator) })
+        } }
+    }
+}
+
+test "t-bar left: whoever is named to the authority that takes host imports is there for the show" {
+    provide { ImportRig } {
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), default_demo_project()?)?
+        provide { DetachedWorkers, DaemonControlLayer(core, new_media()) } { provide { ImportDesk([]) } {
+            bw_named(dgd_caller(.Operator))
+        } }
     }
 }

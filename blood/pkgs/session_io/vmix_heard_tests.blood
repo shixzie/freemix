@@ -71,3 +71,38 @@ test "vmix clients: over HTTP each request counts, for the token that made it" {
         } }
     } }
 }
+
+test "vmix clients: a session whose console key moved a T-bar is there under the name of that movement while it answers heartbeats" {
+    let said = std.sync.Shared.new_mutex<VhSaid>(VhSaid {})
+    defer std.sync.Shared.release_mutex(move said)
+    let config = Config { ports: Ports { control: .Some(0) } }
+    provide { std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles } {
+        provide { VhShow(said) } { provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost } { provide { SessionIo.Live(config) } {
+            let _ = freemix.server.SessionServer.mark_ready()?
+            let ports = SessionIo.open()?
+            defer SessionIo.close()
+            let operator = std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.control ?? 0), .None)?
+            defer std.sys.Net.close_quiet(move operator)
+            send_text(operator, "Bearer operator\n${hello(.None)?}")?
+            let first = collect(operator, 1, 2)?
+            assert first.len() == 2
+            let .HandshakeResponse(welcome) = freemix.protocol.decode_server_line(first[0])? else { assert false; return }
+            send_text(operator, ask_functions("k1", ["SetFader Value=100"].to_vec())?)?
+            assert result_of(operator, 2)? is .Some(.Accepted { .. })
+            let sender = said.with_mutex { s => s.sent[0] }
+            assert sender.via == .Some(.Vmix)
+            // The press itself counts once. After that only the session can say that somebody is there.
+            for t in 1..=3u64 { let _ = SessionIo.poll_once(t * 1_100) }
+            let _ = vh_heard(said)
+            let _ = SessionIo.poll_once(4_400)
+            assert vh_heard(said).is_empty()
+            send_text(operator, freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(freemix.protocol.HeartbeatAcknowledgementMessage {
+                server: welcome.server.clone(), heartbeat_sequence: 1, received_at_ms: 0,
+            }))?)?
+            for _ in 0..500 { let _ = SessionIo.poll_once(4_500) }
+            let _ = SessionIo.poll_once(5_500)
+            let here = vh_heard(said)
+            assert here.any({ c => freemix.ingress.CallerContext.same(c, sender) })
+        } } }
+    }
+}

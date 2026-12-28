@@ -395,8 +395,8 @@ priv fn room_bars(token: str) -> Option<Vec<RoomHand>> needs { http.App } {
     .Some(crew.bars.clone())
 }
 
-/// An open page asks again and again. Its slider sends as this very caller, so while it asks, a T-bar that it holds still is
-/// not left; another page that is open does not count for it.
+/// A page that is open and visible asks again and again. Its slider sends as this very caller, so while it asks, a T-bar that it holds still is
+/// not left; another page does not count for it.
 priv fn room_heard(caller: freemix.ingress.CallerContext, state: RoomState) needs { freemix.ingress.Authority } {
     if !state.view.bars.is_empty() { freemix.ingress.Authority.heard([caller]) }
 }
