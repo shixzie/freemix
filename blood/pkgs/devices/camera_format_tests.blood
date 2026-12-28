@@ -65,6 +65,25 @@ test "camera format: only a format that FFmpeg can be asked for takes part in th
     }
 }
 
+test "camera format: h264 is taken only when no other format reaches the asked rate at that size" {
+    let raw = webcam_format(0, "'YUYV' (YUYV 4:2:2)", [("1920x1080", "5.000"), ("1280x720", "10.000")])
+    let packed = webcam_format(2, "'H264' (H.264, compressed)", [("1920x1080", "30.000"), ("1280x720", "60.000")])
+    let target = VideoMode { width: 1920, height: 1080, fps: 30 }
+    // The only one at the asked rate.
+    let alone = webcam("${raw}${packed}")?
+    assert webcam_args(alone, 1920, 1080, 30)? == "-f v4l2 -input_format h264 -video_size 1920x1080 -framerate 30 -i /dev/video0"
+    assert !camera_account(alone, target, false).contains("passed over")
+    // Motion JPEG at 30, at 27 and at 60 is enough for 30. At 26 it is not.
+    for (rate, name, fps) in [("30.000", "mjpeg", 30u64), ("27.000", "mjpeg", 27), ("60.000", "mjpeg", 60), ("26.000", "h264", 30)] {
+        let jpeg = webcam_format(1, "'MJPG' (Motion-JPEG, compressed)", [("1920x1080", rate)])
+        let d = webcam("${raw}${jpeg}${packed}")?
+        assert webcam_args(d, 1920, 1080, 30)?.contains("-input_format ${name} -video_size 1920x1080 -framerate ${fps} ")
+        assert camera_account(d, target, false).ends_with("in ${name}; h264 passed over: ${name} reaches ${fps}") == (name == "mjpeg")
+        // The size comes first: no other format has this one near the rate.
+        assert webcam_args(d, 1280, 720, 60)?.contains("-input_format h264 -video_size 1280x720 -framerate 60 ")
+    }
+}
+
 test "camera format: a format that FFmpeg has no word for is not asked for, and neither is one without a name" {
     for formats in [webcam_format(0, "'GREY' (8-bit Greyscale)", [("1280x720", "50.000")]), "\tSize: Discrete 1280x720\n\tInterval: Discrete 0.020s (50.000 fps)\n"] {
         assert webcam_args(webcam(formats)?, 1280, 720, 50)? == "-f v4l2 -video_size 1280x720 -framerate 50 -i /dev/video0"
