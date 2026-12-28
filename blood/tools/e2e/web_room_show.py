@@ -10,6 +10,8 @@ from web_cdp import WORK, Failed, check, free_port, story, wait
 from web_room_note import PATIENCE
 
 SECONDS = int(os.environ.get("FM_ROOM_SECONDS", "180"))
+# Cuts that did not wait for the disk: so many are needed to judge the frame of each.
+CUTS = 10
 CLIPS = os.path.join(os.path.dirname(WORK), "room-clips")
 CAMERAS, STINGER = {10: 440, 11: 660, 12: 990}, 18
 W, H = 1280, 720
@@ -247,11 +249,12 @@ def run(browser, held):
     rows, _ = wait("statistics", 8, lambda: boss.page.run("document.querySelectorAll('#stats li').length>10&&document.querySelectorAll('#stats li').length"))
     check("the statistics are there", "Processor" in boss.page.run("document.querySelector('#stats ul').textContent"), "%d lines" % rows)
     boss.page.press("#stats summary")
-    began, cuts, others, rides, quick, seen_by, marks, slow = time.monotonic(), [], [], [], [], [], [], []
+    began, cuts, others, rides, quick, seen_by, marks, slow, late = time.monotonic(), [], [], [], [], [], [], [], []
     program = boss.state()["view"]["program"]
     done, plan, lost = {}, [], False
     level = {n: number(next(s for s in boss.state()["sound"]["strips"] if s["key"] == "strip-%d" % n)["db"]) for n in CAMERAS}
-    while time.monotonic() - began < SECONDS:
+    # A loaded machine cuts less often, so it gets a third more time for the cuts that are judged.
+    while time.monotonic() - began < SECONDS or len(cuts) < CUTS and time.monotonic() - began < SECONDS * 4 / 3:
         if not plan:
             plan = ["cut", "cut", "auto", "cut", "ride", "stinger", "cut", "overlay", "cue"]
             random.shuffle(plan)
@@ -275,6 +278,7 @@ def run(browser, held):
                 if got["waited"]:
                     # Its receipt names the frame of the late answer, not the frame of the cut.
                     slow.append(took)
+                    late.append(there - took)
                     others.append((got["frame"], to))
                 else:
                     quick.append(took)
@@ -334,11 +338,14 @@ def run(browser, held):
         boss.page.clean("first operator", faults=True)
     show.stop()
     print("  info %d of %d cuts waited for the project disk%s" % (len(slow), len(slow) + len(cuts), ", %.0f ms at most" % max(slow) if slow else ""))
-    check("most cuts did not wait for the disk, so that the others can be judged", len(cuts) > len(slow), "%d did not" % len(cuts))
+    check("at least %d cuts did not wait, for the frames to be judged by" % CUTS, len(cuts) >= CUTS, "%d did not" % len(cuts))
+    check("the disk is not too slow to judge: at most a quarter of the cuts waited", len(slow) * 4 <= len(slow) + len(cuts), "%d of %d" % (len(slow), len(slow) + len(cuts)))
     spread, held_, gone, pairs, worst = judge(show, cuts, others, rides, marks)
-    check("a click reaches Program at once", statistics.median(quick) < 150, "median %.0f ms, worst %.0f ms" % (statistics.median(quick), max(quick)))
+    every = quick + slow
+    check("a click reaches Program at once", statistics.median(every) < 150, "median of all cuts %.0f ms, worst %.0f ms" % (statistics.median(every), max(every)))
     check("the second operator sees a cut within a second", max(seen_by) < 1000, "median %.0f ms, worst %.0f ms" % (statistics.median(seen_by), max(seen_by)))
-    return "%d s, %d cuts, click to Program median %.0f ms" % (SECONDS, len(cuts), statistics.median(quick))
+    check("and one that waited within a second after it is on Program", max(late, default=0) < 1000, "worst %.0f ms" % max(late, default=0))
+    return "%d s, %d cuts, click to Program median %.0f ms" % (SECONDS, len(every), statistics.median(every))
 
 
 if __name__ == "__main__":
