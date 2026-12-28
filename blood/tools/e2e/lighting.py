@@ -1,10 +1,12 @@
 """Independent ArtDmx and E1.31 sender and receiver. Never use a physical interface."""
 import json
 import os
+import random
 import select
 import socket
 import struct
 import subprocess
+import threading
 import time
 from contextlib import ExitStack
 from pathlib import Path
@@ -14,6 +16,7 @@ CID = bytes(range(16))
 BLACK = b"\0" * 4
 RGB = b"\x30\x60\x90"
 PACK = struct.pack
+FADERS = ["strip.1", "strip.2", "strip.3", "strip.4", "master", "aux.1"]
 
 
 def art(universe, sequence, slots):
@@ -79,6 +82,158 @@ def grant(art_peer, sacn_peer, art_bind, sacn_bind):
     ])
 
 
+def serve(stack, root, work, bundle, doc):
+    """The daemon with `doc` as its lighting file."""
+    path = work / "home" / "lighting.json"
+    path.write_text(json.dumps(doc))
+    output = stack.enter_context((work / "daemon.log").open("w"))
+    return subprocess.Popen([root / "freemixd", "serve", bundle, "--native-media", "--lighting", path,
+                             "--port", os.environ["HTTP_PORT"], "--control-listen", os.environ["CONTROL"]],
+                            stdin=subprocess.DEVNULL, stdout=output, stderr=output, env=dict(os.environ, HOME=str(work / "home")))
+
+
+def stop(daemon):
+    daemon.terminate()
+    try:
+        daemon.wait(timeout=8)
+    except subprocess.TimeoutExpired:
+        daemon.kill()
+        daemon.wait()
+        raise
+
+
+def levels(cli):
+    """The gain and mute of every fader of FADERS, as the mixer has them."""
+    now = query(cli, "agent", "call", "mixer.get", "{}", "--control", os.environ["CONTROL"])
+    rows = {"strip." + r["input"]: r for r in now["strips"]}
+    rows.update(master=now["master"])
+    rows["aux.1"] = next(r for r in now["aux"] if r["aux"] == "A")
+    return [(rows[name]["gain_millidb"], rows[name]["muted"]) for name in FADERS]
+
+
+def wanted(slots):
+    return [(round(-60000 + slots[i] * 60000 / 255), slots[i + 6] > 127) for i in range(6)]
+
+
+class Editor(threading.Thread):
+    """Another client that renames an input for as long as it may."""
+
+    def __init__(self, cli):
+        super().__init__(daemon=True)
+        self.cli, self.ended, self.edits, self.fault = cli, threading.Event(), 0, None
+
+    def run(self):
+        env = dict(os.environ, FREEMIX_CONTROL_TOKEN=os.environ["FREEMIX_ADMIN_TOKEN"])
+        while not self.ended.is_set():
+            made = subprocess.run([self.cli, "remote", os.environ["CONTROL"], "input", "rename", "2", "Edit %d" % (self.edits + 1)],
+                                  env=env, capture_output=True, text=True, timeout=20)
+            if made.returncode:
+                self.fault = made.stderr[-300:]
+                return
+            self.edits += 1
+
+
+def ride():
+    """Six faders and their mutes move together while somebody else edits the show, and a picture of
+    its own feeds the pixel output. Nothing here waits for the daemon between two packets."""
+    root, work = (Path(os.environ[key]) for key in ("FM_BIN", "FM_WORK"))
+    cli, bundle = root / "freemix-cli", work / "ride.freemix"
+    subprocess.run([cli, "new", bundle], check=True, stdout=subprocess.DEVNULL)
+    saved = bundle / "project.json"
+    doc = json.loads(saved.read_text())
+    doc["project"]["settings"]["video"]["dims"] = dict(width=320, height=180)
+    saved.write_text(json.dumps(doc))
+    hands = random.Random(8)
+    with ExitStack() as stack:
+        desk, bound = local_socket(stack), local_socket(stack)
+        target = bound.getsockname()
+        controls = [dict(channel=dict(coarse=i + 1), target="gain." + name) for i, name in enumerate(FADERS)]
+        controls += [dict(channel=dict(coarse=i + 7), target="mute." + name) for i, name in enumerate(FADERS)]
+        # The first row of a generated picture holds the number of its frame, one bit in the red of each pixel.
+        bits = [dict(slot=1 + 3 * i, rect=dict(x=i, y=0, width=1, height=1), order="Rgb") for i in range(16)]
+        lights = dict(version=1, rate=25, picture="input:4", ports=[
+            dict(protocol="Sacn", bind=endpoint(bound), peer=endpoint(desk), cid=list(CID),
+                 receive=[dict(universe=42, controls=controls)], send=[dict(universe=43, slots=48, pixels=bits)])])
+        bound.close()
+        daemon = serve(stack, root, work, bundle, lights)
+        editor = Editor(cli)
+        frames = []
+
+        def drain():
+            while select.select([desk], [], [], 0)[0]:
+                raw = desk.recv(2048)
+                assert raw == sacn(43, raw[111], raw[-48:]), raw.hex()
+                bit = [raw[-48 + 3 * i] > 127 for i in range(16)]
+                # Black before the first picture.
+                if any(raw[-48:]):
+                    frames.append((time.monotonic(), sum(on << i for i, on in enumerate(bit))))
+
+        sequence = 0
+
+        def packet(slots):
+            nonlocal sequence
+            sequence = (sequence + 1) % 256
+            desk.sendto(sacn(42, sequence, bytes(slots), name=b"Test console"), target)
+            drain()
+            time.sleep(0.025)
+
+        try:
+            until = time.monotonic() + 20
+            while not frames:
+                assert daemon.poll() is None and time.monotonic() < until, "no picture"
+                packet([128] * 6 + [0] * 6)
+            for _ in range(20):
+                packet([128] * 6 + [0] * 6)
+            editor.start()
+            now = [128] * 6 + [0] * 6
+            lost, moves = [], 0
+            for n in range(8):
+                speeds = [hands.choice((-7, -5, -3, 3, 5, 7)) for _ in FADERS]
+                for _ in range(hands.randrange(40, 60)):
+                    for i in range(6):
+                        now[i] += speeds[i]
+                        if not 1 <= now[i] <= 255:
+                            speeds[i] = -speeds[i]
+                            now[i] += 2 * speeds[i]
+                        moves += 1
+                    packet(now)
+                # The hands stop, and a cue sets every mute in the same packet.
+                now[6:] = [255] * 6 if n == 0 else [hands.choice((0, 255)) for _ in FADERS]
+                packet(now)
+                until = time.monotonic() + 4
+                while levels(cli) != wanted(now) and time.monotonic() < until:
+                    packet(now)
+                for name, got, sent in zip(FADERS, levels(cli), wanted(now)):
+                    if got != sent:
+                        lost.append("ride %d: %s is at %s and the desk at %s" % (n + 1, name, got, sent))
+            editor.ended.set()
+            editor.join(timeout=30)
+            assert editor.fault is None and editor.edits > 20, (editor.edits, editor.fault)
+            for line in lost:
+                print(line)
+            print("%d positions of %d faders in 8 rides, %d edits by another client" % (moves, len(FADERS), editor.edits))
+            # Measured by the show's own clock, so that a busy machine cannot spoil it.
+            frames.clear()
+            until = time.monotonic() + 5
+            while time.monotonic() < until:
+                packet(now)
+            seen = [n for _, n in frames]
+            distinct = [n for i, n in enumerate(seen) if i == 0 or n != seen[i - 1]]
+            assert distinct == sorted(distinct), distinct
+            pictures = (len(distinct) - 1) * 30 / (distinct[-1] - distinct[0])
+            sent = (len(seen) - 1) / (frames[-1][0] - frames[0][0])
+            print("%.1f pictures sampled for each second of the show, in %.1f packets a second" % (pictures, sent))
+            assert sent <= 26, sent
+            assert not lost, "%d of 96 final values are not those of the desk" % len(lost)
+            print("PASS the last value of every fader and mute reaches the mixer while another client edits the show")
+            assert pictures >= 20, pictures
+            print("PASS the pixel output samples a 30 fps show at close to its granted 25 pictures a second")
+        finally:
+            editor.ended.set()
+            stop(daemon)
+        assert daemon.returncode == 0, daemon.returncode
+
+
 def run():
     root, work = (Path(os.environ[key]) for key in ("FM_BIN", "FM_WORK"))
     cli, bundle, log = root / "freemix-cli", work / "show.freemix", work / "daemon.log"
@@ -88,14 +243,10 @@ def run():
     with ExitStack() as stack:
         a, s, other, a_bind, s_bind = [local_socket(stack) for _ in range(5)]
         targets = {a: a_bind.getsockname(), s: s_bind.getsockname()}
-        path = home / "lighting.json"
-        path.write_text(json.dumps(grant(a, s, a_bind, s_bind)))
+        doc = grant(a, s, a_bind, s_bind)
         a_bind.close()
         s_bind.close()
-        output = stack.enter_context(log.open("w"))
-        daemon = subprocess.Popen([root / "freemixd", "serve", bundle, "--native-media", "--lighting", path,
-                                   "--port", os.environ["HTTP_PORT"], "--control-listen", os.environ["CONTROL"]],
-                                  stdin=subprocess.DEVNULL, stdout=output, stderr=output, env=dict(os.environ, HOME=str(home)))
+        daemon = serve(stack, root, work, bundle, doc)
 
         def read(peer):
             raw, sender = peer.recvfrom(2048)
@@ -169,13 +320,7 @@ def run():
             expect(True)
             print("PASS both packet formats, bounded rate, sACN priority, failover, loss blackout and recovery")
         finally:
-            daemon.terminate()
-            try:
-                daemon.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                daemon.kill()
-                daemon.wait()
-                raise
+            stop(daemon)
         assert daemon.returncode == 0, daemon.returncode
         for peer in (a, s):
             last = None
@@ -187,3 +332,4 @@ def run():
 
 if __name__ == "__main__":
     run()
+    ride()
