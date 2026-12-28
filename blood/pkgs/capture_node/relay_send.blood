@@ -364,6 +364,20 @@ pub fn RelayNode.end(mut n: RelayNode, stream: u64) {
     }
 }
 
+/// Whether a stream goes on with this list, and whether it loses its sound.
+priv fn relay_node_keeps(s: RelayOutgoing, offers: Vec<RelayOffer>) -> (bool, bool) {
+    let kept = false
+    let mute = false
+    for o in offers {
+        if o.id != s.source || o.source != s.kind { continue }
+        kept = if s.format is .Some(f) { o.formats.contains(f) } else { true }
+        if s.sound.is_none() || o.sound == s.sound { continue }
+        // Another sound is asked for anew, once the studio knows of it.
+        if s.kind == .Camera && s.format.is_some() { mute = true } else { kept = false }
+    }
+    (kept, mute)
+}
+
 /// Replaces the list of sources. Streams whose source is gone end; a camera
 /// whose microphone is gone goes on without it. Fails only for a list that can
 /// never be sent, and then keeps the old one.
@@ -374,14 +388,8 @@ pub fn RelayNode.offer(mut n: RelayNode, offers: Vec<RelayOffer>) fails { RelayF
     let gone: Vec<u64> = []
     let muted: Vec<u64> = []
     for s in n.streams {
-        let kept = false
-        for o in offers {
-            if o.id != s.source || o.source != s.kind { continue }
-            kept = if s.format is .Some(f) { o.formats.contains(f) } else { true }
-            if s.sound.is_none() || o.sound == s.sound { continue }
-            // Another sound is asked for anew, once the studio knows of it.
-            if s.kind == .Camera && s.format.is_some() { muted.push(s.stream) } else { kept = false }
-        }
+        let (kept, mute) = relay_node_keeps(s, offers)
+        if mute { muted.push(s.stream) }
         if !kept { gone.push(s.stream) }
     }
     for i in 0..n.streams.len() { if muted.contains(n.streams[i].stream) { relay_node_sound(mut n, i, .None) } }
