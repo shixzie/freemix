@@ -130,7 +130,7 @@ priv fn check_guide_panel(mut b: WallBoard, view: freemix.studio_admin.OutputVie
     let taken = take_wall(mut b, shown, now)
     let want = shown.project_guides.clone()
     want.center_9_16 = true
-    if taken.actions.len() != 1 || taken.actions[0] != .ProjectGuides { guides: want, revision: shown.revision } { return false }
+    if taken.actions.len() != 1 || taken.actions[0] != (.ProjectGuides { guides: want, revision: shown.revision }) { return false }
     OutputKit.click(b.guides.revert, .None)
     let _ = take_wall(mut b, shown, now)
     paint_wall(mut b, shown, now)
