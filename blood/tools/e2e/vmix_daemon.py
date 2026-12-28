@@ -242,9 +242,9 @@ def recorded(daemon):
     extra = Line(greet=False)
     extra.silent()
     lines[0].ask("SUBSCRIBE ACTS", b"SUBSCRIBE OK ACTS Subscribed\r\n")
-    begun = time.monotonic()
+    begun, others = time.monotonic(), below(daemon.p.pid)
     lines[0].told("FUNCTION StartRecording", b"ACTS OK Recording 1\r\n", 10)
-    until("an encoder", lambda: below(daemon.p.pid))
+    until("an encoder", lambda: below(daemon.p.pid) - others)
     lines[0].ask("UNSUBSCRIBE ACTS", b"UNSUBSCRIBE OK ACTS Unsubscribed\r\n")
     first, last = vmix.follow(lines[0], lines, CUTS, b"TALLY OK 12000\r\n", b"TALLY OK 21000\r\n")
     check(vmix.state(OPERATOR).findtext("recording") == "True", "still recording", daemon.recorders(), daemon.text()[-500:])
@@ -259,6 +259,8 @@ def recorded(daemon):
           "the recording log", log, marked)
     lines[0].ask("FUNCTION StopRecording", DONE)
     seconds = time.monotonic() - begun
+    # The file can be read while it still grows, and is short then.
+    until("the end of the encoder", lambda: not below(daemon.p.pid) - others, 30)
 
     def whole():
         done = subprocess.run(["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v", "-show_entries", "stream=nb_read_packets,duration", "-of", "json",

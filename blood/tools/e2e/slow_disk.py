@@ -54,7 +54,7 @@ class Client:
         self.s.sendall(("Bearer %s\r\n" % KEY).encode())
         self.last = []
         self.sent, self.took, self.words, self.gone = {}, {}, collections.Counter(), None
-        self.ready, self.page, self.top = threading.Event(), None, 0
+        self.ready, self.page, self.top, self.access = threading.Event(), None, 0, None
         self.say({"Handshake": {"0": {"protocol": VERSION, "build": "0.1.0", "client_type": "Cli", "desired_role": "Admin", "resume_cursor": None}}})
         threading.Thread(target=self.read, daemon=True).start()
         if not self.ready.wait(5): raise SystemExit("FAIL no handshake: %s" % self.gone)
@@ -80,6 +80,7 @@ class Client:
                     self.say({"HeartbeatAcknowledgement": {"0": {"server": beat["server"], "heartbeat_sequence": beat["sequence"], "received_at_ms": int(time.time() * 1000)}}})
                     continue
                 if b"tatistics" in raw[:80]: self.page = raw
+                if b"WebAccess" in raw[:80]: self.access = raw
                 if b"ommandResult" not in raw[:80] and b"command_result" not in raw[:80]: continue
                 m = re.search(rb'"id":"([^"]+)"', raw)
                 if not m or m.group(1) not in self.sent: continue
@@ -139,7 +140,7 @@ class Caller(threading.Thread):
             time.sleep(max(0, at - time.monotonic()))
 
 
-def web(case, port, gate):
+def web(case, port, gate, desk):
     """One form of the Inputs page on a project whose disk stands still, as a browser without a script sends it."""
     jar, faults = {}, []
 
@@ -159,9 +160,20 @@ def web(case, port, gate):
         link.close()
         return answer.status, body
 
+    # Only a paired device can have the role that may add inputs: the pages take no key of an administrator.
+    desk.say({"WebAccessRequest": {"0": {"request_id": "pair", "action": {"Pair": {"role": "Graphics"}}}}})
+    until = time.monotonic() + 5
+    while desk.access is None and time.monotonic() < until: time.sleep(0.02)
+    offer = re.search(rb'"link_code":"([^"]+)"', desk.access or b"")
+    if not offer:
+        check("a device can be paired", False, desk.access)
+        bad.extend(faults); return
     rows = lambda page: re.findall(r"id='input-(\d+)'", page)
     word = re.search(r"name='csrf' value='([0-9a-f]+)'", fetch("GET", "/inputs?lang=en")[1])
-    code, _ = fetch("POST", "/login", {"csrf": word.group(1) if word else "", "page": "/inputs", "token": KEY})
+    code, page = fetch("POST", "/login", {"csrf": word.group(1) if word else "", "page": "/inputs", "code": offer.group(1).decode(), "name": "slow disk"})
+    if code not in (302, 303):
+        check("the device signs in", False, (code, re.findall("<h1>(.*?)</h1>", page)))
+        bad.extend(faults); return
     code, page = fetch("GET", "/inputs?lang=en")
     adder = re.search(r"id='input-new'.*?</form>", page, re.S)
     if not adder:
@@ -229,7 +241,7 @@ def run(case):
         time.sleep(3)
         if disk == "web":
             print("== web")
-            web(case, http_port, gate)
+            web(case, http_port, gate, c[0])
             p.send_signal(signal.SIGTERM)
             if p.wait(60): bad.append("web: daemon exited %s" % p.returncode)
             return
