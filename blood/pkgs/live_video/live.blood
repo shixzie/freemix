@@ -500,7 +500,7 @@ priv fn title_picture(mut cache: Cache, c: Canvas, scene: freemix.titles.TitleSc
     let (picture, _) = try {
         freemix.render.render_title_cached_with(
             mut cache.titles, scene, cache.assets, cache.asset_revision, playback.scene_time_ms, phase, c.width, c.height,
-            readings, .Some(playback.phase_elapsed_ms),
+            readings, .Some(playback.phase_elapsed_ms), playback.parts,
         )?
     } catch { e => fail VideoError.Render(e) }
     keep_shape_warnings(mut cache.shape_warnings, picture.shape_warnings)

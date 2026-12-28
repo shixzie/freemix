@@ -458,8 +458,8 @@ Protocol 2.28 edits and replicates project colour grading (`SW-019`):
   - `grade_library_add` (`grade_id`, `name`, `grade`, optional
     `index` below 256, else appended), `grade_library_update` (`grade_id`,
     `name`, `grade`; every target referencing the grade follows), and
-    `grade_library_remove` (`grade_id`; refused while an input or the
-    program uses it).
+    `grade_library_remove` (`grade_id`; refused while the program, an
+    input or a scene layer uses it).
   - `grade_lut_import` (`lut_id`, `name`, `data`) and `grade_lut_remove`
     (`lut_id`; refused while any grade references it).
 - Ids are chosen by the client, like `input_add`: grade and LUT ids are
@@ -1729,7 +1729,7 @@ control (OR-006).
       `endpoint`, `backup_endpoint`, `stream_key`, `video_bitrate_kbps`,
       `reconnect`);
     - for removal, a destination a cue list starts or stops
-      (`stream_in_use`).
+      (`cue_reference`).
 - The snapshot adds `stream_targets`, a comma-separated list of
   `<target>~<name>~<protocol>~<endpoint>~<backup>~<output>~<startup>~<kbps>~<reconnect>~<has_key>~<ladder rungs>`
   in authored order.
@@ -2019,7 +2019,7 @@ Protocol 2.60 lets a cue run a project script (RC-011, RC-017).
   `0`, or with a non-canonical id is malformed. The script must exist: a
   list naming an unknown script is refused `not_found` (reason
   `unknown_id:script:<id>`), and `script_remove` of a script any cue list
-  runs is refused `conflict` with field issue `script:script_in_use`
+  runs is refused `conflict` with field issue `script:cue_reference`
   (remove the step first; editing the script stays allowed).
 - Semantics: the step runs the script in the `script_run` sandbox on the
   frame the step runs (the GO's frame, or a wait's due frame for an

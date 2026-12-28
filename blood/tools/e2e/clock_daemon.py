@@ -82,6 +82,10 @@ class Daemon(show.Daemon):
         while time.time() < end:
             s = self.state()
             if s and s["entry"] == entry:
+                # An answer is dated to the middle of its call. The quickest of three calls dates the start best.
+                for _ in range(2):
+                    again = self.state()
+                    if again and again["take"] == s["take"] and again["slack"] < s["slack"]: s = again
                 return s["wall"] - s["offset"] / FPS
             time.sleep(0.03)
         return None
@@ -135,12 +139,16 @@ def clocks(bundle):
     time.sleep(1)
     d.kill()
     down = time.time()
-    seconds = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", d.record], capture_output=True, text=True).stdout or 0)
+    time.sleep(1)
+    length = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", d.record], capture_output=True, text=True).stdout.strip()
+    seconds = 0.0 if length in ("", "N/A") else float(length)
     note("the recording of the killed daemon has %.2f s; it ran %.2f s" % (seconds, down - taped))
     time.sleep(2)
     d = Daemon(bundle)
     c = d.clocks()
-    check("a running timer goes on through kill -9, with the time the daemon was away", c["Up"][1] == "Running" and near(c["Up"][0], held[0] + c["Up"][3] - again, 0.2), "%s, expected %.3f" % (c["Up"][:3], held[0] + c["Up"][3] - again))
+    # Still where it was started from: the daemon answered before its first frame and did not know the time.
+    early = "; EXPECTED until the branch tell-time is in: tell_time() is never called" if c["Up"][0] == held[0] else ""
+    check("a running timer goes on through kill -9, with the time the daemon was away", c["Up"][1] == "Running" and near(c["Up"][0], held[0] + c["Up"][3] - again, 0.2), "%s, expected %.3f%s" % (c["Up"][:3], held[0] + c["Up"][3] - again, early))
     check("an expired one stays at zero", c["Down"][0] == 0 and c["Down"][1] == "Expired", c["Down"][:3])
     d.must("clock", "reset", number["Up"])
     check("reset puts it back", d.clocks()["Up"][:2] == (0, "Idle"), d.clocks()["Up"][:3])
@@ -189,15 +197,23 @@ def transport(bundle):
     asked = before["wall"]
     note("a start 60 frames from now came %.2f s after the last look before it" % (begin - asked))
     check("a relative start comes when it was asked for", 1.95 <= begin - asked <= 2.4)
-    seen, last = [], None
+    seen = []
     end = begin + 1.5 * 7
     while time.time() < end:
         s = d.state()
-        if s and s["take"] != last:
-            last = s["take"]
-            seen.append((s["entry"], s["wall"] - s["offset"] / FPS))
+        if not s or not s["take"]: continue
+        row = (s["entry"], s["wall"] - s["offset"] / FPS, s["slack"], s["take"])
+        # Every answer about a take dates its start; the quickest call does it best.
+        if not seen or seen[-1][3] != s["take"]: seen.append(row)
+        elif row[2] < seen[-1][2]: seen[-1] = row
     steps = [b[1] - a[1] for a, b in zip(seen, seen[1:])]
-    check("it loops through its three entries, each for 45 frames", [e for e, _ in seen][:7] == [1, 2, 3, 1, 2, 3, 1] and all(near(x, 1.5, 0.05) for x in steps), "%s %s" % ([e for e, _ in seen], ["%.3f" % x for x in steps]))
+    check("it loops through its three entries, each for 45 frames", [e for e, *_ in seen][:7] == [1, 2, 3, 1, 2, 3, 1] and all(near(x, 1.5, 0.05) for x in steps), "%s %s, half of the quickest call for each %s" % ([e for e, *_ in seen], ["%.3f" % x for x in steps], ["%.3f" % x[2] for x in seen]))
+    # In the middle of an entry: `playlist pause` is refused if the entry changes between its question and its command.
+    end = time.time() + 5
+    while time.time() < end:
+        s = d.state()
+        if s and s["take"] and 10 <= s["offset"] <= 25: break
+        time.sleep(0.05)
     d.must("playlist", "pause")
     kind, s = d.place()
     time.sleep(2)

@@ -221,12 +221,15 @@ pub fn ShowState.free_overlay_channel(show: ShowState) -> u8 {
     1u8
 }
 
-pub fn ShowState.frame_ms(show: ShowState) -> u64 {
-    let num = show.frame_rate.num
-    let den = show.frame_rate.den
-    if num == 0 { return 33 }
-    let ms = den * 1_000 / num
-    if ms == 0 { 1 } else { ms }
+/// The milliseconds that `frames` output frames play at a speed, rounded down
+/// once for all of them. One frame has no whole number of milliseconds at most
+/// rates, so a clock must not add up the length of a frame.
+pub fn ShowState.frames_as_ms(show: ShowState, frames: u64, speed_permille: u64 = 1_000) -> u64 {
+    let rate = show.frame_rate
+    if rate.num == 0 { return frames.saturating_mul(33) }
+    let scale = rate.den.saturating_mul(speed_permille)
+    let whole = (frames / rate.num).saturating_mul(scale)
+    whole.saturating_add((frames % rate.num).saturating_mul(scale) / rate.num)
 }
 
 /// Converts milliseconds to whole output frames, rounded up, at least one.
