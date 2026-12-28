@@ -354,7 +354,7 @@ priv fn station_amount(rule: freemix.protocol.HealthAlertRule, milli: i64) -> Gu
 }
 
 /// Active alerts, critical first. At most STATION_ALERTS lines; the last one
-/// counts what has no room.
+/// counts what has no room. A cause that the operator can remedy has the line after its alert.
 pub fn station_alert_lines(data: StationData) -> Vec<GuideText> {
     let out: Vec<GuideText> = []
     let .Some(page) = data.alerts else { return out }
@@ -362,6 +362,7 @@ pub fn station_alert_lines(data: StationData) -> Vec<GuideText> {
         out.push(guide_text("No active alerts.", "No hay alertas activas."))
         return out
     }
+    let cause_at: Option<u64> = .None
     for wanted in [freemix.protocol.HealthSeverity.Critical, .Warning, .Info] {
         for a in page.health.alerts {
             if a.severity != wanted { continue }
@@ -369,7 +370,7 @@ pub fn station_alert_lines(data: StationData) -> Vec<GuideText> {
             let severity = station_severity_name(a.severity)
             let en = "${severity.en}: ${name.en}"
             let es = "${severity.es}: ${name.es}"
-            if a.value_milli is .Some(n) {
+            if !a.slow_show() && a.value_milli is .Some(n) {
                 let amount = station_amount(a.rule, n)
                 en.push(", ${amount.en}")
                 es.push(", ${amount.es}")
@@ -379,10 +380,17 @@ pub fn station_alert_lines(data: StationData) -> Vec<GuideText> {
                 es.push(", vista")
             }
             out.push(guide_text(en, es))
+            if a.slow_show() {
+                cause_at = .Some(out.len())
+                out.push(guide_text("The show's frame rate is below 12 frames per second. The mixer needs at least 12.",
+                    "El programa va a menos de 12 fotogramas por segundo. El mezclador necesita al menos 12."))
+            }
         }
     }
     if out.len() > STATION_ALERTS {
+        // Counts alerts, not lines.
         let rest = out.len() - STATION_ALERTS + 1
+        if cause_at is .Some(at) && at >= STATION_ALERTS - 1 { rest -= 1 }
         out.truncate(STATION_ALERTS - 1)
         out.push(guide_text("and ${rest} more", "y ${rest} más"))
     }

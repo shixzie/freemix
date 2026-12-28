@@ -2017,9 +2017,9 @@ msgctxt "cli.431e01657ca1"
 msgid "--font needs --newsroom"
 msgstr "يتطلب الخيار --font استخدام --newsroom"
 
-msgctxt "cli.f7bf90191d4a"
-msgid "--video needs WIDTHxHEIGHT@NUM/DEN, for example 1080x1920@60000/1001"
-msgstr "يتطلب الخيار --video العرض والارتفاع ومعدل الإطارات بالصيغة WIDTHxHEIGHT@NUM/DEN، مثل 1080x1920@60000/1001"
+msgctxt "cli.e8e8c3d451fc"
+msgid "--video needs WIDTHxHEIGHT@NUM/DEN at 12 to 240 frames per second, for example 1080x1920@60000/1001"
+msgstr "يتطلب الخيار --video العرض والارتفاع ومعدل الإطارات بالصيغة WIDTHxHEIGHT@NUM/DEN، من 12 إلى 240 إطارًا في الثانية، مثل 1080x1920@60000/1001"
 
 msgctxt "cli.97633b44617d"
 msgid "--newsroom has a fixed layout and cannot use --video"
@@ -10385,6 +10385,10 @@ msgctxt "web.7c904dd1c62d"
 msgid "Sound does not get through"
 msgstr "الصوت لا يصل"
 
+msgctxt "web.e02950b399c4"
+msgid "The show's frame rate is below 12 frames per second. The mixer needs at least 12."
+msgstr "معدل إطارات العرض أقل من 12 إطارًا في الثانية. يحتاج المازج إلى 12 على الأقل."
+
 msgctxt "web.239ec795fe6c"
 msgid "Pictures are in time"
 msgstr "تخرج الصور في وقتها"
@@ -10856,6 +10860,10 @@ msgstr "إطارات مفقودة في تسجيل"
 msgctxt "studio.7c904dd1c62d"
 msgid "Sound does not get through"
 msgstr "الصوت لا يصل"
+
+msgctxt "studio.e02950b399c4"
+msgid "The show's frame rate is below 12 frames per second. The mixer needs at least 12."
+msgstr "معدل إطارات العرض أقل من 12 إطارًا في الثانية. يحتاج المازج إلى 12 على الأقل."
 
 msgctxt "web.455d949ba9eb"
 msgid "Busiest reporting GPU"
@@ -32865,9 +32873,85 @@ msgctxt "studio.81d5dd6dd2de"
 msgid "No media is missing."
 msgstr "لا توجد وسائط مفقودة."
 
-msgctxt "studio.0956a96e9825"
-msgid "Use width x height and an exact rate, e.g. 1080x1920@60000/1001."
-msgstr "استخدم العرض x الارتفاع ومعدلًا دقيقًا، مثل 1080x1920@60000/1001."
+msgctxt "studio.b3eb37acb66b"
+msgid "Quit"
+msgstr "إنهاء"
+
+msgctxt "studio.4a12fdf4d96b"
+msgid "The show did not start"
+msgstr "لم يبدأ العرض"
+
+msgctxt "studio.e7b77e80c2df"
+msgid "freemixd was ready, but ended before a window could open."
+msgstr "كان freemixd جاهزًا، لكنه انتهى قبل أن تُفتح أي نافذة."
+
+msgctxt "studio.c164d63581ba"
+msgid "freemixd could not be started."
+msgstr "تعذّر بدء freemixd."
+
+msgctxt "studio.11ddcb4c4c3a"
+msgid "freemixd could not be started: {path} is missing."
+msgstr "تعذّر بدء freemixd: الملف {path} غير موجود."
+
+msgctxt "studio.e81150f26d27"
+msgid "freemixd could not be started: this user may not run {path}."
+msgstr "تعذّر بدء freemixd: لا يحق لهذا المستخدم تشغيل {path}."
+
+msgctxt "studio.e0c25a5fbcb2"
+msgid "freemixd could not be started: the system refused {path} with error {code}."
+msgstr "تعذّر بدء freemixd: رفض النظام تشغيل {path} بالخطأ {code}."
+
+msgctxt "studio.04a0ef74b70d"
+msgid "Studio could not start the show: {message}"
+msgstr "تعذّر على Studio بدء العرض: {message}"
+
+msgctxt "studio.47a814c653f3"
+msgid "freemixd ended with exit code {code}."
+msgstr "انتهى freemixd برمز الخروج {code}."
+
+msgctxt "studio.4410f1380786"
+msgid "freemixd was ended by signal {number}."
+msgstr "أنهت إشارة النظام {number} برنامج freemixd."
+
+msgctxt "studio.85f38ef9437d"
+msgid "freemixd ended, and nothing says how."
+msgstr "انتهى freemixd، ولا شيء يبيّن كيف."
+
+msgctxt "studio.c58ebdaeaad1"
+msgid "freemixd was not ready after {seconds} seconds and was ended."
+msgstr "لم يصبح freemixd جاهزًا بعد {seconds} ثوانٍ، فأُنهي."
+
+msgctxt "studio.25788296ef0d"
+msgid "freemixd was not ready after {seconds} seconds and has not ended yet."
+msgstr "لم يصبح freemixd جاهزًا بعد {seconds} ثوانٍ، ولم ينتهِ بعد."
+
+msgctxt "studio.43a34fcfc98f"
+msgid "The last freemixd has not ended, so no other was started."
+msgstr "لم ينتهِ freemixd السابق، لذلك لم يبدأ غيره."
+
+msgctxt "studio.c158e178a289"
+msgid "The running freemixd ended while Studio joined it, but its project is still held, so no other was started."
+msgstr "انتهى freemixd العامل أثناء اتصال Studio به، لكن مشروعه ما زال محجوزًا، لذلك لم يبدأ غيره."
+
+msgctxt "studio.1a6cfccf7596"
+msgid "Studio joined the running freemixd, but its control address does not answer. The show was left running."
+msgstr "اتصل Studio ببرنامج freemixd العامل، لكن عنوان التحكم فيه لا يستجيب. تُرك العرض مستمرًا."
+
+msgctxt "studio.65c18944d626"
+msgid "The launch was cancelled."
+msgstr "أُلغي البدء."
+
+msgctxt "studio.d66b82bd9273"
+msgid "Studio lost sight of freemixd."
+msgstr "فقد Studio متابعة freemixd."
+
+msgctxt "studio.8f341105d573"
+msgid "The last that it wrote:"
+msgstr "آخر ما كتبه:"
+
+msgctxt "studio.76df4a08fe56"
+msgid "Use width x height and an exact rate from 12 to 240 frames per second, e.g. 1080x1920@60000/1001."
+msgstr "استخدم العرض x الارتفاع ومعدلًا دقيقًا من 12 إلى 240 إطارًا في الثانية، مثل 1080x1920@60000/1001."
 
 msgctxt "studio.5570b2c6184b"
 msgid "The file panel gave no usable path."
@@ -32929,9 +33013,9 @@ msgctxt "studio.845daad003ab"
 msgid "Canvas and rate for a new show"
 msgstr "لوحة الرسم ومعدل الإطارات للعرض الجديد"
 
-msgctxt "studio.d446d2f5f3cf"
-msgid "Leave blank for 1920x1080@30/1 or enter a size and exact frame rate. Templates keep their settings."
-msgstr "اتركه فارغًا لاستخدام 1920x1080@30/1 أو أدخل الأبعاد ومعدل الإطارات الدقيق. تحتفظ القوالب بإعداداتها."
+msgctxt "studio.418481c1c232"
+msgid "Leave blank for 1920x1080@30/1 or enter a size and an exact rate from 12 to 240 frames per second. Templates keep their settings."
+msgstr "اتركه فارغًا لاستخدام 1920x1080@30/1 أو أدخل الأبعاد ومعدلًا دقيقًا من 12 إلى 240 إطارًا في الثانية. تحتفظ القوالب بإعداداتها."
 
 msgctxt "studio.167792a4f045"
 msgid "Projects opened before, newest first."
