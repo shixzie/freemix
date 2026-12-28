@@ -30,7 +30,7 @@ if [ ! -f "$STORE" ]; then
 elif [ -z "${OWN_MOUNT_FIRST:-}" ] && [ "$(id -u)" != 0 ] && unshare -rm mount --bind "$FM_WORK/ca.pem" "$STORE" 2>/dev/null; then
     TRUSTED=own
 else
-    OWN_MOUNT_ENV="STATS_COST_LIMIT_US STATS_SCAN_LIMIT_US"
+    OWN_MOUNT_ENV="STATS_COST_LIMIT_US STATS_SCAN_LIMIT_US STATS_STALL_S"
     own_mount bind "$FM_WORK/ca.pem" "$STORE" -- tools/e2e/stats_daemon.sh
     if [ -n "$OWN_MOUNT" ]; then TRUSTED=here; else echo "no private mount over $STORE: $OWN_MOUNT_WHY"; fi
 fi
@@ -167,13 +167,22 @@ sleep 3
 cli alerts
 check "the rule and the alerts of the first run survive a restart, with the time of day" "$OUT" 'any(r["rule"] == "MemoryHigh" and r["trigger_milli"] == 1 for r in d["rules"]) and all(n["at_ms"] < 20000 for n in d["history"]) and any(p["rule"] == "MemoryHigh" and p["kind"] == "Firing" and 0 < __import__("time").time() * 1000 - p["at_unix_ms"] < 600000 for p in d["past"])'
 
-# A receiver that is gone costs the show nothing.
-kill "$GUARD"; wait "$GUARD" 2>/dev/null || true; GUARD=""
+# A receiver that takes a connection and never answers costs the show nothing. The daemon gives it 5 s, so a show that waited for one
+# message would lose 150 frames. A busy machine takes a few by itself: one run lost 9. STATS_STALL_S=5 stops the daemon that long,
+# and then this must fail.
+skipped() { cli stats; field "$OUT" 'next(x["value"] for x in d["rows"] if x["metric"] == "show.skipped")'; }
+BEFORE=$(skipped)
+kill -STOP "$GUARD"
 for n in 1 2 3 4 5 6; do cli alerts test; done
-sleep 4
-cli stats
-check "the show keeps its pace with the receiver gone" "$OUT" '(lambda r: r["show.skipped"]["value"] == 0)({x["metric"]: x for x in d["rows"]})'
-cli alerts
+if [ -n "${STATS_STALL_S:-}" ]; then kill -STOP "$DAEMON"; sleep "$STATS_STALL_S"; kill -CONT "$DAEMON"; fi
+alerts_say 'd["webhook"].get("last_error") == "timeout"'
+check "the daemon waited for a receiver that does not answer" "$OUT" 'd["webhook"]["queued"] >= 1 and d["webhook"]["last_error"] == "timeout"'
+LOST=$(($(skipped) - BEFORE))
+[ "$LOST" -lt 60 ] || fail "the show lost $LOST frames while the receiver did not answer"
+pass "the show keeps its pace meanwhile ($LOST frames lost)"
+kill -KILL "$GUARD"; wait "$GUARD" 2>/dev/null || true; GUARD=""
+cli alerts test
+alerts_say 'd["webhook"].get("last_error") == "unreachable"'
 check "undelivered messages wait and say why" "$OUT" 'd["webhook"]["queued"] >= 1 and d["webhook"]["last_error"] == "unreachable"'
 echo "resident before the bundle ${before} KiB, now $(ps -o rss= -p "$DAEMON") KiB (another run)"
 end_daemon
