@@ -1,0 +1,116 @@
+namespace freemixd_main
+
+// The lighting desk on the real authority, with its project on a disk that is slow or refuses.
+
+/// No other surface is connected.
+priv layer LightingAlone: ControlSurface {
+    fn open() -> u64 { 0 }
+    fn poll_once(_now_ms: u64) {}
+    fn report() -> SurfaceReport { SurfaceReport {} }
+    fn close() {}
+}
+
+priv service LightingFault {
+    /// Refuse the next so many commands, as a full disk does.
+    fn refuse(count: u64)
+    fn refused() -> u64
+}
+
+priv struct LightingFaults { left: u64 = 0, seen: u64 = 0 }
+
+priv layer LightingDisk: freemix.ingress.Authority, LightingFault needs { freemix.ingress.Authority } {
+    let state: std.sync.Mutex<LightingFaults> = std.sync.Mutex.new(LightingFaults {})
+    fn refuse(count: u64) { state.with { mut s => s.left = count } }
+    fn refused() -> u64 { state.with { s => s.seen } }
+    fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        let full = state.with { mut s =>
+            if s.left == 0 { false } else {
+                s.left -= 1
+                s.seen += 1
+                true
+            }
+        }
+        if full { fail freemix.ingress.AuthorityError.Unavailable { detail: "no space left" } }
+        freemix.ingress.Authority.submit(caller, cmd)?
+    }
+    fn linger(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.linger(caller, cmd)? }
+    fn waiting() -> Option<freemix.ingress.ShowMark> { freemix.ingress.Authority.waiting() }
+    fn settled(mark: freemix.ingress.ShowMark, hold: bool) -> bool { freemix.ingress.Authority.settled(mark, hold) }
+    fn handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest)
+        -> freemix.ingress.HandshakeReply fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.handshake(caller, req)? }
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.snapshot()? }
+    fn events_page(after_revision: u64, max_batches: u64)
+        -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.events_page(after_revision, max_batches)? }
+}
+
+priv fn ls_level(target: freemix.automation.SurfaceFader) -> freemix.automation.SurfaceLevel needs { SurfaceShow } {
+    let targets: [freemix.automation.SurfaceFader] = [target]
+    SurfaceShow.read_surface(targets).level(target) ?? freemix.automation.SurfaceLevel { target, gain_millidb: 1, muted: false }
+}
+
+priv fn ls_gain(value: u16) -> i32 { freemix.automation.surface_gain(value, 255, -60_000, 0) }
+
+test "lighting show: on a slow disk every fader and mute arrives once, at its last value, past the edits of others" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+        let ready = ensure_daemon_bundle("light.freemix")?
+        let config = control_config_for(daemon_options("light.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
+        provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "light.freemix")?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()),
+                LightingAlone, LightingQueue.Live } { provide { LightingSurface(77) } {
+                let disk = freemix.persistence.JournalWriter.new()
+                freemix.persistence.JournalLane.begin()
+                LightingQueue.offer([ll_mute(), ll_gain(1, 40), ll_gain(2, 50)], 0)
+                for turn in 1..=20u64 { ControlSurface.poll_once(turn * 5) }
+                // Only the first one takes a place among the commands that wait for the disk.
+                let .Some(mark) = freemix.ingress.Authority.waiting() else { assert false; return }
+                assert mark.commands == 1 && DaemonMaintenance.revision() == 0
+                LightingQueue.offer([ll_gain(1, 90)], 200)
+                assert (try freemix.ingress.Authority.submit(pdt_admin(), pdt_name("other"))) is .Err(.Pending)
+                let now: u64 = 1_000
+                for _ in 0..12 {
+                    let _ = disk.turn()
+                    let _ = DaemonMaintenance.journal_turn(false)
+                    for _ in 0..3 {
+                        now += 5
+                        ControlSurface.poll_once(now)
+                    }
+                }
+                assert freemix.ingress.Authority.waiting().is_none()
+                assert ls_level(.Master).muted && ls_level(ll_strip(1)).gain_millidb == ls_gain(90)
+                assert ls_level(ll_strip(2)).gain_millidb == ls_gain(50)
+                // A mute, a name and two faders: nothing was made twice.
+                assert DaemonMaintenance.revision() == 4
+                freemix.persistence.JournalLane.close()
+                freemix.persistence.JournalLane.end()
+            } }
+        }
+    }
+}
+
+test "lighting show: what the disk refuses is sent again a few times a second and not on every turn" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+        let ready = ensure_daemon_bundle("full.freemix")?
+        let config = control_config_for(daemon_options("full.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
+        provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "full.freemix")?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()),
+                LightingAlone, LightingQueue.Live } { provide { LightingDisk } { provide { LightingSurface(78) } {
+                LightingFault.refuse(1_000)
+                LightingQueue.offer([ll_mute(), ll_gain(1, 40)], 0)
+                for turn in 0..200u64 { ControlSurface.poll_once(turn * 5) }
+                assert LightingFault.refused() == 4 && DaemonMaintenance.revision() == 0
+                LightingFault.refuse(0)
+                for turn in 200..260u64 { ControlSurface.poll_once(turn * 5) }
+                assert DaemonMaintenance.revision() == 2
+                assert ls_level(.Master).muted && ls_level(ll_strip(1)).gain_millidb == ls_gain(40)
+                // The channel that the show does not have ends there, and its neighbour does not.
+                LightingQueue.offer([ll_gain(999, 40), ll_gain(2, 60)], 2_000)
+                for turn in 400..460u64 { ControlSurface.poll_once(turn * 5) }
+                assert DaemonMaintenance.revision() == 3 && ls_level(ll_strip(2)).gain_millidb == ls_gain(60)
+            } } }
+        }
+    }
+}
