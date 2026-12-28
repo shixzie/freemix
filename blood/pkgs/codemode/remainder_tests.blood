@@ -37,7 +37,8 @@ return out.join(' ');
     provide { std.sys.Clock.Test } {
         let (report, _) = drive(code, Limits {}, false)
         assert report.fault is .None
-        let got = std.text.split(report.result[1..report.result.len() - 1], " ")
+        let shown: str = report.result[1..report.result.len() - 1].clone()
+        let got = shown.split(" ")
         assert got.len() == want.len()
         for i in 0..want.len() { assert got[i] == want[i] }
     }
