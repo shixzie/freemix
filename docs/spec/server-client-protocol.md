@@ -5501,7 +5501,10 @@ implementation). Each part adds its sentence here when it lands.
   the encoder was behind. `missing` counts omitted or unconfirmed frames
   and optional `cut_by` identifies the latest file failure. A repeated
   frame can also belong to an interrupted file. Disk writer losses stay
-  in `take.lost_frames`. Program format tokens `ffv1-422`, `dnxhr-hq` and
+  in `take.lost_frames`. `dropped_frames` less `repeated` is what no file
+  was given; the rest of `missing` was given to a file that failed. A stop
+  while the recording waits for its next file counts the ticks up to the
+  stop. Program format tokens `ffv1-422`, `dnxhr-hq` and
   `mpeg2-422` request 8-bit 4:2:2 video and 24-bit PCM in Matroska. The
   MPEG-2 profile uses independent progressive pictures.
 - A `graphics` MIDI surface button uses the fixed target

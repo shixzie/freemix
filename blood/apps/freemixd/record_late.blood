@@ -126,6 +126,13 @@ priv fn note_hole(mut d: Destination, ticks: u64) {
     d.status.missing += ticks
 }
 
+/// A take is stopped while it waits for its next file, or right after the show skipped ticks: no file gets the ticks up to the stop.
+priv fn note_open_hole(mut d: Destination) {
+    // One that has failed for good ended there, and says so.
+    if d.latched { return }
+    if d.fed is .Some(last) { note_hole(mut d, d.tick.saturating_sub(last).saturating_sub(1)) }
+}
+
 /// What a recorder counts for one take starts over.
 priv fn fresh_take(mut d: Destination) {
     d.take += 1

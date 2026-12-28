@@ -349,7 +349,10 @@ priv fn set_desired(mut d: Destination, desired: bool, show: freemix.engine.Show
             d.latched = false
             d.status.fault = .None
             d.status.failure = .None
-        } else { finish_segment(mut d, now_ms) }
+        } else {
+            note_open_hole(mut d)
+            finish_segment(mut d, now_ms)
+        }
     }
     if desired && d.segment_frames > 0 && d.segment_count >= d.segment_frames {
         finish_segment(mut d, now_ms)

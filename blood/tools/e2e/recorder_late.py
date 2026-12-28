@@ -19,6 +19,13 @@ class Daemon(show.Daemon):
         with urllib.request.urlopen(q, timeout=10) as r:
             return [d for d in json.load(r)["destinations"] if d["kind"] == "recorder"]
 
+    def told(self, slot):
+        """What a session is told of this recorder: its sample of the recorder status, and the CLI's line for people."""
+        r = self.cli("record", "status", "--json")
+        row = next((x for x in json.loads(r.stdout)["recorders"] if x["recorder"] == slot), {}) if r.returncode == 0 else {}
+        line = next((x for x in self.cli("record", "status").stdout.splitlines() if x.startswith("recorder id=%d " % slot)), "")
+        return row.get("runtime") or {}, line
+
     def camera(self):
         q = urllib.request.Request("http://127.0.0.1:%d/api/media/status" % self.http, headers={"Authorization": "Bearer " + OPERATOR})
         with urllib.request.urlopen(q, timeout=10) as r:
@@ -164,9 +171,14 @@ def stopped():
         time.sleep(8)
         check("both recorders record after an encoder was killed", running(d), [(r["state"], r.get("fault")) for r in d.recorders()])
     d.last = d.recorders()
+    slot = next((r["id"] for r in d.last if r.get("cut")), 1)
+    row, (sample, line), (whole, calm) = d.last[slot - 1], d.told(slot), d.told(3 - slot)
+    gaps = sample.get("gaps") or {}
+    check("a session is told what the files lack, and why", gaps.get("missing", 0) == row["missing"] > 0 and (gaps.get("cut_by") or {}).get("code") == "FfmpegExited", (sample, row))
+    check("the command line says the same", " unconfirmed=%d " % (row["missing"] - row["dropped"]) in line + " " and " cut_by=ffmpeg_exited" in line and " dropped=" not in line, line)
+    check("nothing is missing from the other recorder", (whole.get("gaps") or {}).get("missing", 0) == 0 and " skipped=" not in calm and " unconfirmed=" not in calm, (whole, calm))
     code, seconds, log = d.end()
     check("the daemon ends in order", code == 0, "%s after %.1f s" % (code, seconds))
-    slot = next((r["id"] for r in d.last if r.get("cut")), 1)
     parts, holes, told = judge("the late recorder", d, slot, log)
     check("its take goes on in a second and a third file", len(parts) == 3, parts)
     check("each cut is told once", len(told) == 2, told)
@@ -249,6 +261,8 @@ def full():
         check("with room again, a start starts", r.returncode == 0, (r.stderr + r.stdout).strip()[:200])
         time.sleep(4)
         check("both recorders record", running(d), [(x["state"], x.get("fault")) for x in d.recorders()])
+        sample, line = d.told(2)
+        check("the new take is told without the gaps of the one before", sample["take"]["number"] > 1 and (sample.get("gaps") or {}).get("missing", 0) == 0 and " cut_by=" not in line, (sample, line))
         code, seconds, log = d.end()
         check("the daemon ends in order", code == 0, "%s after %.1f s" % (code, seconds))
         check("what was recorded before is kept", len(glob.glob(room + "/b*.mp4")) == 2, sorted(os.listdir(room)))

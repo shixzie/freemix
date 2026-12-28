@@ -326,7 +326,14 @@ priv fn remote_recorder_text(s: freemix.protocol.RecorderStatusSample) -> str {
         if take.lost_frames > 0 { out.push(" disk_lost=${take.lost_frames}") }
         if take.refused is .Some(why) { out.push(" refused=${remote_clean(why)}") }
     }
-    if s.dropped_frames > 0 { out.push(" dropped=${s.dropped_frames}") }
+    if s.skipped_frames() > 0 { out.push(" skipped=${s.skipped_frames()}") }
+    if s.unconfirmed_frames() > 0 { out.push(" unconfirmed=${s.unconfirmed_frames()}") }
+    if s.gaps is .Some(g) {
+        if g.cut_by is .Some(why) { out.push(" cut_by=${why.token()}") }
+        // These are in the file, twice.
+        if g.repeated > 0 { out.push(" repeated=${g.repeated}") }
+        if g.silent > 0 { out.push(" silent=${g.silent}") }
+    }
     if s.free_bytes is .Some(n) { out.push(" free_bytes=${n}") }
     if s.remaining_seconds is .Some(n) { out.push(" remaining_seconds=${n}") }
     if s.failure is .Some(f) { out.push(" failure=${f.token()}") }
