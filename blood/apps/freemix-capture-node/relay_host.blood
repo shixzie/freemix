@@ -281,6 +281,16 @@ priv fn host_close(mut h: RelayHost, stream: u64) needs { freemix.process.Proces
     }
 }
 
+/// The microphone of a running camera comes or goes.
+priv fn host_sound(mut h: RelayHost, stream: u64, sound: Option<freemix.capture_node.RelaySound>)
+    needs { std.sys.Stdio, freemix.process.Processes, Desktop } {
+    host_hush(mut h, stream)
+    if sound is .Some(s) {
+        if host_listen(mut h, stream, s) { host_say("the microphone joins the camera") }
+        else { host_trouble(mut h, "the microphone could not join the camera") }
+    } else { host_say("the microphone is gone; the camera goes on without it") }
+}
+
 priv fn host_events(mut h: RelayHost) needs { std.sys.Stdio, freemix.process.Processes, Desktop } {
     for e in h.node.take_events() {
         match e {
@@ -297,13 +307,7 @@ priv fn host_events(mut h: RelayHost) needs { std.sys.Stdio, freemix.process.Pro
                     h.node.end(stream)
                 }
             }
-            .Sound { stream, sound } => {
-                host_hush(mut h, stream)
-                if sound is .Some(s) {
-                    if host_listen(mut h, stream, s) { host_say("the microphone joins the camera") }
-                    else { host_trouble(mut h, "the microphone could not join the camera") }
-                } else { host_say("the microphone is gone; the camera goes on without it") }
-            }
+            .Sound { stream, sound } => host_sound(mut h, stream, sound),
             .Stop { stream, reason, .. } => {
                 if (h.feeds.any { f => f.stream == stream }) || (h.shares.any { f => f.stream == stream }) { host_say("stopped sharing (${std.text.show(reason)})") }
                 host_close(mut h, stream)
