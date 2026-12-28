@@ -109,7 +109,7 @@ priv fn start_function(sender: FunctionSender, caller: freemix.ingress.CallerCon
     if call.op.reads_show() && desk.parked > 0 {
         // Those that wait go on first, also if the disk has just finished: they may still have something to do here.
         if parked.mark is .None { parked.mark = .Some(freemix.ingress.ShowMark { commands: 0, appends: 0 }) }
-    } else if parked.turn(.Some(move seen), mut desk, mut sequence, now) is .Some(done) { return .Done(done.clone(), parked.left.clone()) }
+    } else if turn_function(mut parked, .Some(move seen), mut desk, mut sequence, now) is .Some(done) { return .Done(done.clone(), parked.left.clone()) }
     if parked.row.is_none() { parked.settings = .Some(kept_settings(desk.presets)) }
     take_place(mut desk, parked)
     .Parked(move parked)
@@ -137,7 +137,7 @@ priv fn turn_unheard(mut desk: VmixDesk, mut sequence: u64, now: u64, mut ended:
         // Never too late: whoever was to be told has been told.
         left.since = now
         let role = left.second
-        if left.turn(.None, mut desk, mut sequence, now).is_some() {
+        if turn_function(mut left, .None, mut desk, mut sequence, now).is_some() {
             if left_behind(left) is .Some(row) { ended.push(move row) }
             continue
         }
@@ -149,7 +149,7 @@ priv fn turn_unheard(mut desk: VmixDesk, mut sequence: u64, now: u64, mut ended:
 }
 
 /// Goes as far as the function can now. None: it still waits.
-fn ParkedFunction.turn(mut parked: ParkedFunction, move first: Option<ShowSeen>, mut desk: VmixDesk, mut sequence: u64, now: u64) -> Option<Result<(), str>>
+priv fn turn_function(mut parked: ParkedFunction, move first: Option<ShowSeen>, mut desk: VmixDesk, mut sequence: u64, now: u64) -> Option<Result<(), str>>
     needs { freemix.api.VmixHost } {
     let seen = move first
     loop {
@@ -243,7 +243,7 @@ fn ParkedFunction.words(parked: ParkedFunction, error: freemix.api.ApiError) -> 
 }
 
 /// An earlier function of the same sender has left this on the mixes.
-fn ParkedFunction.learn(mut parked: ParkedFunction, earlier: freemix.ingress.PreviewBook) {
+priv fn teach_function(mut parked: ParkedFunction, earlier: freemix.ingress.PreviewBook) {
     if parked.begun { return }
     if parked.call.aimed is .Some(known) {
         let book = known.clone()
@@ -270,11 +270,11 @@ priv fn pass_on(mut peers: Vec<Peer>, mut presses: Vec<KeyPress>, left: LeftBehi
         .Token(_) => for i in 0..peers.len() {
             let .Some(taken) = peers[i].parked.take() else { continue }
             let waits = move taken
-            if waits.sender == left.sender && waits.came > left.came { waits.learn(left.book) }
+            if waits.sender == left.sender && waits.came > left.came { teach_function(mut waits, left.book) }
             peers[i].parked = .Some(move waits)
         },
         .Session(id) => for i in 0..presses.len() {
-            if presses[i].session == id && !presses[i].done { presses[i].learn(left.book) }
+            if presses[i].session == id && !presses[i].done { teach_press(mut presses[i], left.book) }
         },
     }
 }
@@ -305,7 +305,7 @@ priv fn turn_parked(mut s: LoopState, now: u64) needs { std.sys.Net, freemix.ser
     let presses = std.mem.replace(mut s.vmix.presses, [])
     for i in 0..presses.len() {
         if press_wanted(presses[i]) {
-            order.push((if presses[i].sent() { 0u64 } else { 1u64 }, presses[i].since, peers + i))
+            order.push((if press_sent(presses[i]) { 0u64 } else { 1u64 }, presses[i].since, peers + i))
             continue
         }
         if presses[i].parked.take() is .Some(function) { leave_function(mut s.vmix, move function) }
@@ -316,9 +316,9 @@ priv fn turn_parked(mut s: LoopState, now: u64) needs { std.sys.Net, freemix.ser
     for (_, _, i) in order {
         if i >= peers {
             if press_before(presses, i - peers) {
-                presses[i - peers].keep_place(mut s.vmix)
+                keep_press(presses[i - peers], mut s.vmix)
             } else {
-                if presses[i - peers].turn(mut s.vmix, mut s.sequence, now, sent) { sent = true }
+                if turn_press(mut presses[i - peers], mut s.vmix, mut s.sequence, now, sent) { sent = true }
                 if presses[i - peers].done { hand_over(mut presses, i - peers) }
             }
             continue
@@ -328,13 +328,13 @@ priv fn turn_parked(mut s: LoopState, now: u64) needs { std.sys.Net, freemix.ser
         // What an older one has just sent belongs to the show that this one looks at.
         if sent && parked.row.is_none() { parked.mark = freemix.ingress.Authority.waiting() }
         let (begins, role) = (parked.row.is_none(), parked.second)
-        match parked.turn(.None, mut s.vmix, mut s.sequence, now) {
+        match turn_function(mut parked, .None, mut s.vmix, mut s.sequence, now) {
             .Some(outcome) => {
                 if !answer_function(mut s.peers[i], outcome, now) { s.peers[i].drop_now = true }
                 // Lines that its connection has sent meanwhile are for the same row.
                 if parked.sender == .Connection {
                     let left = if parked.left.is_some() { parked.left.clone() } else { parked.call.aimed.clone() }
-                    s.peers[i].own = if s.peers[i].has_lines() { move left } else { .None }
+                    s.peers[i].own = if has_lines(s.peers[i]) { move left } else { .None }
                 }
                 if left_behind(parked) is .Some(row) { pass_on(mut s.peers, mut presses, row) }
                 leave_function(mut s.vmix, move parked)

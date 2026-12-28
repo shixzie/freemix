@@ -54,7 +54,7 @@ priv fn session_functions(session: u64, id: str, functions: Vec<str>, mut desk: 
             press.answer(now)
             return
         }
-        press.keep_place(mut desk)
+        keep_press(press, mut desk)
         desk.presses.push(move press)
         return
     }
@@ -69,13 +69,13 @@ fn KeyPress.bytes(press: KeyPress) -> u64 {
 }
 
 /// For a press that waits behind another one of its session.
-fn KeyPress.keep_place(press: KeyPress, mut desk: VmixDesk) {
+priv fn keep_press(press: KeyPress, mut desk: VmixDesk) {
     desk.parked += 1
     desk.parked_bytes += press.bytes()
 }
 
 /// Whether the function that waits has sent its commands.
-fn KeyPress.sent(press: KeyPress) -> bool {
+priv fn press_sent(press: KeyPress) -> bool {
     match press.parked {
         .Some(function) => function.row.is_some(),
         .None => false,
@@ -110,16 +110,16 @@ fn KeyPress.go_on(mut press: KeyPress, mut desk: VmixDesk, mut sequence: u64, no
 
 /// Goes on with a press that waits. `fresh`: another one has just sent something, which belongs to the show that this one
 /// looks at. Answers whether this one has.
-fn KeyPress.turn(mut press: KeyPress, mut desk: VmixDesk, mut sequence: u64, now: u64, fresh: bool) -> bool
+priv fn turn_press(mut press: KeyPress, mut desk: VmixDesk, mut sequence: u64, now: u64, fresh: bool) -> bool
     needs { freemix.server.SessionServer, freemix.api.VmixHost } {
     let .Some(taken) = press.parked.take() else {
         press.go_on(mut desk, mut sequence, now)
-        return press.sent()
+        return press_sent(press)
     }
     let parked = move taken
     if fresh && parked.row.is_none() { parked.mark = freemix.ingress.Authority.waiting() }
     let (begins, role) = (parked.row.is_none(), parked.second)
-    let told = parked.turn(.None, mut desk, mut sequence, now)
+    let told = turn_function(mut parked, .None, mut desk, mut sequence, now)
     if told is .Some(outcome) {
         if parked.left.is_some() { press.seen = parked.left.clone() }
         if !parked.begun && now.saturating_sub(press.since) >= KEY_ANSWER_MS {
@@ -131,7 +131,7 @@ fn KeyPress.turn(mut press: KeyPress, mut desk: VmixDesk, mut sequence: u64, now
         }
         leave_function(mut desk, move parked)
         press.go_on(mut desk, mut sequence, now)
-        return press.sent()
+        return press_sent(press)
     }
     let sent = parked.row.is_some() && (begins || parked.second != role)
     take_place(mut desk, parked)
@@ -168,7 +168,7 @@ fn KeyPress.told(press: KeyPress, why: str) -> str {
 }
 
 /// An earlier press of the session, or one of its functions that nobody waited for any more, has left this on the mixes.
-fn KeyPress.learn(mut press: KeyPress, earlier: freemix.ingress.PreviewBook) {
+priv fn teach_press(mut press: KeyPress, earlier: freemix.ingress.PreviewBook) {
     if press.seen is .Some(known) {
         let book = known.clone()
         book.take_over(earlier)
@@ -176,7 +176,7 @@ fn KeyPress.learn(mut press: KeyPress, earlier: freemix.ingress.PreviewBook) {
     }
     let .Some(taken) = press.parked.take() else { return }
     let parked = move taken
-    parked.learn(earlier)
+    teach_function(mut parked, earlier)
     press.parked = .Some(move parked)
 }
 
@@ -197,7 +197,7 @@ priv fn hand_over(mut presses: Vec<KeyPress>, from: u64) {
     let session = presses[from].session
     let .Some(left) = presses[from].seen.clone() else { return }
     for i in from + 1..presses.len() {
-        if presses[i].session == session && !presses[i].done { presses[i].learn(left) }
+        if presses[i].session == session && !presses[i].done { teach_press(mut presses[i], left) }
     }
 }
 

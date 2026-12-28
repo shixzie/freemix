@@ -226,3 +226,42 @@ test "vmix park: a Preview that another token chose is somebody else's, and the 
         }
     }
 }
+
+test "keymap: a cut behind a function that works from Preview is refused when somebody else changed that Preview" {
+    provide { std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles } {
+        provide { PtShow } {
+            provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(Config { ports: Ports { control: .Some(0) } }) } {
+                let _ = freemix.server.SessionServer.mark_ready()?
+                let ports = SessionIo.open()?
+                defer SessionIo.close()
+                let console = std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.control ?? 0), .None)?
+                defer std.sys.Net.close_quiet(move console)
+                fs_greet(console)?
+                PtDisk.slow(true)
+                // The next one after 2 is 3. Somebody else selects 3 first, so 4 is chosen, which nobody asked for.
+                send_text(console, ask_functions("k1", ["FadeToBlack", "PreviewInputNext", "Cut"].to_vec())?)?
+                assert result_of(console, 2)?.is_none() && PtDisk.waits() == 1 && PtDisk.at_once("else-1", .SelectPreview { input: pt_input(3) })
+                for now in 3..6u64 { assert PtDisk.land(1) == 0 && result_of(console, now)?.is_none() == (now < 5) }
+                assert pt_show()? == (1u64, 4u64)
+                // Preview is put back to what was found, and the cut was meant for 4.
+                send_text(console, ask_functions("k2", ["FadeToBlack", "ActiveInput Input=2", "Cut"].to_vec())?)?
+                assert result_of(console, 10)?.is_none() && PtDisk.waits() == 1 && PtDisk.at_once("else-2", .SelectPreview { input: pt_input(3) })
+                let told: Option<freemix.protocol.CommandResult> = .None
+                for now in 11..20u64 {
+                    let _ = PtDisk.land(9)
+                    if told.is_none() { told = result_of(console, now)? }
+                }
+                assert told is .Some(.Rejected { id: "k2", message, .. }) && message.starts_with("Cut: ") && message.contains("Preview changed while this take waited")
+                assert pt_show()? == (2u64, 3u64)
+                // With nobody else, all of it goes as it was pressed.
+                send_text(console, ask_functions("k3", ["FadeToBlack", "PreviewInputNext", "Cut", "ActiveInput Input=1", "Cut"].to_vec())?)?
+                told = .None
+                for now in 21..50u64 {
+                    if told.is_none() { told = result_of(console, now)? }
+                    let _ = PtDisk.land(9)
+                }
+                assert told is .Some(.Accepted { id: "k3", .. }) && pt_show()? == (3u64, 1u64)
+            }
+        }
+    }
+}

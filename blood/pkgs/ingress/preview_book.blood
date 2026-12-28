@@ -72,6 +72,12 @@ pub fn PreviewBook.take_over(mut book: PreviewBook, earlier: PreviewBook, keep: 
     }
 }
 
+/// The Preview of a mix, if the book knows it.
+pub fn PreviewBook.preview(book: PreviewBook, mix: u8) -> Option<freemix.protocol.WireSecondaryMixSource> {
+    for row in book.rows { if row.mix == mix && row.preview_known { return row.preview } }
+    .None
+}
+
 /// The caller's own choice for the Preview of a mix.
 pub fn PreviewBook.put(mut book: PreviewBook, mix: u8, source: freemix.protocol.WireSecondaryMixSource) {
     for row in mut book.rows {
