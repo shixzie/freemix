@@ -11,9 +11,9 @@ priv const SYNC_STILL_AT: u64 = 90
 priv struct SyncCase {
     /// Ticks before the first picture.
     early: u64
-    /// Then all that are due come at once, as after a decoder's look at the stream or its wait for a key frame. Otherwise the
-    /// pictures stay as late as the first one was.
-    lump: bool = true
+    /// Pictures that then come in one tick, until they have caught up with the sound. A decoder that looked at the stream or
+    /// waited for a key frame hands over many. With one the pictures stay as late as the first one was.
+    pace: u64
     /// The pictures stop for so long, and then all of them come.
     still: u64 = 0
 }
@@ -24,7 +24,7 @@ priv fn sync_case_ticks(c: SyncCase) -> u64 { c.early + c.still + 140 }
 priv fn sync_case_due(c: SyncCase, t: u64) -> u64 {
     if t < c.early { return 0 }
     if c.still > 0 && t >= SYNC_STILL_AT && t < SYNC_STILL_AT + c.still { return SYNC_STILL_AT }
-    if c.lump { t + 1 } else { t + 1 - c.early }
+    std.num.min<u64>(t + 1, (t + 1 - c.early) * c.pace)
 }
 
 priv fn sync_picture(bytes: u64, n: u64) -> Vec<u8> {
@@ -52,11 +52,12 @@ priv fn sync_note(mut seen: SyncSeen, picture: [u8], sound: [f32]) {
 /// The cases that both listeners must pass. 37 and 51 ticks are what FFmpeg handed over before a real RTMP publisher's first
 /// picture, 65 with a key frame every two seconds; an SRT caller that joins in the middle waits for the next key frame.
 priv fn sync_cases() -> Vec<SyncCase> {
-    [SyncCase { early: 0 }, SyncCase { early: 23 }, SyncCase { early: 37 }, SyncCase { early: 51 }, SyncCase { early: 65 },
-        SyncCase { early: 200 }, SyncCase { early: 12, lump: false }, SyncCase { early: 40, lump: false }, SyncCase { early: 0, still: 200 }]
+    [SyncCase { early: 0, pace: 1 }, SyncCase { early: 37, pace: 2 }, SyncCase { early: 51, pace: 2 }, SyncCase { early: 23, pace: 1_000 },
+        SyncCase { early: 37, pace: 1_000 }, SyncCase { early: 51, pace: 1_000 }, SyncCase { early: 65, pace: 1_000 }, SyncCase { early: 200, pace: 1_000 },
+        SyncCase { early: 12, pace: 1 }, SyncCase { early: 40, pace: 1 }, SyncCase { early: 0, pace: 1_000, still: 200 }]
 }
 
-priv fn sync_case_name(c: SyncCase) -> str { "${c.early} ticks early, at once ${std.text.show(c.lump)}, still ${c.still}" }
+priv fn sync_case_name(c: SyncCase) -> str { "${c.early} ticks early, ${c.pace} a tick, still ${c.still}" }
 
 priv fn sync_rtmp_run(plan: RtmpPublishPlan, c: SyncCase) -> SyncSeen {
     let r = RtmpReader { plan: plan.clone(), most: rtmp_room(plan, 1), child: .Some(1) }
