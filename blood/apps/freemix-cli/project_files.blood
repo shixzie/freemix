@@ -154,14 +154,16 @@ priv fn parse_project(args: [str]) -> ProjectCli fails { CliUsageError } {
 
 // ---- Before anything is read -----------------------------------------------
 
+priv fn project_bare(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    path[0..end].clone()
+}
+
 /// The real place of what the operator names. The workflow takes only whole paths, without `.` and `..`.
 priv fn project_place(path: str) -> str needs { std.sys.Fs } fails { CliFailure } {
     if path.contains("\\") { fail CliFailure.domain("a path here cannot have a backslash: ${path}") }
-    let text = path.clone()
-    while text.len() > 1 && text.ends_with("/") {
-        let shorter = text[0..text.len() - 1].clone()
-        text = shorter
-    }
+    let text = project_bare(path)
     let folder = std.sys.Fs.resolve(freemix.persistence.path_parent(text)) catch {
         _ => fail CliFailure.domain("the folder that holds `${path}` cannot be used")
     }
@@ -177,7 +179,11 @@ priv fn project_root(path: str) -> str needs { std.sys.Fs } fails { CliFailure }
 /// A project that somebody else may have written: a child reads it before this process does.
 priv fn project_trusted(path: str) -> str needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     let root = project_root(path)?
-    if freemix.vetting.refuse_project(root) is .Some(fault) { fail CliFailure.domain(fault.message()) }
+    if freemix.vetting.refuse_project(root) is .Some(fault) {
+        // `append` has two of them.
+        let why = fault.message()
+        fail CliFailure.domain("the project `${root}` cannot be used: ${why}")
+    }
     root
 }
 
@@ -220,16 +226,30 @@ priv fn project_ready(work: ProjectWork) -> ProjectWork needs { freemix.vetting.
                 .Show => .Show,
                 .Prune => .Prune,
                 .Add { path } => .Add { path: project_trusted(path)? },
-                .Forget { path } => .Forget { path: project_forgotten(path) },
+                .Forget { path } => .Forget { path: path.clone() },
             }
             ProjectWork.Recent { list: file, change: next }
         },
     }
 }
 
-/// Its folder may be gone, which is a reason to forget it. Then the name has to do.
-priv fn project_forgotten(path: str) -> str needs { std.sys.Fs } {
-    match (try project_place(path)) { .Ok(root) => root.clone(), .Err(_) => path.clone() }
+/// What a listed project may be called: as the operator wrote it, which is how the list shows it, and by its real place.
+/// The two differ once a folder above it has become a link. The folder may also be gone, a reason to forget the project.
+priv fn project_names(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = [project_bare(path)]
+    if (try project_place(path)) is .Ok(root) { out.push(root.clone()) }
+    out
+}
+
+/// A copy is given its project.json last. A process that was killed before that leaves the lock file and some assets. A
+/// journal or an autosave is something to rescue, so then nobody is told to delete the folder.
+priv fn project_cut_off(root: str) -> bool needs { std.sys.Fs } {
+    for name in ["project.json", "journal", "autosave"] { if !project_absent("${root}/${name}") { return false } }
+    (try std.sys.Fs.lstat("${root}/.writer.lock")).is_ok()
+}
+
+priv fn project_absent(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) { .Ok(_) => false, .Err(e) => e.kind == .NotFound }
 }
 
 // ---- What it says ----------------------------------------------------------
@@ -343,6 +363,17 @@ priv fn project_failure(fault: freemix.persistence.WorkflowFault, clean: bool = 
     CliFailure { code, message: if clean { why } else { "${why}; files of the failed operation may remain" } }
 }
 
+/// The same faults of the list, which is no project.
+priv fn project_list_failure(fault: freemix.persistence.WorkflowFault) -> CliFailure {
+    match fault {
+        .Busy => CliFailure.domain("another program is changing the list; try again"),
+        .InvalidPath => CliFailure.domain("the path of the list cannot be used"),
+        .DestinationInBundle => CliFailure.domain("the list must lie outside project folders"),
+        .Storage => CliFailure.domain("the list cannot be read or written; it must be an ordinary file of at most ${freemix.persistence.MAX_RECENT_PROJECTS_BYTES} bytes, not a folder or a link, and the disk must allow it"),
+        _ => project_failure(fault),
+    }
+}
+
 // ---- The work --------------------------------------------------------------
 
 priv fn project_do_check(path: str, json: bool) -> str needs { std.sys.Fs } fails { CliFailure } {
@@ -359,7 +390,14 @@ priv fn project_do_check(path: str, json: bool) -> str needs { std.sys.Fs } fail
 
 priv fn project_do_create(request: freemix.persistence.CreateRequest, json: bool, proceed: |u64| -> bool from { proceed }) -> str
     needs { std.sys.Fs } fails { CliFailure } {
-    let made = freemix.persistence.create_project(request, proceed) catch { e => fail project_failure(e.fault, e.clean) }
+    let made = freemix.persistence.create_project(request, proceed) catch {
+        e => {
+            if e.fault is .DestinationExists && project_cut_off(request.destination) {
+                fail CliFailure.domain("the destination has no project.json, perhaps from a copy that was cut off; if nothing is being copied there now, delete that folder and try again")
+            }
+            fail project_failure(e.fault, e.clean)
+        }
+    }
     let a = ProjectCreateAnswer { project: made.root.clone(), name: made.name.clone(), files: made.files, bytes: made.bytes,
         left_out: made.left_out, private_settings: project_private_count(made.private_settings) }
     if json { "${std.json.encode(a)}\n" } else { project_create_text(a, request.origin is .Template { .. }) }
@@ -421,7 +459,7 @@ priv fn project_do(work: ProjectWork, max_bytes: u64, json: bool, proceed: |u64|
 priv fn project_recent(list: str, change: ProjectListChange) -> Vec<freemix.persistence.RecentStatus>
     needs { std.sys.Fs, std.sys.Clock } fails { CliFailure } {
     if change is .Show {
-        let rows = freemix.persistence.read_recent(list) catch { fault => fail project_failure(fault) }
+        let rows = freemix.persistence.read_recent(list) catch { fault => fail project_list_failure(fault) }
         return rows
     }
     let next: freemix.persistence.RecentChange = match change {
@@ -432,12 +470,14 @@ priv fn project_recent(list: str, change: ProjectListChange) -> Vec<freemix.pers
             .Opened { path: seen.root.clone(), name: seen.name.clone(), at_unix_ms: if ns > 0 { (ns / 1_000_000).to_u64() } else { 0 } }
         },
         .Forget { path } => {
-            let known = freemix.persistence.read_recent(list) catch { fault => fail project_failure(fault) }
-            if !(known.any { row => row.project.path == path }) { fail CliFailure.domain("the list has no project `${path}`; nothing was changed") }
-            .Forget { path: path.clone() }
+            let known = freemix.persistence.read_recent(list) catch { fault => fail project_list_failure(fault) }
+            let found: Option<str> = .None
+            for name in project_names(path) { if found.is_none() && (known.any { row => row.project.path == name }) { found = .Some(name.clone()) } }
+            let .Some(listed) = found else { fail CliFailure.domain("the list has no project `${path}`; nothing was changed") }
+            .Forget { path: listed.clone() }
         },
     }
-    freemix.persistence.change_recent(list, next) catch { fault => fail project_failure(fault) }
+    freemix.persistence.change_recent(list, next) catch { fault => fail project_list_failure(fault) }
 }
 
 priv fn project_recent_rows(rows: Vec<freemix.persistence.RecentStatus>) -> Vec<ProjectRecentRow> {
@@ -452,7 +492,7 @@ priv fn project_recent_rows(rows: Vec<freemix.persistence.RecentStatus>) -> Vec<
 // ---- The command -----------------------------------------------------------
 
 priv fn project_call(args: [str]) -> ProjectCli fails { CliFailure } {
-    parse_project(args) catch { e => fail CliFailure { code: 2, message: "${e.message}\nrun `freemix-cli help` for usage" } }
+    parse_project(args) catch { e => fail CliFailure { code: 2, message: e.message.clone() } }
 }
 
 priv fn project_goes_on(watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
@@ -463,14 +503,25 @@ priv fn project_run(args: [str]) -> CliOutcome
     needs { freemix.vetting.FileTrial, std.sys.Fs, std.sys.Clock, std.sys.Signals } fails { CliFailure } {
     let call = project_call(args)?
     let work = project_ready(call.work)?
+    let most = call.max_mib * PROJECT_MIB
+    // Nothing to clean up here, so Ctrl+C ends these as usual, also while a disk hangs.
+    if work is .Check { .. } | .Recent { .. } { return project_do(work, most, call.json, |_bytes| true)? }
     // Not earlier: while a child reads, Ctrl+C has to end us as usual, not to look like a file that the child failed on.
     let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]) catch {
         _ => fail CliFailure.domain("Ctrl+C cannot be watched for; nothing was changed")
     }
     defer { std.sys.Signals.close(move watcher) ?? () }
-    project_do(work, call.max_mib * PROJECT_MIB, call.json, |_bytes| project_goes_on(watcher))?
+    project_do(work, most, call.json, |_bytes| project_goes_on(watcher))?
+}
+
+/// Every refusal of `project` passes here. It may repeat what a foreign file says, so nothing in it may drive the terminal
+/// or begin a line of its own.
+priv fn project_refused(e: CliFailure) -> CliOutcome {
+    let text = "error: ${remote_clean(e.message)}"
+    if e.code == 2 { text.push("\nrun `freemix-cli help` for usage") }
+    CliOutcome.failure(e.code, text)
 }
 
 pub fn run_project(args: [str]) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs, std.sys.Clock, std.sys.Signals } {
-    project_run(args) catch { e => CliOutcome.failure(e.code, "error: ${e.message}") }
+    project_run(args) catch { e => project_refused(e) }
 }

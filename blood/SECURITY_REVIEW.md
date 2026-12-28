@@ -313,8 +313,10 @@ side read the project. The tests are in `pkgs/vetting/pack_tests.blood`, `pkgs/c
 
 Still open:
 
-- The program reads the named files again after the verdict. Whoever can change the folder at that moment is read without a
-  child. For modules this is closed: they are known by their digests.
+- The program reads the named files again after the verdict. Whoever can change the folder between the two is read without a
+  child. Mostly that is a moment. With `freemix-cli project` it can be minutes: `append` has the second project tried after the
+  first, and `relink` and `append` read the project once more after they have copied the media. For modules this is closed: they
+  are known by their digests. The list of `project recent` goes through a child of its own, with the same gap.
 - The list of the names, `vet_named` in `pack.blood`, must be kept in step with the readers by hand.
 - `.drawn-*.json` and what a recording leaves behind are parsed in the daemon without a child; see section 5.2.
 - The number of autosaves that the daemon searches at the start has no limit.

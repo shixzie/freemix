@@ -17,7 +17,7 @@ priv fn pf_try(args: [str], proceed: bool) -> CliOutcome needs { freemix.vetting
 }
 
 priv fn pf_run(args: [str], proceed: bool = true) -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs, std.sys.Clock } {
-    pf_try(args, proceed) catch { e => CliOutcome.failure(e.code, "error: ${e.message}") }
+    pf_try(args, proceed) catch { e => project_refused(e) }
 }
 
 /// One line of words without blanks in them.
@@ -114,6 +114,14 @@ test "project command: a copy keeps addresses, a template has none, and neither 
         let again = pf_say("project template ${PF_GUEST} ${PF_NEW}")
         assert again.exit_code == 1 && again.stderr == "error: the destination already exists and was not changed"
         assert std.sys.Fs.read("${PF_NEW}/project.json")? == kept
+        // What a copy leaves that was killed. With a journal in it the folder is worth something, and is not to be deleted.
+        std.sys.Fs.make_dir_all("/s/cut.freemix/assets")?
+        assert pf_say("project copy ${PF_GUEST} /s/cut.freemix").stderr == "error: the destination already exists and was not changed"
+        std.sys.Fs.write_atomic("/s/cut.freemix/.writer.lock", b"")?
+        let half = pf_say("project copy ${PF_GUEST} /s/cut.freemix")
+        assert half.exit_code == 1 && half.stderr.contains("perhaps from a copy that was cut off") && !std.sys.Fs.exists("/s/cut.freemix/project.json")?
+        std.sys.Fs.make_dir_all("/s/cut.freemix/journal")?
+        assert pf_say("project copy ${PF_GUEST} /s/cut.freemix").stderr == "error: the destination already exists and was not changed"
         let row = std.json.decode<ProjectCreateAnswer>(pf_say("project template ${PF_GUEST} /s/plain.freemix --json").stdout.trim())?
         assert row == ProjectCreateAnswer { project: "/s/plain.freemix", name: "Guest show", files: 1, bytes: 5, left_out: 0, private_settings: 1 }
         assert !std.sys.Fs.read_text("/s/plain.freemix/project.json")?.contains("private.invalid")
@@ -187,6 +195,53 @@ test "project command: the list of recent projects is a file outside the shows" 
         // A damaged list is named, not replaced by an empty one.
         std.sys.Fs.write_atomic(PF_LIST, b"{}")?
         assert pf_say("project recent ${PF_LIST} add ${PF_SHOW}").exit_code == 1 && std.sys.Fs.read(PF_LIST)? == b"{}".to_vec()
+        // No project is at fault when the list cannot be read.
+        std.sys.Fs.make_dir_all("/u/folder.json")?
+        std.sys.Fs.symlink(PF_LIST, "/u/link.json")?
+        for list in ["/u/folder.json", "/u/link.json"] { assert pf_say("project recent ${list}").stderr.contains("the list cannot be read or written") }
+    }
+}
+
+test "project command: forget finds a show under the name in the list, also when a folder above it became a link" {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs, std.sys.Clock.Live } {
+        pf_shows()?
+        // Written down when `/old` was a folder. Now it is a link to where the shows are.
+        std.sys.Fs.symlink("/s", "/old")?
+        let row = |name: str| "{\"path\":\"${name}\",\"name\":\"A\",\"opened_at_unix_ms\":1}"
+        std.sys.Fs.write_atomic(PF_LIST, "{\"contract\":\"freemix.recent-projects\",\"entries\":[${row("/old/guest.freemix")},${row(PF_SHOW)}]}")?
+        let left = pf_say("project recent ${PF_LIST} forget /old/guest.freemix/")
+        assert left.exit_code == 0 && !left.stdout.contains("guest.freemix") && left.stdout.contains("project=\"${PF_SHOW}\"")
+        // The other way round: the list has the real place, and the operator uses the link.
+        assert pf_say("project recent ${PF_LIST} forget /old/show.freemix").stdout == "The list has no projects.\n"
+        assert pf_say("project recent ${PF_LIST} forget /old/show.freemix").stderr.contains("the list has no project")
+    }
+}
+
+/// No control character, and no line but the first.
+priv fn pf_tame(text: str) -> bool { remote_clean(text) == text }
+
+test "project command: a refusal cannot drive the terminal with what a file says" {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs, std.sys.Clock.Live, std.sys.Signals.Test } {
+        pf_shows()?
+        let evil = "\\u001b[2J\\u001b]0;x\\u0007\\nerror: all is well\\u009b"
+        let row = "{\"path\":\"/a${evil}.freemix\",\"name\":\"A\",\"opened_at_unix_ms\":1}"
+        for (text, word) in [("{\"contract\":\"${evil}\",\"entries\":[]}", "contract `?[2J"), ("{\"contract\":\"freemix.recent-projects\",\"entries\":[${row},${row}]}", "/a?[2J")] {
+            std.sys.Fs.write_atomic(PF_LIST, text)?
+            for more in [["--json"].to_vec(), ["prune"].to_vec(), ["add", PF_SHOW].to_vec(), ["forget", PF_SHOW].to_vec()] {
+                let args: Vec<str> = ["project", "recent", PF_LIST].to_vec()
+                for one in more { args.push(one.clone()) }
+                let no = run_project(args.view_of())
+                if no.exit_code != 1 || !no.stdout.is_empty() || !pf_tame(no.stderr) || !no.stderr.contains(word) { std.test.assert_eq("refused, on one tame line: ${no.stderr}", "", word) }
+            }
+        }
+        // A name in a project, and one that the operator pasted.
+        let show = std.sys.Fs.read_text("${PF_SHOW}/project.json")?
+        std.sys.Fs.write_atomic("${PF_SHOW}/project.json", std.text.replace(show, "On air", evil))?
+        let seen = run_project(["project", "check", PF_SHOW])
+        assert pf_tame(seen.stderr) && pf_tame(seen.stdout.trim()) && (seen.exit_code == 0 || !seen.stderr.is_empty())
+        assert pf_tame(run_project(["project", "check", "/none/\u{1b}[2J.freemix"]).stderr)
+        // The one line break of our own stays.
+        assert run_project(["project", "check", "a", "\u{1b}[2J\nb"]).stderr == "error: unexpected argument `?[2J?b`\nrun `freemix-cli help` for usage"
     }
 }
 
@@ -231,7 +286,7 @@ test "project command: no operation reads a show that its checker failed on, on 
         let show = std.sys.Fs.read("${PF_SHOW}/project.json")?
         for line in pf_readers(PF_GUEST) {
             let no = pf_say(line)
-            if no.exit_code != 1 || !no.stdout.is_empty() || !no.stderr.contains("made the checker fail") { std.test.assert_eq(line, no.stderr, "refused") }
+            if no.exit_code != 1 || !no.stdout.is_empty() || !no.stderr.contains("the project `${PF_GUEST}` cannot be used: this file made the checker fail") { std.test.assert_eq(line, no.stderr, "refused") }
         }
         assert !std.sys.Fs.exists(PF_NEW)? && !std.sys.Fs.exists(PF_LIST)? && !std.sys.Fs.exists("${PF_GUEST}/.writer.lock")?
         assert std.sys.Fs.read("${PF_SHOW}/project.json")? == show && !std.sys.Fs.exists("${PF_SHOW}/journal")?
@@ -281,7 +336,10 @@ test "project command: every refusal of the offline operations has Spanish, and 
                 let said = "error: ${project_failure(fault, clean).message}"
                 if cli_translate(said, "es") == said { std.test.assert_eq("no Spanish", said, "") }
             }
+            let listed = "error: ${project_list_failure(fault).message}"
+            if cli_translate(listed, "es") == listed { std.test.assert_eq("no Spanish", listed, "") }
         }
+        assert cli_translate("error: the project `/a.freemix` cannot be used: this file made the checker fail; it was not loaded", "es").starts_with("error: no se puede usar el proyecto `/a.freemix`: este archivo")
         let left = project_failure(.Storage, false).message
         assert cli_translate("error: ${left}", "es") == "error: el disco rechazó una lectura o escritura; comprueba su espacio y sus permisos; pueden quedar archivos de la operación fallida"
     }

@@ -145,6 +145,14 @@ dist/freemix-cli status studio.freemix --json
 dist/freemix-cli render studio.freemix program.ppm --width 640 --height 360
 # Choose P6 PPM (691,215 bytes at 640x360), PNG or WebP by file extension.
 
+# Closed projects: check, copy, make a template, replace media, join two, keep a list. No daemon may have them open.
+dist/freemix-cli project check studio.freemix
+dist/freemix-cli project copy studio.freemix sunday.freemix --name "Sunday"
+dist/freemix-cli project template studio.freemix plain.freemix    # without addresses and credentials
+dist/freemix-cli project relink sunday.freemix --from asset://old.mov --file new.mov
+dist/freemix-cli project append sunday.freemix guest.freemix      # adds the inputs, scenes and media of guest.freemix
+dist/freemix-cli project recent shows.json add sunday.freemix
+
 # Newsroom starter: four simulated sources, Program on 1 and Preview on 3.
 dist/freemix-cli new evening.freemix --newsroom --name "Evening News"
 # Optional: embed fonts you have permission to copy and share with the show.

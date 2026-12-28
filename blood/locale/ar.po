@@ -8305,6 +8305,26 @@ msgctxt "cli.e3e03797f7c1"
 msgid "recent project `{a}` is listed twice"
 msgstr "المشروع الحديث `{a}` مذكور مرتين"
 
+msgctxt "cli.e4ffb191de91"
+msgid "the project `{a}` cannot be used: {why}"
+msgstr "لا يمكن استخدام المشروع `{a}`: {why}"
+
+msgctxt "cli.b5b3170ab28b"
+msgid "the destination has no project.json, perhaps from a copy that was cut off; if nothing is being copied there now, delete that folder and try again"
+msgstr "لا يوجد project.json في الوجهة، ربما بسبب نسخ انقطع؛ إذا لم يكن شيء يُنسخ إليها الآن فاحذف ذلك المجلد وحاول مرة أخرى"
+
+msgctxt "cli.1c5181a41689"
+msgid "another program is changing the list; try again"
+msgstr "برنامج آخر يغيّر القائمة؛ حاول مرة أخرى"
+
+msgctxt "cli.0cf85d044e22"
+msgid "the path of the list cannot be used"
+msgstr "لا يمكن استخدام مسار القائمة"
+
+msgctxt "cli.e8b0ff3bec15"
+msgid "the list cannot be read or written; it must be an ordinary file of at most {a} bytes, not a folder or a link, and the disk must allow it"
+msgstr "لا يمكن قراءة القائمة أو كتابتها؛ يجب أن تكون ملفًا عاديًا لا يزيد على {a} بايت، لا مجلدًا ولا رابطًا، وأن يسمح القرص بذلك"
+
 msgctxt "cli.f18d4fddb12f"
 msgid "script try ID tells what a script would do if it were started now. It runs on a copy: nothing goes on air or is saved."
 msgstr "يبيّن script try ID ما كان النص البرمجي سيفعله لو بدأ الآن. يعمل على نسخة: لا شيء يخرج على الهواء ولا يُحفظ."

@@ -167,5 +167,15 @@ priv fn cli_project_phrases() -> Vec<(str, str)> {
             "el formato `{a}` de la lista de proyectos recientes no es `{b}`"),
         ("recent project `{a}` is listed twice",
             "el proyecto reciente `{a}` está dos veces en la lista"),
+        ("the project `{a}` cannot be used: {why}",
+            "no se puede usar el proyecto `{a}`: {why}"),
+        ("the destination has no project.json, perhaps from a copy that was cut off; if nothing is being copied there now, delete that folder and try again",
+            "el destino no tiene project.json, quizá por una copia interrumpida; si ahora no se está copiando nada allí, elimina esa carpeta e inténtalo otra vez"),
+        ("another program is changing the list; try again",
+            "otro programa está cambiando la lista; inténtalo otra vez"),
+        ("the path of the list cannot be used",
+            "no se puede usar la ruta de la lista"),
+        ("the list cannot be read or written; it must be an ordinary file of at most {a} bytes, not a folder or a link, and the disk must allow it",
+            "no se puede leer o escribir la lista; debe ser un archivo normal de {a} bytes como máximo, no una carpeta ni un enlace, y el disco debe permitirlo"),
     ].to_vec()
 }

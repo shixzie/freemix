@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import time
@@ -235,6 +236,55 @@ def template_and_relink(asset):
     print("  a template without the private address; a relink by a file and by an asset; three refusals that changed nothing")
 
 
+def refused(words, *args, code=1):
+    """What a refusal of the command line says: one line, and nothing on standard output."""
+    proc = subprocess.run([BIN / "freemix-cli", "project", *args], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          env=dict(os.environ, HOME=str(TOP)), timeout=60)
+    assert proc.returncode == code and words in proc.stderr and not proc.stdout, (args, words, proc.returncode, proc.stdout, proc.stderr)
+    assert all(ch.isprintable() for ch in proc.stderr.removesuffix("\n")), (args, "a refusal is one line without control characters", proc.stderr)
+    return proc.stderr
+
+
+def locked(asset):
+    """Somebody else holds the project, then the list: every command that takes that lock says so and leaves everything as it was."""
+    made, recent, before = WORK / "None.freemix", WORK / "none.json", (tree(SOURCE), tree(TARGET))
+    calls = (["check", SOURCE], ["copy", SOURCE, made], ["template", SOURCE, made], ["relink", SOURCE, "--from", "asset://sound.wav", "--file", asset],
+             ["relink", SOURCE, "--from", "asset://sound.wav", "--asset", "asset://sound.wav"], ["append", SOURCE, TARGET], ["append", TARGET, SOURCE],
+             ["recent", recent, "add", SOURCE])
+    with (SOURCE / ".writer.lock").open("rb+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for call in calls:
+            refused("the project is open in another program", *call)
+            refused("the project is open in another program", *call, "--json")
+    assert (tree(SOURCE), tree(TARGET)) == before and not made.exists() and not recent.exists(), "a refused command changed something"
+    run(BIN / "freemix-cli", "project", "recent", recent, "add", SOURCE)
+    kept = recent.read_bytes()
+    with (WORK / f".{recent.name}.lock").open("rb+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for call in (["add", TARGET], ["forget", SOURCE], ["prune"]): refused("another program is changing the list", "recent", recent, *call)
+        run(BIN / "freemix-cli", "project", "recent", recent)
+    assert recent.read_bytes() == kept
+    print("  eight commands refuse a project that is open elsewhere, three a list that is being changed")
+
+
+def hostile_lists():
+    """What a foreign list says in a refusal must not reach the terminal as it is."""
+    evil = "\x1b[2J\x1b]0;x\x07\nerror: all is well\x9b"
+    row = {"path": f"/a{evil}.freemix", "name": "A", "opened_at_unix_ms": 1}
+    recent = WORK / "hostile.json"
+    for body in ({"contract": evil, "entries": []}, {"contract": "freemix.recent-projects", "entries": [row, row]}):
+        recent.write_text(json.dumps(body))
+        kept = recent.read_bytes()
+        for more in ([], ["--json"], ["add", TARGET], ["prune"], ["forget", TARGET]): refused("?[2J", "recent", recent, *more)
+        assert recent.read_bytes() == kept
+    link, folder, long = WORK / "link.json", WORK / "folder.json", WORK / "long.json"
+    link.symlink_to(recent)
+    folder.mkdir()
+    long.write_bytes(b" " * (512 * 1024 + 1))
+    for path in (link, folder, long): refused("the list cannot be read or written", "recent", path)
+    print("  a list with terminal codes in it, a link, a folder and a file that is too long are refused in plain words")
+
+
 def command_line_only():
     """What only a terminal has: names relative to a folder, Ctrl+C and languages."""
     cli = BIN / "freemix-cli"
@@ -246,26 +296,36 @@ def command_line_only():
     with (show / "assets" / "long.mov").open("wb") as out:
         out.truncate(16 << 30)
     copy = WORK / "Cut off.freemix"
-    proc = subprocess.Popen([cli, "project", "copy", show, copy], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, env=dict(os.environ, HOME=str(TOP)))
-    try:
-        until = time.monotonic() + 30
-        while not (copy / "assets" / "long.mov").exists():
-            assert proc.poll() is None and time.monotonic() < until, "the copy did not begin"
-            time.sleep(0.01)
-        proc.send_signal(signal.SIGINT)
-        _, err = proc.communicate(timeout=30)
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
-    assert proc.returncode == 130 and "cancelled" in err, (proc.returncode, err)
+
+    def cut_off(how):
+        proc = subprocess.Popen([cli, "project", "copy", show, copy], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, env=dict(os.environ, HOME=str(TOP)))
+        try:
+            until = time.monotonic() + 30
+            while not (copy / "assets").is_dir() or not any((copy / "assets").iterdir()):
+                assert proc.poll() is None and time.monotonic() < until, "the copy did not begin"
+                time.sleep(0.01)
+            proc.send_signal(how)
+            _, err = proc.communicate(timeout=30)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        return proc.returncode, err
+
+    code, err = cut_off(signal.SIGINT)
+    assert code == 130 and "cancelled" in err, (code, err)
     assert not copy.exists(), "the cancelled copy left something"
+    # Nobody can clean up after this one. The next try says what the folder is.
+    code, _ = cut_off(signal.SIGKILL)
+    assert code == -signal.SIGKILL and copy.is_dir() and not (copy / "project.json").exists(), code
+    refused("perhaps from a copy that was cut off", "copy", show, copy)
+    shutil.rmtree(copy)
     (show / "assets" / "long.mov").unlink()
     for options, words in ((["--lang", "es"], "el destino ya existe y no se cambió"), (["--locale-dir", "locale", "--lang", "ar"], "الوجهة موجودة من قبل ولم تتغير")):
         proc = subprocess.run([cli, *options, "project", "copy", show, show], capture_output=True, text=True, env=dict(os.environ, HOME=str(TOP)), timeout=60)
         assert proc.returncode == 1 and words in proc.stderr, (options, proc.returncode, proc.stderr)
-    print("  a relative path, Ctrl+C in a copy of 16 GiB leaves nothing, refusals in Spanish and Arabic")
+    print("  a relative path, Ctrl+C in a copy of 16 GiB leaves nothing, a killed one is named, refusals in Spanish and Arabic")
 
 
 if __name__ == "__main__":
@@ -274,5 +334,8 @@ if __name__ == "__main__":
         path = prepare()
         refusals(path)
         template_and_relink(path)
+        if folder == "commands":
+            locked(path)
+            hostile_lists()
         append(path)
     command_line_only()
