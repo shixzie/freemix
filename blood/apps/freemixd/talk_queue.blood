@@ -78,8 +78,9 @@ priv fn talk_feed_mic(mut d: TalkDesk, mut t: Talkback) {
     let sound = d.hold.waiting[0..n].to_vec()
     d.hold.waiting.drop_front(n)
     lead_talk_mic(mut t, mut sound)
-    // Post by post, or the queue would take a whole tick for one block.
-    let step = std.num.max<u64>(d.hold.post, TALK_PACKET)
+    // Long posts go one by one, or the queue would take what one tick brought
+    // for the length of a post. Those of 20 ms go together, as they always did.
+    let step = if d.hold.post > TALK_PACKET { d.hold.post } else { n }
     let at = 0u64
     while at < n {
         let end = std.num.min<u64>(at + step, n)

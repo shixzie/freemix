@@ -342,7 +342,7 @@ priv fn talk_bind(mut d: TalkDesk, mut t: Talkback, authority: u64, guest: freem
 }
 
 /// Queues one microphone block, or says why not. A block that is refused
-/// changes nothing for the next.
+/// changes nothing for the next, except that a long one sizes the queue.
 priv fn talk_take_mic(mut d: TalkDesk, key: u64, sound: freemix.protocol.TalkSound, now_ms: u64) -> Option<freemix.protocol.TalkDrop> {
     let frames = sound.pcm.frames()
     if frames == 0 { return .None }

@@ -5464,7 +5464,8 @@ implementation). Each part adds its sentence here when it lands.
   carry `mic_underruns`: ticks of the show in this lease that found too little
   microphone sound, told only to the session that has the lease. The count
   waits until the sound goes on where it stopped, so a pause of the client is
-  none. A `TalkLine` may carry `voice_underruns`: the same for that guest's
+  none, and neither is sound that the client left out or that the daemon refused
+  as `TooMuch`: the positions jump there. A `TalkLine` may carry `voice_underruns`: the same for that guest's
   voice on this connection, while the microphone is on. A row of the relay's
   `returns` in the media status may have `underruns`: how often the
   loudspeaker of that capture node found too little sound since the node began,

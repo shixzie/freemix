@@ -7,15 +7,22 @@ namespace freemix.audio
 // their greatest common divisor where the two run in step and a slip of the
 // clocks moves everything by one step.
 
-/// The fill to aim at: that point, and the guard that `SlipRoom` wants beside
-/// a pull, so that it has nothing to learn from two clocks that are close.
+/// A post is not on time to the frame. Half of this is held for good, or a key
+/// that stays down for an hour would fall short now and then: the loop gives
+/// back whatever the queue began with above its target.
+priv const POST_LATE_FRAMES: u64 = 480
+
+/// The fill to aim at: that point, the guard that `SlipRoom` wants beside a
+/// pull, so that it has nothing to learn from two clocks that are close, and
+/// 5 ms for posts that are late.
 pub fn post_target_frames(post: u64, pull: u64) -> u64 {
     let step = std.num.max<u64>(freemix.types.gcd_u64(post, pull), 1)
-    pull + (post + step + 1) / 2 + min_u64(post, pull) / SLIP_GUARD_PARTS
+    pull + (post + step + 1) / 2 + min_u64(post, pull) / SLIP_GUARD_PARTS + POST_LATE_FRAMES / 2
 }
 
 /// The fill to begin with, right after a post came. The next post may take
-/// its whole length to come, so a pull and a post must be there.
+/// its whole length to come and be 10 ms later than the first was, so a pull, a
+/// post and that must be there.
 pub fn post_start_frames(post: u64, pull: u64) -> u64 {
-    std.num.max<u64>(pull + post + 2, post_target_frames(post, pull))
+    std.num.max<u64>(pull + post + 2 + POST_LATE_FRAMES, post_target_frames(post, pull))
 }
