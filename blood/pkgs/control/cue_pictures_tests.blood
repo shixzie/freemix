@@ -27,14 +27,15 @@ priv fn cpt_count(mut core: ControlCore, first: u64) -> u64 needs { freemix.pers
 }
 
 test "cue pictures: a pressed GO, one of a shortcut and an armed GO keep the first take as long as the preview says" {
-    provide { CueClockTestHost } {
-        for frames in [1u32, 2, 30] {
-            let ways: Vec<freemix.protocol.CommandPayload> = [
-                .Cue { operation: cw_go(1) }, .Shortcut { operation: .Invoke { shortcut: 1, selected: .None } },
-                .Shortcut { operation: .Invoke { shortcut: 2, selected: .None } },
-                .Cue { operation: .Arm { list: 1, cue: .None, in_ms: 100, selected: .None } },
-            ]
-            for way in ways {
+    let ways: Vec<freemix.protocol.CommandPayload> = [
+        .Cue { operation: cw_go(1) }, .Shortcut { operation: .Invoke { shortcut: 1, selected: .None } },
+        .Shortcut { operation: .Invoke { shortcut: 2, selected: .None } },
+        .Cue { operation: .Arm { list: 1, cue: .None, in_ms: 100, selected: .None } },
+    ]
+    for frames in [1u32, 2, 30] {
+        for way in ways {
+            // Each show has a disk of its own: a journal goes on from the revision it ended at.
+            provide { CueClockTestHost } {
                 let core = cpt_core(frames)?
                 let _ = tick_control(mut core, 10, 330)
                 let .Some(seen) = cue_go_preview(core.show(), 1, .None, .None, 10) else { assert false; return }

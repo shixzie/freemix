@@ -68,7 +68,7 @@ test "cue steps: a GO ends where its preview says, over a wait and after a resta
         assert csc_send(mut core, "go", .Cue { operation: cw_go(1) })? is .Accepted { .. }
         for frame in 11..=13u64 { let _ = tick_control(mut core, frame, frame * 33) }
         // Whatever the operator selects in the wait, the cue takes the input it selected itself.
-        assert csc_send(mut core, "other", .SelectPreview { input: pc_id(1) })? is .Accepted { .. }
+        assert csc_send(mut core, "other", .SelectPreview { input: pc_id(2) })? is .Accepted { .. }
         for frame in 14..=60u64 { let _ = tick_control(mut core, frame, frame * 33) }
         let last = cue_wire_picture(freemix.engine.cue_picture(core.show()))
         assert last.program == cw_wire(3) && last.program == seen.after.program && last.overlays == seen.after.overlays && last.black == seen.after.black
