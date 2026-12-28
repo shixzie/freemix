@@ -21,7 +21,7 @@ test "fade settings: the words make the commands, and the list tells every outpu
 
 priv fn fade_route(slot: u8, output: u64, source: freemix.protocol.WireLogicalOutputSource) -> freemix.protocol.WireLogicalOutputConfig {
     freemix.protocol.WireLogicalOutputConfig { slot: freemix.protocol.WireLogicalOutputSlot { number: slot },
-        output: freemix.protocol.WireOutputId { value: output }, source, overlays: .All, audio: .Master }
+        output: freemix.protocol.WireOutputId { value: output }, source: source.clone(), overlays: .All, audio: .Master }
 }
 
 test "fade settings: only an output that shows Program is said to fade its picture with it" {

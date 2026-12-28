@@ -384,7 +384,8 @@ priv fn render_sources(mut a: LiveAudio, show: freemix.engine.ShowState, sources
             let minus = lane.minus
             mix_clip(mut lane.samples[0..n], minus, cue, tracks, mut a.scratch[0..n])
         }
-        let ramp = lane.turn.take(lane.fade)
+        let ramp = lane.fade
+        ramp = take_turn(mut lane.turn, ramp)
         apply_ramp(mut lane.samples[0..n], ramp)
     }
     save_banks(mut a.mixes, a.lanes, a.output_lanes, show, a.fade, n, a.block.len())
@@ -398,7 +399,7 @@ priv fn render_sources(mut a: LiveAudio, show: freemix.engine.ShowState, sources
         let ramp = if d.excluded { Ramp {} } else if main is .Some(row) {
             fade_ramp(show.output_fade(d.id, show.switcher.mixes[row].fade_to_black))
         } else { a.fade }
-        ramp = d.turn.take(ramp)
+        ramp = take_turn(mut d.turn, ramp)
         if d.lane is .Some(i) {
             apply_ramp(mut a.lanes[i].samples[0..n], ramp)
             continue

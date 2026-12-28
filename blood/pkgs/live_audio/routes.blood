@@ -32,7 +32,7 @@ priv struct FadeTurn {
 
 /// The fade of this block.
 @budget(max_heap_allocs: 0)
-priv fn FadeTurn.take(mut t: FadeTurn, fade: Ramp) -> Ramp {
+priv fn take_turn(mut t: FadeTurn, fade: Ramp) -> Ramp {
     let start = t.from ?? fade.from
     t.from = .None
     t.heard = .Some(fade.to)

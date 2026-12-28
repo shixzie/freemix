@@ -407,7 +407,7 @@ pub fn LiveAudio.set_returns(mut a: LiveAudio, graph: freemix.audio.BusReturnGra
 
 /// Leaves outputs out of Fade to Black or takes them back, without touching
 /// the others. Each moves over one block from the fade last heard in it.
-priv fn set_exclusions(mut a: LiveAudio, excluded: [freemix.types.OutputId]) {
+priv fn set_exclusions(mut a: LiveAudio, excluded: Vec<freemix.types.OutputId>) {
     for d in mut a.destinations {
         let out = excluded.contains(d.id)
         if out == d.excluded { continue }
@@ -418,7 +418,7 @@ priv fn set_exclusions(mut a: LiveAudio, excluded: [freemix.types.OutputId]) {
             a.lanes[i].turn.from = a.lanes[i].turn.heard
         } else if d.faded.is_empty() { d.faded = zeros(a.block.len()) }
     }
-    a.layout.excluded = excluded.to_vec()
+    a.layout.excluded = excluded.clone()
 }
 
 /// New routes keep what `set_exclusions` has to know.

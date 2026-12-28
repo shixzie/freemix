@@ -176,6 +176,6 @@ test "agent extra: a reader is told which picture Fade to Black takes" {
         assert run_cli(["new", "told.freemix"]).exit_code == 0
         let session = load_session("told.freemix")?
         let s = freemix.control.snapshot_from_show(session.show, session.revision, freemix.control.ControlConfig.demo().server.engine_identity())
-        assert agent_routes(s).outputs.map { o => o.fadePicture } == ["program", "none", "none", "none"]
+        assert agent_routes(s).outputs.map { o => o.fadePicture.clone() } == ["program", "none", "none", "none"]
     }
 }
