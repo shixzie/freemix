@@ -10101,6 +10101,10 @@ msgctxt "web.7c904dd1c62d"
 msgid "Sound does not get through"
 msgstr "الصوت لا يصل"
 
+msgctxt "web.e02950b399c4"
+msgid "The show's frame rate is below 12 frames per second. The mixer needs at least 12."
+msgstr "معدل إطارات العرض أقل من 12 إطارًا في الثانية. يحتاج المازج إلى 12 على الأقل."
+
 msgctxt "web.239ec795fe6c"
 msgid "Pictures are in time"
 msgstr "تخرج الصور في وقتها"
@@ -10564,6 +10568,10 @@ msgstr "إطارات مفقودة في تسجيل"
 msgctxt "studio.7c904dd1c62d"
 msgid "Sound does not get through"
 msgstr "الصوت لا يصل"
+
+msgctxt "studio.e02950b399c4"
+msgid "The show's frame rate is below 12 frames per second. The mixer needs at least 12."
+msgstr "معدل إطارات العرض أقل من 12 إطارًا في الثانية. يحتاج المازج إلى 12 على الأقل."
 
 msgctxt "web.455d949ba9eb"
 msgid "Busiest reporting GPU"

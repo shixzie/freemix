@@ -1,0 +1,43 @@
+namespace freemixd_main
+
+test "show rate: a simulated show of ten frames a second says why it has no sound, in its log and in its alert" {
+    provide { std.sys.Stdio.Capture, StatisticsDesk.Off, MediaDriver.Generated } {
+        let live = new_media()
+        let show = freemix.engine.ShowState.demo()
+        let project = freemix.model.Project {}
+        show.frame_rate = freemix.types.FrameRate { num: 10, den: 1 }
+        for tick in 0..=18u64 {
+            show.current_frame = tick + 1
+            advance_media(mut live, show, project, [])
+            watch_sound(mut live, false, tick * 100)
+        }
+        let said = std.sys.Stdio.Capture.stderr_text()?
+        assert said.contains("no sound passes the mixer") && said.contains("frame rate is below ${freemix.types.MIN_SHOW_FPS} frames per second")
+        assert sound_reading(live) == freemix.protocol.SOUND_STOPPED_SLOW_SHOW
+        let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move live)
+        defer { let _ = std.sync.Mutex.into_inner(move media) }
+        let health: std.sync.Mutex<DiagnosticWatch> = std.sync.Mutex.new(new_diagnostics())
+        defer { let _ = std.sync.Mutex.into_inner(move health) }
+        watch_health(media, health, 1, 1, 1_000)
+        assert health.with({ w => w.desk.health(1_000).alerts.any({ a => a.slow_show() }) })
+        assert health_web_rows(health).any({ a => a.slow_show })
+    }
+}
+
+test "show rate: a show of one frame a second is not blamed on its clock" {
+    provide { std.sys.Stdio.Capture } {
+        let live = new_media()
+        let show = freemix.engine.ShowState.demo()
+        show.frame_rate = freemix.types.FrameRate { num: 1, den: 1 }
+        note_frame_rate(mut live, show.frame_rate)
+        for wake in 0..=90u64 {
+            if wake % 10 == 0 {
+                show.current_frame += 1
+                advance_media(mut live, show, freemix.model.Project {}, [])
+            }
+            watch_sound(mut live, false, wake * 100)
+        }
+        let said = std.sys.Stdio.Capture.stderr_text()?
+        assert said.contains("no sound passes the mixer") && !said.contains("the clock")
+    }
+}
