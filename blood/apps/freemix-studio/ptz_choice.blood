@@ -51,3 +51,20 @@ priv fn camera_follow(mut c: CameraChoice, s: DeckSession, picked: u64) {
     }
     if camera_return(c.mark, s, wanted).is_none() { c.mark = .None }
 }
+
+/// What the camera menu shows next: its items, the place of the chosen one or
+/// -1, and the camera to drive or 0.
+priv struct CameraMenuPlan { ids: Vec<u64>, at: i64 = -1, input: u64 = 0 }
+
+/// The next menu, from the items it holds now and the place chosen in them.
+/// Filling a menu chooses its first item when the chosen one is missing, so
+/// this comes first and gives the items to fill in.
+priv fn camera_menu_plan(mut c: CameraChoice, s: DeckSession, shown: Vec<u64>, at: i64) -> CameraMenuPlan {
+    let picked: u64 = if at >= 0 && at.to_u64() < shown.len() { shown[at.to_u64()] } else { 0 }
+    camera_follow(mut c, s, picked)
+    let ids: Vec<u64> = []
+    if s.ptz.page is .Some(page) { for camera in page.cameras { ids.push(camera.input.value) } } else { ids = shown.clone() }
+    let out = CameraMenuPlan { ids: move ids, input: camera_chosen(c) }
+    for i in 0..out.ids.len() { if out.input != 0 && out.ids[i] == out.input { out.at = i.to_i64() } }
+    out
+}

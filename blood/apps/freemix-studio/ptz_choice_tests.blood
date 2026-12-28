@@ -63,7 +63,9 @@ test "PTZ window: a camera that is gone never becomes another one until the oper
             s.ptz.page = .Some(move page)
             camera_follow(mut c, s, 3)
             assert camera_chosen(c) == 0 && c.gone && c.mark.is_none()
-            assert camera_missing_title(c, 3, "Waiting for camera") == "The chosen camera is gone. Choose a camera."
+            // After a restart the same number is still listed.
+            let why = if cause == 2 { "The server restarted. Choose the camera again." } else { "The chosen camera is gone. Choose a camera." }
+            assert camera_missing_title(c, s, "Waiting for camera") == why
             // The menu shows no item now, and stays so.
             camera_follow(mut c, s, 0)
             assert camera_chosen(c) == 0 && c.gone
@@ -96,7 +98,39 @@ test "PTZ window: a mark goes with another choice, and a desk without its show y
         let fresh = CameraChoice {}
         camera_follow(mut fresh, s, 0)
         assert camera_chosen(fresh) == 0 && !fresh.gone
-        assert camera_missing_title(fresh, 0, "No cameras granted at launch") == "No cameras granted at launch"
+        assert camera_missing_title(fresh, s, "No cameras granted at launch") == "No cameras granted at launch"
+        s.close()
+    }
+}
+
+test "PTZ window: the menu keeps the chosen camera through a break and shows none after a restart" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = camera_session(.Operator)?
+        let c = CameraChoice {}
+        s.ptz.page = .Some(cct_page("first"))
+        let menu = camera_menu_plan(mut c, s, [], -1)
+        assert menu.ids == [2u64, 3, 4].to_vec() && menu.at == 0 && menu.input == 2
+        // The operator chooses the third camera, and the network breaks.
+        menu = camera_menu_plan(mut c, s, menu.ids, 2)
+        assert menu.at == 2 && menu.input == 4
+        deck_offline(mut s, "Camera status timed out", 900)
+        menu = camera_menu_plan(mut c, s, menu.ids, menu.at)
+        assert menu.ids == [2u64, 3, 4].to_vec() && menu.at == 2 && menu.input == 4
+        // The camera keeps its number, not its place.
+        let back = cct_page("back")
+        let _ = back.cameras.try_remove(0)
+        s.ptz.page = .Some(move back)
+        menu = camera_menu_plan(mut c, s, menu.ids, menu.at)
+        assert menu.ids == [3u64, 4].to_vec() && menu.at == 1 && menu.input == 4 && !c.gone
+        let again = cct_page("again")
+        again.run += 1
+        s.ptz.page = .Some(move again)
+        for _ in 0..3 {
+            menu = camera_menu_plan(mut c, s, menu.ids, menu.at)
+            assert menu.ids == [2u64, 3, 4].to_vec() && menu.at == -1 && menu.input == 0 && c.gone
+        }
+        menu = camera_menu_plan(mut c, s, menu.ids, 2)
+        assert menu.at == 2 && menu.input == 4 && !c.gone
         s.close()
     }
 }

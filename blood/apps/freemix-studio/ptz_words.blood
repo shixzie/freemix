@@ -42,9 +42,15 @@ priv fn camera_status_title(s: DeckSession, c: freemix.protocol.PtzDeskCamera) -
     out
 }
 
-/// The status while no camera is driven.
-priv fn camera_missing_title(choice: CameraChoice, listed: u64, status: str) -> str {
-    if choice.gone && listed > 0 { "The chosen camera is gone. Choose a camera." } else { status.clone() }
+/// The status while no camera is driven. After a restart of the daemon the
+/// camera is usually still listed, but nothing says that it is the same one.
+priv fn camera_missing_title(choice: CameraChoice, s: DeckSession, status: str) -> str {
+    let .Some(page) = s.ptz.page else { return status.clone() }
+    if !choice.gone || page.cameras.is_empty() { return status.clone() }
+    if choice.target is .Some(was) && was.run != page.run && camera_row(s, was.input.value).is_some() {
+        return "The server restarted. Choose the camera again."
+    }
+    "The chosen camera is gone. Choose a camera."
 }
 
 priv fn stick_title(stick: CameraStick, driving: bool) -> str {
@@ -102,6 +108,7 @@ priv fn camera_words() -> Vec<(str, str)> {
         ("No cameras granted at launch", "No se autorizaron cámaras al iniciar"),
         ("Waiting for camera", "Esperando a la cámara"),
         ("The chosen camera is gone. Choose a camera.", "La cámara elegida ya no está. Elige una cámara."),
+        ("The server restarted. Choose the camera again.", "El servidor se reinició. Elige la cámara otra vez."),
         ("Input closed", "Entrada cerrada"),
         ("Input replaced", "Entrada sustituida"),
         ("Camera disconnected", "Cámara desconectada"),

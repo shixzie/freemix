@@ -10253,6 +10253,10 @@ msgctxt "studio.466e9bc62b73"
 msgid "The chosen camera is gone. Choose a camera."
 msgstr "الكاميرا المختارة لم تعد موجودة. اختر كاميرا."
 
+msgctxt "studio.de74f59ba4b2"
+msgid "The server restarted. Choose the camera again."
+msgstr "أعيد تشغيل الخادم. اختر الكاميرا مرة أخرى."
+
 msgctxt "studio.ac677e44a757"
 msgid "Input closed"
 msgstr "المدخل مغلق"
