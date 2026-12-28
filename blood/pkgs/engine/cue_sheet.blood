@@ -333,9 +333,24 @@ pub fn visual_control_command(show: ShowState, p: freemix.types.VisualParameter)
 /// carry no inverse of their own, so keep the ordinary layer history.
 priv fn apply_cue_step(mut show: ShowState, command: EngineCommand, mut events: Vec<EngineEvent>)
     -> Result<(), freemix.command.Rejection> {
+    // An input that waits on Preview already is where the step wants it, as for a take.
+    if command is .SelectPreview { input } && preview_rests_on(show, input) { return check_input_open(show, input) }
     let record = command is .EditSceneLayer { .. }
     let _ = reduce_command(mut show, command, mut events, record)?
     .Ok(())
+}
+
+/// While the mix moves, Preview is still to change, so only a mix at rest counts.
+priv fn preview_rests_on(show: ShowState, input: freemix.types.InputId) -> bool {
+    show.switcher.mix(1) is .Some(main) && main.is_idle() && show.current_preview() == .Some(input)
+}
+
+/// Makes `input` what the target Preview means in `show`, a copy that only binds targets. It asks nothing of the
+/// switcher: the copy does not follow the takes, so a refusal by it would say nothing about the show.
+priv fn bind_preview(mut show: ShowState, input: freemix.types.InputId) {
+    for i in 0..show.switcher.mixes.len() {
+        if show.switcher.mixes[i].number == 1 { show.switcher.mixes[i].preview = .Some(.Input(input)) }
+    }
 }
 
 /// For the rest of a run Preview is the input that one of its steps selected.

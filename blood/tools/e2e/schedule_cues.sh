@@ -73,6 +73,7 @@ w["project"]["cue_lists"] = [{"id": 1, "name": "Steps", "cues": [
 json.dump(w, open(sys.argv[1], "w"))
 P
 start_daemon
+# A new project has input 3 on Preview already, so cue 1 also shows that this refuses nothing.
 # picture now: the show as it is, from the preview of a cue that changes nothing in it.
 picture() { remote cue preview 1 4 | sed -n "s/^  $1: *//p" | sed 's/ standby=.*//'; }
 fire() { # CUE: its GO ends where the preview says. The preview stays in OUT.

@@ -5537,7 +5537,9 @@ implementation). Each part adds its sentence here when it lands.
 - `CueEditStep` and the steps a shortcut saves gain `Preview { input }`,
   `OverlayOff { channel }` and `FadeToBlack { active, duration_frames }` (1 to
   3600 frames; `active` false comes back from black). Each is the operator's
-  command of that name with its refusals and needs that command's right. An
+  command of that name with its refusals and needs that command's right. Only
+  `Preview` is milder: with a mix at rest, an input that is on Preview already
+  is accepted and nothing changes. An
   overlay goes with its channel's saved transition, and a channel that is off
   already refuses the step (`overlay_off`) and with it the whole GO. For the
   later steps of the same cue or shortcut the target `Preview` is the input

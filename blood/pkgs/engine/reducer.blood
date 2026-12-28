@@ -2762,11 +2762,8 @@ fn apply_shortcut_fire(
             for action in actions {
                 if action is .Visual { .. } { commands.push(.None); continue }
                 let command = cue_action_to_command(bound, action.clone(), frame, selected)?
-                // For the steps after it Preview is the input it selects. A refusal waits for its turn below.
-                if command is .SelectPreview { .. } {
-                    let unsaid: Vec<EngineEvent> = []
-                    let _ = reduce_command(mut bound, command, mut unsaid, false)
-                }
+                // For the steps after it Preview is the input it selects. If that is refused, so is the whole press.
+                if command is .SelectPreview { input } { bind_preview(mut bound, input) }
                 commands.push(.Some(command))
             }
             for i in 0..commands.len() {
