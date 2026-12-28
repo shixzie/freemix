@@ -143,6 +143,7 @@ class Show:
         self.log = open("%s/%s.log" % (WORK, name), "w")
         self.p = subprocess.Popen([DAEMON, "serve", self.dir, "--port", str(self.port), "--native-media"] + options(ids), env=env,
                                   stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log)
+        peers.append(self.p)  # a failed round must not leave it running
         self.ids = ids
         self.wait("the daemon", 40, lambda: self.media())
 
