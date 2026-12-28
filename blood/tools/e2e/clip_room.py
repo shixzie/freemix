@@ -14,6 +14,10 @@ PARTS = ("yellow", "cyan", "magenta", "white", "green")
 TOTAL = PART * len(PARTS)
 
 
+class NoVerdict(Exception):
+    pass
+
+
 def movie(path, size):
     """Five seconds, one opaque colour a second. At 1080p that is more than the clips' memory holds."""
     raw = b"".join(bytes(COLORS[c]) * 4 * PART for c in PARTS)
@@ -109,10 +113,13 @@ def long_clip(plan):
         else:
             runs.append([name, 1])
     assert [r[0] for r in runs] == ["red", *PARTS, "blue"], runs
-    # A loaded machine may hold a picture or record one twice. No part may be short, or longer than those explain.
-    counts = [count for _, count in runs[1:-1]]
-    assert late or (min(counts) >= PART - 2 and sum(counts) - TOTAL <= repeated + 2), f"{runs}, {repeated} repeated by the recorder"
-    print(f"PASS a {TOTAL}-picture 1080p clip on a slot and a pad is ready after a restart and plays on Program: {runs}, late {late}, {repeated} repeated by the recorder")
+    counts, told = [count for _, count in runs[1:-1]], f"{runs}, late {late}, {repeated} repeated by the recorder"
+    if any(abs(count - PART) > 2 for count in counts):
+        # The daemon's own numbers must explain all of it: a picture held (late) or written twice.
+        spare = late + repeated + 2
+        assert late + repeated and all(-late - 2 <= count - PART <= spare for count in counts) and abs(sum(counts) - TOTAL) <= spare, told
+        raise NoVerdict(f"the daemon could not keep up, so nothing was learnt about the length of the parts: {told}")
+    print(f"PASS a {TOTAL}-picture 1080p clip on a slot and a pad is ready after a restart and plays on Program: {told}")
 
 
 def ninth_movie(plan):
@@ -143,15 +150,20 @@ def end_daemons(plan):
 
 if __name__ == "__main__":
     plan = Plan()
-    failed = []
+    failed, open_cases = [], []
     for case in (long_clip, ninth_movie):
         try:
             case(plan)
         except AssertionError as why:
             print(f"FAIL {case.__name__}: {why}", flush=True)
             failed.append(case.__name__)
+        except NoVerdict as why:
+            print(f"NO VERDICT {case.__name__}: {why}", flush=True)
+            open_cases.append(case.__name__)
         finally:
             # A failed case leaves its daemon, which would keep the next one from starting.
             end_daemons(plan)
     if failed:
         raise SystemExit(1)
+    if open_cases:
+        raise SystemExit(75)
