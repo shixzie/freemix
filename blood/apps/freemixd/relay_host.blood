@@ -11,6 +11,8 @@ namespace freemixd_main
 priv const RELAY_WAIT_NS: u64 = 5_000_000_000
 priv const RELAY_HELD_PICTURES: u64 = 6
 priv const RELAY_HELD_BYTES: u64 = 134_217_728
+/// A picture shown further ahead of its sound than this counts as out of step.
+priv const RELAY_LEAD_NS: u64 = 40_000_000
 
 /// `audio_device` of a relay input: the source's own sound. None: no sound.
 priv const RELAY_OWN_SOUND: str = "relay"
@@ -45,6 +47,10 @@ priv struct RelayBind {
     queue: PictureDelay = PictureDelay {}
     clock: Option<RelayClock> = .None
     late: u64 = 0
+    /// Pictures shown before their sound, because no more of them can wait, and
+    /// how far ahead the picture is now.
+    early: u64 = 0
+    lead_ns: u64 = 0
     status: FeedStatus
 }
 
@@ -235,20 +241,34 @@ priv fn relay_drop_first(mut bind: RelayBind) {
     bind.late += 1
 }
 
+/// Whether `count` pictures of this size may wait. One always may.
+priv fn relay_holds(bind: RelayBind, count: u64) -> bool {
+    count <= 1 || (count <= RELAY_HELD_PICTURES && count * bind.pending[0].data.len() <= RELAY_HELD_BYTES)
+}
+
 priv fn relay_hold(mut bind: RelayBind, move frame: freemix.types.RawVideo) {
     bind.pending.push(move frame)
-    while bind.pending.len() > RELAY_HELD_PICTURES ||
-        (bind.pending.len() > 1 && bind.pending.len() * bind.pending[0].data.len() > RELAY_HELD_BYTES) { relay_drop_first(mut bind) }
+    while !relay_holds(bind, bind.pending.len()) { relay_drop_first(mut bind) }
 }
 
 /// The newest picture due at `at_ns`, or simply the newest without sound or
-/// when the two stamps are a second apart and so share no clock.
+/// when the sound is over a second behind, which no waiting can make good. When
+/// no more pictures can wait, the oldest is shown before its sound: sound that
+/// is far behind costs lip sync, never a picture that stands still. Every
+/// picture before its sound is counted, with its real lead.
 priv fn relay_due(mut bind: RelayBind, at_ns: Option<i64>) -> Option<freemix.types.RawVideo> {
     if bind.pending.is_empty() { return .None }
     let due = 9_223_372_036_854_775_807i64
     if at_ns is .Some(at) && bind.pending[0].pts_ns <= at.saturating_add(1_000_000_000) { due = at }
     while bind.pending.len() > 1 && bind.pending[1].pts_ns <= due { relay_drop_first(mut bind) }
-    if bind.pending[0].pts_ns > due { return .None }
+    if bind.pending[0].pts_ns > due {
+        if relay_holds(bind, bind.pending.len() + 1) { return .None }
+    }
+    bind.lead_ns = 0
+    if at_ns is .Some(at) && bind.pending[0].pts_ns > at {
+        bind.early += 1
+        bind.lead_ns = bind.pending[0].pts_ns.saturating_sub(at).to_u64()
+    }
     bind.pending.try_remove(0)
 }
 
@@ -259,6 +279,7 @@ priv fn relay_forget_media(mut bind: RelayBind) {
     bind.pending.clear()
     bind.queue.pending.clear()
     bind.clock = .None
+    bind.lead_ns = 0
 }
 
 priv fn relay_apply(mut bind: RelayBind, move event: freemix.capture_node.RelayDeskEvent, rate: freemix.types.FrameRate) {
@@ -270,6 +291,12 @@ priv fn relay_apply(mut bind: RelayBind, move event: freemix.capture_node.RelayD
             bind.format = format
             bind.sound = sound
             bind.status.generation += 1
+        }
+        // The clock starts anew with the first block. What waits of the pictures stays.
+        .Sounds { sound, .. } => {
+            bind.clock = .None
+            bind.lead_ns = 0
+            bind.sound = sound
         }
         .Down { .. } => {
             relay_forget_media(mut bind)
@@ -284,6 +311,7 @@ priv fn relay_apply(mut bind: RelayBind, move event: freemix.capture_node.RelayD
 priv fn relay_event_input(event: freemix.capture_node.RelayDeskEvent) -> u64 {
     match event {
         .Live { input, .. } => input,
+        .Sounds { input, .. } => input,
         .Down { input, .. } => input,
         .Picture { input, .. } => input,
         .Sound { input, .. } => input,
@@ -368,6 +396,7 @@ priv fn retire_relays(mut host: Option<RelayHost>, show: freemix.engine.ShowStat
             relay_release(mut h, i, show.frame_rate)
             h.binds[i].status.state = "paused"
             h.binds[i].status.fault = .None
+            h.binds[i].status.without_sound = .None
             h.binds[i].status.offline = .None
         }
     }
@@ -479,6 +508,10 @@ priv fn relay_condition(mut bind: RelayBind, report: freemix.capture_node.RelayR
         // Nothing comes back until the operator approves the node again.
         state = "failed"
         fault = .Some(if report.node == .Revoked { "node_revoked" } else { "node_denied" })
+    } else if report.node == .Version {
+        // It ended itself. It comes back when somebody updates it.
+        state = "failed"
+        fault = .Some("node_version")
     } else if bind.lost || now_ns.saturating_sub(bind.since_ns) >= RELAY_WAIT_NS {
         state = "recovering"
         fault = .Some("node_offline")
@@ -486,12 +519,13 @@ priv fn relay_condition(mut bind: RelayBind, report: freemix.capture_node.RelayR
     bind.status.state = state
     bind.status.offline = if fault.is_some() { .Some(.DeviceUnavailable) } else { .None }
     bind.status.fault = fault
+    bind.status.without_sound = if report.without_sound { .Some(true) } else { .None }
     bind.status.buffered = bind.pending.len()
     bind.status.dropped = report.lost_pictures + report.late_pictures + bind.late
     bind.status.reconnects = bind.status.generation.saturating_sub(1)
     let capture = CaptureReport {
-        signal: if bind.live { "live" } else { "lost" }, audio: bind.live && bind.sound.is_some(),
-        frames: report.pictures, audio_dropped: report.lost_sounds,
+        signal: if bind.live { "live" } else { "lost" }, audio: bind.live && bind.sound.is_some() && !report.without_sound,
+        frames: report.pictures, audio_dropped: report.lost_sounds, pictures_early: bind.early, picture_lead_ms: bind.lead_ns / 1_000_000,
         format: if bind.format is .Some(f) { .Some(f.token()) } else { .None },
     }
     if bind.sound is .Some(s) {
@@ -558,6 +592,7 @@ priv fn relay_frame(mut host: Option<RelayHost>, show: freemix.engine.ShowState,
             }
             h.binds[i].status.state = "closed"
             h.binds[i].status.fault = .None
+            h.binds[i].status.without_sound = .None
             h.binds[i].status.offline = .None
             continue
         }
@@ -566,6 +601,7 @@ priv fn relay_frame(mut host: Option<RelayHost>, show: freemix.engine.ShowState,
             relay_release(mut h, i, show.frame_rate)
             h.binds[i].status.state = "paused"
             h.binds[i].status.fault = .None
+            h.binds[i].status.without_sound = .None
             h.binds[i].status.offline = .None
             continue
         }
@@ -652,7 +688,7 @@ priv fn relay_fault_token(fault: freemix.capture_node.RelayFault) -> str {
         .Config => "config", .Unreachable => "unreachable", .Untrusted => "untrusted", .Closed => "closed",
         .Link => "link", .Protocol => "protocol", .Stalled => "stalled", .Denied => "denied",
         .Identity => "identity", .Replaced => "replaced", .Busy => "busy", .Stranger => "wrong_key",
-        .Waiting => "waiting_for_approval", .Revoked => "revoked",
+        .Waiting => "waiting_for_approval", .Revoked => "revoked", .Version => "version",
     }
 }
 

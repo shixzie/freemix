@@ -336,6 +336,7 @@ pub fn studio_apply_api_status(
                 offline: view.offline.clone(),
                 preparing: view.preparing,
                 silent: view.silent,
+                without_sound: view.without_sound,
             },
         })
     }

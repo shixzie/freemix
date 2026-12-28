@@ -1046,7 +1046,9 @@ import, besides the existing add, remove, rename, and reorder):
   speaks is not `silent` either. `silent` describes the stream and asks nobody
   to do anything: a camera without a microphone has it all day. It is not to be
   merged with `without_sound`, which is an alarm: a sound that the input is set
-  to have is missing now. The daemon asks for sound at each new
+  to have is missing now. That is the report's other list, and the same word in
+  a row's lifecycle, for a live input whose paired microphone is not there; the
+  server puts an input in one of the two lists at most. The daemon asks for sound at each new
   connection, and never during one: sound that a sender adds later is heard once
   the input was closed and opened, or lost and found again. A client that does
   not know the word shows an input that plays, and nothing of its sound.

@@ -1,0 +1,75 @@
+namespace freemix_capture_node
+
+// The list of microphones may come late, or change while the camera is on air.
+
+/// Rolls the helpers ten times a second. Fewer pictures than promised are fine:
+/// what counts is that one capture goes on. Returns the time after.
+priv fn sound_bench_run(mut h: RelayHost, mut d: freemix.capture_node.RelayDesk, from: u64, turns: u64) -> u64
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, freemix.process.Processes, freemix.devices.ProducerAudio, ScreenAccess, Desktop, std.sys.Clock, std.tasks.Tasks, freemix.capture_node.RelayLink,
+        freemix.capture_node.RelayGate, ToolBench } {
+    let now = from
+    for i in 0..turns {
+        if i % 10 == 9 { ToolBench.roll() }
+        now = bench_run(mut h, mut d, now, 1)
+    }
+    now
+}
+
+priv fn sound_bench_count(what: str) -> u64 needs { ToolBench } {
+    let n: u64 = 0
+    for s in ToolBench.started() { if s == what { n += 1 } }
+    n
+}
+
+test "relay app: the camera waits two seconds for the list of microphones, and a late, lost or new one never opens it again" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, freemix.devices.ProducerAudio.Off, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(true), DesktopNone, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, BenchLink,
+        freemix.capture_node.RelayGate.Table(bench_grants()) } {
+        ToolBench.mics(.Mute)
+        let h = bench_host()?
+        let d = bench_desk()?
+        d.choose(1, bench_choice("av:video:uid:Cam-1"))?
+        d.tally(1, false, true)
+        // The screen is not held back.
+        let now = sound_bench_run(mut h, mut d, 0, 199)
+        assert d.listings().len() == 1 && d.listings()[0].offer.key == "screen:0"
+        assert d.report(1) is .Some(r) && !r.live && r.opens == 0
+        now = sound_bench_run(mut h, mut d, now, 40)
+        assert d.report(1) is .Some(r) && r.live && r.pictures > 0 && r.sounds == 0 && r.without_sound
+
+        ToolBench.mics(.Here)
+        now = sound_bench_run(mut h, mut d, now, 40)
+        assert d.report(1) is .Some(r) && r.live && r.sounds > 0 && !r.without_sound
+
+        // It is unplugged, which the next list tells, and plugged in again.
+        ToolBench.mics(.Gone)
+        now = sound_bench_run(mut h, mut d, now, 320)
+        assert d.report(1) is .Some(r) && r.live && r.without_sound
+        assert h.feeds.len() == 1 && h.feeds[0].kind == .Camera
+        ToolBench.mics(.Here)
+        let before = if d.report(1) is .Some(r) { r.sounds } else { 0u64 }
+        now = sound_bench_run(mut h, mut d, now, 420)
+        assert d.report(1) is .Some(r) && r.live && !r.without_sound && r.sounds > before
+
+        assert d.report(1) is .Some(r) && r.opens == 1 && r.lost_pictures == 0
+        assert sound_bench_count("capture Cam-1") == 1 && sound_bench_count("capture-audio Mic-1") == 2
+        let said = std.sys.Stdio.Capture.stderr_text()?
+        assert said.contains("the microphone joins the camera") && said.contains("the microphone is gone; the camera goes on without it")
+        assert !said.contains("stopped sharing") && !said.contains("retrying")
+        host_finish(mut h, now * 1_000_000)
+        assert ToolBench.live() == 0
+    }
+}
+
+test "relay app: a camera without a named microphone, or whose microphone cannot be listed, is offered at once" {
+    for named in [false, true] {
+        provide { std.sys.MemFs, std.sys.Env.Empty, freemix.devices.ProducerAudio.Off, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(true), DesktopNone, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, BenchLink,
+            freemix.capture_node.RelayGate.Table(bench_grants()) } {
+            ToolBench.mics(if named { BenchMic.Broken } else { BenchMic.Mute })
+            let h = bench_host()?
+            if !named { h.options.microphone = .None }
+            let _ = host_step(mut h, 0)
+            assert h.offers.len() == 2 && h.offers[0].source == .Camera && h.offers[0].sound.is_none()
+            host_finish(mut h, 10_000_000)
+        }
+    }
+}
