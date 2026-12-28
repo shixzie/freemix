@@ -194,7 +194,8 @@ priv fn guest_echo(es: bool, tenths: u32) -> str {
         .Audible => tr(es, "some echo", "algo de eco"),
         .Strong => tr(es, "strong echo, headphones would help", "mucho eco, ayudarían unos auriculares"),
     }
-    let out = "<li><details><summary data-guide='desk.guest-echo'>${tr(es, "Echo", "Eco")}: ${means} (<bdi>${tenths / 10}.${tenths % 10} dB</bdi>)</summary><p>"
+    // Not in the summary: the help of the page repeats that, and would keep one guest's old figure.
+    let out = "<li>${tr(es, "Echo", "Eco")}: ${means} (<bdi>${tenths / 10}.${tenths % 10} dB</bdi>)<details><summary data-guide='desk.guest-echo'>${tr(es, "What this figure means", "Qué significa esta cifra")}</summary><p>"
     out.push(tr(es, "The more dB, the less comes back of what this guest hears. The guest's browser measures it.", "Cuantos más dB, menos vuelve de lo que oye este invitado. Lo mide el navegador del invitado."))
     out.push("</p></details></li>")
     out

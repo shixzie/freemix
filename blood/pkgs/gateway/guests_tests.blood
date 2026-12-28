@@ -70,8 +70,9 @@ test "web guests: the page shows people, health and the number of links, in both
                 wg_help("guests ${lang}", html)
                 assert html.contains("&lt;b&gt;Ana") && !html.contains("<b>Ana") && html.contains("<bdi id='links'>5</bdi>")
                 assert html.contains("value='input-2' selected") && html.contains("value='aux-3' selected") && html.contains("1.2 %") && html.contains("80 ms")
-                // One guest's browser gave a figure for the echo, and the summary explains itself.
-                assert html.split(" dB</bdi>").len() == 2 && html.contains("${if lang == "en" { "Echo: little echo" } else { "Eco: poco eco" }} (<bdi>36.4 dB</bdi>)</summary>")
+                // One guest's browser gave a figure for the echo. It stands there once, and not in the help as well.
+                assert html.split(" dB</bdi>").len() == 2 && html.contains("${if lang == "en" { "Echo: little echo" } else { "Eco: poco eco" }} (<bdi>36.4 dB</bdi>)<details>")
+                assert html.contains(if lang == "en" { "<dt>What this figure means</dt>" } else { "<dt>Qué significa esta cifra</dt>" })
                 assert html.contains(if lang == "en" { "It is a warning and keeps nobody out." } else { "Es un aviso y no impide admitir a nadie." })
                 // The newest message first, and markup in one is text.
                 let ready = std.text.find(html, "Ready</span>") ?? 0

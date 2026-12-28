@@ -7537,6 +7537,10 @@ msgctxt "web.5ce90261899a"
 msgid "Lost packets"
 msgstr "الحزم المفقودة"
 
+msgctxt "web.2a18adb7b380"
+msgid "What this figure means"
+msgstr "معنى هذا الرقم"
+
 msgctxt "web.8335e4c92c40"
 msgid "Echo"
 msgstr "الصدى"
