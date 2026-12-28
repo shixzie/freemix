@@ -316,8 +316,8 @@ priv fn folders_rest(w: Worker) -> u64 {
 priv fn folders_go_on(w: Worker, now_ns: u64, queued: bool) -> bool needs { ReplayFeed } {
     for i in 0..w.own.len() {
         let o = w.own[i]
-        let late = o.hung || o.began_ns is .Some(began) && now_ns >= began + PICTURE_LATE_NS
-        if o.work.is_some() { late = late || now_ns >= o.sent_ns + FOLDER_HANGS_NS }
+        let late = o.hung || (o.work.is_some() && now_ns >= o.sent_ns + FOLDER_HANGS_NS)
+        if o.began_ns is .Some(began) { late = late || now_ns >= began + PICTURE_LATE_NS }
         if !late && (o.work.is_some() || o.held.is_some() || (queued && ReplayFeed.filled(o.camera) > 0)) { return true }
     }
     false

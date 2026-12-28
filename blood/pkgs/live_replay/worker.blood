@@ -602,7 +602,7 @@ priv fn take_turn_beside(mut w: Worker) -> u64
         }
         w.seen_ns = now
         follow_folders(mut w, now)
-        let .Some(item) = next_item(mut w, now) else { break }
+        let .Some(item) = next_item(w, now) else { break }
         serve_item(mut w, move item, now)
         taken += 1
     }
