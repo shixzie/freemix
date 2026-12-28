@@ -1,9 +1,9 @@
 namespace freemix.live_video
 
-// Preview shows a credit roll that runs once at its first full box, standing
-// still (`TitleScene.stand_rolls`). The bus being drawn decides, never the state
-// of the roll: a command that comes late must not flash a box full of credits
-// on Program.
+// Preview shows a credit roll at its first full box, standing still
+// (`TitleScene.stand_rolls`). The bus being drawn decides, never the state of
+// the roll: a command that comes late must not flash a box full of credits on
+// Program.
 
 /// The canvas for what Preview itself shows: its source and the overlays that
 /// are in Preview only.
@@ -23,7 +23,7 @@ priv fn bank_canvas(c: Canvas) -> Canvas {
 /// Whether the title at `t` is drawn with its rolls standing still. One that
 /// some Program shows runs in Preview too.
 priv fn rolls_stand(c: Canvas, show: freemix.engine.ShowState, t: u64) -> bool {
-    c.preview && !c.clip_local && show.titles[t].runtime.scene.rolls_once() &&
+    c.preview && !c.clip_local && show.titles[t].runtime.scene.has_rolls() &&
         !freemix.engine.titles_on_program(show).contains(show.titles[t].input)
 }
 

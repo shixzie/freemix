@@ -44,9 +44,9 @@ priv fn rp_draw(mut cache: Cache, show: freemix.engine.ShowState, bus: Bus) -> f
     render(mut cache, show, rp_project(), [], bus, 320, 20)?
 }
 
-test "roll preview: Preview shows the first full box of a roll that runs once, and Program begins with an empty one" {
-    for light in [false, true] {
-        let show = rp_show()?
+test "roll preview: Preview shows the first full box of a roll, and Program begins with an empty one" {
+    for (light, once) in [(false, true), (true, true), (false, false), (true, false)] {
+        let show = rp_show(once)?
         let cache = rp_cache(light)
         rp_tick(mut show)
         let still = rp_draw(mut cache, show, .Preview)?
@@ -62,7 +62,9 @@ test "roll preview: Preview shows the first full box of a roll that runs once, a
         for n in 0..40u64 {
             rp_tick(mut show)
             let now = rp_draw(mut cache, show, .Program)?
-            assert rp_ink(now) == (n > 0 && n < 17) && (n != RP_FULL || now.data == still.data) && !rp_ink(rp_draw(mut cache, show, .Preview)?)
+            // One that repeats comes again after 20 + 18 + 4 pixels.
+            let gone = if once { n } else { n % 21 }
+            assert rp_ink(now) == (gone > 0 && gone < 17) && (n != RP_FULL || now.data == still.data) && !rp_ink(rp_draw(mut cache, show, .Preview)?)
         }
         // Cut away, it stands there again.
         show.switcher.mixes[0].program = RP_BLACK
@@ -143,11 +145,20 @@ test "roll preview: the Preview tile of a multiview shows it and the title's own
     assert inked == [false, true, false, false]
 }
 
-test "roll preview: a roll that repeats is as it was" {
-    let show = rp_show(false)?
-    for _ in 0..30 {
+test "roll preview: a crawl moves in Preview as before" {
+    let show = rp_show()?
+    let .Ticker { spec } = show.titles[0].runtime.scene.elements[0].kind else { assert false; return }
+    show.titles[0].runtime.scene.elements[0].kind = .Ticker { spec: freemix.titles.TickerSpec { direction: .Left, ..spec } }
+    let cache = Cache.new()
+    let before: Vec<u8> = []
+    for n in 0..30u64 {
         rp_tick(mut show)
-        assert !rolls_stand(preview_canvas(owned_canvas(320, 20)), show, 0) && !rp_ink(rp_draw(mut Cache.new(), show, .Preview)?)
+        let now = rp_draw(mut cache, show, .Preview)?
+        let own = rp_draw(mut Cache.new(), show, .Input(freemix.switcher.input(3)))?
+        assert !rolls_stand(preview_canvas(owned_canvas(320, 20)), show, 0) && now.data == own.data
+        // By the tenth frame twenty pixels of the text are in.
+        assert n < 10 || (rp_ink(now) && now.data != before)
+        before = move now.data
     }
 }
 

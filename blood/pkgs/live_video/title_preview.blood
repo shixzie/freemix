@@ -98,7 +98,7 @@ pub enum TitlePreviewDrawingWarning {
 pub struct TitlePreviewJob {
     priv scene: freemix.titles.TitleScene
     priv time_ms: u64
-    /// Has a time for the rolls where one of them runs once and stands still.
+    /// Has a time for the rolls where there are any, which stand still.
     priv parts: freemix.titles.TitleParts
     priv input: freemix.types.InputId
     priv live_revision: u64
@@ -161,8 +161,8 @@ pub fn prepare_title_preview(
 /// The caller has already authorized the session to edit titles.
 /// An empty `updates` previews the title as it is. The preview shows the
 /// settled design, after its intro, with clocks at the title's current time. A
-/// credit roll that runs once stands at its first full box, as in Preview, also
-/// while the title is on air: this picture never goes to a Program.
+/// credit roll stands at its first full box, as in Preview, also while the
+/// title is on air: this picture never goes to a Program.
 pub fn prepare_title_preview_for(
     show: freemix.engine.ShowState, audience: TitlePreviewAudience, input: freemix.types.InputId, base_revision: u64,
     updates: [freemix.titles.FieldUpdate], width: u64, height: u64,
