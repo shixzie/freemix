@@ -3,7 +3,7 @@ namespace freemixd_main
 // FFmpeg and the servers are played here, over real connections. `rg_turn` does for one connection what `gate_pump` does.
 
 /// Everything that a way through the gate needs, without a thread.
-priv struct RgLine { pipe: GatePipe, hosts: Vec<str>, client: i32, got: std.bytes.Bytes }
+priv struct RgLine { pipe: GatePipe, hosts: Vec<str>, client: i32, got: std.bytes.Bytes, book: GateBook = GateBook {} }
 
 priv fn rg_send(raw: i32, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
     let fd = std.os.from_raw(raw)
@@ -17,7 +17,9 @@ priv fn rg_turn(mut line: RgLine) -> bool needs { std.sys.Net, std.sys.Dns, std.
     let moved: u64 = 0
     if !gate_step(mut line.pipe, GATE_KEY, 1, mut moved) { return false }
     if line.pipe.job.take() is .Some(job) {
+        gate_know(mut line.book, job.who, job.own)
         let made = gate_dial(job, line.hosts)
+        if made.kept is .Some(place) { gate_tell(mut line.book, made.who, gate_kept(place), 1) }
         if made.raw < 0 || !gate_quick(made.raw) {
             gate_answer(mut line.pipe, if made.raw == -1 { 403 } else { 502 })
         } else {
@@ -416,7 +418,7 @@ test "hostile: a camera that asks without end and never reads is cut off, and FF
             turns += 1
         }
         assert !on && most <= RTSP_OUT_BYTES + GATE_PIPE_BYTES + 200
-        let told = if line.pipe.rtsp is .Some(w) && w.notes.len() == 1 { w.notes[0].clone() } else { "" }
+        let told = if line.pipe.rtsp is .Some(w) && w.notes.len() == 1 { w.notes[0].text.clone() } else { "" }
         assert told.contains("reads nothing")
         // It was told that its request failed, and nothing of the questions.
         let raw = line.client
@@ -494,11 +496,11 @@ test "rtsp gate: a camera that refuses TCP is asked for UDP, and what cannot be 
     let setup = RtspHead { first: "SETUP ${six.asked}/t RTSP/1.0", lines: ["CSeq: 4", "Transport: ${RG_UDP}"], body: [] }
     assert rtsp_request(mut six, mut down, setup, GATE_KEY, "s", true)
     assert std.text.from_utf8_lossy(down.view_of()) == "RTSP/1.0 461 Refused\r\nCSeq: 4\r\n\r\n" && six.waiting.is_empty()
-    assert six.notes.len() == 1 && six.notes[0].contains("IPv6") && six.notes[0].contains("to TCP")
+    assert six.notes.len() == 1 && six.notes[0].text.contains("IPv6") && six.notes[0].text.contains("to TCP")
     for (method, location, word) in [("DESCRIBE", "rtsp://joe:word@a/", "no plain rtsp://"), ("DESCRIBE", "rtsps://a/", "no plain rtsp://"), ("GET_PARAMETER", "rtsp://a/", "middle of a stream")] {
         rg_ask(mut w, method, 5)
         assert rg_heard(mut w, "RTSP/1.0 302 x\r\nCSeq: 5\r\nLocation: ${location}\r\n\r\n") == "RTSP/1.0 404 Refused\r\nCSeq: 5\r\n\r\n"
-        assert w.notes.len() == 1 && w.notes[0].contains(word) && !w.notes[0].contains("joe")
+        assert w.notes.len() == 1 && w.notes[0].text.contains(word) && !w.notes[0].text.contains("joe")
         w.notes.clear()
     }
 }
