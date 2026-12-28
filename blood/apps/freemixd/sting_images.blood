@@ -18,8 +18,9 @@ priv struct StingImageLoad {
     /// A slice is queued or running.
     out: bool = false
     reserved: u64 = 0
-    /// As `StingerLoad.needs`.
+    /// As in `StingerLoad`.
     needs: u64 = 0
+    shared: u64 = 0
     report: StingerBuffer
 }
 
@@ -97,6 +98,7 @@ priv fn fail_sting_image(mut load: StingImageLoad, mut pool: StingerPool, fault:
     let _ = reserve_sting_image(mut pool, mut load.reserved, 0)
     load.clip = .None
     load.needs = 0
+    load.shared = 0
     load.report = StingerBuffer { input: load.ticket.input.value, generation: load.report.generation
         state: "failed", fault: .Some(fault.clone()) }
 }
@@ -141,6 +143,7 @@ priv fn retry_sting_image(mut images: StingImages, mut pool: StingerPool, named:
         if load.ticket.input.value != input || load.report.state != "failed" { continue }
         pool.generation = pool.generation.wrapping_add(1)
         load.needs = 0
+        load.shared = 0
         load.report = StingerBuffer { input, generation: pool.generation }
     }
 }
@@ -251,7 +254,8 @@ priv fn take_sting_slice(mut images: StingImages, mut pool: StingerPool, ticket:
                 let .Some(size) = work.size() else { return .None }
                 if !reserve_sting_image(mut pool, mut load.reserved, size.bytes + size.scratch) {
                     fail_sting_image(mut load, mut pool, "Capacity")
-                    load.needs = std.num.max(size.bytes + size.scratch, stinger_room(pool.bytes) + 1)
+                    load.needs = size.bytes + size.scratch
+                    load.shared = load.needs
                     return .None
                 }
                 load.report.bytes = load.reserved
@@ -275,14 +279,15 @@ priv fn take_sting_slice(mut images: StingImages, mut pool: StingerPool, ticket:
     .None
 }
 
-/// `installed` is the picture cache's answer to a delivery.
-priv fn finish_sting_image(mut images: StingImages, mut pool: StingerPool, input: freemix.types.InputId, installed: bool)
+/// `installed` is the picture cache's answer to a delivery, `full` whether it had no place left.
+priv fn finish_sting_image(mut images: StingImages, mut pool: StingerPool, input: freemix.types.InputId, installed: bool, full: bool = false)
     needs { freemix.live_source.Sources } {
     for load in mut images.loads {
         if load.ticket.input != input || load.report.state != "loading" { continue }
         if installed { load.report.state = "ready"; return }
         fail_sting_image(mut load, mut pool, "Capacity")
-        load.needs = stinger_room(pool.bytes) + 1
+        // It waits for a place, and then for its bytes as before.
+        if full { load.needs = 1 }
         return
     }
 }
@@ -299,7 +304,7 @@ priv fn service_sting_images(mut clips: StingImages, mut stingers: StingerPool, 
             std.mem.swap(mut pictures, mut delivery.frames.pictures)
             std.mem.swap(mut order, mut delivery.frames.order)
             let installed = video.install_stinger_order(delivery.input, move pictures, move order)
-            finish_sting_image(mut clips, mut stingers, delivery.input, installed)
+            finish_sting_image(mut clips, mut stingers, delivery.input, installed, video.stinger_count() >= freemix.live_video.STINGER_PLACES)
         }
     }
     if !TimedImageQueue.room() { return }

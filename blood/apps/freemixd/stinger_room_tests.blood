@@ -1,20 +1,27 @@
 namespace freemixd_main
 
 // Stingers and pads that want the same places and bytes, through the real loader. Long clips are the 1080p reels of
-// stinger_paging_tests.blood; where only places and sums matter, every reader has three pictures of 16x16.
+// stinger_paging_tests.blood; where only places and sums matter, a reader has three pictures of 16x16, and the one of
+// the ninth movie six.
 
 /// Pictures and sound of one small clip at 30 fps.
 priv const SMALL_CLIP: u64 = 3 * (16 * 16 * 4 + 1600 * 8)
 
 priv layer SmallReels: freemix.live_source.Sources needs { freemix.live_source.Sources } {
     let seen: std.sync.Mutex<Map<u64, u64>> = std.sync.Mutex.new(Map.new())
+    let long: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    fn open(spec: freemix.live_source.SourceSpec) -> u64 fails { freemix.live_source.SourceError } {
+        let id = freemix.live_source.Sources.open(spec)?
+        if reel_number(spec) == 99 { long.with { mut l => l.push(id) } }
+        id
+    }
     fn read(id: u64, frames: u64) -> freemix.live_source.Block {
         let n = seen.with { mut s =>
             let at = (s.lookup(id) ?? 0) + 1
             s.insert(id, at)
             at
         }
-        if n > 3 { return freemix.live_source.Block { state: .Ended } }
+        if n > (if long.with({ l => l.contains(id) }) { 6 } else { 3 }) { return freemix.live_source.Block { state: .Ended } }
         freemix.live_source.Block { state: .Playing, image: .Some(iso_picture(16, (10 * n).to_u8())),
             audio: .Some(Vec.filled(frames * 2, 0.0f32)) }
     }
@@ -236,4 +243,137 @@ test "stinger room: the pictures of an image sequence on a slot take the last pa
             if enough { assert live.stingers.loads[1].needs == 8_992 && live.stingers.bytes == freemix.live_video.STINGER_PICTURE_LIMIT - 8_992 }
         } }
     }
+}
+
+test "stinger room: a Stinger whose file is missing takes no pad's place, whichever was set first" {
+    for late in [true, false] {
+        provide { InputTestHost, ReelDecoder } { provide { SmallReels, StingerPasses.Live } {
+            let r = reel_rig(9)?
+            room_unslot(mut r.show)
+            std.sys.Fs.remove("show/assets/s8.mov")?
+            let all = [0u64, 1, 2, 3, 4, 5, 6, 7]
+            if !late { room_slot(mut r.show, 0, 8) }
+            room_pads(mut r.show, all)
+            room_ticks(mut r, 30)
+            assert room_all_but(r, all, .None)
+            let opened = ReelBench.opened()
+            if late { room_slot(mut r.show, 0, 8) }
+            for _ in 0..20 {
+                room_ticks(mut r, 1)
+                assert room_all_but(r, all, .None)
+            }
+            assert ReelBench.opened() == opened && !r.live.stingers.recalled && r.live.stingers.loads.len() == 9
+            assert r.live.stingers.loads.any { clip => clip.input == reel_input(8) && clip.report.state == "failed" && clip.needs == 0 }
+            close_stingers(mut r.live.stingers, mut r.live.video)
+        } }
+    }
+}
+
+test "stinger room: the last pad by column and layer gives way, however the pads were bound, and after a restart too" {
+    for restart in [false, true] {
+        provide { InputTestHost, ReelDecoder } { provide { SmallReels, StingerPasses.Live } {
+            let r = reel_rig(9)?
+            room_unslot(mut r.show)
+            let all = [3u64, 7, 0, 5, 1, 6, 2, 4]
+            room_pads(mut r.show, all)
+            if !restart {
+                room_ticks(mut r, 20)
+                assert room_all_but(r, all, .None)
+            }
+            room_slot(mut r.show, 0, 8)
+            assert reel_settle(mut r, 1)
+            room_ticks(mut r, 20)
+            assert room_all_but(r, all, .Some(7))
+            close_stingers(mut r.live.stingers, mut r.live.video)
+        } }
+    }
+}
+
+test "stinger room: nothing is taken from the pads for a Stinger that would not fit even then" {
+    provide { InputTestHost, ReelDecoder } { provide { SmallReels, StingerPasses.Live } {
+        let r = reel_rig(9)?
+        room_unslot(mut r.show)
+        let others = freemix.live_video.STINGER_PICTURE_LIMIT - 3 * SMALL_CLIP
+        r.live.stingers.bytes = others
+        let pads = [0u64, 1, 2]
+        room_pads(mut r.show, pads)
+        room_ticks(mut r, 20)
+        assert room_all_but(r, pads, .None)
+        // Only the last pad is idle, and the Stinger needs the bytes of two.
+        for layer in 1..=2u64 { room_control(mut r, .Press { column: 1, layer: .Some(layer) }) }
+        let opened = ReelBench.opened()
+        room_slot(mut r.show, 0, 8)
+        for _ in 0..40 {
+            room_ticks(mut r, 1)
+            assert room_all_but(r, pads, .None)
+        }
+        assert ReelBench.opened() == opened + 1 && !r.live.stingers.recalled
+        assert r.live.stingers.loads.any { clip => clip.input == reel_input(8) && clip.needs == 2 * SMALL_CLIP }
+        room_control(mut r, .Stop { layer: .Some(2) })
+        assert reel_settle(mut r, 1)
+        assert room_pad(r, 0) is .Ok(3) && room_pad(r, 1) is .Err(.Capacity) && room_pad(r, 2) is .Err(.Capacity)
+        assert ReelBench.opened() == opened + 2
+        close_stingers(mut r.live.stingers, mut r.live.video)
+        assert r.live.stingers.bytes == others
+    } }
+}
+
+priv service RoomInputs {
+    /// What the queues of the inputs' readers take from now on.
+    fn hold(bytes: u64)
+}
+
+@derive(Copy)
+priv struct SharedUse { inputs: u64 = 0, clips: u64 = 0, reader: u64 = 0 }
+
+/// The second limit as the real service has it: clips, the inputs' queues and the queue of the clips' own reader.
+priv layer SharedLimit: freemix.live_source.Sources, RoomInputs needs { freemix.live_source.Sources } {
+    let used: std.sync.Mutex<SharedUse> = std.sync.Mutex.new(SharedUse {})
+    fn hold(bytes: u64) { used.with { mut u => u.inputs = bytes } }
+    fn open(spec: freemix.live_source.SourceSpec) -> u64 fails { freemix.live_source.SourceError } {
+        let queue = freemix.live_source.reader_bytes(spec)
+        let sum = used.with { u => u.inputs + u.clips + queue }
+        if sum > freemix.live_source.MAX_VIDEO_BYTES { fail freemix.live_source.SourceError.Capacity }
+        used.with { mut u => u.reader = queue }
+        freemix.live_source.Sources.open(spec)?
+    }
+    fn close(id: u64) fails { freemix.live_source.SourceError } {
+        used.with { mut u => u.reader = 0 }
+        freemix.live_source.Sources.close(id)?
+    }
+    fn reserve_stinger_bytes(bytes: u64) fails { freemix.live_source.SourceError } {
+        let sum = used.with { u => u.inputs + u.reader + bytes }
+        if sum > freemix.live_source.MAX_VIDEO_BYTES { fail freemix.live_source.SourceError.Capacity }
+        used.with { mut u => u.clips = bytes }
+        freemix.live_source.Sources.reserve_stinger_bytes(bytes)?
+    }
+    ..
+}
+
+test "stinger room: clips refused beside the inputs' readers load once an input has closed, and are not read meanwhile" {
+    provide { InputTestHost, ReelDecoder } { provide { SmallReels, StingerPasses.Live } { provide { SharedLimit } {
+        let r = reel_rig(3)?
+        room_unslot(mut r.show)
+        let pads = [0u64, 1, 2]
+        room_pads(mut r.show, pads)
+        let opened = ReelBench.opened()
+        // Not even a reader fits.
+        RoomInputs.hold(freemix.live_source.MAX_VIDEO_BYTES)
+        room_ticks(mut r, 20)
+        for n in pads { assert room_pad(r, n) is .Err(.Capacity) }
+        assert ReelBench.opened() == opened && r.live.stingers.bytes == 0
+        // Now a reader does, with two clips and a half.
+        let .Some(spec) = r.live.stingers.loads[0].spec else { assert false; return }
+        RoomInputs.hold(freemix.live_source.MAX_VIDEO_BYTES - freemix.live_source.reader_bytes(spec) - 2 * SMALL_CLIP - SMALL_CLIP / 2)
+        room_ticks(mut r, 20)
+        assert room_all_but(r, pads, .Some(2))
+        let settled = ReelBench.opened()
+        room_ticks(mut r, 30)
+        assert ReelBench.opened() == settled && r.live.stingers.bytes == 2 * SMALL_CLIP
+        RoomInputs.hold(0)
+        room_ticks(mut r, 10)
+        assert room_all_but(r, pads, .None) && ReelBench.opened() == settled + 1
+        close_stingers(mut r.live.stingers, mut r.live.video)
+        assert r.live.stingers.bytes == 0
+    } } }
 }

@@ -38,6 +38,12 @@ priv fn settle_grid(mut core: freemix.control.ControlCore, live: MediaState) {
     core.engine.runtime_update { mut show => grid_availability(mut show, live) }
 }
 
+/// Before the inputs of a frame: no clip may go that a press on its way to the disk is about to play.
+priv fn keep_promised_pads(core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>) {
+    let promised = core.pads_in_flight()
+    media.with { mut live => live.stingers.promised = promised.clone() }
+}
+
 /// After the inputs of a frame: a press that comes before the next one must not start a clip that is gone.
 priv fn settle_recalled(mut core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>) {
     let recalled = media.with { mut live =>

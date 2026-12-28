@@ -22,9 +22,12 @@ press ID so it cannot stop a newer press.
 A pad plays a movie only when the whole of it is in memory. The clips of
 the pads and the Stinger slots share eight places and 800 MiB, about 100
 pictures at 1080p in all. A Stinger needs only its first pictures there and
-always comes first: it takes the place of the last pad's clip that is not
-playing. A pad without room shows `Capacity`. It loads by itself when
-another clip leaves and there is enough room.
+comes first: if it lacks a place or memory, pads give theirs up, from the
+last column to the first and in a column from layer 4 down to layer 1. A
+clip that is playing stays, and nothing is taken for a Stinger that would
+not fit even then. Pads load in the opposite order, so after a restart the
+same pads have room. A pad without room shows `Capacity`. It loads by itself
+when another clip leaves or an input closes and there is enough room.
 
 This example uses input 4 as the deck, inputs 1 and 2 as material, and the
 first two layers. Choose the deck as Preview before taking it to Program.
