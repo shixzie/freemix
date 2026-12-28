@@ -165,4 +165,11 @@ pub fn ControlCore.open_script_files(mut core: ControlCore, runs: Vec<u8>, log: 
         let held = core.script_held.index(lost.script).is_some()
         core.script_log.note(lost.run, lost.script, core.now_frame, if held { "held" } else { "interrupted" }, "the daemon ended")
     }
+    // The project does not say which run of a text was waiting. The log does, unless it was lost.
+    for run in core.script_held.rows {
+        if run.module.is_some() { continue }
+        if core.script_log.latest_run(run.row.script) is .Some(id) {
+            core.script_log.note(id, run.row.script, core.now_frame, "held", "the daemon ended")
+        }
+    }
 }
