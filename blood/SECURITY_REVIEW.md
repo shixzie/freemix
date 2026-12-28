@@ -158,7 +158,8 @@ These are read first in a child, `freemixd try-input` (`apps/freemixd/vetting*.b
 templates, M3U playlists, LUTs, PDF, PPTX, ODP, fonts, pictures, Wasm modules, scripts, language files, and the
 workbooks, databases, XML, HTML and RSS of feeds. The child has an empty environment, no core file, 5 s of processor time
 (20 s for a project, 2 s for a feed), 3 GiB of memory (6 GiB) and cannot open a file or socket. It runs at nice 19, so that a
-show goes first; only the project that a daemon opens at its start is tried at the normal priority, for no show runs yet. If it dies or uses up its time, the file is refused. If the deadline on the clock comes first (10 s; 30 s; 3 s),
+show goes first; only what a daemon reads at its start alone (the project, the saved social messages, the language files) is tried at the
+normal priority, for no show runs yet. If it dies or uses up its time, the file is refused. If the deadline on the clock comes first (10 s; 30 s; 3 s),
 the machine was too busy: the file is not loaded, and the refusal says so and may be tried again (`checker_starved`). If it
 lives, **the daemon parses the same bytes again in its own process.** Questions for the reviewer: is there a way in that
 skips the child, and can the two readings differ?

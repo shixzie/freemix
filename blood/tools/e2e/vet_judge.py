@@ -1,5 +1,5 @@
 """Judges a real freemixd that is fed input on which its checker traps, hangs or runs out of time."""
-import base64, hashlib, http.client, io, json, os, secrets, signal, socket, statistics, struct, subprocess, sys, threading, time, zipfile, zlib
+import base64, hashlib, http.client, io, json, os, secrets, shutil, signal, socket, statistics, struct, subprocess, sys, threading, time, zipfile, zlib
 
 BIN, WORK = sys.argv[1], sys.argv[2]
 MARK = "VET" + secrets.token_hex(6)
@@ -109,25 +109,36 @@ def nice(pid):
 
 
 class Priorities(threading.Thread):
-    """The nice values of the children that try a project, from the start of a daemon that nobody knows the number of yet."""
+    """The nice values of the children that try what a daemon reads at its start, by kind. Nobody knows that daemon's number yet.
+    A child of the kind `cut` is killed when it has been seen often enough, which saves the rest of its time."""
 
-    def __init__(self):
+    def __init__(self, cut=None):
         super().__init__(daemon=True)
-        self.on, self.seen = True, []
+        self.on, self.seen, self.cut = True, {}, cut
         self.start()
 
     def run(self):
         while self.on:
-            for pid in subprocess.run(["pgrep", "-f", "try-input project$"], capture_output=True, text=True).stdout.split():
+            for line in subprocess.run(["pgrep", "-a", "-f", "try-input (project|checkpoint|social|catalogue)$"], capture_output=True, text=True).stdout.splitlines():
+                pid, kind = line.split()[0], line.split()[-1]
                 try: ours = b"FREEMIX_VET_SELFTEST=" + MARK.encode() in open("/proc/%s/environ" % pid, "rb").read()
                 except OSError: continue
-                if ours: self.seen.append(nice(pid))
+                value = nice(pid) if ours else None
+                # None: it has ended since.
+                if value is None: continue
+                self.seen.setdefault(kind, []).append(value)
+                if kind == self.cut and len(self.seen[kind]) >= 10:
+                    try: os.kill(int(pid), signal.SIGKILL)
+                    except OSError: pass
             time.sleep(0.2)
 
-    def stop(self):
+    def judge(self, *kinds):
+        """Ends it. A check of some seconds is seen many times; its first moments, before the child could set anything, are not enough."""
         self.on = False
         self.join(5)
-        return self.seen
+        for kind in kinds:
+            seen = self.seen.get(kind, [])
+            check(len(seen) > 5 and set(seen[3:]) == {nice(os.getpid())}, "no show runs yet, so the check of a %s steps back behind nothing: %s" % (kind, seen[:20]))
 
 
 def opening():
@@ -147,7 +158,7 @@ def opening():
             began, priorities = time.monotonic(), Priorities()
             try: d = Daemon(show)
             except RuntimeError as e:
-                priorities.stop()
+                priorities.judge()
                 # The child gets 20 s of processor time and 30 s on the clock. On a full machine the clock runs out first, which
                 # says nothing about the project: then there is no stand-in, and the daemon ends.
                 check(word == "slow" and "the project was not opened: the checker did not get enough processor time" in str(e), "opening/%s: %s" % (word, e))
@@ -155,9 +166,7 @@ def opening():
                 print("   the machine was too busy for the check of 20 s, and the daemon said so")
                 times.setdefault(word, []).append(time.monotonic() - began)
                 continue
-            seen = priorities.stop()
-            # A check of 20 s is seen many times; its first moments, before the child could set anything, are not enough.
-            if word == "slow": check(len(seen) > 5 and set(seen[3:]) == {nice(os.getpid())}, "opening/slow: no show runs yet, so the check steps back behind nothing: %s" % seen[:20])
+            priorities.judge(*(["project"] if word == "slow" else []))
             s = runs(d, "opening/" + word)
             times.setdefault(word, []).append(d.ready)
             check(s["show_name"] == "NOT OPENED: show.freemix", "opening/%s: the desks are told: %s" % (word, s["show_name"]))
@@ -166,6 +175,13 @@ def opening():
             code = d.end()
             check(code == 0, "opening/%s: the stand-in ends well: %s" % (word, code))
             check(tree(show) == before, "opening/%s: the project is as it was" % word)
+    # The file that is slow to read is still there.
+    before, priorities = tree(show), Priorities(cut="checkpoint")
+    d = Daemon(show, more=("--recover-to-checkpoint",))
+    priorities.judge("checkpoint")
+    check(runs(d, "opening/checkpoint")["show_name"] == "NOT OPENED: show.freemix", "opening/checkpoint: a stand-in runs")
+    d.end()
+    check(tree(show) == before, "opening/checkpoint: nothing was given up of a project that was not opened")
     os.remove(note)
     d = Daemon(show)
     check(d.status()["show_name"] == name and "NOT OPENED" not in d.said(), "opening: the repaired project opens again")
@@ -730,11 +746,26 @@ def starting():
     head = 'msgid ""\nmsgstr "Content-Type: text/plain; charset=UTF-8\\n"\n\nmsgid "a"\nmsgstr "b"\n'
     with open(folder + "/de.po", "w") as f: f.write(head)
     with open(folder + "/fr.po", "w") as f: f.write("# %s-trap\n" % MARK + head)
-    d = Daemon(WORK + "/show.freemix", env_more={"FREEMIX_LOCALE_DIR": folder})
-    runs(d, "language files")
+    with open(folder + "/it.po", "w") as f: f.write("# %s-slow\n" % MARK + head)
+    show, wall = WORK + "/show.freemix", WORK + "/social.json"
+    with open(wall, "w") as f: json.dump({"version": 1, "sources": [{"id": "chat", "irc": {"url": "wss://wall.example.test:6698/", "channel": "#show", "nick": "freemix"}}]}, f)
+    os.chmod(wall, 0o600)
+    os.makedirs(show + "/assets/social", mode=0o700)
+    desk = show + "/assets/social/desk.private"
+    with open(desk, "w") as f: f.write("freemix-social 1\n%s-slow\n" % MARK)
+    os.chmod(desk, 0o600)
+    before, priorities = tree(show + "/assets/social"), Priorities()
+    d = Daemon(show, more=("--social", wall), env_more={"FREEMIX_LOCALE_DIR": folder})
+    priorities.judge("social", "catalogue")
+    runs(d, "files of the start")
+    said = [l for l in d.said().splitlines() if "language file" in l and "it.po" in l]
+    check(len(said) == 1 and "the checker" in said[0], "language files: the slow one is left out: %s" % said)
+    check("the saved messages and the list of blocked people were not loaded: " in d.said(), "saved messages: the log tells: %s" % d.said()[-400:])
     said = [l for l in d.said().splitlines() if "language file" in l and SAID in l]
     check(len(said) == 1 and "fr.po" in said[0], "language files: only the bad one is left out: %s" % said)
     d.end()
+    check(tree(show + "/assets/social") == before, "saved messages: what nobody could judge is not written over")
+    shutil.rmtree(show + "/assets/social")
 
 
 

@@ -170,7 +170,7 @@ restart_daemon.sh	freemixd,freemix-cli	mediamtx	240	-	daemon	check	-
 schedule_late.sh	freemixd,freemix-cli	-	300	OR-015	schedule	check	-
 stinger_paging.sh	freemixd,freemix-cli	-	50	SW-003	switcher	check	-
 stinger_replay.sh	freemixd,freemix-cli	mediamtx	900	SW-003,OR-013	switcher	check	quiet,cores32
-vet_daemon.sh	freemixd,freemix-cli	-	80	-	hostile	check	-
+vet_daemon.sh	freemixd,freemix-cli	-	105	-	hostile	check	-
 confine_hostile.sh	freemix-confine-probe	-	60	-	hostile	check	-
 program_child.sh	freemix-cli	-	120	-	hostile	check	-
 vet_files.sh	freemix-cli,freemix-rejoin-probe	-	120	-	hostile	check
