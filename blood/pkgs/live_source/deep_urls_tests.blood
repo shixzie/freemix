@@ -38,7 +38,7 @@ test "deep url: only a deep canvas changes the run, and its budget is twice as l
 }
 
 /// One picture of 1024 columns: every 10-bit luma code from 64 to 940 beside the last. It is drawn once and repeated,
-/// because drawing each of 300 takes longer on a busy machine than `run` waits.
+/// because drawing each of 300 takes minutes on a busy machine.
 priv fn ramp_filter(form: str, tags: str, height: u64) -> str { "nullsrc=1024x${height}:r=25,format=${form},geq=lum='64+trunc((X*876*2+1023)/2046)':cb=512:cr=512,loop=loop=-1:size=1,setparams=range=tv:${tags}" }
 
 // Run each encoding independently. The six encodes and fourteen real
