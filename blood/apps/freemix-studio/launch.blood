@@ -347,6 +347,18 @@ priv fn launch_report(what: str, words: str) -> str { if words.is_empty() { what
 
 priv fn launch_tell(line: str, words: str) needs { LaunchHost } { LaunchHost.say(launch_report(line, words)) }
 
+/// Tells that the daemon ended by itself, and gives the same with only its last words.
+priv fn launch_tell_end(plan: LaunchPlan, id: u64, how: str) -> str needs { LaunchHost, freemix.process.Processes } {
+    let words = daemon_words(plan, id)
+    launch_tell("freemixd ended (${how})", words)
+    launch_report("freemixd ended (${how})", launch_last_words(words))
+}
+
+/// Why no daemon became ready: how the last start ended, else what the restart policy says.
+priv fn launch_why(last_end: str, reason: freemix.studio.StudioSupervisorFail) -> LaunchReport {
+    .Failed(if last_end.is_empty() { reason.message() } else { last_end.clone() })
+}
+
 priv fn supervise_child(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports: std.sync.Channel<LaunchReport>) -> LaunchOutcome
     needs { LaunchHost, freemix.process.Processes } {
     let state = freemix.studio.StudioSupervisorState.NotStarted
@@ -428,7 +440,7 @@ priv fn supervise_child(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports:
                     }
                     .EmitFailed { reason } => {
                         LaunchHost.say(reason.message())
-                        if !announced { let _ = reports.try_send(.Failed(if last_end.is_empty() { reason.message() } else { last_end.clone() })) }
+                        if !announced { let _ = reports.try_send(launch_why(last_end, reason)) }
                         told = true
                     }
                     .EmitStopped | .IgnoreStaleChild { .. } => (),
@@ -451,11 +463,8 @@ priv fn supervise_child(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports:
             if launch_ended(c.id) is .Some(exit) {
                 let clean = exit == freemix.process.ProcExit.Code { code: 0 }
                 let how = launch_exit_text(exit)
-                if !stopping {
-                    let words = daemon_words(plan, c.id)
-                    launch_tell("freemixd ended (${how})", words)
-                    last_end = launch_report("freemixd ended (${how})", launch_last_words(words))
-                } else if ending is .None {
+                if !stopping { last_end = launch_tell_end(plan, c.id, how) }
+                else if ending is .None {
                     ending = .Some(if clean { LaunchOutcome.Clean } else { LaunchOutcome.Unclean { exit } })
                     if !clean {
                         launch_tell("freemixd did not shut down cleanly (${how}); check the recordings and the last save", daemon_words(plan, c.id))
