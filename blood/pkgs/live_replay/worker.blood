@@ -288,8 +288,11 @@ priv fn tick_decks(mut w: Worker, t: u64, picture: bool, run_a: bool, run_b: boo
     let b_plays = plays_on(w.decks.b)
     // Linked decks move together.
     let next = w.decks
-    if go_a { freemix.replay.ReplayDecks.advance(mut next, .A, elapsed, live) }
-    if !w.decks.linked && go_b { freemix.replay.ReplayDecks.advance(mut next, .B, elapsed, live) }
+    let step_a = tick_step(w.decks.a, elapsed)
+    let step_b = tick_step(w.decks.b, elapsed)
+    if w.decks.linked { step_a = std.num.max<u64>(step_a, step_b) }
+    if go_a { freemix.replay.ReplayDecks.advance(mut next, .A, step_a, live) }
+    if !w.decks.linked && go_b { freemix.replay.ReplayDecks.advance(mut next, .B, step_b, live) }
     let ended_a = a_plays && next.a.transport == .Paused
     let ended_b = b_plays && next.b.transport == .Paused
     // The next entry of a playlist takes a pitch-corrected voice over, or the sound itself where it goes on there.

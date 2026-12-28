@@ -44,6 +44,17 @@ priv fn cued(c: freemix.replay.ReplayChannel) -> Option<(freemix.replay.EventId,
     }
 }
 
+/// The time by which a tick moves a deck. A slowed step is rounded down like the times of frames, so it may stop just
+/// before the end of the event; the deck would show the last picture for one more tick.
+priv fn tick_step(c: freemix.replay.ReplayChannel, elapsed_ns: u64) -> u64 {
+    let .Some((_, clip)) = cued(c) else { return elapsed_ns }
+    let rate = c.rate.permille
+    if rate <= 0 || c.loop_range.is_some() { return elapsed_ns }
+    let left = clip.end_ns - c.cursor_ns - freemix.replay.scale_elapsed_ns(elapsed_ns, rate)
+    if left <= 0 || left > freemix.replay.FRAME_ROUNDING_NS.to_i64() { return elapsed_ns }
+    elapsed_ns + freemix.replay.ceil_div_u64(freemix.replay.FRAME_ROUNDING_NS * 1000, rate.to_u64())
+}
+
 /// A fixed camera stays the same when a deck changes its picture.
 priv fn sound_camera(c: freemix.replay.ReplayChannel) -> Option<freemix.replay.CameraId> {
     match c.audio.source {
