@@ -112,7 +112,18 @@ class Daemon:
     def switch(self, what, body=None):
         self.serial += 1
         at = time.time_ns() // 1000
-        code, got = self.api("POST", "/api/switch/" + what, dict(body or {}, idempotency_key="web-%d-%d" % (os.getpid(), self.serial)))
+        order = dict(body or {}, idempotency_key="web-%d-%d" % (os.getpid(), self.serial))
+        # 503: the project's disk is slow and the order may still be carried out. The same key asks how it ended and
+        # does nothing twice. The daemon gives up after ten seconds. `at` stays the first request, so no limit gets wider.
+        asked, end = 0, time.monotonic() + 12
+        while True:
+            code, got = self.api("POST", "/api/switch/" + what, order)
+            asked += 1
+            if code != 503 or time.monotonic() > end:
+                break
+            time.sleep(0.1)
+        if asked > 1:
+            print("  info %s was asked %d times in %.2f s, then %d: the disk was slow" % (what, asked, time.time() - at / 1e6, code), flush=True)
         self.last = (code, got)
         return at, code == 200
 
@@ -138,7 +149,8 @@ class Daemon:
                 # Another cut would swap it out again.
                 return {"ok": True, "at_us": time.time_ns() // 1000}
             if words[0] == "cut":
-                self.switch("preview", {"input": number})
+                if not self.switch("preview", {"input": number})[1]:
+                    raise Failed("the daemon did not take %d on Preview: %s" % (number, self.last))
             at, _ = self.switch("cut") if words[0] == "cut" else self.switch("preview", {"input": number})
             more = {"at_us": at}
             if words[0] == "cut" and self.status()["realized_program"] != number:
