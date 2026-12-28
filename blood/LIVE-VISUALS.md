@@ -286,8 +286,9 @@ port they send from, name them in the row:
   or at once when an sACN desk ends its stream. A control acts when it is
   moved. The better desk is live again as soon as it sends.
 - An Art-Net desk that starts again is heard after at most 1 s, or with its
-  first packet if it was silent for longer. Its first packet moves no
-  fader, mute or shortcut.
+  first packet if it was silent for longer. That packet moves no fader,
+  mute or shortcut, unless its number happens to follow the last one from
+  before: then nothing shows that the desk started again.
 - **The blackout channel is the exception.** It always follows the desk
   that is live. If the first desk holds the blackout and fails, a backup
   whose channel is low brings the picture back, and one whose channel is
