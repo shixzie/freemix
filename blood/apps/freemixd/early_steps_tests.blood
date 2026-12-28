@@ -1,0 +1,55 @@
+namespace freemixd_main
+
+// Cue steps that the journal's writer gets before their picture, through the whole daemon side.
+
+test "early cue steps: on a disk that stalls, what was sent before the step's picture comes right after the step, in its order" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+        let project = default_demo_project()?
+        let two = freemix.types.InputId { value: 2 }
+        project.cue_lists = [freemix.model.CueList { id: 1, name: "A", cues: [
+            freemix.model.Cue { id: 1, name: "Cue 1", actions: [.Wait { frames: 2 }, .Take { input: .Fixed { input: two } }], auto_follow: false }] }]
+        let config = control_config_for(daemon_options("early.freemix")?, project).with_checkpoint_cadence(0, 0)
+        provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.ControlCore.from_project(config, project)?
+            let _ = freemix.control.save_control_project(mut core)?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+                let who = pdt_admin()
+                let _ = DaemonMaintenance.tick(1, 33)
+                assert (try freemix.ingress.Authority.submit(who, bun_command("go", "go", .Cue { operation: .Go { list: 1, cue: .None, selected: .None } })))
+                    is .Ok(.Accepted { revision: 1, .. })
+                let disk = freemix.persistence.JournalWriter.new()
+                freemix.persistence.JournalLane.begin()
+                // The GO counts from picture 2, so the step belongs to picture 4.
+                let _ = DaemonMaintenance.tick(2, 66)
+                DaemonMaintenance.journal_idle(JOURNAL_IDLE_MS)
+                assert freemix.ingress.Authority.waiting().is_none()
+                let _ = DaemonMaintenance.tick(3, 100)
+                DaemonMaintenance.journal_idle(JOURNAL_IDLE_MS)
+                assert freemix.ingress.Authority.waiting().is_some()
+                for name in ["a", "b"] { assert (try freemix.ingress.Authority.submit(who, pdt_name(name))) is .Err(.Pending) }
+                assert (try freemix.ingress.submit_now(who, pdt_name("c"))) is .Err(.OutcomeUnknown { .. })
+                // The show goes on, and nobody gets past the step.
+                for frame in 4..=9u64 {
+                    let _ = DaemonMaintenance.tick(frame, frame * 100 / 3)
+                    DaemonMaintenance.journal_idle(JOURNAL_IDLE_MS)
+                    assert DaemonMaintenance.revision() == 1 && freemix.ingress.Authority.snapshot()?.desired_program.value != 2
+                }
+                assert disk.turn()
+                let _ = DaemonMaintenance.journal_turn(false)
+                assert DaemonMaintenance.revision() == 2 && freemix.ingress.Authority.snapshot()?.desired_program.value == 2
+                while freemix.ingress.Authority.waiting().is_some() {
+                    assert disk.turn()
+                    let _ = DaemonMaintenance.journal_turn(false)
+                }
+                assert DaemonMaintenance.revision() == 5 && freemix.ingress.Authority.snapshot()?.inputs[0].name == "c"
+                let at: u64 = 2
+                for name in ["a", "b", "c"] {
+                    at += 1
+                    assert (try freemix.ingress.Authority.submit(who, pdt_name(name))) is .Ok(.Accepted { revision, .. }) && revision == at
+                }
+                freemix.persistence.JournalLane.close()
+                freemix.persistence.JournalLane.end()
+            }
+        }
+    }
+}
