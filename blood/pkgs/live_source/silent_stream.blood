@@ -32,6 +32,9 @@ priv fn goes_silent(s: Source, log: str) -> bool {
     s.video_on && s.audio_on && !(url.starts_with("rtmp") && log.contains("Server error: ")) && lacks_sound(log)
 }
 
+/// Whether the next run asks for sound: it is wanted, and this connection's stream is not known to have none.
+priv fn asks_for_sound(s: Source) -> bool { s.spec.audio && !s.silent }
+
 /// Silence for every picture that waits and for one more, so that a tick never waits for sound.
 priv fn fill_silence(mut s: Source) {
     let want = (s.frames.len() + 1) * tick_samples(s)

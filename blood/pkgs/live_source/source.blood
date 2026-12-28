@@ -469,7 +469,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
     s.sure = true
     if s.search is .Some(search) { return begin_search(mut s, search)? }
     let video = has_video(s)
-    let audio = s.spec.audio && !s.silent
+    let audio = asks_for_sound(s)
     let channels = bus_width(s.spec)
     let span = whole_span(s.spec, s.clip, s.base_ms)
     s.partway = false
