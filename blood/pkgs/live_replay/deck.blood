@@ -174,6 +174,7 @@ priv fn deck_audio(
     let begins = if voice.is_playing() { !blends } else { skip == 0 }
     // Time passes even when this tick cannot be read.
     p.skip += count
+    let read = count
     let got = if voice.is_playing() { try voice_audio(s, from, mut voice, count, mut out) } else {
         try s.audio_at(from.camera, from.range, deck_speed(p.permille), from.reverse, skip, count, mut out, voice.channels())
     }
@@ -183,6 +184,7 @@ priv fn deck_audio(
         if inside > 0 && inside < count {
             got = try s.audio_at(from.camera, from.range, deck_speed(p.permille), from.reverse, skip, inside, mut out, voice.channels())
             while out.len() < count * voice.channels() { out.push(0.0) }
+            read = inside
         }
     }
     if got is .Err(e) {
@@ -190,7 +192,8 @@ priv fn deck_audio(
         voice.stop()
         fail e
     }
-    freemix.replay_io.SoundEdges { total: count, comes_up: begins, goes_down: ends }.shape(0, mut out, voice.channels())
+    // At 75 percent much of the last tick may lie behind the clip. What was read goes down, not what is silent.
+    freemix.replay_io.SoundEdges { total: read, comes_up: begins, goes_down: ends }.shape(0, mut out, voice.channels())
     deck_gain(mut out, c.audio.gain_milli_db)
     // A new angle, speed or direction. A voice has blended it already.
     if begins && !blends && !voice.is_playing() { add_old_sound(s, before, c.audio.gain_milli_db, voice.channels(), mut out) }
