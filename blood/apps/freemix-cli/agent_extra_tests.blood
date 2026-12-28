@@ -114,6 +114,24 @@ test "agent extra: a playlist and a route are sent as they were read" {
     }
 }
 
+test "agent extra: what Fade to Black does to an output is set and read in the same words" {
+    let two = freemix.protocol.WireOutputId { value: 2 }
+    let rows: Vec<(str, str, freemix.protocol.FadeToBlackSettingsCommand)> = [
+        ("outputs.setFade", "{'output':'2','fades':false}", .Output { output: two, affected: false }),
+        ("outputs.setFadeLength", "{'output':'2','frames':45}", .OutputDuration { output: two, duration_frames: .Some(45) }),
+        ("outputs.setFadeLength", "{'output':'2'}", .OutputDuration { output: two, duration_frames: .None }),
+        ("outputs.setFadeCurve", "{'curve':'ease'}", .Curve { curve: .EaseInOut })]
+    for (path, args, want) in rows {
+        assert agent_extra_owns(path)
+        let .Change(.FadeToBlackSettings { operation }) = agent_extra_plan(path, adt_args(args), "q")? else { assert false; return }
+        assert operation == want
+    }
+    for (path, args) in [("outputs.setFadeLength", "{'output':'2','frames':0}"), ("outputs.setFadeLength", "{'output':'2','frames':3601}"),
+        ("outputs.setFade", "{'output':'0','fades':true}"), ("outputs.setFadeCurve", "{'curve':'bounce'}")] {
+        assert aet_sent(path, args).starts_with("invalid_argument")
+    }
+}
+
 test "agent extra: replay settings are replaced as a whole and never name a place" {
     let .Change(.Replay { operation: .Configure { settings } }) = agent_extra_plan("replay.configure", adt_args("{'sources':['3','4'],'retentionSeconds':600,'transition':'fade:12','autoReturnFrames':0}"), "q")? else {
         assert false

@@ -94,4 +94,18 @@ test "Studio guards output edits against hidden selector changes and shows actua
         s.step(target()?, 5)
         assert s.view().routes.len() == 1 && s.view().routes[0] == route
     }
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = start(.Graphics)?
+        let four = freemix.protocol.WireOutputId { value: 4 }
+        let operation = freemix.protocol.FadeToBlackSettingsCommand.OutputDuration { output: four, duration_frames: .Some(90) }
+        assert !s.act(.FadeSetting { operation: operation.clone(), revision: 4 }, 3)
+        assert s.act(.FadeSetting { operation: operation.clone(), revision: 5 }, 4)
+        let c = last_command()?
+        assert c.expected_revision == .Some(5) && c.payload == .FadeToBlackSettings { operation }
+        answer(.Accepted { id: c.id.clone(), revision: 6, scheduled_frame: .None })?
+        let settings = freemix.protocol.FadeToBlackSettings { output_durations: [freemix.protocol.FadeToBlackOutputDuration { output: four, duration_frames: 90 }] }
+        inject(batch(6, .FadeToBlackSettingsChanged { settings: settings.clone() }))?
+        s.step(target()?, 5)
+        assert s.view().tone == .Good && s.view().fade_settings == settings
+    }
 }

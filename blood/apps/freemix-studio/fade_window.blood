@@ -1,0 +1,94 @@
+namespace freemix_studio_main
+
+// One line at the foot of the Routing page: what Fade to Black does to the
+// chosen project output (SW-004). It keeps no draft. Each press of Set sends
+// the chosen change, and the names in the first menu tell the saved state.
+priv const SET_FADE: i64 = 56
+
+@derive(Eq, Copy, Show)
+priv enum FadeChange { Fades, LeftOut, Length, Follow, Linear, Ease, Smooth }
+
+priv struct FadeEditor {
+    output: Picker<u64>
+    change: Picker<FadeChange>
+    frames: Ref
+    set: Ref
+    state: TextLine
+    issue: str = ""
+}
+
+priv fn fade_changes() -> Vec<(FadeChange, str)> {
+    [(FadeChange.Fades, "Fades with Program"), (.LeftOut, "Left out"), (.Length, "Own length"), (.Follow, "Length of each fade"),
+        (.Linear, "Linear curve"), (.Ease, "Ease curve"), (.Smooth, "Smooth curve")].to_vec()
+}
+
+priv fn build_fade_editor(root: Ref, picks: Ref, mut faces: Vec<Face>) -> FadeEditor needs { OutputKit, StudioWords } {
+    face_at(root, mut faces, 20.0, 578.0, 98.0, "Fade to Black")
+    let output = picker<u64>(root, "Fade to Black output", "The output to set. / La salida que se ajusta.", 118.0, 574.0, 185.0)
+    let change = picker<FadeChange>(root, "Fade to Black change",
+        "What Fade to Black does to this output. A curve is for all outputs. / Qué hace el fundido a negro con esta salida. La curva es para todas.",
+        306.0, 574.0, 190.0)
+    fill_picker(mut change, fade_changes())
+    let frames = route_field(root, "Fade to Black frames", "1 to 3600, for Own length. / De 1 a 3600, para la duración propia.", 501.0, 576.0, 56.0)
+    let set = push_button(root, picks, "Set", SET_FADE, spot(561.0, 573.0, 102.0, 28.0))
+    OutputKit.tip(set, words("A running fade keeps its length and curve. / Un fundido en curso conserva su duración y su curva."))
+    FadeEditor { output, change, frames, set, state: text_line(root, 20.0, 601.0, 640.0) }
+}
+
+priv fn fade_state(settings: freemix.protocol.FadeToBlackSettings, output: u64) -> str {
+    let id = freemix.protocol.WireOutputId { value: output }
+    let curve = match settings.curve { .Linear => "Linear curve", .EaseInOut => "Ease curve", .Smoothstep => "Smooth curve" }
+    if !settings.affects(id) { return "Output ${output} is left out of Fade to Black. ${curve}." }
+    if settings.duration(id) is .Some(n) { return "Output ${output} fades in ${n} frames of its own. ${curve}." }
+    "Output ${output} fades in the length of each fade. ${curve}."
+}
+
+/// The command for a choice, or why there is none.
+priv fn fade_choice(settings: freemix.protocol.FadeToBlackSettings, output: u64, change: FadeChange, frames: str)
+    -> Result<freemix.protocol.FadeToBlackSettingsCommand, str> {
+    let id = freemix.protocol.WireOutputId { value: output }
+    let operation: freemix.protocol.FadeToBlackSettingsCommand = match change {
+        .Fades => .Output { output: id, affected: true },
+        .LeftOut => .Output { output: id, affected: false },
+        .Follow => .OutputDuration { output: id, duration_frames: .None },
+        .Linear => .Curve { curve: .Linear },
+        .Ease => .Curve { curve: .EaseInOut },
+        .Smooth => .Curve { curve: .Smoothstep },
+        .Length => {
+            let n = std.num.parse_u64(frames) ?? 0
+            if n == 0 || n > freemix.protocol.MAX_FADE_TO_BLACK_FRAMES.to_u64() { return .Err("Enter 1 to 3600 frames.") }
+            .OutputDuration { output: id, duration_frames: .Some(n.to_u32()) }
+        }
+    }
+    let same = match operation {
+        .Output { affected, .. } => settings.affects(id) == affected,
+        .OutputDuration { duration_frames, .. } => settings.duration(id) == duration_frames,
+        .Curve { curve } => settings.curve == curve,
+    }
+    if same { .Err("This Fade to Black setting is unchanged.") } else { .Ok(operation) }
+}
+
+priv fn fade_draft(e: FadeEditor, view: freemix.studio_admin.OutputView)
+    -> Result<freemix.protocol.FadeToBlackSettingsCommand, str> needs { OutputKit } {
+    let .Some(output) = selected(e.output) else { return .Err("No project outputs") }
+    let .Some(change) = selected(e.change) else { return .Err("No project outputs") }
+    fade_choice(view.fade_settings, output, change, deck_typed(e.frames) ?? "")
+}
+
+priv fn paint_fade(mut e: FadeEditor, view: freemix.studio_admin.OutputView) needs { OutputKit, StudioWords } {
+    fill_picker(mut e.output, view.outputs.map { row => (row.id, "${row.id} · ${row.name}") })
+    let draft = fade_draft(e, view)
+    let editable = view.online && !view.busy && view.edit_refusal.is_none()
+    e.issue = if draft is .Err(why) { why.clone() } else { "" }
+    OutputKit.enable(e.output.view, view.online)
+    OutputKit.enable(e.change.view, editable)
+    OutputKit.enable(e.frames, editable && selected(e.change) == .Some(.Length))
+    OutputKit.enable(e.set, editable && draft.is_ok())
+    put(mut e.state, if selected(e.output) is .Some(output) { fade_state(view.fade_settings, output) } else { "" })
+}
+
+priv fn fade_button(e: FadeEditor, view: freemix.studio_admin.OutputView) -> Option<freemix.studio_admin.OutputAction> needs { OutputKit } {
+    if !view.online || view.busy || view.edit_refusal.is_some() || !OutputKit.enabled(e.set) { return .None }
+    let .Ok(operation) = fade_draft(e, view) else { return .None }
+    .Some(.FadeSetting { operation, revision: view.revision })
+}

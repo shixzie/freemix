@@ -1,0 +1,36 @@
+namespace freemix.routing
+
+// What Fade to Black does to each project output, in words (SW-004).
+
+pub const FADE_SETTINGS_USAGE: str = "black list | output <output-id> on|off | length <output-id> <FRAMES|follow> | curve linear|ease|smooth"
+
+priv fn parse_fade_settings(words: [str]) -> Action fails { Usage } {
+    if words.len() == 2 && words[1] == "list" { return .FadeSettings }
+    if words.len() == 3 && words[1] == "curve" {
+        let .Some(curve) = freemix.protocol.fade_curve_of(words[2]) else { fail problem("the curve is linear, ease or smooth") }
+        return .FadeSetting(.Curve { curve })
+    }
+    if words.len() != 4 || (words[1] != "output" && words[1] != "length") { fail problem(FADE_SETTINGS_USAGE) }
+    let output = freemix.protocol.WireOutputId { value: positive(words[2], "output ID")? }
+    if words[1] == "output" {
+        if words[3] != "on" && words[3] != "off" { fail problem("say on to fade the output or off to leave it out") }
+        return .FadeSetting(.Output { output, affected: words[3] == "on" })
+    }
+    if words[3] == "follow" { return .FadeSetting(.OutputDuration { output, duration_frames: .None }) }
+    let frames = std.num.parse_u64(words[3]) ?? 0
+    if frames == 0 || frames > freemix.protocol.MAX_FADE_TO_BLACK_FRAMES.to_u64() {
+        fail problem("the length is 1 to ${freemix.protocol.MAX_FADE_TO_BLACK_FRAMES} frames, or follow")
+    }
+    .FadeSetting(.OutputDuration { output, duration_frames: .Some(frames.to_u32()) })
+}
+
+/// One row for each output of the project.
+pub fn fade_settings_text(outputs: [(u64, str)], settings: freemix.protocol.FadeToBlackSettings) -> str {
+    let text = "curve=${freemix.protocol.fade_curve_word(settings.curve)}\n"
+    for row in outputs {
+        let id = freemix.protocol.WireOutputId { value: row.0 }
+        let length = if settings.duration(id) is .Some(n) { "${n}" } else { "follow" }
+        text.push("output ${row.0} ${if settings.affects(id) { "on" } else { "off" }} length=${length} ${row.1}\n")
+    }
+    text
+}

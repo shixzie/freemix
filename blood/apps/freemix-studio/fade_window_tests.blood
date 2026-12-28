@@ -1,0 +1,31 @@
+namespace freemix_studio_main
+
+test "fade settings line: each choice makes one command, and one that changes nothing or has a bad length says why" {
+    let two = freemix.protocol.WireOutputId { value: 2 }
+    let settings = freemix.protocol.FadeToBlackSettings { excluded_outputs: [two],
+        output_durations: [freemix.protocol.FadeToBlackOutputDuration { output: two, duration_frames: 45 }] }
+    let rows: Vec<(FadeChange, str, freemix.protocol.FadeToBlackSettingsCommand)> = [
+        (.Fades, "", .Output { output: two, affected: true }), (.Follow, "", .OutputDuration { output: two, duration_frames: .None }),
+        (.Length, "3600", .OutputDuration { output: two, duration_frames: .Some(3_600) }), (.Ease, "9", .Curve { curve: .EaseInOut }),
+        (.Smooth, "", .Curve { curve: .Smoothstep })]
+    for (change, frames, want) in rows { assert fade_choice(settings, 2, change, frames) == .Ok(want) }
+    for (change, frames) in [(FadeChange.LeftOut, ""), (.Linear, ""), (.Length, "45")] {
+        assert fade_choice(settings, 2, change, frames) == .Err("This Fade to Black setting is unchanged.")
+    }
+    for frames in ["", "0", "3601", "-1", "4.5"] { assert fade_choice(settings, 2, .Length, frames) == .Err("Enter 1 to 3600 frames.") }
+}
+
+test "fade settings line: the state of an output is told in English and Spanish" {
+    let two = freemix.protocol.WireOutputId { value: 2 }
+    let settings = freemix.protocol.FadeToBlackSettings {}
+    assert guide_say(fade_state(settings, 2)).es == "La salida 2 usa la duración de cada fundido. Curva lineal."
+    settings.output_durations = [freemix.protocol.FadeToBlackOutputDuration { output: two, duration_frames: 45 }]
+    settings.curve = .EaseInOut
+    assert fade_state(settings, 2) == "Output 2 fades in 45 frames of its own. Ease curve."
+    assert guide_say(fade_state(settings, 2)).es == "La salida 2 usa 45 fotogramas propios. Curva suave."
+    settings.excluded_outputs = [two]
+    settings.curve = .Smoothstep
+    assert guide_say(fade_state(settings, 2)).es == "La salida 2 no participa en el fundido a negro. Curva muy suave."
+    for row in fade_changes() { assert guide_label(row.1, .Es) != row.1 }
+    assert !guide_say("This Fade to Black setting is unchanged.").es.contains("en inglés")
+}

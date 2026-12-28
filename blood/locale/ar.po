@@ -36344,3 +36344,91 @@ msgstr "X %"
 msgctxt "studio.bd78df28ec7e"
 msgid "Y %"
 msgstr "Y %"
+
+msgctxt "studio.0a83786a657e"
+msgid "Own length"
+msgstr "مدة خاصة"
+
+msgctxt "studio.28f9e001596c"
+msgid "Output {n} fades in {frames} frames of its own. {why}."
+msgstr "يتلاشى المخرج {n} خلال مدته الخاصة: {frames} إطار. {why}."
+
+msgctxt "studio.392bba7b0790"
+msgid "The output to set."
+msgstr "المخرج المراد ضبطه."
+
+msgctxt "studio.4b3be9a4efe0"
+msgid "This Fade to Black setting is unchanged."
+msgstr "لم يتغير إعداد التلاشي إلى الأسود هذا."
+
+msgctxt "studio.59cb406b58c6"
+msgid "Output {n} fades in the length of each fade. {why}."
+msgstr "يتلاشى المخرج {n} خلال مدة كل تلاشٍ. {why}."
+
+msgctxt "studio.59ea571eb796"
+msgid "Ease curve"
+msgstr "منحنى متدرّج"
+
+msgctxt "studio.5e84bf0df548"
+msgid "The output to set. The line below tells its state."
+msgstr "المخرج المراد ضبطه. يوضّح السطر أدناه حالته."
+
+msgctxt "studio.6605f2ac840e"
+msgid "A running fade keeps its length and curve."
+msgstr "يحتفظ التلاشي الجاري بمدته ومنحناه."
+
+msgctxt "studio.6797e33d40f6"
+msgid "Length of each fade"
+msgstr "مدة كل تلاشٍ"
+
+msgctxt "studio.6960d3bafd2e"
+msgid "Fade to Black frames"
+msgstr "إطارات التلاشي إلى الأسود"
+
+msgctxt "studio.72d3a1922858"
+msgid "Applies the chosen change at once. A running fade keeps its length and curve."
+msgstr "يطبّق التغيير المختار فورًا. يحتفظ التلاشي الجاري بمدته ومنحناه."
+
+msgctxt "studio.9a8b26ab5288"
+msgid "Set Fade to Black"
+msgstr "ضبط التلاشي إلى الأسود"
+
+msgctxt "studio.a2eee3bcee5e"
+msgid "What Fade to Black does to this output. A curve is for all outputs."
+msgstr "ما يفعله التلاشي إلى الأسود بهذا المخرج. المنحنى لكل المخارج."
+
+msgctxt "studio.c2417e168e79"
+msgid "Output {n} is left out of Fade to Black. {why}."
+msgstr "المخرج {n} مستثنى من التلاشي إلى الأسود. {why}."
+
+msgctxt "studio.d2ac416a1e39"
+msgid "Linear curve"
+msgstr "منحنى خطي"
+
+msgctxt "studio.d340e1a53489"
+msgid "Smooth curve"
+msgstr "منحنى ناعم"
+
+msgctxt "studio.d9287c9fc2d4"
+msgid "Left out"
+msgstr "مستثنى"
+
+msgctxt "studio.de16907ec727"
+msgid "Fade to Black output"
+msgstr "مخرج التلاشي إلى الأسود"
+
+msgctxt "studio.e2f27f47e07d"
+msgid "Fade to Black change"
+msgstr "تغيير التلاشي إلى الأسود"
+
+msgctxt "studio.eabfd6499f5c"
+msgid "Fades with Program"
+msgstr "يتلاشى مع البرنامج"
+
+msgctxt "studio.ef0bb3591a1e"
+msgid "1 to 3600, for Own length."
+msgstr "من 1 إلى 3600، للمدة الخاصة."
+
+msgctxt "studio.b71f63dc1110.021707"
+msgid "Fade to Black"
+msgstr "التلاشي إلى الأسود"

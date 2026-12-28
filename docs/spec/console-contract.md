@@ -150,13 +150,16 @@ Unless a section says otherwise: no question is asked before an action, the gate
 
 ### 3.3 Fade to Black
 
-- **Permission:** `transition`.
+- **Permission:** `transition` for the fade, `edit_project` for its settings.
 - **Command:** `SetFadeToBlack { active, duration_frames }`. The key asks for the
   opposite of the last confirmed target, and refuses if there is none.
+  `FadeToBlackSettings { operation }` leaves an output out or takes it back, gives it a
+  length of its own, and sets the curve of all outputs. It is on the Routing page.
 - **Shows:** Program live, black, fading, restoring, or requested. The Program monitor
-  carries a mark. The choice of outputs with their own length and curve is *not
-  evidenced* in Studio.
-- **Refuses:** while the T-bar is held.
+  carries a mark. The Routing page tells the settings of the chosen output.
+- **Refuses:** the fade while the T-bar is held; a setting that is already so, a length
+  outside 1 to 3600 frames, an unknown output, and any setting under the project's
+  padlock. A fade that runs keeps its length and curve.
 - **Known fault:** the fade runs backwards in 8-bit shows.
 - **Evidence:** `freemix.ui#fade to black: availability and toggle rules plus pending
   projection`.
@@ -403,8 +406,7 @@ script and compares the results.
 1. No person has used a Studio window. Layout, focus, VoiceOver, hover help and the
    system's keys are unproven.
 2. There is no Studio window for Linux or Windows.
-3. Favourites, the outputs of Fade to Black, and adding a stream destination have no
-   evidence in Studio.
+3. Favourites and adding a stream destination have no evidence in Studio.
 4. The model of the T-bar in `freemix.ui` sends no command itself. The mixes use the one
    in `freemix.studio_admin`.
 5. The decoders for controllers in `freemix.studio` are not used by a program.
