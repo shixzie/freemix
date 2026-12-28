@@ -8,6 +8,8 @@ TOKEN = secrets.token_hex(32)
 STEP = 3600   # one degree in the camera's seconds of arc, and one unit of the daemon
 CONTROLS = {"pan": 0x9A0908, "tilt": 0x9A0909, "zoom": 0x9A090D, "focus": 0x9A090A, "autofocus": 0x9A090C}
 children = []
+# Tokens and notes of these runs stay in the scratch directory.
+HOME = dict(HOME=WORK, XDG_STATE_HOME=WORK + "/state")
 
 
 def stop():
@@ -97,7 +99,7 @@ def http(path):
 
 def serve(node):
     d = subprocess.Popen([BIN + "/freemixd", "serve", BUNDLE, "--port", str(PORT), "--control-listen", CONTROL, "--native-media", "--allow-capture", "1", "--ptz-uvc", "1=" + node],
-                         stdout=open(LOG, "ab"), stderr=subprocess.STDOUT, env=dict(os.environ, FREEMIX_OPERATOR_TOKEN=TOKEN, HOME=WORK, LD_PRELOAD=WORK + "/bus.so"))
+                         stdout=open(LOG, "ab"), stderr=subprocess.STDOUT, env=dict(os.environ, FREEMIX_OPERATOR_TOKEN=TOKEN, **HOME, LD_PRELOAD=WORK + "/bus.so"))
     children.append(d)
     end = time.monotonic() + 90
     while http("/api/status") != 200:
@@ -114,13 +116,13 @@ def halt(d):
 
 
 def ptz(*words, bad=False):
-    r = subprocess.run([BIN + "/freemix-cli", "remote", CONTROL, "ptz", *map(str, words)], capture_output=True, text=True, timeout=30, env=dict(os.environ, FREEMIX_CONTROL_TOKEN=TOKEN, HOME=WORK))
+    r = subprocess.run([BIN + "/freemix-cli", "remote", CONTROL, "ptz", *map(str, words)], capture_output=True, text=True, timeout=30, env=dict(os.environ, FREEMIX_CONTROL_TOKEN=TOKEN, **HOME))
     if not bad: need(r.returncode == 0, "ptz %s: %d %s%s; %s" % (" ".join(map(str, words)), r.returncode, r.stdout, r.stderr, line()))
     return r
 
 
 def line():
-    r = subprocess.run([BIN + "/freemix-cli", "remote", CONTROL, "ptz", "status"], capture_output=True, text=True, timeout=30, env=dict(os.environ, FREEMIX_CONTROL_TOKEN=TOKEN, HOME=WORK))
+    r = subprocess.run([BIN + "/freemix-cli", "remote", CONTROL, "ptz", "status"], capture_output=True, text=True, timeout=30, env=dict(os.environ, FREEMIX_CONTROL_TOKEN=TOKEN, **HOME))
     return next((x for x in r.stdout.splitlines() if x.startswith("ptz input 1 ")), r.stdout + r.stderr)
 
 
@@ -142,7 +144,7 @@ def rest(seconds, text):
 def close(got, wanted, room): return all(abs(a - b) <= room for a, b in zip(got, wanted))
 
 
-subprocess.run([BIN + "/freemix-cli", "new", BUNDLE], check=True, stdout=subprocess.DEVNULL)
+subprocess.run([BIN + "/freemix-cli", "new", BUNDLE], check=True, stdout=subprocess.DEVNULL, env=dict(os.environ, **HOME))
 whole = json.load(open(BUNDLE + "/project.json")); show = whole["project"]
 show["inputs"][0]["kind"] = {"Device": {"stable_key": "v4l2:usb-vhci-hcd.0-1#Software Camera", "capture": {"width": 320, "height": 180, "frame_rate": {"num": 15, "den": 1}}}}
 json.dump(whole, open(BUNDLE + "/project.json", "w"))
