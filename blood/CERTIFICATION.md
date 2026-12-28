@@ -1316,7 +1316,7 @@ Rows: OR-011, SW-004, SW-012.
 1. `$R display inventory`. Names, modes and HDR state agree with the system.
 2. `$R display set 1 display=id:ID,source=program,mode=1920x1080@60,scaling=fit,hdr=auto`, then `fill`, `stretch`, `1:1`.
 3. Both displays show different sources for an hour. No desktop, bar or cursor is seen; move the mouse over them.
-4. With an output's window in front, press Escape. In the code this stops the whole daemon, with its streams and recordings, so do it on a test show. Write down what happens, and start the show again for the next step.
+4. With an output's window in front, press Escape. In the code this stops the whole daemon on macOS, with its streams and recordings, and does nothing on Linux, so do it on a test show. Write down what happens, and start the show again for the next step.
 5. Pull each cable; switch the display off; change the order; let the computer sleep and wake.
 6. The projector with another resolution.
 7. Send a display a flash and a beep; measure the time between them.
