@@ -78,7 +78,8 @@ test "lighting show: on a slow disk every fader and mute arrives once, at its la
         let config = control_config_for(daemon_options("light.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
         provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
             let core = freemix.control.recover_control_core(config, "light.freemix")?
-            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, LightingQueue.Live,
+            // `DetachedWorkers` has the queue off, so the live one goes inside.
+            provide { DetachedWorkers } { provide { LightingQueue.Live } { provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
                 DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingSurface(77) } {
                 let disk = freemix.persistence.JournalWriter.new()
                 freemix.persistence.JournalLane.begin()
@@ -107,7 +108,7 @@ test "lighting show: on a slow disk every fader and mute arrives once, at its la
                 assert DaemonMaintenance.revision() == 43
                 freemix.persistence.JournalLane.close()
                 freemix.persistence.JournalLane.end()
-            } }
+            } } } }
         }
     }
 }
@@ -118,7 +119,8 @@ test "lighting show: what the disk refuses is sent again a few times a second an
         let config = control_config_for(daemon_options("full.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
         provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
             let core = freemix.control.recover_control_core(config, "full.freemix")?
-            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, LightingQueue.Live,
+            // `DetachedWorkers` has the queue off, so the live one goes inside.
+            provide { DetachedWorkers } { provide { LightingQueue.Live } { provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
                 DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingDisk } { provide { LightingSurface(78) } {
                 LightingFault.start_recorder()
                 LightingFault.refuse(1_000)
@@ -144,7 +146,7 @@ test "lighting show: what the disk refuses is sent again a few times a second an
                 for turn in 602..800u64 { ControlSurface.poll_once(turn * 5) }
                 assert LightingFault.sent() == before + 4 && DaemonMaintenance.revision() == 4
                 assert ls_level(ll_strip(1)).gain_millidb == ls_gain(40) && LightingQueue.troubles().len() == 1
-            } } }
+            } } } } }
         }
     }
 }
@@ -159,7 +161,8 @@ test "lighting show: a microphone muted at the console stays muted while the des
         let config = control_config_for(daemon_options("console.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
         provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
             let core = freemix.control.recover_control_core(config, "console.freemix")?
-            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, LightingQueue.Live,
+            // `DetachedWorkers` has the queue off, so the live one goes inside.
+            provide { DetachedWorkers } { provide { LightingQueue.Live } { provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
                 DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingSurface(79) } {
                 let disk = freemix.persistence.JournalWriter.new()
                 freemix.persistence.JournalLane.begin()
@@ -189,7 +192,7 @@ test "lighting show: a microphone muted at the console stays muted while the des
                 assert DaemonMaintenance.revision() == 3 && !ls_level(ll_strip(1)).muted
                 freemix.persistence.JournalLane.close()
                 freemix.persistence.JournalLane.end()
-            } }
+            } } } }
         }
     }
 }
