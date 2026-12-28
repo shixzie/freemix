@@ -458,6 +458,36 @@ priv fn weave_live(mut s: Source, video: bool, mut look: Picture) -> bool
 }
 
 /// Starts decoding the current clip or live input, or probing a clip not seen before.
+/// The part of a file that a run plays, with what has to be read before it: up to a picture that can be decoded alone,
+/// or to the one that is on screen where the part begins.
+priv fn led_span(s: Source, found: Streams, clip: Clip, part: Span, video: bool) -> Span {
+    let span = part
+    let begins = clip.start_ms * 1000 + span.at_us
+    if found.unindexed && video { span.lead_us = std.num.min<u64>(LEAD_US, begins / 1000 * 1000) }
+    else if found.uneven && video && s.spec.video is .Some(c) {
+        // The picture on screen here may have begun long before.
+        let frames = std.num.min<u64>(LEAD_US, begins / 1000 * 1000) * c.rate.num / (c.rate.den * 1_000_000)
+        span.lead_us = frames * c.rate.den * 1_000_000 / c.rate.num
+        span.held = true
+    }
+    span = placed(span, found, begins)
+    // A growing file does not know its end yet.
+    if s.spec.growth.is_some() { span.audio_len_us = .None }
+    span
+}
+
+/// Notes where in the output the run that begins now has its place.
+priv fn mark_run(mut s: Source) {
+    // A resumed growing clip stays on the mark it began with, so rounding never adds up.
+    if s.spec.growth is .Some(_) && s.marks.len() > 0 { return }
+    let at = if has_video(s) { tick_start(s, s.run_frames) } else { s.run_samples }
+    // Marks behind the reader are no longer needed; keep the one it is inside.
+    let here = if has_video(s) { tick_start(s, s.frames_out) } else { s.samples_out }
+    while s.marks.len() > 1 && s.marks[1].at <= here { let _ = s.marks.try_remove(0) }
+    if s.marks.len() > 0 && s.marks[s.marks.len() - 1].at == at { let _ = s.marks.try_pop() }
+    s.marks.push(Mark { at, clip: s.clip, base_ms: s.base_ms, deep: s.deep, rgba: s.rgba })
+}
+
 priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sys.Env, std.sys.Fs, FileBirths } fails { SourceError } {
     s.moved_at = now
     s.closed_at = 0
@@ -520,17 +550,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
             span = next
             s.partway = !whole_file(s, g, clips[0])
         }
-        let begins = clips[s.clip].start_ms * 1000 + span.at_us
-        if found.unindexed && video { span.lead_us = std.num.min<u64>(LEAD_US, begins / 1000 * 1000) }
-        else if found.uneven && video && s.spec.video is .Some(c) {
-            // The picture on screen here may have begun long before.
-            let frames = std.num.min<u64>(LEAD_US, begins / 1000 * 1000) * c.rate.num / (c.rate.den * 1_000_000)
-            span.lead_us = frames * c.rate.den * 1_000_000 / c.rate.num
-            span.held = true
-        }
-        span = placed(span, found, begins)
-        // A growing file does not know its end yet.
-        if s.spec.growth.is_some() { span.audio_len_us = .None }
+        span = led_span(s, found, clips[s.clip], span, video)
         if s.spec.audio_stream is .Some(_) && !audio { fail SourceError.MissingStream }
         if !video && !audio { fail SourceError.MissingStream }
         if audio && s.spec.audio_channels is .Discrete { channels: bus } {
@@ -597,14 +617,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
     s.run_frames = frames_in(s)
     s.run_samples = samples_in(s)
     s.last = if has_video(s) && !video { Vec.zeroed_u8(frame_bytes(s.spec)) } else { [] }
-    // A resumed growing clip stays on the mark it began with, so rounding never adds up.
-    if s.spec.growth is .Some(_) && s.marks.len() > 0 { return }
-    let at = if has_video(s) { tick_start(s, s.run_frames) } else { s.run_samples }
-    // Marks behind the reader are no longer needed; keep the one it is inside.
-    let here = if has_video(s) { tick_start(s, s.frames_out) } else { s.samples_out }
-    while s.marks.len() > 1 && s.marks[1].at <= here { let _ = s.marks.try_remove(0) }
-    if s.marks.len() > 0 && s.marks[s.marks.len() - 1].at == at { let _ = s.marks.try_pop() }
-    s.marks.push(Mark { at, clip: s.clip, base_ms: s.base_ms, deep: s.deep, rgba: s.rgba })
+    mark_run(mut s)
 }
 
 /// Discards one tick from both streams, or notes what has yet to arrive, so they stay in step.
