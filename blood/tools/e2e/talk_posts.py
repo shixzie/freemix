@@ -10,13 +10,16 @@ FPS, WORDS = int(os.environ["FM_RTC_FPS"]), int(os.environ.get("FM_WORDS", "25")
 SIZES = (960, 1920, 2880)
 # What the script itself makes the posts late by, and what the queue is made to stand.
 LATE, STANDS, SHY = 0.007, 0.010, 100 / 32768
+# In posts of 20 ms every third one comes this late instead and the others on time: by the model one word in seven has a
+# hole at 60 then, if the first post has to wait for the second one and no silence goes before it.
+THIRD = 0.009
 # The queue reads up to 0.5 per cent faster or slower, and the first samples rise from zero.
 EVEN = 12
 
 
 class Poster(Operator):
-    """A client whose posts have `size` frames and come up to LATE s after they were made, each for itself. With a
-    key down the tone is there from the first post on."""
+    """A client whose posts have `size` frames and come up to LATE s after they were made, each for itself, but those
+    of 20 ms as THIRD says. With a key down the tone is there from the first post on."""
     size, dice, down = 960, random.Random(7), False
 
     def __init__(self, studio):
@@ -34,7 +37,10 @@ class Poster(Operator):
                 while self.on and key == self.key and size == self.size:
                     made += size
                     due = begin + made / 48000
-                    time.sleep(max(0, due + self.dice.random() * LATE - time.monotonic()))
+                    lag = self.dice.random() * LATE
+                    if size == SIZES[0]:
+                        lag = 0 if made // size % 3 else THIRD
+                    time.sleep(max(0, due + lag - time.monotonic()))
                     if key != self.key:
                         break
                     down = self.down
