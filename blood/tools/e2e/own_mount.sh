@@ -258,7 +258,12 @@ own_mount() {
     code=0
     wait "$SECOND" || code=$?
     SECOND=""
-    own_mount_hold || true
+    # The waiting shell lives as long as this one, so this fails only if somebody has killed it. Then nobody can look for what is still
+    # running, and that is no pass. A script that ends before it comes to own_mount has named no namespace and may say 77.
+    if ! own_mount_hold && { [ "$code" = 0 ] || [ -e "$FM_WORK/own_mount.space" ]; }; then
+        echo "own_mount: the waiting shell is gone, so nobody could look for what is still running"
+        case $code in 0|75|77) echo "FAIL the end of the script could not be judged"; code=1 ;; esac
+    fi
     # As long as run_all.py gives a script's processes to end by themselves.
     tries=0
     left=$(own_mount_left)
