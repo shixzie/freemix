@@ -91,7 +91,7 @@ priv fn followed(a: Approval) -> bool { a.config.follow && a.slot.state() == .On
 /// Whether the candidate that waits for pictures should wait no longer: its
 /// files were saved again, or it has kept the process from an effect on the air.
 priv fn superseded(workers: [Approval], i: u64, now_us: u64) -> bool needs { std.sys.Fs } {
-    let since = if workers[i].change is .Some(c) && !c.retiring { c.waiting_us } else { .None }
+    let since: Option<u64> = if workers[i].change is .Some(c) && !c.retiring { c.waiting_us } else { .None }
     let .Some(start) = since else { return false }
     if selection(workers[i].config) != workers[i].seen { return true }
     if now_us < start.saturating_add(YIELD_US) { return false }
