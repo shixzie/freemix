@@ -3,8 +3,9 @@ namespace freemixd_main
 // Requests are judged by their headers before any of the body is kept.
 // The routes check the same again once the body is there, since a permission
 // may end meanwhile. So this only decides how much a stranger can make the
-// daemon hold: `STRANGER_BODY_BYTES`, and where signed pushes are taken the
-// body of one, because its signature covers it.
+// daemon hold: `STRANGER_BODY_BYTES`, and more only for what carries its proof
+// in the body, a signed push or a guest's invitation. SECURITY_REVIEW.md, 3.2,
+// has the bytes of each door.
 
 /// What anybody may send without a token, on paths with no limit of their own.
 priv const STRANGER_BODY_BYTES: u64 = 4_096
@@ -93,6 +94,19 @@ priv fn guest_gate(req: http.Request, tls: bool, hosts: Vec<str>, port: u16) -> 
     }
 }
 
+/// What a small form of nobody gets: the route's own page, which says in the
+/// reader's language to sign in again. The route sees no body. `blank` stands in
+/// when the route has another reason to refuse.
+priv fn signed_out_page(meta: http.RequestMeta, req: http.Request, blank: http.Response) -> http.Response needs { http.Exchange } {
+    let bare = req.clone()
+    bare.body_span = std.bytes.Span { off: 0, len: 0 }
+    let outcome = http.Exchange.handle(meta, mut bare, .Empty)
+    match move outcome {
+        .Reply(page) => if page.status == 401 { page.clone() } else { blank.clone() },
+        _ => blank.clone(),
+    }
+}
+
 /// Mount it around the exchange that has the guest routes. `hosts` and `port`
 /// are those of `WebBoundary`, and `tls` is what the guest routes got.
 /// `sessions` is the table of the layer that serves the pages. It and `doors`
@@ -102,7 +116,10 @@ priv layer GuestGate(tls: bool, hosts: Vec<str>, port: u16, sessions: std.sync.S
         freemix.api.TokenAuthenticator, freemix.web_access.WebAccess, freemix.web_access.ClientAddress, std.sys.Clock } {
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if guest_gate(req, tls, hosts, port) is .Some(answer) { return .Reply(answer.clone()) }
-        if stranger_gate(req, sessions, doors) is .Some(answer) { return .Reply(answer.clone()) }
+        if stranger_gate(req, sessions, doors) is .Some(answer) {
+            if answer.status == 401 && freemix.gateway.large_form(std.bytes.to_str(req.path()) ?? "") { return .Reply(signed_out_page(meta, req, answer)) }
+            return .Reply(answer.clone())
+        }
         http.Exchange.check_head(meta, req)
     }
     ..

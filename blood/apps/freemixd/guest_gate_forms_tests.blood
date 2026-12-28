@@ -49,6 +49,11 @@ test "guest gate: a large form is asked for only from a browser that is signed i
                     // No cookie, a made-up one, and the right one under another name.
                     assert ggf_refused(server, "") && ggf_refused(server, "__Host-freemix=${std.text.repeat("a", 64)}")
                     assert ggf_refused(server, jar.replace("__Host-freemix=", "freemix="))
+                    // The page of the route, as a small form gets it, and in the language of the address.
+                    let small = server.call(ggf_form("/titles/action?input=3", 400, "")).body_text()?
+                    assert small.contains("Check your token or sign in again.")
+                    assert server.call(ggf_form("/titles/action?input=3", 90_000, "")).body_text()? == small
+                    assert server.call(ggf_form("/titles/action?input=3&lang=es", 90_000, "")).body_text()?.contains("Comprueba tu token")
                     // A sign-in counts for its own host.
                     assert ggf_refused(server, jar, "other.example")
                     for row in GGF_FORMS {
