@@ -104,9 +104,14 @@ priv fn mic_noise(from: u64, frames: u64) -> Vec<f32> {
     out
 }
 
-test "talk queue: posts of 20 ms give the very samples that the desk gave before, at every show rate" {
+test "talk queue: posts of 20 ms go through the queue they always had, at every show rate, behind silence that now goes first" {
     // Before, the desk gave the queue all that had come since the last tick as
-    // one block. `q` is such a queue. The microphone is 300 ppm fast.
+    // one block, and the first post waited there for a second one. A second
+    // post 10 ms late then left a hole, so silence goes first now, and the
+    // samples are no longer those of the older build. `q` is that older queue
+    // with the same silence put in by hand: a tick, a post, 2 frames and 10 ms,
+    // or 15 where the tick is longer than the post, less what came. All that follows the rise of the first sound has to be
+    // equal. The microphone is 300 ppm fast.
     for (rate, frames, parts) in [(freemix.types.FPS_60, 800u64, 1u64), (freemix.types.FPS_5994, 4_004, 5), (freemix.types.FPS_50, 960, 1), (freemix.types.FPS_30, 1_600, 1),
         (freemix.types.FPS_2997, 8_008, 5), (freemix.types.FPS_25, 1_920, 1), (freemix.types.FPS_2398, 2_002, 1)] {
         let plain = output_queue(rate)?
@@ -114,18 +119,33 @@ test "talk queue: posts of 20 ms give the very samples that the desk gave before
         let b = mic_bench(rate)?
         let q = output_side(plain)?
         let passed = 0u64
+        let silent = 0u64
+        // Frames that the ticks took since the first post came.
+        let since = 0u64
         let loudest: f32 = 0.0
         for tick in 0..200u64 {
             while b.frame + 960 <= passed * 10_003 / 10_000 {
                 let sound = mic_noise(b.frame, 960)
                 assert mic_sound(mut b, sound).is_none()
             }
-            if !b.d.hold.waiting.is_empty() { assert push_talk_in(mut q, b.d.hold.waiting) }
+            if !b.d.hold.waiting.is_empty() {
+                if silent == 0 {
+                    silent = plain.target_fill_frames + (if frames / parts > 960 { 722 } else { 482 }) - b.d.hold.waiting.len()
+                    let _ = q.push_block(Vec.filled(silent, 0.0f32))
+                }
+                assert push_talk_in(mut q, b.d.hold.waiting)
+            }
             let n = (tick + 1) * frames / parts - tick * frames / parts
             let (want, _) = pull_talk_in(mut q, n)
             let got = mic_tick(mut b, n)
-            assert got == want
-            for v in got { loudest = std.f32.max(loudest, v) }
+            assert got.len() == n && want.len() == n
+            for i in 0..n {
+                let at = since + i
+                let rising = silent > 0 && at + 2 >= silent && at <= silent + TALK_FADE + 2
+                assert got[i] == want[i] || (rising && std.f32.abs(got[i]) <= 0.5)
+                loudest = std.f32.max(loudest, got[i])
+            }
+            if silent > 0 { since += n }
             passed += n
         }
         assert loudest > 0.4 && mic_target(b) == plain.target_fill_frames && mic_short(b) == 0

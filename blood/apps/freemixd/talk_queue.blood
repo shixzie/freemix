@@ -5,7 +5,7 @@ namespace freemixd_main
 //   exchange --> TalkHold.waiting --> ready, lead, push_talk --> pull_talk_mic
 //
 // A client posts 20, 40 or 60 ms at a time. The queue is made for 20 ms, which
-// is what Studio posts, and stays exactly that for it. For longer posts it is
+// is what Studio posts, and keeps that size for it. For longer posts it is
 // sized by the longest one of the lease. The desk moves everything that came
 // since the last tick at once, so the length of a post is only known there: in
 // a show at 25 two posts of 20 ms arrive here together.
@@ -17,6 +17,10 @@ namespace freemixd_main
 
 /// The first samples after silence that was added here rise from zero.
 priv const TALK_FADE: u64 = 240
+/// 5 ms more go first where a tick is longer than a post of 20 ms. There the
+/// first post had to wait for a second one and often a whole tick, and with 10
+/// ms alone posts that are later than that would find less room than before.
+priv const TALK_SLOW_SHOW: u64 = 240
 
 /// Frames of one tick at most, from the queue that `output_queue` made.
 priv fn talk_tick_frames(base: freemix.audio.SourceSyncConfig) -> u64 { base.target_fill_frames - OUTPUT_PACKET }
@@ -52,12 +56,18 @@ priv fn ready_talk_mic(mut t: Talkback, post: u64, paused: bool) -> u64 {
     room
 }
 
-/// Long posts do not wait for a second one: silence goes before the first, just
-/// enough that the next may come as late as it can. `sound` then rises.
+/// No first post waits for a second one: silence goes before it, just enough
+/// that the next may come 10 ms late, or 15 in a slow show. `sound` then rises.
+/// For posts of 20 ms this is more than the queue aims at, and the loop gives
+/// the rest back.
 priv fn lead_talk_mic(mut t: Talkback, mut sound: Vec<f32>) {
     let .Some(seat) = t.seat.take() else { return }
-    if seat.post > TALK_PACKET && !seat.mic.is_primed() && seat.mic.fill_frames() == 0 {
-        let silence = freemix.audio.post_start_frames(seat.post, talk_tick_frames(t.config)).saturating_sub(sound.len())
+    if !seat.mic.is_primed() && seat.mic.fill_frames() == 0 {
+        let post = std.num.max<u64>(seat.post, TALK_PACKET)
+        let tick = talk_tick_frames(t.config)
+        let start = freemix.audio.post_start_frames(post, tick)
+        if post == TALK_PACKET && tick > post { start += TALK_SLOW_SHOW }
+        let silence = start.saturating_sub(sound.len())
         if silence > 0 {
             let _ = seat.mic.push_block(Vec.filled(silence, 0.0f32))
             for i in 0..std.num.min<u64>(TALK_FADE, sound.len()) { sound[i] = sound[i] * (i.to_f32() / TALK_FADE.to_f32()) }
