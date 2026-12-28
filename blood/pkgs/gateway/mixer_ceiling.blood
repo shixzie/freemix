@@ -38,7 +38,7 @@ priv fn ceiling_field(es: bool, value: str) -> str {
 priv fn mixer_ceilings_part(ctx: Context, page: MixerPage, start: str, typed: Option<(str, str)>) -> str {
     let es = ctx.es
     if page.ceilings.is_empty() { return "" }
-    let out = "<h2 id='ceilings'>${tr(es, "Output ceilings", "Techos de las salidas")}</h2><p>${tr(es, "No true peak goes over it before the codec. A change glides in within a quarter of a second, also on air. AAC can add up to about 1 dB in ordinary sound: a finished recording is read again, and the control room says if it went over.", "Ningún pico real lo supera antes del códec. Un cambio entra gradualmente en un cuarto de segundo, también al aire. AAC puede añadir hasta cerca de 1 dB en un sonido normal: una grabación terminada se vuelve a leer y la sala de control avisa si lo superó.")}</p><div class='grid'>"
+    let out = "<h2 id='ceilings'>${tr(es, "Output ceilings", "Techos de las salidas")}</h2><p>${tr(es, "No true peak goes over it before the codec, nor on a sound device. A change glides in within a quarter of a second, also on air. AAC can add up to about 1 dB in ordinary sound: a finished recording is read again, and the control room says if it went over.", "Ningún pico real lo supera antes del códec ni en un dispositivo de sonido. Un cambio entra gradualmente en un cuarto de segundo, también al aire. AAC puede añadir hasta cerca de 1 dB en un sonido normal: una grabación terminada se vuelve a leer y la sala de control avisa si lo superó.")}</p><div class='grid'>"
     for row in page.ceilings {
         let word = row.target.word()
         let name = ceiling_name(es, row.target)

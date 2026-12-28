@@ -105,10 +105,10 @@ priv fn agent_audio_mixer_specs(mut out: Vec<AgentSpec>) {
         "Kind of output. replay is exported and live-delay clips. headphones and patch are the daemon's sound devices.")
     let number = "a stream target's ID, recorder 1 or 2, or for iso the input ID."
     let only = agent_param("number", .Id, "Only this one: ${number} Without it, every output of the kind that has no ceiling of its own.", true)
-    out.push(agent_spec("mixer.ceiling_set", "Set the true-peak ceiling of outputs, also on air: it glides there within 250 ms. See ceilings in mixer.get. It holds for the sound given to the codec; a lossy codec can decode to peaks above it. destinations[].decoded in the daemon's media status says so for finished recordings.",
+    out.push(agent_spec("mixer.ceiling_set", "Set the true-peak ceiling of outputs, also on air: it glides there within 250 ms. See ceilings in mixer.get. It holds for the sound given to the codec or to the sound device; a lossy codec can decode to peaks above it. destinations[].decoded in the daemon's media status says so for finished recordings.",
         .Audio, "audio", true, [output.clone(), only.clone(),
             agent_param("ceiling_millidb", .Int { low: freemix.protocol.LOWEST_OUTPUT_CEILING_MILLIDB.to_i64(), high: 0 }, "Thousandths of a dBTP. -1000 is usual.")]))
-    out.push(agent_spec("mixer.ceiling_off", "Turn the true-peak ceiling of outputs off, also on air. Loud peaks can then clip.", .Audio, "audio", true, [output.clone(), only]))
+    out.push(agent_spec("mixer.ceiling_off", "Turn the true-peak ceiling of outputs off, also on air. Loud peaks can then clip; the headphones and the output patch cut them at full scale.", .Audio, "audio", true, [output.clone(), only]))
     out.push(agent_spec("mixer.ceiling_follow", "Remove one output's own ceiling, so that it follows its kind again.", .Audio, "audio", true,
         [output, agent_param("number", .Id, "Which one: ${number}")]))
 

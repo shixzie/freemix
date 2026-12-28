@@ -20,7 +20,7 @@ pub const CEILING_OUTPUTS: str = "stream|stream:ID|recording|recording:1|recordi
 priv fn ceiling_help() -> str {
     let out: str = "  freemix-cli output-ceiling <show.freemix> [OUTPUT DBTP|off|follow]\n"
     out.push("  OUTPUT = ${CEILING_OUTPUTS}. replay is exported and live-delay clips, headphones and patch are the daemon's sound devices; follow gives one output its kind's limit again.\n")
-    out.push("  No true peak of the output's sound goes over it before the codec, from the next start of freemixd. A running show: remote mixer ceiling. A new show has -1 dBTP, ISO recordings none.\n")
+    out.push("  No true peak of the output's sound goes over it, before the codec or on the sound device, from the next start of freemixd. off lets every peak pass; a sound device then cuts at full scale. A running show: remote mixer ceiling. A new show has -1 dBTP, ISO recordings none.\n")
     out.push("  A lossy codec can add peaks to a stream or recording. freemixd reads a finished recording again and logs FREEMIXD_RECORDER_PEAK.\n")
     out
 }
