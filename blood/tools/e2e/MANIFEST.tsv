@@ -309,3 +309,4 @@ vj_prepare.sh	freemix-vj-probe	-	120	VJ-005	performance	check	-
 vj_hap.sh	freemix-vj-probe,freemix-cli	-	120	VJ-005,VJ-009	performance	check	-
 texture_capacity.sh	freemixd,freemix-cli	-	135	VJ-009	performance	check	quiet
 gpu_probe.sh	freemix-gpu-probe	libvulkan1,mesa-vulkan-drivers,vulkan-tools,glslang-tools,spirv-tools,vulkan-validationlayers	60	-	performance	check	vulkan
+schedule_cues_media.sh	freemixd,freemix-cli	-	150	RC-017	schedule	check	quiet

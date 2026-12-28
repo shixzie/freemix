@@ -7,6 +7,7 @@ priv fn cue_input_text(id: Option<freemix.protocol.WireInputId>) -> str { if id 
 priv fn cue_picture_text(p: freemix.protocol.CueGoPicture) -> str {
     let out = "preview=${cue_input_text(p.preview)} program=${cue_input_text(p.program)}"
     for o in p.overlays { out.push(" overlay${o.channel}=input:${o.input.value}") }
+    if p.black { out.push(" black") }
     out
 }
 
@@ -23,6 +24,7 @@ pub fn cue_preview_text(p: freemix.protocol.CueGoPreview) -> str {
     for s in p.steps {
         out.push("  +${s.in_frames} frames: list ${s.list} cue ${s.cue} step ${s.step}: ${s.does.token()}")
         if s.input is .Some(input) { out.push(" input:${input.value}") }
+        if s.channel is .Some(channel) { out.push(" channel:${channel}") }
         out.push("\n")
     }
     if p.steps.is_empty() { out.push("  no steps\n") }

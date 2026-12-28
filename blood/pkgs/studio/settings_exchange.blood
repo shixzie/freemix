@@ -70,6 +70,17 @@ priv fn exchange_wire_step(token: str) -> Option<freemix.protocol.WireCueAction>
         "media_seek" if n == 3 => .Some(.Media { input: exchange_input(p[1])?, operation: .Seek { frame: exchange_number(p[2])? } }),
         "visual" => .Some(.Visual { control: freemix.types.visual_shortcut(p.view_of())? }),
         "run_script" if n == 2 => .Some(.RunScript { script: exchange_number(p[1])? }),
+        "preview" if n == 2 => .Some(.Preview { input: exchange_input(p[1])? }),
+        "overlay_off" if n == 2 => {
+            let channel = exchange_number(p[1])?
+            if channel < 1 || channel > 8 { return .None }
+            .Some(.OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: channel.to_u8() } })
+        }
+        "fade_to_black" if n == 3 => {
+            let frames = exchange_number(p[2])?
+            if !(p[1] is "0" | "1") || frames < 1 || frames > 3_600 { return .None }
+            .Some(.FadeToBlack { active: p[1] == "1", duration_frames: frames.to_u32() })
+        }
         _ => .None,
     }
 }
@@ -129,6 +140,9 @@ priv fn exchange_token(step: freemix.protocol.WireCueAction) -> Option<str> {
         }),
         .Visual { control: p } => .Some("visual.${p.scene}.${p.layer}.${p.key}.${p.index}.${p.millionths}"),
         .RunScript { script } => .Some("run_script.${script}"),
+        .Preview { input } => .Some("preview.${input.token()}"),
+        .OverlayOff { channel } => .Some("overlay_off.${channel.number}"),
+        .FadeToBlack { active, duration_frames } => .Some("fade_to_black.${if active { "1" } else { "0" }}.${duration_frames}"),
         _ => .None,
     }
 }

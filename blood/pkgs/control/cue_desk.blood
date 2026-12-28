@@ -85,6 +85,9 @@ priv fn cue_step_action(step: freemix.model.CueAction) -> Result<Option<freemix.
         .AudioGain { .. } => .Ok(.Some(.AudioGain)),
         .Visual { .. } => .Ok(.Some(.EditProject)),
         .Cue { .. } => .Ok(.Some(.CueGo)),
+        .Preview { .. } => .Ok(.Some(.SelectPreview)),
+        .OverlayOff { .. } => .Ok(.Some(.OverlayOff)),
+        .FadeToBlack { .. } => .Ok(.Some(.FadeToBlack)),
         .Wait { .. } | .Delay { .. } => .Ok(.None),
         // The engine does not run it from a cue.
         .Script { .. } => .Err("script_unsupported"),
@@ -270,6 +273,25 @@ pub fn cue_selection(show: freemix.engine.ShowState, access: CueDeskAccess, sele
         return .Err(cue_refusal(.NotFound, "selected", "unknown_input", "the selected input does not exist"))
     }
     .Ok(.Some(input))
+}
+
+/// Whether the command runs a cue at once, by itself or through a shortcut.
+/// The picture of the authority's frame is out by then, so what the cue does
+/// is first seen on the next one. An armed GO, a due step and an input
+/// trigger run inside the tick, before their own picture is drawn.
+priv fn cue_begins(show: freemix.engine.ShowState, payload: freemix.protocol.CommandPayload) -> bool {
+    match payload {
+        .Cue { operation } => operation is .Go { .. },
+        .Shortcut { operation: .Invoke { shortcut, .. } } => {
+            let .Some(i) = show.shortcut_index(shortcut) else { return false }
+            match show.shortcuts[i].action {
+                .Cue { operation, .. } => operation is .Go { .. },
+                .Actions { actions } => actions.any { action => action is .Cue { .. } },
+                .Script { .. } => false,
+            }
+        },
+        _ => false,
+    }
 }
 
 /// Maps a cue command to the engine command to commit on `frame`. It checks

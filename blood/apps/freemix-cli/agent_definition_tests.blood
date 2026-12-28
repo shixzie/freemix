@@ -157,6 +157,8 @@ priv fn adt_steps() -> Vec<freemix.protocol.CueEditStep> {
         .Media { input, operation: .Play }, .Stream { target: 4, on: false },
         .Overlay { channel: freemix.protocol.WireOverlayChannelId { number: 8 }, input }, .AudioMute { input, muted: false },
         .AudioGain { input, gain_millidb: -6_000 }, .Delay { millis: 0 }, .Cue { list: 2, cue: ADT_BIG }, .Page { input, page: 0 },
+        .Preview { input: .Program }, .OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: 8 } },
+        .FadeToBlack { active: true, duration_frames: 1 }, .FadeToBlack { active: false, duration_frames: 3_600 },
         .Visual { control: freemix.types.VisualParameter { scene: ADT_BIG, layer: 7, key: "tint", index: 0, millionths: 0 } },
     ]
 }
@@ -194,6 +196,8 @@ test "agent definition: cue steps refuse what their kind does not take" {
         "{'kind':'visual','scene':'1','layer':'2','key':'tint','index':0,'millionths':0,'input':'1'}",
         "{'kind':'page','input':'1'}", "{'kind':'page','input':'1','page':-1}", "{'kind':'page','page':1}",
         "{'kind':'cue','list':'1'}", "{'kind':'cut','extra':1}", "{'kind':'run'}", "'cut'",
+        "{'kind':'preview'}", "{'kind':'overlay_off','channel':9}", "{'kind':'overlay_off','channel':2,'input':'1'}",
+        "{'kind':'fade_to_black','frames':10}", "{'kind':'fade_to_black','on':true,'frames':0}",
     ] {
         assert adt_refusal("cuesheets.addCue", "{'list':'1','cue':'2','name':'Go','autoFollow':false,'steps':[${step}]}") == "invalid_argument"
     }

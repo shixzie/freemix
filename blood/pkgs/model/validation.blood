@@ -740,7 +740,7 @@ priv fn validate_content_report(project: Project, mut errors: Vec<ValidationErro
 
 priv fn validate_cue_action_refs(project: Project, action: CueAction, mut errors: Vec<ValidationError>) {
     match action.clone() {
-        .Take { input } | .Fade { input, .. } | .Overlay { input, .. } | .AudioMute { input, .. } | .AudioGain { input, .. } => {
+        .Take { input } | .Fade { input, .. } | .Overlay { input, .. } | .AudioMute { input, .. } | .AudioGain { input, .. } | .Preview { input } => {
             validate_cue_input_ref(project, action.clone(), input, mut errors)
         },
         .TitleOn { input } | .TitleOff { input } | .TitleText { input, .. } | .TitleNumber { input, .. } => {

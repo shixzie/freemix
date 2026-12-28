@@ -28,11 +28,17 @@ test "shortcut control: the CLI saves, lists and rehearses shortcuts without pri
         assert run_cli(["shortcut-run", p.clone(), "2"]).stderr.contains("disabled")
         assert run_cli(["shortcut-add", p.clone(), "4", "Fade", "do", "fade:4:12"]).exit_code == 0
         assert run_cli(["shortcut-run", p.clone(), "4"]).stdout.contains("program=input:4")
+        assert run_cli(["shortcut-set", p.clone(), "4", "do", "preview:3", "cut", "to-black:9"]).exit_code == 0
+        assert run_cli(["shortcut-run", p.clone(), "4"]).stdout.contains("program=input:3") && run_cli(["shortcuts", p.clone()]).stdout.contains("runs=preview,cut,to-black")
+        assert run_cli(["shortcut-set", p.clone(), "4", "do", "from-black:9", "overlay-off:2"]).exit_code == 0
+        assert run_cli(["shortcut-run", p.clone(), "4"]).stderr.contains("already off")
+        for bad in ["preview", "overlay-off:0", "to-black:0", "from-black:3601"] { assert run_cli(["shortcut-set", p.clone(), "4", "do", bad.clone()]).exit_code != 0 }
+        assert run_cli(["shortcut-set", p.clone(), "4", "do", "fade:4:12"]).exit_code == 0
         assert run_cli(["shortcut-add", p.clone(), "5", "Play", "do", "media:1:play"]).exit_code == 0
         assert run_cli(["shortcut-run", p.clone(), "5"]).stderr.contains("running daemon")
         assert run_cli(["shortcut-remove", p.clone(), "5"]).exit_code == 0
         let saved = load_session(p)?
-        assert saved.revision == 6 && saved.project.shortcuts.len() == 3 && saved.project.main_mix == before.project.main_mix
+        assert saved.revision == 9 && saved.project.shortcuts.len() == 3 && saved.project.main_mix == before.project.main_mix
         assert saved.project.inputs == before.project.inputs && saved.project.outputs == before.project.outputs
     }
 }

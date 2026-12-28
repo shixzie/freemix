@@ -453,3 +453,24 @@ test "visual cue: Studio preserves six places, a full scene ID and a zero index"
         assert ca_step_read(form).is_err()
     }
 }
+
+test "cue author desk: Preview, overlay off and both ways of Fade to Black are read as written" {
+    let rows: Vec<(freemix.protocol.CueEditStep, CaKind, str, str)> = [
+        (.Preview { input: .Input(input_wire(7)) }, .Preview, "Select on Preview  ·  7   Camera", "Elegir en Previo  ·  7   Camera"),
+        (.OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: 8 } }, .OverlayOff, "Overlay off 8", "Quitar superposición 8"),
+        (.FadeToBlack { active: true, duration_frames: 12 }, .ToBlack, "Fade to black 12", "Fundir a negro 12"),
+        (.FadeToBlack { active: false, duration_frames: 3_600 }, .FromBlack, "Fade from black 3600", "Volver del negro 3600"),
+    ]
+    for row in rows {
+        let form = ca_step_form(row.0)
+        assert form.kind == row.1 && CA_KINDS.to_vec().contains(form.kind) && !ca_switched(form.kind) && ca_step_read(form) == .Ok(row.0.clone())
+        assert ca_step_text(form, [(7, "Camera")], .En) == row.2 && ca_step_text(form, [(7, "Camera")], .Es) == row.3
+        assert ca_targeted(form.kind) == (row.1 == .Preview) && ca_firsted(form) == (row.1 != .Preview)
+        // As a new step it can be saved at once.
+        assert ca_step_read(ca_turned(CaStep {}, row.1)).is_ok()
+        if row.1 == .Preview { continue }
+        form.first = "0"
+        assert ca_step_read(form).is_err()
+    }
+    assert ca_turned(CaStep {}, .Preview).target == .Program
+}

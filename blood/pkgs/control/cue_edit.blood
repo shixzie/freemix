@@ -49,6 +49,12 @@ priv fn cue_edit_saved_step(step: freemix.protocol.CueEditStep) -> Result<freemi
         .Delay { millis } => .Delay { millis },
         .Script { script } => .Script { script },
         .Cue { list, cue } => .Cue { list, cue },
+        .Preview { input } => .Preview { input: shortcut_saved_target(input) },
+        .OverlayOff { channel } => match freemix.model.OverlayChannel.check(channel.number.to_u64()) {
+            .Some(number) => .OverlayOff { channel: number },
+            .None => return .Err(ControlRefusal.invalid("steps", "invalid_overlay_channel", "overlay channel must be 1 through 8")),
+        },
+        .FadeToBlack { active, duration_frames } => .FadeToBlack { active, duration_frames },
     })
 }
 
@@ -97,6 +103,9 @@ priv fn cue_edit_wire_step(action: freemix.model.CueAction) -> freemix.protocol.
         .Delay { millis } => .Delay { millis },
         .Script { script } => .Script { script },
         .Cue { list, cue } => .Cue { list, cue },
+        .Preview { input } => .Preview { input: cue_edit_wire_target(input) },
+        .OverlayOff { channel } => .OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: channel.to_u8() } },
+        .FadeToBlack { active, duration_frames } => .FadeToBlack { active, duration_frames },
     }
 }
 

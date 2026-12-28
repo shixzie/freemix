@@ -14177,6 +14177,26 @@ msgctxt "studio.77da8cd4af78"
 msgid "A page step needs a slideshow."
 msgstr "تتطلب خطوة الصفحة عرض شرائح."
 
+msgctxt "studio.d3d718a91805"
+msgid "A transition still runs. Put a wait before this step."
+msgstr "لا يزال هناك انتقال جارٍ. ضع انتظارًا قبل هذه الخطوة."
+
+msgctxt "studio.0105c25b5990"
+msgid "That input is on Program, so it cannot go on Preview."
+msgstr "هذا المدخل على البرنامج، فلا يمكن وضعه على المعاينة."
+
+msgctxt "studio.397e241422aa"
+msgid "That input is on Preview already."
+msgstr "هذا المدخل على المعاينة بالفعل."
+
+msgctxt "studio.78ce2001bc36"
+msgid "That overlay channel is off already."
+msgstr "قناة الطبقة العلوية هذه مخفية بالفعل."
+
+msgctxt "studio.8731e7a46e19"
+msgid "An input of this cue is closed. Reopen it first."
+msgstr "أحد مدخلات هذه الإشارة مغلق. أعد فتحه أولًا."
+
 msgctxt "studio.3446900593b5"
 msgid "The pause does not fit the show's frame rate."
 msgstr "لا تناسب مدة التوقف المؤقت معدل إطارات العرض."
@@ -14276,6 +14296,14 @@ msgstr "كتم"
 msgctxt "studio.9ce30d2685bb"
 msgid "Visual control"
 msgstr "تحكم مرئي"
+
+msgctxt "studio.d70aaa9e418e"
+msgid "Select on Preview"
+msgstr "اختيار على المعاينة"
+
+msgctxt "studio.636fcf61e179"
+msgid "Fade from black"
+msgstr "العودة من الأسود"
 
 msgctxt "studio.4e125a3ef68a"
 msgid "Gain"
@@ -15044,6 +15072,30 @@ msgstr "كسب"
 msgctxt "studio.1557e0ab1ef8"
 msgid "visual control"
 msgstr "تحكم مرئي"
+
+msgctxt "studio.0a3b99ddfd80"
+msgid "select on Preview"
+msgstr "اختيار على المعاينة"
+
+msgctxt "studio.df89464545f3"
+msgid "overlay off"
+msgstr "إخفاء الطبقة العلوية"
+
+msgctxt "studio.caa2cd2f09a8"
+msgid "fade to black"
+msgstr "التلاشي إلى الأسود"
+
+msgctxt "studio.b488d9beaa85"
+msgid "fade from black"
+msgstr "العودة من الأسود"
+
+msgctxt "studio.f9c9390ffedb"
+msgid "Program goes black"
+msgstr "يتحول البرنامج إلى الأسود"
+
+msgctxt "studio.13e0d5cac601"
+msgid "Program comes back from black"
+msgstr "يعود البرنامج من الأسود"
 
 msgctxt "studio.21a0270b7f66"
 msgid "script"

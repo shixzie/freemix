@@ -445,7 +445,11 @@ pub fn control_submit_at(
     }
     // Live transport starts on the next picture, so even a one-frame entry
     // is visible. The daemon clock submits its boundaries during that tick.
-    let frame = if cmd.payload is .Playlist { .. } { core.now_frame.saturating_add(1) } else { core.now_frame }
+    // So does a GO, or its first wait would be a picture short. An input
+    // trigger's GO is still in time for the picture of this tick.
+    let begins = cmd.payload is .Playlist { .. } || (core.trigger_timers.sending == 0 &&
+        cue_begins(freemix.engine.authority_show_view(core.engine), cmd.payload))
+    let frame = if begins { core.now_frame.saturating_add(1) } else { core.now_frame }
     if input_refusal(core, cmd.idempotency_key) is .Some(refusal) { return refused_result(cmd.id, refusal, core.revision()) }
     let plan = match peer_plan(core, caller, cmd, frame, now_ms, beat) {
         .Ok(value) => value

@@ -573,6 +573,10 @@ MCP client entry (the token comes from the client's environment, never from a to
   from 0 and a turn past either end stays there. Accepted means ordered: the page turns with the next picture, or once
   the slideshow has loaded. After 300 frames, or if the input is closed or removed, the order is dropped: the daemon's log
   and the presenter page say so. A restart does not turn a page again. An input that is no slideshow stops the run, also after `try`. A cue has a `page` step.
+  Cues and shortcuts can also select Preview, take an overlay off and fade to black or back. In a shortcut that is
+  `freemix-cli remote HOST:PORT shortcut add 1 Dark do preview:4 overlay-off:2 to-black:25` (`from-black:25` comes back).
+  An input that is on Preview already may be selected again. While a fade runs nothing can be selected: put
+  a wait a few frames longer than the fade first. A cue that another cue fires does not see the Preview which that cue selected.
 - **`mixer.meters`** listens to the show's meters for 50 to 3,000 ms and gives peak and RMS levels of each strip.
 - **MCP has two tools.** `execute` runs a program. Its description has the rules, one line per namespace and the
   signatures of a few methods, 12 KiB at most. `search` finds the other methods, inside a program too, and answers

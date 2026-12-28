@@ -2478,6 +2478,12 @@ pub fn cue_action_to_command(
             .Ok(.SetStripGain { input: id, gain_millidb })
         }
         .Visual { control: p } => visual_control_command(show, p),
+        .Preview { input } => {
+            let id = resolve_input_target(show, input, selected)?
+            .Ok(.SelectPreview { input: id })
+        }
+        .OverlayOff { channel } => .Ok(overlay_off_step(channel.to_u8())),
+        .FadeToBlack { active, duration_frames } => .Ok(.SetFadeToBlack { active, duration_frames }),
         .Wait { .. } | .Delay { .. } => .Err(reject_unavailable(
             "action",
             "wait_is_not_an_action",
@@ -2758,9 +2764,13 @@ fn apply_shortcut_fire(
             // Bind input targets once at the press. Absolute visual
             // edits must see the results of earlier steps on that layer.
             let commands: Vec<Option<EngineCommand>> = []
+            let bound = show.clone()
             for action in actions {
-                if action is .Visual { .. } { commands.push(.None) }
-                else { commands.push(.Some(cue_action_to_command(show, action.clone(), frame, selected)?)) }
+                if action is .Visual { .. } { commands.push(.None); continue }
+                let command = cue_action_to_command(bound, action.clone(), frame, selected)?
+                // For the steps after it Preview is the input it selects. If that is refused, so is the whole press.
+                if command is .SelectPreview { input } { bind_preview(mut bound, input) }
+                commands.push(.Some(command))
             }
             for i in 0..commands.len() {
                 let command = match commands[i] {
