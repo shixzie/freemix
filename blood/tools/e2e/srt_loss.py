@@ -70,7 +70,8 @@ def round_(show, name, path):
     # The daemon calls again 0.2 s after a call in vain, and one of those takes 3 s at most. It is there before the first packet.
     show.hold(5); before, looks, begun = facts(show), [], time.monotonic()
     send(show, relay.stdin.fileno(), path, looks); show.hold(2); looks.append((time.monotonic(), facts(show)))
-    moved = [t for (t, a), (_, b) in zip(looks[1:], looks) if a["pictures"] > b["pictures"]]
+    # The last look came after the sending, so it does not judge the pictures.
+    moved = [t for (t, a), (_, b) in zip(looks[1:-1], looks) if a["pictures"] > b["pictures"]]
     # From the first pictures to the end of sending; when, counted from its beginning.
     still, when = max(((b - a, a - begun) for a, b in zip(moved, moved[1:] + [looks[-2][0]])), default=(SECONDS, 0))
     # The sender ends in order, so that nothing is under way: one that is killed takes its last pictures along.
