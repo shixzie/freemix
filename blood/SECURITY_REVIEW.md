@@ -72,7 +72,7 @@ faults in FFmpeg, LibreOffice, Chromium, OpenSSL or the kernel.
 | Phones, `--sip-listen`, and with `--sip-tls` also over TLS | the network or a registrar | the registrar, or `--sip-allow` | ring; an uninvited caller waits in the lobby. With `--sip-video` the pictures of somebody who was let in are decoded in an FFmpeg child |
 | Capture nodes (relay) | the network | pairing code, then a key per node | hold one of 40 silent connections for 1 s |
 | OSC, UDP | loopback | Operator token in each packet | nothing |
-| Data push `/v1/data`, Zoom hook | as the web door | a signature (HMAC-SHA-256) over time and body, with a secret per source; no replay | with made-up headers, have a body held and hashed on the web server's worker (3.3); the show never sees it |
+| Data push `/v1/data`, Zoom hook | as the web door | a signature (HMAC-SHA-256) over time and body, with a secret per source; no replay | with made-up headers, have a body held and hashed on the web server's worker (3.3); the show sees only a push that fits its secret, or one that a browser sent, which is refused without a hash |
 | Web stream gate, TCP | loopback | password drawn at each start | get 407 |
 | mDNS | the local network | none | read the station's name and port |
 
@@ -86,7 +86,7 @@ webhooks (HTTPS only; private addresses only with `allow_private`), data feeds, 
 | Web without TLS (loopback) | 10,000 connections; a request must arrive within 60 s, the answer be read within 30 s; body 1 MiB where a route names no smaller one | `MAX_CONNS`, `Config` in Blood's `http` package |
 | Web with TLS | 96 connections, 64 per address, 16 per address that have said nothing; handshake 5 s, first request 10 s; 80 new ones at once per address, then 8 a second; a connection ends after 1 h, a dead session after 10 min | `SecureLimits`, `apps/freemixd/tls_limits.blood` |
 | Web, before sign-in | body 4,096 bytes and not chunked, except where the body carries the proof: signed pushes and guests, see 3.3. Title forms (98,304), the desk form (8,192) and strokes (8,192) may be larger only with the cookie of a session or a paired device that counts, judged before the body is read | `STRANGER_BODY_BYTES`, `apps/freemixd/guest_gate.blood`; `form_limit`, `pkgs/gateway/gateway.blood` |
-| Signed pushes, `/v1/data` and the Zoom hooks | 262,144 bytes for a data push, 65,536 for a message of Zoom. More than 4,096 is read only where data feeds or the social desk are on, with a signature of the right length, a time within the window and no header of a browser. The signature is judged on the web server's worker, and only a push that fits its source's secret reaches the show thread. A source that does not exist gets the same answer after the same hash. Nothing limits how many made-up pushes that worker hashes, so they can slow the web pages, but not the picture. One of 262,144 bytes took 0.24 to 0.53 ms on a busy Neoverse-N1 with four cores, so 50 a second take 12 to 26 ms of the worker's second. Whoever has a secret does reach the show thread, which hashes again | `MAX_FEED_PUSH_BYTES`, `MAX_ZOOM_HOOK_BYTES`; `push_gate`, `unproven_push`, `apps/freemixd/data_feeds_push.blood` |
+| Signed pushes, `/v1/data` and the Zoom hooks | 262,144 bytes for a data push, 65,536 for a message of Zoom. More than 4,096 is read only by `POST` on the route of a push itself, where data feeds or the social desk are on, with a signature of the right length, a time within the window and no header of a browser. Another method, or a longer or shorter path, gets the limit of any other request, and the worker answers it with 405 or 404. The signature is judged on the web server's worker, and only a push that fits its source's secret reaches the show thread. A source that does not exist gets the same answer after the same hash. Nothing limits how many made-up pushes that worker hashes, so they can slow the web pages, but not the picture. One of 262,144 bytes took 0.24 to 0.53 ms on a busy Neoverse-N1 with four cores, so 50 a second take 12 to 26 ms of the worker's second. Whoever has a secret does reach the show thread, which hashes again | `MAX_FEED_PUSH_BYTES`, `MAX_ZOOM_HOOK_BYTES`; `push_gate`, `unproven_push`, `apps/freemixd/data_feeds_push.blood` |
 | Web sign-in | 5 different wrong tokens per address (IPv6: per /64) a minute, then 429 even for a right one. A token that already worked from there goes on. 1,024 guesses are remembered | `ATTEMPTS_PER_CLIENT`, `MAX_GUESSES`, `pkgs/web_access` |
 | Pairing | 5 a minute per address, 100 from everybody; a code has six digits and lives two minutes | `ATTEMPTS_TOTAL`, `pkgs/web_access/limits.blood` |
 | Web sessions | 64, of them 32 per token | `LIMIT`, `pkgs/gateway/session.blood` |
@@ -116,9 +116,9 @@ that package would lower it, but for all routes at once, and signed-in clients m
 | Any web body that no row below names, so all forms, pairing and `/api` | nothing | 4,096, never chunked |
 | `/v1/guest/claim`, `/v1/guest/media/close`, with guests on | our own `Origin`, which anybody can write | 40,960; in small chunks 147,456 |
 | `/v1/guest/link`, `poll`, `act`, `media`, `media/open`, with guests on | the same, and a token of the right form; whether it is a real one is judged later | 40,960; in small chunks 147,456 |
-| `/v1/guest/media/sound`, `picture`, `share`, `rtc` | the key of a live connection | nothing for a stranger |
-| `/v1/data`, with data feeds on | made-up signature headers and a time within the window | 262,144; in small chunks 589,824 |
-| `/v1/social/zoom`, with the social desk on | the same | 65,536; in small chunks 196,608 |
+| `/v1/guest/media/sound`, `picture`, `share`, `rtc`, `rtc/servers`, `rtc/state` | the key of a live connection | nothing for a stranger |
+| `POST /v1/data/{source}`, with data feeds on | made-up signature headers and a time within the window | 262,144; in small chunks 589,824 |
+| `POST /v1/social/zoom/{source}`, with the social desk on | the same | 65,536; in small chunks 196,608 |
 | Control over WebSocket | nothing: no frame is read before the token | the head only |
 | Control TCP | nothing | 265 |
 | vMix TCP | nothing, it has no sign-in | 8,194 |
@@ -130,10 +130,24 @@ that package would lower it, but for all routes at once, and signed-in clients m
 | OMT outputs | nothing, it has no sign-in | 65,551 a message |
 | Web stream gate | nothing | 16,384 |
 
-With TLS, 96 connections that all send the largest push in small chunks hold 57 MB. "Door limits" in
-`apps/freemixd/door_limits_tests.blood` shows the rows with chunks, and "guest gate" in `guest_gate_tests.blood` and
-`guest_gate_forms_tests.blood` the refusals. The rows from "Control TCP" on were read in the code and not attacked for this
-table. SRT listeners belong to FFmpeg and are not in it.
+With TLS, 96 connections that all send the largest push in small chunks hold 57 MB. Without TLS, which only programs on
+the same computer reach, there may be 10,000 connections, and these limits do not keep the sum small: 5.9 GB. "Door
+limits" in `apps/freemixd/door_limits_tests.blood` is the test of the rows with chunks, "guest gate" in
+`guest_gate_tests.blood` and `guest_gate_forms_tests.blood` that of the refusals, and `push_door_tests.blood` that of other
+methods and paths at the doors of the pushes. The rows from "Control TCP" on were read in the code and not attacked for
+this table.
+
+The doors over UDP have no connections. Each socket is read by one worker into one buffer, and the system's own socket
+buffer comes on top. These rows, too, were read in the code only.
+
+| Door | Bytes of one packet | What stays of a stranger's packets |
+|---|--:|---|
+| OSC | 768 | nothing: a packet without the token is dropped |
+| Phones, signalling | 8,193, up to 64 packets a turn | the `INVITE` of each call, up to 8,192 bytes: 8 calls (16 with `--sip-video`) and 256 that ended, about 2.2 MB |
+| Phones, sound | 2,048, up to 64 packets a turn for each socket | what a line accepts for a call that is on; not worked out here |
+| Guests (WebRTC) | 2,048, up to 256 packets a turn | nothing without the name of a live call. Checks that carry one: 100 a second for all, and only a check that proves the call's password opens the way to DTLS |
+
+SRT listeners belong to FFmpeg, and mDNS to Avahi or Bonjour; neither was worked out here.
 
 ## 4. Secrets
 

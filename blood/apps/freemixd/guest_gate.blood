@@ -38,7 +38,8 @@ priv fn stranger_gate(req: http.Request, sessions: std.sync.Shared<std.sync.Mute
     if guest_gate_key(path).is_some() { return .None }
     let size = match req.header("Content-Length") { .Some(text) => std.num.parse_u64(text) ?? 0xffff_ffff, .None => 0u64 }
     let small = size <= STRANGER_BODY_BYTES && req.header("Transfer-Encoding") is .None
-    if push_door(path, doors) is .Some(door) {
+    // Only its route has the limit of a push. Another method or a longer path is a request like any other.
+    if req.match_status == 200 && push_door(path, doors) is .Some(door) {
         // What is small goes to its route, which also counts it as refused for the operator.
         return if small { .None } else { push_gate(req, door, zoom_clock().1) }
     }
@@ -94,17 +95,28 @@ priv fn guest_gate(req: http.Request, tls: bool, hosts: Vec<str>, port: u16) -> 
     }
 }
 
-/// What a small form of nobody gets: the route's own page, which says in the
-/// reader's language to sign in again. The route sees no body. `blank` stands in
-/// when the route has another reason to refuse.
-priv fn signed_out_page(meta: http.RequestMeta, req: http.Request, blank: http.Response) -> http.Response needs { http.Exchange } {
+/// What the inner exchange says to the head alone.
+priv fn answer_to_head(meta: http.RequestMeta, req: http.Request) -> Option<http.Response> needs { http.Exchange } {
     let bare = req.clone()
     bare.body_span = std.bytes.Span { off: 0, len: 0 }
     let outcome = http.Exchange.handle(meta, mut bare, .Empty)
     match move outcome {
-        .Reply(page) => if page.status == 401 { page.clone() } else { blank.clone() },
-        _ => blank.clone(),
+        .Reply(page) => .Some(page.clone()),
+        _ => .None,
     }
+}
+
+/// The answer to a refused head. A long form of nobody gets what a small one
+/// gets: the route's own page, which says in the reader's language to sign in
+/// again. A push is shown to [[unproven_push]], which counts it for its source.
+priv fn refused_head(meta: http.RequestMeta, req: http.Request, doors: PushDoors, blank: http.Response) -> http.Response needs { http.Exchange } {
+    let path = std.bytes.to_str(req.path()) ?? ""
+    if blank.status == 401 && freemix.gateway.large_form(path) {
+        if answer_to_head(meta, req) is .Some(page) && page.status == 401 { return page.clone() }
+    } else if blank.status != 403 && req.match_status == 200 && push_door(path, doors) is .Some(_) {
+        let _ = answer_to_head(meta, req)
+    }
+    blank.clone()
 }
 
 /// Mount it around the exchange that has the guest routes. `hosts` and `port`
@@ -116,10 +128,7 @@ priv layer GuestGate(tls: bool, hosts: Vec<str>, port: u16, sessions: std.sync.S
         freemix.api.TokenAuthenticator, freemix.web_access.WebAccess, freemix.web_access.ClientAddress, std.sys.Clock } {
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if guest_gate(req, tls, hosts, port) is .Some(answer) { return .Reply(answer.clone()) }
-        if stranger_gate(req, sessions, doors) is .Some(answer) {
-            if answer.status == 401 && freemix.gateway.large_form(std.bytes.to_str(req.path()) ?? "") { return .Reply(signed_out_page(meta, req, answer)) }
-            return .Reply(answer.clone())
-        }
+        if stranger_gate(req, sessions, doors) is .Some(answer) { return .Reply(refused_head(meta, req, doors, answer)) }
         http.Exchange.check_head(meta, req)
     }
     ..

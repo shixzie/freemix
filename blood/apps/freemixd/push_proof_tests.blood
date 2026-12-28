@@ -105,11 +105,11 @@ test "hostile: only a Zoom message whose signature fits reaches the show thread,
             }
             // One door does not know the names of the other.
             assert server.call(ppf_zoom("/v1/social/zoom/chat", good, body)).status == 401
-            // Longer than Zoom's may be: said before the name counts.
+            // Longer than Zoom's may be: said whatever the name.
             for name in ["chat", "none"] { assert server.call(ppf_zoom("/v1/data/${name}", zeros, "x".repeat(70_000))).status == 413 }
             assert PpfShow.reached() == through
-            // The social desk has never counted them.
-            assert PpfShow.counted() == [0, 0]
+            // The two that do not fit and the long one for the data source. The social desk has never counted.
+            assert PpfShow.counted() == [0, 0, 0]
         } }
     }
 }
