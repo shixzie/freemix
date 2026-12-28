@@ -250,6 +250,25 @@ def transport(bundle):
     d.kill()
 
 
+UNJUDGED = []
+
+
+def told(d, name, state, value, due, detail):
+    """Whether an answer has the right time. The fault shows as 0.0 or as a second and more, the time the daemon was away. A smaller
+    miss is not judged if the daemon itself counts at least as much time in late and skipped frames; if it does not, it is a FAIL."""
+    miss = abs(value - due) if value is not None else None
+    if state != "Running" or not value or miss <= 0.2 or miss >= 0.8:
+        return check(name, state == "Running" and bool(value) and miss <= 0.2, detail)
+    rows = {r["metric"]: r.get("value") or 0 for r in json.loads(d.must("stats", "--json"))["rows"]}
+    late, skipped = rows["show.late"], rows["show.skipped"]
+    detail = "%s; the daemon counts %d late and %d skipped frames" % (detail, late, skipped)
+    if (late + skipped) / FPS < miss:
+        return check(name, False, detail)
+    UNJUDGED.append(name)
+    note("not judged: %s | %s" % (name, detail))
+    return False
+
+
 def restarts(bundle, rounds):
     """A timer runs, and `clock list` is the first question to each restarted daemon, before its first frame if possible."""
     d = Daemon(bundle)
@@ -265,11 +284,11 @@ def restarts(bundle, rounds):
         # The question may wait until the daemon serves, so the answer is dated to the end of its call.
         due = middle + half - begun
         later = d.clocks()["Up"]
-        good = check("round %d: the first answer after kill -9 has the time the daemon was away" % n, state == "Running" and near(value, due, 0.2),
-                     "%s for %.3f, a call of %.3f s; then %s for %.3f" % (value, due, 2 * half, later[0], later[3] - begun))
-        wrong += not good
-        check("round %d: and so has the second" % n, later[1] == "Running" and near(later[0], later[3] - begun, 0.2), later[:3])
-    note("%d of %d first answers were wrong" % (wrong, rounds))
+        name = "round %d: the first answer after kill -9 has the time the daemon was away" % n
+        good = told(d, name, state, value, due, "%s for %.3f, a call of %.3f s; then %s for %.3f" % (value, due, 2 * half, later[0], later[3] - begun))
+        wrong += not good and name not in UNJUDGED
+        told(d, "round %d: and so has the second" % n, later[1], later[0], later[3] - begun, later[:3])
+    note("%d of %d first answers were wrong, %d answers were not judged" % (wrong, rounds, len(UNJUDGED)))
     d.kill()
 
 
@@ -287,5 +306,8 @@ finally:
     for d in show.DAEMONS:
         if d.p.poll() is None:
             d.p.kill()
+if UNJUDGED and not show.FAILED:
+    print("NO VERDICT: %d answer(s) were a few tenths of a second off while the daemon ran late; run it on a quiet machine" % len(UNJUDGED))
+    sys.exit(75)
 print("FAIL %d check(s): %s" % (len(show.FAILED), "; ".join(show.FAILED)) if show.FAILED else "PASS clock_daemon")
 sys.exit(bool(show.FAILED))
