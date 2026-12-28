@@ -331,16 +331,18 @@ def seats(line, rows, text):
     check("who lost the place is told that the house is full", got == (503, b"full"), got)
     late.leave.set()
     threading.Thread.join(late, 30)         # `join` of a viewer asks for a place
-    until, got = time.monotonic() + 30, None
+    until, got, cookie = time.monotonic() + 30, None, slow.cookie
     while time.monotonic() < until and got != 204:
         got = slow.join()[0]
         time.sleep(0.5)
-    check("when a place is free it gets in with the cookie it had", got == 204 and slow.newest()[0] == 200, got)
+    check("when a place is free it gets in with the cookie it had", got == 204 and slow.cookie == cookie and slow.newest()[0] == 200, "%s, %s cookie" % (got, "the same" if slow.cookie == cookie else "another"))
     time.sleep(1)
     got = later.join()
     check("it is not sent away again before its first segment", got == (503, b"full"), got)
-    _, line, _, text = status()
-    check("two were turned away, and the one who lost its place", line.get("turned_away") == "3", text.splitlines()[0])
+    # The daemon counts anew once a second.
+    counted = "two were turned away, and the one who lost its place"
+    _, line, _, text = wait(counted, 10, lambda s: s[1].get("turned_away") == "3")
+    check(counted, True, "turned_away=3")
     check("the ordinary viewers had no trouble", sum(len(v.faults) for v in crowd) <= 3, [v.faults[:1] for v in crowd if v.faults][:3])
     return tuple(crowd) + (slow, late), text
 
