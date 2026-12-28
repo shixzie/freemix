@@ -83,3 +83,23 @@ test "monitor guides: a layer newer than the status waits until a status of the 
     hold_layer(mut desk.layer, .Some(MonitorStamp { revision: 900 }), move mask)
     assert confirmed_layer(mut desk).is_none() && desk.layer.held.is_empty()
 }
+
+test "monitor revision: Preview, Program and the inspected input all accept a newer picture of the right input only" {
+    let desk = color_desk()
+    let preview = Feed { buses: monitor_buses(desk, false) }
+    let program = Feed { buses: monitor_buses(desk, true) }
+    inspect_inputs(mut desk)
+    assert next_command(mut desk, .Select(4)).is_none() && desk.look.inspect == .Input(45)
+    let inspected = Feed { buses: monitor_buses(desk, false) }
+    let plain = color_desk()
+    for revision in [72u64, 73, 74, 99] {
+        let fresh = revision >= 73
+        assert stamp_matches(preview, plain, false, .Some(MonitorStamp { revision, input: .Some(42) })) == fresh
+        assert stamp_matches(program, plain, true, .Some(MonitorStamp { revision, input: .Some(41) })) == fresh
+        assert stamp_matches(inspected, desk, false, .Some(MonitorStamp { revision, input: .Some(45) })) == fresh
+        assert !stamp_matches(preview, plain, false, .Some(MonitorStamp { revision, input: .Some(45) }))
+        assert !stamp_matches(program, plain, true, .Some(MonitorStamp { revision, input: .Some(42) }))
+        assert !stamp_matches(inspected, desk, false, .Some(MonitorStamp { revision, input: .Some(42) }))
+        assert !stamp_matches(inspected, desk, false, .Some(MonitorStamp { revision }))
+    }
+}
