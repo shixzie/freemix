@@ -8569,6 +8569,10 @@ msgctxt "cli.859f1462afde"
 msgid "interlaced sources"
 msgstr "المصادر المتشابكة"
 
+msgctxt "cli.45ef42a2c19e"
+msgid "network inputs"
+msgstr "مداخل الشبكة"
+
 msgctxt "cli.c1b2d0837d91"
 msgid "recordings with several audio tracks"
 msgstr "التسجيلات ذات المسارات الصوتية المتعددة"

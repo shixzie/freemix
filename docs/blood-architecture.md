@@ -402,8 +402,22 @@ This is apart from `freemix.wasm`, an interpreter that runs the scripts of a sho
 This list starts from the review of `4ed56e06`. The 8-bit Fade to Black
 direction has since been corrected.
 
-- 4:2:0 pictures are sited at the centre and carry no label. Colour is about half a pixel
-  off in H.264 streams and files.
+- Colour is still half a pixel off in a few pictures. OMT video averages each pair of pixels
+  and gives its colour to both, as the reference codec libvmx does. The pictures of guests
+  do the same with blocks of four, as browsers do, except the VideoToolbox return. A camera
+  that FFmpeg opens as an input device does not say what it sends, so nothing is assumed.
+  A played file of 8-bit 4:2:2 (XDCAM HD422, DVCPRO50, our own `mpeg2-422`) that fits the
+  show without scaling is off too: moving its chroma would take 2.3 ms of processor time a
+  picture. So is a 4:2:0 file of odd width that needs no scaling, and H.264 from an RTSP camera
+  or a web address other than HLS: those are read as centred, as Motion JPEG cameras are,
+  because the codec shows only when the filters are set. Recordings from before the
+  correction are centred without saying so and play half a pixel early; `MEDIA.md` has the
+  command that labels them. Recordings, streams, HLS, SRT and RTMP inputs, all other
+  played files, device bridges and their adapters are sited where their
+  standards say, except a stream that is marked as rotated: FFmpeg turns it before our
+  filters, which cannot tell, so its colour lies one pixel early after a half turn, and
+  half a pixel early and half a pixel up or down after a quarter turn. The siting is written
+  into H.265, and into Matroska files by FFmpeg 9.1 but not by 5.1 to 8.0; H.264 without it means left, which is what is written.
 - A stalled journal previously left a 315 ms gap between pictures. Two later
   [slow-disk runs](../blood/TEST-RUNS.md#live-behavior) had no late or skipped
   frames. Confirm control latency and the fallback after a writer exits on a
