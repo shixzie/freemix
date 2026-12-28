@@ -353,8 +353,9 @@ class Interrupted(unittest.TestCase):
         self.assertEqual(asked, ["/run?slot=s", "/job/abc", "/stop?job=abc"])
 
     def test_main_interrupt_stops_polling_jobs_and_a_racing_upload(self):
-        # The 60 s only end a test that hangs: a busy computer needs seconds for what takes a moment.
-        ready = threading.Barrier(4, timeout=60)
+        # A shell starts a job with `&` with SIGINT ignored, and Python then sets no handler of its own.
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+        ready = threading.Barrier(4, timeout=60)   # to end a test that hangs; it judges nothing
         stopped, calls, lock = threading.Event(), [], threading.Lock()
 
         class Turn(threading.Condition):
@@ -792,7 +793,10 @@ class Peers(unittest.TestCase):
 class DaemonLog(unittest.TestCase):
     """A line of the daemon's log comes a moment after what it tells of."""
     def later(self, path, words):
-        write = lambda: open(path, "a", encoding="utf-8").write(words + "\n")
+        def write():
+            with open(path, "a", encoding="utf-8") as file:
+                file.write(words + "\n")
+
         timer = threading.Timer(0.5, write)
         timer.start()
         self.addCleanup(timer.join)
