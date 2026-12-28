@@ -54,6 +54,7 @@ url_input_probe.sh	-	-	30	IN-015	network-inputs	survey	-
 url_impair.sh	freemix-source-probe	mediamtx	220	IN-015,IN-016	network-inputs	check	-
 url_login.sh	freemix-source-probe	mediamtx,openssl	50	IN-015,IN-016	network-inputs	check	-
 url_secret_daemon.sh	freemixd,freemix-cli	mediamtx	30	IN-015	network-inputs	check	-
+converter_wall.sh	freemixd,freemix-cli	libreoffice-impress-nogui,poppler-utils	60	IN-014	presentations	check	-
 presentation_input.sh	freemixd,freemix-cli	libreoffice-impress,python3-uno,python3-pptx,python3-numpy,python3-pil,poppler-utils,mupdf-tools,fonts-dejavu-core	190	IN-014	presentations	check	-
 still_reference.sh	-	python3-pil,python3-numpy,python3-tifffile,liblcms2-2,libtiff-tools,imagemagick,icc-profiles-free,colord-data	30	IN-008	stills	check	-
 svg_reference.sh	freemix-svg-probe	librsvg2-bin,fonts-dejavu-core	30	GX-008	titles	check	-
@@ -136,7 +137,7 @@ grade_daemon_linear.sh	freemixd,freemix-cli	python3-pyopencolorio	90	SW-019	colo
 grade_show_bench.sh	-	-	50	SW-019	color	bench	quiet
 hostile_access.sh	freemixd,freemix-cli	-	900	RC-008	hostile	check	-
 hostile_ports.sh	freemixd,freemix-cli	-	390	RC-008	hostile	check	-
-hostile_sources.sh	freemixd,freemix-cli	-	100	IN-015	hostile	check	-
+hostile_sources.sh	freemixd,freemix-cli	-	300	IN-015	hostile	check	-
 hostile_text.sh	freemixd,freemix-cli	-	40	-	hostile	check	-
 keymap_daemon.sh	freemixd,freemix-cli	-	30	RC-004	surfaces	check	-
 omt_container.sh	freemix-omt-probe	clang,dotnet,libomtnet,libvmx,iproute2,avahi-daemon	30	IN-019	omt	survey	-

@@ -86,6 +86,27 @@ priv fn percent(s: str) -> str {
     out
 }
 
+/// Whether `web_proxy` is one for this address. For rtsp it stands in the place of `rtsp://HOST:PORT`.
+/// FFmpeg has no option for one with rtsps: see `proxy_env`.
+priv fn proxy_fits(url: str, proxy: str) -> bool {
+    visible(proxy, 2048) && (((url.starts_with("http") || url.starts_with("rtsps://")) && proxy.starts_with("http://")) || (url.starts_with("rtsp://") && proxy.starts_with("rtsp://")))
+}
+
+/// What the environment of a source's decoder has besides `child_env`. The RTSP reader hands no proxy on to TLS, which
+/// takes one from here.
+priv fn proxy_env(spec: SourceSpec) -> Vec<str> {
+    if spec.input is .Url(url) && url.starts_with("rtsps://") && spec.web_proxy is .Some(p) { ["http_proxy=${p}"].to_vec() } else { [] }
+}
+
+/// `url` as FFmpeg gets it, without a login.
+priv fn relayed(url: str, web_proxy: Option<str>) -> str {
+    let .Some(p) = web_proxy else { return url.clone() }
+    if !p.starts_with("rtsp://") { return url.clone() }
+    let rest = url[7..].clone()
+    for i in 0..rest.len() { if rest.byte(i) == '/' || rest.byte(i) == '?' { return "${p}${rest[i..]}" } }
+    p.clone()
+}
+
 /// The address FFmpeg opens.
 priv fn full_url(url: str, access: Option<Access>) -> str {
     let .Some(a) = access else { return url.clone() }
@@ -116,11 +137,22 @@ priv fn url_options(url: str, spec: SourceSpec, allowed: str, playlist: bool) ->
     let secure = url.starts_with("https://") || url.starts_with("rtmps://") || url.starts_with("rtsps://")
     // Newer FFmpegs know it for rtsps too.
     if secure { out.push(("tls_verify".clone(), "1".clone())) }
-    if spec.web_proxy is .Some(p) { out.push(("http_proxy".clone(), p.clone())) }
+    let relay = spec.web_proxy is .Some(p) && p.starts_with("rtsp://")
+    if url.starts_with("http") && spec.web_proxy is .Some(p) { out.push(("http_proxy".clone(), p.clone())) }
     match spec.rtsp_transport {
-        .Auto => (),
+        // Through the relay media comes over its connection, unless the server has it by UDP only. Then from that server
+        // alone: the relay tells FFmpeg its address, and `filter_src` closes the sockets to all others.
+        .Auto => {
+            if relay {
+                out.push(("rtsp_transport".clone(), "udp+tcp".clone()))
+                out.push(("rtsp_flags".clone(), "prefer_tcp+filter_src".clone()))
+            }
+        }
         .Tcp => out.push(("rtsp_transport".clone(), "tcp".clone())),
-        .Udp => out.push(("rtsp_transport".clone(), "udp".clone())),
+        .Udp => {
+            out.push(("rtsp_transport".clone(), "udp".clone()))
+            if relay { out.push(("rtsp_flags".clone(), "filter_src".clone())) }
+        }
     }
     if url.starts_with("srt://") {
         out.push(("transtype".clone(), "live".clone()))
@@ -170,7 +202,7 @@ priv fn graph_word(value: str, levels: u64) -> str {
 priv fn url_script(spec: SourceSpec, listed: bool = false, described: bool = false) -> Option<str> {
     let .Url(url) = spec.input else { return .None }
     let .Some(allowed) = protocols(url, spec.web_proxy) else { return .None }
-    let address = full_url(url, spec.access)
+    let address = full_url(relayed(url, spec.web_proxy), spec.access)
     let playlist = listed || is_playlist(url)
     let options = url_options(url, spec, allowed, playlist)
     if playlist {

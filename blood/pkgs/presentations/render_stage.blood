@@ -77,9 +77,9 @@ priv fn deck_of_drawn(count: u64, title: str) -> DeckPages {
 }
 
 /// As [[stage_presentation]], and slides without a picture of their own are drawn by LibreOffice
-/// and a PDF tool, once per deck. `scratch` is an existing folder for temporary files.
+/// and a PDF tool, once per deck. `scratch` is an existing folder for temporary files, `own` as in [[find_render_tools]].
 pub fn stage_drawn_presentation(root: str, grant: DeckGrant, assets: Vec<str>, settings: PlayoutSettings,
-    budget: freemix.persistence.ImportBudget, scratch: str) -> StagedPresentation
+    budget: freemix.persistence.ImportBudget, scratch: str, own: Option<str> = .None) -> StagedPresentation
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, RenderStop } fails { PlayoutError } {
     if !freemix.persistence.is_bundle_root(root) || !is_folder(root) { fail PlayoutError.UnsafeBundle }
     let bytes = read_deck(grant)?
@@ -105,7 +105,7 @@ pub fn stage_drawn_presentation(root: str, grant: DeckGrant, assets: Vec<str>, s
     let kept = ready.is_some()
     if ready.is_none() {
         if deck.pages.len() > MAX_RENDER_PAGES { fail PlayoutError.Render { fault: .TooManyPages { count: deck.pages.len() } } }
-        let tools = find_render_tools()
+        let tools = find_render_tools(own)
         if tools.wall is .SettingsOnly { remarks.push(.NetworkOpen) }
         let drawn = draw_deck(grant.format, bytes.view_of(), scratch, tools, RenderLimits {}) catch { fault => fail PlayoutError.Render { fault } }
         if drawn.len() != deck.pages.len() {

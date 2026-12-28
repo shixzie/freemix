@@ -18,6 +18,9 @@ priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
 
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
+    // Before any thread: this process may become a converter without network, see `converter_wall`.
+    let confined = provide { freemix.confine.Kernel, std.sys.ProcSys } { freemix.confine.confined_command(args, std.sys.inherited_env()) }
+    if confined is .Some(code) { return code }
     if relay_command(args) is .Some(code) { return code }
     if provide { freemix.vetting.VetSys } { try_input_command(args) } is .Some(code) { return code }
     let resolved: Result<DaemonCliCommand, freemix.daemon_arguments.ArgError> = try {
@@ -571,7 +574,7 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
     let shown_decks: Vec<DeckPlaying> = []
     if !options.decks.is_empty() {
         provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
-            let mounted = mount_decks(mut core, options.decks, ready.root, std.sys.Clock.now() / 1_000_000) catch {
+            let mounted = mount_decks(mut core, options.decks, ready.root, std.sys.Clock.now() / 1_000_000, converter_wall()) catch {
                 fault => {
                     std.sys.Stdio.eprintln("freemixd: presentation: ${fault.message}")
                     if fault.uncertain { std.sys.Stdio.eprintln("freemixd: recover the journal before retrying this presentation") }

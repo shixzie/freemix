@@ -189,7 +189,9 @@ decode and encode, LibreOffice and a PDF tool to draw slides, `freemix-browser` 
 Chromium for pages, and the hosts and adapters above. Each gets a fixed environment without
 access tokens, and all run under the account of the daemon. FFmpeg has no sandbox. Section 6
 of the [security review](../blood/SECURITY_REVIEW.md) says what each program may reach.
-`freemix.confine` has Landlock profiles for Linux, but only a probe uses it.
+`freemix.confine` takes rights away from a process on Linux, with Landlock and a filter of system
+calls. The effects host, the scripts of Code Mode and, where the system forbids namespaces, the
+slide converters run behind it.
 
 Native plugins are trusted code. The process around them protects the show from a crash and
 not from a hostile plugin.
@@ -271,7 +273,7 @@ Four exceptions are named in that file. The gateway may use `ui` and `webui`,
 use the code of Studio.
 
 No program uses `capabilities`, `daemon_journal`, `frame`, `gpu`, `graph`, `host` or
-`scheduler`. Only probes use `confine`, `sound_port` and `vulkan`. `integration` holds
+`scheduler`. Only probes use `sound_port` and `vulkan`. `integration` holds
 tests. Having such a package is no evidence for a feature.
 
 Rules that hold the control part together:

@@ -238,6 +238,10 @@ dist/freemixd serve studio.freemix --sim --port 19090 --diagnostic-stop-after 10
 # file. The old example tokens `dev-token` and `dev-viewer-token` are refused.
 # Web streams (http, https, HLS) go through a gate in the daemon: a playlist or redirect reaches the input's own
 # server and public addresses only. `--allow-stream-host HOST:PORT` permits another server on a private network.
+# `rtsp://` goes the same way: media comes over that connection unless the project or the camera wants UDP. UDP works with
+# an IPv4 camera that sends from the port it names, or names none; packets from anybody else are dropped. Multicast is not
+# asked for. `rtsps://` passes it too, over the connection alone. FFmpeg 7.1 does not check
+# its certificate; 9.1 does, and wants the authority of a camera that signed itself in `ca_file`.
 # `--alerts FILE` keeps the last 100 announcements beside the file, in FILE.history, across restarts.
 # `freemix-cli support-bundle` adds the last 300 lines of the daemon's standard error as daemon.log, with known
 # secrets, host names and key-like words masked. Read a bundle before you send it.
