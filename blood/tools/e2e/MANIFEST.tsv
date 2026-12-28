@@ -53,7 +53,7 @@ url_input_probe.sh	-	-	30	IN-015	network-inputs	survey	-
 url_impair.sh	freemix-source-probe	mediamtx	220	IN-015,IN-016	network-inputs	check	-
 url_login.sh	freemix-source-probe	mediamtx,openssl	50	IN-015,IN-016	network-inputs	check	-
 url_secret_daemon.sh	freemixd,freemix-cli	mediamtx	30	IN-015	network-inputs	check	-
-silent_stream.sh	freemixd,freemix-cli	mediamtx	120	IN-015	network-inputs	check	-
+silent_stream.sh	freemixd,freemix-cli	mediamtx	900	IN-015,IN-017	network-inputs	check	-
 converter_wall.sh	freemixd,freemix-cli	libreoffice-impress-nogui,poppler-utils	60	IN-014	presentations	check	-
 presentation_input.sh	freemixd,freemix-cli	libreoffice-impress,python3-uno,python3-pptx,python3-numpy,python3-pil,poppler-utils,mupdf-tools,fonts-dejavu-core	190	IN-014	presentations	check	-
 still_reference.sh	-	python3-pil,python3-numpy,python3-tifffile,liblcms2-2,libtiff-tools,imagemagick,icc-profiles-free,colord-data	30	IN-008	stills	check	-

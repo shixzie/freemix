@@ -112,6 +112,27 @@ test "silent stream: nothing else mutes an input" {
     } }
 }
 
+test "silent stream: a playlist whose list of sound did not come is a lost network, is tried again, and never plays mute" {
+    // Word for word what both versions print for a 404, a 403, a server that hangs up and a page of another kind.
+    provide { Told } { provide { Sources.Ffmpeg } {
+        for said in ["Server returned 404 Not Found", "Server returned 403 Forbidden (access denied)", "End of file", "Invalid data found when processing input"] {
+            for lost in [MUTE_LIST, BLIND_LIST] {
+                let id = Sources.open(heard_spec("http://h/a.m3u8", 3))?
+                wide_later(1)
+                let state = told(id, "[hls @ 0x4] parse_playlist error ${said} [http://h/sound.m3u8]\n${lost}", 234)?
+                assert "${said} ${state}" == "${said} ${SourceState.Recovering { attempt: 1, error: .Unreachable }}"
+                assert !Sources.status(id)?.silent && Sources.note(id).is_none()
+                // The next try asks for the sound again, and plays with it or not at all.
+                wide_later(100)
+                assert ScreenScript.live() == 1 && asks_sound()
+                Sources.close(id)?
+            }
+        }
+    } }
+    // The words count only as FFmpeg's own line.
+    assert !misses_list("[http @ 0x1] x [hls @ 0x4] parse_playlist error y\n") && lacks_sound(MUTE_LIST)
+}
+
 test "silent stream: every new connection asks for sound first, and a second one beside it does not" {
     provide { Told } { provide { Sources.Ffmpeg } {
         for back in [true, false] {

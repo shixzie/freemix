@@ -1048,7 +1048,9 @@ import, besides the existing add, remove, rename, and reorder):
   merged with `without_sound`, which is an alarm: a sound that the input is set
   to have is missing now. That is the report's other list, and the same word in
   a row's lifecycle, for a live input whose paired microphone is not there; the
-  server puts an input in one of the two lists at most. The daemon asks for sound at each new
+  server puts an input in one of the two lists at most. A playlist whose separate list of sound does not come
+  is not `silent`: it has a sound, so the input is `network_unavailable` and is
+  tried again. The daemon asks for sound at each new
   connection, and never during one: sound that a sender adds later is heard once
   the input was closed and opened, or lost and found again. A client that does
   not know the word shows an input that plays, and nothing of its sound.

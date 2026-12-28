@@ -24773,6 +24773,10 @@ msgctxt "studio.cf1aa6cc5951"
 msgid "Preparing"
 msgstr "جارٍ التحضير"
 
+msgctxt "studio.d2ec8436d445"
+msgid "No sound in the stream"
+msgstr "لا يوجد صوت في البث"
+
 msgctxt "studio.e159b06187d3"
 msgid "Paused"
 msgstr "متوقف مؤقتًا"

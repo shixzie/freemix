@@ -80,6 +80,8 @@ priv fn judge_url(log: str, code: u8, url: str) -> Verdict {
     if (url.starts_with("udp://") || url.starts_with("rtp://")) && log.contains("bind failed: Address already in use") { return Verdict { error: .Busy } }
     // A playlist behind a name that does not say so.
     if log.contains("not on whitelist") { return Verdict { error: .UnsupportedMedia } }
+    // The rest of such a playlist would play without its sound or its pictures, so the whole is asked for again.
+    if why == "Invalid argument" && misses_list(log) { return Verdict { error: .Unreachable } }
     let found = classify(if why.is_empty() { log } else { why }, code)
     // The whole log also holds the addresses in a playlist.
     let sure = found != .MissingTool || !why.is_empty() || output_failed(log)

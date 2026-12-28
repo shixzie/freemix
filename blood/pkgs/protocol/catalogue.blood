@@ -311,9 +311,8 @@ pub fn InputAvailabilityMessage.validate(msg: InputAvailabilityMessage) fails { 
     if msg.silent.len() > MAX_LIST_ITEMS { fail catalogue_error("input_availability") }
     for i in 0..msg.silent.len() {
         let id = msg.silent[i]
-        if id.value == 0 || msg.silent[0..i].contains(id) || msg.issues.any({ issue => issue.input == id }) {
-            fail catalogue_error("input_availability")
-        }
+        if id.value == 0 || (msg.issues.any { issue => issue.input == id }) { fail catalogue_error("input_availability") }
+        for j in 0..i { if msg.silent[j] == id { fail catalogue_error("input_availability") } }
     }
     if msg.without_sound.len() > MAX_LIST_ITEMS { fail catalogue_error("input_availability") }
     for i in 0..msg.without_sound.len() {

@@ -46,7 +46,7 @@ test "silent stream: a publisher that sends pictures alone is said to have no so
     let plan = plan_rtmp_publish_inputs(l, .Some(srt_native(p)), show, p)?[0].clone()
     let id = plan.grant.input
     for (silent, state) in [(true, "live"), (false, "live"), (false, "starting")] {
-        let desk = RtmpPublishDesk { feeds: [RtmpPublishFeed { plan, health: RtmpPublishHealth { state: state.clone(), generation: 1, silent } }] }
+        let desk = RtmpPublishDesk { feeds: [RtmpPublishFeed { plan: plan.clone(), health: RtmpPublishHealth { state: state.clone(), generation: 1, silent } }] }
         let rows: Vec<FeedStatus> = []
         rtmp_publish_statuses(desk, mut rows)
         assert rows.len() == 1 && rows[0].sound_fault.is_some() == silent && input_silent(rows, id) == silent

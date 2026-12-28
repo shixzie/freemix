@@ -7,6 +7,13 @@ namespace freemix.live_source
 
 priv const NO_SOUND: str = "the stream has no sound; it plays with silence"
 
+/// Whether a playlist names a list of its own, often the one with its sound, that did not come or cannot be read. FFmpeg
+/// only warns, and opens the rest as if the stream had no more.
+priv fn misses_list(log: str) -> bool {
+    for line in log.split("\n") { if line.starts_with("[hls @ ") && line.contains("] parse_playlist error ") { return true } }
+    false
+}
+
 /// Whether the address was opened and has no sound. Of missing pictures FFmpeg says so first, and names those.
 priv fn lacks_sound(log: str) -> bool {
     let (mapped, chosen) = (false, false)
@@ -15,7 +22,7 @@ priv fn lacks_sound(log: str) -> bool {
         // A playlist is opened by a filter, which has the names of its streams.
         if line.starts_with("[Parsed_movie_0 @ ") && line.ends_with("] Stream specifier \"a:0\" did not match any stream") { chosen = true }
     }
-    mapped && lacks_stream(log) || chosen && open_reason(log) == "Invalid argument"
+    mapped && lacks_stream(log) || chosen && open_reason(log) == "Invalid argument" && !misses_list(log)
 }
 
 /// Whether the run that ended with `log` has to be made again without sound. After the words of an RTMP server no line
