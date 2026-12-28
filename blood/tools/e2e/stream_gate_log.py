@@ -12,7 +12,8 @@ def check(name, ok, seen=""):
     if not ok: bad.append(name)
 
 
-subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25", "-t", "150", "-c:v", "mpeg2video", "-g", "5", "-pix_fmt", "yuv420p", "-f", "mpegts", WORK + "/film.ts"], check=True)
+# With sound: the daemon ends a network stream that has none.
+subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25", "-f", "lavfi", "-i", "sine=r=48000", "-t", "150", "-c:v", "mpeg2video", "-g", "5", "-pix_fmt", "yuv420p", "-c:a", "mp2", "-f", "mpegts", WORK + "/film.ts"], check=True)
 FILM = open(WORK + "/film.ts", "rb").read()
 RATE = len(FILM) / 150
 MANY = ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n" + "".join("#EXTINF:2,\nhttp://127.0.0.2:%d/a.ts\n" % (20000 + k) for k in range(ADDRESSES)) + "#EXT-X-ENDLIST\n").encode()
