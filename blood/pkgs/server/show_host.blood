@@ -17,6 +17,9 @@ pub service ShowHost default ShowHost.Unavailable {
     /// `None` where no replay desk takes such orders.
     fn deck_order(_caller: freemix.ingress.CallerContext, _order: ReplayDeckOrder) -> Option<ReplayDeckStart> { .None }
     fn deck_result(_ticket: u64) -> ReplayDeckResult { .Refused }
+    /// What became of a recorder or live delay order that was `Pending`, for a vMix caller, who has no session that
+    /// `completed` could answer. An answer is given once. `Unavailable`: nobody knows the order any more.
+    fn order_result(_caller: freemix.ingress.CallerContext, _idempotency_key: str) -> ReplaySubmission { .Unavailable }
     /// The same status with another part of the library.
     fn page(request_id: str, ask: ReplayAsk) -> Option<freemix.protocol.ServerMessage> { .None }
     fn read_iso(caller: freemix.ingress.CallerContext, request: freemix.protocol.IsoDeskRequest)

@@ -1,0 +1,201 @@
+namespace freemixd_main
+
+// vMix functions that order a recorder or a live delay, over the daemon's own queue. The disk does one job when it is
+// told to. Each order takes two of them: what is going to be done, and what became of it.
+
+priv fn vo_who() -> freemix.ingress.CallerContext { freemix.ingress.CallerContext { principal_id: 1, session_id: 8, role: .Operator } }
+
+/// The function as the vMix listener starts it: `go_on` has its answer.
+priv fn vo_start(query: str, id: str, mut presets: freemix.api.VmixPresets) -> Result<freemix.api.VmixRow, str> needs { freemix.api.VmixHost } {
+    let translated = freemix.api.parse_http_query(query) catch { why => return .Err("${why}") }
+    let .Call(call) = translated else { return .Err("unsupported") }
+    let snapshot = freemix.ingress.Authority.snapshot() catch { _ => return .Err("no authority") }
+    let state = dv_state(vo_who(), snapshot, presets)
+    match (try freemix.api.vmix_start(vo_who(), snapshot, state, call, id, 1_000, mut presets)) {
+        .Ok(row) => .Ok(row),
+        .Err(why) => .Err(why.message()),
+    }
+}
+
+/// One job of the disk and the show's next frame. No session may be sent the answer to an order that came from vMix.
+priv fn vo_frame(mut disk: freemix.persistence.JournalWriter) -> bool
+    needs { freemix.persistence.JournalLane, std.sys.Fs, DaemonMaintenance, freemix.server.ShowHost } {
+    let wrote = disk.turn()
+    let _ = DaemonMaintenance.journal_turn(false)
+    wrote && freemix.server.ShowHost.completed(1_000).is_empty()
+}
+
+/// The answer, as the listener has it that asks after every frame of a disk that keeps up. None: not in `frames`.
+priv fn vo_answer(mut row: freemix.api.VmixRow, mut presets: freemix.api.VmixPresets, mut disk: freemix.persistence.JournalWriter, frames: u64) -> Option<str>
+    needs { freemix.api.VmixHost, freemix.persistence.JournalLane, std.sys.Fs, DaemonMaintenance } {
+    for n in 0..frames + 1 {
+        match row.go_on(mut presets) {
+            .Some(.Ok(_)) => return .Some("ok after ${n}"),
+            .Some(.Err(why)) => return .Some(why.message()),
+            .None => if !vo_frame(mut disk) { return .Some("the disk had nothing to do") },
+        }
+    }
+    .None
+}
+
+priv fn vo_core(p: freemix.model.Project, bundle: str) -> freemix.control.ControlCore
+    needs { freemix.persistence.ProjectPersistence } fails { freemix.ingress.AuthorityError } {
+    let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo().with_bundle(bundle).with_checkpoint_cadence(0, 0), p)?
+    let _ = freemix.control.save_control_project(mut core)?
+    move core
+}
+
+priv fn vo_launch(p: freemix.model.Project) -> LiveDelayLaunch {
+    let launch = ldd_launch(p, 6, 6)
+    launch.clips = .Some("/granted/clip.mp4")
+    launch
+}
+
+/// The first input has a live delay with six frames in it.
+priv fn vo_delays(p: freemix.model.Project) -> MediaState fails { MediaError, freemix.engine.EngineLoadError } {
+    let show = freemix.engine.from_project(p)?
+    let live = test_roster(p)?
+    live.delays = prepare_live_delays(p, vo_launch(p), 72, false, [])?
+    bind_delay_sources(mut live.delays, show)?
+    for n in 0..6 { let _ = ldd_tick(mut live.delays, mut live.frames, mut show, p, .Some(n)) }
+    move live
+}
+
+priv fn vo_lane() -> Option<(u64, freemix.protocol.LiveDelayLane)> needs { freemix.server.ProductionHost } {
+    let .Some(.Ok(status)) = freemix.server.ProductionHost.delay_desk(vo_who(), freemix.protocol.LiveDelayStatusRequest { request_id: "look" }) else { return .None }
+    .Some((status.run, status.lanes[0]))
+}
+
+/// A recording of the first input that began at `first`.
+priv fn vo_mark(first: u64) -> Option<freemix.api.VmixDelayMark> needs { freemix.server.ProductionHost } {
+    let .Some((run, lane)) = vo_lane() else { return .None }
+    .Some(freemix.api.VmixDelayMark { input: lane.input, run, generation: lane.generation, first })
+}
+
+test "vmix orders: a saved live delay is answered when its outcome is on the disk, once, and a disk that keeps up gives no error" {
+    provide { std.sys.MemFs, std.sys.Random.Live, PeerClock, LaneByHand, freemix.auth.AuthGate.Memory, IsoCalls(false, 1000) } { provide { freemix.persistence.ProjectPersistence.Behind } {
+        let p = iso_project()?
+        let core = vo_core(p, "vmix-save.freemix")?
+        let live = vo_delays(p)?
+        provide { TitlePreviewQueue.Off, GradePreviewQueue.Off, DataFeeds.Off, DetachedLiveDesks, freemix.ptz.PtzDesk.Off, ZoneFiles.Off, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
+            LiveClipMovies(live_clip_spec(p, iso_config(p), vo_launch(p))?), DaemonControlLayer(core, move live) } {
+            let presets = freemix.api.VmixPresets.new()
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            let .Ok(save) = vo_start("Function=SaveVideoDelay&Input=1&Duration=100", "save", mut presets) else { assert false; return }
+            // Nothing is on the disk yet, so nothing is done and nobody is told anything.
+            assert save.go_on(mut presets).is_none() && save.go_on(mut presets).is_none()
+            assert vo_lane() is .Some((_, before)) && before.clip_ticket.is_none()
+            // A client who gives up is not told that it was refused.
+            assert save.give_up().message().starts_with("outcome unknown: ")
+            assert vo_answer(mut save, mut presets, mut disk, 2) == .Some("ok after 2")
+            assert vo_lane() is .Some((_, after)) && after.clip_ticket == .Some(1) && !disk.turn()
+            freemix.persistence.JournalLane.close()
+            freemix.persistence.JournalLane.end()
+        }
+    } }
+}
+
+test "vmix orders: a recording of a live delay goes once its clip is taken, and stays if the desk refuses the clip" {
+    provide { std.sys.MemFs, std.sys.Random.Live, PeerClock, LaneByHand, freemix.auth.AuthGate.Memory, IsoCalls(false, 1000) } { provide { freemix.persistence.ProjectPersistence.Behind } {
+        let p = iso_project()?
+        let core = vo_core(p, "vmix-stop.freemix")?
+        let live = vo_delays(p)?
+        provide { TitlePreviewQueue.Off, GradePreviewQueue.Off, DataFeeds.Off, DetachedLiveDesks, freemix.ptz.PtzDesk.Off, ZoneFiles.Off, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
+            LiveClipMovies(live_clip_spec(p, iso_config(p), vo_launch(p))?), DaemonControlLayer(core, move live) } {
+            let presets = freemix.api.VmixPresets.new()
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            let .Some(first) = vo_mark(3) else { assert false; return }
+            presets.delays = [first]
+            let .Ok(stop) = vo_start("Function=VideoDelayStopRecording&Input=1", "stop", mut presets) else { assert false; return }
+            assert stop.go_on(mut presets).is_none() && presets.delays.len() == 1 && presets.delays[0].ending
+            // A second press while it is being saved neither begins a recording nor says that all is done.
+            for (id, name) in [("again", "VideoDelayStartStopRecording"), ("more", "VideoDelayStopRecording")] {
+                let .Err(why) = vo_start("Function=${name}&Input=1", id, mut presets) else { assert false; return }
+                assert why.contains("just being saved") && presets.delays.len() == 1
+            }
+            // Another recording of the same input ends while the first clip waits. The consumer takes one clip at a time.
+            let .Some(second) = vo_mark(4) else { assert false; return }
+            presets.delays.push(second)
+            let .Ok(late) = vo_start("Function=VideoDelayStartStopRecording&Input=1", "late", mut presets) else { assert false; return }
+            assert late.go_on(mut presets).is_none() && presets.delays.len() == 2
+            assert vo_answer(mut stop, mut presets, mut disk, 2) == .Some("ok after 2")
+            assert presets.delays.len() == 1 && presets.delays[0].ending && presets.delays[0].first == 4
+            assert vo_answer(mut late, mut presets, mut disk, 2) == .Some("a clip is still being saved")
+            assert presets.delays == [second].to_vec()
+            assert vo_lane() is .Some((_, after)) && after.clip_ticket == .Some(1)
+            freemix.persistence.JournalLane.close()
+            freemix.persistence.JournalLane.end()
+        }
+    } }
+}
+
+test "vmix orders: a recording of a live delay that ends by itself is saved on a slow disk too" {
+    provide { std.sys.MemFs, std.sys.Random.Live, PeerClock, LaneByHand, freemix.auth.AuthGate.Memory, IsoCalls(false, 1000) } { provide { freemix.persistence.ProjectPersistence.Behind } {
+        let p = iso_project()?
+        let core = vo_core(p, "vmix-timed.freemix")?
+        let live = vo_delays(p)?
+        provide { TitlePreviewQueue.Off, GradePreviewQueue.Off, DataFeeds.Off, DetachedLiveDesks, freemix.ptz.PtzDesk.Off, ZoneFiles.Off, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
+            LiveClipMovies(live_clip_spec(p, iso_config(p), vo_launch(p))?), DaemonControlLayer(core, move live) } {
+            let presets = freemix.api.VmixPresets.new()
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            let .Some(mark) = vo_mark(3) else { assert false; return }
+            presets.delays = [mark]
+            presets.timed = [freemix.api.VmixTimed { task: .StopDelay { input: mark.input }, caller: vo_who(), begun_ms: 1_000, lasts_ms: 100, next_ms: 1_100 }]
+            freemix.api.vmix_tick(mut presets, 1_100)
+            assert presets.timed.is_empty() && presets.orders.len() == 1 && presets.delays[0].ending
+            assert vo_frame(mut disk)
+            freemix.api.vmix_tick(mut presets, 1_110)
+            assert presets.orders.len() == 1 && presets.delays.len() == 1
+            assert vo_frame(mut disk)
+            freemix.api.vmix_tick(mut presets, 1_120)
+            assert presets.orders.is_empty() && presets.delays.is_empty()
+            assert vo_lane() is .Some((_, after)) && after.clip_ticket == .Some(1)
+            freemix.persistence.JournalLane.close()
+            freemix.persistence.JournalLane.end()
+        }
+    } }
+}
+
+test "vmix orders: ISO recording starts and stops with its real answer, and the web address says to look first" {
+    provide { std.sys.MemFs, std.sys.Random.Live, PeerClock, LaneByHand, freemix.auth.AuthGate.Memory, IsoCalls(false, 1000), IsoSpace(.Some(SPACE_FLOOR * 8)) } {
+        provide { freemix.persistence.ProjectPersistence.Behind } {
+        let p = iso_project()?
+        let core = vo_core(p, "vmix-iso.freemix")?
+        let live = new_media()
+        live.iso = IsoDesk { plans: plan_iso(p, iso_config(p), iso_two(p), [], IsoReserved {})?, run: 77 }
+        provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, move live) } {
+            let presets = freemix.api.VmixPresets.new()
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            let ask = freemix.protocol.IsoDeskRequest { request_id: "look" }
+            // The toggle at last: what it does depends on whether the first one was carried out.
+            for (id, name, on) in [("start", "StartMultiCorder", true), ("stop", "StopMultiCorder", false), ("toggle", "StartStopMultiCorder", true)] {
+                let .Ok(order) = vo_start("Function=${name}", id, mut presets) else { assert false; return }
+                assert order.go_on(mut presets).is_none()
+                assert freemix.server.ShowHost.read_iso(vo_who(), ask) is .Some(.Ok(before)) && before.pending != on
+                assert vo_answer(mut order, mut presets, mut disk, 2) == .Some("ok after 2")
+                assert freemix.server.ShowHost.read_iso(vo_who(), ask) is .Some(.Ok(after)) && after.pending == on
+            }
+            let .Some(why) = dv_call("Function=FadeToBlack", "web", mut presets) else { assert false; return }
+            assert why.starts_with("outcome unknown: ") && why.contains("may still be carried out") && why.contains("look at the show before you repeat it")
+            freemix.persistence.JournalLane.close()
+            freemix.persistence.JournalLane.end()
+        }
+    } }
+}
+
+test "vmix orders: an answer is given once, to the caller who ordered, and only so many wait for one who never asks" {
+    let caller = freemix.ingress.CallerContext { via: .Some(.Vmix), ..vo_who() }
+    let other = freemix.ingress.CallerContext { principal_id: 2, ..caller }
+    let desk = ActionDesk {}
+    for n in 0..ACTION_ENDED + 1 {
+        desk.keep_end("delay ${caller.scoped_key("k${n}")}", .Accepted { id: "k${n}", revision: 0, scheduled_frame: .None, outputs: [] })
+    }
+    assert desk.ended.len() == ACTION_ENDED && desk.collect(caller, "k0") is .Unavailable
+    assert desk.collect(other, "k1") is .Unavailable
+    assert desk.collect(caller, "k1") is .Answer(.Accepted { id: "k1", .. })
+    assert desk.collect(caller, "k1") is .Unavailable && desk.ended.len() == ACTION_ENDED - 1
+}

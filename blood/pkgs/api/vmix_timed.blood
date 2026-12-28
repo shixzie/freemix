@@ -50,6 +50,8 @@ pub struct VmixDelayMark {
     pub run: u64
     pub generation: u64
     pub first: u64
+    /// It is being saved, and the answer is still out.
+    pub ending: bool = false
 }
 
 /// How often the first step may come depends on the task.
@@ -68,6 +70,13 @@ priv fn vmix_timed_room(presets: VmixPresets) fails { ApiError } {
 pub fn vmix_tick(mut presets: VmixPresets, now_ms: u64) needs { VmixHost } {
     if !presets.tickets.is_empty() {
         presets.tickets.retain({ ticket => freemix.server.ShowHost.deck_result(ticket) == .Pending })
+    }
+    if !presets.orders.is_empty() {
+        let waiting = std.mem.take(mut presets.orders)
+        for item in move waiting {
+            let sent = move item
+            if sent.go_on(mut presets).is_none() { presets.orders.push(move sent) }
+        }
     }
     if !(presets.timed.any { row => now_ms >= row.next_ms }) { return }
     // Orders for the recorders can take longer, and do not touch the show.
@@ -94,7 +103,8 @@ pub fn vmix_tick(mut presets: VmixPresets, now_ms: u64) needs { VmixHost } {
         match sent.go_on(mut presets) {
             .Some(.Err(_)) => continue,
             .Some(.Ok(_)) => {},
-            .None => behind = true,
+            // An order for a recorder or a live delay holds nobody up.
+            .None => if sent.order.is_some() { presets.orders.push(move sent) } else { behind = true },
         }
         if next is .Some(more) { presets.timed.push(move more) }
     }
@@ -267,15 +277,20 @@ priv fn vmix_delay_lane(mut job: VmixJob, input: freemix.protocol.WireInputId) -
     fail vmix_unavailable("the input has no live delay")
 }
 
-priv fn vmix_keep_delay(mut job: VmixJob, run: u64, lane: freemix.protocol.LiveDelayLane, first: u64) needs { freemix.server.ProductionHost }
-    fails { ApiError } {
+/// Whether everything from `first` on can still be saved.
+priv fn vmix_delay_holds(lane: freemix.protocol.LiveDelayLane, first: u64) fails { ApiError } {
     if first < lane.oldest { fail vmix_bad("the live delay holds only ${lane.edge - lane.oldest} frames") }
     if first >= lane.edge { fail vmix_unavailable("the live delay has recorded nothing yet") }
+}
+
+/// The answer may still be out then: `VmixJob.order`.
+priv fn vmix_keep_delay(mut job: VmixJob, run: u64, lane: freemix.protocol.LiveDelayLane, first: u64) needs { freemix.server.ProductionHost }
+    fails { ApiError } {
     let id = job.next_id()
     let command = freemix.protocol.LiveDelayCommand { run, input: lane.input, generation: lane.generation, order: .Save { first, end: lane.edge } }
     match freemix.server.ProductionHost.delay_control(job.caller,
-        freemix.protocol.LiveDelayRequest { request_id: id.clone(), idempotency_key: id, deadline_ms: .None, command }, job.now_ms) {
-        .Pending => fail vmix_unavailable("outcome unknown: ${freemix.ingress.PENDING_WORDS}"),
+        freemix.protocol.LiveDelayRequest { request_id: id.clone(), idempotency_key: id.clone(), deadline_ms: .None, command }, job.now_ms) {
+        .Pending => job.order = .Some(VmixOrder { caller: job.caller, key: id }),
         .Answer(result) => job.settle(result)?,
         .Unavailable => fail vmix_unavailable("there is no live delay"),
     }
@@ -295,7 +310,11 @@ priv fn vmix_save_delay(mut job: VmixJob) needs { freemix.server.ProductionHost 
 priv fn vmix_record_delay(mut job: VmixJob, mut presets: VmixPresets, want: VmixWant) needs { freemix.server.ProductionHost } fails { ApiError } {
     if !job.caller.role.allows_transition() { fail vmix_denied("not authorized to record live delays") }
     let input = job.input()?
-    let on = presets.delays.any { row => row.input == input }
+    let on = presets.delays.any { row => row.input == input && !row.ending }
+    // Who presses again now means the recording that is just ending, and must not begin another one.
+    if !on && !(want is .On) && presets.delays.any({ row => row.input == input }) {
+        fail vmix_unavailable("the recording of this input is just being saved; look at the live delay before you repeat it")
+    }
     let next = want.after(on)
     if next == on { return }
     if !next { return vmix_stop_delay(mut job, mut presets, input)? }
@@ -309,12 +328,32 @@ priv fn vmix_record_delay(mut job: VmixJob, mut presets: VmixPresets, want: Vmix
 priv fn vmix_stop_delay(mut job: VmixJob, mut presets: VmixPresets, input: freemix.protocol.WireInputId) needs { freemix.server.ProductionHost }
     fails { ApiError } {
     let mark: Option<VmixDelayMark> = .None
-    for row in presets.delays { if row.input == input { mark = .Some(row) } }
+    for row in presets.delays { if row.input == input && !row.ending { mark = .Some(row) } }
     let .Some(begun) = mark else { return }
-    // It ends here whatever becomes of the clip.
-    presets.delays.retain({ row => row.input != input })
+    // It ends here, unless the desk refuses the clip.
+    presets.delays.retain({ row => row.input != input || row.ending })
     presets.timed.retain({ row => row.task != .StopDelay { input } })
     let (run, lane) = vmix_delay_lane(mut job, input)?
     if run != begun.run || lane.generation != begun.generation { fail vmix_unavailable("the input was opened anew since the recording began") }
-    vmix_keep_delay(mut job, run, lane, begun.first)?
+    vmix_delay_holds(lane, begun.first)?
+    if (try vmix_keep_delay(mut job, run, lane, begun.first)) is .Err(why) {
+        presets.delays.push(begun)
+        fail why.clone()
+    }
+    if job.order is .Some(sent) {
+        let order = sent.clone()
+        order.ends = .Some(begun)
+        job.order = .Some(move order)
+        presets.delays.push(VmixDelayMark { ending: true, ..begun })
+    }
+}
+
+/// The answer to the order that ends a recording is there. A refused one goes on, so that a later stop still saves all of
+/// it, except where a newer one of the same input has begun meanwhile. Nothing ends it by itself any more.
+fn vmix_delay_ended(mut presets: VmixPresets, mark: Option<VmixDelayMark>, saved: bool) {
+    let .Some(begun) = mark else { return }
+    let gone = VmixDelayMark { ending: true, ..begun }
+    presets.delays.retain({ row => row != gone })
+    if saved || presets.delays.any({ row => row.input == begun.input && !row.ending }) { return }
+    presets.delays.push(begun)
 }
