@@ -301,6 +301,12 @@ the transition, the fader lets go and takes hold again only when it
 passes the place where the T-bar stands. Use a fader without a motor:
 nothing is sent to it, and many motor faders then return by themselves.
 
+The last 1/127 of the way counts as the end, on both sides, because many
+faders never send their very last value. After connecting, a fader whose
+first position is within 3/127 of an end counts as having rested there.
+One that is first heard farther in does nothing until it has been at an
+end or passes a T-bar that is held.
+
 The daemon sends lamp changes immediately. Local `osc` destinations may
 choose a `refresh_ms` between 500 and 5000. Use 500 here. The default
 5000 is too long for lamps. Silence for 1500 ms clears that line on

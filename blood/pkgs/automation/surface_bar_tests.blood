@@ -321,3 +321,19 @@ test "surface t-bar: it is bound, listed and taken out like any fader" {
     assert (try d.device("desk", "Desk", "audio")).is_err() && d.devices()[0].role == "operator"
     assert d.unbind("desk", .Fader, "cc.1.7")? && d.rows().is_empty()
 }
+
+test "surface t-bar: the last step of the way counts as the end, and the step before does not" {
+    let r = sb_rig(SB_FILE)?
+    assert sb_to(mut r, 0).is_empty() && sb_to(mut r, 1).is_empty()
+    assert sb_to(mut r, 125) == "start fade, move 9920" && sb_to(mut r, 126) == "commit" && r.takes == 1
+    // Sprung back a step from the stop it still rests there.
+    assert sb_to(mut r, 127).is_empty() && sb_to(mut r, 126).is_empty()
+    assert sb_to(mut r, 2) == "start fade, move 9920" && sb_to(mut r, 1) == "commit" && r.takes == 2
+}
+
+test "surface t-bar: a first position close to an end comes from there, and one farther in does not" {
+    for row in [(3u8, "start fade, move 160"), (4, ""), (124, "start fade, move 160"), (123, "")] {
+        let r = sb_rig(SB_FILE)?
+        std.r#test.assert_eq("first at ${row.0}", sb_to(mut r, row.0), row.1)
+    }
+}
