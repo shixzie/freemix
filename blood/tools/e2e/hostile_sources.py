@@ -322,7 +322,8 @@ def one_track(sound):
 
 state, d, kept, log = copied("direct-ts", 40, some, source=one_track("aac"))
 r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", WORK + "/direct-ts.mp4"], capture_output=True, text=True)
-heard = int((r.stdout.split() or ["0"])[0])
+# ffprobe says N/A of a track without a packet.
+heard = sum(int(n) for n in r.stdout.split() if n.isdigit())
 # 50 pictures are two seconds, which are 93 packets of sound.
 check("a camera that sends MPEG-TS with AAC is recorded directly, in one file with its sound", kept >= 50 and heard >= 60, (state, d, kept, heard, log[-400:]))
 state, d, kept, log = copied("direct-mp2", 40, lambda d: d.get("state") == "failed", source=one_track("mp2"))
