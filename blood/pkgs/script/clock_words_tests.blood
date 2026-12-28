@@ -15,7 +15,6 @@ test "script clock: preset is no operation of a script, and the refusal lists th
         assert wm_run(script).pause is .Failed { kind: .Runtime, message } && message.contains("use start, pause, reset, set or adjust")
         assert ScriptHostControl.actions().is_empty()
         // The same call with "adjust" keeps its number.
-        code[7] = 6
         let .Ok(moves) = load_wasm_script(wm_module([wm_verb(.Clock)], code, "showadjust")) else { assert false; return }
         assert wm_run(moves).pause == .Done
         assert ScriptHostControl.actions() == [.Clock { name: "show", operation: .Adjust(7) }]
