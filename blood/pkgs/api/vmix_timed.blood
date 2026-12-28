@@ -330,14 +330,15 @@ priv fn vmix_stop_delay(mut job: VmixJob, mut presets: VmixPresets, input: freem
     let mark: Option<VmixDelayMark> = .None
     for row in presets.delays { if row.input == input && !row.ending { mark = .Some(row) } }
     let .Some(begun) = mark else { return }
-    // It ends here, unless the desk refuses the clip.
+    // It ends here, unless the desk refuses the clip. If nobody knows whether the clip was taken, it ends too: a later
+    // stop would save the same pictures again.
     presets.delays.retain({ row => row.input != input || row.ending })
     presets.timed.retain({ row => row.task != .StopDelay { input } })
     let (run, lane) = vmix_delay_lane(mut job, input)?
     if run != begun.run || lane.generation != begun.generation { fail vmix_unavailable("the input was opened anew since the recording began") }
     vmix_delay_holds(lane, begun.first)?
     if (try vmix_keep_delay(mut job, run, lane, begun.first)) is .Err(why) {
-        presets.delays.push(begun)
+        if why != vmix_lost_error() { presets.delays.push(begun) }
         fail why.clone()
     }
     if job.order is .Some(sent) {

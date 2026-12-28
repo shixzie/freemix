@@ -5729,7 +5729,9 @@ its first command took effect.
 
 A function that orders the ISO recorders or saves a live delay is answered when
 the outcome of its order is on the disk. It waits as long as other functions do:
-10 s, or 5 s for the key of a console. A recording of a live delay ends when the
+10 s, or 4 s for the key of a console. Nothing more is read from its connection
+until then, so a client that must cut while a clip is saved uses a second
+connection. A recording of a live delay ends when the
 order to save it is accepted, or when its outcome stays unknown. If the desk
 refuses the clip, the recording goes on, and a later stop saves all of it that
 the delay still holds; its `Duration` no longer ends it. While it is being saved,

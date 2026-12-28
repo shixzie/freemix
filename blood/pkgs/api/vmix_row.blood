@@ -109,8 +109,22 @@ fn VmixRow.ordered(mut row: VmixRow, mut presets: VmixPresets) -> Option<Result<
         vmix_delay_ended(mut presets, order.ends, true)
         return .Some(.Err(vmix_order_unknown()))
     }
-    vmix_delay_ended(mut presets, order.ends, result is .Accepted { .. })
+    vmix_delay_ended(mut presets, order.ends, result is .Accepted { .. } || vmix_desk_lost(result))
     .Some(try vmix_accepted(result))
+}
+
+/// Whether a desk did what was asked, or may have, but the journal could not keep what became of it. The desks say so in a
+/// refusal, by these words alone (`live_delay_unknown`, `iso_unknown` and `unknown_action` of `freemix.control`).
+fn vmix_desk_lost(result: freemix.protocol.CommandResult) -> bool {
+    match result {
+        .Accepted { .. } => false,
+        .Rejected { code, message, .. } => code == "unavailable" && (message.starts_with("live delay outcome unknown") ||
+            message.starts_with("ISO outcome unknown") || message.starts_with("replay outcome unknown")),
+    }
+}
+
+fn vmix_lost_error() -> ApiError {
+    api_error_from_authority(.OutcomeUnknown { detail: "it may have been done, but the project's journal could not keep the outcome; look at the desk before you repeat it" })
 }
 
 fn vmix_order_unknown() -> ApiError { api_error_from_authority(.OutcomeUnknown { detail: freemix.ingress.PENDING_WORDS }) }
@@ -186,6 +200,7 @@ fn VmixRow.take(mut row: VmixRow, answer: Result<freemix.protocol.CommandResult,
 
 /// Fails unless the authority did what the command asks.
 priv fn vmix_accepted(result: freemix.protocol.CommandResult) fails { ApiError } {
+    if vmix_desk_lost(result) { fail vmix_lost_error() }
     match result {
         .Accepted { outputs, .. } => for row in outputs {
             if !row.outcome.accepted() { fail vmix_unavailable("${row.output.token()} ${row.outcome.token()}") }
