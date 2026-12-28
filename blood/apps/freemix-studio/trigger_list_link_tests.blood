@@ -1,0 +1,116 @@
+namespace freemix_studio_main
+
+// What the Triggers page says of a media list with items of unknown length.
+// The session is that of `trigger_board_link_tests`; input 2 is the list.
+
+priv fn tllt_rules() -> Vec<freemix.protocol.TriggerEditRule> {
+    [tbt_rule(1), freemix.protocol.TriggerEditRule { rule: 2, event: .PlaybackRemaining { frames: 10 }, shortcut: 3 }]
+}
+
+/// What the page asked about its list since the last call.
+priv fn tllt_asked() -> Vec<freemix.protocol.ListEditRequest> needs { freemix.client.ClientTransport } {
+    let out: Vec<freemix.protocol.ListEditRequest> = []
+    while freemix.client.ClientTransport.outbound_take() is .Some(line) {
+        let parsed = try freemix.protocol.decode_client_line(line)
+        if parsed is .Ok(.ListEditRequest(request)) { out.push(request.clone()) }
+    }
+    out
+}
+
+priv fn tllt_reply(id: str, reply: freemix.protocol.ListEditReply) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    td_inject(.ListEdit(freemix.protocol.ListEditMessage { request_id: id.clone(), server: td_server(), revision: 5, reply: reply.clone() }))?
+}
+
+priv fn tllt_sheet(unknown: u32) -> freemix.protocol.ListEditReply {
+    let sheet = lbt_sheet([])
+    sheet.input = 2
+    sheet.total = 3
+    sheet.unknown = unknown
+    .Items { sheet }
+}
+
+test "trigger board: a time before the end says in how many items of a list it cannot fire" {
+    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+        let r = tblt_open(.Operator)?
+        r.now += TBL_LIST_MS
+        tblt_pass(mut r)?
+        // No rule counts back from an end, so nobody asks.
+        assert tllt_asked().is_empty()
+        r.sheet = tbt_sheet(tllt_rules(), true)
+        r.link.view = freemix.ui.TriggerDeskView.from_message(freemix.protocol.TriggerEditMessage {
+            request_id: "r", server: td_server(), revision: 5, reply: .Sheet { sheet: r.sheet.clone() } })
+        r.link.changed = true
+        tblt_pass(mut r)?
+        let asked = tllt_asked()
+        assert asked.len() == 1 && asked[0].part is .Items { input, .. } && input == 2
+        assert !tb_run_text(r.port.data, r.sheet.rows[1]).en.contains("skips")
+        // Somebody else's answer changes nothing.
+        tllt_reply("other", tllt_sheet(3))?
+        tblt_pass(mut r)?
+        assert r.port.data.endless == 0
+        tllt_reply(asked[0].request_id, tllt_sheet(2))?
+        tblt_pass(mut r)?
+        assert r.port.data.endless == 2
+        let (first, last) = (tb_run_text(r.port.data, r.sheet.rows[0]), tb_run_text(r.port.data, r.sheet.rows[1]))
+        assert !first.en.contains("skips") && last.en.ends_with("skips 2 items") && last.es.ends_with("omite 2 elementos")
+        let line = tb_arming_text(r.port.state, r.port.data)
+        assert line.en == "2 ARMED. Rule 2 cannot fire in 2 items: their length is not known." && line.es.contains("La regla 2 no puede actuar en 2 elementos")
+        assert !tb_alarm(r.sheet.rows[1])
+        // Measured in the meantime.
+        r.now += TBL_LIST_MS
+        tblt_pass(mut r)?
+        let again = tllt_asked()
+        assert again.len() == 1 && again[0].request_id != asked[0].request_id
+        tllt_reply(again[0].request_id, tllt_sheet(0))?
+        tblt_pass(mut r)?
+        assert r.port.data.endless == 0 && tb_arming_text(r.port.state, r.port.data) == tb_arm_text(r.port.state)
+        // Another input starts without a count.
+        r.link.list.unknown = 2
+        trigger_board_link_job(mut r.link, .Focus { input: 5 }, r.now)
+        assert trigger_board_link_frame(r.link).data.endless == 0
+    }
+}
+
+test "trigger board: a movie is asked about seldom, and says nothing of items" {
+    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+        let r = tblt_new(tllt_rules())
+        tblt_pass(mut r)?
+        td_hello(.Operator)?
+        let sent = tblt_serve(mut r)?
+        assert sent.orders.is_empty() && sent.live.is_empty() && !r.link.list.id.is_empty()
+        tllt_reply(r.link.list.id, .NoList { input: 2 })?
+        tblt_pass(mut r)?
+        assert r.link.list.id.is_empty() && r.port.data.endless == 0
+        for _ in 0..3 {
+            r.now += TBL_LIST_MS
+            r.link.heard_at = r.now
+            tblt_pass(mut r)?
+            assert r.port.data.online && tllt_asked().is_empty()
+        }
+        // The input may have become a list.
+        tbl_stale(mut r.link, 5)
+        assert r.link.list.next_at == 0
+    }
+}
+
+test "trigger board: what holds a rule back is said before the items it skips" {
+    let sheet = tbt_sheet(tllt_rules())
+    let data = tbt_data(.Admin, sheet)
+    data.endless = 1
+    let s = tbt_state(data)
+    assert tb_arming_text(s, data).en == "Rule 2 cannot fire in 1 item: its length is not known."
+    sheet.rows[0].issue = .Some("shortcut_forbidden")
+    data = tbt_data(.Admin, sheet)
+    data.endless = 1
+    s = tbt_state(data)
+    assert tb_arming_text(s, data) == tb_arm_text(s)
+    // A rule that is switched off skips nothing.
+    let rules = tllt_rules()
+    rules[1].enabled = false
+    let off = tbt_sheet(rules)
+    data = tbt_data(.Admin, off)
+    data.endless = 1
+    s = tbt_state(data)
+    assert tb_arming_text(s, data) == tb_arm_text(s) && !tb_run_text(data, off.rows[1]).en.contains("skips")
+}

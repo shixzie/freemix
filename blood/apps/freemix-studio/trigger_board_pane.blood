@@ -301,7 +301,7 @@ priv fn paint_trigger_board(mut p: TriggerBoardPane, s: TbState, data: TbData) n
     paint_tb_names(mut p)
     tool_line(mut p.summary, tb_header(s, data).pick(p.lang))
     paint_tb_lines(mut p, s, data)
-    tool_line(mut p.arming, tb_arm_text(s).pick(p.lang))
+    tool_line(mut p.arming, tb_arming_text(s, data).pick(p.lang))
     paint_tb_editor(mut p, s, data)
     paint_tb_buttons(mut p, s, data)
     tool_line(mut p.hint, tb_hint(s, data).pick(p.lang))

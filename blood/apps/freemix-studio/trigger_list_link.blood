@@ -1,0 +1,85 @@
+namespace freemix_studio_main
+
+// Media lists on the Triggers page (IN-006, IN-027). A rule that waits for a
+// time before the end cannot fire in an item whose length is not known, such
+// as a network stream or a file still being measured. The server counts those
+// items in its answer to the Media Lists page, so this page asks the same.
+
+/// Nothing tells when a file has been measured, so the count is read again.
+priv const TBL_LIST_MS: u64 = 3_000
+/// For an input that is no list. A change of the show asks sooner.
+priv const TBL_NO_LIST_MS: u64 = 60_000
+
+priv struct TblList {
+    input: u64 = 0
+    // The request that is out, or empty.
+    id: str = ""
+    next_at: u64 = 0
+    unknown: u32 = 0
+}
+
+/// Whether the rule counts back from an end.
+priv fn tb_before_end(row: freemix.protocol.TriggerEditRow) -> bool { row.rule.event is .PlaybackRemaining { .. } && !(row.state is .Disabled) }
+
+/// Items of the shown input in which such a rule cannot fire.
+priv fn tbl_endless(s: TbLink) -> u32 { if s.list.input == s.focus { s.list.unknown } else { 0 } }
+
+priv fn tbl_list_ask(mut s: TbLink, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.phase != .Live || !s.wanted || s.focus == 0 || !lb_reader(s.role) { return }
+    if s.list.input != s.focus { s.list = TblList { input: s.focus } }
+    if now_ms < s.list.next_at { return }
+    let counts = if s.view is .Some(view) { view.sheet.input == s.focus && (view.sheet.rows.any { row => tb_before_end(row) }) } else { false }
+    if !counts { return }
+    s.serial += 1
+    let id = "${s.nonce}-trigger-list-${s.serial}"
+    let request = freemix.protocol.ListEditRequest { request_id: id.clone(), part: .Items { input: s.focus, search: LBL_NO_ROWS } }
+    let .Some(line) = lb_wire_ask(request) else { return }
+    s.list.id = id
+    s.list.next_at = now_ms.saturating_add(TBL_LIST_MS)
+    if !tbl_write(s, line) { tbl_lost(mut s, now_ms) }
+}
+
+/// Takes the answer. Whatever nobody asked for is dropped.
+priv fn tbl_list_take(mut s: TbLink, msg: freemix.protocol.ListEditMessage, now_ms: u64) {
+    let .Some(role) = s.role else { return }
+    if s.phase != .Live || s.list.id.is_empty() || msg.request_id != s.list.id { return }
+    s.list.id = ""
+    if s.list.input != s.focus || s.server != .Some(msg.server.clone()) || !msg.safe_for(role, false) { return }
+    let unknown: u32 = 0
+    match msg.reply {
+        .Items { sheet } => {
+            if sheet.input != s.focus { return }
+            unknown = sheet.unknown
+        }
+        .NoList { .. } => { s.list.next_at = now_ms.saturating_add(TBL_NO_LIST_MS) }
+        _ => return,
+    }
+    if unknown == s.list.unknown { return }
+    s.list.unknown = unknown
+    s.changed = true
+}
+
+/// Beside a rule, which has little room. `tb_arming_text` says why.
+priv fn tb_skips_text(data: TbData, row: freemix.protocol.TriggerEditRow, text: freemix.ui.GuideText) -> freemix.ui.GuideText {
+    if data.endless == 0 || !tb_before_end(row) { return text.clone() }
+    let skips = freemix.ui.guide_count(data.endless.to_u64(), "skips {n} item", "skips {n} items", "omite {n} elemento", "omite {n} elementos")
+    tb_text("${text.en}   ·   ${skips.en}", "${text.es}   ·   ${skips.es}")
+}
+
+/// `tb_arm_text`, or which rule stays quiet in some items. A refusal and what
+/// holds a rule back come first.
+priv fn tb_arming_text(s: TbState, data: TbData) -> freemix.ui.GuideText {
+    let text = tb_arm_text(s)
+    if data.endless == 0 || !s.online || !s.live_note.en.is_empty() { return text }
+    let armed: u64 = 0
+    let rule: u64 = 0
+    for row in tb_rows(s) {
+        if row.issue.is_some() && !(row.state is .Disabled) { return text }
+        if row.state is .Armed { armed += 1 }
+        if rule == 0 && tb_before_end(row) { rule = row.rule.rule }
+    }
+    if rule == 0 { return text }
+    let why = freemix.ui.guide_count(data.endless.to_u64(), "Rule ${rule} cannot fire in {n} item: its length is not known.", "Rule ${rule} cannot fire in {n} items: their length is not known.",
+        "La regla ${rule} no puede actuar en {n} elemento: no se conoce su duración.", "La regla ${rule} no puede actuar en {n} elementos: no se conoce su duración.")
+    if armed == 0 { why } else { tb_text("${armed} ARMED. ${why.en}", "${armed} ARMADAS. ${why.es}") }
+}

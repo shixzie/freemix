@@ -68,6 +68,8 @@ priv struct TbData {
     view: Option<freemix.ui.TriggerDeskView> = .None
     /// The input that was asked for does not exist.
     gone: bool = false
+    /// Items of a media list whose length is not known.
+    endless: u32 = 0
 }
 
 @derive(Eq)
