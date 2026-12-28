@@ -1793,6 +1793,19 @@ fn apply_lifecycle_edit(
                 closed: show.inputs[index].lifecycle.closed
             })
         }
+        .SetHdr { input, unconverted } => {
+            let index = lifecycle_for_index(show, input)?
+            // Its pictures are those of its source, converted there or not.
+            if show.inputs[index].saved_kind is .Some(.Alias { .. }) {
+                return .Err(reject_invalid("input", "virtual_input", "a virtual input shows its source; set this on the source"))
+            }
+            show.inputs[index].lifecycle.hdr_unconverted = unconverted
+            events.push(EngineEvent.InputLifecycleChanged {
+                input
+                paused: show.inputs[index].lifecycle.paused
+                closed: show.inputs[index].lifecycle.closed
+            })
+        }
         .SetPaused { input, paused } => {
             let index = lifecycle_for_index(show, input)?
             let lifecycle = show.inputs[index].lifecycle

@@ -136,6 +136,7 @@ priv fn register_input(mut live: MediaState, show: freemix.engine.ShowState, row
         .NetworkStream { config } => {
             open_network(mut live, id, config, paused, canvas, required_sound(show, id))?
             live.feeds[live.feeds.len() - 1].owner = ticket.generation
+            follow_hdr(live.feeds[live.feeds.len() - 1], show)
             return false
         },
         .ScreenCapture { .. } => {
@@ -193,12 +194,14 @@ priv fn install_prepared(mut live: MediaState, show: freemix.engine.ShowState, p
             if binding.uri != asset_uri || binding.root != live.roster.root || canvas != binding.canvas ||
                 show.media_list_index(id).is_some() || show.media_index(id).is_some() { fail input_error(id, "movie changed") }
             let media = install_movie(mut live, show, id, binding, info, settings, paused, required_sound(show, id))?
+            follow_hdr(live.feeds[live.feeds.len() - 1], show)
             .Some(.Movie { ticket, media: move media })
         },
         .List(clips) => {
             let .Some(k) = show.media_list_index(id) else { fail input_error(id, "expected list") }
             let known = clips.clone()
             install_list(mut live, show.media_lists[k], move clips, paused, canvas, required_sound(show, id))?
+            follow_hdr(live.feeds[live.feeds.len() - 1], show)
             adopt_list_clips(mut live.list_clips, ticket, show.media_lists[k].list, known)
             .Some(.List { ticket })
         },

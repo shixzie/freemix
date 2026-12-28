@@ -22,7 +22,7 @@ priv fn input_check_view() -> freemix.studio_admin.OutputView {
 priv fn input_press(mut b: Board, view: freemix.studio_admin.OutputView, tag: i64, now: u64) -> Vec<freemix.studio_admin.OutputAction> needs { OutputKit, StudioWords } {
     paint_board(mut b, view, now)
     let button = match tag {
-        IN_FREEZE => b.roster.freeze, IN_DELAY => b.roster.set_delay, IN_VIRTUAL => b.roster.alias.make,
+        IN_FREEZE => b.roster.freeze, IN_DELAY => b.roster.set_delay, IN_HDR => b.roster.hdr, IN_VIRTUAL => b.roster.alias.make,
         IN_LOCK_INPUT => b.roster.lock_input, IN_LOCK_PROJECT => b.roster.lock_project,
         IN_LOOK_SAVE => b.roster.alias.save, IN_LOOK_CLEAR => b.roster.alias.reset,
         _ => b.roster.buttons[(tag - IN_FIRST).to_u64()],

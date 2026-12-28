@@ -127,6 +127,8 @@ pub struct SourceSpec {
     pub mute_at_speed: bool = true
     /// Absolute container stream index from ffprobe, not the audio ordinal.
     pub audio_stream: Option<u32> = .None
+    /// Show PQ and HLG as they are where they would be converted. `Sources.set_hdr` changes it.
+    pub hdr_unconverted: bool = false
     pub rtsp_transport: RtspTransport = .Auto
     /// The login of a URL.
     pub access: Option<Access> = .None
@@ -278,6 +280,9 @@ pub service Sources {
     /// Changes speed at the reader position, invalidating prefetched media.
     fn set_speed(id: u64, basis_points: u32, mute: bool) fails { SourceError }
     fn set_repeat(id: u64, repeat: bool) fails { SourceError }
+    /// Whether HDR is shown as it is. If that changes the picture, a clip goes on from its place with a new decoder and a
+    /// URL is opened again. Without a change it does nothing, so it may be called for every tick.
+    fn set_hdr(_id: u64, _unconverted: bool) {}
     /// Reopens a clip at its last position or a URL at once, with fresh retries. An ended playlist
     /// starts over, or repeats its clip without `auto_next`. A growing file is measured afresh.
     fn restart(id: u64) fails { SourceError }

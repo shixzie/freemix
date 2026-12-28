@@ -144,6 +144,7 @@ priv fn hdr_note(es: bool, reason: Option<str>) -> str {
         "filter_missing" => tr(es, "the server's FFmpeg lacks a filter for it", "al FFmpeg del servidor le falta un filtro para ello"),
         "table_failed" => tr(es, "the server could not write the table for it", "el servidor no pudo escribir la tabla para ello"),
         "coding_unsupported" => tr(es, "its color coding is not supported", "su codificación de color no es compatible"),
+        "switched_off" => tr(es, "conversion is switched off for this input", "la conversión está desactivada para esta entrada"),
         _ => return flat.clone(),
     }
     "${flat}: ${more}"

@@ -91,6 +91,7 @@ priv fn catalogue_plan(operation: freemix.protocol.InputCommand) -> Result<Contr
         .Reorder { inputs } => .ReorderInputs { inputs: wire_inputs(inputs)? },
         .Pause { input, paused } => .SetInputLifecycle { edit: .SetPaused { input: wire_input(input)?, paused } },
         .Close { input, closed } => .SetInputLifecycle { edit: .SetClosed { input: wire_input(input)?, closed } },
+        .Hdr { input, unconverted } => .SetInputLifecycle { edit: .SetHdr { input: wire_input(input)?, unconverted } },
         .Freeze { input, frozen } => .FreezeInput { input: wire_input(input)?, frozen },
         .Color { input, color } => .SetInputLifecycle { edit: .SetColor {
             input: wire_input(input)?, color: if color is .Some(c) { freemix.model.InputColorLabel.from_token(c.token()) } else { .None },
@@ -136,6 +137,7 @@ priv fn public_input(show: freemix.engine.ShowState, input: freemix.engine.ShowI
             category: snapshot_category_name(show, input.lifecycle.category),
             color_label: snapshot_color_label(input.lifecycle),
             paused: input.lifecycle.paused, closed: input.lifecycle.closed, offline: .None,
+            hdr_unconverted: if input.lifecycle.hdr_unconverted { .Some(true) } else { .None },
         },
         look: public_look(input), shows: public_source(show, input),
     }

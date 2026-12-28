@@ -603,6 +603,8 @@ pub struct InputLifecycleStatus {
     /// `hdr_mapped` or `hdr_unmapped`, and why it is the second. See `InputHdr`.
     @std.Json(omit_empty: true) pub hdr: Option<str> = .None,
     @std.Json(omit_empty: true) pub hdr_reason: Option<str> = .None,
+    /// True or absent: the operator wants PQ and HLG of this input shown as they are.
+    @std.Json(omit_empty: true) pub hdr_unconverted: Option<bool> = .None,
 }
 
 @derive(Eq, Show, std.Json)

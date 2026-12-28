@@ -1,0 +1,40 @@
+namespace freemixd_main
+
+priv service HdrOrders { fn orders() -> Vec<(u64, bool)> }
+
+/// Writes down what the readers are told.
+priv layer HdrEar: freemix.live_source.Sources, HdrOrders needs { freemix.live_source.Sources } {
+    let heard: std.sync.Mutex<Vec<(u64, bool)>> = std.sync.Mutex.new([])
+    fn orders() -> Vec<(u64, bool)> { heard.with { mut all => std.mem.take(mut all) } }
+    fn set_hdr(id: u64, unconverted: bool) { heard.with { mut all => all.push((id, unconverted)) } }
+    ..
+}
+
+test "hdr switch: every reader of an input is told its choice, the ones that wait for a turn too" {
+    let p = test_list_project()?
+    let show = freemix.engine.from_project(p)?
+    let ticket = input_ticket(show.inputs[0])
+    let slot = show.media_lists[0].clone()
+    let list = ListReader { canvas: native_canvas(p)?, clips: [], active: slot.list.active, cycle: slot.list.cycle, position: 0, next: .None, spare: .Some(12) }
+    let waiting = MovieAheadState { reader: .Some(MovieReader { handle: 13, frame: 0, settings: freemix.model.MediaPlaybackSettings {} }) }
+    let feed = Feed { id: ticket.input, owner: ticket.generation, list: .Some(list), handle: 11, ahead: waiting,
+        status: FeedStatus { input: ticket.input.value, kind: "list" }, video: true, paused: false }
+    provide { CountedReader } { provide { HdrEar } {
+        for unconverted in [true, false] {
+            show.inputs[0].lifecycle.hdr_unconverted = unconverted
+            follow_hdr(feed, show)
+            assert HdrOrders.orders() == [(11u64, unconverted), (12u64, unconverted), (13u64, unconverted)]
+        }
+        // Neither a closed feed, nor one that is only heard, nor one whose input is gone.
+        feed.video = false
+        follow_hdr(feed, show)
+        feed.video = true
+        feed.closed = true
+        follow_hdr(feed, show)
+        feed.closed = false
+        feed.id = freemix.types.InputId { value: 999 }
+        follow_hdr(feed, show)
+        assert HdrOrders.orders().is_empty()
+    } }
+    assert wire_hdr_view(.Some(.SwitchedOff)) == .Some(.SwitchedOff)
+}

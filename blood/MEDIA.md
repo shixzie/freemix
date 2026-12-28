@@ -151,14 +151,31 @@ These figures are for FFmpeg alone; a running show needs processor time as
 well. So this computer does not keep up with a single converted 1080p clip, not
 even at 25 pictures a second, and it does not play this UHD clip at 25 without
 conversion either. Try your own clips on your own computer before a show, and
-convert a clip that is too slow to SDR beforehand. The conversion works at the
-size of the show, so a clip that is enlarged costs as much as one of the show's
-size.
+convert a clip that is too slow to SDR beforehand, or show it unconverted (see
+below). The same rows for an x86-64 computer are still to be measured. The
+conversion works at the size of the show, so a clip that is enlarged costs as
+much as one of the show's size.
 
 A PQ or HLG clip that played smoothly before, with flat colors, may now
-stutter, because it is converted. The sound drops out with the picture. There
-is no switch yet to show it as before. A network stream cannot wait: if it is
-converted too slowly, it falls behind and may lose pictures or its connection.
+stutter, because it is converted. The sound drops out with the picture. A
+network stream cannot wait: if it is converted too slowly, it falls behind and
+may lose pictures or its connection.
+
+You can switch the conversion off for one input. HDR then looks flat and pale,
+as it did before FreeMix converted it, and costs no more than SDR of the same
+size and coding:
+
+- `freemix-cli remote ... input hdr ID unconverted`, and `convert` to undo it.
+- In Studio, on the Inputs page, `Don't convert HDR`. The button is there for an
+  input that is HDR, and for one whose conversion is switched off.
+- For an agent, `inputs.setHdr`.
+
+The choice is saved with the project, and undo takes it back. You can make it
+at any time, also before the input shows anything. If the input is HDR and
+running, a clip goes on from its place with a new decoder, a network stream is
+opened again. Until then the last picture stays and there is no sound, so do it
+before the input is on air. A virtual input shows what its source shows; set it
+there. In a linear show it changes nothing.
 
 The table is made once in each run of the daemon for each kind of HDR (PQ or
 HLG, and each set of primaries). That takes one to two seconds of processor
@@ -184,6 +201,7 @@ converted` beside such an input, or why it is not converted:
 | `filter_missing` | Install a full FFmpeg. It needs the filters `nullsrc`, `geq`, `movie` and `haldclut` |
 | `table_failed` | Make room in the folder for temporary files (`TMPDIR`, else `/tmp`), or have it at a place where not everybody may rename folders: a folder that all may write to needs the sticky bit, as `/tmp` has. Then reopen the input. A clip in a loop tries again by itself at its next pass |
 | `coding_unsupported` | Convert the file first. ICtCp and BT.2020 with constant luminance are not converted |
+| `switched_off` | Somebody switched the conversion off for this input: `input hdr ID convert` |
 
 These are shown as before and named nowhere: still pictures, BT.2020 without
 an HDR curve, Dolby Vision files that carry no PQ or HLG mark (profile 5), and

@@ -8,7 +8,7 @@ priv const AGENT_PTZ_SPEED: i64 = 1_000
 
 priv fn agent_operate_owns(path: str) -> bool {
     path.starts_with("shortcuts.") || path.starts_with("ptz.") || path.starts_with("pages.") ||
-        (path is "inputs.add" | "inputs.duplicate" | "inputs.remove" | "inputs.reorder" | "inputs.close" | "inputs.setColor" |
+        (path is "inputs.add" | "inputs.duplicate" | "inputs.remove" | "inputs.reorder" | "inputs.close" | "inputs.setColor" | "inputs.setHdr" |
             "inputs.setLook" | "inputs.setDelay" | "inputs.setSlides")
 }
 
@@ -43,6 +43,8 @@ priv fn agent_operate_specs(mut out: Vec<AgentSpec>) {
         .Graphics, "edit", true, [input.clone(), agent_param("closed", .Flag, "True closes it, false opens it again.")]))
     out.push(agent_spec("inputs.setColor", "Sets or clears the color label of an input in the operator's list. The picture stays.", .Graphics, "edit", true, [
         input.clone(), agent_param("color", .Choice(["red", "orange", "yellow", "green", "teal", "blue", "purple", "pink", "none"]), "Label.")]))
+    out.push(agent_spec("inputs.setHdr", "Chooses whether HDR (PQ or HLG) of an input is converted for an ordinary show, as it is by default, or shown as it is, flat and pale. Converting takes much processor time: unconverted is for a clip that stutters. A running HDR source starts again at its place. Saved and undoable. No effect on SDR and in a linear show. Refused for a virtual input: set its source.", .Graphics, "edit", true, [
+        input.clone(), agent_param("unconverted", .Flag, "True shows HDR as it is, false converts it.")]))
 
     out.push(agent_spec("inputs.setLook", "Sets crop, place, mask, opacity and effects of a virtual input, also on air. inputs.get shows its look. What is not named stays. Refused for other inputs: add a virtual one of them first.", .Graphics, "edit", true, [
         input.clone(), agent_param("settings", .Array { limit: 6 }, "Texts such as crop=0,0,960,540. ${freemix.routing.INPUT_LOOK_USAGE}")]))
@@ -160,6 +162,7 @@ priv fn agent_operate_input(path: str, args: std.json.Value) -> freemix.protocol
             let word = agent_text(args, "color")?
             .Color { input: agent_switch_input(args)?, color: freemix.routing.input_color(if word == "none" { "-" } else { word }) catch { _ => fail agent_bad("color") } }
         }
+        "inputs.setHdr" => .Hdr { input: agent_switch_input(args)?, unconverted: agent_bool(args, "unconverted")? },
         "inputs.setLook" => .Look { input: agent_switch_input(args)?,
             look: freemix.routing.input_look(agent_setting_words(args)?.view_of()) catch { _ => fail agent_bad("settings") } },
         "inputs.setDelay" => .Delay { input: agent_switch_input(args)?, frames: agent_int(args, "frames")?.to_u32() },

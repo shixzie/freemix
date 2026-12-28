@@ -1,0 +1,24 @@
+namespace freemix_studio_main
+
+test "hdr switch: the button is there for HDR and for a choice already made, and asks for the other one" {
+    let view = input_check_view()
+    let form = t_form(4, view)
+    assert !offers_hdr(.Some(view.catalogue[3].clone())) && !offers_hdr(.None)
+    for hdr in [freemix.protocol.InputHdr.Mapped, .FilterMissing] {
+        view.catalogue[3].lifecycle.set_hdr(.Some(hdr))
+        assert offers_hdr(.Some(view.catalogue[3].clone()))
+        assert plan_input(view, form, IN_HDR) == .Ok(.Hdr { input: input_wire(4), unconverted: true })
+    }
+    view.catalogue[3].lifecycle.set_hdr(.Some(.SwitchedOff))
+    view.catalogue[3].lifecycle.hdr_unconverted = .Some(true)
+    assert input_state_text(view, view.catalogue[3]).contains("HDR not converted: switched off for this input")
+    assert plan_input(view, form, IN_HDR) == .Ok(.Hdr { input: input_wire(4), unconverted: false })
+    // Also while there are no pictures, or it could not be taken back.
+    view.catalogue[3].lifecycle.set_hdr(.None)
+    assert offers_hdr(.Some(view.catalogue[3].clone()))
+    let shut = view.clone()
+    shut.edit_refusal = .Some("viewer")
+    assert plan_input(shut, form, IN_HDR).is_err()
+    view.catalogue[3].shows = .Some(input_wire(1))
+    assert !offers_hdr(.Some(view.catalogue[3].clone())) && t_why(view, form, IN_HDR).contains("virtual input")
+}

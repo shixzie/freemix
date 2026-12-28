@@ -1,0 +1,47 @@
+namespace freemix.live_source
+
+// The operator's choice to see HDR as it is. It counts from the next run of a source on. A run that converts now, or
+// one that does not and should, is ended for it.
+
+/// Whether the choice, already in the spec, changes the pictures that come. Where it does not, only the reason that is
+/// told may be another one.
+priv fn turns_hdr(mut s: Source) -> bool {
+    if s.spec.hdr_unconverted {
+        // Nobody needs the table any more. The run that waits for it finds the choice by itself.
+        s.hdr_wish = .None
+        s.hdr_answer = .None
+        if s.hdr == .Some(.Mapped) { return true }
+        if s.hdr == .Some(.FilterMissing) || s.hdr == .Some(.TableFailed) { s.hdr = .Some(.SwitchedOff) }
+        return false
+    }
+    if s.hdr != .Some(.SwitchedOff) { return false }
+    if !s.hdr_off { return true }
+    s.hdr = .Some(.FilterMissing)
+    false
+}
+
+priv fn switch_hdr(mut t: Table, id: u64, unconverted: bool) needs { freemix.process.Processes, std.sys.Fs, FileBirths } {
+    let i: u64 = 0
+    while i < t.sources.len() && t.sources[i].id != id { i += 1 }
+    if i == t.sources.len() || t.sources[i].spec.hdr_unconverted == unconverted { return }
+    t.sources[i].spec.hdr_unconverted = unconverted
+    if !turns_hdr(mut t.sources[i]) {
+        // The second connection of this source, if it has one, takes over with its own spec.
+        for s in mut t.sources { if s.relief is .For { id: of, .. } && of == id { s.spec.hdr_unconverted = unconverted } }
+        return
+    }
+    if is_live(t.sources[i]) {
+        // A lost stream learns of it when it is opened again, and no sooner for this.
+        if t.sources[i].stage == .Stopped || waits_after_fault(t.sources[i]).is_some() { return }
+        drop_relief(mut t, id)
+        let tries = t.sources[i].attempts
+        move_to(mut t.sources[i], mut t.dead, 0, 0)
+        t.sources[i].attempts = tries
+        return
+    }
+    // What has played out stays on screen as it is.
+    if t.sources[i].stage == .Stopped && held(t.sources[i]) == 0 && t.sources[i].frames.len() == 0 { return }
+    let at = position(t.sources[i])
+    // A clip that cannot be opened again, such as a replaced file, plays on, and its state goes on telling the truth.
+    let _ = try seek_source(mut t.sources[i], mut t.dead, at.clip, at.base_ms)
+}

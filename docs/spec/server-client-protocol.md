@@ -5659,12 +5659,18 @@ implementation). Each part adds its sentence here when it lands.
 - An input that brings PQ or HLG pictures into a show that works in 8 bits
   carries `hdr` in its `lifecycle`: `hdr_mapped` (converted for the show) or
   `hdr_unmapped` (shown without conversion). Beside the second stands
-  `hdr_reason`: `filter_missing`, `table_failed` or `coding_unsupported`.
-  `InputAvailability.hdr` lists these inputs, each once, as `{ input, hdr }`
-  with `Mapped`, `FilterMissing`, `TableFailed` or `CodingUnsupported`. An input
-  that is closed, offline or not HDR has none of this, and neither has any
-  input of a linear show. No other words are taken, and no command carries
-  them.
+  `hdr_reason`: `filter_missing`, `table_failed`, `coding_unsupported` or
+  `switched_off`. `InputAvailability.hdr` lists these inputs, each once, as
+  `{ input, hdr }` with `Mapped`, `FilterMissing`, `TableFailed`,
+  `CodingUnsupported` or `SwitchedOff`. An input that is closed, offline or not
+  HDR has none of this, and neither has any input of a linear show. No other
+  words are taken, and no command carries them.
+- The input command `Hdr { input, unconverted }` (`input_hdr_set`) says whether
+  PQ and HLG of an input are shown without conversion in a show that works in
+  8 bits. While that is so, the input's `lifecycle` has `hdr_unconverted: true`,
+  also for an input that is closed or not HDR; otherwise the field is absent,
+  and `false` is refused. It is an edit like the color label, saved and
+  undoable, and a virtual input refuses it with the field code `virtual_input`.
 - An operator says how an opaque web page is drawn (IN-013): the browser order
   `display` takes `auto`, `own` or `capture`, and the page's row tells with
   `display`, `display_reason` and `display_pin` how its pictures come now, why,

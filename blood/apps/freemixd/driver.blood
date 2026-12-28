@@ -645,6 +645,8 @@ priv fn read_sources(mut live: MediaState, show: freemix.engine.ShowState, proje
         // After the read: a take on this frame uses the reader that waits for it.
         prepare_movie(mut feed, show, ahead)
     }
+    // Before anything more is decoded, and also for the readers that were opened just now.
+    for feed in live.feeds { follow_hdr(feed, show) }
 }
 
 priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64)

@@ -241,6 +241,12 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
                 }),
                 .None => .None,
             },
+            .SetHdr { input, .. } => match show.input_by_id(input) {
+                .Some(existing) => .Some(EngineCommand.SetInputLifecycle {
+                    edit: .SetHdr { input, unconverted: existing.lifecycle.hdr_unconverted },
+                }),
+                .None => .None,
+            },
             .SetPaused { input, .. } => match show.input_by_id(input) {
                 .Some(existing) => .Some(EngineCommand.SetInputLifecycle {
                     edit: .SetPaused { input, paused: existing.lifecycle.paused },

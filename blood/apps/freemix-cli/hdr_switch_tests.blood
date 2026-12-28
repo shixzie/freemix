@@ -1,0 +1,20 @@
+namespace freemix_cli_main
+
+test "hdr switch: an agent sets and reads it, and the list says why HDR looks pale" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        assert !agent_bool(agt_ok(agt_call("inputs.get", r#"{"input":"4"}"#)?)?, "hdrUnconverted")?
+        let _ = agt_ok(aot_call("inputs.setHdr", r#","input":"4","unconverted":true"#, 5, "edit")?)?
+        assert agent_bool(agt_ok(agt_call("inputs.get", r#"{"input":"4"}"#)?)?, "hdrUnconverted")?
+        let _ = agt_ok(aot_call("inputs.setHdr", r#","input":"4","unconverted":false"#, 6, "edit")?)?
+        assert !agent_bool(agt_ok(agt_call("inputs.get", r#"{"input":"4"}"#)?)?, "hdrUnconverted")?
+    }
+    for bad in [r#"{"input":"4"}"#, r#"{"input":"4","unconverted":"yes"}"#, r#"{"input":"0","unconverted":true}"#] { assert !aot_refusal("inputs.setHdr", bad).is_empty() }
+    let row = freemix.protocol.InputStatus { input: freemix.protocol.WireInputId { value: 7 }, name: "Film", lifecycle: freemix.protocol.InputLifecycleStatus {
+        category: "", color_label: "none", paused: false, closed: false, offline: .None, hdr_unconverted: .Some(true) } }
+    // The sentence is for HDR pictures. The choice alone changes nothing on screen.
+    assert hdr_sentences([row.clone()]).is_empty()
+    row.lifecycle.set_hdr(.Some(.SwitchedOff))
+    let said = hdr_sentences([row])
+    assert said == "Input 7 is HDR and is shown without conversion, so it looks flat and pale: conversion is switched off for this input.\n"
+    assert cli_translate(said, "es").contains("la conversión está desactivada para esta entrada")
+}

@@ -1,0 +1,18 @@
+namespace freemix.routing
+
+test "hdr switch: the console says convert or unconverted for one input, and the list shows the choice" {
+    let input = freemix.protocol.WireInputId { value: 4294967301 }
+    assert parse(["input", "hdr", "4294967301", "unconverted"])? == .Inputs(.Hdr { input, unconverted: true })
+    assert parse(["input", "hdr", "4294967301", "convert"])? == .Inputs(.Hdr { input, unconverted: false })
+    for bad in ["hdr", "hdr 4", "hdr 0 convert", "hdr 4 on", "hdr 4 convert now", "hdr x unconverted"] {
+        assert (try parse(std.text.split_whitespace("input ${bad}"))).is_err()
+    }
+    assert INPUT_USAGE.contains("hdr ID convert|unconverted")
+    let row = freemix.protocol.InputStatus { input, name: "Film", lifecycle: freemix.protocol.InputLifecycleStatus {
+        category: "", color_label: "none", paused: false, closed: false, offline: .None } }
+    assert !catalogue_text([row.clone()], []).contains("hdr")
+    row.lifecycle.hdr_unconverted = .Some(true)
+    assert catalogue_text([row.clone()], []).ends_with(" hdr_unconverted=true\n")
+    row.lifecycle.set_hdr(.Some(.SwitchedOff))
+    assert catalogue_text([row], []).ends_with(" hdr_unconverted=true hdr=hdr_unmapped hdr_reason=switched_off\n")
+}

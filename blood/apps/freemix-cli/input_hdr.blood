@@ -10,6 +10,7 @@ priv fn hdr_sentences(inputs: [freemix.protocol.InputStatus]) -> str {
             .Mapped => "Input ${id} is HDR; it is converted for this show.\n",
             .FilterMissing => "Input ${id} is HDR and is shown without conversion, so it looks flat and pale: the server's FFmpeg lacks a filter for it.\n",
             .TableFailed => "Input ${id} is HDR and is shown without conversion, so it looks flat and pale: the server could not write the table for it.\n",
+            .SwitchedOff => "Input ${id} is HDR and is shown without conversion, so it looks flat and pale: conversion is switched off for this input.\n",
             .CodingUnsupported => "Input ${id} is HDR and is shown without conversion, so it looks flat and pale: its color coding is not supported.\n",
         })
     }
