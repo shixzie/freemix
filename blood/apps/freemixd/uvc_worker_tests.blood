@@ -163,10 +163,11 @@ test "UVC PTZ: Preview waits off air, cancels when live and never transfers acro
         cue.on_air = false
         freemix.ptz.PtzDesk.bind([row], .Some(999), .Some(cue), 434)
         assert uv_test_tick(mut run, device, 543)? && UvcLab.writes().len() == 1
+        // It has shown that it rests, so there is nothing to stop: the grant ends without a touch.
+        let touches = UvcLab.counts()
         row.generation += 1
         freemix.ptz.PtzDesk.bind([row], .None, .None, 550)
-        assert !uv_test_tick(mut run, device, 551)? && uv_test_tick(mut run, device, 751)?
-        let touches = UvcLab.counts()
+        assert uv_test_tick(mut run, device, 551)? && uv_test_tick(mut run, device, 751)?
         assert ph_look(core, 752) is .Some(gone) && gone.state == .Replaced && gone.position.is_none()
         assert uv_test_tick(mut run, device, 900)? && UvcLab.counts() == touches
         assert ptz_control_show(core, ph_caller(.Operator), ph_drive(c.target(5), 1), 901) is .Rejected { .. }
@@ -227,4 +228,36 @@ test "UVC PTZ: a pan-only camera declines lens orders, unplug and watchdog loss 
             freemix.ptz.PtzDesk.close(704)
         } }
     }
+}
+
+test "UVC PTZ: a rebind during a Preview move calls the step back, and the next source never moves the camera" {
+    let core = ph_core()
+    let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+    provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+        let run = UvcRun {}
+        let device = uv_ready(mut run, core, input)?
+        defer freemix.devices.V4l2Door.close(device.fd)
+        let .Some(c) = ph_look(core, 200) else { assert false; return }
+        let row = freemix.ptz.PtzInput { input, generation: c.generation }
+        let cue = freemix.ptz.CameraCue { input: 999, camera: input, on_air: false, place: freemix.ptz.CameraStand { pan: 3, tilt: 0 } }
+        // The motor has not started when the source is replaced.
+        UvcLab.fault(.Stuck)
+        freemix.ptz.PtzDesk.bind([row], .Some(999), .Some(cue), 210)
+        assert !uv_test_tick(mut run, device, 220)?
+        assert UvcLab.writes() == [(0x009a0908u32, 3600i32)].to_vec()
+        row.generation += 1
+        freemix.ptz.PtzDesk.bind([row], .Some(999), .Some(cue), 240)
+        assert !uv_test_tick(mut run, device, 241)?
+        assert UvcLab.writes() == [(0x009a0908u32, 3600i32), (0x009a0908, 0)].to_vec()
+        // The stop is watched until a slow motor has carried it out.
+        assert !uv_test_tick(mut run, device, 300)? && !uv_test_tick(mut run, device, 500)? && uv_test_tick(mut run, device, 640)?
+        let touches = UvcLab.counts()
+        assert ph_look(core, 641) is .Some(gone) && gone.state == .Replaced && gone.position.is_none()
+        // The same place comes to Preview again, now for the new source.
+        freemix.ptz.PtzDesk.bind([row], .None, .None, 700)
+        freemix.ptz.PtzDesk.bind([row], .Some(999), .Some(cue), 710)
+        assert uv_test_tick(mut run, device, 720)? && uv_test_tick(mut run, device, 900)?
+        assert UvcLab.counts() == touches && UvcLab.writes().len() == 2
+        freemix.ptz.PtzDesk.close(901)
+    } }
 }
