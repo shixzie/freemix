@@ -5,9 +5,15 @@ namespace freemixd_main
 //   MediaLinks --all that came--> TalkPath.voice --one tick--> begin_talkback
 //
 // A guest's sound comes unevenly and in the time of the guest's own clock. So
-// 120 ms of it wait here, and the queue's drift loop reads them a little faster
-// or slower and keeps them at that. They must wait in one place: a buffer before
-// this one that gives out exact ticks hides the drift until it is empty or full.
+// 120 ms of it wait here beside the tick that is being played, and the queue's
+// drift loop reads them a little faster or slower and keeps them at that. They
+// must wait in one place: a buffer before this one that gives out exact ticks
+// hides the drift until it is empty or full.
+//
+// So a stall of the network of 90 ms is hardly ever heard. One of 150 ms or more
+// breaks the voice more often than the older buffer did, which the clocks could
+// push to 300 ms, but for a shorter time. 200 ms would win both, and every guest
+// would answer that much later all the time.
 //
 // What waits here has left `MediaLinks`, which drops its own when a permission
 // ends. It goes in the same tick in every case: `adopt_talk_path` and
@@ -29,7 +35,11 @@ priv fn guest_voice_queue(base: freemix.audio.SourceSyncConfig, hold: u64) -> fr
     move voice
 }
 
-/// Sound that comes in larger pieces needs more. What waits stays.
+/// What a link asks for has to be there after a tick took its part, or a show
+/// at 24 would have 42 ms less left for a network that stalls than it seems.
+priv fn guest_voice_hold(t: Talkback, link: u64) -> u64 { if link == 0 { 0 } else { link + talk_tick_frames(t.config) } }
+
+/// Sound that comes in larger pieces, or a slower show, needs more. What waits stays.
 priv fn hold_guest_voice(mut path: TalkPath, hold: u64) {
     if hold == 0 || hold == path.hold { return }
     if (try path.voice.hold_fill(hold, freemix.guest.media_voice_most(hold))).is_ok() { path.hold = hold }

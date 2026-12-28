@@ -111,6 +111,15 @@ mixed, said while the guest still agreed, is not taken back:
 
 Emptying the first two would take everybody off the air.
 
+A guest's voice waits 120 ms beyond the tick being played, so that an uneven
+network is not heard. By a model, not yet by a measurement, a stall of 90 ms
+breaks the voice in at most 1 of 100 cases, one of 120 ms in 11 to 36, one of
+150 ms in 62 to 95, and one of 200 ms always. From 150 ms on that is more often
+than with the earlier buffer, whose length wandered up to 300 ms (65 to 74 and
+80 to 89 of 100), but the silence is shorter: about 30 instead of 58 to 82 ms,
+and 80 instead of 100 to 135 ms. A longer wait would delay every guest's every
+answer.
+
 Browser inputs run in isolated profiles/processes. Their network policy can
 block loopback, RFC1918, metadata-service, and file access. Downloads, popups,
 camera/microphone, clipboard, and arbitrary protocol handlers are denied unless

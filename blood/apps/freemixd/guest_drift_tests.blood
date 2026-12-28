@@ -80,8 +80,8 @@ priv fn gd_holds(mut rig: TalkRig, ppm: i64, seconds: u64)
     let queue = rig.t.paths[0].voice.telemetry()
     assert link.gaps == 0 && link.dropped == 0 && queue.underruns == 0 && queue.overruns == 0
     assert rig.t.paths[0].short == 0 && f.low > 0
-    // 200 ms: the most that is held never comes near the cut at 300.
-    assert f.high < 9_600
+    // 250 ms: the most that is held never comes near the cut above 300.
+    assert f.high < 12_000
 }
 
 test "guest drift: a guest whose clock is slow is never broken off, at 60" {
@@ -130,14 +130,15 @@ test "guest drift: sound in larger pieces is held longer, without a break, and l
         let rig = tb_rig()?
         let f = gd_guest(mut rig, 0)?
         let _ = gd_ticks(mut rig, mut f, 50)?
-        assert rig.t.paths[0].hold == freemix.guest.MEDIA_VOICE_START
+        // 120 ms and a tick.
+        assert rig.t.paths[0].hold == freemix.guest.MEDIA_VOICE_START + 960
         // One piece of 160 ms, as after a stall of the network.
         f.seq += 1
         let _ = freemix.guest.MediaLinks.sound(f.key, f.seq, Vec.filled(7_680, 0.5f32))?
         assert gd_ticks(mut rig, mut f, 1)? == 0
-        assert rig.t.paths[0].hold == 11_520 && rig.t.paths[0].voice.config.target_fill_frames == 11_520
-        assert rig.t.paths[0].voice.config.max_fill_frames == 23_040 && rig.t.paths[0].voice.fill_frames() > 7_680
+        assert rig.t.paths[0].hold == 12_480 && rig.t.paths[0].voice.config.target_fill_frames == 12_480
+        assert rig.t.paths[0].voice.config.max_fill_frames == 24_960 && rig.t.paths[0].voice.fill_frames() > 7_680
         assert gd_ticks(mut rig, mut f, 100)? == 0
-        assert rig.t.paths[0].hold == freemix.guest.MEDIA_VOICE_START && rig.t.paths[0].short == 0
+        assert rig.t.paths[0].hold == freemix.guest.MEDIA_VOICE_START + 960 && rig.t.paths[0].short == 0
     } } }
 }

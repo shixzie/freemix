@@ -1,8 +1,8 @@
 #!/bin/sh
 # Two guests over HTTPS whose sound is 0.2 per cent slow and fast (RC-002, AU-004): neither may break off or lose a
 # part of a word in FM_SECONDS (170) seconds. Real clocks differ by 0.05 per cent at most and slip as far in 11 minutes.
-# At 60 only: with 0.2 per cent the reserve is nearly used up, and by the model a show at 24 still breaks a slow guest off
-# 4 to 5 times an hour. With 0.05 per cent the model has no break at any show rate.
+# At 60; FM_RATES="60 24" for the slowest show too. By the model nothing breaks at any show rate with 0.2 per cent, as
+# long as the network does not stall. It says nothing about stalls: one of 150 ms or more usually breaks the voice.
 # At the end one guest closes the connection while speaking and an operator removes the other one: Program's recording may
 # not have what still waited in the show then (RC-002). Without the drop it has all that was sent.
 # No browser and no sound server: the guests send the requests of the guest page, and a listener of an intercom channel

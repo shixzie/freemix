@@ -175,7 +175,7 @@ priv fn adopt_talk_path(mut t: Talkback, media: freemix.guest.LobbyMedia) -> boo
         }
         if !renewed.voice && t.paths[i].term == media.audio_term { return true }
     }
-    let hold = freemix.guest.MEDIA_VOICE_START
+    let hold = guest_voice_hold(t, freemix.guest.MEDIA_VOICE_START)
     if talk_path(t, guest, media.generation) is .Some(i) { hold = std.num.max<u64>(hold, t.paths[i].hold) }
     let .Ok(voice) = (try guest_voice_queue(t.config, hold)) else {
         t.paths.retain { p => p.guest != guest }
@@ -200,7 +200,8 @@ priv fn pull_guest_sound(mut t: Talkback, _frames: u64) needs { freemix.guest.Gu
         t.linked.push((media.guest.value, media.generation))
         if !adopt_talk_path(mut t, media) { continue }
         let heard = freemix.guest.MediaLinks.hear_voice(media.guest, media.generation)
-        if talk_path(t, media.guest.value, media.generation) is .Some(i) { hold_guest_voice(mut t.paths[i], heard.hold) }
+        let hold = guest_voice_hold(t, heard.hold)
+        if talk_path(t, media.guest.value, media.generation) is .Some(i) { hold_guest_voice(mut t.paths[i], hold) }
         let at = 0u64
         while at < heard.samples.len() {
             let end = std.num.min(at + TALK_MOST, heard.samples.len())
