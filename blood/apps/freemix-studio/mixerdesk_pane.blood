@@ -149,22 +149,46 @@ priv fn build_mixer_desk_pane(page: Ref, picks: Ref) -> MixerDeskPane needs { Ou
         MD_KEEP, 392.0, 375.0, 110.0)))
     let opener = push_button(root, picks, "", CP_OPEN, spot(500.0, 375.0, 164.0, 28.0))
     let sheets: Vec<MixerSheet> = []
-    for row in MIXER_SECTIONS { sheets.push(mixer_desk_sheet(root, picks, .Strip(1), row)) }
-    sheets.push(mixer_desk_sheet(root, picks, .Aux(1), .Level))
-    sheets.push(mixer_desk_sheet(root, picks, .Group(1), .Level))
-    sheets.push(mixer_desk_sheet(root, picks, .Master, .Level))
+    for row in mixer_desk_sheets() { sheets.push(mixer_desk_sheet(root, picks, row.0, row.1)) }
     let hint = text_line(root, 20.0, 598.0, 640.0)
     MixerDeskPane { root, summary, bank, pages, solo, lines: move lines, detail, section, sheets: move sheets, buttons: move buttons, hint,
         opener, patch: build_channel_patch_pane(board_page(page), picks) }
 }
 
-// Buses use the first field of a strip's Level sheet. Master has the ceilings
-// of the outputs after its gain, so it has a sheet of its own.
+/// The page's sheets in their order, and whose fields each has. Buses use the
+/// first field of a strip's Level sheet. Master has the ceilings of the outputs
+/// after its gain, so it has a sheet of its own.
+priv fn mixer_desk_sheets() -> Vec<(MixerTarget, MixerSection)> {
+    let out: Vec<(MixerTarget, MixerSection)> = []
+    for section in MIXER_SECTIONS { out.push((MixerTarget.Strip(1), section)) }
+    out.push((MixerTarget.Aux(1), MixerSection.Level))
+    out.push((MixerTarget.Group(1), MixerSection.Level))
+    out.push((MixerTarget.Master, MixerSection.Level))
+    out
+}
+
 priv fn mixer_desk_sheet_at(target: MixerTarget, section: MixerSection) -> u64 {
-    if target is .Aux(_) { return 3 }
-    if target is .Group(_) { return 4 }
-    if target is .Master && section == .Level { return 5 }
-    match section { .Level => 0, .Sends => 1, .Processing => 2 }
+    let strip: (MixerTarget, MixerSection) = (.Strip(1), section)
+    let want: (MixerTarget, MixerSection) = match target {
+        .Aux(_) => (.Aux(1), .Level),
+        .Group(_) => (.Group(1), .Level),
+        .Master => if section == .Level { (.Master, .Level) } else { strip },
+        .Strip(_) | .Bus(_) => strip,
+    }
+    let sheets = mixer_desk_sheets()
+    for i in 0..sheets.len() { if sheets[i] == want { return i } }
+    0
+}
+
+/// The explanation of each field of a sheet, in the order of its controls.
+priv fn mixer_sheet_guides(target: MixerTarget, section: MixerSection) -> Vec<GuideEntry> {
+    let slots = mixer_slots(target, section)
+    let out: Vec<GuideEntry> = []
+    for j in 0..slots.len() {
+        let need: GuideNeed = if mixer_slot_renames(target, section, j) { .Edit } else { .Audio }
+        out.push(guide_slot("audio.setting", need, slots[j].name, slots[j].help))
+    }
+    out
 }
 
 priv fn mixer_desk_read(p: MixerDeskPane, target: MixerTarget, section: MixerSection, count: u64) -> Vec<str> needs { OutputKit } {

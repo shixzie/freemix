@@ -17,3 +17,27 @@ test "mixer page: Master's sheet has a text field for every ceiling, the two sou
     assert steps[0].command == .Ceiling { target: freemix.protocol.OutputCeilingTarget { kind: .Headphones }, change: .Limit { millidb: -3_000 } }
     assert steps[1].command == .Ceiling { target: freemix.protocol.OutputCeilingTarget { kind: .Patch }, change: .Off }
 }
+
+test "mixer page: every field of every sheet is explained as itself, for every kind of channel" {
+    let sheets = mixer_desk_sheets()
+    for sheet in sheets {
+        let guides = mixer_sheet_guides(sheet.0, sheet.1)
+        for i in 0..guides.len() { for j in i + 1..guides.len() { assert guides[i].name.en != guides[j].name.en && guides[i].name.es != guides[j].name.es } }
+    }
+    let targets: Vec<MixerTarget> = [.Master, .Strip(9), .Bus(3), .Aux(7), .Group(4)]
+    for target in targets {
+        for section in MIXER_SECTIONS {
+            let slots = mixer_slots(target, section)
+            let sheet = sheets[mixer_desk_sheet_at(target, section)]
+            let fields = mixer_slots(sheet.0, sheet.1)
+            let guides = mixer_sheet_guides(sheet.0, sheet.1)
+            assert guides.len() == fields.len() && slots.len() <= fields.len()
+            for i in 0..slots.len() {
+                // The control is of the kind that the setting needs, and its spoken name and help are the setting's own.
+                assert slots[i].check == fields[i].check && slots[i].name == guides[i].name.en && !guides[i].name.es.contains("(en inglés)")
+                assert freemix.ui.guide_split(slots[i].help) == .Some(guides[i].what.clone())
+                assert (guides[i].need == .Edit) == mixer_slot_renames(target, section, i)
+            }
+        }
+    }
+}
