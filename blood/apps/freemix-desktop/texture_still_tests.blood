@@ -44,8 +44,8 @@ test "texture sharing: a silent source keeps its signal while its node and link 
         assert (try send_texture(mut peer, mut c, now)).is_ok()
     }
     c.links.made = [31]
-    assert (try c.event(0, .Deleted { object: 31 })) is .Err(.Gone)
-    assert (try c.event(0, .Vanished { id: 17 })) is .Err(.Gone)
+    assert (try camera_event(mut c, 0, .Deleted { object: 31 })) is .Err(.Gone)
+    assert (try camera_event(mut c, 0, .Vanished { id: 17 })) is .Err(.Gone)
 }
 
 /// The format that the server settles on for a source of this size.
@@ -80,7 +80,7 @@ test "texture sharing: a paused source without a format keeps its last picture, 
         c.streams.push(freemix.devices.pipewire_adopt(one, [])?)
         assert still_format(320, 180).is_some()
         // The pause comes before the last picture is on its way: it still goes out.
-        c.video_format(0, .None)?
+        camera_format(mut c, 0, .None)?
         send_texture(mut peer, mut c, STILL_T0)?
         let first = texture_record(mut peer.outbox, mut h.reader)?
         assert h.receive(move first)? is .Media(m) && m.picture[0] == 71
@@ -88,17 +88,17 @@ test "texture sharing: a paused source without a format keeps its last picture, 
         assert still_signal(mut h, mut peer, mut c, late)?
         assert (try send_texture(mut peer, mut c, late)).is_ok()
         // It comes back with the same format and has nothing new to show.
-        c.video_format(0, still_format(320, 180))?
+        camera_format(mut c, 0, still_format(320, 180))?
         assert (try send_texture(mut peer, mut c, late + 1)).is_ok()
         assert still_signal(mut h, mut peer, mut c, late + 2 * PICTURE_FIRST_NS)?
         assert (try send_texture(mut peer, mut c, late + 2 * PICTURE_FIRST_NS)).is_ok()
         // Another size must bring a picture, and has the whole wait for it.
         let changed = late + 3 * PICTURE_FIRST_NS
-        c.video_format(0, still_format(640, 360))?
+        camera_format(mut c, 0, still_format(640, 360))?
         assert (try send_texture(mut peer, mut c, changed)).is_ok()
         assert still_signal(mut h, mut peer, mut c, changed + 1)?
         // Changing it again does not extend the wait.
-        c.video_format(0, still_format(160, 90))?
+        camera_format(mut c, 0, still_format(160, 90))?
         assert (try send_texture(mut peer, mut c, changed + PICTURE_FIRST_NS)).is_ok()
         assert (try send_texture(mut peer, mut c, changed + PICTURE_FIRST_NS + 1)) is .Err(.TimedOut)
         for stream in mut c.streams { stream.close() }

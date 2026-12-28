@@ -125,7 +125,7 @@ test "texture sharing: the bridge holds only the latest picture behind a blocked
     assert (try send_texture(mut peer, mut c, 1_000_000_001 + PICTURE_FIRST_NS)) is .Err(.TimedOut)
     assert peer.outbox.is_empty()
     c.links.peer = 17
-    assert (try c.event(0, .Vanished { id: 17 })) is .Err(.Gone)
+    assert (try camera_event(mut c, 0, .Vanished { id: 17 })) is .Err(.Gone)
 }
 
 test "texture sharing: a virtual camera without a consumer keeps stereo and acknowledges every frame" {

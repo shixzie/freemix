@@ -175,7 +175,7 @@ priv fn Camera.cycle(mut c: Camera, i: u64, now: u64) needs { freemix.devices.Pi
 }
 
 /// Discard any pending picture made for another layout, in either direction.
-fn Camera.video_format(mut c: Camera, port: u64, format: Option<Vec<u8>>) fails { Ending } {
+priv fn camera_format(mut c: Camera, port: u64, format: Option<Vec<u8>>) fails { Ending } {
     let next: Option<freemix.io.PipewireRawVideo> = .None
     if format is .Some(f) {
         next = freemix.io.pipewire_picture_format(f)
@@ -223,13 +223,13 @@ priv fn Camera.link(mut c: Camera, i: u64) {
     }
 }
 
-fn Camera.event(mut c: Camera, i: u64, event: freemix.io.PipewireEvent) fails { Ending } {
+priv fn camera_event(mut c: Camera, i: u64, event: freemix.io.PipewireEvent) fails { Ending } {
     if (i == 1 || c.receiving) && c.links.broken(event) { fail Ending.Gone }
     if c.texture is .Some(name) {
         if texture_watch(c.streams[0].client, event, name, c.receiving, c.links.peer)? { c.ready = true }
     }
     match event {
-        .Format { port, format } if i == 0 => c.video_format(port, format)?,
+        .Format { port, format } if i == 0 => camera_format(mut c, port, format)?,
         .Format { port, format } => if !sound_format(mut c.streams[i], port, format) { fail Ending.Unsupported },
         .Refused { .. } => fail Ending.Broken,
         .Deleted { object } if object == c.streams[i].client.node_proxy => fail Ending.Gone,
@@ -297,7 +297,7 @@ priv fn Camera.service_stream(mut c: Camera, i: u64, rows: Vec<freemix.devices.P
     }
     loop {
         let .Some(event) = (c.streams[i].next() catch { t => fail trouble(t) }) else { break }
-        c.event(i, event)?
+        camera_event(mut c, i, event)?
         continue
     }
 }
