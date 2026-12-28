@@ -70,12 +70,29 @@ test "hostile: every http address of an input goes through the gate" {
     }
     assert gate.way("rtmp://cam/1").is_none()
     // FFmpeg has 200 bytes for this with the zero behind it, and the port of the gate may be longer.
-    let host = std.text.repeat("a", 116)
+    let host = std.text.repeat("a", 115)
     let way = gate.way("https://${host}/x") ?? ""
     let whole = "httpproxy://${way[7..]}/${host}:443"
     assert way.starts_with("http://f:") && whole.len() + 1 < 200
     // An unreadable server is named to the gate, which refuses it.
     assert gate_ask("GET http://c%61m/a HTTP/1.1\r\n${gate_login("")}\r\n", GATE_KEY) == .No(400)
+}
+
+test "hostile: a server's name in TLS that FFmpeg may have cut is not dialled on what is left of its port" {
+    // FFmpeg hands on 120 letters of HOST:PORT at most.
+    for size in [119u64, 120, 121, 122, 123, 200] {
+        let host = std.text.repeat("a", size - 4)
+        let whole = "${host}:443"
+        let said = if size > 120 { whole[..120].clone() } else { whole.clone() }
+        let asked = gate_ask("CONNECT ${said} HTTP/1.1\r\n${gate_login(whole)}\r\n", GATE_KEY)
+        if size == 119 { assert asked == .Go { host: host.clone(), port: 443, own: whole.clone(), head: "" } } else { assert asked == .Long(std.text.repeat("a", 60)) }
+    }
+    // Without the password there is no other word than that.
+    assert gate_ask("CONNECT ${std.text.repeat("a", 130)}:443 HTTP/1.1\r\n\r\n", GATE_KEY) == .No(407)
+    // http has room for any name.
+    let long = std.text.repeat("a", 200)
+    assert gate_ask("GET http://${long}/ HTTP/1.1\r\n${gate_login("${long}:80")}\r\n", GATE_KEY) is .Go { port: 80, .. }
+    assert gate_letters("a\u{1b}[31mb") == "a31mb"
 }
 
 test "hostile: --allow-stream-host takes only whole places" {

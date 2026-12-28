@@ -359,10 +359,11 @@ priv fn rg_ffmpeg(program: str, first: str, form: str) -> (bool, bool, bool)
                 _ => "RTSP/1.0 200 OK\r\n${start}\r\n",
             }
             rg_send(far, answer)?
-            // Its socket has the camera's address now, so the system drops what anybody else sends there.
+            // Its socket is connected to the camera's now, so the system drops what anybody else sends there. The address
+            // stands in the column of the other end, with the state 01; the camera's own socket has it in the first one.
             if verb == "PLAY" {
                 let table = std.text.ascii_lower_str(std.sys.Fs.read_text("/proc/net/udp")?)
-                closed = table.contains(" 0100007f:${std.enc.hex_str([(sends >> 8).to_u8(), (sends & 255).to_u8()][..])} ")
+                closed = table.contains(" 0100007f:${std.enc.hex_str([(sends >> 8).to_u8(), (sends & 255).to_u8()][..])} 01 ")
                 end = std.sys.Clock.now() + 500_000_000
             }
         }

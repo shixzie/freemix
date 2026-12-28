@@ -20,6 +20,8 @@ priv const MAX_STREAM_HOSTS: u64 = 32
 priv const GATE_CONNECTIONS: u64 = 128
 priv const GATE_HEAD_BYTES: u64 = 16_384
 priv const GATE_PIPE_BYTES: u64 = 262_144
+/// A `HOST:PORT` that FFmpeg asks for with TLS is shorter than this. A longer one arrives cut, and a cut port is another.
+priv const GATE_TLS_PLACE: u64 = 120
 /// From a connection to its whole request.
 priv const GATE_HEAD_MS: u64 = 5_000
 /// For one address. A name may have several.
@@ -127,7 +129,7 @@ pub fn StreamGate.way(g: StreamGate, url: str) -> Option<str> {
 /// sum of the server's name that nobody can make without it.
 ///
 /// It is short because FFmpeg writes `httpproxy://LOGIN@127.0.0.1:PORT/HOST:PORT` into 200 bytes for TLS and cuts off
-/// the rest. So `HOST:PORT` may have 120 letters.
+/// the rest. So 120 letters of `HOST:PORT` arrive, and one of that length may have lost its end: see `GATE_TLS_PLACE`.
 priv fn gate_ticket(secret: str, own: str) -> str {
     if secret.len() != 64 { return "" }
     let sum = freemix.persistence.sha256_text("${secret}\n${own}")
@@ -139,6 +141,8 @@ priv enum GateAsk {
     More
     /// Answer with this status and hang up.
     No(u16)
+    /// FFmpeg may have cut this name of a server.
+    Long(str)
     /// `head` is what the server gets first; empty for a tunnel.
     Go { host: str, port: u16, own: str, head: str }
 }
@@ -161,6 +165,7 @@ priv fn gate_ask(text: str, secret: str) -> GateAsk {
     }
     let .Some(ticket) = ticket else { return .No(407) }
     if words[0] == "CONNECT" {
+        if words[1].len() >= GATE_TLS_PLACE { return .Long(gate_letters(words[1])) }
         let .Some((host, port)) = gate_place(words[1], 0) else { return .No(400) }
         let own = gate_named("${host}:${port}", secret, ticket)
         return .Go { host, port, own, head: "" }
@@ -173,6 +178,16 @@ priv fn gate_ask(text: str, secret: str) -> GateAsk {
     let path = if cut == rest.len() { "/" } else { rest[cut..].clone() }
     let own = gate_named("${host}:${port}", secret, ticket)
     .Go { host, port, own, head: "GET ${path} HTTP/1.1\r\n${head}Connection: close\r\n\r\n" }
+}
+
+/// The begin of a server's name for the log, without letters that no name has.
+priv fn gate_letters(place: str) -> str {
+    let out = std.text.Builder.new()
+    for i in 0..std.num.min(place.len(), 60u64) {
+        let b = place.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_' { out.push_byte(b) }
+    }
+    out.to_str()
 }
 
 /// `place` if the ticket was made for it, so that it is the input's own server, else nothing.
@@ -304,6 +319,8 @@ priv struct GatePipe {
     leaving: bool = false
     /// The server it asked for, and whose the input is.
     job: Option<GateJob> = .None
+    /// The begin of a name that was too long, until it stands in the log.
+    long: Option<str> = .None
     /// Set when FFmpeg speaks RTSP here.
     rtsp: Option<RtspWay> = .None
 }
@@ -377,6 +394,10 @@ priv fn gate_step(mut p: GatePipe, secret: str, now_ms: u64, mut moved: u64) -> 
         match gate_ask(std.text.from_utf8_lossy(p.up.view_of()), secret) {
             .More => (),
             .No(status) => gate_answer(mut p, status),
+            .Long(name) => {
+                p.long = .Some(name)
+                gate_answer(mut p, 414)
+            }
             .Go { host, port, own, head } => {
                 p.asked = true
                 p.tunnel = head.is_empty()
@@ -465,6 +486,9 @@ priv fn gate_pump(gate: StreamGate, jobs: std.sync.Channel<GateJob>, done: std.s
         while i < pipes.len() {
             let goes_on = gate_step(mut pipes[i], gate.secret, now, mut moved)
             rtsp_say_notes(mut pipes[i])
+            if pipes[i].long.take() is .Some(name) {
+                std.sys.Stdio.eprintln("freemixd: a web stream was not opened: the name of a server in TLS is too long for FFmpeg, which takes 119 letters with the port: ${name}...")
+            }
             if !goes_on {
                 if pipes.try_remove(i) is .Some(gone) { gate_close(gone.near); gate_close(gone.far) }
                 continue

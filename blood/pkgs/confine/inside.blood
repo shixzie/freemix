@@ -189,6 +189,7 @@ priv fn confine_limits(want: Confinement) -> bool needs { Kernel } {
         // macOS refuses a limit of the address space.
         if Kernel.cfs_limit(row.0, mut pair) == 0 || (!linux && row.0 == 5) { continue }
         // Whoever started us may have forbidden dumps for good, as sudo does and `LimitCORE=0`. Then 1 is more than we may have.
+        // 0 forbids a file, but a `core_pattern` that is a program is still handed the dump; 1 stops that too.
         let none: [u64; 2] = [0, 0]
         if row.0 != 4 || Kernel.cfs_limit(4, mut none) != 0 { good = false }
     }
