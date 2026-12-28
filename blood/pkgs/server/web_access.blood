@@ -246,6 +246,14 @@ pub layer SessionServer.Managed(core: ServerCore): SessionServer needs {
         if !replies.is_empty() {
             state.with { mut current => deliver_replay(mut current, replies, now_ms) }
         }
+        let clicks = ShowHost.finished_multiviews()
+        if !clicks.is_empty() {
+            state.with { mut current => deliver_multiviews(mut current, clicks, now_ms) }
+        }
+        let walls = ShowHost.finished_pictures()
+        if !walls.is_empty() {
+            state.with { mut current => deliver_multiview_pictures(mut current, walls, now_ms) }
+        }
         let pictures = TitlePreviewHost.finished_previews()
         if !pictures.is_empty() {
             state.with { mut current => deliver_title_previews(mut current, pictures, now_ms) }

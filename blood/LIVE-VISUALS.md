@@ -19,6 +19,18 @@ A missing last clip must leave every previous voice in that column intact.
 Choose another clip or stop the layer to end a voice. A hold release uses the
 press ID so it cannot stop a newer press.
 
+A pad plays a movie only when the whole of it is in memory. The clips of
+the pads and the Stinger slots share eight places and 800 MiB, about 100
+pictures at 1080p in all. A Stinger needs only its first pictures there and
+comes first: if it lacks a place or memory, pads give theirs up, from the
+last column to the first and in a column from layer 4 down to layer 1. A
+clip that is playing stays, and no memory is taken for a Stinger that would
+not fit even then. A pad never takes room from another pad. A pad without
+room shows `Capacity`. It loads by itself when another clip leaves or an
+input closes and there is enough room. After a restart pads load from the
+first column on, whatever the order in which they were bound, so another
+pad can be the one without room.
+
 This example uses input 4 as the deck, inputs 1 and 2 as material, and the
 first two layers. Choose the deck as Preview before taking it to Program.
 
@@ -242,6 +254,15 @@ from fixtures for the initial check. The [two-port example](tools/e2e/lighting.p
 shows the 16-byte sACN sender ID, 16-bit level, learned mute, blackout
 channel and pixel rectangle. A blackout gate starts dark, passes only
 a fresh low signal and returns to dark when that signal disappears.
+While a source is present, the last position of each granted fader and
+mute reaches the mixer, also when somebody else edits the show or its
+disk is slow. If a person sets the same fader or mute after the desk did,
+while the desk's position still waits, the person's setting stays until
+the desk moves that control again. What counts is the order in which both
+reach the daemon, not the order in which a slow disk lets them through.
+What still waits is dropped when its source is lost or another takes
+over, and when the show no longer has the strip.
+A shortcut press is dropped after 150 ms or after another edit.
 Check shutdown on the receiver before connecting any physical rig.
 
 

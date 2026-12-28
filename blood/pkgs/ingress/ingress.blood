@@ -30,6 +30,8 @@ pub struct CallerContext {
     /// The server's number of the request that is being carried out. 0 if it did not come through a session.
     pub request: u64 = 0,
     pub repeats: Repeats = .No,
+    /// Only with a take that had to wait: the Previews it was pressed for, from `PreviewBook.aim`. The show refuses it on others.
+    @std.Json(omit_empty: true) pub aimed: Option<u64> = .None,
 }
 
 /// Whether a session sends changes again that it, or one before it, has sent already.
@@ -44,7 +46,7 @@ pub enum Repeats {
 
 /// The same session with the same rights, whatever it asks.
 pub fn CallerContext.same(a: CallerContext, b: CallerContext) -> bool {
-    CallerContext { request: 0, ..a } == CallerContext { request: 0, ..b }
+    CallerContext { request: 0, aimed: .None, ..a } == CallerContext { request: 0, aimed: .None, ..b }
 }
 
 /// From the entry point, or else the principal that the session signed in as.
@@ -88,6 +90,20 @@ pub service Authority default Authority.Unavailable {
     /// For a caller who cannot come back later: waits a short while for the answer to a command that is `.Pending`.
     fn linger(_caller: CallerContext, _cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult fails { AuthorityError } {
         fail AuthorityError.Pending
+    }
+    /// The answer to a command that was `.Pending`, for a caller who comes back for it. It never holds the show and never
+    /// carries the command out again: `.Pending` means ask later. With `last` the caller will not, and is told that the
+    /// outcome is unknown.
+    fn outcome(_caller: CallerContext, _cmd: freemix.protocol.CommandMessage, _last: bool) -> freemix.protocol.CommandResult fails { AuthorityError } {
+        fail AuthorityError.Pending
+    }
+    /// Whether so many commands in a row would all be taken now.
+    fn takes(_count: u64) -> bool { true }
+    /// Puts a command right behind the caller's own one with the key `after`, which was `.Pending` a moment ago. It is
+    /// carried out only when that one is accepted, and else dropped without an answer. An expected revision becomes the
+    /// one that the other leaves. None: taken, `outcome` will have the answer.
+    fn follow(_caller: CallerContext, _cmd: freemix.protocol.CommandMessage, _after: str) -> Option<freemix.protocol.CommandResult> fails { AuthorityError } {
+        fail AuthorityError.Unavailable { detail: "this authority takes one command at a time" }
     }
     /// What was taken before now and is not in the show yet. None: the show is as it was last ordered.
     fn waiting() -> Option<ShowMark> { .None }

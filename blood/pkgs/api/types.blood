@@ -40,7 +40,7 @@ pub fn refusal_status(code: str) -> u16 {
         "revision_conflict" => 409u16,
         "invalid_command" => 422u16,
         "not_found" => 404u16,
-        "conflict" => 409u16,
+        "conflict" | "preview_changed" => 409u16,
         "unavailable" | "outcome_unknown" | "journal_busy" => 503u16,
         "resource_exhausted" => 429u16,
         "internal" => 500u16,

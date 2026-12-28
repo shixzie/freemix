@@ -66,26 +66,157 @@ priv fn display_wall(
     }
 }
 
-priv fn read_wall(
-    media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore, request: freemix.protocol.MultiviewFrameRequest,
-) -> Option<freemix.server.MultiviewPixels> {
-    media.with { mut live => wall_sample(mut live, freemix.engine.authority_show_view(core.engine),
-        core.project_template, core.revision(), request) }
+/// A request that came when the show may already have moved on from the last tick. The next tick draws its wall.
+priv struct WallAsk {
+    caller: freemix.ingress.CallerContext
+    request: freemix.protocol.MultiviewFrameRequest
 }
 
+/// 24 sessions, two walls with two views each.
+priv const WALL_ASKS: u64 = 96
+
+priv fn read_wall(
+    media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext,
+    request: freemix.protocol.MultiviewFrameRequest,
+) -> freemix.server.MultiviewSight {
+    media.with { mut live => ask_wall(mut live, freemix.engine.authority_show_view(core.engine),
+        core.project_template, core.revision(), caller, request) }
+}
+
+/// Between two ticks the show may hold a cut that no output has shown yet, beside the pictures and the number of
+/// the tick before. So nothing is drawn here: the last tick's wall serves while nothing has changed since, and
+/// otherwise the request waits for the next tick.
+priv fn ask_wall(
+    mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, revision: u64,
+    caller: freemix.ingress.CallerContext, request: freemix.protocol.MultiviewFrameRequest,
+) -> freemix.server.MultiviewSight {
+    if !wall_exists(project, request) { return .Unavailable }
+    if wall_kept(live, request, show.current_frame, revision) is .Some(pixels) { return .Ready(move pixels) }
+    // Its newer request for the same wall takes the place of the older, as its newer picture does in the queue.
+    for i in 0..live.wall_asks.len() {
+        if live.wall_asks[i].caller.session_id == caller.session_id && live.wall_asks[i].request.slot == request.slot &&
+            live.wall_asks[i].request.view == request.view {
+            live.wall_asks[i] = WallAsk { caller, request: request.clone() }
+            return .Later
+        }
+    }
+    if live.wall_asks.len() >= WALL_ASKS { return .Unavailable }
+    live.wall_asks.push(WallAsk { caller, request: request.clone() })
+    .Later
+}
+
+/// How many walls one tick draws for panels. Studio asks for two sizes, so two panels have theirs on the next tick.
+priv const WALLS_A_TICK: u64 = 2
+
+/// While the show is short of time one, and only on the ticks that draw a MultiView: else panels that ask for many sizes
+/// would take the time that this step was to save, until Preview gave way too. On a tick that is late already none, but
+/// for one in eight, so that whoever waits is not forgotten.
+priv fn wall_turns(step: u64, behind_ns: u64, budget_ns: u64, frame: u64) -> u64 {
+    // A clock that is seconds away is not this show's.
+    if behind_ns > budget_ns && behind_ns < budget_ns * 256 { return if frame % 8 == 0 { 1 } else { 0 } }
+    if step == 0 { return WALLS_A_TICK }
+    if frame % SHED_STEPS[step].0 == 0 { 1 } else { 0 }
+}
+
+priv fn walls_now(step: u64, show: freemix.engine.ShowState, now_ms: u64) -> u64 needs { std.sys.Clock } {
+    if show.frame_rate.num == 0 { return WALLS_A_TICK }
+    wall_turns(step, std.sys.Clock.now().saturating_sub(now_ms.saturating_mul(1_000_000)),
+        1_000_000_000 * show.frame_rate.den / show.frame_rate.num, show.current_frame)
+}
+
+/// Answers whoever has waited longest first. Each size of a wall is drawn once, at most `most` in all, and the rest
+/// wait for the next tick. The show is the one that this tick's outputs were drawn from.
+priv fn answer_walls(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, most: u64) {
+    if live.wall_asks.is_empty() { return }
+    let revision = live.wall_revision
+    let asks = std.mem.replace(mut live.wall_asks, [])
+    let fresh: Vec<WallDrawn> = []
+    live.shed.walls = true
+    for ask in asks {
+        let pixels: Option<freemix.server.MultiviewPixels> = .None
+        if wall_exists(project, ask.request) {
+            let tried = false
+            for row in fresh {
+                if !same_wall(row.request, ask.request) { continue }
+                tried = true
+                match row.qoi {
+                    .Some(qoi) => { pixels = .Some(freemix.server.MultiviewPixels { frame: row.frame, qoi: qoi.clone() }) },
+                    .None => {},
+                }
+            }
+            if !tried { pixels = wall_kept(live, ask.request, show.current_frame, revision) }
+            if !tried && pixels.is_none() {
+                if fresh.len() >= most {
+                    live.wall_asks.push(WallAsk { caller: ask.caller, request: ask.request.clone() })
+                    continue
+                }
+                live.shed.drew = true
+                pixels = wall_sample(mut live, show, project, revision, ask.request)
+                let qoi: Option<Vec<u8>> = match pixels { .Some(made) => .Some(made.qoi.clone()), .None => .None }
+                fresh.push(WallDrawn { request: ask.request.clone(), frame: show.current_frame, qoi: move qoi })
+            }
+        }
+        live.wall_answers.push(freemix.server.MultiviewPicture { caller: ask.caller, request: ask.request.clone(), pixels: move pixels })
+    }
+}
+
+/// What this tick drew. A wall keeps only its last size, and another size may have been drawn since.
+priv struct WallDrawn {
+    request: freemix.protocol.MultiviewFrameRequest
+    frame: u64
+    /// None: it could not be drawn, and is not tried again on this tick.
+    qoi: Option<Vec<u8>>
+}
+
+priv fn same_wall(a: freemix.protocol.MultiviewFrameRequest, b: freemix.protocol.MultiviewFrameRequest) -> bool {
+    a.slot == b.slot && a.view == b.view && a.width == b.width && a.height == b.height
+}
+
+priv fn asked_wall(request: freemix.protocol.MultiviewFrameRequest) -> Wall {
+    Wall { slot: request.slot, view: wall_view(request.view) }
+}
+
+priv fn wall_exists(project: freemix.model.Project, request: freemix.protocol.MultiviewFrameRequest) -> bool {
+    if !freemix.protocol.monitor_frame_size_valid(request.width, request.height) || request.slot < 1 || request.slot > 2 {
+        return false
+    }
+    (try freemix.live_video.multiview_source_at(project, request.slot, wall_view(request.view),
+        request.width.to_u64(), request.height.to_u64(), 0, 0)).is_ok()
+}
+
+/// Whether a drawn wall still answers: only while nothing has been changed since, so that nobody clicks into a grid
+/// that is gone. A show that is short of time may repeat it for `every` ticks.
+priv fn wall_holds(sample: WallSample, request: freemix.protocol.MultiviewFrameRequest, frame: u64, revision: u64, every: u64) -> bool {
+    request.width == sample.width && request.height == sample.height && sample.revision == revision &&
+        sample.frame <= frame && frame - sample.frame < every
+}
+
+/// The wall as a panel got it last, if it still answers.
+priv fn wall_kept(live: MediaState, request: freemix.protocol.MultiviewFrameRequest, frame: u64, revision: u64)
+    -> Option<freemix.server.MultiviewPixels> {
+    let wall = asked_wall(request)
+    for cache in live.walls {
+        if cache.wall != wall || !cache.remote { continue }
+        return match cache.sample {
+            .Some(sample) => if wall_holds(sample, request, frame, revision, SHED_STEPS[live.shed.step].0) {
+                .Some(freemix.server.MultiviewPixels { frame: sample.frame, qoi: sample.qoi.clone() })
+            } else { .None },
+            .None => .None,
+        }
+    }
+    .None
+}
+
+/// Only within a tick, once its outputs are drawn.
 priv fn wall_sample(
     mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, revision: u64,
     request: freemix.protocol.MultiviewFrameRequest,
 ) -> Option<freemix.server.MultiviewPixels> {
-    if !freemix.protocol.monitor_frame_size_valid(request.width, request.height) || request.slot < 1 || request.slot > 2 {
-        return .None
-    }
-    let wall = Wall { slot: request.slot, view: wall_view(request.view) }
+    if !wall_exists(project, request) { return .None }
+    let wall = asked_wall(request)
     let i = wall_index(mut live.walls, wall, true)
     let frame = show.current_frame
-    if live.walls[i].sample is .Some(sample) && sample.frame <= frame &&
-        frame - sample.frame < SHED_STEPS[live.shed.step].0 && sample.revision == revision &&
-        request.width == sample.width && request.height == sample.height {
+    if live.walls[i].sample is .Some(sample) && wall_holds(sample, request, frame, revision, SHED_STEPS[live.shed.step].0) {
         return .Some(freemix.server.MultiviewPixels { frame: sample.frame, qoi: sample.qoi.clone() })
     }
     live.walls[i].sample = .None
@@ -118,31 +249,78 @@ priv fn wall_command(core: freemix.control.ControlCore, op: freemix.protocol.Mul
     }
 }
 
-/// A click shares the frame's journal budget. On a slow disk its reply says
-/// the click is pending. A retry gets the result with the same request id.
-priv fn wall_submit(mut core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
-    -> Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>
+/// A request whose command the project's disk still holds back. The show goes on meanwhile.
+priv struct WallWaiting {
+    caller: freemix.ingress.CallerContext
+    request: freemix.protocol.MultiviewRequest
+    command: freemix.protocol.CommandMessage
+    since_ms: u64
+}
+
+/// Requests that wait at once. The next one is refused before anything of it is sent.
+priv const WALL_WAITING: u64 = 32
+/// Then the caller is told that the outcome is not known.
+priv const WALL_WAIT_MS: u64 = 10_000
+
+priv fn wall_waiting() -> std.sync.Mutex<Vec<WallWaiting>> { std.sync.Mutex.new([]) }
+
+/// The answers to those that waited. Nothing is sent a second time: the authority only says what became of it.
+priv fn wall_finished(mut core: freemix.control.ControlCore, mut waiting: Vec<WallWaiting>, now_ms: u64) -> Vec<freemix.server.MultiviewReply>
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, StatisticsDesk } {
-    let now = core.now_ms
-    let sent = try freemix.control.control_submit_at(mut core, caller, cmd, now)
-    if !(sent is .Err(.Pending)) || !core.in_flight(cmd.idempotency_key) { return sent }
-    let from = freemix.persistence.ProjectPersistence.waited_ns()
-    core.land_journal(0)
-    sent = try freemix.control.control_submit_at(mut core, caller, cmd, now)
-    StatisticsDesk.answered((freemix.persistence.ProjectPersistence.waited_ns() - from).to_u64(), sent is .Err(.Pending))
-    sent
+    let out: Vec<freemix.server.MultiviewReply> = []
+    if waiting.is_empty() { return out }
+    let rows = std.mem.replace(mut waiting, [])
+    for row in rows {
+        let key = row.command.idempotency_key
+        let sent: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError> = .Err(.OutcomeUnknown { detail: freemix.ingress.PENDING_WORDS })
+        if core.in_flight(key) {
+            if now_ms.saturating_sub(row.since_ms) < WALL_WAIT_MS {
+                waiting.push(row.clone())
+                continue
+            }
+        } else if core.knows(key) {
+            let at = core.now_ms
+            sent = try freemix.control.control_submit_at(mut core, row.caller, row.command, at)
+        }
+        if sent is .Err(.OutcomeUnknown { .. }) { StatisticsDesk.answered(0, true) }
+        let reply = wall_reply(row.request)
+        wall_told(mut reply, row.command.payload, sent)
+        out.push(freemix.server.MultiviewReply { caller: row.caller, answer: wall_answer(core, move reply) })
+    }
+    out
+}
+
+priv fn wall_reply(request: freemix.protocol.MultiviewRequest) -> freemix.protocol.MultiviewResponse {
+    freemix.protocol.MultiviewResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: request.request_id.clone(),
+        slots: [], selected: .None, error: .None,
+    }
+}
+
+priv fn wall_answer(core: freemix.control.ControlCore, move reply: freemix.protocol.MultiviewResponse) -> freemix.server.MultiviewAnswer {
+    reply.slots = freemix.control.public_multiviews(freemix.engine.authority_show_view(core.engine).multiviews)
+    freemix.server.MultiviewAnswer { revision: core.revision(), response: move reply }
+}
+
+priv fn wall_told(mut reply: freemix.protocol.MultiviewResponse, payload: freemix.protocol.CommandPayload,
+    sent: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>) {
+    match sent {
+        .Err(.Pending) | .Err(.Busy) => reply.error = .Some(freemix.ingress.BUSY_WORDS),
+        .Err(.OutcomeUnknown { .. }) => reply.error = .Some("outcome unknown: the click may still be carried out"),
+        .Err(_) => reply.error = .Some("multiview commit unavailable"),
+        .Ok(.Rejected { message, .. }) => reply.error = .Some(message.clone()),
+        .Ok(.Accepted { .. }) => if payload is .SelectPreview { input } { reply.selected = .Some(input) },
+    }
 }
 
 /// Hit-test and submit while holding the authority lock. Request identifiers
 /// name one operation for this session; an explicit Command carries its own
 /// durable idempotency key across reconnects.
 priv fn wall_request(
-    mut core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.MultiviewRequest, waits: bool = false,
-) -> freemix.server.MultiviewAnswer needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, StatisticsDesk } {
-    let reply = freemix.protocol.MultiviewResponse {
-        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: request.request_id.clone(),
-        slots: [], selected: .None, error: .None,
-    }
+    mut core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.MultiviewRequest, mut waiting: Vec<WallWaiting>,
+    waits: bool, now_ms: u64,
+) -> freemix.server.MultiviewOutcome needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let reply = wall_reply(request)
     if !(request.operation is .Status) {
         match wall_command(core, request.operation) {
             .Err(reason) => reply.error = .Some(reason),
@@ -152,23 +330,22 @@ priv fn wall_request(
                     protocol: request.protocol, id: "mv-${key}", idempotency_key: caller.scoped_key("mv-${key}"),
                     expected_revision: .Some(core.revision()), deadline_ms: .None, payload: payload.clone(),
                 }
-                // Never past the commands that were sent before it.
-                if waits && !core.knows(cmd.idempotency_key) {
+                // Asked again while it waits: the one answer is for both.
+                if (waiting.any { row => row.command.idempotency_key == cmd.idempotency_key }) { return .Later }
+                // Never past the commands that were sent before it, and never without a place for its answer.
+                if (waits && !core.knows(cmd.idempotency_key)) || waiting.len() >= WALL_WAITING {
                     reply.error = .Some(freemix.ingress.BUSY_WORDS)
-                    reply.slots = freemix.control.public_multiviews(freemix.engine.authority_show_view(core.engine).multiviews)
-                    return freemix.server.MultiviewAnswer { revision: core.revision(), response: move reply }
+                    return .Ready(wall_answer(core, move reply))
                 }
-                match wall_submit(mut core, caller, cmd) {
-                    .Err(.Pending) if core.in_flight(cmd.idempotency_key) => reply.error = .Some("the project's disk is slow; the click is carried out as soon as it is saved"),
-                    .Err(.Pending) | .Err(.Busy) => reply.error = .Some(freemix.ingress.BUSY_WORDS),
-                    .Err(.OutcomeUnknown { .. }) => reply.error = .Some("outcome unknown: the click may still be carried out"),
-                    .Err(_) => reply.error = .Some("multiview commit unavailable"),
-                    .Ok(.Rejected { message, .. }) => reply.error = .Some(message),
-                    .Ok(.Accepted { .. }) => if payload is .SelectPreview { input } { reply.selected = .Some(input) },
+                let at = core.now_ms
+                let sent = try freemix.control.control_submit_at(mut core, caller, cmd, at)
+                if sent is .Err(.Pending) && core.in_flight(cmd.idempotency_key) {
+                    waiting.push(WallWaiting { caller, request: request.clone(), command: cmd, since_ms: now_ms })
+                    return .Later
                 }
+                wall_told(mut reply, payload, sent)
             },
         }
     }
-    reply.slots = freemix.control.public_multiviews(freemix.engine.authority_show_view(core.engine).multiviews)
-    freemix.server.MultiviewAnswer { revision: core.revision(), response: move reply }
+    .Ready(wall_answer(core, move reply))
 }

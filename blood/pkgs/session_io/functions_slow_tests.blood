@@ -1,0 +1,182 @@
+namespace freemix.session_io
+
+// Presses of console keys on a disk that finishes a command only when the test says so (`PtShow`, which also fails a
+// test in which anybody holds the show for an answer).
+
+/// The console signs in.
+priv fn fs_greet(console: std.os.Fd) needs { std.sys.Net, SessionIo }
+    fails { std.sys.IoError, freemix.transport.TcpFramingError, freemix.protocol.WireError } {
+    send_text(console, "Bearer operator\n${hello(.None)?}")?
+    let _ = collect(console, 1, 2)?
+}
+
+/// A console presses a key, then its connection breaks.
+priv fn fs_press_and_go(port: Option<u16>) needs { std.sys.Net, SessionIo, PtDisk }
+    fails { std.sys.IoError, freemix.transport.TcpFramingError, freemix.protocol.WireError } {
+    let console = std.sys.Net.connect(std.sys.SocketAddr.localhost(port ?? 0), .None)?
+    defer std.sys.Net.close_quiet(move console)
+    fs_greet(console)?
+    send_text(console, ask_functions("k1", ["PreviewInput Input=3", "Cut"].to_vec())?)?
+    assert result_of(console, 2)?.is_none() && PtDisk.waits() == 1
+}
+
+priv fn fs_preview() -> u64 needs { freemix.ingress.Authority } fails { freemix.ingress.AuthorityError } {
+    let (_, preview) = pt_show()?
+    preview
+}
+
+test "keymap: a key on a slow disk waits for its outcome, and its functions and the next key keep their order" {
+    provide { std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles } {
+        provide { PtShow } {
+            provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(Config { ports: Ports { control: .Some(0) } }) } {
+                let _ = freemix.server.SessionServer.mark_ready()?
+                let ports = SessionIo.open()?
+                defer SessionIo.close()
+                let console = std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.control ?? 0), .None)?
+                defer std.sys.Net.close_quiet(move console)
+                fs_greet(console)?
+                let before = freemix.ingress.Authority.snapshot()?
+                PtDisk.slow(true)
+                send_text(console, ask_functions("k1", ["PreviewInput Input=3", "Cut"].to_vec())?)?
+                send_text(console, ask_functions("k2", ["PreviewInput Input=4"].to_vec())?)?
+                // Nobody is told anything yet, and only the first function is with the disk.
+                assert result_of(console, 2)?.is_none() && PtDisk.waits() == 1
+                assert PtDisk.land(1) == 0 && fs_preview()? == 3
+                // The cut sees the Preview before it. The next key still waits.
+                assert result_of(console, 3)?.is_none() && PtDisk.waits() == 1
+                assert PtDisk.land(1) == 0
+                let first = result_of(console, 4)?
+                assert first is .Some(.Accepted { id: "k1", revision, .. }) && revision == before.revision + 2
+                assert pt_show()? == (3u64, before.desired_program.value) && PtDisk.waits() == 1 && PtDisk.land(1) == 0
+                assert result_of(console, 5)? is .Some(.Accepted { id: "k2", revision: last, .. }) && last == before.revision + 3
+                assert pt_show()? == (3u64, 4u64) && PtDisk.carried() == 3 && PtDisk.unknown() == 0
+            }
+        }
+    }
+}
+
+test "keymap: a key that the authority refuses later is told the reason, and its other functions still run" {
+    provide { std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles } {
+        provide { PtShow } {
+            provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(Config { ports: Ports { control: .Some(0) } }) } {
+                let _ = freemix.server.SessionServer.mark_ready()?
+                let ports = SessionIo.open()?
+                defer SessionIo.close()
+                let console = std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.control ?? 0), .None)?
+                defer std.sys.Net.close_quiet(move console)
+                fs_greet(console)?
+                let before = pt_show()?
+                PtDisk.slow(true)
+                // An operator may not rename an input.
+                send_text(console, ask_functions("k1", ["SetInputName Input=1&Value=Wide", "Cut"].to_vec())?)?
+                assert result_of(console, 2)?.is_none() && PtDisk.waits() == 1 && PtDisk.land(1) == 0
+                assert result_of(console, 3)?.is_none() && PtDisk.waits() == 1 && PtDisk.land(1) == 0
+                let told = result_of(console, 4)?
+                assert told is .Some(.Rejected { id: "k1", code: "rejected", message, .. }) && message.starts_with("SetInputName: ") && !message.contains("unknown")
+                assert pt_show()? == (before.1, before.0)
+            }
+        }
+    }
+}
+
+test "keymap: a key whose time is over is told that nobody knows, what was not sent, and never a second answer" {
+    provide { std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles } {
+        provide { PtShow } {
+            provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(Config { ports: Ports { control: .Some(0) } }) } {
+                let _ = freemix.server.SessionServer.mark_ready()?
+                let ports = SessionIo.open()?
+                defer SessionIo.close()
+                let console = std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.control ?? 0), .None)?
+                defer std.sys.Net.close_quiet(move console)
+                fs_greet(console)?
+                PtDisk.slow(true)
+                send_text(console, ask_functions("k1", ["Cut", "PreviewInput Input=4"].to_vec())?)?
+                assert result_of(console, 2)?.is_none() && result_of(console, 1 + KEY_ANSWER_MS)?.is_none() && PtDisk.unknown() == 0
+                let told = result_of(console, 2 + KEY_ANSWER_MS)?
+                assert told is .Some(.Rejected { id: "k1", code: "outcome_unknown", message, .. }) && message.starts_with("Cut: outcome unknown") && message.ends_with("; functions of this key: 0 carried out, 1 with unknown outcome, 1 not sent")
+                // It is carried out after all, as the answer said it might. The one behind it is not.
+                let before = pt_show()?
+                assert PtDisk.unknown() == 1 && PtDisk.waits() == 1 && PtDisk.land(1) == 0 && pt_show()? == (before.1, before.0)
+                assert result_of(console, 3 + KEY_ANSWER_MS)?.is_none() && PtDisk.waits() == 0 && PtDisk.carried() == 1
+            }
+        }
+    }
+}
+
+test "keymap: what a console had sent before it went goes on, and what had not begun does not begin" {
+    provide { std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles } {
+        provide { PtShow } {
+            provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(Config { ports: Ports { control: .Some(0) } }) } {
+                let _ = freemix.server.SessionServer.mark_ready()?
+                let ports = SessionIo.open()?
+                defer SessionIo.close()
+                let stays = std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.control ?? 0), .None)?
+                defer std.sys.Net.close_quiet(move stays)
+                fs_greet(stays)?
+                PtDisk.slow(true)
+                fs_press_and_go(ports.control)?
+                assert result_of(stays, 3)?.is_none()
+                send_text(stays, ask_functions("k2", ["PreviewInput Input=4"].to_vec())?)?
+                assert result_of(stays, 4)?.is_none() && PtDisk.land(1) == 0
+                // Its turn comes at once: the cut of the other console is not made.
+                assert result_of(stays, 5)?.is_none() && PtDisk.waits() == 1 && PtDisk.land(1) == 0
+                assert result_of(stays, 6)? is .Some(.Accepted { id: "k2", .. }) && fs_preview()? == 4 && PtDisk.carried() == 2
+            }
+        }
+    }
+}
+
+test "keymap: a key whose functions went well so far is told how many of them were not sent when its time is over" {
+    provide { std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles } {
+        provide { PtShow } {
+            provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(Config { ports: Ports { control: .Some(0) } }) } {
+                let _ = freemix.server.SessionServer.mark_ready()?
+                let ports = SessionIo.open()?
+                defer SessionIo.close()
+                let console = std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.control ?? 0), .None)?
+                defer std.sys.Net.close_quiet(move console)
+                fs_greet(console)?
+                PtDisk.slow(true)
+                send_text(console, ask_functions("k1", ["PreviewInput Input=3", "Cut", "PreviewInput Input=4"].to_vec())?)?
+                // Somebody else's command stays with the disk, so the cut never gets its turn.
+                assert result_of(console, 2)?.is_none() && PtDisk.waits() == 1
+                PtDisk.other("elsewhere", .SetFadeToBlack { active: true, duration_frames: 1 })
+                assert PtDisk.land(1) == 1 && result_of(console, 3)?.is_none() && result_of(console, 1 + KEY_ANSWER_MS)?.is_none()
+                let before = pt_show()?
+                let told = result_of(console, 2 + KEY_ANSWER_MS)?
+                assert told is .Some(.Rejected { id: "k1", code: "rejected", message, .. }) && message.starts_with("Cut: journal_busy") && message.ends_with("; functions of this key: 1 carried out, 0 with unknown outcome, 2 not sent")
+                assert PtDisk.land(9) == 0 && result_of(console, 3 + KEY_ANSWER_MS)?.is_none() && PtDisk.waits() == 0 && pt_show()? == before
+            }
+        }
+    }
+}
+
+test "keymap: a function whose answer is seen only when the time is over is told as carried out, never as not sent" {
+    provide { std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles } {
+        provide { PtShow } {
+            provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(Config { ports: Ports { control: .Some(0) } }) } {
+                let _ = freemix.server.SessionServer.mark_ready()?
+                let ports = SessionIo.open()?
+                defer SessionIo.close()
+                let console = std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.control ?? 0), .None)?
+                defer std.sys.Net.close_quiet(move console)
+                fs_greet(console)?
+                PtDisk.slow(true)
+                send_text(console, ask_functions("k1", ["Cut"].to_vec())?)?
+                assert result_of(console, 2)?.is_none() && PtDisk.land(1) == 0 && pt_show()? == (2u64, 1u64)
+                assert result_of(console, 2 + KEY_ANSWER_MS)? is .Some(.Accepted { id: "k1", .. })
+                // With one behind it that has no time left.
+                let next = 10 + KEY_ANSWER_MS
+                send_text(console, ask_functions("k2", ["Cut", "PreviewInput Input=4"].to_vec())?)?
+                assert result_of(console, next)?.is_none() && PtDisk.land(1) == 0 && pt_show()? == (1u64, 2u64)
+                assert result_of(console, next + KEY_ANSWER_MS)? is .Some(.Rejected { id: "k2", code: "rejected", message, .. }) && message.starts_with("PreviewInput: ") && message.ends_with("; functions of this key: 1 carried out, 0 with unknown outcome, 1 not sent")
+                assert PtDisk.waits() == 0 && pt_show()? == (1u64, 2u64)
+                // A refusal that is seen then keeps its reason.
+                let last = 20 + 2 * KEY_ANSWER_MS
+                send_text(console, ask_functions("k3", ["SetInputName Input=1&Value=Wide"].to_vec())?)?
+                assert result_of(console, last)?.is_none() && PtDisk.land(1) == 0
+                assert result_of(console, last + KEY_ANSWER_MS)? is .Some(.Rejected { id: "k3", message: why, .. }) && why.starts_with("SetInputName: ") && !why.contains("journal_busy") && !why.contains("not sent")
+            }
+        }
+    }
+}

@@ -277,9 +277,27 @@ Rules that hold the control part together:
 4. The change and its receipt are appended to the journal.
 5. Only then the draft becomes the state, and the events go out as one durable batch.
 
-If the daemon cannot tell whether the append reached the disk, it answers that the outcome
-is unknown. A checkpoint rewrites `project.json` and shortens the journal, by default after
-30 changes or 10 seconds.
+On a slow disk the answer comes later and the show goes on. A session gets it as a
+message. A vMix client waits for it on its connection, and its next function waits
+behind it. The control-room page asks again and says which press waits; until then its
+next press is refused, so presses cannot pass each other. If the daemon cannot tell
+whether the append reached the disk, or no answer came within 10 seconds, it answers
+that the outcome is unknown. A vMix function that was sent goes on to its end also when
+its client has gone. At most 64 commands wait, and vMix and OSC senders can take 48 of
+these places. The vMix functions of one press of a console key go one after the other
+and get one answer, within 4 seconds, because Studio and `freemix-cli keymap press` wait
+5 seconds. If some of them were not sent, or have an unknown outcome, the answer counts
+these and those that were carried out. The next such press of that session waits behind
+it. Other commands of the session do not: Studio and the command line send one thing at
+a time. A take that waited, whoever pressed it, goes on air only if Preview is still the
+one of its press, with the sender's own changes; otherwise it is refused with
+`preview_changed`. Calls of one sender that wait together are one row: a take is for the
+Preview that the earlier ones choose. One sender is one console session, one vMix TCP
+connection, or one bearer token of the vMix HTTP address. A take that did not wait takes
+what is there, and the takes inside a shortcut, a cue or a script are not compared. When
+the daemon stops, waiting vMix clients are told what is known by then; what they had
+sent is still saved. A checkpoint rewrites `project.json` and shortens the journal, by
+default after 30 changes or 10 seconds.
 
 `ServerMessage` has no variant for the result of a command. The result travels in an
 envelope of its own, `{"kind":"command_result","result":...}`.
@@ -384,7 +402,12 @@ direction has since been corrected.
   off in H.264 streams and files.
 - A stalled journal previously left a 315 ms gap between pictures. Two later
   [slow-disk runs](../blood/TEST-RUNS.md#live-behavior) had no late or skipped
-  frames. Confirm control latency and the fallback after a writer exits on a
+  frames. The vMix listeners, the vMix functions of console keys, the
+  control-room page and OSC come back for a late answer. The other web pages, the
+  HTTP API and the web telestrator wait at most 100 ms and then say that the
+  outcome is unknown; an API client that sent an `idempotency_key` repeats the
+  request for the answer. A control surface has no words: it counts such a press
+  as unknown and shows the state on its lamps. Confirm control latency and the fallback after a writer exits on a
   production system. See OR-003 and RC-012 in the [coverage matrix](../blood/coverage.md).
 - Every local command that opens a project takes 17.5 ms where it took 3.4 ms, with four
   inputs. `status` on an unchanged project is fast again.
