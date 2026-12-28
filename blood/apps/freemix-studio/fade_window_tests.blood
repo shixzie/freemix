@@ -1,0 +1,98 @@
+namespace freemix_studio_main
+
+test "fade settings line: each choice makes one command, and one that changes nothing or has a bad length says why" {
+    let two = freemix.protocol.WireOutputId { value: 2 }
+    let settings = freemix.protocol.FadeToBlackSettings { excluded_outputs: [two],
+        output_durations: [freemix.protocol.FadeToBlackOutputDuration { output: two, duration_frames: 45 }] }
+    let rows: Vec<(FadeChange, str, freemix.protocol.FadeToBlackSettingsCommand)> = [
+        (.Fades, "", .Output { output: two, affected: true }), (.Follow, "", .OutputDuration { output: two, duration_frames: .None }),
+        (.Length, "3600", .OutputDuration { output: two, duration_frames: .Some(3_600) }), (.Ease, "9", .Curve { curve: .EaseInOut }),
+        (.Smooth, "", .Curve { curve: .Smoothstep })]
+    for (change, frames, want) in rows { assert fade_choice(settings, 2, change, frames) == .Ok(want) }
+    for (change, frames) in [(FadeChange.LeftOut, ""), (.Linear, ""), (.Length, "45")] {
+        assert fade_choice(settings, 2, change, frames) == .Err("This Fade to Black setting is unchanged.")
+    }
+    for frames in ["", "0", "3601", "-1", "4.5"] { assert fade_choice(settings, 2, .Length, frames) == .Err("Enter 1 to 3600 frames.") }
+}
+
+test "fade settings line: the state of an output is told in English and Spanish" {
+    let two = freemix.protocol.WireOutputId { value: 2 }
+    let route = freemix.protocol.WireLogicalOutputConfig { slot: freemix.protocol.WireLogicalOutputSlot { number: 2 }, output: two, source: .Program, overlays: .All, audio: .Master }
+    let settings = freemix.protocol.FadeToBlackSettings {}
+    assert guide_say(fade_state(settings, [route.clone()], 2)).es == "Salida 2: duración de cada fundido. Curva lineal."
+    settings.output_durations = [freemix.protocol.FadeToBlackOutputDuration { output: two, duration_frames: 45 }]
+    settings.curve = .EaseInOut
+    assert fade_state(settings, [route.clone()], 2) == "Output 2 fades in 45 frames of its own. Ease curve."
+    assert guide_say(fade_state(settings, [route.clone()], 2)).es == "Salida 2: 45 fotogramas propios. Curva suave."
+    settings.excluded_outputs = [two]
+    settings.curve = .Smoothstep
+    assert fade_state(settings, [route.clone()], 2) == "Output 2 is left out, picture and sound. Smooth curve."
+    assert guide_say(fade_state(settings, [route], 2)).es == "Salida 2: no participa, ni imagen ni sonido. Curva muy suave."
+    for row in fade_changes() { assert guide_label(row.1, .Es) != row.1 }
+    assert !guide_say("This Fade to Black setting is unchanged.").es.contains("en inglés")
+}
+
+test "fade settings line: an output that does not show Program is not said to fade its picture with it" {
+    let two = freemix.protocol.WireOutputId { value: 2 }
+    let settings = freemix.protocol.FadeToBlackSettings {}
+    let route = freemix.protocol.WireLogicalOutputConfig { slot: freemix.protocol.WireLogicalOutputSlot { number: 2 }, output: two, source: .Preview, overlays: .All, audio: .Master }
+    let none = "Output 2 fades in the length of each fade. Sound only: no Program picture. Linear curve."
+    assert fade_state(settings, [], 2) == none && fade_state(settings, [route.clone()], 2) == none
+    assert guide_say(none).es == "Salida 2: duración de cada fundido. Solo sonido: no muestra Programa. Curva lineal."
+    settings.output_durations = [freemix.protocol.FadeToBlackOutputDuration { output: two, duration_frames: 45 }]
+    route.source = .Mix(3)
+    let mixed = fade_state(settings, [route.clone()], 2)
+    assert mixed == "Output 2 fades in 45 frames of its own. Sound only: picture on mix 3. Linear curve."
+    assert guide_say(mixed).es == "Salida 2: 45 fotogramas propios. Solo sonido: imagen en mezcla 3. Curva lineal."
+    let wall = freemix.protocol.WireLogicalOutputSource.MultiView([freemix.protocol.WireLogicalOutputCell.Program].to_vec())
+    route.source = wall.clone()
+    let grid = fade_state(settings, [route.clone()], 2)
+    assert grid == "Output 2 fades in 45 frames of its own. Sound and Program cells. Linear curve."
+    assert guide_say(grid).es == "Salida 2: 45 fotogramas propios. Sonido y celdas de Programa. Curva lineal."
+    // Whatever is said fits its row, with the curve at the end.
+    settings.curve = .Smoothstep
+    for source in [freemix.protocol.WireLogicalOutputSource.Program, .Preview, .Mix(16), wall] {
+        route.source = source.clone()
+        for left_out in [false, true] {
+            settings.excluded_outputs = if left_out { [two].to_vec() } else { [] }
+            for frames in [0u32, 3_600] {
+                settings.output_durations = if frames == 0 { [] } else { [freemix.protocol.FadeToBlackOutputDuration { output: two, duration_frames: frames }].to_vec() }
+                let said = guide_say(fade_state(settings, [route.clone()], 2))
+                assert said.en.len() <= 90 && said.es.len() <= 90
+                assert said.en.ends_with("Smooth curve.") && said.es.ends_with("Curva muy suave.")
+            }
+        }
+    }
+}
+
+test "fade settings line: the state of an output is told in Arabic, and fits its row with the curve at the end" {
+    provide { WordsDisk } {
+        let .Some(root) = wt_root() else { assert false; return }
+        let (loaded, bad) = freemix.catalog.catalog_from_po("ar.po", "ar", std.sys.Fs.read_text("${root}/locale/ar.po")?)
+        assert bad.is_empty()
+        let .Some(catalog) = loaded else { assert false; return }
+        provide { StudioWords.Loaded(freemix.catalog.catalog_speech(catalog, "studio")) } {
+            let two = freemix.protocol.WireOutputId { value: 2 }
+            let route = freemix.protocol.WireLogicalOutputConfig { slot: freemix.protocol.WireLogicalOutputSlot { number: 2 }, output: two, source: .Program, overlays: .All, audio: .Master }
+            let settings = freemix.protocol.FadeToBlackSettings { curve: .Smoothstep }
+            let most = 0u64
+            for source in [freemix.protocol.WireLogicalOutputSource.Program, .Preview, .Mix(16), .MultiView([freemix.protocol.WireLogicalOutputCell.Program].to_vec())] {
+                route.source = source.clone()
+                for left_out in [false, true] {
+                    settings.excluded_outputs = if left_out { [two].to_vec() } else { [] }
+                    for frames in [0u32, 3_600] {
+                        settings.output_durations = if frames == 0 { [] } else { [freemix.protocol.FadeToBlackOutputDuration { output: two, duration_frames: frames }].to_vec() }
+                        let said = StudioWords.say(fade_state(settings, [route.clone()], 2))
+                        std.test.assert_msg(said.contains("المخرج") && said.ends_with("منحنى ناعم."), said)
+                        for word in ["Output", "Sound", "mix", "curve"] { std.test.assert_msg(!said.contains(word), said) }
+                        let count = 0u64
+                        for _ in said.chars() { count += 1 }
+                        if count > most { most = count }
+                    }
+                }
+            }
+            // Ninety take 471 of the row's 640 points, measured with another font than the Mac's.
+            assert most > 60 && most <= 100
+        }
+    }
+}

@@ -5648,6 +5648,19 @@ implementation). Each part adds its sentence here when it lands.
   often a fault made the page's helper start again, and `last_fault`, the word
   of the last reason (`[a-z_]`, 32 bytes at most), kept after the page plays
   again (IN-013). An operator's own starts do not count.
+- `FadeToBlackSettings { operation }` sets what Fade to Black does, and
+  `FadeToBlackSettingsChanged { settings }` (`fade_to_black_settings_changed`)
+  and `fade_to_black_settings` in every snapshot tell it whole: `excluded_outputs`
+  and `output_durations`, by output ID, and `curve`. The operations are
+  `fade_to_black_output` (`output`, `affected`), `fade_to_black_output_duration`
+  (`output`, `duration_frames` 1 to 3600, or null for the length of each fade) and
+  `fade_to_black_curve` (`Linear`, `EaseInOut` or `Smoothstep`). They are project
+  edits with undo that need `edit_project`, not `transition` as in 2.48; an
+  unknown output is `not_found`. A fade that runs keeps its length and curve.
+  An output left out keeps its picture and its sound, from the next frame; the
+  sound gets there within that frame, without a step. The sound of every other
+  output fades with Program. Its picture does so while it shows Program or, in a
+  grid, in the Program cells; mix 2 and up fade the picture in their own length.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

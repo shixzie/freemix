@@ -36,7 +36,7 @@ priv fn agent_synonyms(word: str) -> Vec<str> {
         "overlay" => ["overlays.", "overlaydesk."],
         "take" | "switch" => ["switcher.", "take"],
         "dissolve" | "crossfade" | "fade" | "wipe" | "mix" => ["transition"],
-        "blackout" | "ftb" => ["switcher.black"],
+        "blackout" | "ftb" => ["switcher.black", "outputs.setfade"],
         "black" => ["switcher.black"],
         "stinger" | "sting" => ["stinger"],
         "multiviewer" | "gallery" | "monitor" => ["multiview."],
