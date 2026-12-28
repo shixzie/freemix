@@ -181,7 +181,7 @@ priv fn url_script(spec: SourceSpec, listed: bool = false, described: bool = fal
         let outs = if spec.video is .Some(_) && described {
             // The copy is an output of its own, or it would be looked at too late when there is no sound.
             let sound = if spec.audio { "[out1]" } else { "" }
-            "[all]${sound};[all]split[out0][first];[first]trim=end_frame=1,showinfo=checksum=0[out${if spec.audio { 2 } else { 1 }}]"
+            "[all]${sound};[all]split[out0][first];[first]trim=end_frame=1,showinfo=checksum=0[out${if spec.audio { 2u64 } else { 1u64 }}]"
         } else if spec.video is .Some(_) && spec.audio { "[out0][out1]" } else { "[out0]" }
         let source = if spec.video is .None { "amovie" } else { "movie" }
         // FFmpeg goes by the name or the content type. This one has neither, or the first run saw the type.

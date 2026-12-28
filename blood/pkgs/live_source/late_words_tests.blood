@@ -53,7 +53,13 @@ test "late words: the FFmpeg here refuses an unknown option in those words, and 
         assert ended
         let log = last_said(id)?
         assert log.split("\n").any { line => line.starts_with("Unrecognized option 'filter_nobody_has:v'") }
-        assert !log.contains("Input #0,") && (try std.sys.Net.accept_nonblocking(listener)) is .Err(_)
+        assert !log.contains("Input #0,")
+        let called = false
+        if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(caller) {
+            called = true
+            std.sys.Net.close_quiet(move caller)
+        }
+        assert !called
         freemix.process.Processes.release(id)?
     } }
 }

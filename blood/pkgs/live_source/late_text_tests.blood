@@ -15,10 +15,10 @@ priv fn described(pixel: str, size: str) -> str { "  Stream #0:0[0x100]: Video: 
 test "late text: FFmpeg's line about a stream says whether its matrix has to be named" {
     let hd = "setparams=colorspace=bt709,"
     for (pixel, size, want) in [
-        ("yuv420p", "1280x720", hd), ("yuv420p(progressive)", "1920x1080", hd), ("yuv420p(tv, progressive)", "1920x1080", hd),
-        ("yuv420p(tv, top coded first (swapped))", "1920x1080", hd), ("yuv422p10le(tv, top first)", "1920x1080", hd), ("p010le(10 bpc, tv)", "1280x544", hd),
+        ("yuv420p", "1280x720", hd.clone()), ("yuv420p(progressive)", "1920x1080", hd.clone()), ("yuv420p(tv, progressive)", "1920x1080", hd.clone()),
+        ("yuv420p(tv, top coded first (swapped))", "1920x1080", hd.clone()), ("yuv422p10le(tv, top first)", "1920x1080", hd.clone()), ("p010le(10 bpc, tv)", "1280x544", hd.clone()),
         // The matrix is what counts, not the primaries.
-        ("yuv420p(tv, unknown/bt709/bt709, progressive)", "1920x1080", hd),
+        ("yuv420p(tv, unknown/bt709/bt709, progressive)", "1920x1080", hd.clone()),
         ("yuv420p10le(tv, unknown/bt2020/smpte2084, progressive)", "3840x2160", "setparams=colorspace=bt2020nc,"),
         ("yuv420p(tv, bt709, progressive)", "1280x720", ""), ("yuv420p(tv, smpte170m, progressive)", "1280x720", ""),
         ("yuv420p(tv, bt470bg/unknown/unknown, progressive)", "1920x1080", ""), ("yuvj420p(pc, bt470bg/unknown/unknown)", "1920x1080", ""),
@@ -30,7 +30,7 @@ test "late text: FFmpeg's line about a stream says whether its matrix has to be 
         let got = stream_label(described(pixel, size))
         assert got == .Some(want.clone())
     }
-    assert stream_label("${HD_LINE}\n") == .Some(hd) && stream_label("${SMALL_LINE}\n") == .Some("")
+    assert stream_label("${HD_LINE}\n") == .Some(hd.clone()) && stream_label("${SMALL_LINE}\n") == .Some("")
     // Not from a part of the line, not from another stream's, and not from a picture on a cover.
     for n in [0u64, 60, HD_LINE.len() - 40, HD_LINE.len()] { assert stream_label(HD_LINE[..n]) is .None }
     assert stream_label("  Stream #0:0: Audio: aac (LC), 48000 Hz, stereo, fltp\n") is .None
@@ -130,7 +130,7 @@ test "late text: without a description the filters are those of before, a moment
         send_pictures(second, 2, 7)
         assert ScreenScript.running("ffmpeg") == second && Sources.status(mute)?.state == .Playing && Sources.status(mute)?.reconnects == 0
         Sources.close(mute)?
-        let quick = spec
+        let quick = spec.clone()
         quick.stall_ms = 400
         assert late_until(quick, 0) == 300 * NS_PER_MS && late_until(spec, 7) == 9000 * NS_PER_MS + 7
     } }
