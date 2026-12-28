@@ -431,7 +431,7 @@ test "visual cue: Studio preserves six places, a full scene ID and a zero index"
     let form = ca_step_form(step)
     assert form.first == "4294967391/1/red-blue/0" && form.second == "0.000017"
     assert !ca_targeted(form.kind) && ca_firsted(form) && ca_seconded(form.kind)
-    assert ca_step_read(form) == .Ok(step)
+    assert ca_step_read(form) == .Ok(step.clone())
     form.second = "0,000017"
     assert ca_step_read(form) == .Ok(step)
     for number in ["", "-1", "1.1", "0.0000001", "9999999999999"] {

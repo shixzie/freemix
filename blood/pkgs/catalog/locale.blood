@@ -144,7 +144,7 @@ priv fn display_units(l: DisplayLocale, text: str) -> Option<str> {
         if !display_quantity(text, mut i) { continue }
         let .Some(gap) = display_unit_gap(text, i) else { continue }
         out.push(text[from..start])
-        if l.comma { out.push(text[start..i].replace(".", ",")) } else { out.push(text[start..i]) }
+        if l.comma { out.push(text[start..i].clone().replace(".", ",")) } else { out.push(text[start..i]) }
         if text.byte(i + gap) == '%' { out.push(if l.percent_space { "\u{A0}" } else { "" }) } else { out.push(text[i..i + gap]) }
         from = i + gap
         i = from

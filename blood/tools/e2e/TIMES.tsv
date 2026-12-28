@@ -69,7 +69,6 @@ restart_daemon.sh	32	1	232.5	232.5
 rtc_chromium.sh	32	2	186.1	186.2
 rtc_daemon.sh	32	1	708.8	708.8
 rtc_nat.sh	32	2	484.4	484.7
-rtc_phone.sh	32	1	91.3	91.3
 schedule_cues.sh	32	2	10.6	10.9
 schedule_late.sh	32	1	294.5	294.5
 schedule_restart.sh	32	1	137.7	137.7

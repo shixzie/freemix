@@ -5,6 +5,7 @@ priv bundle TestMediaDriver = { freemix.live_effects.Effects.Off, MediaDriver.Co
 priv bundle DetachedLiveDesks = {
     Vetting.Off,
     Admissions.Off, StingerPasses.Off, SurfaceBook.Off, ScriptDisk.Off, StatisticsDesk.Off, GuestStudio.Off, DiscFeeds.Off, TelestratorDesk.Off, SocialDesk.Off, RtmpInlets.Off, RtmpTape.Off, LutQueue.Off, DeckQueue.Off,
+    LightingQueue.Off,
 }
 priv bundle DetachedWorkers = {
     TitlePreviewQueue.Off, GradePreviewQueue.Off, DataFeeds.Off, freemix.ptz.PtzDesk.Off, ZoneFiles.Off, freemix.playback.LiveClips.Off, DetachedLiveDesks,

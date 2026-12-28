@@ -268,6 +268,25 @@ Unless a section says otherwise: no question is asked before an action, the gate
 - **Permission:** `transition` for take, update, off, next and the queue. In the tree,
   the transition, position, border and choice of outputs need `edit_project`.
 - **Commands:** `SetOverlay` and `OverlayDesk`. There are eight channels.
+- **Rules:** on and off with `SetOverlay` play the transition that the channel is set up
+  with, as take and off of `OverlayDesk` do, whoever sends it: keys, the console, HTTP or a
+  vMix function. A take with a length of more than one frame (`duration_ms` in HTTP) gives
+  the channel that length first and keeps its kind; only a channel set to cut becomes a
+  fade. Off ignores the length. Off again while it goes off ends that at once. A title on a
+  channel that cuts plays in and out by itself.
+- **Turning round:** taking the same input while it goes off, or off while it comes on,
+  goes on from the picture that is seen. A wipe or another motion goes back over its own
+  steps, a fade starts at the opacity of now, and a title goes back over its own poses
+  while its credit rolls run on. A title that is at rest, as one without a way out, stays whole.
+  Another input comes in from the beginning, and a channel that is set to cut meanwhile cuts.
+- **What cuts:** scripts, cues, saved shortcuts and triggers, and the title desk's take and
+  off, whatever the channel is set up with. An overlay of several mixes at once
+  (`SetMixOverlay`) with Main among them fades there over its own length: it ends a wipe or
+  another motion where it is, and plays no title.
+- **vMix functions:** `OverlayInputN`, `In` and `Last` bring back a channel that is going
+  off, and `Out` leaves it to end. `Off` and `AllOff` cut, also in the middle of a
+  transition; `AllOff` tries every channel and then reports the first that stayed on. On
+  the mixes 2 to 16 all of them cut.
 - **Controls:** take, update, off (with or without a transition), next; add, move and
   remove in the queue; transition and length; position; border; outputs.
 - **Shows:** wanted and confirmed state for each channel. Confirmed means the state of

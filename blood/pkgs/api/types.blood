@@ -40,7 +40,7 @@ pub fn refusal_status(code: str) -> u16 {
         "revision_conflict" => 409u16,
         "invalid_command" => 422u16,
         "not_found" => 404u16,
-        "conflict" => 409u16,
+        "conflict" | "preview_changed" => 409u16,
         "unavailable" | "outcome_unknown" | "journal_busy" => 503u16,
         "resource_exhausted" => 429u16,
         "internal" => 500u16,
@@ -197,6 +197,7 @@ pub struct ApiOverlaySetRequest {
     pub channel: u8
     pub source: Option<u64> = .None
     pub active: bool = true
+    /// The channel's new length, for a take. Its kind stays, but a channel that cuts becomes a fade.
     pub duration_ms: Option<u32> = .None
 }
 

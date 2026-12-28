@@ -316,3 +316,32 @@ test "osc receiver: the option is one explicit loopback port with a private toke
     keys.operator = freemix.auth.TokenDigest.from_token(OSC_TOKEN)
     check_osc_option(.Some(1), keys)?
 }
+
+test "osc receiver: a trigger on a slow disk is counted when its answer comes, and holds nobody up" {
+    provide { OscWire.Memory, std.sys.MemFs, freemix.control.ControlMemoryRig } {
+        provide { OscSlow } { provide { OscNet } {
+            provide { OscReceiver.Live(osc_config()) } {
+                let input = freemix.ingress.Authority.snapshot()?.inputs[1].input
+                let revision = osc_save(1, "cut-to", .Input(input), true)?
+                let _ = OscReceiver.open()?
+                OscDisk.slow(true)
+                let quiet = OscReport { port: .Some(9_100) }
+                assert osc_hear(osc_press("cut-to", "a", revision, "-", .None)?.view_of(), 100) == .None && OscReceiver.report() == quiet
+                // Sent again, it is still the same one trigger.
+                assert osc_hear(osc_press("cut-to", "a", revision, "-", .None)?.view_of(), 200) == .None && OscDisk.land()
+                OscReceiver.poll_once(300)
+                assert OscReceiver.report().last == .Some(.Accepted) && OscReceiver.report().accepted == 1
+                assert freemix.ingress.Authority.snapshot()?.desired_program == input
+                // Refused when its turn came.
+                assert osc_hear(osc_press("cut-to", "b", revision, "-", .None)?.view_of(), 400) == .Some(.Accepted) && OscDisk.land()
+                OscReceiver.poll_once(500)
+                assert OscReceiver.report().last == .Some(.Refused(.Rejected)) && OscReceiver.report().refused == 1
+                // Never answered.
+                let _ = osc_hear(osc_press("cut-to", "c", revision + 1, "-", .None)?.view_of(), 600)
+                for now in 1..=21 { OscReceiver.poll_once(600 + now * 500) }
+                let report = OscReceiver.report()
+                assert report.last == .Some(.Unknown) && report.accepted == 1 && report.refused == 1
+            }
+        } }
+    }
+}

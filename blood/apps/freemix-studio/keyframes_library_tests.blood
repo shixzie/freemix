@@ -54,7 +54,7 @@ test "keyframe library: damage, a locked file and invalid names never overwrite 
         assert !std.sys.Fs.exists("/home/show/new")?
         let sibling = std.path.OsPath.from_str("${KFL_FILE}.lock")
         let lock = std.sys.Fs.open_mode_os(sibling, .ReadWriteCreateNoFollow, 0o600)?
-        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+        assert (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_ok()
         assert (try kf_store_work(file, .Remove(m.clone()))) is .Err(.Locked)
         std.sys.Fs.close_quiet(move lock)
         assert std.sys.Fs.read_text(KFL_FILE)? == prior

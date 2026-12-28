@@ -203,7 +203,7 @@ async function act(op){
   arm(false);
   let status=0;
   try{status=(await fetch('/tally/do',{method:'POST',body:new URLSearchParams({csrf:key,op,input:focus}),cache:'no-store',credentials:'same-origin',redirect:'error',signal:AbortSignal.timeout(SILENCE)})).status;}catch(e){}
-  if(status!==204)ask.textContent=status?t('Refused. Nothing changed.','Rechazado. No ha cambiado nada.'):t('No answer. Look at the light before you repeat it.','Sin respuesta. Mira la luz antes de repetirlo.');
+  if(status!==204)ask.textContent=status===503?t('The show did not confirm this. Look before you repeat it.','La producci\u00f3n no lo confirm\u00f3. Mira antes de repetirlo.'):status?t('Refused. Nothing changed.','Rechazado. No ha cambiado nada.'):t('No answer. Look at the light before you repeat it.','Sin respuesta. Mira la luz antes de repetirlo.');
 }
 
 async function awake(){

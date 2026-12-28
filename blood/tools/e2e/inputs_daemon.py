@@ -117,6 +117,9 @@ def main():
     slides = [(p[0] - 20, n) for p, n in rows if p and p[0] > 20]
     note("slides: " + " ".join("%dx%d" % s for s in slides))
     turn = next((i for i, (s, n) in enumerate(slides) if i and s != slides[i - 1][0] % 5 + 1), len(slides))
+    # A list that is replaced while slide 4 is on air goes on with its third, slide 5, as the folder would have. Then only
+    # the short stay of slide 4 shows where the new list began.
+    if turn > 1 and [s for s, _ in slides[turn - 2:turn]] == [4, 5] and slides[turn - 2][1] < HOLD: turn -= 1
     first, second = slides[:turn], slides[turn:]
     check("the folder's slides come in the order of their names", len(first) >= 5, [s for s, _ in first])
     after = {4: 2, 2: 5, 5: 4}

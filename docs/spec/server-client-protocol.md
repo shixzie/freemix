@@ -5024,6 +5024,17 @@ realized Program/Preview tally borders, the wall clock in UTC, and stereo
 meters from persisted strip gain, mute, and balance. An unconfigured slot is
 refused with `not_found`; `freemix-cli remote-multiview-frame` fetches one live
 frame and writes it as PNG or PPM.
+A picture is the wall of the engine frame that it names: sources, labels and
+tally are those that every output shows on that frame. The daemon draws walls
+within a frame only. A request gets the newest frame's wall if that is drawn
+already and nothing has been changed since, and otherwise waits for a coming
+frame; a command that has landed in between is never seen in it early, and one
+frame number never stands for two different pictures of one wall at one size.
+One frame draws at most two walls for clients, each size once, and fewer while
+the show is short of time. The rest wait their turn, oldest first; until then a
+client keeps the last picture it got, whose number says how old it is. A
+session that asks for the same wall again while it waits is answered for its
+newest request only.
 
 Protocol 2.185 adds multiview click/touch-to-Preview dispatch and explicit
 multiview request authorization (SW-011): `multiview_request` gains

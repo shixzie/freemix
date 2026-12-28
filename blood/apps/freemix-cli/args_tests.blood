@@ -61,7 +61,7 @@ test "args: new takes font files for a newsroom, in any order" {
 test "args: new saves a portrait show at its exact rate and refuses invalid video before creating files" {
     provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         let path = "/portrait.freemix"
-        let created = run_cli(["new", path, "--video", "1080x1920@60000/1001", "--name", "Phone"].to_vec())
+        let created = run_cli(["new", path.clone(), "--video", "1080x1920@60000/1001", "--name", "Phone"].to_vec())
         assert created.exit_code == 0
         let p = load_session(path)?.project
         assert p.name == "Phone" && p.settings.video.dims == freemix.types.VideoDimensions { width: 1080, height: 1920 }
