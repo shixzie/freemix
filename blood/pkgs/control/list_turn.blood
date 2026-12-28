@@ -1,0 +1,60 @@
+namespace freemix.control
+
+// A list that reached the end of its item changes the project as a command does, so it waits for the disk as well.
+// It lets the commands go first that were in the host's queue when it first asked, and goes before all that came later.
+// Its turn is lost as soon as it does not ask in a frame, for example because a Pause stopped it.
+
+/// The host's queue of commands, counted since the start.
+pub struct CommandQueue {
+    pub ended: u64 = 0
+    /// Those that have ended and those that wait.
+    pub taken: u64 = 0
+}
+
+priv struct ListTurn {
+    input: freemix.types.InputId
+    /// It comes after so many commands.
+    after: u64
+    /// In this frame, or in the last one if this has not come to it yet.
+    asked: bool = true
+}
+
+/// The host tells it before each frame, and changes nothing in its queue until the frame is done.
+pub fn ControlCore.note_commands(mut core: ControlCore, queue: CommandQueue) {
+    core.commands = queue
+    core.list_turns.retain { row => row.asked }
+    for row in mut core.list_turns { row.asked = false }
+}
+
+/// The list of `input` asks for the journal. False: commands go first, and it asks again in the next frame.
+pub fn ControlCore.ask_list_turn(mut core: ControlCore, input: freemix.types.InputId) -> bool {
+    let ended = core.commands.ended
+    for row in mut core.list_turns {
+        if row.input == input {
+            row.asked = true
+            return ended >= row.after
+        }
+    }
+    let after = core.commands.taken
+    core.list_turns.push(ListTurn { input, after })
+    ended >= after
+}
+
+/// The list has changed its item, or could not.
+pub fn ControlCore.end_list_turn(mut core: ControlCore, input: freemix.types.InputId) {
+    core.list_turns.retain { row => row.input != input }
+}
+
+/// No frame comes any more in which a list could ask.
+pub fn ControlCore.drop_list_turns(mut core: ControlCore) { core.list_turns = [] }
+
+/// After how many commands the first list comes that asked. None: no list waits.
+pub fn ControlCore.list_comes_after(core: ControlCore) -> Option<u64> {
+    let first: Option<u64> = .None
+    for row in core.list_turns {
+        if !row.asked { continue }
+        if first is .Some(after) && after <= row.after { continue }
+        first = .Some(row.after)
+    }
+    first
+}

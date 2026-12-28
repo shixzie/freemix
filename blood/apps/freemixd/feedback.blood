@@ -2,7 +2,7 @@ namespace freemixd_main
 
 priv enum AdvanceTurn {
     Taken
-    /// The journal is at another append, or commands wait for it. They were pressed first.
+    /// The journal is at another append, or commands wait for it that were pressed first.
     Busy
     Failed
 }
@@ -12,7 +12,7 @@ priv enum AdvanceTurn {
 priv fn auto_advance(mut core: freemix.control.ControlCore, input: freemix.types.InputId, from: u32) -> AdvanceTurn
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
     // Also when the disk has just finished: a Pause must stop this item and not the next one.
-    if core.commands_wait() { return .Busy }
+    if !core.ask_list_turn(input) { return .Busy }
     let caller = freemix.ingress.CallerContext { principal_id: 5, session_id: 5, role: .Operator, via: .Some(.Playout) }
     let id = caller.scoped_key("advance-${core.server.log_id}-${input.value}-${core.now_frame}")
     let cmd = freemix.protocol.CommandMessage {
@@ -24,11 +24,11 @@ priv fn auto_advance(mut core: freemix.control.ControlCore, input: freemix.types
     let now = core.now_ms
     let before = core.revision()
     let result = try freemix.control.control_submit_at(mut core, caller, cmd, now)
-    if result is .Err(.Pending) {
-        // Under way: the item has changed long before the reader asks again.
-        if core.in_flight(cmd.idempotency_key) { return .Taken }
-        return .Busy
-    }
+    // It keeps its place while something else is at the journal.
+    if result is .Err(.Pending) && !core.in_flight(cmd.idempotency_key) { return .Busy }
+    core.end_list_turn(input)
+    // Under way: the item has changed long before the reader asks again.
+    if result is .Err(.Pending) { return .Taken }
     if result is .Ok(.Accepted { .. }) && core.revision() > before { .Taken } else { .Failed }
 }
 

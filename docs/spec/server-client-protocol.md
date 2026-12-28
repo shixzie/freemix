@@ -3726,6 +3726,10 @@ schema 77).
   the steps of a cue after a wait act as they are written. A Restart so
   cannot repeat an item from inside its transition. A Pause is not left
   out: at the hand-over it stops the item that has just begun.
+- A list's own change of item is written like a command. While commands
+  wait for a slow disk it goes after those that were in the queue when the
+  item ended, and before all that came later. A command that stops the list
+  in between, such as a Pause, ends that wait.
 - The native daemon composites the outgoing and incoming decoders on the
   CPU into the list input's picture and mixes their sound with the
   transition's gains; the next item's file is opened ahead (prefetched) so

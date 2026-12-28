@@ -212,8 +212,9 @@ pub struct ControlCore {
     priv deciding: Option<DecisionFlight> = .None
     priv lost_decisions: Vec<str> = []
     priv decision_waits: bool = false
-    /// See `ControlCore.commands_wait`.
-    priv queued: bool = false
+    /// See list_turn.blood.
+    priv commands: CommandQueue = CommandQueue {}
+    priv list_turns: Vec<ListTurn> = []
     priv published: Option<bool> = .None
     /// The appends of the writer that have ended, for `ShowMark`.
     priv appends: u64 = 0

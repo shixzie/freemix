@@ -31,12 +31,6 @@ priv fn decision_now(mut core: ControlCore, key: str) -> Option<DecisionStep> {
 /// For an edit that found the journal busy and is not in the host's queue of commands.
 pub fn ControlCore.want_journal_turn(mut core: ControlCore) { core.decision_waits = true }
 
-/// The host says whether commands of its clients wait for the journal.
-pub fn ControlCore.note_commands(mut core: ControlCore, wait: bool) { core.queued = wait }
-
-/// What the show would do by itself then leaves the journal to them: they were pressed first.
-pub fn ControlCore.commands_wait(core: ControlCore) -> bool { core.queued }
-
 /// Whether an action found the journal busy since the last call. Then the next free place in it is the action's.
 pub fn ControlCore.take_decision_turn(mut core: ControlCore) -> bool {
     let waited = core.decision_waits

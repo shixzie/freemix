@@ -1,0 +1,40 @@
+namespace freemix.control
+
+priv fn ltu_list(value: u64) -> freemix.types.InputId { freemix.types.InputId { value } }
+
+test "list turn: a list waits for the commands that came before it asked and for none that came later" {
+    let core = aat_loose()?
+    // Nothing waits: it goes at once.
+    core.note_commands(CommandQueue { ended: 4, taken: 4 })
+    assert core.list_comes_after().is_none() && core.ask_list_turn(ltu_list(1))
+    core.end_list_turn(ltu_list(1))
+    assert core.list_comes_after().is_none()
+    core.note_commands(CommandQueue { ended: 4, taken: 6 })
+    assert !core.ask_list_turn(ltu_list(1)) && core.list_comes_after() == .Some(6)
+    // More commands come with each frame, and its place stays.
+    core.note_commands(CommandQueue { ended: 5, taken: 9 })
+    assert !core.ask_list_turn(ltu_list(1)) && core.list_comes_after() == .Some(6)
+    // Another list has its own place, and the first of them counts.
+    assert !core.ask_list_turn(ltu_list(2)) && core.list_comes_after() == .Some(6)
+    core.note_commands(CommandQueue { ended: 6, taken: 12 })
+    assert core.ask_list_turn(ltu_list(1)) && !core.ask_list_turn(ltu_list(2))
+    core.end_list_turn(ltu_list(1))
+    assert core.list_comes_after() == .Some(9)
+    // Its next item is another question.
+    assert !core.ask_list_turn(ltu_list(1))
+    core.end_list_turn(ltu_list(2))
+    assert core.list_comes_after() == .Some(12)
+}
+
+test "list turn: a list that does not ask in a frame has lost its place" {
+    let core = aat_loose()?
+    core.note_commands(CommandQueue { ended: 0, taken: 1 })
+    assert !core.ask_list_turn(ltu_list(1)) && core.list_comes_after() == .Some(1)
+    // The next frame comes and it says nothing.
+    core.note_commands(CommandQueue { ended: 1, taken: 3 })
+    assert core.list_comes_after().is_none()
+    core.note_commands(CommandQueue { ended: 1, taken: 3 })
+    assert !core.ask_list_turn(ltu_list(1)) && core.list_comes_after() == .Some(3)
+    core.drop_list_turns()
+    assert core.list_comes_after().is_none()
+}
