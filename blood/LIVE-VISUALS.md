@@ -133,7 +133,20 @@ layer's ordinary input supplies its plain picture when needed. Replacing
 an input invalidates its grant. For an ISF file, `images` lists approved
 PNG or JPEG file names in that directory. Optional `follow: true` also
 allows edits to those named ISF resources. A candidate must compile and
-warm up before replacing the previous renderer.
+warm up before replacing the previous renderer. It compiles as soon as
+the file is saved, so an error is reported at once. It warms up on the
+pictures of the effect: an edit saved while the layer is off the air, or
+between the fades of a transition, waits and takes over a few pictures
+after the effect is drawn again. A newer save replaces an edit that
+waits, of the same effect or of another: it is compiled within seconds
+too, and the one that waited is started again later. While an edit waits
+its slot has the `show.visual_notice` "shader edit waits for airtime".
+If several edited effects wait, one whose edit has to be started again
+must first be drawn for two seconds, and then compiles. Short fades add
+up while the effect whose edit is ready is not drawn itself. Each further
+time that this ends without the edit being applied, it must be drawn
+twice as long. So transitions used in turn all get their edits, and so
+does one with short fades beside an edited effect that nobody uses.
 
 Use 1–30 ASCII letters, digits, hyphens or underscores for the key.
 In the Visual plug-in section set the key, enable it, and choose the
