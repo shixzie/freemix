@@ -516,8 +516,8 @@ fn draw_text_in_rect(
     let baseline = face_baseline(assets, block.faces[0], block.metrics)
     let placed: Vec<PlacedGlyph> = []
     let line_height = block.laid.line_height_px.to_i64()
-    let next_y = clip.y + (roll_origin(ticker, box_h, block.roll_text(shadow_y), mut notes.rolls) ??
-        align_block_y(block.laid.height_px, box_h, style.alignment.vertical))
+    let rolled = roll_origin(ticker, box_h, block.roll_text(shadow_y), mut notes.rolls)
+    let next_y = clip.y + (rolled ?? align_block_y(block.laid.height_px, box_h, style.alignment.vertical))
     for line in block.laid.lines {
         let line_y = next_y
         next_y += line_height
