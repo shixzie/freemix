@@ -3,7 +3,7 @@ namespace freemix.engine
 priv fn pg_box(x: u32, y: u32, width: u32, height: u32) -> freemix.model.CustomGuide { freemix.model.CustomGuide { x, y, width, height } }
 
 priv fn pg_why(show: ShowState, guides: freemix.model.SafeAreaGuideSelection) -> (str, str) {
-    let out = refused(show, .SetProjectGuides { guides })
+    let out = refused(show, .SetProjectGuides { guides: guides.clone() })
     let .Some(why) = out.rejection else { return ("", "") }
     (why.fields[0].code.clone(), why.message.clone())
 }

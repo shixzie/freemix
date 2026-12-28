@@ -27,6 +27,6 @@ test "project guides: unknown words, bad boxes and repetitions are refused in wo
     let words: Vec<str> = []
     for i in 1..=9 { words.push("box:0,0,${i},1") }
     assert (try read_guides(words)).is_err()
-    let _ = words.pop()
+    let _ = words.pop()?
     assert read_guides(words)?.custom.len() == freemix.protocol.MAX_GUIDE_BOXES
 }
