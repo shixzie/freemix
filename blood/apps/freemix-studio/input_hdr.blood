@@ -7,5 +7,20 @@ priv fn input_hdr_text(hdr: freemix.protocol.InputHdr) -> freemix.ui.GuideText {
         .FilterMissing => freemix.ui.guide_text("HDR not converted: the server's FFmpeg lacks a filter", "HDR sin convertir: al FFmpeg del servidor le falta un filtro"),
         .TableFailed => freemix.ui.guide_text("HDR not converted: the server could not write the table for it", "HDR sin convertir: el servidor no pudo escribir la tabla"),
         .CodingUnsupported => freemix.ui.guide_text("HDR not converted: its color coding is not supported", "HDR sin convertir: su codificación de color no es compatible"),
+        .SwitchedOff => freemix.ui.guide_text("HDR not converted: switched off for this input", "HDR sin convertir: desactivado para esta entrada"),
     }
+}
+
+/// The button appears where there is HDR, or where there would be some that is not to be converted.
+priv fn offers_hdr(row: Option<freemix.protocol.InputStatus>) -> bool {
+    row is .Some(input) && input.shows.is_none() && (input.lifecycle.hdr.is_some() || input.lifecycle.keeps_hdr())
+}
+
+priv fn paint_hdr(p: InputPage, row: Option<freemix.protocol.InputStatus>, allowed: bool) needs { OutputKit, StudioWords } {
+    let offered = offers_hdr(row)
+    let kept = row is .Some(input) && input.lifecycle.keeps_hdr()
+    OutputKit.hide(p.hdr, !offered)
+    OutputKit.frame(p.detail.view, spot(20.0, 271.0, if offered { 208.0 } else { 350.0 }, 18.0))
+    OutputKit.title(p.hdr, words(guide_label(if kept { "Convert HDR" } else { "Don't convert HDR" }, p.lang)))
+    OutputKit.enable(p.hdr, offered && allowed)
 }

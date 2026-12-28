@@ -107,6 +107,8 @@ pub struct ApiInputView {
     @std.Json(omit_empty: true) pub hdr_reason: Option<str> = .None
     /// Plays a network stream that has no sound.
     pub silent: bool = false
+    /// True or absent: HDR of this input is to be shown as it is.
+    @std.Json(omit_empty: true) pub hdr_unconverted: Option<bool> = .None
     /// Frames that it is shown and heard late.
     pub delay_frames: u32 = 0
     /// Only of a virtual input, and then whole.
@@ -246,7 +248,7 @@ pub fn api_input_view(status: freemix.protocol.InputStatus) -> ApiInputView {
         color_label: status.lifecycle.color_label.clone(),
         paused: status.lifecycle.paused,
         closed: status.lifecycle.closed,
-        hdr: status.lifecycle.hdr.clone(), hdr_reason: status.lifecycle.hdr_reason.clone(),
+        hdr: status.lifecycle.hdr.clone(), hdr_reason: status.lifecycle.hdr_reason.clone(), hdr_unconverted: status.lifecycle.hdr_unconverted,
         offline: status.lifecycle.offline.clone(),
         preparing: status.lifecycle.preparing,
         silent: status.lifecycle.silent,

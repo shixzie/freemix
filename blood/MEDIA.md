@@ -101,21 +101,28 @@ wrong in every player that follows this rule. To mark such an H.264 file
 without encoding it again:
 `ffmpeg -i in.mp4 -map 0 -c copy -bsf:v h264_metadata=matrix_coefficients=6 out.mp4`.
 
-Network streams follow the same rule. FreeMix learns what a stream is from the
-connection that plays it, so this takes no second connection. It needs FFmpeg
-7.0 or newer, which can read its filters after it has opened the stream.
-Versions 7.1.5 and 9.1 were tried. An older FFmpeg shows HD streams that name
-no matrix in the colors of BT.601; `freemix-cli doctor` says so. The same is
-true, with any FFmpeg, of senders that publish to FreeMix's own RTMP and SRT
-listeners. Have such a sender name its matrix.
+`freemix-cli import-hap` follows this rule too, so a clip and its HAP copy
+have the same colors. A HAP file carries no matrix, so a copy of an unmarked HD
+clip that an earlier version made keeps its old, too bright greens. Import the
+clip again. HDR clips are refused by `import-hap`.
 
-An ordinary show works in 8-bit BT.709. A clip or stream that is marked as
-PQ or HLG is converted for it, with the curves that a linear show uses, so it
-looks the same in both. White of 203 cd/m2 becomes 211 of 255 from PQ and 241
-from HLG. Light above 1000 cd/m2 is lost in PQ. Before, HDR was shown without
-conversion, flat and pale; a show that had been corrected by hand for that is
-now too bright and too colorful, and needs its correction taken out. SDR is
-not touched.
+Network streams follow the same rule, in ordinary and in linear shows. FreeMix
+learns what a stream is from the connection that plays it, so this takes no
+second connection. It needs FFmpeg 7.0 or newer, which can read its filters
+after it has opened the stream. Versions 7.1.5 and 9.1 were tried. An older
+FFmpeg shows HD streams that name no matrix in the colors of BT.601;
+`freemix-cli doctor` says so. The same is true, with any FFmpeg, of senders
+that publish to FreeMix's own RTMP and SRT listeners. Have such a sender name
+its matrix.
+
+An ordinary show works in 8-bit BT.709. A clip that is marked as PQ or HLG is
+converted for it, and so is a stream that FreeMix fetches from an address (not
+one that is sent to FreeMix, see below), with the curves that a linear show
+uses, so it looks the same in both. White of 203 cd/m2 becomes 211 of 255 from
+PQ and 241 from HLG. Light above 1000 cd/m2 is lost in PQ. Before, HDR was
+shown without conversion, flat and pale; a show that had been corrected by
+hand for that is now too bright and too colorful, and needs its correction
+taken out. SDR is not touched.
 
 How exact this is. Greys, whites and skin are within 2 codes of 255 of what a
 linear show makes, and so are most colors: 95 of 100 colors taken at random
@@ -127,6 +134,48 @@ little red. The worst found among 400,000 was 26 in PQ, a light cyan with too
 much red, and 13 in HLG. Use `--linear-video` where that matters: it has no
 table. The test `hdr match` holds these bounds for 12 colors of each kind,
 through the real FFmpeg and beside a linear show.
+
+How fast this is. Converting costs much more than playing the same file as SDR.
+Measured on four arm64 processors (a server with Neoverse N1), on 28 December
+2026, with FFmpeg 9.1, the reader's own filters and its two filter threads. One
+HEVC clip in 10 bits at a time, as fast as it would go, the better of two runs.
+No show was running, but other work took a small part of the computer:
+
+| Clip and show | Without conversion | Converted |
+|---|---|---|
+| 1080p in a 1080p show | 67 pictures a second, 48 ms of processor time each | 21 pictures a second, 116 ms |
+| UHD in a 1080p show | 21 pictures a second, 162 ms | 14 pictures a second, 227 ms |
+| UHD in a UHD show | 17 pictures a second, 191 ms | 6 pictures a second, 454 ms |
+
+These figures are for FFmpeg alone; a running show needs processor time as
+well. So this computer does not keep up with a single converted 1080p clip, not
+even at 25 pictures a second, and it does not play this UHD clip at 25 without
+conversion either. Try your own clips on your own computer before a show, and
+convert a clip that is too slow to SDR beforehand, or show it unconverted (see
+below). The same rows for an x86-64 computer are still to be measured. The
+conversion works at the size of the show, so a clip that is enlarged costs as
+much as one of the show's size.
+
+A PQ or HLG clip that played smoothly before, with flat colors, may now
+stutter, because it is converted. The sound drops out with the picture. A
+network stream cannot wait: if it is converted too slowly, it falls behind and
+may lose pictures or its connection.
+
+You can switch the conversion off for one input. HDR then looks flat and pale,
+as it did before FreeMix converted it, and costs no more than SDR of the same
+size and coding:
+
+- `freemix-cli remote ... input hdr ID unconverted`, and `convert` to undo it.
+- In Studio, on the Inputs page, `Don't convert HDR`. The button is there for an
+  input that is HDR, and for one whose conversion is switched off.
+- For an agent, `inputs.setHdr`.
+
+The choice is saved with the project, and undo takes it back. You can make it
+at any time, also before the input shows anything. If the input is HDR and
+running, a clip goes on from its place with a new decoder, a network stream is
+opened again. Until then the last picture stays and there is no sound, so do it
+before the input is on air. A virtual input shows what its source shows; set it
+there. In a linear show it changes nothing.
 
 The table is made once in each run of the daemon for each kind of HDR (PQ or
 HLG, and each set of primaries). That takes one to two seconds of processor
@@ -152,10 +201,14 @@ converted` beside such an input, or why it is not converted:
 | `filter_missing` | Install a full FFmpeg. It needs the filters `nullsrc`, `geq`, `movie` and `haldclut` |
 | `table_failed` | Make room in the folder for temporary files (`TMPDIR`, else `/tmp`), or have it at a place where not everybody may rename folders: a folder that all may write to needs the sticky bit, as `/tmp` has. Then reopen the input. A clip in a loop tries again by itself at its next pass |
 | `coding_unsupported` | Convert the file first. ICtCp and BT.2020 with constant luminance are not converted |
+| `switched_off` | Somebody switched the conversion off for this input: `input hdr ID convert` |
 
 These are shown as before and named nowhere: still pictures, BT.2020 without
 an HDR curve, Dolby Vision files that carry no PQ or HLG mark (profile 5), and
-HDR streams on an FFmpeg older than 7.0.
+HDR streams on an FFmpeg older than 7.0. The same goes for HDR that is sent to
+FreeMix's own RTMP and SRT listeners, with any FFmpeg: it is not converted,
+looks flat and pale, and no surface says so. Have such a sender send SDR, or
+let FreeMix fetch the stream from a media server.
 
 Color is read where the file places it. FreeMix takes the chroma location from
 ffprobe: left for most H.264, HEVC and MPEG-2, center for Motion JPEG, top

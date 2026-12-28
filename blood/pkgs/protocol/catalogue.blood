@@ -92,6 +92,8 @@ pub enum InputCommand {
     Delay { input: WireInputId, frames: u32 }
     /// Only for a slideshow.
     Slides { input: WireInputId, pace: WireSlidePace }
+    /// Show PQ and HLG of this input as they are, or convert them for an ordinary show.
+    Hdr { input: WireInputId, unconverted: bool }
 }
 
 pub fn InputCommand.token(cmd: InputCommand) -> str {
@@ -113,6 +115,7 @@ pub fn InputCommand.token(cmd: InputCommand) -> str {
         .Look { .. } => "input_look_set",
         .Delay { .. } => "input_video_delay_set",
         .Slides { .. } => "input_slides_set",
+        .Hdr { .. } => "input_hdr_set",
     }
 }
 
@@ -214,7 +217,7 @@ pub fn InputCommand.validate(cmd: InputCommand) fails { WireError } {
         .Replace { input, source } => input.value != 0 && (source_valid(source) ||
             (source is .Media { uri } && valid_import_path(uri))),
         .Category { input, category } => input.value != 0 && category != .Some(0),
-        .Color { input, .. } | .Pause { input, .. } | .Close { input, .. } | .Freeze { input, .. } => input.value != 0,
+        .Color { input, .. } | .Pause { input, .. } | .Close { input, .. } | .Freeze { input, .. } | .Hdr { input, .. } => input.value != 0,
         .Categories { categories } => categories_valid(categories),
         // Item validation belongs to the ordered planner. Rejecting one
         // malformed row here would discard the rest of the batch.
@@ -367,6 +370,8 @@ priv fn validate_public_row(row: InputStatus) fails { WireError } {
     if (state.hdr.is_some() || state.hdr_reason.is_some()) && (state.closed || state.hdr_view().is_none()) {
         fail catalogue_error("hdr")
     }
+    // Absent is the one way to say no.
+    if state.hdr_unconverted == .Some(false) { fail catalogue_error("hdr_unconverted") }
     match state.color_label {
         "none" | "red" | "orange" | "yellow" | "green" | "teal" | "blue" | "purple" | "pink" => {},
         _ => fail catalogue_error("input_color"),

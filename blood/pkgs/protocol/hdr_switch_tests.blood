@@ -1,0 +1,36 @@
+namespace freemix.protocol
+
+test "hdr switch: the command is one fixed text, and neither input zero nor another kind of value passes" {
+    let on = InputCommand.Hdr { input: id1(), unconverted: true }
+    assert std.json.encode(on) == "{\"Hdr\":{\"input\":1,\"unconverted\":true}}"
+    assert on.token() == "input_hdr_set" && !on.is_live() && !on.requests_import()
+    for unconverted in [true, false] {
+        let msg = ClientMessage.Command(media_command(.Inputs { operation: .Hdr { input: id1(), unconverted } }))
+        let line = encode_client_line(msg)?
+        assert decode_client_line(line)? == msg
+        assert (try decode_client_line(std.text.replace(line, "\"unconverted\":${unconverted}", "\"unconverted\":\"yes\""))).is_err()
+        assert (try decode_client_line(std.text.replace(line, "\"Hdr\":{\"input\":1", "\"Hdr\":{\"input\":0"))).is_err()
+        let nobody = ClientMessage.Command(media_command(.Inputs { operation: .Hdr { input: WireInputId { value: 0 }, unconverted } }))
+        assert (try encode_client_line(nobody)).is_err()
+    }
+}
+
+test "hdr switch: a row says that the choice is on in one way, whatever its pictures are" {
+    let row = catalogue_row(1).row
+    assert !row.lifecycle.keeps_hdr() && !std.json.encode(row).contains("hdr")
+    row.lifecycle.hdr_unconverted = .Some(true)
+    // Also on a closed input, which has no pictures.
+    for closed in [true, false] {
+        row.lifecycle.closed = closed
+        validate_catalogue([row.clone()], [])?
+        let text = std.json.encode(row)
+        assert text.contains("\"hdr_unconverted\":true") && std.json.decode<InputStatus>(text)? == row
+        assert row.lifecycle.keeps_hdr() && row.lifecycle.hdr_view().is_none()
+    }
+    row.lifecycle.set_hdr(.Some(.SwitchedOff))
+    assert row.lifecycle.hdr == .Some("hdr_unmapped") && row.lifecycle.hdr_reason == .Some("switched_off")
+    validate_catalogue([row.clone()], [])?
+    assert row.lifecycle.hdr_view() == .Some(.SwitchedOff)
+    row.lifecycle.hdr_unconverted = .Some(false)
+    assert !row.lifecycle.keeps_hdr() && (try validate_catalogue([row.clone()], [])).is_err()
+}

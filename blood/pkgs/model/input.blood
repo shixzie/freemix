@@ -932,10 +932,12 @@ pub struct InputLifecycle {
     pub color: Option<InputColorLabel> = Option.None
     pub paused: bool = false
     pub closed: bool = false
+    /// Show PQ and HLG as they are, flat and pale, instead of converting them for an ordinary show.
+    pub hdr_unconverted: bool = false
 }
 
 pub fn InputLifecycle.is_default(lifecycle: InputLifecycle) -> bool {
-    lifecycle.category is Option.None && lifecycle.color is Option.None && !lifecycle.paused && !lifecycle.closed
+    lifecycle.category is Option.None && lifecycle.color is Option.None && !lifecycle.paused && !lifecycle.closed && !lifecycle.hdr_unconverted
 }
 
 /// Lifecycle entry paired with its input id.

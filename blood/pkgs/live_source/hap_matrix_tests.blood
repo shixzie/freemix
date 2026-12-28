@@ -1,0 +1,62 @@
+namespace freemix.live_source
+
+test "HAP import: an HD picture that names no matrix gets the one that a show gives it, and nothing else changes" {
+    let clip = hap_read_report(HAP_SOURCE_REPORT)?
+    for (width, height, space, wanted) in [
+        (1280u64, 720u64, "", "setparams=colorspace=bt709,format=rgba"), (1280, 720, "unknown", "setparams=colorspace=bt709,format=rgba"),
+        // Fewer lines and HD all the same.
+        (1280, 544, "", "setparams=colorspace=bt709,format=rgba"), (720, 576, "", ""), (64, 48, "", ""),
+        (1280, 720, "bt709", ""), (1280, 720, "smpte170m", ""),
+    ] {
+        clip.stream.width = .Some(width)
+        clip.stream.height = .Some(height)
+        clip.stream.color_space = if space.is_empty() { .None } else { .Some(space.clone()) }
+        for kind in [HapFormat.Hap, HapFormat.Q, HapFormat.Alpha] {
+            let args = hap_args(hap_plan(clip, kind)?, true)?
+            let found = "".clone()
+            for i in 0..args.len() { if args[i] == "-vf" { found = args[i + 1].clone() } }
+            std.test.assert_eq("${width}x${height} '${space}'", found, wanted)
+        }
+    }
+    // RGB has no matrix, and textures that are copied are not touched.
+    clip.stream.width = .Some(1280)
+    clip.stream.height = .Some(720)
+    clip.stream.color_space = .None
+    clip.stream.pixel_format = .Some("rgba")
+    assert !hap_args(hap_plan(clip, .Auto)?, true)?.contains("-vf")
+    let copied = hap_read_report(hap_movie_report().replace("\"width\":64", "\"width\":1280").replace("\"height\":48", "\"height\":720"))?
+    let plan = hap_plan(copied, .Auto)?
+    assert plan.copy_video && !hap_args(plan, true)?.contains("-vf")
+}
+
+test "HAP import: the copy of an HD clip that names no matrix has the clip's colours" {
+    provide { Host, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        if !format_tools()? { return }
+        // Few builds have this encoder, so its absence is no fault even where FFmpeg is required.
+        if !output_of(["-hide_banner", "-encoders"]).contains(" hap ") {
+            std.sys.Stdio.eprintln("HAP matrix: skipped, this FFmpeg cannot write HAP")
+            return
+        }
+        let dir = std.test.TempDir.with_prefix("fmhapmatrix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        for clip in [
+            MatrixClip { name: "untagged-720.mp4" }, MatrixClip { name: "tagged-720.mp4", said: "bt709" },
+            MatrixClip { name: "film.mp4", height: 544 }, MatrixClip { name: "untagged-576.mp4", width: 720, height: 576, made: "smpte170m" },
+            MatrixClip { name: "old-matrix-720.mp4", made: "smpte170m", said: "smpte170m" },
+        ] {
+            let made = std.path.join(std.test.TempDir.path(dir), clip.name)
+            if !make_matrix_clip(made, clip)? {
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
+                std.sys.Stdio.eprintln("HAP matrix ${clip.name}: skipped, this FFmpeg cannot write it")
+                continue
+            }
+            let path = std.sys.Fs.resolve(made)?
+            let c = Canvas { width: 64, height: 64, rate: freemix.types.FPS_25 }
+            let copy = import_hap(path, .Hap, false, HAP_MAX_BYTES, |_| true)?.path
+            let (own, taken) = (colour_error(first_picture(path, c)?, c), colour_error(first_picture(copy, c)?, c))
+            std.sys.Stdio.eprintln("HAP matrix ${clip.name}: the clip is ${own} codes off, its copy ${taken}")
+            // The textures have 5 or 6 bits for a colour. Without a matrix green is 22 off.
+            assert own <= 3 && taken <= 5
+        }
+    } } }
+}

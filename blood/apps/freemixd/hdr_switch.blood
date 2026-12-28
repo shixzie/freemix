@@ -1,0 +1,12 @@
+namespace freemixd_main
+
+/// Tells every reader of an input whether its HDR is to be shown unconverted. Asked for each tick, since readers come
+/// and go with items, takes and channel maps; a reader that knows it already does nothing.
+priv fn follow_hdr(feed: Feed, show: freemix.engine.ShowState) needs { freemix.live_source.Sources } {
+    if feed.closed || !feed.video { return }
+    let .Some(i) = show.input_index(feed.id) else { return }
+    let unconverted = show.inputs[i].lifecycle.hdr_unconverted
+    freemix.live_source.Sources.set_hdr(feed.handle, unconverted)
+    if feed.list is .Some(reader) && reader.spare is .Some(handle) { freemix.live_source.Sources.set_hdr(handle, unconverted) }
+    if feed.ahead.reader is .Some(reader) { freemix.live_source.Sources.set_hdr(reader.handle, unconverted) }
+}

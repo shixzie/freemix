@@ -74,6 +74,8 @@ priv struct AgentInputView {
     look: Option<str>
     reload: bool
     delayFrames: u32
+    /// Set with inputs.setHdr.
+    hdrUnconverted: bool
 }
 
 priv fn agent_input_view(s: freemix.protocol.SnapshotMessage, row: freemix.protocol.InputStatus) -> AgentInputView {
@@ -93,6 +95,7 @@ priv fn agent_input_view(s: freemix.protocol.SnapshotMessage, row: freemix.proto
         preparing: row.lifecycle.preparing, silent: row.lifecycle.silent,
         withoutSound: row.lifecycle.without_sound == .Some(true), frozen,
         freeze: if freeze is .Declined(_) { "declined" } else { freeze.token() }, freezeReason, look, reload: s.media_reload.contains(row.input), delayFrames,
+        hdrUnconverted: row.lifecycle.keeps_hdr(),
     }
 }
 

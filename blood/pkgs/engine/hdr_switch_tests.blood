@@ -1,0 +1,42 @@
+namespace freemix.engine
+
+priv fn keep_hdr(input: freemix.types.InputId, unconverted: bool) -> EngineCommand { .SetInputLifecycle { edit: .SetHdr { input, unconverted } } }
+
+priv fn hdr_kept(show: ShowState, input: freemix.types.InputId) -> bool { show.input_by_id(input) is .Some(row) && row.lifecycle.hdr_unconverted }
+
+test "hdr switch: the choice is an edit that undo takes back, and pausing, closing and copying keep it" {
+    let show = movie()
+    assert !hdr_kept(show, input5())
+    let out = ok(show, keep_hdr(input5(), true))
+    assert out.events.contains(EngineEvent.InputLifecycleChanged { input: input5(), paused: false, closed: false })
+    let kept = out.show.clone()
+    assert hdr_kept(kept, input5()) && !hdr_kept(kept, input1())
+    // The reader is told; it is not another source.
+    assert kept.inputs[4].generation == show.inputs[4].generation
+    let undone = ok(kept, .Undo { expected_edit: .None }).show
+    assert !hdr_kept(undone, input5()) && hdr_kept(ok(undone, .Redo { expected_edit: .None }).show, input5())
+    let back = ok(ok(kept, keep_hdr(input5(), false)).show, .Undo { expected_edit: .None }).show
+    assert hdr_kept(back, input5())
+    let row = kept.clone()
+    for edit in [EngineInputLifecycleEdit.SetPaused { input: input5(), paused: true }, .SetClosed { input: input5(), closed: true },
+        .SetClosed { input: input5(), closed: false }] {
+        row = ok(row, .SetInputLifecycle { edit: edit.clone() }).show
+        assert hdr_kept(row, input5())
+    }
+    let copy = ok(kept, .Catalogue { edit: .Duplicate { source: input5(), input: input6(), name: .None } }).show
+    assert hdr_kept(copy, input6()) && hdr_kept(copy, input5())
+}
+
+test "hdr switch: a virtual input is told to use its source, and a locked or unknown one is refused" {
+    let show = movie()
+    let row = ShowInput.initial(input6(), "Again", .Bars)
+    row.saved_kind = .Some(.Alias { target: input5() })
+    show.inputs.push(move row)
+    for unconverted in [true, false] {
+        assert ld_issue(show, keep_hdr(input6(), unconverted)).ends_with(" input virtual_input")
+        let _ = refused(show, keep_hdr(freemix.switcher.input(77), unconverted))
+    }
+    let locked = ok(show, .SetEditLock { scope: .Input(input5()), locked: true }).show
+    let _ = refused(locked, keep_hdr(input5(), true))
+    assert hdr_kept(ok(show, keep_hdr(input5(), true)).show, input5())
+}

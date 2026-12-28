@@ -441,6 +441,8 @@ pub layer Sources.Ffmpeg: Sources needs { freemix.process.Processes, std.sys.Clo
         }
     }
 
+    fn set_hdr(id: u64, unconverted: bool) { state.with { mut t => switch_hdr(mut t, id, unconverted) } }
+
     fn restart(id: u64) fails { SourceError } {
         state.with { mut t =>
             let i = index_of(t, id)?

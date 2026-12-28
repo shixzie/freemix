@@ -10317,6 +10317,10 @@ msgctxt "cli.8101c1f03d7f"
 msgid "expected limited-range BT.709 SDR; no HDR conversion is performed ({details})"
 msgstr "يلزم فيديو SDR بنطاق محدود وفق BT.709؛ لا يتم تحويل فيديو HDR ({details})"
 
+msgctxt "cli.13efaffe6061"
+msgid "Input {id} is HDR and is shown without conversion, so it looks flat and pale: conversion is switched off for this input."
+msgstr "المدخل {id} بصيغة HDR ويُعرض دون تحويل، فيبدو باهتًا وقليل التباين: التحويل مُعطَّل لهذا المدخل."
+
 msgctxt "cli.59921f32a893"
 msgid "Input {id} is HDR; it is converted for this show."
 msgstr "المدخل {id} بصيغة HDR، ويجري تحويله لهذا العرض."
@@ -11016,6 +11020,10 @@ msgstr "تأخر البرنامج عن إرسال الصوت إلى المخرج
 msgctxt "web.e616caf1d33b"
 msgid "Sound device got nothing from its player"
 msgstr "لم يتلقَّ جهاز الصوت أي بيانات من المشغّل"
+
+msgctxt "web.665bf3fced70"
+msgid "conversion is switched off for this input"
+msgstr "التحويل مُعطَّل لهذا المدخل"
 
 msgctxt "web.2e1316870066"
 msgid "HDR, converted for this show"
@@ -20001,6 +20009,14 @@ msgctxt "studio.ffb7cb5aea4d"
 msgid "Holds this input's picture, or lets it run again."
 msgstr "يثبّت صورة هذا المدخل أو يستأنف تشغيله."
 
+msgctxt "studio.5f68d8330639"
+msgid "Convert HDR or not"
+msgstr "تحويل HDR أو عدمه"
+
+msgctxt "studio.6f2d83b200bf"
+msgid "Shows HDR of this input as it is, flat and pale, or converts it for the show. Converting takes much processor time. The source starts again."
+msgstr "يعرض HDR لهذا المدخل كما هو، باهتًا وقليل التباين، أو يحوّله للعرض. يستهلك التحويل كثيرًا من المعالج. يبدأ المصدر من جديد."
+
 msgctxt "studio.a8d808ba7662"
 msgid "Freeze or unfreeze input"
 msgstr "تجميد المدخل أو إلغاء تجميده"
@@ -21805,6 +21821,14 @@ msgctxt "studio.509b1035c55f"
 msgid "Freeze"
 msgstr "تجميد"
 
+msgctxt "studio.9c3ae006b15c"
+msgid "Convert HDR"
+msgstr "تحويل HDR"
+
+msgctxt "studio.8aa4f6090810"
+msgid "Don't convert HDR"
+msgstr "عدم تحويل HDR"
+
 msgctxt "studio.80a768ced792"
 msgid "Unfreeze"
 msgstr "إلغاء التجميد"
@@ -22344,6 +22368,10 @@ msgstr "تعطيل HDR"
 msgctxt "studio.a87ca882b1be"
 msgid "HDR auto"
 msgstr "HDR تلقائي"
+
+msgctxt "studio.a47dfa93a653"
+msgid "HDR not converted: switched off for this input"
+msgstr "HDR غير محوَّل: التحويل مُعطَّل لهذا المدخل"
 
 msgctxt "studio.47e65213ef4d"
 msgid "HDR, converted"
@@ -24832,6 +24860,10 @@ msgstr "يتراوح التأخير بين 0 و{most} إطار."
 msgctxt "studio.6e3ce3545939"
 msgid "The delay is unchanged."
 msgstr "لم يتغيّر التأخير."
+
+msgctxt "studio.1f746017f6bd"
+msgid "Choose the source of this virtual input to set its HDR."
+msgstr "اختر مصدر هذا المدخل الافتراضي لضبط HDR الخاص به."
 
 msgctxt "studio.73877ff3bb29"
 msgid "Another virtual input uses this source."

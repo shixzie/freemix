@@ -83,7 +83,8 @@ priv fn described_signal(log: str) -> Option<freemix.video.DeepSignal> {
         let pixel = shown_word(line, "fmt:")
         if pixel.len() > 0 {
             let size = std.text.split(shown_word(line, "s:"), "x")
-            picture = .Some((pixel, if size.len() == 2 { std.num.parse_u64(size[1]) ?? 1080 } else { 1080 }))
+            let height = if size.len() == 2 { judged_height(std.num.parse_u64(size[0]) ?? 0, std.num.parse_u64(size[1]) ?? 1080) } else { 1080 }
+            picture = .Some((pixel, height))
         }
         let range = shown_word(line, "color_range:")
         if range.len() == 0 { continue }

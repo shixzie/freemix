@@ -14,7 +14,7 @@ test "input hdr: the list says it in the row and in a sentence, which has a Span
             phrases += 1
             assert arabic.contains(freemix.catalog.catalog_id("cli", phrase.0))
         }
-        assert phrases == 4
+        assert phrases == 5
         let seen: Vec<str> = []
         for (hdr, words) in [
             (freemix.protocol.InputHdr.Mapped, " hdr=hdr_mapped\n"), (.FilterMissing, " hdr=hdr_unmapped hdr_reason=filter_missing\n"),

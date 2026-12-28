@@ -44,8 +44,8 @@ priv fn hm_shown(path: str, linear: bool, count: u64) -> (Vec<[u8; 4]>, Option<f
         video: .Some(freemix.live_source.Canvas { width: W, height: H, rate: freemix.types.FPS_25, deep: linear })
     })?
     let out: Vec<[u8; 4]> = []
-    for _ in 0..20_000 {
-        if out.len() >= count { break }
+    let until = std.sys.Clock.now() + 30_000_000_000
+    while out.len() < count && std.sys.Clock.now() < until {
         freemix.live_source.Sources.poll(5)
         let block = freemix.live_source.Sources.read(id, 0)?
         if block.state is .Failed { error } { fail error }
@@ -60,8 +60,15 @@ priv fn hm_shown(path: str, linear: bool, count: u64) -> (Vec<[u8; 4]>, Option<f
     (out, view)
 }
 
+/// A clock that goes at a thirtieth of the pace. The limits of a source are there for the air; here only a hang may reach
+/// them, whatever else the machine does.
+priv layer HmSlowClock: std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() / 30 }
+    ..
+}
+
 test "hdr match: a PQ and an HLG clip have the same colours in an ordinary show and in a linear one" {
-    provide { DeepIoHost } { provide { freemix.process.Processes.Posix } { provide { freemix.live_source.Sources.Ffmpeg } {
+    provide { DeepIoHost } { provide { freemix.process.Processes.Posix } { provide { HmSlowClock } { provide { freemix.live_source.Sources.Ffmpeg } {
         let tmp = std.test.TempDir.with_prefix("fmhdr")?
         defer std.test.TempDir.close_quiet(move tmp)
         let wrong: Vec<str> = []
@@ -94,5 +101,5 @@ test "hdr match: a PQ and an HLG clip have the same colours in an ordinary show 
             if primaries == "bt2020" { assert (plain[3][0].to_i64() - (if name == "hlg" { 241i64 } else { 211 })).abs() <= 2 }
         }
         assert wrong == Vec.new<str>()
-    } } }
+    } } } }
 }

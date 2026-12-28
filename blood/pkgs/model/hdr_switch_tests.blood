@@ -1,0 +1,23 @@
+namespace freemix.model
+
+test "hdr switch: a project file keeps the choice, one without it converts, and pausing or closing leaves it alone" {
+    let kept = InputLifecycle { hdr_unconverted: true }
+    let text = std.json.encode(kept)
+    assert text.contains("\"hdr_unconverted\":true") && std.json.decode<InputLifecycle>(text)? == kept
+    assert !kept.is_default() && kept.state() == LifecycleState.Active
+    // A file that was saved before says nothing about it.
+    let before = std.text.replace(text, ",\"hdr_unconverted\":true", "")
+    let plain = std.json.decode<InputLifecycle>(before)?
+    assert !before.contains("hdr") && plain.is_default()
+    for bad in ["1", "\"yes\""] {
+        assert (try std.json.decode<InputLifecycle>(std.text.replace(text, "\"hdr_unconverted\":true", "\"hdr_unconverted\":${bad}"))).is_err()
+    }
+    let row = kept
+    for action in [LifecycleAction.Pause, .Resume, .Pause, .Close, .Reopen, .Close] {
+        row = row.apply(action)?
+        assert row.hdr_unconverted
+    }
+    let p = sample_project()?
+    p.set_input_lifecycle_entry(iid(2), kept)?
+    assert p.input_lifecycle_of(iid(2)).hdr_unconverted && !p.input_lifecycle_of(iid(1)).hdr_unconverted
+}

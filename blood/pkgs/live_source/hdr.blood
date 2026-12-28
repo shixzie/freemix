@@ -21,6 +21,8 @@ pub enum HdrView {
     TableFailed
     /// Shown as they are, because their colours are coded in a way that is not converted, such as ICtCp.
     Unsupported
+    /// Shown as they are, because the operator wants that. See `SourceSpec.hdr_unconverted`.
+    SwitchedOff
 }
 
 @derive(Copy, Eq, Show)
@@ -62,10 +64,10 @@ priv fn hdr_signal(tags: freemix.video.DeepTags) -> Option<HdrSignal> {
     .Some(out)
 }
 
-/// `off` when this FFmpeg has been found to lack a filter.
-priv fn hdr_view(signal: Option<HdrSignal>, off: bool) -> Option<HdrView> {
+/// `off` when this FFmpeg has been found to lack a filter, `kept` when the operator wants no conversion.
+priv fn hdr_view(signal: Option<HdrSignal>, off: bool, kept: bool = false) -> Option<HdrView> {
     let .Some(s) = signal else { return .None }
-    .Some(if !s.known { HdrView.Unsupported } else if off { .FilterMissing } else { .Mapped })
+    .Some(if !s.known { HdrView.Unsupported } else if kept { .SwitchedOff } else if off { .FilterMissing } else { .Mapped })
 }
 
 /// Seven places after the point, without an exponent.

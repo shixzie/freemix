@@ -30,7 +30,8 @@ priv const IN_LOOK_CLEAR: i64 = 230
 priv const IN_VIRTUAL: i64 = 231
 priv const IN_LOCK_INPUT: i64 = 232
 priv const IN_LOCK_PROJECT: i64 = 233
-priv const IN_LAST: i64 = 233
+priv const IN_HDR: i64 = 234
+priv const IN_LAST: i64 = 234
 
 @derive(Copy, Eq, Show)
 priv enum InputPanel { Sources, Clip, Picture, Effects }
@@ -396,6 +397,12 @@ priv fn planned_edit(view: freemix.studio_admin.OutputView, form: InputForm, tag
             if frames > most.to_u64() { return .Err("The delay is 0 to ${most} frames. / El retardo es de 0 a ${most} fotogramas.") }
             if frames == input_delay_of(view, form.chosen).to_u64() { return .Err("The delay is unchanged. / El retardo no cambia.") }
             .Ok(.Delay { input, frames: frames.to_u32() })
+        }
+        IN_HDR => {
+            if row.shows.is_some() {
+                return .Err("Choose the source of this virtual input to set its HDR. / Elige la fuente de esta entrada virtual para fijar su HDR.")
+            }
+            .Ok(.Hdr { input, unconverted: !row.lifecycle.keeps_hdr() })
         }
         IN_PAUSE => {
             if row.lifecycle.closed { return .Err("Reopen this input before pausing it.") }

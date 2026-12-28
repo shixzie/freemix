@@ -45,6 +45,7 @@ priv struct InputPage {
     // In tag order from IN_FIRST to IN_IMPORT.
     buttons: Vec<Ref>
     freeze: Ref
+    hdr: Ref
     lock_input: Ref
     lock_project: Ref
     lock_revision: Option<u64> = .None
@@ -103,6 +104,7 @@ priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit, 
     let delay = input_field(root, "Input delay", "Frames that this input is shown and heard late. / Fotogramas de retardo de imagen y sonido.", 376.0, 268.0, 56.0)
     let set_delay = push_button(root, picks, "Set delay", IN_DELAY, spot(436.0, 265.0, 105.0, 28.0))
     let freeze = push_button(root, picks, "Freeze", IN_FREEZE, spot(543.0, 265.0, 121.0, 28.0))
+    let hdr = push_button(root, picks, "Don't convert HDR", IN_HDR, spot(230.0, 265.0, 144.0, 28.0))
     let name = input_field(root, "Input name", "Name shown to every operator. / Nombre visible para todos.", 20.0, 295.0, 228.0)
     made.push((IN_RENAME, push_button(root, picks, "Rename", IN_RENAME, spot(250.0, 292.0, 90.0, 28.0))))
     let category = picker<u64>(root, "Input category", "Category for this input. / Categoría de esta entrada.", 340.0, 293.0, 210.0)
@@ -168,7 +170,7 @@ priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit, 
     OutputKit.speak(replace, words("Replace source of selected input"))
     OutputKit.speak(buttons[(IN_GROUP_REMOVE - IN_FIRST).to_u64()], words("Remove category"))
     InputPage { faces, root, summary, filter, selection, lines, detail, name, category, color, group, group_name, kind, source,
-        origin, feed, new_name, new_id, files, images, lower, views, clip, alias, buttons, freeze, lock_input, lock_project, delay, set_delay, feedback, hint }
+        origin, feed, new_name, new_id, files, images, lower, views, clip, alias, buttons, freeze, hdr, lock_input, lock_project, delay, set_delay, feedback, hint }
 }
 
 // Text too long for the buffer becomes a line break, which no setting accepts.
@@ -541,6 +543,7 @@ priv fn paint_inputs(mut p: InputPage, view: freemix.studio_admin.OutputView, no
     OutputKit.title(p.freeze, words(guide_label(if frozen { "Unfreeze" } else { "Freeze" }, p.lang)))
     OutputKit.enable(p.freeze, current && plan_input(view, form, IN_FREEZE).is_ok())
     OutputKit.enable(p.set_delay, current && plan_input(view, form, IN_DELAY).is_ok())
+    paint_hdr(p, row, current && plan_input(view, form, IN_HDR).is_ok())
     paint_padlocks(mut p, view, current)
     OutputKit.title(p.buttons[(IN_REMOVE - IN_FIRST).to_u64()], words(guide_label(if removing { "Confirm" } else { "Remove" }, p.lang)))
     OutputKit.title(p.buttons[(IN_REPLACE - IN_FIRST).to_u64()], words(guide_label(if replacing { "Confirm" } else { "Replace" }, p.lang)))
