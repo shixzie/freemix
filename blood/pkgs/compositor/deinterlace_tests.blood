@@ -19,6 +19,8 @@ priv struct FieldMove {
     /// How far mode 3 is above mode 1, in decibels: measured, and rounded down
     /// to a hundredth. A change of the rule may not make it less.
     ahead: f64
+    /// The same above the woven picture, which is what doing nothing shows.
+    over: f64 = 0.0
 }
 
 @overflow(wrap)
@@ -148,11 +150,13 @@ priv fn di_judge(moves: [FieldMove], still: f64) -> Vec<str> needs { std.sys.Std
             row = "${row}  mode ${mode} ${di_tenths(got[mode])} (${combs[mode]})"
         }
         table.push("${row}  smooth field ${di_tenths(di_psnr(truth, di_smooth(woven, DW * 4)))}")
-        if got[3] < got[1] + m.ahead { wrong.push("${name}: ${di_tenths((got[3] - got[1]).abs())} dB from one field, was ${m.ahead}") }
+        if got[3] < got[1] + m.ahead { wrong.push("${name}: ${got[3] - got[1]} dB above one field, was ${m.ahead}") }
         if m.dx == 0 && m.dy == 0 {
             // The woven picture is the truth here.
             if got[3] < still { wrong.push("${name}: still detail is lost") }
         } else {
+            let nothing = di_psnr(truth, woven)
+            if got[3] < nothing + m.over { wrong.push("${name}: ${got[3] - nothing} dB above doing nothing, may be ${m.over}") }
             if combs[3] * 10 > before { wrong.push("${name}: combs are left") }
         }
     }
@@ -183,44 +187,61 @@ test "deinterlace: the known limit of the adaptive mode on a test card with hard
     // looks like still detail, so slow moves up and down keep their combs. Only
     // the picture before could tell. Mode 1 is the choice for a roll of credits.
     // A still hairline on a slant looks like a comb and is broken, which is why
-    // the card reaches only 22.29 dB where nothing moves.
+    // the card reaches only 22.29 dB where nothing moves. The one case that is
+    // worse than doing nothing has the same cause: a small box moves slowly, and
+    // the hairlines that stand still around it lose more than the box gains.
     let moves: Vec<FieldMove> = [
         FieldMove { hard: true, ahead: 3.62 }, FieldMove { dx: 1, hard: true, ahead: 0.61 }, FieldMove { dx: 3, hard: true, ahead: -0.01 },
         FieldMove { dx: 13, hard: true, ahead: 0.01 }, FieldMove { dy: 1, hard: true, ahead: -2.63 }, FieldMove { dy: 2, hard: true, ahead: -1.87 },
         FieldMove { dy: 3, hard: true, ahead: -1.70 }, FieldMove { dx: 5, dy: 3, hard: true, ahead: -1.19 },
-        FieldMove { dx: 4, hard: true, object: true, ahead: 2.72 }, FieldMove { dx: 12, dy: 5, hard: true, object: true, ahead: 2.59 }]
+        FieldMove { dx: 4, hard: true, object: true, ahead: 2.72, over: -0.95 }, FieldMove { dx: 12, dy: 5, hard: true, object: true, ahead: 2.59 }]
     let wrong = provide { std.sys.SystemStdio } { di_judge(moves, 22.29) }
     assert wrong == []
 }
 
-test "deinterlace: a still level line does not flicker under noise, on either field" {
+/// Samples that are off by more than `seen` codes, and those that jump by more
+/// from one frame to the next, on the line `at` and beside it: a still line
+/// `high` codes above grey under noise as strong as `sigma` codes, the same in
+/// all colours or not.
+priv fn di_flicker(high: i64, seen: u8, grey: bool, sigma: i64, at: u64) -> (u64, u64) {
     let (width, height): (u64, u64) = (320, 24)
+    let (wrong, jumps): (u64, u64) = (0, 0)
+    let last: Vec<u8> = []
+    for frame in 0..8u64 {
+        let from: Vec<u8> = []
+        for y in 0..height { for x in 0..width { for k in 0..4u64 {
+            let sum: i64 = 0
+            for n in 0..4u64 { sum += di_hash(x, y, frame * 16 + (if grey { 0u64 } else { k }) * 4 + n + 100) }
+            let v = (if y == at { 100 + high } else { 100i64 }) + effect_round_div((sum - 510) * sigma * 10, 1478)
+            from.push(if k == 3 { 255u8 } else { clamp_u8_i64(v) })
+        } } }
+        let out = apply_video_effect(from, width, height, .Deinterlace { mode: 3 })
+        for y in at - 1..at + 2 {
+            let want = clamp_u8_i64(if y == at { 100 + high } else { 100i64 })
+            for i in y * width * 4..(y + 1) * width * 4 {
+                if i % 4 == 3 { continue }
+                if effect_diff(out[i], want) > seen { wrong += 1 }
+                if frame > 0 && effect_diff(out[i], last[i]) > seen { jumps += 1 }
+            }
+        }
+        last = move out
+    }
+    (wrong, jumps)
+}
+
+test "deinterlace: a still level line does not flicker under noise, on either field" {
     let faults: Vec<str> = []
-    // Noise as strong as `sigma` codes, the same in all colours or not.
-    for grey in [false, true] {
-        for sigma in [1i64, 2] {
-            for at in [10u64, 11] {
-                let (wrong, jumps): (u64, u64) = (0, 0)
-                let last: Vec<u8> = []
-                for frame in 0..8u64 {
-                    let from: Vec<u8> = []
-                    for y in 0..height { for x in 0..width { for k in 0..4u64 {
-                        let sum: i64 = 0
-                        for n in 0..4u64 { sum += di_hash(x, y, frame * 16 + (if grey { 0u64 } else { k }) * 4 + n + 100) }
-                        let v = (if y == at { 220i64 } else { 100i64 }) + effect_round_div((sum - 510) * sigma * 10, 1478)
-                        from.push(if k == 3 { 255u8 } else { clamp_u8_i64(v) })
-                    } } }
-                    let out = apply_video_effect(from, width, height, .Deinterlace { mode: 3 })
-                    for y in at - 1..at + 2 {
-                        for i in y * width * 4..(y + 1) * width * 4 {
-                            if i % 4 == 3 { continue }
-                            if effect_diff(out[i], if y == at { 220u8 } else { 100u8 }) > 20 { wrong += 1 }
-                            if frame > 0 && effect_diff(out[i], last[i]) > 20 { jumps += 1 }
-                        }
-                    }
-                    last = move out
+    for (high, seen) in [(120i64, 20u8), (40, 12)] {
+        for grey in [false, true] {
+            for sigma in [1i64, 2] {
+                for at in [10u64, 11] {
+                    let (wrong, jumps) = di_flicker(high, seen, grey, sigma, at)
+                    // A known limit: a faint line on the top field under noise of
+                    // two codes, of 23,040 samples. The margin grows with the gap,
+                    // and beside a faint line the gap is small.
+                    let (most, often): (u64, u64) = if high != 40 || sigma != 2 || at != 10 { (0, 0) } else if grey { (150, 279) } else { (405, 717) }
+                    if wrong > most || jumps > often { faults.push("${high} codes high, grey ${grey}, sigma ${sigma}, line ${at}: ${wrong} wrong samples, ${jumps} jumps") }
                 }
-                if wrong + jumps > 0 { faults.push("grey ${grey}, sigma ${sigma}, line ${at}: ${wrong} wrong samples, ${jumps} jumps") }
             }
         }
     }

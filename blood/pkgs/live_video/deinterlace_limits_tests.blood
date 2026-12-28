@@ -36,12 +36,14 @@ priv fn dlt_psnr(a: [u8], b: [u8]) -> f64 {
 
 test "deinterlace: the known limit of the adaptive mode on FFmpeg's testsrc2" {
     provide { DeepIoHost } { provide { freemix.process.Processes.Posix } {
-        let made = dio_tool(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=${DLT_W}x${DLT_H}", "-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "-"])?
-        let .Some(card) = made else {
-            std.sys.Stdio.eprintln("SKIPPED without ffmpeg")
+        if dio_tool(["-version"])?.is_none() {
+            std.sys.Stdio.eprintln("SKIPPED: no ffmpeg here that answers -version")
             assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
             return
         }
+        let made = dio_tool(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=${DLT_W}x${DLT_H}", "-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "-"])?
+        // An FFmpeg that is there and cannot draw it is a failure, not a skip.
+        let card = made ?? []
         assert card.len() == DLT_W * DLT_H
         // Decibels of mode 3 above mode 1: measured, and rounded down to a
         // hundredth. FFmpeg 7.1 and 9.1 draw the same bytes. Below zero one
@@ -60,10 +62,12 @@ test "deinterlace: the known limit of the adaptive mode on FFmpeg's testsrc2" {
             let first = dlt_view(card, dx, dy, object, 0)
             let woven = dlt_view(card, dx, dy, object, 1)
             for y in 0..DLT_H { if y % 2 == 0 { for i in y * DLT_W * 4..(y + 1) * DLT_W * 4 { woven[i] = first[i] } } }
+            let nothing = dlt_psnr(first, woven)
             let one = dlt_psnr(first, freemix.compositor.apply_video_effect(woven, DLT_W, DLT_H, .Deinterlace { mode: 1 }))
             let three = dlt_psnr(first, freemix.compositor.apply_video_effect(woven, DLT_W, DLT_H, .Deinterlace { mode: 3 }))
             std.sys.Stdio.eprintln("DEINTERLACE testsrc2 ${if object { "box" } else { "pan" }} ${dx},${dy}: mode 1 ${one} dB, mode 3 ${three} dB")
-            if three < one + ahead { wrong.push("${dx},${dy}: ${three - one} dB from one field, was ${ahead}") }
+            if three < one + ahead { wrong.push("${dx},${dy}: ${three - one} dB above one field, was ${ahead}") }
+            if three < nothing { wrong.push("${dx},${dy}: ${three - nothing} dB above doing nothing") }
         }
         assert wrong == []
     } }

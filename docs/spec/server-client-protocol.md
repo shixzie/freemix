@@ -5464,6 +5464,10 @@ implementation). Each part adds its sentence here when it lands.
   in which a movement of one line for each field looks like still detail, so
   combs stay. For the same reason a still slanted hairline and a still
   pattern of alternating single lines are taken for combs and look broken.
+  Where such hairlines stand still around a small thing that moves slowly,
+  the picture can be worse than without any deinterlacing; use no
+  deinterlacer there. A faint still level line can flicker a little under
+  noise of two codes or more.
 - A virtual input may include `WireInputSource.Virtual.camera` with
   `WireCameraPlace.At` on creation to save its position in one edit with an
   expected revision, without moving the camera or writing a hardware preset.
