@@ -309,10 +309,11 @@ if __name__ == "__main__":
     prepare()
     plan = Plan()
     try:
-        station = Daemon(plan, str(SHOW), "--record-program", str(RECORDING), "--record-on-start")
-        start, marks = exercise(station)
-        station.stop()
-        judge(start, marks)
+        if os.environ.get("BEAT_PART") != "crash":
+            station = Daemon(plan, str(SHOW), "--record-program", str(RECORDING), "--record-on-start")
+            start, marks = exercise(station)
+            station.stop()
+            judge(start, marks)
         crash(plan)
     finally:
         for station in plan.daemons:
