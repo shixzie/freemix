@@ -5928,7 +5928,6 @@ implementation). Each part adds its sentence here when it lands.
   the daemon's media status names the stage in `sound_stopped`. The alert's
   `value_milli` is 1000 for such a stage, and 2000 if the show's own frame rate
   is the cause: below 11.72 pictures a second the mixer can make no sound.
-  the daemon's media status names the stage in `sound_stopped`.
 - The health rule `TBarStuck` (`tbar_stuck`) is critical and counts T-bars whose
   take or cancel from the fader of a control surface has been refused for three
   seconds. It resolves when the show holds none of them any more, whoever ended
@@ -6036,16 +6035,6 @@ implementation). Each part adds its sentence here when it lands.
   the bus, which can exceed unity.
   Studio says CLIP from -0.1 dBFS on. Under a ceiling of exactly 0 dBTP the
   sound is held at -0.1 dBTP, so Studio can say CLIP although nothing is cut.
-- An input's offline reason may be `LoginRefused` (`login_refused` in a
-  catalogue row) or `CertificateUntrusted` (`certificate_untrusted`): the server
-  of a network source refuses the login, or shows a certificate that nobody this
-  station trusts vouches for (IN-015).
-- `TakeInput { input, kind, duration_frames }` (`take_input`) puts a named source
-  on Program in one revision, whatever stands on Preview: `kind` null is a cut
-  with `duration_frames` 0, otherwise it is an automatic transition of 1 to 3600
-  frames. It needs both `select_preview` and `transition`, is refused while a
-  transition or T-bar runs, and changes no picture if Program names the source
-  already.
 - `SetProjectGuides { guides }` (`set_project_guides`) replaces the safe-area
   guides that the project draws for its operators, and `ProjectGuidesChanged
   { guides }` (`project_guides_changed`) and `project_guides` in every snapshot
@@ -6060,11 +6049,6 @@ implementation). Each part adds its sentence here when it lands.
   A client marks the layer as current only while the two agree. The control room
   page has the words in `guides` of `GET /room/state`, and asks for its layer
   again when they change.
-- An input's offline reason may be `LoginRefused` (`login_refused` in a
-  catalogue row) or `CertificateUntrusted` (`certificate_untrusted`): the server
-  of a network source refuses the login, or shows a certificate that nobody this
-  station trusts vouches for (IN-015).
-- `TakeInput { input, kind, duration_frames }` (`take_input`) puts a named source
 - `TakeInput { input, kind, duration_frames, keep_preview }` (`take_input`) puts a named source
   on Program in one revision, whatever stands on Preview: `kind` null is a cut
   with `duration_frames` 0, otherwise it is an automatic transition of 1 to 3600
