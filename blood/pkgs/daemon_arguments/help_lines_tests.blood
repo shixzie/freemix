@@ -14,7 +14,8 @@ priv const HELP_NOTES: [(str, str); 6] = [
 priv fn help_heads(line: str) -> Vec<str> {
     let out: Vec<str> = []
     if !line.starts_with("  --") { return out }
-    let head = line[2..].split("  ")[0].clone()
+    let body = line[2..].clone()
+    let head = body.split("  ")[0].clone()
     for word in head.split(" ") {
         if word.starts_with("--") { out.push(if word.ends_with(",") { word[0..word.len() - 1].clone() } else { word.clone() }) }
     }
@@ -28,7 +29,8 @@ test "help lines: every option is told once, is one the daemon knows, and its fu
     let seen: Vec<str> = []
     let under = ""
     let notes = 0u64
-    for line in help[begin..].split("\n") {
+    let options = help[begin..].clone()
+    for line in options.split("\n") {
         let heads = help_heads(line)
         for name in heads {
             assert !seen.contains(name)
