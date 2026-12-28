@@ -1,0 +1,98 @@
+namespace freemix.control
+
+// `SetOverlay`, which vMix, HTTP, the web pages and the command line send, plays the transition that its channel is set up with.
+
+priv fn opt_set(show: freemix.engine.ShowState, input: Option<u64>, frames: u32 = 1) -> freemix.engine.ShowState {
+    let source: Option<freemix.protocol.WireInputId> = if input is .Some(id) { .Some(mt_id(id)) } else { .None }
+    let next = show.clone()
+    let planned = command_payload_to_engine_plan(.SetOverlay { channel: mt_channel(2), source, active: input.is_some(), duration_frames: frames }, show, 7)
+    let .Ok(plan) = planned else { assert false; return next }
+    for command in plan.commands {
+        let out = freemix.engine.step(next, command)
+        assert out.rejection.is_none()
+        next = out.show
+    }
+    next
+}
+
+priv fn opt_channel(show: freemix.engine.ShowState) -> freemix.switcher.OverlayChannelState { show.switcher.overlays[1].clone() }
+
+/// Whether the channel is going on (or off) with a transition of so many frames.
+priv fn opt_goes(show: freemix.engine.ShowState, on: bool, frames: u32) -> bool {
+    opt_channel(show).automatic is .Some(run) && run.target_active == on && run.duration_frames == frames
+}
+
+test "mapping: SetOverlay plays the transition that its channel is set up with, on and off" {
+    for kind in [freemix.switcher.OverlayTransitionKind.Fade, .Wipe, .Slide, .Merge] {
+        let demo = freemix.engine.ShowState.demo()
+        let show = freemix.engine.step(demo, .ConfigureOverlayTransition { channel: 2, transition: kind, duration_frames: 12 }).show
+        let on = opt_set(show, .Some(3))
+        assert opt_goes(on, true, 12) && opt_channel(on).source is .Some(id) && id.value == 3
+        // Another input takes its place with the transition too. The same one again changes nothing.
+        assert opt_channel(opt_set(on, .Some(4))).source is .Some(id) && id.value == 4
+        assert opt_goes(opt_set(on, .Some(4)), true, 12) && opt_channel(opt_set(on, .Some(3))) == opt_channel(on)
+        let off = opt_set(on, .None)
+        assert opt_goes(off, false, 12) && opt_channel(off).active && opt_channel(off).transition == kind
+        // Back on while it goes off, and off at once if it is told so again.
+        assert opt_goes(opt_set(off, .Some(3)), true, 12)
+        let gone = opt_set(off, .None)
+        assert !opt_channel(gone).active && opt_channel(gone).automatic.is_none()
+        assert !opt_channel(opt_set(gone, .None)).active
+    }
+}
+
+test "mapping: SetOverlay cuts on a channel that is set up to cut, and a length of its own is a fade" {
+    let on = opt_set(freemix.engine.ShowState.demo(), .Some(3))
+    assert opt_channel(on).active && opt_channel(on).opacity == 255 && opt_channel(on).automatic.is_none()
+    assert !opt_channel(opt_set(on, .None)).active
+    let faded = opt_set(freemix.engine.ShowState.demo(), .Some(3), 10)
+    assert opt_goes(faded, true, 10) && opt_channel(faded).opacity == 0
+}
+
+test "mapping: SetOverlay with a length of its own changes the length and keeps the kind, and a cut becomes a fade" {
+    for kind in [freemix.switcher.OverlayTransitionKind.Cut, .Fade, .Wipe, .VerticalWipe, .Slide, .VerticalSlide, .Zoom, .Fly, .FlyRotate, .Cube, .CubeZoom,
+        .CrossZoom, .Merge] {
+        let show = freemix.engine.step(freemix.engine.ShowState.demo(), .ConfigureOverlayTransition { channel: 2, transition: kind, duration_frames: 12 }).show
+        let on = opt_set(show, .Some(3), 20)
+        let kept: freemix.switcher.OverlayTransitionKind = if kind == .Cut { .Fade } else { kind }
+        assert opt_goes(on, true, 20) && opt_channel(on).transition == kept
+        // Off has no length of its own.
+        assert opt_goes(opt_set(on, .None, 5), false, 20)
+        // The length that it has already is no change, so there is one command and nothing for a padlock to refuse.
+        let .Ok(same) = command_payload_to_engine_plan(.SetOverlay { channel: mt_channel(2), source: .Some(mt_id(3)), active: true, duration_frames: 12 }, show, 7)
+            else { return assert false }
+        assert (same.commands.len() == 2) == (kind == .Cut)
+    }
+}
+
+test "mapping: the snapshot tells a channel that is going off from one that is on" {
+    let demo = freemix.engine.ShowState.demo()
+    let show = freemix.engine.step(demo, .ConfigureOverlayTransition { channel: 2, transition: .Wipe, duration_frames: 12 }).show
+    let on = opt_set(show, .Some(3))
+    let off = opt_set(on, .None)
+    assert overlay_statuses_from_show(show)[1].leaving is .None && overlay_statuses_from_show(on)[1].leaving is .None
+    assert overlay_statuses_from_show(off)[1].leaving == .Some(true) && overlay_statuses_from_show(off)[1].active
+    assert overlay_statuses_from_show(opt_set(off, .Some(3)))[1].leaving is .None && overlay_statuses_from_show(opt_set(off, .None))[1].leaving is .None
+}
+
+test "mapping: a title on a channel that cuts plays in with SetOverlay, plays out, and can be taken back meanwhile" {
+    // Input 2 is a title that goes out in 300 ms, which are eight frames of 40.
+    let show = kfd_show(1)
+    show.frame_rate = freemix.types.FPS_25
+    let on = opt_set(show, .Some(2))
+    assert opt_channel(on).active && opt_channel(on).automatic.is_none() && on.titles[0].on_air_channel == .Some(2)
+    assert on.titles[0].runtime.playback.state == .In
+    let off = opt_set(on, .None)
+    assert opt_goes(off, false, 8) && opt_channel(off).active && off.titles[0].on_air_channel.is_none()
+    assert overlay_statuses_from_show(off)[1].leaving == .Some(true)
+    let back = opt_set(off, .Some(2))
+    assert opt_channel(back).active && opt_channel(back).automatic.is_none() && back.titles[0].on_air_channel == .Some(2)
+}
+
+test "mapping: what the overlay desk refuses is still the plain command, with the refusal that it always had" {
+    let show = freemix.engine.ShowState.demo()
+    let .Ok(plan) = command_payload_to_engine_plan(.SetOverlay { channel: mt_channel(2), source: .Some(mt_id(99)), active: true, duration_frames: 1 }, show, 7)
+        else { return assert false }
+    assert plan.commands == [.TakeOverlay { channel: 2, source: freemix.types.InputId { value: 99 } }]
+    assert freemix.engine.step(show, plan.commands[0]).rejection.is_some()
+}

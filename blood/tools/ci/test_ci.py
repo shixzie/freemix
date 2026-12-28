@@ -540,6 +540,11 @@ class Reading(unittest.TestCase):
         names = {s["name"] for s in plan.change(TREE, ["locale/ar.po"], plan.pipeline("change"))[0]}
         self.assertLessEqual({"catalogs_smoke.sh", "cli_languages_smoke.sh", "tests"}, names)
 
+    def test_the_judges_of_the_switcher_scripts_refuse_made_up_faults(self):
+        for name in ("surface_parity.py", "overlay_outputs.py"):
+            r = subprocess.run([sys.executable, "-B", "tools/e2e/" + name, "--self-test"], cwd=TREE, env=dict(os.environ, FM_BIN="-", FM_WORK="-"), capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_every_member_of_the_workspace_is_known(self):
         folders = {f for f, _ in plan.packages(TREE).values()}
         self.assertLessEqual({"pkgs/engine", "apps/freemixd", "vendor/psychoscript"}, folders)

@@ -301,9 +301,15 @@ pub fn vmix_execute(caller: freemix.ingress.CallerContext, snapshot: freemix.pro
         .Stinger(slot) => vmix_stinger(mut job, slot)?,
         .Overlay(channel, act) => vmix_overlay(mut job, channel, act)?,
         .OverlayPreview(channel) => vmix_overlay_preview(mut job, channel)?,
-        .OverlayAllOff => for row in snapshot.overlays {
-            if row.active { job.send(.SetOverlay { channel: row.channel, source: .None, active: false, duration_frames: 1 })? }
-        },
+        .OverlayAllOff => {
+            // Every channel is tried, whatever becomes of another. The first that stayed on is told.
+            let failed: Option<ApiError> = .None
+            for row in snapshot.overlays {
+                if !row.active { continue }
+                if (try vmix_overlay_cut(mut job, row.channel)) is .Err(why) && failed.is_none() { failed = .Some(why.clone()) }
+            }
+            if failed is .Some(why) { fail why.clone() }
+        }
         .OverlayZoom(channel) => vmix_overlay_zoom(mut job, mut presets, channel)?,
         .Play | .Pause | .PlayPause | .Restart | .Position | .Rate | .Loop(_) | .Mark(_) => vmix_media(mut job)?,
         .Page(step) => vmix_page(mut job, step)?,
@@ -493,13 +499,38 @@ priv fn vmix_overlay_named(job: VmixJob, at: u64, act: VmixOverlayAct) -> Option
     .Some(job.input()?)
 }
 
+/// Off at once, whatever transition the channel has and whatever else changes in the show meanwhile.
+priv fn vmix_overlay_cut(mut job: VmixJob, channel: freemix.protocol.WireOverlayChannelId) needs { freemix.ingress.Authority } fails { ApiError } {
+    // The desk cuts in one step. But it refuses a revision that another command has moved, and a browser altogether.
+    if !job.caller.web {
+        for _ in 0..2 {
+            let sent = try job.send(.OverlayDesk { operation: freemix.protocol.OverlayDeskCommand { channel, operation: .Off { cut: true } } })
+            let .Err(why) = sent else { return }
+            let .CommandRejected { current_revision, .. } = why else { break }
+            if current_revision <= job.revision { break }
+            job.revision = current_revision
+        }
+    }
+    // A plain off names no revision, and is not refused for a channel that is off. The second ends the transition of the first.
+    let _ = try job.send(.SetOverlay { channel, source: .None, active: false, duration_frames: 1 })
+    job.send(.SetOverlay { channel, source: .None, active: false, duration_frames: 1 })?
+}
+
 priv fn vmix_overlay(mut job: VmixJob, number: u8, act: VmixOverlayAct) needs { freemix.ingress.Authority } fails { ApiError } {
     let channel = freemix.protocol.WireOverlayChannelId { number }
     let at = number.to_u64() - 1
     let named = vmix_overlay_named(job, at, act)?
     for mix in job.mixes()? {
+        if mix == 1 && act is .Off {
+            if job.state.overlays[at].is_some() { vmix_overlay_cut(mut job, channel)? }
+            continue
+        }
         let shown: Option<freemix.protocol.WireInputId> = .None
-        if mix == 1 { shown = job.state.overlays[at] } else {
+        if mix == 1 {
+            // What is going off counts as off, so that the next press brings it back and Out does not cut it short.
+            let leaving = job.snapshot.overlays.any { row => row.channel == channel && row.leaving == .Some(true) }
+            if !leaving { shown = job.state.overlays[at] }
+        } else {
             for row in job.bank(mix)?.overlays { if row.channel == channel && row.target_active && row.source is .Input(id) { shown = .Some(id) } }
         }
         let want: Option<freemix.protocol.WireInputId> = match act {
@@ -514,8 +545,6 @@ priv fn vmix_overlay(mut job: VmixJob, number: u8, act: VmixOverlayAct) needs { 
         if mix > 1 {
             let source: Option<freemix.protocol.WireSecondaryMixSource> = match want { .Some(id) => .Some(.Input(id)), .None => .None }
             job.send(.Bank { operation: .SetMixOverlay { targets: [vmix_wire_mix(mix)], channel, source, duration_frames: 1 } })?
-        } else if want is .None && act is .Off {
-            job.send(.OverlayDesk { operation: freemix.protocol.OverlayDeskCommand { channel, operation: .Off { cut: true } } })?
         } else {
             // One frame keeps the transition that the channel is set up with.
             job.send(.SetOverlay { channel, source: want, active: want.is_some(), duration_frames: 1 })?

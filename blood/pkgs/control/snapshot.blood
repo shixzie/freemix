@@ -127,6 +127,7 @@ pub fn overlay_statuses_from_show(show: freemix.engine.ShowState) -> Vec<freemix
             queued_sources: queued
             included_outputs: included
             preview: if channel.preview is .Some(id) { .Some(snapshot_wire_input(id)) } else { .None }
+            leaving: if channel.active && !freemix.engine.overlay_desk_wanted(channel) { .Some(true) } else { .None }
         })
         i += 1
     }
