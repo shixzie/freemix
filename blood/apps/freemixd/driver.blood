@@ -273,7 +273,9 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     // Dedicated providers see the original grants. The catalogue sees the
     // combined list and reserves each dedicated ticket even after revocation.
     let ready = try {
-        live.srt = prepare_srt(options.srt, prepared, project, options.native, std.sys.Clock.now() / 1_000_000)?
+        let srt = options.srt.clone()
+        if !srt.inputs.is_empty() { srt.avformat = freemix.live_sink.Sinks.avformat() }
+        live.srt = prepare_srt(srt, prepared, project, options.native, std.sys.Clock.now() / 1_000_000)?
         live.srt_started = !live.srt.feeds.is_empty()
         live.omt = prepare_omt(options.omt, prepared, project, options.native)?
         live.omt_status = describe_omt(live.omt)
