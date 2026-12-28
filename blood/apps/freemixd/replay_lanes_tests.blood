@@ -19,7 +19,7 @@ priv layer NotedExit: std.sys.Process needs { std.sys.Process, Exits } {
 test "replay lanes: the daemon does not wait when every disk answers, and names the input of one that does not" {
     provide { std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test, Exits.Live, freemix.live_replay.CameraLanes.Off } {
         provide { NotedExit } {
-            leave_hanging_lanes([7, 9], 0)
+            end_lanes([7, 9], 0)
             assert Exits.codes().is_empty() && std.sys.Clock.now() < 1_000_000_000
             give_up_lanes([7, 9], [1], 3)
             assert Exits.codes() == [3u8].to_vec()

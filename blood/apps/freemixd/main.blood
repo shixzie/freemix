@@ -237,25 +237,23 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { freemix.av.Video, 
     std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
     freemix.web_access.WebAccess, freemix.discovery.Discovery, freemix.discovery.Responder, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter, DisplayProbe,
 } {
-    provide { RotationQueue, LiveWorkerWatch, Vetting.Live(freemix.vetting.vet_launch()) } {
+    let inputs = lane_inputs(options)
+    provide { RotationQueue, LiveWorkerWatch, Vetting.Live(freemix.vetting.vet_launch()),
+        freemix.live_replay.CameraLanes.Live(inputs.len()) } {
         scope {
             // Only an operator-supplied pair can change under a live
             // listener. Local CA and cleartext listeners have no reader.
             let reload = options.web.tls is .Files { .. }
-            let certificates = fork {
-                if reload {
-                    defer WorkerWatch.left(.Certificate)
-                    tls_rotation_worker()
-                }
-            }
+            let outside = fork { outside_workers(reload, inputs.len()) }
             let status = provide { freemix.live_source.ScreenFeeds.Tools } {
-                provide { HostScreens } { serve_beside_lanes(options) }
+                provide { HostScreens } { serve_media(options) }
             }
             // Unwind the project and its writer lock before waiting for a
             // volume that may have disappeared during a certificate read.
             if reload { end_rotation() } else { TlsRotation.close() }
-            if std.tasks.Task.join(move certificates).is_err() {
-                std.sys.Stdio.eprintln("freemixd: TLS certificate worker failed")
+            end_lanes(inputs, status)
+            if std.tasks.Task.join(move outside) != .Ok(true) {
+                std.sys.Stdio.eprintln("freemixd: TLS certificate worker or replay disk worker failed")
                 status = 1
             }
             status
