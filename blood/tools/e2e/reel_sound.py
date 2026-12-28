@@ -1,5 +1,5 @@
 """The cases of reel_sound.sh. The judge knows the cameras' tones and the frame numbers in their pictures."""
-import json, os, sys, time
+import json, math, os, re, socket, sys, time
 
 sys.path.insert(0, "tools/e2e")
 import replay_export as rx
@@ -9,6 +9,9 @@ check = rx.check
 CHOSEN = 102
 LONG, SHORT = 60, 10  # Frames of an event: four long ones, and a hundred short ones.
 FIRST = 91
+# A sweep over each camera's tone, 250 Hz a second. 660 Hz has a whole number of waves in a picture, so the tone alone
+# looks the same one picture later; the sweep never does.
+rx.EXTRA = "+0.1*sin(2*PI*(1000*mod(t\\,8)+125*mod(t\\,8)*mod(t\\,8)))"
 
 
 class Daemon(rx.Daemon):
@@ -49,6 +52,49 @@ def heard(d, name, lengths, want):
         seen.append(" ".join("%.3f" % v for v in levels.values()))
         at += n
     return good and abs(len(x) - at * 1600) <= 1600, seen, x
+
+
+def on_its_samples(x, live, at):
+    """Whether a stretch of a movie is that of a camera's file from sample `at` on, and how far they are apart. One sample makes 0.016."""
+    y = live[at:at + len(x)]
+    off = math.sqrt(sum((a - b) ** 2 for a, b in zip(x, y)) / max(1, len(x)))
+    return len(y) == len(x) > 0 and off < 0.015, off
+
+
+def judge_place(name, x, movie_at, n, live, file_at):
+    """All in pictures. The judge has to notice one picture too early or too late, or it says nothing."""
+    part = x[(movie_at + 2) * 1600:(movie_at + n - 2) * 1600]
+    good, off = on_its_samples(part, live, (file_at + 2) * 1600)
+    check(name, good, f"differs by {off:.4f}")
+    shifted = [on_its_samples(part, live, (file_at + 2 + k) * 1600) for k in (-1, 1)]
+    check("  and the judge refuses it one picture earlier and later", not any(g for g, _ in shifted), " ".join(f"{o:.4f}" for _, o in shifted))
+
+
+def status_ms(d, times=40):
+    """The middle and the longest answer to a request for the reels, on a session that is open already."""
+    text = open("pkgs/protocol/version.blood").read()
+    version = {k: int(re.search("PROTOCOL_%s: u16 = (\\d+)" % k.upper(), text)[1]) for k in ("major", "minor")}
+    with socket.create_connection(("127.0.0.1", d.control), 20) as s:
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        f, out = s.makefile("rb"), []
+        say = lambda kind, body: s.sendall((json.dumps({"Client": {"0": {kind: {"0": body}}}}, separators=(",", ":")) + "\n").encode())
+        s.sendall(b"Bearer " + rx.TOKEN.encode() + b"\n")
+        say("Handshake", {"protocol": version, "build": "e2e", "client_type": "Cli", "desired_role": "Admin", "resume_cursor": None})
+        while b"Snapshot" not in f.readline()[:60]:
+            pass
+        for i in range(times):
+            time.sleep(0.05)
+            begun = time.monotonic()
+            say("ReelStatusRequest", {"request_id": f"ask-{i}"})
+            while True:
+                t = f.readline()
+                if not t or time.monotonic() - begun > 20:
+                    raise SystemExit("the daemon did not report its reels")
+                if b"ReelStatus" in t[:60] and f"ask-{i}".encode() in t[:4000]:
+                    break
+            out.append((time.monotonic() - begun) * 1000)
+    out.sort()
+    return out[len(out) // 2], out[-1]
 
 
 def refused(d, *words):
@@ -124,9 +170,26 @@ def main():
               and d.do("reel", "clip", season["reel"], "at:99", "move", 0).returncode == 0)
         took = export(d, season["reel"], "season")
         check("the long reel is exported", took is not None, took and f"{took:.1f} s for {100 * SHORT} frames, load {os.getloadavg()[0]:.0f}")
+        few = status_ms(d)
+        for i in range(8):
+            if d.do("reel", "create", f"Long {i}", *[f"{one if k % 2 else two}:{101 + k % 3}" for k in range(256)]).returncode != 0:
+                check(f"long reel {i} is made", False)
+                break
+        many = status_ms(d)
+        listed = d.status("reel")
+        check("eight reels of 256 clips are reported as far as one line goes", 0 < len(listed["reels"]) < 8 and listed["library"]["reels"] == 10, listed.get("library"))
+        print("  a request for the reels takes %.1f ms in the middle and %.1f ms at most with two reels, %.1f and %.1f ms with eight of 256 clips more" % (*few, *many))
         check("the daemon ends in order", d.stop() == 0)
-
         m = d.session()
+
+        # The mode that a daemon has without a word about replay sound.
+        i = d.args.index("--replay-audio")
+        d.args[i:i + 2] = []
+        d.args = [a.replace("/rec/cam", "/rec/again") for a in d.args]
+        d.launch()
+        check("without --replay-audio the sound is chosen again", d.do("reel", "sound", reel, CHOSEN).returncode == 0)
+        check("its reel is exported", export(d, reel, "plain") is not None)
+        check("the daemon ends in order again", d.stop() == 0)
         files = {f["role"]["Iso"]["input"]: f for f in m["files"]}
         shown = {name: rx.pictures(f"{d.dir}/out/{name}.mp4") for name, _, _ in cases}
         angles, at, parts = [101, 102, 101, 103], 0, []
@@ -140,9 +203,21 @@ def main():
             check(f"{name}: the pictures are those of the angles", len(shown[name]) == sum(lengths) and cams_seen == [{c} for c in angles] and shown[name] == shown["angles"], cams_seen)
             if name == "chosen":
                 f = files[CHOSEN]
-                live, a = rx.sound(f"{d.dir}/rec/{f['file']}"), FIRST - f["start"]
-                off = rx.apart(x[1600:(LONG - 1) * 1600], live[(a + 1) * 1600:(a + LONG - 1) * 1600], rx.CAMS[CHOSEN])
-                check("the chosen sound lies on the same samples as in that camera's file", off < 0.02, f"differs by {off:.4f} at most")
+                live = rx.sound(f"{d.dir}/rec/{f['file']}")
+                # The third clip is from replay's own store. Its first picture, of camera 101, says where in the session it lies.
+                seen = rx.file_numbers(f"{d.dir}/rec/{files[101]['file']}")
+                third = shown[name][parts[2][0]]
+                places = [FIRST, FIRST + 75, files[101]["start"] + seen.index(third) if third in seen else None]
+                for file_name, sound in (("chosen", x), ("plain", rx.sound(f"{d.dir}/out/plain.mp4"))):
+                    for k, at in enumerate(places):
+                        if at is None:
+                            check("the third clip's first picture is in its camera's file", False, third)
+                            continue
+                        judge_place(f"{file_name}: the sound of clip {k + 1} lies on the same samples as in the chosen camera's file", sound, *parts[k], live, at - f["start"])
+                    if file_name == "plain":
+                        # At half speed this mode plays an octave lower.
+                        part = sound[(parts[3][0] + 2) * 1600:(sum(parts[3]) - 2) * 1600]
+                        check("plain: the slow clip has the chosen sound an octave lower", abs(rx.tone(part, rx.CAMS[CHOSEN] / 2) - rx.TONE_PEAK) < 0.03, "%.3f" % rx.tone(part, rx.CAMS[CHOSEN] / 2))
         order = [99] + list(range(99))
         good, seen, _ = heard(d, "season", [SHORT] * 100, [None if i == 50 else CHOSEN for i in order])
         check("the long reel has the chosen sound in every clip but one", good, [s for s, i in zip(seen, order) if not s.split()[1].startswith("0.2")][:6])
