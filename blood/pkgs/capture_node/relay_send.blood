@@ -370,6 +370,20 @@ pub fn RelayNode.end(mut n: RelayNode, stream: u64) {
     }
 }
 
+/// Whether a stream goes on with this list, and whether it loses its sound.
+priv fn relay_node_keeps(s: RelayOutgoing, offers: Vec<RelayOffer>) -> (bool, bool) {
+    let kept = false
+    let mute = false
+    for o in offers {
+        if o.id != s.source || o.source != s.kind { continue }
+        kept = if s.format is .Some(f) { o.formats.contains(f) } else { true }
+        if s.sound.is_none() || o.sound == s.sound { continue }
+        // Another sound is asked for anew, once the studio knows of it.
+        if s.kind == .Camera && s.format.is_some() { mute = true } else { kept = false }
+    }
+    (kept, mute)
+}
+
 /// Replaces the list of sources. Streams whose source is gone end; a camera
 /// whose microphone is gone goes on without it. Fails only for a list that can
 /// never be sent, and then keeps the old one.
@@ -380,14 +394,8 @@ pub fn RelayNode.offer(mut n: RelayNode, offers: Vec<RelayOffer>) fails { RelayF
     let gone: Vec<u64> = []
     let muted: Vec<u64> = []
     for s in n.streams {
-        let kept = false
-        for o in offers {
-            if o.id != s.source || o.source != s.kind { continue }
-            kept = if s.format is .Some(f) { o.formats.contains(f) } else { true }
-            if s.sound.is_none() || o.sound == s.sound { continue }
-            // Another sound is asked for anew, once the studio knows of it.
-            if s.kind == .Camera && s.format.is_some() { muted.push(s.stream) } else { kept = false }
-        }
+        let (kept, mute) = relay_node_keeps(s, offers)
+        if mute { muted.push(s.stream) }
         if !kept { gone.push(s.stream) }
     }
     for i in 0..n.streams.len() { if muted.contains(n.streams[i].stream) { relay_node_sound(mut n, i, .None) } }
@@ -520,6 +528,15 @@ priv fn relay_confirm(mut pace: Option<RelayPace>, sequence: u64) {
     }
 }
 
+/// The studio has a picture.
+priv fn relay_node_seen(mut n: RelayNode, stream: u64, sequence: u64) {
+    if n.lane.take() is .Some(lane) {
+        relay_landed(mut lane, stream, sequence)
+        n.lane = .Some(move lane)
+    }
+    for s in mut n.streams { if s.stream == stream { relay_confirm(mut s.pace, sequence) } }
+}
+
 priv fn relay_node_control(mut n: RelayNode, body: [u8], now_ns: u64) fails { RelayFault } {
     let text = std.text.from_utf8_slice(body) catch { _ => fail RelayFault.Protocol }
     let message = std.json.decode<RelayToNode>(text) catch { _ => fail RelayFault.Protocol }
@@ -568,13 +585,7 @@ priv fn relay_node_control(mut n: RelayNode, body: [u8], now_ns: u64) fails { Re
             // An unknown one has just ended, which was reported.
             relay_node_listen(mut n, stream)?
         }
-        .Seen { stream, sequence } => {
-            if n.lane.take() is .Some(lane) {
-                relay_landed(mut lane, stream, sequence)
-                n.lane = .Some(move lane)
-            }
-            for s in mut n.streams { if s.stream == stream { relay_confirm(mut s.pace, sequence) } }
-        }
+        .Seen { stream, sequence } => relay_node_seen(mut n, stream, sequence),
         .Tally { stream, preview, program } => {
             for i in 0..n.streams.len() {
                 if n.streams[i].stream != stream { continue }
