@@ -93,11 +93,44 @@ test "peer desk: whoever comes back for an answer gets it, never sends the comma
                 let other = freemix.ingress.CallerContext { principal_id: 9, session_id: 9, role: .Admin }
                 assert (try freemix.ingress.Authority.follow(other, pdt_name("b"), "a")).is_err()
                 assert (try freemix.ingress.Authority.follow(who, pdt_name("b"), "nothing")).is_err()
-                assert freemix.ingress.Authority.takes(PEER_QUEUE - 1) && !freemix.ingress.Authority.takes(PEER_QUEUE)
+                let room = PEER_QUEUE - PEER_KEPT
+                assert freemix.ingress.Authority.takes(room - 1) && !freemix.ingress.Authority.takes(room)
                 assert disk.turn()
                 let _ = DaemonMaintenance.journal_turn(false)
                 for _ in 0..2 { assert (try freemix.ingress.Authority.outcome(who, pdt_name("a"), false)) is .Ok(.Accepted { id: "a", revision: 1, .. }) }
                 assert DaemonMaintenance.revision() == 1 && freemix.ingress.Authority.waiting() is .None
+                freemix.persistence.JournalLane.close()
+                freemix.persistence.JournalLane.end()
+            }
+        }
+    }
+}
+
+test "peer desk: vMix and OSC senders on a slow disk leave places for whoever is signed in" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+        let ready = ensure_daemon_bundle("places.freemix")?
+        let config = control_config_for(daemon_options("places.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
+        provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "places.freemix")?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+                let who = pdt_admin()
+                let disk = freemix.persistence.JournalWriter.new()
+                freemix.persistence.JournalLane.begin()
+                for n in 0..PEER_QUEUE - PEER_KEPT {
+                    let via: freemix.protocol.Adapter = if n % 2 == 0 { .Vmix } else { .Osc }
+                    assert (try freemix.ingress.Authority.submit(freemix.ingress.CallerContext { via: .Some(via), ..who }, pdt_name("s${n}"))) is .Err(.Pending)
+                }
+                for via in [freemix.protocol.Adapter.Vmix, .Osc] {
+                    assert (try freemix.ingress.Authority.submit(freemix.ingress.CallerContext { via: .Some(via), ..who }, pdt_name("more"))) is .Err(.Busy)
+                }
+                assert !freemix.ingress.Authority.takes(1)
+                for n in 0..PEER_KEPT { assert (try freemix.ingress.Authority.submit(who, pdt_name("o${n}"))) is .Err(.Pending) }
+                assert (try freemix.ingress.Authority.submit(who, pdt_name("last"))) is .Err(.Busy)
+                while freemix.ingress.Authority.waiting().is_some() {
+                    assert disk.turn()
+                    let _ = DaemonMaintenance.journal_turn(false)
+                }
+                assert DaemonMaintenance.revision() == PEER_QUEUE
                 freemix.persistence.JournalLane.close()
                 freemix.persistence.JournalLane.end()
             }

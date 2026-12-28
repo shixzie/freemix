@@ -6,6 +6,8 @@ namespace freemixd_main
 
 /// More would only make each of them later. The next one is refused, with nothing written.
 priv const PEER_QUEUE: u64 = 64
+/// Places that vMix clients and OSC senders cannot take, so that whoever is signed in can still work when they are many.
+priv const PEER_KEPT: u64 = 16
 priv const PEER_ANSWERS: u64 = 128
 /// So many of them go to the journal's writer at once. It has work while the show makes its picture, and the show has no
 /// long row of them to carry out in one go.
@@ -55,6 +57,11 @@ priv struct PeerDesk {
 }
 
 priv fn peer_desk() -> std.sync.Mutex<PeerDesk> { std.sync.Mutex.new(PeerDesk {}) }
+
+/// How far this caller may fill the queue.
+priv fn peer_places(caller: freemix.ingress.CallerContext) -> u64 {
+    if caller.via is .Some(.Vmix) | .Some(.Osc) { PEER_QUEUE - PEER_KEPT } else { PEER_QUEUE }
+}
 
 /// `result` with another command id.
 priv fn renamed_result(result: freemix.protocol.CommandResult, name: str) -> freemix.protocol.CommandResult {
@@ -118,7 +125,7 @@ priv fn submit_scoped_peer(state: std.sync.Mutex<freemix.control.ControlCore>, m
             if queued { core.observe_beat_grant(caller) }
             (core.receipt_exists(scoped.idempotency_key), beat_stamp(core, cmd, when_ms))
         }
-        if d.waiting.len() >= PEER_QUEUE && !kept {
+        if d.waiting.len() >= peer_places(caller) && !kept {
             if (state.with { core => core.knows(scoped.idempotency_key) }) { fail freemix.ingress.AuthorityError.OutcomeUnknown { detail: freemix.ingress.PENDING_WORDS } }
             fail freemix.ingress.AuthorityError.Busy
         }
@@ -149,17 +156,19 @@ priv fn follow_peer(state: std.sync.Mutex<freemix.control.ControlCore>, desk: st
     needs { ZoneFiles, StatisticsDesk } fails { freemix.ingress.AuthorityError } {
     let when = beat_time(cmd)
     desk.with { mut d =>
-        let lead: Option<str> = .None
-        if d.waiting.last() is .Some(call) && call.caller.same(caller) && call.command.idempotency_key == after { lead = .Some(call.scoped.idempotency_key.clone()) }
-        let .Some(key) = lead else { fail freemix.ingress.AuthorityError.Unavailable { detail: "nothing waits that this command could follow" } }
+        let at = d.waiting.len()
+        if at == 0 || !d.waiting[at - 1].caller.same(caller) || d.waiting[at - 1].command.idempotency_key != after {
+            fail freemix.ingress.AuthorityError.Unavailable { detail: "nothing waits that this command could follow" }
+        }
+        let key = d.waiting[at - 1].scoped.idempotency_key.clone()
         d.waiting.push(PeerCall { caller, command: cmd.clone(), scoped: freemix.control.peer_command(caller, cmd), lut: .None, importing: false,
             zones: read_clock_zones(caller, cmd), beat: state.with { core => beat_stamp(core, cmd, when) }, behind: .Some(PeerLead { key }) })
         d.taken += 1
     }
 }
 
-/// `Authority.takes`.
-priv fn peers_take(desk: std.sync.Mutex<PeerDesk>, count: u64) -> bool { desk.with { d => d.waiting.len() + count <= PEER_QUEUE } }
+/// `Authority.takes`. Only the steps of vMix functions come in rows.
+priv fn peers_take(desk: std.sync.Mutex<PeerDesk>, count: u64) -> bool { desk.with { d => d.waiting.len() + count <= PEER_QUEUE - PEER_KEPT } }
 
 /// `Authority.outcome`: what became of a command that was taken. It never sends one again.
 priv fn peer_outcome(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>, desk: std.sync.Mutex<PeerDesk>,
