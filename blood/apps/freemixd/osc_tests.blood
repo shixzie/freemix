@@ -90,7 +90,7 @@ priv layer OscNet: std.sys.Net needs { OscWire } {
 test "lighting: bounded nonblocking intake and a failed send keep the resumed link black" {
     let plan = lighting_plan(lighting_fixture(), rend_project()?, [], .None)?
     provide { std.os.Libc, OscWire.Memory, OscNet, FsStalledClock } {
-        assert lighting_open(mut plan.ports)
+        assert lighting_open(mut plan.ports).is_none()
         let (at, polling, _, _, _) = OscWire.view()
         assert at == .Some(plan.ports[0].bind) && polling
         for _ in 0..40 { OscWire.deliver(plan.ports[0].peer, [1, 2, 3]) }

@@ -18,24 +18,27 @@ priv fn lighting_close(mut ports: Vec<LightingPort>) needs { std.sys.Net } {
     }
 }
 
-priv fn lighting_open(mut ports: Vec<LightingPort>) -> bool needs { std.sys.Net, std.os.Libc } {
+/// What could not be opened, or none when everything is open.
+priv fn lighting_open(mut ports: Vec<LightingPort>) -> Option<str> needs { std.sys.Net, std.os.Libc } {
     for port in mut ports {
-        port.socket = (try surface_socket(port.bind, false)).ok()
-        let .Some(own) = port.socket else { return false }
-        if !port.desks.is_empty() { lighting_room(own) }
         let home = port.bind
+        port.socket = (try surface_socket(home, false)).ok()
+        let .Some(own) = port.socket else { return .Some("bind ${home.text()}") }
+        if !port.desks.is_empty() { lighting_room(own) }
         for desk in mut port.desks {
             let .Some(group) = desk.group else { continue }
             desk.group_socket = lighting_join(group, home)
-            let .Some(joined) = desk.group_socket else { return false }
+            let .Some(joined) = desk.group_socket else {
+                return .Some("group ${group.text()} of universe ${desk.receiver.universe} on ${home.text()}")
+            }
             lighting_room(joined)
         }
         if port.polls is .Some(at) {
             port.poll_socket = (try surface_socket(at, false)).ok()
-            if port.poll_socket.is_none() { return false }
+            if port.poll_socket.is_none() { return .Some("polls ${at.text()} of ${home.text()}") }
         }
     }
-    true
+    .None
 }
 
 priv fn lighting_order(target: LightingTarget, device: u64, previous: u16, value: u16, top: u16)
@@ -159,9 +162,9 @@ priv fn lighting_send(mut ports: Vec<LightingPort>, black: bool) -> bool needs {
 priv fn lighting_worker(grant: LightingLaunch) -> bool
     needs { LightingQueue, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
     let plan = grant.clone()
-    if !lighting_open(mut plan.ports) {
+    if lighting_open(mut plan.ports) is .Some(what) {
         lighting_close(mut plan.ports)
-        std.sys.Stdio.eprintln("freemixd: could not bind the lighting interfaces")
+        std.sys.Stdio.eprintln("freemixd: could not bind the lighting interfaces: ${what}")
         return false
     }
     for port in mut plan.ports { port.seed = plan.run }

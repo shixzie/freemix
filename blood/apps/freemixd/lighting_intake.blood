@@ -149,12 +149,14 @@ priv fn lighting_called(mut port: LightingPort, from: std.sys.SocketAddr, bytes:
     }
     if lighting_asked(mut port, from, bytes, now_ms) || port.protocol.is_other(bytes) { return }
     let read = (try port.protocol.parse(bytes)).ok()
-    if read.is_none() {
+    let .Some(packet) = read else {
         port.count.unusable += 1
         return
     }
     let .V4 { ip, .. } = from else { return }
-    if port.broadcaster.is_none() { port.broadcaster = .Some(ip) }
+    // Other universes are for somebody else, such as old fixtures.
+    let granted = port.desks.any { desk => desk.receiver.universe == packet.universe() && desk.peers.contains(ip) }
+    if granted && port.broadcaster.is_none() { port.broadcaster = .Some(ip) }
 }
 
 /// A poll of a desk that `polls` and `peers` name. The answer waits for `lighting_answer`.

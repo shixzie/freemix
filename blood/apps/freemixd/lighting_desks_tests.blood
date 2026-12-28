@@ -142,6 +142,17 @@ priv fn dk_levels(art: bool, cid: u8, sequence: u8, slots: [u8]) -> Vec<u8> fail
     packet.encode()?
 }
 
+test "lighting desks: a group that cannot be joined is named, and what was open is closed" {
+    let plan = lighting_plan(dk_file()?, rend_project()?, [], .None)?
+    // This net knows no groups.
+    provide { std.os.Libc, OscWire.Memory, OscNet } {
+        assert lighting_open(mut plan.ports) == .Some("group 239.255.0.42:5568 of universe 42 on 127.0.0.1:5568")
+        lighting_close(mut plan.ports)
+        // The port's own socket and the one that could not join.
+        assert OscWire.view().2 == 2 && plan.ports[0].socket.is_none()
+    }
+}
+
 test "lighting desks: the blackout gate follows the live desk at once, so a backup that stands differently moves it" {
     for held in [true, false] {
         let plan = lighting_plan(dk_file()?, rend_project()?, [], .None)?
@@ -165,6 +176,10 @@ test "lighting desks: a granted desk that broadcasts its levels is no stranger, 
     let plan = lighting_plan(dk_file()?, rend_project()?, [], .None)?
     let poll: Vec<u8> = [65, 114, 116, 45, 78, 101, 116, 0, 0, 0x20, 0, 14, 0, 0]
     provide { std.sys.Stdio.Capture, LightingQueue.Off } {
+        // Universe 20 is not granted to this desk, and may be for somebody else.
+        let other = freemix.network.ArtDmx { sequence: 1, physical: 0, levels: freemix.network.DmxLevels { universe: 20, slots: [0, 99] } }
+        lighting_called(mut plan.ports[1], dk_at(3, 6_454), other.encode()?, 999)
+        assert plan.ports[1].broadcaster.is_none()
         for n in 0..3u64 {
             let at = 1_000 + n * 6_000
             for i in 0..100u64 { lighting_called(mut plan.ports[1], dk_at(3, 6_454), dk_levels(true, 1, (1 + i).to_u8(), [0, 99])?, at) }

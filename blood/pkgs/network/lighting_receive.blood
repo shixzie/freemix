@@ -158,6 +158,8 @@ pub fn LightingReceiver.offer(mut r: LightingReceiver, packet: LightingPacket, n
     match packet {
         .Art(p) if r.protocol == .ArtNet => {
             if !r.protocol.accepts(r.universe, p.levels.slots.len()) { return false }
+            // Gone and back: its first packet is only where the next movement starts.
+            if art_restarts(mut r.arts, p, now_ms, desk) { let _ = lighting_signal(mut r, now_ms) }
             art_offer(mut r.arts, p, now_ms, desk)
         }
         .Sacn(p) if r.protocol == .Sacn => (try r.sources.offer(p, now_ms, desk)).ok() ?? false

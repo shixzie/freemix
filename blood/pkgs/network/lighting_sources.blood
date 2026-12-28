@@ -100,6 +100,9 @@ pub fn SacnSources.current(mut s: SacnSources, now_ms: u64) -> Option<SacnData> 
     .None
 }
 
+/// Only so soon after the last good packet is one whose number does not follow a late one. Later, the desk has started again.
+priv const ART_LATE_MS: u64 = 1_000
+
 priv struct ArtSample {
     packet: ArtDmx
     desk: u64
@@ -112,13 +115,27 @@ priv struct ArtSources {
     samples: Vec<ArtSample> = []
 }
 
+/// Takes out a source that has started again, so that its next packet is that of a new one. The very same packet once more
+/// is a desk at rest, and stays the same source.
+priv fn art_restarts(mut s: ArtSources, p: ArtDmx, now_ms: u64, desk: u64) -> bool {
+    for i in 0..s.samples.len() {
+        if s.samples[i].desk != desk || s.samples[i].packet.physical != p.physical { continue }
+        if now_ms.saturating_sub(s.samples[i].at_ms) < ART_LATE_MS || s.samples[i].packet == p ||
+            art_dmx_follows(s.samples[i].packet.sequence, p.sequence) { return false }
+        let _ = s.samples.try_remove(i)
+        return true
+    }
+    false
+}
+
 priv fn art_offer(mut s: ArtSources, p: ArtDmx, now_ms: u64, desk: u64) -> bool {
     let own: u64 = 0
     for i in 0..s.samples.len() {
         if s.samples[i].desk != desk { continue }
         own += 1
         if s.samples[i].packet.physical != p.physical { continue }
-        if !art_dmx_follows(s.samples[i].packet.sequence, p.sequence) { return false }
+        let soon = now_ms.saturating_sub(s.samples[i].at_ms) < ART_LATE_MS
+        if soon && !art_dmx_follows(s.samples[i].packet.sequence, p.sequence) { return false }
         s.samples[i] = ArtSample { packet: p.clone(), desk, at_ms: now_ms }
         return true
     }
