@@ -463,7 +463,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
         if video && s.spec.video is .Some(canvas) {
             if found.fields != .Whole && s.deinterlacer.is_none() { return ask_filters(mut s)? }
             let tool = s.deinterlacer ?? Deinterlacer.Missing
-            look = picture_of(found, canvas, tool, s.hdr_off || s.spec.hdr_unconverted)
+            look = picture_of(found, canvas, tool, leaves_hdr(s))
             let view: Option<HdrView> = if canvas.deep { .None } else { hdr_view(found.hdr, s.hdr_off, s.spec.hdr_unconverted) }
             if look.hdr is .Some(hdr) {
                 let .Some(path) = ask_table(mut s, hdr) else {

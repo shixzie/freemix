@@ -90,6 +90,14 @@ pub fn import_item(text: str) -> freemix.protocol.WireImportItem fails { Usage }
     }
 }
 
+priv fn input_setting(verb: str, input: freemix.protocol.WireInputId, value: str) -> freemix.protocol.InputCommand fails { Usage } {
+    if verb == "delay" {
+        return .Delay { input, frames: bounded(value, "delay in frames", 0, freemix.protocol.MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES.to_u64())?.to_u32() }
+    }
+    if value != "convert" && value != "unconverted" { fail problem(INPUT_USAGE) }
+    .Hdr { input, unconverted: value == "unconverted" }
+}
+
 priv fn input_edit(verb: str, args: [str]) -> freemix.protocol.InputCommand fails { Usage } {
     let count = args.len()
     if count == 0 { fail problem(INPUT_USAGE) }
@@ -139,8 +147,7 @@ priv fn input_edit(verb: str, args: [str]) -> freemix.protocol.InputCommand fail
         "close" | "reopen" if count == 1 => .Close { input, closed: verb == "close" },
         "freeze" | "unfreeze" if count == 1 => .Freeze { input, frozen: verb == "freeze" },
         "look" if count > 1 => .Look { input, look: input_look(args[1..])? },
-        "delay" if count == 2 => .Delay { input, frames: bounded(args[1], "delay in frames", 0, freemix.protocol.MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES.to_u64())?.to_u32() },
-        "hdr" if count == 2 && (args[1] == "convert" || args[1] == "unconverted") => .Hdr { input, unconverted: args[1] == "unconverted" },
+        "delay" | "hdr" if count == 2 => input_setting(verb, input, args[1])?,
         "slide-pace" if count > 1 => .Slides { input, pace: slide_pace(args[1..])? },
         _ => fail problem(INPUT_USAGE),
     }
@@ -152,6 +159,12 @@ priv fn parse_input(words: [str]) -> Action fails { Usage } {
     let operation = input_edit(words[1], words[2..])?
     operation.validate() catch { _ => fail problem("check input IDs, names, source and category assignments") }
     .Inputs(move operation)
+}
+
+priv fn hdr_words(s: freemix.protocol.InputLifecycleStatus) -> str {
+    let view = if s.hdr is .Some(word) { " hdr=${word}" } else { "" }
+    let why = if s.hdr_reason is .Some(word) { " hdr_reason=${word}" } else { "" }
+    "${view}${why}"
 }
 
 /// `frozen` is the snapshot's `frozen_inputs`; a freeze is not a lifecycle state.
@@ -176,8 +189,7 @@ pub fn catalogue_text(inputs: [freemix.protocol.InputStatus], groups: [freemix.p
         if s.preparing { out.push(" preparing=true") }
         if s.keeps_hdr() { out.push(" hdr_unconverted=true") }
         if s.without_sound == .Some(true) { out.push(" without_sound=true") }
-        if s.hdr is .Some(word) { out.push(" hdr=${word}") }
-        if s.hdr_reason is .Some(word) { out.push(" hdr_reason=${word}") }
+        out.push(hdr_words(s))
         out.push("\n")
     }
     out

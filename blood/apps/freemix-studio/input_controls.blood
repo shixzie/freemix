@@ -397,12 +397,7 @@ priv fn planned_edit(view: freemix.studio_admin.OutputView, form: InputForm, tag
             if frames == input_delay_of(view, form.chosen).to_u64() { return .Err("The delay is unchanged. / El retardo no cambia.") }
             .Ok(.Delay { input, frames: frames.to_u32() })
         }
-        IN_HDR => {
-            if row.shows.is_some() {
-                return .Err("Choose the source of this virtual input to set its HDR. / Elige la fuente de esta entrada virtual para fijar su HDR.")
-            }
-            .Ok(.Hdr { input, unconverted: !row.lifecycle.keeps_hdr() })
-        }
+        IN_HDR => hdr_edit(row),
         IN_PAUSE => {
             if row.lifecycle.closed { return .Err("Reopen this input before pausing it.") }
             .Ok(.Pause { input, paused: !row.lifecycle.paused })

@@ -3,6 +3,9 @@ namespace freemix.live_source
 // The operator's choice to see HDR as it is. It counts from the next run of a source on. A run that converts now, or
 // one that does not and should, is ended for it.
 
+/// HDR stays as it is: this FFmpeg cannot convert it, or nobody wants it to.
+priv fn leaves_hdr(s: Source) -> bool { s.hdr_off || s.spec.hdr_unconverted }
+
 /// Whether the choice, already in the spec, changes the pictures that come. Where it does not, only the reason that is
 /// told may be another one.
 priv fn turns_hdr(mut s: Source) -> bool {

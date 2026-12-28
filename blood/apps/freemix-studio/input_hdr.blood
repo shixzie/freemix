@@ -20,30 +20,34 @@ priv fn mix_source_is(source: Option<freemix.protocol.WireSecondaryMixSource>, i
     source is .Some(.Input(input)) && input.value == id
 }
 
+priv fn overlay_shows(view: freemix.studio_admin.OutputView, id: u64) -> bool {
+    view.overlays.any { overlay => overlay.active && overlay.source is .Some(source) && source.value == id }
+}
+
+priv fn mix_shows(mix: freemix.protocol.WireSecondaryMixState, id: u64) -> bool {
+    if mix_source_is(mix.program, id) || mix_source_is(mix.destination, id) || mix.kind.is_some() && mix_source_is(mix.preview, id) { return true }
+    mix.overlays.any { overlay => overlay.target_active && mix_source_is(.Some(overlay.source), id) }
+}
+
+priv fn route_shows(view: freemix.studio_admin.OutputView, source: freemix.protocol.WireLogicalOutputSource, id: u64) -> bool {
+    match source {
+        .Input(input) => input.value == id,
+        .Preview => id == view.preview,
+        .MultiView(cells) => cells.any { cell => cell == .Input(input_wire(id)) || cell == .Preview && id == view.preview },
+        _ => false,
+    }
+}
+
+/// During a transition of the main mix its Preview is on the way in.
+priv fn face_seen(view: freemix.studio_admin.OutputView, id: u64) -> bool {
+    if id == view.program || view.main_mix_busy && id == view.preview || overlay_shows(view, id) { return true }
+    view.secondary_mix_states.any { mix => mix_shows(mix, id) } || view.routes.any { route => route_shows(view, route.source, id) }
+}
+
 /// Whether viewers may see this input now: on Program, in another mix, in an overlay or on an output of its own, itself
 /// or through a virtual input. What a scene holds is not known on this page.
 priv fn input_seen(view: freemix.studio_admin.OutputView, input: u64) -> bool {
-    let faces: Vec<u64> = [input]
-    for row in view.catalogue { if row.shows is .Some(source) && source.value == input { faces.push(row.input.value) } }
-    for id in faces {
-        // During a transition of the main mix its Preview is on the way in.
-        if id == view.program || view.main_mix_busy && id == view.preview { return true }
-        for overlay in view.overlays { if overlay.active && overlay.source is .Some(source) && source.value == id { return true } }
-        for mix in view.secondary_mix_states {
-            if mix_source_is(mix.program, id) || mix_source_is(mix.destination, id) || mix.kind.is_some() && mix_source_is(mix.preview, id) { return true }
-            for overlay in mix.overlays { if overlay.target_active && mix_source_is(.Some(overlay.source), id) { return true } }
-        }
-        for route in view.routes {
-            let seen = match route.source {
-                .Input(source) => source.value == id,
-                .Preview => id == view.preview,
-                .MultiView(cells) => cells.any { cell => cell == .Input(input_wire(id)) || cell == .Preview && id == view.preview },
-                _ => false,
-            }
-            if seen { return true }
-        }
-    }
-    false
+    face_seen(view, input) || view.catalogue.any { row => row.shows is .Some(source) && source.value == input && face_seen(view, row.input.value) }
 }
 
 /// Whether this command stops a picture that viewers may see. The choice alone, for a source that is not HDR or shows
@@ -55,13 +59,32 @@ priv fn hdr_stops_air(view: freemix.studio_admin.OutputView, operation: freemix.
     row.lifecycle.hdr_view() == .Some(turned) && input_seen(view, input.value)
 }
 
+/// What the button asks for. A virtual input has the pictures of its source.
+priv fn hdr_edit(row: freemix.protocol.InputStatus) -> Result<freemix.protocol.InputCommand, str> {
+    if row.shows.is_some() { return .Err("Choose the source of this virtual input to set its HDR. / Elige la fuente de esta entrada virtual para fijar su HDR.") }
+    .Ok(.Hdr { input: row.input, unconverted: !row.lifecycle.keeps_hdr() })
+}
+
+/// The line about an input. Beside the HDR button there is room for the state alone: the menu above names the input, and
+/// the tip has it all.
+priv fn paint_told(mut p: InputPage, view: freemix.studio_admin.OutputView, input: freemix.protocol.InputStatus) needs { OutputKit, StudioWords } {
+    let kind = if input.movie { "   ·   Movie" } else { "" }
+    let whole = "Input ${p.loaded}${kind}   ·   ${input_state_text(view, input, p.lang)}"
+    put(mut p.detail, if offers_hdr(.Some(input.clone())) { input_state_text(view, input, p.lang, true) } else { whole.clone() })
+    if p.told == whole { return }
+    p.told = whole.clone()
+    OutputKit.tip(p.detail.view, words(whole))
+}
+
 /// The button appears where there is HDR, or where there would be some that is not to be converted.
 priv fn offers_hdr(row: Option<freemix.protocol.InputStatus>) -> bool {
     row is .Some(input) && input.shows.is_none() && (input.lifecycle.hdr.is_some() || input.lifecycle.keeps_hdr())
 }
 
-priv fn paint_hdr(p: InputPage, row: Option<freemix.protocol.InputStatus>, allowed: bool, asking: bool) needs { OutputKit, StudioWords } {
+priv fn paint_hdr(p: InputPage, view: freemix.studio_admin.OutputView, row: Option<freemix.protocol.InputStatus>, form: InputForm, current: bool) needs { OutputKit, StudioWords } {
     let offered = offers_hdr(row)
+    let allowed = current && plan_input(view, form, IN_HDR).is_ok()
+    let asking = p.confirm > 0 && p.confirm_for is .Some(.Hdr { .. })
     let kept = row is .Some(input) && input.lifecycle.keeps_hdr()
     OutputKit.hide(p.hdr, !offered)
     OutputKit.frame(p.detail.view, spot(20.0, 271.0, if offered { 208.0 } else { 350.0 }, 18.0))

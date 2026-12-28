@@ -377,7 +377,7 @@ priv fn pump_stingers(mut pool: StingerPool, mut video: freemix.live_video.Cache
         let .Some(id) = clip.reader else { continue }
         let result = try load_blocks(mut clip, mut pool.bytes, id)
         if result is .Ok(false) { return }
-        if result is .Ok(true) && (try freemix.live_source.Sources.status(id)) is .Ok(status) { clip.hdr = status.hdr }
+        note_clip_hdr(mut clip, id, result is .Ok(true))
         close_clip_reader(mut clip)
         if result is .Ok(true) && !current_movie(feeds, clip) { result = .Err(.NotFound) }
         if clip.head > 0 {

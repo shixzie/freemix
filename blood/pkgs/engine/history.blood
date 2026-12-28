@@ -206,6 +206,11 @@ priv fn set_channel_map(mut row: ShowInput, map: Option<freemix.model.InputChann
     row.saved_strip = .Some(move saved)
 }
 
+priv fn inverse_hdr(show: ShowState, input: freemix.types.InputId) -> Option<EngineCommand> {
+    let existing = show.input_by_id(input)?
+    .Some(EngineCommand.SetInputLifecycle { edit: .SetHdr { input, unconverted: existing.lifecycle.hdr_unconverted } })
+}
+
 /// Computes the exact inverse command for an accepted project edit, from the
 /// pre-edit state. Returns None for edits that are not undoable.
 pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineCommand> {
@@ -243,12 +248,7 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
                 }),
                 .None => .None,
             },
-            .SetHdr { input, .. } => match show.input_by_id(input) {
-                .Some(existing) => .Some(EngineCommand.SetInputLifecycle {
-                    edit: .SetHdr { input, unconverted: existing.lifecycle.hdr_unconverted },
-                }),
-                .None => .None,
-            },
+            .SetHdr { input, .. } => inverse_hdr(show, input),
             .SetPaused { input, .. } => match show.input_by_id(input) {
                 .Some(existing) => .Some(EngineCommand.SetInputLifecycle {
                     edit: .SetPaused { input, paused: existing.lifecycle.paused },

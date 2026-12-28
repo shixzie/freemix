@@ -31,3 +31,9 @@ priv fn follow_clip_hdr(mut live: MediaState, show: freemix.engine.ShowState, in
     live.stingers.loads[index].grid_blocked = .None
     queue_clip(mut live.stingers.loads[index], mut live.stingers.generation, whole)
 }
+
+/// Keeps what the reader of a clip that was read to its end says about HDR.
+priv fn note_clip_hdr(mut clip: StingerLoad, reader: u64, whole: bool) needs { freemix.live_source.Sources } {
+    if !whole { return }
+    if (try freemix.live_source.Sources.status(reader)) is .Ok(status) { clip.hdr = status.hdr }
+}
