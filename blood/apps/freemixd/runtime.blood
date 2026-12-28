@@ -279,7 +279,10 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         if hold { settle_peers(state, media, desk, mark) } else { peers_past(state, desk, mark) }
     }
     fn journal_idle(wait_ms: u64) {
-        if (desk.with { d => d.waiting.is_empty() }) { return }
+        if (desk.with { d => d.waiting.is_empty() }) {
+            state.with { mut core => core.write_early() }
+            return
+        }
         let wait = wait_ms.to_i64() * 1_000_000
         freemix.persistence.ProjectPersistence.grant(wait)
         turn_peers(state, media, desk, wait)

@@ -34,7 +34,8 @@ pub fn ControlCore.want_journal_turn(mut core: ControlCore) { core.decision_wait
 /// Whether an action found the journal busy since the last call. Then the next free place in it is the action's.
 pub fn ControlCore.take_decision_turn(mut core: ControlCore) -> bool {
     let waited = core.decision_waits
-    core.decision_waits = false
+    // Early cue steps hold the place until their picture. The one after them is still the action's.
+    if core.early.is_none() { core.decision_waits = false }
     waited
 }
 

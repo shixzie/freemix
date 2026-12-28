@@ -202,6 +202,8 @@ pub struct ControlCore {
     /// Those that the writer got together with `flight`, in the order in which they come after it.
     priv followers: Vec<JournalFlight> = []
     priv ahead: Option<ShowAhead> = .None
+    /// Cue steps that the writer got before their picture. See early_steps.blood.
+    priv early: Option<EarlySteps> = .None
     /// The commits a checkpoint covers that the writer is still at.
     priv compacting: Option<u64> = .None
     /// The idle checkpoint whose rename the writer is still at.

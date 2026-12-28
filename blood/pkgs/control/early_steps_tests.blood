@@ -1,0 +1,159 @@
+namespace freemix.control
+
+// A disk that is moved by hand (`jf_disk`) or that writes at once, and a host that calls `write_early` between pictures.
+
+priv fn es_frame(mut core: ControlCore, frame: u64, early: bool = true) -> freemix.engine.TickResult
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let tick = tick_control(mut core, frame, frame * 33)
+    if early { core.write_early() }
+    // The daemon looks at the disk more often than it makes pictures.
+    core.land_journal(0)
+    tick
+}
+
+priv fn es_words(core: ControlCore) -> str {
+    let show = core.show()
+    let faults: u64 = 0
+    for row in show.cues { if row.state.fault.is_some() { faults += 1 } }
+    "revision ${core.revision()} journal ${core.journal_sequence} program ${cc_program(show)} preview ${show.current_preview()} faults ${faults}"
+}
+
+priv fn es_after_crash() -> ControlCore needs { std.sys.Fs } fails { freemix.ingress.AuthorityError } {
+    provide { freemix.persistence.ProjectPersistence.Disk } { cc_recover()? }
+}
+
+test "early cue steps: a step is on the disk before its picture, shows with it and never before" {
+    provide { SlowDisk } {
+        let core = cc_core([cc_wait_take(3, 3)])?
+        let _ = es_frame(mut core, 1)
+        assert cc_cue(mut core, 1, .Go { cue: .None })?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        let _ = es_frame(mut core, 2)
+        assert !core.journal_busy()
+        let _ = es_frame(mut core, 3)
+        assert core.journal_busy() && core.revision() == 1
+        jf_disk(mut disk, 1)
+        core.land_journal(0)
+        // On the disk, and the show does not have it yet.
+        assert es_after_crash()?.revision() == 2 && core.revision() == 1 && core.batches.len() == 1 && cc_program(core.show()) != 3
+        // Whatever is sent now comes after the step.
+        assert jf_send(mut core, "late", .RenameInput { input: pc_id(1), name: "Late" }) is .Err(.Pending)
+        let tick = tick_control(mut core, 4, 132)
+        assert cc_program(tick.show) == 3 && tick.diagnostics.is_empty() && core.revision() == 2 && core.receipt_exists("automation:cue:1-1-4")
+        assert !core.journal_busy() && core.early.is_none()
+        assert core.project_template == es_after_crash()?.project_template
+        assert jf_send(mut core, "late", .RenameInput { input: pc_id(1), name: "Late" }) is .Err(.Pending)
+        jf_disk(mut disk, 1)
+        let _ = es_frame(mut core, 5)
+        assert core.revision() == 3 && core.show().inputs[0].name == "Late"
+        freemix.persistence.JournalLane.close()
+    }
+}
+
+test "early cue steps: the show ends as without them, also at the end of a fade, with several lists and with one that fails" {
+    for wait in 3..=8u32 {
+        let seen: Vec<str> = []
+        for early in [false, true] {
+            provide { CueClockTestHost } {
+                let core = cc_core([
+                    [cw_cue(1, [.Fade { input: cw_fix(3), duration_frames: 5 }, .Wait { frames: wait }, .Take { input: cw_fix(4) }, .Wait { frames: 1 }, .AudioMute { input: cw_fix(1), muted: true }])],
+                    [cw_cue(1, [.Wait { frames: wait }, .AudioMute { input: cw_fix(2), muted: true }])],
+                    [cw_cue(1, [.Wait { frames: wait }, .Cut, .Cut])],
+                ])?
+                let _ = es_frame(mut core, 1, early)
+                for list in 1..=3u64 { assert cc_cue(mut core, list, .Go { cue: .None })? }
+                let told: Vec<str> = []
+                for frame in 2..=12u64 {
+                    let tick = es_frame(mut core, frame, early)
+                    seen.push("${frame}: ${es_words(core)}")
+                    for row in tick.diagnostics { told.push("${frame} ${row}") }
+                }
+                assert told.len() >= 1 && core.early.is_none() && !core.journal_busy()
+                seen.push(std.text.join(told, ", "))
+                if wait == 8 { assert cc_program(core.show()) == 4 }
+                assert cc_recover()?.project_template == core.project_template
+            }
+        }
+        let half = seen.len() / 2
+        for i in 0..half { std.r#test.assert_eq("wait ${wait}, early", seen[half + i], seen[i]) }
+    }
+}
+
+test "early cue steps: a disk that needs longer than a picture shows the step late and once" {
+    provide { SlowDisk } {
+        let core = cc_core([cc_wait_take(1, 3)])?
+        let _ = tick_control(mut core, 1, 33)
+        assert cc_cue(mut core, 1, .Go { cue: .None })?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        core.write_early()
+        for frame in 2..=4 {
+            let tick = tick_control(mut core, frame, frame * 33)
+            assert cc_program(tick.show) != 3 && core.revision() == 1 && tick.diagnostics.is_empty()
+            core.write_early()
+        }
+        jf_disk(mut disk, 1)
+        assert cc_program(tick_control(mut core, 5, 165).show) == 3 && core.revision() == 2
+        let _ = es_frame(mut core, 6)
+        assert core.revision() == 2 && core.journal_sequence == 2 && !core.journal_busy()
+        freemix.persistence.JournalLane.close()
+    }
+}
+
+test "early cue steps: a write that fails is told with the picture and tried again" {
+    provide { SlowDisk } {
+        let core = cc_core([cc_wait_take(1, 3)])?
+        let _ = tick_control(mut core, 1, 33)
+        assert cc_cue(mut core, 1, .Go { cue: .None })?
+        freemix.persistence.JournalLane.begin()
+        core.write_early()
+        // The writer dies without a word, and nothing is on the disk.
+        let _ = freemix.persistence.JournalLane.next()
+        freemix.persistence.JournalLane.end()
+        core.land_journal(0)
+        assert core.journal_busy() && core.revision() == 1
+        let tick = tick_control(mut core, 2, 66)
+        assert tick.diagnostics.len() == 1 && cc_program(tick.show) != 3 && core.revision() == 1
+        assert cc_program(tick_control(mut core, 3, 99).show) == 3 && core.revision() == 2
+        assert es_after_crash()?.revision() == 2
+        freemix.persistence.JournalLane.close()
+    }
+}
+
+test "early cue steps: pictures that are left out and a last save both carry the step out" {
+    provide { CueClockTestHost } {
+        let core = cc_core([cc_wait_take(2, 3)])?
+        let _ = tick_control(mut core, 1, 33)
+        assert cc_cue(mut core, 1, .Go { cue: .None })?
+        let _ = es_frame(mut core, 2)
+        assert core.early.is_some()
+        assert cc_program(tick_control(mut core, 9, 297).show) == 3 && core.revision() == 2
+    }
+    provide { CueClockTestHost } {
+        let core = cc_core([cc_wait_take(2, 3)])?
+        let _ = tick_control(mut core, 1, 33)
+        assert cc_cue(mut core, 1, .Go { cue: .None })?
+        let _ = es_frame(mut core, 2)
+        assert cc_program(core.show()) != 3 && save_control_project(mut core)? == 2
+        assert cc_program(core.show()) == 3 && core.early.is_none() && cc_program(cc_recover()?.show()) == 3
+    }
+}
+
+test "early cue steps: an order for the recorders keeps its turn, and a step that is late waits for its picture's time" {
+    provide { CueClockTestHost } {
+        let core = cc_core([cc_wait_take(2, 3)])?
+        let _ = tick_control(mut core, 1, 33)
+        assert cc_cue(mut core, 1, .Go { cue: .None })?
+        let _ = tick_control(mut core, 2, 66)
+        core.want_journal_turn()
+        core.write_early()
+        assert core.early.is_none() && core.take_decision_turn() && !core.take_decision_turn()
+        core.write_early()
+        assert core.early.is_some()
+        core.want_journal_turn()
+        assert core.take_decision_turn() && core.take_decision_turn()
+        assert cc_program(tick_control(mut core, 3, 99).show) == 3
+        assert core.take_decision_turn() && !core.take_decision_turn()
+    }
+}

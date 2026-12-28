@@ -43,6 +43,11 @@ priv fn cue_step_plan(step: CueClockStep) -> ControlCommandPlan {
     ControlCommandPlan { commands: [.CueControl { list: step.list, operation: .Advance, frame: step.frame }] }
 }
 
+priv fn send_cue_step(mut core: ControlCore, step: CueClockStep) -> Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>
+    needs { freemix.persistence.ProjectPersistence } {
+    try submit_plan(mut core, cue_step_submission(step, .CueClock { list: step.list, frame: step.frame }), cue_step_plan(step), step.now_ms)
+}
+
 priv fn cue_step_submission(step: CueClockStep, origin: Origin) -> Submission {
     Submission { id: cue_step_key(step), idempotency_key: cue_step_key(step), expected_revision: .Some(step.revision), origin: origin.clone(),
         actor: .Some(.Automation(.Cue(step.list))) }
@@ -75,6 +80,15 @@ priv fn cue_clock_due(show: freemix.engine.ShowState, list: u64) -> Option<u64> 
     let .Some(at) = show.cue_list_index(list) else { return .None }
     let .Some((frame, _)) = show.cues[at].next_due() else { return .None }
     .Some(frame)
+}
+
+/// Says that the step which `list` has just run stopped it.
+priv fn tell_cue_fault(core: ControlCore, mut tick: freemix.engine.FrameTick, list: u64) {
+    let show = freemix.engine.authority_show_view(core.engine)
+    if show.cue_list_index(list) is .Some(i) && show.cues[i].state.fault is .Some(fault) &&
+        show.cues[i].fault_issue is .Some(issue) {
+        tick.diagnostics.push(.RefusedWork { frame: core.now_frame, detail: "cue list ${list} stopped at cue ${fault.cue}: ${issue}" })
+    }
 }
 
 priv fn cue_over_budget(fields: Vec<freemix.protocol.FieldIssue>) -> bool {
@@ -114,11 +128,7 @@ priv fn commit_cue_clock(mut core: ControlCore, mut tick: freemix.engine.FrameTi
             .Ok(.Accepted { .. }) if core.revision() > revision => {
                 retries.journal = .None
                 retries.set_list(list, .None)
-                let show = freemix.engine.authority_show_view(core.engine)
-                if show.cue_list_index(list) is .Some(i) && show.cues[i].state.fault is .Some(fault) &&
-                    show.cues[i].fault_issue is .Some(issue) {
-                    tick.diagnostics.push(.RefusedWork { frame, detail: "cue list ${list} stopped at cue ${fault.cue}: ${issue}" })
-                }
+                tell_cue_fault(core, mut tick, list)
             }
             .Ok(.Rejected { fields, .. }) if cue_over_budget(fields) => {
                 // Earlier lists used this frame's actions. Go first next time.

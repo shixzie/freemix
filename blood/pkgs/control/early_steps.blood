@@ -1,0 +1,93 @@
+namespace freemix.control
+
+// A cue step whose picture is known, as an armed GO or the end of a wait, goes to the journal's writer as soon as
+// the picture before it is made. The disk has the rest of that picture's time and not only the quarter of a frame in
+// which a pressed command has to get there. Nobody sees anything of it earlier: it is made on a copy of the show that
+// is one frame ahead, and carried out on the real one when that has come to the step's own picture.
+//
+// Until then the journal has no place for another command. What is sent in that time waits, and comes after the step.
+
+/// `steps` are the first of the journal's flights, in their order, and all for one picture.
+priv struct EarlySteps {
+    steps: Vec<CueClockStep>
+    /// What the writer said before that picture came.
+    done: Option<Result<freemix.persistence.JournalYield, freemix.persistence.PersistenceError>> = .None
+}
+
+/// Gives the writer the cue steps of the next picture, if there are any and the journal is free. The host calls it
+/// between two pictures, after the commands that wait.
+pub fn ControlCore.write_early(mut core: ControlCore) needs { freemix.persistence.ProjectPersistence } {
+    let frame = core.now_frame.saturating_add(1)
+    // A step that is late already, or was refused, has its turn in the picture's own time.
+    if freemix.engine.next_cue_frame(freemix.engine.authority_show_view(core.engine)) != .Some(frame) { return }
+    if core.early.is_some() || core.armed_beat.is_some() || core.decision_waits || core.cue_retries != CueClockRetries {} { return }
+    if !core.begin_together() { return }
+    core.ahead_turn()
+    let steps = steps_ahead(mut core, frame)
+    core.ahead_turn()
+    if !steps.is_empty() {
+        core.early = .Some(EarlySteps { steps: move steps })
+        // Nobody waits for it now.
+        freemix.persistence.ProjectPersistence.grant(0)
+    }
+    core.end_together()
+}
+
+/// Brings the copy to `frame` and prepares there what is due, up to the first step that cannot be prepared.
+priv fn steps_ahead(mut core: ControlCore, frame: u64) -> Vec<CueClockStep> needs { freemix.persistence.ProjectPersistence } {
+    let frame_ms = journal_budget_ns(core.project_template.settings.frame_rate).to_u64() * 4 / 1_000_000
+    let now_ms = core.now_ms.saturating_add(frame_ms)
+    let runtime = core.runtime.clone()
+    let _ = freemix.engine.tick_authority_in_place(mut core.engine, mut runtime, frame, now_ms, false, false)
+    let steps: Vec<CueClockStep> = []
+    // An entry of the playlist that is due on the same picture goes first.
+    if freemix.engine.playlist_due(freemix.engine.authority_show_view(core.engine), frame).is_some() { return steps }
+    for list in freemix.engine.due_cue_lists(freemix.engine.authority_show_view(core.engine), frame) {
+        // An earlier list may have stopped, fired or removed this one.
+        let .Some(at) = cue_clock_due(freemix.engine.authority_show_view(core.engine), list) else { continue }
+        if at > frame { continue }
+        let step = CueClockStep { list, frame, revision: core.revision(), now_ms }
+        if !(send_cue_step(mut core, step) is .Err(.Pending)) || !core.in_flight(cue_step_key(step)) { break }
+        steps.push(step)
+    }
+    steps
+}
+
+/// Carries out the early steps on the show as it is, waiting for the disk for at most `wait_ns`. What the disk has not
+/// got by then is an ordinary flight from now on.
+priv fn land_early(mut core: ControlCore, wait_ns: i64) -> Vec<CueClockStep> needs { freemix.persistence.ProjectPersistence } {
+    let .Some(taken) = core.early.take() else { return [] }
+    let early = move taken
+    if early.done.take() is .Some(result) {
+        land_append(mut core, result)
+        return early.steps
+    }
+    let end = freemix.persistence.ProjectPersistence.waited_ns() + wait_ns
+    let left = wait_ns
+    // A checkpoint or an idle publication can be before it at the writer.
+    for _ in 0..3 {
+        core.land_journal(left)
+        left = end - freemix.persistence.ProjectPersistence.waited_ns()
+        if core.flight.is_none() || left <= 0 { break }
+    }
+    early.steps
+}
+
+/// The picture of the early steps has come.
+priv fn show_early(mut core: ControlCore, mut tick: freemix.engine.FrameTick) needs { freemix.persistence.ProjectPersistence } {
+    let budget = journal_budget_ns(core.project_template.settings.frame_rate)
+    for step in land_early(mut core, budget) {
+        let key = cue_step_key(step)
+        let .Some(landing) = core.take_landing(key) else { continue }
+        // `commit_cue_clock` finds a failure when it sends the step again, and says when the next try is.
+        if landing.result is .Ok(_) { tell_cue_fault(core, mut tick, step.list) } else { keep_landing(mut core, key, landing.result.clone()) }
+    }
+}
+
+/// For whoever waits to the end, as the last save does: no other picture may come. The steps get theirs.
+priv fn force_early(mut core: ControlCore) needs { freemix.persistence.ProjectPersistence } {
+    let frame = if core.early is .Some(early) { early.steps[0].frame } else { return }
+    let now_ms = core.now_ms
+    if core.now_frame < frame { let _ = advance_frame(mut core, frame, now_ms) }
+    let _ = land_early(mut core, 0)
+}
