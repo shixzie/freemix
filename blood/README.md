@@ -307,6 +307,28 @@ first position is within 3/127 of an end counts as having rested there.
 One that is first heard farther in does nothing until it has been at an
 end or passes a T-bar that is held.
 
+A pull is made for the picture that stood on Preview when the fader left
+its end. If the show had to wait for the project's disk and Preview is
+another one by then, or more than a second has passed, nothing goes on
+air, and the fader starts again from an end. A take or a cancel that the
+show refuses is asked again, first at the next frame and later once a
+second, for as long as the fader lies at that end. After three seconds
+the daemon's log says that the T-bar cannot be ended.
+
+Unplugging the fader in the middle leaves the transition held, and every
+Cut and Fade of that mix is refused until it is ended. Plug the fader in
+again, move it past the place where the T-bar stands and on to an end, or
+end it without the fader. `tbar-commit` finishes it with Preview on air
+and `tbar-cancel` goes back to Program:
+
+```sh
+freemix-cli remote 127.0.0.1:PORT mix tbar-commit 1
+freemix-cli remote 127.0.0.1:PORT mix tbar-cancel 1
+```
+
+An agent does the same with `mixes.tbarFinish` and `mixes.tbarCancel`.
+Studio's Mixes window shows only the T-bars of mixes 2 to 16.
+
 The daemon sends lamp changes immediately. Local `osc` destinations may
 choose a `refresh_ms` between 500 and 5000. Use 500 here. The default
 5000 is too long for lamps. Silence for 1500 ms clears that line on

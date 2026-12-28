@@ -261,8 +261,12 @@ priv fn surface_send_all(mut parts: SurfaceParts) {
     for i in 0..parts.tallies.rows.len() { parts.tallies.unsent(i) }
 }
 
+priv fn surface_unended_line(mix: u8) -> str {
+    "freemixd: the T-bar of mix ${mix} cannot be ended although its fader lies at the end, and the picture may still be mixed; it is tried again once a second. Check the project's disk, or end it with `freemix-cli remote 127.0.0.1:PORT mix tbar-commit ${mix}` or `mix tbar-cancel ${mix}`"
+}
+
 priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now_ms: u64)
-    needs { std.sys.Net, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, freemix.ingress.Authority } {
+    needs { std.sys.Net, std.sys.Stdio, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, freemix.ingress.Authority } {
     if s.polled_ms is .Some(last) && now_ms.saturating_sub(last) > freemix.automation.SURFACE_PRESS_MS { s.late = true }
     s.polled_ms = .Some(now_ms)
     let waiting = false
@@ -294,6 +298,7 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
     surface_tell(mut s, there, now_ms)
 
     let view = SurfaceShow.read_surface(s.targets)
+    parts.desk.saw(view)
     // The reactor turns several times in a frame. Input waits and merges.
     if s.frame == .Some(view.frame) { return }
     s.frame = .Some(view.frame)
@@ -310,7 +315,7 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
     let changed = false
     let room = freemix.automation.SURFACE_GAINS_PER_FRAME
     // Mixes whose T-bar gave no new revision in this frame. Nothing more is sent for them: a position after a start
-    // that still waits for the disk would be refused, and the fader would let go of what it has just begun.
+    // that still waits for the disk would be refused.
     let stuck: Vec<u8> = []
     // While `held`, input stays where it is and merges: a press turns round what the show will be, not what it was.
     for order in if held { [] } else { parts.desk.orders(view, now_ms, s.late) } {
@@ -333,6 +338,7 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
         } else if order.command is .Bar { mix, .. } { stuck.push(mix) }
         parts.desk.answered(order, !(result is .Err(.Refused)))
     }
+    for mix in parts.desk.unended() { std.sys.Stdio.eprintln(surface_unended_line(mix)) }
     if parts.replay {
         // A selection made in this frame already counts for the wheels.
         parts.wheels.follow(parts.desk.selected())
@@ -354,7 +360,10 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
         parts.knobs.answered(!(result is .Err(.Refused)))
     }
     if !waiting && !held { s.late = false }
-    if changed { view = surface_with_replay(SurfaceShow.read_surface(s.targets), replay) }
+    if changed {
+        view = surface_with_replay(SurfaceShow.read_surface(s.targets), replay)
+        parts.desk.saw(view)
+    }
     if SurfaceBook.refresh() { surface_send_all(mut parts) }
     let failed: Vec<u64> = []
     for message in parts.desk.feedback(view, now_ms) {
@@ -439,7 +448,7 @@ priv fn surface_dark(mut s: SurfaceState, desk: freemix.automation.SurfaceDesk, 
 }
 
 pub layer ControlSurface.Live(config: SurfaceConfig): ControlSurface
-    needs { std.sys.Net, std.os.Libc, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, freemix.ingress.Authority } {
+    needs { std.sys.Net, std.sys.Stdio, std.os.Libc, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, freemix.ingress.Authority } {
     let state: std.sync.Mutex<SurfaceState> = std.sync.Mutex.new(SurfaceState {})
 
     fn open() -> u64 fails { SurfaceOpenError } {

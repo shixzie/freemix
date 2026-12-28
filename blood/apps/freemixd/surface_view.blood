@@ -51,7 +51,8 @@ priv fn surface_bar(mix: freemix.switcher.MixState) -> freemix.automation.Surfac
         .Some(bar) => .Some(freemix.automation.SurfaceHeldBar { run: "${bar.kind} ${bar.from} ${bar.to}", position: bar.position })
         .None => .None
     }
-    freemix.automation.SurfaceBar { mix: mix.number, busy: mix.transition.is_some(), held }
+    let preview = if mix.preview is .Some(source) { "${source}" } else { "" }
+    freemix.automation.SurfaceBar { mix: mix.number, busy: mix.transition.is_some(), held, preview }
 }
 
 priv fn surface_show_id(core: freemix.control.ControlCore) -> str {

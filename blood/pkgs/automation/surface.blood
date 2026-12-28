@@ -101,7 +101,8 @@ pub struct SurfaceStats {
     pub stale: u64 = 0
     /// Echoes, motor travel, and moves of a fader that nobody touched.
     pub suppressed: u64 = 0
-    /// Presses over the limit or too old, and events that found no room.
+    /// Presses over the limit or too old, pulls of a T-bar that waited too
+    /// long or for another Preview, and events that found no room.
     pub dropped: u64 = 0
     /// The show has no such strip or bus.
     pub unknown: u64 = 0
@@ -308,7 +309,8 @@ priv fn surface_forget(mut d: SurfaceDesk, device: u64) {
     for i in 0..d.layout.bars.len() {
         if d.layout.bars[i].device != device { continue }
         let home = d.bars[i].home
-        d.bars[i] = SurfaceBarState { home }
+        let shown = d.bars[i].shown.clone()
+        d.bars[i] = SurfaceBarState { home, shown }
     }
 }
 
@@ -355,7 +357,7 @@ priv fn surface_event(mut d: SurfaceDesk, device: u64, event: ControlEvent, now_
         if event.value is .Absolute { raw, .. } {
             d.stats.events += 1
             let top = surface_top(d.layout.bars[i].control)
-            surface_bar_heard(mut d.bars[i], raw, top)
+            surface_bar_heard(mut d.bars[i], raw, top, now_ms)
         }
         return
     }
@@ -451,15 +453,40 @@ pub fn SurfaceDesk.waiting(d: SurfaceDesk) -> bool {
 
 /// Before the levels, and beside their limit: a full frame of levels takes no
 /// place from a T-bar.
-priv fn surface_bar_orders(mut d: SurfaceDesk, view: SurfaceView) -> Vec<SurfaceOrder> {
+priv fn surface_bar_orders(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64, late: bool) -> Vec<SurfaceOrder> {
     let out: Vec<SurfaceOrder> = []
     for i in 0..d.bars.len() {
         let row = d.layout.bars[i].clone()
         if d.bars[i].raw != d.bars[i].seen && view.bar(row.mix).is_none() { d.stats.unknown += 1 }
         let operator = d.layout.devices[row.device].operator
-        for change in surface_bar_turn(mut d.bars[i], row, view) {
+        for change in surface_bar_turn(mut d.bars[i], row, view, now_ms, late) {
             out.push(SurfaceOrder { device: row.device, operator, command: .Bar { mix: row.mix, change } })
         }
+        if d.bars[i].dropped {
+            d.bars[i].dropped = false
+            d.stats.dropped += 1
+        }
+    }
+    out
+}
+
+/// The show as the operator can see it from now on. Call it with every view
+/// that is read, after `receive`: a pull counts for the Preview that stood
+/// here before it.
+pub fn SurfaceDesk.saw(mut d: SurfaceDesk, view: SurfaceView) {
+    for i in 0..d.bars.len() {
+        if view.bar(d.layout.bars[i].mix) is .Some(mix) { surface_bar_saw(mut d.bars[i], mix) }
+    }
+}
+
+/// Mixes whose T-bar stays held although its fader has been at an end for
+/// `SURFACE_BAR_NOTICE_MS`. Each is told once.
+pub fn SurfaceDesk.unended(mut d: SurfaceDesk) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..d.bars.len() {
+        if !d.bars[i].unended { continue }
+        d.bars[i].unended = false
+        out.push(d.layout.bars[i].mix)
     }
     out
 }
@@ -486,7 +513,7 @@ pub fn SurfaceDesk.orders(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64, la
         }
         d.show = .Some(view.show.clone())
     }
-    let bars = surface_bar_orders(mut d, view)
+    let bars = surface_bar_orders(mut d, view, now_ms, late)
     let out: Vec<SurfaceOrder> = []
     let presses: Vec<SurfaceOrder> = []
     let mutes: Vec<(SurfaceFader, bool)> = []
@@ -565,13 +592,13 @@ pub fn SurfaceDesk.orders(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64, la
 
 /// Tell the desk what became of each order. After a refusal the motor goes
 /// back to the show's level, and a fader without one must meet it again. A
-/// fader that is a T-bar lets go of it.
+/// T-bar that could not be started is let go of.
 pub fn SurfaceDesk.answered(mut d: SurfaceDesk, order: SurfaceOrder, accepted: bool) {
     if accepted { return }
     d.stats.refused += 1
-    if order.command is .Bar { mix, .. } {
+    if order.command is .Bar { mix, change } {
         for i in 0..d.bars.len() {
-            if d.layout.bars[i].device == order.device && d.layout.bars[i].mix == mix { surface_bar_refused(mut d.bars[i]) }
+            if d.layout.bars[i].device == order.device && d.layout.bars[i].mix == mix { surface_bar_refused(mut d.bars[i], change) }
         }
         return
     }
