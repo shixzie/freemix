@@ -99,7 +99,8 @@ priv layer MovedAuthority(gone: u8, stuck: u8): freemix.ingress.Authority, VotDe
     let state: std.sync.Mutex<VotMoved> = vot_moved(gone, stuck)
 
     fn handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest) -> freemix.ingress.HandshakeReply fails { freemix.ingress.AuthorityError } {
-        let _ = (caller, req)
+        let _ = caller
+        let _ = req
         fail freemix.ingress.AuthorityError.Unavailable { detail: "not used" }
     }
     fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
