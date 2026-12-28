@@ -146,14 +146,14 @@ priv fn name_blocked(mut desk: ModerationDesk, names: Vec<(BlockedAuthor, str)>)
     }
 }
 
-priv fn archive_author(line: str) -> (BlockedAuthor, str) fails { DeskDocumentError } {
+priv fn take_author(mut names: Vec<(BlockedAuthor, str)>, line: str) fails { DeskDocumentError } {
     let tokens = doc_tokens(freemix.types.text_from(line, 7))
     let provider = message_identity(mut tokens)?
     let account = message_identity(mut tokens)?
     let author = message_identity(mut tokens)?
     let name = message_identity(mut tokens)?
-    if !doc_done(tokens) { fail DeskDocumentError.State }
-    (BlockedAuthor { provider_id: ProviderId.new(provider), account_id: AccountId.new(account), author_id: AuthorId.new(author) }, name)
+    if !doc_done(tokens) || names.len() >= ARCHIVE_MAX_ROWS { fail DeskDocumentError.State }
+    names.push((BlockedAuthor { provider_id: ProviderId.new(provider), account_id: AccountId.new(account), author_id: AuthorId.new(author) }, name))
 }
 
 /// Reads an archive back over `base`, an empty desk made from the launch file.
@@ -179,8 +179,7 @@ pub fn SocialArchive.from_document(text: str, base: ModerationDesk) -> SocialArc
             if pictures.len() >= ARCHIVE_MAX_ROWS { fail DeskDocumentError.State }
             pictures.push(archive_picture(line)?)
         } else if line.starts_with("author ") {
-            if names.len() >= ARCHIVE_MAX_ROWS { fail DeskDocumentError.State }
-            names.push(archive_author(line)?)
+            take_author(mut names, line)?
         } else { break }
         at = end + 1
     }
