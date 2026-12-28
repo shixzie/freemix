@@ -164,7 +164,7 @@ test "routes: output overrides and exclusions do not mute the operator's Master"
     assert all_near(left(a, 2), [0.4375, 0.375, 0.3125, 0.25])
     p.fade_to_black_excluded_outputs = [oid(1)]
     a.reconcile_outputs(p)?
-    let _ = a.render(show, [constant(1, 1.0)])?
+    for _ in 0..2 { let _ = a.render(show, [constant(1, 1.0)])? }
     assert all_near(left(a, 3), [0.0f32; 4]) && all_near(left(a, 1), [1.0f32; 4])
 }
 
@@ -430,4 +430,135 @@ test "routes: refuse a logical output that is unknown, repeated or on a missing 
     let _ = LiveAudio.new(p, show)?
     p.logical_outputs[1].audio = .Bus { bus: freemix.types.BusId { value: 9 } }
     assert (try LiveAudio.new(p, show)).is_err()
+}
+
+priv fn turn_near(xs: [f32], want: [f32; 4]) -> bool {
+    if xs.len() != 4 { return false }
+    for i in 0..4 { if std.f32.abs(xs[i] - want[i]) > 0.0001 { return false } }
+    true
+}
+
+/// A bus, two lanes, a project bus and an output without a route. All of them
+/// carry input 1 at full level.
+priv fn turn_routes() -> freemix.model.Project {
+    let p = routed([(.Program, .Master), (.Input { input: iid(1) }, .FollowVideo), (.Program, .Bus { bus: bid(9) }),
+        (.Mix { number: freemix.model.MixBankIndex(2) }, .FollowVideo)])
+    p.outputs.push(freemix.model.Output { id: oid(5) })
+    p.audio_buses = [project_node(1, [9]), project_node(9, [])]
+    p
+}
+
+priv fn turn_show() -> freemix.engine.ShowState {
+    let show = left_show()
+    show.switcher.mixes.push(secondary(2, .Input(iid(1))))
+    show.buses = [freemix.engine.ShowBus { bus: bid(1), name: "Root" }, freemix.engine.ShowBus { bus: bid(9), name: "Sum" }]
+    show
+}
+
+test "routes: an output left out or taken back in black moves over one block, and the others hear nothing of it" {
+    let show = turn_show()
+    let p = turn_routes()
+    let a = LiveAudio.new(p, show)?
+    show.switcher.mixes[0].fade_to_black = freemix.switcher.FadeToBlackController.settled(.Black)
+    let _ = a.render(show, [constant(1, 1.0)])?
+    for id in 1..=5 {
+        p.fade_to_black_excluded_outputs = [oid(id)]
+        for want in [[0.25f32, 0.5, 0.75, 1.0], [1.0f32; 4], [0.75f32, 0.5, 0.25, 0.0], [0.0f32; 4]] {
+            a.reconcile_outputs(p)?
+            let _ = a.render(show, [constant(1, 1.0)])?
+            for other in 1..=5 { assert turn_near(left(a, other), if other == id { want } else { [0.0f32; 4] }) }
+            if want[3] == 1.0 && want[0] == 1.0 { p.fade_to_black_excluded_outputs = [] }
+        }
+    }
+    // Out and back before a frame was heard is no change.
+    p.fade_to_black_excluded_outputs = [oid(1)]
+    a.reconcile_outputs(p)?
+    p.fade_to_black_excluded_outputs = []
+    a.reconcile_outputs(p)?
+    let _ = a.render(show, [constant(1, 1.0)])?
+    assert turn_near(left(a, 1), [0.0f32; 4])
+}
+
+test "routes: an output left out or taken back in a running fade goes on from what was heard" {
+    let show = turn_show()
+    let p = turn_routes()
+    let a = LiveAudio.new(p, show)?
+    show = freemix.engine.step(show, .SetFadeToBlack { active: true, duration_frames: 8 }).show
+    let out = [oid(1), oid(2), oid(3), oid(4), oid(5)]
+    // The fade alone would give 7/8, 6/8, 5/8 and so on at the ends of the blocks.
+    let rows: [(bool, [f32; 4]); 5] = [(false, [0.96875, 0.9375, 0.90625, 0.875]), (true, [0.90625, 0.9375, 0.96875, 1.0]),
+        (true, [1.0; 4]), (false, [0.875, 0.75, 0.625, 0.5]), (false, [0.46875, 0.4375, 0.40625, 0.375])]
+    for n in 0..rows.len() {
+        p.fade_to_black_excluded_outputs = if rows[n].0 { out.to_vec() } else { [] }
+        a.reconcile_outputs(p)?
+        let _ = a.render(show, [constant(1, 1.0)])?
+        for id in 1..=5 { assert turn_near(left(a, id), rows[n].1) }
+        show = freemix.engine.tick_frame(show, freemix.engine.EngineRuntime.new(), n + 1, n * 33).show
+    }
+}
+
+test "routes: a secondary mix in black and a changed route leave no step when an output is left out" {
+    let show = turn_show()
+    let p = turn_routes()
+    let a = LiveAudio.new(p, show)?
+    show.switcher.mixes[1].fade_to_black = freemix.switcher.FadeToBlackController.settled(.Black)
+    let _ = a.render(show, [constant(1, 1.0)])?
+    assert turn_near(left(a, 4), [0.0f32; 4]) && turn_near(left(a, 1), [1.0f32; 4])
+    p.fade_to_black_excluded_outputs = [oid(4)]
+    // Another output gets a new route in the same frame.
+    p.logical_outputs[1].audio = .Master
+    a.reconcile_outputs(p)?
+    let _ = a.render(show, [constant(1, 1.0)])?
+    assert turn_near(left(a, 4), [0.25, 0.5, 0.75, 1.0]) && turn_near(left(a, 1), [1.0f32; 4])
+    p.fade_to_black_excluded_outputs = []
+    a = a.rebuild(p, show)?
+    let _ = a.render(show, [constant(1, 1.0)])?
+    assert turn_near(left(a, 4), [0.75, 0.5, 0.25, 0.0])
+}
+
+/// Output 1 carries Master and output 2 an aux bus, both with input 1 at full
+/// level. Neither has a lane. Main is in black.
+priv fn turn_buses() -> (freemix.engine.ShowState, freemix.model.Project) {
+    let show = left_show()
+    show.inputs[0].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true }
+    show.switcher.mixes[0].fade_to_black = freemix.switcher.FadeToBlackController.settled(.Black)
+    let p = routed([(.Program, .Master), (.Program, .Master), (.Input { input: iid(1) }, .FollowVideo)])
+    p.output_aux_buses.push(freemix.model.OutputAuxAssignment { output: oid(2), bus: 1 })
+    (show, p)
+}
+
+test "routes: a bus output left out or taken back in the tick of a route change or a rebuild moves over one block" {
+    for way in 0..3 {
+        let (show, p) = turn_buses()
+        let a = LiveAudio.new(p, show)?
+        let _ = a.render(show, [constant(1, 1.0)])?
+        assert turn_near(left(a, 1), [0.0f32; 4]) && turn_near(left(a, 2), [0.0f32; 4])
+        for round in 0..4 {
+            let out = round % 2 == 0
+            p.fade_to_black_excluded_outputs = if out { [oid(1), oid(2)].to_vec() } else { [] }
+            // A new route, a rebuild, and a rebuild after the mixer already took the list.
+            if way == 0 { p.logical_outputs[2].audio = if out { .Master } else { .FollowVideo } }
+            if way != 1 { a.reconcile_outputs(p)? }
+            if way != 0 { a = a.rebuild(p, show)? }
+            let _ = a.render(show, [constant(1, 1.0)])?
+            let want: [f32; 4] = if out { [0.25, 0.5, 0.75, 1.0] } else { [0.75, 0.5, 0.25, 0.0] }
+            assert turn_near(left(a, 1), want) && turn_near(left(a, 2), want)
+        }
+    }
+}
+
+test "routes: a bus output left out in the tick of a new talkback copy moves over one block, and so does the copy" {
+    let (show, p) = turn_buses()
+    let c = call_with(p, show)?
+    ring(mut c, [1.0, 0.0, 0.0], [])?
+    c.p.fade_to_black_excluded_outputs = [oid(1), oid(2)]
+    // Copies without input 2, which is silent here.
+    c.r.set([guest(2, 2, .Output { output: oid(1) }), guest(3, 2, .Output { output: oid(2) })], [])?
+    ring(mut c, [1.0, 0.0, 0.0], [])?
+    assert c.a.destinations.len() == 5
+    for id in 1..=2 { assert turn_near(left(c.a, id), [0.25, 0.5, 0.75, 1.0]) }
+    // A new line fades in by itself, on top of that.
+    for key in 2..=3 { assert turn_near(back(c, key), [0.0625, 0.25, 0.5625, 1.0]) }
+    ring(mut c, [1.0, 0.0, 0.0], [])?
+    for key in 2..=3 { assert turn_near(back(c, key), [1.0f32; 4]) }
 }

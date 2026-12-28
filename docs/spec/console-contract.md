@@ -140,8 +140,9 @@ Unless a section says otherwise: no question is asked before an action, the gate
 - **Commands:** `Transition { kind, duration_frames }` for wipe, vertical wipe, slide,
   vertical slide, zoom, cross zoom, fly, fly with turn, cube, cube zoom, merge and
   alpha fade; `Bank` commands to fire, set up and remove a Stinger.
-- **Shows:** each of the eight Stinger slots as ready, missing, not set up or unknown.
-  A slot fires only when it is ready.
+- **Shows:** each of the eight Stinger slots as ready, loading and how far, refused with
+  its reason, missing, not set up or unknown. A slot whose input is offline has the
+  reason that the list of inputs has. A slot fires only when it is ready.
 - **Refuses:** a slot that is not set up; setup under the project's padlock.
 - **Favourites:** four keys that hold a cut, a transition with its length, or a
   Stinger. *Not evidenced:* the ledger (SW-002) says they are not offered yet.
@@ -150,13 +151,17 @@ Unless a section says otherwise: no question is asked before an action, the gate
 
 ### 3.3 Fade to Black
 
-- **Permission:** `transition`.
+- **Permission:** `transition` for the fade, `edit_project` for its settings.
 - **Command:** `SetFadeToBlack { active, duration_frames }`. The key asks for the
   opposite of the last confirmed target, and refuses if there is none.
+  `FadeToBlackSettings { operation }` leaves an output out or takes it back, gives it a
+  length of its own, and sets the curve of all outputs. It is on the Routing page.
 - **Shows:** Program live, black, fading, restoring, or requested. The Program monitor
-  carries a mark. The choice of outputs with their own length and curve is *not
-  evidenced* in Studio.
-- **Refuses:** while the T-bar is held.
+  carries a mark. The Routing page tells the settings of the chosen output,
+  and says so when only its sound fades because it does not show Program.
+- **Refuses:** the fade while the T-bar is held; a setting that is already so, a length
+  outside 1 to 3600 frames, an unknown output, and any setting under the project's
+  padlock. A fade that runs keeps its length and curve.
 - **Known fault:** the fade runs backwards in 8-bit shows.
 - **Evidence:** `freemix.ui#fade to black: availability and toggle rules plus pending
   projection`.
@@ -313,6 +318,9 @@ console (`freemix-keymap`, version 1).
   Preview, Shift with `1` to `9` takes, Space cuts, Enter fades and `B` fades to black.
 - vMix shortcut templates can be imported, with a reason for each shortcut left out.
 - Conflicts are shown before saving. `freemix-cli keymap` edits the same file.
+- A key can move a PTZ camera while it is held (`camera left 300 2`), stop it, send it
+  to its middle or to a preset, and keep a position in a virtual input (`camera store`,
+  `camera go`). See 4.3.
 - System-wide keys work on Linux with X11 and GNOME 48. On macOS they are only
   type-checked.
 
@@ -333,8 +341,37 @@ The daemon reads controllers, so they work without Studio.
 `/freemix/cue/...`, `/freemix/page/...`), MIDI and HID inside Studio. No program uses
 them. Reading controllers in Studio itself is therefore *not evidenced*.
 
+A button can do what a camera key does, with the input's id: `camera.left.300.2`,
+`camera.recall.3.2`, `camera.stop.2`.
+
 A controller goes through the same gates as a key, and shall never be able to do more
 than a session of its role.
+
+### 4.3 Camera keys and buttons
+
+They use the PTZ desk of the daemon (`PtzControlRequest`) and add nothing to the wire.
+
+- Motion, presets and stop need the Operator role, as on the PTZ page. `store` is an edit
+  of the show and needs what edits need; on a controller, a device with the Graphics role.
+- A move is a lease of 500 ms, renewed every 150 ms with the epoch of the press. The
+  release sends a stop at once. Two held keys add up to a diagonal.
+- If anyone stops the camera, or another operator holds it, the key has no effect until
+  it is released and pressed again.
+- A release that never comes ends the move: at once when the session closes or the
+  controller is unplugged, after 400 ms when Studio or `keymap listen` no longer says
+  that the key is held, and after 60 s in every case.
+- What has no release, such as a notch of the wheel, moves the camera for 300 ms.
+- A press that waited for more than a second because the daemon stood still moves
+  nothing. A stop and a release always count.
+- Nothing is sent to a camera that another operator moves, except a stop key.
+- A button of a controller must be momentary. One that latches moves the camera until it
+  is pressed again. Where a desktop portal does not tell when a key goes up, a second
+  press stops the camera. In both cases 60 s are the limit.
+- `home` and `recall` are for network cameras; a USB camera refuses them. While a USB
+  camera is on its way to a kept position, a new key stops it first.
+- `store` needs a camera at rest and waits 1.5 s for it. A USB camera that does not tell
+  its position can need up to 75 s before it counts as resting.
+- There is no focus key.
 
 ## 5. Languages
 
@@ -403,8 +440,7 @@ script and compares the results.
 1. No person has used a Studio window. Layout, focus, VoiceOver, hover help and the
    system's keys are unproven.
 2. There is no Studio window for Linux or Windows.
-3. Favourites, the outputs of Fade to Black, and adding a stream destination have no
-   evidence in Studio.
+3. Favourites and adding a stream destination have no evidence in Studio.
 4. The model of the T-bar in `freemix.ui` sends no command itself. The mixes use the one
    in `freemix.studio_admin`.
 5. The decoders for controllers in `freemix.studio` are not used by a program.

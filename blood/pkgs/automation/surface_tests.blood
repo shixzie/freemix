@@ -25,7 +25,7 @@ priv fn sf_apply(mut view: SurfaceView, orders: [SurfaceOrder]) {
             match order.command {
                 .Gain { target, gain_millidb } => if row.target == target { row.gain_millidb = gain_millidb }
                 .Mute { target, muted } => if row.target == target { row.muted = muted }
-                .Shortcut { .. } | .Visual { .. } | .Replay(_) => {}
+                .Shortcut { .. } | .Visual { .. } | .Replay(_) | .Bar { .. } => {}
             }
         }
     }
@@ -210,6 +210,84 @@ test "control surface: presses fire on the edge, are limited, and ignore a lamp'
     assert d.orders(view, 9_000, true).is_empty()
 }
 
+test "control surface: an echo that came during a slow turn is still one, and a hand's release never is" {
+    let d = sf_desk()?
+    let view = sf_view(1)
+    let _ = sf_ready(mut d, view)
+    d.receive(0, 1, b"\x90\x3C\x7F\x80\x3C\x00", 1_000)
+    let orders = d.orders(view, 1_000, false)
+    assert orders.len() == 1
+    sf_apply(mut view, orders.view_of())
+    assert d.feedback(view, 1_000).len() == 1
+    d.receive_since(0, 1, b"\x90\x3C\x7F", 1_000, 1_500)
+    assert d.orders(view, 1_500, false).is_empty() && d.stats().suppressed == 1
+    // The motor of the master on its way down.
+    view.levels[1].gain_millidb = -60_000
+    assert d.feedback(view, 2_000).len() == 1
+    d.receive_since(0, 1, sf_bend(5_000).view_of(), 2_000, 2_500)
+    assert d.orders(view, 2_500, false).is_empty() && d.stats().suppressed == 2
+    // At this look it had arrived, so this is the hand.
+    d.receive_since(0, 1, sf_bend(5_000).view_of(), 2_400, 2_900)
+    assert d.orders(view, 2_900, false).len() == 1
+    // Somebody else opens the strip. The lamp goes out, and in the same slow turn the button is tapped.
+    view.levels[0].muted = false
+    assert d.feedback(view, 3_000).any { m => m.bytes == b"\x90\x3C\x00".to_vec() }
+    d.receive_since(0, 1, b"\x90\x3C\x7F\x80\x3C\x00", 3_000, 3_500)
+    assert d.orders(view, 3_500, false).len() == 1
+    d.receive(0, 1, b"\x90\x3C\x7F\x80\x3C\x00", 4_000)
+    assert d.orders(view, 4_000, false).len() == 1
+}
+
+test "control surface: a quick tap that puts the lamp out does not cost the next press" {
+    let d = sf_desk()?
+    let view = sf_view(1)
+    view.levels[0].muted = true
+    let _ = sf_ready(mut d, view)
+    // A tap of 50 ms. The lamp goes out before the finger is up.
+    d.receive(0, 1, b"\x90\x3C\x7F", 1_000)
+    let opened = d.orders(view, 1_010, false)
+    assert opened == [SurfaceOrder { device: 0, operator: true, command: .Mute { target: .Strip(sf_input(1)), muted: false } }].to_vec()
+    sf_apply(mut view, opened.view_of())
+    let lamp = d.feedback(view, 1_010)
+    assert lamp.len() == 1 && lamp[0].bytes == b"\x90\x3C\x00".to_vec()
+    d.receive(0, 1, b"\x90\x3C\x00", 1_050)
+    assert d.orders(view, 1_060, false).is_empty() && d.stats().suppressed == 0
+    d.receive(0, 1, b"\x90\x3C\x7F", 1_300)
+    assert d.orders(view, 1_310, false) == [SurfaceOrder { device: 0, operator: true, command: .Mute { target: .Strip(sf_input(1)), muted: true } }].to_vec()
+}
+
+// The price of the test above. A device that sends its lamp's "off" back seems to let go of a button that is held.
+// That alone does nothing. One that also repeats its pressure then presses a second time, once: the mute is on again,
+// with its lamp lit, and the next tap opens it. The lost press that this replaces was on every device, and silent.
+test "control surface: a held button whose lamp's off comes back and which repeats its pressure presses once more, not on and on" {
+    let d = sf_desk()?
+    let view = sf_view(1)
+    view.levels[0].muted = true
+    let _ = sf_ready(mut d, view)
+    d.receive(0, 1, b"\x90\x3C\x50", 1_000)
+    let first = d.orders(view, 1_000, false)
+    assert first.len() == 1 && first[0].command == .Mute { target: .Strip(sf_input(1)), muted: false }
+    sf_apply(mut view, first.view_of())
+    assert d.feedback(view, 1_000).len() == 1
+    d.receive(0, 1, b"\x90\x3C\x00", 1_010)
+    assert d.orders(view, 1_010, false).is_empty()
+    d.receive(0, 1, b"\x90\x3C\x51", 1_030)
+    let second = d.orders(view, 1_033, false)
+    assert second.len() == 1 && second[0].command == .Mute { target: .Strip(sf_input(1)), muted: true }
+    sf_apply(mut view, second.view_of())
+    assert d.feedback(view, 1_033).len() == 1
+    // The lamp's "on" comes back, the finger presses on for 200 ms, and lets go.
+    d.receive(0, 1, b"\x90\x3C\x7F", 1_040)
+    for i in 0..10u64 {
+        d.receive(0, 1, b"\x90\x3C\x52", 1_050 + i * 20)
+        assert d.orders(view, 1_050 + i * 20, false).is_empty() && d.feedback(view, 1_050 + i * 20).is_empty()
+    }
+    d.receive(0, 1, b"\x90\x3C\x00", 1_250)
+    d.receive(0, 1, b"\x90\x3C\x50", 1_400)
+    let next = d.orders(view, 1_400, false)
+    assert next.len() == 1 && next[0].command == .Mute { target: .Strip(sf_input(1)), muted: false }
+}
+
 test "control surface: old presses expire separately from fresh presses and merged fader positions" {
     let d = sf_desk()?
     let view = sf_view(1)
@@ -221,7 +299,7 @@ test "control surface: old presses expire separately from fresh presses and merg
     d.receive(0, 1, sf_bend(12_000).view_of(), 2_101)
     assert d.waiting()
     let orders = d.orders(view, 2_125, false)
-    assert orders.len() == 2 && d.stats().dropped == 1 && !d.waiting()
+    assert orders.len() == 2 && d.stats().dropped_presses == 1 && d.stats().dropped == 0 && !d.waiting()
     assert orders[0].command == .Gain { target: .Master, gain_millidb: surface_gain(12_000, 16_383, -60_000, 12_000) }
     assert orders[1].command == .Shortcut { shortcut: 5 }
     assert d.orders(view, 2_150, false).is_empty()

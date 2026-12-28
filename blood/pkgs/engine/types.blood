@@ -618,6 +618,10 @@ pub enum EngineCommand {
     CancelManualTransition
     SetFadeToBlack { active: bool, duration_frames: u32 }
     SetFadeToBlackCurve { curve: freemix.types.FadeToBlackCurve }
+    /// Whether Fade to Black fades this project output. See `fade_settings.blood`.
+    SetFadeToBlackOutput { output: freemix.types.OutputId, affected: bool }
+    /// The output's own length. `None` follows the length of each fade.
+    SetFadeToBlackOutputDuration { output: freemix.types.OutputId, duration_frames: Option<u32> }
     TakeOverlay { channel: u8, source: freemix.types.InputId }
     UpdateOverlay { channel: u8, source: freemix.types.InputId }
     OverlayOff { channel: u8 }
@@ -909,6 +913,8 @@ pub enum EngineEvent {
     ProjectReplaced { name: str }
     ShowRenamed { name: str }
     SceneReferenceChanged { scene: freemix.types.SceneId }
+    /// Which outputs Fade to Black fades, or how long one takes. A new curve is a switcher event.
+    FadeToBlackSettingsChanged
 }
 
 /// Accepted command summary stored in durable receipts.
@@ -1076,6 +1082,11 @@ pub struct ShowOutput {
     /// duration and exclusion; position is live state and starts clear.
     pub fade_duration: Option<u32> = .None
     pub fade: freemix.switcher.FadeToBlackController = freemix.switcher.FadeToBlackController.default()
+    /// The output gave up its own length while its fade was not where Main's
+    /// is. `fade` runs on until both rest together. Live state, never saved.
+    pub fade_rejoins: bool = false
+    /// Fade to Black leaves this output alone. Saved.
+    pub fade_excluded: bool = false
 }
 
 pub fn ShowState.has_output(show: ShowState, id: freemix.types.OutputId) -> bool {

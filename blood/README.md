@@ -286,7 +286,82 @@ lines. One absolute OSC float, zero or one, controls each lamp.
 }
 ```
 
-The daemon sends changes immediately. Local `osc` destinations may
+A fader of a MIDI controller can be the T-bar of a mix. Its device
+needs `"role":"operator"`, and the row goes into `faders`:
+
+```json
+{"device":"desk","control":"cc.1.7","target":"tbar.wipe"}
+```
+
+`tbar.EFFECT` is the main mix and `tbar.EFFECT.MIX` one of 2 to 16.
+Moving the fader away from the end where it rests starts the
+transition, the other end takes it, and going back cancels it. After a
+take the fader rests at the other end. If somebody else moves or ends
+the transition, the fader lets go and takes hold again only when it
+passes the place where the T-bar stands. Use a fader without a motor:
+nothing is sent to it, and many motor faders then return by themselves.
+
+The last 1/127 of the way counts as the end, on both sides, because many
+faders never send their very last value. After connecting, a fader whose
+first position is within 3/127 of an end counts as having rested there.
+One that is first heard farther in does nothing until it has been at an
+end or passes a T-bar that is held.
+
+A pull is made for the picture that stood on Preview when the fader left
+its end. If the show had to wait for the project's disk and Preview is
+another one by then, or more than a second has passed, nothing goes on
+air, and the fader starts again from an end. A take or a cancel that the
+show refuses is asked again, first at the next frame and later once a
+second, for as long as the fader lies at that end. After three seconds
+the daemon's log says that the T-bar cannot be ended, and the critical
+alert "T-bar stuck: finish or cancel it" (`tbar_stuck`) stands until the
+show holds no such T-bar any more. The statistics count the button
+presses and the pulls that came to nothing because they had waited too
+long (`surface.dropped_presses`, `surface.dropped_pulls`).
+
+Unplugging the fader in the middle leaves the transition held, and every
+Cut and Fade of that mix is refused until it is ended. Plug the fader in
+again, move it past the place where the T-bar stands and on to an end, or
+end it without the fader. `tbar-commit` finishes it with Preview on air
+and `tbar-cancel` goes back to Program:
+
+```sh
+freemix-cli remote 127.0.0.1:PORT mix tbar-commit 1
+freemix-cli remote 127.0.0.1:PORT mix tbar-cancel 1
+```
+
+An agent does the same with `mixes.tbarFinish` and `mixes.tbarCancel`.
+Studio's Mixes window shows only the T-bars of mixes 2 to 16.
+
+The web page `/room` shows every held T-bar with its effect, its place
+and who moved it last: a control surface, a web page, an agent, Studio
+or the command line. An operator can press Finish or Cancel there,
+whoever began the transition. Start T-bar on that page begins one on
+Program with the transition chosen beside Auto; the slider then mixes on
+air. Letting go of the slider ends nothing, not even at its end: press
+Finish or Cancel. If somebody else moves the T-bar meanwhile, the slider
+lets go and says so; take hold of it again to go on from the new place.
+
+No T-bar outlives the daemon. After a restart, also after a crash in the
+middle of one, Program is the whole picture from before it.
+
+A button can move a PTZ camera (`--ptz` or `--ptz-uvc`) while it is held:
+
+```json
+{"device":"desk","control":"note.1.10","action":"camera.left.300.2"}
+```
+
+300 is the speed, up to 1000, and 2 the input. `camera.recall.3.2`,
+`camera.home.2`, `camera.stop.2` and `camera.go.4` act at once; `go`
+returns to the position that virtual input 4 keeps, and `camera.store.4`
+keeps one. `store` needs a device with `"role":"graphics"`, the others
+`"role":"operator"`. USB cameras have no home and no presets.
+
+Set the button to momentary in the controller, so that it also sends when
+it goes up. One that latches moves the camera until it is pressed again,
+for a minute at most.
+
+The daemon sends lamp changes immediately. Local `osc` destinations may
 choose a `refresh_ms` between 500 and 5000. Use 500 here. The default
 5000 is too long for lamps. Silence for 1500 ms clears that line on
 the next poll. A backed-up queue is discarded until drained. The
@@ -296,6 +371,23 @@ arriving. On a failed write or ordinary shutdown it tries to switch
 everything off and releases the bank. If a device is gone, the final
 level cannot be guaranteed. On reconnect, only fresh values apply.
 The daemon never waits on the device.
+
+## vMix controllers: where `SetFader` differs from vMix
+
+The vMix function `SetFader` moves the T-bar of the main mix. If somebody
+else finishes or cancels that T-bar during a pull, the controller's next
+values are answered with OK and change nothing, and the daemon's log says
+so once. The controller counts again after it has sent 0 or 255, or after
+10 seconds without a value. That 0 or 255 changes nothing either, and
+the same value sent again counts only from 10 seconds after the first
+one. vMix, as far as we know, would mix back to the old picture there;
+we have not tried it on vMix itself.
+
+Two limits. After 10 seconds without a value, the next `SetFader` value
+acts on whatever T-bar is there, also on another operator's, and if none
+is held it begins to mix the old picture back in. And if the T-bar is
+cancelled and started again with the same effect and the same pictures,
+with no value in between, the controller moves the new one.
 
 ## Recording for editing
 

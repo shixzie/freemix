@@ -338,6 +338,7 @@ priv fn sound_outputs(status: MediaStatus) -> Vec<(str, HeadphoneOutputStatus)> 
 priv fn show_facts(live: MediaState, status: MediaStatus) -> ShowFacts {
     let out = ShowFacts { costs: live.costs.clone() }
     if timecode_trouble(live.timecode) is .Some(t) { out.timecode = .Some((t.free_ms / 1_000, t.jumps)) }
+    out.surface = live.surface.map { move c => (c.presses, c.pulls) }
     for (name, s) in sound_outputs(status) { out.sounds.push((name.clone(), s.underruns, s.device_gaps)) }
     for d in status.destinations {
         if d.generation == 0 || !d.desired || !(d.state is "live" | "congested" | "recording" | "running") { continue }
@@ -388,6 +389,7 @@ priv fn watch_health(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<D
         let facts = show_facts(live, status)
         (status, sync_readings(live), live.disk.available, helper_starts(live), helper_count(live), facts, input_looks(live), timecode_trouble(live.timecode) ?? TimecodeTrouble {}, omt_claims(live), live.sound.stopped.is_some())
     }
+    let stuck = media.with { live => (live.surface ?? SurfaceCounts {}).stuck }
     let host = StatisticsDesk.signals()
     let (news, paces) = health.with { mut watch =>
         // Before the measurement below, which starts the count of ticks over.
@@ -395,6 +397,7 @@ priv fn watch_health(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<D
         let paces = watch.inputs.paces()
         let restarts = note_helpers(mut watch, starts, helpers, now_ms)
         let extra = show_readings(mut watch, status, fenced, restarts, now_ms)
+        extra.push(freemix.control.HealthReading { rule: .TBarStuck, milli: milli_of(stuck) })
         // Without a source nothing is wrong, and what fired resolves.
         extra.push(freemix.control.HealthReading { rule: .TimecodeLost, milli: std.num.min<u64>(clock.free_ms, 86_400_000).to_i64() })
         extra.push(freemix.control.HealthReading { rule: .TimecodeJump, milli: std.num.min<u64>(clock.jump_milli, 1_000_000_000_000).to_i64() })

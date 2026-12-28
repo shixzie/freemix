@@ -56,6 +56,17 @@ pub service SurfaceShow {
     fn read_surface(targets: [freemix.automation.SurfaceFader]) -> freemix.automation.SurfaceView
     /// In the order asked, and nothing for an input that is gone.
     fn input_names(inputs: [freemix.types.InputId]) -> Vec<Option<str>>
+    /// For the alert and the statistics, whenever one of them changes. None without a control surface.
+    fn surface_counts(counts: Option<SurfaceCounts>) {}
+}
+
+@derive(Copy, Eq, Show)
+pub struct SurfaceCounts {
+    /// T-bars that a fader could not end and that are still held.
+    pub stuck: u64 = 0
+    /// Presses and T-bar pulls since the daemon started that came to nothing because they were too old or too many.
+    pub presses: u64 = 0
+    pub pulls: u64 = 0
 }
 
 /// `None` leaves surfaces off. `run` must differ between daemon runs, because
@@ -76,6 +87,9 @@ pub struct SurfaceReport {
     pub motions: u64 = 0
     pub tally_sent: u64 = 0
     pub tally_unsent: u64 = 0
+    pub cameras: freemix.automation.SurfaceCameraStats = freemix.automation.SurfaceCameraStats {}
+    /// Mixes with a T-bar that its fader could not end, as bits 1 to 16, until the show no longer holds it.
+    pub stuck: u64 = 0
 }
 
 /// Faders, buttons and lamps, and beside them the encoders and wheels of the
@@ -84,6 +98,7 @@ priv struct SurfaceParts {
     desk: freemix.automation.SurfaceDesk
     knobs: freemix.automation.SurfaceKnobs
     wheels: freemix.automation.SurfaceWheels
+    cameras: freemix.automation.SurfaceCameras
     tallies: freemix.automation.SurfaceTallies
     screens: freemix.automation.SurfaceScreens
     /// For the devices that are a HUI.
@@ -100,8 +115,15 @@ priv struct SurfaceState {
     frame: Option<u64> = .None
     told_ms: Option<u64> = .None
     polled_ms: Option<u64> = .None
+    /// Since when the rest of a read that was full may have waited.
+    since_ms: Option<u64> = .None
+    /// Rounds of full reads one after the other.
+    full: u64 = 0
     late: bool = false
     next_request: u64 = 0
+    /// What the surfaces of earlier files counted, and what the show was told last.
+    earlier: SurfaceCounts = SurfaceCounts {}
+    counted: Option<SurfaceCounts> = .None
 }
 
 pub service ControlSurface {
@@ -141,6 +163,7 @@ priv fn surface_open(mut s: SurfaceState, plan: freemix.automation.SurfacePlan)
     s.report.devices = layout.devices.len()
     if !plan.wheels.is_empty() && s.links.is_empty() { s.links = [SurfaceDeckLink {}, SurfaceDeckLink {}] }
     s.parts = .Some(SurfaceParts {
+        cameras: freemix.automation.SurfaceCameras.new(layout),
         desk, knobs, wheels: freemix.automation.SurfaceWheels.new(plan), tallies: freemix.automation.SurfaceTallies.new(plan), screens, huis, replay: plan.uses_replay(),
     })
 }
@@ -163,8 +186,24 @@ priv fn surface_payload(command: freemix.automation.SurfaceCommand) -> Option<fr
             .Aux(aux) => .Aux { aux, change: .Mute { muted } }
             .Group(group) => .Group { group, change: .Mute { muted } }
         } }
+        .Bar { mix, change } => return surface_bar_payload(mix, change)
     }
     .Some(payload)
+}
+
+/// The same commands as everybody's T-bar; mix 1 is the main one.
+priv fn surface_bar_payload(mix: u8, change: freemix.automation.SurfaceBarChange) -> Option<freemix.protocol.CommandPayload> {
+    let number = freemix.protocol.WireMixNumber { number: mix }
+    let operation: freemix.protocol.BankCommand = match change {
+        .Start(effect) => {
+            let .Some(kind) = freemix.protocol.AutoTransitionKind.from_token(effect.token()) else { return .None }
+            .SecondaryMixStartTBar { number, kind }
+        }
+        .Move(basis_points) => .SecondaryMixSetTBarPosition { number, position: freemix.protocol.ManualTransitionPosition { basis_points } }
+        .Commit => .SecondaryMixCommitTBar { number }
+        .Cancel => .SecondaryMixCancelTBar { number }
+    }
+    .Some(.Bank { operation })
 }
 
 /// Why there is no new revision. `Unknown`: it was taken, and may still be carried out.
@@ -180,7 +219,8 @@ priv fn surface_result(answer: Result<freemix.protocol.CommandResult, freemix.in
 }
 
 /// Returns the new revision when the authority accepted the order. It checks
-/// the role again, for a shortcut against every action in it.
+/// the role again, for a shortcut against every action in it. `expected` is for
+/// a shortcut and a T-bar: they count only for the show they were decided on.
 priv fn surface_submit(order: freemix.automation.SurfaceOrder, id: str, expected: Option<u64>) -> Result<u64, SurfaceMiss>
     needs { freemix.ingress.Authority } {
     let .Some(payload) = surface_payload(order.command) else { return .Err(.Refused) }
@@ -244,9 +284,48 @@ priv fn surface_send_all(mut parts: SurfaceParts) {
     for i in 0..parts.tallies.rows.len() { parts.tallies.unsent(i) }
 }
 
+priv fn surface_has(mixes: u64, mix: u64) -> bool { (mixes >> mix) % 2 == 1 }
+
+/// Those whose T-bar is still held, by whomever: it stays so when the fader is unplugged.
+priv fn surface_still(mixes: u64, view: freemix.automation.SurfaceView) -> u64 {
+    let out = 0u64
+    for mix in 1..=16u64 {
+        if surface_has(mixes, mix) && view.bar(mix.to_u8()) is .Some(bar) && bar.held.is_some() { out += 1u64 << mix }
+    }
+    out
+}
+
+priv fn surface_count(s: SurfaceState) -> Option<SurfaceCounts> {
+    if s.report.devices == 0 && s.report.stuck == 0 { return .None }
+    let stuck = 0u64
+    for mix in 1..=16u64 { if surface_has(s.report.stuck, mix) { stuck += 1 } }
+    .Some(SurfaceCounts { stuck, presses: s.earlier.presses + s.report.input.dropped_presses, pulls: s.earlier.pulls + s.report.input.dropped_pulls })
+}
+
+priv fn surface_unended_line(mix: u64) -> str {
+    "freemixd: the T-bar of mix ${mix} cannot be ended although its fader lies at the end, and the picture may still be mixed; it is tried again once a second. Check the project's disk, or end it with `freemix-cli remote 127.0.0.1:PORT mix tbar-commit ${mix}` or `mix tbar-cancel ${mix}`"
+}
+
+/// After this many full rounds what is read is new, not left over.
+priv const SURFACE_FULL_ROUNDS: u64 = 32
+
+/// Keeps since when bytes may still wait after a round of reads that gave
+/// `heard`. A read ends at a whole message, so half of the most counts as full.
+/// Not for ever: a hand that rides without a pause would never be believed.
+priv fn surface_left(mut s: SurfaceState, heard: u64, since_ms: u64) {
+    s.full = if heard * 2 >= freemix.automation.SURFACE_READ_BYTES { s.full + 1 } else { 0 }
+    s.since_ms = if s.full > 0 && s.full <= SURFACE_FULL_ROUNDS { .Some(since_ms) } else { .None }
+}
+
 priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now_ms: u64)
-    needs { std.sys.Net, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, freemix.ingress.Authority } {
-    if s.polled_ms is .Some(last) && now_ms.saturating_sub(last) > freemix.automation.SURFACE_PRESS_MS { s.late = true }
+    needs { std.sys.Net, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, SurfaceCamera, freemix.ingress.Authority } {
+    let stood = s.polled_ms is .Some(last) && now_ms.saturating_sub(last) > freemix.automation.SURFACE_PRESS_MS
+    if stood { s.late = true }
+    parts.cameras.pace(stood)
+    // What is read now may have come at any time since the last look, and
+    // what a full read left behind since the look before that one.
+    let since_ms = s.since_ms ?? s.polled_ms ?? now_ms
+    let heard: u64 = 0
     s.polled_ms = .Some(now_ms)
     let waiting = false
     let connected: u64 = 0
@@ -258,25 +337,34 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
         parts.desk.connection(i, generation, now_ms)
         parts.knobs.connection(i, generation)
         parts.wheels.connection(i, generation)
+        parts.cameras.connection(i, generation)
         parts.screens.connection(i, generation)
         there.push(generation.is_some())
         let .Some(current) = generation else { continue }
         connected += 1
+        heard += bytes.len()
         if bytes.is_empty() { continue }
         // While the operator teaches a control it must not move the show.
         if learning.is_some() && parts.desk.layout.devices[i].link is .Midi { name } && learning == .Some(name.clone()) {
+            // The release of a held button would be taken for a lesson.
+            parts.cameras.let_go(i)
             SurfaceBook.heard(bytes.view_of(), now_ms)
             continue
         }
         waiting = true
-        parts.desk.receive(i, current, bytes.view_of(), now_ms)
-        parts.knobs.receive(i, current, bytes.view_of(), now_ms)
+        parts.desk.receive_since(i, current, bytes.view_of(), since_ms, now_ms)
+        parts.knobs.receive_since(i, current, bytes.view_of(), since_ms, now_ms)
         parts.wheels.receive(i, current, bytes.view_of(), now_ms)
+        surface_camera_edges(mut parts.cameras, i, current, bytes.view_of(), since_ms, now_ms)
     }
+    surface_left(mut s, heard, since_ms)
+    surface_camera_turn(mut parts.cameras, run, mut s.next_request, now_ms)
+    s.report.cameras = parts.cameras.stats
     s.report.connected = connected
     surface_tell(mut s, there, now_ms)
 
     let view = SurfaceShow.read_surface(s.targets)
+    parts.desk.saw(view)
     // The reactor turns several times in a frame. Input waits and merges.
     if s.frame == .Some(view.frame) { return }
     s.frame = .Some(view.frame)
@@ -292,14 +380,18 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
     let expected = view.revision
     let changed = false
     let room = freemix.automation.SURFACE_GAINS_PER_FRAME
+    // Mixes whose T-bar gave no new revision in this frame. Nothing more is sent for them: a position after a start
+    // that still waits for the disk would be refused.
+    let stuck: Vec<u8> = []
     // While `held`, input stays where it is and merges: a press turns round what the show will be, not what it was.
     for order in if held { [] } else { parts.desk.orders(view, now_ms, s.late) } {
+        if order.command is .Bar { mix, .. } && stuck.contains(mix) { continue }
         s.next_request += 1
         if order.command is .Gain { .. } { room = room.saturating_sub(1) }
         let id = "surface:${run}:${s.next_request}"
         let result = match order.command {
             .Replay(command) => surface_press_replay(order, command, id, expected, now_ms)
-            .Shortcut { .. } => surface_submit(order, id, .Some(expected))
+            .Shortcut { .. } | .Bar { .. } => surface_submit(order, id, .Some(expected))
             .Visual { button } => surface_visual(parts.desk.layout, order.device, button, id, expected)
             _ => surface_submit(order, id, .None)
         }
@@ -309,9 +401,10 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
             // Only this desk's own commands may move the revision a press is
             // bound to. After anyone else's, the authority refuses it.
             if revision == expected + 1 { expected = revision }
-        }
+        } else if order.command is .Bar { mix, .. } { stuck.push(mix) }
         parts.desk.answered(order, !(result is .Err(.Refused)))
     }
+    for mix in parts.desk.unended() { if !surface_has(s.report.stuck, mix.to_u64()) { s.report.stuck += 1u64 << mix.to_u64() } }
     if parts.replay {
         // A selection made in this frame already counts for the wheels.
         parts.wheels.follow(parts.desk.selected())
@@ -333,7 +426,10 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
         parts.knobs.answered(!(result is .Err(.Refused)))
     }
     if !waiting && !held { s.late = false }
-    if changed { view = surface_with_replay(SurfaceShow.read_surface(s.targets), replay) }
+    if changed {
+        view = surface_with_replay(SurfaceShow.read_surface(s.targets), replay)
+        parts.desk.saw(view)
+    }
     if SurfaceBook.refresh() { surface_send_all(mut parts) }
     let failed: Vec<u64> = []
     for message in parts.desk.feedback(view, now_ms) {
@@ -341,6 +437,7 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
         if surface_send(s.sockets, parts.desk.layout.devices[message.device], message) {
             s.report.sent += 1
             parts.knobs.sent(message, now_ms)
+            parts.cameras.sent(message, now_ms)
         } else {
             s.report.unsent += 1
             failed.push(message.device)
@@ -386,8 +483,10 @@ priv fn surface_send_screens(mut s: SurfaceState, mut parts: SurfaceParts, view:
 
 /// Goes over to an edited file. Every device starts over, so nothing that one
 /// held under the old file goes on.
-priv fn surface_reopen(mut s: SurfaceState, plan: freemix.automation.SurfacePlan) needs { std.sys.Net, std.os.Libc, SurfaceMidi, SurfaceBook } {
+priv fn surface_reopen(mut s: SurfaceState, plan: freemix.automation.SurfacePlan, run: u64, now_ms: u64)
+    needs { std.sys.Net, std.os.Libc, SurfaceMidi, SurfaceBook, SurfaceCamera } {
     if s.parts.take() is .Some(parts) {
+        surface_camera_leave(parts.cameras, run, mut s.next_request, now_ms)
         surface_dark(mut s, parts.desk, parts.screens)
         surface_dark_tally(s.sockets, parts.tallies)
     }
@@ -397,6 +496,9 @@ priv fn surface_reopen(mut s: SurfaceState, plan: freemix.automation.SurfacePlan
     for link in mut s.links { link.retiring = link.pending.is_some() || link.held.is_some() }
     s.report.devices = 0
     s.report.connected = 0
+    s.earlier.presses += s.report.input.dropped_presses
+    s.earlier.pulls += s.report.input.dropped_pulls
+    s.report.input = freemix.automation.SurfaceStats {}
     s.told_ms = .None
     if (try surface_open(mut s, plan)).is_err() { SurfaceBook.tell(.None, [], false) }
 }
@@ -418,7 +520,7 @@ priv fn surface_dark(mut s: SurfaceState, desk: freemix.automation.SurfaceDesk, 
 }
 
 pub layer ControlSurface.Live(config: SurfaceConfig): ControlSurface
-    needs { std.sys.Net, std.os.Libc, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, freemix.ingress.Authority } {
+    needs { std.sys.Net, std.os.Libc, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, SurfaceCamera, freemix.ingress.Authority } {
     let state: std.sync.Mutex<SurfaceState> = std.sync.Mutex.new(SurfaceState {})
 
     fn open() -> u64 fails { SurfaceOpenError } {
@@ -432,11 +534,17 @@ pub layer ControlSurface.Live(config: SurfaceConfig): ControlSurface
 
     fn poll_once(now_ms: u64) {
         state.with { mut s =>
-            if config.run != 0 && SurfaceBook.next_plan(now_ms) is .Some(plan) { surface_reopen(mut s, plan) }
+            if config.run != 0 && SurfaceBook.next_plan(now_ms) is .Some(plan) { surface_reopen(mut s, plan, config.run, now_ms) }
             surface_retire(mut s.links, now_ms)
             if s.parts.take() is .Some(parts) {
                 surface_poll(mut s, mut parts, config.run, now_ms)
                 s.parts = .Some(move parts)
+            }
+            if s.report.stuck != 0 { s.report.stuck = surface_still(s.report.stuck, SurfaceShow.read_surface([])) }
+            let counts = surface_count(s)
+            if counts != s.counted {
+                s.counted = counts
+                SurfaceShow.surface_counts(counts)
             }
         }
     }
@@ -446,6 +554,7 @@ pub layer ControlSurface.Live(config: SurfaceConfig): ControlSurface
     fn close() {
         state.with { mut s =>
             if s.parts.take() is .Some(parts) {
+                surface_camera_leave(parts.cameras, config.run, mut s.next_request, s.polled_ms ?? 0)
                 surface_dark(mut s, parts.desk, parts.screens)
                 surface_dark_tally(s.sockets, parts.tallies)
                 SurfaceMidi.close()
@@ -456,11 +565,25 @@ pub layer ControlSurface.Live(config: SurfaceConfig): ControlSurface
     }
 }
 
-/// Serves surfaces from the reactor, and only while the server is not stopping.
-priv layer SurfaceTicker: http.Ticker needs { http.Ticker, ControlSurface } {
+/// Serves surfaces from the reactor, and only while the server is not stopping. It writes the log line of a T-bar that
+/// cannot be ended, once for each time.
+priv layer SurfaceTicker: http.Ticker needs { http.Ticker, ControlSurface, std.sys.Clock, std.sys.Stdio } {
+    let told: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+
     fn on_tick(now_ms: u64) -> http.TickAction {
         let action = http.Ticker.on_tick(now_ms)
-        if action is .Continue { ControlSurface.poll_once(now_ms) }
+        if action is .Continue {
+            // `now_ms` is from the start of the turn, before the requests, the
+            // journal and the frame. What waits here is as old as they took.
+            ControlSurface.poll_once(std.sys.Clock.now() / 1_000_000)
+            let stuck = ControlSurface.report().stuck
+            let before = told.with { mut mixes => std.mem.replace<u64>(mut mixes, stuck) }
+            if stuck != before {
+                for mix in 1..=16u64 {
+                    if surface_has(stuck, mix) && !surface_has(before, mix) { std.sys.Stdio.eprintln(surface_unended_line(mix)) }
+                }
+            }
+        }
         action
     }
 }

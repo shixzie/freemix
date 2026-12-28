@@ -40,7 +40,7 @@ pub fn refusal_status(code: str) -> u16 {
         "revision_conflict" => 409u16,
         "invalid_command" => 422u16,
         "not_found" => 404u16,
-        "conflict" | "preview_changed" => 409u16,
+        "conflict" | "preview_changed" | "tbar_replaced" | "tbar_moved" => 409u16,
         "unavailable" | "outcome_unknown" | "journal_busy" => 503u16,
         "resource_exhausted" => 429u16,
         "internal" => 500u16,
@@ -183,7 +183,7 @@ pub struct ApiCutRequest {
 @derive(Eq, Show, std.Json)
 pub struct ApiTransitionRequest {
     pub idempotency_key: Option<str> = .None
-    /// Guards a single take of the existing Preview. Required for stinger_1..stinger_8.
+    /// Guards the take. Required for stinger_1..stinger_8, which take Preview and no `input`.
     @std.Json(omit_empty: true) pub expected_revision: Option<u64> = .None
     pub kind: str = "fade"
     pub duration_ms: Option<u32> = .None

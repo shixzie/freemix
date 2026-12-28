@@ -336,6 +336,13 @@ pub fn apply_engine_command(
                                 ?? fail CliFailure.domain("invalid logical output configuration")
                             move next
                         }
+                        .SetFadeToBlackOutput { .. } | .SetFadeToBlackOutputDuration { .. } | .SetFadeToBlackCurve { .. } => {
+                            let next = session.project.clone()
+                            next.fade_to_black_excluded_outputs = freemix.engine.saved_fade_exclusions(staged_show)
+                            next.fade_to_black_output_durations = freemix.engine.saved_fade_durations(staged_show)
+                            next.fade_to_black_curve = staged_show.switcher.fade_to_black_curve_kind()
+                            move next
+                        }
                         _ => project_with_switcher(session.project, staged_show)?,
                     }
                     // The marker belongs only to the restored show until the

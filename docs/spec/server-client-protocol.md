@@ -1019,7 +1019,23 @@ import, besides the existing add, remove, rename, and reorder):
   reports a source going offline or coming back: `source_missing`,
   `source_changed`, `unsupported`, `decode_failed`, `tool_unavailable`
   (mapped from media faults; a media input that ticks again is back), and
-  `device_unavailable`, `network_unavailable` for the media plane. Offline
+  `device_unavailable`, `network_unavailable` for the media plane. A network
+  source says which of these it is: `login_refused`, `certificate_untrusted`,
+  `source_missing` (the server has no such stream, or none yet),
+  `tool_unavailable`, `unsupported`, or `network_unavailable` when nobody
+  answers or the connection is lost. An SRT server that refuses the passphrase
+  gives `login_refused`; many answer a wrong login, which SRT puts into the
+  stream ID, just as a stream that nobody sends, and then it is
+  `source_missing`. A refusal of the login that is only a server's words and no
+  number of the protocol (RTMP has none) makes the next tries rare, and never
+  ends them. `unsupported` is also said when an `https` address with a login
+  sends no stream but a page or a playlist: FFmpeg does not check the
+  certificates of a playlist's further connections, so the login goes no
+  further. The address of the stream itself helps, or for a playlist a name that
+  ends in `.m3u8` and `allow_unchecked_tls` in the login's file. How often a network source is tried again is its
+  `reconnect_attempts`, 0 unless the project says otherwise (`source admit NAME
+  network URL retries=N` in `freemix-cli`): then every one of these reasons
+  stays until the input is closed and opened. Offline
   is runtime state and never persisted.
 - Realization: a paused input holds its last frame (its media transport
   stops moving while it keeps its play state); a closed input releases its
@@ -5447,6 +5463,15 @@ implementation).
 Protocol 2.201 is open: it collects the parts that missed 2.200 (Blood
 implementation). Each part adds its sentence here when it lands.
 
+- CHANGED: of a USB camera (`--ptz-uvc`) a row of the PTZ desk says `resting`
+  only while nothing was sent to it yet, or if its readings were seen to
+  follow its motor on every axis that was sent anywhere. Any other one may
+  just repeat the last order. For it `settled` means that no order waits and
+  that a motor of 5 degrees a second (or one that crosses the range of a lens
+  in 12 seconds) has had the time to carry out what was sent, and `position`
+  is the last order. Until then both are absent. Such a camera is driven at
+  10 degrees a second at most and takes orders without `resting`. Network
+  cameras are unchanged, except that `settled` never comes without `resting`.
 - A virtual input may include `WireInputSource.Virtual.camera` with
   `WireCameraPlace.At` on creation to save its position in one edit with an
   expected revision, without moving the camera or writing a hardware preset.
@@ -5479,6 +5504,13 @@ implementation). Each part adds its sentence here when it lands.
   (advanced between samples and still accepting work) and
   `encoder.hardware_draining` (stopping), with `encoder.hardware_limit`
   unavailable when the device session limit cannot be measured.
+- A Stinger row of a snapshot or a status sample can have `clip`, only while a
+  preloaded slot is not ready: `Loading` with `frames` read so far and `of`,
+  about how many the file has (0 if that is not known), or `Refused` with
+  `fault`: `Capacity`, `TooLarge`, `NotFound`, `Denied`, `Unsupported`,
+  `Empty`, `Damaged`, `Changed`, `Failed`, or `Offline` with the `reason` of
+  the input's availability. `readiness` stays `Missing` meanwhile, because the
+  fallback for missing media applies. Durable events never carry `clip`.
 - On a running local `pipewire/NAME` video bridge the optional daemon
   report field `device_ports[].device.transport` is `pipewire_shm` for a
   negotiated PipeWire shared memory connection. A `syphon/NAME` bridge
@@ -5501,7 +5533,15 @@ implementation). Each part adds its sentence here when it lands.
   the encoder was behind. `missing` counts omitted or unconfirmed frames
   and optional `cut_by` identifies the latest file failure. A repeated
   frame can also belong to an interrupted file. Disk writer losses stay
-  in `take.lost_frames`. Program format tokens `ffv1-422`, `dnxhr-hq` and
+  in `take.lost_frames`. `dropped_frames` less `repeated` is what no file
+  was given; the rest of `missing` was given to a file that failed. A take
+  that ends while it waits for its next file (a stop, a new start, a retry,
+  a failure for good or the end of the daemon) counts the ticks of that
+  wait. What follows a failure for good is not counted. Ticks that the
+  show skipped just before a stop are missing from no file. The media
+  status of a recorder adds `earlier_takes` with `dropped`, `repeated`,
+  `silent` and `disk_lost` of the takes before this one.
+  Program format tokens `ffv1-422`, `dnxhr-hq` and
   `mpeg2-422` request 8-bit 4:2:2 video and 24-bit PCM in Matroska. The
   MPEG-2 profile uses independent progressive pictures.
 - A `graphics` MIDI surface button uses the fixed target
@@ -5622,6 +5662,15 @@ implementation). Each part adds its sentence here when it lands.
   a call without one leaves it out. The health rule `SoundStopped`
   (`sound_stopped`) reports a stage of the sound path that hands nothing on;
   the daemon's media status names the stage in `sound_stopped`.
+- The health rule `TBarStuck` (`tbar_stuck`) is critical and counts T-bars whose
+  take or cancel from the fader of a control surface has been refused for three
+  seconds. It resolves when the show holds none of them any more, whoever ended
+  them; unplugging the fader does not resolve it.
+- With a control surface the statistics have two more counts since the start of
+  the daemon: `surface.dropped_presses` are button presses that were not carried
+  out because they had waited too long or were too many, `surface.dropped_pulls`
+  are pulls of a T-bar that began nothing because they had waited for more than a
+  second or Preview had changed meanwhile.
 - `StatisticsPage.picture` says whether the show is drawn in time: by how much
   the slowest frame in a hundred is over, the scene that costs most, and the
   smallest thing to take out. The time over is measured; what one part takes of
@@ -5648,6 +5697,29 @@ implementation). Each part adds its sentence here when it lands.
   often a fault made the page's helper start again, and `last_fault`, the word
   of the last reason (`[a-z_]`, 32 bytes at most), kept after the page plays
   again (IN-013). An operator's own starts do not count.
+- `FadeToBlackSettings { operation }` sets what Fade to Black does, and
+  `FadeToBlackSettingsChanged { settings }` (`fade_to_black_settings_changed`)
+  and `fade_to_black_settings` in every snapshot tell it whole: `excluded_outputs`
+  and `output_durations`, by output ID, and `curve`. The operations are
+  `fade_to_black_output` (`output`, `affected`), `fade_to_black_output_duration`
+  (`output`, `duration_frames` 1 to 3600, or null for the length of each fade) and
+  `fade_to_black_curve` (`Linear`, `EaseInOut` or `Smoothstep`). They are project
+  edits with undo that need `edit_project`, not `transition` as in 2.48; an
+  unknown output is `not_found`. A fade that runs keeps its length and curve.
+  An output left out keeps its picture and its sound, from the next frame; the
+  sound gets there within that frame, without a step. The sound of every other
+  output fades with Program. Its picture does so while it shows Program or, in a
+  grid, in the Program cells; mix 2 and up fade the picture in their own length.
+- An input's offline reason may be `LoginRefused` (`login_refused` in a
+  catalogue row) or `CertificateUntrusted` (`certificate_untrusted`): the server
+  of a network source refuses the login, or shows a certificate that nobody this
+  station trusts vouches for (IN-015).
+- `TakeInput { input, kind, duration_frames }` (`take_input`) puts a named source
+  on Program in one revision, whatever stands on Preview: `kind` null is a cut
+  with `duration_frames` 0, otherwise it is an automatic transition of 1 to 3600
+  frames. It needs both `select_preview` and `transition`, is refused while a
+  transition or T-bar runs, and changes no picture if Program names the source
+  already.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
@@ -5726,6 +5798,22 @@ order is promised between them and the answer to a function; after `ER`, tally
 says what is on air. After an `ER` with `outcome unknown` the change may still
 come, with its tally, and a function of several commands can end in `ER` after
 its first command took effect.
+
+Known difference from vMix, for the safety of what is on air: `SetFader` remembers the
+T-bar that it moves. In vMix, by the descriptions of its users, the next value after
+somebody else has completed the T-bar mixes back towards the old picture, and 255 cuts to
+it; this was not tried on vMix itself. In FreeMix the rest of such a pull changes nothing:
+if somebody else finishes or cancels the T-bar, or another one takes its place, later
+values are answered with OK and not carried out until the controller sends 0 or 255, which
+itself does nothing either, or until 10 seconds pass without a value. The same 0 or 255
+sent again counts only from 10 seconds after the first one, however often it is sent; any
+other value counts at once. The daemon's log says so once for each pull. The limit is there because a client may also send one fixed
+value now and then. Its price: a hand that rests longer than 10 seconds half way brings
+the old picture back when it moves again. After the controller's own 0 or 255 everything
+is as in vMix: a value of 254 after 255 begins a new mix, nearly whole in the old picture.
+The memory belongs to the vMix listeners and console keys together, because a call does
+not say which controller sent it. The function over the daemon's own HTTP address keeps
+nothing between two calls, so it has none.
 
 This adapter is isolated from the native protocol and is not the basis of new
 features. FreeMix-only capabilities use a separate namespace and do not alter

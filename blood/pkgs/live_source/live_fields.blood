@@ -1,0 +1,120 @@
+namespace freemix.live_source
+
+// How the interlaced pictures of a camera or a network stream become whole ones. A clip is probed for its field
+// order. A camera cannot say it reliably, so the project does. A stream says it with every picture, but it can be
+// asked only by reading it, and a deinterlacer in front of a progressive stream would cost every show the delay of
+// a picture. So the first run has none and only listens for interlaced pictures, which costs nothing that can be
+// measured. A stream that begins with one is opened once more with a deinterlacer that takes what the stream calls
+// interlaced and nothing else. A stream may also change later: a channel goes from a film to the news, or a camera
+// from its slate to its picture. By then it may be on air. Where every connection gets what is sent at this moment
+// (`joins_now`), a second one is made beside the first, which goes on playing until the other one has pictures.
+// Anywhere else a second one might start the programme again from its beginning, which is worse than the combs. There
+// the first one plays on, and the next connection has the deinterlacer.
+
+/// Has FFmpeg write a line at the first interlaced picture, and another when the stream has turned interlaced. For
+/// that an interlaced picture counts 4, a progressive one takes 1 away, and 100 is enough: 25 in a row, or four seconds
+/// of a film sent in fields, which has 2 in 5. Counted in a row those would never do. A stray one in five or less
+/// never does. The line comes again after 250 more, because a damaged stream may fill the log. Unlike `showinfo` this
+/// needs no other log level.
+priv const LISTEN_FOR_FIELDS: str = "split=3[one][more][on];[one]select='not(eq(interlace_type,PROGRESSIVE))',trim=end_frame=1,metadata=mode=add:key=freemix_fields:value=seen,metadata=mode=print:key=freemix_fields:file='pipe\\:2':direct=1,nullsink;[more]select='st(0,ld(0)+if(eq(interlace_type,PROGRESSIVE),-gt(ld(0),0),4));if(gte(ld(0),100),st(0,-900)+901,0)',metadata=mode=add:key=freemix_fields:value=steady,metadata=mode=print:key=freemix_fields:file='pipe\\:2':direct=1,nullsink;[on]"
+priv const FIELDS_SEEN: str = "freemix_fields=seen"
+priv const FIELDS_STEADY: str = "freemix_fields=steady"
+/// How long a second connection may take, and how long its pictures go by unseen, as a server's backlog does.
+priv const RELIEF_NS: u64 = 15_000_000_000
+priv const RELIEF_WARM_NS: u64 = 1_000_000_000
+
+/// A second connection that takes the place of a running one.
+@derive(Copy, Eq)
+priv enum Relief {
+    Off
+    /// This stream wants one.
+    Wanted
+    /// This is the one for source `id` in its connection `was`. It had pictures at `since`, or none while that is zero.
+    For { id: u64, was: u64, since: u64, until: u64 }
+}
+
+/// Whether each connection to this address gets what is sent at that moment, so that a second one goes on where the
+/// first one is. UDP is sent whether anybody listens or not, and SRT is opened in its live mode. A playlist, a file or a
+/// recording begins at its beginning, and nothing that FFmpeg prints here tells one from a live stream: over HTTP, RTSP and
+/// RTMP both look the same.
+priv fn joins_now(spec: SourceSpec) -> bool { spec.input is .Url(url) && (url.starts_with("udp://") || url.starts_with("srt://")) }
+
+/// The filters in front of a run that has yet to find out.
+priv fn listen_for_fields(spec: SourceSpec, look: Picture) -> str {
+    if spec.input is .Url(_) && look.fields == .Whole { LISTEN_FOR_FIELDS } else { "" }
+}
+
+/// The field order for the next run of a camera or an address.
+priv fn live_fields(s: Source) -> Fields {
+    match s.spec.input {
+        // A sender that calls us may not call twice, so its stream gets the deinterlacer and its delay at once.
+        .Url(_) => if s.woven || s.spec.srt_listener { .Flagged } else { .Whole },
+        .Device(_) => match s.spec.scan { .Progressive => .Whole, .InterlacedTff => .TopFirst, .InterlacedBff => .BottomFirst },
+        _ => .Whole,
+    }
+}
+
+/// Whether both fields of a picture have a place in the show, as `doubled` for clips. A stream does not say its
+/// rate before it is read, but no interlaced one has more than 30 pictures a second.
+priv fn live_doubled(spec: SourceSpec, c: Canvas) -> bool {
+    let .Device(d) = spec.input else { return c.rate.num >= c.rate.den * 47 }
+    let .Ok(plan) = (try freemix.devices.negotiate(d, device_format(spec))) else { return false }
+    let asked = if spec.device_mode is .Some(m) { m.fps } else { c.rate.fps_nominal() }
+    doubled(c, .Some(freemix.types.FrameRate { num: if plan.native_mode is .Some(m) { m.fps } else { asked }, den: 1 }))
+}
+
+/// True once, when a stream turns out to begin with interlaced pictures and has to be opened again. For one that
+/// turns later it asks for a relief, if there can be one.
+///
+/// The first pictures are listened to closely. After them FFmpeg's messages are looked at once a second at most, and
+/// only when there are new ones: a damaged stream prints all the time.
+priv fn learn_fields(mut s: Source, child: u64, now: u64) -> bool needs { freemix.process.Processes } fails { SourceError } {
+    let .Some(c) = s.spec.video else { return false }
+    if s.woven || !s.video_on || !(s.spec.input is .Url(_)) || s.spec.srt_listener { return false }
+    // The first second and a little of the stream.
+    let early = frames_in(s) - s.run_frames <= c.rate.fps_nominal() * 6 / 5
+    if !early && now < s.look_at { return false }
+    let said = check_child(child)?.stderr_bytes
+    if said == s.heard { return false }
+    s.heard = said
+    s.look_at = now + 1_000_000_000
+    let log = last_said(child)?
+    if early {
+        s.woven = log.contains(FIELDS_SEEN)
+        return s.woven
+    }
+    if log.contains(FIELDS_STEADY) {
+        // For the next connection, should there be no relief.
+        s.woven = true
+        if s.relief == .Off && joins_now(s.spec) { s.relief = .Wanted }
+    }
+    false
+}
+
+/// Whether the relief can play from now on without a gap. `lost` says that the first connection is no more.
+priv fn relief_ready(s: Source, lost: bool, since: u64, now: u64) -> bool {
+    since != 0 && s.stage == .Running && ready_ticks(s) >= 2 && (lost || now >= since + RELIEF_WARM_NS)
+}
+
+/// Puts the relief in the place of the source it was made for, as a new connection of that source. Nobody read its
+/// pictures while it warmed up, so it holds more of them than the first one did. Those go, or the input would be later
+/// from now on.
+priv fn take_over(mut old: Source, move fresh: Source, mut dead: Vec<u64>) needs { freemix.process.Processes } {
+    let next = move fresh
+    next.id = old.id
+    next.relief = .Off
+    next.generation = old.generation + 1
+    next.paused = old.paused
+    next.spec = old.spec.clone()
+    next.proven = true
+    next.dropped = old.dropped
+    next.underruns = old.underruns
+    next.reconnects = old.reconnects
+    next.last_error = old.last_error
+    let waiting = std.num.max<u64>(ready_ticks(old), 2)
+    while ready_ticks(next) > waiting { drop_tick(mut next) }
+    next.dropped = old.dropped
+    next.burst = Burst { room: next.burst.room, spare: next.burst.spare, begun: true, lost: old.burst.lost, most: old.burst.most }
+    std.mem.swap(mut old, mut next)
+    drop_child(mut next, mut dead)
+}

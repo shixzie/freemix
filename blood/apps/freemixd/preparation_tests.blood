@@ -313,3 +313,25 @@ test "input preparation: missing movie retries only on reopen and uses the lates
         assert show.media.is_empty() && live.feeds.is_empty() && freemix.live_source.Sources.list().is_empty()
     }
 }
+
+test "input preparation: the scan mode that the project saves reaches the reader of a camera" {
+    let report = "Card type : Desk Camera\nBus info : usb-22\nDevice Caps : 0x1\n  Video Capture\n[0]: 'YUYV'\nSize: Discrete 640x480\nInterval: Discrete 0.040s (25.000 fps)\n"
+    let .Some(device) = freemix.devices.camera_node("/dev/video0", report)? else { assert false; return }
+    for (scan, interlaced) in [(freemix.types.ScanMode.InterlacedTff, true), (.InterlacedBff, true), (.Progressive, false)] {
+        // A reader of its own for each, or the ones before would go on in it.
+        provide { ReelHost } { provide { freemix.live_source.Sources.Ffmpeg } {
+            let p = reel_project()?
+            p.inputs[0].kind = .Device { stable_key: device.key.clone(), capture: freemix.model.CaptureConfig { width: 640, height: 480, frame_rate: freemix.types.FPS_25, scan } }
+            let show = freemix.engine.from_project(p)?
+            let live = test_roster(p)?
+            live.roster.grants.push(BoundGrant { input: p.inputs[0].id, source: p.inputs[0].kind.clone() })
+            let activation = install_prepared(mut live, show, p, input_ticket(show.inputs[0]), .Capture { device: device.clone(), mic: .None })?
+            assert activation.is_none() && live.feeds.len() == 1
+            freemix.live_source.Sources.poll(0)
+            // An interlaced one needs a deinterlacer, so FFmpeg is asked first which it has.
+            let started = ReelLog.launched()
+            assert started.len() == 1 && started[0].args.contains("-filters") == interlaced
+            assert started[0].args.contains("/dev/video0") != interlaced
+        } }
+    }
+}

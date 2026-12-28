@@ -251,6 +251,7 @@ pub fn validate_event_message(event: EventMessage) fails { WireError } {
     validate_playlist_event(event.payload)?
     if event.payload is .LogicalOutputChanged { slots } { validate_logical_outputs(slots)? }
     if event.payload is .DisplayOutputChanged { slots } { validate_display_routes(slots)? }
+    if event.payload is .FadeToBlackSettingsChanged { settings } { settings.validate()? }
 }
 
 pub fn validate_server_message(message: ServerMessage) -> () fails { WireError } {

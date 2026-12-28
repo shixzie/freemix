@@ -1,5 +1,9 @@
 namespace freemixd_main
 
+/// What a recorder counted in the takes before the current one, for figures that are about the whole launch.
+@derive(Copy, Eq, Show, std.Json)
+pub struct EarlierTakes { pub dropped: u64 = 0, pub repeated: u64 = 0, pub silent: u64 = 0, pub disk_lost: u64 = 0 }
+
 /// Only this summary crosses the HTTP boundary. Encoder options, file names,
 /// child arguments, stream endpoints and credentials stay in the driver.
 @derive(Eq, Show, std.Json)
@@ -64,6 +68,8 @@ pub struct DestinationStatus {
     @std.Json(omit_empty: true) pub ceiling_millidb: Option<i64> = .None
     /// What a player hears of the take's finished files, once they were read again.
     @std.Json(omit_empty: true) pub decoded: Option<DecodedPeak> = .None
+    /// Only for a recorder that lost or repeated something before its current take.
+    @std.Json(omit_empty: true) pub earlier_takes: Option<EarlierTakes> = .None
 }
 
 @derive(Copy, Eq, Show)

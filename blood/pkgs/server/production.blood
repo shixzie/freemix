@@ -85,6 +85,8 @@ pub service ProductionHost default ProductionHost.Unavailable {
     fn input_playback() -> Vec<InputPlayback>
     /// The vMix type name of every input, such as `Video` or `GT`.
     fn vmix_kinds() -> Vec<(freemix.protocol.WireInputId, str)>
+    /// Something that a vMix client did and whoever reads the log should know. It names no client.
+    fn vmix_note(line: str) {}
     fn playlist_running() -> bool
     /// What the project says and no snapshot does. Only for code of this
     /// process: it names displays, which clients without the grant never see.

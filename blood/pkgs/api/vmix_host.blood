@@ -44,12 +44,57 @@ pub struct VmixPresets {
     pub delays: Vec<VmixDelayMark> = []
     /// The effects of virtual inputs that were turned off here.
     pub effects_off: Vec<VmixEffectMemory> = []
+    /// The T-bar that `SetFader` moves, until it ends it with 0 or 255.
+    pub pull: Option<VmixPull> = .None
     /// Work that goes on after its function was answered; see `vmix_tick`.
     pub timed: Vec<VmixTimed> = []
     /// Deck orders whose answer is still out.
     pub tickets: Vec<u64> = []
     /// False where nothing outlives one request, so that setting is refused.
     pub kept: bool = true
+}
+
+/// vMix itself, as far as anybody describes it, begins a new mix with the next value when somebody else has finished the
+/// T-bar under a controller, and its 255 then cuts back to the old picture. FreeMix does not follow it there: what is on
+/// air stays as it was finished, and the rest of the pull does nothing.
+@derive(Copy, Eq, Show)
+pub struct VmixPull {
+    pub kind: freemix.protocol.ManualTransitionKind
+    pub from: freemix.protocol.WireInputId
+    pub to: freemix.protocol.WireInputId
+    /// When the last value came. Of an end that is sent more than once, the first.
+    pub at_ms: u64
+    /// Somebody else ended it. Nothing is sent before the controller has come to an end or rested.
+    pub over: bool = false
+    /// The end that the controller has come to since. The same value again is still a part of this pull: a fader can
+    /// repeat it, and a client can send it twice. Any other value counts.
+    pub ended: Option<u64> = .None
+}
+
+/// A client may also send one fixed value now and then. After this time without one the next value counts again.
+pub const VMIX_PULL_MS: u64 = 10_000
+
+pub const VMIX_PULL_WORDS: str = "a vMix controller's T-bar values are ignored until it reaches an end or rests for 10 seconds: somebody else finished or cancelled the transition"
+
+/// Whether `value` belongs to a pull that somebody else has ended, and is not carried out. `held`: the main mix's T-bar now.
+fn VmixPresets.passes_over(mut p: VmixPresets, value: u64, held: Option<freemix.protocol.ManualTransitionState>, now_ms: u64) -> bool
+    needs { freemix.server.ProductionHost } {
+    let .Some(pull) = p.pull else { return false }
+    if now_ms.saturating_sub(pull.at_ms) >= VMIX_PULL_MS {
+        p.pull = .None
+        return false
+    }
+    if pull.ended is .Some(end) && value != end {
+        p.pull = .None
+        return false
+    }
+    if !pull.over && held is .Some(bar) && bar.kind == pull.kind && bar.from == pull.from && bar.to == pull.to { return false }
+    if !pull.over { freemix.server.ProductionHost.vmix_note(VMIX_PULL_WORDS) }
+    let ended: Option<u64> = if value == 0 || value == 255 { .Some(value) } else { .None }
+    // The end sent again does not begin the time anew: whoever presses a button for it now and then gets his take.
+    let at_ms = if pull.ended.is_some() { pull.at_ms } else { now_ms }
+    p.pull = .Some(VmixPull { at_ms, over: true, ended, ..pull })
+    true
 }
 
 /// A replay desk answers a change of its library later than the function that asked for it is

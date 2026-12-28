@@ -367,6 +367,7 @@ pub fn command_payload_to_engine_plan(
             }),
             .Err(error) => .Err(error),
         },
+        .TakeInput { input, kind, duration_frames } => take_input_plan(input, kind, duration_frames, show),
         .Cut => .Ok(ControlCommandPlan {
             commands: [freemix.engine.EngineCommand.Cut].to_vec(),
         }),
@@ -443,6 +444,7 @@ pub fn command_payload_to_engine_plan(
             }] })
         },
         .ClearLogicalOutput { slot } => .Ok(ControlCommandPlan { commands: [.DisableLogicalOutput { slot: slot.number }] }),
+        .FadeToBlackSettings { operation } => fade_settings_plan(operation),
         .SetDisplayOutput { slot, config } => {
             if !config.is_valid() {
                 return .Err(ControlRefusal.invalid("display", "invalid_display", "invalid display configuration"))
@@ -698,6 +700,7 @@ pub fn payload_required_action(
         .Cut => freemix.auth.Action.Cut,
         .Fade { .. } => freemix.auth.Action.Fade,
         .Transition { .. } => freemix.auth.Action.AutoTransition,
+        .TakeInput { kind, .. } => take_input_action(kind),
         .SetFadeToBlack { .. } => freemix.auth.Action.FadeToBlack,
         .SetOverlay { active, .. } => {
             if active {
@@ -713,7 +716,7 @@ pub fn payload_required_action(
         .Disc { .. } | .PageNavigate { .. } | .Media { .. } => freemix.auth.Action.MediaTransport,
         .ConfigureMedia { .. } | .LiveLanSet { .. } | .MultiviewSet { .. } | .SetLogicalOutput { .. }
         | .ClearLogicalOutput { .. } | .SetDisplayOutput { .. } | .ClearDisplayOutput { .. }
-        | .Undo { .. } | .Redo { .. } => freemix.auth.Action.EditProject,
+        | .Undo { .. } | .Redo { .. } | .FadeToBlackSettings { .. } => freemix.auth.Action.EditProject,
         .SetEditLock { .. } => .SetEditLock,
         .Playlist { operation: .Set { .. } | .Times { .. } } => .EditProject,
         .Playlist { .. } => freemix.auth.Action.PlaylistControl,
@@ -739,6 +742,7 @@ pub fn payload_permitted_for_role(
         .Some(value) => value,
         .None => return false,
     }
+    if payload is .TakeInput { input, .. } && !payload_permitted_for_role(role, .SelectPreview { input }) { return false }
     let action = payload_required_action(payload)
     freemix.auth.Policy.production().can_role(
         auth_role,

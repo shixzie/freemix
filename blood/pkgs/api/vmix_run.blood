@@ -404,7 +404,7 @@ priv fn vmix_carry_out(mut job: VmixJob, snapshot: freemix.protocol.SnapshotMess
         .DurationLog => vmix_log_duration(mut job)?,
         .TitleAnimate => vmix_animate_title(mut job)?,
         .RefreshSurfaces => vmix_refresh_surfaces(mut job)?,
-        .Fader => vmix_tbar(mut job)?,
+        .Fader => vmix_tbar(mut job, mut presets)?,
         .LayerSwap(both) => vmix_swap_layers(mut job, mut presets, both)?,
         .DelayRecord(want) => vmix_record_delay(mut job, mut presets, want)?,
         .HeadphoneVolume => {

@@ -533,6 +533,14 @@ msgctxt "cli.534cbb9c5aa4"
 msgid "live-lan set needs at least one change"
 msgstr "يحتاج live-lan set إلى تغيير واحد على الأقل"
 
+msgctxt "cli.ceb551345cf9"
+msgid "Choose 20 to 300 BPM, up to three decimals. The default meter is 4 beats per bar and 4 bars per phrase."
+msgstr "اختر من 20 إلى 300 BPM، بما لا يزيد على ثلاث منازل عشرية. الميزان الافتراضي هو 4 نبضات في كل مازورة و4 مازورات في كل جملة."
+
+msgctxt "cli.5ca3987f1207"
+msgid "MIDI in follows the device granted with --tempo-midi. MIDI out sends transport and 24 pulses per beat."
+msgstr "يتبع دخل MIDI الجهاز المسموح به عبر --tempo-midi. ويرسل خرج MIDI أوامر التشغيل والإيقاف و24 نبضة لكل ضربة."
+
 msgctxt "cli.46593c2753fa"
 msgid "midi=in follows MIDI timecode from the device of the daemon's --timecode-midi, midi=out sends the show's there, midi=both does both."
 msgstr "يتبع midi=in رمز MIDI الزمني من جهاز --timecode-midi الخاص بالخادم، ويرسل midi=out رمز العرض إليه، ويفعل midi=both الأمرين معًا."
@@ -2101,6 +2109,10 @@ msgctxt "cli.b8863f69e868"
 msgid "All need operator access and a daemon started with --control-surface FILE, where edits are kept."
 msgstr "تحتاج كلها إلى صلاحية المشغّل وخادم بدأ باستخدام --control-surface FILE، وفيه تُحفظ التعديلات."
 
+msgctxt "cli.abefef1f6066"
+msgid "Use operator access and start the daemon with --control-surface FILE. Graphics devices and visual.SCENE.LAYER.KEY.INDEX.MILLIONTHS buttons require admin."
+msgstr "استخدم صلاحية المشغّل وابدأ الخادم باستخدام --control-surface FILE. تتطلب أجهزة graphics وأزرار visual.SCENE.LAYER.KEY.INDEX.MILLIONTHS صلاحية admin."
+
 msgctxt "cli.dc880c44cf49"
 msgid "learn listens while you move one control and prints its name; meanwhile that device moves nothing."
 msgstr "ينصت learn أثناء تحريك عنصر تحكم واحد ويطبع اسمه؛ وفي هذه الأثناء لا يحرك ذلك الجهاز شيئًا."
@@ -2108,6 +2120,10 @@ msgstr "ينصت learn أثناء تحريك عنصر تحكم واحد ويطب
 msgctxt "cli.ee9d7491d1ba"
 msgid "brightness is that of a Stream Deck, whose program freemix-surface-streamdeck stands beside freemixd."
 msgstr "brightness هو سطوع Stream Deck، وبرنامجه freemix-surface-streamdeck موجود بجانب freemixd."
+
+msgctxt "cli.d81a752d8465"
+msgid "A fader is a T-bar with the target tbar.EFFECT, or tbar.EFFECT.MIX for mix 2 to 16, on a device with the operator role. EFFECT is fade, alpha_fade, wipe, vertical_wipe, slide, vertical_slide, zoom, fly, fly_rotate, cube, cube_zoom, cross_zoom or merge."
+msgstr "يعمل المنزلق ذراعَ T-bar مع الهدف tbar.EFFECT، أو tbar.EFFECT.MIX للمزيج من 2 إلى 16، على جهاز دوره operator. قيمة EFFECT هي fade أو alpha_fade أو wipe أو vertical_wipe أو slide أو vertical_slide أو zoom أو fly أو fly_rotate أو cube أو cube_zoom أو cross_zoom أو merge."
 
 msgctxt "cli.3e48f9defacb"
 msgid "KIND is fader, button, lamp, encoder, wheel, pad or screen. A profile replaces the device with this ID."
@@ -2445,9 +2461,17 @@ msgctxt "cli.f13c837f3c69"
 msgid "Status needs viewer access, everything else operator. stop goes out at once, whatever the camera's state,"
 msgstr "تحتاج الحالة إلى صلاحية المشاهد، والباقي إلى المشغّل. يُرسل stop فورًا مهما كانت حالة الكاميرا،"
 
-msgctxt "cli.c3168fe8169a"
-msgid "and succeeds only when the camera confirms that it rests. Repeating it is always safe."
-msgstr "ولا ينجح إلا عندما تؤكد الكاميرا أنها ساكنة. وتكراره آمن دائمًا."
+msgctxt "cli.a5bd6b47813b"
+msgid "and succeeds when the camera confirms that it rests. A USB camera that does not tell its own place cannot:"
+msgstr "وينجح عندما تؤكد الكاميرا أنها ساكنة. أما كاميرا USB التي لا تخبر بموضعها فلا تستطيع ذلك:"
+
+msgctxt "cli.623733360421"
+msgid "there it succeeds once a slow motor has had the time for everything that was sent. That takes about as long"
+msgstr "فينجح معها بعد أن يكون محرك بطيء قد نال الوقت الكافي لكل ما أُرسل. ويستغرق ذلك تقريبًا مدة"
+
+msgctxt "cli.0941e35aab1f"
+msgid "as the move took, 75 s at most. The stop itself is not delayed. Repeating it is always safe."
+msgstr "الحركة نفسها، و75 ثانية على الأكثر. أما الإيقاف نفسه فلا يتأخر. وتكراره آمن دائمًا."
 
 msgctxt "cli.cf6d789ce4d6"
 msgid "Other commands apply only if the camera has not stopped or changed since the status read just before."
@@ -2468,6 +2492,10 @@ msgstr "التحكم عن بعد في خادم يعمل (عنوان --control-li
 msgctxt "cli.7c408cd0f9d5"
 msgid "Input edits need graphics or admin. Import takes up to 64 bundle URIs. Use - for automatic names."
 msgstr "تحتاج تعديلات المدخلات إلى graphics أو admin. يقبل الاستيراد حتى 64 من عناوين الحزم. استخدم - للأسماء التلقائية."
+
+msgctxt "cli.727148c1cb2c"
+msgid "Shortcut edits need graphics or admin. Use --as-admin and an admin token to run a shortcut marked needs=edit."
+msgstr "تحتاج تعديلات الاختصارات إلى graphics أو admin. استخدم --as-admin ورمز admin لتشغيل اختصار يحمل العلامة needs=edit."
 
 msgctxt "cli.efb2b2ae5644"
 msgid "Shortcut edits need graphics or admin. A run needs operator, plus the rights of everything it does."
@@ -3025,6 +3053,10 @@ msgctxt "cli.07d2dc004230"
 msgid "duck the percent of it that is left while a clip's own sound plays. Defaults are 80 and 25."
 msgstr "وduck النسبة التي تبقى منه أثناء صوت المقطع نفسه. الافتراضي 80 و25."
 
+msgctxt "cli.9f36bb1f8597"
+msgid "preserve event order, main angles and speeds"
+msgstr "يحافظ على ترتيب الأحداث والزوايا الرئيسية والسرعات"
+
 msgctxt "cli.d94147178f78"
 msgid "Take back the last change of reels, tags, marks, bins or event names, or a deletion."
 msgstr "يتراجع عن آخر تغيير في الأشرطة أو الوسوم أو العلامات أو السلال أو أسماء الأحداث، أو عن حذف."
@@ -3068,6 +3100,14 @@ msgstr "يظهر غير متاح مع السبب. القيم بوحدة القا
 msgctxt "cli.d52d2ce8e6db"
 msgid "the show was late, so silence was sent to the sound output"
 msgstr "تأخر العرض فأُرسل صمت إلى مخرج الصوت"
+
+msgctxt "cli.a913ed6f7e6c"
+msgid "button presses of control surfaces that waited too long or were too many"
+msgstr "ضغطات أزرار أسطح التحكم التي انتظرت طويلًا أو كانت كثيرة جدًا"
+
+msgctxt "cli.03e930d2f09f"
+msgid "T-bar pulls that waited too long, or Preview had changed; pull again from the end"
+msgstr "حركات ذراع T-bar التي انتظرت طويلًا أو تغيّرت المعاينة أثناءها؛ اسحب مرة أخرى من الطرف"
 
 msgctxt "cli.8c0a5ae8a037"
 msgid "times the sound device got nothing from its player; one hole can count twice"
@@ -3124,6 +3164,34 @@ msgstr "يرسل press المفاتيح واحدًا بعد الآخر. المف
 msgctxt "cli.0011f2ca5bff"
 msgid "Keys, clicks and wheel of one console. Studio reads keymap.json beside its preferences and follows a change."
 msgstr "مفاتيح ونقرات وعجلة لوحة تحكم واحدة. يقرأ Studio الملف keymap.json بجانب تفضيلاته ويتابع أي تغيير."
+
+msgctxt "cli.cf273f1fc222"
+msgid "camera left|right|up|down|up-left|up-right|down-left|down-right|zoom-in|zoom-out SPEED INPUT moves a PTZ camera while the key is held. SPEED is 1 to 1000."
+msgstr "camera left|right|up|down|up-left|up-right|down-left|down-right|zoom-in|zoom-out SPEED INPUT يحرّك كاميرا PTZ ما دام المفتاح مضغوطًا. SPEED من 1 إلى 1000."
+
+msgctxt "cli.fd0a98588416"
+msgid "camera recall PRESET INPUT, camera stop INPUT and camera home INPUT act at once. camera store and camera go keep a position in a virtual input and return to it."
+msgstr "camera recall PRESET INPUT و camera stop INPUT و camera home INPUT تعمل فورًا. أما camera store و camera go فتحفظان موضعًا في مدخل افتراضي وتعودان إليه."
+
+msgctxt "cli.2ad1bea1d2f4"
+msgid "A USB camera has no home and no presets. camera store waits until the camera rests, for 1.5 seconds at most."
+msgstr "لا تملك كاميرا USB موضعًا رئيسيًا ولا مواضع محفوظة. وينتظر camera store حتى تتوقف الكاميرا، لمدة 1.5 ثانية على الأكثر."
+
+msgctxt "cli.3d85d82acfbb"
+msgid "press taps a camera key. With hold=MS it is held for that long, up to 60000."
+msgstr "ينقر press مفتاح الكاميرا نقرة واحدة. ومع hold=MS يبقى مضغوطًا تلك المدة، حتى 60000."
+
+msgctxt "cli.155c01d44f00"
+msgid "A button moves a PTZ camera while it is held with camera.left.300.INPUT: left, right, up, down, up-left and the other diagonals, zoom-in or zoom-out, and a speed of 1 to 1000."
+msgstr "يحرّك الزر كاميرا PTZ ما دام مضغوطًا مع camera.left.300.INPUT: أي left أو right أو up أو down أو up-left وبقية الأقطار أو zoom-in أو zoom-out، وسرعة من 1 إلى 1000."
+
+msgctxt "cli.8551f494c7cd"
+msgid "camera.recall.PRESET.INPUT, camera.stop.INPUT, camera.home.INPUT and camera.go.INPUT also need the operator role; camera.store.INPUT needs a graphics device."
+msgstr "تحتاج camera.recall.PRESET.INPUT و camera.stop.INPUT و camera.home.INPUT و camera.go.INPUT أيضًا إلى دور operator؛ وتحتاج camera.store.INPUT إلى جهاز graphics."
+
+msgctxt "cli.42b22790f54d"
+msgid "Such a button must be momentary: one that latches keeps the camera moving until it is pressed again, for a minute at most."
+msgstr "يجب أن يكون هذا الزر لحظيًا: فالزر الذي يبقى مضغوطًا يُبقي الكاميرا متحركة حتى يُضغط مرة أخرى، لمدة دقيقة على الأكثر."
 
 msgctxt "cli.5b0d662eb942"
 msgid "Primary is Cmd on a Mac and Ctrl elsewhere. A change that leaves two keys in each other's way is refused."
@@ -4113,9 +4181,77 @@ msgctxt "web.8e113a1671a1"
 msgid "Puts Preview on air with the chosen transition and duration. Shortcut: A."
 msgstr "يضع المعاينة على الهواء بالانتقال والمدة المختارين. الاختصار: A."
 
-msgctxt "web.ec75785068b2"
-msgid "The transition that Auto uses."
-msgstr "الانتقال الذي يستخدمه الزر التلقائي."
+msgctxt "web.118f9721936e"
+msgid "The transition that Auto and Start T-bar use."
+msgstr "الانتقال الذي يستخدمه الزر التلقائي وبدء ذراع T-bar."
+
+msgctxt "web.6063d665f711"
+msgid "Starts the chosen transition from Program to Preview, for you to move by hand with the slider beside it."
+msgstr "يبدأ الانتقال المختار من البرنامج إلى المعاينة، لتحركه يدويًا بشريط التمرير المجاور."
+
+msgctxt "web.fb483644f7af"
+msgid "Mixes Program with the picture that comes, at once and on air. Letting go ends nothing."
+msgstr "يمزج البرنامج بالصورة القادمة فورًا وعلى الهواء. إفلاته لا ينهي شيئًا."
+
+msgctxt "web.d0c597771985"
+msgid "Ends this T-bar with the new picture on air, whoever began it."
+msgstr "ينهي ذراع T-bar هذا والصورة الجديدة على الهواء، أيًا كان من بدأه."
+
+msgctxt "web.2210039b0f7f"
+msgid "Ends this T-bar and goes back to the picture from before it, whoever began it."
+msgstr "ينهي ذراع T-bar هذا ويعود إلى الصورة التي سبقته، أيًا كان من بدأه."
+
+msgctxt "web.1a19e35550c7"
+msgid "T-bar"
+msgstr "ذراع T-bar"
+
+msgctxt "web.742afd36a988"
+msgid "Start T-bar"
+msgstr "بدء ذراع T-bar"
+
+msgctxt "web.323406cd2c7b"
+msgid "Another T-bar is held there now, and Program shows its mix. Nothing changed. Look and press again."
+msgstr "ذراع T-bar آخر قيد الحركة هناك الآن، والبرنامج يعرض مزيجه. لم يتغير شيء. انظر ثم اضغط مجددًا."
+
+msgctxt "web.b71aefe7cb4a"
+msgid "The slider let go: somebody else moved the T-bar. Take hold of it again to go on from there."
+msgstr "أفلت شريط التمرير: حرّك شخص آخر ذراع T-bar. أمسكه مجددًا للمتابعة من هناك."
+
+msgctxt "web.a6553594436a"
+msgid "No T-bar is held there any more."
+msgstr "لم يعد هناك ذراع T-bar قيد الحركة."
+
+msgctxt "web.f472b2fb7ffd"
+msgid "a control surface"
+msgstr "سطح تحكم"
+
+msgctxt "web.9755bb7a8313"
+msgid "a web page"
+msgstr "صفحة ويب"
+
+msgctxt "web.647936ec3e40"
+msgid "an agent"
+msgstr "وكيل"
+
+msgctxt "web.1036e924804b"
+msgid "Studio or the command line"
+msgstr "Studio أو سطر الأوامر"
+
+msgctxt "web.4c2c786ef30b"
+msgid "a vMix client"
+msgstr "عميل vMix"
+
+msgctxt "web.125307ff8777"
+msgid "an automation"
+msgstr "أتمتة"
+
+msgctxt "web.c761bca73142"
+msgid "Held by"
+msgstr "بيد"
+
+msgctxt "web.a6c7a84baa67"
+msgid "Finish"
+msgstr "إنهاء"
 
 msgctxt "web.69901d9dcf63"
 msgid "How long a transition takes, in thousandths of a second."
@@ -4245,6 +4381,22 @@ msgctxt "web.dc380888c4e2"
 msgid "Loading"
 msgstr "جارٍ التحميل"
 
+msgctxt "web.bd39fcf6ce8d"
+msgid "No memory free"
+msgstr "لا ذاكرة متاحة"
+
+msgctxt "web.9b41ba20b8a3"
+msgid "Not loaded"
+msgstr "غير محمَّل"
+
+msgctxt "web.44c6277bb469"
+msgid "source unavailable"
+msgstr "المصدر غير متاح"
+
+msgctxt "web.8812185eb97c"
+msgid "Cannot be loaded"
+msgstr "يتعذّر تحميله"
+
 msgctxt "web.80e8dd1a5a05.f277c8"
 msgid "Recording"
 msgstr "جارٍ التسجيل"
@@ -4252,6 +4404,42 @@ msgstr "جارٍ التسجيل"
 msgctxt "web.1a4f630ac1b6"
 msgid "Stopped"
 msgstr "متوقف"
+
+msgctxt "web.6c17002577b2"
+msgid "Skipped ticks"
+msgstr "دورات متخطاة"
+
+msgctxt "web.778484b2afe8"
+msgid "Unconfirmed frames"
+msgstr "إطارات غير مؤكدة"
+
+msgctxt "web.64967f483f02"
+msgid "Frames lost to the slow disk"
+msgstr "إطارات فُقدت بسبب بطء القرص"
+
+msgctxt "web.de7a3200941b"
+msgid "Repeated pictures"
+msgstr "صور مكررة"
+
+msgctxt "web.40f7483b6bce"
+msgid "encoder fell behind"
+msgstr "تأخر المرمّز"
+
+msgctxt "web.15b729873ab8"
+msgid "encoder stopped"
+msgstr "توقف المرمّز"
+
+msgctxt "web.8c96d76f6202"
+msgid "disk full"
+msgstr "القرص ممتلئ"
+
+msgctxt "web.6f9449a17ff5"
+msgid "write error"
+msgstr "خطأ في الكتابة"
+
+msgctxt "web.87c0eabd921e"
+msgid "folder is read-only"
+msgstr "المجلد للقراءة فقط"
 
 msgctxt "web.947a207b9868"
 msgid "Lost or repeated pictures"
@@ -6461,6 +6649,18 @@ msgctxt "web.1a7763262bfa"
 msgid "This Stinger is still loading, or its file is missing."
 msgstr "ما زال هذا الستينغر قيد التحميل، أو ملفه مفقود."
 
+msgctxt "web.5bc376a61438"
+msgid "This Stinger is still loading."
+msgstr "ما زال هذا الستينغر قيد التحميل."
+
+msgctxt "web.0d28abe74095"
+msgid "There is no memory free for this Stinger."
+msgstr "لا توجد ذاكرة متاحة لهذا الستينغر."
+
+msgctxt "web.c94b64c2d1b7"
+msgid "This Stinger’s clip could not be loaded."
+msgstr "تعذّر تحميل مقطع هذا الستينغر."
+
 msgctxt "web.19f4f1afec90"
 msgid "The duration is shorter than this Stinger’s cut point."
 msgstr "المدة أقصر من نقطة القطع في هذا الستينغر."
@@ -6524,6 +6724,66 @@ msgstr "ما زالت قائمة التشغيل قيد التحميل."
 msgctxt "web.c9280f319c48"
 msgid "That mix needs a free Preview for this Stinger."
 msgstr "يحتاج ذلك المزيج إلى معاينة شاغرة لهذا الستينغر."
+
+msgctxt "web.eda671fbae9d"
+msgid "source missing"
+msgstr "المصدر مفقود"
+
+msgctxt "web.43ad51e7db43"
+msgid "source changed"
+msgstr "تغيّر المصدر"
+
+msgctxt "web.77bb6be15ce7"
+msgid "unsupported format"
+msgstr "تنسيق غير مدعوم"
+
+msgctxt "web.6722d8524fa8"
+msgid "cannot decode"
+msgstr "يتعذّر فك الترميز"
+
+msgctxt "web.a3b1e6959f2d"
+msgid "media tool missing"
+msgstr "أداة الوسائط مفقودة"
+
+msgctxt "web.93b11aa8f202"
+msgid "device unavailable"
+msgstr "الجهاز غير متاح"
+
+msgctxt "web.aad5249be2c8"
+msgid "network unavailable"
+msgstr "الشبكة غير متاحة"
+
+msgctxt "web.f492db0242ff"
+msgid "title file not read; start the server with --native-media"
+msgstr "لم يُقرأ ملف العنوان. شغّل الخادم مع --native-media"
+
+msgctxt "web.3dfce12e914a"
+msgid "Clip too long"
+msgstr "المقطع أطول من اللازم"
+
+msgctxt "web.f52edea4c267"
+msgid "File missing"
+msgstr "الملف مفقود"
+
+msgctxt "web.1c50fcfb6367"
+msgid "Input refused"
+msgstr "رُفض المدخل"
+
+msgctxt "web.03e133879837"
+msgid "Format not supported"
+msgstr "التنسيق غير مدعوم"
+
+msgctxt "web.a57d8f3977f1"
+msgid "No pictures in the clip"
+msgstr "لا صور في المقطع"
+
+msgctxt "web.4267cfdeb239"
+msgid "File damaged"
+msgstr "الملف تالف"
+
+msgctxt "web.7bb841888f37"
+msgid "File changed"
+msgstr "تغيّر الملف"
 
 msgctxt "web.6e293a8c009e"
 msgid "Waiting"
@@ -7993,6 +8253,34 @@ msgctxt "web.6a03885c2bd8"
 msgid "This title's file is read only when the server runs with --native-media."
 msgstr "لا يُقرأ ملف هذا العنوان إلا عندما يعمل الخادم مع --native-media."
 
+msgctxt "web.d1b918440734"
+msgid "The source's server refuses the login."
+msgstr "يرفض خادم المصدر بيانات تسجيل الدخول."
+
+msgctxt "web.ef69f2972369"
+msgid "The certificate of the source's server is not trusted."
+msgstr "شهادة خادم المصدر غير موثوقة."
+
+msgctxt "web.c611758a6379"
+msgid "The source cannot be reached over the network."
+msgstr "لا يمكن الوصول إلى المصدر عبر الشبكة."
+
+msgctxt "web.049c811972a0"
+msgid "The source was not found."
+msgstr "لم يُعثر على المصدر."
+
+msgctxt "web.a98ec4557a3f"
+msgid "The source's format is not supported."
+msgstr "تنسيق المصدر غير مدعوم."
+
+msgctxt "web.915a7fcae721"
+msgid "The server lacks a media tool that this source needs."
+msgstr "تنقص الخادمَ أداة وسائط يحتاج إليها هذا المصدر."
+
+msgctxt "web.4def3c551e2a"
+msgid "The device is not connected or cannot be opened."
+msgstr "الجهاز غير متصل أو لا يمكن فتحه."
+
 msgctxt "cli.50b8dba16784"
 msgid "output-ceiling needs an output and its limit"
 msgstr "يحتاج output-ceiling إلى مخرج وحدّه"
@@ -9313,6 +9601,14 @@ msgctxt "web.d5e6a754c78c"
 msgid "This stream differs from what the service publishes."
 msgstr "يختلف هذا البث عما تنشره الخدمة."
 
+msgctxt "studio.bf2b19e8e9f4"
+msgid "the server refuses the login"
+msgstr "يرفض الخادم بيانات تسجيل الدخول"
+
+msgctxt "studio.61c8505ad1ca"
+msgid "the server's certificate is not trusted"
+msgstr "شهادة الخادم غير موثوقة"
+
 msgctxt "studio.7fe29b992c67"
 msgid "The server did not accept the connection. Check the address and that the event is open there."
 msgstr "لم يقبل الخادم الاتصال. تحقق من العنوان ومن أن الحدث مفتوح هناك."
@@ -10077,6 +10373,14 @@ msgctxt "web.f4eeb398c2de"
 msgid "It failed for a reason that this program does not know."
 msgstr "تعطلت لسبب لا يعرفه هذا البرنامج."
 
+msgctxt "web.b00c482612f4"
+msgid "Presses on control surfaces not carried out"
+msgstr "ضغطات على أسطح التحكم لم تُنفَّذ"
+
+msgctxt "web.79948e31f8a5"
+msgid "T-bar pulls on control surfaces not carried out"
+msgstr "حركات ذراع T-bar على أسطح التحكم لم تُنفَّذ"
+
 msgctxt "web.eba205da1ae1"
 msgid "Answers that held the show"
 msgstr "ردود أخّرت العرض"
@@ -10116,6 +10420,10 @@ msgstr "لا يمكن للمزيج أن يعرض نفسه"
 msgctxt "studio.62510a5bdded"
 msgid "This project was not opened or changed: replay.sources lists input {input}, which shows the replay. A camera of the replay may not show the replay: not as a copy, in a scene or as a key input."
 msgstr "لم يُفتح هذا المشروع ولم يتغيّر: يتضمن replay.sources المدخل {input} الذي يعرض الإعادة. لا يجوز لكاميرا الإعادة أن تعرض الإعادة: لا كنسخة ولا في مشهد ولا كمدخل مفتاح."
+
+msgctxt "web.b8881c8a2f9d"
+msgid "T-bar stuck: finish or cancel it"
+msgstr "ذراع T-bar عالق: أكمله أو ألغِه"
 
 msgctxt "web.7c904dd1c62d"
 msgid "Sound does not get through"
@@ -10580,6 +10888,18 @@ msgstr "التسجيل ينتظر القرص"
 msgctxt "studio.c3deffc92f39"
 msgid "Frames missing in a recording"
 msgstr "إطارات مفقودة في تسجيل"
+
+msgctxt "studio.b8881c8a2f9d"
+msgid "T-bar stuck: finish or cancel it"
+msgstr "ذراع T-bar عالق: أكمله أو ألغِه"
+
+msgctxt "studio.b00c482612f4"
+msgid "Presses on control surfaces not carried out"
+msgstr "ضغطات على أسطح التحكم لم تُنفَّذ"
+
+msgctxt "studio.79948e31f8a5"
+msgid "T-bar pulls on control surfaces not carried out"
+msgstr "حركات ذراع T-bar على أسطح التحكم لم تُنفَّذ"
 
 msgctxt "studio.7c904dd1c62d"
 msgid "Sound does not get through"
@@ -19308,6 +19628,22 @@ msgstr "العودة إلى البث المباشر"
 msgctxt "studio.80b509b55f80"
 msgid "Fades this mix back from black."
 msgstr "يعيد هذا المزيج تدريجيًا من الأسود."
+
+msgctxt "studio.66cccf8c7aad"
+msgid "T-bar of mix {value}: {label}"
+msgstr "ذراع T-bar للمزيج {value}: {label}"
+
+msgctxt "studio.074e2599db8c"
+msgid "T-bar: {label}"
+msgstr "ذراع T-bar: {label}"
+
+msgctxt "studio.efad7d2b80eb"
+msgid "Set access to ‘{access}’ first."
+msgstr "اختر أولًا صلاحية «{access}»."
+
+msgctxt "studio.e5c9bd6d8a39"
+msgid "Use shortcut.3, bus.2, tbar.wipe, tbar.fade.2 for mix 2, or visual.scene.layer.key.index.millionths. Leave blank to use the menu."
+msgstr "استخدم shortcut.3 أو bus.2 أو tbar.wipe أو tbar.fade.2 للمزيج 2 أو visual.scene.layer.key.index.millionths. اتركه فارغًا لاستخدام القائمة."
 
 msgctxt "studio.742afd36a988"
 msgid "Start T-bar"
@@ -36364,3 +36700,103 @@ msgstr "X %"
 msgctxt "studio.bd78df28ec7e"
 msgid "Y %"
 msgstr "Y %"
+
+msgctxt "studio.0a83786a657e"
+msgid "Own length"
+msgstr "مدة خاصة"
+
+msgctxt "studio.28f9e001596c"
+msgid "Output {n} fades in {frames} frames of its own. {why}."
+msgstr "يتلاشى المخرج {n} خلال مدته الخاصة: {frames} إطار. {why}."
+
+msgctxt "studio.4b3be9a4efe0"
+msgid "This Fade to Black setting is unchanged."
+msgstr "لم يتغير إعداد التلاشي إلى الأسود هذا."
+
+msgctxt "studio.59cb406b58c6"
+msgid "Output {n} fades in the length of each fade. {why}."
+msgstr "يتلاشى المخرج {n} خلال مدة كل تلاشٍ. {why}."
+
+msgctxt "studio.59ea571eb796"
+msgid "Ease curve"
+msgstr "منحنى متدرّج"
+
+msgctxt "studio.6605f2ac840e"
+msgid "A running fade keeps its length and curve."
+msgstr "يحتفظ التلاشي الجاري بمدته ومنحناه."
+
+msgctxt "studio.6797e33d40f6"
+msgid "Length of each fade"
+msgstr "مدة كل تلاشٍ"
+
+msgctxt "studio.6960d3bafd2e"
+msgid "Fade to Black frames"
+msgstr "إطارات التلاشي إلى الأسود"
+
+msgctxt "studio.72d3a1922858"
+msgid "Applies the chosen change at once. A running fade keeps its length and curve."
+msgstr "يطبّق التغيير المختار فورًا. يحتفظ التلاشي الجاري بمدته ومنحناه."
+
+msgctxt "studio.9a8b26ab5288"
+msgid "Set Fade to Black"
+msgstr "ضبط التلاشي إلى الأسود"
+
+msgctxt "studio.d2ac416a1e39"
+msgid "Linear curve"
+msgstr "منحنى خطي"
+
+msgctxt "studio.d340e1a53489"
+msgid "Smooth curve"
+msgstr "منحنى ناعم"
+
+msgctxt "studio.d9287c9fc2d4"
+msgid "Left out"
+msgstr "مستثنى"
+
+msgctxt "studio.de16907ec727"
+msgid "Fade to Black output"
+msgstr "مخرج التلاشي إلى الأسود"
+
+msgctxt "studio.e2f27f47e07d"
+msgid "Fade to Black change"
+msgstr "تغيير التلاشي إلى الأسود"
+
+msgctxt "studio.eabfd6499f5c"
+msgid "Fades with Program"
+msgstr "يتلاشى مع البرنامج"
+
+msgctxt "studio.ef0bb3591a1e"
+msgid "1 to 3600, for Own length."
+msgstr "من 1 إلى 3600، للمدة الخاصة."
+
+msgctxt "studio.b71f63dc1110.021707"
+msgid "Fade to Black"
+msgstr "التلاشي إلى الأسود"
+
+msgctxt "studio.db527038aad2"
+msgid "The output to set, picture and sound."
+msgstr "المخرج المراد ضبطه، صورةً وصوتًا."
+
+msgctxt "studio.a0f5a20da620"
+msgid "The output to set, picture and sound. The line below tells its state."
+msgstr "المخرج المراد ضبطه، صورةً وصوتًا. يوضّح السطر أدناه حالته."
+
+msgctxt "studio.2b2d89573fe5"
+msgid "An output left out keeps its picture and its sound. A curve is for all outputs."
+msgstr "المخرج المستثنى يحتفظ بصورته وصوته. المنحنى لكل المخارج."
+
+msgctxt "studio.7923ccda335b"
+msgid "Output {n} is left out, picture and sound. {why}."
+msgstr "المخرج {n} مستثنى، صورةً وصوتًا. {why}."
+
+msgctxt "studio.74b95ae3d052"
+msgid "Sound only: no Program picture. {why}"
+msgstr "الصوت فقط: لا يعرض البرنامج. {why}"
+
+msgctxt "studio.fd3e27c47f8f"
+msgid "Sound only: picture on mix {n}. {why}"
+msgstr "الصوت فقط: الصورة على المزيج {n}. {why}"
+
+msgctxt "studio.3ad297a427a7"
+msgid "Sound and Program cells. {why}"
+msgstr "الصوت وخلايا البرنامج. {why}"

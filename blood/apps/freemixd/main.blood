@@ -983,6 +983,7 @@ priv fn serve_listeners(options: DaemonRuntimeOptions, server: freemix.protocol.
         freemix.gateway.WebPreviews.Live,
         freemix.gateway.BrowserPreviews,
         RejoinDiagnostics(rejoin),
+        VmixLog,
         VetLines,
         PhoneDesk,
         freemix.server.SessionServer.Managed(freemix.server.ServerCore.default()),
@@ -1086,17 +1087,7 @@ priv fn finish_project(options: DaemonRuntimeOptions, served: Result<(), str>) -
         let status = DaemonMaintenance.media_status()
         report_disk(status)
         for d in status.destinations {
-            if d.fault is .Some(why) { std.sys.Stdio.eprintln("freemixd: ${d.kind} ${d.id}: ${why}") }
-            if d.kind == "recorder" && d.accepted > 0 { std.sys.Stdio.eprintln("freemixd: recorder ${d.id}: ${d.accepted - d.cut} frames recorded") }
-            if d.recording is .Some(take) && take.lost_frames > 0 {
-                std.sys.Stdio.eprintln("freemixd: recorder ${d.id}: the disk was too slow for ${take.lost_frames} frames; the files lack them and keep their time")
-            }
-            if d.recording is .Some(take) && take.unsynced_ms > 0 {
-                std.sys.Stdio.eprintln("freemixd: recorder ${d.id}: ${take.synced_ms} ms are on the disk, ${take.unsynced_ms} ms are not; the next launch mends the files")
-            }
-            if d.repeated + d.dropped + d.cut > 0 {
-                std.sys.Stdio.eprintln("freemixd: ${d.kind} ${d.id}: could not keep up: ${d.repeated} pictures repeated, ${d.silent} of them silent, ${d.dropped + d.cut} ticks lost")
-            }
+            for line in closing_lines(d) { std.sys.Stdio.eprintln(line) }
         }
     }
     if served is .Err(message) { std.sys.Stdio.eprintln("freemixd: server error: ${message}") }

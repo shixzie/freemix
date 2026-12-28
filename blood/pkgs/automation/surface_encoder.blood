@@ -146,6 +146,7 @@ priv fn surface_used_by_layout(layout: SurfaceLayout, device: u64, control: Cont
         if row.touch is .Some(touch) && surface_same_control(touch, control) { return true }
     }
     for row in layout.buttons { if row.device == device && surface_same_control(row.control, control) { return true } }
+    for row in layout.bars { if row.device == device && surface_same_control(row.control, control) { return true } }
     false
 }
 
@@ -330,8 +331,8 @@ pub fn SurfaceKnobs.sent(mut k: SurfaceKnobs, message: SurfaceMessage, now_ms: u
 
 /// Whether this repeats a value that was sent. Echoes come in order, so those
 /// before the one that is found are not awaited any more.
-priv fn surface_ring_echo(mut state: SurfaceKnobState, value: u8, now_ms: u64) -> bool {
-    state.echoes.retain { row => row.1 > now_ms }
+priv fn surface_ring_echo(mut state: SurfaceKnobState, value: u8, since_ms: u64) -> bool {
+    state.echoes.retain { row => row.1 > since_ms }
     let .Some(at) = state.echoes.find_index({ row => row.0 == value }) else { return false }
     state.echoes.drop_front(at + 1)
     true
@@ -339,6 +340,11 @@ priv fn surface_ring_echo(mut state: SurfaceKnobState, value: u8, now_ms: u64) -
 
 /// Takes the same bytes as `SurfaceDesk.receive`.
 pub fn SurfaceKnobs.receive(mut k: SurfaceKnobs, device: u64, generation: u64, bytes: [u8], now_ms: u64) {
+    k.receive_since(device, generation, bytes, now_ms, now_ms)
+}
+
+/// The same bytes and times as `SurfaceDesk.receive_since`.
+pub fn SurfaceKnobs.receive_since(mut k: SurfaceKnobs, device: u64, generation: u64, bytes: [u8], since_ms: u64, now_ms: u64) {
     if k.rows.is_empty() || device >= k.devices.len() || k.devices[device].generation != .Some(generation) { return }
     for item in k.devices[device].parser.feed(bytes) {
         let .Ok(message) = item else { continue }
@@ -347,7 +353,7 @@ pub fn SurfaceKnobs.receive(mut k: SurfaceKnobs, device: u64, generation: u64, b
         for i in 0..k.rows.len() {
             if k.rows[i].device != device || k.rows[i].control != control { continue }
             k.stats.events += 1
-            if surface_ring_echo(mut k.states[i], value, now_ms) {
+            if surface_ring_echo(mut k.states[i], value, since_ms) {
                 k.stats.suppressed += 1
                 break
             }

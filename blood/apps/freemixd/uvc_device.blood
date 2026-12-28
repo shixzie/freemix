@@ -20,6 +20,16 @@ priv struct UvcSample {
     auto: Option<bool> = .None
 }
 
+/// One look at the camera: `here` in whole steps, `raw` in the numbers
+/// that the driver gave. Only `raw` shows a motor creeping within a step.
+@derive(Copy)
+priv struct UvcLook { here: UvcSample, raw: UvcSample }
+
+/// All but `Done` wrote nothing: another order has come, the reading is
+/// too old by now, or the camera is not ready.
+@derive(Copy, Eq)
+priv enum UvcWrite { Done, Replaced, Late, Busy }
+
 priv fn uvc_check_input(fd: i32) needs { freemix.devices.V4l2Door } fails { freemix.ptz.UvcLoss } {
     let active = freemix.io.v4l2_body(freemix.io.V4L2_G_INPUT)
     freemix.devices.V4l2Door.ask(fd, freemix.io.V4L2_G_INPUT, mut active) catch { _ => fail freemix.ptz.UvcLoss.Unknown }
@@ -65,44 +75,71 @@ priv fn open_uvc(permit: UvcPermit) -> UvcDevice needs { freemix.devices.V4l2Doo
     }
 }
 
-priv fn uvc_read(fd: i32, axis: freemix.io.V4l2Range) -> i32 needs { freemix.devices.V4l2Door } fails { freemix.ptz.UvcLoss } {
+/// EBUSY. The driver says it when the camera answers "not ready", as one
+/// may that is still busy with its last order. Nothing was done.
+priv const UVC_NOT_READY: i32 = 16
+
+/// The nearest step, and the driver's own number. None: not ready.
+priv fn uvc_read(fd: i32, axis: freemix.io.V4l2Range) -> Option<(i32, i32)>
+    needs { freemix.devices.V4l2Door } fails { freemix.ptz.UvcLoss } {
     let body = freemix.io.v4l2_control(axis.control)
-    freemix.devices.V4l2Door.ask(fd, freemix.io.V4L2_G_CTRL, mut body) catch { _ => fail freemix.ptz.UvcLoss.Unknown }
-    axis.read(body) ?? fail freemix.ptz.UvcLoss.Unknown
+    if (try freemix.devices.V4l2Door.ask(fd, freemix.io.V4L2_G_CTRL, mut body)) is .Err(e) {
+        if e.code == UVC_NOT_READY { return .None }
+        fail .Unknown
+    }
+    let .Some(step) = axis.read(body) else { fail .Unknown }
+    let .Some(raw) = freemix.io.v4l2_control_reply(axis.control, body) else { fail .Unknown }
+    .Some((step, raw))
 }
 
-priv fn uvc_sample(device: UvcDevice) -> UvcSample needs { freemix.devices.V4l2Door } fails { freemix.ptz.UvcLoss } {
-    let sample = UvcSample { at: freemix.ptz.CameraStand {
-        pan: uvc_read(device.fd, device.pan)?, tilt: uvc_read(device.fd, device.tilt)?,
-    } }
-    if device.zoom is .Some(axis) { sample.at.zoom = .Some(uvc_read(device.fd, axis)?) }
-    if device.mode is .Some(axis) { sample.auto = .Some(uvc_read(device.fd, axis)? == 1) }
-    if sample.auto != .Some(true) && device.focus is .Some(axis) { sample.focus = .Some(uvc_read(device.fd, axis)?) }
-    sample
+priv fn uvc_look(device: UvcDevice) -> Option<UvcLook> needs { freemix.devices.V4l2Door } fails { freemix.ptz.UvcLoss } {
+    let .Some(pan) = uvc_read(device.fd, device.pan)? else { return .None }
+    let .Some(tilt) = uvc_read(device.fd, device.tilt)? else { return .None }
+    let here = UvcSample { at: freemix.ptz.CameraStand { pan: pan.0, tilt: tilt.0 } }
+    let raw = UvcSample { at: freemix.ptz.CameraStand { pan: pan.1, tilt: tilt.1 } }
+    if device.zoom is .Some(axis) {
+        let .Some(zoom) = uvc_read(device.fd, axis)? else { return .None }
+        here.at.zoom = .Some(zoom.0)
+        raw.at.zoom = .Some(zoom.1)
+    }
+    if device.mode is .Some(axis) {
+        let .Some(mode) = uvc_read(device.fd, axis)? else { return .None }
+        here.auto = .Some(mode.0 == 1)
+        raw.auto = here.auto
+    }
+    if here.auto != .Some(true) && device.focus is .Some(axis) {
+        let .Some(focus) = uvc_read(device.fd, axis)? else { return .None }
+        here.focus = .Some(focus.0)
+        raw.focus = .Some(focus.1)
+    }
+    .Some(UvcLook { here, raw })
 }
 
 priv fn uvc_bounds(axis: freemix.io.V4l2Range) -> freemix.ptz.AxisLimits {
     freemix.ptz.AxisLimits { min: axis.min, max: axis.max }
 }
 
-priv fn uvc_result(device: UvcDevice, sample: UvcSample, stable: bool) -> freemix.ptz.UvcReading {
+priv fn uvc_result(device: UvcDevice, sample: UvcSample, stable: bool, travels: bool, told: bool) -> freemix.ptz.UvcReading {
     freemix.ptz.UvcReading {
-        at: sample.at, stable, pan: uvc_bounds(device.pan), tilt: uvc_bounds(device.tilt),
+        at: sample.at, stable, travels, told, pan: uvc_bounds(device.pan), tilt: uvc_bounds(device.tilt),
         zoom: if device.zoom is .Some(axis) { .Some(uvc_bounds(axis)) } else { .None },
         focus: device.focus.is_some(), auto: sample.auto,
     }
 }
 
 /// Values are in driver steps. The write reply checks the request echo
-/// only. Evidence of position always comes from later G_CTRLs.
+/// only. The position always comes from later G_CTRLs.
 priv fn uvc_write(device: UvcDevice, order: freemix.ptz.UvcOrder, axis: freemix.io.V4l2Range, step: i32, before: u64)
-    -> bool needs { freemix.devices.V4l2Door, freemix.ptz.PtzDesk, std.sys.Clock } fails { freemix.ptz.UvcLoss } {
+    -> UvcWrite needs { freemix.devices.V4l2Door, freemix.ptz.PtzDesk, std.sys.Clock } fails { freemix.ptz.UvcLoss } {
     if step < axis.min || step > axis.max { fail .Controls }
     let body = freemix.io.v4l2_control(axis.control, step * axis.step)
     let now = ptz_now()
-    if freemix.ptz.PtzDesk.uvc(device.input, now) != .Some(order) { return false }
-    if now >= before { fail .Unknown }
-    freemix.devices.V4l2Door.ask(device.fd, freemix.io.V4L2_S_CTRL, mut body) catch { _ => fail freemix.ptz.UvcLoss.Unknown }
-    if axis.read(body) != .Some(step) { fail .Unknown }
-    true
+    if freemix.ptz.PtzDesk.uvc(device.input, now) != .Some(order) { return .Replaced }
+    if now >= before { return .Late }
+    if (try freemix.devices.V4l2Door.ask(device.fd, freemix.io.V4L2_S_CTRL, mut body)) is .Err(e) {
+        if e.code == UVC_NOT_READY { return .Busy }
+        fail .Unknown
+    }
+    if freemix.io.v4l2_control_reply(axis.control, body) != .Some(step * axis.step) { fail .Unknown }
+    .Done
 }

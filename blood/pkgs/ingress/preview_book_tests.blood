@@ -66,3 +66,22 @@ test "previews: a later call takes over what the earlier ones of its sender chan
     last.take_over(first)
     assert last.aim(.Cut) is .None && last.aim(second) == first.aim(second)
 }
+
+test "previews: the start and the end of a T-bar are for the picture on Preview, and its movement and its cancel are for none" {
+    let one = freemix.protocol.WireMixNumber { number: 1 }
+    let two = freemix.protocol.WireMixNumber { number: 2 }
+    let seen = preview_book(pb_input(1), pb_input(2), [pb_mix(2, 5, .Some(6))])
+    let now = preview_book(pb_input(1), pb_input(3), [pb_mix(2, 5, .Some(6))])
+    for (number, moved) in [(one, true), (two, false)] {
+        for operation in [freemix.protocol.BankCommand.SecondaryMixStartTBar { number, kind: .Wipe }, .SecondaryMixCommitTBar { number }] {
+            let take = freemix.protocol.CommandPayload.Bank { operation: operation.clone() }
+            assert takes_preview(take) && seen.aim(take).is_some() && (seen.aim(take) != now.aim(take)) == moved
+        }
+        let position = freemix.protocol.ManualTransitionPosition { basis_points: 5_000 }
+        assert !takes_preview(.Bank { operation: .SecondaryMixSetTBarPosition { number, position } }) && !takes_preview(.Bank { operation: .SecondaryMixCancelTBar { number } })
+    }
+    // Behind its own start in the queue an end needs no check.
+    let mine = seen.clone()
+    mine.follow(.Bank { operation: .SecondaryMixStartTBar { number: one, kind: .Fade } })
+    assert mine.aim(.Bank { operation: .SecondaryMixCommitTBar { number: one } }) is .None
+}

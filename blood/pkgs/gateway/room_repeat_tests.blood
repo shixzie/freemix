@@ -101,10 +101,11 @@ test "hostile: only so many answered presses are remembered, and one sign-in pus
         room_remember(mut desk, RoomPressed { session: "one", id: "p${n}", caller: who, since_ms: 1_000, seen_ms: 1_000 }, "cut", yes, 1_000)
     }
     assert desk.told.len() == MAX_ROOM_TOLD_EACH && room_first(desk, "p3", 1_000).is_none() && room_first(desk, "p4", 1_000).is_some()
-    // The same press again keeps its one place, and moves of a fader have none.
+    // The same press again keeps its one place, and moves of a fader or a T-bar have none.
     room_remember(mut desk, RoomPressed { session: "one", id: "p9", caller: who, since_ms: 1_000, seen_ms: 1_000 }, "cut", yes, 1_000)
     room_remember(mut desk, RoomPressed { session: "one", id: "ride", caller: who, since_ms: 1_000, seen_ms: 1_000 }, "gain", yes, 1_000)
-    assert desk.told.len() == MAX_ROOM_TOLD_EACH && room_first(desk, "ride", 1_000).is_none()
+    room_remember(mut desk, RoomPressed { session: "one", id: "hand", caller: who, since_ms: 1_000, seen_ms: 1_000 }, "bar-move", yes, 1_000)
+    assert desk.told.len() == MAX_ROOM_TOLD_EACH && room_first(desk, "ride", 1_000).is_none() && room_first(desk, "hand", 1_000).is_none()
     for n in 0..MAX_ROOM_TOLD {
         room_remember(mut desk, RoomPressed { session: "s${n}", id: "q${n}", caller: who, since_ms: 1_000, seen_ms: 1_000 }, "cut", yes, 2_000)
     }

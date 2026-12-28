@@ -20,7 +20,7 @@ priv fn install_bank_event(mut m: StudioModel, payload: freemix.protocol.EventPa
         .SecondaryMixLive { states } => m.secondary_mix_states = states.clone(),
         .StingerSlotsChanged { stingers, states } => {
             m.secondary_mix_states = states.clone()
-            m.stingers = stingers.clone()
+            m.stingers = freemix.protocol.stingers_after_edit(stingers, m.stingers)
         }
         _ => return false,
     }
@@ -74,7 +74,7 @@ pub fn stinger_take_problem(slot: freemix.protocol.WireStingerSlotId, duration: 
             .Duration => "Choose a duration of 1 to 3600 frames.",
             .Unconfigured | .InvalidSlot => "Configure this Stinger slot first.",
             .PreloadOff => "Enable preload and save this slot before firing.",
-            .Unready(_) => "Wait for this Stinger slot to be ready.",
+            .Unready(_) => stinger_wait(slots, slot),
             .CutPoint(_) => "The Stinger cut point exceeds this duration.",
         })
     }
@@ -90,6 +90,17 @@ pub fn stinger_take_problem(slot: freemix.protocol.WireStingerSlotId, duration: 
         }
         if !idle { return .Some("Mix ${n.number} needs an idle Preview bus for this Stinger.") }
     }
+    .None
+}
+
+/// The T-bar of Program, by the same rules as a Cut.
+priv fn main_bar_problem(model: StudioModel, operation: freemix.protocol.BankCommand) -> Option<str> {
+    if !(operation is .SecondaryMixStartTBar { .. }) {
+        return if model.desired_manual_transition is .Active { .. } { .None } else { .Some("Start a T-bar on this mix first.") }
+    }
+    if input_closed(model, studio_effective_preview(model)) { return .Some("The Preview input is closed.") }
+    if ManualTransitionGate.from_control(studio_gate(model)).start_refusal() is .Some(why) { return .Some(switching_refusal_text(why)) }
+    if model.main_mix_busy { return .Some(switching_refusal_text(.TransitionInFlight)) }
     .None
 }
 
@@ -121,6 +132,7 @@ priv fn bank_problem(model: StudioModel, operation: freemix.protocol.BankCommand
         | .SecondaryMixTransition { number, .. } | .SecondaryMixTransitionTo { number, .. }
         | .SecondaryMixFadeToBlack { number, .. } | .SecondaryMixStartTBar { number, .. }
         | .SecondaryMixSetTBarPosition { number, .. } | .SecondaryMixCommitTBar { number } | .SecondaryMixCancelTBar { number } => {
+            if number.is_main() { return main_bar_problem(model, operation) }
             for state in model.secondary_mix_states {
                 if state.number != number { continue }
                 if operation is .SecondaryMixFadeToBlack { .. } { return .None }

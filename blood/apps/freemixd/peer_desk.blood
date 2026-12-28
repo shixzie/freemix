@@ -221,11 +221,12 @@ fn PeerDesk.end_first(mut d: PeerDesk, done: Result<freemix.protocol.CommandResu
     }
 }
 
-/// Commands that touch nothing but the project: no file, no script, no page, no order that a caller watches.
+/// Commands that touch nothing but the project: no file, no script, no page, no order that a caller watches. Orders to a
+/// T-bar stay out as well: `ControlCore.bar_hands` knows only those of the real show, and `CallerContext.bar` is compared with it.
 priv fn goes_with_others(call: PeerCall) -> bool {
     call.lut.is_none() && call.zones.is_empty() && call.command.payload is .SelectPreview { .. } | .Cut | .Fade { .. } | .Transition { .. } | .SetFadeToBlack { .. }
         | .SetOverlay { .. } | .RenameInput { .. } | .ReorderInputs { .. } | .Mixer { .. } | .Title { .. } | .Scene { .. } | .OverlayDesk { .. }
-        | .MultiviewSet { .. } | .AudioRoute { .. }
+        | .MultiviewSet { .. } | .AudioRoute { .. } | .TakeInput { .. }
 }
 
 /// Gives the writer the first few that wait, prepared one on the other. The first that cannot be told now what becomes

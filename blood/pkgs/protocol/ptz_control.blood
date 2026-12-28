@@ -153,6 +153,8 @@ pub struct PtzDeskCamera {
     pub serial: u64
     pub state: PtzCameraState
     /// The camera has confirmed that it is not driven and no preset is running.
+    /// Never true of a USB camera that was sent somewhere and whose readings
+    /// were not seen to follow its motor: it may only repeat the last order.
     pub resting: bool
     /// An operator is moving it, and whether that is this session.
     pub held: bool
@@ -160,12 +162,20 @@ pub struct PtzDeskCamera {
     pub recalling: Option<u16>
     /// Slots 0 up to this one may be recalled.
     pub presets: u16
+    /// What the camera told. If `settled` comes without `resting` it is the
+    /// last order, and nothing shows that the motor has reached it.
     pub position: Option<PtzDeskPosition>
     /// The latest problem or finished preset, as a fixed token.
     pub last: Option<str>
-    /// It rests at `position`: two looks in a row found it there.
+    /// No order waits any more. With `resting` the camera stands at `position`.
+    /// Without it the camera does not tell its own place: the last order was
+    /// sent, and a motor of 5 degrees a second has had the time to carry it
+    /// out. Until then the camera may still move and this is absent.
     @std.Json(omit_empty: true) pub settled: Option<bool> = .None
 }
+
+/// Nothing is known to move it any more, whether or not it can confirm that.
+pub fn PtzDeskCamera.idle(c: PtzDeskCamera) -> bool { c.resting || c.settled == .Some(true) }
 
 pub fn PtzDeskCamera.target(c: PtzDeskCamera, run: u64) -> PtzTarget {
     PtzTarget { input: c.input, run, generation: c.generation, epoch: c.epoch }

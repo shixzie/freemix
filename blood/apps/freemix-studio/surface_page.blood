@@ -129,7 +129,9 @@ priv fn surface_page_uses(p: SurfacePick, inputs: Vec<(u64, str)>) -> Vec<Surfac
                 for i in inputs { out.push(SurfaceUse { kind: k.clone(), target: "strip.${i.0}" }) }
                 for n in 1..8u64 { out.push(SurfaceUse { kind: k.clone(), target: "aux.${n}" }) }
                 for n in 1..5u64 { out.push(SurfaceUse { kind: k.clone(), target: "group.${n}" }) }
-                out.push(SurfaceUse { kind: k, target: "master" })
+                out.push(SurfaceUse { kind: k.clone(), target: "master" })
+                // Its other effects and mixes are typed.
+                if k == "fader" { out.push(SurfaceUse { kind: k, target: "tbar.fade" }) }
             }
             "button" => {
                 for i in inputs { out.push(SurfaceUse { kind: k.clone(), target: "mute.strip.${i.0}" }) }
@@ -258,13 +260,20 @@ priv fn surface_page_plan(s: SurfacePageState, data: SurfacePageData, tag: i64) 
                 let .Some(chosen) = s.use else { return .Err(freemix.ui.guide_text("Choose what it does.", "Elige qué hace.")) }
                 chosen.clone()
             }
+            let bar = use.target.starts_with("tbar.")
+            if bar && device is .Some(d) && d.role != "operator" {
+                let access = surface_role_word("operator")
+                return .Err(freemix.ui.guide_text("Set access to ‘${access.en}’ first.", "Primero elige el acceso «${access.es}»."))
+            }
             let row = freemix.protocol.SurfaceDeskRow { device: id, kind: use.kind.clone(), control: p.control.clone(), target: use.target.clone() }
             // What the binding has beside its target stays.
             if surface_page_row(s, SurfacePick { heard: false, kind: use.kind.clone(), control: p.control.clone() }, data) is .Some(old) {
                 if old.target == row.target { return .Err(freemix.ui.guide_text("It does that already.", "Ya hace eso.")) }
                 row = freemix.protocol.SurfaceDeskRow { target: use.target.clone(), ..old.clone() }
+                // A T-bar has neither.
+                if bar { row.touch = ""; row.motor = false }
             } else if heard is .Some(h) {
-                row.touch = if use.kind == "fader" { h.touch.clone() } else { "" }
+                row.touch = if use.kind == "fader" && !bar { h.touch.clone() } else { "" }
                 // A fader that feels a finger has a motor; without one it ignores what is sent.
                 row.motor = !row.touch.is_empty()
                 row.style = if use.kind is "encoder" | "wheel" { h.style.clone() } else { "" }
@@ -379,7 +388,7 @@ priv fn surface_page_fields(mut o: Vec<GuideEntry>) {
     guide_field(mut o, "surface.access", .Open, "What the controller may reach", "A qué puede acceder el controlador", "Choose mixer, replay, both with shortcuts, or fixed visual controls.", "Elige mezclador, repetición, ambos con atajos o controles visuales fijos.")
     guide_field(mut o, "surface.control", .Open, "Control or binding", "Control o asignación", "Controls you just moved come first.", "Primero aparecen los controles que acabas de mover.")
     guide_field(mut o, "surface.use", .Open, "What the control does", "Qué hace el control", "Nothing changes until you press Bind control.", "Nada cambia hasta que pulses Asignar control.")
-    guide_field(mut o, "surface.typed", .Open, "Another target", "Otro destino", "Use shortcut.3, bus.2 or visual.scene.layer.key.index.millionths. Leave blank to use the menu.", "Usa shortcut.3, bus.2 o visual.escena.capa.clave.índice.millonésimas. Déjalo vacío para usar el menú.")
+    guide_field(mut o, "surface.typed", .Open, "Another target", "Otro destino", "Use shortcut.3, bus.2, tbar.wipe, tbar.fade.2 for mix 2, or visual.scene.layer.key.index.millionths. Leave blank to use the menu.", "Usa shortcut.3, bus.2, tbar.wipe, tbar.fade.2 para la mezcla 2, o visual.escena.capa.clave.índice.millonésimas. Déjalo vacío para usar el menú.")
 }
 
 priv fn surface_page_menu() -> Vec<MenuRow> {
@@ -399,10 +408,47 @@ priv fn surface_input_name(id: str, inputs: Vec<(u64, str)>) -> str {
     id.clone()
 }
 
+/// `tbar.EFFECT` or `tbar.EFFECT.MIX` in the words of the mix window.
+priv fn surface_bar_word(target: str) -> freemix.ui.GuideText {
+    let words = target.split(".")
+    let label: str = match words[1] {
+        "fade" => "Fade", "alpha_fade" => "Alpha fade", "wipe" => "Wipe", "vertical_wipe" => "Vertical wipe", "slide" => "Slide",
+        "vertical_slide" => "Vertical slide", "zoom" => "Zoom", "fly" => "Fly", "fly_rotate" => "Fly and rotate", "cube" => "Cube",
+        "cube_zoom" => "Cube zoom", "cross_zoom" => "Cross zoom", "merge" => "Merge", _ => return freemix.ui.guide_text(target, target),
+    }
+    let effect = guide_label(label, .Es)
+    if words.len() > 2 { return freemix.ui.guide_text("T-bar of mix ${words[2]}: ${label}", "Palanca de la mezcla ${words[2]}: ${effect}") }
+    freemix.ui.guide_text("T-bar: ${label}", "Palanca: ${effect}")
+}
+
+priv fn surface_camera_word(act: freemix.automation.CameraAct, name: str) -> freemix.ui.GuideText {
+    match act {
+        .Move { .. } => {
+            let words = freemix.automation.camera_act_text(act).split(" ")
+            let way = match words[0] {
+                "left" => freemix.ui.guide_text("left", "a la izquierda"), "right" => freemix.ui.guide_text("right", "a la derecha"),
+                "up" => freemix.ui.guide_text("up", "arriba"), "down" => freemix.ui.guide_text("down", "abajo"),
+                "up-left" => freemix.ui.guide_text("up and left", "arriba a la izquierda"), "up-right" => freemix.ui.guide_text("up and right", "arriba a la derecha"),
+                "down-left" => freemix.ui.guide_text("down and left", "abajo a la izquierda"), "down-right" => freemix.ui.guide_text("down and right", "abajo a la derecha"),
+                "zoom-in" => freemix.ui.guide_text("closer", "más cerca"), _ => freemix.ui.guide_text("wider", "más abierto"),
+            }
+            let speed = words[words.len() - 1]
+            freemix.ui.guide_text("While held, camera of ${name} ${way.en}, speed ${speed}", "Mientras se mantiene, cámara de ${name} ${way.es}, velocidad ${speed}")
+        }
+        .Stop => freemix.ui.guide_text("Stop the camera of ${name}", "Parar la cámara de ${name}")
+        .Home => freemix.ui.guide_text("Camera of ${name} to its middle", "Cámara de ${name} a su centro")
+        .Recall(slot) => freemix.ui.guide_text("Preset ${slot} of the camera of ${name}", "Posición ${slot} de la cámara de ${name}")
+        .Go => freemix.ui.guide_text("Camera to the position kept in ${name}", "Cámara a la posición guardada en ${name}")
+        .Store => freemix.ui.guide_text("Keep the camera position in ${name}", "Guardar la posición de la cámara en ${name}")
+    }
+}
+
 /// A target in words. What has none is shown as it is in the file.
 priv fn surface_target_word(kind: str, target: str, inputs: Vec<(u64, str)>) -> freemix.ui.GuideText {
     let last = target.split(".")
     let name = surface_input_name(last[last.len() - 1], inputs)
+    if target.starts_with("tbar.") { return surface_bar_word(target) }
+    if freemix.automation.surface_action(target) is .Some(.Camera { act, .. }) { return surface_camera_word(act, name) }
     if target.starts_with("mute.strip.") { return freemix.ui.guide_text("Mute ${name}", "Silenciar ${name}") }
     if target.starts_with("strip.") { return freemix.ui.guide_text("Level of ${name}", "Nivel de ${name}") }
     if target.starts_with("on-air.") { return freemix.ui.guide_text("${name} is on air", "${name} está en antena") }
