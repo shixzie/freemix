@@ -16,7 +16,7 @@ priv const SCU_OLD: str = "{\"tracks\":[{\"layer\":{\"value\":1},\"property\":\"
 /// it again, copy this file into a tree of that commit and run the test "scene
 /// curves: writes the digest of the old pixels, when asked" there with
 /// FM_CURVE_DIGEST=FILE. FILE then holds this number.
-priv const SCU_OLD_DIGEST: str = "TAKEN-FROM-THE-BASE"
+priv const SCU_OLD_DIGEST: str = "45332c602b4d4d1b7d68b87a0fdaa09b0f2bb0839fd914d8ef6dbfb0fdcb2723"
 
 /// SHA-256 over the pixels of 61 frames at 30, 29.97 and 60 a second.
 priv fn scu_old_digest() -> str fails { VideoError, std.json.Bad } {
