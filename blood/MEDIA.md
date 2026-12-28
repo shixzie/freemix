@@ -188,8 +188,8 @@ last picture stands, without sound:
 
 So make the choice before the input is on air. Studio asks for a second press
 when the input is on Program, in another mix, in an overlay or on an output of
-its own. It cannot see what a scene holds, and does not ask for that. The
-console and agents are not asked, nor are undo and redo.
+its own. It cannot see what a scene or a clip pad shows, and does not ask for
+those. The console and agents are not asked, nor are undo and redo.
 
 A Stinger or a clip pad that plays the input's movie follows the choice too. Its
 clip is read again and cannot be taken until it is loaded. One that is on air

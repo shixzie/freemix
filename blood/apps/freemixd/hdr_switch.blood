@@ -27,6 +27,8 @@ priv fn follow_clip_hdr(mut live: MediaState, show: freemix.engine.ShowState, in
     if !clip_idle(live.stingers, live.stingers.loads[index], show) { return }
     let whole = live.stingers.loads[index].whole
     empty_clip(mut live.stingers, mut live.video, index)
+    // The grid called a pad with this clip ready, and may be pressed before the next frame.
+    live.stingers.recalled = true
     live.stingers.loads[index].samples = []
     live.stingers.loads[index].grid_blocked = .None
     queue_clip(mut live.stingers.loads[index], mut live.stingers.generation, whole)

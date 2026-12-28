@@ -45,7 +45,7 @@ priv fn face_seen(view: freemix.studio_admin.OutputView, id: u64) -> bool {
 }
 
 /// Whether viewers may see this input now: on Program, in another mix, in an overlay or on an output of its own, itself
-/// or through a virtual input. What a scene holds is not known on this page.
+/// or through a virtual input. What a scene or a clip pad shows is not known on this page.
 priv fn input_seen(view: freemix.studio_admin.OutputView, input: u64) -> bool {
     face_seen(view, input) || view.catalogue.any { row => row.shows is .Some(source) && source.value == input && face_seen(view, row.input.value) }
 }

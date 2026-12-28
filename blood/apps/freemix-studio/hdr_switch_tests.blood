@@ -69,7 +69,7 @@ test "hdr switch: a first press on air arms the button and says what stops and f
     assert !press_confirms(10, .Some(stop.clone()), start, 9) && !press_confirms(10, .None, stop, 9)
     let .Some(off) = freemix.ui.guide_split(confirm_hint(.Some(stop))) else { assert false; return }
     let .Some(on) = freemix.ui.guide_split(confirm_hint(.Some(start))) else { assert false; return }
-    assert off.en.contains("until it has connected") && off.es.contains("hasta conectarse") && on.en.contains("at most 20") && on.es.contains("20 como máximo")
+    assert off.en.contains("a stream has to connect first") && off.es.contains("tiene que conectarse antes") && on.en.contains("at most 20") && on.es.contains("20 como máximo")
 }
 
 /// Points that a text takes in the bold 13 of the detail line. Nothing can be measured without a Mac, so this is an

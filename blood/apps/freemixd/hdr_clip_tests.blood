@@ -114,7 +114,11 @@ test "hdr clips: a pad is read again too, and can start once it is" {
         room_ticks(mut r, 10)
         assert room_all_but(r, [0, 1], .None) && HdrReelNotes.reels(0) == [(true, false)].to_vec()
         let held = r.live.stingers.bytes
+        r.live.stingers.recalled = false
         hdr_choose(mut r, true)
+        room_ticks(mut r, 1)
+        // The clip is gone, and the grid is told before anybody can press the pad.
+        assert room_pad(r, 0) is .Err(.Loading) && r.live.stingers.recalled
         room_ticks(mut r, 10)
         assert HdrReelNotes.reels(0) == [(true, true)].to_vec() && HdrReelNotes.reels(1) == [(true, false)].to_vec()
         assert room_all_but(r, [0, 1], .None) && r.live.stingers.bytes == held && r.live.video.stinger_count() == 2
