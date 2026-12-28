@@ -446,6 +446,21 @@ pub struct SessionTakeFound {
 
 priv fn or_interrupted(reason: Option<str>) -> Option<str> { .Some(reason.clone() ?? "interrupted") }
 
+/// How far the labels of a take are known with `file` among its files. `before` is what the earlier ones say.
+priv fn labels_until(file: SessionFile, before: Option<u64>) -> Option<u64> {
+    let end = file.source_timecodes_known_to
+    // Before the first confirmed frames a file lists no labels, whether the camera had any or not.
+    if file.role is .Iso { .. } && file.frames.is_none() { end = file.start }
+    if end is .Some(to) { .Some(std.num.min<u64>(to, before ?? to)) } else { before }
+}
+
+/// The labels of a take with this many holes, and how far they are known. With too many of them no label has a sure place.
+priv fn labels_beside(holes: u64, start: u64, move labels: Vec<SourceTimecodeRun>, known_to: Option<u64>)
+    -> (Vec<SourceTimecodeRun>, Option<u64>) {
+    if holes <= MAX_SESSION_GAPS { return (move labels, known_to) }
+    ([], if labels.is_empty() { known_to } else { .Some(start) })
+}
+
 /// Completes an interrupted manifest. Frame counts come only from `found`;
 /// a take without an entry keeps unknown ends. Frames stored after the last
 /// update are counted, but their place and gaps stay unknown.
@@ -465,10 +480,7 @@ pub fn repair_session(m: SessionManifest, found: [SessionTakeFound], root: str) 
         while last < m.files.len() && m.files[last].take == head.take {
             for g in m.files[last].gaps { gaps.push(g) }
             for run in m.files[last].source_timecodes { labels.push(run.clone()) }
-            let end = m.files[last].source_timecodes_known_to
-            // Before the first confirmed frames a file lists no labels, whether the camera had any or not.
-            if m.files[last].role is .Iso { .. } && m.files[last].frames.is_none() { end = m.files[last].start }
-            if end is .Some(to) { labels_full = .Some(std.num.min<u64>(to, labels_full ?? to)) }
+            labels_full = labels_until(m.files[last], labels_full)
             known = std.num.max<u64>(known, m.files[last].gaps_known_to)
             last += 1
         }
@@ -477,13 +489,13 @@ pub fn repair_session(m: SessionManifest, found: [SessionTakeFound], root: str) 
         let open = m.files[i..last].any { f => f.state == .Recording }
         if open && disk is .Some(have) {
             gaps = with_holes(start, gaps, have.holes)
-            if have.holes.len() > MAX_SESSION_GAPS && !labels.is_empty() { labels_full = .Some(start) }
+            let (sure, sure_to) = labels_beside(have.holes.len(), start, move labels, labels_full)
             let facts = TakeFacts {
                 number: head.take, reel: head.reel.clone(), start, known,
                 opening: SessionOpening { role: head.role.clone(), path: "", video: head.video.clone(), audio: head.audio.clone() },
                 counted: known - start - session_missing(gaps, start, known), gaps: gaps.clone(),
                 reason: or_interrupted(m.files[last - 1].reason),
-                labels: if have.holes.len() > MAX_SESSION_GAPS { [] } else { move labels }, labels_full,
+                labels: move sure, labels_full: sure_to,
             }
             // An encoder that was stopped early also finalizes its file, but without every frame.
             let stored = 0u64
