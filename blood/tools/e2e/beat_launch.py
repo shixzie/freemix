@@ -1,10 +1,14 @@
-"""Judge a quantized launch on the actual frames of a program recording."""
+"""Judge a quantized launch on the actual frames of a program recording, on the
+Program that a connected client shows after it, and on what a crash leaves."""
 from fractions import Fraction
 import json
 import os
 from pathlib import Path
+import re
 import secrets
+import socket
 import subprocess
+import threading
 import time
 
 from data_daemon import BIN, Daemon, recorder
@@ -33,6 +37,69 @@ class Plan:
 
 def run(*words, timeout=30):
     return subprocess.run(words, stdin=subprocess.DEVNULL, check=True, capture_output=True, timeout=timeout).stdout
+
+
+class Client:
+    """A control session that takes one snapshot and then only events, as Studio does."""
+
+    def __init__(self, d):
+        text = Path("pkgs/protocol/version.blood").read_text()
+        version = {k: int(re.search(f"PROTOCOL_{k.upper()}: u16 = (\\d+)", text).group(1)) for k in ("major", "minor")}
+        self.program = self.revision = self.fault = None
+        self.link = socket.create_connection(("127.0.0.1", d.control), 10)
+        self.lines = self.link.makefile("rw", encoding="utf-8", newline="\n")
+        hello = {"protocol": version, "build": "e2e", "client_type": "Cli", "desired_role": "Viewer", "resume_cursor": None}
+        self.lines.write("Bearer " + d.keys["viewer"] + "\n" + json.dumps({"Client": {"0": {"Handshake": {"0": hello}}}}, separators=(",", ":")) + "\n")
+        self.lines.flush()
+        threading.Thread(target=self.follow, daemon=True).start()
+        until(lambda: self.program, lambda program: program is not None or self.fault, 10)
+        assert not self.fault, self.fault
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        try:
+            self.link.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.link.close()
+
+    def follow(self):
+        try:
+            for line in self.lines:
+                message = json.loads(line).get("Server", {}).get("0", {})
+                if "Error" in message:
+                    self.fault = line[:400]
+                if "Snapshot" in message:
+                    assert self.program is None, "a second snapshot would hide a missing event"
+                    self.take(message["Snapshot"]["0"]["revision"], message["Snapshot"]["0"]["desired_program"])
+                if "DurableEventBatch" in message:
+                    batch = message["DurableEventBatch"]["0"]
+                    program = {"value": self.program}
+                    for event in batch["events"]:
+                        if event["event_type"] in ("desired_switcher", "playlist_changed"):
+                            (body,) = json.loads(event["payload"]).values()
+                            program = body["program"]
+                    self.take(batch["cursor"]["revision"], program)
+        except (AssertionError, KeyError, ValueError) as why:
+            self.fault = repr(why)
+        except OSError:
+            pass
+
+    def take(self, revision, program):
+        self.revision, self.program = revision, program["value"]
+
+    def agrees(self, d, what, seconds=3):
+        """The daemon's own answer comes from the show, this client's from events."""
+        def both():
+            assert not self.fault, self.fault
+            return {"client": self.program, "daemon": d.program(), "at revision": self.revision}
+        try:
+            row = until(both, lambda row: row["client"] == row["daemon"], seconds)
+        except AssertionError as why:
+            raise AssertionError(f"after {what} a connected client shows another Program: {why}") from None
+        return row["daemon"]
 
 
 def prepare(clip_seconds=25):
@@ -84,9 +151,12 @@ def mark(d, zero, quantum, target, arm):
     # Leave enough preparation time, especially for a second movie reader.
     count = INTERVAL[quantum]
     before = until(lambda: clocks(d), lambda m: (m["tempo"]["position"] / 1_000_000 % count) < count * .42)
-    arm()
-    result = until(lambda: clocks(d).get("launches", {}).get("last") or {},
-                   lambda row: row.get("frame", 0) > before["frame"])
+    with Client(d) as client:
+        arm()
+        result = until(lambda: clocks(d).get("launches", {}).get("last") or {},
+                       lambda row: row.get("frame", 0) > before["frame"])
+        if result.get("state") == "Fired":
+            client.agrees(d, f"{target} on {quantum}")
     assert result["state"] == "Fired" and result["quantum"] == quantum and result["target"] == target, result
     frame = result["frame"]
     whole = nearest(Fraction(frame - zero) / (PERIOD * count))
@@ -173,6 +243,31 @@ def exercise(d):
     return first, events
 
 
+def crash(plan):
+    """A launch, then SIGKILL: no orderly save may write what the journal should have."""
+    d = Daemon(plan, str(SHOW))
+    d.feed("clock", "tempo", "120", "beats=4", "bars=4")
+    before = d.program()
+    with Client(d) as client:
+        assert client.agrees(d, "a snapshot") == before
+        d.feed("clock", "beat", "arm", "beat", "cut")
+        last = until(lambda: clocks(d).get("launches", {}).get("last") or {}, lambda row: row)
+        assert last["state"] == "Fired", last
+        after = d.program()
+        assert after != before, (before, after)
+        # A disk that is asked once has its answer in well under a second here.
+        time.sleep(1)
+        shown = client.program
+    d.child.kill()
+    d.child.wait(10)
+    back = Daemon(plan, str(SHOW))
+    found = back.program()
+    back.stop()
+    assert found == after, f"the launch put {after} on Program, and after a crash the show opens with {found}"
+    assert shown == after, f"the client showed {shown} at the crash, not {after}"
+    print(f"PASS a crash after a launch opens on the realized Program, input {after}")
+
+
 def recorded_frames():
     # Use decoded pixels and PTS. No clock desk result counts as a picture.
     raw = run("ffmpeg", "-nostdin", "-v", "error", "-i", RECORDING, "-map", "0:v:0",
@@ -218,6 +313,7 @@ if __name__ == "__main__":
         start, marks = exercise(station)
         station.stop()
         judge(start, marks)
+        crash(plan)
     finally:
         for station in plan.daemons:
             if station.child.poll() is None:
