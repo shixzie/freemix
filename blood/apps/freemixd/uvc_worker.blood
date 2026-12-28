@@ -9,15 +9,18 @@ namespace freemixd_main
 priv const UVC_STEP_MS: u64 = 40
 priv const UVC_READ_MS: u64 = 100
 priv const UVC_RESPONSE_MS: u64 = 400
-/// So many turns in a row may pass, each at least UVC_STEP_MS, in which a
-/// step was due and could not be written: the camera was not ready, or its
-/// answers took the whole turn. Then it is lost, not silently still.
+/// So many turns without a write in between, each at least UVC_STEP_MS, may
+/// find a step due and not write it: the camera was not ready, or its
+/// answers took the whole turn. Then it is lost, not silently still. Turns
+/// of several orders add up, or short nudges would never get there.
 priv const UVC_BUSY_TURNS: u64 = 50
 priv const UVC_LATE_TURNS: u64 = 25
 
 @derive(Copy)
 priv struct UvcRun {
     ticket: u64 = 0
+    /// Of the last turn. `ticket` is 0 again while a stop is still owed.
+    turned: u64 = 0
     due: u64 = 0
     driving: bool = false
     pending: Option<UvcSample> = .None
@@ -249,11 +252,13 @@ priv fn uvc_learn_look(mut run: UvcRun, device: UvcDevice, raw: UvcSample) {
 
 /// Whether the step under way has ended. Only the exact number or two
 /// readings that agree show that. A motor that still travels has answered:
-/// the limit of its order ends it. One at rest may stand a step beside.
+/// the limit of its order ends it. One at rest may stand a step beside,
+/// and two looks are too close together to tell it from a slow one.
 priv fn uvc_reached(mut run: UvcRun, device: UvcDevice, look: UvcLook, waiting: UvcSample, steady: bool, now: u64) -> bool
     fails { freemix.ptz.UvcLoss } {
+    let calm = uvc_still(mut run, device, look.raw, now)
     if uvc_arrived(look.here, waiting) && (steady || uvc_exact(device, look)) { return true }
-    if now.saturating_sub(run.sent) < UVC_RESPONSE_MS || !steady { return false }
+    if now.saturating_sub(run.sent) < UVC_RESPONSE_MS || !calm { return false }
     if !uvc_near(look.here, waiting) { fail .Unknown }
     run.asked = .Some(waiting)
     true
@@ -337,7 +342,8 @@ priv fn uvc_tick(mut run: UvcRun, device: UvcDevice, now: u64) -> bool
     needs { freemix.devices.V4l2Door, freemix.ptz.PtzDesk, std.sys.Clock } fails { freemix.ptz.UvcLoss } {
     let .Some(order) = freemix.ptz.PtzDesk.uvc(device.input, now) else { return true }
     // New drives replace the demand, never the cadence. A stop preempts.
-    if now < run.due && (order.ticket == run.ticket || (run.driving && order.motion is .Drive { .. })) { return false }
+    if now < run.due && (order.ticket == run.turned || (run.driving && order.motion is .Drive { .. })) { return false }
+    run.turned = order.ticket
     run.due = now.saturating_add(if order.motion == .Idle { UVC_READ_MS } else { UVC_STEP_MS })
     uvc_check_input(device.fd)?
     // Without a reading for 500 ms the desk calls the camera lost.

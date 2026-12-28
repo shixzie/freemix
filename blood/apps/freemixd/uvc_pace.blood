@@ -67,11 +67,13 @@ priv fn uvc_ordered(mut p: UvcPace, axis: freemix.io.V4l2Range, from: i32, step:
     p.rest = std.num.min<u64>(std.num.max<u64>(p.rest, at) + 2 * ms, most)
 }
 
-/// A reading right after an order. One that is there already is the order.
+/// A reading right after an order. If it has gone further than any motor
+/// could by then, it is the order, perhaps rounded by the camera.
 priv fn uvc_judge(mut p: UvcPace, axis: freemix.io.V4l2Range, raw: i32, ms: u64) {
     let way = uvc_apart(p.from, p.to)
     if p.kind != .Unknown || (uvc_turns(axis) && way < UVC_TELLING_ARC) { return }
-    if uvc_apart(raw, p.to) * 4 <= way && uvc_impossible(axis, way, ms + 1) { p.kind = .Repeats }
+    let gone = uvc_apart(p.from, raw)
+    if gone * 4 >= way && uvc_impossible(axis, gone, ms + 1) { p.kind = .Repeats }
 }
 
 /// Only a reading well between the two ends of a way shows a motor. A

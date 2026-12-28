@@ -166,3 +166,61 @@ test "UVC PTZ: a sensor that flickers by one unit rests" {
         freemix.ptz.PtzDesk.close(441)
     } }
 }
+
+test "UVC PTZ: a rounded order that is read back at once is no motor, and one place on the way is" {
+    provide { UvcMemory } {
+        let device = open_uvc(uv_test_permit(1))?
+        defer freemix.devices.V4l2Door.close(device.fd)
+        // 0.4 of a degree was ordered.
+        let rounded = UvcPace { ordered: true, from: 0, to: 1440 }
+        uvc_judge(mut rounded, device.pan, 900, 1)
+        uvc_learn(mut rounded, device.pan, 900)
+        assert rounded.kind == .Repeats
+        let moving = UvcPace { ordered: true, from: 0, to: 1440 }
+        uvc_judge(mut moving, device.pan, 12, 1)
+        assert moving.kind == .Unknown
+        uvc_learn(mut moving, device.pan, 900)
+        assert moving.kind == .Follows
+    }
+}
+
+test "UVC PTZ: a motor slower than a degree a second is waited for and not lost" {
+    let core = ph_core()
+    let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+    provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+        let run = UvcRun {}
+        let device = uv_ready(mut run, core, input)?
+        defer freemix.devices.V4l2Door.close(device.fd)
+        let .Some(c) = ph_look(core, 200) else { assert false; return }
+        // 1,000 seconds of arc a second: 40 in the time between two looks.
+        UvcLab.motor(.Live, 1)
+        assert uv_order(core, 210, .Place { target: c.target(5), pan: 2, tilt: 0, zoom: .None })
+        assert !uv_run(mut run, device, 211, 7401)? && UvcLab.writes().len() == 2
+        assert uv_run(mut run, device, 7411, 8011)? && UvcLab.truth() == (7200, 0) && UvcLab.writes().len() == 2
+        assert ph_look(core, 8012) is .Some(row) && row.state == .Ready && row.resting
+        freemix.ptz.PtzDesk.close(8013)
+    } }
+}
+
+test "UVC PTZ: a stop that finds the camera not ready is asked again in every turn of 40 ms and then carried out" {
+    let core = ph_core()
+    let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+    provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+        let run = UvcRun {}
+        let device = uv_ready(mut run, core, input)?
+        defer freemix.devices.V4l2Door.close(device.fd)
+        let .Some(c) = ph_look(core, 200) else { assert false; return }
+        UvcLab.fault(.Stuck)
+        assert uv_order(core, 210, uv_nudge(c.target(5), 1000))
+        assert !uv_test_tick(mut run, device, 211)?
+        UvcLab.place(0, 1234)
+        UvcLab.fault(.NotReady)
+        assert uv_order(core, 220, .Stop { input: c.input })
+        assert !uv_run(mut run, device, 221, 411)?
+        assert run.busy == 5 && UvcLab.writes().len() == 1
+        UvcLab.fault(.Stuck)
+        assert !uv_run(mut run, device, 421, 421)?
+        assert UvcLab.writes() == [(0x009a0908u32, 3600i32), (0x009a0908, 0)].to_vec()
+        freemix.ptz.PtzDesk.close(422)
+    } }
+}
