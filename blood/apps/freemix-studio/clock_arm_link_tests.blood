@@ -1,0 +1,137 @@
+namespace freemix_studio_main
+
+// Arming the next launch while the daemon saves the last one. `ckl_*` and
+// `ckt_*` are the Clocks page and its session from their own tests.
+
+priv fn cal_armed(target: freemix.types.BeatTarget) -> Option<freemix.types.BeatLaunches> {
+    .Some(freemix.types.BeatLaunches { armed: .Some(freemix.types.BeatNotice { quantum: .Beat, target, state: .Armed, frame: 90, scheduled_frame: 130 }) })
+}
+
+priv fn cal_fired() -> Option<freemix.types.BeatLaunches> {
+    .Some(freemix.types.BeatLaunches { last: .Some(freemix.types.BeatNotice { quantum: .Beat, target: .Cut, state: .Fired, frame: 95, scheduled_frame: 95 }) })
+}
+
+/// Answers every read as of `revision`, with a running tempo. The commands that were sent are returned.
+priv fn cal_serve(mut r: CklRig, revision: u64, launches: Option<freemix.types.BeatLaunches>) -> Vec<freemix.protocol.CommandMessage>
+    needs { freemix.client.ClientTransport } fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let out: Vec<freemix.protocol.CommandMessage> = []
+    let .Some(shown) = ckt_tempo(.Operator).picture else { return out }
+    for _ in 0..8 {
+        ckl_pass(mut r)?
+        for message in td_sent()? {
+            match message {
+                .ClockDeskRequest(ask) => td_inject(.ClockDesk(freemix.protocol.ClockDeskResponse {
+                    protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: ask.request_id.clone(), current_revision: revision,
+                    frame: 100, offset: 0, total: 3, clocks: ckt_rows(), tempo: shown.tempo.clone(), launches: launches.clone(),
+                }))?,
+                .Command(command) => out.push(command.clone()),
+                _ => {},
+            }
+        }
+    }
+    out
+}
+
+/// The Tempo sheet at revision 5, with `beat cut` typed.
+priv fn cal_open(launches: Option<freemix.types.BeatLaunches>) -> CklRig needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let r = ckl_open(.Operator)?
+    let _ = cal_serve(mut r, 5, launches)?
+    ckl_press(mut r, CK_BEATS)
+    r.page.state.launch_text = "beat cut"
+    r
+}
+
+priv fn cal_batch(revision: u64, kinds: Vec<str>) -> freemix.protocol.ServerMessage {
+    let events: Vec<freemix.protocol.DurableEvent> = []
+    for kind in kinds {
+        events.push(freemix.protocol.DurableEvent { sequence: events.len().to_u16(), event_type: kind.clone(),
+            payload: if kind == "clock_changed" { "{\"ClockChanged\":{\"name\":\"tempo\"}}" } else { "{}" } })
+    }
+    .DurableEventBatch(freemix.protocol.DurableEventBatch { cursor: freemix.protocol.ResumeCursor { server: td_server(), revision }, events })
+}
+
+/// What the daemon saves after a cut on the beat.
+priv fn cal_record(revision: u64) -> freemix.protocol.ServerMessage { cal_batch(revision, ["desired_switcher", "clock_changed"]) }
+
+test "clock arm: an Arm that the record of the last launch got in the way of goes out once more by itself" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = cal_open(cal_fired())?
+        ckl_press(mut r, CK_ARM_BEAT)
+        let first = ckl_command(cal_serve(mut r, 5, cal_fired())?)?
+        assert first.expected_revision == .Some(5) && r.page.state.flight.is_some()
+        td_inject(cal_record(6))?
+        td_answer(ckl_rejected(first.id, "revision_conflict", ""))?
+        let second = ckl_command(cal_serve(mut r, 6, cal_fired())?)?
+        // The same order under the same key, for the show as it is now. The operator has seen nothing of it.
+        assert second.expected_revision == .Some(6) && second.payload == first.payload
+        assert second.idempotency_key == first.idempotency_key && second.id != first.id
+        assert r.page.state.flight.is_some() && !r.page.state.warn && r.page.refused == 0
+        td_inject(cal_batch(7, ["clock_changed"]))?
+        td_answer(.Accepted { id: second.id, revision: 7, scheduled_frame: .Some(130) })?
+        assert cal_serve(mut r, 7, cal_armed(.Cut))?.is_empty()
+        assert r.page.state.flight.is_none() && r.page.state.doubt.is_none() && !r.page.state.warn && r.page.refused == 0
+    }
+}
+
+test "clock arm: a second refusal is shown and nothing more is sent" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = cal_open(cal_fired())?
+        ckl_press(mut r, CK_ARM_BEAT)
+        let first = ckl_command(cal_serve(mut r, 5, cal_fired())?)?
+        td_inject(cal_record(6))?
+        td_answer(ckl_rejected(first.id, "revision_conflict", ""))?
+        let second = ckl_command(cal_serve(mut r, 6, cal_fired())?)?
+        td_inject(cal_record(7))?
+        td_answer(ckl_rejected(second.id, "revision_conflict", ""))?
+        assert cal_serve(mut r, 7, cal_fired())?.is_empty()
+        assert r.page.state.flight.is_none() && r.page.state.warn && r.page.refused == 1
+    }
+}
+
+test "clock arm: pressed while the record of the last launch is still read, it waits for the reading" {
+    provide { freemix.client.ClientTransport.Memory } {
+        // The last reading is from before the beat, and the launch that it shows has fired since.
+        let r = cal_open(cal_armed(.Cut))?
+        assert !clock_page_enabled(r.page.state, r.page.data, CK_ARM_BEAT)
+        td_inject(cal_record(6))?
+        ckl_pass(mut r)?
+        assert !r.page.data.current && clock_page_enabled(r.page.state, r.page.data, CK_ARM_BEAT)
+        assert !clock_page_enabled(r.page.state, r.page.data, CK_CANCEL_BEAT)
+        ckl_press(mut r, CK_ARM_BEAT)
+        assert r.link.held.is_some() && r.link.sent.is_none()
+        let command = ckl_command(cal_serve(mut r, 6, cal_fired())?)?
+        assert command.expected_revision == .Some(6) && command.id == command.idempotency_key && !r.page.state.warn
+    }
+}
+
+test "clock arm: another take, another launch or a changed tempo desk is never armed over" {
+    // The buses moved, a cue list changed, or somebody else armed.
+    for (kinds, armed) in [(["desired_switcher"].to_vec(), false), (["cue_changed"].to_vec(), false), (["clock_changed"].to_vec(), true)] {
+        provide { freemix.client.ClientTransport.Memory } {
+            let r = cal_open(cal_fired())?
+            ckl_press(mut r, CK_ARM_BEAT)
+            let first = ckl_command(cal_serve(mut r, 5, cal_fired())?)?
+            td_inject(cal_batch(6, kinds.clone()))?
+            td_answer(ckl_rejected(first.id, "revision_conflict", ""))?
+            let shown = if armed { cal_armed(.Fade { duration_frames: 9 }) } else { cal_fired() }
+            assert cal_serve(mut r, 6, shown)?.is_empty()
+            assert r.page.state.flight.is_none() && r.page.state.warn && r.page.refused == 1
+        }
+    }
+}
+
+test "clock arm: without a reading it ends in two seconds, and nothing was sent" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = cal_open(cal_fired())?
+        td_inject(cal_record(6))?
+        ckl_pass(mut r)?
+        ckl_press(mut r, CK_ARM_BEAT)
+        ckl_pass(mut r)?
+        assert r.page.state.flight.is_some()
+        r.now += CLOCK_ARM_READ_MS
+        ckl_pass(mut r)?
+        assert r.page.state.flight.is_none() && r.page.state.warn && r.page.state.doubt.is_none()
+        for message in td_sent()? { assert !(message is .Command(_)) }
+    }
+}
