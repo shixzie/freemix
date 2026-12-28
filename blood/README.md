@@ -342,6 +342,12 @@ air. Letting go of the slider ends nothing, not even at its end: press
 Finish or Cancel. If somebody else moves the T-bar meanwhile, the slider
 lets go and says so; take hold of it again to go on from the new place.
 
+The vMix function `SetFader` moves the main mix's T-bar too. If somebody
+else finishes or cancels it during a pull, the controller's next values
+are answered with OK and change nothing until it sends 0 or 255 or none
+for 10 seconds, and the daemon's log says so once. vMix, as far as we
+know, would mix back to the old picture there.
+
 No T-bar outlives the daemon. After a restart, also after a crash in the
 middle of one, Program is the whole picture from before it.
 

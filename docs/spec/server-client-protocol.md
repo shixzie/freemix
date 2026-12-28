@@ -5793,6 +5793,21 @@ persistent TCP/tally model to FreeMix commands/events. It:
 - passes exact-current contract coverage for the persistent TCP command/response
   and subscription semantics.
 
+Known difference from vMix, for the safety of what is on air: `SetFader` remembers the
+T-bar that it moves. In vMix, by the descriptions of its users, the next value after
+somebody else has completed the T-bar mixes back towards the old picture, and 255 cuts to
+it; this was not tried on vMix itself. In FreeMix the rest of such a pull changes nothing:
+if somebody else finishes or cancels the T-bar, or another one takes its place, later
+values are answered with OK and not carried out until the controller sends 0 or 255, which
+itself does nothing either, or until 10 seconds pass without a value. The daemon's log
+says so once for each pull. The limit is there because a client may also send one fixed
+value now and then. Its price: a hand that rests longer than 10 seconds half way brings
+the old picture back when it moves again. After the controller's own 0 or 255 everything
+is as in vMix: a value of 254 after 255 begins a new mix, nearly whole in the old picture.
+The memory belongs to the vMix listeners and console keys together, because a call does
+not say which controller sent it. The function over the daemon's own HTTP address keeps
+nothing between two calls, so it has none.
+
 This adapter is isolated from the native protocol and is not the basis of new
 features. FreeMix-only capabilities use a separate namespace and do not alter
 the compatibility surface.

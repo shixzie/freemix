@@ -15,6 +15,8 @@ enum VmixAfter {
     /// An effect of an input was switched. None: it has its own strength again.
     Effect { input: freemix.protocol.WireInputId, index: u64, off: Option<VmixEffectMemory> }
     Displays { off: Vec<freemix.protocol.DisplayBinding> }
+    /// `SetFader` has moved this T-bar. None: it has ended it.
+    Pull(Option<VmixPull>)
     /// The rules of the input are armed as they are then.
     Arm { caller: freemix.ingress.CallerContext, input: freemix.protocol.WireInputId }
 }
@@ -169,6 +171,7 @@ fn VmixRow.close(row: VmixRow, mut presets: VmixPresets) needs { VmixHost } fail
                 }
             }
             .Displays { off } => presets.displays = off.clone(),
+            .Pull(pull) => presets.pull = pull,
             .Arm { caller, input } => vmix_arm(caller, input)?,
         }
     }

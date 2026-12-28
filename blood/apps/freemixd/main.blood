@@ -983,6 +983,7 @@ priv fn serve_listeners(options: DaemonRuntimeOptions, server: freemix.protocol.
         freemix.gateway.WebPreviews.Live,
         freemix.gateway.BrowserPreviews,
         RejoinDiagnostics(rejoin),
+        VmixLog,
         VetLines,
         PhoneDesk,
         freemix.server.SessionServer.Managed(freemix.server.ServerCore.default()),
