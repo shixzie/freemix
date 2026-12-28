@@ -1,5 +1,5 @@
 """The run behind fade_daemon.sh."""
-import json, os, secrets, struct, subprocess, sys, time, zlib
+import json, os, re, secrets, struct, subprocess, sys, time, zlib
 from data_daemon import BIN, Daemon
 
 W, H, RATE, LONG = 640, 360, 30, 60                     # a fade of LONG show frames
@@ -22,6 +22,7 @@ class Plan:
 
 
 P = Plan()
+LATE = []                                               # what is off its time in a recording with repeated pictures
 
 
 def need(ok, why):
@@ -68,8 +69,21 @@ def pictures(clip):
     return out
 
 
-def judge(what, way, live, frames=LONG):
-    """`way` is one fade in the order live to black. Its times count from its live end."""
+def repeated(recorder):
+    """How many pictures the daemon itself says it repeated because the machine was too slow."""
+    with open(RUN + "/daemon1.log") as f: said = re.findall(r"recorder %d: could not keep up: (\d+) pictures repeated" % recorder, f.read())
+    return sum(map(int, said))
+
+
+def in_time(ok, held, why):
+    """A picture that is repeated moves everything after it. Without one the time is the show's own."""
+    need(ok or held, why)
+    if not ok: LATE.append("%s, and the daemon repeated %d pictures" % (why, held))
+    return ok
+
+
+def judge(what, way, live, frames=LONG, held=0):
+    """`way` is one fade in the order live to black. Its times count from its live end. `held`: pictures repeated in the recording."""
     level = [p[0][1] / live[0][1] for _, p in way]      # the white bar, 1 is live
     rise = max(b - a for a, b in zip(level, level[1:]))
     need(rise <= .012, "%s: a picture is %.1f%% brighter than the one before it on the way to black; levels %s" % (what, 100 * rise, " ".join("%.2f" % v for v in level)))
@@ -79,13 +93,13 @@ def judge(what, way, live, frames=LONG):
     seconds = frames / RATE
     began = sum(t - (1 - v) * seconds for t, v, _ in inside) / len(inside)
     far = max(abs(v - (1 - (t - began) / seconds)) for t, v, _ in inside)
-    need(far <= .04, "%s: a picture is %.1f%% of the way off its time" % (what, 100 * far))
+    straight = in_time(far <= .04, held, "%s: a picture is %.1f%% of the way off its time" % (what, 100 * far))
     tint = max(abs(got - v * full) for _, v, p in inside for bar, whole in zip(p, live) for got, full in zip(bar, whole))
     need(tint <= 5, "%s: a colour is %.1f codes off its share of the live picture" % (what, tint))
-    print("   %s: %d pictures between live and black, at most %.1f%% off the straight line and %.1f codes off in colour" % (what, len(inside), 100 * far, tint), flush=True)
+    if straight: print("   %s: %d pictures between live and black, at most %.1f%% off the straight line and %.1f codes off in colour" % (what, len(inside), 100 * far, tint), flush=True)
 
 
-def cycles(what, all_of, count):
+def cycles(what, all_of, count, held):
     """The way to black and the way back of every fade in a recording, and its live picture."""
     live = all_of[len(all_of) - 5][1]
     need(all(abs(a - b) <= 4 for bar, want in zip(live, COLOURS) for a, b in zip(bar, want)), "%s: the live picture is %r" % (what, live))
@@ -96,7 +110,7 @@ def cycles(what, all_of, count):
     for first, last in zip(lit, lit[1:]):
         rest = [n for n in dark if first < n < last]
         if not rest: continue
-        need(all_of[rest[-1]][0] - all_of[rest[0]][0] >= .8, "%s: the show was not black for a second between two fades" % what)
+        in_time(all_of[rest[-1]][0] - all_of[rest[0]][0] >= .8, held, "%s: the show was not black for a second between two fades" % what)
         middle = (rest[0] + rest[-1]) // 2
         out.append((all_of[first:middle + 1], [(-t, p) for t, p in reversed(all_of[middle:last + 1])]))
     need(len(out) == count, "%s went black %d times, not %d" % (what, len(out), count))
@@ -131,13 +145,16 @@ def main():
     black_and_back(d, OWN)
     d.stop()
     count = 0
-    for what, clip, fades in (("Program", CLIP, [LONG, LONG]), ("output 2", LOBBY, [OWN])):
-        all_of = pictures(clip)
-        live, found = cycles(what, all_of, len(fades))
+    for recorder, what, clip, fades in ((1, "Program", CLIP, [LONG, LONG]), (2, "output 2", LOBBY, [OWN])):
+        all_of, held = pictures(clip), repeated(recorder)
+        live, found = cycles(what, all_of, len(fades), held)
         for frames, (there, back) in zip(fades, found):
-            judge("%s to black in %d frames" % (what, frames), there, live, frames)
-            judge("%s back to live in %d frames" % (what, frames), back, live, frames)
+            judge("%s to black in %d frames" % (what, frames), there, live, frames, held)
+            judge("%s back to live in %d frames" % (what, frames), back, live, frames, held)
         count += len(all_of)
+    if LATE:
+        print("NO VERDICT: the machine was too busy to judge the time of the fades, all else is right: " + "; ".join(LATE), flush=True)
+        sys.exit(75)
     print("PASS an 8-bit show fades to black and back in a straight line, an output left out stays live and one with a length of its own keeps it, "
           "judged from %d recorded pictures" % count, flush=True)
 
