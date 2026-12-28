@@ -2,6 +2,7 @@
 # The real daemon with multichannel sound devices (IN-005, AU-003, AU-010): PipeWire sinks of 8 and 16 discrete
 # channels stand in for interfaces, with one tone per channel. The strips' patches decide which channel is heard,
 # a 16-channel recording keeps them apart, and the output patch puts buses on single channels of another device.
+# It needs a quiet machine: a hole of a few milliseconds in the sound fails a level.
 . tools/e2e/lib.sh
 . tools/e2e/pipewire_lib.sh
 need_binary freemixd
