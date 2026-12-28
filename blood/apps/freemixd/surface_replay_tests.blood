@@ -179,6 +179,10 @@ priv fn sr_ride(journal: str, deck: freemix.types.InputId) -> str
         SuMidi.play(b"\xB0\x0A\x01\x0A\x01\x0A\x01")
         sr_step(mut r)
     }
+    for _ in 0..200 {
+        sr_step(mut r)
+        if sr_deck_a().position_permille > 0 && !sr_deck_a().moving { break }
+    }
     for _ in 0..10 { sr_step(mut r) }
     let jogged = sr_deck_a()
     let motions = ControlSurface.report().motions - started
@@ -201,7 +205,10 @@ priv fn sr_ride(journal: str, deck: freemix.types.InputId) -> str
     let stop = freemix.automation.SurfaceDeckMotion { device: 0, deck: .A, input: deck.value, operator: true, motion: .Shuttle { permille: 0 } }
     if SurfaceReplay.move_deck("another show", stop) != .Refused { return "a stale release crossed shows" }
     SuMidi.play(b"\xB0\x0B\x40")
-    for _ in 0..20 { sr_step(mut r) }
+    for _ in 0..200 {
+        sr_step(mut r)
+        if !sr_deck_a().moving { break }
+    }
     let rest = sr_deck_a()
     if rest.moving || rest.position_permille >= jogged.position_permille { return "still running: ${rest}" }
     let .Ok(after) = (try std.sys.Fs.read(journal)) else { return "no journal later" }

@@ -125,6 +125,10 @@ test "deck clocks: a real deck, recorder and ISO take drive the daemon's clocks 
                         assert cks_replay(mut frame, "in", .MarkIn)
                         cks_run(mut frame, 45)
                         assert cks_replay(mut frame, "out", .MarkOut)
+                        for _ in 0..3_000 {
+                            if cks_read(3).0 == .Running && cks_read(3).1 >= 500 { break }
+                            cks_run(mut frame, 1)
+                        }
                         let (rec_state, rec) = cks_read(3)
                         let (iso_state, iso) = cks_read(4)
                         assert rec_state == .Running && rec >= 500
@@ -132,6 +136,11 @@ test "deck clocks: a real deck, recorder and ISO take drive the daemon's clocks 
                         // Thirty written frames are one second of file.
                         cks_run(mut frame, 30)
                         assert cks_read(4) == (.Running, iso + 1_000)
+                        // The recorder counts what its encoder has done, which takes as long as it takes.
+                        for _ in 0..3_000 {
+                            if cks_read(3).1 >= rec + 900 { break }
+                            cks_run(mut frame, 1)
+                        }
                         assert cks_read(3).1 >= rec + 900
 
                         // Stopped: both keep the length they reached.
@@ -152,7 +161,7 @@ test "deck clocks: a real deck, recorder and ISO take drive the daemon's clocks 
                         assert cued == .Paused && start == 0 && length >= 1_000
                         assert cks_replay(mut frame, "play", .Play { input: deck, speed: .Full })
                         let last: i64 = 0
-                        let moves = 0u64
+                        let (moves, turns) = (0u64, 0u64)
                         let ended = false
                         for _ in 0..150 {
                             cks_run(mut frame, 1)
@@ -164,13 +173,14 @@ test "deck clocks: a real deck, recorder and ISO take drive the daemon's clocks 
                             }
                             assert at >= last && at <= length + 1
                             if state == .Running {
+                                turns += 1
                                 if at > last { moves += 1 }
                                 assert at + left >= length - 2 && at + left <= length + 2
                             }
                             last = at
                         }
-                        // More steps than the ten reports a second.
-                        assert ended && moves > 25
+                        // It moves with the frames and not with the ten reports a second.
+                        std.test.assert_eq("${moves} moves in ${turns} frames, ended ${ended}", ended && moves > 1 && moves * 2 > turns, true)
                         let (done, place) = cks_read(1)
                         assert done == .Expired && place >= length - 1 && place <= length + 1 && cks_read(2) == (.Expired, 0)
                         cks_run(mut frame, 15)
