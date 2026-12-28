@@ -6,6 +6,7 @@ import data_daemon
 WORK = os.environ["FM_WORK"]
 DESK, FILM = WORK + "/desk", WORK + "/program.mp4"
 W, H = data_daemon.W, data_daemon.H = 640, 360
+MEAN, LOUD = 0.3, 0.002  # A picture is its twin up to this mean difference and this share of pixels that are off by over 40.
 FED, ELEMENT = 11, 3  # Element 3 of the lower third is its first line of text, which shows the number.
 #   moment: the row of the file, what the title must say, whether the element is on the picture, the twin
 MOMENTS = [
@@ -74,9 +75,10 @@ def judge(places):
     worst, nearest = 0.0, 255.0
     for i, (name, *_) in enumerate(MOMENTS):
         mean, loud = data_daemon.differ(fed[i], twins[i], box); worst = max(worst, mean)
-        if mean > 0.6 or loud > 0.004: fail("`%s` is not its twin: mean %.2f, %.2f%% loud, in %r" % (name, mean, 100 * loud, box))
+        if mean > MEAN or loud > LOUD: fail("`%s` is not its twin: mean %.2f, %.2f%% loud, in %r" % (name, mean, 100 * loud, box))
         nearest = min([nearest] + [data_daemon.differ(fed[i], twins[k], box)[0] for k in range(len(MOMENTS)) if k != i])
-    if nearest < 2 * max(worst, 0.2): fail("the judge cannot tell the moments apart (%.2f against %.2f)" % (nearest, worst))
+    # A wrong moment within the limit would pass as the right one, so there is no verdict then.
+    if nearest <= max(MEAN, 2 * worst): fail("the judge cannot tell the moments apart: another one differs by only %.2f, the limit is %.2f and the right ones differ by up to %.2f" % (nearest, MEAN, worst))
     passed("on Program: there, gone and back look like the titles made by hand (mean difference at most %.2f of 255; any other moment differs by at least %.2f)" % (worst, nearest))
 
 
