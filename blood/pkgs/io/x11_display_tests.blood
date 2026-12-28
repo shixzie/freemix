@@ -155,7 +155,7 @@ test "x11 display: equal monitors never share an identity, and one without an ED
     for (first, second, want) in [
         (xdt_edid(7, "A", ""), xdt_edid(7, "A", ""), ["edid:DEL-41114-7@DP-1", "edid:DEL-41114-7@HDMI-1_x"].to_vec()),
         (xdt_edid(1, "A", "SN 12"), xdt_edid(1, "A", "SN 13"), ["edid:DEL-41114-1-SN 12", "edid:DEL-41114-1-SN 13"].to_vec()),
-        (Vec<u8>.new(), xdt_edid(0x0101_0101, "A", "0000"), ["x11:DP-1", "edid:DEL-41114-16843009-0000@HDMI-1_x"].to_vec()),
+        (Vec<u8>.new(), xdt_edid(0x0101_0101, "A", "0000"), ["x11:DP-1", "edid:DEL-41114-16843009@HDMI-1_x"].to_vec()),
     ] {
         let c = xdt_started(true, true)?
         c.inbox.push_bytes(x11t_reply(0, 16, [5, 2, 2], xdt_monitors(xdt_pair(), 2)))
