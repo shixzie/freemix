@@ -219,6 +219,58 @@ test "pipewire: a published buffer reaches every link of its port, and none whil
     }
 }
 
+/// Names node 77 as one to signal after this node, or with `gone` takes one such entry away.
+priv fn PwServer.name_peer(s: PwServer, gone: bool = false) needs { PipewireSys } fails { PipewireSysError } {
+    let peer = pws_ints([77])
+    if gone {
+        peer.fd(0xffff_ffff_ffff_ffff)
+        for v in [freemix.io.PIPEWIRE_NONE, 0, 0] { peer.int(v) }
+        s.say(10, mut peer, [])?
+    } else {
+        peer.fd(0)
+        for v in [0u64, PWS_PEER, 2312] { peer.int(v) }
+        s.say(10, mut peer, [s.peer])?
+    }
+}
+
+test "pipewire: a node that is both linked and the driver on a server before 1.2 gets both signals it waits for" {
+    if !std.os.linux() { return }
+    provide { PipewireSys, std.mem.Arena, std.sys.Unix.Live } {
+        let lowest = pws_lowest()
+        let (s, server) = pws_pair(true)?
+        // Once for the link, once more for the driver.
+        server.start(true, true)?
+        server.name_peer()?
+        let _ = pws_serve(mut s)?
+        for (named, waits) in [(2u64, 2u32), (1, 1)] {
+            if named == 1 {
+                server.name_peer(true)?
+                let _ = pws_serve(mut s)?
+            }
+            for _ in 0..3 {
+                server.map.store(ACT_STATUS, 1)
+                server.map.store(PWS_PEER + ACT_STATUS, 0)
+                server.map.store(PWS_PEER + ACT_PENDING, waits)
+                pipewire_signal(server.wake)
+                assert s.begin(1) && s.put(0, [9u8, 8, 7, 6], 4)
+                assert pipewire_signals(server.peer) == 0
+                s.finish(2)
+                assert server.map.load(PWS_PEER + ACT_PENDING) == 0 && server.map.load(PWS_PEER + ACT_STATUS) == 1
+                assert pipewire_signals(server.peer) == 1
+            }
+        }
+        server.name_peer(true)?
+        let _ = pws_serve(mut s)?
+        server.trigger()
+        assert s.begin(1)
+        s.finish(2)
+        assert server.map.load(PWS_PEER + ACT_PENDING) == 1 && pipewire_signals(server.peer) == 0
+        server.close()
+        s.close()
+        assert pws_lowest() == lowest
+    }
+}
+
 test "pipewire: areas outside their memory and unknown memory end the connection, not the process" {
     if !std.os.linux() { return }
     provide { PipewireSys, std.mem.Arena, std.sys.Unix.Live } {

@@ -9,6 +9,10 @@ Debian 12, Ubuntu 24.04 and Arch. On Ubuntu 22.04 and AlmaLinux 9 the programs s
 the FFmpeg of Ubuntu 22.04 is too old. FreeMix does not run on Alpine or another system
 with musl.
 
+The virtual microphone was seen working on arm64 only, not yet on x86-64: with PipeWire
+0.3.65 (Debian 12), with 1.4.2 (Debian 13), and with the fix of this version also with
+1.0.5 (Ubuntu 24.04), where it was silent before.
+
 ## Package
 
     apt install ./freemix.deb            # Debian, Ubuntu; brings FFmpeg and the time zones
