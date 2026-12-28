@@ -6,7 +6,8 @@ namespace freemix.session_io
 // looks at the show before it changes anything; then for the answers to its own commands. Once they are sent, it goes
 // on to its end also if nobody waits for its answer any more.
 
-/// After that the client is told that the function was not taken, or that its outcome is not known.
+/// After that a vMix client is told that the function was not taken, or that its outcome is not known. A console key
+/// has less: `KEY_ANSWER_MS`.
 priv const PARK_MS: u64 = 10_000
 /// Functions that wait at once, and the bytes that they may take together.
 priv const PARK_PLACES: u64 = 32
@@ -17,6 +18,8 @@ priv struct ParkedFunction {
     also: Option<freemix.ingress.CallerContext>
     call: freemix.api.VmixCall
     since: u64
+    /// Its client waits so long.
+    most: u64 = PARK_MS
     bytes: u64
     /// What it must see in the show before it starts.
     mark: Option<freemix.ingress.ShowMark> = .None
@@ -67,12 +70,13 @@ priv enum FunctionStart {
 
 priv fn busy_text() -> str { freemix.api.api_error_from_authority(.Busy).message() }
 
-/// `seen` is the show that the client's line was read with, good for as long as nothing waits. Its patience began at `since`.
+/// `seen` is the show that the client's line was read with, good for as long as nothing waits. `key`: it
+/// belongs to the press of a console key that came then.
 priv fn start_function(caller: freemix.ingress.CallerContext, also: Option<freemix.ingress.CallerContext>, move seen: ShowSeen,
-    call: freemix.api.VmixCall, bytes: u64, mut desk: VmixDesk, mut sequence: u64, now: u64, since: u64) -> FunctionStart needs { freemix.api.VmixHost } {
+    call: freemix.api.VmixCall, bytes: u64, mut desk: VmixDesk, mut sequence: u64, now: u64, key: Option<u64> = .None) -> FunctionStart needs { freemix.api.VmixHost } {
     // Whoever has a place got here first, and this one would wait as well.
     if call.op.reads_show() && (desk.parked >= PARK_PLACES || desk.parked_bytes + bytes > PARK_BYTES) { return .Done(.Err(busy_text())) }
-    let parked = ParkedFunction { caller, also, call: call.clone(), since, bytes, mark: freemix.ingress.Authority.waiting() }
+    let parked = ParkedFunction { caller, also, call: call.clone(), since: key ?? now, most: if key.is_some() { KEY_ANSWER_MS } else { PARK_MS }, bytes, mark: freemix.ingress.Authority.waiting() }
     if call.op.reads_show() && desk.parked > 0 {
         // Those that wait go on first, also if the disk has just finished: they may still have something to do here.
         if parked.mark is .None { parked.mark = .Some(freemix.ingress.ShowMark { commands: 0, appends: 0 }) }
@@ -117,7 +121,7 @@ fn ParkedFunction.turn(mut parked: ParkedFunction, move first: Option<ShowSeen>,
     needs { freemix.api.VmixHost } {
     let seen = move first
     loop {
-        let late = now.saturating_sub(parked.since) >= PARK_MS
+        let late = now.saturating_sub(parked.since) >= parked.most
         let row = match parked.row.take() {
             .Some(started) => started,
             .None => {

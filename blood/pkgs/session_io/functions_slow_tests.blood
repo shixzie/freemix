@@ -91,13 +91,13 @@ test "keymap: a key whose time is over is told that nobody knows, what was not s
                 fs_greet(console)?
                 PtDisk.slow(true)
                 send_text(console, ask_functions("k1", ["Cut", "PreviewInput Input=4"].to_vec())?)?
-                assert result_of(console, 2)?.is_none() && result_of(console, 1 + PARK_MS)?.is_none() && PtDisk.unknown() == 0
-                let told = result_of(console, 2 + PARK_MS)?
+                assert result_of(console, 2)?.is_none() && result_of(console, 1 + KEY_ANSWER_MS)?.is_none() && PtDisk.unknown() == 0
+                let told = result_of(console, 2 + KEY_ANSWER_MS)?
                 assert told is .Some(.Rejected { id: "k1", code: "outcome_unknown", message, .. }) && message.starts_with("Cut: outcome unknown") && message.ends_with("not sent: 1")
                 // It is carried out after all, as the answer said it might. The one behind it is not.
                 let before = pt_show()?
                 assert PtDisk.unknown() == 1 && PtDisk.waits() == 1 && PtDisk.land(1) == 0 && pt_show()? == (before.1, before.0)
-                assert result_of(console, 3 + PARK_MS)?.is_none() && PtDisk.waits() == 0 && PtDisk.carried() == 1
+                assert result_of(console, 3 + KEY_ANSWER_MS)?.is_none() && PtDisk.waits() == 0 && PtDisk.carried() == 1
             }
         }
     }
@@ -121,6 +121,31 @@ test "keymap: what a console had sent before it went goes on, and what had not b
                 // Its turn comes at once: the cut of the other console is not made.
                 assert result_of(stays, 5)?.is_none() && PtDisk.waits() == 1 && PtDisk.land(1) == 0
                 assert result_of(stays, 6)? is .Some(.Accepted { id: "k2", .. }) && fs_preview()? == 4 && PtDisk.carried() == 2
+            }
+        }
+    }
+}
+
+test "keymap: a key whose functions went well so far is told how many of them were not sent when its time is over" {
+    provide { std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles } {
+        provide { PtShow } {
+            provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(Config { ports: Ports { control: .Some(0) } }) } {
+                let _ = freemix.server.SessionServer.mark_ready()?
+                let ports = SessionIo.open()?
+                defer SessionIo.close()
+                let console = std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.control ?? 0), .None)?
+                defer std.sys.Net.close_quiet(move console)
+                fs_greet(console)?
+                PtDisk.slow(true)
+                send_text(console, ask_functions("k1", ["PreviewInput Input=3", "Cut", "PreviewInput Input=4"].to_vec())?)?
+                // Somebody else's command stays with the disk, so the cut never gets its turn.
+                assert result_of(console, 2)?.is_none() && PtDisk.waits() == 1
+                PtDisk.other("elsewhere", .SetFadeToBlack { active: true, duration_frames: 1 })
+                assert PtDisk.land(1) == 1 && result_of(console, 3)?.is_none() && result_of(console, 1 + KEY_ANSWER_MS)?.is_none()
+                let before = pt_show()?
+                let told = result_of(console, 2 + KEY_ANSWER_MS)?
+                assert told is .Some(.Rejected { id: "k1", code: "rejected", message, .. }) && message.starts_with("Cut: journal_busy") && message.ends_with("functions of this key that were not sent: 2")
+                assert PtDisk.land(9) == 0 && result_of(console, 3 + KEY_ANSWER_MS)?.is_none() && PtDisk.waits() == 0 && pt_show()? == before
             }
         }
     }

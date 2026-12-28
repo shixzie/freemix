@@ -4,6 +4,7 @@ namespace freemix.studio_admin
 // the shared Studio reducer from the daemon's records and sends one command at
 // a time. It never repeats a command whose outcome is unknown.
 
+/// The daemon answers a console key sooner than this: `freemix.session_io.KEY_ANSWER_MS`.
 priv const ANSWER_MS: u64 = 5_000
 // A granted clip can be several GiB. Keep answering heartbeats while the
 // worker copies it. Losing contact still trips the ordinary silence timer.

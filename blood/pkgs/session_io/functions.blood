@@ -5,6 +5,10 @@ namespace freemix.session_io
 
 /// Longest answer about one function, before the name of it.
 priv const FUNCTION_WHY_BYTES: u64 = 240
+/// A console has its answer to a key within this time. It must stay below the 5 s after which Studio
+/// (`ANSWER_MS` of `freemix.studio_admin`) and `freemix-cli keymap press` (`KEYMAP_PRESS_MS`) stop waiting: Studio then
+/// ends its whole session. The vMix and OSC clients have the longer `PARK_MS`.
+pub const KEY_ANSWER_MS: u64 = 4_000
 
 /// A press of a key. Its functions go one after the other, each on what the one before it left, and the session has one
 /// answer to all of them. On a slow disk the press waits here like a vMix client (park.blood), while its session is read
@@ -14,7 +18,7 @@ priv struct KeyPress {
     id: str
     caller: freemix.ingress.CallerContext
     functions: Vec<str>
-    /// The bound of `PARK_MS` is for the whole press.
+    /// The bound of `KEY_ANSWER_MS` is for the whole press.
     since: u64
     /// So many of the functions have begun.
     begun: u64 = 0
@@ -75,7 +79,7 @@ fn KeyPress.go_on(mut press: KeyPress, mut desk: VmixDesk, mut sequence: u64, no
     needs { freemix.server.SessionServer, freemix.api.VmixHost } {
     while press.begun < press.functions.len() {
         let text = press.functions[press.begun].clone()
-        if now.saturating_sub(press.since) >= PARK_MS {
+        if now.saturating_sub(press.since) >= KEY_ANSWER_MS {
             press.leave_rest(text)
             break
         }
@@ -106,8 +110,13 @@ fn KeyPress.turn(mut press: KeyPress, mut desk: VmixDesk, mut sequence: u64, now
     let (begins, role) = (parked.row.is_none(), parked.second)
     let told = parked.turn(.None, mut desk, mut sequence, now)
     if told is .Some(outcome) {
-        let text = press.functions[press.begun - 1].clone()
-        press.ended(text, outcome)
+        if parked.row.is_none() && now.saturating_sub(press.since) >= KEY_ANSWER_MS {
+            // It never got its turn, so it counts with those that were not sent.
+            press.begun -= 1
+        } else {
+            let text = press.functions[press.begun - 1].clone()
+            press.ended(text, outcome)
+        }
         leave_function(mut desk, move parked)
         press.go_on(mut desk, mut sequence, now)
         return press.sent()
@@ -133,11 +142,11 @@ fn KeyPress.fail_with(mut press: KeyPress, code: str, why: str) {
 /// The time is over: `next` and those after it are not begun, and the answer says so.
 fn KeyPress.leave_rest(mut press: KeyPress, next: str) {
     let left = press.functions.len() - press.begun
-    let said: (str, str) = match press.failed {
-        .Some(first) => (first.0.clone(), "${first.1}; functions after it that were not sent: ${left}"),
+    let first: (str, str) = match press.failed {
+        .Some(before) => (before.0.clone(), before.1.clone()),
         .None => ("rejected", function_why(function_name(next), busy_text())),
     }
-    press.failed = .Some(said)
+    press.failed = .Some((first.0.clone(), "${first.1}; functions of this key that were not sent: ${left}"))
 }
 
 fn KeyPress.answer(press: KeyPress, now: u64) needs { freemix.server.SessionServer, freemix.api.VmixHost } {
@@ -183,7 +192,7 @@ priv fn key_function(caller: freemix.ingress.CallerContext, text: str, mut desk:
     }
     let .Ok(snapshot) = (try freemix.ingress.Authority.snapshot()) else { return .Err(("unavailable", function_why(name, "the show cannot be read"))) }
     let state = desk_state(mut desk, caller, snapshot)
-    .Ok(start_function(caller, .None, ShowSeen { snapshot: move snapshot, state: move state }, call, text.len(), mut desk, mut sequence, now, since))
+    .Ok(start_function(caller, .None, ShowSeen { snapshot: move snapshot, state: move state }, call, text.len(), mut desk, mut sequence, now, .Some(since)))
 }
 
 /// `why` can repeat a value of the key, so it is cut, at a whole character.

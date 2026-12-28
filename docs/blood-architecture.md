@@ -285,8 +285,9 @@ append reached the disk, or no answer came within 10 seconds, it answers that th
 is unknown. A vMix function that was sent goes on to its end also when its client has
 gone. At most 64 commands wait, and vMix and OSC senders can take 48 of these places. The
 vMix functions of one press of a console key go one after the other and get one answer,
-within the same 10 seconds; the next such press of that session waits behind it. When the
-daemon stops, waiting vMix clients are told what is known by then; what they had sent is
+within 4 seconds, because Studio and `freemix-cli keymap press` wait 5 seconds. The next
+such press of that session waits behind it. Other commands of the session do not: Studio
+and the command line send one thing at a time. When the daemon stops, waiting vMix clients are told what is known by then; what they had sent is
 still saved. A checkpoint rewrites `project.json` and shortens the journal, by default
 after 30 changes or 10 seconds.
 

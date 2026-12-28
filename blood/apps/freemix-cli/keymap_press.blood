@@ -4,6 +4,7 @@ namespace freemix_cli_main
 // a running daemon exactly as Studio does, through the same session, without a
 // window. Keys go in as fast as they come; the session keeps their order.
 
+/// For the sign-in, and then for each key. The daemon answers a key sooner: `freemix.session_io.KEY_ANSWER_MS`.
 priv const KEYMAP_PRESS_MS: u64 = 5_000
 
 @derive(Eq, Show)
@@ -111,6 +112,7 @@ priv fn keymap_send(mut s: freemix.studio_admin.OutputSession, target: freemix.s
                 let _ = s.act(.Keymap(freemix.studio_admin.KeymapAsk { action, selected: call.selected, pointed: call.pointed }), now)
             }
             given = true
+            end = now + KEYMAP_PRESS_MS * asked.len()
         } else if given && !view.busy {
             let refused = s.change_progress().refused
             let level = s.keymap_show(call.selected, call.pointed, now)

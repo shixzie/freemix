@@ -86,7 +86,8 @@ test "keymap: a function that never gets its turn is refused as a whole when its
                 let before = freemix.ingress.Authority.snapshot()?.revision
                 send_text(operator, ask_functions("k1", ["Cut"].to_vec())?)?
                 assert result_of(operator, 2)?.is_none()
-                assert result_of(operator, 2 + PARK_MS)? is .Some(.Rejected { code: "rejected", message, .. }) && message.contains("journal_busy")
+                assert result_of(operator, 1 + KEY_ANSWER_MS)?.is_none()
+                assert result_of(operator, 2 + KEY_ANSWER_MS)? is .Some(.Rejected { code: "rejected", message, .. }) && message.starts_with("Cut: journal_busy") && message.ends_with("not sent: 1")
                 assert freemix.ingress.Authority.snapshot()?.revision == before
             }
         }

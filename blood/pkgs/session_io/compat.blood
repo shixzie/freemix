@@ -82,7 +82,7 @@ priv fn vmix_input(
             peer.closing = close
             queue(mut peer, payload, now)
         }
-        .Dispatch(call) => match start_function(caller, also, ShowSeen { snapshot: move snapshot, state: move state }, call, line.len(), mut desk, mut sequence, now, now) {
+        .Dispatch(call) => match start_function(caller, also, ShowSeen { snapshot: move snapshot, state: move state }, call, line.len(), mut desk, mut sequence, now) {
             .Done(outcome) => answer_function(mut peer, outcome, now),
             .Parked(function) => {
                 peer.parked = .Some(function)
@@ -198,7 +198,7 @@ priv fn http_reply(kind: Kind, config: Config, head: str, mut desk: VmixDesk, mu
     let decision = freemix.api.route_vmix_http_head(head)
     let state = desk.state(caller, .None, snapshot, decision is .XmlState)
     if decision is .Execute(call) {
-        return .Started(start_function(caller, .None, ShowSeen { snapshot: move snapshot, state: move state }, call, head.len(), mut desk, mut sequence, now, now))
+        return .Started(start_function(caller, .None, ShowSeen { snapshot: move snapshot, state: move state }, call, head.len(), mut desk, mut sequence, now))
     }
     .Reply(freemix.api.render_vmix_http_decision(decision, state, .None))
 }

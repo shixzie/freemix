@@ -9,3 +9,7 @@ test "keymap: press tells what went wrong, not what was said last, and never tha
     assert keymap_untold(true, false, "") == "the show did not answer in time" && keymap_untold(false, false, "gone") == "gone"
     assert keymap_untold(true, true, "").ends_with("may still be carried out, look before you press again")
 }
+
+test "keymap: press waits longer for a key than the daemon takes for its answer" {
+    assert freemix.session_io.KEY_ANSWER_MS + 500 <= KEYMAP_PRESS_MS
+}

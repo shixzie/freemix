@@ -24,3 +24,7 @@ test "keymap: a key whose outcome nobody knows is said to be unconfirmed" {
         assert s.change_progress().refused == 1
     }
 }
+
+test "keymap: the daemon answers a key before Studio gives its session up" {
+    assert freemix.session_io.KEY_ANSWER_MS + 500 <= ANSWER_MS
+}
