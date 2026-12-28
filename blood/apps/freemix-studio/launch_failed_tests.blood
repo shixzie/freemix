@@ -36,14 +36,14 @@ test "launch failed: a daemon that cannot be ended is told too, although the out
     let run = sst_run(SstScript { ready: false, tough: 1_000 })
     assert run.outcome == .Stranded
     assert lft_alert(run) == "the last freemixd has not ended, so no other was started."
-    for (script, words) in [(RjsScript { finds: [.Open], deaf: true, close_at: 1_000_000 }, "the show was left running."),
-        (RjsScript { finds: [.Open], deaf: true, close_at: 1_000_000, dies_after: 12, frees_after: 1_000_000 }, "so no other was started.")] {
+    for (script, words, told) in [(RjsScript { finds: [.Open], deaf: true, close_at: 1_000_000 }, "the show was left running.", "left running"),
+        (RjsScript { finds: [.Open], deaf: true, close_at: 1_000_000, dies_after: 12, frees_after: 1_000_000 }, "so no other was started.", "still held")] {
         let (end, seen, reports) = rjs_run(script)
         assert end is .Ran(.Stranded) && reports.len() == 1 && seen.starts == 0
         let stage = LaunchStage.Waiting
         assert !stage_over(mut stage)
         let .Some(why) = stage_first(mut stage, reports[0]) else { return assert false }
-        assert launch_failed_text(why).ends_with(words) && !(seen.said.is_empty())
+        assert launch_failed_text(why).ends_with(words) && (seen.said.any { line => line.contains(told) })
     }
 }
 
