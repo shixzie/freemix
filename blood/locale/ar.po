@@ -3121,6 +3121,10 @@ msgctxt "cli.870f64887045"
 msgid "A key that the file has already stays as it is, unless --replace. Controllers and the number pad are left out."
 msgstr "يبقى المفتاح الموجود في الملف كما هو إلا مع --replace. لا تُؤخذ وحدات التحكم ولوحة الأرقام."
 
+msgctxt "cli.48339ccee0ce"
+msgid "press sends one key after the other. A key that waits over 1.5 s behind a slow one is not sent, and press says so."
+msgstr "يرسل press المفاتيح واحدًا بعد الآخر. المفتاح الذي ينتظر أكثر من 1.5 ثانية خلف مفتاح بطيء لا يُرسل، ويخبرك press بذلك."
+
 msgctxt "cli.0011f2ca5bff"
 msgid "Keys, clicks and wheel of one console. Studio reads keymap.json beside its preferences and follows a change."
 msgstr "مفاتيح ونقرات وعجلة لوحة تحكم واحدة. يقرأ Studio الملف keymap.json بجانب تفضيلاته ويتابع أي تغيير."
@@ -4308,6 +4312,18 @@ msgstr "لا يجوز لدورك تغيير الصوت."
 msgctxt "web.1b2f550d8464"
 msgid "Press again to confirm:"
 msgstr "اضغط مرة أخرى للتأكيد:"
+
+msgctxt "web.30ad7660eceb"
+msgid "Waiting for the project disk:"
+msgstr "بانتظار قرص المشروع:"
+
+msgctxt "web.5eb62dadd7d7"
+msgid "Preview changed while this press waited for the project disk. Nothing was put on air. Look and press again."
+msgstr "تغيرت المعاينة بينما كانت هذه الضغطة تنتظر قرص المشروع. لم يُبث شيء على الهواء. انظر ثم اضغط مرة أخرى."
+
+msgctxt "web.69a464e87df4"
+msgid "An earlier press still waits for the project disk. This one was not sent."
+msgstr "ما زالت ضغطة سابقة تنتظر قرص المشروع. لم تُرسل هذه الضغطة."
 
 msgctxt "web.39a75cc4d7e2"
 msgid "No answer. Look at the show before you repeat it."

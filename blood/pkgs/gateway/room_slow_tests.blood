@@ -1,0 +1,181 @@
+namespace freemix.gateway
+
+// Presses in the control room on a disk that finishes a command only when the test says so.
+
+priv struct RmDiskState {
+    slow: bool = false
+    held: Vec<(freemix.ingress.CallerContext, freemix.protocol.CommandMessage)> = []
+    results: Vec<(str, Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>)> = []
+    /// Put into the queue, and out of it.
+    taken: u64 = 0
+    ended: u64 = 0
+    /// Pages that asked for an answer for the last time.
+    given_up: u64 = 0
+}
+
+priv service RmDisk {
+    fn slow(on: bool)
+    /// The disk finishes all that waits.
+    fn land()
+    fn held() -> u64
+    fn given_up() -> u64
+}
+
+priv fn rm_disk() -> std.sync.Mutex<RmDiskState> { std.sync.Mutex.new(RmDiskState {}) }
+
+/// The show behind a disk that answers when the test says so. Nobody may hold the show for it.
+priv layer RmSlow: freemix.ingress.Authority, RmDisk needs { freemix.ingress.Authority } {
+    let state: std.sync.Mutex<RmDiskState> = rm_disk()
+    fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult
+        fails { freemix.ingress.AuthorityError } {
+        state.with { mut s =>
+            if !s.slow { return freemix.ingress.Authority.submit(caller, cmd)? }
+            s.taken += 1
+            s.held.push((caller, cmd.clone()))
+            fail freemix.ingress.AuthorityError.Pending
+        }
+    }
+    fn linger(_caller: freemix.ingress.CallerContext, _cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult
+        fails { freemix.ingress.AuthorityError } {
+        assert false
+        fail freemix.ingress.AuthorityError.Pending
+    }
+    fn outcome(_caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, last: bool) -> freemix.protocol.CommandResult
+        fails { freemix.ingress.AuthorityError } {
+        state.with { mut s =>
+            for (key, result) in s.results { if key == cmd.idempotency_key { return result.clone()? } }
+            if !last { fail freemix.ingress.AuthorityError.Pending }
+            s.given_up += 1
+            fail freemix.ingress.AuthorityError.OutcomeUnknown { detail: freemix.ingress.PENDING_WORDS }
+        }
+    }
+    fn waiting() -> Option<freemix.ingress.ShowMark> {
+        state.with { s => if s.ended == s.taken { .None } else { .Some(freemix.ingress.ShowMark { commands: s.taken, appends: 0 }) } }
+    }
+    fn settled(mark: freemix.ingress.ShowMark, _hold: bool) -> bool { state.with { s => s.ended >= mark.commands } }
+    fn slow(on: bool) { state.with { mut s => s.slow = on } }
+    fn land() {
+        state.with { mut s =>
+            for (caller, cmd) in s.held { s.results.push((cmd.idempotency_key.clone(), try freemix.ingress.Authority.submit(caller, cmd))) }
+            s.held = []
+            s.ended = s.taken
+        }
+    }
+    fn held() -> u64 { state.with { s => s.held.len() } }
+    fn given_up() -> u64 { state.with { s => s.given_up } }
+    fn handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest) -> freemix.ingress.HandshakeReply
+        fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.handshake(caller, req)? }
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.snapshot()? }
+    fn events_page(after_revision: u64, max_batches: u64) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
+        freemix.ingress.Authority.events_page(after_revision, max_batches)?
+    }
+}
+
+test "web room: a press on a slow disk is asked for until it has its one answer, and holds nobody up" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.web_access.WebAccess.Off,
+        freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { RmSlow } { provide { freemix.api.ControlApiLive } { provide { freemix.api.ControlApi.Http.App } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "boss"), COOKIE)
+            let key = rm_key(page_text(server, "/room", jar))
+            let from = MixerProbe.revision()
+            RmDisk.slow(true)
+            for held in [0u64, 1, 1] {
+                let (status, reply) = rm_do(server, jar, key, 1, "op=mute&target=strip-2&on=1&held=${held}")
+                assert status == 200 && reply.wait && !reply.ok && reply.why.is_empty()
+            }
+            // Asked three times, sent once. Somebody else's press goes on beside it.
+            let other = extract(authenticate(server, "mixer"), COOKIE)
+            let pass = rm_key(page_text(server, "/room", other))
+            let (_, muted) = rm_do(server, other, pass, 2, "op=mute&target=master&on=1")
+            assert muted.wait && RmDisk.held() == 2 && MixerProbe.revision() == from
+            RmDisk.land()
+            let (_, first) = rm_do(server, jar, key, 1, "op=mute&target=strip-2&on=1&held=1")
+            let (_, quiet) = rm_do(server, other, pass, 2, "op=mute&target=master&on=1&held=1")
+            assert first.ok && !first.wait && first.revision == from + 1 && first.state is .Some(_) && quiet.ok && quiet.revision == from + 2
+            // It failed on the disk, and that is said.
+            let (_, odd) = rm_do(server, jar, key, 3, "op=mute&target=strip-99&on=1")
+            RmDisk.land()
+            let (_, refused) = rm_do(server, jar, key, 3, "op=mute&target=strip-99&on=1&held=1")
+            assert odd.wait && !refused.ok && !refused.wait && !refused.why.is_empty() && MixerProbe.revision() == from + 2
+            // No answer in time: the page is told once that nobody knows.
+            let (_, late) = rm_do(server, jar, key, 4, "op=mute&target=master&on=0")
+            std.sys.Clock.sleep(std.time.millis(ROOM_WAIT_MS.to_i64()))
+            for _ in 0..2 {
+                let (_, told) = rm_do(server, jar, key, 4, "op=mute&target=master&on=0&held=1")
+                assert late.wait && !told.ok && !told.wait && told.why.starts_with("The show did not confirm this. Look before you repeat it.|")
+            }
+            assert RmDisk.given_up() == 1 && RmDisk.held() == 1 && MixerProbe.revision() == from + 2
+        } } }
+        } } }
+    }
+}
+
+test "web room: presses of one page go out in the order they were made, and the next one is refused while one waits" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.web_access.WebAccess.Off,
+        freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { RmSlow } { provide { freemix.api.ControlApiLive } { provide { freemix.api.ControlApi.Http.App } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "boss"), COOKIE)
+            let key = rm_key(page_text(server, "/room", jar))
+            let other = extract(authenticate(server, "mixer"), COOKIE)
+            let pass = rm_key(page_text(server, "/room", other))
+            let .Some(before) = rm_state(server, jar) else { assert false; return }
+            let tile = before.view.inputs[3].id
+            assert before.view.preview != tile && before.view.program != before.view.preview
+            RmDisk.slow(true)
+            assert rm_do(server, other, pass, 1, "op=mute&target=strip-2&on=1").1.wait
+            // The cut is worked out from the show, so it has to see that one first.
+            let (_, cut) = rm_do(server, jar, key, 2, "op=cut")
+            assert cut.wait && RmDisk.held() == 1
+            let later = ["op=preview&input=${tile}", "op=gain&target=master&at=500", "op=mute&target=master&on=1", "op=cut"]
+            for i in 0..later.len() {
+                let (status, reply) = rm_do(server, jar, key, 10 + i, later[i])
+                assert status == 409 && !reply.ok && !reply.wait && reply.why == room_behind().why && RmDisk.held() == 1
+            }
+            RmDisk.land()
+            // Now it goes out, and is still the only one until it has its answer.
+            assert rm_do(server, jar, key, 2, "op=cut&held=1").1.wait && RmDisk.held() == 1
+            assert rm_do(server, jar, key, 20, "op=mute&target=master&on=1").0 == 409 && RmDisk.held() == 1
+            RmDisk.land()
+            let (_, done) = rm_do(server, jar, key, 2, "op=cut&held=1")
+            assert done.ok && done.state is .Some(after) && after.view.program == before.view.preview
+            for i in 0..3 {
+                assert rm_do(server, jar, key, 30 + i, later[i]).1.wait
+                RmDisk.land()
+                assert rm_do(server, jar, key, 30 + i, "${later[i]}&held=1").1.ok
+            }
+            let sent = MixerProbe.sent()
+            assert sent.len() == 5 && sent[1].payload is .Cut && sent[2].payload is .SelectPreview { input } && input.value == tile
+            assert sent[3].payload is .Mixer { operation: .Master { change: .Gain { .. } } } && sent[4].payload is .Mixer { operation: .Master { change: .Mute { .. } } }
+            // The page has gone away with a cut that was not sent. It does not come out later, behind the next press.
+            assert rm_do(server, other, pass, 40, "op=mute&target=strip-2&on=0").1.wait
+            assert rm_do(server, jar, key, 41, "op=cut").1.wait && RmDisk.held() == 1
+            std.sys.Clock.sleep(std.time.millis(ROOM_GONE_MS.to_i64()))
+            assert rm_do(server, jar, key, 42, "op=mute&target=master&on=0").1.wait && RmDisk.held() == 2
+            RmDisk.land()
+            let (_, lost) = rm_do(server, jar, key, 41, "op=cut&held=1")
+            assert !lost.ok && !lost.wait && !lost.why.is_empty() && RmDisk.held() == 0
+        } } }
+        } } }
+    }
+    assert freemix.catalog.catalog_script_texts(ROOM_SCRIPT).any { row => "${row.0}|${row.1}" == room_behind().why }
+}
+
+test "hostile: only so many presses wait at once, and pages that ask no more give their places back" {
+    let who = freemix.ingress.CallerContext { principal_id: 2, session_id: 2, role: .Operator }
+    let desk = RoomDesk {}
+    for n in 0..MAX_ROOM_WAITING {
+        assert !room_full(mut desk, 1_000)
+        room_keep(mut desk, RoomPressed { session: "s${n}", id: "p${n}", caller: who, since_ms: 1_000, seen_ms: 1_000 })
+    }
+    assert room_full(mut desk, 1_000) && room_waits(desk, "s0", 1_000) && !room_waits(desk, "else", 1_000)
+    // Asked again, a press keeps its one place.
+    room_keep(mut desk, RoomPressed { session: "s0", id: "p0", caller: who, since_ms: 1_000, seen_ms: 1_000 + ROOM_GONE_MS })
+    assert desk.presses.len() == MAX_ROOM_WAITING && !room_full(mut desk, 1_000 + ROOM_GONE_MS)
+    assert desk.presses.len() == 1 && room_waits(desk, "s0", 1_000 + ROOM_GONE_MS) && !room_waits(desk, "s1", 1_000 + ROOM_GONE_MS)
+}

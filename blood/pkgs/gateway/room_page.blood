@@ -246,7 +246,7 @@ priv fn room_page(ctx: Context, state: RoomState, ticket: str) -> http.Response 
     shell(ctx, out)
 }
 
-priv const ROOM_STYLE: str = "#room section{margin:.85rem 0}#room h2,#room h3{margin-top:0}#sheet{position:relative;max-width:64rem;margin:auto;background:#05070b}#picture{display:block;width:100%;height:auto}#tiles{position:absolute;inset:0;display:grid;grid-template-columns:repeat(4,1fr);grid-auto-rows:1fr}#tiles .big{grid-column:span 2;grid-row:span 2;margin:0;display:flex;align-items:flex-end;border:.2rem solid #6cffc6}#tiles .big.program{border-color:#ff5c6c;background:none}#tiles .big.preview{background:none}#tiles .big span,.tile span{background:#05070be0;color:#f2f6ff;padding:.1rem .4rem;font-size:.85rem;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#tiles .tile{position:relative;min-height:0;min-width:0;padding:0;border-radius:0;border:.2rem solid #51617a;background:none;display:flex;align-items:flex-end;justify-content:space-between}#room .tile.program{border-color:#ff5c6c}#room .tile.preview{border-color:#6cffc6}#tiles .tile:hover{background:#85dfff30}#tiles .tile:focus-visible,#room .tile:focus-visible{outline:.25rem solid #ffdf7e;outline-offset:-.25rem}.state{font-style:normal;font-size:.75rem;font-weight:700;background:#05070be0;color:#fff;padding:0 .3rem}.state:empty{display:none}#room[data-link=lost] #picture,#room[data-picture=old] #picture{visibility:hidden}#room[data-link=lost] #tiles{background:repeating-linear-gradient(45deg,#2a2a2a 0 1.2rem,#454545 1.2rem 2.4rem)}#room .main{min-width:7rem;min-height:3.6rem;font-size:1.2rem}#room .armed{background:#ffdf7e;color:#111}#running{width:100%;height:.6rem}.reason:empty,#say:empty,#picture-note:empty{display:none}.reason{color:#ffdf7e}#say{border-inline-start:.35rem solid #ffdf7e;padding:.4rem .8rem}.line{display:flex;flex-wrap:wrap;align-items:center;gap:.6rem;padding:.4rem 0;border-top:1px solid #354760}.line b{min-width:7rem}.line select{max-width:14rem}#strips{display:grid;gap:.6rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr))}.strip{border:1px solid #354760;border-radius:.6rem;padding:.6rem;min-width:0}.strip meter,.strip input{width:100%}.strip input{min-height:2.8rem;padding:0}.on{outline:.2rem solid #ffdf7e}#list li.live,#cues li.live{font-weight:700;color:#ffabb5}#cues li.next{font-weight:700;color:#6cffc6}#stats ul{columns:18rem;font-variant-numeric:tabular-nums}#room .hot{color:#ffabb5}@media(max-width:30rem){#tiles .big span,.tile span{font-size:.65rem}.state{display:none}}@media(forced-colors:active){#tiles .tile,#tiles .big{forced-color-adjust:none}}"
+priv const ROOM_STYLE: str = "#room section{margin:.85rem 0}#room h2,#room h3{margin-top:0}#sheet{position:relative;max-width:64rem;margin:auto;background:#05070b}#picture{display:block;width:100%;height:auto}#tiles{position:absolute;inset:0;display:grid;grid-template-columns:repeat(4,1fr);grid-auto-rows:1fr}#tiles .big{grid-column:span 2;grid-row:span 2;margin:0;display:flex;align-items:flex-end;border:.2rem solid #6cffc6}#tiles .big.program{border-color:#ff5c6c;background:none}#tiles .big.preview{background:none}#tiles .big span,.tile span{background:#05070be0;color:#f2f6ff;padding:.1rem .4rem;font-size:.85rem;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#tiles .tile{position:relative;min-height:0;min-width:0;padding:0;border-radius:0;border:.2rem solid #51617a;background:none;display:flex;align-items:flex-end;justify-content:space-between}#room .tile.program{border-color:#ff5c6c}#room .tile.preview{border-color:#6cffc6}#tiles .tile:hover{background:#85dfff30}#tiles .tile:focus-visible,#room .tile:focus-visible{outline:.25rem solid #ffdf7e;outline-offset:-.25rem}.state{font-style:normal;font-size:.75rem;font-weight:700;background:#05070be0;color:#fff;padding:0 .3rem}.state:empty{display:none}#room[data-link=lost] #picture,#room[data-picture=old] #picture{visibility:hidden}#room[data-link=lost] #tiles{background:repeating-linear-gradient(45deg,#2a2a2a 0 1.2rem,#454545 1.2rem 2.4rem)}#room .main{min-width:7rem;min-height:3.6rem;font-size:1.2rem}#room .armed{background:#ffdf7e;color:#111}#room .waits{outline:.2rem dashed #ffdf7e}#running{width:100%;height:.6rem}.reason:empty,#say:empty,#picture-note:empty{display:none}.reason{color:#ffdf7e}#say{border-inline-start:.35rem solid #ffdf7e;padding:.4rem .8rem}.line{display:flex;flex-wrap:wrap;align-items:center;gap:.6rem;padding:.4rem 0;border-top:1px solid #354760}.line b{min-width:7rem}.line select{max-width:14rem}#strips{display:grid;gap:.6rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr))}.strip{border:1px solid #354760;border-radius:.6rem;padding:.6rem;min-width:0}.strip meter,.strip input{width:100%}.strip input{min-height:2.8rem;padding:0}.on{outline:.2rem solid #ffdf7e}#list li.live,#cues li.live{font-weight:700;color:#ffabb5}#cues li.next{font-weight:700;color:#6cffc6}#stats ul{columns:18rem;font-variant-numeric:tabular-nums}#room .hot{color:#ffabb5}@media(max-width:30rem){#tiles .big span,.tile span{font-size:.65rem}.state{display:none}}@media(forced-colors:active){#tiles .tile,#tiles .big{forced-color-adjust:none}}"
 
 /// Fixed text: the policy names it by its hash.
 priv const ROOM_SCRIPT: str = r##"(()=>{'use strict';
@@ -361,7 +361,8 @@ t('Your role may not move cameras.','Tu rol no puede mover las c\u00e1maras.'),
 t('The camera desk refused this.','El control de c\u00e1maras lo rechaz\u00f3.'),
 t('Too many presses at once. Wait a second.','Demasiadas pulsaciones a la vez. Espera un segundo.'),
 t('Check the duration and the choices of this control.','Comprueba la duraci\u00f3n y las opciones de este control.')];
-let root=$('room'),state=null,at=0,heard=0,armed=null,arming=0,building=false,gone=false,seen=0,shown=0;
+let root=$('room'),state=null,at=0,heard=0,armed=null,arming=0,building=false,gone=false,seen=0,shown=0,slow=null;
+const notSent=()=>t('An earlier press still waits for the project disk. This one was not sent.','Una pulsaci\u00f3n anterior a\u00fan espera al disco del proyecto. Esta no se envi\u00f3.');
 const rides=new Map(),aux=()=>$('aux')?$('aux').value:'0';
 const all=q=>root.querySelectorAll(q),wait=ms=>new Promise(r=>setTimeout(r,ms)),text=(n,s)=>{if(n&&n.textContent!==s)n.textContent=s;};
 const say=s=>text($('say'),s);
@@ -529,24 +530,39 @@ async function watch(){
 }
 
 function disarm(){clearTimeout(arming);if(armed)armed.classList.remove('armed');armed=null;}
-// The same id again acts once, so a press without an answer is sent twice.
-async function send(form){
-  const once=[...crypto.getRandomValues(new Uint8Array(16))].map(b=>b.toString(16).padStart(2,'0')).join('');
-  for(let i=0;i<2;i++){
-    try{
-      const r=await get('/room/do',{method:'POST',body:new URLSearchParams({aux:aux(),...form,once,csrf:root.dataset.key})});
-      if(r.status===401||r.status===403){await rebuild();return null;}
-      const a=await r.json();
-      if(a.state)draw(a.state);
-      return a;
-    }catch(e){}
+// One press at a time waits for a slow disk, and the page says which. The next one is not sent, so none can pass another.
+function behind(){slow.missed=true;tell();}
+function tell(){say(t('Waiting for the project disk:','Esperando al disco del proyecto:')+' '+slow.name+(slow.missed?'. '+notSent():''));}
+// The same id again acts once, so a press without an answer is sent twice, and one that waits for the disk until it has its answer.
+async function send(form,name,b){
+  const once=[...crypto.getRandomValues(new Uint8Array(16))].map(b=>b.toString(16).padStart(2,'0')).join(''),from=Date.now();
+  let own=null;
+  try{
+    for(let i=0;i<2;){
+      try{
+        const r=await get('/room/do',{method:'POST',body:new URLSearchParams({aux:aux(),...form,once,held:own?1:0,csrf:root.dataset.key})});
+        if(r.status===401||r.status===403){await rebuild();return null;}
+        const a=await r.json();
+        if(r.status===409&&slow)slow.missed=true;
+        if(a.wait){
+          if(!own){own={name,missed:false};slow=own;b.classList.add('waits');b.setAttribute('aria-busy','true');}
+          if(Date.now()-from>12000)return null;
+          tell();await wait(200);continue;
+        }
+        if(a.state)draw(a.state);
+        return a;
+      }catch(e){i++;}
+    }
+    return null;
+  }finally{
+    if(own){if(slow===own)slow=null;b.classList.remove('waits');b.removeAttribute('aria-busy');say(own.missed?notSent():'');}
   }
-  return null;
 }
 async function press(b){
   if(root.dataset.link!=='live'){say(t('No connection. Nothing was sent.','Sin conexi\u00f3n. No se envi\u00f3 nada.'));return;}
   const d=b.dataset;
   if(d.off){disarm();say(state.view.why[d.off]?words(state.view.why[d.off]):t('Your role may not change the sound.','Tu rol no puede cambiar el sonido.'));return;}
+  if(slow){disarm();behind();return;}
   if(d.twice&&armed!==b&&!(d.op==='solo'&&b.classList.contains('on'))){disarm();armed=b;b.classList.add('armed');arming=setTimeout(()=>{disarm();say('');},ASK);say(t('Press again to confirm:','Pulsa otra vez para confirmar:')+' '+b.textContent);return;}
   disarm();say('');
   const form={op:d.op};
@@ -557,21 +573,22 @@ async function press(b){
   if(d.kind)form.kind=$(d.kind).value;
   if(d.op==='recall'){const c=state.cameras.find(x=>x.input===Number(d.input));for(const k of ['run','generation','epoch'])form[k]=c[k];}
   if(d.target){form.target=d.target;form.on=b.classList.contains('on')?'0':'1';}
-  const a=await send(form);
+  const a=await send(form,b.textContent.trim(),b);
   if(!a)say(t('No answer. Look at the show before you repeat it.','Sin respuesta. Mira la producci\u00f3n antes de repetirlo.'));
   else if(!a.ok)say(words(a.why));
-  else{root.dataset.receipt=JSON.stringify({op:d.op,frame:a.frame,revision:a.revision});if(armed===null&&$('say').textContent)say('');}
+  else{root.dataset.receipt=JSON.stringify({op:d.op,frame:a.frame,revision:a.revision});if(armed===null&&$('say').textContent&&$('say').textContent!==notSent())say('');}
 }
 // Moves of one fader never queue: while one is on its way, only the newest waits.
 async function ride(f){
   const key=f.dataset.fader,busy=rides.has(key);
+  if(slow&&!busy){behind();draw(state,true);return;}
   rides.set(key,f.value);
   if(busy)return;
   let sent=null,a=null;
   while(rides.get(key)!==sent){
     sent=rides.get(key);
     const from=Date.now();
-    a=await send({op:'gain',target:key,at:sent});
+    a=await send({op:'gain',target:key,at:sent},f.getAttribute('aria-label')||'',f);
     if(!a||!a.ok)break;
     text(f.parentNode.querySelector('output'),a.db);f.setAttribute('aria-valuetext',a.db);
     await wait(Math.max(0,60-(Date.now()-from)));
