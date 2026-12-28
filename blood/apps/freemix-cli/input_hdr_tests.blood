@@ -8,7 +8,13 @@ test "input hdr: the list says it in the row and in a sentence, which has a Span
         for e in freemix.catalog.read_po(std.sys.Fs.read_text("${root}/locale/ar.po")?)?.entries {
             if !e.texts.is_empty() && !e.texts[0].is_empty() { arabic.push(e.id.clone()) }
         }
-        for phrase in cli_hdr_phrases() { assert arabic.contains(freemix.catalog.catalog_id("cli", phrase.0)) }
+        let phrases: u64 = 0
+        for phrase in cli_export_phrases() {
+            if !phrase.0.starts_with("Input {id} is HDR") { continue }
+            phrases += 1
+            assert arabic.contains(freemix.catalog.catalog_id("cli", phrase.0))
+        }
+        assert phrases == 4
         let seen: Vec<str> = []
         for (hdr, words) in [
             (freemix.protocol.InputHdr.Mapped, " hdr=hdr_mapped\n"), (.FilterMissing, " hdr=hdr_unmapped hdr_reason=filter_missing\n"),
