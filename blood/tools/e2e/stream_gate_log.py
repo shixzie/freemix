@@ -12,8 +12,9 @@ def check(name, ok, seen=""):
     if not ok: bad.append(name)
 
 
-# With sound: the daemon ends a network stream that has none.
-subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25", "-f", "lavfi", "-i", "sine=r=48000", "-t", "150", "-c:v", "mpeg2video", "-g", "5", "-pix_fmt", "yuv420p", "-c:a", "mp2", "-f", "mpegts", WORK + "/film.ts"], check=True)
+# With sound: the daemon ends a network stream that has none. At a constant rate, so that bytes sent by the clock bring
+# every picture in time.
+subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25", "-f", "lavfi", "-i", "sine=r=48000", "-t", "150", "-c:v", "mpeg2video", "-g", "5", "-pix_fmt", "yuv420p", "-b:v", "1M", "-maxrate", "1M", "-bufsize", "500k", "-c:a", "mp2", "-muxrate", "1600k", "-f", "mpegts", WORK + "/film.ts"], check=True)
 FILM = open(WORK + "/film.ts", "rb").read()
 RATE = len(FILM) / 150
 MANY = ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n" + "".join("#EXTINF:2,\nhttp://127.0.0.2:%d/a.ts\n" % (20000 + k) for k in range(ADDRESSES)) + "#EXT-X-ENDLIST\n").encode()
@@ -33,7 +34,7 @@ class Source(http.server.BaseHTTPRequestHandler):
         try:
             while at < len(FILM):
                 self.wfile.write(FILM[at:at + 1880]); at += 1880
-                if (wait := began + at / RATE - 1 - time.monotonic()) > 0: time.sleep(wait)
+                if (wait := began + at / RATE - 2 - time.monotonic()) > 0: time.sleep(wait)
         except OSError: pass
 
     def log_message(self, *_): pass
