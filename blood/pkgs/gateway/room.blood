@@ -562,6 +562,11 @@ priv fn room_other_bar() -> RoomReply {
         "Ahora hay otra palanca en curso ahí, y Programa muestra su mezcla. No cambió nada. Mira y pulsa de nuevo.")
 }
 
+priv fn room_no_bar() -> RoomReply {
+    let (en, es) = freemix.webui.room_reason("Start a T-bar on this mix first.")
+    room_no(en, es)
+}
+
 priv fn room_let_go() -> RoomReply {
     room_no("The slider let go: somebody else moved the T-bar. Take hold of it again to go on from there.",
         "El control se soltó: alguien más movió la palanca. Vuelve a tomarlo para seguir desde ahí.")
@@ -593,10 +598,7 @@ priv fn room_bar(op: str, form: str, role: freemix.protocol.Role, hands: Option<
         return .Some(.Err(room_no(en, es)))
     }
     let .Some(rows) = hands.clone() else { return .Some(.Err(room_busy())) }
-    let .Some(hand) = rows.find { row => row.mix == slot } else {
-        let (en, es) = freemix.webui.room_reason("Start a T-bar on this mix first.")
-        return .Some(.Err(room_no(en, es)))
-    }
+    let .Some(hand) = rows.find { row => row.mix == slot } else { return .Some(.Err(room_no_bar())) }
     if hand.began != began { return .Some(.Err(room_other_bar())) }
     // `again`: this very movement may be the one that moved it last.
     if op == "bar-move" && !again && hand.moved != moved { return .Some(.Err(room_let_go())) }
@@ -606,10 +608,10 @@ priv fn room_bar(op: str, form: str, role: freemix.protocol.Role, hands: Option<
 priv fn room_answered(said: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>, press: RoomPressed) -> RoomReply {
     match (try freemix.api.api_command_ack(said)) {
         .Ok(ack) => RoomReply { ok: true, frame: ack.scheduled_frame, revision: ack.revision, db: press.level.clone() },
-        .Err(.CommandRejected { code, .. }) if code == freemix.ingress.PREVIEW_CHANGED_CODE => {
-            // Only a T-bar that took the place of this one brings another picture.
-            if press.command is .Some(sent) && sent.payload is .Bank { operation: .SecondaryMixCommitTBar { .. } } { room_other_bar() } else { room_moved() }
-        }
+        .Err(.CommandRejected { code, .. }) if code == freemix.ingress.PREVIEW_CHANGED_CODE => room_moved(),
+        .Err(.CommandRejected { code, .. }) if code == freemix.ingress.TBAR_REPLACED_CODE => room_other_bar(),
+        .Err(.CommandRejected { code, .. }) if code == freemix.ingress.TBAR_MOVED_CODE => room_let_go(),
+        .Err(.CommandRejected { code, .. }) if code == "no_tbar" => room_no_bar(),
         .Err(error) => room_refused(error),
     }
 }
@@ -716,7 +718,11 @@ priv fn room_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemi
         // A position that was sent already is sent again as it is, and acts once.
         let again = op == "bar-move" && room.with({ desk => desk.moves.any { row => row.0 == session.key && row.1 == id } })
         match room_bar(op, form, caller.role, room_bars(session.token), again) {
-            .Some(.Ok(command)) => payload = .Some(command),
+            .Some(.Ok(command)) => {
+                payload = .Some(command)
+                // Others can be before it at the disk, so the show compares them once more when it carries this out.
+                own.caller.bar = .Some(freemix.ingress.BarAim { began: room_figure(form, "began") ?? 0, moved: if op == "bar-move" { room_figure(form, "moved") } else { .None } })
+            }
             .Some(.Err(no)) => reply = no,
             .None => return room_json(400, room_no("Reload this page.", "Vuelve a cargar esta página.")),
         }
