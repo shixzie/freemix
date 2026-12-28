@@ -1,5 +1,6 @@
 """OR-016. A daemon publishes the fixture. The judge supplies known clocks,
 metadata and samples over loopback and reads the files independently."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import socket
@@ -178,8 +179,18 @@ def main():
         with Station(port) as daemon, source.accept()[0] as peer:
             peer.settimeout(5)
             body = template(daemon.program)
-            send(peer, body, 1, 64)
-            assert daemon.do("replay", "capture-last", 1).returncode == 0
+            # An event of about a second after the last rejected pair. `capture-last` takes 5 s or more, and the marks are
+            # set while pictures arrive.
+            with ThreadPoolExecutor(1) as pool:
+                send(peer, body, 1, 25)
+                mark = pool.submit(daemon.do, "replay", "mark-in")
+                send(peer, body, 25, 45)
+                assert mark.result().returncode == 0
+                send(peer, body, 45, 55)
+                mark = pool.submit(daemon.do, "replay", "mark-out")
+                send(peer, body, 55, 64)
+                assert mark.result().returncode == 0
+            assert daemon.do("replay", "capture").returncode == 0
             send(peer, body, 64, LAST + 1)
             time.sleep(0.3)
             assert daemon.stop() == 0
