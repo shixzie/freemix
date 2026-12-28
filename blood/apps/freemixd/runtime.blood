@@ -48,7 +48,7 @@ pub service DaemonMaintenance {
         -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError }
     fn revision() -> u64
     /// Whether a command that waits for the disk may set one of these.
-    fn holds_faders(_faders: [freemix.automation.SurfaceFader]) -> bool { false }
+    fn holds_faders(_controls: [(bool, freemix.automation.SurfaceFader)]) -> bool { false }
     /// The commands since the last call that may have set faders. The next ones come with what the show has for `_watch`.
     fn lighting_landings(move _watch: Vec<freemix.automation.SurfaceFader>) -> Vec<LightingLanding> { [] }
     fn plan_files(files: [ImportFile], caller: freemix.ingress.CallerContext,
@@ -262,10 +262,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         caller: freemix.ingress.CallerContext,
         cmd: freemix.protocol.CommandMessage,
     ) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
-        note_arrival(state, caller, cmd)
-        let sent = try submit_peer(state, media, desk, caller, cmd)
-        forget_busy(caller, cmd, sent)
-        sent?
+        submit_counted(state, media, desk, caller, cmd)?
     }
     fn linger(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
         -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } { linger_peer(state, media, desk, caller, cmd)? }
@@ -279,14 +276,12 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn show_takes(count: u64) -> bool { peers_take(desk, count) }
     fn follow(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, after: str)
         -> Option<freemix.protocol.CommandResult> fails { freemix.ingress.AuthorityError } {
-        note_arrival(state, caller, cmd)
-        follow_peer(state, desk, caller, cmd, after)?
+        follow_counted(state, desk, caller, cmd, after)?
         .None
     }
     fn show_follow(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, after: str)
         fails { freemix.ingress.AuthorityError } {
-        note_arrival(state, caller, cmd)
-        follow_peer(state, desk, caller, cmd, after)?
+        follow_counted(state, desk, caller, cmd, after)?
     }
     fn arrive() -> u64 { LightingQueue.place() }
     fn show_arrive() -> u64 { LightingQueue.place() }
@@ -338,10 +333,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     }
     fn show_submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
         -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
-        note_arrival(state, caller, cmd)
-        let sent = try submit_peer(state, media, desk, caller, cmd)
-        forget_busy(caller, cmd, sent)
-        sent?
+        submit_counted(state, media, desk, caller, cmd)?
     }
     fn show_events(after_revision: u64, max_batches: u64) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
         freemix.control.control_events_page(state, after_revision, max_batches)
@@ -557,9 +549,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn web_desk(caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage, now_ms: u64) -> freemix.ingress.WebDeskAnswer {
         if message is .Command(command) {
             if !freemix.protocol.web_page_allows(message, caller.role) { return .Denied }
-            note_arrival(state, web_desk_caller(caller), command)
-            let sent = try submit_peer(state, media, desk, web_desk_caller(caller), command)
-            forget_busy(web_desk_caller(caller), command, sent)
+            let sent = try submit_counted(state, media, desk, web_desk_caller(caller), command)
             if sent is .Err(.Pending) { sent = try linger_peer(state, media, desk, web_desk_caller(caller), command) }
             return match sent {
                 .Ok(result) => .Result(result),
@@ -711,8 +701,8 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn revision() -> u64 {
         state.with { core => freemix.control.ControlCore.revision(core) }
     }
-    fn holds_faders(faders: [freemix.automation.SurfaceFader]) -> bool {
-        desk.with { d => d.waiting.any { call => may_set_faders(call.caller, call.command, faders) } }
+    fn holds_faders(controls: [(bool, freemix.automation.SurfaceFader)]) -> bool {
+        desk.with { d => d.waiting.any { call => may_set_faders(call.caller, call.command, controls) } }
     }
     fn lighting_landings(move watch: Vec<freemix.automation.SurfaceFader>) -> Vec<LightingLanding> {
         media.with { mut live =>

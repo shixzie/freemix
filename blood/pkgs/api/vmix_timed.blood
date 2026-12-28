@@ -14,8 +14,10 @@ priv const VMIX_MAX_TIMED: u64 = 32
 @derive(Eq, Show)
 pub enum VmixTask {
     /// Levels are vMix volumes in millionths of a percent. `last` is the gain
-    /// that the previous step set, by which another hand on the fader is seen.
-    Fade { input: Option<freemix.protocol.WireInputId>, bus: u8, from: i64, to: i64, last: Option<i32> }
+    /// that the previous step set, by which another hand on the fader is seen. Before the first step, which may have to
+    /// wait for the commands of others, that is the gain that the function `found`, or the `last` one of an older fade that
+    /// it has replaced.
+    Fade { input: Option<freemix.protocol.WireInputId>, bus: u8, from: i64, to: i64, found: i32, last: Option<i32> }
     /// Two layers of an input that take each other's place.
     Layers { input: freemix.protocol.WireInputId, scene: freemix.protocol.WireSceneId, gesture: u64, a: VmixMoving, b: VmixMoving, begun: bool }
     StopDelay { input: freemix.protocol.WireInputId }
@@ -66,6 +68,15 @@ priv fn vmix_timed_room(presets: VmixPresets) fails { ApiError } {
     if presets.timed.len() >= VMIX_MAX_TIMED { fail vmix_unavailable("too many timed functions are running") }
 }
 
+/// What tasks have ordered of a recorder or a live delay, and nobody has an answer to yet.
+priv fn vmix_go_on_orders(mut presets: VmixPresets) needs { VmixHost } {
+    let waiting = std.mem.take(mut presets.orders)
+    for item in move waiting {
+        let sent = move item
+        if sent.go_on(mut presets).is_none() { presets.orders.push(move sent) }
+    }
+}
+
 /// Goes on with what is due. A step that is refused ends its task: the client
 /// has its answer already, and the document shows how far it came. While other
 /// changes wait for the disk no step is made; the next one makes up for it.
@@ -73,13 +84,7 @@ pub fn vmix_tick(mut presets: VmixPresets, now_ms: u64) needs { VmixHost } {
     if !presets.tickets.is_empty() {
         presets.tickets.retain({ ticket => freemix.server.ShowHost.deck_result(ticket) == .Pending })
     }
-    if !presets.orders.is_empty() {
-        let waiting = std.mem.take(mut presets.orders)
-        for item in move waiting {
-            let sent = move item
-            if sent.go_on(mut presets).is_none() { presets.orders.push(move sent) }
-        }
-    }
+    if !presets.orders.is_empty() { vmix_go_on_orders(mut presets) }
     if !(presets.timed.any { row => now_ms >= row.next_ms }) { return }
     // Orders for the recorders can take longer, and do not touch the show.
     if freemix.ingress.Authority.waiting() is .Some(mark) &&
@@ -115,6 +120,9 @@ pub fn vmix_tick(mut presets: VmixPresets, now_ms: u64) needs { VmixHost } {
     }
 }
 
+/// Whether the gain that the fader has `now` is neither the one that the fade found nor the last one that a fade set.
+priv fn vmix_hand(now: i32, found: i32, last: Option<i32>) -> bool { now != found && last != .Some(now) }
+
 /// What is left of the task, if anything.
 priv fn vmix_step(mut job: VmixJob, mut presets: VmixPresets, row: VmixTimed) -> Option<VmixTimed> needs { VmixHost } fails { ApiError } {
     let gone = std.num.min(job.now_ms.saturating_sub(row.begun_ms), row.lasts_ms)
@@ -127,13 +135,14 @@ priv fn vmix_step(mut job: VmixJob, mut presets: VmixPresets, row: VmixTimed) ->
             next.next_ms = job.now_ms.saturating_add(row.lasts_ms)
             return .Some(move next)
         }
-        .Fade { input, bus, from, to, last } => {
+        .Fade { input, bus, from, to, found, last } => {
             // Whoever moves the fader meanwhile has it.
-            if last is .Some(ours) && vmix_fader(job, input, bus)? != ours { return .None }
+            let now = vmix_fader(job, input, bus)?
+            if vmix_hand(now, found, last) { return .None }
             let level = if done { to } else { vmix_part(from, to, gone, row.lasts_ms) }
             let gain_millidb = vmix_level_to_millidb(level.to_f64() / 1_000_000.0)
-            if last != .Some(gain_millidb) { vmix_set_fader(mut job, input, bus, gain_millidb)? }
-            next.task = .Fade { input, bus, from, to, last: .Some(gain_millidb) }
+            if last is .None || now != gain_millidb { vmix_set_fader(mut job, input, bus, gain_millidb)? }
+            next.task = .Fade { input, bus, from, to, found: gain_millidb, last: .Some(gain_millidb) }
             next.next_ms = job.now_ms + VMIX_FADE_STEP_MS
         }
         .Layers { input, scene, gesture, a, b, begun } => {
@@ -200,12 +209,18 @@ priv fn vmix_fade(mut job: VmixJob, mut presets: VmixPresets, bus: Option<u8>) n
     let to = vmix_number(parts[0], 0, 100)?
     let lasts = vmix_whole(parts[1], 0, 3_600_000)?
     let number = bus ?? 0
-    let from = vmix_level_of(vmix_fader(job, input, number)?)
-    // The newer fade of a fader goes on from where the older one is.
+    let found = vmix_fader(job, input, number)?
+    let from = vmix_level_of(found)
+    // The newer fade of a fader goes on from where the older one is. A step of that one may still wait for the disk, and is
+    // nobody's hand. Only if it was the very last one is nothing known of it here any more.
+    let last: Option<i32> = .None
+    for row in presets.timed {
+        if row.task is .Fade { input: other, bus: other_bus, last: ours, .. } && other == input && other_bus == number { last = ours }
+    }
     presets.timed.retain({ row => match row.task { .Fade { input: other, bus: other_bus, .. } => other != input || other_bus != number, _ => true } })
     vmix_timed_room(presets)?
     if lasts == 0 { return vmix_set_fader(mut job, input, number, vmix_level_to_millidb(to.to_f64() / 1_000_000.0))? }
-    vmix_begin(mut presets, job, .Fade { input, bus: number, from, to, last: .None }, lasts)
+    vmix_begin(mut presets, job, .Fade { input, bus: number, from, to, found, last }, lasts)
 }
 
 // ---- Layers ---------------------------------------------------------------------------
