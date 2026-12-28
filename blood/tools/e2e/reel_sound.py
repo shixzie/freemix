@@ -50,6 +50,8 @@ def heard(d, name, lengths, want, slow=()):
         part = x[(at + 2) * 1600:(at + n - 2) * 1600]
         levels = {c: rx.tone(part, hz) for c, hz in rx.CAMS.items()}
         if i in slow and cam:
+            # Two runs gave 0.16 to 0.19 for the whole clip. A pitch that is 1 % wrong gives nothing, and no piece shows it.
+            good &= levels[cam] > 0.1
             # The 20 ms that are farthest from the camera's level.
             levels[cam] = max((rx.tone(part[k:k + 960], rx.CAMS[cam]) for k in range(0, len(part) - 959, 960)), key=lambda v: abs(v - rx.TONE_PEAK))
         good &= all(abs(v - rx.TONE_PEAK) < 0.03 if c == cam else v < 0.01 for c, v in levels.items())
