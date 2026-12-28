@@ -57,11 +57,15 @@ pub struct ReplayInput {
     /// Interleaved 48 kHz sample frames, in the store's configured width.
     pub audio: Vec<f32>
     pub channels: u64 = 2
+    /// The sender's clock left the show's and stayed away. The desk refuses the picture and tells of the first.
+    pub clock_jumped: bool = false
 }
 
 @derive(Copy, Eq, Show)
 pub enum ReplayOffer {
     Queued
+    /// Left out on purpose, because the sender's clock is one picture ahead of the show's.
+    Slipped
     /// The disk is behind, so this frame was dropped and counted.
     QueueFull
     NotRunning

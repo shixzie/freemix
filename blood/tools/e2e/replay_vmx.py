@@ -33,7 +33,7 @@ def prepare(bin_dir, show):
         (show.parent / directory).mkdir()
 
 
-def read_template(stream):
+def read_template(stream, fps=FPS):
     for _ in range(100):
         header = stream.read(HEADER.size)
         assert len(header) == HEADER.size, "short OMT header"
@@ -45,17 +45,17 @@ def read_template(stream):
             continue
         assert size - extra > 32, "missing VMX picture"
         codec, w, h, num, den, _, flags, _ = struct.unpack_from("<4sIIIIfII", data)
-        assert (codec, w, h, num, den, flags) == (b"VMX1", 160, 96, FPS, 1, 18), "wrong VMX template"
+        assert (codec, w, h, num, den, flags) == (b"VMX1", 160, 96, fps, 1, 18), "wrong VMX template"
         return data[:size - extra]
     raise AssertionError("publisher sent no VMX picture")
 
 
-def template(port):
+def template(port, fps=FPS):
     """Take one compressed picture from this daemon's own publisher."""
     with socket.create_connection(("127.0.0.1", port), timeout=5) as peer, peer.makefile("rb") as stream:
         subscribe = b'<OMTSubscribe Video="true" />'
         peer.sendall(HEADER.pack(1, 1, 0, 0, len(subscribe)) + subscribe)
-        return read_template(stream)
+        return read_template(stream, fps)
 
 
 def packets(body, n):

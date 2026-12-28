@@ -166,6 +166,7 @@ ltc_daemon.sh	freemixd,freemix-cli	-	130	OR-015,SW-013	timecode	check	-
 replay_library.sh	freemixd,freemix-cli	mediamtx	260	OR-013	replay	check	quiet
 replay_roots.sh	freemixd,freemix-cli	-	120	OR-012,OR-013	replay	check	quiet
 replay_vmx.sh	freemixd,freemix-cli	-	900	IN-019,OR-016	replay	check	quiet
+replay_vmx_long.sh	freemixd,freemix-cli	-	900	OR-016	replay	check	quiet
 restart_daemon.sh	freemixd,freemix-cli	mediamtx	240	OR-001,OR-004,OR-007	daemon	check	-
 schedule_late.sh	freemixd,freemix-cli	-	300	OR-015	schedule	check	-
 stinger_paging.sh	freemixd,freemix-cli	-	50	SW-003	switcher	check	-

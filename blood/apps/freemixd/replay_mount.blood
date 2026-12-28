@@ -119,13 +119,33 @@ priv fn grant_recordings(mut recording: Option<freemix.live_replay.LiveReplayCon
     recording = .Some(move c)
 }
 
+/// Once a start, for whoever wonders whether a camera directory may hold other files.
+priv fn tell_strays() needs { freemix.live_replay.ReplayDesk, std.sys.Stdio } {
+    let .Some(mount) = freemix.live_replay.ReplayDesk.health().view.mount else { return }
+    for line in mount.strays { std.sys.Stdio.eprintln("replay camera directory, left alone: ${line}") }
+}
+
+/// Which camera replay does not record and why. No status has these words.
+priv fn tell_replay_faults(mut live: MediaState, now_ms: u64) needs { freemix.live_replay.ReplayDesk, std.sys.Stdio } {
+    let .Some(session) = live.replay.take() else { return }
+    tell_replay_lines(session.take_faults(now_ms))
+    live.replay = .Some(move session)
+}
+
+priv fn tell_replay_lines(lines: Vec<str>) needs { std.sys.Stdio } {
+    for line in lines { std.sys.Stdio.eprintln("freemixd: replay: ${line}") }
+}
+
 /// The worker has to acquire its exclusive store lock, validate the grants
 /// and recover the catalog before a socket can report the show as ready.
-priv fn replay_ready() -> bool needs { freemix.live_replay.ReplayDesk, std.sys.Clock } {
+priv fn replay_ready() -> bool needs { freemix.live_replay.ReplayDesk, std.sys.Clock, std.sys.Stdio } {
     let start = std.sys.Clock.now()
     loop {
         match freemix.live_replay.ReplayDesk.health().phase {
-            .Running => return true,
+            .Running => {
+                tell_strays()
+                return true
+            }
             .Starting => (),
             _ => return false,
         }

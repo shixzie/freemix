@@ -36,10 +36,13 @@ priv fn above(free: Option<u64>, minimum: u64, need: u64) -> bool {
 
 /// The reported reserve must hold on every disk. Treating the bytes since
 /// the last measurement as spent on each also covers several directories
-/// on one physical device. An unmeasurable disk cannot accept a frame.
-priv fn replay_space(c: freemix.replay_io.ReplayStoreConfig) -> Option<u64> needs { freemix.live_sink.Volume } {
+/// on one physical device. An unmeasurable disk cannot accept a frame, but
+/// the disks of the cameras in `lost` are gone and nothing is written there.
+priv fn replay_space(c: freemix.replay_io.ReplayStoreConfig, lost: Vec<freemix.replay.CameraId> = []) -> Option<u64>
+    needs { freemix.live_sink.Volume } {
     let free = freemix.live_sink.Volume.available(c.dir)?
     for row in c.camera_dirs {
+        if lost.contains(row.camera) { continue }
         free = std.num.min<u64>(free, freemix.live_sink.Volume.available(row.dir)?)
     }
     .Some(free)
@@ -52,9 +55,11 @@ priv fn check_start_space(c: LiveReplayConfig) -> Floor needs { freemix.live_sin
     Floor { free }
 }
 
-priv fn measure_store(mut w: Worker) needs { ReplayFeed, freemix.live_sink.Volume } {
+priv fn measure_store(mut w: Worker) needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
     let minimum = w.config.minimum_free_bytes
-    w.floor.free = replay_space(w.config.store)
+    let lost: Vec<freemix.replay.CameraId> = []
+    for row in w.config.store.camera_dirs { if w.store.camera_disk_lost(row.camera) { lost.push(row.camera) } }
+    w.floor.free = replay_space(w.config.store, lost)
     w.floor.spent = 0
     let low = !above(w.floor.free, minimum, w.floor.frame)
     if low && !w.floor.low { ReplayFeed.fault("replay storage is low: ${space_text(w.floor.free, minimum)}") }
@@ -62,14 +67,14 @@ priv fn measure_store(mut w: Worker) needs { ReplayFeed, freemix.live_sink.Volum
 }
 
 /// Keeps the reported space current while nothing is recorded.
-priv fn measure_again(mut w: Worker, now_ns: u64) needs { ReplayFeed, freemix.live_sink.Volume } {
+priv fn measure_again(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
     if w.config.minimum_free_bytes == 0 || now_ns < w.floor.measured_ns { return }
     w.floor.measured_ns = now_ns + MEASURE_NS
     measure_store(mut w)
 }
 
 /// True if a frame can be written without going below the floor.
-priv fn frame_fits(mut w: Worker, bytes: u64) -> bool needs { ReplayFeed, freemix.live_sink.Volume } {
+priv fn frame_fits(mut w: Worker, bytes: u64) -> bool needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
     if w.config.minimum_free_bytes == 0 { return true }
     w.floor.frame = std.num.max<u64>(w.floor.frame, bytes)
     let known = !w.floor.low && w.floor.spent < MEASURE_BYTES &&
@@ -81,7 +86,7 @@ priv fn frame_fits(mut w: Worker, bytes: u64) -> bool needs { ReplayFeed, freemi
 }
 
 /// Refuses actions that would protect or write more media while space is low.
-priv fn need_space(mut w: Worker, action: ReplayAction) needs { ReplayFeed, freemix.live_sink.Volume } fails { LiveReplayError } {
+priv fn need_space(mut w: Worker, action: ReplayAction) needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } fails { LiveReplayError } {
     let minimum = w.config.minimum_free_bytes
     if minimum == 0 { return }
     match action {

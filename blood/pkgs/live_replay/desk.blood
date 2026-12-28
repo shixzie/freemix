@@ -20,6 +20,8 @@ pub shareable service ReplayDesk default ReplayDesk.Off {
     fn page(ask: LibraryAsk) -> ReplayLibrary
     /// Refuses new work and lets the worker drain, save and return. Safe to call twice.
     fn shutdown()
+    /// The words of the faults since the last call, each once, for the host's log.
+    fn take_faults() -> Vec<str> { [] }
 }
 
 /// Hosts without explicit recording and storage grants have no worker.
@@ -104,6 +106,19 @@ priv struct Inbox {
     answers: std.VecDeque<Answered>
     faults: u64 = 0
     last_fault: str = ""
+    /// For `take_faults`, and how many had no place there.
+    told: Vec<str> = []
+    untold: u64 = 0
+}
+
+priv const MAX_TOLD_FAULTS: u64 = 16
+
+priv fn note_fault(mut b: Inbox, detail: str) {
+    b.faults += 1
+    let again = b.last_fault == detail
+    b.last_fault = detail.clone()
+    if again { return }
+    if b.told.len() < MAX_TOLD_FAULTS { b.told.push(detail.clone()) } else { b.untold += 1 }
 }
 
 priv struct Answered { ticket: u64, answer: ReplayAnswer }
@@ -265,6 +280,14 @@ priv fn admit(mut b: Inbox, c: LiveReplayConfig, move f: ReplayInput) -> ReplayO
         b.cameras[i].dropped_stopped += 1
         return .NotRunning
     }
+    if f.clock_jumped {
+        b.cameras[i].rejected += 1
+        if b.cameras[i].last != .Some(.Rejected) {
+            note_fault(mut b, "input ${f.camera.input()}: its sender's clock jumped, so replay refuses its pictures; reconnect it or restart recording")
+        }
+        b.cameras[i].last = .Some(.Rejected)
+        return .NotRunning
+    }
     let size = frame_bytes(f)
     if b.cameras[i].queued >= c.queue_frames || b.bytes + size > c.queue_bytes {
         b.cameras[i].dropped_queue += 1
@@ -378,6 +401,15 @@ pub layer ReplayDesk.Live(move settings: LiveReplayConfig): ReplayDesk, ReplayFe
         }
     }
 
+    fn take_faults() -> Vec<str> {
+        inbox.with { mut b =>
+            let out = std.mem.take(mut b.told)
+            if b.untold > 0 { out.push("${b.untold} more faults") }
+            b.untold = 0
+            move out
+        }
+    }
+
     fn library() -> ReplayLibrary { reports.with { r => newest_part(r.library, r.view) } }
 
     fn page(ask: LibraryAsk) -> ReplayLibrary { reports.with { r => library_part(r.library, ask) } }
@@ -443,10 +475,7 @@ pub layer ReplayDesk.Live(move settings: LiveReplayConfig): ReplayDesk, ReplayFe
     }
 
     fn fault(detail: str) {
-        inbox.with { mut b =>
-            b.faults += 1
-            b.last_fault = detail.clone()
-        }
+        inbox.with { mut b => note_fault(mut b, detail) }
     }
 
     fn publish(move view: ReplayView) { reports.with { mut r => { r.view = move view } } }

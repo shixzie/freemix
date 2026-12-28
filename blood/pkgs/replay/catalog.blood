@@ -562,23 +562,28 @@ pub fn RollingSegmentCatalog.reclaim(
         if root.id == root_id { known_root = true }
     }
     if !known_root { fail ReplayError.UnknownStorageRoot(root_id) }
-    reclaim_ordered(mut catalog, .Some(root_id), requested_bytes)
+    reclaim_ordered(mut catalog, .Some(root_id), requested_bytes, [])
 }
 
 /// The rolling store has one byte budget for all of its camera disks.
 /// References to external recordings consume none of it and are never
-/// candidates for deletion.
-pub fn RollingSegmentCatalog.reclaim_media(mut catalog: RollingSegmentCatalog, requested_bytes: u64) -> RetentionReport {
-    reclaim_ordered(mut catalog, .None, requested_bytes)
+/// candidates for deletion, nor is media on the disks of `except`, where
+/// deleting makes no room.
+pub fn RollingSegmentCatalog.reclaim_media(
+    mut catalog: RollingSegmentCatalog, requested_bytes: u64, except: Vec<StorageRootId> = [],
+) -> RetentionReport {
+    reclaim_ordered(mut catalog, .None, requested_bytes, except)
 }
 
-priv fn reclaim_ordered(mut catalog: RollingSegmentCatalog, root: Option<StorageRootId>, requested_bytes: u64) -> RetentionReport {
+priv fn reclaim_ordered(
+    mut catalog: RollingSegmentCatalog, root: Option<StorageRootId>, requested_bytes: u64, except: Vec<StorageRootId>,
+) -> RetentionReport {
     let report = RetentionReport.empty()
     let order: Vec<SegmentOrder> = Vec.new()
     let i: u64 = 0
     while i < catalog.segments.len() {
         let id = catalog.segments[i].storage_root_id
-        let eligible = if root is .Some(only) { id == only } else { id != RECORDINGS_ROOT }
+        let eligible = if root is .Some(only) { id == only } else { id != RECORDINGS_ROOT && !except.contains(id) }
         if eligible { order.push(segment_order(catalog.segments[i], i)) }
         i += 1
     }

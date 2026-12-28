@@ -34,11 +34,13 @@ pub struct ReplayStoreConfig {
     pub cameras: Vec<freemix.replay.CameraId>
     /// These cameras can supply only verified compressed pictures.
     pub vmx: Vec<ReplayVmxSource> = []
-    /// Existing dedicated directories. Other cameras stay in dir/media.
+    /// Existing directories, best on disks of their own. Other cameras stay in dir/media. All must be there at a
+    /// start. One that fails or goes away later costs only its own camera. It is known by its filesystem, so one
+    /// that was unplugged is taken again only by the next start.
     pub camera_dirs: Vec<ReplayCameraDir> = []
     /// Interleaved 48 kHz channels captured per camera and delivered to a deck.
     pub audio_channels: u64 = 2
-    /// Every media file together never exceeds this.
+    /// Every media file together never exceeds this, but for those on a camera's disk that is gone.
     pub max_bytes: u64
     /// Unprotected media older than this is deleted even when there is room.
     pub max_age_ns: u64 = 3_600_000_000_000
@@ -116,6 +118,8 @@ pub struct ReplayMountReport {
     pub recovered_frames: u64
     /// Recordings that events refer to but that are not there now. They are looked for at every mount.
     pub missing_recordings: u64 = 0
+    /// For each camera directory, the names of what is not the store's. It is left alone.
+    pub strays: Vec<str> = []
 }
 
 @derive(Copy, Eq, Show)
