@@ -55,7 +55,7 @@ class Drain(threading.Thread):
     def pause(self):
         with self.lock: self.reading = False
 
-    def lines(self): return [x for x in self.text.decode(errors="replace").split("\n") if x and not x.startswith("#")]
+    def lines(self): return [x for x in self.text.decode(errors="replace").split("\n") if x]
 
 
 def look():
@@ -90,7 +90,7 @@ if not bad:
     drain.pause()
     full = os.open("/proc/self/fd/%d" % theirs, os.O_WRONLY | os.O_NONBLOCK)
     try:
-        while True: os.write(full, b"#")
+        while True: os.write(full, b"\n")
     except BlockingIOError: pass
     go.set()
     until = time.monotonic() + 40
