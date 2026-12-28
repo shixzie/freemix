@@ -89,6 +89,22 @@ priv fn waits_after_fault(s: Source) -> Option<Stage> {
     }
 }
 
+/// Lets the address in place `i` go on under an edit of its bus or of its login.
+priv fn retry_after_edit(mut t: Table, i: u64, fresh_login: bool) needs { freemix.process.Processes } {
+    if !fresh_login && waits_after_fault(t.sources[i]) is .Some(until) {
+        // The server is asked again when it would have been without this edit, and no more often.
+        flush(mut t.sources[i])
+        t.sources[i].stage = until
+    } else {
+        // A try that is under way has to be made again for the new bus, but it is no better than before.
+        let tries = if fresh_login || t.sources[i].stage == .Stopped { 0 } else { t.sources[i].attempts }
+        move_to(mut t.sources[i], mut t.dead, 0, 0)
+        t.sources[i].attempts = tries
+    }
+    // Another login has yet to prove itself.
+    if fresh_login { t.sources[i].proven = false }
+}
+
 priv fn reconfigure_source(mut t: Table, id: u64, spec: SourceSpec, clip: u64, at_ms: u64)
     needs { freemix.process.Processes, std.sys.Fs, FileBirths } fails { SourceError } {
     let i = index_of(t, id)?
@@ -100,18 +116,7 @@ priv fn reconfigure_source(mut t: Table, id: u64, spec: SourceSpec, clip: u64, a
         check_budget(t, spec, id)?
         drop_relief(mut t, id)
         let fresh_login = t.sources[i].spec.access != spec.access
-        if !fresh_login && waits_after_fault(t.sources[i]) is .Some(until) {
-            // The server is asked again when it would have been without this edit, and no more often.
-            flush(mut t.sources[i])
-            t.sources[i].stage = until
-        } else {
-            // A try that is under way has to be made again for the new bus, but it is no better than before.
-            let tries = if fresh_login || t.sources[i].stage == .Stopped { 0 } else { t.sources[i].attempts }
-            move_to(mut t.sources[i], mut t.dead, 0, 0)
-            t.sources[i].attempts = tries
-        }
-        // Another login has yet to prove itself.
-        if fresh_login { t.sources[i].proven = false }
+        retry_after_edit(mut t, i, fresh_login)
         t.sources[i].spec = spec.clone()
         t.sources[i].paused = spec.paused
         return
