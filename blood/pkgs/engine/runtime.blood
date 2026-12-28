@@ -372,6 +372,31 @@ priv fn finish_title_outro(
     events.push(EngineEvent.TitleOffAir { input })
 }
 
+/// Moves the replay clock by the `passed` frames up to `frame`, and stops it at either end.
+priv fn tick_replay_clock(mut draft: ShowState, frame: u64, passed: u64) {
+    if draft.replay.playing && draft.replay.mode != .LivePassthrough && draft.replay.speed_permille != 0 {
+        // From the frame number, so that what rounding drops comes back later.
+        let speed = std.i64.unsigned_abs(draft.replay.speed_permille)
+        let end = frame.saturating_add(1)
+        let ms = (draft.frames_as_ms(end, speed) - draft.frames_as_ms(end - passed, speed)).to_i64()
+        let step = if draft.replay.speed_permille < 0 { -ms } else { ms }
+        let next = draft.replay.position_ms.to_i64() + step
+        if next >= draft.replay.duration_ms.to_i64() {
+            draft.replay.position_ms = draft.replay.duration_ms
+            if draft.replay.speed_permille > 0 {
+                draft.replay.playing = false
+            }
+        } else if next <= 0 {
+            draft.replay.position_ms = 0
+            if draft.replay.speed_permille < 0 {
+                draft.replay.playing = false
+            }
+        } else {
+            draft.replay.position_ms = next.to_u64()
+        }
+    }
+}
+
 /// Advances every frame-driven subsystem by one output frame, in place. No
 /// clock or host service is read: frame and now_ms are provided by the outer
 /// authority; the durable revision does not move, and volatile observations
@@ -581,27 +606,7 @@ pub fn tick_show(
     }
 
     // 7. Replay clock.
-    if draft.replay.playing && draft.replay.mode != .LivePassthrough && draft.replay.speed_permille != 0 {
-        // From the frame number, so that what rounding drops comes back later.
-        let speed = std.i64.unsigned_abs(draft.replay.speed_permille)
-        let end = frame.saturating_add(1)
-        let ms = (draft.frames_as_ms(end, speed) - draft.frames_as_ms(end - passed, speed)).to_i64()
-        let step = if draft.replay.speed_permille < 0 { -ms } else { ms }
-        let next = draft.replay.position_ms.to_i64() + step
-        if next >= draft.replay.duration_ms.to_i64() {
-            draft.replay.position_ms = draft.replay.duration_ms
-            if draft.replay.speed_permille > 0 {
-                draft.replay.playing = false
-            }
-        } else if next <= 0 {
-            draft.replay.position_ms = 0
-            if draft.replay.speed_permille < 0 {
-                draft.replay.playing = false
-            }
-        } else {
-            draft.replay.position_ms = next.to_u64()
-        }
-    }
+    tick_replay_clock(mut draft, frame, passed)
 
     // 8. Production clocks.
     tick_production_clocks(mut draft, passed, mut events)
