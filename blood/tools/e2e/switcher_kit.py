@@ -9,7 +9,7 @@ from schedule_media import CELL, H, W, checksum, picture
 
 BIN, WORK = os.environ["FM_BIN"], os.environ["FM_WORK"]
 KEYS = {role: secrets.token_hex(32) for role in ("operator", "viewer", "admin")}
-FAILED, STARTED = [], []
+FAILED, STARTED, DOUBTS = [], [], []
 
 
 def check(name, good, detail=""):
@@ -23,6 +23,18 @@ def note(text):
     print("  " + text, flush=True)
 
 
+def judged(name, wrong, off, counted, detail=""):
+    """A check on a recording, in which two kinds of fault are told apart. `wrong` is what a slow computer never explains: a foreign
+    input or card, a wrong tally, a wrong order, a transition of another kind. `off` pictures are there twice or not at all. If the
+    daemon itself counts at least as many for this recording (`counted`), nothing is known about the show: the script goes on, and
+    ends with 75 if nothing else fails. Without such a count they are a fault like any other."""
+    if wrong or not off or not counted:
+        return check(name, not wrong and not off, "%s%s" % (detail, "; %d pictures twice or missing, which the daemon does not count" % off if off and not counted else ""))
+    DOUBTS.append("%s: %d pictures twice or missing, and the daemon counts as many" % (name, off))
+    print("NOT JUDGED " + DOUBTS[-1], flush=True)
+    return False
+
+
 class Stop(Exception):
     """Nothing after this can be judged."""
 
@@ -31,10 +43,6 @@ def must(name, good, detail=""):
     if not good:
         check(name, False, detail)
         raise Stop(name)
-
-
-class NoVerdict(Exception):
-    """This computer was too slow or too busy to judge the product by."""
 
 
 def end_all():
@@ -52,16 +60,13 @@ def run(name, main):
         main()
     except Stop:
         pass
-    except NoVerdict as why:
-        # What failed before stays failed.
-        if not FAILED:
-            end_all()
-            print("NO VERDICT: %s" % why, flush=True)
-            sys.exit(75)
     except Exception as why:
         check("%s: %s" % (type(why).__name__, why), False, traceback.format_exc()[-900:])
     finally:
         end_all()
+    if DOUBTS and not FAILED:
+        print("NO VERDICT: the machine was too busy to judge: " + "; ".join(DOUBTS), flush=True)
+        sys.exit(75)
     print("FAIL %d check(s) of %s: %s" % (len(FAILED), name, "; ".join(FAILED)) if FAILED else "PASS " + name, flush=True)
     sys.exit(bool(FAILED))
 
@@ -197,7 +202,7 @@ class Daemon:
     def __init__(self, bundle, *more, env={}):
         self.bundle, self.log = bundle, "%s/daemon%d.log" % (WORK, len(STARTED))
         self.port, self.control, self.vmix, self.osc = ports(4)
-        self.serial, self.again, self.project, self.late, self.starved = itertools.count(1), {}, None, 0, {}
+        self.serial, self.again, self.project, self.late, self.starved = itertools.count(1), {}, None, {}, {}
         keys = {"FREEMIX_%s_TOKEN" % role.upper(): key for role, key in KEYS.items()}
         clean = {k: v for k, v in os.environ.items() if not k.startswith("FREEMIX")}
         os.makedirs(WORK + "/home", exist_ok=True)
@@ -377,17 +382,11 @@ class Daemon:
 
     def holes(self):
         """What the daemon's log says at its end of each recorder and stream that is short: {name: ticks it repeated in silence}.
-        `late` counts the pictures that an encoder came too late for: the one before stands in the file in their place."""
+        `late` counts for each the pictures that its encoder came too late for: the one before stands in their place, or nothing."""
         with open(self.log, errors="replace") as f:
             rows = re.findall(r"freemixd: (\w+ \d+): could not keep up: (\d+) pictures repeated, (\d+) of them silent, (\d+) ticks lost", f.read())
-        self.late = sum(int(repeated) - int(silent) + int(lost) for _, repeated, silent, lost in rows)
+        self.late = {name: int(repeated) - int(silent) + int(lost) for name, repeated, silent, lost in rows}
         return {name: int(silent) for name, _, silent, _ in rows}
-
-    def blame(self, wrong):
-        """Something wrong in the pictures says nothing of the show if an encoder or a movie's decoder was too slow for some."""
-        if wrong and (self.late or self.starved):
-            raise NoVerdict("the daemon says that its encoders came too late for %d pictures and that movies had none ready on so many ticks: %s. In the recordings %s" % (
-                self.late, self.starved or "none", str(wrong)[:300]))
 
     def stop(self):
         # What each movie lacked: one underrun is one tick without a picture of it.

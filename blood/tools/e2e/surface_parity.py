@@ -10,7 +10,7 @@ import collections, re, sys, time, urllib.parse
 
 sys.path.insert(0, "tools/e2e")
 from schedule_media import W
-from switcher_kit import WORK, Daemon, NoVerdict, Refused, Session, Unknown, check, code, luma, must, new_show, note, run
+from switcher_kit import WORK, Daemon, Refused, Session, Unknown, check, code, judged, luma, must, new_show, note, run
 
 FPS, LENGTH, ROUNDS, FADE, LONG_FADE = 15, 4000, 20, 15, 180
 MARK = {1: 8, 2: 30, 3: 52}         # input: the number its pictures carry
@@ -173,30 +173,34 @@ class Desk:
         self.plan.append(("bar", name, a, b, shares))
 
     def busy(self):
-        """While a long fade runs, a cut from any surface is refused, because of the fade, and the fade goes on."""
-        a, b = self.at
-        self.d.post("/api/switch/transition", kind="fade", duration_ms=1000 * LONG_FADE // FPS)
-        refused = {}
-        for door in DOORS:
-            before = self.d.status()
-            if door == "OSC":
-                refused[door] = self.osc_refused(before["revision"], 6 - a - b)
-            else:
-                try:
-                    self.order(door, "cut")
-                    refused[door] = "it was taken"
-                except Refused as why:
-                    refused[door] = str(why)
-            now = self.d.status()
-            if not 0 < now["transition_elapsed_frames"] < LONG_FADE:
-                if all(self.reason(k, v) for k, v in refused.items()):
-                    raise NoVerdict("the computer was too slow for this script: a fade of %d frames ended before every surface had its turn" % LONG_FADE)
-                break
+        """While a long fade runs, a cut from any surface is refused, because of the fade, and the fade goes on. A surface is asked
+        only while 5 s of the fade are left; those that are not reached in one fade are asked in the next."""
+        refused, fades = {}, 0
+        while len(refused) < len(DOORS):
+            must("every surface has its turn within six long fades", fades < 6, refused)
+            fades += 1
+            a, b = self.at
+            self.d.post("/api/switch/transition", kind="fade", duration_ms=1000 * LONG_FADE // FPS)
+            for door in [d for d in DOORS if d not in refused]:
+                before = self.d.status()
+                if not 0 < before["transition_elapsed_frames"] < LONG_FADE - 5 * FPS:
+                    break
+                if door == "OSC":
+                    refused[door] = self.osc_refused(before["revision"], 6 - a - b)
+                else:
+                    try:
+                        self.order(door, "cut")
+                        refused[door] = "it was taken"
+                    except Refused as why:
+                        refused[door] = str(why)
+                if not self.reason(door, refused[door]):
+                    must("a cut during a running fade is refused by every surface, because of the fade", False, {door: refused[door][:300], "the show": self.d.status()})
+            self.agree("long fade %d" % fades, (b, a), (a, b))
+            self.plan.append(("fade", "HTTP", a, b, LONG_FADE))
+            self.settle()
         taken = {k: v[:300] for k, v in refused.items() if not self.reason(k, v)}
         check("a cut during a running fade is refused by every surface, because of the fade", not taken and len(refused) == len(DOORS), taken or "the reason transition_in_progress from key, agent and vMix; 409 from HTTP, which names none; OSC has no answer, the order after it was carried out and it was not")
-        self.agree("the long fade", (b, a), (a, b))
-        self.plan.append(("fade", "HTTP", a, b, LONG_FADE))
-        self.settle()
+        self.long_fades = fades
 
     @staticmethod
     def reason(door, said):
@@ -238,18 +242,19 @@ def pictures(path):
 
 def judge(plan, seen, holes=0):
     """Holds the recording to the plan from its first picture to its last. `holes`: ticks that the daemon says it left out; it
-    repeats the picture before them, and there may be just so many repeats."""
+    repeats the picture before them, and there may be just so many repeats. (what is wrong, pictures that are there twice or are
+    missing beside that, where, cuts on one frame, fades by surface, bars, black pictures at the start)"""
     number = {mark: n for n, mark in MARK.items()}
     # As the encoder got it: the movie is full-range grey, the recording has 16 for black and 235 for white.
     grey = {n: 16 + (64 + 3 * mark) * 219 / 255 for n, mark in MARK.items()}
     # A picture is of one input only if it has the input's code and its plain grey.
     whole = [number.get(mark) if mark in number and abs(level - grey[number[mark]]) < 2 * 219 / 255 else None for mark, _, level in seen]
-    wrong, cuts, fades, bars, repeats, gone, steps = [], 0, {}, 0, 0, [], collections.defaultdict(collections.Counter)
+    wrong, cuts, fades, bars, repeats, off, where, steps = [], 0, {}, 0, 0, 0, [], collections.defaultdict(collections.Counter)
     # The recorder starts with the daemon, and Program is black until the first movie is decoded.
     at = next((i for i, x in enumerate(seen) if x[0] is not None or abs(x[2] - 16) > 0.5), len(seen))
     black = at
     if at == len(seen) or whole[at] != plan[0][2]:
-        return ["the recording begins with %s, not with input %d" % (seen[at:][:1], plan[0][2])], 0, {}, 0, black
+        return ["the recording begins with %s, not with input %d" % (seen[at:][:1], plan[0][2])], 0, [], 0, {}, 0, black
     for i in range(at + 1, len(seen)):
         if whole[i] is not None and whole[i - 1] is not None:
             ahead = seen[i][1] - seen[i - 1][1]
@@ -257,12 +262,15 @@ def judge(plan, seen, holes=0):
                 steps[(whole[i - 1], whole[i])][ahead - 1] += 1
             elif ahead == 0:
                 repeats += 1
+            elif ahead > 1:
+                off += ahead - 1
+                where.append("picture %d: %d, then %d" % (i, seen[i - 1][1], seen[i][1]))
             elif ahead != 1:
-                gone.append("picture %d: %d, then %d" % (i, seen[i - 1][1], seen[i][1]))
-    if gone:
-        wrong.append("a movie does not go on by one picture: %s" % gone[:5])
+                wrong.append("a movie goes back at picture %d: %d, then %d" % (i, seen[i - 1][1], seen[i][1]))
     if repeats > holes:
-        wrong.append("%d pictures repeat the one before, and the daemon left out %d ticks" % (repeats, holes))
+        # A late picture is both: the one before stands in its place, and then its number is missing.
+        off = max(off, repeats - holes)
+        where.append("%d pictures repeat the one before, and the daemon left out %d ticks" % (repeats, holes))
     # Every movie goes on by one picture a tick, on air or not. So a cut goes to the next number, but for how far apart the two
     # movies started. That is the same at every cut between them, and there and back it is nothing.
     apart = {pair: count.most_common(1)[0][0] for pair, count in steps.items()}
@@ -283,8 +291,12 @@ def judge(plan, seen, holes=0):
             wrong.append("%s: %s follows, not input %d" % (name, seen[at] if at < len(seen) else "nothing", ends))
             break
         if kind == "cut":
-            if gap or seen[at][1] != seen[last][1] + 1 + apart[(a, b)]:
+            by = 0 if gap else seen[at][1] - (seen[last][1] + 1 + apart[(a, b)])
+            if gap:
                 wrong.append("%s: %d mixed pictures; number %d follows %d" % (name, len(gap), seen[at][1], seen[last][1]))
+            elif by:
+                off += abs(by)
+                where.append("%s: number %d follows %d, which is %+d" % (name, seen[at][1], seen[last][1], by))
             else:
                 cuts += 1
         elif kind == "fade":
@@ -294,9 +306,20 @@ def judge(plan, seen, holes=0):
             # A tick that was left out holds a mixed picture too. Only then may one be there twice.
             if holes:
                 gap = [v for i, v in enumerate(gap) if i == 0 or abs(v - gap[i - 1]) > 0.3 / long]
-            off = min(max((abs(v - (i + k) / long) for i, v in enumerate(gap)), default=1) for k in range(1, hidden + 2))
-            if not long - 1 - 2 * hidden <= len(gap) <= long - 1 or off > 0.03:
-                wrong.append("%s: %d mixed pictures of %d, at most %.3f off the line: %s" % (name, len(gap), long - 1, off, " ".join("%.2f" % v for v in gap)))
+            bent = min(max((abs(v - (i + k) / long) for i, v in enumerate(gap)), default=1) for k in range(1, hidden + 2))
+            if not long - 1 - 2 * hidden <= len(gap) <= long - 1 or bent > 0.03:
+                text = "%s: %d mixed pictures of %d, at most %.3f off the line: %s" % (name, len(gap), long - 1, bent, " ".join("%.2f" % v for v in gap))
+                # The same line with some of its pictures twice or missing: each stands at a step of it, and none goes back. If more
+                # than a third is missing it is no fade any more.
+                spots = [round(v * long) for v in gap]
+                once = sorted(set(spots))
+                lacks, twice = max(0, long - 1 - 2 * hidden - len(once)), len(spots) - len(once)
+                line = spots == sorted(spots) and all(abs(v - k / long) <= 0.03 and 0 < k < long for v, k in zip(gap, spots))
+                if line and 3 * lacks <= long and lacks + twice:
+                    off += lacks + twice
+                    where.append(text)
+                else:
+                    wrong.append(text)
             else:
                 fades[door] = fades.get(door, 0) + 1
         else:
@@ -308,7 +331,7 @@ def judge(plan, seen, holes=0):
                 bars += 1
     if not wrong and any(w != ends for w in whole[at:]):
         wrong.append("after the last order something else is on Program")
-    return wrong, cuts, fades, bars, black
+    return wrong, off, where, cuts, fades, bars, black
 
 
 def main():
@@ -351,21 +374,22 @@ def main():
             lacking[name] = (re.search(r'"code":"\w+"|: \d\d\d', str(why)) or [str(why)[-60:]])[0].strip(": ")
     note("no T-bar of the main mix: agent and HTTP refuse (%s); a saved shortcut, and so OSC, has no step for it" % "; ".join("%s: %s" % x for x in lacking.items()))
     desk.busy()
-    if d.status()["frame"] >= LENGTH - 5 * FPS:
-        raise NoVerdict("the computer was too slow for this script: frame %d, and the movies have %d" % (d.status()["frame"], LENGTH))
+    must("the orders are done before the movies end", d.status()["frame"] < LENGTH - 5 * FPS, "frame %d of %d" % (d.status()["frame"], LENGTH))
     d.stop()
     note("orders whose outcome the daemon could not say in time, and which were asked again: %s" % (d.again or "none"))
 
     seen = pictures(CLIP)
     holes = d.holes().get("recorder 1", 0)
-    wrong, cuts, fades, bars, black = judge(desk.plan, seen, holes)
-    d.blame(wrong)
-    for line in wrong[:12]:
+    wrong, off, where, cuts, fades, bars, black = judge(desk.plan, seen, holes)
+    for line in wrong[:12] + where[:12]:
         note("WRONG " + line)
-    check("the recording has %d of %d cuts on one frame: no picture mixed, repeated or left out" % (cuts, ROUNDS * 5), cuts == ROUNDS * 5, "%d pictures, the first %d of them black as no movie was decoded yet; the show left out %d ticks" % (len(seen), black, holes))
-    check("every fade is a straight line of the same length from every surface", sorted(fades) == sorted(DOORS) and sum(fades.values()) == 6, fades)
-    check("the T-bar's stops are in the recording, taken and let go", bars == 6, bars)
-    check("and nothing else is in it, from the first picture to the last", not wrong)
+    # The movie that is short of a picture is on Program or comes to it; there are no others.
+    counted = off <= d.late.get("recorder 1", 0) + sum(d.starved.values())
+    note("of recorder 1 the daemon counts %d ticks left out and %d pictures late; movies without a picture: %s" % (holes, d.late.get("recorder 1", 0), d.starved or "none"))
+    judged("the recording has %d of %d cuts on one frame: no picture mixed, repeated or left out" % (cuts, ROUNDS * 5), wrong or off == 0 and cuts != ROUNDS * 5, off, counted, "%d pictures, the first %d of them black as no movie was decoded yet; the show left out %d ticks" % (len(seen), black, holes))
+    judged("every fade is a straight line of the same length from every surface", wrong or off == 0 and (sorted(fades) != sorted(DOORS) or sum(fades.values()) != 5 + desk.long_fades), off, counted, fades)
+    judged("the T-bar's stops are in the recording, taken and let go", bars != 6, 0, True, bars)
+    judged("and nothing else is in it, from the first picture to the last", wrong, off, counted)
 
 
 # ------------------------------------------------------------------ the judge judged
@@ -388,9 +412,10 @@ def self_test():
             plan.append(("cut", "key", a, b))
         show(b, 8)
         at = (b, a) if k % 2 else (b, 6 - a - b)
-    def expect(what, seen, bad=True, holes=0):
-        wrong = judge(plan, seen, holes)[0]
-        must("self-test: %s is %s" % (what, "refused" if bad else "accepted"), bool(wrong) == bad, wrong[:3])
+    def expect(what, seen, bad=True, holes=0, off=0):
+        """`off`: how many pictures twice or missing are all that is wrong. Those the daemon may explain, anything else not."""
+        wrong, short, where = judge(plan, seen, holes)[:3]
+        must("self-test: %s is %s" % (what, "refused as %d pictures twice or missing" % off if off else "refused" if bad else "accepted"), bool(wrong) == (bad and not off) and (short == off or bool(wrong)), (wrong[:3], where[:3], short))
     first = 9                                       # the first picture after the first cut
     late = film[:]                                  # every cut to input 2 or 3 leaves out a picture of it, there and back
     for i in range(len(film) - 1, 0, -1):
@@ -401,12 +426,17 @@ def self_test():
     expect("a mixed picture before the first of input 1", film[:1] + [(None, 0, 60.0)] + film[1:])
     expect("a recording in which every cut leaves out a picture", late)
     expect("a mixed picture at a cut", film[:first] + [(None, 0, (grey[1] + grey[2]) / 2)] + film[first:])
-    expect("a picture that is left out at a cut", film[:first] + film[first + 1:])
+    expect("a picture that is left out at a cut", film[:first] + film[first + 1:], off=1)
+    expect("a picture that is left out between two cuts", film[:first + 3] + film[first + 4:], off=1)
+    expect("a late picture, the one before in its place,", film[:first + 3] + [film[first + 2]] + film[first + 4:], off=1)
+    expect("the same with another input on Program for one picture", film[:first + 3] + [(MARK[3], film[first + 3][1], grey[3])] + film[first + 5:])
     twice = film[:first] + film[first - 1:]
-    expect("a picture that is there twice", twice)
+    expect("a picture that is there twice", twice, off=1)
     expect("the same where the daemon left out a tick", twice, False, 1)
     fade = next(i for i, x in enumerate(film) if x[0] is None and i > first)
-    expect("a fade that is one picture short", film[:fade + 3] + film[fade + 4:])
+    expect("a fade that lacks a picture", film[:fade + 3] + film[fade + 4:], off=1)
+    expect("a fade with a picture twice", film[:fade + 3] + film[fade + 2:], off=1)
+    expect("a fade that is shorter", film[:fade] + [(None, 0, grey[1] + (grey[2] - grey[1]) * i / 9) for i in range(1, 9)] + film[fade + FADE - 1:])
     expect("a cut in place of a fade", [x for i, x in enumerate(film) if not fade <= i < fade + FADE - 1])
     expect("another input after the last order", film + [(MARK[6 - sum(at)], 50 + len(film), grey[6 - sum(at)])])
     print("PASS self-test of surface_parity", flush=True)
