@@ -1,5 +1,5 @@
 """See srt_latency.sh: WORKDIR MOST_MS_BEYOND."""
-import json, os, secrets, signal, socket, subprocess, sys, threading, time, urllib.request
+import json, os, secrets, select, signal, socket, subprocess, sys, threading, time, urllib.request
 
 import clock_camera
 
@@ -10,6 +10,8 @@ ENV = dict(os.environ, HOME=DIR + "/home", FREEMIX_ADMIN_TOKEN=ADMIN, FREEMIX_OP
 os.makedirs(DIR + "/home", mode=0o700, exist_ok=True)
 now = clock_camera.now
 BAD, RUN = [], []
+# To see that the checks of the loss can fail: packets that nobody can repair are lost where nothing may be damaged.
+SPOILED = os.environ.get("SRT_LOSS_SPOILED") == "1"
 
 
 def port(kind):
@@ -59,9 +61,53 @@ def get(path):
         return r.read()
 
 
-def through_show(latency):
+class Relay(threading.Thread):
+    """The way between camera and show, which loses packets."""
+
+    def __init__(self, target):
+        super().__init__(daemon=True)
+        self.front, self.back = (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2))
+        for s in (self.front, self.back):
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 22)
+            s.bind(("127.0.0.1", 0))
+        self.port, self.target, self.caller = self.front.getsockname()[1], ("127.0.0.1", target), None
+        # Every n-th packet of both ways is lost; and `gone` packets of media for good, however often they are sent again.
+        self.every, self.gone, self.never, self.seen, self.lost = 0, 0, set(), 0, 0
+        self.start()
+
+    def loses(self, data, forward):
+        self.seen += 1
+        if self.every and self.seen % self.every == 0:
+            return True
+        if forward and len(data) > 16 and data[0] < 128:
+            number = int.from_bytes(data[:4], "big")
+            if self.gone:
+                self.gone -= 1
+                self.never.add(number)
+            return number in self.never
+        return False
+
+    def run(self):
+        while True:
+            for s in select.select([self.front, self.back], [], [])[0]:
+                try:
+                    data, src = s.recvfrom(65536)
+                    if s is self.front:
+                        self.caller = src
+                    if self.loses(data, s is self.front):
+                        self.lost += 1
+                    elif s is self.front:
+                        self.back.sendto(data, self.target)
+                    elif self.caller:
+                        self.front.sendto(data, self.caller)
+                except OSError:
+                    pass
+
+
+def show_with(latency, name):
+    """A show that listens for one camera: the daemon, the port and a way to read the input's status."""
     global HTTP
-    where = "%s/%d" % (DIR, latency)
+    where = "%s/%s" % (DIR, name)
     os.makedirs(where)
     subprocess.run([BIN + "/freemix-cli", "new", where + "/s.freemix"], check=True, stdout=subprocess.DEVNULL)
     whole = json.load(open(where + "/s.freemix/project.json"))
@@ -86,6 +132,49 @@ def through_show(latency):
         time.sleep(0.2)
     else:
         raise SystemExit("FAILED: not listening: " + open(where + "/log").read()[-1500:])
+    return d, srt, state
+
+
+def through_loss(latency):
+    """What SRT can repair does no damage, also when the way was shut for longer than the latency. What it cannot repair is counted."""
+    d, srt, state = show_with(latency, "loss")
+    relay = Relay(srt)
+    s = camera("srt://127.0.0.1:%d?mode=caller&latency=%d" % (relay.port, latency * 1000))
+
+    def more(pictures, damage=False):
+        goal, end = state()["pictures"] + pictures, time.time() + 30
+        while time.time() < end:
+            now = state()
+            if now["pictures"] >= goal and (now["damaged"] > 0 or not damage):
+                break
+            time.sleep(0.1)
+        return now, now["pictures"] >= goal and now["state"] == "connected" and now["generation"] == 1
+
+    for name, every, seconds in (("nothing is lost", 0, 1), ("every 20th packet is lost for 5 s", 20, 5), ("every packet is lost for 0.6 s", 1, 0.6)):
+        before, relay.every = relay.lost, every
+        if SPOILED and every == 20:
+            relay.gone = 6
+        time.sleep(seconds)
+        relay.every = 0
+        now, goes_on = more(60)
+        lost = relay.lost - before
+        ok = goes_on and now["damaged"] == 0 and (lost > 5) == (every > 0)
+        print("  %s   latency %d ms, %s: %d packets lost, %d damaged, pictures %s" % ("ok" if ok else "FAIL", latency, name, lost, now["damaged"], "go on" if goes_on else "do not go on: %s" % now))
+        if not ok:
+            BAD.append(name)
+    relay.gone = 6
+    now, goes_on = more(60, damage=True)
+    ok = goes_on and now["damaged"] > 0
+    print("  %s   latency %d ms, six packets are lost for good: %d damaged" % ("ok" if ok else "FAIL", latency, now["damaged"]))
+    if not ok:
+        BAD.append("lost for good")
+    s.kill()
+    d.send_signal(signal.SIGTERM)
+    d.wait(60)
+
+
+def through_show(latency):
+    d, srt, state = show_with(latency, str(latency))
     s = camera("srt://127.0.0.1:%d?mode=caller&latency=%d" % (srt, latency * 1000))
     late, queue = [], []
     end = time.time() + latency / 1000 + 14
@@ -106,14 +195,15 @@ def through_show(latency):
 
 try:
     print("  %d processors" % os.cpu_count())
-    for latency in (120, 2000):
+    for latency in () if SPOILED else (120, 2000):
         alone = child_alone(latency)
         program, queue, last = through_show(latency)
-        ok = program is not None and latency <= program <= latency + MOST
-        print("  %s   latency %d ms: %s ms after FFmpeg, %s pictures (%d ms) in the show's queue, %s ms on Program: %s beyond what was asked for (at most %d); %d dropped, %d underruns" % (
-            "ok" if ok else "FAIL", latency, alone, queue, (queue or 0) * 1000 // FPS, program, program and program - latency, MOST, last["dropped"], last["underruns"]))
+        ok = program is not None and latency <= program <= latency + MOST and last["damaged"] == 0
+        print("  %s   latency %d ms: %s ms after FFmpeg, %s pictures (%d ms) in the show's queue, %s ms on Program: %s beyond what was asked for (at most %d); %d dropped, %d underruns, %d damaged" % (
+            "ok" if ok else "FAIL", latency, alone, queue, (queue or 0) * 1000 // FPS, program, program and program - latency, MOST, last["dropped"], last["underruns"], last["damaged"]))
         if not ok:
             BAD.append(latency)
+    through_loss(300)
 finally:
     for r in RUN:
         if r.poll() is None:
