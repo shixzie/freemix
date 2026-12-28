@@ -57,6 +57,7 @@ test "script log: a failure that the disk refuses late is tried again and keeps 
             let refused = false
             for frame in 3..=40 {
                 let _ = sp_tick(mut core, frame)
+                assert script_playout_status(core.show(), 1, frame) is .Faulted { failure: .Refused, line: 2, .. }
                 if !refused && core.append_under_way() {
                     assert jf_fail(true)
                     refused = true
@@ -83,31 +84,84 @@ test "script log: a failure that can never be saved ends with its own reason" {
     }
 }
 
-test "script log: a stop that comes behind a failure tells what happened first" {
-    for saved in [true, false] {
-        provide { SoundDisk } {
-            let core = se_core()?
-            provide { freemix.persistence.ProjectPersistence.Behind } {
-                let disk = freemix.persistence.JournalWriter.new()
-                freemix.persistence.JournalLane.begin()
-                let _ = sp_tick(mut core, 3)
-                assert core.append_under_way()
-                // The disk answers and a stop is sent before the next frame.
-                if saved { jf_disk(mut disk, 1) } else { assert jf_fail(true) }
-                core.land_journal(0)
-                if core.journal_busy() { let _ = jf_fail(true) }
-                core.land_journal(0)
-                assert !core.journal_busy()
-                assert jf_send(mut core, "stop", .StopScript { runs: [] }) is .Err(.Pending)
-                jf_disk(mut disk, 1)
-                for frame in 4..=8 { let _ = sp_tick(mut core, frame) }
-                let log = sw_log(mut core, 1)?
-                // It failed and somebody cleared that; or its failure was never saved, and then it was stopped.
-                assert se_count(log, "failed") == (if saved { 1u64 } else { 0 })
-                assert se_count(log, "stopped") == (if saved { 0u64 } else { 1 })
-                assert se_count(log, "retry") == 0 && core.show().script_runs.is_empty() && core.script_grants.rows.is_empty()
-                freemix.persistence.JournalLane.close()
+test "script log: a script that failed never acts again, also when its command would work by now" {
+    provide { SoundDisk } {
+        let core = sw_core()?
+        // The fade is still going on when script 1 cuts, and over long before the disk takes the failure.
+        sp_start(mut core, 1, "wait 2\ncut 4\n")?
+        sp_start(mut core, 2, "transition fade, 3, 8\n")?
+        let _ = sp_tick(mut core, 1)
+        let base = core.revision()
+        provide { freemix.persistence.ProjectPersistence.Behind } {
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            let _ = sp_tick(mut core, 2)
+            for frame in 3..=90 {
+                let _ = sp_tick(mut core, frame)
+                assert sw_program(core) != 4
+                assert script_playout_status(core.show(), 1, frame) is .Faulted { failure: .Refused, line: 2, .. }
+                if frame > 16 { jf_serve(core, mut disk) } else if core.journal_busy() { let _ = jf_fail(true) }
             }
+            let log = sw_log(mut core, 1)?
+            assert se_count(log, "retry") > 0 && se_count(log, "acted") == 0 && se_count(log, "stopped") == 0
+            assert se_count(log, "failed") == 1 && log[log.len() - 1].starts_with(SE_REASON)
+            assert sw_program(core) == 3 && core.revision() == base + 1 && core.script_grants.rows.is_empty()
+            // Nothing is in the way of the cut any more.
+            assert tr_whole(mut core, .Operator, 1, 0)?.state == "done"
+            freemix.persistence.JournalLane.close()
+        }
+    }
+}
+
+test "script log: what ends or replaces a failed run before the next frame finds its failure told, saved or not" {
+    for saved in [true, false] {
+        for again in [true, false] {
+            provide { SoundDisk } {
+                let core = se_core()?
+                provide { freemix.persistence.ProjectPersistence.Behind } {
+                    let disk = freemix.persistence.JournalWriter.new()
+                    freemix.persistence.JournalLane.begin()
+                    let _ = sp_tick(mut core, 3)
+                    assert core.append_under_way()
+                    // The disk answers, and a command is sent before the next frame.
+                    if saved { jf_disk(mut disk, 1) } else { assert jf_fail(true) }
+                    core.land_journal(0)
+                    if core.journal_busy() { let _ = jf_fail(true) }
+                    core.land_journal(0)
+                    assert !core.journal_busy()
+                    let sent = if again { jf_send(mut core, "again", .RunScript { script: 1 }) } else { jf_send(mut core, "stop", .StopScript { runs: [] }) }
+                    assert sent is .Err(.Pending)
+                    jf_disk(mut disk, 1)
+                    let _ = sp_tick(mut core, 4)
+                    let log = sw_log(mut core, 1)?
+                    assert se_count(log, "failed") == 1 && se_count(log, "stopped") == 0 && se_count(log, "retry") == 0
+                    // The new run is told after the end of the old one.
+                    let runs: u64 = if again { 1u64 } else { 0u64 }
+                    assert se_count(log, "started") == 1 + runs && log[log.len() - 1 - runs].starts_with(SE_REASON)
+                    assert core.show().script_runs.len() == runs
+                    freemix.persistence.JournalLane.close()
+                }
+            }
+        }
+    }
+}
+
+test "script log: a daemon that stops while a failure waits for the disk leaves its reason in the log, once" {
+    provide { SoundDisk } {
+        let core = se_core()?
+        provide { freemix.persistence.ProjectPersistence.Behind } {
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            let _ = sp_tick(mut core, 3)
+            assert core.append_under_way()
+            let .Some(work) = core.script_disk_work(true) else { assert false; return }
+            assert work.log.contains("script_failed:refused:2:") && !work.log.contains("stopped")
+            // The answer of the disk adds nothing to it.
+            jf_disk(mut disk, 1)
+            for frame in 4..=6 { let _ = sp_tick(mut core, frame) }
+            let log = sw_log(mut core, 1)?
+            assert se_count(log, "failed") == 1 && se_count(log, "stopped") == 0 && core.script_step.is_none()
+            freemix.persistence.JournalLane.close()
         }
     }
 }

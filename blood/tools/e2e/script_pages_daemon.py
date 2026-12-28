@@ -66,8 +66,7 @@ class Deck(Show):
 
     def runs(self, script):
         self.script("script", "run", str(script))
-        self.until("script %d ends" % script, lambda: self.run_state(script) in ("idle", "faulted"))
-        return self.log_of(script)
+        return self.ended_log(script)
 
 
 def main():

@@ -3,7 +3,7 @@
 The log is read all the time from the start to well after the end. It must never say that somebody stopped the script."""
 import os, time
 from web_cdp import WORK
-from wasm_daemon import Show, expect, judge, passed, tag
+from wasm_daemon import Show, ended, expect, judge, passed, tag
 
 TEXT, MODULE = 1, 2
 WAT = """(module (import "freemix_v1" "cut" (func $cut (param i32 i32))) (memory 1)
@@ -11,13 +11,13 @@ WAT = """(module (import "freemix_v1" "cut" (func $cut (param i32 i32))) (memory
 
 
 def watch(show, script):
-    """[(state in the list, lines of the log)], once for each change, until 2 s after the log says "failed"."""
+    """[(state in the list, lines of the log)], once for each change, until 2 s after the log says how it ended."""
     seen, end, told = [], time.monotonic() + 40, False
     while time.monotonic() < end:
         state = tag(show.row(script)["run"])
-        lines = [(r["kind"], r["text"]) for r in show.asked("script", "log", str(script), "after:0")["log"]["lines"]]
+        lines = show.log_of(script)
         if not seen or seen[-1] != (state, lines): seen.append((state, lines))
-        if not told and any(kind == "failed" for kind, _ in lines): told, end = True, time.monotonic() + 2
+        if not told and ended(lines): told, end = True, time.monotonic() + 2
     return seen
 
 
