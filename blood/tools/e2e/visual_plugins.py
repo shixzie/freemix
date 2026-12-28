@@ -125,7 +125,7 @@ def stats(d, check, why):
 
 def center_rows(path):
     return read("ffmpeg", "-v", "error", "-i", path, "-vf",
-                f"format=rgb24,crop={W}:1:0:{H//2}", "-vsync", "0", "-f", "rawvideo", "-")
+                f"format=rgb24,crop={W}:1:0:{H//2}", "-fps_mode", "passthrough", "-f", "rawvideo", "-")
 
 
 def check_pixels(out, first):

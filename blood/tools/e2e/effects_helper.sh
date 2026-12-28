@@ -53,17 +53,18 @@ printf '%s\n' "$output"
 test "$result" = 0
 printf '%s\n' "$output" | grep -Fxq 'PASS ISF GL: 3 x 8x4 RGBA8, line 8 diagnostic, original program retained'
 
-if printf '%s\n' "$libraries" | grep -Fxq 'libGLEW.so.2.2 missing'; then
-    echo "NEEDS libglew2.2 (Fedora: libGLEW), for the FFGL plug-ins of the rest"
-    exit 77
-fi
-
 # No installed plug-ins or SDK. The fixture uses just FFGL's public ABI.
 selected=$(mktemp -d "$FM_WORK/effects.XXXXXXXX")
 selected=$(cd "$selected" && pwd -P)
 cc -std=c11 -Wall -Wextra -Werror -shared -fPIC -o "$selected/mirror.so" tools/e2e/ffgl_fixture.c -l:libGL.so.1
 cp tools/e2e/isf_fixture.fs "$selected/history.fs"
-for effect in mirror.so history.fs; do
+# What needs no GLEW comes first. Everything after the shader has an FFGL plug-in in it.
+timeout -k 2 25 "$FM_BIN/freemix-fx-probe" "$FM_BIN/freemix-fx-host" --reload
+for effect in history.fs mirror.so; do
+    if [ "$effect" = mirror.so ] && printf '%s\n' "$libraries" | grep -Fxq 'libGLEW.so.2.2 missing'; then
+        echo "NEEDS libglew2.2 (Fedora: libGLEW), for the FFGL plug-ins of the rest"
+        exit 77
+    fi
     log="$FM_WORK/$effect.log"
     timeout -k 2 24 "$FM_BIN/freemix-fx-probe" "$FM_BIN/freemix-fx-host" --approved "$selected" "$effect" >"$log" 2>&1 || {
         cat "$log"
@@ -81,7 +82,6 @@ cp tools/e2e/isf_transition.fs "$selected/transition.fs"
 timeout -k 2 20 "$FM_BIN/freemix-fx-probe" "$FM_BIN/freemix-fx-host" --live "$selected"
 cc -std=c11 -Wall -Wextra -Werror -shared -fPIC -DFM_ROLE=1 -DFM_FAILURES -o "$selected/fault.so" tools/e2e/ffgl_fixture.c -l:libGL.so.1
 timeout -k 2 25 "$FM_BIN/freemix-fx-probe" "$FM_BIN/freemix-fx-host" --faults "$selected"
-timeout -k 2 25 "$FM_BIN/freemix-fx-probe" "$FM_BIN/freemix-fx-host" --reload
 
 # Directory selection only. The inventory process must survive a bad
 # shader, a disallowed link and an unresponsive initializer, then continue.
