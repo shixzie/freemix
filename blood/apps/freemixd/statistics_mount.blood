@@ -52,7 +52,7 @@ priv fn serve_statistics(options: DaemonRuntimeOptions, delivery: Delivery) -> u
         provide { StatisticsDesk.Live(launch, run, homes) } {
             scope {
                 let measuring = fork { statistics_worker() }
-                let running = fork { errand_worker() }
+                let running = fork { provide { freemix.live_sink.Volume.Posix } { errand_worker() } }
                 let saying = fork { log_worker() }
                 // Here because `serve_approved` has no room for another worker: the compiler ends without a reason.
                 let streams = fork { if gated.stream_gate.raw >= 0 { watched_stream_gate(gated.stream_gate, streams_ending) } }

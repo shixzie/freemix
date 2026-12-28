@@ -121,7 +121,9 @@ a directory or extension. The reply confirms the queue accepted the request.
 Check the daemon's folder for the saved PNG: a collision adds a number,
 and a disk error can prevent the write. `--stills-dir` grants no vMix file
 access. A station already using `--vmix-files` saves stills in that folder;
-choose one of the two options.
+choose one of the two options. Each start of the daemon writes 10,000 files
+and 32 GiB there at most, and nothing while the disk has less than 512 MiB
+free. The request is then refused with the reason.
 
 If an ISO camera encoder falls behind or exits during a take, the recorder
 tries to continue that camera in a numbered file. It skips up to seven
