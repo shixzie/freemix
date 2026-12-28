@@ -1,0 +1,144 @@
+namespace freemixd_main
+
+// Guests whose clock is not the show's, through the real lobby, media link and
+// queue in simulated time. `gm_*`, `gc_*` and `tb_*` come from the tests beside
+// this file. Real clocks differ by up to 500 millionths; 1,000 and 2,000 show
+// in two minutes what those do in ten.
+
+/// The page over HTTPS: 60 ms at a time, each up to 20 ms late for itself.
+priv struct GuestFeed {
+    link: freemix.guest.LobbyLink
+    key: str
+    /// Millionths by which the guest's clock is fast.
+    ppm: i64
+    seq: u64 = 0
+    /// Samples of the show so far, and where the present rate began.
+    frames: u64 = 0
+    from: u64 = 0
+    ticks: u64 = 0
+    /// The least and the most that waited after a tick.
+    low: u64 = 1_000_000
+    high: u64 = 0
+}
+
+/// When the next piece is there, in ms.
+priv fn gd_due(f: GuestFeed) -> u64 {
+    let speed = (1_000_000 + f.ppm).to_u64()
+    (f.seq + 1) * 60_000_000 / speed + f.seq * 7_919 % 21
+}
+
+priv fn gd_guest(mut rig: TalkRig, ppm: i64) -> GuestFeed
+    needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks } fails { freemix.guest.LobbyRefusal } {
+    let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+    let (link, seat) = gm_join(lobby, "Ana")?
+    let key = gc_key(link, seat)?
+    pull_guest_sound(mut rig.t, 960)
+    let _ = run_talkback(mut rig.t, 9, .Operator, .Voice { guest: link.guest, input: .Some(rig.show.inputs[0].id) })?
+    GuestFeed { link, key, ppm }
+}
+
+/// How many of these ticks were not wholly filled with the guest's voice.
+priv fn gd_ticks(mut rig: TalkRig, mut f: GuestFeed, count: u64) -> u64
+    needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks, std.sys.Clock.TestControl } fails { freemix.guest.LobbyRefusal } {
+    let rate = rig.show.frame_rate
+    let broken = 0u64
+    for _ in 0..count {
+        f.ticks += 1
+        let next = f.from + f.ticks * 48_000 * rate.den / rate.num
+        let frames = next - f.frames
+        gm_wait(next / 48 - f.frames / 48)
+        f.frames = next
+        while gd_due(f) <= next / 48 {
+            f.seq += 1
+            let _ = freemix.guest.MediaLinks.sound(f.key, f.seq, Vec.filled(2_880, 0.5f32))?
+        }
+        // The page also asks the lobby how things stand.
+        if f.ticks % 32 == 0 { let _ = try freemix.guest.GuestLobby.poll(f.link, 0, 0) }
+        pull_guest_sound(mut rig.t, frames)
+        let voices = begin_talkback(mut rig.t, rig.project, rate, frames)
+        let whole = voices.len() == 1 && voices[0].samples.len() == frames
+        if whole { for v in voices[0].samples { if v < 0.499 { whole = false } } }
+        if !whole { broken += 1 }
+        let waits = rig.t.paths[0].voice.fill_frames()
+        f.low = std.num.min<u64>(f.low, waits)
+        f.high = std.num.max<u64>(f.high, waits)
+    }
+    broken
+}
+
+/// The first second fills the queue and is not judged. After that no tick may
+/// miss a sample, and nothing may have been left out to catch up.
+priv fn gd_holds(mut rig: TalkRig, ppm: i64, seconds: u64)
+    needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks, std.sys.Clock.TestControl, std.test.Asserts } fails { freemix.guest.LobbyRefusal } {
+    let f = gd_guest(mut rig, ppm)?
+    let rate = rig.show.frame_rate
+    let _ = gd_ticks(mut rig, mut f, rate.num / rate.den)?
+    f.low = 1_000_000
+    f.high = 0
+    assert gd_ticks(mut rig, mut f, seconds * rate.num / rate.den)? == 0
+    let link = freemix.guest.MediaLinks.status(freemix.guest.lobby_operator_grants())?[0]
+    let queue = rig.t.paths[0].voice.telemetry()
+    assert link.gaps == 0 && link.dropped == 0 && queue.underruns == 0 && queue.overruns == 0
+    assert rig.t.paths[0].short == 0 && f.low > 0
+    // 250 ms: the most that is held never comes near the cut above 300.
+    assert f.high < 12_000
+}
+
+test "guest drift: a guest whose clock is slow is never broken off, at 60" {
+    provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let rig = tb_rig()?
+        rig.show.frame_rate = freemix.types.FPS_60
+        gd_holds(mut rig, -1_000, 110)?
+    } } }
+}
+
+test "guest drift: a guest whose clock is slow is never broken off, at 29.97" {
+    provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let rig = tb_rig()?
+        rig.show.frame_rate = freemix.types.FrameRate { num: 30_000, den: 1_001 }
+        gd_holds(mut rig, -1_000, 110)?
+    } } }
+}
+
+test "guest drift: a guest whose clock is fast loses nothing, at 25" {
+    provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let rig = tb_rig()?
+        rig.show.frame_rate = freemix.types.FPS_25
+        gd_holds(mut rig, 2_000, 110)?
+    } } }
+}
+
+test "guest drift: another show rate takes nothing of what a guest says" {
+    provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let rig = tb_rig()?
+        rig.show.frame_rate = freemix.types.FPS_60
+        let f = gd_guest(mut rig, 0)?
+        let _ = gd_ticks(mut rig, mut f, 60)?
+        assert gd_ticks(mut rig, mut f, 60)? == 0
+        for rate in [freemix.types.FPS_25, freemix.types.FPS_50, freemix.types.FPS_60] {
+            rig.show.frame_rate = rate
+            f.from = f.frames
+            f.ticks = 0
+            assert gd_ticks(mut rig, mut f, 75)? == 0
+        }
+        assert rig.t.rate == freemix.types.FPS_60 && rig.t.paths[0].voice.telemetry().overruns == 0
+    } } }
+}
+
+test "guest drift: sound in larger pieces is held longer, without a break, and later less again" {
+    provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let rig = tb_rig()?
+        let f = gd_guest(mut rig, 0)?
+        let _ = gd_ticks(mut rig, mut f, 50)?
+        // 120 ms and a tick.
+        assert rig.t.paths[0].hold == freemix.guest.MEDIA_VOICE_START + 960
+        // One piece of 160 ms, as after a stall of the network.
+        f.seq += 1
+        let _ = freemix.guest.MediaLinks.sound(f.key, f.seq, Vec.filled(7_680, 0.5f32))?
+        assert gd_ticks(mut rig, mut f, 1)? == 0
+        assert rig.t.paths[0].hold == 12_480 && rig.t.paths[0].voice.config.target_fill_frames == 12_480
+        assert rig.t.paths[0].voice.config.max_fill_frames == 24_960 && rig.t.paths[0].voice.fill_frames() > 7_680
+        assert gd_ticks(mut rig, mut f, 100)? == 0
+        assert rig.t.paths[0].hold == freemix.guest.MEDIA_VOICE_START + 960 && rig.t.paths[0].short == 0
+    } } }
+}
